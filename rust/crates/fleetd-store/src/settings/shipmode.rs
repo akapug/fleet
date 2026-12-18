@@ -1,7 +1,3 @@
-//! `fleet ship mode`: a project ships gated or fast (gen3 fleetd/shipmode.py, old fleet/390, task/11878), the one reader
-//! and the one writer of that switch, over the fleet settings product. Its contract is gen3's byte for byte, because a
-//! project's own ship gate reads it (its keeper's mode read and its fast-prepare step parse this JSON and check every key):
-//!
 //! ```text
 //! fleet ship mode --project P [--json]
 //!     {"because", "carveouts", "effective", "expires_at", "mode", "project", "set_at", "set_by", "source"}
@@ -17,11 +13,6 @@
 //! EXPIRY LIVES ONLY HERE: a fast word past its expires_at reads effective gated. FAIL CLOSED: an unregistered project, an
 //! override that does not read or that the catalog refuses, a word that does not parse, two words for one project, or any
 //! other doubt prints effective "gated" and exits 2, so a caller reads any nonzero exit as gated.
-//!
-//! Two departures from gen3, named. The product's lookup reads a refused or unreadable override as the shipped default;
-//! gen3's read names the refusal in its source, and the reader here asks the override file itself so the same doubt still
-//! fails closed (`Reader::words`). A ship mode write takes `ship-mode.lock` beside the override without waiting: a second
-//! writer is refused at once (gen3 waited pk.DEFAULT_LOCK_WAIT_S, a module constant no setting carries).
 
 use std::collections::BTreeSet;
 use std::path::Path;
@@ -80,7 +71,6 @@ fn project_of(word: &str) -> &str {
     word.split_once('=').map_or(word, |(p, _)| p)
 }
 
-/// gen3's `_NAME`: `\A[A-Za-z0-9][A-Za-z0-9._-]{0,127}\Z`.
 fn is_name(s: &str) -> bool {
     let b = s.as_bytes();
     !b.is_empty() && b.len() <= 128 && b[0].is_ascii_alphanumeric()
@@ -353,7 +343,6 @@ pub fn set_mode(reader: &Reader<'_>, project: &str, mode: &str, because: Option<
 /// Each flag given, with its value when it takes one.
 type Got<'a> = Vec<(&'a str, Option<&'a str>)>;
 
-/// gen3 `_flags`: ({flag: value}, positional) or why. `fleet models` parses its words with the same law (models.py `_flags`).
 pub(super) fn flags<'a>(args: &'a [String], valued: &[&str], bare: &[&str]) -> Result<(Got<'a>, Vec<&'a str>), String> {
     let (mut got, mut pos): (Got<'a>, Vec<&str>) = (Vec::new(), Vec::new());
     let mut i = 0;
@@ -455,9 +444,6 @@ pub fn serve(args: &[String], reader: &Reader<'_>, who: Option<&str>, admit: &dy
     answer(vec![if as_json { dumps(rec) } else { line(&rec) }], Vec::new(), rc)
 }
 
-/// `fleet ship <args>` as the proved `caller` asks it (gen3 fleetd/seats/ops.py `ship`): the registry it checks a project
-/// against is the two sources at `projection` and `authored`; the writer a word records is the caller's key name; a write
-/// admits the caller per key as `fleet settings set` does (the key's catalog authority `write` capability, or `*`).
 pub fn serve_caller(args: &[String], product: &Product, projection: &Path, authored: &Path, caller: Option<&Json>) -> Answer {
     let names = || registered_names(projection, authored);
     let reader = Reader { product, names: Some(&names), now: Product::now_secs() };
@@ -465,8 +451,7 @@ pub fn serve_caller(args: &[String], product: &Product, projection: &Path, autho
     serve(args, &reader, caller.and_then(|c| c.get("name")).and_then(Json::as_str), &admit)
 }
 
-/// The proved `caller`'s authority over one key, as `fleet settings set` admits it: the key's catalog authority `write`
-/// capability, or `*`. The one admit `fleet ship mode set` and `fleet models` writes go through (gen3 ops.py `admit`).
+/// The proved `caller`'s authority over one key, as `fleet settings set` admits it: the key's catalog authority `write` capability, or `*`.
 pub(super) fn caller_admit<'a>(product: &'a Product, caller: Option<&'a Json>) -> impl Fn(&str) -> Result<(), String> + 'a {
     let caps: Vec<&str> = caller.and_then(|c| c.get("capabilities")).and_then(Json::as_array)
         .map(|a| a.iter().filter_map(Json::as_str).collect()).unwrap_or_default();
@@ -505,8 +490,8 @@ mod tests {
     }
 
     #[test]
-    fn names_are_gen3s_pattern() {
-        assert!(is_name("fleet-rebuild_2.x"));
+    fn names_are_priors_pattern() {
+        assert!(is_name("fleet-main_2.x"));
         for bad in ["", "-a", ".a", "a/b", "../x", &"a".repeat(129)] {
             assert!(!is_name(bad), "{bad}");
         }

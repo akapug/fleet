@@ -1,6 +1,3 @@
-//! Staged runner-manifest policy (Gen3 `land/pushhook/scanners/runner_manifest.py`).
-//! Only read the index and Git objects. The standalone checker's worktree
-//! checks and repairs do not belong to this rung.
 
 use super::git::{self, Repo};
 use fleetd_infra::crypto::{sha1_hex, sha256_hex};
@@ -577,7 +574,6 @@ mod tests {
 
     #[test]
     fn source_fixture_gate_and_unpinned_member() {
-        // Archived tests/test_native_guard_scanners_a.py:90–116, without installing a hook.
         let f = Fixture::new("sha1");
         f.stage("safe.txt", "100644", b"ordinary synthetic fixture\n");
         f.stage("runner/testing/not-in-closure", "100644", b"not guarded\n");

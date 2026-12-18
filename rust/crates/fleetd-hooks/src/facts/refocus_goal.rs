@@ -1,17 +1,3 @@
-//! The refocus goal resolved natively (gen3 `fleetd-rulehost/src/r1_facts.rs` after hotfix
-//! 5268199cce74 "close ownerask.match and refocus.goal natively", with its same-day follow-ups):
-//! `compaction.harness_goal`'s warm-cursor incremental `/goal` scan of the transcript
-//! (`<session dir>/refocus_goal.json`, kept by the `keep_goal_cursor` effect) and
-//! `compaction.ledger_goal`'s task-ledger fallback over `<state root>/<follow.ledger_file>`
-//! through the task record fold (`fleetd_tasks::record::Record`, gen3's `FollowFold`).
-//!
-//! The reader never writes: the cursor goes back on the fact answer for the rule's
-//! `keep_goal_cursor` effect, exactly as gen3's `refocus_turn_answer` carries it.
-//!
-//! The ledger fallback is what carries the frame question (`refocus.question`, owner 12-04) to a seat with no
-//! harness `/goal`: without it, a seat with no `/goal` got no refocus line at all (scripts/frame-census, 12-09:
-//! 7 of 9 seats due a refocus line got none since the 12-09 boot). A ledger that cannot prove its answer says no
-//! line, as gen3's `goal_of` UNKNOWN does: it never defers the call, which would drop the rung's other prompt lines.
 
 use std::collections::{BTreeSet, HashMap};
 use std::fs::{self, OpenOptions};
@@ -26,7 +12,6 @@ use serde_json::{Map, Value};
 
 use super::LiveFactContext;
 
-/// `compaction._scan_goal`'s needles (gen3 r1_facts.rs).
 const GOAL_NEEDLE: &[u8] = b"\"goal_status\"";
 const CLEAR_NEEDLE: &[u8] = b"Goal cleared after an unrecoverable error";
 const GOAL_CHUNK: usize = 1 << 22;
@@ -67,7 +52,6 @@ fn py_clip(text: &str, n: usize, where_str: &str) -> String {
     format!("{}…{tail}", prefix.trim_end_matches(is_py_space))
 }
 
-/// gen3 `json_str_or_empty`: the scalar's Python `str()`, "" for anything else.
 fn json_str_or_empty(v: Option<&Value>) -> String {
     match v {
         Some(Value::String(s)) => s.clone(),
@@ -84,8 +68,6 @@ fn find_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
     haystack.windows(needle.len()).position(|w| w == needle)
 }
 
-/// gen3 `goal_record`: one transcript line's `goal_status` attachment folded into the scan state.
-/// Returns `true` when the line overwrote all four scan state variables (`goal`, `ended`, `cleared`, `met`).
 fn goal_record(raw: &[u8], goal: &mut GoalState, ended: &mut Option<String>, cleared: &mut Option<Value>, met: &mut MetState) -> bool {
     let Ok(text) = std::str::from_utf8(raw) else { return false };
     let Ok(doc) = serde_json::from_str::<Value>(text) else { return false };
@@ -115,7 +97,6 @@ fn goal_record(raw: &[u8], goal: &mut GoalState, ended: &mut Option<String>, cle
     }
 }
 
-/// gen3 `clear_record`: the harness's "Goal cleared after an unrecoverable error" informational line.
 fn clear_record(raw: &[u8], cleared: &mut Option<Value>, met: &mut MetState) {
     if find_bytes(raw, CLEAR_NEEDLE).is_none() {
         return;
@@ -141,8 +122,6 @@ fn clear_record(raw: &[u8], cleared: &mut Option<Value>, met: &mut MetState) {
     *cleared = Some(Value::Object(obj));
 }
 
-/// gen3 `scan_goal_range`: forward scan over whole lines in `[start, end)` of `f`, matching
-/// `compaction._scan_goal`. Returns the state and the offset the cursor may resume at.
 fn scan_goal_range(
     f: &mut fs::File,
     start: u64,
@@ -357,8 +336,6 @@ fn scan_goal_backward(
     (goal, ended, cleared, met, final_offset.unwrap_or(floor), lowest_read)
 }
 
-/// gen3 `compaction.harness_goal`: warm-cursor incremental scan of `transcript`.
-/// Returns (goal, ended, cleared, cursor-value); the cursor is what `keep_goal_cursor` stores.
 pub(super) fn harness_goal(
     ctx: &LiveFactContext,
     transcript: &str,
@@ -456,7 +433,6 @@ pub(super) fn harness_goal(
 // `compaction.ledger_goal`: the task-ledger fallback
 // ---------------------------------------------------------------------------
 
-/// gen3 `follow_ledger_status`: the ledger's state word as `carry.ledger_live_statuses` names it.
 fn follow_ledger_status(state: &str) -> &str {
     match state {
         "open" | "orphaned" => "open",
@@ -482,8 +458,6 @@ fn task_val_has_terminal_goal(row: &Map<String, Value>, terminal: &[String]) -> 
     }
 }
 
-/// gen3 `setting_words`: a settings array of trimmed non-empty strings; absent/null the default; any other
-/// shape the empty list.
 fn live_words(ctx: &LiveFactContext, key: &str, default: &[&str]) -> Vec<String> {
     match super::seat::live_setting(ctx, key) {
         Some(Value::Array(arr)) => arr
@@ -507,8 +481,6 @@ const RECORD_CACHE_MAX: usize = 8;
 
 static RECORD_CACHE: OnceLock<Mutex<HashMap<(PathBuf, String), fleetd_tasks::record::Record>>> = OnceLock::new();
 
-/// One warm task-record fold per state root and ledger file (a changed `follow.ledger_file` opens a fresh fold),
-/// gen3 `follow_goal_cache`'s bound of eight.
 fn record_cache() -> &'static Mutex<HashMap<(PathBuf, String), fleetd_tasks::record::Record>> {
     RECORD_CACHE.get_or_init(|| Mutex::new(HashMap::new()))
 }
@@ -601,8 +573,6 @@ fn pick_goal_from_rows(
         });
         match top.first() {
             Some((_, r)) => (*r, "the task ledger's hottest live row"),
-            // no goal and no hot row: the seat's newest live row of any priority names what it is doing now, so the
-            // frame question still has a step to ask about (owner 12-05 00:33Z, owner-word 03bbcd00)
             None => (newest?, "the task ledger's newest live row"),
         }
     };
@@ -623,8 +593,6 @@ fn pick_goal_from_rows(
     Some((text, source))
 }
 
-/// gen3 `read_ledger_goal`: the seat's goal row, else its hottest live row, over the task record. None where the seat
-/// has no live row, and where the ledger cannot prove its answer (gen3 `goal_of`'s UNKNOWN: no line, never a guess).
 pub(super) fn ledger_goal(ctx: &LiveFactContext, seat: &str) -> Option<(String, String)> {
     if seat.is_empty() || ctx.global_dir.as_os_str().is_empty() {
         return None;
@@ -667,8 +635,6 @@ pub(super) fn ledger_goal(ctx: &LiveFactContext, seat: &str) -> Option<(String, 
         guard.insert(key.clone(), rec);
     }
     let record = guard.get_mut(&key)?;
-    // `Record::reread` keeps the ledger file the record was opened on (gen3 `Follow.path` is fixed at
-    // construction, and the cache key names it); a fresh `Settings` read moves every other bound to the live values.
     record.reread(settings);
     if record.refresh().is_err() || record.unread() != 0 {
         return None;
@@ -690,8 +656,6 @@ pub(super) struct GoalResolution {
     pub cursor: Option<(String, Value)>,
 }
 
-/// gen3 `read_refocus_turn`'s due branch: harness `/goal` by warm cursor, else the task ledger's goal (a call with no
-/// transcript path still reads the ledger). `goal: None` is the empty line: no goal to say.
 pub(super) fn resolve_goal(
     ctx: &LiveFactContext,
     session: &str,
@@ -735,11 +699,6 @@ pub(super) fn resolve_goal(
     GoalResolution { goal: Some(GoalAnswer { line, goal_digest }), cursor }
 }
 
-/// The refocus line for a seat with no goal on record (no harness `/goal`, no live task row the ledger proves): the frame
-/// question alone, so it still reaches every seat every `refocus.every_turns` prompts (owner 12-05 00:33Z, owner-word
-/// 03bbcd00: "every agent's first instinct all the time to question current framing ... make it fire earlier"). Its
-/// words are `compaction.selfcheck_frame_text` (FOR one level up, PARTS, LAST GOOD, WITHOUT IT, the power-compaction
-/// self-check's), else `refocus.question`; both emptied is no line.
 fn frame_line(ctx: &LiveFactContext, seat: &str) -> Option<GoalAnswer> {
     let frame = live_str(ctx, "compaction.selfcheck_frame_text", "");
     let frame = frame.trim().trim_end_matches([';', '.', ',']).trim();

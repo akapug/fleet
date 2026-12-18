@@ -1,8 +1,4 @@
 //! Reading operations: `read_room`, `list_rooms`, `search_rooms`, and `read_checked`.
-//!
-//! The delivery cursor these reads move lives in [`crate::cursor`] (gen3 `chatread/cursor.py`); this module no longer
-//! keeps a second, invented one (`<slug>_<seatkey>.json` row indices), because a second cursor shape at the same duty is
-//! a primitive twin and would put two answers under one seat.
 
 use crate::error::{ChatError, Result};
 use crate::store::{dsan, slug, ChatStore, DM_PREFIX};
@@ -42,10 +38,7 @@ impl VerifiedReadRow {
     }
 }
 
-/// What a verified read returns: its rows, and why any line it could not show was left out. A reader never drops a
-/// line in silence (DECISIONS.md in the plan home: readers never collapse): `fault` names it, in gen3's words where gen3 has one
-/// (fleetd/chatread/jsonl.py:106-126 read_checked: "undecodable" outranks "torn-rows"; ops.py:593 answers it as the
-/// read's `fault`, which the kept client prints, client/cmd/fleet/main.go:1366-1367).
+/// What a verified read returns: its rows, and why any line it could not show was left out.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct VerifiedRead {
     pub rows: Vec<VerifiedReadRow>,
@@ -59,10 +52,7 @@ enum Line {
     Torn,
 }
 
-/// Each non-blank line of the room file at `path`, in order, read one at a time through `fleetd_infra::lines` (12-07: each
-/// read held the whole room, up to the 20 MB fleet-rebuild log, in one buffer beside its rows). A line past
-/// `fleetd_infra::lines::LINE_MAX_BYTES` is read whole (`fleetd_infra::lines::read_span`), as a whole read meets it; one that
-/// will not read is a torn row. -> false when the room has no file.
+/// Each non-blank line of the room file at `path`, in order, read one at a time through `fleetd_infra::lines`.
 fn each_row(path: &std::path::Path, mut each: impl FnMut(Line)) -> Result<bool> {
     let mut opts = fs::OpenOptions::new();
     opts.read(true);
@@ -122,9 +112,6 @@ pub fn read_room_all(store: &ChatStore, room: &str) -> Result<Vec<ChatRow>> {
     Ok(read_checked(store, room)?.rows)
 }
 
-/// Read rows from `room` with per-row Ed25519 signature verification (`Verified` / `Unsigned` / `BadSig`).
-/// Signatures are verified against the raw on-disk JSON bytes BEFORE redactions are applied so
-/// callers/display never silently accept a tampered row without `[BAD-SIG]`.
 pub fn read_room_verified(
     store: &ChatStore,
     room: &str,
@@ -200,7 +187,6 @@ pub fn list_room_names(store: &ChatStore, include_dm: bool) -> Result<Vec<String
     Ok(names)
 }
 
-/// Gen3 `paths.rooms`: the rooms with a log, sorted, DM lanes included (gen3 lists both namespaces in `wake.scan_rooms`).
 pub fn list_rooms(store: &ChatStore, include_dm: bool) -> Result<Vec<RoomSummary>> {
     let names = list_room_names(store, include_dm)?;
     let mut out = Vec::with_capacity(names.len());
@@ -239,16 +225,12 @@ pub fn search_rooms(
     Ok(index.search(query, room_filter, limit))
 }
 
-/// True when the room name's own slug names the log (gen3 `paths.rooms`: "a file whose name is not its own slug is a log
-/// no room name reaches").
 pub fn room_name_is_slug(room: &str) -> bool {
     slug(room) == room
 }
 
 #[cfg(test)]
 mod ledger_stream_tooth {
-    //! The 12-07 memory tooth: this reader over a 64 MiB ledger whose answer is small holds at most a quarter of the file
-    //! at once (the thread's heap high water, crate::teeth::PeakCounting); read whole, it held the file and more.
     use super::*;
     use crate::teeth::{peak, tooth_ledger, TOOTH_PEAK_MAX};
 

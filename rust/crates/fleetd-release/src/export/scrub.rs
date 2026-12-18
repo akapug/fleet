@@ -1,5 +1,3 @@
-//! Fail-closed scrub checks for certified exports (porting `scripts/export.py` scrub classes).
-//!
 //! Scans kept paths, blob lines (exact `path:line`), export commit identity, root licence,
 //! and target bare-repo history residue. Private names and needles are masked in every
 //! refusal line so refusal output never echoes sensitive values.
@@ -10,9 +8,10 @@ use fleetd_infra::fs::read_regular;
 use fleetd_infra::regex::{self, Regex};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 pub const NAMES_FILE: &str = "local-names.json";
 pub const NEEDLES_FILE: &str = "private-needles.txt";
@@ -29,7 +28,6 @@ pub const ESTATE_NAMES_KEYS: [&str; 14] = [
 ];
 pub const LICENCES: [&str; 3] = ["LICENSE", "LICENCE", "COPYING"];
 
-// gen3 scripts/export.py HOSTNAME_CODE_LABELS (plus "fab"): a label that is code, not a host, under every private suffix.
 const HOSTNAME_CODE_LABELS: [&str; 14] = [
     "threading", "self", "call", "settings", "config", "env", "rec",
     "forge", "rater", "events", "claude", "memory", "fab", "cliproxy-live-swap",
@@ -52,6 +50,7 @@ pub enum ScrubClass {
     Hostname, Secret, AiAuthoring, TooBig, NotAFile, PictureWords, LicenceMissing, DanglingRef,
     DanglingImport, DanglingPatch, HistoryUnmarked, SourceOnlyUnread, HistoryResidue,
     ReachDeclarationMissing, GraphDeclarationMissing, GateDrift, UnprovenGatedImport, ReachAdded, ReachUnavailable,
+    PublicCopyInvalid,
 }
 
 impl ScrubClass {
@@ -87,6 +86,7 @@ impl ScrubClass {
             Self::UnprovenGatedImport => "UNPROVEN_GATED_IMPORT",
             Self::ReachAdded => "REACH_ADDED",
             Self::ReachUnavailable => "REACH_UNAVAILABLE",
+            Self::PublicCopyInvalid => "PUBLIC_COPY_INVALID",
         }
     }
 
@@ -122,6 +122,7 @@ impl ScrubClass {
             "UNPROVEN_GATED_IMPORT" => Some(Self::UnprovenGatedImport),
             "REACH_ADDED" => Some(Self::ReachAdded),
             "REACH_UNAVAILABLE" => Some(Self::ReachUnavailable),
+            "PUBLIC_COPY_INVALID" => Some(Self::PublicCopyInvalid),
             _ => None,
         }
     }
@@ -361,38 +362,99 @@ fn parse_needle_forms(text: &str, own_email: &str) -> Vec<NeedleForm> {
     out
 }
 
-/// Find `(start, end, entry_number)` spans of whole-word or hyphen/dot/underscore-joined names in `line`.
-pub fn name_spans(line: &str, names: &[String]) -> Vec<(usize, usize, usize)> {
-    if names.is_empty() { return Vec::new(); }
-    let b = line.as_bytes();
-    let mut words = Vec::new();
+/// Pre-indexed ASCII word/hyphenated name matcher for O(1) lookup without per-word allocations.
+struct NameIndex<'a> {
+    map: HashMap<&'a str, usize>,
+    multi_first: HashSet<&'a str>,
+}
+
+impl<'a> NameIndex<'a> {
+    fn new(names: &'a [String]) -> Self {
+        let mut map = HashMap::with_capacity(names.len());
+        let mut multi_first = HashSet::new();
+        for (i, n) in names.iter().enumerate() {
+            map.entry(n.as_str()).or_insert(i + 1);
+            if let Some((first, _)) = n.split_once('-') {
+                multi_first.insert(first);
+            }
+        }
+        Self { map, multi_first }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.map.is_empty()
+    }
+
+    fn visit_matches(
+        &self,
+        folded: &str,
+        words: &[(usize, usize)],
+        joined: &mut String,
+        mut on_match: impl FnMut(usize, usize, usize),
+    ) {
+        if self.map.is_empty() || words.is_empty() { return; }
+        let b = folded.as_bytes();
+        for (k, &(start, end)) in words.iter().enumerate() {
+            let word = &folded[start..end];
+            if let Some(&n) = self.map.get(word) { on_match(start, end, n); }
+            if !self.multi_first.contains(word) { continue; }
+            joined.clear();
+            joined.push_str(word);
+            let mut cur_end = end;
+            for &(nstart, nend) in words.iter().skip(k + 1).take(3) {
+                if nstart == cur_end + 1 && matches!(b[cur_end], b'-' | b'.' | b'_') {
+                    joined.push('-');
+                    joined.push_str(&folded[nstart..nend]);
+                    cur_end = nend;
+                    if let Some(&n) = self.map.get(joined.as_str()) { on_match(start, cur_end, n); }
+                } else {
+                    break;
+                }
+            }
+        }
+    }
+
+    fn spans_into(&self, folded: &str, words: &[(usize, usize)], joined: &mut String, out: &mut Vec<(usize, usize, usize)>) {
+        out.clear();
+        self.visit_matches(folded, words, joined, |s, e, n| out.push((s, e, n)));
+    }
+
+    fn hits_into(&self, folded: &str, words: &[(usize, usize)], joined: &mut String, out: &mut Vec<usize>) {
+        out.clear();
+        self.visit_matches(folded, words, joined, |_, _, n| out.push(n));
+        if out.len() > 1 { out.sort_unstable(); out.dedup(); }
+    }
+}
+
+fn fill_ascii_words(b: &[u8], out: &mut Vec<(usize, usize)>) {
+    out.clear();
     let mut i = 0usize;
     while i < b.len() {
         if b[i].is_ascii_alphanumeric() {
             let s = i;
-            while i < b.len() && b[i].is_ascii_alphanumeric() { i += 1; }
-            words.push((line[s..i].to_ascii_lowercase(), s, i));
+            i += 1;
+            while i < b.len() && b[i].is_ascii_alphanumeric() {
+                i += 1;
+            }
+            out.push((s, i));
         } else {
             i += 1;
         }
     }
-    let lookup = |cand: &str| names.iter().position(|n| n == cand).map(|p| p + 1);
-    let mut found = Vec::new();
-    for (k, (word, start, end)) in words.iter().enumerate() {
-        if let Some(n) = lookup(word) { found.push((*start, *end, n)); }
-        let mut joined = word.clone();
-        let mut cur_end = *end;
-        for (nw, nstart, nend) in words.iter().skip(k + 1).take(3) {
-            if *nstart == cur_end + 1 && matches!(b[cur_end], b'-' | b'.' | b'_') {
-                joined.push('-');
-                joined.push_str(nw);
-                cur_end = *nend;
-                if let Some(n) = lookup(&joined) { found.push((*start, cur_end, n)); }
-            } else {
-                break;
-            }
-        }
+}
+
+/// Find `(start, end, entry_number)` spans of whole-word or hyphen/dot/underscore-joined names in `line`.
+pub fn name_spans(line: &str, names: &[String]) -> Vec<(usize, usize, usize)> {
+    if names.is_empty() {
+        return Vec::new();
     }
+    let folded = line.to_ascii_lowercase();
+    let mut words = Vec::new();
+    fill_ascii_words(folded.as_bytes(), &mut words);
+    let idx = NameIndex::new(names);
+    let mut joined = String::new();
+    let mut found = Vec::new();
+    idx.spans_into(&folded, &words, &mut joined, &mut found);
     found
 }
 
@@ -410,7 +472,6 @@ pub(crate) fn names_for_keys_from_bytes(raw: &[u8], keys: &[String]) -> Result<V
     Ok(out)
 }
 
-/// Each name's words: its runs of ASCII letters and digits, lower-cased (gen3 export.py WORD; checks' splitNameParts).
 pub fn name_parts(names: &[String]) -> Vec<Vec<String>> {
     names.iter().map(|n| ascii_words(n.as_bytes()).into_iter().map(|(s, e)| String::from_utf8_lossy(&n.as_bytes()[s..e]).to_ascii_lowercase()).collect()).collect()
 }
@@ -546,34 +607,76 @@ pub fn parse_secret_admissions(text: &str) -> BTreeMap<String, String> {
 }
 
 fn contains_bytes(haystack: &[u8], needle: &[u8]) -> bool {
-    !needle.is_empty() && haystack.windows(needle.len()).any(|w| w == needle)
+    let Some((&first, rest)) = needle.split_first() else {
+        return false;
+    };
+    if needle.len() > haystack.len() {
+        return false;
+    }
+    let last = haystack.len() - needle.len();
+    let mut i = 0usize;
+    while i <= last {
+        let Some(off) = haystack[i..=last].iter().position(|&b| b == first) else {
+            return false;
+        };
+        let pos = i + off;
+        if haystack[pos + 1..pos + needle.len()] == *rest {
+            return true;
+        }
+        i = pos + 1;
+    }
+    false
 }
 
 /// Detect tailnet CGNAT IPv4 (`100.64.0.0/10`), Tailscale IPv6 (an `fd7a:` prefix), or the tailnet suffix built below.
 pub fn has_tailnet_hit(line: &str, fixtures: &BTreeSet<String>) -> bool {
-    let low = line.to_ascii_lowercase();
-    if low.contains(concat!(".ts", ".net")) { return true; }
+    has_tailnet_hit_folded(&line.to_ascii_lowercase(), fixtures)
+}
+
+fn has_tailnet_hit_folded(low: &str, fixtures: &BTreeSet<String>) -> bool {
+    if low.contains(concat!(".ts", ".net")) {
+        return true;
+    }
     let bytes = low.as_bytes();
-    for i in 0..bytes.len() {
-        if bytes[i..].starts_with(b"100.") && (i == 0 || !(bytes[i - 1].is_ascii_digit() || bytes[i - 1] == b'.')) {
-            let tok: String = low[i..].chars().take_while(|c| c.is_ascii_digit() || *c == '.').collect();
-            // A sentence-final address (a trailing '.') is still the address, as gen3's TAILNET pattern reads it.
-            let tok = tok.trim_end_matches('.').to_owned();
-            let parts: Vec<&str> = tok.split('.').collect();
-            if parts.len() == 4
-                && matches!(
-                    (parts[0].parse::<u8>(), parts[1].parse::<u8>(), parts[2].parse::<u8>(), parts[3].parse::<u8>()),
-                    (Ok(100), Ok(64..=127), Ok(_), Ok(_))
-                )
-                && !fixtures.contains(&tok)
-            {
-                return true;
-            }
-        } else if bytes[i..].starts_with(b"fd7a:115c:a1e0:") && (i == 0 || !(bytes[i - 1].is_ascii_hexdigit() || bytes[i - 1] == b':')) {
-            let tok: String = low[i..].chars().take_while(|c| c.is_ascii_hexdigit() || *c == ':').collect();
-            // A host has a hex group after the /48 prefix (gen3's TAILNET); `fd7a:115c:a1e0::/48` is the range, not a host.
-            let host_part = tok.as_bytes().get("fd7a:115c:a1e0:".len()).is_some_and(u8::is_ascii_hexdigit);
-            if host_part && !fixtures.contains(&tok) { return true; }
+    let mut pos = 0usize;
+    while let Some(rel) = low[pos..].find("100.") {
+        let i = pos + rel;
+        pos = i + 4;
+        if i > 0 && (bytes[i - 1].is_ascii_digit() || bytes[i - 1] == b'.') {
+            continue;
+        }
+        let mut end = i + 4;
+        while end < bytes.len() && (bytes[end].is_ascii_digit() || bytes[end] == b'.') {
+            end += 1;
+        }
+        let tok = low[i..end].trim_end_matches('.');
+        let mut parts = tok.split('.');
+        let valid = match (parts.next(), parts.next(), parts.next(), parts.next(), parts.next()) {
+            (Some(a), Some(b), Some(c), Some(d), None) => matches!(
+                (a.parse::<u8>(), b.parse::<u8>(), c.parse::<u8>(), d.parse::<u8>()),
+                (Ok(100), Ok(64..=127), Ok(_), Ok(_))
+            ),
+            _ => false,
+        };
+        if valid && !fixtures.contains(tok) {
+            return true;
+        }
+    }
+    pos = 0;
+    while let Some(rel) = low[pos..].find("fd7a:115c:a1e0:") {
+        let i = pos + rel;
+        pos = i + "fd7a:115c:a1e0:".len();
+        if i > 0 && (bytes[i - 1].is_ascii_hexdigit() || bytes[i - 1] == b':') {
+            continue;
+        }
+        let mut end = pos;
+        while end < bytes.len() && (bytes[end].is_ascii_hexdigit() || bytes[end] == b':') {
+            end += 1;
+        }
+        let tok = &low[i..end];
+        let host_part = tok.as_bytes().get("fd7a:115c:a1e0:".len()).is_some_and(u8::is_ascii_hexdigit);
+        if host_part && !fixtures.contains(tok) {
+            return true;
         }
     }
     false
@@ -581,24 +684,129 @@ pub fn has_tailnet_hit(line: &str, fixtures: &BTreeSet<String>) -> bool {
 
 /// Detect private-use hostnames (`*.local`, `*.internal`, `*.lan`, `*.corp`, `*.home.arpa`).
 pub fn has_private_hostname_hit(line: &str, fixtures: &BTreeSet<String>) -> bool {
-    let low = line.to_ascii_lowercase();
+    has_private_hostname_hit_folded(&line.to_ascii_lowercase(), fixtures)
+}
+
+fn has_private_hostname_hit_folded(low: &str, fixtures: &BTreeSet<String>) -> bool {
     let b = low.as_bytes();
+    if !b.contains(&b'.') {
+        return false;
+    }
     for tld in PRIVATE_TLDS {
         let mut offset = 0usize;
         while let Some(pos) = low[offset..].find(tld) {
             let (abs, after) = (offset + pos, offset + pos + tld.len());
             offset = after;
-            if after < b.len() && (b[after].is_ascii_alphanumeric() || matches!(b[after], b'_' | b'.' | b'-')) { continue; }
+            if after < b.len() && (b[after].is_ascii_alphanumeric() || matches!(b[after], b'_' | b'.' | b'-')) {
+                continue;
+            }
             let mut start = abs;
-            while start > 0 && (b[start - 1].is_ascii_alphanumeric() || matches!(b[start - 1], b'_' | b'-')) { start -= 1; }
-            if start == abs || !b[start].is_ascii_alphanumeric() { continue; }
-            if start > 0 && matches!(b[start - 1], b'.' | b'_' | b'\\' | b'-') { continue; }
+            while start > 0 && (b[start - 1].is_ascii_alphanumeric() || matches!(b[start - 1], b'_' | b'-')) {
+                start -= 1;
+            }
+            if start == abs || !b[start].is_ascii_alphanumeric() {
+                continue;
+            }
+            if start > 0 && matches!(b[start - 1], b'.' | b'_' | b'\\' | b'-') {
+                continue;
+            }
             let (label, host) = (&low[start..abs], &low[start..after]);
-            if HOSTNAME_CODE_LABELS.contains(&label) || fixtures.contains(host) { continue; }
+            if HOSTNAME_CODE_LABELS.contains(&label) || fixtures.contains(host) {
+                continue;
+            }
             return true;
         }
     }
     false
+}
+
+/// Exact-sound prefilter for the shipped `SECRET_PATTERNS_DEFAULT` shapes so lines that cannot
+/// possibly match skip `regex_lite`'s PikeVM; custom patterns always evaluate unconditionally.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PatternPrefilter {
+    Always,
+    Bytes(&'static [u8]),
+    Bytes2(&'static [u8], &'static [u8]),
+    Hex64Line,
+}
+
+impl PatternPrefilter {
+    fn for_regex(rx: &Regex) -> Self {
+        use std::sync::OnceLock;
+        static DEFAULTS: OnceLock<Vec<(String, PatternPrefilter)>> = OnceLock::new();
+        let table = DEFAULTS.get_or_init(|| {
+            const PREFILTERS: [(&str, PatternPrefilter); 11] = [
+                ("anthropic key", PatternPrefilter::Bytes(b"sk-ant-")),
+                ("api key", PatternPrefilter::Bytes(b"sk-")),
+                ("github token", PatternPrefilter::Bytes2(b"gh", b"_")),
+                ("github pat", PatternPrefilter::Bytes(b"github_pat_")),
+                ("aws access key", PatternPrefilter::Bytes(b"AKIA")),
+                ("slack token", PatternPrefilter::Bytes2(b"xox", b"-")),
+                ("private key", PatternPrefilter::Bytes(b"PRIVATE KEY-----")),
+                ("jwt", PatternPrefilter::Bytes(b"eyJ")),
+                ("bearer header", PatternPrefilter::Bytes2(b"Bearer", b"uthorization")),
+                ("seat token env", PatternPrefilter::Bytes(b"ANTHROPIC_AUTH_TOKEN")),
+                ("bare seat token", PatternPrefilter::Hex64Line),
+            ];
+            fleetd_infra::regex::SECRET_PATTERNS_DEFAULT
+                .iter()
+                .filter_map(|(label, raw)| {
+                    let compiled = fleetd_infra::regex::python(raw).ok()?;
+                    let pre = PREFILTERS.iter().find(|(l, _)| l == label).map_or(PatternPrefilter::Always, |(_, p)| *p);
+                    Some((compiled.as_str().to_owned(), pre))
+                })
+                .collect()
+        });
+        table.iter().find(|(pat, _)| pat == rx.as_str()).map_or(Self::Always, |(_, pre)| *pre)
+    }
+
+    fn may_match(self, line: &str) -> bool {
+        let b = line.as_bytes();
+        match self {
+            Self::Always => true,
+            Self::Bytes(needle) => contains_bytes(b, needle),
+            Self::Bytes2(a, c) => contains_bytes(b, a) && contains_bytes(b, c),
+            Self::Hex64Line => {
+                if b.len() < 64 {
+                    return false;
+                }
+                let s = line.trim();
+                s.len() == 64 && s.bytes().all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))
+            }
+        }
+    }
+}
+
+struct ScrubPlan<'a> {
+    cfg: &'a ScrubConfig<'a>,
+    names: NameIndex<'a>,
+    estate: NameIndex<'a>,
+    clients: NameIndex<'a>,
+    patterns: Vec<(&'a str, &'a Regex, PatternPrefilter)>,
+}
+
+impl<'a> ScrubPlan<'a> {
+    fn new(cfg: &'a ScrubConfig<'a>) -> Self {
+        Self {
+            cfg,
+            names: NameIndex::new(cfg.lists.names_slice()),
+            estate: NameIndex::new(&cfg.lists.estate),
+            clients: NameIndex::new(&cfg.lists.clients),
+            patterns: cfg
+                .lists
+                .patterns
+                .iter()
+                .map(|(label, rx)| (label.as_str(), rx, PatternPrefilter::for_regex(rx)))
+                .collect(),
+        }
+    }
+
+    fn first_secret_match(&self, text: &str) -> Option<&'a str> {
+        self.patterns
+            .iter()
+            .find(|(_, rx, pre)| pre.may_match(text) && rx.is_match(text))
+            .map(|(label, _, _)| *label)
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -640,65 +848,151 @@ pub(crate) fn scrub_tree_with_verdicts(
     cfg: &ScrubConfig<'_>,
     cached_verdicts: &std::collections::HashMap<String, CachedScrubVerdict>,
 ) -> (ScrubReport, Vec<NewlyComputedVerdict>) {
-    let (mut refusals, mut warnings) = (Vec::new(), Vec::new());
-    let mut computed = Vec::new();
     let (names, needles) = (cfg.lists.names_slice(), cfg.lists.needles_slice());
     let approved = cfg.lists.approved_spans(cfg.reviewed_name_spans);
+    let plan = ScrubPlan::new(cfg);
+
+    enum SlotAction<'a> {
+        Cached(&'a CachedScrubVerdict),
+        Pending {
+            path: &'a String,
+            seen: String,
+            entry: &'a TreeEntry,
+            body: &'a [u8],
+        },
+        Done,
+    }
+    struct Slot<'a> {
+        path_refusals: Vec<ScrubFinding>,
+        action: SlotAction<'a>,
+    }
+
+    let mut slots: Vec<Slot<'_>> = Vec::with_capacity(kept.len());
+    let mut pending_indices: Vec<usize> = Vec::new();
+    let mut words = Vec::new();
+    let mut joined = String::new();
+    let mut hits = Vec::new();
+
     for (path, entry) in kept {
+        let mut path_refusals = Vec::new();
         let seen = mask_sensitive(path, names, needles);
-        for num in name_hits(path, names) {
-            refusals.push(ScrubFinding::new(ScrubClass::PrivateName, &seen, format!("the path names private-name entry {num}")));
+        let folded_path = path.to_ascii_lowercase();
+        fill_ascii_words(folded_path.as_bytes(), &mut words);
+        plan.names.hits_into(&folded_path, &words, &mut joined, &mut hits);
+        for &num in &hits {
+            path_refusals.push(ScrubFinding::new(ScrubClass::PrivateName, &seen, format!("the path names private-name entry {num}")));
         }
-        for (num, shape) in needle_hits(path.to_ascii_lowercase().as_bytes(), needles) {
-            refusals.push(ScrubFinding::new(ScrubClass::PrivateNeedle, &seen, format!("the path carries needle {num} ({shape})")));
+        for (num, shape) in needle_hits(folded_path.as_bytes(), needles) {
+            path_refusals.push(ScrubFinding::new(ScrubClass::PrivateNeedle, &seen, format!("the path carries needle {num} ({shape})")));
         }
-        for num in name_hits(path, &cfg.lists.estate) {
+        plan.estate.hits_into(&folded_path, &words, &mut joined, &mut hits);
+        for &num in &hits {
             if !cfg.estate_allowed.contains(&cfg.lists.estate[num - 1]) {
-                refusals.push(ScrubFinding::new(ScrubClass::EstateName, &seen, format!("the path names estate-name entry {num}")));
+                path_refusals.push(ScrubFinding::new(ScrubClass::EstateName, &seen, format!("the path names estate-name entry {num}")));
             }
         }
-        for num in name_hits(path, &cfg.lists.clients) {
-            refusals.push(ScrubFinding::new(ScrubClass::ClientName, &seen, format!("the path names client-name entry {num}")));
+        plan.clients.hits_into(&folded_path, &words, &mut joined, &mut hits);
+        for &num in &hits {
+            path_refusals.push(ScrubFinding::new(ScrubClass::ClientName, &seen, format!("the path names client-name entry {num}")));
         }
-        scrub_path_shapes(&seen, path, cfg, &mut refusals);
-        if entry.kind != "blob" {
-            refusals.push(ScrubFinding::new(ScrubClass::NotAFile, &seen, format!("is a {} (mode {}), not a file", entry.kind, entry.mode)));
-            continue;
-        }
-        if let Some(verdict) = cached_verdicts.get(path) {
-            refusals.extend(verdict.refusals.iter().cloned());
-            warnings.extend(verdict.warnings.iter().cloned());
-            continue;
-        }
-        let Some(body) = blobs.get(&entry.oid) else {
-            refusals.push(ScrubFinding::new(ScrubClass::NotAFile, &seen, format!("blob {} could not be read", entry.oid)));
-            continue;
+        scrub_path_shapes(&seen, path, &folded_path, cfg, &plan, &mut path_refusals);
+
+        let action = if entry.kind != "blob" {
+            path_refusals.push(ScrubFinding::new(ScrubClass::NotAFile, &seen, format!("is a {} (mode {}), not a file", entry.kind, entry.mode)));
+            SlotAction::Done
+        } else if let Some(verdict) = cached_verdicts.get(path) {
+            SlotAction::Cached(verdict)
+        } else if let Some(body) = blobs.get(&entry.oid) {
+            pending_indices.push(slots.len());
+            SlotAction::Pending { path, seen, entry, body }
+        } else {
+            path_refusals.push(ScrubFinding::new(ScrubClass::NotAFile, &seen, format!("blob {} could not be read", entry.oid)));
+            SlotAction::Done
+        };
+        slots.push(Slot { path_refusals, action });
+    }
+
+    let scrub_one = |slot_idx: usize| -> (usize, CachedScrubVerdict) {
+        let SlotAction::Pending { path, seen, entry, body } = &slots[slot_idx].action else {
+            unreachable!()
         };
         let (mut file_refusals, mut file_warnings) = (Vec::new(), Vec::new());
         if body.len() > cfg.max_file_bytes {
-            file_refusals.push(ScrubFinding::new(ScrubClass::TooBig, &seen, format!("is {} bytes, over max_file_bytes {}", body.len(), cfg.max_file_bytes)));
+            file_refusals.push(ScrubFinding::new(ScrubClass::TooBig, seen, format!("is {} bytes, over max_file_bytes {}", body.len(), cfg.max_file_bytes)));
         }
         // Only a real projected tree entry proves the path and mode. Never match a
         // display label from history, an identity, or a redacted path instead.
         let mut digest = None;
         let sites: Vec<_> = approved.iter()
-            .filter(|r| entry.mode == "100644" && r.mode == entry.mode && r.path == *path)
+            .filter(|r| entry.mode == "100644" && r.mode == entry.mode && r.path == **path)
             .filter(|r| digest.get_or_insert_with(|| sha256_hex(body)) == &r.sha256)
             .map(|r| (r.line, r.start, r.end))
             .collect();
-        scrub_content(&seen, &entry.mode, body, cfg, &mut file_refusals, &mut file_warnings, &sites);
-        refusals.extend(file_refusals.iter().cloned());
-        warnings.extend(file_warnings.iter().cloned());
-        computed.push((
-            path.clone(),
-            entry.mode.clone(),
-            entry.oid.clone(),
+        scrub_content_with_plan(seen, &entry.mode, body, &plan, &mut file_refusals, &mut file_warnings, &sites);
+        (
+            slot_idx,
             CachedScrubVerdict {
                 blob_len: body.len(),
                 refusals: file_refusals,
                 warnings: file_warnings,
             },
-        ));
+        )
+    };
+
+    let mut fresh: Vec<Option<CachedScrubVerdict>> = (0..slots.len()).map(|_| None).collect();
+    let workers = if pending_indices.len() >= 16 {
+        std::thread::available_parallelism().map_or(1, usize::from).min(8).min(pending_indices.len())
+    } else {
+        1
+    };
+    if workers > 1 {
+        let cursor = AtomicUsize::new(0);
+        let parts: Vec<Vec<(usize, CachedScrubVerdict)>> = std::thread::scope(|s| {
+            let handles: Vec<_> = (0..workers)
+                .map(|_| {
+                    s.spawn(|| {
+                        let mut local = Vec::new();
+                        loop {
+                            let idx = cursor.fetch_add(1, Ordering::Relaxed);
+                            let Some(&slot_idx) = pending_indices.get(idx) else {
+                                break;
+                            };
+                            local.push(scrub_one(slot_idx));
+                        }
+                        local
+                    })
+                })
+                .collect();
+            handles.into_iter().map(|h| h.join().expect("scrub worker")).collect()
+        });
+        for part in parts {
+            for (slot_idx, verdict) in part {
+                fresh[slot_idx] = Some(verdict);
+            }
+        }
+    } else {
+        for &slot_idx in &pending_indices {
+            let (idx, verdict) = scrub_one(slot_idx);
+            fresh[idx] = Some(verdict);
+        }
+    }
+
+    let (mut refusals, mut warnings, mut computed) = (Vec::new(), Vec::new(), Vec::new());
+    for (slot, verdict_opt) in slots.into_iter().zip(fresh) {
+        refusals.extend(slot.path_refusals);
+        match slot.action {
+            SlotAction::Done => {}
+            SlotAction::Cached(verdict) => {
+                refusals.extend(verdict.refusals.iter().cloned());
+                warnings.extend(verdict.warnings.iter().cloned());
+            }
+            SlotAction::Pending { path, entry, .. } => {
+                let verdict = verdict_opt.expect("pending blob scrubbed");
+                refusals.extend(verdict.refusals.iter().cloned());
+                warnings.extend(verdict.warnings.iter().cloned());
+                computed.push((path.clone(), entry.mode.clone(), entry.oid.clone(), verdict));
+            }
+        }
     }
     if cfg.require_licence {
         let has_lic = kept.keys().any(|p| !p.contains('/') && LICENCES.iter().any(|l| p.split('.').next().unwrap_or("").eq_ignore_ascii_case(l)));
@@ -711,8 +1005,7 @@ pub(crate) fn scrub_tree_with_verdicts(
 
 /// The shape classes a kept path can carry beyond the named lists: an owner path (a dash-encoded one is how a transcript
 /// folder is named), a tailnet address or name, a private-use hostname, a secret shape.
-fn scrub_path_shapes(seen: &str, path: &str, cfg: &ScrubConfig<'_>, refusals: &mut Vec<ScrubFinding>) {
-    let folded = path.to_ascii_lowercase();
+fn scrub_path_shapes(seen: &str, path: &str, folded: &str, cfg: &ScrubConfig<'_>, plan: &ScrubPlan<'_>, refusals: &mut Vec<ScrubFinding>) {
     if cfg.lists.owner_needles.iter().any(|on| contains_bytes(folded.as_bytes(), on)) {
         refusals.push(ScrubFinding::new(ScrubClass::OwnerPath, seen, "the path names this account's home path"));
     }
@@ -722,13 +1015,14 @@ fn scrub_path_shapes(seen: &str, path: &str, cfg: &ScrubConfig<'_>, refusals: &m
     if has_private_hostname_hit(path, cfg.hostname_fixtures) {
         refusals.push(ScrubFinding::new(ScrubClass::Hostname, seen, "the path carries a private-use hostname"));
     }
-    if let Some((label, _)) = cfg.lists.patterns.iter().find(|(_, rx)| rx.is_match(path)) {
+    if let Some(label) = plan.first_secret_match(path) {
         refusals.push(ScrubFinding::new(ScrubClass::Secret, seen, format!("the path matches {label:?}")));
     }
 }
 
 pub fn scrub_bytes(seen: &str, mode: &str, body: &[u8], cfg: &ScrubConfig<'_>, refusals: &mut Vec<ScrubFinding>, warnings: &mut Vec<String>) {
-    scrub_content(seen, mode, body, cfg, refusals, warnings, &[]);
+    let plan = ScrubPlan::new(cfg);
+    scrub_content_with_plan(seen, mode, body, &plan, refusals, warnings, &[]);
 }
 
 /// Scan `body` honoring caller-verified operator-approved `sites` (used by `audit_target_history`
@@ -742,14 +1036,16 @@ pub(crate) fn scrub_bytes_with_sites(
     refusals: &mut Vec<ScrubFinding>,
     warnings: &mut Vec<String>,
 ) {
-    scrub_content(seen, mode, body, cfg, refusals, warnings, sites);
+    let plan = ScrubPlan::new(cfg);
+    scrub_content_with_plan(seen, mode, body, &plan, refusals, warnings, sites);
 }
 
-fn scrub_content(
-    seen: &str, mode: &str, body: &[u8], cfg: &ScrubConfig<'_>, refusals: &mut Vec<ScrubFinding>,
+fn scrub_content_with_plan(
+    seen: &str, mode: &str, body: &[u8], plan: &ScrubPlan<'_>, refusals: &mut Vec<ScrubFinding>,
     warnings: &mut Vec<String>, sites: &[(usize, usize, usize)],
 ) {
-    let (names, needles) = (cfg.lists.names_slice(), cfg.lists.needles_slice());
+    let cfg = plan.cfg;
+    let needles = cfg.lists.needles_slice();
     let picture = if mode == "120000" { None } else { super::picture::readable(body) };
     // A refused picture is scanned whole, so what it carries is named as well.
     let body = match &picture {
@@ -763,50 +1059,127 @@ fn scrub_content(
             readable.as_slice()
         }
     };
+    let need_words = !plan.names.is_empty() || !plan.estate.is_empty() || !plan.clients.is_empty();
+    let mut folded_raw = Vec::new();
+    let mut folded_fallback = String::new();
+    let mut words = Vec::new();
+    let mut joined = String::new();
+    let mut spans = Vec::new();
+    let mut hits = Vec::new();
+    let mut needle_matches: Vec<(usize, &'static str)> = Vec::new();
+    let fmt_loc = |idx: usize| -> String {
+        if mode == "120000" {
+            format!("{seen} (link target)")
+        } else {
+            format!("{seen}:{}", idx + 1)
+        }
+    };
+
     for (idx, raw_line) in body.split(|b| *b == b'\n').enumerate() {
-        let loc = if mode == "120000" { format!("{seen} (link target)") } else { format!("{seen}:{}", idx + 1) };
-        let text = String::from_utf8_lossy(raw_line);
-        let trimmed = text.strip_suffix('\r').unwrap_or(&text);
-        let mut spans = name_spans(trimmed, names);
-        spans.retain(|&(start, end, _)| {
-            if sites.contains(&(idx + 1, start, end)) {
-                warnings.push(format!("PRIVATE_NAME collision: {loc} (reviewed source span)"));
-                return false;
+        folded_raw.clear();
+        folded_raw.extend(raw_line.iter().map(u8::to_ascii_lowercase));
+        let lossy_owned;
+        let (trimmed, folded_trimmed): (&str, &str) = match std::str::from_utf8(raw_line) {
+            Ok(s) => {
+                let t = s.strip_suffix('\r').unwrap_or(s);
+                let ft = std::str::from_utf8(folded_raw.strip_suffix(b"\r").unwrap_or(&folded_raw)).unwrap_or("");
+                (t, ft)
             }
-            true
-        });
-        for num in distinct_entries(spans) {
-            refusals.push(ScrubFinding::new(ScrubClass::PrivateName, &loc, format!("names private-name entry {num}")));
-        }
-        for num in name_hits(trimmed, &cfg.lists.estate) {
-            if cfg.estate_allowed.contains(&cfg.lists.estate[num - 1]) {
-                warnings.push(format!("ESTATE_NAME admitted: {loc} names estate-name entry {num}"));
-            } else {
-                refusals.push(ScrubFinding::new(ScrubClass::EstateName, &loc, format!("names estate-name entry {num}")));
+            Err(_) => {
+                lossy_owned = String::from_utf8_lossy(raw_line);
+                let t = lossy_owned.strip_suffix('\r').unwrap_or(&lossy_owned);
+                folded_fallback.clear();
+                folded_fallback.push_str(t);
+                folded_fallback.make_ascii_lowercase();
+                (t, folded_fallback.as_str())
+            }
+        };
+        let mut loc_cache: Option<String> = None;
+        let line_loc = |cache: &mut Option<String>| -> String { cache.get_or_insert_with(|| fmt_loc(idx)).clone() };
+
+        if need_words {
+            fill_ascii_words(folded_trimmed.as_bytes(), &mut words);
+            if !plan.names.is_empty() {
+                plan.names.spans_into(folded_trimmed, &words, &mut joined, &mut spans);
+                if !spans.is_empty() {
+                    if !sites.is_empty() {
+                        spans.retain(|&(start, end, _)| {
+                            if sites.contains(&(idx + 1, start, end)) {
+                                let loc = line_loc(&mut loc_cache);
+                                warnings.push(format!("PRIVATE_NAME collision: {loc} (reviewed source span)"));
+                                return false;
+                            }
+                            true
+                        });
+                    }
+                    hits.clear();
+                    hits.extend(spans.iter().map(|&(_, _, n)| n));
+                    if hits.len() > 1 {
+                        hits.sort_unstable();
+                        hits.dedup();
+                    }
+                    for &num in &hits {
+                        let loc = line_loc(&mut loc_cache);
+                        refusals.push(ScrubFinding::new(ScrubClass::PrivateName, loc, format!("names private-name entry {num}")));
+                    }
+                }
+            }
+            if !plan.estate.is_empty() {
+                plan.estate.hits_into(folded_trimmed, &words, &mut joined, &mut hits);
+                for &num in &hits {
+                    let loc = line_loc(&mut loc_cache);
+                    if cfg.estate_allowed.contains(&cfg.lists.estate[num - 1]) {
+                        warnings.push(format!("ESTATE_NAME admitted: {loc} names estate-name entry {num}"));
+                    } else {
+                        refusals.push(ScrubFinding::new(ScrubClass::EstateName, loc, format!("names estate-name entry {num}")));
+                    }
+                }
+            }
+            if !plan.clients.is_empty() {
+                plan.clients.hits_into(folded_trimmed, &words, &mut joined, &mut hits);
+                for &num in &hits {
+                    let loc = line_loc(&mut loc_cache);
+                    refusals.push(ScrubFinding::new(ScrubClass::ClientName, loc, format!("names client-name entry {num}")));
+                }
             }
         }
-        for num in name_hits(trimmed, &cfg.lists.clients) {
-            refusals.push(ScrubFinding::new(ScrubClass::ClientName, &loc, format!("names client-name entry {num}")));
+        if !needles.is_empty() {
+            needle_matches.clear();
+            for (num, needle, shape) in needles {
+                if contains_bytes(&folded_raw, needle) {
+                    needle_matches.push((*num, *shape));
+                }
+            }
+            if !needle_matches.is_empty() {
+                if needle_matches.len() > 1 {
+                    needle_matches.sort_unstable();
+                    needle_matches.dedup();
+                }
+                for &(num, shape) in &needle_matches {
+                    let loc = line_loc(&mut loc_cache);
+                    refusals.push(ScrubFinding::new(ScrubClass::PrivateNeedle, loc, format!("carries needle {num} ({shape})")));
+                }
+            }
         }
-        let folded = raw_line.to_ascii_lowercase();
-        for (num, shape) in needle_hits(&folded, needles) {
-            refusals.push(ScrubFinding::new(ScrubClass::PrivateNeedle, &loc, format!("carries needle {num} ({shape})")));
+        if cfg.lists.owner_needles.iter().any(|on| contains_bytes(&folded_raw, on)) {
+            let loc = line_loc(&mut loc_cache);
+            refusals.push(ScrubFinding::new(ScrubClass::OwnerPath, loc, "names this account's home path"));
         }
-        if cfg.lists.owner_needles.iter().any(|on| contains_bytes(&folded, on)) {
-            refusals.push(ScrubFinding::new(ScrubClass::OwnerPath, &loc, "names this account's home path"));
+        if has_tailnet_hit_folded(folded_trimmed, cfg.tailnet_fixtures) {
+            let loc = line_loc(&mut loc_cache);
+            refusals.push(ScrubFinding::new(ScrubClass::TailnetAddress, loc, "carries a tailnet address not in tailnet_fixture_addresses"));
         }
-        if has_tailnet_hit(trimmed, cfg.tailnet_fixtures) {
-            refusals.push(ScrubFinding::new(ScrubClass::TailnetAddress, &loc, "carries a tailnet address not in tailnet_fixture_addresses"));
+        if has_private_hostname_hit_folded(folded_trimmed, cfg.hostname_fixtures) {
+            let loc = line_loc(&mut loc_cache);
+            refusals.push(ScrubFinding::new(ScrubClass::Hostname, loc, "carries a private-use hostname not in hostname_fixtures"));
         }
-        if has_private_hostname_hit(trimmed, cfg.hostname_fixtures) {
-            refusals.push(ScrubFinding::new(ScrubClass::Hostname, &loc, "carries a private-use hostname not in hostname_fixtures"));
-        }
-        if let Some((label, _)) = cfg.lists.patterns.iter().find(|(_, rx)| rx.is_match(trimmed)) {
+        if let Some(label) = plan.first_secret_match(trimmed) {
+            let loc = line_loc(&mut loc_cache);
             let lid = line_id(raw_line);
             if let Some(why) = cfg.admitted_secrets.get(&lid) {
                 warnings.push(format!("SECRET admitted: {loc} {label} id {lid} ({SECRET_ADMIT}: {why})"));
             } else {
-                refusals.push(ScrubFinding::new(ScrubClass::Secret, &loc, format!("matches {label:?}, line id {lid}")));
+                refusals.push(ScrubFinding::new(ScrubClass::Secret, loc, format!("matches {label:?}, line id {lid}")));
             }
         }
     }
@@ -876,5 +1249,37 @@ mod tests {
             mask_sensitive("\u{0130}-\u{1e9e}-SECRET-end", &[], &secret),
             "\u{0130}-\u{1e9e}-<needle 1>-end"
         );
+    }
+
+    #[test]
+    fn default_secret_pattern_prefilters_are_exact() {
+        let patterns = fleetd_infra::regex::secret_patterns_default();
+        for (label, rx) in &patterns {
+            let pre = super::PatternPrefilter::for_regex(rx);
+            assert_ne!(pre, super::PatternPrefilter::Always, "default pattern {label:?} should have a prefilter");
+        }
+        let hex64 = "0123456789abcdef".repeat(4);
+        let samples = [
+            concat!("sk-ant-", "12345678"),
+            concat!("token sk-", "12345678901234567890"),
+            concat!("ghp_", "12345678901234567890"),
+            concat!("github_pat_", "12345678901234567890"),
+            concat!("AKIA", "1234567890ABCDEF"),
+            concat!("xoxb-", "1234567890"),
+            concat!("-----BEGIN ", "RSA PRIVATE KEY-----"),
+            concat!("eyJ", "aaaaaaaaaaaaaaaaaaaa", ".eyJ", "bbbbbbbbbbbbbbbbbbbb"),
+            concat!("Authorization: Bearer ", "1234567890abcdef"),
+            concat!("ANTHROPIC_AUTH_TOKEN=", "1234567890abcdef"),
+            hex64.as_str(),
+            "ordinary line of Rust code with no secrets",
+        ];
+        for line in samples {
+            for (label, rx) in &patterns {
+                let pre = super::PatternPrefilter::for_regex(rx);
+                if rx.is_match(line) {
+                    assert!(pre.may_match(line), "prefilter missed match for {label:?} on {line:?}");
+                }
+            }
+        }
     }
 }

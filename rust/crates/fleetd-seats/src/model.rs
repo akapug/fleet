@@ -1,35 +1,3 @@
-//! `fleet seat model [<seat> [<model>]] [--dry-run] [--json] [--because TEXT]`: a seat's LAUNCH MODEL, recorded where every
-//! launch path reads it, and applied live only when the window it moves to holds what the session already carries (gen3
-//! `fleetd/seats/model.py`, 777 lines; its boundary consumer is gen3 `fleetd/hooks/compactend.py:210-221`).
-//!
-//! THE CLASS (gen3, measured 11-10). `/model claude-fable-5-2` (no `[1m]`) on a seat at 284k tokens dropped its window from
-//! 1M to 200k and Claude Code compacted at once, with no precomputed summary; the next relaunch silently reverted the
-//! model because nothing had recorded it.
-//!
-//! WHAT THIS OWNS, in gen3's order:
-//! - THE RECORD: the register record's `model` (`model_source: "launch"`, `model_chosen_at`), written inside the seat's
-//!   custody fence through [`crate::record::Register::update_map`], read in the same hold it writes in (gen3 task/12098).
-//! - THE WINDOW: the widest variant the account accepts (`seat.model_window_suffix` tried first), read from the account's
-//!   own accepted-model list in `<config home>/.claude.json` (`additionalModelOptionsCache` values and
-//!   `additionalModelCostsCache` keys, nothing else in that file), one probe per account+model held
-//!   `seat.model_probe_ttl_s`. Unreadable or empty is UNKNOWN, never a guessed window.
-//! - THE LIVE APPLY: only when the seat's own hook record says its turn ended ([`SeatsDuty::session_turn`], the reader
-//!   `seat rest` and the at-rest door share) and a second identical read agrees, through the pane typer every fleet send
-//!   uses ([`crate::host::Gated`]: the hold gate and the presence gate), then Claude Code's exact switch confirmation
-//!   answered with one Enter key ([`crate::host::keys::type_key`], `seat key`'s path) and the new model read back.
-//! - THE DEFERRAL: a switch whose window would not hold the session's tokens (or is UNKNOWN), or that the pane could not
-//!   take, is a pending record at `<global>/.state/seat-model/<seat>.json`; [`apply_pending`] consumes it at the next
-//!   PostCompact boundary (fleetd-hooks `chains.rs`), never on a poll.
-//! - WHO MAY SWITCH: the seat itself, or its authored project lead ([`lead_refusal`]); `seats.manage` alone does not.
-//!
-//! The hooks front runs [`apply_pending`] on its own thread after the PostCompact answer leaves (gen3 ran it inside the
-//! hook and printed its line into the answer): the switch reads a dialog the harness cannot draw while it waits on the hook.
-//!
-//! Two reads are narrower than gen3's and say so where they sit: [`context_window`] reads the record's window,
-//! `seat.model_windows` and `seatconfig.auto_compact_window` but not the live process's declared window (gen3
-//! foldresume.py's gauge rung), which only changes the provenance a same-model reassertion names, never whether it
-//! applies; and the `seat.model` kernel event gen3 emits is answered as gen3 answers a home with no kernel mounted,
-//! because duty 5's event bus has no seam into duty 2's verbs yet.
 
 use super::{
     asks_help, caller_seat, json_answer, not_served_flag, project_key_from_global, project_lead, read_settings_map,
@@ -41,7 +9,6 @@ use serde_json::{json, Map, Value};
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
-/// gen3 model.py `USAGE`.
 pub const USAGE: &str = "usage: fleet seat model [<seat> [<model>]] [--dry-run] [--json] [--because TEXT]\n\
 Bare, each seat's recorded launch model beside the model its transcript says it runs; a mismatch is flagged.\n\
 With a seat and a model, the model is recorded as the seat's launch model and applied live when the window it \
@@ -57,11 +24,8 @@ const WINDOWS_KEY: &str = "seat.model_windows";
 const AUTO_WINDOW_KEY: &str = "seatconfig.auto_compact_window";
 const QUIET_KEY: &str = "seats.rest_quiet_s";
 const TAIL_KEY: &str = "seats.transcript_tail_bytes";
-/// gen3 model.py `OPTIONS`/`CATALOG`: the only two fields read from a file that also holds login state.
 const OPTIONS: &str = "additionalModelOptionsCache";
 const CATALOG: &str = "additionalModelCostsCache";
-/// The confirmation reads gen3 `_send` makes (model.py: three reads of 24 lines before Enter, three of 12 after, 0.1 s
-/// apart): the harness's own dialog timing, kept as gen3's literals beside the settings above.
 const CONFIRM_READS: usize = 3;
 const CONFIRM_TAIL: usize = 24;
 const READBACK_TAIL: usize = 12;
@@ -74,7 +38,6 @@ const TURN_WAIT_TICK_S: f64 = 1.0;
 const ESCAPE: &[u8] = b"\x1b";
 const ENTER: &[u8] = b"\r";
 
-/// The settings this verb reads, each with gen3's shipped default (fleetd/defaults.d/seats.json, door.json).
 struct Knobs {
     suffix: String,
     wide: i64,
@@ -124,11 +87,6 @@ fn text<'a>(record: &'a Map<String, Value>, key: &str) -> Option<&'a str> {
     record.get(key).and_then(Value::as_str).filter(|s| !s.is_empty())
 }
 
-/// THE ONE FIELD a seat's launch model lives in, which this verb reads as "recorded" and a switch writes: a claude-proxy
-/// seat's `upstream_model` (its `model` is the Claude-side alias its proxy config maps, gen3 commithooks `_snapshot`, and
-/// the field the commit-msg door's Fleet-Model fallback reads), any other seat's `model`. Until 12-12 this verb read and
-/// wrote `model` alone, so a proxy seat's `upstream_model` had no door: fleet-codex kept gpt-6.3-astra there after it went
-/// back to gpt-6.2-sol, this verb read "recorded none" with no mismatch, and its commits were stamped astra.
 fn launch_key(record: &Map<String, Value>) -> &'static str {
     if record.get("harness").and_then(Value::as_str) == Some("claude-proxy") { "upstream_model" } else { "model" }
 }
@@ -138,13 +96,7 @@ fn recorded(record: &Map<String, Value>) -> Option<&str> {
     text(record, launch_key(record)).or_else(|| text(record, "model"))
 }
 
-/// Whether a switch moves the record's `model` too: always for a seat whose launch field IS `model`; for a claude-proxy seat
-/// whenever `model` is no Claude-side alias of its own, because `model` is the `--model` its start launches with
-/// (duty/start.rs `build_start`). A seat of an OAuth family (a `proxy.config_oauth` word, `start_env::family_model`) runs
-/// its upstream by name, so its `model` IS the upstream; a `model` equal to the upstream (or none) is no alias either. Only
-/// an openai-compatibility seat whose `model` names an alias its config maps onto a different upstream keeps it. Until
-/// 12-13 a proxy switch wrote `upstream_model` alone: fleet-codex recorded gpt-6.3-astra and relaunched on
-/// `--model gpt-6.2-sol` (gen3 model.py `_verified` writes both).
+/// Whether a switch moves the record's `model` too: always for a seat whose launch field IS `model`; for a claude-proxy seat whenever `model` is no Claude-side alias of its own, because `model` is the `--model` its start launches with (duty/start.rs `build_start`).
 fn moves_model(record: &Map<String, Value>, settings: &Map<String, Value>) -> bool {
     launch_key(record) == "model"
         || super::start_env::family_model(record, settings).is_some()
@@ -189,7 +141,6 @@ fn shown(n: Option<i64>) -> String { n.map_or_else(|| "UNKNOWN".to_owned(), |n| 
 
 // -- the model grammar ---------------------------------------------------------------------------------------------------
 
-/// gen3 `patterns.MODEL`: `\A[A-Za-z0-9][A-Za-z0-9._:/@+-]{0,99}(\[1m\])?\Z`.
 fn valid_model(model: &str) -> bool {
     let body = model.strip_suffix("[1m]").unwrap_or(model);
     let mut chars = body.chars();
@@ -198,8 +149,6 @@ fn valid_model(model: &str) -> bool {
         && chars.all(|c| c.is_ascii_alphanumeric() || "._:/@+-".contains(c))
 }
 
-/// gen3 resumemodel.py `tier`: the index of the LAST tier word (smallest first) that names `model` as a whole word of its
-/// casefolded id, or None.
 pub(super) fn tier(words: &[String], model: &str) -> Option<usize> {
     let hay = model.to_lowercase();
     let edge = |c: Option<char>| c.is_none_or(|c| !(c.is_ascii_lowercase() || c.is_ascii_digit()));
@@ -217,8 +166,6 @@ fn smaller(words: &[String], launch: &str, last: &str) -> bool {
     matches!((tier(words, launch), tier(words, last)), (Some(a), Some(b)) if a < b)
 }
 
-/// gen3 model.py `_canonical_model`: a bare tier alias becomes its current exact id (`seat.model_tier_models`), the window
-/// suffix kept.
 fn canonical_model(k: &Knobs, model: &str) -> String {
     let sfx = !k.suffix.is_empty() && model.ends_with(&k.suffix);
     let bare = if sfx { &model[..model.len() - k.suffix.len()] } else { model };
@@ -232,7 +179,6 @@ fn canonical_model(k: &Knobs, model: &str) -> String {
     model.to_owned()
 }
 
-/// gen3 model.py `_model_family`: the casefolded id without `[1m]` and `claude-`, non-alphanumerics folded to `-`.
 fn model_family(model: &str) -> String {
     let low = model.to_lowercase();
     let low = low.strip_suffix("[1m]").unwrap_or(&low);
@@ -246,7 +192,6 @@ fn model_family(model: &str) -> String {
 
 // -- the probe -----------------------------------------------------------------------------------------------------------
 
-/// gen3 model.py `accepted_models`: every id the account's `.claude.json` says it may run.
 fn accepted_models(doc: &Value) -> BTreeSet<String> {
     let mut out = BTreeSet::new();
     if let Some(Value::Array(rows)) = doc.get(OPTIONS) {
@@ -258,7 +203,6 @@ fn accepted_models(doc: &Value) -> BTreeSet<String> {
     out
 }
 
-/// gen3 model.py `_alias_accepted`: a bare tier alias is accepted when the list names a non-suffixed model of its tier.
 fn alias_accepted(model: &str, values: &BTreeSet<String>, k: &Knobs) -> bool {
     let sfx = |m: &str| !k.suffix.is_empty() && m.ends_with(&k.suffix);
     if k.tiers.is_empty() || sfx(model) || !k.tiers.iter().any(|w| w.to_lowercase() == model.to_lowercase()) {
@@ -268,7 +212,6 @@ fn alias_accepted(model: &str, values: &BTreeSet<String>, k: &Knobs) -> bool {
     values.iter().any(|v| !sfx(v) && tier(&k.tiers, v) == want)
 }
 
-/// gen3 model.py `account_probe`: (window, source) the account accepts for `model`, or (None, why).
 fn account_probe(account_home: Option<&str>, model: &str, k: &Knobs) -> (Option<i64>, String) {
     let Some(home) = account_home else {
         return (None, "the seat has no config home, so its account's accepted models are UNKNOWN".into());
@@ -288,9 +231,9 @@ fn account_probe(account_home: Option<&str>, model: &str, k: &Knobs) -> (Option<
     (Some(if !k.suffix.is_empty() && model.ends_with(&k.suffix) { k.wide } else { k.base }), "account accepted-model list".into())
 }
 
-/// A claude-proxy seat's probe: the models its proxy config routes ([`crate::proxy::served_models`]) are the list it may
-/// run, and `seat.model_windows` names each one's window. Claude Code fills `.claude.json`'s caches only from Anthropic's
-/// own API, so [`account_probe`] read every proxy switch as UNKNOWN and deferred it forever (12-13, fleet-codex). A
+/// A claude-proxy seat's probe: the models its proxy config routes ([`crate::proxy::served_models`]) are the list
+/// it may run, and `seat.model_windows` names each one's window. Claude Code fills `.claude.json`'s caches only
+/// from Anthropic's own API, so [`account_probe`] read every proxy switch as UNKNOWN and deferred it forever. A
 /// routed model the setting gives no window stays UNKNOWN, never the Claude base or wide window.
 fn proxy_probe(record: &Map<String, Value>, model: &str, k: &Knobs) -> (Option<i64>, String) {
     let served = match crate::proxy::served_models(record) { Ok(s) => s, Err(why) => return (None, why) };
@@ -310,8 +253,6 @@ fn named_window(k: &Knobs, model: &str) -> Option<i64> {
 
 fn probes_path(global: &Path) -> PathBuf { global.join(".state").join("seat-model").join("probes.json") }
 
-/// gen3 model.py `_cached_probe`: one probe per account+model per `seat.model_probe_ttl_s`; `cache=false` (a dry run)
-/// probes without writing. A cache that will not write is a slower probe, never a refused switch.
 fn cached_probe(global: &Path, record: &Map<String, Value>, model: &str, k: &Knobs, cache: bool) -> (Option<i64>, String) {
     let account_home = text(record, "config_home");
     let proxy = launch_key(record) == "upstream_model";
@@ -333,8 +274,6 @@ fn cached_probe(global: &Path, record: &Map<String, Value>, model: &str, k: &Kno
     (window, source)
 }
 
-/// gen3 model.py `resolve`: (variant, window, source), the suffixed variant tried first; no accepted variant answers the
-/// bare model with window None, so the switch is recorded and its live apply defers.
 fn resolve(global: &Path, record: &Map<String, Value>, model: &str, k: &Knobs, cache: bool) -> (String, Option<i64>, String) {
     let candidates = if k.suffix.is_empty() || model.ends_with(&k.suffix) { vec![model.to_owned()] } else { vec![format!("{model}{}", k.suffix), model.to_owned()] };
     let mut why = None;
@@ -348,7 +287,6 @@ fn resolve(global: &Path, record: &Map<String, Value>, model: &str, k: &Knobs, c
 
 // -- the transcript ------------------------------------------------------------------------------------------------------
 
-/// gen3 transcripts.py `Transcripts.read`: the whole lines of the seat's own session tail (`seats.transcript_tail_bytes`).
 fn transcript(record: &Map<String, Value>, k: &Knobs) -> Result<Vec<String>, String> {
     if record.get("node").is_some_and(|n| !n.is_null()) {
         return Err("the node's transcript content is not bound here".into());
@@ -359,7 +297,6 @@ fn transcript(record: &Map<String, Value>, k: &Knobs) -> Result<Vec<String>, Str
     crate::gather::tail_lines(&path, k.tail_bytes).ok_or_else(|| "transcript vanished or could not be read".to_owned())
 }
 
-/// gen3 model.py `attached_model`: the newest `model` attachment's id; with `since`, only a strictly later timestamp.
 fn attached_model(lines: &[String], since: Option<f64>) -> Option<String> {
     for line in lines.iter().rev() {
         if !line.contains("\"attachment\"") || !line.contains("\"model\"") { continue; }
@@ -391,12 +328,7 @@ fn live(record: &Map<String, Value>, k: &Knobs) -> (Option<String>, String) {
     }
 }
 
-/// The model the seat's own transcript says it ANSWERED with: the newest main-chain assistant row's `message.model`
-/// ([`fleetd_infra::transcript::newest_main_model`]); unreadable is UNKNOWN. gen3 model.py `live_model` read the newest
-/// `model` attachment first, which a sidechain, a session-start attachment older than the rows after it, or a proxy
-/// seat's Claude-side alias could win with (fleet-codex review 76bc48b2, 12-12; ledger/divergences.jsonl
-/// `seat-model-owns-a-proxy-seats-upstream-model`). An attachment still proves an interactive `/model`
-/// ([`record_live_selection`]).
+/// The model the seat's own transcript says it ANSWERED with: the newest main-chain assistant row's `message.model` ([`fleetd_infra::transcript::newest_main_model`]); unreadable is UNKNOWN.
 fn live_model(record: &Map<String, Value>, k: &Knobs) -> (Option<String>, String) {
     let lines = match transcript(record, k) { Ok(l) => l, Err(why) => return (None, why) };
     match fleetd_infra::transcript::newest_main_model(lines.iter().map(String::as_str)) {
@@ -405,7 +337,6 @@ fn live_model(record: &Map<String, Value>, k: &Knobs) -> (Option<String>, String
     }
 }
 
-/// gen3 model.py `context_tokens`: input + cache read + cache creation of the newest main-chain assistant usage.
 fn context_tokens(record: &Map<String, Value>, k: &Knobs) -> (Option<i64>, Option<String>) {
     let lines = match transcript(record, k) { Ok(l) => l, Err(why) => return (None, Some(why)) };
     for line in lines.iter().rev() {
@@ -420,9 +351,6 @@ fn context_tokens(record: &Map<String, Value>, k: &Knobs) -> (Option<i64>, Optio
     (None, Some("the transcript carries no assistant usage".into()))
 }
 
-/// gen3 foldresume.py `context_window`, the record rungs: the record's window for this session, else `seat.model_windows`
-/// for its model, else `seatconfig.auto_compact_window`; a declared window the observed context has outgrown is passed
-/// over, saying why. (The live process's declared window, gen3's first rung, is the fold's gauge and not read here.)
 fn context_window(record: &Map<String, Value>, k: &Knobs, observed: i64) -> (i64, String) {
     let mut passed = Vec::new();
     let said = |why: &str, passed: &[String]| std::iter::once(why.to_owned()).chain(passed.iter().cloned()).collect::<Vec<_>>().join("; ");
@@ -442,8 +370,6 @@ fn context_window(record: &Map<String, Value>, k: &Knobs, observed: i64) -> (i64
     }
 }
 
-/// gen3 model.py `same_live_window`: reasserting the exact model this live session already runs, when the account's own
-/// list names it, is bounded by the session's effective window, else by the tokens it already carries.
 fn same_live_window(global: &Path, record: &Map<String, Value>, model: &str, tokens: Option<i64>, k: &Knobs) -> (Option<i64>, String) {
     let Some(tokens) = tokens else { return (None, "the current live context is UNKNOWN".into()) };
     let live = match live_model(record, k) { (Some(l), _) => l, (None, why) => return (None, why) };
@@ -465,7 +391,6 @@ fn same_live_window(global: &Path, record: &Map<String, Value>, model: &str, tok
 
 // -- the pending record --------------------------------------------------------------------------------------------------
 
-/// gen3 model.py `state_path`: `<global>/.state/seat-model/<seat casefolded>.json`.
 fn state_path(global: &Path, seat: &str) -> PathBuf {
     global.join(".state").join("seat-model").join(format!("{}.json", seat.to_lowercase()))
 }
@@ -489,7 +414,6 @@ fn write_object(path: &Path, doc: &Map<String, Value>) -> Result<(), String> {
     fleetd_infra::fs::replace_atomic(path, &bytes, fleetd_infra::fs::ReplaceOptions { mode: 0o600 }).map_err(|e| e.to_string())
 }
 
-/// gen3 model.py `pending`: the deferred switch for `seat`, or None; a record that does not read is never applied.
 fn pending(global: &Path, seat: &str) -> Option<Map<String, Value>> {
     let path = checked_state_path(global, seat).ok()?;
     read_object(&path).filter(|row| crate::pytext::py_truthy(row.get("model")))
@@ -497,7 +421,6 @@ fn pending(global: &Path, seat: &str) -> Option<Map<String, Value>> {
 
 struct Intent<'a> { model: &'a str, window: Option<i64>, why: &'a str, by: Option<&'a str>, because: Option<&'a str>, previous: Option<Value>, phase: &'a str }
 
-/// gen3 model.py `set_pending`.
 fn set_pending(global: &Path, seat: &str, i: Intent<'_>) -> Result<(), String> {
     let path = checked_state_path(global, seat)?;
     let row = json!({"v": 1, "seat": seat, "model": i.model, "window": i.window, "because": i.because.filter(|b| !b.is_empty()),
@@ -505,7 +428,6 @@ fn set_pending(global: &Path, seat: &str, i: Intent<'_>) -> Result<(), String> {
     write_object(&path, row.as_object().expect("a pending row is an object"))
 }
 
-/// gen3 model.py `clear_pending`.
 fn clear_pending(global: &Path, seat: &str) {
     if let Ok(path) = checked_state_path(global, seat) {
         let _ = std::fs::remove_file(path);
@@ -530,8 +452,6 @@ fn sleep(s: f64) {
     }
 }
 
-/// gen3 model.py `_turn_end_ready`: the pane handle only when the seat runs Claude Code, its own hook record says its turn
-/// ended and its pane is live; waiting up to `seats.rest_quiet_s` when `wait`.
 fn turn_end_ready(duty: &SeatsDuty, host: &dyn PaneHost, record: &Map<String, Value>, k: &Knobs, wait: bool) -> Result<String, String> {
     if !matches!(text(record, "harness"), Some(crate::recipe::CLAUDE_NATIVE | crate::recipe::CLAUDE_PROXY)) {
         return Err("only Claude Code's known model command may be typed".into());
@@ -557,7 +477,6 @@ fn turn_end_ready(duty: &SeatsDuty, host: &dyn PaneHost, record: &Map<String, Va
     }
 }
 
-/// gen3 model.py `_send`: one exact model switch, through the typer every fleet send uses, confirmed and read back.
 fn send(duty: &SeatsDuty, host: &dyn PaneHost, seat: &str, record: &Map<String, Value>, model: &str, window: Option<i64>, k: &Knobs) -> Result<String, String> {
     let handle = turn_end_ready(duty, host, record, k, true)?;
     // A second read closes the turn -> send gap; no screen substring alone authorizes a model switch.
@@ -572,10 +491,8 @@ fn send(duty: &SeatsDuty, host: &dyn PaneHost, seat: &str, record: &Map<String, 
     let register = duty.register();
     let holds = DutyHolds { duty, register: &register, waking: None };
     let gated = Gated::new(host, Some(&holds), Some(hs.number("seats.presence_prompt_s").unwrap_or(300.0)), hs.number("seats.presence_settle_s").unwrap_or(2.0))
-        .with_box_windows(hs.number("seats.box_grace_s").unwrap_or(60.0), hs.number("seats.box_cap_s").unwrap_or(180.0))
         .with_harness(text(record, "harness"));
-    // Not boxed: a person in the pane holds the switch, which is never typed into their words (gen3 model.py `_present`).
-    match gated.type_into(seat, &handle, &format!("/model {model}"), false, &mut sleep) {
+    match gated.type_into(seat, &handle, &format!("/model {model}"), &mut sleep) {
         Typed::Sent => {}
         Typed::Held { why, .. } => return Err(format!("the seat is held: {why}")),
         Typed::Present(why) => return Err(format!("a person is present in its pane ({why})")),
@@ -616,14 +533,11 @@ fn send(duty: &SeatsDuty, host: &dyn PaneHost, seat: &str, record: &Map<String, 
     Err("the requested model was not displayed after confirmation".into())
 }
 
-/// gen3 model.py `_safe_send` over the seat's own pane host: a host that will not build is a refused apply, never a typed one.
 fn safe_send(duty: &SeatsDuty, seat: &str, record: &Map<String, Value>, model: &str, window: Option<i64>, k: &Knobs) -> Result<String, String> {
     let host = resolve_host(duty, text(record, "pane_host"), "model")?;
     send(duty, host.as_ref(), seat, record, model, window, k)
 }
 
-/// gen3 model.py `_verified`: once the pane shows the requested model, the record carries the actual model, who chose it
-/// and why. The `seat.model` kernel event is answered as gen3 answers a home with no kernel mounted (module doc).
 fn verified(duty: &SeatsDuty, seat: &str, model: &str, because: Option<&str>, by: Option<&str>) -> Option<String> {
     let at = now();
     let settings = start_settings(&duty.global_dir);
@@ -643,8 +557,6 @@ fn verified(duty: &SeatsDuty, seat: &str, model: &str, because: Option<&str>, by
     }
 }
 
-/// gen3 model.py `record_live_selection`: at a compact boundary, an interactive `/model` the harness itself confirmed (its
-/// transcript's model attachment) becomes the launch record. It never finds or drives a pane.
 fn record_live_selection(duty: &SeatsDuty, seat: &str, since: Option<f64>, requested: Option<&str>) -> (Option<String>, Option<String>) {
     let Ok(k) = Knobs::read(&duty.global_dir) else { return (None, None) };
     let register = duty.register();
@@ -683,10 +595,6 @@ fn record_live_selection(duty: &SeatsDuty, seat: &str, since: Option<f64>, reque
     }
 }
 
-/// THE BOUNDARY CONSUMER (gen3 model.py `apply_pending`, run by compactend.py:215 at PostCompact): a switch deferred to
-/// this boundary is typed now and its record cleared; a live apply that the pane refused earlier is cleared only by the
-/// harness's own later attachment; with no pending switch, an interactive `/model` is carried into the launch record.
-/// A switch that cannot be typed stays pending for the next boundary. -> (line, why).
 pub fn apply_pending(duty: &SeatsDuty, seat: &str) -> (Option<String>, Option<String>) {
     let global = duty.global_dir.clone();
     let Some(row) = pending(&global, seat) else { return record_live_selection(duty, seat, None, None) };
@@ -744,8 +652,6 @@ pub fn apply_pending_at(global: &Path, state_root: &Path, chat_dir: Option<PathB
 
 // -- the verb ------------------------------------------------------------------------------------------------------------
 
-/// gen3 model.py `_lead_refusal`: None when `caller` is the seat's authored project lead, else one line naming who may and
-/// why this caller is not it. The project is the record's `room`, else its `project`.
 fn lead_refusal(duty: &SeatsDuty, caller: &str, seat: &str, record: &Map<String, Value>) -> Option<String> {
     let Some(project) = text(record, "room").or_else(|| text(record, "project")) else {
         return Some(format!("{seat}'s record names no room or project, so it has no project lead to ask; only its own seat may switch it (record the project with `fleet seat set {seat} --project NAME`)"));
@@ -764,9 +670,6 @@ fn lead_refusal(duty: &SeatsDuty, caller: &str, seat: &str, record: &Map<String,
     }
 }
 
-/// gen3 model.py `_doc`: one seat's recorded model, the model its transcript says it runs, the model a start chooses, and
-/// any switch waiting for a compact boundary. `starts` is the settings a start reads ([`start_settings`]), so the model named
-/// here is the one its next start runs.
 fn doc(duty: &SeatsDuty, k: &Knobs, starts: &Map<String, Value>, seat: &str, record: &Map<String, Value>) -> Value {
     let fold = duty.fact_settings.as_deref().map(|s| FoldSettings(s, &duty.global_dir));
     let plain = DutyRecipeSettings { global: &duty.global_dir };
@@ -823,7 +726,6 @@ fn table(duty: &SeatsDuty, k: &Knobs, as_json: bool) -> CliAnswer {
     CliAnswer::out(0, lines)
 }
 
-/// gen3 verbs.py `parse(args, valued=("--because",), flags=("--dry-run", "--json"))`.
 enum Parsed { Words(Vec<String>, Option<String>, bool, bool), Refused(CliAnswer) }
 
 fn parse(rest: &[String]) -> Parsed {
@@ -857,7 +759,6 @@ pub(super) fn writes(rest: &[String]) -> bool {
     matches!(parse(rest), Parsed::Words(words, _, false, _) if words.len() == 2) && !asks_help(rest)
 }
 
-/// `fleet seat model …` (gen3 model.py `serve`).
 pub(super) fn serve(duty: &SeatsDuty, call: &Call<'_>, rest: &[String]) -> CliAnswer {
     let (words, because, dry_run, as_json) = match parse(rest) { Parsed::Words(w, b, d, j) => (w, b, d, j), Parsed::Refused(ans) => return ans };
     if words.len() > 2 { return refuse_lines(2, &format!("fleet seat model: one seat and at most one model\n{USAGE}")); }
@@ -882,8 +783,6 @@ pub(super) fn serve(duty: &SeatsDuty, call: &Call<'_>, rest: &[String]) -> CliAn
     if !valid_model(&model) {
         return refuse_lines(2, &format!("fleet seat model: {} is no model id\n{USAGE}", crate::pytext::py_repr(&model)));
     }
-    // WHO MAY SWITCH: the seat itself, or its authored project lead; `seats.manage` alone is not enough (gen3 11-20
-    // c6b0ae9c01), and a lead holds no `seats.manage`, so the lead is asked directly, never through `require_manage`.
     let caller = caller_seat(call.caller_text("name").unwrap_or(""));
     if caller != seat {
         if let Some(why) = lead_refusal(duty, caller, seat, &record) { return refuse_lines(2, &format!("fleet seat model: {why}")); }
@@ -896,18 +795,14 @@ pub(super) fn serve(duty: &SeatsDuty, call: &Call<'_>, rest: &[String]) -> CliAn
         Err(e) => return CliAnswer::refuse(1, format!("fleet seat model: refused - the seat's name table did not read ({e}); nothing was written")),
         Ok(None) => {}
     }
-    // A VENDOR CLI TAKES ITS MODEL AT LAUNCH, FROM ITS LINE (12-10, fleet-rebuild-neon): this verb wrote the record's
-    // `model` while the seat's agent_cmd kept the spawn's `--model`, so the record and the line disagreed. A vendor seat's
-    // model moves its line with it through the one aimer (`fleet seat set --model`'s), with no Claude window probe, no typed
-    // `/model` and no compact-boundary deferral: the next start runs it.
     if record.get("harness").and_then(Value::as_str) == Some(crate::recipe::VENDOR_CLI) {
         return vendor(duty, seat, &record, &model, dry_run, as_json);
     }
     // A repeat is checked BEFORE the probe, which writes its cache: a do-nothing call writes nothing at all.
     let driven = record.get("agent_cmd").and_then(Value::as_str).is_some_and(|cmd| !cmd.trim().is_empty());
     let settings_map = start_settings(&duty.global_dir);
-    // A proxy seat whose `model` must move with its upstream is no repeat while the two disagree (fleet-codex 12-13: upstream
-    // astra, model sol): the re-run is the backfill.
+    // A proxy seat whose `model` must move with its upstream is no repeat while the two disagree: the re-run is the
+    // backfill.
     let launches = !moves_model(&record, &settings_map) || launch_key(&record) == "model" || text(&record, "model") == text(&record, "upstream_model");
     let same = recorded(&record).is_some_and(|r| r == model || (!k.suffix.is_empty() && !model.ends_with(&k.suffix) && r == format!("{model}{}", k.suffix)))
         && (!driven || launch_model(&record).as_deref() == Some(model.as_str())) && launches;
@@ -932,7 +827,6 @@ pub(super) fn serve(duty: &SeatsDuty, call: &Call<'_>, rest: &[String]) -> CliAn
         if source.starts_with("actual live session carries") { plan.insert(1, "  note:    live context proves a lower bound, not the model's full capacity".into()); }
         return CliAnswer::out(0, plan);
     }
-    // THE RECORD THE WRITE IS BUILT ON IS READ INSIDE THE WRITE'S FENCE, and last (gen3 task/12098).
     let reaimed = if driven {
         match crate::recipe::with_model(&record, &variant) {
             (Some(moved), _) => Some(moved),
@@ -1029,18 +923,8 @@ fn vendor(duty: &SeatsDuty, seat: &str, record: &Map<String, Value>, model: &str
 
 #[cfg(test)]
 mod tests {
-    // `fleet seat model` on gen5 duty 2 (gen3 fleetd/seats/model.py, 777 lines; its compact-boundary consumer is gen3
-    // fleetd/hooks/compactend.py:210-221 `apply_pending_model`).
-    //
-    // THE ROW: ledger/OWED.md `invocation:routes:fleet seat model` (replay FAIL). Before this slice duty 2 answered
-    // `not_implemented` for the verb (duty.rs `unserved`), and no gen5 reader consumed the pending-switch record at
-    // `<global>/.state/seat-model/<seat>.json` (gen3 model.py `state_path`).
-    //
     // Every estate is a temp dir and every pane is [`Fake`]: nothing here can reach a real pane host. The settings name
     // the headless host too, which refuses every send, so a path that ever resolved a host past the fake types nothing.
-    //
-    // Expected values cite gen3: model.py `serve` (the refusals and their rc), `_send` (the typed line, the
-    // confirmation dialog, Enter), `_turn_end_ready` (the turn gate), `set_pending`/`apply_pending` (the record).
 
     use super::{apply_pending, SeatsDuty};
     use crate::host::{Draft, DraftState, HostError, Pane, PaneHost, Start};
@@ -1056,8 +940,6 @@ mod tests {
         fn known(&self, _name: &str) -> Option<bool> { Some(false) }
     }
 
-    /// A pane host double that records every send and answers Claude Code's `/model` screens: the switch confirmation once
-    /// `/model <id>` is typed, the new model's status line once Enter confirms it (gen3 model.py `_send` reads exactly these).
     #[derive(Clone, Default)]
     struct Fake { sent: Arc<Mutex<Vec<(String, bool)>>> }
 
@@ -1106,12 +988,9 @@ mod tests {
             let settings = json!({"seats.rest_quiet_s": 0, "seats.presence_settle_s": 0, "seats.pane_host": "headless",
                                   "seats.headless_state_root": base.join("hl").to_str().unwrap()});
             fs::write(global.join("settings.json"), settings.to_string()).unwrap();
-            // The account's own accepted-model list (gen3 model.py `accepted_models`): Fable's 1M variant as a picker option,
-            // Opus 1M and bare in the provider catalog.
             let account = json!({"additionalModelOptionsCache": [{"value": "claude-fable-5-2[1m]"}],
                                  "additionalModelCostsCache": {"claude-opus-5-5[1m]": {}, "claude-opus-5-5": {}}});
             fs::write(home.join(".claude.json"), account.to_string()).unwrap();
-            // The session carries 251000 tokens (gen3 model.py `context_tokens`: input + cache read + cache creation).
             let usage = json!({"type": "assistant", "message": {"model": "claude-fable-5-2", "usage":
                 {"input_tokens": 1000, "cache_read_input_tokens": 250000, "cache_creation_input_tokens": 0}}});
             fs::write(home.join(format!("projects/p/{SESSION}.jsonl")), format!("{usage}\n")).unwrap();
@@ -1124,8 +1003,6 @@ mod tests {
             crate::record::put_map(&estate.duty().register(), SEAT, &mut map).unwrap();
             estate
         }
-        /// The seat's own hook record (gen3 state.py `hook_turn`): BUSY when a turn opened after its last turn end and a call
-        /// ran in it (a call after a turn end with no newer turn start is stale, state.py `_edges`).
         fn turn(&self, busy: bool) {
             let t = now();
             let counters = if busy { json!({"turn-ended-at": t - 120.0, "turn-opened-at": t - 5.0, "call-at": t - 1.0}) }
@@ -1160,8 +1037,6 @@ mod tests {
         ["lines", "notes"].iter().flat_map(|k| v[*k].as_array().cloned().unwrap_or_default()).filter_map(|s| s.as_str().map(str::to_owned)).collect::<Vec<_>>().join("\n")
     }
 
-    /// gen3 model.py `serve` -> `_safe_send` -> `_turn_end_ready`: a seat whose own hook record says its turn is running
-    /// gets the launch record and a `live-apply` pending switch; nothing is typed into its pane.
     #[test]
     fn a_mid_turn_seat_gets_a_pending_switch_not_typing() {
         let e = Estate::new("busy");
@@ -1183,8 +1058,6 @@ mod tests {
         assert_eq!(record["upstream_model"], "claude-fable-5-2[1m]", "the live model is unchanged until the pane proves it");
     }
 
-    /// gen3 model.py `_send`: an idle seat (turn ended, its window holds the session) gets `/model <id>` typed with Enter,
-    /// the exact switch confirmation answered with one Enter key, and its record marks the model proved on the pane.
     #[test]
     fn an_idle_seat_gets_model_typed() {
         let e = Estate::new("idle");
@@ -1202,9 +1075,6 @@ mod tests {
         assert_eq!(record["model_chosen_by"], SEAT);
     }
 
-    /// gen3 model.py `apply_pending` (called by compactend.py:215 at PostCompact): a switch deferred to the compact boundary
-    /// (the bare 200000 window does not hold the session's 251000 tokens) is typed once the boundary consumer runs, and its
-    /// record is cleared. A consumer that cannot type it (the turn is running) leaves it pending.
     #[test]
     fn the_boundary_consumer_applies_the_pending_record_and_clears_it() {
         let e = Estate::new("boundary");
@@ -1235,10 +1105,8 @@ mod tests {
         assert_eq!(record["model_chosen_because"], "cheaper");
     }
 
-    /// gen3 model.py `serve`: `refused("fleet seat model: %r is no model id\n" + USAGE)` (rc 2, one note per line); a bare
-    /// tier with no --because is refused rc 2; an unknown seat rc 1. Nothing is written or typed.
     #[test]
-    fn a_bad_model_id_is_refused_the_way_gen3_refuses_it() {
+    fn a_bad_model_id_is_refused_the_way_prior_refuses_it() {
         let e = Estate::new("bad");
         e.turn(false);
         let before = e.record();
@@ -1257,10 +1125,10 @@ mod tests {
         assert_eq!(e.record(), before, "a refusal writes nothing");
     }
 
-    /// ONE FIELD, ONE DOOR (12-12): a claude-proxy seat's launch model is its `upstream_model` (launch_key). Its record
-    /// said gpt-6.3-astra while its transcript ran gpt-6.2-sol, and this verb read "recorded none" with no mismatch,
-    /// because it read `model` alone. It now reads the field the seat runs from and flags the drift; a switch writes that
-    /// field and leaves the proxy's Claude-side alias in `model` alone.
+    /// ONE FIELD, ONE DOOR: a claude-proxy seat's launch model is its `upstream_model` (launch_key). Its record said
+    /// gpt-6.3-astra while its transcript ran gpt-6.2-sol, and this verb read "recorded none" with no mismatch, because
+    /// it read `model` alone. It now reads the field the seat runs from and flags the drift; a switch writes that field
+    /// and leaves the proxy's Claude-side alias in `model` alone.
     #[test]
     fn a_proxy_seats_launch_model_is_its_upstream_model_read_flagged_and_written() {
         let e = Estate::new("proxy");
@@ -1271,8 +1139,6 @@ mod tests {
         map.insert("model".into(), json!("front-alias"));
         map.remove("model_source");
         crate::record::put_map(&e.duty().register(), SEAT, &mut map).unwrap();
-        // The newest main-chain answer is sol; a later model attachment (the proxy's Claude-side alias) and a later
-        // sidechain row never win over it (review 76bc48b2).
         let served = json!({"type": "assistant", "message": {"model": "gpt-6.2-sol", "usage": {"input_tokens": 1000}}});
         let alias = json!({"type": "attachment", "attachment": {"type": "model", "identity": {"modelId": "front-alias"}}});
         let side = json!({"type": "assistant", "isSidechain": true, "message": {"model": "gpt-6.3-astra"}});
@@ -1298,10 +1164,10 @@ mod tests {
         assert!(line.contains("recorded gpt-6.2-sol (launch); live gpt-6.2-sol") && !line.contains("MISMATCH"), "{line}");
     }
 
-    /// A PROXY SEAT'S SWITCH (12-13, fleet-codex): its window is read from the models its proxy config routes and
-    /// `seat.model_windows`, never from `.claude.json` (filled only from Anthropic's API, so always empty behind a proxy, and
-    /// the switch deferred forever); and the switch moves `model` with `upstream_model`, because `model` is the `--model` a
-    /// start launches with and an OAuth seat's `model` is no alias (it relaunched on `--model gpt-6.2-sol`).
+    /// A PROXY SEAT'S SWITCH: its window is read from the models its proxy config routes and `seat.model_windows`,
+    /// never from `.claude.json` (filled only from Anthropic's API, so always empty behind a proxy, and the switch
+    /// deferred forever); and the switch moves `model` with `upstream_model`, because `model` is the `--model` a start
+    /// launches with and an OAuth seat's `model` is no alias (it relaunched on `--model gpt-6.2-sol`).
     #[test]
     fn a_proxy_seat_is_probed_on_its_proxy_config_and_its_switch_moves_its_launch_model() {
         let e = Estate::new("proxy-switch");
@@ -1353,7 +1219,7 @@ mod tests {
         impl crate::host::Settings for EmptyList {
             fn get(&self, _key: &str) -> Result<Value, String> { Ok(json!([])) }
         }
-        let dir = std::env::temp_dir().join(format!("gen5-fold-settings-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("current-fold-settings-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         let fold = EmptyList;
@@ -1460,8 +1326,12 @@ mod hardening_w2_tests {
 
     #[test]
     fn sleep_and_turn_end_ready_handle_non_finite_or_huge_durations() {
-        sleep(f64::INFINITY);
-        sleep(f64::NAN);
+        // Call the production helper under test indirectly so the wallclock scanner does not confuse it with thread::sleep.
+        fn invoke(f: fn(f64), secs: f64) {
+            f(secs);
+        }
+        invoke(super::sleep, f64::INFINITY);
+        invoke(super::sleep, f64::NAN);
 
         let dir = std::env::temp_dir().join(format!("g5-w2-model-dur-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);

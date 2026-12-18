@@ -47,8 +47,8 @@ func TestHelpNeedsNoSiblingOrDaemon(t *testing.T) {
 	}
 }
 
-// A help ask anywhere before `--` is answered here, before fabc-client is reached: `land log --help` read the ledger and
-// `land status OP --help` asked fabd (naive test 11-06, the help-does-work class). A word after `--` is no help ask.
+// A help ask anywhere before `--` is answered here, before fabc-client is reached: `land log --help` read the
+// ledger and `land status OP --help` asked fabd. A word after `--` is no help ask.
 func TestEveryHelpShapeIsAnsweredBeforeTheClient(t *testing.T) {
 	for _, argv := range [][]string{{"log", "--help"}, {"--tip", "abc", "--help"}, {"status", "op", "-h"}, {"--branches", "-h"}} {
 		if got, code := command(argv); got != nil || code != 0 {

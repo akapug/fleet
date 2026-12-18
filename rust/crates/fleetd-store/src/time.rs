@@ -222,8 +222,7 @@ mod tests {
     }
 
     #[test]
-    fn gen3_offset_iso8601_round_trip() {
-        // 2026-12-03T09:25:38Z == 1_796_289_938 UTC epoch seconds.
+    fn prior_offset_iso8601_round_trip() {
         const TARGET_SECS: i64 = 1_796_289_938;
         const TARGET_ISO: &str = "2026-12-03T09:25:38Z";
 

@@ -1,5 +1,3 @@
-//! Slice 2 `ChatDuty` op handlers: posting, acks, cursors, waits, raw row feed,
-//! melds, agreements, and resident machine-key management.
 
 use crate::agreement::{self, BlockSubmission};
 use crate::duty::{
@@ -40,8 +38,6 @@ fn is_valid_release_name(s: &str) -> bool {
 }
 
 impl ChatDuty {
-    /// Longest one `chat.wait` holds: Python's share (`0.9`) of the default 30 s handler deadline
-    /// (`fleetd/chatread/ops.py` `WAIT_SHARE` 0.9 of `Limits.handler_timeout` 30 s, gen3 `3672aec082ff`).
     pub const WAIT_SHARE_MS: u64 = 27_000;
 
     /// Cap `requested_ms` to Python's `0.9` share of the remaining handler deadline and at most [`Self::WAIT_SHARE_MS`].
@@ -52,7 +48,6 @@ impl ChatDuty {
         requested_ms.min(Self::WAIT_SHARE_MS).min(share_ms)
     }
 
-    /// The post door for this caller (postop.rs, gen3 post.py).
     fn poster(&self, call: &Call<'_>) -> Result<crate::postop::Poster<'_>, Refusal> {
         let name = resolve_seat(call)?;
         let public_key_hex = call.caller_text("public_key_hex").map(str::to_string)
@@ -62,12 +57,16 @@ impl ChatDuty {
             principal_id: call.caller_text("principal_id").map(str::to_string),
             project_id: call.caller_text("project_id").map(str::to_string),
         };
+        let party = call
+            .caller
+            .and_then(|c| c.get("seat_id"))
+            .is_none_or(|v| !v.is_null() && v.as_str().is_none_or(|s| !s.trim().is_empty()));
         Ok(crate::postop::Poster::new(&self.store, &self.settings, &self.wake, me)
+            .with_party(party)
             .with_seats(self.census.as_ref().map(|c| &**c.seats()))
             .with_pane(self.census.as_ref().zip(self.pane.as_deref())))
     }
 
-    /// `chat.post_prepare` (gen3 ops.py prepare_op): the row a commit would write and the bytes its signature covers.
     pub(crate) fn op_post_prepare(&self, call: &Call<'_>) -> Result<Value, Refusal> {
         let req = call.request;
         let verb = match req.get("verb") { None | Some(Value::Null) => "post", Some(v) => v.as_str().unwrap_or("") };
@@ -99,7 +98,7 @@ impl ChatDuty {
         };
         let got = match key.and_then(Value::as_str) {
             Some(k) => poster.prepare_keyed(verb, &args, body, (&home, room.is_some()), k, client),
-            None => poster.prepare(verb, &args, body, &home, row_id, client),
+            None => poster.prepare_in(verb, &args, body, (&home, room.is_some()), row_id, client),
         };
         match got {
             Ok(ready) => Ok(Value::Object(ready)),
@@ -107,7 +106,6 @@ impl ChatDuty {
         }
     }
 
-    /// `chat.post` (gen3 ops.py post_op): verify and append the signed row, then echo it as gen3 does.
     pub(crate) fn op_post(&self, call: &Call<'_>) -> Result<Value, Refusal> {
         let req = call.request;
         let room = opt_str(req, "room")?.filter(|r| !r.is_empty())
@@ -127,8 +125,6 @@ impl ChatDuty {
             Err(r) => Ok(Value::Object(crate::readop::answer(Vec::new(), vec![r.text], r.rc))),
             Ok((stored, target, wrote)) => {
                 let (lines, mut notes) = poster.echo(&stored, &target, typed, to, wrote);
-                // A node's commit, kept for its rooms' one writer as the seat signed it (gen3 ops.py `_held_for_writer`).
-                // A meld say's answer is the door's own lines, so it carries no such note (gen3 post_op).
                 let kept = crate::outbox::hold(&self.root, &poster.me.name, &row, room, sig.unwrap_or(""));
                 if let (Err(e), false) = (kept, meld) {
                     notes.push(format!("NOT KEPT for the rooms' writer: {}; this row is on this box only", e.to_string().chars().take(160).collect::<String>()));
@@ -150,16 +146,6 @@ impl ChatDuty {
         }
     }
 
-    /// `gen3 liveness.reader_for` + `post.recipient_down`: `RECIPIENT DOWN:` per addressed down seat.
-    ///
-    /// A DOWN line is a claim that the recipient's program is gone, and a sender acts on it (a helper skips the cross-family
-    /// read and builds alone; a self-healing check spawns a second pane). So the verdict is refused by the recipient's own
-    /// evidence of life, whatever its record says: a fresh presence beat (gen3 1a7b639d8a fleetd/chatread/liveness.py:70
-    /// `beating`, `chat.roster_fresh_s`), a row it posted in the room this post went to inside
-    /// `chat.recipient_posted_fresh_s` (12-09 ~12:00Z: `fleet chat meld say` refused "RECIPIENT DOWN: example-org-inc-codex Crashed
-    /// since 2026-12-03" while example-org-inc-codex posted in that meld room 11:14Z-13:49Z), and a process under its name, which
-    /// `down_verdict` confirms on a census walked now. All three are the poster's one claim (`Poster::down_claim`), the one
-    /// its wake note reads.
     fn recipient_down_notes(&self, poster: &crate::postop::Poster<'_>, stored: &Map<String, Value>, room: &str) -> Vec<String> {
         if !poster.reads_seats() { return Vec::new() }
         let mut seats: Vec<String> = Vec::new();
@@ -189,7 +175,6 @@ impl ChatDuty {
         out
     }
 
-    /// `chat.pending` (gen3 ops.py pending_op): the sender's view of its own outbound rows, or a withdraw of some of them.
     pub(crate) fn op_pending(&self, call: &Call<'_>) -> Result<Value, Refusal> {
         let me = resolve_seat(call)?;
         let req = call.request;
@@ -257,7 +242,6 @@ impl ChatDuty {
         Ok(Value::Object(out))
     }
 
-    /// `chat.ack` (gen3 ops.py ack_op, ack.py render_ack).
     pub(crate) fn op_ack(&self, call: &Call<'_>) -> Result<Value, Refusal> {
         let seat = resolve_seat(call)?;
         let req = call.request;
@@ -317,8 +301,6 @@ impl ChatDuty {
         Ok(Value::Object(crate::readop::answer(Vec::new(), report.notes, 0)))
     }
 
-    /// `chat.redact`: gen3's redact (redact.rs), enforcing DM party isolation under `identity_enforcement`.
-    /// `chat.read_any_lane` is read-only and never grants rewrite authority.
     pub(crate) fn op_redact(&self, call: &Call<'_>) -> Result<Value, Refusal> {
         let seat = resolve_seat(call)?;
         let (lines, notes, rc, extra) = crate::redact::Redactor { store: &self.store }
@@ -354,10 +336,6 @@ impl ChatDuty {
         let client = call.request.get("client");
         let release = client.and_then(|c| c.get("release")).and_then(Value::as_str).filter(|s| !s.is_empty()).map(str::to_owned);
         let replace = client.and_then(|c| c.get("replace")).is_some_and(|v| crate::render::truthy(Some(v)));
-        // The waiting process is the front's to name, never the client's: `pid` is the kernel's peer and `start` its start
-        // time, both set by the front after the route's fields were checked (fleetd-front server.rs waiter_at_door), as gen3
-        // read only its connection's peer (server.py CURRENT_PEER). A start comes only with the pid it belongs to, and a wait
-        // with no proved pid and start is no registry row: its arm is the seat's unproven record (register_wait).
         let pid = opt_u64(call.request, "pid").map_err(|_| bad())?.filter(|&p| p >= 1);
         let proc_root = self
             .census
@@ -383,8 +361,6 @@ impl ChatDuty {
         let kind = (self.settings.text("chat.wait_takeover") != "seat").then(|| if follow { "follow" } else { "once" }.to_string());
         let fence = authority.filter(|_| !follow).map(|a| WaitFence::for_caller(&self.store, a)).transpose()?.flatten();
         let session = fence.as_ref().map(|f| f.session.clone()).or(session);
-        // gen3 chatread/ops.py:908 `_keeper_wait`: a seat has one waiter, its own session's. The old session of a seat moved
-        // by `fleet seat fold --switch` (the keeper) arms none, and is told its role instead.
         if let Some(doc) = session.as_deref().and_then(|s| fleetd_seats::foldswitch::keeper_of(&self.store.global_dir, &seat, s)) {
             return Err(Refusal::with("keeper_session", fleetd_seats::foldswitch::keeper_brief_of(&seat, &doc)));
         }
@@ -425,12 +401,7 @@ impl ChatDuty {
         crate::beaconcensus::own_arm(&self.settings, &record, seat)
     }
 
-    /// A `--follow` wait for a seat whose own beacon (`beaconcensus::seat_arm`: `beacons.arm_recipes` by its family, then
-    /// its harness) is a one-shot: the refusal, naming the seat's recipe; None when the seat's recipe follows (the Claude
-    /// Code harnesses', or `seats_advice.beacon_mode` burst for that class), or no census is bound, or its record names no family or harness. A
-    /// follower never exits, so a harness that takes a turn when its background task ends is never woken by one (12-15:
-    /// an agy and a pi seat armed `--follow` from Claude-shaped words and took no turn on rows addressed to them). The
-    /// client prints a refusal and exits 2. Gen3 accepted it (divergence follow-refused-for-a-one-shot-seat).
+    /// A `--follow` wait for a seat whose own beacon (`beaconcensus::seat_arm`: `beacons.arm_recipes` by its family, then its harness) is a one-shot: the refusal, naming the seat's recipe; None when the seat's recipe follows (the Claude Code harnesses', or `seats_advice.beacon_mode` burst for that class), or no census is bound, or its record names no family or harness.
     pub fn follow_refusal(&self, seat: &str) -> Option<String> {
         let record = self.census.as_ref()?.seats().record(seat);
         let arm = crate::beaconcensus::seat_arm(&self.settings, &record, seat)?;
@@ -440,9 +411,6 @@ impl ChatDuty {
         ))
     }
 
-    /// Gen3 `fleetd/chatread/ops.py:953-963` (`reap_former`): a new bound session's wait arm retires
-    /// its seat's former-session parked waits before duplicate admission. An unreadable roster or a
-    /// session that is not the seat's bound roster session reaps nothing.
     fn reap_former_waits(&self, seat: &str, session: Option<&str>, proc_root: &std::path::Path) {
         let Some(session) = session.filter(|s| !s.is_empty()) else { return };
         let (rows, failed) = crate::roster::roster_checked_shared(&self.store);
@@ -460,13 +428,6 @@ impl ChatDuty {
         }
     }
 
-    /// gen3 ops.py:973-978: a wait whose process incarnation is proved (its pid and start time) is a beacon registry row
-    /// `<global>/.state/beacons/<seat>.<pid>.json` from its arm, carrying what it will look at (`_arm_record` ops.py:136),
-    /// and its arm spends the seat's stopped record. The beacon census reads that row: a wait without one reads
-    /// `unregistered` and its seat unproven. A wait with no proved incarnation is the seat's unproven record
-    /// (`beacons::register_unproven`), never a row and never live, and spends nothing: gen3 wrote nothing for a wait with
-    /// no peer pid, so its arm left no trace and the Stop's beacon latch, which moves on arms, could not hold a re-stop
-    /// after it (divergence wait-arm-unproven-is-a-record).
     fn register_wait(&self, req: &WaitRequest) -> Result<Armed, Refusal> {
         let (Some(pid), Some(starttime)) = (req.pid, req.start) else {
             let why = match req.pid {
@@ -480,7 +441,6 @@ impl ChatDuty {
             return Ok(Armed::Unproven);
         };
         let carried = self.wake.carries_token(req.token.as_deref());
-        // gen5 keeps no settled token: a wait that carries none resumes from no token, so nothing is inherited.
         let record = json!({
             "examined": true, "ambient": req.ambient, "room": req.primary, "carried_token": carried,
             "resumes_from": if carried { req.token.as_deref() } else { None }, "resumed_inherited": false,
@@ -494,12 +454,9 @@ impl ChatDuty {
         Ok(Armed::Proven(pid))
     }
 
-    /// gen3 ops.py:992-999: a one-shot wait that rang ends its row `once` (the wake), and a superseded one ends it
-    /// `superseded` and records the seat's beacon stopped. A hold that expired leaves the row waiting: the client arms again.
     fn end_wait(&self, req: &WaitRequest, armed: Armed, outcome: &wait::WaitOutcome) -> Result<(), Refusal> {
         let how = if outcome.superseded { "superseded" } else if outcome.ring.is_some() && !req.follow { "once" } else { return Ok(()) };
         let now = crate::readop::now_epoch_f64();
-        // An unproven arm's end only stamps its record: a stopped record names a pid, and gen3 kept none without one.
         let Armed::Proven(pid) = armed else {
             return crate::beacons::end_unproven(&self.store.global_dir, &req.seat, how, now).map_err(map_err);
         };
@@ -564,8 +521,6 @@ impl ChatDuty {
         Ok(json!({ "seat": seat, "release": release, "waits": waits }))
     }
 
-    /// `chat.rapid_wait` (gen3 parts/rapid.py `wait_op`): hold until a line from another party, the rapid meld's end, a row
-    /// that would ring the caller outside it, or the hold. A long poll the front parks in its wait pool (routes ledger: waits).
     pub(crate) fn op_rapid_wait(&self, call: &Call<'_>) -> Result<Value, Refusal> {
         let seat = resolve_seat(call)?;
         let invalid = || Refusal::with("invalid_request", "chat.rapid_wait: a room, and hold_ms a count");
@@ -678,7 +633,6 @@ impl ChatDuty {
         }))
     }
 
-    /// `chat.transport`: report transport availability and room/row census (gen3 ops.py transport_op).
     pub(crate) fn op_transport(&self, call: &Call<'_>) -> Result<Value, Refusal> {
         let structured = match call.request.get("census") {
             None => false,
@@ -699,7 +653,6 @@ impl ChatDuty {
         Ok(json!({ "provider": "fleetd-chat-jsonl", "availability": "observed", "rooms": rooms.len(), "total_rows": total_rows, "window_s": window_s as u64 }))
     }
 
-    /// `chat.meld` (gen3 ops.py meld_op): the meld door's lines, and the rows the client signs, each with the block it owes.
     pub(crate) fn op_meld(&self, call: &Call<'_>) -> Result<Value, Refusal> {
         let via = opt_str(call.request, "via")?.unwrap_or("meld");
         if !matches!(via, "meld" | "standing") {
@@ -754,7 +707,6 @@ impl ChatDuty {
         let sub = BlockSubmission { room, seat, author, tree, text, key, project, repo, agreement_v, patch };
         agreement::validate_block_submission_coded(&ctx, &sub).map_err(|(c, m)| Refusal::with(c, m))?;
         let reply = agreement::submit_block_with(&self.store, &self.root, &ctx, &sub, Some(self.agreement_publisher())).map_err(map_err)?;
-        // A node front keeps the block for its rooms' one writer, whose record is the one the land reads (gen3 agreementops).
         if let Some(key) = &sub.key {
             let mut fields = Map::new();
             for (k, v) in [("room", json!(sub.room)), ("author", json!(sub.author)), ("tree", json!(sub.tree)), ("block", json!(sub.text)), ("key", json!(key))] {
@@ -786,8 +738,6 @@ impl ChatDuty {
         serde_json::to_value(&reply).map_err(|e| Refusal::with("internal_error", e.to_string()))
     }
 
-    /// `meld.signer` (gen3 agreementops.py:839-841): the resident's key, minted on first use, and the fleet's domain (the
-    /// domain an agreement this resident signs names, as `meld.block` reads it above).
     pub(crate) fn op_meld_signer(&self, call: &Call<'_>) -> Result<Value, Refusal> {
         let mut out = crate::machinekey::describe(&self.store.global_dir).map_err(map_err)?;
         out["domain"] = serde_json::json!(call.caller_text("domain_id").unwrap_or("local"));
@@ -795,8 +745,6 @@ impl ChatDuty {
     }
 
     /// `machine.key.rotate`: rotate (or revoke+rotate) the resident's Ed25519 machine key.
-    /// gen3 `fleetd/agreementops.py:846-858`: refuses non-bool `revoke` with `invalid_revoke`,
-    /// demands `identity.revoke`, rotates the key, and returns `{old, new, op_id}` with a fresh UUID v4 `op_id`.
     pub(crate) fn op_machine_key_rotate(&self, call: &Call<'_>) -> Result<Value, Refusal> {
         let revoke = match call.request.get("revoke") {
             None => false,
@@ -808,7 +756,6 @@ impl ChatDuty {
                 ));
             }
         };
-        // gen3 fleetd/agreementops.py:843-852: a routine rotation and a revoke both run as verb identity.revoke.
         if !caller_has_capability(call, "identity.revoke") {
             return Err(Refusal::with(
                 "unauthorized",
@@ -824,7 +771,6 @@ impl ChatDuty {
     }
 }
 
-/// RFC 4122 lowercase UUID v4 string (`str(uuid.uuid4())` in gen3 `storage.py`).
 fn uuid_v4() -> Result<String, Refusal> {
     let mut b = fleetd_infra::crypto::random_bytes::<16>()
         .map_err(|e| Refusal::with("io_error", format!("could not mint op_id: {e}")))?;

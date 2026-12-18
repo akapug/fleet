@@ -1,17 +1,3 @@
-//! `fleet seat relaunch <seat>` at the seat's turn end: the queued relaunch (owner 12-01: "make a queued relaunch fire at the
-//! seat's next turn boundary ... stays queued and visible until it fires, never gives up; --now stays the explicit
-//! interrupt").
-//!
-//! THE CLASS (12-09 18:43Z, front 1e6176574). Seven live Claude seats had to be relaunched to load a plugin
-//! (CLAUDE_CODE_PLUGIN_DIRS is read only at claude start), and the only relaunches were `--now` (interrupts the turn) and
-//! `--no-drain` (closes the pane): a plain relaunch of a running seat answered "this front carries no drain queue".
-//!
-//! THE QUEUE IS CLAUDE CODE'S OWN. A slash command typed into a busy Claude Code pane waits for the turn to end (owner,
-//! 12-09). So a relaunch without `--now` types the family's exit text (`seats.relaunch_now_exit_text`, `/exit`) into the
-//! seat's pane by PID custody (crate::relaunchstop::custody_pane), through the one gated pane typer (the hold gate and the
-//! notice-and-stash box, `seats.box_grace_s`, when a person is typing), with no Escape before it, and writes this queued
-//! record. Nothing else waits in the request.
-//!
 //! THE FIRE is the seat waker's look (crate::waketick, every `bones.seat_wake.look_s`), [`step`] per record:
 //! * the queued process still runs and its pane shows Claude Code's exit dialog (`seats.relaunch_now_dialog`, "Exit and
 //!   stop tasks", shown when background work runs, which the seat's own waiter always is): the dialog is confirmed with
@@ -23,22 +9,6 @@
 //! * an unread census or register: nothing is decided, the record stays.
 //!
 //! No record expires: it stays in `fleet seat status` until it fires, and asking again re-types the exit and replaces it.
-//!
-//! A VENDOR CLI'S QUEUE TYPES NOTHING INTO ITS TURN (12-12 04:18Z, local-ai 57180bf7: a plain relaunch of the pi seat
-//! fleet-rebuild-qwen refused, since only Claude Code is measured to hold a typed exit to its turn end). Its record carries
-//! [`TURN_END`]: nothing was typed, and the waker's look relaunches it once its turn reads between turns, which types its
-//! family's exit (`Family::exit_text`, pi's `/quit`) or closes its pane when its family names none, and starts it only once
-//! every queued pid has ended ([`crate::relaunchstop::stop_first`]). Past `seats.relaunch_drain_s` from [`QUEUED_AT`]
-//! (gen3's drain bound) it says so once, naming the pid that still runs, and STAYS QUEUED like every other record (12-12
-//! 14:13Z: fe72f3af4f's give-up removed fleet-rebuild-qwen's record while pi pid 4017808 ran on, so `fleet seat status`
-//! showed no queue and readers took the relaunch for done; its turn then ended at 14:15:24Z and sat between turns 9 minutes
-//! with no queue left to fire).
-//!
-//! BACKGROUND WORK REFUSES THE QUEUE TOO (owner 12-09: `/exit` ends in-process background agents). Before the exit is
-//! typed, [`live_work`] reads the pane's agent rows (`seats.relaunch_agent_row_marks`: Claude Code lists each live
-//! background agent under its footer, "◯ builder  Polling ... 2h 38m") and the session transcript's own story of each
-//! background call (crate::foldswitch::running_background, gen3 `running_background`, which never counts the seat's own
-//! `fleet chat wait` waiter or a Monitor). The footer's shell count is NOT read: it counts the waiter every seat runs.
 
 use crate::foldswitch::{running_background_of, Censuses};
 use serde_json::{json, Map, Value};
@@ -125,13 +95,7 @@ pub fn phrase(doc: &Map<String, Value>) -> String {
     said
 }
 
-/// Ok when `seat` runs no background work of its own that an exit would end, else Err naming it, or naming why it is
-/// UNKNOWN (never read as none). `tail` is the pane's last lines when they read; `marks` the agent-row marks;
-/// `censuses` the duty's bound alive and settle censuses (gen3 recut.py:303 passes both), without which a folded seat's
-/// copied launches and copied prefix read UNKNOWN. `procs` is the process table and the seat's own processes: a background
-/// shell the transcript launched and never saw end holds the relaunch only while a live tool process of the seat backs it
-/// (crate::working::tool_process_of); with none, it ended unseen (12-12 07:49Z: fleet-rebuild-qwen-2 was refused for "7
-/// shells" while no process ran under its shell snapshots). Unread or unnamed processes keep every shell, as before.
+/// Ok when `seat` runs no background work of its own that an exit would end, else Err naming it, or naming why it is UNKNOWN (never read as none).
 pub fn live_work(record: &Map<String, Value>, tail: Option<&str>, marks: &[String], censuses: Option<&Censuses>, procs: Option<(&Path, &[i64])>) -> Result<(), String> {
     let mut work: Vec<String> = tail.into_iter().flat_map(str::lines).map(str::trim)
         .filter(|l| marks.iter().any(|m| !m.is_empty() && l.starts_with(m.as_str())))
@@ -156,7 +120,7 @@ pub fn live_work(record: &Map<String, Value>, tail: Option<&str>, marks: &[Strin
             },
         },
         (home, session) => {
-            // Name only the field that is missing (12-11: qwen-2 had its config home and lacked only its session).
+            // Name only the field that is missing.
             let missing = [home.is_none().then_some("config home"), session.is_none().then_some("session")].into_iter().flatten().collect::<Vec<_>>().join(" and ");
             Some(format!("its record names no {missing}, so no transcript says what runs in the background"))
         }
@@ -170,13 +134,7 @@ pub fn live_work(record: &Map<String, Value>, tail: Option<&str>, marks: &[Strin
     }
 }
 
-/// The transcript the live process writes. Autoswitch's move points `config_home` at the fleet home before it queues
-/// the relaunch and records `launched_home`, the home the live process was seen on; until the relaunch carries it, the
-/// fleet home holds only an older copy (codex read-after 19fa3106). So the newer of the two homes' transcripts is read,
-/// `launched_home` on a tie; with no `launched_home` it is `config_home`'s, as before. The start drops `launched_home`
-/// (wake::rebind::record_start); one left from before that (a gen3 move's) loses to the record home's newer transcript,
-/// and two homes whose `projects/` resolve to one folder hold one file, read through the record home, the one its process
-/// runs on (12-12 one worker seat: the fleet home's path sent every census reader to a `sessions/` with no row for it).
+/// The transcript the live process writes.
 fn live_transcript(home: &str, launched: Option<&str>, session: &str) -> Option<std::path::PathBuf> {
     let mtime = |p: &std::path::Path| std::fs::metadata(p).and_then(|m| m.modified()).ok();
     let one = |a: &std::path::Path, b: &std::path::Path| matches!((std::fs::canonicalize(a), std::fs::canonicalize(b)), (Ok(x), Ok(y)) if x == y);
@@ -218,7 +176,6 @@ mod missing_field_tests {
     use super::live_work;
     use serde_json::json;
 
-    /// 12-11 (qwen-2): the record had its config home and lacked only its session, and the refusal said it named neither.
     #[test]
     fn the_unknown_names_only_the_field_that_is_missing() {
         let said = |rec: serde_json::Value| live_work(rec.as_object().unwrap(), None, &[], None, None).unwrap_err();

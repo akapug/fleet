@@ -1,23 +1,3 @@
-//! A Claude Code seat's upstream attempts and failures per minute, read from its own transcripts where the seat runs (gen3
-//! fleetd/transcript429.py), and the node reads that carry them (gen3 key429 `node_reader`, `node_cache`).
-//!
-//! WHAT A TRANSCRIPT RECORDS (Claude Code 2.1.331, gen3's measurement): one `api-request` line per HTTP attempt (a retry
-//! repeats its `requestDigest`); an `assistant` line naming its attempt by `requestRef` per answered attempt; a final failure
-//! as an `assistant` line with `isApiErrorMessage` and `apiErrorStatus`. A retried attempt's status is written nowhere, so it
-//! is a failed attempt of UNRECORDED status (`unsure`), never a 429 and never 0. A final error that is one of fleet's own
-//! gates is `held` and the attempt it answered is no attempt; a provider's typed content refusal answered every unanswered
-//! attempt back to the last answer (known 400s, never unsure). A file whose bounded tail begins after the window is UNKNOWN.
-//!
-//! INCREMENTAL, NOT A WINDOW RE-READ. gen3 re-read each written file's last `tail_bytes` every pass. Here each file is a
-//! `FileFold` held across passes: the first read takes the tail, every later one only the bytes appended since (O(change)),
-//! and what falls before the window is dropped. A truncated or replaced file, or one that grew past the tail between two
-//! reads, starts over from its tail.
-//!
-//! ONE PARSER, TWO HOSTS. A hub seat's files are read in place; a node's travel as bytes: ONE ssh call per node a pass runs
-//! `NODE_SCRIPT` (POSIX sh: list the files written since the read's start, hash the seat's `vendor-key` there, and send each
-//! file's new bytes from the offset the hub holds), and the hub folds them with the same `FileFold`. gen3 shipped its Python
-//! reader's source to the node instead; gen5 keeps one Rust reader and installs nothing there. The key never leaves its host:
-//! the node sends only its sha256's first eight hex.
 
 use super::proxylog::{expand, read_range, Run};
 use serde::{Deserialize, Serialize};
@@ -26,9 +6,7 @@ use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-/// The seat dir's DIRECT vendor key file (gen3 `VENDOR_KEY`).
 pub(crate) const VENDOR_KEY: &str = "vendor-key";
-/// The characters of an ending's text an answer carries (gen3 `ENDING_CHARS`).
 pub(crate) const ENDING_CHARS: usize = 400;
 /// The hub's own host key in the folds.
 pub(crate) const HUB: &str = "hub";
@@ -36,7 +14,6 @@ pub(crate) const HUB: &str = "hub";
 /// {minute: [attempts, known 429s, unsure, held]}.
 pub(crate) type Minutes4 = BTreeMap<i64, [u64; 4]>;
 
-/// A seat's turn ending: the vendor's final error it sits at (gen3 `{at, status, text}`).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub(crate) struct Ending {
     pub at: f64,
@@ -75,13 +52,11 @@ pub(crate) struct FileFold {
     newest: Option<Record>,
 }
 
-/// A transcript timestamp (UTC, its first 19 characters) -> epoch seconds (gen3 `_utc`).
 fn utc(stamp: &Value) -> Option<f64> {
     let s = stamp.as_str()?.get(..19)?;
     fleetd_infra::time::UtcTimestamp::parse_iso_utc(&format!("{s}Z")).map(|t| t.as_unix_f64())
 }
 
-/// The words of a final API error line: its message's text parts (gen3 `_error_text`).
 fn error_text(row: &Value) -> String {
     match &row["message"]["content"] {
         Value::String(s) => s.clone(),
@@ -193,8 +168,6 @@ impl FileFold {
         self.tail_start == 0 || self.first.is_some_and(|f| f <= since)
     }
 
-    /// The window's minutes: an attempt the harness retried (no answer, not refused, a later attempt repeating its
-    /// digest) is `unsure`; a final 429 is a known 429; a gate's answer is `held` (gen3 `_scan`'s count).
     pub(crate) fn minutes(&self, since: f64, until: f64) -> Minutes4 {
         let mut later: BTreeMap<&str, usize> = BTreeMap::new();
         for (i, a) in self.attempts.iter().enumerate() {
@@ -239,9 +212,6 @@ impl FileFold {
     }
 }
 
-/// One seat's answer (gen3 `seat_minutes`): its minutes summed over its files, its vendor key's short name, its ENDING (the
-/// vendor's final error when its newest main-chain record across the files read is one), and `newest_at`, that record's
-/// time whatever it is (None when the files read hold no main-chain assistant record: a subagent's or prompts alone).
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct SeatAnswer {
     pub cred: Option<String>,
@@ -404,15 +374,12 @@ pub(crate) fn parse_answer(text: &str) -> Result<Answer, String> {
     Ok(out)
 }
 
-/// A node read through its ssh alias (gen3 `node_reader`, fabd/transport.py `alias_argv`): `ssh -T -o BatchMode=yes -o
-/// StrictHostKeyChecking=yes -- <alias> '<one quoted command>'`, bounded by `timeout`.
 pub(crate) struct NodeReader {
     pub ssh: String,
     pub timeout: Duration,
     pub run: Run,
 }
 
-/// An ssh alias, never options or shell text (gen3 fabd/transport.py `alias_argv`).
 fn valid_alias(node: &str) -> bool {
     !node.is_empty() && !node.starts_with('-') && node.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | '@'))
 }
@@ -448,18 +415,35 @@ impl Nodes for NodeReader {
     }
 }
 
-/// The host's name (gen3 `socket.gethostname`).
+#[cfg(target_os = "linux")]
 fn hostname() -> String {
     fleetd_infra::fs::read_no_follow(Path::new("/proc/sys/kernel/hostname"), 4096, true)
         .map(|(b, _)| String::from_utf8_lossy(&b).trim().to_owned())
         .unwrap_or_else(|_| HUB.into())
 }
 
+#[cfg(not(target_os = "linux"))]
+fn hostname() -> String {
+    std::env::var("HOSTNAME")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| {
+            std::process::Command::new("hostname")
+                .output()
+                .or_else(|_| std::process::Command::new("/bin/hostname").output())
+                .ok()
+                .filter(|o| o.status.success())
+                .and_then(|o| String::from_utf8(o.stdout).ok())
+        })
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| HUB.into())
+}
+
 fn hidden(p: &Path) -> bool {
     p.file_name().is_some_and(|n| n.to_string_lossy().starts_with('.'))
 }
 
-/// The seat's transcript files: `<home>/projects/*/*.jsonl` and their subagents' (gen3 `files`), sorted, with (size, mtime).
 fn transcript_files(home: &Path) -> Vec<(PathBuf, u64, f64)> {
     let mut out = Vec::new();
     let mut take = |p: PathBuf| {
@@ -596,8 +580,6 @@ impl Folds {
         self.asked.retain(|h, _| self.listed.keys().any(|(lh, _)| lh == h));
     }
 
-    /// One seat's answer from what is held, its minutes cut to [since, until] (gen3 `seat_minutes`, `_transcript_minutes`),
-    /// with the instant its read was taken. None when no read of the seat is held.
     pub(crate) fn seat(&mut self, host: &str, seat: &str, home: &str, since: f64, until: f64, tail_bytes: u64) -> Option<(SeatAnswer, f64)> {
         let (listed, cred, home_ok, at) = self.listed.get(&(host.to_owned(), seat.to_owned()))?.clone();
         if !home_ok {
@@ -642,7 +624,6 @@ pub(crate) mod tests {
     use super::super::proxylog::io_kind;
     use super::*;
 
-    /// gen3 `file_minutes`: one file read whole (or its last `tail_bytes`) at once.
     pub(crate) fn file_minutes(path: &Path, since: f64, until: f64, tail_bytes: Option<u64>) -> Result<Minutes4, String> {
         let size = std::fs::metadata(path).map_err(|e| format!("{} did not read ({})", path.display(), io_kind(&e)))?.len();
         let start = tail_bytes.map_or(0, |t| size.saturating_sub(t));
@@ -654,7 +635,6 @@ pub(crate) mod tests {
         Ok(fold.minutes(since, until))
     }
 
-    /// gen3 `seat_minutes`: one seat read in place at once (its files written since `since`, each whole or its tail).
     pub(crate) fn seat_minutes(home: &Path, seat_dir: Option<&Path>, since: f64, until: f64, tail_bytes: Option<u64>) -> SeatAnswer {
         let tail = tail_bytes.unwrap_or(u64::MAX / 4);
         let request = Request { since, until, tail_bytes: tail, offsets: BTreeMap::new(),
@@ -669,9 +649,6 @@ pub(crate) mod tests {
         serde_json::json!({"type": "api-request", "timestamp": ts, "id": id}).to_string()
     }
 
-    /// gen3 `Key429DoesNotCountIt` (task/13602): the harness's retries of a refused context are known 400s,
-    /// never unsure. The fixture is the 11-25 incident's own transcript: the answered attempt and four
-    /// refused sends reached the upstream, and not one is a 429 or a failure of unrecorded status.
     #[test]
     fn the_harness_retries_of_a_refused_context_are_known_400s_not_unsure() {
         let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/content-refusal-transcript.jsonl");

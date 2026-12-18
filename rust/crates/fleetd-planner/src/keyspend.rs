@@ -1,4 +1,3 @@
-//! Key-gate proxy log spend reader and binding allowance-share rooms (gen3 `fleetd/keyspend.py` + `capacity.py`, a45e5f726e39).
 
 use crate::meters::{MeterCatalog, MeterRow, Price};
 use crate::settings::Settings;
@@ -283,7 +282,6 @@ pub(crate) fn refresh_if_sources(root: &Path, s: &Settings, cat: &MeterCatalog, 
     }
 }
 
-/// Binding keyspend allowance rooms for the board (gen3 `capacity.allowance_rooms` + `_allowance_share`).
 pub(crate) fn allowance_rooms(cat: &MeterCatalog, record: Option<&Value>, now: f64, max_age_s: f64) -> Vec<Value> {
     let Some(keys) = record.and_then(|d| d["keys"].as_object()) else { return Vec::new() };
     let at = record.and_then(|d| d["at"].as_f64());

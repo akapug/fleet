@@ -1,4 +1,3 @@
-//! The duty 5 waits view (gen3 `fleetd/bones/waits.py::mount`). Read on demand, never on a clock tick.
 use crate::clock::{Body, Ctx, Mount, Outcome};
 use crate::kernel::secs;
 use crate::work_passes::{checks::{collect_waits, serve_waits, SeatLaneRows}, flag_str};
@@ -53,7 +52,7 @@ fn gate_rows(path: &Path, max_bytes: u64) -> Result<Vec<Value>, String> {
     let (bytes, _) = match read_no_follow(path, max_bytes, false) {
         Ok(read) => read,
         Err(e) if e.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
-        Err(e) => return Err(format!("the gate record did not read ({e})")),
+        Err(e) => return Err(format!("UNKNOWN: {} did not read ({e})", path.display())),
     };
     let text = std::str::from_utf8(&bytes).map_err(|e| format!("the gate record is not UTF-8 ({e})"))?;
     text.lines().filter(|line| !line.trim().is_empty())
@@ -86,7 +85,6 @@ impl Body for View {
         let gates = read(gate_rows(&self.gates, self.max_bytes), "gate", &mut why);
         let lanes = read((self.lanes)(seat, now), "lane", &mut why);
         let rows = collect_waits(now, jobs.as_ref(), lands.as_deref(), gates.as_deref(), lanes.as_deref(), &why, hours);
-        // Gen3's mounted view returns just serve's lines, including its diagnostic for a malformed --min.
         Some(serve_waits(&rows, args, now, floor).0)
     }
 }
@@ -105,4 +103,27 @@ pub fn mount(bones: &Bones, global: &Path, fab_global: &Path, setting: Setting, 
         doc: "blocking waits, longest first [--min SECONDS] [--hours H] [--seat S] [--json]".into(),
         body: Box::new(body),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn gate_rows_over_cap_answers_unknown_naming_file_and_size() {
+        let dir = std::env::temp_dir().join(format!("g5-waits-overcap-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("gate-jobs.jsonl");
+        std::fs::write(&path, vec![b'x'; 2048]).unwrap();
+        let err = gate_rows(&path, 1024).unwrap_err();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(err.contains("UNKNOWN"), "error must say UNKNOWN: {err}");
+        assert!(
+            err.contains(&path.display().to_string()),
+            "error must name file path {}: {err}",
+            path.display()
+        );
+        assert!(err.contains("2048"), "error must name actual byte size: {err}");
+    }
 }

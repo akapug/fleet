@@ -1,7 +1,3 @@
-//! WHO WROTE THIS COMMIT (gen3 land/pushhook/scanners/identity_guard.py, task/6710): refuse a commit whose author or
-//! committer identity is not one of the `identity_guard.allowed_identities` the installer baked into the hook as `--allow`.
-//! The identity is asked of git (`git var GIT_AUTHOR_IDENT` / `GIT_COMMITTER_IDENT`), never reconstructed; the comparison is
-//! whitespace-collapsed and case-folded. A side git cannot name WARNS (UNKNOWN is not OK and not FOUND). Exit 0 or 1.
 
 use std::collections::BTreeSet;
 use std::io::Write;
@@ -28,17 +24,14 @@ fn fold(text: &str) -> String {
     text.to_lowercase().replace('\u{df}', "ss")
 }
 
-/// gen3 `identity_of`: `Name <email>` up to the first `>`, normalized; None when the line carries none.
 pub fn identity_of(raw: &str) -> Option<String> {
     raw.find('>').map(|end| normalize(&raw[..=end]))
 }
 
-/// gen3 `allowed_set`: one identity per line, normalized and folded.
 pub fn allowed_set(text: &str) -> BTreeSet<String> {
     text.lines().map(normalize).filter(|e| !e.is_empty()).map(|e| fold(&e)).collect()
 }
 
-/// gen3 `judge`.
 pub fn judge(identity: Option<&str>, allowed: &BTreeSet<String>) -> Judged {
     let Some(identity) = identity else { return Judged::Unknown("git named no identity".into()) };
     if allowed.is_empty() {
@@ -61,7 +54,6 @@ fn git_identity(repo: &Repo, var: &str) -> (Option<String>, Option<String>) {
     }
 }
 
-/// gen3 `report`: the operator's lines; the exit code.
 pub fn report(found: &[(String, String)], setting: &str, warned: &[String], err: &mut dyn Write) -> i32 {
     for why in warned {
         let _ = writeln!(err, "[fab identity] WARNING: {why} -- identity NOT checked for that side of this commit.");
@@ -87,7 +79,6 @@ pub fn report(found: &[(String, String)], setting: &str, warned: &[String], err:
     1
 }
 
-/// `fleetd commit-guard identity --allow IDENTITIES [--setting KEY]` (gen3 `main`; the last spelling of a flag wins).
 pub fn main(args: &[String], repo: &Repo, err: &mut dyn Write) -> i32 {
     let option = |flag: &str| {
         let mut value = None;

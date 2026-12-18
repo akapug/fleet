@@ -1,6 +1,3 @@
-// fleetd/hooks/rungs/pane_typing.py as a hosted rule: a send into a pane refuses before the call when that pane's
-// composer holds text, and a send into a pane a person is in refuses even where the composer is not read.
-//
 // Ported by hand, branch for branch: which programs send and where, the send's target and text, `hosts.draft_counts`
 // (a Claude Code pane's autosuggest is never read), the box-keys pass, the person-present refusal, and the custody
 // admit for an Enter-only send. The pane reads are the facts RULES.md already names (`pane.target`, `pane.agent`,
@@ -25,11 +22,6 @@
 // `{not_moved: "pane-typing.pane_send"}` beside its handle, so Python's `pane_typing.py` runs whole — performing live
 // pane inspection, presence checks, `panecustody.admit`/`record`, and `panetyped.record_quietly` with zero wrong allows.
 // Script-parity fixtures still exercise all refusal/allow/custody branches end-to-end.
-//
-// WHICH CALLS ARE SENDS. `hosts.typed_sends` is ported below (`typedSends`): a send is every spelling the host itself
-// reads as one, from the host's GRAMMAR in `pane.tables` (tmux's alias, prefixes, own options and command sequences; orca's
-// flags before or inside its command path), and help is help only as the host reads it. The 90-shape probe on 85a33f9012
-// (11-27) found sends typing past both sides when they read only first words.
 import type { Facts, Host, Json, PaneGrammar, RungDescriptor, ShellWord, Verdict } from "../host.d.ts";
 
 export const descriptor: RungDescriptor = {
@@ -118,7 +110,6 @@ function decodeAnsiC(text: string): string | null {
   return out;
 }
 
-/** `_pane._getopt_flag_value`: the LAST of `flags` inside a getopt host's option region (task/13053). */
 function getoptFlagValue(words: readonly string[], flags: readonly string[], values: ReadonlySet<string>,
                          start: number): string | null {
   let value: string | null = null;
@@ -147,7 +138,6 @@ function getoptFlagValue(words: readonly string[], flags: readonly string[], val
   return value;
 }
 
-/** `_pane._long_flag_value`: the LAST of `flags` as the long-style host's parseArgs keeps it (task/13053). */
 function longFlagValue(words: readonly string[], flags: readonly string[]): string | null {
   const names = new Set(flags.filter((f) => f.startsWith("--")).map((f) => f.slice(2)));
   let value: string | null = null;
@@ -172,8 +162,6 @@ function longFlagValue(words: readonly string[], flags: readonly string[]): stri
   return value;
 }
 
-/** `_pane.flag_value`: the value the host's own parser gives the LAST of `flags` in a send's words (task/13053):
- *  the long-style CLI's parseArgs keeps the last of a non-repeatable flag, tmux keeps the last inside its option region. */
 function flagValue(program: string, words: readonly string[], flags: readonly string[],
                    hostTable_: HostTable): string | null {
   if (flags.length === 0) return null;
@@ -333,8 +321,6 @@ function typedSends(program: string, words: readonly ShellWord[], hostTable_: Ho
   return found.filter((argv): argv is ShellWord[] => argv !== null && argv.length > 0);
 }
 
-// BEGIN shared:pane-grammar. One text in pane_typing.ts, meld_first.ts and door_notes.ts, held byte-equal by
-// tests/parity/test_door_notes_review.py: the host loads no module (RULES.md), so an edit here lands in every copy.
 /** `hosts._spelled`: the spelling `words` start with, or null. */
 function spelled(words: readonly ShellWord[], spellings: readonly (readonly string[])[]): readonly string[] | null {
   return spellings.find((s) => words.length >= s.length && s.every((part, idx) => words[idx].text === part)) ?? null;
@@ -441,7 +427,7 @@ function longSend(words: readonly ShellWord[], spellings: readonly (readonly str
 
 /** `_pane.present_refusal(program, handle, person)`. */
 function presentRefusal(program: string, handle: string, person: string): string {
-  return program + " would type into pane " + handle + ", and a person is in it: " + person + ". A raw send lands in their typing and is submitted as their words. Type it through the notice instead: `fleet seat type <seat> --text \"<line>\"` tells them this box is needed in 60 s, sets their draft aside, types your line as `[from <you>]`, and brings their draft back (the same typer fold delivery and relaunch use).";
+  return program + " would type into pane " + handle + ", and a person is in it: " + person + ". A raw send lands in their typing and is submitted as their words. Ask through the one gated typer instead: `fleet seat type <seat> --text \"<line>\"` types your line as `[from <you>]` once the box is empty, and says so and types nothing while their text stands in it; ask again later.";
 }
 
 /** `_pane.refusal(program, handle, draft)`: the composer-holds-text refusal, never naming the text. */
@@ -450,5 +436,5 @@ function refusal(program: string, handle: string, draft: string): string | null 
   const flat = splitWords(String(draft ?? "")).join(" ");
   return program + " would type into pane " + handle + ", whose composer holds " + Array.from(flat).length +
     " characters of text, and its agent is not Claude Code (whose box text is only its autosuggest), so a person may be " +
-    "typing there. A raw send over a draft skips the notice and is refused. Wait for the composer to clear, then send the line with `fleet seat type <seat> --text \"<line>\"`, which gives the person the 60 s notice first.";
+    "typing there. A raw send over a draft is refused. Wait for the composer to clear, then send the line with `fleet seat type <seat> --text \"<line>\"`, which types nothing while a person's text stands in the box.";
 }

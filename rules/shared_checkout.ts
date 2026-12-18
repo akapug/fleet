@@ -1,6 +1,3 @@
-// fleetd/hooks/rungs/shared_checkout.py as a hosted rule: another seat's work, in a checkout that holds other lanes.
-// Environment words grant no exception (task/11879).
-//
 // Ported by hand, line for line. The rung's decision is pure over what it reads, and each read is a fact:
 //   `git.calls`      the call's git commands as `_git.git_call` reads one: its physical directory, verb, the words after
 //                    it, whether `-h`/`--help` is among them, and the push words `_git.push_words` reads;
@@ -401,8 +398,6 @@ function liveState(state: { readonly [resource: string]: Json }, now: number): L
 /** `workclaims.format_lease_holder`'s format text, spelled exactly as Python spells it (`"%s (session %s, expires in
  * %ds)"`): the refusal a seat reads is the same sentence whichever engine built it. */
 const LEASE_HOLDER = "%s (session %s, expires in %ds)"; // recorded-literal: workclaims.format_lease_holder's own
-// format string (fabd/workclaims.py:530); the rung imports `workclaims` lazily, so the gate's two-hop walk of its
-// imports never reaches it, and the text is Python's, not a value any fixture case records.
 
 /** Python's `round(x)` with no `ndigits` on a float: the nearest integer, a tie to EVEN (`Math.round` sends a tie up,
  * so a ledger row expiring in exactly half a second would print a different number under the two engines). */
@@ -439,8 +434,6 @@ export function judge(_facts: Facts, host: Host): Verdict {
     const call = gitCall(entry);
     const args = call.rest.map((w) => w.text);
     if (args.includes("-h") || args.includes("--help")) continue;
-    // A shallow fetch or pull anywhere in the shared checkout's family cuts the history every lane composes on (12-03
-    // 3:14am PT). Judged before the tree-write table, so a linked worktree's pull is still read for its cut.
     if ((call.verb === "fetch" || call.verb === "pull") && shallows(args)
         && Boolean(host.fact("setting", "shared_checkout.refuse_shallow"))) {
       if (call.at === null) {
@@ -527,8 +520,6 @@ export function judge(_facts: Facts, host: Host): Verdict {
       if (!host.fact("shared.opted_in", { top, projects: settingWords(host) })) continue;
       const claims = host.fact("claims.state");
       if (claims.state === null) {
-        // An unreadable or corrupt lease ledger is the guard not settling the call, never a refusal (owner 12-02:
-        // infrastructure failure never denies): the rule's cannot_decide, which the judge notes and counts.
         unsure = true;
         continue;
       }

@@ -1,6 +1,3 @@
-//! Bounded worker pool with race-free thread-start failure cleanup (`fleetd/jobmeter.py`).
-//! Gen3 410fb1d9949b + 39ac9267c022: failed worker start leaves no job queued, drops its
-//! captured arguments immediately, and states the bound is not lossless.
 
 use std::collections::VecDeque;
 use std::fmt;
@@ -99,8 +96,8 @@ impl Pool {
                 g.refused = g.refused.saturating_add(1);
                 return Err(SubmitError::PoolBusy { waiting, oldest_age_s, note: BOUND_NOTE });
             }
-            // An idle worker already woken for a queued item still counts idle until it takes this lock: only the idle
-            // workers past the queued items are free for this one (12-11: an attempt queued behind a running one).
+            // An idle worker already woken for a queued item still counts idle until it takes this lock: only the idle workers
+            // past the queued items are free for this one.
             if g.idle_workers <= g.queue.len() && g.workers < self.config.max_workers.max(1) {
                 let idx = g.workers;
                 g.workers += 1;

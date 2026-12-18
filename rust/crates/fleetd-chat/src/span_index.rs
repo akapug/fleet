@@ -830,34 +830,38 @@ pub(crate) fn find_first_obj_by_id_path(
     if id.is_empty() {
         return Ok(None);
     }
-    let Some(obj) = with_synced(path, |file, h, tail| {
-        let mut best: Option<RowSpan> = h.by_id.get(id).map(|p| h.spans[p.first]);
-        if let Some(raw) = h.raw_obj_by_id.get(id) {
-            if best.is_none_or(|b| raw.first.at < b.at) {
-                best = Some(raw.first);
-            }
+    Ok(with_synced(path, |file, h, tail| first_obj(file, h, tail, id))?.flatten())
+}
+
+fn first_obj(file: &File, h: &HeldIndex, tail: &TailOverlay, id: &str) -> Result<Option<crate::render::Row>> {
+    let mut best = h.by_id.get(id).map(|p| h.spans[p.first]);
+    if let Some(raw) = h.raw_obj_by_id.get(id) {
+        if best.is_none_or(|b| raw.first.at < b.at) { best = Some(raw.first); }
+    }
+    if best.is_none() {
+        if let Some(t) = &tail.chat_row {
+            if t.id.as_deref() == Some(id) { best = Some(t.span); }
         }
-        if best.is_none() {
-            if let Some(t) = &tail.chat_row {
-                if t.id.as_deref() == Some(id) {
-                    best = Some(t.span);
-                }
-            }
-            if let Some((tid, tspan)) = &tail.raw_obj {
-                if tid == id && best.is_none_or(|b| tspan.at < b.at) {
-                    best = Some(*tspan);
-                }
-            }
+        if let Some((tid, tspan)) = &tail.raw_obj {
+            if tid == id && best.is_none_or(|b| tspan.at < b.at) { best = Some(*tspan); }
         }
-        match best {
-            Some(span) => read_json_obj_at(file, span),
-            None => Ok(None),
+    }
+    match best {
+        Some(span) => read_json_obj_at(file, span),
+        None => Ok(None),
+    }
+}
+
+/// One sync for the entire receipt, retaining only the selected fields, not the bodies.
+pub(crate) fn visit_receipt(path: &Path, ids: &[String], mut visit: impl FnMut(&str, &crate::render::Row)) -> Result<()> {
+    if ids.is_empty() { return Ok(()); }
+    with_synced(path, |file, h, tail| {
+        for id in ids.iter().filter(|id| !id.is_empty()) {
+            if let Some(row) = first_obj(file, h, tail, id)? { visit(id, &row); }
         }
-    })?
-    else {
-        return Ok(None);
-    };
-    Ok(obj)
+        Ok(())
+    })?;
+    Ok(())
 }
 
 /// Find the LAST JSON-object row with string `"id" == id`, used by `postop::Poster::echo`

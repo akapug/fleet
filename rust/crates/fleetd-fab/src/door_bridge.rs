@@ -1,6 +1,3 @@
-//! Forced-command SSH door bridge framing and half-close stream pump (`fabd/bridge.py`).
-//!
-//! Gen3 source: `fabd/bridge.py` at `4eb323f0e9` (72 lines).
 
 use crate::{base64_encode, FabConfig, FabError};
 use fleetd_infra::crypto::hex_decode_lower;
@@ -33,8 +30,6 @@ fn is_safe_directive_word(w: &str) -> bool {
     !w.is_empty() && w.bytes().all(|b| b.is_ascii_alphanumeric() || b"_@%+=:,./[]-".contains(&b))
 }
 
-/// Normalize an SSH Ed25519 public key (or 64-char hex Ed25519 key) into `ssh-ed25519 <base64>`
-/// with comments and options stripped (`fabd/gateway.py::clean_public_key`).
 pub fn clean_public_key_for_sshd(raw: &str) -> Option<String> {
     if raw.contains(['\n', '\r']) {
         return None;
@@ -64,22 +59,15 @@ pub fn clean_public_key_for_sshd(raw: &str) -> Option<String> {
 }
 
 fn service_user() -> Result<String, FabError> {
-    if let Ok(status) = fs::read_to_string("/proc/self/status") { // fail-open-allow: procfs virtual file for effective uid lookup
-        if let Some(euid) = status
-            .lines()
-            .find_map(|l| l.strip_prefix("Uid:"))
-            .and_then(|rest| rest.split_whitespace().nth(1))
-        {
-            if let Some(passwd) = read_regular(Path::new("/etc/passwd")).ok().and_then(|b| String::from_utf8(b).ok()) {
-                for line in passwd.lines() {
-                    let mut fields = line.split(':');
-                    let (Some(name), Some(_), Some(uid)) = (fields.next(), fields.next(), fields.next()) else {
-                        continue;
-                    };
-                    if uid == euid && !name.is_empty() {
-                        return Ok(name.to_owned());
-                    }
-                }
+    let euid = fleetd_infra::peer::effective_uid().to_string();
+    if let Some(passwd) = read_regular(Path::new("/etc/passwd")).ok().and_then(|b| String::from_utf8(b).ok()) {
+        for line in passwd.lines() {
+            let mut fields = line.split(':');
+            let (Some(name), Some(_), Some(uid)) = (fields.next(), fields.next(), fields.next()) else {
+                continue;
+            };
+            if uid == euid && !name.is_empty() {
+                return Ok(name.to_owned());
             }
         }
     }
@@ -244,7 +232,6 @@ struct GatewayRuntime {
     child_pid: Option<u32>,
 }
 
-/// Unprivileged per-domain gateway `sshd` child supervisor (`fabd/gateway.py::Gateway`).
 pub struct GatewayDaemon {
     cfg: GatewayConfig,
     dir: PathBuf,
@@ -514,7 +501,6 @@ impl Drop for GatewayDaemon {
     }
 }
 
-/// Resolve forced-command bridge argv (`fabd/gateway.py::bridge_argv`).
 pub fn gateway_bridge_argv(python: &str, compiled: &Path, fallback_script: &Path, named: bool) -> Result<Vec<String>, FabError> {
     match probe_door_bridge_support(compiled) {
         Ok(()) => return Ok(vec![compiled.to_string_lossy().into_owned(), DOOR_BRIDGE_FLAG.to_owned()]),
@@ -524,7 +510,6 @@ pub fn gateway_bridge_argv(python: &str, compiled: &Path, fallback_script: &Path
     Ok(vec![python.to_owned(), "-I".to_owned(), "-S".to_owned(), fallback_script.to_string_lossy().into_owned()])
 }
 
-/// Format one `authorized_keys` forced-command line (`fabd/gateway.py::key_line`).
 pub fn gateway_key_line(bridge_argv: &[String], bridge_socket: &str, key_id: &str, public_key: &str) -> Result<String, FabError> {
     let words: Vec<&str> = bridge_argv.iter().map(String::as_str).chain([bridge_socket, key_id]).collect();
     if let Some(bad) = words.iter().find(|w| !is_safe_word(w)) {
@@ -594,9 +579,6 @@ where
     W: Write,
 {
     let mut sock_writer = fabd_sock.try_clone().map_err(|_| BRIDGE_UNAVAILABLE_EXIT)?;
-    // Detached on purpose: gen3 `pump` returns 0 the moment fabd closes and never
-    // waits for client stdin; a blocking `client_in.read` cannot be cancelled, so
-    // joining here would hang the bridge until the client hangs up.
     let _uplink = thread::spawn(move || {
         let mut buf = vec![0u8; BRIDGE_CHUNK];
         loop {
@@ -629,7 +611,6 @@ where
             Err(_) => break Err(BRIDGE_UNAVAILABLE_EXIT),
         }
     };
-    // `_uplink` detaches here: see the spawn-site comment for the gen3 parity reason.
     rc
 }
 

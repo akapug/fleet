@@ -1,13 +1,3 @@
-//! `fleetd tick superfan run|status|selftest|stats|outcome` (gen3 `fleetd/superfan.py`, duty 14):
-//! one cheap watcher per component, anomaly-only, over gen5's own store, with zero Python.
-//!
-//! Readers:
-//! - `landfast/trunk`: `<fab>/<repo>/.state/trunk-keeper.verdicts.jsonl` (keeper verdict ledger charged as gen3
-//!   `ledger_charge`, red minutes vs `land.red_minutes_cap_per_day`, where gen5's `land-meter.json` keeps only
-//!   `band_rows` and `latches`) + the pushes its land records hold (`LandWatch::lands`), "unread" when one does not read.
-//! - `fab hosts`: `fab capacity --json` (read-only live capacity.read census: top-level `nodes` and
-//!   `queued`).
-//!
 //! Every written file under `<global>/.state/` passes [`declared_path`] against [`writable_names`];
 //! append-only journals (`superfan-outcomes.jsonl`, `superfan-heartbeat.jsonl`) seal with FLCHAIN2
 //! under `<ledger>.lock` (`fleetd_infra::fs::chain`). Judge calls go over plain HTTP/1.1 to
@@ -29,7 +19,6 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, Instant};
 
-/// Sender label for machine chat rows and pass headers (gen3 `superfan.SENDER`).
 pub const SENDER: &str = "superfan";
 
 const OUTCOMES: [&str; 3] = ["real", "noise", "dup"];
@@ -415,11 +404,6 @@ fn red_episodes(verdicts: &[&Value], start: f64, end: f64) -> (f64, f64) {
 
 // ------------------------------------------------------------------ keeper verdict ledger
 
-/// The trunk keeper's published verdicts, oldest first, each as the span row `red_episodes` reads ({at, red, unread}):
-/// the rows of its appended ledger (gen3 land/keeper.py VERDICTS, `verdict_row`) that became the record's `judged`
-/// (`current`), at their publication time, charged as gen3 land/mainstate.py `ledger_charge` charges them. gen3's land
-/// meter folded these same rows into its `verdicts` (fleetd/bones/land.py KeeperRecord._ledger_events); gen5's land
-/// meter keeps only `band_rows` and `latches` (never `verdicts`), so the watcher reads the keeper's own record.
 fn keeper_verdicts(path: &Path, limit: u64) -> Result<Vec<Value>, String> {
     let mut out: Vec<Value> = tail_rows(path, limit)?
         .into_iter()
@@ -450,7 +434,6 @@ fn keeper_verdicts(path: &Path, limit: u64) -> Result<Vec<Value>, String> {
     Ok(out)
 }
 
-/// The count the first `<digits><tail>` in `why` names (gen3 mainstate `_PARTIAL_UNREAD`, `_PARTIAL_LOAD`).
 fn count_before(why: &str, tail: &str) -> Option<u64> {
     why.match_indices(tail).find_map(|(at, _)| {
         let prefix = &why[..at];
@@ -459,9 +442,6 @@ fn count_before(why: &str, tail: &str) -> Option<u64> {
     })
 }
 
-/// gen3 land/mainstate.py `ledger_charge`: (red, unread) one appended verdict charges. RED charges its reds; GREEN and
-/// PROVISIONAL nothing; an UNKNOWN whose `why` is a partial reading charges its confirmed reds as red and the rest as
-/// unread; a complete UNKNOWN with reds charges them; any other UNKNOWN is one unread.
 fn ledger_charge(row: &Map<String, Value>) -> (u64, u64) {
     let count = |k: &str| row.get(k).and_then(Value::as_u64).unwrap_or(0);
     let (red, unread) = (count("red"), count("unread"));
@@ -496,7 +476,6 @@ fn gather_landfast_trunk(ctx: &Ctx, st: &Settings) -> Value {
     let window_s = st.f64("superfan.window_s", 21600.0);
     let mut unknown = Vec::<String>::new();
     let mut unknown_projects = Vec::<String>::new();
-    // gen3 landmeter.py `measured_repo`: the setting, else the release's home repository.
     let repo = ["land.meter.repo", "keeper_lag.repo"]
         .into_iter()
         .map(|key| st.str(key, ""))
@@ -1457,8 +1436,6 @@ fn record_outcome(global: &Path, st: &Settings, oid: &str, word: &str, note: Opt
 
 // ------------------------------------------------------------------ the served verb
 
-/// How a pass posts one machine row: the fleet-global dir, the room, the text (the front binds its own machine-row
-/// poster, gen3 `chathome` over the global dir).
 pub type Poster = std::sync::Arc<dyn Fn(&Path, &str, &str) -> Result<(), String> + Send + Sync>;
 
 /// `(fleet-global dir, fab home, checkout, since)`: the pushes that reached the checkout's trunk since then, newest first,
@@ -1473,9 +1450,6 @@ pub struct LandWatch {
     pub lands: Option<LandsSince>,
 }
 
-/// Duty 14's served `fleet superfan` (gen3 fleetd/seats/ops.py:1137 `tops["superfan"]` over fleetd/superfan.py `serve`):
-/// the same words the timer's `fleetd tick superfan` answers, over the front's own fleet-global and state-root trees.
-/// The door takes no `--state-root` (gen3 `serve` reads none), so a caller never points a pass's writes at another tree.
 pub struct Superfan {
     global: PathBuf,
     state_root: PathBuf,
@@ -1500,8 +1474,6 @@ impl Superfan {
     }
 }
 
-/// Gen3 treats an applied pass and an outcome as writes. Use the same parse as dispatch so the
-/// router's attempts memo follows the action actually selected, not an independent argv scan.
 fn words_write(request: &Map<String, Value>) -> bool {
     let words = fleetd_infra::duty::words(request).unwrap_or_default();
     match words.split_first() {
@@ -1631,8 +1603,6 @@ enum StateRoot<'a> {
     UnderGlobal(&'a str),
 }
 
-/// `fleetd tick superfan <verb> [flags...]`: standalone pass outside the front (gen3 `fleetd/superfan.py main`).
-/// Returns `(rc, stdout, stderr)`.
 pub fn tick_main<F>(
     args: &[String],
     default_global: Option<PathBuf>,
@@ -1949,7 +1919,7 @@ mod tests {
     }
 
     #[test]
-    fn router_key_ref_reads_gen3_file_and_age_secrets_put_vaults() {
+    fn router_key_ref_reads_prior_file_and_age_secrets_put_vaults() {
         const PUB: &str = "age1qpzry9x8gf2tvdw0s3jn54khce6mua7lqpzry9x8gf2tvdw0s3jn54khce";
         let root = scratch("vault-door-parity");
         let global = root.join("global");
@@ -2033,7 +2003,6 @@ mod tests {
         assert_eq!(got.as_deref(), Some("fixture-age-key"), "notes={notes:?}");
         assert!(notes.is_empty(), "notes={notes:?}");
 
-        // Removing the node age identity refuses with gen3's `secret_key_denied`.
         fs::remove_file(age_vault.join("age-identity.txt")).unwrap();
         let mut missing_id_notes = Vec::new();
         let got = resolve_router_key(&global, &state_root, &st, &mut missing_id_notes);

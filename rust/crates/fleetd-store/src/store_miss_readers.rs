@@ -1,6 +1,3 @@
-//! `fleet store miss --transcript`: tools invoked just before a sentence in a transcript tail
-//! (`fleetd/hooks/store/miss.py`). Skips sidechains, keeps the last `KEPT_TOOLS` calls toward the
-//! sentence's final occurrence, and names the path on any unreadable or unmatched transcript.
 
 use crate::settings_ops::SettingsEngine;
 use crate::store_act;

@@ -1,12 +1,5 @@
 package main
 
-// The attached client's own hub-port carrier (gen3 fabd/hubports.py Carrier, ported to go/fabclient/hubports.go): a
-// job that asks --hub-port P reaches the listener its client serves on the client's 127.0.0.1:P. The client asks
-// job.preview for the node, opens one confirmed SSH reverse forward to it (fake ssh on PATH here: the "node" is this
-// host, so its loopback is the client's), proves the node-side listener loopback-only from the node's kernel tables,
-// pins the submit to that node, holds the forward while the job runs and ends it when the job ends. Before this, gen5's
-// client sent hub_ports and opened nothing (12-15: fab-console-follow's node walk read "console unreachable on
-// 127.0.0.1:7433: Connection refused").
 
 import (
 	"bufio"
@@ -49,14 +42,15 @@ func closedPort(t *testing.T) int {
 
 type hubPortRig struct {
 	sshDir string
+	bin    string // the PATH dir holding the fake ssh; a test may replace it
 	ports  []int
 }
 
 // newHubPortRig serves n loopback listeners (each answers "hub-console") and puts the fake ssh first on PATH.
 func newHubPortRig(t *testing.T, n int) *hubPortRig {
 	t.Helper()
-	rig := &hubPortRig{sshDir: t.TempDir()}
-	bin := t.TempDir()
+	rig := &hubPortRig{sshDir: t.TempDir(), bin: t.TempDir()}
+	bin := rig.bin
 	if err := os.WriteFile(filepath.Join(bin, "ssh"), []byte(fakeSSH), 0o755); err != nil {
 		t.Fatal(err)
 	}
@@ -279,5 +273,44 @@ func TestHubPortAllowedFalseRefusesBeforeSubmit(t *testing.T) {
 	}
 	if _, started := rig.file("argv"); started {
 		t.Fatal("a disabled hub port started an ssh carrier")
+	}
+}
+
+// The stub is ssh refusing the forward the way OpenSSH does under ExitOnForwardFailure.
+func TestHubPortCarrierRefusalNamesTheNodeAndSSHsReason(t *testing.T) {
+	hubPortEnv(t)
+	repoDir, tree := initGitBranchRepo(t, "main")
+	rig := newHubPortRig(t, 1)
+	port := rig.ports[0]
+	sshSays := fmt.Sprintf("Error: remote port forwarding failed for listen port %d", port)
+	failing := "#!/bin/sh\nprintf '%s\\n' \"$@\" > \"$FAKE_SSH_DIR/argv\"\necho '" + sshSays + "' >&2\nexit 255\n"
+	if err := os.WriteFile(filepath.Join(rig.bin, "ssh"), []byte(failing), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	rootDir := filepath.Join(t.TempDir(), "client-root")
+	fabd := &hubPortFabd{}
+	fabd.start(t, rootDir, tree, rig.ports, rig)
+
+	code, _, stderr := captureRun([]string{"test", "--client-root", rootDir, "--repo", repoDir, "--no-snapshot",
+		"--hub-port", strconv.Itoa(port), "--quiet", "--", "true"})
+	refusal := ""
+	for _, line := range strings.Split(stderr, "\n") {
+		if strings.Contains(line, "hub-port carrier") {
+			refusal = line
+		}
+	}
+	if code != 1 || !strings.Contains(refusal, "node-a") || !strings.Contains(refusal, sshSays) ||
+		!strings.Contains(refusal, "nothing was submitted") {
+		t.Fatalf("exit=%d refusal=%q (stderr=%q), want 1 and one refusal naming node-a, ssh's %q and nothing was submitted",
+			code, refusal, stderr, sshSays)
+	}
+	if _, started := rig.file("argv"); !started {
+		t.Fatal("the failing ssh was never started: the test proves nothing")
+	}
+	t.Logf("refusal: %s", refusal)
+	fabd.mu.Lock()
+	defer fabd.mu.Unlock()
+	if len(fabd.submits) != 0 {
+		t.Fatalf("a refused carrier submitted %d jobs, want 0", len(fabd.submits))
 	}
 }

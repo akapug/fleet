@@ -187,11 +187,6 @@ impl RpcDispatcher {
         Ok((result, None))
     }
 
-    /// gen3 `_project` / `_repo` (fabd/server.py): a request names its project and repo by id or by display name, and
-    /// every check after this one reads the id. Over gen3's rows a project is keyed by its prj_ id and a grant names
-    /// that id, so a client's `--project fleet-gen5` matched no grant and every name-addressed call (onboard, source.put,
-    /// job.submit) was refused at the 12-09 20:04Z cutover. A name that is already a key, or that no display name
-    /// matches exactly once, passes through unchanged.
     pub(crate) fn canonical_project<'a>(snap: &'a crate::store::StoreSnapshot, name: &'a str) -> &'a str {
         if snap.projects.contains_key(name) { return name; }
         let mut hits = snap.projects.iter()
@@ -233,8 +228,6 @@ impl RpcDispatcher {
         if op == "job.submit" {
             Self::validate_submit_custody(&params)?;
         }
-        // Gen3 attributes a cancel to the first requester. A retry can come from a new
-        // session; only the target (including its generation), not the explanation, is keyed.
         let payload_hash = if op == "job.cancel" {
             let mut target = params.clone();
             if let Some(obj) = target.as_object_mut() {
@@ -453,8 +446,6 @@ impl RpcDispatcher {
             _ => Err(FabError::bad_request(format!("unknown rpc op '{op}'"))),
         }?;
 
-        // A node that came up, freed, unbooked or unheld, a cancelled job or a new setting may let a queued job place:
-        // ring the dispatch round rather than leave it to the poll (gen3 sets dispatch_wake on the same events).
         if !preview
             && (op.starts_with("node.") || matches!(op, "admin.node.hold" | "job.cancel" | "config.set"))
         {
@@ -475,9 +466,7 @@ impl RpcDispatcher {
         Ok(result)
     }
 
-    /// The answer a replayed key gets: the one its write got, marked replayed. A submit's names its job for good, however that
-    /// job ended, with the job's state and record as they are now (gen3 server.py _submit_reply), from the snapshot or, past
-    /// its load window, the store's own rows: a caller that wants another run mints another key. A LAND's answer is its own.
+    /// The answer a replayed key gets: the one its write got, marked replayed.
     fn replayed_answer(store: &dyn FabStore, op: &str, params: &Value, mut cached: Value) -> Result<Value, FabError> {
         let Some(answer) = cached.as_object_mut() else { return Ok(cached) };
         answer.insert("replayed".to_owned(), Value::Bool(true));
@@ -564,7 +553,6 @@ impl RpcDispatcher {
                 "config.set" if params.get("doc").is_some() => {
                     policy.authorize(store, actor, "config.write", Some(req_str(params, "project")?), None)?;
                 }
-                // gen3 op_job_resize scopes a resize with job.cancel: whoever may cancel a job may narrow or widen it.
                 "job.cancel" | "job.resize" => {
                     policy.authorize_job(
                         store,
@@ -635,17 +623,15 @@ impl RpcDispatcher {
         }
         let guard = ctx.lock_store()?;
         if let Some(key) = params.get("key").and_then(Value::as_str) {
-            return Ok(json!({
-                "key": key,
-                "value": guard.snapshot().settings.get(key),
-            }));
+            // A value set live, else the one fabd's policy file holds (what a restart reads, crate::policy_file).
+            let live = guard.snapshot().settings.get(key).cloned();
+            let source = if live.is_some() { "live" } else { "policy file" };
+            let value = live.or_else(|| crate::policy_file::value(ctx.config, key));
+            return Ok(json!({ "key": key, "value": value, "source": value.as_ref().map(|_| source) }));
         }
         Ok(json!({ "settings": guard.snapshot().settings }))
     }
 
-    /// gen3 server.py op_config_get: a project's config document, `{project}` read on config.read. `override` is the
-    /// doc as config.set wrote it (gen3's latest project_configs row), `revision` its number (0: none yet) and
-    /// `doc_hash` its sha256. gen3's `effective` (the doc merged over defaults.json) and `catalog` are not ported.
     fn op_project_config_get(ctx: &RpcContext<'_>, actor: &str, project: &str) -> Result<Value, FabError> {
         let guard = ctx.lock_store()?;
         ctx.policy.authorize(guard.as_ref(), actor, "config.read", Some(project), None)?;
@@ -658,11 +644,6 @@ impl RpcDispatcher {
         }))
     }
 
-    /// gen3 server.py op_config_set: `{project, doc, key[, base_revision]}` replaces the project's config document whole
-    /// as its next revision, on config.write; a section that steers an act config.write does not carry (land, staging,
-    /// forge, secrets: gen3 defaults.json config_grants) takes a domain admin too when it changes. `key` is the
-    /// idempotency key (policy::op_uses_key_as_idempotency), a stale `base_revision` refuses, and the doc held already
-    /// byte for byte answers `unchanged`.
     fn op_project_config_set(ctx: &RpcContext<'_>, actor: &str, project: &str, params: &Value) -> Result<Value, FabError> {
         const SECTIONS: &[&str] = &["ci", "services", "land", "staging", "forge", "secrets"];
         const ADMIN_SECTIONS: &[&str] = &["land", "staging", "forge", "secrets"];
@@ -721,6 +702,13 @@ impl RpcDispatcher {
         let mut disk_flag_update: Option<(&str, bool)> = None;
         let (mut job_tmp_min_mb_update, mut disk_full_requeue_update, mut bash_cold_kinds) = (None, None, None);
         match key {
+            // The door writes these into fabd.json from their fleet settings at each pass (crate::fabd_node::door_setting),
+            // so a config.set of one would revert there: the durable tweak is the fleet setting.
+            k if crate::fabd_node::door_setting(k).is_some() => {
+                let s = crate::fabd_node::door_setting(k).unwrap_or_default();
+                return Err(FabError::bad_request(format!(
+                    "{k} is written into fabd.json by the fab node door from the fleet setting {s}: `fleet settings set {s} VALUE --because WHY` (the door's next pass restarts fabd with it); a config.set of it would revert at that pass")));
+            }
             "placement.memory_claims_used" => {
                 toggle_update = Some((key, crate::node_runner::validate_memory_claims_used(&value)?));
             }
@@ -768,8 +756,6 @@ impl RpcDispatcher {
                 let raw = value.as_str().ok_or_else(|| FabError::bad_request("ci.compiler_use_default must be one of auto, none"))?;
                 crate::compiler_use::CompilerUseDefault::parse(raw).map_err(FabError::bad_request)?;
             }
-            // A project's own setting, in its config doc (fab config set --project P --file DOC): no service-wide value
-            // of it is read, so one set here would be silently ignored (12-10 cutover: fleet-gen5's 60 never reached a job).
             "ci.target_slot_max_gb" => return Err(FabError::bad_request(
                 "ci.target_slot_max_gb is a project config setting: config.set {project, doc: {ci: {target_slot_max_gb: N}}, key}; the service-wide bound is job.target_slot_max_gb")),
             crate::engine::REFUSE_UNPLACEABLE if !value.is_boolean() => return Err(FabError::bad_request(format!("{key} must be true or false"))),
@@ -790,8 +776,12 @@ impl RpcDispatcher {
             "placement.rank_tie_margin" if !value.as_f64().is_some_and(|f| f.is_finite() && (0.0..1.0).contains(&f)) => return Err(FabError::bad_request("policy.placement.rank_tie_margin must be a fraction from 0 to under 1 (0: measured work alone decides)")),
             "job.silence_s" | "job.silence_busy_cpu_s" | "job.silence_declared_max_s" if !value.is_u64() => return Err(FabError::bad_request(format!("policy.{key} must be a non-negative integer"))),
             "job.silent_snapshot_bytes" if !value.as_u64().is_some_and(|n| n >= 1024) => return Err(FabError::bad_request("policy.job.silent_snapshot_bytes must be an integer >= 1024")),
-            // Judged as the config file's are (crate::gate_calm::apply_policy_entry), so a bad live value refuses here
-            // instead of persisting and being dropped at every read (read-after 85c32c8b P2-7).
+            // The grant round's settings, judged as the policy file's are (crate::grant_release::apply_policy_entry) and read
+            // live by the next round (JobEngine::grant_policy): a value the round cannot use is refused, never stored.
+            k if crate::grant_release::live_key(k) => {
+                let mut probe = ctx.config.grant_policy.clone();
+                crate::grant_release::apply_policy_entry(&mut probe, k, &value).map_err(FabError::bad_request)?;
+            }
             k if crate::gate_calm::live_key(k) => {
                 let mut probe = ctx.config.gate_calm.clone();
                 if !crate::gate_calm::apply_policy_entry(&mut probe, k, &value).map_err(FabError::bad_request)? {
@@ -807,16 +797,24 @@ impl RpcDispatcher {
             _ => {}
         }
         let mut guard = ctx.lock_store()?;
-        ctx.policy.authorize(guard.as_ref(), actor, "config.write", None, None)?;
+        if ctx.policy.ensure_domain_admin(guard.as_ref(), actor).is_err() {
+            ctx.policy.authorize(guard.as_ref(), actor, "config.write", None, None)?;
+        }
+        // Durable first (crate::policy_file): the store keeps these settings for the process only, so a value fabd's
+        // policy file does not hold came back as the file's at the next restart. Refused here, nothing changes.
+        let why = params.get("because").or_else(|| params.get("why")).and_then(Value::as_str).unwrap_or("");
+        let written = crate::policy_file::write(ctx.config, key, &value, actor, why, guard.snapshot().settings.get(key))?;
         guard.snapshot_mut().settings.insert(key.to_owned(), value.clone());
         guard.commit()?;
+        if key == "placement.gate_keeps_width" { ctx.engine.refresh_grant_classes(guard.snapshot())?; }
         drop(guard);
         if let Some((k, enabled)) = toggle_update { ctx.engine.set_placement_toggle(k, enabled)?; }
         if let Some(count) = bash_cold_kinds { ctx.engine.set_bash_cold_prior_kinds(count)?; }
         if let Some((k, enabled)) = disk_flag_update { ctx.engine.set_disk_policy_flag(k, enabled)?; }
         if let Some(mb) = job_tmp_min_mb_update { ctx.engine.set_job_tmp_min_mb(mb); }
         if let Some(enabled) = disk_full_requeue_update { ctx.engine.set_disk_full_requeue(enabled); }
-        Ok(json!({ "key": key, "value": value }))
+        Ok(json!({ "key": key, "value": value, "was": written.old, "file": written.file.display().to_string(),
+            "ledger": written.ledger.map(|p| p.display().to_string()) }))
     }
 
     fn op_project_onboard(
@@ -834,9 +832,6 @@ impl RpcDispatcher {
             .and_then(Value::as_str)
             .unwrap_or("");
         let mut guard = ctx.lock_store()?;
-        // gen3 op_project_onboard: a project that exists is the caller's when it already holds every onboard capability
-        // on that repo; then nothing changes and no project.onboard grant is asked for (the 12-09 cutover refused every
-        // seat's fab test here, since no gen3 principal holds project.onboard).
         let repo_key = format!("{project}/{repo}");
         if guard.snapshot().projects.contains_key(project) && guard.snapshot().repos.contains_key(&repo_key)
             && ONBOARD_HELD_CAPS.iter().all(|cap| ctx.policy.holds_grant(guard.as_ref(), actor, cap, Some(project), Some(repo)))
@@ -1034,7 +1029,6 @@ impl RpcDispatcher {
             let detail = params.get("data_host_detail").and_then(Value::as_str).unwrap_or("connection refused");
             return Err(crate::sources::data_host_rpc_error(host, rpc, timed_out, caller_s, ssh_s, detail));
         }
-        // input.max_bytes alone bounds an input (SourceStore::check_input_size, gen3); pack_max_bytes bounds artifacts.
         let mut res = ctx.sources.put_blob_range(project, &digest, offset, total_size, &data)?;
         if let Some(obj) = res.as_object_mut() {
             let held = obj.get("complete").and_then(Value::as_bool).unwrap_or(false);
@@ -1188,9 +1182,6 @@ impl RpcDispatcher {
     // -----------------------------------------------------------------------
 
     /// Authorize an `input.*` op.
-    /// Legacy Gen5 `input.read`/`input.write` grants match `(Some(project), repo)`.
-    /// Gen3 `source.put` is strictly repo-scoped (`fabd/server.py::_scope`), so it is only
-    /// accepted when the request names a non-empty `repo` (never matching a project-wide grant).
     fn authorize_input_op(
         store: &dyn FabStore,
         policy: &PolicyEngine,
@@ -1427,9 +1418,6 @@ impl RpcDispatcher {
         Ok(())
     }
 
-    /// gen3 server.py:1316 (submit) and :1080 (preview): a request with no kind takes its suite's
-    /// (kind_identity::suite_kind), before the land door reads it, and one with no argv its suite's argv (server.py:1325,
-    /// kind_identity::suite_argv: `fab test --suite NAME` with no command). Called only once the caller is authorized.
     fn take_suite(store: &dyn FabStore, req: &mut SubmitRequest, max_argv_items: usize) -> Result<(), FabError> {
         let config = store.snapshot().projects.get(&req.project).and_then(|p| p.extra.get(crate::kind_identity::PROJECT_CONFIG_KEY));
         let suite = req.extra.get("suite").and_then(Value::as_str).filter(|s| !s.is_empty());
@@ -1442,7 +1430,6 @@ impl RpcDispatcher {
                 .map_err(|name| FabError::bad_request(format!("REFUSED UNKNOWN_SUITE: {name} (the project's ci.suites has none of that name)")))?;
             if inherit_kind { req.kind = Some(suite_kind); }
         }
-        // A land runs the land suite through its own door (server.py:1320-1324), never the request's suite argv.
         if req.command.is_empty() && req.kind.as_deref() != Some("LAND") {
             if let Some(argv) = crate::kind_identity::suite_argv(config, suite) {
                 req.command = argv;
@@ -1464,7 +1451,6 @@ impl RpcDispatcher {
 
     /// Check the actual command, including a command inherited from the suite.
     fn refuse_unserved_step_plan(command: &[String]) -> Result<(), FabError> {
-        // gen3 fabd/nativesteps.py requested(): a step plan is the job whose argv starts with fab-step-plan.
         if command.first().map(String::as_str) == Some("fab-step-plan") {
             return Err(FabError::new(
                 crate::ErrorCode::Invalid,
@@ -1491,10 +1477,7 @@ impl RpcDispatcher {
         if req.extra.get("supersede_key").is_some_and(|v| !v.is_null() && !v.as_str().is_some_and(|s| !s.is_empty() && s.len() <= 512 && s.chars().all(|c| !c.is_control()))) {
             return Err(FabError::bad_request("supersede_key must be one printable line of 1 to 512 characters"));
         }
-        // gen3 testoptions.priority: `--research` names dispatch.research_priority, and a name outside
-        // dispatch.priority_order is refused rather than run as an unranked class.
         req.priority = crate::priority_class(&req.priority).map_err(|why| FabError::new(crate::ErrorCode::Invalid, why))?;
-        // gen3 server.py:1335-1343: `--cores N --exact WHY` places all or nothing on N, the reason recorded like a strict pin's.
         if let Some(exact) = req.extra.get("cores_exact").filter(|v| !v.is_null()) {
             let reason = exact.as_str().filter(|s| !s.trim().is_empty() && s.chars().count() <= crate::STRICT_REASON_MAX && s.chars().all(fleetd_infra::text::printable));
             let Some(reason) = reason else {
@@ -1506,9 +1489,6 @@ impl RpcDispatcher {
             req.extra.remove("cpu_min_millicores");
             if let Some(res) = req.extra.get_mut("resources").and_then(Value::as_object_mut) { res.remove("cpu_min_millicores"); }
         }
-        // gen3 testoptions.validate: focus is a boolean, and a focused TEST runs the native module selector against the
-        // land target (testoptions.resolve). This fabd ports no selector, so a focus is refused before anything is
-        // admitted or previewed: never a whole unfocused run under a focused request.
         match req.extra.get("focus") {
             None | Some(Value::Null) | Some(Value::Bool(false)) => {}
             Some(Value::Bool(true)) => return Err(FabError::new(crate::ErrorCode::Invalid,
@@ -1522,10 +1502,6 @@ impl RpcDispatcher {
         if req.extra.get("isolated_home").is_some_and(|v| !v.is_null() && !v.is_boolean()) {
             return Err(FabError::bad_request("isolated_home must be true or false"));
         }
-        // An independent source (`fab test --fab-source*`, gen3 client computeoptions.source) is a closed descriptor the
-        // job must act on: gen3 fabd/server.py:1405-1409 checked it (source_spec, isolated_home, never a LAND) and
-        // fabd/nodejob.py source_room laid the exact commit out and exported its names. This fabd has no source room, so
-        // after gen3's own checks it refuses the descriptor by name; flattened into `extra` it was dropped unread.
         if let Some(source) = req.extra.get("source") {
             crate::compute_options::validate_source_spec(source).map_err(|e| FabError::bad_request(e.0))?;
             if req.extra.get("isolated_home").and_then(Value::as_bool) != Some(true) {
@@ -1609,8 +1585,6 @@ impl RpcDispatcher {
                     req.max_cores = Some(c);
                 }
             }
-            // A least only where the ask states one (`--cores MIN:MAX`). A plain `--cores N` states none: the engine gives it
-            // the grant round's least (JobEngine::submit_core_bounds), never N, as it does a seat's N:N. An exact ask drops any least (gen3 server.py:1342).
             if req.min_cores.is_none() && req.extra.get("cores_exact").is_none_or(Value::is_null) {
                 req.min_cores = resources.get("cpu_min_millicores").and_then(milli_to_cores);
             }
@@ -1639,9 +1613,6 @@ impl RpcDispatcher {
         Ok(req)
     }
 
-    /// Gen3 `fabd/server.py:1415-1428`: derive `unsandboxed` (`sandbox=bwrap`, `root=uid0`, `userns=1`)
-    /// and `user_manager` (`user_manager=bus`) from `requires` (and explicit booleans), enforce the
-    /// explicit non-wildcard grants `job.user_manager` / `job.unsandboxed`, and persist derived flags.
     fn resolve_and_authorize_sandbox_caps(
         ctx: &RpcContext<'_>,
         store: &dyn FabStore,
@@ -1689,9 +1660,6 @@ impl RpcDispatcher {
         if user_manager {
             req.extra.insert("user_manager".to_owned(), json!(true));
         }
-        // Gen3 `fabd/server.py:1541-1545`: the explicit grant job.docker on the repo is the job's docker, on every
-        // job its principal sends, with no ask of its own; a job that narrows its network never gets it (docker's
-        // containers use the node's network). The node runner binds the socket only for a job that carries it.
         if params.get("isolated_network").is_none()
             && ctx.policy.holds_grant(store, actor, "job.docker", Some(&req.project), Some(&req.repo))
         {
@@ -1832,8 +1800,6 @@ impl RpcDispatcher {
                         req.project, req.repo
                     ))
                 })?;
-                // A tree the request names is the tip's, or the submit is refused: the record keeps only the tree the
-                // server read (gen3 fabd/client.py checks the same pair before it submits).
                 if let Some(claimed) = req.tree.as_deref().filter(|t| !t.is_empty()) {
                     if claimed != tree {
                         return Err(FabError::bad_request(format!(
@@ -2039,8 +2005,6 @@ impl RpcDispatcher {
             .and_then(Value::as_u64)
             .unwrap_or(ctx.config.job_wait_default_timeout_ms)
             .min(ctx.config.job_wait_max_ms);
-        // gen3 compares the row's revision with the request's seen_revision as given: absent or null (a first wait)
-        // never matches, and neither does a value that is not a revision, so each answers at once.
         let seen = params.get("seen_revision").and_then(Value::as_u64);
         let job = ctx.engine.wait_job(job_id, seen, timeout_ms)?;
         // Post-job.wait `_credential_stands` check (blueprint section 2).
@@ -2273,10 +2237,6 @@ impl RpcDispatcher {
             filters.insert("project".to_owned(), json!(p));
         }
 
-        // The page is bounded by the reply frame as well as by rows (gen3 fabd/recordread.py:69 `byte_limit =
-        // min(page_bytes, wire.MAX_FRAME)`): a row cap alone let 200 full job docs (12-14: scratch jobs carry ~60 KB of
-        // argv each) pass the 16 MiB frame, and the reply was never sent. Rows that fit are answered with next_before at
-        // the last one, so the caller pages on; one row that alone passes the frame is refused in words.
         let envelope = serde_json::to_vec(&json!({
             "ok": true, "jobs": [], "filters": Value::Object(filters.clone()), "next_before": i64::MAX,
         }))
@@ -2338,19 +2298,19 @@ impl RpcDispatcher {
                 .as_deref()
                 .filter(|h| !h.is_empty() && *h != crate::sqlite_store::UNPLACED_NODE)
             {
-                let gen3_key = job
+                let prior_key = job
                     .extra
-                    .get("gen3_effect_key")
+                    .get("prior_effect_key")
                     .and_then(Value::as_str)
                     .filter(|s| !s.is_empty());
                 let is_remote = ctx.engine.is_remote_host(host)
-                    || (!matches!(host, "local" | "local-process") && gen3_key.is_some());
+                    || (!matches!(host, "local" | "local-process") && prior_key.is_some());
                 if is_remote {
                     let mut keys: Vec<&str> = Vec::new();
                     if let Some(att) = job.current_attempt_id.as_deref().filter(|s| !s.is_empty()) {
                         keys.push(att);
                     }
-                    if let Some(ek) = gen3_key {
+                    if let Some(ek) = prior_key {
                         if !keys.contains(&ek) {
                             keys.push(ek);
                         }
@@ -2428,8 +2388,6 @@ impl RpcDispatcher {
 
     fn op_job_cancel(ctx: &RpcContext<'_>, actor: &str, params: &Value) -> Result<Value, FabError> {
         let job_id = req_str_any(params, &["job", "job_id"])?;
-        // The authenticated principal holds the grant. `by` reports which seat on that box
-        // asked; it never authorizes a cancellation (gen3 fabd/server.py op_job_cancel).
         let by = &params["by"];
         let reason = params["reason"].as_str();
         let require_reason = ctx.config.extra.get("job.cancel_foreign_needs_reason").and_then(Value::as_bool).unwrap_or(true);
@@ -2474,7 +2432,6 @@ impl RpcDispatcher {
 
     fn op_job_resize(ctx: &RpcContext<'_>, actor: &str, params: &Value) -> Result<Value, FabError> {
         let job_id = req_str_any(params, &["job", "job_id"])?;
-        // gen3 fabd/server.py op_job_resize: "Whoever may cancel the job may narrow or widen it" (no job.resize grant).
         Self::authorize_job(ctx, actor, params, job_id, "job.cancel")?;
         let positive = |key: &str| params.get(key).map(|v| {
             v.as_u64().filter(|&n| n > 0).ok_or_else(|| FabError::bad_request(format!("{key} must be a positive integer")))
@@ -2529,7 +2486,7 @@ impl RpcDispatcher {
 
     fn op_job_preview(ctx: &RpcContext<'_>, actor: &str, params: &Value) -> Result<Value, FabError> {
         let mut req = Self::parse_submit_request(params)?;
-        let stored_wait = {
+        let place_wait_s = {
             let guard = ctx.store.lock().map_err(|_| FabError::internal("store lock poisoned"))?;
             ctx.policy.authorize(guard.as_ref(), actor, "job.submit", Some(&req.project), Some(&req.repo))?;
             Self::take_suite(guard.as_ref(), &mut req, ctx.config.max_argv_items)?;
@@ -2548,12 +2505,12 @@ impl RpcDispatcher {
                 guard
             } else { guard };
             Self::resolve_and_authorize_sandbox_caps(ctx, guard.as_ref(), actor, &mut req, params)?;
-            guard.snapshot().settings.get(crate::grant_release::POLICY_KEY_HUB_PORT_PLACE_WAIT_S).and_then(Value::as_u64)
+            ctx.engine.grant_policy(guard.snapshot()).hub_port_place_wait_s
         };
         let requires = ctx.engine.requested_requirements(&req)?;
         let gateway = BTreeMap::from([(
             crate::grant_release::DOOR_SETTING_HUB_PORT_PLACE_WAIT_S.to_owned(),
-            stored_wait.unwrap_or(ctx.config.grant_policy.hub_port_place_wait_s),
+            place_wait_s,
         )]);
         let wait_s = crate::grant_release::door_hub_port_place_wait_s(&gateway);
         let wait_mode = params.get("wait").and_then(Value::as_bool).unwrap_or(false);
@@ -2679,8 +2636,6 @@ impl RpcDispatcher {
         actor: &str,
         params: &Value,
     ) -> Result<Value, FabError> {
-        // This public door reports evidence only. An admitted attempt must own
-        // any future reuse decision, as in the Gen3 executor.
         use crate::steps::{ReuseSettings, StepReuseStore, DEFAULT_REUSE_MAX_ROWS};
         let project = req_str(params, "project")?;
         let (settings, readable_repos) = {
@@ -2782,8 +2737,8 @@ impl RpcDispatcher {
         if history && params.get("limit").is_some_and(|v| !v.is_null()) {
             return Err(FabError::bad_request("--history and --limit are alternatives"));
         }
-        let status_limit = snap.settings.get("read.status_limit").and_then(Value::as_u64).unwrap_or(20) as usize;
-        let history_rows = snap.settings.get("read.history_rows").and_then(Value::as_u64).unwrap_or(200) as usize;
+        let status_limit = crate::live_setting(&snap.settings, ctx.config, "read.status_limit").and_then(Value::as_u64).unwrap_or(20) as usize;
+        let history_rows = crate::live_setting(&snap.settings, ctx.config, "read.history_rows").and_then(Value::as_u64).unwrap_or(200) as usize;
         let per_node = match params.get("limit") {
             None | Some(Value::Null) => if history { history_rows } else { status_limit },
             Some(Value::String(s)) if s == "default" => status_limit,
@@ -2907,7 +2862,7 @@ impl RpcDispatcher {
         }).collect();
         let caller_waits = Self::caller_waits_doc(&queued);
         let visible = (!admin).then(|| snap.jobs.values().filter(|j| job_visible(j)).map(|j| j.project.as_str()).collect::<BTreeSet<_>>());
-        let shares = Self::build_shares_doc(snap, now, pool_cores, visible.as_ref());
+        let shares = Self::build_shares_doc(snap, ctx.config, now, pool_cores, visible.as_ref());
         Ok(json!({
             "ok": true, "now": now as f64 / 1000.0, "scope": scope,
             "executors": executors_doc, "queued": queued, "caller_waits": caller_waits,
@@ -2922,11 +2877,6 @@ impl RpcDispatcher {
         }))
     }
 
-    /// `fab status --waits` (crate::queue_waits, gen3 fabd/server.py _waits): every job the caller may read submitted in
-    /// [until - window_s, until), with its submitted, admitted, started and finished epochs, priority, submitter and node,
-    /// and its queue wait p50/p95 by priority. window_s defaults to `read.waits_window_s` and is bounded by
-    /// `read.waits_window_max_s`; until (exclusive) defaults to the end of the current second, so a past hour reads the
-    /// same after it ends. A domain admin reads every job (scope all), anyone else the repos it holds job.read on.
     fn status_waits(ctx: &RpcContext<'_>, store: &dyn FabStore, actor: &str, params: &Value) -> Result<Value, FabError> {
         let snap = store.snapshot();
         let setting = |key: &str, configured: u64| snap.settings.get(key).and_then(Value::as_u64).filter(|n| *n >= 1).unwrap_or(configured);
@@ -3005,7 +2955,6 @@ impl RpcDispatcher {
             let cores = f64::from(if j.allocated_cores > 0 { j.allocated_cores } else { j.min_cores });
             slot.cores += cores;
             slot.claimed += cores;
-            // The engine's busy window (gen3 busy_of); a job with no two readings yet counts in busy_unread, not as 0 busy.
             match ctx.engine.busy_of(&j.job_id) { Some(b) => slot.busy += b, None => slot.unread += 1 }
             // Who holds claimed but idle cores here (over job.busy_window_fab_s): what the resize round takes for a job waiting here.
             if let Some(ic) = ctx.engine.idle_claim_of(snap, j, now_s) {
@@ -3071,10 +3020,18 @@ impl RpcDispatcher {
                 }));
             }
             if let Some(b) = snap.bookings.get(&node.host).filter(|b| b.is_live_at(now)) {
-                let booked = b.extra.get("cores").and_then(Value::as_u64).unwrap_or(u64::from(node.total_cores));
+                // The cores the booking holds now, as placement counts them (engine.rs `wanted_cores`): a whole booking the node's
+                // every core, a core booking the cores it names.
+                let booked = if b.is_yielded() {
+                    0
+                } else {
+                    b.booked_cores().unwrap_or(if b.is_whole() { u64::from(node.total_cores) } else { 0 })
+                };
+                // whole: the booking holds the whole node now (a yielded one gave its node back to placement).
                 holds_list.push(json!({
                     "source": "book", "cores": booked, "expires_at": b.expires_ms / 1000,
                     "reason": b.reason, "holder": b.owner,
+                    "whole": b.is_whole() && !b.is_yielded(), "yielded": b.is_yielded(),
                 }));
             }
             let stalled = node_stalled_text(node, stall_bar);
@@ -3131,8 +3088,6 @@ impl RpcDispatcher {
             } else {
                 None
             };
-            // Only what admission reads: free cores. No slot figure: build_slots/node.default_build_slots bound nothing in
-            // placement (gen3 showed them too, as a gauge with no reader), so a "free slots" here was a number that lied.
             let free_obj = if held || excluded || node.status != NodeStatus::Online {
                 json!({ "cores": 0.0 })
             } else {
@@ -3162,6 +3117,9 @@ impl RpcDispatcher {
         let mut queued_rows = Vec::new();
         let mut pools: BTreeSet<Option<&str>> = BTreeSet::new();
         let mut accepted: Vec<&JobRecord> = Vec::new();
+        // Count pre-push TEST gates here only, not as LAND for status or shutdown.
+        let counts_for_land = |job: &JobRecord| Self::is_land_or_forge_job(job)
+            || (job.extra.get("kind").and_then(Value::as_str) == Some("TEST") && ctx.engine.is_push_proof_gate(job));
         let (mut land_queued, mut land_oldest_s) = (0usize, 0u64);
         for job in snap.jobs.values().filter(|j| j.state == JobState::Accepted) {
             accepted.push(job);
@@ -3171,7 +3129,7 @@ impl RpcDispatcher {
         for job in accepted {
             let q_ms = if job.queued_ms > 0 { job.queued_ms } else { job.created_ms };
             let wait_s = now.saturating_sub(q_ms) / 1000;
-            if Self::is_land_or_forge_job(job) {
+            if counts_for_land(job) {
                 land_queued += 1;
                 land_oldest_s = land_oldest_s.max(wait_s);
             }
@@ -3216,7 +3174,7 @@ impl RpcDispatcher {
         let unplaced_reading = format!("{unplaced_jobs} queued, oldest {}{idle_part}{tail}", fmt_age_s(oldest));
         let visible = (!admin).then(|| snap.jobs.values().filter(|j| job_visible(j)).map(|j| j.project.as_str()).collect::<BTreeSet<_>>());
         let caller_waits = Self::caller_waits_doc(&queued_rows);
-        let land_placed = snap.jobs.values().filter(|j| j.state.is_live() && j.state != JobState::Accepted && Self::is_land_or_forge_job(j)).count();
+        let land_placed = snap.jobs.values().filter(|j| j.state.is_live() && j.state != JobState::Accepted && counts_for_land(j)).count();
         const ENDED_FAILURES_WINDOW_S: u64 = 3600;
         let ended_cutoff_ms = now.saturating_sub(ENDED_FAILURES_WINDOW_S * 1000);
         let (mut n_ended, mut n_ok, mut n_fail, mut n_cancel, mut n_infra, mut n_test) =
@@ -3244,9 +3202,7 @@ impl RpcDispatcher {
         }
         Ok(json!({
             "ok": true, "now": now_s, "scope": scope, "caller_waits": caller_waits, "sizes": [],
-            // gen3 op_capacity_read's identity and readings: the release and policy this fabd started with; its LAND
-            // queue; no resource meter or monitor cycle health (gen3's own null for a fabd that keeps neither).
-            "fabd": Self::service_identity(ctx.config), "sizes_unmetered": Self::sizes_unmetered_none(),
+            "fabd": Self::service_identity(ctx.config, &snap.settings), "sizes_unmetered": Self::sizes_unmetered_none(),
             "land_placement": { "scope": scope, "queued": land_queued, "placed": land_placed, "oldest_wait_s": land_oldest_s },
             "ended_failures": {
                 "window_s": ENDED_FAILURES_WINDOW_S, "scope": "all", "ended": n_ended,
@@ -3259,7 +3215,7 @@ impl RpcDispatcher {
             "unplaced_jobs": unplaced_jobs, "idle_up": idle_up, "unplaced_reading": unplaced_reading,
             "placement": { "queued": unplaced_jobs, "placed": placed_jobs, "oldest_wait_s": oldest, "pin_waiting": pin_waiting_total, "hard_pinned": hard_pinned_total },
             "pin_waiting": pin_waiting, "hard_pinned": hard_pinned, "queued": queued_rows,
-            "shares": Self::build_shares_doc(snap, now, total_cores, visible.as_ref()), "nodes": per_node,
+            "shares": Self::build_shares_doc(snap, ctx.config, now, total_cores, visible.as_ref()), "nodes": per_node,
         }))
     }
 
@@ -3393,13 +3349,8 @@ impl RpcDispatcher {
         json!({ "jobs": jobs, "oldest_s": oldest })
     }
 
-    /// gen3 engine.share_readout, for status.read and capacity.read: per project with work queued or running, its weight
-    /// (`fab.shares`, 1 when unnamed), the cores its live jobs hold, the cores and jobs it has waiting, its oldest wait
-    /// (since each job last entered the queue) and its fair share of `pool_cores`; `alarm` is one line when a project
-    /// waited past `fab.share_alarm_min` while another holds over twice its share. The pool is shared, so every project
-    /// counts; `visible` keeps other projects' names from a scoped reader (None: all).
-    fn build_shares_doc(snap: &crate::store::StoreSnapshot, now: u64, pool_cores: u32, visible: Option<&BTreeSet<&str>>) -> Value {
-        let weights = snap.settings.get("fab.shares");
+    fn build_shares_doc(snap: &crate::store::StoreSnapshot, config: &FabConfig, now: u64, pool_cores: u32, visible: Option<&BTreeSet<&str>>) -> Value {
+        let weights = crate::live_setting(&snap.settings, config, "fab.shares");
         let weight = |p: &str| weights.and_then(|w| w.get(p)).and_then(Value::as_u64).unwrap_or(1);
         let (mut used, mut waiting) = (BTreeMap::<&str, u64>::new(), BTreeMap::<&str, (u64, usize, u64)>::new());
         for job in snap.jobs.values() {
@@ -3423,8 +3374,7 @@ impl RpcDispatcher {
                     "oldest_wait_s": queued.map(|q| now.saturating_sub(q.2) / 1000),
                     "share_cores": (f64::from(pool_cores) * w as f64 / total as f64 * 10.0).round() / 10.0 })
         }).collect();
-        // gen3 fabd/defaults.json fab.share_alarm_min.
-        let alarm_min = snap.settings.get("fab.share_alarm_min").and_then(Value::as_u64).unwrap_or(10);
+        let alarm_min = crate::live_setting(&snap.settings, config, "fab.share_alarm_min").and_then(Value::as_u64).unwrap_or(10);
         let num = |r: &Value, k: &str| r[k].as_f64().unwrap_or(0.0);
         let waiter = rows.iter().filter(|r| r["oldest_wait_s"].as_u64().is_some_and(|w| w > alarm_min.saturating_mul(60)))
             .max_by_key(|r| r["oldest_wait_s"].as_u64());
@@ -3441,19 +3391,14 @@ impl RpcDispatcher {
         json!({ "pool_cores": pool_cores, "projects": rows, "alarm": alarm, "alarm_min": alarm_min })
     }
 
-    /// gen3's `sizes_unmetered` beside an empty `sizes`: gen5 keeps no kind book, so no kind is read out or left out.
     fn sizes_unmetered_none() -> Value {
         json!({ "kinds": 0, "runs": 0, "why": [] })
     }
 
-    /// gen3 server.service_identity: the commit this fabd's release was built from (the release's artifact-manifest.json
-    /// beside bin/, read once; null when it names none) and a digest of the policy it started with: its settings, not
-    /// where it keeps its data, listens, or which domain it serves, so two fabds on one policy read one digest.
-    fn service_identity(config: &FabConfig) -> Value {
+    fn service_identity(config: &FabConfig, live: &BTreeMap<String, Value>) -> Value {
         static COMMIT: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
         let commit = COMMIT.get_or_init(|| {
             let root = std::env::current_exe().ok()?.parent()?.parent()?.to_path_buf();
-            // fail-open-allow: gen3 cyclehealth.image_sha answers None (release UNKNOWN) for a missing or unreadable manifest.
             let (bytes, _) = fleetd_infra::fs::read_no_follow(&root.join("artifact-manifest.json"), 1 << 20, false).ok()?;
             let commit = serde_json::from_slice::<Value>(&bytes).ok()?.get("commit")?.as_str()?.to_owned();
             (commit.len() == 40 && commit.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))).then_some(commit)
@@ -3465,7 +3410,33 @@ impl RpcDispatcher {
             }
         }
         let body = serde_json::to_vec(&policy).unwrap_or_default();
-        json!({ "release_commit": commit, "policy_digest": format!("sha256:{}", sha256_hex(&body)) })
+        let shown = |m: &BTreeMap<String, Value>| m.iter().filter(|(k, _)| EFFECTIVE_POLICY_PREFIXES.iter().any(|p| k.starts_with(p)))
+            .map(|(k, v)| (k.clone(), v.clone())).collect::<serde_json::Map<String, Value>>();
+        let live_shown = shown(live);
+        let live_read: serde_json::Map<String, Value> = live_shown.keys().map(|k| (k.clone(), json!(Self::reads_live(k)))).collect();
+        json!({ "release_commit": commit, "policy_digest": format!("sha256:{}", sha256_hex(&body)),
+                "policy": shown(&config.policy_read), "live": live_shown, "live_read": live_read })
+    }
+
+    /// Whether a placement reader consults a live config.set of `key` (the store's settings over the policy fabd started
+    /// with): Some(true) where one does, Some(false) where the only reader is the config fabd started with, None where
+    /// this fabd cannot say. Read off the readers: the engine's live_setting and snap.settings reads, the calm gate's
+    /// live keys, the reserves table, and the toggles config.set hands the engine at once. The grant round reads its
+    /// policy from the config alone (grant_release.rs, cfg.grant_policy), so a config.set of job.grant_release_* is
+    /// stored and never reaches it.
+    fn reads_live(key: &str) -> Option<bool> {
+        const READ_LIVE: &[&str] = &[
+            "placement.pack_first", "placement.preferred_pin_respects_calm", "placement.admit_io_pressure_max_pct",
+            "placement.gate_preempt_max", "placement.io_settle_s", "placement.leased_slot_net_of_existing", "placement.preempt_max_age_s",
+            "placement.memory_claims_used", "placement.memory_claims", "placement.scratch_family_prior", "placement.memory_family_prior",
+            "placement.learned_memory", "placement.disk_claims", "placement.learned_scratch", "placement.disk_claims_written",
+            "placement.job_tmp_min_mb", "job.disk_full_requeue", crate::engine::LEARNED_CLAIMS, crate::engine::MEASURED_CLAIM,
+            crate::engine::CLAIM_SETTLE, crate::engine::CLAIM_GROWTH, crate::engine::WRAPPED_FAMILY, crate::engine::REFUSE_UNPLACEABLE,
+        ];
+        if key.starts_with("job.grant_release_") {
+            return Some(false);
+        }
+        (READ_LIVE.contains(&key) || crate::gate_calm::live_key(key) || crate::reserves::validate(key, &Value::Null).is_some()).then_some(true)
     }
 
     // -----------------------------------------------------------------------
@@ -3486,8 +3457,6 @@ impl RpcDispatcher {
             }
         }
         let now = now_ms();
-        // gen3 `fab capacity` shows the measured speed beside the declared one (NodeRunner.measured_speeds): read live
-        // from the store's walls, so a restarted fabd shows what the last one measured.
         let speeds = crate::measured_speed::measured_speeds(snap, now, &crate::measured_speed::SpeedPolicy::of(ctx.config));
         let nodes = snap
             .nodes
@@ -3534,10 +3503,6 @@ impl RpcDispatcher {
     }
 
     fn node_observation_row(node: &NodeRecord) -> Result<Value, FabError> {
-        // Gen3 b0f0e5a84707: fabd/server.py::op_node_list puts the observed row
-        // beside inventory identity and live job/hold data. NodeRecord.extra
-        // retains those flat observed fields; registration and last_seen_ms
-        // do not prove a probe happened.
         let up = node.extra.get("up").and_then(Value::as_bool);
         let state = node.extra.get("probe_state").and_then(Value::as_str);
         let no_answer = node.extra.get("no_answer").and_then(Value::as_bool);
@@ -3550,7 +3515,6 @@ impl RpcDispatcher {
             _ => (false, "UNKNOWN"),
         };
         let mut row = serde_json::to_value(node)?;
-        // Keep the Gen3 `node.list` display spelling without feeding this load to placement health.
         let remote_load = row.as_object_mut().and_then(|fields| fields.remove(crate::probe::REMOTE_PROBE_LOAD_KEY));
         if let Some(load) = remote_load.filter(|_| up) {
             row["load"] = load;
@@ -3695,10 +3659,6 @@ impl RpcDispatcher {
         row["probe_state"] = json!(state);
         row["no_answer"] = json!(state == "NO_ANSWER");
         if state == "UNKNOWN" {
-            // Gen3 read_nodes uses this reason when no probe completed (even
-            // when its fallback enum says UNREACHABLE), and says LATE when a
-            // first probe is actually pending. Without the probe adapter,
-            // claim neither an in-flight probe nor an observed failure.
             if row["reason"].as_str().is_none_or(str::is_empty) {
                 row["reason"] = json!("fabd: no completed node probe");
             }
@@ -3858,8 +3818,6 @@ impl RpcDispatcher {
         if node.measured_at_ms.is_none() {
             node.measured_at_ms = params.get("measured_at_ms").and_then(Value::as_u64);
         }
-        // gen3's row for the node keeps the fence its custody checks read and the boot it was bound under (engine.py
-        // _bind_node: the fence rises only with a new boot), under its executor: a register carries them over.
         if let Some(prev) = guard.snapshot().nodes.get(host) {
             if node.executor.is_none() {
                 node.executor.clone_from(&prev.executor);
@@ -4051,8 +4009,6 @@ impl RpcDispatcher {
         Ok(json!({ "host": host, "dry": false, "gc_runs": runs, "gc_preview": preview }))
     }
 
-    /// gen3 `Server._node_arg` after `_operator`: the caller holds `node.power` (gen3 `node.operate`), then the request
-    /// names its `node` (and may name its `executor`). -> (executor, node).
     fn power_node_arg<'p>(ctx: &RpcContext<'_>, actor: &str, params: &'p Value) -> Result<(Option<&'p str>, &'p str), FabError> {
         {
             let guard = ctx.lock_store()?;
@@ -4071,8 +4027,6 @@ impl RpcDispatcher {
         Ok((executor, node))
     }
 
-    /// `fab sleep`, `fab down`, `fab up` (gen3 fabd/node_lifecycle.py `NodePowerOps`): node_power's transition, which
-    /// refuses POWER_UNSAFE when no executor binds the node's power.
     fn op_node_power(ctx: &RpcContext<'_>, actor: &str, params: &Value, mode: &str) -> Result<Value, FabError> {
         let (executor, node) = Self::power_node_arg(ctx, actor, params)?;
         let no_poweroff = match params.get("no_poweroff") {
@@ -4091,8 +4045,6 @@ impl RpcDispatcher {
         power.operate(actor, executor, node, verb)
     }
 
-    /// `fab wake HOST` (gen3 fabd/server.py `op_node_wake`): holds the connection until ssh answers or
-    /// `node.wake_wait_s` passes.
     fn op_node_wake(ctx: &RpcContext<'_>, actor: &str, params: &Value) -> Result<Value, FabError> {
         let (executor, node) = Self::power_node_arg(ctx, actor, params)?;
         let power = ctx
@@ -4248,7 +4200,7 @@ impl RpcDispatcher {
                 Some(hold.reason.clone())
             } else {
                 hold.extra
-                    .get("gen3_reason")
+                    .get("prior_reason")
                     .and_then(Value::as_str)
                     .filter(|s| s.starts_with(crate::node_lifecycle::MAINT_HOLD_PREFIX))
                     .map(str::to_owned)
@@ -4265,8 +4217,8 @@ impl RpcDispatcher {
                 json!({ "error_kind": "UNKNOWN_HOLDER", "host": host, "node": host }),
             ));
         };
-        const GEN3_HOLD_NO_END: i64 = 253_402_300_799;
-        let until_s = hold.expires_ms.map_or(GEN3_HOLD_NO_END, |e| (e / 1000) as i64);
+        const PRIOR_HOLD_NO_END: i64 = 253_402_300_799;
+        let until_s = hold.expires_ms.map_or(PRIOR_HOLD_NO_END, |e| (e / 1000) as i64);
         let mut live_holders: BTreeMap<String, crate::node_lifecycle::MaintHolder> = doc
             .holders
             .iter()
@@ -4430,7 +4382,7 @@ impl RpcDispatcher {
             serde_json::to_string(&doc)?
         );
         hold.reason = encoded.clone();
-        hold.extra.insert("gen3_reason".to_owned(), json!(encoded));
+        hold.extra.insert("prior_reason".to_owned(), json!(encoded));
         guard.snapshot_mut().node_holds.insert(host.to_owned(), hold);
         guard.commit()?;
         Ok(json!({
@@ -4559,7 +4511,7 @@ impl RpcDispatcher {
         let remote_key = job.as_ref().and_then(|j| {
             j.current_attempt_id.as_deref().or_else(|| {
                 j.extra
-                    .get("gen3_effect_key")
+                    .get("prior_effect_key")
                     .and_then(Value::as_str)
                     .filter(|s| !s.is_empty())
             })
@@ -4873,7 +4825,6 @@ impl RpcDispatcher {
             .unwrap_or(&ctx.config.domain_id);
         let mut extra = BTreeMap::new();
         extra.insert("fleet".to_owned(), json!(fleet));
-        // gen3's principal_fleets row names the principal in its fleet (server.py op_admin_principal_add: fleet, name).
         extra.insert("fleet_name".to_owned(), json!(name));
         let principal = Principal {
             name: name.to_owned(),
@@ -4921,7 +4872,6 @@ impl RpcDispatcher {
         let name = req_str(params, "principal")?;
         let mut guard = ctx.lock_store()?;
         ctx.policy.ensure_domain_admin(guard.as_ref(), actor)?;
-        // gen3 keeps a domain admin (server.py op_admin_principal_delete refuses it, INVALID).
         if guard.get_principal(name).is_some_and(|p| p.domain_admin) {
             return Err(FabError::bad_request(format!("INVALID: a domain admin stays ({name})")));
         }
@@ -5307,14 +5257,14 @@ impl RpcDispatcher {
                     .filter(|h| h.is_finite() && *h > 0.0)
                     .map(|h| now.saturating_add((h * 3_600_000.0).round() as u64))
             });
-        const GEN3_HOLD_NO_END: i64 = 253_402_300_799;
-        let until_s = expires_ms.map_or(GEN3_HOLD_NO_END, |e| (e / 1000) as i64);
+        const PRIOR_HOLD_NO_END: i64 = 253_402_300_799;
+        let until_s = expires_ms.map_or(PRIOR_HOLD_NO_END, |e| (e / 1000) as i64);
         let mut extra = BTreeMap::new();
         let is_verbatim_hold = reason.starts_with(crate::node_lifecycle::POWER_HOLD_PREFIX)
             || reason.starts_with("node-reboot:");
         let display_reason = if reason.starts_with(crate::node_lifecycle::MAINT_HOLD_PREFIX) {
             if crate::node_lifecycle::parse_maint_metadata(reason).is_some() {
-                extra.insert("gen3_reason".to_owned(), json!(reason));
+                extra.insert("prior_reason".to_owned(), json!(reason));
                 crate::node_lifecycle::display_maint_reason(reason)
             } else {
                 reason.to_owned()
@@ -5323,7 +5273,7 @@ impl RpcDispatcher {
             reason.to_owned()
         } else {
             let encoded = crate::node_lifecycle::encode_maint_reason(reason, actor, actor, until_s);
-            extra.insert("gen3_reason".to_owned(), json!(encoded));
+            extra.insert("prior_reason".to_owned(), json!(encoded));
             reason.to_owned()
         };
         let hold = NodeHold {
@@ -5470,19 +5420,14 @@ impl RpcDispatcher {
         Ok(json!({ "admission_closed": closed, "reason": reason }))
     }
 
-    /// A dispatch barrier for a rollback (scripts/fabd-cutover) or a drain before a restart (fabd_node.rs): `pause` fences dispatch (`JobEngine::pause_dispatch_lease`, a lease),
-    /// `resume` lifts it, `status` reads it. The reply names the process that holds it, so the caller can tell the
-    /// fabd serving now acknowledged it.
     fn op_admin_dispatch(ctx: &RpcContext<'_>, actor: &str, params: &Value) -> Result<Value, FabError> {
         {
             let guard = ctx.lock_store()?;
             ctx.policy.ensure_domain_admin(guard.as_ref(), actor)?;
         }
-        // The lease's length is the server's (fabd.rollback_pause_ttl_s, default 120 s): one systemctl step's timeout
-        // (fabd-cutover's 60 s) and the stop's margin fit in it, and a rollback that dies holds fab's placement 2 min at most.
         let ttl_ms = {
             let guard = ctx.lock_store()?;
-            guard.snapshot().settings.get("fabd.rollback_pause_ttl_s").and_then(Value::as_u64).filter(|s| *s > 0).unwrap_or(120)
+            crate::live_setting(&guard.snapshot().settings, ctx.config, "fabd.rollback_pause_ttl_s").and_then(Value::as_u64).filter(|s| *s > 0).unwrap_or(120)
         }.saturating_mul(1000);
         let id = || params.get("pause_id").and_then(Value::as_str).filter(|s| !s.is_empty())
             .ok_or_else(|| FabError::bad_request("admin.dispatch pause, renew and resume name their pause_id"));
@@ -5518,22 +5463,23 @@ impl RpcDispatcher {
         let guard = ctx.lock_store()?;
         ctx.policy.ensure_domain_admin(guard.as_ref(), actor)?;
         let action = params.get("action").and_then(Value::as_str).unwrap_or("status");
+        let place_wait_s = ctx.engine.grant_policy(guard.snapshot()).hub_port_place_wait_s;
         if matches!(action, "key_lines" | "authorized_keys") {
             let named = params.get("bridge").and_then(Value::as_str).or_else(|| ctx.config.extra.get("gateway").and_then(Value::as_object).and_then(|g| g.get("bridge")).and_then(Value::as_str));
             let compiled = named.or_else(|| params.get("compiled").and_then(Value::as_str)).unwrap_or("bin/fabc-client");
             let argv = crate::door_bridge::gateway_bridge_argv(params.get("python").and_then(Value::as_str).unwrap_or("python3"), std::path::Path::new(compiled), std::path::Path::new(params.get("bridge_script").and_then(Value::as_str).unwrap_or("fabd/bridge.py")), named.is_some())?;
-            let sock = params.get("bridge_socket").and_then(Value::as_str).unwrap_or(crate::daemon::GEN3_BRIDGE_REL);
+            let sock = params.get("bridge_socket").and_then(Value::as_str).unwrap_or(crate::daemon::PRIOR_BRIDGE_REL);
             let mut key_lines = Vec::new();
             for p in guard.snapshot().principals.values().filter(|p| p.active) {
                 for k in p.keys.iter().filter(|k| !k.revoked) { key_lines.push(crate::door_bridge::gateway_key_line(&argv, sock, &k.key_id, &k.public_key_hex)?); }
             }
             let compiled_bridge = argv.get(1).map(String::as_str) == Some(crate::door_bridge::DOOR_BRIDGE_FLAG);
-            return Ok(json!({"gateway_action": action, "status": "ok", "bridge_argv": argv, "compiled_bridge": compiled_bridge, "key_lines": key_lines, "hub_port_place_wait_s": ctx.config.grant_policy.hub_port_place_wait_s, "keep_on_loss": u64::from(ctx.config.effective_client_keep_on_loss()), "kept_wall_ms": ctx.config.effective_client_kept_wall_ms(), "lost_grace_s": ctx.config.effective_client_lost_grace_s()}));
+            return Ok(json!({"gateway_action": action, "status": "ok", "bridge_argv": argv, "compiled_bridge": compiled_bridge, "key_lines": key_lines, "hub_port_place_wait_s": place_wait_s, "keep_on_loss": u64::from(ctx.config.effective_client_keep_on_loss()), "kept_wall_ms": ctx.config.effective_client_kept_wall_ms(), "lost_grace_s": ctx.config.effective_client_lost_grace_s()}));
         }
         if action == "status" && !ctx.config.extra.contains_key("gateway") {
             return Err(FabError::not_found("this fabd has no gateway"));
         }
-        let mut resp = json!({"gateway_action": action, "status": "ok", "hub_port_place_wait_s": ctx.config.grant_policy.hub_port_place_wait_s, "keep_on_loss": u64::from(ctx.config.effective_client_keep_on_loss()), "kept_wall_ms": ctx.config.effective_client_kept_wall_ms(), "lost_grace_s": ctx.config.effective_client_lost_grace_s()});
+        let mut resp = json!({"gateway_action": action, "status": "ok", "hub_port_place_wait_s": place_wait_s, "keep_on_loss": u64::from(ctx.config.effective_client_keep_on_loss()), "kept_wall_ms": ctx.config.effective_client_kept_wall_ms(), "lost_grace_s": ctx.config.effective_client_lost_grace_s()});
         if let Some(gw) = ctx.gateway {
             let g = gw.config();
             resp["gateway"] = json!({
@@ -5843,9 +5789,7 @@ fn req_str_any<'a>(params: &'a Value, fields: &[&str]) -> Result<&'a str, FabErr
     )))
 }
 
-/// gen3 fabd/server.py SERVES_TEXT: each text field `serves` may name, with its most characters.
-/// gen3's `onboard.capabilities` default (fabd/server.py op_project_onboard): what a caller must already hold on a repo
-/// for an onboard of that existing project to be a no-op.
+const EFFECTIVE_POLICY_PREFIXES: [&str; 4] = ["placement.", "admit.", "job.", "dispatch."];
 const ONBOARD_HELD_CAPS: [&str; 4] = ["job.submit", "source.put", "job.read", "job.cancel"];
 const SERVES_TEXT: [(&str, usize); 6] = [("seat", 120), ("session", 200), ("lane", 512), ("pass", 200), ("sha", 64), ("blocks", 40)];
 
@@ -5857,7 +5801,6 @@ fn valid_serves_blocks(s: &str) -> bool {
         && frac.is_none_or(|f| (1..=6).contains(&f.len()) && f.bytes().all(|b| b.is_ascii_digit()))
 }
 
-/// gen3 fabd/server.py `_serves` (F8d + c10bbac74607): the `serves` field, checked, as the record keeps it.
 fn serves_spec(value: &Value) -> Result<Value, FabError> {
     let invalid = FabError::bad_request;
     let map = value.as_object().filter(|m| !m.is_empty())
@@ -5896,17 +5839,7 @@ fn serves_spec(value: &Value) -> Result<Value, FabError> {
 /// `rerun_since`, `state` or a `fab-step-plan` argv only to a fabd naming it, so no older fabd drops one silently.
 pub const SUBMIT_FIELDS_CLOSED_FEATURE: &str = "submit-fields-closed/1";
 
-/// Refuses unsupported state before anything is kept. Other unsupported features are checked after suite resolution:
-/// a dropped `control: main` would test the snapshot and call it trunk, a dropped `state` would run without its home.
-/// gen3's fabd refused a field it did not take (UNKNOWN_FIELD); the request struct here flattens any field into `extra`,
-/// so each of these is refused by name instead.
-/// - `state`: gen3 fabd/statehome.py `home()` with policy.state.homes empty, its shipped default; this fabd holds no
-///   state homes, so every name refuses for every project and no job reads or writes another project's state.
-/// - `control`, `cache_results`, `rerun_since`: gen3 server.py:1310 reads them with testoptions.validate first, so its
-///   refusals come in its words (test_options::validate); an ask that passes is refused next, since gen3 ran it only
-///   under native audit custody (land/operations.py bind_qualification: the node's audit runner and worker, whose
-///   per-module evidence land_results records), and this fabd carries neither.
-/// - argv `fab-step-plan ...`: gen3 fabd/nativesteps.py `admit` (a supervised step plan), not wired here either.
+/// Refuses unsupported state before anything is kept.
 fn refuse_unserved_state(params: &Value) -> Result<(), FabError> {
     if let Some(state) = params.get("state").filter(|v| !v.is_null()) {
         let name = state.as_str().ok_or_else(|| FabError::new(crate::ErrorCode::Invalid, "state names a state home"))?;
@@ -6196,8 +6129,6 @@ pub(crate) fn job_doc_with_snapshot(
             obj.insert("contention".to_owned(), last_c.clone());
         }
         obj.insert("attempts".to_owned(), Value::Array(attempts));
-        // gen3 queue_doc: a queued job's queue says what caller constraint holds it (caller_wait), the same words
-        // status.read's queued rows carry (build_queued_row), so a follower tells its own pin from fab's judgment.
         if job.state == JobState::Accepted {
             let waited = obj.get("queue").and_then(|q| q.get("waited_s")).and_then(Value::as_u64).unwrap_or(0);
             let waiting_on = RpcDispatcher::job_waiting_on(job, waited, snap);
@@ -6225,21 +6156,14 @@ pub(crate) fn job_doc(job: &JobRecord) -> Value {
         let queued = if job.queued_ms > 0 { job.queued_ms } else { job.created_ms };
         if job.requeue_count > 0 { obj.insert("requeued_at".to_owned(), json!(queued)); }
         obj.insert("placement_disk".to_owned(), if job.state == JobState::Accepted { job.extra.get("placement_disk").cloned().unwrap_or(Value::Null) } else { Value::Null });
-        // gen3 queue_doc: only a queued job's age counts up, "so a moved job's run is never read as its wait". Once it left
-        // the queue the number is its attempt's start less its queueing (job_doc_with_snapshot), null where no start is known.
         let waited = (job.state == JobState::Accepted).then(|| now_ms().saturating_sub(queued) / 1000);
         obj.insert("queue".to_owned(), json!({ "waited_s": waited, "queued_ms": queued, "requeue_count": job.requeue_count }));
-        // gen3 engine.job_doc: a queued job's `reason` is its queue's last placement judgment (queue_reason of
-        // job_queue.last_reason), never an earlier attempt's end. gen5 records that judgment as extra.last_reason, and
-        // the follow/status line reads `reason` (go/fabclient/follow.go QueueSummary); without it every waiting seat
-        // read "placement reason unknown (not yet reported)" (12-11).
         if job.state == JobState::Accepted {
             if let Some(judged) = job.extra.get("last_reason").and_then(Value::as_str).filter(|s| !s.is_empty()) {
                 obj.insert("reason".to_owned(), json!(judged));
             }
         }
 
-        // Additive Gen3 aliases alongside Gen5 fields; never overwrite an already-populated field.
         if obj.get("project_id").is_none_or(Value::is_null) {
             obj.insert("project_id".to_owned(), json!(job.project));
         }
@@ -6282,8 +6206,6 @@ pub(crate) fn job_doc(job: &JobRecord) -> Value {
             obj.insert("resources".to_owned(), json!({}));
         }
         if let Some(res) = obj.get_mut("resources").and_then(Value::as_object_mut) {
-            // Old Gen5 rows kept a raw resource map only alongside a recorded wall limit.
-            // Read the ask before synthesizing a legacy grant alias; max_cores is the fallback ask, not the allocation.
             let asked_milli = job.extra.get("cpu_millicores_asked").and_then(Value::as_u64)
                 .or_else(|| res.get("cpu_millicores").and_then(Value::as_u64).filter(|&m| m > 0))
                 .unwrap_or_else(|| u64::from(job.max_cores.max(1)).saturating_mul(1000));
@@ -6895,8 +6817,6 @@ mod auth_policy_tests {
 
 #[cfg(test)]
 mod submit_selector_parity_tests {
-    //! Lane B of the gen3 submit parity: what fabd does with --exact, --focus, --research and --suite's request fields
-    //! (gen3 d343085b0f08 fabd/server.py:1310-1343, fabd/testoptions.py:79-108).
     use super::*;
     use crate::store::{AuditEntry, Project, StoreSnapshot};
     use crate::ErrorCode;
@@ -6988,5 +6908,39 @@ mod submit_selector_parity_tests {
         let mut unselected = RpcDispatcher::parse_submit_request(&json!({"project":"demo","repo":"repo","kind":"TEST","argv":["true"]})).unwrap();
         RpcDispatcher::take_suite(&store, &mut unselected, 128).unwrap();
         assert!(!unselected.extra.contains_key("suite"), "explicit kind and argv did not select a suite");
+    }
+}
+
+#[cfg(test)]
+mod effective_policy_tests {
+    //! A readback of a placement change reads what fabd runs (capacity's fabd.policy and fabd.live), never what a file
+    //! or a ledger says was written.
+    use super::*;
+
+    #[test]
+    fn capacity_names_the_policy_fabd_started_with_and_its_live_sets_apart() {
+        let mut cfg = FabConfig::default();
+        let doc = json!({"domain_name": "d", "policy": {"placement.admit_overcommit_max": 2.5, "job.grant_release_margin": 2.0,
+            "node.reboot_page_argv": ["page"], "placement.min_idle_pct": -1.0, "job.idle_claim_window_s": 60,
+            "placement.admit_idle_floor_pct": 15.0, "placement.admit_overcommit_maxx": 9}, "service": {"job.busy_window_s": 120},
+            "placement.gate_min_cores": 8});
+        crate::daemon::apply_settings_doc(&mut cfg, &doc).unwrap();
+        assert!((cfg.admit_overcommit_max - 2.5).abs() < 1e-9);
+        let live: BTreeMap<String, Value> = [("placement.pack_first".to_owned(), json!(false)), ("ci.shell_compiler_use".to_owned(), json!("read")),
+            ("job.grant_release_margin".to_owned(), json!(3.0)), ("placement.not_a_reader".to_owned(), json!(1))].into();
+        let id = RpcDispatcher::service_identity(&cfg, &live);
+        // What runs: a value its parser refused (min_idle_pct -1), a retired key (job.idle_claim_window_s) and one at its
+        // default (admit_idle_floor_pct 15) read as the default, so they are absent; a key no parser names stays in extra,
+        // where live readers look, so it shows.
+        assert_eq!(id["policy"], json!({"job.busy_window_s": 120, "job.grant_release_margin": 2.0,
+            "placement.admit_overcommit_max": 2.5, "placement.admit_overcommit_maxx": 9, "placement.gate_min_cores": 8}), "{id}");
+        assert_eq!(id["live"], json!({"job.grant_release_margin": 3.0, "placement.not_a_reader": 1, "placement.pack_first": false}), "only the placement families are shown: {id}");
+        assert_eq!(id["live_read"], json!({"job.grant_release_margin": false, "placement.not_a_reader": null, "placement.pack_first": true}),
+            "the grant round never reads a config.set; pack_first is read live; the rest is not known: {id}");
+        // The digest is of the config, as before: naming what was read adds nothing to it.
+        assert_eq!(id["policy_digest"], RpcDispatcher::service_identity(&cfg, &BTreeMap::new())["policy_digest"]);
+        let mut at_default = FabConfig::default();
+        crate::daemon::apply_settings_doc(&mut at_default, &json!({})).unwrap();
+        assert_eq!(RpcDispatcher::service_identity(&at_default, &BTreeMap::new())["policy"], json!({}));
     }
 }

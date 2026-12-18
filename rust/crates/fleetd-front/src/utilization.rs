@@ -1,9 +1,3 @@
-//! Duty 1's `fleet utilization run|show` (gen3 fleetd/utilization.py at a8e73dcfbc, served on cli.run by fleetd/seats/ops.py
-//! and by gen3's Rust front's cli_utilization.rs): how well fab uses its cores, per build node, and the routing page when
-//! work ran on a secondary node while a build-primary node had room. The fab-utilization timer's argv is the client's
-//! `utilization run` (routes.json `timers.utilization`), so it is this pass; staging read it `not_implemented` (rc 2,
-//! job_082dbaa5160322d0830f7c04) before this port.
-//!
 //! A pass is two local reads (`fab capacity --json`, `fab status --json`, through `forge.fab_cli`, bounded in time and
 //! bytes), one ring row in `utilization.log_file` (at most `utilization.keep_rows`), the overflow fold in
 //! `utilization.state_file`, and the page to `utilization.room` (none when it names none) from `fab-alarm`.
@@ -25,11 +19,9 @@ const FAB_CLI_KEY: &str = "forge.fab_cli";
 pub const PRIMARY_ROLE: &str = "build-primary";
 pub const USAGE: &str = "usage: fleet utilization run [--dry-run] [--json]\n       fleet utilization show [--hours N] [--json]";
 const SETTINGS_READ_MAX: u64 = 4 * 1024 * 1024;
-const LOG_READ_MAX: u64 = 256 * 1024 * 1024;
 const LOCK_WAIT: Duration = Duration::from_secs(10);
 const LOCK_POLL: Duration = Duration::from_millis(50);
 
-/// gen3 utilization.DEFAULTS (also the shipped catalog's values): a key the estate's settings do not set reads these.
 fn default(key: &str) -> Value {
     match key {
         "utilization.enabled" => json!(true),
@@ -46,7 +38,6 @@ fn default(key: &str) -> Value {
     }
 }
 
-/// The estate's settings (`<global>/settings.json`) over the shipped values, as gen3's `Settings(home.setting)`.
 pub struct Setting(Map<String, Value>);
 
 impl Setting {
@@ -92,7 +83,6 @@ impl Setting {
     }
 }
 
-/// gen3 utilization.expand: a shipped path with {global} and {fleet} filled from the global dir, then `~` expanded.
 pub fn expand(raw: &str, global: &Path) -> PathBuf {
     let g = global.to_string_lossy();
     let fleet = global.parent().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default();
@@ -120,7 +110,6 @@ fn py(v: &Value) -> String {
     }
 }
 
-/// gen3 _num: an int or a float, never a bool.
 fn is_num(v: &Value) -> bool {
     v.is_number()
 }
@@ -134,8 +123,6 @@ fn round1(x: f64) -> f64 {
     (x * 10.0).round() / 10.0
 }
 
-/// A program as gen3's shutil.which finds it: a path with a slash when it is an executable file, else the first PATH dir
-/// that holds one.
 fn which(name: &str) -> Option<PathBuf> {
     if name.is_empty() {
         return None;
@@ -149,38 +136,38 @@ fn which(name: &str) -> Option<PathBuf> {
         .and_then(|path| std::env::split_paths(&path).map(|d| d.join(name)).find(|p| exe(p)))
 }
 
-/// One child read: (rc, stdout). Past the timeout 124 as timeout(1) answers; one that could not start 1 (gen3 _run).
-pub type RunChild<'a> = &'a dyn Fn(&[String], Duration) -> (i32, String);
+/// One child read: (rc, stdout bytes), retaining at most `max_bytes` per stream.
+pub type RunChild<'a> = &'a dyn Fn(&[String], Duration, usize) -> (i32, Vec<u8>);
 
-pub fn run_child(argv: &[String], timeout: Duration) -> (i32, String) {
-    let Some((prog, rest)) = argv.split_first() else { return (1, String::new()) };
+pub fn run_child(argv: &[String], timeout: Duration, max_bytes: usize) -> (i32, Vec<u8>) {
+    let Some((prog, rest)) = argv.split_first() else { return (1, Vec::new()) };
     let mut cmd = Command::new(prog);
     cmd.args(rest);
     // The child `fab` reads the fab home carrying this estate's box client (fleetd_infra::fabhome::client_fab_home).
     if let Some(fab) = fleetd_infra::fabhome::client_fab_home() {
         cmd.env("FAB_HOME", fab);
     }
-    match capped(&mut cmd, None, timeout, usize::MAX >> 1) {
-        Ok(done) if !done.finished() => (124, String::new()),
-        Ok(done) => (done.code().unwrap_or(1), String::from_utf8_lossy(&done.out).into_owned()),
-        Err(_) => (1, String::new()),
+    match capped(&mut cmd, None, timeout, max_bytes) {
+        Ok(done) if !done.finished() => (124, Vec::new()),
+        Ok(done) => (done.code().unwrap_or(1), done.out),
+        Err(_) => (1, Vec::new()),
     }
 }
 
-/// gen3 _fab_json: one `fab <verb> --json` read, bounded in time and bytes; a short or broken answer is UNKNOWN.
 fn fab_json(setting: &Setting, run: RunChild<'_>, verb: &str, timeout: Duration, cap: usize, which: &dyn Fn(&str) -> Option<PathBuf>) -> (Option<Value>, Option<String>) {
     let name = setting.text(FAB_CLI_KEY);
     let Some(fab) = which(&name) else {
         return (None, Some(format!("no fab program (`{name}` is not on PATH)")));
     };
-    let (rc, text) = run(&[fab.to_string_lossy().into_owned(), verb.into(), "--json".into()], timeout);
+    // Keep one proof byte beyond a potentially valid JSON prefix. Closing the pipe can also cause SIGPIPE.
+    let (rc, bytes) = run(&[fab.to_string_lossy().into_owned(), verb.into(), "--json".into()], timeout, cap.saturating_add(1));
+    if bytes.len() > cap {
+        return (None, Some(format!("`fab {verb} --json` answered at least {} bytes, over the {cap}-byte cap", bytes.len())));
+    }
     if rc != 0 {
         return (None, Some(format!("`fab {verb} --json` exited {rc}")));
     }
-    if text.chars().count() > cap {
-        return (None, Some(format!("`fab {verb} --json` answered {} bytes, over the {cap}-byte cap", text.chars().count())));
-    }
-    match serde_json::from_str::<Value>(&text) {
+    match serde_json::from_slice::<Value>(&bytes) {
         Ok(doc) => (Some(doc), None),
         Err(e) => (None, Some(format!("`fab {verb} --json` did not read as JSON: {e}"))),
     }
@@ -194,7 +181,6 @@ fn get<'a>(v: &'a Value, k: &str) -> &'a Value {
     v.get(k).unwrap_or(&Value::Null)
 }
 
-/// gen3 reading: (nodes, unknown), one row per node from the two censuses.
 pub fn reading(capacity: Option<&Value>, status: Option<&Value>) -> (Vec<Value>, Vec<String>) {
     let (mut nodes, mut unknown) = (Vec::new(), Vec::new());
     let mut cap_nodes: BTreeMap<String, &Value> = BTreeMap::new();
@@ -282,7 +268,6 @@ fn has_role(node: &Value, role: &str) -> bool {
     arr(node.get("roles")).iter().any(|r| r.as_str() == Some(role))
 }
 
-/// gen3 overflow: {job_id: (host, cores, earlier)} for each job on a secondary node while a build-primary node had room.
 pub fn overflow(nodes: &[Value]) -> BTreeMap<String, (String, f64, String)> {
     let up = |n: &Value| n.get("state").and_then(Value::as_str) == Some("UP");
     let primaries: Vec<&Value> = nodes
@@ -311,14 +296,31 @@ pub fn overflow(nodes: &[Value]) -> BTreeMap<String, (String, f64, String)> {
     out
 }
 
-/// Every log row, oldest first; a line that is not one is skipped (gen3 rows).
 pub fn rows(path: &Path) -> Vec<Value> {
-    let Ok((bytes, _)) = read_no_follow(path, LOG_READ_MAX, false) else { return Vec::new() };
-    String::from_utf8_lossy(&bytes)
-        .lines()
-        .filter_map(|l| serde_json::from_str::<Value>(l).ok())
-        .filter(|r| r.get("schema").and_then(Value::as_str) == Some(SCHEMA))
-        .collect()
+    let file = match fleetd_infra::fs::open_no_follow(path, std::fs::OpenOptions::new().read(true), true) {
+        Ok(f) => f,
+        Err(_) => return Vec::new(),
+    };
+    let Ok(meta) = file.metadata() else { return Vec::new() };
+    if !meta.is_file() {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    let read = fleetd_infra::lines::Lines::new(&file, 0).for_each(|line| {
+        if line.over_long {
+            return;
+        }
+        let text = String::from_utf8_lossy(line.bytes());
+        if let Ok(r) = serde_json::from_str::<Value>(text.trim_end_matches('\r')) {
+            if r.get("schema").and_then(Value::as_str) == Some(SCHEMA) {
+                out.push(r);
+            }
+        }
+    });
+    if meta.len() >= fleetd_infra::fs::COLD_FADVISE_BYTES {
+        fleetd_infra::fs::fadvise_dontneed(&file);
+    }
+    if read.is_err() { Vec::new() } else { out }
 }
 
 fn mkdirs(path: &Path) {
@@ -327,7 +329,6 @@ fn mkdirs(path: &Path) {
     }
 }
 
-/// gen3 append_row: one row appended, the oldest past `keep` dropped, under the log's lock. True when written.
 fn append_row(path: &Path, row: &Value, keep: i64) -> bool {
     mkdirs(path);
     let lock = PathBuf::from(format!("{}.lock", path.display()));
@@ -353,7 +354,6 @@ fn write_state(path: &Path, doc: &Map<String, Value>) {
     let _ = replace_atomic(path, body.as_bytes(), ReplaceOptions { mode: 0o600 });
 }
 
-/// gen3 account: this pass's overflowing jobs folded into the state; (job-minutes closed this pass, still-open count).
 pub fn account(state: &mut Map<String, Value>, seen: &BTreeMap<String, (String, f64, String)>, now: f64) -> (f64, usize) {
     let mut jobs = state.get("jobs").and_then(Value::as_object).cloned().unwrap_or_default();
     let mut closed = 0.0;
@@ -380,7 +380,6 @@ fn hhmmz(epoch: f64) -> String {
     format!("{:02}:{:02}Z", day / 3600, (day % 3600) / 60)
 }
 
-/// gen3 page_text: what overflowed, where it should have run, and the rule.
 fn page_text(nodes: &[Value], job_min: f64, open_jobs: usize, window_s: f64, now: f64) -> String {
     let mut lines = vec![format!(
         "FAB ROUTING (fleet utilization): {:.0} job-min of work ran on a secondary node while a build-primary node had room for it, in the {} h to {}.",
@@ -415,7 +414,6 @@ fn pad(s: String, width: usize, left: bool) -> String {
 /// The routing page's writer: (text, room) -> whether the room took it.
 pub type Poster<'a> = &'a dyn Fn(&str, &str) -> bool;
 
-/// gen3 run: one pass -> (rc, lines, report). Never fails: a read that fails is a line and an UNKNOWN.
 pub fn run(setting: &Setting, global: &Path, now: f64, dry_run: bool, child: RunChild<'_>, poster: Option<Poster<'_>>, which_fn: &dyn Fn(&str) -> Option<PathBuf>) -> (i32, Vec<String>, Value) {
     let mut lines = Vec::new();
     let mut report = json!({"schema": SCHEMA, "at": f(now), "nodes": [], "unknown": [], "overflow": {}, "posted": false});
@@ -504,7 +502,6 @@ pub fn run(setting: &Setting, global: &Path, now: f64, dry_run: bool, child: Run
     (0, lines, report)
 }
 
-/// gen3 show: the last `hours` of log rows folded per node: mean, peak, samples, and the overflow total.
 pub fn show(setting: &Setting, global: &Path, hours: i64, now: f64) -> Value {
     let since = now - (hours as f64) * 3600.0;
     let got: Vec<Value> = rows(&expand(&setting.text("utilization.log_file"), global))
@@ -549,7 +546,6 @@ fn show_lines(got: &Value, as_json: bool) -> Vec<String> {
     lines
 }
 
-/// gen3 parse: (verb, json, dry_run, hours), or None when the words are not `fleet utilization`'s argv.
 fn parse(args: &[String]) -> Option<(&str, bool, bool, i64)> {
     let verb = args.first().map(String::as_str).filter(|v| matches!(*v, "run" | "show"))?;
     let (mut as_json, mut dry, mut hours) = (false, false, 24i64);
@@ -572,7 +568,6 @@ fn now_epoch() -> f64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs_f64()).unwrap_or(0.0)
 }
 
-/// `fleet utilization <args>` on cli.run (gen3 serve): the front's settings and global dir, `poster` the front's chat writer.
 pub fn serve(global: &Path, args: &[String], poster: Option<Poster<'_>>) -> CliAnswer {
     if args.len() == 1 && matches!(args[0].as_str(), "--help" | "-h") {
         return CliAnswer::out(0, USAGE.split('\n').map(str::to_owned).collect());

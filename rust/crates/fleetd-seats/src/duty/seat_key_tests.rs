@@ -1,6 +1,5 @@
-//! Teeth for `fleet seat key <seat> up|down` (12-15: a lead at Claude Code's account and folder-trust pages, whose safe option is
-//! not under the cursor, sent raw arrow bytes through the terminal host's own CLI). Every case runs the real verb through the
-//! duty's `cli.run` door, over the guarded host every production typer gets, on a fake pane. No live pane is touched.
+//! Teeth for `fleet seat key <seat> up|down`. Every case runs the real verb through the duty's `cli.run` door, over
+//! the guarded host every production typer gets, on a fake pane. No live pane is touched.
 use super::*;
 use crate::cliprompt::tests::{Menu, CLAUDE_BOX};
 use crate::host::{HostError, Pane, PaneHost, Start};
@@ -50,7 +49,7 @@ struct World { root: PathBuf, duty: SeatsDuty, screen: Arc<Mutex<Screen>> }
 impl World {
     fn new(screen: Screen) -> Self {
         static SEQ: AtomicU64 = AtomicU64::new(0);
-        let root = std::env::temp_dir().join(format!("gen5-seat-key-{}-{}", std::process::id(), SEQ.fetch_add(1, Ordering::Relaxed)));
+        let root = std::env::temp_dir().join(format!("current-seat-key-{}-{}", std::process::id(), SEQ.fetch_add(1, Ordering::Relaxed)));
         let global = root.join("_global");
         let state = global.join("front");
         std::fs::create_dir_all(state.join("seats")).unwrap();
@@ -186,8 +185,9 @@ fn a_cursor_that_cannot_be_read_is_unknown() {
     assert_eq!((rc, said.lines().count()), (0, 1), "{said}");
 }
 
-/// TOOTH (12-15, on the live release): grok's weekly-limit page sells credits, its Enter submits, and no option is marked until an
-/// arrow is pressed. Enter went in while the verb's own answer said the cursor's row was UNKNOWN. It is typed only once the row reads.
+/// TOOTH: grok's weekly-limit page sells credits, its Enter submits, and no option is marked until an arrow is
+/// pressed. Enter went in while the verb's own answer said the cursor's row was UNKNOWN. It is typed only once the
+/// row reads.
 #[test]
 fn enter_is_not_typed_while_where_it_would_land_is_unknown() {
     fn limit(cursor: usize) -> String {

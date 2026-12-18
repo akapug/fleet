@@ -5,9 +5,6 @@ import (
 	"testing"
 )
 
-// A `fleet secrets` value op takes its value on stdin and never in argv, so the client must read the
-// pipe for every op whose usage says "from stdin" (fleetd/toolsecrets.py USAGE). `put` names a new
-// reference and `rotate` replaces an existing one's value: both read stdin.
 func TestSecretsValueOpsReadStdin(t *testing.T) {
 	for _, words := range [][]string{
 		{"secrets", "put", "API_TOKEN"},
@@ -39,9 +36,6 @@ func TestSecretsNonValueOpsDoNotReadStdin(t *testing.T) {
 	}
 }
 
-// `secrets run` hands the bound tool its body on stdin (fleetd/toolsecrets.py USAGE), so the client reads
-// the pipe for it, and never for a help spelling. The verb's answer depends on what stdin is, so the test
-// stands a pipe in for it (a terminal or /dev/null is not a body).
 func TestSecretsRunReadsStdin(t *testing.T) {
 	read, write, err := os.Pipe()
 	if err != nil {

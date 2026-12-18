@@ -93,8 +93,8 @@ mod tests {
         d
     }
 
-    /// 12-12: the owner asked for the vitals site's node history in the console. The console serves the page and the
-    /// document example-project's collector writes, the page told where its data lives here.
+    /// The console serves the page and the document example-project's collector writes, the page told where its data
+    /// lives here.
     #[test]
     fn serves_the_collectors_page_and_document_and_points_the_page_at_its_data_here() {
         let d = scratch("ok");

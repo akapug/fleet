@@ -5,7 +5,7 @@ description: >
   you want the construction voice (owner/architect, foreman, leader, crew) rather than a different skin.
   This is the reference skin: it maps the engine's abstract role ladder to construction vocabulary,
   opens with a short setup grill-me, and supplies the dev-process overlay. Every other skin pack
-  (starfleet, olympus, ...) is structurally identical to this - copy it to author a new domain skin.
+  (olympus, newsroom, ...) is structurally identical to this - copy it to author a new domain skin.
 license: AGPL-3.0
 metadata:
   author: fleet
@@ -56,4 +56,4 @@ that is compose-don't-fork: the skin is pure overlay.
 ## Cross-refs
 
 - `/build`, `/lead`, `/manage-teams` - the engine this skin labels.
-- `starfleet`, `olympus`, ... - peer skins (same structure, different metaphor).
+- `olympus`, `newsroom`, ... - peer skins (same structure, different metaphor).

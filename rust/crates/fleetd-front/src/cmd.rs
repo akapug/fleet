@@ -1,16 +1,3 @@
-//! `fleet cmd <sid> [--model M] [--json]` (duty 1): the pasteable resume line for one catalog session, ported from
-//! gen3's Rust arm (fleet-rebuild a760f49072 rust/crates/fleetd-bin/src/cli_cmd.rs) onto gen5's seams: the catalog is
-//! [`crate::sessioncat`]'s one `cv ls` read, the settings duty 11's fold, and a shape Python would crash on is refused
-//! by name, never answered with a guess.
-//!
-//! gen3 `fleetd/sessions/verbs.py` `cmd_verb` over `fleetd/sessions/catalog.py`:
-//! - `parse` with valued `("--model",)` and flags `("--json",)`: a help word or a valued flag without its one value is
-//!   the usage refusal (exit 2; lifted to stdout exit 0 by the front's `as_help` when help was asked), an unknown `--`
-//!   word is gen3's `NotMoved` (exit 2);
-//! - one positional only, the sid; `catalog.resolve` (6-character floor, exact id then unique prefix);
-//! - `catalog.resume_line`: the `env -u ...` prefix, `codex resume` for a codex row, `claude [--model M] --resume <sid>`
-//!   else, and `cd <cwd> && ` when the row's cwd is a directory;
-//! - `--json` answers `{"cmd": line, "sid": id}` (`json.dumps(indent=2, sort_keys=True)`).
 
 use crate::sessioncat::{self, Res};
 use fleetd_infra::argv::{verb_parse, VerbStop};

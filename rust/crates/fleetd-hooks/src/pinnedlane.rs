@@ -1,7 +1,3 @@
-//! The store-backed pinned lane one hook call reads, shared by every consumer that restores or injects the owner's
-//! always-on rules: the prompt and SessionStart enrichments and the power-compact rules restore (gen3
-//! `pinnedlane.rs`'s `with_lane`, `rules_restore`'s `pinned_admission` walk, and `project_of`'s registry answer).
-//!
 //! One [`PinnedSource`] per host: the configured entries, the fenced store rows held between calls while their file
 //! signatures stand (fleetd-store's `store_jit::lane` law), the project lens, and the settings the restore's own
 //! `compaction.rules_chars` bound reads.
@@ -21,8 +17,9 @@ use serde_json::Value;
 use crate::pinned::{needs_corpus, pinned_admission, pinned_lane, PinnedConfig, PinnedEntry, PinnedLane};
 use crate::Object;
 
-/// Maximum number of `(store_dir, project)` lenses kept warm concurrently in [`PinnedSource`].
-const PINNED_LENS_CAP: usize = 16;
+/// Default maximum number of `(store_dir, project)` lenses kept warm concurrently in [`PinnedSource`]
+/// (`inject.index_projects_max`, catalog default 64).
+const PINNED_LENS_CAP: usize = 64;
 
 /// The prepared [`PinnedLane`] of one lens, held while every file signature under its roots is unchanged and no
 /// row's `valid_until` has passed. Only the pruned pinned lane (`always` + transitive gate targets) is retained —
@@ -128,9 +125,6 @@ fn prepare_pinned_lane(configured: &[PinnedEntry], rows: &[&StoreEntry], slug_ca
     Some(lane)
 }
 
-/// Everything a call's pinned lane is built from, shared so the power-compact rules restore reads the SAME lane the
-/// per-turn injection does (gen3 `powercompact::rules_restore` over `pinnedlane::with_lane`). Opaque to callers: built
-/// by the chain, read through [`PinnedSource::rules_restore`] and the lane builders.
 pub struct PinnedSource {
     entries: Vec<PinnedEntry>,
     store_dir: Option<PathBuf>,
@@ -161,8 +155,6 @@ impl PinnedSource {
         Self { entries, store_dir, release_root, settings, pinned, projects, rows: Mutex::new(Vec::new()) }
     }
 
-    /// The project a cwd's store read is scoped to: the registry's answer (gen3 fleetd/hooks/prompt.py:31), never a
-    /// project the payload names.
     pub(crate) fn project_for_cwd(&self, cwd: &str) -> Option<String> {
         self.projects.as_ref()?.project_for_cwd(cwd)
     }
@@ -173,8 +165,6 @@ impl PinnedSource {
     }
 }
 
-/// Validate a seat name for a `<state>/seats/<seat>.json` lookup (gen3 1d9c736fd9df):
-/// `[A-Za-z0-9._-]`, 1..=64 bytes, never `.` or `..`. Anything else is no project, never a guess.
 pub(crate) fn valid_seat_record_name(seat: &str) -> bool {
     !seat.is_empty()
         && seat.len() <= 64
@@ -183,9 +173,6 @@ pub(crate) fn valid_seat_record_name(seat: &str) -> bool {
         && seat.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
 }
 
-/// Read the `project` field of `<root>/seats/<seat>.json` across the named resident state folders
-/// (gen3 1d9c736fd9df). An invalid seat name, an unread/corrupt/oversized/symlinked record, or an
-/// unnamed folder returns `None` (never a guess).
 pub(crate) fn seat_project_in(roots: &[&std::path::Path], seat: &str) -> Option<String> {
     if !valid_seat_record_name(seat) {
         return None;
@@ -252,16 +239,19 @@ impl PinnedSource {
         }
         // Lock-free parse outside the mutex, reusing settled Arc<StoreEntry> across lenses and 1-file edits.
         let racy = fleetd_store::store_jit::racy_s(store_dir);
-        let read = rows_of_read_shared(&roots, &files, racy, now);
+        let read = rows_of_read_shared(store_dir, &roots, &files, racy, now);
+        let superseded = fleetd_store::store_resolve::superseded_row_indices(&read.rows, project, now);
         let eligible: Vec<&StoreEntry> = read
             .rows
             .iter()
-            .map(Arc::as_ref)
-            .filter(|e| {
-                matches!(e.status.as_str(), "live" | "provisional")
+            .enumerate()
+            .filter(|(i, e)| {
+                !superseded.contains(i)
+                    && matches!(e.status.as_str(), "live" | "provisional")
                     && !expired(e, now)
                     && project.is_none_or(|p| e.injects_into(Some(p), true))
             })
+            .map(|(_, e)| Arc::as_ref(e))
             .collect();
         let until = eligible
             .iter()
@@ -272,9 +262,16 @@ impl PinnedSource {
             .fold(f64::INFINITY, f64::min);
         let prepared = prepare_pinned_lane(&self.entries, &eligible, self.pinned.slug_cap).map(Arc::new);
         if !read.unverified && sigs.iter().all(|sig| now - sig.changed_s() >= racy) {
+            let cap = self
+                .settings
+                .get("inject.index_projects_max")
+                .and_then(|v| v.as_u64().or_else(|| v.as_f64().filter(|f| f.is_finite() && *f >= 1.0).map(|f| f as u64)))
+                .and_then(|n| usize::try_from(n).ok())
+                .filter(|n| (1..=4096).contains(n))
+                .unwrap_or(PINNED_LENS_CAP);
             let mut held = self.rows.lock().unwrap_or_else(|e| e.into_inner());
             held.retain(|h| h.lens != lens);
-            while held.len() >= PINNED_LENS_CAP {
+            while held.len() >= cap {
                 held.remove(0);
             }
             held.push(HeldRows {
@@ -293,6 +290,11 @@ impl PinnedSource {
         self.lens_snapshot(project).flatten()
     }
 
+    #[cfg(test)]
+    pub(crate) fn cached_lens_count(&self) -> usize {
+        self.rows.lock().unwrap_or_else(|e| e.into_inner()).len()
+    }
+
     /// The call's pinned lane: the configured entries plus this project's fenced store rows (pre-sorted and pruned
     /// to always-on entries + transitive gate targets).
     pub(crate) fn build_pinned_lane(&self, project: Option<&str>) -> Option<PinnedLane> {
@@ -302,10 +304,6 @@ impl PinnedSource {
         prepare_pinned_lane(&self.entries, &[], self.pinned.slug_cap)
     }
 
-    /// gen3 `powercompact::rules_restore` (f3ad2b5c3eac): the project's pinned-lane always-on rules under
-    /// `compaction.rules_chars`, built here from the lane's own walk — never read from a file another call wrote.
-    /// `Ok("")`: the restore is off or nothing is pinned. `Err` names a lane this host cannot read as Python reads
-    /// it; the caller hands the start back (`not_moved:`) rather than restore from a guess.
     pub(crate) fn rules_restore(&self, payload: &Object) -> Result<String, String> {
         const RULES_HEAD: &str =
             "Standing rules you were injected every turn before this compaction, restored (the pinned lane, fleet store pinned):";
@@ -345,7 +343,6 @@ impl PinnedSource {
     }
 }
 
-/// A fenced store row in the pinned lane's shape (gen3 pinnedlane.rs reads the same StoreRow fields).
 fn pinned_entry(e: &StoreEntry) -> PinnedEntry {
     PinnedEntry {
         id: e.id.clone(),
@@ -364,7 +361,11 @@ fn pinned_entry(e: &StoreEntry) -> PinnedEntry {
         valid_until: Some(e.valid_until.trim())
             .filter(|v| !v.is_empty())
             .map(str::to_string),
-        extra: BTreeMap::new(),
+        extra: if e.keywords.is_empty() {
+            BTreeMap::new()
+        } else {
+            BTreeMap::from([("keywords".to_string(), Value::String(e.keywords.clone()))])
+        },
     }
 }
 
@@ -1068,9 +1069,8 @@ mod hot25_round4_tests {
     #[test]
     fn r6_pinned_source_drops_non_pinned_rows_and_rebuilds_incrementally() {
         // mallinfo2 counts every thread's heap, and libtest runs this binary's other tests beside this one, so what they
-        // hold lands between the two reads (8.7-15.6 MB "retained" under three parallel whole-crate runs, 12-11). The
-        // reading is taken in a child run of this test alone, on one test thread, where nothing else allocates (the
-        // fleetd-fab thread-births check's cure, bb_d3_hotfixes.rs).
+        // hold lands between the two reads. The reading is taken in a child run of this test alone, on one test thread,
+        // where nothing else allocates (the fleetd-fab thread-births check's cure, bb_d3_hotfixes.rs).
         const ALONE: &str = "FLEETD_HOOKS_R6_ALONE";
         if std::env::var_os(ALONE).is_none() {
             let name = "pinnedlane::hot25_round4_tests::r6_pinned_source_drops_non_pinned_rows_and_rebuilds_incrementally";
@@ -1139,6 +1139,103 @@ mod hot25_round4_tests {
             rchar_delta < 96_000,
             "PinnedSource 1-file edit read {rchar_delta} bytes across 320 files instead of incremental parse reuse"
         );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pinned_lane_excludes_superseded_and_culture_shadowed_rules() {
+        let dir = scratch("pinned-supersede");
+        let culture_premises = dir.join("culture/store/premises");
+        fs::create_dir_all(&culture_premises).unwrap();
+        let write_pin = |path: &std::path::Path, id: &str, project: &str, extra: &str| {
+            let proj = if project.is_empty() { "*" } else { project };
+            write_settled(
+                path,
+                &format!(
+                    "---\nname: prior-{id}\nmetadata:\n  type: prior\n  id: {id}\n  statement: Statement for {id}\n  gloss: Gloss for {id}\n  confidence: 1.00\n  load_class: always\n  status: live\n  pin: true\n  keywords: kw_{id}\n  project: \"{proj}\"\n{extra}  stated_ts: 2026-12-01T00:00:00Z\n  last_updated: 2026-12-01T00:00:00Z\n---\n\nBody {id}\n"
+                ),
+            );
+        };
+
+        // 1. Read-only culture pinned rule shadowed by a global rule naming `supersedes: culture-old`.
+        write_pin(&culture_premises.join("prior-culture-old.md"), "culture-old", "*", "");
+        write_pin(
+            &dir.join("premises/prior-culture-new.md"),
+            "culture-new",
+            "*",
+            "  supersedes: culture-old\n",
+        );
+
+        // 2. Unresolved live->live supersedes pair and self-superseded pinned row on disk.
+        write_pin(&dir.join("premises/prior-disk-old.md"), "disk-old", "*", "");
+        write_pin(
+            &dir.join("premises/prior-disk-new.md"),
+            "disk-new",
+            "*",
+            "  supersedes: disk-old\n",
+        );
+        write_pin(
+            &dir.join("premises/prior-self-sup.md"),
+            "self-sup",
+            "*",
+            "  superseded_by: disk-new\n",
+        );
+
+        // 3. Project-scoped pinned override shadows global pinned rule only in `alpha`, not `beta`.
+        write_pin(&dir.join("premises/prior-global-pin.md"), "global-pin", "*", "");
+        write_pin(
+            &dir.join("premises/prior-alpha-pin.md"),
+            "alpha-pin",
+            "alpha",
+            "  supersedes: global-pin\n",
+        );
+
+        // 4. Superseded gate target must never enter pinned lane corpus.
+        write_pin(
+            &dir.join("premises/prior-gated-pin.md"),
+            "gated-pin",
+            "*",
+            "  gates: gate-old\n",
+        );
+        write_settled(
+            &dir.join("premises/prior-gate-old.md"),
+            &store_md("prior", "gate-old", "jit", "gatekw", ""),
+        );
+        write_settled(
+            &dir.join("premises/prior-gate-new.md"),
+            "---\nname: prior-gate-new\nmetadata:\n  type: prior\n  id: gate-new\n  statement: Replacement gate\n  confidence: 1.00\n  load_class: jit\n  status: live\n  keywords: gatekw\n  supersedes: gate-old\n  project: \"*\"\n  stated_ts: 2026-12-01T00:00:00Z\n  last_updated: 2026-12-01T00:00:00Z\n---\n\nReplacement gate\n",
+        );
+
+        let cfg = PinnedConfig::default();
+        let source = PinnedSource::new(
+            Vec::new(),
+            Some(dir.clone()),
+            None,
+            Arc::new(BTreeMap::new()),
+            cfg.clone(),
+        );
+
+        let alpha = source.build_pinned_lane(Some("alpha")).expect("alpha lane");
+        let alpha_ids: Vec<&str> = alpha.always.iter().map(|e| e.id.as_str()).collect();
+        assert!(alpha_ids.contains(&"culture-new"), "alpha={alpha_ids:?}");
+        assert!(!alpha_ids.contains(&"culture-old"), "shadowed culture rule leaked into pinned lane: {alpha_ids:?}");
+        assert!(alpha_ids.contains(&"disk-new"), "alpha={alpha_ids:?}");
+        assert!(!alpha_ids.contains(&"disk-old"), "superseded disk rule leaked into pinned lane: {alpha_ids:?}");
+        assert!(!alpha_ids.contains(&"self-sup"), "self-superseded rule leaked into pinned lane: {alpha_ids:?}");
+        assert!(alpha_ids.contains(&"alpha-pin"), "alpha={alpha_ids:?}");
+        assert!(!alpha_ids.contains(&"global-pin"), "global rule shadowed by alpha-pin leaked into alpha: {alpha_ids:?}");
+        assert!(
+            !alpha.corpus.iter().any(|e| e.id == "gate-old"),
+            "superseded gate target gate-old leaked into pinned corpus: {:?}",
+            alpha.corpus.iter().map(|e| &e.id).collect::<Vec<_>>()
+        );
+
+        let beta = source.build_pinned_lane(Some("beta")).expect("beta lane");
+        let beta_ids: Vec<&str> = beta.always.iter().map(|e| e.id.as_str()).collect();
+        assert!(beta_ids.contains(&"global-pin"), "global-pin must stay active in beta: {beta_ids:?}");
+        assert!(!beta_ids.contains(&"alpha-pin"), "alpha-pin must stay fenced out of beta: {beta_ids:?}");
+        assert!(!beta_ids.contains(&"culture-old"), "shadowed culture rule leaked into beta: {beta_ids:?}");
 
         let _ = fs::remove_dir_all(&dir);
     }

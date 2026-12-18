@@ -1,4 +1,3 @@
-// Maintenance, GC, kill, and node-listing CLI verbs (gen3 client/cmd/fabc/nodes.go, client/cmd/fabc/maintenance.go, and client/cmd/fabc/oldforms.go).
 package main
 
 import (
@@ -13,7 +12,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/akapug/fleet-gen5/go/fabclient"
+	"github.com/akapug/fleet/go/fabclient"
 )
 
 const (
@@ -178,7 +177,15 @@ func cmdMaint(args []string) int {
 		moment := replyReadAt(reply)
 		for _, one := range holds {
 			row, _ := one.(map[string]any)
-			fmt.Println(fabclient.FormatMaintLine(holdNodeName(row), holdUntilEpoch(row), moment, fabclient.Str(row["reason"])))
+			until := holdUntilEpoch(row)
+			value, present := row["until"]
+			if !present {
+				value, present = row["expires_ms"]
+			}
+			if present && value == nil {
+				until = fabclient.MaintNoEnd
+			}
+			fmt.Println(fabclient.FormatMaintLine(holdNodeName(row), until, moment, fabclient.Str(row["reason"])))
 		}
 		if len(holds) == 0 {
 			fmt.Println("no nodes under maintenance")
@@ -562,7 +569,6 @@ func cmdArtifacts(args []string) int {
 
 const nodesRow = "%-12s %-4s %-7s %-6s %-7s %-7s %-12s %-7s %-5s %-24s %s\n"
 
-// renderNodes renders gen3's human `fab nodes` table (client/cmd/fabc/oldforms.go renderNodes).
 func renderNodes(nodes []any) string {
 	var b strings.Builder
 	fmt.Fprintf(&b, nodesRow, "NODE", "UP", "THREADS", "LOAD", "MEM-GB", "DISK-GB", "HOT-ON", "TMP-GB", "JOBS", "HOLD", "ROLES")
@@ -642,6 +648,9 @@ func hotWord(row map[string]any) string {
 		return "-"
 	}
 	word := fabclient.PyStr(hot["mount"])
+	if row["hot_io_memory"] == true {
+		word = "in memory"
+	}
 	if fabclient.Str(hot["state"]) == "misplaced" {
 		word += "!MISPLACED"
 	}

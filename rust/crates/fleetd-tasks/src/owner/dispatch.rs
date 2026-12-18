@@ -1,6 +1,3 @@
-//! The Fab dispatch book shared by the owner verbs (gen3 reviewrows.Rows).
-//! Resolve against the locked ledger, never a row supplied by the client. Only a
-//! committed verdict nudges its sender, outside both the book and identity locks.
 
 use super::{findings, reviewrows::{apply_event, resolve, Rows}, verdict, Say, Settings, Tasks};
 use fleetd_chat::names::recipient_matches;
@@ -13,7 +10,6 @@ pub(super) mod send;
 pub(super) const LEDGER: &str = "dispatches.jsonl";
 pub(crate) const CENSUS_BOUND: &str = "dispatches (latest row per id)";
 
-/// Gen3 reviewrows.USAGE, shared by owner.run help and command errors.
 pub(super) const USAGE: &str = "usage: fab dispatch send <recipient> <lane> <message...> --ref TIP --kind build|review --new-work|--supersedes ID [--repo PATH] [--task T] [--deadline-s S] (or OMIT the message and pipe the body on stdin)
        fab dispatch send <recipient> <lane> <message...> --ref TIP --kind build --new-work --repo PATH --unit task/<parent>:<op> (requires bound unit authority)
        fab dispatch list [--open] [--held] [--json] [--id-prefix P]... [--mine] [--issued] [--to SEAT] [--lane L] [--all] [--all-projects]
@@ -25,10 +21,6 @@ pub(super) const USAGE: &str = "usage: fab dispatch send <recipient> <lane> <mes
 A read is asked in the pair's room; a row is its record (docs/meld-first.md).";
 
 fn unknown_command(op: &str, args: &[String]) -> Say {
-    // As in ownerops.unknown_flag, a typo in a flag precedes the unknown-command diagnostic. The pool is the subverb's
-    // OWN flags (gen3 ownerops.py:60-71 derives them from the verb's usage; meta 12-15 04:08Z chat 5b4d31b3f056 asked
-    // the class, not only close): a hint or fallback naming another subverb's flag would send the agent in a circle.
-    // The spec is picked by the first word (the subverb), same as argv::unknown_flag does for `fab task`.
     const FLAGS: crate::argv::FlagSpec = crate::argv::FlagSpec {
         switches: &["--new-work", "--unit", "--open", "--held", "--json", "--mine", "--issued", "--all", "--all-projects",
             "--concur", "--fix", "--measured", "--inferred", "--unverified"],
@@ -246,8 +238,6 @@ pub(super) fn record(t: &Tasks, call: &Call<'_>, verb: &str, args: &[String]) ->
     };
     call.roster.authorize(caller, "events.append")?;
     let fail = |why: String| Say::default().fail(1, &format!("{verb}: {why}"));
-    // Gen3 cmd_review pins the implicit tip before entering record_verdict.
-    // A retip while we wait on the writer must not bind a different commit.
     let pinned = if verb == "fab review" {
         match lookup(t, prefix) {
             Ok(row) => Some(row),
@@ -434,8 +424,8 @@ mod tests {
         }
     }
 
-    /// TOOTH (12-15): the children's tasks and the ledger's sync and seal ran inside the hold, so one slow disk stopped
-    /// every identity read of the front.
+    /// TOOTH: the children's tasks and the ledger's sync and seal ran inside the hold, so one slow disk stopped every
+    /// identity read of the front.
     #[test]
     fn the_identity_hold_covers_one_write_and_no_sync() {
         let root = std::env::temp_dir().join(format!("review-hold-{}", super::super::new_id().unwrap()));

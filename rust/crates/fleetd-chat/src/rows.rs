@@ -1,8 +1,3 @@
-//! A room's rows as gen3's transport reads them (fleetd/chatread/jsonl.py parse/scan, read.py read_checked): strict
-//! UTF-8 first (an undecodable byte is the fault "undecodable"), rows split on exactly "\n", a non-empty line that is
-//! not a JSON object is torn ("torn-rows", outranked by "undecodable"), a room with no file is proven empty, and a file
-//! that will not open is "unreadable" with no rows. Each row keeps the byte span it was read from, which a delivery
-//! cursor stands after.
 
 use crate::render::Row;
 use crate::store::ChatStore;
@@ -161,9 +156,6 @@ fn hold() -> &'static Mutex<Hold> {
     HOLD.get_or_init(Default::default)
 }
 
-/// How many bytes at the head of a held file, and just before the offset it was read to, a call compares: the logs are
-/// appended to and replaced by a rename (redact, rotation, restore), never edited in place, so a rewrite through the
-/// same inode changes one of them (gen3 delegated_results._tail_probe).
 const PROBE_BYTES: u64 = 64;
 
 fn probe(file: &std::fs::File, len: u64) -> Option<Vec<u8>> {
@@ -178,12 +170,7 @@ fn probe(file: &std::fs::File, len: u64) -> Option<Vec<u8>> {
     Some(head)
 }
 
-/// Parse `file`'s whole lines in `[at, size)` onto `out` one line at a time (`fleetd_infra::lines`), never the span in one
-/// buffer (12-07: a cold read held the whole room, up to the 20 MB fleet-rebuild log, beside its parsed rows); the bytes
-/// past the last newline, a line still being written, are left in `tail` for the caller. -> the bytes of whole lines
-/// parsed, or None when the span does not read to `size`. A line past `fleetd_infra::lines::LINE_MAX_BYTES` is read whole
-/// (`fleetd_infra::lines::read_span`): the bound guards memory on ordinary lines, never which rows a room holds (codex
-/// d15e138f: a row the writer accepted read as torn, and `--id` said it left the room).
+/// Parse `file`'s whole lines in `[at, size)` onto `out` one line at a time (`fleetd_infra::lines`), never the span in one buffer; the bytes past the last newline, a line still being written, are left in `tail` for the caller.
 fn stream_onto(file: &std::fs::File, at: u64, size: u64, out: &mut impl Onto, seen: &mut Seen, tail: &mut Vec<u8>) -> Option<u64> {
     use std::io::{Read, Seek, SeekFrom};
     let mut reader = file;
@@ -205,15 +192,6 @@ fn stream_onto(file: &std::fs::File, at: u64, size: u64, out: &mut impl Onto, se
 }
 
 /// read.py read_checked over one room name, as the room's file holds it.
-///
-/// O(WHAT WAS APPENDED). A room's parsed rows are held between calls (12-07: every `fleet chat read` parsed the
-/// 19.4 MB fleet-rebuild log whole, twice for an `--id`, about 3.8 s a call): a call on the same file (device, inode),
-/// no shorter than the offset the last read stopped at and with the same probe bytes, parses only the lines appended
-/// since. Anything else reads the file whole, as before. The rows are shared: a reader never mutates them. A room larger
-/// than `chat.rows_hold_bytes` is read whole every call and not held, and so is one whose parsed rows' heap is past it;
-/// past that total of heap bytes, the least recently read rooms are dropped (12-07 hot23: the bound counted room FILE
-/// bytes, so 72.75 MiB of parsed rows sat under a 32 MiB setting). A last line still being written is parsed per call
-/// and never held, as a whole read meets it.
 pub fn read_checked(store: &ChatStore, room: &str) -> Arc<Checked> {
     read_checked_path(store, &store.room_path(room))
 }
@@ -386,11 +364,7 @@ fn sum_hold() -> &'static Mutex<SumHold> {
     HOLD.get_or_init(Default::default)
 }
 
-/// [Summary] of one room, O(WHAT WAS APPENDED). A list of every room read each room through [read_checked], whose held
-/// parse keeps every row and is bounded by `chat.rows_hold_bytes` (32 MB): 12-07 the hub's 436 rooms held 135 MB, so
-/// each sweep dropped the rooms the next one read first and parsed all of them again, 4 to 12 s a console page (row
-/// 2fdf60b8). A summary holds one row per room, so every room stays held; past `chat.room_summaries_held` rooms the least
-/// recently read is dropped. A file replaced, shortened or rewritten below the offset summed is summed again whole.
+/// [Summary] of one room, O(WHAT WAS APPENDED).
 pub fn summary(store: &ChatStore, room: &str) -> Summary {
     use std::os::unix::fs::MetadataExt;
     let unreadable = || Summary { fault: Some("unreadable".into()), ..Default::default() };
@@ -495,7 +469,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn torn_and_undecodable_are_named_as_gen3_names_them() {
+    fn torn_and_undecodable_are_named_as_prior_names_them() {
         let got = parse(b"{\"id\":\"a\"}\nnot json\n");
         assert_eq!((got.rows.len(), got.fault.as_deref()), (1, Some("torn-rows")));
         assert_eq!(got.ends, vec![11]);
@@ -683,8 +657,6 @@ mod tests {
 
 #[cfg(test)]
 mod ledger_stream_tooth {
-    //! The 12-07 memory tooth: this reader over a 64 MiB ledger whose answer is small holds at most a quarter of the file
-    //! at once (the thread's heap high water, crate::teeth::PeakCounting); read whole, it held the file and more.
     use super::*;
     use crate::teeth::{peak, tooth_ledger, TOOTH_PEAK_MAX};
 

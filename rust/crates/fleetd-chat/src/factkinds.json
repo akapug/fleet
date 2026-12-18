@@ -1,12 +1,80 @@
-{"_": "Which sender may state which kind of fact about which subject, and the record that backs it (fleetd/chatread/tags.py). One kind per line: a new kind is one line. `by`: sender names, or * for any seat or program. `about`: the subject's type, the word before its colon or slash. `record`: a checker in tags.RECORDS, or none (stated, not checked).",
- "kinds": [
-  {"kind": "landed", "by": ["*"], "about": "tip", "record": "trunk-ancestry"},
-  {"kind": "task-closed", "by": ["*"], "about": "task", "record": "task-closed"},
-  {"kind": "judged", "by": ["keeper", "trunk-keeper", "land-keeper", "bones"], "about": "main", "record": "none"},
-  {"kind": "lane-count", "by": ["*"], "about": "seat", "record": "none"},
-  {"kind": "job-result", "by": ["*"], "about": "job", "record": "none"},
-  {"kind": "meld-agreed", "by": ["*"], "about": "tip", "record": "none"},
-  {"kind": "sensor-agrees", "by": ["bones"], "about": "sensor", "record": "none"},
-  {"kind": "meld-stall", "by": ["meetings"], "about": "meld", "record": "none"},
-  {"kind": "rapid-end", "by": ["meetings"], "about": "rapid", "record": "none"}
- ]}
+{
+  "_": "Which sender may state which kind of fact about which subject, and the record that backs it (fleetd/chatread/tags.py). One kind per line: a new kind is one line. `by`: sender names, or * for any seat or program. `about`: the subject's type, the word before its colon or slash. `record`: a checker in tags.RECORDS, or none (stated, not checked).",
+  "kinds": [
+    {
+      "kind": "landed",
+      "by": [
+        "*"
+      ],
+      "about": "tip",
+      "record": "trunk-ancestry"
+    },
+    {
+      "kind": "task-closed",
+      "by": [
+        "*"
+      ],
+      "about": "task",
+      "record": "task-closed"
+    },
+    {
+      "kind": "judged",
+      "by": [
+        "keeper",
+        "trunk-keeper",
+        "land-keeper",
+        "bones"
+      ],
+      "about": "main",
+      "record": "none"
+    },
+    {
+      "kind": "lane-count",
+      "by": [
+        "*"
+      ],
+      "about": "seat",
+      "record": "none"
+    },
+    {
+      "kind": "job-result",
+      "by": [
+        "*"
+      ],
+      "about": "job",
+      "record": "none"
+    },
+    {
+      "kind": "meld-agreed",
+      "by": [
+        "*"
+      ],
+      "about": "tip",
+      "record": "none"
+    },
+    {
+      "kind": "sensor-agrees",
+      "by": [
+        "bones"
+      ],
+      "about": "sensor",
+      "record": "none"
+    },
+    {
+      "kind": "meld-stall",
+      "by": [
+        "meetings"
+      ],
+      "about": "meld",
+      "record": "none"
+    },
+    {
+      "kind": "rapid-end",
+      "by": [
+        "meetings"
+      ],
+      "about": "rapid",
+      "record": "none"
+    }
+  ]
+}

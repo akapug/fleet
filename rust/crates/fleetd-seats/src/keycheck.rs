@@ -1,16 +1,3 @@
-//! The seat-key check: gen3 scripts/move_seat.py `enrol_missing` (and the `ensure_enrolled`, `seat_grants`, `front_catalog`,
-//! `mint_own_key` and Estate key-path calls it runs), the pass routes.json timers `seat_keys` runs every
-//! `seats.key_check_every` as `fleetd tick seat_keys --enrol-missing --apply`, and the same for one seat
-//! (`--seat NAME --enrol-only`, [`Check::run_one`]), which `fleet seat add` runs. Every seat in the serving front's canonical
-//! catalog whose own key is missing or not enrolled gets one: minted when it has none (0600, created only, never over a
-//! file), enrolled by the front's administrator through identity.add with its declared role, and proved by
-//! session.whoami with its own key. A seat whose key lives on another machine is never minted a second key: one whose public
-//! half is kept under `<seats.key_dir>/public/` is held, and one whose record names another node ([`other_node`]) and has
-//! neither a key nor a half here is owed its half. Gen3 minted for the latter, and the key it made kept the real one out. A
-//! path or a record that cannot be read is never read as absent. A held seat is only counted; an owed and a refused one are
-//! named every pass and the rest still enrol. The front is asked over its socket, as gen3's script asked it: this pass runs in the
-//! timer's process, outside the front, which alone opens its identity store.
-//!
 //! The estate half (the selected front verified, the estate lock, the socket and the administrator key) is the
 //! caller's: `fleetd_front::tick` binds it and hands this a [`Front`].
 
@@ -19,17 +6,10 @@ use serde_json::{json, Map, Value};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-/// The setting whose seconds bound one seat's waits on the front (gen3 move_seat.py `READY_SETTING`).
 pub const READY_SETTING: &str = "seats.move_front_ready_s";
-/// The seconds one `session.whoami` proof of a seat's key may take at the serving release before it reads
-/// unasked (gen3 seat_launchers.py `enrolment_answer`: `timeout=estate.settings["seats.adopt_timeout_s"]`,
-/// seat_launchers.py:237). The pass's own `CALL_TIMEOUT` cap stands beside it; the setting narrows the ask.
 pub const ADOPT_TIMEOUT_SETTING: &str = "seats.adopt_timeout_s";
-/// One call's longest wait inside the budget (gen3 `CALL_TIMEOUT_S`).
 const CALL_TIMEOUT: Duration = Duration::from_secs(30);
-/// Between two asks of a front that has not answered yet (gen3 `READY_GAP_S`).
 const READY_GAP: Duration = Duration::from_millis(500);
-/// Where a front keeps the public half of a key that lives on another machine, under the key directory (gen3 `HALF_DIR`).
 const HALF_DIR: &str = "public";
 
 /// One call to the front on its own connection, proved by the key file `key`: its answer, or why none came (a dial,
@@ -38,7 +18,6 @@ pub trait Front {
     fn call(&mut self, key: &Path, request: Value, timeout: Duration) -> Result<Value, String>;
 }
 
-/// gen3 move_seat.py `Budget`: one deadline for a seat's waits on the front, never renewed.
 struct Budget {
     seconds: f64,
     deadline: Instant,
@@ -149,7 +128,6 @@ pub struct Check<'a> {
     pub ready_bounds: (f64, f64),
     /// The front's socket, for the stamp (absent when the caller names none).
     pub sock: Option<PathBuf>,
-    /// The selected release (the front's release directory name, gen3 the estate's `sha`), for the stamp.
     pub release: String,
     /// Write (`--apply`), or only say what it would do.
     pub apply: bool,
@@ -162,8 +140,6 @@ impl Check<'_> {
     /// not answer, which the timer reads as exit 1.
     pub fn run(&mut self, out: &mut dyn std::io::Write) -> Result<(), String> {
         let names = self.catalog(&self.budget()?)?;
-        // The O(change) skip (gen3 ff92fb46fc): an --apply pass whose inputs have not moved asks no seat. The catalog
-        // read above is unavoidable — it is what proves the roster has not moved.
         let inputs = self.stamp_inputs(&names);
         let now_stamp = crate::enrolstamp::stamp(&inputs);
         let record = crate::enrolstamp::StampRecord::read(&crate::enrolstamp::stamp_path(&self.global_dir));
@@ -195,8 +171,6 @@ impl Check<'_> {
                 }
             }
         }
-        // A clean --apply pass records the stamp; a refusal records NONE, so the next pass runs whole (gen3's rule). It
-        // is taken AFTER the pass, as gen3's is, so a key this pass minted is in it and the next pass finds it unchanged.
         if self.apply && refused.is_empty() {
             let stamp = crate::enrolstamp::stamp(&self.stamp_inputs(&names));
             let _ = crate::enrolstamp::StampRecord { stamp, at: now }
@@ -208,9 +182,6 @@ impl Check<'_> {
         Ok(())
     }
 
-    /// gen3 `enrol_only`: the pass for the one seat `seat` names, the moment it is added rather than at the timer's next run.
-    /// The catalog, the budget and [`Check::ensure`] are the whole pass's own, so what that holds, mints or refuses this does
-    /// too. The stamp is the whole pass's record and is neither read nor written here.
     pub fn run_one(&mut self, seat: &str, out: &mut dyn std::io::Write) -> Result<(), String> {
         validate_seat(seat)?;
         let budget = self.budget()?;
@@ -220,9 +191,6 @@ impl Check<'_> {
         Ok(())
     }
 
-    /// The pass's own inputs, for the O(change) stamp (gen3 ff92fb46fc): the release, the front's socket, the
-    /// catalog's names, `seats.key_dir`, a stat of each catalog seat's key file and kept public half, and, for a seat with
-    /// neither, the other node its record names (the only seats whose record the pass reads).
     fn stamp_inputs(&self, names: &[String]) -> crate::enrolstamp::Inputs {
         let key_dir = (self.setting)("seats.key_dir").as_str().filter(|d| !d.is_empty())
             .map(|d| self.global_dir.join(d)).unwrap_or_else(|| self.global_dir.join("keys"));
@@ -250,14 +218,10 @@ impl Check<'_> {
         Budget::new(&(self.setting)(READY_SETTING), self.ready_bounds)
     }
 
-    /// gen3 `front_catalog`: the seat names in the serving front's canonical catalog (`fleet seat catalog --json`, asked
-    /// with the administrator), in its order, each once.
     fn catalog(&mut self, budget: &Budget) -> Result<Vec<String>, String> {
         let asked = json!({"op": "cli.run", "words": ["seat", "catalog", "--json"]});
         let reply = self.front.call(&self.admin_key, asked, budget.call_timeout());
         let unanswered = || "the front's canonical seat catalog did not answer; nothing enrolled".to_owned();
-        // Name the real reason a call failed (a dial refused, a key that would not load, a frame that would not read):
-        // "did not answer" alone once hid `AF_UNIX path too long` (meta 02:07Z, after ae16af9eed).
         let reply = reply.map_err(|why| format!("the front's canonical seat catalog did not answer ({why}); nothing enrolled"))?;
         if reply["ok"] != json!(true) || reply["data"]["rc"] != json!(0) {
             let why = reply["error"].as_str().unwrap_or("cli.run refused");
@@ -280,11 +244,6 @@ impl Check<'_> {
         Ok(names)
     }
 
-    /// gen3 `enrol_only(..., half_in=path)` / `enrol_half`: enrol a remote seat's public half at this front.
-    /// No private key file is created or read here. Refuses if a local key file already exists for `seat`,
-    /// if `half_path` is not a strict two-field public half for `seat`, or if a different public half is already kept.
-    /// Keeps the half at `<seats.key_dir>/public/<seat>.json` first so no pass mints a competing local key,
-    /// enrols through `identity.add`, and proves enrolment via a second `identity.add` answering `unchanged`.
     pub fn run_public_half(&mut self, seat: &str, half_path: &Path, out: &mut dyn std::io::Write) -> Result<(), String> {
         validate_seat(seat)?;
         let key_dir = self.key_dir()?;
@@ -389,7 +348,6 @@ impl Check<'_> {
         Ok((self.node)(seat)?.map_or(Custody::Unmade, Custody::Node))
     }
 
-    /// gen3 `ensure_enrolled` for one catalog seat.
     fn ensure(&mut self, seat: &str, names: &[String], budget: &Budget) -> Result<Outcome, String> {
         validate_seat(seat)?;
         if !names.iter().any(|n| n == seat) {
@@ -437,7 +395,6 @@ impl Check<'_> {
         Ok(Outcome::Done(format!("ENROLLED {seat} as {role}{with}; its own key proved session.whoami; no runtime files changed")))
     }
 
-    /// gen3 Estate `await_key_answer` over `key_answer`: held, absent or refused, asked again while the answer is wait.
     fn await_key(&mut self, seat: &str, key: &Path, budget: &Budget) -> (&'static str, String) {
         loop {
             let (state, why) = self.key_answer(seat, key, budget);
@@ -448,9 +405,6 @@ impl Check<'_> {
         }
     }
 
-    /// gen3 seat_launchers.py `enrolment_answer`'s `estate.settings["seats.adopt_timeout_s"]`: the setting's
-    /// seconds for the seat's `session.whoami`, or `None` when the key does not read as a positive count of
-    /// seconds (a catalog-shaped reader answers that value; an unread one leaves the budget's cap to stand).
     fn adopt_timeout(&self) -> Option<Duration> {
         let s = (self.setting)(ADOPT_TIMEOUT_SETTING).as_f64()?;
         if !s.is_finite() || s <= 0.0 {
@@ -487,7 +441,6 @@ impl Check<'_> {
         }
     }
 
-    /// gen3 Estate `add`: identity.add with the administrator, asked again while nothing answers; a refusal stands.
     fn add(&mut self, request: Value, budget: &Budget) -> Result<Value, String> {
         self.add_checked(request, budget).map_err(|(why, _)| why)
     }
@@ -517,9 +470,6 @@ impl Check<'_> {
         }
     }
 
-    /// gen3 `seat_grants`: (role, grants) for a fresh enrolment: the role's declared verbs, the role's setting's
-    /// additions, and `settings.scoped_set` for an authored project lead (or member, under
-    /// `seats.project_member_scoped_settings`), each once in that order.
     fn grants(&self, seat: &str) -> Result<(String, Vec<String>), String> {
         let integrator = (self.setting)("seats.integrator_seat");
         let (role, key) = if integrator.as_str() == Some(seat) {
@@ -541,9 +491,6 @@ impl Check<'_> {
         Ok((role.to_owned(), out))
     }
 
-    /// gen3 scopedsettings `lead_grants`' eligibility: an authored team names the seat its lead, or names it at all while
-    /// `seats.project_member_scoped_settings` is true. An unreadable team proves nothing; a registry that is there and does
-    /// not read refuses the enrolment, naming it, rather than enrolling a lead without its grant.
     fn leads(&self, seat: &str) -> Result<bool, String> {
         let members = (self.setting)("seats.project_member_scoped_settings") == json!(true);
         let want = seat.to_lowercase();
@@ -583,7 +530,6 @@ fn is_unchanged(data: &Value) -> bool {
     }
 }
 
-/// Short public fingerprint of a 64-lowercase-hex public key (gen3 `half_mark`: first 16 hex chars of SHA-256 of raw bytes).
 fn half_mark(public: &str) -> String {
     let bytes = fleetd_infra::crypto::hex_decode_lower(public).unwrap_or_default();
     fleetd_infra::crypto::sha256_hex(&bytes)[..16].to_owned()
@@ -654,8 +600,6 @@ fn keep_half(path: &Path, seat: &str, public: &str) -> Result<(), String> {
     }
 }
 
-/// gen3 `mint_own_key` (seatauth.mint_key_file): the seat's own key in fleet's `<seat>.json` shape, 0600 in a 0700
-/// directory, placed by a hard link so a file already there is never replaced. Nothing of it is printed.
 fn mint_own_key(path: &Path) -> Result<(), String> {
     use std::io::Write;
     use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
@@ -754,8 +698,7 @@ mod hardening_w3_tests {
         }
     }
 
-    /// The catch-all "did not answer" hid `AF_UNIX path too long` behind a refusal that named nothing (meta
-    /// 02:07Z, after ae16af9eed): a failed catalogue call must carry the front's own reason in the refusal.
+    /// The catch-all "did not answer" hid `AF_UNIX path too long` behind a refusal that named nothing: a failed catalogue call must carry the front's own reason in the refusal.
     #[test]
     fn a_catalogue_call_that_fails_names_the_real_error() {
         let mut front = FailingFront("dial /tmp/x: AF_UNIX path too long");

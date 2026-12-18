@@ -1,7 +1,3 @@
-//! Release GC custody reference census & `door.gc_auto_apply` policy
-//! (Gen3 `scripts/deploy.py`: `_settings_blobs`, `_unit_blobs`, `_git_hook_blobs`,
-//! `_overlay_blobs`, `_skills_hub`, `_record_links`, `_seat_move_holds`,
-//! `_release_pair`/`_old_half`, and `_do_gc` `door.gc_auto_apply`).
 
 use crate::door::DoorSettings;
 use crate::ReleaseError;
@@ -41,10 +37,7 @@ fn is_absent(err: &io::Error) -> bool {
     matches!(err.kind(), io::ErrorKind::NotFound | io::ErrorKind::NotADirectory)
 }
 
-/// `link_roots`: every estate whose links can name a release of `channel_root`, the collected estate first. Since the 12-07
-/// cutover the door's estate (`artifacts/fleet`: `front-seats/`, `current`, `bin`) links into the Gen5 folder, so each
-/// folder's pass reads both estates' links (12-12 02:30Z: the gen5 pass read only its own and trashed the release
-/// `front-seats/cred-steward-seat-next` named; every hook on that seat failed until the link was repointed).
+/// `link_roots`: every estate whose links can name a release of `channel_root`, the collected estate first.
 pub(crate) fn collect_census(
     estate_root: &Path,
     channel_root: &Path,
@@ -76,9 +69,6 @@ pub(crate) fn collect_census(
     })
 }
 
-/// The release a link names in `channel_root`: where it resolves (through any chain: `front-seats/<seat> -> gen5/live ->
-/// releases/<sha>`), else a `<releases_dir>/<sha>` its own target names, so a dangling link to a release already on the
-/// shelf, or one into the other folder, still holds that sha (fail-closed: a hold too many costs a release's disk for a day).
 fn link_release(link: &Path, releases_real: &Path, settings: &DoorSettings) -> Option<String> {
     let sha_len = settings.release_sha_hex_len;
     if let Some(sha) = fs::canonicalize(link)
@@ -101,9 +91,6 @@ fn link_release(link: &Path, releases_real: &Path, settings: &DoorSettings) -> O
     })
 }
 
-/// gen3 `_gc_held` (deploy.py:10706, `_link_release_target` over pins/, seats/ and front-seats/), over every link root,
-/// plus each root's top-level links and `~/.local/bin`. Reads link targets one directory deep, never walks a tree;
-/// a link directory that will not list refuses the pass.
 fn collect_link_holds(
     roots: &[&Path],
     channel_root: &Path,
@@ -140,8 +127,6 @@ fn collect_link_holds(
     Ok((pins, links))
 }
 
-/// A door setting's host override: `<fleet_global>/settings.json` through its `--until` deadline (gen3 `_door_setting`),
-/// None when the host sets none. An unreadable or corrupt `settings.json` refuses fail-closed.
 pub(crate) fn door_setting_override(settings: &DoorSettings, key: &str) -> Result<Option<Value>, ReleaseError> {
     let doc = match resolve_fleet_settings_path(settings) {
         Some(path) => read_optional_json_object(&path, "settings")?,
@@ -151,19 +136,13 @@ pub(crate) fn door_setting_override(settings: &DoorSettings, key: &str) -> Resul
     Ok(doc.as_ref().and_then(|d| fleetd_infra::settings_until::over(d, key, now)).cloned())
 }
 
-/// The Gen5 follower's estate (`release.gen5_follow.estate_root`) when this host's fleet global names one with a `live`
-/// link: the folder `fab release follow --channel gen5` mints into, `releases/<sha>` beside `live` and the follow state.
-pub fn gen5_estate_root(settings: &DoorSettings) -> Option<PathBuf> {
+pub fn current_estate_root(settings: &DoorSettings) -> Option<PathBuf> {
     let global = resolve_fleet_global(settings)?;
-    let root = crate::gen5follow::estate_root(&global);
-    fs::symlink_metadata(root.join(crate::gen5follow::LIVE_LINK)).is_ok().then_some(root)
+    let root = crate::release_follower::estate_root(&global);
+    fs::symlink_metadata(root.join(crate::release_follower::LIVE_LINK)).is_ok().then_some(root)
 }
 
-/// What holds a release in the Gen5 estate beyond the door's census: `live`; while a post-flip watch is armed, the
-/// watched release and the pre-flip one it reverts to (`follow-state.json` `watch.sha`/`watch.previous`); while an
-/// activation is pending, both its ends (`follow-activation.json` `from`/`to`); and a top-level estate link naming a
-/// release (`<estate>/<sha> -> releases/<sha>`). A state file that will not read refuses the pass fail-closed.
-pub(crate) fn gen5_holds(root: &Path, sha_len: usize) -> Result<BTreeMap<String, Vec<String>>, ReleaseError> {
+pub(crate) fn current_holds(root: &Path, sha_len: usize) -> Result<BTreeMap<String, Vec<String>>, ReleaseError> {
     let mut holds: BTreeMap<String, Vec<String>> = BTreeMap::new();
     let releases = root.join("releases");
     let named = |target: &Path| -> Option<String> {
@@ -182,14 +161,14 @@ pub(crate) fn gen5_holds(root: &Path, sha_len: usize) -> Result<BTreeMap<String,
     for entry in fs::read_dir(root).map_err(|e| census_err(format!("{}: {e}", root.display())))? {
         let entry = entry.map_err(|e| census_err(format!("{}: {e}", root.display())))?;
         let Ok(target) = fs::read_link(entry.path()) else { continue };
-        let why = if entry.file_name() == crate::gen5follow::LIVE_LINK { "gen5-live" } else { "estate-link" };
+        let why = if entry.file_name() == crate::release_follower::LIVE_LINK { "current-live" } else { "estate-link" };
         hold(named(&target), why);
     }
     let text = |v: &Value, k: &str| v.get(k).and_then(Value::as_str).map(str::to_owned);
     if let Some(state) = read_optional_json_object(&root.join("follow-state.json"), "release follow state")? {
         if let Some(watch) = state.get("watch").filter(|w| !w.is_null()) {
-            hold(text(watch, "sha"), "gen5-watch");
-            hold(text(watch, "previous"), "gen5-watch-previous");
+            hold(text(watch, "sha"), "current-watch");
+            hold(text(watch, "previous"), "current-watch-previous");
         }
     }
     let activation = root.join("follow-activation.json");
@@ -197,8 +176,8 @@ pub(crate) fn gen5_holds(root: &Path, sha_len: usize) -> Result<BTreeMap<String,
         Ok((bytes, _)) => {
             let doc: Value = serde_json::from_slice(&bytes)
                 .map_err(|e| census_err(format!("release activation {} won't read: {e}", activation.display())))?;
-            hold(text(&doc, "from"), "gen5-activation");
-            hold(text(&doc, "to"), "gen5-activation");
+            hold(text(&doc, "from"), "current-activation");
+            hold(text(&doc, "to"), "current-activation");
         }
         Err(e) if e.kind() == io::ErrorKind::NotFound => {}
         Err(e) => return Err(census_err(format!("release activation {} won't read: {e}", activation.display()))),
@@ -206,11 +185,6 @@ pub(crate) fn gen5_holds(root: &Path, sha_len: usize) -> Result<BTreeMap<String,
     Ok(holds)
 }
 
-/// Whether the scheduled release gc collects: `door.gc_auto_apply` as `fleet settings get` reads it, the host override
-/// in `<fleet_global>/settings.json` through its `--until` deadline, else the shipped catalog's default (true), as gen3's
-/// `_door_setting` read it (the override over the door tree's shipped default). Only exact JSON `true` collects: `false` or
-/// any non-bool reports. An unreadable or corrupt `settings.json` refuses fail-closed. 12-11 hub: this read the raw file
-/// only, so an unset key reported every hour while `fleet settings get` said True, and 105 releases (13.8 GB) piled up.
 pub fn gc_auto_apply_enabled(settings: &DoorSettings) -> Result<bool, ReleaseError> {
     const KEY: &str = "door.gc_auto_apply";
     let value = match door_setting_override(settings, KEY)? {
@@ -223,8 +197,6 @@ pub fn gc_auto_apply_enabled(settings: &DoorSettings) -> Result<bool, ReleaseErr
     Ok(value == Value::Bool(true))
 }
 
-/// Kept-pair old-half map (`old_sha -> parent_sha`) for releases kept by primary custody
-/// (Gen3 `scripts/deploy.py` `_release_pair` + `_old_half`).
 pub(crate) fn held_old_halves(
     candidates: &[(String, PathBuf, Option<u64>)],
     kept: &BTreeSet<String>,
@@ -678,11 +650,8 @@ fn norm_path(base: &Path, rel: &str) -> String {
     parts.iter().collect::<PathBuf>().display().to_string()
 }
 
-/// gen3 move_seat's records (`<estate>/seat-moves/<seat>.json`), and beside them the door's own seat pin records.
 pub const SEAT_MOVES_DIR: &str = "seat-moves";
-/// The door's own seat pin record: `<estate>/seat-moves/<seat>.gen5-hook-pin.json` (`{target, prior_link, at, actor}`,
-/// both links written as they sit in `<estate>/<front pins dir>/`).
-pub const SEAT_PIN_RECORD_SUFFIX: &str = ".gen5-hook-pin.json";
+pub const SEAT_PIN_RECORD_SUFFIX: &str = ".current-hook-pin.json";
 
 fn collect_seat_move_holds(
     estate_root: &Path,
@@ -772,9 +741,8 @@ fn collect_seat_move_holds(
 mod seat_record_tests {
     use super::*;
 
-    /// gen3 move_seat's full record and the door's own seat pin record beside it: the census holds what each names.
     #[test]
-    fn the_census_holds_a_gen3_move_record_and_the_doors_seat_pin_record() {
+    fn the_census_holds_a_prior_move_record_and_the_doors_seat_pin_record() {
         let n = fleetd_infra::crypto::random_bytes::<6>().map(|b| fleetd_infra::crypto::hex_encode(&b)).unwrap();
         let estate = std::env::temp_dir().join(format!("g5-seat-holds-{n}"));
         let sha = |c: char| c.to_string().repeat(40);

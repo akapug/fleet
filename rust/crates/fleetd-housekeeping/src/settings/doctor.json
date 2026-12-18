@@ -1,11 +1,11 @@
 {
- "keys": {
-  "seatdoctor.retired_mechanisms": {
-   "type": "words",
-   "default": [
-    "autofold"
-   ],
-   "doc": "Mechanisms the fleet has retired. A retired mechanism has no health check: `fleet doctor` (its estate checks and every seat's) and a seat's card, `fleet seat doctor`, show no check named for one, and count no fault from it; every other check shows as before. A mechanism is named as its check is (the check's name in `--json`, gen3's seat-card dot key). Gen5's own key, no gen3 row: gen3 kept painting a seat red on \"autofold did not bind\" after the owner retired autofold (PT, ledger/divergences.jsonl drop-autofold), because a retirement reached no check. Read per call."
+  "keys": {
+    "seatdoctor.retired_mechanisms": {
+      "type": "words",
+      "default": [
+        "autofold"
+      ],
+      "doc": "Mechanisms the fleet has retired. A retired mechanism has no health check: `fleet doctor` (its estate checks and every seat's) and a seat's card, `fleet seat doctor`, show no check named for one, and count no fault from it; every other check shows as before. A mechanism is named as its check is. Read per call."
+    }
   }
- }
 }

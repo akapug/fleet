@@ -1,5 +1,3 @@
-//! Keeper attribution wake outside the record lock (gen3 `d5058f28f55b`, `land/keeper.py` `verdict` + `main`).
-//!
 //! When a managed scheduled `fab-ci-trunk` verdict pass publishes a durable red (`judged.new` non-empty,
 //! not superseded by a newer publication), it requests `fab-ci-trunk-attribution.service` to start once
 //! AFTER the record lock is released. Green, an already-published red, or a manual/non-home run requests

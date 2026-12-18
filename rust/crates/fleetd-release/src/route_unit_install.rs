@@ -9,14 +9,14 @@ use std::io;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Component, Path, PathBuf};
 
-use crate::gen5follow::{Gen5FollowSettings, LIVE_LINK};
+use crate::release_follower::{CurrentFollowSettings, LIVE_LINK};
 use crate::route_units::{render_route_units, RenderTarget};
 use crate::ReleaseError;
 
 /// Run only on the follower's selected green release, under its existing follow lock. With `apply` false nothing is
 /// written: the line names the fragments a refresh would rewrite and the ones it would leave.
 pub(crate) fn refresh(
-    s: &Gen5FollowSettings,
+    s: &CurrentFollowSettings,
     release: &Path,
     global: &Path,
     now: u64,
@@ -96,7 +96,6 @@ impl Inputs {
             Err(e) if e.kind() == io::ErrorKind::NotFound => Map::new(),
             Err(e) => return Err(format!("{}: {e}", settings_path.display())),
         };
-        // Gen3 defaults to off, but an enabled legacy follower can still reach the old writer.
         if settings
             .get("release.follow_enabled")
             .is_some_and(|v| v.as_bool() != Some(false))
@@ -166,8 +165,6 @@ fn read_fragment(path: &Path) -> Result<Option<Vec<u8>>, String> {
 }
 
 fn own_service(text: &str, unit: &str, estates: &[&Path]) -> bool {
-    // Gen3 `_estate_timer_unit` checks this same WorkingDirectory and description binding.
-    // The prior release may have been collected. Its lexical identity still has to belong to one of the two estates.
     let mut paths = text
         .lines()
         .filter_map(|l| l.strip_prefix("WorkingDirectory="));
@@ -178,10 +175,10 @@ fn own_service(text: &str, unit: &str, estates: &[&Path]) -> bool {
         return false;
     }
     let path = Path::new(dir);
-    let marker = format!("# fleet-gen5 route unit: {unit}.service\n");
+    let marker = format!("# fleet route unit: {unit}.service\n");
     let generated = text.strip_prefix(&marker);
-    if let (Some(body), Some(gen5)) = (generated, estates.first()) {
-        if gen5.join(LIVE_LINK).as_os_str() == path.as_os_str() {
+    if let (Some(body), Some(current)) = (generated, estates.first()) {
+        if current.join(LIVE_LINK).as_os_str() == path.as_os_str() {
             return body.starts_with(&format!(
                 "[Unit]\nDescription={unit} for release pair {dir}\n"
             ));
@@ -192,16 +189,11 @@ fn own_service(text: &str, unit: &str, estates: &[&Path]) -> bool {
     };
     let release_dir = sha.len() == 40
         && sha.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'));
-    // The 12-07 cutover rendered the route timers by hand, pinned to the serving Gen5 release
-    // ("{unit} for gen5 {sha}", "{unit} (gen5 fleetd tick)"), and no flip ever moved them: a pinned
-    // fragment named that release until a hand edit. Its unit name is a route row's and it runs a
-    // program inside the Gen5 estate from one of its releases, so it is the follower's to re-render.
-    // A hand fragment already on `live` follows every flip and is left alone.
     if release_dir && generated.is_none() {
-        if let Some(gen5) = estates.first() {
-            if gen5.join("releases").join(sha).as_os_str() == path.as_os_str()
+        if let Some(current) = estates.first() {
+            if current.join("releases").join(sha).as_os_str() == path.as_os_str()
                 && text.starts_with(&format!("[Unit]\nDescription={unit} "))
-                && runs_in_estate(text, gen5)
+                && runs_in_estate(text, current)
             {
                 return true;
             }
@@ -261,7 +253,7 @@ fn held_service(text: &str) -> bool {
 }
 
 fn owns_trigger(text: &str, unit: &str, suffix: &str) -> bool {
-    let marker = format!("# fleet-gen5 route unit: {unit}.{suffix}\n");
+    let marker = format!("# fleet route unit: {unit}.{suffix}\n");
     let text = text.strip_prefix(&marker).unwrap_or(text);
     let lines = format!("\nUnit={unit}.service\n");
     text.contains(&lines)
@@ -427,8 +419,8 @@ impl Refresh {
 /// the front (`s.front_unit`, via `scripts/front-swap` drop-in), the follower's own timers (`write_units`),
 /// and `fleet-fabd.service` (`fabd_node`, which pins each release only after `fabd check-schema` preflight).
 pub(crate) const INTENTIONALLY_PINNED_RESIDENTS: [&str; 3] = [
-    "fleet-gen5-release-follow.service",
-    "fleet-gen5-release-lag.service",
+    "fleet-release-follow.service",
+    "fleet-release-lag.service",
     "fleet-fabd.service",
 ];
 
@@ -489,9 +481,6 @@ fn estate_release_dir<'a>(dir: &'a str, estate: &Path) -> Option<&'a str> {
     (is_sha40(sha) && comps.next().is_none()).then_some(sha)
 }
 
-/// Rewrite a persistent non-oneshot gen5 resident `.service` unit that still pins `<estate>/releases/<sha>`
-/// (such as `fleet-wallfront.service` created by `wallfront-cutover`) onto `<estate>/live`, preserving all
-/// other directives and arguments. Returns `None` if already on `live`, foreign, held, or unsafe.
 fn rewrite_pinned_resident(text: &str, estate: &Path) -> Option<String> {
     if text.lines().any(|l| l.trim() == "Type=oneshot") || held_service(text) {
         return None;
@@ -540,11 +529,8 @@ fn rewrite_pinned_resident(text: &str, estate: &Path) -> Option<String> {
     Some(out)
 }
 
-/// Migrate persistent gen5 resident `.service` units in `s.unit_dir` (e.g. `fleet-wallfront.service`) whose
-/// `WorkingDirectory=` / `ExecStart=` still pin `<estate>/releases/<sha>` onto `<estate>/live`. Never restarts
-/// running services mid-turn and never touches intentionally pinned units (`front_unit`, follower timers, `fleet-fabd`).
 pub(crate) fn refresh_resident_units(
-    s: &Gen5FollowSettings,
+    s: &CurrentFollowSettings,
     release: &Path,
     apply: bool,
 ) -> Result<String, String> {

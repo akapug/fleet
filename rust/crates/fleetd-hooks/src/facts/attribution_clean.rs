@@ -19,7 +19,7 @@ use std::time::{Duration, Instant};
 use serde_json::Value;
 
 use super::git::{find_git_dir, git_common_dir, read_git_push_words};
-use super::git_attribution::{credit, is_oid, py_casefold, run_attr_git};
+use super::git_attribution::{credit, is_oid, py_casefold, run_attr_git_budget, Budget};
 use super::LiveFactContext;
 
 /// The word `git.published_tips` adds to a clean answer's exclusions so `git.scan_commits` knows the clean path ran.
@@ -170,14 +170,14 @@ fn push_sources(ctx: &LiveFactContext, at: &str, target: Option<&str>) -> Option
 /// source names no single commit: revision syntax that selects a set (`^c`, `a..b`, `a...b`, `r^!`, `r^@`, `r^-`), a path
 /// (`r:p`), a missing or ambiguous name, or a non-commit; such a push takes the live read. Fed to `rev-list` as text,
 /// an exclusion or a range would leave commits unread and their descendants held as clean tips over them.
-fn commits(at: &str, srcs: &[String], seconds: f64) -> Option<Vec<String>> {
+fn commits(at: &str, srcs: &[String], budget: Budget) -> Option<Vec<String>> {
     let mut input = String::new();
     for s in srcs {
         input.push_str(s);
         input.push_str("^{commit}\n");
     }
     let args = ["--no-replace-objects", "cat-file", "--batch-check=%(objecttype) %(objectname)"];
-    let Ok((0, out)) = run_attr_git(at, &args, Some(input.as_bytes()), seconds) else { return None; };
+    let Ok((0, out)) = run_attr_git_budget(at, &args, Some(input.as_bytes()), budget) else { return None; };
     let lines: Vec<&str> = out.lines().collect();
     if lines.len() != srcs.len() { return None; }
     lines.iter().map(|l| match l.split_once(' ') {
@@ -197,11 +197,11 @@ fn mark_not_clean(key: String) {
 
 /// Clean tips covering every commit the push at `at` to `target` sends, when each source's whole history carries no
 /// credit under the settings' words (read with replace refs off: what a push sends); None sends the push the live way.
-pub(super) fn tips_for_push(ctx: &LiveFactContext, at: &str, target: Option<&str>, seconds: f64) -> Option<Vec<String>> {
+pub(super) fn tips_for_push(ctx: &LiveFactContext, at: &str, target: Option<&str>, budget: Budget) -> Option<Vec<String>> {
     let srcs = push_sources(ctx, at, target)?;
     // remote.<name>.push maps a named refspec's destination: a push under it takes the live read.
     let name = target?;
-    match run_attr_git(at, &["config", "--get-all", &format!("remote.{name}.push")], None, seconds) {
+    match run_attr_git_budget(at, &["config", "--get-all", &format!("remote.{name}.push")], None, budget) {
         Ok((1, _)) => {}
         _ => return None,
     }
@@ -209,7 +209,7 @@ pub(super) fn tips_for_push(ctx: &LiveFactContext, at: &str, target: Option<&str
     let common = git_common_dir(&find_git_dir(at)?);
     let cd = Path::new(&common);
     if cd.join("shallow").exists() || cd.join("info").join("grafts").exists() { return None; }
-    let srcs = commits(at, &srcs, seconds)?;
+    let srcs = commits(at, &srcs, budget)?;
     let key: Key = (common, words_key(&marks, &models));
     let push = format!("{}\u{1e}{}\u{1e}{at}\u{1e}{}", key.0, key.1, srcs.join("\u{1f}"));
     let held: Vec<String> = {
@@ -222,7 +222,7 @@ pub(super) fn tips_for_push(ctx: &LiveFactContext, at: &str, target: Option<&str
         let mut input = String::new();
         for s in &srcs { input.push_str(s); input.push('\n'); }
         for t in &held { input.push('^'); input.push_str(t); input.push('\n'); }
-        let Ok((0, counted)) = run_attr_git(at, &["--no-replace-objects", "rev-list", "--count", &max, "--stdin"], Some(input.as_bytes()), seconds) else {
+        let Ok((0, counted)) = run_attr_git_budget(at, &["--no-replace-objects", "rev-list", "--count", &max, "--stdin"], Some(input.as_bytes()), budget) else {
             return None;
         };
         counted.trim().parse().ok()
@@ -236,7 +236,7 @@ pub(super) fn tips_for_push(ctx: &LiveFactContext, at: &str, target: Option<&str
     for s in &srcs { input.push_str(s); input.push('\n'); }
     for t in &held { input.push('^'); input.push_str(t); input.push('\n'); }
     let args = ["--no-replace-objects", "rev-list", "--no-commit-header", &max, FORMAT, "--stdin"];
-    let Ok((0, out)) = run_attr_git(at, &args, Some(input.as_bytes()), seconds) else { return None; };
+    let Ok((0, out)) = run_attr_git_budget(at, &args, Some(input.as_bytes()), budget) else { return None; };
     let (mut seen, mut parents) = (BTreeSet::new(), BTreeSet::new());
     for row in out.split('\x1e').filter(|r| !r.is_empty()) {
         let mut f = row.splitn(7, '\x00');

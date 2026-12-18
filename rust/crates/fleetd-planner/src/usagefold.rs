@@ -1,21 +1,50 @@
-//! Incremental, checkpointed, paced proxy-usage minutes fold and change-gated `seat-facts.json` publisher
-//! (gen3 d3028dd942f7 + 6e3940e007a4 + ca9f0e075b97 series), and the publisher's own cadence on duty 5's clock
-//! ([`FactsPass`], gen3 rust/crates/fleetd-bin/src/seat_facts_publish.rs).
 
 use crate::settings::Settings;
+use fleetd_infra::crypto::{hex_encode, sha256};
 use fleetd_infra::fs::{read_no_follow, replace_atomic, ReplaceOptions};
 use fleetd_infra::ledger_resume::{self, bits_json, bits_of, checkpoint_path, fold_kept, pace_this_thread, Checkpoint, LedgerCursor};
 use serde_json::{json, Map, Value};
 use fleetd_bones::clock::{Body, Ctx, Outcome};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 type MinuteAxes = BTreeMap<(String, String), (f64, f64, i64)>;
 /// Checkpoint shape version: v4 folds only rows with a usable measurement and carries the excluded-row accounting.
 /// Older checkpoints folded unmeasured rows as zeroes, so they are refused and refolded, never resumed.
 const CHECKPOINT_V: i64 = 4;
+
+pub const SHAPING_SOURCES: &[(&str, &[u8])] = &[
+    ("rust/crates/fleetd-planner/src/usagefold.rs", include_bytes!("usagefold.rs")),
+    ("rust/crates/fleetd-planner/src/tokencost.rs", include_bytes!("tokencost.rs")),
+    ("rust/crates/fleetd-infra/src/ledger_resume.rs", include_bytes!("../../fleetd-infra/src/ledger_resume.rs")),
+];
+
+/// Compute the canonical `sha256:<hex>` code stamp over a slice of `(path, bytes)` shaping sources using length-prefixed
+/// framing so file boundaries are unambiguous.
+pub fn compute_code_stamp(sources: &[(&str, &[u8])]) -> String {
+    let mut lens: Vec<[u8; 8]> = Vec::with_capacity(sources.len() * 2);
+    for (name, bytes) in sources {
+        lens.push((name.len() as u64).to_le_bytes());
+        lens.push((bytes.len() as u64).to_le_bytes());
+    }
+    let mut parts: Vec<&[u8]> = Vec::with_capacity(sources.len() * 4 + 1);
+    parts.push(b"usagefold-code-stamp-v1\0");
+    for (i, (name, bytes)) in sources.iter().enumerate() {
+        parts.push(&lens[i * 2]);
+        parts.push(name.as_bytes());
+        parts.push(&lens[i * 2 + 1]);
+        parts.push(bytes);
+    }
+    format!("sha256:{}", hex_encode(&sha256(&parts)))
+}
+
+/// The current build's code stamp for the capboard usage fold checkpoint.
+pub fn code_stamp() -> &'static str {
+    static STAMP: OnceLock<String> = OnceLock::new();
+    STAMP.get_or_init(|| compute_code_stamp(SHAPING_SOURCES)).as_str()
+}
 
 pub(crate) struct MinutesFold {
     retain_bits: u64,
@@ -69,9 +98,6 @@ impl MinutesFold {
                 if at < self.floor { return; }
                 let bucket = (at / 60.0).floor() as i64 * 60;
                 let key = (ev["account"].as_str().or_else(|| ev["source"].as_str()).unwrap_or("").to_lowercase(), ev["model"].as_str().unwrap_or("").to_owned());
-                // A request row is counted only when it carries a usable measurement. The shared tokencost
-                // predicate is read with failed-as-measurable here: a failed request spent its input (gen3
-                // 40b2f11955c3), while an inconsistent or absent breakdown is excluded and named, never folded as zero.
                 let (state, why) = crate::tokencost::usage_measurement_state(&ev);
                 if state != "counted" {
                     *self.excluded.entry(bucket).or_default().entry(why.unwrap_or_else(|| "unusable".into())).or_insert(0) += 1;
@@ -86,8 +112,6 @@ impl MinutesFold {
                 e.0 += unc;
                 e.1 += out_t;
                 e.2 += 1;
-                // Gen3 40b2f11955c3: failed requests spent their input so they stay in the total fold above,
-                // while failed spend is tracked apart and requests_by_provider stays kept-only (a served count).
                 if ev["failed"].as_bool() == Some(true) {
                     let f = self.failed_minutes.entry(bucket).or_insert((offset, 0.0, 0.0, 0));
                     f.1 += unc;
@@ -123,7 +147,8 @@ impl Checkpoint for MinutesFold {
             let c: Map<String, Value> = classes.iter().map(|(k, &n)| (k.clone(), json!(n))).collect();
             json!([b, Value::Object(c)])
         }).collect();
-        json!({"v": CHECKPOINT_V, "retain_bits": format!("{:x}", self.retain_bits), "slack_bits": format!("{:x}", self.slack_bits),
+        json!({"v": CHECKPOINT_V, "code_stamp": code_stamp(),
+               "retain_bits": format!("{:x}", self.retain_bits), "slack_bits": format!("{:x}", self.slack_bits),
                "floor": bits_json(self.floor), "minutes_with_offsets": mins,
                "failed_minutes": failed, "kept_providers": kept_provs, "read_at": reads, "excluded": excluded})
     }
@@ -131,6 +156,7 @@ impl Checkpoint for MinutesFold {
     fn load(doc: &Value) -> Option<Self> {
         let o = doc.as_object()?;
         if o.get("v")?.as_i64()? != CHECKPOINT_V { return None; }
+        if o.get("code_stamp").and_then(Value::as_str) != Some(code_stamp()) { return None; }
         let (retain_bits, slack_bits, floor) = (u64::from_str_radix(o.get("retain_bits")?.as_str()?, 16).ok()?, u64::from_str_radix(o.get("slack_bits")?.as_str()?, 16).ok()?, bits_of(o.get("floor")?)?);
         let (mut minutes, mut failed_minutes, mut kept_providers, mut read_at) = (BTreeMap::new(), BTreeMap::new(), BTreeMap::new(), BTreeMap::new());
         for item in o.get("minutes_with_offsets")?.as_array()? {
@@ -186,18 +212,10 @@ impl Checkpoint for MinutesFold {
 
 pub(crate) fn fold_minutes(root: &Path, s: &Settings, now: f64, slot: &mut Option<(LedgerCursor, MinutesFold)>) -> Option<Value> {
     let path = root.join("proxy-usage.jsonl");
-    if !path.is_file() { return None; }
-    // gen3 read_proxy_usage_minutes (cli_capacity_board.rs:2731-2734): the minutes axes keep proxyusage.axes_retain_s past
-    // a proxyusage.axes_slack_s floor, never the 9-day proxyusage.retain_s window of the usage fold. The checkpoint is gen3's
-    // own file, so a window of other bits refuses it and folds the whole ledger (12-06: 2.09 GB at 8 MiB/s on the first
-    // board read after the cutover, past its 30 s handler deadline).
+    if !ledger_resume::has_ledger(&path) { return None; }
     let (retain_s, slack_s) = (s.number("proxyusage.axes_retain_s").unwrap_or(7_200.0), s.number("proxyusage.axes_slack_s").unwrap_or(1_800.0));
     let (floor, ckpt) = (now - retain_s - slack_s, checkpoint_path(&path, "proxy-usage-minutes"));
     if slot.is_none() { *slot = ledger_resume::load(&ckpt); }
-    // A fold whose floor is at or below this read's holds every row this window counts (a fold skips only rows under its
-    // own floor), so it is pruned to this floor and carries this window on, whatever window wrote it: the 9-day checkpoint
-    // gen5 wrote before 12-07 resumes rather than folding the ledger whole again. One with a later floor lacks rows this
-    // window counts (gen3 refolds it: the clock moved back, or the window grew) and is folded again.
     if let Some((_, f)) = slot.as_mut() {
         if floor < f.floor { *slot = None; } else { (f.retain_bits, f.slack_bits) = (retain_s.to_bits(), slack_s.to_bits()); f.prune(floor); }
     }
@@ -246,8 +264,6 @@ pub(crate) fn fold_minutes(root: &Path, s: &Settings, now: f64, slot: &mut Optio
                 "excluded": excluded, "measured": measured, "why": why}))
 }
 
-/// `model` is the board row's `upstream_model` when it reads, else `model_of`'s answer — what the seat's session
-/// runs (gen3 seat_facts_publish `project`'s `model_of`, cli_autocompact `SeatModels`).
 pub(crate) fn publish_seat_facts(root: &Path, board: &Value, now: f64, model_of: &dyn Fn(&str) -> Option<String>) {
     if !root.join(".state").is_dir() { return; }
     let mut seats = Map::new();
@@ -263,8 +279,6 @@ pub(crate) fn publish_seat_facts(root: &Path, board: &Value, now: f64, model_of:
     write_seat_facts(root, seats, Map::new(), None, now, now);
 }
 
-/// On a failed unfiltered board read, keep any previous readable roster and `at` stamp (gen3 `seat_facts_publish::failed`),
-/// writing an empty `seats` map only on a cold estate with no prior file.
 pub(crate) fn publish_seat_facts_error(root: &Path, reason: &str, now: f64) {
     if !root.join(".state").is_dir() { return; }
     let path = root.join(".state/rulehost/seat-facts.json");
@@ -302,12 +316,6 @@ pub const FACTS_PASS_DOC: &str = "the seat-facts publisher: the unfiltered capac
 
 type FoldSlot = Arc<Mutex<Option<(LedgerCursor, MinutesFold)>>>;
 
-/// The seat-facts publisher's cadence (gen3 rust/crates/fleetd-bin/src/seat_facts_publish.rs, a resident thread on every
-/// front): the unfiltered board, the pass that writes seat-facts.json through [`publish_seat_facts`], every
-/// `seats.facts_publish_s`. Without it the file was fresh only while some caller ran `fleet capacity board` (12-10: 9335 s
-/// old on the hub, read by every seat's FLEET FACTS card and spawn door). The board runs on one worker thread, never on
-/// the clock's own (a cold usage fold is paced, gen3 measured a board at 9.3 s), and a pass still running when the next
-/// is due is said, not stacked.
 pub(crate) struct FactsPass {
     root: PathBuf,
     sources: crate::board::Sources,
@@ -370,7 +378,7 @@ mod audit18_fail_open_state_tests {
 
     #[test]
     fn audit18_publish_seat_facts_error_refuses_corrupt_overwrite() {
-        let dir = std::env::temp_dir().join(format!("gen5-audit18-usagefold-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("current-audit18-usagefold-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let path = dir.join(".state/rulehost/seat-facts.json");
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();

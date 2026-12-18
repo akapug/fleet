@@ -1,6 +1,3 @@
-//! Release-lag watchdog (`fabd/releaselag.py`, gen3 `a9d17866406c` + `a88537ecd5ca`):
-//! unified keeper-at-work two-pass window across both cause (`STUCK`) and backstop (`BREACH`)
-//! branches.
 
 use crate::follow::FollowSettings;
 use fleetd_infra::fs::read_regular;
@@ -17,8 +14,7 @@ pub const FOLLOW_ENABLED_KEY: &str = "release.follow_enabled";
 pub struct LagSettings {
     pub lag_page_after_secs: u64, pub lag_keeper_pass_secs: u64,
     pub min_interval_secs: u64, pub follower_tick_secs: u64,
-    /// The count backstop (`release.lag_page_after_commits`): live more than this many commits behind main breaches like the
-    /// time backstop, whatever the oldest arrival's age. 0 never (gen3's follower had no count bar; the gen5 follower reads it).
+    /// The count backstop (`release.lag_page_after_commits`): live more than this many commits behind main breaches like the time backstop, whatever the oldest arrival's age.
     #[serde(default)] pub lag_page_after_commits: u64,
 }
 
@@ -116,7 +112,6 @@ pub fn read_declared_follow_pause(ledgers: &[&Path]) -> Result<Option<DeclaredPa
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LagInput {
     pub live: String, pub arrival_at: Option<i64>, pub newest_at: Option<i64>, pub now: i64, pub facts: FollowFact, pub keeper_lock_began: Option<i64>, pub keeper_record: Option<KeeperRecord>,
-    /// When the follower run decided `facts` (its own clock; gen3 releasefollow `facts["decided_at"]`, 353545f8ee).
     #[serde(default)] pub decided_at: Option<i64>,
     /// Commits live runs behind main (`git rev-list --count live..main`), for the count backstop; None unread.
     #[serde(default)] pub behind: Option<u64>,
@@ -180,12 +175,6 @@ fn cause(facts: &FollowFact, stuck_after_s: u64) -> Option<String> {
 
 fn is_full_sha(s: &str) -> bool { s.len() == 40 && s.bytes().all(|b| b.is_ascii_hexdigit()) }
 
-/// Why the follower's answer (`input.facts`) is older than the keeper's evidence, or None (gen3 releaselag `stale_cause`,
-/// 353545f8ee): the keeper published a verdict on a main state other than live after the run decided (`decided_at`, the
-/// run's own clock), so the run never weighed it and the next run decides from it. 12-05 3:26am PT (release-lag/54a0c7e6):
-/// the run begun at 11:06Z read no keeper verdict past live, spent 20 min on its own left read of aafc1b537526 and ended
-/// "not eligible" at 11:26Z; the keeper had published aafc1b537526 GREEN at 11:16Z, and the next run chose it 14 s later.
-/// The page is the next run's to send, from what it reads; an unread record or no decision clock leaves the cause.
 pub fn stale_cause(input: &LagInput) -> Option<String> {
     let decided = input.decided_at?;
     let judged = input.keeper_record.as_ref()?.judged.as_ref()?;
@@ -221,8 +210,6 @@ pub fn evaluate_lag_after_allowance(input: &LagInput, settings: &LagSettings, fo
         (None, Some(_)) => age,
     };
     let mut out = LagRecord { state: LagState::Ok, release: input.live.clone(), arrival_at: input.arrival_at, age_s: age, newest_age_s: newest_age, stuck_after_s: stuck_after, page_after_s: page_after, reason: None, held_line: None, keeper_pass_s: None, keeper_pass_bound_s: None, keeper_due_s: None, stale_cause: None, behind: input.behind, page_after_commits: settings.lag_page_after_commits };
-    // The count backstop: a pile of unreleased commits is a stall whatever the oldest one's age (12-11/12 night: gen5 live sat
-    // 88-98 commits behind main for hours while its builds waited on full nodes, and nothing paged).
     let over_count = settings.lag_page_after_commits > 0 && input.behind.is_some_and(|b| b > settings.lag_page_after_commits);
     let backstop = backstop_age > page_i || over_count;
     if !follow_enabled {
@@ -254,16 +241,13 @@ pub fn evaluate_lag_after_allowance(input: &LagInput, settings: &LagSettings, fo
     out
 }
 
-/// The release-lag pager's memory of its last page, beside the follower's state (gen3 releasefollow `LAG_PAGE_NAME`).
 pub const LAG_PAGE_NAME: &str = "release-lag-page.json";
 
-/// The pager's last page (gen3 releaselag `_remembered`): {state, reason, release, at, key, delivered, episode, escalated},
-/// and the text of a page not known delivered, so its retry replays it whole under the same key.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PageMemory {
     pub state: LagState, pub reason: String, pub release: String, pub at: i64, pub key: String,
     #[serde(default, skip_serializing_if = "Option::is_none")] pub text: Option<String>,
-    /// A record without it was a delivered one (gen3, before 12-01).
+    /// A record without it was a delivered one.
     #[serde(default = "delivered_default")] pub delivered: bool,
     #[serde(default)] pub episode: Option<String>,
     #[serde(default)] pub escalated: bool,
@@ -276,7 +260,6 @@ pub fn read_page_memory(path: &Path) -> Option<PageMemory> {
     serde_json::from_slice(&read_regular(path).ok()?).ok()
 }
 
-/// What the pager does with one lag reading (gen3 releaselag `check`, its delivery half).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PageStep {
     /// The lag is OK or HELD: nothing to page.
@@ -290,18 +273,12 @@ pub enum PageStep {
     Send { key: String, episode: String, escalated: bool, first_at: i64, retry_text: Option<String> },
 }
 
-/// The oldest arrival's age at which one episode is paged a second and last time: release.lag_escalate_x times the
-/// backstop release.lag_page_after_s (gen3 `escalate_after`).
 pub fn escalate_after(page_after_s: u64, escalate_x: f64) -> i64 {
     let x = if escalate_x.is_finite() { escalate_x.max(1.0) } else { 1.0 };
     let v = x * page_after_s as f64;
     if v >= i64::MAX as f64 { i64::MAX } else { v as i64 }
 }
 
-/// ONE PAGE AN EPISODE (gen3 releaselag `check`): an episode is one live release and the first unreleased main arrival past
-/// it. It is paged once, whatever its state, cause or ages do, and once more when the oldest arrival passes
-/// `escalate_after_s`; a new release or a new first arrival is a new episode. A page not known delivered is retried under
-/// its own key with its first text (the chat post is idempotent on the key, so a delivered page is never delivered twice).
 pub fn plan_page(lag: &LagRecord, last: Option<&PageMemory>, now: i64, recipient: &str, escalate_after_s: i64) -> PageStep {
     if !lag.should_page() { return PageStep::Quiet; }
     if recipient.trim().is_empty() { return PageStep::NoRecipient; }
@@ -333,8 +310,6 @@ fn attr_escape(s: &str) -> String {
     s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;").replace('\'', "&#x27;")
 }
 
-/// The page as an obligation's sealed ask of `recipient` (gen3 `tags.ask(recipient, tags.PAGE_WANTS % key, body, id=key)`;
-/// fleetd-chat tags.rs `render` and `PAGE_WANTS`): the seat's inbox holds it until that seat acks it.
 pub fn render_page(key: &str, recipient: &str, body: &str) -> String {
     let (k, r) = (attr_escape(key), attr_escape(recipient.trim()));
     format!("<ask id=\"{k}\" of=\"{r}\" wants=\"discharged:obligation:{k}\">{}</ask>", body.replace("</ask>", "&lt;/ask>"))

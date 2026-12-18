@@ -27,9 +27,6 @@ fn av<'a>(v: &'a Value, k: &str) -> &'a [Value] { v.get(k).and_then(Value::as_ar
 fn av_any<'a>(v: &'a Value, ks: &[&str]) -> &'a [Value] { ks.iter().find_map(|k| { let a = av(v, k); (!a.is_empty()).then_some(a) }).unwrap_or(&[]) }
 fn fa<'a>(d: &'a PageData, k: &str) -> &'a [Value] { d.facts.get(k).and_then(Value::as_array).map_or(&[], Vec::as_slice) }
 fn code(s: &str) -> String { format!("<code>{}</code>", esc(s)) }
-// A mount path may break after its slashes only (meta 300d1bca: "/hom e/pu g/Go" is the old fault). The <wbr>
-// gives the break points; the CSS lets code inside a scroll box break its words. esc never emits a literal "/",
-// so splitting the escaped string on "/" is safe.
 pub(crate) fn code_path(s: &str) -> String {
     let e = esc(s);
     let mut out = String::with_capacity(e.len() + 8);
@@ -92,17 +89,16 @@ pub(crate) fn draw(page: &Page, data: &PageData, query: &Map<String, Value>, wri
             for (p, seats) in &groups {
                 chips.push_str(&chip(sel == *p, &format!("?project={}", qenc(p)), &format!("{p} {}", seats.len())));
                 if !sel.is_empty() && sel != *p { continue; }
-                // gen3 console_capacity.py:313-317: the MEASURED sum, never an unread count drawn as 0.
                 let cnt: Vec<u64> = seats.iter().filter_map(|r| r.get("running").and_then(Value::as_u64)).collect();
                 let said = if cnt.is_empty() { "subagents running unread".into() } else if cnt.len() == seats.len() { format!("{} subagents running", cnt.iter().sum::<u64>()) } else { format!("{} subagents running measured", cnt.iter().sum::<u64>()) };
-                // A column that did not read says the board's reason for that seat (gen3 drew "?").
                 let unread = |r: &Value, why: &str| format!(r#"UNKNOWN<p class="sub">{}</p>"#, esc(if sv(r, why).is_empty() { "not read" } else { sv(r, why) }));
                 let num = |r: &Value, k: &str, why: &str| r.get(k).and_then(Value::as_u64).map_or_else(|| unread(r, why), |n| n.to_string());
-                body.push_str(&format!("<h2>{} <small>{} seats, {}</small></h2>{}", esc(p), seats.len(), esc(&said), mktr("", &["Seat", "State", "Running", "Cap", "Room", ""], seats.iter(), |r| {
+                body.push_str(&format!("<h2>{} <small>{} seats, {}</small></h2>{}", esc(p), seats.len(), esc(&said), mktr("", &["Seat", "State", "Running", "Cap", "Room", "Family", ""], seats.iter(), |r| {
                     let st = sv(r, "seat");
                     let state = if sv(r, "state").is_empty() { unread(r, "state_why") } else { esc(sv(r, "state")) };
                     let cap = match r.get("cap").and_then(Value::as_u64) { Some(n) => n.to_string(), None if !sv(r, "cap_why").is_empty() => unread(r, "cap_why"), None => "uncapped".into() };
-                    vec![esc(st), state, num(r, "running", "running_why"), format!("{cap}<p class=\"sub\">{}</p>", esc(sv(r, "cap_source"))), num(r, "room", "room_why"), door_link(door.filter(|_| !st.is_empty()), &format!("?cap={}", qenc(st)), "Change")]
+                    vec![esc(st), state, num(r, "running", "running_why"), format!("{cap}<p class=\"sub\">{}</p>", esc(sv(r, "cap_source"))), num(r, "room", "room_why"),
+                        esc(r["family"].as_str().unwrap_or(fleetd_seats::seatwords::UNKNOWN_WORD)), door_link(door.filter(|_| !st.is_empty()), &format!("?cap={}", qenc(st)), "Change")]
                 })));
             }
             format!(r#"<h1>Capacity <small>each project's seats</small></h1><div class="chips">{chips}</div>{body}<p class="sub">Each row is duty 10's <code>fleet capacity board --json --all</code>: state is the seat's verdict, running its free-slots memo, cap what the spawn door applies and the layer that set it, room the measured ceiling less what runs (AVAILABLE).</p>"#)
@@ -230,7 +226,6 @@ pub(crate) fn draw(page: &Page, data: &PageData, query: &Map<String, Value>, wri
             format!(r#"<h1>Features <small>{total} rows of FEATURES.md</small></h1><div class="tiles">{tiles}</div>{secs}"#)
         }
         "fire" => {
-            // gen3 console_fire.py:19,109-125: unfinished trajectories first, then newest finished, bounded per HTML page.
             let rows = av_any(d, &["rows", "trajectories"]);
             let is_live = |r: &&Value| !matches!(sv(r, "state"), "done" | "failed" | "declined");
             let mut ordered: Vec<&Value> = rows.iter().rev().filter(is_live).collect();
@@ -268,8 +263,6 @@ pub(crate) fn draw(page: &Page, data: &PageData, query: &Map<String, Value>, wri
                 }))
             } else {
                 let rows_for = projs.iter().find(|p| sv(p, "project") == sel);
-                // A project whose lanes were never read gets gen3's words ("open it to read",
-                // `fleet-gen3-archive/fleetd/console_fabric.py:955-970`), not an empty table that reads as "no lanes".
                 let read = rows_for.and_then(|p| p.get("lanes")).and_then(Value::as_array);
                 let why = rows_for.and_then(|p| p.get("lanes_why")).and_then(Value::as_str);
                 let owned: Vec<Value> = read.cloned().unwrap_or_default();
@@ -332,8 +325,6 @@ pub(crate) fn draw(page: &Page, data: &PageData, query: &Map<String, Value>, wri
             }
             let bars: String = wks.values().enumerate().map(|(i, (s, m, f))| { let (x, t) = (10 + i * 28, (*s + *m + *f).max(1) as f64); let (sh, mh, fh) = ((*s as f64 / t * 60.0) as usize, (*m as f64 / t * 60.0) as usize, (*f as f64 / t * 60.0) as usize); format!(r##"<rect x="{x}" y="{}" width="20" height="{sh}" fill="#146654"/><rect x="{x}" y="{}" width="20" height="{mh}" fill="#d99a26"/><rect x="{x}" y="{}" width="20" height="{fh}" fill="#c0392b"/>"##, 70usize.saturating_sub(sh), 70usize.saturating_sub(sh + mh), 70usize.saturating_sub(sh + mh + fh)) }).collect();
             let chtml = if causes.is_empty() { String::new() } else { format!(r#"<h2>Top frustration causes</h2><div class="chips">{}</div>"#, causes.iter().map(|(c, n)| format!(r#"<span class="pill">{} <b>{n}</b></span>"#, esc(c))).collect::<String>()) };
-            // Rows without a date field render an explicit "--" (the gen3 writer console_morning_trend.py:328 did the
-            // same); an empty cell read as a broken page, and 92 of 98 live rows carry no date.
             format!(r#"<h1>Morning trend <small>{} mornings across {} weeks</small></h1><div class="tiles">{}{}{}{}</div><h2>Weekly satisfaction</h2><svg viewBox="0 0 320 80" width="320" height="80">{bars}</svg>{chtml}<h2>Recent mornings</h2>{}"#, rows.len(), wks.len(), tile("#", "Mornings", &rows.len().to_string(), "logged", false), tile("#", "Satisfied", &sat.to_string(), "mornings", false), tile("#", "Mixed", &mix.to_string(), "mornings", false), tile("#", "Frustrated", &fru.to_string(), "mornings", fru > 0), mktr("", &["Date", "Week", "Class", "Cause", "Note"], rows.iter().rev(), |r| vec![esc(dash(sv(r, "date"))), esc(sv2(r, "week", "label")), pill(if sv(r, "class") == "satisfied" { "ok" } else { "warn" }, sv(r, "class")), esc(dash(sv(r, "cause"))), esc(dash(sv(r, "note")))]))
         }
         "nodes" => {
@@ -347,7 +338,7 @@ pub(crate) fn draw(page: &Page, data: &PageData, query: &Map<String, Value>, wri
                 format!(r#"<div class="node"><h3>{} {}</h3>{cores}<dl><dt>Jobs</dt><dd>{}</dd><dt>Load</dt><dd>{}</dd></dl><p class="sub">{}</p></div>"#, esc(sv(n, "host")), pill(if st == "UP" { "ok" } else { "bad" }, st), n.get("running").map_or(0, |x| uv(x, "jobs")), esc(sv(n.get("probe").unwrap_or(&Value::Null), "load")), esc(&note))
             }).collect();
             let qh = if queued.is_empty() { String::new() } else { format!("<h2>Queued</h2>{}", mktr("", &["Job", "Cores", "Waited", "Why"], queued.iter(), |r| vec![code(sv(r, "job_id")), fv(r, "cores").to_string(), format!("{}s", uv(r, "waited_s")), esc(sv(r, "reason"))])) };
-            format!(r#"<h1>Nodes <small>{} nodes, {} queued · <a href="{}">history</a></small></h1><div class="nodes">{cards}</div>{qh}"#, nodes.len(), queued.len(), crate::node_history::PATH)
+            format!(r#"<h1>Nodes <small>{} nodes, {} queued · <a href="{}">history</a> · <a href="{}">activity</a></small></h1><div class="nodes">{cards}</div>{qh}"#, nodes.len(), queued.len(), crate::node_history::PATH, crate::activity_page::PATH)
         }
         _ => unreachable!(),
     })

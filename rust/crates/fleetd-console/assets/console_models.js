@@ -1,8 +1,3 @@
-// Models' own script: a model's role, its disqualification and undo, and the ranked reviewer fallback, in place (docs/console-parity.md
-// item 15, the old console's views/models.mjs:366-376,278-347,391). Sent only with a page the loopback listener drew with its token
-// (console.py `_shell`), so the phone's page carries none of it. Each press posts to this console's own listener, which runs the
-// door's handler for the route (console.py `_write`): fleetd/ownerweb.py `models_route` -> fleetd/models.py, the one settings
-// writer, so every land is one logged settings-changes.jsonl row named to him and the page reads the change back after it.
 (() => {
 const $ = s => document.querySelector(s), key = document.body.dataset.key;
 if (!key) return;

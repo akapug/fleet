@@ -1,7 +1,3 @@
-//! `directives.bind(seat, session)` (`fleetd/hooks/directives.py:bind`, Gen3 `settle_batch2_wired.rs:directives_bind`):
-//! append one `{"act": "bind", "at": "<UTC>", "seat": "<seat>", "session": "<session>"}` row to
-//! `<quote_check.record_file stem>.directives.jsonl` (default `<global>/.state/owner-words.directives.jsonl`)
-//! whenever `session` is not already bound to `seat`, using `open_no_follow(O_APPEND)` under an exclusive flock.
 
 use std::collections::{BTreeMap, HashMap};
 use std::ffi::OsString;
@@ -20,7 +16,6 @@ use serde_json::Value;
 
 const K_ENABLED: &str = "owner_directives.enabled";
 
-/// gen3 `directives.acts_path(ownerwords.record_path())`, through the one resolver its readers and `fleet chat ack` share.
 pub fn acts_path(
     global_dir: &Path,
     settings: &BTreeMap<String, Value>,
@@ -365,8 +360,6 @@ pub fn bind(
     Ok(true)
 }
 
-/// Settle a non-blocked `UserPromptSubmit`'s session binding (`directives.settle_prompt` / Gen3
-/// `settle.rs:prompt_effects` `directives_bind`). Fail-open: a write error costs only itself.
 pub(crate) fn bind_prompt(env: &super::record::Env<'_>, s: &super::Settlement) {
     let enabled = env
         .settings

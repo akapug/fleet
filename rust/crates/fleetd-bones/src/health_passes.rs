@@ -1,6 +1,3 @@
-//! Duty 5 Slice C4: health passes ported from Gen3 `fleetd/bones/`:
-//! `andon.py`, `fireinbox.py`, `firered.py`, `flips.py`, `heal.py`,
-//! `hookpath.py`, `lag.py`, `mood.py`, `proxyfork.py` (`pressure.py` and `afterloss.py` are pressure.rs and afterloss.rs, mounted).
 
 #![forbid(unsafe_code)]
 
@@ -58,9 +55,6 @@ fn append_jsonl_row<T: Serialize>(path: &Path, val: &T) -> Result<(), String> {
     file.write_all(line.as_bytes()).map_err(|e| e.to_string())
 }
 
-// ============================================================================
-// 1. ANDON (`fleetd/bones/andon.py`)
-// ============================================================================
 
 pub mod andon {
     use super::*;
@@ -317,9 +311,6 @@ pub mod andon {
     }
 }
 
-// ============================================================================
-// 3. FIRE INBOX & FIRE RED (`fleetd/bones/fireinbox.py`, `firered.py`)
-// ============================================================================
 
 pub mod fire {
     use super::*;
@@ -420,9 +411,6 @@ pub mod fire {
     }
 }
 
-// ============================================================================
-// 4. FLIPS (`fleetd/bones/flips.py`)
-// ============================================================================
 
 pub mod flips {
     use super::*;
@@ -450,9 +438,6 @@ pub mod flips {
     }
 }
 
-// ============================================================================
-// 6. LAG (`fleetd/bones/lag.py`)
-// ============================================================================
 
 pub mod lag {
     use super::*;
@@ -532,9 +517,6 @@ pub mod lag {
     }
 }
 
-// ============================================================================
-// 7. MOOD (`fleetd/bones/mood.py`)
-// ============================================================================
 
 pub mod mood {
     use super::*;
@@ -578,9 +560,6 @@ pub mod mood {
     }
 }
 
-// ============================================================================
-// 9. PROXYFORK (`fleetd/bones/proxyfork.py`)
-// ============================================================================
 
 pub mod proxyfork {
     use super::*;
@@ -703,9 +682,6 @@ pub mod proxyfork {
     }
 }
 
-// ============================================================================
-// 10. HEAL (`fleetd/bones/heal.py`)
-// ============================================================================
 
 pub mod heal {
     use super::*;
@@ -840,9 +816,6 @@ pub mod heal {
     }
 }
 
-// ============================================================================
-// 11. HOOKPATH (`fleetd/bones/hookpath.py`)
-// ============================================================================
 
 pub mod hookpath {
     use super::*;
@@ -900,7 +873,7 @@ mod security_tests {
 
     #[test]
     fn andon_io_refuses_symlinks() {
-        let dir = std::env::temp_dir().join(format!("gen5-health-passes-sym-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("current-health-passes-sym-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let victim = dir.join("victim.txt");
@@ -925,7 +898,7 @@ mod security_tests {
     fn andon_open_records_a_present_but_broken_stop_record_and_health_shows_it() {
         use super::andon::{Andon, AndonConfig, STATE_FILE};
 
-        let dir = std::env::temp_dir().join(format!("gen5-andon-broken-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("current-andon-broken-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let state = dir.join(STATE_FILE);

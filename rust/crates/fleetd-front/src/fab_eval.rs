@@ -1,7 +1,3 @@
-//! Pure standalone JSON-on-stdin reader door (`fleetd fab-eval stack|reading|overflow`):
-//! exposes `fleetd_bones::stack_pass::{summarize_fab, fab_items}` and
-//! `fleetd_front::utilization::{reading, overflow, PRIMARY_ROLE}` with no daemon, socket,
-//! key file, or state mutation so external monitors can drop gen3 Python imports.
 
 use crate::utilization;
 use fleetd_bones::stack_pass::{fab_items, summarize_fab, FabSettings};

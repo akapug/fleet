@@ -1,23 +1,19 @@
-//! What a seat's row on the seat-record pages carries beyond its state (owner 12-01 21:58Z and 22:00Z, and 11-25; duty 12
-//! seats-page lane, ACT d573f9f5 / 68d01820, merged forward from lane/gen5-duty2-seat-facts 0e3ef3ec1):
-//!
-//! - nine green/yellow/red trait badges per seat (hooks, rules, skills, MCPs, carry, project, face, name, cred home), each
-//!   read from the seat's own files, opened without following a symlink and bounded; the waiter badge; and the harness
-//!   badge (12-14), the seat-harness pass's last reading against the board's lag bound ([`eval_harness`]);
-//! - a TEST seat's end date: a stopped test seat past it is archived into the archive book
-//!   ([fleetd_seats::record::archive_mark]), where the gatherer reads Archived, never a field on the seat record.
-//!
-//! gen3 has neither (divergence console-seat-traits-and-test-seat-end-date). A credential file is only stat'd, never
-//! opened.
+//! - nine green/yellow/red trait badges per seat (hooks, rules, skills, MCPs, carry, project, face, name, cred
+//! home), each read from the seat's own files, opened without following a symlink and bounded; the waiter badge;
+//! and the harness badge, the seat-harness pass's last reading against the board's lag bound ([`eval_harness`]); -
+//! a TEST seat's end date: a stopped test seat past it is archived into the archive book
+//! ([fleetd_seats::record::archive_mark]), where the gatherer reads Archived, never a field on the seat record.
 
 pub use crate::backing::{read_face_book as faces, Faces};
 use crate::backing::{read_cached_bounded_bytes, ReadError};
+pub(crate) use crate::seat_carry::{eval_carry, CarrySnapshot};
 use fleetd_seats::lifecycle::parse_ts_epoch;
 use fleetd_seats::record::{archive_mark, archive_read, valid_name};
 use serde_json::{json, Map, Value};
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 /// The nine traits, in the order a row draws them.
 pub const TRAITS: [&str; 11] = ["hooks", "rules", "skills", "mcps", "carry", "project", "face", "name", "cred_home", "waiter", "harness"];
@@ -59,7 +55,7 @@ pub(crate) fn read_json_doc(path: &Path, max_bytes: usize) -> Result<Option<Map<
 }
 
 /// A file that is present as a regular file (not a symlink), by its metadata alone: Ok(false) when absent.
-fn regular_file_present(path: &Path) -> Result<bool, String> {
+pub(crate) fn regular_file_present(path: &Path) -> Result<bool, String> {
     match fs::symlink_metadata(path) {
         Ok(m) if m.file_type().is_symlink() => Err(format!("{} is a symlink", path.display())),
         Ok(m) => Ok(m.is_file()),
@@ -97,7 +93,7 @@ fn eval_settings(config_home: Option<&str>, max_bytes: usize) -> SettingsRead {
 /// The ten badges for one seat (`{"hooks": {"color", "detail"}, ...}`). `stem` is the record's file stem, the carry key
 /// when the seat name is not a safe file name.
 pub fn traits(seat: &str, stem: &str, rec: &Map<String, Value>, state_root: &Path, global_dir: &Path, faces: &Faces, live: &crate::seat_culture::Live) -> Value {
-    traits_cached((seat, stem, rec), (state_root, global_dir), faces, live, None)
+    traits_cached((seat, stem, rec), (state_root, global_dir), faces, live, None, None, None)
 }
 
 pub(crate) fn traits_cached(
@@ -106,8 +102,10 @@ pub(crate) fn traits_cached(
     faces: &Faces,
     live: &crate::seat_culture::Live,
     hub_snap: Option<&crate::seat_culture::HubSnapshot>,
+    carry_snap: Option<&CarrySnapshot>,
+    state: Option<&str>,
 ) -> Value {
-    let ((seat, stem, rec), (state_root, global_dir)) = (who, roots);
+    let ((seat, _stem, rec), (state_root, global_dir)) = (who, roots);
     let (waiter, culture, max_bytes) = (&live.waiter, &live.culture, live.max_bytes);
     let pi_cfg = if str_opt(rec, "config_home").is_none() { fleetd_seats::recipe::pi_config_dir(rec) } else { None };
     let config_home = str_opt(rec, "config_home").or(pi_cfg.as_deref());
@@ -124,12 +122,20 @@ pub(crate) fn traits_cached(
         Some(home) => eval_settings(Some(&home.to_string_lossy()), max_bytes),
         None => eval_settings(None, max_bytes),
     };
+    let local_carry = if carry_snap.is_none() {
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0.0, |d| d.as_secs_f64());
+        Some(CarrySnapshot::load(state_root, global_dir, max_bytes, now))
+    } else {
+        None
+    };
+    let carry_ref = carry_snap.or(local_carry.as_ref()).expect("carry snapshot");
+    let effective_state = state.or_else(|| str_opt(rec, "state")).or_else(|| str_opt(rec, "status")).unwrap_or("");
     json!({
         "hooks": crate::seat_culture::eval_hooks(rec, config_home, &settings, max_bytes, culture, opencode.as_ref()),
         "rules": eval_rules((seat, rec), config_home, worktree, max_bytes, culture, opencode.as_ref()),
         "skills": crate::seat_culture::eval_skills(rec, config_home, culture, hub_snap),
         "mcps": crate::seat_culture::eval_mcps(rec, config_home, worktree, &settings, max_bytes, culture, opencode.as_ref()),
-        "carry": eval_carry(seat, stem, rec, state_root, global_dir, max_bytes),
+        "carry": eval_carry(seat, rec, effective_state, carry_ref, max_bytes),
         "project": eval_project(project, worktree),
         "face": eval_face(seat, rec, faces),
         "name": eval_name(seat, project),
@@ -138,9 +144,9 @@ pub(crate) fn traits_cached(
     })
 }
 
-/// The harness badge (12-14, brief harness-version-lag-1214): the seat's last reading by the seat-harness pass, judged
-/// against the board's lag bound (fleetd_seats::versionlag::harness_badge), from the walk's `versions` reading
-/// (crate::seat_walk::versions). A bound that did not resolve reads yellow with its reason.
+/// The harness badge: the seat's last reading by the seat-harness pass, judged against the board's lag bound
+/// (fleetd_seats::versionlag::harness_badge), from the walk's `versions` reading (crate::seat_walk::versions). A
+/// bound that did not resolve reads yellow with its reason.
 pub fn eval_harness(seat: &str, versions: &Value, now: f64) -> Value {
     let bound = versions.get("bound").and_then(|b| Some(fleetd_seats::versionlag::LagBound {
         releases: b.get("releases")?.as_u64()?,
@@ -212,36 +218,6 @@ fn eval_rules(
         (Some(why), _) => badge("red", format!("rules file unreadable: {why}")),
         (None, Some(guide)) => badge("green", guide),
         (None, None) => badge("red", "no rules file found in config_home/worktree"),
-    }
-}
-
-fn eval_carry(seat: &str, stem: &str, rec: &Map<String, Value>, state_root: &Path, global_dir: &Path, max_bytes: usize) -> Value {
-    let key = if safe_seat_name(seat) { seat } else { stem };
-    let mut paths = Vec::new();
-    if safe_seat_name(key) {
-        paths.extend([global_dir.join(".state/carry").join(format!("{key}.json")), global_dir.join("carry").join(format!("{key}.json")), state_root.join("carry").join(format!("{key}.json"))]);
-    }
-    if let Some(sid) = str_opt(rec, "session").filter(|s| safe_seat_name(s) && *s != key) { paths.push(global_dir.join("carry").join(format!("{sid}.json"))); }
-    for path in paths {
-        match read_json_object(&path, max_bytes) {
-            Ok(Some(_)) => return badge("green", "carry snapshot valid"),
-            Ok(None) => {}
-            Err(why) => return badge("red", format!("carry unreadable: {why}")),
-        }
-    }
-    match rec.get("carry") {
-        Some(Value::Bool(true)) => badge("green", "carry enabled"),
-        Some(Value::Bool(false)) => badge("red", "carry disabled"),
-        Some(Value::Object(m)) if !m.is_empty() => badge("green", "carry metadata present"),
-        Some(Value::String(s)) => {
-            let low = s.trim().to_ascii_lowercase();
-            if low.is_empty() || matches!(low.as_str(), "missing" | "broken" | "error") {
-                badge("red", format!("carry {low}"))
-            } else {
-                badge("green", s.trim())
-            }
-        }
-        _ => badge("yellow", "no carry snapshot yet"),
     }
 }
 
@@ -347,10 +323,7 @@ fn parse_end(val: &Value) -> Option<(f64, String)> {
     }
 }
 
-/// A TEST seat's end date (owner ask (d): "a test seat is created with an end date and archives itself"): `(field,
-/// epoch, as written)`. Only a record marked `test` (true, or an object holding the date) has one: a top-level `until`
-/// on any other record is a driven seat's coordinator stop (gen3 fleetd/seats/driver.py `past_until`), never an archive
-/// date, so `until` is read only inside the `test` object.
+/// A TEST seat's end date (owner ask (d): "a test seat is created with an end date and archives itself"): `(field, epoch, as written)`.
 pub fn test_end(rec: &Map<String, Value>) -> Option<(&'static str, f64, String)> {
     let test = rec.get("test");
     let scoped = test.and_then(Value::as_object).map(|m| (m, &["end_date", "until", "expires_at"][..]));
@@ -374,10 +347,22 @@ pub(crate) fn lock_archive(global_dir: &Path) -> Result<fleetd_infra::fs::LockGu
 /// archive record already in the book, standing or ended, is the owner's decision and stands: an unarchived seat is never
 /// re-archived by its old end date, and an unreadable book archives nothing.
 pub fn archive_if_ended(global_dir: &Path, seat: &str, rec: &Map<String, Value>, state: &str, now: f64) -> Option<String> {
+    archive_if_ended_with(global_dir, seat, rec, state, now, || {})
+}
+
+fn archive_if_ended_with(
+    global_dir: &Path,
+    seat: &str,
+    rec: &Map<String, Value>,
+    state: &str,
+    now: f64,
+    before_lock: impl FnOnce(),
+) -> Option<String> {
     let (field, end, raw) = test_end(rec)?;
     if end > now || !fleetd_seats::state::proven_stopped(state) || !safe_seat_name(seat) || !matches!(archive_read(global_dir, seat), Ok(None)) {
         return None;
     }
+    before_lock();
     let _guard = lock_archive(global_dir).ok()?;
     if !matches!(archive_read(global_dir, seat), Ok(None)) {
         return None;
@@ -427,5 +412,39 @@ mod tests {
         assert_eq!(claude["detail"], json!("CLAUDE.md present"), "other harnesses keep their order: {claude}");
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn archive_if_ended_waits_for_archive_lock_and_preserves_owner_record() {
+        const NOW: f64 = 1_780_000_000.0;
+        let root = tmp("archive-lock-race");
+        let lock_path = root.join(".state/seat-archive/.archive.lock");
+        fs::create_dir_all(lock_path.parent().expect("parent")).expect("mkdir");
+        let guard = fleetd_infra::fs::LockGuard::try_exclusive(&lock_path).expect("acquire archive lock");
+        let root_bg = root.clone();
+        let rec_bg: Map<String, Value> = serde_json::from_value(json!({
+            "seat": "t-raced",
+            "test": true,
+            "end_date": "2020-01-01T00:00:00Z"
+        }))
+        .expect("raced map");
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let handle = std::thread::spawn(move || {
+            archive_if_ended_with(&root_bg, "t-raced", &rec_bg, "Gone", NOW, || {
+                let _ = entered_tx.send(());
+            })
+        });
+        entered_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("auto-archive passed fast-path read and reached archive lock");
+        archive_mark(&root, "t-raced", "owner chose this reason", "owner", "owner", NOW - 10.0)
+            .expect("owner archive");
+        drop(guard);
+        let auto_res = handle.join().expect("thread join");
+        assert!(auto_res.is_none(), "auto-archive must observe owner record after lock release: {auto_res:?}");
+        let saved = archive_read(&root, "t-raced").expect("read").expect("present");
+        assert_eq!(saved["by"].as_str(), Some("owner"), "owner archive record must not be overwritten: {saved:?}");
+        assert_eq!(saved["because"].as_str(), Some("owner chose this reason"), "{saved:?}");
+        let _ = fs::remove_dir_all(&root);
     }
 }

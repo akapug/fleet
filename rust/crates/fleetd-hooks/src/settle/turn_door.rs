@@ -1,13 +1,6 @@
 //! `away._turn_door`: the post-allow settlement of a recorded owner slash command (`/away`,
 //! `/afk`, `/back`) at an allowed guarded `PreToolUse` or a final `Stop`.
 //!
-//! THE GEN3 PORT (cbdf06f02805's `settle_turn_door.rs`, itself the hooks-side home of the port).
-//! The turn door is the half of the settle that runs AFTER the guard allows: it reads the turn's
-//! own transcript record, proves the record is the owner's (or the owner's typed command), and —
-//! once, guarded by a per-(seat,session) latch cursor — publishes the away flag and/or the
-//! standing notice, then advances the latch's `door` cursor so a retry or a second guarded tool
-//! cannot replay it.
-//!
 //! WHY IT IS A DISTINCT ENUM AND NOT A BOOL. The Python `_turn_door` returns None on several paths
 //! that mean different things, and the latch's `door` cursor advances ONLY when the posture write
 //! actually succeeded. Collapsing them into None would let a TRANSIENT read (no seat yet, no
@@ -23,14 +16,6 @@
 //! identity. The pointer's record carries NO `hook_event_name` filter (the hook's own event is
 //! gated, the record is not); a candidate line that fails to parse aborts the whole read; a
 //! needle line whose `sessionId` disagrees is UNKNOWN.
-//!
-//! THE GEN3 `native_ok` GATE, IN GEN5 TERMS. Gen3 emitted nothing while a Python front settled
-//! the call (`python_settles`) or while the relay/pane-send ledgers its classifier did not read
-//! were non-empty. Gen5 is pure Rust — there is no Python front to double-write — and its
-//! `Ledgers` reads `relaytexts.json` and `panetyped.jsonl` itself
-//! (`owner_provenance.rs`), so `human_user_record`'s `_fleet_typed` verdict is exact where
-//! gen3's port needed the ledgers empty. Both preconditions hold unconditionally here: the only
-//! gate is the `judge.native_turn_door` setting (default on).
 
 use std::collections::{BTreeMap, HashMap};
 use std::fs::OpenOptions;
@@ -50,8 +35,6 @@ use crate::effects::ValidatedEffect;
 const K_TAIL_BYTES: &str = "punt.prompt_tail_bytes";
 const DEFAULT_TAIL_BYTES: u64 = 8 * 1024 * 1024;
 
-/// `punt.tail_hold_bytes` (gen3 `fleetd/hooks/turnresponse.py:22`): eviction-only LRU budget of
-/// transcript tail windows held across calls (`crate::transcript_tail`). 0 disables the hold cache.
 const K_TAIL_HOLD_BYTES: &str = crate::transcript_tail::K_TAIL_HOLD_BYTES;
 
 /// The settled op's name.
@@ -95,14 +78,7 @@ struct Prepared {
 type Settings = BTreeMap<String, Value>;
 type Object = Map<String, Value>;
 
-/// The effect to emit for an allowed guarded `PreToolUse` / final `Stop`, or None when the door has
-/// nothing to settle. Read-only: [`prepare`] decides (provenance, verb, seat, latch, cursor)
-/// without writing; the settlement's [`apply`] then commits (the flag/notice/latch). Called only
-/// when the `judge.native_turn_door` setting holds — gen5's `native_ok` is unconditional (the
-/// ledgers gen3's gate guarded are the ones `Ledgers` reads).
-///
-/// `chat_dir` is the call's resolved chat store (`crate::facts::call_chat_dir`, the same one the
-/// settlement's other records name); `global_dir` is the fleet global dir (gen3's `state_root`).
+/// The effect to emit for an allowed guarded `PreToolUse` / final `Stop`, or None when the door has nothing to settle.
 pub(crate) fn effect(
     global_dir: &Path,
     payload: &Object,
@@ -122,11 +98,7 @@ pub(crate) fn effect(
     Some(ValidatedEffect { op: OP.to_string(), args })
 }
 
-/// The effect's commit, run once the answer has left (crate::settle::after -> the sink's
-/// `settle`). Re-reads the latch under the session lock (as Python's `commit()` does), re-checks
-/// the cursor, writes the flag/notice, then advances `door`. Err only on a latch write failure —
-/// the one place a retry is the correct fallback; gen5 settles each call once, so the cursor
-/// simply does not advance and the next guarded tool settles it.
+/// The effect's commit, run once the answer has left (crate::settle::after -> the sink's `settle`).
 pub(crate) fn apply(global_dir: &Path, settings: &Settings, eff: &ValidatedEffect) -> Result<(), String> {
     let Some(p) = prepared_from_args(eff) else {
         return Err("settle.turn_door.args".to_string());
@@ -274,9 +246,6 @@ fn from_command(
     // `ownerposture.declare(door=door)`: the declarer is the owner by name, provenance `door.door`
     // (the full `owner-prompt:<seat>` string, NOT the `key` a bare `fleet away` seat writes).
     let declared = match posture::declare(chat_dir, &who, &door) {
-        // "already" (a flag stood) settles the command as gen3's `_turn_door` does: the standing declarer is no failure,
-        // so it is not carried as one, and the commit advances the cursor instead of leaving the record to replay at
-        // every guarded tool (neon 4df1d0e6 P1).
         Ok((word, _standing)) if word == "already" => (word, None),
         Ok(pair) => pair,
         Err(why) => return Some(("refused".to_string(), Some(why))),
@@ -722,11 +691,6 @@ fn tail_read(
         crate::transcript_tail::PromptLookup::Fallback => {}
     }
 
-    // Bounded eviction-only LRU incremental tail cache (`punt.tail_hold_bytes` +
-    // `punt.tail_hold_verify_bytes`, gen3 `turnresponse.py::_bounded_transcript_snapshot`):
-    // advances append-only transcripts by reading only verify_bytes + appended bytes, and
-    // never truncates the returned `limit` window when `punt.tail_hold_bytes` is smaller.
-    // fail-open-allow: a transcript that does not open settles no door, so the record waits for the next hook (gen3 _hook_transcript)
     let tail = crate::transcript_tail::read_tail(path, limit, settings).ok()?;
     let identity = (tail.dev, tail.ino);
     let start = tail.file_start;
@@ -743,8 +707,6 @@ fn tail_read(
         if (lo == 0 && truncated) || (hi == raw.len() && partial_tail) {
             continue; // a fragment at the window's own edge
         }
-        // `_transcript_record`: a duplicate field (or any bad JSON) refuses the whole read;
-        // `decode_strict` is gen3 `JsonValue::parse`'s twin (no duplicate member at any depth).
         let Some(line) = std::str::from_utf8(&raw[lo..hi]).ok() else {
             clean_scan = false;
             break;
@@ -826,9 +788,6 @@ fn tail_read(
     None
 }
 
-/// The first offset at or after `from` where `needle` starts in `hay`: `bytes.find`, as `punt._tail_read` reads its
-/// window (gen3 41f4d344ef98). Scans for the needle's first byte, then checks `starts_with` there instead of comparing
-/// the full needle at every offset across an 8 MiB tail window.
 fn find(hay: &[u8], needle: &[u8], from: usize) -> Option<usize> {
     let (&first, _) = needle.split_first()?;
     let last = hay.len().checked_sub(needle.len())?;
@@ -908,8 +867,6 @@ fn env_get<'a>(env: &'a BTreeMap<String, String>, name: &str) -> Option<&'a str>
 }
 
 /// `seatwho.posture_seat(session)` = `home.chat_name() or seat_for_session(session)`.
-/// `home.chat_name` is the RAW env name (FLEET_CHAT_NAME, else MELD_CHAT_NAME) — no seat-name
-/// validation, as gen3's `home.rs` reads it.
 fn posture_seat(chat_dir: &Path, env: &BTreeMap<String, String>, session: &str) -> Option<String> {
     if let Some(name) = env_get(env, "CHAT_NAME") {
         return Some(name.to_string());
@@ -917,10 +874,7 @@ fn posture_seat(chat_dir: &Path, env: &BTreeMap<String, String>, session: &str) 
     fleetd_chat::roster::seat_for_session(chat_dir, session)
 }
 
-/// `seatwho.resolve_homing(None, cwd)[0] or "main"`: the room is CHAT_ROOM, else the cwd's checkout
-/// room, else "main". Ported verbatim from gen3's `seatwho` walk (`git_root`, `_room_of_root`,
-/// `_main_checkout`, `_minted`, `_fingerprinted`) — NOT `readop::room_of`, whose fingerprint
-/// truncates the label where seatwho's does not, so the latch name would diverge.
+/// `seatwho.resolve_homing(None, cwd)[0] or "main"`: the room is CHAT_ROOM, else the cwd's checkout room, else "main".
 fn room_of_payload(global_dir: &Path, env: &BTreeMap<String, String>, cwd: Option<&str>) -> String {
     if let Some(room) = env_get(env, "CHAT_ROOM") {
         return room.to_string();
@@ -974,15 +928,10 @@ fn main_checkout(root: &Path) -> PathBuf {
     root.to_path_buf()
 }
 
-/// `seatwho._minted().get(real)`: the project name a checkout's real path carries, or None. A
-/// project whose label several real paths share is fingerprinted (as Python's `_minted` does), so
-/// two checkouts under one room label never collide. The registry is `<global_dir>/registry.json`
-/// (gen3 `home.registry_path(state_root)`).
+/// `seatwho._minted().get(real)`: the project name a checkout's real path carries, or None.
 fn minted_project(global_dir: &Path, real: &str) -> Option<String> {
     let bytes = fleetd_infra::fs::read_regular(&global_dir.join("registry.json")).ok()?;
     let doc: Value = fleetd_infra::json::decode(&bytes).ok()?;
-    // The registry's rows sit under `projects` (gen3 parts/home.py _minted, fleetd-chat readop minted_projects); its top
-    // keys are the document's own fields, never projects (neon 4df1d0e6 P1).
     let projects = doc.get("projects")?.as_object()?;
     let mut by_path: BTreeMap<String, String> = BTreeMap::new();
     let mut label_paths: BTreeMap<String, std::collections::BTreeSet<String>> = BTreeMap::new();
@@ -1087,12 +1036,8 @@ mod tests {
     use super::*;
     use serde_json::json;
 
-    /// Gen3 hotfix 41f4d344ef98:
-    /// (a) first-byte `find()` matches `.windows(needle.len()).position(...)` at every offset and needle;
-    /// (b) `PROMPT_MEMO` caches no-verb turns without re-reading the transcript tail and immediately
-    ///     re-evaluates/emits `turn_door` once the turn's verb is added to `away.prompt_verbs`.
     #[test]
-    fn gen3_41f4d344ef98_first_byte_find_and_prompt_memo_verb_reevaluation() {
+    fn prior_41f4d344ef98_first_byte_find_and_prompt_memo_verb_reevaluation() {
         // (a) Exact equivalence with .windows().position() across needles and offsets.
         let hay = b"aab-pid-1x\npid-1\n--pid-pid-1";
         let naive = |needle: &[u8], from: usize| {

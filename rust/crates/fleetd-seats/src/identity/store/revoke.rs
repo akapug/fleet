@@ -1,14 +1,3 @@
-//! `identity.revoke`: end a key, its session, its incarnation and its grants (`seatauth.py:903-939`).
-//!
-//! A revocation is one-way: a revoked key never comes back (`KEY_TAKEN`). Two answers gen3 pairs with the
-//! write, both kept here:
-//!
-//! * `dry_run` names the identity and key it WOULD end and writes nothing (`_preview_revoke`,
-//!   `seatauth.py:428-447`), under the same `identity.revoke` grant the real call needs, so a preview is
-//!   never a way to learn a key the caller could not revoke.
-//! * a real revoke of an already-revoked name is one `Unchanged` line: nothing is written (gen3 raises
-//!   `Unchanged` inside the mutation, which rolls the whole transaction back, operations row included).
-//!
 //! A key cannot revoke itself (`revoke_self`): another holder of `identity.revoke` does it.
 
 use serde_json::{Map, Value};
@@ -23,12 +12,9 @@ use super::open::Opened;
 use super::write::{self, Context, Receipt};
 use super::StoreError;
 
-/// The verb a revocation records (`seatauth.py:934`).
 pub const VERB: &str = "identity.revoke";
 
 /// The sentinel an already-revoked name aborts its mutation with; [`revoke`] turns it into `Unchanged`.
-/// It is a private code no other path produces, and the transaction rolls back before the caller sees it,
-/// so no operations row and no receipt survive (gen3's `Unchanged` raised inside `mutate`).
 const ALREADY_REVOKED: &str = "identity-revoke-unchanged";
 
 /// Returned by [`revoke_gated`] when the live key/principal changed or an active session was not gated;
@@ -67,8 +53,6 @@ pub struct RevokePreview {
     pub seat_id: Option<String>,
 }
 
-/// Validate the request shape (`seatauth.py:905-912`): a boolean `dry_run` and a label, not the caller's
-/// own name (`revoke_self`).
 fn check_request(request: &Map<String, Value>, caller: &Context) -> Result<(String, bool), StoreError> {
     let dry_run = match request.get("dry_run") {
         None => false,
@@ -88,9 +72,6 @@ fn check_request(request: &Map<String, Value>, caller: &Context) -> Result<(Stri
     Ok((name.to_owned(), dry_run))
 }
 
-/// Preview a revocation: name what it would end, write nothing (`_preview_revoke`, `seatauth.py:428-447`).
-///
-/// Runs in a read transaction under the `identity.revoke` grant the real call needs, exactly as gen3 does.
 pub fn preview<D: Driver>(
     store: &mut Opened<D>,
     caller: &Context,
@@ -183,7 +164,6 @@ fn refuse_dry_run(dry_run: bool) -> Result<(), StoreError> {
     Ok(())
 }
 
-/// Run `identity.revoke` at the store layer (`seatauth.py:913-939`). Dispatch uses [`revoke_gated`].
 pub fn revoke<D: Driver>(
     store: &mut Opened<D>,
     caller: &Context,
@@ -213,7 +193,6 @@ fn revoke_inner<D: Driver>(
     expected: Option<&RevokeTarget>,
 ) -> Result<Revoked, StoreError> {
     let (name, dry_run) = check_request(request, caller)?;
-    // gen3 routes a dry_run to `_preview_revoke`; a caller reaching the real write with it is a bug.
     refuse_dry_run(dry_run)?;
     let project = caller.project_id.clone();
     let repo = caller.repo_id.clone();
@@ -273,14 +252,7 @@ fn revoke_inner<D: Driver>(
     }
 }
 
-/// Revocation updates every ACTIVE session and incarnation and every live grant for the principal in
-/// the project (the UPDATEs carry the same filters). A session's scope is evidenced by its keys, and an
-/// incarnation's by its sessions' keys. Each row the revoke CHANGES needs a binding in exactly the
-/// caller's scope and none in another (a conflicting binding refuses, retired or not); live keys and
-/// grants outside the caller's exact scope refuse. A row already revoked is not touched, so it is not
-/// judged unless it binds a row that is: gen3's `session.open` leaves every relaunch's old session
-/// REVOKED with no key naming it (`seatauth.py` session_open), and judging those would refuse the
-/// revoke of any seat that ever relaunched. A missing repository is its own scope, not a wildcard.
+/// Revocation updates every ACTIVE session and incarnation and every live grant for the principal in the project (the UPDATEs carry the same filters).
 fn require_effect_scope(
     tx: &mut dyn Tx,
     project: &str,

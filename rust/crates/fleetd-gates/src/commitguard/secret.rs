@@ -1,10 +1,3 @@
-//! THE SECRET RUNG (gen3 land/pushhook/scanners/secret_guard.py, task/7105): a line this commit ADDS that carries a
-//! credential-shaped value refuses. The shapes are the `secret_guard.patterns` setting the installer baked into the hook
-//! (`--patterns`); a false positive is admitted by a reviewed `<12-hex line id> <reason>` line in the tracked admit file
-//! (`secret_guard.admit_file`, read from the INDEX). The value itself is never printed. Exit 0, 1 refused, 2 UNKNOWN.
-//!
-//! gen3 also wrote one friction row per refused line (`cli.py --record-hits`); gen5 has no per-hit recorder, so the hook's
-//! EXIT trap counts the refusal once, under rung `secret`, as it counts every other commit-door rung.
 
 use std::collections::BTreeMap;
 use std::io::Write;
@@ -18,13 +11,11 @@ const TAG: &str = "[fab secret]";
 const ADMIT_FILE: &str = ".fab/secret-admit";
 const ADMIT_ID_LEN: usize = 12;
 
-/// gen3 `line_id`: the first 12 hex digits of the sha256 of the line (its CR dropped), upper-cased.
 pub fn line_id(line: &[u8]) -> String {
     let line = line.strip_suffix(b"\r").unwrap_or(line);
     fleetd_infra::crypto::sha256_hex(line)[..ADMIT_ID_LEN].to_uppercase()
 }
 
-/// gen3 `staged_hits`: (path, line, label, line id) for each pattern-shaped line this commit adds.
 pub fn staged_hits(repo: &Repo, pats: &[(String, Regex)]) -> Result<Vec<(String, usize, String, String)>, String> {
     let blobs = git::index_blobs(repo)?;
     let entries = git::staged_entries(repo)?;
@@ -63,7 +54,6 @@ pub fn staged_hits(repo: &Repo, pats: &[(String, Regex)]) -> Result<Vec<(String,
     Ok(out)
 }
 
-/// gen3 `admission`: line id -> (admit file line, reason), read from the index; Err for a malformed line.
 pub fn admission(repo: &Repo, rel: &str) -> Result<BTreeMap<String, (usize, String)>, String> {
     let blobs = git::index_blobs(repo)?;
     let Some((_, oid)) = blobs.get(rel.as_bytes()) else { return Ok(BTreeMap::new()) };
@@ -86,7 +76,6 @@ pub fn admission(repo: &Repo, rel: &str) -> Result<BTreeMap<String, (usize, Stri
     Ok(out)
 }
 
-/// gen3 `refuse`.
 pub fn refuse(repo: &Repo, pats: &[(String, Regex)], admit_file: &str, err: &mut dyn Write) -> i32 {
     let judged = staged_hits(repo, pats).and_then(|hits| {
         let admitted = if hits.is_empty() { BTreeMap::new() } else { admission(repo, admit_file)? };
@@ -166,7 +155,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn line_id_is_gen3s() {
+    fn line_id_is_priors() {
         // sha256("x")[:12].upper(), with and without the CR.
         assert_eq!(line_id(b"x"), "2D711642B726");
         assert_eq!(line_id(b"x\r"), "2D711642B726");

@@ -1,21 +1,8 @@
-//! `identity.reconcile`: repair a declared-role seat's missing grants, never re-enroll a key and never
-//! revive an explicit revocation (`seatauth.py:834-901`).
-//!
 //! The act is deliberately narrow. It repairs only a *declared* role's omissions: it reads the seat's
 //! recorded enrollment role (`identity_roles`), refuses to select any other role, and adds exactly the
 //! role's capabilities the seat does not already hold. A grant that was explicitly revoked is never
 //! restored (`a declared role grant was explicitly revoked`), and an existing enrollment's `KEY_TAKEN`
 //! is left intact — this verb never enrols a key.
-//!
-//! One legacy path is kept because gen3 kept it: an *untyped* seat (one enrolled before roles were
-//! recorded) whose enrollment grants still carry all three [`LEGACY_INTEGRATOR_EVIDENCE`] capabilities,
-//! unrevoked, in this repository, may be stamped `integrator` by a *different* integrator. The stamp
-//! commits once with the repair and is immutable after (`identity_roles` triggers). This is eligibility
-//! for an explicit stamp, not recovered intent; the doc on [`legacy_integrator`] carries gen3's caveat.
-//!
-//! The authority check is gen3's `store.require(conn, context, capability)` (`storage.py:907`): inside
-//! the validate callback, before receipt replay, the caller must hold the role's every capability *for
-//! this project/repository*, from the same transaction. [`super::write::authorize`] is that check.
 
 use serde_json::{Map, Value};
 
@@ -28,9 +15,7 @@ use super::open::Opened;
 use super::write::{self, Context, Receipt};
 use super::StoreError;
 
-/// gen3's ctx namespace for a role reconciliation (`seatauth.py:893`, `fleetd.identity.role/1`).
 pub const NAMESPACE: &str = "fleetd.identity.role/1";
-/// The verb a reconciliation records: it is an `identity.add` act (`seatauth.py:897`).
 pub const VERB: &str = "identity.add";
 
 /// The answer of an `identity.reconcile`: a committed receipt, or the no-op `Unchanged` line.
@@ -42,7 +27,6 @@ pub enum Reconciled {
     Unchanged(String),
 }
 
-/// A validated `identity.reconcile` request (`seatauth.py:841-849`).
 struct ReconcileRequest {
     name: String,
     public_key: String,
@@ -50,14 +34,12 @@ struct ReconcileRequest {
     key: String,
 }
 
-/// Validate the request shape and that `role` names a catalog role (`seatauth.py:841-849`).
 fn validate_request(request: &Map<String, Value>) -> Result<ReconcileRequest, StoreError> {
     let (name, public_key) = super::grant::named_key(request)?;
     let role = request.get("role").and_then(Value::as_str).unwrap_or("");
     if role_capabilities(role).is_err() {
         return Err(StoreError::new(code::INVALID_ROLE, "role must name a declared seat role"));
     }
-    // gen3 refuses a reconciliation with no key of its own (`seatauth.py:847-848`): a retry must be the same one.
     let key = match request.get("key") {
         Some(Value::String(named)) if !named.is_empty() => named.clone(),
         _ => return Err(StoreError::new(code::INVALID_KEY, "key names this reconciliation, including retries")),
@@ -70,7 +52,6 @@ fn validate_request(request: &Map<String, Value>) -> Result<ReconcileRequest, St
     })
 }
 
-/// Run `identity.reconcile` (`seatauth.py:834-901`): validate, then one transaction.
 pub fn reconcile<D: Driver>(
     store: &mut Opened<D>,
     caller: &Context,
@@ -91,9 +72,6 @@ pub fn reconcile<D: Driver>(
         Value::Array(required.iter().map(|c| Value::String((*c).to_owned())).collect()),
     );
 
-    // State computed in `validate` and consumed by `mutate`, exactly as gen3 closes over `target`,
-    // `missing` and `stamp` (`seatauth.py:850-891`). The two callbacks are taken by `apply_operation`
-    // at once, so the shared state rides a `RefCell` rather than a captured `mut`.
     let plan = std::cell::RefCell::new(Plan { principal: String::new(), missing: Vec::new(), stamp: false });
 
     let mut validate = |tx: &mut dyn Tx| -> Result<(), StoreError> {
@@ -147,11 +125,6 @@ struct Plan {
     stamp: bool,
 }
 
-/// The preconditions gen3's `validate` checks (`seatauth.py:850-880`): the target is a live seat key
-/// in the caller's project/repository, its session/incarnation is active, its recorded role matches
-/// the asked role (or the legacy stamp applies), the caller holds the role's every capability, no
-/// declared-role grant of the target was explicitly revoked, and exactly which capabilities are
-/// missing.
 fn check_target(
     tx: &mut dyn Tx,
     caller: &Context,
@@ -250,8 +223,6 @@ fn check_target(
     Ok(Plan { principal, missing, stamp })
 }
 
-/// The eligibility for stamping an untyped seat `integrator` (`seatauth.py:488-515`).
-///
 /// The policy requires all three historical integrator-default capabilities in this repository and no
 /// revoked grant. The caller must be a different principal (an untyped seat's role is stamped by
 /// another integrator, never by itself). A deliberately custom enrollment carrying all three remains
@@ -309,8 +280,5 @@ fn legacy_integrator(
     Ok("integrator".to_owned())
 }
 
-/// The sentinel an already-reconciled seat aborts its mutation with; [`reconcile`] turns it into
-/// `Unchanged`. Like [`super::revoke`]'s, it is a private code no other path produces, and the
-/// transaction rolls back before the caller sees it, so no operations row survives (gen3's `Unchanged`
-/// raised inside `mutate`, `seatauth.py:884-885`).
+/// The sentinel an already-reconciled seat aborts its mutation with; [`reconcile`] turns it into `Unchanged`.
 const ALREADY_RECONCILED: &str = "identity-reconcile-unchanged";

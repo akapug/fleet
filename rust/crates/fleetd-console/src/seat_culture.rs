@@ -1,7 +1,3 @@
-//! What a seat's culture badges read beyond the seat's own files: the vendor CLI homes the catalog names
-//! (`seats.vendor_cli_skills_home`, gen3 `vendor_cli_word`), the shared skills hub, the user home their `~` expands
-//! from, whether the configured assistant tool is on PATH, and family-aware hook/MCP evaluation. Kept out of `seat_card` so that file stays
-//! within its reviewed size.
 
 use crate::seat_card::{badge, non_empty_len, read_file_bounded, read_json_doc, str_opt, SettingsRead};
 use fleetd_seats::seathooks::{HookRows, OPENCODE_PLUGIN};
@@ -72,7 +68,7 @@ pub struct Live {
 /// else `family`.
 pub(crate) fn vendor_cli_word(rec: &Map<String, Value>) -> Option<&str> {
     str_opt(rec, "cli")
-        .or_else(|| fleetd_seats::recipe::family_of(rec).and_then(|f| f.cli))
+        .or_else(|| fleetd_seats::recipe::program_row(rec).and_then(|f| f.cli))
         .or_else(|| str_opt(rec, "family"))
 }
 
@@ -181,15 +177,13 @@ impl Culture {
         guides.fault(&rec).map_or_else(|| Ok(guides.held(&rec)), Err)
     }
 
-    /// The skills home a vendor CLI seat reads: its cli's own catalog word (gen3 `vendor_cli_word`), else its family's.
     pub(crate) fn skills_home(&self, rec: &Map<String, Value>) -> Option<PathBuf> {
         let home = self.user_home.as_deref()?;
         let cli = vendor_cli_word(rec)?;
         vendor_skills_home(&self.vendor_words, cli, home)
     }
 
-    /// Where a seat's `settings.json` reads: a vendor CLI seat's own CLI home (measured 12-13: grok reads its hooks
-    /// from `$HOME/.claude/settings.json` and ignores CLAUDE_CONFIG_DIR), else its `config_home`.
+    /// Where a seat's `settings.json` reads: a vendor CLI seat's own CLI home, else its `config_home`.
     pub(crate) fn hooks_home(&self, rec: &Map<String, Value>, config_home: Option<&str>) -> Option<PathBuf> {
         if rec.get("harness").and_then(Value::as_str) == Some("vendor-cli") {
             if let Some(home) = self.skills_home(rec) {
@@ -244,7 +238,6 @@ pub(crate) fn eval_waiter(waiter: &WaiterState) -> Value {
     }
 }
 
-/// Whether a hook command runs gen5's `fleetc` (the binary, not a `front/bin` shim that predates it).
 pub(crate) fn names_fleetc(cmd: &str) -> bool {
     cmd.split_whitespace().any(|raw| {
         let stripped = raw.trim_matches(|c| matches!(c, '\'' | '"' | ';'));
@@ -344,7 +337,7 @@ fn hook_badge_from_doc(map: &Map<String, Value>, (label, hook_home): (&str, &str
             [only] => badge("red", format!("{label}: {only}")),
             [first, rest @ ..] => badge("red", format!("{label}: {first}; {} more", rest.len())),
         },
-        Some(Err(why)) => return badge("yellow", format!("{n} hook entry(s) in {label}; what fleet writes now did not read: {why}")),
+        Some(Err(why)) => return badge("unknown", format!("not read: {n} hook entry(s) in {label}; what fleet writes now did not read: {why}")),
         None => {}
     }
     match cmd {
@@ -357,18 +350,26 @@ fn hook_badge_from_doc(map: &Map<String, Value>, (label, hook_home): (&str, &str
     }
 }
 
+fn unreadable_hook_badge(label: &str, why: &str) -> Value {
+    if why.contains("symlink") || why.contains("symbolic link") {
+        badge("red", format!("{label} refused: {why}"))
+    } else {
+        badge("unknown", format!("not read: {label} unreadable: {why}"))
+    }
+}
+
 /// OpenCode's one hook: fleet's plugin in the seat's own config folder (`fleetd_seats::seathooks::OPENCODE_PLUGIN`), compared whole.
 fn opencode_hook_badge(home: &OpenCodeHome, max_bytes: usize, rows: Option<&HookRows>) -> Value {
     let path = home.config.join(OPENCODE_PLUGIN);
     let had = match read_file_bounded(&path, max_bytes) {
         Ok(Some(had)) => had,
         Ok(None) => return badge("red", format!("{OPENCODE_PLUGIN} missing: fleet is asked about none of its tool calls")),
-        Err(why) => return badge("red", format!("{OPENCODE_PLUGIN} unreadable: {why}")),
+        Err(why) => return unreadable_hook_badge(OPENCODE_PLUGIN, &why),
     };
     match rows.map(HookRows::opencode) {
         Some(Ok(plugin)) if had == plugin.as_bytes() => badge("green", format!("{OPENCODE_PLUGIN}, as fleet writes it now")),
         Some(Ok(_)) => badge("red", format!("{OPENCODE_PLUGIN} is not the one fleet writes now")),
-        Some(Err(why)) => badge("yellow", format!("{OPENCODE_PLUGIN}; what fleet writes now did not read: {why}")),
+        Some(Err(why)) => badge("unknown", format!("not read: {OPENCODE_PLUGIN}; what fleet writes now did not read: {why}")),
         None => badge("yellow", format!("{OPENCODE_PLUGIN}, not compared with what fleet writes now")),
     }
 }
@@ -390,7 +391,7 @@ pub(crate) fn eval_hooks(
     let named_family = str_opt(rec, "cli")
         .or_else(|| str_opt(rec, "family"))
         .and_then(fleetd_seats::recipe::row_named);
-    let family = fleetd_seats::recipe::family_of(rec);
+    let family = fleetd_seats::recipe::program_row(rec);
     // A CLI whose catalog row has no hook home runs none: the vendor home's settings.json is Claude's, not its own.
     if let Some(cli) = family.filter(|f| f.hooks.is_none()).and_then(|f| f.cli) {
         return badge("yellow", format!("hookless harness: {cli} has no fleet hooks"));
@@ -420,12 +421,12 @@ pub(crate) fn eval_hooks(
         let label = file.0;
         match read_json_doc(&path, max_bytes) {
             Ok(Some(map)) => return hook_badge_from_doc(&map, file, hookless, rows),
-            Err(why) => return badge("red", format!("{label} unreadable: {why}")),
+            Err(why) => return unreadable_hook_badge(label, &why),
             Ok(None) => {
                 // Fall back to already-read settings.json if present (e.g., fixtures or settings-based setups).
                 match settings {
                     SettingsRead::Ready(_, map) => return hook_badge_from_doc(map, CLAUDE, hookless, rows),
-                    SettingsRead::Broken(why) => return badge("red", format!("settings.json unreadable: {why}")),
+                    SettingsRead::Broken(why) => return unreadable_hook_badge("settings.json", why),
                     SettingsRead::Missing(_) | SettingsRead::NoHome => {
                         return if hookless {
                             badge("yellow", "hookless harness")
@@ -439,7 +440,7 @@ pub(crate) fn eval_hooks(
     }
 
     match settings {
-        SettingsRead::Broken(why) => badge("red", format!("settings.json unreadable: {why}")),
+        SettingsRead::Broken(why) => unreadable_hook_badge("settings.json", why),
         SettingsRead::Ready(_, map) => hook_badge_from_doc(map, CLAUDE, hookless, rows),
         SettingsRead::Missing(_) if hookless => badge("yellow", "hookless harness"),
         SettingsRead::Missing(_) => badge("red", "settings.json missing in config_home"),
@@ -644,7 +645,7 @@ pub(crate) fn eval_mcps(
     if let Some(home) = opencode {
         return opencode_mcps(home, max_bytes, culture);
     }
-    let family = fleetd_seats::recipe::family_of(rec)
+    let family = fleetd_seats::recipe::program_row(rec)
         .filter(|f| f.mcp.is_some())
         .or_else(|| {
             str_opt(rec, "agent_cmd").is_none().then(|| {
@@ -658,7 +659,7 @@ pub(crate) fn eval_mcps(
     }
     let ctx = McpCtx { rec, config_home, worktree, max_bytes, culture };
     match settings {
-        SettingsRead::Broken(why) => badge("red", format!("settings.json unreadable: {why}")),
+        SettingsRead::Broken(why) => unreadable_hook_badge("settings.json", why),
         SettingsRead::Ready(dir, map) => match non_empty_len(map.get("mcpServers")) {
             Some(n) => badge(
                 "green",

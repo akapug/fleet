@@ -1,19 +1,3 @@
-//! The chat-delivery seam: what this engine does past `chat_delivery.ts`'s deferrals, as gen3's does with no Python front
-//! (gen3 `rungs/mod.rs` `native_past_deferral` and `stopguard.rs` `build_chat_delivery_after_effect`, task/13218).
-//!
-//! The rule says nothing itself: it abstains where the published entry proves the boundary quiet and defers every other
-//! boundary (`not_moved:chat-delivery.<why>`). In gen3 such a deferral went to a Python front; with none attached, gen3's
-//! engine runs the tool boundary's delivery itself, and gen5 has no Python front at all. So a deferral in
-//! [`NATIVE_REASONS`] is answered by the chat duty's pass ([`ChatBoundary`], wired in by the front, which owns both
-//! crates): its line as the rung's note, or silence. The beat (`touch_seen`), the entry and the cursor moves the pass staged
-//! (`chat_delivery_spend`, run by [`ChatBoundary::spend`]) are the answer's After effects: they settle with it, and a call
-//! left unanswered commits none of them, so the rows it would have said stay owed.
-//! A cause the pass defers keeps the call's deferral, its reason carrying the cause (`chat-delivery.owed.discharge`).
-//!
-//! Every deferred PostToolUse / PostToolUseFailure the seam answers publishes the conversation's entry (`publish.entry_path`,
-//! gen3 `fleetd-chat/src/entry.rs`) as an after effect, carrying the pass's `quiet` proof (`{heads, valid_until}`) when every
-//! watched room owed nothing with no moves or discharge, so subsequent quiet boundaries abstain in `chat_delivery.ts` without
-//! deferring into `boundary::pass` or rewriting the entry file.
 
 use crate::host::{Effect, Fault, RuleAnswer, RuleVerdict};
 use fleetd_chat::boundary::RoomStamps;
@@ -34,8 +18,6 @@ use std::time::Duration;
 pub const RULE: &str = "chat-delivery";
 /// The rule's deferral prefix.
 const PREFIX: &str = "not_moved:chat-delivery.";
-/// The deferrals the pass answers (gen3 `NATIVE_CHAT_DELIVERY_REASONS`, no front). A closed set: an unknown deferral
-/// never falls through to the pass's quiet.
 pub const NATIVE_REASONS: &[&str] = &["chat-dir", "discharge", "heads", "key", "owed", "ripe", "rest", "seat", "stale", "unpublished"];
 /// `chat_delivery.SNAPSHOT_VERSION`.
 pub const SNAPSHOT_VERSION: i64 = 1;
@@ -117,7 +99,6 @@ pub struct Boundary<'a> {
     pub rest: Result<Option<String>, ()>,
     /// The call's `tool_use_id` (or None), stamped into the entry's `settles` ring.
     pub tool_use_id: Option<&'a str>,
-    /// The seat's rest stands (gen3 `hold.held`, [`crate::facts::seat::rest_held`]): the hold that keeps the pass off.
     pub held: bool,
     pub global_dir: &'a Path,
     pub now: f64,
@@ -223,9 +204,6 @@ fn publish(seam: &ChatSeam, call: &Boundary<'_>, quiet: Option<(&str, f64)>) -> 
     })
 }
 
-// ---------------------------------------------------------------------------
-// Room-log heads digest + inotify watch (gen3 fleetd-rulehost chat_delivery_facts.rs)
-// ---------------------------------------------------------------------------
 
 fn room_name_ok(room: &[u8]) -> bool {
     !room.is_empty() && room.len() <= 60 && room.first() != Some(&b'-') && room.last() != Some(&b'-')
@@ -383,15 +361,10 @@ fn heads_snapshot(chat_dir: &Path) -> Option<(String, Arc<RoomStamps>)> {
     w.refresh(chat_dir)
 }
 
-/// Digest of every room log under `chat_dir` (`*.jsonl` and `dm/*.jsonl`), matching gen3 `chat_delivery_facts::heads`.
-/// Kept in memory while the kernel inotify watch reports no changes under `chat_dir` or `chat_dir/dm`.
 pub fn heads(chat_dir: &Path) -> Option<String> {
     heads_snapshot(chat_dir).map(|(h, _)| h)
 }
 
-// ---------------------------------------------------------------------------
-// `boundary.discharge` (gen3 fleetd/chatread/boundary.py:663-818, a739d22433 / 384e48a005)
-// ---------------------------------------------------------------------------
 
 const PUNCT: &str = ";&|<>()";
 const SPACE: &str = " \t\r\n";
@@ -478,6 +451,64 @@ fn read_argv(raw: &str) -> Option<Vec<String>> {
         && rest.get(1).map(String::as_str) == Some("read")
         && !rest.iter().any(|w| matches!(w.as_str(), "--help" | "-h" | "--follow")))
     .then_some(rest)
+}
+
+/// The programs the delegate mark reads as fleet: the sidechain beacon rung's list (`rules/sidechain_beacon.ts`).
+const FLEET_PROGRAMS: &[&str] = &["fleet", "fab", "arc", "helm"];
+/// The chat verbs whose run by a delegate reads as its seat's own evidence that it saw a row.
+const SEAT_EVIDENCE_VERBS: &[&str] = &["read", "ack", "search", "wait"];
+
+pub(crate) fn runs_a_seat_read(command: &str, cwd: Option<&str>) -> bool {
+    if !command.contains("chat") {
+        return false;
+    }
+    let text = command.replace("\\\n", "");
+    let Ok(read) = crate::shellread::read_with_config(&text, cwd, &BTreeMap::new(), crate::shellread::ShellReadConfig::default())
+    else {
+        return true;
+    };
+    if read.unread.is_some() {
+        return true;
+    }
+    read.commands.iter().filter(|c| c.origin != "remote").any(|c| {
+        let args = c.args();
+        if c.words.first().is_none_or(|w| w.dynamic) {
+            return args.iter().any(|w| w.text == "chat");
+        }
+        if !FLEET_PROGRAMS.contains(&c.program()) || args.iter().any(|w| matches!(w.text.as_str(), "-h" | "--help")) {
+            return false;
+        }
+        match args.first() {
+            None => false,
+            Some(w) if w.dynamic => true,
+            Some(w) if w.text != "chat" => false,
+            Some(_) => {
+                let mut rest: Vec<&crate::shellread::Word> = args[1..].iter().collect();
+                if let Some(i) = rest.iter().position(|w| w.text == "--room") {
+                    rest.drain(i..(i + 2).min(rest.len()));
+                }
+                rest.first().is_none_or(|w| w.dynamic || SEAT_EVIDENCE_VERBS.contains(&w.text.as_str()))
+            }
+        }
+    })
+}
+
+pub fn mark_delegate(chat_dir: &Path, global_dir: &Path, payload: &Map<String, Value>, environ: &BTreeMap<String, String>) {
+    if !payload.get("agent_id").and_then(Value::as_str).is_some_and(|a| !a.trim().is_empty())
+        || !matches!(payload.get("tool_name").and_then(Value::as_str), Some("Bash" | "Monitor"))
+    {
+        return;
+    }
+    let command = payload.get("tool_input").and_then(|i| i.get("command")).and_then(Value::as_str).unwrap_or("");
+    if !runs_a_seat_read(command, payload.get("cwd").and_then(Value::as_str)) {
+        return;
+    }
+    let store = ChatStore::new(chat_dir, global_dir);
+    let harness = payload.get("session_id").and_then(Value::as_str).filter(|s| !s.is_empty());
+    let chat = environ.get("FLEET_CHAT_SESSION").map(String::as_str).filter(|s| !s.is_empty() && Some(*s) != harness);
+    for session in harness.into_iter().chain(chat) {
+        let _ = delivery::mark_delegate(&store, session);
+    }
 }
 
 fn tool_result(payload: &Map<String, Value>) -> Option<(&str, &str, Vec<String>)> {
@@ -631,8 +662,6 @@ fn discharge(seam: &ChatSeam, global_dir: &Path, payload: &Map<String, Value>, s
     }
     let Some((text, stderr, words)) = tool_result(payload) else { return false };
     let root = seam.0.state_root().unwrap_or(global_dir);
-    // Bind the fleet global dir so `seats.key_dir` resolves there as the front's own store does (a fresh install keeps
-    // its seat keys under <fleet global>/keys, with no gen3 deploy link from the state root).
     let store = ChatStore::new(seam.0.chat_dir(), root).with_settings_root(global_dir);
     let settings = store.settings();
     if !settings.flag("pull_delivery.hook_shown")
@@ -676,7 +705,7 @@ fn discharge(seam: &ChatSeam, global_dir: &Path, payload: &Map<String, Value>, s
             let now = cursor::checked(&store, &room, seat, Some(session), false).0.map(|c| at_of(&c));
             if now == at { break; }
             at = now;
-            if matches!(delivery::cross_shown(&store, &room, seat, Some(session), &shown), Ok(true)) {
+            if matches!(delivery::cross_shown_via(&store, &room, seat, Some(session), &shown, "hook_read"), Ok(true)) {
                 crossed_any = true;
             } else {
                 break;
@@ -1280,7 +1309,7 @@ mod d6_chat_delivery_quiet {
     }
 
     #[test]
-    fn heads_watches_rooms_and_dm_logs_and_matches_gen3_digest() {
+    fn heads_watches_rooms_and_dm_logs_and_matches_prior_digest() {
         let chat = std::env::temp_dir().join(format!("fleetd-hooks-heads-{}", std::process::id()));
         let _ = fs::remove_dir_all(&chat);
         fs::create_dir_all(chat.join("dm")).unwrap();

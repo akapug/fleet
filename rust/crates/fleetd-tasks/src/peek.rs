@@ -1,9 +1,3 @@
-//! `fab work peek` (gen3 fabd/workverb.py cmd_work over fabd/workpeek.py): a read-only room detached at one commit, at
-//! `<root>-wt/peeks/<sha12>`, minted or reused under the peek area's activity lock, and `--drop`, which retires one
-//! through the shared room retirement (`retire`) once no hold, process or dirt keeps it. A reused room is somebody
-//! else's room, and the answer says so. Gen3 ran this in the caller's process; gen5 serves it on `work.peek`, which the
-//! kept client reaches through go/kept-client/050-peek.patch.
-//!
 //! A room a pane is bound to is kept, and so is one whose panes did not read: the pane census is the pane host's own
 //! (`retire::Panes`).
 //!
@@ -19,14 +13,12 @@ use serde_json::Value;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-/// The peek area beside the lane rooms (gen3 PEEK_DIRNAME): one level down, so no lane reader mistakes a peek for a lane.
 pub const AREA: &str = "peeks";
 const HOLDS: &str = ".holds";
 const ACTIVITY: &str = ".activity";
 const USAGE: &str = "usage: fab work peek <committish> [--repo PATH] [--seat S] [--json] | fab work peek --drop <path-or-committish> [--repo PATH] [--seat S]";
 const POLL: Duration = Duration::from_millis(5);
 
-/// One `fab work peek` call, as gen3's cmd_work answers it.
 pub fn run(st: &Settings, state: &Path, args: &[String], cwd: &str, panes: Panes) -> Say {
     let (mut repo, mut drop, mut json, mut seat, mut position) = (None, None, false, None, Vec::new());
     let mut words = args.iter();
@@ -89,7 +81,6 @@ fn say(out: &str, err: &str) -> Say {
     said
 }
 
-/// A reused room, as its guest is told (gen3's reuse payload): who is in it (None: not measured) and whether it is dirty.
 struct Reused {
     occupants: Option<Vec<String>>,
     dirty: bool,
@@ -118,7 +109,6 @@ fn area(root: &Path) -> PathBuf {
     PathBuf::from(format!("{}-wt", root.display())).join(AREA)
 }
 
-/// gen3 resolve_commit: the full commit a word names, or git's own words for why not.
 fn resolve(cx: &Cx, root: &Path, word: &str) -> Result<String, String> {
     let spec = format!("{word}^{{commit}}");
     let ran = cx.git.call(root, &["rev-parse", "--verify", "--end-of-options", &spec], crate::git::How { read: true, unset: &crate::vcs::SELECTION_ENV, ..Default::default() });
@@ -137,7 +127,6 @@ fn activity(cx: &Cx, root: &Path) -> Option<fleetd_infra::fs::LockGuard> {
     fleetd_infra::fs::LockGuard::exclusive_until(&area(root).join(ACTIVITY), deadline, POLL).ok()
 }
 
-/// Mint, or converge on, the room for one commit (gen3 peek and _peek_locked). Err is the refusal line.
 fn peek(cx: &Cx, root: &Path, word: &str) -> Result<Room, String> {
     let sha = resolve(cx, root, word).map_err(|err| format!("fab work: peek cannot resolve '{word}' — {err}"))?;
     let place = area(root);
@@ -180,7 +169,6 @@ fn peek(cx: &Cx, root: &Path, word: &str) -> Result<Room, String> {
     Ok(Room { path, sha, reused: Some(Reused { occupants, dirty }) })
 }
 
-/// gen3 sources.index_issue: a room whose index will not read, or holds nothing while HEAD does, is no peek.
 pub fn index_issue(git: &crate::git::Git, room: &Path) -> Option<String> {
     let listed = git.run(room, &["ls-files"]);
     if !listed.ok() {
@@ -202,7 +190,6 @@ fn touch(path: &Path) -> Result<(), String> {
     dir.set_times(std::fs::FileTimes::new().set_accessed(now).set_modified(now)).map_err(|e| crate::text::strerror(&e))
 }
 
-/// gen3 peek_drop: retire one peek room by its path or its commit. (rc, lines): stdout's when 0, stderr's otherwise.
 fn drop_room(cx: &Cx, root: &Path, candidate: &Path, target: &str, panes: Panes) -> (i32, Vec<String>) {
     let place = area(root);
     let path = if candidate.parent() == Some(place.as_path()) && room_name(candidate).is_some() {
@@ -242,8 +229,6 @@ fn drop_room(cx: &Cx, root: &Path, candidate: &Path, target: &str, panes: Panes)
     (1, done.lines)
 }
 
-/// gen3 _peek_drop_checks: a live hold, an unregistered room, an unread or occupied census, and a pane bound to it or a
-/// pane list that did not read, each keep the room.
 fn checks(cx: &Cx, root: &Path, path: &Path, panes: Panes) -> Result<(), Keep> {
     let held = holds(cx, root, path);
     if !held.is_empty() {
@@ -269,7 +254,6 @@ fn checks(cx: &Cx, root: &Path, path: &Path, panes: Panes) -> Result<(), Keep> {
     }
 }
 
-/// gen3 _removal_custody: the resident's own binary, or a process in the room, keeps it at the last look.
 fn custody(path: &Path, phantom: bool) -> Result<(), Keep> {
     if !phantom && retire::runs_from(path) {
         return Err(Keep::Unknown("RUNNING this native work owner from the room".into()));
@@ -281,8 +265,6 @@ fn custody(path: &Path, phantom: bool) -> Result<(), Keep> {
     }
 }
 
-/// A gone checkout's record (gen3 remove_worktree_record): its private admin is moved out of git's scan, then removed;
-/// the checkout's files are never touched.
 fn remove_record(snap: &retire::Snap) -> Result<(), String> {
     let away = snap.common.join(format!("worktree-retired-{}", fleetd_infra::crypto::hex_encode(&fleetd_infra::crypto::random_bytes::<8>().map_err(|e| e.to_string())?)));
     std::fs::rename(&snap.admin, &away).map_err(|e| crate::text::strerror(&e))?;
@@ -297,9 +279,6 @@ fn holds_dir(root: &Path, path: &Path) -> PathBuf {
     area(root).join(HOLDS).join(path.file_name().unwrap_or_default())
 }
 
-/// The holders keeping a room (gen3 hold_state: live holds, then unreadable ones). A hold names its holder, an expiry
-/// (`at` plus `ttl_s`) or a pid whose process must still run; an unreadable hold keeps the room for
-/// `work.peek_hold_ttl_s` from its file's mtime.
 fn holds(cx: &Cx, root: &Path, path: &Path) -> Vec<String> {
     let dir = holds_dir(root, path);
     let entries = match std::fs::read_dir(&dir) {
@@ -341,7 +320,6 @@ fn holds(cx: &Cx, root: &Path, path: &Path) -> Vec<String> {
 
 type Alive = Box<dyn Fn(f64) -> bool>;
 
-/// One hold record, read: its holder and whether it is live at a moment, or None when it does not read as gen3 writes it.
 fn hold(bytes: &[u8], name: &str) -> Option<(String, Alive)> {
     let doc: Value = fleetd_infra::json::decode(bytes).ok()?;
     let holder = doc.get("holder")?.as_str().filter(|h| !h.is_empty())?.to_owned();

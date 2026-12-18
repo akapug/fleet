@@ -1,5 +1,4 @@
-//! What a seat's read does beyond printing: the shown rows cross its delivery cursor, its [n] become ack-able, and a
-//! rotation is survived. gen3 `fleetd/chatread/delivery.py`.
+//! What a seat's read does beyond printing: the shown rows cross its delivery cursor, its [n] become ack-able, and a rotation is survived.
 //!
 //! A READ'S RECEIPT. Only the client can tell what reached its reader, so its read answers a `receipt` per room: the rows it
 //! printed whole, by index and id. The client hands it back with what it knows of its stdout (`cut`). Commit is idempotent: a
@@ -73,6 +72,18 @@ fn delegate_path(store: &ChatStore, session: &str) -> PathBuf {
     store.chat_dir.join(std::format!("pulldelegate.{digest}"))
 }
 
+/// `mark_delegate`: a delegate of `session` (a subagent or a Workflow agent, which inherits its seat's session and name) is running a chat read, ack, search or wait now, so a read in `session` inside `chat.delegate_mark_s` cannot tell the seat's own run from the delegate's and delivers nothing ([`delegate_marked`]).
+pub fn mark_delegate(store: &ChatStore, session: &str) -> std::io::Result<()> {
+    if session.is_empty() {
+        return Ok(());
+    }
+    fs::create_dir_all(&store.chat_dir)?;
+    let mut opts = fs::OpenOptions::new();
+    opts.create(true).write(true).truncate(false);
+    let fh = fleetd_infra::fs::open_no_follow(&delegate_path(store, session), &mut opts, true)?;
+    fh.set_modified(std::time::SystemTime::now())
+}
+
 /// Did a delegate of `session` run a call within the mark? A mark that cannot be read answers yes: the discharge then does
 /// nothing (never a false delivery).
 pub fn delegate_marked(settings: &Settings, store: &ChatStore, session: Option<&str>) -> bool {
@@ -111,6 +122,132 @@ fn now_secs() -> f64 {
 pub const LASTREAD_FAMILY: &str = "lastread";
 /// `seen` state family.
 pub const SEEN_FAMILY: &str = "seen";
+/// `delivery` state family: append-only per-delivery trace log (`<chat_dir>/state/delivery/deliveries.jsonl`).
+pub const DELIVERY_LOG_FAMILY: &str = "delivery";
+/// Delivery trace JSONL filename inside [`DELIVERY_LOG_FAMILY`].
+pub const DELIVERY_LOG_FILE: &str = "deliveries.jsonl";
+pub const MAX_DELIVERY_RECORD_BYTES: usize = 1024;
+
+/// Path to the append-only delivery trace log: `<chat_dir>/state/delivery/deliveries.jsonl`.
+pub fn delivery_log_path(store: &ChatStore) -> PathBuf {
+    store.state_path(DELIVERY_LOG_FAMILY, DELIVERY_LOG_FILE)
+}
+
+fn now_ts_ms() -> String {
+    fleetd_infra::time::UtcTimestamp::now()
+        .map(|t| {
+            let (secs, nanos) = t.unix_parts();
+            let base = fleetd_infra::time::UtcTimestamp::from_unix_parts(secs, 0)
+                .map(fleetd_infra::time::UtcTimestamp::format_utc_seconds)
+                .unwrap_or_else(|| "1970-01-01T00:00:00Z".to_string());
+            format!("{}.{:03}Z", base.trim_end_matches('Z'), nanos / 1_000_000)
+        })
+        .unwrap_or_else(|| "1970-01-01T00:00:00.000Z".to_string())
+}
+
+fn clip_utf8(s: &str, max_bytes: usize) -> &str {
+    if s.len() <= max_bytes {
+        return s;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s[..end]
+}
+
+fn format_delivery_line(
+    row_id: &str,
+    session_id: Option<&str>,
+    seat: &str,
+    room: &str,
+    ts: &str,
+    path: &str,
+) -> Vec<u8> {
+    let mut line = serde_json::to_vec(&json!({
+        "row_id": clip_utf8(row_id, 128),
+        "session_id": clip_utf8(session_id.unwrap_or(""), 128),
+        "seat": clip_utf8(seat, 128),
+        "room": clip_utf8(room, 128),
+        "ts": ts,
+        "path": clip_utf8(path, 32),
+    }))
+    .unwrap_or_default();
+    line.push(b'\n');
+    if line.len() > MAX_DELIVERY_RECORD_BYTES {
+        line = serde_json::to_vec(&json!({
+            "row_id": clip_utf8(row_id, 64),
+            "session_id": clip_utf8(session_id.unwrap_or(""), 64),
+            "seat": clip_utf8(seat, 64),
+            "room": clip_utf8(room, 64),
+            "ts": ts,
+            "path": clip_utf8(path, 24),
+        }))
+        .unwrap_or_default();
+        line.push(b'\n');
+    }
+    line
+}
+
+/// Append one compact JSONL record (<= 1 KB, single atomic `O_APPEND` write) per delivered chat row.
+/// Fail-open: never blocks or breaks chat delivery if the log cannot be opened or written.
+pub fn record_deliveries(
+    store: &ChatStore,
+    room: &str,
+    seat: &str,
+    session: Option<&str>,
+    row_ids: &[String],
+    path: &str,
+) {
+    if row_ids.is_empty() || seat.is_empty() {
+        return;
+    }
+    let pairs: Vec<(String, String)> = row_ids
+        .iter()
+        .filter(|id| !id.is_empty())
+        .map(|id| (room.to_string(), id.clone()))
+        .collect();
+    record_room_deliveries(store, seat, session, &pairs, path);
+}
+
+/// Append one compact JSONL record (<= 1 KB, single atomic `O_APPEND` write) per `(room, row_id)` delivered to `seat`.
+/// Fail-open: never blocks or breaks chat delivery if the log cannot be opened or written.
+pub fn record_room_deliveries(
+    store: &ChatStore,
+    seat: &str,
+    session: Option<&str>,
+    entries: &[(String, String)],
+    path: &str,
+) {
+    if entries.is_empty() || seat.is_empty() {
+        return;
+    }
+    let log_path = delivery_log_path(store);
+    if let Some(dir) = log_path.parent() {
+        if fs::create_dir_all(dir).is_err() {
+            return;
+        }
+    }
+    let mut opts = fs::OpenOptions::new();
+    opts.create(true).append(true);
+    let Ok(mut fh) = fleetd_infra::fs::open_no_follow(&log_path, &mut opts, true) else {
+        return;
+    };
+    if !fh.metadata().is_ok_and(|m| m.file_type().is_file()) {
+        return;
+    }
+    let ts = now_ts_ms();
+    let sess = session.filter(|s| !s.is_empty());
+    for (room, rid) in entries {
+        if rid.is_empty() {
+            continue;
+        }
+        let line = format_delivery_line(rid, sess, seat, room, &ts, path);
+        if !line.is_empty() && line.len() <= MAX_DELIVERY_RECORD_BYTES {
+            let _ = std::io::Write::write_all(&mut fh, &line);
+        }
+    }
+}
 
 fn lastread_path(store: &ChatStore, reader: &str) -> PathBuf {
     store.state_path(LASTREAD_FAMILY, &std::format!("{}.json", seat_key(reader)))
@@ -163,6 +300,82 @@ pub fn remember(
         "cut": cut,
     });
     let _ = crate::store::atomic_write(&lastread_path(store, reader), doc.to_string().as_bytes());
+}
+
+// Only undischarged, whole, directly addressed rows. Keep these beside the reader's
+// last numbered read: a later read replaces that numbering, not an earlier showing.
+type WholeRows = Vec<(String, String, bool)>; // id, folded sender, private
+
+fn whole_path(store: &ChatStore, seat: &str) -> PathBuf {
+    store.state_path(LASTREAD_FAMILY, &format!("{}.whole.json", seat_key(seat)))
+}
+
+fn whole_rows(store: &ChatStore, seat: &str) -> std::result::Result<WholeRows, String> {
+    match fleetd_infra::fs::read_regular(&whole_path(store, seat)) {
+        Ok(bytes) => serde_json::from_slice(&bytes).map_err(|e| e.to_string()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+        Err(e) => Err(e.to_string()),
+    }
+}
+
+fn update_whole(store: &ChatStore, seat: &str, edit: impl FnOnce(&mut WholeRows)) -> std::result::Result<(), String> {
+    let _held = store.named_lock(&format!("whole-{}.lock", seat_key(seat))).map_err(|e| e.to_string())?;
+    let mut rows = whole_rows(store, seat)?;
+    edit(&mut rows);
+    // Reuse the existing retained-row-ID budget. Eviction leaves an ask owed, never answered.
+    let bound = store.settings().usize("chat.row_home_keep_bytes");
+    let mut kept = rows.as_slice();
+    loop {
+        let bytes = serde_json::to_vec(kept).map_err(|e| e.to_string())?;
+        if bytes.len() <= bound || kept.is_empty() {
+            return crate::store::atomic_write(&whole_path(store, seat), &bytes).map_err(|e| e.to_string());
+        }
+        kept = &kept[kept.len().div_ceil(2)..];
+    }
+}
+
+pub(crate) fn record_whole(store: &ChatStore, room: &str, seat: &str, ids: &[String]) -> std::result::Result<(), String> {
+    let mut add = Vec::new();
+    let keys = BTreeMap::new();
+    let names = [seat.to_string()];
+    crate::span_index::visit_receipt(&store.room_path(room), ids, |id, row| {
+        let Some(sender) = row.get("from").and_then(Value::as_str) else { return };
+        if crate::names::recipient_matches(sender, seat) { return; }
+        let private = room.starts_with(crate::store::DM_PREFIX) || truthy(row.get("dm"));
+        if crate::pending::recipients(row, &keys, true).iter().any(|(to, _)| crate::names::recipient_matches(to, seat))
+            || crate::pending::is_ask(row, &names) || crate::inbox::is_invite(row, &names) {
+            add.push((id.to_owned(), crate::pending::fold(sender), private));
+        }
+    }).map_err(|e| e.to_string())?;
+    if add.is_empty() { return Ok(()); }
+    update_whole(store, seat, |rows| {
+        let mut seen: BTreeSet<String> = rows.iter().map(|r| r.0.clone()).collect();
+        rows.extend(add.into_iter().filter(|r| seen.insert(r.0.clone())));
+    })
+}
+
+/// Snapshot before append. Readers replay these IDs rather than consulting a cursor
+/// which could have advanced *after* this post. Never echo private IDs into a public room.
+pub(crate) fn shown_answers(store: &ChatStore, row: &Map<String, Value>) -> Option<Value> {
+    let (explicit, names) = crate::pending::answer_of(row);
+    if names.is_empty() { return None; }
+    // Mark even the empty set: legacy acks/verdicts also answered names. A new
+    // explicit answer must not collect any other IDs, even ones already shown.
+    if !explicit.is_empty() { return Some(json!([])); }
+    let seat = row.get("from")?.as_str()?;
+    let dm = row.get("dm").and_then(Value::as_str).map(crate::pending::fold);
+    let rows = whole_rows(store, seat).unwrap_or_default();
+    Some(Value::Array(rows.into_iter().filter_map(|(id, from, private)| {
+        (names.contains(&from) && (!private || dm.as_ref() == Some(&from))).then_some(Value::String(id))
+    }).collect()))
+}
+
+/// Discard only after successful append. A failed cleanup can repeat an exact ID,
+/// never settle a different ask or change a previously posted answer.
+pub(crate) fn retire_whole(store: &ChatStore, seat: &str, shown: Option<&Value>) {
+    let Some(ids) = shown.and_then(Value::as_array).filter(|a| !a.is_empty()) else { return };
+    let ids: BTreeSet<_> = ids.iter().filter_map(Value::as_str).collect();
+    let _ = update_whole(store, seat, |rows| rows.retain(|r| !ids.contains(r.0.as_str())));
 }
 
 /// `saw_whole`: `read --id` printed `rid` whole, so an [n] its last read recorded as cut now names it.
@@ -233,8 +446,6 @@ pub struct Window {
     pub replaced: bool,
     /// Room file byte size observed on the same `fh.metadata()` that opened the window.
     pub file_size: Option<u64>,
-    /// The park reached EOF without its row and reset to zero (gen3 23458b672457): the reader commits base 0 with no skip,
-    /// so the room replays from its start (gen3 chatread/wake.py `commit` writes exactly that wake cursor).
     pub reset: bool,
 }
 
@@ -272,8 +483,6 @@ pub fn window(
 ) -> Result<Option<Window>> {
     let cap = cap.unwrap_or_else(|| store.settings().usize("chat.scan_cap_bytes"));
     let path = store.room_path(room);
-    // No-follow (57d84decbe): a link in the room log's place is an error, never a room; the stat a window reads is
-    // the log's own (symlink_metadata), and the handle the tail is read through is opened no-follow below.
     let mut st = match fs::symlink_metadata(&path) {
         Ok(s) => s,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
@@ -324,7 +533,6 @@ pub fn window(
             ..Window::default()
         }));
     }
-    // Shared room-tail read cache (gen3 9201abecc6a0): N seats reading the same appended tail read disk once.
     let file_stamp = crate::statkey::stamp_of(&st);
     let want_end = st.size().min(off.saturating_add(cap as u64));
     let cached = room_tails().lock().ok().and_then(|held| {
@@ -374,9 +582,15 @@ pub fn window(
             && fh.metadata().ok().map(|after| crate::statkey::stamp_of(&after)) == Some(open_stamp)
         {
             if let Ok(mut held) = room_tails().lock() {
-                let total: usize = held.values().map(|v| v.2.len()).sum();
-                if held.len() >= TAIL_CACHE_MAX_ENTRIES || total + buf.len() > TAIL_CACHE_MAX_BYTES {
-                    held.clear();
+                if let Some(old) = held.remove(&path) {
+                    drop(old);
+                }
+                let mut total: usize = held.values().map(|v| v.2.len()).sum();
+                while held.len() >= TAIL_CACHE_MAX_ENTRIES || total + buf.len() > TAIL_CACHE_MAX_BYTES {
+                    let Some(victim) = held.keys().next().cloned() else { break };
+                    if let Some((_, _, old)) = held.remove(&victim) {
+                        total = total.saturating_sub(old.len());
+                    }
                 }
                 held.insert(path, (open_stamp, off, buf.clone()));
             }
@@ -435,8 +649,6 @@ pub fn window(
             }
         }
         if off + data.len() as u64 == st.size() && (data.is_empty() || data.ends_with(b"\n")) {
-            // gen3 23458b672457: reaching EOF without the anchor resets once to zero so
-            // surviving unread rows stay recoverable (duplicate replay is accepted, loss is forbidden).
             out.base = 0;
             out.entries = if off == 0 { entries } else { Vec::new() };
             out.ground = None;
@@ -549,11 +761,22 @@ pub fn ack_view(
     seat: Option<&str>,
     session: &SessionKey,
 ) -> (BTreeSet<String>, HashMap<String, BTreeSet<String>>) {
+    ack_view_in(ack_views(), &ACK_VIEW_MAX, store, room, seat, session)
+}
+
+fn ack_view_in(
+    views: &AckViews,
+    max_slot: &std::sync::atomic::AtomicUsize,
+    store: &ChatStore,
+    room: &str,
+    seat: Option<&str>,
+    session: &SessionKey,
+) -> (BTreeSet<String>, HashMap<String, BTreeSet<String>>) {
     let path = store.ack_path(room);
     let stamp = crate::statkey::settled(&path);
     let key = (seat.unwrap_or("").to_string(), session_token(session));
     if let Some(stamp) = stamp {
-        if let Ok(held) = ack_views().lock() {
+        if let Ok(held) = views.lock() {
             if let Some((at, withdrawn, answers)) = held.get(&path) {
                 if *at == stamp {
                     if let Some(mine) = answers.get(&key) {
@@ -574,9 +797,9 @@ pub fn ack_view(
     let withdrawn = withdrawn_of(&acts);
     if fault.is_none() {
         if let Some(stamp) = stamp {
-            if let Ok(mut held) = ack_views().lock() {
+            if let Ok(mut held) = views.lock() {
                 let cap = store.settings().int("chat.ack_view_max").max(1) as usize;
-                ACK_VIEW_MAX.store(cap, std::sync::atomic::Ordering::Relaxed);
+                max_slot.store(cap, std::sync::atomic::Ordering::Relaxed);
                 if held.values().map(|v| v.2.len()).sum::<usize>() >= cap {
                     held.clear();
                 }
@@ -756,9 +979,7 @@ impl<'a> Reaching<'a> {
     }
 }
 
-/// `owed`: the room's rows past this session's delivery cursor that are still owed to `seat`, in room order. `law` bundles
-/// the settings and owner names the classifier reads (gen3 `delivery.owed(room, seat, session, sc)` plus the reader's law);
-/// `scope` is the seat's beacon read for this pass.
+/// `owed`: the room's rows past this session's delivery cursor that are still owed to `seat`, in room order.
 pub fn owed(
     store: &ChatStore,
     law: &crate::needs_act::Law<'_>,
@@ -852,9 +1073,9 @@ pub fn superseded_out(rows: Vec<(Option<Row>, u64, u64)>) -> Vec<(Option<Row>, u
 /// The occurrence tokens of the rows a read showed, as the room stands now. A row that moved under the two calls is no
 /// longer the row the read printed, and is dropped: it stays owed.
 ///
-/// The room's row spans come from the bounded incremental span index (`crate::span_index`), so a discharge reads only
-/// what was appended since the last sync and never materializes a whole-room `Checked` parse even when the room's parsed
-/// heap exceeds `chat.rows_hold_bytes` (12-07: 19.4 MB a `fleet chat read`; 12-14 Storm #1: 32 MiB cliff on 13.36 MB).
+/// The room's row spans come from the bounded incremental span index (`crate::span_index`), so a discharge reads
+/// only what was appended since the last sync and never materializes a whole-room `Checked` parse even when the
+/// room's parsed heap exceeds `chat.rows_hold_bytes`.
 pub fn shown_tokens(store: &ChatStore, room: &str, shown: &[Printed]) -> Result<BTreeSet<String>> {
     let wanted: BTreeSet<&str> = shown.iter().filter_map(|p| p.id.as_deref()).collect();
     if wanted.is_empty() {
@@ -880,8 +1101,20 @@ pub fn cross_shown(
     session: Option<&str>,
     shown: &BTreeSet<String>,
 ) -> Result<bool> {
+    cross_shown_via(store, room, seat, session, shown, "read")
+}
+
+/// Like [`cross_shown`], naming the delivery path recorded in the per-delivery trace log (`"read"`, `"hook_read"`, `"inbox"`).
+pub fn cross_shown_via(
+    store: &ChatStore,
+    room: &str,
+    seat: &str,
+    session: Option<&str>,
+    shown: &BTreeSet<String>,
+    path: &str,
+) -> Result<bool> {
     let _guard = cursor::moving(store, room, seat, session)?;
-    cross_held(store, room, seat, session, shown)
+    cross_held(store, room, seat, session, shown, path)
 }
 
 fn cross_held(
@@ -890,6 +1123,7 @@ fn cross_held(
     seat: &str,
     session: Option<&str>,
     shown: &BTreeSet<String>,
+    path: &str,
 ) -> Result<bool> {
     let settings = store.settings();
     let session = session.filter(|s| !s.is_empty());
@@ -968,12 +1202,23 @@ fn cross_held(
             unknown = false;
         }
     }
+    let mut delivered_ids: Vec<String> = Vec::new();
     for (row, start, end) in &crossed {
         let token = cursor::occurrence(dev, ino, *start);
-        if held.contains(&token)
-            && (reaching.reaches(row.as_ref(), *start, *end) || acked.contains(start))
-        {
+        let reaches = reaching.reaches(row.as_ref(), *start, *end);
+        if held.contains(&token) && (reaches || acked.contains(start)) {
             held.remove(&token);
+        }
+        if reaches && shown.contains(&token) {
+            if let Some(r) = row {
+                let rid = r
+                    .get("id")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+                    .unwrap_or_else(|| row_key(r));
+                delivered_ids.push(rid);
+            }
         }
     }
     for token in shown {
@@ -1061,10 +1306,12 @@ fn cross_held(
             cursor::commit(store, room, seat, None, Some(target), Some(wake))?;
         }
     }
+    if !delivered_ids.is_empty() {
+        record_deliveries(store, room, seat, session, &delivered_ids, path);
+    }
     Ok(true)
 }
 
-/// The seat's beacon scope, computed once per pass (gen3 `address.seat_scope`).
 pub fn seat_scope(store: &ChatStore, seat: &str) -> Scope {
     use std::time::{SystemTime, UNIX_EPOCH};
     let now = SystemTime::now()
@@ -1118,8 +1365,6 @@ pub fn holds_cursor(store: &ChatStore, room: &str, seat: &str, session: Option<&
         .is_some()
 }
 
-/// A read's `printed` as what it can later claim (gen3 `receipt`): `rows` shown whole, `had` any row printed, `fits` every
-/// row shown whole and uncut, and `never` a first row no read shows whole.
 pub fn receipt(printed: &[Printed]) -> Map<String, Value> {
     let had = !printed.is_empty();
     let texts: Vec<Option<&str>> = printed.iter().map(|p| p.text.as_deref()).collect();
@@ -1175,7 +1420,9 @@ pub fn discharge(
     let settings = store.settings();
     let mut notes = Vec::new();
     if got.get("exact").is_some_and(|v| truthy(Some(v))) {
-        notes.push("[fleet chat] this export delivers only its exact row; no earlier row was shown, and no room cursor moved; `fleet chat read --deliver` shows earlier rows in room order".to_string());
+        if !truthy(got.get("inbox")) {
+            notes.push("[fleet chat] this export delivers only its exact row; no earlier row was shown, and no room cursor moved; `fleet chat read --deliver` shows earlier rows in room order".to_string());
+        }
         return Ok(notes);
     }
     let had = got.get("had").is_some_and(|v| truthy(Some(v)));
@@ -1257,8 +1504,6 @@ pub fn discharge(
     Ok(notes)
 }
 
-/// `FITS`: the sentence a read that did not print every row whole carries (gen3 delivery.py:35). The numbers are the read
-/// budget's own (`budget.FULL_BYTES // 1024`, `budget.FULL_LINES`), so the sentence and the rule cannot drift apart.
 pub fn fits_note() -> String {
     std::format!(
         " if it prints them whole in at most {} KiB and {} lines (`fleet chat read --id <id> --full` prints one row whole)",
@@ -1378,6 +1623,21 @@ pub fn delivered(
     }
     if cut.is_none() {
         let settings = store.settings();
+        if exact && !whole_ids.is_empty() && !delegate_marked(&settings, store, session) {
+            record_deliveries(store, room, seat, session, whole_ids, "read");
+        }
+        if truthy(got.get("had")) && !delegate_marked(&settings, store, session) {
+            let mut ids = whole_ids.to_vec();
+            if !exact && !truthy(got.get("inbox")) {
+                ids.extend(got.get("rows").and_then(Value::as_array).into_iter().flatten()
+                    .filter_map(|r| r.get("id")?.as_str().map(str::to_owned)));
+            }
+            ids.sort_unstable();
+            ids.dedup();
+            if let Err(why) = record_whole(store, room, seat, &ids) {
+                notes.push(format!("[fleet chat] whole-row receipts not saved: {why}; use an explicit reply or ack"));
+            }
+        }
         for rid in whole_ids {
             saw_whole(store, &settings, rid, seat, session);
         }
@@ -1389,13 +1649,17 @@ pub fn delivered(
 /// the (seat, session) answers `chat.ack_view_max` counts: past it every view is dropped and read again ([`ack_view`]).
 /// Each answer's sets are its room's ack records, which the room's own rotation bounds.
 pub(crate) fn census() -> Vec<fleetd_infra::heap::Reading> {
+    census_in(ack_views(), &ACK_VIEW_MAX)
+}
+
+fn census_in(views: &AckViews, max_slot: &std::sync::atomic::AtomicUsize) -> Vec<fleetd_infra::heap::Reading> {
     use fleetd_infra::heap::HeapSize;
     let reading = fleetd_infra::heap::Reading::new("chat.delivery.ack_views", "delivery.rs:VIEWS", "chat.ack_view_max");
-    let reading = match ACK_VIEW_MAX.load(std::sync::atomic::Ordering::Relaxed) {
+    let reading = match max_slot.load(std::sync::atomic::Ordering::Relaxed) {
         0 => reading,
         max => reading.bound(max),
     };
-    vec![reading.read(ack_views(), |r, held| {
+    vec![reading.read(views, |r, held| {
         // Each view's own sets are walked as samples past fleetd_infra::heap::SAMPLE; the views themselves are few (one a room).
         let bytes: usize = held
             .iter()
@@ -1428,11 +1692,73 @@ mod tests {
         (root, store)
     }
 
-    /// 12-07 heap census: the ack views read UNBOUNDED though `chat.ack_view_max` bounds them. Its unit is the (seat,
-    /// session) answer: past it every view is dropped first, so a room's view holds one answer at a bound of 1, and the
-    /// census names the key and counts answers.
+    #[test]
+    fn inbox_only_records_listed_bodies_and_never_publishes_private_ids() {
+        let (root, store) = scratch("whole-inbox");
+        let room = crate::store::dm_room("bob");
+        let ts = fleetd_infra::time::epoch_ts_f64(crate::look::epoch_now() - 30.0);
+        let ask = |id: &str, text: &str| json!({"from":"alice","dm":"bob","id":id,"text":text,"ts":ts});
+        let a = ask("aaaaaaaaaaaa", "one");
+        let b = ask("bbbbbbbbbbbb", "two");
+        fs::write(store.room_path(&room), format!("{a}\n{b}\n")).unwrap();
+        fs::create_dir_all(&store.global_dir).unwrap();
+        fs::write(store.global_dir.join("settings.json"), br#"{"chat.inbox_rows":1}"#).unwrap();
+        let settings = store.settings();
+        let reader = crate::readop::Reader { store: &store, settings: &settings, seat: "bob", root: &store.global_dir };
+        let result = crate::readop::read_op(&reader, json!({"dm":true}).as_object().unwrap(), false).unwrap();
+        let r = &result["receipts"][0];
+        let ids: Vec<String> = serde_json::from_value(r["whole_ids"].clone()).unwrap();
+        assert_eq!(ids.len(), 1, "{result:?}");
+        assert_eq!(r["receipt"]["rows"].as_array().unwrap().len(), 2);
+        let shown = |row: Value| shown_answers(&store, row.as_object().unwrap()).unwrap();
+        let dm = json!({"from":"bob", "dm":"alice", "text":"noted"});
+        let receipt = r["receipt"].as_object().unwrap();
+        delivered(&store, &room, "bob", None, receipt, Some("pipe"), &ids);
+        assert_eq!(shown(dm.clone()), json!([]));
+        delivered(&store, &room, "bob", None, receipt, None, &ids);
+        assert_eq!(shown(dm), json!(ids));
+        assert_eq!(shown(json!({"from":"bob", "text":"@alice hello"})), json!([]));
+        let _ = fs::remove_dir_all(root);
+    }
+
+    /// An inbox long enough that a harness shows only its head records only the bodies in that head, as a page read's
+    /// receipt does: an ask listed past the head was never seen, so a later plain mention must leave it owed.
+    #[test]
+    fn inbox_past_the_harness_head_records_no_whole_rows() {
+        let (root, store) = scratch("whole-inbox-head");
+        let room = crate::store::dm_room("bob");
+        let ts = fleetd_infra::time::epoch_ts_f64(crate::look::epoch_now() - 30.0);
+        let n = 60usize;
+        let ids: Vec<String> = (0..n).map(|i| format!("{i:02x}{}", "c".repeat(10))).collect();
+        let log: String = ids.iter().enumerate()
+            .map(|(i, id)| format!("{}\n", json!({"from":"alice","dm":"bob","id":id,"text":format!("ask {i} {}", "y".repeat(80)),"ts":ts})))
+            .collect();
+        fs::write(store.room_path(&room), log).unwrap();
+        let settings = store.settings();
+        let reader = crate::readop::Reader { store: &store, settings: &settings, seat: "bob", root: &store.global_dir };
+        let result = crate::readop::read_op(&reader, json!({"dm":true, "last":n}).as_object().unwrap(), false).unwrap();
+        let lines: Vec<&str> = result["lines"].as_array().unwrap().iter().filter_map(Value::as_str).collect();
+        let seen = crate::render::whole(&lines.iter().map(|l| Some(*l)).collect::<Vec<_>>());
+        assert!(seen > 0 && seen < lines.len(), "control: the inbox outgrows what a harness shows whole ({seen} of {})", lines.len());
+        let head = lines[..seen].join("\n");
+        let r = &result["receipts"][0];
+        let whole: Vec<String> = serde_json::from_value(r["whole_ids"].clone()).unwrap();
+        assert!(!whole.is_empty(), "control: the head lists whole asks: {result:?}");
+        let unseen: Vec<&String> = whole.iter().filter(|id| !head.contains(&id[..8])).collect();
+        assert!(unseen.is_empty(), "{} of {} whole ids were listed past the harness head: {unseen:?}", unseen.len(), whole.len());
+        delivered(&store, &room, "bob", None, r["receipt"].as_object().unwrap(), None, &whole);
+        let answered = shown_answers(&store, json!({"from":"bob", "dm":"alice", "text":"noted"}).as_object().unwrap()).unwrap();
+        let tail = ids.iter().find(|id| !head.contains(&id[..8])).unwrap();
+        assert!(!answered.as_array().unwrap().iter().any(|v| v == tail.as_str()), "an ask past the head was settled: {answered}");
+        let _ = fs::remove_dir_all(root);
+    }
+
+    /// Its unit is the (seat, session) answer: past it every view is dropped first, so a room's view holds one answer
+    /// at a bound of 1, and the census names the key and counts answers.
     #[test]
     fn ack_view_answers_are_held_to_chat_ack_view_max() {
+        let views = AckViews::default();
+        let max_slot = std::sync::atomic::AtomicUsize::new(0);
         let (root, store) = scratch("ack-view-max");
         fs::create_dir_all(root.join("global")).unwrap();
         fs::write(root.join("global").join("settings.json"), br#"{"chat.ack_view_max": 1}"#).unwrap();
@@ -1442,13 +1768,13 @@ mod tests {
         fs::write(&path, b"{\"row\":\"r1\",\"seat\":\"alice\",\"state\":\"done\"}\n{\"row\":\"r2\",\"seat\":\"bob\",\"state\":\"done\"}\n").unwrap();
         // A file changed inside the racy window is never kept (statkey::settled).
         std::thread::sleep(std::time::Duration::from_millis(2_100));
-        assert_eq!(recorded(&store, room, "alice", &SessionKey::Every), BTreeSet::from(["r1".to_string()]));
-        assert_eq!(recorded(&store, room, "bob", &SessionKey::Every), BTreeSet::from(["r2".to_string()]));
-        let answers = ack_views().lock().unwrap().get(&path).map(|v| v.2.len());
+        assert_eq!(ack_view_in(&views, &max_slot, &store, room, Some("alice"), &SessionKey::Every).0, BTreeSet::from(["r1".to_string()]));
+        assert_eq!(ack_view_in(&views, &max_slot, &store, room, Some("bob"), &SessionKey::Every).0, BTreeSet::from(["r2".to_string()]));
+        let answers = views.lock().unwrap().get(&path).map(|v| v.2.len());
         assert_eq!(answers, Some(1), "past chat.ack_view_max the kept answers are dropped before the next is kept");
-        let reading = census().into_iter().next().unwrap();
+        let reading = census_in(&views, &max_slot).into_iter().next().unwrap();
         assert_eq!(reading.bound_kind, "chat.ack_view_max");
-        assert!(reading.bound.is_some(), "{reading:?}");
+        assert_eq!(reading.bound, Some(1), "{reading:?}");
         let _ = fs::remove_dir_all(&root);
     }
 
@@ -1603,8 +1929,6 @@ mod tests {
 
     #[test]
     fn the_never_whole_sentence_needs_a_first_row_no_read_shows() {
-        // No rows printed is `had:false` and never `never` (gen3 delivery.py:101: `keep` empty AND a first line that IS shown
-        // but is not whole). A single row over HEAD_BYTES is that case: one printed row, cut before it fits, so `never`.
         let none: Vec<Printed> = Vec::new();
         let got = receipt(&none);
         assert_eq!(
@@ -1630,8 +1954,6 @@ mod tests {
 
     #[test]
     fn only_the_newest_capacity_mode_row_is_owed() {
-        // The head is the text through its `]`, so `[capacity mode hot]` and `[capacity mode cold]` are DIFFERENT heads and
-        // both survive (gen3 _state_head, delivery.py:488). A seat is owed the newest row under the SAME head.
         let mk = |text: &str| {
             json!({"from": "capacity", "text": text})
                 .as_object()

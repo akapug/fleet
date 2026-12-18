@@ -70,18 +70,18 @@ func TestJobTopUsesExactJobFieldAndProject(t *testing.T) {
 			"text": "cores_used=3.5\n",
 		}, nil
 	})
-	reply, err := JobTop(b, "fleet-gen5", "job_abcdef0123456789abcdef01")
+	reply, err := JobTop(b, "fleet", "job_abcdef0123456789abcdef01")
 	if err != nil {
 		t.Fatalf("JobTop: %v", err)
 	}
-	if got["op"] != "job.top" || got["project"] != "fleet-gen5" || got["job"] != "job_abcdef0123456789abcdef01" {
+	if got["op"] != "job.top" || got["project"] != "fleet" || got["job"] != "job_abcdef0123456789abcdef01" {
 		t.Fatalf("unexpected job.top request: %v", got)
 	}
 	top, ok := reply["top"].(map[string]any)
 	if !ok || top["cores_used"] == nil {
 		t.Fatalf("unexpected job.top reply: %v", reply)
 	}
-	if _, err := JobTop(b, "fleet-gen5", ""); err == nil {
+	if _, err := JobTop(b, "fleet", ""); err == nil {
 		t.Fatal("JobTop accepted empty job ID")
 	}
 }
@@ -247,10 +247,8 @@ func TestNodeGCWireShape(t *testing.T) {
 }
 
 func TestFormatBookLineAndMaintLineMatchGen3Parsers(t *testing.T) {
-	// BOOK_LINE parser from fab/bin/fabbook.py:11-12.
 	bookLineRe := regexp.MustCompile(`^BOOKED (\S+)\s+(\S+)\s+holder=(\S+) until .*?\(in (\d+)h(\d+)m\) prio=\S+ book=(\S+)` +
 		`( cores=\d+)?( mem=\d+GB)?( started)?( yielded)?(?:  purpose: (.*))?$`)
-	// Exact regex from scripts/box-booking.py:3135 (consumed by box-booking.py and serve-check.py).
 	maintLineRe := regexp.MustCompile(`^MAINT (\S+)\s+expires in \S+\s+reason: (.*)$`)
 
 	moment := int64(1796800000)

@@ -1,17 +1,6 @@
-//! `fab preread` (gen3 `fleetd/prereadops.py` over `fleetd/prereadstore.py`): a configured council reads one
-//! immutable commit's diff, a different model judges it, and the citation-checked reading is written as a
-//! content-addressed artifact with a native `events.append` receipt. THIS IS NOT A VERDICT.
-//!
-//! Prepare and commit each recheck the signed identity, grant, physical repository binding and exact row tip.
-//! No caller field supplies a model, endpoint, token, configuration path or artifact directory. The calculation
-//! itself (gen3 `fleetd/preread.py`'s readers/judge/citation engine, duty 1's rewrite) is bound once through
-//! [`crate::PrereadCompute`] on `Tasks::open_with_preread`; until a resident binds it the verb still answers —
-//! the run refuses UNKNOWN naming the missing calculation, never `not_implemented`.
 
 mod store;
 
-/// gen3 `fleetd/preread.py`'s `run` — the configured readers/judge/citation calculation the verb binds
-/// through [`crate::PrereadCompute`] (`Tasks::open_with_preread`).
 pub mod engine;
 
 use super::reviewrows::Rows;
@@ -30,16 +19,12 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-/// gen3 `prereadops.USAGE`.
-pub const USAGE: &str = "usage: fab preread <dispatch-id> | --ref SHA --repo PATH [--no-dm] [--json]\nA configured council reads the diff; a different model judges it; citation-checked reading material is written and the recipient notified. THIS IS NOT A VERDICT. Configuration: reviews/preread/preread.json under the resident state root.";
+pub const USAGE: &str = "usage: fab preread <dispatch-id> | --ref SHA --repo PATH [--config PATH] [--no-dm] [--json]\nA configured council reads the diff; a different model judges it; citation-checked reading material is written and the recipient notified. THIS IS NOT A VERDICT. Configuration: reviews/preread/preread.json under the resident state root (or --config PATH).";
 
-/// gen3 `preread.CONFIG_NAME`: the configuration file's name under the native dir.
 pub(super) const CONFIG_NAME: &str = "preread.json";
 /// A pre-read config is a small authored file; the read is bounded like every other native source read.
 const CONFIG_CAP: u64 = 1 << 20;
-/// gen3 `preread.EXAMPLE`: the shipped example the missing-config sentence names.
 const EXAMPLE: &str = "docs/fab/preread-config.example.json";
-/// gen3 `preread.NOT_A_VERDICT`: the marker `facts` bounds its header read at.
 const NOT_A_VERDICT: &str = "THIS IS NOT A VERDICT.";
 
 /// The configured pre-read calculation is [`crate::PrereadCompute`], held per resident on `Tasks`
@@ -52,7 +37,6 @@ fn compute(t: &Tasks, ref_: &str, repo: &Path, subject: &str, cfg: &Value) -> Re
     }
 }
 
-/// A prepare/execute failure: gen3's `ArgumentError` (rc 2) or `Unknown`/`OSError` (rc 1).
 enum Fail {
     Arg(String),
     Unknown(String),
@@ -60,13 +44,31 @@ enum Fail {
 
 type Prep<T> = Result<T, Fail>;
 
-/// `config_path` (gen3 preread.py:133): `<dir>/preread.json`.
 fn config_path(dir: &Path) -> PathBuf {
     dir.join(CONFIG_NAME)
 }
 
-/// `load_config` (gen3 preread.py:144): the config or the one plain sentence naming what is missing. A pre-read
-/// has no endpoint, model or key of its own by construction, so an absent config is not a degraded run.
+/// Resolve the pre-read config path: `<dir>/preread.json` by default, or `--config PATH` when supplied.
+fn resolve_config_path(dir: &Path, override_path: Option<&str>, cwd: Option<&str>) -> Prep<PathBuf> {
+    let Some(raw) = override_path else {
+        return Ok(config_path(dir));
+    };
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(Fail::Arg("--config needs a nonempty path".to_owned()));
+    }
+    let path = Path::new(trimmed);
+    if path.is_absolute() {
+        return Ok(path.to_path_buf());
+    }
+    match cwd.filter(|c| Path::new(c).is_absolute()) {
+        Some(cwd) => Ok(Path::new(cwd).join(path)),
+        None => Err(Fail::Arg(
+            "a relative --config needs an absolute path or caller cwd".to_owned(),
+        )),
+    }
+}
+
 fn load_config(path: &Path) -> Result<Value, String> {
     let p = path.display().to_string();
     if !path.exists() {
@@ -74,8 +76,6 @@ fn load_config(path: &Path) -> Result<Value, String> {
             "no pre-read config at {p} — this verb carries no endpoint, model or key of its own; copy {EXAMPLE} there and edit it"
         ));
     }
-    // gen3 `open(p, encoding="utf-8")`: NotFound already answered above; every other read failure is
-    // gen3's `except (OSError, ValueError)` "did not read", and undecodable bytes its UnicodeError arm.
     let bytes = fleetd_infra::fs::read_no_follow(path, CONFIG_CAP, false)
         .map(|(bytes, _)| bytes)
         .map_err(|e| format!("the pre-read config at {p} did not read: {e}"))?;
@@ -91,7 +91,6 @@ fn load_config(path: &Path) -> Result<Value, String> {
         return Err(format!("the pre-read config at {p} declares no readers"));
     }
     for reader in readers.map(Vec::as_slice).unwrap_or_default() {
-        // gen3 `not reader.get("url") or not reader.get("model")`: Python truthiness, not stringness.
         if !truthy(&reader["url"]) || !truthy(&reader["model"]) {
             return Err(format!(
                 "a reader in the pre-read config at {p} is missing its url or its model"
@@ -137,8 +136,6 @@ fn flag(rest: &mut Vec<String>, flag_: &str) -> Prep<bool> {
     Ok(false)
 }
 
-/// The state root's reviews dir and the legacy fab global dir, as gen3's ownerops composed them:
-/// `Preread(state_root/reviews/preread, ..., legacy_dir=fab_global)`.
 fn dirs(t: &Tasks) -> (PathBuf, PathBuf) {
     (t.state_root().join("reviews").join("preread"), legacy_dir(t.root()))
 }
@@ -167,9 +164,6 @@ pub(super) fn full_tip(text: &str) -> bool {
     (n == 40 || n == 64) && text.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
-/// `Repositories.resolve` (gen3 fleetd/reviewrepo.py:23): the signed project's explicit binding wins; a
-/// single-project estate without bindings may use its canonical registry. Paths identify a repository only by
-/// its common Git directory, so linked lane checkouts stay usable.
 #[allow(clippy::too_many_lines)]
 fn resolve_repo(
     t: &Tasks,
@@ -256,8 +250,6 @@ fn resolve_repo(
             _ => Vec::new(),
         }
     };
-    // gen3 `path = requested or row.repo_root or cwd`, then `isinstance(path, str) and path`: the first TRUTHY
-    // candidate wins, and a truthy non-string (a malformed row's repo_root) refuses rather than falling through.
     let mut raw: Option<Value> = None;
     for candidate in [
         requested.map(Value::from),
@@ -336,7 +328,6 @@ fn resolve_repo(
         if !root_ok {
             return Err(unknown("review row has missing or foreign repository provenance"));
         }
-        // gen3 `if repo_id`: any truthy value must be a selector or an absolute path on this common dir.
         let rid = &row["repo_id"];
         if truthy(rid) {
             let known = rid.as_str().is_some_and(|s| selectors.contains(s));
@@ -352,8 +343,6 @@ fn resolve_repo(
     Ok((path.to_string_lossy().into_owned(), common_str))
 }
 
-/// `prepare` (gen3 prereadops.py:27): resolve the row or the explicit ref+repo, bind the repository, verify the
-/// immutable commit, run the one-time import, and load+check the configuration.
 struct Plan {
     row: Option<Value>,
     ref_: String,
@@ -366,7 +355,6 @@ struct Plan {
 }
 
 fn prepare(t: &Tasks, call: &Call<'_>, args: &[String], cwd: Option<&str>) -> Prep<Plan> {
-    // gen3 pops the token first: the first word when it does not start with '-'.
     let mut rest: Vec<String> = args.to_vec();
     let token = if rest.first().is_some_and(|w| !w.starts_with('-')) {
         Some(rest.remove(0))
@@ -375,6 +363,7 @@ fn prepare(t: &Tasks, call: &Call<'_>, args: &[String], cwd: Option<&str>) -> Pr
     };
     let ref_ = take(&mut rest, "--ref")?;
     let repo = take(&mut rest, "--repo")?;
+    let config = take(&mut rest, "--config")?;
     let no_dm = flag(&mut rest, "--no-dm")?;
     let as_json = flag(&mut rest, "--json")?;
     // `reviewrows._no_rest`: any leftover word (a second positional, a stray flag, or the `--` itself) refuses.
@@ -410,8 +399,6 @@ fn prepare(t: &Tasks, call: &Call<'_>, args: &[String], cwd: Option<&str>) -> Pr
             ));
         }
         let found = hits[0].clone();
-        // gen3 `row.get("tip") or row.get("ref")`: Python truthiness on the raw value; a truthy non-string
-        // survives to the FULL_TIP check and refuses there, exactly as gen3's `not isinstance(ref, str)` does.
         ref_ = Some(if truthy(&found["tip"]) {
             found["tip"].as_str().unwrap_or_default().to_owned()
         } else {
@@ -448,7 +435,8 @@ fn prepare(t: &Tasks, call: &Call<'_>, args: &[String], cwd: Option<&str>) -> Pr
     }
     store::import_once(&shared_store, t.root(), &context, &native_dir, &legacy, current)
         .map_err(Fail::Unknown)?;
-    let cfg = load_config(&config_path(&native_dir)).map_err(Fail::Arg)?;
+    let cfg_path = resolve_config_path(&native_dir, config.as_deref(), cwd)?;
+    let cfg = load_config(&cfg_path).map_err(Fail::Arg)?;
     let judge = cfg["judge"]["model"].as_str().unwrap_or_default();
     if cfg["readers"]
         .as_array()
@@ -478,8 +466,6 @@ fn prepare(t: &Tasks, call: &Call<'_>, args: &[String], cwd: Option<&str>) -> Pr
     })
 }
 
-/// `render` (gen3 preread.py:653): the pre-read file. The `- name: value` header block is the ONE place these
-/// counts are written, and [`facts`] reads them back out of it.
 fn render(result: &Value) -> String {
     let join = |key: &str| -> String {
         result[key]
@@ -633,8 +619,6 @@ fn render(result: &Value) -> String {
     out.join("\n")
 }
 
-/// `facts` (gen3 preread.py:711): the header block of a written pre-read, as {name: value}, or {}. BOUNDED AT THE
-/// HEADER: a finding's own prose can carry a `- name: value` line, so only the text before NOT_A_VERDICT counts.
 fn facts(path: &str) -> Map<String, Value> {
     let mut got = Map::new();
     let Ok(bytes) = fleetd_infra::fs::read_no_follow(Path::new(path), 8192, false).map(|(b, _)| b)
@@ -653,8 +637,6 @@ fn facts(path: &str) -> Map<String, Value> {
     got
 }
 
-/// `coverage_phrase` (gen3 preread.py:726): "read N of M files" from a written header, and NOTHING WAS READ when
-/// N is zero — a file nobody read and a file nobody found anything in are different facts.
 fn coverage_phrase(got: &Map<String, Value>) -> String {
     let get = |key: &str| got.get(key).and_then(Value::as_str).unwrap_or_default();
     let files: i64 = get("files").parse().unwrap_or(-1);
@@ -675,11 +657,7 @@ fn coverage_phrase(got: &Map<String, Value>) -> String {
     }
 }
 
-/// `execute` (gen3 prereadops.py:62): authorize, prepare, calculate outside every store lock, re-authorize,
-/// re-prepare and compare provenance, publish the receipt before exposing the report, then answer or DM.
-/// `pub` so the fixture test drives the verb's own path; the owner dispatch reaches it through `owner::mod`.
 pub fn run(t: &Tasks, call: &Call<'_>, args: &[String]) -> Result<Say, Refusal> {
-    // gen3 ownerops: `fab preread` takes no body, and a cwd only as an absolute string.
     if call.request.get("body").is_some_and(|b| !b.is_null()) {
         return Err(Refusal::with("invalid_request", "fab preread takes no body"));
     }
@@ -704,7 +682,6 @@ pub fn run(t: &Tasks, call: &Call<'_>, args: &[String]) -> Result<Say, Refusal> 
     let mut say = Say::default();
     let ran = (|| -> Result<(), Fail> {
         let plan = prepare(t, call, args, cwd)?;
-        // The calculation runs with no store lock held (gen3 `preread.run` outside `current_identity_scope`).
         let result = compute(t, &plan.ref_, Path::new(&plan.repo), &plan.subject, &plan.cfg)
             .map_err(Fail::Unknown)?;
         // The publication recheck: identity, grant, binding and row tip are read again, and moved
@@ -728,8 +705,6 @@ pub fn run(t: &Tasks, call: &Call<'_>, args: &[String]) -> Result<Say, Refusal> 
         let (path, line) = store::publish(&shared_store, &context, &native_dir, &result, &render)
             .map_err(Fail::Unknown)?;
         if plan.as_json {
-            // gen3 `json.dumps(line, ensure_ascii=False, sort_keys=True)`: the port's spelling is
-            // `dumps_value(.., None, true)` — sorted, Python's default separators (taskmirror/lanes/goalcriteria).
             say.out(&fleetd_infra::pyjson::dumps_value(&line, None, true));
         } else {
             say.out(&format!(
@@ -786,11 +761,6 @@ pub fn run(t: &Tasks, call: &Call<'_>, args: &[String]) -> Result<Say, Refusal> 
     }
 }
 
-/// The verified import snapshot `fab owed` reads (gen3 owedops.py:18-24 through prereadstore.review_rows):
-/// the accepted import's compact projection, never the live ledger and never a second copy of its row map.
-/// When no import receipt exists yet, migration is a native write, not authority implicit in a read —
-/// `events.append` is rechecked first, then `import_once` runs; an error answers UNKNOWN, never an empty
-/// placeholder. The error is the bare reason; `owed_with` says the UNKNOWN.
 pub(crate) fn owed_snapshot(
     t: &Tasks,
     call: &Call<'_>,

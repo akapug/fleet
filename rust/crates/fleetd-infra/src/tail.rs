@@ -110,10 +110,44 @@ impl Tail {
     }
 }
 
-/// The byte offset of a line boundary at or before the first line whose `clock` reads at least `since`: a bisection on an
-/// append-ordered record, O(log size) reads (gen3 proxyusage.seek_offset_stream, agentcost.seek). Each probe skips the
-/// partial line at its midpoint and reads at most `probe` whole lines for one that carries a clock. 0 for a file within one
-/// `grain` or whose lines carry no clock; an error is the caller's to read (gen3's readers start at 0).
+const SEEK_SKIP_BUF_BYTES: usize = 8192;
+
+fn skip_partial_line(file: &mut File) -> io::Result<u64> {
+    let mut buf = [0u8; SEEK_SKIP_BUF_BYTES];
+    let mut skipped = 0u64;
+    loop {
+        match file.read(&mut buf) {
+            Ok(0) => return Ok(skipped),
+            Ok(n) => {
+                if let Some(pos) = buf[..n].iter().position(|&b| b == b'\n') {
+                    return Ok(skipped + pos as u64 + 1);
+                }
+                skipped += n as u64;
+            }
+            Err(ref e) if e.kind() == io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(e),
+        }
+    }
+}
+
+fn skip_line_bufread(reader: &mut impl BufRead) -> io::Result<bool> {
+    loop {
+        let (found, consume) = match reader.fill_buf() {
+            Ok([]) => return Ok(false),
+            Ok(buf) => match buf.iter().position(|&b| b == b'\n') {
+                Some(pos) => (true, pos + 1),
+                None => (false, buf.len()),
+            },
+            Err(ref e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        };
+        reader.consume(consume);
+        if found {
+            return Ok(true);
+        }
+    }
+}
+
 pub fn seek_since(
     file: &mut File,
     size: u64,
@@ -122,18 +156,50 @@ pub fn seek_since(
     probe: usize,
     clock: impl Fn(&[u8]) -> Option<f64>,
 ) -> io::Result<u64> {
+    seek_since_bounded(
+        file,
+        size,
+        since,
+        grain,
+        probe,
+        crate::lines::line_max() as u64,
+        clock,
+    )
+}
+
+fn seek_since_bounded(
+    file: &mut File,
+    size: u64,
+    since: f64,
+    grain: u64,
+    probe: usize,
+    max_line: u64,
+    clock: impl Fn(&[u8]) -> Option<f64>,
+) -> io::Result<u64> {
     let grain = grain.max(1);
+    let max_line = max_line.max(1);
     let mut first_after = |offset: u64| -> io::Result<Option<f64>> {
         file.seek(SeekFrom::Start(offset))?;
-        let mut lines = BufReader::new(&mut *file);
-        let mut raw = Vec::new();
-        if offset > 0 {
-            lines.read_until(b'\n', &mut raw)?;
+        let mut lines = BufReader::with_capacity(SEEK_SKIP_BUF_BYTES, &mut *file);
+        if offset > 0 && !skip_line_bufread(&mut lines)? {
+            return Ok(None);
         }
+        let mut raw = Vec::new();
         for _ in 0..probe {
             raw.clear();
-            if lines.read_until(b'\n', &mut raw)? == 0 || !raw.ends_with(b"\n") {
+            let n = (&mut lines).take(max_line).read_until(b'\n', &mut raw)? as u64;
+            if n == 0 {
                 return Ok(None);
+            }
+            if !raw.ends_with(b"\n") {
+                if n < max_line {
+                    return Ok(None);
+                }
+                raw = Vec::new();
+                if !skip_line_bufread(&mut lines)? {
+                    return Ok(None);
+                }
+                continue;
             }
             if let Some(at) = clock(&raw) {
                 return Ok(Some(at));
@@ -153,9 +219,8 @@ pub fn seek_since(
         return Ok(0);
     }
     file.seek(SeekFrom::Start(lo))?;
-    let mut raw = Vec::new();
-    BufReader::new(&mut *file).read_until(b'\n', &mut raw)?;
-    Ok(lo + raw.len() as u64)
+    let skipped = skip_partial_line(file)?;
+    Ok(lo.saturating_add(skipped))
 }
 
 #[cfg(test)]
@@ -252,5 +317,100 @@ mod hardening_w3_tests {
         symlink(&reg, &sym).unwrap();
         let mut tail = Tail::new(&sym);
         assert_eq!(tail.read(u64::MAX).unwrap().bytes, b"one\ntwo\n");
+    }
+
+    #[test]
+    fn seek_since_bounds_heap_when_skipping_large_partial_lines() {
+        use std::io::Write;
+
+        let scratch = Scratch::new();
+
+        // Case 1: 4 MiB newline-less file must not allocate proportional heap during bisection skip.
+        let no_nl = scratch.0.join("no-newline.bin");
+        let big_size: u64 = 4 << 20;
+        {
+            let mut f = File::create(&no_nl).unwrap();
+            let chunk = vec![b'x'; 64 << 10];
+            for _ in 0..(big_size / (64 << 10)) {
+                f.write_all(&chunk).unwrap();
+            }
+        }
+        let mut f = File::open(&no_nl).unwrap();
+        let (off, peak) = crate::teeth::peak(|| {
+            seek_since(&mut f, big_size, 100.0, 4096, 4, |_| Some(1.0)).unwrap()
+        });
+        assert_eq!(off, 0);
+        assert!(
+            peak < 256 << 10,
+            "seek_since on newline-less 4 MiB file peaked at {peak} bytes (must stay < 256 KiB)"
+        );
+
+        // Case 2: Final partial-line skip at `lo` across ~2 MiB must not allocate proportional heap.
+        let big_partial = scratch.0.join("big-partial.jsonl");
+        let line_len: u64 = 4 << 20;
+        {
+            let mut f = File::create(&big_partial).unwrap();
+            f.write_all(b"20 ").unwrap();
+            let chunk = vec![b'a'; 64 << 10];
+            let mut rem = (line_len as usize) - 4;
+            while rem > 0 {
+                let n = rem.min(chunk.len());
+                f.write_all(&chunk[..n]).unwrap();
+                rem -= n;
+            }
+            f.write_all(b"\n50\n200\n").unwrap();
+        }
+        let total_size = std::fs::metadata(&big_partial).unwrap().len();
+        let mut f = File::open(&big_partial).unwrap();
+        let clock = |line: &[u8]| -> Option<f64> {
+            std::str::from_utf8(line)
+                .ok()?
+                .split_whitespace()
+                .next()?
+                .parse::<f64>()
+                .ok()
+        };
+        // grain = 3 MiB forces bisection to stop with lo = ~2 MiB inside the 4 MiB line,
+        // so the final skip at lo must scan ~2 MiB to land at `line_len` (start of "50\n").
+        let (off, peak) = crate::teeth::peak(|| {
+            seek_since(&mut f, total_size, 100.0, 3 << 20, 4, clock).unwrap()
+        });
+        assert_eq!(off, line_len, "must land on the exact boundary after the 4 MiB line");
+        assert!(
+            peak < 256 << 10,
+            "seek_since final skip across 2 MiB partial line peaked at {peak} bytes (must stay < 256 KiB)"
+        );
+
+        // Case 3: An oversized probed line is bounded by max_line, discarded without heap growth,
+        // and probing continues cleanly onto the next line to preserve bisection accuracy.
+        let over_probe = scratch.0.join("oversized-probe.jsonl");
+        let header_len: u64 = 300 << 10;
+        let giant_line_len: u64 = 256 << 10;
+        {
+            let mut f = File::create(&over_probe).unwrap();
+            let pad = vec![b'h'; (header_len as usize) - 4];
+            f.write_all(b"10 ").unwrap();
+            f.write_all(&pad).unwrap();
+            f.write_all(b"\n").unwrap();
+            let giant = vec![b'z'; (giant_line_len as usize) - 1];
+            f.write_all(&giant).unwrap();
+            f.write_all(b"\n50\n200\n").unwrap();
+        }
+        let total_over = std::fs::metadata(&over_probe).unwrap().len();
+        let mut f = File::open(&over_probe).unwrap();
+        // mid = ~278 KiB lands inside the 300 KiB header; after skipping to header_len,
+        // probe #0 hits the 256 KiB line (> 1 KiB cap), discards it, and probe #1 reads "50\n" (< 100.0)
+        // advancing lo into the header so the final skip lands on exact `header_len`.
+        let (off, peak) = crate::teeth::peak(|| {
+            seek_since_bounded(&mut f, total_over, 100.0, 300 << 10, 4, 1024, clock).unwrap()
+        });
+        assert_eq!(
+            off, header_len,
+            "must skip oversized probed line, read following clock=50, and land on header_len"
+        );
+        assert!(
+            peak < 64 << 10,
+            "seek_since_bounded with 1 KiB line cap over 256 KiB line peaked at {peak} bytes"
+        );
     }
 }

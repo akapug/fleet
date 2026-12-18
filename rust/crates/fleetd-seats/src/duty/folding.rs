@@ -1,15 +1,5 @@
 use super::*;
 
-/// `fleet seat fold <seat> [--dry-run] [--json]` and `fleet seat fold status <seat|job> [--json]`: gen3
-/// `fleetd/seats/fold.py:853-953` — make and check the seat's fold, and (without `--dry-run`) place it beside its source as a
-/// NEW session and record the way back that `fleet seat fold undo` reads (crate::foldplace). The fold is a JOB
-/// (crate::foldjob, gen3 foldjob.py after 5915cee801): it runs in `fleetd fold-child`, a process of its own under
-/// `compaction.fold_child_memory_bytes`, never in the front, and the front first refuses a source whose fold would need more
-/// than that. The verb answers the job's report when it ends inside `compaction.fold_receipt_wait_s`, else a receipt that
-/// `fleet seat fold status` reads. A seat with no transcript, an empty session or an unfoldable one is refused with its own
-/// words, never an empty report. Placement writes into the seat's store, so its caller is admitted first (the seat itself, or
-/// a seats.manage holder: gen3 fold.py:913 `_admit`); a source written inside the racy window is refused (gen3's settled
-/// path; the busy-seat catch-up is not ported).
 pub(super) fn seat_fold(duty: &SeatsDuty, call: &Call<'_>, rest: &[String]) -> CliAnswer {
     const USAGE: &str = "usage: fleet seat fold <seat> [--dry-run] [--switch] [--json]   |   fleet seat fold <seat> --from-session [<id>] [--dry-run] [--json]   |   fleet seat fold status <seat|job> [--json]   |   fleet seat fold undo <seat> [--json]";
     let (rest, from) = crate::foldcarry::take_flag(rest);
@@ -20,7 +10,6 @@ pub(super) fn seat_fold(duty: &SeatsDuty, call: &Call<'_>, rest: &[String]) -> C
     let as_json = flags.contains("--json");
     if words.first().map(String::as_str) == Some("status") {
         return match words.get(1).filter(|_| words.len() == 2) {
-            // A fold job's state, and the seat's switch record beside it (gen3 fold status for the switch).
             Some(key) => {
                 let job = crate::foldjob::Jobs::at(&duty.global_dir).status(key, as_json);
                 match crate::foldswitch::status_lines(&duty.global_dir, key).filter(|_| !as_json) {
@@ -47,7 +36,6 @@ pub(super) fn seat_fold(duty: &SeatsDuty, call: &Call<'_>, rest: &[String]) -> C
         return seat_carry(duty, seat, named, dry, as_json);
     }
     if switch {
-        // gen3 recut (fleetd/seats/recut.py:238-334): one keeper at a time, then the plan.
         if let Some(held) = crate::foldswitch::read(&duty.global_dir, seat).filter(|d| crate::foldswitch::active(Some(d))) {
             let word = |k: &str| held.get(k).and_then(Value::as_str).unwrap_or("None").to_owned();
             return CliAnswer::refuse(1, format!(
@@ -70,8 +58,6 @@ pub(super) fn seat_fold(duty: &SeatsDuty, call: &Call<'_>, rest: &[String]) -> C
         return CliAnswer::refuse(1, format!("fleet seat fold: {seat} names no session{carry}"));
     };
     let settings = DutyHostSettings { global: &duty.global_dir, state_root: &duty.state_root };
-    // The placement binds the source once, by session in the seat's own store, and its settled stamp (gen3
-    // `_placement_target` and `transcript_stamp(require_settled=True)`); a dry run reads the newest copy.
     let placement = if dry {
         None
     } else {
@@ -91,8 +77,8 @@ pub(super) fn seat_fold(duty: &SeatsDuty, call: &Call<'_>, rest: &[String]) -> C
         Ok(limits) => limits,
         Err(err) => return CliAnswer::refuse(1, format!("fleet seat fold: {err}; nothing ran")),
     };
-    // THE FRONT'S GUARD: a source whose fold would need more than the child may hold is refused here, by name, before any
-    // process starts (12-08 22:08Z: a 1.7 GB transcript's dry run, folded in the front, OOM-killed the front's unit).
+    // THE FRONT'S GUARD: a source whose fold would need more than the child may hold is refused here, by name, before
+    // any process starts.
     let source_bytes = match std::fs::symlink_metadata(&path) {
         Ok(meta) => meta.len(),
         Err(err) => return CliAnswer::refuse(1, format!("fleet seat fold: {}: {err}", path.display())),
@@ -100,9 +86,6 @@ pub(super) fn seat_fold(duty: &SeatsDuty, call: &Call<'_>, rest: &[String]) -> C
     if let Err(why) = limits.admit(source_bytes) {
         return CliAnswer::refuse(1, format!("fleet seat fold: refused - {why}; nothing ran"));
     }
-    // The settings map the fold reads twice: the carried seed's standing-grants card (gen3 fold.py `seed_carried`'s
-    // `card_for` slot — "" when the seat has none or the card does not read) and the fold bound below (gen3 fold.py:154
-    // `settings_of`). A settings file that will not read is refused, never folded under a guessed bound.
     let settings_map = match read_settings_map(&duty.global_dir) {
         Err(err) => return CliAnswer::refuse(1, format!("fleet seat fold: {err}")),
         Ok(map) => map,
@@ -111,8 +94,6 @@ pub(super) fn seat_fold(duty: &SeatsDuty, call: &Call<'_>, rest: &[String]) -> C
         Ok(carried) => carried,
         Err(err) => return CliAnswer::refuse(1, format!("fleet seat fold: the seed: {err}")),
     };
-    // The bound gen3 reads for every fold (`fold.py:154` `settings_of`): the setting, else its shipped default. A settings
-    // file that will not read, or a value that is not a whole number, is refused, never folded under a guessed bound.
     let bound = match crate::host::Settings::get(&settings, crate::fold::BOUND_SETTING) {
         Err(err) => return CliAnswer::refuse(1, format!("fleet seat fold: {err}")),
         Ok(v) => match v.as_i64() {
@@ -120,20 +101,39 @@ pub(super) fn seat_fold(duty: &SeatsDuty, call: &Call<'_>, rest: &[String]) -> C
             None => return CliAnswer::refuse(1, format!("fleet seat fold: {} is not a whole number: {v}", crate::fold::BOUND_SETTING)),
         },
     };
-    // The fold's lookback horizon, gen3 `fold.py:146` (`lean_selection_options`) reading `fold.lookback_turns` through
-    // `contextopt.resolve_lookback`: the setting's validated count, else gen3's 50-turn default (`fold.rs`). The job's
-    // knobs carry it to the child as the horizon gen3's selector acts on (sessionfold.py:1665).
-    let lookback_turns = crate::fold::resolve_lookback_turns(&|key: &str| settings_map.get(key).cloned());
+    let seat_role = record.get("role").and_then(Value::as_str);
+    let seat_project = record.get("project").and_then(Value::as_str).or_else(|| record.get("room").and_then(Value::as_str));
+    let setting_lookup = |key: &str| settings_map.get(key).cloned();
+    let lean_options = crate::fold::lean_selection_options(&setting_lookup, seat_role, seat_project);
+    let lookback_turns = lean_options.get("lookback_turns").and_then(Value::as_i64).unwrap_or(crate::fold::DEFAULT_LOOKBACK_TURNS);
+    let expert_pack_max_bytes = crate::fold::expert_pack_max_bytes(&setting_lookup);
 
-    // The newest seconds gen3 reads for every fold beside the bound (`fold.py:154` `settings_of`): the seconds of the
-    // session a fold keeps whole. The same rule: a settings file that will not read, or a value that is not a whole
-    // number, is refused, never folded under a guessed window.
     let keep_recent_s = match crate::host::Settings::get(&settings, crate::fold::KEEP_RECENT_SETTING) {
         Err(err) => return CliAnswer::refuse(1, format!("fleet seat fold: {err}")),
         Ok(v) => match v.as_i64() {
             Some(n) => n,
             None => return CliAnswer::refuse(1, format!("fleet seat fold: {} is not a whole number: {v}", crate::fold::KEEP_RECENT_SETTING)),
         },
+    };
+    let whole = |key: &str| -> Result<i64, String> {
+        match crate::host::Settings::get(&settings, key) {
+            Err(err) => Err(format!("fleet seat fold: {err}")),
+            Ok(v) => v.as_i64().ok_or_else(|| format!("fleet seat fold: {key} is not a whole number: {v}")),
+        }
+    };
+    let (keep_recent_tokens, collapse_after_s) = match (whole(crate::fold::KEEP_RECENT_TOKENS_SETTING), whole(crate::fold::COLLAPSE_AFTER_SETTING)) {
+        (Ok(t), Ok(c)) => (t, c),
+        (Err(why), _) | (_, Err(why)) => return CliAnswer::refuse(1, why),
+    };
+    let beacon_patterns = match crate::host::Settings::words(&settings, crate::fold::BEACON_PATTERNS_SETTING) {
+        Ok(words) => words,
+        Err(err) => return CliAnswer::refuse(1, format!("fleet seat fold: {err}")),
+    };
+    let journal_dir = match crate::host::Settings::words(&settings, crate::fold::JOURNAL_DIRS_SETTING) {
+        Ok(dirs) => dirs.into_iter().next().map_or_else(String::new, |d| {
+            crate::home::expand_tilde(&d, std::path::Path::new(&std::env::var("HOME").unwrap_or_default())).to_string_lossy().into_owned()
+        }),
+        Err(err) => return CliAnswer::refuse(1, format!("fleet seat fold: {err}")),
     };
     // The notice's own values come from the fold that runs (foldprocess overwrites what it is handed), so the job fields
     // here are the parts a fold cannot know: the fold's id and its clock.
@@ -148,18 +148,24 @@ pub(super) fn seat_fold(duty: &SeatsDuty, call: &Call<'_>, rest: &[String]) -> C
     };
     // The child's job (foldchild::answer_for reads exactly these; a placing job also crate::foldplace::Place::of's).
     let mut job = json!({"source": path.to_string_lossy(), "new_id": new_id, "made_at": made_at, "inputs": inputs,
-                         "knobs": {"bound": bound, "lookback_turns": lookback_turns, "keep_recent_s": keep_recent_s}, "carried": carried});
-    // gen3 `work_dir` (fold.py:273, :933): <global>/.state/folds/<session>/<UTC stamp>-<hex>, named for a dry run too: the
-    // child writes the fold it made there as fold-<new session>.jsonl, the file the answer's `out` names.
+                         "knobs": {
+                             "bound": bound,
+                             "lookback_turns": lookback_turns,
+                             "keep_recent_s": keep_recent_s,
+                             "keep_recent_tokens": keep_recent_tokens,
+                             "collapse_after_s": collapse_after_s,
+                             "beacon_patterns": beacon_patterns,
+                             "journal_dir": journal_dir,
+                             "lean_options": lean_options,
+                             "expert_pack_max_bytes": expert_pack_max_bytes,
+                         }, "carried": carried});
     let work_dir = duty.faces_state_dir().join("folds").join(placement.as_ref().map_or(session, |(target, _)| target.session.as_str()))
         .join(format!("{}-{}", iso_utc(now as f64).replace(['-', ':'], ""), new_id.replace('-', "")));
     job["work_dir"] = json!(work_dir.to_string_lossy());
     if let Some((target, stamp)) = &placement {
-        // gen3 `str(setting("sessions.cv_exe") or "")`: an unreadable or empty word leaves the child to refuse by name.
         let cv_exe = crate::host::Settings::text(&settings, "sessions.cv_exe").unwrap_or_default();
         job["place"] = json!(true);
         job["place_dir"] = json!(target.project);
-        // gen3 `stamp[:3]` and `compaction.fold_handoff_max_bytes`: the bound file and its size, and the most it may grow.
         let cap = match crate::host::Settings::count(&settings, "compaction.fold_handoff_max_bytes") {
             Ok(cap) if cap >= 0 => cap,
             Ok(cap) => return CliAnswer::refuse(1, format!("fleet seat fold: compaction.fold_handoff_max_bytes is negative ({cap}); nothing ran")),
@@ -178,16 +184,25 @@ pub(super) fn seat_fold(duty: &SeatsDuty, call: &Call<'_>, rest: &[String]) -> C
     let resumes = crate::foldresume::fold_port(&record).is_none();
     let mover = (switch && !dry).then(|| (duty.sibling(), call.caller_text("name").unwrap_or("caller").to_owned()));
     let work = Box::new(move || {
-        // The switch reads the running work in the job, beside the fold (gen3 `_cut`): both read the whole transcript, and
-        // a live switch refuses before the fold is made when that reading does not name the in-place move.
         let running = switch.then(|| crate::foldswitch::running_background_of(&source, censuses.as_ref()));
+        let isolated = if switch && resumes {
+            match crate::foldswitch::live_isolated_of(&source, censuses.as_ref()) {
+                Ok(list) => list,
+                Err(err) => return CliAnswer::refuse(1, format!("fleet seat fold --switch: {err}; nothing was made")),
+            }
+        } else {
+            Vec::new()
+        };
+        if switch && !dry && !isolated.is_empty() {
+            return switch_deferred(&seat_owned, &old, &isolated, as_json);
+        }
         let answer = runner(&job, &job_limits);
         match (&placement, running, &mover) {
             (Some((target, stamp)), Some(running), Some((duty, by))) => match fold_placed(&global, &seat_owned, target, stamp, &work, &answer, false) {
                 placed if placed.rc != 0 => placed,
                 placed => switch_resume(duty, by, &seat_owned, &old, &new_id, &running, placed, as_json),
             },
-            (_, Some(running), _) => switch_plan(&seat_owned, &old, &new_id, &running, resumes, &answer, as_json),
+            (_, Some(running), _) => switch_plan(&seat_owned, &old, &new_id, &running, resumes, &isolated, &answer, as_json),
             (None, None, _) => fold_report(&seat_owned, &new_id, &made_at, carried.as_deref(), &answer, as_json),
             (Some((target, stamp)), None, _) => fold_placed(&global, &seat_owned, target, stamp, &work, &answer, as_json),
         }
@@ -281,27 +296,40 @@ fn seat_carry(duty: &SeatsDuty, seat: &str, named: Option<String>, dry: bool, as
     fold_job(duty, seat, if dry { "carry-dry" } else { "carry" }, &limits, work, as_json)
 }
 
-/// The switch's dry run (gen3 seats/recut.py:301-331): the fold made and checked in the child, the running work read
-/// beside it, and the plan of the move they choose. With no census of a session's agents here, a fold whose copied work
-/// needs one reads UNKNOWN, as gen3 does without its census: never a zero that would end a process with work in it.
-fn switch_plan(seat: &str, old: &str, new: &str, running: &Result<Option<Vec<crate::foldswitch::Running>>, String>, resumes: bool, answer: &Value, as_json: bool) -> CliAnswer {
+#[allow(clippy::too_many_arguments)]
+fn switch_plan(seat: &str, old: &str, new: &str, running: &Result<Option<Vec<crate::foldswitch::Running>>, String>, resumes: bool, isolated: &[crate::foldswitch::LiveIsolated], answer: &Value, as_json: bool) -> CliAnswer {
     if let Some(why) = answer.get("why").and_then(Value::as_str) {
         return CliAnswer::refuse(1, format!("fleet seat fold --switch: the fold: {why}; nothing was made"));
     }
-    let plan = crate::foldswitch::plan(seat, old, new, running, resumes, answer.get("report"));
+    let plan = crate::foldswitch::plan(seat, old, new, running, resumes, isolated, answer.get("report"));
     if as_json {
         return CliAnswer::out(0, vec![plan.to_string()]);
     }
     CliAnswer::out(0, crate::foldswitch::plan_lines(&plan))
 }
 
-/// The live switch of a Claude seat (owner: "a live fold using /resume"; gen3 fold.py:737-758 `--from`'s request): the
-/// placed fold is resumed by `/resume <fold>` typed into the seat's own pane through the one typer behind `fleet seat
-/// type` (hold gate, empty-box proof, the presence notice-and-stash box of seats.box_grace_s), then the first turn that
-/// re-arms its waiter. A slash command typed while a turn runs is queued to the turn end, so the turn is not cut; the
-/// process is not ended, so its background agents and shells keep running and report into the new session (measured
-/// 11-17/11-18, six of six agents): no keeper is needed. The move is recorded once the lines are typed.
-///
+fn switch_deferred(seat: &str, old: &str, isolated: &[crate::foldswitch::LiveIsolated], as_json: bool) -> CliAnswer {
+    let why = crate::foldswitch::defer_reason(isolated);
+    if as_json {
+        let doc = json!({
+            "seat": seat,
+            "mode": "defer",
+            "deferred": true,
+            "old_session": old,
+            "isolated": isolated,
+            "why": why,
+        });
+        return CliAnswer { lines: vec![doc.to_string()], notes: Vec::new(), rc: 1 };
+    }
+    let mut notes = vec![format!(
+        "fleet seat fold {seat} --switch: deferred - {why}. Nothing was placed, typed, or rewritten; session {old} stays active:"
+    )];
+    for item in isolated {
+        notes.push(format!("  isolated agent {} {} ({}) -> {}", item.agent_id, item.what, item.id, item.worktree_path));
+    }
+    CliAnswer { lines: Vec::new(), notes, rc: 1 }
+}
+
 /// The fold is given the seat's name on disk first ([`title_fold`]).
 #[allow(clippy::too_many_arguments)]
 pub(super) fn switch_resume(duty: &SeatsDuty, by: &str, seat: &str, old: &str, new: &str, running: &Result<Option<Vec<crate::foldswitch::Running>>, String>, placed: CliAnswer, as_json: bool) -> CliAnswer {
@@ -374,7 +402,7 @@ pub(super) fn switch_resume(duty: &SeatsDuty, by: &str, seat: &str, old: &str, n
 fn title_fold(duty: &SeatsDuty, seat: &str, new: &str) -> Result<(), String> {
     use std::io::Write as _;
     let record = duty.register().get_map(seat).map_err(|e| format!("the register did not read: {e}"))?.ok_or("no seat record")?;
-    let Some(title) = start::session_title(duty, seat, &record)? else { return Ok(()) };
+    let Some(title) = start::session_title(&duty.global_dir, seat, &record)? else { return Ok(()) };
     let home = record.get("config_home").and_then(Value::as_str).ok_or("its record names no config home")?;
     let home = std::fs::canonicalize(home).map_err(|e| format!("the seat's config home {home}: {e}"))?.to_string_lossy().into_owned();
     let (_, path) = crate::foldresume::session_transcript(&home, new, None, true).map_err(|e| crate::foldresume::words(&e))?;
@@ -383,10 +411,6 @@ fn title_fold(duty: &SeatsDuty, seat: &str, new: &str) -> Result<(), String> {
         .and_then(|mut file| file.write_all(rows.as_bytes())).map_err(|e| format!("{path}: {e}"))
 }
 
-/// gen3 fold.py:638-663 `_placement_target` for a Claude seat, with the source's stamp now: the session's one regular
-/// transcript in the seat's own store, its project folder, and its identity and size (fold.py:926-928: a native fold is
-/// a busy catch-up, so the stamp need not be settled; the child proves what was appended after it). A family that folds
-/// through a cv port is refused by name: its placement is not ported.
 fn placement_target(record: &Map<String, Value>, home: &str, session: &str) -> Result<(crate::foldresume::Target, crate::foldresume::Stamp), String> {
     use crate::foldresume::{self as fr, words};
     if let Some(port) = fr::fold_port(record) {
@@ -399,11 +423,7 @@ fn placement_target(record: &Map<String, Value>, home: &str, session: &str) -> R
     Ok((target, stamp))
 }
 
-/// A placed fold's answer (gen3 fold.py:1025-1048 `_generated` and :381-438 `summary_lines`): the child's refusal, or the
-/// front's own proof of what was placed (crate::foldplace::certify), the seat's spent fold queue cleared, and the report.
 fn fold_placed(global: &Path, seat: &str, target: &crate::foldresume::Target, stamp: &crate::foldresume::Stamp, work: &Path, answer: &Value, as_json: bool) -> CliAnswer {
-    // gen3 fold.py `make`: a placing fold is the busy-snapshot catch-up (handoff), so its child's refusal says no fold was
-    // certified or sent, and names the work files when the job left any.
     let kept = if work.is_dir() { format!(" (work files: {})", work.display()) } else { String::new() };
     if let Some(why) = answer.get("why").and_then(Value::as_str) {
         let over = if answer.get("over_bound").is_some() { "REFUSED - over its bound: " } else { "" };
@@ -436,8 +456,6 @@ fn fold_placed(global: &Path, seat: &str, target: &crate::foldresume::Target, st
     ])
 }
 
-/// The dry run's answer from the child's: its report (`{report: {records, written}}`), gen3's over-bound refusal (`{why,
-/// over_bound}`: "REFUSED - <numbers>; nothing was made"), or the child's own reason (`{why}`).
 fn fold_report(seat: &str, new_id: &str, made_at: &str, carried: Option<&str>, answer: &Value, as_json: bool) -> CliAnswer {
     let why = answer.get("why").and_then(Value::as_str);
     if let (Some(why), Some(_)) = (why, answer.get("over_bound")) {
@@ -450,7 +468,6 @@ fn fold_report(seat: &str, new_id: &str, made_at: &str, carried: Option<&str>, a
         return CliAnswer::refuse(1, format!("fleet seat fold: the fold's child answered no report: {answer}"));
     };
     let notice = written.last().and_then(|r| r["message"]["content"].as_str()).unwrap_or_default();
-    // gen3 report keys `new_session` and `out` (fold.py:385,437): the fold's id and the file it was written to.
     let out = answer.pointer("/report/out").and_then(Value::as_str);
     if as_json {
         return CliAnswer::out(0, vec![json!({
@@ -469,17 +486,11 @@ fn fold_report(seat: &str, new_id: &str, made_at: &str, carried: Option<&str>, a
 
 const FOLD_UNDO_USAGE: &str = "usage: fleet seat fold undo <seat> [--json]";
 
-/// `fleet seat fold undo <seat> [--json]`: gen3 `fleetd/seats/fold.py:827-855` `_undo` — move the seat's live pane from
-/// the fold it runs back onto the session the fold was made from, by the way back gen3's placement recorded. The live
-/// target is proved first (recovery admits an ERRORED turn), the original is sized against the seat's window, and one
-/// `/resume <original>` is typed under re-proved admission, source bytes, receipt and pane ([`crate::foldresume::request`]).
-/// The fold stays in the store. Nothing is typed when any proof fails, and the refusal says which.
 pub(super) fn seat_fold_undo(duty: &SeatsDuty, call: &Call<'_>, rest: &[String]) -> CliAnswer {
     let settings = DutyHostSettings { global: &duty.global_dir, state_root: &duty.state_root };
     seat_fold_undo_on(duty, call, rest, &|name| crate::host::host_of(&settings, name))
 }
 
-/// The pane host a name builds (gen3 `hosts.named`): the registry's in production, a test's own in its teeth.
 pub type HostOf<'a> = &'a dyn Fn(&str) -> Result<Box<dyn crate::host::PaneHost>, crate::host::HostError>;
 
 /// [`seat_fold_undo`] over the pane hosts `hosts` builds, as [`seat_type_on`] is `fleet seat type` over a given host.
@@ -501,7 +512,6 @@ pub fn seat_fold_undo_on(duty: &SeatsDuty, call: &Call<'_>, rest: &[String], hos
     }
 }
 
-/// The undo itself (fold.py:827-850), answering `(the fold left, the original resumed)` or gen3's words for the refusal.
 fn fold_undo(duty: &SeatsDuty, call: &Call<'_>, seat: &str, hosts: HostOf<'_>) -> Result<(String, String), String> {
     use crate::foldresume::{self as fr, words};
     use crate::host::Settings;
@@ -518,9 +528,6 @@ fn fold_undo(duty: &SeatsDuty, call: &Call<'_>, seat: &str, hosts: HostOf<'_>) -
     let back = fr::way_back(&duty.global_dir, seat, &target).map_err(|e| words(&e))?;
     let destination = fr::project_transcript(&target.project, &target.home, &back).map_err(|e| words(&e))?;
     let dest_stamp = fr::transcript_stamp(&destination, None).map_err(|e| words(&e))?;
-    // gen3 resumes a Code Mode original only into a window it proves started in Code Mode (fold.py:212-245
-    // `can_resume_code_mode`, unported): with no such proof here a Code Mode original is kept, a refusal where gen3
-    // might resume, never a resume gen3 would refuse.
     if fr::transcript_mode(&destination, &back).map_err(|e| words(&e))? == Some(true) {
         return Err(fr::CODE_MODE_RESUME_REFUSAL.to_owned());
     }
@@ -534,12 +541,7 @@ fn fold_undo(duty: &SeatsDuty, call: &Call<'_>, seat: &str, hosts: HostOf<'_>) -
     Ok((target.session, back))
 }
 
-/// The production [`crate::foldresume::Verbs`]: each read is the owning module's, over this duty's home; the live
-/// process's resolved window is the autocompact gauge's own reader ([`crate::autocompact::process_window`]). A gauge's
-/// verbs hold the one census its call walked (`held`), so a non-fresh census read does not walk /proc again per seat.
-/// The reads gen5 does not carry answer `None`, named here: an owner prompt in the transcript
-/// (presence.owner_prompted_at; `fleet seat type` reads none either), a ported family's adapter proof
-/// (foldport.live_target_record), and the lead's held-seat notice (holdtell.tell: the refusal reaches the caller).
+/// The production [`crate::foldresume::Verbs`]: each read is the owning module's, over this duty's home; the live process's resolved window is the autocompact gauge's own reader ([`crate::autocompact::process_window`]).
 struct FoldVerbs<'a> {
     duty: &'a SeatsDuty,
     hosts: HostOf<'a>,
@@ -597,7 +599,6 @@ impl crate::foldresume::Verbs for FoldVerbs<'_> {
         }
     }
     fn hook_turn(&self, session: &str, config_home: &str) -> Option<String> {
-        // The one free port of state.py hook_turn (gather::session_hook_turn, which atrest reads too); an unread bound is None.
         let bound = |key: &str| crate::host::Settings::number(&self.settings, key).ok();
         let record = Map::from_iter([("config_home".to_owned(), json!(config_home))]);
         let tail = bound("seats.transcript_tail_bytes")? as u64;

@@ -40,9 +40,6 @@ func TestQuietPlacementReachesOnlyAFabdNamingTheFeature(t *testing.T) {
 	}
 }
 
-// A keeper part's expect.speeds_milli (FAB_EXPECT_SPEEDS) reaches only a fabd whose hello names ExpectSpeeds. An old fabd
-// refuses any expect member but wall_s and replace_x_milli (fabd/server.py _expect before expect-speeds/1); this one does
-// the same, so a client released before its fabd must have the part accepted there, its wall declared alone.
 func TestExpectSpeedsReachOnlyAFabdNamingTheFeature(t *testing.T) {
 	for _, tc := range []struct {
 		name     string

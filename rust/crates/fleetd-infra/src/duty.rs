@@ -8,13 +8,8 @@
 use serde_json::{json, Map, Value};
 use std::time::{Duration, Instant};
 
-/// The op that carries the CLI's words (gen3 `cli.run`); the front routes it by its first words, not by the op.
 pub const WORDS_OP: &str = "cli.run";
 
-/// The one member of an answer whose duty wrote its data as JSON text, because the text's bytes are the contract: gen3's
-/// key order and Python's escapes, which a `serde_json` map (sorted, unescaped) cannot keep, and which a client that prints
-/// the raw data (`fleet chat meld contests --json`) shows. The front writes the text as the data, byte for byte
-/// (fleetd-front wire.rs `encode`); a reader inside the process reads it back with [`plain`].
 pub const RAW_DATA: &str = "\u{0}raw-json";
 
 /// An answer's data written as JSON text: `{RAW_DATA: text}`.
@@ -38,9 +33,6 @@ pub fn plain(data: Value) -> Value {
     }
 }
 
-/// The member of an answer's data naming work its duty staged for that answer alone (gen3 fleetd/server.py:1368-1382, the
-/// `_after` a hook body's result carries). The front takes it out before the write, writes the answer, and then hands it
-/// back through [`Duty::settled`] saying whether the whole answer was written. The caller never sees it.
 pub const SETTLE: &str = "\u{0}settle";
 
 /// Whether one request writes: a duty's classifier for a route the table marks `writes_by_request`.
@@ -75,13 +67,7 @@ pub trait Duty: Send + Sync {
     /// The ops this duty answers. Each must be a handler row of this duty in the route table, and no other duty may
     /// name it, or the front refuses to start.
     fn ops(&self) -> &[&'static str];
-    /// The `cli.run` verbs this duty answers, each the first words of a CLI ledger row naming this duty (`q`,
-    /// `capacity`). Such a call reaches `call` with op [`WORDS_OP`] and its `words` ([`Call::words`]).
-    /// The caller-environment names this duty reads for one call (gen3 `ctx.peer_env`, fleetd/seats/ops.py `peer_facts`),
-    /// and no other. The front reads only these from the kernel's peer, when it runs as the connection's uid, and hands
-    /// them as the request's `env`, for any op this duty answers (cli.run's words, or a keyless op such as duty 2's
-    /// `seat.restore`, which reads `env`'s presence as the front's proof of a same-uid caller); a route that asks for it
-    /// names no `env` in its fields, so a client never sets it. Empty (the default) hands none.
+    /// The `cli.run` verbs this duty answers, each the first words of a CLI ledger row naming this duty (`q`, `capacity`).
     fn caller_env(&self, _request: &Map<String, Value>) -> &'static [&'static str] {
         &[]
     }
@@ -99,10 +85,6 @@ pub trait Duty: Send + Sync {
     /// thread: past `call.deadline` the caller was answered `handler_deadline`, and the answer is kept only for a retry
     /// that carries the same attempt. A panic answers `internal_error` and is never kept.
     fn call(&self, call: &Call<'_>) -> Result<Value, Refusal>;
-    /// The classifier for `op`, when the route table marks it `writes_by_request` (one route, several verbs: gen3
-    /// `Handler.writes`), and for [`WORDS_OP`] when this duty answers verbs. Every other route's answer is the table's
-    /// `mutating`. No default: a duty that answers such an op and gives no classifier refuses the front's start, so a
-    /// write can never silently skip the attempts memo that makes its retry join the first run.
     fn writes(&self, op: &str) -> Option<Writes>;
     /// Seal background admission before the front waits for anything. No I/O or joins here:
     /// `stop` may run late or be skipped, and must not extend this absolute deadline.
@@ -112,21 +94,16 @@ pub trait Duty: Send + Sync {
     /// The front is serving: its socket is bound and its phase says ready. A duty that held work back so the start
     /// never waits on it (a clock's first runs) starts it now. The front calls it once, right after it says ready.
     fn serving(&self) {}
-    /// The work this duty staged under `token` (its answer's [`SETTLE`] member), once the front has tried to write that
-    /// answer: `delivered` when the whole answer was written to the caller's socket, false when the write failed. That a
-    /// write succeeded is not proof the caller read it, only the boundary gen3 settles at. Called at most once a token;
-    /// an answer the front never wrote (past its deadline) is never settled, so a duty bounds what it holds.
+    /// The work this duty staged under `token` (its answer's [`SETTLE`] member), once the front has tried to write that answer: `delivered` when the whole answer was written to the caller's socket, false when the write failed.
     fn settled(&self, _token: &str, _delivered: bool) {}
-    /// Whether the warm state this duty's answers read is loaded (its indexes and folds, saved across a restart and
-    /// rebuilt only for what changed). The front asks after it says ready and marks its phase record `warm` once every
-    /// duty says so (gen3 fleetd/ready.py `publish_warm`). A duty with no warm state is warm from its start.
+    /// Whether the warm state this duty's answers read is loaded (its indexes and folds, saved across a restart and rebuilt only for what changed).
     fn warm(&self) -> bool {
         true
     }
     /// The duty's long-lived in-memory structures, each with its entries, heap bytes and bound (the heap census the front
     /// writes every `fleetd.heap_census_s`). A duty that holds nothing between calls reports nothing. A reading takes
     /// the structure's lock only as long as it counts, and a heavy walk runs on the census thread, never a caller's.
-    #[cfg(target_os = "linux")]
+    #[cfg(unix)]
     fn census(&self) -> Vec<crate::heap::Reading> {
         Vec::new()
     }
@@ -145,9 +122,7 @@ pub trait Roster: Send + Sync {
     /// be read (UNKNOWN, never "no one").
     fn known(&self, name: &str) -> Option<bool>;
 
-    /// The enrolled SEAT's stored label for `name` (casefold match; an identity with no seat_id is not a seat):
-    /// Some(Some(label)), Some(None) when no seat has that name, None when the roster could not be read (UNKNOWN).
-    /// gen3 `seatauth.enrolled_label`. The default answers from [`Roster::known`] for a roster that holds only seats.
+    /// The enrolled SEAT's stored label for `name` (casefold match; an identity with no seat_id is not a seat): Some(Some(label)), Some(None) when no seat has that name, None when the roster could not be read (UNKNOWN).
     fn seat_label(&self, name: &str) -> Option<Option<String>> {
         self.known(name).map(|k| k.then(|| name.to_owned()))
     }
@@ -156,10 +131,6 @@ pub trait Roster: Send + Sync {
     /// This grants no mutation capability. A roster without the live binding cannot confirm it.
     fn current_seat(&self, _caller: &Value) -> bool { false }
 
-    /// Whether `caller`, the row the front attested when the key proved itself, holds `capability` NOW, read from the
-    /// live identity store in this call (gen3 `Store._authorize` inside the read's own transaction, `storage.py:720-755`):
-    /// a key revoked, a session ended, an incarnation retired or a project moved to another team since the proof refuses
-    /// `AUTH_DENIED`, before any answer. The row is never the authority. A roster with no live store refuses: fail closed.
     fn authorize(&self, caller: &Value, capability: &str) -> Result<(), Refusal> {
         self.with_authorized(caller, capability, &mut || {})
     }
@@ -193,7 +164,6 @@ pub trait Roster: Send + Sync {
 pub struct Call<'a> {
     pub op: &'a str,
     pub request: &'a Map<String, Value>,
-    /// The proved caller's identity row (gen3's context), or None for an unauthenticated call.
     pub caller: Option<&'a Value>,
     pub roster: &'a dyn Roster,
     pub deadline: Instant,
@@ -225,11 +195,6 @@ impl Call<'_> {
         self.caller_text("session_id")
     }
 
-    /// The seat the caller's key proves, by NAME: the identity row's `name`, held only beside a `seat_id` (gen3
-    /// `context.get("name") if context.get("seat_id") else None`, fleetd/hooks/store/ops.py and taskread.py). The
-    /// `seat_id` is the identity store's key for the seat, a fresh id (fleetd-seats identity/store/write.rs), never its
-    /// name, so nothing keyed, labelled or authorized by seat reads it. A key with no seat (a unit's, an administrator's)
-    /// proves none, and neither does a seat row with no name.
     pub fn seat(&self) -> Option<&str> {
         self.caller_text("seat_id").filter(|s| !s.trim().is_empty())?;
         self.caller_text("name").map(str::trim).filter(|s| !s.is_empty())
@@ -247,8 +212,6 @@ pub fn words(request: &Map<String, Value>) -> Option<Vec<String>> {
     (!words.is_empty()).then_some(words)
 }
 
-/// What a `cli.run` verb answers, in the shape gen3's client prints (client/cmd/fleet/seat.go `cliAnswer`): stdout
-/// lines, stderr notes, and the exit code.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct CliAnswer {
     pub lines: Vec<String>,
@@ -278,10 +241,6 @@ impl CliAnswer {
         json!({"lines": self.lines, "notes": self.notes, "rc": self.rc})
     }
 
-    /// gen3 `as_help` (fleetd/seats/verbs.py:110-122), which cli.run applies to every verb's answer whose words ask for
-    /// help (ops.py:1242): asked-for help is not an error. A usage refusal (exit 2) becomes its text on stdout at exit 0:
-    /// parse's own "<flag> asks for usage" words are dropped, a blank line or one ending in `:` goes, and a line carrying
-    /// `usage:` keeps it and what follows. Any other answer, and any call that did not ask for help, is kept as it is.
     pub fn as_help(self, words: &[String]) -> CliAnswer {
         if self.rc != 2 || !crate::argv::asks_help(words) {
             return self;
@@ -301,7 +260,6 @@ impl CliAnswer {
     }
 }
 
-/// gen3's `re.sub(r"\s*(?:--help|-h) asks for usage", "", line)`: every such phrase and the whitespace before it.
 fn drop_help_ask(line: &str) -> String {
     let mut out = line.to_owned();
     for phrase in ["--help asks for usage", "-h asks for usage"] {
@@ -356,10 +314,8 @@ mod tests {
         assert!(!selected.admits("PATH") && !selected.admits("tmpdir"));
     }
 
-    /// gen3 fleetd/seats/verbs.py:110-122 `as_help` on the shapes it meets: a parse refusal, a multi-line usage, a line
-    /// past which nothing is usage, an answer that is not exit 2, and a call that never asked.
     #[test]
-    fn as_help_is_gen3s_reading_of_asked_for_help() {
+    fn as_help_is_priors_reading_of_asked_for_help() {
         let refusal = CliAnswer::refuse(2, "fleet x: --help asks for usage\nusage: fleet x [--json]".into());
         let refusal = CliAnswer { notes: refusal.notes[0].split('\n').map(str::to_owned).collect(), ..refusal };
         assert_eq!(refusal.clone().as_help(&w(&["--help"])), CliAnswer::out(0, w(&["usage: fleet x [--json]"])));

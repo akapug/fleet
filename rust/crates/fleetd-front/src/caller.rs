@@ -1,12 +1,3 @@
-//! Who is asking a hook call: the kernel's peer of the connection (SO_PEERCRED's pid), its environment and working
-//! directory read through /proc, the same process on both sides of the read (gen3 fleetd/hooks/policy.py `read_caller`,
-//! and gen3's Rust front, which read them for every native hook call and named them in `hook.after`'s `env` and `cwd`).
-//! A hook call carries no proof: the seat it speaks for, its home and its cwd are this read (FLEET_CHAT_NAME, HOME, ...),
-//! never members of its request, so the front reads them and hands them to the hook engine (duty 6) beside the call.
-//!
-//! Same process: gen3 holds a pidfd across the read and signals it 0 after. The front keeps to safe code and compares the
-//! process's start time (/proc/<pid>/stat field 22) before and after instead: a pid reused between the two reads names a
-//! process that started later, so the read is refused as gen3 refuses a pidfd whose process has gone.
 
 use fleetd_infra::account::{self, Account};
 use fleetd_infra::shell::normpath;
@@ -15,7 +6,6 @@ use std::ffi::OsString;
 use std::io;
 use std::path::{Path, PathBuf};
 
-/// Why a caller could not be read, in gen3's words (`the caller cannot be read: <exception name>`).
 #[derive(Debug, PartialEq, Eq)]
 pub struct Unreadable(pub &'static str);
 
@@ -27,13 +17,10 @@ pub struct Caller {
 }
 
 impl Caller {
-    /// Gen3 `fleetd/fleethome.py:resolve`: an explicit name is absolute and lexically normalized;
-    /// the default is `expanduser("~")/.fleet` verbatim, before any realpath comparison.
     pub fn fleet_home(&self, uid: u32) -> Option<PathBuf> {
         self.fleet_home_with(uid, account::home)
     }
 
-    /// Whether the caller names this exact estate, not merely a path inside it (gen3 `policy.ours`).
     pub fn is_under(&self, home: &Path, uid: u32) -> bool {
         self.fleet_home(uid)
             .is_some_and(|asked| same_home(&asked, home, real_home))
@@ -116,74 +103,121 @@ fn same_home(asked: &Path, resident: &Path, realpath: impl Fn(&Path) -> Option<S
 }
 
 fn real_home(path: &Path) -> Option<String> {
-    // Gen3 realpath interprets a relative *default* (relative HOME) in the resident's cwd.
-    // Explicit relative names already used the peer cwd in `fleet_home`.
     let absolute = std::path::absolute(path).ok()?;
     fleetd_hooks::facts::realpath(absolute.to_str()?).ok()
 }
 
 /// Read the process at `pid`: its environment and cwd, or why not.
+#[cfg(not(target_os = "macos"))]
 pub fn read(pid: i32) -> Result<Caller, Unreadable> {
     if pid <= 0 {
         return Err(Unreadable("ProcessLookupError"));
     }
-    let proc_dir = format!("/proc/{pid}");
-    let before = started(&proc_dir).map_err(|e| named(&e))?;
-    let raw = std::fs::read(format!("{proc_dir}/environ")).map_err(|e| named(&e))?;
-    let cwd = std::fs::read_link(format!("{proc_dir}/cwd")).map_err(|e| named(&e))?;
-    if started(&proc_dir).map_err(|e| named(&e))? != before {
+    #[cfg(target_os = "linux")]
+    {
+        read_proc_dir(&format!("/proc/{pid}"))
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        if pid == std::process::id() as i32 {
+            let cwd = std::env::current_dir().map_err(|e| named(&e))?;
+            let mut env = Map::new();
+            for (k, v) in std::env::vars_os() {
+                env.insert(
+                    k.to_string_lossy().into_owned(),
+                    Value::String(v.to_string_lossy().into_owned()),
+                );
+            }
+            return Ok(Caller {
+                env,
+                cwd: cwd.to_string_lossy().into_owned(),
+            });
+        }
+        Err(Unreadable("FileNotFoundError"))
+    }
+}
+
+/// Read the process at `pid`: its environment and cwd via XNU `PROC_PIDTBSDINFO` /
+/// `PROC_PIDVNODEPATHINFO` / `KERN_PROCARGS2`, or why not.
+#[cfg(target_os = "macos")]
+pub fn read(pid: i32) -> Result<Caller, Unreadable> {
+    let Some(pid_u32) = u32::try_from(pid).ok().filter(|&p| p > 0) else {
         return Err(Unreadable("ProcessLookupError"));
+    };
+    let (cwd, pairs) = fleetd_infra::proc::process_cwd_and_env(pid_u32).map_err(|e| named(&e))?;
+    let mut env = Map::new();
+    for (name, value) in pairs {
+        env.insert(name, Value::String(value));
     }
     Ok(Caller {
-        env: environ(&raw),
+        env,
         cwd: cwd.to_string_lossy().into_owned(),
     })
 }
 
-/// The names `keep` admits from the environment of the process at `pid`, read for a `cli.run` verb that reads its
-/// caller's environment (gen3 fleetd/seats/ops.py:334-336 `peer_facts` over procs.py:257 `read_environ`). None, and no
-/// word of why, when it cannot be read: no process, a reused pid (the start-time bracket of [`read`]), an empty environ
-/// (gen3 reads an exec's empty window as unread), or a process whose effective uid is not `uid`, the connection's
-/// SO_PEERCRED uid (gen3's read of another uid's environ fails with EACCES, and it hands the verb no env). Values the
-/// filter drops are never copied out of the read buffer.
+#[cfg(not(target_os = "macos"))]
 pub fn env_of(pid: i32, uid: u32, keep: impl Fn(&str) -> bool) -> Option<Map<String, Value>> {
     if pid <= 0 {
         return None;
     }
-    let proc_dir = format!("/proc/{pid}");
-    let before = started(&proc_dir).ok()?;
-    // fail-open-allow: FAIL-CLOSED: an unread peer hands duty 14 no env, which `notify` reads as gen3's None caller env (ops.py:334-336)
-    let status = std::fs::read_to_string(format!("{proc_dir}/status")).ok()?;
-    if effective_uid(&status) != Some(uid) {
-        return None;
+    #[cfg(target_os = "linux")]
+    {
+        let proc_dir = format!("/proc/{pid}");
+        let before = started(&proc_dir).ok()?;
+        let status = std::fs::read_to_string(format!("{proc_dir}/status")).ok()?;
+        if effective_uid(&status) != Some(uid) {
+            return None;
+        }
+        let raw = std::fs::read(format!("{proc_dir}/environ")).ok()?;
+        if raw.is_empty() || started(&proc_dir).ok()? != before {
+            return None;
+        }
+        let mut env = Map::new();
+        for row in raw.split(|b| *b == 0) {
+            let Some(eq) = row.iter().position(|b| *b == b'=') else {
+                continue;
+            };
+            let name = String::from_utf8_lossy(&row[..eq]);
+            if keep(&name) {
+                let value = String::from_utf8_lossy(&row[eq + 1..]).into_owned();
+                env.insert(name.into_owned(), Value::String(value));
+            }
+        }
+        Some(env)
     }
-    // fail-open-allow: FAIL-CLOSED: an unread peer hands duty 14 no env, which `notify` reads as gen3's None caller env (ops.py:334-336)
-    let raw = std::fs::read(format!("{proc_dir}/environ")).ok()?;
-    if raw.is_empty() || started(&proc_dir).ok()? != before {
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (uid, keep);
+        None
+    }
+}
+
+/// The names `keep` admits from the environment of the process at `pid` on macOS, verified against
+/// `uid` and bracketed by `PROC_PIDTBSDINFO` start time.
+#[cfg(target_os = "macos")]
+pub fn env_of(pid: i32, uid: u32, keep: impl Fn(&str) -> bool) -> Option<Map<String, Value>> {
+    let pid_u32 = u32::try_from(pid).ok().filter(|&p| p > 0)?;
+    let pairs = fleetd_infra::proc::process_env_for_uid(pid_u32, uid).ok()?;
+    if pairs.is_empty() {
         return None;
     }
     let mut env = Map::new();
-    for row in raw.split(|b| *b == 0) {
-        let Some(eq) = row.iter().position(|b| *b == b'=') else {
-            continue;
-        };
-        let name = String::from_utf8_lossy(&row[..eq]);
+    for (name, value) in pairs {
         if keep(&name) {
-            let value = String::from_utf8_lossy(&row[eq + 1..]).into_owned();
-            env.insert(name.into_owned(), Value::String(value));
+            env.insert(name, Value::String(value));
         }
     }
     Some(env)
 }
 
 /// The effective uid in /proc/<pid>/status (`Uid:` real, effective, saved, filesystem).
+#[cfg(any(target_os = "linux", test))]
 fn effective_uid(status: &str) -> Option<u32> {
     let uids = status.lines().find_map(|l| l.strip_prefix("Uid:"))?;
     uids.split_whitespace().nth(1)?.parse().ok()
 }
 
-/// `NAME=value` rows split on NUL; a row with no `=` is skipped, as gen3 skips it. Bytes that are not UTF-8 are read
-/// lossily (gen3's fsdecode keeps them as surrogates, which JSON cannot carry either).
+#[cfg(any(target_os = "linux", test))]
 fn environ(raw: &[u8]) -> Map<String, Value> {
     let mut env = Map::new();
     for row in raw.split(|b| *b == 0) {
@@ -196,10 +230,28 @@ fn environ(raw: &[u8]) -> Map<String, Value> {
     env
 }
 
+#[cfg(target_os = "linux")]
+fn read_proc_dir(proc_dir: &str) -> Result<Caller, Unreadable> {
+    let before = started(proc_dir).map_err(|e| named(&e))?;
+    let raw = fleetd_infra::fs::read_regular(Path::new(&format!("{proc_dir}/environ")))
+        .map_err(|e| named(&e))?;
+    let cwd = std::fs::read_link(format!("{proc_dir}/cwd")).map_err(|e| named(&e))?;
+    if started(proc_dir).map_err(|e| named(&e))? != before {
+        return Err(Unreadable("ProcessLookupError"));
+    }
+    Ok(Caller {
+        env: environ(&raw),
+        cwd: cwd.to_string_lossy().into_owned(),
+    })
+}
+
 /// The process's start time in clock ticks since boot (/proc/<pid>/stat field 22, counted after the command's closing
 /// parenthesis, which may itself hold spaces).
+#[cfg(target_os = "linux")]
 fn started(proc_dir: &str) -> io::Result<u64> {
-    let stat = std::fs::read_to_string(format!("{proc_dir}/stat"))?;
+    let bytes = fleetd_infra::fs::read_regular(Path::new(&format!("{proc_dir}/stat")))?;
+    let stat = String::from_utf8(bytes)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
     let rest = stat.rsplit_once(')').map(|(_, rest)| rest).unwrap_or("");
     rest.split_whitespace()
         .nth(19)
@@ -207,7 +259,6 @@ fn started(proc_dir: &str) -> io::Result<u64> {
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "stat has no start time"))
 }
 
-/// The name gen3's except clause would print for this error.
 fn named(e: &io::Error) -> Unreadable {
     Unreadable(match e.kind() {
         io::ErrorKind::NotFound => "FileNotFoundError",
@@ -362,5 +413,37 @@ mod tests {
         assert_eq!(env.get("B").and_then(Value::as_str), Some("x=y"));
         assert_eq!(env.get("C").and_then(Value::as_str), Some(""));
         assert_eq!(env.len(), 3);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn started_refuses_symlinked_proc_stat() {
+        let base = std::env::temp_dir().join(format!("g5-caller-stat-link-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let real_dir = base.join("real");
+        let link_dir = base.join("linked");
+        std::fs::create_dir_all(&real_dir).unwrap();
+        std::fs::create_dir_all(&link_dir).unwrap();
+        let outside = base.join("outside-stat");
+        // 22 fields: pid (comm) state + 19 whitespace fields; field index 19 after ')' is starttime (999).
+        std::fs::write(&outside, "123 (cmd) S 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 999 20\n").unwrap();
+        std::fs::copy(&outside, real_dir.join("stat")).unwrap();
+        assert_eq!(started(real_dir.to_str().unwrap()).unwrap(), 999);
+
+        std::os::unix::fs::symlink(&outside, link_dir.join("stat")).unwrap();
+        let err = started(link_dir.to_str().unwrap());
+        assert!(err.is_err(), "started() must refuse a symlinked /proc/<pid>/stat: {err:?}");
+
+        // Also prove read_proc_dir refuses a symlinked /proc/<pid>/environ.
+        let env_dir = base.join("env-linked");
+        std::fs::create_dir_all(&env_dir).unwrap();
+        std::fs::copy(&outside, env_dir.join("stat")).unwrap();
+        let outside_env = base.join("outside-environ");
+        std::fs::write(&outside_env, b"SECRET=1\0").unwrap();
+        std::os::unix::fs::symlink(&outside_env, env_dir.join("environ")).unwrap();
+        std::os::unix::fs::symlink(&base, env_dir.join("cwd")).unwrap();
+        let env_err = read_proc_dir(env_dir.to_str().unwrap());
+        let _ = std::fs::remove_dir_all(&base);
+        assert_eq!(env_err.err(), Some(Unreadable("OSError")), "read_proc_dir must refuse symlinked environ");
     }
 }

@@ -1,9 +1,5 @@
 //! Duty 6: hooks engine + rule host (TS rules kept).
 //!
-//! The decision seam accepts a whole-hook judgment or an unresolved evaluation.
-//! The bound hosted adapter separately selects a hosted batch from server policy;
-//! batch answers do not settle the hook. See `docs/duty6-hooks.md` for the Gen3 source map.
-//!
 //! Unsafe code is denied everywhere here. The exception is the QuickJS embedding (`quickjs`): each FFI function or
 //! block is allowed alone and says why.
 
@@ -20,20 +16,27 @@ pub mod adapters;
 pub mod deferral;
 pub mod afterpool;
 pub mod apart;
+mod away_ending;
 pub mod calibrate;
 pub mod chains;
 pub mod chatdelivery;
+pub mod door_index;
 pub mod door_store;
 pub mod duty;
+pub mod editcheck;
 pub mod effects;
 pub mod facts;
 pub mod friction;
 pub mod friction_record;
+mod ghosttip;
+mod heldwall;
 pub mod holds;
+pub mod hooktext;
 pub mod host;
 pub mod hosted;
 pub mod hubcost;
 pub mod inject;
+mod inject_format;
 pub mod pinned;
 pub mod pinnedlane;
 pub mod ownerbackfill;
@@ -50,6 +53,8 @@ pub mod tailmeter;
 pub mod throughput;
 pub mod transcript_tail;
 pub mod verbs;
+#[cfg(test)]
+mod away_inject_27_tests;
 #[cfg(test)]
 mod hook_p95_cure_tests;
 
@@ -137,7 +142,6 @@ impl Event {
         }
     }
 
-    /// Gen3 events whose policy refusal is rendered as a harness gate.
     pub const fn is_gate(self) -> bool {
         matches!(self, Self::PreToolUse | Self::Stop)
     }
@@ -180,8 +184,6 @@ pub struct Call {
     harness_words: PeerEnviron,
     /// A live Stop's reads record (`settle::stopreads`): its fact readers tap what they answer into it.
     stop_reads: Option<std::sync::Arc<settle::stopreads::ReadsRec>>,
-    /// After-work a fact reader stages for this call (gen3's `caller.after` from inside a fact, as `compaction.for_hook`
-    /// marks a carried fold consumed): it rides the answer's settlement and runs only once the answer has left.
     staged: std::sync::Arc<std::sync::Mutex<Vec<effects::ValidatedEffect>>>,
     /// The seat and harness session the front proved for this call's key ([`Bound`]); none for an unsigned client.
     bound: Option<Bound>,
@@ -214,9 +216,6 @@ impl fmt::Debug for PeerEnviron {
 impl Call {
     pub fn decode(event: Event, payload: &[u8]) -> Result<Self, InputError> {
         let payload: Object = json::decode(payload).map_err(InputError::Payload)?;
-        // A falsy name (null, "", false, 0, [], {}) is no name: gen3 reads it as the call's PreToolUse
-        // (fleetd-rulehost/src/facts.rs Scalars::from_payload, `truthy`), and its fixture case
-        // payload/empty-event-is-pretooluse refuses through the rule. Only a name that says another event mismatches.
         if let Some(name) = payload.get("hook_event_name").filter(|name| truthy(name)) {
             if name.as_str() != Some(event.as_str()) {
                 return Err(InputError::EventMismatch);
@@ -252,22 +251,14 @@ impl Call {
             "GH_CONFIG_DIR",
             "FLEET_CHAT_NAME",
             "MELD_CHAT_NAME",
-            // The seat a launch declares beside its chat name (gen3 `fleetd/seats/identity.py`: "its FLEET_SEAT or
-            // FLEET_CHAT_NAME env"); the fact readers' seat resolution reads it (facts/seat.rs `seat_of`), as the
-            // PreCompact enrichment already does through the same name in `harness_words`.
             "FLEET_SEAT",
             // The seat's declared role (e.g. `lead`, `hubkeeper`), read by hub-load-guard.
             "FLEET_SEAT_ROLE",
-            // The chat duty's own folder when a launch names it (gen3 chatread/_home.py), read by the chat-dir facts.
             "FLEET_CHAT_DIR",
-            // A Stop's primary room (gen3 `room_of_payload`): the launch's room, else the checkout PWD names.
             "FLEET_CHAT_ROOM",
             "MELD_CHAT_ROOM",
             "PWD",
-            // A power-compact seat's own opt-in (gen3 powercompact.enabled reads it from the caller, crate::powercompact).
             "FLEET_POWER_COMPACT",
-            // The caller's command search path: gen3-fence resolves a bare `fab` on it, as the shell will, to tell gen3's
-            // client from gen5's (rules/gen3_fence.ts). A list of directories, no credential.
             "PATH",
         ];
         self.peer_environ = Some(PeerEnviron(

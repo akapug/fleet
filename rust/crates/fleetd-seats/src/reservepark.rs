@@ -1,11 +1,8 @@
-//! The kernel source that parks the seats of a pool at its HARD reserve, and ends that park when a reading shows room
-//! (gen3 fleetd/bones/reservepark.py, mounted at :285 as `Tick("reserve-park", bones.reserve_park.look_s)`).
-//!
-//! THE CLASS (Ember 2026-11-23, the Z.ai GLM Coding Plan). A plan another owner's agent also lives on carries a share that
-//! is never ours to draw: `capacity.hard_reserve` (`family=PCT`). The burn modes cut lanes to zero at it, but zero CHILD
-//! lanes still leaves the seat's own turn drawing. So at or under the reserve every seat that spends the pool RESTS here,
-//! through the one rest writer `fleet seat rest` and the owner's door use (`wake::rest`); when a reading shows the pool
-//! above its reserve again, the rest THIS consumer wrote is ended and the seat relaunched.
+//! THE CLASS. A plan another owner's agent also lives on carries a share that is never ours to draw:
+//! `capacity.hard_reserve` (`family=PCT`). The burn modes cut lanes to zero at it, but zero CHILD lanes still
+//! leaves the seat's own turn drawing. So at or under the reserve every seat that spends the pool RESTS here,
+//! through the one rest writer `fleet seat rest` and the owner's door use (`wake::rest`); when a reading shows the
+//! pool above its reserve again, the rest THIS consumer wrote is ended and the seat relaunched.
 //!
 //! AN UNREAD METER IS NEVER ROOM. A pool whose reading is UNKNOWN ends no park; a seat already parked stays parked, and the
 //! seat named in `capacity.hard_reserve_page` is paged once per unread episode.
@@ -13,16 +10,6 @@
 //! WHAT IS NEVER DONE. Another hand's rest is never written over and never ended (`ours`). The consumer's own record,
 //! `<fleet global>/.state/reserve-park.json`, names each seat it parked and the family that parked it, so a restart
 //! re-derives the same plan and never rests twice or ends a stranger's rest. `fleet q reserve-park` reads the projection.
-//!
-//! THE READING. gen3 reads each hard-reserve family's pools itself (`capacity._pools` + `reserve_state`). In gen5 the pools
-//! are the planner's (duty 10), whose verdict per family is the modes ledger (`planner.modes_ledger`, gen3's
-//! `<state>/capacity-modes.jsonl`): its newest row per family names RESERVED at the reserve (gen5 modes.rs `reserve`, the
-//! same `capacity.hard_reserve` + `capacity.hard_reserve_margin_pct` rule), UNKNOWN when the pool did not read (UNREAD
-//! here), any other mode above it (ROOM). A family with no row is UNREAD, never room.
-//!
-//! NOT BOUND IN GEN5 YET, and said: the shared at-rest door that ends the parked seat's turn (gen3 `restlive.at_rest` with
-//! `interrupt=True`, an Escape then the freezer) needs a pane host; each park event says `at_rest` "no seat domain is bound
-//! here, so the rest record alone holds this seat", gen3's own unbound answer.
 
 use crate::bodies::{family_word, on, read_record, text, words, keep_record, Emitted, Pass, Seams, Setting, Tick};
 use crate::wake::rest::{self, RestRecord};
@@ -58,8 +45,6 @@ pub fn ours(rec: &RestRecord) -> bool {
     rec.by == BY && rec.because.starts_with("hard reserve ")
 }
 
-/// Did another hand end THIS park (gen3 `_waived`): our rest for `entry`, ended by someone not this consumer at or after
-/// the park began. Then the seat runs on that hand's word until the reserve episode ends.
 fn waived(rec: Option<&RestRecord>, entry: Option<&Value>) -> bool {
     let (Some(rec), Some(entry)) = (rec, entry.and_then(Value::as_object)) else { return false };
     let began = entry.get("at").and_then(Value::as_f64).unwrap_or(0.0);
@@ -85,13 +70,9 @@ pub enum Act {
 
 pub type Step = (Act, String, String, String);
 
-/// What to do this pass (gen3 `plan`, PURE): the steps and the families to page as unread. `states` is each hard-reserve
-/// family's reading, `seats` every seat record, `rested` what this consumer parked (`{seat: {family, at}}`), `current(seat)`
-/// the seat's rest record as the three-way reader answers it, `spends(seat, family)` whether the seat draws that pool.
-///
-/// A REST THAT IS OVER IS NO PARK (11-26): the file keeps an ended rest, and a plan that read any record of ours as live
-/// adopted a park nobody held. A RESERVED family rests every seat that holds no live rest, unless another hand ended this
-/// very park (`waived`).
+/// A REST THAT IS OVER IS NO PARK: the file keeps an ended rest, and a plan that read any record of ours as live
+/// adopted a park nobody held. A RESERVED family rests every seat that holds no live rest, unless another hand
+/// ended this very park (`waived`).
 pub fn plan(states: &Readings, seats: &[SeatRow], rested: &Map<String, Value>, current: &dyn Fn(&str) -> Reader<RestRecord>,
             now: f64, spends: &dyn Fn(&SeatRow, &str) -> bool) -> (Vec<Step>, Vec<(String, String)>) {
     let (mut steps, mut pages) = (Vec::new(), Vec::new());
@@ -391,8 +372,7 @@ fn read_modes_last_raw(path: &Path) -> Result<BTreeMap<String, (u64, Value)>, St
     Ok(last_raw)
 }
 
-/// Each hard-reserve family's reading from the planner's modes ledger (module doc, THE READING). Err: the ledger did not
-/// read, so every family is unknown and nothing is planned (gen3: nothing read is nothing done).
+/// Each hard-reserve family's reading from the planner's modes ledger (module doc, THE READING).
 pub fn readings(global: &Path, s: &Setting) -> Result<Readings, String> {
     let mut out = Readings::new();
     for w in words(s, "capacity.hard_reserve") {
@@ -556,7 +536,6 @@ fn query(state: &ReserveParkState, _args: &[String], _now: f64) -> Vec<String> {
     state.query()
 }
 
-/// Mount the reserve park's Tick and `fleet q reserve-park` (gen3 `mount`).
 pub fn mount(bones: &Bones, duty: Arc<SeatsDuty>, seams: Seams) -> Result<(), String> {
     let state = Arc::new(Mutex::new(ReserveParkState::default()));
     crate::bodies::project(bones, "reserve-park", "seats parked at their pool's hard reserve until a reading shows room (capacity.hard_reserve)",

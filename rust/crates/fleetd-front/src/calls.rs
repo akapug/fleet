@@ -1,8 +1,3 @@
-//! A duty's body, run off the connection's thread so the caller is answered at its deadline (`handler_deadline`)
-//! whatever the body does, and the attempts memo (client/PROTOCOL.md "Attempts", gen3 fleetd/server.py `Attempts`): a
-//! write a client retries carries one `attempt` on every try, and the tries share one run. A try that finds its key
-//! running joins that run; one that finds it finished reads its answer from the memo. A body that panicked is not kept,
-//! so a try after it runs again. Another caller, op or request under a reused attempt is its own write.
 
 use fleetd_infra::duty::Refusal;
 use serde_json::Value;
@@ -82,7 +77,16 @@ impl Attempts {
         verb: Option<String>,
         start: impl FnOnce() -> Result<Arc<Run>, Refusal>,
     ) -> Result<(Arc<Run>, bool), Refusal> {
-        let now = Instant::now();
+        self.run_noted_at(Instant::now(), key, verb, start)
+    }
+
+    fn run_noted_at(
+        &self,
+        now: Instant,
+        key: Key,
+        verb: Option<String>,
+        start: impl FnOnce() -> Result<Arc<Run>, Refusal>,
+    ) -> Result<(Arc<Run>, bool), Refusal> {
         let mut memo = lock_unpoison(&self.memo);
         memo.prune(now, self.keep, self.keep_for);
         if let Some((_, answer)) = memo.done.get(&key) { return Ok((Run::ended(Some(answer.clone())), false)); }
@@ -117,10 +121,13 @@ impl Attempts {
 
     /// The started run for `key` ended: keep its answer, unless its body panicked.
     pub fn finished(&self, key: &Key, ended: &Ended) {
+        self.finished_at(Instant::now(), key, ended);
+    }
+
+    fn finished_at(&self, now: Instant, key: &Key, ended: &Ended) {
         let mut memo = lock_unpoison(&self.memo);
         memo.running.remove(key);
         if let Some(answer) = ended {
-            let now = Instant::now();
             if memo.done.insert(key.clone(), (now, answer.clone())).is_some() { memo.order.retain(|k| k != key); }
             memo.order.push_back(key.clone());
             memo.prune(now, self.keep, self.keep_for);
@@ -171,12 +178,12 @@ mod tests {
         a.finished(&key("1"), &None);
         let (_, started) = a.run(key("1"), || Ok(Arc::new(Run::default()))).unwrap();
         assert!(started, "a panicked run is not kept");
+        let t0 = Instant::now();
         let aged = Attempts::new(8, Duration::from_millis(1));
-        aged.run(key("x"), || Ok(Arc::new(Run::default()))).unwrap();
-        aged.finished(&key("x"), &Some(Ok(json!(1))));
-        std::thread::sleep(Duration::from_millis(5));
+        aged.run_noted_at(t0, key("x"), None, || Ok(Arc::new(Run::default()))).unwrap();
+        aged.finished_at(t0, &key("x"), &Some(Ok(json!(1))));
         assert!(
-            aged.run(key("x"), || Ok(Arc::new(Run::default())))
+            aged.run_noted_at(t0 + Duration::from_millis(5), key("x"), None, || Ok(Arc::new(Run::default())))
                 .unwrap()
                 .1,
             "past its age"
@@ -189,12 +196,12 @@ mod tests {
         assert_eq!(a.oldest_running_attempt(), None);
         let k1: Key = ("p".into(), "cli.run".into(), "a1".into(), "d1".into());
         let k2: Key = ("p".into(), "chat.redact".into(), "a2".into(), "d2".into());
-        let (_r1, s1) = a.run_noted(k1.clone(), Some("gate".into()), || Ok(Arc::new(Run::default()))).unwrap();
+        let t0 = Instant::now();
+        let (_r1, s1) = a.run_noted_at(t0, k1.clone(), Some("gate".into()), || Ok(Arc::new(Run::default()))).unwrap();
         assert!(s1);
-        std::thread::sleep(Duration::from_millis(20));
-        let (_r2, s2) = a.run_noted(k2.clone(), None, || Ok(Arc::new(Run::default()))).unwrap();
+        let (_r2, s2) = a.run_noted_at(t0 + Duration::from_millis(20), k2.clone(), None, || Ok(Arc::new(Run::default()))).unwrap();
         assert!(s2);
-        let oldest = a.oldest_running_attempt_at(Instant::now() + Duration::from_secs(10)).expect("oldest present");
+        let oldest = a.oldest_running_attempt_at(t0 + Duration::from_secs(10)).expect("oldest present");
         assert_eq!(oldest.running, 2);
         assert_eq!(oldest.op, "cli.run");
         assert_eq!(oldest.verb.as_deref(), Some("gate"));
@@ -231,16 +238,15 @@ mod hardening_tests {
 
     #[test]
     fn hardening_refinishing_front_key_does_not_pin_expired_entries_behind_it() {
+        let t0 = Instant::now();
         let attempts = Attempts::new(8, Duration::from_millis(25));
         let k1 = hkey("k1");
         let k2 = hkey("k2");
-        attempts.finished(&k1, &Some(Ok(json!(1))));
-        attempts.finished(&k2, &Some(Ok(json!(2))));
-        std::thread::sleep(Duration::from_millis(15));
-        attempts.finished(&k1, &Some(Ok(json!(11))));
-        std::thread::sleep(Duration::from_millis(15));
+        attempts.finished_at(t0, &k1, &Some(Ok(json!(1))));
+        attempts.finished_at(t0, &k2, &Some(Ok(json!(2))));
+        attempts.finished_at(t0 + Duration::from_millis(15), &k1, &Some(Ok(json!(11))));
         let (_, started) = attempts
-            .run(k2, || Ok(Arc::new(Run::default())))
+            .run_noted_at(t0 + Duration::from_millis(30), k2, None, || Ok(Arc::new(Run::default())))
             .unwrap();
         assert!(
             started,

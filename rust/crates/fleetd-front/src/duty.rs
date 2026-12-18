@@ -23,11 +23,6 @@ const FRONT_VERBS: [&str; 27] = [
     "slice-limits", "w0 validate", "w0 dry-round",
 ];
 
-/// `cli.run` words no CLI ledger row holds, as gen3's verb table answers them (fleetd/seats/ops.py `table`'s `run`,
-/// its last two answers): the bare call is the usage, any other word is not served here; both exit 2 and write nothing.
-/// Gen3 reached it on every front: the Python front's `cli.run`, and the Rust front's bridge to fleetd/cliverb.py.
-/// At the ledger pin b0f0e5a8: fleetd/seats/ops.py:1344 (no words) and :1371 (`%r` of the first word), rc 2 from
-/// fleetd/seats/verbs.py:106 `refused`.
 fn unrouted_words(words: &[String]) -> CliAnswer {
     match words.first() {
         None => CliAnswer::refuse(2, "usage: fleet <verb> [args]".into()),
@@ -91,7 +86,8 @@ fn front_words_write(request: &Map<String, Value>) -> bool {
         Some(&"projects") => words.contains(&"--apply"),
         Some(&"harness") => crate::harness::writes(&words[1..]),
         Some(&"undo") => crate::undo::writes(&words[1..]),
-        Some(&"who" | &"fleet" | &"tuning" | &"costprobe" | &"transcript" | &"search" | &"capabilities" | &"fixedtext" | &"loop" | &"claude-changes" | &"capsule" | &"cmd" | &"proc") => false,
+        Some(&"fleet") => fleetd_seats::fleet::writes(&words[1..]),
+        Some(&"who" | &"tuning" | &"costprobe" | &"transcript" | &"search" | &"capabilities" | &"fixedtext" | &"loop" | &"claude-changes" | &"capsule" | &"cmd" | &"proc") => false,
         _ => words.contains(&"--apply"),
     }
 }
@@ -105,7 +101,6 @@ pub struct FrontDuty {
     chat_dir: PathBuf,
     /// The release the front runs from: `fleet claude-changes` reads its writer modules, routes and shim.
     release_root: Option<PathBuf>,
-    /// The transcript folds `fleet loop` holds across calls (gen3 `Folds`, `loop.cache_max` at once).
     loops: Arc<crate::contextloop::LoopMount>,
     sharedff: Arc<crate::sharedff::SharedFfPass>,
     proxy_ticker: Option<crate::proxyusage::ProxyUsageTicker>,
@@ -132,6 +127,7 @@ impl FrontDuty {
             global.to_path_buf(),
             state_root.to_path_buf(),
         ));
+        crate::proxyusage::publish_proxy_usage_meter(&proxy_meter);
         let proxy_ticker = Some(crate::proxyusage::ProxyUsageTicker::start(
             proxy_meter,
             global.to_path_buf(),
@@ -154,8 +150,6 @@ impl FrontDuty {
         }
     }
 
-    /// `fleet ship mode [set]` (fleetd_store::settings::shipmode, gen3 fleetd/seats/ops.py `ship`) over the fleet settings
-    /// product and the composition's two registry sources (fleetd_store::registry_bindings::registry_paths).
     fn ship(&self, args: &[String], caller: Option<&Value>) -> CliAnswer {
         let product = self.fleet_settings.get_or_init(|| fleetd_store::SettingsDuty::new(&self.global).fold().get("fleet").cloned());
         let Some(product) = product.as_ref() else {
@@ -165,8 +159,6 @@ impl FrontDuty {
         shipmode::serve_caller(args, product, &projection, &authored, caller)
     }
 
-    /// `fleet models` (fleetd_store::settings::models, gen3 fleetd/seats/ops.py `models`) over the same fleet settings product
-    /// `fleet ship mode` writes, each write admitted per key as the caller's authority.
     fn models(&self, args: &[String], caller: Option<&Value>) -> CliAnswer {
         let product = self.fleet_settings.get_or_init(|| fleetd_store::SettingsDuty::new(&self.global).fold().get("fleet").cloned());
         let Some(product) = product.as_ref() else {
@@ -175,8 +167,6 @@ impl FrontDuty {
         fleetd_store::settings::models::serve_caller(args, product, caller)
     }
 
-    /// `fleet utilization` (crate::utilization), its routing page posted from `fab-alarm` through duty 9's writer over the
-    /// front's chat store, signed when the front has a machine key (gen3 ops.py's poster).
     fn utilization(&self, args: &[String]) -> fleetd_infra::duty::CliAnswer {
         let (global, root) = (self.global.clone(), self.state_root.clone());
         let poster = move |text: &str, room: &str| -> bool {
@@ -264,15 +254,12 @@ impl Duty for FrontDuty {
                     let by = call.caller_text("name").unwrap_or("");
                     return crate::projects::answer(&self.state_root, &self.global, &words, call.request.get("cwd").and_then(Value::as_str), by);
                 }
-                // `fleet who` and `fleet fleet` (gen3 fleetd/seats/verbs.py `census_rows`, `composition`): the census read lives in
-                // fleetd-seats; the front serves the verbs (their ledger rows name duty 1) and returns the answer unchanged.
                 if words.first().map(String::as_str) == Some("who") {
                     return Ok(self.seats.who(&words[1..]).to_value());
                 }
                 if words.first().map(String::as_str) == Some("fleet") {
-                    return Ok(self.seats.fleet(&words[1..]).to_value());
+                    return Ok(self.seats.fleet(Some(call), &words[1..]).to_value());
                 }
-                // The verbs whose body is another crate's pass or gen3's consolidation text (crate::verbs).
                 let rest = words.get(1..).unwrap_or_default();
                 match words.first().map(String::as_str) {
                     Some("slice-limits") => return Ok(crate::verbs::slice_limits(rest).to_value()),
@@ -283,28 +270,23 @@ impl Duty for FrontDuty {
                     }
                     Some("costprobe") => return Ok(crate::verbs::costprobe(rest).to_value()),
                     Some("models") => return Ok(self.models(rest, call.caller).to_value()),
-                    // `fleet throughput` (gen3 fleetd/throughputverbs.py): the launched-job reflex over this front's state root.
                     Some("throughput") => {
                         let now = fleetd_infra::time::UtcTimestamp::now().map_or(0.0, fleetd_infra::time::UtcTimestamp::as_unix_f64);
                         return Ok(fleetd_hooks::throughput::serve(&self.state_root, rest, now).to_value());
                     }
-                    // `fleet capabilities` (gen3 fleetd/capabilityverb.py): the probe reads the caller's own PATH and flags.
                     Some("capabilities") => {
                         let env: std::collections::BTreeMap<String, String> = call.request.get("env").and_then(Value::as_object)
                             .map(|m| m.iter().filter_map(|(k, v)| Some((k.clone(), v.as_str()?.to_owned()))).collect()).unwrap_or_default();
                         return Ok(crate::capabilities::serve(rest, &env).to_value());
                     }
-                    // `fleet fixedtext` (gen3 fleetd/fixedtext.py): the caller's homes, as the front read them, over the roster.
                     Some("fixedtext") => {
                         let env: Option<std::collections::BTreeMap<String, String>> = call.request.get("env").and_then(Value::as_object)
                             .map(|m| m.iter().filter_map(|(k, v)| Some((k.clone(), v.as_str()?.to_owned()))).collect());
                         return Ok(crate::fixedtext::serve(&self.chat_dir, &self.state_root, env.as_ref(), rest).to_value());
                     }
-                    // `fleet claude-changes` (gen3 fleetd/claudewrites.py): every change fleet makes in a Claude home here.
                     Some("claude-changes") => {
                         return Ok(crate::claudewrites::serve(&self.global, &self.state_root, self.release_root.as_deref(), rest).to_value());
                     }
-                    // `fleet loop` (gen3 fleetd/contextloop.py): one seat's context loop from its own transcript.
                     Some("loop") => {
                         let estate = crate::contextloop::LoopEstate {
                             fleet_global: self.global.clone(),
@@ -314,15 +296,10 @@ impl Duty for FrontDuty {
                         };
                         return Ok(crate::contextloop::answer(&estate, rest).to_value());
                     }
-                    // `fleet index cap` (gen3 fleetd/indexcap.py): the MEMORY.md budget actuator.
                     Some("index") => return Ok(crate::indexcap::answer(&self.global, rest).to_value()),
-                    // `fleet capsule` (gen3 fleetd/sessions/verbs.py `capsule_verb`): a session's era on HEAD.
                     Some("capsule") => return Ok(crate::capsule::serve(&self.global, &self.state_root, rest).to_value()),
-                    // `fleet cmd` (gen3 fleetd/sessions/verbs.py `cmd_verb`): the pasteable resume line.
                     Some("cmd") => return Ok(crate::cmd::serve(&self.global, &self.state_root, rest).to_value()),
-                    // `fleet proc env` (gen3 fleetd/seats/verbs.py `proc_env`): allowlisted environment values of a pid.
                     Some("proc") => return Ok(crate::proc::serve(&self.global, &self.state_root, rest).to_value()),
-                    // `fleet harness` (gen3 fleetd/harness.py): the metaharness probe and the pane/worktree custody reads.
                     Some("harness") => {
                         let env = call.request.get("env").and_then(Value::as_object);
                         let stdin = call.request.get("stdin").and_then(Value::as_str);
@@ -338,13 +315,11 @@ impl Duty for FrontDuty {
                         )
                         .to_value());
                     }
-                    // `fleet undo` (gen3 fleetd/actuator_verbs.py): the owner's undo door over three receipt books.
                     Some("undo") => {
                         return Ok(crate::undo::serve(&self.global, &self.state_root, call.caller, rest).to_value())
                     }
                     Some("transcript") => return Ok(crate::verbs::transcript(rest).to_value()),
                     Some("search") => return Ok(crate::verbs::search(rest).to_value()),
-                    // `fleet launch` (gen3 verbs.py `launch_spec`): the seats' start, refusing under its own name.
                     Some("launch") => return self.seats.launch(call, &words),
                     Some("now") => {
                         let caller = call.caller_text("name");
@@ -403,9 +378,6 @@ fn register_loops(heap: &HeapCensus, loops: &Arc<crate::contextloop::LoopMount>)
     }
 }
 
-/// `session.whoami`: the proved caller, echoed (gen3 fleetd/sessionops.py): identity, never tenancy. Each optional
-/// member only when attested; `env_seat` is the caller's own claim, echoed. A claim that is not a string (null reads as
-/// absent) is unreadable.
 fn whoami(caller: &Value, call: &Call<'_>) -> Result<Value, Refusal> {
     let mut data = json!({"principal_id": caller["principal_id"]});
     for (out, from) in [
@@ -462,10 +434,13 @@ pub struct Unrouted {
     pub duty: Option<u8>,
 }
 
-/// Gen3's Go client (`go/client/cmd/fleet/route.go:206-207`) sends single-word `landmeter` and `landlease`
-/// over `cli.run`, while the CLI ledger holds `land meter` and `land lease` under duty 4. Normalize those two
-/// spellings for routing so both the patched kept client and unpatched gen3 clients reach `LandDuty`.
 fn canonical_cli_words(words: &[String]) -> std::borrow::Cow<'_, [String]> {
+    if words.len() > 4 && words[..4] == ["q", "compat", "fleet", "q"] {
+        let mut out = Vec::with_capacity(words.len() - 3);
+        out.push("q".to_owned());
+        out.extend_from_slice(&words[4..]);
+        return std::borrow::Cow::Owned(out);
+    }
     let sub = match words.first().map(String::as_str) {
         Some("landlease") => "lease",
         Some("landmeter") => "meter",
@@ -479,13 +454,8 @@ fn canonical_cli_words(words: &[String]) -> std::borrow::Cow<'_, [String]> {
 }
 
 impl Registry {
-    /// The one words router: the duty the longest CLI ledger verb the words begin with names answers them, if it is
-    /// plugged and claims a verb they begin with, else `not_implemented` naming that duty; nothing ran. Words no row
-    /// holds, and no words, are duty 1's own: the front answers them as gen3's verb table does (`unrouted_words`).
+    /// The one words router: the duty the longest CLI ledger verb the words begin with names answers them, if it is plugged and claims a verb they begin with, else `not_implemented` naming that duty; nothing ran.
     pub fn route_words(&self, request: &Map<String, Value>) -> Result<&Served, Unrouted> {
-        // gen3 fleetd/seats/ops.py `cli_run`, its two checks in order and their details (run at gen3, fab
-        // job_36ac3dbd7b454d677e07efce): words a list of strings (empty is the usage, below); cwd, session and stdin
-        // absent, null or strings.
         let invalid = |detail: &str| Unrouted {
             refusal: Refusal::with("invalid_request", detail),
             duty: None,
@@ -652,11 +622,7 @@ mod tests {
         }
     }
 
-    /// A running /bin/cat whose entire environment is `env`, for a test that reads it as a peer through caller::env_of, handed
-    /// over only once it has echoed a line. spawn returns when the child's exec releases the old memory, before the kernel
-    /// has laid out the new one's environment: read then, /proc/<pid>/environ is empty, and env_of answers None by design
-    /// (gen3 reads an exec's empty window as unread). The lands of 12-10 01:28Z and 01:46Z went red on exactly that read
-    /// ("synthetic same-uid peer read"); a cat that has echoed is running its own code, so its exec is done.
+    /// A running /bin/cat whose entire environment is `env`, for a test that reads it as a peer through caller::env_of, handed over only once it has echoed a line.
     fn synthetic_peer(env: &Map<String, Value>) -> std::process::Child {
         use std::io::{BufRead, Write};
         let mut command = std::process::Command::new("/bin/cat");
@@ -700,15 +666,14 @@ mod tests {
         assert_eq!(unread, 0, "{unread} of 512 synthetic peers read as unread (an exec still in flight)");
     }
 
-    /// Every CLI ledger verb duty 14 owns is claimed by a composed duty-14 duty or named in fleetd_actuators::UNSERVED with
-    /// why, never both and never neither: a word the ledger routes to duty 14 that nothing claims and nothing lists is the
-    /// dark word this census exists for (`fleet reflex` and `fleet superfan` answered not_implemented on 12-09 with no
-    /// reason anywhere). A listed word's refusal says its why.
+    /// Every CLI ledger verb duty 14 owns is claimed by a composed duty-14 duty or named in fleetd_actuators::UNSERVED
+    /// with why, never both and never neither: a word the ledger routes to duty 14 that nothing claims and nothing
+    /// lists is the dark word this census exists for. A listed word's refusal says its why.
     #[test]
     fn every_duty14_ledger_verb_is_claimed_or_named_unserved() {
         use std::collections::{BTreeMap, BTreeSet};
         use std::os::unix::fs::DirBuilderExt;
-        let base = std::env::temp_dir().join(format!("gen5-d14-census-{}", std::process::id()));
+        let base = std::env::temp_dir().join(format!("current-d14-census-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
         let (global, state_root) = (base.join("_global"), base.join("state-root"));
         let chat_dir = state_root.join("chat");
@@ -753,7 +718,7 @@ mod tests {
     fn launch_plugin_forwarding_reaches_both_exec_routes_but_not_pane_starts() {
         use std::os::unix::fs::PermissionsExt;
         use std::time::Duration;
-        let root = std::env::temp_dir().join(format!("gen5-launch-plugin-forwarding-{}", std::process::id()));
+        let root = std::env::temp_dir().join(format!("current-launch-plugin-forwarding-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         let global = root.join("_global");
         let state = root.join("state");
@@ -853,7 +818,6 @@ mod tests {
             ("fleet seat launch", front.seats.as_ref() as &dyn Duty, vec!["seat", "launch", "plugins"]),
         ] {
             let (answer, request, names) = ask(duty, &words, Some(&peer));
-            // Gen3 _plugin_dirs removes its own folders from the inherited list and appends wanted folders once.
             let expected = format!("/synthetic/orca/view:{}", carry.display());
             let actual = apply_exec(&answer, &peer);
             if actual != expected || !names.admits("CLAUDE_CODE_PLUGIN_DIRS") || names.admits("UNRELATED_SYNTHETIC") {
@@ -872,9 +836,6 @@ mod tests {
             let (plain, unavailable, _) = ask(duty, &plain_words, None);
             assert!(!unavailable.contains_key("env"), "unreadable/absent peer is UNKNOWN, not known-empty");
             assert_eq!(apply_exec(&plain, &peer), peer["CLAUDE_CODE_PLUGIN_DIRS"].as_str().unwrap(), "F1 no-managed-plugin guard");
-            // An unread shell is UNKNOWN for a seat that LOADS a folder too: the exec spec cannot put ours ahead of a list it
-            // never saw, so it must not set the name at all (gen3 _start_for:2035 files it as `prepend`, which launch_spec's
-            // exec_env never carries). Setting it would replace Orca's agent view with the carry folder alone.
             let (loads_unknown, _, _) = ask(duty, &words, None);
             let orca_only = json!({"CLAUDE_CODE_PLUGIN_DIRS": "/synthetic/orca/view"}).as_object().unwrap().clone();
             let kept = apply_exec(&loads_unknown, &orca_only);
@@ -893,8 +854,9 @@ mod tests {
                 failures.push(format!("{label}: a successful empty peer read must stay distinct from UNKNOWN"));
             }
             assert_eq!(apply_exec(&empty, &empty_peer), "", "a known-empty shell stays empty");
-            for (seat, expected, activate) in [("adopted-only", adopted_only, false),
-                ("adopted-carry", adopted_with_carry.as_str(), true), ("family-overlay", family_only, false)] {
+            let adopted_expect = format!("{}:{}", carry.display(), adopted_only);
+            for (seat, expected, activate) in [("adopted-only", adopted_expect.as_str(), true),
+                ("adopted-carry", adopted_expect.as_str(), true), ("family-overlay", family_only, false)] {
                 let mut overlay_words = words.clone();
                 overlay_words[at] = seat;
                 for snapshot in [Some(&peer), None] {
@@ -966,7 +928,7 @@ mod tests {
     #[test]
     fn chat_restore_journal_routes_through_front_words_registry() {
         let base = std::env::temp_dir().join(format!(
-            "gen5-restore-journal-route-{}-{}",
+            "current-restore-journal-route-{}-{}",
             std::process::id(),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)

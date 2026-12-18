@@ -1,5 +1,3 @@
-//! Gate receipt ledger compaction, sibling gen1 archive, tree-keyed index, and FLCHAIN2 cut receipt
-//! (gen3 dd33f1b4c333, c775ab7ef6ab, fbb5ec07712f, 08dfc5a889b8, fded6032b122).
 
 use crate::gate::is_full_commit_sha;
 use fleetd_infra::crypto::{hex_encode, sha256, sha256_hex};
@@ -15,9 +13,9 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 const LEDGER_NAME: &str = "gate-receipts.jsonl";
-const ARCHIVE_SUFFIX: &str = ".gen1-archive.jsonl";
+const ARCHIVE_SUFFIX: &str = ".early-archive.jsonl";
 const INDEX_SUFFIX: &str = ".tree-index.json";
-const CUT_SUFFIX: &str = ".gen1-archive.cut.json";
+const CUT_SUFFIX: &str = ".early-archive.cut.json";
 const INDEX_VERSION: i64 = 1;
 const LOCK_WAIT_S: u64 = 30;
 const COMPACT_USAGE: &str =
@@ -45,7 +43,7 @@ fn cut_path(path: &Path) -> PathBuf {
     sidecar(path, CUT_SUFFIX)
 }
 
-fn is_gen1_event(event: Option<&str>) -> bool {
+fn is_early_event(event: Option<&str>) -> bool {
     matches!(event, Some("gate-receipt-fragment" | "gate-receipt-reference"))
 }
 
@@ -134,7 +132,6 @@ fn restore_reference(reference: &Map<String, Value>, frags: &HashMap<String, Val
     serde_json::from_slice::<Value>(&raw).map_err(|e| format!("restored JSON invalid: {e}"))
 }
 
-/// Read logical `gate` rows from `path` (plain rows and reassembled gen1 fragment references), newest first.
 fn receipt_rows(path: &Path, strict: bool) -> Result<Vec<Value>, String> {
     let raw = match read_regular(path) {
         Ok(b) => b,
@@ -385,7 +382,7 @@ fn scan_ledger_delta(path: &Path, state: &mut Map<String, Value>) -> Result<bool
                         }
                     }
                 }
-                ev if is_gen1_event(ev) => {
+                ev if is_early_event(ev) => {
                     state.insert("ledger_has_fragments".into(), json!(true));
                     saw_frag = true;
                 }
@@ -510,8 +507,6 @@ pub(crate) fn rows_for_tree(path: &Path, tree: &str, strict: bool) -> Result<Vec
         }
     }
     if state.get("archive_trees").and_then(|m| m.get(tree)).is_some() {
-        // Compaction moved the gen1 rows out of the hot ledger and kept no order between them and the rows it left: a tree
-        // with rows on both sides has no newest row a strict reader can name, so it refuses rather than guess one.
         if strict && !out.is_empty() {
             return Err(format!(
                 "receipt order for tree {tree} is UNKNOWN: it has rows both in the hot ledger and in its archive, and compaction kept no append order across them"
@@ -582,7 +577,7 @@ fn write_cut_receipt(cut_file: &Path, entry: Value) -> Result<(), String> {
         .map_err(|e| format!("write {}: {e}", cut_file.display()))
 }
 
-fn archive_gen1_rows(path: &Path) -> Result<Value, String> {
+fn archive_early_rows(path: &Path) -> Result<Value, String> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).map_err(|e| format!("mkdir {}: {e}", parent.display()))?;
     }
@@ -621,11 +616,11 @@ fn archive_gen1_rows(path: &Path) -> Result<Value, String> {
     let mut arch_new = Vec::new();
     let (mut moved, mut kept) = (0u64, 0u64);
     for raw_line in raw.split_inclusive(|b| *b == b'\n') {
-        let is_gen1 = serde_json::from_slice::<Value>(raw_line)
+        let is_early = serde_json::from_slice::<Value>(raw_line)
             .ok()
             .and_then(|v| v.get("event").and_then(Value::as_str).map(str::to_owned))
-            .is_some_and(|ev| is_gen1_event(Some(&ev)));
-        if is_gen1 {
+            .is_some_and(|ev| is_early_event(Some(&ev)));
+        if is_early {
             arch_new.extend_from_slice(raw_line);
             moved += 1;
         } else {
@@ -687,9 +682,6 @@ fn archive_gen1_rows(path: &Path) -> Result<Value, String> {
     }))
 }
 
-/// gen3 fabd/gateread.py `tree_named`: `Some(false)` when no receipt in the ledger or gen1 archive names `tree`,
-/// `Some(true)` when one does, `None` on a read failure. Backed by the same sibling tree-keyed index, so the lander's
-/// declared-gate pre-check answers in O(1) without parsing the ledger.
 pub(crate) fn tree_named(fab_home: &Path, tree: &str) -> Option<bool> {
     if !is_full_commit_sha(tree) {
         return None;
@@ -758,7 +750,7 @@ fn cmd_compact(fab_home: &Path, rest: &[String]) -> CliAnswer {
         };
     }
     let as_json = rest.iter().any(|a| a == "--json");
-    match archive_gen1_rows(&ledger_path(fab_home)) {
+    match archive_early_rows(&ledger_path(fab_home)) {
         Ok(summary) => {
             let line = if as_json {
                 fleetd_infra::pyjson::dumps_value(&summary, None, true)

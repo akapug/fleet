@@ -1,11 +1,3 @@
-//! `fleet seat silent-drop [--seat S] [--once] [--dry-run] [--quiet] [--json]` (gen3 `fleetd/seats/silentdrop.py`
-//! `serve` :278, `check` :231, `scan` :192, `finding` :121, `storm_reading` :84): the empty-completion detector over a
-//! proxy seat's transcript tail, its delivered-only latch (`.state/silent_drop.json`) and its keyed machine alert row.
-//!
-//! The detector's row predicates are gen5's own (`gather.rs`, the seat reading's silent-drop fact); the latch, the alert
-//! and the CLI are this module. A finding is latched by `(session, ts)` and the latch's `seats.drop_latch_s` window; the
-//! preview (`--dry-run`) creates no lock file and writes nothing; `--quiet` writes the batch without posting. A failed
-//! post stays owed (`pending_at` kept) and never spends the latch.
 
 use super::*;
 use crate::autocompact::binding as transcript_binding;
@@ -15,13 +7,11 @@ use std::path::{Path, PathBuf};
 
 const USAGE: &str = "usage: fleet seat silent-drop [--seat S] [--once] [--dry-run] [--quiet] [--json]";
 
-/// The latch file's JSON object and its per-seat entries, as gen3 writes them.
 type Latch = Map<String, Value>;
 /// One finding row of the scan result.
 type Finding = Map<String, Value>;
 
-/// A delivery of one alert row: Ok(true) when the chat post landed, Ok(false) when it returned no receipt, Err on a
-/// failed post. Gen3 raises from `post.machine_row`; a failed delivery stays owed and never spends the latch budget.
+/// A delivery of one alert row: Ok(true) when the chat post landed, Ok(false) when it returned no receipt, Err on a failed post.
 pub type DropPoster = Arc<dyn Fn(&Finding) -> Result<bool, String> + Send + Sync>;
 
 fn num_of(v: Option<&Value>, default: f64) -> f64 { v.and_then(Value::as_f64).unwrap_or(default) }
@@ -34,15 +24,12 @@ fn int_of(v: Option<&Value>, default: i64) -> i64 {
     }
 }
 
-/// gen3 `silentdrop.epoch` (:55): one ISO timestamp as epoch seconds, None when it does not parse.
 fn epoch(ts: Option<&Value>) -> Option<f64> {
     let text = ts?.as_str()?;
     fleetd_infra::time::UtcTimestamp::parse_iso_utc(text).map(|t| t.as_unix_f64())
 }
 
 
-/// gen3 `silentdrop.finding` (:121) over the last `count` lines: the newest drop row a nudge follows within
-/// `lookahead`, as the finding map (or None).
 fn finding(seat: &str, session: &str, transcript: &str, family: Option<&str>, lines: &[String], count: usize, lookahead: usize) -> Option<Finding> {
     let start = lines.len().saturating_sub(count);
     let tail = &lines[start..];
@@ -64,8 +51,6 @@ fn finding(seat: &str, session: &str, transcript: &str, family: Option<&str>, li
     newest
 }
 
-/// One seat's transcript tail: `(session, transcript, family, lines, mtime)` or why it cannot be read (gen3
-/// `Transcripts.read` :207 + `binding` :98).
 #[allow(clippy::type_complexity)]
 fn read_tail(seat: &str, record: &Map<String, Value>, census: &crate::census::Census, limit: u64) -> Result<(String, String, Option<String>, Vec<String>, f64), String> {
     if record.get("error").is_some() {
@@ -85,7 +70,6 @@ fn read_tail(seat: &str, record: &Map<String, Value>, census: &crate::census::Ce
     Ok((session, transcript, family, lines, mtime))
 }
 
-/// gen3 `SilentDrop.scan` (:192): `(findings, blind)` for `seats`, reading the tail of each whose record is readable.
 fn scan(duty: &SeatsDuty, seats: &[String], settings: &Map<String, Value>, now: f64, census: &crate::census::Census) -> (Vec<Finding>, Vec<Value>) {
     let mut found = Vec::new();
     let mut blind = Vec::new();
@@ -123,8 +107,6 @@ fn latch_error(why: &str) -> String {
     format!("silent-drop latch UNKNOWN; nothing posted ({why})")
 }
 
-/// The latch as gen3's `read_json` reads it: a missing file is `{}`; anything that does not decode as a JSON object is
-/// UNKNOWN, never an empty latch (which would re-alert every finding and lose the drops kept).
 fn load_latch(path: &Path) -> Result<Latch, String> {
     match fleetd_infra::fs::read_regular(path) {
         Ok(bytes) => match serde_json::from_slice::<Value>(&bytes) {
@@ -173,7 +155,6 @@ fn drops_of(entry: &Value, row: &Finding, kept: i64) -> Vec<Value> {
     drops
 }
 
-/// The classify pass of gen3 `SilentDrop.check` (:242): marks each finding latched or alerted, and mutates `state`.
 fn classify(state: &mut Latch, findings: &mut [Finding], now: f64, dry: bool, quiet: bool, latch_s: f64, kept: i64) -> Vec<Finding> {
     let mut alerted = Vec::new();
     for slot in findings.iter_mut() {
@@ -211,7 +192,6 @@ fn classify(state: &mut Latch, findings: &mut [Finding], now: f64, dry: bool, qu
     alerted
 }
 
-/// gen3 `SilentDrop.check` (:231): `(result, notes)` or Err (the refusal text).
 fn check(
     duty: &SeatsDuty,
     seats: &[String],

@@ -1,25 +1,3 @@
-//! The family lines: `fleet q family-lanes` and the capacity board's family rows (gen3 fleetd/familylanes.py `board_rows`,
-//! `lines`, `override_row`, `walled`, `display_family`, `source_text`, `_pool_clause`, `_priority_clause`, `_pool_of`,
-//! `_reserves`, `_register_notes`; fleetd/bones/familylanes.py `facts`, `read` and `mount`'s query). Per family: its
-//! fleet-wide lane budget as the door enforces it (familylanes.rs `fams`, the one reader the door shares), its split per
-//! project seat, what each seat runs and holds, and the key's refusal. A standing `subagent_cap.by_family` word naming the
-//! family wins its line outright (owner 11-29: the board printed a derived 3 beside `kimi=0` and a seat raised the cap).
-//!
-//! Each seat fact gen3 reads is read here from gen5's own record of the same thing, and one that does not read is UNKNOWN on
-//! its clause, never a confident blank:
-//! - running: the seat's fresh free-slots memo (the resident's round, reading.rs `Room::fresh`); none and a program duty 2
-//!   proves gone is 0 slots, said why; an unread memo directory names itself on the header line.
-//! - queued: the open rows on duty 8's task fold whose `claimed:` ref names the seat (gen3 places `held_by`); a fold that
-//!   does not read is `?` and names itself on the header line.
-//! - next up: gen3 asks its placer's rank (fleetd/bones/places.py `_rows_for`) for a seat a `places.projects` word switches
-//!   on; here the same rank (fleetd-tasks placer.rs `FoldRank`) reads duty 8's task fold this verb already read, once per
-//!   answer. A fold that does not read is `next UNKNOWN (why)` on such a seat; a seat no word switches on has no next-up
-//!   list in gen3 either.
-//! - the key's last answer: proxy429.rs `last_answers`, the seat's proxy log and unit journal gen3 reads. A family whose
-//!   every read seat last answered 401/403 is WALLED; a seat whose log and journal did not read says so on its clause.
-//! - members: gen3 unions each family's model-family seats (planpace `seats_of_family`, the plan-pace reading); gen5's door
-//!   does not (capacity.rs `Inputs::members` is the split and the register family), so a model-family seat outside the
-//!   door's split is named on the line rather than counted as a member.
 
 use crate::capacity::{Inputs, Limit};
 use crate::familylanes::{ago, Fam};
@@ -30,12 +8,10 @@ use fleetd_infra::duty::CliAnswer;
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, BTreeSet};
 
-/// A key's last FINAL answer that is the key itself refusing (gen3 `REFUSING`).
 const REFUSING: [u16; 2] = [401, 403];
 const HEAD: &str = "budget = fleet-wide subagent lanes, derived from its pool's pace every subagent_cap.family_lanes_derive_s \
 (override= keeps a typed N), split per project seat";
 
-/// What one split seat reads (gen3 bones/familylanes.py `facts`' row, the capacity board's seat row).
 #[derive(Clone, Debug, Default)]
 pub struct SeatFact {
     pub project: Option<String>,
@@ -43,7 +19,6 @@ pub struct SeatFact {
     /// Some(false) with why when duty 2 proves its program gone (0 slots).
     pub live: Option<bool>,
     pub live_why: Option<String>,
-    /// The door's cap and its source; None is no cap read (the share stands as the effective cap, gen3's `"cap" not in got`).
     pub cap: Option<(Value, Option<String>)>,
     pub held: Option<i64>,
     /// The next rows in the shared rank, and why they did not read (UNKNOWN) when they did not.
@@ -62,12 +37,10 @@ fn py(v: &Value) -> String {
 fn g(x: f64) -> String { if x.fract() == 0.0 && x.abs() < 1e15 { format!("{}", x as i64) } else { format!("{x}") } }
 fn str_list(v: &Value) -> Vec<&str> { v.as_array().into_iter().flatten().filter_map(Value::as_str).collect() }
 
-/// The cap a door limit reads as on the line (gen3 `limit_and_source`'s N: -1 uncapped).
 pub fn cap_value(limit: &Limit) -> Value {
     match limit { Limit::Lanes(n) => json!(n), Limit::Uncapped => json!(-1), Limit::Unknown => Value::Null }
 }
 
-/// gen3 `walled`: (True, why) when every split seat whose proxy log read says its key refuses.
 fn walled(seats: &[Value]) -> Option<String> {
     let read: Vec<(&str, u64)> = seats.iter().filter_map(|s| Some((s["seat"].as_str()?, s["last_final"].as_u64()?))).collect();
     let refused: Vec<&str> = read.iter().filter(|(_, st)| REFUSING.iter().any(|r| u64::from(*r) == *st)).map(|(s, _)| *s).collect();
@@ -75,7 +48,6 @@ fn walled(seats: &[Value]) -> Option<String> {
         "its key refuses: the last answer of {} was 401/403 (key disabled, revoked or out of credential)", refused.join(", ")))
 }
 
-/// gen3 `display_family`: `<family>@<provider>` for a family its per-minute key derives.
 fn display_family(fam: &Fam) -> String {
     let entry = fam.derived.as_ref();
     let provider = entry.and_then(|e| e.get("provider")).and_then(Value::as_str).filter(|p| !p.is_empty());
@@ -85,7 +57,6 @@ fn display_family(fam: &Fam) -> String {
     }
 }
 
-/// gen3 `source_text`: derived from pace, kept while UNKNOWN, an OVERRIDE, a plan constant, or the typed seed.
 fn source_text(fam: &Fam) -> Option<String> {
     let entry = fam.derived.clone().unwrap_or_default();
     let e = |k: &str| entry.get(k).cloned().unwrap_or(Value::Null);
@@ -100,10 +71,8 @@ fn source_text(fam: &Fam) -> Option<String> {
     }
 }
 
-/// gen3 `_priority_clause`: who gets the lanes, only once a derivation has run.
 fn priority_clause(fam: &Fam) -> String {
     let pr = &fam.priority;
-    // gen3 reads an empty entry as none (`not r.get("derived")`): no derivation has run, so no pace to be tight against.
     if fam.derived.as_ref().is_none_or(Map::is_empty) || pr.mode.is_empty() { return String::new(); }
     let top = pr.seat.as_deref().map_or_else(|| "top problem held by no split seat".into(), |s| format!("top problem {} held by {s}", pr.row.as_deref().unwrap_or("None")));
     if pr.mode == "priority" {
@@ -115,15 +84,12 @@ fn priority_clause(fam: &Fam) -> String {
     format!("; even split ({}); {top}", pr.why)
 }
 
-/// gen3 `_pool_of`: the shared pool whose family word is `family`, {name, left_pct, says}; a pool that did not read keeps
-/// left_pct None and its reason.
 fn pool_of(family: &str, rooms: &[crate::pools::Pool], s: &Settings) -> Option<Value> {
     let want = crate::modes::family_word(family, s);
     rooms.iter().find(|p| matches!(p.scope.as_deref(), None | Some("shared")) && crate::modes::family_word(&p.family, s) == want)
         .map(|p| json!({"name": p.name, "left_pct": if p.quota_known { json!(p.remaining_pct) } else { Value::Null }, "says": p.says}))
 }
 
-/// gen3 `override_row`: the line a standing `subagent_cap.by_family` word gives its family, or None.
 fn override_row(family: &str, inputs: &Inputs) -> Option<Value> {
     let w = inputs.words.get(family).filter(|w| w.state == State::Active)?;
     let cap = w.cap?;
@@ -135,8 +101,6 @@ fn override_row(family: &str, inputs: &Inputs) -> Option<Value> {
                 "budget": cap, "basis": "by_family word", "valid_until": w.valid_until, "premise": w.premise}))
 }
 
-/// The seats a budget's members were drawn from and the register dropped (gen3 `_excluded`): its split, then its family's
-/// register seats, each absent from the register or retired/archived there.
 fn excluded(inputs: &Inputs, fam: &Fam) -> Map<String, Value> {
     let (Ok(register), Some(b)) = (&inputs.register, inputs.budgets.get(&fam.family)) else { return Map::new() };
     let (mut out, mut seen) = (Map::new(), BTreeSet::new());
@@ -162,8 +126,6 @@ pub struct Board<'a> {
     pub settings: &'a Settings,
 }
 
-/// gen3 `board_rows`: one row per standing budget (a `by_family` word naming the family wins it), JSON as the board's
-/// `--json` carries them under `family_lanes`.
 pub fn rows(b: &Board) -> Vec<Value> {
     let mut out = Vec::new();
     for (family, fam) in b.fams {
@@ -210,7 +172,6 @@ pub fn rows(b: &Board) -> Vec<Value> {
         }
         if !shared { (running, queued) = (None, None); }
         let (wall, name) = (walled(&seats), display_family(fam));
-        // A family on a per-minute key spends that key's limits, never a window pool spelled like the family (owner 11-27).
         let pool = match b.rooms {
             Some(rooms) if name == *family => pool_of(family, rooms, b.settings).unwrap_or(Value::Null),
             _ => Value::Null,
@@ -229,7 +190,6 @@ pub fn rows(b: &Board) -> Vec<Value> {
     out
 }
 
-/// gen3 `_pool_clause`.
 fn pool_clause(r: &Value) -> String {
     let mut said = if r["pool"].is_object() {
         let pool = &r["pool"];
@@ -246,7 +206,6 @@ fn pool_clause(r: &Value) -> String {
     said
 }
 
-/// gen3 `_register_notes`, and the model-family seats gen5's door leaves outside the split.
 fn register_notes(r: &Value) -> Vec<String> {
     if let Some(why) = r["register_why"].as_str().filter(|w| !w.is_empty()) {
         return vec![format!("register membership UNKNOWN ({why}); no roster exclusions")];
@@ -264,7 +223,6 @@ fn register_notes(r: &Value) -> Vec<String> {
     notes
 }
 
-/// gen3 `lines`: the board's per-family lines from `rows`.
 pub fn lines(rows: &[Value]) -> Vec<String> {
     let mut out = Vec::new();
     for r in rows {
@@ -313,8 +271,6 @@ pub fn lines(rows: &[Value]) -> Vec<String> {
     out
 }
 
-/// The plan-pace reading's model families, {family: seats} (gen3 planpace `seats_of_family` over the held reading), or its
-/// error.
 pub fn model_families(held: &Value) -> Result<BTreeMap<String, BTreeSet<String>>, String> {
     if let Some(why) = held.get("error").filter(|e| !e.is_null() && **e != false && **e != "") { return Err(py(why)); }
     let mut out: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
@@ -326,17 +282,13 @@ pub fn model_families(held: &Value) -> Result<BTreeMap<String, BTreeSet<String>>
     Ok(out)
 }
 
-/// The rows a seat holds: open (not done or abandoned) task records whose `claimed:` ref names it (gen3 places `held_by`).
 pub fn held_by(rows: &[Value], seat: &str) -> i64 {
     rows.iter().filter(|r| !matches!(r["state"].as_str(), Some("done" | "abandoned")))
         .filter(|r| r["refs"].as_array().into_iter().flatten().filter_map(Value::as_str).find_map(|x| x.strip_prefix("claimed:")) == Some(seat))
         .count() as i64
 }
 
-/// The task rows the family board reads, the only ones copied out of duty 8's fold: the open records (each seat's queued
-/// rows, `held_by`, and the rank's listed rows) and the closed records their `needs` and `blocked_on` name, which the
-/// rank reads settled (`FoldRank::deps`). Both selections read one snapshot of the fold, so a row closed between them is
-/// never counted open and settled in the same answer (codex 6e32ae77 on bf64e9927).
+/// The task rows the family board reads, the only ones copied out of duty 8's fold: the open records (each seat's queued rows, `held_by`, and the rank's listed rows) and the closed records their `needs` and `blocked_on` name, which the rank reads settled (`FoldRank::deps`).
 fn rank_rows(read: &crate::board::TaskReader) -> Result<Vec<Value>, String> {
     read(&|pick| {
         let mut rows = pick(&|r| !fleetd_tasks::record::closed(r));
@@ -349,9 +301,6 @@ fn rank_rows(read: &crate::board::TaskReader) -> Result<Vec<Value>, String> {
     })
 }
 
-/// `fleet q family-lanes` (gen3 bones/familylanes.py `mount`'s query) over the resident's held round: its inputs and door
-/// budgets, its pools and memos, its plan-pace reading; duty 8's task fold and duty 2's program fact through the verb's
-/// sources; each split seat's proxy log read now.
 pub fn serve(call: &crate::Verb, held: &crate::resident::Held, rest: &[String]) -> CliAnswer {
     if let Some(w) = rest.iter().find(|w| !matches!(w.as_str(), "-h" | "--help")) {
         return CliAnswer::refuse(2, format!("fleet q family-lanes: unknown argument {w:?}; it takes none"));

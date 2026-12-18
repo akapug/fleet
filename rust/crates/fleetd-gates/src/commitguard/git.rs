@@ -1,13 +1,9 @@
-//! The staged-set reads every commit-door rung shares (gen3 land/pushhook/scanners/conflict_marker.py `_git`,
-//! `staged_entries`, `_index_blobs`, `_diff_ranges`, `_hunk_ranges`; nevertrack.py `commit_parents`, `_parse_added`,
-//! `_added_lines`, `_intersect_added`, `batch_objects`). One git per question, each bounded at gen3's 60 s.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
 
-/// gen3's per-call bound (`subprocess.run(..., timeout=60)`).
 const GIT_TIMEOUT: Duration = Duration::from_secs(60);
 /// git's mode for a gitlink: it names a commit, not lines.
 pub const GITLINK: &[u8] = b"160000";
@@ -51,7 +47,6 @@ impl Repo {
         repo
     }
 
-    /// `self` with gen3's stricter history view (`_NO_REPLACE`), also ignoring grafts.
     pub fn no_replace(&self) -> Repo {
         let mut repo = self.original_objects();
         repo.env.push(("GIT_GRAFT_FILE".into(), "/dev/null".into()));
@@ -71,7 +66,6 @@ impl Repo {
         self.git_read(args, stdin, &[], usize::MAX)
     }
 
-    /// One git call bounded by `timeout` instead of gen3's 60 s (a network read a setting bounds).
     pub(super) fn git_within(&self, args: &[&str], timeout: Duration) -> Out {
         self.git_bounded(args, None, &[], usize::MAX, timeout)
     }
@@ -112,7 +106,6 @@ impl Repo {
     }
 }
 
-/// gen3 `_show`: a path's bytes as printable text, its control bytes escaped.
 pub fn show(raw: &[u8]) -> String {
     let text = String::from_utf8_lossy(raw);
     let mut out = String::with_capacity(text.len());
@@ -137,7 +130,6 @@ pub struct Entry {
     pub path: Vec<u8>,
 }
 
-/// gen3 `staged_entries`: `git diff --cached --name-status -z -M --diff-filter=ACMRT`.
 pub fn staged_entries(repo: &Repo) -> Result<Vec<Entry>, String> {
     let o = repo.git(&["diff", "--cached", "--name-status", "-z", "-M", "--no-ext-diff", "--diff-filter=ACMRT"]);
     if !o.ok() {
@@ -146,7 +138,6 @@ pub fn staged_entries(repo: &Repo) -> Result<Vec<Entry>, String> {
     entries(&o.out)
 }
 
-/// gen3 `_entries`: the `--name-status -z` records.
 pub fn entries(out: &[u8]) -> Result<Vec<Entry>, String> {
     let fields: Vec<&[u8]> = out.split(|b| *b == 0).collect();
     let (mut got, mut i) = (Vec::new(), 0);
@@ -169,7 +160,6 @@ pub fn entries(out: &[u8]) -> Result<Vec<Entry>, String> {
 /// Stage-0 index entries: path -> (mode, oid).
 pub type IndexBlobs = BTreeMap<Vec<u8>, (Vec<u8>, String)>;
 
-/// gen3 `_index_blobs`: stage-0 index entries, path -> (mode, oid).
 pub fn index_blobs(repo: &Repo) -> Result<IndexBlobs, String> {
     let o = repo.git(&["ls-files", "-z", "--stage"]);
     if !o.ok() {
@@ -186,7 +176,6 @@ pub fn index_blobs(repo: &Repo) -> Result<IndexBlobs, String> {
     Ok(blobs)
 }
 
-/// gen3 nevertrack `commit_parents`: HEAD, then each MERGE_HEAD oid; empty on an unborn branch.
 pub fn commit_parents(repo: &Repo) -> Vec<String> {
     let head = repo.git(&["rev-parse", "--verify", "--quiet", "HEAD"]);
     let head = head.text().trim().to_owned();
@@ -200,7 +189,6 @@ pub fn commit_parents(repo: &Repo) -> Vec<String> {
     if !path.ok() || rel.is_empty() {
         return parents;
     }
-    // fail-open-allow: gen3 commit_parents reads an unreadable MERGE_HEAD as no merge in progress (HEAD alone).
     let Ok(raw) = fleetd_infra::fs::read_regular(&repo.root.join(rel)) else { return parents };
     for oid in String::from_utf8_lossy(&raw).split_whitespace() {
         if !parents.iter().any(|p| p == oid) {
@@ -210,7 +198,6 @@ pub fn commit_parents(repo: &Repo) -> Vec<String> {
     parents
 }
 
-/// gen3 conflict_marker `_parents`: the commit's parents, or HEAD alone.
 pub fn parents_or_head(repo: &Repo) -> Vec<String> {
     let p = commit_parents(repo);
     if p.is_empty() { vec!["HEAD".to_owned()] } else { p }
@@ -250,7 +237,6 @@ pub fn blob(repo: &Repo, spec: &str) -> Option<Vec<u8>> {
     o.ok().then_some(o.out)
 }
 
-/// gen3 `_hunk_ranges`: the new-side line ranges of a `-U0` diff, or None for a binary one.
 pub fn hunk_ranges(out: &[u8]) -> Option<Vec<(usize, usize)>> {
     let mut ranges = Vec::new();
     for line in out.split(|b| *b == b'\n') {
@@ -275,7 +261,6 @@ pub fn hunk_ranges(out: &[u8]) -> Option<Vec<(usize, usize)>> {
     Some(ranges)
 }
 
-/// gen3 `_overlap`.
 pub fn overlap(a: &[(usize, usize)], b: &[(usize, usize)]) -> Vec<(usize, usize)> {
     let mut out = Vec::new();
     for (lo1, hi1) in a {
@@ -290,7 +275,6 @@ pub fn overlap(a: &[(usize, usize)], b: &[(usize, usize)]) -> Vec<(usize, usize)
     out
 }
 
-/// gen3 `_ranges_against`: the staged change's new-side ranges against `base` (none: the index against HEAD).
 pub fn ranges_against(repo: &Repo, old: Option<&[u8]>, path: &[u8], base: Option<&str>) -> Result<Option<Vec<(usize, usize)>>, String> {
     let lit = |p: &[u8]| format!(":(literal){}", String::from_utf8_lossy(p));
     let mut args: Vec<String> = ["-c", "diff.algorithm=histogram", "diff", "-U0", "--no-color", "--no-ext-diff", "--no-textconv", "-M", "--cached"]
@@ -311,7 +295,6 @@ pub fn ranges_against(repo: &Repo, old: Option<&[u8]>, path: &[u8], base: Option
     Ok(hunk_ranges(&o.out))
 }
 
-/// gen3 `_diff_ranges`: the lines this commit adds to `path`; None reads as every line (a new file, or binary).
 pub fn diff_ranges(repo: &Repo, e: &Entry, parents: &[String]) -> Result<Option<Vec<(usize, usize)>>, String> {
     if parents.len() < 2 {
         if e.status == 'A' {
@@ -327,7 +310,6 @@ pub fn diff_ranges(repo: &Repo, e: &Entry, parents: &[String]) -> Result<Option<
     Ok(merged)
 }
 
-/// gen3 nevertrack `_parse_added`: the `+` lines of a `-U0` diff joined by newlines; None for a binary one.
 pub fn parse_added(out: &[u8]) -> Option<Vec<u8>> {
     let (mut added, mut in_hunk): (Vec<&[u8]>, bool) = (Vec::new(), false);
     for line in out.split(|b| *b == b'\n') {
@@ -350,7 +332,6 @@ pub fn parse_added(out: &[u8]) -> Option<Vec<u8>> {
     Some(added.join(&b'\n'))
 }
 
-/// gen3 nevertrack `_intersect_added`: the lines every parent's diff adds, in the first one's order.
 pub fn intersect_added(per: &[Vec<Vec<u8>>]) -> Option<Vec<u8>> {
     let first = per.first()?;
     let mut keep: BTreeSet<&Vec<u8>> = first.iter().collect();

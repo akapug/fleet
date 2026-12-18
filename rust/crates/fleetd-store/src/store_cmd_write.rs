@@ -1,21 +1,17 @@
-//! Gen3-exact write & lifecycle verbs for `fleet store`:
-//! `add`, `revise`, `confirm`, `reject`, `xrev-clear`, `warrant`, `evidence`,
-//! `supersede`, `retire`, `retract`, `pin`, `demote`, `rescope`,
-//! `keywords` (write), `gates` (write), `gloss` (write), `practice`, `lint`, `doctor`.
 
 use crate::events::receipts;
 use crate::store_cmd_argv::{header_end, split_pipe, ParsedArgs};
 use crate::store_cmd_read::{find_typed, kw_list, merge_csv};
 use crate::store_model::{
-    host_generic_words, lock_dir, parse_entry, unfuse_keywords, Generic, publish_entry, scoped_roots, slug, write_entry_cas, Fence, StoreEntry,
-    STATUS_CANDIDATE, STATUS_DELETE_ELIGIBLE, STATUS_LIVE, STATUS_PROVISIONAL, STATUS_RETIRED,
-    STATUS_RETRACTED,
+    load_all_rows, lock_dir, parse_entry, publish_entry, read_host_generic_words, scoped_roots,
+    slug, unfuse_keywords, write_entry_cas, Fence, Generic, StoreEntry, STATUS_CANDIDATE,
+    STATUS_DELETE_ELIGIBLE, STATUS_LIVE, STATUS_PROVISIONAL, STATUS_RETIRED, STATUS_RETRACTED,
 };
+use crate::store_resolve;
 use crate::store_verbs::{self, Capture};
 use crate::time;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fmt::Write;
-use std::fs;
 use std::path::{Path, PathBuf};
 
 const RETEST: &str = "  now RETEST: replay the incident's own calls in order (fleet store resolve --act '<command or PreToolUse JSON>') and name how many steps before the deciding act the rule arrives; then fleet store resolve \"<words>\" with a must-MISS control from ordinary traffic";
@@ -25,13 +21,14 @@ const RETEST: &str = "  now RETEST: replay the incident's own calls in order (fl
 const NOTHING_WRITTEN: &str = "fleet store add: REFUSED, nothing was written (no --fires/--quiet case was replayed)";
 
 const ADD_USAGE: &str = "\
-usage: fleet store add <type> <id> | <statement> [| ...] [--source S] [--rationale <text...>] [--candidate] [--pin] [--fires <case>]... [--quiet <case>]... [--until <UTC instant|NNh|NNd>]
+usage: fleet store add <type> <id> | <statement> [| ...] [--source S] [--rationale <text...>] [--candidate] [--pin] [--supersedes <id>]... [--fires <case>]... [--quiet <case>]... [--until <UTC instant|NNh|NNd>]
   prior: <id> | <statement> [| conf [| keywords [| domain]]]
   premise: <id> | <statement> [| keywords [| domain]]
   lexicon: <term> | <definition> [| kind [| keywords [| domain]]]
   heuristic: <id> | <move> [| trigger-csv [| domain]]
   reference: <id> | <summary> [| url [| keywords [| domain]]]
   --pin: mint it already in the pinned lane (load_class=always, pin:true) so every seat sees it at start — the one-step form the memory guard names for filing a base rule
+  --supersedes: atomically supersede an existing entry at write time (marks old delete_eligible with replaced_by and links supersedes on the new entry; deferred until confirm for --candidate)
   --until: the entry stops resolving at that time by itself (2026-12-31T08:00:00Z, or NNs/NNm/NNh/NNd from now)
   --project: a registered project only; omit it to write to the fleet-global root every seat reads (`root=fleet-global` is that root's label, not a project)
 ";
@@ -61,6 +58,7 @@ struct AddOpts {
     candidate: bool,
     force_new: bool,
     pin: bool,
+    supersedes: Vec<String>,
     fires: Vec<String>,
     quiet: Vec<String>,
     until: Option<String>,
@@ -73,6 +71,26 @@ fn parse_add_args(tail: &[&str]) -> Result<AddOpts, String> {
     while i < tail.len() {
         let tok = tail[i];
         match tok {
+            "--supersedes" => {
+                let Some(&val) = tail.get(i + 1) else {
+                    return Err("--supersedes needs an entry id".to_string());
+                };
+                if val.starts_with("--") {
+                    return Err(format!("--supersedes needs an entry id before {val}"));
+                }
+                let mut added = 0usize;
+                for part in val.split(',') {
+                    let trimmed = part.trim();
+                    if !trimmed.is_empty() {
+                        out.supersedes.push(trimmed.to_string());
+                        added += 1;
+                    }
+                }
+                if added == 0 {
+                    return Err("--supersedes needs an entry id".to_string());
+                }
+                i += 2;
+            }
             "--fires" | "--quiet" => {
                 let next = tail.get(i + 1).copied().unwrap_or("");
                 if next.trim().is_empty() {
@@ -135,6 +153,7 @@ fn parse_add_args(tail: &[&str]) -> Result<AddOpts, String> {
                             | "--candidate"
                             | "--force-new"
                             | "--pin"
+                            | "--supersedes"
                             | "--fires"
                             | "--quiet"
                             | "--until"
@@ -236,10 +255,6 @@ fn writable(
     Ok((found.path, root))
 }
 
-/// gen3 `writecmd.dry_check` (pin 20365020): would `fleet store <argv...>` be refused? Runs the verb's own refusals
-/// (its parse, its usage and reason checks, its resolve) and writes nothing, so a caller that prints a command
-/// (self-healing's proposal) never prints one this door refuses. Covers `demote`, `pin` and `keywords`, as gen3's does;
-/// any other verb is a refusal naming that no dry check covers it.
 pub fn dry_check(state_root: &Path, argv: &[String], now: f64) -> Result<(), String> {
     let (cmd, rest) = argv.split_first().ok_or("no verb named")?;
     if !matches!(cmd.as_str(), "demote" | "pin" | "keywords") {
@@ -267,6 +282,11 @@ fn tier_reason(cmd: &str, ns: &ParsedArgs) -> Result<String, (String, u8)> {
     check_flag_tail(cmd, &ns.tail_tokens, &format!("a {cmd} reason"))
 }
 
+fn read_entry_text(path: &Path, eid: &str) -> Result<String, String> {
+    let bytes = fleetd_infra::fs::read_regular(path).map_err(|e| format!("'{eid}': {e}"))?;
+    String::from_utf8(bytes).map_err(|e| format!("'{eid}': invalid utf-8: {e}"))
+}
+
 fn mutate_found<F>(
     state_root: &Path,
     eid: &str,
@@ -284,7 +304,7 @@ where
         .ok_or_else(|| format!("'{eid}' has no parent directory"))?;
     let fence = Fence::of(state_root);
     let _lock = lock_dir(dir, fence).map_err(|e| e.to_string())?;
-    let raw = fs::read_to_string(&path).map_err(|e| format!("'{eid}': {e}"))?;
+    let raw = read_entry_text(&path, eid)?;
     let mut entry =
         parse_entry(&path, &raw, &root).ok_or_else(|| format!("'{eid}' no longer parses"))?;
     f(&mut entry)?;
@@ -446,11 +466,8 @@ pub(crate) fn cmd_add(
                 if canonical_type == "prior" {
                     let _ = writeln!(err, "  update its confidence:  fleet store evidence {ts} {eid} <delta> <reason...>{pflag}");
                 }
-                let _ = writeln!(err, "  or replace it:          fleet store add {etype} <new-id> | <statement...>{pflag}");
-                let _ = writeln!(err, "                          fleet store supersede {ts} {eid} <new-id> [reason...]{pflag}");
-                // The last line says the outcome, so a caller that keeps only the tail (`| tail -4`) still reads a
-                // refusal: 2026-12-11 a seat read this list of options as success and reported a --fires replay
-                // that never ran.
+                let _ = writeln!(err, "  or replace it:          fleet store add {etype} <new-id> | <statement...> --supersedes {eid}{pflag}");
+                let _ = writeln!(err, "                          (or two-step: fleet store supersede {ts} {eid} <new-id> [reason...]{pflag})");
                 let _ = writeln!(err, "{NOTHING_WRITTEN}");
                 return err_out(1, err);
             }
@@ -467,6 +484,65 @@ pub(crate) fn cmd_add(
                     ),
                 );
             }
+        }
+    }
+
+    // Validate --supersedes targets upfront (fail closed before writing anything).
+    let new_slug = slug(eid);
+    let mut sup_targets: Vec<StoreEntry> = Vec::new();
+    let mut sup_seen: HashSet<(String, String)> = HashSet::new();
+    for raw_target in &opts.supersedes {
+        let Some(found) = find_typed(state_root, raw_target, project, None, now) else {
+            return err_out(
+                1,
+                format!(
+                    "fleet store add: --supersedes target '{raw_target}' not found\n{NOTHING_WRITTEN}\n"
+                ),
+            );
+        };
+        if found.entry_type == canonical_type && found.slug == new_slug {
+            return err_out(
+                2,
+                format!(
+                    "fleet store add: '{eid}' cannot supersede itself\n{NOTHING_WRITTEN}\n"
+                ),
+            );
+        }
+        if sup_seen.insert((found.entry_type.clone(), found.slug.clone())) {
+            sup_targets.push(found);
+        }
+    }
+
+    // Versioned-sibling conflict guard: adding `<base>-vN` while `<base>` or `<base>-vM` is LIVE
+    // without naming it in --supersedes (or passing --force-new) is refused so injection never serves both.
+    if !opts.candidate
+        && !opts.force_new
+        && matches!(etype, "prior" | "premise" | "heuristic" | "reference")
+    {
+        let rows = load_all_rows(state_root, project, now);
+        if let Some(old) = store_resolve::find_versioned_conflict(
+            &rows,
+            canonical_type,
+            &new_slug,
+            &sup_seen,
+            project,
+            now,
+        ) {
+            let mut err = format!(
+                "fleet store add: '{eid}' conflicts with active versioned sibling '{}' [{canonical_type} {}] — resolve supersession at write time so injection never serves both\n",
+                old.id, old.source_root
+            );
+            let _ = writeln!(
+                err,
+                "  supersede it in one step:  fleet store add {etype} {eid} | <statement...> --supersedes {}{pflag}",
+                old.id
+            );
+            let _ = writeln!(
+                err,
+                "  or keep both intentionally: add --force-new"
+            );
+            let _ = writeln!(err, "{NOTHING_WRITTEN}");
+            return err_out(1, err);
         }
     }
 
@@ -563,7 +639,11 @@ pub(crate) fn cmd_add(
         _ => unreachable!(),
     };
 
-    let keywords = match unfuse_keywords(&keywords, Generic::new(&host_generic_words(state_root)).of(canonical_type == "heuristic")) {
+    let host_words = match read_host_generic_words(state_root) {
+        Ok(w) => w,
+        Err(e) => return err_out(1, format!("fleet store add: {e}\n")),
+    };
+    let keywords = match unfuse_keywords(&keywords, Generic::new(&host_words).of(canonical_type == "heuristic")) {
         Some(list) => {
             extra.push(format!(
                 "  keywords: '{keywords}' has no comma, so it would be ONE probe a turn matches only word for word, in order; stored as the list it reads as: {list} (to mean one phrase, end it with a comma)"
@@ -623,13 +703,21 @@ pub(crate) fn cmd_add(
     entry.display.source = src;
     entry.display.reference_url = url;
     entry.display.lexicon_kind = lex_kind;
+    if !sup_targets.is_empty() {
+        entry.display.supersedes = sup_targets
+            .iter()
+            .map(|t| t.id.as_str())
+            .collect::<Vec<_>>()
+            .join(", ");
+    }
 
     let capture = Capture {
         fires: opts.fires,
         quiet: opts.quiet,
     };
     let mut receipt_lines = Vec::new();
-    if !capture.fires.is_empty() || !capture.quiet.is_empty() {
+    let superseded_by_capture = !capture.fires.is_empty() || !capture.quiet.is_empty();
+    if superseded_by_capture {
         let req = store_verbs::AddRequest {
             entry_type: canonical_type.to_string(),
             id: entry.id.clone(),
@@ -645,7 +733,18 @@ pub(crate) fn cmd_add(
             valid_until: entry.valid_until.clone(),
             body: String::new(),
         };
-        match store_verbs::add_captured(state_root, req, &capture, now) {
+        let sup_ids: Vec<String> = sup_targets
+            .iter()
+            .map(|t| format!("{}:{}", t.entry_type, t.id))
+            .collect();
+        match store_verbs::add_captured_with_options(
+            state_root,
+            req,
+            &capture,
+            &sup_ids,
+            opts.force_new,
+            now,
+        ) {
             Ok((saved, _, r)) => {
                 entry.path = saved.path;
                 receipt_lines.push(format!(
@@ -659,6 +758,49 @@ pub(crate) fn cmd_add(
         match write_entry_cas(&dir, &entry, None) {
             Ok((path, _)) => entry.path = path,
             Err(e) => return verb_err("add", e),
+        }
+    }
+
+    if !sup_targets.is_empty() {
+        if opts.candidate {
+            let names = sup_targets
+                .iter()
+                .map(|t| t.id.as_str())
+                .collect::<Vec<_>>()
+                .join(", ");
+            extra.push(format!("  will supersede on confirm: {names}"));
+        } else {
+            for old in &sup_targets {
+                let will_tombstone = store_resolve::should_tombstone_target(&entry, old);
+                if will_tombstone && !superseded_by_capture {
+                    let typed = format!("{}:{}", old.entry_type, old.id);
+                    if let Err(e) = mutate_found(state_root, &typed, project, None, now, |e| {
+                        e.status = STATUS_DELETE_ELIGIBLE.to_string();
+                        e.superseded_by = entry.id.clone();
+                        e.display.replaced_by = entry.id.clone();
+                        if !opts.rationale.is_empty() {
+                            e.display.retired_why = opts.rationale.clone();
+                        }
+                        Ok(())
+                    }) {
+                        return verb_err("add", format!("superseded '{}': {e}", old.id));
+                    }
+                }
+                record_event(
+                    state_root,
+                    actor,
+                    "store.supersede",
+                    &old.id,
+                    &format!("replaced_by '{}'", entry.id),
+                    now,
+                );
+                extra.push(format!(
+                    "  superseded: {} -> {} (replaced_by '{}')",
+                    old.id,
+                    if will_tombstone { "delete_eligible" } else { "shadowed" },
+                    entry.id
+                ));
+            }
         }
     }
 
@@ -685,7 +827,6 @@ pub(crate) fn cmd_add(
     if !opts.candidate && receipt_lines.is_empty() {
         let _ = writeln!(out, "{RETEST}");
     }
-    let _ = opts.force_new;
     ok_out(out)
 }
 
@@ -760,7 +901,7 @@ fn cmd_lifecycle_inner(
                 ));
             }
             let mut notes: Vec<String> = Vec::new();
-            ctx.mutate("confirm", &eid, ns.get("--type"), |e| {
+            let confirmed = ctx.mutate("confirm", &eid, ns.get("--type"), |e| {
                 let has_staged = !e.display.pending_revision_statement.is_empty();
                 let is_cand_or_prov = matches!(e.status.as_str(), STATUS_CANDIDATE | STATUS_PROVISIONAL);
                 if !is_cand_or_prov && !has_staged {
@@ -799,6 +940,47 @@ fn cmd_lifecycle_inner(
                 }
                 Ok(())
             })?;
+            for (want_type, target_slug) in
+                store_resolve::parse_supersedes_refs(&confirmed.display.supersedes)
+            {
+                let types = want_type.map(|t| vec![t]);
+                if let Some(old) = find_typed(
+                    ctx.state_root,
+                    &target_slug,
+                    ctx.project,
+                    types.as_deref(),
+                    ctx.now,
+                ) {
+                    if !(old.entry_type == confirmed.entry_type && old.slug == confirmed.slug)
+                        && matches!(old.status.as_str(), STATUS_LIVE | STATUS_PROVISIONAL)
+                    {
+                        let will_tombstone = store_resolve::should_tombstone_target(&confirmed, &old);
+                        if will_tombstone {
+                            let typed = format!("{}:{}", old.entry_type, old.id);
+                            ctx.mutate("confirm", &typed, None, |e| {
+                                e.status = STATUS_DELETE_ELIGIBLE.to_string();
+                                e.superseded_by = confirmed.id.clone();
+                                e.display.replaced_by = confirmed.id.clone();
+                                Ok(())
+                            })?;
+                        }
+                        record_event(
+                            ctx.state_root,
+                            actor,
+                            "store.supersede",
+                            &old.id,
+                            &format!("replaced_by '{}'", confirmed.id),
+                            ctx.now,
+                        );
+                        notes.push(format!(
+                            "  superseded: {} -> {} (replaced_by '{}')",
+                            old.id,
+                            if will_tombstone { "delete_eligible" } else { "shadowed" },
+                            confirmed.id
+                        ));
+                    }
+                }
+            }
             record_event(ctx.state_root, actor, "store.confirm", &eid, "confirmed", ctx.now);
             let who_str = if actor.is_empty() {
                 "ratified by an UNIDENTIFIED caller — this process could not resolve a seat, so the ledger records no actor".to_string()
@@ -891,7 +1073,7 @@ fn cmd_lifecycle_inner(
             }
             let old_id = ns.at(1);
             let new_id = ns.at(2);
-            ctx.mutate("supersede", old_id, None, |e| {
+            let old = ctx.mutate("supersede", old_id, None, |e| {
                 e.status = STATUS_DELETE_ELIGIBLE.to_string();
                 e.superseded_by = new_id.to_string();
                 e.display.replaced_by = new_id.to_string();
@@ -900,6 +1082,18 @@ fn cmd_lifecycle_inner(
                 }
                 Ok(())
             })?;
+            if let Some(succ) = find_typed(ctx.state_root, new_id, ctx.project, None, ctx.now) {
+                if succ.source_root != "culture"
+                    && !(succ.entry_type == old.entry_type && succ.slug == old.slug)
+                {
+                    let typed = format!("{}:{}", succ.entry_type, succ.id);
+                    ctx.mutate("supersede", &typed, None, |e| {
+                        e.display.supersedes =
+                            merge_csv(&e.display.supersedes, Some(&old.id), None, None);
+                        Ok(())
+                    })?;
+                }
+            }
             Ok(format!(
                 "fleet store: TOMBSTONED '{old_id}' (delete_eligible, replaced_by '{new_id}') - file KEPT until the sweep verifies no dangling ref\n"
             ))
@@ -935,7 +1129,6 @@ fn cmd_lifecycle_inner(
             }
             let rts = ns.at(0);
             let eid = ns.at(1);
-            // Gen3 `standing.rs::retract` refuses a second retraction — it never stacks one over the first.
             if let Some(e) = find_typed(ctx.state_root, eid, ctx.project, None, ctx.now) {
                 if e.status == STATUS_RETRACTED {
                     let when = if e.display.retracted_ts.is_empty() {
@@ -1030,9 +1223,111 @@ fn cmd_lifecycle_inner(
                 )
             })
         }
-        "practice" => Ok("fleet store practice: no practice gaps recorded\n".to_string()),
+        "practice" => cmd_practice(ctx, ns),
         _ => Err(err_out(2, "fleet store: unknown native store verb\n")),
     }
+}
+
+fn cmd_practice(ctx: &WriteCtx<'_>, ns: &ParsedArgs) -> Result<String, (String, String, u8)> {
+    let raw_setting = read_practice_path_setting(ctx.state_root);
+    let default_path = expand_practice_path(ctx.state_root, &raw_setting);
+    let target_path = if let Some(explicit) = ns.pos.first().map(String::as_str).filter(|s| !s.is_empty()) {
+        PathBuf::from(explicit)
+    } else {
+        default_path.clone()
+    };
+    let rows = load_all_rows(ctx.state_root, ctx.project, ctx.now);
+    let article_filter = ns.get("--article");
+    let mut live: Vec<&StoreEntry> = rows
+        .iter()
+        .filter(|e| e.status == STATUS_LIVE && matches!(e.entry_type.as_str(), "prior" | "heuristic" | "premise" | "move"))
+        .filter(|e| article_filter.is_none_or(|a| e.display.domain.eq_ignore_ascii_case(a)))
+        .collect();
+    live.sort_by(|a, b| a.id.cmp(&b.id));
+    let mut rendered = String::from("# Practice\n\n");
+    for e in &live {
+        let _ = writeln!(rendered, "- `{}` ({}): {}", e.id, e.entry_type, e.statement.trim());
+    }
+    if ns.has("--write") {
+        let base_dir = default_path
+            .parent()
+            .ok_or_else(|| err_out(1, "fleet store practice: invalid constitution.practice_path\n"))?;
+        let norm_root = lexical_clean(ctx.state_root);
+        let norm_base = lexical_clean(base_dir);
+        let norm_target = lexical_clean(&target_path);
+        if !norm_base.starts_with(&norm_root) || !norm_target.starts_with(&norm_base) || !norm_target.starts_with(&norm_root) {
+            return Err(err_out(
+                1,
+                format!(
+                    "fleet store practice: REFUSED — output path {} must remain under {} and bound state root {}\n",
+                    target_path.display(),
+                    base_dir.display(),
+                    ctx.state_root.display()
+                ),
+            ));
+        }
+        if let Some(parent) = norm_target.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| err_out(1, format!("fleet store practice: mkdir failed: {e}\n")))?;
+        }
+        fleetd_infra::fs::replace_atomic(
+            &norm_target,
+            rendered.as_bytes(),
+            fleetd_infra::fs::ReplaceOptions { mode: 0o644 },
+        )
+        .map_err(|e| err_out(1, format!("fleet store practice: write failed: {e:?}\n")))?;
+        return Ok(format!(
+            "fleet store practice: wrote {} live rule(s) to {}\n",
+            live.len(),
+            norm_target.display()
+        ));
+    }
+    if live.is_empty() {
+        Ok(format!(
+            "fleet store practice: no practice gaps recorded (path {})\n",
+            default_path.display()
+        ))
+    } else {
+        Ok(format!(
+            "fleet store practice: {} live rule(s) (path {})\n{rendered}",
+            live.len(),
+            default_path.display()
+        ))
+    }
+}
+
+fn read_practice_path_setting(state_root: &Path) -> String {
+    let default = "{global}/constitution/practice.md".to_string();
+    let Ok(bytes) = fleetd_infra::fs::read_regular(&state_root.join("settings.json")) else {
+        return default;
+    };
+    let Ok(doc) = fleetd_infra::json::decode::<serde_json::Map<String, serde_json::Value>>(&bytes) else {
+        return default;
+    };
+    doc.get("constitution.practice_path")
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .unwrap_or(default)
+}
+
+fn expand_practice_path(state_root: &Path, raw: &str) -> PathBuf {
+    PathBuf::from(raw.replace("{global}", &state_root.display().to_string()))
+}
+
+fn lexical_clean(path: &Path) -> PathBuf {
+    use std::path::Component;
+    let mut out = PathBuf::new();
+    for c in path.components() {
+        match c {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                out.pop();
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
 }
 
 pub(crate) fn cmd_gates_write(
@@ -1167,19 +1462,110 @@ pub(crate) fn cmd_doctor(
     fix: bool,
 ) -> (String, String, u8) {
     let rep = store_verbs::doctor(state_root, project, fix);
+    let verdict = if rep.unscanned > 0 { "PARTIAL" } else if rep.ok { "OK" } else { "ISSUES" };
     let mut out = format!(
-        "fleet store doctor: {} (roots={} files={} unreadable={} unparseable={})\n",
-        if rep.ok { "OK" } else { "ISSUES" },
+        "fleet store doctor: {verdict} (roots={} files={} of {} unreadable={} unparseable={})\n",
         rep.roots_checked,
         rep.files_scanned,
+        rep.files_total,
         rep.unreadable_files.len(),
         rep.unparseable_files.len()
     );
+    if rep.unscanned > 0 {
+        let _ = writeln!(
+            out,
+            "  UNKNOWN: {} of {} files left unscanned at store.doctor_deadline_ms {} ms; no verdict covers them",
+            rep.unscanned, rep.files_total, rep.deadline_ms
+        );
+    }
     for p in &rep.unreadable_files {
         let _ = writeln!(out, "  unreadable: {p}");
     }
     for p in &rep.unparseable_files {
         let _ = writeln!(out, "  unparseable: {p}");
     }
-    (out, String::new(), if rep.ok { 0 } else { 1 })
+    // Exit 3 is UNKNOWN (a cut scan), as `fleet chat verify` answers it; 1 is a fault found.
+    let rc = if rep.unscanned > 0 { 3 } else if rep.ok { 0 } else { 1 };
+    (out, String::new(), rc)
+}
+
+#[cfg(all(test, unix))]
+mod fail_open_read_tests {
+    use super::{cmd_practice, read_entry_text, ParsedArgs, WriteCtx};
+    use std::fs;
+    use std::os::unix::fs::symlink;
+
+    #[test]
+    fn fail_open_mutate_read_entry_refuses_symlink() {
+        let dir = std::env::temp_dir().join(format!(
+            "fleetd-store-mutate-sym-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let real = dir.join("real.md");
+        fs::write(&real, "---\nid: p1\n---\n").unwrap();
+        let link = dir.join("link.md");
+        symlink(&real, &link).unwrap();
+        let res = read_entry_text(&link, "p1");
+        let _ = fs::remove_dir_all(&dir);
+        assert!(res.is_err(), "symlinked entry must be refused, got: {res:?}");
+    }
+
+    #[test]
+    fn practice_write_honours_constitution_practice_path_and_refuses_escape() {
+        let dir = std::env::temp_dir().join(format!("fleetd-store-practice-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(
+            dir.join("settings.json"),
+            r#"{"constitution.practice_path": "{global}/custom-const/view.md"}"#,
+        ).unwrap();
+        let ctx = WriteCtx { state_root: &dir, project: None, now: 1_700_000_000.0 };
+        let write_ns = ParsedArgs {
+            flags: std::collections::BTreeMap::from([("--write".to_string(), "1".to_string())]),
+            ..ParsedArgs::default()
+        };
+        let out = cmd_practice(&ctx, &write_ns).expect("write to configured practice path succeeds");
+        assert!(out.contains("custom-const/view.md"), "{out}");
+        assert!(dir.join("custom-const/view.md").is_file());
+
+        // Explicit path outside the practice directory must be refused.
+        let escape_ns = ParsedArgs {
+            pos: vec![dir.join("outside.md").display().to_string()],
+            flags: std::collections::BTreeMap::from([("--write".to_string(), "1".to_string())]),
+            ..ParsedArgs::default()
+        };
+        assert!(cmd_practice(&ctx, &escape_ns).is_err());
+        let _ = fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod doctor_deadline_tests {
+    use super::cmd_doctor;
+    use std::fs;
+
+    /// A doctor that runs out of `store.doctor_deadline_ms` says PARTIAL and how many files it left, exit 3, never OK.
+    #[test]
+    fn a_cut_doctor_says_partial_and_names_the_unscanned() {
+        let dir = std::env::temp_dir().join(format!("fleetd-store-doctor-cut-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let entries = dir.join("premises");
+        fs::create_dir_all(&entries).unwrap();
+        for i in 0..3000 {
+            fs::write(entries.join(format!("p{i:04}.md")), format!("---\nid: p{i}\ntype: premise\nstatus: live\nstatement: s{i}\n---\n")).unwrap();
+        }
+        fs::write(dir.join("settings.json"), r#"{"store.doctor_deadline_ms": 1}"#).unwrap();
+        let (out, _, rc) = cmd_doctor(&dir, None, false);
+        let _ = fs::remove_dir_all(&dir);
+        assert_eq!(rc, 3, "{out}");
+        assert!(out.starts_with("fleet store doctor: PARTIAL (roots="), "{out}");
+        assert!(out.contains(" of 3000 "), "{out}");
+        assert!(out.contains("files left unscanned at store.doctor_deadline_ms 1 ms; no verdict covers them"), "{out}");
+    }
 }

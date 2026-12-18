@@ -43,9 +43,6 @@ pub(crate) static READERS: &[(&str, LiveReader)] = &[
     ("stack.phrase", read_stack_phrase), ("stack.layer_index", read_stack_layer_index),
     ("stack.named_layers", read_stack_named_layers), ("team.roles", read_team_roles),
     ("proxy.qualified_width_bound", read_qualified_width_bound),
-    // Plan-pace and subagent-cap facts: read from the resident look-clock snapshots when fresh
-    // (gen3 8c4806a027fb), else fall back to unwired deferral; duty 10's ChainConfig::external_facts
-    // overrides these when composed into fleetd-front.
     ("planpace.pace", |c, _| Ok(fresh_planpace(c).and_then(|d| d.get("pace").cloned()).unwrap_or(Value::Null))),
     ("planpace.reading", |c, _| fresh_planpace(c).and_then(|d| d.get("reading").cloned()).ok_or_else(|| UNWIRED_PACE.into())),
     ("planpace.line", |c, _| fresh_planpace(c).and_then(|d| d.get("line").cloned()).ok_or_else(|| UNWIRED_PACE.into())),
@@ -62,9 +59,7 @@ pub(crate) static READERS: &[(&str, LiveReader)] = &[
 ];
 
 // Each path a reader joins is read inside a fn of its own, where checks/statecensus.go sees it.
-/// One verdict of the board duty 5's sensor look publishes every `stack.look_s` (fleetd-bones sensors.rs `publish`): `board`,
-/// or `current`, the same look's before the sensors' second methods. Null past its own `at + max_age_s`, undated or
-/// unreadable (gen3 `stack.from_board`): a reading nobody can date never holds a spawn.
+/// One verdict of the board duty 5's sensor look publishes every `stack.look_s` (fleetd-bones sensors.rs `publish`): `board`, or `current`, the same look's before the sensors' second methods.
 fn fresh_stack(c: &LiveFactContext, verdict: &str) -> Value {
     let Ok(Some(mut doc)) = read_json_opt(&sensors::board_path(&c.global_dir)) else { return Value::Null };
     let num = |key: &str| doc.get(key).and_then(Value::as_f64);
@@ -142,6 +137,7 @@ const BOOK_CACHE_MAX: usize = 4;
 struct CachedBook {
     path: PathBuf,
     sig: BookSig,
+    delta_sig: Option<BookSig>,
     doc: Arc<Value>,
 }
 
@@ -160,12 +156,14 @@ fn evict_book_cache(path: &Path) {
 }
 
 fn cached_foreign_book(path: &Path, sig: BookSig) -> Result<Option<Arc<Value>>, ()> {
+    let delta_path = crate::hubcost::book::book_delta_path(path);
+    let delta_sig = fleetd_infra::tail::stat_key(&delta_path).ok().flatten();
     let cache = BOOK_CACHE.get_or_init(|| Mutex::new(Vec::new()));
     if let Some(entry) = cache
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .iter()
-        .find(|e| e.path == path && e.sig == sig)
+        .find(|e| e.path == path && e.sig == sig && e.delta_sig == delta_sig)
     {
         return Ok(Some(Arc::clone(&entry.doc)));
     }
@@ -174,17 +172,23 @@ fn cached_foreign_book(path: &Path, sig: BookSig) -> Result<Option<Arc<Value>>, 
         Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
         Err(_) => return Err(()),
     };
-    let doc = match fleetd_infra::json::decode::<Value>(&bytes) {
-        Ok(v @ Value::Object(_)) if v.get("v").and_then(Value::as_i64) == Some(crate::hubcost::BOOK_VERSION) => Arc::new(v),
+    let mut doc = match fleetd_infra::json::decode::<Value>(&bytes) {
+        Ok(v @ Value::Object(_)) if v.get("v").and_then(Value::as_i64) == Some(crate::hubcost::BOOK_VERSION) => v,
         _ => return Err(()),
     };
-    if fleetd_infra::tail::stat_key(path).ok().flatten() == Some(sig) {
+    if delta_sig.is_some() {
+        crate::hubcost::book::replay_book_delta(&mut doc, sig, &delta_path);
+    }
+    let doc = Arc::new(doc);
+    if fleetd_infra::tail::stat_key(path).ok().flatten() == Some(sig)
+        && fleetd_infra::tail::stat_key(&delta_path).ok().flatten() == delta_sig
+    {
         let mut held = cache.lock().unwrap_or_else(|e| e.into_inner());
         held.retain(|e| e.path != path);
         if held.len() >= BOOK_CACHE_MAX {
             held.remove(0);
         }
-        held.push(CachedBook { path: path.to_path_buf(), sig, doc: Arc::clone(&doc) });
+        held.push(CachedBook { path: path.to_path_buf(), sig, delta_sig, doc: Arc::clone(&doc) });
     }
     Ok(Some(doc))
 }
@@ -208,7 +212,6 @@ fn pick_doc_entries(doc: &Value, key: &str, want: &[&str]) -> Value {
     Value::Object(m)
 }
 
-/// The book gen5 publishes at its one path (crate::hubcost::book_path), gen3's schema: a book of another version is corrupt.
 fn read_hubcost_book_entries(ctx: &LiveFactContext, args: &Value) -> Result<Value, String> {
     let path = crate::hubcost::book_path(&ctx.global_dir, &ctx.settings);
     let mut sig = match fleetd_infra::tail::stat_key(&path) {
@@ -330,11 +333,6 @@ fn read_hubcost_owner_door(ctx: &LiveFactContext, _: &Value) -> Result<Value, St
     Ok(Value::Bool(entry.is_empty() || !headless))
 }
 
-/// `hubcost.script_spawns` (Gen3 e6b798a1af4c's `py_spawns.rs`, run natively on the call's cached
-/// `shell.parse` read instead of inside the QuickJS rule — the JS port of the same scan blew the step
-/// budget on a 120 KiB Python body). `commands` are `shell.read`-shaped spawn commands; `deferred` lists
-/// the `shell.parse.scripts` indices whose Python bodies this scanner cannot decode, for the rule's own
-/// parser to decide. An answer that would pass the fact cap defers every Python script the same way.
 fn read_hubcost_script_spawns(ctx: &LiveFactContext, _: &Value) -> Result<Value, String> {
     let parsed = ctx.shell_read()?;
     let home = ctx.environ.get("HOME").map(String::as_str).unwrap_or("");
@@ -460,10 +458,7 @@ fn release_daemons_in(proc_root: &Path, release_roots: &[PathBuf], pids: &[u64])
     out
 }
 
-/// The fleet release daemons among the target pids a local ptrace/attach command names (`rules/hub_cost.ts`), so a core
-/// unit is protected by what it runs, not by a name list a rename leaves behind (12-12: the gen5 front
-/// fleet-fleetd-gen5.service was missing from `hub_cost.ptrace_protected_units`, a gdb attach stopped it). The releases
-/// dir is `release.gen5_follow.estate_root`'s, as given and as resolved. Asked lazily, like `hubcost.unit_main_pids`.
+/// The fleet release daemons among the target pids a local ptrace/attach command names (`rules/hub_cost.ts`), so a core unit is protected by what it runs, not by a name list a rename leaves behind.
 fn read_hubcost_release_daemons(ctx: &LiveFactContext, args: &Value) -> Result<Value, String> {
     let pids: Vec<u64> = args
         .as_array()
@@ -472,7 +467,7 @@ fn read_hubcost_release_daemons(ctx: &LiveFactContext, args: &Value) -> Result<V
     if pids.is_empty() {
         return Ok(Value::Object(Map::new()));
     }
-    let estate = crate::settle::expand_dir(&ctx.global_dir, &ctx.settings, None, "release.gen5_follow.estate_root", None);
+    let estate = crate::settle::expand_dir(&ctx.global_dir, &ctx.settings, None, "release.follow.estate_root", None);
     let releases = estate.join("releases");
     let mut roots = vec![releases.clone()];
     if let Ok(real) = fs::canonicalize(&releases) {
@@ -534,8 +529,6 @@ fn read_subagents_resumes(ctx: &LiveFactContext, _: &Value) -> Result<Value, Str
     Ok(Value::Bool(hit))
 }
 
-/// The live census no duty was wired to serve: gen3's unread census (live null, with the reader that did not read), which the
-/// kept rules note as an unread count. Duty 10 serves it (fleetd-planner census.rs) through ChainConfig::external_facts.
 fn unwired_census() -> Value {
     json!({ "live": null, "why": { "reader": "census", "what": "the live subagent census", "how": "duty 10's census is not wired into this rule host" }, "parts": {} })
 }
@@ -561,8 +554,6 @@ fn cap_settings_and_fp(settings: &BTreeMap<String, Value>) -> (Map<String, Value
     (map, blake2b_hex(&canon, 8))
 }
 
-/// Atomically merge per-seat cap entries into `<global>/.state/rulehost/subagent-cap-snapshot.json`
-/// (gen3 `subagent_cap.py:_merge_and_write_snapshot`), preserving unexpired sibling seats and pruning entries past `CAP_TTL_S`.
 pub(crate) fn merge_cap_snapshot(global_dir: &Path, settings: &BTreeMap<String, Value>, updates: &BTreeMap<String, Map<String, Value>>, now: f64) {
     let dir = global_dir.join(".state/rulehost");
     if fs::create_dir_all(&dir).is_err() { return; }
@@ -663,9 +654,6 @@ fn read_snapshot_file(path: &Path) -> Option<Value> {
 
 fn fresh_planpace(ctx: &LiveFactContext) -> Option<Value> {
     let path = ctx.global_dir.join(".state/rulehost/plan-pace-snapshot.json");
-    // The look clock republishes this file every tick with a fresh `published_at`; while the stat still
-    // matches this process's own write, the noted doc is the file's content — no re-read, no re-parse
-    // (gate-2 row 556f1e52d23f). Any other writer moves the stat and the file is read as before.
     let published = crate::published::doc(&path);
     let file_doc;
     let doc: &Value = match published.as_ref() {
@@ -684,24 +672,14 @@ fn fresh_planpace(ctx: &LiveFactContext) -> Option<Value> {
     Some(doc.clone())
 }
 
-/// `load_cap_snapshot_seat` (gen3 fleetd-rulehost `subagent_cap_facts.rs`, hotfix fd5eb1d97dca): the seat's entry in
-/// `<global>/.state/rulehost/subagent-cap-snapshot.json` while the file and the entry are fresh, the settings
-/// fingerprint and the snapshot's settings agree with the live ones, and the seat is listed. EVERY fault is the
-/// snapshot's own `not_moved:subagent_cap.snapshot_<cause>` — the published cap is the publisher's whole answer, so a
-/// snapshot that does not read defers the rule, never guesses at a cap (owner 12-05).
 fn cap_snapshot_seat(ctx: &LiveFactContext, args: &Value) -> Result<Map<String, Value>, &'static str> {
     let seat = args.as_str().filter(|s| !s.is_empty()).ok_or("subagent_cap.snapshot_incomplete")?;
     let path = ctx.global_dir.join(".state/rulehost/subagent-cap-snapshot.json");
-    // The look clock and `record_cap_fact` republish this file often; while the stat still matches this
-    // process's own write the noted doc IS the file's content — no re-read, no re-parse (gate-2 row
-    // 556f1e52d23f). Any other writer moves the stat and the file path below runs unchanged, keeping the
-    // missing/corrupt distinction.
     let published = crate::published::doc(&path);
     let file_doc;
     let doc: &Value = match published.as_ref() {
         Some(p) => p,
         None => {
-            // Absent is missing; a file that is there and does not read is corrupt, never missing (neon 197ecc6e P1).
             file_doc = match read_regular(&path) {
                 Ok(bytes) => serde_json::from_slice(&bytes).map_err(|_| "subagent_cap.snapshot_corrupt")?,
                 Err(e) if e.kind() == ErrorKind::NotFound => return Err("subagent_cap.snapshot_missing"),
@@ -730,8 +708,6 @@ fn cap_snapshot_seat(ctx: &LiveFactContext, args: &Value) -> Result<Map<String, 
     if now < published_at - 5.0 || now > published_at + ttl_s {
         return Err("subagent_cap.snapshot_stale");
     }
-    // Every key as the publisher wrote it: the live override, else the catalog default (cap_settings_and_fp). A live
-    // override reverted to its default no longer matches a snapshot computed under the override (neon 197ecc6e P1).
     let (live_settings, _) = cap_settings_and_fp(&ctx.settings);
     for (key, live_val) in &live_settings {
         if !json_values_eq(live_val, snap_settings.get(key).unwrap_or(&Value::Null)) {
@@ -760,8 +736,6 @@ fn cap_snapshot_seat(ctx: &LiveFactContext, args: &Value) -> Result<Map<String, 
     Ok(entry.clone())
 }
 
-/// `json_values_eq` (gen3 `subagent_cap_facts.rs`): JSON equality with Python's numeric coercion (a bool is not a
-/// number there either — `as_f64` keeps ints and floats apart from bools and strings).
 fn json_values_eq(a: &Value, b: &Value) -> bool {
     match (a, b) {
         (Value::Null, Value::Null) => true,
@@ -780,10 +754,6 @@ fn json_values_eq(a: &Value, b: &Value) -> bool {
     }
 }
 
-/// A snapshot fault as the kept rule reads it: gen3's raised shape (`{"raised": "OSError", "text": ...}`, the except tuple
-/// `subagent_cap.ts` catches), its text naming the snapshot's own cause (`not_moved:subagent_cap.snapshot_<cause>`). gen3
-/// fd5eb1d97dca deferred the call here (its fact error); gen5 keeps main's reading, an unread cap noted and counted and
-/// never refusing, so the kept rules stay gen3's bytes. The deferral is owed as a divergence with its gen3 run.
 fn cap_not_moved(why: &'static str) -> Value {
     json!({ "raised": "OSError", "text": format!("not_moved:{why}") })
 }
@@ -800,8 +770,6 @@ fn cap_fact(ctx: &LiveFactContext, args: &Value, field: &str) -> Value {
     }
 }
 
-/// `familylanes.share` (gen3 `read_familylanes_share`): the entry's `familylanes_share` (the live recorder's key,
-/// `share` the publisher's own) while it is null or a list, `not_moved` on every snapshot fault.
 fn cap_share(ctx: &LiveFactContext, args: &Value) -> Value {
     // An unread share is no share (main's reading): the qualification's own read already names the snapshot's fault.
     match cap_snapshot_seat(ctx, args) {
@@ -822,8 +790,6 @@ fn publish_enabled(global_dir: &Path, settings: &BTreeMap<String, Value>) -> boo
     settings.get(SNAP_ENABLED_KEY).and_then(Value::as_bool).unwrap_or(true)
 }
 
-/// Publish `plan-pace-snapshot.json` and `subagent-cap-snapshot.json` monotonically under `<global>/.state/rulehost/`
-/// when `bones.snapshot_publish.enabled` is true (gen3 8c4806a027fb, 1f20b81df84a, 538b0716dca8).
 fn publish_rulehost_snapshots(global_dir: &Path, settings: &BTreeMap<String, Value>, now: f64) {
     let dir = global_dir.join(".state/rulehost");
     if fs::create_dir_all(&dir).is_err() { return; }
@@ -875,8 +841,6 @@ struct SnapSlot {
     cadence: Duration,
     next: Instant,
     active: mpsc::Sender<()>,
-    /// The clock's rounds publishing now (gen3 Publisher's live writer threads), which a close names when it cannot
-    /// certify quiescence (gen3 f9490d3d17fb).
     rounds: Arc<AtomicUsize>,
 }
 struct SnapScheduler {
@@ -899,6 +863,9 @@ impl SnapScheduler {
         let Some((_active, rounds, book)) = self.admit(id) else { return };
         rounds.fetch_add(1, Ordering::SeqCst);
         publish_on_clock(root, settings, &book, now, enabled);
+        if enabled {
+            crate::door_index::publish_due(root, settings);
+        }
         rounds.fetch_sub(1, Ordering::SeqCst);
     }
 }
@@ -1036,8 +1003,8 @@ pub(crate) fn census() -> Vec<fleetd_infra::heap::Reading> {
 }
 
 /// One tick of the look clock: the rulehost snapshots (under `bones.snapshot_publish.enabled`) and, always, the hub-cost
-/// book the hub-cost rule reads (tailing ledgers, compacting when due, and publishing in short `PUBLISH_BATCH` holds),
-/// so neither is read missing or stale while the front runs.
+/// book the hub-cost rule reads (tailing ledgers, feeding `hub_cost.fab_cost_journal` past its cursor, compacting when
+/// due, and publishing in short `PUBLISH_BATCH` holds), so neither is read missing or stale while the front runs.
 fn publish_on_clock(
     global_dir: &Path,
     settings: &BTreeMap<String, Value>,
@@ -1048,6 +1015,7 @@ fn publish_on_clock(
     if enabled { publish_rulehost_snapshots(global_dir, settings, now); }
     let conf = crate::hubcost::book::BookConf::from_settings(settings);
     book.tail(&conf);
+    let _ = book.feed_fab_cost(&conf);
     if book.fold_due(&conf) {
         if let Err(why) = book.compact_batched(&conf, now) {
             eprintln!("fleetd-hooks: hub-cost book not compacted: {why}");
@@ -1056,7 +1024,7 @@ fn publish_on_clock(
     if book.has_backing_data() {
         let path = crate::hubcost::book_path(global_dir, settings);
         let ttl = crate::hubcost::book_ttl_s(settings);
-        if let Err(why) = book.publish_batched(&path, ttl, now, false) {
+        if let Err(why) = book.publish_tick(&path, ttl, now) {
             eprintln!("fleetd-hooks: hub-cost book not published: {why}");
         }
     } else if let Err(why) = crate::hubcost::publish_book(global_dir, settings, now) {
@@ -1064,9 +1032,6 @@ fn publish_on_clock(
     }
 }
 
-/// Registration handle for the shared resident look-clock publisher (gen3 8c4806a027fb), the hub-cost watch
-/// thread (gen3 `_watch`, crate::hubcost::watch), and the hub-cost adopt thread (gen3 `adopter`, crate::hubcost::adopt)
-/// on the same state root.
 pub(crate) struct SnapshotClock {
     id: u64,
     watch: crate::hubcost::watch::Handle,
@@ -1105,7 +1070,6 @@ impl SnapshotClock {
         Self { id, watch, adopt, deadline: Mutex::new(None), done: Mutex::new(done), drained: OnceLock::new(), rounds }
     }
 
-    // Gen3 stopbound.CLOSE_JOIN_S starts at close, not when a later stop callback reaches drain.
     const CLOSE_JOIN: Duration = Duration::from_millis(250);
 
     pub(crate) fn seal(&self, deadline: Instant) -> Instant {
@@ -1120,11 +1084,6 @@ impl SnapshotClock {
         deadline
     }
 
-    /// Gen3 stopbound.CLOSE_JOIN_S is one allowance, capped by the front's earlier deadline.
-    /// The last writer and watch dropping their senders disconnects the channel; no per-thread joins.
-    /// -> gen3 Publisher.drain's verdict, sealed once: "drained" (every writer and the watch ended inside the deadline,
-    /// the only one that certifies quiescence), "in_flight" (one still holds the channel at the deadline) or "unknown"
-    /// (they ended, but not inside it).
     pub(crate) fn drain(&self) -> &'static str {
         self.drained.get_or_init(|| {
             let deadline = self.seal(Instant::now() + Self::CLOSE_JOIN);
@@ -1137,7 +1096,6 @@ impl SnapshotClock {
         })
     }
 
-    /// gen3 Publisher.alive: the names of the clock's writers still running, read for the stop journal's line.
     pub(crate) fn alive(&self) -> Vec<&'static str> {
         let mut out = Vec::new();
         if self.rounds.load(Ordering::SeqCst) > 0 {
@@ -1160,7 +1118,7 @@ impl Drop for SnapshotClock {
 }
 
 #[cfg(test)]
-mod gen3_hotfix_dfd2126e14c0 {
+mod prior_hotfix_dfd2126e14c0 {
     use super::*;
 
     #[test]
@@ -1187,6 +1145,28 @@ mod gen3_hotfix_dfd2126e14c0 {
         drop((first, second));
         assert_eq!(clock.drain(), "in_flight", "late completion must not certify a timed-out close");
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_clock_round_publishes_the_door_index_and_its_gloss() {
+        static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let root = std::env::temp_dir().join(format!(
+            "snapshot-door-{}-{}",
+            std::process::id(),
+            SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir(&root).unwrap();
+        let clock = SnapshotClock::start(root.clone(), BTreeMap::new());
+        let scopes = root.join(".state/rulehost/door-index/scopes.json");
+        assert!(!scopes.exists(), "the synchronous start must not run the store-wide publisher");
+        let settings = BTreeMap::new();
+        let enabled = publish_enabled(&root, &settings);
+        scheduler().publish_due(clock.id, &root, &settings, 1.0, enabled);
+        assert!(scopes.is_file(), "a clock round publishes the door index");
+        assert!(root.join(".state/rulehost/gloss.json").is_file(), "a clock round publishes the gloss map");
+        drop(clock);
+        let _ = fs::remove_dir_all(root);
     }
 }
 
@@ -1244,7 +1224,7 @@ MainPID=0
         let tmp = std::env::temp_dir().join(format!("hubcost-release-daemons-{}", std::process::id()));
         let _ = fs::remove_dir_all(&tmp);
         let proc_root = tmp.join("proc");
-        let releases = tmp.join("gen5/releases");
+        let releases = tmp.join("runtime/releases");
         let user = "0::/user.slice/user-1000.slice/user@1000.service";
         // A renamed front: no list names it, its exe runs from a release.
         fake_proc(&proc_root, 11, &releases.join("abc/bin/fleetd"), &format!("{user}/fleet.slice/fleet-front-renamed.service\n"));
@@ -1266,7 +1246,7 @@ MainPID=0
 
     #[test]
     fn cgroup_service_takes_the_leaf_unit_and_never_the_user_manager() {
-        assert_eq!(cgroup_service("0::/user.slice/user-1000.slice/user@1000.service/fleet.slice/fleet-fleetd-gen5.service\n").as_deref(), Some("fleet-fleetd-gen5.service"));
+        assert_eq!(cgroup_service("0::/user.slice/user-1000.slice/user@1000.service/fleet.slice/fleet-fleetd-current.service\n").as_deref(), Some("fleet-fleetd-current.service"));
         assert_eq!(cgroup_service("0::/user.slice/user-1000.slice/user@1000.service/fleet.slice/fleet-fabd.service/jobs\n").as_deref(), Some("fleet-fabd.service"));
         assert_eq!(cgroup_service("0::/user.slice/user-1000.slice/user@1000.service/agents.slice/fleet-call-1.scope\n"), None);
         assert_eq!(cgroup_service("12:pids:/x.service\n"), None);
@@ -1293,8 +1273,6 @@ mod cap_snapshot_tests {
         std::fs::write(dir.join("subagent-cap-snapshot.json"), doc.to_string()).unwrap();
     }
 
-    /// neon 197ecc6e P1 (capacity_hubcost.rs cap snapshot): a file that does not read was reported missing, and a live
-    /// override reverted to its default still matched a snapshot computed under the override.
     #[test]
     fn a_corrupt_snapshot_is_corrupt_and_a_reverted_override_is_stale() {
         let global = std::env::temp_dir().join(format!("cap-snapshot-{}", std::process::id()));
@@ -1374,11 +1352,6 @@ mod cap_snapshot_tests {
             .unwrap_or(0)
     }
 
-    /// gate-2 row 556f1e52d23f: the look clock republishes `hub-cost-book.json` every tick with a fresh
-    /// `published_at`, so the file's stat moves each round and the stat-keyed cache re-read and re-parsed
-    /// the whole book per `hubcost.book_entries` call. The publish now hands its doc to this process
-    /// (crate::published): reads answer with one stat and no file IO, and a write this process did not
-    /// make still moves the stamp and is read from the file.
     #[test]
     fn book_entries_serves_the_just_published_book_without_rereading_it() {
         let dir = std::env::temp_dir().join(format!("hubcost-published-{}", std::process::id()));
@@ -1449,9 +1422,6 @@ mod cap_snapshot_tests {
         let _ = std::fs::remove_dir_all(&global);
     }
 
-    /// row 615689b3c6f9: `merge_cap_snapshot`'s write and its `published::note` stamp run under
-    /// the one publish lock, so `record_cap_fact` on a hook thread and the look clock cannot land
-    /// write A, write B, note B, note A — A's doc under B's stat. Held from the test, a merge must wait.
     #[test]
     fn merge_cap_snapshot_waits_on_the_publish_write_lock() {
         let global = std::env::temp_dir().join(format!("cap-snapshot-writelock-{}", std::process::id()));
@@ -1528,6 +1498,182 @@ mod cap_snapshot_tests {
         let live_doc = read_snapshot_file(&cap_path).expect("snapshot on disk");
         assert_eq!(live_doc["seats"]["seat-00"]["limit"]["n"], json!(4));
         let _ = std::fs::remove_dir_all(&global);
+    }
+
+    #[test]
+    fn clock_appends_only_the_change_and_replays_it_before_the_next_checkpoint() {
+        use crate::hubcost::book::{append_native_row, BookConf, SharedBook};
+        let global = std::env::temp_dir().join(format!("hubcost-clock-delta-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&global);
+        let root = global.join(".state/hooks");
+        let settings = BTreeMap::from([("hub_cost.book_ttl_s".to_owned(), json!(300))]);
+        let conf = BookConf::from_settings(&settings);
+        let path = crate::hubcost::book_path(&global, &settings);
+        let now = 1_800_000_000.0;
+        let append = |name: &str, t| {
+            assert!(append_native_row(&root, &[json!([name, 0])], Some(95.0), Some(12.0), None, t).unwrap());
+        };
+        for i in 0..512 { append(&format!("shape-{i} run"), now); }
+        let shared = SharedBook::load(&root, &conf);
+        let tick = |t| publish_on_clock(&global, &settings, &shared, t, false);
+        tick(now);
+        let initial = fs::read(&path).unwrap();
+        assert!(initial.len() > 32_768);
+        let writes = || fs::read_to_string("/proc/thread-self/io").unwrap().lines()
+            .find_map(|l| l.strip_prefix("wchar:")).unwrap().trim().parse::<u64>().unwrap();
+        let start = writes();
+        append("delta run", now + 1.0);
+        tick(now + 30.0);
+        let written = writes() - start;
+        let mut c = ctx(&global, settings.clone());
+        c.now_epoch = now + 30.0;
+        let ask = json!({"shapes":["delta run"], "families":["delta"]});
+        let live = read_hubcost_book_entries(&c, &ask).unwrap();
+        assert!(live["rows"]["delta run"]["0"].is_array(), "{live}");
+        let reloaded = SharedBook::load(&root, &conf);
+        let replay = reloaded.book_arc();
+        let (rows, programs) = replay.read().unwrap().read_published_entries(&["delta run"], &["delta"]);
+        assert_eq!(live["rows"], Value::Object(rows));
+        assert_eq!(live["programs"], Value::Object(programs));
+        println!("one appended change wrote {written} B for a {} B book", initial.len());
+        assert!((1..4096).contains(&written), "expected only the ledger append, got {written} B");
+        assert!(fs::read(&path).unwrap() == initial, "the fresh checkpoint must not move");
+        tick(now + 150.0);
+        assert!(fs::read(&path).unwrap() == initial, "half-TTL checkpoint appends to delta sidecar without rewriting base");
+        let sig_150 = fleetd_infra::tail::stat_key(&path).unwrap().unwrap();
+        let disk = cached_foreign_book(&path, sig_150).unwrap().unwrap();
+        assert_eq!(disk["rows"]["delta run"], live["rows"]["delta run"]);
+        fs::write(&path, "{}").unwrap();
+        tick(now + 151.0);
+        let restored: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert_eq!(restored["rows"]["delta run"], live["rows"]["delta run"]);
+        assert!(!crate::hubcost::book::book_delta_path(&path).exists(), "full restore removes stale delta sidecar");
+        fs::remove_dir_all(&global).unwrap();
+    }
+
+    #[test]
+    fn clock_half_ttl_checkpoints_append_delta_instead_of_rewriting_full_book() {
+        use crate::hubcost::book::{append_native_row, BookConf, SharedBook};
+        use std::os::unix::fs::MetadataExt;
+        let global = std::env::temp_dir().join(format!("hubcost-delta-sidecar-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&global);
+        let root = global.join(".state/hooks");
+        let settings = BTreeMap::from([("hub_cost.book_ttl_s".to_owned(), json!(300))]);
+        let conf = BookConf::from_settings(&settings);
+        let path = crate::hubcost::book_path(&global, &settings);
+        let now = 1_800_000_000.0;
+        let append = |name: &str, t| {
+            assert!(append_native_row(&root, &[json!([name, 0])], Some(95.0), Some(12.0), None, t).unwrap());
+        };
+        for i in 0..512 {
+            append(&format!("shape-{i} run"), now);
+        }
+        let shared = SharedBook::load(&root, &conf);
+        let tick = |t| publish_on_clock(&global, &settings, &shared, t, false);
+        tick(now);
+        let initial = fs::read(&path).unwrap();
+        let base_ino = fs::symlink_metadata(&path).unwrap().ino();
+        assert!(initial.len() > 32_768, "base book must exceed 32 KiB: {}", initial.len());
+
+        let writes = || {
+            fs::read_to_string("/proc/thread-self/io")
+                .unwrap()
+                .lines()
+                .find_map(|l| l.strip_prefix("wchar:"))
+                .unwrap()
+                .trim()
+                .parse::<u64>()
+                .unwrap()
+        };
+
+        // First half-TTL checkpoint (now + 150s): must append a small delta, not rewrite full hub-cost-book.json.
+        append("delta-1 run", now + 10.0);
+        let w0 = writes();
+        tick(now + 150.0);
+        let written_150 = writes().saturating_sub(w0);
+        assert_eq!(
+            fs::symlink_metadata(&path).unwrap().ino(),
+            base_ino,
+            "half-TTL checkpoint must not rewrite base hub-cost-book.json"
+        );
+        assert!(
+            written_150 < 4096,
+            "half-TTL checkpoint must write only delta (<4 KiB), got {written_150} B for {} B book",
+            initial.len()
+        );
+
+        // Second half-TTL checkpoint (now + 300s): still appends delta without rewriting base book.
+        append("delta-2 run", now + 200.0);
+        let w1 = writes();
+        tick(now + 300.0);
+        let written_300 = writes().saturating_sub(w1);
+        assert_eq!(
+            fs::symlink_metadata(&path).unwrap().ino(),
+            base_ino,
+            "second half-TTL checkpoint must not rewrite base hub-cost-book.json"
+        );
+        assert!(
+            written_300 < 4096,
+            "second half-TTL checkpoint must write only delta (<4 KiB), got {written_300} B for {} B book",
+            initial.len()
+        );
+
+        // Cold/foreign disk-only reader (bypassing in-process published::BOOKS) past base TTL (now + 350s)
+        // must replay the delta sidecar and see fresh published_at plus both appended delta shapes.
+        let sig = fleetd_infra::tail::stat_key(&path).unwrap().unwrap();
+        let disk_doc = cached_foreign_book(&path, sig).expect("foreign read").expect("book present");
+        let disk_pub_at = disk_doc["published_at"].as_f64().unwrap();
+        assert!(
+            (now + 350.0) - disk_pub_at <= 300.0,
+            "disk-only reader must stay fresh via delta published_at={disk_pub_at} at t={}",
+            now + 350.0
+        );
+        assert!(disk_doc["rows"]["delta-1 run"]["0"].is_array(), "missing delta-1 in replayed disk doc");
+        assert!(disk_doc["rows"]["delta-2 run"]["0"].is_array(), "missing delta-2 in replayed disk doc");
+        assert!(disk_doc["programs"]["delta-1"].is_array(), "missing delta-1 program in replayed disk doc");
+        assert!(disk_doc["programs"]["delta-2"].is_array(), "missing delta-2 program in replayed disk doc");
+
+        // Torn trailing delta line (mid-append crash) must be ignored safely without losing earlier deltas.
+        let delta_path = crate::hubcost::book::book_delta_path(&path);
+        assert!(delta_path.is_file(), "delta sidecar must exist after half-TTL checkpoints");
+        let delta_size = fs::symlink_metadata(&delta_path).unwrap().len();
+        println!(
+            "hub-cost-book delta proof: base={} B, tick@150s={} B, tick@300s={} B, delta_file={} B ({:.2}% of 2 full rewrites)",
+            initial.len(),
+            written_150,
+            written_300,
+            delta_size,
+            ((written_150 + written_300) as f64) * 100.0 / ((initial.len() * 2) as f64)
+        );
+        {
+            use std::io::Write;
+            let mut f = fs::OpenOptions::new().append(true).open(&delta_path).unwrap();
+            f.write_all(b"{\"v\":1,\"base_ino\":0,\"partial").unwrap();
+        }
+        let disk_after_torn = cached_foreign_book(&path, sig).expect("foreign read with torn tail").expect("book present");
+        assert_eq!(disk_after_torn["rows"]["delta-2 run"], disk_doc["rows"]["delta-2 run"]);
+
+        // Hourly compaction (now + 3600s) rewrites hub-cost-book.json with all deltas merged and removes sidecar.
+        tick(now + 3600.0);
+        assert_ne!(fs::symlink_metadata(&path).unwrap().ino(), base_ino, "hourly compaction must rewrite base book");
+        assert!(!delta_path.exists(), "compaction must unlink delta sidecar");
+        let compacted: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert_eq!(compacted["rows"]["delta-1 run"], disk_doc["rows"]["delta-1 run"]);
+        assert_eq!(compacted["rows"]["delta-2 run"], disk_doc["rows"]["delta-2 run"]);
+
+        // Tombstone propagation: trimming shapes via compact_batched emits null tombstones in the next delta
+        // so disk-only readers see trimmed shapes removed without rewriting base hub-cost-book.json.
+        let mut trim_conf = conf.clone();
+        trim_conf.book_max_shapes = 100;
+        let dropped = shared.compact_batched(&trim_conf, now + 3610.0).expect("trim compact");
+        assert!(dropped.dropped_shapes > 0);
+        tick(now + 3750.0);
+        let sig2 = fleetd_infra::tail::stat_key(&path).unwrap().unwrap();
+        let after_trim = cached_foreign_book(&path, sig2).expect("foreign read after trim").expect("book present");
+        assert!(after_trim["rows"].as_object().unwrap().len() <= 100, "trimmed shapes must be dropped via delta tombstones or compaction");
+        assert!(after_trim["rows"].get("delta-2 run").is_some(), "most recently seen delta shape stays");
+
+        let _ = fs::remove_dir_all(&global);
     }
 
     #[test]
@@ -1726,5 +1872,46 @@ mod cap_snapshot_tests {
         );
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Gate-2 memory: `hub-cost-native.jsonl` grew without bound because compaction folded every row into the snapshot
+    /// yet never dropped the folded prefix. Compaction must rewrite the ledger to its unfolded suffix (rows past the
+    /// snapshot's `native_offset`), so the file stays small while the book loses and double-counts nothing: a reloaded
+    /// book reads the same cells, and a row appended after the trim counts once.
+    #[test]
+    fn compact_trims_the_native_ledger_to_its_unfolded_suffix() {
+        use crate::hubcost::book::{append_native_row, BookConf, SharedBook};
+        let global = std::env::temp_dir().join(format!("hubcost-native-trim-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&global);
+        let root = global.join(".state/hooks");
+        let settings = BTreeMap::new();
+        let conf = BookConf::from_settings(&settings);
+        let now = 1_800_000_000.0;
+        for i in 0..300usize {
+            assert!(append_native_row(&root, &[json!([format!("trimshape-{i:03} run"), 0])], Some(95.0), Some(12.0), None, now + i as f64 * 0.001).unwrap());
+        }
+        let ledger = root.join(".state").join(crate::hubcost::book::NATIVE_LEDGER);
+        let before_bytes = fs::metadata(&ledger).unwrap().len();
+        assert!(before_bytes > 8 * 1024, "the ledger must start meaningfully sized: {before_bytes}");
+
+        let shared = SharedBook::load(&root, &conf);
+        let (rows_before, _) = shared.book_arc().read().unwrap().read_published_entries(&["trimshape-000 run"], &[]);
+        assert!(rows_before.contains_key("trimshape-000 run"), "rows folded at load: {rows_before:?}");
+        shared.compact_batched(&conf, now + 1.0).expect("compact");
+        let after_bytes = fs::metadata(&ledger).unwrap().len();
+        assert!(
+            after_bytes <= 4096,
+            "compaction must drop the folded prefix of hub-cost-native.jsonl (was {before_bytes} B, now {after_bytes} B)"
+        );
+
+        // A row appended after the trim lands whole and counts exactly once on the next load.
+        assert!(append_native_row(&root, &[json!(["posttrim run", 0])], Some(95.0), Some(12.0), None, now + 2.0).unwrap());
+        let reloaded = SharedBook::load(&root, &conf);
+        let replay = reloaded.book_arc();
+        let (rows_after, _) = replay.read().unwrap().read_published_entries(&["trimshape-000 run", "posttrim run"], &[]);
+        assert_eq!(rows_after["trimshape-000 run"], rows_before["trimshape-000 run"], "a folded row must not double-count after the trim");
+        assert!(rows_after.contains_key("posttrim run"), "a post-trim append must be read: {rows_after:?}");
+
+        let _ = fs::remove_dir_all(&global);
     }
 }

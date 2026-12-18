@@ -4,7 +4,7 @@
 //! `fleetd-gates::bridge::GateLandCoordinator`.
 
 use crate::policy::canonical_json_bytes;
-use crate::sqlite_store::GEN3_DB_FILE_NAME;
+use crate::sqlite_store::FABD_DB_FILE_NAME;
 use crate::{base64_encode, ErrorCode, FabError, LandBridge};
 use fleetd_gates::bridge::{
     CoordinatorError, GateLandCoordinator, LandProposalOutcome, LandProposalRequest, LandReceipt,
@@ -82,7 +82,7 @@ impl GateLandBridge {
     pub fn with_receipt_store(receipt_store_path: PathBuf) -> Result<Self, FabError> {
         let sqlite_path = receipt_store_path
             .parent()
-            .map(|dir| dir.join(GEN3_DB_FILE_NAME));
+            .map(|dir| dir.join(FABD_DB_FILE_NAME));
         let coordinator =
             GateLandCoordinator::with_receipt_store(GateConfig::default(), receipt_store_path)
                 .map_err(map_coordinator_error)?;
@@ -937,10 +937,6 @@ fn map_gate_refusal(refusal: &GateRefusal) -> FabError {
     FabError::with_details(code, format!("gate refused: {refusal:?}"), json!({ "gate_refusal": format!("{refusal:?}") }))
 }
 
-/// Gen3 1c1df77a419d (`fabd/localrun.py` `finish_audits`): fold `audit-result.json` into
-/// `qualification.json` atomically (`qualification.tmp`, fsync, replace). Returns `None` when
-/// nothing to fold or on success; returns `"audit result unreadable, no receipt: <err>"` without
-/// touching `qualification.json` on IO/JSON errors.
 pub fn finish_audits(directory: &Path, evidence: Option<&Map<String, Value>>) -> Option<String> {
     let evidence = evidence.filter(|m| !m.is_empty())?;
     let result = directory.join("audit-result.json");
@@ -959,8 +955,6 @@ pub fn finish_audits(directory: &Path, evidence: Option<&Map<String, Value>>) ->
     Some(format!("audit result unreadable, no receipt: {err}"))
 }
 
-/// Fold `audit-result.json` using `qualification-request.json` and append `"fabd localrun: <reason>\n"`
-/// to `log_path` when unreadable (gen3 1c1df77a419d `localrun.py` `main`).
 pub fn finish_audits_into_log(directory: &Path, log_path: &Path) -> Option<String> {
     let req_path = directory.join("qualification-request.json");
     let bytes = match read_regular(&req_path) {
@@ -979,8 +973,6 @@ pub fn finish_audits_into_log(directory: &Path, log_path: &Path) -> Option<Strin
     reason
 }
 
-/// Gen3 1c211a4d6ec6 (`fabd/holdclass.py` `RoomHoldStoreError`): raised when a room log exists
-/// but cannot be opened, read, or decoded as UTF-8.
 #[derive(Debug)]
 pub struct RoomHoldStoreError { pub path: PathBuf, pub cause: String }
 
@@ -994,8 +986,6 @@ impl std::error::Error for RoomHoldStoreError {}
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RoomHold { pub hold_class: String, pub blocking: bool, pub text: String }
 
-/// Gen3 1c211a4d6ec6 (`fabd/holdclass.py` `read_room_holds`): `NotFound` alone returns empty;
-/// any other open/read/UTF-8 error returns `Err(RoomHoldStoreError)` so callers fail closed.
 pub fn read_room_holds(chat_dir: &Path, room: &str) -> Result<Vec<RoomHold>, RoomHoldStoreError> {
     let path = chat_dir.join(format!("{room}.jsonl"));
     let bytes = match read_regular(&path) {

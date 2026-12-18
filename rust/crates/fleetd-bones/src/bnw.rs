@@ -1,30 +1,3 @@
-//! The BNW-override watch (gen3 fleetd/bones/bnw.py, 239 lines, mounted by fleetd/bones/live.py; gen 1's bnwwatch.py).
-//! Owner 2026-10-23: an override relayed as a chat post does not reach the review and land machinery, so every row it
-//! covers carries a `bnw-override` ref and is watched until it is live. A row marked and not live past
-//! `bones.bnw.live_max_min` is RED and its holder is woken once.
-//!
-//!   tick `bnw-rows`     the task union (duty 8's `Tasks::task_rows`, gen3 `read_tasks`), re-read when its ledgers move
-//!                       and at the instant the next owed row reaches its window; no timer of its own (`bones.bnw.look_s`
-//!                       is retired: the event clock has no look cadence).
-//!   projection `bnw`    each marked row: LIVE (closed, or a `live:<sha>` ref), WAITING (a `waits:<id>` ref naming a row
-//!                       that is still open), INSIDE its window, or RED. `fleet q bnw [--all]`.
-//!   sub `bnw-live`      each RED row from a readable union opens obligation `bnw-live/<row>` on its holder, due at once.
-//!   remedy `bnw-wake`   one keyed DM to the holder (idempotent: the key is the row's); undelivered or unread ground
-//!                       retries after `bones.bnw.wake_retry_s`. The outcome record keeps it to one wake per row.
-//!
-//! gen3's known defects, each proved on gen3 (job_4db0d3c6adae977ebf388aaf, gen3 7e2b61556482) and cured here
-//! (tests/bnw.rs; ledger/divergences.jsonl `bnw-*`):
-//!   D1 the window was read from the row's own stamps (`created`, a numeric `ts`), not the mark: a row marked after its
-//!      first hour read RED at once and was never woken, and a row stamped only in ISO read unknown forever. Here the
-//!      window opens at the first read that finds the row owed, and closes when it stops being owed.
-//!   D2 `waits:<id>` parked a row for good, even after the row it waits on went live.
-//!   D3 a row that lost its mark or left the fold stayed RED in the projection and the pulse forever.
-//!   D4 the wake prescribed "plain git, no read gate", which the BNW lease fence refuses to every seat but its holder.
-//!   D5 a window that closed while the union was unread paged nobody, and a row that read live once the union read again
-//!      left the watch silently (local-ai's oracle, bnw_unread_task_union_at_the_deadline, job_b88ae853). Here a window
-//!      no read saw close (the union unread, or the front down across a kept deadline) is judged at the next readable
-//!      fold as of its deadline: a row whose close or last write is by then met it; a later one pages as late; a row with
-//!      no time on record, or no longer marked, pages naming the unread span.
 
 use crate::clock::{hold, now_system_time, Body, Ctx, Input, JsonlCursor, Mount, Outcome};
 use crate::kernel::{clock_hm, secs, Answer, Breach, Obligation};
@@ -48,8 +21,6 @@ pub type Row = Map<String, Value>;
 pub type Rows = Arc<dyn Fn() -> Result<Arc<BTreeMap<String, Arc<Row>>>, String> + Send + Sync>;
 /// One keyed DM to a seat: (seat, text, key).
 pub type Tell = Arc<dyn Fn(&str, &str, &str) -> Result<(), String> + Send + Sync>;
-/// How a [`Tell`]'s Err begins when its key already holds a row written with other words (fleetd-chat `KeyReused`'s
-/// label): gen3 kernel.py `Reused` (:396-399), the row already written, which a caller may count as delivered.
 pub const REUSED: &str = "operation key reused with different payload";
 
 #[derive(Clone, Debug, PartialEq)]
@@ -81,8 +52,6 @@ pub struct Watch {
     pub kept_fault: Option<String>,
     /// The instant of the last readable fold: a window that closed after it and before the next was seen by no read.
     pub read_at: f64,
-    /// Rows whose window closed unseen (the union unread, or the front down), judged at the next readable fold as of
-    /// their deadline: each pages once (gen3 let them leave silently), and stays kept in `owed_at` until it has.
     pub missed: BTreeMap<String, Missed>,
     /// All `waits:<id>` targets named by currently marked rows (even currently-live ones, so reopening one wakes).
     pub waits_on: BTreeSet<String>,
@@ -210,9 +179,6 @@ impl Watch {
         out
     }
 
-    /// The pulse's clause while a row is due (gen3 `phrase`): `BNW RED: N (oldest 41m: <row>)` for the rows past their
-    /// window, then each window no read saw close (D5) until its page is delivered: `1 missed unread (closed 14:05: <row>)`.
-    /// None when nothing is due, and while the union is unread (its rows are then a stale read; `fleet q bnw` says so).
     pub fn phrase(&self, now: f64) -> Option<String> {
         if self.unread.is_some() {
             return None;

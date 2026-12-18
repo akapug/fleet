@@ -1,10 +1,3 @@
-//! Gen3 `fleetd/storebackup.py`: `fleet store backup` — the age of the rules store's last good
-//! backup copy, and its restore command (printed, never run). The copy is made by the hub's
-//! `repo-backup` tool; this asks it `repo-backup entries` and reads the stamp it wrote.
-//!
-//! Served in gen3 through the seats `store` top-level verb (only `backup`, raw words after the
-//! verb); gen5's front sends every `fleet store …` word as `store.command`, so the verb lives
-//! here and takes its words RAW like gen3's `serve` — no flag grammar.
 
 use std::path::Path;
 use std::process::Command;
@@ -86,8 +79,6 @@ fn paths(settings: &SettingsEngine, now: f64) -> Result<Vec<String>, String> {
 }
 
 /// `pwd.getpwuid(os.getuid()).pw_dir` — the account home the tool's timer runs with.
-/// gen3 reads the REAL uid; this reads the effective one (`peer::effective_uid` is the crate's
-/// sanctioned safe wrapper) — identical unless fleetd itself runs setuid.
 fn account_home() -> String {
     let uid = fleetd_infra::peer::effective_uid();
     fleetd_infra::account::home(fleetd_infra::account::Account::Uid(uid))
@@ -153,7 +144,6 @@ fn entries(settings: &SettingsEngine, now: f64) -> Result<Vec<[String; FIELD_COU
     Ok(rows)
 }
 
-/// `span(seconds)`: gen3's compact age (`45m`, `3h 12m`, `2d`), `int()` truncation first.
 fn span(seconds: f64) -> String {
     let s = seconds as i64;
     if s < 3600 {

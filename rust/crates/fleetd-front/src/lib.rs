@@ -1,7 +1,4 @@
-//! Duty 1: daemon front, protocol, router. PLAN.md names the duty and its line budget (checks/budgets.json); DECISIONS.md
-//! governs; docs/duty1-front.md is this crate's design. The front owns the socket, the frame, the handshake and the proof,
-//! and routes each op to the duty that owns it (ledger/routes-duty1.jsonl). An op whose duty is not built answers a typed
-//! `not_implemented` naming that duty.
+//! Duty 1: daemon front, protocol, router.
 
 #![deny(unsafe_code)]
 
@@ -99,27 +96,10 @@ pub fn duty_name(n: u8) -> Option<&'static str> {
     DUTIES.iter().find(|(d, _)| *d == n).map(|(_, name)| *name)
 }
 
-/// The duties plugged into this server, reading gen3's files in `global` (listen::global_dir_from_env; the routed state
-/// root's parent): the composition. A built duty adds its one line here (its
-/// crate's type that implements fleetd_infra::duty::Duty); the router never names it. Duty 1's own handlers are the
-/// front's, always in.
 pub fn duties(global: &Path) -> Result<Vec<Arc<dyn Duty>>, String> {
     duties_at(global, global, &global.join(settings::Settings::defaults().chat_dir))
 }
 
-/// Duty 10's account switch over duty 2, as the live front binds it: the pane host's account door, its Claude account list
-/// (`SeatsDuty::host_claude_accounts`, gen3 autoswitch.py `host_accounts`), its switch exposure (gen3 `switch_ready`) and
-/// its select (`SeatsDuty::host_select_claude` -> `Orca::select_claude_account` with `movesRunningSessions: true`, gen3
-/// `7e45993e3fe3`); duty 2's process census (gen3 autoswitch.py `_census_rows` over procs.py) and its seat register (gen3 the
-/// seats domain's records). The agy account switch's arms (gen3 agyswitch.py over its seat domain): the vendor CLI's own
-/// `agy usage --json` (the account meter's bounded exec), the seat's pane quota banner, its live agy process and presence
-/// lock, the record's compare-and-swap under its custody fence, `fleet seat relaunch` and the rest door, each duty 2's
-/// own door acting as `AUTOSWITCH_BY`. The Claude off-home move relaunches through the same door with `--now` (gen3
-/// autoswitch.py `move_seat`, :1057). The seat's lead in duty 2's paging order (gen3 `lead_for`) and the pass's chat rows
-/// (gen3 `_say` and `page_lead` over `post.machine_row(..., "autoswitch", dm=, room=, key=)`) are bound once the front
-/// gives the chat store and the settings fold ([`AutoswitchSeams::with_chat`]). Owner pages use duty 14's notifier.
-/// The post-switch limit dialog's pane read, Enter, line and hold are duty 2's fenced observation and write
-/// (`SeatsDuty::pane_sight`/`type_if`, task/13793), gated by `autoswitch.dialog_auto_send` in the planner.
 pub struct AutoswitchSeams {
     pub seats: Arc<fleetd_seats::SeatsDuty>,
     chat: Option<(landtell::Say, residentpasses::Setting)>,
@@ -152,9 +132,6 @@ impl AutoswitchSeams {
     }
 }
 
-/// Duty 10's family rest over duty 2's seat domain, as the live front binds it (gen3 bones/live.py mounts
-/// True for `orca account list --json` (without `--agent`), which Orca's running unix socket answers in two calls
-/// (`accounts.list` and `accounts.antigravityList`, joined as the CLI joins them).
 fn is_plain_orca_account_list(argv: &[String]) -> bool {
     argv.len() >= 3
         && argv[1] == "account"
@@ -179,10 +156,6 @@ pub fn orca_exec_via_seats(
     fleetd_planner::agymeter::exec_bounded(argv, &[], cwd, timeout_s)
 }
 
-/// `Rest(global_dir, setting, door=seat_domain, relaunch=relaunch)`): the derived rest record (`familylanes::REST_BY`, role
-/// `derived`) brought to rest through the shared at-rest door without the interrupt (gen3 `restlive`, interrupt=False),
-/// its end, the at-rest turn reader a derived rest lands on (gen3 `atrest.turn`), and `fleet seat relaunch <seat>` as the
-/// kernel for a seat whose rest ended. Each is the same door `fleet seat rest` and the account switch's park write through.
 pub struct FamilyRestDoor {
     pub seats: Arc<fleetd_seats::SeatsDuty>,
 }
@@ -191,7 +164,6 @@ impl fleetd_planner::familylanes::RestDoor for FamilyRestDoor {
     fn rest(&self, seat: &str, because: &str) -> Result<(), String> {
         use fleetd_planner::familylanes::{REST_BY, REST_ROLE};
         self.seats.rest_mark(seat, because, REST_BY, REST_ROLE, None, epoch_now())?;
-        // What bringing the seat to rest did is the door's own answer; the rest stands whatever it says (gen3 logs it).
         let _ = self.seats.at_rest_pressed(seat, false, "the family rest");
         Ok(())
     }
@@ -219,7 +191,6 @@ impl fleetd_planner::familylanes::RestDoor for FamilyRestDoor {
     }
 }
 
-/// Who the account switch's seat acts are by (gen3 agyswitch's kernel caller and its chat label).
 pub const AUTOSWITCH_BY: &str = "fleet-autoswitch";
 
 fn epoch_now() -> f64 {
@@ -288,8 +259,6 @@ impl fleetd_planner::autoswitch::Seams for AutoswitchSeams {
         fleetd_planner::agymeter::exec_bounded(argv, env, cwd, timeout_s)
     }
 
-    /// Fleet's compaction and subagent cache lifetime onto the target home before the alias moves (duty 2,
-    /// fleetd_seats::harnesskeys; gen3 autoswitch.py `settle_harness_keys`).
     fn prepare_home(&self, home: &str) -> Result<String, String> {
         self.seats.render_harness_keys(home)
     }
@@ -306,9 +275,9 @@ impl fleetd_planner::autoswitch::Seams for AutoswitchSeams {
         self.seats.pane_wall(seat, epoch_now())
     }
 
-    /// Duty 2's own word for a working seat — the read `fleet seat state` shows: its turn mid, or a live tool process of
-    /// its own past its turn end (its helpers, a fab job; fleetd_seats::working). The agy pass asks it before it treats a
-    /// wall park or banner as in force, so a seat waiting on its helpers is never read as quiet (12-12 23:55Z).
+    /// Duty 2's own word for a working seat — the read `fleet seat state` shows: its turn mid, or a live tool process
+    /// of its own past its turn end (its helpers, a fab job; fleetd_seats::working). The agy pass asks it before it
+    /// treats a wall park or banner as in force, so a seat waiting on its helpers is never read as quiet.
     fn working(&self, seat: &str) -> Result<Option<String>, String> {
         let (verdict, facts) = self.seats.verdict(seat)?;
         Ok((verdict.state == fleetd_seats::state::WORKING)
@@ -323,12 +292,6 @@ impl fleetd_planner::autoswitch::Seams for AutoswitchSeams {
         self.seats.put_record_if(seat, record_map(was)?, record_map(now)?)
     }
 
-    /// `fleet seat relaunch <seat> --no-drain --session <its conversation>` (gen3 agyswitch `_relaunch`), or
-    /// `fleet seat relaunch <seat> --now WHY` (gen3 autoswitch.py `move_seat` :1057, the Claude off-home move; a family
-    /// with no exit text is refused there by the relaunch itself, before anything is typed): rc 0 is started, a vendor
-    /// fold proved on the conversation by the relaunch's own proof. A refusal while the old process still runs is a
-    /// refusal before stop (Err); any other refusal followed the stop, or cannot say it did not (`queued`).
-    /// A conversation other than the record's is refused here: the relaunch would fold onto it beside the live process.
     fn relaunch(&self, seat: &str, ask: &fleetd_planner::autoswitch::Relaunch) -> Result<fleetd_planner::autoswitch::Started, String> {
         let record = self.seats.records()?.remove(seat).ok_or("no seat record")?;
         let recorded = record.get("session").and_then(serde_json::Value::as_str).unwrap_or_default();
@@ -339,9 +302,6 @@ impl fleetd_planner::autoswitch::Seams for AutoswitchSeams {
         let mut args = if ask.no_drain {
             vec![seat.to_owned(), "--no-drain".into(), "--why".into(), ask.why.clone()]
         } else {
-            // The Claude move resumes the seat on another home: that home trusts its cwd first, as a start's does
-            // (duty 2's `seed_for_start`), or the resumed seat sits deaf at Claude Code's trust dialog (12-06 3:20pm PT,
-            // the incident `fleet seat rehome` cures; the relaunch itself seeds none).
             let cwd = ["worktree", "repo"].iter().find_map(|k| record.get(*k).and_then(serde_json::Value::as_str).filter(|s| !s.is_empty()));
             if let Some(cwd) = cwd.map(Path::new) {
                 self.seats.seed_for_start(seat, cwd, fleetd_seats::home::CLAUDE_LOCK_WAIT)
@@ -377,8 +337,6 @@ impl fleetd_planner::autoswitch::Seams for AutoswitchSeams {
         self.seats.rest_until(seat, until, why, AUTOSWITCH_BY, epoch_now()).map(|phrase| format!("rested ({phrase})"))
     }
 
-    /// The seat's lead in duty 2's paging order (gen3 autoswitch.py `lead_for` over ops.lead_for); a seat with no record
-    /// reads as no lead, as gen3's empty record does.
     fn lead(&self, seat: &str) -> Result<Option<String>, String> {
         let (_, setting) = self.chat.as_ref().ok_or(fleetd_planner::autoswitch::NOT_BOUND)?;
         let record = self.seats.records()?.remove(seat).unwrap_or_default();
@@ -410,13 +368,10 @@ impl fleetd_planner::autoswitch::Seams for AutoswitchSeams {
         }
     }
 
-    /// gen3 `autoswitch.lift_parks` -> `Lifecycle.lift`: duty 2's wall-park actuator lifts the episode the switch ended.
     fn lift(&self, seat: &str, episode: &str, why: &str) -> Result<String, String> {
         self.seats.wall_lift(seat, episode, why)
     }
 
-    /// The post-switch limit dialog's pane read (task/13793): duty 2's one fenced observation, its screen between two reads
-    /// of who owns the pane (pane handle, the live process's hook-filed session and its generation).
     fn pane(&self, seat: &str) -> Result<Option<fleetd_planner::autoswitch::DialogPane>, String> {
         let sight = self.seats.pane_sight(seat, self.seats.pane_tail_lines())?;
         Ok(sight.map(|s| fleetd_planner::autoswitch::DialogPane {
@@ -426,14 +381,14 @@ impl fleetd_planner::autoswitch::Seams for AutoswitchSeams {
     }
 
     /// ONE Enter through duty 2's fenced write ([`fleetd_seats::SeatsDuty::type_if`]), claimed once per conversation
-    /// generation ([`DIALOG_ATTEMPT`]).
-    fn enter(&self, seat: &str, binding: &fleetd_planner::autoswitch::DialogBinding, expect: &dyn Fn(&str) -> bool) -> Result<fleetd_planner::autoswitch::DialogSent, String> {
-        dialog_sent(self.seats.type_if(seat, &fence_binding(binding), DIALOG_ATTEMPT, fleetd_seats::duty::FenceWrite::Enter, self.seats.pane_tail_lines(), expect))
+    /// generation and limit refusal ([`dialog_attempt`]).
+    fn enter(&self, seat: &str, binding: &fleetd_planner::autoswitch::DialogBinding, refusal: &str, expect: &dyn Fn(&str) -> bool) -> Result<fleetd_planner::autoswitch::DialogSent, String> {
+        dialog_sent(self.seats.type_if(seat, &fence_binding(binding), &dialog_attempt(refusal), fleetd_seats::duty::FenceWrite::Enter, self.seats.pane_tail_lines(), expect))
     }
 
     /// ONE resume line through the same fence, into a composer the host's conditional send proves empty.
-    fn type_line(&self, seat: &str, binding: &fleetd_planner::autoswitch::DialogBinding, line: &str, expect: &dyn Fn(&str) -> bool) -> Result<fleetd_planner::autoswitch::DialogSent, String> {
-        dialog_sent(self.seats.type_if(seat, &fence_binding(binding), DIALOG_ATTEMPT, fleetd_seats::duty::FenceWrite::Line(line), self.seats.pane_tail_lines(), expect))
+    fn type_line(&self, seat: &str, binding: &fleetd_planner::autoswitch::DialogBinding, refusal: &str, line: &str, expect: &dyn Fn(&str) -> bool) -> Result<fleetd_planner::autoswitch::DialogSent, String> {
+        dialog_sent(self.seats.type_if(seat, &fence_binding(binding), &dialog_attempt(refusal), fleetd_seats::duty::FenceWrite::Line(line), self.seats.pane_tail_lines(), expect))
     }
 
     /// One key of the account question's answer through the same fence (`FenceWrite::Answer`), claimed once per step and
@@ -456,10 +411,11 @@ impl fleetd_planner::autoswitch::Seams for AutoswitchSeams {
     }
 }
 
-/// The fence attempt every limit-dialog write is claimed under: one name for every switch, so a conversation generation
-/// is sent at most one Enter and one line in its life (meta, task/13793, meld 99425009: at most one attempt per dialog
-/// generation, Unknown included). A later dialog in the same generation is refused and told to its lead.
 pub const DIALOG_ATTEMPT: &str = "limit-dialog";
+
+pub fn dialog_attempt(refusal: &str) -> String {
+    if refusal.is_empty() { DIALOG_ATTEMPT.to_owned() } else { format!("{DIALOG_ATTEMPT}/{refusal}") }
+}
 
 /// The fence attempt the account question's keys are claimed under, with the step's own name (page, key, row) after it: an
 /// answer is several presses, and each goes at most once per conversation generation.
@@ -498,7 +454,6 @@ fn notify_push(global: &Path, state_root: &Path) -> NotifyPush {
     })
 }
 
-/// Duty 8's `fleet decide file|revise` phone-push seam over Duty 14's `notify_cli` (gen3 `ownernotify.Notifier`).
 struct FrontOwnerNotifier {
     global: PathBuf,
 }
@@ -513,19 +468,10 @@ impl fleetd_tasks::owner::OwnerNotifier for FrontOwnerNotifier {
     }
 }
 
-/// The duties over `global`, with duty 9 serving the chat store at `chat_dir`: gen3 keeps its rooms under the state
-/// root (`<state root>/<fleetd.chat_dir>`, fleetd/chatread/_home.py:144-149), not in the global dir beside it, and binds
-/// the chat store's own global dir (keys, machine key, settings) to `state_root` (ops.py build `_home.bind`).
 pub fn duties_at(global: &Path, state_root: &Path, chat_dir: &Path) -> Result<Vec<Arc<dyn Duty>>, String> {
     duties_at_home(global, state_root, chat_dir, None)
 }
 
-/// Duty 11's composition with the live front's release-selected estate (`--registry-binding-home <home>`, gen3
-/// `fleetd/__main__.py:114-121`): the operator document beside the admin key stays authoritative for every pair it
-/// names, and the estate adds its own row (the one registry key whose physical directory is the estate home, joined to
-/// the Store's own project/repository pair — never a per-project `fleetd-scope-v1:` scope) while the document names no
-/// row for that pair. The selector itself refuses ambiguity by gen3's own sentences; `with_estate_binding` refuses a
-/// document row for the same pair naming another key or directory.
 fn resolve_duty(global: &Path, state_root: &Path, estate_home: Option<&Path>) -> Result<fleetd_store::ResolveDuty, String> {
     let duty = fleetd_store::ResolveDuty::new(global).with_operator_bindings(state_root)?;
     let Some(home) = estate_home else {
@@ -543,7 +489,7 @@ fn resolve_duty(global: &Path, state_root: &Path, estate_home: Option<&Path>) ->
 fn identity_scope(state_root: &Path) -> Result<Option<(String, String)>, String> {
     const ISSUED_SCOPE_PREFIX: &str = "fleetd-scope-v1:";
     // Read-only: compose runs before server::take_identity_store claims writer.lock, and in a handover the front being
-    // replaced still holds it, so a writer open here fails WRITER_LOCKED and the successor rolls back (12-14 23:24Z).
+    // replaced still holds it, so a writer open here fails WRITER_LOCKED and the successor rolls back.
     let rows = fleetd_seats::identity::store::shared::project_repos_ro(state_root)
         .map_err(|e| format!("identity scope: {}", e.text()))?
         .unwrap_or_default();
@@ -562,7 +508,6 @@ fn identity_scope(state_root: &Path) -> Result<Option<(String, String)>, String>
     }
 }
 
-/// `duties_at`, with the front's release-selected estate home (gen3 `--registry-binding-home`).
 pub fn duties_at_home(
     global: &Path,
     state_root: &Path,
@@ -575,23 +520,24 @@ pub fn duties_at_home(
     compose(global, state_root, chat_dir, false, false, estate_home)
 }
 
-/// `duties_at` with duty 5's kernel mounted (gen3 ff40bdc557a2 `compose(kernel=True)`): the composition a test or tool
-/// server asks for BY NAME when it reads the kernel — its bones-clock and bones-look threads start, open (nothing held),
-/// and its passes run. The default `duties_at` mounts no kernel: a composed test front's first pass would read the tree
-/// it runs from and its clock would outlive the module on a loaded node (gen3 trunk keeper a8e73dcfbc68).
-/// `kernel` false is `duties_at`; a test or tool that reads the kernel passes true by name.
 pub fn duties_at_kernel_if(global: &Path, state_root: &Path, chat_dir: &Path, kernel: bool) -> Result<Vec<Arc<dyn Duty>>, String> {
-    compose(global, state_root, chat_dir, false, kernel, None)
+    duties_at_kernel_with_fab(global, state_root, chat_dir, kernel, None)
 }
 
-/// `duties_at`, with duty 5's clock started held (`Bones::start_held`, under `bones.hold_runs_until_serving`) when
-/// `held`: the served front's composition (`run`), whose mounts never wait on a pass's first run and whose clock runs
-/// once the front serves (`Duty::serving`). A composition nothing serves (a test calling the duties directly) is
-/// started open, since no front would ever open it. `kernel` is gen3 compose's `kernel=True`: only the served front
-/// and a caller that asks by name (`duties_at_kernel_if(.., true)`) mount it; every other composition gets `Bones::compose`, the
-/// booked-but-never-run kernel with no clock thread.
+/// Like [`duties_at_kernel_if`], with an explicit fab home in place of `FAB_HOME` (so tests do not mutate process env).
+pub fn duties_at_kernel_with_fab(
+    global: &Path,
+    state_root: &Path,
+    chat_dir: &Path,
+    kernel: bool,
+    fab_home: Option<&Path>,
+) -> Result<Vec<Arc<dyn Duty>>, String> {
+    compose_with_hub_and_opening(global, state_root, chat_dir, false, kernel, None, None, None, fab_home).map(|(duties, _)| duties)
+}
+
+/// `duties_at`, with duty 5's clock started held (`Bones::start_held`, under `bones.hold_runs_until_serving`) when `held`: the served front's composition (`run`), whose mounts never wait on a pass's first run and whose clock runs once the front serves (`Duty::serving`).
 fn compose(global: &Path, state_root: &Path, chat_dir: &Path, held: bool, kernel: bool, estate_home: Option<&Path>) -> Result<Vec<Arc<dyn Duty>>, String> {
-    compose_with_hub_and_opening(global, state_root, chat_dir, held, kernel, estate_home, None, None).map(|(duties, _)| duties)
+    compose_with_hub_and_opening(global, state_root, chat_dir, held, kernel, estate_home, None, None, None).map(|(duties, _)| duties)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -604,6 +550,7 @@ fn compose_with_hub_and_opening(
     estate_home: Option<&Path>,
     opening_slot: Option<Arc<std::sync::OnceLock<fleetd_bones::stack_pass::StoreOpening>>>,
     web_slots: Option<server::WebStackSlots>,
+    fab_home_override: Option<&Path>,
 ) -> Result<(Vec<Arc<dyn Duty>>, fleetd_bones::stack_pass::look::Held), String> {
     // The ledger line bound before any duty reads a ledger: duty construction below (settings folds, task and chat
     // ledgers) reads lines, and server::start, which also sets it, runs only after compose. A settings file that does
@@ -636,20 +583,18 @@ fn compose_with_hub_and_opening(
     // Duty 6's spawn door reads duty 10's capacity facts from duty 10's resident reading (held before the front listens).
     // Duty 10's board reads duty 2's seat verdicts (its live column) and duty 8's task fold (held rows, priorities).
     // Duty 8's `release --stale` reads duty 2's seat-domain holder liveness reader (never a `/proc` argv walk).
-    let seats = Arc::new(seats_duty(global, state_root, chat_dir));
+    // Tasks calls the seat liveness reader; the reverse edge for a rename must be weak.
+    let rename_tasks = Arc::new(std::sync::OnceLock::new());
+    let settings_duty = Arc::new(fleetd_store::SettingsDuty::new_at(global, state_root));
+    let mut seams = rename_seams::production(global, state_root, chat_dir);
+    seams.moves = Some(rename_seams::moves(Arc::clone(&rename_tasks), Arc::clone(&settings_duty)));
+    let seats = Arc::new(seats_duty(global, state_root, chat_dir).with_rename_seams(seams));
     startlog::stage("duty 2 seats");
     let holder_live = Arc::clone(&seats);
-    // Duty 8's handoff door reads duty 2's seat verdict, refusing a seat that rests, is walled or parked (gen3 c03dd95755).
     let verdict_of = Arc::clone(&seats);
     let verdict_batch = Arc::clone(&seats);
-    // gen3 ownerqueue.py `Queue` holds `self.notifier` (ownernotify.Notifier): the door `fleet decide file` and `revise`
-    // read before they claim a card and push it. fleetd-tasks holds no notifier (no actuators dep), so the front binds
-    // duty 14's notify_cli as ONE `FrontOwnerNotifier` (the `OwnerNotifier` seam). The retry pass (duty8_resident, below)
-    // pushes through this same Arc — there is no second notifier.
     let owner_notifier: Arc<dyn fleetd_tasks::owner::OwnerNotifier> =
         Arc::new(FrontOwnerNotifier { global: global.to_path_buf() });
-    // `fab preread`'s calculation is the configured council engine (gen3 fleetd/preread.py `run`), bound on this
-    // resident's duty 8 — every endpoint, model and key still comes from the resident's preread.json, never here.
     let preread_compute: Arc<fleetd_tasks::PrereadCompute> =
         Arc::new(fleetd_tasks::owner::preread::engine::compute);
     let tasks = Arc::new(
@@ -673,47 +618,65 @@ fn compose_with_hub_and_opening(
                     .collect()
             })),
     );
+    rename_tasks.set(Arc::downgrade(&tasks)).map_err(|_| "rename task fold already bound".to_owned())?;
+    seats.bind_seed_readers(seed_row_reader(chat_dir, state_root, global), seed_task_reader(Arc::downgrade(&tasks)));
     startlog::stage("duty 8 tasks");
-    // Duty 2's seat-health Tick, `fleet q seat-health` and its page, on duty 5's clock (gen3 fleetd/bones/live.py mounts
-    // them): the pane sensor's owed rows from duty 8's task union, its page through duty 9's machine DM.
     let (fold, root, switch_root) = (Arc::clone(&tasks), global.to_path_buf(), global.to_path_buf());
+    let task_rows: fleetd_seats::healthtick::RowsFn = Arc::new(move || {
+        fold.task_rows(&fleetd_tasks::settings::Settings::load(&root)?)
+    });
     let health = fleetd_seats::healthtick::Bindings {
-        tasks: Some(Arc::new(move || {
-            fold.task_rows(&fleetd_tasks::settings::Settings::load(&root)?)
-        })),
-        // A seat the account switch left stuck on limit-dialog debt is its own seat-health row, read from the state the
-        // switch writes (duty 10's autoswitch.json, task/13793), and gone once the switch settles the debt.
+        tasks: Some(Arc::clone(&task_rows)),
         dialog: Some(Arc::new(move || fleetd_planner::autoswitch::dialog_debt(&switch_root))),
         tell: Some(landtell::bones(chat_dir, state_root)),
         ..Default::default()
     };
     fleetd_seats::healthtick::mount(&bones, Arc::clone(&seats), health).map_err(|e| format!("duty 2 seat-health: {e}"))?;
     fleetd_seats::waketick::mount(&bones, Arc::clone(&seats)).map_err(|e| format!("duty 2 seat-wake: {e}"))?;
-    // gen3 fleetd/compose.py:1524-1535: the task union warms from its one checkpoint now and says whether it resumed.
     tasks.warm_start();
     bnw(&bones, &tasks, global, state_root, chat_dir)?;
-    let settings_duty = Arc::new(fleetd_store::SettingsDuty::new_at(global, state_root));
     let fleet_setting = residentpasses::Setting::from_duty(Arc::clone(&settings_duty));
-    // gen3 fleetd/bones/live.py:216 `latch.mount(k, detect=detector.detect, seat_record=seats.get, ...)`, mounted beside
-    // the health/wake bones sources: the LATCHED-seat source (`timer:kernel:source:latch`), its `latch-idle` subscription
-    // and the relaunch remedy, over the detector ported in fleetd_bones::precompute::Detector. The door is
-    // relaunch_by_kernel(seat, &[]), the same one seat_bodies binds, and a refusal is told to the escalation lead.
-    precompute::latch(&bones, global, Arc::clone(&seats), &fleet_setting, landtell::bones(chat_dir, state_root)).map_err(|e| format!("duty 5 latch source: {e}"))?;
+    let shared_precompute_homes = fleetd_bones::precompute::SharedHomes::default();
+    precompute::latch_with_homes(
+        &bones,
+        global,
+        Arc::clone(&seats),
+        &fleet_setting,
+        landtell::bones(chat_dir, state_root),
+        shared_precompute_homes.clone(),
+    )
+    .map_err(|e| format!("duty 5 latch source: {e}"))?;
     let pass_roots = residentpasses::Roots { global: global.to_path_buf(), state_root: state_root.to_path_buf(), chat_dir: chat_dir.to_path_buf(), seats: Arc::clone(&seats), push: residentpasses::owner_push_door(global) };
     residentpasses::mount(&bones, &pass_roots, &fleet_setting)?;
     residentpasses::mount_gc_pass(&bones, Arc::clone(&housekeeping))?;
+    residentpasses::mount_tierguard_pass(&bones, Arc::clone(&housekeeping), Arc::clone(&settings_duty), fleet_setting.clone())?;
+    {
+        let leftovers_setting_src = fleet_setting.clone();
+        let leftovers_setting: fleetd_housekeeping::leftovers::Setting =
+            Arc::new(move |key: &str| leftovers_setting_src.value(key));
+        let leftovers_panes: Option<Arc<dyn fleetd_housekeeping::leftovers::PaneSource>> =
+            phase::own_release_root().is_some().then(|| {
+                Arc::new(fleetd_housekeeping::leftovers::SeatsPaneSource::new(
+                    housekeeping.global_dir().to_path_buf(),
+                    state_root.to_path_buf(),
+                    Arc::clone(&leftovers_setting),
+                )) as Arc<dyn fleetd_housekeeping::leftovers::PaneSource>
+            });
+        fleetd_housekeeping::leftovers::mount(
+            &bones,
+            housekeeping.global_dir().to_path_buf(),
+            leftovers_setting,
+            landtell::bones(chat_dir, state_root),
+            leftovers_panes,
+        )?;
+    }
     chatkeep::mount(&bones, global, chat_dir, state_root)?;
     seat_bodies(&bones, &seats, &tasks, global, state_root, chat_dir)?;
     mount_custody_outbox(&bones, &tasks)?;
     mount_wall_turns(&bones, &seats, &fleet_setting, chat_dir, state_root)?;
-    mount_wall_door(&bones, &seats, global, &fleet_setting, chat_dir, state_root)?;
-    // gen3 bones/wallpark.py's `Records` source: duty 2's body on duty 5's clock, reading the seat register's own
-    // records. (gen3 compose.py:1753 `rustkeys.mount` has no gen5 mount: the front IS the Rust front and proves every
-    // caller from its own identity store — ledger divergence rust-keys-export-served-by-front-store.)
+    mount_wall_door(&bones, &seats, task_rows, global, &fleet_setting, chat_dir, state_root)?;
     fleetd_seats::wallparksrc::mount(&bones, Arc::clone(&seats)).map_err(|e| format!("duty 2 wall-park source: {e}"))?;
     startlog::stage("duty 2, 8 resident mounts (seat health, wake, bnw, resident passes, custody, walls)");
-    // One idle-seat tick (gen3 idleseat.py): duty 8 reads seat.idle, and duty 10's width half emits seat.width at the
-    // end of that same tick. The sensor's projection and subscriptions are mounted once the planner exists.
     let width = std::sync::Arc::new(
         fleetd_planner::width::Width::new(
             global,
@@ -729,9 +692,7 @@ fn compose_with_hub_and_opening(
     let chat = Arc::new(
         fleetd_chat::ChatDuty::new(chat_dir, state_root)
             .with_settings_root(global)
-            .with_census(census_reads, Path::new("/proc"))
-            // gen3 compose.py `posttime.bind_pane_wake(waker)`: the post door types a pane seat's read through the beacon
-            // pass's own door and waker.
+            .with_census(Arc::clone(&census_reads) as Arc<dyn fleetd_chat::beaconcensus::SeatSide>, Path::new("/proc"))
             .with_pane(Arc::new(residentpasses::PostPaneSeams::new(pass_roots.clone(), fleet_setting.clone())))
             .with_retire_rooms(Arc::new(move |args: &[&str]| {
                 let out = retire_hk.serve_retire_rooms(args);
@@ -758,6 +719,22 @@ fn compose_with_hub_and_opening(
         fleetd_planner::width::produce(&width_half, ctx)
     })))?;
     resident(&bones, global, state_root, chat_dir)?;
+    let recovery_bones = Arc::clone(&bones);
+    let recovery_reader: fleetd_actuators::obligation_digest::RecoveryReader = Arc::new(move || {
+        Ok(fleetd_actuators::obligation_digest::obligation_rows(&recovery_bones.held_obligations()))
+    });
+    let recovery_settings_bones = Arc::clone(&bones);
+    let recovery_setting: fleetd_actuators::resident::Setting = Arc::new(move |key: &str| {
+        recovery_settings_bones.settings().raw(key).cloned().unwrap_or(serde_json::Value::Null)
+    });
+    let recovery_skip = undercap_recovery_skip(chat.store().clone());
+    fleetd_actuators::obligation_digest::mount_with_filter(
+        &bones,
+        Arc::clone(&recovery_reader),
+        landtell::bones(chat_dir, state_root),
+        recovery_setting,
+        Some(recovery_skip),
+    )?;
     pushes(&bones, global)?;
     outbound(&bones, global, chat_dir, state_root, Some(last_rows))?;
     mount_duty11_bodies(&bones, global, state_root)?;
@@ -768,23 +745,23 @@ fn compose_with_hub_and_opening(
     let (fold, verdicts, programs, census) = (Arc::clone(&tasks), Arc::clone(&seats), Arc::clone(&seats), Arc::clone(&seats));
     let (pull_fold, digest_fold) = (Arc::clone(&tasks), Arc::clone(&tasks));
     let owner_push = notify_push(global, state_root);
+    let owed_chat = Arc::clone(&chat);
+    let beacons_reader = chat.beacon_reader(Arc::clone(&census_reads));
     let planner = Arc::new(fleetd_planner::Planner::with(global, fleetd_planner::board::Sources {
         live: Some(Arc::new(move |names: &[String]| verdicts.verdicts(names))),
         // Each board hands the fold its filter, so only the rows it reads are copied (the held, owned or ranked rows).
         tasks: Some(Arc::new(move |select: &fleetd_tasks::Select<'_>| fold.select(|pick| select(pick)))),
+        owed: Some(Arc::new(move |names: &[String]| owed_chat.owed_counts(names))),
+        beacons: Some(beacons_reader),
         program: Some(Arc::new(move |names: &[String]| programs.programs(names))),
         rows: Some(Arc::new(move || census.live_rows())),
         chat_dir: Some(chat_dir.to_path_buf()),
         sessions_dir: Some(state_root.to_path_buf()),
         custody: Some(state_root.join(fleetd_planner::overrides::RECORD)),
-        // fleet autoswitch reads duty 2's census and register and selects through its Orca host adapter
-        // (`movesRunningSessions: true`, gen3 7e45993e3fe3); its seat's lead and its rows go through duty 2's paging order
-        // and duty 9's chat store. Owner pages go through duty 14 as `storm` from `autoswitch` (gen3 autoswitch.py:1833).
         autoswitch: Some(Arc::new(AutoswitchSeams::new(Arc::clone(&seats))
             .with_chat(chat_dir, state_root, fleet_setting.clone())
             .with_owner_push(Arc::clone(&owner_push))
             .with_orca_agy())),
-        // `fleet plan` and the lead's hourly row read duty 8's queued rows and its custody receipts (gen3 Custody.digest's 30).
         pull: Some(Arc::new(move |n: usize| pull_fold.pull(n))),
         digest: Some(Arc::new(move || digest_fold.custody_digest(30))),
     })
@@ -798,8 +775,6 @@ fn compose_with_hub_and_opening(
     // is a cycle), so the closure is handed across at the composition.
     tasks.with_lanes_reader(planner.lanes_reader());
     tasks.with_slot_budget_reader(slot_budget_reader(&planner));
-    // `fleet plan` on owner.run (gen3 ownerops.py:467) answers from duty 10's one plan reading, bound late for the same reason,
-    // and held weakly: duty 10's sources hold duty 8 (its pull and receipts), so a strong handle back would be a cycle.
     let plan_duty = Arc::downgrade(&planner);
     tasks.with_plan_answer(Arc::new(move |args: &[String]| match plan_duty.upgrade() {
         Some(planner) => planner.plan_owner(args),
@@ -808,10 +783,6 @@ fn compose_with_hub_and_opening(
     let _ = lane_running.set(planner.running_reader());
     let _ = lanefill_planner.set(Arc::clone(&planner));
     let _ = planner_cell.set(Arc::clone(&planner));
-    // `fleet q lanes`'s land half (task/13507): the census reader above answers liveness and never spawns git, so the
-    // branch-first grading (task/13528) is bound here from the FULL `seat_rows` read. Same knobs and same running
-    // verdicts as the light read beside it; only `full` differs, because a board an operator asked for grades its lanes
-    // while the lane-end tick, which runs per tick, does not.
     tasks.with_lane_grader(full_lane_grader(global, Arc::clone(&lane_running)));
     // `fleet q code-mode` (duty 10's projection on duty 5's clock) reads each seat's sessions and config home from duty 2.
     let seat_sessions = Arc::clone(&seats);
@@ -835,9 +806,6 @@ fn compose_with_hub_and_opening(
             body: Box::new(fleetd_release::pieces::PiecesProjection::new(global.to_path_buf())),
         })
         .map_err(|e| format!("duty 7 pieces: {e}"))?;
-    // `fleet q trace` (gen3 fleetd/bones/live.py:829-833): duty 5's view over each seat's register sessions (duty 2), the
-    // Claude config homes (seatconfig.claude_homes, as code-mode reads them), duty 9's rooms and the kernel's own ring.
-    // A projection nothing triggers: it reads only when asked.
     let (trace_seats, homes_at) = (Arc::clone(&seats), global.to_path_buf());
     bones
         .mount_trace(fleetd_bones::trace::Sources {
@@ -867,7 +835,10 @@ fn compose_with_hub_and_opening(
     // wall judgment, and the stated-ledger write or lift, when the ledger gains bytes and once at mount.
     bones
         .mount("timer:pass:proxy-dead-wall", fleetd_bones::clock::Mount {
-            inputs: vec![fleetd_bones::clock::Input::File(fleetd_planner::proxywall::ledger_path(global))],
+            inputs: vec![
+                fleetd_bones::clock::Input::File(fleetd_planner::proxywall::ledger_path(global)),
+                fleetd_bones::clock::Input::File(fleetd_planner::proxywall::stamp_path(global)),
+            ],
             due_in: None,
             at_start: true,
             doc: fleetd_planner::proxywall::PASS_DOC.to_owned(),
@@ -875,8 +846,6 @@ fn compose_with_hub_and_opening(
         })
         .map_err(|e| format!("duty 10 proxy-dead wall: {e}"))?;
     usage_passes(&bones, global, &seats, landtell::bones(chat_dir, state_root), Arc::clone(&owner_push))?;
-    // Duty 10's agy account meter on duty 5's clock: each agy account's own `agy usage --json`, the record the antigravity
-    // account pools read (gen3 agyswitch save_usage, written by each `fleet autoswitch` pass).
     let agy_first = fleetd_planner::settings::Settings::load(global).ok().and_then(|s| s.number("autoswitch.agy_usage_first_s")).unwrap_or(60.0);
     let agy_seats = Arc::clone(&seats);
     let agy_orca = Arc::new(move |argv: &[String], _env: &[(String, String)], cwd: &Path, timeout_s: f64| {
@@ -892,8 +861,6 @@ fn compose_with_hub_and_opening(
                 .with_orca(agy_orca)),
         })
         .map_err(|e| format!("duty 10 agy-usage: {e}"))?;
-    // Duty 10's money readers pass on duty 5's clock: probes devin-user-status and kimi-code-usage off the clock
-    // thread into .state/money-readers.json (preserving carried readers) and appends money-history.jsonl (gen3 moneyread).
     let money_first = fleetd_planner::settings::Settings::load(global)
         .ok()
         .and_then(|s| s.number("moneyread.first_s"))
@@ -908,16 +875,13 @@ fn compose_with_hub_and_opening(
         })
         .map_err(|e| format!("duty 10 moneyread: {e}"))?;
     startlog::stage("duty 10 planner and its passes (code-mode, vendor-usage, proxy-dead wall, usage, agy-usage, moneyread)");
-    // Duty 10's bodies on duty 5's clock: the agent-cost fold's pass and its model-switch sensor, which tells a seat through
-    // duty 9 from the bones sender and reads duty 2's register and census for the seat holding a session; a switch no seat
-    // holds goes to duty 4's escalation seat, the trunk keeper's routing seat for the measured repository (gen3 bones/live.py
-    // `escalation`), read from this release's own tree.
     let cost_sessions = Arc::clone(&seats);
     // Agent-cost keeps its existing handled-or-held success semantics.
     let push: fleetd_planner::Push = Arc::new(move |body, kind, source, title| owner_push(body, kind, source, title).0.rc == 0);
     let top_fold = Arc::clone(&tasks);
     let lead_fold = Arc::clone(&tasks);
-    let (_, fab_home) = fleetd_gates::land::duty::homes(global);
+    let (fleet_home, default_fab_home) = fleetd_gates::land::duty::homes(global);
+    let fab_home = fab_home_override.map(Path::to_path_buf).unwrap_or(default_fab_home);
     let proj_bones = Arc::clone(&bones);
     let proj_fab_global = fab_home.join("_global");
     tasks.with_projections_reader(Arc::new(move || Ok(proj_bones.projections_inventory(&proj_fab_global))));
@@ -931,10 +895,9 @@ fn compose_with_hub_and_opening(
             }
             by_session
         })),
-        lead: Some(escalation(global)),
+        lead: Some(escalation_at(fleet_home, fab_home.clone())),
         tell: Some(landtell::bones(chat_dir, state_root)),
         push: Some(push),
-        // The width reading's rows: duty 8's task union and the homes that place its own-ledger rows (gen3 read_tasks).
         tasks: Some(width_rows(&tasks, global)),
         // The family-lanes derivation records the split seat holding the top open row of duty 8's task fold.
         top: Some(Arc::new(move |seats: &[String]| match top_fold.open_rows() {
@@ -945,8 +908,6 @@ fn compose_with_hub_and_opening(
                 serde_json::json!({"seat": t.seat, "row": t.row, "title": t.title, "priority": t.priority, "why": t.why})
             }
         })),
-        // The family rest writes through duty 2's rest door, the one `fleet seat rest` and the account switch's park use (the
-        // same contract: the archive book's lock, not gen3's delivery and roster locks, which are duty 9's).
         rest: Some(Arc::new(FamilyRestDoor { seats: Arc::clone(&seats) })),
         // The lead's hourly row reads the plan project's authored lead (its queued rows and custody receipts are the
         // board sources' `pull` and `digest`, bound above).
@@ -956,8 +917,6 @@ fn compose_with_hub_and_opening(
     for (id, body) in planner.bodies(seams.clone()) {
         bones.mount(id, body).map_err(|e| format!("duty 10 {id}: {e}"))?;
     }
-    // Duty 10's width sensor on duty 5's clock (gen3 bones/live.py mounts width on the resident's kernel): the producer pass
-    // reads each registered seat's width, the projection folds each seat.width event, and its obligations post through duty 9.
     planner.keep_width(&bones, width).map_err(|e| format!("duty 10 width: {e}"))?;
     startlog::stage("duty 10 bodies and width");
     // Duty 6 hands each seat's served event to duty 10's memo writer, with the hook process's parent read while it waits.
@@ -997,11 +956,10 @@ fn compose_with_hub_and_opening(
     // Duty 9's attended beacon pass reads that same census (its wait plane a wake path) for the DEAF wake.
     residentpasses::mount_chat_flush(&bones, global, Arc::clone(&chat))?;
     residentpasses::mount_beacon_pass(&bones, &residentpasses::Roots { global: global.to_path_buf(), state_root: state_root.to_path_buf(), chat_dir: chat_dir.to_path_buf(), seats: Arc::clone(&seats), push: residentpasses::owner_push_door(global) }, Arc::clone(&chat), &fleet_setting)?;
-    // Duty 9's meeting-stall timer (gen3 stallwake.Watch): the same store, wake plane, settings and seat side.
     residentpasses::mount_stall_watch(&bones, Arc::clone(&chat))?;
-    // Duty 4's land service with every door the front binds (DECISIONS 12-04, duty 4 records, call A): its conflict
-    // refusals told through duty 9, its lane receipts and gate CPU read from duty 3's job records, its meter's band rows
-    // filed through duty 8, and the red cap's cure claims read from the custody ledger `fab work claim` writes.
+    // Duty 4's land service with every door the front binds: its conflict refusals told through duty 9, its lane
+    // receipts and gate CPU read from duty 3's job records, its meter's band rows filed through duty 8, and the red
+    // cap's cure claims read from the custody ledger `fab work claim` writes.
     let land_registry = Arc::clone(&store);
     let land = Arc::new(
         fleetd_gates::land::LandDuty::new(global)
@@ -1013,8 +971,6 @@ fn compose_with_hub_and_opening(
             .with_receipts(landfab::receipts(&fab_home))
             .with_tasks(landtasks::tasks(global, state_root, Arc::clone(&tasks))),
     );
-    // Duty 4's `eval.cmd` (gen3 fleetd/evalstatus.py): the campaign seal shelf under the fleet home, its three `eval.*`
-    // bounds read through duty 11's fleet settings fold as gen3's `lookup` reads them.
     let eval_settings = fleet_setting.clone();
     let eval = Arc::new(fleetd_gates::evalstatus::EvalDuty::new(
         global,
@@ -1023,10 +979,16 @@ fn compose_with_hub_and_opening(
     startlog::stage("duty 9 chat and beacons, duty 4 land and conflict");
     let keeper = keeper_watch(&bones, global, chat_dir, state_root, &land)?;
     conflict(&bones, global, &keeper)?;
-    flips(&bones, global, &keeper)?;
-    cutover(&bones, &keeper)?;
-    // Duty 1's shared-ff timer on duty 5's clock (gen3 compose.py:1467-1480 sharedff.Ticker): the first pass
-    // `shared_ff.first_s` after start, then every `shared_ff.interval_s`; `fleet shared-ff` is the front duty's verb.
+    let resume_slot: Arc<std::sync::OnceLock<fleetd_bones::flips::Resume>> = Arc::default();
+    let resume_forward = {
+        let slot = Arc::clone(&resume_slot);
+        Arc::new(move |key: &str| match slot.get() {
+            Some(f) => f(key),
+            None => format!("{key}: incident watch not bound yet"),
+        }) as fleetd_bones::flips::Resume
+    };
+    let flips_handle = flips(&bones, global, &keeper, Some(resume_forward))?;
+    rollout(&bones, &keeper)?;
     bones
         .mount(sharedff::PASS, fleetd_bones::clock::Mount {
             inputs: Vec::new(),
@@ -1061,14 +1023,9 @@ fn compose_with_hub_and_opening(
     })
     .with_observer(observer)
     .with_event_observer(event_observer)
-    // Duty 14's slice-calibration producer at each Stop that ends a turn (gen3 settle.py:81), into the store the console's
-    // Slice page reads (server.rs `slice_view`).
     .with_slice_turn(Arc::new(|global: &Path, payload: &serde_json::Map<String, serde_json::Value>, settings: &std::collections::BTreeMap<String, serde_json::Value>, at: f64| {
         fleetd_actuators::slice::slice_turn(global, fleetd_actuators::slice::PLAIN_RULES, payload, settings, at).map(drop)
     }))
-    // Duty 14's friction catch-up, woken after a refusal is recorded (gen3 learn_actuator.py:244 `tail`).
-    // A wake hint only: the durable .state/friction.jsonl is the boundary, and each record's own id is
-    // deduped, so a seat that dies between the append and this call is caught up by the next wake.
     .with_friction_wake(Arc::new(|global: &Path, settings: &std::collections::BTreeMap<String, serde_json::Value>, at: f64| {
         fleetd_actuators::slice::friction_catch_up(global, settings, at).map(drop)
     })));
@@ -1083,11 +1040,6 @@ fn compose_with_hub_and_opening(
         Some(map_tasks),
     );
     startlog::stage("duty 6 hooks");
-    // Duty 5's stack look reads the hub (load, pressure, memory, disk, each resident's /proc io, each call scope's and pane
-    // slice's cgroup files) every stack.look_s, and duty 6's recent-call ring for the hook p99; `fleet q stack` reads it.
-    // Only the live resident's front (installed `releases/` `fleetd` inside its systemd unit, never staged or test)
-    // binds the systemctl writer its pane-weigh/tool-weigh remedies set a slice through (gen3 fleetd/bones/live.py
-    // binds weigh_run in the live mount only).
     use fleetd_bones::stack_pass::{hub::HookCalls, look};
     let ring = Arc::clone(&hooks);
     let hook: HookCalls = Arc::new(move || {
@@ -1095,10 +1047,6 @@ fn compose_with_hub_and_opening(
         (age, calls.into_iter().map(|(at, wall, _cpu)| (at, wall)).collect())
     });
     let writer = phase::is_live_resident().then(look::systemctl);
-    // The outside-in front health reads (gen3 stack.py's live `accept_read`/`deadline_folder` bindings, hotfix
-    // 6b1d8bf74fa0): only the served front's composition binds them — a test composition reads no rows, as gen3's test
-    // kernel with stand-ins. The accept queue is the kernel's sock_diag dump, never the front; the deadline row reads
-    // the recorder's own hour files under the fleet global.
     let tail_hooks = Arc::clone(&hooks);
     let skills_setting = fleet_setting.clone();
     let skills_global = global.to_path_buf();
@@ -1134,7 +1082,7 @@ fn compose_with_hub_and_opening(
         }) as look::HookTailRead),
         phone_door: web_slots.as_ref().map(|s| {
             let slot = Arc::clone(&s.phone_door);
-            Arc::new(move || slot.get().cloned()) as fleetd_bones::stack_pass::hub::PhoneDoorRead
+            Arc::new(move || slot.lock().ok().and_then(|g| g.clone())) as fleetd_bones::stack_pass::hub::PhoneDoorRead
         }),
         console_pages: web_slots.as_ref().map(|s| {
             let slot = Arc::clone(&s.console_pages);
@@ -1144,9 +1092,6 @@ fn compose_with_hub_and_opening(
         skills_read: Some(skills_read),
         dead_triggers: phase::is_live_resident().then(look::live_dead_triggers),
     });
-    // The seat bar's `seat_of` (gen3 births.resolver): the seats are the register's members, the chat roster's live
-    // keys and the seat homes under <fleet home>/_global/seats; a pane scope is the seat whose live processes sit in
-    // it (duty 2's census), read only when a pane scope is asked about.
     let seat_of = seat_births_resolver(Arc::clone(&seats), global, state_root, chat_dir);
     let hub = look::mount_seat(
         &bones,
@@ -1159,10 +1104,20 @@ fn compose_with_hub_and_opening(
         front,
     )
     .map_err(|e| format!("duty 5 stack look: {e}"))?;
-    // The layers above the hub (gen3 stack.py's `stack-fab` look and its kernel projections): the served front binds each
-    // source, so `fleet q stack` reads fab, land, live, routes and the work. Only a front running from an installed release
-    // binds them (as the stack wake below, gen3 live.py's live mount): a front a test starts spawns no fab client and no
-    // git, and every layer above the hub reads UNMEASURED naming that nothing is bound.
+    // Duty 13's resident incident watch mounted after `hub` so it binds live `stack_pass` vitals,
+    // trunk keeper state, planner quota headroom, hook homes, seat leads, handover state, and repairs.
+    let incidents_resume = residentpasses::mount_incidents_pass(
+        &bones,
+        &pass_roots,
+        Arc::clone(&housekeeping),
+        fleet_setting.clone(),
+        flips_handle,
+        web_slots.clone(),
+        Some(Arc::clone(&keeper)),
+        Some(Arc::clone(&hub)),
+        fab_home.clone(),
+    )?;
+    let _ = resume_slot.set(incidents_resume);
     if held && phase::own_release_root().is_some() {
         fleetd_bones::stack_pass::layers::mount(
             &bones,
@@ -1171,15 +1126,8 @@ fn compose_with_hub_and_opening(
         )
         .map_err(|e| format!("duty 5 stack layers: {e}"))?;
     } else {
-        // task/13744: this front does not mount the gated body, so `fleet jobs` names the gate, not a duty debt.
         bones.note_test_front_gated(&[fleetd_bones::stack_pass::layers::LOOK]);
     }
-    // The stack wake (gen3 bones stack `_mount_wake`) over the page `fleet q stack` prints: a broken layer pages the lead
-    // seat once, stack.wake_min after its onset, with the frame card, through duty 5's DM lane, and keeps each onset in
-    // .state/stack-onsets.json. Only a front running from an installed release mounts it, as gen3 mounts the stack in the
-    // live resident's kernel only (fleetd/compose.py `bones_on`; fleetd/bones/live.py: "A composed test server mounts
-    // none"). The seat bar's stop signaller and seat-main reader bind inside that same live guard (gen3 live.py binds
-    // `kill=os.kill` only in the live mount; `mains` is seatwho.seat_pids, duty 2's census here).
     if phase::own_release_root().is_some() {
         let kill = Some(fleetd_bones::stack_pass::births::live_kill());
         let mains_seats = Arc::clone(&seats);
@@ -1203,12 +1151,6 @@ fn compose_with_hub_and_opening(
             Some(mains),
         )
         .map_err(|e| format!("duty 5 stack wake: {e}"))?;
-        // The sensors over the stack's rows and second methods (gen3 sensors.mount after stack.mount in the live
-        // resident's kernel only): the rows are the stack look's own verdict, the checks compare the hub reading's two
-        // methods where gen5 reads both; a disagreeing sensor reads UNMEASURED and pages its lead once.
-        // With sensors.lead_seat and stack.lead_seat empty (the shipped defaults) the page goes to incidents.lead_seat,
-        // else to duty 4's escalation seat, read when a sensor newly disagrees (the catalog's sensors.lead_seat doc).
-        // Rollback: sensors.enabled false (read at start) leaves every look a no-op board.
         let incidents = bones.settings().text("incidents.lead_seat");
         let keeper = escalation(global);
         let lead: fleetd_bones::sensors::Lead = Arc::new(move || Some(incidents.clone()).filter(|s| !s.is_empty()).or_else(|| keeper()));
@@ -1216,7 +1158,6 @@ fn compose_with_hub_and_opening(
         fleetd_bones::sensors::mount_led(&bones, rows, checks, landtell::bones(chat_dir, state_root), lead)
             .map_err(|e| format!("duty 5 sensors: {e}"))?;
     } else {
-        // task/13744: the stack wake and the sensors under it are release-gated; name the gate for each.
         bones.note_test_front_gated(&[
             fleetd_bones::stack_pass::wake::SUB,
             fleetd_bones::sensors::TICK,
@@ -1224,47 +1165,36 @@ fn compose_with_hub_and_opening(
             fleetd_bones::sensors::DISAGREE_SUB,
         ]);
     }
-    // Duty 5's pressure ticks (gen3 fleetd/bones/pressure.py): the host's busy cores into gen 1's record and agents.slice's
-    // memory ring, each on its own sample period, reading the live /proc and cgroup tree. Only a front running from an
-    // installed release records them. Gen3 mounted them with its kernel (fleetd/compose.py `kernel=True` runs
-    // fleetd/bones/live.py `mount`, which passes `pressure_watch=True`), and the front gen3's contract oracles compose has
-    // no kernel, so it wrote no pressure record; a gen5 test front runs the bones clock, so this check is what keeps
-    // pressure-watch-cores.json and the memory ring out of the estate a contract judges.
     if phase::own_release_root().is_some() {
         fleetd_bones::pressure::mount(&bones, look::Roots::live()).map_err(|e| format!("duty 5 pressure: {e}"))?;
         fleetd_bones::desktop_wake::mount(&bones, look::Roots::live(), None)
             .map_err(|e| format!("duty 5 desktop-wake: {e}"))?;
     } else {
-        // task/13744: the pressure ticks and desktop-wake are release-gated; name the gate for each.
         bones.note_test_front_gated(&[
             fleetd_bones::pressure::CORES_TICK,
             fleetd_bones::pressure::MEMORY_TICK,
             fleetd_bones::desktop_wake::TICK,
         ]);
     }
-    // Duty 5's after-only loss alarm (gen3 fleetd/bones/afterloss.py) reads duty 6's own hook.stats loss counters and pages
-    // bones.afteronly.page_seat once an episode through duty 5's DM lane. Mounted on an installed release's front only
-    // (beside stack wake, pressure and precompute), so a test front writes no after-only-loss.json at rest.
     if phase::own_release_root().is_some() {
         let stats = Arc::clone(&hooks);
         fleetd_bones::afterloss::mount(&bones, Arc::new(move || stats.stats()), landtell::bones(chat_dir, state_root))
             .map_err(|e| format!("duty 5 after-only loss: {e}"))?;
     } else {
-        // task/13744: the after-only loss alarm is release-gated; name the gate for it.
         bones.note_test_front_gated(&[fleetd_bones::afterloss::TICK]);
     }
-    // Duty 14's `fleet reflex` (gen3 fleetd/reflexverb.py, mounted at ops.py:812): reads and writes `<global>/reflexes`,
-    // reading `reflex.tune_history_file` and `reflex.tune_trend_points` through duty 11's fleet settings fold.
     let reflex = Arc::new(reflex_duty(global, Arc::clone(&settings_duty)));
-    // Duty 1's `fleet precompute` and its refresher loop (owner 12-08): the seat register, the settings fold and the chat
-    // door it reads are this composition's; its loop starts once the front serves, and only from an installed release.
     let precompute = Arc::new(precompute::PrecomputeDuty::new(
-        precompute::refresher(global, chat_dir, state_root, Arc::clone(&seats), Arc::clone(&settings_duty)),
+        precompute::refresher_with_homes(
+            global,
+            chat_dir,
+            state_root,
+            Arc::clone(&seats),
+            Arc::clone(&settings_duty),
+            shared_precompute_homes,
+        ),
         phase::own_release_root().is_some(),
     ));
-    // Duty 14's `fab score [refresh] [--json]` (gen3 fleetd/seats/ops.py:1181 `score_verb`, scoreverb.py:449):
-    // shares the composition's one task fold, land-meter verdicts under `<global>/.state/land-meter.json`,
-    // and fab settings fold (`SettingsDuty::fold().get("fab")`).
     let score_tasks = Arc::clone(&tasks);
     let score_tasks_global = global.to_path_buf();
     let score_meter_global = global.to_path_buf();
@@ -1295,7 +1225,8 @@ fn compose_with_hub_and_opening(
     let digest_tasks = Arc::clone(&tasks);
     let digest = Arc::new(
         fleetd_actuators::Digest::new(global, state_root)
-            .with_custody(Arc::new(move |limit| digest_tasks.custody_digest(limit))),
+            .with_custody(Arc::new(move |limit| digest_tasks.custody_digest(limit)))
+            .with_recovery(recovery_reader),
     );
     let release = Arc::new(fleetd_release::ReleaseDuty::new(global).with_export_check(tick::export_check));
     let modules_tools = Arc::new(modules_tools::ModulesToolsDuty::new(
@@ -1313,7 +1244,6 @@ fn compose_with_hub_and_opening(
         signed_chat,
         store,
         Arc::new(fleetd_store::EventsDuty::new(state_root).with_settings_root(global)),
-        // The replica feed reads the fleet-global tree (gen3 `Home.global_dir`), as its siblings here do.
         Arc::new(fleetd_store::ReplicaDuty::new(global)),
         Arc::new(togglecli::Switches(Arc::clone(&settings_duty))),
         settings_duty,
@@ -1326,7 +1256,6 @@ fn compose_with_hub_and_opening(
         reflex,
         Arc::new(fleetd_actuators::SecretsNotify::new(global, state_root)),
         Arc::new(fleetd_actuators::Elder::new(global)),
-        // `fleet superfan` (gen3 ops.py:1137): its pass posts through the machine-row poster its timer uses.
         Arc::new(fleetd_actuators::Superfan::new(global, state_root).with_land_watch(phase::own_land_watch()).with_poster(Arc::new(|global: &Path, room: &str, text: &str| {
             tick::post_machine_row(global, room, fleetd_actuators::superfan::SENDER, text, None).map(drop)
         }))),
@@ -1339,8 +1268,69 @@ fn compose_with_hub_and_opening(
     ], hub))
 }
 
-/// Duty 14's `fleet reflex` (gen3 fleetd/reflexverb.py, mounted at ops.py:812): reads and writes `<global>/reflexes`,
-/// with `reflex.tune_history_file` and `reflex.tune_trend_points` read from duty 11's fleet settings fold.
+fn seed_task_text(row: &serde_json::Value) -> String {
+    let row = row.as_object();
+    let field = |key: &str, default: &str| {
+        row.and_then(|r| r.get(key)).and_then(serde_json::Value::as_str).filter(|s| !s.is_empty()).unwrap_or(default).to_owned()
+    };
+    let mut parts = vec![
+        format!("Title: {}", field("title", "(untitled)")),
+        format!(
+            "Status: {} | Priority: {} | Owner: {} | Project: {}",
+            field("status", "unknown"),
+            field("priority", "-"),
+            field("owner", "-"),
+            field("project", "-"),
+        ),
+    ];
+    for (key, label) in [("note", "Note"), ("closed_reason", "Closed reason")] {
+        if let Some(text) = row.and_then(|r| r.get(key)).and_then(serde_json::Value::as_str).filter(|s| !s.trim().is_empty()) {
+            parts.push(format!("{label}: {}", text.trim()));
+        }
+    }
+    let comments: Vec<String> = row.and_then(|r| r.get("comments")).and_then(serde_json::Value::as_array).into_iter().flatten().filter_map(|c| {
+        let c = c.as_object()?;
+        let text = c.get("text").or_else(|| c.get("body")).and_then(serde_json::Value::as_str)?.trim().to_owned();
+        if text.is_empty() { return None; }
+        let who = c.get("from").or_else(|| c.get("by")).or_else(|| c.get("author")).and_then(serde_json::Value::as_str).unwrap_or("unknown");
+        let ts = c.get("ts").and_then(serde_json::Value::as_str).unwrap_or("");
+        Some(format!("  - [{who} @ {ts}] {text}"))
+    }).collect();
+    if !comments.is_empty() {
+        parts.push("Comments:".to_owned());
+        parts.extend(comments);
+    }
+    parts.join("\n")
+}
+
+fn seed_task_reader(tasks: std::sync::Weak<fleetd_tasks::Tasks>) -> fleetd_seats::experts::SeedTaskReader {
+    Arc::new(move |ids: &[String]| {
+        let Some(tasks) = tasks.upgrade() else {
+            return ids.iter().map(|id| Err(format!("task {id}: the task fold is not composed yet, so nothing was read"))).collect();
+        };
+        let rows = match tasks.rows() {
+            Ok(rows) => rows,
+            Err(why) => return ids.iter().map(|id| Err(format!("task {id}: {why}"))).collect(),
+        };
+        ids.iter().map(|token| {
+            let Some(norm) = fleetd_tasks::record::normalize_id(token.trim()) else {
+                return Err(format!("task {token}: not a task id fleet can name (want task/<id>, #<id>, or <id>)"));
+            };
+            let bare = norm.strip_prefix("task/").unwrap_or(&norm);
+            let row = rows.iter().find(|row| {
+                row.get("id").and_then(serde_json::Value::as_str).is_some_and(|id| id == norm || id == bare)
+            });
+            match row {
+                Some(row) => Ok(fleetd_seats::experts::SeedTask {
+                    value: serde_json::json!({"id": row.get("id"), "title": row.get("title")}),
+                    text: seed_task_text(row),
+                }),
+                None => Err(format!("task {token}: task not found")),
+            }
+        }).collect()
+    })
+}
+
 fn reflex_duty(global: &Path, settings_duty: Arc<fleetd_store::SettingsDuty>) -> fleetd_actuators::Reflex {
     let shipped_fleet = std::sync::OnceLock::new();
     fleetd_actuators::Reflex::new(global).with_setting(Arc::new(move |key: &str| {
@@ -1358,9 +1348,6 @@ fn reflex_duty(global: &Path, settings_duty: Arc<fleetd_store::SettingsDuty>) ->
 /// Duty 2 over this front's roots, with `seat rename`'s cross-duty seams bound at the point the seam docstring names:
 /// after the composition knows the chat store this front serves (the front owns both crates, so no cycle blocks it).
 /// The chat store and identity store the rename moves are the ones duty 9 and this register already read.
-///
-/// The proxy arm is main's (`e149dd6a`'s `with_proxy_ensure`): a seat record naming a proxy home has its config ensured
-/// when the duty reads it. Both builders compose here because the merge is the first place the two sides meet.
 fn seats_duty(global: &Path, state_root: &Path, chat_dir: &Path) -> fleetd_seats::SeatsDuty {
     let proxy_global = global.to_path_buf();
     let scope_admin = state_root.join(keys::ADMIN_KEY_FILE);
@@ -1368,19 +1355,13 @@ fn seats_duty(global: &Path, state_root: &Path, chat_dir: &Path) -> fleetd_seats
         .with_scope_admin(Arc::new(move || keys::public_key(&scope_admin)))
         .with_proxy_ensure(Arc::new(move |record| fleetd_store::proxyconfig::ensure(record, &proxy_global)))
         .with_grants_card(Arc::new(|global: &Path, settings: &std::collections::BTreeMap<String, serde_json::Value>, seat: &str| fleetd_store::grants::card(global, settings, Some(seat))))
-        .with_rename_seams(rename_seams::production(global, state_root, chat_dir))
         // The wall door's own page door: ending its rest early takes its notice back from the seat that read it.
         .with_seat_tell(landtell::bones(chat_dir, state_root))
-        // The same bones door into a room: a lead's failed boot start is said in its project's room (task/13889).
         .with_room_post(landtell::bones_room(chat_dir, state_root))
-        // `seat learn slice|undo N` over duty 14's owner-actuator store, the store the Stop hook's slice writes (gen3
-        // verbs.py:432): every receipt that writer hands out names `fleet seat learn undo N`.
         .with_learn({
             let global = global.to_path_buf();
             Arc::new(move |caps, args| fleetd_actuators::slice::seat_learn(&global, caps, args))
         })
-        // `seat helper done` acks the row AS THE SEAT through fleetd-chat's own ack op (gen3 helpers.py `done` over
-        // chatread/ack.ack_many); fleetd-chat sits above fleetd-seats, so the front binds the ack here.
         .with_helper_ack({
             let (global, state_root, chat_dir) = (global.to_path_buf(), state_root.to_path_buf(), chat_dir.to_path_buf());
             Arc::new(move |row: &str, seat: &str, session: Option<&str>, note: Option<&str>, evidence: &[(String, String)]| {
@@ -1393,39 +1374,22 @@ fn seats_duty(global: &Path, state_root: &Path, chat_dir: &Path) -> fleetd_seats
                 if rc == 0 { Ok(()) } else { Err(notes.into_iter().chain(lines).collect::<Vec<_>>().join(" ")) }
             })
         })
-        // `seat toggle` over the fleet settings product (gen3 verbs.py:416 `toggle` over alive_toggles.api): the writer
-        // lives in fleetd-store, above the seats crate, so the front binds it here.
         .with_toggle({
             let global = global.to_path_buf();
             Arc::new(move |caps, who, args| crate::togglecli::seat_toggle(&global, caps, who, args))
         })
         .with_default_grants(default_grants(global))
-        // The seat facts (turn, answered, line) read duty 11's settings fold by key, as the console's seat walk does: unbound,
-        // every key the host override does not carry read unread and the line stayed Unknown (12-07, hot20).
+        // The seat facts (turn, answered, line) read duty 11's settings fold by key, as the console's seat walk does:
+        // unbound, every key the host override does not carry read unread and the line stayed Unknown.
         .with_fact_settings(Arc::new(server::FleetSettings::new(global, state_root)))
-        // Every fold runs in `fleetd fold-child` under compaction.fold_child_memory_bytes, never in this process (12-08 22:08Z).
+        // Every fold runs in `fleetd fold-child` under compaction.fold_child_memory_bytes, never in this process.
         .with_fold_runner(fleetd_seats::foldjob::child_runner(None))
         .with_capacity_fold(capacity_fold(global))
-        // A claude-proxy seat's own proxy (a transient `fleet-proxy-<seat>.service`, gone after a reboot) is started through
-        // the user manager before the seat starts, as gen3's start refusal does (fleetd_seats::proxy).
         .with_proxy_units(Arc::new(fleetd_seats::proxy::SystemUnits::default()))
         .with_program_path(std::env::var_os("PATH"))
-        // A started pane seat's CPU quota goes through the one runtime writer (gen3 boxweight.set_unit): the front binds
-        // it explicitly so a test's recorder is the only other binding (task/13587, gen3 b7d3ffd50c).
         .with_panequota_run(Arc::new(fleetd_seats::panequota::systemctl))
-        // A folded seat's running work is read with duty 10's alive and settle censuses (gen3 seats/recut.py:303 and :442
-        // pass both); unbound, every fold with a copied prefix read UNKNOWN and the relaunch drain held it (12-11 G4 drill).
         .with_background_census(fleetd_planner::census::background_censuses(global))
-        // A Claude seat's live subagents are counted with duty 10's census before any rest reads it quiet (gen3 atrest.py
-        // `_subagent_trees`): the family rest's door and the console's Rest press both read a seat's turn through this duty.
-        // Unbound, every seat with a <session>/subagents folder read "no live-subagent census is bound" and the family rest
-        // deferred it forever (12-14 review of lane/duty10-stubs-1214).
-        // The live-subagent census a turn reader and the memory bound's busy proof ask (gen3 state.session_turn and seatmem.py
-        // `_subagents` call hooks/subagents.py `live`); unbound, both read UNKNOWN and an idle agy seat over its memory
-        // ceiling was held busy forever (12-14, the seat-memory alarm).
         .with_live_subagents(fleetd_planner::census::rest_reader(global))
-        // `seat silent-drop`'s keyed alert row (gen3 silentdrop.py `_post` over post.machine_row, sender "silent-drop"):
-        // the chat store sits above fleetd-seats, so the front binds the delivery here. A failed post stays owed.
         .with_drop_poster({
             let (global, state_root, chat_dir) = (global.to_path_buf(), state_root.to_path_buf(), chat_dir.to_path_buf());
             Arc::new(move |row: &serde_json::Map<String, serde_json::Value>| {
@@ -1451,10 +1415,29 @@ fn seats_duty(global: &Path, state_root: &Path, chat_dir: &Path) -> fleetd_seats
         })
 }
 
-/// `capacity.provider_families` and `seats.native_family` read through duty 11's fleet settings fold (shipped default,
-/// culture, host override), as gen3's `Home.setting` reads them: the words `fleet who` folds each live row's `provider`
-/// through. A key the fold does not hold falls to the shipped catalog's own default, so an unconfigured box still reads
-/// `claude` -> `anthropic`.
+fn seed_row_reader(chat_dir: &std::path::Path, state_root: &std::path::Path, global: &std::path::Path) -> fleetd_seats::experts::SeedRowReader {
+    let (chat_dir, state_root, global) = (chat_dir.to_path_buf(), state_root.to_path_buf(), global.to_path_buf());
+    Arc::new(move |ids: &[String]| {
+        let store = fleetd_chat::store::ChatStore::new(&chat_dir, &state_root).with_settings_root(&global);
+        fleetd_chat::locate::locate_rows(&store, ids, "expert build --rows")
+            .into_iter()
+            .map(|found| {
+                let (id, room) = found?;
+                let checked = fleetd_chat::rows::read_checked(&store, &room);
+                let Some(index) = checked.matching(&id).first().copied() else {
+                    return Err(format!("no message matches id {id} in room {room}"));
+                };
+                let row = &checked.rows[index];
+                Ok(fleetd_seats::experts::SeedRow {
+                    value: serde_json::json!({"id": id, "room": room, "from": fleetd_chat::render::field(row, "from", "unknown"),
+                        "ts": fleetd_chat::render::field(row, "ts", ""), "text": fleetd_chat::render::field(row, "text", "")}),
+                    text: fleetd_chat::render::field(row, "text", ""),
+                })
+            })
+            .collect()
+    })
+}
+
 pub(crate) fn capacity_fold(global: &Path) -> fleetd_seats::CapacityFoldFn {
     use fleetd_store::settings::{catalog::Catalog, products::Product, val};
     let product = Product::fleet(global, None, Catalog::shipped_fleet());
@@ -1473,15 +1456,10 @@ mod relaunch_census {
     use serde_json::json;
     use std::fs;
 
-    /// 12-11 G4 drain drill (gen5 0c424b54): `fleet seat relaunch` of a seat whose session is a cv-rewind fold
-    /// answered "whether background work runs is UNKNOWN: its transcript ... does not prove which background calls ended",
-    /// because relaunchqueue called running_background with no alive and no settle census (gen3 seats/recut.py:303 passes
-    /// both). Through the front's own seats duty: a fold whose copied agent is dead and whose copied prefix lost its evidence
-    /// is settled by a clean census of the live harness (this test process) and relaunches; a live copied agent is named.
     #[test]
     fn the_front_binds_the_censuses_so_a_folded_seat_relaunches_unless_its_work_lives() {
         let pid = std::process::id();
-        let root = std::env::temp_dir().join(format!("gen5-relaunch-census-{pid}"));
+        let root = std::env::temp_dir().join(format!("current-relaunch-census-{pid}"));
         let _ = fs::remove_dir_all(&root);
         let (global, home) = (root.join("_global"), root.join("home"));
         let state_root = global.join("fleetd-front");
@@ -1536,15 +1514,10 @@ mod family_rest_door {
     use std::fs;
     use std::sync::Arc;
 
-    /// 12-14 review of lane/duty10-stubs-1214 (Neon): the family rest's door reads a seat's turn through atrest::turn_state,
-    /// which for a Claude seat whose session has a subagents folder asks the live-subagent census. The front bound that census
-    /// only on the console's Rest press (server.rs), never on the seats duty the family rest runs on, so an idle seat with a
-    /// subagents folder read "no live-subagent census is bound", busy() answered Some, and familylanes::Rest deferred it on
-    /// every pass. Through the front's own seats duty and FamilyRestDoor: the plan rests that seat, and the door rests it.
     #[test]
     fn the_family_rest_rests_an_idle_seat_whose_session_has_a_subagents_folder() {
         let pid = std::process::id();
-        let root = std::env::temp_dir().join(format!("gen5-family-rest-door-{pid}"));
+        let root = std::env::temp_dir().join(format!("current-family-rest-door-{pid}"));
         let _ = fs::remove_dir_all(&root);
         let (global, home) = (root.join("_global"), root.join("home"));
         let state_root = global.join("fleetd-front");
@@ -1606,12 +1579,9 @@ mod family_rest_door {
         }
     }
 
-    /// divergence duty10-family-rest-through-shared-seat-door: the family rest marks through duty 2's rest door, which takes
-    /// none of gen3's fences, so a rest lands while another hand holds the seat's custody fence (gen3 rest.mark_ordered
-    /// refused it: docs/gen3-runs/duty10-family-rest-through-shared-seat-door.py).
     #[test]
     fn the_family_rest_marks_a_seat_whose_custody_fence_another_hand_holds() {
-        let root = std::env::temp_dir().join(format!("gen5-family-rest-fence-{}", std::process::id()));
+        let root = std::env::temp_dir().join(format!("current-family-rest-fence-{}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
         let global = root.join("_global");
         let state_root = global.join("fleetd-front");
@@ -1647,12 +1617,10 @@ mod seat_fact_settings {
     use fleetd_seats::census::{Census, Kind, Row};
     use serde_json::json;
 
-    /// 12-07, hot20: the seat facts read only the host override, so a key the box never overrode (seats.hook_recent_s,
-    /// seats.wall_regex_by_harness: both shipped defaults on the hub) left the hook and line reads unread and 42 of 44 board
-    /// seats Unknown. The front binds duty 11's fold: with no settings.json at all, a seat its hooks saw answer is judged.
+    /// The front binds duty 11's fold: with no settings.json at all, a seat its hooks saw answer is judged.
     #[test]
     fn the_seats_duty_reads_the_shipped_catalog_for_its_seat_facts() {
-        let root = std::env::temp_dir().join(format!("gen5-seat-fact-settings-{}", std::process::id()));
+        let root = std::env::temp_dir().join(format!("current-seat-fact-settings-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         let global = root.join("_global");
         let state_root = global.join("fleetd-front");
@@ -1751,11 +1719,6 @@ fn read_seat_releases(
     })
 }
 
-/// The served front's sources for the stack's layers above the hub (fleetd_bones::stack_pass::layers): the fab client's
-/// capacity read, duty 4's land queue metrics, git over the gen5 checkout the release follower builds from
-/// (`release.gen5_follow.repo`) against the release this front runs from, live seats' launch `release_commit` records
-/// against that same release, and the gen5 board's own readers of the NO ANSWER ledger and the owed census cache, so
-/// the stack and the board read one count each.
 fn stack_layer_sources(
     global: &Path,
     fleet_setting: &residentpasses::Setting,
@@ -1767,13 +1730,11 @@ fn stack_layer_sources(
     use fleetd_bones::stack_pass::layers::{self, source, Census, DefaultOffCensus, OverdueSwitch, Sources, Unanswered};
     use fleetd_gates::watch::queue_metrics;
     use serde_json::Value;
-    let repo = tick::expand(&fleet_setting.text("release.gen5_follow.repo").unwrap_or_default(), global);
+    let repo = tick::expand(&fleet_setting.text("release.follow.repo").unwrap_or_default(), global);
     let release = phase::own_release_root().and_then(|r| r.file_name().and_then(|n| n.to_str()).map(str::to_owned));
     let routes_global = global.to_path_buf();
-    // The land queue's stale-ticket and last-land cures read the same gen5 checkout the live and lanes sources do:
-    // the queue's tickets name this repository's URL as their dest (12-14, the break-glass batch's false reds).
     let land_repo = repo.clone();
-    let census_src = fleetd_console::gen5_board::Gen5Sources::live(global);
+    let census_src = fleetd_console::console_board::ConsoleSources::live(global);
     let keeper_main = Arc::clone(keeper);
     let fab_main = fab_home.to_path_buf();
     let off_settings = Arc::clone(settings_duty);
@@ -1803,7 +1764,7 @@ fn stack_layer_sources(
             read_seat_releases(&seats_for_releases, seat_release_sha.as_deref())
         })),
         routes: Some(source(move |_, now| {
-            let v = fleetd_console::gen5_board::unanswered_at(&routes_global, now);
+            let v = fleetd_console::console_board::unanswered_at(&routes_global, now);
             let m60 = v.pointer("/windows/m60").ok_or_else(|| why(&v))?;
             let verbs = m60.get("verbs").and_then(Value::as_u64).ok_or_else(|| "the ledger's hour counts no verbs".to_owned())?;
             let top = m60.get("verbs_by_event").and_then(Value::as_array).into_iter().flatten()
@@ -1814,7 +1775,7 @@ fn stack_layer_sources(
         })),
         lanes: Some(layers::git_lanes(repo)),
         census: Some(source(move |_, now| {
-            let v = fleetd_console::gen5_board::census_at(&census_src, now);
+            let v = fleetd_console::console_board::census_at(&census_src, now);
             let finished = v.get("finished_epoch").and_then(Value::as_f64).ok_or_else(|| why(&v))?;
             let count = |k: &str| v.pointer(&format!("/totals/{k}")).and_then(Value::as_u64);
             Ok(Census {
@@ -1839,10 +1800,6 @@ fn stack_layer_sources(
     }
 }
 
-/// gen3 `births.resolver(global_dir)`: the live `seat_of(unit)` the seat bar names runs by. The seats are the
-/// register's members, the chat roster's live keys and the seat homes under `<global>/seats` (a home is a seat, not a
-/// name); a pane scope is the seat whose live processes sit in it — duty 2's census `by_seat` — read only when a pane
-/// scope is asked about. An unread register or roster names no seat; the unit then reads UNKNOWN, never a guess.
 fn seat_births_resolver(
     seats: Arc<fleetd_seats::SeatsDuty>,
     global: &Path,
@@ -1865,7 +1822,6 @@ fn seat_births_resolver(
         if let Ok(view) = fleetd_seats::record::read_roster_view(&chat_dir, fleetd_seats::record::now_epoch() as i64) {
             names.extend(view.live);
         }
-        // gen3 seatlines.seat_families: a seat is its home — `<global>/seats/<family>/claude`.
         if let Ok(entries) = std::fs::read_dir(global.join("seats")) {
             for entry in entries.flatten() {
                 let path = entry.path();
@@ -1879,17 +1835,14 @@ fn seat_births_resolver(
         } else {
             None
         };
-        births::seat_of(unit, &names, panes.as_ref())
+        births::seat_of(unit, &names, panes.as_ref(), Some(&global))
     })
 }
 
-/// {pane scope: seat} for every seat cgroup leaf two seats' live processes share nothing of (gen3 resolver's `panes`):
-/// a scope two seats sit in names neither.
-fn pane_scopes(seats: &fleetd_seats::SeatsDuty) -> std::collections::BTreeMap<String, String> {
+fn pane_scopes(seats: &fleetd_seats::SeatsDuty) -> fleetd_bones::stack_pass::births::PaneCensus {
     use fleetd_bones::stack_pass::births::PANE_SCOPE;
     let census = seats.walk_census();
-    let mut out: std::collections::BTreeMap<String, String> = std::collections::BTreeMap::new();
-    let mut shared: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    let mut out = fleetd_bones::stack_pass::births::PaneCensus::new();
     for (seat, pids) in &census.by_seat {
         for pid in pids {
             let Ok(raw) = fleetd_infra::fs::read_regular(std::path::Path::new(&format!("/proc/{pid}/cgroup"))) else { continue };
@@ -1898,19 +1851,12 @@ fn pane_scopes(seats: &fleetd_seats::SeatsDuty) -> std::collections::BTreeMap<St
             if !leaf.starts_with(PANE_SCOPE) {
                 continue;
             }
-            if out.get(leaf).is_some_and(|s| s != seat) {
-                shared.insert(leaf.to_owned());
-            }
-            out.insert(leaf.to_owned(), seat.clone());
+            out.entry(leaf.to_owned()).or_default().insert(seat.clone());
         }
     }
-    out.retain(|scope, _| !shared.contains(scope));
     out
 }
 
-/// `seats.default_grants` read through duty 11's fleet settings fold (shipped default, culture, host override), as gen3's
-/// `capabilitypolicy.defaults` reads it through `lookup`: the fresh-enrolment policy duty 2's `identity.add` answers an
-/// omitted capability list with.
 fn default_grants(global: &Path) -> fleetd_seats::DefaultGrantsFn {
     use fleetd_seats::identity::{self, MapSettings, DEFAULT_GRANTS};
     use fleetd_store::settings::{catalog::Catalog, products::Product, val};
@@ -1924,8 +1870,6 @@ fn default_grants(global: &Path) -> fleetd_seats::DefaultGrantsFn {
     })
 }
 
-/// Duty 8's task union for duty 10's width reading: the rows and the published union whose homes place an own-ledger row,
-/// under the settings that read at each call (gen3 queue_pull.read_tasks).
 fn width_rows(tasks: &Arc<fleetd_tasks::Tasks>, global: &Path) -> fleetd_planner::width::Tasks {
     let (fold, root) = (Arc::clone(tasks), global.to_path_buf());
     Arc::new(move || {
@@ -1945,19 +1889,16 @@ fn width_rows_hook(tasks: &Arc<fleetd_tasks::Tasks>, global: &Path) -> fleetd_pl
     })
 }
 
-/// Duty 4's escalation seat as a lead a body asks for at each pass: the trunk keeper's routing seat for the repository
-/// this release measures (fleetd-gates `keeper::escalation::lead`, gen3 bones/live.py `escalation`), read from this
-/// release's own tree. Agent-cost's model switches and heal's obligations both bind it.
 fn escalation(global: &Path) -> Arc<dyn Fn() -> Option<String> + Send + Sync> {
     let (fleet_home, fab_home) = fleetd_gates::land::duty::homes(global);
+    escalation_at(fleet_home, fab_home)
+}
+
+fn escalation_at(fleet_home: std::path::PathBuf, fab_home: std::path::PathBuf) -> Arc<dyn Fn() -> Option<String> + Send + Sync> {
     let tree = phase::own_release_root();
     Arc::new(move || fleetd_gates::keeper::escalation::lead(&fleet_home, &fab_home, tree.as_deref()))
 }
 
-/// Duty 5's BNW-override watch over duty 8's task union (gen3 fleetd/bones/live.py mounts it on the resident's task fold),
-/// woken by the union's own ledgers and route index and the native record, waking a holder through duty 9. Settings that
-/// do not read leave the watch on its start read and its deadlines; each read says the union did not read. Its clause
-/// rides the pulse, `fleet q pulse` (gen3 fleetd/bones/pulse.py), mounted beside it.
 fn bnw(bones: &fleetd_bones::Bones, tasks: &Arc<fleetd_tasks::Tasks>, global: &Path, state_root: &Path, chat_dir: &Path) -> Result<(), String> {
     // Read through the resident's settings reader so an override that does not decode leaves the defaults.
     let task_settings = fleetd_tasks::settings::Settings::from_values(&fleetd_tasks::resident::values(global));
@@ -1974,13 +1915,8 @@ fn bnw(bones: &fleetd_bones::Bones, tasks: &Arc<fleetd_tasks::Tasks>, global: &P
     let (fold, root) = (Arc::clone(tasks), global.to_path_buf());
     let rows: fleetd_bones::bnw::Rows = Arc::new(move || fold.task_rows(&fleetd_tasks::settings::Settings::load(&root)?));
     let said = fleetd_bones::bnw::mount(bones, rows, inputs, landtell::bones(chat_dir, state_root)).map_err(|e| format!("duty 5 bnw: {e}"))?;
-    // Self-healing's obligations post through the same delivery, each proposal held to duty 11's store door. With
-    // `heal.lead_seat` empty they sit on duty 4's escalation seat (gen3 bones/live.py:343 mounts heal with
-    // `lead=escalation`), the one lookup agent-cost reads too.
     fleetd_bones::heal::mount(bones, landtell::bones(chat_dir, state_root), escalation(global), heal_door(global)).map_err(|e| format!("duty 5 heal: {e}"))?;
     fleetd_bones::loops::mount_pulse(bones, Some(said)).map_err(|e| format!("duty 5 pulse: {e}"))?;
-    // The loose threads (gen3 fleetd-bones threads.rs), their one mention per thread through the same DM lane. No measured
-    // checkout is bound on this front yet (duty 4's resolution), so its flakes source reads unread and says why.
     fleetd_bones::threads::mount(bones, Some(landtell::bones(chat_dir, state_root)), None, None).map_err(|e| format!("duty 5 threads: {e}"))
 }
 
@@ -2018,8 +1954,6 @@ fn light_lane_rows_for_names(
         .collect())
 }
 
-/// Gen3's light `seat_rows`, shared by lane-end and waits. Duty 10's fresh free-slots memo places the session;
-/// that duty's one incremental census owns the running verdicts. The light read never spawns git per lane.
 fn light_lane_census(
     global: &Path,
     seats: Arc<fleetd_seats::SeatsDuty>,
@@ -2039,10 +1973,6 @@ fn light_lane_census(
     })
 }
 
-/// `fleet q lanes`'s branch-first land grading (task/13507), the FULL arm of [`light_lane_census`'s own read: same knobs,
-/// same running verdicts, `full = true`, so each finished lane's land outcome is graded from its BRANCH (task/13528) and
-/// the board can state `on_main`, `landed_tip` and `landed_on`. An unread settings document, memo or transcript is the
-/// grading's UNKNOWN, returned whole so the board keeps the census's rows and says what did not read.
 fn full_lane_grader(
     global: &Path,
     running: Arc<std::sync::OnceLock<fleetd_planner::RunningReader>>,
@@ -2070,12 +2000,21 @@ fn full_lane_grader(
     })
 }
 
-/// Duty 8's resident jobs on duty 5's clock (fleetd_tasks::resident), over the readers this composition binds: the task
-/// union (as the BNW watch reads it, woken by its ledgers and route index), and duty 9's machine post for each wake.
-/// The idle-seat reading takes each registered seat's state verdict, project and role from duty 2; duty 10's capacity
-/// headroom (gen3 `capacity.headroom`) is read off the resident's slots memos through `reading::shared_read`, so a seat
-/// with a free lane and an unclaimed row is woken. An UNMEASURED room is `None`, never `0`: no seat has room, which is
-/// gen3's answer for an unread room, and the wake's own consumer spells that out (`.flatten().is_some_and(|f| f > 0)`).
+/// Recovery-digest filter for composed `fleetd-front`: suppress `"recovery: obligation idle-seat-cap/... is overdue"`
+/// DMs whenever the owner has already answered (`done` or `blocked`) that wake DM in the chat ack ledger.
+pub fn undercap_recovery_skip(
+    store: fleetd_chat::store::ChatStore,
+) -> fleetd_actuators::obligation_digest::ObligationFilter {
+    let acks = fleetd_tasks::resident::idleseat::BlockerAcks::from_store(store);
+    Arc::new(move |owner: &str, id: &str| {
+        if !id.starts_with(fleetd_bones::seat_passes::lifecycle::IDLE_SEAT_CAP_PREFIX) {
+            return Ok(false);
+        }
+        acks.obligation_answered(owner, id)
+    })
+}
+
+/// Duty 8's resident jobs on duty 5's clock (fleetd_tasks::resident), over the readers this composition binds: the task union (as the BNW watch reads it, woken by its ledgers and route index), and duty 9's machine post for each wake.
 #[allow(clippy::too_many_arguments)]
 fn duty8_resident(
     bones: &Arc<fleetd_bones::Bones>,
@@ -2116,9 +2055,6 @@ fn duty8_resident(
     let tell = landtell::bones(chat_dir, state_root);
     fleetd_tasks::resident::laneend::mount(bones, Arc::clone(&census), Arc::clone(&rows), Arc::clone(&tell), inputs)
         .map_err(|e| format!("duty 8 lane-end: {e}"))?;
-    // The lane-spawn publisher (gen3 hotfix fd5eb1d97dca): the SAME per-seat census, folded into each seat's spawn-note
-    // view and written as `<global>/.state/native-lane-spawn.json` for the native `lane.spawn_lines` reader. One
-    // `seats.records()` pass supplies both the seat names for the light census and each seat's project.
     let spawn_seats = Arc::clone(seats);
     let spawn_root = global.to_path_buf();
     let spawn_running = Arc::clone(&lane_running);
@@ -2154,9 +2090,6 @@ fn duty8_resident(
             })
             .collect())
     });
-    // Duty 10's capacity headroom (gen3 `capacity.headroom`), as the idle-seat wake needs it: one seat's FREE LANES off
-    // the resident's slots memos. `headroom_at` reads only the fresh memos (plus API-credit gates when configured),
-    // never pools, registers, vendor meters, or token-cost files.
     let headroom: fleetd_tasks::resident::idleseat::Headroom = {
         let root = global.to_path_buf();
         Arc::new(move || {
@@ -2165,10 +2098,19 @@ fn duty8_resident(
         })
     };
     let rows_assigned = Arc::clone(&rows);
-    fleetd_tasks::resident::idleseat::mount_with(bones, facts, rows, headroom, Arc::clone(&tell), width_half).map_err(|e| format!("duty 8 idle-seat: {e}"))?;
-    // The lane-capacity sample (gen3 bones/lanecap.py): one row a minute into .state/lane-capacity.jsonl, the ledger the
-    // console's /utilization page draws. Its seat facts are duty 2's register (family and verdict); its modes and pace are
-    // duty 10's readings, bound here as the board reads them.
+    let (rows_clock, facts_clock, headroom_clock) = (Arc::clone(&rows), Arc::clone(&facts), Arc::clone(&headroom));
+    let blocker_acks = fleetd_tasks::resident::idleseat::BlockerAcks::from_store(chat.store().clone());
+    fleetd_tasks::resident::idleseat::mount_with_acks(
+        bones,
+        facts,
+        rows,
+        headroom,
+        Arc::clone(&tell),
+        width_half,
+        None,
+        Some(blocker_acks),
+    )
+    .map_err(|e| format!("duty 8 idle-seat: {e}"))?;
     {
         let seat_duty = Arc::clone(seats);
         let seat_facts: fleetd_tasks::resident::lanecap::Seats = Arc::new(move || {
@@ -2190,8 +2132,6 @@ fn duty8_resident(
             let got = fleetd_planner::reading::look_modes(&inputs, &room, now).ok_or_else(|| "the capacity modes did not read".to_string())?;
             Ok(got.into_iter().map(|(key, m)| (key, m.mode, m.lanes)).collect())
         });
-        // The measured per-minute share per seat (gen3 `planpace.seat_shares`), from duty 10's held reading; an unbound
-        // or unread controller is no share, never a guessed one.
         let pace_cell = Arc::clone(&planner_cell);
         let pace: fleetd_tasks::resident::lanecap::Pace = Arc::new(move || {
             let Some(planner) = pace_cell.get() else { return std::collections::BTreeMap::new() };
@@ -2201,9 +2141,6 @@ fn duty8_resident(
         });
         fleetd_tasks::resident::lanecap::mount(bones, global, seat_facts, modes, pace).map_err(|e| format!("duty 8 lane-capacity: {e}"))?;
     }
-    // A Listening seat holding an open assignment it has not started is told to start it, once per revision and at most
-    // once per seats.idle_assigned.repeat_s, through the one `fleet seat type` door (lane/gen5-d2-idle-assigned-1206).
-    // The asks are duty 9's owed ledger through the same store duty 9's own passes use.
     let freeze = fleetd_tasks::resident::values(global).get("proxy.freeze_record_dir").and_then(serde_json::Value::as_str).unwrap_or(fleetd_seats::facts::FREEZE_RECORD_DIR).to_owned();
     let assigned = fleetd_tasks::resident::idleassigned::Binds {
         seats: Arc::clone(seats),
@@ -2220,8 +2157,6 @@ fn duty8_resident(
     let record_file = task_settings
         .as_ref()
         .map_or_else(|_| global.join("follow.jsonl"), |st| global.join(&st.ledger_file));
-    // gen3 fleetd/bones/follows.py:60 mounts the same file as a `FileTail("follow", ...)` source; the helper-pool binds
-    // its writer, this mounts its reader (ledger/duty5.jsonl `timer:kernel:tail:follow`).
     let follow_ledger = record_file.clone();
     fleetd_tasks::resident::goalround::mount(bones, Arc::clone(tasks)).map_err(|e| format!("duty 8 goal rounds: {e}"))?;
     let binds = fleetd_tasks::resident::helperpool::Binds {
@@ -2236,11 +2171,6 @@ fn duty8_resident(
     let pool = fleetd_tasks::resident::helperpool::mount(bones, global, binds).map_err(|e| format!("duty 8 helper-pool: {e}"))?;
     tasks.with_pool_reader(pool.reader());
     chat.wake().on_wait(pool.wait_listener(bones));
-    // The lane-fill nudge names duty 2's vendor-CLI seats in the families its setting scopes. Each seat's sample reads
-    // duty 10's ONE capacity resolver (`Inputs::limit`), its running lane count from its fresh free-slots memo and live
-    // census (`planner.running_reader()`), and its owned open rows from duty 8's task fold (gen3 lanefill.py `reader`).
-    // No pane waker is bound here, so a nudge delivers as a keyed chat row; a stopped nudge pages the seat's lead in
-    // duty 2's paging order (gen3 fleetd/seats/ops.py lead_for, fleetd-seats lead.rs).
     let register = Arc::clone(seats);
     let names: fleetd_tasks::resident::lanefill::Names = Arc::new(move |families: &[String]| {
         let records = register.records().unwrap_or_default();
@@ -2269,16 +2199,6 @@ fn duty8_resident(
     });
     let fill = fleetd_tasks::resident::lanefill::Binds { names, read, waker: None, tell: landtell::bones(chat_dir, state_root), lead };
     fleetd_tasks::resident::lanefill::mount(bones, global, fill).map_err(|e| format!("duty 8 lane-fill: {e}"))?;
-    // The lane-slot reflex reads each split seat through the lane ledger's per-seat rows (gen3 laneledger seat_rows) and
-    // fleetd/laneslots.py's slot clocks, neither built in gen5: no reading is bound, so its tick reads and emits nothing,
-    // as gen3's does with no ledger bound.
-    let slots = fleetd_tasks::resident::laneslots::Binds { scope: Arc::new(Vec::new), observe: None, tell: landtell::bones(chat_dir, state_root),
-        lead: escalation_lead(global) };
-    fleetd_tasks::resident::laneslots::mount(bones, slots).map_err(|e| format!("duty 8 lane-slots: {e}"))?;
-    // gen3 ownerqueue.py `Batch` (:1269, flush :1319): the push-retry leg. The CLI door pushes its ONE card inline;
-    // an open card whose push did not leave at this pass's deadline is pushed again here, inside the window, until it
-    // leaves or is answered. It pushes through the SAME `OwnerNotifier` the door uses (`owner_notifier`, the
-    // `FrontOwnerNotifier` over notify_cli) — there is no second notifier.
     let retry_configured = Arc::clone(&owner_notifier);
     let retry_push = Arc::clone(&owner_notifier);
     fleetd_tasks::resident::pushretry::mount(
@@ -2300,6 +2220,7 @@ fn duty8_resident(
         seats_for_asks.records().unwrap_or_default().into_iter().filter_map(|(k, v)| v.get("error").is_none().then_some(k)).collect()
     });
     let (fleet_home, _) = fleetd_gates::land::duty::homes(global);
+    let measured = fleetd_gates::keeper::escalation::measured_repo(&fleet_home, phase::own_release_root().as_deref());
     let tell = landtell::bones(chat_dir, state_root);
     let stalled_roster = Arc::clone(seats);
     let verdicts: fleetd_tasks::resident::stalled_lanes::Verdicts = Arc::new(move |names| {
@@ -2316,22 +2237,35 @@ fn duty8_resident(
     // attribution reader is bound, leave delivery closed even when the tick is enabled.
     fleetd_tasks::resident::stalled_lanes::mount(bones, state_root, verdicts, None, Arc::clone(&tell))
         .map_err(|e| format!("duty 8 stalled lanes: {e}"))?;
+    fleetd_tasks::resident::saiddone::mount(bones, global, Arc::clone(&tell))
+        .map_err(|e| format!("duty 8 said-done: {e}"))?;
     let asks = fleetd_tasks::resident::asks::mount(
         bones,
         fleetd_tasks::resident::asks::Binds {
             chat_dir: chat_dir.to_path_buf(),
-            repo: fleetd_gates::keeper::escalation::measured_repo(&fleet_home, phase::own_release_root().as_deref()),
+            repo: measured.clone(),
             seats: Some(ask_seats),
             tell,
         },
     )
     .map_err(|e| format!("duty 8 asks: {e}"))?;
+    let lead_tasks = Arc::clone(tasks);
+    fleetd_tasks::resident::rowclock::mount(
+        bones,
+        fleetd_tasks::resident::rowclock::Binds {
+            rows: rows_clock,
+            repo: measured,
+            lead: Arc::new(move |project: &str| lead_tasks.project_lead(project)),
+            seats: facts_clock,
+            headroom: headroom_clock,
+            tell: landtell::bones(chat_dir, state_root),
+        },
+    )
+    .map_err(|e| format!("duty 8 row-first-commit: {e}"))?;
     tasks.with_asks_reader(asks.reader());
     Ok(asks.last_rows())
 }
 
-/// Gen3 laneslots.budget_of uses the authorization, not the measured door or the count of free lanes.
-/// Hold the planner weakly: its task sources already hold duty 8.
 fn slot_budget_reader(planner: &Arc<fleetd_planner::Planner>) -> fleetd_tasks::SlotBudgetReader {
     use fleetd_planner::capacity::Limit;
     let planner = Arc::downgrade(planner);
@@ -2347,9 +2281,6 @@ fn slot_budget_reader(planner: &Arc<fleetd_planner::Planner>) -> fleetd_tasks::S
     })
 }
 
-/// One seat's lane-fill sample at `now` (gen3 `lanefill.py:reader.read`): capacity limit from duty 10's ONE resolver
-/// (`Inputs::limit`), running lanes from its fresh free-slots memo / `planner.running_reader()`, and owned open rows
-/// from duty 8's task fold ordered in board order with held-out rows excluded and explained.
 fn lanefill_read_seat(
     root: &Path,
     seat: &str,
@@ -2525,7 +2456,6 @@ fn lanefill_read_seat(
     })
 }
 
-/// Why the lane-fill nudge must not name an open row yet (gen3 `lanefill.py:held_out_why`).
 fn lanefill_held_out_why(
     row: &serde_json::Value,
     now: f64,
@@ -2597,24 +2527,18 @@ fn lanefill_held_out_why(
     None
 }
 
-/// The kernel's escalation seat (gen3 bones/live.py `escalation`, which laneslots.py's `lead()` pages): duty 4's one lookup
-/// (keeper::escalation `lead`, the measured repository's `tasks.trunk_keeper.escalation_seat`, else the host's), read from
-/// this release's own tree at each page.
-fn escalation_lead(global: &Path) -> fleetd_tasks::resident::laneslots::Lead {
+fn escalation_lead(global: &Path) -> Arc<dyn Fn() -> Result<Option<String>, String> + Send + Sync> {
     let (fleet_home, fab_home) = fleetd_gates::land::duty::homes(global);
     escalation_lead_at(fleet_home, fab_home)
 }
 
-fn escalation_lead_at(fleet_home: std::path::PathBuf, fab_home: std::path::PathBuf) -> fleetd_tasks::resident::laneslots::Lead {
+fn escalation_lead_at(
+    fleet_home: std::path::PathBuf,
+    fab_home: std::path::PathBuf,
+) -> Arc<dyn Fn() -> Result<Option<String>, String> + Send + Sync> {
     Arc::new(move || Ok(fleetd_gates::keeper::escalation::lead(&fleet_home, &fab_home, phase::own_release_root().as_deref())))
 }
 
-/// Duty 9's outbound trio on duty 5's clock (gen3 `fleetd/bones/outbound.py`, mounted by `fleetd/bones/live.py`):
-/// the `outbound` projection folds the kernel's ring, `outbound-watch` opens an obligation per (ask, target) past its
-/// due, and remedy `outbound-dm` DMs the sender through duty 9's keyed machine lane. The sender's pending view
-/// (`owed_pairs`) is bound over the chat store here; the chat-asks source's last-row map stays unbound until duty 8
-/// lands `timer:kernel:source:chat-asks` (its live state then says "last row UNKNOWN", as gen3's does unread). The
-/// send-state reader is bound into `pending` so an ask to a seat that cannot send says so on the sender's row.
 fn outbound(
     bones: &fleetd_bones::Bones,
     global: &Path,
@@ -2659,8 +2583,6 @@ fn outbound(
     Ok(())
 }
 
-/// gen3 heal.py `_entries` and `_dry` over duty 11's store at `global`: the live entries by id (gen3 `load_all`, retired
-/// and expired left out), read once per proposal batch, and the store verb's own dry check.
 fn heal_door(global: &Path) -> fleetd_bones::heal::Door {
     let (root, dry_root) = (global.to_path_buf(), global.to_path_buf());
     let entries = move || {
@@ -2691,11 +2613,15 @@ fn seat_bodies(bones: &fleetd_bones::Bones, seats: &Arc<fleetd_seats::SeatsDuty>
     fleetd_seats::bodies::mount(bones, Arc::clone(seats), seams)
 }
 
-struct CustodyOutboxBody(Arc<fleetd_tasks::Tasks>);
+struct CustodyOutboxBody {
+    tasks: Arc<fleetd_tasks::Tasks>,
+    every: std::time::Duration,
+}
 
 impl fleetd_bones::clock::Body for CustodyOutboxBody {
-    fn run(&mut self, _ctx: &mut fleetd_bones::clock::Ctx) -> fleetd_bones::clock::Outcome {
-        match self.0.custody_outbox_tick() {
+    fn run(&mut self, ctx: &mut fleetd_bones::clock::Ctx) -> fleetd_bones::clock::Outcome {
+        ctx.wake_in(self.every);
+        match self.tasks.custody_outbox_tick() {
             Ok(doc) if doc["refill"]["replay"].as_bool() == Some(true) => fleetd_bones::clock::Outcome::Unchanged,
             Ok(_) => fleetd_bones::clock::Outcome::Changed,
             Err(why) => fleetd_bones::clock::Outcome::Failed(why),
@@ -2717,15 +2643,6 @@ fn wall_page(bones: &Arc<fleetd_bones::Bones>, seats: &Arc<fleetd_seats::SeatsDu
     })
 }
 
-/// Mount duty 8's custody-outbox tick (`timer:kernel:tick:custody-outbox`, gen3 `queue_pull.py` `recover`) on duty 5's
-/// clock, with no inputs and `at_start: false` so an idle front spends zero wakeups at rest.
-/// Duty 10's usage passes on duty 5's clock (gen3 compose.py `mount_loops`: orcaread.mount, usageread.mount): the longtail
-/// usage pass reads duty 2's pane host rate-limit state, and the native usage pass reads that record and duty 2's kept
-/// Claude copies. Each first runs its `<reader>.first_s` after start, then on its own poll. The native pass starts a lapsed
-/// account's keepalive client as one bounded child, and its stale-read alarm wakes the stack's seat through duty 9 (a
-/// keyed machine DM from the `bones` sender, so a retry writes nothing new); duty 2's census tells it which accounts a seat
-/// runs on, so an account none runs on reads unused rather than breaking the hub layer, and duty 14's owner push lists such
-/// an account's missed keepalive in the owner's digest.
 fn usage_passes(bones: &fleetd_bones::Bones, global: &Path, seats: &Arc<fleetd_seats::SeatsDuty>, tell: fleetd_bones::bnw::Tell,
                 owner_push: NotifyPush)
                 -> Result<(), String> {
@@ -2767,32 +2684,32 @@ fn usage_passes(bones: &fleetd_bones::Bones, global: &Path, seats: &Arc<fleetd_s
 }
 
 fn mount_custody_outbox(bones: &fleetd_bones::Bones, tasks: &Arc<fleetd_tasks::Tasks>) -> Result<(), String> {
+    let every_s = bones
+        .settings()
+        .raw("bones.poll_s")
+        .and_then(serde_json::Value::as_f64)
+        .filter(|v| v.is_finite())
+        .map_or(60.0, |v| v.clamp(0.05, fleetd_infra::time::MAX_DURATION_S));
+    let every = fleetd_infra::time::safe_duration_secs(every_s);
     bones
         .mount(
             "timer:kernel:tick:custody-outbox",
             fleetd_bones::clock::Mount {
                 inputs: Vec::new(),
-                due_in: None,
+                due_in: Some(every),
                 at_start: false,
                 doc: "custody outbox retry, lease expiry, and propose-mode refill over held snapshot".to_owned(),
-                body: Box::new(CustodyOutboxBody(Arc::clone(tasks))),
+                body: Box::new(CustodyOutboxBody { tasks: Arc::clone(tasks), every }),
             },
         )
         .map_err(|e| format!("duty 8 custody-outbox: {e}"))
 }
 
-/// gen3 `wallhold.DEVIN_POLL_S`: the cadence of the vendor wall watcher's tick, which the wall turns ride.
 const WALL_TURNS_EVERY_S: f64 = 5.0;
 
 /// Deliver a keyed machine DM for `fleetd wallfront` missed-turn lead pages through duty 9.
 pub fn wallfront_deliver(chat_dir: &Path, state_root: &Path, to: &str, text: &str, key: &str) -> Result<(), String> { landtell::bones(chat_dir, state_root)(to, text, key) }
 
-/// Duty 2's wall turns on duty 5's clock (`timer:kernel:tick:devin-rate-limit`, gen3 `wallhold.mount_devin_continue`'s Tick
-/// and the wall park's wake): a stated wall's reset types its seat's turn, a miss looks again, the last pages the lead
-/// through the `bones` machine sender (gen3 posts it as `wall-wake`, which duty 9's sender table does not list). The
-/// lead is the seat's in duty 2's paging order (gen3 `ops.lead_for`, fleetd-seats lead.rs).
-/// The whole-fleet hold is the drain custody's own read (duty 2's `admission::fleet_held`, gen3 `Arrivals.fleet_held`):
-/// an unresolved drain, or a custody record it cannot read, refuses every wall-park act at its policy.
 fn mount_wall_turns(bones: &fleetd_bones::Bones, seats: &Arc<fleetd_seats::SeatsDuty>, setting: &residentpasses::Setting, chat_dir: &Path, state_root: &Path) -> Result<(), String> {
     struct WallTurns(Arc<fleetd_seats::SeatsDuty>, fleetd_bones::bnw::Tell, residentpasses::Setting);
     impl fleetd_bones::clock::Body for WallTurns {
@@ -2819,13 +2736,7 @@ fn mount_wall_turns(bones: &fleetd_bones::Bones, seats: &Arc<fleetd_seats::Seats
     bones.mount("timer:kernel:tick:devin-rate-limit", m).map_err(|e| format!("duty 2 wall-turns: {e}"))
 }
 
-/// Duty 2's wall door (gen3 `fleetd/bones/walldoor.py` `mount` and seat-health's continue remedy that opens it): each
-/// seat whose newest API-error ending dates a wall at least `bones.seathealth.wall_door_min_s` ahead is rested until it,
-/// paged to its lead in duty 2's paging order (gen3 pages its rescuer and lead; gen5 has no rescuer reader), and resumed with a first line
-/// after it. The ending is the harness's own word (duty 13's `recorded_failure`); the ticket census reads gen3's land
-/// stations under `<fab home>/_global/.state/landfast`. Gen5 has no lane ledger reader and no `fleet seat stop`, so no
-/// lane is posted for reroute and the seat is never stopped (the door says so in its page): both stay owed.
-fn mount_wall_door(bones: &fleetd_bones::Bones, seats: &Arc<fleetd_seats::SeatsDuty>, global: &Path, setting: &residentpasses::Setting, chat_dir: &Path, state_root: &Path) -> Result<(), String> {
+fn mount_wall_door(bones: &fleetd_bones::Bones, seats: &Arc<fleetd_seats::SeatsDuty>, rows: fleetd_seats::healthtick::RowsFn, global: &Path, setting: &residentpasses::Setting, chat_dir: &Path, state_root: &Path) -> Result<(), String> {
     struct WallDoor {
         seats: Arc<fleetd_seats::SeatsDuty>,
         door: fleetd_seats::walldoor::Door,
@@ -2867,7 +2778,7 @@ fn mount_wall_door(bones: &fleetd_bones::Bones, seats: &Arc<fleetd_seats::SeatsD
     let (_, fab_home) = fleetd_gates::land::duty::homes(global);
     let body = WallDoor {
         seats: Arc::clone(seats),
-        door: fleetd_seats::walldoor::Door::new(global),
+        door: fleetd_seats::walldoor::Door::new(global).with_rows(rows, landtell::bones_room(chat_dir, state_root)),
         global: global.to_path_buf(),
         landfast: fab_home.join("_global").join(".state").join("landfast"),
         tell: landtell::bones(chat_dir, state_root),
@@ -2883,9 +2794,6 @@ fn mount_wall_door(bones: &fleetd_bones::Bones, seats: &Arc<fleetd_seats::SeatsD
     bones.mount("timer:kernel:tick:wall-door", m).map_err(|e| format!("duty 2 wall-door: {e}"))
 }
 
-/// The live trunk-arrival window conflict settles through, read from duty 4's mounted lands fold at each call (gen3
-/// conflict.py `arrived()`/`arrived_ref()` reading `kernel.projections["lands"]`). The fold itself is duty 4's; this seam
-/// only hands conflict a snapshot of it.
 fn arrived_from_lands(keeper: &fleetd_gates::watch::Held) -> fleetd_bones::conflict::Arrived {
     let lands = Arc::clone(keeper);
     std::sync::Arc::new(move || {
@@ -2894,25 +2802,14 @@ fn arrived_from_lands(keeper: &fleetd_gates::watch::Held) -> fleetd_bones::confl
     })
 }
 
-/// Duty 9's conflict trio on duty 5's clock (gen3 fleetd/bones/conflict.py, mounted by live.py): the land's
-/// `conflict-delivery` latch deferred-sourced once the measured checkout resolves (gen3 `where`/`measured_repo`:
-/// `land.meter.repo`, else `keeper_lag.repo`, else the release manifest's `home_repo`, else the release tree's own
-/// checkout), each delivery's `resolve-conflict` obligation due `bones.conflict.unanswered_min` later, discharged by a
-/// close row, a newer tip, the trunk arrival maps, a seat's checked `on_main` statement or git ancestry, and the
-/// `conflict-digest` remedy that keeps the breach a record. Git reads go through fleetd-gates' bounded `land::git::run`;
-/// the live `arrived` window is duty 4's mounted lands projection; the kept map (`land.pushed` folds) still carries what
-/// the land source emitted as events.
 fn conflict(bones: &fleetd_bones::Bones, global: &Path, keeper: &fleetd_gates::watch::Held) -> Result<(), String> {
     let (fleet_home, fab_home) = fleetd_gates::land::duty::homes(global);
     let settings = bones.settings().clone();
     let manifest = phase::own_release_root().map(|r| r.join("artifact-manifest.json"));
     let release_tree = phase::own_release_root();
-    // gen3 landmeter.measured_repo + live.py `where`, with gen3's `found` cache: the first answer stands for the resident.
     let found = std::sync::Mutex::new(None::<fleetd_bones::conflict::Where>);
     let manifest_in = manifest.clone();
     let fleet_home_in = fleet_home.clone();
-    // gen3 `worktree_home(tree) or tree`, resolved once: project_root is that port (a linked worktree's main checkout,
-    // else the checkout, else the path itself); the release tree carries no checkout, so the git read below refuses it.
     let tree = release_tree
         .clone()
         .unwrap_or_else(|| global.to_path_buf());
@@ -2945,7 +2842,6 @@ fn conflict(bones: &fleetd_bones::Bones, global: &Path, keeper: &fleetd_gates::w
         }
         let top = PathBuf::from(top_text);
         let latch = fleetd_gates::land::lander::state_dir_path(&fab_home, &fleet_home_in, &top).join("conflict-delivery");
-        // gen3 `_canonical_trunk`: the writer's own revert.trunk_ref, or None — a receipt then discharges nothing.
         let trunk = fleetd_gates::land::lander::canonical_trunk_ref(&top, std::time::Duration::from_secs(10)).ok();
         let w = fleetd_bones::conflict::Where { latch, repo: top, trunk };
         *found.lock().unwrap_or_else(|e| e.into_inner()) = Some(w.clone());
@@ -2955,14 +2851,7 @@ fn conflict(bones: &fleetd_bones::Bones, global: &Path, keeper: &fleetd_gates::w
         let ran = fleetd_gates::land::git::run(dir, args, bound, &[("GIT_CONFIG_GLOBAL", "/dev/null")]);
         (ran.code, ran.out)
     });
-    // gen3 `arrived()`/`arrived_ref()` read the lands projection; duty 4's mounted lands fold holds it here.
     let arrived = arrived_from_lands(keeper);
-    // What resolution reads while unbound: the settings (land.meter.repo/keeper_lag.repo), the fleet registry the train
-    // root resolves through, and the release manifest's home_repo — each a File input — plus the fleet's own run
-    // directory (bones.conflict.unbound_dir, the state root's name beneath the global dir by default), never the
-    // shared fleet home: an unrelated write there woke the latch while idle (12-06, fleet-seats-expert). A project
-    // state dir's appearance is re-asked on bones.deferred_retry_s, as gen3 retried each pass; once bound the first
-    // answer stands, as gen3's `found` does.
     let unbound_dir = global.join(bones.settings().conflict_unbound_dir.as_str());
     let mut unbound = vec![
         fleetd_bones::clock::Input::File(global.join("settings.json")),
@@ -2984,16 +2873,11 @@ fn conflict(bones: &fleetd_bones::Bones, global: &Path, keeper: &fleetd_gates::w
     .map_err(|e| format!("duty 9 conflict: {e}"))
 }
 
-/// Duty 5's release-flip remedy `incident-resume` (gen3 fleetd/bones/flips.py:52): at a breach it hands the incident
-/// back to the incident watch (`resume(key)`); no watch is bound in this resident yet (gen3 fleetd/incidents.py,
-/// duty 13's row), so the breach says so. The flip the hold reads is duty 4's lands fold (`Land::lands.flip`, folded from
-/// the release journal's `release.flipped` as gen3's lands projection folds it); the journal's unread state compares the
-/// journal's newest flip row against that fold's stamp (gen3 `flips._unread`). Returns the mounted `Flips` handle for
-/// the incident watch's `Flips::hold` calls.
 fn flips(
     bones: &fleetd_bones::Bones,
     global: &Path,
     keeper: &fleetd_gates::watch::Held,
+    resume: Option<fleetd_bones::flips::Resume>,
 ) -> Result<fleetd_bones::flips::Flips, String> {
     let k = std::sync::Arc::clone(keeper);
     let flip: fleetd_bones::flips::FlipNow = std::sync::Arc::new(move || {
@@ -3011,23 +2895,19 @@ fn flips(
         let last = fleetd_bones::clock::hold(&k2).lands.flip.as_ref().map(|f| f.last);
         fleetd_bones::flips::journal_unread(&g, &actions, last)
     });
-    fleetd_bones::flips::mount(bones, fleetd_bones::flips::Flips { flip, unread, resume: None })
+    fleetd_bones::flips::mount(bones, fleetd_bones::flips::Flips { flip, unread, resume })
         .map_err(|e| format!("duty 5 flips: {e}"))
 }
 
-/// Duty 5's cutover count (gen3 fleetd/bones/cutover.py:157-158): `timer:kernel:tick:routes` reads `routes.json` at main's
-/// newest landed commit and the land `bones.pulse.routes_window_min` before it (one `git show` per commit, cached) and
-/// folds `routes.counted` into `fleet q cutover`. `lands` is duty 4's lands fold (`Land::lands.lands`), `show` a bounded
-/// `git show <sha>:routes.json` (falling back to `go/kept-client/routes.json` on gen5 checkouts) in the measured checkout.
-fn cutover(bones: &fleetd_bones::Bones, keeper: &fleetd_gates::watch::Held) -> Result<(), String> {
+fn rollout(bones: &fleetd_bones::Bones, keeper: &fleetd_gates::watch::Held) -> Result<(), String> {
     let k = std::sync::Arc::clone(keeper);
-    let lands: fleetd_bones::cutover::Lands = std::sync::Arc::new(move || {
+    let lands: fleetd_bones::rollout::Lands = std::sync::Arc::new(move || {
         let state = fleetd_bones::clock::hold(&k);
         state.lands.lands.iter().map(|r| (r.at, r.new.clone())).collect()
     });
     let k2 = std::sync::Arc::clone(keeper);
     let timeout = fleetd_infra::time::safe_duration_secs(bones.settings().num("bones.read_timeout_s").max(1.0));
-    let show: fleetd_bones::cutover::Show = std::sync::Arc::new(move |sha: &str| {
+    let show: fleetd_bones::rollout::Show = std::sync::Arc::new(move |sha: &str| {
         let repo = fleetd_bones::clock::hold(&k2).where_.as_ref().map(|w| w.repo.clone())
             .ok_or_else(|| "no measured checkout".to_owned())?;
         for rel in ["routes.json", "go/kept-client/routes.json"] {
@@ -3042,13 +2922,9 @@ fn cutover(bones: &fleetd_bones::Bones, keeper: &fleetd_gates::watch::Held) -> R
         }
         Err("CalledProcessError".to_owned())
     });
-    fleetd_bones::cutover::mount(bones, lands, show).map_err(|e| format!("duty 5 release readiness: {e}"))
+    fleetd_bones::rollout::mount(bones, lands, show).map_err(|e| format!("duty 5 release readiness: {e}"))
 }
 
-/// Duty 4's watches over the trunk keeper on duty 5's clock (gen3 fleetd/bones/land.py and lag.py, mounted by
-/// fleetd/bones/live.py): main red held to its owner, the keeper's lag, and their remedies. The front binds the doors they
-/// act through: duty 9's keyed DMs from the `bones` sender, duty 14's owner push (a storm from `keeper-lag`, as gen3's
-/// `push`), the keeper's unit started through the user manager, and the trunk fetch.
 fn keeper_watch(
     bones: &fleetd_bones::Bones,
     global: &Path,
@@ -3078,11 +2954,6 @@ fn keeper_watch(
     Ok(held)
 }
 
-/// Duty 5's owner-push review over duty 14's `owner-pushes.jsonl` and duty 12's `owner-decisions.jsonl` (gen3
-/// fleetd/bones/pushes.py:170): a Ledger source on each, folded at start so a restart answers from the rows already on
-/// disk, then only the appended bytes. `fleet q pushes` is a duty 5 mode row, so the front's `q` verb reaches this body.
-/// The two windows are gen3's settings with their shipped defaults (`notify.review_window_h` 168, `notify.acted_within_h`
-/// 24); a state-root settings file that does not read leaves them at the defaults, as gen3's `setting_or` does.
 fn pushes(bones: &fleetd_bones::Bones, global: &Path) -> Result<(), String> {
     let num = |key: &str, default: f64| {
         bones
@@ -3097,20 +2968,10 @@ fn pushes(bones: &fleetd_bones::Bones, global: &Path) -> Result<(), String> {
     let owner_decisions = global.join("owner-decisions.jsonl");
     fleetd_bones::land_passes::mount_pushes(bones, &owner_pushes, &owner_decisions, window_h, within_h)
         .map_err(|e| format!("duty 5 pushes: {e}"))?;
-    // gen3 pushes.py:174-175: the same two records as kernel file tails, `owner.push`/`owner.card` events for
-    // `fleet q events` (the projection reads the files itself).
     fleetd_bones::tails::mount_owner(bones, &owner_pushes, &owner_decisions, window_h)
         .map_err(|e| format!("duty 9 owner tails: {e}"))
 }
 
-/// Duty 14's resident bodies on duty 5's clock (gen3 fleetd/bones/{feedback,fireinbox}.py and experts.py's idle-expiry
-/// pass): the check-in tail with its `fleet q feedback` projection and kudos tell, the fire-inbox row source with its
-/// projection, and the warm-expert idle expiry over the expert library's registry, `<global>/session-experts.json`
-/// (fleetd_seats::experts: the file `fleet expert` writes and the console's Experts page reads). The fire-cure-red
-/// subscriptions, the inbox-row trajectory starter and the friction pass stay unmounted — their inputs have no gen5
-/// reader yet (fleetd-actuators resident.rs's doc says which).
-/// gen3 `store.home()/inbox/<seat>`: each served seat's inbox dir under the fire home, or refused when the word is no
-/// seat name (`..` would be the fire home itself, a `/` a dir anywhere under it): fleetd_seats::record::seat_dir.
 fn fire_inbox_state(fire_home: &Path) -> fleetd_actuators::resident::InboxState {
     let inbox = fire_home.join("inbox");
     Arc::new(move |seat: &str| fleetd_seats::record::seat_dir(&inbox, seat).map_err(|e| e.to_string()))
@@ -3121,7 +2982,6 @@ fn resident(bones: &Arc<fleetd_bones::Bones>, global: &Path, state_root: &Path, 
     let b = Arc::clone(bones);
     let setting: d14::Setting = Arc::new(move |key: &str| b.settings().raw(key).cloned().unwrap_or(serde_json::Value::Null));
     let chat = chat_dir.to_path_buf();
-    // gen3 chatread's rooms: every `*.jsonl` directly in the chat dir and in its `dm/` lane dir, named by file stem.
     let rooms: d14::Rooms = {
         let chat = chat.clone();
         Arc::new(move || {
@@ -3183,8 +3043,6 @@ impl fleetd_bones::clock::Body for RegistryNamesBody {
     }
 }
 
-/// Mount duty 11's two resident bodies on duty 5's clock: `kernel:tail:settings-duty-<product>`
-/// (gen3 `fleetd/bones/live.py:890`) and `pass:registry-names` (gen3 `fleetd/registrypublish.py:158`).
 fn mount_duty11_bodies(bones: &fleetd_bones::Bones, global: &Path, state_root: &Path) -> Result<(), String> {
     use fleetd_bones::{clock, loops, tails};
     use fleetd_store::resident;
@@ -3219,13 +3077,6 @@ fn mount_duty11_bodies(bones: &fleetd_bones::Bones, global: &Path, state_root: &
         .map_err(|e| format!("duty 11 registry-names: {e}"))
 }
 
-/// Start the front from the process environment and serve until SIGTERM or SIGINT (a service manager's stop, gen3
-/// fleetd/__main__.py `serve`), then stop: drain under `fleetd.stop_budget_s` x `fleetd.stop_drain_fraction`, unlink
-/// the socket, stop the duties, all inside `fleetd.stop_budget_s`; past it the stop is left to the exit, as gen3's
-/// fleetd/stopbound.py leaves it. SIGHUP (the unit's ExecReload) is a reload: the socket goes to the next front, started
-/// beside this one, with no gap a dial falls in (handover.rs), and this front drains and exits; a reload that cannot be
-/// made says why and leaves this front serving. The exit status: 0 after a stop or a handover, 1 when the front could not
-/// start, its accept loop ended on its own, or a handover ended with the unit's main process unread.
 pub fn run() -> i32 {
     run_estate(None)
 }
@@ -3243,9 +3094,9 @@ pub fn run_estate(estate_home: Option<&Path>) -> i32 {
         }
     };
     startlog::begin();
-    // The start composes on a thread of its own, so this thread's sigwait hears a stop signal during it: a start that is
-    // slow on a real estate is stopped by the service manager's SIGTERM, never only by its SIGKILL (12-06: the hub's
-    // start ignored SIGTERM for 20 s). The start thread inherits the mask, so the signal still reaches only the wait below.
+    // The start composes on a thread of its own, so this thread's sigwait hears a stop signal during it: a start that
+    // is slow on a real estate is stopped by the service manager's SIGTERM, never only by its SIGKILL. The start
+    // thread inherits the mask, so the signal still reaches only the wait below.
     let (started_tx, started_rx) = std::sync::mpsc::channel();
     let estate_home = estate_home.map(Path::to_path_buf);
     let starting = std::thread::Builder::new().name("fleetd-start".into()).spawn(move || {
@@ -3259,13 +3110,6 @@ pub fn run_estate(estate_home: Option<&Path>) -> i32 {
             let global = listen::global_dir_from_env()?;
             let settings = settings::Settings::load(&global)?;
             let chat_dir = root.join(&settings.chat_dir);
-            // The front's identity store is open before its duties compose, as gen3's compose opens `Store(root)` before
-            // it builds a handler: `seat rename`'s chat seam binds the store at this root
-            // (rename_seams::identity_store_root), and a fresh root has one only once it is opened. Held across the
-            // start, which takes the same opening, and until the stop closes it, as gen3's serve closes its caller-owned
-            // store after the server's close.
-            // A gated start (a reload's next front) opens the store only once its gate opens: the front it replaces holds its
-            // writer lock until it lets go of it (server::start). Its opening is then the one server::start made.
             let gated = std::env::var_os(listen::ACCEPT_GATE_ENV).is_some_and(|v| !v.is_empty());
             // A first start has no installer to make the root. Create only missing directories, never through a link.
             // A handover must find the existing estate, and every start still checks ownership and privacy before use.
@@ -3286,8 +3130,6 @@ pub fn run_estate(estate_home: Option<&Path>) -> i32 {
                     _ => {}
                 }
             }
-            // The state root's links to the fleet's shared records, laid before any duty composes (and makes a real
-            // directory at a link's place): gen3's deploy laid them; a home it never laid had a split beacon registry.
             for why in listen::lay_shared_state(&global, &root) {
                 eprintln!("fleetd: start: shared state: {why}");
             }
@@ -3318,6 +3160,7 @@ pub fn run_estate(estate_home: Option<&Path>) -> i32 {
                 estate_home.as_deref(),
                 Some(Arc::clone(&opening_slot)),
                 Some(web_slots.clone()),
+                None,
             )?;
             let front = server::start_with_opening(&root, &global, duties, Some(opening_slot), Some(web_slots))?;
             let live_attempts = Arc::downgrade(&front.attempts());
@@ -3336,8 +3179,6 @@ pub fn run_estate(estate_home: Option<&Path>) -> i32 {
             );
             #[cfg(debug_assertions)]
             startlog::hold_after_ready();
-            // The served front records its calls (recorder.rs, gen3 fleetd/__main__.py record=True); a test's composed
-            // server does not.
             front.record(&global)?;
             let store = match early {
                 Some(store) => store,
@@ -3464,10 +3305,6 @@ pub fn run_estate(estate_home: Option<&Path>) -> i32 {
     };
     let budget = front.settings.stop_budget;
     if front.stop_within(budget) {
-        // The duties and the accept loop are stopped, so nothing writes the store: close it, which checkpoints its WAL
-        // (gen3 fleetd/__main__.py:441-445 "the store's close"). Left to the exit, whether the close ran depended on
-        // whether another thread still held the store at that instant, and a restart after it did not recovered the
-        // whole WAL (up to megabytes) before it was ready.
         store.close();
     } else {
         // The signal is heard on this thread's sigwait, never on a work thread, so a wedged duty cannot hold it; what a
@@ -3481,11 +3318,7 @@ pub fn run_estate(estate_home: Option<&Path>) -> i32 {
     0
 }
 
-/// The front the start handed over, taken by the signal wait when a signal comes. Past its ready stage the start has said
-/// ready to the world (serve-phase.json, READY=1) and has only bounded work left (its call record and accept thread), so a
-/// signal then waits for the front: a reload sent on seeing the front ready hands over, and a stop stops a served front.
-/// Row eacf402a6622 (12-09): the reload branch only polled here, so a SIGHUP between ready and the handoff was dropped
-/// while `systemctl reload` reported success. Before ready nothing is waited for: a stop mid-start ends the start.
+/// The front the start handed over, taken by the signal wait when a signal comes.
 fn take_front<'a, T>(served: &'a mut Option<T>, started: &std::sync::mpsc::Receiver<T>) -> Option<&'a T> {
     if served.is_none() {
         *served = match started.try_recv() {
@@ -3549,6 +3382,36 @@ fn handed_keep_pids(next: u32, state_root: &Path, global: Option<&Path>) -> Vec<
     keep
 }
 
+#[cfg(test)]
+mod pane_seat_places {
+    use std::fs;
+    use std::sync::Arc;
+
+    #[test]
+    fn the_seat_bar_names_a_pane_scope_by_its_place_when_the_census_names_nobody() {
+        let root = std::env::temp_dir().join(format!("current-pane-seat-places-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let global = root.join("_global");
+        let state_root = global.join("fleetd-front");
+        let chat = state_root.join("chat");
+        fs::create_dir_all(state_root.join("seats")).unwrap();
+        fs::create_dir_all(&chat).unwrap();
+        fs::create_dir_all(global.join("keys")).unwrap();
+        let (one, two) = ("orca_pty_orca_daemon_feed_341.scope", "orca_pty_orca_daemon_feed_342.scope");
+        for (place, seat) in [(one, "fleet-main-neon"), (two, "beta-claude"), (two, "gamma-codex")] {
+            fs::write(global.join("keys").join(format!("{seat}.json")), "{}").unwrap();
+            let dir = global.join(".state/seat-places").join(place);
+            fs::create_dir_all(&dir).unwrap();
+            fs::write(dir.join(seat), "").unwrap();
+        }
+        let seats = Arc::new(super::seats_duty(&global, &state_root, &chat));
+        let seat_of = super::seat_births_resolver(seats, &global, &state_root, &chat);
+        assert_eq!(seat_of(one).as_deref(), Some("fleet-main-neon"), "the census names nobody: the place's one seat");
+        assert_eq!(seat_of(two), None, "a place two keyed seats recorded names neither");
+        let _ = fs::remove_dir_all(&root);
+    }
+}
+
 /// The composition census: every duty PLAN.md names (`DUTIES`) is either built into the server by `duties_at` (duty 1 by
 /// `server::start`, which puts `FrontDuty` first) or carries a row in ledger/unwired-duties.jsonl naming its crate, its
 /// owner and why it is not composed yet, pointing at a still-open row of its own duty in ledger/rows.jsonl. A duty crate
@@ -3597,7 +3460,7 @@ mod wiring {
     #[derive(Deserialize)]
     struct LedgerRow {
         id: String,
-        gen5_duty: String,
+        current_duty: String,
         status: String,
     }
 
@@ -3612,7 +3475,7 @@ mod wiring {
             .filter(|l| !l.trim().is_empty())
             .filter_map(|l| fleetd_infra::json::decode::<LedgerRow>(l.as_bytes()).ok())
             .filter(|r| r.status == "pending" || r.status == "rewrite")
-            .map(|r| (r.id, r.gen5_duty))
+            .map(|r| (r.id, r.current_duty))
             .collect();
         let mut rows = BTreeMap::new();
         for (n, line) in text.lines().enumerate().filter(|(_, l)| !l.trim().is_empty()) {
@@ -3753,8 +3616,7 @@ mod wiring {
 
     /// Every projection `fleet q` lists (the bare listing's first column) must route to a duty that serves it through
     /// the words router, and `fleet q <name>` must answer from the mounted projection, never the router's
-    /// not_implemented (meta 16:35Z: `fleet q lane-end` was listed and then answered not_implemented; this holds every
-    /// name the listing prints, so the next projection mounted without its q verb fails here).
+    /// not_implemented.
     #[test]
     fn every_projection_fleet_q_lists_answers_through_the_words_router() {
         use crate::duty::{register, FrontDuty};
@@ -3799,8 +3661,8 @@ mod wiring {
                 deadline: Instant::now() + Duration::from_secs(10),
             }).unwrap_or_else(|e| json!({"rc": 2, "notes": [format!("refusal {:?}", e)]}));
             let notes = ans.get("notes").and_then(|v| v.as_array()).map(|a| a.iter().filter_map(|v| v.as_str()).collect::<Vec<_>>().join(" ")).unwrap_or_default();
-            if notes.contains("not_implemented") || notes.contains("not served") {
-                wrong.push(format!("fleet q {name}: answered not_implemented ({notes})"));
+            if notes.contains("not_implemented") || notes.contains("not served") || notes.contains("is not mounted") {
+                wrong.push(format!("fleet q {name}: listed and not answered ({notes})"));
             }
         }
         registry.stop();
@@ -3850,11 +3712,11 @@ mod wiring {
     #[test]
     fn an_exemption_names_its_own_crate_owner_reason_and_open_row() {
         let ledger = concat!(
-            r#"{"id": "a", "gen5_duty": "13-gc-health-housekeeping", "status": "pending"}"#,
+            r#"{"id": "a", "current_duty": "13-gc-health-housekeeping", "status": "pending"}"#,
             "\n",
-            r#"{"id": "b", "gen5_duty": "13-gc-health-housekeeping", "status": "keep_whole"}"#,
+            r#"{"id": "b", "current_duty": "13-gc-health-housekeeping", "status": "keep_whole"}"#,
             "\n",
-            r#"{"id": "c", "gen5_duty": "12-console", "status": "pending"}"#,
+            r#"{"id": "c", "current_duty": "12-console", "status": "pending"}"#,
         );
         let row = |krate: &str, owner: &str, id: &str| {
             serde_json::json!({"duty": 13, "crate": krate, "owner": owner, "why": "lands separately", "row": id})
@@ -3943,9 +3805,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
-    /// `fleet q cost-plan` registers on the real composition: duty 10 answers it and the front's own `register` accepts
-    /// it against the CLI ledger (a verb missing from the ledger, or given to another duty, makes `register` refuse and
-    /// the front never starts). Checks the claim, not a `cargo metadata` graph (task/13536).
+    /// `fleet q cost-plan` registers on the real composition: duty 10 answers it and the front's own `register` accepts it against the CLI ledger (a verb missing from the ledger, or given to another duty, makes `register` refuse and the front never starts).
     #[test]
     fn q_cost_plan_registers_on_the_composed_front_as_duty_10s() {
         let root = std::env::temp_dir().join(format!("g5costplan{}", std::process::id()));
@@ -3962,8 +3822,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
-    /// gen3 laneslots.py `lead()` is the kernel's escalation seat: the lane-slot page reads duty 4's one lookup
-    /// (keeper::escalation `lead`). Before the bind it answered Err ("not bound"), so a lead page went nowhere.
+    /// The kernel's escalation seat lookup reads duty 4's one lookup (`keeper::escalation::lead`).
     #[test]
     fn the_lane_slot_lead_is_the_escalation_seat() {
         let home = std::env::temp_dir().join(format!("g5slotlead{}", std::process::id()));
@@ -3994,7 +3853,7 @@ mod tests {
             Some(serde_json::Value::String("fleet/evals/runs".to_owned()))
         );
         assert_eq!(setting.found("no.such.setting.key"), None);
-        super::mount_wall_door(&bones, &seats, &wall_root, &setting, &chat, &wall_root).unwrap();
+        super::mount_wall_door(&bones, &seats, std::sync::Arc::new(|| Ok(Default::default())), &wall_root, &setting, &chat, &wall_root).unwrap();
         drop(setting);
         assert_eq!(
             std::sync::Arc::strong_count(&shared_duty),
@@ -4045,7 +3904,7 @@ mod tests {
         let bones = fleetd_bones::Bones::start(&root).unwrap();
         let seats = std::sync::Arc::new(super::seats_duty(&root, &root, &chat));
         let setting = crate::residentpasses::Setting::from_duty(std::sync::Arc::new(fleetd_store::SettingsDuty::new(&root)));
-        super::mount_wall_door(&bones, &seats, &root, &setting, &chat, &root).unwrap();
+        super::mount_wall_door(&bones, &seats, std::sync::Arc::new(|| Ok(Default::default())), &root, &setting, &chat, &root).unwrap();
         bones.ask("timer:kernel:tick:wall-door").unwrap();
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
         while bones.job("timer:kernel:tick:wall-door").is_none_or(|j| j.runs < 1) && std::time::Instant::now() < deadline {
@@ -4232,8 +4091,6 @@ mod conflict_arrived_seam {
                 commits: Vec::new(),
             },
         );
-        // A contentless land.pushed is only the wake gen3's marks used: no commit, ref or close row is folded from it,
-        // so the live lands window is the obligation's only discharge ground.
         bones.post("land.pushed", "", serde_json::Value::Null).unwrap();
         let began = Instant::now();
         let held = loop {
@@ -4273,7 +4130,7 @@ mod conflict_arrived_seam {
         let seats = std::sync::Arc::new(fleetd_seats::SeatsDuty::new(&global, &state_root, None));
         let sources = super::stack_layer_sources(&global, &fleet_setting, &keeper, &fab_home, &settings_duty, &seats);
         let ls = fleetd_bones::stack_pass::layers::LayerSettings::defaults();
-        let now = 1_797_163_200.0; // 2026-12-13T12:00:00Z
+        let now = 1_797_163_200.0;
 
         // seat_releases source is bound and fails closed when not running from an installed release.
         let seat_rel_reader = sources.seat_releases.as_ref().expect("seat_releases source bound");
@@ -4339,7 +4196,7 @@ mod conflict_arrived_seam {
         std::fs::create_dir_all(state_root.join("seats")).unwrap();
         std::fs::create_dir_all(global.join("seats")).unwrap();
         // The estate's live link names live_sha: a seat with no pin runs its live client.
-        let estate = global.join("artifacts/fleet/gen5");
+        let estate = global.join("artifacts/fleet/runtime");
         std::fs::create_dir_all(estate.join("releases").join(&live_sha)).unwrap();
         std::os::unix::fs::symlink(format!("releases/{live_sha}"), estate.join("live")).unwrap();
 
@@ -4452,9 +4309,7 @@ mod conflict_arrived_seam {
         let _ = std::fs::remove_dir_all(&root);
     }
 
-    /// Layer 4 reads what each seat runs now, not the launch record (12-15: a seat relaunched one release before the
-    /// flip read off live while every surface it runs follows the estate's live link, and twenty seats launched before
-    /// launch records carried release_commit read "no release_commit" though their hooks and CLI run live).
+    /// Layer 4 reads what each seat runs now, not the launch record.
     #[test]
     fn seat_releases_read_each_seats_surfaces_not_its_launch_record() {
         use fleetd_seats::census::{Census, Kind, Row, Source, SourceState};
@@ -4472,9 +4327,7 @@ mod conflict_arrived_seam {
         std::fs::create_dir_all(state_root.join("seats")).unwrap();
         std::fs::create_dir_all(global.join("seats")).unwrap();
         std::fs::create_dir_all(root.join("proc")).unwrap();
-        // The estate as the release follower leaves it: gen5/releases/<sha>, gen5/live -> releases/<live>, the door's
-        // front -> gen5/live, and each seat's hook pin under front-seats/.
-        let estate = global.join("artifacts/fleet/gen5");
+        let estate = global.join("artifacts/fleet/runtime");
         for sha in [&live_sha, &old_sha] {
             std::fs::create_dir_all(estate.join("releases").join(sha).join("bin")).unwrap();
         }
@@ -4482,7 +4335,7 @@ mod conflict_arrived_seam {
         let pins = global.join("artifacts/fleet/front-seats");
         std::fs::create_dir_all(&pins).unwrap();
         symlink(estate.join("live"), pins.join("seat-follow")).unwrap();
-        symlink(format!("../gen5/releases/{old_sha}"), pins.join("seat-pinned-old")).unwrap();
+        symlink(format!("../runtime/releases/{old_sha}"), pins.join("seat-pinned-old")).unwrap();
 
         let register = fleetd_seats::record::Register::new(state_root.join("seats"), global.join("seats"))
             .with_global_dir(global.clone());

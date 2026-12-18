@@ -1,4 +1,4 @@
-//! Regression teeth for the live `chat-delivery` 80-90 ms / 5.3 s worst bottleneck (12-07).
+//! Regression teeth for the live `chat-delivery` 80-90 ms / 5.3 s worst bottleneck.
 //!
 //! Live measurements on `$FLEET_HOME/_global/fleetd-front/chat` (`hot20`, 27,700 calls):
 //! 1. `.roster.json` (157 KB) was read & JSON-parsed uncached on every `roster_checked` / `load_roster_doc` /
@@ -434,7 +434,6 @@ fn stopread_pending_uses_settled_seen_memo_and_invalidates() {
         .collect();
     assert_eq!(ids, vec!["deadbeef0002", "deadbeef0001"], "new row in dirty-a must invalidate memo immediately");
 
-    // Invalidation 2: acking `deadbeef0001` in `hold-room`'s ack ledger clears it immediately.
     let ack_path = store.ack_path("hold-room");
     if let Some(p) = ack_path.parent() {
         fs::create_dir_all(p).unwrap();

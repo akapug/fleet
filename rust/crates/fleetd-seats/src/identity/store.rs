@@ -1,36 +1,6 @@
 //! The identity store: schema, open/migrate, the one-transaction writer, and `identity.add`.
 //!
-//! This is the port of gen3 `fleetd/storage.py` and the store half of `fleetd/seatauth.py` into the
-//! crate that owns identity. gen5 decided SQLite through a vendored `rusqlite` (bundled) for the
-//! identity store (PLAN.md), and [`sqlite::Sqlite`] is that binding's [`driver::Driver`]. The store's
-//! policy — preflight and fences, the PRAGMA and durability sequence, schema validation and
-//! migration, the single-transaction operation log with its receipt and audit chain, and the
-//! enrolment write — is ported against the seam so it is testable without an engine; the engine is
-//! the trait's real implementation. [`driver::Unlinked`] is the driver a caller binds when it has no
-//! engine: it refuses `RUNTIME_UNSUPPORTED` and names the gap, never a silent success.
-//!
 //! Modules:
-//!
-//! * [`code`] — gen3's stable refusal codes and [`StoreError`].
-//! * [`model`] — the limits, identifiers, and the canonical payload encoding.
-//! * [`splitter`] — the pure-Rust statement splitter (gen3 used `sqlite3.complete_statement`).
-//! * [`driver`] — the seam: `open`, `execute_in_tx` under `BEGIN IMMEDIATE`, `query_one`,
-//!   `query_all`, `reference_manifest`, and the per-body write scope.
-//! * [`sqlite`] — the vendored rusqlite engine: `setlimit`, the WAL/FULL open, the authorizer, and
-//!   gen3's error-code mapping.
-//! * [`open`] — `storage.py:190-474`: preflight, PRAGMAs, schema/reference validation, migration.
-//! * [`write`] — `storage.py:913-1040`: authorize, dedup, operation row, mutate, result, receipt,
-//!   audit; and `seatauth._enrol`.
-//! * [`add`] — `identity.add` (`seatauth.py:685-751`).
-//! * [`revoke`] — `identity.revoke` (`seatauth.py:903-939`) and its preview (`_preview_revoke`).
-//! * [`reconcile`] — `identity.reconcile` (`seatauth.py:834-901`), with the legacy integrator stamp.
-//! * [`promote`] — `identity.promote` (`seatauth.py:552-617`), the `fleet seat role` and `fleet seat grant` writer.
-//! * [`bootstrap`] — the first administrator on a cold root (`Store.bootstrap`, `storage.py:757-820`), and the import
-//!   of gen3's identities export.
-//! * [`shared`] — the one opening a process holds per root, which the front, duty 2's handlers and the rename share.
-//!
-//! The schema lives in `schema.sql` beside this module, `include_str!`d byte for byte from gen3
-//! `53b388d0:fleetd/schema.sql` (git blob `ec8968bb1df8c07656abe6d0d8ef82bc9374293b`).
 //!
 //! Naming: the schema's noun "store" reads as "identity store" here, so a path that calls this
 //! module reaches `identity::store::open(...)` with no second meaning.

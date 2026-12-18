@@ -1,17 +1,3 @@
-//! The owner's two queues, served on `owner.run` (gen3 fleetd/ownerqueue.py over fleetd/ownerops.py): asks (`fleet
-//! asks`, a human-only input owed, `asks`) and decision cards (`fleet decide`, a ruling among options, `cards`, whose arms
-//! are fleetd-chat owner_cards: the one copy the owner's web door runs too). Each is a ledger in gen3's shape beneath the
-//! state root, folded last row per id; a row is carried whole through every write,
-//! so a field this crate does not model rides along (DECISIONS.md: unknown fields round-trip).
-//!
-//! The owner is a capability, never a string (gen3's rule): every call here is a seat's, named by the key the front
-//! proved, and the owner's own doors (his verdict, his request cards, his dismissal) are the web door's (duty 12), so
-//! a verdict asked for here always refuses. Phone push reachability and delivery bind to duty 14's owner notifier
-//! (`OwnerNotifier`, gen3 ownernotify); when unbound or unconfigured, a filed or revised card prints gen3's
-//! `unreachable_note`. Still pending elsewhere: the DMs (duty 9: wired by the front; a DM's failure is gen3's own
-//! answer), the scan of project docs citing a card (recorded as not scanned), the typed grant's settings catalog
-//! (duty 11: a card carrying a grant is refused), and the clarity die on an ask (duty 14; gen3's own rule is that a
-//! check that cannot run never blocks the write).
 
 pub mod asks;
 pub mod preread;
@@ -32,39 +18,25 @@ use fleetd_infra::duty::Refusal;
 use fleetd_chat::owner_cards::Cards;
 use serde_json::{json, Value};
 
-/// The owner's cards, their DM port and the readings of a row his queues share: one copy, in fleetd-chat (gen3
-/// fleetd/ownerqueue.py), re-exported so this domain's verbs name them where they always have.
 pub use fleetd_chat::owner_cards::{Book, Chat, NoChat, CITATIONS_NOT_BUILT, GRANTS_NOT_BUILT, NO_CHAT};
 pub(crate) use fleetd_chat::owner_cards::{new_id, now_ts, py, pyrepr, s, sk, truthy};
-/// What a filer is told when no push channel is configured (gen3 ownernotify.unreachable_note).
 pub const NO_PUSH: &str = "no push channel configured (FLEET_NTFY_TOPIC unset) — the owner will not learn about this card until he opens the web queue";
 
-/// Duty 14's owner phone notifier seam (gen3 `ownernotify.Notifier`), bound by the front's composition so
-/// `fleetd-tasks` does not depend on `fleetd-actuators`.
 pub trait OwnerNotifier: Send + Sync {
-    /// Why no push can leave right now (gen3 `ownernotify.Notifier.unreachable_note`), or `None` when
-    /// `alive.notifications` is on and a push transport is configured.
     fn unreachable_note(&self) -> Option<String>;
 
-    /// Deliver one decision-card push (gen3 `ownernotify.Notifier.push`, kind `"decision"`, source
-    /// `"decision-cards"`). Returns `true` when a transport (or the digest) accepted it.
     fn push_card(&self, body: &str, title: &str, card_id: &str) -> bool;
 }
 
-/// gen3 INBOX_POINTER: what a list of the owner's queues says under it.
 pub(crate) const INBOX_POINTER: &str = "these are the owner's to answer; your own open ones, his rulings on them and everything else waiting for you are in one list: fleet chat read --dm";
-/// The word that is always one of the owner's names (gen3 OWNER).
 pub(crate) const OWNER: &str = "owner";
 
-/// gen3 ASKS_USAGE and DECIDE_USAGE, word for word.
-pub(crate) const ASKS_USAGE: &str = "usage: fleet asks add <text> --needs \"<what only the owner can supply>\" [--kind owner-input|usage-reset] [--source S] | done <id> <evidence> | report <id> <chat-post-id> | list [--open] [--json]\n  --needs is REQUIRED: an ask with no named human-only input is a task, not an owner gate.";
+pub(crate) const ASKS_USAGE: &str = "usage: fleet asks add <text> --needs \"<what only the owner can supply>\" [--do \"<the one thing to do>\" --where \"<place>\" --takes \"<how long>\"] [--kind owner-input|usage-reset] [--source S] | done <id> <evidence> | report <id> <chat-post-id> | list [--open] [--json]\n  --needs is REQUIRED: an ask with no named human-only input is a task, not an owner gate.";
 pub(crate) const DECIDE_USAGE: &str = "usage: fleet decide file <title...> [--asker SEAT] [--ref R]... [--source S]\n       fleet decide list [--open] [--json]\n       fleet decide show <id> [--json]\n       fleet decide verdict <id> <choice> [--comment TEXT...]\n       fleet decide deliver <id>\n       fleet decide comment <id> <text...>\n       fleet decide revise <id> [--rev N] [<new title...>]\n       fleet decide withdraw <id>... --because TEXT\n       fleet decide answer <id> <choice> [--comment TEXT...]\n       fleet decide board-sync\n  `withdraw` is the ASKER taking its own OPEN card back: it leaves the owner's page and the count, and its history stays in the ledger\n  with who, when and why (`show` prints it). No push and no DM. An answered card is refused, and so is a card carrying a goal's criteria.\n  Everything after --because is the reason. Each id is reported; exit 1 if any was refused.\n  `revise` is the ASKER's answer to a comment: the new body on stdin, in `file`'s grammar, replaces the card's body IN PLACE as the next\n  rev; only an open card, only its asker; `--rev` names the rev you read and refuses if the card has moved.\n  `answer` is the SEAT a card the OWNER filed names (`to`): its choice and comment are recorded on the card, its answer DMs him, and a\n  card a seat filed is never answered here (that one is his to rule on). Only that seat answers, and an answer stands.\n  `file` reads the CARD BODY on stdin (quoted heredoc): a phone-readable context paragraph, then option lines\n  `* <label> :: <one-line consequence>` (`*!` marks the recommended one; no option lines = an approve/reject card).\n  An option's TRAILING ` :: authorize settings set <key> <json>` or ` :: authorize settings revert <key>` is a TYPED GRANT\n  (fleet/139): his verdict selecting that option mints the fact onto the ruling, and an owner-only settings write cites the\n  card with `--owner-said decide:<id>` — only the grant, the exact value, and his newest ruling on the key count:\n    *! Admit devinkimi :: lists it on the paid gate :: authorize settings set seat.paid_families_allowed [\"devindsflash\",\"devinkimi\"]\n  The owner answers on the WEB queue, files, edits, withdraws and dismisses there too, and gets one phone push per batch of cards\n  waiting on him; the CLI is never the owner's door, so `verdict` here always refuses.";
 
-/// The flags each built verb's usage names (gen3 ownerops `unknown_flag` over `_USAGE_FLAG`), the ones that take every
-/// word after them (gen3 REST_FLAGS), and where each subverb's text begins (gen3 TEXT_AT).
 const ASKS_FLAGS: FlagSpec = FlagSpec {
     switches: &["--open", "--json"],
-    valued: &["--needs", "--kind", "--source"],
+    valued: &["--needs", "--kind", "--source", "--do", "--where", "--takes"],
     rest: &[],
 };
 const DECIDE_FLAGS: FlagSpec = FlagSpec {
@@ -90,13 +62,10 @@ fn decide_text_at(sub: &str) -> Option<usize> {
     }
 }
 
-/// gen3 ownerops UNSAID_FLAGS and TEXT_AT for the posture verbs: `fleet away` reads `--off` though its usage does not say
-/// it, `fleet whoami note` takes its text from the first word, and `fleet back` reads no flag.
 const AWAY_FLAGS: FlagSpec = FlagSpec { switches: &["--off"], valued: &[], rest: &[] };
 const BACK_FLAGS: FlagSpec = FlagSpec { switches: &[], valued: &[], rest: &[] };
 const WHOAMI_FLAGS: FlagSpec = FlagSpec { switches: &[], valued: &["--topic", "--supersedes"], rest: &[] };
 
-/// gen3 ownerops unknown_flag over GOAL_USAGE with goalcriteria's USAGE, and over STEP_USAGE with UNSAID_FLAGS.
 const GOAL_FLAG_SPEC: FlagSpec = FlagSpec {
     switches: &[
         "--all", "--apply", "--close", "--criteria", "--done", "--force", "--force-new", "--json",
@@ -144,8 +113,6 @@ const PROJECTIONS_FLAGS: FlagSpec = FlagSpec { switches: &["--json"], valued: &[
 /// A built verb's gates: its usage, its flags, and where each subverb's text begins.
 type Gate = (&'static str, &'static FlagSpec, fn(&str) -> Option<usize>);
 
-/// A verb stopped before it wrote: refused with its reason, or the target already holds the ask (gen3 `Unchanged`:
-/// exit 0 and one line, whatever the verb said before it).
 pub(crate) enum Halt {
     No(String),
     Same(String),
@@ -180,8 +147,6 @@ impl Queues {
         q
     }
 
-    /// Run on under the settings that read now (gen3's Queue reads each setting at its use): the owner's names, the
-    /// books' bounds and every verb's choices. The two books stay the files they were opened on.
     fn reread(&mut self, mut settings: Settings) {
         settings.asks_file = std::mem::take(&mut self.settings.asks_file);
         settings.decisions_file = std::mem::take(&mut self.settings.decisions_file);
@@ -194,14 +159,12 @@ impl Queues {
         self.settings = settings;
     }
 
-    /// gen3 `board_queue_size`: the open cards seats filed, and the asks not yet reported.
     pub(crate) fn waiting_on_him(&mut self) -> usize {
         let _ = self.asks.read();
         self.cards.waiting_on_him() + self.asks.rows.values().filter(|r| s(r, "status") != "reported").count()
     }
 }
 
-/// gen3 `machine.owner_names`: configured `chat.owner_names` (lowercased), else the OS login, else `"owner"`.
 pub(crate) fn owner_names(settings: &Settings) -> Vec<String> {
     let mut names: Vec<String> = settings
         .owner_names
@@ -215,21 +178,21 @@ pub(crate) fn owner_names(settings: &Settings) -> Vec<String> {
     names
 }
 
-/// The login of this process's uid (gen3's getpass.getuser), from /proc/self/status and /etc/passwd.
 fn login() -> Option<String> {
-    let status = std::fs::read_to_string("/proc/self/status").ok()?;
-    let uid = status
-        .lines()
-        .find_map(|l| l.strip_prefix("Uid:"))?
-        .split_whitespace()
-        .next()?
-        .to_owned();
-    let passwd = std::fs::read_to_string("/etc/passwd").ok()?;
-    passwd.lines().find_map(|l| {
-        let mut f = l.split(':');
-        let name = f.next()?;
-        (f.nth(1)? == uid).then(|| name.to_owned())
-    })
+    let uid = fleetd_infra::peer::effective_uid().to_string();
+    if let Some(passwd) = fleetd_infra::fs::read_regular(std::path::Path::new("/etc/passwd"))
+        .ok()
+        .and_then(|b| String::from_utf8(b).ok())
+    {
+        if let Some(name) = passwd.lines().find_map(|l| {
+            let mut f = l.split(':');
+            let name = f.next()?;
+            (f.nth(1)? == uid).then(|| name.to_owned())
+        }) {
+            return Some(name);
+        }
+    }
+    std::env::var("USER").ok().filter(|s| !s.is_empty())
 }
 
 pub(crate) fn string_args(v: Option<&Value>, allow_null: bool, msg: &str) -> Result<Vec<String>, Refusal> {
@@ -260,7 +223,6 @@ pub(crate) fn sorted_rows<'a>(
     out
 }
 
-/// `owner.run`: one owner verb, its words and its body, answered as gen3's `chatops._answer` (lines, notes, rc).
 pub fn run(
     t: &Tasks,
     caller: &Caller,
@@ -274,8 +236,6 @@ pub fn run(
         Some(Value::String(b)) => Some(b.as_str()),
         Some(_) => return Err(Refusal::with("invalid_request", "body is text")),
     };
-    // `fleet plan` is duty 10's verb (fleetd-planner plan.rs); gen3 served it on owner.run too (ownerops.py:467), so this
-    // route answers from the reading the front bound here.
     if verb == "fleet plan" {
         return t.plan_answer(&args).map(|a| a.to_value()).ok_or_else(|| {
             Refusal::with("unsupported_operation", "fleet plan is duty 10's verb and this front bound no planner duty; nothing ran")
@@ -328,7 +288,6 @@ pub fn run(
     };
     let mut say = Say::default();
     if argv::asks_help(&args) {
-        // gen3 ownerops handlers: help on the retired census spelling names its successor.
         say.out(
             if verb == "fleet away" && args.first().is_some_and(|a| a == "census") {
                 posture::CENSUS_MOVED
@@ -364,8 +323,6 @@ pub fn run(
     Ok(json!({"lines": say.lines(), "notes": say.notes(), "rc": say.code}))
 }
 
-/// `fab projections [--json]` (gen3 `fleetd/planningverbs.py:23-41`): read-only inventory of
-/// the mounted kernel's projections, registered sources, and unclassified files under globals.
 fn projections_command(t: &Tasks, args: &[String]) -> Say {
     let mut say = Say::default();
     if args.iter().any(|a| a != "--json") {
@@ -403,7 +360,6 @@ fn projections_command(t: &Tasks, args: &[String]) -> Say {
 
 pub(crate) use crate::text::repr;
 
-/// gen3 `pop_valued`: the word after `flag` (whatever it is), both taken out of `rest`.
 pub(crate) fn pop_valued(rest: &mut Vec<String>, flag: &str) -> Option<String> {
     let i = rest.iter().position(|w| w == flag)?;
     let value = rest.get(i + 1).cloned();
@@ -411,7 +367,6 @@ pub(crate) fn pop_valued(rest: &mut Vec<String>, flag: &str) -> Option<String> {
     value
 }
 
-/// gen3 `tail`: every word left is the text, with a leading `--` dropped.
 pub(crate) fn tail(rest: &[String]) -> String {
     let words = if rest.first().is_some_and(|w| w == "--") {
         &rest[1..]

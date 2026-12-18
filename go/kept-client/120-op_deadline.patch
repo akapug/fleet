@@ -648,7 +648,7 @@ new file mode 100644
 index 0000000..0628d5a
 --- /dev/null
 +++ b/internal/sock/opdeadline.go
-@@ -0,0 +1,167 @@
+@@ -0,0 +1,170 @@
 +package sock
 +
 +// opdeadline.go — gen5: the per-op read deadline the client gives each call.
@@ -703,6 +703,8 @@ index 0000000..0628d5a
 +	"identity.grant":       OpDeadlineWriteMs,
 +	"identity.reconcile":   OpDeadlineWriteMs,
 +	"identity.revoke":      OpDeadlineWriteMs,
++	"identity.scope.issue":  OpDeadlineWriteMs,
++	"identity.scope.retire": OpDeadlineWriteMs,
 +	"land.admit":           OpDeadlineWriteMs,
 +	"machine.key.rotate":   OpDeadlineWriteMs,
 +	"meld.block":           OpDeadlineWriteMs,
@@ -722,6 +724,7 @@ index 0000000..0628d5a
 +	"task.observed":        OpDeadlineWriteMs,
 +	"task.place":           OpDeadlineWriteMs,
 +	"task.report":          OpDeadlineWriteMs,
++	"task.standdown":        OpDeadlineWriteMs,
 +	"task.update":          OpDeadlineWriteMs,
 +	"work.claim":           OpDeadlineWorkMs,
 +	"work.gc":              OpDeadlineWorkMs,

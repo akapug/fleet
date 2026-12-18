@@ -1,6 +1,3 @@
-// fleetd/hooks/rungs/subagent_cap.py as a hosted rule: a seat at its subagent limit starts (or resumes) no more, and a cap
-// whose own sensor did not read allows the spawn with a note.
-//
 // Ported by hand, line for line: the rung's admission (`subagent_cap`, `_unmeasured`, `_judge`), the over-cap test
 // (`_over`, with its waiting children), the texts (`_count_text`, `raise_text`, `unread_count`) and the one-ceiling bound
 // (`bounded`, `_one_ceiling`). The world is asked as facts: whether a SendMessage resumes a finished child

@@ -1,6 +1,3 @@
-//! Bounded `panewake` boot watch (`thread:fleetd/seats/panewake.py:884`) and nag watch
-//! (`thread:fleetd/seats/panewake.py:927`).
-//!
 //! Both share one per-seat [`WatchQueue`] so at most one bounded observer/typer runs per pane at a
 //! time, and neither claims delivery after its deadline or after daemon shutdown.
 
@@ -74,14 +71,10 @@ impl WatchQueue {
     }
 }
 
-/// The concise first turn typed into a pane when argv cannot carry it (gen3
-/// `fleetd/seats/panewake.py:131` -> `harnesses.vendor_boot_line`).
-/// `fleet seat boot-brief` identifies the caller by its key, never `--seat`.
 pub fn boot_line(seat: &str) -> String {
     format!("{seat}: run `fleet seat boot-brief --rearm`.")
 }
 
-/// Bounded first-turn boot watch (`fleetd/seats/panewake.py:820-891`): [`turn_watch`] typing [`boot_line`].
 #[allow(clippy::too_many_arguments)]
 pub fn boot_watch<O, R, S>(
     queue: Arc<WatchQueue>,
@@ -101,14 +94,6 @@ where
     turn_watch(queue, seat, generation, boot_line(seat), deadline, poll, still_owed, first_turn_ready, send)
 }
 
-/// The bounded first-turn watch itself (gen3 `panewake.py` `boot` over `watch`): on the seat's one pane queue, until
-/// `deadline`, looking every `poll`, it types `line` once `first_turn_ready`, and types nothing once `still_owed` says the
-/// turn is covered, the daemon stops, or the window passes. A send the typer refuses (a box it cannot prove empty, a
-/// person's typing in it, a hold) is tried again at the next look inside the window, never given up at the first
-/// refusal (12-12, fleet-rebuild-qwen: one "input box is unknown" refusal 20 s after its relaunch ended a 1800 s watch,
-/// and the seat sat Not listening); past the window the last refusal is its outcome. The typer's gates keep a retry
-/// from typing twice: a line that landed makes the box non-empty or the turn busy, or arms the waiter. A start whose family's argv carries no first turn
-/// (crate::duty's typed turn, a pi seat) types its whole first turn through it; the boot pass types [`boot_line`].
 #[allow(clippy::too_many_arguments)]
 pub fn turn_watch<O, R, S>(
     queue: Arc<WatchQueue>,
@@ -185,8 +170,6 @@ where
     StartedWatch { immediate: None, worker }
 }
 
-/// Bounded nag watch that re-types an owed row or beacon nag once the pane goes idle
-/// (`fleetd/seats/panewake.py:893-936`).
 #[allow(clippy::too_many_arguments)]
 pub fn nag_watch<I, O, S>(
     queue: Arc<WatchQueue>,
@@ -271,7 +254,7 @@ mod hardening_w2_tests {
         let started = boot_watch(
             Arc::clone(&q),
             "s1",
-            "gen1",
+            "early",
             Duration::MAX,
             Duration::from_millis(5),
             || true,

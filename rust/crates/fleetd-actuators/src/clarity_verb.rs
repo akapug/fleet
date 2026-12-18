@@ -1,6 +1,3 @@
-//! Duty 14 `fleet clarity check|rules|skill`: served `cli.run` port of gen3
-//! `fleetd/clarityverb.py` over `fleetd/clarity.py` (wired at `fleetd/seats/ops.py:689`).
-//!
 //! Read-only, deterministic, 12-rule ASD-STE100-descended clarity die over stdin or a regular
 //! file, with curated lexicon reads from `fleetd-store` (`fleet-global` and `project` roots only;
 //! unavailable store reports an error rather than rendering a clean check).
@@ -18,6 +15,69 @@ const SENTENCE_MAX_STRICT: usize = 20;
 const SENTENCE_MAX_DESCRIPTIVE: usize = 25;
 const SENTENCE_MAX_OWNER: usize = 20;
 const PARAGRAPH_MAX_SENTENCES: usize = 6;
+const ADVISE_MAX: usize = 3;
+
+#[derive(Clone, Debug)]
+struct ClarityKnobs {
+    owner_sentence_max: usize,
+    paragraph_max_sentences: usize,
+    advise_max: usize,
+    advise_off: Vec<String>,
+}
+
+impl Default for ClarityKnobs {
+    fn default() -> Self {
+        Self {
+            owner_sentence_max: SENTENCE_MAX_OWNER,
+            paragraph_max_sentences: PARAGRAPH_MAX_SENTENCES,
+            advise_max: ADVISE_MAX,
+            advise_off: Vec::new(),
+        }
+    }
+}
+
+impl ClarityKnobs {
+    fn load(global: &Path) -> Self {
+        let mut out = Self::default();
+        let Ok(raw) = read_regular(&global.join("settings.json")) else { return out };
+        let Ok(doc) = fleetd_infra::json::decode::<Map<String, Value>>(&raw) else { return out };
+        if let Some(v) = doc.get("clarity.owner_sentence_max").and_then(Value::as_i64) {
+            out.owner_sentence_max = v.clamp(1, 200) as usize;
+        }
+        if let Some(v) = doc.get("clarity.paragraph_max_sentences").and_then(Value::as_i64) {
+            out.paragraph_max_sentences = v.clamp(1, 100) as usize;
+        }
+        if let Some(v) = doc.get("clarity.advise_max").and_then(Value::as_i64) {
+            out.advise_max = v.clamp(1, 50) as usize;
+        }
+        if let Some(val) = doc.get("clarity.advise_off") {
+            match val {
+                Value::Array(items) => {
+                    out.advise_off = items
+                        .iter()
+                        .filter_map(Value::as_str)
+                        .map(|s| s.trim().to_ascii_lowercase())
+                        .filter(|s| !s.is_empty())
+                        .collect();
+                }
+                Value::String(s) => {
+                    out.advise_off = s
+                        .split(',')
+                        .map(|p| p.trim().to_ascii_lowercase())
+                        .filter(|p| !p.is_empty())
+                        .collect();
+                }
+                _ => {}
+            }
+        }
+        out
+    }
+
+    fn silenced(&self, surface: &str) -> bool {
+        let target = surface.trim().to_ascii_lowercase();
+        self.advise_off.iter().any(|s| s == "all" || s == &target)
+    }
+}
 
 const USAGE: &str = "clarity check [<file>|-] [--strict|--owner] [--project P] [--no-store] [--json] | rules [--json] | skill [--project P] [--no-store] — the ASD-STE100-descended clarity die (one rule table, deterministic, exit 1 on violation)";
 const USAGE_CHECK: &str = "clarity check [<file>|-] [--strict|--owner] [--project P] [--no-store] [--json]  (no file: reads stdin; --strict = instruction mode, 20-word sentences; --owner = text the OWNER reads, same cap plus the register-gloss rules)";
@@ -286,7 +346,12 @@ impl Clarity {
             self.lexicon_terms(project)
         };
         let mode = if has_owner { Mode::Owner } else if has_strict { Mode::Strict } else { Mode::Descriptive };
-        let findings = check_text(&text, mode, &lexicon);
+        let knobs = ClarityKnobs::load(&self.global);
+        let findings = if mode == Mode::Owner && knobs.silenced("clarity") {
+            Vec::new()
+        } else {
+            check_text_with_limits(&text, mode, &lexicon, &knobs)
+        };
         let n_words = word_count(&text);
         let errors = findings.iter().filter(|f| f.severity == "error").count();
         let rc = if errors > 0 { 1 } else { 0 };
@@ -303,7 +368,7 @@ impl Clarity {
             });
             return CliAnswer::out(rc, vec![serde_json::to_string(&doc).unwrap_or_default()]);
         }
-        CliAnswer::out(rc, render_report(&name, &findings, n_words, lexicon.len(), lex_err.as_deref()))
+        CliAnswer::out(rc, render_report_capped(&name, &findings, n_words, lexicon.len(), lex_err.as_deref(), if mode == Mode::Owner { Some(knobs.advise_max) } else { None }))
     }
 
     fn cmd_skill(&self, args: &[String]) -> CliAnswer {
@@ -393,14 +458,33 @@ fn read_source(pos: &[String], stdin: Option<&str>, cwd: Option<&Path>) -> Resul
     }
 }
 
-fn render_report(name: &str, findings: &[Finding], n_words: usize, lexicon_n: usize, lexicon_error: Option<&str>) -> Vec<String> {
-    let mut lines: Vec<String> = findings
-        .iter()
-        .map(|f| {
-            let tag = format!("{}{}{}", f.rule, if f.weak { " weak" } else { "" }, if f.severity == "advisory" { " advisory" } else { "" });
-            format!("{name}:{}: [{tag}] {}", f.line, f.message)
-        })
-        .collect();
+fn render_report_capped(
+    name: &str,
+    findings: &[Finding],
+    n_words: usize,
+    lexicon_n: usize,
+    lexicon_error: Option<&str>,
+    advise_cap: Option<usize>,
+) -> Vec<String> {
+    let mut lines: Vec<String> = Vec::new();
+    let mut shown_adv = 0usize;
+    let mut omitted_adv = 0usize;
+    for f in findings {
+        if f.severity == "advisory" {
+            if let Some(cap) = advise_cap {
+                if shown_adv >= cap {
+                    omitted_adv += 1;
+                    continue;
+                }
+            }
+            shown_adv += 1;
+        }
+        let tag = format!("{}{}{}", f.rule, if f.weak { " weak" } else { "" }, if f.severity == "advisory" { " advisory" } else { "" });
+        lines.push(format!("{name}:{}: [{tag}] {}", f.line, f.message));
+    }
+    if omitted_adv > 0 {
+        lines.push(format!("... and {omitted_adv} more clarity advisory finding(s) (clarity.advise_max)"));
+    }
     let errors = findings.iter().filter(|f| f.severity == "error").count();
     let advis = findings.len() - errors;
     let per100 = if n_words > 0 { (errors as f64) * 100.0 / (n_words as f64) } else { 0.0 };
@@ -960,7 +1044,12 @@ fn check_gloss_specs(
     out
 }
 
-fn check_text(text: &str, mode: Mode, lexicon: &BTreeMap<String, String>) -> Vec<Finding> {
+fn check_text_with_limits(
+    text: &str,
+    mode: Mode,
+    lexicon: &BTreeMap<String, String>,
+    knobs: &ClarityKnobs,
+) -> Vec<Finding> {
     let doc = parse(text);
     let mut out = Vec::new();
     let mut push = |rule: &'static str, severity: &'static str, weak: bool, line: usize, message: String| {
@@ -976,15 +1065,19 @@ fn check_text(text: &str, mode: Mode, lexicon: &BTreeMap<String, String>) -> Vec
             alts.into_iter().map(move |alt| (term.as_str(), alt))
         })
         .collect();
+    let para_max = knobs.paragraph_max_sentences;
     for para in &doc {
-        if para.len() > PARAGRAPH_MAX_SENTENCES {
-            push("paragraph-length", "error", false, para[0].0, format!("paragraph has {} sentences (max {PARAGRAPH_MAX_SENTENCES})", para.len()));
+        if para.len() > para_max {
+            push("paragraph-length", "error", false, para[0].0, format!("paragraph has {} sentences (max {para_max})", para.len()));
         }
         let para_chars: Vec<char> = para.iter().map(|(_, s)| s.as_str()).collect::<Vec<_>>().join(" ").chars().collect();
         let has_tier = word_alt(&para_chars, TIERS);
         for (line, s) in para {
             let toks = words(s);
-            let limit = mode.sentence_max();
+            let limit = match mode {
+                Mode::Owner => knobs.owner_sentence_max,
+                _ => mode.sentence_max(),
+            };
             if toks.len() > limit {
                 let base = format!("{} words (max {limit} in {} mode): {}", toks.len(), mode.name(), clip(s));
                 let msg = match merged_boundary(s) {
@@ -1063,4 +1156,48 @@ fn check_text(text: &str, mode: Mode, lexicon: &BTreeMap<String, String>) -> Vec
     }
     out.sort_by_key(|a| (a.line, a.rule));
     out
+}
+
+#[cfg(test)]
+mod clarity_settings_tests {
+    use super::*;
+
+    #[test]
+    fn clarity_verb_honours_sentence_paragraph_advise_max_and_advise_off() {
+        let dir = std::env::temp_dir().join(format!("g5-clarity-knobs-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("settings.json"),
+            json!({
+                "clarity.owner_sentence_max": 5,
+                "clarity.paragraph_max_sentences": 2,
+                "clarity.advise_max": 1,
+                "clarity.advise_off": []
+            }).to_string(),
+        ).unwrap();
+        let duty = Clarity::new(&dir);
+        let text = "Run step one and check it. Run step two and verify it. One two three four five six.";
+        let ans = duty.serve(&["check".into(), "--owner".into(), "--no-store".into()], Some(text), None);
+        assert_eq!(ans.rc, 1, "{ans:?}");
+        let joined = ans.lines.join("\n");
+        assert!(joined.contains("max 5 in owner mode"), "{joined}");
+        assert!(joined.contains("max 2"), "{joined}");
+        assert!(joined.contains("clarity.advise_max"), "{joined}");
+
+        // Silencing with clarity.advise_off=["all"] clears owner-mode findings
+        std::fs::write(
+            dir.join("settings.json"),
+            json!({
+                "clarity.owner_sentence_max": 5,
+                "clarity.paragraph_max_sentences": 2,
+                "clarity.advise_max": 1,
+                "clarity.advise_off": ["all"]
+            }).to_string(),
+        ).unwrap();
+        let off = duty.serve(&["check".into(), "--owner".into(), "--no-store".into()], Some(text), None);
+        assert_eq!(off.rc, 0, "{off:?}");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

@@ -1,37 +1,3 @@
-//! `fleet friction` (gen3 `fleetd/frictionloop.py` `serve` and `census`): the refusal census over the friction ledger.
-//!
-//! This is the BARE verb — `fleet friction [--days N] [--seat] [--json]` — and the census keys that answer honestly from
-//! the rows this fleet's ledger already holds (`crate::settle::friction`, gen3's `friction._record` grammar: `id`, `ts`,
-//! `guard`, `seat`, `session`, `reason`, `kind`, `facts`, `caught`).
-//!
-//! Every top-level key gen3's `--json` answers is present, so a reader's shape is stable, and the ones this reader does
-//! not compute are `null` AND named in `not_computed` with why. That distinction is the point: an empty list that means
-//! "not computed" and an empty list that means "measured none" must never be the same bytes. In particular
-//!
-//!   - `outcomes` needs gen3's `calibrate` labels join (`calibrate.state_dir`'s `labels.jsonl`, gen3
-//!     `frictionloop.py:2395`), which no gen5 reader builds yet;
-//!   - `command_shapes` / `command_shapes_by_rung` read a row's `facts.shape`; gen5's writer emits no shape fact, so a
-//!     census of it would print the WRITER's gap as a measurement (`UNKNOWN:missing` for every row);
-//!   - `seat_hours` carries Python `round(x, 2|3)` of a float quotient (ties-to-even on the binary value); there is no
-//!     exact port here, and a half-up format would diverge on a real quotient (1 refusal in 8 active hours is 0.125);
-//!   - `guards[].whys` answers `null` only for a guard no refusal row carried a `why` for: gen3's `census`
-//!     (frictionloop.py:1123) folds each guard's own `why` lines — distinct, newest first, at most
-//!     `friction.why_shown` of them — screening each through gen3's `whyscreen.why_text`, which this crate ports as
-//!     [`crate::friction_record::why_text`] (an absolute host path must not leave this machine in a census).
-//!
-//! `expected_per_week` is the one top-level key gen5's bare census answers that gen3's bare census does not: gen3
-//! carries the expected-break rate in its `breaks` report only (`breaks_report`'s `expected_per_week`,
-//! `fleetd/frictionloop.py:2915`), and `fleet friction breaks` is built below — it reports the same comparator.
-//! The bare census still names it, in the same posture gen3 encodes: a REPORTED COMPARATOR, never an error budget
-//! (fleet/276 move 2: move fast, notice quickly, fix immediately — a week over the rate is a fact on the board, not a
-//! threshold anything enforces). The text census is unchanged; the rate never pages.
-//!
-//! `record` is the git hooks' counter, crate::friction_record (the duty routes it before this census). `cost`
-//! (`fleet friction cost`, gen3 `frictionloop.cost_report`) is answered below — it reads `friction.cost_top` to
-//! width each ranking. `breaks` (gen3 `breaks_report`) and `receipt-mark` (gen3 `serve`'s MARK constant) are also
-//! answered below. `dial` (`friction/dial.rs`) reads/writes the authored registry's `host.friction_dial` under the
-//! shared registry lock. `outcome` (`friction/outcome.rs`) checks a closed cause against the resident Follow fold.
-//! `autopilot` (`friction/autopilot.rs` + `autopilot_status`) reads the saved pass on `--status` or runs one pass.
 
 mod autopilot;
 mod dial;
@@ -41,38 +7,22 @@ pub use autopilot::{FrictionSeams, NativeTaskOp, RoomPoster};
 pub use dial::read_dial;
 
 use std::collections::BTreeMap;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use fleetd_infra::duty::{CliAnswer, Refusal};
 use fleetd_infra::pyjson::dumps_value;
 use fleetd_infra::time::{civil_from_days, days_from_civil, epoch_ts_f64, UtcTimestamp};
 use serde_json::{json, Value};
 
-/// gen3 `frictionloop.WINDOW_DAYS`.
 const WINDOW_DAYS: i64 = 7;
-/// gen3 `friction.RETAIN_DAYS_DEFAULT` (`friction.retain_days`).
 const RETAIN_DAYS_DEFAULT: i64 = 29;
-/// gen3 `friction.BYPASS_PREFIX_DEFAULT` (`friction.bypass_prefix`).
 const BYPASS_PREFIX_DEFAULT: &str = "bypass:";
-/// gen3 `friction.NON_REFUSAL_KINDS`: the row kinds the refusal fold skips by kind.
-const NON_REFUSAL_KINDS: [&str; 7] = ["outcome", "rewrite", "slowed", "declared-unfit", "break", "notice", "fix"];
-/// gen3 `friction.DECLARED`.
-const DECLARED: &str = "declared-unfit";
-/// gen3 `friction.checks_shown`'s default.
+use fleetd_infra::friction::{category, excluded, generations as ledger_generations, label, read_generations, token_of, DECLARED, NON_REFUSAL_KINDS};
 const CHECKS_SHOWN_DEFAULT: i64 = 8;
-/// gen3 `friction.why_shown`'s default: how many of a guard's own `why` lines the census prints.
 const WHY_SHOWN_DEFAULT: i64 = 3;
-/// gen3 `friction.why_max_chars`'s default — the same default `crate::friction_record` screens a row's `why` with.
 const WHY_MAX_CHARS_DEFAULT: i64 = 240;
-/// gen3 `friction.cost_top`'s default (`frictionloop.cost_report`: `top = _setting_or(setting, "friction.cost_top", 15)`):
-/// the default number of rows in each `fleet friction cost` ranking when `--top` is not given.
 const COST_TOP_DEFAULT: i64 = 15;
-/// gen3 `frictionloop.breaks_report`'s fallback (`fleetd/frictionloop.py:2913`, fleet/276 move 2): the expected
-/// reversible-break rate the breaks report prints beside each week's count. 0 is a valid rate (the shipped catalog's
-/// min: "no breaks expected"), so this key does NOT read through `int`'s positive filter.
 const BREAKS_EXPECTED_PER_WEEK_DEFAULT: i64 = 5;
-/// gen3 `breaks_report`'s `weeks` fallback (`fleetd/frictionloop.py:2910`): the breaks report windows this many ISO
-/// weeks back when `friction.breaks_weeks` is absent.
 const BREAKS_WEEKS_DEFAULT: i64 = 4;
 
 pub const USAGE: &str = "usage: fleet friction [--days N] [--seat] [--json]
@@ -95,7 +45,7 @@ pub const CLOCK_UNAVAILABLE: &str = "clock_unavailable";
 /// The keys `--json` answers `null` for, and why. Named in the answer's `not_computed`.
 const NOT_COMPUTED: [(&str, &str); 5] = [
     ("outcomes", "needs calibrate's labels.jsonl join; not yet computed here"),
-    ("command_shapes", "reads facts.shape; the hook writer emits no shape fact yet, so a census prints its gap as a measurement"),
+    ("command_shapes", "no validated facts.shape on a refused shell call in this window"),
     ("command_shapes_by_rung", "same source as command_shapes"),
     ("seat_hours", "carries Python round(x, 2|3) of a float quotient (ties-to-even); no exact port here"),
     ("guards[].whys", "null only for a guard no refusal row carried a why for; a row's why is screened through crate::friction_record::why_text and capped by friction.why_shown"),
@@ -109,15 +59,7 @@ pub struct Settings {
     pub checks_shown: i64,
     pub why_shown: i64,
     pub why_max_chars: i64,
-    /// gen3 `breaks_report`'s `weeks` (`fleetd/frictionloop.py:2910`): `friction.breaks_weeks`, how many ISO weeks
-    /// back the breaks report windows. gen3 reads it `ledger._setting("friction.breaks_weeks", 4)` and refuses a
-    /// value that is not a positive whole number; an absent key reads 4.
     pub breaks_weeks: i64,
-    /// gen3 `breaks_report`'s `expected` (`fleetd/frictionloop.py:2913`): `friction.breaks_expected_per_week`, the
-    /// REPORTED COMPARATOR the `fleet friction breaks` report carries beside each week's count (`expected_per_week`).
-    /// Never an error budget: the owner's posture is move fast, notice quickly, fix immediately, so a week over the
-    /// rate is a fact on the board, not a threshold anything enforces (fleet/276 move 2). The bare census reports it
-    /// under gen3's own key `expected_per_week`, and `breaks_serve` carries it as each week's comparator.
     pub breaks_expected_per_week: i64,
 }
 
@@ -141,12 +83,7 @@ impl Settings {
             checks_shown: int("friction.checks_shown", CHECKS_SHOWN_DEFAULT),
             why_shown: int("friction.why_shown", WHY_SHOWN_DEFAULT),
             why_max_chars: int("friction.why_max_chars", WHY_MAX_CHARS_DEFAULT),
-            // gen3 reads it at `fleetd/frictionloop.py:2910` (`breaks_report`): an absent key reads 4, a positive
-            // whole number is the window, anything else is refused by the verb (not here — the reader carries it).
             breaks_weeks: map.get("friction.breaks_weeks").map_or(BREAKS_WEEKS_DEFAULT, |v| v.as_i64().unwrap_or(0)),
-            // gen3 reads it at `fleetd/frictionloop.py:2913` (`breaks_report`): an absent key reads its catalog
-            // default (5), a present whole rate ≥ 0 is the report's comparator, and no map without the key is ever
-            // refused. The bare census and `breaks_serve` both carry it.
             breaks_expected_per_week: map
                 .get("friction.breaks_expected_per_week")
                 .and_then(Value::as_i64)
@@ -172,17 +109,12 @@ pub fn serve_with(
     seat: Option<&str>,
     seams: Option<&FrictionSeams>,
 ) -> Result<CliAnswer, Refusal> {
-    // The window is `[now - days, now]`; a `now` that is not a real instant (a caller's failed clock read handed down as
-    // 0.0) puts every row outside the window and would print the empty census as a measured zero. This reader cannot
-    // measure without a clock, so refusing IS the port of gen3: its `report(days, now=None)` calls `time.time()` itself
-    // and never accepts an invented instant, and its own `--days` window is the same subtraction.
     if !now.is_finite() || now <= 0.0 {
         return Err(Refusal::with(
             CLOCK_UNAVAILABLE,
             format!("fleet friction: the clock this read windows by did not read (now={now}); nothing was measured"),
         ));
     }
-    // gen3 dispatches dial, breaks, and cost before the frictionpilot.enabled owner check and before `report`.
     let verb = args.first().map(String::as_str);
     if verb == Some("dial") {
         return dial::serve(global_dir, state_root, map, &args[1..], seat, now);
@@ -190,7 +122,6 @@ pub fn serve_with(
     if verb == Some("breaks") {
         return breaks_serve(global_dir, map, &args[1..], now);
     }
-    // compose.py:449,519; frictionloop.py:2764. Outcome additionally needs this root's native task fold.
     if matches!(verb, Some("receipt-mark" | "autopilot" | "outcome")) {
         const NOT_COMPOSED: &str = "fleet friction: the resident's friction owner is not composed (frictionpilot.enabled is off or the state root is a throwaway); nothing was read";
         if map.get("frictionpilot.enabled").is_some_and(|v| v.as_bool() != Some(true)) {
@@ -205,7 +136,6 @@ pub fn serve_with(
         if verb == Some("receipt-mark") {
             return receipt_mark_serve(&args[1..]);
         }
-        // gen3 frictionloop.py:3518: the first unknown in sorted order wins, then status beats every pass flag.
         let flags = &args[1..];
         let allowed = ["--dry-run", "--json", "--tick", "--status"];
         if let Some(bad) = flags.iter().map(String::as_str).filter(|flag| !allowed.contains(flag)).min() {
@@ -227,8 +157,6 @@ pub fn serve_with(
         Some((head, tail)) if head == "report" => tail,
         _ => args,
     };
-    // gen3 `fleet friction cost` (`frictionloop._serve_cost` → `cost_report`, frictionloop.py:3229): the read-only
-    // ranking of retained refusal events, each ranking width `friction.cost_top` (default 15) unless `--top`/`--all`.
     if args.first().map(String::as_str) == Some("cost") {
         return cost_serve(global_dir, map, &args[1..], now);
     }
@@ -250,18 +178,15 @@ pub fn serve_with(
     let ledger = global_dir.join(".state").join("friction.jsonl");
     let mut census = Census::new(days, now, &settings);
     for file in read_generations(&ledger, days, now, settings.retain_days) {
-        // gen3's fold skips a generation that is not there and counts what it finds; only a ledger it cannot READ is
-        // unreadable, and the answer then says so instead of printing a confident zero.
-        let Ok(bytes) = fleetd_infra::fs::read_regular(&file) else {
-            if file.exists() {
-                return Ok(unreadable_answer(&census, &ledger, days, want_json));
-            }
-            continue;
-        };
-        for line in String::from_utf8_lossy(&bytes).lines() {
-            if let Ok(row) = fleetd_infra::json::decode::<Value>(line.as_bytes()) {
+        if stream_friction_file(&file, |raw, _| {
+            let line = raw.strip_suffix(b"\r").unwrap_or(raw);
+            if let Ok(row) = fleetd_infra::json::decode::<Value>(line) {
                 census.row(&row);
             }
+        })
+        .is_err()
+        {
+            return Ok(unreadable_answer(&census, &ledger, days, want_json));
         }
     }
     let value = census.finish(&ledger);
@@ -271,10 +196,145 @@ pub fn serve_with(
     Ok(CliAnswer::out(0, census_lines(&value, days, by_seat, settings.checks_shown)))
 }
 
-/// gen3 `frictionloop.py:3243` (`cost_report`): `top = _setting_or(setting, "friction.cost_top", 15) if top is None
-/// else top`. An absent key reads its catalog default; a present value that is not a positive whole number is
-/// refused (gen3's `ValueError("days and top must be positive whole numbers")`, :3244); a settings map that does
-/// not carry the key never errors.
+fn cost_days_of(map: &BTreeMap<String, Value>) -> Result<i64, Refusal> {
+    match map.get("friction.cost_days") {
+        None | Some(Value::Null) => Ok(WINDOW_DAYS),
+        Some(v) => v
+            .as_i64()
+            .or_else(|| v.as_str().and_then(|s| s.trim().parse().ok()))
+            .filter(|n| *n > 0 && !v.is_boolean())
+            .ok_or_else(|| {
+                Refusal::with(
+                    "settings",
+                    format!(
+                        "fleet friction cost: friction.cost_days is {v} — days and top must be positive whole numbers"
+                    ),
+                )
+            }),
+    }
+}
+
+fn cost_source_bytes_of(map: &BTreeMap<String, Value>) -> Option<u64> {
+    map.get("friction.cost_source_bytes")
+        .and_then(|v| (!v.is_boolean()).then(|| v.as_u64()).flatten())
+        .filter(|&n| n > 0)
+}
+
+fn cost_inventory_bounds(map: &BTreeMap<String, Value>) -> (usize, usize) {
+    let files = map
+        .get("friction.cost_inventory_files")
+        .and_then(|v| (!v.is_boolean()).then(|| v.as_u64()).flatten())
+        .filter(|&n| n > 0)
+        .unwrap_or(5000) as usize;
+    let header_bytes = map
+        .get("friction.cost_header_bytes")
+        .and_then(|v| (!v.is_boolean()).then(|| v.as_u64()).flatten())
+        .filter(|&n| n > 0)
+        .unwrap_or(65_536) as usize;
+    (files, header_bytes)
+}
+
+fn cost_inventory(global_dir: &Path, map: &BTreeMap<String, Value>) -> (Vec<Value>, Value) {
+    let (file_limit, header_limit) = cost_inventory_bounds(map);
+    let dirs = [
+        ("store", global_dir.join("store")),
+        ("reflex", global_dir.join("reflexes")),
+    ];
+    let mut rules: Vec<Value> = Vec::new();
+    let mut scanned = 0usize;
+    let mut complete = true;
+    for (root_scope, dir) in dirs {
+        let Ok(rd) = std::fs::read_dir(&dir) else { continue };
+        let mut entries: Vec<_> = rd.flatten().collect();
+        entries.sort_by_key(|e| e.file_name());
+        for entry in entries {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if !name.ends_with(".md") {
+                continue;
+            }
+            scanned += 1;
+            if scanned > file_limit {
+                return (
+                    rules,
+                    json!({"complete": false, "files": scanned - 1, "reason": "inventory file bound"}),
+                );
+            }
+            let kind = if name.starts_with("prior-") || name.starts_with("legacy-") {
+                "prior"
+            } else if name.starts_with("heuristic-") {
+                "heuristic"
+            } else if name.starts_with("lex-") {
+                "lexicon"
+            } else if name.starts_with("ref-") {
+                "reference"
+            } else if name.starts_with("reflex-") {
+                "reflex"
+            } else {
+                continue;
+            };
+            let path = entry.path();
+            let Ok(bytes) = fleetd_infra::fs::read_regular(&path) else {
+                complete = false;
+                continue;
+            };
+            let mut fences = 0u8;
+            let mut used = 0usize;
+            let mut id: Option<String> = None;
+            let mut status = "live".to_owned();
+            let mut valid_until: Option<String> = None;
+            let mut ok = true;
+            for raw_line in bytes.split_inclusive(|&b| b == b'\n') {
+                used = used.saturating_add(raw_line.len());
+                if used > header_limit {
+                    ok = false;
+                    break;
+                }
+                let Ok(line) = std::str::from_utf8(raw_line) else {
+                    ok = false;
+                    break;
+                };
+                if line.trim() == "---" {
+                    fences += 1;
+                    if fences == 2 {
+                        break;
+                    }
+                    continue;
+                }
+                if fences != 1 {
+                    ok = false;
+                    break;
+                }
+                if let Some((k, v)) = line.split_once(':') {
+                    let k = k.trim().to_ascii_lowercase();
+                    let v = v.trim().trim_matches('"').trim_matches('\'').to_owned();
+                    match k.as_str() {
+                        "id" if kind != "lexicon" => id = Some(v),
+                        "term" if kind == "lexicon" => id = Some(v),
+                        "name" if kind == "reference" && id.is_none() => id = Some(v),
+                        "status" if !v.is_empty() => status = v,
+                        "valid_until" if !v.is_empty() => valid_until = Some(v),
+                        _ => {}
+                    }
+                }
+            }
+            if !ok || fences != 2 {
+                complete = false;
+                continue;
+            }
+            if let Some(identity) = id.filter(|s| !s.is_empty()) {
+                rules.push(json!({
+                    "id": identity,
+                    "type": kind,
+                    "scope": root_scope,
+                    "status": status,
+                    "valid_until": valid_until,
+                }));
+            }
+        }
+    }
+    (rules, json!({"complete": complete, "files": scanned}))
+}
+
 fn cost_top_of(map: &BTreeMap<String, Value>) -> Result<i64, Refusal> {
     match map.get("friction.cost_top") {
         None => Ok(COST_TOP_DEFAULT),
@@ -288,8 +348,6 @@ fn cost_top_of(map: &BTreeMap<String, Value>) -> Result<i64, Refusal> {
     }
 }
 
-/// gen3 frictionloop.py:1529,2653,3523: the snapshot that seeds `owner.last` on restart, not a live producer.
-/// `load_state` uses the same empty default for an absent, unreadable, malformed or other-version file.
 fn autopilot_status(global_dir: &Path, map: &BTreeMap<String, Value>) -> CliAnswer {
     let path = global_dir.join(".state/friction-autopilot.json");
     let state = fleetd_infra::fs::read_regular(&path).ok()
@@ -314,14 +372,8 @@ fn autopilot_status(global_dir: &Path, map: &BTreeMap<String, Value>) -> CliAnsw
     CliAnswer::out(0, lines)
 }
 
-/// gen3 `frictionloop.MARK` (`fleetd/frictionloop.py:1288`): the autopilot receipt's mark constant. `receipt-mark`
-/// answers it verbatim — no ledger, no write — so the resident that emits a receipt and the reader that
-/// matches one agree on the one prefix.
 const MARK: &str = "[fleet/friction-autopilot:";
 
-/// gen3 `fleet friction receipt-mark [--json]` (`frictionloop.serve`, frictionloop.py:2767-2770): the autopilot
-/// receipt's MARK constant. The tail must be empty or `["--json"]`; anything else answers the verb's own usage, rc 2.
-/// Bare answers `[MARK]` rc 0; `--json` answers `json.dumps({"mark": MARK})` rc 0. No ledger, no write.
 fn receipt_mark_serve(args: &[String]) -> Result<CliAnswer, Refusal> {
     match args {
         [] => Ok(CliAnswer::out(0, vec![MARK.to_owned()])),
@@ -330,10 +382,6 @@ fn receipt_mark_serve(args: &[String]) -> Result<CliAnswer, Refusal> {
     }
 }
 
-/// gen3 `frictionloop._iso_week` (`fleetd/frictionloop.py:2866`): `("YYYY-Www", Monday's epoch)` for the ISO week
-/// `at` falls in. Python's `date.isocalendar()` maps exactly onto the proleptic Gregorian day count gen5's
-/// `days_from_civil`/`civil_from_days` carry: `iso.weekday` (Mon=0..Sun=6) is `(day + 3).rem_euclid(7)`, the Monday
-/// of the week is `day - weekday`, and the ISO year is the year of that week's Thursday (monday + 3).
 fn iso_week(at: f64) -> (String, i64) {
     let day = (at / 86_400.0).floor() as i64;
     let (y, m, d) = civil_from_days(day);
@@ -360,8 +408,6 @@ fn iso_week_number(monday: i64, ty: i64) -> i64 {
     }
 }
 
-/// gen3 `frictionloop._median` (`fleetd/frictionloop.py:2876`): the median of `values`, or `None` — an unmeasured
-/// latency is UNKNOWN, never 0. Even counts average the two middle values (Python `statistics.median`).
 fn median(values: &[f64]) -> Option<f64> {
     if values.is_empty() {
         return None;
@@ -376,7 +422,6 @@ fn median(values: &[f64]) -> Option<f64> {
     })
 }
 
-/// gen3 `frictionloop._say_hours` (`fleetd/frictionloop.py:3006`): a latency as `UNKNOWN` or `%.1fh`/`%.1fd`.
 fn say_hours(seconds: Option<f64>) -> String {
     match seconds {
         None => "UNKNOWN".to_owned(),
@@ -385,12 +430,6 @@ fn say_hours(seconds: Option<f64>) -> String {
     }
 }
 
-/// gen3 `fleet friction breaks [--weeks N] [--json]` (`frictionloop._serve_breaks` over `breaks_report`,
-/// frictionloop.py:3013/2884): reversible breaks per ISO week over a `friction.breaks_weeks`-deep window, beside the
-/// set expected rate. ONE episode fold: each break/notice/fix event lands once in its episode (`ref`), a break keys
-/// on its `ref` (or its own `id` when it carries none), the earliest ts wins, and a second notice/fix measures
-/// nothing the first did not. `expected_per_week` is a REPORTED COMPARATOR, never an error budget. Every week of the
-/// window prints, empty ones too; a week the ledger no longer holds is UNKNOWN (`coverage: none`), never zero.
 fn breaks_serve(global_dir: &Path, map: &BTreeMap<String, Value>, args: &[String], now: f64) -> Result<CliAnswer, Refusal> {
     const BREAKS_USAGE: &str = "fleet friction breaks [--weeks N] [--json]";
     let mut weeks: Option<i64> = None;
@@ -401,8 +440,6 @@ fn breaks_serve(global_dir: &Path, map: &BTreeMap<String, Value>, args: &[String
         match head.as_str() {
             "--help" | "-h" => return Ok(CliAnswer::out(0, vec![BREAKS_USAGE.to_owned()])),
             "--json" => want_json = true,
-            // gen3 `_serve_breaks` (frictionloop.py:3019-3027): a `--weeks` that is absent, non-numeric or ≤ 0 is the
-            // verb's own usage, rc 2 — including the bare `--weeks` with no value left to read.
             "--weeks" => match rest.first().and_then(|v| v.trim().parse::<i64>().ok()).filter(|n| *n > 0) {
                 Some(n) => {
                     weeks = Some(n);
@@ -410,7 +447,6 @@ fn breaks_serve(global_dir: &Path, map: &BTreeMap<String, Value>, args: &[String
                 }
                 None => return Ok(CliAnswer { lines: Vec::new(), notes: vec![BREAKS_USAGE.to_owned()], rc: 2 }),
             },
-            // gen3 answers any other tail with the usage line alone, rc 2 (frictionloop.py:3028-3029).
             _ => return Ok(CliAnswer { lines: Vec::new(), notes: vec![BREAKS_USAGE.to_owned()], rc: 2 }),
         }
     }
@@ -421,46 +457,24 @@ fn breaks_serve(global_dir: &Path, map: &BTreeMap<String, Value>, args: &[String
     }
     let expected = settings.breaks_expected_per_week;
     let since = now - weeks as f64 * 7.0 * 86_400.0;
-    // Bound the walk to gen3 datetime's years 1..9999 before multiplying weeks by seven in integer arithmetic.
     if [since, now].iter().any(|at| UtcTimestamp::from_unix_parts(at.floor() as i64, 0).is_none()) {
         return Ok(refused(BREAKS_USAGE));
     }
     let ledger = global_dir.join(".state").join("friction.jsonl");
 
-    // THE EPISODE FOLD + retained-since. gen3 `breaks_report` (:2923-2954): each break/notice/fix row folds once.
     let mut episodes: BTreeMap<String, Episode> = BTreeMap::new();
     let mut unmatched_notice = 0_i64;
     let mut unmatched_fix = 0_i64;
     let mut retained: Option<f64> = None;
     let window_end = epoch_ts_f64(now);
     for file in read_generations(&ledger, weeks * 7, now, settings.retain_days) {
-        let bytes = match fleetd_infra::fs::read_regular(&file) {
-            Ok(bytes) => bytes,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
-            // gen3 ledger.read drops ALL generations on a read error. Only absence is an empty input.
-            Err(e) => {
-                let reason = match e.kind() {
-                    std::io::ErrorKind::PermissionDenied => "unreadable: PermissionError",
-                    std::io::ErrorKind::NotADirectory => "unreadable: NotADirectoryError",
-                    _ if file.is_dir() => "unreadable: IsADirectoryError",
-                    _ => "unreadable: OSError",
-                };
-                if want_json {
-                    let report = json!({
-                        "weeks": weeks, "ledger": ledger.display().to_string(), "unreadable": reason,
-                        "expected_per_week": expected, "by_week": null, "unmatched": null,
-                        "retained_since": null, "window_start": null, "window_end": window_end,
-                    });
-                    return Ok(CliAnswer::out(1, vec![dumps_value(&report, None, true)]));
-                }
-                return Ok(CliAnswer {
-                    lines: Vec::new(),
-                    notes: vec![format!("fleet friction breaks: UNREADABLE — {reason} ({}). This is NOT zero breaks.", ledger.display())],
-                    rc: 1,
-                });
+        if let Err(e) = stream_friction_file(&file, |raw, terminated| {
+            if !terminated {
+                return;
             }
-        };
-        for row in committed_rows(&bytes) {
+            let Ok(row) = fleetd_infra::json::decode::<Value>(raw) else {
+                return;
+            };
             let kind = row.get("kind").and_then(Value::as_str).unwrap_or("");
             let at = row
                 .get("ts")
@@ -471,10 +485,10 @@ fn breaks_serve(global_dir: &Path, map: &BTreeMap<String, Value>, args: &[String
                 retained = Some(retained.map_or(at, |r| r.min(at)));
             }
             if !matches!(kind, "break" | "notice" | "fix") {
-                continue;
+                return;
             }
             let Some(at) = at else {
-                continue;
+                return;
             };
             if kind == "break" {
                 let key = token_of(row.get("ref"));
@@ -482,12 +496,11 @@ fn breaks_serve(global_dir: &Path, map: &BTreeMap<String, Value>, args: &[String
                 let key = if key.is_empty() { "?".to_owned() } else { key };
                 let ep = episodes.entry(key).or_insert_with(|| Episode { at, notice_at: None, fix_at: None });
                 ep.at = ep.at.min(at);
-                continue;
+                return;
             }
             let ref_ = token_of(row.get("ref"));
             match episodes.get_mut(&ref_) {
                 Some(ep) if !ref_.is_empty() => {
-                    // gen3 setdefault: only the break itself is minimized; attachments win in file order.
                     if kind == "notice" {
                         ep.notice_at.get_or_insert(at);
                     } else {
@@ -502,10 +515,29 @@ fn breaks_serve(global_dir: &Path, map: &BTreeMap<String, Value>, args: &[String
                     }
                 }
             }
+        }) {
+            let reason = match e.kind() {
+                std::io::ErrorKind::PermissionDenied => "unreadable: PermissionError",
+                std::io::ErrorKind::NotADirectory => "unreadable: NotADirectoryError",
+                _ if file.is_dir() => "unreadable: IsADirectoryError",
+                _ => "unreadable: OSError",
+            };
+            if want_json {
+                let report = json!({
+                    "weeks": weeks, "ledger": ledger.display().to_string(), "unreadable": reason,
+                    "expected_per_week": expected, "by_week": null, "unmatched": null,
+                    "retained_since": null, "window_start": null, "window_end": window_end,
+                });
+                return Ok(CliAnswer::out(1, vec![dumps_value(&report, None, true)]));
+            }
+            return Ok(CliAnswer {
+                lines: Vec::new(),
+                notes: vec![format!("fleet friction breaks: UNREADABLE — {reason} ({}). This is NOT zero breaks.", ledger.display())],
+                rc: 1,
+            });
         }
     }
 
-    // The window's weeks, each with its fold. gen3 (:2956-2971): only an episode inside `[since, now]` counts.
     let mut by_week: BTreeMap<String, WeekFold> = BTreeMap::new();
     for ep in episodes.values() {
         if !(since <= ep.at && ep.at <= now) {
@@ -524,13 +556,9 @@ fn breaks_serve(global_dir: &Path, map: &BTreeMap<String, Value>, args: &[String
         }
     }
 
-    // EVERY WEEK OF THE WINDOW SHOWS, empty ones too (gen3 :2972-2998). Walk Monday by Monday from the window's
-    // start's Monday, to `now`, printing each week's fold beside its coverage.
     let start_day = (since / 86_400.0).floor() as i64;
     let (sy, sm, sd) = civil_from_days(start_day);
     let start_weekday = (days_from_civil(sy, sm, sd) + 3).rem_euclid(7);
-    // `monday` is a DAY number throughout (gen3 walks `date` objects: `monday += timedelta(days=7)`); it is only
-    // scaled to seconds where gen3 scales to seconds (`timegm(monday)`).
     let mut monday = start_day - start_weekday; // the Monday of the window's first day
     let mut by_week_rows: Vec<Value> = Vec::new();
     while monday * 86_400 <= (now as i64) {
@@ -538,8 +566,6 @@ fn breaks_serve(global_dir: &Path, map: &BTreeMap<String, Value>, args: &[String
         let w = by_week.get(&wkey).cloned().unwrap_or_default();
         let begin = since.max(monday_epoch as f64);
         let end = if begin > now { begin } else { now.min(monday_epoch as f64 + 7.0 * 86_400.0) };
-        // COVERAGE (gen3 :2988): `none` when the ledger holds nothing from this week, `partial` when the oldest
-        // retained row falls inside it (counts a lower bound), else `full`.
         let coverage = match retained {
             None => "none",
             Some(r) if end < r => "none",
@@ -557,7 +583,7 @@ fn breaks_serve(global_dir: &Path, map: &BTreeMap<String, Value>, args: &[String
             "median_notice_s": median(&w.notice_s),
             "median_fix_s": median(&w.fix_s),
         }));
-        monday += 7; // a DAY number: gen3 advances `timedelta(days=7)`, not 7*86400 seconds
+        monday += 7;
     }
 
     let window_start = epoch_ts_f64(since);
@@ -640,12 +666,6 @@ struct WeekFold {
     fix_s: Vec<f64>,
 }
 
-/// gen3 `fleet friction cost [--days N] [--top N|--all] [--json]` (`frictionloop._serve_cost` over `cost_report`,
-/// frictionloop.py:3381): read-only refusal-event counts over the retained window, each ranking cut to `top` rows
-/// (gen3 `rankings[source] = output if everything else output[:top]`, :3372) — `top` is `--top` when given, else
-/// the `friction.cost_top` setting (default 15), and `--top`/`--all` change only the view. gen3's deliveries source
-/// (the inject fire ledger) and the metadata inventory are unported here: their keys answer null, named in
-/// `not_computed`, never a measured zero. `--project` is unported with them and refuses as an unknown argument.
 fn cost_serve(global_dir: &Path, map: &BTreeMap<String, Value>, args: &[String], now: f64) -> Result<CliAnswer, Refusal> {
     const COST_USAGE: &str = "usage: fleet friction cost [--days N] [--top N|--all] [--json]\n  Read-only refusal-event counts over the retained window; --top and --all change only the view.";
     let (mut days, mut top, mut want_json, mut everything) = (None, None, false, false);
@@ -671,34 +691,59 @@ fn cost_serve(global_dir: &Path, map: &BTreeMap<String, Value>, args: &[String],
         }
     }
     let settings = Settings::of(map);
-    let days = days.unwrap_or(WINDOW_DAYS);
+    let days = match days {
+        Some(n) => n,
+        None => cost_days_of(map)?,
+    };
     let top = match top {
         Some(n) => n,
         None => cost_top_of(map)?,
     };
+    let source_bytes_cap = cost_source_bytes_of(map);
     let since = now - days as f64 * 86_400.0;
     let ledger = global_dir.join(".state").join("friction.jsonl");
     let mut counts: BTreeMap<String, i64> = BTreeMap::new();
     let mut invalid = 0_i64;
     let mut unreadable = false;
-    for file in read_generations(&ledger, days, now, settings.retain_days) {
-        // gen3's fold skips a generation that is not there; only one it cannot READ is unreadable, and the answer
-        // then says so (status UNKNOWN, rc 1) instead of printing a confident zero.
-        let Ok(bytes) = fleetd_infra::fs::read_regular(&file) else {
-            if file.exists() {
-                unreadable = true;
-                break;
+    let mut unreadable_reason: Option<String> = None;
+    let generations = read_generations(&ledger, days, now, settings.retain_days);
+    if let Some(source_bytes_cap) = source_bytes_cap {
+        let mut source_bytes: u64 = 0;
+        for file in &generations {
+            match std::fs::symlink_metadata(file) {
+                Ok(meta) if meta.is_file() => {
+                    source_bytes = source_bytes.saturating_add(meta.len());
+                    if source_bytes > source_bytes_cap {
+                        unreadable = true;
+                        unreadable_reason = Some(format!(
+                            "source exceeds friction.cost_source_bytes ({source_bytes} > {source_bytes_cap})"
+                        ));
+                        break;
+                    }
+                }
+                Ok(_) => {
+                    unreadable = true;
+                    unreadable_reason = Some("unreadable: OSError".to_owned());
+                    break;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(_) => {
+                    unreadable = true;
+                    unreadable_reason = Some("unreadable: OSError".to_owned());
+                    break;
+                }
             }
-            continue;
-        };
-        for line in String::from_utf8_lossy(&bytes).lines() {
-            let Ok(row) = fleetd_infra::json::decode::<Value>(line.as_bytes()) else {
-                continue;
+        }
+    }
+    if !unreadable {
+    for file in generations {
+        if stream_friction_file(&file, |raw, _| {
+            let line = raw.strip_suffix(b"\r").unwrap_or(raw);
+            let Ok(row) = fleetd_infra::json::decode::<Value>(line) else {
+                return;
             };
-            // gen3 `cost_report`'s refusals branch (:3317): only a non-refusal KIND is skipped, a row without a
-            // readable stamp is invalid, every row is windowed by its own time, and one event is counted per cause key.
             if row.get("kind").and_then(Value::as_str).is_some_and(|k| NON_REFUSAL_KINDS.contains(&k)) {
-                continue;
+                return;
             }
             let at = row
                 .get("ts")
@@ -707,17 +752,23 @@ fn cost_serve(global_dir: &Path, map: &BTreeMap<String, Value>, args: &[String],
                 .map(UtcTimestamp::as_unix_f64);
             let Some(at) = at else {
                 invalid += 1;
-                continue;
+                return;
             };
             if !(since <= at && at <= now) || excluded(&row, &settings.exclude_project_prefixes) {
-                continue;
+                return;
             }
             let key = format!("{}|{}", token_of(row.get("guard")), token_or(row.get("reason")));
             *counts.entry(key).or_default() += 1;
+        })
+        .is_err()
+        {
+            unreadable = true;
+            unreadable_reason = Some("unreadable: OSError".to_owned());
+            break;
         }
     }
+    }
     let mut ranked_rows: Vec<(String, i64)> = if unreadable { Vec::new() } else { counts.into_iter().collect() };
-    // gen3's ranking order (:3363): counts descending, then the key.
     ranked_rows.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
     let shown: Vec<(String, i64)> = if everything {
         ranked_rows
@@ -736,6 +787,7 @@ fn cost_serve(global_dir: &Path, map: &BTreeMap<String, Value>, args: &[String],
             })
         })
         .collect();
+    let (inv_rules, inv_coverage) = cost_inventory(global_dir, map);
     let status = if unreadable { "UNKNOWN" } else { "observed" };
     let (start, end) = (epoch_ts_f64(since), epoch_ts_f64(now));
     let mut value = json!({
@@ -745,11 +797,11 @@ fn cost_serve(global_dir: &Path, map: &BTreeMap<String, Value>, args: &[String],
         "window_end": end,
         "rankings": {"refusals": entries},
         "sources": {"refusals": {"status": status, "invalid_rows": invalid}},
-        "unreadable": if unreadable { json!("unreadable: OSError") } else { Value::Null },
+        "inventory": {"rules": inv_rules, "coverage": inv_coverage},
+        "unreadable": if unreadable { json!(unreadable_reason.as_deref().unwrap_or("unreadable: OSError")) } else { Value::Null },
     });
     value["not_computed"] = json!([
         {"key": "rankings.deliveries", "why": "needs the injection fire ledger reader; not yet computed here"},
-        {"key": "inventory", "why": "metadata rule inventory is not yet computed here; no measured zero"},
     ]);
     if want_json {
         let mut answer = json_answer(&value);
@@ -770,9 +822,6 @@ fn cost_serve(global_dir: &Path, map: &BTreeMap<String, Value>, args: &[String],
     Ok(CliAnswer::out(if unreadable { 1 } else { 0 }, lines))
 }
 
-/// gen3 `serve`'s unreadable branch: `--json` answers the null-filled shape on stdout with rc 1; the TEXT caller gets no
-/// stdout line and one stderr note saying this is NOT zero refusals, rc 1. A JSON line on a text caller's stdout, or
-/// rc 0 on either, would let an unreadable ledger read as a clean empty census.
 fn unreadable_answer(census: &Census, ledger: &Path, days: i64, want_json: bool) -> CliAnswer {
     let report = census.unreadable(ledger, days, "OSError");
     if want_json {
@@ -789,100 +838,41 @@ fn unreadable_answer(census: &Census, ledger: &Path, days: i64, want_json: bool)
     }
 }
 
-fn not_computed() -> Value {
-    Value::Array(NOT_COMPUTED.iter().map(|(key, why)| json!({"key": key, "why": why})).collect())
+fn not_computed(has_shapes: bool) -> Value {
+    Value::Array(NOT_COMPUTED.iter().filter(|(key, _)| !has_shapes || !key.starts_with("command_shapes")).map(|(key, why)| json!({"key": key, "why": why})).collect())
 }
 
-/// gen3 `refused(text)`: the text on stderr, one note per line, exit 2.
 fn refused(text: &str) -> CliAnswer {
     CliAnswer { lines: Vec::new(), notes: text.split('\n').map(str::to_owned).collect(), rc: 2 }
 }
 
-/// gen3 `json.dumps(result, sort_keys=True)`: compact, one line, keys sorted.
 fn json_answer(value: &Value) -> CliAnswer {
     CliAnswer::out(0, vec![dumps_value(value, None, true)])
 }
 
-/// gen3 hooks/friction.py:_scan only commits newline-terminated records, even at a snapshot boundary.
-fn committed_rows(bytes: &[u8]) -> impl Iterator<Item = Value> + '_ {
-    bytes.split_inclusive(|&b| b == b'\n')
-        .take_while(|line| line.ends_with(b"\n"))
-        .filter_map(|line| fleetd_infra::json::decode::<Value>(line).ok())
-}
-
-/// Upper bound on `friction.retain_days` scanned per census so a malformed setting cannot trigger billions of `stat()` calls.
-const MAX_RETAIN_DAYS: i64 = 3650;
-
-/// gen3 `friction.generations(spanning=True)`: the ledger files the window covers — the pre-day `.1`, the dated days,
-/// the live file — clamped to the retention, so a read costs the window's bytes. A generation is named for the day it
-/// BEGAN, not every day it holds, so the newest one that began before the window's first day may hold that day's rows
-/// and is read too; without that a window opening inside a multi-day generation silently under-counts.
-fn read_generations(base: &Path, days: i64, now: f64, retain_days: i64) -> Vec<PathBuf> {
-    ledger_generations(base, Some(days), now, retain_days)
-}
-
-/// No window (outcome) includes the whole retention and the pre-day file regardless of mtime.
-fn ledger_generations(base: &Path, days: Option<i64>, now: f64, retain_days: i64) -> Vec<PathBuf> {
-    let retain = retain_days.clamp(0, MAX_RETAIN_DAYS);
-    let today = (now / 86_400.0).floor() as i64;
-    let oldest = today.saturating_sub(retain);
-    let start = days.map_or(oldest, |n| (((now - n as f64 * 86_400.0) / 86_400.0).floor() as i64).clamp(oldest, today));
-    let generation = |at: i64| {
-        let (y, m, d) = civil_from_days(at);
-        PathBuf::from(format!("{}.{:04}-{:02}-{:02}", base.display(), y, m, d))
+fn stream_friction_file(path: &Path, mut on_line: impl FnMut(&[u8], bool)) -> std::io::Result<bool> {
+    let file = match fleetd_infra::fs::open_no_follow(path, std::fs::OpenOptions::new().read(true), true) {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(e),
     };
-    let legacy = PathBuf::from(format!("{}.1", base.display()));
-    // Gen3 hooks/friction.py:253-258: a stale pre-day file must not turn UNKNOWN weeks into covered zeros.
-    use std::os::unix::fs::MetadataExt;
-    let mut out = Vec::new();
-    if legacy.metadata().is_ok_and(|m| days.is_none() || m.mtime().div_euclid(86_400) >= start) {
-        out.push(legacy);
+    let meta = file.metadata()?;
+    if !meta.is_file() {
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "not a regular file"));
     }
-    if !generation(start).exists() {
-        out.extend((oldest..start).rev().map(generation).find(|name| name.exists()));
+    let res = fleetd_infra::lines::Lines::new(&file, 0).for_each(|line| {
+        if !line.over_long {
+            on_line(line.bytes(), line.terminated);
+        }
+    });
+    if meta.len() >= fleetd_infra::fs::COLD_FADVISE_BYTES {
+        fleetd_infra::fs::fadvise_dontneed(&file);
     }
-    out.extend((start..=today).map(generation).filter(|name| name.exists()));
-    out.push(base.to_path_buf());
-    out
+    res?;
+    Ok(true)
 }
 
-/// gen3 `friction._row_excluder`: a row is excluded when the project its own stamp names starts with an excluded prefix.
-/// A row with no project stamp (every row gen5's writer makes) is never excluded — an UNKNOWN stamp counts.
-fn excluded(row: &Value, prefixes: &[String]) -> bool {
-    row.get("project")
-        .and_then(Value::as_str)
-        .is_some_and(|n| prefixes.iter().any(|p| n.starts_with(p.as_str())))
-}
 
-/// gen3 `friction.category`: what a row is, by its kind and its reason's prefix.
-fn category(row: &Value, prefix: &str) -> Option<&'static str> {
-    let kind = row.get("kind").and_then(Value::as_str);
-    if kind == Some(DECLARED) {
-        return Some("declared");
-    }
-    if kind == Some("rewrite") {
-        return Some("rewrite");
-    }
-    if kind.is_some_and(|k| NON_REFUSAL_KINDS.contains(&k)) {
-        return None;
-    }
-    let reason = row.get("reason").and_then(Value::as_str).filter(|r| crate::settle::friction::token(r));
-    match reason.and_then(|r| r.strip_prefix(prefix)).filter(|_| !prefix.is_empty()) {
-        Some(t) if t.starts_with("cant-tell.") => Some("cant_tell"),
-        Some(t) if t.starts_with("rewrite.") => Some("rewrite"),
-        Some(t) if is_env_token(t) => Some("bypass"),
-        Some(_) => Some("other_pass"),
-        None => Some("refusal"),
-    }
-}
-
-/// gen3 `re.fullmatch(r"[A-Z][A-Z0-9_]*", reason)`: an environment variable's spelling.
-fn is_env_token(text: &str) -> bool {
-    text.starts_with(|c: char| c.is_ascii_uppercase())
-        && text.chars().all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_')
-}
-
-/// gen3 `_rung_of`: the rung a reason names (its last `:` segment), or `(unlabeled)`.
 fn rung_of(reason: Option<&str>) -> String {
     reason
         .filter(|r| crate::settle::friction::token(r))
@@ -891,7 +881,6 @@ fn rung_of(reason: Option<&str>) -> String {
         .to_owned()
 }
 
-/// gen3 `_checks_of`: the checks a refusal answered for (`facts.checks`, dot-joined), else the one rung it names.
 fn checks_of(row: &Value, guard: &str) -> Vec<String> {
     let named = row
         .get("facts")
@@ -905,24 +894,10 @@ fn checks_of(row: &Value, guard: &str) -> Vec<String> {
     }
 }
 
-/// gen3 `_label`: the row's seat, its caller as `(unit N)`, or `(no seat)`.
-fn label(row: &Value) -> String {
-    let token = |key: &str| row.get(key).and_then(Value::as_str).filter(|s| crate::settle::friction::token(s));
-    match (token("seat"), token("caller")) {
-        (Some(seat), _) => seat.to_owned(),
-        (None, Some(caller)) => format!("(unit {caller})"),
-        (None, None) => "(no seat)".to_owned(),
-    }
-}
-
-/// The fold gen3's `plan_census`/`finish_census` build, minus the five named gaps.
 #[derive(Default)]
 struct Census {
     days: i64,
     prefix: String,
-    /// gen3 `breaks_report`'s `expected` (`fleetd/frictionloop.py:2913`), reported as `expected_per_week`: the rate
-    /// `friction.breaks_expected_per_week` holds. `Census::new` always sets it from the settings, so the `Default` 0
-    /// is never answered.
     expected_per_week: i64,
     excluded: Vec<String>,
     invalid: i64,
@@ -930,6 +905,8 @@ struct Census {
     passes: [i64; 3],
     guards: BTreeMap<String, BTreeMap<String, i64>>,
     per_rung: BTreeMap<String, BTreeMap<String, BTreeMap<String, i64>>>,
+    shapes: BTreeMap<String, i64>,
+    shapes_by_rung: BTreeMap<String, BTreeMap<String, i64>>,
     per_check: BTreeMap<String, BTreeMap<String, i64>>,
     by_guard: BTreeMap<String, BTreeMap<String, i64>>,
     by_env: BTreeMap<String, i64>,
@@ -942,8 +919,6 @@ struct Census {
     until: f64,
     why_shown: i64,
     why_max_chars: i64,
-    /// gen3 `census`'s `whys` fold samples: per guard, each counted refusal row's `why` with its instant, so
-    /// `finish` can order them newest first, screen them and cap them at `friction.why_shown`.
     whys: BTreeMap<String, Vec<(f64, String)>>,
 }
 
@@ -962,9 +937,6 @@ impl Census {
         }
     }
 
-    /// One ledger row, counted only inside the window (gen3 `plan_census`'s per-hour fold windows every row by its own
-    /// time, so a generation file that also holds rows outside the window contributes only what it should). A row with
-    /// no guard or no readable `ts` cannot be counted and is `invalid` (a declared pass needs neither).
     fn row(&mut self, row: &Value) {
         if excluded(row, &self.excluded) {
             return;
@@ -1002,13 +974,18 @@ impl Census {
                 let seat = label(row);
                 *self.guards.entry(guard.clone()).or_default().entry(seat.clone()).or_default() += 1;
                 let rung = rung_of(row.get("reason").and_then(Value::as_str));
+                let reason = row.get("reason").and_then(Value::as_str).unwrap_or_default();
+                if guard == "argv-guard" && (reason.starts_with("PreToolUse:Bash:") || reason.starts_with("PreToolUse:Monitor:")) {
+                    let shape = row.pointer("/facts/shape").and_then(Value::as_str)
+                        .filter(|s| crate::settle::friction::valid_shape(s)).unwrap_or("UNKNOWN:missing");
+                    *self.shapes.entry(shape.to_owned()).or_default() += 1;
+                    *self.shapes_by_rung.entry(rung.clone()).or_default().entry(shape.to_owned()).or_default() += 1;
+                }
                 *self.per_rung.entry(guard.clone()).or_default().entry(seat).or_default().entry(rung).or_default() += 1;
                 for check in checks_of(row, &guard) {
                     *self.per_check.entry(guard.clone()).or_default().entry(check).or_default() += 1;
                 }
                 self.mismatched += i64::from(row.get("repo").is_some() || row.get("sha").is_some());
-                // gen3 `census` samples every counted refusal's `why` (an empty string is no why); the screen, the
-                // newest-first order and the `friction.why_shown` cap are `finish`'s, as in gen3.
                 if let (Some(at), Some(why)) = (at, row.get("why").and_then(Value::as_str).filter(|w| !w.is_empty())) {
                     self.whys.entry(guard.clone()).or_default().push((at.as_unix_f64(), why.to_owned()));
                 }
@@ -1018,7 +995,6 @@ impl Census {
         }
     }
 
-    /// gen3 `_unreadable_report`: the shape, with the counts null rather than a confident zero.
     fn unreadable(&self, ledger: &Path, days: i64, kind: &str) -> Value {
         let mut value = json!({"days": days, "ledger": ledger.display().to_string(), "unreadable": format!("unreadable: {kind}")});
         for key in [
@@ -1027,22 +1003,15 @@ impl Census {
         ] {
             value[key] = Value::Null;
         }
-        // The comparator is REPORTED even when the ledger is unreadable — gen3's `breaks_report` answers the
-        // unreadable case with `expected_per_week` set and the counts null (frictionloop.py:2915), never a confident
-        // rate of its own.
         value["expected_per_week"] = json!(self.expected_per_week);
-        value["not_computed"] = not_computed();
+        value["not_computed"] = not_computed(false);
         value
     }
 
-    /// gen3 `finish_census`'s dict, with the unported keys null and `guards[].whys` the fold below.
     fn finish(&self, ledger: &Path) -> Value {
         let guards: Vec<Value> = order_maps(&self.guards)
             .into_iter()
             .map(|(guard, seats)| {
-                // gen3 `census` (frictionloop.py:1123): a guard's own `why` lines, newest first, distinct, screened
-                // through `crate::friction_record::why_text`, at most `friction.why_shown` of them. A guard no
-                // refusal row carried a `why` for keeps the honest `null` the parity contract names.
                 let whys: Vec<Value> = self
                     .whys
                     .get(guard)
@@ -1114,7 +1083,12 @@ impl Census {
             "command_shapes_by_rung": Value::Null,
             "seat_hours": Value::Null,
         });
-        value["not_computed"] = not_computed();
+        let measured = self.shapes.keys().any(|s| s != "UNKNOWN:missing");
+        if measured {
+            value["command_shapes"] = ranked(&self.shapes);
+            value["command_shapes_by_rung"] = Value::Object(self.shapes_by_rung.iter().map(|(r, counts)| (r.clone(), ranked(counts))).collect());
+        }
+        value["not_computed"] = not_computed(measured);
         value
     }
 }
@@ -1123,7 +1097,6 @@ fn sum(d: &BTreeMap<String, i64>) -> i64 {
     d.values().sum()
 }
 
-/// One ranked map: counts descending, then the key, which is gen3's sorted order.
 fn ranked(d: &BTreeMap<String, i64>) -> Value {
     let mut rows: Vec<(&String, &i64)> = d.iter().collect();
     rows.sort_by(|a, b| b.1.cmp(a.1).then_with(|| a.0.cmp(b.0)));
@@ -1137,13 +1110,6 @@ fn order_maps(d: &BTreeMap<String, BTreeMap<String, i64>>) -> Vec<(&String, &BTr
     rows
 }
 
-fn token_of(v: Option<&Value>) -> String {
-    match v.and_then(Value::as_str).filter(|s| crate::settle::friction::token(s)) {
-        Some(s) => s.to_owned(),
-        None => String::new(),
-    }
-}
-
 fn token_or(v: Option<&Value>) -> String {
     match token_of(v) {
         s if s.is_empty() => "(unlabeled)".to_owned(),
@@ -1151,7 +1117,6 @@ fn token_or(v: Option<&Value>) -> String {
     }
 }
 
-/// gen3 `census_lines`: the text answer, with the unported sections named rather than printed as empty.
 fn census_lines(result: &Value, days: i64, by_seat: bool, checks_shown: i64) -> Vec<String> {
     let plural = |n: i64, word: &str| format!("{n} {word}{}", if n == 1 { "" } else { "s" });
     let counts = |v: &Value| -> Vec<String> {
@@ -1182,8 +1147,6 @@ fn census_lines(result: &Value, days: i64, by_seat: bool, checks_shown: i64) -> 
             let listed = per.iter().take(checks_shown as usize).cloned().collect::<Vec<_>>().join(", ");
             out.push(format!("         by check: {listed}{}", if more > 0 { format!(", +{more} more") } else { String::new() }));
         }
-        // gen3 `census_lines`: under a guard, its own why lines (the census already capped them at
-        // `friction.why_shown`, newest first). A `null` — no refusal row carried a why — prints nothing.
         for why in g["whys"].as_array().into_iter().flatten() {
             if let Some(w) = why.as_str() {
                 out.push(format!("         - {w}"));
@@ -1197,9 +1160,6 @@ fn census_lines(result: &Value, days: i64, by_seat: bool, checks_shown: i64) -> 
             out.push(format!("  {:5}  {}  [{}]", g["skips"].as_i64().unwrap_or(0), g["guard"].as_str().unwrap_or(""), counts(&g["envs"]).join(", ")));
         }
     }
-    // gen3 prints this line from `bp["mismatched"]`, whatever the bypass total is (a row can carry repo/sha provenance
-    // and still be classified a refusal, e.g. `argv-guard PreToolUse:Edit:hub-cost`): the writer/reader disagreement is
-    // a fact about the ledger, not a footnote to a nonzero bypass count.
     if let Some(n) = bp["mismatched"].as_i64().filter(|n| *n > 0) {
         out.push(format!(
             "  ({n} row{} with skip provenance and no bypass: reason; the writer and this reader disagree)",
@@ -1225,8 +1185,6 @@ fn census_lines(result: &Value, days: i64, by_seat: bool, checks_shown: i64) -> 
     if let Some(n) = result["invalid"].as_i64().filter(|n| *n > 0) {
         out.push(format!("  ({n} ledger row{} not countable)", if n == 1 { "" } else { "s" }));
     }
-    // The unported sections are NOT printed here: gen3 has no such line, and a seat reading the text answer must read
-    // gen3's lines. The gap is named in `--json`'s `not_computed`, which is where a caller can act on it.
     out
 }
 
@@ -1343,11 +1301,7 @@ mod tests {
         assert_eq!(doc["total"], json!(1), "{doc}");
     }
 
-    /// THE RED-FIRST TOOTH for the tip's own fix: a guard whose refusal answered for a check whose NAME is a prefix of
-    /// another check name (`reach` / `reachcallers`, both live in this codebase and both emitting `Check: "reach"` from
-    /// one arm and `"reachcallers"` from another). gen3 suppresses the `by check:` line only when the guard's checks are
-    /// exactly `{guard, "(unlabeled)"}`; a prefix compare read `reachcallers` as `reach` and suppressed the line. On the
-    /// pre-fix code this arm is RED (the `by check` line is missing); on the fixed code it is GREEN.
+    /// THE RED-FIRST TOOTH for the tip's own fix: a guard whose refusal answered for a check whose NAME is a prefix of another check name (`reach` / `reachcallers`, both live in this codebase and both emitting `Check: "reach"` from one arm and `"reachcallers"` from another).
     #[test]
     fn a_check_that_merely_starts_with_the_guard_name_still_prints_by_check() {
         let result = json!({
@@ -1376,7 +1330,6 @@ mod tests {
         assert_eq!(got_min, vec![base]);
     }
 
-    /// The control for the tooth above: a check that EQUALS its guard's name is suppressed, exactly as gen3 does.
     #[test]
     fn a_check_equal_to_the_guard_name_is_suppressed() {
         let result = json!({
@@ -1389,9 +1342,6 @@ mod tests {
         assert!(!lines.iter().any(|l| l.trim_start().starts_with("by check:")), "{lines:#?}");
     }
 
-    /// A ledger that exists but cannot be read must answer UNREADABLE with rc 1, never a clean empty census: gen3's
-    /// `serve` returns `[]` lines, one stderr note and rc 1 in text mode, and the null-filled shape with rc 1 in JSON.
-    /// A directory at the ledger path is the cheapest real read failure (read_regular refuses a non-regular file).
     #[test]
     fn an_unreadable_ledger_answers_rc_1_and_a_note_not_an_empty_census() {
         let root = std::env::temp_dir().join(format!("g5f-friction-unreadable-{}", std::process::id()));
@@ -1411,8 +1361,6 @@ mod tests {
         assert!(doc["unreadable"].as_str().unwrap_or("").starts_with("unreadable: "), "{doc}");
     }
 
-    /// gen3's `serve` consumes a leading `report` (`if argv[0] == "report": argv = argv[1:]`) and answers the bare
-    /// census; reframing it as an unported subcommand would make a real gen3 spelling refuse in gen5.
     #[test]
     fn the_report_alias_answers_the_census_exactly_as_the_bare_verb() {
         let root = std::env::temp_dir().join(format!("g5f-friction-report-{}", std::process::id()));
@@ -1421,12 +1369,10 @@ mod tests {
         std::fs::write(root.join(".state/friction.jsonl"), r#"{"id":"x","ts":"2026-12-05T18:00:00Z","guard":"g","seat":"s","reason":"PreToolUse:Bash:r"}"#).unwrap();
         let bare = serve(&root, &settings_map(), &["--days".into(), "1".into(), "--json".into()], 1_796_504_400.0).unwrap();
         let alias = serve(&root, &settings_map(), &["report".into(), "--days".into(), "1".into(), "--json".into()], 1_796_504_400.0).unwrap();
-        assert_eq!(alias.lines, bare.lines, "report is the bare verb in gen3");
+        assert_eq!(alias.lines, bare.lines, "report is the bare verb in prior");
         assert_eq!(alias.rc, bare.rc);
     }
 
-    /// gen3 prints the bypass `mismatched` line from `bp["mismatched"]`, not only when `bp["total"]` is nonzero: a
-    /// refused row carrying repo/sha provenance is the writer/reader disagreement the line is FOR.
     #[test]
     fn a_mismatched_row_prints_its_line_even_with_no_bypasses() {
         let result = json!({
@@ -1440,5 +1386,37 @@ mod tests {
             lines.iter().any(|l| l.contains("1 row with skip provenance and no bypass: reason")),
             "{lines:#?}"
         );
+    }
+
+    #[test]
+    fn friction_verbs_stream_ledger_over_64_mib() {
+        use std::io::{Seek as _, SeekFrom, Write as _};
+        let root = std::env::temp_dir().join(format!("g5f-friction-over64m-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join(".state")).unwrap();
+        let path = root.join(".state/friction.jsonl");
+        let mut f = std::fs::File::create(&path).unwrap();
+        f.set_len(64 << 20).unwrap();
+        f.seek(SeekFrom::End(0)).unwrap();
+        let refusal = json!({"id": "r1", "ts": "2026-12-05T18:00:00Z", "guard": "g", "seat": "s", "reason": "PreToolUse:Bash:r"});
+        let brk = json!({"id": "b1", "kind": "break", "ref": "ep1", "ts": "2026-12-05T18:00:00Z"});
+        writeln!(f, "\n{refusal}").unwrap();
+        writeln!(f, "{brk}").unwrap();
+        drop(f);
+        let now = 1_796_504_400.0;
+        let census = serve(&root, &settings_map(), &["--days".into(), "1".into(), "--json".into()], now).unwrap();
+        let breaks = serve(&root, &settings_map(), &["breaks".into(), "--weeks".into(), "1".into(), "--json".into()], now).unwrap();
+        let cost = serve(&root, &settings_map(), &["cost".into(), "--days".into(), "1".into(), "--json".into()], now).unwrap();
+        let _ = std::fs::remove_dir_all(&root);
+        assert_eq!(census.rc, 0, "{census:?}");
+        let cdoc: Value = serde_json::from_str(&census.lines[0]).unwrap();
+        assert_eq!(cdoc["total"], json!(1), "{cdoc}");
+        assert_eq!(breaks.rc, 0, "{breaks:?}");
+        let bdoc: Value = serde_json::from_str(&breaks.lines[0]).unwrap();
+        assert_eq!(bdoc["unreadable"], Value::Null, "{bdoc}");
+        assert_eq!(cost.rc, 0, "{cost:?}");
+        let kdoc: Value = serde_json::from_str(&cost.lines[0]).unwrap();
+        assert_eq!(kdoc["sources"]["refusals"]["status"], json!("observed"), "{kdoc}");
+        assert_eq!(kdoc["rankings"]["refusals"][0]["observed_events"], json!(1), "{kdoc}");
     }
 }

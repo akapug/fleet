@@ -1,9 +1,3 @@
-//! Rotated-cursor remap (gen3 `chatread/parts/rotate.py` `_remapped` + `remap_cursors`) and the byte-window retention pass gen5's
-//! `rotate_flush::window_retention` drives. One owner for the two: `remap_cursors` puts every cursor of a room on the new inode
-//! beside the file install in ONE cursor transaction (`cursor::commit_with_finish`), so a reader never sees a cursor naming a
-//! generation the room no longer is.
-//!
-//! gen3 named this `remap_cursors`; the name is kept for the search it answers.
 
 use crate::cursor;
 use crate::error::Result;
@@ -157,7 +151,6 @@ fn take_cursor_lock(store: &ChatStore, name: &str, cutoff: Option<Instant>) -> R
     Ok(guard)
 }
 
-/// Hold a room's full cursor-estate lock chain in gen3 order: topology -> room -> sorted estates -> room txn.
 fn lock_room_estate_until(
     store: &ChatStore,
     room: &str,
@@ -195,28 +188,15 @@ fn remap_cursors_bounded(
     remap_cursors_items(store, files.0, cut, files.1, retained_starts, &items, install)
 }
 
-// ---------------------------------------------------------------------------
-// rowhome `.reborn`: cut steps so a cursor stranded on a cut's old inode
-// carries forward instead of regressing to the reboot restore marker
-// (gen3 ba1af5b78f6e + faf5e6d54623 `rowhome.py` `reborn`, `carried_forward`).
-// ---------------------------------------------------------------------------
 
 pub(crate) const REBORN_KEEP: usize = 256;
-const BOOT_ID_PATH: &str = "/proc/sys/kernel/random/boot_id";
 
 pub(crate) fn reborn_path(store: &ChatStore, room: &str) -> PathBuf {
     store.state_path(ROWHOME_FAMILY, &format!("{}.reborn", slug(room)))
 }
 
 pub(crate) fn boot_id() -> String {
-    let mut opts = fs::OpenOptions::new();
-    opts.read(true);
-    let mut fh = match fleetd_infra::fs::open_no_follow(Path::new(BOOT_ID_PATH), &mut opts, false) {
-        Ok(f) => f,
-        Err(_) => return String::new(),
-    };
-    let mut text = String::new();
-    if fh.read_to_string(&mut text).is_ok() { text.trim().to_string() } else { String::new() }
+    fleetd_infra::proc::host_boot_id().unwrap_or_default()
 }
 
 /// `rowhome.reborn`: append one cut step to `state/rowhome/<room>.reborn`, trimming past `2 * REBORN_KEEP`.
@@ -274,7 +254,6 @@ fn reborn_steps(store: &ChatStore, room: &str) -> (RebornSteps, Option<String>) 
     (steps, trimmed)
 }
 
-/// `rowhome.carried_forward` (gen3 ba1af5b78f6e + faf5e6d54623).
 pub(crate) fn carried_forward(store: &ChatStore, room: &str, dev: u64, ino: u64, off: u64, current: (u64, u64)) -> (bool, Option<u64>) {
     let (steps, trimmed) = reborn_steps(store, room);
     let mut at = (dev, ino);
@@ -295,7 +274,6 @@ pub(crate) fn carried_forward(store: &ChatStore, room: &str, dev: u64, ino: u64,
     (true, Some(cur_off))
 }
 
-/// Monotonic + live-inode guard for `cursor::commit` (gen3 bb7f9ce222ea, faf5e6d54623).
 pub(crate) fn cursor_write_allowed(store: &ChatStore, room: &str, seat: &str, session: Option<&str>, beacon: bool, next: &Value) -> bool {
     let (Some(old), None) = cursor::checked(store, room, seat, session, beacon) else { return true };
     let (old_pos, new_pos) = (cursor::position(&old), cursor::position(next));
@@ -313,10 +291,6 @@ pub(crate) fn cursor_write_allowed(store: &ChatStore, room: &str, seat: &str, se
     true
 }
 
-// ---------------------------------------------------------------------------
-// the offset map and receipt mover a rewrite shares with a rotation (gen3 redactrow._offset_mappers/_remap_cursor,
-// parts/receipts.py): one owner each, so a redact and a retention pass move a cursor the same way.
-// ---------------------------------------------------------------------------
 
 /// Where a byte offset of the old file lands in the rewritten one (redactrow._offset_mappers).
 pub(crate) struct Offsets {
@@ -419,12 +393,12 @@ pub(crate) fn remap_cursor(row: &Row, old: (u64, u64), new: (u64, u64), map: &Of
     out
 }
 
-// ---------------------------------------------------------------------------
-// re-anchoring by row key across a journal restore (12-09). The restore writes a room under a new inode, and after a reboot
-// the file the cursors name is gone with the tmpfs, so no offset map exists. Each cursor names the row it stands after; the
-// end of that row in the file the room now is, is where it stands again. One whose row did not come back stands at the
-// room's start: the earliest place that skips no unread row, as delivery.rs resets a cursor that reaches EOF without its
-// anchor (duplicate replay is accepted, loss is forbidden). One room's cursors move in one transaction beside the room's
+// --------------------------------------------------------------------------- re-anchoring by row key across a
+// journal restore. The restore writes a room under a new inode, and after a reboot the file the cursors name is
+// gone with the tmpfs, so no offset map exists. Each cursor names the row it stands after; the end of that row in
+// the file the room now is, is where it stands again. One whose row did not come back stands at the room's start:
+// the earliest place that skips no unread row, as delivery.rs resets a cursor that reaches EOF without its anchor
+// (duplicate replay is accepted, loss is forbidden). One room's cursors move in one transaction beside the room's
 // install (as `remap_cursors` moves them beside a rotation's), so no reader sees a cursor naming a dead inode.
 // ---------------------------------------------------------------------------
 
@@ -440,9 +414,8 @@ pub struct Reanchored {
     /// Stood after a row this file does not hold (journaled without its id, older than the restore window, or never
     /// journaled): at the room's start, so every row the room holds is delivered again rather than one skipped.
     pub rewound: usize,
-    /// A WAKE cursor (`.beacon-`) whose row did not come back: after this boot's restore marker, so the rows the restore put
-    /// back ring no one again (12-09, Neon: a rewound wake cursor re-rang every old @mention, DM and owner row). Its read
-    /// cursor is rewound, so a read still delivers them.
+    /// A WAKE cursor (`.beacon-`) whose row did not come back: after this boot's restore marker, so the rows the
+    /// restore put back ring no one again. Its read cursor is rewound, so a read still delivers them.
     pub wake_at_marker: usize,
     /// Would not read or parse as a cursor row: left where it was and counted, never taken for absent.
     pub unreadable: usize,
@@ -541,8 +514,7 @@ impl Plan {
     }
 }
 
-/// Every cursor in the cursor directory by room slug, from one listing (`cursor::entries` lists the whole directory per room:
-/// 72,548 files over 212 rooms at the 12-09 boot).
+/// Every cursor in the cursor directory by room slug, from one listing.
 pub(crate) fn cursors_by_room(store: &ChatStore) -> Result<HashMap<String, Vec<cursor::CursorName>>> {
     let mut out: HashMap<String, Vec<cursor::CursorName>> = HashMap::new();
     let rd = match fs::read_dir(cursor::cursor_dir(store)) {
@@ -769,11 +741,6 @@ impl Receipts<'_> {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Post-time size-cap rotation backstop (gen3 `chatread/parts/rotate.py`
-// `after_post`, `queue`, `settle`, `_drain`, `_cut`, `_cut_held`, `hold_offset`,
-// `parts/pause.py`, `parts/rowhome.py` `remember`/`rooms_of`).
-// ---------------------------------------------------------------------------
 
 const STATE_GUARD_REL: &str = ".proxywatch-state.lock";
 const RECEIPTS_DIR: &str = ".delivery-receipts";
@@ -867,8 +834,6 @@ fn append_bounded_rowhome(store: &ChatStore, path: &Path, payload: &[u8]) -> std
     Ok(())
 }
 
-/// `rowhome.remember(room, ids)`: record dropped row IDs under `state/rowhome/<slug>.ids`,
-/// trimming to the newest half once past `chat.row_home_keep_bytes` (gen3 `parts/rowhome.py`).
 pub(crate) fn remember_rowhome(store: &ChatStore, room: &str, ids: &[String]) -> std::io::Result<()> {
     let mut payload = String::new();
     for id in ids.iter().map(String::as_str).filter(|id| valid_rowhome_id(id)) {
@@ -1229,8 +1194,6 @@ fn sessions_of(val: &Value) -> Vec<Option<String>> {
     out
 }
 
-/// `rotation_hold_offset` (gen3 `rotate.py:125`): earliest byte offset a size-cap cut must keep,
-/// or `None` when no hold pins the room. `Some(0)` means cut nothing.
 fn hold_offset(
     store: &ChatStore,
     settings: &Settings,
@@ -1742,10 +1705,6 @@ fn cut_room(
     cut_held(store, room, path, (st.dev(), st.ino()), hold, bound)
 }
 
-/// Gen3 `rotate.after_post(room)`: size-cap backstop rotation on a room that grew past
-/// `chat.room_size_cap_bytes`. Respects `chat.rotation_retry_bytes` throttle,
-/// `chat.rotation_lock_wait_s` non-blocking lock bound, and paused/held cursor offsets.
-/// Returns `true` when this call rotated `room`; any fault or busy lock leaves the room whole.
 pub fn after_post(store: &ChatStore, room: &str) -> bool {
     let settings = store.settings();
     let cap = settings.usize("chat.room_size_cap_bytes") as u64;
@@ -1828,9 +1787,6 @@ fn drain_queue() {
     }
 }
 
-/// Gen3 `rotate.queue(room)`: non-blocking post-time hook. Fast-paths out on one stat when
-/// `size <= chat.room_size_cap_bytes` or throttled by `chat.rotation_retry_bytes`, otherwise
-/// enqueues onto the single background `chat-rotate` thread so `chat post` never stalls on rotation.
 pub fn queue(store: &ChatStore, room: &str) {
     let settings = store.settings();
     let cap = settings.usize("chat.room_size_cap_bytes") as u64;
@@ -1885,7 +1841,6 @@ pub fn queue(store: &ChatStore, room: &str) {
     }
 }
 
-/// Gen3 `rotate.settle()`: wait until the background rotation queue is empty.
 pub fn settle() {
     let mut st = rotate_state().lock().unwrap_or_else(|e| e.into_inner());
     while st.worker_running || !st.queue.is_empty() {

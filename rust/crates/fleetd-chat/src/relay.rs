@@ -1,8 +1,3 @@
-//! Destination end of a cross-fleet room post (gen3 `fleetd/roomrelay.py` + `fleetd/relayjournal.py`):
-//! this resident drains its fab outbox (`room.pull` / `room.ack`) and writes each post itself as the
-//! `room-relay` VERIFY subsystem signed by the resident's machine key, carrying the sender fabd
-//! authenticated in the signed `foreign` field (no `origin`, `dm`, or `next`).
-//!
 //! Each pulled post is durably committed to `<state_root>/relay-journal.json` (fsynced atomic replace
 //! under the chat store's lock family, keyed by `(domain_id, project, consumer)`) BEFORE any room
 //! append. A lost ack is retried from the journal without writing a duplicate; a revoked/absent pull
@@ -25,9 +20,7 @@ use std::fs::OpenOptions;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-/// Subsystem label a relayed row is written under (gen3 `roomrelay.SENDER`); VERIFY class.
 pub const SENDER: &str = "room-relay";
-/// Relay settings file under the state root (gen3 `roomrelay.SETTINGS_FILE`).
 pub const SETTINGS_FILE: &str = "relay.json";
 const JOURNAL_FILE: &str = "relay-journal.json";
 const JOURNAL_LOCK: &str = "relay-journal";
@@ -38,7 +31,6 @@ const WHY_MAX: usize = 200;
 const PENDING: &str = "PENDING";
 const UNKNOWN: &str = "UNKNOWN";
 
-/// Relay settings read from `<state_root>/relay.json` (gen3 `roomrelay.settings`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RelaySettings {
     pub client_root: Option<String>,
@@ -85,7 +77,6 @@ pub fn settings_of(root: &Path) -> Result<RelaySettings, ChatError> {
     })
 }
 
-/// This fleet's own fab binding from `<client_root>/fabd-client.json` only (gen3 `_binding`).
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Binding {
     pub socket: Option<PathBuf>,
@@ -128,7 +119,6 @@ fn expand_tilde(raw: &str) -> String {
     raw.strip_prefix("~/").and_then(|rest| std::env::var("HOME").ok().map(|h| format!("{h}/{rest}"))).unwrap_or_else(|| raw.to_string())
 }
 
-/// Whether a relayed post must wake nobody (gen3 `quiet`): a broadcast, or > `wake_max` distinct mentions.
 pub fn quiet(text: &str, wake_max: usize) -> bool { broadcast_token(text) || mention_tokens(text) > wake_max }
 
 fn mention_tokens(text: &str) -> usize {
@@ -148,7 +138,6 @@ fn mention_tokens(text: &str) -> usize {
     seen.len()
 }
 
-/// Signed `foreign` payload for a relayed post (gen3 `foreign_of`).
 pub fn foreign_of(one: &Value, domain_id: &str) -> Value {
     let sender = field_or_null(one, "sender");
     json!({
@@ -158,7 +147,6 @@ pub fn foreign_of(one: &Value, domain_id: &str) -> Value {
     })
 }
 
-/// Write one pulled post as a signed `room-relay` row, or return a drop reason (gen3 `write`).
 pub fn write(
     store: &ChatStore,
     one: &Value,
@@ -178,6 +166,9 @@ pub fn write(
     row.id = Some(keyed_id(SENDER, &op_of(one)?));
     row.foreign = Some(foreign_of(one, domain_id));
     if quiet(text, wake_max) { row.extra.insert("ambient".into(), json!(true)); }
+    // A relayed row addressed to a resting seat is routed as every writer's row is (restroute.rs).
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0.0, |d| d.as_secs_f64());
+    crate::restroute::stamp(store, room, &mut row, now);
     crate::store::sign_row(&mut row, &seed)?;
 
     let lock = store.room_lock(room)?;
@@ -210,7 +201,6 @@ fn same_payload(a: &ChatRow, b: &ChatRow) -> bool {
     KEYED_FIELDS.iter().all(|f| field_or_null(&va, f) == field_or_null(&vb, f))
 }
 
-/// Exact already-written row for `one`, or `None` (gen3 `written`): only derived `ambient` may differ.
 pub fn written(store: &ChatStore, one: &Value, domain_id: &str) -> Result<Option<ChatRow>, ChatError> {
     let Some(room) = one.get("room").and_then(Value::as_str).filter(|r| slug(r) == *r) else { return Ok(None); };
     let wanted = keyed_id(SENDER, &op_of(one)?);
@@ -228,7 +218,6 @@ fn op_of(one: &Value) -> Result<String, ChatError> {
         .ok_or_else(|| ChatError::InvalidInput("room.pull post without its operation id".into()))
 }
 
-/// One drain: pull, journal-before-append, write, ack (gen3 `roomrelay.drain`).
 pub fn drain(
     store: &ChatStore,
     root: &Path,
@@ -303,7 +292,6 @@ pub(crate) fn truncate(text: &str) -> String { text.chars().take(WHY_MAX).collec
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 struct Delivery { scope: String, op: String, body: Value, state: String }
 
-/// Destination-owned retry journal (gen3 `fleetd/relayjournal.py`).
 pub struct Journal<'a> { store: &'a ChatStore, path: PathBuf, scope: String }
 
 impl<'a> Journal<'a> {
@@ -367,7 +355,6 @@ fn load(path: &Path) -> Result<Vec<Delivery>, ChatError> {
 fn canonical(one: &Value) -> String { serde_json::to_string(&crate::store::canonicalize_value(one)).unwrap_or_default() }
 
 impl ChatDuty {
-    /// `room.relay` (gen3 `roomrelay.build`): one drain now, for a holder of `seats.manage`.
     pub(crate) fn op_room_relay(&self, call: &Call<'_>) -> Result<Value, Refusal> {
         if !crate::duty_ops::caller_has_capability(call, "seats.manage") {
             return Err(Refusal::with("capability_not_held", "room.relay needs seats.manage"));

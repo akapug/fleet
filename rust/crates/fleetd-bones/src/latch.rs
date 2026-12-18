@@ -1,15 +1,3 @@
-//! The duty-5 latch trio (gen3 `fleetd/bones/latch.py` `mount`): the `timer:kernel:source:latch` poller emitting
-//! `seat.latched`/`seat.unlatched`/`seat.turn`, the `latch` projection folding them into a shared [`LatchState`] and
-//! answering `fleet q latch`, the `timer:kernel:sub:latch-idle` subscription opening each ended-turn seat's `relaunch`
-//! obligation, and the `relaunch` remedy.
-//!
-//! The LATCHED verdict is ported in [`crate::precompute::Detector`] (gen3 `Detector.detect` over `effective_env`,
-//! `arm_points`, `head_start_cause` and `Outcomes`); this crate stays verdict-free and takes `detect`, `seat_record` and
-//! `read_turn` as seams the front supplies (gen3 `mount(kernel, *, detect, seat_record, turn_path, turn, relaunch,
-//! page_seat)`), so it has no fleetd-seats dependency and never invents a verdict. The front wires them in
-//! `fleetd-front/src/precompute.rs` `latch`. The remedy calls that door with no flags, and only when the seat's live
-//! pid is still the obligation's pid and a fresh look at its transcript (`confirm`) says LATCHED too. Exit 0 records the verb's own line. A refusal sends one page, keyed
-//! `bones/latch/<obligation id>`, and records "paged" only when that send succeeds.
 
 use crate::clock::{hold, Body, Ctx, Input, Mount, Outcome};
 use crate::kernel::{secs, Answer, Breach, Obligation};
@@ -22,28 +10,22 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 
-/// The poller's ledger registration (gen3 `kernel.source(LatchRecord("latch", ...))`).
 pub const SOURCE_JOB: &str = "timer:kernel:source:latch";
-/// The `latch-idle` subscription's registration (gen3 `kernel.subscribe("latch-idle", "latch", due, fire)`).
 pub const SUB_JOB: &str = "timer:kernel:sub:latch-idle";
-/// The remedy's name (gen3 `kernel.remedy("relaunch", run)`); the ledger row is `timer:kernel:remedy:relaunch`.
 pub const REMEDY: &str = "relaunch";
 
-/// `detect()` -> ({seat: pid} LATCHED, Err(why) when the read fails) (gen3 `Detector.detect`). A seam the front wires to
-/// [`crate::precompute::Detector::detect_seam`]; this crate stays verdict-free, so the detector is not built here.
 pub type Detect = Arc<dyn Fn() -> Result<BTreeMap<String, u32>, String> + Send + Sync>;
-/// `seat_record(seat)` -> its register record, `SeatRegister::default()` when it reads none (gen3 `seat_record`).
 pub type SeatRecord = Arc<dyn Fn(&str) -> SeatRegister + Send + Sync>;
-/// `read_turn(session, now)` -> (state, why), e.g. ("IDLE"/"ERRORED"/"BUSY", why) (gen3 `turn(session, now, record)`).
-pub type ReadTurn = Arc<dyn Fn(&str, f64) -> (Option<String>, Option<String>) + Send + Sync>;
+pub type TurnReader = Box<dyn Fn(&str, f64) -> (Option<String>, Option<String>)>;
+/// Make a reader for one poll. Its observations cannot survive into the next run.
+pub type ReadTurn = Arc<dyn Fn() -> TurnReader + Send + Sync>;
 /// `confirm(seat, pid)` -> `Ok` when a read of the transcript itself, with nothing held from an earlier one, says this process
 /// is LATCHED; `Err(why)` when it does not. Asked once, right before the act ([`crate::precompute::Detector::confirm`]).
 pub type Confirm = Arc<dyn Fn(&str, u32) -> Result<(), String> + Send + Sync>;
 /// `relaunch(seat)` -> (rc, verb line). The front binds `relaunch_by_kernel(seat, &[])`. rc 0 is the verb's own line.
 pub type Relaunch = Arc<dyn Fn(&str) -> (Option<i32>, Option<String>) + Send + Sync>;
-/// The limit below the verdict: one relaunch of a seat by this remedy per `again_s`, kept in `file` so a restarted fleetd
-/// still knows it. The verdict comes from a detector, and a wrong one convicts the process the relaunch just started: on
-/// 12-15 a seat was restarted, read LATCHED again a minute later and had /exit typed into it a second time.
+/// The limit below the verdict: one relaunch of a seat by this remedy per `again_s`, kept in `file` so a restarted
+/// fleetd still knows it.
 #[derive(Clone)]
 pub struct Limit {
     /// {seat: {"at": epoch seconds, "pid": the process that was asked to end}}.
@@ -117,7 +99,6 @@ impl Limit {
 /// Send the refusal page. `(body, key) -> Ok(seat the send reached)` or `Err(why nothing was sent)`.
 pub type PageSeat = Arc<dyn Fn(&str, &str) -> Result<String, String> + Send + Sync>;
 
-/// The fold the source fills and the projection reads (gen3 `proj.state["seats"]`).
 #[derive(Clone)]
 struct Core {
     state: Arc<Mutex<LatchState>>,
@@ -126,11 +107,6 @@ struct Core {
     read_turn: ReadTurn,
 }
 
-/// gen3 `LatchRecord("latch", ...)` as a clock body: every run polls the seams, folds what the poller's edges moved into
-/// the shared `LatchState` and emits it, and re-arms `every`. The source folds before it emits (conflict.rs's source
-/// fills `core.fold` before `ctx.emit_at`), so the fold is whole before `hear` dispatches and the projection and the
-/// subscription read a complete state whatever order the clock runs them in; the projection folds the events it hears
-/// too (idempotent — `LatchState::apply` is), which keeps an event posted from off the pump (`Bones::post`) in the fold.
 struct Source {
     poller: LatchPoller,
     core: Core,
@@ -140,9 +116,8 @@ struct Source {
 impl Body for Source {
     fn run(&mut self, ctx: &mut Ctx) -> Outcome {
         let now = secs(ctx.now);
-        let (detect, seat_record, read_turn) =
-            (Arc::clone(&self.core.detect), Arc::clone(&self.core.seat_record), Arc::clone(&self.core.read_turn));
-        let polled = self.poller.poll(now, move || detect(), move |seat| seat_record(seat), move |session, at| read_turn(session, at));
+        let core = &self.core;
+        let polled = self.poller.poll(now, || (core.detect)(), |seat| (core.seat_record)(seat), (core.read_turn)());
         let why = self.poller.why.take();
         {
             let mut state = hold(&self.core.state);
@@ -163,8 +138,6 @@ impl Body for Source {
     }
 }
 
-/// A polled raw event as the fold's own event (gen3 `apply(ev)` reads `etype`/`at`/`data`; the seq is the bus's, the
-/// source is this job's, and neither is read by `LatchState::apply`).
 fn bus_event(e: &RawEvent, at: f64) -> crate::loops::BusEvent {
     crate::loops::BusEvent {
         seq: 0,
@@ -176,9 +149,6 @@ fn bus_event(e: &RawEvent, at: f64) -> crate::loops::BusEvent {
     }
 }
 
-/// The `latch` projection (gen3 `kernel.project("latch", ...)`): folds `seat.latched`/`seat.unlatched`/`seat.turn` into
-/// the shared `LatchState` and answers `fleet q latch` from it. Its reads are the seat events, never a poll; `--would`
-/// adds the remedy's own two reads (the live register pid and the one-relaunch limit) without acting on them.
 struct Projection {
     state: Arc<Mutex<LatchState>>,
     live_record: SeatRecord,
@@ -281,8 +251,6 @@ impl Projection {
     }
 }
 
-/// The `latch-idle` subscription (gen3 `kernel.subscribe("latch-idle", "latch", due, fire)`): each run re-derives the
-/// seats at an ended turn and opens each one's `relaunch` obligation (the kernel dedupes by id, as gen3's obligate does).
 struct Sub {
     state: Arc<Mutex<LatchState>>,
     opener: Opener,
@@ -303,7 +271,6 @@ impl Body for Sub {
             let oid = format!("relaunch/{seat}@{pid}");
             let (sseat, spid) = (seat.clone(), pid.clone());
             let held = Arc::clone(&self.state);
-            // gen3 `gone`, as the discharge: the duty ends when this seat is no longer LATCHED at this pid.
             let discharge: crate::kernel::Discharge = Box::new(move |_| {
                 let st = hold(&held);
                 Ok(match st.seats.get(&sseat) {
@@ -334,10 +301,6 @@ impl Body for Sub {
     }
 }
 
-/// Mount the trio plus the projection on `bones` (gen3 `latch.py mount`): the `latch` source, the `latch` projection,
-/// the `latch-idle` subscription and the `relaunch` remedy. `detect`, `seat_record` and `read_turn` are the seams the
-/// front supplies — the verdict is [`crate::precompute::Detector`]'s, this crate stays verdict-free. `confirm` is the
-/// verdict's fresh look, asked before anything is written down or typed. `relaunch` is the door, `limit` how often one seat may be sent through it, and `page` sends a refusal. The remedy is not idempotent.
 #[allow(clippy::too_many_arguments)]
 pub fn mount(
     bones: &Bones,
@@ -447,7 +410,6 @@ pub fn mount(
     )
 }
 
-/// gen3's f64 epoch seconds as a `SystemTime` (`Kernel.emit(at=)`).
 fn instant(at: f64) -> SystemTime {
     crate::clock::safe_system_time(at)
 }

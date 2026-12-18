@@ -1,26 +1,3 @@
-// fleetd/hooks/rungs/chat_delivery.py as a hosted rule: the tool boundary's chat delivery, answered here only where the
-// Python rung's own published answer proves what it would say (meld-1795747162). Python stays the one renderer: this
-// rule never says a chat line, and any call it cannot prove quiet goes to Python whole.
-//
-// Python's exits, in its order, and what this rule does with each:
-//   noseat     no seat and no FLEETD_KEY_FILE a native context could name one by: abstain, as Python returns None.
-//   held       the rest record is the one the entry says the hold read (absent, or that file unchanged), else the call
-//              is Python's (`not_moved:chat-delivery.rest`). Read as a rest, the call is Python's too: a resting seat is
-//              still said its lead's HOLD, STOP and [ACT] rows (`hold.admits`, incident 11-27 13:55Z). Only an entry a
-//              native publisher wrote with no Python front carries a rest's quiet: no owed row the rest may admit, so
-//              the call abstains with no beat (a subagent's or a sessionless boundary abstains on any such quiet).
-//   (beat)     every call past the hold touches the seat's seen file: the `touch_seen` effect, on every answer below.
-//   sidechain  a subagent's boundary: abstain when the echo's unswept span holds no line that may be an owner text
-//              (`saecho.pending`); else abstain with the `saecho_sweep` effect, the native port of Python's
-//              `saecho.sweep` after-work (same cursor file, flock and DM rows).
-//   nosession  the conversation has no chat session: abstain.
-//   deliver    a call whose tool result may have shown the seat chat rows is Python's (`boundary.discharge` crosses
-//              what it showed). The rule runs discharge's own tests up to the first room it would read (`discharges`):
-//              a call that is no whole same-estate `chat read` the harness showed, past `pull_delivery.hook_shown` or
-//              its byte cap, that shows no row id, or that names only rooms with no log, crosses nothing, exactly as
-//              Python's returns 0 there. Otherwise abstain only on the entry's `quiet`: Python's last pass said nothing and owed no after-work, the
-//              room logs' heads are the ones it read before that pass, and the host's clock is before `valid_until`.
-//
 // The entry (`chatdelivery.entry`) is the one Python wrote for this conversation. It is answered from only while its
 // `seat_until` holds, for the same FLEETD_KEY_FILE, the same chat dir, and (when no native context joined the caller)
 // the same seat `seat.of` reads here; any other entry, or none, defers.

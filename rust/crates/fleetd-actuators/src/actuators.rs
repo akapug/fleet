@@ -797,8 +797,6 @@ pub fn dispatch(verb: &str, args: &[&str], ctx: &Duty14Context) -> CommandResult
             }
             other => CommandResult::fail(2, format!("unknown door subcommand: {other}")),
         },
-        // gen3 actuator_verbs.py's default arm: `fleet actuators` lists the config, remedies, assignments and
-        // sampling rate over the same console report, and reads nothing it does not print.
         "actuators" if args.iter().all(|a| matches!(*a, "--json" | "status" | "console")) => {
             match console_actuators(&ctx.state_root.join("actuators")) {
                 Ok(v) => CommandResult::ok_json(v),
@@ -862,7 +860,7 @@ mod shadow_env_tests {
     use super::*;
 
     #[test]
-    fn bare_actuators_answers_the_console_report_as_gen3s_default_arm() {
+    fn bare_actuators_answers_the_console_report_as_priors_default_arm() {
         let dir = std::env::temp_dir().join(format!("g5-actuators-bare-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join("actuators")).unwrap();

@@ -1,27 +1,7 @@
-//! `state` — B2: the seat state rule, one pure classifier over measured facts (MAP.md section 4,
-//! budget 900).
-//!
-//! Ported from gen3 `fleetd/seats/state.py` `classify` (`ce667d6876ee6a8f0c44e1ebc5891ec840e08d34`,
-//! lines 70-182). The rule is top-down, first match wins, and never returns `None`: a fact no
-//! instrument read is `Unknown`, and the seat is `Unknown` with that fact named. It has NO I/O and
-//! reads no clock: the clock belongs to the facts assembly (the `record`/`home` lanes), which passes
-//! `now` when it decides whether a rest or freeze is still in force. `classify` takes only the facts,
-//! so it is deterministic and testable.
-//!
-//! The parity fixture `tests/state_cases.json` holds the state word, reason, unresolved fact and
-//! `seen` audit trail the REAL gen3 classifier produced for each case; `tests/state_parity.rs` diffs
-//! this port against every one of them.
-//!
-//! One intentional behaviour carried whole: gen3 tests `if facts.frozen:` and `if facts.coordinator:`
-//! BEFORE it tests those facts for `Unknown`. Because the Python `UNKNOWN` sentinel is the string
-//! `"Unknown"`, which is truthy, an unread freeze reads `Frozen` and an unread coordinator reads
-//! `Unattended` (see `unread-frozen-is-frozen`, `unread-coordinator-unattended` in the fixture). That
-//! is the judge's behaviour; this port keeps it rather than "fixing" it.
 
 use crate::Fact;
 use std::collections::BTreeMap;
 
-/// The state words, exactly as gen3 `state.py` spells them (lines 26-31).
 pub const WORKING: &str = "Working";
 pub const FROZEN: &str = "Frozen";
 pub const LISTENING: &str = "Listening";
@@ -39,10 +19,6 @@ pub const PARKED: &str = "Parked";
 pub const ARCHIVED: &str = "Archived";
 pub const UNATTENDED: &str = "Unattended";
 
-/// The rule's own value words (gen3 `state.py` lines 32-49).
-/// Whether a verdict word proves the seat stopped: only the four verdicts [`Facts::classify`] gives under
-/// `program == NOT_RUNNING` (`Gone`, `Asleep`, `Saved only`, `Crashed`). A running verdict, custody (`Parked`,
-/// `Retired`, `Archived`) and `Unknown` never read stopped, so nothing archives a seat on them.
 pub fn proven_stopped(state: &str) -> bool {
     [GONE, ASLEEP, SAVED_ONLY, CRASHED].iter().any(|word| word.eq_ignore_ascii_case(state.trim()))
 }
@@ -62,11 +38,8 @@ pub const SETTINGS_MISSING: &str = "missing";
 pub const HARNESS_CURRENT: &str = "current";
 pub const HARNESS_PENDING: &str = "update pending";
 
-/// The most of a fact's reason an `Unknown` verdict carries, on one line (gen3 line 57).
 pub const UNKNOWN_WHY_CHARS: usize = 200;
 
-/// The provider-error labels whose reason reads `Not listening` rather than beside an armed waiter
-/// (gen3 lines 44-46: `_PROVIDER_FAILURE + AGY_FAILURE_LABELS`).
 pub const PROVIDER_FAILURE_PREFIX: &str = "its last turn stopped on provider error ";
 pub const AGY_FAILURE_LABELS: [&str; 4] = [
     "NOT_FOUND (HTTP 404)",
@@ -75,7 +48,8 @@ pub const AGY_FAILURE_LABELS: [&str; 4] = [
     "UNAVAILABLE (HTTP 503)",
 ];
 
-/// The turn states that are an ENDING (gen3 line 42).
+pub const REPEATING_API_ERROR_PREFIX: &str = "its last turns ended on a repeating API error (";
+
 pub const ENDED_TURNS: [&str; 2] = [TURN_BETWEEN, TURN_ERRORED];
 
 pub const INTERRUPTED: &str = "its last turn was interrupted at its pane";
@@ -96,11 +70,81 @@ fn is_provider_failure(reason: &str) -> bool {
     })
 }
 
-/// One seat's facts, every field a measured [`Fact`] (gen3 `Facts`, lines 50-54).
-///
-/// Defaults match gen3's namedtuple: the last four facts (park, hookless, archived, coordinator) are
-/// a measured `false` — a seat with no park, archive or coordinator record is the ordinary case —
-/// and every other fact is `Unknown`.
+fn is_repeating_api_error(reason: &str) -> bool {
+    reason.starts_with(REPEATING_API_ERROR_PREFIX)
+}
+
+pub fn api_error_signature(text: &str) -> String {
+    const ID_LABELS: [&str; 9] = [
+        "request_id", "request-id", "req_id", "trace_id", "trace-id",
+        "correlation_id", "call_id", "event_id", "id",
+    ];
+    const ID_PREFIXES: [&str; 6] = ["req_", "msg_", "chatcmpl-", "cmpl-", "resp_", "trace_"];
+
+    fn is_uuid(s: &str) -> bool {
+        let b = s.as_bytes();
+        b.len() == 36
+            && b[8] == b'-'
+            && b[13] == b'-'
+            && b[18] == b'-'
+            && b[23] == b'-'
+            && b.iter().enumerate().all(|(i, &c)| {
+                matches!(i, 8 | 13 | 18 | 23) || c.is_ascii_hexdigit()
+            })
+    }
+
+    fn is_iso_ts(s: &str) -> bool {
+        let b = s.as_bytes();
+        b.len() >= 19
+            && b[4] == b'-'
+            && b[7] == b'-'
+            && (b[10] == b't' || b[10] == b'T')
+            && b[13] == b':'
+            && b[16] == b':'
+            && b[..4].iter().all(u8::is_ascii_digit)
+    }
+
+    let lowered = text.to_ascii_lowercase();
+    let tokens: Vec<&str> = lowered.split_whitespace().collect();
+    let mut out: Vec<String> = Vec::with_capacity(tokens.len());
+    let mut skip_next = false;
+    for tok in tokens {
+        if skip_next {
+            skip_next = false;
+            out.push("<id>".to_owned());
+            continue;
+        }
+        let trimmed = tok.trim_matches(|c: char| !c.is_ascii_alphanumeric() && !matches!(c, '_' | '-' | ':' | '='));
+        if let Some((k, v)) = trimmed.split_once('=').or_else(|| trimmed.split_once(':')) {
+            let key = k.trim_matches(|c: char| !c.is_ascii_alphanumeric() && !matches!(c, '_' | '-'));
+            if ID_LABELS.contains(&key) {
+                if v.is_empty() {
+                    out.push(format!("{key}:"));
+                    skip_next = true;
+                } else {
+                    out.push(format!("{key}:<id>"));
+                }
+                continue;
+            }
+        }
+        if ID_LABELS.contains(&trimmed) {
+            out.push(format!("{trimmed}:"));
+            skip_next = true;
+            continue;
+        }
+        if ID_PREFIXES.iter().any(|p| trimmed.starts_with(p) && trimmed.len() > p.len()) || is_uuid(trimmed) {
+            out.push("<id>".to_owned());
+            continue;
+        }
+        if is_iso_ts(trimmed) {
+            out.push("<ts>".to_owned());
+            continue;
+        }
+        out.push(tok.to_owned());
+    }
+    out.join(" ")
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Facts {
     pub retired: Fact,
@@ -151,8 +195,6 @@ impl Default for Facts {
     }
 }
 
-/// The classifier's answer (gen3 `Verdict`, line 55): the state word, the reason, the fact that could
-/// not be resolved (when the state is `Unknown`), and the audit trail of facts it examined.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Verdict {
     pub state: &'static str,
@@ -194,17 +236,11 @@ fn take<'a>(seen: &mut Vec<String>, name: &'static str, fact: &'a Fact) -> &'a F
 
 impl Facts {
     /// The rule, top-down, first match wins. Pure: no I/O, no clock, never panics on ordinary facts.
-    ///
-    /// Citations name gen3 `fleetd/seats/state.py` (`ce667d6876`) lines per branch.
     pub fn classify(&self) -> Verdict {
         let det = &self.details;
         let mut seen: Vec<String> = Vec::new();
-        // At most one entry: a line no instrument read, answered by a call the seat's own hooks saw
-        // (gen3 line 84).
         let mut unread_line: Option<String> = None;
 
-        // `at(state, reason)` (gen3 87-89): a decided verdict, appended with the unread-line note and
-        // taking the audit trail as it stands.
         macro_rules! at {
             ($state:expr, $reason:expr) => {{
                 let mut reason: String = $reason;
@@ -225,7 +261,6 @@ impl Facts {
             }};
         }
 
-        // `unknown(name)` (gen3 78-83): the state is Unknown, the fact named, the audit as it stands.
         macro_rules! unresolved {
             ($name:expr) => {{
                 let why = one_line(det.get($name).map(String::as_str).unwrap_or(""));
@@ -248,7 +283,6 @@ impl Facts {
             }};
         }
 
-        // retired (gen3 91-94)
         if unread(take(&mut seen, "retired", &self.retired)) {
             return unresolved!("retired");
         }
@@ -260,7 +294,6 @@ impl Facts {
                     .unwrap_or_else(|| "a retirement record stands".to_owned())
             );
         }
-        // archived (gen3 95-98)
         if unread(take(&mut seen, "archived", &self.archived)) {
             return unresolved!("archived");
         }
@@ -272,7 +305,6 @@ impl Facts {
                     .unwrap_or_else(|| "an archive record stands".to_owned())
             );
         }
-        // park (gen3 99-102)
         if unread(take(&mut seen, "park", &self.park)) {
             return unresolved!("park");
         }
@@ -284,12 +316,10 @@ impl Facts {
                     .unwrap_or_else(|| "a seat wall park holds it".to_owned())
             );
         }
-        // program (gen3 103-122)
         if unread(take(&mut seen, "program", &self.program)) {
             return unresolved!("program");
         }
         if is_word(&self.program, NOT_RUNNING) {
-            // expected (gen3 106-113)
             if unread(take(&mut seen, "expected", &self.expected)) {
                 return unresolved!("expected");
             }
@@ -307,7 +337,6 @@ impl Facts {
                     );
                 }
             }
-            // saved / settings (gen3 114-122)
             if unread(take(&mut seen, "saved", &self.saved)) {
                 return unresolved!("saved");
             }
@@ -330,12 +359,10 @@ impl Facts {
                     .to_owned()
             );
         }
-        // paused (gen3 123-133)
         if unread(take(&mut seen, "paused", &self.paused)) {
             return unresolved!("paused");
         }
         if self.paused.truthy() {
-            // A standing pause whose coordinator has exited is Unattended, not Paused (gen3 125-133).
             if unread(take(&mut seen, "coordinator", &self.coordinator)) {
                 return unresolved!("coordinator");
             }
@@ -360,7 +387,6 @@ impl Facts {
                     .unwrap_or_else(|| "the owner paused it".to_owned())
             );
         }
-        // frozen, by truthiness BEFORE the unread check (gen3 134-137; `Unknown` is truthy).
         if self.frozen.truthy() {
             return at!(
                 FROZEN,
@@ -369,7 +395,6 @@ impl Facts {
                     .unwrap_or_else(|| "frozen in its turn on a dated wall".to_owned())
             );
         }
-        // coordinator (gen3 138-147)
         if self.coordinator.truthy() {
             if unread(take(&mut seen, "turn", &self.turn)) {
                 return unresolved!("turn");
@@ -392,11 +417,9 @@ impl Facts {
                 })
             );
         }
-        // frozen unread check (gen3 148-149)
         if unread(take(&mut seen, "frozen", &self.frozen)) {
             return unresolved!("frozen");
         }
-        // line (gen3 150-156): an answered call covers an unread line instrument, but not a refusal.
         if unread(take(&mut seen, "line", &self.line)) {
             if !is_true(take(&mut seen, "answered", &self.answered)) {
                 return unresolved!("line");
@@ -416,9 +439,7 @@ impl Facts {
                 }
             );
         }
-        // interrupted (gen3 8163df591252): classify-only detail; self.turn keeps the hooks' answer.
         if let Some(interrupted) = det.get("interrupted").filter(|s| !s.is_empty()) { return at!(NOT_LISTENING, interrupted.clone()); }
-        // turn (gen3 157-164)
         if unread(take(&mut seen, "turn", &self.turn)) {
             return unresolved!("turn");
         }
@@ -434,17 +455,15 @@ impl Facts {
         }
         if is_word(&self.turn, TURN_ERRORED) {
             if let Some(detail) = det.get("turn") {
-                if is_provider_failure(detail) {
+                if is_provider_failure(detail) || is_repeating_api_error(detail) {
                     return at!(NOT_LISTENING, detail.clone());
                 }
             }
         }
-        // listener (gen3 165-173)
         if unread(take(&mut seen, "listener", &self.listener)) {
             return unresolved!("listener");
         }
         if is_word(&self.listener, LISTENER_ARMED) {
-            // An API-error ending is named beside the waiter, never instead of it (gen3 168-173).
             let mut said = det.get("listener").cloned();
             if is_word(&self.turn, TURN_ERRORED) {
                 if let Some(detail) = det.get("turn") {
@@ -463,15 +482,12 @@ impl Facts {
                 format!("between turns, and a message wakes it by itself{suffix}")
             );
         }
-        // an errored turn with no waiter (gen3 174-176)
         if is_word(&self.turn, TURN_ERRORED) {
             return at!(
                 NOT_LISTENING,
                 turn_detail("its last turn ended on an API error, not a completion", det)
             );
         }
-        // hookless (gen3 177-181; 0bc7bfc1da82: a seat whose pane's box the typer cannot read is reached by no pane line
-        // either, so that reason leads and the state word stays).
         if is_true(&self.hookless) {
             return at!(
                 NOT_LISTENING,
@@ -481,7 +497,6 @@ impl Facts {
         if let Some(broken) = det.get("beaconless") {
             return at!(NOT_LISTENING, broken.clone());
         }
-        // gen3 182
         at!(
             NOT_LISTENING,
             "between turns, and nothing wakes it by itself".to_owned()
@@ -489,7 +504,6 @@ impl Facts {
     }
 }
 
-/// `_wake_note(facts)` (gen3 lines 60-66): a suffix describing what a wake would restore.
 fn wake_note(facts: &Facts) -> String {
     if is_true(&facts.saved) && is_word(&facts.settings, SETTINGS_KEPT) {
         return "; saved with its settings kept, so a wake restores it exactly".to_owned();
@@ -513,11 +527,10 @@ fn turn_detail(base: &str, det: &BTreeMap<String, String>) -> String {
 
 const CLAUDE_PROMPT: char = '\u{276f}';
 fn is_rule_row(row: &str) -> bool { row.trim().starts_with("\u{2500}\u{2500}\u{2500}") }
-fn is_spinner_glyph(c: char) -> bool {
+pub(crate) fn is_spinner_glyph(c: char) -> bool {
     ('\u{2800}'..='\u{28ff}').contains(&c) || matches!(c, '\u{00b7}' | '\u{2722}' | '\u{2733}' | '\u{2736}' | '\u{273b}' | '\u{273d}')
 }
 
-/// gen3 `state.py::interrupted_screen(tail, pattern, within)` (6cf67e2d6335 + 8163df591252).
 pub fn interrupted_screen(tail: &str, pattern: &str, within: usize) -> Option<String> {
     if within == 0 || pattern.is_empty() { return None; }
     let rx = fleetd_infra::regex::python(pattern).ok()?;
@@ -542,7 +555,6 @@ pub fn interrupted_needs_tail(harness: &str, turn: &Fact, patterns: &[String], w
             .any(|(h, p)| h.trim() == harness && !p.trim().is_empty())
 }
 
-/// gen3 `state.py::Seats.interrupted` (8163df591252): classify-only detail; never mutates `turn`.
 pub fn interrupted_detail(harness: &str, turn: &Fact, turn_why: &str, tail: Option<&str>, patterns: &[String], within: usize) -> Option<String> {
     if !(unread(turn) || is_word(turn, TURN_MID)) { return None; }
     let pattern = patterns.iter().filter_map(|w| w.split_once('=')).filter(|(h, p)| h.trim() == harness && !p.trim().is_empty()).map(|(_, p)| p.trim()).next_back()?;

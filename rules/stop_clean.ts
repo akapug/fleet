@@ -27,14 +27,71 @@ export const descriptor: RungDescriptor = {
     "stop.context",
     "chat.inbox",
     "chat.beacon",
+    "stop.mood",
     "stop.held",
     "stop.away",
     "stop.reply_data",
     "stop.sensor",
     "stop.paused",
   ],
-  effects: ["stopreply_latch", "inbox_latch", "beacon_latch"],
+  effects: [
+    "stopreply_latch",
+    "inbox_latch",
+    "beacon_latch",
+    "mood_latch",
+    "hooktext_teach",
+    "keeper_nag_mark",
+    "record_event",
+  ],
 };
+
+interface HelperNag {
+  readonly hold: string;
+  readonly seat: string;
+  readonly session: string | null;
+  readonly count: number;
+}
+
+interface StopContextExt {
+  readonly stop_hook_active: boolean;
+  readonly native_enabled: boolean;
+  readonly store_ok: boolean;
+  readonly store_reason: string | null;
+  readonly seat: string | null;
+  readonly seat_error: string | null;
+  readonly session: string | null;
+  readonly primary_room: string;
+  readonly keeping: boolean;
+  readonly delivery_held: boolean;
+  readonly phase_drain: boolean;
+  readonly inbox_enabled: boolean;
+  readonly beacon_enabled: boolean;
+  readonly unseated_taught: boolean;
+  readonly inbox_taught: boolean;
+  readonly beacon_taught: boolean;
+  readonly has_last_assistant_message: boolean;
+  readonly last_assistant_message: string | null;
+  readonly last_assistant_message_truncated: boolean;
+  readonly away_ending_applicable: boolean;
+  readonly away_ending_mode: string;
+  readonly away_ending_enforced: boolean;
+  readonly away_turn_marker: string;
+  readonly away_owner_door: boolean;
+  readonly sensor_stop_block_enabled: boolean;
+  readonly paused_guard_enabled: boolean;
+  readonly stop_line_chars?: number;
+  readonly helper_nag?: HelperNag | null;
+}
+
+function overBudget(text: string, limit: number): number {
+  let worst = 0;
+  const lines = text.split(/\r?\n/);
+  for (let i = 0; i < lines.length; i++) {
+    const past = Array.from(lines[i]).length - limit;
+    if (past > worst) worst = past;
+  }
+  return worst;
+}
 
 function shortOf(kind: string): string | null {
   if (kind === "inbox") return HOOKTEXT_SHORT_INBOX;
@@ -269,12 +326,7 @@ function resolveReply(
   return { hold, effect };
 }
 
-// The Stop that ends a turn a Stop hook kept going (Claude Code's `stop_hook_active`). gen3 (stop_clean.py:110) passed it
-// unread; every check still passes here except the beacon: a waiter armed after the hold that has already exited (a wait
-// rings at once while a row waits) leaves the seat deaf, and chat.beacon's latch holds that once per new arm, so a seat
-// that arms nothing since is not held again (fleet-rebuild-qwen 12-12 16:39Z, deaf 14 min). A beacon that cannot be read
-// passes, as before.
-function reStop(ctx: Facts, host: Host): Verdict {
+function reStop(ctx: StopContextExt, host: Host): Verdict {
   if (
     ctx.seat === null || ctx.seat_error !== null || !ctx.native_enabled || !ctx.store_ok ||
     ctx.keeping || !ctx.beacon_enabled || ctx.delivery_held || ctx.phase_drain
@@ -283,22 +335,26 @@ function reStop(ctx: Facts, host: Host): Verdict {
   }
   const beacon = host.fact("chat.beacon");
   if (beacon.status === "not_moved") return { kind: "abstain" };
-  const effects: Effect[] | undefined = beacon.latch ? [{ op: "beacon_latch", args: beacon.latch }] : undefined;
+  const effects: Effect[] = beacon.latch ? [{ op: "beacon_latch", args: beacon.latch }] : [];
   if (beacon.hold !== null) {
+    const stopLimit = typeof ctx.stop_line_chars === "number" ? ctx.stop_line_chars : 300;
     return {
       kind: "refuse",
-      reason: formatHeld([["beacon", beacon.hold]], ctx.inbox_taught, ctx.beacon_taught),
+      reason: formatHeld([["beacon", beacon.hold]], ctx.inbox_taught, ctx.beacon_taught, ctx.session, stopLimit, effects),
       name: "stop-ending",
-      effects,
+      effects: effects.length > 0 ? effects : undefined,
     };
   }
-  return { kind: "abstain", effects };
+  return { kind: "abstain", effects: effects.length > 0 ? effects : undefined };
 }
 
 function formatHeld(
   items: readonly (readonly [string, string])[],
   inboxTaught: boolean,
   beaconTaught: boolean,
+  session: string | null,
+  stopLineChars: number,
+  effects: Effect[],
 ): string {
   const lines: string[] = [];
   const pulls: string[] = [];
@@ -306,6 +362,13 @@ function formatHeld(
     const kind = items[i][0];
     const raw = items[i][1];
     const line = raw.startsWith(TAG) ? raw.slice(TAG.length) : raw;
+    const past = overBudget(line, stopLineChars);
+    if (past > 0) {
+      effects.push({
+        op: "record_event",
+        args: { name: `hooktext.over-budget:${kind}:${past} chars past hooktext.stop_line_chars` },
+      });
+    }
     lines.push(items.length === 1 ? line : `${i + 1}. ${line}`);
     const text = shortOf(kind);
     if (text !== null) {
@@ -314,6 +377,12 @@ function formatHeld(
         pulls.push(kind);
       } else {
         lines.push(`   ${text}`);
+        if (session) {
+          effects.push({
+            op: "hooktext_teach",
+            args: { session, kind, home: null },
+          });
+        }
       }
     }
   }
@@ -325,7 +394,7 @@ function formatHeld(
 }
 
 export function judge(_facts: Facts, host: Host): Verdict {
-  const ctx = host.fact("stop.context");
+  const ctx: StopContextExt = host.fact("stop.context");
   if (ctx.stop_hook_active) return reStop(ctx, host);
 
   if (ctx.native_enabled && !ctx.store_ok) {
@@ -336,7 +405,10 @@ export function judge(_facts: Facts, host: Host): Verdict {
   }
   if (ctx.seat === null) {
     if (ctx.unseated_taught) return { kind: "abstain" };
-    return { kind: "note", text: STOP_UNSEATED_NOTE };
+    const teachEffects: Effect[] | undefined = ctx.session
+      ? [{ op: "hooktext_teach", args: { session: ctx.session, kind: "stop-unseated", home: null } }]
+      : undefined;
+    return { kind: "note", text: STOP_UNSEATED_NOTE, effects: teachEffects };
   }
   if (!ctx.native_enabled) {
     return { kind: "cannot_decide", why: "not_moved:stop-clean.native" };
@@ -417,6 +489,14 @@ export function judge(_facts: Facts, host: Host): Verdict {
     if (beacon.hold !== null) blocks.push(["beacon", beacon.hold]);
     if (beacon.latch) effects.push({ op: "beacon_latch", args: beacon.latch });
   }
+  if (!ctx.keeping) {
+    const mood = host.fact("stop.mood");
+    if (mood.status === "not_moved") {
+      return { kind: "cannot_decide", why: `not_moved:${mood.reason ?? "stop.mood"}` };
+    }
+    if (mood.hold !== null) blocks.push(["mood", mood.hold]);
+    if (mood.latch) effects.push({ op: "mood_latch", args: mood.latch });
+  }
 
   // Order matches Python `stop_clean.py`: inbox, beacon, away, reply, sensor, paused.
   const allBlocks: Array<readonly [string, string]> = [...blocks];
@@ -426,9 +506,11 @@ export function judge(_facts: Facts, host: Host): Verdict {
     }
   }
 
+  let refuseReason: string | null = null;
+  let refuseName = "";
   if (allBlocks.length > 0) {
-    const name = blocks.length > 0
-      ? (blocks.some(([k]) => k === "inbox") ? "stop-inbox" : "stop-ending")
+    refuseName = blocks.length > 0
+      ? (blocks.some(([k]) => k === "inbox") ? "stop-inbox" : blocks.some(([k]) => k === "mood") ? "stop-mood" : "stop-ending")
       : allBlocks.some(([k]) => k === "away")
         ? "stop-ending"
         : allBlocks.some(([k]) => k === "reply")
@@ -436,17 +518,35 @@ export function judge(_facts: Facts, host: Host): Verdict {
           : allBlocks.some(([k]) => k === "paused")
             ? "stop-paused"
             : "stop-sensor";
+    const stopLimit = typeof ctx.stop_line_chars === "number" ? ctx.stop_line_chars : 300;
+    refuseReason = formatHeld(allBlocks, ctx.inbox_taught, ctx.beacon_taught, ctx.session, stopLimit, effects);
+  } else {
+    const held = host.fact("stop.held");
+    if (held.status === "not_moved") {
+      return { kind: "cannot_decide", why: `not_moved:${held.reason ?? "stop.held"}` };
+    }
+    if (!ctx.keeping && ctx.helper_nag && ctx.helper_nag.hold) {
+      if (ctx.helper_nag.session) {
+        effects.push({
+          op: "keeper_nag_mark",
+          args: {
+            seat: ctx.helper_nag.seat,
+            session: ctx.helper_nag.session,
+            count: ctx.helper_nag.count,
+          },
+        });
+      }
+      refuseReason = ctx.helper_nag.hold;
+      refuseName = "keeper";
+    }
+  }
+  if (refuseReason !== null) {
     return {
       kind: "refuse",
-      reason: formatHeld(allBlocks, ctx.inbox_taught, ctx.beacon_taught),
-      name,
+      reason: refuseReason,
+      name: refuseName,
       effects: effects.length > 0 ? effects : undefined,
     };
-  }
-
-  const held = host.fact("stop.held");
-  if (held.status === "not_moved") {
-    return { kind: "cannot_decide", why: `not_moved:${held.reason ?? "stop.held"}` };
   }
   return { kind: "abstain", effects: effects.length > 0 ? effects : undefined };
 }

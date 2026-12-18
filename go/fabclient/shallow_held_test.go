@@ -1,8 +1,5 @@
 package fabclient_test
 
-// Teeth for gen3 3e9ac36f688b's client half (client/internal/fabd/git.go ShallowSafe/heldOrSnapshot,
-// fabd/client.py ship_tip): a shallow checkout's tip fabd already holds ships as itself; one fabd lacks, or an
-// unanswered ask, ships the parentless snapshot; a full checkout asks nothing.
 
 import (
 	"errors"
@@ -12,7 +9,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/akapug/fleet-gen5/go/fabclient"
+	"github.com/akapug/fleet/go/fabclient"
 )
 
 func gitT(t *testing.T, dir string, args ...string) string {

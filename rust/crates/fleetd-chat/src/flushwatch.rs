@@ -1,28 +1,3 @@
-//! The journal flush's resident pass and its durability watchdog, moved from gen 1 `fleet chat log-flush` and its
-//! timer (gen3 fleetd/chatread/flushwatch.py `Pass`, `flush_outcome`, `flush_watchdog`, `Delivery`, `Ticker`).
-//! The front mounts it on duty 5's clock as `timer:pass:chat-flush`; this module holds the whole of the pass's
-//! work and the front's body only arms the interval.
-//!
-//! What is here is gen3's durability half: while this boot owes the live bus its restore (`Pass::with_restore`, the
-//! sentinel absent) one pass first puts the rooms back from the journal (`rotate_flush::restore_journal`), then it runs
-//! `rotate_flush::log_flush`, then the RAM room window
-//! (`chat.room_window_s` over `rotate_flush::window_retention`, journal-proven by the marks the flush just
-//! advanced), records the outcome in `.state/chat-flush-health.json` under the fleet global dir, and pages the
-//! live integrator (or `chat.alerts_room`) from the second consecutive failure, again each time the streak
-//! doubles or the state worsens to failed, and a RESTORED line on the first ok after one.
-//!
-//! NOT here, each named rather than silent:
-//! - The signing watchdog (`signing_watchdog`, `sign_plan`, `sign_delivered`): gen3's census
-//!   (`chatread/signing.py` `with_census`/`transport_status`/`_census_or_unknown`), its `.sign-alarm.json`
-//!   state and `chatnode.signing_delivery_lease_ms` are not ported, so a pass never pages on signing and
-//!   never writes `.sign-alarm.json`.
-//! - gen3's flusher also reports `lifecycle_down` and `flush_state_unlocked`; gen5's `rotate_flush::log_flush`
-//!   now isolates failing/torn rooms per room (`quarantined`, `stranded_rows`, `flushed_rooms`, `isolated`),
-//!   so `flush_outcome` answers `ok`, `degraded`, `failed` or `off`, while `lifecycle_down` and
-//!   `flush_state_unlocked` stay absent.
-//! - The scoped `--room` repair: gen5's `rotate_flush::log_flush` flushes every room (no room filter), so
-//!   [`Pass::run`] is the watched fleet run only; `chat.log_flush --room` stays the op's own answer.
-//! - The node path's hold watchdog and FLEET_LANDER, as gen3 leaves them out.
 
 use crate::agreement;
 use crate::names;
@@ -36,7 +11,7 @@ use crate::settings::Settings;
 use crate::store::{dm_room, slug, ChatStore};
 use crate::wait::WakePlane;
 use serde_json::{json, Map, Value};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -46,13 +21,31 @@ pub const ALERTS_ROOM_KEY: &str = "chat.alerts_room";
 pub const INTERVAL_KEY: &str = "chat.log_flush_interval_s";
 pub const FIRST_KEY: &str = "chat.log_flush_first_s";
 pub const BOOT_FIRST_KEY: &str = "chat.boot_restore_first_s";
-/// gen3 Ticker.FLOOR_S: the re-arm when the interval setting is off or unreadable.
+const SIGNING_LEASE_KEY: &str = "chatnode.signing_delivery_lease_ms";
+const SIGNING_LEASE_MAX_MS: u64 = 60_000;
+
+/// Bounded hold/alarm delivery reservation lease in ms (`chatnode.signing_delivery_lease_ms`).
+/// Positive catalog overrides may shorten, never extend, the 60 s default; finite positive
+/// `FLEET_CHAT_SIGNING_DELIVERY_LEASE_S` env takes precedence when provided.
+pub(crate) fn signing_delivery_lease_ms(settings: &Settings, env_override: Option<&str>) -> u64 {
+    if let Some(secs) = env_override
+        .and_then(|raw| raw.trim().parse::<f64>().ok())
+        .filter(|v| v.is_finite() && *v > 0.0)
+    {
+        return ((secs * 1000.0).round() as u64).max(1);
+    }
+    let configured = settings.int(SIGNING_LEASE_KEY);
+    if configured > 0 {
+        (configured as u64).clamp(1, SIGNING_LEASE_MAX_MS)
+    } else {
+        SIGNING_LEASE_MAX_MS
+    }
+}
 pub const FLOOR_S: f64 = 60.0;
 const FLUSH_ALERT_STREAK: i64 = 2;
 const HEALTH: &str = ".state/chat-flush-health.json";
 const INTEGRATOR_SUFFIX: &str = "-integrator";
 
-/// gen3 signing._dur: the compact age the alert text prints.
 pub fn dur(seconds: f64) -> String {
     let s = seconds.max(0.0) as i64;
     for (cut, div, unit) in [(120i64, 1i64, "s"), (7200, 60, "m"), (172800, 3600, "h")] {
@@ -67,19 +60,29 @@ fn s_suffix(n: i64) -> &'static str {
     if n == 1 { "" } else { "s" }
 }
 
-/// gen3 `first_names`: the sorted names, capped, with a "+N more" tail.
-pub fn first_names(names: &BTreeSet<String>, cap: usize) -> String {
-    let got: Vec<&String> = names.iter().collect();
-    let mut out = got.iter().take(cap).map(|s| s.as_str()).collect::<Vec<_>>().join(", ");
-    if got.len() > cap {
-        out.push_str(&format!(" +{} more", got.len() - cap));
+/// How many refused rooms a flush's reason names, and how many characters of each room's own reason it keeps.
+const REFUSED_NAMED: usize = 3;
+const REFUSED_REASON_CHARS: usize = 120;
+
+/// The refused rooms with each one's reason (`dm-x: DM redirect cycle: dm-x`), the first [`REFUSED_NAMED`] by name with a "+N more" tail, each reason cut to [`REFUSED_REASON_CHARS`] on one line.
+pub fn refused_rooms(quarantined: &BTreeMap<String, String>) -> String {
+    let mut out = quarantined
+        .iter()
+        .take(REFUSED_NAMED)
+        .map(|(room, why)| {
+            let why: String = fleetd_infra::text::dsan(why).split_whitespace().collect::<Vec<_>>().join(" ");
+            let cut: String = why.chars().take(REFUSED_REASON_CHARS).collect();
+            let more = if cut.len() < why.len() { "…" } else { "" };
+            if cut.is_empty() { room.clone() } else { format!("{room}: {cut}{more}") }
+        })
+        .collect::<Vec<_>>()
+        .join("; ");
+    if quarantined.len() > REFUSED_NAMED {
+        out.push_str(&format!(" +{} more", quarantined.len() - REFUSED_NAMED));
     }
     out
 }
 
-/// gen3 `flush_outcome`: one run -> (state, reason): ok, degraded, failed or off. `report` carries the
-/// keys gen3's flusher fills (`isolated`, `lifecycle_down`, `quarantined`, `flushed_rooms`,
-/// `stranded_rows`, `flush_state_unlocked`); `appended` is the row count or a negative refusal.
 pub fn flush_outcome(appended: Option<i64>, error: Option<&str>, report: &Map<String, Value>) -> (String, String) {
     if let Some(e) = error {
         return ("failed".into(), format!("log-flush raised: {}", if e.is_empty() { "error" } else { e }));
@@ -93,16 +96,21 @@ pub fn flush_outcome(appended: Option<i64>, error: Option<&str>, report: &Map<St
     if let Some(down) = report.get("lifecycle_down").and_then(Value::as_str).filter(|d| !d.is_empty()) {
         return ("failed".into(), format!("meld lifecycle leg DOWN ({down}) — no meld room can be mirrored while it is"));
     }
-    let quarantined: BTreeSet<String> = report
+    let quarantined: BTreeMap<String, String> = report
         .get("quarantined")
         .and_then(Value::as_object)
-        .map(|m| m.keys().cloned().collect())
+        .map(|m| m.iter().map(|(room, why)| (room.clone(), why.as_str().unwrap_or("").to_owned())).collect())
         .unwrap_or_default();
     let flushed = report.get("flushed_rooms").and_then(Value::as_i64).unwrap_or(0);
     if !quarantined.is_empty() && flushed == 0 {
         return (
             "failed".into(),
-            format!("all {} room{} refused — nothing reached disk", quarantined.len(), s_suffix(quarantined.len() as i64)),
+            format!(
+                "all {} room{} refused ({}) — nothing reached disk",
+                quarantined.len(),
+                s_suffix(quarantined.len() as i64),
+                refused_rooms(&quarantined)
+            ),
         );
     }
     if !quarantined.is_empty() {
@@ -113,7 +121,7 @@ pub fn flush_outcome(appended: Option<i64>, error: Option<&str>, report: &Map<St
                 "{} room{} refused ({}) — {} row{} stranded in RAM",
                 quarantined.len(),
                 s_suffix(quarantined.len() as i64),
-                first_names(&quarantined, 3),
+                refused_rooms(&quarantined),
                 stranded,
                 s_suffix(stranded)
             ),
@@ -128,7 +136,6 @@ pub fn flush_outcome(appended: Option<i64>, error: Option<&str>, report: &Map<St
     ("ok".into(), String::new())
 }
 
-/// gen3 `flush_alert_text`.
 pub fn flush_alert_text(st: &Map<String, Value>, now: f64, chat_dir: &Path) -> String {
     let since = st.get("since").and_then(Value::as_f64);
     let streak = st.get("streak").and_then(Value::as_i64).unwrap_or(0);
@@ -152,9 +159,6 @@ pub fn flush_alert_text(st: &Map<String, Value>, now: f64, chat_dir: &Path) -> S
     )
 }
 
-/// gen3 `flush_watchdog`: record one flush outcome and deliver an alert from the second failure in a row, again each
-/// time the streak doubles or the state worsens to failed, and a RESTORED line on the first ok after one. The
-/// alerted mark is written only when it landed. `deliver(text, who) -> bool` is the room leg's proof.
 pub fn flush_watchdog(
     appended: Option<i64>,
     report: &Map<String, Value>,
@@ -164,7 +168,9 @@ pub fn flush_watchdog(
     now: f64,
     chat_dir: &Path,
 ) -> Map<String, Value> {
-    let (state, reason) = flush_outcome(appended, error, report);
+    let (state, raw_reason) = flush_outcome(appended, error, report);
+    let settings_root = chat_dir.parent().unwrap_or(chat_dir);
+    let reason = crate::names::safe_reason(&crate::settings::Settings::new(settings_root), &raw_reason);
     if state == "off" {
         let mut out = Map::new();
         out.insert("state".into(), json!(state));
@@ -175,8 +181,6 @@ pub fn flush_watchdog(
         out.insert("recovered".into(), json!(false));
         return out;
     }
-    // gen3 pk.read_json(health_path, {}): a missing or malformed file reads as no prior state. Read through
-    // fleetd-infra's no-follow read, as every new raw read must (checks/fail-open-reads; Devin 4e5c2e2c9).
     let prior: Map<String, Value> = fleetd_infra::fs::read_regular(health_path)
         .ok()
         .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
@@ -257,10 +261,6 @@ pub fn flush_watchdog(
     out
 }
 
-/// gen3 `posttime.integrator_seat`: (seat, why-none). The roster's configured `seats.integrator_seat` when it
-/// holds a row, else the one live seat named `*-integrator`; never a guess. `seats.integrator_seat` is another
-/// product's catalog key, read as an override (`Settings::foreign`); its shipped default is empty, which the
-/// suffix rule then covers, as gen3's does.
 pub fn integrator_seat(store: &ChatStore, settings: &Settings) -> (Option<String>, String) {
     let (rows, failed) = roster::roster_checked(store);
     let want = settings
@@ -297,9 +297,6 @@ pub fn integrator_seat(store: &ChatStore, settings: &Settings) -> (Option<String
     )
 }
 
-/// gen3 `Delivery.__call__`: deliver(text, who, key=None) -> True only when a live reader has it: a DM to the
-/// integrator counts when the roster says JOINED; otherwise the alarm goes addressed into `chat.alerts_room`,
-/// and only that row counts. `key` makes the row idempotent (`post.machine_row`'s keyed id). Never raises.
 pub fn deliver(store: &ChatStore, settings: &Settings, wake: &WakePlane, text: &str, who: &str, key: Option<&str>) -> bool {
     let (to, _why) = integrator_seat(store, settings);
     let mut membership = "ABSENT".to_string();
@@ -326,7 +323,6 @@ pub fn deliver(store: &ChatStore, settings: &Settings, wake: &WakePlane, text: &
     post::machine_row(store, &room, who, &body, seed.as_ref(), key).is_ok()
 }
 
-/// The report keys `rotate_flush::log_flush` fills, as gen3's flusher report names them.
 fn flush_report(rep: &FlushReport) -> Map<String, Value> {
     let mut m = Map::new();
     m.insert("flushed_rooms".into(), json!(rep.rooms_ok));
@@ -342,14 +338,6 @@ fn flush_report(rep: &FlushReport) -> Map<String, Value> {
     m
 }
 
-/// gen3 `rotate.sweep` over `window_retention`: every room at or over `chat.room_size_cap_bytes` gets the
-/// `chat.room_window_s` cut, journal-proven by the marks. `keep_last` is the count from the first in-window
-/// (or unparseable-stamp) row on — gen3's `_window_cut` keeps it and everything after; standing rooms,
-/// quarantined rooms and unreadable rooms are left whole, as gen3's `retain`/`sweep` leave them.
-/// -> (rooms cut, rooms looked at, a raise's text).
-/// Stream only the leading expired prefix of `path` using `fleetd_infra::lines::Lines`, stopping at
-/// the first decodable row not provably older than `floor` (gen3 `_window_cut`).
-///
 /// Returns `Ok((expired_rows, cut_byte))` where `cut_byte` is an exact byte offset (or conservative
 /// upper bound when blank/unparseable lines precede the cut) for the prefix that `window_retention`
 /// could drop. When `expired_rows == 0` or `cut_byte < chat.room_window_min_drop_bytes`, the sweep
@@ -464,18 +452,13 @@ pub struct PassOut {
     pub rooms_cut: usize,
 }
 
-/// gen3 `Pass`: one watched `fleet chat log-flush` — the timer's run. `chat.log_flush --room R`'s scoped
-/// repair is not this pass (module doc: `log_flush` has no room filter yet).
 pub struct Pass<'a> {
     pub store: &'a ChatStore,
     pub settings: &'a Settings,
     pub wake: &'a WakePlane,
     pub global_dir: &'a Path,
     lock: Mutex<()>,
-    /// A restore is bound: the front binds one for the live bus only (gen3 compose.py `restore=... if live_bus`), so a
-    /// scratch bus is never rebuilt behind its owner's back; `fleet chat restore-journal` restores one by hand.
     restore_bound: bool,
-    /// The failed restores this boot has spent before this pass (gen3 `Flusher.restore_attempts`).
     restore_attempts: i64,
 }
 
@@ -491,7 +474,6 @@ impl<'a> Pass<'a> {
         self
     }
 
-    /// gen3 `Flusher.restore_owed`: a restore is bound and the tmpfs wipe took the `.restored-this-boot` sentinel.
     pub fn restore_owed(&self) -> bool {
         self.restore_bound && !self.store.restored_sentinel().exists()
     }
@@ -500,8 +482,6 @@ impl<'a> Pass<'a> {
         self.global_dir.join(HEALTH)
     }
 
-    /// gen3 `Pass.run`: one pass at a time — the timer's and a verb's would each count the same check into
-    /// the streak.
     pub fn run(&self, now: f64) -> PassOut {
         let _one = self.lock.lock().unwrap_or_else(|e| e.into_inner());
         self.run_locked(now)
@@ -511,12 +491,13 @@ impl<'a> Pass<'a> {
         let mut out = PassOut::default();
         let mut report = Map::new();
         let health_path = self.health_path();
+        let _lease_ms = signing_delivery_lease_ms(
+            self.settings,
+            std::env::var("FLEET_CHAT_SIGNING_DELIVERY_LEASE_S").ok().as_deref(),
+        );
         let deliver = |t: &str, w: &str| deliver(self.store, self.settings, self.wake, t, w, None);
         let chat_dir = self.store.chat_dir.clone();
 
-        // A boot that still owes the journal restore does it before the first flush (gen3 Flusher.restored: a refused
-        // restore retries next pass, nothing flushed out of a half-restored bus, up to chat.auto_restore_max_attempts;
-        // then the sentinel is stamped and the refusal paged as a failed run).
         if self.restore_owed() {
             let attempt = self.restore_attempts + 1;
             let max = self.settings.int("chat.auto_restore_max_attempts").max(1);
@@ -607,11 +588,7 @@ impl<'a> Pass<'a> {
                 for (k, v) in flush_report(&rep) {
                     report.insert(k, v);
                 }
-                // A refused flush (a scratch bus over the live journal) is gen3's negative append: the watchdog reads off.
                 let n = if rep.isolated.is_some() { -1 } else { rep.rows_flushed as i64 };
-                // THE RAM ROOM WINDOW, right after the marks advanced (gen3 Pass._run): a row older than
-                // `chat.room_window_s` leaves the /dev/shm room once the journal holds it. A window that
-                // raised is a note, never the flush's verdict.
                 match room_window_sweep(self.store, self.settings, now, &rep.quarantined) {
                     Ok((cut, _looked)) => {
                         out.rooms_cut = cut;
@@ -654,14 +631,11 @@ impl<'a> Pass<'a> {
         i.is_finite() && i > 0.0
     }
 
-    /// gen3 `Ticker`'s interval: `chat.log_flush_interval_s`, re-checked at the floor while it is off.
     pub fn interval_s(&self) -> f64 {
         let i = self.settings.number(INTERVAL_KEY);
         if i.is_finite() && i > 0.0 { i } else { FLOOR_S }
     }
 
-    /// gen3 Ticker's first delay, read once at compose: `chat.boot_restore_first_s` while this boot still
-    /// owes the restore (the sentinel absent), else `chat.log_flush_first_s`.
     pub fn first_delay_s(&self) -> f64 {
         let v = self.settings.number(if self.restore_owed() { BOOT_FIRST_KEY } else { FIRST_KEY });
         if v.is_finite() && v >= 0.0 { v } else { 0.0 }
@@ -677,7 +651,7 @@ mod tests {
     }
 
     #[test]
-    fn flush_outcome_maps_gen3s_states() {
+    fn flush_outcome_maps_priors_states() {
         assert_eq!(flush_outcome(Some(3), None, &report()), ("ok".into(), String::new()));
         assert_eq!(
             flush_outcome(None, Some("boom"), &report()),
@@ -698,6 +672,21 @@ mod tests {
         let (st, why) = flush_outcome(Some(0), None, &r);
         assert_eq!(st, "degraded");
         assert!(why.contains("2 rooms refused") && why.contains("7 rows stranded"), "{why}");
+        // Each refused room is said with its own reason, bounded.
+        let mut r = report();
+        r.insert("quarantined".into(), json!({"dm-x-1": "DM redirect cycle: dm-x-1", "main": format!("torn rows: 3 {}", "z".repeat(400))}));
+        r.insert("flushed_rooms".into(), json!(1));
+        let (st, why) = flush_outcome(Some(0), None, &r);
+        assert_eq!(st, "degraded");
+        assert!(why.contains("2 rooms refused (dm-x-1: DM redirect cycle: dm-x-1; main: torn rows: 3 z"), "{why}");
+        assert!(why.len() < 400, "a room's reason is bounded: {} chars", why.len());
+        r.insert("flushed_rooms".into(), json!(0));
+        assert!(flush_outcome(Some(0), None, &r).1.contains("dm-x-1: DM redirect cycle"), "the all-refused reason names why too");
+        let many: Map<String, Value> = (0..5).map(|i| (format!("r{i}"), json!("x"))).collect();
+        let mut r = report();
+        r.insert("quarantined".into(), Value::Object(many));
+        r.insert("flushed_rooms".into(), json!(1));
+        assert!(flush_outcome(Some(0), None, &r).1.contains("r2: x +2 more"));
         let mut r = report();
         r.insert("flush_state_unlocked".into(), json!("busy"));
         assert_eq!(flush_outcome(Some(1), None, &r).0, "degraded");
@@ -756,7 +745,7 @@ mod tests {
     }
 
     #[test]
-    fn dur_matches_gen3s_buckets() {
+    fn dur_matches_priors_buckets() {
         assert_eq!(dur(5.0), "5s");
         assert_eq!(dur(300.0), "5m");
         assert_eq!(dur(10_000.0), "2h");
@@ -979,6 +968,31 @@ mod tests {
             sub_delta < 1_024 * 1_024,
             "4 flush passes on {sub_bytes} B room with sub-min_drop old prefix read {sub_delta} B (expected < 1 MiB)"
         );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn signing_delivery_lease_ms_clamps_catalog_and_honours_env_override() {
+        let dir = std::env::temp_dir().join(format!("g5-chat-lease-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let settings = Settings::new(&dir);
+
+        assert_eq!(signing_delivery_lease_ms(&settings, None), 60_000);
+
+        fs::write(dir.join("settings.json"), r#"{"chatnode.signing_delivery_lease_ms": 15000}"#).unwrap();
+        assert_eq!(signing_delivery_lease_ms(&settings, None), 15_000);
+
+        // Catalog override above 60s never extends the 60s ceiling.
+        fs::write(dir.join("settings.json"), r#"{"chatnode.signing_delivery_lease_ms": 120000}"#).unwrap();
+        assert_eq!(signing_delivery_lease_ms(&settings, None), 60_000);
+
+        // Finite positive env override takes precedence, including fractions.
+        assert_eq!(signing_delivery_lease_ms(&settings, Some("2.5")), 2_500);
+        // Invalid env falls back to catalog.
+        fs::write(dir.join("settings.json"), r#"{"chatnode.signing_delivery_lease_ms": 12000}"#).unwrap();
+        assert_eq!(signing_delivery_lease_ms(&settings, Some("nope")), 12_000);
 
         let _ = fs::remove_dir_all(&dir);
     }

@@ -1,5 +1,3 @@
-//! Gen5 Duty 5 (`fleetd-bones`) Slice C3: goal, follow, asks, outbound, pausedwork,
-//! saiddone, retrocomplete, waits, leftovers, discards, and conflict passes.
 
 use crate::clock::{Body, Ctx, Outcome};
 use crate::kernel::{clock_hm, secs};
@@ -43,7 +41,6 @@ pub(crate) fn clip_str(text: &str, max_chars: usize) -> String {
     } else { collapsed.chars().take(max_chars).collect() }
 }
 
-// 1. goal (fleetd/bones/goal.py)
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum GateState {
     #[serde(rename = "OK")] Ok,
@@ -149,7 +146,6 @@ pub fn goal_carried_sources(checks: &[GoalCheck]) -> Vec<String> {
     set.into_iter().collect()
 }
 
-// 2. follows (fleetd/bones/follows.py)
 pub const FOLLOW_CLOSED: [&str; 2] = ["done", "abandoned"];
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -240,7 +236,6 @@ impl Body for FollowProjection {
     fn query(&self, args: &[String]) -> Option<Vec<String>> { Some(query_follows(&self.state, args)) }
 }
 
-// 3. asks (fleetd/bones/asks.py)
 pub const ASK_RETAIN_HORIZONS: f64 = 2.0;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -410,7 +405,6 @@ pub fn query_asks(state: &AsksState, args: &[String], now: f64, window_s: f64, h
     out
 }
 
-// 4. outbound (fleetd/bones/outbound.py)
 #[derive(Clone, Debug)]
 pub struct OutboundConfig {
     pub enabled: bool, pub due_min: f64, pub min_window_min: f64,
@@ -625,7 +619,6 @@ pub fn outbound_dm_text(rec: &OutboundAsk, target: &str, word: &str, age: &str, 
     )
 }
 
-// 5. pausedwork (fleetd/bones/pausedwork.py)
 pub const PAUSED_OPEN_STATUSES: [&str; 2] = ["open", "in_progress"];
 pub const CLAIM_REF_PREFIX: &str = "claim:";
 

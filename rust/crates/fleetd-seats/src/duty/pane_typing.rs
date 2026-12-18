@@ -12,20 +12,15 @@ pub(super) fn seat_type_line(duty: &SeatsDuty, seat: &str, line: &str) -> TypeAs
     type_line(duty, host.as_ref(), seat, line, TYPE_BUDGET_S, &mut clock)
 }
 
-/// The one gated pane typer's facade for `seat`: the hold gate, the presence windows and the notice-and-stash box
-/// (`seats.box_grace_s`, `seats.box_cap_s`), judged by the record's harness (`fleet seat type` and the queued relaunch).
+/// The one gated pane typer's facade for `seat`: the hold gate, the presence windows, judged by the record's harness (`fleet seat type` and the queued relaunch).
 pub(super) fn seat_gate<'a>(hs: &DutyHostSettings<'_>, host: &'a dyn crate::host::PaneHost, holds: &'a DutyHolds<'a>, record: &Map<String, Value>) -> crate::host::Gated<'a> {
     use crate::host::Settings;
     crate::host::Gated::new(host, Some(holds), Some(hs.number("seats.presence_prompt_s").unwrap_or(300.0)), hs.number("seats.presence_settle_s").unwrap_or(2.0))
-        .with_box_windows(hs.number("seats.box_grace_s").unwrap_or(60.0), hs.number("seats.box_cap_s").unwrap_or(180.0))
         .with_harness(record.get("harness").and_then(Value::as_str))
+        .with_parked_relay(crate::host::parked_relay_enabled(hs))
 }
 
-/// The seat-health pane sensor's answer to a `seats.blocking_prompts` row that carries KEYS (12-13,
-/// fleet-seats-expert b9ae1393): a RUNNING vendor-cli/agy seat whose pane shows the question gets the bytes through
-/// the same gated facade `fleet seat type`/`fleet seat key` use — hold, presence and the empty composer all gate it.
-/// Called at most once per dialog appearance by the sensor; a second appearance inside
-/// `seats.blocking_prompt_repeat_s` never reaches here.
+/// The seat-health pane sensor's answer to a `seats.blocking_prompts` row that carries KEYS: a RUNNING vendor-cli/agy seat whose pane shows the question gets the bytes through the same gated facade `fleet seat type`/`fleet seat key` use — hold, presence and the empty composer all gate it.
 pub fn seat_prompt_answer(duty: &SeatsDuty, seat: &str, prompt: &crate::cliprompt::Prompt) -> Result<String, String> {
     if prompt.answer.is_none() { return Err("the row carries no answer".to_owned()); }
     let record = duty.register().get_map(seat).map_err(|e| format!("the register did not read: {e}"))?
@@ -108,11 +103,6 @@ pub(super) struct DutyHolds<'a> {
     pub(super) waking: Option<&'a WatchWake<'a>>,
 }
 impl DutyHolds<'_> {
-    /// THE READ WALL HOLDS EVERY TYPER ([`crate::health::wall_holds_typing`], gen3 `Seats.hold_episode`'s stated wall)
-    /// for a seat the wall watcher watches: a vendor-cli seat with a wall pattern, checked BEFORE any pane read, so a
-    /// Claude seat (whose limit dialog the autoswitch dismisses through this gate) is never read or held here. The tail
-    /// is the pane-tail cache's (not a fresh read); a pane that does not read holds nothing here, the other gates and the
-    /// empty-box proof still stand. Past the reset the wall's own wake types the one continue turn. -> (why, token).
     pub(super) fn pane_wall_hold(&self, seat: &str, record: &Map<String, Value>, now: f64) -> Option<(String, String)> {
         if record.get("harness").and_then(Value::as_str) != Some(crate::recipe::VENDOR_CLI) {
             return None;
@@ -200,7 +190,7 @@ pub fn seat_type_on(duty: &SeatsDuty, host: &dyn crate::host::PaneHost, call: &C
 }
 
 /// THE ONE TYPER BEHIND `fleet seat type`: the line marked `[from <sender>]`, the hold gate, the empty-box proof and
-/// the presence notice-and-stash box (seats.box_grace_s, 60 s by default), inside `budget_s`. The CLI door and the
+/// the presence check (a person's text in the box, and nothing is typed), inside `budget_s`. The CLI door and the
 /// beacon pass both send through it, so a pass never types by another path.
 pub fn type_as(duty: &SeatsDuty, host: &dyn crate::host::PaneHost, seat: &str, sender: &str, text: &str, budget_s: f64, clock: &mut crate::host::BoxClock<'_>) -> TypeAs {
     let line = match type_line_for(sender, text) {
@@ -212,9 +202,28 @@ pub fn type_as(duty: &SeatsDuty, host: &dyn crate::host::PaneHost, seat: &str, s
     }
 }
 
+/// [`type_as`] for a seat whose turn is running.
+pub fn type_in_turn(duty: &SeatsDuty, host: &dyn crate::host::PaneHost, seat: &str, sender: &str, text: &str, _budget_s: f64, _clock: &mut crate::host::BoxClock<'_>) -> TypeAs {
+    let line = match type_line_for(sender, text) {
+        Ok(Some(l)) => l, Ok(None) => return TypeAs::Usage, Err(w) => return TypeAs::Refused(w),
+    };
+    match type_gated(duty, host, seat, &mut |gated, handle| gated.type_into_turn(seat, handle, &line)) {
+        TypeAs::Sent(handle) => TypeAs::Sent(format!("typed one line into {seat}'s running turn in pane {handle} as [from {sender}]")),
+        other => other,
+    }
+}
+
 /// The gated typer itself, for an exact line (the marked `fleet seat type` line, or a fold switch's `/resume`): the hold
-/// gate, the empty-box proof and the presence notice-and-stash box, inside `budget_s`. `Sent` carries the pane typed into.
+/// gate, the empty-box proof and the presence check, inside `budget_s`. `Sent` carries the pane typed into.
 pub(super) fn type_line(duty: &SeatsDuty, host: &dyn crate::host::PaneHost, seat: &str, line: &str, budget_s: f64, clock: &mut crate::host::BoxClock<'_>) -> TypeAs {
+    let began = (clock.now)();
+    let mut ready = |now: f64| if now - began <= budget_s { Ok(()) } else { Err(format!("past its own {}s deadline, so nothing was typed", budget_s as i64)) };
+    let caller = crate::host::Caller::from_env();
+    type_gated(duty, host, seat, &mut |gated, handle| gated.relay_into_bounded(seat, handle, line, clock, Some(&mut ready), caller.as_ref()))
+}
+
+/// `seat`'s record, its pane and its gate, handed to `send`; the gate's answer in the door's words.
+fn type_gated(duty: &SeatsDuty, host: &dyn crate::host::PaneHost, seat: &str, send: &mut dyn FnMut(&crate::host::Gated<'_>, &str) -> crate::host::Typed) -> TypeAs {
     let register = duty.register();
     let record = match register.get_map(seat) {
         Ok(Some(r)) => r, Ok(None) => return TypeAs::Refused(format!("unknown seat '{seat}': `fleet seat list` names the seats")), Err(e) => return TypeAs::Refused(format!("the register did not read: {e}")),
@@ -224,13 +233,12 @@ pub(super) fn type_line(duty: &SeatsDuty, host: &dyn crate::host::PaneHost, seat
     };
     let hs = DutyHostSettings { global: &duty.global_dir, state_root: &duty.state_root };
     let holds = DutyHolds { duty, register: &register, waking: None };
-    let began = (clock.now)();
-    let mut ready = |now: f64| if now - began <= budget_s { Ok(()) } else { Err(format!("past its own {}s deadline, so nothing was typed", budget_s as i64)) };
     let gated = seat_gate(&hs, host, &holds, &record);
-    match gated.type_into_bounded(seat, handle, line, Some(budget_s * 0.9), clock, Some(&mut ready)) {
+    match send(&gated, handle) {
         crate::host::Typed::Sent => TypeAs::Sent(handle.to_owned()),
         crate::host::Typed::Held { why, .. } => TypeAs::Held(why),
-        crate::host::Typed::Refused(err) | crate::host::Typed::Present(err) => {
+        crate::host::Typed::Present(why) => TypeAs::Refused(format!("nothing was sent to {seat}: a person is present in its pane ({why}); ask again once the box is empty")),
+        crate::host::Typed::Refused(err) => {
             let extra = if err.contains(HOLDS_TEXT) { holds_text_fallback(host, handle) } else { String::new() };
             TypeAs::Refused(format!("nothing was sent to {seat}: {err}{extra}"))
         }
@@ -239,6 +247,19 @@ pub(super) fn type_line(duty: &SeatsDuty, host: &dyn crate::host::PaneHost, seat
 
 /// `type_as` on the seat's own pane host and the wall clock, with the door's own budget: the call a resident pass makes.
 pub fn seat_type_as(duty: &SeatsDuty, seat: &str, sender: &str, text: &str) -> TypeAs {
+    seat_type_by(duty, seat, sender, text, type_as)
+}
+
+/// One line from a resident pass into a seat's RUNNING turn ([`crate::host::Gated::type_into_turn`]): the same hold gate,
+/// mark and stale-handle rebind as [`seat_type_as`], and only into a box proven empty.
+pub fn seat_type_in_turn(duty: &SeatsDuty, seat: &str, sender: &str, text: &str) -> TypeAs {
+    seat_type_by(duty, seat, sender, text, type_in_turn)
+}
+
+/// The typer [`seat_type_by`] runs: [`type_as`] or [`type_in_turn`].
+type Typer = fn(&SeatsDuty, &dyn crate::host::PaneHost, &str, &str, &str, f64, &mut crate::host::BoxClock<'_>) -> TypeAs;
+
+fn seat_type_by(duty: &SeatsDuty, seat: &str, sender: &str, text: &str, typer: Typer) -> TypeAs {
     let once = || {
         let host_name = duty.register().get_map(seat).ok().flatten().and_then(|r| r.get("pane_host").and_then(Value::as_str).map(str::to_owned));
         let host = match resolve_host(duty, host_name.as_deref(), "type") { Ok(h) => h, Err(e) => return TypeAs::Refused(e) };
@@ -246,13 +267,12 @@ pub fn seat_type_as(duty: &SeatsDuty, seat: &str, sender: &str, text: &str) -> T
         let mut sleep = |s: f64| { if s > 0.0 { std::thread::sleep(fleetd_infra::time::safe_duration_secs(s)); } };
         let mut now = || origin.elapsed().as_secs_f64();
         let mut clock = crate::host::BoxClock { sleep: &mut sleep, now: &mut now };
-        type_as(duty, host.as_ref(), seat, sender, text, TYPE_BUDGET_S, &mut clock)
+        typer(duty, host.as_ref(), seat, sender, text, TYPE_BUDGET_S, &mut clock)
     };
     let first = once();
-    // A STALE HANDLE IS REBOUND ONCE, THEN TYPED ONCE MORE (12-09 22:58Z: the beacon wake of one worker seat was refused
-    // `terminal_handle_stale` after the host's own named retry, its lead was paged, and `fleet seat rebind --apply` plus
-    // `fleet seat type` by hand delivered it). The rebind is `fleet seat rebind <seat> --apply`'s own path; only a rebind
-    // that moved the record to another pane is typed again, so a refusal the rebind cannot cure is answered as it was.
+    // A STALE HANDLE IS REBOUND ONCE, THEN TYPED ONCE MORE. The rebind is `fleet seat rebind <seat> --apply`'s own
+    // path; only a rebind that moved the record to another pane is typed again, so a refusal the rebind cannot cure is
+    // answered as it was.
     let TypeAs::Refused(why) = &first else { return first };
     if !why.contains("terminal_handle_stale") { return first; }
     let Ok(panes) = duty.read_panes() else { return first };
@@ -291,26 +311,21 @@ pub(super) fn seat_type(duty: &SeatsDuty, call: &Call<'_>, rest: &[String]) -> C
     seat_type_on(duty, host.as_ref(), call, rest, TYPE_BUDGET_S, &mut clock)
 }
 
-// ---------------------------------------------------------------------------------------------------------------------
-// The fenced write (task/13793): a key or a line typed only while ONE observation's owner still holds the pane
-// ---------------------------------------------------------------------------------------------------------------------
-//
 // A post-switch limit dialog is answered by an Enter on option 1 and then one resume line (autoswitch's `dialogs`,
 // fleetd-planner). Between the look that decided to answer and the keystroke, the pane can change hands (a relaunch
 // reuses the handle, a /clear or /resume replaces the conversation, a person moves the dialog cursor or types into the
 // box, a freeze or a wall park lands). [`SeatsDuty::pane_sight`] is the one observation and [`SeatsDuty::type_if`] the
 // one write that re-proves it.
 //
-// THE REMAINING WINDOW, measured 12-13 on this hub: Orca offers no compare-and-write (`orca terminal send` takes
-// --terminal/--text/--enter/--interrupt/--wait-submit/--retry-request and no expected screen, cursor or process). Its
-// --retry-request is bound to "the prompt payload and exact terminal process incarnation", which fences a REISSUE, not a
-// first send, and --wait-submit only observes after the write. So the last read (the screen for an Enter; for a line,
-// the composer read inside the host's own conditional send) and the keys are two CLI calls: each Orca CLI call measured
-// 203-250 ms (list) and 209-224 ms (read --screen), of which ~150 ms is CLI start alone (send --help 147-168 ms). The
-// read-to-write window is therefore about one CLI call, ~0.2-0.3 s, in which a change to the screen, the box or the
-// process is not seen. The identity reads (census, hook word) sit before the pane list, composer and screen reads, so
-// their window is that plus those reads (~0.5-0.8 s). tmux's conditional send closes the process half of it on tmux's
-// own queue (an if-shell guard on the pane's generation); Orca's does not.
+// Its --retry-request is bound to "the prompt payload and exact terminal process incarnation", which fences a
+// REISSUE, not a first send, and --wait-submit only observes after the write. So the last read (the screen for an
+// Enter; for a line, the composer read inside the host's own conditional send) and the keys are two CLI calls:
+// each Orca CLI call measured 203-250 ms (list) and 209-224 ms (read --screen), of which ~150 ms is CLI start
+// alone (send --help 147-168 ms). The read-to-write window is therefore about one CLI call, ~0.2-0.3 s, in which a
+// change to the screen, the box or the process is not seen. The identity reads (census, hook word) sit before the
+// pane list, composer and screen reads, so their window is that plus those reads (~0.5-0.8 s). tmux's conditional
+// send closes the process half of it on tmux's own queue (an if-shell guard on the pane's generation); Orca's does
+// not.
 
 /// Who held a seat's pane at one observation: the pane handle, the conversation its harness filed, and the generation of
 /// that conversation in that process. The generation is the harness process's birth (pid, /proc starttime) and the
@@ -452,8 +467,6 @@ impl SeatsDuty {
         }
     }
 
-    /// How many trailing pane lines a look for a seat's limit message reads (`seats.pane_tail_lines`, gen3 clear_dialogs'
-    /// `lines_n`); a value that does not read holds its shipped 40.
     pub fn pane_tail_lines(&self) -> usize {
         use crate::host::Settings as _;
         let hs = DutyHostSettings { global: &self.global_dir, state_root: &self.state_root };
@@ -484,7 +497,7 @@ impl SeatsDuty {
     /// ([`start::session_title`]). `Err`: its turn runs or did not read, so nothing was typed.
     pub fn rename_session(&self, seat: &str, binding: &PaneBinding, lines: usize, expect: &dyn Fn(&str) -> bool) -> Result<Option<Fenced>, String> {
         let record = self.register().get_map(seat).map_err(|e| format!("the register did not read: {e}"))?.ok_or_else(|| format!("unknown seat '{seat}'"))?;
-        let Some(title) = start::session_title(self, seat, &record)? else { return Ok(None) };
+        let Some(title) = start::session_title(&self.global_dir, seat, &record)? else { return Ok(None) };
         relaunch::check_between_turns(self.verdict_with_fresh_panes(seat)?.1)?;
         Ok(Some(self.type_if(seat, binding, "session-name", FenceWrite::Line(&format!("/rename {title}")), lines, expect)))
     }
@@ -532,11 +545,6 @@ impl SeatsDuty {
             Err(e) => return refused(e),
         };
         let pane = &binding.pane;
-        // THE PRESENCE GATE, the one `fleet seat type` keeps (`seat_gate`'s `seats.presence_prompt_s` and
-        // `seats.presence_settle_s`, read by `host::attended`): a box that changes between two reads is a person at the
-        // pane, and nothing is typed into a pane its owner is using (meta's exception, task/13793). No claim is taken, so
-        // no debt: a later pass may ask again once the pane is left alone. This runs before the final relaunch,
-        // identity, and pane-list checks so its settle sleep cannot widen the owner-read-to-write window.
         {
             use crate::host::Settings as _;
             let hs = DutyHostSettings { global: &self.global_dir, state_root: &self.state_root };

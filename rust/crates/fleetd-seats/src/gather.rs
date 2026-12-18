@@ -1,39 +1,7 @@
-//! `gather` — the seat-facts GATHERER: gen3 `Seats.facts` (`fleetd/seats/state.py` 1698-1776 @ 4c3f308854) whole, over
-//! its instruments, so [`crate::state::Facts::classify`] judges what gen3 judges.
-//!
-//! [`crate::facts`] reads the file-shaped half (archive, rest, park, freeze, saved/settings, coordinator, hookless). This
-//! module reads the rest and owns the walk: `retired` (the adopted-sweep record keyed by `seat_key`, the roster row and
-//! `_ran_since` over the live sets), `expected` (the live sets and the roster's presence beat), and the live facts
-//! (`program`, `turn` and its `interrupted` detail, `answered`, `listener` and its `beaconless` detail, `line`) from the
-//! process census, the pane host, the seat's hook record, its transcript tail, the beacon registry, the proxy watch and the
-//! stated-usage ledger. A retired or archived seat reads no live fact, as in gen3 (state.py:1735).
-//!
 //! The instruments come in as values and traits ([`Instruments`]): the census a caller walked, a [`Panes`] host reader,
 //! the [`ChatReads`] a chat-owning crate supplies (fleetd-chat depends on this crate, so the roster arrives through
 //! the trait), a [`StatSource`] and the [`Boot`]. A fake of each is a test; the real ones are [`LivePanes`],
 //! [`crate::census::walk`] and [`crate::lifecycle::RealStat`].
-//!
-//! FAIL CLOSED. A source that does not read is `Unknown` beside its reason, never a guessed live word. Every bound is a
-//! setting, read through [`Settings`] by gen3's own key; a key that does not read leaves the fact it bounds `Unknown`.
-//!
-//! ## Not ported here (each named, each fails closed or keeps gen3's own "no reading" answer)
-//! - `vendor_failure` (agy's native warning over its composer, state.py:1091): an agy turn that ended on a provider error
-//!   reads its pane's answer (between) instead of `errored`.
-//! ## The one write a read makes
-//! The spinner-stall clock of `_jammed` (gen3 state.py `pane_progress`, 14914ec782): a driver seat's pane that keeps
-//! outputting with nothing new on it (only its spinner and timers redrawing) for `seats.turn_stall_s` reads its turn
-//! jammed, so the seat Stuck. The clock is `<global>/.state/pane-progress.json` (each seat's last progress digest, its
-//! pane and the instant the digest last changed), written only when the digest or the pane changes, and cleared at an
-//! observed between-turn boundary, as gen3 wrote it from every read. Unported until 12-10: no gen5 read wrote it (its
-//! last write was gen3's, 12-07 16:03 PT), so a vendor seat stalled under a redrawing spinner never read Stuck and
-//! seat-events (fleetd-seats seatevents.rs) had no stall to post.
-//! - a node seat's census and pane host (`nodecensus`): its program is `Unknown` naming the node, never `gone`.
-//! - a vendor process's own session proof (`harnesses.held_session`): a seatless process of the seat's CLI blocks a
-//!   proof of absence (`Unknown`), where gen3 can sometimes clear it.
-//! - an OpenCode pane wall's printed reset (`wallreset.pane_reset`): a wall still standing by position reads `Unknown`.
-//! - `harness` (harnessver) and `hooks` (seatpins): no rule reads them; they stay `Unknown` with that reason.
-//! - the rename resolver (`rest.former_names`): a caller passes a record, so a seat known only by a former name is its
-//!   caller's to resolve.
 
 use crate::pytext::{self, clip, one_line, py_repr};
 use crate::census::{Census, Row};
@@ -70,7 +38,6 @@ pub const UPSTREAM_DARK: [&str; 15] = [
 ];
 pub const UPSTREAM_CLEAR: [&str; 3] = ["HEALTHY", "TURN-DEGRADED", "FAMILY-MIXED"];
 
-/// The setting keys this module reads, by gen3's own names (fleetd/defaults.d/seats.json, usagestated).
 pub mod keys {
     pub const PANE_BUSY_S: &str = "seats.pane_busy_s";
     pub const TURN_STALL_S: &str = "seats.turn_stall_s";
@@ -93,12 +60,7 @@ pub mod keys {
     pub const STATED_TTL_H: &str = "usagestated.wall_ttl_h";
     /// How long a hookless pane may show no new bytes before its frame is not a turn (shipped default 600).
     pub const FRAME_STALE_S: &str = "seats.frame_stale_s";
-    /// gen3 `scripts/move_seat.py` `CARRY_SETTING`: whether a move carries a seat's waits over in place
-    /// instead of ending them (`carry_waiters`); gen3's own default is true.
     pub const MOVE_WAITER_CARRY: &str = "seats.move_waiter_carry";
-    /// gen3 `scripts/move_seat.py` `CARRY_GRACE_SETTING`: how long a carry waits for a wait fleetd answered
-    /// `moved` (`chat.wait_carry`) to become the new release's client before it names the wait NOT CARRIED and
-    /// ends it; gen3's own default is 10.
     pub const MOVE_WAITER_CARRY_S: &str = "seats.move_waiter_carry_s";
 }
 
@@ -113,14 +75,12 @@ pub trait ChatReads {
     /// roster.py `last_seen(seat, row, strict=True)`: the newest presence beat, else the row's own stamp; Err when a beat
     /// will not stat.
     fn last_seen(&self, seat: &str, row: &Rows) -> Result<Option<f64>, String>;
-    /// owedindex.py `live_waiter(seat)`: the pid of a wait of this seat parked on THIS fleetd. Only the front holds the
-    /// plane; every other reader has none (gen3 asks it only when `self.plane` is bound).
+    /// owedindex.py `live_waiter(seat)`: the pid of a wait of this seat parked on THIS fleetd.
     fn parked_waiter(&self, _seat: &str) -> Option<i64> {
         None
     }
 }
 
-/// A pane host reader (gen3 `Hosts.panes` / `tail`). An unanswering host is an `Err`, never an empty list.
 pub trait Panes {
     /// The host's pane rows: `host` is the record's `pane_host` (None: the host this box detects).
     fn panes(&self, host: Option<&str>) -> Result<Vec<Pane>, String>;
@@ -139,8 +99,15 @@ pub struct Boot {
 impl Boot {
     /// Read both under `proc_root` (normally `/proc`). A btime that will not read is an error the facts carry.
     pub fn read(proc_root: &Path) -> Boot {
+        #[cfg(target_os = "macos")]
+        if proc_root == Path::new("/proc") {
+            let id = fleetd_infra::proc::host_boot_id();
+            let epoch = fleetd_infra::proc::host_boot_epoch()
+                .ok_or_else(|| "sysctl kern.boottime would not read".to_owned());
+            return Boot { id, epoch };
+        }
         let id = fleetd_infra::fs::read_regular(&proc_root.join("sys/kernel/random/boot_id"))
-            .ok() // fail-open-allow: gen3 `_boot_id` answers None for an unreadable id (state.py:2002)
+            .ok()
             .map(|raw| String::from_utf8_lossy(&raw).trim().to_owned())
             .filter(|id| !id.is_empty());
         let epoch = match fleetd_infra::fs::read_regular(&proc_root.join("stat")) {
@@ -156,7 +123,6 @@ impl Boot {
 
 /// Everything one walk reads, passed in.
 pub struct Instruments<'a> {
-    /// `<fleet home>/_global` (gen3 `Home.global_dir`).
     pub global_dir: &'a Path,
     pub settings: &'a dyn Settings,
     pub chat: &'a dyn ChatReads,
@@ -168,7 +134,6 @@ pub struct Instruments<'a> {
     pub now: f64,
 }
 
-/// One walk over many seats: what every seat's facts share is read once (gen3 `Seats.walk`, state.py:718).
 pub struct Gatherer<'a> {
     inst: Instruments<'a>,
     roster: Result<Rows, String>,
@@ -212,7 +177,6 @@ impl<'a> Gatherer<'a> {
         Gathered { facts, verdict }
     }
 
-    /// gen3 `Seats.facts(seat)` (state.py:1698-1776).
     pub fn facts(&self, seat: &str, record: &Result<Option<Value>, String>) -> Facts {
         let now = self.inst.now;
         let (raw, typed, record_error) = match record {
@@ -266,7 +230,6 @@ impl<'a> Gatherer<'a> {
         f
     }
 
-    /// `rows.get(_seat_key(seat)) or rows.get(seat)` (state.py:1708): None when the roster did not read.
     fn row(&self, seat: &str) -> Option<&Rows> {
         let rows = self.roster.as_ref().ok()?;
         let keyed = rows.get(&seat_key(seat)).filter(|v| pytext::py_truthy(Some(v)));
@@ -282,7 +245,6 @@ impl<'a> Gatherer<'a> {
         LiveReads { global_dir: self.inst.global_dir, proc_root: Path::new("/proc"), settings: self.inst.settings, panes: self.inst.panes, now: self.inst.now, cache: &self.cache, chat: Some(self.inst.chat) }
     }
 
-    // -- retired (state.py:1873-1895) --------------------------------------------------------
 
     fn retired(&self, seat: &str, row: Option<&Rows>, record: Option<&Rows>) -> Pair {
         let path = self.inst.global_dir.join(".state").join("adopted-sweep-retired").join(format!("{}.json", seat_key(seat)));
@@ -340,7 +302,6 @@ impl<'a> Gatherer<'a> {
         (Fact::Bool(false), "nothing records a run since".to_owned())
     }
 
-    // -- expected (state.py:1629-1642) -------------------------------------------------------
 
     fn expected(&self, seat: &str, row: Option<&Rows>) -> Pair {
         let named = "this boot or the last pre-boot live set names it";
@@ -371,7 +332,6 @@ impl<'a> Gatherer<'a> {
         }
     }
 
-    // -- the live block (state.py:1735-1750) -------------------------------------------------
 
     fn live_facts(&self, seat: &str, rec: Option<&Rows>, typed: Option<&SeatRecord>, row: Option<&Rows>, f: &mut Facts, det: &mut BTreeMap<String, String>) {
         let now = self.inst.now;
@@ -403,10 +363,7 @@ impl<'a> Gatherer<'a> {
         put(det, "line", &mut f.line, self.reads().line(seat, rec, pane.as_ref(), session.as_deref()));
     }
 
-    // -- the pane binding (state.py:780-835) -------------------------------------------------
 
-    /// gen3 `Seats.pane(seat, record)` outside a full facts walk (`fleet seat who`): the seat's bound pane over this walk's
-    /// census and pane host, or why it did not bind.
     pub fn pane_of(&self, seat: &str, rec: Option<&Rows>) -> (Option<Pane>, Option<String>) {
         let typed = rec.and_then(|map| SeatRecord::from_bytes(&serde_json::to_vec(map).unwrap_or_default()).ok()).unwrap_or_default();
         let census = self.local_census(rec);
@@ -433,7 +390,6 @@ impl<'a> Gatherer<'a> {
         bind_pane(seat, rec, record, || self.pane_list(name), census.is_ok(), mine, self.inst.settings)
     }
 
-    // -- program (state.py:896-977) ----------------------------------------------------------
 
     #[allow(clippy::too_many_arguments)]
     fn program(&self, seat: &str, rec: Option<&Rows>, record: &SeatRecord, census: &Result<&Census, String>, mine: &[&Row], pane: Option<&Pane>, pane_error: Option<&str>, session: Option<&str>) -> Pair {
@@ -460,8 +416,6 @@ impl<'a> Gatherer<'a> {
                 (None, why) => Err(why.unwrap_or_default()),
             });
         let pane_view = PaneView {
-            // A hookless seat's pane keeps its last frame after its CLI exits (task/13567), so its pane is a live program
-            // only when the host names an agent running in it (orca's `agentIdentity`: `antigravity`, `opencode2`).
             live: pane.is_some_and(|p| (p.alive || p.orphaned) && (!hookless_seat(rec) || p.agent.as_deref().is_some_and(|a| !a.trim().is_empty()))),
             handle: pane.map(|p| p.handle.clone()),
             error: pane_error.map(str::to_owned),
@@ -485,12 +439,7 @@ impl<'a> Gatherer<'a> {
         }
     }
 
-    /// silentdrop.py `scan` (192-215) and `finding` (121) over this seat's own transcript tail: the newest empty
-    /// completion — an assistant `end_turn` row with no tool_use, text or thinking block that still spent
-    /// `usage.output_tokens` (silentdrop.py `is_drop`, 19) — that a `no visible output` nudge follows within
-    /// `seats.drop_lookahead` lines and before any assistant text answers for it (silentdrop.py
-    /// `followed_by_nudge`, 40). The finding's stamp is the `drop` detail; no finding, no detail, and a tail or a
-    /// setting that will not read leaves the seat as gen3 leaves an unscanned one: no finding.
+    /// silentdrop.py `scan` (192-215) and `finding` (121) over this seat's own transcript tail: the newest empty completion — an assistant `end_turn` row with no tool_use, text or thinking block that still spent `usage.output_tokens` (silentdrop.py `is_drop`, 19) — that a `no visible output` nudge follows within `seats.drop_lookahead` lines and before any assistant text answers for it (silentdrop.py `followed_by_nudge`, 40).
     fn silent_drop(&self, config_home: Option<&str>, session: Option<&str>) -> Option<String> {
         let home = config_home.filter(|h| !h.is_empty())?;
         let session = session.filter(|s| !s.is_empty())?;
@@ -522,8 +471,6 @@ impl<'a> Gatherer<'a> {
         let rec = rec?;
         let pid = rec.get("session_pid").filter(|v| !v.is_boolean()).and_then(Value::as_i64).filter(|p| *p > 0);
         let Some(pid) = pid else {
-            // A start that wrote no session_pid (12-07: fleet-rebuild-devin-swe21, relaunched 12-06 5:10am PT, read
-            // Crashed for a day while its devin process 1773100 ran and posted): the census's own row is the process.
             if let Some(row) = mine.iter().find(|row| !row.child && !row.headless) {
                 return Some((
                     Fact::word(state::RUNNING),
@@ -562,9 +509,7 @@ impl<'a> Gatherer<'a> {
         }
     }
 
-    /// state.py `Seats.interrupted` (1186): the interrupt banner over the composer on a FRESH tail, else None. The
-    /// screen and the detail are [`state::interrupted_detail`]'s, the one reader `fleet seat state` shares; the two gen3
-    /// keys the shipped catalog does not carry yet read gen3's own defaults ([`state::INTERRUPTED_DEFAULT_PATTERNS`]).
+    /// state.py `Seats.interrupted` (1186): the interrupt banner over the composer on a FRESH tail, else None.
     fn interrupted(&self, rec: Option<&Rows>, pane: Option<&Pane>, turn: &Fact, why: &str) -> Option<String> {
         let rec = rec?;
         let pane = pane?;
@@ -588,7 +533,6 @@ impl<'a> Gatherer<'a> {
         state::interrupted_detail(harness, turn, why, Some(&tail), &patterns, within)
     }
 
-    // -- listener (state.py:1282-1339) -------------------------------------------------------
 
     fn listener(&self, seat: &str, rec: Option<&Rows>, typed: Option<&SeatRecord>, census: &Result<&Census, String>) -> Pair {
         if remote_node(rec).is_some() {
@@ -605,16 +549,7 @@ impl<'a> Gatherer<'a> {
             }
         }
         if let Some(parked) = self.inst.chat.parked_waiter(seat) {
-            // gen3 `scripts/move_seat.py` `carry_waiters`: `seats.move_waiter_carry` on (its default true), a
-            // moved seat's waits carry over in place and ring on, so the seat is told nothing; off — the
-            // behaviour before 11-12 — every waiter is ended and told instead, and is re-armed by its seat.
-            // A parked wait that did not carry answers no armed, and the key's catalog default (true) is the
-            // answer a value that would not read leaves, as gen3's `setting()` does.
             if self.inst.settings.flag(keys::MOVE_WAITER_CARRY).unwrap_or(true) {
-                // gen3's carry reads its proof grace (`CARRY_GRACE_SETTING`, catalog default 10) the same way and
-                // only while the carry is on: the carried wait rings on for that grace, and a wait whose client
-                // does not take over within it is named NOT CARRIED and ended. A value that will not read
-                // leaves the catalog default, as gen3's `setting()` answers.
                 let grace = self.inst.settings.number(keys::MOVE_WAITER_CARRY_S).unwrap_or(10.0);
                 return (
                     Fact::word(state::LISTENER_ARMED),
@@ -709,9 +644,6 @@ enum Jam {
     Stalled(String),
 }
 
-/// The seat's own hook record and its line (gen3 `hook_turn`, `hook_answered`, `_line`): the readers the walk
-/// ([`Gatherer`]) and duty 2's facts pass (`duty.rs` facts_of_with_proc) share, so `fleet seat state`, the boards and the
-/// console read one port of each.
 pub struct LiveReads<'a> {
     pub global_dir: &'a Path,
     /// The process table a Devin turn's open tool call is read from (`/proc`; a test's fake tree).
@@ -725,7 +657,6 @@ pub struct LiveReads<'a> {
 }
 
 impl LiveReads<'_> {
-    // -- turn (state.py:1133-1184) -----------------------------------------------------------
 
     /// state.py `_turn`: a driver seat's (a vendor CLI's), a node seat's or a record-less seat's turn is its coordinator's
     /// row or its pane's output, else, as every other seat's, its own hook record's word. `pane` is the record's pane as its
@@ -758,12 +689,12 @@ impl LiveReads<'_> {
                 Ok(v) => v,
                 Err(why) => return (Fact::Unknown, Some(why)),
             };
-            // A pane at its CLI's empty prompt (crate::cliprompt, seats.vendor_cli_idle_marker) is between turns, whatever bytes
-            // it still writes (12-12: a Devin seat read Stuck 20 min on a redrawing idle screen). A held row is still a turn.
+            // A pane at its CLI's empty prompt (crate::cliprompt, seats.vendor_cli_idle_marker) is between turns, whatever
+            // bytes it still writes. A held row is still a turn.
             let idle = (!dispatched).then(|| self.idle_prompt(rec, pane)).flatten();
             let moving = dispatched || (idle.is_none() && quiet.is_some_and(|q| q < busy));
             // A quiet pane showing its CLI's own question (crate::cliprompt) is a turn that is not moving, named, never
-            // Unknown (12-12: a Devin seat read Unknown for 3h31m at "Resume this session from which directory?").
+            // Unknown.
             if let Some(blocked) = (!moving).then(|| self.blocked_at(rec, pane)).flatten() {
                 return (Fact::word(state::TURN_JAMMED), Some(blocked));
             }
@@ -776,7 +707,6 @@ impl LiveReads<'_> {
                 },
                 None => {}
             }
-            // An observed between-turn boundary ends the prior turn's progress clock (gen3 `clear_pane_progress`).
             if let (false, Some(r), Some(p)) = (moving, rec, pane) {
                 if remote_node(rec).is_none() && (quiet.is_some() || driver.is_some()) {
                     clear_pane_progress(self.global_dir, r.get("seat").and_then(Value::as_str).filter(|s| !s.is_empty()).unwrap_or(&p.handle));
@@ -827,7 +757,6 @@ impl LiveReads<'_> {
     }
 
 
-    /// `_turn`'s hooks branch (state.py:1170-1184): its own hook record's word.
     fn hooks_turn(&self, rec: Option<&Rows>, session: Option<&str>, alive: Option<bool>) -> Pair {
         let (word, why) = match self.hook_turn(session, rec) {
             Ok(read) => read,
@@ -847,13 +776,10 @@ impl LiveReads<'_> {
         }
     }
 
-    /// state.py `_jammed` (1217): the lost-agent line, then a Devin turn held by one foreground subagent, then, while the
-    /// pane is outputting (`moving`), nothing new on it for `seats.turn_stall_s` (the spinner-stall clock, module doc).
-    /// A moving Devin pane whose turn has had exactly one open tool shell for `seats.turn_stall_s` reads arrested before the
-    /// stall clock (gen3 b1ee4b3ba7, state.py 1266-1279): that shell's output keeps the pane new, so the clock never sees it.
+    /// state.py `_jammed` (1217): the lost-agent line, then a Devin turn held by one foreground subagent, then, while the pane is outputting (`moving`), nothing new on it for `seats.turn_stall_s` (the spinner-stall clock, module doc).
     fn jammed(&self, rec: Option<&Rows>, pane: Option<&Pane>, moving: bool) -> Option<Jam> {
         let rec = rec?;
-        let family = recipe::family_of(rec);
+        let family = recipe::program_row(rec);
         let lost = (rec.get("harness").and_then(Value::as_str) == Some(recipe::VENDOR_CLI)).then(|| family.and_then(|f| f.lost_regex)).flatten();
         let devin = family.is_some_and(|f| f.name == "devin");
         let pane = pane?;
@@ -954,7 +880,7 @@ impl LiveReads<'_> {
         }
         let cli = rec.get("cli").and_then(Value::as_str).filter(|s| !s.is_empty())
             .or(pane.agent.as_deref().filter(|s| !s.is_empty()))
-            .or_else(|| recipe::family_of(rec).map(|f| f.cli.unwrap_or(f.name)));
+            .or_else(|| recipe::program_row(rec).map(|f| f.cli.unwrap_or(f.name)));
         let markers = crate::cliprompt::idle_markers(self.settings, cli);
         if markers.is_empty() {
             return None;
@@ -968,7 +894,7 @@ impl LiveReads<'_> {
     /// A family that names no such screen, or a pane that did not read: no.
     fn no_turn_on_screen(&self, rec: Option<&Rows>, pane: Option<&Pane>) -> bool {
         let (Some(rec), Some(pane)) = (rec, pane) else { return false };
-        let Some(word) = recipe::family_of(rec).and_then(|f| f.no_turn).filter(|_| remote_node(Some(rec)).is_none()) else { return false };
+        let Some(word) = recipe::program_row(rec).and_then(|f| f.no_turn).filter(|_| remote_node(Some(rec)).is_none()) else { return false };
         let Ok(lines) = self.settings.count(keys::PANE_TAIL_LINES) else { return false };
         self.pane_tail(rec.get("pane_host").and_then(Value::as_str), &pane.handle, lines as usize, false)
             .is_ok_and(|tail| crate::cliprompt::at_idle_prompt(&tail, &[word.to_owned()]).is_some())
@@ -991,7 +917,6 @@ impl LiveReads<'_> {
         self.settings.number(key).map_err(|e| format!("setting {key} did not read ({e})"))
     }
 
-    // -- the hook record (state.py:371-591) --------------------------------------------------
 
     fn hook_record(&self, session: Option<&str>) -> (Option<Rows>, String) {
         hook_record(self.global_dir, session)
@@ -1028,7 +953,6 @@ impl LiveReads<'_> {
         }
     }
 
-    // -- line (state.py:1357-1532) -----------------------------------------------------------
 
     pub fn line(&self, seat: &str, rec: Option<&Rows>, pane: Option<&Pane>, session: Option<&str>) -> Pair {
         // The seat's own statement that its engine holds its turn ([`engine_held`]) is read first: it costs no pane read and
@@ -1074,9 +998,6 @@ impl LiveReads<'_> {
         if let Err(why) = fleetd_infra::regex::python(&pattern) {
             return (Fact::Unknown, Some(format!("{unwatched}the wall pattern does not compile here ({why})")));
         }
-        // THE ONE PANE-WALL READ (crate::health::tail_wall_state): a CLI whose turns end on a line of their own (OpenCode)
-        // walls on its NEWEST turn's limit answer until the reset it prints has passed; one with none, only on a limit line
-        // no newer output followed (12-12 fleet-rebuild-neon read Cut off on an old agy banner while it worked).
         let window = self.settings.count(crate::health::WALL_TAIL_LINES_KEY).map_or(crate::health::WALL_TAIL_LINES_DEFAULT, |n| n as usize);
         let (word, why) = crate::health::tail_wall_state(&tail, &pattern, rec.and_then(recipe::turn_end), None, self.now, window);
         let fact = if word == state::UNKNOWN { Fact::Unknown } else { Fact::word(word) };
@@ -1088,7 +1009,7 @@ impl LiveReads<'_> {
     fn wall_pattern(&self, rec: Option<&Rows>) -> Result<Option<String>, String> {
         let settings = self.settings;
         let words = |key: &str| settings.words(key).map_err(|e| format!("setting {key} did not read ({e})"));
-        let family = rec.and_then(recipe::family_of);
+        let family = rec.and_then(recipe::program_row);
         let cli = rec
             .and_then(|r| r.get("cli"))
             .and_then(Value::as_str)
@@ -1191,9 +1112,6 @@ impl LiveReads<'_> {
                 }
             }
         }
-        // A verdict past seats.upstream_fresh_s is no reading, dark or clear: gen3 tested age only after the dark words, so
-        // when its writer stopped (gen3's proxywatch, which nothing in gen5 runs) a wall stood on the console for good
-        // (12-07: fleet-codex read "Cut off" on a QUOTA-WALL measured 18 h before, while it posted; row 2fdf60b8).
         if measured.is_none_or(|m| now - m > bar) {
             let a = now - measured.unwrap_or(written);
             return (Some(Fact::Unknown), format!("proxywatch state is {} old, bar {}s", age(a), bar as i64));
@@ -1319,7 +1237,7 @@ pub fn started_epoch(rec: Option<&Rows>) -> Option<f64> {
     let ts = rec.get("ts").and_then(Value::as_str);
     let parsed = ts.and_then(fleetd_infra::time::parse_ts_epoch);
     if let Some(n) = numeric {
-        if parsed.is_none_or(|p| n.trunc() == p.trunc()) {
+        if parsed.is_none_or(|p| n >= p) {
             return Some(n);
         }
     }
@@ -1332,7 +1250,12 @@ pub fn started_epoch(rec: Option<&Rows>) -> Option<f64> {
             }
         }
     }
-    parsed
+    // A `ts` older than the `started_at` it disagrees with is no start of its own: there is no instant older than the start
+    // that wrote it to answer with.
+    match (numeric, parsed) {
+        (Some(n), Some(p)) if p < n => None,
+        _ => parsed,
+    }
 }
 
 /// Python `==` over two JSON values a dict `.get` returned (absent is None).
@@ -1359,11 +1282,9 @@ pub fn harness_live(stat: &dyn StatSource, rec: Option<&Rows>) -> Option<bool> {
     lifecycle::alive(stat, pid, rec.and_then(|r| r.get("session_pid_identity")).and_then(Value::as_str))
 }
 
-/// The `alive` a seat's turn is judged by ([`LiveReads::turn`]): its recorded process ([`harness_live`]), except that a
-/// recorded pid that is gone proves nothing while the census proves the seat's program RUNNING: the record is stale (a
-/// relaunch or restart its record did not follow), not the seat. 12-09 20:16Z: a seat, mid-turn in a 14-minute fab
-/// call with its own hooks seeing a call 122 s before, read turn=between ("its recorded process 133062 is gone, so that
-/// turn never closed"), and the beacon pass paged it DEAF instead of BUSY.
+/// The `alive` a seat's turn is judged by ([`LiveReads::turn`]): its recorded process ([`harness_live`]), except
+/// that a recorded pid that is gone proves nothing while the census proves the seat's program RUNNING: the record
+/// is stale (a relaunch or restart its record did not follow), not the seat.
 pub fn turn_alive(stat: &dyn StatSource, rec: Option<&Rows>, program: &Fact) -> Option<bool> {
     match harness_live(stat, rec) {
         Some(false) if *program == Fact::word(state::RUNNING) => None,
@@ -1388,13 +1309,6 @@ fn driver_read(rec: Option<&Rows>) -> (Option<Rows>, Option<String>) {
     }
 }
 
-/// The census rows filed under `seat` (gen3 `census["by_seat"][seat]`).
-/// gen3 `Seats.pane(seat, record)` (state.py 780-835): the seat's bound pane, or why it did not bind. The recorded handle
-/// while its pane lives (unless the seat's own live process sits in exactly one other live pane), else its coordinator's
-/// pane, else the pane its live process holds, else the dead recorded pane, else its title, else the pane carrying its
-/// name. The one binder: the walk ([`Gatherer`]) and duty 2's facts pass both read it, so a dead or missing recorded
-/// handle is rebound the same way on every surface. `rows` is the host's list, read only for a seat on this box;
-/// `census_read` says whether `mine` (this seat's census rows) can prove a holding.
 pub(crate) fn bind_pane(
     seat: &str,
     rec: Option<&Rows>,
@@ -1422,10 +1336,6 @@ pub(crate) fn bind_pane(
     let handle = rec.and_then(|r| r.get("handle")).and_then(Value::as_str).filter(|h| !h.is_empty());
     let by_handle = handle.and_then(|h| rows.iter().find(|p| p.handle == h));
     if let Some(p) = by_handle.filter(|p| p.alive) {
-        // A LIVE PANE IS NOT PROOF THE SEAT RUNS IN IT (12-08, fleet-rebuild-neon: its record kept an orca handle whose
-        // agent had exited while the seat's live process ran in another pane, and `fleet seat where`/`state` named the
-        // stale one). The seat's own live process, read from the census (FLEET_CHAT_NAME in its environ, its recorded
-        // session or pid), decides when it sits in exactly one other live pane; gen3 state.py `pane` trusted the handle.
         if census_read {
             if let Some(held) = held_pane(record, mine, &rows, false).filter(|held| held.handle != p.handle) {
                 return (Some(held), None);
@@ -1548,9 +1458,6 @@ fn held_pane(record: &SeatRecord, mine: &[&Row], rows: &[Pane], orphans: bool) -
     (held.len() == 1).then(|| held.into_values().next()).flatten()
 }
 
-// ---------------------------------------------------------------------------------------------
-// The live sets (state.py:1644-1662 `_live_sets`, 1919-1947 `_live_seen`).
-// ---------------------------------------------------------------------------------------------
 
 #[derive(Debug, Clone, Default)]
 struct LiveSets {
@@ -1697,8 +1604,7 @@ pub(crate) fn hook_record(global: &Path, session: Option<&str>) -> (Option<Rows>
     counters_at(&path, session)
 }
 
-/// state.py `_hook_edges` (456): the seat's own hook record's (call, opened, ended), each a time or None; `None` when the
-/// record names no session or does not read. The chat wait's `turn_running` reads it (gen3 chatread/wake.py:1535).
+/// state.py `_hook_edges` (456): the seat's own hook record's (call, opened, ended), each a time or None; `None` when the record names no session or does not read.
 pub fn hook_edges(global: &Path, session: &str, now: f64) -> Option<(Option<f64>, Option<f64>, Option<f64>)> {
     hook_record(global, Some(session)).0.map(|counters| edges(&counters, now))
 }
@@ -1744,7 +1650,17 @@ pub(crate) fn hook_word(
     if let Some(e) = ended {
         if active.is_none_or(|a| e >= a) {
             if let Some((at, text)) = recorded_failure(&counters, now) {
-                return Ok(errored(at, &text, now));
+                let mut streak = recorded_error_streak(&counters);
+                if streak < 2 {
+                    if let Ok(limit) = bar(keys::TRANSCRIPT_TAIL_BYTES) {
+                        streak = streak.max(transcript_error_streak(config_home, session, limit as u64));
+                    }
+                }
+                return Ok(if streak >= 2 {
+                    errored_repeating(at, &text, streak, now)
+                } else {
+                    errored(at, &text, now)
+                });
             }
             if let Some(session) = session.filter(|s| !s.is_empty()) {
                 let bars = crate::working::Bars { write_s: bar(crate::working::WORKING_WRITE_S)?, tail_bytes: bar(keys::TRANSCRIPT_TAIL_BYTES)? as u64 };
@@ -1782,11 +1698,24 @@ fn transcript_ending(config_home: Option<&str>, session: Option<&str>, active: O
     }
     let Some(path) = newest_transcript(home, session) else { return Ok(None) };
     let Some(lines) = tail_lines(&path, limit) else { return Ok(None) };
-    let Some((at, text)) = turn_ending(&lines) else { return Ok(None) };
+    let Some((at, text, streak)) = turn_ending_with_streak(&lines) else { return Ok(None) };
     if active.is_some_and(|a| at < a) {
         return Ok(None);
     }
-    Ok(Some(errored(at, &text, now)))
+    Ok(Some(if streak >= 2 {
+        errored_repeating(at, &text, streak, now)
+    } else {
+        errored(at, &text, now)
+    }))
+}
+
+fn transcript_error_streak(config_home: Option<&str>, session: Option<&str>, limit: u64) -> usize {
+    let (Some(home), Some(session)) = (config_home.filter(|h| !h.is_empty()), session.filter(|s| !s.is_empty())) else {
+        return 0;
+    };
+    let Some(path) = newest_transcript(home, session) else { return 0 };
+    let Some(lines) = tail_lines(&path, limit) else { return 0 };
+    turn_ending_with_streak(&lines).map_or(0, |(_, _, streak)| streak)
 }
 
 /// state.py `hook_turn` (551) for one live session outside a full `Gather` walk (the rest door, goal-rearm, the owner
@@ -1859,14 +1788,33 @@ fn recorded_failure(c: &Rows, now: f64) -> Option<(f64, String)> {
     Some((ended, clip(&pytext::py_str(text), 160)))
 }
 
+fn recorded_error_streak(c: &Rows) -> usize {
+    c.get("turn-ended-error-streak")
+        .filter(|v| !v.is_boolean())
+        .and_then(facts::num)
+        .map(|n| n.max(0.0) as usize)
+        .unwrap_or(1)
+}
+
 fn errored(at: f64, text: &str, now: f64) -> (Option<&'static str>, String) {
     (Some("ERRORED"), format!("\"{text}\" {} ago, and nothing has run in its session since", age((now - at).max(0.0))))
 }
 
+fn errored_repeating(at: f64, text: &str, streak: usize, now: f64) -> (Option<&'static str>, String) {
+    (
+        Some("ERRORED"),
+        format!(
+            "{}{streak}x): \"{text}\" {} ago, and nothing has run in its session since",
+            state::REPEATING_API_ERROR_PREFIX,
+            age((now - at).max(0.0)),
+        ),
+    )
+}
+
 const SIDECAR_RACY_NS: i64 = 2_000_000_000;
 const BEACON_CACHE_CAP: usize = 4096;
-const WATCHED_CACHE_CAP: usize = 16;
-const STATED_CACHE_CAP: usize = 16;
+const WATCHED_CACHE_CAP: usize = 128;
+const STATED_CACHE_CAP: usize = 128;
 const HOOKED_FAILURES_CACHE_CAP: usize = 256;
 
 #[derive(Clone, PartialEq, Eq)]
@@ -1951,8 +1899,7 @@ pub(crate) fn census() -> Vec<fleetd_infra::heap::Reading> {
     out
 }
 
-/// seathooks.py `runs(config_home, "StopFailure")`: the seat's settings run a fleet command on StopFailure. A settings file
-/// that does not read answers False, as gen3's `runs` does.
+/// seathooks.py `runs(config_home, "StopFailure")`: the seat's settings run a fleet command on StopFailure.
 fn hooked_failures(home: &str) -> bool {
     let path = Path::new(home).join("settings.json");
     let stamp = file_stamp(&path);
@@ -2282,36 +2229,60 @@ fn silent_drop_finding(lines: &[String], lookahead: usize) -> Option<String> {
     newest
 }
 
-/// transcripts.py `turn_ending`: (at, text) when the newest main-chain record is an API error.
-fn turn_ending(lines: &[String]) -> Option<(f64, String)> {
+fn error_record_text(record: &Map<String, Value>) -> String {
+    let content = record.get("message").and_then(|m| m.get("content"));
+    let text = match content {
+        Some(Value::Array(blocks)) => blocks
+            .iter()
+            .filter(|b| b.is_object())
+            .map(|b| if pytext::py_truthy(b.get("text")) { pytext::py_str(b.get("text")) } else { String::new() })
+            .collect::<Vec<_>>()
+            .join(" "),
+        other if pytext::py_truthy(other) => pytext::py_str(other),
+        _ => String::new(),
+    };
+    clip(&one_line(&text), 160)
+}
+
+fn turn_ending_with_streak(lines: &[String]) -> Option<(f64, String, usize)> {
+    let mut newest: Option<(f64, String, String)> = None;
+    let mut streak: usize = 0;
     for line in lines.iter().rev() {
         let Ok(Value::Object(record)) = serde_json::from_str::<Value>(line) else { continue };
         let kind = record.get("type").and_then(Value::as_str);
         if !matches!(kind, Some("assistant" | "user")) || pytext::py_truthy(record.get("isSidechain")) {
             continue;
         }
-        if kind != Some("assistant") || !pytext::py_truthy(record.get("isApiErrorMessage")) {
-            return None;
+        if newest.is_none() {
+            if kind != Some("assistant") || !pytext::py_truthy(record.get("isApiErrorMessage")) {
+                return None;
+            }
+            let at = record
+                .get("timestamp")
+                .and_then(Value::as_str)
+                .and_then(fleetd_infra::time::UtcTimestamp::parse_rfc3339)
+                .map(fleetd_infra::time::UtcTimestamp::as_unix_f64)?;
+            let text = error_record_text(&record);
+            let sig = state::api_error_signature(&text);
+            newest = Some((at, text, sig));
+            streak = 1;
+            continue;
         }
-        let content = record.get("message").and_then(|m| m.get("content"));
-        let text = match content {
-            Some(Value::Array(blocks)) => blocks
-                .iter()
-                .filter(|b| b.is_object())
-                .map(|b| if pytext::py_truthy(b.get("text")) { pytext::py_str(b.get("text")) } else { String::new() })
-                .collect::<Vec<_>>()
-                .join(" "),
-            other if pytext::py_truthy(other) => pytext::py_str(other),
-            _ => String::new(),
-        };
-        let at = record
-            .get("timestamp")
-            .and_then(Value::as_str)
-            .and_then(fleetd_infra::time::UtcTimestamp::parse_rfc3339)
-            .map(fleetd_infra::time::UtcTimestamp::as_unix_f64)?;
-        return Some((at, clip(&one_line(&text), 160)));
+        if kind == Some("user") {
+            continue;
+        }
+        if !pytext::py_truthy(record.get("isApiErrorMessage")) {
+            break;
+        }
+        let sig = state::api_error_signature(&error_record_text(&record));
+        let target_sig = &newest.as_ref().unwrap().2;
+        if !target_sig.is_empty() && sig == *target_sig {
+            streak += 1;
+        } else {
+            break;
+        }
     }
-    None
+    newest.map(|(at, text, _)| (at, text, streak))
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -2328,12 +2299,10 @@ fn keyed(words: &[String], word: &str) -> Option<String> {
     words.iter().rev().find_map(|w| w.split_once('=').filter(|(n, v)| n.trim() == word && !v.trim().is_empty()).map(|(_, v)| v.trim().to_owned()))
 }
 
-/// gen3 proctree `TREE_HOPS`: how deep a pane's process tree is walked.
 const TREE_HOPS: usize = 64;
 
 /// One process's (ppid, starttime ticks) from `<proc>/<pid>/stat`, or None once it is gone.
 fn proc_stat(proc_root: &Path, pid: i64) -> Option<(i64, u64)> {
-    // fail-open-allow: gen3 devinsessions._ppid/_born: a /proc entry that will not read is a process gone, no arrest
     let raw = std::fs::read(proc_root.join(pid.to_string()).join("stat")).ok()?;
     let raw = String::from_utf8_lossy(&raw);
     let fields: Vec<&str> = raw.get(raw.rfind(')')? + 2..)?.split_whitespace().collect();
@@ -2341,19 +2310,15 @@ fn proc_stat(proc_root: &Path, pid: i64) -> Option<(i64, u64)> {
 }
 
 fn proc_cmdline(proc_root: &Path, pid: i64) -> String {
-    // fail-open-allow: gen3 devinsessions._cmdline: an unread cmdline is no tool shell, so no arrest
     std::fs::read(proc_root.join(pid.to_string()).join("cmdline"))
         .map(|raw| String::from_utf8_lossy(&raw).replace('\0', " ").split_whitespace().collect::<Vec<_>>().join(" "))
         .unwrap_or_default()
 }
 
-/// The end of a hub-cost wrapper in `command`: `call_<hex>.sh` (gen3 `_CALL_SH`) or `repl_<uuid>.sh`. One helper,
-/// shared with `wake::waiters::words`, so a wrapped waiter and a wrapped tool shell unwrap the same way.
 fn call_sh_end(command: &str) -> Option<usize> {
     crate::wake::waiters::wrapper_end(command)
 }
 
-/// gen3 devinsessions `_GATE_JOIN` (`(?:^|\s)fab gate --join\b`).
 fn gate_join(command: &str) -> bool {
     const WORDS: &str = "fab gate --join";
     command.match_indices(WORDS).any(|(at, _)| {
@@ -2366,8 +2331,6 @@ fn gate_join(command: &str) -> bool {
 /// ({ppid: [pid]}, {pid: ppid}): one pass over a process table.
 type ProcTable = (BTreeMap<i64, Vec<i64>>, BTreeMap<i64, i64>);
 
-/// gen3 proctree.py `children_map` (:55-68): ({ppid: [pid]}, {pid: ppid}) from one pass over `proc_root`, or None when the
-/// table does not list. A pid whose stat does not read is a process gone (gen3 `_stat` :38-52).
 fn children_map(proc_root: &Path) -> Option<ProcTable> {
     let (mut children, mut ppids): ProcTable = (BTreeMap::new(), BTreeMap::new());
     for entry in std::fs::read_dir(proc_root).ok()?.flatten() {
@@ -2380,7 +2343,6 @@ fn children_map(proc_root: &Path) -> Option<ProcTable> {
     Some((children, ppids))
 }
 
-/// gen3 proctree.py `pane_tree` (:71-85): `leader` and every descendant of it, walked at most `TREE_HOPS` deep.
 fn pane_tree(children: &BTreeMap<i64, Vec<i64>>, leader: i64) -> BTreeSet<i64> {
     let (mut tree, mut todo) = (BTreeSet::from([leader]), vec![(leader, 0)]);
     while let Some((pid, depth)) = todo.pop() {
@@ -2395,11 +2357,8 @@ fn pane_tree(children: &BTreeMap<i64, Vec<i64>>, leader: i64) -> BTreeSet<i64> {
     tree
 }
 
-/// gen3 proctree.py `CALL_HEAD` (:32): how much of a call's command a reader is shown.
 const CALL_HEAD: usize = 120;
 
-/// gen3 waiters.py `prove` (:249-267) over `proc_root`: whether `pid` is a proven seat waiter (by its argv, and its
-/// environment when no `--seat` names one, between two start-time reads that agree). An unread fact proves no waiter.
 fn proven_waiter(proc_root: &Path, pid: i64) -> bool {
     use crate::census::ProcFs;
     use crate::wake::waiters;
@@ -2413,12 +2372,6 @@ fn proven_waiter(proc_root: &Path, pid: i64) -> bool {
     matches!(waiters::prove(owned, before, life(), argv, env), waiters::Proven::Waiter { .. })
 }
 
-/// gen3 proctree.py `open_calls` (:97-129): [(pid, command)] of the tool calls process `pid` still runs, in pid order;
-/// None when the process table does not list (an unread answer, never none). A call is a hub-cost wrapper
-/// ([`call_sh_end`], gen3 `CALL_SH` :30) in `pid`'s tree that no other wrapper holds, shown as the command its first
-/// child runs (else its own), cut at `CALL_HEAD`. A call with a proven waiter anywhere under it is the seat's waiter and
-/// no work, so it is left out; everything else the process holds that is no wrapper (a language server, an MCP server) is
-/// no call either.
 pub fn open_calls(proc_root: &Path, pid: i64) -> Option<Vec<(i64, String)>> {
     let (children, parent) = children_map(proc_root)?;
     let lines: BTreeMap<i64, String> = pane_tree(&children, pid).into_iter().filter(|m| *m != pid)
@@ -2444,9 +2397,6 @@ pub fn open_calls(proc_root: &Path, pid: i64) -> Option<Vec<(i64, String)>> {
     Some(out)
 }
 
-/// gen3 devinsessions `open_tool` (b1ee4b3ba7): (pid, age s, head) when `leader`'s process tree holds exactly one tool
-/// shell (the outermost process whose command is a hub-cost `call_*.sh` wrapper or `fab gate --join`) open for at least
-/// `bar` seconds, else None. Zero shells, two, a younger one, or a process table that will not read is no arrest.
 pub fn open_tool(proc_root: &Path, leader: Option<i64>, now: f64, bar: f64) -> Option<(i64, f64, String)> {
     let leader = leader.filter(|l| *l > 0)?;
     if bar.is_nan() || bar <= 0.0 {
@@ -2460,7 +2410,6 @@ pub fn open_tool(proc_root: &Path, leader: Option<i64>, now: f64, bar: f64) -> O
     let outer: Vec<i64> = matched.iter().copied().filter(|pid| !ppids.get(pid).is_some_and(|p| matched.contains(p))).collect();
     let [pid] = outer[..] else { return None };
     let (_, ticks) = proc_stat(proc_root, pid)?;
-    // fail-open-allow: gen3 devinsessions._born: an unread btime leaves the call's age unknown, so no arrest
     let held = now - crate::census::started_at(proc_root, ticks)?;
     if held < bar {
         return None;
@@ -2471,10 +2420,7 @@ pub fn open_tool(proc_root: &Path, leader: Option<i64>, now: f64, bar: f64) -> O
     Some((pid, held, head.chars().take(160).collect()))
 }
 
-/// state.py `progress_text` (293): a pane tail with its spinner glyphs (`_SPINNER`) dropped, each counted span
-/// (`_COUNTED`: `12s`, `3.5k`, `40%`, `250 ms`, not followed by a letter) read as `#` and each run of `#`s (`_RUN`) as
-/// one, blank lines left out: two reads of a pane that only redrew are equal. A hand-written scanner of gen3's three
-/// fixed patterns (fleetd-infra regex.rs: fixed patterns stay scanners; `_COUNTED`'s lookahead is not in regex-lite).
+/// state.py `progress_text` (293): a pane tail with its spinner glyphs (`_SPINNER`) dropped, each counted span (`_COUNTED`: `12s`, `3.5k`, `40%`, `250 ms`, not followed by a letter) read as `#` and each run of `#`s (`_RUN`) as one, blank lines left out: two reads of a pane that only redrew are equal.
 pub fn progress_text(tail: &str) -> String {
     let spinner = |c: char| ('\u{2800}'..='\u{28ff}').contains(&c) || "\u{b7}\u{2722}\u{2733}\u{2736}\u{273b}\u{273d}".contains(c);
     // Nd only (Python `str.isdecimal`): `char::is_numeric` also takes fractions and Roman numerals, which `\d` does not.
@@ -2577,7 +2523,6 @@ fn with_progress(global: &Path, f: impl FnOnce(&mut Map<String, Value>) -> bool)
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
     let guard = path.parent().and_then(|dir| std::fs::create_dir_all(dir).ok())
         .and_then(|()| fleetd_infra::fs::LockGuard::exclusive_until(Path::new(&lock), deadline, std::time::Duration::from_millis(10)).ok());
-    // fail-open-allow: gen3 _read_progress_doc: a missing, unreadable or foreign document is an empty one
     let mut doc = fleetd_infra::fs::read_regular(&path).ok().and_then(|b| serde_json::from_slice::<Value>(&b).ok())
         .and_then(|v| v.as_object().cloned()).unwrap_or_default();
     if f(&mut doc) && guard.is_some() {
@@ -2780,7 +2725,9 @@ impl Watched {
         if let Some((key, true)) = stamp {
             if let Ok(mut guard) = WATCHED_CACHE.get_or_init(Default::default).lock() {
                 if guard.len() >= WATCHED_CACHE_CAP && !guard.contains_key(path) {
-                    guard.clear();
+                    if let Some(victim) = guard.keys().next().cloned() {
+                        guard.remove(&victim);
+                    }
                 }
                 guard.insert(path.to_path_buf(), (key, watched.clone()));
             }
@@ -2805,18 +2752,9 @@ struct Stated {
     note: Option<String>,
 }
 
-/// usagestated.py `load`: the ledger's clean rows. A ledger that will not read walls nothing (gen3: `fleet capacity
-/// stated` says why).
-/// The seat record's field a seat (or the engine gate its harness runs) writes while its model engine holds its turn:
-/// `{because, at, until, by}`, through `fleet seat set <seat> --engine-held TEXT [--until T]` and cleared by
-/// `--engine-held none` (crate::seatset).
+/// usagestated.py `load`: the ledger's clean rows.
 pub const ENGINE_HELD: &str = "engine_held";
 
-/// The line's text while `record` states its engine holds its turn, or None (no statement, a cleared one, or one whose
-/// `until` has passed). THE CLASS (owner 12-12 18:46Z: "smart enough to tell the difference between walled upstream and
-/// other types of stuck"): a seat whose local engine is down keeps its program and its turn, held by its own gate, and its
-/// redrawing pane read Stuck and paged the owner. A held engine is a wall, so the seat reads Cut off naming it, and
-/// seat-events (which pages only Stuck and deaf seats) is silent; nothing is stopped, frozen or typed.
 pub fn engine_held(record: &Rows, now: f64) -> Option<String> {
     let held = record.get(ENGINE_HELD)?.as_object()?;
     let because = held.get("because").and_then(Value::as_str).map(str::trim).filter(|b| !b.is_empty())?;
@@ -2851,7 +2789,9 @@ fn stated_rows(path: &Path) -> Vec<Stated> {
     if let Some((key, true)) = stamp {
         if let Ok(mut guard) = STATED_CACHE.get_or_init(Default::default).lock() {
             if guard.len() >= STATED_CACHE_CAP && !guard.contains_key(path) {
-                guard.clear();
+                if let Some(victim) = guard.keys().next().cloned() {
+                    guard.remove(&victim);
+                }
             }
             guard.insert(path.to_path_buf(), (key, rows.clone()));
         }
@@ -2968,7 +2908,23 @@ impl crate::identity::Settings for IdentityLookup<'_> {
 // The live pane host reader.
 // ---------------------------------------------------------------------------------------------
 
-type FlightSlot<T> = Arc<(Mutex<Option<Option<T>>>, Condvar)>;
+struct FlightState<T> {
+    result: Option<Option<T>>,
+    #[cfg(test)]
+    waiters: usize,
+}
+
+impl<T> FlightState<T> {
+    fn new() -> Self {
+        Self {
+            result: None,
+            #[cfg(test)]
+            waiters: 0,
+        }
+    }
+}
+
+type FlightSlot<T> = Arc<(Mutex<FlightState<T>>, Condvar)>;
 type FlightMap<K, T> = Mutex<BTreeMap<K, (bool, FlightSlot<T>)>>;
 
 /// A leader that unwinds before it answers: its slot leaves the map (so a waiter that wakes leads a fresh read rather
@@ -2981,7 +2937,7 @@ impl<K: Ord, T> Drop for AbortSlot<'_, K, T> {
             if m.get(&self.1).is_some_and(|(_, s)| Arc::ptr_eq(s, &slot)) { m.remove(&self.1); }
             drop(m);
             let mut st = slot.0.lock().unwrap_or_else(|p| p.into_inner());
-            if st.is_none() { *st = Some(None); slot.1.notify_all(); }
+            if st.result.is_none() { st.result = Some(None); slot.1.notify_all(); }
         }
     }
 }
@@ -2994,25 +2950,33 @@ fn pane_flight<K: Ord + Clone, T: Clone>(map: &FlightMap<K, T>, key: K, fresh: b
                 if !fresh || *was_fresh {
                     (Arc::clone(existing), false)
                 } else {
-                    let s = Arc::new((Mutex::new(None), Condvar::new()));
+                    let s = Arc::new((Mutex::new(FlightState::new()), Condvar::new()));
                     m.insert(key.clone(), (true, Arc::clone(&s)));
                     (s, true)
                 }
             } else {
-                let s = Arc::new((Mutex::new(None), Condvar::new()));
+                let s = Arc::new((Mutex::new(FlightState::new()), Condvar::new()));
                 m.insert(key.clone(), (fresh, Arc::clone(&s)));
                 (s, true)
             }
         };
         if !leader {
             let mut st = slot.0.lock().unwrap_or_else(|p| p.into_inner());
-            while st.is_none() { st = slot.1.wait(st).unwrap_or_else(|p| p.into_inner()); }
-            if let Some(Some(v)) = st.as_ref() { return v.clone(); }
+            #[cfg(test)]
+            {
+                st.waiters += 1;
+            }
+            while st.result.is_none() { st = slot.1.wait(st).unwrap_or_else(|p| p.into_inner()); }
+            #[cfg(test)]
+            {
+                st.waiters = st.waiters.saturating_sub(1);
+            }
+            if let Some(Some(v)) = st.result.as_ref() { return v.clone(); }
             continue;
         }
         let mut guard = AbortSlot(map, key.clone(), Some(Arc::clone(&slot)));
         let res = work();
-        *slot.0.lock().unwrap_or_else(|p| p.into_inner()) = Some(Some(res.clone()));
+        slot.0.lock().unwrap_or_else(|p| p.into_inner()).result = Some(Some(res.clone()));
         slot.1.notify_all();
         guard.2 = None;
         return res;
@@ -3067,11 +3031,10 @@ impl Panes for LivePanes<'_> {
 
 impl LivePanes<'_> {
     /// A look may take a held screen (PaneHost::tail_held: Orca's process screen cache, younger than
-    /// `seats.pane_tail_ttl_s`) only when this walk's list shows the pane quiet for at least that long: every screen the
-    /// cache can hold was then read after the pane's last output, so it is the pane now. A pane that wrote inside the TTL,
-    /// one whose host names no last output, a list that did not read or a TTL that did not read is read now: an unknown
-    /// output is never "did not write" (12-08: the held look answered a lost-agent line or a wall from a screen up to
-    /// 60 s older than the pane's output).
+    /// `seats.pane_tail_ttl_s`) only when this walk's list shows the pane quiet for at least that long: every screen
+    /// the cache can hold was then read after the pane's last output, so it is the pane now. A pane that wrote inside
+    /// the TTL, one whose host names no last output, a list that did not read or a TTL that did not read is read now:
+    /// an unknown output is never "did not write".
     fn quiet_past_ttl(&self, host: Option<&str>, handle: &str) -> bool {
         let Ok(ttl) = self.settings.number(keys::PANE_TAIL_TTL_S) else { return false };
         let Ok(panes) = self.panes(host) else { return false };
@@ -3107,14 +3070,26 @@ mod flight_teeth {
         std::thread::spawn(move || {
             let _ = done.send(pane_flight(&m, 1, false, || 7));
         });
-        std::thread::sleep(Duration::from_millis(50));
+        let wait_deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let mut parked = false;
+        while std::time::Instant::now() < wait_deadline {
+            if map
+                .lock()
+                .unwrap()
+                .get(&1)
+                .is_some_and(|(_, slot)| slot.0.lock().unwrap().waiters > 0)
+            {
+                parked = true;
+                break;
+            }
+            std::thread::yield_now();
+        }
+        assert!(parked, "follower never parked on leader slot");
         let _ = release.send(());
         assert!(leader.join().is_err(), "the leader unwound");
         assert_eq!(done_rx.recv_timeout(Duration::from_secs(5)), Ok(7), "the follower leads a fresh read once the leader unwinds");
     }
 
-    /// gen3 state.py `progress_text`: a pane that only redrew (spinner glyph, elapsed timers, token counters) reads the
-    /// same; a new word on it does not.
     #[test]
     fn progress_text_drops_the_spinner_and_counters_but_keeps_new_words() {
         let a = "\u{280b} Thinking\u{2026} (12s \u{b7} 3.4k tokens \u{b7} esc to interrupt)\n\n> prompt";
@@ -3126,8 +3101,6 @@ mod flight_teeth {
         assert_ne!(progress_text(a), progress_text("\u{280b} Writing file x.rs (14s)\n> prompt"));
     }
 
-    /// gen3 state.py `pane_progress` + `clear_pane_progress` (14914ec782's clock): the first read starts the clock, a
-    /// redraw keeps it, a new word or a new pane restarts it, and a between-turn boundary clears it.
     #[test]
     fn the_spinner_stall_clock_holds_across_redraws_and_restarts_on_progress() {
         let global = std::env::temp_dir().join(format!("pane-progress-{}", std::process::id()));
@@ -3161,8 +3134,6 @@ mod flight_teeth {
     const CALL: &[&str] = &["/bin/bash", "/g/.state/hooks/.state/hub-cost/scripts/call_9f3a01.sh", "fab", "gate", "--join", "job_1"];
     const JOIN: &[&str] = &["fab", "gate", "--join", "job_1"];
 
-    /// gen3 devinsessions.open_tool (b1ee4b3ba7): one outermost tool shell under the pane's leader, older than the bar,
-    /// is the arrest; its descendants are the same call; two shells or a young one are none.
     #[test]
     fn open_tool_names_the_one_old_tool_shell_under_the_pane_leader() {
         let proc = fake_proc("one", &[(100, 1, "devin", &["devin"], 0), (200, 100, "bash", CALL, 0), (300, 200, "fab", JOIN, 10), (400, 300, "cargo", &["cargo", "test"], 20)]);
@@ -3175,9 +3146,6 @@ mod flight_teeth {
         let _ = std::fs::remove_dir_all(&two);
     }
 
-    /// Read-after cure on e0b99aa38 (`9e4700efe2`): `TREE_HOPS` bounds process-tree depth, not total visited
-    /// descendants. With >64 shallow sibling descendants in one branch, counting popped nodes exhausted `hops`
-    /// before the sibling branch was visited (missing a single open tool shell or misreading two shells as one).
     #[test]
     fn open_tool_walks_wide_shallow_trees_and_bounds_depth_at_tree_hops() {
         let mut rows: Vec<(i64, i64, &str, &[&str], u64)> = vec![
@@ -3273,9 +3241,6 @@ mod flight_teeth {
         }
     }
 
-    /// Codex 520d6d31 on f475b3f87: a Devin turn held by one foreground `fab gate --join` streams new suite lines onto its
-    /// pane, so only the open-tool arm sees it; gen5 had only the subagent and unchanged-digest arms. Through the walk's
-    /// own turn read: the seat reads its turn jammed on the open call, and seat-events' ARRESTED row names it.
     #[test]
     fn a_devin_turn_held_by_one_streaming_tool_call_reads_jammed() {
         let proc = fake_proc("stream", &[(100, 1, "devin", &["devin"], 0), (200, 100, "bash", CALL, 0), (300, 200, "fab", JOIN, 10)]);
@@ -3317,11 +3282,9 @@ mod flight_teeth {
         }
     }
 
-    const DEVIN_RESUME: &str = " Resume this session from which directory?\n \u{276d} 1 Session's original directory\n     ~/dev/akapug/fleet-rebuild-wt/seats/dv\n   2 Use current directory once\n   3 Remember current directory\n \u{2191}\u{2193} select \u{b7} \u{21b5} confirm \u{b7} esc cancel\n";
+    const DEVIN_RESUME: &str = " Resume this session from which directory?\n \u{276d} 1 Session's original directory\n     ~/dev/akapug/fleet-main-wt/seats/dv\n   2 Use current directory once\n   3 Remember current directory\n \u{2191}\u{2193} select \u{b7} \u{21b5} confirm \u{b7} esc cancel\n";
 
-    /// TOOTH (12-12, fleet-rebuild-devin-swe21: 3h31m at Devin's resume-directory question, read Unknown "its pane has
-    /// shown nothing new for 5h10m"): a quiet hookless pane showing a `seats.blocking_prompts` question reads its turn
-    /// jammed, naming the question; with no table the same pane reads as before (the stale frame's Unknown).
+    /// TOOTH: a quiet hookless pane showing a `seats.blocking_prompts` question reads its turn jammed, naming the question; with no table the same pane reads as before (the stale frame's Unknown).
     #[test]
     fn a_quiet_pane_at_a_cli_prompt_reads_blocked_naming_it() {
         let global = std::env::temp_dir().join(format!("cli-prompt-global-{}", std::process::id()));
@@ -3359,27 +3322,22 @@ mod flight_teeth {
         }
     }
 
-    /// fleet-rebuild-devin-swe21's screen at 11:23Z, its bottom 14 rows (orca terminal read --screen): the turn ended at
-    /// 10:56Z on Devin's empty composer.
-    const DEVIN_IDLE: &str = " \u{2502} task/13661 keybind             \u{2502} closed \u{2014} already cured on main         \u{2502}\n\
+    const DEVIN_IDLE: &str = " \u{2502} task/23661 keybind             \u{2502} closed \u{2014} already cured on main         \u{2502}\n\
          \u{251c}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{253c}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2524}\n\
-         \u{2502} task/13665 fold-parity         \u{2502} tip  5edcbf59  in LAND_PREFLIGHT       \u{2502}\n\
+         \u{2502} task/23665 fold-parity         \u{2502} tip  5edcbf59  in LAND_PREFLIGHT       \u{2502}\n\
          \u{251c}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{253c}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2524}\n\
-         \u{2502} task/13667 legacy task rows    \u{2502} tip  42b446ac  queued, preflight green \u{2502}\n\
+         \u{2502} task/23667 legacy task rows    \u{2502} tip  42b446ac  queued, preflight green \u{2502}\n\
          \u{2514}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2534}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2518}\n\
          Tasks 13665/13667 stay open until their shas reach trunk (close requires commit-on-main proof) \u{2014}\n\
          I'll close them when the land RESULTs arrive. Report posted in-room ( d3e1308c345c ), beacon\n\
          alive. Standing by for land results.\n\
-         \u{25cf} ~/dev/akapug/fleet-gen5-wt/seats/fleet-rebuild-devin-swe21\n\
+         \u{25cf} ~/dev/akapug/fleet-wt/seats/fleet-main-devin-swe21\n\
         \u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500} Read brief and DMs, then start task 130\u{2026} \u{2500}\n\
         \u{276d} Ask Devin to build features, fix bugs, or work on your code\n\
         \u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\n\
         SWE-2.1 Medium \u{b7} bypass \u{b7} 411 subagents \u{2193}                        Context: 68k / 262k tokens (26%)\n";
 
-    /// TOOTH (12-12 10:57Z-11:23Z, fleet-rebuild-devin-swe21; seat-events 23dbf7d0, meta 36a0764b): a pane at its CLI's
-    /// empty prompt that still writes bytes read Stuck ("only its spinner and timer redraw") after seats.turn_stall_s, and
-    /// a quiet one read Unknown after seats.frame_stale_s. With `seats.vendor_cli_idle_marker` naming Devin's prompt both
-    /// read between turns; a mid-turn screen ("Guide Devin while it works") and an empty table read as before.
+    /// TOOTH: a pane at its CLI's empty prompt that still writes bytes read Stuck ("only its spinner and timer redraw") after seats.turn_stall_s, and a quiet one read Unknown after seats.frame_stale_s.
     #[test]
     fn a_pane_at_its_clis_empty_prompt_reads_between_turns_not_stuck() {
         let mid = DEVIN_IDLE.replace("\u{276d} Ask Devin to build features, fix bugs, or work on your code", "\u{2827} Thinking\u{2026} (3m 12s)\n\u{276d} Guide Devin while it works");
@@ -3421,10 +3379,10 @@ mod flight_teeth {
          \x20╰──────────────────────────────────────────────── Grok 4.7 (high) · always-approve ─╯\n\
          \x20Ctrl+x:shortcuts                                                            [unified]\n";
 
-    /// TOOTH (12-15 10:30Z-10:47Z): a Grok seat whose turn had ended sat at its empty prompt while four rows waited,
-    /// because the idle table named no word for its CLI, so a quiet pane read Unknown after seats.frame_stale_s and no
-    /// wake was typed. The screens are captured ones. A finished turn over an empty composer is between turns however old
-    /// the frame is; a frozen turn, a retrying one, a half-typed line and a start page stay what they were.
+    /// TOOTH: a Grok seat whose turn had ended sat at its empty prompt while four rows waited, because the idle table
+    /// named no word for its CLI, so a quiet pane read Unknown after seats.frame_stale_s and no wake was typed. The
+    /// screens are captured ones. A finished turn over an empty composer is between turns however old the frame is; a
+    /// frozen turn, a retrying one, a half-typed line and a start page stay what they were.
     #[test]
     fn a_grok_pane_at_its_finished_turn_reads_between_turns_however_old_the_frame() {
         let rec = serde_json::json!({"seat": "gk", "harness": "vendor-cli", "cli": "grok", "pane_host": "orca", "handle": "h1"});
@@ -3459,10 +3417,10 @@ mod flight_teeth {
         }
     }
 
-    /// TOOTH (12-15): an OpenCode seat at its provider's limit, a line fleet typed still in its box, read "its turn has not
-    /// ended" for 36 minutes and held its queued relaunch. A still screen that draws OpenCode's input box over a status row
-    /// with no turn mark is between turns, whatever the box holds; a frozen turn, a screen without that box, and the same
-    /// screen of a CLI that does not say are Unknown as before. Text in the box is never the empty prompt.
+    /// TOOTH: an OpenCode seat at its provider's limit, a line fleet typed still in its box, read "its turn has not
+    /// ended" for 36 minutes and held its queued relaunch. A still screen that draws OpenCode's input box over a status
+    /// row with no turn mark is between turns, whatever the box holds; a frozen turn, a screen without that box, and
+    /// the same screen of a CLI that does not say are Unknown as before. Text in the box is never the empty prompt.
     #[test]
     fn a_still_opencode_pane_with_text_in_its_box_reads_between_turns_and_a_frozen_turn_does_not() {
         use crate::cliprompt::tests as shown;
@@ -3504,6 +3462,35 @@ mod flight_teeth {
             let _ = std::fs::remove_dir_all(&global);
         }
         assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    }
+
+    /// TOOTH: OpenCode 2.5.1 sitting at its empty local-provider prompt 4s after resume (inside `seats.pane_busy_s`)
+    /// reads between turns via `seats.vendor_cli_idle_marker` rather than `"its pane wrote output 4s ago"`, while an
+    /// actively streaming turn or a typed draft still reads mid-turn inside the busy window.
+    #[test]
+    fn opencode_251_idle_prompt_reads_between_turns_even_inside_pane_busy_window() {
+        use crate::cliprompt::tests::OPENCODE_251_IDLE;
+        let streaming = OPENCODE_251_IDLE.replacen("  /private/tmp/fl/demo:main ", "  \u{2b1d}\u{2b1d}\u{25a0}\u{25a0}\u{25a0}\u{25a0}\u{25a0}\u{25a0}  esc interrupt ", 1);
+        let drafted = OPENCODE_251_IDLE.replacen("  \u{2503}\n  \u{2503}\n  \u{2503}\n  \u{2503}  Build auto", "  \u{2503}\n  \u{2503}  hello draft\n  \u{2503}\n  \u{2503}  Build auto", 1);
+        let rec = serde_json::json!({"seat": "demo-qwen", "harness": "vendor-cli", "cli": "opencode", "family": "opencode", "pane_host": "tmux", "handle": "seat-demo-qwen"});
+        for (tag, screen, want_fact, want_why) in [
+            ("idle-4s", OPENCODE_251_IDLE.to_owned(), Fact::word(state::TURN_BETWEEN), "empty prompt"),
+            ("streaming-4s", streaming, Fact::word(state::TURN_MID), "wrote output 4s ago"),
+            ("drafted-4s", drafted, Fact::word(state::TURN_MID), "wrote output 4s ago"),
+        ] {
+            let global = std::env::temp_dir().join(format!("oc251-busy-{tag}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&global);
+            std::fs::create_dir_all(global.join("proc")).unwrap();
+            let screen: &'static str = Box::leak(screen.into_boxed_str());
+            let (panes, keys, cache) = (Still(screen), IdleKeys(crate::duty::shipped_defaults()["seats.vendor_cli_idle_marker"].clone()), LiveCache::default());
+            let pane = Pane { handle: "seat-demo-qwen".into(), alive: true, last_output_s: Some(4.0), ..Pane::default() };
+            let reads = LiveReads { global_dir: &global, proc_root: &global.join("proc"), settings: &keys, panes: &panes, now: 10_000.0, cache: &cache, chat: None };
+            let (fact, why) = reads.turn(rec.as_object(), Some(&pane), None, Some(true));
+            let why = why.unwrap_or_default();
+            assert_eq!(fact, want_fact, "{tag}: {why}");
+            assert!(why.contains(want_why), "{tag}: {why}");
+            let _ = std::fs::remove_dir_all(&global);
+        }
     }
 }
 
@@ -3601,9 +3588,15 @@ mod tail_growth {
         assert_eq!(tail_lines(&path, limit), oracle(&path, limit), "regrown");
 
         // A same-size rewrite: same length, different bytes, new stamps — never the held window.
-        std::thread::sleep(std::time::Duration::from_millis(5));
+        let prev_mtime = std::fs::metadata(&path).unwrap().modified().unwrap();
         let size = std::fs::metadata(&path).unwrap().len() as usize;
         std::fs::write(&path, "z".repeat(size)).unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(prev_mtime + std::time::Duration::from_secs(1))
+            .unwrap();
         assert_eq!(tail_lines(&path, limit), oracle(&path, limit), "same-size rewrite");
 
         // A same-inode regrow past the old end with different bytes (copytruncate's shape): the seam fails.
@@ -3670,8 +3663,6 @@ mod tail_creep {
         cache.entries.get(path).map(|e| e.window.len()).unwrap_or(0)
     }
 
-    /// Meta's creep check (room row b16687cd42c6): a transcript growing 2 MiB in 1 KiB steps at a 256 KiB limit must
-    /// hold ~256 KiB of window, not climb toward TAIL_WINDOW_CAP the way keep-whatever-the-file-grew-to did.
     #[test]
     fn held_window_stays_at_the_largest_limit_asked() {
         let dir = std::env::temp_dir().join(format!("tail-creep-{}", std::process::id()));

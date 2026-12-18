@@ -1,7 +1,3 @@
-//! `fleetd tick fabd_node ...` (gen3 `scripts/fabd_node.py` + `fabd/nodedisk.py` `merge_policy`):
-//! follows the door's selected release for `fabd` beside the front (`fabd_node.front_host`) or on a node
-//! (`fabd_node.host`), renders door policy, node SSH logins, and merged disk policy, manages the unit,
-//! enforces hotfix holds, prunes old release trees, and runs zero Python.
 
 use crate::policy::canonicalize_json;
 use fleetd_infra::child::{capped, QUIET_GIT};
@@ -45,7 +41,8 @@ const ROLE_LEVELS: &[&str] = &["keep_gb", "act_gb", "alarm_gb"];
 const UNIT_READ: &[&str] = &["LoadState", "Transient", "KillMode", "TimeoutStopUSec", "ExecStart", "WorkingDirectory", "Environment", "Slice"];
 const USAGE: &str = "usage: fabd_node {follow,hotfix,state,digest,rows,policy,disk,prune} ...";
 
-const DOOR_POLICY: &[(&str, &str)] = &[
+/// The policy keys the door writes into fabd.json at each pass, each with the fleet setting it writes from.
+pub const DOOR_POLICY: &[(&str, &str)] = &[
     ("job.busy_window_s", "fabd_node.busy_window_s"), ("node.data_host", "fabd_node.data_host"),
     ("node.gc_docker_bind_roots", "fabd_node.gc_docker_bind_roots"), ("node.reboot_auto", "fabd_node.reboot_auto"),
     ("node.reboot_back_wait_s", "fabd_node.reboot_back_wait_s"), ("node.reboot_back_waits", "fabd_node.reboot_back_waits"),
@@ -57,6 +54,10 @@ const DOOR_POLICY: &[(&str, &str)] = &[
     ("placement.grant_within_load", "fabd_node.grant_within_load"), (crate::reserves::TABLE_KEY, "fabd_node.reserves"),
     ("witness.core", "fabd_node.witness_core"),
 ];
+
+/// The fleet setting the door writes `key` from into fabd.json at each pass, when the door owns `key` (DOOR_POLICY): a
+/// live config.set of it would come back as the door's value at its next pass, so config.set refuses it and names this.
+pub fn door_setting(key: &str) -> Option<&'static str> { DOOR_POLICY.iter().find(|(k, _)| *k == key).map(|(_, s)| *s) }
 
 const INHERIT: &[&str] = &[
     "fabd_node.busy_window_s", "fabd_node.gc_docker_bind_roots", "fabd_node.grant_within_load", "fabd_node.reserves",
@@ -75,34 +76,21 @@ const NON_INHERIT: &[&str] = &[
     DEFER_RUNNING_KEY, DEFER_MAX_KEY, DEFER_DRAIN_KEY, "fabd_node.timeout_s", FENCE_REQUIRED_KEY, FENCE_ROOM_KEY,
 ];
 
-/// The value fabd.json must state for placement.disk_claims_written, and the restarted fabd must run, before a pass lifts
-/// the boot fence (lift_dispatch_fence). false until the disk-claim follow-on lands with fleet-codex's AGREE (meld
-/// 1797104914, codex 8d46b201): the release that carried the written feed (d8c464e38a) credits written bytes when it is
-/// true. Whoever turns the credit on sets fabd.json and this setting together; one without the other keeps dispatch
-/// paused and pages.
+/// The value fabd.json must state for placement.disk_claims_written, and the restarted fabd must run, before a pass lifts the boot fence (lift_dispatch_fence).
 const FENCE_REQUIRED_KEY: &str = "fabd_node.required_disk_claims_written";
 /// The chat room a fence the pass could not lift pages (fleet chat post --room).
 const FENCE_ROOM_KEY: &str = "fabd_node.fence_alarm_room";
 const FENCED_KEY: &str = "placement.disk_claims_written";
 
-/// The gen5 estate (`<root>/releases/<sha>`, `<root>/live`) as fleetd-release's gen5follow.rs names it: the release
-/// follower moves `<root>/live` with every flip and rollback, and a follow pass given no --release runs what it names.
-const ESTATE_ROOT_KEY: &str = "release.gen5_follow.estate_root";
-const ESTATE_ROOT_DEFAULT: &str = "{global}/artifacts/fleet/gen5";
-/// fabd_node.root's shipped default: fabd's tree (`state/` is its --state-root) under the fleet home, so it is one of
-/// the datastores a reboot or hub move carries with ~/.fleet (rule 12-08, datastores-census-1208). A site's override
-/// may name any path; `{global}`, `{fleet}` and a leading `~` expand as the estate root's do (expand_home_path).
+const ESTATE_ROOT_KEY: &str = "release.follow.estate_root";
+const ESTATE_ROOT_DEFAULT: &str = "{global}/artifacts/fleet/runtime";
+/// fabd_node.root's shipped default: fabd's tree (`state/` is its --state-root) under the fleet home, so it is one
+/// of the datastores a reboot or hub move carries with ~/.fleet. A site's override may name any path; `{global}`,
+/// `{fleet}` and a leading `~` expand as the estate root's do (expand_home_path).
 pub(crate) const ROOT_DEFAULT: &str = "{global}/fabd";
 
-/// A restart of fabd re-adopts the node attempts its last process ran (engine.rs `recover_orphans`, `restart_keeps`) and
-/// ends the rest, requeueing their RUNNING jobs (job.restart_requeue): a local attempt, one gen3 placed, and every node
-/// attempt when node.lifeline_adopt_grace_s does not outlast the restart (`node_attempts_outlive`). A follow pass holds the
-/// restart while a job the restart would end has run past this many seconds; 0 never holds. A job it re-adopts (a
-/// resident service, a long hold) never holds it: 12-12 22:49Z the drain held a release 2330 s and paused dispatch 301 s
-/// for 9 such jobs, and the restart adopted all 9.
 const DEFER_RUNNING_KEY: &str = "fabd_node.defer_restart_running_s";
-/// The longest a pass holds a restart it owes: past it the pass drains fabd (DEFER_DRAIN_KEY) and restarts, so a busy
-/// fab never pins a release. 12-12: 20-25 jobs always running held fabd on 685b2a43 for hours past two fabd fixes.
+/// The longest a pass holds a restart it owes: past it the pass drains fabd (DEFER_DRAIN_KEY) and restarts, so a busy fab never pins a release.
 const DEFER_MAX_KEY: &str = "fabd_node.defer_restart_max_s";
 /// The drain at the ceiling, in seconds: the pass pauses fabd's dispatch (admin.dispatch, the lease a rollback takes)
 /// and waits up to this long, inside its own run (fabd_node.timeout_s bounds it), for the jobs past
@@ -162,7 +150,7 @@ fn json_words(v: Option<&Value>) -> Vec<String> {
 fn parse_json_obj(text: &str, bad_json: impl FnOnce(serde_json::Error) -> String, non_obj: &str) -> Result<Map<String, Value>, String> {
     serde_json::from_str::<Value>(text).map_err(bad_json)?.as_object().cloned().ok_or_else(|| non_obj.to_string())
 }
-fn pretty_canonical_json(v: &Value, label: &str) -> Result<String, String> {
+pub(crate) fn pretty_canonical_json(v: &Value, label: &str) -> Result<String, String> {
     serde_json::to_string_pretty(&canonicalize_json(v)).map(|s| s + "\n").map_err(|e| format!("serializing {label}: {e}"))
 }
 fn is_safe_ascii(s: &str, extra: &[u8]) -> bool {
@@ -189,7 +177,7 @@ pub(crate) fn load_settings(fleet_home: &Path) -> Result<Conf, String> {
 /// A path setting under the fleet home (`fleet_home`), resolved by expand_fleet_path.
 pub(crate) fn expand_home_path(raw: &str, fleet_home: &Path) -> String { expand_fleet_path(raw, &fleet_home.join("_global")) }
 
-/// A path setting as gen5follow.rs `expand` reads one: `{global}` the fleet-global directory `global`, `{fleet}` its
+/// A path setting as release_follower.rs `expand` reads one: `{global}` the fleet-global directory `global`, `{fleet}` its
 /// parent (the fleet home), a leading `~` the home. The one resolution of fabd_node.root (shipped `{global}/fabd`):
 /// this file's unit render, fabd_state.rs, and fleetd-front's fab_share.rs and fab_alarm.rs read it through here, so
 /// every reader names the directory the unit's --state-root runs on; the deployment helper homeroots.py keeps the same three rules
@@ -409,12 +397,7 @@ fn parse_remote_rows(output: &str) -> Option<BTreeMap<String, Vec<u8>>> {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 struct LoginSpec { user: Option<String>, identity: Option<String> }
 
-/// Gen3 `fabd/defaults.json` `"service"` keys whose default is a JSON float: gen3 `fabd/policy.py`
-/// (`effective_service`) enforces strict `type(value) is float`, so writing an integer JSON token
-/// (`0`, `4`) for any of these causes gen3 `fabd` to crash-loop on rollback. A gen3 release's own `fabd/defaults.json`
-/// adds every float key it ships (`door_policy`), so a key gen5 retired (the fab placement rebuild's wave 1, 12-14: audit
-/// row 34's top-blocker share) is still coerced on any rollback to a release that reads it.
-const GEN3_FLOAT_POLICY_KEYS: &[&str] = &[
+const PRIOR_FLOAT_POLICY_KEYS: &[&str] = &[
     "admit.circuit_headroom", "dispatch.load_fall_wake_cores", "fab.learn_factor",
     "fab.learn_family_factor", "fab.learn_family_quantile", "fab.learn_family_trial_share",
     "fab.overrun_move_min_gain", "job.grant_release_grow_share", "job.grant_release_margin",
@@ -430,7 +413,7 @@ const GEN3_FLOAT_POLICY_KEYS: &[&str] = &[
 ];
 
 fn default_float_policy_keys() -> BTreeSet<String> {
-    GEN3_FLOAT_POLICY_KEYS.iter().map(|&k| k.to_string()).collect()
+    PRIOR_FLOAT_POLICY_KEYS.iter().map(|&k| k.to_string()).collect()
 }
 
 fn coerce_json_float(v: &Value) -> Value {
@@ -473,9 +456,6 @@ fn door_policy(conf: &Conf, release: &Path) -> DoorPolicyDoc {
             }
         }
         None => {
-            // A release without `fabd/defaults.json` (e.g. a native gen5 release) has no
-            // service-default table to diff against: keep existing door-owned keys in
-            // `fabd.json` (drop nothing) while still propagating explicit overrides from `conf`.
             for &(key, setting) in DOOR_POLICY {
                 if key == "node.scheduler_host" {
                     continue;
@@ -701,9 +681,6 @@ fn apply_policy(conf: &Conf, release: &Path, say: &mut dyn FnMut(&str)) -> Resul
     Ok(changed)
 }
 
-// ---------------------------------------------------------------------------
-// Disk policy merge (gen3 fabd/nodedisk.py merge_policy, zero Python)
-// ---------------------------------------------------------------------------
 
 fn toml_to_json(v: &toml::Value) -> Value {
     match v {
@@ -1544,8 +1521,6 @@ fn switch_and_report(conf: &Conf, target: (&str, &str, &str), action: UnitAction
     Ok(())
 }
 
-/// Gen3's front follow checked the selected release against the database before rendering anything. Ask the exact
-/// native binary we would serve with; this tick's built-in schema constants cannot certify a different release.
 fn check_front_schema(release: &Path, state: &Path, unit: &str) -> Result<(), String> {
     let bin = release.join("bin/fabd");
     let refuse = |why: &str| format!("fabd-node: REFUSED: schema preflight for {}: {why}; leaving {unit} unchanged", bin.display());
@@ -1572,14 +1547,38 @@ fn check_front_schema(release: &Path, state: &Path, unit: &str) -> Result<(), St
     Ok(())
 }
 
+/// The bin/fabd digest a release's artifact-manifest.json records (the mint's record_digests), or None when it records none.
+fn fabd_digest(release: &Path) -> Option<String> {
+    let doc: Value = serde_json::from_str(&read_text(&release.join("artifact-manifest.json")).ok()?).ok()?;
+    let d = doc.get("record_digests")?.get("bin/fabd")?.get("sha256")?.as_str()?;
+    (d.len() == 64 && d.bytes().all(|b| b.is_ascii_hexdigit())).then(|| d.to_ascii_lowercase())
+}
+
+/// The release a front unit runs: the one whose bin/fabd its ExecStart names.
+fn unit_release(text: &str) -> Option<PathBuf> {
+    let words = text.lines().find_map(|l| l.strip_prefix("ExecStart="))?;
+    let bin = Path::new(words.split_ascii_whitespace().find(|w| w.ends_with("/bin/fabd"))?);
+    bin.parent()?.parent().map(Path::to_path_buf)
+}
+
+/// Whether the front unit `on_disk` may stay as it is while `release` is selected: (the release it runs, the bin/fabd digest
+/// both record) when it runs another release, recording the same fabd build, and nothing else of the unit would change
+/// (interpreter, stop budget, the unit settings). Anything unread restarts, as before.
+fn same_fabd(conf: &Conf, release: &Path, on_disk: &str, python: Option<&str>, budget: i64, checked: bool) -> Option<(String, String)> {
+    let kept = unit_release(on_disk)?;
+    if canon(&kept) == canon(release) || !kept.join("bin/fabd").is_file() { return None; }
+    let kept_python = if checked { None } else { node_python(conf, &kept).0 };
+    if kept_python.as_deref() != python || stop_budget_s(&kept) != budget || front_unit_text(conf, &kept, python, budget).ok()? != on_disk { return None; }
+    let digest = fabd_digest(release)?;
+    (fabd_digest(&kept)? == digest).then(|| (release_name(&kept), digest))
+}
+
 fn follow_front(release: &Path, conf: &Conf, require_schema_check: bool, say: &mut dyn FnMut(&str)) -> Result<i32, String> {
     let commit = release_name(release);
     let c12 = head_chars(&commit, 12);
     let (unit, root, fh) = (conf_str(conf, "fabd_node.front_unit"), conf_str(conf, "fabd_node.root"), conf_str(conf, "fabd_node.front_host"));
     let state = Path::new(root).join("state");
-    // The timer's pass always checks. A hand's `follow` does too once a scheduler database is here to fall below (gen3
-    // front_release_for_schema: no database, nothing to downgrade).
-    let database = fs::symlink_metadata(state.join(crate::sqlite_store::GEN3_DB_FILE_NAME));
+    let database = fs::symlink_metadata(state.join(crate::sqlite_store::FABD_DB_FILE_NAME));
     let checked = require_schema_check || !matches!(database, Err(e) if e.kind() == io::ErrorKind::NotFound);
     if checked {
         check_front_schema(release, &state, unit)?;
@@ -1594,20 +1593,42 @@ fn follow_front(release: &Path, conf: &Conf, require_schema_check: bool, say: &m
     let python = if checked { None } else { resolve_python(conf, release, say) };
     let budget = stop_budget_s(release);
     let (text, path) = (front_unit_text(conf, release, python.as_deref(), budget)?, front_unit_path(conf)?);
-    let unit_changed = read_text_opt(&path).map_err(|e| format!("fabd-node: reading {}: {e}", path.display()))?.as_deref() != Some(text.as_str());
+    let on_disk = read_text_opt(&path).map_err(|e| format!("fabd-node: reading {}: {e}", path.display()))?;
+    let unit_changed = on_disk.as_deref() != Some(text.as_str());
+    let (qu, sock) = (sh_quote(unit), format!("{root}/state/run/fabd.sock"));
+    let front_up = |timeout_s| remote(conf, &format!("systemctl --user is-active -q {qu}"), None, timeout_s).0 == 0 && fleetd_infra::accept::connect(Path::new(&sock)).is_ok();
+    let mark = Path::new(root).join(DEFER_MARK);
+    let owed_since = read_defer_mark(&mark)?;
+    let fence = state.join(crate::engine::DISPATCH_FENCE_REL);
+    // A release that changes nothing fabd runs leaves it up on the release its unit names. Decided before the unit is
+    // written, so the unit, the process and fabd's own release_commit agree.
+    if unit_changed && !policy_changed && owed_since.is_none() {
+        if let Some((kept, digest)) = on_disk.as_deref().and_then(|t| same_fabd(conf, release, t, python.as_deref(), budget, checked)) {
+            if front_up(30) {
+                if fence.exists() { lift_fence_here(conf, &state, &fence, say)?; }
+                let k12 = head_chars(&kept, 12);
+                let follow = Path::new(root).join("follow.jsonl");
+                let last = read_text_opt(&follow).ok().flatten().and_then(|t| t.lines().next_back().and_then(|l| serde_json::from_str::<Value>(l).ok()));
+                if last.as_ref().is_none_or(|v| val_str(v, "kept") != Some(kept.as_str()) || val_str(v, "selected") != Some(commit.as_str())) {
+                    let row = json!({ "at": now_utc_iso(), "kept": kept, "selected": commit, "fabd_sha256": digest, "unit": unit }).to_string();
+                    append_line(&follow, &row).map_err(|e| format!("fabd-node: appending {}: {e}", follow.display()))?;
+                }
+                say(&format!(
+                    "fabd-node: {unit} keeps release {k12} on {fh}: {c12}'s bin/fabd is the same build (sha256 {}) and fabd's policy and unit settings are unchanged, so it is not restarted",
+                    head_chars(&digest, 16),
+                ));
+                return Ok(0);
+            }
+        }
+    }
     if unit_changed {
         write_private_local(&path, &text, 0o644).map_err(|e| format!("fabd-node: writing {}: {e}", path.display()))?;
         let (rc, said) = remote(conf, &format!("systemctl --user daemon-reload && systemctl --user enable -q {}", sh_quote(&format!("{unit}.service"))), None, 120);
         if rc != 0 { return Err(format!("fabd-node: {} was written and systemd did not take it (rc {rc}): {}", path.display(), tail_chars(&said, 300))); }
         say(&format!("fabd-node: wrote {} for release {c12}", path.display()));
     }
-    let (qu, sock) = (sh_quote(unit), format!("{root}/state/run/fabd.sock"));
-    let front_up = |timeout_s| remote(conf, &format!("systemctl --user is-active -q {qu}"), None, timeout_s).0 == 0 && fleetd_infra::accept::connect(Path::new(&sock)).is_ok();
-    let mark = Path::new(root).join(DEFER_MARK);
-    let owed_since = read_defer_mark(&mark)?;
     let ready = conf_i64(conf, "fabd_node.ready_s", 60).max(0) as u64;
     let kept = node_attempts_outlive(&state, switch_timeout_s(ready, budget));
-    let fence = state.join(crate::engine::DISPATCH_FENCE_REL);
     let mut drain = None;
     if front_up(30) {
         if !unit_changed && !policy_changed && owed_since.is_none() {
@@ -1700,23 +1721,12 @@ fn lift_fence_here(conf: &Conf, state: &Path, fence: &Path, say: &mut dyn FnMut(
     Ok(())
 }
 
-/// The fence file's second line once a pass is about to resume under its id: a retry after that resume (its marker did
-/// not clear) finds dispatch open and has nothing left to lift, which is no breach (codex f654f14a).
 const FENCE_LIFTING: &str = "lifting";
 
 /// What lifting the fence does to the restarted fabd, in order: mark the fence file FENCE_LIFTING, then resume; `pause`
 /// closes a dispatch that was open when it should have been fenced.
 pub(crate) struct FenceSteps<M, P, R> { pub mark: M, pub pause: P, pub resume: R }
 
-/// The release fence on the disk-claim credit (meld 1797104914; codex ad8edb60, df13398f, 8d46b201, f654f14a): after a
-/// restart, dispatch stays paused under `id` unless fabd.json states policy.placement.disk_claims_written explicitly as
-/// `required` (a missing key would compare a default on both sides) AND the restarted fabd reports it runs that value
-/// (`status`: admin.dispatch's disk_policy) AND it holds dispatch under `id`, the lease it booted with (a resume with no
-/// lease held succeeds, so a lift alone proves no fenced boot). Then the fence file is marked and `resume` lifts it.
-/// A fabd found open is paused under `id` at once, unless this fence's own earlier resume (`lifting`) left it open under
-/// the verified policy. Anything else, a status that does not read included, pages through `alarm` with the state
-/// dispatch is left in, and fails the pass.
-/// Ok(the line the pass says).
 pub(crate) fn lift_dispatch_fence<M, P, R>(
     fabd_json: Result<Option<String>, String>, id: &str, required: bool, lifting: bool,
     status: impl FnOnce() -> Result<Value, String>, steps: FenceSteps<M, P, R>, mut alarm: impl FnMut(&str),
@@ -1751,8 +1761,6 @@ where M: FnOnce() -> Result<(), String>, P: FnOnce() -> Result<(), String>, R: F
         _ => "the restarted fabd did not boot fenced: dispatch was open".to_owned(),
     }));
     if let Some(why) = wrong {
-        // Found open with anything wrong (the lifting retry included, codex 537ee4bf): close it now. The page says the
-        // state dispatch is left in, as read and as the pause came out.
         let state = match paused {
             Some(true) => format!("dispatch STAYS PAUSED under {}", holder.unwrap_or("?")),
             Some(false) => match (steps.pause)() {
@@ -1849,10 +1857,6 @@ fn restart_hold(conf: &Conf, commit: &str, mark: &Path, owed_since: Option<u64>,
     Ok(Owed::Drain { min_s, held })
 }
 
-/// One admin.dispatch call to the fabd this pass restarts (its lease is the one scripts/fabd-cutover takes for a
-/// rollback): `pause` fences fabd's dispatch until the lease lapses (fabd.rollback_pause_ttl_s) or `not_after_ms`,
-/// `renew` extends it, `resume` lifts it. A pause's `reason` rides in each queued job's reason beside the id, so the
-/// queue says a drain, not a rollback. The token is fabd_node.admin_token, under fabd_node.root unless absolute.
 fn admin_dispatch(conf: &Conf, action: &str, id: &str, reason: Option<&str>, not_after_ms: u64) -> Result<Value, crate::client_cli::AdminRefusal> {
     let root = Path::new(conf_str(conf, "fabd_node.root"));
     let tok = Path::new(conf_str(conf, "fabd_node.admin_token"));
@@ -1957,7 +1961,7 @@ fn plan(release_arg: Option<&Path>, fleet_home: &Path, say: &mut dyn FnMut(&str)
     Ok(0)
 }
 
-/// `<estate>/live`, with the estate root expanded as gen5follow.rs `expand` does: `{global}` the fleet home's _global,
+/// `<estate>/live`, with the estate root expanded as release_follower.rs `expand` does: `{global}` the fleet home's _global,
 /// `{fleet}` the fleet home, a leading `~` the home.
 /// An estate root that is not a non-empty text is an error, never the empty path.
 fn live_link(conf: &Conf, fleet_home: &Path) -> Result<PathBuf, String> {
@@ -1975,13 +1979,8 @@ fn pass_owner() -> String {
     }
 }
 
-/// The release a pass ships: the gen5 estate's live link, read again each pass, so a mint or a rollback reaches fabd on
-/// the next pass with no unit to re-render (12-10: a unit that pinned --release held fabd on e9a7dcf9 through two mints).
-/// An explicit --release is the override (a hold or a rollback by hand): it is obeyed, and every pass where it differs
-/// from live says so, naming both and who set it.
 fn pick_release(release_arg: Option<&Path>, conf: &Conf, fleet_home: &Path, say: &mut dyn FnMut(&str)) -> Result<PathBuf, String> {
     let link = live_link(conf, fleet_home)?;
-    // An absent link is said (a fresh estate, or a host gen5 has not reached); any other failure to read it is an error.
     let live = match fs::canonicalize(&link) {
         Ok(l) => Some(l),
         Err(e) if e.kind() == io::ErrorKind::NotFound => None,
@@ -2166,7 +2165,6 @@ fn parse_no_pos(rest: &[String], valued: &[&str], repeatable: &[&str], switches:
     Ok((v, sw))
 }
 
-/// Entry point wired into `fleetd tick fabd_node ...` (Duty 3, gen3 `scripts/fabd_node.py`).
 pub fn tick_main(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> i32 {
     tick_main_with_env(args, &TickEnv::default(), out, err)
 }
@@ -2233,7 +2231,6 @@ pub fn tick_main_with_env(args: &[String], env: &TickEnv, out: &mut dyn Write, e
     match res { Ok(rc) => rc, Err((rc, msg)) => { let _ = writeln!(err, "{msg}"); rc } }
 }
 
-/// Node-resident scope guard (`5a81f7fe568d`): hub-shaped keys must carry a `node` override or stand in `NODE_RUNS`.
 pub fn node_scope_check(params: &Value) -> Value {
     const NODE_RUNS: &[(&str, &str)] = &[
         ("console.port", "console off on node"), ("web.bind", "console off on node"),
@@ -2284,7 +2281,6 @@ mod fence_tests {
 
     const FALSE: &str = r#"{"policy":{"placement.disk_claims_written":false}}"#;
 
-    /// codex 8d46b201: a missing key stays paused, false resumes, true stays paused; the fabd's own value must match too.
     #[test]
     fn the_fence_lifts_only_on_an_explicit_false_the_restarted_fabd_runs() {
         let r = run(Some(FALSE), false, eff(false));
@@ -2308,9 +2304,6 @@ mod fence_tests {
         assert!(r.out.is_ok() && r.resumed);
     }
 
-    /// codex f654f14a: a resume succeeds with no lease held, so the lift binds to the boot lease. A fabd found open that
-    /// this fence never resumed did not boot fenced: it is paused at once and pages. A pause under another id is not
-    /// this fence's to lift. A retry after this fence's own resume (the marker did not clear) finds nothing to lift.
     #[test]
     fn the_fence_lifts_only_the_lease_the_fabd_booted_under() {
         let r = run_held(Some(FALSE), false, eff(false), (false, None), false);
@@ -2321,8 +2314,6 @@ mod fence_tests {
         // The recovery case: marked, resumed, marker left; the retry clears it without a page.
         let r = run_held(Some(FALSE), false, eff(false), (false, None), true);
         assert!(r.out.as_ref().is_ok_and(|l| l.contains("lifted by an earlier pass")) && !r.paused && !r.resumed && r.pages.is_empty(), "{:?}", r.out);
-        // ... but never with the policy wrong (codex 537ee4bf): lifting + OPEN + a mismatched or unread policy ends
-        // PAUSED, and the page says so.
         for (doc, effective) in [(Some(FALSE), eff(true)), (Some(r#"{"policy":{}}"#), eff(false)), (None, eff(false))] {
             let r = run_held(doc, false, effective, (false, None), true);
             assert!(r.out.is_err() && r.paused && !r.resumed && r.pages.len() == 1, "{:?}", r.out);
@@ -2339,7 +2330,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn span_s_matches_gen3_units() {
+    fn span_s_matches_prior_units() {
         assert_eq!(span_s("45s"), Some(45.0));
         assert_eq!(span_s("1min 2s"), Some(62.0));
         assert_eq!(span_s("500ms"), Some(0.5));
@@ -2433,7 +2424,6 @@ mod tests {
         fs::create_dir_all(release.join("bin")).unwrap();
         fs::create_dir_all(&state).unwrap();
         fs::write(release.join("bin").join("fabd"), b"\x7fELF\x02\x01\x01\x00stub").unwrap();
-        // Deliberately no `fabd/defaults.json`, matching a native gen5 release tree.
 
         let initial_policy = json!({
             "job.busy_window_s": 120,
@@ -2553,7 +2543,7 @@ mod tests {
     }
 
     #[test]
-    fn fabd_json_roundtrip_preserves_and_repairs_gen3_float_policy_keys() {
+    fn fabd_json_roundtrip_preserves_and_repairs_prior_float_policy_keys() {
         struct Cleanup(PathBuf);
         impl Drop for Cleanup {
             fn drop(&mut self) { let _ = fs::remove_dir_all(&self.0); }
@@ -2562,12 +2552,12 @@ mod tests {
         let ts = std::time::SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_nanos());
         let dir = std::env::temp_dir().join(format!("fabd-flt-{}-{ts}", std::process::id()));
         let _cleanup = Cleanup(dir.clone());
-        let gen5_rel = dir.join("gen5-rel");
-        let gen3_rel = dir.join("gen3-rel");
+        let current_rel = dir.join("current-rel");
+        let prior_rel = dir.join("prior-rel");
         let state = dir.join("node").join("state");
         let home = dir.join("fleet");
-        fs::create_dir_all(gen5_rel.join("bin")).unwrap();
-        fs::create_dir_all(gen3_rel.join("fabd")).unwrap();
+        fs::create_dir_all(current_rel.join("bin")).unwrap();
+        fs::create_dir_all(prior_rel.join("fabd")).unwrap();
         fs::create_dir_all(&state).unwrap();
         fs::create_dir_all(home.join("_global")).unwrap();
         fs::write(
@@ -2578,7 +2568,7 @@ mod tests {
             }).to_string(),
         ).unwrap();
         fs::write(
-            gen3_rel.join("fabd").join("defaults.json"),
+            prior_rel.join("fabd").join("defaults.json"),
             json!({
                 "service": {
                     "fab.learn_family_trial_share": 0.5,
@@ -2596,15 +2586,13 @@ mod tests {
         let conf = load_settings(&home).unwrap();
         let fabd_json = state.join("fabd.json");
 
-        // 1) Round-tripping valid float tokens on a gen5 override rewrite preserves float JSON syntax
-        //    (`0.0`, `4.0`, `2.0`) while keeping integer keys (`125`) as integers.
         fs::write(
             &fabd_json,
             r#"{"policy":{"fab.learn_family_trial_share":0.0,"job.cpu_quota_percent_per_core":125,"job.memory_high_ask_factor":4.0,"job.memory_max_ask_factor":0.0,"node.scheduler_host":"hubbox","placement.meter_factor":2.0}}"#,
         ).unwrap();
         let mut override_conf = conf.clone();
         override_conf.insert("fabd_node.busy_window_s".into(), json!(180));
-        assert!(apply_policy(&override_conf, &gen5_rel, &mut |_| {}).unwrap());
+        assert!(apply_policy(&override_conf, &current_rel, &mut |_| {}).unwrap());
         let raw_preserved = read_text(&fabd_json).unwrap();
         for needle in [
             "\"fab.learn_family_trial_share\": 0.0",
@@ -2622,14 +2610,10 @@ mod tests {
         }
         assert!(parsed["policy"]["job.cpu_quota_percent_per_core"].is_u64());
 
-        // 2) Rollback repair (gen3 release with fabd/defaults.json): integer tokens (`0`, `4`, `90`, `2`, `3`)
-        //    on float-typed keys are coerced back to JSON floats (`0.0`, `4.0`, `90.0`, `2.0`, `3.0`) so gen3
-        //    Python's `type(v) is float` never crash-loops, while non-float keys stay untouched.
         fs::write(
             &fabd_json,
             r#"{"policy":{"custom.float_knob":3,"fab.learn_family_trial_share":0,"job.cpu_quota_percent_per_core":125,"job.grant_release_grow_share":1,"job.grant_release_margin":2,"job.memory_high_ask_factor":4,"node.compute_memory_percent":90,"node.scheduler_host":"hubbox","placement.admit_overcommit_max":2,"placement.mem_floor_gb":4,"placement.memory_claims":true,"placement.meter_factor":2,"placement.rank_tie_margin":0}}"#,
         ).unwrap();
-        // gen5 daemon config loader accepts integer tokens on float keys cleanly.
         let cfg_int = crate::daemon::load_fab_config(&state, None, None).unwrap();
         assert!((cfg_int.compute_memory_percent - 90.0).abs() < 1e-9);
         assert!((cfg_int.admit_overcommit_max - 2.0).abs() < 1e-9);
@@ -2640,7 +2624,7 @@ mod tests {
         assert!(cfg_int.extra.get("fab.learn_family_trial_share").and_then(Value::as_f64).is_some_and(|v| v.abs() < 1e-9));
         assert!(cfg_int.extra.get("job.memory_high_ask_factor").and_then(Value::as_f64).is_some_and(|v| (v - 4.0).abs() < 1e-9));
 
-        assert!(apply_policy(&conf, &gen3_rel, &mut |_| {}).unwrap(), "rollback pass must repair int-typed float keys");
+        assert!(apply_policy(&conf, &prior_rel, &mut |_| {}).unwrap(), "rollback pass must repair int-typed float keys");
         let raw_repaired = read_text(&fabd_json).unwrap();
         for needle in [
             "\"custom.float_knob\": 3.0",
@@ -2659,9 +2643,8 @@ mod tests {
             assert!(raw_repaired.contains(needle), "expected {needle} in:\n{raw_repaired}");
         }
         assert!(!raw_repaired.contains("\"placement.mem_floor_gb\": 4.0"));
-        assert!(!apply_policy(&conf, &gen3_rel, &mut |_| {}).unwrap(), "second rollback pass must be idempotent");
+        assert!(!apply_policy(&conf, &prior_rel, &mut |_| {}).unwrap(), "second rollback pass must be idempotent");
 
-        // gen5 daemon config loader also accepts repaired float tokens identically.
         let cfg_float = crate::daemon::load_fab_config(&state, None, None).unwrap();
         assert!((cfg_float.compute_memory_percent - 90.0).abs() < 1e-9);
         assert!((cfg_float.admit_overcommit_max - 2.0).abs() < 1e-9);
@@ -2672,13 +2655,12 @@ mod tests {
         assert!(cfg_float.extra.get("fab.learn_family_trial_share").and_then(Value::as_f64).is_some_and(|v| v.abs() < 1e-9));
         assert!(cfg_float.extra.get("job.memory_high_ask_factor").and_then(Value::as_f64).is_some_and(|v| (v - 4.0).abs() < 1e-9));
 
-        // 3) Gen5 pass (no fabd/defaults.json) AND direct `fabd_node policy` CLI also repair integer float keys.
         fs::write(&fabd_json, r#"{"policy":{"fab.learn_family_trial_share":0,"job.memory_high_ask_factor":4}}"#).unwrap();
-        assert!(apply_policy(&conf, &gen5_rel, &mut |_| {}).unwrap());
-        let raw_gen5 = read_text(&fabd_json).unwrap();
-        assert!(raw_gen5.contains("\"fab.learn_family_trial_share\": 0.0"), "{raw_gen5}");
-        assert!(raw_gen5.contains("\"job.memory_high_ask_factor\": 4.0"), "{raw_gen5}");
-        assert!(!apply_policy(&conf, &gen5_rel, &mut |_| {}).unwrap());
+        assert!(apply_policy(&conf, &current_rel, &mut |_| {}).unwrap());
+        let raw_current = read_text(&fabd_json).unwrap();
+        assert!(raw_current.contains("\"fab.learn_family_trial_share\": 0.0"), "{raw_current}");
+        assert!(raw_current.contains("\"job.memory_high_ask_factor\": 4.0"), "{raw_current}");
+        assert!(!apply_policy(&conf, &current_rel, &mut |_| {}).unwrap());
 
         fs::write(&fabd_json, r#"{"policy":{"fab.learn_family_trial_share":0,"job.memory_high_ask_factor":4}}"#).unwrap();
         let (mut out, mut err) = (Vec::new(), Vec::new());

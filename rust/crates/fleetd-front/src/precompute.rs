@@ -1,20 +1,5 @@
-//! `fleet precompute status|refresh [--due] [--dry-run] [--json]|watch` on duty 1's words, and the refresher's own loop:
-//! gen3's Rust arm (fleet-rebuild rust/crates/fleetd-bin/src/cli_precompute.rs) and its composition (compose.rs
-//! `build_sole_precompute`) over gen5's seams, the refresher itself fleetd_bones::precompute. The CLI ledger gives the
-//! verb duty 1 (ledger/rows.jsonl `invocation:routes:fleet precompute`, 01-front-router), so this is a duty-1 object beside
-//! `FrontDuty`: the front composes the seat register (duty 2), the settings fold (duty 11) and the chat door (duty 9) it
-//! reads, which `FrontDuty` does not hold.
-//!
-//! WHY IT IS HERE (owner 12-08 1:52pm PT, "the fix has been lost repeatedly"): gen5's cutover answered this verb
-//! not_implemented and ran no refresher, so from 12-07 05:39Z nothing re-forced `tengu_sepia_moth`; each home Claude Code
-//! refreshed after that read false, and its seats compacted in the foreground (60-120 s) from 12-07 21:15Z.
-//!
-//! THE LOOP runs on its own thread (gen3 `PrecomputeRefresher::start`), never on duty 5's clock: a fetching pass starts one
-//! headless Claude Code per account (precompute.fetch_timeout_s each), which would hold the shared clock. It starts when the
-//! front serves (`Duty::serving`) and only for a front running from an installed release: a test's composed front would
-//! otherwise force the flag in the real user's Claude homes.
 
-use fleetd_bones::precompute::{self, PostFn, PrecomputeAnswer, PrecomputeLoopHandle, PrecomputeRefresher, SeatNamesFn, SeatRecordFn, SettingsFn};
+use fleetd_bones::precompute::{self, PostFn, PrecomputeAnswer, PrecomputeLoopHandle, PrecomputeRefresher, SeatNamesFn, SeatRecordFn, SettingsFn, SharedHomes};
 use fleetd_infra::duty::{Call, CliAnswer, Duty, Refusal, Writes, WORDS_OP};
 use serde_json::{Map, Value};
 use std::collections::BTreeMap;
@@ -63,7 +48,6 @@ impl PrecomputeDuty {
     }
 }
 
-/// `refresh` writes unless --dry-run (gen3 `is_write_call`); `status` and `watch` read.
 fn writes_by_words(request: &Map<String, Value>) -> bool {
     let words = fleetd_infra::duty::words(request).unwrap_or_default();
     words.first().map(String::as_str) == Some("precompute") && precompute::is_write_call(&words[1..])
@@ -99,12 +83,17 @@ impl Duty for PrecomputeDuty {
     }
 }
 
-/// The refresher over this front's seams (gen3 compose.rs `build_sole_precompute`): settings from duty 11's fold, the seat
-/// register from duty 2 (one read serves a pass's per-seat asks, `REGISTER_MEMO`), and its pages as keyed machine DMs from
-/// the `bones` sender to precompute.notify_seat, else tasks.trunk_keeper.escalation_seat (gen3's target order).
 pub fn refresher(
     global: &Path, chat_dir: &Path, state_root: &Path,
     seats: Arc<fleetd_seats::SeatsDuty>, settings: Arc<fleetd_store::SettingsDuty>,
+) -> Arc<PrecomputeRefresher> {
+    refresher_with_homes(global, chat_dir, state_root, seats, settings, SharedHomes::default())
+}
+
+pub fn refresher_with_homes(
+    global: &Path, chat_dir: &Path, state_root: &Path,
+    seats: Arc<fleetd_seats::SeatsDuty>, settings: Arc<fleetd_store::SettingsDuty>,
+    shared_homes: SharedHomes,
 ) -> Arc<PrecomputeRefresher> {
     let setting = crate::residentpasses::Setting::from_duty(settings);
     let setting: SettingsFn = Arc::new(move |key: &str| setting.found(key));
@@ -126,7 +115,7 @@ pub fn refresher(
         pick("precompute.notify_seat").or_else(|| pick("tasks.trunk_keeper.escalation_seat")).is_some_and(|to| tell(&to, text, key).is_ok())
     });
     let user_home = std::env::var_os("HOME").map_or_else(|| PathBuf::from("/"), PathBuf::from);
-    Arc::new(PrecomputeRefresher::new(global.to_path_buf(), user_home, setting, seat_names, seat_record, post))
+    Arc::new(PrecomputeRefresher::new(global.to_path_buf(), user_home, setting, seat_names, seat_record, post).with_shared_homes(shared_homes))
 }
 
 /// Whom a refused latch relaunch pages: the seat `bones.latch.page_seat` names, else the keeper's escalation lead.
@@ -138,18 +127,23 @@ fn latch_page_to(named: Option<String>, lead: impl FnOnce() -> Result<Option<Str
     }
 }
 
-/// Mount the LATCHED-seat source beside the front's other bones sources (gen3 `fleetd/bones/latch.py` `LatchRecord`):
-/// `fleetd_bones::latch::mount` over the detector ported in `fleetd_bones::precompute::Detector`. The `detect` seam is the
-/// detector's own `detect_seam`; `seat_record` and `read_turn` read the seat register and the seat's turn (the same reads
-/// `fleet seat state` uses). The relaunch door is `SeatsDuty::relaunch_by_kernel(seat, &[])`, the same door
-/// `Seams.relaunch` uses, with no flags. A refusal is sent through `tell`, to
-/// `bones.latch.page_seat` or else `escalation_lead`, keyed by the obligation.
 pub fn latch(
     bones: &fleetd_bones::Bones,
     global: &Path,
     seats: Arc<fleetd_seats::SeatsDuty>,
     setting: &crate::residentpasses::Setting,
     tell: fleetd_bones::bnw::Tell,
+) -> Result<(), String> {
+    latch_with_homes(bones, global, seats, setting, tell, SharedHomes::default())
+}
+
+pub fn latch_with_homes(
+    bones: &fleetd_bones::Bones,
+    global: &Path,
+    seats: Arc<fleetd_seats::SeatsDuty>,
+    setting: &crate::residentpasses::Setting,
+    tell: fleetd_bones::bnw::Tell,
+    shared_homes: SharedHomes,
 ) -> Result<(), String> {
     // The detector reads the same three seams the refresher above does: the settings fold, the seat names, each seat's
     // register record. A 5 s memo keeps one register read serving the detector's per-seat asks within a poll. The setting
@@ -181,15 +175,17 @@ pub fn latch(
         detector_record,
         PathBuf::from("/proc"),
     );
-    let detector = Arc::new(detector.with_checkpoints(global.join(".state")));
+    let detector = Arc::new(
+        detector
+            .with_checkpoints(global.join(".state"))
+            .with_shared_homes(shared_homes),
+    );
 
     // latch::mount seams. `detect` is the detector's own verdict read.
     let detect: fleetd_bones::latch::Detect = {
         let detector = Arc::clone(&detector);
         Arc::new(move || detector.detect_seam())
     };
-    // `seat_record(seat)` -> the register record as a SeatRegister; `turn_stamp` is the hook record's stat, so a rewritten
-    // turn re-reads (gen3 `_stamp`), bounded to the record the front already settles.
     let seat_record: fleetd_bones::latch::SeatRecord = {
         // Read from the register each time, never the memo: the remedy's last look before it restarts a seat is this one,
         // and a seat that came up again inside the memo's life would still show the process it left.
@@ -199,8 +195,6 @@ pub fn latch(
             let rec = register.records().ok().and_then(|mut all| all.remove(seat)).unwrap_or_default();
             let text = |k: &str| rec.get(k).and_then(Value::as_str).filter(|s| !s.is_empty()).map(str::to_owned);
             let session = text("session");
-            // gen3 `latch._stamp`: the hook record's (ino, size, mtime_ns) — its stat alone holds the read, so a rewritten
-            // turn re-reads. The front's record cache already settles a racy rewrite, so the digest arm is not repeated.
             let turn_stamp = session.as_deref().and_then(|sess| {
                 use std::os::unix::fs::MetadataExt;
                 let path = fleetd_seats::gather::counters_path(&global, sess);
@@ -214,25 +208,12 @@ pub fn latch(
             }
         })
     };
-    // `read_turn(session, now)` -> the seat's turn state, the read `fleet seat state` shows (gen3 `turn`). The poller hands
-    // a session; resolve it to its seat and reuse the front's own turn read.
-    let read_turn: fleetd_bones::latch::ReadTurn = {
-        let read = Arc::clone(&read);
-        let seats = seats_for_turn;
-        Arc::new(move |session: &str, now: f64| {
-            let seat = read()
-                .iter()
-                .find(|(_, rec)| rec.get("session").and_then(Value::as_str) == Some(session))
-                .map(|(seat, _)| seat.clone());
-            match seat {
-                Some(seat) => {
-                    let (state, why) = fleetd_seats::atrest::turn_state(&seats, &seat, now);
-                    (state.map(str::to_owned), if why.is_empty() { None } else { Some(why) })
-                }
-                None => (None, Some(format!("no seat owns the session {session}"))),
-            }
-        })
-    };
+    let read_turn = latch_reader(
+        move |session| read().iter()
+            .find(|(_, rec)| rec.get("session").and_then(Value::as_str) == Some(session))
+            .map(|(seat, _)| seat.clone()),
+        move || fleetd_seats::atrest::latch_turns(Arc::clone(&seats_for_turn)),
+    );
     let confirm: fleetd_bones::latch::Confirm = {
         // The register itself, never the memo, as `seat_record` above reads it.
         let (detector, register) = (Arc::clone(&detector), Arc::clone(&door));
@@ -244,8 +225,6 @@ pub fn latch(
         let (rc, said) = door.relaunch_by_kernel(seat, &[]);
         (rc, Some(said))
     });
-    // Whom: bones.latch.page_seat, else the keeper's escalation lead (gen3's order). "paged" is recorded only after tell
-    // succeeds. `Setting` is an Arc over the fold, so the closure holds its own clone.
     let lead = crate::escalation_lead(global);
     let page_setting = setting.clone();
     let page: fleetd_bones::latch::PageSeat = Arc::new(move |body: &str, key: &str| {
@@ -265,6 +244,29 @@ pub fn latch(
     fleetd_bones::latch::mount(bones, every, detect, seat_record, read_turn, confirm, relaunch, limit, page)
 }
 
+/// The source asks for one reader per poll. Resolve each session as before; only the
+/// process walk is shared, never the turn hooks or the remedy's independent last look.
+fn latch_reader<T>(
+    owner: impl Fn(&str) -> Option<String> + Send + Sync + 'static,
+    turns: impl Fn() -> T + Send + Sync + 'static,
+) -> fleetd_bones::latch::ReadTurn
+where
+    T: Fn(&str, f64) -> (Option<&'static str>, String) + 'static,
+{
+    let owner = Arc::new(owner);
+    Arc::new(move || {
+        let owner = Arc::clone(&owner);
+        let turn = turns();
+        Box::new(move |session, now| match owner(session) {
+            Some(seat) => {
+                let (state, why) = turn(&seat, now);
+                (state.map(str::to_owned), (!why.is_empty()).then_some(why))
+            }
+            None => (None, Some(format!("no seat owns the session {session}"))),
+        })
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -272,6 +274,31 @@ mod tests {
     use crate::routes::Table;
     use fleetd_infra::duty::Roster;
     use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[test]
+    fn latch_source_drops_the_turn_reader_between_polls() {
+        use fleetd_bones::{latch, loops::SeatRegister, Bones};
+        let root = tmp("latch-polls");
+        let bones = Bones::start_in(&root, &|k: &str| (k == "HOME").then(|| root.display().to_string())).unwrap();
+        let (tx, rx) = mpsc::channel();
+        let generation = AtomicUsize::new(0);
+        let reader = latch_reader(|session| session.strip_prefix("session-").map(str::to_owned), move || {
+            let pass = generation.fetch_add(1, Ordering::SeqCst);
+            let tx = tx.clone();
+            move |seat: &str, _: f64| {
+                let _ = tx.send((seat.to_owned(), pass));
+                (Some("BUSY"), String::new())
+            }
+        });
+        let limit = latch::Limit { file: root.join("limit"), again_s: Arc::new(|| 86400.0), outcome_window: Arc::new(|| 6.0) };
+        latch::mount(&bones, Duration::from_secs(1),
+            Arc::new(|| Ok(BTreeMap::from([("a".into(), 1), ("b".into(), 2)]))),
+            Arc::new(|seat| SeatRegister { session: Some(format!("session-{seat}")), ..Default::default() }),
+            reader, Arc::new(|_, _| panic!()), Arc::new(|_| panic!()), limit, Arc::new(|_, _| panic!())).unwrap();
+        for (seat, pass) in [("a", 0), ("b", 0), ("a", 1), ("b", 1)] {
+            assert_eq!(rx.recv_timeout(Duration::from_secs(10)).unwrap(), (seat.to_owned(), pass));
+        }
+    }
 
     /// The setting names whom a refused relaunch pages; unset or blank, the keeper's lead; neither, the page says so.
     #[test]
@@ -292,10 +319,6 @@ mod tests {
         }
     }
 
-    /// The two units gen 1 installed on the hub (~/.config/systemd/user, read 12-08): what each one's ExecStart says
-    /// after `fleet`. Gen3's door held both off (routes.json old_timers_off) because its resident did the work; gen5 ran
-    /// no resident and served neither verb, so the force lapsed. Either unit may be turned back on: both must reach a
-    /// built duty, and `watch` must answer at once (its unit restarts what exits; it holds no loop of its own).
     const UNIT_WORDS: [(&str, &[&str]); 2] = [
         ("fleet-precompute.service (fleet-precompute.timer)", &["precompute", "refresh", "--due"]),
         ("fleet-precompute-watch.service", &["precompute", "watch"]),

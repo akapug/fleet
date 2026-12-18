@@ -1,6 +1,3 @@
-//! Gen5 port of Gen3 `cli_upstream_watch.rs` and `fleetd/upstreamwatch.py`:
-//! Claude Code installed-version/CHANGELOG daily content watch.
-//!
 //! Public upstream bytes are fetched without credentials, under explicit byte and
 //! time bounds. A snapshot advances only after its deterministic, keyed digest is
 //! durable. A failed read is named in the row and never becomes an empty release.
@@ -21,7 +18,6 @@ use serde_json::{json, Map, Value};
 use crate::settings::Settings;
 use crate::CommandOutput;
 
-/// Gen3 `fleetd/upstreamtick.py` `VERB_USAGE`.
 pub const VERB_USAGE: &str =
     "usage: fleet upstream-watch [run] [--dry-run] [--json] [--only claude] [--scheduled]";
 pub const SENDER: &str = "upstream-watch";
@@ -30,7 +26,6 @@ pub const TITLE: &str = "Claude Code upstream watch";
 pub const DO_NOT_TRACK_KEY: &str = "seats.do_not_track";
 pub const DO_NOT_TRACK_WHY: &str = "seats.do_not_track is true; no source read or state write";
 
-/// Settings for `upstream-watch`, defaulting to Gen3 `fleetd/defaults.d/upstream-watch.json`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct UpstreamWatchSettings {
     pub enabled: bool,
@@ -53,8 +48,6 @@ impl Default for UpstreamWatchSettings {
 }
 
 impl UpstreamWatchSettings {
-    /// gen3 upstreamwatch.py's `lookup` reads, each from the fleet's settings (catalog upstream-watch.json; seats.do_not_track
-    /// and chat.alerts_room from the catalogs that own them).
     pub fn from_settings(s: &Settings) -> Self {
         let room = s.text("chat.alerts_room");
         Self {
@@ -68,7 +61,6 @@ impl UpstreamWatchSettings {
             changelog_excerpt_chars: s.int("upstream_watch.changelog_excerpt_chars"),
             row_max_chars: s.int("upstream_watch.row_max_chars"),
             state_max_bytes: s.int("upstream_watch.state_max_bytes"),
-            // gen3 upstreamtick.py poster: an empty room posts nothing (the pass answers post_failed).
             alerts_room: (!room.is_empty()).then_some(room),
         }
     }
@@ -82,7 +74,6 @@ impl UpstreamWatchSettings {
     }
 }
 
-/// Output row matching Gen3 `upstreamwatch.py` and `cli_upstream_watch.rs`.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ReportRow {
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -847,7 +838,6 @@ fn is_help_word(w: &str) -> bool {
     matches!(w, "--help" | "-h" | "help")
 }
 
-/// CLI entrypoint matching Gen3 `cli_upstream_watch.rs` `serve`.
 pub fn serve_cli<F, P>(
     fleet_global: &Path,
     settings: &UpstreamWatchSettings,
@@ -880,7 +870,7 @@ where
         only = Some(words[at + 1]);
         words.drain(at..=at + 1);
     }
-    if !matches!(only, None | Some("claude"))
+    if !matches!(only, None | Some("claude") | Some("dependencies"))
         || words
             .iter()
             .any(|w| !matches!(*w, "--dry-run" | "--json" | "--scheduled"))
@@ -891,32 +881,39 @@ where
     let as_json = words.contains(&"--json");
     let scheduled = words.contains(&"--scheduled");
 
-    let row = if scheduled && settings.do_not_track {
-        ReportRow {
+    let rows: Vec<ReportRow> = if only == Some("dependencies") {
+        // Local dependency-release watch reads local tag files / installed versions (no external telemetry),
+        // so it runs even when `seats.do_not_track` is true.
+        crate::upgrades::run_dependencies_pass(fleet_global, dry_run, now_s, poster)
+    } else if scheduled && settings.do_not_track {
+        vec![ReportRow {
             watch: None,
             day: None,
             outcome: "do_not_track".into(),
             why: Some(DO_NOT_TRACK_WHY.into()),
             ..ReportRow::base(String::new())
-        }
+        }]
     } else {
-        run_claude_pass(fleet_global, settings, dry_run, now_s, http_get, poster)
+        vec![run_claude_pass(fleet_global, settings, dry_run, now_s, http_get, poster)]
     };
 
-    let bad = row.is_bad_outcome();
-    let payload = Value::Array(vec![row.to_json_value()]);
+    let bad = rows.iter().any(ReportRow::is_bad_outcome);
+    let payload = Value::Array(rows.iter().map(ReportRow::to_json_value).collect());
     let stdout = if as_json {
         serde_json::to_string_pretty(&payload).unwrap_or_default()
     } else {
-        match &row.text {
-            Some(t) if !t.is_empty() => t.clone(),
-            _ => format!(
-                "{} {}: {}",
-                row.stage,
-                row.outcome,
-                row.why.as_deref().unwrap_or("None")
-            ),
-        }
+        rows.iter()
+            .map(|row| match &row.text {
+                Some(t) if !t.is_empty() => t.clone(),
+                _ => format!(
+                    "{} {}: {}",
+                    row.stage,
+                    row.outcome,
+                    row.why.as_deref().unwrap_or("None")
+                ),
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
     };
 
     CommandOutput {
@@ -927,16 +924,10 @@ where
     }
 }
 
-/// gen3 fleetd/upstreamtick.py USAGE: the fleet-upstream-watch timer's pass, run outside the front.
 pub const TICK_USAGE: &str = "usage: fleetd tick upstream_watch run [--state-root DIR] [--dry-run] [--json] [--only claude] [--scheduled]";
-/// gen3 upstreamtick SCHEDULED_ENV and SCHEDULED_UNIT: the timer's environment names it whatever its saved argv says.
 const SCHEDULED_ENV: &str = "FLEETD_SCHEDULED";
 const SCHEDULED_UNIT: &str = "fleet-upstream-watch";
 
-/// gen3 upstreamtick.py `main`: `run [--state-root DIR] [--dry-run] [--json] [--only claude] [--scheduled]`, the same pass as
-/// `fleet upstream-watch` (serve_cli) over the global dir the words name (else the fleet home's), its rows said as the tick
-/// says them. `resident_state` is the front's state root's name under the global dir (gen3 global_root: a state root given
-/// as that child reads as its parent); `poster(global, text, key)` posts the keyed row. -> (rc, stdout, stderr).
 pub fn tick_main<P>(args: &[String], default_global: Option<PathBuf>, resident_state: &str, now_s: i64, poster: P) -> (i32, String, String)
 where
     P: Fn(&Path, &str, &str, &str) -> Result<Option<String>, String>,
@@ -958,7 +949,7 @@ where
             if flag == "--state-root" { state_root = Some(value) } else { only = Some(value) }
         }
     }
-    if !matches!(only.as_deref(), None | Some("claude")) || words.iter().any(|w| !matches!(*w, "--dry-run" | "--json" | "--scheduled")) {
+    if !matches!(only.as_deref(), None | Some("claude") | Some("dependencies")) || words.iter().any(|w| !matches!(*w, "--dry-run" | "--json" | "--scheduled")) {
         return (2, String::new(), format!("upstreamtick: unknown spelling\n{TICK_USAGE}\n"));
     }
     let Some(root) = state_root.map(PathBuf::from).or(default_global) else {

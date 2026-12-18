@@ -1,12 +1,3 @@
-//! THE CONFLICT-MARKER RUNG and THE EXTRACTION-CARRY CHECK (gen3 land/pushhook/scanners/conflict_marker.py `--staged` and
-//! `--verify-carry`). A staged line shaped like a merge-conflict marker that this commit ADDS refuses; one already in HEAD
-//! (or in a parent of a merge) prints as a note. The marker size is the path's `conflict-marker-size` attribute, read from
-//! both the index and the work tree. A NUL in the first 8 KiB is not line text and is not scanned.
-//!
-//! THE CARRY (`.fleet/extracted-from`) is an authority claim: a repository declaring that some paths were carried in from a
-//! source repository at a pinned commit. gen3 proved that claim through `fab work carry-authority`, a gen3 verb no gen5
-//! release ships. So here a PRESENT declaration refuses as UNKNOWN (the conservative side gen3 itself takes when its authority
-//! child cannot answer), an absent one passes, and no staged path is ever credited as carried.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write;
@@ -31,7 +22,6 @@ fn pre_existing(parents: usize) -> String {
     if parents < 2 { PRE_EXISTING.to_owned() } else { PRE_EXISTING.replacen("ALREADY IN HEAD", "ALREADY IN A PARENT OF THIS MERGE", 1) }
 }
 
-/// gen3 `_marker`: the marker a line is, at one of `sizes`.
 fn marker(line: &[u8], sizes: &BTreeSet<usize>) -> Option<(char, usize)> {
     let ch = *line.first()?;
     for &size in sizes {
@@ -50,7 +40,6 @@ fn marker(line: &[u8], sizes: &BTreeSet<usize>) -> Option<(char, usize)> {
     None
 }
 
-/// gen3 `scan_lines`: (line, kind, size) for each marker; a separator counts only between an opener and its closer.
 pub fn scan_lines(blob: &[u8], sizes: &BTreeSet<usize>) -> Vec<(usize, char, usize)> {
     let (mut hits, mut pending, mut opened) = (Vec::new(), Vec::new(), false);
     for (i, raw) in blob.split(|b| *b == b'\n').enumerate() {
@@ -79,7 +68,6 @@ pub fn scan_lines(blob: &[u8], sizes: &BTreeSet<usize>) -> Vec<(usize, char, usi
     hits
 }
 
-/// gen3 `_attr_sizes`: each path's positive `conflict-marker-size`, else the default.
 fn attr_sizes(repo: &Repo, paths: &[Vec<u8>], cached: bool) -> Result<BTreeMap<Vec<u8>, usize>, String> {
     let mut sizes: BTreeMap<Vec<u8>, usize> = paths.iter().map(|p| (p.clone(), DEFAULT_SIZE)).collect();
     let mut args = vec!["check-attr"];

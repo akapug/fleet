@@ -1,6 +1,3 @@
-//! What file-write's shell half reads of the host where gen3 read it in Python (fleetd/hooks/rungs/file_write.py), so the
-//! hosted rule decides natively what it once deferred (HARM-1 corpus fw-disk-dd and fw-git-lock):
-//!
 //! - `disk.held` (`_mounted_devices`): the block devices the host's mounted filesystems and swap stand on;
 //! - `git.lock_held` (`_unheld`): why a 0-byte git lock may still be held, "" when nothing holds it.
 //!
@@ -69,7 +66,6 @@ fn safe_sys_name(name: &str) -> bool {
 pub fn mounted_devices(proc: &Path, block: &Path) -> Option<Vec<String>> {
     let mounts = text(&proc.join("self/mounts")).ok()?;
     let mut sources: Vec<String> = mounts.lines().filter_map(|l| l.split_whitespace().next()).map(str::to_string).collect();
-    // fail-open-allow: a swap table that does not read adds nothing, gen3's own `except OSError: pass`
     if let Ok(swaps) = text(&proc.join("swaps")) {
         sources.extend(swaps.lines().skip(1).filter_map(|l| l.split_whitespace().next()).map(str::to_string));
     }

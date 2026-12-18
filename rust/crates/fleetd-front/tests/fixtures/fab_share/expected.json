@@ -1,446 +1,446 @@
 {
- "source": "example scripts/fab-share-check.py, read by tests/fixtures/fab_share/oracle.py",
- "judge": [
-  {
-   "name": "every flag",
-   "flags": [
-    "node-a: / at 87% (118G free; bar 85%)",
-    "node-a: /mnt/cold at 95% (27G free; bar 90%)",
-    "node-a: fab 0.1 target/ is 95G, over its cap 80G (target_cap_gb): node gc's last pass kept targets that live jobs hold, so the cap is below the working set",
-    "node-a: fab 0.1 build store /home/op/fabd-rb/hot is 300G (bar 250G)",
-    "node-a: retired legacy fab store /home/op/fab grew back to 7G",
-    "node-a: job fab-abc-1234 log silent 133m at 3 ms CPU/s: stalled? (fab job get job_1234)",
-    "node-b: du of /home/op/fabd-rb/hot timed out after 90s (fab_share.du_s): its size is UNKNOWN this run",
-    "node-b: du of /home/op/fabd-rb/hot/target timed out after 60s (fab_share.target_du_s): its size is UNKNOWN this run",
-    "node-b: the store scan did not finish within 330s (fab_share.du_ssh_timeout_s): stores it did not reach are UNKNOWN this run",
-    "node-c: UNREACHABLE",
-    "node-d: fab 0.1 build store /home/fleet/fabd-rb/hot is 260G (bar 250G)",
-    "node-e: the store scan failed (ssh rc 255): stores UNKNOWN this run",
-    "queue: proj-b job job_q1 has waited 30m (bar 15m)",
-    "queue: proj-b job job_q2 waits 5m+ pinned to node-b: node-b has 0 free cores",
-    "queue: proj-c job job_q3 waits 5m+ pinned to node-a: reason UNKNOWN",
-    "queue: proj-c job job_q6 has waited 66m (bar 15m)",
-    "node-a: proj-a asks 220 of 236 running cores while proj-b, proj-c waits 5m+",
-    "node-b: proj-a asks 192 of 194 running cores while proj-b, proj-c waits 5m+",
-    "node-d: proj-c asks 10 of 10 running cores while proj-b waits 5m+",
-    "load node-a: load5 48.7 (load1 40.0) on 32 threads is 152% (bar 100%)",
-    "runaway node-a ninfer.service: 21.5 cores outside fab (busiest pid 4242 ninfer); fab bookings on node-a hold 0 cores (bar 8 unbooked)",
-    "runaway node-b x.scope: 14.0 cores outside fab (busiest pid 77 python3); fab bookings on node-b hold 4 cores (bar 8 unbooked)",
-    "runaway node-d z.scope: 50.0 cores outside fab (busiest pid 5 llama); fab bookings on node-d hold 0 cores (bar 8 unbooked)",
-    "overrun job_live1: proj-a job on node-a has run 2h00m, 4.0x its kind's usual 30m (median of 12; bar 2x): cargo test -p x",
-    "overrun job_live5: proj-a job on node-a has run 1h06m, 2.2x its kind's usual 30m (median of 12; bar 2x): argv UNKNOWN",
-    "duplicate job_d1,job_d2: proj-a has 2 identical jobs queued or running (ref 0123456789ab): cargo build"
-   ],
-   "table": [
-    "node-a  disks: / 87%/118G  /mnt/cold 95%/27G  /scratch 50%/200G",
-    "        stores: 0.1 fabd-rb@/scratch 300G  gen1 ~/fab@/ 7G",
-    "node-b  disks: / 71%/163G",
-    "        stores: 0.1 fabd-rb@/mnt/p4 du timed out",
-    "node-c  disks: UNREACHABLE",
-    "        stores: -",
-    "node-d  disks: / 10%/500G",
-    "        stores: 0.1 fabd-rb@/home/op/fabd-rb/hot 400G  0.1 fabd-rb@/data 260G",
-    "node-e  disks: / 20%/100G",
-    "        stores: -",
-    "node-a  running: proj-a 5 jobs/220 cores; proj-b 1 jobs/16 cores",
-    "node-b  running: None 1 jobs/2 cores; proj-a 3 jobs/192 cores",
-    "node-d  running: proj-c 1 jobs/10 cores",
-    "last hour finished: proj-a 238, proj-b 11, proj-c 11",
-    "queued now: proj-b x2, proj-c x2, proj-d x1, proj-e x1"
-   ],
-   "watch_keys": [
-    "duplicate job_d1,job_d2",
-    "load node-a",
-    "overrun job_live1",
-    "overrun job_live5",
-    "runaway node-a ninfer.service",
-    "runaway node-b x.scope",
-    "runaway node-d z.scope"
-   ],
-   "before": [
-    "load node-z",
-    "runaway node-a ninfer.service"
-   ],
-   "posted": [
-    "queue: proj-b job job_q1 has waited 30m (bar 15m)",
-    "queue: proj-b job job_q2 waits 5m+ pinned to node-b: node-b has 0 free cores",
-    "queue: proj-c job job_q3 waits 5m+ pinned to node-a: reason UNKNOWN",
-    "queue: proj-c job job_q6 has waited 66m (bar 15m)",
-    "load node-a: load5 48.7 (load1 40.0) on 32 threads is 152% (bar 100%)",
-    "runaway node-b x.scope: 14.0 cores outside fab (busiest pid 77 python3); fab bookings on node-b hold 4 cores (bar 8 unbooked)",
-    "runaway node-d z.scope: 50.0 cores outside fab (busiest pid 5 llama); fab bookings on node-d hold 0 cores (bar 8 unbooked)",
-    "overrun job_live1: proj-a job on node-a has run 2h00m, 4.0x its kind's usual 30m (median of 12; bar 2x): cargo test -p x",
-    "overrun job_live5: proj-a job on node-a has run 1h06m, 2.2x its kind's usual 30m (median of 12; bar 2x): argv UNKNOWN",
-    "duplicate job_d1,job_d2: proj-a has 2 identical jobs queued or running (ref 0123456789ab): cargo build",
-    "cleared: load node-z"
-   ]
-  },
-  {
-   "name": "settings moved",
-   "flags": [
-    "node-a: /mnt/cold at 95% (27G free; bar 90%)",
-    "node-a: fab 0.1 target/ is 95G, over its cap 80G (target_cap_gb): node gc's last pass kept targets that live jobs hold, so the cap is below the working set",
-    "node-a: retired legacy fab store /home/op/fab grew back to 7G",
-    "node-b: du of /home/op/fabd-rb/hot timed out after 90s (fab_share.du_s): its size is UNKNOWN this run",
-    "node-b: du of /home/op/fabd-rb/hot/target timed out after 60s (fab_share.target_du_s): its size is UNKNOWN this run",
-    "node-b: the store scan did not finish within 330s (fab_share.du_ssh_timeout_s): stores it did not reach are UNKNOWN this run",
-    "node-c: UNREACHABLE",
-    "node-e: the store scan failed (ssh rc 255): stores UNKNOWN this run",
-    "queue: proj-b job job_q1 has waited 30m (bar 5m)",
-    "queue: proj-b job job_q2 has waited 6m (bar 5m)",
-    "queue: proj-b job job_q2 waits 1m+ pinned to node-b: node-b has",
-    "queue: proj-c job job_q3 has waited 5m (bar 5m)",
-    "queue: proj-c job job_q3 waits 1m+ pinned to node-a: reason UNKNOWN",
-    "queue: proj-c job job_q6 has waited 66m (bar 5m)",
-    "node-b: proj-a asks 192 of 194 running cores while proj-b, proj-c, proj-e waits 1m+",
-    "node-d: proj-c asks 10 of 10 running cores while proj-b, proj-e waits 1m+",
-    "load node-a: load5 48.7 (load1 40.0) on 32 threads is 152% (bar 150.5%)",
-    "runaway node-a ninfer.service: 21.5 cores outside fab (busiest pid 4242 ninfer); fab bookings on node-a hold 0 cores (bar 2.5 unbooked)",
-    "runaway node-a fab-job.service: 30.0 cores outside fab (busiest pid 11 cargo); fab bookings on node-a hold 0 cores (bar 2.5 unbooked)",
-    "runaway node-a /: 12.0 cores outside fab (busiest pid 2 kworker); fab bookings on node-a hold 0 cores (bar 2.5 unbooked)",
-    "runaway node-b x.scope: 14.0 cores outside fab (busiest pid 77 python3); fab bookings on node-b hold 4 cores (bar 2.5 unbooked)",
-    "runaway node-b y.scope: 9.5 cores outside fab (busiest pid 78 node); fab bookings on node-b hold 4 cores (bar 2.5 unbooked)",
-    "runaway node-d z.scope: 50.0 cores outside fab (busiest pid 5 llama); fab bookings on node-d hold 0 cores (bar 2.5 unbooked)",
-    "overrun job_live1: proj-a job on node-a has run 2h00m, 4.0x its kind's usual 30m (median of 12; bar 1.5x): cargo test -p x",
-    "overrun job_live5: proj-a job on node-a has run 1h06m, 2.2x its kind's usual 30m (median of 12; bar 1.5x): argv UNKNOWN",
-    "duplicate job_d1,job_d2: proj-a has 2 identical jobs queued or running (ref 0123456789ab): cargo build"
-   ],
-   "table": [
-    "node-a  disks: / 87%/118G  /mnt/cold 95%/27G  /scratch 50%/200G",
-    "        stores: 0.1 fabd-rb@/scratch 300G  gen1 ~/fab@/ 7G",
-    "node-b  disks: / 71%/163G",
-    "        stores: 0.1 fabd-rb@/mnt/p4 du timed out",
-    "node-c  disks: UNREACHABLE",
-    "        stores: -",
-    "node-d  disks: / 10%/500G",
-    "        stores: 0.1 fabd-rb@/home/op/fabd-rb/hot 400G  0.1 fabd-rb@/data 260G",
-    "node-e  disks: / 20%/100G",
-    "        stores: -",
-    "node-a  running: proj-a 5 jobs/220 cores; proj-b 1 jobs/16 cores",
-    "node-b  running: None 1 jobs/2 cores; proj-a 3 jobs/192 cores",
-    "node-d  running: proj-c 1 jobs/10 cores",
-    "last hour finished: proj-a 238, proj-b 11, proj-c 11",
-    "queued now: proj-b x2, proj-c x2, proj-d x1, proj-e x1"
-   ],
-   "watch_keys": [
-    "duplicate job_d1,job_d2",
-    "load node-a",
-    "overrun job_live1",
-    "overrun job_live5",
-    "runaway node-a /",
-    "runaway node-a fab-job.service",
-    "runaway node-a ninfer.service",
-    "runaway node-b x.scope",
-    "runaway node-b y.scope",
-    "runaway node-d z.scope"
-   ],
-   "before": [
-    "duplicate job_d1,job_d2",
-    "load node-a",
-    "overrun job_live1",
-    "overrun job_live5",
-    "runaway node-a /",
-    "runaway node-a fab-job.service",
-    "runaway node-a ninfer.service",
-    "runaway node-b x.scope",
-    "runaway node-b y.scope",
-    "runaway node-d z.scope"
-   ],
-   "posted": [
-    "queue: proj-b job job_q1 has waited 30m (bar 5m)",
-    "queue: proj-b job job_q2 has waited 6m (bar 5m)",
-    "queue: proj-b job job_q2 waits 1m+ pinned to node-b: node-b has",
-    "queue: proj-c job job_q3 has waited 5m (bar 5m)",
-    "queue: proj-c job job_q3 waits 1m+ pinned to node-a: reason UNKNOWN",
-    "queue: proj-c job job_q6 has waited 66m (bar 5m)"
-   ]
-  },
-  {
-   "name": "nothing to read",
-   "flags": [],
-   "table": [
-    "last hour finished: none",
-    "queued now: none"
-   ],
-   "watch_keys": [],
-   "before": [],
-   "posted": []
-  }
- ],
- "probe": [
-  {
-   "name": "whole",
-   "node": {
-    "reachable": true,
-    "df": [
-     [
-      "/",
-      88,
-      117
-     ],
-     [
-      "/scratch",
-      79,
-      107
-     ]
-    ],
-    "hot": [
-     {
-      "gen": "0.1",
-      "path": "/home/op/fabd-rb/hot",
-      "real": "/scratch/fabd-rb/hot",
-      "mount": "/scratch",
-      "gb": "300",
-      "target_gb": "95"
-     },
-     {
-      "gen": "gen1",
-      "path": "/home/op/fab",
-      "real": "/home/op/fab",
-      "mount": "/",
-      "gb": "7",
-      "target_gb": "?"
-     },
-     {
-      "gen": "0.1",
-      "path": "a",
-      "real": "b",
-      "mount": "c",
-      "gb": "TIMEOUT",
-      "target_gb": "?"
-     }
-    ],
-    "du_rc": 0,
-    "run": [
-     {
-      "unit": "fab-abc-1234",
-      "silent_s": 8000,
-      "cpu_ms_s": 3
-     },
-     {
-      "unit": "fab-neg-1",
-      "silent_s": 5,
-      "cpu_ms_s": -2
-     }
-    ],
-    "load": {
-     "load1": 40.0,
-     "load5": 48.7,
-     "threads": 32
+  "source": "example scripts/fab-share-check.py, read by tests/fixtures/fab_share/oracle.py",
+  "judge": [
+    {
+      "name": "every flag",
+      "flags": [
+        "node-a: / at 87% (118G free; bar 85%)",
+        "node-a: /mnt/cold at 95% (27G free; bar 90%)",
+        "node-a: fab 0.1 target/ is 95G, over its cap 80G (target_cap_gb): node gc's last pass kept targets that live jobs hold, so the cap is below the working set",
+        "node-a: fab 0.1 build store /home/op/fabd-rb/hot is 300G (bar 250G)",
+        "node-a: retired legacy fab store /home/op/fab grew back to 7G",
+        "node-a: job fab-abc-1234 log silent 133m at 3 ms CPU/s: stalled? (fab job get job_1234)",
+        "node-b: du of /home/op/fabd-rb/hot timed out after 90s (fab_share.du_s): its size is UNKNOWN this run",
+        "node-b: du of /home/op/fabd-rb/hot/target timed out after 60s (fab_share.target_du_s): its size is UNKNOWN this run",
+        "node-b: the store scan did not finish within 330s (fab_share.du_ssh_timeout_s): stores it did not reach are UNKNOWN this run",
+        "node-c: UNREACHABLE",
+        "node-d: fab 0.1 build store /home/fleet/fabd-rb/hot is 260G (bar 250G)",
+        "node-e: the store scan failed (ssh rc 255): stores UNKNOWN this run",
+        "queue: proj-b job job_q1 has waited 30m (bar 15m)",
+        "queue: proj-b job job_q2 waits 5m+ pinned to node-b: node-b has 0 free cores",
+        "queue: proj-c job job_q3 waits 5m+ pinned to node-a: reason UNKNOWN",
+        "queue: proj-c job job_q6 has waited 66m (bar 15m)",
+        "node-a: proj-a asks 220 of 236 running cores while proj-b, proj-c waits 5m+",
+        "node-b: proj-a asks 192 of 194 running cores while proj-b, proj-c waits 5m+",
+        "node-d: proj-c asks 10 of 10 running cores while proj-b waits 5m+",
+        "load node-a: load5 48.7 (load1 40.0) on 32 threads is 152% (bar 100%)",
+        "runaway node-a ninfer.service: 21.5 cores outside fab (busiest pid 4242 ninfer); fab bookings on node-a hold 0 cores (bar 8 unbooked)",
+        "runaway node-b x.scope: 14.0 cores outside fab (busiest pid 77 python3); fab bookings on node-b hold 4 cores (bar 8 unbooked)",
+        "runaway node-d z.scope: 50.0 cores outside fab (busiest pid 5 llama); fab bookings on node-d hold 0 cores (bar 8 unbooked)",
+        "overrun job_live1: proj-a job on node-a has run 2h00m, 4.0x its kind's usual 30m (median of 12; bar 2x): cargo test -p x",
+        "overrun job_live5: proj-a job on node-a has run 1h06m, 2.2x its kind's usual 30m (median of 12; bar 2x): argv UNKNOWN",
+        "duplicate job_d1,job_d2: proj-a has 2 identical jobs queued or running (ref 0123456789ab): cargo build"
+      ],
+      "table": [
+        "node-a  disks: / 87%/118G  /mnt/cold 95%/27G  /scratch 50%/200G",
+        "        stores: 0.1 fabd-rb@/scratch 300G  early ~/fab@/ 7G",
+        "node-b  disks: / 71%/163G",
+        "        stores: 0.1 fabd-rb@/mnt/p4 du timed out",
+        "node-c  disks: UNREACHABLE",
+        "        stores: -",
+        "node-d  disks: / 10%/500G",
+        "        stores: 0.1 fabd-rb@/home/op/fabd-rb/hot 400G  0.1 fabd-rb@/data 260G",
+        "node-e  disks: / 20%/100G",
+        "        stores: -",
+        "node-a  running: proj-a 5 jobs/220 cores; proj-b 1 jobs/16 cores",
+        "node-b  running: None 1 jobs/2 cores; proj-a 3 jobs/192 cores",
+        "node-d  running: proj-c 1 jobs/10 cores",
+        "last hour finished: proj-a 238, proj-b 11, proj-c 11",
+        "queued now: proj-b x2, proj-c x2, proj-d x1, proj-e x1"
+      ],
+      "watch_keys": [
+        "duplicate job_d1,job_d2",
+        "load node-a",
+        "overrun job_live1",
+        "overrun job_live5",
+        "runaway node-a ninfer.service",
+        "runaway node-b x.scope",
+        "runaway node-d z.scope"
+      ],
+      "before": [
+        "load node-z",
+        "runaway node-a ninfer.service"
+      ],
+      "posted": [
+        "queue: proj-b job job_q1 has waited 30m (bar 15m)",
+        "queue: proj-b job job_q2 waits 5m+ pinned to node-b: node-b has 0 free cores",
+        "queue: proj-c job job_q3 waits 5m+ pinned to node-a: reason UNKNOWN",
+        "queue: proj-c job job_q6 has waited 66m (bar 15m)",
+        "load node-a: load5 48.7 (load1 40.0) on 32 threads is 152% (bar 100%)",
+        "runaway node-b x.scope: 14.0 cores outside fab (busiest pid 77 python3); fab bookings on node-b hold 4 cores (bar 8 unbooked)",
+        "runaway node-d z.scope: 50.0 cores outside fab (busiest pid 5 llama); fab bookings on node-d hold 0 cores (bar 8 unbooked)",
+        "overrun job_live1: proj-a job on node-a has run 2h00m, 4.0x its kind's usual 30m (median of 12; bar 2x): cargo test -p x",
+        "overrun job_live5: proj-a job on node-a has run 1h06m, 2.2x its kind's usual 30m (median of 12; bar 2x): argv UNKNOWN",
+        "duplicate job_d1,job_d2: proj-a has 2 identical jobs queued or running (ref 0123456789ab): cargo build",
+        "cleared: load node-z"
+      ]
     },
-    "procs": [
-     {
-      "cores": 21.5,
-      "cgroup": "/user.slice/a.service",
-      "pid": 4242,
-      "comm": "ninfer"
-     },
-     {
-      "cores": 1.2,
-      "cgroup": "/fab.slice/x",
-      "pid": 1,
-      "comm": "cargo"
-     }
+    {
+      "name": "settings moved",
+      "flags": [
+        "node-a: /mnt/cold at 95% (27G free; bar 90%)",
+        "node-a: fab 0.1 target/ is 95G, over its cap 80G (target_cap_gb): node gc's last pass kept targets that live jobs hold, so the cap is below the working set",
+        "node-a: retired legacy fab store /home/op/fab grew back to 7G",
+        "node-b: du of /home/op/fabd-rb/hot timed out after 90s (fab_share.du_s): its size is UNKNOWN this run",
+        "node-b: du of /home/op/fabd-rb/hot/target timed out after 60s (fab_share.target_du_s): its size is UNKNOWN this run",
+        "node-b: the store scan did not finish within 330s (fab_share.du_ssh_timeout_s): stores it did not reach are UNKNOWN this run",
+        "node-c: UNREACHABLE",
+        "node-e: the store scan failed (ssh rc 255): stores UNKNOWN this run",
+        "queue: proj-b job job_q1 has waited 30m (bar 5m)",
+        "queue: proj-b job job_q2 has waited 6m (bar 5m)",
+        "queue: proj-b job job_q2 waits 1m+ pinned to node-b: node-b has",
+        "queue: proj-c job job_q3 has waited 5m (bar 5m)",
+        "queue: proj-c job job_q3 waits 1m+ pinned to node-a: reason UNKNOWN",
+        "queue: proj-c job job_q6 has waited 66m (bar 5m)",
+        "node-b: proj-a asks 192 of 194 running cores while proj-b, proj-c, proj-e waits 1m+",
+        "node-d: proj-c asks 10 of 10 running cores while proj-b, proj-e waits 1m+",
+        "load node-a: load5 48.7 (load1 40.0) on 32 threads is 152% (bar 150.5%)",
+        "runaway node-a ninfer.service: 21.5 cores outside fab (busiest pid 4242 ninfer); fab bookings on node-a hold 0 cores (bar 2.5 unbooked)",
+        "runaway node-a fab-job.service: 30.0 cores outside fab (busiest pid 11 cargo); fab bookings on node-a hold 0 cores (bar 2.5 unbooked)",
+        "runaway node-a /: 12.0 cores outside fab (busiest pid 2 kworker); fab bookings on node-a hold 0 cores (bar 2.5 unbooked)",
+        "runaway node-b x.scope: 14.0 cores outside fab (busiest pid 77 python3); fab bookings on node-b hold 4 cores (bar 2.5 unbooked)",
+        "runaway node-b y.scope: 9.5 cores outside fab (busiest pid 78 node); fab bookings on node-b hold 4 cores (bar 2.5 unbooked)",
+        "runaway node-d z.scope: 50.0 cores outside fab (busiest pid 5 llama); fab bookings on node-d hold 0 cores (bar 2.5 unbooked)",
+        "overrun job_live1: proj-a job on node-a has run 2h00m, 4.0x its kind's usual 30m (median of 12; bar 1.5x): cargo test -p x",
+        "overrun job_live5: proj-a job on node-a has run 1h06m, 2.2x its kind's usual 30m (median of 12; bar 1.5x): argv UNKNOWN",
+        "duplicate job_d1,job_d2: proj-a has 2 identical jobs queued or running (ref 0123456789ab): cargo build"
+      ],
+      "table": [
+        "node-a  disks: / 87%/118G  /mnt/cold 95%/27G  /scratch 50%/200G",
+        "        stores: 0.1 fabd-rb@/scratch 300G  early ~/fab@/ 7G",
+        "node-b  disks: / 71%/163G",
+        "        stores: 0.1 fabd-rb@/mnt/p4 du timed out",
+        "node-c  disks: UNREACHABLE",
+        "        stores: -",
+        "node-d  disks: / 10%/500G",
+        "        stores: 0.1 fabd-rb@/home/op/fabd-rb/hot 400G  0.1 fabd-rb@/data 260G",
+        "node-e  disks: / 20%/100G",
+        "        stores: -",
+        "node-a  running: proj-a 5 jobs/220 cores; proj-b 1 jobs/16 cores",
+        "node-b  running: None 1 jobs/2 cores; proj-a 3 jobs/192 cores",
+        "node-d  running: proj-c 1 jobs/10 cores",
+        "last hour finished: proj-a 238, proj-b 11, proj-c 11",
+        "queued now: proj-b x2, proj-c x2, proj-d x1, proj-e x1"
+      ],
+      "watch_keys": [
+        "duplicate job_d1,job_d2",
+        "load node-a",
+        "overrun job_live1",
+        "overrun job_live5",
+        "runaway node-a /",
+        "runaway node-a fab-job.service",
+        "runaway node-a ninfer.service",
+        "runaway node-b x.scope",
+        "runaway node-b y.scope",
+        "runaway node-d z.scope"
+      ],
+      "before": [
+        "duplicate job_d1,job_d2",
+        "load node-a",
+        "overrun job_live1",
+        "overrun job_live5",
+        "runaway node-a /",
+        "runaway node-a fab-job.service",
+        "runaway node-a ninfer.service",
+        "runaway node-b x.scope",
+        "runaway node-b y.scope",
+        "runaway node-d z.scope"
+      ],
+      "posted": [
+        "queue: proj-b job job_q1 has waited 30m (bar 5m)",
+        "queue: proj-b job job_q2 has waited 6m (bar 5m)",
+        "queue: proj-b job job_q2 waits 1m+ pinned to node-b: node-b has",
+        "queue: proj-c job job_q3 has waited 5m (bar 5m)",
+        "queue: proj-c job job_q3 waits 1m+ pinned to node-a: reason UNKNOWN",
+        "queue: proj-c job job_q6 has waited 66m (bar 5m)"
+      ]
+    },
+    {
+      "name": "nothing to read",
+      "flags": [],
+      "table": [
+        "last hour finished: none",
+        "queued now: none"
+      ],
+      "watch_keys": [],
+      "before": [],
+      "posted": []
+    }
+  ],
+  "probe": [
+    {
+      "name": "whole",
+      "node": {
+        "reachable": true,
+        "df": [
+          [
+            "/",
+            88,
+            117
+          ],
+          [
+            "/scratch",
+            79,
+            107
+          ]
+        ],
+        "hot": [
+          {
+            "gen": "0.1",
+            "path": "/home/op/fabd-rb/hot",
+            "real": "/scratch/fabd-rb/hot",
+            "mount": "/scratch",
+            "gb": "300",
+            "target_gb": "95"
+          },
+          {
+            "gen": "early",
+            "path": "/home/op/fab",
+            "real": "/home/op/fab",
+            "mount": "/",
+            "gb": "7",
+            "target_gb": "?"
+          },
+          {
+            "gen": "0.1",
+            "path": "a",
+            "real": "b",
+            "mount": "c",
+            "gb": "TIMEOUT",
+            "target_gb": "?"
+          }
+        ],
+        "du_rc": 0,
+        "run": [
+          {
+            "unit": "fab-abc-1234",
+            "silent_s": 8000,
+            "cpu_ms_s": 3
+          },
+          {
+            "unit": "fab-neg-1",
+            "silent_s": 5,
+            "cpu_ms_s": -2
+          }
+        ],
+        "load": {
+          "load1": 40.0,
+          "load5": 48.7,
+          "threads": 32
+        },
+        "procs": [
+          {
+            "cores": 21.5,
+            "cgroup": "/user.slice/a.service",
+            "pid": 4242,
+            "comm": "ninfer"
+          },
+          {
+            "cores": 1.2,
+            "cgroup": "/fab.slice/x",
+            "pid": 1,
+            "comm": "cargo"
+          }
+        ]
+      }
+    },
+    {
+      "name": "dark",
+      "node": {
+        "reachable": false,
+        "df": [],
+        "hot": [],
+        "du_rc": 124,
+        "run": [],
+        "load": null,
+        "procs": []
+      }
+    },
+    {
+      "name": "cut short",
+      "node": {
+        "reachable": true,
+        "df": [],
+        "hot": [],
+        "du_rc": 0,
+        "run": [],
+        "load": null,
+        "procs": []
+      }
+    }
+  ],
+  "db": {
+    "rows": [
+      {
+        "inv_node": "node-a"
+      },
+      {
+        "cap": "node-a",
+        "gb": 80
+      },
+      {
+        "inv_node": "node-b"
+      },
+      {
+        "cap": "node-b",
+        "gb": 40.5
+      },
+      {
+        "cap": "node-c",
+        "gb": 10
+      },
+      {
+        "gc": "node-a",
+        "at": 1796989000,
+        "target": "target-cap: 79G within 80G",
+        "kept_live": false
+      },
+      {
+        "gc": "node-b",
+        "at": 1796989000,
+        "target": "target-cap: 50G over 40G",
+        "kept_live": true
+      },
+      {
+        "run": "proj-a",
+        "node": "node-a",
+        "jobs": 2,
+        "cores": 96.0
+      },
+      {
+        "run": "proj-b",
+        "node": "node-b",
+        "jobs": 1,
+        "cores": 16.5
+      },
+      {
+        "run": null,
+        "node": "node-b",
+        "jobs": 1,
+        "cores": 1.0
+      },
+      {
+        "wall": "job_r2",
+        "ms": 86400000
+      },
+      {
+        "done": "proj-a",
+        "jobs": 2
+      },
+      {
+        "done": null,
+        "jobs": 1
+      },
+      {
+        "queued": "proj-b",
+        "job": "job_q1",
+        "wait_s": 1000,
+        "pin": null,
+        "why": "NO_NODE_NOW: waiting"
+      },
+      {
+        "queued": "proj-a",
+        "job": "job_q2",
+        "wait_s": 600,
+        "pin": "node-b",
+        "why": null
+      },
+      {
+        "queued": "proj-a",
+        "job": "job_q3",
+        "wait_s": null,
+        "pin": null,
+        "why": "placement: node-b has 0 free cores"
+      },
+      {
+        "queued": "proj-a",
+        "job": "job_q4",
+        "wait_s": 100,
+        "pin": null,
+        "why": null
+      },
+      {
+        "queued": "prj_9",
+        "job": "job_q5",
+        "wait_s": null,
+        "pin": null,
+        "why": "42"
+      },
+      {
+        "live": "job_r1",
+        "project": "proj-a",
+        "node": "node-a",
+        "kind": "cargo-build",
+        "since": 1796980000,
+        "argv": "cargo build --release"
+      },
+      {
+        "live": "job_r2",
+        "project": "proj-a",
+        "node": "node-a",
+        "kind": "cargo-build",
+        "since": 1796985000.5,
+        "argv": "cargo build --release"
+      },
+      {
+        "live": "job_r4",
+        "project": null,
+        "node": "node-b",
+        "kind": "lint",
+        "since": 1796989000,
+        "argv": null
+      },
+      {
+        "usual": "cargo-build",
+        "s": 600.0,
+        "n": 3
+      },
+      {
+        "dup": [
+          "job_r1",
+          "job_r2"
+        ],
+        "project": "proj-a",
+        "ref": "bbb",
+        "argv": "cargo build --release"
+      },
+      {
+        "dup": [
+          "job_q2",
+          "job_q4"
+        ],
+        "project": "proj-a",
+        "ref": "t1",
+        "argv": "make"
+      },
+      {
+        "hold": "node-a",
+        "cores": null,
+        "id": null,
+        "holder": null,
+        "why": "maint: research"
+      },
+      {
+        "hold": "node-b",
+        "cores": 4,
+        "id": "bk1",
+        "holder": "seat-x",
+        "why": "book"
+      },
+      {
+        "hold": "node-c",
+        "cores": null,
+        "id": null,
+        "holder": null,
+        "why": "whole booking"
+      },
+      {
+        "loadavg": [
+          1.23,
+          2.5,
+          3.46
+        ]
+      }
     ]
-   }
-  },
-  {
-   "name": "dark",
-   "node": {
-    "reachable": false,
-    "df": [],
-    "hot": [],
-    "du_rc": 124,
-    "run": [],
-    "load": null,
-    "procs": []
-   }
-  },
-  {
-   "name": "cut short",
-   "node": {
-    "reachable": true,
-    "df": [],
-    "hot": [],
-    "du_rc": 0,
-    "run": [],
-    "load": null,
-    "procs": []
-   }
   }
- ],
- "db": {
-  "rows": [
-   {
-    "inv_node": "node-a"
-   },
-   {
-    "cap": "node-a",
-    "gb": 80
-   },
-   {
-    "inv_node": "node-b"
-   },
-   {
-    "cap": "node-b",
-    "gb": 40.5
-   },
-   {
-    "cap": "node-c",
-    "gb": 10
-   },
-   {
-    "gc": "node-a",
-    "at": 1796989000,
-    "target": "target-cap: 79G within 80G",
-    "kept_live": false
-   },
-   {
-    "gc": "node-b",
-    "at": 1796989000,
-    "target": "target-cap: 50G over 40G",
-    "kept_live": true
-   },
-   {
-    "run": "proj-a",
-    "node": "node-a",
-    "jobs": 2,
-    "cores": 96.0
-   },
-   {
-    "run": "proj-b",
-    "node": "node-b",
-    "jobs": 1,
-    "cores": 16.5
-   },
-   {
-    "run": null,
-    "node": "node-b",
-    "jobs": 1,
-    "cores": 1.0
-   },
-   {
-    "wall": "job_r2",
-    "ms": 86400000
-   },
-   {
-    "done": "proj-a",
-    "jobs": 2
-   },
-   {
-    "done": null,
-    "jobs": 1
-   },
-   {
-    "queued": "proj-b",
-    "job": "job_q1",
-    "wait_s": 1000,
-    "pin": null,
-    "why": "NO_NODE_NOW: waiting"
-   },
-   {
-    "queued": "proj-a",
-    "job": "job_q2",
-    "wait_s": 600,
-    "pin": "node-b",
-    "why": null
-   },
-   {
-    "queued": "proj-a",
-    "job": "job_q3",
-    "wait_s": null,
-    "pin": null,
-    "why": "placement: node-b has 0 free cores"
-   },
-   {
-    "queued": "proj-a",
-    "job": "job_q4",
-    "wait_s": 100,
-    "pin": null,
-    "why": null
-   },
-   {
-    "queued": "prj_9",
-    "job": "job_q5",
-    "wait_s": null,
-    "pin": null,
-    "why": "42"
-   },
-   {
-    "live": "job_r1",
-    "project": "proj-a",
-    "node": "node-a",
-    "kind": "cargo-build",
-    "since": 1796980000,
-    "argv": "cargo build --release"
-   },
-   {
-    "live": "job_r2",
-    "project": "proj-a",
-    "node": "node-a",
-    "kind": "cargo-build",
-    "since": 1796985000.5,
-    "argv": "cargo build --release"
-   },
-   {
-    "live": "job_r4",
-    "project": null,
-    "node": "node-b",
-    "kind": "lint",
-    "since": 1796989000,
-    "argv": null
-   },
-   {
-    "usual": "cargo-build",
-    "s": 600.0,
-    "n": 3
-   },
-   {
-    "dup": [
-     "job_r1",
-     "job_r2"
-    ],
-    "project": "proj-a",
-    "ref": "bbb",
-    "argv": "cargo build --release"
-   },
-   {
-    "dup": [
-     "job_q2",
-     "job_q4"
-    ],
-    "project": "proj-a",
-    "ref": "t1",
-    "argv": "make"
-   },
-   {
-    "hold": "node-a",
-    "cores": null,
-    "id": null,
-    "holder": null,
-    "why": "maint: research"
-   },
-   {
-    "hold": "node-b",
-    "cores": 4,
-    "id": "bk1",
-    "holder": "seat-x",
-    "why": "book"
-   },
-   {
-    "hold": "node-c",
-    "cores": null,
-    "id": null,
-    "holder": null,
-    "why": "whole booking"
-   },
-   {
-    "loadavg": [
-     1.23,
-     2.5,
-     3.46
-    ]
-   }
-  ]
- }
 }

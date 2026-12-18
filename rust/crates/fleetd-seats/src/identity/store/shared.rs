@@ -1,15 +1,4 @@
 //! The identity store a process shares: one opening per root, held for the process's life.
-//!
-//! An opening takes the root's writer lock (`writer.lock`, `LOCK_EX | LOCK_NB`, [`super::open`]), so a second opening
-//! of the same root in the same process is `WRITER_LOCKED`, exactly as a second gen3 `Store` would be. gen3 has one
-//! `Store` per resident and hands it to every handler (`fleetd/compose.py` `compose`: `store = Store(root)`, then
-//! `seatauth.build(store)`, `seatauth.Identities(store)`, the chat rename's `rename_identity(store, ...)`). This is that
-//! one store for gen5's front: the front's proof check, duty 2's `identity.*` handlers and the `seat rename` seam all
-//! reach it through [`at`], which answers the opening already held for the root or makes it.
-//!
-//! Every write through [`Shared::write`] moves [`Shared::changes`], the count a reader of the identity map keys its
-//! copy on (gen3: `store.on_identity_change = identities.reload`, `seatauth.py` `Identities.__init__`). Nothing writes
-//! the store from outside this process: the writer lock fences every other.
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
@@ -26,6 +15,8 @@ use super::StoreError;
 struct Gate {
     active: usize,
     closed: bool,
+    #[cfg(test)]
+    retire_waiters: usize,
 }
 
 struct ActiveLease<'a>(&'a Shared);
@@ -99,8 +90,8 @@ pub type ProjectRepos = Vec<(String, Option<String>)>;
 
 /// The store's projects and their repositories, read without taking `writer.lock`: through the opening this process
 /// already holds when it holds one, else a read-only SQLite open (`mode=ro`). A successor front composing while its
-/// predecessor still holds the writer reads the same rows instead of failing `WRITER_LOCKED` (12-14: batch 19's
-/// estate scope opened the writer in compose and every handover rolled back). `Ok(None)` on a root with no store yet.
+/// predecessor still holds the writer reads the same rows instead of failing `WRITER_LOCKED`. `Ok(None)` on a root
+/// with no store yet.
 pub fn project_repos_ro(root: &Path) -> Result<Option<ProjectRepos>, StoreError> {
     if let Some(live) = held_at(root) {
         use super::Driver as _;
@@ -128,8 +119,6 @@ pub fn prewarm(root: &Path) -> Result<Option<Prewarm>, StoreError> {
     open_prewarm(root, &Limits::default())
 }
 
-/// The identity store at `root`: the opening this process already holds, or a new one (created on an empty root, as
-/// gen3's `Store(root)` creates it).
 pub fn at(root: &Path) -> Result<Arc<Shared>, StoreError> {
     let mut none = None;
     at_with_prewarm(root, &mut none)
@@ -147,7 +136,15 @@ pub fn at_with_prewarm(root: &Path, prewarm: &mut Option<Prewarm>) -> Result<Arc
     let opening = (store.opening.domain_id.clone(), store.opening.writer_epoch);
     let shared = Arc::new_cyclic(|this| Shared {
         store: Mutex::new(store),
-        gate: (Mutex::new(Gate { active: 0, closed: false }), Condvar::new()),
+        gate: (
+            Mutex::new(Gate {
+                active: 0,
+                closed: false,
+                #[cfg(test)]
+                retire_waiters: 0,
+            }),
+            Condvar::new(),
+        ),
         opening,
         this: this.clone(),
         changes: AtomicU64::new(0),
@@ -265,7 +262,6 @@ impl Shared {
         (store.opening.pages, store.opening.free_pages, store.opening.max_pages)
     }
 
-    /// Retire older replay-only receipts per `{namespace: keep}` (`Store.retire`, gen3 hotfix 4f60adbbaa69).
     pub fn retire(&self, keep: &serde_json::Value) -> Result<BTreeMap<String, usize>, StoreError> {
         let _lease = self.enter()?;
         let mut store = self.store.lock().unwrap_or_else(|e| e.into_inner());
@@ -282,11 +278,6 @@ impl Shared {
         &self.root
     }
 
-    /// Close the engine, release the writer lock, and evict this opening from `HELD`, as a stop closes the store after
-    /// the server's close (gen3 `Store.close`, storage.py:1195; fleetd/__main__.py "the store's close"). SQLite's last
-    /// connection checkpoints its WAL into the database on close, so the next opening reads the database instead of
-    /// recovering the WAL. Every later read or write through this opening refuses; a fresh `shared::at` opens cleanly
-    /// even if another `Arc` to this closed handle is still held. Idempotent.
     pub fn close(&self) {
         {
             let mut g = self.gate.0.lock().unwrap_or_else(|e| e.into_inner());
@@ -314,12 +305,24 @@ impl Shared {
         let deadline = Instant::now() + within;
         let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
         g.closed = true;
+        #[cfg(test)]
+        {
+            g.retire_waiters += 1;
+        }
         while g.active > 0 {
             let left = deadline.saturating_duration_since(Instant::now());
             if left.is_zero() {
+                #[cfg(test)]
+                {
+                    g.retire_waiters = g.retire_waiters.saturating_sub(1);
+                }
                 return false;
             }
             g = cv.wait_timeout(g, left).unwrap_or_else(|e| e.into_inner()).0;
+        }
+        #[cfg(test)]
+        {
+            g.retire_waiters = g.retire_waiters.saturating_sub(1);
         }
         drop(g);
         match self.store.try_lock() {
@@ -491,8 +494,7 @@ mod tests {
 
     #[test]
     fn retire_within_waits_for_held_lease_blocks_unleased_ops_and_rejects_foreign_lease() {
-        use std::sync::mpsc;
-        use std::time::Duration;
+        use std::time::{Duration, Instant};
 
         let root = TempRoot::new("retire-lease-drain");
         let other_root = TempRoot::new("retire-lease-foreign");
@@ -535,14 +537,18 @@ mod tests {
         assert_eq!(first.changes(), 2);
 
         // Concurrent `retire_within` blocks until `lease` drops, then closes and unlocks SQLite.
-        let (started_tx, started_rx) = mpsc::channel();
         let retiring = Arc::clone(&first);
-        let waiter = std::thread::spawn(move || {
-            let _ = started_tx.send(());
-            retiring.retire_within(Duration::from_secs(2))
-        });
-        started_rx.recv_timeout(Duration::from_secs(2)).expect("retire thread started");
-        std::thread::sleep(Duration::from_millis(30));
+        let waiter = std::thread::spawn(move || retiring.retire_within(Duration::from_secs(2)));
+        let wait_deadline = Instant::now() + Duration::from_secs(2);
+        while first.gate.0.lock().unwrap_or_else(|e| e.into_inner()).retire_waiters == 0
+            && Instant::now() < wait_deadline
+        {
+            std::thread::yield_now();
+        }
+        assert!(
+            first.gate.0.lock().unwrap_or_else(|e| e.into_inner()).retire_waiters > 0,
+            "retire_within never entered wait loop"
+        );
 
         first
             .write_under(&lease, |_| Ok(()))

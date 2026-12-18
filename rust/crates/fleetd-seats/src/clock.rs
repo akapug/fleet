@@ -1,5 +1,3 @@
-//! The wall clock the seats duty reads, injectable so a test needs no wall time (gen3 `time.time()`).
-//!
 //! A pane host's quiet time is the clock's now minus the pane's last activity. Reading the process clock
 //! there made a test's asserted age depend on how long the host took to answer, so a loaded node moved
 //! it out of its window; a host built with a fixed clock reports the exact age.

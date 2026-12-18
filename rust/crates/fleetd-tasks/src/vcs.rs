@@ -1,16 +1,3 @@
-//! The repository reads the lane board asks (gen3 fleetd/workread_git.py NativeGit, fleetd/workread_landed.py NativeLanded
-//! and fleetd/workread_trunk.py NativeTrunkMessages): the trunk a repository judges against, the distance of each lane
-//! from it, and whether a held lane's work is already on it. Every read goes through the resident's kept answers
-//! (`kept`), each resting on the repository's watched refs, so a board with nothing moved asks git nothing.
-//!
-//! Gen3 assigns the landedness reader to duty 4 (ledger row py_file:fleetd/workread_landed.py); duty 8's map owns "one
-//! landedness judge" (docs/duty8-tasks.md, module `work`), the board and the lease verbs are its only callers in gen5,
-//! so it is built here once and duty 4 reads it through this crate.
-//!
-//! What gen5 does not have: gen3's per-host land-row ledger (`<fab home>/<state key>/.state/landfast/lands.jsonl`,
-//! written by gen3's fast land), which is duty 4's land service's record (ledger row py_file:land/landfast.py). The
-//! landed-by-row leg reads the rows that record binds (`LandRows`); until duty 4 binds one, none is read, which is gen3's
-//! answer for a repository whose ledger file is absent.
 
 use crate::git::{Git, How, Ran};
 use crate::kept::{Dep, Kept};
@@ -35,10 +22,9 @@ const RETIRABLE: [&str; 6] = [ANCESTOR, PATCH_EQUIVALENT, LANDED_EQUIVALENT, LAN
 const OWN_COMMIT: [&str; 4] = ["commit", "cherry-pick", "revert", "rebase (pick)"];
 const BOOKKEEPING: [&str; 3] = ["branch: Created from ", "rebase (start)", "rebase (finish)"];
 const FAST_FORWARD: &str = ": Fast-forward";
-const RETIRED: [&str; 2] = ["refs/fab-retired/", "refs/helm-retired/"];
+const RETIRED: [&str; 2] = ["refs/fab-retired/", "refs/fleet-retired/"];
 const TRUNK_KEYS: [&str; 3] = ["fab.trunkref", "fab.trunkremote", "fab.trunkurl"];
-const OLD_TRUNK_KEYS: [&str; 3] = ["helm.trunkref", "helm.trunkremote", "helm.trunkurl"];
-/// gen3 _REPO_SELECTION_ENV: a declaration is read from the repository itself, never an overlay the caller exported.
+const OLD_TRUNK_KEYS: [&str; 3] = ["fleet.trunkref", "fleet.trunkremote", "fleet.trunkurl"];
 pub(crate) const SELECTION_ENV: [&str; 17] = [
     "GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY",
     "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_DISCOVERY_ACROSS_FILESYSTEM", "GIT_NAMESPACE", "GIT_PREFIX", "GIT_CONFIG",
@@ -46,14 +32,12 @@ pub(crate) const SELECTION_ENV: [&str; 17] = [
     "GIT_ALTERNATE_REFS", "GIT_REPLACE_REF_BASE",
 ];
 
-/// The bounds the judge reads under (gen3 keys and defaults, fleetd/fab-defaults.json).
 #[derive(Clone, Copy, Debug)]
 pub struct Caps {
     /// `vcs.patch_sequence_cap`: the most commits a lane range is judged over.
     pub sequence: usize,
     /// `vcs.patch_twin_window`: the most trunk commits a patch twin is looked for among.
     pub twin_window: usize,
-    /// `vcs.cherry_range_cap`: the most commits `git cherry` is asked about (gen3 CHERRY_RANGE_CAP).
     pub cherry: usize,
 }
 
@@ -62,7 +46,6 @@ pub trait LandRows {
     fn rows(&self, root: &Path) -> Vec<(String, String)>;
 }
 
-/// No land-row record is bound in gen5 yet (duty 4, ledger row py_file:land/landfast.py): no row is read.
 pub struct NoLandRows;
 
 impl LandRows for NoLandRows {
@@ -71,7 +54,6 @@ impl LandRows for NoLandRows {
     }
 }
 
-/// One lane's landedness verdict (gen3 _lane_verdict).
 #[derive(Clone, Debug)]
 pub struct Verdict {
     pub state: &'static str,
@@ -86,7 +68,6 @@ fn sha_like(s: &str) -> bool {
     (7..=64).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
-/// gen3 trunk_ref_full: the full ref behind one of trunk_ref's spellings.
 pub fn trunk_ref_full(short: &str) -> Option<String> {
     let name = short.trim();
     if name.is_empty() {
@@ -100,7 +81,6 @@ pub fn trunk_ref_full(short: &str) -> Option<String> {
     None
 }
 
-/// gen3 _config_key: section and name fold case, a subsection does not.
 fn config_key(name: &str) -> String {
     match name.split_once('.') {
         None => name.to_lowercase(),
@@ -111,7 +91,6 @@ fn config_key(name: &str) -> String {
     }
 }
 
-/// gen3 declared_trunk's answer: (sha, tracking ref, why it does not read).
 type Declared = (Option<String>, Option<String>, Option<String>);
 
 /// One repository, as the board reads it: its shared checkout and common dir, through the kept answers.
@@ -128,7 +107,6 @@ pub struct Repo<'a> {
     messages: Option<Messages>,
 }
 
-/// The trunk's land and revert messages, read once per board (gen3 NativeTrunkMessages within one scope).
 struct Messages {
     trunk_sha: String,
     lands: HashMap<String, Vec<String>>,
@@ -146,7 +124,6 @@ impl<'a> Repo<'a> {
         self.kept.run(git, cwd, args, || repo_deps(deps, common, limit), How { read: true, ..how })
     }
 
-    /// gen3 NativeGit.text in the shared checkout: (rc, stdout trimmed, stderr trimmed).
     pub fn text(&mut self, args: &[&str]) -> Ran {
         let root = self.root.clone();
         self.read(&root, args, How::default())
@@ -166,7 +143,6 @@ impl<'a> Repo<'a> {
         }
     }
 
-    /// gen3 base_branch: main, else origin's own default, else master, else main.
     fn base_branch(&mut self) -> String {
         if self.text(&["rev-parse", "--verify", "-q", "refs/heads/main"]).ok() {
             return "main".into();
@@ -184,7 +160,6 @@ impl<'a> Repo<'a> {
         "main".into()
     }
 
-    /// gen3 NativeLanded._declaration over one `config --local -z --list`: key -> (rc, out, err) as `--get-all` answers.
     fn declaration_values(&mut self) -> Result<BTreeMap<&'static str, (i32, String)>, String> {
         let root = self.root.clone();
         let listed = self.read(&root, &["config", "--local", "-z", "--list"], How { raw: true, unset: &SELECTION_ENV, ..How::default() });
@@ -223,7 +198,6 @@ impl<'a> Repo<'a> {
         Ok(pick(&OLD_TRUNK_KEYS))
     }
 
-    /// gen3 NativeLanded.declaration: (remote, branch) the repository declares its trunk on; (None, None) for none.
     pub fn declaration(&mut self) -> Result<(Option<String>, Option<String>), String> {
         let values = self.declaration_values()?;
         let mut one = BTreeMap::new();
@@ -266,7 +240,6 @@ impl<'a> Repo<'a> {
         Ok((Some(remote.or(named).unwrap_or_else(|| "origin".into())), branch))
     }
 
-    /// gen3 NativeGit.trunk_ref: the remote-tracking or proven local-only trunk, in git's compact spelling.
     pub fn trunk_ref(&mut self) -> Result<String, String> {
         let base = self.base_branch();
         let mut local = "refs/heads/main".to_owned();
@@ -304,7 +277,6 @@ impl<'a> Repo<'a> {
         })
     }
 
-    /// gen3 NativeLanded.declared_trunk: (sha, tracking ref, why).
     fn declared_trunk(&mut self) -> Result<Declared, String> {
         let (remote, branch) = self.declaration()?;
         let Some(remote) = remote else {
@@ -324,7 +296,6 @@ impl<'a> Repo<'a> {
         Ok((Some(got.out), Some(tracking), None))
     }
 
-    /// gen3 NativeLanded._trunk_read: (ref, blind) — the trunk every question here asks, and why it cannot answer.
     pub fn trunk_read(&mut self, check: bool) -> Result<(String, Option<(String, String)>), String> {
         let root = self.root.display().to_string();
         let q = |s: &str| shlex_quote(s);
@@ -377,7 +348,6 @@ impl<'a> Repo<'a> {
         Ok((reference, None))
     }
 
-    /// gen3 trunk_remote: (remote, why).
     fn trunk_remote(&mut self) -> (Option<String>, Option<String>) {
         let Ok(values) = self.declaration_values() else {
             return (None, Some("the repository trunk declaration could not be read".into()));
@@ -400,9 +370,6 @@ impl<'a> Repo<'a> {
         (None, Some(format!("no trunk remote is declared (git config fab.trunkRemote reads {})", if lines.is_empty() { "nothing".to_owned() } else { lines.join(", ") })))
     }
 
-    /// gen3 NativeGit.ahead_behind: (behind, ahead) as git counted them, in `cwd` (a branchless room's own HEAD).
-    /// Cached per `(common, base_sha, tip_sha)` (gen3 `_COMMITS` pattern): unchanged worktrees run zero `rev-list`
-    /// subprocesses even after unrelated refs move in the shared repository.
     pub fn ahead_behind(&mut self, base: &str, tip: &str, cwd: Option<&Path>) -> Option<(String, String)> {
         let at = cwd.map(Path::to_path_buf).unwrap_or_else(|| self.root.clone());
         let base_sha = fleetd_infra::revlist_cache::resolve_ref_sha_no_spawn(&self.root, base).unwrap_or_default();
@@ -422,18 +389,17 @@ impl<'a> Repo<'a> {
                 self.read(&at, &["rev-list", "--left-right", "--count", "--end-of-options", &format!("{base}...{tip}")], How::default())
             };
             if !got.ok() || !got.out.contains('\t') {
-                return Err(());
+                return Err("git rev-list failed".to_owned());
             }
-            let (behind, ahead) = got.out.split_once('\t').ok_or(())?;
-            let b = behind.trim().parse::<u64>().map_err(|_| ())?;
-            let a = ahead.trim().parse::<u64>().map_err(|_| ())?;
+            let (behind, ahead) = got.out.split_once('\t').ok_or_else(|| "git rev-list printed no counts".to_owned())?;
+            let b = behind.trim().parse::<u64>().map_err(|_| "git rev-list printed no count".to_owned())?;
+            let a = ahead.trim().parse::<u64>().map_err(|_| "git rev-list printed no count".to_owned())?;
             Ok((b, a))
         })
         .ok()?;
         Some((behind.to_string(), ahead.to_string()))
     }
 
-    /// gen3 _ahead_behind_reader: one named-ref graph read for every branch tip, the per-tip read where it cannot speak.
     pub fn ahead_behind_batch(&mut self, base: &str, tips: &BTreeSet<String>) -> HashMap<String, (String, String)> {
         let mut counts = HashMap::new();
         if tips.is_empty() || base.contains(['(', ')', '%', '\r', '\n', '\0']) {
@@ -489,14 +455,12 @@ impl<'a> Repo<'a> {
         counts
     }
 
-    /// gen3 fork_point: `merge-base --all`, and only a single answer counts.
     fn fork_point(&mut self, one: &str, other: &str) -> Option<String> {
         let got = self.text(&["merge-base", "--all", "--end-of-options", one, other]);
         let found: Vec<&str> = if got.ok() { got.out.split_whitespace().collect() } else { Vec::new() };
         (found.len() == 1 && full_sha(found[0])).then(|| found[0].to_owned())
     }
 
-    /// gen3 landed_state: did the WORK in `tip` reach `reference`?
     fn landed_state(&mut self, tip: &str, reference: &str) -> &'static str {
         self.landed_state_hinted(tip, reference, None)
     }
@@ -517,10 +481,10 @@ impl<'a> Repo<'a> {
             let cache_common = self.common.clone();
             match fleetd_infra::revlist_cache::count_one_way(&cache_common, &ref_sha, &tip_sha, || {
                 let count = self.text(&["rev-list", "--count", "--end-of-options", &format!("{reference}..{tip}")]);
-                count.ok().then(|| count.out.parse::<u64>().ok()).flatten().ok_or(())
+                count.ok().then(|| count.out.parse::<u64>().ok()).flatten().ok_or_else(|| "git rev-list failed".to_owned())
             }) {
                 Ok(n) => n,
-                Err(()) => return UNKNOWN,
+                Err(_) => return UNKNOWN,
             }
         };
         let Ok(ahead) = usize::try_from(ahead_u64) else { return UNKNOWN };
@@ -600,7 +564,6 @@ impl<'a> Repo<'a> {
         (!set.is_empty()).then_some(set)
     }
 
-    /// gen3 _patch_ids_rendered: {commit: patch id} by rendering every selected commit's diff.
     fn patch_ids(&mut self, revs: &[String], mode: &str) -> Option<HashMap<String, String>> {
         let mut args: Vec<&str> = vec!["-c", "diff.noprefix=false", "log", "--reverse", "-p", "--no-renames", "--diff-algorithm=myers", "--unified=3", "--inter-hunk-context=0", "--src-prefix=a/", "--dst-prefix=b/", "--no-ext-diff", "--no-textconv", "--pretty=format:commit %H"];
         args.extend(revs.iter().map(String::as_str));
@@ -627,7 +590,6 @@ impl<'a> Repo<'a> {
         Some(out)
     }
 
-    /// gen3 _twin_window: the trunk window's patch ids over the commits that could be a twin.
     fn twin_window(&mut self, window: &[String], commits: &[String]) -> Result<HashMap<String, String>, String> {
         if commits.is_empty() {
             return Ok(HashMap::new());
@@ -660,7 +622,6 @@ impl<'a> Repo<'a> {
         self.patch_ids(&revs, "--stable").ok_or_else(|| "the trunk window's patch ids could not be read".into())
     }
 
-    /// gen3 lane_accounting, as landed_state reads it.
     fn lane_accounting(&mut self, tip: &str, trunk: &str) -> Accounting {
         if !full_sha(tip) || !full_sha(trunk) {
             return Accounting::Unknown;
@@ -755,7 +716,6 @@ impl<'a> Repo<'a> {
         Accounting::Accounted { matched: !pairs.is_empty(), empty }
     }
 
-    /// gen3 _reflog_biography: (created, own, bookkeeping only) from the branch's own reflog.
     fn reflog_biography(&mut self, branch: &str) -> Option<(Option<String>, Vec<String>, bool)> {
         let got = self.text(&["reflog", "show", "--format=%H %gs", "--end-of-options", branch]);
         if !got.ok() {
@@ -771,7 +731,6 @@ impl<'a> Repo<'a> {
         Some((created, own, only))
     }
 
-    /// gen3 _authored_at: (carried, dropped) for a lane whose tip is on the trunk.
     fn authored_at(&mut self, branch: &str, tip: &str) -> Option<(Option<bool>, Option<String>)> {
         let (created, own, only) = self.reflog_biography(branch)?;
         let created = created?;
@@ -789,7 +748,6 @@ impl<'a> Repo<'a> {
         Some((None, Some(own[0].clone())))
     }
 
-    /// gen3 _landed_by_content: the paths that prove a squash land, or 0.
     fn landed_by_content(&mut self, tip: &str, trunk: &str) -> usize {
         let Some(base) = self.fork_point(trunk, tip) else { return 0 };
         let flags = ["diff", "--name-only", "-z", "--no-renames", "--no-ext-diff", "--no-textconv", "--ignore-submodules=none", "--end-of-options"];
@@ -810,7 +768,6 @@ impl<'a> Repo<'a> {
         (got.ok() && !got.out.is_empty()).then(|| got.out.trim().to_owned())
     }
 
-    /// gen3 NativeTrunkMessages over this board: the trunk's land and revert messages, walked once.
     fn messages(&mut self, trunk: &str, verified_commit: bool) -> Option<String> {
         let trunk_sha = if verified_commit && trunk.len() == 40 && full_sha(trunk) {
             trunk.to_owned()
@@ -886,7 +843,6 @@ impl<'a> Repo<'a> {
         Some(on.contains(&Some(true)))
     }
 
-    /// gen3 _landed_by_commit: the trunk's own land commit naming this exact tip carries the lane's change.
     fn landed_by_commit(&mut self, reference: &str, trunk: &str, tip_commit: bool, trunk_commit: bool) -> bool {
         let tip = if tip_commit && reference.len() == 40 && full_sha(reference) {
             reference.to_owned()
@@ -955,7 +911,6 @@ impl<'a> Repo<'a> {
         false
     }
 
-    /// gen3 _lane_judged with content asked: one lane's verdict from its resolved tip.
     #[allow(clippy::too_many_arguments)]
     fn lane_judged(
         &mut self,
@@ -1017,7 +972,6 @@ impl<'a> Repo<'a> {
         Verdict { state: LANE_UNKNOWN, proof: "the tip is on the trunk, but the lane's reflog cannot say whether it authored anything, so landed and never-started cannot be told apart".into() }
     }
 
-    /// gen3 NativeLanded.lanes_landed (content asked): each lane's verdict against the repository's trunk.
     pub fn lanes_landed(&mut self, lanes: &BTreeSet<String>, land_rows: &dyn LandRows) -> BTreeMap<String, Verdict> {
         let unknown = |proof: String| Verdict { state: LANE_UNKNOWN, proof };
         if lanes.is_empty() {
@@ -1127,7 +1081,6 @@ enum Accounting {
     Accounted { matched: bool, empty: bool },
 }
 
-/// gen3 LAND: `land <lane>: tip <sha> composed onto trunk <sha>`.
 fn land_subject(subject: &str) -> Option<String> {
     let rest = subject.strip_prefix("land ")?;
     let (lane, rest) = rest.split_once(": tip ")?;
@@ -1141,7 +1094,6 @@ fn land_subject(subject: &str) -> Option<String> {
     (tip.len() == 40 && full_sha(&tip) && !trunk.is_empty() && boundary).then_some(tip)
 }
 
-/// gen3 _proof_word: the audit phrase for one landedness state.
 fn proof_word(state: &str) -> &'static str {
     match state {
         ANCESTOR => "LANDED by ancestry (the tip itself is on the trunk)",
@@ -1192,7 +1144,6 @@ pub fn gitdir_of(top: &Path) -> Option<PathBuf> {
     std::fs::canonicalize(top.join(named)).ok()
 }
 
-/// (gitdir, common dir) of the checkout at `top` (gen3 _gitdir_file), with no git process.
 pub fn common_of(top: &Path) -> Option<(PathBuf, PathBuf)> {
     let gitdir = gitdir_of(top)?;
     match fleetd_infra::fs::read_no_follow(&gitdir.join("commondir"), 64 * 1024, false) {

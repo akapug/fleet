@@ -1,11 +1,11 @@
 //! A test that changes process-wide state runs alone, in a fresh copy of its test binary.
 //!
 //! The tests of one suite binary run side by side in one process, so the environment, the working directory and the
-//! umask are every sibling's: a test's `std::env::set_var("PATH", ..)` is a sibling's `Command::new("git")` (12-08, a
-//! sibling's spawn failed ENOENT, job_6c9d94038f44394f29898047). Such a test's first line is `alone!();`: the test then
-//! runs in a child copy of this binary, `--exact` and on one thread, and passes or fails with it. In the child the
-//! body runs and changes what it likes, with no sibling to see it; the parent's own state never changes. The test keeps
-//! its name (`module::test` in this binary), so a red names the same test the land gate and ledger/verdicts.py read.
+//! umask are every sibling's: a test's `std::env::set_var("PATH",..)` is a sibling's `Command::new("git")`. Such a
+//! test's first line is `alone!();`: the test then runs in a child copy of this binary, `--exact` and on one
+//! thread, and passes or fails with it. In the child the body runs and changes what it likes, with no sibling to
+//! see it; the parent's own state never changes. The test keeps its name (`module::test` in this binary), so a red
+//! names the same test the land gate and ledger/verdicts.py read.
 //!
 //! The children of one module run one at a time, as that module's tests did under the locks they took in a binary of
 //! their own; children of different modules run side by side.

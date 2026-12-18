@@ -1,19 +1,3 @@
-//! The ledger's daily burn-down (gen3 fleetd/burndown.py, the measure, and fleetd/burndowntick.py, its writer and clock, at
-//! a8e73dcfbc): one day row per local day, from each covered project's own task ledger, read only.
-//!
-//! PLAN.md's Done-means: "The ledger burns down, measured over a week" (owner 10-30). A pass reads each project in
-//! `burndown.projects` from its ledger (the path ledger-routes.json routes it to, else `<fab home>/<project>/tasks.jsonl`)
-//! in the canonical line grammar (gen3 taskstate.py `_row_verdict`). Each row is one problem; its history becomes burn-down
-//! events: the first sighting is `opened` at the row's filing time, a move out of open or in_progress is `closed`, a
-//! move back is `reopened`. The day row carries, per project and in total: open now, opened and closed in the window, net.
-//!
-//! Laws (gen3's): one row per local day (a second pass the same day writes nothing, rc 0); a project whose ledger cannot be
-//! read refuses the whole pass (rc 3, nothing written); `open` is the latest-status count and the fold's own count rides
-//! beside it as `fold_open`, a disagreement named on the row.
-//!
-//! Not ported: gen3 `measure`'s `series` (the per-day open counts) and `render`, which no gen5 reader takes; the row's
-//! `tz` is the zone's offset (`UTC`, `UTC-08:00`) where gen3 wrote the zone's abbreviation (`%Z`), because
-//! fleetd_infra::time::Zone does not carry abbreviations.
 
 use fleetd_infra::fs::chain;
 use fleetd_infra::time::Zone;
@@ -28,12 +12,9 @@ pub const DAY_S: f64 = 86400.0;
 const OPEN: [&str; 2] = ["open", "in_progress"];
 const FIGURES: [&str; 4] = ["open", "opened", "closed", "net"];
 const KINDS: [&str; 4] = ["opened", "closed", "reopened", "note"];
-/// gen3 taskstate.MAX_EVENT_BYTES: a line this long or longer is no row.
 const MAX_EVENT_BYTES: usize = 64 * 1024;
-/// gen3 ledgerfile.DEFAULT_LOCK_WAIT_S.
 const LOCK_WAIT: Duration = Duration::from_secs(30);
 
-/// One burn-down event (gen3 burndown SCHEMA fields).
 #[derive(Clone, Debug)]
 pub struct Event {
     pub problem: String,
@@ -46,8 +27,6 @@ fn num(v: &Value) -> Option<f64> {
     v.as_f64().filter(|_| !v.is_boolean())
 }
 
-/// gen3 burndown `measure` without the series: (open, problems, opened, closed, unknown, orphan_closes) over the events,
-/// opened and closed counted over (`since`, `now`].
 pub fn measure(events: &[Event], now: f64, since: f64) -> Map<String, Value> {
     // (ts, input order): the same events in any input order fold to the same rows.
     let mut ordered: Vec<(f64, usize, &Event)> = events.iter().enumerate().map(|(i, e)| (num(&e.ts).unwrap_or(0.0), i, e)).collect();
@@ -95,7 +74,6 @@ pub fn measure(events: &[Event], now: f64, since: f64) -> Map<String, Value> {
     m
 }
 
-/// gen3 taskstate `_row_verdict`: an object with a truthy id, or None.
 fn row_of(raw: &[u8]) -> Option<Map<String, Value>> {
     if raw.len() >= MAX_EVENT_BYTES {
         return None;
@@ -159,7 +137,6 @@ fn read_bounded_line<R: BufRead>(reader: &mut R, out: &mut Vec<u8>) -> std::io::
     }
 }
 
-/// gen3 burndowntick `events_of`: (events, latest status by id, bytes) from one ledger, read only, in file order.
 pub fn events_of(path: &Path) -> Result<LedgerRead, String> {
     let file = fleetd_infra::fs::open_no_follow(path, std::fs::OpenOptions::new().read(true), true)
         .map_err(|e| format!("{}: {}", path.display(), e))?;
@@ -208,8 +185,6 @@ pub fn events_of(path: &Path) -> Result<LedgerRead, String> {
     Ok((events, status, size))
 }
 
-/// The ledger's rows by id, later lines winning (gen3 staleverb.read_ledgers' fold): the same complete-line grammar as
-/// [`events_of`], a torn tail not read. Err names why the file did not open.
 pub fn latest_rows(path: &Path) -> Result<BTreeMap<String, Map<String, Value>>, String> {
     let real = std::fs::canonicalize(path).map_err(|e| strerror(&e))?;
     let file = fleetd_infra::fs::open_no_follow(&real, std::fs::OpenOptions::new().read(true), true)
@@ -241,7 +216,6 @@ fn strerror(e: &std::io::Error) -> String {
     text.split(" (os error").next().unwrap_or(&text).to_string()
 }
 
-/// gen3 burndowntick `figures`: one project's figures over (`since`, `now`].
 pub fn figures(path: &Path, since: f64, now: f64) -> Result<Map<String, Value>, String> {
     let (events, status, size) = events_of(path)?;
     let m = measure(&events, now, since);
@@ -296,8 +270,6 @@ fn route_ledger(doc: &Value, project: &str) -> Option<PathBuf> {
     matched
 }
 
-/// gen3 burndowntick `ledger_path`: the path `<fab home>/_global/ledger-routes.json` routes the project to (by project
-/// id, or unique route prefix after a project-id carry-over), else `<fab home>/<project>/tasks.jsonl`.
 pub fn ledger_path(fab: &Path, project: &str) -> PathBuf {
     let routed = fleetd_infra::fs::read_no_follow(&fab.join("_global").join("ledger-routes.json"), 1 << 22, false)
         .ok()
@@ -357,13 +329,33 @@ pub fn ledger_path_in(fab: &Path, root: &Path, project: &str) -> PathBuf {
 }
 
 /// Every day row in the file, oldest first; a line that is not one is skipped.
+/// Streams line by line via `fleetd_infra::lines::Lines` with no silent whole-file byte cap.
 pub fn rows(path: &Path) -> Vec<Map<String, Value>> {
-    let Ok((bytes, _)) = fleetd_infra::fs::read_no_follow(path, 1 << 30, false) else { return Vec::new() };
-    String::from_utf8_lossy(&bytes)
-        .lines()
-        .filter_map(|l| serde_json::from_str::<Map<String, Value>>(l).ok())
-        .filter(|r| r.get("schema").and_then(Value::as_str) == Some(SCHEMA) && r.get("day").is_some_and(Value::is_string))
-        .collect()
+    // fail-open-allow: burndown::rows returns empty Vec when optional burndown ledger is absent or unreadable
+    let file = match fleetd_infra::fs::open_no_follow(path, std::fs::OpenOptions::new().read(true), true) {
+        Ok(f) => f,
+        Err(_) => return Vec::new(),
+    };
+    let Ok(meta) = file.metadata() else { return Vec::new() };
+    if !meta.is_file() {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    let read = fleetd_infra::lines::Lines::new(&file, 0).for_each(|line| {
+        if line.over_long {
+            return;
+        }
+        let text = String::from_utf8_lossy(line.bytes());
+        if let Ok(r) = serde_json::from_str::<Map<String, Value>>(text.trim_end_matches('\r')) {
+            if r.get("schema").and_then(Value::as_str) == Some(SCHEMA) && r.get("day").is_some_and(Value::is_string) {
+                out.push(r);
+            }
+        }
+    });
+    if meta.len() >= fleetd_infra::fs::COLD_FADVISE_BYTES {
+        fleetd_infra::fs::fadvise_dontneed(&file);
+    }
+    if read.is_err() { Vec::new() } else { out }
 }
 
 fn local(zone: &Zone, t: f64) -> (i64, i64, i64, i64, i64, i64) {
@@ -383,13 +375,11 @@ fn zone_name(off: i64) -> String {
     format!("UTC{sign}{:02}:{:02}", a / 3600, (a % 3600) / 60)
 }
 
-/// The local day of `now` (gen3 `day_of`: %Y-%m-%d in time.localtime).
 pub fn day_of(zone: &Zone, now: f64) -> String {
     let (y, m, d, ..) = local(zone, now);
     format!("{y:04}-{m:02}-{d:02}")
 }
 
-/// gen3 burndowntick `line`.
 pub fn line(zone: &Zone, row: &Map<String, Value>) -> String {
     let t = row.get("total");
     let i = |k: &str| t.and_then(|v| v.get(k)).and_then(Value::as_i64).unwrap_or(0);
@@ -405,8 +395,6 @@ pub fn line(zone: &Zone, row: &Map<String, Value>) -> String {
     )
 }
 
-/// gen3 burndowntick `tick`: (rc, what it says, the day row). Writes at most one row per local day, under the day file's
-/// writer lock (`<file>.lock`) with its FLCHAIN2 seal (gen3 ledgerfile.locked, append_unlocked).
 pub fn tick(path: &Path, projects: &[String], fab: &Path, now: f64, zone: &Zone) -> (i32, String, Option<Map<String, Value>>) {
     tick_with(path, projects, fab, None, now, zone)
 }
@@ -469,7 +457,6 @@ fn tick_with(path: &Path, projects: &[String], fab: &Path, root: Option<&Path>, 
     (0, said, Some(row))
 }
 
-/// gen3 burndowntick `week`: the last `days` day rows and the reading over them.
 pub fn week(path: &Path, days: usize) -> Value {
     let all = rows(path);
     let got: Vec<_> = all[all.len().saturating_sub(days)..].to_vec();
@@ -484,7 +471,6 @@ pub fn week(path: &Path, days: usize) -> Value {
            "burns_down": if got.len() > 1 { json!(last < first) } else { Value::Null }})
 }
 
-/// gen3 burndowntick `render_week`.
 pub fn render_week(zone: &Zone, w: &Value) -> String {
     let Some(rows) = w["rows"].as_array().filter(|r| !r.is_empty()) else { return "burndown: no day row yet".into() };
     let mut out: Vec<String> = rows
@@ -581,5 +567,24 @@ mod hardening_w2_tests {
         let (events, status, _) = got.expect("events_of should succeed");
         assert_eq!(events.len(), 1);
         assert!(status.contains_key("task/1"));
+    }
+
+    #[test]
+    fn burndown_rows_streams_over_64_mib_ledger() {
+        use std::io::{Seek as _, SeekFrom, Write as _};
+        let dir = std::env::temp_dir().join(format!("g5-burndown-over64m-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("burndown.jsonl");
+        let mut f = std::fs::File::create(&path).unwrap();
+        f.set_len(64 << 20).unwrap();
+        f.seek(SeekFrom::End(0)).unwrap();
+        let row = json!({"schema": SCHEMA, "day": "2026-12-17", "total": {"open": 3}});
+        writeln!(f, "\n{row}").unwrap();
+        drop(f);
+        let got = rows(&path);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(got.len(), 1, "burndown::rows must stream over 64 MiB");
+        assert_eq!(got[0]["day"], json!("2026-12-17"));
     }
 }

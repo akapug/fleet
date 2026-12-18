@@ -1,8 +1,3 @@
-//! The key 429 alarm on duty 5's clock (gen3 fleetd/bones/key429.py): each upstream key's 429 rate over a sliding window,
-//! a page to a NAMED seat when it passes the line, a second page if sustained over `bones.key429.sustain_windows` whole
-//! windows, the owner's phone when named 429s hold past `bones.key429.phone_after_s`, one FYI per provider-overload episode,
-//! a clear row when it stays under for `bones.key429.clear_after_s`, dated quota walls stated on the usage-stated ledger,
-//! and `<root>/.state/key429.json` written atomically every pass.
 
 use super::{
     heaviest_project, line, memo_path, proxylog, read_memo, records, sources, split_text,
@@ -23,7 +18,6 @@ use std::time::{Duration, UNIX_EPOCH};
 pub(crate) const PASS_ID: &str = "timer:kernel:tick:key-429";
 pub(crate) const PASS_DOC: &str = "the key 429 alarm: each upstream key's 429 rate over a sliding window, paging a named seat on breach, pushing the owner when it holds, stating dated quota walls, and writing .state/key429.json";
 
-/// `{project: lead seat}` from the seat register: a record whose role is `lead` (first wins, gen3 `_leads`).
 fn leads(dirs: &[PathBuf]) -> BTreeMap<String, String> {
     let mut out = BTreeMap::new();
     for (seat, rec) in records(dirs) {
@@ -74,7 +68,6 @@ fn hhmm_hm(t: Option<f64>) -> String {
     }
 }
 
-/// The first breach's page: hold new lanes on the key; pausing its seats waits for a sustained breach (gen3 `page_text`).
 pub(crate) fn page_text(seat: &str, row: &Row, share: f64, window_min: i64, owner_after_s: i64, sustain_windows: i64) -> String {
     format!(
         "[ACT] @{seat} key 429 alarm: upstream key cred:{} ({}) answered {} upstream 429s to {} attempts in the last {window_min} min = {:.1}%, against the {:.1}% line ({}).{}{} Hold new lanes on this key: start no new work on its seats ({}) and let running turns finish. Pausing them is advised only if the breach holds {sustain_windows} consecutive windows (bones.key429.sustain_windows); fleet pages again if it does. `fleet capacity board` prints the key's line every minute. Fleet pushes the owner if named 429s hold it past {} min.",
@@ -84,7 +77,6 @@ pub(crate) fn page_text(seat: &str, row: &Row, share: f64, window_min: i64, owne
     )
 }
 
-/// An overload-only window's one FYI: the provider's capacity, its models and span, no hold asked (gen3 `overload_text`).
 pub(crate) fn overload_text(seat: &str, row: &Row, share: f64, window_min: i64) -> String {
     let mut models: Vec<(&String, &u64)> = row.overload_models.iter().collect();
     models.sort_by(|a, b| b.1.cmp(a.1).then_with(|| a.0.cmp(b.0)));
@@ -105,7 +97,6 @@ pub(crate) fn overload_text(seat: &str, row: &Row, share: f64, window_min: i64) 
     )
 }
 
-/// The sustained breach's page: pause the key's seats (gen3 `sustained_text`).
 pub(crate) fn sustained_text(seat: &str, row: &Row, share: f64, window_min: i64, sustain_windows: i64, since: f64, now: f64) -> String {
     format!(
         "[ACT] @{seat} key 429 alarm SUSTAINED: upstream key cred:{} ({}) has passed its {:.1}% line ({}) in {sustain_windows} consecutive {window_min}-min windows, since {} min ago: {} upstream 429s to {} attempts = {:.1}% in the last one.{} A vendor can disable a key run into its limiter: Morph did on 11-23 after a week at 429s in half its minutes. Pause this key's seats now ({}).",
@@ -115,7 +106,6 @@ pub(crate) fn sustained_text(seat: &str, row: &Row, share: f64, window_min: i64,
     )
 }
 
-/// The clear FYI once a breached key stays at or under its line for `bones.key429.clear_after_s` (gen3 `clear_text`).
 pub(crate) fn clear_text(seat: &str, row: &Row, since: f64, now: f64) -> String {
     format!(
         "[FYI] @{seat} key 429 alarm cleared: cred:{} ({}) is back at {} upstream 429s of {} attempts ({:.2}%) after {} min over the line.",
@@ -124,7 +114,6 @@ pub(crate) fn clear_text(seat: &str, row: &Row, since: f64, now: f64) -> String 
     )
 }
 
-/// The owner phone push once named 429s hold past `bones.key429.phone_after_s` (gen3 `owner_text`).
 pub(crate) fn owner_text(row: &Row, since: f64, seat: Option<&str>, now: f64) -> String {
     let paged = seat.filter(|s| !s.is_empty())
         .map_or_else(|| "No seat is named to page (bones.key429.page_seat).".into(), |s| format!("@{s} was paged at the start."));
@@ -159,7 +148,6 @@ pub(crate) struct OverloadState {
     pub under_since: Option<f64>,
 }
 
-/// Override hook for tests driving `Pass::fire` with synthetic `Rows` (gen3 `mount(..., read=...)`).
 pub(crate) type ReadHook = Box<dyn FnMut(f64) -> Rows + Send>;
 
 /// The key 429 alarm body on duty 5's clock (`timer:kernel:tick:key-429`).
@@ -228,7 +216,6 @@ impl Pass {
         self
     }
 
-    /// The first deadline: one sample interval after mount, as gen3's Tick.
     pub(crate) fn first(root: &Path) -> Duration {
         every(&Settings::load(root).unwrap_or_else(|_| Settings::empty()))
     }
@@ -265,7 +252,6 @@ impl Pass {
         self.reader.rates(&found, now, window, tail_bytes, journal, nodes, Some(&self.endings_held))
     }
 
-    /// One pass at `now` (gen3 `fire`): returns whether any alarm/overload/wall acted.
     pub(crate) fn fire(&mut self, now: f64) -> Result<bool, String> {
         if let Some(why) = &self.memo_unread {
             return Err(why.clone());
@@ -433,7 +419,7 @@ mod audit18_fail_open_state_tests {
 
     #[test]
     fn audit18_key429_alarm_refuses_corrupt_memo_overwrite() {
-        let dir = std::env::temp_dir().join(format!("gen5-audit18-key429-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("current-audit18-key429-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let path = memo_path(&dir);
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();

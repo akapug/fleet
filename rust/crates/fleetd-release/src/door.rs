@@ -1,13 +1,5 @@
-//! Release door (`scripts/deploy.py` Gen5 Rust port):
-//! - Immutable artifact mint, seal (`chmod a-w`), contained symlinks, and verification
-//! - Atomic `current`/`front`/`bin` symlink flip under the estate flock (gen3's, on `<root>/releases`)
-//! - Crash-safe `journal.jsonl` (`flip-intent` -> `flip-orphaned` or `recovered:true`,
-//!   `restart-pending`, `units-removing`, `restart-complete`)
-//! - Same-channel `rollback` with `--expected-front`, `promote`, `hotfix`, `pin`/`unpin`, `hold`
-//! - 7-rule fail-closed `gc` with hub same-fs trash + `gc-moves.jsonl` written BEFORE move
-//! - `start-rehearsal`, `front-swap`, `drain-calls`, and `node-release` (`pull`/`resident`/`collect`).
 
-pub use crate::gc_holds::{gc_auto_apply_enabled, gen5_estate_root};
+pub use crate::gc_holds::{gc_auto_apply_enabled, current_estate_root};
 
 use crate::{
     append_jsonl_line, atomic_write_file, units, validate_sha, CommandOutput,
@@ -45,13 +37,21 @@ pub struct DoorSettings {
     pub gc_keep_recent_count: usize,
     pub gc_grace_age_secs: u64,
     pub gc_node_trash_reap_secs: u64,
-    /// How long a release the hub's gc moved onto its trash shelf stays before the next pass may delete it (gen3
-    /// `door.gc_trash_hold_h`, 24 h): the window in which a hand rollback can still rename it back.
     #[serde(default = "DoorSettings::default_gc_hub_trash_hold_secs")]
     pub gc_hub_trash_hold_secs: u64,
     pub start_rehearsal_timeout_secs: u64,
     pub front_swap_budget_ms: u64,
     pub drain_calls_timeout_secs: u64,
+    #[serde(default = "DoorSettings::default_callbound_end_grace_s")]
+    pub(crate) callbound_end_grace_s: u64,
+    #[serde(default = "DoorSettings::default_swap_meter_call_ms")]
+    pub(crate) swap_meter_call_ms: u64,
+    #[serde(default = "DoorSettings::default_swap_meter_every_ms")]
+    pub(crate) swap_meter_every_ms: u64,
+    #[serde(default = "DoorSettings::default_swap_meter_settle_max_s")]
+    pub(crate) swap_meter_settle_max_s: u64,
+    #[serde(default = "DoorSettings::default_swap_meter_settle_samples")]
+    pub(crate) swap_meter_settle_samples: u64,
     pub node_state_filename: String,
     /// Where a seat's pins live in the judge's shape: `<estate>/pins/<seat> -> ../releases/<sha>`.
     pub pins_dir: String,
@@ -59,13 +59,10 @@ pub struct DoorSettings {
     pub seats_dir: String,
     /// The pair a seat is pinned to, `<estate>/front-seats/<seat> -> ../releases/<sha>`.
     pub front_pins_dir: String,
-    /// How long a door verb waits for the contended estate lock before `LockBusy`. gen3 waits without bound
-    /// (`fcntl.flock(lock, LOCK_EX)`, deploy.py:2157); the bound here is the longest one door pass may hold it.
+    /// How long a door verb waits for the contended estate lock before `LockBusy`.
     pub lock_timeout_ms: u64,
     /// The interval between lock attempts.
     pub lock_poll_ms: u64,
-    /// The prefixes a mint stage directory is named with under a channel's releases dir: this crate writes `.mint-*`,
-    /// the judge writes `.staging-*` (deploy.py:8730). A crash leaves one behind; a collect reaps both shapes.
     pub mint_stage_prefixes: Vec<String>,
     /// The length of a release directory name: exactly this many lowercase hex digits.
     pub release_sha_hex_len: usize,
@@ -73,34 +70,16 @@ pub struct DoorSettings {
     pub trash_stamp_digits_min: usize,
     /// The trash stamp's upper digit bound (nanoseconds of a current epoch).
     pub trash_stamp_digits_max: usize,
-    // --- Pre-flip gate execution (gen3 `scripts/deploy.py` `_seat_lines`/`_candidate_lines`/`_start_rehearsal`) ---
-    /// Seconds each candidate gate program may run before the gate refuses, `rc timed-out` (gen3
-    /// `deploy.render_timeout_s`, `fleetd/defaults.d/door.json`, default 450).
     pub render_timeout_secs: u64,
-    /// The user's systemd unit directory the line gates write into (gen3 `_unit_dir`, default `~/.config/systemd/user`,
-    /// overridden by `$FLEET_USER_UNIT_DIR`).
     pub unit_dir: String,
-    /// The candidate's seat-lines program, relative to the release root (gen3 `SEAT_LINES`, `fleetd/seatlines.py`).
     pub gate_seatlines_rel: String,
-    /// The candidate's slice-limits program, relative to the release root (gen3 `SLICE_LINES`, `fleetd/slicelimits.py`).
     pub gate_slicelimits_rel: String,
-    /// The candidate's rollup-line program, relative to the release root (gen3 `ROLLUP_LINE`, `fleetd/rollupline.py`).
     pub gate_rollupline_rel: String,
-    /// The candidate's service-tier program, relative to the release root (gen3 `SERVICE_TIER`,
-    /// `fleetd/servicetier.py`).
     pub gate_servicetier_rel: String,
-    /// The start-rehearsal program, relative to the door's own tree (gen3 `START_REHEARSAL`,
-    /// `scripts/start_rehearsal.py`).
     pub gate_start_rehearsal_rel: String,
-    /// The gate programs' interpreter (gen3 `sys.executable`, `-I`). Empty means the script's own shebang / OS default.
     pub gate_interpreter: String,
-    /// gen3 `_fab_global()`: the fab settings file the line scripts read (`$FAB_HOME/_global/settings.json`,
-    /// else `~/.fab/_global/settings.json`). Empty means it is derived from the home directory at run time.
     pub fab_settings_path: String,
-    /// gen3 `_fleet_global()`: the fleet settings file the rollup/servicetier scripts read
-    /// (`$FLEET_HOME/_global/settings.json`, else `~/.fleet/_global/settings.json`). Empty means derived at run time.
     pub fleet_settings_path: String,
-    /// The front's store file under the state root the rehearsal copies (gen3 `FRONT_STORE`, `state.sqlite3`).
     pub front_store_filename: String,
     /// In-flight hub work snapshot checked before a forward release flip (`in-flight.json`).
     #[serde(default = "DoorSettings::default_in_flight_filename")]
@@ -140,7 +119,6 @@ impl DoorSettings {
     pub const DEFAULT_GC_GRACE_AGE_SECS: u64 = 3600;
     pub const DEFAULT_GC_NODE_TRASH_REAP_SECS: u64 = 6 * 3600;
     pub const DEFAULT_GC_HUB_TRASH_HOLD_SECS: u64 = 24 * 3600;
-    /// Gen3 `deploy.start_rehearsal_timeout_s` (`fleetd/defaults.d/door.json`).
     pub const DEFAULT_START_REHEARSAL_TIMEOUT_SECS: u64 = 120;
     pub const DEFAULT_FRONT_SWAP_BUDGET_MS: u64 = 5000;
     pub const DEFAULT_DRAIN_CALLS_TIMEOUT_SECS: u64 = 60;
@@ -148,18 +126,13 @@ impl DoorSettings {
     pub const DEFAULT_PINS_DIR: &'static str = "pins";
     pub const DEFAULT_SEATS_DIR: &'static str = "seats";
     pub const DEFAULT_FRONT_PINS_DIR: &'static str = "front-seats";
-    /// gen3 blocks on the estate flock without a bound (deploy.py:2157). The longest a holder legitimately keeps it is
-    /// one release follow pass, `releasefollow.timeout_s` = 7200 (gen3 fleetd/defaults.d/fab-release.json), so a waiter
-    /// gives up only after a holder that long would have finished.
     pub const DEFAULT_LOCK_TIMEOUT_MS: u64 = 7_200_000;
     pub const DEFAULT_LOCK_POLL_MS: u64 = 25;
     pub const DEFAULT_MINT_STAGE_PREFIXES: &'static [&'static str] = &[".staging-", ".mint-"];
     pub const DEFAULT_RELEASE_SHA_HEX_LEN: usize = 40;
     pub const DEFAULT_TRASH_STAMP_DIGITS_MIN: usize = 10;
     pub const DEFAULT_TRASH_STAMP_DIGITS_MAX: usize = 20;
-    /// Gen3 `deploy.render_timeout_s` (`fleetd/defaults.d/door.json`, default 450).
     pub const DEFAULT_RENDER_TIMEOUT_SECS: u64 = 450;
-    /// Gen3 `DEFAULT_UNIT_DIR` (`scripts/deploy.py:4191`), `$FLEET_USER_UNIT_DIR` overrides.
     pub const DEFAULT_UNIT_DIR: &'static str = "~/.config/systemd/user";
     pub const DEFAULT_GATE_SEATLINES_REL: &'static str = "fleetd/seatlines.py";
     pub const DEFAULT_GATE_SLICELIMITS_REL: &'static str = "fleetd/slicelimits.py";
@@ -214,6 +187,11 @@ impl Default for DoorSettings {
             start_rehearsal_timeout_secs: Self::DEFAULT_START_REHEARSAL_TIMEOUT_SECS,
             front_swap_budget_ms: Self::DEFAULT_FRONT_SWAP_BUDGET_MS,
             drain_calls_timeout_secs: Self::DEFAULT_DRAIN_CALLS_TIMEOUT_SECS,
+            callbound_end_grace_s: Self::default_callbound_end_grace_s(),
+            swap_meter_call_ms: Self::default_swap_meter_call_ms(),
+            swap_meter_every_ms: Self::default_swap_meter_every_ms(),
+            swap_meter_settle_max_s: Self::default_swap_meter_settle_max_s(),
+            swap_meter_settle_samples: Self::default_swap_meter_settle_samples(),
             node_state_filename: Self::DEFAULT_NODE_STATE_FILENAME.to_owned(),
             pins_dir: Self::DEFAULT_PINS_DIR.to_owned(),
             seats_dir: Self::DEFAULT_SEATS_DIR.to_owned(),
@@ -247,10 +225,6 @@ impl Default for DoorSettings {
 }
 
 /// Isolated release channel.
-///
-/// The judge writes `"production"` for prod (`scripts/deploy.py:286` `CHANNELS = ("production", "staging")`), so the
-/// wire names are the judge's: a journal row or manifest carrying `"production"` parses, and so does this crate's own
-/// older `"prod"`. `as_str` emits the judge's word so every row this crate appends is a row the judge reads.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Channel {
     #[serde(rename = "production", alias = "prod")]
@@ -309,13 +283,6 @@ impl Channel {
 // ---------------------------------------------------------------------------
 // Estate lock
 // ---------------------------------------------------------------------------
-//
-// The judge serializes every estate mutation with one `fcntl.flock` on the RELEASES DIRECTORY itself, held for the whole
-// verb (`scripts/deploy.py:2147-2158` `_estate_lock`: "One flock serializes every mutation of the estate (deploy,
-// rollback, pin, unpin, gc). Held on the releases directory"). gen5 is exported into an estate gen3 has been writing, so
-// this guard takes that same flock on that same inode through the fleet's shared primitive
-// (`fleetd_infra::fs::LockGuard::dir_until`): the two doors exclude each other, and the kernel drops it when a holder
-// dies, so no file a crashed process left can wedge the door.
 
 struct EstateLockGuard {
     // Held only to keep the locked directory descriptor open: dropping it releases the flock.
@@ -324,7 +291,6 @@ struct EstateLockGuard {
 
 impl EstateLockGuard {
     fn acquire(estate_root: &Path, settings: &DoorSettings) -> Result<Self, ReleaseError> {
-        // gen3 locks `<root>/releases` for every channel (deploy.py:2151), creating it first.
         let releases = estate_root.join(&settings.releases_dir);
         fs::create_dir_all(&releases)?;
         let deadline = std::time::Instant::now()
@@ -595,7 +561,7 @@ fn mint_and_seal_locked(
                 },
             );
         } else if meta.file_type().is_file() {
-            let bytes = fs::read(&src_path)?;
+            let bytes = read_regular(&src_path)?;
             let mode = meta.permissions().mode();
             if mode & 0o111 != 0 {
                 fleetd_infra::fs::replace_unsynced(
@@ -649,12 +615,6 @@ fn mint_and_seal_locked(
     Ok((final_dir, manifest))
 }
 
-/// Build and atomically write `artifact-manifest.json` for a release tree already staged on disk
-/// (for example gen5 releases staged by `scripts/stage-fleetd`). Reuses the `ArtifactManifest`
-/// schema, contained-symlink check, per-entry SHA-256 records, and `tree_digest` verified by
-/// `verify_artifact`, and records `commit`, `home_repo`, and any preserved extra metadata
-/// (such as `tree`, `package_version`, `staged_by`) for `fleet-fabd-node --release`,
-/// `go/staging` `openRelease`, and other release consumers.
 pub fn write_staged_manifest(
     release_dir: &Path,
     sha: &str,
@@ -789,7 +749,7 @@ pub fn verify_artifact(release_dir: &Path, expected_public_key: Option<&[u8; 32]
     };
     let raw_manifest: serde_json::Value = serde_json::from_slice(&manifest_bytes)?;
     if raw_manifest.get("schema").and_then(serde_json::Value::as_u64) == Some(1) {
-        return verify_gen3_artifact(release_dir, &raw_manifest, expected_public_key, settings);
+        return verify_prior_artifact(release_dir, &raw_manifest, expected_public_key, settings);
     }
     let manifest: ArtifactManifest = serde_json::from_slice(&manifest_bytes)?;
     if manifest.schema != settings.manifest_schema {
@@ -851,18 +811,18 @@ pub fn verify_artifact(release_dir: &Path, expected_public_key: Option<&[u8; 32]
     Ok(VerifyReport { sha: manifest.sha, channel: manifest.channel, file_count: manifest.record_digests.len(), tree_digest: manifest.tree_digest, signature_verified })
 }
 
-const GEN3_DIGEST_EXCLUDED: &[&str] = &["artifact-manifest.json", "artifact-bytecode.json", "bin/fleetc", "artifact-fleetc.json", "bin/fabc-client", "help.json"];
-const GEN3_RECORD_MANIFESTS: &[&str] = &["artifact-bytecode.json", "artifact-fleetc.json"];
+const PRIOR_DIGEST_EXCLUDED: &[&str] = &["artifact-manifest.json", "artifact-bytecode.json", "bin/fleetc", "artifact-fleetc.json", "bin/fabc-client", "help.json"];
+const PRIOR_RECORD_MANIFESTS: &[&str] = &["artifact-bytecode.json", "artifact-fleetc.json"];
 
 fn is_valid_sha256_prefixed(s: &str) -> bool {
     s.strip_prefix("sha256:").is_some_and(|hex| hex.len() == 64 && hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')))
 }
 
-fn is_declarable_gen3_excluded(name: &str) -> bool {
+fn is_declarable_prior_excluded(name: &str) -> bool {
     name.strip_suffix(".json").is_some_and(|stem| !stem.is_empty() && stem.as_bytes()[0].is_ascii_alphanumeric() && name.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-')))
 }
 
-fn gen3_digest_domain(release_dir: &Path) -> Result<Vec<u8>, ReleaseError> {
+fn prior_digest_domain(release_dir: &Path) -> Result<Vec<u8>, ReleaseError> {
     if fs::symlink_metadata(release_dir.join("routes.json")).is_ok() { return Ok(b"fleet-artifact-content-v1\0".to_vec()); }
     let bytes = read_regular(&release_dir.join("fab").join("fleetlegacy.py")).map_err(|_| ReleaseError::ManifestInvalid("legacy release has neither routes.json nor fab/fleetlegacy.py".into()))?;
     let raw = String::from_utf8_lossy(&bytes);
@@ -876,7 +836,7 @@ fn gen3_digest_domain(release_dir: &Path) -> Result<Vec<u8>, ReleaseError> {
     Err(ReleaseError::ManifestInvalid("cannot parse OLD_PRODUCT_NAME for legacy digest domain".into()))
 }
 
-fn walk_gen3_nodes(dir: &Path, prefix: &str, out: &mut Vec<(PathBuf, String, u32, u64)>) -> Result<(), ReleaseError> {
+fn walk_prior_nodes(dir: &Path, prefix: &str, out: &mut Vec<(PathBuf, String, u32, u64)>) -> Result<(), ReleaseError> {
     let mut children: Vec<fs::DirEntry> = fs::read_dir(dir)?.collect::<Result<_, _>>()?;
     children.sort_by(|a, b| a.file_name().as_bytes().cmp(b.file_name().as_bytes()));
     for child in children {
@@ -885,7 +845,7 @@ fn walk_gen3_nodes(dir: &Path, prefix: &str, out: &mut Vec<(PathBuf, String, u32
         let path = child.path();
         let md = fs::symlink_metadata(&path)?;
         let ftype = md.mode() & 0o170000;
-        if ftype == 0o040000 { walk_gen3_nodes(&path, &rel, out)?; } else if ftype != 0o100000 && ftype != 0o120000 {
+        if ftype == 0o040000 { walk_prior_nodes(&path, &rel, out)?; } else if ftype != 0o100000 && ftype != 0o120000 {
             return Err(ReleaseError::ManifestInvalid(format!("unsupported artifact node: {rel}")));
         }
         out.push((path, rel, md.mode(), md.size()));
@@ -893,23 +853,23 @@ fn walk_gen3_nodes(dir: &Path, prefix: &str, out: &mut Vec<(PathBuf, String, u32
     Ok(())
 }
 
-fn verify_gen3_artifact(release_dir: &Path, raw: &serde_json::Value, expected_public_key: Option<&[u8; 32]>, settings: &DoorSettings) -> Result<VerifyReport, ReleaseError> {
+fn verify_prior_artifact(release_dir: &Path, raw: &serde_json::Value, expected_public_key: Option<&[u8; 32]>, settings: &DoorSettings) -> Result<VerifyReport, ReleaseError> {
     let tampered = |path: String, detail: &str| ReleaseError::Tampered { path, detail: detail.to_owned() };
     if expected_public_key.is_some() { return Err(tampered(settings.manifest_filename.clone(), "missing required Ed25519 signature")); }
     let commit = raw.get("commit").and_then(serde_json::Value::as_str).filter(|s| !s.is_empty()).ok_or_else(|| ReleaseError::ManifestInvalid("legacy manifest missing commit".into()))?;
     let expected_digest = raw.get("content_digest").and_then(serde_json::Value::as_str).filter(|s| is_valid_sha256_prefixed(s)).ok_or_else(|| ReleaseError::ManifestInvalid("legacy manifest missing valid sha256 content_digest".into()))?;
     let excluded: BTreeSet<String> = match raw.get("digest_excluded") {
-        None | Some(serde_json::Value::Null) => GEN3_DIGEST_EXCLUDED.iter().map(|s| (*s).to_owned()).collect(),
+        None | Some(serde_json::Value::Null) => PRIOR_DIGEST_EXCLUDED.iter().map(|s| (*s).to_owned()).collect(),
         Some(serde_json::Value::Array(items)) => items.iter().map(|item| {
             let name = item.as_str().ok_or_else(|| ReleaseError::ManifestInvalid("digest_excluded must be strings".into()))?;
-            if !GEN3_DIGEST_EXCLUDED.contains(&name) && !is_declarable_gen3_excluded(name) { return Err(ReleaseError::ManifestInvalid(format!("unsupported digest_excluded entry: {name}"))); }
+            if !PRIOR_DIGEST_EXCLUDED.contains(&name) && !is_declarable_prior_excluded(name) { return Err(ReleaseError::ManifestInvalid(format!("unsupported digest_excluded entry: {name}"))); }
             Ok(name.to_owned())
         }).collect::<Result<_, _>>()?,
         Some(_) => return Err(ReleaseError::ManifestInvalid("digest_excluded must be an array".into())),
     };
-    let domain = gen3_digest_domain(release_dir)?;
+    let domain = prior_digest_domain(release_dir)?;
     let mut nodes = Vec::new();
-    walk_gen3_nodes(release_dir, "", &mut nodes)?;
+    walk_prior_nodes(release_dir, "", &mut nodes)?;
     let root_md = fs::symlink_metadata(release_dir)?;
     nodes.push((release_dir.to_path_buf(), ".".to_owned(), root_md.mode(), root_md.size()));
     nodes.sort_by(|a, b| a.1.as_bytes().cmp(b.1.as_bytes()));
@@ -918,7 +878,7 @@ fn verify_gen3_artifact(release_dir: &Path, raw: &serde_json::Value, expected_pu
     let mut file_count = 0usize;
     for (path, rel, mode, size) in nodes {
         let ftype = mode & 0o170000;
-        if excluded.contains(&rel) && !GEN3_DIGEST_EXCLUDED.contains(&rel.as_str()) && ftype != 0o100000 { return Err(tampered(rel, "excluded path is not a regular file")); }
+        if excluded.contains(&rel) && !PRIOR_DIGEST_EXCLUDED.contains(&rel.as_str()) && ftype != 0o100000 { return Err(tampered(rel, "excluded path is not a regular file")); }
         if excluded.contains(&rel) || rel.split('/').any(|p| p == "__pycache__") { continue; }
         let kind = match ftype { 0o040000 => "dir", 0o100000 => "file", _ => "link" };
         hasher.update(kind.as_bytes());
@@ -943,12 +903,12 @@ fn verify_gen3_artifact(release_dir: &Path, raw: &serde_json::Value, expected_pu
     if let Some(rec_val) = raw.get("record_digests").filter(|v| !v.is_null()) {
         let rec_map = rec_val.as_object().ok_or_else(|| ReleaseError::ManifestInvalid("legacy record_digests must be an object".into()))?;
         for (name, val) in rec_map {
-            if !GEN3_RECORD_MANIFESTS.contains(&name.as_str()) && !is_declarable_gen3_excluded(name) { return Err(ReleaseError::ManifestInvalid(format!("unsupported record_digests key: {name}"))); }
+            if !PRIOR_RECORD_MANIFESTS.contains(&name.as_str()) && !is_declarable_prior_excluded(name) { return Err(ReleaseError::ManifestInvalid(format!("unsupported record_digests key: {name}"))); }
             let want = val.as_str().filter(|s| is_valid_sha256_prefixed(s)).ok_or_else(|| ReleaseError::ManifestInvalid(format!("malformed sha256 digest for record {name}")))?;
             let bytes = read_regular(&release_dir.join(name)).map_err(|_| tampered(name.clone(), "missing or non-regular bound record"))?;
             if format!("sha256:{}", sha256_hex(&bytes)) != want { return Err(tampered(name.clone(), "legacy record digest mismatch")); }
         }
-        for known in GEN3_RECORD_MANIFESTS {
+        for known in PRIOR_RECORD_MANIFESTS {
             if fs::symlink_metadata(release_dir.join(known)).is_ok() && !rec_map.contains_key(*known) { return Err(tampered((*known).to_owned(), "present record omitted from record_digests")); }
         }
     }
@@ -999,16 +959,6 @@ pub struct ReducedJournal {
 // ---------------------------------------------------------------------------
 // Journal reading, in the judge's own row shapes
 // ---------------------------------------------------------------------------
-//
-// The judge's journal (`scripts/deploy.py`) is a stream of `{ts, actor, action, channel, commit, digest, note}` rows:
-// `action` is `deploy|hotfix|promote|rollback|flip-intent|flip-orphaned|restart-pending|restart-complete|collect|mint|...`,
-// `commit` is the sha the row names, and a row the judge cannot parse is tolerated as `{"action": "_unparsed"}`
-// (`_journal_entries`, deploy.py:2275-2293) rather than wedging the read. gen5 is exported into an estate gen3 has been
-// writing, so every reader here must accept that vocabulary. Both directions matter:
-//   - a row this crate wrote (typed `kind`/`to_sha`, channel `production`) reduces as a typed entry;
-//   - a judge row carrying only `action`/`commit`/`channel` maps onto the same `JournalEntry`, so a judge deploy/hotfix
-//     is a selection and a judge `flip-intent` is an open intent;
-//   - a garbage line becomes an `_unparsed` marker that every reducer ignores.
 
 /// The judge's action words this crate understands, mapped onto its own event kinds. A word absent here (a `collect`,
 /// a `mint`, a `pull`) carries no flip state and is skipped by the reducer, exactly as the judge's own history ignores it.
@@ -1027,8 +977,6 @@ fn judge_action_kind(action: &str) -> Option<JournalEventKind> {
 fn judge_channel(value: Option<&serde_json::Value>) -> Channel {
     match value.and_then(|v| v.as_str()) {
         Some("staging") => Channel::Staging,
-        // Absent, "production" and this crate's older "prod" all name prod (deploy.py:2340: a row with no channel
-        // counts as production). A staging row must say staging; everything else is prod.
         _ => Channel::Prod,
     }
 }
@@ -1039,8 +987,6 @@ fn judge_channel(value: Option<&serde_json::Value>) -> Channel {
 fn parse_journal_line(line: &str) -> Option<JournalEntry> {
     let value: serde_json::Value = match serde_json::from_str(line) {
         Ok(v) => v,
-        // A line neither dialect can parse: the judge keeps it as `_unparsed` and reads on (`deploy.py:2288`). So do we:
-        // an empty seq/op_id entry whose kind is PromoteComplete reduces to nothing and never wedges a verb.
         Err(_) => {
             return Some(JournalEntry {
                 seq: 0,
@@ -1099,10 +1045,13 @@ fn parse_journal_line(line: &str) -> Option<JournalEntry> {
 /// Read a journal file in both dialects. Absent file -> empty. A garbage line is skipped, never a wedge (B7). The order
 /// is file order, so a reducer sees the same sequence the judge does.
 pub fn read_journal(path: &Path) -> Result<Vec<JournalEntry>, ReleaseError> {
-    if !path.exists() {
-        return Ok(Vec::new());
-    }
-    let content = fs::read_to_string(path)?;
+    let bytes = match read_regular(path) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(e.into()),
+    };
+    let content = String::from_utf8(bytes)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
     let mut out = Vec::new();
     for line in content.lines() {
         let trimmed = line.trim();
@@ -1228,10 +1177,6 @@ pub fn reduce_journal(entries: &[JournalEntry]) -> ReducedJournal {
     }
 }
 
-/// The channel's deploy history from the journal: the commits deployed, in order, with a `rollback` moving the position
-/// back to the entry it named (`_journal_state`, deploy.py:2322-2352). Returns `(current, previous)`, where `previous`
-/// is the deployed commit before the current position — the rollback target the GC must never collect.
-///
 /// Two writers share the file. A judge row names its action in `op_id` (`judge-<action>-<sha>`, set by
 /// `parse_journal_line`); a crate row is a typed `FlipIntent`, which this crate writes first for every selection it
 /// makes, carrying both `from_sha` and `to_sha`. A judge selection row appends and moves the position to its end; a judge
@@ -1364,10 +1309,6 @@ fn resolve_link_sha(link_path: &Path, channel_root: &Path) -> Option<String> {
     read_link_sha(link_path)
 }
 
-/// Drive `current`, `front` and `bin` to `to_sha` from the release, so a flip that died between its pointers is
-/// finished rather than declared done on `current` alone (`_reduce_flip_intents`, deploy.py:2396-2440: "The flip may
-/// have died between its pointers: finish it from the release"). Idempotent: a pointer already at the release is left as
-/// it is, so a second pass double-writes nothing. Returns whether any pointer moved.
 fn finish_selection_pointers(
     estate_root: &Path,
     channel: Channel,
@@ -1500,13 +1441,6 @@ fn recover_journal_locked(
 }
 
 /// Pre-flip gate checklist (all 5 gates must pass before flipping).
-///
-/// The report is a CLAIM about what the door did. The judge never trusts a caller's boolean: it runs each gate
-/// (`deploy.py` `_candidate_lines`, `_slice_lines`, `_rollup_line`, `_service_tier`, `_start_rehearsal`) and refuses a
-/// flip whose gates did not all run. Each field is `Option<bool>`: `Some(true)` ran and passed, `Some(false)` ran and
-/// failed, `None` did not run. A `None` is admitted ONLY when the report names why in `skipped` (gen3's not-due arms,
-/// or a path that deliberately writes no lines); a `Some(true)` is admitted ONLY when it is named in `executed`. So the
-/// report can say "I did not check, because <reason>" — never a bare green for a gate it did not run.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PreFlipGateReport {
     pub seatlines_ok: Option<bool>,
@@ -1693,8 +1627,6 @@ pub fn atomic_flip(
     )
 }
 
-/// The front a conditional selection expects, compared only while the caller holds the estate lock
-/// (`_require_expected_front`, deploy.py:5018-5031). `None` is the ordinary door.
 fn require_expected_front(
     estate_root: &Path,
     channel: Channel,
@@ -1715,8 +1647,7 @@ fn require_expected_front(
     Ok(())
 }
 
-/// `atomic_flip`'s body, for a caller holding the estate lock. An expected front is judged before and again after the
-/// open intents are replayed, as the judge's rollback does (deploy.py:9162-9164).
+/// `atomic_flip`'s body, for a caller holding the estate lock.
 #[allow(clippy::too_many_arguments)]
 fn flip_locked(
     estate_root: &Path,
@@ -1808,7 +1739,6 @@ fn flip_locked(
     )?;
     seq += 1;
 
-    // 2. Atomic rename of current, front, and bin symlinks (relative target `releases/<sha>` matching gen3).
     let rel_target = channel.relative_release_target(to_sha, &settings.door);
     atomic_swap_symlink(&channel.current_link(estate_root, &settings.door), &rel_target)?;
     atomic_swap_symlink(&channel.front_link(estate_root, &settings.door), &rel_target)?;
@@ -1987,12 +1917,6 @@ pub fn complete_restart(
 // ---------------------------------------------------------------------------
 
 /// Roll back `channel` to `target_sha`.
-/// Enforces same-channel isolation and the optional `--expected-front` compare, both under the estate lock
-/// (`_do_rollback`, deploy.py:9159-9166).
-///
-/// The rollback leaves its `restart-pending` open: the judge journals `restart-complete` only after `_restart_units`
-/// returned the units it restarted (deploy.py:9207-9230), and this door restarts none, so the restart stays owed to
-/// whoever restarts the resident set (`complete_restart`).
 pub fn rollback(
     estate_root: &Path,
     channel: Channel,
@@ -2019,9 +1943,6 @@ pub fn rollback(
         });
     }
 
-    // gen3 rehearses a rollback's target exactly as a deploy rehearses its candidate (`_do_rollback`, deploy.py:9189:
-    // "A rollback stops the serving front as a deploy does, so its target is rehearsed the same way"). A rollback that
-    // asserts five passing gates it never ran is the false green this door refuses.
     let gates = rollback_gate_report(estate_root, channel, target_sha, settings);
 
     let mut extra = BTreeMap::new();
@@ -2072,10 +1993,7 @@ pub fn hand_rollback(
     flip_locked(estate_root, channel, target_sha, &gates, true, true, None, extra, settings, now_secs)
 }
 
-/// The pre-flip gate report a ROLLBACK earns, computed from what actually ran. gen3's rollback rehearses its target's
-/// start (deploy.py:9189) and moves no lines (`_seat_lines_due` is false there: a rollback does not re-derive seats), so
-/// this runs the start rehearsal and records the four line gates as `skipped` with that reason, never as passes. A
-/// rehearsal that does not run, or runs and fails, refuses in `check` like any other failed gate.
+/// The pre-flip gate report a ROLLBACK earns, computed from what actually ran.
 fn rollback_gate_report(
     estate_root: &Path,
     channel: Channel,
@@ -2171,10 +2089,11 @@ pub struct HoldState {
 
 pub fn load_pins(estate_root: &Path, settings: &DoorSettings) -> Result<PinsState, ReleaseError> {
     let p = estate_root.join(&settings.pins_filename);
-    if !p.exists() {
-        return Ok(PinsState::default());
+    match read_regular(&p) {
+        Ok(bytes) => Ok(serde_json::from_slice(&bytes)?),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(PinsState::default()),
+        Err(e) => Err(e.into()),
     }
-    Ok(serde_json::from_slice(&fs::read(&p)?)?)
 }
 
 pub fn pin_release(
@@ -2214,15 +2133,7 @@ pub fn unpin_release(
 // ---------------------------------------------------------------------------
 // Seat pins: `<estate>/front-seats/<seat>`, the link every seat's hook follows
 // ---------------------------------------------------------------------------
-//
-// gen3's `scripts/move_seat.py` (a760f49072, `set_link` + `apply_move`) wrote `front-seats/<seat>` as one atomic
-// link under the estate lock; gen5 had no writer for it after the 12-07 cutover. Every seat's hook command starts
-// `: fleet move_seat front-seats;` and execs `front-seats/$FLEET_CHAT_NAME/bin/fleetc` when that link exists, so this
-// is the per-seat release switch. A seat pins onto the gen5 estate (`release.gen5_follow.estate_root`): its `live`
-// link, so every follow carries the seat, or one release by sha.
 
-/// The capability a `seat-pin`/`seat-unpin` write asks of its caller on the front: gen3 move_seat ran as the front's
-/// administrator, whose grants carry `seats.manage` (move_seat.py `seat_grants`).
 pub const SEAT_PIN_CAPABILITY: &str = "seats.manage";
 
 /// What one `seat-pin`/`seat-unpin` did.
@@ -2284,10 +2195,6 @@ fn append_seat_pin_row(estate_root: &Path, action: &str, commit: &str, note: Str
     )
 }
 
-/// The door's OWN record of a seat's hook pin, `<estate>/seat-moves/<seat>.gen5-hook-pin.json`
-/// (`{target, prior_link, at, actor}`), beside and never in place of gen3 move_seat's `<seat>.json`: the door never
-/// rewrites or archives a gen3 move record (lead's record-owner decision, row 031829c20467). gc_holds' census reads it, so
-/// both the release the pin names and the one its prior link names are held from collection while it stands.
 pub fn seat_pin_record(estate_root: &Path, seat: &str) -> PathBuf {
     estate_root.join(crate::gc_holds::SEAT_MOVES_DIR).join(format!("{seat}{}", crate::gc_holds::SEAT_PIN_RECORD_SUFFIX))
 }
@@ -2310,13 +2217,6 @@ fn read_seat_prior(record: &Path) -> Result<Option<Option<String>>, ReleaseError
     }
 }
 
-/// `fab release door seat-pin <seat> --target <sha> [--reason TEXT] [--dry-run]`: point `<estate>/front-seats/<seat>`
-/// at one exact release: a gen5 release (`<gen5 estate>/releases/<sha>`), else one of this estate's own (gen3)
-/// `releases/<sha>`, written `../releases/<sha>` as the judge does. `live` is refused until the follower certifies the
-/// hook client before it moves `live` (codex row 32d008a20a78). A new link is renamed over the old under the estate lock.
-/// The first pin of a run records the exact link it replaced in the door's own record, so `seat-unpin` puts that back.
-/// Refuses a seat the register does not hold, a target without an executable client for the hook, and a pin path that is
-/// not a link. `--dry-run` makes every check and says the link it would write, writing nothing.
 #[allow(clippy::too_many_arguments)]
 pub fn seat_pin(
     estate_root: &Path,
@@ -2329,7 +2229,7 @@ pub fn seat_pin(
     now_secs: u64,
 ) -> Result<SeatPinOutcome, ReleaseError> {
     validate_seat_pin_name(seat)?;
-    if target == crate::gen5follow::LIVE_LINK {
+    if target == crate::release_follower::LIVE_LINK {
         return Err(ReleaseError::Usage(
             "seat-pin takes an exact release sha: live is refused until the follower certifies the hook client before it moves live".to_owned(),
         ));
@@ -2345,21 +2245,21 @@ pub fn seat_pin(
         }
         Err(e) => return Err(ReleaseError::Blocked(format!("seat register unreadable at {}: {e}", register.display()))),
     }
-    let gen5 = crate::gen5follow::estate_root(&global);
-    let in_gen5 = gen5.join(&settings.door.releases_dir).join(target);
-    let in_gen3 = Channel::Prod.releases_root(estate_root, &settings.door).join(target);
+    let current = crate::release_follower::estate_root(&global);
+    let in_current = current.join(&settings.door.releases_dir).join(target);
+    let in_prior = Channel::Prod.releases_root(estate_root, &settings.door).join(target);
     // (the link's text, the directory it resolves to)
-    let (link_target, resolved) = if in_gen5.is_dir() {
-        (in_gen5.clone(), in_gen5)
-    } else if in_gen3.is_dir() {
+    let (link_target, resolved) = if in_current.is_dir() {
+        (in_current.clone(), in_current)
+    } else if in_prior.is_dir() {
         // The judge's shape, relative (`../releases/<sha>`), so gc rule 3 (the census's pin links) holds it.
         let mut rel = PathBuf::new();
         for _ in Path::new(&settings.door.front_pins_dir).components() {
             rel.push("..");
         }
-        (rel.join(&settings.door.releases_dir).join(target), in_gen3)
+        (rel.join(&settings.door.releases_dir).join(target), in_prior)
     } else {
-        return Err(ReleaseError::NotFound(format!("release {target} is in neither {} nor {}", in_gen5.display(), in_gen3.display())));
+        return Err(ReleaseError::NotFound(format!("release {target} is in neither {} nor {}", in_current.display(), in_prior.display())));
     };
     require_seat_client(&resolved, &settings.door)?;
     let dir = estate_root.join(&settings.door.front_pins_dir);
@@ -2411,12 +2311,7 @@ pub fn seat_pin(
     Ok(SeatPinOutcome { seat: seat.to_owned(), link: link.display().to_string(), was, now: Some(now), resolves, prior })
 }
 
-/// `fab release door seat-unpin <seat> [--dry-run]`: put back the exact link the seat's first pin replaced (the door's own
-/// record's `prior_link`), else remove `<estate>/front-seats/<seat>` so its hook runs the estate's `front`; then retire
-/// only the door's own record. Under the estate lock. A prior that no longer holds an executable client is refused and the
-/// pin stands. Removes only a symlink with a Gen5 record; no pin and no record is a no-op, and a pin without a record
-/// is refused. A seat the register no longer holds may still be unpinned if its Gen5 record exists. gen3's move record
-/// is never read, written or moved.
+/// `fab release door seat-unpin <seat> [--dry-run]`: put back the exact link the seat's first pin replaced (the door's own record's `prior_link`), else remove `<estate>/front-seats/<seat>` so its hook runs the estate's `front`; then retire only the door's own record.
 pub fn seat_unpin(
     estate_root: &Path,
     seat: &str,
@@ -2494,10 +2389,11 @@ pub fn seat_unpin(
 
 pub fn load_hold(estate_root: &Path, settings: &DoorSettings) -> Result<HoldState, ReleaseError> {
     let p = estate_root.join(&settings.holds_filename);
-    if !p.exists() {
-        return Ok(HoldState::default());
+    match read_regular(&p) {
+        Ok(bytes) => Ok(serde_json::from_slice(&bytes)?),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(HoldState::default()),
+        Err(e) => Err(e.into()),
     }
-    Ok(serde_json::from_slice(&fs::read(&p)?)?)
 }
 
 pub fn set_hold(
@@ -2546,10 +2442,7 @@ pub struct ProcSnapshot {
 }
 
 impl Default for ProcSnapshot {
-    /// FAIL-CLOSED by default: a snapshot nobody filled is treated as "custody unknown" (`unreadable_pid_detected = true`),
-    /// so `run_gc` retains every release. A caller that scanned `/proc` and found it readable says so with
-    /// `ProcSnapshot::scanned(live)`; a caller that did not scan must not be able to collect
-    /// (`_proc_holders`, deploy.py:10830: a doubt retains every release).
+    /// FAIL-CLOSED by default: a snapshot nobody filled is treated as "custody unknown" (`unreadable_pid_detected = true`), so `run_gc` retains every release.
     fn default() -> Self {
         Self {
             unreadable_pid_detected: true,
@@ -2590,8 +2483,7 @@ pub struct GcReport {
     /// Trash entries past the hold that a custody still names, each with its reasons (the hub's reap only).
     #[serde(default)]
     pub kept_trash: BTreeMap<String, Vec<String>>,
-    /// A dry run's releases no custody holds: what a collecting pass would move. Never counted as retained (before 12-13 a
-    /// dry run filed them under `retained` as `dry_run:eligible`, and "gen5 gc retained=98" read as nothing to free).
+    /// A dry run's releases no custody holds: what a collecting pass would move.
     #[serde(default)]
     pub eligible: Vec<String>,
     /// Disk bytes (allocated blocks, each hard-linked file once) of the releases this pass moved or deleted, or in a dry run
@@ -2638,20 +2530,6 @@ fn tree_bytes(root: &Path, seen: &mut BTreeSet<(u64, u64)>) -> u64 {
 }
 
 /// Run 7-rule fail-closed GC on `channel`.
-///
-/// The 7 custody rules:
-/// 1. Active `current` symlink target
-/// 2. Active `front` symlink target
-/// 3. Pinned SHAs (`pins.json` AND the judge's `pins/`, `seats/`, `front-seats/` symlinks)
-/// 4. Live process references (`ProcSnapshot::live_release_shas`)
-/// 5. Open journal references (`flip-intent`, `restart-pending`, `units-removing`) AND the rollback target
-///    (the journal's previous deployed commit — `_gc_held`, deploy.py:10551-10615)
-/// 6. Recent count (`gc_keep_recent_count`) or grace window (`gc_grace_age_secs`)
-/// 7. Unreadable `/proc` guard (`unreadable_pid_detected == true` -> retain ALL)
-///
-/// Only a directory whose name is a release sha is a candidate (deploy.py:10549: `_SHA256_HEX`/`_release_name_ok`);
-/// a stage directory a crash left behind (`.staging-*`) and a hand-made directory are never collected as releases.
-/// GC mutates the estate, so it takes the estate lock for the whole pass.
 pub fn run_gc(
     estate_root: &Path,
     channel: Channel,
@@ -2661,47 +2539,38 @@ pub fn run_gc(
     now_secs: u64,
 ) -> Result<GcReport, ReleaseError> {
     let _lock = EstateLockGuard::acquire(estate_root, settings)?;
-    let gen5 = crate::gc_holds::gen5_estate_root(settings);
-    let link_roots: Vec<&Path> = gen5.as_deref().into_iter().collect();
-    run_gc_locked(estate_root, channel, mode, proc_snapshot, settings, now_secs, GcScope { gen5_holds: None, link_roots: &link_roots })
+    let current = crate::gc_holds::current_estate_root(settings);
+    let link_roots: Vec<&Path> = current.as_deref().into_iter().collect();
+    run_gc_locked(estate_root, channel, mode, proc_snapshot, settings, now_secs, GcScope { current_holds: None, link_roots: &link_roots })
 }
 
-/// What a gc pass over the Gen5 estate did.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Gen5Gc {
+pub enum CurrentGc {
     /// A follow tick or a hand mint holds `follow.lock`; the next pass collects.
     Busy(String),
     Ran(GcReport),
 }
 
-/// The door's gc over the Gen5 follower's estate (`gen5_estate_root`): its `releases/<sha>` under the same 7 rules and
-/// census as the door's channels, plus what only the follower records (`gc_holds::gen5_holds`: `live`, an armed watch's
-/// release and its pre-flip one, a pending activation's ends, a top-level estate link). It runs under `follow.lock`, the
-/// lock every Gen5 mint takes, so a release mid-stage is never read; a held lock skips the pass. A moved release
-/// is rebuilt by the follower from its commit if it is ever wanted again (`follow_in` builds a missing `releases/<sha>`).
-pub fn run_gen5_gc(
-    gen5_root: &Path,
+pub fn run_current_gc(
+    runtime_root: &Path,
     door_estate: &Path,
     mode: GcMode,
     proc_snapshot: &ProcSnapshot,
     settings: &DoorSettings,
     now_secs: u64,
-) -> Result<Gen5Gc, ReleaseError> {
-    let _follow = match fleetd_infra::fs::LockGuard::try_exclusive(&gen5_root.join("follow.lock")) {
+) -> Result<CurrentGc, ReleaseError> {
+    let _follow = match fleetd_infra::fs::LockGuard::try_exclusive(&runtime_root.join("follow.lock")) {
         Ok(g) => g,
         Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-            return Ok(Gen5Gc::Busy(format!("{} is held (a follow tick or mint)", gen5_root.join("follow.lock").display())))
+            return Ok(CurrentGc::Busy(format!("{} is held (a follow tick or mint)", runtime_root.join("follow.lock").display())))
         }
         Err(e) => return Err(ReleaseError::Io(e)),
     };
-    let holds = crate::gc_holds::gen5_holds(gen5_root, settings.release_sha_hex_len)?;
-    let _lock = EstateLockGuard::acquire(gen5_root, settings)?;
-    run_gc_locked(gen5_root, Channel::Prod, mode, proc_snapshot, settings, now_secs, GcScope { gen5_holds: Some(&holds), link_roots: &[door_estate] }).map(Gen5Gc::Ran)
+    let holds = crate::gc_holds::current_holds(runtime_root, settings.release_sha_hex_len)?;
+    let _lock = EstateLockGuard::acquire(runtime_root, settings)?;
+    run_gc_locked(runtime_root, Channel::Prod, mode, proc_snapshot, settings, now_secs, GcScope { current_holds: Some(&holds), link_roots: &[door_estate] }).map(CurrentGc::Ran)
 }
 
-/// Resolve GC keep-N as gen3 `scripts/deploy.py::_keep_n` did: `$FLEET_RELEASE_KEEP_N` for one run, else the host's
-/// `door.gc_keep_n` (`fleet settings set`, through its `--until`), else `settings.gc_keep_recent_count`, whose default is
-/// the catalog's (3). Invalid or negative values refuse fail-closed. Before 12-11 gen5 never read `door.gc_keep_n`.
 fn effective_gc_keep_n(settings: &DoorSettings) -> Result<usize, ReleaseError> {
     match std::env::var("FLEET_RELEASE_KEEP_N") {
         Err(std::env::VarError::NotPresent) => match crate::gc_holds::door_setting_override(settings, "door.gc_keep_n")? {
@@ -2719,15 +2588,12 @@ fn effective_gc_keep_n(settings: &DoorSettings) -> Result<usize, ReleaseError> {
     }
 }
 
-/// What a pass reads beyond its own estate: the Gen5 follower's holds (its folder's pass only) and the other estates
-/// whose links can name one of its releases (`gc_holds::collect_census`).
 #[derive(Clone, Copy)]
 struct GcScope<'a> {
-    gen5_holds: Option<&'a BTreeMap<String, Vec<String>>>,
+    current_holds: Option<&'a BTreeMap<String, Vec<String>>>,
     link_roots: &'a [&'a Path],
 }
 
-/// `run_gc`'s body, for a caller holding the estate lock (a node's collect, deploy.py:10551 `_gc_held`).
 fn run_gc_locked(
     estate_root: &Path,
     channel: Channel,
@@ -2737,9 +2603,9 @@ fn run_gc_locked(
     now_secs: u64,
     scope: GcScope<'_>,
 ) -> Result<GcReport, ReleaseError> {
-    let GcScope { gen5_holds, link_roots } = scope;
+    let GcScope { current_holds, link_roots } = scope;
     let no_holds = BTreeMap::new();
-    let extra_holds = gen5_holds.unwrap_or(&no_holds);
+    let extra_holds = current_holds.unwrap_or(&no_holds);
     let keep_n = effective_gc_keep_n(settings)?;
     let channel_root = channel.releases_root(estate_root, settings);
     let sha_len = settings.release_sha_hex_len;
@@ -2755,8 +2621,6 @@ fn run_gc_locked(
                 Some(n) if !n.starts_with('.') => n.to_owned(),
                 _ => continue,
             };
-            // A release is a directory NAMED a release sha. A hand-made directory, or one a human named for a rollback
-            // copy, is not a release and is never collected (deploy.py:10549, `_release_name_ok`).
             if !is_release_name(&name, sha_len) {
                 continue;
             }
@@ -2812,8 +2676,6 @@ fn run_gc_locked(
 
     let current_sha = resolve_link_sha(&channel.current_link(estate_root, settings), &channel_root);
     let front_sha = resolve_link_sha(&channel.front_link(estate_root, settings), &channel_root);
-    // Rule 3: pins from BOTH shapes — this crate's `pins.json` map AND the judge's symlink pins in pins/, seats/ and
-    // front-seats/ (deploy.py:10607-10617, `_link_release_target`). A seat pinned in the judge's shape protects its release.
     let mut pinned: BTreeSet<String> = load_pins(estate_root, settings)?.pins.into_keys().collect();
     pinned.extend(census.pin_links.iter().cloned());
 
@@ -2831,9 +2693,6 @@ fn run_gc_locked(
             journal_protected.insert(f.clone());
         }
     }
-    // Rule 5, second half: the ROLLBACK TARGET — the last completed deploy's previous commit (`_journal_state`'s
-    // `previous`, deploy.py:2322-2352). It survives the flip-intent being closed at restart-pending, which is exactly the
-    // window rule 5's open rows miss after a normal deploy (deploy.py:10664 "journal-previous").
     let (_journal_current, journal_previous) = journal_positions(&journal_entries, channel);
     if let Some(prev) = &journal_previous {
         journal_protected.insert(prev.clone());
@@ -2848,7 +2707,6 @@ fn run_gc_locked(
         .map(|(sha, _, _)| sha.clone())
         .collect();
 
-    // Kept-pair protection (gen3 `_gc_held`: a kept release's old half stays with it).
     let mut kept_for_pairs: BTreeSet<String> = pinned.union(&recent_set).cloned().collect();
     for s in [&current_sha, &front_sha, &journal_previous].into_iter().flatten() {
         kept_for_pairs.insert(s.clone());
@@ -2950,7 +2808,6 @@ fn run_gc_locked(
             GcMode::HubTrash => {
                 report.bytes = report.bytes.saturating_add(tree_bytes(&path, &mut seen_inodes));
                 fs::create_dir_all(&trash_root)?;
-                // The judge's trash shape: `<name>.<time_ns>` (deploy.py:10221), so a node's reap finds the stamp.
                 let dst = trash_root.join(trash_entry_name(&sha, now_secs));
                 let move_rec = GcMoveRecord {
                     ts: now_secs,
@@ -2959,8 +2816,8 @@ fn run_gc_locked(
                     from_path: path.display().to_string(),
                     to_path: dst.display().to_string(),
                     reason: "gc_eligible_hub_trash".to_owned(),
-                    extra: gen5_holds
-                        .map(|_| BTreeMap::from([("estate".to_owned(), serde_json::Value::from("gen5"))]))
+                    extra: current_holds
+                        .map(|_| BTreeMap::from([("estate".to_owned(), serde_json::Value::from("current"))]))
                         .unwrap_or_default(),
                 };
                 // CRITICAL invariant: append gc-moves.jsonl BEFORE moving!
@@ -2997,7 +2854,7 @@ fn run_gc_locked(
                 (journal_protected.contains(sha), "journal"),
                 (proc_snapshot.live_release_shas.contains(sha), "live-process"),
                 (census.unit_shas.contains(sha), "unit-file"),
-                (extra_holds.contains_key(sha), "gen5-hold"),
+                (extra_holds.contains_key(sha), "current-hold"),
                 (census.link_holds.contains_key(sha), "link"),
             ] {
                 if hit && !sha.is_empty() {
@@ -3027,13 +2884,6 @@ fn run_gc_locked(
     Ok(report)
 }
 
-/// Reap a gc trash shelf: an entry moved there more than `hold_secs` ago is deleted, by the move-time stamp on its name
-/// (judge `<name>.<time_ns>`, deploy.py:10216; this crate's older `<sha>-<ts>`), else its mtime is not trusted and it is
-/// left; an entry `held` names a custody for is kept, its reasons in `report.kept_trash`. A node deletes what it collects
-/// and nothing on a node empties its trash (deploy.py:10261 `_reap_node_trash`), so it reaps with no custody, even when
-/// `/proc` was unreadable. The hub moves what it collects onto this shelf and its pass drains it past
-/// `gc_hub_trash_hold_secs` under the collect's own census (gen3 a672ed4703 `_reap_trash`): 12-07 to 12-11 the hub's
-/// shelf only grew, since the port reaped a node's and nothing reaped the hub's.
 fn reap_trash(
     trash_root: &Path,
     settings: &DoorSettings,
@@ -3077,9 +2927,6 @@ pub(crate) fn is_release_name(name: &str, sha_len: usize) -> bool {
     name.len() == sha_len && name.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
-/// The trash entry name `<name>.<time_ns>` the judge writes (deploy.py:10221 `_move_to_trash`). `now_secs` is this
-/// crate's clock, in seconds; the judge's is nanoseconds, and the reap divides by 1e9, so the stamp is written in the
-/// same unit here.
 fn trash_entry_name(name: &str, now_secs: u64) -> String {
     format!("{name}.{}", now_secs as u128 * 1_000_000_000)
 }
@@ -3130,7 +2977,7 @@ fn reap_stage_litter(
 }
 
 fn read_manifest_minted_at(release_dir: &Path, settings: &DoorSettings) -> Option<u64> {
-    let bytes = fs::read(release_dir.join(&settings.manifest_filename)).ok()?;
+    let bytes = read_regular(&release_dir.join(&settings.manifest_filename)).ok()?;
     let m: ArtifactManifest = serde_json::from_slice(&bytes).ok()?;
     Some(m.minted_at)
 }
@@ -3148,11 +2995,12 @@ pub struct FrontSwapMeter {
 }
 
 pub fn measure_front_swap(sha: &str, duration_ms: u64, settings: &DoorSettings) -> FrontSwapMeter {
+    let (_, _, bad) = settings.evaluate_swap_meter(&[Some(duration_ms)], 0);
     FrontSwapMeter {
         sha: sha.to_owned(),
         duration_ms,
         budget_ms: settings.front_swap_budget_ms,
-        within_budget: duration_ms <= settings.front_swap_budget_ms,
+        within_budget: duration_ms <= settings.front_swap_budget_ms && bad == 0,
     }
 }
 
@@ -3175,6 +3023,66 @@ pub fn evaluate_drain_calls(
         return DrainCallsOutcome::TimedOut { active_calls };
     }
     DrainCallsOutcome::Waiting { active_calls }
+}
+
+impl DoorSettings {
+    fn default_callbound_end_grace_s() -> u64 { 3 }
+    fn default_swap_meter_call_ms() -> u64 { 2000 }
+    fn default_swap_meter_every_ms() -> u64 { 200 }
+    fn default_swap_meter_settle_max_s() -> u64 { 90 }
+    fn default_swap_meter_settle_samples() -> u64 { 10 }
+
+    /// Overlay `callbound.end_grace_s` and `deploy.swap_meter_*` from a fleet `settings.json` file.
+    pub(crate) fn with_fleet_settings(&self, settings_path: &Path, at: f64) -> Self {
+        let mut out = self.clone();
+        let Ok(raw) = read_regular(settings_path) else { return out };
+        let Ok(doc) = fleetd_infra::json::decode::<serde_json::Map<String, serde_json::Value>>(&raw) else { return out };
+        let read_u64 = |key: &str, lo: u64, hi: u64| {
+            fleetd_infra::settings_until::over(&doc, key, at)
+                .and_then(serde_json::Value::as_u64)
+                .filter(|v| (lo..=hi).contains(v))
+        };
+        if let Some(v) = read_u64("callbound.end_grace_s", 0, 60) { out.callbound_end_grace_s = v; }
+        if let Some(v) = read_u64("deploy.swap_meter_call_ms", 50, 60_000) { out.swap_meter_call_ms = v; }
+        if let Some(v) = read_u64("deploy.swap_meter_every_ms", 0, 5_000) { out.swap_meter_every_ms = v; }
+        if let Some(v) = read_u64("deploy.swap_meter_settle_max_s", 0, 1_800) { out.swap_meter_settle_max_s = v; }
+        if let Some(v) = read_u64("deploy.swap_meter_settle_samples", 0, 1_000) { out.swap_meter_settle_samples = v; }
+        out
+    }
+
+    /// Evaluate a front-swap meter observation stream against the configured `deploy.swap_meter_*` bounds.
+    /// `beat_latencies_ms` contains `Some(ms)` for an answered beat or `None` for refused/unanswered.
+    /// Returns `(settled, answered_within_call_ms, failed_or_over_deadline)`.
+    pub(crate) fn evaluate_swap_meter(
+        &self,
+        beat_latencies_ms: &[Option<u64>],
+        elapsed_after_restart_s: u64,
+    ) -> (bool, usize, usize) {
+        if self.swap_meter_every_ms == 0 {
+            return (true, 0, 0);
+        }
+        let mut ok = 0usize;
+        let mut bad = 0usize;
+        let mut streak = 0u64;
+        for sample in beat_latencies_ms {
+            match sample {
+                Some(ms) if *ms <= self.swap_meter_call_ms => {
+                    ok += 1;
+                    streak += 1;
+                }
+                _ => {
+                    bad += 1;
+                    streak = 0;
+                }
+            }
+        }
+        let settled = if self.swap_meter_settle_samples == 0 {
+            true
+        } else {
+            streak >= self.swap_meter_settle_samples && elapsed_after_restart_s <= self.swap_meter_settle_max_s
+        };
+        (settled, ok, bad)
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -3208,15 +3116,15 @@ pub fn run_node_release(
 ) -> Result<NodeReleaseState, ReleaseError> {
     let _lock = EstateLockGuard::acquire(estate_root, &settings.door)?;
     let state_path = estate_root.join(&settings.door.node_state_filename);
-    let mut state: NodeReleaseState = if state_path.exists() {
-        serde_json::from_slice(&fs::read(&state_path)?)?
-    } else {
-        NodeReleaseState {
+    let mut state: NodeReleaseState = match read_regular(&state_path) {
+        Ok(bytes) => serde_json::from_slice(&bytes)?,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => NodeReleaseState {
             pulled_sha: None,
             resident_sha: None,
             last_collected_at: None,
             extra: BTreeMap::new(),
-        }
+        },
+        Err(e) => return Err(e.into()),
     };
 
     match phase {
@@ -3418,12 +3326,6 @@ pub fn run_door_command(
         }
         DoorCommand::StartRehearsal { sha, channel } => {
             validate_sha(&sha, settings.sha_hex_len)?;
-            // Gen3's `start-rehearsal` is `scripts/start_rehearsal.py`: the CANDIDATE's own fleetd opens a private
-            // copy of this host's store (deploy.py `_start_rehearsal`, `_do_start_rehearsal`), selects nothing and
-            // journals nothing. Verifying the sealed artifact is NOT that rehearsal: on 11-12 the door selected a
-            // release whose store OPENING failed and every start of it died for 13 minutes while the artifact verified
-            // fine. So this runs the candidate's rehearsal program and reports its real exit; a candidate that ships
-            // none refuses by name rather than answering "ok" for a check nobody ran.
             let release_dir = channel.releases_root(estate_root, &settings.door).join(&sha);
             if !release_dir.is_dir() {
                 return Err(ReleaseError::NotFound(format!(
@@ -3519,9 +3421,7 @@ pub fn run_door_command(
             do_unit_door(estate_root, channel, &sha, scope.as_deref(), unit_dir, Some(bed), settings)
         }
         DoorCommand::InstallLandResident { dest_key, repo_dir, queue_dir, unit_dir, tmpdir, enable_boot } => {
-            let width = units::land_resident_width(&settings.door.fab_settings_path, now_secs)?;
             let mut spec = units::LandResidentUnitSpec::new(dest_key, repo_dir, queue_dir, &settings.units);
-            spec.land_env = units::land_resident_env(width);
             spec.tmpdir = tmpdir;
             let dir = unit_dir.unwrap_or_else(|| estate_root.join("systemd").join("user"));
             let installed = units::install_land_resident_unit(&spec, &dir, enable_boot, &settings.units)?;
@@ -3647,9 +3547,6 @@ fn do_restart_residents(
     ))
 }
 
-/// `fleet seats`: list the estate's seat links (`<root>/seats/<seat> -> <release>`), one line each with its target and
-/// where it resolves, as the judge does (`_do_seats`, scripts/deploy.py:9609-9627). A name that is not a symlink is named
-/// as such; an empty or absent directory says "none". Read-only.
 fn do_seats(estate_root: &Path, settings: &DoorSettings) -> Result<CommandOutput, ReleaseError> {
     let seats = estate_root.join(&settings.seats_dir);
     let mut names: Vec<String> = Vec::new();
@@ -3713,5 +3610,43 @@ mod utf8_slice_tests {
         assert_eq!(old_half_reason("short"), "old half of short");
         // 'é' occupies bytes 11..13, straddling byte index 12.
         assert_eq!(old_half_reason("aaaaaaaaaaaé1234"), "old half of aaaaaaaaaaaé");
+    }
+
+    #[test]
+    fn door_settings_overlay_callbound_and_swap_meter_knobs() {
+        let dir = std::env::temp_dir().join(format!("g5-door-swap-meter-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let cfg = dir.join("settings.json");
+        std::fs::write(
+            &cfg,
+            r#"{
+                "callbound.end_grace_s": 5,
+                "deploy.swap_meter_call_ms": 500,
+                "deploy.swap_meter_every_ms": 100,
+                "deploy.swap_meter_settle_max_s": 30,
+                "deploy.swap_meter_settle_samples": 3
+            }"#,
+        ).unwrap();
+        let base = super::DoorSettings {
+            drain_calls_timeout_secs: 10,
+            ..super::DoorSettings::default()
+        };
+        let s = base.with_fleet_settings(&cfg, 1_700_000_000.0);
+        assert_eq!(s.callbound_end_grace_s, 5);
+        assert_eq!(super::evaluate_drain_calls(1, 9, &s), super::DrainCallsOutcome::Waiting { active_calls: 1 });
+        assert_eq!(super::evaluate_drain_calls(1, 10, &s), super::DrainCallsOutcome::TimedOut { active_calls: 1 });
+
+        // Swap meter: beat over call_ms (600 > 500) resets streak; 3 consecutive <= 500 within 30s settles
+        assert_eq!(s.evaluate_swap_meter(&[Some(100), Some(600), Some(100), Some(100)], 5), (false, 3, 1));
+        assert_eq!(s.evaluate_swap_meter(&[Some(600), Some(100), Some(200), Some(300)], 5), (true, 3, 1));
+        // Exceeding settle_max_s (31 > 30) reads not settled
+        assert_eq!(s.evaluate_swap_meter(&[Some(100), Some(100), Some(100)], 31), (false, 3, 0));
+
+        // swap_meter_every_ms = 0 disables meter (settled immediately)
+        std::fs::write(&cfg, r#"{"deploy.swap_meter_every_ms": 0}"#).unwrap();
+        let off = base.with_fleet_settings(&cfg, 1_700_000_000.0);
+        assert_eq!(off.evaluate_swap_meter(&[None], 999), (true, 0, 0));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -1,13 +1,3 @@
-// fleetd/hooks/rungs/angle_wait.py as a hosted rule: the wait reflex.
-//
-// Ported line for line from `fleetd/hooks/rungs/angle_wait.py` and `fleetd/hooks/angles.py`,
-// backed by host-owned bounded per-session state (`state.session` fact + `set_state` effect,
-// meld-1795682630). No transcript I/O on the hook path; state resets on front restart as Python's
-// `_SESSIONS` does.
-//
-// A call's command is read off its scalars (facts.command); the tool_input is asked only by a Read tool and a Skill,
-// whose path and name are not scalars. gen3's twin asked it on every call it judged and used nothing else of it
-// (ledger/divergences.jsonl angle-wait-tool-input-only-for-reads, a same-outcome row: every answer is gen3's).
 import type { AngleWaitState, Effect, Facts, Host, Json, RungDescriptor, SessionState, Verdict } from "../host.d.ts";
 
 export const descriptor: RungDescriptor = {

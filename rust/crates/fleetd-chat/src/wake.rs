@@ -1,8 +1,3 @@
-//! A room's END image and the rooms a seat looks at: the two gen3 `chatread/wake.py` reads that `chat.caught_up` is
-//! defined by (`_baseline`, `_tail_rows`, `scan_rooms`, `bootsettle.mark`/`start`, `paths.rooms`). The wake plane's `look` (wall
-//! hold, rest aside, busy turn, the doorbell's due and recheck) is `look.rs`; the walk budget is still the idle beacon's own
-//! slice; what is here is what a caught-up pass needs.
-//!
 //! A BASELINE is where a position minted from nothing stands: a cursor at the room's end (or at its start), never one that
 //! floods a seat with the restored history a reboot put back. `bootsettle.start` is the rule: a position never stands before
 //! this boot's restore marker.
@@ -23,7 +18,6 @@ use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::thread::JoinHandle;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-/// gen3 `wake._TAIL_FIRST`, `_TAIL_GROWTH`: a baseline reads its answer from the last 4096 bytes, widening by 8 up to the cap.
 pub const TAIL_FIRST: usize = 4096;
 pub const TAIL_GROWTH: usize = 8;
 
@@ -57,17 +51,12 @@ fn keep_mark(held: &mut std::collections::HashMap<(u64, u64), Option<(u64, Strin
     held.insert(key, got);
 }
 
-/// `restorejournal.marker`'s id: `sha1("restore-marker|" + room).hexdigest()[:12]` (`restorejournal.py:143`). gen3 uses
-/// SHA-1 here, not the SHA-256 the rest of the crate hashes with, so the id matches the marker row the restore writes.
 pub(crate) fn marker_id(room: &str) -> String {
     let digest = fleetd_infra::crypto::sha1_hex(format!("restore-marker|{room}").as_bytes());
     digest[..12].to_string()
 }
 
-/// `bootsettle._find`: the offset just past the LAST row whose id is `mid` and whose sender is `journal` with `restored`
-/// set, read from the file once; `None` when no such row is (or a marker still being written ends no line yet). gen3 locates a
-/// candidate by its id substring and then re-parses that line, so the spacing of the JSON never decides the answer; here the
-/// id alone is the needle, so a compact row (`serde_json::to_vec`, no spaces) and a spaced one both find.
+/// `bootsettle._find`: the offset just past the LAST row whose id is `mid` and whose sender is `journal` with `restored` set, read from the file once; `None` when no such row is (or a marker still being written ends no line yet).
 fn find_marker(data: &[u8], mid: &str) -> Option<u64> {
     let hay = String::from_utf8_lossy(data);
     let needle = mid;
@@ -215,8 +204,6 @@ fn has_id(rows: &[TailRow], _start: u64) -> bool {
     rows.iter().any(|(row, _)| row.as_ref().is_some_and(|r| r.get("id").and_then(Value::as_str).is_some_and(|s| !s.is_empty())))
 }
 
-/// `delivery.proves_delivery` (gen3 23458b672457): prove a delivery prefix from `first_hold`,
-/// with the bound row key at the exact offset on the wake's file.
 fn proves_delivery(store: &ChatStore, room: &str, cur: &Value, wake: &Value, first_hold: u64) -> bool {
     let (known, key) = crate::cursor::cursor_row(cur);
     let Some(key) = key.filter(|k| known && !k.is_empty()) else { return false };
@@ -241,7 +228,6 @@ fn proves_delivery(store: &ChatStore, room: &str, cur: &Value, wake: &Value, fir
     (has_sep || start == 0) && line_row(line).is_some_and(|row| crate::delivery::row_key(&row) == key)
 }
 
-/// `wake._held_starts` (gen3 23458b672457): byte offsets of occurrences held on the wake cursor's file.
 fn held_starts(wake: &Map<String, Value>) -> Vec<u64> {
     let (Some(dev), Some(ino)) = dev_ino(wake) else { return Vec::new() };
     wake.get("held").and_then(Value::as_array).into_iter().flatten()
@@ -381,8 +367,8 @@ pub fn scan_rooms(
                 .into_iter()
                 .filter(|r| named.contains(&slug(r)))
                 .collect();
-            // Each room once, under the first name that lists it: a hint naming a room twice (the owed index's room and
-            // the same standing room, 12-12) or under two spellings of one slug is one room, not two.
+            // Each room once, under the first name that lists it: a hint naming a room twice or under two spellings of one
+            // slug is one room, not two.
             let mut extra: Vec<String> = Vec::new();
             for r in hint {
                 if !seen.contains(&slug(r)) && listed(store, r) {
@@ -408,7 +394,6 @@ pub fn lane_for(seat: &str) -> String {
     dm_room(seat)
 }
 
-/// `_baseline`'s zero image: a room that is not a file at all (gen3 `state(None, None, 0, None, base=0)`).
 pub fn absent() -> Map<String, Value> {
     json!({"dev": Value::Null, "ino": Value::Null, "off": 0, "rid": Value::Null, "active": false, "base": 0})
         .as_object()
@@ -420,10 +405,8 @@ pub fn absent() -> Map<String, Value> {
 // the line a seat is woken with (wake.delivery_line)
 // ---------------------------------------------------------------------------
 
-/// `wake.speaker_header`: `""` for the owner's own row (`needs_act.owner_rail`: his door, his name, never a foreign row),
-/// else the fixed header — the service one for a fleet subsystem label, the peer one for anything else (wake.py:60-64).
 pub fn speaker_header(row: &crate::render::Row, settings: &Settings) -> &'static str {
-    if crate::needs_act::owner_rail(row, settings) {
+    if crate::needs_act::owner_message(row, settings) {
         return "";
     }
     if crate::needs_act::sender_is_machine(row) {
@@ -433,10 +416,8 @@ pub fn speaker_header(row: &crate::render::Row, settings: &Settings) -> &'static
     }
 }
 
-/// `wake.ROW_BYTES_FLOOR`: the least `chat.row_bytes_by_seat` clips a delivery line's body to (gen3 9993ef4ab316).
 pub const ROW_BYTES_FLOOR: usize = 120;
 
-/// `_home.seat_word`: the N of the first `seat=N` word in `key` that names `seat`, or `None` (gen3 9993ef4ab316, 97767042151c).
 pub fn seat_word(settings: &Settings, key: &str, seat: &str) -> Option<usize> {
     if seat.is_empty() { return None; }
     settings.words(key).into_iter().find_map(|word| {
@@ -451,17 +432,10 @@ pub fn row_bytes(settings: &Settings, seat: &str) -> Option<usize> {
     seat_word(settings, "chat.row_bytes_by_seat", seat).map(|n| n.max(ROW_BYTES_FLOOR))
 }
 
-/// `wake.act_row_bytes`: how much of an `[ACT]` ask to this seat its delivery line carries (setting `chat.act_row_chars`),
-/// never under the 200-byte clip (wake.py:82-84).
 pub fn act_row_bytes(settings: &Settings) -> usize {
     crate::names::MAX_BYTES.max(settings.usize("chat.act_row_chars"))
 }
 
-/// `wake.delivery_line`: one row as the line a seat is woken with (wake.py:67-79). The body is `names.row_text`'s: a row
-/// past the clip ends with the exact command that prints it whole, never a bare "…" (owner 11-22). AN ASK ARRIVES WHOLE: a
-/// row that is an `[ACT]` ask of this seat (`pending.is_ask`) is carried up to `act_row_bytes`, every other row at the
-/// 200-byte clip, unless `chat.row_bytes_by_seat` names this seat (gen3 9993ef4ab316). The header spends the clip, never
-/// adds to it; `needs_act.lead_mention` prepends this seat's @mention when the clip would cut every one of them.
 pub fn delivery_line(
     row: &crate::render::Row,
     where_: &str,
@@ -469,6 +443,17 @@ pub fn delivery_line(
     names: &[String],
     settings: &Settings,
 ) -> String {
+    render_delivery(row, where_, seat, names, settings).0
+}
+
+/// Return the rendered line and whether its body was shown whole, not inferred from marker text.
+pub(crate) fn render_delivery(
+    row: &crate::render::Row,
+    where_: &str,
+    seat: &str,
+    names: &[String],
+    settings: &Settings,
+) -> (String, bool) {
     let cap = match row_bytes(settings, seat) {
         Some(own) => own,
         None if crate::pending::is_ask(row, names) => act_row_bytes(settings),
@@ -487,27 +472,23 @@ pub fn delivery_line(
         Some(v) if crate::render::truthy(Some(v)) => crate::render::py_str(v),
         _ => "?".to_string(),
     };
-    let body = format!("{header}{}", crate::names::row_text(&body, rid, cap));
+    let (shown, cut) = crate::names::scrub_cut(&body, cap);
+    let shown = if cut { crate::names::row_text(&body, rid, cap) } else { shown };
     let from = crate::names::sentence_safe(&from);
-    format!("[fleet chat{where_} \u{2192} {seat} @{ts}] {from}: {body}")
+    (format!("[fleet chat{where_} \u{2192} {seat} @{ts}] {from}: {header}{shown}"), !cut)
 }
 
 // ---------------------------------------------------------------------------
 // a seat's cursors in a room (wake._joined_at and its kin)
 // ---------------------------------------------------------------------------
 
-/// `wake._joined_of`: when `session` joined natively (the row's `runtime_sessions[session]["joined_at"]`, epoch seconds),
-/// else `None` — an old-release join stamps nothing (wake.py:1044-1048).
 fn joined_of(row: Option<&crate::render::Row>, session: Option<&str>) -> Option<f64> {
     let session = session.filter(|s| !s.is_empty())?;
     let held = row?.get("runtime_sessions")?.as_object()?.get(session)?;
     let at = held.as_object()?.get("joined_at")?;
-    // gen3: float(at) when isinstance(at, (int, float)) and not bool.
     at.as_f64().filter(|_| !at.is_boolean())
 }
 
-/// `wake._joined_at` (wake.py:849-857): `joined_of` over the one roster row this identity owns (`roster.canonical_keys`,
-/// uniquely). `None` when the roster failed, when no session is named, or when the join stamped nothing.
 pub fn joined_at(store: &ChatStore, seat: &str, session: Option<&str>) -> Option<f64> {
     let session = session.filter(|s| !s.is_empty())?;
     let (rows, failed) = crate::roster::roster_checked_shared(store);
@@ -517,10 +498,6 @@ pub fn joined_at(store: &ChatStore, seat: &str, session: Option<&str>) -> Option
     joined_of(crate::roster::seat_row(seat, &rows), Some(session))
 }
 
-/// `wake._seat_ids` (wake.py:1051-1060): the ids whose cursor files in a room are this seat's — the seat's own (`None`),
-/// the sessions its roster row keeps, and the ones the caller names. gen5 has no in-memory alias table (`_ALIASES`), so the
-/// alias set is empty here; `sessions` carries any the caller already holds (a look's `seat_view`). `None` first, then
-/// sorted ids.
 fn seat_ids(row: Option<&crate::render::Row>, session: Option<&str>, extra: &[String]) -> Vec<Option<String>> {
     let mut sessions: BTreeSet<String> = BTreeSet::new();
     if let Some(row) = row {
@@ -549,8 +526,6 @@ fn seat_ids(row: Option<&crate::render::Row>, session: Option<&str>, extra: &[St
     out
 }
 
-/// `wake.seat_view` (wake.py:1063-1071): `(the join's stamp, the ids whose cursor files in a room are this seat's)` from ONE
-/// roster read. A look that reads every room takes this once for both, never one roster copy per room.
 pub fn seat_view(
     store: &ChatStore,
     seat: &str,
@@ -565,14 +540,10 @@ pub fn seat_view(
     (joined_of(row, session), seat_ids(row, session, &[]))
 }
 
-/// `wake.seat_sessions` (wake.py:1074-1077): the ids whose cursor files in a room are this seat's (`seat_files`).
 pub fn seat_sessions(store: &ChatStore, seat: &str, session: Option<&str>) -> Vec<Option<String>> {
     seat_view(store, seat, session).1
 }
 
-/// `wake.seat_files` (wake.py:1080-1087): the cursor-file names this seat's sessions may hold in `room` (never a listing of
-/// the cursor directory, which holds every seat's file of every room). `sessions` is `seat_sessions`'s answer when a look
-/// that reads every room already took it.
 pub fn seat_files(
     store: &ChatStore,
     room: &str,
@@ -602,7 +573,6 @@ pub fn seat_files(
 // a room's cursor leaves (wake._clean, _furthest, quiet_since_join, _born_after_join)
 // ---------------------------------------------------------------------------
 
-/// `wake._clean` (wake.py:931-935): a cursor row without the transient `held`/`done` fields a mint carries forward.
 pub fn clean(row: &Map<String, Value>) -> Map<String, Value> {
     let mut out = row.clone();
     out.remove("held");
@@ -612,7 +582,6 @@ pub fn clean(row: &Map<String, Value>) -> Map<String, Value> {
 
 enum CutForward { NotCut, NoFloor, Moved(Map<String, Value>) }
 
-/// `wake._cut_forward` (gen3 ba1af5b78f6e + faf5e6d54623).
 fn cut_forward(store: &ChatStore, room: &str, row: &Map<String, Value>, st: &fs::Metadata) -> CutForward {
     let (Some(dev), Some(ino), Some(off)) = (map_u64(row, "dev"), map_u64(row, "ino"), map_u64(row, "off")) else {
         return CutForward::NotCut;
@@ -623,11 +592,6 @@ fn cut_forward(store: &ChatStore, room: &str, row: &Map<String, Value>, st: &fs:
     CutForward::Moved(crate::cursor::state(st.dev(), st.ino(), new_off, None, Some(ctime_ns(st)), false, new_off, crate::cursor::Anchor::Unknown))
 }
 
-/// `wake._furthest` (wake.py:938-962, ba1af5b78f6e, faf5e6d54623): the delivery cursor of this
-/// seat's (`names`) that stands furthest on the room's current file, or None. A cursor on a file
-/// replaced by a recorded window cut carries forward by the cut bytes (never back to the restore
-/// marker); a cut-past-bounded-record in a this-boot-trimmed log is no floor; only an unrecorded
-/// remount stands at this boot's restore marker.
 pub fn furthest(store: &ChatStore, room: &str, names: &[String]) -> Option<Map<String, Value>> {
     let st = regular_meta(&store.room_path(room))?;
     let (dev, ino, ct) = (st.dev(), st.ino(), ctime_ns(&st));
@@ -662,9 +626,6 @@ pub fn furthest(store: &ChatStore, room: &str, names: &[String]) -> Option<Map<S
     best
 }
 
-/// `wake.quiet_since_join` (wake.py:863-881): a room this natively joined session holds no position in, and nor does its
-/// seat, last written before the join — nothing in it is owed, so a look passes it on a stat and mints nothing. A DM lane
-/// is never quiet. `since` is the join the caller already read (`joined_at`); `None` reads it here.
 pub fn quiet_since_join(
     store: &ChatStore,
     room: &str,
@@ -683,10 +644,6 @@ pub fn quiet_since_join(
     (mtime_ns(&meta) as f64) < (since - store.settings().number("chat.join_mark_margin_s")) * 1e9
 }
 
-/// `wake._born_after_join` (wake.py:792-805): a room whose FIRST row was written after every roster join of this seat's
-/// identity — the room was created for it, so a session with no position there starts at its start. False when the roster
-/// failed, when no join is stamped, when the first entry does not begin at offset 0, or when the first row is not past
-/// every join.
 pub fn born_after_join(store: &ChatStore, room: &str, seat: &str) -> bool {
     let (rows, failed) = crate::roster::roster_checked_shared(store);
     if failed { return false; }
@@ -723,17 +680,11 @@ pub fn born_after_join(store: &ChatStore, room: &str, seat: &str) -> bool {
 // carrying a position into a room (wake.carried_position, carried_quiet, init_cursor)
 // ---------------------------------------------------------------------------
 
-/// `wake.carried_position` (wake.py:1089-1093): where a session with no cursor of its own in `room` starts — the furthest
-/// of its seat's positions here on the room's current file (`seat_files`), or None.
 pub fn carried_position(store: &ChatStore, room: &str, seat: &str, session: Option<&str>) -> Option<Map<String, Value>> {
     let files = seat_files(store, room, seat, session, None);
     furthest(store, room, &files)
 }
 
-/// `wake.carried_quiet` (wake.py:1096-1105): a row-less room for a session with no cursor here — the position it would be
-/// carried to (`files`, the names a mint reads) stands at the end of the file it names, so nothing in `room` is past it and
-/// the look passes the room on a stat, minting nothing. Proven, never assumed: a replaced or truncated log, a parked search,
-/// or no position at all is not this.
 pub fn carried_quiet(store: &ChatStore, room: &str, files: &[String]) -> bool {
     let at = if files.is_empty() {
         None
@@ -749,11 +700,6 @@ pub fn carried_quiet(store: &ChatStore, room: &str, files: &[String]) -> bool {
     }
 }
 
-/// `wake.init_cursor` (wake.py:1108-1117): give this session a delivery and a wake cursor here. `-> True` when it
-/// inherited a position or stands where the room was at its native join (`baseline`), False when it baselined at the end
-/// (which for a room with no position means the backlog does not flood it). `carried` names the seat's cursor files in
-/// this room, the furthest of which is where it stands already; unnamed, they are the seat's own and its kept sessions'.
-/// All of it under the mint lock (`cursor.minting`), so it reads what an old process just wrote.
 pub fn init_cursor(
     store: &ChatStore,
     room: &str,
@@ -778,9 +724,6 @@ pub fn init_cursor(
     init_held(store, room, seat, session, at_start, files)
 }
 
-/// `wake._init_held` (wake.py:1119-1173): `init_cursor`'s body, under the mint lock the caller took. Every branch mirrors a
-/// gen3 line; the `carried` position, when it stands further than the session's own, is inherited (delivery and wake, and
-/// the seat's own cursor when a session is named), and a native join places the room where it stood at the join.
 fn init_held(
     store: &ChatStore,
     room: &str,
@@ -794,8 +737,6 @@ fn init_held(
     let wake = obj(&crate::cursor::checked(store, room, seat, session, true).0);
     let carried = (!files.is_empty()).then(|| furthest(store, room, files)).flatten();
     if let Some(ex) = existing.as_ref() {
-        // A session's own position on a file a window cut replaced is carried forward and healed
-        // there, never compared as a stranger on another file against a pre-reboot marker (gen3 ba1af5b78f6e).
         if let Some(st) = regular_meta(&store.room_path(room)).filter(|st| dev_ino(ex) != (Some(st.dev()), Some(st.ino()))) {
             if let CutForward::Moved(moved) = cut_forward(store, room, ex, &st) {
                 let moved_off = map_i64(&moved, "off").unwrap_or(0);
@@ -833,8 +774,6 @@ fn init_held(
                 return Ok(true);
             }
         }
-        // A wake only announces rows. On a lost session cursor, rewind to its first hold unless
-        // delivery proves the seat crossed it (gen3 23458b672457).
         let (mut row, mut start) = (wake.clone(), first);
         if let Some(f) = first.filter(|_| session.is_some()) {
             if let Some(seat_cur) = crate::cursor::checked(store, room, seat, None, false).0 {
@@ -876,14 +815,9 @@ fn init_held(
 // the room watch (wake.RoomWatch): the kernel's word that a room log changed
 // ---------------------------------------------------------------------------
 
-/// gen3 `_ROOM_SUFFIX`: only a file named this ends a room (wake.py:611).
 pub const ROOM_SUFFIX: &str = ".jsonl";
-/// gen3 `_READ_BYTES`: bytes one read of the kernel queue takes (wake.py:613).
 pub const READ_BYTES: usize = 65536;
 
-/// `wake._refused` (wake.py:649-657): `call` failed with `err` — the words a reader acts on, naming the per-user limit the
-/// kernel counts it against. The kernel counts inotify instances per user across every process of that user, so on a fab
-/// node every job's residents share `fs.inotify.max_user_instances`; a silent refusal there read as "0 rows" (11-23 08:32Z).
 pub fn refused(call: &str, err: Option<&std::io::Error>, limit: &str) -> String {
     let proc_path = PathBuf::from(format!("/proc/sys/fs/inotify/{limit}"));
     let have = fleetd_infra::fs::read_regular(&proc_path)
@@ -898,12 +832,9 @@ pub fn refused(call: &str, err: Option<&std::io::Error>, limit: &str) -> String 
     format!("{call} failed: {what} (fs.inotify.{limit}={have}, counted per user across all its processes)")
 }
 
-/// What a change the watch saw is reported to. gen3 reports to the live plane (`plane.note`, `plane.lost`); the gen5
-/// resident's one wake signal is `WakePlane::notify`, so [`PlaneSink`] rings it. A test supplies its own recorder.
+/// What a change the watch saw is reported to.
 pub trait WatchSink: Send + Sync {
-    /// A named room changed (gen3 `plane.note`).
     fn note(&self, room: &str);
-    /// A room changed and nothing says which (gen3 `plane.lost`).
     fn lost(&self);
 }
 
@@ -934,15 +865,6 @@ struct WatchShared {
     chat_dir: PathBuf,
 }
 
-/// `wake.RoomWatch` (wake.py:660-786): tells the plane which room logs changed, whoever changed them. One thread and one
-/// inotify fd for every seat, so an old timer's append wakes a wait the way a post here does, and a rotation's rename is
-/// one more note. A room this fleetd wrote is noted twice, and the second look finds nothing.
-///
-/// gen5 sits on `fleetd_infra::wait::Waiter`, which owns the fd, the mask and the raw event-header unpack (the substrate's
-/// `drain_inotify` is gen3's `_events` header loop, wake.py:722-739). What is left for this class is the room NAME an event
-/// means ([`room_of`]) and the thread/lifecycle gen3's `_run`/`start`/`stop`/`drain` own. Because the substrate fuses
-/// poll+read in a single-owner `wait`, the fd is owned by the thread alone (no second reader exists, so gen3's `_reading`
-/// lock is not needed to guard a shared fd): `drain` asks that one thread for a zero-timeout pass and waits for it.
 pub struct RoomWatch {
     chat_dir: PathBuf,
     shared: Arc<WatchShared>,
@@ -971,13 +893,10 @@ impl RoomWatch {
         }
     }
 
-    /// Whether the kernel's watch holds now (gen3 `plane.watched`). On gen5 this lives on the watch, because the read-side
-    /// `WakePlane` carries no such field.
     pub fn watched(&self) -> bool {
         self.shared.watched.load(Ordering::SeqCst)
     }
 
-    /// Why the watch does not hold, once it found it would not (gen3 `plane.watch_why`), else `None`.
     pub fn watch_why(&self) -> Option<String> {
         self.shared.why.lock().ok().and_then(|g| g.clone())
     }
@@ -998,8 +917,6 @@ impl RoomWatch {
         }
     }
 
-    /// `start` (wake.py:680-710): make the kernel tell this watch which room logs change. `-> whether it will.` When it
-    /// won't, a hold's expiry still walks every room, and [`watch_why`](Self::watch_why) names the refusal (never silent).
     pub fn start(&self) -> bool {
         let mut waiter = match Waiter::new(READ_BYTES) {
             Ok(w) => w,
@@ -1008,15 +925,12 @@ impl RoomWatch {
         let add_watch_err = |e: std::io::Error| {
             refused(&format!("inotify_add_watch({})", self.chat_dir.display()), Some(&e), "max_user_watches")
         };
-        // The chat dir must exist to be watched (gen3 makedirs it 0700 first, wake.py:697).
         if let Err(e) = crate::store::ensure_dir_following_dangling_link(&self.chat_dir) {
             return self.fail_start(add_watch_err(e));
         }
         if let Err(e) = waiter.watch_dir(&self.chat_dir) {
             return self.fail_start(add_watch_err(e));
         }
-        // The dm dir is watched too, but a missing one is tolerated and retried by the thread the first time a `dm` entry
-        // under the root arrives (gen3's `dm_wd` retry, wake.py:733-735).
         let _ = waiter.watch_dir(&self.chat_dir.join("dm"));
 
         if let Ok(mut g) = self.waker.lock() { *g = Some(waiter.waker()); }
@@ -1030,8 +944,6 @@ impl RoomWatch {
         true
     }
 
-    /// `stop` (wake.py:712-727): end the watch thread and close the fd (the `Waiter` is dropped with the thread). A
-    /// checkpoint (`seal`) is the plane's, not the watch's, so nothing is sealed here; the thread clears `watched` itself.
     pub fn stop(&self) {
         self.shared.watched.store(false, Ordering::SeqCst);
         self.shared.stop.store(true, Ordering::SeqCst);
@@ -1039,10 +951,6 @@ impl RoomWatch {
         self.join_thread();
     }
 
-    /// `drain` (wake.py:767-775): note every event the kernel holds now. The kernel queues a room's event inside the write
-    /// that made it, so after this a row whose append finished before the call is in the plane's stream: a wait that answers
-    /// from `since` can't miss it. The fd is the thread's, so `drain` asks that thread for a zero-timeout pass and waits for
-    /// it: the same "returning means noted" contract gen3 keeps by reading the fd under `_reading` on the caller's thread.
     pub fn drain(&self) {
         if !self.watched() { return; }
         let want = self.shared.drain_req.fetch_add(1, Ordering::SeqCst) + 1;
@@ -1073,10 +981,6 @@ impl Drop for RoomWatch {
     }
 }
 
-/// `wake._events`'s room name (wake.py:733-739): the room this directory entry means. The root dir names a room by its
-/// `*.jsonl` stem; the `dm` dir names one by `dm-<stem>`. A dotfile is never a room; a file that is not `*.jsonl` is never
-/// a room. `dm_missing` is gen3's `dm_wd < 0`: an entry named `dm` under the root then re-watches `<chat>/dm` instead of
-/// naming a room.
 pub fn room_of(dir_is_dm: bool, name: &str, dm_missing: bool) -> RoomEvent {
     if !dir_is_dm && name == "dm" && dm_missing {
         return RoomEvent::RetryDm;
@@ -1094,7 +998,6 @@ pub fn room_of(dir_is_dm: bool, name: &str, dm_missing: bool) -> RoomEvent {
 pub enum RoomEvent {
     /// The entry names this room.
     Room(String),
-    /// An entry named `dm` under the root while the dm dir is unwatched: try to watch it again (gen3's `dm_wd` retry).
     RetryDm,
     /// The entry names no room (a dotfile, a non-`.jsonl` file, a bare directory event).
     Nothing,
@@ -1102,19 +1005,14 @@ pub enum RoomEvent {
 
 fn dispatch_signals(waiter: &mut Waiter, signals: &[Signal], shared: &WatchShared, dm: &Path) {
     if note_signals(signals, shared, &shared.chat_dir, !waiter.watching(dm)) {
-        // gen3 `_events` (wake.py:744-745): a `dm` entry under the root while the dm dir is unwatched re-watches it,
-        // and notes any `*.jsonl` already written inside `dm` before the watch attached.
         watch_dm_and_note(waiter, dm, shared);
     }
 }
 
-/// The watch thread (gen3 `_run`, wake.py:777-786): wait on the kernel, note each room a signal names, note a loss on an
-/// overflow, and complete a pending `drain` before going back to waiting.
 fn run_watch(mut waiter: Waiter, shared: Arc<WatchShared>) {
     let dm = shared.chat_dir.join("dm");
     while !shared.stop.load(Ordering::SeqCst) {
         let Ok(signals) = waiter.wait(None) else {
-            // gen3 `_run`: only a failed read is `_unwatched`; a stop just returns.
             unwatched(&shared);
             return;
         };
@@ -1131,7 +1029,6 @@ fn run_watch(mut waiter: Waiter, shared: Arc<WatchShared>) {
             shared.drain_cv.notify_all();
         }
     }
-    // A stop (gen3 `_run` returning on its stop pipe): `stop` already cleared `watched`; nothing is lost.
     shared.watched.store(false, Ordering::SeqCst);
 }
 
@@ -1148,7 +1045,6 @@ fn watch_dm_and_note(waiter: &mut Waiter, dm: &Path, shared: &WatchShared) {
     }
 }
 
-/// gen3 `_unwatched` (wake.py:748-753): the watch no longer tells, so the plane stops standing for it. Only when it stood.
 fn unwatched(shared: &WatchShared) {
     if shared.watched.swap(false, Ordering::SeqCst) {
         if let Ok(mut g) = shared.why.lock() {
@@ -1158,8 +1054,6 @@ fn unwatched(shared: &WatchShared) {
     }
 }
 
-/// Note every room `signals` names, and a loss on an overflow (gen3 `_read`'s loop, wake.py:756-765). Returns whether a
-/// `dm` entry arrived under the root while the dm dir is unwatched, so the caller (who owns the fd) re-watches it.
 fn note_signals(signals: &[Signal], shared: &WatchShared, chat_dir: &Path, dm_missing: bool) -> bool {
     let mut retry_dm = false;
     let dm_dir = chat_dir.join("dm");
@@ -1225,8 +1119,6 @@ mod tests {
         fs::write(store.room_path(room), &body).unwrap();
     }
 
-    /// 12-12: the census's hint named a room twice (the owed index's room and the same standing room), and scan_rooms
-    /// listed it twice, so each pass read it twice and counted its rows twice.
     #[test]
     fn a_hint_naming_a_room_twice_lists_it_once() {
         let (dir, store) = temp_store("hint-twice");
@@ -1250,8 +1142,7 @@ mod tests {
         v.as_object().cloned().unwrap()
     }
 
-    /// 12-07 heap census: the marker offsets were held at a literal 4096 the census could not name. The bound is
-    /// `chat.wake_marks_max`: past it every kept offset goes, and the census names the key.
+    /// The bound is `chat.wake_marks_max`: past it every kept offset goes, and the census names the key.
     #[test]
     fn marker_offsets_are_held_to_chat_wake_marks_max() {
         let mut held = std::collections::HashMap::new();
@@ -1274,7 +1165,7 @@ mod tests {
     // ---- the restore marker and baseline (already-landed helpers; the tests bind them) ----
 
     #[test]
-    fn the_restore_marker_id_is_gen3s_first_twelve_hex() {
+    fn the_restore_marker_id_is_priors_first_twelve_hex() {
         assert_eq!(marker_id("rebuild"), "7af3b4f9ec7a");
     }
 
@@ -1323,14 +1214,11 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
-    // ---- delivery_line (wake.py:60-84) ----
 
     #[test]
     fn speaker_header_reads_the_owner_rail_service_label_and_peer() {
-        // gen3's harness binds chat.owner_names=['owner']; the catalog default is empty, so bind it here too.
         let (dir, store) = temp_store_with("hdr", json!({"chat.owner_names": ["owner"]}));
         let st = store.settings();
-        // gen3 run 2026-12-03: owner through his own tui door -> "" (no header).
         assert_eq!(
             speaker_header(&row(json!({"from":"owner","origin":"tui"})), &st),
             ""
@@ -1340,7 +1228,6 @@ mod tests {
             speaker_header(&row(json!({"from":"owner","origin":"tui","foreign":{"x":1}})), &st),
             crate::names::PEER_HEADER
         );
-        // gen3 run: a SENDERS subsystem label -> the service header.
         assert_eq!(
             speaker_header(&row(json!({"from":"actuator-review"})), &st),
             crate::names::SERVICE_HEADER
@@ -1355,14 +1242,11 @@ mod tests {
         let (dir, store) = temp_store_with("line", json!({"chat.act_row_chars": 1500, "chat.owner_names": ["owner"]}));
         let st = store.settings();
         let names = vec!["seat-b".to_string()];
-        // gen3 run 2026-12-03 (act_row_chars=1500), non-ask body 250 'y' -> a 250-byte clip envelope, 253 bytes with the
-        // header, and it names the read that prints it whole.
         let peer = row(json!({"id":"p1","ts":"2026-12-03T01:00:00Z","from":"alice","text":"y".repeat(250)}));
         let d = delivery_line(&peer, "", "seat-b", &names, &st);
         assert_eq!(d.len(), 253, "the 200-byte clip plus the header spends it: {d:?}");
         assert!(d.ends_with("\u{2026} [fleet chat read --id p1 --full]"), "{d:?}");
         assert!(d.contains(crate::names::PEER_HEADER));
-        // A true [ACT] ask of seat-b carries up to act_row_bytes (1500), not the 200 clip: gen3 run -> 1553 bytes.
         let act = row(json!({"id":"a1","ts":"2026-12-03T01:00:00Z","from":"alice","text":format!("@seat-b [ACT] {}", "x".repeat(2000))}));
         let da = delivery_line(&act, "", "seat-b", &names, &st);
         assert_eq!(da.len(), 1553, "an ask arrives whole: {da:?}");
@@ -1386,11 +1270,9 @@ mod tests {
         let _ = fs::remove_dir_all(&dir2);
     }
 
-    // ---- room_of mirrors gen3 _events (wake.py:722-739) ----
 
     #[test]
     fn room_of_names_the_room_a_directory_entry_means() {
-        // gen3 _events run 2026-12-03: root "main.jsonl" -> "main"; root dotfile / non-jsonl -> none; dm "seat-a.jsonl" -> "dm-seat-a".
         assert_eq!(room_of(false, "main.jsonl", false), RoomEvent::Room("main".into()));
         assert_eq!(room_of(false, ".roster.json", false), RoomEvent::Nothing);
         assert_eq!(room_of(false, "notes.txt", false), RoomEvent::Nothing);
@@ -1400,7 +1282,6 @@ mod tests {
         assert_eq!(room_of(false, "dm", false), RoomEvent::Nothing);
     }
 
-    // ---- _clean / _furthest / quiet_since_join / _joined_at / _born_after_join (wake.py:849-962) ----
 
     #[test]
     fn clean_drops_only_the_transient_held_and_done() {
@@ -1414,7 +1295,6 @@ mod tests {
     #[test]
     fn joined_of_reads_a_stamped_join_and_refuses_a_bool() {
         let r = row(json!({"runtime_sessions":{"s1":{"joined_at":1700000000.0},"s2":{"joined_at":true}}}));
-        // gen3 run 2026-12-03: 1700000000.0 for a float; None for a bool; None for a session the row does not keep.
         assert_eq!(joined_of(Some(&r), Some("s1")), Some(1700000000.0));
         assert_eq!(joined_of(Some(&r), Some("s2")), None);
         assert_eq!(joined_of(Some(&r), Some("sX")), None);
@@ -1475,7 +1355,6 @@ mod tests {
         ));
         let store = ChatStore::new(dir.join("chat"), &dir);
         store.ensure_dirs().unwrap();
-        // A roster with a join stamp at 2026-12-02.
         write_roster(&store, json!({"seat-b": {"joined":"2026-12-02T00:00:00Z"}}));
         write_room(&store, "born", &[json!({"id":"b1","ts":"2026-12-04T00:00:00Z","from":"x","text":"a"})]);
         assert!(born_after_join(&store, "born", "seat-b"), "first row after the join");
@@ -1510,7 +1389,6 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
-    // ---- init_cursor / _init_held (wake.py:1108-1173) ----
 
     #[test]
     fn init_cursor_baselines_at_the_end_and_returns_false() {
@@ -1519,7 +1397,6 @@ mod tests {
             json!({"id":"m1","ts":"2026-12-03T01:00:00Z","from":"alice","text":"one"}),
             json!({"id":"m2","ts":"2026-12-03T01:00:01Z","from":"bob","text":"two"}),
         ]);
-        // gen3 run 2026-12-03: a fresh session with no carried position baselines at the end and returns false.
         let inherited = init_cursor(&store, "main", "seat-b", Some("s1"), false, None).unwrap();
         assert!(!inherited, "a baselined-at-end position means the backlog does not flood it");
         let cur = crate::cursor::checked(&store, "main", "seat-b", Some("s1"), false).0.unwrap();
@@ -1545,7 +1422,6 @@ mod tests {
             serde_json::to_vec(&json!({"dev":st.dev(),"ino":st.ino(),"off":40,"rid":"a1","active":true,"base":0})).unwrap(),
         )
         .unwrap();
-        // gen3 run 2026-12-03: the carried position (off 40, rid a1) is inherited and the call returns true.
         let inherited = init_cursor(&store, "r", "seat-b", Some("s9"), false, None).unwrap();
         assert!(inherited, "a carried position is an inheritance");
         let cur = crate::cursor::checked(&store, "r", "seat-b", Some("s9"), false).0.unwrap();
@@ -1558,8 +1434,6 @@ mod tests {
 
     #[test]
     fn init_cursor_carries_a_further_position_over_an_existing_one() {
-        // gen3 wake.py:1108-1113: an existing position stands, and `carried` is further than it, so the carried position is
-        // inherited (delivery and wake) and the seat's own cursor is moved too — this is the branch `further()` decides.
         let (dir, store) = temp_store("init-further");
         write_room(&store, "r", &[
             json!({"id":"a1","ts":"2026-12-03T01:00:00Z","from":"x","text":"a".repeat(10)}),
@@ -1581,7 +1455,6 @@ mod tests {
             serde_json::to_vec(&json!({"dev":st.dev(),"ino":st.ino(),"off":0,"rid":null,"active":true,"base":0})).unwrap(),
         )
         .unwrap();
-        // gen3 run 2026-12-03: the carried end (off len) is further than s9's own start, so it is inherited and the call is true.
         let inherited = init_cursor(&store, "r", "seat-b", Some("s9"), false, None).unwrap();
         assert!(inherited, "a carried position further than the existing one is an inheritance");
         let cur = crate::cursor::checked(&store, "r", "seat-b", Some("s9"), false).0.unwrap();
@@ -1604,7 +1477,6 @@ mod tests {
         // A join stamped in the past; the room was written after it, so it stands at its end (all of it owed).
         write_roster(&store, json!({"seat-b": {"joined":"2026-12-02T00:00:00Z","runtime_sessions":{"s1":{"joined_at":1796300000.0}}}}));
         assert_eq!(joined_at(&store, "seat-b", Some("s1")), Some(1796300000.0));
-        // gen3 run 2026-12-03: a native join places the room where it stood at the join and returns true.
         let inherited = init_cursor(&store, "rj", "seat-b", Some("s1"), false, None).unwrap();
         assert!(inherited, "a join-placed position is an inheritance");
         let cur = crate::cursor::checked(&store, "rj", "seat-b", Some("s1"), false).0.unwrap();
@@ -1646,7 +1518,6 @@ mod tests {
 
     #[test]
     fn refused_names_the_per_user_limit_it_counts_against() {
-        // gen3 _refused (wake.py:649-657): the words name the limit and that it is counted per user across processes.
         let err = std::io::Error::from_raw_os_error(libc_enoent());
         let text = refused("inotify_init1", Some(&err), "max_user_instances");
         assert!(text.contains("fs.inotify.max_user_instances="), "{text:?}");
@@ -1734,8 +1605,6 @@ mod tests {
 
     #[test]
     fn a_dm_dir_made_after_start_is_watched_and_a_stop_loses_nothing() {
-        // gen3 `_events` (wake.py:744-745): with no dm dir at start, the `dm` entry's arrival under the root re-watches it,
-        // so a DM room written afterwards is noted. gen3 `_run` returns on stop without `_unwatched`: a stop is no loss.
         let (dir, _store) = temp_store("watch-dm-late");
         let chat = dir.join("chat");
         // temp_store makes chat/dm; this case starts without it.

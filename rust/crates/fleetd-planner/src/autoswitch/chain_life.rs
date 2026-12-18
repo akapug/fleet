@@ -41,9 +41,8 @@ impl Pass<'_> {
             // Independent receipts: retry a held phone delivery without repeating the private chat row.
             let notice = notices.entry(email).or_insert_with(|| json!({}));
             if !notice.is_object() { *notice = json!({}); }
-            // A chain warned as expiring that then dies is a new, worse state: the warning is said again once (12-14:
-            // a spare warned "expiring" died silently with its week about to reset). A notice kept from before the
-            // status was recorded reads as the expiring one it most likely was.
+            // A chain warned as expiring that then dies is a new, worse state: the warning is said again once. A notice kept
+            // from before the status was recorded reads as the expiring one it most likely was.
             let said = notice.get("status").and_then(Value::as_str).unwrap_or("expiring");
             if said != status {
                 if status == "dead" { notice["posted"] = json!(false); notice["paged"] = json!(false); }

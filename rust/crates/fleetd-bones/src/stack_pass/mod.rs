@@ -1,5 +1,3 @@
-//! Bones stack, boxweight weigh, stack breaches, residents, and sensors passes
-//! (Gen3 `fleetd/bones/{stack,stack_breaches,residents,sensors}.py` and `fleetd/boxweight.py`).
 
 pub mod acceptq;
 pub mod births;
@@ -10,6 +8,7 @@ pub mod hub;
 pub mod layers;
 pub mod look;
 pub mod rise;
+pub mod runway;
 pub mod stall;
 pub mod view;
 pub mod wake;
@@ -84,7 +83,6 @@ pub fn lowest_phrase(lowest: Option<&LayerRow>, now: Option<f64>) -> Option<Stri
     lowest.map(|r| format!("lowest broken: {}: {}", r.layer, broken_reading(r, now)))
 }
 
-// -- Boxweight per-property weigh & unread-unknown rules (fleetd/boxweight.py + stack.py) ---------------------------
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PropValue {
@@ -120,7 +118,6 @@ pub fn prop_file(property: &str) -> &'static str {
     match property { "CPUWeight" => "cpu.weight", "IOWeight" => "io.weight", "MemoryHigh" => "memory.high", _ => "unknown" }
 }
 
-/// Judge ONE cgroup property alone (Gen3 `boxweight.judge`).
 pub fn boxweight_judge(want: Option<u64>, now: &PropValue) -> PropJudge {
     let Some(w) = want else { return PropJudge::Ok };
     match now {
@@ -131,7 +128,6 @@ pub fn boxweight_judge(want: Option<u64>, now: &PropValue) -> PropJudge {
     }
 }
 
-/// Whole line state from per-property judgements (Gen3 `boxweight.line_state`): `Off` > `Unknown` > `Ok`.
 pub fn boxweight_line_state(judged: &[JudgedProp]) -> PropJudge {
     let mut has_unknown = false;
     for j in judged {
@@ -152,8 +148,6 @@ pub fn boxweight_off_assignments(judged: &[JudgedProp]) -> Vec<String> {
     }).collect()
 }
 
-/// Gen3 `boxweight.pane_judged`: a pane slice's line, `want` (its one weight, memory.high bytes or None) against `now`
-/// (cpu.weight, io weight, memory.high) as read. A cpu.weight that did not read is UNREAD here.
 pub fn pane_judged(want: (u64, Option<u64>), now: (PropValue, PropValue, PropValue)) -> Vec<JudgedProp> {
     let ((weight, want_high), (cpu, io, high)) = (want, now);
     let cpu_val = match cpu { PropValue::Absent => PropValue::Unread, other => other };
@@ -178,10 +172,6 @@ pub fn tool_state(want_high: Option<u64>, want_io: Option<u64>, high: &PropValue
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PaneSliceReading {
     pub name: String, pub want: u64, pub cpu: PropValue, pub io: PropValue,
-    /// The slice's `memory.high` as read (gen3 2b303514a63e fleetd/boxweight.py `memory_high`: bytes, max, or Unread when
-    /// the file does not read), and the bytes it should hold: gen3 `pane_high`, `box_weight.pane_memory_high_gb` GiB
-    /// (default 32) times 2^30, None when that setting is 0, so no line is judged. The stack look reads both
-    /// (`look::sample_pane_slices`).
     pub memory_high: PropValue, pub want_high: Option<u64>,
 }
 
@@ -191,7 +181,6 @@ pub(crate) fn judged_rows(name: &str, judged: &[JudgedProp], state: PropJudge) -
         .collect()
 }
 
-/// Hub item `pane slice weight` (Gen3 `stack.pane_slice_items`).
 pub fn pane_slice_items(look_s: f64, read_at: f64, slices: &[PaneSliceReading], now: f64) -> Vec<StackItem> {
     if slices.is_empty() { return Vec::new(); }
     if now - read_at > 4.0 * look_s {
@@ -214,14 +203,12 @@ pub fn pane_slice_items(look_s: f64, read_at: f64, slices: &[PaneSliceReading], 
     }
     let ok_text = slices.iter().map(|s| {
         let io_part = match s.io { PropValue::Num(v) => format!(" io.weight {v}"), _ => String::new() };
-        // Gen3 names the memory.high only where a line is asked for and the file read.
         let high_part = match (&s.want_high, &s.memory_high) {
             (None, _) | (_, PropValue::Absent) => String::new(),
             (Some(_), high) => format!(" memory.high {}", high.show()),
         };
         format!("{} cpu.weight {}{io_part}{high_part}", s.name, s.cpu.show())
     }).collect::<Vec<_>>().join(", ");
-    // Gen3 2b303514a63e: no io controller delegated is said, never a silent skip.
     let io_unread = if slices.iter().all(|s| s.io == PropValue::Absent) {
         "; io.weight UNKNOWN: the user manager has no io controller delegated, so the io weight binds nothing here"
     } else { "" };
@@ -244,7 +231,6 @@ fn few(rows: &[String]) -> String {
     if rows.len() > 5 { format!("{head} and {} more", rows.len() - 5) } else { head }
 }
 
-/// Hub item `tool scope line` (Gen3 `stack.tool_scope_items`).
 pub fn tool_scope_items(look_s: f64, read_at: f64, want_high: Option<u64>, want_io: Option<u64>, scopes: &[ToolScopeReading], now: f64) -> Vec<StackItem> {
     if scopes.is_empty() { return Vec::new(); }
     if now - read_at > 4.0 * look_s {
@@ -278,7 +264,6 @@ pub fn tool_scope_items(look_s: f64, read_at: f64, want_high: Option<u64>, want_
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum WeighDecision { Ok, RetryUnknown(String), WriteOff(Vec<String>) }
 
-/// Decide the runtime weigh action for one unit (Gen3 `stack._mount_weigh` `weigh`).
 pub fn evaluate_weigh(name: &str, judged: &[JudgedProp]) -> WeighDecision {
     match boxweight_line_state(judged) {
         PropJudge::Ok => WeighDecision::Ok,
@@ -287,7 +272,6 @@ pub fn evaluate_weigh(name: &str, judged: &[JudgedProp]) -> WeighDecision {
     }
 }
 
-/// The cgroup files of a judged line that did not read: "io.weight does not read" (gen3 stack.py `_unread`).
 pub(crate) fn unread_files(judged: &[JudgedProp]) -> String {
     let files: Vec<&str> = judged.iter().filter(|j| boxweight_judge(j.want, &j.now) == PropJudge::Unknown).map(|j| prop_file(j.property)).collect();
     format!("{} {} not read", files.join(" and "), if files.len() > 1 { "do" } else { "does" })
@@ -315,8 +299,6 @@ pub fn upper_p99(hist: &BTreeMap<u64, f64>, count: u64, bin_ms: u64) -> Option<u
 #[derive(Clone, Debug, Default)]
 pub struct HistGroup { pub count: u64, pub hist: BTreeMap<u64, f64>, pub p99_ms: Option<u64>, pub p99_censored: bool }
 
-/// One front's window group: the steady calls it answered (and handed back) in the last `window_s` seconds (gen3
-/// `fleetd/hooks/tail.py` Meter._window, `tailmeter.rs` FrontTail). Absent on a front that keeps no window ring.
 #[derive(Clone, Debug, Default)]
 pub struct HistWindow { pub window_s: f64, pub answered: HistGroup, pub handed_back: HistGroup }
 
@@ -332,7 +314,6 @@ pub struct NativeFronts {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BothFrontsResult { pub count: u64, pub p99_ms: Option<u64>, pub p99_censored: bool, pub line: String }
 
-/// Steady hook walls across both fronts (Gen3 `stack.both_fronts`).
 pub fn both_fronts(python_steady: Option<&HistGroup>, python_bin_ms: Option<u64>, native: &NativeFronts) -> Result<BothFrontsResult, String> {
     if let Some(err) = &native.error { return Err(format!("native front unread: {err}")); }
     if let (Some(age), Some(win)) = (native.age_s, native.start_window_s) {
@@ -704,7 +685,6 @@ pub fn fab_items(settings: &FabSettings, summary: Option<&FabSummary>, read_at: 
     ]
 }
 
-/// What the front's store opening recorded at this fleetd's start (gen3 `Store.opening`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct StoreOpening {
     pub steps_used: u64,
@@ -714,11 +694,6 @@ pub struct StoreOpening {
     pub max_pages: i64,
 }
 
-/// Hub items `store opening steps` and `store pages` (Gen3 `fleetd/bones/stack.py store_items`).
-///
-/// The pages read are live pages (`pages - free_pages`), because writes reuse free pages before
-/// the database file grows (gen3 hotfix 4f60adbbaa69). Returns empty when `opening` is absent or
-/// either `steps_budget` or `max_pages` is zero.
 pub fn store_items(
     opening: Option<StoreOpening>,
     steps_bar_pct: f64,

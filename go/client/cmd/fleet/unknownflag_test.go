@@ -1,9 +1,5 @@
 package main
 
-// A served verb never ignores a flag it does not know (`fleet chat meld standing PEER --say TEXT` exited 0 and dropped the text).
-// The verbs whose words fleetd parses are walked in tests/fleetd/test_unknown_flag_refused.py; these are the ones this client
-// parses itself (its CLIENT_PARSED, less fabc's). Each, given a made-up flag, refuses with exit 2 naming the flag before it
-// reaches any service, or, for a spelling this tree has not taken, answers that spelling not in fleet 0.1 yet, naming the flag.
 
 import (
 	"strings"

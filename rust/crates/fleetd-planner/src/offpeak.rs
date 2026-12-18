@@ -1,14 +1,7 @@
-//! `fleetd tick offpeak` (gen3 fleetd/offpeakverb.py). A paid provider spends only outside its vendor's peak.
-//!
 //! `--apply` writes `disabled: true  # fleet offpeak gate` into each gated provider block while the window is closed
 //! and removes only that line when it opens. A block already right is not rewritten. An operator's own unmarked
 //! `disabled:` line is never removed or doubled. A close needs no clock proof. An open does: a vendor clock that
 //! cannot be proved leaves the block CLOSED and the pass exits 2.
-//!
-//! The vendor's HTTPS Date read (gen3 `_vendor_date`: one bounded HEAD of the vendor's clock URL, its `Date` header
-//! read as an RFC 2822 instant) is here: `curl -q` under the bound `offpeak.clock_timeout_s`, the vendor→URL map from
-//! `offpeak.clock_urls`. An open with no proved clock — unreachable, an error status with no `Date`, or a `Date` that
-//! does not parse — takes gen3's own answer and stays closed, exit 2. A test can also pass the vendor's epoch.
 
 use fleetd_infra::fs::{read_no_follow, replace_atomic, ReplaceOptions};
 use serde_json::{json, Map, Value};
@@ -43,9 +36,6 @@ const REQUIRED: [&str; 6] = [
 ];
 const CATALOG: &str = include_str!("../../fleetd-housekeeping/src/settings/proxy-address.json");
 
-/// `fleet offpeak ...` on `cli.run` (gen3 fleetd/seats/ops.py:1158-1164, `offpeakverb.serve(home, args)` over this
-/// duty's estate), under cli.run's `as_help` (ops.py:1242, verbs.py:110-122): a help word turns the refusal it earns into
-/// its lines on stdout, exit 0, each cut to its `usage:` where it carries one. The timer's pass is the same body.
 pub fn verb(root: &Path, words: &[String]) -> fleetd_infra::duty::CliAnswer {
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -676,14 +666,7 @@ fn describe(window: &Value) -> String {
     )
 }
 
-/// gen3 `CLOCK_URLS`: the vendor clocks an OPEN gate is proved against. gen3 holds this as a module constant, so the
-/// port does too; an `offpeak.clock_urls` override (a JSON object, vendor → URL) replaces it whole, and a deployment
-/// that runs no outbound read sets `{}` and then every open stays closed with "no vendor clock URL declared".
 const CLOCK_URLS: &[(&str, &str)] = &[("deepseek", "https://api.deepseek.com/user/balance")];
-/// gen3 `CLOCK_TIMEOUT_S`: the bound one HEAD runs under, kept as the last-resort fallback for a pass whose catalog
-/// cannot be read. The live value is `offpeak.clock_timeout_s` (proxy-address.json, default the same gen3 5), read by
-/// `Clock::from_settings` and adjustable as a settings write. `offpeak.timeout_s` is a different number (the whole pass'
-/// systemd wall).
 const CLOCK_TIMEOUT_S: i64 = 5;
 
 /// The vendor clock's configuration: the vendor→URL map an open is proved against and the bound its HEAD runs under.
@@ -753,7 +736,6 @@ fn clock_error(window: &Value, now: f64, proven: Option<f64>, clock: &Clock) -> 
     None
 }
 
-/// gen3 `_vendor_date`: the vendor's `Date` epoch from one bounded, credentialless HEAD, or why there is none.
 fn vendor_date(vendor: &str, clock: &Clock) -> Result<f64, String> {
     vendor_date_with_curl(vendor, clock, "curl")
 }
@@ -831,9 +813,6 @@ fn vendor_date_with_curl(vendor: &str, clock: &Clock, curl_exe: &str) -> Result<
     }
 }
 
-/// CPython `email.utils.parsedate_to_datetime(header).timestamp()` for an HTTP `Date`, as gen3 reads it:
-/// `[Day,] DD Mon YYYY HH:MM[:SS] ZONE`. None where Python raises or answers a naive datetime (`-0000`, no zone),
-/// which offpeakverb.py reads as malformed.
 fn parse_http_date(header: &str) -> Option<f64> {
     let mut words: Vec<&str> = header.split_whitespace().collect();
     if words
@@ -907,7 +886,6 @@ fn valid_civil_date(y: i64, m: u32, d: u32) -> bool {
         && fleetd_infra::time::civil_from_days(fleetd_infra::time::days_from_civil(y, m, d)) == (y, m, d)
 }
 
-/// gen3 `_TOP`: a top-level key is `^[A-Za-z0-9][A-Za-z0-9_-]*:` at the start of a line, value or not.
 fn top_key(line: &str) -> Option<String> {
     let bytes = line.as_bytes();
     if bytes.first().is_none_or(|c| !c.is_ascii_alphanumeric()) {
@@ -1099,18 +1077,12 @@ mod tests {
         }
     }
 
-    /// The declared `offpeak.clock_timeout_s` is load-bearing, not decorative. `catalog_int` reads the shipped catalog's
-    /// declared default — not the compiled `CLOCK_TIMEOUT_S` literal — so a change to the catalog default moves what this
-    /// reader binds. Proven two ways at the time of writing: with the catalog default temporarily set to 7 an unconfigured
-    /// `Clock::from_settings` read 7 (and with it restored to 5, read 5), the arm that fails if the read ignored the
-    /// catalog and stayed on the literal. An override of the key moves the bound too, so a deployment can widen or
-    /// tighten the HEAD bound as a settings write. The concrete 5 is gen3's `CLOCK_TIMEOUT_S` (fleetd/offpeakverb.py:50),
-    /// pinned here so a drift from the ported value is named.
+    /// The declared `offpeak.clock_timeout_s` is load-bearing, not decorative.
     #[test]
     fn the_declared_clock_timeout_is_what_the_reader_uses() {
         let declared = catalog_int("offpeak.clock_timeout_s")
             .expect("the shipped catalog declares offpeak.clock_timeout_s");
-        assert_eq!(declared, 5, "the catalog default is gen3's CLOCK_TIMEOUT_S (offpeakverb.py:50)");
+        assert_eq!(declared, 5, "the catalog default is prior's CLOCK_TIMEOUT_S (offpeakverb.py:50)");
 
         // No override: the reader's bound is exactly what the catalog declares (5 here; 7 under a temporary 7-catalog).
         let bare = Clock::from_settings(&crate::settings::Settings::empty());
@@ -1261,6 +1233,7 @@ nonstream-keepalive-interval: 15
             let mut stream = loop {
                 match listener.accept() {
                     Ok((stream, _)) => break stream,
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
                     Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                         if std::time::Instant::now() >= deadline {
                             return;
@@ -1282,9 +1255,6 @@ nonstream-keepalive-interval: 15
         (port, handle)
     }
 
-    /// gen3 test_offpeakverb.py `test_a_close_needs_no_clock_and_an_open_does`: the two arms the gate turns on. A clock
-    /// that cannot be proved leaves the block CLOSED and says why, exit 2 (already true on main: a regression guard); a
-    /// clock the vendor proves opens the block, removes the marked line and reports no UNKNOWN (the arm main never had).
     #[test]
     fn an_unproved_clock_keeps_the_block_closed_and_a_proved_one_opens_it() {
         let root = std::env::temp_dir().join(format!("offpeak-clock-{}", std::process::id()));

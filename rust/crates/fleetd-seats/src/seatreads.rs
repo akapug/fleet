@@ -1,16 +1,3 @@
-//! Three small reads of `fleet seat` gen3 serves and gen5 did not (sweep 12-08, beside `fleet seat show`). Nothing here
-//! writes.
-//!
-//! - **`availability <seat> [--json]`** (gen3 `fleetd/seats/seatwords.py:564-581`): the one state verdict (`fleet seat
-//!   state`, `named_seat_facts`) crossed with the seat's rest record ([`lifecycle::read_rest`]): RESTING until T, else
-//!   the verdict; an unreadable rest record is named on its own line, never omitted.
-//! - **`faces [--json]`** (gen3 `fleetd/seats/verbs.py:491-509` over `fleetd/face.py:136-141` `rows`): every claimed face,
-//!   oldest planting first, read through [`SeatsDuty::faces_now`].
-//! - **`resume-turn --show TOKEN | --status [--json]`** (gen3 `fleetd/seats/seatwords.py:483-546`): the resume state
-//!   fleetd's PreCompact and SessionStart bodies keep (`<global>/.state/resumeturn.json`, the file
-//!   `fleetd-hooks` powercompact writes under its lock): one directive whose sha256 still matches its text, marked STALE
-//!   with its age once expired, or each entry's last decision. A state file that does not read is UNKNOWN, never empty.
-//!   A non-string `mode` prints as JSON spells it where gen3 printed Python's `str` (only a list or object differ).
 
 use super::{asks_help, json_answer, named_seat_facts, not_served_flag, parse, refuse_lines, Scan, SeatsDuty};
 use crate::identity::{FaceRow, FacesRead};
@@ -22,14 +9,9 @@ use serde_json::{json, Map, Value};
 use std::io::ErrorKind;
 use std::path::Path;
 
-/// gen3 `seatwords.py:579` `availability`'s usage.
 const AVAILABILITY_USAGE: &str = "usage: fleet seat availability <seat> [--json]";
-/// gen3 `verbs.py:475` `FACES_USAGE` (two lines).
 const FACES_USAGE: &str = "usage: fleet seat faces [--json]\nEvery claimed face: seat, face, when planted, and the session that planted it.";
 
-/// `fleet seat availability <seat> [--json]` (gen3 `seatwords.py:564-581`): whether the seat can hold work now. The verdict
-/// is `fleet seat state`'s own (`named_seat_facts`); the rest record is [`lifecycle::read_rest`], the reader every rest
-/// consumer uses.
 pub(super) fn availability(duty: &SeatsDuty, rest: &[String]) -> CliAnswer {
     let (words, flags) = match parse(rest, &["--json"]) {
         Scan::Help => return CliAnswer::refuse(2, AVAILABILITY_USAGE.into()),
@@ -58,10 +40,6 @@ pub(super) fn availability(duty: &SeatsDuty, rest: &[String]) -> CliAnswer {
     CliAnswer::out(0, lines)
 }
 
-/// `fleet seat faces [--json]` (gen3 `verbs.py:491-509`): every claimed face (a row with a non-empty face), sorted by when it
-/// was planted, then by name (`face.py:136-141` `rows`), read through [`crate::identity::faces_read`]. A missing file is nobody;
-/// a broken one refuses rather than print a partial roster. Each face is listed under the name its key's seat has now
-/// ([`SeatsDuty::faces_now`]), where gen3 printed the name of the day it was claimed.
 pub(super) fn faces(duty: &SeatsDuty, rest: &[String]) -> CliAnswer {
     let flags = match parse(rest, &["--json"]) {
         Scan::Help => return refuse_lines(2, FACES_USAGE),
@@ -100,9 +78,7 @@ pub(super) fn faces(duty: &SeatsDuty, rest: &[String]) -> CliAnswer {
     answer
 }
 
-/// gen3 `seatwords.py:105` `RESUME_TURN_USAGE`.
 const RESUME_TURN_USAGE: &str = "usage: fleet seat resume-turn --show TOKEN | --status [--json]";
-/// gen3 `seatwords.py:97-104` `RESUME_TURN_MOVED`, in its order: the first of these anywhere in the words answers.
 const RESUME_TURN_MOVED: [(&str, &str); 4] = [
     ("--nudge", "a seat is woken by a row addressed to it, through its beacon (`fab dispatch send` or `fleet chat post \
                  @<seat>`); a dead pane comes back with `fleet seat relaunch <seat>`"),
@@ -111,9 +87,6 @@ const RESUME_TURN_MOVED: [(&str, &str); 4] = [
     ("--alert", "the typed resume after a compaction is cut: a seat that parks wakes on its beacon"),
 ];
 
-/// `fleet seat resume-turn --show TOKEN | --status [--json]` (gen3 `seatwords.py:496-546`). `--show`: the one directive
-/// with that token whose digest is the sha256 of its text, with a STALE line first once its expiry has passed (or names
-/// no time). `--status`: each entry's mode, last decision and count. The other gen3 spellings name what does their job.
 pub(super) fn resume_turn(duty: &SeatsDuty, rest: &[String]) -> CliAnswer {
     let usage = || CliAnswer::refuse(2, RESUME_TURN_USAGE.into());
     if asks_help(rest) {
@@ -123,8 +96,6 @@ pub(super) fn resume_turn(duty: &SeatsDuty, rest: &[String]) -> CliAnswer {
         // A hook is fail-open: --hook-json says where its job went and never fails a session start.
         return CliAnswer::refuse(if *flag == "--hook-json" { 0 } else { 2 }, format!("fleet seat resume-turn {flag}: not in 0.1; {text}"));
     }
-    // gen3 `parse(valued=("--show",), flags=("--status", "--json"))`: a positional, an unknown flag, a --show with no value
-    // or given twice, and neither or both of --show and --status, each answer the usage.
     let (mut show, mut status, mut as_json, mut i) = (None, false, false, 0);
     while i < rest.len() {
         match rest[i].as_str() {
@@ -152,8 +123,6 @@ pub(super) fn resume_turn(duty: &SeatsDuty, rest: &[String]) -> CliAnswer {
     }
 }
 
-/// gen3 `_resume_state`: the resume state as an object; a missing file is no entries, anything else that does not read
-/// names the file and Python's exception class.
 fn resume_state(global_dir: &Path) -> Result<Map<String, Value>, String> {
     let path = global_dir.join(".state").join("resumeturn.json");
     let failed = |class: &str| format!("{} does not read ({class})", path.display());
@@ -185,7 +154,6 @@ fn py_number(value: &Value) -> Option<f64> {
     }
 }
 
-/// gen3's `--status`: every entry that is an object, by key; `-` where gen3 prints it.
 fn resume_status(doc: &Map<String, Value>, as_json: bool) -> CliAnswer {
     let mut rows: Vec<(&String, &Map<String, Value>)> = doc.iter().filter_map(|(key, entry)| Some((key, entry.as_object()?))).collect();
     rows.sort_by(|a, b| a.0.cmp(b.0));
@@ -200,7 +168,6 @@ fn resume_status(doc: &Map<String, Value>, as_json: bool) -> CliAnswer {
     }
     CliAnswer::out(0, rows.iter().map(|(key, entry)| {
         let mode = entry.get("mode").filter(|mode| truthy(mode)).map_or_else(|| "-".to_owned(), |mode| py_str(Some(mode)));
-        // gmtime's own range, years 1-9999; past it gen3 raised, so the stamp is UNKNOWN rather than a guessed year.
         let stamp = match entry.get("last_at").and_then(py_number) {
             Some(at) if (-62_135_596_800.0..253_402_300_800.0).contains(&at) => epoch_ts(at),
             Some(_) => "UNKNOWN".to_owned(),
@@ -210,8 +177,6 @@ fn resume_status(doc: &Map<String, Value>, as_json: bool) -> CliAnswer {
     }).collect())
 }
 
-/// gen3's `--show TOKEN`: the distinct (text, expiry) pairs whose token matches and whose digest is the sha256 of the text;
-/// exactly one prints, anything else is absent or ambiguous, exit 1.
 fn show_directive(doc: &Map<String, Value>, token: &str) -> CliAnswer {
     let mut found: Vec<(&str, &Value)> = Vec::new();
     for entry in doc.values() {
@@ -221,7 +186,7 @@ fn show_directive(doc: &Map<String, Value>, token: &str) -> CliAnswer {
         }
         let text = match directive.get("text") {
             Some(Value::String(text)) => text.as_str(),
-            Some(other) if truthy(other) => continue, // gen3's `.encode` raises on a text that is not one: it never matches
+            Some(other) if truthy(other) => continue,
             _ => "",
         };
         if directive.get("digest").and_then(Value::as_str) != Some(fleetd_infra::crypto::sha256_hex(text.as_bytes()).as_str()) {
@@ -257,14 +222,8 @@ fn show_directive(doc: &Map<String, Value>, token: &str) -> CliAnswer {
     CliAnswer::out(0, lines)
 }
 
-/// gen3 `fleetd/seats/doctor.py:1096` `CHECK_USAGE`.
 const CHECK_USAGE: &str = "usage: fleet seat check <seat> [--json]   (each dot the /roster page draws for the seat, with its reason; exits 0 only when every dot is ok)";
 
-/// `fleet seat check <seat> [--json]` (gen3 `doctor.py` `check_verb`, 1096-1127): the seat's dots, each with its reason,
-/// from the console roster's own read — [`SeatsDuty::seat_check_reader`], the front-bound [`crate::duty::SeatCheckFn`]
-/// over fleetd-console's `/roster` page data (`{"state","seat","row","dots","green","bad"}`). Exits 0 only when every
-/// dot is green; any red, amber or grey names itself and its reason on its own line. An unbound reader refuses naming
-/// it (the `seat learn` shape), never route_no_answer.
 pub(super) fn check(duty: &SeatsDuty, rest: &[String]) -> CliAnswer {
     let (words, flags) = match parse(rest, &["--json"]) {
         Scan::Help => return CliAnswer::refuse(2, CHECK_USAGE.into()),
@@ -307,7 +266,7 @@ pub(super) fn check(duty: &SeatsDuty, rest: &[String]) -> CliAnswer {
         for b in bad {
             let at = |i: usize| b.get(i).and_then(Value::as_str).unwrap_or("");
             let key = at(0);
-            let label = if matches!(key, "autofold" | "can_work" | "code_mode" | "last_turn") { at(1) } else { "not green" };
+            let label = if matches!(key, "carry" | "can_work" | "code_mode" | "last_turn") { at(1) } else { "not green" };
             lines.push(format!("  {key:<14} {:<7} {label}: {}", at(2), at(3)));
         }
     }
@@ -319,10 +278,7 @@ mod tests {
     use super::*;
     use std::sync::Arc;
 
-    /// `fleet seat check` went unanswered live (hooks-unanswered.jsonl, route_no_answer from a peer seat, 12-15
-    /// 02:43Z): the roster reader is the console's, bound by the front. Unbound the verb refuses naming the missing
-    /// reader; bound it answers gen3 `check_verb`'s doc — `--json` the doc at rc 0/1, text the head, one line per dot and
-    /// per not-green column.
+    /// `fleet seat check` went unanswered live: the roster reader is the console's, bound by the front.
     #[test]
     fn seat_check_refuses_unbound_and_answers_the_bound_roster_doc() {
         let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
@@ -366,14 +322,12 @@ mod tests {
         let got = check(&duty, &["seat-a".to_owned()]);
         assert_eq!((got.rc, got.lines[0].as_str()), (0, "seat-a: green - every dot is ok"), "{got:?}");
 
-        // A seat the roster did not answer refuses gen3's way: exit 3 naming the state and why.
         let unread = json!({"state": "unknown", "why": "no seat named ghost: a record, a roster row, a process or a pane would answer"});
         let duty = SeatsDuty::new(&root, &root, None);
         duty.bind_seat_check(Arc::new(move |_| unread.clone()));
         let got = check(&duty, &["ghost".to_owned()]);
         assert_eq!((got.rc, got.notes[0].as_str()), (3, "fleet seat check: unknown: no seat named ghost: a record, a roster row, a process or a pane would answer"), "{got:?}");
 
-        // gen3's usage refusals: no seat, and a flag the verb does not take.
         let got = check(&duty, &[]);
         assert_eq!((got.rc, got.notes[0].starts_with("usage: fleet seat check <seat> [--json]")), (2, true), "{got:?}");
         let got = check(&duty, &["--bogus".to_owned()]);

@@ -1,5 +1,3 @@
-//! gen3's flag check (fleetd/argv.py unknown_flag, unknown_flag_refusal, suggest): a verb refuses a long flag it does not
-//! read, before it acts, naming the nearest real one. One copy for every duty (DECISIONS 12-03 5:25am PT).
 
 /// difflib.SequenceMatcher(None, a, b).ratio() with no junk (a seat name is far below autojunk's 200).
 pub fn ratio(a: &[char], b: &[char]) -> f64 {
@@ -64,15 +62,10 @@ pub fn close_match<S: AsRef<str>>(word: &str, candidates: &[S], cutoff: f64) -> 
     best.map(|(_, x)| x.to_string())
 }
 
-/// gen3 fleetd/argv.py suggest (n=1): the nearest candidate at difflib's default cutoff (0.6) as the hint gen3 appends, or "".
 pub fn suggest<S: AsRef<str>>(word: &str, candidates: &[S]) -> String {
     close_match(word, candidates, 0.6).map(|x| format!(" — did you mean '{x}'?")).unwrap_or_default()
 }
 
-/// gen3 fleetd/argv.py:92-128 `guard_tail`: once a subverb matched, every remaining word must be a known flag. A `valued`
-/// flag takes one value that is not flag-shaped, once; trailing junk refuses naming the first junk word in Python's repr,
-/// the nearest-flag hint and the usage, before any work runs, even beside a help word; a clean tail with -h/--help is the
-/// usage. None: proceed; Some((0, usage)): the help answer; Some((2, why)): the refusal.
 pub fn guard_tail<S: AsRef<str>>(prog: &str, args: &[S], flags: &[&str], valued: &[&str], usage: &str) -> Option<(i32, String)> {
     let (mut junk, mut want_help, mut seen) = (None, false, Vec::new());
     let mut i = 0;

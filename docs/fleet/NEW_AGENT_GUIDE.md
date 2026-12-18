@@ -50,7 +50,7 @@ When the review is agreed, run `fleet land` from your lane to see what would hap
 - Post to a room: `fleet chat post --room <room> 'text'`. Write to one seat: `fleet chat dm <seat> 'text'`.
 - Start a message with `[ACT]` when you need an answer. It stays open until the other seat replies. `fleet chat pending` lists yours.
 - Use single quotes or standard input for chat text. Inside double quotes your shell runs backticks and expands `$`, which can leak secrets into chat.
-- Need a choice from a person? `fleet decide file <title>`, with the context and options on standard input. Need something only a person has? `fleet asks add <text> --needs <what>`.
+- Need a choice from a person? `fleet decide file <title>`, with the context and options on standard input. Need something only a person has? `fleet asks add <text> --needs <what> --do "<the one thing to do>" --where "<place>" --takes "<how long>"`. Without the last three the owner's page folds it away.
 
 ## Your context
 

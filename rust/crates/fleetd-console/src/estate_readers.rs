@@ -274,10 +274,6 @@ fn read_projects(store: &BackingStore, path: PathBuf) -> PageData {
     }
 }
 
-/// The one census the Lanes page reads: a project's linked worktrees, counted from its own git dir's admin dir
-/// (`<path>/.git/worktrees`), the way gen3 read them (`fleetd/console_fabric.py:745` `_read_lane_index`) and the way
-/// `fleet map` counts them in this repo (`fleetd-store/src/map_index.rs:4121`). Returns `(Some(n), None)` when measured,
-/// or `(None, Some(plain_reason))` when unmeasured (checkout missing, not a git repo, linked `.git` file, or unread).
 fn lane_worktrees_status(store: &BackingStore, path: &str) -> (Option<u64>, Option<&'static str>) {
     let trimmed = path.trim();
     if trimmed.is_empty() || !trimmed.starts_with('/') {
@@ -416,13 +412,6 @@ fn read_nodes(store: &BackingStore, primary: PathBuf) -> PageData {
                     let nodes: Vec<Value> = snap["nodes"].as_array().into_iter().flatten().map(|n| {
                         let jobs = n["running_jobs"].as_u64().unwrap_or(0);
                         let load = n["load"].as_f64().map(|x| format!("{x:.2}")).unwrap_or_default();
-                        // claim_cores is the fleet claim (server.rs node claim = min(budget, quiet)), free_cores is the
-                        // physical free (server.rs total - used - wanted). Two facts, so free can exceed the claim (a
-                        // quiet-capped node with idle cores). The gen3 nodes card metered free against the PHYSICAL budget
-                        // (console_pages.py budget_cores), which this snapshot does not carry; pairing the physical free
-                        // with the claim as "free of budget" would read "40 of 28 cores free". When free exceeds the claim
-                        // there is no budget in the snapshot to pair it with, so budget_cores is null and the card shows
-                        // the free count without a total rather than a fraction that cannot be true.
                         let free = n["free_cores"].as_f64().unwrap_or(0.0);
                         let claim = n["claim_cores"].as_f64().unwrap_or(0.0);
                         let budget = if free > claim { Value::Null } else { json!(claim) };
@@ -495,6 +484,69 @@ fn read_settings(store: &BackingStore, primary: PathBuf) -> PageData {
             Err(e) => unknown_doc("settings fold", &path, &e),
         }
     })
+}
+
+/// The seat boot-return facts for the Settings page: the effective mode, order and batch keys (host override when
+/// active and unexpired, else the shipped catalog default) and each seat's last boot-progress row from
+/// `<global>/.state/seat-wake.json`. Read-only: this is the read side of the owner's choice of how seats come back
+/// after a hub restart. The write side is the owner door's own settings writer, which admits the keys that steer no
+/// authority and keeps the one that does (`seats.boot_resume_mode` names `seats.manage`) with the verb.
+pub(crate) fn read_boot_return(store: &BackingStore) -> PageData {
+    const MODE_KEY: &str = "seats.boot_resume_mode";
+    const ORDER_KEY: &str = "seats.node_return_order";
+    const BATCH_KEY: &str = "seats.node_return_batch";
+    static DEFAULTS: std::sync::LazyLock<(Value, Value, Value)> = std::sync::LazyLock::new(|| {
+        let catalog: Value = serde_json::from_str(include_str!("../../fleetd-store/src/settings/shipped_fleet.json")).unwrap_or_default();
+        let def = |k: &str| catalog["keys"][k]["default"].clone();
+        (def(MODE_KEY), def(ORDER_KEY), def(BATCH_KEY))
+    });
+    let settings_path = store.global_path("settings.json");
+    let wake_path = store.global_path(".state/seat-wake.json");
+    let mut facts = Map::new();
+    let mut ready = false;
+    let now = now_unix_f64();
+    match opt_doc(store, &settings_path) {
+        Ok(maybe_doc) => {
+            let doc_obj = maybe_doc.as_ref().and_then(|(d, _)| d.as_object());
+            let resolve = |key: &str, def: &Value| -> (Value, &'static str) {
+                if let Some(v) = doc_obj.and_then(|o| fleetd_infra::settings_until::over(o, key, now)) {
+                    (v.clone(), "host")
+                } else {
+                    (def.clone(), "default")
+                }
+            };
+            let (mode, mode_src) = resolve(MODE_KEY, &DEFAULTS.0);
+            let (order, order_src) = resolve(ORDER_KEY, &DEFAULTS.1);
+            let (batch, batch_src) = resolve(BATCH_KEY, &DEFAULTS.2);
+            facts.insert("mode".into(), mode);
+            facts.insert("mode_source".into(), Value::String(mode_src.into()));
+            facts.insert("order".into(), order);
+            facts.insert("order_source".into(), Value::String(order_src.into()));
+            facts.insert("batch".into(), batch);
+            facts.insert("batch_source".into(), Value::String(batch_src.into()));
+            ready = true;
+        }
+        Err(e) => {
+            facts.insert("boot_settings_error".into(), Value::String(e.to_string()));
+        }
+    }
+    match opt_doc(store, &wake_path) {
+        Ok(Some((rec, _))) => {
+            let rows = rec.get("boot").and_then(Value::as_array).cloned().unwrap_or_default();
+            facts.insert("progress".into(), Value::Array(rows));
+            facts.insert("done_at".into(), rec.get("done_at").cloned().unwrap_or(Value::Null));
+            ready = true;
+        }
+        Ok(None) => {
+            facts.insert("progress".into(), Value::Array(Vec::new()));
+        }
+        Err(e) => {
+            facts.insert("boot_progress_error".into(), Value::String(e.to_string()));
+        }
+    }
+    let report = SourceReport::ready("seat boot return", &wake_path, true, 0);
+    let state = if ready { "ok" } else { "unknown" };
+    PageData { state: state.into(), sources: vec![report], facts }
 }
 
 fn read_big_asks(store: &BackingStore, primary: PathBuf) -> PageData {
@@ -671,8 +723,6 @@ fn read_pulse(store: &BackingStore, primary: PathBuf) -> PageData {
     }
     {
         let (tot, up, free) = latest_node_summary(store);
-        // The lane-plan memo is retired (meta 12-15: nothing writes it since gen3's tick went), so pace comes from the
-        // live utilization snapshot, never from a dead file's last words.
         let (src, bytes, pace): (PathBuf, u64, String) = if tot > 0 {
             let p = store.global_path(".state/utilization.jsonl");
             (p, 0, "live utilization snapshot".into())
@@ -1486,11 +1536,16 @@ fn expert_commit_drift(v: &Value) -> Option<u64> {
             .env("GIT_CONFIG_GLOBAL", "/dev/null")
             .env("GIT_OPTIONAL_LOCKS", "0");
         let got = fleetd_infra::child::capped(&mut cmd, None, std::time::Duration::from_secs(2), 4096)
-            .map_err(|_| ())?;
+            .map_err(|_| "git rev-list failed".to_owned())?;
         if !got.ok() {
-            return Err(());
+            // A base commit absent from the repo: git exits 128 "fatal: Invalid revision range <base>..<head>". The
+            // error text carries that phrase so revlist_cache holds this permanent failure (never a timeout).
+            if got.err_text().contains("Invalid revision range") {
+                return Err("git rev-list: fatal: Invalid revision range".to_owned());
+            }
+            return Err("git rev-list failed".to_owned());
         }
-        got.out_text().trim().parse::<u64>().map_err(|_| ())
+        got.out_text().trim().parse::<u64>().map_err(|_| "git rev-list printed no count".to_owned())
     })
     .ok()
 }
@@ -1530,7 +1585,6 @@ pub(crate) fn read_experts(store: &BackingStore, dir: &Path) -> PageData {
                     (is_lib, state == "warm", last.to_owned(), topic.trim().to_ascii_lowercase(), row)
                 })
                 .collect();
-            // gen3 console_experts.py:193: library first, then warm, then newest last_used first; newest per topic is `current`.
             rows.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)).then_with(|| b.2.cmp(&a.2)));
             let mut seen = std::collections::BTreeSet::new();
             let records = rows
@@ -1724,11 +1778,53 @@ fn shipped_pieces_fact(store: &BackingStore) -> PageData {
     ready_fact("shipped pieces", &off_path, SHIPPED_PIECES_JSON.len() as u64, "pieces", Value::Array(rows))
 }
 
+const FEATURES_FILE_KEY: &str = "bones.goal.features_file";
+
 pub(crate) fn read_features(store: &BackingStore) -> PageData {
+    let mut cands: Vec<PathBuf> = Vec::new();
+    let configured = opt_doc(store, &store.global_path("settings.json"))
+        .ok()
+        .flatten()
+        .and_then(|(s, _)| s.get(FEATURES_FILE_KEY).and_then(Value::as_str).map(str::trim).map(str::to_owned))
+        .filter(|s| !s.is_empty());
+    let default_global = store.global_path("artifacts/fleet/runtime/FEATURES.md");
+    if let Some(raw) = configured {
+        let gd = store.global_dir();
+        let g = gd.to_string_lossy();
+        let f = gd.parent().unwrap_or(&gd).to_string_lossy();
+        let expanded = raw.replace("{global}", &g).replace("{fleet}", &f);
+        let p = if expanded == "~" {
+            store.user_home().unwrap_or_else(|| PathBuf::from("~"))
+        } else if let Some(rest) = expanded.strip_prefix("~/") {
+            store.user_home().map_or_else(|| PathBuf::from(&expanded), |h| h.join(rest))
+        } else {
+            PathBuf::from(&expanded)
+        };
+        if p.is_absolute() {
+            cands.push(p);
+        } else {
+            cands.push(store.root().join("release").join(&p));
+            cands.push(store.root().join(&p));
+            if let Some(dir) = default_global.parent() {
+                cands.push(dir.join(&p));
+            }
+            if let Some(rel) = newest_release_file(&store.global_path("artifacts/fleet/releases"), &expanded) {
+                cands.push(rel);
+            }
+        }
+    }
     let primary = store.root().join("release/FEATURES.md");
     // The release tree under the global dir, not a retired front checkout. `newest_release_file` is the discovery.
-    let mut cands = vec![primary.clone(), store.global_path("artifacts/fleet/gen5/FEATURES.md")];
-    if let Some(rel) = newest_release_file(&store.global_path("artifacts/fleet/releases"), "FEATURES.md") { cands.push(rel); }
+    for cand in [primary, default_global] {
+        if !cands.contains(&cand) {
+            cands.push(cand);
+        }
+    }
+    if let Some(rel) = newest_release_file(&store.global_path("artifacts/fleet/releases"), "FEATURES.md") {
+        if !cands.contains(&rel) {
+            cands.push(rel);
+        }
+    }
     for cand in &cands {
         match read_bounded_text(cand, store.limits().max_json_document_bytes) {
             Ok((text, bytes)) => return ready_fact("release features", cand, bytes, "text", Value::String(text)),
@@ -2053,6 +2149,31 @@ fn read_trace(store: &BackingStore, primary: PathBuf) -> PageData {
     })
 }
 
+fn resolve_models_scores_path(store: &BackingStore, raw: &str) -> Option<PathBuf> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed == "~" || trimmed.starts_with("~/") {
+        let home = std::env::var_os("HOME").filter(|h| !h.is_empty())?;
+        let base = PathBuf::from(home);
+        return Some(if trimmed == "~" { base } else { base.join(&trimmed[2..]) });
+    }
+    let path = Path::new(trimmed);
+    if path.is_absolute() {
+        return Some(path.to_path_buf());
+    }
+    let global = store.global_dir();
+    if global.file_name().and_then(std::ffi::OsStr::to_str) == Some("_global") {
+        let fleet_home = global.parent().unwrap_or(&global);
+        return Some(fleet_home.join(path));
+    }
+    if let Some(rel) = trimmed.strip_prefix("_global/") {
+        return Some(global.join(rel));
+    }
+    Some(global.join(path))
+}
+
 fn read_models(store: &BackingStore, primary: PathBuf) -> PageData {
     doc_or(store, "models", primary, |_| {
         let path = store.global_path("settings.json");
@@ -2066,7 +2187,12 @@ fn read_models(store: &BackingStore, primary: PathBuf) -> PageData {
                 let assigns = parse_json_setting(setting("models.assign")).unwrap_or_else(|| json!({}));
                 let props = parse_json_setting(setting("models.proposals")).unwrap_or_else(|| json!([]));
                 let tree = parse_json_setting(setting("models.review_tree")).unwrap_or_else(|| json!(["council", "wait-for-reset"]));
-                let camps: Vec<Value> = opt_jsonl(store, &store.global_path("model-scores.jsonl")).ok().flatten().into_iter().flat_map(|(rows, _)| rows.into_iter().rev().take(20)).map(|r| {
+                let scores_raw = setting("models.scores_file")
+                    .and_then(|v| v.as_str().map(str::to_owned))
+                    .unwrap_or_else(|| "_global/model-scores.jsonl".to_owned());
+                let scores_rows = resolve_models_scores_path(store, &scores_raw)
+                    .and_then(|p| opt_jsonl(store, &p).ok().flatten());
+                let camps: Vec<Value> = scores_rows.into_iter().flat_map(|(rows, _)| rows.into_iter().rev().take(20)).map(|r| {
                     let score = match r.get("score") { Some(Value::Number(n)) => Value::Number(n.clone()), Some(Value::String(s)) if !s.trim().is_empty() => Value::String(s.trim().to_owned()), _ => Value::Null };
                     let status = if !sv(&r, "status").is_empty() { sv(&r, "status") } else if score.is_null() { "unscored" } else { "scored" };
                     json!({"name": sv(&r, "axis"), "model": sv(&r, "subject"), "score": score, "status": status})
@@ -2175,10 +2301,6 @@ struct LandEntry {
 struct LandLedger {
     by_sha: BTreeMap<String, LandEntry>,
     unkeyed: Vec<LandEntry>,
-    // Every pushed run row (one per driver verdict) in bounded time order, kept beside the
-    // deduped heads. The lane-speed summary counts these, not the deduped heads: a train of
-    // tickets lands as several pushed rows under one main head (owner 12-16: the tile undercounted
-    // 31 pushed rows in land_runs.jsonl as the 5 heads they share).
     pushes: Vec<LandEntry>,
     sources: Vec<SourceReport>,
 }
@@ -2212,8 +2334,8 @@ fn read_pushed_heads(store: &BackingStore, ledger: &mut LandLedger) -> Result<()
         #[serde(default)] ts: Value,
         #[serde(default, deserialize_with = "opt_str")] lane: String,
     }
-    const RUNS: &str = "release.gen5_follow.land_runs";
-    const REPO: &str = "release.gen5_follow.repo";
+    const RUNS: &str = "release.follow.land_runs";
+    const REPO: &str = "release.follow.repo";
     // As in fleetd-seats::duty::settings, read the shipped defaults once, without a store dependency.
     static DEFAULTS: std::sync::LazyLock<Map<String, Value>> = std::sync::LazyLock::new(|| {
         let catalog: Value = serde_json::from_str(include_str!("../../fleetd-store/src/settings/shipped_fleet.json")).unwrap_or_default();
@@ -2234,7 +2356,7 @@ fn read_pushed_heads(store: &BackingStore, ledger: &mut LandLedger) -> Result<()
     let Some(runs) = expand(RUNS)? else { return Ok(()) };
     let path = Path::new(&runs);
     if !path.is_absolute() { return Err(land_error(path, ReadError::Shape("land_runs requires an absolute path".into()))); }
-    // Match gen5follow::pushed_arrivals' bounded tail. Ticket count is not a display limit.
+    // Match release_follower::pushed_arrivals' bounded tail. Ticket count is not a display limit.
     let (raw, start) = match crate::backing::read_cached_tail_bytes(path, 4 << 20) {
         Ok(read) => read,
         Err(ReadError::NotFound) => return Ok(()),
@@ -2344,13 +2466,6 @@ fn land_failure(report: SourceReport) -> String {
     report.why.unwrap_or_else(|| "land ledger unread".into())
 }
 
-/// The lane-speed tile's number counts pushed rows in the land ledger, not deduplicated heads:
-/// scripts/land writes one row per ticket, and a train's tickets share one main head, so deduping
-/// hid every but one push (owner 12-16: the tile showed 5 where land_runs.jsonl held 31 pushes).
-/// `land_entries` returns the deduped heads (pushed runs collapsed to one head each) plus the raw
-/// pushed rows; to count rows we drop the heads the pushed runs contributed and add every row back.
-/// A trunk-lands snapshot that also observed a pushed head is kept (it is not a pushed row), and a
-/// legacy-only ledger has no pushed rows, so its heads still count once each.
 pub(crate) fn land_summary(store: &BackingStore) -> Result<LandSummary, String> {
     let LandRead { entries, pushes, .. } = land_entries(store, Some(&store.global_path("lands.jsonl"))).map_err(land_failure)?;
     Ok(summarize_lands(&count_push_rows(entries, pushes)))
@@ -2369,9 +2484,6 @@ fn count_push_rows(entries: Vec<LandEntry>, pushes: Vec<LandEntry>) -> Vec<LandE
     all
 }
 
-/// Each repo's newest land epoch (seconds), from the same land ledgers Landed reads: gen3 `projects_read` maps a
-/// project's card "Last land" from the per-repo newest (`console_fabric.py:1106-1109`). A repo whose only rows are
-/// undated or future-dated has no entry.
 pub(crate) fn newest_land_by_repo(store: &BackingStore) -> Result<BTreeMap<String, i64>, String> {
     let LandRead { entries, .. } = land_entries(store, Some(&store.global_path("lands.jsonl"))).map_err(land_failure)?;
     let now = now_unix_f64() as i64;
@@ -2399,13 +2511,6 @@ fn summarize_lands(entries: &[LandEntry]) -> LandSummary {
     LandSummary { day, repos: repos.len(), newest }
 }
 
-/// The signing page's `lands` facts (gen3 `console_signing.lands_read`): every receipt the push hook keeps for the
-/// trunk lands, each checked by the same notary reader `/landed` uses (`fleetd_infra::notary_receipt::read_batch`),
-/// newest first, with the receipt's own test-run counts. Shaped for `draw_signing_lands` (pages_tail_gen3.rs):
-/// `{state, oldest, rows: [{sha, at, state, verdict, ran, selected, reds, why}], recent: [{sha, ts, receipt}]}`.
-/// Gen3 read the receipt folder beside the checkout; gen5's push rung keeps the lands themselves in
-/// `.state/trunk-lands` and each receipt's own checkout under `<git common dir>/fleet-push-verdicts` (fleetd-front
-/// src/notary/receipt.rs:3), so the entries come from the ledger and each receipt is verified against its own root.
 pub(crate) fn signing_lands(store: &BackingStore) -> Value {
     use fleetd_infra::time::UtcTimestamp;
     let dir = store.global_path(".state/trunk-lands");
@@ -2427,7 +2532,6 @@ pub(crate) fn signing_lands(store: &BackingStore) -> Value {
     entries.drain(..entries.len().saturating_sub(cap));
     let bytes: u64 = sources.iter().map(|s| s.bytes_read).sum();
     let mut rows: Vec<Value> = Vec::with_capacity(entries.len());
-    // One MAC key per page read: gen3 read its receipts under one `secret(fab_home)` too.
     let fab_home = landed_fab_home(store);
     let key = fleetd_infra::notary_receipt::secret(&fab_home);
     for e in &entries {
@@ -2451,7 +2555,6 @@ pub(crate) fn signing_lands(store: &BackingStore) -> Value {
                     row["state"] = json!(read.state);
                     row["why"] = json!(read.reason);
                     if read.state == "unaltered" {
-                        // gen3 console_signing.py:204 took the test-run counts off the verified record.
                         let counts = |field: &str| read.record.as_ref().and_then(|rec| rec.get(field)).map_or(0, |v| match v {
                             fleetd_infra::pyjson::PyJson::Array(items) => items.len(),
                             _ => 0,
@@ -2487,7 +2590,7 @@ pub(crate) fn signing_lands(store: &BackingStore) -> Value {
         }
         rows.push(row);
     }
-    rows.reverse(); // newest first, as gen3 sorted its rows
+    rows.reverse();
     let oldest = rows.iter().filter_map(|r| r["at"].as_f64()).fold(None::<f64>, |best: Option<f64>, at| Some(at.min(best.unwrap_or(at))));
     let recent: Vec<Value> = rows.iter().take(10).map(|r| json!({
         "sha": r["sha"], "ts": r["ts"],

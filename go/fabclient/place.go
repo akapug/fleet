@@ -13,31 +13,13 @@ import (
 
 const maxSettingsBytes = 4 << 20
 
-// A door that names fabd's PLACE instead of an address (`"fabd_place": true`): its host and port are read from the fleet
-// settings at each bind, so a fabd that moves takes every such door with it. This is fabd/transport.py's place_door
-// (gen3 e5c09413c8), the reader half of `fabc client-init ROOT --fabd-place`.
-//
-// 12-02 fabd moved from a build node to the hub and the cutover rewrote each fab client root's gateway addresses by hand
-// (docs/fabd-on-hub-cutover.md step 5). The notary's two witness roots were not on that map: they kept the node's address,
-// and every witness hand-off of the notary proxy since was refused (`ssh: connect to host <the node's address> port 8724:
-// Connection refused`). A root written with `--fabd-place` holds no address; each bind dials where the settings say fabd
-// runs.
 var (
-	// placeHostKeys is the host fabd runs on, in order: the front's own host when fabd runs beside the front, else the
-	// node's. The same two keys scripts/fabd_node.py place() reads (rust/crates/fleetd-fab/src/fabd_node.rs place()).
 	placeHostKeys = []string{"fabd_node.front_host", "fabd_node.host"}
 	// placePortKey is the TCP port fabd's gateway sshd listens on where fabd runs.
 	placePortKey = "fabd_node.gateway_port"
-	// defaultGatewayPort is shipped_fleet.json's fabd_node.gateway_port default (rust/crates/fleetd-store/src/settings/
-	// shipped_fleet.json), read when the fleet settings file names no value. The catalog's default is the one number this
-	// client cannot embed (the Go client embeds client-settings.json, not the fleet catalog), so it is spelled here and
-	// pinned on the Rust side by the catalog read case and the gen3 parity key-set test.
 	defaultGatewayPort = 8724
 )
 
-// fleetSettings is fabd/settingsread.py fleet_settings over the fleet catalog: the flat <fleet home>/_global/settings.json
-// the front writes, resolved through fleethome (FLEET_HOME, else MELD_HOME, else <HOME>/.fleet). A missing file reads as
-// no overrides (the catalog defaults stand); an unreadable or malformed one is an error, never a silent default.
 func fleetSettings(keys []string) (map[string]any, error) {
 	home, err := fleetHome()
 	if err != nil {
@@ -131,9 +113,6 @@ func placeDoor(door map[string]any, path string, read func([]string) (map[string
 	return placed, nil
 }
 
-// gatewayPort reads fabd_node.gateway_port as a whole TCP port: the catalog default when the settings file names none, the
-// named value when it is a whole number in 1..65535 (a JSON number with no fractional part, or a decimal string), an error
-// otherwise. This is gen3's `type(port) is int and 0 < port < 65536`, kept exact: a fraction or a non-number refuses.
 func gatewayPort(raw any) (int, error) {
 	if raw == nil {
 		return defaultGatewayPort, nil

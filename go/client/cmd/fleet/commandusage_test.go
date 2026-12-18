@@ -120,9 +120,9 @@ func TestCompiledChatReadExplainsRoomSpellingWithoutChangingLane(t *testing.T) {
 	}
 }
 
-// A post with no seat key is refused at once: no restart of fleetd can give this process a key, so chatRetry does not
-// ride out its 30 s patience first (11-12: `fleet chat post hello` with no key took 29 s to say "no seat key"). A dial
-// that fails is still retried: a restarting fleetd is the patience's one job.
+// A post with no seat key is refused at once: no restart of fleetd can give this process a key, so chatRetry does
+// not ride out its 30 s patience first. A dial that fails is still retried: a restarting fleetd is the patience's
+// one job.
 func TestChatRetryAnswersAMissingKeyAtOnceAndStillRidesOutADeadSocket(t *testing.T) {
 	t.Setenv("FLEETD_KEY_FILE", "")
 	socket := filepath.Join(t.TempDir(), "absent.sock")

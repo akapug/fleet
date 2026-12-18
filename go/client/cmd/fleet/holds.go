@@ -1,9 +1,5 @@
 package main
 
-// The always-hold denials on a NO ANSWER (PLAN.md: "Explicit denials and nested-spawn refusal always hold, but a timeout
-// alone never refuses a call"). fleetd publishes them as data beside the miss counter (fleetd/hooks/holds.py); on a miss
-// this reads that one file and applies only what it lists. Nothing here knows a tool, a field or a reason: a hold is a
-// list of clauses over the payload and the stderr to say when they all match. The happy path never reads the file.
 
 import (
 	"encoding/json"
@@ -18,7 +14,6 @@ import (
 )
 
 const (
-	// holdsFile and holdsFormat are fleetd/hooks/holds.py's FILE and FORMAT: a document in any other format holds nothing.
 	holdsFile   = "hook-holds.json"
 	holdsFormat = "fleet-hook-holds/1"
 )
@@ -140,10 +135,6 @@ func holdMatches(h hold, event string, payload map[string]any) bool {
 	return true
 }
 
-// corruptHoldBlocks is true only when a corrupt or unfamiliar hook-holds.json may block the call:
-// PreToolUse (or Cursor's preToolUse, cursor.go) with a non-blank agent_id (the only always-hold published today, fleetd/hooks/holds.py).
-// On Stop, UserPromptSubmit and main-thread calls, corrupt holds are counted as holds_unreadable and
-// fall through to a normal miss so a zero-length or newer-format file never traps seats in a Stop -> exit 2 loop.
 func corruptHoldBlocks(event string, payload []byte) bool {
 	event, payload = asFleetCall(event, payload)
 	if event != "PreToolUse" {

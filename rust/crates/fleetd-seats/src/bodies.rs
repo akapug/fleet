@@ -1,18 +1,3 @@
-//! Duty 2's resident bodies, group B, on duty 5's clock: the registrations of ledger/duty5.jsonl whose body is duty 2's
-//! and answered `not_implemented: duty 2 has not built this body` on main 2b99849f (the front's census, 157 of 196):
-//!
-//!   kernel:tick:reserve-park          gen3 fleetd/bones/reservepark.py   (`reservepark`)
-//!   kernel:tick:seat-affects          gen3 fleetd/bones/restlive.py      (`restlive`)
-//!   kernel:tick:seat-memory           gen3 fleetd/bones/seatmem.py       (`seatmem`)
-//!   kernel:source:seat-value-prices   gen3 fleetd/bones/seatvalue.py     (`seatvalue`)
-//!   kernel:tail:seat-value-attribution, kernel:tail:seat-value-mood
-//!   kernel:sub:mood-obligations       gen3 fleetd/bones/mood.py          (`moodsub`)
-//!
-//! Each module holds its gen3 module's rule; this file holds what they share: the seams the front binds (the settings
-//! catalog, the kernel's relaunch, its keyed delivery, the task union) and the clock adapters. A seam the front leaves
-//! unbound is said in the body's own words, as gen3 says it ("no relaunch is bound here"), never a silent success.
-//! Settings are read at each pass through `Setting` (gen3 reads `setting(key)` at each pass, so a settings
-//! write needs no restart); every key and default is the shipped catalog's (fleetd-store shipped_fleet.json).
 
 use crate::SeatsDuty;
 use fleetd_bones::clock::{hold, Body, Ctx, Mount, Outcome};
@@ -25,7 +10,6 @@ pub use fleetd_bones::bnw::{Rows, Tell};
 
 /// One setting's value as the fleet catalog resolves it (the settings file over the shipped default); Null when unknown.
 pub type Setting = Arc<dyn Fn(&str) -> Value + Send + Sync>;
-/// The kernel's bound relaunch (gen3 fleetd/bones/live.py `relaunch`): (seat, extra words) -> (rc, line).
 pub type Relaunch = Arc<dyn Fn(&str, &[String]) -> (Option<i32>, String) + Send + Sync>;
 
 /// What the front binds for these bodies. `None` is a seam this server does not bind; each body says so.
@@ -38,7 +22,6 @@ pub struct Seams {
 }
 
 impl Seams {
-    /// The relaunch, or gen3's unbound answer (`(None, "no relaunch is bound here")`).
     pub(crate) fn relaunch(&self, seat: &str, words: &[String]) -> (Option<i32>, String) {
         match &self.relaunch {
             Some(f) => f(seat, words),
@@ -75,7 +58,6 @@ pub(crate) fn now_epoch() -> f64 {
     fleetd_bones::clock::now_utc().as_unix_f64()
 }
 
-/// gen3 `tokensource.family_word` over `capacity.provider_families`: the family a provider's pool is named for.
 pub(crate) fn family_word(word: &str, s: &Setting) -> String {
     words(s, "capacity.provider_families")
         .iter()
@@ -107,14 +89,11 @@ pub(crate) fn keep_record(path: &std::path::Path, doc: &Value) -> Result<(), Str
     }
 }
 
-/// One event a pass emits, at the run's instant: gen3's (type, key, data).
 pub type Emitted = (String, String, Value);
 
-/// A pass on a look cadence: gen3's `Tick(name, look_s, watch.tick)`.
 pub trait Pass: Send {
     /// One pass at `now`: the events it emits.
     fn tick(&mut self, now: f64) -> Vec<Emitted>;
-    /// Why the last pass read or acted short (gen3 `watch.why`), or None.
     fn why(&self) -> Option<String>;
 }
 
@@ -217,5 +196,5 @@ pub fn mount(bones: &Bones, duty: Arc<SeatsDuty>, seams: Seams) -> Result<(), St
     crate::seatmem::mount(bones, Arc::clone(&duty), seams.clone()).map_err(|e| format!("duty 2 seat-memory: {e}"))?;
     crate::harnessver::mount(bones, Arc::clone(&duty), seams.clone()).map_err(|e| format!("duty 2 seat-harness: {e}"))?;
     crate::seatvalue::mount(bones, duty.fleet_global()).map_err(|e| format!("duty 2 seat-value: {e}"))?;
-    crate::moodsub::mount(bones, duty.fleet_global(), seams).map_err(|e| format!("duty 2 mood: {e}"))
+    crate::moodsub::mount(bones, duty.fleet_global(), duty.state_root(), duty.chat_dir(), seams).map_err(|e| format!("duty 2 mood: {e}"))
 }

@@ -1,32 +1,32 @@
 {
- "keys": {
-  "disk.fill.runway_h": {
-   "type": "number",
-   "default": 24,
-   "min": 0,
-   "max": 720,
-   "doc": "Hours of the disk's own measured fill the trash root's filesystem must be able to absorb (fleetd-housekeeping disk_fill.rs). The trash reap's alarm bar is max(this many hours of the fill rate the gc loop measured over disk.fill.window_h, the largest single fill between two passes): free space under it makes the pass an EARLY ALARM pass, which deletes oldest-first past trash.min_age_h until the projected free space clears it. A number the disk's own writers set, not a percent. 0 turns the measured bar off, so trash.alarm_free_pct alone decides. While the fill is unmeasured (no history, a span under disk.fill.min_span_h, a history that will not read or write) trash.alarm_free_pct stands in, and the report says so. gen5's own."
-  },
-  "disk.fill.window_h": {
-   "type": "number",
-   "default": 24,
-   "min": 1,
-   "max": 720,
-   "doc": "Hours of fill samples the trash reap keeps per trash root (disk-fill.json in the trash reap's record dir, trash.manifest_dir, default <global>/.state/trash-reap/; one sample per trash-reap pass: when, available bytes, size) and measures the fill rate over (fleetd-housekeeping disk_fill.rs). A day covers the hub's daily cycle of builds, seats and nightly jobs. gen5's own."
-  },
-  "disk.fill.min_span_h": {
-   "type": "number",
-   "default": 1,
-   "min": 0.01,
-   "max": 168,
-   "doc": "Shortest span of fill samples the trash reap measures a rate over (fleetd-housekeeping disk_fill.rs); a shorter one reads UNMEASURED and trash.alarm_free_pct stands in. gen5's own."
-  },
-  "disk.fill.max_samples": {
-   "type": "int",
-   "default": 2048,
-   "min": 2,
-   "max": 100000,
-   "doc": "Most fill samples kept per trash root in disk-fill.json in the trash reap's record dir (trash.manifest_dir); the oldest go first (fleetd-housekeeping disk_fill.rs). Bounds the file whatever the pass cadence. gen5's own."
+  "keys": {
+    "disk.fill.runway_h": {
+      "type": "number",
+      "default": 24,
+      "min": 0,
+      "max": 720,
+      "doc": "Hours of the disk's own measured fill the trash root's filesystem must be able to absorb (fleetd-housekeeping disk_fill.rs). The trash reap's alarm bar is max(this many hours of the fill rate the gc loop measured over disk.fill.window_h, the largest single fill between two passes): free space under it makes the pass an EARLY ALARM pass, which deletes oldest-first past trash.min_age_h until the projected free space clears it. A number the disk's own writers set, not a percent. 0 turns the measured bar off, so trash.alarm_free_pct alone decides. While the fill is unmeasured (no history, a span under disk.fill.min_span_h, a history that will not read or write) trash.alarm_free_pct stands in, and the report says so."
+    },
+    "disk.fill.window_h": {
+      "type": "number",
+      "default": 24,
+      "min": 1,
+      "max": 720,
+      "doc": "Hours of fill samples the trash reap keeps per trash root (disk-fill.json in the trash reap's record dir, trash.manifest_dir, default <global>/.state/trash-reap/; one sample per trash-reap pass: when, available bytes, size) and measures the fill rate over (fleetd-housekeeping disk_fill.rs). A day covers the hub's daily cycle of builds, seats and nightly jobs."
+    },
+    "disk.fill.min_span_h": {
+      "type": "number",
+      "default": 1,
+      "min": 0.01,
+      "max": 168,
+      "doc": "Shortest span of fill samples the trash reap measures a rate over (fleetd-housekeeping disk_fill.rs); a shorter one reads UNMEASURED and trash.alarm_free_pct stands in."
+    },
+    "disk.fill.max_samples": {
+      "type": "int",
+      "default": 2048,
+      "min": 2,
+      "max": 100000,
+      "doc": "Most fill samples kept per trash root in disk-fill.json in the trash reap's record dir (trash.manifest_dir); the oldest go first (fleetd-housekeeping disk_fill.rs). Bounds the file whatever the pass cadence."
+    }
   }
- }
 }

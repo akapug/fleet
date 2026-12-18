@@ -1,6 +1,3 @@
-//! Push-tests lane receipts read BEFORE selection (gen3 716f72c2d023: land/pushhook/pushtests.py `lane_read`,
-//! `lane_plans`, `lane_cover` and land/pushhook/selection.py `rerun_plan(..., tested_modules=...)`).
-//!
 //! Reading the lane's receipts before selection lets the merge rerun for receipts earned on a lane parent ride as one
 //! more plan inside the node selection job, never running `select.rerun` on the hub.
 
@@ -56,8 +53,6 @@ fn valid_rev(rev: &str) -> bool {
     !rev.is_empty() && !rev.starts_with('-') && !rev.bytes().any(|b| b <= 0x20 || b == 0x7f)
 }
 
-/// Read the land's lane receipts BEFORE selection (gen3 `pushtests.lane_read`).
-/// Collects the pushed head's tree and each parent's tree that `base` does not hold (the lane's tip before merging main).
 pub fn lane_read<F>(
     repo: &Path,
     base: &str,
@@ -115,7 +110,6 @@ where
     Ok(LaneRead { by_commit, bases, said })
 }
 
-/// Build the extra rerun plans to attach to the node selection job (gen3 `pushtests.lane_plans`).
 pub fn lane_plans(got: &LaneRead) -> BTreeMap<String, RerunPlanSpec> {
     let mut plans = BTreeMap::new();
     for (commit, covers) in &got.by_commit {
@@ -135,8 +129,6 @@ pub fn lane_plans(got: &LaneRead) -> BTreeMap<String, RerunPlanSpec> {
     plans
 }
 
-/// Plan push-tests selection with lane receipts read BEFORE the node job (gen3 716f72c2d023).
-/// When the node answers a lane parent's merge rerun plan, the hub executes 0 `select.rerun` fallbacks.
 pub fn plan_push_selection<R, N, H>(
     repo: &Path,
     base: &str,

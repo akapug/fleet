@@ -1,12 +1,4 @@
-//! Duty 4's task door, served by duty 8: the land meter files its band rows and adds its lines through duty 8's own
-//! `task.report` and `task.observed` handlers, as a machine caller, and reads a row's state from duty 8's record (DECISIONS
-//! 12-04, duty 4 records, call A (2) and (4)). The front links both duties, so it is the one place that joins them.
-//!
-//! gen3 fleetd/compose.py binds the same: the resident producer's native task port (`native_task`) calls the task.<verb>
-//! handler in process with the administrator key's own identity, looked up live on every call (`store.identities().get(
-//! producer_public)`), and a request of `{args, cwd, whole}` (fleetd/frictionloop.py `task_request`); a key no identity
-//! holds is refused (AUTH_DENIED), never a default actor. Here the administrator key is the front's own (crate::keys,
-//! `<state root>/admin-key.json`) and its identity is the one the front proves callers against (crate::auth).
+//! The front links both duties, so it is the one place that joins them.
 
 use crate::auth::Identities;
 use crate::keys::ADMIN_KEY_FILE;
@@ -50,8 +42,7 @@ impl LandTasks {
         self.identities.get_or_init(|| Identities::at(&self.state_root, &self.global))
     }
 
-    /// One `task.<verb>` with `args`, as the administrator's identity -> its stdout, or why it was refused.
-    fn call(&self, verb: &str, args: Vec<String>) -> Result<String, String> {
+    fn admin_caller(&self) -> Result<Value, String> {
         let (key, _) = fleetd_infra::fs::read_no_follow(
             &self.state_root.join(ADMIN_KEY_FILE),
             ADMIN_KEY_MAX_BYTES,
@@ -66,7 +57,12 @@ impl LandTasks {
             .identities()
             .by_key(&public)
             .ok_or_else(|| "AUTH_DENIED: the administrator key is enrolled in no identity; no task operation was confirmed".to_owned())?;
-        let caller = serde_json::to_value(&*identity).map_err(|e| e.to_string())?;
+        serde_json::to_value(&*identity).map_err(|e| e.to_string())
+    }
+
+    /// One `task.<verb>` with `args`, as the administrator's identity -> its stdout, or why it was refused.
+    fn call(&self, verb: &str, args: Vec<String>) -> Result<String, String> {
+        let caller = self.admin_caller()?;
         let op = format!("task.{verb}");
         let mut request = Map::new();
         request.insert("args".into(), json!(args));
@@ -113,7 +109,6 @@ impl TaskDoor for LandTasks {
         Ok((report.moved, lines))
     }
 
-    /// gen3 fleetd/frictionloop.py TaskDoor.report: the producer's words, with the filing's own act and due clock.
     fn report(&self, f: &Filing) -> Result<String, String> {
         let mut args: Vec<String> = [
             "--producer", "--cause", &f.cause, "--event-id", &f.event_id, "--note", &f.note, "--priority", &f.priority,
@@ -127,13 +122,15 @@ impl TaskDoor for LandTasks {
         }
         args.extend(["--".to_owned(), f.title.clone()]);
         let out = self.call("report", args)?;
-        // gen3 _ROW_ID: the row the door names (`filed task/N`, `counted on task/N`, `replayed task/N`).
         out.split(|c: char| c.is_whitespace() || c == ':')
             .find(|w| w.strip_prefix("task/").is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit())))
             .map(str::to_owned)
             .ok_or_else(|| format!("the report door named no row: {}", out.trim().chars().take(200).collect::<String>()))
     }
 
+    /// The land meter's observations enter through duty 8's machine write door (`Tasks::machine_observed`), not the
+    /// op any wire caller can reach: the meter itself read the repo, compared the shas and measured the band, so the
+    /// record is stamped `measured` — a rank no seat's word can mint and no request field can carry.
     fn observed(&self, id: &str, text: &str, close: bool, repo: Option<&Path>) -> Result<(), String> {
         if id.is_empty()
             || id.starts_with('-')
@@ -141,14 +138,11 @@ impl TaskDoor for LandTasks {
         {
             return Err(format!("invalid task id: {id:?}"));
         }
-        let mut args = vec![id.to_owned(), "--evidence".to_owned(), text.to_owned()];
-        if close {
-            args.push("--close".to_owned());
-        }
-        if let Some(repo) = repo {
-            args.extend(["--repo".to_owned(), repo.to_string_lossy().into_owned()]);
-        }
-        self.call("observed", args).map(|_| ())
+        let caller = self.admin_caller()?;
+        let cwd = self.global.to_string_lossy().into_owned();
+        self.tasks
+            .machine_observed(id, text, close, repo, &caller, self.identities(), Some(cwd.as_str()))
+            .map(|_| ())
     }
 
     fn stamp_landed(&self, id: &str, rec: Value, by: &str) -> Result<Option<LandedStamp>, String> {

@@ -1,6 +1,3 @@
-//! Gen3 `fleetd/settings_products.py` read side: `Product` (fleet & fab),
-//! stat-checked `read_file`, 4-layer lookup (`default -> culture -> override -> project`),
-//! cross-read sibling overrides, `explain`, `diff`, `history`, `search`, and version counter (`stale` is stale.rs).
 
 use std::collections::HashMap;
 use std::fs::{self, OpenOptions};
@@ -24,14 +21,12 @@ pub fn running_release_root() -> Option<PathBuf> {
     if let Some(p) = std::env::var_os("FLEET_RELEASE_ROOT").filter(|v| !v.is_empty()).map(PathBuf::from).filter(|p| p.is_dir()) {
         return Some(p);
     }
-    let exe = fs::read_link("/proc/self/exe").or_else(|_| std::env::current_exe().and_then(fs::canonicalize)).ok()?;
+    let exe = std::env::current_exe().and_then(|p| fs::canonicalize(&p).or(Ok(p))).ok()?;
     let (bin, tree) = (exe.parent()?, exe.parent()?.parent()?);
     let ch = tree.parent()?.file_name()?;
     (bin.file_name()? == "bin" && (ch == "releases" || ch == "releases-staging")).then(|| tree.to_path_buf())
 }
 
-/// Gen3 `fleetd/culturepaths.py` `culture_dir`: `<release>/culture/<name>`, then
-/// `<global>/<culture.installed_dir>/<name>`, then (non-`plain`) `<release>/contrib/cultures/<name>`.
 pub fn resolve_culture_dir(global: &Path, name: &str, release_root: Option<&Path>) -> Option<PathBuf> {
     if !catalog::is_valid_culture_name(name) { return None; }
     let rel = release_root.map(Path::to_path_buf).or_else(running_release_root);
@@ -45,7 +40,6 @@ pub fn resolve_culture_dir(global: &Path, name: &str, release_root: Option<&Path
     (name != "plain").then(|| rel.as_ref().map(|r| r.join("contrib/cultures").join(name))).flatten().filter(|p| p.is_dir())
 }
 
-/// Gen3 `fleetd/culturepaths.py` `part`: resolve one carried part (`settings` or `store`) of culture `name`.
 pub fn resolve_culture_part(global: &Path, name: &str, kind: &str, release_root: Option<&Path>) -> Option<PathBuf> {
     let dir = resolve_culture_dir(global, name, release_root)?;
     let rel = match read_file_shared(&dir.join("culture.json")) {
@@ -61,8 +55,8 @@ pub(crate) fn read_culture_settings_in(global: &Path, name: &str, release_root: 
     read_file_shared(&resolve_culture_part(global, name, "settings", release_root)?).0
 }
 
-pub const FLEET_USAGE: &str = "settings get [KEY] | explain [KEY] | search WORDS... | diff | history [KEY] [--last N] | stale [--days N] | set KEY VALUE --because TEXT [--empty] [--until TIME] [--pin] |set subagent_cap.by_family --drop NAME --because TEXT | revert KEY --because TEXT; a write leaving a key's duty adds --held-by HOLDER or --accept-loss WHY";
-pub const FAB_USAGE: &str = "settings get [KEY] [--project P] | explain [KEY] | search WORDS... | diff | history [KEY] [--last N] | stale [--days N] | set KEY VALUE --because TEXT [--empty] [--until TIME] [--pin] [--project P] | revert KEY --because TEXT [--project P]; a write leaving a key's duty adds --held-by HOLDER or --accept-loss WHY";
+pub const FLEET_USAGE: &str = "settings get [KEY] | explain [KEY] | search WORDS... | diff | history [KEY] [--last N] | stale [--days N] | set KEY VALUE --because TEXT [--empty] [--until TIME] [--pin] | set KEY [--add WORD]... [--drop WORD]... --because TEXT [--until TIME] [--pin] (a words key, edited from the list it reads live; subagent_cap.by_family --drop NAME takes out NAME's word) | revert KEY --because TEXT; a write leaving a key's duty adds --held-by HOLDER or --accept-loss WHY";
+pub const FAB_USAGE: &str = "settings get [KEY] [--project P] | explain [KEY] | search WORDS... | diff | history [KEY] [--last N] | stale [--days N] | set KEY VALUE --because TEXT [--empty] [--until TIME] [--pin] [--project P] | set KEY [--add WORD]... [--drop WORD]... --because TEXT [--until TIME] [--pin] [--project P] (a words key, edited from the list it reads live) | revert KEY --because TEXT [--project P]; a write leaving a key's duty adds --held-by HOLDER or --accept-loss WHY";
 
 /// One product (`fleet` or `fab`) with its catalog, override path, sibling path, and state root.
 #[derive(Clone, Debug)]
@@ -137,26 +131,40 @@ impl Product {
             .map(|d| d.join(CHANGES))
     }
 
-    pub fn version(&self) -> i64 {
+    pub fn version(&self) -> Result<i64, String> {
         let p = self.state_root.join(VERSION_FILE);
-        fs::read_to_string(&p)
-            .ok()
-            .and_then(|s| s.trim().parse::<i64>().ok())
-            .unwrap_or(0)
+        let bytes = match fleetd_infra::fs::read_regular(&p) {
+            Ok(b) => b,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+            Err(e) => return Err(format!("read {}: {e}", p.display())),
+        };
+        let text =
+            String::from_utf8(bytes).map_err(|e| format!("corrupt {}: {e}", p.display()))?;
+        text.trim()
+            .parse::<i64>()
+            .map_err(|e| format!("corrupt {}: {e}", p.display()))
     }
 
-    pub fn bump_version(&self) -> i64 {
-        let next = self.version() + 1;
+    pub fn bump_version(&self) -> Result<i64, String> {
+        let next = self.version()? + 1;
         let p = self.state_root.join(VERSION_FILE);
-        let _ = fleetd_infra::fs::replace_atomic(
+        fleetd_infra::fs::replace_atomic(
             &p,
             format!("{next}\n").as_bytes(),
             fleetd_infra::fs::ReplaceOptions { mode: 0o600 },
-        );
-        next
+        )
+        .map_err(|e| format!("write {}: {e}", p.display()))?;
+        Ok(next)
     }
 
+    /// The wall every time comparison in this crate reads: the 2 s racy window (`is_racy`), `--until` expiry, recency and the JIT horizon.
     pub fn now_secs() -> f64 {
+        #[cfg(feature = "test-support")]
+        {
+            if let Some(ns) = fleetd_infra::time::unix_now_ns() {
+                return ns as f64 / 1e9;
+            }
+        }
         UtcTimestamp::now()
             .map(UtcTimestamp::as_unix_f64)
             .unwrap_or(0.0)
@@ -168,7 +176,6 @@ impl Product {
             .unwrap_or_else(|| "1970-01-01T00:00:00Z".to_string())
     }
 
-    /// Resolve `fleet.culture` using the one selector rule (`584a87fd669d`).
     pub fn culture_name(&self, own_doc: Option<&Value>) -> String {
         let raw = own_doc.and_then(|d| d.get("fleet.culture"));
         catalog::selected_culture(raw)
@@ -179,9 +186,7 @@ impl Product {
         self.lookup_at(key, project, Self::now_secs())
     }
 
-    /// Read an unscoped, host-only text authority setting for admission, not display. Like Gen3's
-    /// `Product.lookup_state`, distinguish a missing override (use the catalog default) from a
-    /// failed read or an invalid value (refuse). This API cannot be used for layered or aliased keys.
+    /// Read an unscoped, host-only text authority setting for admission, not display.
     pub fn lookup_host_authority(&self, key: &str) -> Result<Value, String> {
         let canon = self.cat.resolve_key(key).ok_or("unknown authority setting")?;
         let entry = self.cat.entry(canon).ok_or("unknown authority setting")?;
@@ -249,8 +254,6 @@ impl Product {
             if let Some(hit) = pick_valid(doc, format!("project {proj} override")) { return Some(hit); }
         }
 
-        // A timed write the clock ended reads as what answers without it, named with its end (gen3
-        // fleetd/settings_until.py `view`'s " (until <instant> expired)" suffix on every layer's source below).
         let ended = own_doc.and_then(|doc| timed::expired_note(doc, canon, now)).unwrap_or_default();
         let named = |(v, src): (Value, String)| (v, format!("{src}{ended}"));
         if let Some(doc) = own_doc {
@@ -401,7 +404,6 @@ impl Product {
         self.cat.keys.keys().filter_map(|k| self.lookup_with_layers(k, project, Some(&layers), now).map(|(v, s)| (k.clone(), v, s))).collect()
     }
 
-    /// Explain lines for one key (matching Gen3 `job_b287d4701b5244ca12aa8beb` + hotfix `dcb6876f`).
     pub fn explain_lines(&self, key: &str, host: &hostbinding::Host) -> Option<Vec<String>> {
         let canon = self.cat.resolve_key(key)?;
         let entry = self.cat.entry(canon)?;
@@ -507,14 +509,13 @@ impl Product {
         lines
     }
 
-    /// `settings history [KEY] [--last N]`: read `settings-changes.jsonl` from own + sibling ledgers. KEY is a key or a
-    /// dotted prefix of keys (`classbrief`, `classbrief.` and `classbrief.*` each name every classbrief.* key), as gen3's
-    /// reader takes it (fleetd/settings_products.py `_history`). A row reads in either writer's shape: gen3's `action`,
-    /// float `until` and `refused` phase, or gen5's `op` and ISO `until`.
+    /// `settings history [KEY] [--last N]`: read `settings-changes.jsonl` from own + sibling ledgers.
     pub fn history_lines(&self, key: Option<&str>, last: Option<usize>) -> Vec<String> {
         let key = key.map(|k| k.trim_end_matches(['.', '*'])).filter(|k| !k.is_empty());
         let under = key.map(|k| format!("{k}."));
-        let mut rows: Vec<(String, String)> = Vec::new();
+        // (ts, line, a read back): scripts/land dial_trials writes a `readback` row when a dial it watches starts a trial
+        // and when it reads it back, beside the change it measures; it is shown and counted, never as a write.
+        let mut rows: Vec<(String, String, bool)> = Vec::new();
         let mut read_ledger = |path: &Path, default_prod: &str| {
             // A ledger a line at a time (fleetd_infra::lines), never whole; one that does not read to its end adds no
             // row, as a whole read that failed added none.
@@ -547,7 +548,9 @@ impl Product {
                     .unwrap_or(default_prod);
                 let str_of = |a: &str, b: &str| obj.get(a).and_then(Value::as_str).or_else(|| obj.get(b).and_then(Value::as_str));
                 let refused = if obj.get("phase").and_then(Value::as_str) == Some("refused") { " REFUSED" } else { "" };
-                let op = format!("{}{refused}", str_of("op", "action").unwrap_or("set"));
+                let readback = str_of("op", "action") == Some("readback");
+                let phase = obj.get("phase").and_then(Value::as_str).filter(|p| readback && !p.is_empty()).map(|p| format!(" {p}")).unwrap_or_default();
+                let op = format!("{}{phase}{refused}", str_of("op", "action").unwrap_or("set"));
                 let who = str_of("who", "by").unwrap_or("unknown");
                 let why = str_of("why", "because").unwrap_or("");
                 let until = match obj.get("until") {
@@ -568,7 +571,7 @@ impl Product {
                 } else {
                     format!("{ts}  {prod}  {op} {rkey}: {change_str}{until} by {who}: {why}")
                 };
-                read.push((ts, formatted));
+                read.push((ts, formatted, readback));
             }
             rows.append(&mut read);
         };
@@ -578,6 +581,7 @@ impl Product {
         }
         rows.sort_by(|a, b| a.0.cmp(&b.0));
         let total = rows.len();
+        let readbacks = rows.iter().filter(|r| r.2).count();
         let shown: Vec<String> = match last {
             Some(n) if n < rows.len() => rows[rows.len() - n..].iter().map(|r| r.1.clone()).collect(),
             _ => rows.into_iter().map(|r| r.1).collect(),
@@ -586,7 +590,12 @@ impl Product {
             Some(k) => format!(" for {k}"),
             None => String::new(),
         };
-        let noun = if total == 1 { "write" } else { "writes" };
+        let writes = total - readbacks;
+        let noun = match (readbacks, total) {
+            (0, 1) => "write".to_string(),
+            (0, _) => "writes".to_string(),
+            (r, _) => format!("rows ({writes} {}, {r} read {})", if writes == 1 { "write" } else { "writes" }, if r == 1 { "back" } else { "backs" }),
+        };
         let mut out = vec![format!(
             "{} settings history: {} of {} {} in the fleet and fab ledgers{}, merged by time, oldest first (store: the ledger that recorded it)",
             self.name,
@@ -599,21 +608,27 @@ impl Product {
         out
     }
 
-    /// Record a catalog-law refusal once per `(state_root, key, why)` (hotfix `f4fe9b7af135`): when, the flat file it came
-    /// from, the key, the refused value's type and why, keys sorted. Gen3's row (rust/crates/fleetd-hooks/src/settings.rs:
-    /// 100-113 `record`) held the value itself; a value the law refused is unvalidated contents, so only its type is kept
-    /// (ledger/divergences.jsonl `settings-refused-value-redacted`). `fleet hooks status` names each as `KEY = <TYPE>: WHY`.
     fn record_refusal_once(&self, key: &str, value: &Value, why: &str) {
-        type RefusalKey = (PathBuf, String, String);
-        static SEEN: OnceLock<Mutex<HashMap<RefusalKey, ()>>> = OnceLock::new();
-        let map = SEEN.get_or_init(Default::default);
+        let seen = REFUSAL_SEEN.get_or_init(Default::default);
         let token = (self.state_root.clone(), key.to_string(), why.to_string());
         {
-            let mut guard = map.lock().unwrap_or_else(|e| e.into_inner());
-            if guard.contains_key(&token) {
+            let mut guard = seen.lock().unwrap_or_else(|e| e.into_inner());
+            let tick = guard.clock.wrapping_add(1);
+            guard.clock = tick;
+            if let Some(used) = guard.entries.get_mut(&token) {
+                *used = tick;
                 return;
             }
-            guard.insert(token, ());
+            if guard.entries.len() >= REFUSAL_SEEN_MAX {
+                let drop_n = (REFUSAL_SEEN_MAX / 4).max(1);
+                let mut by_age: Vec<(u64, RefusalKey)> =
+                    guard.entries.iter().map(|(k, &u)| (u, k.clone())).collect();
+                by_age.sort_unstable_by_key(|(u, _)| *u);
+                for (_, old_key) in by_age.into_iter().take(drop_n) {
+                    guard.entries.remove(&old_key);
+                }
+            }
+            guard.entries.insert(token, tick);
         }
         let state_dir = self.state_root.join(".state");
         if fs::create_dir_all(&state_dir).is_err() {
@@ -645,17 +660,54 @@ pub fn read_file(path: &Path) -> (Option<Value>, Option<String>) {
     (doc.map(|d| (*d).clone()), why)
 }
 
-pub(crate) type StatSig = (u64, u64, u64, i64, i64, i64, i64);
+pub type StatSig = (u64, u64, u64, i64, i64, i64, i64);
+
+type RefusalKey = (PathBuf, String, String);
+const REFUSAL_SEEN_MAX: usize = 1024;
+const SETTINGS_MEMO_MAX: usize = 256;
+
+#[derive(Default)]
+struct RefusalSeen {
+    clock: u64,
+    entries: HashMap<RefusalKey, u64>,
+}
+
+static REFUSAL_SEEN: OnceLock<Mutex<RefusalSeen>> = OnceLock::new();
 
 type Kept = (StatSig, bool, (Option<Arc<Value>>, Option<String>));
-/// Each settings file read, parsed, until its stat moves; one entry per file ever read.
-static MEMO: OnceLock<Mutex<HashMap<PathBuf, Kept>>> = OnceLock::new();
 
-/// The parsed settings files held.
+#[derive(Default)]
+struct MemoCache {
+    clock: u64,
+    entries: HashMap<PathBuf, (u64, Kept)>,
+}
+
+/// Each settings file read, parsed, until its stat moves; bounded LRU capped at [`SETTINGS_MEMO_MAX`].
+static MEMO: OnceLock<Mutex<MemoCache>> = OnceLock::new();
+
+/// The parsed settings files and deduped refusal keys held.
 pub(crate) fn census() -> Vec<fleetd_infra::heap::Reading> {
-    let Some(memo) = MEMO.get() else { return Vec::new() };
-    // The parsed documents (PyJson) are not walked: the entry count names the files held.
-    vec![fleetd_infra::heap::Reading::new("store.settings.files", "settings/products.rs:MEMO", "settings files").read(memo, |r, held| r.entries(held.len()))]
+    let mut out = Vec::new();
+    if let Some(memo) = MEMO.get() {
+        // The parsed documents (PyJson) are not walked: the entry count names the files held.
+        out.push(
+            fleetd_infra::heap::Reading::new("store.settings.files", "settings/products.rs:MEMO", "SETTINGS_MEMO_MAX")
+                .bound(SETTINGS_MEMO_MAX)
+                .read(memo, |r, held| r.entries(held.entries.len())),
+        );
+    }
+    if let Some(seen) = REFUSAL_SEEN.get() {
+        out.push(
+            fleetd_infra::heap::Reading::new(
+                "store.settings.refusals",
+                "settings/products.rs:REFUSAL_SEEN",
+                "REFUSAL_SEEN_MAX",
+            )
+            .bound(REFUSAL_SEEN_MAX)
+            .read(seen, |r, held| r.entries(held.entries.len())),
+        );
+    }
+    out
 }
 
 pub fn read_file_shared(path: &Path) -> (Option<Arc<Value>>, Option<String>) {
@@ -663,17 +715,24 @@ pub fn read_file_shared(path: &Path) -> (Option<Arc<Value>>, Option<String>) {
     let sig = match stat_sig(path) {
         Ok(sig) => sig,
         Err(_) => {
-            memo.lock().unwrap_or_else(|e| e.into_inner()).remove(path);
+            memo.lock().unwrap_or_else(|e| e.into_inner()).entries.remove(path);
             let (doc, why) = read_file_fresh(path);
             return (doc.map(Arc::new), why);
         }
     };
-    let kept = memo
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .get(path)
-        .filter(|(s, was_racy, _)| *s == sig && !*was_racy)
-        .map(|(_, _, got)| got.clone());
+    let kept = {
+        let mut guard = memo.lock().unwrap_or_else(|e| e.into_inner());
+        let tick = guard.clock.wrapping_add(1);
+        guard.clock = tick;
+        guard
+            .entries
+            .get_mut(path)
+            .filter(|(_, (s, was_racy, _))| *s == sig && !*was_racy)
+            .map(|(used, (_, _, got))| {
+                *used = tick;
+                got.clone()
+            })
+    };
     if let Some(got) = kept {
         return got;
     }
@@ -682,15 +741,28 @@ pub fn read_file_shared(path: &Path) -> (Option<Arc<Value>>, Option<String>) {
     let keep = got.0.is_some() && got.1.is_none() && stat_sig(path).ok() == Some(sig);
     let mut guard = memo.lock().unwrap_or_else(|e| e.into_inner());
     if keep {
-        guard.insert(path.to_path_buf(), (sig, is_racy(&sig), got.clone()));
+        let tick = guard.clock.wrapping_add(1);
+        guard.clock = tick;
+        if guard.entries.len() >= SETTINGS_MEMO_MAX && !guard.entries.contains_key(path) {
+            let drop_n = (SETTINGS_MEMO_MAX / 4).max(1);
+            let mut by_age: Vec<(u64, PathBuf)> =
+                guard.entries.iter().map(|(k, (u, _))| (*u, k.clone())).collect();
+            by_age.sort_unstable_by_key(|(u, _)| *u);
+            for (_, old_key) in by_age.into_iter().take(drop_n) {
+                guard.entries.remove(&old_key);
+            }
+        }
+        guard
+            .entries
+            .insert(path.to_path_buf(), (tick, (sig, is_racy(&sig), got.clone())));
     } else {
-        guard.remove(path);
+        guard.entries.remove(path);
     }
     got
 }
 
 pub fn read_file_fresh(path: &Path) -> (Option<Value>, Option<String>) {
-    let bytes = match fs::read(path) {
+    let bytes = match fleetd_infra::fs::read_regular(path) {
         Ok(b) => b,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return (None, None),
         Err(e) => return (None, Some(format!("did not read: {e}"))),
@@ -706,8 +778,8 @@ pub fn read_file_fresh(path: &Path) -> (Option<Value>, Option<String>) {
     }
 }
 
-pub(crate) fn stat_sig(path: &Path) -> Result<StatSig, std::io::Error> {
-    let md = fs::metadata(path)?;
+pub fn stat_sig(path: &Path) -> Result<StatSig, std::io::Error> {
+    let md = fs::symlink_metadata(path)?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
@@ -727,10 +799,10 @@ pub(crate) fn stat_sig(path: &Path) -> Result<StatSig, std::io::Error> {
     }
 }
 
-pub(crate) fn is_racy(sig: &StatSig) -> bool {
+pub fn is_racy(sig: &StatSig) -> bool {
     let changed = (sig.3 as f64 + sig.4 as f64 / 1e9).max(sig.5 as f64 + sig.6 as f64 / 1e9);
     let wall = Product::now_secs();
-    wall - changed < 2.0
+    wall - changed < crate::store_jit::RACY_S
 }
 
 struct PreloadedLayers<'a> {
@@ -756,8 +828,6 @@ pub fn check_project_name(project: &str) -> Option<String> {
 
 #[cfg(test)]
 mod ledger_stream_tooth {
-    //! The 12-07 memory tooth: this reader over a 64 MiB ledger whose answer is small holds at most a quarter of the file
-    //! at once (the thread's heap high water, crate::teeth::PeakCounting); read whole, it held the file and more.
     use super::*;
     use crate::teeth::{peak, tooth_ledger, TOOTH_PEAK_MAX};
 

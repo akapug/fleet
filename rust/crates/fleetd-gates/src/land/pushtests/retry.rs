@@ -1,7 +1,6 @@
-//! Gen3 fd5dd442d7f7: a refused run is never a pass. Only its clean individual units
-//! may stand, on this same change, with the audit and all reds running again.
 
 use super::super::lander::{common_gitdir, realpath, train_root};
+use super::super::traintickets::{self, TicketSettings};
 use super::{git, homes, job, repogate, select, Push, RungSettings, Said, Unit};
 use crate::gate_reuse::PINNED_GIT;
 use fleetd_infra::crypto::{random_bytes, sha256_hex};
@@ -12,38 +11,26 @@ use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-const CANDIDATES: usize = 8; // Gen3 PARTIAL_CANDIDATES, newest first
+const CANDIDATES: usize = 8;
 const MAX_BYTES: u64 = 1 << 20;
 const BOUND: Duration = Duration::from_secs(10);
 const PRIVATE: ReplaceOptions = ReplaceOptions { mode: 0o600 };
 
-/// gen3 `72da20ceeb6b` `VERDICTS`: directory inside the project's canonical git common dir holding MAC'd verdicts.
 pub const VERDICTS_DIR: &str = "fleet-push-verdicts";
-/// gen3 `VERDICT_BYTES`: max byte size of one stored verdict JSON file.
 pub const VERDICT_BYTES: u64 = 1 << 20;
-/// gen3 `72da20ceeb6b` `CARRY_TIMEOUT_S`: bound for a local object fetch between a clone and the project's verdict store.
 pub const CARRY_TIMEOUT_S: u64 = 120;
 
-/// gen3 `land/reads.py::project_gitdir` (`72da20ceeb6b`): the git common dir of `root`'s registered project checkout
-/// (`lander::train_root`), or `None` when none reads.
 pub fn project_gitdir(root: &Path, fleet_home: &Path) -> Option<PathBuf> {
     let common = common_gitdir(&train_root(root, fleet_home))?;
     common.is_absolute().then(|| realpath(&common))
 }
 
-/// gen3 `72da20ceeb6b` (`pushtests.py::_verdict_store` + `_verdict_dir`): resolve the single per-project verdict
-/// store directory `<common_gitdir(train_root(root, fleet_home))>/fleet-push-verdicts`, falling back to `root`'s
-/// own common gitdir when no registered project matches.
 pub fn verdict_store(root: &Path, fleet_home: &Path) -> Option<PathBuf> {
     let store = project_gitdir(root, fleet_home)
         .or_else(|| common_gitdir(root).filter(|p| p.is_absolute()).map(|p| realpath(&p)))?;
     Some(store.join(VERDICTS_DIR))
 }
 
-/// gen3 `72da20ceeb6b` (`pushtests.py::_carry`): carry exact commit `shas` (no refs, no `FETCH_HEAD`) between
-/// `root`'s own object store and the project's canonical verdict store repository (`into_store=true` on keep,
-/// `into_store=false` when reading a verdict kept by another clone). Returns true when nothing was needed or
-/// the local fetch succeeded.
 pub fn carry_commits(root: &Path, fleet_home: &Path, shas: &[&str], into_store: bool) -> bool {
     let Some(own) = common_gitdir(root).filter(|p| p.is_absolute()).map(|p| realpath(&p)) else {
         return false;
@@ -77,8 +64,6 @@ pub fn carry_commits(root: &Path, fleet_home: &Path, shas: &[&str], into_store: 
     git::run(dst, &args, Duration::from_secs(CARRY_TIMEOUT_S), &PINNED_GIT).ok()
 }
 
-/// Authenticated kept verdict stored in `verdict_store(root, fleet_home)/<head>.json`
-/// (gen3 `72da20ceeb6b`, `d2a23fbd3dc3`, `d8b05d71d349`).
 #[derive(Clone, Debug, PartialEq)]
 pub struct StoredVerdict {
     pub base: String,
@@ -97,8 +82,6 @@ pub struct StoredVerdict {
     pub policy: String,
 }
 
-/// Write an authenticated MAC'd verdict to the project's shared verdict store and carry its
-/// `(base, head)` commits into the project's store repo (gen3 `72da20ceeb6b` `keep_verdict`).
 pub fn keep_verdict(
     root: &Path,
     fleet_home: &Path,
@@ -139,9 +122,6 @@ pub fn keep_verdict(
     Ok(path)
 }
 
-/// Authenticate a stored verdict `<sha>.json` from the project's shared verdict store, carrying any
-/// missing commits from the canonical store repo ONLY after MAC, policy, and age verify (gen3
-/// `72da20ceeb6b` + `d8b05d71d349` `_check_verdict`).
 #[allow(clippy::too_many_arguments)]
 pub fn check_verdict(
     root: &Path,
@@ -237,8 +217,6 @@ pub fn check_verdict(
     })
 }
 
-/// True iff `git merge-tree --write-tree <theirs_head> <base>` succeeds cleanly and produces
-/// the exact tree of `push_head` (gen3 `pushtests.py::clean_merge`).
 pub fn clean_merge(root: &Path, theirs_head: &str, base: &str, push_head: &str) -> bool {
     if !git::is_oid(theirs_head) || !git::is_oid(base) || !git::is_oid(push_head) {
         return false;
@@ -255,12 +233,6 @@ pub fn clean_merge(root: &Path, theirs_head: &str, base: &str, push_head: &str) 
     first == git::py_strip(&push_tree.out)
 }
 
-/// gen3 `d2a23fbd3dc3` + `d8b05d71d349` (`pushtests.py::_sibling_verdicts`): discover up to `limit`
-/// authenticated sibling proofs from the project's shared verdict store.
-/// Resolves candidate parents in `root` first via `git rev-list --no-walk --parents --ignore-missing`,
-/// then resolves missing SHAs in the shared verdict store's parent repo (`dirname(folder)`) before
-/// authenticating and importing objects via `check_verdict`. Stale cache files whose objects exist in
-/// neither repo are ignored without discarding valid siblings.
 #[allow(clippy::too_many_arguments)]
 pub fn sibling_verdicts(
     root: &Path,
@@ -319,7 +291,6 @@ pub fn sibling_verdicts(
     }
     found.sort();
 
-    // Case 8 (d8b05d71d349): resolve parents in local clone first, then missing SHAs in store repo.
     let mut parent_args: Vec<&str> = vec!["rev-list", "--no-walk", "--parents", "--ignore-missing"];
     parent_args.extend(found.iter().map(String::as_str));
     let local_run = git::run(root, &parent_args, BOUND, &PINNED_GIT);
@@ -435,8 +406,6 @@ pub fn sibling_verdicts(
     verified
 }
 
-/// gen3 `d2a23fbd3dc3` (`pushtests.py::retry_siblings`): up to `min(limit, 4)` authenticated sibling
-/// proofs on strictly later bases in main's history that stand in git's clean merge with `base`.
 #[allow(clippy::too_many_arguments)]
 pub fn retry_siblings(
     root: &Path,
@@ -537,8 +506,6 @@ fn lane_tips(root: &Path, base: &str, head: &str) -> Option<BTreeSet<String>> {
     Some(tips)
 }
 
-/// d588608ef45b: a clue for which member to isolate first, never a verdict. Name only a
-/// reproduced red whose target file a merged tip itself touched. No path proof, no hint.
 pub(super) fn culprit_clause(root: &Path, base: &str, head: &str, caused: &[&Unit]) -> Option<String> {
     if caused.is_empty() { return None; }
     let tips = lane_tips(root, base, head)?;
@@ -581,6 +548,10 @@ pub(super) struct Retry {
     history: Vec<Value>,
     at: u64,
     held: BTreeSet<String>,
+    /// The push's FLEET_TEST_QUIET units, its trunk ref and land.ticket.*: a quiet green stands only on a co-signed ticket.
+    quiet: BTreeSet<String>,
+    trunk_ref: String,
+    tickets: TicketSettings,
 }
 
 impl Retry {
@@ -606,7 +577,8 @@ impl Retry {
             rows
         };
         if !enabled { return None; }
-        Some(Self { path, nonce, scope, runtime: runtime(s)?, history, at: job::now() as u64, held: BTreeSet::new() })
+        Some(Self { path, nonce, scope, runtime: runtime(s)?, history, at: job::now() as u64, held: BTreeSet::new(),
+            quiet: s.quiet_units.clone(), trunk_ref: push.trunk_ref.to_owned(), tickets: s.tickets.clone() })
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -644,9 +616,10 @@ impl Retry {
             let mut plan = units.clone();
             let reds = row["red"].as_array()?;
             if reds.is_empty() || !reds.iter().all(|name| plan.iter().any(|u| name.as_str() == Some(u.name.as_str()))) { return None; }
+            let timing = self.timing_runs_again(root, base, old, row, greens, said);
             let mut kept = BTreeSet::new();
             plan.retain(|u| {
-                if u.audit || rerun.contains(&u.name) || !greens.contains(&json!(u.name)) { return true; }
+                if u.audit || rerun.contains(&u.name) || timing.contains(&u.name) || !greens.contains(&json!(u.name)) { return true; }
                 kept.insert(u.name.clone());
                 false
             });
@@ -662,18 +635,48 @@ impl Retry {
 
     pub(super) fn kept_count(&self) -> usize { self.held.len() }
 
+    fn timing_runs_again(&self, root: &Path, base: &str, old: &str, row: &Value, greens: &[Value], said: &mut Said) -> BTreeSet<String> {
+        if !self.tickets.enabled {
+            return BTreeSet::new();
+        }
+        let ran: BTreeSet<String> = greens.iter().filter_map(Value::as_str).filter(|g| self.quiet.contains(*g)).map(str::to_owned).collect();
+        if ran.is_empty() {
+            return ran;
+        }
+        let proof = traintickets::Proof { base: base.to_owned(), head: old.to_owned(), modules: ran.clone() };
+        let read = |args: &[&str]| {
+            let got = git::run(root, args, BOUND, &PINNED_GIT);
+            got.ok().then(|| got.out.trim().to_owned())
+        };
+        let (left, again) = traintickets::timing_left(&self.tickets, &read, &self.trunk_ref, base, &[proof], &ran, traintickets::now());
+        let refused = row["ticket_refused"].as_str().map(|w| format!(" (its ticket was not issued: {w})")).unwrap_or_default();
+        for (unit, why) in &again {
+            said.note(format!("TIMING RUNS AGAIN: {unit}: the refused run {} ran it green, but {why}{refused} ({})", &old[..12], traintickets::ENABLED_KEY));
+        }
+        ran.difference(&left).cloned().collect()
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(super) fn keep(mut self, root: &Path, fleet_home: &Path, s: &RungSettings, base: &str, head: &str, tree: &str, ran: &job::Ran, order: &[&Unit]) -> Option<()> {
         if !complete(ran, order) || self.runtime != runtime(s)? { return None; }
         let mut red = Vec::new();
-        for (part, unit) in ran.parts.iter().zip(order) {
+        for unit in order {
+            // complete() holds exactly one part per unit; a rung with a quiet part returns its parts part by part.
+            let part = ran.parts.iter().find(|p| p.unit == unit.name)?;
             let r = part.receipt();
             if !r.reds().is_empty() { red.push(&unit.name); }
             else if !unit.audit && part.rc == Some(0) && r.passed > 0 && r.skipped == 0 { self.held.insert(unit.name.clone()); }
         }
         let _ = carry_commits(root, fleet_home, &[base, head], true);
-        self.history.insert(0, json!({"head": head, "base": base, "tree": tree, "runtime": self.runtime,
-            "at": self.at, "green": self.held, "red": red}));
+        let mut row = json!({"head": head, "base": base, "tree": tree, "runtime": self.runtime,
+            "at": self.at, "green": self.held, "red": red});
+        if self.tickets.enabled {
+            // Its ticket stands only on this same base (narrow reuses no other), so it allows 0 commits behind.
+            if let Err(why) = traintickets::attach(&self.tickets, &self.trunk_ref, head, tree, base, 0, traintickets::now()) {
+                row["ticket_refused"] = json!(why);
+            }
+        }
+        self.history.insert(0, row);
         self.history.truncate(CANDIDATES);
         let mut doc = json!({"scope": self.scope, "refusals": self.history});
         let key = repogate::host_verdict_key(s.fab_home.as_deref()?).ok()?;
@@ -691,10 +694,17 @@ impl Retry {
     }
 }
 
-/// A missing, repeated or incomplete part must neither be saved nor pass a narrowed retry.
+/// A missing, repeated or incomplete part must neither be saved nor pass a narrowed retry. Parts are matched by unit,
+/// not by position: a rung that runs its FLEET_TEST_QUIET units in a part of their own returns its parts part by part.
 pub(super) fn complete(ran: &job::Ran, order: &[&Unit]) -> bool {
-    ran.rc == Some(0) && ran.parts.len() == order.len() && ran.parts.iter().zip(order).all(|(p, u)| {
-        let r = p.receipt();
-        p.side == "tip" && p.attempt == 0 && p.unit == u.name && r.executed && (r.passed > 0 || !r.reds().is_empty())
+    ran.rc == Some(0) && ran.parts.len() == order.len() && order.iter().all(|u| {
+        let mut mine = ran.parts.iter().filter(|p| p.unit == u.name);
+        match (mine.next(), mine.next()) {
+            (Some(p), None) => {
+                let r = p.receipt();
+                p.side == "tip" && p.attempt == 0 && r.executed && (r.passed > 0 || !r.reds().is_empty())
+            }
+            _ => false,
+        }
     })
 }

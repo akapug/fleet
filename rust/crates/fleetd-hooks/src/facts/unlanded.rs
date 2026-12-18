@@ -1,11 +1,11 @@
 //! The spawn door's work-in-progress evidence (rules/spawn_wip.ts), as two facts.
 //!
-//! `lanes.unlanded`: the lanes of one checkout not merged into its base by ancestry, each with its tip, its age and the
-//! seat that wrote its tip (the `Fleet-Seat` trailer), plus the seat the front proved for this call (`seat`, from the
-//! call's bound key: never the payload's own `seat` field, which a caller writes). One `git for-each-ref --no-merged`
-//! answers every lane at once (about 0.12 s over 1,160 refs on the hub, 12-09); the answer is held `cache_s` in this
-//! resident and says whether it was read by this call (`fresh`), so only a fresh, uncut read can back a refusal. A failed
-//! refresh serves the last read with its age and `stale_why`; with no read at all the fact says `unread`.
+//! `lanes.unlanded`: the lanes of one checkout not merged into its base by ancestry, each with its tip, its age and
+//! the seat that wrote its tip (the `Fleet-Seat` trailer), plus the seat the front proved for this call (`seat`,
+//! from the call's bound key: never the payload's own `seat` field, which a caller writes). One `git for-each-ref
+//! --no-merged` answers every lane at once; the answer is held `cache_s` in this resident and says whether it was
+//! read by this call (`fresh`), so only a fresh, uncut read can back a refusal. A failed refresh serves the last
+//! read with its age and `stale_why`; with no read at all the fact says `unread`.
 //!
 //! `lanes.content_landed`: which of the given tips main already holds by content, tools/prior-art's test: `git merge-tree`
 //! of the base and the tip is clean and writes the base's own tree (a squash-landed or merged-forward lane). One

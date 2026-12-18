@@ -1,8 +1,3 @@
-//! `agentmap.verb_rows(root)`: every verb `<release>/routes.json` names, each with its
-//! `FEATURES.md` tool gist or `"routed <route>"` — gen4 `cli_release.rs`'s `verb_rows`/`kit`/
-//! `feature_rows`/`route_of`/`route_one`/`longest`/`dedupe`/`cells`/`verbs_in` vendored here for
-//! the map index's `verbs` source (fleetd-store cannot depend on fleetd-bin). The parsing laws are
-//! byte-for-byte the gen4 port of `fleetd/toolkit.py`; `JsonValue` is serde_json here.
 
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -132,9 +127,6 @@ fn dedupe(items: impl IntoIterator<Item = String>) -> Vec<String> {
     out
 }
 
-/// fleetd/toolkit.py `_rows(text)`: the `## Features` rows (name -> status, section) in order and
-/// the commands table.
-/// The `## Features` rows: name, status, section (when the row names one).
 type FeatureRows = Vec<(String, String, Option<String>)>;
 /// The commands table: command, its verbs.
 type CommandRows = Vec<(String, Vec<String>)>;

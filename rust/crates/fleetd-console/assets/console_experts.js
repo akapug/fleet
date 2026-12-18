@@ -1,8 +1,3 @@
-// The Experts page's own script: ask, open, expire now and rebuild, each after its confirm sentence, in place.
-// Sent only with a page the loopback listener drew with its token (console.py `_shell`). A press posts to this console's own
-// listener, which runs the door's handler (fleetd/ownerweb.py `experts_route`): the `fleet expert` verb itself, run as him
-// and receipted, so the page and the CLI never diverge. The sentence each press confirms is the button's data-agent-confirm,
-// the same words an agent reads off the page.
 (() => {
 const key = document.body.dataset.key;
 if (!key) return;

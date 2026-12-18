@@ -1,11 +1,3 @@
-//! Seats a row NAMES rest until the row's go-live step is recorded (task/42), on the kernel's clock: gen3
-//! fleetd/seats/restlive.py (the rule) and fleetd/bones/restlive.py (the Tick, mounted at :246 as
-//! `Tick("seat-affects", bones.seat_affects.look_s)`, and the `seat-affects` projection).
-//!
-//! THE FIELD. A row's `affects` names the seats it STOPS, with the go-live step that needs them stopped (`go_live_down`)
-//! and who asked (`affects_by`). A row that names no seat rests nobody, and a row with neither typed field rests nobody
-//! (`standing`: only the filing door that ran the admit rule writes them; task/12960, incident 2026-11-24).
-//!
 //! THE CONSUMER. Each pass reads the task union (duty 8's fold, the `Rows` seam) and, for every open row naming seats,
 //! rests each one through the one rest writer (`wake::rest::mark`); when that row's go-live is recorded (its `landed`
 //! record carries a `go_live` step, an observation of THIS land is recorded, or it closed), the rest this consumer wrote
@@ -15,11 +7,6 @@
 //! WHAT IS NEVER DONE. An owner's own rest is never overwritten and never ended: only a rest whose `by` is `affects` and
 //! whose `because` names the same row is ended. An unreadable fold is a reason, not an empty ledger: nothing is ended on
 //! a failed read. The consumer's record (`<fleet global>/.state/seat-affects.json`) is the plan re-derived at each start.
-//!
-//! NOT BOUND IN GEN5 YET, and said: the admit re-check against the seat authority (gen3 `Authority`: owners, leads) runs
-//! at duty 8's filing door (`fab task add --affects`, via [`admit`] over [`HomeAuthority`]), while this consumer checks
-//! `standing` alone where no authority is bound; the at-rest door (a derived rest takes effect at the seat's turn end,
-//! `interrupt=False`) needs a pane host, so each rest event says gen3's unbound answer.
 
 use crate::bodies::{on, read_record, keep_record, Emitted, Pass, Seams, Tick};
 use crate::wake::rest::{self, RestRecord};
@@ -53,27 +40,19 @@ pub fn ours(rec: &RestRecord, rid: &str) -> bool {
     rec.by == BY && rec.because.starts_with(&format!("affects {rid}:"))
 }
 
-/// The chat-instead guidance every `--affects` refusal carries (gen3 `restlive.INSTEAD`).
 pub const INSTEAD: &str = "A row that only concerns a seat mentions it in chat instead (`fleet chat dm SEAT ...` or the seat's room); \
 `--affects` STOPS each seat it names until the row's go-live step is recorded.";
 
-/// gen3 `fleetd/seats/patterns.py valid_name` (`[A-Za-z0-9._-]{1,64}`).
 pub fn valid_name(name: &str) -> bool {
     (1..=64).contains(&name.len()) && name.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
 }
 
-/// The seat facts [`admit`] asks (gen3 `fleetd/seats/restlive.py Authority`):
-/// owner names (casefolded; `"owner"` is always included beside `chat.owner_names`), every lead seat
-/// (integrator plus every registered project's authored lead; `Err` when any part does not read so
-/// UNKNOWN never rests a seat), and one seat's lead (`crate::lead::lead_for`).
 pub trait Authority {
     fn owners(&self) -> Vec<String>;
     fn leads(&self) -> Result<BTreeSet<String>, String>;
     fn lead_of(&self, seat: &str) -> Option<String>;
 }
 
-/// The real seat authority over a fleet home (gen3 `restlive.Authority`): reads `registry.json`,
-/// `registry-authored.json`, `<state_root>/seats/<seat>.json`, and `<global>/settings.json`.
 pub struct HomeAuthority {
     pub global: PathBuf,
     pub state_root: PathBuf,
@@ -153,8 +132,6 @@ impl Authority for HomeAuthority {
     }
 }
 
-/// Why `by` may not rest `seats` through a row whose go-live step is `down`, else `None` (gen3 `restlive.admit`).
-/// `authority` being `None`, or `leads()` returning `Err`, refuses fail-closed: UNKNOWN never rests a seat.
 pub fn admit(seats: &[String], by: &str, down: Option<&str>, authority: Option<&dyn Authority>) -> Option<String> {
     if seats.is_empty() {
         return None;
@@ -236,8 +213,6 @@ pub fn standing(row: &Value) -> Option<String> {
     None
 }
 
-/// True when the row's go-live step is recorded: it closed, an observation of the land it carries NOW is recorded
-/// (gen3 `observed.binds`), or its `landed` record carries a declared `go_live` step.
 pub fn gate(row: &Value) -> bool {
     let status = row.get("status").or_else(|| row.get("state")).and_then(Value::as_str).unwrap_or("");
     if CLOSED.contains(&status) {
@@ -264,8 +239,6 @@ pub enum Act {
 
 pub type Step = (Act, String, String, String);
 
-/// [(act, seat, rid, said)] from the rows and what this consumer already rested (gen3 `plan`, PURE).
-///
 /// `rows` is {id: row} carrying `affects`, `go_live_down`, `affects_by` and the go-live half; `rested` the consumer's own
 /// record ({seat: {row, at[, released]}}); `held(seat)` the seat's rest record as the three-way reader answers it;
 /// `admit_row(row)` why a row may not rest its seats, else None.

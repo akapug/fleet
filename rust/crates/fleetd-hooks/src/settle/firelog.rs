@@ -1,9 +1,3 @@
-//! Whisper fire log writer and did-it-help checker (gen3 `fleetd/hooks/firelog.py:47-243`):
-//! - [`record`]: appends one JSONL turn row per non-fast-path `UserPromptSubmit` to
-//!   `<inject.fire_log_dir>/<seat_key>.jsonl`, rotates past `inject.fire_log_max` to `.1`, closes the
-//!   session's prior check window ([`close`]), and arms any matching `inject.fire_checks` globs ([`arm`]).
-//! - [`followed`]: matches each next main-thread tool call of an armed session against its armed checks
-//!   and appends `matched` / `not matched` verdict rows once the answer has left.
 
 use std::fs::{self, OpenOptions};
 use std::io::Write as _;
@@ -43,9 +37,7 @@ pub(crate) struct Turn<'a> {
     pub in_context: usize,
 }
 
-/// session -> its armed notes, oldest first (gen3 `_PENDING`, an ordered dict).
 static PENDING: Mutex<Vec<(String, Pending)>> = Mutex::new(Vec::new());
-/// Guards size-check + rotation in [`append`] (gen3 `_LOCK`).
 static WRITE_LOCK: Mutex<()> = Mutex::new(());
 
 fn setting(env: &Env<'_>, key: &str, default: u64) -> u64 {

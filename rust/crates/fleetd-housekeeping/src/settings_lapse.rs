@@ -1,8 +1,8 @@
-//! The gc loop's settings-lapse step: every `--until` dose whose deadline passed is written out of the fleet's and fab's
-//! host overrides (fleetd-store `Product::lapse_expired`: the key takes back the value the dose replaced, its record goes,
-//! one `lapse` row in each product's settings-changes ledger). A read through the store already answers so; the step
-//! makes the raw file agree for the readers that parse it directly (12-11: an 11-29 seats.integrator_seat dose still
-//! steered the wall wake). A pass without apply reports what it would lapse. Off is `gcloop.steps` without it.
+//! The gc loop's settings-lapse step: every `--until` dose whose deadline passed is written out of the fleet's and
+//! fab's host overrides (fleetd-store `Product::lapse_expired`: the key takes back the value the dose replaced, its
+//! record goes, one `lapse` row in each product's settings-changes ledger). A read through the store already
+//! answers so; the step makes the raw file agree for the readers that parse it directly. A pass without apply
+//! reports what it would lapse. Off is `gcloop.steps` without it.
 
 use fleetd_store::settings::catalog::Catalog;
 use fleetd_store::settings::products::Product;

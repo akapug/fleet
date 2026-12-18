@@ -183,7 +183,7 @@ func TestExitForAndB64Decode(t *testing.T) {
 }
 
 func TestJobListRefusesMissingSubmittedByFilterEcho(t *testing.T) {
-	dir, err := os.MkdirTemp("/tmp", "gen5-oldfabd-")
+	dir, err := os.MkdirTemp("/tmp", "current-oldfabd-")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -221,14 +221,13 @@ func TestJobListRefusesMissingSubmittedByFilterEcho(t *testing.T) {
 	}()
 	tok := "tok"
 	b := &Binding{Socket: sock, Token: &tok, Project: "p", Repo: "r"}
-	_, err = JobList(b, "p", false, 10, nil, "gen5/neon")
+	_, err = JobList(b, "p", false, 10, nil, "current/neon")
 	if err == nil || !strings.Contains(err.Error(), "predates the submitter filter") {
 		t.Fatalf("JobList(old fabd) err = %v, want predates the submitter filter refusal", err)
 	}
 }
 
 func TestChunkTimeoutScalesWithBytesAndDoorTuning(t *testing.T) {
-	// Shipped defaults (gen3 3517c212d4): 30s + sent/262144 + read/8388608.
 	got := ChunkTimeout(nil, 16<<20, 64<<20)
 	// 30 + 64 + 8 = 102s
 	if got != 102*time.Second {

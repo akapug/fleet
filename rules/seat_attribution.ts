@@ -1,5 +1,3 @@
-// fleetd/hooks/rungs/seat_attribution.py as a hosted rule: a seat's push that credits a model in a commit.
-//
 // Ported by hand, line for line. The rung's own decision stays here: its mode and seat gates, the push loop and its
 // `unsure` bookkeeping, `_published_tips`' word checks (a dynamic or glob word, a destination option or its abbreviation,
 // a git option before `push` other than `-C`, a GIT_ assignment but the config-file pair), the refspec walk with its delete and glob arms, the
@@ -36,10 +34,10 @@ const MODELS_KEY = "judge.attribution_models";
 const MAX_KEY = "judge.attribution_max_commits";
 const SECONDS_KEY = "judge.attribution_git_seconds";
 const DESTINATION_OPTIONS: readonly string[] = ["--repo", "--receive-pack", "--exec", "--upload-pack"];
-/** GIT_ assignments that pick only which config FILES git reads. The fleet contract runs git with GIT_CONFIG_GLOBAL=/dev/null,
- *  and every git fact here already reads with it (facts/git.rs), so the destination's live refs still prove what it holds
- *  (12-08: refusing on them judged a published snapshot's old credit on every push of every lane cut from it). Any other
- *  GIT_ assignment (GIT_DIR, GIT_SSH_COMMAND, ...) can move what the push reads or where it goes, and still cancels the proof. */
+/* * GIT_ assignments that pick only which config FILES git reads. The fleet contract runs git with GIT_CONFIG_GLOBAL=/dev/null,
+ * and every git fact here already reads with it (facts/git.rs), so the destination's live refs still prove what it holds
+ *. Any other
+ * GIT_ assignment (GIT_DIR, GIT_SSH_COMMAND,...) can move what the push reads or where it goes, and still cancels the proof. */
 const CONFIG_FILE_ASSIGNS: readonly string[] = ["GIT_CONFIG_GLOBAL", "GIT_CONFIG_NOSYSTEM"];
 /** `re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", ...)`. */
 const SHA = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/;

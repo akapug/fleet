@@ -1,0 +1,176 @@
+
+use crate::clock::{Body, Ctx, Input, Mount, Outcome};
+use crate::ops_passes::rollout::{count, RolloutConfig, RolloutState, KEPT};
+use crate::settings::Settings;
+use crate::Bones;
+use serde_json::json;
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::sync::{Arc, Mutex};
+use std::time::UNIX_EPOCH;
+
+pub const TICK: &str = "timer:kernel:tick:routes";
+pub const PROJECTION: &str = "rollout";
+/// The kernel event the tick emits and the projection folds.
+pub const EVENT: &str = "routes.counted";
+
+/// Main's lands as the lands fold holds them, oldest first: (the land's epoch, its new tip).
+pub type Lands = Arc<dyn Fn() -> Vec<(f64, String)> + Send + Sync>;
+
+pub type Show = Arc<dyn Fn(&str) -> Result<String, String> + Send + Sync>;
+
+/// The settings the tick and the projection read, checked at start.
+#[derive(Clone, Debug)]
+pub struct Knobs {
+    pub look_s: f64,
+    pub window_s: f64,
+    pub old_values: BTreeSet<String>,
+    pub freshness_s: f64,
+    pub min_observations: usize,
+    pub stuck_s: f64,
+}
+
+impl Knobs {
+    pub fn of(s: &Settings) -> Knobs {
+        Knobs {
+            look_s: s.num("bones.pulse.routes_look_s"),
+            window_s: s.num("bones.pulse.routes_window_min") * 60.0,
+            old_values: s.words("bones.pulse.old_route_values").into_iter().collect(),
+            freshness_s: s.num("sensors.counter_freshness_s"),
+            min_observations: usize::try_from(s.value("sensors.counter_min_observations").as_u64().unwrap_or(3)).unwrap_or(3),
+            stuck_s: s.num("sensors.counter_stuck_s"),
+        }
+    }
+
+    pub fn config(&self) -> RolloutConfig {
+        RolloutConfig { freshness_s: self.freshness_s, min_observations: self.min_observations, stuck_s: self.stuck_s }
+    }
+}
+
+fn instant(at: f64) -> std::time::SystemTime {
+    crate::clock::safe_system_time(at)
+}
+
+fn tick(lands: &Lands, show: &Show, knobs: &Knobs, counted: &mut (BTreeMap<String, usize>, VecDeque<String>), now: f64) -> Vec<(f64, String, serde_json::Value)> {
+    let rows = lands();
+    let Some(tip) = rows.last() else {
+        return vec![(now, format!("routes/unread/{now}"), json!({"why": "main has no observed revision", "checked_at": now}))];
+    };
+    let window = knobs.window_s;
+    let base = rows.iter().rev().find(|(at, _)| *at <= now - window);
+    let mut out = Vec::new();
+    let mut seen: BTreeSet<&str> = BTreeSet::new();
+    for (at, sha) in [base, Some(tip)].into_iter().flatten() {
+        if !seen.insert(sha.as_str()) {
+            continue;
+        }
+        let n = match counted.0.get(sha) {
+            Some(n) => *n,
+            None => match (show)(sha).and_then(|text| count(&text, &knobs.old_values)) {
+                Ok(n) => {
+                    counted.0.insert(sha.clone(), n);
+                    counted.1.push_back(sha.clone());
+                    n
+                }
+                Err(kind) => {
+                    out.push((now, format!("routes/unread/{sha}/{now}"), json!({"why": format!("routes.json unread at {sha}: {kind}"), "checked_at": now})));
+                    continue;
+                }
+            },
+        };
+        out.push((*at, format!("routes/{sha}/{now}"), json!({"sha": sha, "old": n, "checked_at": now})));
+    }
+    while counted.0.len() > KEPT {
+        if let Some(old) = counted.1.pop_front() {
+            counted.0.remove(&old);
+        } else {
+            break;
+        }
+    }
+    out
+}
+
+/// `timer:kernel:tick:routes`: one look each `bones.pulse.routes_look_s`.
+struct Tick {
+    lands: Lands,
+    show: Show,
+    knobs: Arc<Knobs>,
+    counted: (BTreeMap<String, usize>, VecDeque<String>),
+}
+
+impl Body for Tick {
+    fn run(&mut self, ctx: &mut Ctx) -> Outcome {
+        let now = ctx.now.duration_since(UNIX_EPOCH).map_or(0.0, |d| d.as_secs_f64());
+        let events = tick(&self.lands, &self.show, &self.knobs, &mut self.counted, now);
+        let moved = !events.is_empty();
+        for (at, key, data) in events {
+            ctx.emit_at(EVENT, &key, data, instant(at));
+        }
+        ctx.wake_in(fleetd_infra::time::safe_duration_secs(self.knobs.look_s.max(1.0)));
+        if moved {
+            Outcome::Changed
+        } else {
+            Outcome::Unchanged
+        }
+    }
+}
+
+struct Projection {
+    state: Arc<Mutex<RolloutState>>,
+    knobs: Arc<Knobs>,
+}
+
+impl Body for Projection {
+    fn run(&mut self, ctx: &mut Ctx) -> Outcome {
+        let mut changed = false;
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        for e in ctx.events() {
+            if e.etype != EVENT {
+                continue;
+            }
+            let why = e.data.get("why").and_then(serde_json::Value::as_str).map(str::to_owned);
+            let sha = e.data.get("sha").and_then(serde_json::Value::as_str);
+            let old = e.data.get("old").and_then(serde_json::Value::as_u64).and_then(|n| usize::try_from(n).ok());
+            let checked_at = e.data.get("checked_at").and_then(serde_json::Value::as_f64);
+            let at = e.at.duration_since(UNIX_EPOCH).map_or(0.0, |d| d.as_secs_f64());
+            state.apply(at, sha, old, checked_at, why);
+            changed = true;
+        }
+        if changed {
+            Outcome::Changed
+        } else {
+            Outcome::Unchanged
+        }
+    }
+
+    fn query(&self, args: &[String]) -> Option<Vec<String>> {
+        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let now = crate::kernel::secs(crate::clock::now_system_time());
+        Some(state.query_args(args, now, self.knobs.window_s, &self.knobs.config()))
+    }
+}
+
+pub fn mount(bones: &Bones, lands: Lands, show: Show) -> Result<(), String> {
+    let knobs = Arc::new(Knobs::of(bones.settings()));
+    let state = Arc::new(Mutex::new(RolloutState::default()));
+    bones.project(
+        PROJECTION,
+        5,
+        Mount {
+            inputs: vec![Input::Event(EVENT.into())],
+            due_in: None,
+            at_start: false,
+            doc: "old-generation routes in routes.json on main, by land, and their change over the window [--json]".into(),
+            body: Box::new(Projection { state, knobs: Arc::clone(&knobs) }),
+        },
+    )?;
+    bones.mount(
+        TICK,
+        Mount {
+            inputs: Vec::new(),
+            due_in: None,
+            at_start: true,
+            doc: "old-generation routes on main's newest land and the land bones.pulse.routes_window_min before it, once per commit".into(),
+            body: Box::new(Tick { lands, show, knobs, counted: (BTreeMap::new(), VecDeque::new()) }),
+        },
+    )
+}

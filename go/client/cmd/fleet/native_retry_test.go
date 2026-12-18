@@ -223,7 +223,6 @@ func TestHookCLIUsesNativeEndpointAndNeverFallsBackPostConnect(t *testing.T) {
 		<-nativeDone
 	}()
 
-	// 0. Tooth 1 (HOLD 6e07dee1edcd): Stop with the route's events empty reaches primary directly.
 	t.Setenv(sock.EnvNativeSock, nativeSock)
 	setRouteWords(t, primarySock, "ops", "hook.policy")
 	setRouteWords(t, primarySock, "events", "")
@@ -455,9 +454,6 @@ func TestHookCLIRetriesPrimaryOnNativeZeroSideEffectRefusalOnly(t *testing.T) {
 	}
 	out4, errOut4, rc4 := runCLI(t, stopStdin, "hook", "--sock", primarySock, "--timeout", "2000", "--hello", "1000",
 		"--", wrapper, "gate")
-	// Owner 12-02 (P0 arrest: "a hook may deny only by a rule's own decision; an infrastructure failure never denies the
-	// agent's call"): a lost native answer goes on unread, exit 0 (it was exit 1, a "hook error" on the seat), counted
-	// transport_failed (it was call_failed); the Python wrapper still never runs.
 	if rc4 != 0 || out4 != "" || !isUnread("Stop", out4, errOut4, rc4) {
 		t.Fatalf("post-send EOF must be the unread answer, exit 0: rc=%d stdout=%q stderr=%q", rc4, out4, errOut4)
 	}
@@ -467,7 +463,6 @@ func TestHookCLIRetriesPrimaryOnNativeZeroSideEffectRefusalOnly(t *testing.T) {
 	if hits4.Load() != 1 || primaryHits.Load() != 2 {
 		t.Fatalf("post-send EOF must not fall back: native=%d primary=%d, want 1/2", hits4.Load(), primaryHits.Load())
 	}
-	// The earlier untyped refusal was one unread row; this drop adds one transport failure (owner 12-02, above).
 	if rows := counterRows(t, state); len(rows) != 2 || rows[0]["why"] != "hook_unavailable" || rows[1]["why"] != "transport_failed" {
 		t.Fatalf("the post-send failure must be counted once: %v", rows)
 	}
@@ -478,9 +473,6 @@ func TestHookCLIRetriesPrimaryOnNativeZeroSideEffectRefusalOnly(t *testing.T) {
 	dropPrimary.Store(true)
 	out5, errOut5, rc5 := runCLI(t, stopStdin, "hook", "--sock", primarySock, "--timeout", "2000", "--hello", "1000",
 		"--", wrapper, "gate")
-	// Owner 12-02 (P0 arrest: "a hook may deny only by a rule's own decision; an infrastructure failure never denies the
-	// agent's call"): a lost native answer goes on unread, exit 0 (it was exit 1, a "hook error" on the seat), counted
-	// transport_failed (it was call_failed); the Python wrapper still never runs.
 	if rc5 != 0 || out5 != "" || !isUnread("Stop", out5, errOut5, rc5) {
 		t.Fatalf("post-send EOF on guarded primary retry must be the unread answer, exit 0: rc=%d stdout=%q stderr=%q", rc5, out5, errOut5)
 	}
@@ -823,13 +815,6 @@ func setRouteWords(t *testing.T, primarySock, field, csv string) {
 	}
 }
 
-// THE 12-02 ARREST (owner present: "how are we creating hooks that are so completely restrictive that agents cant even
-// do normal work?"): fleetc's read from the Rust native socket timed out ("native call attempted; Python wrapper
-// suppressed: ... fleetd-native.sock: i/o timeout") and the client exited 1, a "PreToolUse:Bash hook error" on the
-// seat. A hook denies only by a rule's own decision; a front that took the call and never answered is fleet's state
-// unread. A fake native socket that accepts, says hello, reads the PreToolUse and never answers: the call exits 0
-// inside the caller's patience with nothing on stdout, one stderr line, no Python wrapper started, and one
-// transport_failed row naming the event, seat, tool and wait.
 func TestNativeTransportFailureNeverDenies(t *testing.T) {
 	state, err := os.MkdirTemp("", "tf-")
 	if err != nil {
@@ -925,11 +910,6 @@ func TestNativeTransportFailureNeverDenies(t *testing.T) {
 	}
 }
 
-// THE RESTART GAP (meld-1796150478 row 18fa05a81b97): while the Python front restarts, the Rust front answers a call only
-// Python can answer with hook_unavailable front_unready:<why>. That is no answer to run the call on: fleetc asks the
-// native socket again inside its --timeout, and once the front can take the deferral (not_moved) the primary takes it.
-// Past the bound the call is unread, counted with the wait, never let through at once. THE TOOTH: before, the first
-// front_unready was the unread answer, at once, and the primary never saw the call.
 func TestHookWaitsOutAFrontRestartInsteadOfRunningTheCallUnchecked(t *testing.T) {
 	state, err := os.MkdirTemp("", "fu-")
 	if err != nil {
@@ -1041,10 +1021,10 @@ func TestHookWaitsOutAFrontRestartInsteadOfRunningTheCallUnchecked(t *testing.T)
 	}
 }
 
-// NO REFUSAL IS SILENT (meta 12-02: PreToolUse calls denied as "hook error", nothing in hooks-unanswered.jsonl). A gate
-// handed back to a Python front that never answers inside the caller's patience is counted with its event, its reason
-// and how long it waited; and a call the caller stops first (the harness's own hook timeout signals the client) is
-// counted too. THE TOOTH: rows carried no wait, and a signalled client died with no row at all.
+// NO REFUSAL IS SILENT. A gate handed back to a Python front that never answers inside the caller's patience is
+// counted with its event, its reason and how long it waited; and a call the caller stops first (the harness's own
+// hook timeout signals the client) is counted too. THE TOOTH: rows carried no wait, and a signalled client died
+// with no row at all.
 func TestEveryCallWithNoAnswerIsCountedWithItsWait(t *testing.T) {
 	state, err := os.MkdirTemp("", "nr-")
 	if err != nil {

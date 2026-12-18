@@ -1,6 +1,3 @@
-//! Gen3's `replica.since` (`fleetd/replica.py`): the hub's half of the hubless pull. The feed is
-//! the hub's own bytes, named by where they live, never by a path on the hub's disk:
-//!
 //! ```text
 //! store/adopted/F, store/fleet-global/SUB/F             the store roots the store owner reads
 //! store/project/P/SUB/F, store/adopted-project/P/D/F   a project's roots, for each project asked for
@@ -15,17 +12,6 @@
 //! name (`want`). With nothing new the call holds, looking again every `replica.tick_ms`, until
 //! `replica.hold_ms` (clamped to four fifths of the handler deadline). The route table marks this op
 //! `waits`, so a held call parks out of the call pool.
-//!
-//! Divergence named, not stubbed: `state/hub-pool-policy.json` is gen3's *virtual* record, produced
-//! by duty 5's capacity reading (`fleetd/burnread.py` `Reading.pool_policy`) and the resident pace
-//! producer. Neither is composed in gen5, so the item is absent here — read from disk if some
-//! producer writes it, never invented. Likewise the reflex folders are duty 6's files
-//! (`fleetd/hooks/reflex.py`), read where they live; an absent folder is not an item.
-//!
-//! Every setting below folds gen3's way (`handlers.fold._lookup(key)[0]`): the fleet host override
-//! over the shipped catalog, so a key the host does not set answers its shipped default. That fold is
-//! load-bearing for `replica.state_records`, whose default names the nine burn records: a feed that read
-//! only the host file would serve no `state/*` item at all.
 
 use crate::settings::catalog::Catalog;
 use crate::settings::products::Product;
@@ -132,7 +118,6 @@ pub fn project_of(item: &str) -> Option<&str> {
     }
 }
 
-/// A body as gen3 puts it on the wire: `{text}` when it is UTF-8, `{b64}` otherwise (`_encode`).
 fn encode_body(body: &[u8]) -> Map<String, Value> {
     let mut out = Map::new();
     match std::str::from_utf8(body) {
@@ -209,10 +194,6 @@ enum AnswerPlan {
 /// Duty 11's replica feed: `replica.since` over one state root.
 pub struct ReplicaDuty {
     state_root: PathBuf,
-    /// The settings fold gen3's `Feed` reads (`handlers.fold._lookup(key)[0]`): the fleet product, so a
-    /// key with no host override answers its shipped default. `replica.state_records` alone defaults to
-    /// the nine burn records, and a feed that read only the host file would serve no `state/*` item at
-    /// all (`fleetd/defaults.d/fleetd.json`).
     fleet: Product,
     fab_home: Option<PathBuf>,
     epoch: String,
@@ -308,9 +289,6 @@ impl ReplicaDuty {
         let mut out = Vec::new();
         let mut seen: BTreeSet<String> = BTreeSet::new();
         let mut triples: BTreeSet<(String, String, PathBuf)> = BTreeSet::new();
-        // The feed reads with no caller's environment, as gen3's `replica.since` does
-        // (`store_roots(&self.fleet_global, &BTreeMap::new(), project)`, ca45711a21): no
-        // `FLEET_ADOPTED_DIR` — the daemon's own included — names the adopted root.
         let environ = BTreeMap::new();
         let mut roots: Vec<StoreRoot> = scoped_roots(&self.state_root, &environ, None);
         for project in projects {
@@ -375,12 +353,10 @@ impl ReplicaDuty {
         out
     }
 
-    /// One file's bytes, read no-follow so a substituted link never answers for it. A file that will not
-    /// read is reported gone by the caller, as gen3's `_store` reports an unreadable entry, never a body.
+    /// One file's bytes, read no-follow so a substituted link never answers for it.
     fn read_file(&self, path: &Path) -> Option<Vec<u8>> {
         let mut options = OpenOptions::new();
         options.read(true);
-        // fail-open-allow: gen3 replica reads an unreadable store entry as absent, never as its bytes.
         let mut file = open_no_follow(path, &mut options, true).ok()?;
         let mut body = Vec::new();
         #[cfg(test)]
@@ -406,10 +382,6 @@ impl ReplicaDuty {
         let changed: Vec<(String, PathBuf, Sig)> = {
             let held = self.held.lock().unwrap_or_else(|e| e.into_inner());
             now.into_iter()
-                // A row the feed last reported gone (sha None) has a change to report again when the item is back,
-                // even with the signature it left with: gen3's `_store` reads every path back whose `(sig, e)`
-                // returns after it left `root.files`, and puts it back in `items`. Comparing the signature alone
-                // kept a file moved away and put back unchanged gone forever.
                 .filter(|(item, _, sig)| !held.rows.get(item).is_some_and(|row| row.sha.is_some() && row.sig == *sig))
                 .collect()
         };
@@ -420,7 +392,6 @@ impl ReplicaDuty {
                     let sha = crypto::sha256_hex(&body);
                     updates.push(RefreshUpdate::Present(item, path, sig, sha));
                 }
-                // Gone since the walk, or unreadable: not a change this pass (gen3 `_file` returns).
                 None => {
                     if fs::symlink_metadata(&path).is_err() {
                         updates.push(RefreshUpdate::Gone(item, path, sig));
@@ -468,7 +439,6 @@ impl ReplicaDuty {
             let items = want
                 .iter()
                 .map(|item| {
-                    // gen3 asks the held body only for a name it makes in scope; anything else is `gone`.
                     let path = if item_ok(item) && mine(item) {
                         held.rows
                             .get(item)
@@ -673,8 +643,6 @@ impl Duty for ReplicaDuty {
             return Err(Refusal::new("authentication_required"));
         }
         let request = call.request;
-        // gen3 reads every member with `request.get`, so a member sent as JSON null is None (the
-        // absent case) and only a member of the wrong type is refused.
         let cursor = match request.get("cursor") {
             None | Some(Value::Null) => None,
             Some(v @ Value::Object(_)) => Some(v),
@@ -713,7 +681,6 @@ impl Duty for ReplicaDuty {
         };
         let page = self.setting_u64(PAGE_KEY, DEFAULT_PAGE_BYTES as u64) as usize;
         let tick = Duration::from_millis(self.setting_u64(TICK_KEY, DEFAULT_TICK_MS));
-        // Hold under four fifths of what the front gave this call (gen3 `handler_timeout * 0.8`).
         let hold = Duration::from_millis(hold_ms).min(call.left().mul_f64(0.8));
         let deadline = Instant::now() + hold;
         let before_seq = cursor.and_then(|c| c.get("seq").and_then(Value::as_u64));
@@ -865,7 +832,7 @@ mod tests {
     }
 
     #[test]
-    fn item_names_follow_gen3s_grammar() {
+    fn item_names_follow_priors_grammar() {
         assert!(item_ok("store/fleet-global/premises/a.md"));
         assert!(item_ok("store/project/alpha/premises/a.md"));
         assert!(item_ok("store/adopted-project/alpha/dir-memory/a.md"));
@@ -905,7 +872,7 @@ mod tests {
     #[test]
     fn replica_answer_does_not_hold_held_mutex_across_disk_reads() {
         let dir = std::env::temp_dir().join(format!(
-            "gen5-replica-busy-lock-{}",
+            "current-replica-busy-lock-{}",
             std::process::id()
         ));
         let _ = fs::remove_dir_all(&dir);
@@ -950,14 +917,10 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
-    /// Regression for READ-AFTER P2 on 61143ec2f: `ReplicaDuty::new` resolves `fab_home` via
-    /// `fleetd_infra::fabhome::composed` matching `SettingsDuty::new` (so `<estate>/.fleet/_global`
-    /// serves `<estate>/.fab/_global/settings.json` as `settings/fab.json` even with `FAB_HOME` unset),
-    /// and expands/normalizes `FAB_HOME` through `fabhome::absolute` for both `_global` and opaque roots.
     #[test]
     fn replica_new_resolves_composed_fab_home_and_expands_pinned_fab_home() {
         let dir = std::env::temp_dir().join(format!(
-            "gen5-replica-fabhome-cure-{}",
+            "current-replica-fabhome-cure-{}",
             std::process::id()
         ));
         let _ = fs::remove_dir_all(&dir);
@@ -1011,14 +974,11 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
-    /// A store file moved away and put back unchanged (same inode, mtime and size) is reported present again: the
-    /// feed's held row is marked gone (sha None) while it is away, and the signature it left with must not hide it
-    /// when it returns. Gen3's `_store` puts the path back in `items` because its `root.files` map loses the path
-    /// while it is away.
+    /// A store file moved away and put back unchanged (same inode, mtime and size) is reported present again: the feed's held row is marked gone (sha None) while it is away, and the signature it left with must not hide it when it returns.
     #[test]
     fn a_store_file_moved_away_and_put_back_unchanged_is_reported_present_again() {
         let dir = std::env::temp_dir().join(format!(
-            "gen5-replica-back-unchanged-{}",
+            "current-replica-back-unchanged-{}",
             std::process::id()
         ));
         let _ = fs::remove_dir_all(&dir);

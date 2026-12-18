@@ -17,7 +17,7 @@ import (
 // fakeRouteFabd starts a minimal unix-socket fabd stub speaking the length-prefixed JSON wire protocol.
 func fakeRouteFabd(t *testing.T, handler func(op string, fields map[string]any) map[string]any) string {
 	t.Helper()
-	dir, err := os.MkdirTemp("/tmp", "gen5-route-fabd-")
+	dir, err := os.MkdirTemp("/tmp", "current-route-fabd-")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -93,8 +93,6 @@ func clearFabdEnv(t *testing.T, home string) {
 	t.Setenv("FABD_REPO", "")
 }
 
-// TestComputeRouteColdUnboundCalls ports gen3 TestAColdUnboundFabCallBindsWithNoPython:
-// every unbound fab compute, read and workflow call binds its client root in Go with no Python hop.
 func TestComputeRouteColdUnboundCalls(t *testing.T) {
 	home := t.TempDir()
 	clearFabdEnv(t, home)
@@ -665,10 +663,8 @@ func TestComputeRouteOnboardEdgeCasesAndCollision(t *testing.T) {
 	}
 }
 
-// The job lives under a box-root project past routewrap.job_root_bound_max, and the job-roots index either misses it or
-// holds fabd's canonical prj_ id, which no discovered variant spells (12-11 14:47Z: from a project checkout,
-// `fab job get job_b8dac13fd4350662ecd78d01` and `fab kill` refused "unbound and under 8 of its 279 project bindings"
-// although the index held the job under prj_f624ff0d4ac94bbe60390c6f). Every job read resolves it.
+// The job lives under a box-root project past routewrap.job_root_bound_max, and the job-roots index either misses
+// it or holds fabd's canonical prj_ id, which no discovered variant spells. Every job read resolves it.
 func TestJobRootResolvesPastTheBoundCapAndFromTheIndexedCanonicalProject(t *testing.T) {
 	home := t.TempDir()
 	clearFabdEnv(t, home)
@@ -680,8 +676,6 @@ func TestJobRootResolvesPastTheBoundCapAndFromTheIndexedCanonicalProject(t *test
 	held := map[string]string{far: "p11", indexed: "p10"}
 	var asks atomic.Int32
 	var refusal atomic.Bool
-	// fabd's job.get as gen5 policy.rs authorize_job answers it: no project is DENIED, an unknown job NOT_FOUND, and a
-	// project other than the job's DENIED; a project names its prj_ id or its display name.
 	sock := fakeRouteFabd(t, func(op string, fields map[string]any) map[string]any {
 		if op != "job.get" {
 			return map[string]any{"ok": false, "error": "UNKNOWN_OPERATION", "detail": op}
@@ -743,8 +737,6 @@ func TestJobRootResolvesPastTheBoundCapAndFromTheIndexedCanonicalProject(t *test
 		t.Fatalf("RootHolding(indexed prj_ id) = (%q, %v) after %d asks, want (%q, prj_p10/repo10) after 1", root, bound, asks.Load(), box)
 	}
 
-	// A job fabd does not hold is never swept past the cap: one unbound ask and the first 8 variants. Nine is the bound
-	// for one responsive gen5 root in one pass; a silent root's patience retry and the kept client's own fallback ask again.
 	asks.Store(0)
 	said.Reset()
 	if root, _ := s.RootHolding(absent, ""); root != "" {
@@ -756,8 +748,6 @@ func TestJobRootResolvesPastTheBoundCapAndFromTheIndexedCanonicalProject(t *test
 	if !strings.Contains(said.String(), boundMaxKey) {
 		t.Fatalf("absent job: want the cap note, got %q", said.String())
 	}
-	// fabd answered NOT_FOUND to every ask: the note says not found, never refused (12-12: an old job gen5's load window
-	// left on disk read NOT_FOUND, and the client printed "refused ... unbound and under 8 of its N project bindings").
 	if !strings.Contains(said.String(), absent+" not found under 8 of its 12 project bindings") || strings.Contains(said.String(), "refused") {
 		t.Fatalf("absent job: want a not-found note, got %q", said.String())
 	}
@@ -789,9 +779,8 @@ func TestJobRootResolvesPastTheBoundCapAndFromTheIndexedCanonicalProject(t *test
 		}
 	}
 
-	// --project names the binding to ask first, before the root's unbound ask and its other bindings (12-12: `fab job
-	// get J --project P` for a platform project was ignored and the job hunted for across 279 bindings). A named project that
-	// does not hold the job is a first ask, never a filter: the job is still found where it lives.
+	// --project names the binding to ask first, before the root's unbound ask and its other bindings. A named project
+	// that does not hold the job is a first ask, never a filter: the job is still found where it lives.
 	for _, tc := range []struct {
 		named string
 		asks  int32

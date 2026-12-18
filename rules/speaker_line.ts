@@ -1,6 +1,3 @@
-// fleetd/hooks/prompt.py `speaker_block` + fleetd/hooks/ownerwords.py `speaker_lines` as a hosted rule:
-// who typed this prompt, one line per speaker segment, at this prompt only.
-//
 // The decision is Python's own, in its order: blank prompt -> abstain; Fleet's fixed pane nudge -> `fleet (injection)`
 // when `prompt.speakers` is non-empty; otherwise a machine prompt (the seven payload stamps or the machine frames
 // promptshape.opens_a_machine_envelope / harnesstext.GHOST_TIP_RE / drain._injected_prompt) -> abstain; otherwise parse

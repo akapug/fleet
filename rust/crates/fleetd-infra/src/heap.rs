@@ -1,8 +1,4 @@
-//! The heap census's shared parts: what one long-lived structure says it holds ([`Reading`]), how a structure measures
-//! the heap it owns ([`HeapSize`]), and the process's own memory as the kernel and glibc count it ([`ProcessMemory`],
-//! [`Malloc`]). Every duty crate reports its long-lived state through these (its `Duty::census`, and its crate's
-//! `heap_census()` for the statics no duty owns), and the front writes them together as one census line, so a heap that
-//! grows names the structure that grew (12-07: the gen5 front held 3.3 GB of RssAnon with no line saying where).
+//! The heap census's shared parts: what one long-lived structure says it holds ([`Reading`]), how a structure measures the heap it owns ([`HeapSize`]), and the process's own memory as the kernel and glibc count it ([`ProcessMemory`], [`Malloc`]).
 //!
 //! Bytes are an estimate of the heap a structure owns, never its stack size: a collection's capacity times its element
 //! size, plus what each element owns. A B-tree's nodes, a hash table's control bytes and an `Arc`'s counts are
@@ -11,15 +7,6 @@
 //! alive, not what it alone allocated. Holders one reading reports together count a shared allocation once: the task
 //! union's rows, one `Arc<Row>` each across its member folds, published union and merged view, are counted by the
 //! members, the others adding only what no member holds ([`sampled`] walks them against the members).
-//!
-//! A census pass costs what it reads, never what the structures hold (12-07: the first gen5 census walked every row of a
-//! 413 MB task union under the lock every task verb takes, and waited behind bones bodies in 10-21 s runs, so a pass took
-//! 1.3-21.6 s). Two rules keep it so:
-//! - a collection past [`SAMPLE`] entries is measured from that many entries spread evenly across it, scaled to its
-//!   length, and the reading says `estimate`; at or below it every entry is walked and the reading is exact;
-//! - a census takes a structure's lock only through [`peek`], which never waits: a lock another thread holds reads
-//!   `skipped: busy`, and once the pass is past its budget ([`set_pass_deadline`]) every structure not yet read reads
-//!   `skipped: over budget`. A skipped structure is named, never walked.
 
 use serde::Serialize;
 use serde_json::Value;
@@ -713,9 +700,6 @@ mod tests {
         assert!(bytes_of(&held) < full / 100, "{}", bytes_of(&held));
     }
 
-    /// 12-07 tooth: a structure of 100k entries, each keeping a row of 1,000 members alive (the task union's rows are
-    /// that deep), is measured inside the census budget (200 ms by default) from a sample, said as an estimate, within a
-    /// fifth of its walked size. Before the sample the walk visited all 100M members: seconds (red on 410b78e73).
     #[test]
     fn a_hundred_thousand_entries_read_inside_the_budget_as_an_estimate() {
         let row: Arc<Value> = Arc::new(Value::Array((0..1000).map(|n| serde_json::json!(format!("{n:032}"))).collect()));
@@ -734,7 +718,6 @@ mod tests {
         assert!(!Reading::new("test.small", "heap.rs:tests::small", UNBOUNDED).of(small.len(), &small).estimate);
     }
 
-    /// 12-07 tooth: a census never waits on a lock another thread holds, and takes none once its pass is past budget.
     #[test]
     fn peek_never_waits_and_a_spent_budget_skips() {
         let held = Arc::new(Mutex::new(vec![1u8; 4096]));

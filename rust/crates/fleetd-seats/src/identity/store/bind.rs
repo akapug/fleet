@@ -1,8 +1,3 @@
-//! `identity.bind`: a native join's durable first-bind evidence in the canonical operation log (`seatauth.bind_identity`,
-//! gen3 `seatauth.py:448-458` at a8e73dcfbc), not a registry. The receipt marks this principal native even if a roster
-//! projection is lost: the store's own read (`Opened::identities`, `storage.py:855-858`) answers `native_joined` from
-//! it, and consumers then refuse a missing projection instead of falling back.
-//!
 //! An identity already native writes nothing. Otherwise one operation under `fleetd.native-bind/1`, key `first`, verb
 //! `identity.bind`, empty payload, whose result names the seat; it writes no table of its own (the writer's log is the
 //! record), under the same authorization as every identity verb (the seat's role grants `identity.bind`).
@@ -16,7 +11,6 @@ use super::open::Opened;
 use super::write::{self, Context};
 use super::StoreError;
 
-/// gen3's namespace, key and verb for the first native bind.
 pub const NAMESPACE: &str = "fleetd.native-bind/1";
 pub const KEY: &str = "first";
 pub const VERB: &str = "identity.bind";

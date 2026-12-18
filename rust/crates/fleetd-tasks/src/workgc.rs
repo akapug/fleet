@@ -1,39 +1,9 @@
-//! `fab work gc` and `fab work reap`, as gen3 answers them (`fabd/workgc.py`).
-//!
-//! ONE PASS, TWO NAMES. gen3's `reap` is not a second behaviour: the `work.reap` verb is `workgc.command`, the same call
-//! `work.gc` makes (fleetd/workreadops.py:81-83), so both answer this pass's lines. (gen3's resident gc loop step
-//! `work-reap`, `Cleanup.reap` in fabd/workgc.py:1102-1104, answers one line instead; that loop is not this verb.)
-//!
-//! THE SAFETY PROPERTY, which is the whole point: a room may be collected only when nothing in it can be lost. It must
-//! hold no uncommitted work, no live lease may hold it, every commit named by its HEAD or private HEAD reflog must
-//! be held by the trunk or a remote-tracking ref, and it must have sat unmoved past its idle bound. A question that cannot be
-//! answered keeps the room: gen3 raises rather than collecting on an UNKNOWN, because an unread answer is not proof of
-//! safety.
-//!
-//! THE GATES kept from gen3 (`fleetd/defaults.d/gc.json`): the trash root is checked and is the only destination (an
-//! empty, symlinked, non-directory, `/` or home root refuses the whole pass, `:62`; a root not made yet is an empty
-//! trash, made at the first move, as gen3's work gc makes it); and `work.gc_per_pass` bounds the
-//! DRY RUN's promise as well as the apply, because a dry run that promised rooms the apply then deferred read as an
-//! apply that collected nothing (gen3 11-12: `would-collect=95` then `collected=0`).
-//!
 //! Per-mount trash (`gcmounts`, `trash.mount_dir` / `trash.copy_out_fstypes`) moves a victim on another mount into
 //! `<victim mount top>/<trash.mount_dir>` via rename when that is safe and writable; when the configured trash is the
 //! destination and still sits on another mount (a `/tmp` room, whose fstype `trash.copy_out_fstypes` copies out), the
 //! move falls back to a verified copy-then-remove on EXDEV rather than failing. Each per-mount trash is registered in
 //! `<configured trash>/.fleet-mount-trashes`, and the configured trash stands when the mount top is unwritable
 //! or the mount table is unreadable.
-//!
-//! THE ROOMS (gen3 fabd/workgc.py `plan`): every directory under the lane root `<repo>-wt`; every room the repository's
-//! worktree registry names elsewhere (fab scratch lanes, ad hoc `/work` and `/tmp` checkouts) whose branch
-//! `work.reap.kinds` admits (gen3 `scope_of`, :285-295), waiting `work.reap.min_idle_h` and judged within
-//! `work.reap.max_per_pass` status reads a pass (crate::workgc_rotation, gen3 be82f1881098), named REAP? and never
-//! moved unless `work.reap.enabled` is on; and every registry record whose directory is gone. A seat's home is never
-//! collected (:578).
-//!
-//! THE CUSTODY gates beyond the room's own git state (gen3 `_judge_status`, :738-769): a room some live process has as
-//! its cwd, or that this resident runs from, is kept, and a process census that did not read keeps every room it would
-//! have judged. A repository with partial/promisor or shallow storage keeps every room: its refs are no proof that a
-//! commit's payload is held (task/13689's rule, example-project fab/bin/work-trash-empty `local_storage_problem`, 85f56b64b6).
 //!
 //! `work.gc_lane_root_extras` remains unported here.
 
@@ -55,10 +25,8 @@ use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
-/// gen3 gcmounts.REGISTRY: per-mount trash registry file under the configured trash root.
 const MOUNT_REGISTRY: &str = ".fleet-mount-trashes";
 
-/// One room's verdict, gen3's `keep`, `collect`, `report`, and `record`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Verdict {
     /// Untouched, with the reason.
@@ -86,8 +54,6 @@ impl Verdict {
     }
 }
 
-/// Where a room sits, which sets its idle bound and whether it may move (gen3 `scope_of`): under the lane root, or
-/// elsewhere in the repository's registry, admitted by its branch kind.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Scope {
     Lane,
@@ -135,10 +101,6 @@ pub fn trash_root(configured: &str) -> Result<Trash, String> {
         return Err("the trash root is the home directory; refusing, since a collect would move rooms into it"
             .to_owned());
     }
-    // A trash root not made yet is an empty trash: gen3's work gc never reads it before a move (fabd/workgc.py:979 builds
-    // `gcretain.Trash`, which stats nothing; `Trash.place` makes the pass's directory with `os.makedirs(exist_ok=True)`
-    // at the first room it moves, fleetd/gcretain.py:1104-1112), so a dry run on a fresh home plans its rooms. `collect`
-    // makes the directory here too (create_dir_0700 is recursive).
     let meta = match std::fs::symlink_metadata(&path) {
         Ok(meta) => meta,
         Err(e) if e.kind() == io::ErrorKind::NotFound => {
@@ -191,7 +153,6 @@ fn shellexpand_home(raw: &str) -> String {
     }
 }
 
-/// One pass over one repository, gen3's `run()`.
 pub fn pass(root: &Path, settings: &Settings, apply: bool, now_s: i64) -> Result<Value, String> {
     pass_at(root, root, settings, apply, now_s)
 }
@@ -256,8 +217,7 @@ fn cache_root_for<'a>(state_root: &'a Path, repo: &Path) -> Option<&'a Path> {
     (state_root != repo && fs::symlink_metadata(state_root.join(".git")).is_err()).then_some(state_root)
 }
 
-/// A multi-repository caller supplies one plan and reports its bound once, after all per-repo caps. A room a pane is bound
-/// to is kept, and so is every one whose panes did not read (gen3 fabd/workgc.py `bound_panes`).
+/// A multi-repository caller supplies one plan and reports its bound once, after all per-repo caps.
 pub fn pass_in_step(state_root: &Path, repo: &Path, settings: &Settings, apply: bool, now_s: i64, panes: crate::retire::Panes,
                     step: Option<&mut TrashPlan>) -> Result<Value, String> {
     let started = Instant::now();
@@ -300,7 +260,7 @@ pub fn pass_in_step(state_root: &Path, repo: &Path, settings: &Settings, apply: 
     let reported = rooms.iter().filter(|r| r.verdict == Verdict::Report).count();
     let mount_table = if apply { mounts().unwrap_or_default() } else { Vec::new() };
     let mut lines = vec![format!(
-        "fab work gc — {}: {} room(s), {} to collect ({}); trunk {}; every branch kept; collected rooms are moved to the trash, never deleted",
+        "fab work gc — {}: {} room(s), {} to collect ({}); trunk {}; every branch kept; a landed room is removed once nothing in it can be lost, any other goes to the trash",
         repo.display(), rooms.len(), eligible.len(),
         if apply { "APPLYING" } else { "dry run; --apply collects" },
         trunk.clone().unwrap_or_else(|| "UNKNOWN".to_owned()),
@@ -330,6 +290,9 @@ pub fn pass_in_step(state_root: &Path, repo: &Path, settings: &Settings, apply: 
                     (v, w)
                 };
                 if verdict != r.verdict { return Err(format!("fresh safety check says KEEP: {why}")); }
+                if why.starts_with(PINNED) != r.why.starts_with(PINNED) {
+                    return Err(format!("fresh safety check says KEEP: what holds its commits changed since the scan ({why})"));
+                }
                 // A gone directory is no proof that no pane is bound to its path, so a record is re-proven as a room is.
                 match panes().map(|census| census.at(&r.path)) {
                     Err(why) => return Err(format!("fresh safety check says KEEP: pane binding UNKNOWN since the scan ({why})")),
@@ -339,7 +302,15 @@ pub fn pass_in_step(state_root: &Path, repo: &Path, settings: &Settings, apply: 
                 if r.verdict == Verdict::Record { return Ok(()); }
                 occupants_keep(&r.path)
             };
-            match collect(r, repo, &trash, settings, &mount_table, now_s, recheck, occupants_keep) {
+            // A room the land record names landed is removed with its pins or kept: never the trash, whatever look fails.
+            let owed = Cell::new(pins(r) || (finished(r) && recorded_lane(&r.path, settings)));
+            let removed = if finished(r) { remove_landed(r, repo, state_root, settings, &gc, trunk.as_deref(), &recheck, panes, &owed) } else { Err(String::new()) };
+            let removed = if owed.get() {
+                removed.map_err(|kept| format!("kept where it is, never the trash (its reflog's own commits would go with a pruned admin): {kept}"))
+            } else {
+                removed.or_else(|kept| collect(r, repo, &trash, settings, &mount_table, now_s, &kept, recheck, occupants_keep))
+            };
+            match removed {
                 Ok(line) => {
                     cache::evict_dirty(&r.path);
                     lines.push(format!("  {line}"));
@@ -359,7 +330,6 @@ pub fn pass_in_step(state_root: &Path, repo: &Path, settings: &Settings, apply: 
         if let Some(line) = got.get("line").and_then(Value::as_str) { lines.push(line.to_owned()); }
         Some(got)
     };
-    // gen3's tally line (fabd/workgc.py:1017-1019, gen3 rust fleetd-work gcrun.rs:2040-2055).
     let (word, n) = if apply { ("collected", collected.len()) } else { ("would-collect", would.len()) };
     lines.push(format!(
         "fab work gc: {word}={n} kept={}{}{}{}",
@@ -429,7 +399,7 @@ struct MoveChecks<'a> {
 /// `recheck` is the first look, before the move starts; `aside_check` is the occupancy-only look
 /// the copy path runs against the renamed-aside source (task/0b53f757).
 #[allow(clippy::too_many_arguments)]
-fn collect(room: &Room, root: &Path, trash: &Trash, settings: &Settings, mount_table: &[(String, String)], now_s: i64, recheck: impl Fn() -> Result<(), String>, aside_check: impl Fn(&Path) -> Result<(), String>) -> Result<String, String> {
+fn collect(room: &Room, root: &Path, trash: &Trash, settings: &Settings, mount_table: &[(String, String)], now_s: i64, kept: &str, recheck: impl Fn() -> Result<(), String>, aside_check: impl Fn(&Path) -> Result<(), String>) -> Result<String, String> {
     let record_only = room.verdict == Verdict::Record;
     let source = room.move_source()?;
     let base = trash_base(source, &trash.dir, &settings.trash_mount_dir, &settings.trash_copy_out_fstypes, mount_table);
@@ -465,22 +435,144 @@ fn collect(room: &Room, root: &Path, trash: &Trash, settings: &Settings, mount_t
         (dst, residue)
     };
     let (bytes, nodes) = tree_stats(&dest);
-    let record = json!({"room": room.path.display().to_string(), "repo": root.display().to_string(), "collected_at": now_s,
+    let mut record = json!({"room": room.path.display().to_string(), "repo": root.display().to_string(), "collected_at": now_s,
         "why": room.why, "record_only": record_only, "bytes": bytes, "nodes": nodes, "sized_at": now_s});
+    if !kept.is_empty() { record["not_removed"] = json!(kept); }
     // The manifest lands before the outcome is reported: a verified copy whose source would not
     // fully remove is still a collected room — the residue is named, never lost to "move failed".
     let _ = std::fs::write(dest.join("collect.json"), record.to_string());
     let tag = if record_only { "record " } else { "" };
+    let why = if kept.is_empty() { String::new() } else { format!("; not removed: {kept}") };
     Ok(match residue {
-        Some(left) => format!("COLLECT {}  {tag}copied to {}; source not fully removed: {}", room.path.display(), moved.display(), left.display()),
-        None => format!("COLLECT {}  {tag}moved to {}", room.path.display(), moved.display()),
+        Some(left) => format!("COLLECT {}  {tag}copied to {}; source not fully removed: {}{why}", room.path.display(), moved.display(), left.display()),
+        None => format!("COLLECT {}  {tag}moved to {}{why}", room.path.display(), moved.display()),
     })
 }
 
-/// Move `src` to `dst`: a rename while both sit on one filesystem; on EXDEV a copy that must
-/// verify complete before the source is removed, so a victim on another mount still retires
-/// and a failed copy never touches it (task/c7dd01f2857f; gen3 gcretain's `moved`).
-///
+/// The word a finished room's verdict opens with: its tree is clean and the trunk or a remote holds every commit it
+/// names.
+const HELD: &str = "clean, held by ";
+
+/// The word a landed lane room's verdict opens with when its HEAD reflog also names commits only the room holds (an amend, a reset before the land).
+const PINNED: &str = "clean, recorded landed on ";
+
+/// What a finished room's verdict says was read: every commit held, or a landed HEAD whose reflog's own commits are pinned.
+fn held_words(pinned: bool, trunk: &str) -> String {
+    if pinned {
+        format!("{PINNED}{trunk}; its HEAD reflog's own commits are pinned under work.gc_rescue_namespace at removal")
+    } else {
+        format!("{HELD}{trunk} or a remote")
+    }
+}
+
+fn finished(room: &Room) -> bool { room.verdict == Verdict::Collect && (room.why.starts_with(HELD) || pins(room)) }
+
+fn recorded_lane(path: &Path, settings: &Settings) -> bool {
+    room_admin(path).and_then(|a| admin_branch(&a, settings))
+        .is_some_and(|b| b.starts_with("lane/") && landed_lanes(settings).contains_key(&b))
+}
+
+/// A landed room whose reflog's own commits go to pins. It never goes to the trash: a trashed room's admin is pruned with
+/// its reflog, and those commits would be lost.
+fn pins(room: &Room) -> bool { room.verdict == Verdict::Collect && room.why.starts_with(PINNED) }
+
+/// The lanes the land record says landed: each `lane/*` branch and the tips its `pushed` rows name (scripts/land
+/// `record_land_run`, at `work.gc_land_record`). A missing, unreadable or empty-named record names none, so no room is
+/// judged landed by it. Read once per change of the file (its size and mtime), not once per room.
+type Landed = std::sync::Arc<HashMap<String, BTreeSet<String>>>;
+
+fn landed_lanes(settings: &Settings) -> Landed {
+    use std::sync::{Arc, Mutex};
+    static SEEN: Mutex<Option<(PathBuf, u64, i64, Landed)>> = Mutex::new(None);
+    let raw = settings.gc_land_record.trim();
+    if raw.is_empty() { return Arc::default(); }
+    let path = PathBuf::from(shellexpand_home(raw));
+    let Ok(md) = fs::metadata(&path) else { return Arc::default() };
+    let (len, mtime) = (md.len(), md.mtime());
+    let mut seen = SEEN.lock().unwrap_or_else(|p| p.into_inner());
+    if let Some((p, l, m, got)) = seen.as_ref() {
+        if *p == path && *l == len && *m == mtime { return got.clone(); }
+    }
+    let Ok(bytes) = fleetd_infra::fs::read_regular(&path) else { return Arc::default() };
+    let mut lanes: HashMap<String, BTreeSet<String>> = HashMap::new();
+    for line in String::from_utf8_lossy(&bytes).lines().filter(|l| l.contains("\"pushed\"")) {
+        let Ok(row) = serde_json::from_str::<Value>(line) else { continue };
+        let word = |k: &str| row.get(k).and_then(Value::as_str).filter(|s| !s.is_empty());
+        if let (Some("pushed"), Some(lane), Some(tip)) = (word("outcome"), word("lane"), word("tip")) {
+            if lane.starts_with("lane/") && is_oid(tip) { lanes.entry(lane.to_owned()).or_default().insert(tip.to_owned()); }
+        }
+    }
+    let got: Landed = Arc::new(lanes);
+    *seen = Some((path, len, mtime, got.clone()));
+    got
+}
+
+/// Whether a room whose HEAD the trunk holds, and whose reflog names a commit neither the trunk nor a remote holds, is a landed lane that ends now: a `lane/*` branch the land record names pushed at a commit the room holds (its HEAD or one its reflog names), no repository of its own, its HEAD on the trunk.
+#[allow(clippy::too_many_arguments)] // the room's readings, each one gate
+fn landed_with_private_reflog(head_held: bool, reflog_held: bool, own: Option<bool>, branch: Option<&str>, tip: &str, roots: &BTreeSet<String>,
+                              on_trunk: Option<bool>, record: &Landed) -> bool {
+    head_held && !reflog_held && own == Some(false) && on_trunk == Some(true)
+        && branch.filter(|b| b.starts_with("lane/")).and_then(|b| record.get(b))
+            .is_some_and(|tips| tips.contains(tip) || roots.iter().any(|r| tips.contains(r)))
+}
+
+#[allow(clippy::too_many_arguments)] // the room, the proofs the pass already holds and the pane reading
+fn remove_landed(room: &Room, root: &Path, state_root: &Path, settings: &Settings, gc: &GcGit, trunk: Option<&str>,
+                 recheck: &dyn Fn() -> Result<(), String>, panes: crate::retire::Panes, owed: &Cell<bool>) -> Result<String, String> {
+    use crate::retire::{self, Keep, Want};
+    let path = room.path.as_path();
+    let trunk = trunk.ok_or("the trunk is UNKNOWN")?;
+    let admin = room_admin(path).ok_or("its .git file did not read")?;
+    let lock = read_lock(&admin, settings)?;
+    let cx = retire::Cx::new(settings, state_root);
+    let want = Want { kind: retire::kind(root, path).unwrap_or(retire::ELSEWHERE), phantom: false, lease_lock: lock.as_deref() };
+    let custody = || -> Result<(), Keep> {
+        let pids = retire::occupants(path)?;
+        if !pids.is_empty() {
+            return Err(Keep::Refused("live-work", format!("occupied: cwd of pid {}", pids.join(","))));
+        }
+        match panes().map_err(|why| Keep::Unknown(format!("pane binding UNKNOWN ({why})")))?.at(path) {
+            bound if bound.is_empty() => Ok(()),
+            bound => Err(Keep::Refused("live-work", format!("a pane took it ({})", bound.join(",")))),
+        }
+    };
+    let mut observe = || -> Result<retire::Snap, Keep> {
+        custody()?;
+        let mut snap = retire::snapshot(&cx, root, path, &want)?;
+        let loose = |tips: &[String], held_by: &[&str]| batch_unreached(gc, root, &tips.iter().cloned().collect(), held_by)
+            .ok_or_else(|| Keep::Unknown(format!("whether {} holds its commits is UNKNOWN", held_by.join(" or "))));
+        let own = loose(&snap.roots, &[trunk])?;
+        let recorded = || {
+            let roots: BTreeSet<String> = snap.roots.iter().cloned().collect();
+            let branch = snap.branch.as_deref().map(|b| b.strip_prefix("refs/heads/").unwrap_or(b));
+            landed_with_private_reflog(true, false, Some(false), branch, &snap.head, &roots, Some(true), &landed_lanes(settings))
+        };
+        let pinning = !own.is_empty() && !own.contains(&snap.head) && (pins(room) || recorded());
+        // Once a pin is owed the room never falls back to the trash, even when the pin itself fails (fleet-codex).
+        owed.set(owed.get() || pinning);
+        if let Some(tip) = own.iter().find(|tip| !pinning || **tip == snap.head) {
+            return Err(Keep::Refused("not-landed", format!("commit {tip} is not on {trunk}")));
+        }
+        snap.roots.retain(|tip| own.contains(tip));
+        let fetched = loose(&snap.fetched, &[trunk, "--remotes"])?;
+        snap.fetched.retain(|tip| fetched.contains(tip));
+        Ok(snap)
+    };
+    let mut last = |snap: &retire::Snap| -> Result<(), Keep> {
+        recheck().map_err(Keep::Unknown)?;
+        if retire::lease_lock(&snap.admin, lock.as_deref(), settings.retire.output_bytes)? != snap.lease_lock {
+            return Err(Keep::Refused("release-lock", "its lock changed since the scan".into()));
+        }
+        Ok(())
+    };
+    let mut remove = |snap: &retire::Snap| retire::remove_room(&cx, root, snap, lock.as_deref());
+    let done = retire::retire(&cx, root, path, &mut observe, &mut last, &mut remove);
+    match done.kept {
+        None => Ok(format!("COLLECT {}  removed: {}", path.display(), room.why)),
+        Some(keep) => Err(keep.why().to_owned()),
+    }
+}
+
 /// The copy path (task/d70764d5fae0, reordered task/0b53f757): a copy takes seconds to minutes,
 /// so the source is mapped BEFORE the copy (kind, size, mtime in ns, link target per entry), the
 /// copy must equal the source on kind/size/link target (a copy stamps fresh mtimes, so mtime is
@@ -934,10 +1026,30 @@ fn unescape_mountinfo(field: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
-/// `[(mount point, fstype)]` from `/proc/self/mountinfo` (or `FLEET_GC_MOUNTINFO`), or None when unreadable.
+thread_local! {
+    static GC_MOUNTINFO: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Run `f` with this thread's `mounts()` routed to `path` (when `Some`), restoring the prior binding on return or panic.
+pub(crate) fn with_mountinfo<T>(path: Option<&Path>, f: impl FnOnce() -> T) -> T {
+    let Some(path) = path else { return f() };
+    struct Restore(Option<PathBuf>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            GC_MOUNTINFO.with(|slot| *slot.borrow_mut() = self.0.take());
+        }
+    }
+    let prev = GC_MOUNTINFO.with(|slot| slot.borrow_mut().replace(path.to_path_buf()));
+    let _guard = Restore(prev);
+    f()
+}
+
+/// `[(mount point, fstype)]` from thread-local override, `FLEET_GC_MOUNTINFO`, or `/proc/self/mountinfo`, or None when unreadable.
 fn mounts() -> Option<Vec<(String, String)>> {
-    let path = std::env::var_os("FLEET_GC_MOUNTINFO").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("/proc/self/mountinfo"));
-    // fail-open-allow: FAIL-CLOSED: an unreadable mount table keeps the configured trash (gen3 gcmounts.mounts), never a new location.
+    let path = GC_MOUNTINFO
+        .with(|slot| slot.borrow().clone())
+        .or_else(|| std::env::var_os("FLEET_GC_MOUNTINFO").map(PathBuf::from))
+        .unwrap_or_else(|| PathBuf::from("/proc/self/mountinfo"));
     let text = fs::read_to_string(&path).ok()?;
     let out: Vec<(String, String)> = text.lines().filter_map(|line| {
         let parts: Vec<&str> = line.split(' ').collect();
@@ -961,7 +1073,6 @@ fn access_wx(path: &Path) -> bool {
     }).unwrap_or(false)
 }
 
-/// gen3 `gcmounts.trash_base`: per-mount trash on the victim's own mount when safe and writable, else `configured`.
 fn trash_base(victim: &Path, configured: &Path, mount_dir: &str, copy_out: &[String], table: &[(String, String)]) -> PathBuf {
     let name = mount_dir.trim();
     if name.is_empty() || name.contains('/') || name == "." || name == ".." || table.is_empty() { return configured.to_path_buf(); }
@@ -976,7 +1087,6 @@ fn trash_base(victim: &Path, configured: &Path, mount_dir: &str, copy_out: &[Str
     }
 }
 
-/// gen3 `gcmounts.register`: record a per-mount trash under the configured trash root for trash-reap.
 fn register_mount_trash(configured: &Path, base: &Path) -> io::Result<()> {
     create_dir_0700(configured)?;
     let (reg, name) = (configured.join(MOUNT_REGISTRY), base.to_string_lossy().into_owned());
@@ -1108,7 +1218,6 @@ fn in_flight(admin: &Path) -> Option<&'static str> {
     MARKERS.into_iter().find(|m| fs::symlink_metadata(admin.join(m)).is_ok())
 }
 
-/// gen3's kept-by-reason words (fabd/workgc.py `plan`'s `reason`), read from the sentence a kept room carries.
 fn reason_of(why: &str) -> String {
     let has = |w: &str| why.contains(w);
     let word = if has("shared checkout") { "shared" }
@@ -1267,9 +1376,6 @@ fn batch_unreached(gc: &GcGit, root: &Path, oids: &BTreeSet<String>, exclude: &[
     Some(oids.iter().filter(|o| listed.contains(o.as_str())).cloned().collect())
 }
 
-/// The plan: one verdict per room under the lane root, per registered room elsewhere (kind-admitted ones judged within
-/// the status budget, gen3 `_rotate_status`), and per registry record under `<common>/worktrees` whose directory is gone.
-/// `advance` (an applying pass) moves the status rotation's cursor; a preview reads it and writes nothing.
 #[allow(clippy::too_many_arguments)]
 fn plan(
     state_root: &Path,
@@ -1313,6 +1419,7 @@ fn plan(
     }
 
     let abandon_s = abandon_bound_s(settings);
+    let record = landed_lanes(settings);
     let mut reflog_backend_memo: HashMap<PathBuf, Result<(), &'static str>> = HashMap::new();
     let repo_common_canon = common.map(|c| fs::canonicalize(c).unwrap_or_else(|_| c.to_path_buf()));
     let mut gone_candidates: Vec<Phase1Gone> = Vec::new();
@@ -1684,10 +1791,10 @@ fn plan(
         if !rem_unknown {
             let mut need_trunk: BTreeSet<String> = BTreeSet::new();
             for r in &valid_rooms {
-                if r.scope != Scope::Lane || r.own != Some(false) {
+                if r.own != Some(false) || rem_held.get(&r.tip).copied() != Some(true) {
                     continue;
                 }
-                if !r.roots.iter().all(|o| rem_held.get(o).copied() == Some(true)) {
+                if r.scope != Scope::Lane && r.roots.iter().all(|o| rem_held.get(o).copied() == Some(true)) {
                     continue;
                 }
                 if !admin_branch(&r.admin_dir, settings).is_some_and(|b| b.starts_with("lane/")) {
@@ -1730,8 +1837,10 @@ fn plan(
             }
             let head_held = rem_held.get(&r.tip).copied().unwrap_or(false);
             let reflog_held = r.roots.iter().all(|o| rem_held.get(o).copied().unwrap_or(false));
+            let pinned = landed_with_private_reflog(head_held, reflog_held, r.own, admin_branch(&r.admin_dir, settings).as_deref(),
+                &r.tip, &r.roots, if trunk_unknown { None } else { trunk_held.get(&r.tip).copied() }, &record);
             let mut abandoned = false;
-            if !head_held || !reflog_held {
+            if (!head_held || !reflog_held) && !pinned {
                 if abandon_s > 0 && r.own == Some(false) {
                     if br_unknown {
                         rooms.push(keep(r.path, "reachability from the local branches is UNKNOWN".to_owned(), r.scope));
@@ -1824,9 +1933,9 @@ fn plan(
                 Some(secs) if secs < bound => rooms.push(keep(r.path, format!("moved {secs}s ago, inside {key} ({bound}s)"), r.scope)),
                 Some(_) => {
                     let (verdict, why) = if r.scope == Scope::Kind && settings.reap_enabled != "on" {
-                        (Verdict::Report, format!("clean, landed on {trunk}, and idle past {bound}s (work.reap.enabled=report: named, not moved)"))
+                        (Verdict::Report, format!("{}, and idle past {bound}s (work.reap.enabled=report: named, not moved)", held_words(pinned, trunk)))
                     } else {
-                        (Verdict::Collect, format!("clean, landed on {trunk}, and idle past {bound}s"))
+                        (Verdict::Collect, format!("{}, and idle past {bound}s", held_words(pinned, trunk)))
                     };
                     status_candidates.push(StatusCandidate {
                         path: r.path,
@@ -1928,6 +2037,7 @@ fn plan(
                 }
                 continue;
             }
+            let pinned = false;
             let landed_lane = || -> Option<bool> {
                 if !admin_branch(&r.admin_dir, settings)?.starts_with("lane/") { return Some(false); }
                 on_trunk(gc, root, trunk, &r.tip)
@@ -1948,9 +2058,9 @@ fn plan(
                 Some(secs) if secs < bound => rooms.push(keep(r.path, format!("moved {secs}s ago, inside {key} ({bound}s)"), r.scope)),
                 Some(_) => {
                     let (verdict, why) = if r.scope == Scope::Kind && settings.reap_enabled != "on" {
-                        (Verdict::Report, format!("clean, landed on {trunk}, and idle past {bound}s (work.reap.enabled=report: named, not moved)"))
+                        (Verdict::Report, format!("{}, and idle past {bound}s (work.reap.enabled=report: named, not moved)", held_words(pinned, trunk)))
                     } else {
-                        (Verdict::Collect, format!("clean, landed on {trunk}, and idle past {bound}s"))
+                        (Verdict::Collect, format!("{}, and idle past {bound}s", held_words(pinned, trunk)))
                     };
                     status_candidates.push(StatusCandidate {
                         path: r.path,
@@ -2030,9 +2140,6 @@ fn plan(
     Ok(Plan { rooms, judged, max_deferred })
 }
 
-/// gen3 `scope_of`'s kind arm (fabd/workgc.py:285-295) and `plan`'s seat-home gate (:578) for a registered room outside
-/// the lane root: it qualifies only when `work.reap.kinds` admits its branch, it is its own realpath, no other room
-/// lifecycle owns it, and it is no seat's home. The kind widens WHERE a room may sit, never WHOSE it is. Err: why kept.
 fn kind_admits(room: &Path, admin: &Path, root: &Path, settings: &Settings, owners: &[crate::retire::Lifecycle]) -> Result<(), String> {
     const OUT: &str = "outside the declared lane root and work.reap.kinds (or owned by another room lifecycle)";
     if settings.reap_enabled == "off" || settings.reap_kinds.is_empty() {
@@ -2064,7 +2171,6 @@ fn room_admin(room: &Path) -> Option<PathBuf> {
     Some(room.join(rel))
 }
 
-/// The short branch a registry record's HEAD names, `detached` for a commit, None when it does not read (gen3 `kind_of`).
 fn admin_branch(admin: &Path, settings: &Settings) -> Option<String> {
     let bytes = crate::retire::read_small(&admin.join("HEAD"), settings.retire.output_bytes, true).ok()?;
     let head = String::from_utf8(bytes).ok()?;
@@ -2075,16 +2181,12 @@ fn admin_branch(admin: &Path, settings: &Settings) -> Option<String> {
     is_oid(head).then(|| "detached".to_owned())
 }
 
-/// Why a branch is a seat's home (gen3 `seat_branch_prefix`: `seats.home_branch_template` up to its first `{`), else None.
 fn seat_home(branch: &str, settings: &Settings) -> Option<String> {
     let head = settings.board.home_branch_template.split('{').next().unwrap_or("");
     let prefix = if head.is_empty() { "seat/" } else { head };
     branch.starts_with(prefix).then(|| format!("a seat's home ({branch})"))
 }
 
-/// gen3 `_judge_status`'s custody reads (fabd/workgc.py:741-755), one process census for every room the plan would move:
-/// a room some live process has as its cwd, or the tree this resident runs from, is kept, and a census that did not read
-/// keeps them all. One look at the pane host follows for the rest, read the same way.
 fn hold_occupied(rooms: &mut [Room], panes: crate::retire::Panes) {
     let moving = |r: &Room| matches!(r.verdict, Verdict::Collect | Verdict::Report);
     let paths: Vec<String> = rooms.iter().filter(|r| moving(r)).map(|r| r.path.to_string_lossy().into_owned()).collect();
@@ -2126,9 +2228,6 @@ fn hold_occupied(rooms: &mut [Room], panes: crate::retire::Panes) {
     }
 }
 
-/// Why this repository's refs prove nothing about a commit's payload, else None (task/13689's rule, example-project
-/// fab/bin/work-trash-empty `local_storage_problem`, 85f56b64b6): partial/promisor configuration or packs, or shallow
-/// history. A read that fails is no evidence of absence, so it answers a problem too.
 fn storage_problem(repo: &Path, common: Option<&Path>, gc: &GcGit) -> Option<String> {
     let Some(common) = common else { return Some("its git directory did not read".to_owned()) };
     if cache::config_fast_checks(common).1 != Some(true) {
@@ -2187,7 +2286,6 @@ fn finalize_held_gone_record(
     } else { (Verdict::Record, why) }
 }
 
-/// Judge a registry record under `<common>/worktrees/<name>` whose working directory is gone (gen3 e788f223eb9b).
 #[allow(clippy::too_many_arguments)]
 fn verdict_for_gone_record(
     room: &Path,
@@ -2357,9 +2455,11 @@ fn verdict_for_live(room: &Path, root: &Path, gc: &GcGit, now_s: i64, trunk: Opt
         };
         (head_held, reflog_held)
     };
+    let pinned = landed_with_private_reflog(head_held, reflog_held, own, admin_branch(&admin_dir, settings).as_deref(), &tip, &roots,
+        if head_held && !reflog_held { on_trunk(gc, root, trunk, &tip) } else { None }, &landed_lanes(settings));
     let abandon_s = abandon_bound_s(settings);
     let mut abandoned = false;
-    if !head_held || !reflog_held {
+    if (!head_held || !reflog_held) && !pinned {
         if abandon_s > 0 && own == Some(false) {
             match held(gc, root, trunk, &stdin, true) {
                 Some(true) => abandoned = true,
@@ -2404,13 +2504,12 @@ fn verdict_for_live(room: &Path, root: &Path, gc: &GcGit, now_s: i64, trunk: Opt
         None => keep("its last move could not be read".to_owned()),
         Some(secs) if secs < bound => keep(format!("moved {secs}s ago, inside {key} ({bound}s)")),
         Some(_) if scope == Scope::Kind && settings.reap_enabled != "on" => {
-            (Verdict::Report, format!("clean, landed on {trunk}, and idle past {bound}s (work.reap.enabled=report: named, not moved)"), linked)
+            (Verdict::Report, format!("{}, and idle past {bound}s (work.reap.enabled=report: named, not moved)", held_words(pinned, trunk)), linked)
         }
-        Some(_) => (Verdict::Collect, format!("clean, landed on {trunk}, and idle past {bound}s"), linked),
+        Some(_) => (Verdict::Collect, format!("{}, and idle past {bound}s", held_words(pinned, trunk)), linked),
     }
 }
 
-/// Whether the trunk alone holds `tip` (gen3 `unreached(root, heads, [trunk])`); None when git cannot answer.
 fn on_trunk(gc: &GcGit, root: &Path, trunk: &str, tip: &str) -> Option<bool> {
     let ran = gc.call(root, &["rev-list", "--count", "--max-count=1", tip, "--not", trunk], None);
     match (ran.ok() && ran.err.is_empty(), ran.out.as_str()) { (true, "0\n") => Some(true), (true, "1\n") => Some(false), _ => None }
@@ -2438,8 +2537,6 @@ fn admin_idle_seconds(admin_dir: &Path, now_s: i64, last_event: Option<i64>) -> 
     newest.map(|t| now_s.saturating_sub(t))
 }
 
-/// Seconds since the room last moved, from the newest lane-EVENT clock (gen3 `last_moved`, fabd/workgc.py:306-350).
-/// All five CLOCKS are per-worktree files directly inside `admin_dir`, so no `git rev-parse --git-path` spawn is needed.
 fn idle_seconds_fast(room: &Path, admin_dir: &Path, now_s: i64, last_event: Option<i64>) -> Option<i64> {
     let mut newest = last_event;
     let mut consider = |p: &Path| { if let Some(s) = mtime_secs(p) { newest = Some(newest.map_or(s, |n| n.max(s))); } };
@@ -2450,7 +2547,6 @@ fn idle_seconds_fast(room: &Path, admin_dir: &Path, now_s: i64, last_event: Opti
     newest.map(|t| now_s.saturating_sub(t))
 }
 
-/// Read both sides of every private HEAD reflog entry under `<admin>/logs/HEAD` (gen3 `reflog_heads`).
 fn read_head_reflog(admin_dir: &Path, tip: Option<&str>, settings: &Settings) -> Result<(BTreeSet<String>, Option<i64>), &'static str> {
     let logs = admin_dir.join("logs");
     if !logs.symlink_metadata().map_or_else(|e| e.kind() == io::ErrorKind::NotFound, |m| m.is_dir()) { return Err("its HEAD reflog directory is unreadable"); }
@@ -2494,12 +2590,6 @@ fn check_reflog_backend(room: &Path, gc: &GcGit) -> Result<(), &'static str> {
 }
 
 /// The epoch on a reflog line's header, or None when the header is not one git wrote.
-///
-/// gen3 matches the WHOLE line with `oid oid [^\n\t]* <[^\n\t]*> (-?[0-9]+) [+-][0-9]{4}(\t[^\n]*)?`, and a line that
-/// does not match is UNKNOWN (keep the room), not "no event". A looser parse that took any integer after a `>` would
-/// read a corrupt line's stray number as a lane event and could then COLLECT a room on it — fail-open. So every field
-/// is checked: the two object ids are lowercase 40- or 64-hex, an identity sits before a `<...>`, then exactly an
-/// epoch and a `+HHMM`/`-HHMM` zone.
 fn is_oid(t: &str) -> bool {
     matches!(t.len(), 40 | 64) && t.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
@@ -2516,19 +2606,11 @@ fn parse_reflog_header(head: &str) -> Option<(i64, &str, &str)> {
         return None;
     }
     let close = open + rest[open..].find('>')?;
-    // gen3's frame between the email's `>` and the epoch is EXACTLY one space, and between epoch and zone exactly one:
-    // `> (-?[0-9]+) [+-][0-9]{4}`. Splitting on whitespace would accept `>  5 +0000` (double space) or `> 5 +0000 `
-    // (trailing space before the TAB), which gen3 REJECTS and treats as UNKNOWN (keep). Accepting such a corpse line at
-    // an OLD epoch would collect a room gen3 keeps — fail-open — so the separators are required literally and the zone
-    // may not be followed by a space.
     let after = rest[close + 1..].strip_prefix(' ')?;
     let (epoch, zone) = after.split_once(' ')?;
     if zone.contains(' ') {
         return None;
     }
-    // gen3's epoch is `-?[0-9]+`; Rust's `i64` parser also takes a leading `+`, which git never writes, so require the
-    // exact frame before parsing. gen3 also keeps the room when the epoch will not convert (a float overflow): a span
-    // past 2^53 seconds is not a time this pass can reason about, so it is UNKNOWN too.
     let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
     let zone_ok = zone.len() == 5 && zone.starts_with(['+', '-']) && digits(&zone[1..]);
     if !zone_ok || !digits(epoch.strip_prefix('-').unwrap_or(epoch)) {
@@ -2538,7 +2620,6 @@ fn parse_reflog_header(head: &str) -> Option<(i64, &str, &str)> {
     Some((at, old, new))
 }
 
-/// `<repo>-wt`, gen3's canonical lane root beside the checkout.
 fn lane_root(root: &Path) -> Result<PathBuf, String> {
     let base = root
         .file_name()
@@ -2618,7 +2699,7 @@ mod hardening_w3_tests {
         fs::write(admin.join("HEAD"), "kept").unwrap();
         let room = Room { path: dir.join("gone"), admin: Some(admin.clone()), verdict: Verdict::Record, why: "gone".into(), scope: Scope::Lane };
         let table = [(mount.display().to_string(), "ext4".into())];
-        collect(&room, &dir, &trash, &st, &table, 123, || Ok(()), |_| Ok(())).unwrap();
+        collect(&room, &dir, &trash, &st, &table, 123, "", || Ok(()), |_| Ok(())).unwrap();
         let stamp = mount.join("trash/wt-record-123");
         assert_eq!(fs::read_to_string(stamp.join("admin/HEAD")).unwrap(), "kept");
         assert!(stamp.join("collect.json").is_file() && !admin.exists());
@@ -2626,33 +2707,99 @@ mod hardening_w3_tests {
         let _ = fs::remove_dir_all(dir);
     }
 
-    /// task/c7dd01f2857f: `trash.copy_out_fstypes` sends a tmpfs victim to the configured
-    /// trash, which can sit on another mount where rename answers EXDEV ("Invalid
-    /// cross-device link", five times at 13:06Z). The retire must copy, verify the copy
-    /// complete, and only then remove the source.
+    /// Resolve a second writable filesystem root distinct from `trash_parent` for real `EXDEV` tests.
+    /// On Linux this keeps `/dev/shm` mandatory and unchanged. Off Linux (e.g. macOS without `/dev/shm`
+    /// or `/proc/self/mountinfo`), probes `FLEET_TEST_XDEV_DIR`, `/dev/shm`, and `/tmp` by `st_dev`
+    /// and writeability, returning `None` with a premise note when no second mount exists.
+    fn xdev_source_parent(trash_parent: &Path, test_name: &str) -> Option<PathBuf> {
+        #[cfg(target_os = "linux")]
+        {
+            let _ = (trash_parent, test_name);
+            let shm = Path::new("/dev/shm");
+            assert!(shm.is_dir(), "/dev/shm must exist: this tooth needs a second real mount");
+            Some(shm.to_path_buf())
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let trash_dev = fs::metadata(trash_parent).ok()?.dev();
+            let mut candidates: Vec<PathBuf> = Vec::new();
+            if let Some(dir) = std::env::var_os("FLEET_TEST_XDEV_DIR") {
+                candidates.push(PathBuf::from(dir));
+            }
+            candidates.push(PathBuf::from("/dev/shm"));
+            candidates.push(PathBuf::from("/tmp"));
+            let probe_name = format!(
+                ".g5-workgc-xdev-probe-{}-{}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_nanos())
+                    .unwrap_or(0)
+            );
+            for cand in candidates {
+                let Ok(meta) = fs::metadata(&cand) else { continue };
+                if !meta.is_dir() || meta.dev() == trash_dev {
+                    continue;
+                }
+                let probe = cand.join(&probe_name);
+                if fs::create_dir(&probe).is_ok() {
+                    let _ = fs::remove_dir(&probe);
+                    return Some(cand);
+                }
+            }
+            eprintln!(
+                "SKIP {test_name}: no second writable mount distinct from {} (set FLEET_TEST_XDEV_DIR to exercise EXDEV off Linux)",
+                trash_parent.display()
+            );
+            None
+        }
+    }
+
+    fn assert_distinct_mounts(src_root: &Path, trash_root: &Path, msg: &str) {
+        #[cfg(target_os = "linux")]
+        {
+            let table = mounts().expect("mount table");
+            assert_ne!(
+                mount_of(src_root, &table).map(|m| m.0),
+                mount_of(trash_root, &table).map(|m| m.0),
+                "{msg}"
+            );
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let src_dev = fs::metadata(src_root).expect("stat src_root").dev();
+            let trash_meta = fs::metadata(trash_root)
+                .or_else(|_| fs::metadata(trash_root.parent().unwrap_or(trash_root)))
+                .expect("stat trash_root");
+            assert_ne!(src_dev, trash_meta.dev(), "{msg}");
+        }
+    }
+
+    /// task/c7dd01f2857f: `trash.copy_out_fstypes` sends a tmpfs victim to the configured trash, which can sit on
+    /// another mount where rename answers EXDEV. The retire must copy, verify the copy complete, and only then remove
+    /// the source.
     #[test]
     fn cross_device_room_copies_verifies_then_removes_source() {
-        let table = mounts().expect("mount table");
-        let shm = Path::new("/dev/shm");
-        assert!(shm.is_dir(), "/dev/shm must exist: this tooth needs a second real mount");
+        let trash_parent = std::env::temp_dir();
+        let Some(shm) = xdev_source_parent(&trash_parent, "cross_device_room_copies_verifies_then_removes_source") else {
+            return;
+        };
         let tag = format!(
             "g5-workgc-xdev-{}-{}",
             std::process::id(),
             std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
         );
         let src_root = shm.join(&tag);
-        let trash_dir = std::env::temp_dir().join(&tag);
+        let trash_dir = trash_parent.join(&tag);
         let _ = fs::remove_dir_all(&src_root);
         let _ = fs::remove_dir_all(&trash_dir);
         fs::create_dir_all(src_root.join("lane-a/nested")).unwrap();
         fs::write(src_root.join("lane-a/payload"), "cross-device bytes\n").unwrap();
         fs::write(src_root.join("lane-a/nested/deep"), "deep\n").unwrap();
         std::os::unix::fs::symlink("payload", src_root.join("lane-a/link")).unwrap();
-        assert_ne!(
-            mount_of(&src_root, &table).map(|m| m.0),
-            mount_of(&trash_dir, &table).map(|m| m.0),
-            "the tooth needs source and trash on different mounts"
-        );
+        assert_distinct_mounts(&src_root, &trash_dir, "the tooth needs source and trash on different mounts");
         let room = Room {
             path: src_root.join("lane-a"),
             admin: None,
@@ -2662,7 +2809,7 @@ mod hardening_w3_tests {
         };
         let trash = Trash { dir: trash_dir.clone() };
         let st = Settings::from_values(&serde_json::Map::new()).unwrap();
-        let said = collect(&room, &src_root, &trash, &st, &[], 123, || Ok(()), |_| Ok(())).expect("cross-device collect must succeed");
+        let said = collect(&room, &src_root, &trash, &st, &[], 123, "", || Ok(()), |_| Ok(())).expect("cross-device collect must succeed");
         assert!(said.contains("COLLECT"), "{said}");
         assert!(!room.path.exists(), "the source must be gone only after its copy verified");
         let stamps: Vec<PathBuf> = fs::read_dir(&trash_dir)
@@ -2686,26 +2833,23 @@ mod hardening_w3_tests {
     /// drops the partial destination rather than falling back to the rename error.
     #[test]
     fn failed_cross_device_copy_leaves_the_source_untouched() {
-        let table = mounts().expect("mount table");
-        let shm = Path::new("/dev/shm");
-        assert!(shm.is_dir(), "/dev/shm must exist: this tooth needs a second real mount");
+        let trash_parent = std::env::temp_dir();
+        let Some(shm) = xdev_source_parent(&trash_parent, "failed_cross_device_copy_leaves_the_source_untouched") else {
+            return;
+        };
         let tag = format!(
             "g5-workgc-xdevfail-{}-{}",
             std::process::id(),
             std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
         );
         let src_root = shm.join(&tag);
-        let trash_dir = std::env::temp_dir().join(&tag);
+        let trash_dir = trash_parent.join(&tag);
         let _ = fs::remove_dir_all(&src_root);
         let _ = fs::remove_dir_all(&trash_dir);
         fs::create_dir_all(src_root.join("lane-a")).unwrap();
         fs::write(src_root.join("lane-a/payload"), "keep me\n").unwrap();
         let listener = std::os::unix::net::UnixListener::bind(src_root.join("lane-a/sock")).unwrap();
-        assert_ne!(
-            mount_of(&src_root, &table).map(|m| m.0),
-            mount_of(&trash_dir, &table).map(|m| m.0),
-            "the tooth needs source and trash on different mounts"
-        );
+        assert_distinct_mounts(&src_root, &trash_dir, "the tooth needs source and trash on different mounts");
         let room = Room {
             path: src_root.join("lane-a"),
             admin: None,
@@ -2715,7 +2859,7 @@ mod hardening_w3_tests {
         };
         let trash = Trash { dir: trash_dir.clone() };
         let st = Settings::from_values(&serde_json::Map::new()).unwrap();
-        let got = collect(&room, &src_root, &trash, &st, &[], 123, || Ok(()), |_| Ok(()));
+        let got = collect(&room, &src_root, &trash, &st, &[], 123, "", || Ok(()), |_| Ok(()));
         let err = got.expect_err("an unreadable entry must fail the move");
         assert!(
             !err.contains("cross-device"),
@@ -2775,7 +2919,7 @@ mod hardening_w3_tests {
             fs::create_dir_all(&path).unwrap();
             fs::write(path.join("payload"), parent).unwrap();
             let room = Room { path, admin: None, verdict: Verdict::Collect, why: "landed".into(), scope: Scope::Lane };
-            collect(&room, &dir, &trash, &st, &[], 123, || Ok(()), |_| Ok(())).unwrap();
+            collect(&room, &dir, &trash, &st, &[], 123, "", || Ok(()), |_| Ok(())).unwrap();
         }
         let stamps = entries_at(&trash.dir);
         assert_eq!(stamps.len(), 2);
@@ -2921,22 +3065,22 @@ mod hardening_w3_tests {
         let settings = Settings::load(&state_root).unwrap();
 
         // 1. Cold pass populates and persists `<state_root>/.state/workgc-cache.json`.
-        cache::clear_memory_cache_for_test();
+        cache::evict_root_for_test(&dir);
         let p1 = pass_at(&state_root, &repo, &settings, false, now).unwrap();
         assert_eq!(p1["kept"]["dirty"], 1);
         assert_eq!(p1["kept"]["unpushed"], 1);
         let cache_file = state_root.join(".state").join("workgc-cache.json");
         assert!(cache_file.is_file(), "persisted cache file must exist");
 
-        // 2. Simulate cold restart: wipe in-memory CACHE; next pass loads from disk and runs 0 git calls.
-        cache::clear_memory_cache_for_test();
+        // 2. Simulate cold restart: evict only this test's root from memory; next pass loads from disk and runs 0 git calls.
+        cache::evict_root_for_test(&dir);
         let p2 = pass_at(&state_root, &repo, &settings, false, now + 5).unwrap();
         assert_eq!(p2["kept"], p1["kept"]);
         assert_eq!(p2["git_calls"], 0, "fresh cache loading persisted snapshot must spawn 0 git calls: {p2}");
 
         // 3. Corrupt cache file is ignored fail-closed (no panic/error, recomputes exact verdicts).
         fs::write(&cache_file, b"{corrupt json").unwrap();
-        cache::clear_memory_cache_for_test();
+        cache::evict_root_for_test(&dir);
         let p3 = pass_at(&state_root, &repo, &settings, false, now + 10).unwrap();
         assert_eq!(p3["kept"], p1["kept"]);
         assert!(p3["git_calls"].as_u64().unwrap_or(0) > 0, "corrupt cache must miss and run live git");
@@ -2945,7 +3089,7 @@ mod hardening_w3_tests {
         let backup = dir.join("cache-target.json");
         fs::rename(&cache_file, &backup).unwrap();
         std::os::unix::fs::symlink(&backup, &cache_file).unwrap();
-        cache::clear_memory_cache_for_test();
+        cache::evict_root_for_test(&dir);
         let p4 = pass_at(&state_root, &repo, &settings, false, now + 15).unwrap();
         assert_eq!(p4["kept"], p1["kept"]);
         assert!(p4["git_calls"].as_u64().unwrap_or(0) > 0, "symlinked cache must fail closed and run live git");
@@ -2953,31 +3097,28 @@ mod hardening_w3_tests {
         // 5. Cleaning dirty room invalidates disk-loaded witness safely and names it for collection.
         fs::remove_file(dirty.join("scratch.txt")).unwrap();
         age(&dirty, aged);
-        cache::clear_memory_cache_for_test();
+        cache::evict_root_for_test(&dir);
         let p5 = pass_at(&state_root, &repo, &settings, false, now + 20).unwrap();
         assert_eq!(p5["would"].as_array().map(Vec::len), Some(1), "cleaned room must miss disk witness safely: {p5}");
 
+        cache::evict_root_for_test(&dir);
         let _ = fs::remove_dir_all(&dir);
     }
 
-    /// A source tree on /dev/shm and a trash root on another mount — the EXDEV pair the copy
-    /// path needs. Returns (src_root, trash_dir); asserts the mounts really differ.
-    fn xdev_pair(tag: &str) -> (PathBuf, PathBuf) {
-        let table = mounts().expect("mount table");
-        let shm = Path::new("/dev/shm");
-        assert!(shm.is_dir(), "/dev/shm must exist: this tooth needs a second real mount");
+    /// A source tree on /dev/shm (or a probed second mount off Linux) and a trash root on another
+    /// mount — the EXDEV pair the copy path needs. Returns Some((src_root, trash_dir)) and asserts
+    /// the mounts really differ; returns None off Linux when no second writable mount exists.
+    fn xdev_pair(tag: &str, test_name: &str) -> Option<(PathBuf, PathBuf)> {
+        let trash_parent = std::env::temp_dir();
+        let shm = xdev_source_parent(&trash_parent, test_name)?;
         let src_root = shm.join(tag);
-        let trash_dir = std::env::temp_dir().join(tag);
+        let trash_dir = trash_parent.join(tag);
         let _ = fs::remove_dir_all(&src_root);
         let _ = fs::remove_dir_all(&trash_dir);
         fs::create_dir_all(&src_root).unwrap();
         fs::create_dir_all(&trash_dir).unwrap();
-        assert_ne!(
-            mount_of(&src_root, &table).map(|m| m.0),
-            mount_of(&trash_dir, &table).map(|m| m.0),
-            "the tooth needs source and trash on different mounts"
-        );
-        (src_root, trash_dir)
+        assert_distinct_mounts(&src_root, &trash_dir, "the tooth needs source and trash on different mounts");
+        Some((src_root, trash_dir))
     }
 
     fn xdev_room(src_root: &Path) -> Room {
@@ -3007,7 +3148,9 @@ mod hardening_w3_tests {
     fn a_same_size_rewrite_during_the_copy_refuses_the_move() {
         let _serial = HOOK_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
         let tag = format!("g5-workgc-xdevrw-{}-{}", std::process::id(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos());
-        let (src_root, trash_dir) = xdev_pair(&tag);
+        let Some((src_root, trash_dir)) = xdev_pair(&tag, "a_same_size_rewrite_during_the_copy_refuses_the_move") else {
+            return;
+        };
         fs::create_dir_all(src_root.join("lane-a/nested")).unwrap();
         fs::write(src_root.join("lane-a/payload"), "cross-device bytes\n").unwrap();
         fs::write(src_root.join("lane-a/nested/deep"), "deep\n").unwrap();
@@ -3028,7 +3171,7 @@ mod hardening_w3_tests {
             }
         }));
         let _guard = HookGuard;
-        let got = collect(&room, &src_root, &trash, &st, &[], 123, || Ok(()), |_| Ok(()));
+        let got = collect(&room, &src_root, &trash, &st, &[], 123, "", || Ok(()), |_| Ok(()));
         let err = got.expect_err("a mid-copy rewrite must refuse the move");
         assert!(err.contains("payload"), "the refusal must name the changed path: {err}");
         assert!(err.contains("restored"), "the source must be restored: {err}");
@@ -3050,7 +3193,9 @@ mod hardening_w3_tests {
     #[test]
     fn a_second_recheck_refusal_drops_the_copy_and_keeps_the_source() {
         let tag = format!("g5-workgc-xdevrc-{}-{}", std::process::id(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos());
-        let (src_root, trash_dir) = xdev_pair(&tag);
+        let Some((src_root, trash_dir)) = xdev_pair(&tag, "a_second_recheck_refusal_drops_the_copy_and_keeps_the_source") else {
+            return;
+        };
         fs::create_dir_all(src_root.join("lane-a")).unwrap();
         fs::write(src_root.join("lane-a/payload"), "keep me\n").unwrap();
         let room = xdev_room(&src_root);
@@ -3061,7 +3206,7 @@ mod hardening_w3_tests {
             calls.set(calls.get() + 1);
             if calls.get() == 1 { Ok(()) } else { Err("fresh safety check says KEEP: occupied: cwd of pid 1".to_owned()) }
         };
-        let got = collect(&room, &src_root, &trash, &st, &[], 123, recheck, |_| Ok(()));
+        let got = collect(&room, &src_root, &trash, &st, &[], 123, "", recheck, |_| Ok(()));
         let err = got.expect_err("the second recheck must refuse the move");
         assert!(err.contains("occupied"), "{err}");
         assert!(!err.contains("restored"), "the refusal precedes the rename-aside, so nothing was restored: {err}");
@@ -3079,7 +3224,9 @@ mod hardening_w3_tests {
         use std::os::unix::fs::PermissionsExt;
         let _serial = HOOK_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
         let tag = format!("g5-workgc-xdevrm-{}-{}", std::process::id(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos());
-        let (src_root, trash_dir) = xdev_pair(&tag);
+        let Some((src_root, trash_dir)) = xdev_pair(&tag, "a_partial_source_removal_still_writes_the_manifest_and_names_the_residue") else {
+            return;
+        };
         fs::create_dir_all(src_root.join("lane-a/sub")).unwrap();
         fs::write(src_root.join("lane-a/payload"), "cross-device bytes\n").unwrap();
         fs::write(src_root.join("lane-a/sub/inner"), "inner\n").unwrap();
@@ -3102,7 +3249,7 @@ mod hardening_w3_tests {
             }
         }));
         let _guard = HookGuard;
-        let said = collect(&room, &src_root, &trash, &st, &[], 123, || Ok(()), |_| Ok(())).expect("a verified copy with residue is a collected room");
+        let said = collect(&room, &src_root, &trash, &st, &[], 123, "", || Ok(()), |_| Ok(())).expect("a verified copy with residue is a collected room");
         assert!(said.contains("source not fully removed"), "{said}");
         assert!(said.contains(".gc-aside-"), "the residue path must be named: {said}");
         assert!(!said.contains("move failed"), "{said}");
@@ -3141,17 +3288,17 @@ mod hardening_w3_tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
-    /// A real landed lane room on /dev/shm (tmpfs) whose configured trash sits on another mount —
-    /// the EXDEV pair the copy path needs — built as a real git worktree so the pass's REAL
-    /// recheck closure (`verdict_for_live` + `occupants`) is what runs, not a handed-in fake.
-    /// Returns (base, repo, state_root, room, trash, settings); asserts the mounts really differ.
-    fn xdev_landed_fixture(tag: &str) -> (PathBuf, PathBuf, PathBuf, PathBuf, PathBuf, Settings) {
-        let table = mounts().expect("mount table");
-        let shm = Path::new("/dev/shm");
-        assert!(shm.is_dir(), "/dev/shm must exist: this tooth needs a second real mount");
+    /// A real landed lane room on /dev/shm (or a probed second mount off Linux) whose configured
+    /// trash sits on another mount — the EXDEV pair the copy path needs — built as a real git
+    /// worktree so the pass's REAL recheck closure (`verdict_for_live` + `occupants`) is what runs,
+    /// not a handed-in fake. Returns Some((base, repo, state_root, room, trash, settings)) and
+    /// asserts the mounts really differ; returns None off Linux when no second writable mount exists.
+    fn xdev_landed_fixture(tag: &str, test_name: &str) -> Option<(PathBuf, PathBuf, PathBuf, PathBuf, PathBuf, Settings)> {
+        let tmp_root = std::env::temp_dir();
+        let shm = xdev_source_parent(&tmp_root, test_name)?;
         let base = shm.join(tag);
         let _ = fs::remove_dir_all(&base);
-        let trash_parent = std::env::temp_dir().join(tag);
+        let trash_parent = tmp_root.join(tag);
         let _ = fs::remove_dir_all(&trash_parent);
         let repo = base.join("repo");
         let lane_root = base.join("repo-wt");
@@ -3160,11 +3307,7 @@ mod hardening_w3_tests {
         for d in [&repo, &lane_root, &state, &trash] {
             fs::create_dir_all(d).unwrap();
         }
-        assert_ne!(
-            mount_of(&lane_root, &table).map(|m| m.0),
-            mount_of(&trash, &table).map(|m| m.0),
-            "the tooth needs room and trash on different mounts"
-        );
+        assert_distinct_mounts(&lane_root, &trash, "the tooth needs room and trash on different mounts");
         let git = |cwd: &Path, args: &[&str]| {
             let out = Command::new("git")
                 .args(args)
@@ -3186,6 +3329,9 @@ mod hardening_w3_tests {
         // A linked worktree whose HEAD is the trunk commit: clean, landed, unleased — the COLLECT shape.
         let room = lane_root.join("lane-a");
         git(&repo, &["worktree", "add", "-q", room.to_str().unwrap(), "-b", "lane/a"]);
+        // Ignored by git and rebuilt by nothing, so the room is moved to the trash and not removed.
+        fs::write(repo.join(".git/info/exclude"), ".env\n").unwrap();
+        fs::write(room.join(".env"), "SECRET=1\n").unwrap();
         fs::write(
             state.join("settings.json"),
             json!({
@@ -3198,7 +3344,7 @@ mod hardening_w3_tests {
         )
         .unwrap();
         let settings = Settings::load(&state).unwrap();
-        (base, repo, state, room, trash, settings)
+        Some((base, repo, state, room, trash, settings))
     }
 
     fn now_unix() -> i64 {
@@ -3214,7 +3360,9 @@ mod hardening_w3_tests {
     #[test]
     fn a_cross_device_pass_collects_a_real_landed_room_end_to_end() {
         let tag = format!("g5-workgc-xdevpass-{}-{}", std::process::id(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos());
-        let (base, repo, state, room, trash, settings) = xdev_landed_fixture(&tag);
+        let Some((base, repo, state, room, trash, settings)) = xdev_landed_fixture(&tag, "a_cross_device_pass_collects_a_real_landed_room_end_to_end") else {
+            return;
+        };
         let got = pass_at(&state, &repo, &settings, true, now_unix()).expect("the applying pass runs");
         assert_eq!(
             got["collected"].as_array().map(|a| a.len()),
@@ -3246,7 +3394,9 @@ mod hardening_w3_tests {
     fn an_occupant_inside_the_aside_room_restores_the_source() {
         let _serial = HOOK_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
         let tag = format!("g5-workgc-xdevocc-{}-{}", std::process::id(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos());
-        let (base, repo, state, room, _trash, settings) = xdev_landed_fixture(&tag);
+        let Some((base, repo, state, room, _trash, settings)) = xdev_landed_fixture(&tag, "an_occupant_inside_the_aside_room_restores_the_source") else {
+            return;
+        };
         let lane_root = base.join("repo-wt");
         let child = std::sync::Arc::new(std::sync::Mutex::new(None::<std::process::Child>));
         let slot = child.clone();

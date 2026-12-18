@@ -1,4 +1,3 @@
-//! Gen3 66bd6c3d8e26: one dispatch escalation per reserve batch and refusal.
 
 use super::{format_unplaced_escalation, grant_release, JobEngine, JobRecord};
 use fleetd_infra::fs::{read_regular, replace_atomic, ReplaceOptions};
@@ -10,8 +9,6 @@ use std::process::Command;
 use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 
-// Keep gen3's unplaced-escalations.json tuples: [project, job] and
-// ["batch", class, project, key through the commit, normalized first clause].
 type Key = Vec<String>;
 
 fn page_key(job: &JobRecord, class: &str, reason: &str) -> Key {

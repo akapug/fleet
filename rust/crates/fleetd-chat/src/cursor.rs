@@ -1,18 +1,6 @@
-//! Delivery cursors (gen3 `fleetd/chatread/cursor.py`): one file per `(room, seat, session)`, a versioned row that
-//! names the offset it stands after, and a room journal that commits a set of cursor images durably.
-//!
 //! The name is `<roomslug>.cursor.<seatkey>[.<sid8>]`, and the wake cursor beside it is the same name behind
 //! `.beacon-`. A row is carried as a JSON object end to end, never through a typed struct, so a field this crate does
 //! not know (an older or newer writer's) survives a write it is not part of: the round trip the port's teeth pin.
-//!
-//! Durability is gen3's: [`commit`] writes a journal (`v:3` `{tx,state,paths,before,after}`) into the cursor directory,
-//! publishes every after-image by temp+fsync+rename, appends the `committed` outcome witness to the journal's own
-//! inode, then (optionally) runs the install a rotation hangs on the same transaction. A failure restores the
-//! before-images and [`commit`] raises: an unwritable cursor is an error, never a success.
-//!
-//! Locks are gen3's order and are NOT reentrant: topology, each room, each seat estate, each room's transaction. A
-//! caller takes one of the closure guards ([`moving`], [`minting`], or [`closure`]) and writes inside it; [`commit`]
-//! refuses a write no guard holds, because two passes that both believe they own a cursor is exactly how one loses a row.
 
 use crate::error::{ChatError, Result};
 use crate::store::{seat_key, slug, ChatStore, LOCK_FAMILY};
@@ -25,22 +13,16 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-/// `.cursor.`, the mark between a room's slug and its seat key (gen3 `_CURSOR_MARK`).
 pub const CURSOR_MARK: &str = ".cursor.";
-/// `.beacon-`, the wake cursor's prefix (gen3 `_BEACON_PREFIX`).
 pub const BEACON_PREFIX: &str = ".beacon-";
-/// The cursor row's version, whose `row`/`at` pair a reader trusts (gen3 `CURSOR_VERSION`).
 pub const CURSOR_VERSION: u64 = 2;
-/// The journal's version (gen3 `_prepare_cursor_txn` writes `v: 3`).
 pub const JOURNAL_VERSION: u64 = 3;
-/// The old lock census's bound: a journal naming more paths is not a journal (gen3 `_CLOSURE_BOUND`).
 pub const CLOSURE_BOUND: usize = 4096;
 
 const TXN_PREFIX: &str = ".cursor-txn-room.";
 const TXN_SUFFIX: &str = ".json";
 const TOPOLOGY_LOCK: &str = ".cursor-topology.lock";
 
-/// The session's cursor-key token: filename-safe, 8 chars, `None` for no session (gen3 `_sid8`).
 pub fn sid8(session: Option<&str>) -> Option<String> {
     session.filter(|s| !s.is_empty()).map(|s| slug(s).chars().take(8).collect())
 }
@@ -50,7 +32,6 @@ pub fn cursor_dir(store: &ChatStore) -> PathBuf {
     store.state_family_dir("cursor")
 }
 
-/// `(room, seat, session, beacon)` -> the cursor file (gen3 `_cursor_path`).
 pub fn cursor_path(store: &ChatStore, room: &str, seat: &str, session: Option<&str>, beacon: bool) -> PathBuf {
     let mut name = format!("{}{CURSOR_MARK}{}", slug(room), seat_key(seat));
     if let Some(sid) = sid8(session) {
@@ -60,7 +41,6 @@ pub fn cursor_path(store: &ChatStore, room: &str, seat: &str, session: Option<&s
     cursor_dir(store).join(if beacon { format!("{BEACON_PREFIX}{name}") } else { name })
 }
 
-/// A cursor file's name as its parts (gen3 `parse_cursor_path`); `None` for anything else, `.lock` files included.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CursorName {
     pub room: String,
@@ -94,8 +74,6 @@ pub fn parse_cursor_path(path: &Path) -> Option<CursorName> {
     })
 }
 
-/// The fault a cursor read can carry (gen3 `_Fault`): kind, where, reason. Only a PROVEN missing file permits a
-/// caller's fallback; anything else is an explicit fault and is reported, never silently replaced.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Fault {
     pub kind: &'static str,
@@ -121,8 +99,6 @@ const CURSOR_MEMO_MAX: usize = 4096;
 const CURSOR_MEMO_MAX_BYTES: usize = 2 << 20;
 type MemoStamp = crate::statkey::Stamp;
 
-/// `(stamp, cached cursor, lru seq, write-through)`: a `wt` entry was placed by this process's own durable write, so it is
-/// served even inside the racy window (gen3 9201abecc6a0); every other entry is served only at a settled stamp.
 type MemoEntry = (MemoStamp, CachedCursor, u64, bool);
 
 #[derive(Default)]
@@ -179,8 +155,6 @@ fn memo() -> &'static Memo {
 }
 
 fn read_through_memo_in(target: &Memo, path: &Path) -> std::io::Result<Value> {
-    // Fail-closed by design (cursor_fail_closed.rs): a cursor file that is a link is a fault, never
-    // followed — cursor state is per-seat and a link there is suspect, unlike gen3's shared front files.
     let st = fs::symlink_metadata(path)?;
     if !st.file_type().is_file() {
         return Err(std::io::Error::from(std::io::ErrorKind::InvalidInput));
@@ -203,8 +177,6 @@ fn read_through_memo_in(target: &Memo, path: &Path) -> std::io::Result<Value> {
     Ok(row)
 }
 
-/// The parsed file through a racy-clean stat memo keyed on `(dev, ino, size, mtime_ns, ctime_ns)` (gen3 9201abecc6a0).
-/// Raises what opening it raises.
 fn read_through_memo(path: &Path) -> std::io::Result<Value> {
     read_through_memo_in(memo(), path)
 }
@@ -222,7 +194,6 @@ fn forget(path: &Path) {
     forget_in(memo(), path);
 }
 
-/// `(cursor, fault)`: present, proven-missing, or an explicit fault (gen3 `_cursor_checked`).
 pub fn checked(store: &ChatStore, room: &str, seat: &str, session: Option<&str>, beacon: bool) -> (Option<Value>, Option<Fault>) {
     let path = cursor_path(store, room, seat, session, beacon);
     let reason = match read_through_memo(&path) {
@@ -235,7 +206,6 @@ pub fn checked(store: &ChatStore, room: &str, seat: &str, session: Option<&str>,
     (None, Some(Fault { kind: "cursor", where_: path.display().to_string(), reason: reason.into() }))
 }
 
-/// The anchor a new cursor row names: no row written, a key the reader trusts, or an unknown one (gen3's `row_known`).
 #[derive(Debug, Clone, Copy)]
 pub enum Anchor<'a> {
     /// `row: null`: the room's start, anchored.
@@ -246,9 +216,7 @@ pub enum Anchor<'a> {
     Unknown,
 }
 
-/// A cursor row (gen3 `state`). The anchor is trusted only beside the `[dev, ino, off]` it is written with, so a
-/// rotation can re-seek it by key.
-#[allow(clippy::too_many_arguments)] // gen3 state() takes the whole row: one cursor row needs every field
+#[allow(clippy::too_many_arguments)]
 pub fn state(
     dev: u64, ino: u64, off: u64, rid: Option<&str>,
     ct: Option<i64>, active: bool, base: u64, anchor: Anchor<'_>,
@@ -274,8 +242,6 @@ pub fn state(
     out
 }
 
-/// `(true, key)` when the cursor names the row its offset stands after (`None`: the room's start), else `(false, None)`
-/// (gen3 `cursor_row`). The key is trusted only beside the offset it was written with.
 pub fn cursor_row(cur: &Value) -> (bool, Option<String>) {
     let Some(map) = cur.as_object() else { return (false, None) };
     let at_matches = map.get("at") == Some(&json!([map.get("dev"), map.get("ino"), map.get("off")]));
@@ -290,7 +256,6 @@ pub fn cursor_row(cur: &Value) -> (bool, Option<String>) {
 }
 
 /// Is the file at the cursor's `(dev, ino)`, at exactly the cursor's offset, a DIFFERENT file from the one it finished?
-/// A freed inode comes back on ext4, so the change time is the second signal (gen3 `_replaced_in_place`).
 pub fn replaced_in_place(meta: &fs::Metadata, cur: &Value) -> bool {
     use std::os::unix::fs::MetadataExt;
     let Some(ct) = cur.get("ct").and_then(Value::as_i64) else { return false };
@@ -298,7 +263,6 @@ pub fn replaced_in_place(meta: &fs::Metadata, cur: &Value) -> bool {
     meta.size() == off && (meta.dev(), meta.ino()) == (dev, ino) && meta.ctime() * 1_000_000_000 + meta.ctime_nsec() != ct
 }
 
-/// THE MONOTONIC RULE (gen3 bb7f9ce222ea): a head never moves back on the file it names.
 pub fn behind(old: (Option<u64>, Option<u64>, Option<u64>), new: (Option<u64>, Option<u64>, Option<u64>)) -> bool {
     old.0.is_some() && old.1.is_some() && (old.0, old.1) == (new.0, new.1) && new.2.unwrap_or(0) < old.2.unwrap_or(0)
 }
@@ -307,12 +271,10 @@ pub(crate) fn position(cur: &Value) -> (Option<u64>, Option<u64>, Option<u64>) {
     (cur.get("dev").and_then(Value::as_u64), cur.get("ino").and_then(Value::as_u64), cur.get("off").and_then(Value::as_u64))
 }
 
-/// The occurrence token of one physical row (gen3 delivery.py `occurrence`).
 pub fn occurrence(dev: u64, ino: u64, start: u64) -> String {
     format!("{dev}:{ino}:{start}")
 }
 
-/// `(dev, ino, start)` from an occurrence token, `None` when it does not parse (gen3 `_occurrence_parts`).
 pub fn occurrence_parts(token: &str) -> Option<(u64, u64, u64)> {
     let mut it = token.splitn(3, ':');
     Some((it.next()?.parse().ok()?, it.next()?.parse().ok()?, it.next()?.parse().ok()?))
@@ -326,10 +288,10 @@ fn txn_pointer(store: &ChatStore, room: &str) -> PathBuf {
     cursor_dir(store).join(format!("{TXN_PREFIX}{}{TXN_SUFFIX}", slug(room)))
 }
 
-/// Whether each room journal read at a settled stamp held a prepared transaction: the census asks [journal_epoch] twice
-/// per cursor pair and twice per pair per (seat, session, room), so the beacon pass read and parsed every room's journal
-/// about four times a seat-session (12-12 live hub: 3716 opens, 29452 reads, 5.6 MB a 300 s pass). A journal that stands
-/// at the settled stamp it was read at is the same bytes, so it is parsed once (statkey's racy-clean rule).
+/// Whether each room journal read at a settled stamp held a prepared transaction: the census asks [journal_epoch]
+/// twice per cursor pair and twice per pair per (seat, session, room), so the beacon pass read and parsed every
+/// room's journal about four times a seat-session. A journal that stands at the settled stamp it was read at is the
+/// same bytes, so it is parsed once (statkey's racy-clean rule).
 fn journal_held() -> &'static crate::statkey::StatCache<bool> {
     static HELD: OnceLock<crate::statkey::StatCache<bool>> = OnceLock::new();
     HELD.get_or_init(Default::default)
@@ -341,10 +303,6 @@ thread_local! {
     pub(crate) static JOURNAL_READS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
-/// The room journal's epoch for a consistent read of a cursor pair (gen3 `Backlog._epoch`): the journal file's
-/// `(dev, ino, size, mtime_ns)` (null when absent). A prepared transaction is not a coherent pair, so it is an error, and
-/// so is a journal that moved while it was read or will not parse. A journal standing at a settled stamp it was already
-/// read at is answered from [journal_held], one stat and no read.
 pub(crate) fn journal_epoch(store: &ChatStore, room: &str) -> std::result::Result<Value, String> {
     use std::os::unix::fs::MetadataExt;
     let path = txn_pointer(store, room);
@@ -388,7 +346,6 @@ fn storage_err(msg: &str) -> ChatError {
     ChatError::UnknownStorage(msg.into())
 }
 
-/// Write `bytes` beside `target` and rename it over, fsynced (gen3 `_durable_text`). Returns the written temp inode.
 fn durable_text(target: &Path, bytes: &[u8]) -> Result<u64> {
     use std::os::unix::fs::MetadataExt;
     let dir = target.parent().unwrap_or(Path::new("."));
@@ -422,8 +379,6 @@ fn durable_json(target: &Path, row: &Value) -> Result<()> {
     let mut bytes = serde_json::to_vec(row)?;
     bytes.push(b'\n');
     let ino = durable_text(target, &bytes)?;
-    // Write-through (gen3 9201abecc6a0): the file this process just renamed is served from the memo even inside the
-    // racy window, once its post-rename stat proves it is still the inode and length we wrote.
     if let Ok(st) = fs::symlink_metadata(target) {
         if st.file_type().is_file() && st.ino() == ino && st.size() == bytes.len() as u64 {
             let stamp = crate::statkey::stamp_of(&st);
@@ -497,9 +452,7 @@ fn forget_txn(path: &Path) {
     }
 }
 
-/// The room's journal with its outcome marks applied and the opened inode's stat stamp;
-/// `None` when there is none. An unreadable or malformed journal is an `UnknownStorage` error,
-/// never absence (gen3 `_cursor_journal`).
+/// The room's journal with its outcome marks applied and the opened inode's stat stamp; `None` when there is none.
 fn journal(path: &Path) -> Result<Option<(Value, MemoStamp)>> {
     let (raw, _, meta) = match fleetd_infra::fs::read_no_follow_meta(path, u64::MAX, false) {
         Ok(got) => got,
@@ -508,8 +461,6 @@ fn journal(path: &Path) -> Result<Option<(Value, MemoStamp)>> {
     };
     let stamp = crate::statkey::stamp_of(&meta);
     let text = String::from_utf8(raw).map_err(|_| storage_err("cursor transaction storage is unreadable"))?;
-    // Gen3's rule: every piece but a final UNTERMINATED one is a complete line; a torn tail is ignored, a blank
-    // interior line is malformed (it parses as no record), and no complete line at all is malformed.
     let mut complete: Vec<&str> = text.split('\n').collect();
     complete.pop();
     let Some((&first, rest)) = complete.split_first() else {
@@ -542,9 +493,6 @@ struct Txn {
     paths: Vec<PathBuf>,
 }
 
-/// `(journal path, row, the paths it names)` while a transaction is prepared, else `None` (gen3 `_cursor_txn`).
-/// Terminal (`committed`/`rolledback`) journals whose inode stamp is settled (or write-through from this process)
-/// short-circuit on stat without re-opening or re-parsing; `prepared` journals are never cached.
 fn txn(store: &ChatStore, path: &Path) -> Result<Option<Txn>> {
     let Some(parsed) = parse_cursor_path(path) else {
         return Err(storage_err("cursor transaction path is malformed"));
@@ -629,7 +577,6 @@ fn txn_closure(store: &ChatStore, paths: &[PathBuf], cutoff: Option<Instant>) ->
     Ok((out, prepared))
 }
 
-/// Append the outcome to the journal's own inode, so settling it changes no directory entry (gen3 `_publish_cursor_outcome`).
 fn publish_outcome(journal_path: &Path, tx: &Value, state: &str) -> Result<()> {
     if state == "prepared" {
         forget_txn(journal_path);
@@ -652,8 +599,6 @@ fn publish_outcome(journal_path: &Path, tx: &Value, state: &str) -> Result<()> {
     Ok(())
 }
 
-/// Restore the before-images, in reverse, then mark `rolledback` (gen3 `_restore_cursor_txn`). A cut-off
-/// leaves the witness prepared, so the next locker can repeat the idempotent rollback from the same images.
 fn restore(t: &Txn, cutoff: Option<Instant>) -> Result<bool> {
     let (Some(names), Some(before)) = (
         t.row.get("paths").and_then(Value::as_array),
@@ -686,8 +631,6 @@ fn restore(t: &Txn, cutoff: Option<Instant>) -> Result<bool> {
     Ok(publish_outcome(&t.journal_path, &t.row["tx"], "rolledback").is_ok())
 }
 
-/// Roll back what a process that died mid-commit left prepared (gen3 `_recover_cursor_txns`),
-/// consuming the prepared transactions already collected under the exclusive room transaction locks.
 fn recover_prepared(transactions: BTreeMap<PathBuf, Txn>, locked: &BTreeSet<PathBuf>, cutoff: Option<Instant>) -> Result<()> {
     for (_, t) in transactions {
         check_cutoff(cutoff)?;
@@ -723,8 +666,7 @@ fn prepare(
     Ok(Txn { journal_path, row, paths: paths.to_vec() })
 }
 
-/// Journal the images, publish them, mark the outcome, then run `finish` (a rotation's install). A failure restores the
-/// before-images. `true` when they landed (gen3 `_commit_cursor_updates`).
+/// Journal the images, publish them, mark the outcome, then run `finish` (a rotation's install).
 fn commit_updates(store: &ChatStore, updates: &BTreeMap<PathBuf, Value>, finish: Option<&dyn Fn() -> std::io::Result<()>>) -> bool {
     let mut before: BTreeMap<PathBuf, Option<String>> = BTreeMap::new();
     for path in updates.keys() {
@@ -761,9 +703,6 @@ fn commit_updates(store: &ChatStore, updates: &BTreeMap<PathBuf, Value>, finish:
     true
 }
 
-/// Crash-window seam called after the `prepared` journal is durable and before any after-image is
-/// published (gen3 `cursor.rs::cursor_crash_seam`). Inert unless `FLEETD_CURSOR_CRASH_AFTER_PREPARE`
-/// names an existing file; then writes `<file>.reached_after_prepare` and blocks until killed.
 fn cursor_crash_seam() {
     let Some(trigger) = std::env::var_os("FLEETD_CURSOR_CRASH_AFTER_PREPARE").map(PathBuf::from).filter(|p| p.exists()) else { return };
     let fname = trigger.file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
@@ -771,9 +710,6 @@ fn cursor_crash_seam() {
     loop { std::thread::sleep(Duration::from_secs(3600)); }
 }
 
-// ---------------------------------------------------------------------------
-// locks: gen3's order, not reentrant
-// ---------------------------------------------------------------------------
 
 thread_local! {
     static HELD: std::cell::RefCell<BTreeSet<String>> = const { std::cell::RefCell::new(BTreeSet::new()) };
@@ -814,8 +750,6 @@ fn take_lock(store: &ChatStore, name: &str, cutoff: Option<Instant>) -> Result<L
     Ok(guard)
 }
 
-/// Hold the closure over `paths` in gen3's order: topology, each room, each seat estate, each room's transaction, then
-/// recover any prepared transaction a dead process left (gen3 `_cursor_closure_locks`). Not reentrant within a thread.
 pub fn closure(store: &ChatStore, paths: &[PathBuf], estate: bool) -> Result<Closure> {
     closure_until(store, paths, estate, None)
 }
@@ -858,7 +792,6 @@ fn closure_until(store: &ChatStore, paths: &[PathBuf], estate: bool, cutoff: Opt
     }
 }
 
-/// `(room, seat, session)`'s delivery and wake pair (gen3 `_pair`).
 pub fn pair(store: &ChatStore, room: &str, seat: &str, session: Option<&str>) -> Vec<PathBuf> {
     vec![cursor_path(store, room, seat, session, false), cursor_path(store, room, seat, session, true)]
 }
@@ -871,7 +804,6 @@ fn pass_paths(store: &ChatStore, room: &str, seat: &str, session: Option<&str>) 
     paths
 }
 
-/// Hold the room's cursor-transaction lock (`.cursor-txn-room.<slug>.lock`) and recover any prepared journal (gen3 faf5e6d54623).
 pub fn lock_room(store: &ChatStore, room: &str) -> Result<Closure> {
     lock_room_until(store, room, None)
 }
@@ -881,18 +813,15 @@ pub(crate) fn lock_room_until(store: &ChatStore, room: &str, cutoff: Option<Inst
     closure_until(store, &[cursor_path(store, room, "_", None, false)], false, cutoff)
 }
 
-/// What a delivery pass holds from its first read of a cursor to its commit (gen3 `moving`).
 pub fn moving(store: &ChatStore, room: &str, seat: &str, session: Option<&str>) -> Result<Closure> {
     closure(store, &pass_paths(store, room, seat, session), false)
 }
 
-/// What creating a session's cursors holds: topology and estate too (gen3 `minting`).
 pub fn minting(store: &ChatStore, room: &str, seat: &str, session: Option<&str>) -> Result<Closure> {
     closure(store, &pass_paths(store, room, seat, session), true)
 }
 
-/// Move this `(room, seat, session)`'s cursors in one transaction, inside [`moving`] or [`minting`]. Raises when it did
-/// not land: an unwritable cursor is an error, never success (gen3 `commit`).
+/// Move this `(room, seat, session)`'s cursors in one transaction, inside [`moving`] or [`minting`].
 pub fn commit(
     store: &ChatStore, room: &str, seat: &str, session: Option<&str>,
     delivery: Option<Map<String, Value>>, wake: Option<Map<String, Value>>,
@@ -919,9 +848,6 @@ pub fn commit(
     Ok(())
 }
 
-/// A rotation's remap: commit every changed cursor of the room as one transaction, with `finish` (the install) hanging
-/// on it (gen3 `rotate.remap_cursors` / `_commit_cursor_updates(updates, finish=install)`). Returns `false` on a failed
-/// transaction, which is what a rotation reports so its caller can fall back to a full rewrite.
 pub fn commit_with_finish(
     store: &ChatStore, updates: BTreeMap<PathBuf, Value>, finish: &dyn Fn() -> std::io::Result<()>,
 ) -> bool {
@@ -936,7 +862,6 @@ pub fn write_image(path: &Path, row: &Value) -> Result<()> {
     durable_json(path, row)
 }
 
-/// Every cursor of `room` in the cursor directory (gen3 `rotate._entries`), delivery and beacon, any session.
 pub fn entries(store: &ChatStore, room: &str) -> Result<Vec<CursorName>> {
     let key = slug(room);
     let rd = match fs::read_dir(cursor_dir(store)) {
@@ -1240,14 +1165,13 @@ mod tests {
         let scratch = ScratchDir::new("txn-settled-memo");
         let store = ChatStore::new(scratch.path().join("chat"), scratch.path().join("global"));
 
-        // Commit a real cursor transaction so `.cursor-txn-room.fleet-rebuild.json` exists in `committed` state.
-        let cpath = cursor_path(&store, "fleet-rebuild", "seat-a", None, false);
+        let cpath = cursor_path(&store, "fleet-main", "seat-a", None, false);
         {
-            let _held = moving(&store, "fleet-rebuild", "seat-a", None).unwrap();
+            let _held = moving(&store, "fleet-main", "seat-a", None).unwrap();
             let row = state(1, 2, 128, Some("r1"), Some(100), true, 0, Anchor::Key("r1"));
-            commit(&store, "fleet-rebuild", "seat-a", None, Some(row), None).unwrap();
+            commit(&store, "fleet-main", "seat-a", None, Some(row), None).unwrap();
         }
-        let jpath = txn_pointer(&store, "fleet-rebuild");
+        let jpath = txn_pointer(&store, "fleet-main");
         assert!(jpath.exists(), "commit must leave a committed room journal");
 
         let thread_io = || -> (u64, u64) {
@@ -1261,7 +1185,7 @@ mod tests {
         // Immediately after our own commit (write-through!), 50x lock_room should do 0 journal file reads!
         let (r0, s0) = thread_io();
         for _ in 0..50 {
-            let _g = lock_room(&store, "fleet-rebuild").unwrap();
+            let _g = lock_room(&store, "fleet-main").unwrap();
         }
         let (r1, s1) = thread_io();
         let dr = r1 - r0;
@@ -1280,7 +1204,7 @@ mod tests {
         let after_raw = serde_json::to_string_pretty(&Value::Object(after_row)).unwrap() + "\n";
         let prepared = json!({
             "v": JOURNAL_VERSION,
-            "room": "fleet-rebuild",
+            "room": "fleet-main",
             "tx": "crash-test-tx",
             "state": "prepared",
             "paths": [cname],
@@ -1293,7 +1217,7 @@ mod tests {
         fs::rename(&jtmp, &jpath).unwrap();
 
         {
-            let _g = lock_room(&store, "fleet-rebuild").unwrap();
+            let _g = lock_room(&store, "fleet-main").unwrap();
         }
         let restored = fs::read_to_string(&cpath).unwrap();
         assert_eq!(restored, before_raw, "prepared journal must NEVER be skipped by settled memo and must roll back");

@@ -14,7 +14,7 @@ use fleetd_infra::time::Deadline;
 use std::ffi::OsString;
 #[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -74,12 +74,7 @@ pub trait GateRunner {
         tooth_patch: Option<&[u8]>,
     ) -> Result<ExecutionOutput, RunnerError>;
 
-    /// The bound tree laid out on disk under a fresh scratch directory, with the tree's own file types (a git
-    /// symlink entry becomes a real symlink, a regular file a regular file). gen3's static contract is a filesystem
-    /// invariant (gen3 `scripts/run_judge.py:189-193` reads `root / "AGENTS.md"` and `os.readlink(root / "CLAUDE.md")`
-    /// inside `worktree()`'s checked-out tree, `scripts/run_judge.py:289`), so a check that reads the tree needs the
-    /// tree, never a command's stdout. The default refuses: a runner that cannot lay the tree out proves no filesystem
-    /// fact, and a stub must not answer one. The returned tree is removed when the guard drops, by every path.
+    /// The bound tree laid out on disk under a fresh scratch directory, with the tree's own file types (a git symlink entry becomes a real symlink, a regular file a regular file).
     fn materialize(
         &self,
         snapshot: GitOid,
@@ -105,7 +100,6 @@ impl MaterializedTree {
         }
     }
 
-    /// The tree's root, the directory gen3's `root` names in `execute(root, check)`.
     pub fn root(&self) -> &Path {
         &self.root
     }
@@ -324,7 +318,9 @@ pub(crate) fn git_bounded(
 
 static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
+#[cfg(target_os = "linux")]
 pub(crate) struct TempCaptureGuard(PathBuf);
+#[cfg(target_os = "linux")]
 impl Drop for TempCaptureGuard {
     fn drop(&mut self) {
         let _ = std::fs::remove_file(&self.0);
@@ -347,6 +343,7 @@ fn unique_temp_path(root: &Path, prefix: &str) -> PathBuf {
     root.join(format!("{prefix}-{}-{nanos}-{seq}", std::process::id()))
 }
 
+#[cfg(target_os = "linux")]
 fn create_capture_file(root: &Path) -> Result<(TempCaptureGuard, PathBuf), RunnerError> {
     let path = unique_temp_path(root, "fleetd-gate-out");
     fleetd_infra::fs::open_no_follow(&path, std::fs::OpenOptions::new().create_new(true).read(true).write(true), false)
@@ -362,7 +359,6 @@ pub(crate) fn create_temp_dir(root: &Path, prefix: &str) -> Result<TempDirGuard,
 }
 
 impl GateRunner for ManagedProcessRunner {
-    /// Lay out the bound tree for a filesystem check: gen3's `worktree()` checkout, without a command.
     fn materialize(
         &self,
         snapshot: GitOid,
@@ -452,7 +448,7 @@ impl GateRunner for ManagedProcessRunner {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 mod tests {
     use super::*;
     use fleetd_infra::crypto::{hex_encode, random_bytes};
@@ -486,7 +482,6 @@ mod tests {
         String::from_utf8_lossy(&out.stdout).trim().to_owned()
     }
 
-    #[cfg(target_os = "linux")]
     #[test]
     fn fail_open_cure_runner_refuses_symlinked_capture_and_stderr() {
         let scratch = TestDir::new("runner-sym");

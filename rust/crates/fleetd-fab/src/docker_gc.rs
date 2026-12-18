@@ -1,6 +1,3 @@
-//! Docker objects a job left behind, reaped by node GC (class docker; gen3 `fabd/dockergc.py`
-//! at `b511d98c4f4d96f2382f79b7eff98693c078fcb7`).
-//!
 //! Consolidated engine covering labeled containers/networks/volumes (`sweep`), `fab.keep-until`,
 //! holder/in-use checks, `Loops`, `BindDirs` (`ROOT_RMTREE`), and unlabeled retention (`retain`).
 
@@ -57,8 +54,6 @@ const MAX_RECORD_BYTES: u64 = 1024 * 1024;
 const MAX_UNIT_BYTES: u64 = 4 * 1024 * 1024;
 const MAX_CMD_OUTPUT_BYTES: usize = 16 * 1024 * 1024;
 
-/// Root half of bind-dir removal (`sudo -n python3 -I -c ROOT_RMTREE DIR ST_DEV ST_INO`),
-/// matching gen3 `fabd/dockergc.py` verbatim. Path and inode pair ride strictly as argv.
 pub const ROOT_RMTREE: &str = r#"
 import errno, os, stat, sys
 path, dev, ino = sys.argv[1], int(sys.argv[2]), int(sys.argv[3])

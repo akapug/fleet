@@ -45,7 +45,6 @@ pub struct WriteAuth {
     pub actor: String,
     pub capabilities: HashSet<String>,
     pub owner_said: Option<String>,
-    /// Why the write is made: gen3 `settings.set`/`settings.revert` refuse a write without one.
     pub because: String,
 }
 
@@ -78,7 +77,6 @@ pub enum SettingsError {
     Unauthorized(String),
     CultureBlocked(String),
     InvalidUntil(String),
-    /// The request is incomplete (gen3 answers `invalid`): nothing was checked or written.
     Invalid(String),
     Write(WriteError),
 }
@@ -128,8 +126,6 @@ pub fn raw_setting_usize(state_root: &Path, key: &str) -> Option<usize> {
         .map(|n| n as usize)
 }
 
-/// Resolve `key` in a `settings.json` map through `_settings_until` (canonical Gen3 numeric or legacy ISO),
-/// falling back to legacy inline `{ "value": <V>, "until": <T> }` wrappers when no sidecar entry exists.
 fn resolve_map_key(map: &Map<String, Value>, key: &str, now: f64) -> Option<(Value, Option<String>)> {
     let has_sidecar = map
         .get(settings_until::RECORDS)
@@ -215,15 +211,45 @@ pub const READ_ONCE_BUDGET_KEY: &str = "settings.read_once_budget_bytes";
 /// The budget an undeclared `settings.read_once_budget_bytes` reads as.
 pub const READ_ONCE_BUDGET_DEFAULT: usize = 1024 * 1024;
 
+/// Process-wide caps on the settings read-once document cache and per-dir counters.
+const DOC_CACHE_MAX_FILES: usize = 256;
+const DOC_CACHE_MAX_DIRS: usize = 512;
+
 struct DocEntry {
     sig: crate::settings::products::StatSig,
     len: u64,
+    last_used: u64,
     doc: Arc<Map<String, Value>>,
 }
 
 #[derive(Default)]
 struct DocCache {
+    clock: u64,
     docs: HashMap<PathBuf, DocEntry>,
+    per_dir: HashMap<PathBuf, (u64, u64, u64)>,
+}
+
+impl DocCache {
+    fn record_dir_read(&mut self, dir: &Path, len: u64) {
+        let tick = self.clock.wrapping_add(1);
+        self.clock = tick;
+        if self.per_dir.len() >= DOC_CACHE_MAX_DIRS && !self.per_dir.contains_key(dir) {
+            let drop_n = (DOC_CACHE_MAX_DIRS / 4).max(1);
+            let mut by_age: Vec<(u64, PathBuf)> = self
+                .per_dir
+                .iter()
+                .map(|(k, &(_, _, u))| (u, k.clone()))
+                .collect();
+            by_age.sort_unstable_by_key(|(u, _)| *u);
+            for (_, old_dir) in by_age.into_iter().take(drop_n) {
+                self.per_dir.remove(&old_dir);
+            }
+        }
+        let entry = self.per_dir.entry(dir.to_path_buf()).or_insert((0, 0, tick));
+        entry.0 = entry.0.wrapping_add(1);
+        entry.1 = entry.1.wrapping_add(len);
+        entry.2 = tick;
+    }
 }
 
 static DOC_CACHE: OnceLock<Mutex<DocCache>> = OnceLock::new();
@@ -234,13 +260,42 @@ fn doc_cache() -> &'static Mutex<DocCache> {
     DOC_CACHE.get_or_init(Default::default)
 }
 
+/// Non-blocking heap census reading for the bounded settings_ops document cache.
+pub(crate) fn census() -> Vec<fleetd_infra::heap::Reading> {
+    let Some(cache) = DOC_CACHE.get() else {
+        return Vec::new();
+    };
+    vec![fleetd_infra::heap::Reading::new(
+        "store.settings_ops.docs",
+        "settings_ops.rs:DOC_CACHE",
+        "DOC_CACHE_MAX_FILES",
+    )
+    .bound(DOC_CACHE_MAX_FILES)
+    .read(cache, |r, held| {
+        let bytes: u64 = held.docs.values().map(|e| e.len).sum();
+        r.entries(held.docs.len()).bytes(bytes).estimate()
+    })]
+}
+
 /// Process-wide `(file bodies read, bytes read)` through the settings read-once cache — the
-/// red-first tooth's counter and the ops read of what the cache saves.
+/// ops read of what the cache saves.
 pub fn settings_doc_read_stats() -> (u64, u64) {
     (
         DOC_READS.load(Ordering::Relaxed),
         DOC_READ_BYTES.load(Ordering::Relaxed),
     )
+}
+
+/// Per-directory `(file bodies read, bytes read)` for `<dir>/settings.json` through the settings
+/// read-once cache, scoped to one settings directory without sibling interference.
+pub fn settings_doc_read_stats_for(dir: &Path) -> (u64, u64) {
+    doc_cache()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .per_dir
+        .get(dir)
+        .map(|&(reads, bytes, _)| (reads, bytes))
+        .unwrap_or((0, 0))
 }
 
 /// One fresh read+parse of a settings JSON object file; every body read counts in
@@ -252,6 +307,12 @@ fn read_doc_fresh(path: &Path) -> Option<(Arc<Map<String, Value>>, u64)> {
     let len = bytes.len() as u64;
     DOC_READS.fetch_add(1, Ordering::Relaxed);
     DOC_READ_BYTES.fetch_add(len, Ordering::Relaxed);
+    if let Some(dir) = path.parent() {
+        doc_cache()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .record_dir_read(dir, len);
+    }
     let text = String::from_utf8(bytes).ok()?;
     let doc = serde_json::from_str::<Value>(&text).ok()?;
     let map = doc.as_object()?.clone();
@@ -284,13 +345,19 @@ pub(crate) fn settings_doc(path: &Path) -> Option<Arc<Map<String, Value>>> {
             return read_doc_fresh(path).map(|(doc, _)| doc);
         }
     };
-    let kept = doc_cache()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .docs
-        .get(path)
-        .filter(|e| e.sig == sig && !crate::settings::products::is_racy(&e.sig))
-        .map(|e| e.doc.clone());
+    let kept = {
+        let mut cache = doc_cache().lock().unwrap_or_else(|e| e.into_inner());
+        let tick = cache.clock.wrapping_add(1);
+        cache.clock = tick;
+        cache
+            .docs
+            .get_mut(path)
+            .filter(|e| e.sig == sig && !crate::settings::products::is_racy(&e.sig))
+            .map(|e| {
+                e.last_used = tick;
+                e.doc.clone()
+            })
+    };
     if let Some(doc) = kept {
         return Some(doc);
     }
@@ -314,11 +381,26 @@ pub(crate) fn settings_doc(path: &Path) -> Option<Arc<Map<String, Value>>> {
         return Some(doc);
     }
     let mut cache = doc_cache().lock().unwrap_or_else(|e| e.into_inner());
+    let tick = cache.clock.wrapping_add(1);
+    cache.clock = tick;
+    if cache.docs.len() >= DOC_CACHE_MAX_FILES && !cache.docs.contains_key(path) {
+        let drop_n = (DOC_CACHE_MAX_FILES / 4).max(1);
+        let mut by_age: Vec<(u64, PathBuf)> = cache
+            .docs
+            .iter()
+            .map(|(k, e)| (e.last_used, k.clone()))
+            .collect();
+        by_age.sort_unstable_by_key(|(u, _)| *u);
+        for (_, old_path) in by_age.into_iter().take(drop_n) {
+            cache.docs.remove(&old_path);
+        }
+    }
     cache.docs.insert(
         path.to_path_buf(),
         DocEntry {
             sig,
             len,
+            last_used: tick,
             doc: doc.clone(),
         },
     );
@@ -354,7 +436,6 @@ pub fn is_culture_blocked(spec: &KeySpec) -> bool {
     spec.name == "fleet.culture" || spec.authority.is_some()
 }
 
-/// The capability each settings write verb is admitted as (gen3 settingsops.py `_CLI_WRITES`).
 pub const SET_CAPABILITY: &str = "settings.set";
 pub const REVERT_CAPABILITY: &str = "settings.revert";
 
@@ -666,7 +747,6 @@ impl SettingsEngine {
             Some(p) => (SettingLayer::Project, self.project_path(p)),
             None => (SettingLayer::Host, self.host_path()),
         };
-        // gen3 settings_products.py `_flocked(path + ".lock")`: the same lock file, through fleetd-infra.
         let fence = Fence::of(&self.state_root);
         let _lock = lock_file(&target_path.with_extension("json.lock"), fence)?;
         let old_effective = self.get(&spec.name, project, now)?.value;
@@ -713,11 +793,7 @@ impl SettingsEngine {
         Ok(layer)
     }
 
-    /// Set a key on either `Host` or `Project` layer, enforcing:
-    ///   1. Typed catalog validation (including `was` alias resolution)
-    ///   2. Dual-gate authority checks (`settings.set` + `authority.write` + `owner_said`)
-    ///   3. The `settings.json.lock` fence (fleetd-infra), as gen3 locks it
-    ///   4. Append `ChangeRecord` to `<state_root>/.state/changes.jsonl` BEFORE atomic rename of `settings.json`
+    /// Set a key on either `Host` or `Project` layer, enforcing: 1.
     pub fn set(
         &self,
         key: &str,
@@ -908,5 +984,28 @@ mod fail_open_wave7_tests {
         assert!(raw.is_none(), "raw_setting_value must refuse symlink: {raw:?}");
         assert!(map.is_empty(), "read_json_object must refuse symlink: {map:?}");
         assert!(app.is_err(), "append_change_ledger must refuse symlink: {app:?}");
+    }
+
+    #[test]
+    fn resident_doc_cache_per_dir_is_bounded_and_keeps_hot_dir() {
+        let mut cache = DocCache::default();
+        let hot = PathBuf::from("hot-dir");
+        cache.record_dir_read(&hot, 42);
+        for i in 0..600usize {
+            let dir = PathBuf::from(format!("ephemeral-{i}"));
+            cache.record_dir_read(&dir, 10);
+            if i % 100 == 0 {
+                cache.record_dir_read(&hot, 1);
+            }
+        }
+        assert!(
+            cache.per_dir.len() <= DOC_CACHE_MAX_DIRS,
+            "per_dir leaked past {DOC_CACHE_MAX_DIRS}: {}",
+            cache.per_dir.len()
+        );
+        assert!(
+            cache.per_dir.contains_key(&hot),
+            "recently touched hot dir must survive LRU eviction"
+        );
     }
 }

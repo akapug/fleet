@@ -1,15 +1,3 @@
-//! Duty 14's served `fleet reflex` verb (gen3 `fleetd/reflexverb.py`, mounted at `fleetd/seats/ops.py:812`,
-//! over `<global>/reflexes/reflex-*.md` and `<fleet_home>/<project>/reflexes/reflex-*.md`).
-//!
-//! Reads and writes the exact markdown files `fleetd-hooks::prompt_lanes` loads on every turn:
-//! - `list [--all]`: lists live (or all) reflexes, flags over-cap steers (> 280 B) and unrecorded project scope.
-//! - `add <id> | <steer> [--signal prompt|act] [--pattern RE] [--verb "<fleet verb> [--flag]"] [--project P]`:
-//!   validates grammar, cap, and trigger reachability, then writes `reflex-<slug>.md` atomically.
-//! - `retire <id>`: updates `  status: live` -> `  status: retired` in place, or returns gen3's `Unchanged`
-//!   answer (rc 0, nothing written) when already retired.
-//! - `smoke [--session S] [--project P]`: read-only evaluation of live counter reflexes against recorded sessions.
-//! - `audit [--all] [--project P]`: static trigger reachability (`UNREACHABLE`, `OWNER-ONLY`, `AGENT-SIDE`).
-//! - `tune [--dry] [--history N]`: read-only over-cap report and retained history from `reflex.tune_history_file`.
 
 use crate::atomic_write;
 use fleetd_infra::argv::asks_help;
@@ -49,7 +37,7 @@ const ADD_CUT_FLAGS: &[&str] = &[
 const ADD_SIGNALS: &[&str] = &["prompt", "act"];
 const ADD_FLAGS: &[&str] = &["--signal", "--pattern", "--verb", "--project"];
 const TUNE_CUT: &[&str] = &["--json", "--apply", "--revert", "--install-timer"];
-const PROGRAMS: &[&str] = &["fleet", "fab", "arc", "helm", "meld"];
+const PROGRAMS: &[&str] = &["fleet", "fab", "arc", "legacy-cli", "meld"];
 const CLI_NAMES: &[&str] = &["fab", "fleet"];
 const OBSERVATIONS: &[&str] = &["zero-result", "silenced-error", "mechanism-claim-unbound"];
 const SPAWN_SIGNAL: &str = "nested-spawn";
@@ -88,8 +76,6 @@ impl Reflex {
     }
 }
 
-/// Write classification for `fleet reflex` (gen3 `fleetd/seats/ops.py:47`):
-/// `add` and `retire` mutate reflex files unless the call asks for help; all other subverbs read only.
 fn words_write(request: &Map<String, Value>) -> bool {
     let Some(words) = fleetd_infra::duty::words(request) else {
         return false;
@@ -250,9 +236,6 @@ fn serve(global: &Path, args: &[&str], setting: &dyn Fn(&str) -> Option<Value>, 
     }
 }
 
-// ---------------------------------------------------------------------------
-// Parsing, pathing, and shared predicates (gen3 fleetd/hooks/reflex.py + fleetd/pk.py)
-// ---------------------------------------------------------------------------
 
 fn pk_slug(s: &str) -> String {
     let mapped: String = s
@@ -1474,7 +1457,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn verb_route_and_slug_match_gen3() {
+    fn verb_route_and_slug_match_prior() {
         assert_eq!(verb_route("fleet land --apply").as_deref(), Some("act.fleet.land.apply"));
         assert_eq!(verb_route("fleet land").as_deref(), Some("act.fleet.land"));
         assert_eq!(verb_route("task --kind=bug").as_deref(), Some("act.fleet.task.bug"));

@@ -1,5 +1,4 @@
-//! Duty 10: planner, capacity, creds, quota. PLAN.md names the duty and its line budget (checks/budgets.json); DECISIONS.md
-//! governs; docs/duty10-planner.md is this crate's map and design.
+//! Duty 10: planner, capacity, creds, quota.
 //!
 //! The capacity model has ONE resolver (`capacity::Inputs::resolve`): a seat's subagent limit and the source that said it.
 //! Every surface renders that same pair: `fleet capacity set` (what the door now enforces), `fleet capacity board` (each
@@ -54,6 +53,9 @@ pub mod plan;
 pub mod planlead;
 pub mod pools;
 pub mod proxywall;
+pub mod proxydrift;
+pub mod proxymgmt;
+mod proxyquota;
 mod proxywatch;
 mod modetell;
 mod probe;
@@ -67,10 +69,11 @@ pub mod stated;
 pub mod proxy429;
 pub mod tokencost;
 pub mod tokens;
-mod usagefold;
+pub mod usagefold;
 pub mod usageread;
 pub mod width;
 pub mod vendorread;
+pub mod golimits;
 pub mod words;
 pub mod runnext;
 
@@ -98,8 +101,6 @@ pub type RunningReader =
 /// The duty this crate owns, as PLAN.md names it.
 pub const DUTY: &str = "planner, capacity, creds, quota";
 
-/// The `cli.run` verbs this duty answers (their CLI ledger rows name duty 10: ledger/duty10.jsonl); `fleet q planpace`
-/// rides `cli.run` as `q planpace`, and `fleet plan` as gen3's compat alias `q compat fleet plan` (bare `plan` answers too).
 pub const VERBS: [&str; 23] = [
     "accounts", "accounts names", "accounts short", "accounts store",
     "autoswitch", "burn", "capacity", "codex capacity", "codex list", "codex pool", "codex pooled", "codex unpool", "creds",
@@ -126,7 +127,6 @@ pub struct Seams {
     pub push: Option<Push>,
     /// One room row for the Codex reset's notices.
     pub notice_post: Option<NoticePost>,
-    /// Duty 8's task union and its homes (gen3 read_tasks), the width reading's rows.
     pub tasks: Option<width::Tasks>,
     /// The top-ranked open row a split seat holds (duty 8's task fold in the shared rank), for the family-lanes derivation.
     pub top: Option<familylanes::Top>,
@@ -144,21 +144,16 @@ pub struct Planner {
     /// Other duties' readers the board reads (seat verdicts, the task fold), bound by the front's composition.
     sources: board::Sources,
     settings: Option<Arc<fleetd_store::SettingsDuty>>,
-    /// The free-slots memo writer on its own clock (gen3 fleetd/hooks/seatlive.py): duty 6 hands it each seat's events.
     memos: seatlive::Clock,
-    /// `fleet plan`'s held answers (gen3 queue_pull `_HOLD`), shared by the compat route and the owner.run route.
     plan: plan::Plan,
     /// Coalesced autoswitch refusal-kick controller: duty 6 hands it served refusal events.
     kicker: Arc<autoswitch::Kicker>,
     agentcost: Arc<std::sync::Mutex<agentcost::Reading>>,
-    /// `fleet q context-cost`'s one held fold of the proxy-usage ledger (gen3 contextcost._HELD).
     contextcost: std::sync::Mutex<contextcost::Reading>,
-    /// `fleet q cost-plan`'s reader of the proxy ledger (gen3 costplan.Reading): the state root it serves, read on demand.
     costplan: costplan::Reading,
     /// The width sensor, once kept on duty 5's clock (`keep_width`): its `width.notes` fact reads through it.
     width: std::sync::OnceLock<Arc<width::Width>>,
     usage_fold: Arc<std::sync::Mutex<Option<(fleetd_infra::ledger_resume::LedgerCursor, usagefold::MinutesFold)>>>,
-    /// `fleet burn`'s held fold of the native usage history (gen3 burnfold.py): a call reads only appended bytes.
     burn_fold: std::sync::Mutex<burn::NativeFold>,
     /// Dedicated off-clock Codex budget/runway/seat-burn worker configuration and handle.
     codex_budget_live: bool,
@@ -236,13 +231,18 @@ impl Planner {
         &self.resident
     }
 
-    /// This duty's bodies for duty 5's clock, each under the ledger id the front mounts it on (gen3 mounts each on the
-    /// resident's kernel). `seams` are the other duties' readers and doors the bodies use, bound by the front.
     pub fn bodies(&self, seams: Seams) -> Vec<(&'static str, fleetd_bones::clock::Mount)> {
         use fleetd_bones::clock::Mount;
         let root = &self.state_root;
         let resident = Arc::clone(&self.resident);
         let minute: familylanes::Minute = Arc::new(move |seats: &[String], now: f64| familylanes::minute_reader(&resident.held(), seats, now));
+        let seats_resident = Arc::clone(&self.resident);
+        let seats_root = self.state_root.clone();
+        let seats_read: planlead::Seats = Arc::new(move |now: f64| {
+            let held = seats_resident.held();
+            crate::reading::shared_read(&held.inputs, &held.room, &seats_root, now)
+                .get("seats_room").cloned().unwrap_or(Value::Null)
+        });
         let mut out = vec![
             (agentcost::PASS_ID, Mount {
                 inputs: Vec::new(),
@@ -277,7 +277,14 @@ impl Planner {
                 due_in: None,
                 at_start: true,
                 doc: planlead::PASS_DOC.to_owned(),
-                body: Box::new(planlead::Tick::new(root, planlead::Reads { pull: self.sources.pull.clone(), digest: self.sources.digest.clone(), lead_of: seams.lead_of, tell: seams.tell.clone() })),
+                body: Box::new(planlead::Tick::new(root, planlead::Reads {
+                    pull: self.sources.pull.clone(),
+                    digest: self.sources.digest.clone(),
+                    lead_of: seams.lead_of,
+                    tell: seams.tell.clone(),
+                    rows: self.sources.tasks.clone(),
+                    seats: Some(seats_read),
+                })),
             }),
             (key429::alarm::PASS_ID, Mount {
                 inputs: Vec::new(),
@@ -337,10 +344,6 @@ impl Planner {
         Arc::new(move |payload: &Value| resident.lanes(payload))
     }
 
-    /// `fleet plan` on owner.run (gen3 fleetd/ownerops.py:467 `queue_pull.cmd_plan`), for duty 8's owner verbs: its args in,
-    /// the answer out, read from this duty's sources and held answers. The front's composition binds it into duty 8 through a
-    /// weak handle (duty 8 may not depend on this crate, and this duty's sources hold duty 8), so both routes gen3 served the
-    /// verb on reach the one reading here.
     pub fn plan_owner(&self, args: &[String]) -> fleetd_infra::duty::CliAnswer {
         let now = UtcTimestamp::now().map_or(0.0, UtcTimestamp::as_unix_f64);
         self.plan.owner(&self.state_root, &self.sources, args, now)
@@ -447,7 +450,7 @@ impl Duty for Planner {
                 None => fleetd_infra::duty::CliAnswer::refuse(1, "fleet q width: the width sensor is not mounted on this front; nothing was read".into()),
             },
             Some("q") if words.get(1).map(String::as_str) == Some("cost") => {
-                self.agentcost.lock().unwrap_or_else(|p| p.into_inner()).serve(&self.state_root, &words[2..], now)
+                agentcost::serve_bounded(&self.agentcost, &self.state_root, &words[2..], now)
             }
             Some("q") if words.get(1).map(String::as_str) == Some("context-cost") => {
                 self.contextcost.lock().unwrap_or_else(|p| p.into_inner()).lines(&words[2..], now)
@@ -488,7 +491,6 @@ impl Duty for Planner {
     }
 
     fn stop(&self) {
-        // A live autoswitch pass saves its state before the front goes (gen3 a8b7127861b2: pass thread is not a daemon).
         autoswitch::join_passes(&self.state_root, std::time::Duration::from_secs(30));
         if let Some(mut worker) = self.codex_budget.lock().unwrap_or_else(|e| e.into_inner()).take() {
             worker.stop();
@@ -543,13 +545,9 @@ pub struct Verb<'a> {
     pub stdin: Option<&'a str>,
     pub now: f64,
     pub sources: &'a board::Sources,
-    /// When the call's handler deadline expires, as the front set it at the call's receipt (gen3 pk.CALL_DEADLINE,
-    /// f7eed46d4792); None outside a front call. A verb's own early answer counts from here, never from whenever its body
-    /// started.
     pub deadline: Option<std::time::Instant>,
 }
 
-/// The proved caller, as the front proved it (gen3 seatauth context): never a default identity.
 #[derive(Clone, Debug, Default)]
 pub struct Caller {
     pub principal: String,
@@ -580,7 +578,6 @@ impl Caller {
         }
     }
 
-    /// Whether the caller holds `capability` (gen3 seatauth.has_capability: exact membership, nothing implied).
     pub fn holds(&self, capability: &str) -> bool {
         !capability.is_empty() && self.capabilities.iter().any(|c| c == capability)
     }

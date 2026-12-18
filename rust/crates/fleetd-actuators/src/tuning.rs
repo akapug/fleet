@@ -1,8 +1,3 @@
-//! `fleetd tick tuning run --state-root DIR [--json] [--dry]` (gen3 `fleetd/tuning.py` +
-//! `fleetd/defaults/tuning-brackets.json`, Duty 14): reads each oscillating knob's bracket
-//! (shipped table plus local `tuning.overlay_file` overlay), live value from the `fleet`/`fab`
-//! settings products (including `subagent_cap.by_family` capwords), incident status sensors
-//! (`detail_re`, `bind_re`, stale->UNKNOWN), and streaming friction ledger sensors.
 
 use fleetd_infra::fs::{open_no_follow, read_regular};
 use fleetd_infra::pyjson::{self, PyJson};
@@ -121,7 +116,6 @@ struct SettingsCfg {
     retain_days: i64,
 }
 
-/// `fleetd/tuning.py run --state-root DIR [--json] [--dry]` -> exit code.
 pub fn tick_main(
     args: &[String],
     fab_home: Option<PathBuf>,

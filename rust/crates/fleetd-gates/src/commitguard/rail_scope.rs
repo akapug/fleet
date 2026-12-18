@@ -1,13 +1,3 @@
-//! The rail profile's SCOPE rungs: gen3's retired-word ratchet (retired_word.py `check --staged --hook --installed`) and
-//! hardcode rung (hardcode.py `--staged`) have no native port, and each judges only a repository that enrolled in it. These
-//! verbs carry that participation test natively and refuse (UNKNOWN, exit 2) wherever the gen3 rung would have judged, so a
-//! rail repository loses no refusal: it either stands outside the rung exactly as gen3 found it, or its commit is refused
-//! until the rung is ported.
-//!
-//! - retired-word: conversion requires a proved inactive local binding. At install and commit, the index and HEAD must
-//!   carry neither the configured ratchet ledger nor Gen3's source-owned retirement policy footprint.
-//! - hardcode: gen3 refuses only in a tree that ships a settings registry (fab/defaults/settings.json or settings.d, the same
-//!   under fleet/); everywhere else its findings only WARN, and the warnings are not carried.
 
 use std::io::Write;
 
@@ -17,9 +7,9 @@ use super::git::{self, Repo};
 #[path = "rail_scope_tests.rs"]
 mod tests;
 
-/// The registries whose presence turns gen3's hardcode rung from WARN to REFUSE.
 pub const REGISTRIES: [&str; 4] = ["fab/defaults/settings.json", "fab/defaults/settings.d/", "fleet/defaults/settings.json", "fleet/defaults/settings.d/"];
 pub const DEFAULT_LEDGER: &str = ".fab/retired-words.json";
+const DEFAULT_REPO_RUNG_FILE: &str = ".fleet/hardcode-rung.json";
 
 fn shipped(path: &str, rel: &str) -> bool {
     if path.ends_with('/') { rel.starts_with(path) } else { rel == path }
@@ -123,24 +113,43 @@ pub fn retired_word(args: &[String], repo: &Repo, err: &mut dyn Write) -> i32 {
     }
 }
 
-/// `fleetd commit-guard hardcode --staged`.
+/// `fleetd commit-guard hardcode --staged [--repo-rung-file PATH]`.
 pub fn hardcode(args: &[String], repo: &Repo, err: &mut dyn Write) -> i32 {
     const TAG: &str = "[fab hardcode]";
-    if args != ["--staged"] {
-        let _ = writeln!(err, "usage: fleetd commit-guard hardcode --staged");
+    let (mut staged, mut rung_file, mut stray) = (false, DEFAULT_REPO_RUNG_FILE.to_owned(), false);
+    let mut it = args.iter();
+    while let Some(w) = it.next() {
+        match w.as_str() {
+            "--staged" => staged = true,
+            "--repo-rung-file" => rung_file = it.next().cloned().unwrap_or_default(),
+            _ => stray = true,
+        }
+    }
+    if !staged || stray {
+        let _ = writeln!(err, "usage: fleetd commit-guard hardcode --staged [--repo-rung-file PATH]");
         return 2;
     }
     let Some(top) = repo.toplevel() else {
         let _ = writeln!(err, "{TAG} REFUSED: not inside a git work tree");
         return 2;
     };
-    match carried(&Repo { root: top, env: repo.env.clone() }, &REGISTRIES) {
+    let check_repo = Repo { root: top.clone(), env: repo.env.clone() };
+    let mut wanted: Vec<&str> = REGISTRIES.to_vec();
+    if !rung_file.is_empty() {
+        wanted.push(rung_file.as_str());
+    }
+    match carried(&check_repo, &wanted) {
         Err(e) => {
             let _ = writeln!(err, "{TAG} REFUSED: whether this tree ships a settings registry is UNKNOWN — {e}");
             2
         }
         Ok(found) if !found.is_empty() => {
-            let _ = writeln!(err, "{TAG} REFUSED: this tree ships a settings registry ({}), where an added hardcode refuses, and the hardcode rung has no native port; the commit is not judged, so it is refused rather than passed", git::show(found[0].as_bytes()));
+            let first = &found[0];
+            if !rung_file.is_empty() && first == &rung_file {
+                let _ = writeln!(err, "{TAG} REFUSED: this repository declares its own hardcode rung ({}), which has no native port; the commit is not judged, so it is refused rather than passed", git::show(first.as_bytes()));
+            } else {
+                let _ = writeln!(err, "{TAG} REFUSED: this tree ships a settings registry ({}), where an added hardcode refuses, and the hardcode rung has no native port; the commit is not judged, so it is refused rather than passed", git::show(first.as_bytes()));
+            }
             2
         }
         Ok(_) => 0,

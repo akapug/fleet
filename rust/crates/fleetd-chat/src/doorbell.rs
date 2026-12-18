@@ -1,5 +1,3 @@
-//! The beacon doorbell: one ring for many rows (gen3 `fleetd/chatread/doorbell.py`).
-//!
 //! Persisted per-seat state at `<global>/.state/beacon-doorbell/<seat_key>.json` keeps unread rows
 //! across restarts, debounces non-urgent traffic under an hourly cap, offers deterministic ring
 //! ids before answering, and moves only the offered keys once on `rung`.
@@ -80,13 +78,9 @@ fn same_dev_ino(m: &Map<String, Value>, dev: u64, ino: u64) -> bool { mu64(m, "d
 fn entry_at_idx(st: &DoorbellState, is_u: bool, idx: usize) -> &Map<String, Value> { if is_u { &st.unrung[idx] } else { &st.owed[idx] } }
 
 fn row_is_broadcast(settings: &Settings, row: &Row) -> bool {
-    address::broadcast(mstr_or(row, "text", ""), settings.flag("wake.broadcast_lead_only"), needs_act::owner_rail(row, settings))
+    address::broadcast(mstr_or(row, "text", ""), settings.flag("wake.broadcast_lead_only"), needs_act::owner_message(row, settings))
 }
 
-/// The directory gen3 keeps the doorbell in, resolved: the front's store is built over its state root
-/// (`<global>/fleetd-front`), whose `.state/beacon-doorbell` is gen3's symlink into `<global>/.state/beacon-doorbell`, and
-/// [`replace_atomic`] opens the parent O_NOFOLLOW, so it is handed the directory the link names (12-07: through the
-/// link every save failed ENOTDIR and every `chat.wait` exited 2). Unresolvable (not made yet): the path as given.
 fn state_dir(store: &ChatStore) -> PathBuf {
     let dir = store.global_dir.join(".state").join("beacon-doorbell");
     fs::canonicalize(&dir).unwrap_or(dir)
@@ -154,9 +148,6 @@ fn doorbell_cache() -> &'static crate::statkey::StatCache<DoorbellState> {
     CACHE.get_or_init(crate::statkey::StatCache::new)
 }
 
-/// Load a seat's persisted doorbell state through a racy-clean stat cache (gen3 9201abecc6a0). Missing, unreadable or
-/// corrupt -> fresh, as gen3 `doorbell.load`'s lenient `pk.read_json(..., None)` answers its default for any file it
-/// cannot read.
 pub fn load(store: &ChatStore, seat: &str) -> Result<DoorbellState> {
     let path = state_path(store, seat);
     let mut held_key = None;
@@ -278,7 +269,7 @@ pub fn record(settings: &Settings, st: &mut DoorbellState, ev: &WakeEvent, seat:
     let key = format!("{}|{}|{}|{}", ev.room, ev.at[0], ev.at[1], ev.at[2]);
     if st.unrung.iter().chain(st.owed.iter()).any(|e| mstr(e, "key") == Some(key.as_str())) { return false; }
     let Some(row) = ev.rows.first() else { return false };
-    let (kind, owner, (lead, whole)) = (row_kind(settings, row, &ev.room, seat, names), needs_act::owner_rail(row, settings), headline(settings, &ev.line, &ev.rows));
+    let (kind, owner, (lead, whole)) = (row_kind(settings, row, &ev.room, seat, names), needs_act::owner_message(row, settings), headline(settings, &ev.line, &ev.rows));
     let mut entry = obj(json!({
         "key": key, "room": ev.room, "at": ev.at, "kind": kind, "owner": owner,
         "id": row.get("id").cloned().unwrap_or(Value::Null), "ts": mstr_or(row, "ts", ""),
@@ -295,11 +286,9 @@ pub fn record(settings: &Settings, st: &mut DoorbellState, ev: &WakeEvent, seat:
     true
 }
 
-/// Does this held entry still ring a RESTING seat? The owner's rows and its leads' control rows (gen3 doorbell.py:211
-/// `rest_passes`; `rest_pass` is stamped where `hold.admits` reads a seat's leads, doorbell.py:188).
+/// Does this held entry still ring a RESTING seat?
 pub fn rest_passes(e: &Map<String, Value>) -> bool { truthy(e.get("owner")) || truthy(e.get("rest_pass")) }
 
-/// The entries a rest took out of a seat's state (gen3 doorbell.py:216 `rest_aside`'s `{owed, unrung}`).
 #[derive(Debug, Clone, Default)]
 pub struct Aside {
     pub owed: Vec<Map<String, Value>>,
@@ -313,8 +302,6 @@ impl Aside {
     }
 }
 
-/// Under a rest: take every entry the rest holds out of `st`, so `due`, `offer` and `next_check` see only what may
-/// ring (gen3 doorbell.py:216-222 `rest_aside`). -> the entries taken, for [`with_aside`] to put back in what is saved.
 pub fn rest_aside(st: &mut DoorbellState) -> Aside {
     let (owed, held_owed): (Vec<_>, Vec<_>) = st.owed.drain(..).partition(rest_passes);
     let (unrung, held_unrung): (Vec<_>, Vec<_>) = st.unrung.drain(..).partition(rest_passes);
@@ -322,8 +309,6 @@ pub fn rest_aside(st: &mut DoorbellState) -> Aside {
     Aside { owed: held_owed, unrung: held_unrung }
 }
 
-/// `st` with the entries a rest set aside put back: what is saved, so nothing a rest held is lost when it ends (gen3
-/// doorbell.py:225-232 `with_aside`).
 pub fn with_aside(mut st: DoorbellState, aside: Aside) -> DoorbellState {
     st.owed.extend(aside.owed);
     st.unrung.extend(aside.unrung);
@@ -343,8 +328,6 @@ fn acked_keys(store: &ChatStore, entries: &[&Map<String, Value>], seat: &str) ->
     let mut out = BTreeSet::new();
     for (room, group) in by_room {
         let mut ids = delivery::recorded(store, &room, seat, &delivery::SessionKey::Every);
-        // An ack row an older writer left in the room acks what `delivery._acks(row, seat)` says it does: never a
-        // withdrawn one (gen3 doorbell._acked; gen3 dabfa652f2's seat-level read, delivery.rs seat_acks).
         ids.extend(ack_ids_since(store, &room, &group, seat));
         for e in group {
             if let (Some(id), Some(key)) = (mstr(e, "id"), mstr(e, "key")) {
@@ -355,13 +338,6 @@ fn acked_keys(store: &ChatStore, entries: &[&Map<String, Value>], seat: &str) ->
     out
 }
 
-/// Legacy in-room acked row IDs for `seat` that can ack `group` (gen3 `roomindex.ack_rows`):
-/// - When every entry matches the live `(dev, ino)` and sits within `SMALL_TAIL_BYTES` of EOF,
-///   reads only the small tail directly without cold-indexing the room's history
-///   (`tests/wait_reads_o_change.rs`).
-/// - Otherwise (stale pre-rotation `(dev, ino)`, missing/out-of-range start, or large tail),
-///   queries the bounded incremental room span index (O(delta) reads, zero `rows::read_checked` /
-///   `Vec<Row>` clones even when the room exceeds `chat.rows_hold_bytes`).
 fn ack_ids_since(store: &ChatStore, room: &str, group: &[&Map<String, Value>], seat: &str) -> BTreeSet<String> {
     use std::io::{Read, Seek, SeekFrom};
     const SMALL_TAIL_BYTES: u64 = 64 * 1024;
@@ -721,9 +697,7 @@ pub fn offer(store: &ChatStore, settings: &Settings, st: &mut DoorbellState, sea
     (rid, line)
 }
 
-/// Narrow offer `rid` to the rows its ring carries. gen3's one-line ring announces every unrung row; a gen5 one-shot ring
-/// carries at most `chat.wait_max_rows` (and none a rest set aside), so `rung` must move only those, and the rest stay
-/// unrung for the next wait.
+/// Narrow offer `rid` to the rows its ring carries.
 pub fn narrow_offer(st: &mut DoorbellState, rid: &str, carried: &BTreeSet<String>) {
     if let Some((_, rec)) = st.offers.iter_mut().find(|(k, _)| k == rid) {
         if let Some(keys) = rec.get_mut("keys").and_then(Value::as_array_mut) {

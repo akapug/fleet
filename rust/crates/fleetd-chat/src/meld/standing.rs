@@ -1,8 +1,3 @@
-//! The standing (pair) room's fold (gen3 fleetd/meldstanding.py): who is in a pair's one open room, read from its rows and
-//! the rotation's carry checkpoints.
-//!
-//! Provenance: gen4's rust/crates/fleetd-chat/src/meldstanding.rs at gen3 dd698074 (ledger gen4_rs row: keep_whole), on
-//! serde_json and fleetd-infra's blake2b.
 
 use serde_json::Value;
 use std::collections::BTreeMap;

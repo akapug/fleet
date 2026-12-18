@@ -1,5 +1,3 @@
-//! Gen3 reviewrows._cmd_dispatch and Rows.send. Validate before opening the book;
-//! post the ask only after publication and after releasing both writer locks.
 use super::{
     append_authorized, resolve, short, text, unavailable, Book, Rows, Say, Settings, Tasks, LEDGER, USAGE,
 };
@@ -150,7 +148,6 @@ fn parse<'a>(tasks: &Tasks, args: &'a [String], body: Option<&str>) -> Result<As
         {
             return Err(refused(2, "--unit requires send --kind build --new-work --repo ABSOLUTE_PATH, without --task, --supersedes or --deadline-s"));
         }
-        // As in Gen3 the resident has no unit-binding authority. Never turn this into an ordinary send.
         return Err(refused(1, "unit authority is not bound; nothing recorded"));
     }
     Ok(Ask {
@@ -167,7 +164,6 @@ fn parse<'a>(tasks: &Tasks, args: &'a [String], body: Option<&str>) -> Result<As
     })
 }
 
-// Field order is part of the compact Gen3 line. Serializing a sorted JSON map would change those bytes.
 #[derive(Serialize)]
 struct Dispatch<'a> {
     v: u8,

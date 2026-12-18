@@ -3,12 +3,14 @@
 //! `supersede`, `retire`, `retract`, `lint`, `doctor`, `backup`.
 
 use crate::store_act;
+use crate::store_cmd_read::merge_csv;
 use crate::store_jit;
 use crate::store_model::{
     act_route, cells, expired, gate_ids, host_generic_words, load_all_rows, lock_dir, parse_entry,
-    publish_entry, routes, scoped_files, scoped_roots, slug, split_gate, unfuse_keywords, valid_type,
-    write_entry_cas, Fence, Generic, StoreEntry, WriteError, STATUS_LIVE, STATUS_PROVISIONAL,
-    STATUS_RETIRED, STATUS_RETRACTED, STATUS_SUPERSEDED, TYPE_ORDER,
+    publish_entry, read_host_generic_words, routes, scoped_roots, scoped_walk, slug, split_gate,
+    unfuse_keywords, valid_type, write_entry_cas, Fence, Generic, StoreEntry, WriteError,
+    STATUS_DELETE_ELIGIBLE, STATUS_LIVE, STATUS_PROVISIONAL, STATUS_RETIRED, STATUS_RETRACTED,
+    STATUS_SUPERSEDED, TYPE_ORDER,
 };
 use crate::store_resolve::{self, Census, Lane};
 use crate::time;
@@ -18,6 +20,7 @@ use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::io;
 use std::path::Path;
+use std::time::{Duration, Instant};
 
 fn read_regular_utf8(path: &Path) -> io::Result<String> {
     String::from_utf8(fleetd_infra::fs::read_regular(path)?)
@@ -90,14 +93,33 @@ pub struct LintIssue {
     pub message: String,
 }
 
-/// Doctor diagnostic report.
+/// Doctor diagnostic report. A scan cut at its deadline is partial: `unscanned` files carry no verdict, so `ok` is false.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DoctorReport {
     pub roots_checked: usize,
+    /// Entry files the roots hold; `files_scanned + unscanned`.
+    pub files_total: usize,
     pub files_scanned: usize,
+    /// Files left unread when `store.doctor_deadline_ms` ran out: no verdict covers them.
+    pub unscanned: usize,
+    /// The deadline this scan ran under (`store.doctor_deadline_ms`).
+    pub deadline_ms: u64,
     pub unreadable_files: Vec<String>,
     pub unparseable_files: Vec<String>,
     pub ok: bool,
+}
+
+/// `store.doctor_deadline_ms`'s shipped default (settings/shipped_fleet.json; parity-pinned by
+/// `doctor_deadline_default_matches_the_shipped_catalog`). A raw `<state>/settings.json` override wins.
+pub const DEFAULT_DOCTOR_DEADLINE_MS: u64 = 10_000;
+
+/// How long one `store doctor` may scan before it answers with what it found: `store.doctor_deadline_ms`, else
+/// [`DEFAULT_DOCTOR_DEADLINE_MS`]. Read per call.
+pub fn doctor_deadline_ms(state_root: &Path) -> u64 {
+    crate::settings_ops::raw_setting_value(state_root, "store.doctor_deadline_ms")
+        .and_then(|v| v.as_u64())
+        .filter(|&ms| ms > 0)
+        .unwrap_or(DEFAULT_DOCTOR_DEADLINE_MS)
 }
 
 /// Read-only backup freshness status (`store backup` never runs restore).
@@ -147,15 +169,29 @@ impl From<WriteError> for VerbError {
 }
 
 /// `store list`: list merged entries with optional filters.
+/// When filtering to active statuses (`live`/`provisional`), superseded rows are excluded to match
+/// injection and `fleet store list`.
 pub fn list(state_root: &Path, filter: &ListFilter, now: f64) -> Vec<StoreEntry> {
-    load_all_rows(state_root, filter.project.as_deref(), now)
-        .into_iter()
-        .filter(|e| {
-            filter.entry_type.as_deref().is_none_or(|t| e.entry_type == t)
+    let rows = load_all_rows(state_root, filter.project.as_deref(), now);
+    let active_only = filter
+        .status
+        .as_deref()
+        .is_some_and(|s| matches!(s, STATUS_LIVE | STATUS_PROVISIONAL));
+    let superseded = if active_only {
+        store_resolve::superseded_row_indices(&rows, filter.project.as_deref(), now)
+    } else {
+        HashSet::new()
+    };
+    rows.into_iter()
+        .enumerate()
+        .filter(|(i, e)| {
+            (!active_only || !superseded.contains(i))
+                && filter.entry_type.as_deref().is_none_or(|t| e.entry_type == t)
                 && filter.status.as_deref().is_none_or(|s| e.status == s)
                 && (filter.include_expired || !expired(e, now))
                 && (filter.include_dormant || e.load_class != "dormant")
         })
+        .map(|(_, e)| e)
         .collect()
 }
 
@@ -181,13 +217,18 @@ pub fn counts(state_root: &Path, project: Option<&str>, now: f64) -> StoreCounts
 
 /// `store pinned`: return pinned or `load_class: always` live entries with byte stats.
 pub fn pinned(state_root: &Path, project: Option<&str>, now: f64) -> PinnedReport {
-    let entries: Vec<StoreEntry> = load_all_rows(state_root, project, now)
+    let rows = load_all_rows(state_root, project, now);
+    let superseded = store_resolve::superseded_row_indices(&rows, project, now);
+    let entries: Vec<StoreEntry> = rows
         .into_iter()
-        .filter(|e| {
-            matches!(e.status.as_str(), STATUS_LIVE | STATUS_PROVISIONAL)
+        .enumerate()
+        .filter(|(i, e)| {
+            !superseded.contains(i)
+                && matches!(e.status.as_str(), STATUS_LIVE | STATUS_PROVISIONAL)
                 && !expired(e, now)
                 && (e.pin || e.load_class == "always")
         })
+        .map(|(_, e)| e)
         .collect();
     let total_bytes = entries.iter().map(|e| e.whisper_line().len()).sum();
     let count = entries.len();
@@ -204,9 +245,6 @@ pub fn add(state_root: &Path, req: AddRequest, now: f64) -> Result<(StoreEntry, 
     add_captured(state_root, req, &Capture::default(), now).map(|(e, sha, _)| (e, sha))
 }
 
-/// The capture cases an add must pass before anything is written (gen3 `fleet store add --fires/--quiet`):
-/// each `fires` case must reach the new entry and each `quiet` case must not.
-/// Case arguments are incident text or serialized tool-act JSON, as in Gen3.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct Capture {
     pub fires: Vec<String>,
@@ -240,8 +278,6 @@ fn capture_case<'a>(
     if case.is_empty() {
         return Err(bad_act("a capture case needs incident text or tool-act JSON"));
     }
-    // Gen3 store/capture.py: only `{`-prefixed values are tool-act envelopes.
-    // Any other value (including a top-level JSON string) is prompt text.
     if !case.starts_with('{') {
         return Ok(CaptureCase::Text(raw));
     }
@@ -252,7 +288,6 @@ fn capture_case<'a>(
         .and_then(Value::as_str)
         .filter(|s| !s.trim().is_empty())
         .ok_or_else(|| bad_act("act case needs a nonempty tool_name string"))?;
-    // Gen3 treats a tool result as a definite non-hit, including when its value is null.
     if payload.contains_key("tool_response") {
         return Ok(CaptureCase::Act(false));
     }
@@ -344,6 +379,33 @@ pub fn add_captured(
     capture: &Capture,
     now: f64,
 ) -> Result<(StoreEntry, String, CaptureReceipt), VerbError> {
+    add_captured_with_supersedes(state_root, req, capture, &[], now)
+}
+
+/// `store add` with capture replay and optional write-time supersession links: validates every
+/// `supersedes` target before writing, records `supersedes` on the new entry, runs capture replay
+/// with superseded rows already excluded, writes the new entry, and (when entering force as live
+/// or provisional) atomically tombstones every superseded target (`delete_eligible` + `replaced_by`).
+pub fn add_captured_with_supersedes(
+    state_root: &Path,
+    req: AddRequest,
+    capture: &Capture,
+    supersedes: &[String],
+    now: f64,
+) -> Result<(StoreEntry, String, CaptureReceipt), VerbError> {
+    add_captured_with_options(state_root, req, capture, supersedes, false, now)
+}
+
+/// `store add` with capture replay, write-time supersession links, and explicit `force_new` opt-out
+/// for the versioned-sibling conflict guard (`<base>-vN` while `<base>`/`<base>-vM` is live).
+pub fn add_captured_with_options(
+    state_root: &Path,
+    req: AddRequest,
+    capture: &Capture,
+    supersedes: &[String],
+    force_new: bool,
+    now: f64,
+) -> Result<(StoreEntry, String, CaptureReceipt), VerbError> {
     let mut etype = req.entry_type.trim().to_ascii_lowercase();
     if etype == "premise" {
         etype = "prior".to_string();
@@ -383,11 +445,67 @@ pub fn add_captured(
         }
         None => state_root.to_path_buf(),
     };
+    let mut resolved_targets: Vec<StoreEntry> = Vec::new();
+    let mut seen_targets: HashSet<(String, String)> = HashSet::new();
+    for raw in supersedes {
+        for tok in raw.split(',') {
+            let trimmed = tok.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let Some(found) = crate::store_cmd_read::find_typed(
+                state_root,
+                trimmed,
+                req.project.as_deref(),
+                None,
+                now,
+            ) else {
+                return Err(VerbError::NotFound(format!("supersedes target '{trimmed}' not found")));
+            };
+            if found.entry_type == etype && found.slug == id_slug {
+                return Err(VerbError::InvalidArg(format!(
+                    "entry '{}' cannot supersede itself",
+                    req.id.trim()
+                )));
+            }
+            if seen_targets.insert((found.entry_type.clone(), found.slug.clone())) {
+                resolved_targets.push(found);
+            }
+        }
+    }
+    let supersedes_csv = resolved_targets
+        .iter()
+        .map(|e| e.id.as_str())
+        .collect::<Vec<_>>()
+        .join(", ");
+    if !force_new
+        && matches!(status.as_str(), STATUS_LIVE | STATUS_PROVISIONAL)
+        && matches!(etype.as_str(), "prior" | "heuristic" | "reference")
+    {
+        let rows = load_all_rows(state_root, req.project.as_deref(), now);
+        if let Some(old) = store_resolve::find_versioned_conflict(
+            &rows,
+            &etype,
+            &id_slug,
+            &seen_targets,
+            req.project.as_deref(),
+            now,
+        ) {
+            return Err(VerbError::Refused(format!(
+                "'{}' conflicts with active versioned sibling '{}' [{} {}] — pass supersedes or force_new=true",
+                req.id.trim(),
+                old.id,
+                etype,
+                old.source_root
+            )));
+        }
+    }
     let ts = time::iso_utc(now).unwrap_or_default();
     let scope = req.project.as_deref().filter(|p| !p.is_empty()).map_or_else(|| "global".to_string(), |p| format!("project:{p}"));
     let statement = req.statement.trim().to_string();
     let moves = if etype == "heuristic" { statement.clone() } else { String::new() };
-    let keywords = unfuse_keywords(&req.keywords, Generic::new(&host_generic_words(state_root)).of(etype == "heuristic"))
+    let host_words = read_host_generic_words(state_root)?;
+    let keywords = unfuse_keywords(&req.keywords, Generic::new(&host_words).of(etype == "heuristic"))
         .unwrap_or_else(|| req.keywords.trim().to_string());
     let mut entry = StoreEntry {
         entry_type: etype,
@@ -421,10 +539,25 @@ pub fn add_captured(
         body: req.body,
         display: Default::default(),
     };
+    entry.display.supersedes = supersedes_csv;
     let receipt = capture_replay(state_root, &entry, req.project.as_deref(), capture, now)?;
     // Empty expected_sha256 enforces create-only CAS (fails if file already exists).
     let (path, digest) = write_entry_cas(&dir, &entry, Some(""))?;
     entry.path = path;
+    if matches!(entry.status.as_str(), STATUS_LIVE | STATUS_PROVISIONAL) {
+        for old in &resolved_targets {
+            if !store_resolve::should_tombstone_target(&entry, old) {
+                continue;
+            }
+            let typed = format!("{}:{}", old.entry_type, old.id);
+            mutate_entry(state_root, &typed, req.project.as_deref(), None, now, |e| {
+                e.status = STATUS_DELETE_ELIGIBLE.to_string();
+                e.superseded_by = entry.id.clone();
+                e.display.replaced_by = entry.id.clone();
+                Ok(())
+            })?;
+        }
+    }
     Ok((entry, digest, receipt))
 }
 
@@ -482,16 +615,35 @@ where
     Ok((entry, digest))
 }
 
-/// `store confirm`: promote provisional -> live and bump confidence.
+/// `store confirm`: promote provisional -> live and bump confidence, tombstoning any live
+/// entries named in `supersedes` so only the newly confirmed rule stays in force.
 pub fn confirm(state_root: &Path, query: &str, project: Option<&str>, now: f64) -> Result<(StoreEntry, String), VerbError> {
-    mutate_entry(state_root, query, project, None, now, |e| {
+    let (confirmed, digest) = mutate_entry(state_root, query, project, None, now, |e| {
         if e.status == STATUS_RETRACTED || e.status == STATUS_RETIRED {
             return Err(VerbError::InvalidArg(format!("cannot confirm {} entry", e.status)));
         }
         e.status = STATUS_LIVE.to_string();
         e.confidence = (e.confidence + 0.05).min(1.0);
         Ok(())
-    })
+    })?;
+    for (want_type, target_slug) in store_resolve::parse_supersedes_refs(&confirmed.display.supersedes) {
+        let target_query = want_type.map_or_else(|| target_slug.clone(), |t| format!("{t}:{target_slug}"));
+        if let Some(old) = get(state_root, &target_query, project, now) {
+            if store_resolve::should_tombstone_target(&confirmed, &old)
+                && !(old.entry_type == confirmed.entry_type && old.slug == confirmed.slug)
+                && matches!(old.status.as_str(), STATUS_LIVE | STATUS_PROVISIONAL)
+            {
+                let typed = format!("{}:{}", old.entry_type, old.id);
+                mutate_entry(state_root, &typed, project, None, now, |e| {
+                    e.status = STATUS_DELETE_ELIGIBLE.to_string();
+                    e.superseded_by = confirmed.id.clone();
+                    e.display.replaced_by = confirmed.id.clone();
+                    Ok(())
+                })?;
+            }
+        }
+    }
+    Ok((confirmed, digest))
 }
 
 /// `store revise`: update statement, keywords, gloss, gates, load_class, valid_until, or body.
@@ -551,7 +703,8 @@ pub fn evidence(
     })
 }
 
-/// `store supersede`: mark `query` as superseded by `replacement_id`.
+/// `store supersede`: mark `query` as superseded by `replacement_id` and backfill `supersedes`
+/// on `replacement_id` when the successor already exists in the store.
 pub fn supersede(
     state_root: &Path,
     query: &str,
@@ -559,14 +712,28 @@ pub fn supersede(
     project: Option<&str>,
     now: f64,
 ) -> Result<(StoreEntry, String), VerbError> {
-    if replacement_id.trim().is_empty() {
+    let repl = replacement_id.trim();
+    if repl.is_empty() {
         return Err(VerbError::InvalidArg("replacement_id must not be empty".into()));
     }
-    mutate_entry(state_root, query, project, None, now, |e| {
+    let (old, digest) = mutate_entry(state_root, query, project, None, now, |e| {
         e.status = STATUS_SUPERSEDED.to_string();
-        e.superseded_by = replacement_id.trim().to_string();
+        e.superseded_by = repl.to_string();
+        e.display.replaced_by = repl.to_string();
         Ok(())
-    })
+    })?;
+    if let Some(succ) = get(state_root, repl, project, now) {
+        if succ.source_root != "culture"
+            && !(succ.entry_type == old.entry_type && succ.slug == old.slug)
+        {
+            let typed = format!("{}:{}", succ.entry_type, succ.id);
+            mutate_entry(state_root, &typed, project, None, now, |e| {
+                e.display.supersedes = merge_csv(&e.display.supersedes, Some(&old.id), None, None);
+                Ok(())
+            })?;
+        }
+    }
+    Ok((old, digest))
 }
 
 /// `store retire`: mark an entry retired.
@@ -599,11 +766,23 @@ pub fn retract(
     })
 }
 
-/// `store lint`: check entries for structural, temporal, gate, and keyword-specificity issues.
+/// `store lint`: check entries for structural, temporal, gate, supersession, and keyword-specificity issues.
 pub fn lint(state_root: &Path, project: Option<&str>, now: f64) -> Vec<LintIssue> {
     let rows = load_all_rows(state_root, project, now);
     let generic = Generic::new(&host_generic_words(state_root));
     let known_slugs: HashSet<String> = rows.iter().map(|e| e.slug.clone()).collect();
+    let superseded = store_resolve::superseded_row_indices(&rows, project, now);
+    let superseded_global = project
+        .map(|_| store_resolve::superseded_row_indices(&rows, None, now));
+    let mut live_by_type_slug: BTreeMap<(&str, &str), &str> = BTreeMap::new();
+    for (i, e) in rows.iter().enumerate() {
+        if !superseded.contains(&i)
+            && matches!(e.status.as_str(), STATUS_LIVE | STATUS_PROVISIONAL)
+            && !expired(e, now)
+        {
+            live_by_type_slug.insert((e.entry_type.as_str(), e.slug.as_str()), e.id.as_str());
+        }
+    }
     let mut issues = Vec::new();
 
     let mut push = |e: &StoreEntry, code: &str, message: String| {
@@ -615,7 +794,7 @@ pub fn lint(state_root: &Path, project: Option<&str>, now: f64) -> Vec<LintIssue
         });
     };
 
-    for e in &rows {
+    for (i, e) in rows.iter().enumerate() {
         if e.statement.trim().is_empty() && e.moves.trim().is_empty() {
             push(e, "empty_statement", "entry has empty statement".into());
         }
@@ -626,6 +805,41 @@ pub fn lint(state_root: &Path, project: Option<&str>, now: f64) -> Vec<LintIssue
             let (_, target_slug) = split_gate(gid);
             if !known_slugs.contains(&target_slug) {
                 push(e, "orphan_gate", format!("gate target not found: {gid}"));
+            }
+        }
+        let is_active = matches!(e.status.as_str(), STATUS_LIVE | STATUS_PROVISIONAL) && !expired(e, now);
+        let project_shadowed_global = superseded_global
+            .as_ref()
+            .is_some_and(|g| e.project_owner() == "*" && !g.contains(&i));
+        if is_active && superseded.contains(&i) && e.source_root != "culture" && !project_shadowed_global {
+            push(
+                e,
+                "unresolved_supersession",
+                "active entry is superseded on disk; tombstone it with `fleet store supersede` so only the rule in force stays live".into(),
+            );
+        }
+        if is_active && !superseded.contains(&i) {
+            if let Some((base, ver)) = store_resolve::versioned_stem(&e.slug) {
+                let mut older = Vec::new();
+                if let Some(&old_id) = live_by_type_slug.get(&(e.entry_type.as_str(), base)) {
+                    older.push(old_id);
+                }
+                for m in 1..ver {
+                    let prev_slug = format!("{base}-v{m}");
+                    if let Some(&old_id) = live_by_type_slug.get(&(e.entry_type.as_str(), prev_slug.as_str())) {
+                        older.push(old_id);
+                    }
+                }
+                if !older.is_empty() {
+                    push(
+                        e,
+                        "versioned_conflict",
+                        format!(
+                            "active versioned entry coexists with active older sibling(s) {}; resolve with `fleet store supersede`",
+                            older.join(", ")
+                        ),
+                    );
+                }
             }
         }
         if matches!(e.status.as_str(), STATUS_LIVE | STATUS_PROVISIONAL) && e.load_class == "jit" {
@@ -642,15 +856,28 @@ pub fn lint(state_root: &Path, project: Option<&str>, now: f64) -> Vec<LintIssue
     issues
 }
 
-/// `store doctor`: inspect roots for unreadable/unparseable files. Writers fence a directory inode through
-/// fleetd-infra, so there is no lock file to go stale and nothing for `--fix` to remove.
+/// `store doctor`: inspect roots for unreadable/unparseable files, within `store.doctor_deadline_ms`. Writers fence a
+/// directory inode through fleetd-infra, so there is no lock file to go stale and nothing for `--fix` to remove.
 pub fn doctor(state_root: &Path, project: Option<&str>, _fix: bool) -> DoctorReport {
+    let ms = doctor_deadline_ms(state_root);
+    let deadline = Instant::now() + Duration::from_millis(ms);
+    doctor_until(state_root, project, deadline, ms)
+}
+
+/// [`doctor`] against an explicit `deadline` (`deadline_ms` is what the report names). Files are read in walk order
+/// until the deadline passes; the rest are counted `unscanned` and the report is never `ok`.
+pub fn doctor_until(state_root: &Path, project: Option<&str>, deadline: Instant, deadline_ms: u64) -> DoctorReport {
     let roots = scoped_roots(state_root, &BTreeMap::new(), project);
-    let files = scoped_files(&roots);
-    let mut unreadable_files = Vec::new();
+    let (files, unread) = scoped_walk(&roots);
+    let mut unreadable_files: Vec<String> = unread.iter().map(|u| u.path.display().to_string()).collect();
     let mut unparseable_files = Vec::new();
+    let mut files_scanned = 0usize;
 
     for sf in &files {
+        if Instant::now() >= deadline {
+            break;
+        }
+        files_scanned += 1;
         let p = sf.sig.path();
         match read_regular_utf8(p) {
             Ok(raw) => {
@@ -664,10 +891,14 @@ pub fn doctor(state_root: &Path, project: Option<&str>, _fix: bool) -> DoctorRep
         }
     }
 
-    let ok = unreadable_files.is_empty() && unparseable_files.is_empty();
+    let unscanned = files.len() - files_scanned;
+    let ok = unscanned == 0 && unreadable_files.is_empty() && unparseable_files.is_empty();
     DoctorReport {
         roots_checked: roots.len(),
-        files_scanned: files.len(),
+        files_total: files.len(),
+        files_scanned,
+        unscanned,
+        deadline_ms,
         unreadable_files,
         unparseable_files,
         ok,
@@ -782,7 +1013,6 @@ pub fn dispatch_store_command(
                 }
             };
             let candidate = flag("candidate");
-            // gen3 `store add` writes LIVE; `--candidate` writes a provisional row excluded until confirmed.
             let status = match text("status") {
                 Some(st) => st.to_string(),
                 None if candidate => STATUS_PROVISIONAL.to_string(),
@@ -807,7 +1037,31 @@ pub fn dispatch_store_command(
                 body: s("body"),
             };
             let capture = Capture { fires: cases("fires")?, quiet: cases("quiet")? };
-            let (entry, sha, receipt) = add_captured(state_root, req, &capture, now)?;
+            let supersedes = match args.get("supersedes") {
+                None | Some(Value::Null) => Vec::new(),
+                Some(Value::String(one)) => vec![one.clone()],
+                Some(Value::Array(arr)) => arr
+                    .iter()
+                    .map(|v| {
+                        v.as_str()
+                            .map(str::to_string)
+                            .ok_or_else(|| VerbError::InvalidArg("supersedes items must be strings".into()))
+                    })
+                    .collect::<Result<Vec<_>, _>>()?,
+                Some(_) => {
+                    return Err(VerbError::InvalidArg(
+                        "supersedes must be a string or array of strings".into(),
+                    ));
+                }
+            };
+            let (entry, sha, receipt) = add_captured_with_options(
+                state_root,
+                req,
+                &capture,
+                &supersedes,
+                flag("force_new"),
+                now,
+            )?;
             Ok(json!({ "entry": entry, "sha256": sha, "capture": receipt }))
         }
         "confirm" | "revise" | "evidence" | "supersede" | "retire" | "retract" => {
@@ -846,6 +1100,46 @@ mod fail_closed_read_tests {
     use super::*;
     use std::fs;
     use std::os::unix::fs::symlink;
+
+    /// The deadline the doctor falls back to is the shipped catalog's, so the constant can never drift from
+    /// `settings/shipped_fleet.json` unnoticed.
+    #[test]
+    fn doctor_deadline_default_matches_the_shipped_catalog() {
+        let cat = crate::settings::catalog::Catalog::shipped_fleet();
+        let default = cat
+            .entry("store.doctor_deadline_ms")
+            .and_then(|v| v.get("default"))
+            .and_then(crate::settings::val::as_i64)
+            .expect("store.doctor_deadline_ms default");
+        assert_eq!(default as u64, DEFAULT_DOCTOR_DEADLINE_MS);
+    }
+
+    /// A scan the deadline cuts names what it read and what it left, and is never ok; the RPC answer carries both.
+    #[test]
+    fn a_doctor_cut_by_its_deadline_is_partial_never_ok() {
+        let dir = std::env::temp_dir().join(format!("g5-verbs-doctor-cut-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let entries = dir.join("premises");
+        fs::create_dir_all(&entries).unwrap();
+        for i in 0..5 {
+            fs::write(entries.join(format!("p{i}.md")), format!("---\nid: p{i}\ntype: premise\nstatus: live\nstatement: s{i}\n---\n")).unwrap();
+        }
+        let whole = doctor(&dir, None, false);
+        assert_eq!((whole.files_total, whole.files_scanned, whole.unscanned), (5, 5, 0));
+        assert_eq!(whole.deadline_ms, DEFAULT_DOCTOR_DEADLINE_MS);
+        assert!(whole.ok, "{whole:?}");
+
+        let cut = doctor_until(&dir, None, Instant::now(), 7);
+        assert_eq!((cut.files_total, cut.files_scanned, cut.unscanned, cut.deadline_ms), (5, 0, 5, 7));
+        assert!(!cut.ok, "a partial scan must never read ok: {cut:?}");
+
+        fs::write(dir.join("settings.json"), r#"{"store.doctor_deadline_ms": 250}"#).unwrap();
+        let rpc = dispatch_store_command(&dir, "doctor", &json!({}), 0.0).unwrap();
+        assert_eq!(rpc["files_total"], 5, "{rpc}");
+        assert_eq!(rpc["unscanned"], 0, "{rpc}");
+        assert_eq!(rpc["deadline_ms"], 250, "{rpc}");
+        let _ = fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn doctor_and_backup_check_refuse_symlinks() {

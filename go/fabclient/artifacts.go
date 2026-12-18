@@ -1,5 +1,3 @@
-// A finished job's result files back (`fab test --artifact`): gen3 client/cmd/fabc/data.go's fetch, client.py's
-// fetch_artifacts. Each file is checked against the digest the node recorded, and a damaged copy never takes the name.
 package fabclient
 
 import (
@@ -108,7 +106,6 @@ var artifactDiskFree = func(path string) (int64, error) {
 	return free, err
 }
 
-// artifactRoom matches Gen3's door policy: free bytes less the cushion, optionally capped.
 func artifactRoom(b *Binding, base string) (int64, string, error) {
 	cushion, limit := doorSetting(b.Gateway, "artifact_cushion_bytes"), doorSetting(b.Gateway, "artifact_max_bytes")
 	where, err := artifactProbePath(base)

@@ -1,7 +1,3 @@
-//! gen3 fleetd/bones/heal.py `KeeperLogs` and the helpers its `fold`/`fixed` run: `read_log`, `tracebacks`,
-//! `items_of`, `matches`, `log_commits`, `imports_of`, `product_change`, `classify`, `lanes_between`,
-//! `slug_pattern`, `holds`, `module_file`, `repo_path`, `declared_owner`, `declared_subject`, `enclosing` (pytop.rs).
-//!
 //! The job (`timer:kernel:source:keeper-logs`) reads each complete judge log under the measured checkout's
 //! `.state/trunk-keeper` once, oldest first, folds `check.outcome`/`check.fixed` into the heal projection and emits
 //! them at the log's own instant. Its memory is the open reds and each module's last green tip; a restart rebuilds
@@ -23,15 +19,12 @@ const LOG_MAX_BYTES: u64 = 16 << 20;
 /// Maximum judge logs processed in one clock pass before yielding via `ctx.more()` so a cold backlog never stalls the clock.
 const LOG_BATCH_MAX: usize = 16;
 
-/// gen3 `TEST_TREE`: the subject a test module may declare (`FLEET_TEST_SUBJECT`), read by `classify`.
 pub const TEST_TREE: &str = "test-tree";
 
-/// gen3's verdict words.
 pub const DRIFT: &str = "DRIFT";
 pub const REAL: &str = "REAL";
 pub const NONE: &str = "NONE";
 
-/// gen3 `JOB`/`BEGIN`/`END`/`CONFIRM`/`RESULT`/`LOGNAME` prefixes (fixed patterns stay hand-written scanners).
 const JOB_PREFIX: &str = "keeper: job ";
 const JOB_SUFFIX: &str = " exit ";
 const CONFIRM_PREFIX: &str = "keeper-confirm: END ";
@@ -41,13 +34,11 @@ const RESULT_PREFIX: &str = "keeper-result: ";
 const VERDICT_PREFIX: &str = "keeper-verdict: ";
 const TRACEBACK: &str = "Traceback (most recent call last):";
 
-/// gen3 `_SEP`/`_HOLE`: a refusal slug's words joined by any non-word run, each literal or a format hole.
 const SEP: &str = "[^a-z0-9_]+";
 const HOLE: &str = "%[-#0-9.]*[a-z]|%\\([a-z_]+\\)[-#0-9.]*[a-z]|\\{[a-z0-9_.!:]*\\}";
 
 // -- git ------------------------------------------------------------------------------------------------------------
 
-/// gen3 `git(*args)` -> stdout: Err when the call did not run or exited nonzero (gen3's CalledProcessError).
 pub(crate) fn git_out(git: &GitRun, args: &[&str]) -> Result<String, String> {
     let a = (git)(args)?;
     if a.code == 0 {
@@ -58,8 +49,6 @@ pub(crate) fn git_out(git: &GitRun, args: &[&str]) -> Result<String, String> {
     }
 }
 
-/// `git show <spec>` as gen3's `_show` reads it: None on a nonzero exit (CalledProcessError), Err only when git
-/// itself could not run.
 pub(crate) fn git_show(git: &GitRun, spec: &str) -> Result<Option<String>, String> {
     let a = (git)(&["show", spec])?;
     Ok((a.code == 0).then_some(a.out))
@@ -67,18 +56,14 @@ pub(crate) fn git_show(git: &GitRun, spec: &str) -> Result<Option<String>, Strin
 
 // -- reading one keeper log ------------------------------------------------------------------------------------------
 
-/// gen3 `module_file`: a dotted module's repo path.
 pub fn module_file(module: &str) -> String {
     format!("{}.py", module.replace('.', "/"))
 }
 
-/// gen3 `repo_path`: a traceback's file as a path in the repo (a keeper job runs the tree under `.../wt/`), or None
-/// outside tests/.
 fn repo_path(path: &str) -> Option<String> {
     path.rfind("/tests/").map(|i| path[i + 1..].to_string()).or_else(|| path.starts_with("tests/").then(|| path.to_string()))
 }
 
-/// gen3 `FRAME`: `  File "<path>", line <n>, in <func>` — `func` is the `\S+` token, not the rest of the line.
 fn frame(line: &str) -> Option<(String, usize, String)> {
     let t = line.trim_start();
     let rest = t.strip_prefix("File \"")?;
@@ -89,7 +74,6 @@ fn frame(line: &str) -> Option<(String, usize, String)> {
     Some((path.to_string(), line_no, func))
 }
 
-/// The `-?\d+` a ` rc=` tail opens with (gen3's regex captures the digits, not the rest of the line).
 fn leading_int(s: &str) -> i64 {
     let t = s.trim_start();
     let end = t
@@ -101,7 +85,6 @@ fn leading_int(s: &str) -> i64 {
     t[..end].parse().unwrap_or(0)
 }
 
-/// gen3 `tracebacks`: each traceback's innermost frame under tests/, in order.
 fn tracebacks(lines: &[String]) -> Vec<(String, usize, String)> {
     let mut out = Vec::new();
     let mut last: Option<(String, usize, String)> = None;
@@ -141,8 +124,6 @@ fn json_obj(text: &str) -> Option<Map<String, Value>> {
     }
 }
 
-/// gen3 `read_log`: {ran, red, frames, unread, complete} over the log's judge jobs; a probe job is skipped, a red
-/// counts only when the keeper's final verdict confirms it.
 pub fn read_log(text: &str) -> LogRead {
     let mut ran: BTreeMap<String, f64> = BTreeMap::new();
     let mut red: BTreeMap<String, Vec<String>> = BTreeMap::new();
@@ -277,9 +258,6 @@ pub fn read_log(text: &str) -> LogRead {
     LogRead { ran, red, frames, unread, complete }
 }
 
-/// gen3 `items_of`: a red module's reds, each named by the check that raised it; a traceback whose innermost test
-/// frame is in another file names that helper, `<path>:<top-level name>`; one in the module's own file, or none,
-/// names the module. `show(path)` -> the file's text at the judged tip (None/empty: the frame's function names it).
 pub fn items_of(
     module: &str,
     tests: &[String],
@@ -304,12 +282,10 @@ pub fn items_of(
 
 // -- classifying a fix -----------------------------------------------------------------------------------------------
 
-/// gen3 `matches`: `fnmatch.fnmatch` over the path's whole text (its `*` crosses `/`, as Python's does).
 pub fn matches(path: &str, globs: &[String]) -> bool {
     globs.iter().any(|g| fnmatch_case(path, g))
 }
 
-/// gen3 `log_commits`: `git log --format=%x1e%H%x1f%s --name-only` -> [{sha, subject, paths}].
 #[derive(Clone, Debug)]
 pub struct Commit {
     pub sha: String,
@@ -328,7 +304,6 @@ pub fn log_commits(text: &str) -> Vec<Commit> {
     out
 }
 
-/// gen3 `imports_of`: the repo paths a test module's import/from lines may name (`a.b` -> a/b.py, a/b/__init__.py).
 pub fn imports_of(source: &str) -> HashSet<String> {
     let top = PyTop::scan(source);
     let mut out = HashSet::new();
@@ -340,12 +315,10 @@ pub fn imports_of(source: &str) -> HashSet<String> {
     out
 }
 
-/// gen3 `product_change`: a commit touched a product path outside the drift globs.
 pub fn product_change(commit: &Commit, drift_globs: &[String], product_globs: &[String]) -> bool {
     commit.paths.iter().any(|p| matches(p, product_globs) && !matches(p, drift_globs))
 }
 
-/// gen3 `classify`'s answer: the verdict and the hit commits (sha, subject, why, product), at most 8.
 pub struct Verdict {
     pub word: &'static str,
     pub commits: Vec<Map<String, Value>>,
@@ -355,7 +328,6 @@ fn basename(path: &str) -> &str {
     path.rsplit('/').next().unwrap_or(path)
 }
 
-/// gen3 `classify(item, red_tip, green_tip, drift_globs, product_globs, git)`.
 pub fn classify(
     item: &str,
     red_tip: &str,
@@ -377,7 +349,6 @@ pub fn classify(
         &["log", "--no-merges", "--format=\u{1e}%H\u{1f}%s", "--name-only", green_tip, &format!("^{red_tip}")],
     )?;
     let commits = log_commits(&log);
-    // gen3 wraps this read in `except Exception`: a source that will not read declares nothing and names no manifest.
     let file = files[0].clone();
     let source = git_show(git, &format!("{green_tip}:{file}")).ok().flatten();
     let touches = |c: &Commit| c.paths.iter().any(|p| files.contains(p));
@@ -409,7 +380,6 @@ pub fn classify(
         }
     }
     if hit.is_empty() && !helper {
-        // The fallback `git show` is NOT wrapped in gen3: an unreadable module file fails the whole classify.
         let text = match &source {
             Some(s) => s.clone(),
             None => git_out(git, &["show", &format!("{green_tip}:{}", module_file(item))])?,
@@ -459,7 +429,6 @@ pub fn classify(
     Ok(Verdict { word: if real { REAL } else { DRIFT }, commits: out })
 }
 
-/// gen3 `lanes_between`: the lanes whose merges brought `old`..`new` (the merge subjects name them), newest first.
 pub fn lanes_between(git: &GitRun, new: &str, old: Option<&str>) -> Result<Vec<String>, String> {
     let old = old.unwrap_or("");
     if old.is_empty() || new.is_empty() || old == new {
@@ -480,7 +449,6 @@ pub fn lanes_between(git: &GitRun, new: &str, old: Option<&str>) -> Result<Vec<S
 
 // -- presence's refusal search ----------------------------------------------------------------------------------------
 
-/// gen3 `slug_pattern`: (ERE, words) for a refusal's source text from its calibrate slug.
 pub fn slug_pattern(slug: &str) -> Option<(Regex, Vec<String>)> {
     let words: Vec<String> = slug
         .split('-')
@@ -491,11 +459,9 @@ pub fn slug_pattern(slug: &str) -> Option<(Regex, Vec<String>)> {
         return None;
     }
     let pattern = words.iter().map(|w| format!("({w}|{HOLE})")).collect::<Vec<_>>().join(SEP);
-    // gen3 reads the match case-insensitively (`re.finditer(pattern, line, re.I)`).
     python(&format!("(?i){pattern}")).ok().map(|re| (re, words))
 }
 
-/// gen3 `holds`: a line holds the text only when at least half its words are there literally.
 pub fn holds(line: &str, pattern: &Regex, words: &[String]) -> bool {
     let need = words.len().div_ceil(2);
     for caps in pattern.captures_iter(line) {
@@ -514,12 +480,10 @@ pub fn holds(line: &str, pattern: &Regex, words: &[String]) -> bool {
     false
 }
 
-/// gen3 `OWNER_SEAT`: a seat name a test file may declare as its owner.
 fn owner_seat(s: &str) -> bool {
     !s.is_empty() && s.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
 }
 
-/// gen3 `declared_owner`: the seat a test file's module-level `FLEET_TEST_OWNER = "seat"` literal names.
 pub fn declared_owner(source: Option<&str>) -> Option<String> {
     let top = PyTop::scan(source.unwrap_or(""));
     top.strings
@@ -529,7 +493,6 @@ pub fn declared_owner(source: Option<&str>) -> Option<String> {
         .filter(|v| owner_seat(v))
 }
 
-/// gen3 `declared_subject`: the subject a test file's module-level `FLEET_TEST_SUBJECT = "test-tree"` literal names.
 pub fn declared_subject(source: Option<&str>) -> Option<String> {
     let top = PyTop::scan(source.unwrap_or(""));
     top.strings
@@ -540,7 +503,6 @@ pub fn declared_subject(source: Option<&str>) -> Option<String> {
 
 // -- the source: the keeper's judge logs --------------------------------------------------------------------------------
 
-/// One module's open red episode (gen3 `self.open[item]`).
 #[derive(Clone, Debug)]
 struct OpenRed {
     since: f64,
@@ -552,7 +514,6 @@ struct OpenRed {
     tests: Vec<String>,
 }
 
-/// gen3 `KeeperLogs`: each complete judge log under `folder`, once, oldest first.
 pub struct Keeper {
     pub folder: PathBuf,
     pub git: GitRun,
@@ -606,7 +567,6 @@ impl Keeper {
         }
     }
 
-    /// gen3 `_show`: `git show <tip>:<path>` cached (an unreadable file names the frame's function instead).
     fn show(&mut self, tip: &str, path: &str) -> String {
         let key = (tip.to_string(), path.to_string());
         if let Some(s) = self.shown.get(&key) {
@@ -623,7 +583,6 @@ impl Keeper {
         got
     }
 
-    /// gen3 `poll`: the folder's new complete logs, each folded once, bounded per pass. -> events + wake/more hints.
     fn poll(&mut self, now: f64, budget_until: Option<Instant>, dir_event: bool) -> PollResult {
         let empty = || PollResult { events: Vec::new(), wake_in: None, more: None };
         let st = match std::fs::metadata(&self.folder) {
@@ -637,7 +596,7 @@ impl Keeper {
                 return empty();
             }
         };
-        let mark = st_mtime_ns(&st); // gen3 st_mtime_ns
+        let mark = st_mtime_ns(&st);
         // A live `dir:` inotify event always re-lists: coarse filesystem mtime ticks can tie back-to-back mutations.
         if !dir_event && self.mark == Some(mark) && self.todo.is_empty() {
             return empty();
@@ -709,8 +668,6 @@ impl Keeper {
                 break;
             }
             processed += 1;
-            // gen3 reads with errors="replace": a log that is not UTF-8 still parses its ASCII markers. The bounded
-            // no-follow reader refuses symlinks, non-regular files (a FIFO cannot hang the read), and oversized logs.
             let text = match fleetd_infra::fs::read_no_follow(&path, LOG_MAX_BYTES, false) {
                 Ok((b, _)) => String::from_utf8_lossy(&b).into_owned(),
                 Err(e) => {
@@ -733,7 +690,6 @@ impl Keeper {
         PollResult { events: out, wake_in, more }
     }
 
-    /// gen3 `fold`: one complete log -> its `check.outcome` and any `check.fixed` it closes.
     fn fold_log(
         &mut self,
         tip12: &str,
@@ -841,7 +797,6 @@ impl Keeper {
         out
     }
 
-    /// gen3 `fixed`: classify the range the red stood over, name the lanes that made and fixed it.
     fn fixed(&self, item: &str, held: &OpenRed, tip: &str, at: f64) -> (String, f64, String, Map<String, Value>) {
         let (verdict, commits) = match classify(item, &held.last_tip, tip, &self.drift_paths, &self.product_paths, &self.git) {
             Ok(v) => (v.word, v.commits),
@@ -876,7 +831,6 @@ impl Keeper {
     }
 }
 
-/// gen3 `LOGNAME`: `<sha7-40>-<at>.log` -> (tip12, at).
 fn logname(name: &str) -> Option<(String, i64)> {
     let (sha, at) = name.rsplit_once('-')?;
     let at = at.strip_suffix(".log")?.parse::<i64>().ok()?;
@@ -929,7 +883,6 @@ impl Body for Keeper {
                 moved = true;
             }
         }
-        // gen3's poll catches its own OSErrors into `why` and answers []: the pass is not failed, the readout names it.
         if moved {
             Outcome::Changed
         } else {
@@ -970,7 +923,6 @@ mod tests {
         assert_eq!(logname("ABCDEF1-123.log"), None);
     }
 
-    /// gen3 `classify`: a fix touching the module's own file reads DRIFT when the touched paths are all drift globs.
     #[test]
     fn classify_reads_drift_and_real() {
         let git: GitRun = Arc::new(|args: &[&str]| {
@@ -989,7 +941,7 @@ mod tests {
         // A fix that touched product code outside the drift globs reads REAL.
         let git2: GitRun = Arc::new(|args: &[&str]| {
             let out = match args[0] {
-                "log" => "\u{1e}bbb222\u{1f}fix it\nfleetd/bones/heal.py\n".to_string(),
+                "log" => "\u{1e}bbb222\u{1f}fix it\nsrc/bones/heal.rs\n".to_string(),
                 "show" => "x = 1\n".to_string(),
                 _ => String::new(),
             };
@@ -1000,7 +952,6 @@ mod tests {
         assert_eq!(v2.word, NONE);
     }
 
-    /// gen3 `slug_pattern`/`holds`: a refusal slug's words match a source line with format holes between them.
     #[test]
     fn slug_pattern_and_holds() {
         let (re, words) = slug_pattern("missing-guard").unwrap();
@@ -1011,7 +962,6 @@ mod tests {
         assert!(slug_pattern("!!!").is_none());
     }
 
-    /// gen3 `items_of`: a red module's traceback in another file names that file's top-level name.
     #[test]
     fn items_of_names_the_helper() {
         let frames = vec![("tests/test_helper.py".to_string(), 3, "check_it".to_string())];

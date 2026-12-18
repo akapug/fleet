@@ -1,6 +1,3 @@
-//! `fleet friction autopilot [--dry-run] [--json] | --tick` (gen3 `fleetd/frictionloop.py` `Owner.run_pass`, `Pass`,
-//! `causes`, `judge`, `pass_lines`, `_serve_autopilot`).
-//!
 //! `--status` stays in `super::autopilot_status`; this module runs one autopilot pass over retained friction rows and
 //! mood check-ins (`seat-mood.jsonl`), tends open/closed task rows against Follow (`fleetd_tasks::Tasks` when bound,
 //! else `Record::open`), files/bumps/raises/comments via the bound native task door, and persists
@@ -19,7 +16,7 @@ use fleetd_infra::time::{epoch_ts_f64, UtcTimestamp};
 use serde_json::{json, Map, Value};
 
 use super::outcome::cause_ref;
-use super::{category, committed_rows, excluded, json_answer, ledger_generations, token_of, Settings, MARK};
+use super::{category, excluded, json_answer, ledger_generations, stream_friction_file, token_of, Settings, MARK};
 
 /// Native task-verb operator bound by the front composition (`task.report`, `task.comment`, `task.update`).
 pub type NativeTaskOp = Arc<dyn Fn(&str, Vec<String>) -> Result<String, String> + Send + Sync>;
@@ -271,12 +268,15 @@ fn read_friction_rows(global_dir: &Path, days: i64, now: f64, retain_days: i64) 
     let ledger = global_dir.join(".state").join("friction.jsonl");
     let mut rows = Vec::new();
     for file in ledger_generations(&ledger, Some(days), now, retain_days) {
-        let bytes = match read_regular(&file) {
-            Ok(b) => b,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(e) => return Err(format!("unreadable: {}", io_error_name(&e))),
-        };
-        rows.extend(committed_rows(&bytes));
+        stream_friction_file(&file, |raw, terminated| {
+            if !terminated {
+                return;
+            }
+            if let Ok(row) = fleetd_infra::json::decode::<Value>(raw) {
+                rows.push(row);
+            }
+        })
+        .map_err(|e| format!("unreadable: {}", io_error_name(&e)))?;
     }
     Ok(rows)
 }
@@ -286,12 +286,15 @@ fn read_checkins(global_dir: &Path) -> Result<Vec<Value>, String> {
     let prev = global_dir.join(".state/seat-mood.jsonl.1");
     let live = global_dir.join(".state/seat-mood.jsonl");
     for path in [prev, live] {
-        let bytes = match read_regular(&path) {
-            Ok(b) => b,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(e) => return Err(format!("unreadable: {}", io_error_name(&e))),
-        };
-        out.extend(committed_rows(&bytes));
+        stream_friction_file(&path, |raw, terminated| {
+            if !terminated {
+                return;
+            }
+            if let Ok(row) = fleetd_infra::json::decode::<Value>(raw) {
+                out.push(row);
+            }
+        })
+        .map_err(|e| format!("unreadable: {}", io_error_name(&e)))?;
     }
     Ok(out)
 }

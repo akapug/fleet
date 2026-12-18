@@ -1,15 +1,6 @@
 //! The owner's door sessions, kept across a front restart.
-//!
-//! Gen3 holds them only in the door's memory (fleetd/ownerweb.py `OwnerWeb._sessions`, since 699a72ef2f), so every front
-//! restart signs the owner out and his chat page draws "Reading only" until he signs in again (the owner, 12-03 2:23pm PT:
-//! the console no longer let him post; gen3 restarted its front for 8 releases that day). Here the table is also a file,
-//! `<state root>/run/owner-sessions.json`, mode 0600, rewritten whole on every mint and revoke:
-//! `{"v":1,"sessions":[{"h":<sha256 hex of the token>,"until":<unix seconds>}]}`, oldest first. Only the hash is on disk,
-//! so the file holds nothing a reader could replay as the cookie. Expiry is wall-clock, because a monotonic instant means
-//! nothing to the next process. The bounds are gen3's (`owner_web.max_sessions`, `owner_web.session_ttl_s`), and a read
-//! never extends a session. ledger/divergences.jsonl `console-owner-session-survives-restart` names the change.
 
-use fleetd_infra::crypto::{hex_encode, random_bytes, sha256_hex};
+use fleetd_infra::crypto::{hex_encode, random_bytes, sha256, sha256_hex};
 use fleetd_infra::fs::{create_private_dirs, read_no_follow, replace_atomic, ReplaceError, ReplaceOptions};
 use fleetd_infra::json::{decode, encode};
 use fleetd_infra::time::UtcTimestamp;
@@ -19,6 +10,8 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
+pub(crate) mod windows;
+
 /// The file under the door's state root that holds the session hashes.
 pub const SESSIONS_FILE: &str = "run/owner-sessions.json";
 
@@ -26,8 +19,25 @@ pub const SESSIONS_FILE: &str = "run/owner-sessions.json";
 pub struct SessionStore {
     path: Option<PathBuf>,
     ttl_s: u64,
+    bound_ttl_s: u64,
     max: usize,
     table: Mutex<VecDeque<(String, f64)>>,
+}
+
+fn is_digest(s: &str) -> bool {
+    s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// The first digest lets sign-out and re-mint remove either kind without the device.
+fn matches_token(key: &str, digest: &str) -> bool {
+    let token = key.split_once(':').map_or(key, |(token, _)| token);
+    constant_eq(token.as_bytes(), digest.as_bytes())
+}
+
+/// Fixed-width token digest separates the two inputs regardless of device ID contents.
+fn bound_key(digest: &str, device: &str) -> String {
+    let proof = sha256(&[b"fleet-console/device-session/v1\0", digest.as_bytes(), device.as_bytes()]);
+    format!("{digest}:{}", hex_encode(&proof))
 }
 
 impl SessionStore {
@@ -43,14 +53,15 @@ impl SessionStore {
             if let Ok(doc) = decode::<Value>(&bytes) {
                 for row in doc["sessions"].as_array().into_iter().flatten() {
                     if let (Some(h), Some(until)) = (row["h"].as_str(), row["until"].as_f64()) {
-                        if h.len() == 64 && h.bytes().all(|b| b.is_ascii_hexdigit()) {
+                        if is_digest(h) || h.split_once(':').is_some_and(|(a, b)| is_digest(a) && is_digest(b)) {
                             table.push_back((h.to_ascii_lowercase(), until));
                         }
                     }
                 }
             }
         }
-        let store = Self { path, ttl_s: ttl_s.max(1), max, table: Mutex::new(table) };
+        let ttl_s = ttl_s.max(1);
+        let store = Self { path, ttl_s, bound_ttl_s: ttl_s, max, table: Mutex::new(table) };
         {
             let mut t = store.lock();
             prune(&mut t);
@@ -61,15 +72,38 @@ impl SessionStore {
         store
     }
 
+    /// Override the lifetime for device mints and renewals without extending saved sessions on open.
+    #[must_use]
+    pub fn with_bound_ttl(mut self, ttl_s: u64) -> Self {
+        self.bound_ttl_s = ttl_s.max(1);
+        self
+    }
+
     /// Save `token`'s hash as a session and return the token (the cookie's value). The table changes only once the
     /// file holds it: a session that could not be saved is never live, and the caller hears why.
     pub fn mint(&self, token: String) -> io::Result<String> {
+        self.mint_for(token, None)
+    }
+
+    /// Bind a fresh cookie to the stable ID supplied by the caller after device verification.
+    pub fn mint_bound(&self, token: String, device: &str) -> io::Result<String> {
+        if token.trim().is_empty() || device.trim().is_empty() {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "missing session token or device ID"));
+        }
+        self.mint_for(token, Some(device))
+    }
+
+    fn mint_for(&self, token: String, device: Option<&str>) -> io::Result<String> {
+        let hash = sha256_hex(token.as_bytes());
         let mut t = self.lock();
         let mut next = t.clone();
         prune(&mut next);
-        let hash = sha256_hex(token.as_bytes());
-        next.retain(|(h, _)| !constant_eq(h.as_bytes(), hash.as_bytes()));
-        next.push_back((hash, now_s() + self.ttl_s as f64));
+        next.retain(|(h, _)| !matches_token(h, &hash));
+        let (key, ttl) = match device {
+            Some(id) => (bound_key(&hash, id), self.bound_ttl_s),
+            None => (hash, self.ttl_s),
+        };
+        next.push_back((key, now_s() + ttl as f64));
         while next.len() > self.max {
             next.pop_front();
         }
@@ -78,7 +112,33 @@ impl SessionStore {
         Ok(token)
     }
 
-    /// Whether `token` is a live session. Never extends it.
+    /// Verify both inputs on every use. Coalesce writes for half the bound TTL or
+    /// one hour, whichever is shorter, so a page's requests do not each force a sync.
+    pub fn renew_bound(&self, token: &str, device: &str) -> io::Result<bool> {
+        if token.trim().is_empty() || device.trim().is_empty() {
+            return Ok(false);
+        }
+        let want = bound_key(&sha256_hex(token.as_bytes()), device);
+        let mut t = self.lock();
+        let now = prune(&mut t);
+        if now <= 0.0 {
+            return Ok(false);
+        }
+        let Some(i) = t.iter().position(|(h, _)| constant_eq(h.as_bytes(), want.as_bytes())) else {
+            return Ok(false);
+        };
+        let ttl = self.bound_ttl_s as f64;
+        let window = (ttl / 2.0).min(3600.0);
+        if t[i].1 <= now + ttl - window {
+            let mut next = t.clone();
+            next[i].1 = now + ttl;
+            self.save(&next)?;
+            *t = next;
+        }
+        Ok(true)
+    }
+
+    /// Whether `token` is a live plain session. Never extends it.
     pub fn valid(&self, token: &str) -> bool {
         if token.is_empty() {
             return false;
@@ -99,7 +159,7 @@ impl SessionStore {
         let mut next = t.clone();
         prune(&mut next);
         let before = next.len();
-        next.retain(|(h, _)| !constant_eq(h.as_bytes(), want.as_bytes()));
+        next.retain(|(h, _)| !matches_token(h, &want));
         if next.len() == before {
             *t = next;
             return Ok(false);
@@ -132,18 +192,11 @@ impl SessionStore {
 /// The file under the state root that holds the console's page token.
 pub const PAGE_TOKEN_FILE: &str = "run/console-page-token";
 
-/// The token every page the console draws carries (`data-key`) and every write sends back (`X-Fleet-Page`), kept across a
-/// front restart. Gen3 minted it per process (fleetd/console.py:490), and the owner's open page keeps the token it was drawn
-/// with (console.js `refresh` swaps `main`, never the body's key), so every release flip turned his open chat page into one
-/// whose posts answer "reload the page" (owner 12-12 16:57Z: his chat posting regressed again). Here it is 64 hex in
-/// `PAGE_TOKEN_FILE` (mode 0600), minted there when absent or unreadable, so a page drawn before a restart still writes after
-/// it; an empty `state_root` keeps it in memory only. ledger/divergences.jsonl `console-owner-session-survives-restart`.
 pub fn page_token(state_root: &Path) -> io::Result<String> {
     if state_root.as_os_str().is_empty() {
         return Ok(hex_encode(&random_bytes::<32>()?));
     }
     let path = state_root.join(PAGE_TOKEN_FILE);
-    // fail-open-allow: gen3 minted a fresh token at every start (fleetd/console.py:490); a missing, symlinked, oversized or unreadable file is that same fresh start here (pages drawn before it are refused with "reload the page"), and nothing is admitted the file did not prove
     if let Ok((bytes, _)) = read_no_follow(&path, 128, false) {
         let saved = String::from_utf8_lossy(&bytes).trim().to_ascii_lowercase();
         if saved.len() == 64 && saved.bytes().all(|b| b.is_ascii_hexdigit()) {
@@ -165,22 +218,21 @@ fn write_private(path: &Path, bytes: &[u8]) -> io::Result<()> {
     })
 }
 
-/// One saved row is at most this many bytes of JSON (a 64-hex hash, a float end, the keys and separators), and the
-/// document's frame is the slack: the file is never read past what `owner_web.max_sessions` rows can take.
-const ROW_BYTES: usize = 160;
+/// Allow two 64-hex digests, a float end, keys and separators for each of `owner_web.max_sessions` rows.
+const ROW_BYTES: usize = 192;
 const FRAME_BYTES: usize = 64;
 const MAX_SESSIONS_FILE_BYTES: usize = 4 * 1024 * 1024;
 
 /// The file's bytes when it is a regular file, not reached through a symlink, and within the bound; else None.
 fn read_bounded(path: &Path, max: usize) -> Option<Vec<u8>> {
     let limit = max.saturating_mul(ROW_BYTES).saturating_add(FRAME_BYTES).min(MAX_SESSIONS_FILE_BYTES) as u64;
-    // fail-open-allow: gen3 kept owner sessions in memory only (ownerweb.py:932 self._sessions), so a front restart forgot them; an unreadable saved table reads as that same empty table (divergence console-owner-session-survives-restart declares the saving, not a change to this answer)
     read_no_follow(path, limit, false).map(|(bytes, _)| bytes).ok()
 }
 
-fn prune(t: &mut VecDeque<(String, f64)>) {
+fn prune(t: &mut VecDeque<(String, f64)>) -> f64 {
     let now = now_s();
     t.retain(|(_, until)| *until > now);
+    now
 }
 
 fn now_s() -> f64 {
@@ -201,10 +253,10 @@ mod tests {
     use std::thread;
     use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-    struct TempDir(PathBuf);
+    pub(super) struct TempDir(pub(super) PathBuf);
 
     impl TempDir {
-        fn new(tag: &str) -> Self {
+        pub(super) fn new(tag: &str) -> Self {
             static SEQ: AtomicU64 = AtomicU64::new(0);
             let n = SEQ.fetch_add(1, Ordering::Relaxed);
             let nanos = SystemTime::now()
@@ -223,6 +275,88 @@ mod tests {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.0);
         }
+    }
+
+    #[test]
+    fn bound_sessions_keep_their_device_across_restart_and_revoke() {
+        let state = TempDir::new("bound");
+        let token = "synthetic-cookie";
+        let device = "synthetic-device";
+        let store = SessionStore::open(&state.0, 3600, 2);
+        for (key, id) in [("", device), (token, ""), (token, "  ")] {
+            assert!(store.mint_bound(key.into(), id).is_err());
+            assert!(!store.renew_bound(key, id).unwrap());
+        }
+        store.mint(token.into()).unwrap();
+        assert!(!store.renew_bound(token, device).unwrap());
+        assert_eq!(store.mint_bound(token.into(), device).unwrap(), token);
+        assert!(!store.valid(token));
+        store.mint("plain".into()).unwrap();
+        let saved = fs::read_to_string(state.0.join(SESSIONS_FILE)).unwrap();
+        assert!(!saved.contains(token) && !saved.contains(device));
+        let store = SessionStore::open(&state.0, 3600, 2);
+        assert!(store.valid("plain"));
+        assert!(!store.valid(token));
+        assert!(!store.renew_bound(token, "other").unwrap());
+        assert!(!store.renew_bound("other", device).unwrap());
+        assert!(store.renew_bound(token, device).unwrap());
+        assert!(store.revoke(token).unwrap());
+        let store = SessionStore::open(&state.0, 3600, 2);
+        assert!(!store.renew_bound(token, device).unwrap());
+        assert!(store.valid("plain"));
+    }
+
+    #[test]
+    fn separate_bound_ttl_renews_after_one_hour_and_survives_restart() {
+        let state = TempDir::new("long");
+        let ttl = 90 * 86400;
+        let open = || SessionStore::open(&state.0, 600, 2).with_bound_ttl(ttl);
+        let store = open();
+        let start = now_s();
+        store.mint("plain".into()).unwrap();
+        let token = store.mint_bound("cookie".into(), "device").unwrap();
+        {
+            let mut rows = store.lock();
+            assert!(rows[0].1 <= now_s() + 600.0);
+            assert!(rows[1].1 >= start + ttl as f64);
+            rows[1].1 -= 3600.0;
+        }
+        assert!(store.renew_bound(&token, "device").unwrap());
+        let reopened = open();
+        assert!(reopened.lock()[1].1 >= start + ttl as f64 - 1.0);
+        reopened.mint_bound("second".into(), "other").unwrap();
+        let full = open();
+        assert_eq!(full.count(), 2);
+        assert!(!full.valid("plain"));
+        assert!(full.renew_bound(&token, "device").unwrap());
+    }
+
+    #[test]
+    fn bound_renewal_requires_live_match_and_batches_writes() {
+        let state = TempDir::new("renew");
+        let store = SessionStore::open(&state.0, 3600, 1);
+        let token = store.mint_bound("cookie".into(), "device").unwrap();
+        let path = state.0.join(SESSIONS_FILE);
+        let original = fs::read(&path).unwrap();
+        assert!(store.renew_bound(&token, "device").unwrap());
+        assert_eq!(fs::read(&path).unwrap(), original);
+        let near = now_s() + 60.0;
+        store.lock()[0].1 = near;
+        assert!(!store.renew_bound(&token, "wrong").unwrap());
+        assert_eq!(store.lock()[0].1, near);
+        assert!(store.renew_bound(&token, "device").unwrap());
+        let reopened = SessionStore::open(&state.0, 3600, 1);
+        assert!(reopened.lock()[0].1 > near);
+        // A directory at the target makes atomic publication fail even for a privileged test runner.
+        fs::remove_file(&path).unwrap();
+        fs::create_dir(&path).unwrap();
+        assert!(reopened.renew_bound(&token, "device").unwrap());
+        reopened.lock()[0].1 = near;
+        assert!(reopened.renew_bound(&token, "device").is_err());
+        assert_eq!(reopened.lock()[0].1, near);
+        reopened.lock()[0].1 = now_s() - 1.0;
+        assert!(!reopened.renew_bound(&token, "device").unwrap());
+        assert_eq!(reopened.count(), 0);
     }
 
     #[test]

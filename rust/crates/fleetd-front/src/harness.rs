@@ -1,18 +1,3 @@
-//! `fleet harness <sub-verb>` (duty 1): the metaharness adapter probe and the pane/worktree custody reads, ported from
-//! gen3's Rust arm (fleet-rebuild a760f49072 rust/crates/fleetd-bin/src/cli_harness.rs) onto gen5's pane-host seam
-//! (`fleetd_seats::host`): each adapter's `present`, `worktree_inventory` and `stop` replace gen3's own per-host tmux/orca
-//! code, so `worktree-panes` and `stop` serve the orca adapter here where gen3's port deferred it.
-//!
-//! Ported from `fleetd/harness.py` (`serve`, `detect`, `worktree_panes`, `seat_home_claims`) and `fleetd/seats/ops.py`
-//! `harness_verb` (`may_end_pane` authorization on `stop`):
-//! - bare / `-h` / `--help` / `help` prints usage on stdout (exit 0);
-//! - `detect`: reads `FLEET_METAHARNESS` from the caller's peer environment (the front's same-uid read), else
-//!   `seats.pane_host`; the adapter's `present()` says whether this box can reach it;
-//! - `worktree-panes <path>`: fresh worktree inventory, filtered by real path; an absent host is `{"panes": []}` only
-//!   when the caller says `FLEET_METAHARNESS=none|off`, else a refusal (never a fabricated empty list);
-//! - `disposable-pid <pid>` / `disposable-pids <pid>...`: Orca's `/proc/<pid>` placeholder check;
-//! - `seat-home-claim <root> <path> <branch>` / `seat-home-claims <root>` (stdin JSON): `seats.home_branch_template`;
-//! - `stop <handle>`: enforces `may_end_pane` (own pane or `seats.manage`), then closes through the host.
 
 use crate::server::FleetSettings;
 use fleetd_infra::duty::CliAnswer;
@@ -21,7 +6,6 @@ use fleetd_seats::pytext::py_repr;
 use serde_json::{json, Value};
 use std::path::{Component, Path};
 
-/// gen3 `fleetd/harness.py` usage, verbatim.
 pub const USAGE: &str = "usage: fleet harness <sub-verb> [--json]
   worktree-panes <path>            panes bound to <path> (rc 2 when the
                                    metaharness cannot be asked)
@@ -46,7 +30,6 @@ const VERBS: &[&str] = &[
 ];
 
 const OVERRIDE_ENV: &str = host::METAHARNESS_ENV;
-/// The capability that may end any pane (gen3 `seats.manage`).
 const MANAGE: &str = "seats.manage";
 const PROC_READ_CAP: u64 = 65536;
 const PANE_FILE_CAP: u64 = 1024 * 1024;
@@ -68,7 +51,6 @@ fn refuse_json(msg: String) -> CliAnswer {
     }
 }
 
-/// `os.path.normpath` on the text alone (gen3 `normpath_str`).
 fn normpath_str(path: &str) -> String {
     if path.is_empty() {
         return String::new();
@@ -116,7 +98,6 @@ fn basename_of(path: &str) -> &str {
     }
 }
 
-/// `fleetd/workread_source.py` `seat_home_claims` for one row.
 fn seat_home_claim_one(template: &str, root: &str, path: &str, branch: &str) -> bool {
     let norm = normpath_str(path);
     let seat = basename_of(&norm);
@@ -200,7 +181,6 @@ fn read_bounded_bytes(path: &Path, cap: u64) -> Option<Vec<u8>> {
     fleetd_infra::fs::read_head(path, cap).ok()
 }
 
-/// `fleetd/seats/hosts/orca.py` `disposable_pid`.
 fn is_disposable_pid(pid: &str, proc_root: &Path) -> bool {
     if pid.is_empty() || !pid.bytes().all(|b| b.is_ascii_digit()) {
         return false;
@@ -269,7 +249,6 @@ fn is_disposable_pid(pid: &str, proc_root: &Path) -> bool {
     fields[0] == b"S" && session == n && pgrp == n && tpgid == pgrp
 }
 
-/// `<state_root>/seats/<seat>.json`'s pane handle (gen3 `own_pane_handle`).
 fn own_pane_handle(state_root: &Path, seat: &str) -> Option<String> {
     if seat.is_empty() || seat.contains('/') || seat.contains("..") {
         return None;
@@ -279,8 +258,6 @@ fn own_pane_handle(state_root: &Path, seat: &str) -> Option<String> {
     doc.get("handle").and_then(Value::as_str).map(str::to_owned)
 }
 
-/// gen3 `may_end_pane`: None to allow, else the denial sentence. `seats.manage` ends any pane; otherwise only the
-/// caller's own (the recut keeper is named apart, as `fleet seat fold --switch` renames it).
 fn may_end_pane(global: &Path, state_root: &Path, caller: Option<&Value>, session: Option<&str>, handle: &str) -> Option<String> {
     let caps = caller
         .and_then(|c| c.get("capabilities"))
@@ -487,7 +464,6 @@ mod tests {
         // A filled value is never re-scanned as template syntax.
         assert_eq!(render_branch_template("{repo}/{seat}", "/tmp/{seat}", "r", "s").as_deref(), Some("/tmp/{seat}/s"));
         assert_eq!(render_branch_template("seat/{repo_name}/{seat}", "/r", "{seat}", "s").as_deref(), Some("seat/{seat}/s"));
-        // A token nobody fills refuses the template whole, as gen3's parser did.
         assert_eq!(render_branch_template("{seat}/{nope}", "/r", "r", "s"), None);
         assert_eq!(render_branch_template("no tokens", "/r", "r", "s"), None);
     }

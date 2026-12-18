@@ -1,38 +1,12 @@
-//! Gen5 Duty 14 (`fleetd-actuators`):
-//! - `fire`: trajectory Home store, sealed causal hash-chains, Stops + person-only lift, Scope guard,
-//!   exit codes 0/3/4/5/6/7, fork/rewind/successor NDJSON bridge, `console_fire` cached fold.
-//! - `actuators`: `ActuatorEngine` (`compare_and_act`, reversibility A/B/C, circuit breaker + noun
-//!   gates, sampling), `learn_actuator` idempotent settle + `undo`, `actuator_review`, `alive_toggles`,
-//!   `digest`, `door`, `console_actuators`.
-//! - `secrets_notify`: 5-encoding `SecretRedactor`, URL/topic scrub, and `fleet_settings`
-//!   (prototype `Vault` retired into `secrets_cli`).
-//! - `secrets_cli`, `notify_cli`: the served `fleet secrets` and `fleet notify` (gen3's grammar).
-//! - `clarity`: 12 deterministic STE/Fleetese rules, register tables, balanced backtick/quote
-//!   exemptions, curated lexicon, write-time hook; `clarity_verb` (`Clarity`) serves `fleet clarity check|rules|skill`.
-//! - `superfan`: `fleet superfan` (gen3 fleetd/superfan.py), served from the front ([`Superfan`]) and run by its timer.
-//! - `score`: the score board's refresh, snapshot, and served `fab score [refresh] [--json]` door ([`Score`],
-//!   gen3 fleetd/scoreverb.py), run by the fleet-scoreboard timer and served from the front.
-//! - `elder`: `fleet elder <sha>`, the session that authored a commit (gen3 fleetd/history.py).
-//! - `reflex`: `fleet reflex list|add|retire|smoke|audit|tune` (gen3 fleetd/reflexverb.py), served from the front ([`Reflex`]).
-//! - `slice`: the owner-rulings slice's firing record over gen3's owner-actuator store (gen3 learn_actuator.py slice_view).
-//! - `digest`: `fleet digest [--json]` (gen3 fleetd/actuator_verbs.py + cli_digest.rs), served from the front ([`Digest`]).
-//! - `interview`: `fleet interview [--questions] [--redo]` (gen3 fleetd/seats/ops.py:956 + fleetd/interview.py + cli_interview.rs),
-//!   served from the front ([`Interview`]) and executed in the caller's terminal via `fleetd interview`.
 
 #![forbid(unsafe_code)]
 
 /// The duty this crate owns, as PLAN.md names it (the front's ledger and typed refusals read it).
 pub const DUTY: &str = "fire, team tools, actuators";
 
-/// The CLI ledger's duty-14 verbs no composed duty-14 duty claims yet, each with why: the front answers them
-/// `not_implemented` naming duty 14. fleetd-front's census (tests/duty14_served.rs) holds this list to the ledger both ways:
-/// a duty-14 verb neither claimed nor listed here is red, and so is one listed here that a duty now claims. A word
-/// [`dispatch`] matches is not a port until it is checked against gen3's grammar and files (12-09: team_verbs' reflex,
-/// superfan and interview wrote files nothing read, so claiming them would have turned a loud refusal into a silent rc 0).
-/// `telegram` is here, not claimed, because the ledger must keep it: rows.jsonl is land-regen from gen3's routes.json,
-/// which still routes it, and the verb is retired (never ported), so no duty claims it.
+/// The CLI ledger's duty-14 verbs no composed duty-14 duty claims yet, each with why: the front answers them `not_implemented` naming duty 14.
 pub const UNSERVED: [(&str, &str); 1] = [
-    ("telegram", "gen3 fleetd/seats/ops.py telegram_verb over fleetd/telegram.py; the owner's phone bridge, never used or tested (owner 2026-12-16), retired with no port"),
+    ("telegram", "prior fleetd/seats/ops.py telegram_verb over fleetd/telegram.py; the owner's phone bridge, never used or tested (owner 2026-12-16), retired with no port"),
 ];
 
 /// The crate's process-wide memos no duty holds, for the front's heap census: the console's fire fold.
@@ -59,6 +33,7 @@ pub mod fire_store;
 mod fire_list;
 pub use fire_list::FireList;
 pub mod notify_cli;
+pub mod obligation_digest;
 mod reflex;
 pub use reflex::Reflex;
 pub mod secrets_cli;
@@ -180,7 +155,6 @@ pub struct Duty14Context {
     /// The proved caller's identity row the front attested (its `capabilities` list gates `secrets`), None when the
     /// call carried none.
     pub caller: Option<serde_json::Value>,
-    /// The caller's working directory, when the call named one (`secrets run` refuses without it, as gen3 does).
     pub cwd: Option<PathBuf>,
 }
 
@@ -300,7 +274,6 @@ pub fn dispatch(verb: &str, args: &[&str], ctx: &Duty14Context) -> CommandResult
     match verb {
         "fire" => fire::dispatch(args, ctx),
         "actuators" | "undo" | "digest" | "toggle" | "door" => actuators::dispatch(verb, args, ctx),
-        // The served port (gen3 grammar, capability gates, age vault).
         "secrets" => cli_result(secrets_cli::cli(args, ctx)),
         "notify" => cli_result(notify_cli::cli(verb, args, ctx)),
         "clarity" => clarity::dispatch(args, ctx),
@@ -377,9 +350,13 @@ pub fn join_features_and_routes(
     features_path: &Path,
     routes_path: &Path,
 ) -> Result<ToolsReport, String> {
-    let features_raw = fs::read_to_string(features_path)
+    let features_bytes = fleetd_infra::fs::read_regular(features_path)
         .map_err(|e| format!("unreadable FEATURES.md ({}): {e}", features_path.display()))?;
-    let routes_raw = fs::read_to_string(routes_path)
+    let features_raw = String::from_utf8(features_bytes)
+        .map_err(|e| format!("unreadable FEATURES.md ({}): {e}", features_path.display()))?;
+    let routes_bytes = fleetd_infra::fs::read_regular(routes_path)
+        .map_err(|e| format!("unreadable routes.json ({}): {e}", routes_path.display()))?;
+    let routes_raw = String::from_utf8(routes_bytes)
         .map_err(|e| format!("unreadable routes.json ({}): {e}", routes_path.display()))?;
     let routes_json: Value = serde_json::from_str(&routes_raw)
         .map_err(|e| format!("invalid routes.json ({}): {e}", routes_path.display()))?;
@@ -613,10 +590,12 @@ impl LearningBridge {
 
     pub fn list(&self) -> Result<Vec<LearningAssessment>, String> {
         let path = self.ledger_path();
-        if !path.exists() {
-            return Ok(Vec::new());
-        }
-        let raw = fs::read_to_string(&path).map_err(|e| format!("read learning ledger: {e}"))?;
+        let bytes = match fleetd_infra::fs::read_regular(&path) {
+            Ok(bytes) => bytes,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(e) => return Err(format!("read learning ledger: {e}")),
+        };
+        let raw = String::from_utf8(bytes).map_err(|e| format!("read learning ledger: {e}"))?;
         let mut out = Vec::new();
         for (idx, line) in raw.lines().enumerate() {
             let trimmed = line.trim();

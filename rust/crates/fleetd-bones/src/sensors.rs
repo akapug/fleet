@@ -1,11 +1,3 @@
-//! Sensors (gen3 fleetd/bones/sensors.py): the stack's readings as named sensors, each with a trust state, held in memory
-//! for every hook to read. A sensor is one stack item, `<layer>.<slug of its name>`. A Tick every `stack.look_s` runs the
-//! look (subscription `sensor-look`): each item's reading and, where a second method is registered (`Check`), the two
-//! compared and folded into the sensor's trust (unchecked, staged, trusted, disagree), kept across a restart in
-//! `<global>/.state/sensor-trust.json` by the check's version. A disagreeing sensor reads UNMEASURED and its lead is paged
-//! once (subscription `sensor-disagree`, remedy `sensor-page`). `fleet q sensors [--all]`. The look publishes
-//! `<global>/.state/sensor-board.json` for the native door and the spawn hold. The stack's rows and the second methods are handed in by the
-//! stack's owner (`Rows`, `Check`); while no stack is mounted the look reads none and says so.
 
 use crate::clock::{hold, Body, Ctx, Input, Mount, Outcome};
 use crate::kernel::{secs, Answer, Breach, Obligation};
@@ -32,7 +24,6 @@ pub const UNCHECKED: &str = "unchecked";
 pub const STAGED: &str = "staged";
 pub const TRUSTED: &str = "trusted";
 pub const DISAGREE: &str = "disagree";
-/// The judge's own version: a change to `judge` stages every sensor again (gen3 `fingerprint(_judge)`).
 const JUDGE: &str = "judge-1";
 const KEPT: [&str; 8] = ["version", "state", "since", "agree", "disagree", "onset", "why", "last"];
 
@@ -60,14 +51,11 @@ type LayerItems = (String, String, Vec<Map<String, Value>>);
 /// The stack's raw verdict rows now, or None while no stack is mounted.
 pub type Rows = Arc<dyn Fn(f64) -> Option<Vec<LayerRow>> + Send + Sync>;
 
-// -- The stack wiring and second methods (gen3 sensors.mount's rows and CHECKS) -----------------------------------------
 
-/// gen3 `_near`: |a - b| within `pct` percent of the larger.
 fn near(a: f64, b: f64, pct: f64) -> bool {
     (a - b).abs() <= a.abs().max(b.abs()) * pct / 100.0
 }
 
-/// gen3 `_two`: two readings of one quantity agree on the same side of `bar`, or within `pct` of each other.
 fn two(a: f64, b: f64, bar: f64, pct: f64) -> bool {
     (a >= bar) == (b >= bar) || near(a, b, pct)
 }
@@ -78,13 +66,6 @@ fn look_settings(hub: &crate::stack_pass::look::Hub) -> crate::stack_pass::look:
     hub.settings.clone().unwrap_or_else(crate::stack_pass::look::LookSettings::defaults)
 }
 
-/// The stack look's held hub as the sensor look's rows and the second methods gen3 `CHECKS` names that gen5 can compare:
-/// `hub.hook_p99` (the ring's last calls by count against the last `sensors.hook_recent_s` by time),
-/// `hub.resident_read_rate`, `hub.resident_memory_growth` and `hub.call_scopes_cpu` (stack_pass/watch.rs
-/// `ResidentState`'s derived maps). `land.main` needs duty 4's keeper record and `fab.fab_client_binds` the fabbind
-/// probe against seats' own fab calls; neither reader is mounted yet, so neither check registers and both stay
-/// `unchecked`. A check's version covers its function and the readers it folds, as gen3's `fingerprint` did: bump it
-/// when either changes, which stages the sensor again.
 pub fn from_stack(
     hub: &crate::stack_pass::look::Held,
     s: &crate::settings::Settings,
@@ -94,13 +75,11 @@ pub fn from_stack(
     let rows_ground = Arc::clone(&ground);
     let rows: Rows = Arc::new(move |now| {
         let hub = hold(&rows_ground);
-        // gen3 stack.verdict(k, now, raw=True): every layer's row, the hub's from the look's held reading.
         Some(view::verdict(&hub, now).0)
     });
     let recent_s = s.num("sensors.hook_recent_s");
     let agree_pct = s.num("sensors.agree_pct");
     let mut checks = BTreeMap::new();
-    // gen3 check_hook_p99 + windows_hook_p99.
     {
         let hub = Arc::clone(&ground);
         checks.insert(
@@ -155,7 +134,6 @@ pub fn from_stack(
             },
         );
     }
-    // gen3 check_resident_read + windows_resident_read.
     {
         let hub = Arc::clone(&ground);
         checks.insert(
@@ -196,7 +174,6 @@ pub fn from_stack(
             },
         );
     }
-    // gen3 check_resident_growth (no `windows`: both methods read the one growth window).
     {
         let hub = Arc::clone(&ground);
         checks.insert(
@@ -247,8 +224,6 @@ pub fn from_stack(
             },
         );
     }
-    // gen3 check_call_cpu. The hub-cost watch (fleetd/hooks/hubcost.py) is not ported, so `watch` reads None and the
-    // check compares nothing until it is — as gen3's does with no watch in the process.
     {
         let hub = Arc::clone(&ground);
         checks.insert(
@@ -364,8 +339,6 @@ fn load(path: &std::path::Path) -> BTreeMap<String, Trust> {
     out
 }
 
-/// gen3 _judge: fold continuous evidence; the disagreement streak gates paging, never permission to trust. Readers of
-/// different windows that part reset the trust timer and break the streak; only one window builds it to `disagree`.
 #[allow(clippy::too_many_arguments)]
 fn judge(t: &mut Trust, agree: Option<bool>, said: &str, now: f64, stage_s: f64, min_looks: u64, streak: u64, max_gap_s: f64, one_window: bool) -> bool {
     let before = t.kept();
@@ -422,7 +395,6 @@ struct Sensors {
 }
 
 impl Sensors {
-    /// gen3 look: one walk of the stack, each item's reading and trust onto the board.
     fn look(&self, now: f64) {
         let s = &self.s;
         let look_s = s.num("stack.look_s");
@@ -513,7 +485,6 @@ impl Sensors {
         *hold(&self.board) = board;
     }
 
-    /// gen3 _publish_native: one snapshot the native door reads (`door.sensor_admit`); a failed write leaves the old one.
     fn publish(&self, board: &Board, raw: Option<&[LayerRow]>) {
         let lowest = |rows: Vec<LayerItems>| -> Value {
             rows.into_iter().filter(|(l, _, _)| l != "work").find_map(|(layer, title, items)| {
@@ -556,7 +527,6 @@ impl Sensors {
     }
 }
 
-/// gen3 lines: `fleet q sensors [--all]`.
 fn lines(board: &Board, checks: &BTreeMap<String, Check>, s: &crate::settings::Settings, now: f64, args: &[String]) -> Vec<String> {
     let Some(at) = board.at else {
         return vec![if s.flag("sensors.enabled") { "sensors: no look yet (the kernel's first pass has not run)" } else { "sensors: off (setting sensors.enabled)" }.into()];
@@ -606,8 +576,6 @@ fn lines(board: &Board, checks: &BTreeMap<String, Check>, s: &crate::settings::S
 struct Tick(Duration);
 
 impl Body for Tick {
-    /// gen3's tick only marks the look due; the look is its subscription, so it runs after this, on the reading this tick
-    /// asked for.
     fn run(&mut self, ctx: &mut Ctx) -> Outcome {
         ctx.wake_in(self.0);
         Outcome::Changed
@@ -638,8 +606,6 @@ impl Body for View {
     }
 }
 
-/// gen3 predicate + fire of `sensor-disagree`: each sensor newly in `disagree` opens `sensor/<sid>/<onset>` on the lead,
-/// discharged when the sensor reads the same two ways again on a fresh look.
 struct Disagree {
     sensors: Arc<Sensors>,
     opener: crate::Opener,
@@ -694,7 +660,6 @@ impl Body for Disagree {
     }
 }
 
-/// gen3 page (remedy `sensor-page`): a sealed ask to the lead while the sensor still disagrees on a fresh board.
 fn page(sensors: Arc<Sensors>, tell: crate::bnw::Tell) -> crate::kernel::RemedyFn {
     Box::new(move |b: &Breach| {
         let (seat, sid, at) = (b.args["seat"].as_str().unwrap_or(""), b.args["sensor"].as_str().unwrap_or(""), b.args["at"].as_i64().unwrap_or(0));
@@ -714,7 +679,6 @@ fn page(sensors: Arc<Sensors>, tell: crate::bnw::Tell) -> crate::kernel::RemedyF
         let say = format!("@{seat} sensor {sid} reads two ways that disagree since {}: {}. It reads unmeasured, is never red and fires no guidance until both agree for {} again, so fix the reading or its second check method. fleet q sensors",
             crate::health_passes::clock_hm(at as f64), t.why.as_deref().unwrap_or("?"), fleetd_infra::time::ago_words(sensors.s.num("sensors.stage_s")));
         drop(board);
-        // gen3 tags.ask: a sealed ask the seat's reader rings on by form, its sentence kept as the words.
         let esc = |v: &str| v.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;").replace('\'', "&#x27;");
         let until = fleetd_infra::time::UtcTimestamp::from_unix_parts(at, 0).map(|ts| ts.format_utc_seconds()).unwrap_or_default();
         let text = format!("<ask id=\"{}\" of=\"{}\" wants=\"{}\" until=\"{}\">{}</ask>", esc(b.id), esc(seat), esc(&format!("sensor-agrees:sensor:{sid}")), esc(&until), say.replace("</ask>", "&lt;/ask>"));
@@ -725,8 +689,6 @@ fn page(sensors: Arc<Sensors>, tell: crate::bnw::Tell) -> crate::kernel::RemedyF
     })
 }
 
-/// gen3 sensors.mount: the Tick, the look, the disagreement subscription, the page remedy and `fleet q sensors`. `lead`
-/// is the seat paged when `sensors.lead_seat` and `stack.lead_seat` are empty.
 pub fn mount(bones: &crate::Bones, rows: Rows, checks: BTreeMap<String, Check>, tell: crate::bnw::Tell, lead: &str) -> Result<Held, String> {
     let lead = lead.to_string();
     mount_led(bones, rows, checks, tell, Arc::new(move || Some(lead.clone())))

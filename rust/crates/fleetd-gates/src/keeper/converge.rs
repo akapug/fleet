@@ -1,8 +1,3 @@
-//! Convergence, revert proof pair, intent journalling, land-door push, revert memory,
-//! override detection (`land_runs.jsonl`), oversight demotion (`revert_level`), and reconciliation
-//! (gen3 `land/keeper.py`: `revert_pair`, `clean_end`, `proven_revert`, `remember_revert`,
-//! `revert_receipt`, `revert_log`, `log_revert`, `revert_level`, `undo_rows`, `overrides`,
-//! `converge`, `reconcile`).
 
 use super::conf::Conf;
 use super::landgate;
@@ -236,7 +231,6 @@ fn clean_end(ep: &mut Map<String, Value>, seen: &Map<String, Value>, tip: &str, 
     })
 }
 
-// --------------------------------------------------------------------------- revert memory (gen3 land/revert_memory.py)
 
 fn is_hex40_or_64(s: &str) -> bool {
     (s.len() == 40 || s.len() == 64) && s.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
@@ -712,7 +706,6 @@ enum PairOutcome {
     Conflict { why: String },
     UnreadRevert { sha: String, cured: JudgeSeen },
     NoCure { sha: String },
-    /// The revert clears the episode's reds but is red where the tip is not: never pushed (codex row 32f863df).
     AddsRed { sha: String, new: Vec<String> },
     Cures { sha: String, hosts: BTreeMap<String, String> },
 }
@@ -783,8 +776,6 @@ fn revert_pair(
     if tests.iter().any(|t| cured.red.contains(t)) {
         return Ok(PairOutcome::NoCure { sha });
     }
-    // Both sides of the pair read the same modules (on a gen5 tree, the whole land gate), so a red the revert has and
-    // the tip lacks is one the revert itself brings: it would push main from one red to another.
     let new: Vec<String> = cured.red.iter().filter(|t| !seen.red.contains(*t)).cloned().collect();
     if !new.is_empty() {
         return Ok(PairOutcome::AddsRed { sha, new });

@@ -1,5 +1,3 @@
-//! Gen5 port of Gen3 `cli_doctor.rs`, `doctor_seat.rs`, and `cli_session.rs:872-950`,
-//! re-exporting `doctor_estate` (13 estate checks) and `doctor_store` (corpus/prompt audit).
 
 use std::collections::BTreeMap;
 use std::fs::{self, OpenOptions};
@@ -28,7 +26,6 @@ pub const ESTATE_USAGE: &str =
     "usage: fleet doctor [--json]   (the estate's checks, then `fleet seat doctor` over every expected seat)";
 pub const SESSION_DOCTOR_USAGE: &str = "usage: fleet session doctor <sid-prefix>";
 
-/// Exact five fields of Gen3 `fleetd/seats/doctor.py:Check` and `cli_doctor.rs:Check`.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Check {
     pub name: String,
@@ -36,9 +33,7 @@ pub struct Check {
     pub detail: String,
     pub remedy: String,
     pub would_do: Option<String>,
-    /// The stable CLASS of `remedy` where its text varies with its subject (a seat name, a folder). The
-    /// one-name-one-remedy rule compares this class when it is set, so two seats' absent-worktree faults are one cure
-    /// class and not two. Not part of gen3's five-field JSON (`#[serde(skip)]`), and empty means "the text is the class".
+    /// The stable CLASS of `remedy` where its text varies with its subject (a seat name, a folder).
     #[serde(skip)]
     pub remedy_kind: String,
 }
@@ -81,7 +76,6 @@ impl Check {
     }
 }
 
-/// Seat doctor facts matching Gen3 `doctor_seat.rs` and blackbox teeth `69c6886884b5` & `ffe7af9190cd`.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct SeatFacts {
     #[serde(default)]
@@ -112,7 +106,6 @@ pub struct SeatFacts {
     pub state_reason: Option<String>,
 }
 
-/// Exact Gen3 `doctor_seat.rs::waiter` preserving BOTH `69c6886884b5` and `ffe7af9190cd` teeth.
 pub fn seat_waiter_check(facts: &SeatFacts) -> Check {
     let program_read = !facts.retired && !facts.archived;
     let turn = facts.turn.as_deref();
@@ -189,7 +182,6 @@ pub fn check_seat(seat: &str, facts: &SeatFacts) -> Vec<Check> {
     guard_check_names(out)
 }
 
-/// The folder a seat's record names, and whether it is on disk (gen3 doctor.py `_record`).
 pub fn worktree_check(seat: &str, tree: Option<&str>) -> Check {
     let resume = format!("`fleet seat resume {seat} --cwd DIR` starts it in one");
     match tree.filter(|s| !s.is_empty()) {
@@ -201,9 +193,6 @@ pub fn worktree_check(seat: &str, tree: Option<&str>) -> Check {
     }
 }
 
-/// gen3's checks on a seat with a record (doctor.py `Doctor.checks`) that the installed doctor does not make, in gen3's
-/// order. A card names them as not run, so "no fault" is never read as covering them; wiring one up takes it out here.
-/// [`render_doctor`] leaves out a name that did run or that `seatdoctor.retired_mechanisms` retires.
 pub const UNBUILT_SEAT_CHECKS: [&str; 18] = [
     "state", "boot brief", "waiter", "hooks", "roster", "launch env", "proxy", "hook pin", "mcp", "hook paths",
     "permission rules", "settings", "permission mode", "effort", "unanswered hooks", "skills", "saved session", "harness",
@@ -239,9 +228,7 @@ pub fn exemption_check(seat: &str, read: &Result<fleetd_seats::exemptions::Readi
     }
 }
 
-/// The near-ended seat words naming `seat` (`fleetd_seats::exemptions` TimedWord): a word whose end passed within
-/// seats.expired_word_lookback_days is a FAULT (it grants nothing now: the paid Devin seat's cap of 6 lapsed 12-10 and
-/// held it to 1 lane for 2 days unseen, meta e947c9cd); one ending within seats.expiring_word_notice_h is ok, listed.
+/// The near-ended seat words naming `seat` (`fleetd_seats::exemptions` TimedWord): a word whose end passed within seats.expired_word_lookback_days is a FAULT; one ending within seats.expiring_word_notice_h is ok, listed.
 pub fn timed_words_check(seat: &str, read: &Result<fleetd_seats::exemptions::Reading, String>) -> Check {
     const NAME: &str = "timed words";
     let all = match read {
@@ -275,17 +262,11 @@ pub type Projects = Result<Option<Map<String, Value>>, String>;
 /// The one cure class under the `project` name: both its faults name the seat and the project to file it under.
 const PROJECT_REMEDY: &str = "seat set --project";
 
-/// Whether one project's registered path holds the other's, or is the same folder (gen3 doctor.py `_related`): an umbrella
-/// folder and the repository in it are one place under two names. A path either side cannot name answers false.
 fn related(one: &str, other: &str, projects: &Map<String, Value>) -> bool {
     let path = |name: &str| projects.get(name).and_then(|p| p.get("path")).and_then(Value::as_str).filter(|p| !p.is_empty()).map(Path::new);
     matches!((path(one), path(other)), (Some(a), Some(b)) if a.starts_with(b) || b.starts_with(a))
 }
 
-/// The project check (gen3 doctor.py `_project`, task/12273 and 7c28d0eee3): the project the seat's record names beside
-/// the one its worktree is in. FAULT when the two are disjoint; ok when they agree or one's path holds the other's; n/a
-/// when a side is unset or no project claims the worktree; UNKNOWN when the registry does not read.
-///
 /// UNSET IS UNFEEDABLE FOR A RUNNING BUILD SLOT: the idle-seat wake reads the record's project as the seat's only scope,
 /// so a running worker (role `worker` or unrecorded) with none is offered no row however long it idles. That is a FAULT
 /// naming its worktree's project when the registry derives one, never a guessed name. `running` is asked only for a seat
@@ -335,16 +316,12 @@ pub fn project_check(seat: &str, record: &Map<String, Value>, running: &dyn Fn()
 /// the text, is what two seats' faults share.
 const WORKTREE_REMEDY: &str = "worktree resume";
 
-/// The check name for an absent `skills` link in a seat home (gen3 `fleetd/seats/doctor.py:skills_link`).
 pub const SKILLS_MISSING_NAME: &str = "seat home missing skills link";
-/// The check name for an existing `skills` leaf that does not resolve to the canonical hub (`542fd939189c`).
 pub const SKILLS_ELSEWHERE_NAME: &str = "seat home skills link points elsewhere";
 const SKILLS_MISSING_REMEDY: &str = "the existing census owner may create only the absent skills symlink";
 const SKILLS_VENDOR_RELINK_REMEDY: &str = "`fleet skills sync --apply` links it to the hub";
 const SKILLS_USER_RELINK_REMEDY: &str = "`fleet skills sync --apply` relinks it to the hub; needs user";
 
-/// Resolve the canonical skills hub directory from `FLEET_SKILLS_CANONICAL` / `MELD_SKILLS_CANONICAL`,
-/// else `<fab_global>/registry-authored.json` `host.skills_canonical` (gen3 `skillhub.py:hub`).
 pub fn read_skills_hub(fab_global: Option<&Path>) -> Result<Option<PathBuf>, String> {
     let canon = |raw: &str| {
         let expanded = crate::gc_retain::expand_user(raw.trim());
@@ -426,9 +403,6 @@ fn resolve_skills_home(
     }
 }
 
-/// Check a seat record's `skills` link against the canonical skills hub (gen3 `seats/doctor.py:skills_link`
-/// + `seatconfig.py:seat_skills_link`, hotfix `542fd939189c` / `989adbc8d611`).
-///
 /// Distinguishes:
 /// - absent `skills` leaf -> `FAULT` named [`SKILLS_MISSING_NAME`] with the create-only remedy;
 /// - existing leaf pointing elsewhere / noncanonical -> named [`SKILLS_ELSEWHERE_NAME`]: `FAULT`
@@ -513,10 +487,6 @@ pub struct RemedyConflict {
 }
 
 /// The FAULT-bearing names whose checks answer two DIFFERENT remedies. PURE.
-///
-/// One check name is one remedy class (gen5 defect row 4; gen3 `542fd939`): the wrong-link fault and the missing-link
-/// fault shared a name, so the census offered the create-only owner seats whose skills leaf LEADS ELSEWHERE and the
-/// relink never ran.
 ///
 /// Only FAULTs are compared, because only FAULTs are what the census bins and runs (an OK, n/a or UNKNOWN reading's
 /// advice is not a cure). The identity compared is the check's stable `remedy_kind` where it names one, so a remedy
@@ -621,16 +591,10 @@ fn check_lines(subject: &str, checks: &[Check]) -> Vec<String> {
     lines
 }
 
-/// Render `fleet doctor` / `fleet seat doctor` output matching Gen3 `cli_doctor.rs::render`. A check named in `retired`
-/// (`seatdoctor.retired_mechanisms`) watches a mechanism the fleet retired: it is not shown and counts no fault.
-///
 /// This is the COMMON assembled-check boundary: both installed read paths (`fleet doctor`, `fleet seat doctor`) hand
 /// their seats and estate here, so the one-name-one-remedy rule is held over the whole assembled set, not merely
 /// inside one seat's or the estate's own assembly. A breach renders as its own `doctor check names` FAULT rather than
 /// a lost cure.
-///
-/// The count is of the checks that ran: a seat whose record read owes every check gen3 makes, so the card names the
-/// [`UNBUILT_SEAT_CHECKS`] beside it (12-15: "0 fault(s)" over 4 checks of 21 read as a clean seat).
 pub fn render_doctor(
     seats: &[(String, Vec<Check>)],
     estate: Option<&[Check]>,
@@ -676,7 +640,6 @@ pub fn render_doctor(
         .iter()
         .map(|(seat, checks)| (seat.clone(), serde_json::to_value(checks).unwrap_or(Value::Null)))
         .collect();
-    // A seat with no record, or one that does not read, gets that one check from gen3 too: its card owes no others.
     let recorded = seats.iter().any(|(_, rows)| !rows.iter().all(|c| c.name == "record"));
     let ran = |name: &str| seats.iter().any(|(_, rows)| rows.iter().any(|c| c.name == name)) || retired.iter().any(|r| r == name);
     let not_run: Vec<&str> = UNBUILT_SEAT_CHECKS.into_iter().filter(|name| recorded && !ran(name)).collect();
@@ -731,7 +694,6 @@ pub enum CvRun {
     },
 }
 
-/// One bounded cv call (gen3 `subprocess.run([cv_exe] + args, timeout=sessions.cv_timeout_s)`).
 pub fn run_cv(cv_bin: &str, args: &[&str], timeout: Duration) -> CvRun {
     let mut cmd = Command::new(cv_bin);
     cmd.args(args);
@@ -743,14 +705,11 @@ pub fn run_cv(cv_bin: &str, args: &[&str], timeout: Duration) -> CvRun {
     }
 }
 
-/// gen3 sessions/catalog.py CV_CLAUSE: the one line a cv-backed command prints when cv is missing.
 pub const CV_CLAUSE: &str = "cv is not installed — it installs from github.com/emberian/cv";
 
 use crate::py_g;
 use fleetd_infra::json::truthy_opt as value_truthy;
 
-/// gen3 sessions/catalog.py `resolve` over `rows` (one `cv ls --json`): the catalog row `sid` names, exactly or as the one
-/// row its prefix matches, or the sentence why not.
 fn resolve_session<R: Fn(&[&str]) -> CvRun>(sid: &str, timeout_s: f64, cv: &R) -> Result<String, String> {
     let sid = sid.trim();
     if sid.chars().count() < 6 {
@@ -788,8 +747,6 @@ fn resolve_session<R: Fn(&[&str]) -> CvRun>(sid: &str, timeout_s: f64, cv: &R) -
     }
 }
 
-/// `fleet session doctor <sid-prefix>` as gen3 sessions/verbs.py answers it: resolve the prefix through cv's catalog, then
-/// one `cv doctor <sid> --json`. `cv` runs one cv call with the words after the program.
 pub fn serve_session_doctor<R>(args: &[&str], timeout_s: f64, cv: R) -> CommandOutput
 where
     R: Fn(&[&str]) -> CvRun,

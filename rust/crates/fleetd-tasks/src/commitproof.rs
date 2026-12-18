@@ -1,27 +1,8 @@
-//! The commit-citation door: gen3 fleetd/commitproof.py and the `commit_proof` seam in fleetd/taskverbs.py. A close or an
-//! observation that cites a commit names a PROOF a door can check, not a sentence a text filter refuses. The token is
-//! resolved to a commit in the row's repository and must be an ancestor of the trunk. A strict close also requires a
-//! named path hit or evidence the recorded lane authored that very commit. Only observations retain the task/13128
-//! message exception. A citation that does not verify is REFUSED with the reason, never accepted on trust.
-//!
-//! WHICH REPOSITORY. The row's tagged project's registered checkout (`<state root>/registry.json`) and its declared extra
-//! repos (`tasks.commit_proof.extra_repos`, each `<repo>@<branch>`, read from the project's own `<root>/<project>/
-//! settings.json` and the registry record as gen3 does), read in that order; a caller's `cwd` is asked first
-//! only when it is one of those (a lane worktree shares its repository's object store, so a lane sees the trunk its land
-//! pushed to), never merely because the caller stands in it (the 12-01 census: a `fleet` row whose registered folder no
-//! longer exists closed on another project's commit because the caller's cwd was the one repository asked). A row naming
-//! no project may prove in a seat's registered checkouts, each against its own trunk.
-//!
 //! `--repo DIR` (the lane this lands names it): an audited override. A row whose project tag points at one checkout while
 //! the commit lives in a second (a `fleet` row, `fleet` registered at a folder that is not the one the commit was made in)
 //! cannot be proven from the tag alone; the operator passes `--repo` and the door proves the citation THERE, in that
 //! checkout's own trunk, and every other check still stands. It is checked before the project's repos, so the override is
 //! the first and often only lookup, and the refusal names it.
-//!
-//! THE TRUNK IS THE LAND'S OWN ANSWER, `Repo::trunk_ref` (gen3 land/revert.py trunk_ref, the one copy the keeper and the
-//! reverts share): the declared trunk, else the undeclared repository's own (main, else origin/HEAD, else master). A
-//! repository that declares no trunk gets that same answer, never a fallback invented here. A declared extra repo reads its
-//! own configured branch, as gen3 `_branch_trunk` does.
 
 use crate::git::{Git, How, Ran};
 use crate::record::{s, Row};
@@ -31,22 +12,14 @@ use crate::{kept::Kept, vcs::Caps};
 use serde_json::Value;
 use std::path::{Path, PathBuf};
 
-/// gen3 EXTRA_REPOS_KEY: the fab setting naming declared extra repos as `<repo>@<branch>` words.
 pub(crate) const EXTRA_REPOS_KEY: &str = "tasks.commit_proof.extra_repos";
 
-/// gen5 LANE_REPOS_KEY: `<prefix>=<repo>[@<branch>]` mappings from lane prefix to candidate repo.
 pub(crate) const LANE_REPOS_KEY: &str = "tasks.commit_proof.lane_repos";
 
-/// The accepted form, said in every refusal so a seat never has to guess the wording (gen3 ACCEPTED).
 const ACCEPTED: &str = "A close citing a commit is accepted when every sha it names is a commit on the trunk (`git merge-base --is-ancestor <sha> <trunk>`), and, when the row names a path, the commit touches it.";
 
-/// The words of the refusal for a citation no asked repository holds (gen3 UNHELD): the door appends its retag line to
-/// exactly this one.
 const UNHELD: &str = "could not be checked in any repository";
 
-/// gen3 PATH_REF: a ref that names a repo-relative path a commit touches (a slash, no scheme, no leading `/` or `~`, a
-/// final segment with an extension). Deliberately narrow: a ref misread as a path would refuse a real close, so it errs
-/// toward naming no path, and the check is skipped, never wrong.
 fn path_ref(text: &str) -> bool {
     let b = text.as_bytes();
     if b.is_empty() || b[0] == b'/' || b[0] == b'~' || text.contains("://") {
@@ -63,7 +36,6 @@ fn path_ref(text: &str) -> bool {
             .all(|seg| !seg.is_empty() && seg.bytes().all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-' | b'.')))
 }
 
-/// gen3 named_paths: the repo-relative paths a row names in its `refs`, in order, each once.
 pub(crate) fn named_paths(row: &Row) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     for r in row.get("refs").and_then(Value::as_array).into_iter().flatten() {
@@ -231,7 +203,7 @@ fn bare_lane(raw: &str, require_prefix: bool) -> Option<String> {
 }
 
 /// Bare lane names declared on the task row (`lane`, `branch`, or `lane/*` entries in `refs`).
-fn row_lanes(row: &Row) -> Vec<String> {
+pub(crate) fn row_lanes(row: &Row) -> Vec<String> {
     let mut out = Vec::new();
     let mut add = |name: Option<String>| {
         if let Some(n) = name {
@@ -270,7 +242,6 @@ pub(crate) fn has_close_scope(row: &Row) -> bool {
     !paths.is_empty() || !lanes.is_empty()
 }
 
-/// Bare lane names in `checkout`'s git config bound to `row_id` via `branch.lane/<name>.fabTask` (or `helmTask`).
 fn git_config_task_lanes(checkout: &Path, row_id: &str) -> Vec<String> {
     let Some((_, common)) = vcs::common_of(checkout) else { return Vec::new() };
     crate::paused::lane_bindings(&common)
@@ -399,12 +370,10 @@ fn lane_prefix_repos(
     out
 }
 
-/// gen3 checkout: the checkout `project` is registered at, when its `path` is a directory.
 fn checkout(projects: &serde_json::Map<String, Value>, project: &str) -> Option<PathBuf> {
     projects.get(project).and_then(|r| r.get("path")).and_then(Value::as_str).map(PathBuf::from).filter(|p| p.is_dir())
 }
 
-/// gen3 _registered_checkouts: the seat's registered project checkouts, in key order, that are directories.
 fn registered_checkouts(projects: &serde_json::Map<String, Value>) -> Vec<PathBuf> {
     let mut keys: Vec<&String> = projects.keys().collect();
     keys.sort();
@@ -414,9 +383,6 @@ fn registered_checkouts(projects: &serde_json::Map<String, Value>) -> Vec<PathBu
         .collect()
 }
 
-/// gen3 extra_repos: `tasks.commit_proof.extra_repos` (read from the project's own `<root>/<project>/settings.json`, as gen3
-/// `_project_setting_extra_repos` does) plus the registry record's own `extra_repos`, each `<repo>@<branch>`, resolved
-/// against the registry and disk into `(checkout, branch)` pairs.
 fn extra_repos(
     root: &Path,
     projects: &serde_json::Map<String, Value>,
@@ -458,7 +424,7 @@ fn project_setting_list(root: &Path, project: &str, key: &str) -> Vec<String> {
 /// Resolve the fab home for `root`, honoring `tasks.fab_home` (`st.union_fab_home`) when set and otherwise matching
 /// `SettingsDuty::new(root)` (`fleetd_infra::fabhome::for_global(root)`), so sandboxed fronts and isolated tests stay
 /// inside their own fab home instead of reading process-global `$HOME/.fab`.
-fn fab_home_for(root: &Path, union_fab_home: &str) -> PathBuf {
+pub(crate) fn fab_home_for(root: &Path, union_fab_home: &str) -> PathBuf {
     fab_home_for_in(root, union_fab_home, &fleetd_infra::fabhome::process_env)
 }
 
@@ -508,8 +474,6 @@ fn project_setting_list_under(root: &Path, project: &str, key: &str) -> Vec<Stri
     }
 }
 
-/// gen3 _resolve_extra_repo: a `<repo>` spec (`~/path`, `/path`, a registry key or name, or a `org/repo` beside the
-/// primary checkout) to a local checkout directory, or None.
 fn resolve_extra_repo(projects: &serde_json::Map<String, Value>, spec: &str, primary: Option<&Path>) -> Option<PathBuf> {
     let expanded = if let Some(rest) = spec.strip_prefix("~/") {
         let rel = Path::new(rest);
@@ -575,9 +539,7 @@ fn resolve_extra_repo(projects: &serde_json::Map<String, Value>, spec: &str, pri
     None
 }
 
-/// The registry's `projects` object (an absent registry has none), through the front's file link when the root is a
-/// front's (fleetd_infra::fs::shared_target). A registry that is there and does not read is Err naming why: it adds no
-/// checkout (never a verified citation), as gen3 reads it, and the door's refusal says so instead of reading it empty.
+/// The registry's `projects` object (an absent registry has none), through the front's file link when the root is a front's (fleetd_infra::fs::shared_target).
 fn read_projects(root: &Path) -> Result<serde_json::Map<String, Value>, String> {
     let named = root.join("registry.json");
     let bytes = match fleetd_infra::fs::shared_target(&named).and_then(|p| crate::custody::read_no_follow(&p)) {
@@ -592,8 +554,7 @@ fn read_projects(root: &Path) -> Result<serde_json::Map<String, Value>, String> 
     }
 }
 
-/// Whether two checkouts are the same repository: the same real path, or the same shared git common dir (a lane worktree
-/// and its main share one). gen3 `_same_repo`.
+/// Whether two checkouts are the same repository: the same real path, or the same shared git common dir (a lane worktree and its main share one).
 fn same_repo(a: &Path, b: &Path, branch_a: &Option<String>, branch_b: &Option<String>) -> bool {
     if branch_a != branch_b {
         return false;
@@ -611,8 +572,6 @@ fn real(p: &Path) -> PathBuf {
     std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf())
 }
 
-/// What a verified citation leaves on the row (gen3 `prove`'s detail): the first sha, every sha, the trunk ref and its tip,
-/// the checkout, and the row's paths the commit(s) touched.
 pub(crate) fn proved(sha: String, shas: Vec<String>, trunk: String, trunk_sha: String, repo: PathBuf, paths: Vec<String>) -> Value {
     serde_json::json!({
         "sha": sha, "shas": shas, "trunk": trunk, "trunk_sha": trunk_sha,
@@ -628,7 +587,6 @@ enum Fit<'a> {
     LeadReview,
 }
 
-/// gen3 commitproof.prove: every citation must verify in the same repository.
 fn prove(tokens: &[String], repos: &[Where], paths: &[String], fit: Fit<'_>, git: &Git) -> Result<Option<Value>, String> {
     let accepted = match fit {
         Fit::Observation(_) => ACCEPTED,
@@ -654,8 +612,6 @@ enum Verdict {
     NoObject(String),
 }
 
-/// gen3 _prove_in: one repository's answer. `NoObject` means it cannot answer (not a checkout, or no such object), so the
-/// caller tries the next; `Refused` means it answered and the claim is false.
 fn prove_in(repo: &Path, tokens: &[String], paths: &[String], branch: Option<&str>, fit: &Fit<'_>, git: &Git) -> Verdict {
     let mut shas: Vec<(String, String)> = Vec::new();
     for token in tokens {
@@ -771,7 +727,6 @@ fn lane_authorship(repo: &Path, lanes: &[String], shas: &[(String, String)], git
     hits
 }
 
-/// gen3 _resolve: the commit `token` names in `repo`, or the reason it names none.
 fn resolve(repo: &Path, token: &str, git: &Git) -> Result<String, String> {
     let spec = format!("{token}^{{commit}}");
     let ran = git.call(repo, &["rev-parse", "--verify", "-q", &spec], How { unset: &SELECTION_ENV, ..How::default() });
@@ -783,7 +738,6 @@ fn resolve(repo: &Path, token: &str, git: &Git) -> Result<String, String> {
     }
 }
 
-/// gen3 _trunk: the trunk this repository lands to and its tip now, as `(ref, sha)`, or why it does not read.
 fn trunk(repo: &Path, git: &Git) -> Result<(String, String), String> {
     let mut kept = Kept::new(crate::kept::Bounds { buffer: 0, watch_max: 0, kept_for: std::time::Duration::ZERO, kept_bytes: 0, file_bytes: 0 });
     let Some((_, common)) = vcs::common_of(repo) else {
@@ -802,7 +756,6 @@ fn trunk(repo: &Path, git: &Git) -> Result<(String, String), String> {
     }
 }
 
-/// gen3 _branch_trunk: a declared extra repo's configured trunk branch and its tip.
 fn branch_trunk(repo: &Path, branch: &str, git: &Git) -> Result<(String, String), String> {
     let branch = branch.trim();
     if branch.is_empty() {
@@ -826,8 +779,6 @@ fn branch_trunk(repo: &Path, branch: &str, git: &Git) -> Result<(String, String)
     Err(format!("the declared trunk {branch} does not read here: {}", said(&last.1)))
 }
 
-/// gen3 _touched: the files `sha` changed, read against its first parent so a land's merge commit answers with what the
-/// land brought to the trunk rather than nothing, or the reason the read does not answer.
 fn touched_files(repo: &Path, sha: &str, strict: bool, git: &Git) -> Result<Vec<String>, String> {
     let how = How { unset: &SELECTION_ENV, ..How::default() };
     let ran = if strict {
@@ -847,24 +798,20 @@ fn touched_files(repo: &Path, sha: &str, strict: bool, git: &Git) -> Result<Vec<
     Ok(ran.out.lines().map(str::trim).filter(|l| !l.is_empty()).map(str::to_owned).collect())
 }
 
-/// gen3 _commit_message_cites: True when `sha`'s commit message contains the row's own id (a whole `task/NNNN` token).
 fn message_cites(repo: &Path, sha: &str, row_id: &str, git: &Git) -> bool {
     let ran = git.call(repo, &["log", "-1", "--format=%B", sha], How { unset: &SELECTION_ENV, ..How::default() });
     if ran.code != 0 {
         return false;
     }
-    // The id as a whole token: task/1312 is not cited by a message naming task/13128.
     ran.out
         .split(|c: char| !(c.is_alphanumeric() || c == '/' || c == '_' || c == '-'))
         .any(|tok| tok == row_id)
 }
 
-/// A full object id, sha1 or sha256 (gen3 SHA).
 fn full_sha(s: &str) -> bool {
     (s.len() == 40 || s.len() == 64) && s.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
-/// gen3 land.reads.said: what a failed git call said, its own words first, else its exit.
 fn said(ran: &Ran) -> String {
     let first = ran.err.lines().map(str::trim).find(|l| !l.is_empty()).or_else(|| {
         let o = ran.out.trim();
@@ -876,7 +823,6 @@ fn said(ran: &Ran) -> String {
     }
 }
 
-/// The row's tagged project (gen3 taskrows.tagged_project): its `about`, else its `project`; untagged is None.
 fn tagged_project(row: &Row) -> Option<String> {
     for key in ["about", "project"] {
         let v = s(row, key);
@@ -893,9 +839,6 @@ pub(crate) enum Purpose {
     LeadReview,
 }
 
-/// The door over one write: gen3 taskverbs.commit_proof. `Ok(Some(record))` when every cited commit verifies,
-/// `Ok(None)` when the note cites none, `Err(why)` naming the token and reason when one does not (with the retag hint for a
-/// named project no repository of which holds the citation).
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn commit_proof(
     root: &Path,
@@ -948,6 +891,11 @@ pub(crate) fn commit_proof(
                     " {rid} is tagged {project}, and a commit only another project's repository holds proves that project's row, not this one: retag it with `fab task update {rid} --project NAME --because TEXT`, declare the repository in {EXTRA_REPOS_KEY} for {project}, or pass --repo DIR naming the checkout the commit lives in."
                 ));
             }
+            if text::cites_bare_sha(note) {
+                why.push_str(
+                    " If a hex here is a chat message id rather than a commit, cite it typed as `chat:ID` (e.g. `chat:9544ecae7b5f`), which the door does not read as a commit.",
+                );
+            }
             Err(why)
         }
     }
@@ -974,22 +922,22 @@ fn override_declared_extra_repo_resolves_like_a_root_declared_one() {
     let fab_home = sandbox.join(".fab");
     let fake_home = outer.join("host-home");
     let host_fab = fake_home.join(".fab");
-    let gen3 = outer.join("fleet-rebuild");
-    let gen5 = outer.join("fleet-gen5");
+    let prior = outer.join("fleet-main");
+    let current = outer.join("fleet");
     let poison = outer.join("host-poison");
-    for d in [&root, &fab_home, &host_fab, &gen3, &gen5, &poison] {
+    for d in [&root, &fab_home, &host_fab, &prior, &current, &poison] {
         std::fs::create_dir_all(d).unwrap();
     }
     let reg = serde_json::json!({
         "version": 1,
         "projects": {
-            "fleet-rebuild": {"name": "fleet-rebuild", "path": gen3.display().to_string()},
-            "fleet-gen5": {"name": "fleet-gen5", "path": gen5.display().to_string()},
+            "fleet-main": {"name": "fleet-main", "path": prior.display().to_string()},
+            "fleet": {"name": "fleet", "path": current.display().to_string()},
             "host-poison": {"name": "host-poison", "path": poison.display().to_string()}
         }
     });
     std::fs::write(root.join("registry.json"), serde_json::to_vec(&reg).unwrap()).unwrap();
-    let row: Row = serde_json::json!({"id": "task/13821", "about": "fleet-rebuild"})
+    let row: Row = serde_json::json!({"id": "task/23821", "about": "fleet-main"})
         .as_object()
         .unwrap()
         .clone();
@@ -1000,7 +948,7 @@ fn override_declared_extra_repo_resolves_like_a_root_declared_one() {
         EXTRA_REPOS_KEY,
         val::Value::Array(vec![val::Value::Str("host-poison@main".to_owned())]),
         "seat-a",
-        &SetOpts { project: Some("fleet-rebuild"), because: "host poison fixture", ..Default::default() },
+        &SetOpts { project: Some("fleet-main"), because: "host poison fixture", ..Default::default() },
         &|_| Ok(()),
     );
     assert!(matches!(poison_write, WriteResult::Wrote { .. }), "{poison_write:?}");
@@ -1023,32 +971,32 @@ fn override_declared_extra_repo_resolves_like_a_root_declared_one() {
         "explicit tasks.fab_home (union_fab_home) must take precedence over env FAB_HOME"
     );
     let (clean_repos, unread) =
-        project_repos(&root, &resolved_fab, &row, Some("fleet-rebuild"), None, None, "chat/.claims.json", &[]);
+        project_repos(&root, &resolved_fab, &row, Some("fleet-main"), None, None, "chat/.claims.json", &[]);
     assert!(unread.is_none(), "{unread:?}");
     let clean_paths: Vec<&Path> = clean_repos.iter().map(|w| w.path.as_path()).collect();
-    assert_eq!(clean_paths, vec![gen3.as_path()], "host $HOME/.fab override must not leak: {clean_paths:?}");
+    assert_eq!(clean_paths, vec![prior.as_path()], "host $HOME/.fab override must not leak: {clean_paths:?}");
 
     // (a) Active project override written through the real settings door resolves through `project_repos`.
     let fab = Product::fab(&resolved_fab, Some(&root), Catalog::shipped_fab());
     let wrote = fab.set_key(
         EXTRA_REPOS_KEY,
         val::Value::Array(vec![
-            val::Value::Str("fleet-gen5@main".to_owned()),
+            val::Value::Str("fleet@main".to_owned()),
             val::Value::Str("nosuchrepo@main".to_owned()),
         ]),
         "seat-a",
-        &SetOpts { project: Some("fleet-rebuild"), because: "declare gen5 checkout", ..Default::default() },
+        &SetOpts { project: Some("fleet-main"), because: "declare current checkout", ..Default::default() },
         &|_| Ok(()),
     );
     assert!(matches!(wrote, WriteResult::Wrote { .. }), "{wrote:?}");
     let (active_repos, _) =
-        project_repos(&root, &resolved_fab, &row, Some("fleet-rebuild"), None, None, "chat/.claims.json", &[]);
+        project_repos(&root, &resolved_fab, &row, Some("fleet-main"), None, None, "chat/.claims.json", &[]);
     let active_pairs: Vec<(&Path, Option<&str>)> =
         active_repos.iter().map(|w| (w.path.as_path(), w.branch.as_deref())).collect();
     assert_eq!(
         active_pairs,
-        vec![(gen3.as_path(), None), (gen5.as_path(), Some("main"))],
-        "active project override must resolve gen5@main and ignore unresolvable specs: {active_pairs:?}"
+        vec![(prior.as_path(), None), (current.as_path(), Some("main"))],
+        "active project override must resolve current@main and ignore unresolvable specs: {active_pairs:?}"
     );
 
     // (b) Expired `--until` project override MUST NOT resolve (fails if raw-reading doc.get instead of Product::lookup).
@@ -1057,11 +1005,11 @@ fn override_declared_extra_repo_resolves_like_a_root_declared_one() {
     let timed_product = Product::fab(&timed_fab, Some(&root), Catalog::shipped_fab());
     let timed_write = timed_product.set_key(
         EXTRA_REPOS_KEY,
-        val::Value::Array(vec![val::Value::Str("fleet-gen5@main".to_owned())]),
+        val::Value::Array(vec![val::Value::Str("fleet@main".to_owned())]),
         "seat-a",
         &SetOpts {
-            project: Some("fleet-rebuild"),
-            because: "temporary gen5 extra repo",
+            project: Some("fleet-main"),
+            because: "temporary current extra repo",
             until: Some("1h"),
             ..Default::default()
         },
@@ -1069,20 +1017,20 @@ fn override_declared_extra_repo_resolves_like_a_root_declared_one() {
     );
     assert!(matches!(timed_write, WriteResult::Wrote { .. }), "{timed_write:?}");
     let (live_timed, _) =
-        project_repos(&root, &timed_fab, &row, Some("fleet-rebuild"), None, None, "chat/.claims.json", &[]);
+        project_repos(&root, &timed_fab, &row, Some("fleet-main"), None, None, "chat/.claims.json", &[]);
     assert!(
-        live_timed.iter().any(|w| w.path == gen5 && w.branch.as_deref() == Some("main")),
+        live_timed.iter().any(|w| w.path == current && w.branch.as_deref() == Some("main")),
         "unexpired --until override must resolve"
     );
-    let ovr_path = timed_product.project_override_path("fleet-rebuild").unwrap();
+    let ovr_path = timed_product.project_override_path("fleet-main").unwrap();
     let mut ovr_doc: Value = serde_json::from_slice(&std::fs::read(&ovr_path).unwrap()).unwrap();
     ovr_doc[timed::RECORDS][EXTRA_REPOS_KEY]["until"] = serde_json::json!(1_577_836_800.0);
     std::fs::write(&ovr_path, serde_json::to_vec(&ovr_doc).unwrap()).unwrap();
     let (expired_repos, _) =
-        project_repos(&root, &timed_fab, &row, Some("fleet-rebuild"), None, None, "chat/.claims.json", &[]);
+        project_repos(&root, &timed_fab, &row, Some("fleet-main"), None, None, "chat/.claims.json", &[]);
     assert!(
-        !expired_repos.iter().any(|w| w.path == gen5),
-        "expired --until override must NOT resolve gen5: {:?}",
+        !expired_repos.iter().any(|w| w.path == current),
+        "expired --until override must NOT resolve current: {:?}",
         expired_repos.iter().map(|w| &w.path).collect::<Vec<_>>()
     );
 
@@ -1092,48 +1040,48 @@ fn override_declared_extra_repo_resolves_like_a_root_declared_one() {
     let fallback_product = Product::fab(&host_fallback_fab, Some(&root), Catalog::shipped_fab());
     let host_wrote = fallback_product.set_key(
         EXTRA_REPOS_KEY,
-        val::Value::Array(vec![val::Value::Str("fleet-gen5@main".to_owned())]),
+        val::Value::Array(vec![val::Value::Str("fleet@main".to_owned())]),
         "seat-a",
         &SetOpts { project: None, because: "host-level extra repo fallback", ..Default::default() },
         &|_| Ok(()),
     );
     assert!(matches!(host_wrote, WriteResult::Wrote { .. }), "{host_wrote:?}");
     let (fallback_repos, _) =
-        project_repos(&root, &host_fallback_fab, &row, Some("fleet-rebuild"), None, None, "chat/.claims.json", &[]);
+        project_repos(&root, &host_fallback_fab, &row, Some("fleet-main"), None, None, "chat/.claims.json", &[]);
     assert!(
-        fallback_repos.iter().any(|w| w.path == gen5 && w.branch.as_deref() == Some("main")),
+        fallback_repos.iter().any(|w| w.path == current && w.branch.as_deref() == Some("main")),
         "host-level fab override must resolve when no project override is set"
     );
     let lane_wrote = fallback_product.set_key(
         LANE_REPOS_KEY,
-        val::Value::Array(vec![val::Value::Str("lane/gen5-=fleet-gen5".to_owned())]),
+        val::Value::Array(vec![val::Value::Str("lane/current-=fleet".to_owned())]),
         "seat-a",
-        &SetOpts { project: Some("fleet-rebuild"), because: "project-scoped lane_repos override", ..Default::default() },
+        &SetOpts { project: Some("fleet-main"), because: "project-scoped lane_repos override", ..Default::default() },
         &|_| Ok(()),
     );
     assert!(matches!(lane_wrote, WriteResult::Wrote { .. }), "{lane_wrote:?}");
-    let lane_row: Row = serde_json::json!({"id": "task/13822", "about": "fleet-rebuild", "lane": "gen5-cure"})
+    let lane_row: Row = serde_json::json!({"id": "task/23822", "about": "fleet-main", "lane": "current-cure"})
         .as_object()
         .unwrap()
         .clone();
     let (lane_repos, _) =
-        project_repos(&root, &host_fallback_fab, &lane_row, Some("fleet-rebuild"), None, None, "chat/.claims.json", &[]);
+        project_repos(&root, &host_fallback_fab, &lane_row, Some("fleet-main"), None, None, "chat/.claims.json", &[]);
     assert!(
-        lane_repos.iter().any(|w| w.path == gen5 && w.branch.is_none()),
-        "project-scoped lane_repos fab override must resolve gen5 for matching lane"
+        lane_repos.iter().any(|w| w.path == current && w.branch.is_none()),
+        "project-scoped lane_repos fab override must resolve current for matching lane"
     );
 
     // Dedup when both `<root>/<project>/settings.json` and fab override declare the same spec, plus traversal fail-closed.
-    std::fs::create_dir_all(root.join("fleet-rebuild")).unwrap();
+    std::fs::create_dir_all(root.join("fleet-main")).unwrap();
     std::fs::write(
-        root.join("fleet-rebuild").join("settings.json"),
-        r#"{"tasks.commit_proof.extra_repos":["fleet-gen5@main"]}"#,
+        root.join("fleet-main").join("settings.json"),
+        r#"{"tasks.commit_proof.extra_repos":["fleet@main"]}"#,
     )
     .unwrap();
     let (dedup_repos, _) =
-        project_repos(&root, &resolved_fab, &row, Some("fleet-rebuild"), None, None, "chat/.claims.json", &[]);
+        project_repos(&root, &resolved_fab, &row, Some("fleet-main"), None, None, "chat/.claims.json", &[]);
     assert_eq!(
-        dedup_repos.iter().filter(|w| w.path == gen5).count(),
+        dedup_repos.iter().filter(|w| w.path == current).count(),
         1,
         "a spec declared in both root and fab override must not duplicate"
     );

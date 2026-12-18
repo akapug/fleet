@@ -1,34 +1,34 @@
 #!/usr/bin/env python3
-"""Generate the gen3 oracle for the wake leaves by RUNNING gen3, never from its assertions.
+"""Generate the prior oracle for the wake leaves by RUNNING prior, never from its assertions.
 
-The table this produces is committed inline in `wake_gen3_oracle.rs` (the `expected:` blocks). This
-script is its COUNTER: anyone can re-run it against a fresh gen3 checkout and see whether the table
+The table this produces is committed inline in `wake_prior_oracle.rs` (the `expected:` blocks). This
+script is its COUNTER: anyone can re-run it against a fresh prior checkout and see whether the table
 still holds. It is the provenance of every number in that file.
 
-Runnable by someone who was not there: the gen3 tree is an argument, not a hardcoded path; every
-fixture it writes lives under a temp root it creates and removes; it loads gen3 with `-B` so it never
+Runnable by someone who was not there: the prior tree is an argument, not a hardcoded path; every
+fixture it writes lives under a temp root it creates and removes; it loads prior with `-B` so it never
 writes `__pycache__` back into that tree either. Run it with `python3 -I` directly, or on a node over
 `fab test` (whose staged input is `--input <dir>`, surfaced as `$FAB_INPUT_DIR`):
 
     # direct
-    python3 -I gen_wake_oracle.py --gen3 <gen3-tree> --out /tmp/oracle.json
-    python3 -I gen_wake_oracle.py --gen3 <gen3-tree> --check-rust \
-        rust/crates/fleetd-chat/tests/wake_gen3_oracle.rs
+    python3 -I gen_wake_oracle.py --prior <prior-tree> --out /tmp/oracle.json
+    python3 -I gen_wake_oracle.py --prior <prior-tree> --check-rust \
+        rust/crates/fleetd-chat/tests/wake_prior_oracle.rs
 
     # on a node: --input must be staged OUTSIDE Git (fab refuses a path inside a repo). Ship the
     # pure-source package (git archive <sha> fleetd | tar -x -C <dir>) and split the tree and the
     # checker around FAB_INPUT_DIR (the check's own .rs lives in the job's $PWD):
-    fab test --repo <this-tree> --input <staged-gen3> -- sh -c \
+    fab test --repo <this-tree> --input <staged-prior> -- sh -c \
       'python3 -I rust/crates/fleetd-chat/scripts/gen_wake_oracle.py \
-         --gen3 "$FAB_INPUT_DIR" --check-rust rust/crates/fleetd-chat/tests/wake_gen3_oracle.rs'
+         --prior "$FAB_INPUT_DIR" --check-rust rust/crates/fleetd-chat/tests/wake_prior_oracle.rs'
 
-`<gen3-tree>` is a directory holding the `fleetd/` package (e.g. `git archive` of the gen3 commit the
-port was written against). Every case runs in its OWN process against a FRESH temp root, so gen3's
+`<prior-tree>` is a directory holding the `fleetd/` package (e.g. `git archive` of the prior commit the
+port was written against). Every case runs in its OWN process against a FRESH temp root, so prior's
 roster/cursor caches never leak between cases. Host-varying fields (`dev`, `ino`, `ct`, `at`, `row`,
 `v`, and the `held` token's dev:ino) are dropped: a case records only what the behaviour decides.
 
-Gen3 read: fleetd/chatread/wake.py + cursor.py + delivery.py. The gen3 commit this table was first
-generated at is named in GEN3_SHA below; re-run against the same commit to reproduce it exactly.
+Prior read: wake module + cursor.py + delivery.py. The prior commit this table was first
+generated at is named in PRIOR_SHA below; re-run against the same commit to reproduce it exactly.
 """
 import argparse
 import json
@@ -39,14 +39,11 @@ import subprocess
 import sys
 import tempfile
 
-#: The gen3 commit the committed table was generated at (a `git -C <gen3> rev-parse --short HEAD`).
-GEN3_SHA = "e4c626b4efb0"
+PRIOR_SHA = "e4c626b4efb0"
 
 #: Fields that vary by host and never decide the behaviour; dropped from every expected answer.
 HOST_FIELDS = {"dev", "ino", "ct", "at", "row", "v"}
 
-#: Each case, the leaf it exercises, and the gen3 `file:line` it mirrors — carried into the table so a
-#: port defect is argued against the exact lines, not a remembered summary.
 CASES = [
     ("init_existing_further", "init_cursor",
      "wake.py:1108-1113 (_init_held: existing stands, carried further -> inherit delivery+wake+touch seat own)"),
@@ -73,12 +70,10 @@ CASES = [
      "missing dm retried by a 'dm' entry)"),
 ]
 
-#: The child runs gen3 in isolation: a fresh HOME, an ABSOLUTE fixture root, `_home` bound with a
-#: settings lookup. `ROOT` and `CASE` arrive as argv. It prints one JSON object of answers.
 CHILD = r'''
 import json, os, sys
 ROOT = sys.argv[1]
-GEN3 = sys.argv[2]
+PRIOR = sys.argv[2]
 CASE = sys.argv[3]
 CHAT = os.path.join(ROOT, "chat")
 os.makedirs(os.path.join(CHAT, "state", "cursor"), exist_ok=True)
@@ -86,7 +81,7 @@ os.makedirs(os.path.join(CHAT, "dm"), exist_ok=True)
 VALS = {"chat.owner_names": ["owner"], "chat.act_row_chars": 900,
         "chat.join_mark_margin_s": 2.0, "chat.scan_cap_bytes": 524288,
         "chat.post_max_bytes": 65536, "chat.wait_sessions_kept": 8}
-sys.path.insert(0, GEN3)
+sys.path.insert(0, PRIOR)
 from fleetd.chatread import _home, wake, cursor
 _home.bind(CHAT, ROOT, lambda k: (VALS.get(k, 0),))
 
@@ -273,17 +268,15 @@ def project(value):
     return value
 
 
-def run_case(gen3, case):
+def run_case(prior, case):
     """Run one case in its own process against a fresh temp root; return the projected answer."""
     root = tempfile.mkdtemp(prefix="g3oracle-%s-" % case)
     try:
         env = dict(os.environ, GIT_CONFIG_GLOBAL="/dev/null", HOME=root)
-        # -B: never write __pycache__ into the gen3 tree (it is outside the temp root). -I implies -E, which
-        # would ignore PYTHONDONTWRITEBYTECODE, so the suppressor must be the flag itself, not the env.
-        proc = subprocess.run([sys.executable, "-I", "-B", "-c", CHILD, root, gen3, case],
+        proc = subprocess.run([sys.executable, "-I", "-B", "-c", CHILD, root, prior, case],
                               capture_output=True, text=True, env=env)
         if proc.returncode != 0:
-            raise SystemExit("case %s failed in gen3:\n%s" % (case, proc.stderr.strip()[-1200:]))
+            raise SystemExit("case %s failed in prior:\n%s" % (case, proc.stderr.strip()[-1200:]))
         answers = json.loads(proc.stdout)
     finally:
         shutil.rmtree(root, ignore_errors=True)
@@ -293,15 +286,15 @@ def run_case(gen3, case):
     return projected
 
 
-def generate(gen3):
+def generate(prior):
     """Run every case; return {case: {leaf, cite, expected}} in declared order."""
     out = {}
     for case, leaf, cite in CASES:
-        out[case] = {"leaf": leaf, "cite": cite, "expected": run_case(gen3, case)}
+        out[case] = {"leaf": leaf, "cite": cite, "expected": run_case(prior, case)}
     return out
 
 
-# ---- parsing the committed inline table back out of wake_gen3_oracle.rs -------------------------------
+# ---- parsing the committed inline table back out of wake_prior_oracle.rs -------------------------------
 #
 # The `expected:` blocks are Rust `json!(...)` literals, which nest (objects of objects) and carry trailing
 # commas — neither is valid JSON. This reads the macro form directly into a Python value: `json!(X)` and
@@ -403,7 +396,7 @@ def _read_value(s, i):
 
 
 def parse_rust_table(path):
-    """Extract {case: {leaf, cite, expected}} from the committed `wake_gen3_oracle.rs`."""
+    """Extract {case: {leaf, cite, expected}} from the committed `wake_prior_oracle.rs`."""
     with open(path, encoding="utf-8") as fh:
         src = fh.read()
     table = {}
@@ -420,9 +413,9 @@ def parse_rust_table(path):
     return table
 
 
-def check(gen3, rust_path):
-    """Re-run gen3 and compare to the committed table. Exit 1 on any drift, printing each case that moved."""
-    fresh = generate(gen3)
+def check(prior, rust_path):
+    """Re-run prior and compare to the committed table. Exit 1 on any drift, printing each case that moved."""
+    fresh = generate(prior)
     committed = parse_rust_table(rust_path)
     problems = []
     for case, _, _ in CASES:
@@ -437,26 +430,26 @@ def check(gen3, rust_path):
     if extra:
         problems.append("committed table carries cases the generator does not: %s" % sorted(extra))
     if problems:
-        print("ORACLE DRIFT — the committed table is not what this gen3 run produces:")
+        print("ORACLE DRIFT — the committed table is not what this prior run produces:")
         for p in problems:
             print("  " + p)
         return 1
-    print("ORACLE OK: %d cases reproduced exactly by a fresh gen3 run" % len(CASES))
+    print("ORACLE OK: %d cases reproduced exactly by a fresh prior run" % len(CASES))
     return 0
 
 
 def main(argv):
-    ap = argparse.ArgumentParser(description="Generate or check the gen3 wake oracle by RUNNING gen3.")
-    ap.add_argument("--gen3", required=True, help="a directory holding the gen3 `fleetd/` package")
+    ap = argparse.ArgumentParser(description="Generate or check the prior wake oracle by RUNNING prior.")
+    ap.add_argument("--prior", required=True, help="a directory holding the prior `fleetd/` package")
     ap.add_argument("--out", help="write the oracle JSON here (default: stdout)")
     ap.add_argument("--check-rust", metavar="PATH",
-                    help="re-run gen3 and check it reproduces the table in this .rs; exit 1 on drift")
+                    help="re-run prior and check it reproduces the table in this .rs; exit 1 on drift")
     args = ap.parse_args(argv)
-    if not os.path.isdir(os.path.join(args.gen3, "fleetd")):
-        raise SystemExit("--gen3 %r does not hold a `fleetd/` package" % args.gen3)
+    if not os.path.isdir(os.path.join(args.prior, "fleetd")):
+        raise SystemExit("--prior %r does not hold a `fleetd/` package" % args.prior)
     if args.check_rust:
-        return check(args.gen3, args.check_rust)
-    data = {"generator": "gen3 wake leaves @ %s" % GEN3_SHA, "cases": generate(args.gen3)}
+        return check(args.prior, args.check_rust)
+    data = {"generator": "prior wake leaves @ %s" % PRIOR_SHA, "cases": generate(args.prior)}
     text = json.dumps(data, indent=1, sort_keys=True) + "\n"
     if args.out:
         with open(args.out, "w", encoding="utf-8") as fh:

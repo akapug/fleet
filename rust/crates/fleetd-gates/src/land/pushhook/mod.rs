@@ -1,5 +1,3 @@
-//! Duty 4 pushhook checks: reachability census (`reach`), export check (`export`), lane-receipt selection (`selection`),
-//! and bounded first-parent merge range walk (gen3 `a5968d898259`).
 
 pub mod export;
 pub mod reach;
@@ -8,7 +6,6 @@ pub mod selection;
 use std::path::Path;
 use std::time::Duration;
 
-/// gen3 `land/pushhook/landmerge.py::RANGE_MERGES_MAX`.
 pub const RANGE_MERGES_MAX: usize = 64;
 
 /// Verdict of listing first-parent merges in `tip ^old`.
@@ -18,7 +15,6 @@ pub enum RangeWalk {
     Unknown(String),
 }
 
-/// Bounded first-parent merge walk over `tip ^old` (gen3 `a5968d898259` `landmerge._range_merges`).
 pub fn range_merges(dir: &Path, tip: &str, old: &str, max_merges: usize, bound: Duration) -> RangeWalk {
     let limit = format!("--max-count={}", max_merges.saturating_add(1));
     let not_old = format!("^{old}");

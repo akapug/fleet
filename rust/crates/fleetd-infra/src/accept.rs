@@ -1,6 +1,3 @@
-//! Shared Unix socket listener and admission accept loop for every gen5 socket
-//! (`DECISIONS.md` 12-03 1:55am PT: `fleetd-front` and `fleetd-fab` share one connection model).
-//!
 //! One thread per admitted connection, call-pool and wait-pool limits from caller settings,
 //! the kernel's word on who dialled (SO_PEERCRED) read on every connection before anything else,
 //! deep socket paths past `sun_path` through `/proc/self/fd`, abandoned-socket cleanup,
@@ -11,7 +8,7 @@
 use crate::peer::{effective_uid, peer_credentials};
 
 use std::ffi::OsString;
-use std::fs::{self, File};
+use std::fs;
 use std::io;
 use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
 use std::os::unix::io::{AsRawFd, FromRawFd, OwnedFd, RawFd};
@@ -26,7 +23,11 @@ use std::time::{Duration, Instant};
 /// its listening socket to its successor on.
 pub const LISTEN_FD: RawFd = 3;
 
-/// `struct sockaddr_un.sun_path` on Linux, its terminator included.
+/// `struct sockaddr_un.sun_path` on Darwin/macOS (104 bytes, its NUL terminator included, vs 108 on Linux).
+#[cfg(target_os = "macos")]
+pub const SUN_PATH_BYTES: usize = 104;
+/// `struct sockaddr_un.sun_path` on Linux (108 bytes, its NUL terminator included, vs 104 on macOS).
+#[cfg(not(target_os = "macos"))]
 pub const SUN_PATH_BYTES: usize = 108;
 
 /// Maximum time `bind` waits on the sibling `<socket>.bind.lock` before refusing startup.
@@ -99,22 +100,39 @@ pub fn unlink_own(socket: &Path, made: Option<(u64, u64)>) {
     }
 }
 
-/// Run `op` on `socket`, through `/proc/self/fd/N/<name>` when the path is past `sun_path`.
+/// Run `op` on `socket`, through `/proc/self/fd/N/<name>` on Linux when the path is past `sun_path`.
+/// On macOS, `/proc/self/fd` does not exist, so paths at or past `SUN_PATH_BYTES` (104, leaving 103
+/// path bytes before the NUL terminator) fail with `InvalidInput`.
 pub fn via_dir<T>(socket: &Path, op: impl FnOnce(&Path) -> io::Result<T>) -> io::Result<T> {
     if socket.as_os_str().len() < SUN_PATH_BYTES {
         return op(socket);
     }
-    let parent = socket
-        .parent()
-        .ok_or_else(|| io::Error::other("socket has no directory"))?;
-    let name = socket
-        .file_name()
-        .ok_or_else(|| io::Error::other("socket has no name"))?;
-    let dir = File::open(parent)?;
-    let short = PathBuf::from(format!("/proc/self/fd/{}", dir.as_raw_fd())).join(name);
-    let out = op(&short);
-    drop(dir);
-    out
+    #[cfg(target_os = "macos")]
+    {
+        Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "unix socket path exceeds macOS {}-byte limit ({} bytes): {}",
+                SUN_PATH_BYTES - 1,
+                socket.as_os_str().len(),
+                socket.display()
+            ),
+        ))
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let parent = socket
+            .parent()
+            .ok_or_else(|| io::Error::other("socket has no directory"))?;
+        let name = socket
+            .file_name()
+            .ok_or_else(|| io::Error::other("socket has no name"))?;
+        let dir = fs::File::open(parent)?;
+        let short = PathBuf::from(format!("/proc/self/fd/{}", dir.as_raw_fd())).join(name);
+        let out = op(&short);
+        drop(dir);
+        out
+    }
 }
 
 /// Connect to `socket`, however long its path.
@@ -122,12 +140,7 @@ pub fn connect(socket: &Path) -> io::Result<UnixStream> {
     via_dir(socket, |p| UnixStream::connect(p))
 }
 
-/// Who dialled, by the kernel's word (SO_PEERCRED, captured when the connection was made): the
-/// served uid (the acceptor's own effective one) or another. The one peer gate every socket shares:
-/// the acceptor reads it on each connection before admission and before a byte is read, and closes
-/// unanswered a dial whose credentials do not read, since nothing can be enforced on it (gen3
-/// fleetd/server.py:612-620 `connection_made`; gen3 fabd/server.py:398 `_peer_uid`). What another
-/// uid gets is the duty's: the front proves it no caller (gen3 fleetd/seatauth.py:280), fab refuses it.
+/// Who dialled, by the kernel's word (SO_PEERCRED, captured when the connection was made): the served uid (the acceptor's own effective one) or another.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Peer {
     Same,
@@ -322,9 +335,6 @@ impl Acceptor {
         self.serve_refusing(handle, drop)
     }
 
-    /// As [`Acceptor::serve`], but a dial past `max_connections` is handed to `full` on the accept thread
-    /// instead of closed unanswered (gen3 fabd answers it BACKPRESSURE; gen3 fleetd aborts it, as `serve` does).
-    /// `full` holds the accept loop while it runs, so it must bound its own I/O.
     pub fn serve_refusing<F, R>(self: &Arc<Self>, handle: F, full: R) -> io::Result<()>
     where
         F: Fn(Arc<AdmissionSlot>, UnixStream) + Send + Sync + 'static,
@@ -333,10 +343,6 @@ impl Acceptor {
         self.serve_draining(handle, full, |stream, _, _| drop(stream))
     }
 
-    /// As [`Acceptor::serve_refusing`], and while [`Acceptor::drain_and_stop`] is draining in-flight
-    /// calls, new dials continue to be accepted and handed to `on_draining` with their peer (read by
-    /// the same gate first) and the remaining drain duration (gen3 fabd answers `DRAINING` with
-    /// `wait_s`). `on_draining` runs on the accept thread and must bound its own I/O.
     pub fn serve_draining<F, R, D>(
         self: &Arc<Self>,
         handle: F,
@@ -428,12 +434,7 @@ impl Acceptor {
         self.limits.stop_poll.max(Duration::from_millis(1))
     }
 
-    /// Whether a dial waits on the listener, within `within`. The listening socket may be one open file shared with
-    /// other processes (a service manager's held socket, passed to a front while the one it replaces still holds it):
-    /// its blocking mode is theirs as much as this process's (systemd makes it non-blocking, gen3's asyncio front sets
-    /// it so, and a blocking one stalls that front's loop), so it is never set here. Readiness comes from poll(2), and
-    /// a WouldBlock accept after it is a dial another holder took. A stop is seen within one tick, with no dial of the
-    /// socket to wake the loop (which another holder could take instead).
+    /// Whether a dial waits on the listener, within `within`.
     #[allow(unsafe_code)]
     fn dialled(&self, within: Duration) -> io::Result<bool> {
         let mut fd = libc::pollfd {
@@ -464,6 +465,12 @@ impl Acceptor {
             Some(until) => until.saturating_duration_since(Instant::now()),
             None => drain_budget(self.limits.stop_budget, self.limits.stop_drain_fraction),
         }
+    }
+
+    /// Mark this acceptor draining immediately so new dials receive `DRAINING` before
+    /// [`Self::drain_and_stop`] starts its wait window (e.g. while a service stops background work).
+    pub fn mark_draining(&self) {
+        self.draining.store(true, Ordering::SeqCst);
     }
 
     /// Enter draining mode while keeping the accept loop alive so [`Acceptor::serve_draining`]
@@ -858,6 +865,67 @@ mod tests {
                 "round {round}: winner's socket must remain live and never be unlinked"
             );
             drop(winners);
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sun_path_bytes_matches_platform_limit() {
+        #[cfg(target_os = "macos")]
+        assert_eq!(SUN_PATH_BYTES, 104);
+        #[cfg(not(target_os = "macos"))]
+        assert_eq!(SUN_PATH_BYTES, 108);
+    }
+
+    #[test]
+    fn via_dir_passes_short_and_boundary_paths_directly_and_handles_long_paths() {
+        let dir = std::env::temp_dir().join(format!("g5viadir-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+
+        // Build a nested directory so a socket inside it reaches at least SUN_PATH_BYTES bytes.
+        let mut deep = dir.clone();
+        while deep.join("s.sock").as_os_str().len() < SUN_PATH_BYTES {
+            deep.push("nested-segment-for-unix-socket-path");
+        }
+        fs::create_dir_all(&deep).unwrap();
+
+        // Exact boundary: SUN_PATH_BYTES - 1 passes through unchanged without opening the parent.
+        let max_direct = PathBuf::from("/".to_owned() + &"a".repeat(SUN_PATH_BYTES - 2));
+        assert_eq!(max_direct.as_os_str().len(), SUN_PATH_BYTES - 1);
+        let seen = via_dir(&max_direct, |p| Ok(p.to_path_buf())).unwrap();
+        assert_eq!(seen, max_direct);
+
+        // Long path (>= SUN_PATH_BYTES): Linux routes through /proc/self/fd and binds/connects;
+        // macOS refuses with InvalidInput naming the 103-byte limit.
+        let long_sock = deep.join("s.sock");
+        assert!(long_sock.as_os_str().len() >= SUN_PATH_BYTES);
+        #[cfg(target_os = "macos")]
+        {
+            let mut called = false;
+            let err = via_dir(&long_sock, |_| {
+                called = true;
+                Ok(())
+            })
+            .unwrap_err();
+            assert!(!called);
+            assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+            assert!(
+                err.to_string().contains("103"),
+                "expected 103-byte limit in error, got: {err}"
+            );
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let resolved = via_dir(&long_sock, |p| Ok(p.to_path_buf())).unwrap();
+            assert!(
+                resolved.starts_with("/proc/self/fd/"),
+                "expected /proc/self/fd/ path, got {}",
+                resolved.display()
+            );
+            let listener = bind(&long_sock).unwrap();
+            let _conn = connect(&long_sock).unwrap();
+            drop(listener);
         }
 
         let _ = fs::remove_dir_all(&dir);

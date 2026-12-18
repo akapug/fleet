@@ -1,10 +1,3 @@
-//! One meeting process for every agent-to-agent need (gen3 fleetd/meeting.py): a meld room's lifecycle, the team norms that
-//! shape it, read from a room's rows, the clock, a seed's stamped norms and the agreement record. Nothing here reads a file.
-//!
-//! Provenance: gen4's rust/crates/fleetd-chat/src/meeting.rs at gen3 dd698074 (ledger gen4_rs row: keep_whole), with
-//! gen3 dd698074's `record` argument restored: a meld on a commit is agreed only by the agreement record. A STOP advice's
-//! hold class rides keys nothing here reads, so it is not computed. The stall wake (`wakes_of`, `next_wake`) and the
-//! quote rule (`hunk_lines`, `quote_check`) are the timer's and the say path's; the door does not call them yet.
 
 use super::block::{self as meldblock, Outcome};
 use crate::agreement::{self, JudgeRow, RoomRecord};
@@ -290,7 +283,6 @@ pub fn read_norms(seed: &str, fallback: &Norms) -> Norms {
     got
 }
 
-/// `row_time(row)`: gen3 `calendar.timegm(time.strptime(str(row.get("ts"))[:19], "%Y-%m-%dT%H:%M:%S"))`, or None.
 pub fn row_time(ts: Option<&str>) -> Option<i64> {
     fleetd_infra::time::strptime_head_epoch(ts?)
 }

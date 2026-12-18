@@ -1,10 +1,4 @@
-//! The front's handler deadlines, read from the calls the front recorder already wrote: the hub layer's
-//! `handler deadlines` row. Gen3 fleetd/bones/deadlines.py (gen3 ab653ea00ef9 + f7651acad181, under hotfix
-//! 6b1d8bf74fa0's tooth).
-//!
-//! 12-05 6:08pm PT the accept queue on fleetd.sock read 0, 0, 0 while `fleet seat status` and `fleet seat board` each
-//! died after 30 s on `handler_deadline` and chat answered fine: a front that accepts every connection and answers some
-//! ops while others time out. The accept-queue row cannot see it; this row can.
+//! The front's handler deadlines, read from the calls the front recorder already wrote: the hub layer's `handler deadlines` row.
 //!
 //! THE SOURCE, which already exists: the front recorder (fleetd-front recorder.rs) writes one line per answered call to
 //! `<fleet global>/.state/frontrecord/<YYYYMMDDTHH>.jsonl` with its op, its time and the sha256 of the answer's bytes. A
@@ -13,12 +7,12 @@
 //! back), and keeps the calls of the last `stack.hub.deadline_window_s`.
 //!
 //!   judge   per op over the window: BROKEN when its deadlines are at least `stack.hub.deadline_min_count` AND more than
-//!           `stack.hub.deadline_share_pct` of its calls, naming each such op with its counts. Calls answered within
-//!           `stack.hub.accept_start_grace_s` of the front process's start (the pid serve-phase.json names) are kept
-//!           out: a start's own slow answers are its start window. No recorded call in the window reads unmeasured (the
-//!           recorder may be off: `fleetd.front_record_*`), never ok.
+//!   `stack.hub.deadline_share_pct` of its calls, naming each such op with its counts. Calls answered within
+//!   `stack.hub.accept_start_grace_s` of the front process's start (the pid serve-phase.json names) are kept
+//!   out: a start's own slow answers are its start window. No recorded call in the window reads unmeasured (the
+//!   recorder may be off: `fleetd.front_record_*`), never ok.
 //!   limits  an op the recorder redacts whole carries no digest, so its deadlines are not counted; a multiplexed verb is
-//!           counted under its op; a call the recorder dropped is not seen.
+//!   counted under its op; a call the recorder dropped is not seen.
 
 use super::look::LookSettings;
 use super::{LayerState, StackItem};
@@ -59,9 +53,6 @@ impl std::fmt::Debug for AttemptRead {
     }
 }
 
-/// The digest the recorder keeps of a `handler_deadline` answer: the sha256 of the exact body bytes the front's
-/// `wire::encode` writes for the refusal (gen3 DEADLINE_BODY/DEADLINE_SHA; the front's serde_json map sorts keys, so the
-/// bytes are `{"error":"handler_deadline","ok":false}`).
 pub fn deadline_sha() -> String {
     use std::sync::OnceLock;
     static SHA: OnceLock<String> = OnceLock::new();
@@ -76,10 +67,8 @@ pub fn deadline_sha() -> String {
 /// One recorded call inside the window: (at epoch s, op, answered handler_deadline).
 pub type DeadlineCall = (f64, String, bool);
 
-/// What the look carries between looks (gen3 `derive`'s `deadline_calls`, `deadline_cursor`, `deadline_start`).
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct DeadlineState {
-    /// A recorder folder was bound and derive ran at least once (gen3's `"deadline_calls" in reading`).
     pub seen: bool,
     /// The window's calls, oldest first; None: the folder did not read this look.
     pub calls: Option<Vec<DeadlineCall>>,
@@ -95,7 +84,6 @@ pub struct DeadlineState {
     pub oldest_attempt: Option<RunningAttemptSample>,
 }
 
-/// `\A\d{8}T\d{2}\.jsonl\Z` (gen3 HOUR): an hour journal's name.
 fn is_hour(name: &str) -> bool {
     let b = name.as_bytes();
     b.len() == 17
@@ -104,7 +92,6 @@ fn is_hour(name: &str) -> bool {
         && b[..8].iter().chain(&b[9..11]).all(u8::is_ascii_digit)
 }
 
-/// The hour file name of an epoch (gen3 `_hour`: UTC `%Y%m%dT%H`).
 fn hour_of(epoch: f64) -> String {
     let days = (epoch / 86400.0).floor() as i64;
     let secs = epoch - days as f64 * 86400.0;
@@ -116,11 +103,6 @@ fn hour_of(epoch: f64) -> String {
 /// What `read` answers: the window's new calls and the cursor the next look resumes each file at.
 pub type ReadOut = (Vec<DeadlineCall>, BTreeMap<String, (u64, u64)>);
 
-/// -> ([(at, op, deadline)] of calls newer than now - window_s read since `cursor`, the new cursor), or None when the
-/// folder is not there (gen3 `read`). `cursor` is {file name: (inode, offset)}; only hour files the window reaches are
-/// read. Attempt-join continuation polls (`"joined": true` answering `handler_deadline`, e.g. `landServiceCall` polling a
-/// running `fab gate` or `fleet land`) are skipped so one long-running write is counted at its initial deadline, not once
-/// per 30 s poll.
 pub fn read(
     folder: &Path,
     cursor: &BTreeMap<String, (u64, u64)>,
@@ -160,7 +142,6 @@ fn read_with_verbs(
             continue;
         }
         let path = folder.join(&name);
-        // fail-open-allow: gen3 deadlines.read skips an hour file that does not read; its calls go uncounted, never a false ok.
         let Ok(mut fh) = std::fs::File::open(&path) else { continue };
         let Ok(meta) = fh.metadata() else { continue };
         use std::io::{Read as _, Seek as _, SeekFrom};
@@ -176,7 +157,9 @@ fn read_with_verbs(
         };
         let want = size.saturating_sub(offset).min(budget);
         if want == 0 {
-            kept.insert(name, (ino, offset));
+            if !fresh || budget > 0 {
+                kept.insert(name, (ino, offset));
+            }
             continue;
         }
         if fh.seek(SeekFrom::Start(offset)).is_err() {
@@ -227,8 +210,6 @@ fn read_with_verbs(
     Some((rows, verbs, kept))
 }
 
-/// Carry the window's calls and the files' cursor, and the front process's start (gen3 `derive`). `phase_pid` is the
-/// pid this look's accept sample names (None when no accept reading was taken: the held start stands).
 pub fn derive(
     state: &mut DeadlineState,
     at: f64,
@@ -265,7 +246,6 @@ pub fn derive(
     }
 }
 
-/// (pid's start epoch) from its stat start ticks and /proc/uptime (gen3 deadlines.derive's `deadline_start`).
 fn acceptq_start(proc: &Path, pid: u32, at: f64) -> Option<(u32, f64)> {
     let raw = super::look::text(&proc.join(pid.to_string()).join("stat"))?;
     let ticks: f64 = raw.rsplit_once(')')?.1.split_whitespace().nth(19)?.parse().ok()?;
@@ -307,7 +287,6 @@ pub fn attempt_age_item(sample: Option<&RunningAttemptSample>, max_s: f64) -> St
     )
 }
 
-/// The `handler deadlines` (and, when bound, `running attempts`) items (gen3 `items`).
 pub fn items(state: &DeadlineState, look: &LookSettings, at: f64) -> Vec<StackItem> {
     let mut out = Vec::new();
     if state.seen {
@@ -362,7 +341,6 @@ fn deadline_item(state: &DeadlineState, look: &LookSettings, at: f64) -> StackIt
         );
     }
     let mut worst: Vec<(u64, &str)> = d.iter().map(|(op, &c)| (c, *op)).collect();
-    // gen3 sorted(((c, op) ...), reverse=True): count descending, then op descending.
     worst.sort_by(|a, b| b.0.cmp(&a.0).then(b.1.cmp(a.1)));
     let over: Vec<(u64, &str)> = worst
         .iter()
@@ -500,6 +478,69 @@ mod tests {
                 "10 incremental deadline reads over {file_bytes} B hour file read {delta} B (expected < 256 KiB)"
             );
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_budget_exhausted_fresh_file_is_retried_next_tick_not_pinned_at_eof() {
+        let dir = std::env::temp_dir().join(format!(
+            "g5-13707-deadlines-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let now = 1_797_226_800.0;
+        let read_max: u64 = 4096;
+        // Two hour keys inside one 7200 s window: the older file is bigger than read_max.
+        let h_old = hour_of(now - 7000.0);
+        let h_new = hour_of(now - 60.0);
+        assert_ne!(h_old, h_new, "fixture needs two distinct hour keys");
+        let old = dir.join(format!("{h_old}.jsonl"));
+        let new = dir.join(format!("{h_new}.jsonl"));
+        {
+            let mut w = std::io::BufWriter::new(std::fs::File::create(&old).unwrap());
+            let pad = "x".repeat(380);
+            for i in 0..20usize {
+                writeln!(
+                    w,
+                    "{}",
+                    serde_json::json!({"at": now - 7000.0 + i as f64, "op": "hook", "answer_sha256": "ok", "pad": pad})
+                )
+                .unwrap();
+            }
+        }
+        assert!(
+            std::fs::metadata(&old).unwrap().len() > read_max,
+            "the older file must exceed read_max so the budget exhausts on it"
+        );
+        {
+            let mut w = std::fs::File::create(&new).unwrap();
+            for i in 0..2usize {
+                writeln!(
+                    w,
+                    "{}",
+                    serde_json::json!({"at": now - 60.0 + i as f64, "op": "budget-retry", "answer_sha256": "ok"})
+                )
+                .unwrap();
+            }
+        }
+        // Tick 1: read_max < total hour-file bytes; the older file exhausts the budget.
+        let (rows0, cursor) = read(&dir, &BTreeMap::new(), now, 7200.0, read_max).unwrap();
+        let counted0 = rows0.iter().filter(|(_, op, _)| op == "budget-retry").count();
+        assert_eq!(
+            counted0, 0,
+            "tick 1: the budget exhausted on the older file, so the newest file reads nothing yet"
+        );
+        // Tick 2: budget restored. The newest file must be read, not pinned at EOF.
+        let (rows1, _cursor1) = read(&dir, &cursor, now + 1.0, 7200.0, read_max).unwrap();
+        let counted1 = rows1.iter().filter(|(_, op, _)| op == "budget-retry").count();
+        assert_eq!(
+            counted1, 2,
+            "tick 2 with the budget restored must read the newest file"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

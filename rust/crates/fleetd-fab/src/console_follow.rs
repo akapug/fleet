@@ -1,6 +1,4 @@
 //! `fab console follow`: the console walk follows the live release.
-//!
-//! Gen3 source: `fabd/consolefollow.py` at `3d1013742d` (629 lines).
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, OpenOptions};
@@ -212,33 +210,33 @@ pub enum JournalConfirm {
     Corrupt(String),
 }
 
-fn gen5_selected_release(estate: &Path) -> Option<(PathBuf, String)> {
+fn current_selected_release(estate: &Path) -> Option<(PathBuf, String)> {
     let estate_canon = fs::canonicalize(estate).ok()?;
-    let gen5_root = estate_canon.join("gen5");
-    let gen5_releases = fs::canonicalize(estate.join("gen5").join("releases"))
+    let runtime_root = estate_canon.join("runtime");
+    let current_releases = fs::canonicalize(estate.join("runtime").join("releases"))
         .ok()
-        .filter(|p| p.is_dir() && p.parent() == Some(gen5_root.as_path()))?;
-    let gen3_releases = fs::canonicalize(estate.join("releases"))
+        .filter(|p| p.is_dir() && p.parent() == Some(runtime_root.as_path()))?;
+    let prior_releases = fs::canonicalize(estate.join("releases"))
         .ok()
         .filter(|p| p.is_dir() && p.parent() == Some(estate_canon.as_path()));
-    for name in ["front", "current", "gen5/live"] {
+    for name in ["front", "current", "runtime/live"] {
         let Ok(resolved) = fs::canonicalize(estate.join(name)) else { continue };
         if !resolved.is_dir() {
             continue;
         }
-        if resolved.parent() == Some(gen5_releases.as_path()) {
+        if resolved.parent() == Some(current_releases.as_path()) {
             if let Some(sha) = resolved.file_name().and_then(|s| s.to_str()).filter(|s| !s.is_empty()) {
-                return Some((gen5_root, sha.to_string()));
+                return Some((runtime_root, sha.to_string()));
             }
         }
-        if gen3_releases.as_deref() == resolved.parent() {
+        if prior_releases.as_deref() == resolved.parent() {
             return None;
         }
     }
     None
 }
 
-fn parse_gen5_ts_value(v: &Value) -> RestartTs {
+fn parse_current_ts_value(v: &Value) -> RestartTs {
     match v {
         Value::Null => RestartTs::Absent,
         Value::Number(n) => match n.as_f64().filter(|t| t.is_finite() && *t >= 0.0) {
@@ -254,22 +252,22 @@ fn parse_gen5_ts_value(v: &Value) -> RestartTs {
     }
 }
 
-fn parse_gen5_flip_ts(state: &Map<String, Value>) -> RestartTs {
+fn parse_current_flip_ts(state: &Map<String, Value>) -> RestartTs {
     match state.get("last_flip_at") {
-        Some(v) if !v.is_null() => parse_gen5_ts_value(v),
+        Some(v) if !v.is_null() => parse_current_ts_value(v),
         _ => match state.get("watch").and_then(Value::as_object).and_then(|w| w.get("armed_at")) {
-            Some(v) => parse_gen5_ts_value(v),
+            Some(v) => parse_current_ts_value(v),
             None => RestartTs::Absent,
         },
     }
 }
 
-fn confirmed_gen5(gen5_root: &Path, live_sha: &str) -> JournalConfirm {
-    let activation_path = gen5_root.join("follow-activation.json");
+fn confirmed_current(runtime_root: &Path, live_sha: &str) -> JournalConfirm {
+    let activation_path = runtime_root.join("follow-activation.json");
     match read_regular(&activation_path) {
         Ok(bytes) => {
             let Ok(val) = serde_json::from_slice::<Value>(&bytes) else {
-                return JournalConfirm::Corrupt("corrupt gen5/follow-activation.json: invalid JSON".into());
+                return JournalConfirm::Corrupt("corrupt runtime/follow-activation.json: invalid JSON".into());
             };
             if !val.is_null() {
                 return JournalConfirm::None;
@@ -277,22 +275,22 @@ fn confirmed_gen5(gen5_root: &Path, live_sha: &str) -> JournalConfirm {
         }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
         Err(e) => {
-            return JournalConfirm::Corrupt(format!("unreadable gen5/follow-activation.json: {e}"));
+            return JournalConfirm::Corrupt(format!("unreadable runtime/follow-activation.json: {e}"));
         }
     }
-    let state_path = gen5_root.join("follow-state.json");
+    let state_path = runtime_root.join("follow-state.json");
     let bytes = match read_regular(&state_path) {
         Ok(b) => b,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return JournalConfirm::None,
-        Err(e) => return JournalConfirm::Corrupt(format!("unreadable gen5/follow-state.json: {e}")),
+        Err(e) => return JournalConfirm::Corrupt(format!("unreadable runtime/follow-state.json: {e}")),
     };
     let Value::Object(state) = (match serde_json::from_slice::<Value>(&bytes) {
         Ok(v) => v,
         Err(_) => {
-            return JournalConfirm::Corrupt("corrupt gen5/follow-state.json: invalid JSON".into());
+            return JournalConfirm::Corrupt("corrupt runtime/follow-state.json: invalid JSON".into());
         }
     }) else {
-        return JournalConfirm::Corrupt("corrupt gen5/follow-state.json: expected JSON object".into());
+        return JournalConfirm::Corrupt("corrupt runtime/follow-state.json: expected JSON object".into());
     };
     let watch_sha = state
         .get("watch")
@@ -326,12 +324,12 @@ fn confirmed_gen5(gen5_root: &Path, live_sha: &str) -> JournalConfirm {
     let Some(commit) = commit else {
         return JournalConfirm::None;
     };
-    JournalConfirm::Row { commit: Some(commit), ts: parse_gen5_flip_ts(&state) }
+    JournalConfirm::Row { commit: Some(commit), ts: parse_current_flip_ts(&state) }
 }
 
 pub fn confirmed_journal(estate: &Path) -> JournalConfirm {
-    if let Some((gen5_root, live_sha)) = gen5_selected_release(estate) {
-        return confirmed_gen5(&gen5_root, &live_sha);
+    if let Some((runtime_root, live_sha)) = current_selected_release(estate) {
+        return confirmed_current(&runtime_root, &live_sha);
     }
     let path = estate.join("journal.jsonl");
     let bytes = match read_regular(&path) {
@@ -347,9 +345,6 @@ pub fn confirmed_journal(estate: &Path) -> JournalConfirm {
         if !line.contains("\"restart-complete\"") {
             continue;
         }
-        // gen3 parses every marker line first (a bad row fails the whole read) but keeps only dict rows:
-        // `row.get("action") == "restart-complete" and row.get("channel", "production") == "production"`.
-        // A valid-JSON non-object line is skipped, never an error; an unparseable one is the corrupt-journal case.
         let parsed = match serde_json::from_str::<Value>(line) {
             Ok(v) => v,
             Err(_) => {
@@ -359,8 +354,6 @@ pub fn confirmed_journal(estate: &Path) -> JournalConfirm {
             }
         };
         let Value::Object(row) = parsed else { continue };
-        // gen3 `.get("channel", "production")`: absent defaults to production; a present null or
-        // non-string channel never equals "production" and the row is skipped.
         let production = match row.get("channel") {
             None => true,
             Some(Value::String(s)) => s == "production",
@@ -660,7 +653,7 @@ fn due_inner(
     };
     let (done, ts) = match confirmed_journal(estate) {
         JournalConfirm::Corrupt(why) => {
-            let source = if why.contains("gen5/") {
+            let source = if why.contains("runtime/") {
                 "release deploy state"
             } else {
                 "the door's journal.jsonl"
@@ -1338,8 +1331,6 @@ pub fn status_lines(
     status_lines_with_probe(estate, global_dir, tree, cfg, site, live, now, |_| None)
 }
 
-/// CLI dispatch matching gen3 `fabd/consolefollow.py` `cmd_follow`:
-/// `[] | ["status"]` -> rc 0, `["run"] | ["run", "--timer"]` -> rc 0/1, anything else -> rc 2.
 #[allow(clippy::too_many_arguments)]
 pub fn cmd_follow(
     args: &[String],

@@ -1,14 +1,3 @@
-//! `fleet lanes`, the lane-branch board, as gen3 answers it (fleetd/lanesread.py): every registered project's lane
-//! branches, each joined to the task it serves and grouped by that task's owner seat; `check`, whether a row's work is
-//! already on main; and `set`, a seat's authored lane order, the one writer of the lane-order ledger. This is the
-//! branch board, not `fleet q lanes` (duty 5's subagent ledger) and not `fab work list` (the room board, `board`).
-//!
-//! What it reads, each through the reader gen5 already has: the project registry (`<root>/registry.json`, the board's, with
-//! duty 11's registry lens for a path's project); the task record (`record`: owner, status, project, rank); the chat
-//! roster (duty 9's `roster_checked`, the file gen3's `Live.roster` reads); the actor store (`.state/actors.json`); a
-//! project's authored team for its lead (`registry-authored.json`); and git, through the resident's kept answers
-//! (`vcs::Repo`), so a warm board starts git only where something moved. Reads take no lock and change nothing; a source
-//! that does not read is UNKNOWN and named, never no lanes.
 
 use crate::git::{Git, How, Ran};
 use crate::kept::Kept;
@@ -37,13 +26,11 @@ const NOT_LANDED: &str = "NO";
 const LANDED_UNKNOWN: &str = "UNKNOWN";
 const UNKNOWN_RC: i32 = 3;
 const DEADLINE: &str = "project lane reading deadline exceeded";
-/// gen3 chatread/names.py SEAT_BYTES: the seat label clip.
 const SEAT_BYTES: usize = 80;
-const RECORD_KINDS: [&str; 4] = ["fabtask", "helmtask", "fabtaskcorrection", "helmtaskcorrection"];
-const RECORD_PATTERN: &str = r"^branch\.lane/(.+)\.(fabtask|helmtask|fabtaskcorrection|helmtaskcorrection)$";
+const RECORD_KINDS: [&str; 4] = ["fabtask", "fleettask", "fabtaskcorrection", "fleettaskcorrection"];
+const RECORD_PATTERN: &str = r"^branch\.lane/(.+)\.(fabtask|fleettask|fabtaskcorrection|fleettaskcorrection)$";
 const INVENTORY: [&str; 3] = ["for-each-ref", "--format=%(refname)%09%(objectname)%09%(committerdate:unix)", LANE_REFS];
 
-/// gen3 _seat_label: a value as a terminal line shows it, laundered and clipped.
 fn label(s: &str) -> String {
     text::clip(text::scrub(s).trim(), SEAT_BYTES)
 }
@@ -59,14 +46,12 @@ fn full_id(s: &str) -> bool {
     (s.len() == 40 || s.len() == 64) && s.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
-/// The bare lane name of a branch (gen3 tasktrunk.lane_name).
 fn lane_name(branch: &str) -> &str {
     let name = branch.trim();
     let name = name.strip_prefix("refs/heads/").unwrap_or(name);
     name.strip_prefix("lane/").unwrap_or(name)
 }
 
-/// gen3 tasktrunk._cited over one text: every `task/N` or `task-N` (1-6 digits, word-bounded), as task ids.
 fn cited(text: &str) -> Vec<String> {
     let word = |c: char| c.is_alphanumeric() || c == '_';
     let lower = text.to_lowercase();
@@ -161,7 +146,6 @@ impl Source<'_> {
         Repo::new(self.kept, git, git, root.to_path_buf(), common.to_path_buf(), caps, b.watch_max)
     }
 
-    /// gen3 _trunk_tip: the trunk ref, qualified, and its tip captured before any grade.
     fn trunk(&mut self, root: &Path, common: &Path, budget: &Budget) -> Result<(Value, Option<String>), Expired> {
         let git = Git { timeout: budget.left()? };
         let reference = self.repo(&git, root, common).trunk_ref().map(|r| trunk_ref_full(&r).unwrap_or(r));
@@ -181,8 +165,6 @@ impl Source<'_> {
         projects(self.root())
     }
 
-    /// The task rows caught up to the ledger: the record folds what was appended since its last read (gen3's lanesread
-    /// reads the task ledger at each board), never the fold a read before the last append left.
     fn tasks(&self) -> Result<Known, String> {
         self.tasks.with_record(|r| {
             r.refresh()?;
@@ -190,16 +172,16 @@ impl Source<'_> {
         })
     }
 
-    /// The chat roster gen3's lanes read (duty 9's reader of `<chat>/.roster.json`): (rows, failed).
     fn roster(&self) -> (Map<String, Value>, bool) {
         let store = fleetd_chat::store::ChatStore::new(self.root().join(&self.st.chat_dir), self.root());
         fleetd_chat::roster::roster_checked(&store)
     }
 
-    /// gen3 Live.actors: the actor store, or why it does not read. Absent is an empty store.
     fn actors(&self) -> Result<Value, String> {
         let path = self.root().join(".state").join("actors.json");
-        let doc: Value = match std::fs::read(&path) {
+        let doc: Value = match fleetd_infra::fs::shared_target(&path)
+            .and_then(|target| fleetd_infra::fs::read_regular(&target))
+        {
             Ok(bytes) => fleetd_infra::json::decode(&bytes).map_err(|_| "the actor store is UNREADABLE (JSONDecodeError)".to_owned())?,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(json!({"actors": {}, "by_name": {}})),
             Err(_) => return Err("the actor store is UNREADABLE (OSError)".into()),
@@ -218,7 +200,9 @@ impl Source<'_> {
 /// The registry's projects under `root`; a home with no registry yet is an empty population.
 pub fn projects(root: &Path) -> Result<Map<String, Value>, String> {
     let path = root.join("registry.json");
-    let doc: Value = match std::fs::read(&path) {
+    let doc: Value = match fleetd_infra::fs::shared_target(&path)
+        .and_then(|target| fleetd_infra::fs::read_regular(&target))
+    {
         Ok(bytes) => fleetd_infra::json::decode(&bytes).map_err(|e| e.to_string())?,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Map::new()),
         Err(e) => return Err(text::strerror(&e)),
@@ -230,9 +214,6 @@ pub fn projects(root: &Path) -> Result<Map<String, Value>, String> {
     }
 }
 
-/// gen3 projectstate.lead_of over the authored registry, read through duty 2's one team reader (`fleetd_seats::team`):
-/// the one seat whose authored team role is lead, else why not (an absent, malformed or many-led team grants nothing).
-/// Duty 10's hourly lead row asks it through the front.
 pub fn lead_of(root: &Path, project: &str, population: &Map<String, Value>, lanes: &crate::settings::Lanes) -> Result<String, String> {
     let (key, rec) = population
         .iter()
@@ -256,8 +237,6 @@ pub fn lead_of(root: &Path, project: &str, population: &Map<String, Value>, lane
 
 // ---- retirement and locations --------------------------------------------------------------------------------------
 
-/// gen3 registryretired.object_alternates: the stores one objects directory borrows, as real paths; Err when the
-/// alternates file does not read (never an empty list).
 fn object_alternates(objects: &Path, cap: usize) -> Result<Vec<PathBuf>, String> {
     let path = objects.join("info").join("alternates");
     let file = match fleetd_infra::fs::open_no_follow(&path, std::fs::OpenOptions::new().read(true), true) {
@@ -293,7 +272,6 @@ fn object_alternates(objects: &Path, cap: usize) -> Result<Vec<PathBuf>, String>
     Ok(out)
 }
 
-/// git's C-style unquoting of an alternates line that opens with a quote (gen3 _borrow_unquote).
 fn unquote(entry: &str) -> Option<String> {
     let b = entry.as_bytes();
     let (mut out, mut i) = (Vec::new(), 1);
@@ -333,8 +311,6 @@ fn unquote(entry: &str) -> Option<String> {
     None
 }
 
-/// gen3 registryretired._retired_names: every authored-retired project, and every clone whose borrowed object store is
-/// gone or belongs to a retired project. An alternates file that does not read keeps the project live.
 fn retired_names(projects: &Map<String, Value>, lens: &fleetd_store::ProjectLens, cap: usize) -> BTreeSet<String> {
     let name_of = |k: &String, r: &Value| r.get("name").and_then(Value::as_str).filter(|n| !n.is_empty()).map(str::to_owned).unwrap_or_else(|| k.clone());
     let mut retired: BTreeSet<String> = BTreeSet::new();
@@ -370,7 +346,6 @@ fn retired_names(projects: &Map<String, Value>, lens: &fleetd_store::ProjectLens
     retired
 }
 
-/// gen3 Locations: each registered path's physical owners, captured once per read.
 struct Locations {
     paths: BTreeMap<String, BTreeSet<String>>,
     physical: BTreeMap<String, PathBuf>,
@@ -413,7 +388,6 @@ impl Locations {
     }
 }
 
-/// gen3 workread_membership._worktree_root: the nearest ancestor holding a `.git`.
 fn worktree_root(path: &Path) -> Option<PathBuf> {
     let mut top = realpath(path);
     loop {
@@ -426,7 +400,6 @@ fn worktree_root(path: &Path) -> Option<PathBuf> {
     }
 }
 
-/// gen3 checkout_member: whether the `.git` at `dot` is a real member of the family `common` administers.
 fn checkout_member(dot: &Path, common: &Path) -> bool {
     let Ok(meta) = dot.symlink_metadata() else { return false };
     if meta.file_type().is_symlink() {
@@ -434,7 +407,8 @@ fn checkout_member(dot: &Path, common: &Path) -> bool {
     }
     let common = realpath(common);
     if meta.is_file() {
-        let Ok(line) = std::fs::read_to_string(dot) else { return false };
+        let Ok(bytes) = fleetd_infra::fs::read_regular(dot) else { return false };
+        let Ok(line) = String::from_utf8(bytes) else { return false };
         let Some(target) = line.lines().next().and_then(|l| l.strip_prefix("gitdir:")).map(str::trim).filter(|t| !t.is_empty()) else {
             return false;
         };
@@ -443,16 +417,22 @@ fn checkout_member(dot: &Path, common: &Path) -> bool {
         if !gitdir.starts_with(&worktrees) {
             return false;
         }
-        return std::fs::read_to_string(gitdir.join("gitdir")).is_ok_and(|back| realpath(&gitdir.join(back.trim())) == realpath(dot));
+        return fleetd_infra::fs::read_regular(&gitdir.join("gitdir"))
+            .ok()
+            .and_then(|b| String::from_utf8(b).ok())
+            .is_some_and(|back| realpath(&gitdir.join(back.trim())) == realpath(dot));
     }
     if meta.is_dir() {
-        let claim = match std::fs::read_to_string(dot.join("commondir")) {
+        let claim = match fleetd_infra::fs::read_regular(&dot.join("commondir")) {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => realpath(dot),
             Err(_) => return false,
-            Ok(rel) => match rel.lines().next().map(str::trim).filter(|r| !r.is_empty()) {
-                Some(rel) => realpath(&dot.join(rel)),
-                None => return false,
-            },
+            Ok(bytes) => {
+                let Ok(rel) = String::from_utf8(bytes) else { return false };
+                match rel.lines().next().map(str::trim).filter(|r| !r.is_empty()) {
+                    Some(rel) => realpath(&dot.join(rel)),
+                    None => return false,
+                }
+            }
         };
         return claim == realpath(dot) && claim == common;
     }
@@ -503,7 +483,6 @@ impl Lane {
         json!({"project": self.project, "ref": format!("refs/heads/{}", self.branch), "task": self.task})
     }
 
-    /// gen3 _eligible: a lane an order may name.
     fn eligible(&self) -> bool {
         self.task.is_some()
             && !self.task_unknown
@@ -547,7 +526,6 @@ fn branch_rows(text: &str) -> Result<Vec<Lane>, String> {
 }
 
 type Records = HashMap<String, BTreeSet<String>>;
-/// gen3 _source's answer: (the main root and common dir, the source facts, why it is not attributed).
 type Sourced = (Option<(PathBuf, PathBuf)>, Value, Option<String>);
 /// One project's git reading: its lanes, why the grade is short, its task and correction records, why those did not read.
 type Reading = (Vec<Lane>, Option<String>, Records, Records, Option<String>);
@@ -556,7 +534,6 @@ type Roots = (Vec<(String, PathBuf)>, Vec<String>);
 /// One commit graded in one repository: (trunk ref, verdict, why).
 type Graded = (Option<String>, Grade, Option<String>);
 
-/// gen3 join: (task, via, why) for one lane branch.
 fn join(branch: &str, records: &Records, corrections: &Records, known: &Known) -> (Option<String>, Option<&'static str>, Option<String>) {
     let name = lane_name(branch);
     if corrections.get(name).is_some_and(|c| !c.is_empty()) {
@@ -599,7 +576,6 @@ struct Read<'a> {
 }
 
 impl Source<'_> {
-    /// gen3 _source: (canonical root, source facts, why) through git's own common dir, never a path guess.
     fn source(&mut self, root: &Path, read: &Read, budget: &Budget) -> Result<Sourced, Expired> {
         let mut facts = json!({"worktree": null, "common_dir": null, "canonical_project": null});
         let dot = root.join(".git");
@@ -630,8 +606,6 @@ impl Source<'_> {
         Ok((Some((main, common)), facts, None))
     }
 
-    /// gen3 _git_rows: every lane tip, graded against the trunk tip by one --merged read, the inventory read again as
-    /// the endpoint witness.
     fn rows(&mut self, root: &Path, common: &Path, budget: &Budget) -> Result<(Vec<Lane>, Value, Option<String>), Expired> {
         let got = self.git(root, Some(common), budget, &INVENTORY)?;
         if !got.ok() {
@@ -692,7 +666,6 @@ impl Source<'_> {
         Ok((rows, trunk, why))
     }
 
-    /// gen3 _bindings: the live lanes' task and correction records, from one read of the common config.
     fn bindings(&mut self, root: &Path, common: &Path, live: &HashSet<String>, budget: &Budget) -> Result<(Records, Records, Option<String>), Expired> {
         let config = root.join(".git").join("config");
         let got = self.git(root, Some(common), budget, &["config", "--file", &config.display().to_string(), "--get-regexp", RECORD_PATTERN])?;
@@ -714,7 +687,6 @@ impl Source<'_> {
         Ok((tasks, corrections, None))
     }
 
-    /// gen3 _project: (info, [(owner, row)]) for one registered project, its git bounded by `lanes.git_timeout_s`.
     fn project(&mut self, key: &str, rec: &Value, read: &mut Read) -> (Value, Vec<(String, Lane)>) {
         let mut info = json!({"project": key, "unavailable": null, "trunk": null, "lanes": null});
         if rec.get("retired").is_some_and(|v| !matches!(v, Value::Null | Value::Bool(false))) || read.retired.contains(key) {
@@ -862,7 +834,6 @@ struct Order {
 }
 
 impl Source<'_> {
-    /// gen3 snapshot: the board, fleet-wide or one project's.
     fn snapshot(&mut self, project: Option<&str>, all: bool, ordering: bool) -> Board {
         let (start, now) = (Instant::now(), now());
         let mut board = Board {
@@ -948,7 +919,6 @@ impl Source<'_> {
     }
 }
 
-/// gen3 _location_fence: a registered path that moved during the read keeps its rows, never their ownership.
 fn fence(board: &mut Board, grouped: &mut HashMap<Option<String>, Vec<Lane>>, locations: &Locations) {
     let changed = locations.changed();
     if changed.is_empty() {
@@ -1025,7 +995,6 @@ fn proof_problem(row: &Value, revision: u64) -> Option<&'static str> {
     None
 }
 
-/// gen3 _own_problem: an own-seat proof names one actor for its writer and its target.
 fn own_problem(proof: &Value, target: &str, actors: &Value) -> Option<&'static str> {
     if proof["scope"]["kind"] != "seat" {
         return None;
@@ -1044,7 +1013,6 @@ fn own_problem(proof: &Value, target: &str, actors: &Value) -> Option<&'static s
     None
 }
 
-/// gen3 order_problem: why the newest lane-order event cannot be trusted, or None.
 fn order_problem(row: &Value, actors: &Value) -> Option<&'static str> {
     let revision = positive(row.get("revision"));
     if !row.get("v").is_some_and(|v| v.is_u64() && v.as_u64() == Some(SCHEMA as u64)) || row["event"] != "lanes_order" || revision.is_none() {
@@ -1103,7 +1071,6 @@ impl Source<'_> {
         Ok(self.root().join(name))
     }
 
-    /// gen3 _latest: the newest complete event, read from at most two event caps at the end, without a lock.
     fn latest(&self, path: &Path) -> (Option<Value>, Option<String>, Value) {
         use std::os::unix::fs::FileExt;
         let file = match fleetd_infra::fs::open_no_follow(path, std::fs::OpenOptions::new().read(true), true) {
@@ -1134,7 +1101,6 @@ impl Source<'_> {
         }
     }
 
-    /// gen3 _order_read: the newest trusted event, or why none is.
     fn order(&self, path: &Path) -> Order {
         let actors = match self.actors() {
             Ok(a) => a,
@@ -1147,7 +1113,6 @@ impl Source<'_> {
         Order { record: if why.is_some() { None } else { row }, why, observation, actors: Some(actors) }
     }
 
-    /// gen3 _apply_orders: each rostered seat's authored order first, then the rest by task priority.
     fn apply_orders(&self, board: &mut Board) {
         let order = match self.order_path() {
             Ok(path) => self.order(&path),
@@ -1188,7 +1153,6 @@ impl Source<'_> {
     }
 }
 
-/// gen3 _applicable: a seat proof applies while both its names still bind to its actor.
 fn applicable(proof: &Value, target: &str, actors: Option<&Value>) -> bool {
     if proof["scope"]["kind"] != "seat" {
         return true;
@@ -1209,7 +1173,6 @@ struct Set {
 }
 
 impl Source<'_> {
-    /// gen3 _scope: the caller's grant to order `target`'s lanes.
     fn scope(&self, actor_id: &str, target: &str, projects: &BTreeSet<String>, actors: &Value, population: &Map<String, Value>) -> Result<Value, String> {
         let granted = |name: &str| actors["by_name"][name.to_lowercase().as_str()].as_str() == Some(actor_id);
         if granted(target) {
@@ -1225,7 +1188,6 @@ impl Source<'_> {
         Ok(json!({"kind": "projects", "projects": allowed}))
     }
 
-    /// gen3 set_order: the ONLY writer. The caller's grant checked, the order merged and appended, under the ledger's lock.
     fn set_order(&mut self, caller: &str, target: &str, tokens: &[String]) -> Result<Set, String> {
         let path = self.order_path()?;
         let bounds = crate::ledger::Bounds { lock_wait: self.st.lanes.order_lock_timeout, ..self.st.ledger };
@@ -1308,7 +1270,6 @@ fn fault(path: &Path, f: crate::ledger::Fault) -> String {
     format!("{}: {f:?}", path.display())
 }
 
-/// A random UUID4's hex, as gen3's uuid.uuid4().hex.
 fn uuid() -> Result<String, String> {
     let mut b = fleetd_infra::crypto::random_bytes::<16>().map_err(|e| e.to_string())?;
     b[6] = (b[6] & 0x0f) | 0x40;
@@ -1316,7 +1277,6 @@ fn uuid() -> Result<String, String> {
     Ok(fleetd_infra::crypto::hex_encode(&b))
 }
 
-/// gen3 _resolve: each order token as exactly one eligible lane of the target.
 fn resolve(tokens: &[String], rows: &[&Lane], scope: &Value) -> Result<Vec<Value>, String> {
     let (mut selected, mut seen) = (Vec::new(), HashSet::new());
     for token in tokens {
@@ -1365,7 +1325,6 @@ enum Grade {
 }
 
 impl Source<'_> {
-    /// gen3 _check_sources: (roots, missing) a check may read, or why none.
     fn check_sources(&self, project: Option<&str>) -> Result<Roots, String> {
         let population = self.projects()?;
         if let Some(p) = project.filter(|p| !population.contains_key(*p)) {
@@ -1484,15 +1443,13 @@ impl Source<'_> {
         let (trunk, _) = self.trunk(&root, &common, &budget).ok()?;
         let trunk_tip = trunk["tip"].as_str()?;
         let n = fleetd_infra::revlist_cache::count_one_way(&common, tip, trunk_tip, || {
-            let ran = self.git(&root, Some(&common), &budget, &["rev-list", "--count", &format!("{tip}..{trunk_tip}")]).map_err(|_| ())?;
-            ran.ok().then(|| ran.out.trim().parse::<u64>().ok()).flatten().ok_or(())
+            let ran = self.git(&root, Some(&common), &budget, &["rev-list", "--count", &format!("{tip}..{trunk_tip}")]).map_err(|_| "git rev-list failed".to_owned())?;
+            ran.ok().then(|| ran.out.trim().parse::<u64>().ok()).flatten().ok_or_else(|| "git rev-list failed".to_owned())
         })
         .ok()?;
         usize::try_from(n).ok()
     }
 
-    /// gen3 _check_commit: YES only when a readable trunk proves ancestry, NO only when every readable trunk proves the
-    /// opposite and none is missing; every other ending is UNKNOWN.
     fn check_commit(&mut self, sha: &str, project: Option<&str>) -> (String, i32) {
         let (roots, missing) = match self.check_sources(project) {
             Ok(got) => got,
@@ -1532,7 +1489,6 @@ impl Source<'_> {
         (check_line(sha, LANDED_UNKNOWN, Some(&reasons.join("; "))), UNKNOWN_RC)
     }
 
-    /// gen3 _check_task: an integrated lane on the row is proof; a source that did not read is UNKNOWN, never "none".
     fn check_task(&mut self, tid: &str, project: Option<&str>) -> (String, i32) {
         let data = self.snapshot(project, true, true);
         let rows: Vec<&Lane> = data.seats.iter().flat_map(|s| &s.lanes).filter(|r| r.task.as_deref() == Some(tid)).collect();
@@ -1584,7 +1540,6 @@ impl Source<'_> {
         (check_line(tid, "no lane on this row; nothing known to be landed", None), 1)
     }
 
-    /// gen3 check: (lines, notes, rc). Read-only: it opens no lane, writes nothing and takes no lock.
     fn check(&mut self, target: Option<&str>, project: Option<&str>) -> CliAnswer {
         let token = target.unwrap_or("").trim();
         if token.is_empty() {
@@ -1605,18 +1560,21 @@ impl Source<'_> {
 
 // ---- the verb ------------------------------------------------------------------------------------------------------
 
-/// Whether `fleet lanes WORDS` writes: only `set` (gen3 fleetd/seats/ops.py WRITES ("lanes", "set")).
 pub fn writes(words: &[String]) -> bool {
     words.len() > 1 && words[0] == "lanes" && words[1] == "set" && !crate::argv::asks_help(words)
 }
 
-/// `fleet lanes ARGS` for `caller`: gen3 cmd_lanes over the resident's sources.
 pub fn command(tasks: &Tasks, st: &Settings, args: &[String], caller: Option<&str>) -> CliAnswer {
+    crate::git::with_bin(st.git_bin.as_deref(), || command_inner(tasks, st, args, caller))
+}
+
+fn command_inner(tasks: &Tasks, st: &Settings, args: &[String], caller: Option<&str>) -> CliAnswer {
     if crate::argv::asks_help(args) {
         return CliAnswer::out(0, USAGE.split('\n').map(str::to_owned).collect());
     }
-    let Some(mut held) = tasks.board_within(st.board.warm_wait) else {
-        return CliAnswer::refuse(1, crate::board::warming(st.board.warm_wait));
+    let mut held = match tasks.board.hold_within(st.board.warm_wait, &format!("fleet lanes for {}", caller.unwrap_or("a caller no seat holds"))) {
+        Ok(held) => held,
+        Err(held_by) => return CliAnswer::refuse(1, crate::board::warming(st.board.warm_wait, &held_by)),
     };
     let resident = held.get_or_insert_with(|| crate::board::Resident::new(st));
     let mut source = Source { tasks, st, kept: resident.kept(st), lens: fleetd_store::ProjectLens::new(tasks.root()) };
@@ -1675,7 +1633,6 @@ pub fn command(tasks: &Tasks, st: &Settings, args: &[String], caller: Option<&st
     CliAnswer::out(rc, render(&data))
 }
 
-/// The board as text, one seat after another (gen3 cmd_lanes).
 fn render(data: &Board) -> Vec<String> {
     let mut lines = Vec::new();
     for seat in &data.seats {
@@ -1719,8 +1676,6 @@ mod tests {
 
     #[test]
     fn the_board_reads_task_rows_appended_after_the_record_opened() {
-        // 12-06: a front that had opened the task record before follow.jsonl held its rows answered every task "not in
-        // the task ledger" on its next board (job_d1e36ca4c32051de63917bc3, on a loaded node); the board read the old fold.
         let root = std::env::temp_dir().join(format!("lanes-fold-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&root).unwrap();
@@ -1799,6 +1754,37 @@ mod hardening_tests {
         row.tip = "abc".into();
         let (short_line, _) = source.check_row_by_branch("task/1", &row, None);
         assert!(short_line.contains("(tip abc)"), "expected short tip preserved, got: {short_line}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn checkout_member_refuses_symlinked_commondir_and_backlink() {
+        use std::os::unix::fs::symlink;
+        let root = std::env::temp_dir().join(format!("failopen-w4-lanes-cm-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let common = root.join("repo/.git");
+        let wt_admin = common.join("worktrees/w1");
+        let wt_dir = root.join("wt");
+        std::fs::create_dir_all(&wt_admin).unwrap();
+        std::fs::create_dir_all(&wt_dir).unwrap();
+
+        let decoy_common = root.join("decoy-commondir");
+        std::fs::write(&decoy_common, ".\n").unwrap();
+        symlink(&decoy_common, common.join("commondir")).unwrap();
+        assert!(
+            !checkout_member(&common, &common),
+            "checkout_member must refuse symlinked commondir"
+        );
+
+        let wt_dot = wt_dir.join(".git");
+        std::fs::write(&wt_dot, format!("gitdir: {}\n", wt_admin.display())).unwrap();
+        let decoy_back = root.join("decoy-gitdir");
+        std::fs::write(&decoy_back, format!("{}\n", wt_dot.display())).unwrap();
+        symlink(&decoy_back, wt_admin.join("gitdir")).unwrap();
+        assert!(
+            !checkout_member(&wt_dot, &common),
+            "checkout_member must refuse symlinked worktree gitdir backlink"
+        );
         let _ = std::fs::remove_dir_all(&root);
     }
 }

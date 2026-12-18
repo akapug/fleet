@@ -1,6 +1,4 @@
-//! `FileStore`: the JSON snapshot `FabStore` the tests run a `FabService` on (exclusive flock, writer epoch fence, atomic
-//! JSON, audit JSONL). It lives with the tests because no production root opens it: the daemon's store is gen3's own
-//! fabd.sqlite3 (`FabService::open`), and a `FileStore` starts a blank domain wherever it finds none.
+//! `FileStore`: the JSON snapshot `FabStore` the tests run a `FabService` on (exclusive flock, writer epoch fence, atomic JSON, audit JSONL).
 
 use fleetd_fab::probe::NodeProber;
 use fleetd_fab::store::{AuditEntry, FabStore, StoreSnapshot, ZERO_HASH};
@@ -47,7 +45,6 @@ impl FileStore {
     pub fn open(config: &FabConfig) -> Result<Self, FabError> {
         fs::create_dir_all(&config.data_dir)?;
         let lock_path = config.data_dir.join(DEFAULT_LOCK_FILE_NAME);
-        // The base crate's flock: the same lock gen3's fabd takes, granted only while the path names its inode.
         let lock = LockGuard::try_exclusive(&lock_path).map_err(|err| {
             if err.kind() == ErrorKind::WouldBlock {
                 FabError::new(

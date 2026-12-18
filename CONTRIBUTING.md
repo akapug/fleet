@@ -4,7 +4,7 @@ Thanks for helping. Keep a change small and about one problem, and include a tes
 
 ## Before you start
 
-You need Linux on x86-64, git, a C compiler, a stable Rust toolchain (tested with 1.100) and Go 1.23 or later (tested with 1.27). The README's quickstart and `docs/install.md` cover using a built release; this page is for building from a checkout.
+You need Linux (x86-64 or ARM64) or macOS (Apple silicon or Intel), git, a C compiler, a stable Rust toolchain (tested with 1.100) and Go 1.23 or later (tested with 1.27). The README's quickstart and `docs/install.md` cover using a built release; this page is for building from a checkout.
 
 ## Build and install from a checkout
 
@@ -14,7 +14,7 @@ From the root of the repository:
 sh scripts/install
 ```
 
-The script names any missing tool before it writes anything, builds the server and Fab, builds the command line and stages it with the rules and guides under `~/.fleet/_global/artifacts/fleet/runtime`. It then links `live` to that release and prints two lines for your shell profile. Run it again after a change to upgrade the staged release, then restart `fleetd`.
+The script names any missing tool before it writes anything, builds the server and Fab, builds the command line and stages it with the rules and guides under `~/.fleet/_global/artifacts/fleet/runtime`. It then links `live` to that release and prints three lines for your shell profile. Run it again after a change to upgrade the staged release, then restart `fleetd`.
 
 To build only the server and Fab by hand:
 
@@ -37,10 +37,10 @@ To build only the server and Fab by hand:
 | `rust/crates/fleetd-gates`, `fleetd-release`, `fleetd-housekeeping`, `fleetd-actuators`, `fleetd-infra` | testing and landing; releases; health and cleanup; phone, secrets and fixes; shared code |
 | `go/client` | the Go command line, built as `fleetc` |
 | `rules/` | hook rules (TypeScript), listed in `rules/files.txt` |
-| `culture/`, `contrib/cultures/`, `examples/cultures/` | rule sets, team styles and example skills |
+| `culture/`, `contrib/cultures/` | rule sets and team styles |
 | `docs/` | guides for people who use Fleet |
-| `routes.json`, `routes-client.json` | the route table: one entry per `fleet` and `fab` command, and the client's projection of it |
-| `catalogs/` | the JSONL tables the server embeds at build time: routes, jobs and verbs, settings and verbs, one per duty |
+| `go/kept-client/routes.json`, `go/kept-client/routes-client.json` | the route table: one entry per `fleet` and `fab` command, and the client's projection of it |
+| `ledger/` | the JSONL tables the server embeds at build time: routes, jobs and verbs, settings and verbs, one per duty |
 | `checks/` | the budgets and settings the server's build-time wiring check reads; the rest of the internal checks stay out of this copy |
 | `blackbox/` | one expected-answer fixture the chat boundary lib tests read at build time; the other recordings stay out of this copy |
 | `scripts/` | the install, release-packing and staging scripts the guides run: `install`, `package-release`, `build-kept-fleet`, `stage-fleetd` |

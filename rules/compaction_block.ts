@@ -1,5 +1,3 @@
-// fleetd/hooks/rungs/compaction_block.py as a hosted rule: the carry block after a compact or a resume.
-//
 // The rung's own decision is its gate (a compact or a resume of the main thread) and its `if text`; the carry itself is
 // `compaction.for_hook(payload)`, the `compaction.carry` fact.
 //

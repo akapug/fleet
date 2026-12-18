@@ -1,17 +1,6 @@
-//! The task verbs, as gen3 answers them: `fab task show|list|history|add` (fleetd/follow.py cmd_task) and the fenced
-//! writes `claim|comment|close|observed|update` (fleetd/taskverbs.py command, fleetd/follow.py Follow.claim; a row the
-//! routed union holds is written in its own legacy ledger, crate::legacy; update's leg is crate::update), behind the
-//! gates fleetd/ownerops.py puts in front of every task op. Each answers stdout, stderr and an exit code.
-//!
 //! Not built yet, each refused by name rather than ignored: reading the routed union (crate::union) from
 //! `list --evidence` and `--force` (the override door). `--affects` admits through `fleetd_seats::restlive::admit`
 //! over `HomeAuthority`, and a close or observation that cites a commit is proven by crate::commitproof before the write.
-//!
-//! RETIRED, never to be ported (owner 12-12 05:35Z, ledger proposal point 5): gen3's add-fold, which landed an add on the
-//! open row whose title shared words with it (follow.add_fold_min_shared, follow.add_fold_min_overlap, follow.add_closest,
-//! and `--new` to opt out). A spaced sample of 20 folds read 12 as a different case (ledger-eval-1212), so it hid new work
-//! inside unrelated rows. An add files its own row; a machine producer's repeats count into one row only by its exact
-//! cause (`fab task report --cause`, crate::report).
 
 mod close;
 
@@ -28,15 +17,32 @@ use std::path::Path;
 use serde_json::{json, Map, Value};
 pub(crate) use fleetd_infra::json::truthy;
 
-/// The claim ref a seat's `fab task claim` writes (gen3 CLAIM_REF), the helper pool's own spelling.
+/// Which door a write comes through (the sig-v2 epistemic-rank port): the seat-facing CLI (`fab task`, any
+/// wire caller) or an in-process machine duty that verified by execution (`Tasks::machine_observed`). The door
+/// alone decides the rank a write mints — `measured` for the machine's own verification, `told` for a seat's
+/// word (`ruled` only for the owner/lead close of another seat's row, close::close_rank). No field of any
+/// request carries a rank: it is decided here and restamped on every write, so a client can never supply one.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Door {
+    Cli,
+    Machine,
+}
+
+/// The rank word a record renders with: `measured` and `ruled` render as themselves; a told or rankless
+/// record is a seat's word and renders `said`, never "observed".
+pub(crate) fn rank_word(rec: &Row) -> &'static str {
+    match s(rec, "rank") {
+        "measured" => "measured",
+        "ruled" => "ruled",
+        _ => "said",
+    }
+}
+
 pub(crate) const CLAIM_REF: &str = "claimed:";
-/// Refs one record carries (gen3 REFS_MAX) and criteria it keeps (gen3 `_record`'s slice): the row's shape.
 pub(crate) const REFS_MAX: usize = 12;
 pub(crate) const CRITERIA_MAX: usize = 7;
-/// How much of a row's next act and title a list line keeps (gen3 NEXT_CELL_CHARS and `list_title`).
 const NEXT_CELL_CHARS: usize = 36;
 const LIST_TITLE_CHARS: usize = 70;
-/// gen3 unchanged.TAIL: the one line a verb whose target already holds the ask answers.
 const UNCHANGED_TAIL: &str = "nothing was written and nobody was told";
 pub(crate) const FIRST_RECORD: &str = "A task enters the record with `fab task add TITLE --act TEXT --due WHEN` (which mints the next task/N) or `fleet step task/N --act TEXT --due WHEN` on an id you hold; a goal with `fab goal add`";
 
@@ -63,7 +69,6 @@ impl Say {
         self
     }
 
-    /// Its stdout lines, as gen3's owner.run answers them (chatops._answer `lines`).
     pub fn lines(&self) -> &[String] {
         &self.out
     }
@@ -82,13 +87,10 @@ impl Say {
     }
 }
 
-/// gen3 unchanged.said: the one line a verb whose target already holds the ask answers.
 pub(crate) fn said(subject: &str, state: &str) -> String {
     format!("{subject}: already {state}: {UNCHANGED_TAIL}")
 }
 
-/// Outcome error from a task op: either a typed protocol refusal (e.g. `AUTH_DENIED` when a key was revoked while
-/// a commit proof ran outside the writer lock, gen3 55d7c3c40b9d) or an unreadable task record (`task_unavailable`).
 pub(crate) enum TaskError {
     Refused(Refusal),
     Unavailable(String),
@@ -100,8 +102,6 @@ impl From<String> for TaskError {
     }
 }
 
-/// Re-admit the proved caller against the live identity store after stepping outside the writer lock (gen3 55d7c3c40b9d):
-/// a key revoked, session closed, or grant withdrawn while a commit proof ran refuses `AUTH_DENIED` and writes nothing.
 fn readmit_caller(raw_caller: Option<&Value>, roster: &dyn Roster) -> Result<(), Refusal> {
     let Some(raw) = raw_caller else { return Ok(()); };
     let cap = raw.get("capabilities").and_then(Value::as_array)
@@ -152,8 +152,7 @@ fn resolve_single_id(record: &Record, verb: &str, words: &[String], bare_tail: &
     }
 }
 
-/// One task op. `cwd` is the caller's working directory, which the commit-citation door asks first when it belongs to the
-/// row's project (gen3 taskverbs.commit_proof). Err is a record that could not be read: UNKNOWN, never absent.
+/// One task op.
 #[cfg(test)]
 pub(crate) fn task(
     t: &Tasks,
@@ -174,6 +173,24 @@ pub(crate) fn task(
     }
 }
 
+/// The machine write door (`Tasks::machine_observed`): the `observed` write path entered by an in-process duty
+/// that itself verified what it writes (the land meter's trunk-cite and band readings), so the record is stamped
+/// `measured`. Not an op: no wire caller reaches it, and the rank is never a field of any request.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn machine_observed(
+    t: &Tasks, id: &str, evidence: &str, close: bool, repo: Option<&str>,
+    caller: &Caller, raw_caller: Option<&Value>, roster: &dyn Roster, cwd: Option<&str>,
+) -> Result<Say, TaskError> {
+    let mut args = vec![id.to_owned(), "--evidence".to_owned(), evidence.to_owned()];
+    if close {
+        args.push("--close".to_owned());
+    }
+    if let Some(repo) = repo {
+        args.extend(["--repo".to_owned(), repo.to_owned()]);
+    }
+    fenced(t, Say::default(), "observed", &args, caller, raw_caller, roster, cwd, Door::Machine)
+}
+
 pub(crate) fn task_call(
     t: &Tasks,
     verb: &str,
@@ -192,8 +209,6 @@ pub(crate) fn task_call(
         });
         return Ok(say);
     }
-    // `handoff` is its own door (gen3 ownerops routes it to Follow.handoff/handoff_many and taskverbs.legacy_handoff):
-    // one row or a family moves owner in whichever ledger holds it, and the seats involved are told by DM.
     if verb == "handoff" {
         return crate::handoff::handoff(t, args, caller, roster).map_err(TaskError::Unavailable);
     }
@@ -211,7 +226,7 @@ pub(crate) fn task_call(
         return Ok(say.fail(2, &refused));
     }
     if matches!(verb, "claim" | "comment" | "close" | "observed" | "standdown" | "update") {
-        return fenced(t, say, verb, args, caller, raw_caller, roster, cwd);
+        return fenced(t, say, verb, args, caller, raw_caller, roster, cwd, Door::Cli);
     }
     // Show and list read the same routed rows as fenced writes; add mints past every id the routed union holds.
     // The union's lock is always taken before the record's.
@@ -231,7 +246,6 @@ pub(crate) fn task_call(
     .map_err(TaskError::Unavailable)
 }
 
-/// gen3 TASK_LEG_FLAGS: the fields each leg reads; another leg's flag is refused rather than ignored.
 fn leg_flags(verb: &str) -> &'static [&'static str] {
     match verb {
         "show" => &["json", "project", "ledger"],
@@ -283,15 +297,12 @@ pub(crate) fn switch(fields: &Map<String, Value>, key: &str) -> bool {
     fields.get(key) == Some(&Value::Bool(true))
 }
 
-/// The N of a `task/N` id (gen3 `_taken_ids`: the id's own tail, when it is all digits).
 pub(crate) fn task_number(id: &str) -> Option<u64> {
     id.strip_prefix("task/")
         .filter(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
         .and_then(|n| n.parse::<u64>().ok())
 }
 
-/// gen3 `task_id`: task/N, goal/N and a project's own id stand as written; a bare N names only the caller's own
-/// project's record, and gen5 has no project registry yet, so a bare number refuses, naming every record numbered N.
 fn task_id(token: &str, record: &Record) -> Result<Option<String>, String> {
     let t = token.trim();
     let digits = t.strip_prefix('#').unwrap_or(t);
@@ -320,12 +331,10 @@ fn number(n: &str) -> bool {
     !n.is_empty() && n.len() <= 9 && !n.starts_with('0') && n.bytes().all(|b| b.is_ascii_digit())
 }
 
-/// gen3 GOAL_ID: goal/N.
 pub(crate) fn goal_id(t: &str) -> bool {
     t.strip_prefix("goal/").is_some_and(number)
 }
 
-/// gen3 TASK_ID: a lowercase prefix of up to 41 characters, a slash, N.
 pub(crate) fn full_task_id(t: &str) -> bool {
     let Some((prefix, n)) = t.split_once('/') else {
         return false;
@@ -429,9 +438,6 @@ fn history(record: &Record, mut say: Say, fields: &Map<String, Value>, words: &[
     say
 }
 
-/// The project a row is tagged with (gen3 taskrows.tagged_project): its `about`, else its `project`; untagged is None.
-/// gen3 follow.py `_rank`: the `fab task priorities` sort key. Rank order in the live `tasks.priorities` set (a rank
-/// it does not hold sorts after every one it does), then the next clock event, then filing order, then the id.
 fn rank<'a>(record: &Record, row: &'a Row) -> (usize, f64, f64, &'a str) {
     let ranks = &record.settings.priorities;
     let at = row.get("priority").and_then(Value::as_str).and_then(|p| ranks.iter().position(|r| r == p));
@@ -449,10 +455,6 @@ pub(crate) fn tagged_project(row: &Row) -> Option<&str> {
         .find(|p| !p.is_empty())
 }
 
-/// `fab task list` and `fab task priorities` (gen3 follow.py cmd_task's shared leg): the same rows, the second sorted by
-/// rank, deadline and filing order (`rank`). `list` also tails the routed union's rows no live native id supersedes
-/// (gen3 `_canonical_listed`): a per-project row such as demo/101 lists as it is, open rows by default and closed
-/// rows with --all. `priorities` reads the native record alone, as gen3's does.
 fn list(
     record: &Record, mut say: Say, verb: &str, fields: &Map<String, Value>, words: &[String], caller: &Caller,
     union: Option<&Result<std::sync::Arc<crate::union::Rows>, String>>,
@@ -492,10 +494,6 @@ fn list(
     if verb == "priorities" {
         rows.sort_by(|a, b| rank(record, a).partial_cmp(&rank(record, b)).unwrap_or(std::cmp::Ordering::Equal));
     }
-    // gen3 `_canonical_listed`: the fold's rows no native id in this listing's open/closed scope supersedes, narrowed
-    // by the same owner and project. The owner filter applies only after the supersession set is computed, so a
-    // handoff's old owner cannot rediscover the row through its obsolete union copy. Only `list` reads the fold;
-    // `priorities` does not, as gen3's does not.
     let urows = if verb == "list" {
         Some(match union {
             Some(Ok(rows)) => std::sync::Arc::clone(rows),
@@ -537,8 +535,6 @@ fn list(
     }
     for rec in rows {
         let shown = shown_state(record, rec, now);
-        // A row the reader holds as abandoned(stale) owes no live due date: its clock reads stopped, not "due in 8h"
-        // (owner 12-12, ledger follow-on item 1). The stored due still rides in --json, which carries the whole row.
         let d = if shown == STALE {
             "-".to_owned()
         } else {
@@ -551,8 +547,6 @@ fn list(
             nonempty(rec, "priority", "-"), s(rec, "id"), shown, text::cut(s(rec, "owner"), 16), d, next_cell(rec), list_title(rec)));
     }
     for rec in listed {
-        // gen3's listed line: the fold row's own hot fields in the same columns, the clock column "-" (a union row
-        // carries no native deadline), and the title cut raw at 70 rather than suppressed when it repeats its id.
         let field = |key: &str| rec.get(key).filter(|v| truthy(v)).map(plain).unwrap_or_default();
         let dash = |v: String| if v.is_empty() { "-".to_owned() } else { v };
         say.out(&format!("{:<3} {:<12} {:<9} {:<16} {:<18} {:<36} {}",
@@ -582,15 +576,8 @@ pub(crate) fn obj<'a>(rec: &'a Row, key: &str) -> Option<&'a Row> {
         .filter(|o| !o.is_empty())
 }
 
-/// gen3 `deadline`: the record's next clock event (epoch, what): due, stale, round, retry, lead or phone.
-/// What a reader shows for a stale row (owner 12-12 05:35Z, ledger proposal point 4).
 pub(crate) const STALE: &str = "abandoned(stale)";
 
-/// RECHECK, NOT DUE (owner 12-12 05:35Z, ledger proposal point 4): the state `list`, `show` and `priorities` show for
-/// `rec` at `now`. An open task row nobody has spoken for in `tasks.stale_days` (`spoken_at`) reads `abandoned(stale)`; a
-/// row gen3's due pager marked `late` (its `goal-steps` `late` event) otherwise reads `open`, because a fixed due date no
-/// longer makes a row late (12-12: 386 of 494 live rows were past due, median 4.2 days). Derived on every read and never
-/// written, so a comment, a commit naming the row or a reopen restores it, and no row is deleted.
 pub(crate) fn shown_state(record: &Record, rec: &Row, now: f64) -> String {
     let state = s(rec, "state");
     if s(rec, "kind") != "task" || !matches!(state, "open" | "active" | "late") {
@@ -675,8 +662,6 @@ pub(crate) fn deadline(record: &Record, rec: &Row) -> Option<(f64, &'static str)
     earliest(cands)
 }
 
-/// When a checked goal's next round is due (gen3 `deadline`'s round leg): its last touch plus its recheck, while it is
-/// neither closed, met nor orphaned. The goal loop (crate::goalround) runs the round then.
 pub(crate) fn round_at(rec: &Row) -> Option<f64> {
     if closed(rec) || matches!(s(rec, "state"), "met" | "orphaned") { return None; }
     let recheck = f(rec, "recheck_s").filter(|r| *r != 0.0)?;
@@ -701,8 +686,6 @@ pub(crate) fn show_lines(record: &Record, rec: &Row) -> Vec<String> {
         format!("{} [{}] {}", s(rec, "id"), state, label(rec)),
         format!("  owner     {}{}", s(rec, "owner"), if priority.is_empty() { String::new() } else { format!("  priority {priority}") }),
         format!("  next      {}", nonempty(rec, "next", "not named")),
-        // An abandoned(stale) row owes no live due date and no running clock (owner 12-12, ledger follow-on item 1);
-        // the stored due still rides in --json, which carries the whole row.
         format!("  due       {}", if state == STALE { "none".to_owned() } else { f(rec, "due").map_or("none".into(), |d| format!("{} ({})", iso(d), ago(now - d))) }),
         format!("  recheck   {}", f(rec, "recheck_s").filter(|r| *r != 0.0).map_or("none".into(), |r| format!("every {}", ago(-r).replace(" from now", "")))),
         format!("  clock     {}", if state == STALE { format!("stopped ({state})") } else { deadline(record, rec).map_or(format!("stopped ({state})"), |(at, what)| format!("{what} at {}", iso(at))) }),
@@ -767,8 +750,8 @@ pub(crate) fn show_lines(record: &Record, rec: &Row) -> Vec<String> {
         let (command, who) = qa_remedy(s(rec, "id"));
         out.push(format!("  QA        NOT closed: {}; {who}: `{command}`", s(qa, "why")));
     }
-    if let Some(o) = obj(rec, "observed") { out.push(format!("  observed  by {}: {}", s(o, "by"), s(o, "evidence"))); }
-    if let Some(c) = obj(rec, "closed") { out.push(format!("  closed    {state} by {}: {}", s(c, "by"), s(c, "why"))); }
+    if let Some(o) = obj(rec, "observed") { out.push(format!("  {} by {}: {}", rank_word(o), s(o, "by"), s(o, "evidence"))); }
+    if let Some(c) = obj(rec, "closed") { out.push(format!("  closed    {state}, {} by {}: {}", rank_word(c), s(c, "by"), s(c, "why"))); }
     if let Some(u) = obj(rec, "closed_unverified") {
         out.push(format!("  unverified {} (by {})", nonempty(u, "why", "closed on prose"), nonempty(u, "by", "unknown")));
     }
@@ -802,10 +785,6 @@ pub(crate) fn plain(v: &Value) -> String {
 
 // ---- add ------------------------------------------------------------------------------------------------------
 
-/// Whose work a row filed from `cwd` is (gen3 follow.py cmd_task's add leg over `Scope`): the project the registry gives
-/// that directory, `fleet` when none claims it or when it is one of fleet's own (`follow.ledger_seat_projects`). An unread
-/// registry tags nothing: None, which the add prints as UNKNOWN. Err refuses a directory of an UMBRELLA project, whose
-/// folder is there and is no git checkout: it holds other projects, so it names no one project's work.
 fn filed_from(root: &Path, ours: &[String], cwd: Option<&str>) -> Result<Option<String>, String> {
     let Ok(projects) = crate::lanes::projects(root) else { return Ok(None) };
     let own = crate::update::OWN_PROJECT;
@@ -830,7 +809,6 @@ fn add(
     if title.is_empty() { return say.fail(2, &format!("fab task add: a task needs a title\n{TASK_USAGE}")); }
     fields.insert("title".into(), Value::from(title));
     if let Some(project) = flag(&fields, "project").map(str::to_owned) {
-        // A named project is proven the way a move proves it (gen3 follow.cmd_task over taskverbs._moved_project).
         let project = match crate::update::moved_project(root, &project) {
             Ok(project) => project,
             Err(e) => return say.fail(2, &format!("fab task add: {e}. Nothing was written")),
@@ -891,7 +869,6 @@ fn add(
     }
 }
 
-/// gen3 `follow._affects`: validate each seat name, dedup in order, and enforce `restlive::MAX`.
 fn parse_affects(words: &[Value]) -> Result<Vec<String>, String> {
     let mut out: Vec<String> = Vec::new();
     for word in words {
@@ -914,7 +891,6 @@ fn parse_affects(words: &[Value]) -> Result<Vec<String>, String> {
     Ok(out)
 }
 
-/// gen3 `_admit` and `_record`: a new task's checked parts, or why it is refused. The id is minted under the lock.
 pub(crate) fn admit(record: &Record, kind: &str, fields: &Map<String, Value>, by: &str, now: f64, roster: &dyn Roster) -> Result<Row, String> {
     admit_with_authority(record, kind, fields, by, now, roster, None)
 }
@@ -923,9 +899,6 @@ fn admit_with_authority(
     record: &Record, kind: &str, fields: &Map<String, Value>, by: &str, now: f64, roster: &dyn Roster,
     authority: Option<&dyn fleetd_seats::restlive::Authority>,
 ) -> Result<Row, String> {
-    // task/13909: over the bound the text is refused, not cut. The bound is a setting (`tasks.field_max`, gen3
-    // `follow.TEXT_MAX` 600); the refusal names the bound and the length and points at --criterion, the door for the
-    // long part, as the goal side refuses over `goals.field_max` (goalcriteria.rs).
     let max = record.settings.field_max;
     for key in ["title", "next", "criteria", "refs", "go_live_down", "about", "project"] {
         let Some(raw) = fields.get(key) else { continue };
@@ -997,8 +970,6 @@ fn admit_with_authority(
     Ok(row.as_object().cloned().unwrap_or_default())
 }
 
-/// gen3 `_clock`: (due, recheck_s) from --due / --recheck; neither is a refusal. A stamp's due is whole seconds, as
-/// gen3 writes it.
 pub(crate) fn clock_of(record: &Record, fields: &Map<String, Value>, now: f64) -> Result<(Value, Value), String> {
     let mut due = Value::Null;
     if let Some(word) = flag(fields, "due") {
@@ -1020,7 +991,6 @@ pub(crate) fn clock_of(record: &Record, fields: &Map<String, Value>, now: f64) -
     Ok((due, recheck))
 }
 
-/// The event members every append carries (gen3 `_append_native` and `_publish`).
 pub(crate) fn stamp(row: &mut Row, ev: &str, by: &str, note: Value, now: f64) {
     row.insert("ev".into(), Value::from(ev));
     row.insert("by".into(), Value::from(by));
@@ -1037,14 +1007,8 @@ pub(crate) enum Done {
     Unchanged(String),
 }
 
-/// gen3 taskverbs `command` over `_mutate`: the write goes where `route` says the id is. A live native record wins with no
-/// legacy read; otherwise the routed union is read (before any lock: one write never holds two ledgers' locks) and
-/// `legacy::pick` decides, so a row the gate counts is written in the legacy ledger it lives in (`legacy`). `update` reads
-/// the same way (gen3 taskverbs.mutate routes it too): it once read no union, so a routed row `show` and `comment` reach
-/// answered "no task" to it. Every native write passes the custody fence.
-/// Err is a record that could not be read: UNKNOWN, never absent.
 #[allow(clippy::too_many_arguments)]
-fn fenced(t: &Tasks, mut say: Say, verb: &str, args: &[String], caller: &Caller, raw_caller: Option<&Value>, roster: &dyn Roster, cwd: Option<&str>) -> Result<Say, TaskError> {
+fn fenced(t: &Tasks, mut say: Say, verb: &str, args: &[String], caller: &Caller, raw_caller: Option<&Value>, roster: &dyn Roster, cwd: Option<&str>, door: Door) -> Result<Say, TaskError> {
     let (opts, text): (&[Opt], bool) = match verb {
         "update" => (&crate::update::OPTS, false),
         "standdown" => (&[Opt("--until", "until", true, true)], true),
@@ -1104,9 +1068,6 @@ fn fenced(t: &Tasks, mut say: Say, verb: &str, args: &[String], caller: &Caller,
         let where_ = if verb == "standdown" { "the native record" } else { "the native record or the routed task union" };
         return Ok(say.fail(2, &format!("fab task {verb}: no task {id} in {where_}")));
     }
-    // gen3's claim force leg (fleetd/follow.py + fleetd/override.py): `--force` takes the row past its holder through
-    // the override door — the custody actuator fences the old holder and the append publishes under the same CAS.
-    // A legacy row has no native witness to settle against, so the door refuses it by name.
     if verb == "claim" && switch(&got.opts, "force") {
         if home != Home::Native {
             return Ok(say.fail(2, &format!("fab task claim: --force moves a native row; {id} lives in a legacy ledger, whose claim has no fence")));
@@ -1114,11 +1075,6 @@ fn fenced(t: &Tasks, mut say: Say, verb: &str, args: &[String], caller: &Caller,
         return claim_forced(t, say, &id, by, &got);
     }
     let fold = (verb == "close").then(|| text::fold_named(&got.text.join(" "))).flatten().map(|target| fold_verdict(t, &st, &target, None));
-    // THE COMMIT-CITATION DOOR (gen3 taskverbs.commit_proof): a close or observation that cites a commit proves it before
-    // anything is written. The note is the one the write amends (evidence for `observed`, the text for `close`). The row
-    // the write will amend is the one this call read; the caller's cwd leads when it belongs to the row's project, and
-    // `--repo DIR` names a checkout the tag alone cannot reach. A citation that does not verify refuses here; a verified
-    // proof rides on the amended row.
     let note = amend_note(verb, &got);
     let Some(row) = (match home {
         Home::Legacy => rows.as_ref().and_then(|u| u.get(&id)),
@@ -1155,9 +1111,16 @@ fn fenced(t: &Tasks, mut say: Say, verb: &str, args: &[String], caller: &Caller,
         }
     } else { None };
     let recheck = (proof.is_some() || decision.is_some()).then_some(raw_caller).flatten();
+    // THE RANK THE DOOR MINTS (the sig-v2 epistemic-rank port): decided here, from the door and the proved caller
+    // alone — never from anything the request carries. The machine door measured; the CLI door told, or ruled for
+    // the owner/lead close over another seat's row. Every write restamps it, so a rank a record carries never
+    // survives a seat's own write.
+    let machine = door == Door::Machine;
+    let observed_rank = if machine { "measured" } else { "told" };
+    let closed_rank = if machine { "measured" } else if closing { close::close_rank(t.root(), &st, row, by) } else { "told" };
     let mut auth_refusal: Option<Refusal> = None;
     let done = match (home, rows.as_deref()) {
-        (Home::Legacy, Some(rows)) => legacy_write(t, &st, rows, verb, &id, by, &got, fold, proof, recheck, roster, &mut auth_refusal, decision.as_ref()),
+        (Home::Legacy, Some(rows)) => legacy_write(t, &st, rows, verb, &id, by, &got, fold, proof, recheck, roster, &mut auth_refusal, decision.as_ref(), observed_rank),
         // Lock custody before even taking the in-process record mutex: force and recovery use this order too.
         _ => crate::custody::Store::open(t.root(), &st).task_write(&id, by, verb, || {
             t.with_record(|record| {
@@ -1176,7 +1139,7 @@ fn fenced(t: &Tasks, mut say: Say, verb: &str, args: &[String], caller: &Caller,
                         crate::update::standdown(record, &id, by, &got, caller.project_id)
                     }
                     "update" => crate::update::update(record, &id, by, &got, caller.project_id, roster),
-                    _ => amend(record, verb, &id, by, &got, caller, recheck, roster, &mut auth_refusal, fold, proof, decision.as_ref()),
+                    _ => amend(record, verb, &id, by, &got, caller, recheck, roster, &mut auth_refusal, fold, proof, decision.as_ref(), observed_rank, closed_rank),
                 }?;
                 let wrote = matches!(done, Done::Wrote(_));
                 Ok((done, wrote))
@@ -1192,12 +1155,22 @@ fn fenced(t: &Tasks, mut say: Say, verb: &str, args: &[String], caller: &Caller,
         return Ok(say);
     }
     match done {
-        Ok(Done::Wrote(message)) => {
-            say.out(&message);
+        Ok(Done::Wrote(mut message)) => {
             // Native claims already moved custody in the same transaction as the append.
             if home == Home::Legacy && verb == "claim" {
                 let _ = t.with_custody(|c| c.actuator().moved(&id, by));
             }
+            if home == Home::Native {
+                if verb == "update" {
+                    if let Some(notice) = crate::automeld::after_native(t, &st, &id, verb, by) {
+                        message.push_str("\n  ");
+                        message.push_str(&notice);
+                    }
+                } else if verb == "claim" {
+                    let _ = crate::automeld::after_native(t, &st, &id, verb, by);
+                }
+            }
+            say.out(&message);
         }
         Ok(Done::Unchanged(line)) => say.out(&line),
         Err(e) => return Ok(say.fail(2, &format!("fab task {verb}: {e}"))),
@@ -1205,16 +1178,17 @@ fn fenced(t: &Tasks, mut say: Say, verb: &str, args: &[String], caller: &Caller,
     Ok(say)
 }
 
-/// gen3 `_legacy_claim` and `_legacy_amend`: the row amended in the ledger it lives in, under that ledger's own lock.
 #[allow(clippy::too_many_arguments)]
 fn legacy_write(
     t: &Tasks, st: &Settings, rows: &crate::union::Rows, verb: &str, id: &str, by: &str, got: &argv::Parsed,
     fold: Option<Result<(), String>>, proof: Option<Value>, recheck_caller: Option<&Value>, roster: &dyn Roster,
-    auth_refusal: &mut Option<Refusal>, decision: Option<&close::Decision<'_>>,
+    auth_refusal: &mut Option<Refusal>, decision: Option<&close::Decision<'_>>, observed_rank: &'static str,
 ) -> Result<Done, String> {
     let paths = crate::union::Paths::of(st)?;
     let (ledger, held) = legacy::home(rows, &paths, id)?;
     let mut write = legacy::Write::new(verb, id, by, got, &st.qa_label, fold, proof)?;
+    write.observed_rank = observed_rank;
+    let mut committed_row: Option<Row> = None;
     let wrote = t.legacy_amend(st, &ledger, &held, |prev| {
         check_readmit(recheck_caller, roster, auth_refusal)?;
         if let Some(d) = decision {
@@ -1227,16 +1201,30 @@ fn legacy_write(
             }
         }
         let mut next = write.change(prev, &ledger)?;
-        if let Some(row) = next.as_mut().filter(|r| !legacy::open(r)) {
-            close::settle(row, decision);
+        if let Some(row) = next.as_mut() {
+            if !legacy::open(row) {
+                close::settle(row, decision);
+            }
+            if verb == "claim" || verb == "update" {
+                crate::automeld::prepare(row, verb, by, st);
+            }
+            committed_row = Some(row.clone());
         }
         Ok(next)
     })?;
-    let message = write.answer(wrote);
+    let mut message = write.answer(wrote);
+    if wrote && (verb == "claim" || verb == "update") {
+        if let Some(committed) = committed_row.as_ref() {
+            let target = crate::automeld::LegacyTarget { ledger: &ledger, held: &held, rid: id };
+            if let Some(notice) = crate::automeld::after_legacy(t, st, &target, committed, verb, by) {
+                message.push_str("\n  ");
+                message.push_str(&notice);
+            }
+        }
+    }
     Ok(if wrote { Done::Wrote(message) } else { Done::Unchanged(said(&format!("fab task {verb}"), &message)) })
 }
 
-/// gen3 Follow.claim: the one door a seat takes a row through, as one exclusive `claimed:<seat>` ref.
 fn claim(
     record: &mut Record,
     id: &str,
@@ -1278,6 +1266,7 @@ fn claim(
         row.insert("rev".into(), Value::from(rec.get("rev").and_then(Value::as_u64).unwrap_or(1) + 1));
         let note = if because.is_empty() { format!("claimed by {by}") } else { because.clone() };
         stamp(&mut row, "claim", by, Value::from(note), now());
+        crate::automeld::prepare(&mut row, "claim", by, &r.settings);
         r.publish(row, Expect::Row(&rec))?;
         Ok(Done::Wrote(format!("{id} is yours (claimed:{})", field(by))))
     })
@@ -1288,11 +1277,8 @@ fn force_witness(t: &Tasks, id: &str) -> Result<Value, String> {
     t.with_record(|record| record.locked(|r| Ok(r.get(id).cloned().map(Value::Object).unwrap_or(Value::Null))))
 }
 
-/// gen3 Follow.claim: prepare durably, then admit, publish and settle in one custody transaction. Recovery
-/// samples the native witness in the same lock order. Notices are delivered after the transaction.
 fn claim_forced(t: &Tasks, mut say: Say, id: &str, by: &str, got: &argv::Parsed) -> Result<Say, TaskError> {
     let st = Settings::load(t.root())?;
-    // gen3 `_force_of` ran at dispatch, before the verb read anything: the ask's own refusals lead.
     let force = match crate::override_door::ask(by, flag(&got.opts, "reason"), "cli") {
         Ok(f) => f,
         Err(why) => return Ok(say.fail(2, &format!("fab task claim: {why}"))),
@@ -1323,8 +1309,6 @@ fn claim_forced(t: &Tasks, mut say: Say, id: &str, by: &str, got: &argv::Parsed)
         say.out(&said("fab task claim", &format!("claimed by you ({CLAIM_REF}{})", holder.unwrap_or_default())));
         return Ok(say);
     }
-    // gen3 `force_check`: the row's project off the task fold, the lead off the authored registry, the owner names
-    // off settings — and no capabilities, exactly as gen3's task-verb door binds `override.check`'s default `()`.
     let project = tagged_project(&rec);
     let lead = project.and_then(|p| t.project_lead(p).ok());
     if let Err(why) = crate::override_door::authorize(
@@ -1361,8 +1345,6 @@ fn claim_forced(t: &Tasks, mut say: Say, id: &str, by: &str, got: &argv::Parsed)
     let Some(old) = old else {
         return Ok(say.fail(2, &format!("fab task claim: {id} has no other claimant to force it from; claim it without --force")));
     };
-    // The planned append, exactly as gen3's `_forced` builds it: the mutated row stamped once, its at/ts carried
-    // into the publish so the native witness compares equal.
     let because = field(flag(&got.opts, "because").unwrap_or(""));
     let to = field(by);
     let mut planned_refs: Vec<Value> = refs
@@ -1384,7 +1366,7 @@ fn claim_forced(t: &Tasks, mut say: Say, id: &str, by: &str, got: &argv::Parsed)
         force.reason
     );
     stamp(&mut planned, "claim", by, Value::from(note), now());
-    // gen3's undo hint names the handoff door that would put the row back, whatever kind asked.
+    crate::automeld::prepare(&mut planned, "claim", by, &st);
     let undo = format!("fab task handoff {id} {old} --because 'undo forced move'");
     let native = crate::actuator::NativeIntent {
         source: source.to_string_lossy().into_owned(),
@@ -1417,7 +1399,6 @@ fn claim_forced(t: &Tasks, mut say: Say, id: &str, by: &str, got: &argv::Parsed)
     })?;
     match forced["state"].as_str() {
         Some("proposed") => {
-            // gen3's Proposed: nothing was claimed, exit 0, the one --apply that commits it is named.
             say.out(&format!(
                 "forced move of {id}: proposed, nothing was written; apply it with: {}",
                 forced["apply"].as_str().unwrap_or("")
@@ -1456,16 +1437,17 @@ fn claim_forced(t: &Tasks, mut say: Say, id: &str, by: &str, got: &argv::Parsed)
             return Ok(say.fail(2, &format!("fab task claim: {err}")));
         }
     }
+    let _ = crate::automeld::after_native(t, &st, id, "claim", by);
     say.out(&format!("{id} is yours (claimed:{to}), forced from {old}; {old} is fenced off it and told. Undo: {undo_hint}"));
     Ok(say)
 }
 
-/// gen3 taskverbs `_mutate` for comment, close and observed: one amended whole row, published under the lock.
 #[allow(clippy::too_many_arguments)]
 fn amend(
     record: &mut Record, verb: &str, id: &str, by: &str, got: &argv::Parsed, caller: &Caller,
     recheck_caller: Option<&Value>, roster: &dyn Roster, auth_refusal: &mut Option<Refusal>,
     fold: Option<Result<(), String>>, proof: Option<Value>, decision: Option<&close::Decision<'_>>,
+    observed_rank: &'static str, closed_rank: &'static str,
 ) -> Result<Done, String> {
     let note = amend_note(verb, got);
     let closing = verb == "close" || switch(&got.opts, "close");
@@ -1551,8 +1533,7 @@ fn amend(
             } else {
                 if verb == "observed" {
                     let mut observed = json!({"evidence": note, "by": by, "ts": now, "owner": land.get("owner"),
-                        "land": land.get("land"), "sha": land.get("sha")});
-                    // THE PROOF RIDES ON THE ROW (task/12860), the same record the legacy path writes.
+                        "land": land.get("land"), "sha": land.get("sha"), "rank": observed_rank});
                     if let Some(proof) = &proof {
                         observed["commit"] = proof.clone();
                     }
@@ -1566,7 +1547,7 @@ fn amend(
                 if closing {
                     close::settle(&mut row, decision);
                     row.insert("state".into(), Value::from("done"));
-                    row.insert("closed".into(), json!({"why": note, "by": by, "at": now}));
+                    row.insert("closed".into(), json!({"why": note, "by": by, "at": now, "rank": closed_rank}));
                     if verb == "close" {
                         if let Some(proof) = &proof {
                             row.insert("closed_commit".into(), proof.clone());
@@ -1597,8 +1578,6 @@ fn amend(
     })
 }
 
-/// gen3 follow._qa_remedy (d786b1ff): how a held close is cleared. A legacy goal (goal/N) is cleared by an independent
-/// seat's `fab goal observed`; any other row by `fab task observed` with the landed sha or receipt.
 pub(crate) fn qa_remedy(id: &str) -> (String, &'static str) {
     let goal = id
         .strip_prefix("goal/")
@@ -1612,7 +1591,6 @@ pub(crate) fn qa_remedy(id: &str) -> (String, &'static str) {
     (command, who)
 }
 
-/// gen3 bare_verdict: refused unless a comment on the row already carries the checkable token the verdict points at.
 pub(crate) fn bare_verdict(note: &str, row: &Row) -> bool {
     text::bare_verdict(note)
         && !row
@@ -1623,14 +1601,12 @@ pub(crate) fn bare_verdict(note: &str, row: &Row) -> bool {
             .any(|c| text::specific(c.get("text").and_then(Value::as_str).unwrap_or("")))
 }
 
-/// gen3 row_evidence: an observation, a land or a QA close is the row's own seen-working record.
 pub(crate) fn row_evidence(row: &Row) -> bool {
     ["observed", "landed", "qa_close"]
         .iter()
         .any(|k| row.get(*k).is_some_and(Value::is_object))
 }
 
-/// gen3 open_children: the open rows below this one by `parent` or `continues`, transitively, sorted.
 pub(crate) fn open_children(record: &Record, id: &str) -> Vec<String> {
     let mut below: std::collections::HashMap<&str, Vec<&Row>> = std::collections::HashMap::new();
     for row in record.records() {
@@ -1663,12 +1639,6 @@ pub(crate) fn open_children(record: &Record, id: &str) -> Vec<String> {
     opened
 }
 
-/// gen3 hold_why: why a close still owes a seen-working record. It fires only for a row that claimed a land: an
-/// observation of the land the row carries now (gen3 observed.binds) waives it, and a close naming a fold is waived only on
-/// `fold`, the verdict on the row it names resolved before any lock (`fold_verdict`); a fold with no verdict holds.
-/// A COMMIT-PROVED CLOSE OWES NO SECOND STEP (owner 12-12 05:35Z, ledger proposal point 5): `proved` is a close whose cited
-/// commit crate::commitproof found on the trunk, the seen-working record the hold would ask an `observed --close` for, so it
-/// closes in one step (12-12: 22 commit-cited closes each parked as awaiting-qa and needed a second verb).
 pub(crate) fn hold_why(row: &Row, reason: &str, fold: Option<&Result<(), String>>, proved: bool) -> Option<String> {
     if proved {
         return None;
@@ -1701,8 +1671,6 @@ pub(crate) fn hold_why(row: &Row, reason: &str, fold: Option<&Result<(), String>
     None
 }
 
-/// gen3 fold_verdict: the row a fold close names, proven to exist in one of the two records a task verb reads (`route`),
-/// read before any lock. An unreadable record is UNKNOWN, never absent.
 fn fold_verdict(t: &Tasks, st: &Settings, target: &str, distinct_from: Option<&str>) -> Result<(), String> {
     let unknown = |why: String| format!("the fold names {target}, whose record is UNKNOWN: {why}");
     let native = t.with_record(|r| {
@@ -1762,11 +1730,6 @@ mod panic_audit_tests {
 mod recheck_not_due_tests {
     use super::*;
 
-    /// RECHECK, NOT DUE (owner 12-12 05:35Z, ledger proposal point 4): an open task row with no comment, no commit naming it
-    /// and no reopen for tasks.stale_days reads abandoned(stale) in list (text and --json); a comment, an observation or a
-    /// reopen keeps it open; a row gen3's due pager marked late reads open; a goal is untouched; nothing is written. And the
-    /// read path shows such a row NO due date (list column "-", show "none" and a stopped clock) while a fresh row keeps its
-    /// own (ledger follow-on item 1).
     #[test]
     fn a_row_nobody_spoke_for_in_stale_days_reads_abandoned_stale_and_a_word_restores_it() {
         let dir = std::env::temp_dir().join(format!("g5-verbs-recheck-{}", std::process::id()));
@@ -1812,8 +1775,6 @@ mod recheck_not_due_tests {
         assert_eq!(state("goal/1"), "late", "a goal keeps its own clock");
         let plain = list(&rec, Say::default(), "list", &Map::new(), &[], &caller, Some(&empty_union()));
         assert!(plain.lines().iter().any(|l| l.contains("task/1") && l.contains("abandoned(stale)")), "{:?}", plain.lines());
-        // Ledger follow-on item 1 (owner 12-12): the read path shows a row it holds as abandoned(stale) NO due date; a
-        // fresh row keeps its own. On main the stale row's list due column reads "due <date>" and its show clock runs (red).
         let line1 = plain.lines().iter().find(|l| l.contains("task/1")).cloned().unwrap_or_default();
         assert!(!line1.contains("due"), "a stale row owes no due date in the list, got {line1:?}");
         let line2 = plain.lines().iter().find(|l| l.contains("task/2")).cloned().unwrap_or_default();
@@ -1827,8 +1788,6 @@ mod recheck_not_due_tests {
         let due2 = shown2.iter().find(|l| l.contains("due")).cloned().unwrap_or_default();
         assert!(!due2.contains("none"), "a fresh row shows its due date in show, got {due2:?}");
         assert_eq!(std::fs::read_to_string(dir.join("follow.jsonl")).unwrap(), text, "a read writes nothing");
-        // tasks.stale_days 0 turns the clock off, as gen3 had none: the gen3-parity fixtures pin it so (12-14, the wall
-        // clock passed their stamps plus 14 days and their open rows read stale). On main 0 is refused (min 1): red.
         let mut off = Map::new();
         off.insert("tasks.stale_days".into(), json!(0));
         let rec = Record::open(&dir, Settings::from_values(&off).unwrap()).unwrap();

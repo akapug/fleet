@@ -1,14 +1,4 @@
 //! Embedded QuickJS TypeScript rule engine (`rquickjs-sys`).
-//!
-//! Implements [`crate::host::Engine`] over QuickJS-ng with:
-//! - Pure-Rust TypeScript type stripping (`crate::strip::strip`)
-//! - Restricted intrinsics (no `Date`, `eval`, `performance`, `Promise`, `os`, `std`, or module loader)
-//! - `std::alloc`-based heap accounting (zero `libc` dependency)
-//! - A wall budget kept on the running thread's CPU clock (`fleetd_infra::time::thread_cpu`, gen3 `clock.rs`: a
-//!   thread the machine froze spends none of it) and a step-count budget
-//! - `JS_SetMaxStackSize` stack limit
-//! - In-process bytecode compilation (never persisted to or read from disk)
-//! - `host.fact(name, ...args)` bridge with declared-fact and per-fact byte-cap enforcement
 
 use std::alloc::{alloc, alloc_zeroed, dealloc, realloc, Layout};
 use std::cell::{Cell, RefCell};
@@ -53,7 +43,6 @@ pub enum Intrinsics {
     Full,
 }
 
-/// The settings the bounds are read from: gen3's keys (`fleetd-rulehost/src/host.rs:31-37`).
 pub const WALL_BUDGET_KEY: &str = "hooks.rulehost.wall_budget_us";
 pub const MEMORY_LIMIT_KEY: &str = "hooks.rulehost.memory_bytes";
 pub const STACK_LIMIT_KEY: &str = "hooks.rulehost.stack_bytes";
@@ -72,7 +61,6 @@ pub const INTERRUPT_LEAD_KEY: &str = "hooks.rulehost.js_interrupt_lead_ms";
 /// The bytes one fact answer may take inside the rule's runtime before the rule parses it (`fact_weight`); unset or 0
 /// is half the runtime's `memory_bytes` ([`QuickJsLimits::fact_weight_cap`]).
 pub const FACT_WEIGHT_KEY: &str = "hooks.rulehost.fact_weight_bytes";
-/// A settle pack's CPU wall (gen3 `SETTLE_WALL_LIVE_US`, a constant there too, no setting).
 pub const SETTLE_WALL_US: u64 = 1_000_000;
 
 /// Configurable resource limits for QuickJS compilation and execution.
@@ -82,10 +70,6 @@ pub struct QuickJsLimits {
     pub stack_bytes: usize,
     /// CPU time one rule may run, in microseconds, on the clock of the thread that runs it.
     pub wall_us: u64,
-    /// The same bound for a settle pack (a rule of phase `settle`, run after a call's answer is decided), gen3
-    /// rungs/mod.rs:2730-2736 `SETTLE_WALL_LIVE_US`: said-done builds its world cold on a pool thread's first Stop, 15-18 ms
-    /// idle and 78-105 ms on a loaded node in gen3's release build, so the rung wall tripped it; 1 s keeps a runaway one
-    /// bounded inside the Stop hook's 8 s patience.
     pub settle_wall_us: u64,
     /// Step budget (0 disables the step cap).
     pub steps: u64,
@@ -95,14 +79,10 @@ pub struct QuickJsLimits {
     pub compile_min_wall_us: u64,
     /// Maximum serialized JSON byte length of a single fact answer.
     pub max_fact_json_bytes: usize,
-    /// Bytes one fact answer may take in the runtime as QuickJS holds it plus the UTF-8 copy the prelude's
-    /// `JSON.parse` makes of it (`fact_weight`, [`FACT_WEIGHT_KEY`]); 0 is half of `memory_bytes`. An answer past it
-    /// is refused by name before it becomes a JS string, so the rule reads a clear error and its runtime is not tripped:
-    /// 12-08, a ~4 MiB answer with one character past U+00FF was an 8 MiB UTF-16 string whose 12 MiB copy could not fit
-    /// in 16 MiB.
+    /// Bytes one fact answer may take in the runtime as QuickJS holds it plus the UTF-8 copy the prelude's `JSON.parse`
+    /// makes of it (`fact_weight`, [`FACT_WEIGHT_KEY`]); 0 is half of `memory_bytes`.
     pub fact_weight_bytes: usize,
-    /// Bytes of UTF-8 the command text may be. A call whose command is longer runs no rule: each answers
-    /// `cannot_decide` (fact-unresolved), as gen3's `host.rs:51-53`.
+    /// Bytes of UTF-8 the command text may be.
     pub command_bytes: usize,
     /// Grace past `wall_us` before abandoning the rule's worker thread, in microseconds (`host.rs:58`).
     pub grace_us: u64,
@@ -112,10 +92,8 @@ pub struct QuickJsLimits {
     /// world's RegExp the engine's own, the path before the cache.
     pub regexp_cache_max: usize,
     /// Milliseconds past a call's cap ([`crate::apart::call_cap`]) a lane keeps the rule thread it stopped waiting for
-    /// (SETTLING) before abandoning it ([`CAP_SETTLE_KEY`]). The caller answers at the cap either way; a thread that hands
-    /// itself back inside the settle is reused, not abandoned. QuickJS stops a rule [`Self::js_interrupt_lead_ms`] ahead
-    /// of the cap, and a worker the scheduler holds off its CPU after that hands its answer up late: 12-08, 5 of 600 on
-    /// gate-host-a were abandoned so, ending 0.4-17 ms past the cap. 0 is the rollback: abandon at the cap.
+    /// (SETTLING) before abandoning it ([`CAP_SETTLE_KEY`]). The caller answers at the cap either way; a thread that
+    /// hands itself back inside the settle is reused, not abandoned. 0 is the rollback: abandon at the cap.
     pub cap_settle_ms: u64,
     /// Milliseconds ahead of a call's cap that QuickJS's interrupt stops a polling rule ([`INTERRUPT_LEAD_KEY`]), so it
     /// answers on its own thread before the caller stops waiting (as `wall_us` sits ahead of `wall_us + grace_us`).
@@ -124,10 +102,6 @@ pub struct QuickJsLimits {
 
 impl Default for QuickJsLimits {
     fn default() -> Self {
-        // Gen3's: memory, stack, steps, command cap, grace and max_abandoned from
-        // `fleetd-rulehost/src/host.rs:70-79` (Limits::default); the wall from
-        // `fleetd-hooks/src/rungs/mod.rs:2706` (HOSTED_WALL_US), the budget every live hosted rule
-        // gets; the compile bounds from `fleetd-rulehost/src/quickjs.rs:821`.
         Self {
             memory_bytes: 16 << 20,
             stack_bytes: 256 << 10,
@@ -136,8 +110,6 @@ impl Default for QuickJsLimits {
             steps: 0,
             compile_wall_multiplier: 20,
             compile_min_wall_us: 100_000,
-            // The engine's backstop never undercuts a per-fact cap: gen3's largest is shell.parse's 4 MiB
-            // (fleetd-rulehost/src/facts.rs FACT_CAPS).
             max_fact_json_bytes: 4 << 20,
             fact_weight_bytes: 0,
             command_bytes: 2 << 20,
@@ -163,13 +135,10 @@ impl QuickJsLimits {
         if self.fact_weight_bytes > 0 { self.fact_weight_bytes } else { self.memory_bytes / 2 }
     }
 
-    /// The bounds from the caller's settings lookup, by gen3's keys. A missing, non-integer or non-positive value
-    /// keeps the default, as gen3's `Limits::from_settings` (`fleetd-rulehost/src/host.rs:81-96`).
     pub fn from_settings(lookup: &dyn Fn(&str) -> Option<Value>) -> Self {
         Self::default().with_settings(lookup)
     }
 
-    /// Overlay any positive integer gen3 setting keys from `lookup` onto `self`.
     pub fn with_settings(self, lookup: &dyn Fn(&str) -> Option<Value>) -> Self {
         let read = |key: &str, fallback: u64| match lookup(key).and_then(|value| value.as_i64()) {
             Some(value) if value > 0 => value as u64,
@@ -191,7 +160,6 @@ impl QuickJsLimits {
                 Some(value) => usize::try_from(value).unwrap_or(usize::MAX),
                 None => self.regexp_cache_max,
             },
-            // gen5's own keys: 0 is a value (no settle, the rollback; an interrupt at the cap itself).
             cap_settle_ms: lookup(CAP_SETTLE_KEY).and_then(|value| value.as_u64()).unwrap_or(self.cap_settle_ms),
             js_interrupt_lead_ms: lookup(INTERRUPT_LEAD_KEY).and_then(|value| value.as_u64()).unwrap_or(self.js_interrupt_lead_ms),
             ..self
@@ -199,8 +167,6 @@ impl QuickJsLimits {
     }
 }
 
-/// A hook call's fact host factory: whoever runs a call's chain asks it once per call ([`Engine::call_facts`]), so every
-/// rule of the chain reads one memoized snapshot (gen3 `CallFacts`, facts.rs).
 pub type FactProvider = Arc<dyn Fn(&Call) -> Box<dyn FactHost> + Send + Sync>;
 
 /// Configuration for [`QuickJsEngine`].
@@ -393,14 +359,6 @@ struct Counters {
 }
 
 /// Embedded QuickJS engine implementing [`crate::host::Engine`].
-///
-/// ONE WORLD PER SERVING THREAD (gen3 `QuickJsWorker`, `Isolation::Reused`, fleetd-rulehost/src/host.rs:7-13). The
-/// thread that runs a rule keeps its runtime, one script world in it and each rule's instantiated module across rules
-/// and across calls: making them is most of a call's cost (12-06: a runtime, a context, the prelude and the module
-/// for EVERY rule of every call put gen5's PreToolUse p50 at 84 ms against gen3's 10). Each call begins with the world
-/// put back as the prelude left it (`prelude.js` `reset`; a world a call dirtied is made again) and that call's
-/// scalars; what a rule keeps in its own module scope outlives the call, so a rule's top level holds constants only,
-/// as in gen3.
 pub struct QuickJsEngine {
     config: QuickJsConfig,
     modules: RwLock<HashMap<String, Arc<CompiledModule>>>,
@@ -443,6 +401,16 @@ struct Warm {
 
 thread_local! {
     static WARM: RefCell<Option<Warm>> = const { RefCell::new(None) };
+    /// Serialized bytes of the fact answers the rule run on THIS thread has handed its script so far — each answer's
+    /// `json.len()` summed at the fact bridge. Reset when a rule's `ask` begins; read by [`Engine::fact_answer_bytes`]
+    /// on the same worker thread after `run`.
+    static FACT_ANSWER_BYTES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// The fact-answer bytes [`FACT_ANSWER_BYTES`] holds on this thread: the serialized size of every
+/// fact answer the rule run here has been handed, this run only.
+pub fn fact_answer_bytes() -> u64 {
+    FACT_ANSWER_BYTES.with(std::cell::Cell::get) as u64
 }
 
 impl QuickJsEngine {
@@ -542,8 +510,8 @@ struct Heap {
     head: Cell<*mut u8>,
 }
 
-/// What runtimes left allocated past `JS_FreeRuntime`, process-wide, freed by their heaps ([`Heap::reclaim`]): a block
-/// QuickJS kept a reference to that nothing will ever release (12-08: the fact string `JS_ToCStringLen2` kept on OOM).
+/// What runtimes left allocated past `JS_FreeRuntime`, process-wide, freed by their heaps ([`Heap::reclaim`]): a
+/// block QuickJS kept a reference to that nothing will ever release.
 static LEAKED_BYTES: AtomicU64 = AtomicU64::new(0);
 static LEAKED_BLOCKS: AtomicU64 = AtomicU64::new(0);
 
@@ -873,6 +841,9 @@ unsafe fn throw_type_error(ctx: *mut q::JSContext, why: &str) -> q::JSValue {
 /// UTF-8 copy the prelude's `JSON.parse` asks `JS_ToCStringLen2` for (none for ASCII; a byte more per character past
 /// U+007F for Latin-1; three bytes a unit for UTF-16). The values the parse builds come on top.
 fn fact_weight(json: &str) -> usize {
+    if json.is_ascii() {
+        return json.len();
+    }
     let (mut units, mut high, mut wide) = (0usize, 0usize, false);
     for c in json.chars() {
         units += c.len_utf16();
@@ -888,6 +859,37 @@ fn fact_weight(json: &str) -> usize {
     } else {
         json.len()
     }
+}
+
+/// Parse serialized JSON directly in QuickJS C with every object and array frozen in-place
+/// (`JS_ParseJSONFrozen`), boxed in a 1-element array `[val]` so `prelude.js` unambiguously tells
+/// a fresh answer apart from a numeric memo-slot hit (`typeof got === "number"`). Avoids both a
+/// JS-string copy + `JSON.parse` + JS-bytecode `deepFreeze` (`Object.keys` + `Object.freeze` per
+/// nested object) and per-node Rust-to-C FFI overhead.
+#[allow(unsafe_code, reason = "parses a NUL-terminated JSON buffer into a deeply-frozen QuickJS value and boxes it in a 1-element JS array via the C API")]
+unsafe fn box_frozen_json(ctx: *mut q::JSContext, json: &str) -> q::JSValue {
+    let mut nul = Vec::with_capacity(json.len().saturating_add(1));
+    nul.extend_from_slice(json.as_bytes());
+    nul.push(0);
+    let frozen = q::JS_ParseJSONFrozen(
+        ctx,
+        nul.as_ptr() as *const c_char,
+        json.len() as q::size_t,
+        c"<fact>".as_ptr(),
+    );
+    if q::JS_IsException(frozen) {
+        return q::JS_EXCEPTION;
+    }
+    let boxed = q::JS_NewArray(ctx);
+    if q::JS_IsException(boxed) {
+        q::JS_FreeValue(ctx, frozen);
+        return q::JS_EXCEPTION;
+    }
+    if q::JS_DefinePropertyValueUint32(ctx, boxed, 0, frozen, q::JS_PROP_C_W_E as c_int) < 0 {
+        q::JS_FreeValue(ctx, boxed);
+        return q::JS_EXCEPTION;
+    }
+    boxed
 }
 
 #[allow(unsafe_code, reason = "the host.fact native: QuickJS calls it with argc/argv it owns and the CallState set as the context's opaque")]
@@ -954,7 +956,6 @@ unsafe extern "C" fn fact_native(
     let asked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         bridge.host.read(&name, &parsed_args)
     }));
-    // The CPU a fact read takes is the host's, not the rule's: it moves the deadline (gen3 quickjs.rs:283-284).
     if !state.budget.is_null() {
         let budget = &*state.budget;
         if let (Some(deadline), Some(began), Some(now)) = (budget.deadline.get(), began, thread_cpu()) {
@@ -966,45 +967,46 @@ unsafe extern "C" fn fact_native(
         }
     }
     match asked {
-        Ok(Ok(value)) => match serde_json::to_string(&value) {
-            Ok(json) => {
-                if json.len() > state.max_fact_json_bytes {
-                    let why = format!(
-                        "fact {name}: serialized answer ({} bytes) exceeds limit ({})",
-                        json.len(),
-                        state.max_fact_json_bytes
-                    );
-                    state.unresolved = Some(why.clone());
-                    return throw_type_error(ctx, &why);
-                }
-                let weight = fact_weight(&json);
-                if weight > state.fact_weight_bytes {
-                    let why = format!(
-                        "fact {name}: its answer ({} bytes of JSON) would take {weight} bytes in the rule's runtime, past {FACT_WEIGHT_KEY} ({})",
-                        json.len(),
-                        state.fact_weight_bytes
-                    );
-                    state.unresolved = Some(why.clone());
-                    return throw_type_error(ctx, &why);
-                }
-                state.last_fact = Some((name.clone(), json.len(), weight));
-                let at = *state.memo.entry(key).or_insert_with(|| {
-                    let id = state.next_fact_id;
-                    state.next_fact_id += 1;
-                    id
-                });
-                let text = string_to(ctx, &json);
-                if !q::JS_IsException(text) {
-                    state.pending = Some(at);
-                }
-                text
-            }
-            Err(err) => {
-                let why = format!("fact {name}: could not serialize answer: {err}");
+        Ok(Ok(value)) => {
+            // `<serde_json::Value as Display>::fmt` is non-generic and stays compiled in `serde_json`
+            // (opt-level 3 even in dev/test builds), avoiding a ~25 ms debug monomorphization penalty
+            // on large fact answers like 490 KB `shell.read` trees.
+            let json = value.to_string();
+            if json.len() > state.max_fact_json_bytes {
+                let why = format!(
+                    "fact {name}: serialized answer ({} bytes) exceeds limit ({})",
+                    json.len(),
+                    state.max_fact_json_bytes
+                );
                 state.unresolved = Some(why.clone());
-                throw_type_error(ctx, &why)
+                return throw_type_error(ctx, &why);
             }
-        },
+            let weight = fact_weight(&json);
+            if weight > state.fact_weight_bytes {
+                let why = format!(
+                    "fact {name}: its answer ({} bytes of JSON) would take {weight} bytes in the rule's runtime, past {FACT_WEIGHT_KEY} ({})",
+                    json.len(),
+                    state.fact_weight_bytes
+                );
+                state.unresolved = Some(why.clone());
+                return throw_type_error(ctx, &why);
+            }
+            state.last_fact = Some((name.clone(), json.len(), weight));
+            FACT_ANSWER_BYTES.with(|bytes| bytes.set(bytes.get().saturating_add(json.len())));
+            let at = *state.memo.entry(key).or_insert_with(|| {
+                let id = state.next_fact_id;
+                state.next_fact_id += 1;
+                id
+            });
+            let delivered = match &value {
+                Value::Object(_) | Value::Array(_) => box_frozen_json(ctx, &json),
+                _ => string_to(ctx, &json),
+            };
+            if !q::JS_IsException(delivered) {
+                state.pending = Some(at);
+            }
+            delivered
+        }
         Ok(Err(err)) => {
             let why = format!("fact {name}: {err}");
             state.unresolved = Some(why.clone());
@@ -1332,8 +1334,6 @@ impl World {
         Ok(())
     }
 
-    /// A kept world made ready for the next hook call (the prelude's `reset`, gen3 quickjs.rs `World::reset`): true
-    /// when it is clean again, false when the call changed a shared built-in and the world must be made again.
     #[allow(unsafe_code, reason = "calls the prelude's reset through the C API and frees its answer")]
     fn reset(&mut self) -> bool {
         unsafe {
@@ -1509,6 +1509,7 @@ impl World {
         self.state.denied = None;
         self.state.unresolved = None;
         self.state.last_fact = None;
+        FACT_ANSWER_BYTES.with(|bytes| bytes.set(0));
         let out = unsafe {
             let mut args = [judge, self.current];
             let said = q::JS_Call(self.ctx, self.call, q::JS_UNDEFINED, 2, args.as_mut_ptr());
@@ -1518,8 +1519,7 @@ impl World {
                     q::JS_FreeValue(self.ctx, thrown);
                 }
                 let why = match (&fault, self.state.last_fact.take()) {
-                    // A memory trip names the last fact the rule was handed and its size (the 12-08 leak hid behind a
-                    // bare "past the memory limit").
+                    // A memory trip names the last fact the rule was handed and its size.
                     (Fault::Memory, Some((name, json, weight))) => {
                         let why = format!("{why} (last fact {name}: {json} bytes of JSON, {weight} in the runtime)");
                         eprintln!("fleetd-hooks: rule {}: {why}", descriptor.id);
@@ -1850,7 +1850,7 @@ fn parse_verdict_map(map: &Map<String, Value>) -> RuleVerdict {
         };
     };
     let (required, optional): (&[&str], &[&str]) = match kind {
-        "refuse" => (&["reason"], &["name", "effects"]),
+        "refuse" => (&["reason"], &["name", "effects", "cell"]),
         "missing" => (&["lines"], &["also", "switches", "name", "effects"]),
         "note" | "prefix" => (&["text"], &["effects"]),
         "rewrite" => (
@@ -1909,6 +1909,7 @@ fn parse_verdict_map(map: &Map<String, Value>) -> RuleVerdict {
             "refuse" => RuleVerdict::Refuse {
                 reason: get_str("reason")?,
                 name: opt_str("name")?,
+                cell: opt_str("cell")?.filter(|s| !s.is_empty()),
             },
             "missing" => {
                 let rows = map
@@ -2009,6 +2010,10 @@ impl Engine for QuickJsEngine {
 
     fn heap_census(&self) -> QuickJsHeapCensus {
         QuickJsEngine::heap_census(self)
+    }
+
+    fn fact_answer_bytes(&self) -> Option<u64> {
+        Some(fact_answer_bytes())
     }
 
     fn compile(&self, file: &str, source: &str) -> Result<Compiled, String> {
@@ -2268,8 +2273,6 @@ impl QuickJsEngine {
         }
         let spent = rt.bound().is_some() || rt.past();
         rt.disarm();
-        // A job left behind is a promise reaction: it would run script later, in another call. Nothing here runs jobs,
-        // so the runtime that holds one is dropped (gen3 QuickJsWorker::run_each).
         let pending = unsafe { q::JS_IsJobPending(rt.rt) };
         (ScriptOutcome::Verdict { verdict, effects }, !spent && !pending)
     }
@@ -2350,8 +2353,6 @@ mod tests {
         assert_eq!(locked, (0, 0, 0, 0, true));
     }
 
-    /// A block QuickJS never frees is freed by its heap when the runtime drops, and counted: the defence behind the
-    /// quickjs.c fix for the 12-08 leak, for whatever QuickJS loses next.
     #[test]
     #[allow(unsafe_code, reason = "allocates on a runtime's heap through the C API and never frees it, as a leak does")]
     fn a_block_quickjs_never_frees_is_freed_and_counted_when_its_runtime_drops() {
@@ -2365,6 +2366,42 @@ mod tests {
         let (bytes1, blocks1) = leaked_totals();
         assert!(bytes1 - bytes0 >= 1 << 20 && blocks1 > blocks0, "leaked {bytes0}/{blocks0} -> {bytes1}/{blocks1}");
         assert!(runtime_heap_census().leaked_bytes >= 1 << 20);
+    }
+
+    #[test]
+    fn fact_answer_bytes_sums_the_serialized_answers_one_run_hands_its_script() {
+        // Each answer is Json::String of 100 chars: `"xxx…"` serializes to 102 bytes, two facts = 204.
+        struct Big;
+        impl FactHost for Big {
+            fn read(&mut self, name: &str, _args: &Json) -> Result<Json, String> {
+                assert!(name == "probe.a" || name == "probe.b", "{name}");
+                Ok(Json::String("x".repeat(100)))
+            }
+        }
+        let src = r#"
+export const descriptor = {
+  id: "answer-bytes",
+  events: ["PreToolUse"],
+  phase: "judge",
+  cost: "cheap",
+  facts: ["probe.a", "probe.b"],
+  effects: [],
+};
+export function judge(_scalars: any, host: any) {
+  host.fact("probe.a");
+  host.fact("probe.b");
+  return { kind: "note", text: "ok" };
+}
+"#;
+        let engine = QuickJsEngine::with_defaults();
+        let compiled = engine.compile("answer_bytes.ts", src).unwrap();
+        let call_a = Call::decode(crate::Event::PreToolUse, br#"{"tool_name":"Bash","tool_input":{"command":"a"}}"#).unwrap();
+        let call_b = Call::decode(crate::Event::PreToolUse, br#"{"tool_name":"Bash","tool_input":{"command":"b"}}"#).unwrap();
+        engine.run(&compiled, &call_a, &mut Big);
+        assert_eq!(engine.fact_answer_bytes(), Some(204), "both answers' JSON bytes, this run only");
+        // A second call re-reads (its memo is the call's own): the count resets per run, never cumulative.
+        engine.run(&compiled, &call_b, &mut Big);
+        assert_eq!(engine.fact_answer_bytes(), Some(204), "reset per run, not summed across runs");
     }
 
     #[test]

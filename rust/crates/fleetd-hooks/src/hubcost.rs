@@ -1,30 +1,3 @@
-//! Hub-cost: the call-file sweep and wrapper prune (`gen3-hotfix-15040581d639`: every swept directory is listed through
-//! `fleetd_infra::fs::regular_files`, so a writerless FIFO, socket, symlink or subdirectory is never opened), and the
-//! book gen5 publishes for its own hub-cost rule.
-//!
-//! THE BOOK. One path, the `hub_cost.book_file` setting under the fleet global dir, written here and read by the
-//! `hubcost.book_entries` fact (facts/capacity_hubcost.rs). gen3's published schema (fleetd/hooks/hubcost.py
-//! `book_snapshot_path`, :849; gen3 rust/crates/fleetd-hooks/src/hubcost.rs `Book::publish_text`): `{"v": 1,
-//! "published_at", "ttl_s", "rows": {shape: {bucket: cell}}, "programs": {family: cell}}`, a cell gen3's twelve numbers.
-//! gen5 publishes it itself, on the resident's look clock from start (facts/capacity_hubcost.rs `SnapshotClock`), so the
-//! rule never reads it missing or stale while the front runs; it never reads or writes gen3's
-//! `.state/rulehost/hub-cost-book.json`, so a front sharing a home with gen3 cannot clobber gen3's learned book, and after
-//! cutover nothing it needs is gen3's. A publish carries the cells its last publish held.
-//!
-//! THE LEARNED BOOK. [`book`] ports gen3's measurement ledgers (`hub-cost.jsonl` and `hub-cost-native.jsonl`),
-//! v2 snapshot (`hub-cost.book.json`), credit/fade/blame-sparing/running-rate fold (`Book::credit`/`fold`), and
-//! batched short-hold compaction and publication (`SharedBook::compact_batched`/`publish_batched`, hotfixes
-//! `0729de1bf45f` and `43c1fa846d3f`: at most `PUBLISH_BATCH` = 50 shapes per lock hold, sort/naming and roll union
-//! outside the lock). Completed calls settle into `hub-cost-native.jsonl` via `hubcost_settle`, `watch`, and `sweep`,
-//! and `SnapshotClock` tails, compacts, and publishes them to [`book_path`]. Still owed in [`watch`]: the long-call
-//! rate-window/quiet-spin/per-seat bounds, full `_host_of` transport proof, and stop-note placement advice; and in
-//! [`book`]: the fab cost journal feed and one-time seed (`cursor` and `seeded` are preserved untouched).
-//!
-//! THE WATCH. [`watch`] is the resident's bound clock (gen3 `watch_pending`/`tick`/`_stop`): it reads each pending
-//! call's trap half and scope `cpu.stat`, stops a short call past `hub_cost.heavy_cpu_s` (SIGTERM, then `cgroup.kill`),
-//! notes a Fab-transport call instead, credits stopped and finished calls into `hub-cost-native.jsonl`, and reclaims
-//! ended calls' files. Its owed slice — the rate-window, quiet-spin and per-seat judgments, the full transport proof,
-//! and the note's placement advice — is named in `watch`'s head.
 
 pub mod adopt;
 pub mod book;
@@ -43,7 +16,6 @@ use serde_json::{json, Value};
 pub const BOOK_FILE_KEY: &str = "hub_cost.book_file";
 /// Setting: seconds a published book is fresh.
 pub const BOOK_TTL_KEY: &str = "hub_cost.book_ttl_s";
-/// gen3's published book version (`BOOK_SNAPSHOT_VERSION`); a book of another version reads corrupt.
 pub const BOOK_VERSION: i64 = 1;
 
 fn setting<'a>(settings: &'a BTreeMap<String, Value>, key: &str) -> Option<&'a Value> {
@@ -77,26 +49,30 @@ pub fn book_ttl_s(settings: &BTreeMap<String, Value>) -> f64 {
     setting(settings, BOOK_TTL_KEY).and_then(Value::as_f64).filter(|f| f.is_finite() && *f > 0.0).unwrap_or(300.0)
 }
 
-/// Publish the book at [`book_path`]: when `<global_dir>/.state/hooks/.state` holds a learned snapshot or ledger,
-/// fold and publish via [`book::SharedBook::publish_batched`] (and compact when `fold_due`); otherwise preserve the
-/// cells the prior published book held (none on a first publish or over a corrupt version), stamped `published_at = now`
-/// and `ttl_s`. Returns `now` once written.
+/// Publish the book at [`book_path`]: when `<global_dir>/.state/hooks/.state` holds a learned snapshot, ledger,
+/// seed, or `hub_cost.fab_cost_journal` is configured, fold, feed fab cost events, and publish via
+/// [`book::SharedBook::publish_batched`] (compacting when `fold_due`); otherwise preserve the cells the prior
+/// published book held (none on a first publish or over a corrupt version), stamped `published_at = now` and `ttl_s`.
+/// Returns `now` once written.
 pub fn publish_book(global_dir: &Path, settings: &BTreeMap<String, Value>, now: f64) -> Result<f64, String> {
     let path = book_path(global_dir, settings);
     let ttl_s = book_ttl_s(settings);
     let hooks_state = global_dir.join(".state/hooks");
-    if book::has_backing_files(&hooks_state) {
-        let conf = book::BookConf::from_settings(settings);
+    let conf = book::BookConf::from_settings(settings);
+    if book::has_backing_files(&hooks_state) || !conf.fab_cost_journal.is_empty() {
         let shared = book::SharedBook::load(&hooks_state, &conf);
+        let _ = shared.feed_fab_cost(&conf);
         if shared.fold_due(&conf) {
             shared
                 .compact_batched(&conf, now)
                 .map_err(|e| format!("{}: {e}", hooks_state.display()))?;
         }
-        shared
-            .publish_batched(&path, ttl_s, now, true)
-            .map_err(|e| format!("{}: {e}", path.display()))?;
-        return Ok(now);
+        if shared.has_backing_data() {
+            shared
+                .publish_batched(&path, ttl_s, now, true)
+                .map_err(|e| format!("{}: {e}", path.display()))?;
+            return Ok(now);
+        }
     }
     let prev = read_regular(&path)
         .ok()
@@ -113,11 +89,10 @@ pub fn publish_book(global_dir: &Path, settings: &BTreeMap<String, Value>, now: 
     if let Some(dir) = path.parent() {
         fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     }
-    // Write and note under the one publish lock (crate::published::write_guard), as every noted
-    // writer does (row 615689b3c6f9).
     let _write = crate::published::write_guard();
     let bytes = serde_json::to_vec(&doc).map_err(|e| e.to_string())?;
     replace_unsynced(&path, &bytes, ReplaceOptions { mode: 0o644 }).map_err(|e| format!("{}: {e}", path.display()))?;
+    let _ = fs::remove_file(book::book_delta_path(&path));
     crate::published::note(&path, doc);
     Ok(now)
 }
@@ -141,8 +116,6 @@ pub struct SweepReport {
     pub retired: usize,
 }
 
-/// `hub_cost.call_file_age_s` default (gen3 `_reclaim`, shipped_fleet.json): seconds a call's state files may sit
-/// with no live scope before settle/sweep/watch reclaims them.
 pub const CALL_FILE_AGE_S: f64 = 172_800.0;
 
 /// Resolve `hub_cost.call_file_age_s` from settings (catalog default `172800.0`).
@@ -220,12 +193,7 @@ pub fn sweep_with_settings(state_root: &Path, settings: &BTreeMap<String, Value>
     SweepReport { retired }
 }
 
-/// The most wrapper scripts one prune pass removes: a bounded batch per pass so a folder of hundreds of thousands
-/// of spent wrappers never holds a hook or the resident's clock in one unlink storm (gen3 `_prune_scripts` removes
-/// every match in one pass; gen5 spreads them over passes).
 pub const PRUNE_BATCH: usize = 4096;
-/// `hub_cost.script_max_age_s` default (gen3 `_prune_scripts`): past this age a wrapper (`.sh`, read once by its own
-/// shell at start) is spent.
 pub const SCRIPT_MAX_AGE_S: f64 = 21600.0;
 /// `hub_cost.script_max_files` default: the newest kept past the age bound.
 pub const SCRIPT_MAX_FILES: usize = 2000;
@@ -240,11 +208,6 @@ pub struct PruneReport {
     pub capped: bool,
 }
 
-/// Retention for the hub-cost wrapper scripts in `<state_root>/.state/hub-cost/scripts` (gen3 `_prune_scripts`,
-/// fleetd/hooks/hubcost.py:3070): a `.sh` wrapper past `max_age_s` goes; of those younger, only the newest `max_files`
-/// stay; at most `batch` files are removed per call. FIFOs, symlinks and subdirectories are never opened (the folder is
-/// listed through `regular_files`). `state_root` is the hook chain's state root (`<global>/.state/hooks`), the root
-/// `hubcost.trap_env` hands the rule and so the folder the `hubcost_trap` effect writes.
 pub fn prune_scripts(state_root: &Path, now: f64, max_age_s: f64, max_files: usize, batch: usize) -> PruneReport {
     let scripts = state_root.join(".state/hub-cost/scripts");
     let Ok(files) = regular_files(&scripts) else { return PruneReport::default() };
@@ -277,13 +240,53 @@ pub fn prune_scripts(state_root: &Path, now: f64, max_age_s: f64, max_files: usi
     report
 }
 
-/// The prune the resident runs each `hub_cost.sweep_s` (gen5 `warm` and the hub-cost watch thread): age, count and
-/// batch read from the shipped settings (`hub_cost.script_max_age_s`, `hub_cost.script_max_files`), the age clamped to
-/// gen3's 60 s floor.
 pub fn prune_scripts_with_settings(state_root: &Path, settings: &BTreeMap<String, Value>, now: f64) -> PruneReport {
     let age = setting(settings, "hub_cost.script_max_age_s").and_then(Value::as_f64).filter(|v| v.is_finite()).unwrap_or(SCRIPT_MAX_AGE_S).max(60.0);
     let max_files = setting(settings, "hub_cost.script_max_files").and_then(Value::as_u64).map_or(SCRIPT_MAX_FILES, |n| n.max(1) as usize);
     prune_scripts(state_root, now, age, max_files, PRUNE_BATCH)
+}
+
+/// Outcome of one [`maintain`] pass.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct MaintainReport {
+    /// Raw JSONL lines consumed from `hub_cost.fab_cost_journal`.
+    pub fab_events: usize,
+    /// Finished call files retired by [`sweep_with_settings`].
+    pub retired: usize,
+    /// Spent wrapper scripts removed by [`prune_scripts_with_settings`].
+    pub pruned: usize,
+}
+
+pub fn maintain(
+    global_dir: &Path,
+    state_root: &Path,
+    settings: &BTreeMap<String, Value>,
+    now: f64,
+) -> Result<MaintainReport, String> {
+    let conf = book::BookConf::from_settings(settings);
+    let shared = book::SharedBook::load(state_root, &conf);
+    let fab_events = shared.feed_fab_cost(&conf);
+    if shared.fold_due(&conf) {
+        shared
+            .compact_batched(&conf, now)
+            .map_err(|e| format!("{}: {e}", state_root.display()))?;
+    }
+    if shared.has_backing_data() {
+        let path = book_path(global_dir, settings);
+        let ttl_s = book_ttl_s(settings);
+        shared
+            .publish_batched(&path, ttl_s, now, true)
+            .map_err(|e| format!("{}: {e}", path.display()))?;
+    } else {
+        let _ = publish_book(global_dir, settings, now)?;
+    }
+    let swept = sweep_with_settings(state_root, settings);
+    let pruned = prune_scripts_with_settings(state_root, settings, now);
+    Ok(MaintainReport {
+        fab_events,
+        retired: swept.retired,
+        pruned: pruned.removed,
+    })
 }
 
 #[cfg(test)]

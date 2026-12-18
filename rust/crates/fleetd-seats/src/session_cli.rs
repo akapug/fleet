@@ -1,6 +1,3 @@
-//! `cli.run` for `fleet session` (`session`, `session ls`, `session ask`, `--help`, cut verbs), ported from
-//! gen3 `fleetd-bin/src/cli_session.rs` and `fleetd/sessions/verbs.py` `session_verb`.
-//!
 //! `fleet session experts` stays in [`crate::experts::serve_session`] (duty 2) and `fleet session doctor`
 //! stays in `fleetd-housekeeping` (duty 13). Every setting (`sessions.cv_exe`, `sessions.cv_timeout_s`,
 //! `sessions.cv_tmpdir`, `door.hook_homes`) is read through [`crate::duty::DutyHostSettings`] with zero
@@ -25,7 +22,6 @@ const SESSION_USAGE: &str = "usage: fleet session ls | doctor-panes | doctor <si
 
 const SESSION_HELP_USAGE: &str = "usage: fleet session ls | doctor <sid-prefix> | experts | ask <domain> <question...>";
 
-/// gen3 `fleetd/sessions/catalog.py` `CV_CLAUSE`: the one line every cv-backed surface prints when cv is absent.
 const CV_CLAUSE: &str = "cv is not installed — it installs from github.com/emberian/cv";
 
 /// Bounded head read for transcript peek (200 lines up to 512 KiB, never reading a whole large transcript).
@@ -61,7 +57,6 @@ fn session_cut_for(verb: &str) -> Option<&'static str> {
     }
 }
 
-/// Whether `fleet session <args>` writes (gen3 `fleetd/seats/ops.py` `WRITES` has `("session", "ask")`).
 pub fn writes(args: &[String]) -> bool {
     match args.first().map(String::as_str) {
         Some("experts") => crate::experts::session_writes(&args[1..]),
@@ -124,7 +119,6 @@ fn os_error_class(e: &std::io::Error) -> &'static str {
     }
 }
 
-/// Every minted seat's Claude projects dir under `<global>/seats` (gen3 `catalog.seat_claude_roots`).
 fn seat_claude_roots(global: &Path) -> Vec<String> {
     let root = global.join("seats");
     let Ok(entries) = std::fs::read_dir(&root) else {
@@ -446,7 +440,6 @@ fn session_ls(global: &Path, state_root: &Path) -> CliAnswer {
 type ExpertEntry = (String, Map<String, Value>);
 type ExpertGroup = BTreeMap<(Option<String>, String), ExpertEntry>;
 
-/// Lenient read of `<global>/session-experts.json` matching gen3 `catalog.experts` / `cli_session::read_experts_lenient`.
 fn read_experts_lenient(global: &Path) -> Result<Vec<ExpertEntry>, String> {
     let path = crate::experts::registry_path(global);
     let bytes = match fleetd_infra::fs::read_regular(&path) {
@@ -550,7 +543,7 @@ mod tests {
     }
 
     #[test]
-    fn cut_verbs_bare_unknown_and_help_match_gen3_contract() {
+    fn cut_verbs_bare_unknown_and_help_match_prior_contract() {
         let root = scratch("cut");
         let global = root.join("_global");
 
@@ -645,7 +638,7 @@ mod tests {
     }
 
     #[test]
-    fn session_ask_selects_freshest_claude_expert_and_writes_classifier_matches_gen3() {
+    fn session_ask_selects_freshest_claude_expert_and_writes_classifier_matches_prior() {
         let root = scratch("ask");
         let global = root.join("_global");
 

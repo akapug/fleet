@@ -1,7 +1,3 @@
-//! Duty 5's settings: every bound the clock runs under, each with its named default, read from the state root's flat
-//! `settings.json` (gen3's override file, `{key: value}`), the file the front reads its own keys from. DECISIONS.md in the plan home: no
-//! hardcodes. Duty 11 owns the settings engine; until it lands this reads its own keys, a key the file does not name
-//! takes the default below, and a value of the wrong type or out of range refuses the start.
 
 use serde_json::{Map, Value};
 use std::path::Path;
@@ -26,9 +22,7 @@ struct Spec {
     kind: Kind,
 }
 
-/// Gen3's key and default where gen3 had one (fleetd/defaults.d/bones.json); the rest are new with the event clock.
 const SPECS: &[Spec] = &[
-    // gen3: How many recent events the kernel keeps in memory for `fleet q events`.
     Spec {
         key: "bones.ring_events",
         kind: Kind::Count {
@@ -37,7 +31,6 @@ const SPECS: &[Spec] = &[
             max: 1_000_000,
         },
     },
-    // gen3: days a closed obligation stays listed (`fleet q obligations --all`) before it is pruned.
     Spec {
         key: "bones.retain_days",
         kind: Kind::Count {
@@ -64,7 +57,6 @@ const SPECS: &[Spec] = &[
             max: 86_400.0,
         },
     },
-    // gen3 `Kernel.q` wait_s: the longest a `fleet q` read waits for a job that is running; past it rc 4, nothing read.
     Spec {
         key: "bones.q_wait_s",
         kind: Kind::Number {
@@ -73,7 +65,6 @@ const SPECS: &[Spec] = &[
             max: 600.0,
         },
     },
-    // gen3 `fleet q clock --top`'s default (a literal 25 there).
     Spec {
         key: "bones.clock_top",
         kind: Kind::Count {
@@ -82,7 +73,6 @@ const SPECS: &[Spec] = &[
             max: 100_000,
         },
     },
-    // gen3 `fleet q events` shows the newest 200 (a literal there).
     Spec {
         key: "bones.events_shown",
         kind: Kind::Count {
@@ -91,7 +81,6 @@ const SPECS: &[Spec] = &[
             max: 1_000_000,
         },
     },
-    // gen3 `_short`: an event's data is cut to 160 characters on its line (a literal there).
     Spec {
         key: "bones.event_data_chars",
         kind: Kind::Count {
@@ -109,9 +98,6 @@ const SPECS: &[Spec] = &[
             max: 1 << 30,
         },
     },
-    // gen3 (fleetd/defaults.d/bones.json, kernel.py `_job`/`over_budget`, hotfix d20fc3bdaf44): seconds one job of a
-    // pass may hold the clock before a body that walks many items stops between two and answers `more`, to be run
-    // again at the clock's next turn (`Ctx::job_budget_until`, `Ctx::more`). 0 is no budget; read at each job.
     Spec {
         key: "bones.job_budget_s",
         kind: Kind::Number {
@@ -129,7 +115,6 @@ const SPECS: &[Spec] = &[
             max: 16 << 20,
         },
     },
-    // gen3 jobsread READ_TIMEOUT_S: the one systemctl read `fleet jobs` takes.
     Spec {
         key: "bones.units_read_timeout_s",
         kind: Kind::Number {
@@ -138,7 +123,6 @@ const SPECS: &[Spec] = &[
             max: 600.0,
         },
     },
-    // gen3 `<fleet global>/.state/bones-outcomes.jsonl`: the remedy outcome record, beneath the state root.
     Spec {
         key: "bones.outcomes_file",
         kind: Kind::File {
@@ -163,8 +147,6 @@ const SPECS: &[Spec] = &[
             max: 10.0,
         },
     },
-    // gen3 (fleetd/defaults.d/bones.json; gen 1's BNW_LIVE_MAX_MIN): minutes a row marked with a bnw-override ref may stay
-    // owed (open, not live, waiting on nothing open) before it reads RED and its holder is woken once (bnw.rs).
     Spec {
         key: "bones.bnw.live_max_min",
         kind: Kind::Count {
@@ -173,14 +155,12 @@ const SPECS: &[Spec] = &[
             max: 10_080,
         },
     },
-    // New in gen5: the owed rows' first-observed instants, beneath the state root, so a restart keeps each window.
     Spec {
         key: "bones.bnw.owed_file",
         kind: Kind::File {
             default: ".state/bones-bnw-owed.json",
         },
     },
-    // New in gen5 (gen3 recorded an undelivered wake as done): seconds before an undelivered bnw wake is tried again.
     Spec {
         key: "bones.bnw.wake_retry_s",
         kind: Kind::Number {
@@ -189,9 +169,6 @@ const SPECS: &[Spec] = &[
             max: 86_400.0,
         },
     },
-    // The hub layer's task births (stack_pass/births.rs), read at each look: gen3 fleetd/defaults.d/bones.json at
-    // a8e73dcfbc (hotfix 101e0cb2e15f, 673018347891), its keys, defaults and bounds; stack.look_s (the look's, below)
-    // sizes the ring.
     Spec { key: "stack.hub.births_per_s_bar", kind: Kind::Number { default: 150.0, min: 0.0, max: 1_000_000.0 } },
     Spec { key: "stack.hub.births_window_s", kind: Kind::Count { default: 300, min: 60, max: 86_400 } },
     Spec { key: "stack.hub.births_storm_per_s", kind: Kind::Number { default: 400.0, min: 0.0, max: 1_000_000.0 } },
@@ -201,13 +178,10 @@ const SPECS: &[Spec] = &[
     Spec { key: "stack.hub.births_poll_ms", kind: Kind::Number { default: 10.0, min: 1.0, max: 1000.0 } },
     Spec { key: "stack.hub.births_slice_cpu_ms", kind: Kind::Number { default: 50.0, min: 1.0, max: 10_000.0 } },
     Spec { key: "stack.hub.births_top", kind: Kind::Count { default: 3, min: 1, max: 20 } },
-    // The rise over the trailing hour (stack_pass/rise.rs; gap-hub-load-pages-fork-rate.json, ported from example-project's
-    // runaway-reaper HUB_FORK at 9a7387736d: twice the trailing-hour mean, two adjacent minutes).
     Spec { key: "stack.hub.births_rise_x", kind: Kind::Number { default: 2.0, min: 0.0, max: 1000.0 } },
     Spec { key: "stack.hub.births_rise_minutes", kind: Kind::Count { default: 2, min: 1, max: 60 } },
     Spec { key: "stack.hub.births_rise_trailing_min", kind: Kind::Count { default: 60, min: 2, max: 1440 } },
     Spec { key: "stack.hub.births_rise_cores_floor", kind: Kind::Number { default: 1.0, min: 0.0, max: 1024.0 } },
-    // The seat bar (stack_pass/births.rs), gen3 fleetd/defaults.d/bones.json at bcf19ae19142.
     Spec { key: "stack.hub.births_seat_bar_per_s", kind: Kind::Number { default: 100.0, min: 0.0, max: 1_000_000.0 } },
     Spec { key: "stack.hub.births_seat_window_s", kind: Kind::Count { default: 60, min: 0, max: 86_400 } },
     Spec { key: "stack.hub.births_seat_stop", kind: Kind::Bool { default: true } },
@@ -225,8 +199,6 @@ const SPECS: &[Spec] = &[
         key: "stack.hub.births_seat_cure",
         kind: Kind::Text { default: "batch it: one git cat-file --batch / one git log, or run it on fab" },
     },
-    // gen3 (fleetd/defaults.d/bones.json): minutes a land-conflict DM to a lane's author may stand unanswered before its
-    // obligation breaches (conflict.rs `conflict-unanswered`).
     Spec {
         key: "bones.conflict.unanswered_min",
         kind: Kind::Count {
@@ -235,7 +207,6 @@ const SPECS: &[Spec] = &[
             max: 10_080,
         },
     },
-    // New in gen5: seconds a deferred source re-asks its resolution while unbound (gen3 retried every pass, bones.poll_s).
     Spec {
         key: "bones.deferred_retry_s",
         kind: Kind::Number {
@@ -244,21 +215,14 @@ const SPECS: &[Spec] = &[
             max: 86_400.0,
         },
     },
-    // New in gen5 (12-06, fleet-seats-expert's idle-wake finding): the directory, relative to the fleet global dir, the
-    // conflict latch's unbound re-ask watches — the front's own state root (`fleetd-front`) by default, never the
-    // shared fleet home, whose unrelated writes woke `conflict-latch` while idle. The front joins it under the global
-    // dir; the File inputs and the deferred_retry re-ask carry resolution either way.
     Spec {
         key: "bones.conflict.unbound_dir",
         kind: Kind::File { default: "fleetd-front" },
     },
-    // gen3 (fleetd/defaults.d/bones.json): whether the kernel mounts self-healing's sources, read at start. Duty 5's ledger
-    // tails of the rule labels, the inject ledger and the four loop records ride it (tails.rs), as gen3's heal.mount does.
     Spec {
         key: "heal.enabled",
         kind: Kind::Bool { default: true },
     },
-    // gen3: days of rule labels and pinned fires the self-healing tails decode; older rows decode to nothing.
     Spec {
         key: "heal.window_days",
         kind: Kind::Number {
@@ -267,9 +231,6 @@ const SPECS: &[Spec] = &[
             max: 90.0,
         },
     },
-    // gen3 heal.* (fleetd/defaults.d/bones.json, each at its shipped default and bounds), read by `fleet q heal` and the
-    // self-healing subscriptions (heal.rs, heal/mount.rs): the thresholds that judge a check, rule, refusal or the pinned
-    // lane unearned or not measurable, the drift bar, the land cost trend, and where and how often the obligations go.
     Spec { key: "heal.check.drift_fires", kind: Kind::Count { default: 3, min: 1, max: 100_000 } },
     Spec { key: "heal.check.real_max", kind: Kind::Count { default: 0, min: 0, max: 100_000 } },
     Spec { key: "heal.rule.min_fires", kind: Kind::Count { default: 5, min: 1, max: 1_000_000 } },
@@ -283,10 +244,7 @@ const SPECS: &[Spec] = &[
     Spec { key: "heal.stake_lands", kind: Kind::Count { default: 20, min: 1, max: 1000 } },
     Spec { key: "heal.max_open", kind: Kind::Count { default: 10, min: 0, max: 1000 } },
     Spec { key: "heal.answer_hours", kind: Kind::Number { default: 24.0, min: 0.1, max: 720.0 } },
-    // Empty: the lead the front binds (gen3 reads the trunk keeper's escalation seat there).
     Spec { key: "heal.lead_seat", kind: Kind::Text { default: "" } },
-    // gen3 fleetd/defaults.d/bones.json heal.* the presence reader and keeper-logs source read (heal/sources.rs,
-    // heal/keeperlogs.rs): a judge log's settle time, the fix-classification path globs and the refusal-search pathspecs.
     Spec { key: "heal.log_settle_s", kind: Kind::Count { default: 120, min: 0, max: 86_400 } },
     Spec {
         key: "heal.drift_paths",
@@ -304,30 +262,20 @@ const SPECS: &[Spec] = &[
         key: "heal.guard_source_paths",
         kind: Kind::Words { default: &["*.py", "*.go", ":(exclude)tests/**", ":(exclude)staging/**", ":(exclude)*_test.go"] },
     },
-    // New in gen5 (gen3 d20fc3bdaf44 has no switch; its tests pump a kernel that never started the look clock): whether
-    // the jobs the ledger puts on the look clock (`"clock": "look"`, the stack's hub and fab looks) run on a thread of
-    // their own. Off is the rollback: they run on the one clock, queued behind its other jobs, as before the look clock.
     Spec {
         key: "bones.look_clock",
         kind: Kind::Bool { default: true },
     },
-    // New in gen5: whether a clock the front starts (`Bones::start_held`) holds every run (a mount's start run, a
-    // deadline, a change) until the front serves (`Duty::serving`). A mount waits on the clock's answer, and the clock
-    // answers only between runs, so with it off every mount after an at-start pass waits that pass's whole first run, and
-    // on the hub estate the socket bound past 75 s (12-06). Off is the rollback: runs start as each job mounts.
     Spec {
         key: "bones.hold_runs_until_serving",
         kind: Kind::Bool { default: true },
     },
-    // gen3: the release journal's actions that flip this fleet's release, read by the `release` tail as release.flipped.
     Spec {
         key: "bones.release.flip_actions",
         kind: Kind::Words {
             default: &["flip-intent", "deploy", "rollback"],
         },
     },
-    // The stack look's keys (stack_pass/look.rs), read at each look, never at start: gen3 fleetd/defaults.d/bones.json
-    // stack.* and slice-limits.json box_weight.*, with gen3's defaults and bounds.
     Spec { key: "stack.look_s", kind: Kind::Count { default: 30, min: 5, max: 3600 } },
     Spec { key: "servicetier.slice_cpu_weight", kind: Kind::TextCount { default: 100, min: 1, max: 10_000 } },
     Spec { key: "stack.hub.resident_slice", kind: Kind::Name { default: "fleet.slice" } },
@@ -339,15 +287,9 @@ const SPECS: &[Spec] = &[
     Spec { key: "stack.hub.resident_growth_min_s", kind: Kind::Count { default: 900, min: 60, max: 604_800 } },
     Spec { key: "stack.hub.resident_growth_floor_s", kind: Kind::Count { default: 300, min: 30, max: 86_400 } },
     Spec { key: "stack.hub.resident_growth_mb_h", kind: Kind::Number { default: 200.0, min: 0.0, max: 1_000_000.0 } },
-    // Gen3 dc326d1ec627: seconds of kernel age before a resident process's memory growth is judged (0 judges from start).
     Spec { key: "stack.hub.resident_growth_warmup_s", kind: Kind::Count { default: 1800, min: 0, max: 86_400 } },
     Spec { key: "stack.hub.call_cores_pct", kind: Kind::Number { default: 50.0, min: 1.0, max: 100.0 } },
     Spec { key: "stack.hub.call_walk", kind: Kind::Bool { default: true } },
-    // The outside-in front health reads (stack_pass/acceptq.rs, deadlines.rs; gen3 fleetd/defaults.d/bones.json
-    // stack.hub.accept_*/deadline_*, hotfix 6b1d8bf74fa0).
-    // fleetd-rs.sock (the gen3 rust-sole front's socket) left the default with the gen3 archive 12-12: nothing in
-    // gen5 binds it (measured on the hub 12-12: the one listener under the front's run dir is fleetd.sock, which
-    // fleetd-seat.sock symlinks to), so naming it read a permanent "no listener" row.
     Spec { key: "stack.hub.accept_sockets", kind: Kind::Words { default: &["fleetd.sock", "fleetd-seat.sock"] } },
     Spec { key: "stack.hub.accept_queue_floor", kind: Kind::Count { default: 100, min: 0, max: 1_000_000 } },
     Spec { key: "stack.hub.accept_trend_s", kind: Kind::Count { default: 30, min: 1, max: 3600 } },
@@ -356,9 +298,7 @@ const SPECS: &[Spec] = &[
     Spec { key: "stack.hub.deadline_share_pct", kind: Kind::Number { default: 5.0, min: 0.0, max: 100.0 } },
     Spec { key: "stack.hub.deadline_min_count", kind: Kind::Count { default: 3, min: 1, max: 100_000 } },
     Spec { key: "front.attempt_age_max_s", kind: Kind::Number { default: 1800.0, min: 1.0, max: 86_400.0 } },
-    // The hub layer's bars and readers (gen3 stack.py `sample_hub`, `hub_items`; stack_pass/hub.rs).
     Spec { key: "bones.cost.window_s", kind: Kind::Count { default: 600, min: 60, max: 86_400 } },
-    // gen5's own: an obligation family is judged on cost per call from this many calls in the window.
     Spec { key: "bones.cost.family_calls", kind: Kind::Count { default: 3, min: 1, max: 1000 } },
     Spec { key: "bones.cost.share_pct", kind: Kind::Number { default: 5.0, min: 0.1, max: 100.0 } },
     Spec { key: "stack.hub.load_per_core", kind: Kind::Number { default: 1.5, min: 0.1, max: 100.0 } },
@@ -366,6 +306,7 @@ const SPECS: &[Spec] = &[
     Spec { key: "stack.hub.psi_memory_pct", kind: Kind::Number { default: 20.0, min: 0.0, max: 100.0 } },
     Spec { key: "stack.hub.mem_available_min_pct", kind: Kind::Number { default: 10.0, min: 0.0, max: 100.0 } },
     Spec { key: "stack.hub.disk_free_min_pct", kind: Kind::Number { default: 8.0, min: 0.0, max: 100.0 } },
+    Spec { key: "stack.hub.disk_runway_min_h", kind: Kind::Number { default: 48.0, min: 0.0, max: 720.0 } },
     Spec { key: "stack.hub.inodes_free_min_pct", kind: Kind::Number { default: 10.0, min: 0.0, max: 100.0 } },
     Spec { key: "stack.hub.hook_p99_ms", kind: Kind::Number { default: 1000.0, min: 1.0, max: 600_000.0 } },
     Spec { key: "stack.hub.disk_paths", kind: Kind::Words { default: &["/", "~"] } },
@@ -378,7 +319,6 @@ const SPECS: &[Spec] = &[
     Spec { key: "stack.hub.page_p50_ms", kind: Kind::Number { default: 100.0, min: 1.0, max: 600_000.0 } },
     Spec { key: "stack.hub.page_p95_ms", kind: Kind::Number { default: 250.0, min: 1.0, max: 600_000.0 } },
     Spec { key: "stack.hub.page_min_draws", kind: Kind::Count { default: 20, min: 1, max: 256 } },
-    // Discard/fstrim guard (gen3 fleetd/bones/discards.py; stack_pass/hub.rs + work_passes/checks.rs).
     Spec { key: "stack.hub.discard_guard_enabled", kind: Kind::Bool { default: true } },
     Spec { key: "stack.hub.discard_sustained_s", kind: Kind::Count { default: 300, min: 30, max: 86_400 } },
     Spec { key: "stack.hub.discard_psi_pct", kind: Kind::Number { default: 30.0, min: 0.0, max: 100.0 } },
@@ -396,7 +336,6 @@ const SPECS: &[Spec] = &[
     Spec { key: "stack.hub.echo_tail_ms", kind: Kind::Number { default: 100.0, min: 1.0, max: 60_000.0 } },
     Spec { key: "stack.hub.echo_tail_trips_max", kind: Kind::Count { default: 10, min: 0, max: 100_000 } },
     Spec { key: "stack.hub.echo_hard_max_ms", kind: Kind::Number { default: 250.0, min: 1.0, max: 60_000.0 } },
-    // The bars of the layers above the hub (gen3 stack.py `fab_items`, `land_items`, `live_items`, `routes_items`).
     Spec { key: "stack.fab_max_age_s", kind: Kind::Count { default: 300, min: 30, max: 86_400 } },
     Spec { key: "stack.fab.min_up_pct", kind: Kind::Number { default: 75.0, min: 0.0, max: 100.0 } },
     Spec { key: "stack.fab.queue_wait_max_min", kind: Kind::Number { default: 10.0, min: 0.0, max: 10_080.0 } },
@@ -407,23 +346,22 @@ const SPECS: &[Spec] = &[
     Spec { key: "stack.land.p50_max_min", kind: Kind::Number { default: 60.0, min: 1.0, max: 10_080.0 } },
     Spec { key: "stack.live.max_behind_min", kind: Kind::Number { default: 240.0, min: 1.0, max: 100_000.0 } },
     Spec { key: "stack.routes.max_old", kind: Kind::Count { default: 0, min: 0, max: 100_000 } },
-    // The layers look's readers and the bars of its gen5 readings (stack_pass/layers.rs): gen3's stack-fab look keys, then
-    // the fab, land and work items gen5 reads beside gen3's.
     Spec { key: "stack.fab_look_s", kind: Kind::Count { default: 60, min: 10, max: 3600 } },
     Spec { key: "stack.fab_timeout_s", kind: Kind::Count { default: 10, min: 1, max: 120 } },
     Spec { key: "stack.fab.capacity_argv", kind: Kind::Words { default: &["fab", "capacity", "--json"] } },
     Spec { key: "stack.fab.held_cores_max_pct", kind: Kind::Number { default: 25.0, min: 0.0, max: 100.0 } },
+    Spec { key: "stack.fab.held_excludes_stated_bookings", kind: Kind::Bool { default: true } },
     Spec { key: "stack.fab.idle_claimed_max_pct", kind: Kind::Number { default: 90.0, min: 0.0, max: 100.0 } },
     Spec { key: "stack.land.oldest_wait_max_min", kind: Kind::Number { default: 120.0, min: 1.0, max: 10_080.0 } },
     Spec { key: "stack.land.bounce_max_pct", kind: Kind::Number { default: 50.0, min: 0.0, max: 100.0 } },
     Spec { key: "stack.land.bounce_min_answers", kind: Kind::Count { default: 6, min: 1, max: 100_000 } },
     Spec { key: "stack.land.window_h", kind: Kind::Count { default: 6, min: 1, max: 24 } },
     Spec { key: "stack.land.no_land_max_min", kind: Kind::Number { default: 30.0, min: 1.0, max: 10_080.0 } },
+    Spec { key: "stack.land.part_price_max_ratio", kind: Kind::Number { default: 1.5, min: 1.0, max: 100.0 } },
     Spec { key: "stack.work.abandoned_after_h", kind: Kind::Number { default: 24.0, min: 1.0, max: 8760.0 } },
     Spec { key: "stack.work.abandoned_max", kind: Kind::Count { default: 0, min: 0, max: 100_000 } },
     Spec { key: "stack.work.census_max_age_h", kind: Kind::Number { default: 24.0, min: 1.0, max: 8760.0 } },
     Spec { key: "stack.work.lane_refs", kind: Kind::Words { default: &["refs/remotes/origin/lane/"] } },
-    // gen3 fleetd/bones/andon.py: the hook-regression stop judged on each hub look (look.rs, health_passes::andon).
     Spec { key: "stack.andon.enabled", kind: Kind::Bool { default: true } },
     Spec { key: "stack.andon.readings", kind: Kind::Count { default: 20, min: 1, max: 2880 } },
     Spec { key: "stack.andon.lift_s", kind: Kind::Count { default: 60, min: 1, max: 300 } },
@@ -440,13 +378,11 @@ const SPECS: &[Spec] = &[
     Spec { key: "box_weight.tool_io_weight", kind: Kind::Count { default: 1, min: 0, max: 10_000 } },
     Spec { key: "box_weight.tool_watch", kind: Kind::Bool { default: true } },
     Spec { key: "box_weight.tool_pass_s", kind: Kind::Count { default: 5, min: 1, max: 60 } },
-    // gen3 fleetd/bones/afterloss.py: afterloss.rs.
     Spec { key: "bones.afteronly.enabled", kind: Kind::Bool { default: true } },
     Spec { key: "bones.afteronly.sample_s", kind: Kind::Count { default: 60, min: 15, max: 3600 } },
     Spec { key: "bones.afteronly.page_seat", kind: Kind::Text { default: "" } },
     Spec { key: "bones.afteronly.clear_after_s", kind: Kind::Count { default: 1800, min: 0, max: 86_400 } },
     Spec { key: "incidents.lead_seat", kind: Kind::Text { default: "" } },
-    // gen3 fleetd/bones/pressure.py (the cores arm on gen 1's keys, the memory ring): pressure.rs.
     Spec { key: "bones.pressure.enabled", kind: Kind::Bool { default: true } },
     Spec { key: "bones.pressure.memory_sample_s", kind: Kind::Count { default: 10, min: 1, max: 600 } },
     Spec { key: "bones.pressure.memory_ring_h", kind: Kind::Count { default: 6, min: 1, max: 168 } },
@@ -459,8 +395,6 @@ const SPECS: &[Spec] = &[
     Spec { key: "pressurewatch.cores_sample_s", kind: Kind::Number { default: 5.0, min: 1.0, max: 30.0 } },
     Spec { key: "pressurewatch.cores_clear_pct", kind: Kind::Number { default: 80.0, min: 10.0, max: 99.0 } },
     Spec { key: "pressurewatch.cores_clear_s", kind: Kind::Count { default: 30, min: 5, max: 3600 } },
-    // gen3 fleetd/bones/sensors.py (sensors, sensor-look, sensor-disagree, sensor-page): sensors.rs, gen3's keys, defaults
-    // and bounds (fleetd/defaults.d/bones.json); stack.look_s is the stack look's, above.
     Spec { key: "sensors.enabled", kind: Kind::Bool { default: true } },
     Spec { key: "sensors.stage_s", kind: Kind::Number { default: 3600.0, min: 0.0, max: 604_800.0 } },
     Spec { key: "sensors.stage_min_looks", kind: Kind::Count { default: 20, min: 1, max: 100_000 } },
@@ -470,12 +404,8 @@ const SPECS: &[Spec] = &[
     Spec { key: "sensors.lead_seat", kind: Kind::Text { default: "" } },
     Spec { key: "stack.lead_seat", kind: Kind::Text { default: "" } },
     Spec { key: "sensors.log_file", kind: Kind::Text { default: "sensor-guidance.jsonl" } },
-    // The hook p99 sensor's second method's window (gen3 sensors.hook_recent_s, int 300 30..86400).
     Spec { key: "sensors.hook_recent_s", kind: Kind::Count { default: 300, min: 30, max: 86_400 } },
-    // gen3 fleetd/watched.py REVALIDATE_S (fleetd.json): how often the clock re-stats its watched files for a move no
-    // inotify event says (clock.rs FILE_WATCH).
     Spec { key: "fleetd.watch_revalidate_s", kind: Kind::Number { default: 30.0, min: 1.0, max: 3600.0 } },
-    // Live desktop_wake probe timer settings (desktop_wake.rs; ports gen3 staging/desktop_wake.py + watch.json).
     Spec { key: "bones.desktop_wake.enabled", kind: Kind::Bool { default: true } },
     Spec { key: "bones.desktop_wake.every_s", kind: Kind::Count { default: 300, min: 10, max: 86_400 } },
     Spec { key: "bones.desktop_wake.sample_s", kind: Kind::Number { default: 2.0, min: 0.1, max: 600.0 } },
@@ -486,7 +416,6 @@ const SPECS: &[Spec] = &[
     Spec { key: "bones.desktop_wake.echo_ready_s", kind: Kind::Number { default: 60.0, min: 1.0, max: 600.0 } },
     Spec { key: "bones.desktop_wake.orca_runtime_file", kind: Kind::Text { default: "~/.config/orca/orca-runtime.json" } },
     Spec { key: "bones.desktop_wake.max_runs_kept", kind: Kind::Count { default: 64, min: 4, max: 1000 } },
-    // gen3 cutover.py (`fleet q cutover`, `timer:kernel:tick:routes`): the pulse's old-route count and its counter status.
     Spec { key: "bones.read_timeout_s", kind: Kind::Count { default: 60, min: 5, max: 600 } },
     Spec { key: "bones.pulse.routes_look_s", kind: Kind::Count { default: 60, min: 10, max: 3600 } },
     Spec { key: "bones.pulse.routes_window_min", kind: Kind::Count { default: 60, min: 5, max: 10_080 } },
@@ -494,15 +423,13 @@ const SPECS: &[Spec] = &[
     Spec { key: "sensors.counter_freshness_s", kind: Kind::Number { default: 300.0, min: 1.0, max: 86_400.0 } },
     Spec { key: "sensors.counter_min_observations", kind: Kind::Count { default: 3, min: 2, max: 500 } },
     Spec { key: "sensors.counter_stuck_s", kind: Kind::Number { default: 172_800.0, min: 1.0, max: 2_592_000.0 } },
-    // gen3 fleetd/bones/latch.py + precompute.py `Detector` (fleetd/defaults.d/bones.json `bones.latch.*`): the LATCHED
-    // read's cadence, its per-harness outcome windows, its transcript tail budget and its refusal page seat.
     Spec { key: "bones.latch.every_s", kind: Kind::Count { default: 60, min: 5, max: 3600 } },
     Spec { key: "bones.latch.outcome_window", kind: Kind::Count { default: 6, min: 0, max: 20 } },
     Spec { key: "bones.latch.outcome_proxy_window", kind: Kind::Count { default: 12, min: 0, max: 50 } },
     Spec { key: "bones.latch.tail_bytes", kind: Kind::Count { default: 67_108_864, min: 65_536, max: 1_073_741_824 } },
     Spec { key: "bones.latch.page_seat", kind: Kind::Text { default: "" } },
-    // gen5's own: how long one latch relaunch of a seat stands before the remedy may restart that seat again.
     Spec { key: "bones.latch.relaunch_again_s", kind: Kind::Count { default: 86_400, min: 3600, max: 2_592_000 } },
+    Spec { key: "hookless.row_stale_factor", kind: Kind::Count { default: 3, min: 1, max: 100 } },
 ];
 
 fn spec(key: &str) -> Result<&'static Spec, String> {
@@ -522,10 +449,7 @@ pub(crate) fn timed_value(values: &Map<String, Value>, key: &str, now: f64) -> R
     checked(spec, fleetd_infra::settings_until::over(values, key, now))
 }
 
-/// `<state root>/settings.json` as it reads now: its object, or empty when the whole file does not read (unreadable, not
-/// JSON, not an object), as gen3 reads it. For a reader that reads its keys at each run, not at start.
 pub(crate) fn file_values(state_root: &Path) -> Map<String, Value> {
-    // fail-open-allow: a whole settings file that does not read is every default, as gen3 reads it (Settings::load's read).
     match std::fs::read(state_root.join("settings.json")).map(|b| fleetd_infra::json::decode::<Value>(&b)) {
         Ok(Ok(Value::Object(map))) => map,
         _ => Map::new(),
@@ -573,10 +497,7 @@ impl Settings {
         Settings::from_values(Map::new()).expect("the named defaults are within their own bounds")
     }
 
-    /// Read `<state root>/settings.json`. Absent is every default; a bad value refuses. A whole file that does not read
-    /// (unreadable, not JSON, not an object) is every default, as gen3 reads it ("default (override did not read: ...)",
-    /// gen3 oracle job_c540df1900489aba08b5f99d): gen3's fleetd starts on such a file, so this duty does not stop it. The
-    /// front says the file did not read, once, at its start (fleetd-front settings.rs `Settings::read`).
+    /// Read `<state root>/settings.json`.
     pub fn load(state_root: &Path) -> Result<Settings, String> {
         Settings::from_values(file_values(state_root))
     }
@@ -596,7 +517,7 @@ impl Settings {
         let secs = |key: &str| num(key).map(crate::clock::safe_duration_secs);
         // Every heal.* key refuses the start here, though `fleet q heal` and the heal mount read them (heal::HealSettings);
         // so does every key read through `Settings::value` (the sensors, the file watch), which panics on an unchecked one.
-        for spec in SPECS.iter().filter(|s| s.key.starts_with("heal.") || s.key.starts_with("sensors.") || s.key == "stack.lead_seat" || s.key == "fleetd.watch_revalidate_s") {
+        for spec in SPECS.iter().filter(|s| s.key.starts_with("heal.") || s.key.starts_with("sensors.") || s.key == "stack.lead_seat" || s.key == "fleetd.watch_revalidate_s" || s.key == "hookless.row_stale_factor") {
             checked(spec, values.get(spec.key))?;
         }
         Ok(Settings {

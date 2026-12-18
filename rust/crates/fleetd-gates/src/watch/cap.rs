@@ -1,13 +1,3 @@
-//! The land meter's clock jobs (gen3 fleetd/landmeter.py at a8e73dcfbc, mounted by fleetd/compose.py:1683-1688):
-//!
-//!   pass `landmeter`        the meter's pass over the measured checkout (land/lander/meter.rs `meter_pass`: the records, the
-//!                          band and its filings, the published report), at start, on each row the land service's run
-//!                          record takes, and every `land.meter.every_s`. It is the one path: no land runs it inline.
-//!   sub `landmeter-cap`     `land.red_minutes_cap_per_day` judged from the keeper's verdicts this fold holds (gen3
-//!                          `judge_cap`/`_judge_cap_reading`, `red_episodes`, `cap_current`, `_red_cleared`; land/reads.py
-//!                          `red_cap_door`) and written, on a change, to `<fleet home>/_global/.state/land-red-cap.json`, the
-//!                          answer the land path reads (land/lander/redcap.rs). Re-judged on each fold of the keeper's record
-//!                          and every `land.meter.every_s`, so the 24 h window slides with no land.
 
 use super::{open_episodes, Binds, Conf, Held, Land, SOURCE};
 use crate::keeper::mainstate::{self, Lands};
@@ -73,8 +63,6 @@ pub(super) fn mount_pass(m: &Mounter, land: &Held, conf: &Conf, binds: &Binds, w
     m.mount(PASS, Mount { inputs: vec![Input::Ledger(w.land_runs.clone())], due_in: Some(Duration::ZERO), at_start: false, doc, body: Box::new(body) })
 }
 
-/// gen3 `red_episodes`: (red_s, covered_s) over [start, end): main red from a verdict with a confirmed red to the
-/// next with none; time before the first verdict is not covered.
 fn red_span(rows: &[&JudgedRow], start: f64, end: f64) -> (f64, f64) {
     let (mut red, mut covered) = (0.0, 0.0);
     for (i, v) in rows.iter().enumerate() {
@@ -88,7 +76,6 @@ fn red_span(rows: &[&JudgedRow], start: f64, end: f64) -> (f64, f64) {
     (red, covered)
 }
 
-/// gen3 `_red_cleared`: main's last red on the verdict timeline, and what followed it.
 fn cleared(rows: &[&JudgedRow]) -> Value {
     let Some(i) = rows.iter().rposition(|v| v.red > 0) else { return Value::Null };
     if i == rows.len() - 1 {
@@ -100,7 +87,6 @@ fn cleared(rows: &[&JudgedRow]) -> Value {
     }
 }
 
-/// The sub's own memory: the last answer written, and the cure walk it last made (gen3 `_cap_recovery`).
 struct Cap {
     land: Held,
     conf: Conf,
@@ -117,8 +103,6 @@ impl Cap {
         Self { land, conf, binds, claims, written: None, recovery: None }
     }
 
-    /// gen3 `cap_current`: the current keeper colour, a FIXED red reading "cured on main" only when every current red's
-    /// fix is an ancestor of main's tip.
     fn current(&mut self, l: &Land, now: f64) -> &'static str {
         let Some(last) = l.main.history.last().filter(|v| !v.gap) else { return "UNKNOWN" };
         let snapshot = l.snapshot.as_ref();
@@ -167,8 +151,6 @@ impl Cap {
         colour
     }
 
-    /// The FIXED-on-main walk of gen3 `cap_current`: every current red named by a FIXED episode closed after the verdict,
-    /// each fix on main's tip.
     fn cured(&self, l: &Land, snap: &Map<String, Value>, verdict: &JudgedRow, tip: &str) -> &'static str {
         let Some(judged) = snap.get("judged").filter(|j| j.is_object()) else { return "red" };
         let ids: Option<Vec<&str>> = judged.get("red").and_then(Value::as_array).and_then(|a| a.iter().map(|t| t.as_str().filter(|s| !s.is_empty())).collect());
@@ -212,15 +194,12 @@ impl Cap {
         }
     }
 
-    /// gen3 `judge_cap` + `_judge_cap_reading`: the answer at `now`, or None while the checkout is unresolved.
     fn judge(&mut self, now: f64) -> Option<Value> {
         let land = Arc::clone(&self.land);
         let l = hold(&land);
         let w = l.where_.clone()?;
         let repo = crate::land::lander::project_identity(&w.repo);
         let limit = self.conf.red_cap;
-        // The keeper's verdicts at their own publication (gen3 `mine`, sorted by `at`), never the fold's transition clock, which
-        // stamps a verdict first read after a restart at the read: a day's red would read as none.
         let mut rows: Vec<&JudgedRow> = l.main.published.iter().filter(|v| !v.gap && v.published_at.is_some()).collect();
         rows.sort_by(|a, b| a.at.total_cmp(&b.at));
         let (red_s, covered_s) = red_span(&rows, now - DAY, now);
@@ -252,8 +231,6 @@ impl Cap {
         };
         let cleared = cleared(&rows);
         drop(l);
-        // Gen3 red_cap_door resolves cure leases as well as routed seats. Keep an open but
-        // unowned episode distinct from no episode; the door reports only owners otherwise.
         let owners = redread::claim_owners(&episodes, &self.claims, Some(&w.repo));
         let visible = if owners.is_empty() { &episodes } else { &owners };
         let refs: Vec<&Value> = visible.iter().collect();
@@ -294,7 +271,6 @@ impl Body for Cap {
     fn run(&mut self, ctx: &mut Ctx) -> Outcome {
         ctx.wake_in(fleetd_infra::time::safe_duration_secs(self.conf.meter_every_s));
         let Some(cap) = self.judge(secs(ctx.now)) else { return Outcome::Unchanged };
-        // The sentence and the clock move every pass; the file is the land path's answer, written on a change (gen3 3806-3815).
         let fact = |c: &Value| ["breached", "red_min", "cap", "repo", "current", "halts"].map(|k| c.get(k).cloned().unwrap_or(Value::Null));
         if self.written.as_ref().is_some_and(|w| fact(w) == fact(&cap)) {
             return Outcome::Unchanged;
@@ -320,13 +296,11 @@ pub(super) fn mount(bones: &Bones, land: &Held, conf: &Conf, binds: &Binds) -> R
     bones.mount(CAP, Mount { inputs: vec![Input::Job(SOURCE.into())], due_in: None, at_start: false, doc, body: Box::new(body) })
 }
 
-/// What duty 5's self-healing reads from the measured checkout (gen3 live.py `healing`): Err while it has not resolved.
 pub(super) fn checkout(land: &Held, conf: &Conf, release_root: Option<&Path>) -> Result<fleetd_bones::land_passes::Checkout, String> {
     let l = hold(land);
     let Some(w) = l.where_.clone() else { return Err(l.why.clone().unwrap_or_else(|| "the measured checkout has not resolved".into())) };
     let state = w.keeper_record.parent().map(Path::to_path_buf).unwrap_or_default();
     let landfast: PathBuf = w.land_runs.parent().map(Path::to_path_buf).unwrap_or_default();
-    // The code that runs: this release's own commit (releases/<sha>), else the trunk ref (gen3 release_commit or trunk_ref).
     let release = release_root.and_then(Path::file_name).and_then(|n| n.to_str()).filter(|n| n.len() == 40 && n.bytes().all(|b| b.is_ascii_hexdigit()));
     let (repo, timeout) = (w.repo.clone(), Duration::from_secs(conf.read_timeout_s));
     Ok(fleetd_bones::land_passes::Checkout {
@@ -347,7 +321,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn gen3_4228dc105198_published_red_opens_owed_episode_in_cap_meter() {
+    fn prior_4228dc105198_published_red_opens_owed_episode_in_cap_meter() {
         let dir = std::env::temp_dir().join(format!("fleet-cap-4228-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();

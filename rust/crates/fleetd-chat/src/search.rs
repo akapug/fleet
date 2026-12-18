@@ -1,6 +1,3 @@
-//! `chat.search` (gen3 `fleetd/chatread/search.py`): stream live rooms for rows matching a
-//! case-insensitive substring, bounded by `chat.search_max_rows`, `chat.search_max_hits`,
-//! `chat.search_deadline_ms`, and `chat.read_budget_bytes`. Never discharges cursors.
 
 use crate::read::{list_room_names, room_name_is_slug};
 use crate::readop::{now_epoch, parse_ts_epoch};

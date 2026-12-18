@@ -1,5 +1,3 @@
-//! Per-repo trusted gate command (`land.gate_cmd`), pinned tools (`land.gate_tools_sha`), atomic MAC'd receipts,
-//! and hook-`GIT_DIR`-free project lookup (gen3 0a5184dcf9e0, 1560a2489115, 836430acdf20, 4bb0deb6e590, 8880c8aa16d1).
 
 use super::super::git::{is_oid, py_strip};
 use super::realpath;
@@ -23,7 +21,6 @@ const REQUIRE_CONFIG: &str = "fleet.landGate";
 const REQUIRED: &str = "required";
 const RECEIPT_BYTES: u64 = 65_536;
 
-/// Variables that override `git -C <dir>` inside a hook (gen3 4bb0deb6e590 `landtrunk.REPO_ENV`).
 const REPO_ENV: [&str; 8] = [
     "GIT_DIR",
     "GIT_WORK_TREE",

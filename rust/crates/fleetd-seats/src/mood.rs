@@ -1,20 +1,3 @@
-//! `fleet seat mood` (gen3 fleetd/seats/verbs.py `mood` 511-595, over fleetd/mood.py): a seat's check-in, happy to
-//! unhappy, and the face each reader shows for it.
-//!
-//! - `set <word> [--rating 1-5] [--why] [--win] [--blocker] [--lane] [--axis A=N --evidence A=LINE]...` records the CALLER's
-//!   check-in: its latest file `<state>/seat-mood/<key>.json` (left alone for a `--lane` check-in, which is the lane's) under
-//!   `<key>.checkin`'s lock, and one row in the history `<state>/seat-mood.jsonl` under the ledger's lock, rolled to `.1` past
-//!   `mood.ledger_roll_bytes` and sealed by its chain (gen3 `mood.record`, `_append`).
-//! - `rank [--days N] [--json]` counts each `pain:<slug>` a check-in's blocker, why or win names (`PainRank`).
-//! - `kudos <seat> <sticker> [--for REF] [--why TEXT]` gives a `mood.stickers` sticker to a seat, a kudos row in the same
-//!   history (gen3 `mood.give`). The seat's spelling is the register's; a seat the register lacks stands when the front's
-//!   roster knows the name (gen3 reads the chat roster, then the enrolled label).
-//! - bare `[SEAT] [--json]` rolls every registered seat up (`rollup`, `lines`, `dumps`): the newest reading, lane or not,
-//!   its measured reading past `mood.fresh_s`, and the fleet's count.
-//!
-//! The layout is gen3's, so the hooks' mood-ask (fleetd-hooks facts/mood.rs) and the old release read what this writes.
-//! `alive.mood` off answers `{"status": "disabled", "toggle": "mood"}` and writes nothing. Not here: the mood-obligations
-//! subscription (gen3 fleetd/bones/mood.py), a clock body of its own.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -26,7 +9,6 @@ use fleetd_infra::pyjson::{self, PyJson};
 use fleetd_infra::time::UtcTimestamp;
 use serde_json::{json, Map, Value};
 
-/// gen3 `verbs.py:358` `MOOD_USAGE`.
 pub const USAGE: &str = "usage: fleet seat mood [SEAT] [--json]\n       fleet seat mood set <word> [--rating 1-5] [--why \"...\"] [--win \"...\"] [--blocker \"...\"] [--lane NAME]\n                          [--axis <axis>=<1-100> --evidence <axis>=\"<one line>\"]...\n       fleet seat mood kudos <seat> <sticker> [--for <task/N|sha|row>] [--why \"...\"]\n       fleet seat mood rank [--days N] [--json]";
 
 /// level -> (word, face): the page's drawing, not policy (`mood.LEVELS`, `NO_READING`). The console's Home tile and Seats
@@ -125,7 +107,6 @@ fn asks_help(words: &[String]) -> bool {
     words.iter().take_while(|w| w.as_str() != "--").any(|w| w == "--help" || w == "-h")
 }
 
-/// gen3 `verbs.py json_answer`: `json.dumps(value, indent=2, sort_keys=True)` as lines.
 fn json_answer(value: &Value) -> CliAnswer {
     CliAnswer::out(0, pyjson::dumps_value(value, Some(2), true).split('\n').map(str::to_owned).collect())
 }
@@ -136,8 +117,6 @@ enum Parsed {
     Unknown(String),
 }
 
-/// gen3 `verbs.py parse`: positionals, valued flags (each once, with a value) and bare flags; a help word or a valued flag
-/// with no value is the usage; any other `--` word is a flag this verb does not take.
 fn parse(args: &[String], valued: &[&str], flags: &[&str]) -> Parsed {
     let (mut out, mut values, mut seen) = (Vec::new(), BTreeMap::new(), BTreeSet::new());
     let mut i = 0;
@@ -169,7 +148,6 @@ fn unknown(flag: &str) -> CliAnswer {
     CliAnswer::refuse(2, format!("fleet seat mood: {flag} is not a flag it takes"))
 }
 
-// ---- the grammar (gen3 mood.py _WORD, _SEAT, LANE, _one_line, _line, check, check_axes) ----
 
 fn is_word(w: &str) -> bool {
     let b = w.as_bytes();
@@ -291,7 +269,6 @@ fn check_axes(axis_specs: &[String], evidence_specs: &[String], slugs: &[String]
 // ---- set ----
 
 fn set_verb(ctx: &Ctx<'_>, args: &[String]) -> CliAnswer {
-    // --axis and --evidence may repeat, so they are taken out before the one-value parse (gen3 verbs.py:556-574).
     let (mut rest, mut axis_specs, mut evidence_specs) = (Vec::new(), Vec::new(), Vec::new());
     let mut i = 0;
     while i + 1 < args.len() {
@@ -445,7 +422,6 @@ fn append(dest: &Path, row: &PyJson, knobs: &Knobs) -> Result<(), String> {
     chain::append_bytes(dest, &mut None, line.as_bytes()).map_err(|e| format!("the mood ledger did not take the row: {e}"))
 }
 
-// ---- reads (gen3 mood.py _reading, _last_rows, checkins, latest, level, measured, rollup) ----
 
 /// One check-in as the readers see it; `at` keeps the number's spelling (an int from a `ts`, the float a file holds).
 struct Report {
@@ -598,10 +574,12 @@ pub fn ask_reads(state_dir: &Path, seats: &[String], since: f64, now: f64) -> (B
     (out, why)
 }
 
-/// The board's words for one seat's [`ask_reads`] entry: `mood: last report 3 h ago, asks answered K/L`.
 pub fn ask_words(got: &Value) -> String {
     let last = got["last_report_age_s"].as_f64().map_or_else(|| "none".to_owned(), |a| format!("{} ago", fleetd_infra::time::ago_words(a)));
-    format!("mood: last report {last}, asks answered {}/{}", got["answered"].as_u64().unwrap_or(0), got["asks"].as_u64().unwrap_or(0))
+    let (answered, asks) = (got["answered"].as_u64().unwrap_or(0), got["asks"].as_u64().unwrap_or(0));
+    let unanswered = asks.saturating_sub(answered);
+    let tail = if unanswered > 0 { format!(", {unanswered} unanswered") } else { String::new() };
+    format!("mood: last report {last}, asks answered {answered}/{asks}{tail}")
 }
 
 /// `mood.level`: a rating decides; else a happy word is content, an unhappy one unhappy, any other so-so.
@@ -722,13 +700,11 @@ fn rollup_verb(ctx: &Ctx<'_>, args: &[String]) -> CliAnswer {
     };
     let roll = rollup(&ctx.state_dir, &seats, &ctx.knobs, ctx.now);
     if flags.contains("--json") {
-        // gen3 mood.dumps: json.dumps(roll, indent=2, sort_keys=True, ensure_ascii=False).
         return CliAnswer::out(0, pyjson::dumps_indented_utf8(&PyJson::from(&roll), 2).split('\n').map(str::to_owned).collect());
     }
     CliAnswer::out(0, rollup_lines(&roll))
 }
 
-// ---- rank (gen3 mood.py PAIN, pains_of, pain_text, PainRank) ----
 
 /// `mood.pains_of`: the `pain:<slug>` tags one text names, lower case, each once (`(?<![a-z0-9])pain:([a-z0-9][a-z0-9-]{1,47})\b`,
 /// case-insensitive).
@@ -811,7 +787,6 @@ fn rank_verb(ctx: &Ctx<'_>, args: &[String]) -> CliAnswer {
     CliAnswer { lines, notes: why.map(|w| vec![format!("fleet seat mood rank: {w}")]).unwrap_or_default(), rc: 0 }
 }
 
-// ---- kudos (gen3 mood.give) ----
 
 /// Python's `%r` of a plain string.
 fn repr(s: &str) -> String {
@@ -883,7 +858,7 @@ mod tests {
     }
 
     #[test]
-    fn pain_tags_follow_gen3s_pattern() {
+    fn pain_tags_follow_priors_pattern() {
         let got = |t: &str| pains_of(t).into_iter().collect::<Vec<_>>();
         assert_eq!(got("x pain:replay, and PAIN:Gate-Timeout."), vec!["gate-timeout", "replay"]);
         assert_eq!(got("nopain:replay pain:a pain:ab_c"), Vec::<String>::new());
@@ -893,14 +868,14 @@ mod tests {
     #[test]
     fn a_line_folds_its_whitespace_and_refuses_a_control_character() {
         assert_eq!(line(Some(" a    b "), "--why"), Ok(Some("a b".to_owned())));
-        assert!(line(Some("a\tb"), "--why").is_err(), "a tab is Cc, refused as gen3's _one_line refuses it");
+        assert!(line(Some("a\tb"), "--why").is_err(), "a tab is Cc, refused as prior's _one_line refuses it");
         assert!(line(Some(""), "--why").is_err());
         assert!(line(Some("a\u{200B}b"), "--why").is_err());
         assert_eq!(line(None, "--why"), Ok(None));
     }
 
     #[test]
-    fn ages_read_like_gen3s() {
+    fn ages_read_like_priors() {
         assert_eq!((fleetd_infra::time::ago_words(59.9), fleetd_infra::time::ago_words(61.0), fleetd_infra::time::ago_words(7200.0), fleetd_infra::time::ago_words(90000.0)), ("59s".into(), "1m".into(), "2h".into(), "1d".into()));
     }
 }

@@ -75,10 +75,6 @@ struct Held {
     snapshot: Option<Snapshot>,
 }
 
-// One retained projection. Only a snapshot that read is cached; every call applies its own clock and policy. A read that
-// failed is never kept, so a transient error (a busy disk, a half-written replacement) is read again on the next call
-// (neon e0f2effb P1). A concurrent advisory waits for the one bounded read (MAX_BYTES) rather than answering UNKNOWN for
-// a contention that says nothing about the inventory. A replacement or symlink never borrows the old answer.
 static HELD: Mutex<Option<Held>> = Mutex::new(None);
 
 fn file_stamp(path: &Path) -> Option<Stamp> {
@@ -248,9 +244,6 @@ mod held_tests {
         .to_string()
     }
 
-    /// neon e0f2effb P1 (prior_art.rs): a read that failed was kept under the file's stamp, so the advisory said
-    /// UNKNOWN until the file changed; and a reader that found the projection busy said UNKNOWN at once. A failed read
-    /// keeps nothing, and a busy projection is waited for.
     #[test]
     fn a_failed_read_is_never_kept_and_a_busy_projection_is_waited_for() {
         let root = std::env::temp_dir().join(format!("prior-art-held-{}", std::process::id()));
@@ -261,11 +254,13 @@ mod held_tests {
         assert!(HELD.lock().unwrap_or_else(|p| p.into_inner()).is_none(), "a failed read is not kept");
 
         inventory(&root, &fresh(25_300));
-        let busy = std::thread::spawn(|| {
+        let (locked_tx, locked_rx) = std::sync::mpsc::channel();
+        let busy = std::thread::spawn(move || {
             let _g = HELD.lock().unwrap_or_else(|p| p.into_inner());
-            std::thread::sleep(Duration::from_millis(300));
+            locked_tx.send(()).unwrap();
+            std::thread::park_timeout(Duration::from_millis(200));
         });
-        std::thread::sleep(Duration::from_millis(50));
+        locked_rx.recv().unwrap();
         let said = note(Some(&root), 25_300, Some(policy), "fleetd-tasks", None);
         busy.join().unwrap();
         assert!(said.contains("same-crate leads"), "a busy projection is waited for, never UNKNOWN: {said}");

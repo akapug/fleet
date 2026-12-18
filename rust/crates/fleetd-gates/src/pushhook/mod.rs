@@ -1,5 +1,3 @@
-//! Duty 4 push-tests hook semantics, fix-door custody grammar, known-flake confirmation, and
-//! transitive Rust census (gen3 hotfixes `44c48ccb1b6d`, `bc5366ccde05`, `d8578b2e668c`, `d951e8de44a3`).
 
 pub mod custody;
 pub mod flakes;
@@ -9,6 +7,7 @@ pub mod select;
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{Read, Write};
+use std::path::Path;
 
 /// JSON CLI entrypoint wired under `fleetd land-door push-hook <custody|select|flakes|rust-census|push-tests>`.
 pub fn cli_dispatch(
@@ -474,7 +473,6 @@ fn handle_push_tests(req: &Value) -> Value {
         .and_then(Value::as_bool)
         .or_else(|| std::env::var(pushtests::LAND_ENV).ok().map(|v| v == "1"))
         .unwrap_or(false);
-    // gen3 74cba97cd872 TRAIN_ENV: the land train's push under the station lock marks itself; a lane's proof never does.
     let train = req
         .get("train")
         .and_then(Value::as_bool)
@@ -493,8 +491,107 @@ fn handle_push_tests(req: &Value) -> Value {
     settings.fleet_home = req.get("fleet_home").and_then(Value::as_str).map(PathBuf::from);
     settings.destination = req.get("destination").and_then(Value::as_str).filter(|d| crate::land::git::is_oid(d)).map(str::to_owned);
     settings.reuse &= settings.destination.is_some(); // older hook: no destination binding, so run everything
+    let warm = if !land && settings.warm_selection && std::env::var(pushtests::WARM_ENV).map_or(true, |v| v != "0") {
+        warm_line(root.as_path(), &refs, &trunk_ref, &settings)
+    } else {
+        String::new()
+    };
     let said = pushtests::push_tests(&Push { root: root.as_path(), trunk_ref: &trunk_ref, land, train }, &refs, &settings);
-    json!({"rc": said.rc, "lines": said.lines})
+    let mut lines = said.lines;
+    if !warm.is_empty() {
+        lines.insert(0, format!("{} {warm}", pushtests::TEST_RUNG));
+    }
+    json!({"rc": said.rc, "lines": lines})
+}
+
+/// Clippy's part of the warm, said beside it: the crates the push's diff touches (the land's own selection, one crate
+/// dir per changed path under rust/crates/), or why nothing runs. It is a warm, not a verdict: its red reaches the
+/// author through the job's log before the land's gate would say it.
+fn clippy_line(root: &Path, base: &str, head: &str, settings: &crate::land::pushtests::RungSettings) -> String {
+    let diff = crate::land::git::run(root, &["diff", "--name-only", "--no-renames", base, head], std::time::Duration::from_secs(60), &crate::gate_reuse::PINNED_GIT);
+    if !diff.ok() {
+        return " Clippy: not warmed (the diff cannot be read)".into();
+    }
+    let paths: Vec<&str> = diff.out.lines().filter(|l| l.starts_with("rust/")).collect();
+    if paths.is_empty() {
+        return " Clippy: nothing to warm (the change touches no rust path)".into();
+    }
+    let all_crates = paths.iter().all(|p| p.strip_prefix("rust/crates/").is_some_and(|r| r.contains('/')));
+    if !all_crates {
+        return " Clippy: not warmed (the change touches the workspace itself, so it would be the whole workspace)".into();
+    }
+    let mut dirs: Vec<&str> = paths.iter().filter_map(|p| p.strip_prefix("rust/crates/")?.split('/').next()).collect();
+    // A crate dir whose Cargo.toml did not change still builds its deps; the land's clippy selection is the same one.
+
+    dirs.sort_unstable();
+    dirs.dedup();
+    let mut pkgs = Vec::new();
+    for dir in dirs {
+        // fail-open-allow: a crate dir with no readable manifest just warms nothing; the land's own Clippy names it.
+        let manifest = fleetd_infra::fs::read_regular(&root.join("rust/crates").join(dir).join("Cargo.toml"))
+            .map(|bytes| String::from_utf8_lossy(&bytes).into_owned()).unwrap_or_default();
+        let name = manifest.lines().skip_while(|l| l.trim() != "[package]").find_map(|l| l.trim().strip_prefix("name = \"")?.strip_suffix('"').map(str::to_owned));
+        match name {
+            Some(n) => pkgs.push(n),
+            None => return format!(" Clippy: not warmed (rust/crates/{dir} names no package)"),
+        }
+    }
+    let script = format!("cd rust && cargo clippy {} --all-targets --offline --locked -- -D warnings", pkgs.iter().map(|p| format!("-p {p}")).collect::<Vec<_>>().join(" "));
+    let clippy = detached_test(root, head, &script, &settings.fab);
+    let clippy = match clippy {
+        Ok(job) => format!(" Clippy on {}: warming {job}", pkgs.join(", ")),
+        Err(why) => format!(" Clippy: {why}"),
+    };
+    format!("{clippy}{}", rules_line(root, &diff.out, head, settings))
+}
+
+const RULE_STRIP_TEST: &str = "every_rule_strips_to_the_js_prior_ships";
+
+/// The rule-strip leg of the warm, said like Clippy's: run only when the diff touches a rule (rules/*.ts), as one detached
+/// fab job of the one test that judges them all.
+fn rules_line(root: &Path, diff: &str, head: &str, settings: &crate::land::pushtests::RungSettings) -> String {
+    let touched: Vec<&str> = diff.lines().filter(|l| l.strip_prefix("rules/").is_some_and(|r| r.ends_with(".ts"))).collect();
+    if touched.is_empty() {
+        return String::new();
+    }
+    let script = format!("cd rust && cargo test -p fleetd-hooks --offline --locked --test suite {RULE_STRIP_TEST}");
+    match detached_test(root, head, &script, &settings.fab) {
+        Ok(job) => format!("; rule-strip ({} rules changed): warming {job}", touched.len()),
+        Err(why) => format!("; rule-strip: {why}"),
+    }
+}
+
+/// One detached fab job of `script` on `head`, returning its id: the warm's one way to start work, shared by every leg.
+fn detached_test(root: &Path, head: &str, script: &str, fab: &str) -> Result<String, String> {
+    let mut cmd = std::process::Command::new(fab);
+    cmd.args(["test", "--repo", &root.to_string_lossy(), "--ref", head, "--detach", "--", "bash", "-c", script]).current_dir(root);
+    match cmd.output() {
+        Ok(o) if o.status.success() => {
+            let text = String::from_utf8_lossy(&o.stdout);
+            // `fab: id=job_...` is the detached answer's id line.
+            text.split_whitespace().map(|w| w.rsplit('=').next().unwrap_or(w)).find(|w| w.starts_with("job_")).map(str::to_owned)
+                .ok_or_else(|| "the warm job answered no id".into())
+        }
+        Ok(o) => Err(format!("not warmed ({})", String::from_utf8_lossy(&o.stderr).lines().last().unwrap_or("refused").trim())),
+        Err(e) => Err(format!("not warmed ({e})")),
+    }
+}
+
+/// The warm line a lane push's hook reads: the detached job that builds the units `base..head` selects, started before
+/// the land door judges the push (its export check and gate wait on the same tree's build). Best effort: a warm that
+/// cannot start says why and changes no verdict. A tip the destination does not hold yet (a new branch) has no base.
+fn warm_line(root: &Path, refs: &str, trunk_ref: &str, settings: &crate::land::pushtests::RungSettings) -> String {
+    let Some(update) = refs.lines().map(|l| l.split_whitespace().collect::<Vec<_>>()).find(|w| w.len() == 4 && w[2] == trunk_ref) else {
+        return String::new();
+    };
+    let (head, base) = (update[1], update[3]);
+    if base.chars().all(|c| c == '0') || !crate::land::git::is_oid(base) || !crate::land::git::is_oid(head) {
+        return "warming nothing: the destination holds no trunk to compare with".into();
+    }
+    match crate::land::pushtests::warm_push(root, base, head, settings) {
+        Ok(job) => format!("warming {job}: the build of the selected units runs detached; `fab tail {job}` reads it (FAB_PUSH_WARM=0 turns this off).{}", clippy_line(root, base, head, settings)),
+        Err(why) => format!("warming nothing: {why}"),
+    }
 }
 
 fn handle_rust_census(req: &Value) -> Value {
@@ -533,7 +630,7 @@ fn handle_rust_census(req: &Value) -> Value {
 
 #[cfg(test)]
 mod tests {
-    use super::cli_dispatch;
+    use super::{cli_dispatch, rules_line, RULE_STRIP_TEST};
     use serde_json::{json, Value};
 
     fn run_sub(sub: &str, payload: &Value) -> Value {
@@ -662,5 +759,26 @@ mod tests {
         assert_eq!(out["cargo_target_dir"], "/var/cache/fleet/warm");
         assert_eq!(out["prebuild_ok"], true);
         assert_eq!(out["prebuild_called"], json!(["tests.test_p"]));
+    }
+
+    /// The rule-strip leg runs only when the diff touches a rule (.ts), starts one detached job of the one test that
+    /// judges them all, and is said beside the warm, never as a verdict.
+    #[test]
+    fn the_warm_runs_the_rule_strip_test_only_when_a_rule_changed() {
+        let root = std::env::temp_dir().join(format!("ph-rules-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let runs = root.join("fab-runs");
+        let fab = root.join("fab-stub");
+        std::fs::write(&fab, format!("#!/bin/sh\n{{ printf '%s' \"$*\" | tr '\n' ' '; echo; }} >>{}\necho 'fab: id=job_rulesstub'\n", runs.display())).unwrap();
+        std::fs::set_permissions(&fab, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+        let s = crate::land::pushtests::RungSettings { fab: fab.to_string_lossy().into_owned(), ..Default::default() };
+        let head = "2".repeat(40);
+        assert_eq!(rules_line(&root, "rust/crates/a/src/lib.rs\nREADME\n", &head, &s), "", "no rule changed, no leg");
+        let said = rules_line(&root, "rules/actions.ts\nrules/angle_wait.ts\n", &head, &s);
+        assert_eq!(said, "; rule-strip (2 rules changed): warming job_rulesstub", "{said}");
+        let line = std::fs::read_to_string(&runs).unwrap();
+        assert_eq!(line, format!("test --repo {} --ref {head} --detach -- bash -c cd rust && cargo test -p fleetd-hooks --offline --locked --test suite {RULE_STRIP_TEST}\n", root.display()));
+        let _ = std::fs::remove_dir_all(root);
     }
 }

@@ -1,8 +1,4 @@
-//! `fleet fixedtext [--json]` (duty 1): the fixed text each checkout loads before a seat's first turn, with the seats that
-//! share it. gen3 `fleetd/seats/ops.py` `tops["fixedtext"]` over `fleetd/fixedtext.py`, ported from gen3's Rust arm
-//! (fleet-rebuild a760f49072 rust/crates/fleetd-bin/src/cli_fixedtext.rs, task/13229) onto gen5's seams: the caller's
-//! environment is the front's same-uid peer read (`CALLER_ENV`, handed as the request's `env`), the roster is duty 9's
-//! checked read (`fleetd_chat::roster::roster_checked`), a seat's label is `fleetd_chat::names::seat_label`.
+//! `fleet fixedtext [--json]` (duty 1): the fixed text each checkout loads before a seat's first turn, with the seats that share it.
 //!
 //! Per checkout (a rostered seat's `cwd`): the instruction files of the harnesses its seats run (claude: the config home's
 //! CLAUDE.md and fleet's seat guide beside it, every ancestor's CLAUDE.md, .claude/CLAUDE.md and CLAUDE.local.md, and the project memory index; codex: the
@@ -217,7 +213,6 @@ fn render_text(found: &[Row]) -> Vec<String> {
     lines
 }
 
-/// gen3's `json.dumps(rows, indent=2)`, each row's keys in gen3's order.
 fn render_json(found: &[Row]) -> Vec<String> {
     let sized = |xs: &[(String, u64)]| PyJson::Array(xs.iter().map(|(p, n)| PyJson::Array(vec![PyJson::str(p), PyJson::Int(n.to_string())])).collect());
     let rows = PyJson::Array(

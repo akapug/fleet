@@ -1,43 +1,23 @@
-//! The red a keeper record holds when nothing has routed it yet, and WHO OWNS one of those reds (gen3 land/reads.py
-//! `owed_episode` + `claim_owners`, carried from 83d0a010e3).
-//!
-//! The red cap reads a keeper record's `converge.episodes` for the OPEN episode that names its owner, and past the cap
-//! an owned red halts ordinary lands while an unowned one only pages the lead. Gen3 kept ONE predicate for the land
-//! path and the land meter (`reads.red_cap_door`); this is that predicate's two missing parts, ported together:
-//!
 //!   * [`owed_episode`]: a published RED whose new reds no OPEN episode covers opens one owed episode at once (the
-//!     keeper journals it on its next attribution, but the cap must not read "no open episode" in between), carrying
-//!     its red run's cure claim — [`run_key`], the key an unattributed cure of the run takes, so an episode that
-//!     later blames a land joins that claim instead of minting a second.
+//!   keeper journals it on its next attribution, but the cap must not read "no open episode" in between), carrying
+//!   its red run's cure claim — [`run_key`], the key an unattributed cure of the run takes, so an episode that
+//!   later blames a land joins that claim instead of minting a second.
 //!   * [`claim_owners`]: an episode the keeper routed names its seat; one it routed to nobody is owned by the seat
-//!     holding a LIVE `fab work` lease on its cure claim ([`active_claim`], the custody ledger plus the lane's git
-//!     record). An expired, missing or disagreeing lease leaves it unowned; a routed seat stays that seat.
-//!
-//! 12-05 ~5:00pm PT main read 1010 min red past `land.red_minutes_cap_per_day` 480 on the heapcensus red (attribution
-//! owed, no seat routed) while fleet-front-expert held its cure lane `cure-8a4616bf3d99-1796498132` under a live lease,
-//! and the cap said "no open red episode names its owner" while an ACT paged the leads every pass.
-//!
-//! Gen5's one liveness reading is the grant's wall clock (`exp_wall`, fleetd-tasks `custody.rs`): gen3 judged
-//! `exp_mono`, a boot-scoped reading a reboot drops, so it is never read here.
+//!   holding a LIVE `fab work` lease on its cure claim ([`active_claim`], the custody ledger plus the lane's git
+//!   record). An expired, missing or disagreeing lease leaves it unowned; a routed seat stays that seat.
 
 use super::{common_gitdir, config_values, realpath, train_root, Lander};
 use crate::keeper::escalation::seat_ok;
 use serde_json::{json, Map, Value};
 use std::path::Path;
 
-/// gen3 land/reads.py ATTRIBUTION_OWED: the cause of the open episode a published RED holds while its attribution
-/// names no land yet.
 pub(crate) const ATTRIBUTION_OWED: &str = "attribution-owed";
 
-/// gen3 land/cures.py run_key: the claim key of a red run's unattributed reds, in `cure-<run12>-<since>` shape.
 pub(crate) fn run_key(tip: &str, since: f64) -> String {
     let digest = fleetd_infra::crypto::sha256_hex(format!("run {tip}").as_bytes());
     format!("cure-{}-{}", &digest[..12], since as i64)
 }
 
-/// gen3 land/reads.py `owed_episode`: [the open red episode a published RED verdict holds whose new reds no OPEN
-/// episode of `episodes` covers], else []. It names no culprit and no seat (`cause` ATTRIBUTION_OWED): it gives the red
-/// its cure claim and its owner, and halts no land by itself, since only an episode naming its owner does.
 pub(crate) fn owed_episode(judged: Option<&Map<String, Value>>, episodes: &[Value]) -> Vec<Value> {
     let Some(judged) = judged else { return Vec::new() };
     let Some(sha) = judged.get("sha").and_then(Value::as_str).filter(|s| !s.is_empty()) else { return Vec::new() };
@@ -82,10 +62,6 @@ pub(crate) fn owed_episode(judged: Option<&Map<String, Value>>, episodes: &[Valu
     })]
 }
 
-/// gen3 land/reads.py `claim_owners`: [episode with its owner] of `episodes` that have one, in their order. An episode
-/// the keeper routed names its seat (`seat`). One it routed to nobody is owned by the seat holding a live fab work
-/// lease on its cure claim (`claim_key`), read by [`active_claim`]: the copy names the holder in `seat` and the lane in
-/// `claim`. An expired, missing or disagreeing lease leaves it unowned; `root` None reads no lease (a seat only).
 pub(crate) fn claim_owners(episodes: &[Value], lander: &Lander, root: Option<&Path>) -> Vec<Value> {
     let mut owned = Vec::new();
     for e in episodes {
@@ -108,11 +84,6 @@ pub(crate) fn claim_owners(episodes: &[Value], lander: &Lander, root: Option<&Pa
     owned
 }
 
-/// gen3 land/cures.py `active_claim`: the LIVE `fab work` lease on the lane `key` holds, read across the custody
-/// ledger and the lane's git record, or None when the key is malformed, the ledger does not read, the grant has
-/// expired, or the two records disagree (the ledger's `repo` realpath equals this checkout's common dir, `holder`
-/// matches the record's and passes `seat_ok`, `lease[..8]` matches the record's id, generations agree, fence > 0).
-/// Returns `(holder, key)`; never extends or renews anything.
 pub(crate) fn active_claim(lander: &Lander, root: &Path, key: &str) -> Option<(String, String)> {
     if key.is_empty() || key.len() > 64 || !key.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b)) {
         return None;
@@ -137,7 +108,8 @@ pub(crate) fn active_claim(lander: &Lander, root: &Path, key: &str) -> Option<(S
         return None;
     }
     let lease = grant.get("lease").and_then(Value::as_str).filter(|l| !l.is_empty())?;
-    if record("fabLeaseId").as_deref() != Some(&lease[..8.min(lease.len())]) {
+    let lease_prefix: String = lease.chars().take(8).collect();
+    if record("fabLeaseId").as_deref() != Some(lease_prefix.as_str()) {
         return None;
     }
     let generation = grant.get("generation").and_then(Value::as_i64).filter(|g| *g >= 0)?;

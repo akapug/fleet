@@ -1,4 +1,3 @@
-//! Error types and Gen3-compatible exit codes (`0` clean, `1` finding/error, `3` unknown).
 
 use std::fmt;
 
@@ -6,7 +5,6 @@ use std::fmt;
 pub const RC_CLEAN: i32 = 0;
 /// Measured finding or user-correctable refusal exit code.
 pub const RC_FINDING: i32 = 1;
-/// Unknown / unreadable storage / unverifiable state exit code (owner ruling 11-07).
 pub const RC_UNKNOWN: i32 = 3;
 
 pub type Result<T> = std::result::Result<T, ChatError>;
@@ -31,7 +29,6 @@ pub enum ChatError {
 }
 
 impl ChatError {
-    /// Exit code matching Gen3 semantics (`1` for refusals/findings, `3` for unreadable/unknown storage).
     pub fn exit_code(&self) -> i32 {
         match self {
             Self::Io(_) | Self::UnknownStorage(_) | Self::BadKey(_) | Self::RedirectLoop(_) | Self::RedirectDepth(_) | Self::FlushFault(_) => RC_UNKNOWN,

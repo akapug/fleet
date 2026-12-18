@@ -1,7 +1,4 @@
-//! Duty 12: console. PLAN.md names the duty and its line budget (checks/budgets.json);
-//! DECISIONS.md (plan home) governs. The crate owns the browser surface, Owner Door, bounded TTL page
-//! cache, weight/latency budgets, and admission seam, not the domain facts or domain mutations
-//! behind neighbouring duties.
+//! Duty 12: console.
 
 #![forbid(unsafe_code)]
 
@@ -11,10 +8,12 @@ pub mod chat;
 pub mod console_follow;
 pub mod decisions;
 pub mod door;
+pub mod goal;
 pub(crate) mod door_pages;
+pub(crate) mod activity_page;
 pub(crate) mod estate_readers;
-pub mod gen5_board;
-pub(crate) mod gen5_board_g10;
+pub mod console_board;
+pub(crate) mod console_board_g10;
 pub mod health;
 pub(crate) mod home_work;
 pub mod http;
@@ -30,11 +29,12 @@ pub(crate) mod pages_b2;
 pub(crate) mod pages_ops_supply;
 pub(crate) mod pages_people_trace;
 pub(crate) mod pages_sensors_util;
-pub(crate) mod pages_tail_gen3;
+pub(crate) mod pages_tail_legacy;
 pub(crate) mod projects;
 pub mod registry;
 pub mod render;
 pub mod seat_card;
+pub(crate) mod seat_carry;
 pub mod seat_culture;
 pub(crate) mod roster;
 pub mod seat_walk;
@@ -43,16 +43,18 @@ pub(crate) mod seats_readiness;
 pub(crate) mod sensors;
 pub mod sessions;
 pub mod settings;
-pub(crate) mod gen5_board_g9;
+pub(crate) mod console_board_g9;
 
 pub use backing::{
     BackingStore, DecisionCard, EventReceipt, OwnerAsk, PageData,
-    ReadLimits, SeatRecord, SourceReport,
+    ReadLimits, SeatRecord, SigningEntry, SigningSeats, SourceReport,
 };
 pub use chat::{ChatPage, UnreadSummary};
 pub use home_work::TaskRows;
 pub use decisions::{ConsoleDoorBackend, DecisionStore};
-pub use gen5_board::{Gen5Board, Gen5Sources};
+/// The board's host file under the estate's global dir (crate::console_board::CONFIG_FILE), for callers that plant one.
+pub use console_board::{ConsoleBoard, ConsoleSources, CONFIG_FILE as BOARD_HOST_FILE};
+pub use activity_page::{build as activity_build, draw as activity_draw, PAGE as ACTIVITY_PAGE, PATH as ACTIVITY_PATH};
 pub use health::{FrontGaugesSnapshot, FrontHealth, UnansweredCall};
 pub use sessions::SessionStore;
 pub use cache::{
@@ -76,7 +78,7 @@ pub use registry::{
     KNOWN_GET_API_ENDPOINTS, KNOWN_POST_ENDPOINTS, MODEL_ROUTES, PAGES,
 };
 pub use render::{
-    make_read_only, render_html, render_html_with_meta, render_json_envelope, render_part_html,
+    make_read_only, render_html_with_meta, render_json_envelope, render_part_html,
     RenderOptions, ShellMeta, Stamp,
 };
 pub use settings::{ConsoleSettings, OwnerDoorSettings, PageBudgets};
@@ -85,14 +87,19 @@ pub use settings::{ConsoleSettings, OwnerDoorSettings, PageBudgets};
 pub const DUTY: &str = "console";
 
 /// Duty 12 plugged into `fleetd-front`'s composition (`duties_at`).
-///
-/// Mirrors gen3 `compose()` (`fleetd/console.py:16-17`): constructs the console's domain
-/// backing stores (`ChatPage`, `DecisionStore`) without binding TCP ports; `fleetd-front`
-/// binds and serves the console and owner-door HTTP listeners on `server::start`.
 pub struct ConsoleDuty {
     chat: std::sync::Arc<ChatPage>,
     decisions: std::sync::Arc<DecisionStore>,
+    /// The served console's card reader (`fleet q goal`), bound by the front once the console is built: the card is
+    /// the progress board's own read (health, seats, in-process ops), which only the served console holds.
+    goal: std::sync::OnceLock<GoalReader>,
 }
+
+/// The served console's release-gate card (crate::goal), read on demand.
+pub type GoalReader = std::sync::Arc<dyn Fn() -> serde_json::Value + Send + Sync>;
+
+/// The verbs this duty answers.
+pub const VERBS: [&str; 1] = ["q goal"];
 
 impl ConsoleDuty {
     pub fn new(global: &std::path::Path, state_root: &std::path::Path, chat_dir: &std::path::Path) -> Self {
@@ -103,7 +110,30 @@ impl ConsoleDuty {
                 chat_dir.to_path_buf(),
                 state_root.to_path_buf(),
             )),
+            goal: std::sync::OnceLock::new(),
         }
+    }
+
+    /// Bind the served console's card reader. The first binding wins.
+    pub fn bind_goal(&self, reader: GoalReader) {
+        let _ = self.goal.set(reader);
+    }
+
+    /// `fleet q goal [--json]`: the card as one JSON line, or its text.
+    fn goal_answer(&self, words: &[String]) -> fleetd_infra::duty::CliAnswer {
+        let args: Vec<&str> = words.iter().map(String::as_str).skip_while(|w| *w != "goal").skip(1).collect();
+        if let Some(bad) = args.iter().find(|a| **a != "--json") {
+            return fleetd_infra::duty::CliAnswer::refuse(2, format!("fleet q goal: unknown argument {bad}; usage: fleet q goal [--json]"));
+        }
+        let Some(read) = self.goal.get() else {
+            return fleetd_infra::duty::CliAnswer::refuse(1, "fleet q goal: no console is served on this front, so no board read the gates; nothing was read".into());
+        };
+        let card = read();
+        if card.is_null() {
+            return fleetd_infra::duty::CliAnswer::refuse(1, "fleet q goal: the progress board is off here (no host file), so no gate was graded".into());
+        }
+        let lines = if args.contains(&"--json") { vec![card.to_string()] } else { goal::lines(&card) };
+        fleetd_infra::duty::CliAnswer::out(0, lines)
     }
 
     pub fn chat(&self) -> std::sync::Arc<ChatPage> {
@@ -124,11 +154,28 @@ impl fleetd_infra::duty::Duty for ConsoleDuty {
         &[]
     }
 
-    fn call(&self, _call: &fleetd_infra::duty::Call<'_>) -> Result<serde_json::Value, fleetd_infra::duty::Refusal> {
-        Err(fleetd_infra::duty::Refusal::new("unsupported_operation"))
+    fn verbs(&self) -> &[&'static str] {
+        &VERBS
     }
 
-    fn writes(&self, _op: &str) -> Option<fleetd_infra::duty::Writes> {
-        None
+    fn call(&self, call: &fleetd_infra::duty::Call<'_>) -> Result<serde_json::Value, fleetd_infra::duty::Refusal> {
+        if call.op != fleetd_infra::duty::WORDS_OP {
+            return Err(fleetd_infra::duty::Refusal::new("unsupported_operation"));
+        }
+        Ok(self.goal_answer(&call.words()).to_value())
     }
+
+    fn writes(&self, op: &str) -> Option<fleetd_infra::duty::Writes> {
+        // `fleet q goal` only reads.
+        (op == fleetd_infra::duty::WORDS_OP).then_some(read_only as fleetd_infra::duty::Writes)
+    }
+
+    fn as_any(&self) -> Option<&dyn std::any::Any> {
+        Some(self)
+    }
+}
+
+/// The classifier of a duty whose verbs only read: no call writes.
+fn read_only(_request: &serde_json::Map<String, serde_json::Value>) -> bool {
+    false
 }

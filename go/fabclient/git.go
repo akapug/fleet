@@ -186,9 +186,6 @@ func Snapshot(repo string) (tip, tree string, err error) {
 	return snapshotAt(repo, at)
 }
 
-// SnapshotSafe is Snapshot then ShallowSafe, reading HEAD, its tree, the git dir and the shallow flag in one git start:
-// on a loaded hub each git start is 10-25 ms, and a `fab test` from an agent's dirty checkout paid seven of them before
-// its first fabd call (11-10, staging/fabtrip_probe.py).
 func SnapshotSafe(repo string, held func(string) (bool, error)) (tip, tree string, err error) {
 	at, err := headOf(repo)
 	if err != nil {
@@ -285,17 +282,10 @@ func stampOf(repo, rev string) (map[string]string, error) {
 	}, nil
 }
 
-// ShallowSafe is client.py's shallow_safe: tip, or from a shallow checkout one parentless commit of tree, stamped as
-// tip is. A shallow checkout's commits name parents it doesn't hold, and a bundle carries no shallow boundary, so
-// fabd's mirror took them as broken history and every ship to a node failed (11-08, a a private project worktree: 'Failed to
-// traverse parents of commit'). A job needs the tree, never history the checkout lacks.
-//
-// held (Held, nil asks nothing) is asked first: a tip fabd already holds ships as itself, since nothing is bundled.
-// The snapshot is a different commit, so a request's tip then turned on whether the checkout happened to be shallow
-// when it was sent, and a keyed request sent twice was two payloads under one key (12-03 03:23 PT: the shared
-// checkout went shallow for minutes, and the trunk keeper's probe key keeper-probe-f562d5d94cb7-plain-3b6b3bf8d75787fd,
-// first sent with tip f562d5d94cb7, came back PAYLOAD_CONFLICT with tip aa157d565485, a "fab snapshot ... from a
-// shallow checkout").
+// ShallowSafe is client.py's shallow_safe: tip, or from a shallow checkout one parentless commit of tree, stamped
+// as tip is. A shallow checkout's commits name parents it doesn't hold, and a bundle carries no shallow boundary,
+// so fabd's mirror took them as broken history and every ship to a node failed. A job needs the tree, never
+// history the checkout lacks.
 func ShallowSafe(repo, tip, tree string, held func(string) (bool, error)) (string, error) {
 	shallow, err := git(repo, true, nil, "rev-parse", "--is-shallow-repository")
 	if err != nil || shallow != "true" {
@@ -376,9 +366,8 @@ func ShipSource(b *Binding, repo, project, repoID, tip string, say func(string))
 	known := HeldCommits(repo, haves)
 	var held []string
 	if limit, ok := NumIntOK(check["object_haves_max"]); ok && limit > 0 && len(known) == 0 {
-		// No have in this checkout: its own ancestors are asked (a checkout behind every newest tip, 11-30: each upload
-		// shipped 76 MB of history fabd held), and with none held (a fresh one-commit copy of a known tree) what fabd
-		// already holds of the tree stays out of the upload.
+		// No have in this checkout: its own ancestors are asked, and with none held (a fresh one-commit copy of a known
+		// tree) what fabd already holds of the tree stays out of the upload.
 		bases, err := AncestorsOf(repo, tip, 16)
 		if err != nil {
 			return "", err
@@ -523,8 +512,8 @@ func Outermost(listed [][3]string, held []any) []string {
 	return out
 }
 
-// HeldCommits is client.py's held_commits: the haves this checkout holds as commits, in their order, from one
-// `git cat-file --batch-check`. Until 11-09 each was its own git process, 32 of them on every upload.
+// HeldCommits is client.py's held_commits: the haves this checkout holds as commits, in their order, from one `git
+// cat-file --batch-check`.
 func HeldCommits(repo string, haves []any) []string {
 	asked := make([]string, 0, len(haves))
 	var input strings.Builder

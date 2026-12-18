@@ -1,5 +1,3 @@
-//! Native Gen5 `fabd admin` and `fabd client-init` subcommands (porting Gen3 `fabd/client.py`
-//! `cmd_admin`, `cmd_client_init`, and `fabd/seatkey.py`).
 
 use crate::wire::{read_frame, write_frame, HelloRequest};
 use crate::{base64_encode, DEFAULT_MAX_FRAME_BYTES, DEFAULT_PROTO_VERSION};
@@ -19,7 +17,7 @@ const SSH_ED25519_KIND: &[u8] = b"ssh-ed25519";
 const OPENSSH_KEY_MAGIC: &[u8] = b"openssh-key-v1\0";
 const OPENSSH_PEM_LABEL: &str = "OPENSSH PRIVATE KEY";
 const DEFAULT_KEY_COMMENT: &[u8] = b"fleet-seat";
-const ADMIN_CLIENT_NAME: &str = "fabd/gen5-admin";
+const ADMIN_CLIENT_NAME: &str = "fabd/current-admin";
 const ADMIN_IO_TIMEOUT: Duration = Duration::from_secs(120);
 
 fn ssh_string(data: &[u8]) -> Vec<u8> {
@@ -29,7 +27,6 @@ fn ssh_string(data: &[u8]) -> Vec<u8> {
     out
 }
 
-/// Encode an unencrypted `openssh-key-v1` Ed25519 private key matching Gen3 `fabd/seatkey.py`.
 pub fn openssh_private(seed: &[u8; 32], public: &[u8; 32], comment: &[u8]) -> String {
     let mut public_blob = Vec::new();
     public_blob.extend_from_slice(&ssh_string(SSH_ED25519_KIND));
@@ -75,7 +72,6 @@ pub fn openssh_private(seed: &[u8; 32], public: &[u8; 32], comment: &[u8]) -> St
     out
 }
 
-/// Format an Ed25519 public key in OpenSSH `ssh-ed25519 <base64>` form (`fabd/seatkey.py`).
 pub fn public_line(public: &[u8; 32]) -> String {
     let mut blob = Vec::new();
     blob.extend_from_slice(&ssh_string(SSH_ED25519_KIND));
@@ -141,8 +137,6 @@ fn take_opt(args: &[String], name: &str) -> Result<(Option<String>, Vec<String>)
     Ok((val, out))
 }
 
-/// Take a bare `--fabd-place` flag (gen3 `client.py` `_flag`): present is true, absent is false, and any value-looking
-/// spelling is left in the words so the caller refuses it as an unknown argument.
 fn take_place_flag(args: &[String]) -> (bool, Vec<String>) {
     let mut places = false;
     let rest = args.iter().filter(|a| {
@@ -151,9 +145,6 @@ fn take_place_flag(args: &[String]) -> (bool, Vec<String>) {
     (places, rest)
 }
 
-/// `client-init ROOT --fabd-place` on a root already bound to a gateway: rewrite only the address fields, in place and
-/// atomically; the key, the pinned host key and every other field stay (gen3 `_rewrite_door`). Drops any `host`, `hosts`
-/// and `port` the old address carried and writes the mark; keeps the file's own mode.
 fn rewrite_door_place(root: &Path) -> Result<String, String> {
     let path = root.join("fabd-client.json");
     if !path.exists() {
@@ -184,8 +175,6 @@ fn rewrite_door_place(root: &Path) -> Result<String, String> {
     Ok("gateway at fabd's place (fabd_node.front_host else fabd_node.host, on fabd_node.gateway_port, read at each bind)".to_owned())
 }
 
-/// Write a `fabd-client.json` in place and atomically at `mode` (gen3 `os.replace` after writing a pid scratch; the fleet's
-/// atomic writer publishes and syncs the parent). The prior file is replaced, never followed.
 fn write_door_atomic(path: &Path, conf: &Value, mode: u32) -> Result<(), String> {
     let encoded = serde_json::to_vec_pretty(conf).map_err(|e| format!("fab: encode fabd-client.json: {e}"))?;
     fleetd_infra::fs::replace_atomic(path, &encoded, fleetd_infra::fs::ReplaceOptions { mode })
@@ -372,9 +361,6 @@ pub fn cmd_client_init(args: &[String]) -> i32 {
                 .map_err(|e| format!("fab: cwd: {e}"))?
                 .join(dir)
         };
-        // `--fabd-place` names no address: each bind reads host and port from the fleet settings (go/fabclient place.go,
-        // fabd/transport.py place_door), so a fabd that moves takes the door with it. It rewrites an already-bound gateway
-        // root's address only; with any other binding option it is a refusal, never a silent pick between the two.
         if place {
             if host.is_some() || local.is_some() || gateway_json.is_some() || project.is_some() || repo.is_some() || seat_key.is_some() {
                 return Err("fab: client-init --fabd-place names no address and takes no other binding option".to_owned());
@@ -448,7 +434,6 @@ pub fn cmd_client_init(args: &[String]) -> i32 {
     }
 }
 
-/// `fabd follow --socket PATH --project P --job J [--token T] [--timeout-ms N]` (`6fc186f1a2fa`, `302c356e231b`).
 pub fn cmd_follow(args: &[String]) -> i32 {
     let run = || -> Result<Value, String> {
         let (sock_opt, rest) = take_opt(args, "--socket")?;
@@ -494,8 +479,6 @@ pub fn cmd_follow(args: &[String]) -> i32 {
     match run() { Ok(doc) => { println!("{doc}"); 0 } Err(msg) => { eprintln!("{msg}"); 1 } }
 }
 
-/// Gen3 ecefd58c3618 + 6efc8294ea71 (`fabd/client.py` `fold_modules`, `client/cmd/fabc/foldmodules.go`):
-/// fold a `-m tests` module list past `bound` (`operation.max_argv_items`) into one `--modules WORD`.
 pub fn fold_modules(command: &[String], bound: usize) -> Vec<String> {
     if command.len() <= bound || command.len() < 3 || command[1] != "-m" || command[2] != "tests" {
         return command.to_vec();
@@ -513,7 +496,6 @@ pub fn fold_modules(command: &[String], bound: usize) -> Vec<String> {
     command.to_vec()
 }
 
-/// Fold `-m tests` argv against policy's `operation.max_argv_items` (gen3 6efc8294ea71).
 pub fn fold_modules_with_policy(command: &[String], cfg: &crate::FabConfig) -> Vec<String> {
     fold_modules(command, cfg.max_argv_items)
 }
@@ -526,7 +508,6 @@ mod tests {
     use std::sync::Arc;
     use std::time::{SystemTime, UNIX_EPOCH};
 
-    /// A service on a fresh gen3 database under `dir`, the daemon's own store (`fabd init`, then `FabService::open`).
     fn fresh_service(dir: &std::path::Path) -> FabService {
         crate::sqlite_store::SqliteStore::initialize(dir, "fab").expect("fabd init");
         FabService::open(FabConfig::for_dir(dir)).expect("open")
@@ -591,7 +572,6 @@ mod tests {
     fn wildcard_grant_and_whoami_fleet_and_repos_work() {
         let dir = tmp_dir("wildcard");
         let svc = Arc::new(fresh_service(&dir));
-        // gen3's schema holds a grant to its project and repo (foreign keys), so both exist first.
         svc.dispatch("root", "admin.project.add", json!({ "name": "staging" })).expect("project");
         svc.dispatch("root", "admin.repo.add", json!({ "project": "staging", "name": "sample" })).expect("repo");
         let added = svc
@@ -703,7 +683,6 @@ mod tests {
             )
             .expect("submit tip1");
         let jid = sub["job"].as_str().unwrap();
-        // gen3's follower: each job.wait passes back the revision it saw, until the job ends.
         let (mut seen, mut done) = (Value::Null, Value::Null);
         for _ in 0..6 {
             done = svc
@@ -733,7 +712,6 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
-    /// A bound client root with a gateway and the fixture's key files, at mode 0o640 (gen3's Rewrite fixture).
     fn place_root(label: &str) -> PathBuf {
         let root = tmp_dir(label);
         for name in ["id_ed25519", "id_ed25519.pub"] {
@@ -750,8 +728,6 @@ mod tests {
         root
     }
 
-    /// `client-init ROOT --fabd-place` alone rewrites ONLY the address: the mark in, host/hosts/port out, every other
-    /// field and the file's mode kept (gen3 test_fabd_place_door.Rewrite).
     #[test]
     fn fabd_place_alone_rewrites_only_the_address() {
         let root = place_root("place-rewrite");

@@ -1,13 +1,5 @@
-//! The owner's read mark in a room, and what landed past it (gen3 fleetd/chatread/ownerread.py, 7de2de59df72).
-//!
-//! The mark is `<chat dir>/<room>.owner-read`, `{"n": rows, "rid": the last row's id}`, the file gen3's console writes, so
-//! a room read on either console reads as read on both. The id wins over the count, so a rotated room keeps its place; a
-//! count that no longer fits reads 0. Past the mark a row counts as unread unless it is a reaction or the owner's own post
-//! through one of his doors; one that names him with an @-word counts as a mention too, and is listed in `answers`.
-//! Only the newest `cap` rows past the mark are looked at; the rest are counted as unread unseen (`more`). A room that
-//! cannot be read is None, never a zero.
 
-use crate::render::Row;
+use crate::needs_act::owner_message_with_names;
 use crate::rows::{read_checked, Checked};
 use crate::store::{slug, ChatStore};
 use fleetd_infra::fs::{open_no_follow, replace_atomic, ReplaceError, ReplaceOptions};
@@ -20,12 +12,10 @@ use std::path::PathBuf;
 /// The mark file's suffix beside the room's log.
 pub const SUFFIX: &str = ".owner-read";
 
-/// The mark is one small object (a count and a 12-hex row id); a file past this is not a mark gen3 wrote, and reads as none.
 const MARK_MAX_BYTES: u64 = 4096;
 
 /// The mark's object, read without following a symlink and only up to `MARK_MAX_BYTES`; anything else is no mark.
 fn read_mark(store: &ChatStore, room: &str) -> Option<serde_json::Map<String, Value>> {
-    // fail-open-allow: gen3 chatread/ownerread.py:44-49 reads the mark with pk.read_json(.., None), and a mark that is not a dict answers cursor 0; an unreadable mark is no mark, so the room reads unread as gen3 does
     let file = open_no_follow(&mark_path(store, room), OpenOptions::new().read(true), true).ok()?;
     if !file.metadata().ok()?.is_file() { return None; }
     let mut bytes = Vec::new();
@@ -34,8 +24,8 @@ fn read_mark(store: &ChatStore, room: &str) -> Option<serde_json::Map<String, Va
     match serde_json::from_slice(&bytes).ok()? { Value::Object(st) => Some(st), _ => None }
 }
 
-/// The doors the owner writes through (gen3 chatread/machine.py OWNER_RAILS).
-pub const OWNER_RAILS: [&str; 3] = ["web", "tui", "telegram"];
+/// Full-authority doors, retained for callers of the original API.
+pub use crate::owneraway::OWNER_RAILS;
 
 /// What landed past the owner's mark in one room.
 #[derive(Clone, Debug, PartialEq)]
@@ -65,7 +55,6 @@ pub fn marked(store: &ChatStore, rooms: &[String]) -> BTreeSet<String> {
     rooms.iter().filter(|r| names.contains(&slug(r))).cloned().collect()
 }
 
-/// Where the owner's mark stands in the room as `src` holds it (gen3 `_cursor`).
 pub fn cursor(store: &ChatStore, room: &str, src: &Checked) -> usize {
     let Some(st) = read_mark(store, room) else { return 0 };
     if let Some(last) = st.get("rid").and_then(Value::as_str).filter(|s| !s.is_empty()).and_then(|rid| src.matching(rid).pop()) {
@@ -74,7 +63,6 @@ pub fn cursor(store: &ChatStore, room: &str, src: &Checked) -> usize {
     st.get("n").and_then(Value::as_u64).map(|n| n as usize).filter(|n| *n <= src.total()).unwrap_or(0)
 }
 
-/// Whether `text` names one of `names` with an @-word (gen3 `_mention`: not inside a longer name on either side).
 pub fn mentions(text: &str, names: &[String]) -> bool {
     let word = |c: char| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-');
     let lower = text.to_lowercase();
@@ -86,13 +74,6 @@ pub fn mentions(text: &str, names: &[String]) -> bool {
             !n.is_empty() && rest.starts_with(&n) && !rest[n.len()..].chars().next().is_some_and(word)
         })
     })
-}
-
-/// A row the owner posted through one of his doors (gen3 machine.owner_rail, minus the foreign rule it reads elsewhere).
-fn owner_rail(row: &Row, names: &[String]) -> bool {
-    let origin = row.get("origin").and_then(Value::as_str).unwrap_or("");
-    let from = row.get("from").and_then(Value::as_str).unwrap_or("").to_lowercase();
-    OWNER_RAILS.contains(&origin) && names.iter().any(|n| n.to_lowercase() == from)
 }
 
 /// What landed past the owner's mark in `room` (read from `src`, or the room's file), or None when it cannot be read.
@@ -107,7 +88,7 @@ pub fn unread(store: &ChatStore, room: &str, cap: usize, names: &[String], src: 
     let mut out = Unread { unread: omitted, mentions: 0, more: omitted, answers: Vec::new() };
     for row in &src.rows[first..] {
         let text = row.get("text").and_then(Value::as_str).unwrap_or("");
-        if text.is_empty() || crate::render::truthy(row.get("react")) || owner_rail(row, names) { continue; }
+        if text.is_empty() || crate::render::truthy(row.get("react")) || owner_message_with_names(row, names) { continue; }
         out.unread += 1;
         if mentions(text, names) {
             out.mentions += 1;

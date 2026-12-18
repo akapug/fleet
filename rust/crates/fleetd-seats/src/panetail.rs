@@ -1,17 +1,18 @@
-//! A pane's tail read again only when the pane wrote (12-07). A pane read is one host CLI call (Orca's `terminal read`:
-//! 1.0 s measured on the hub, a whole AppImage start), and the seat-health Tick, the vendor wall watch and the trust-dialog
-//! check of every seat state read (duty.rs facts_of_with_proc) asked one of every seat on every look: the Tick ran 82-92 s of each 60 s look on the bones clock, 78 seats naming an Orca pane of which 29
-//! existed and 8 had written in the last minute. The host's pane list carries each pane's last output (Orca's
-//! `lastOutputAt`), which is the pane's cursor: a pane whose last output has not moved since its tail was read shows
-//! that same tail, so it is answered from what was read. One list serves every read for `seats.pane_list_max_age_s`.
+//! A pane's tail read again only when the pane wrote. A pane read is one host CLI call (Orca's `terminal read`: 1.0
+//! s measured on the hub, a whole AppImage start), and the seat-health Tick, the vendor wall watch and the
+//! trust-dialog check of every seat state read (duty.rs facts_of_with_proc) asked one of every seat on every look:
+//! the Tick ran 82-92 s of each 60 s look on the bones clock, 78 seats naming an Orca pane of which 29 existed and
+//! 8 had written in the last minute. The host's pane list carries each pane's last output (Orca's `lastOutputAt`),
+//! which is the pane's cursor: a pane whose last output has not moved since its tail was read shows that same tail,
+//! so it is answered from what was read. One list serves every read for `seats.pane_list_max_age_s`.
 //!
 //! A pane the list does not hold, or holds dead, is answered without a call (its seat's pane does not read). A host that
 //! names no last output, or a list that does not read, reads the pane as before. `fresh` reads the pane whatever its
 //! cursor says: the seat-health pane sensor's one confirming look before it pages.
 //!
-//! A pane the list read and names no last output for is read as a look ([`PaneHost::tail_held`]): Orca answers it from the process's
-//! screen cache when a screen younger than `seats.pane_tail_ttl_s` is held (12-08, the orca read storm). A pane that wrote
-//! is read now, and that read is the one the cache then holds for the process's other looks.
+//! A pane the list read and names no last output for is read as a look ([`PaneHost::tail_held`]): Orca answers it
+//! from the process's screen cache when a screen younger than `seats.pane_tail_ttl_s` is held. A pane that wrote is
+//! read now, and that read is the one the cache then holds for the process's other looks.
 
 use crate::host::{Pane, PaneHost};
 use std::collections::BTreeMap;
@@ -27,16 +28,14 @@ struct Kept {
 }
 
 /// Each host's listed panes and when its list was read, and the tails read since, keyed by (host, handle). Kept per
-/// host: one shared slot made every read of a seat on another host (2 tmux seats on a second host among ~110 Orca ones on 12-07)
-/// relist and forget every Orca tail, so the next pass read each Orca pane again.
+/// host: one shared slot made every read of a seat on another host relist and forget every Orca tail, so the next
+/// pass read each Orca pane again.
 #[derive(Debug, Default)]
 pub struct PaneTails {
     /// Per host: when its list was read (the caller's clock, for its age), the wall clock just after it returned (what its
     /// panes' ages are re-based on), and the panes.
     listed: BTreeMap<String, (f64, f64, Vec<Pane>)>,
-    /// Per host: when its list last failed (the caller's clock) and why. A failed list answers for the same
-    /// `max_age_s` a list that read does, so a refused host costs one call per window, not one per seat and read in the
-    /// window (fleet-codex 9893896b, 12-14: batch 16's idle-assigned sweep saw 2 failed host lists where 1 was due).
+    /// Per host: when its list last failed (the caller's clock) and why.
     failed: BTreeMap<String, (f64, String)>,
     kept: BTreeMap<(String, String), Kept>,
     /// Host tail calls made, and tails answered from what was read (for the reader's own account).

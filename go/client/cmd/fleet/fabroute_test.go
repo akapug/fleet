@@ -53,8 +53,6 @@ func freshFabEnv(t *testing.T) string {
 	return home
 }
 
-// P5: `fab land` binds project A's client root while project B binds none, with one table routing it new. Since 11-08 both
-// are served here by land/lander.py, `fab land`'s one path: it hands A's bound call to fabd's land and lands B's lane itself.
 func TestFabLandRoutesOneProjectAndLeavesTheOther(t *testing.T) {
 	home := freshFabEnv(t)
 	rootA := clientRoot(t)

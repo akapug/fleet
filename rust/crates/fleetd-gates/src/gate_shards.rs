@@ -1,36 +1,5 @@
 //! A declared gate's named shards and the receipts that stand for each one across trees: the gate's kept-verdict reuse.
 //!
-//! A project whose gate command is one long script (example-org's clockdag gate: 4-6 hours, sixty-odd legs) paid the whole run
-//! again for a tree whose change reached one leg (owner 12-11 11:31Z: "can this be shorter ?"). gen3 kept a verdict by its
-//! inputs in three places, and this module is their composition for the declared gate:
-//!   * the key: land/cone_cache.py `audit_cone_digests` (a verdict's identity is the bytes it read, by declared `reads`
-//!     globs, plus its runner and command, never a commit or its ancestry) and fabd/stepidentity.py (the same globs and
-//!     canonical digest gen5 keeps in fleetd-fab's steps.rs, its glob now fleetd-infra's);
-//!   * the reuse law: land/pushhook/pushtests.py's kept partial records (:1848 and :1924 at a760f49072: a refused run's
-//!     greens stand, its reds are rerun, and the newest record for the same inputs decides, a newer red included). The
-//!     rung's own partial record for a retried push is still not ported (tests/duty4_census_rulings.rs owes it);
-//!   * the row: fabd/gatereceipt.py's receipt grammar, which binds an optional block into the content id.
-//!
-//! gen3's own sharded gate (fabd/gate.py `union_receipt`) never crossed trees: every shard row had to name the union's own
-//! tree and nonce. Here a shard's receipt is keyed by its inputs, so it stands for any tree whose inputs match.
-//!
-//! THE DECLARATION (`gate.json` or the authored `gate` block): `"shards": [{"name", "legs", "reads", "live"?}, ...]`. The
-//! legs are exact leg-manifest names (gate.leg_manifests), each in one shard: the declaration is the authoritative leg
-//! set, and a shard is green only when every leg it declares ran and exited 0. A leg a run records that no shard declares
-//! makes that run lend no green. A shard's inputs are the tracked entries its `reads` select (a literal path or
-//! directory, or a glob: `*` within a component, `**` across them), plus `gate.json` and every tracked file the command
-//! names (its script), so a change to the gate itself is a change to every shard. A `live` shard (an estate, a node or
-//! a clock in its verdict: gen3 pushtests.py :1935-1938) never stands on another tree's receipt, and `fab gate` always
-//! runs it.
-//!
-//! THE KEY of a shard at a tree: sha256 of the canonical JSON of its name, the whole shards declaration, the command
-//! (this minter, the declared suite command and the pinned argv), the runtime identity the run stood on (the runner,
-//! toolchain and sandbox digests of fleetd-fab steps.rs `IdentityContext`, measured by the mint on the node; gen3
-//! pushtests.py :1886 bound a kept record to its runtime) and its inputs (path, mode, object id). The mint writes each
-//! shard's leg exits into the receipt's `shards` block, inside the content id, even with reuse off. The runtime and keys
-//! are recorded only when reuse is on and the inputs read. The land recomputes every key from the pushed tree under the
-//! newest keyed receipt's runtime, so a receipt of another runtime stands for nothing and a key is only where to look.
-//!
 //! A SHARD STANDS on the newest receipt (by its `ts`, a red first on a tie) among the trees of the pushed head's recent
 //! history (gate.shard_reuse_depth commits) that carries a verdict at this tree's key: green when every declared leg ran
 //! and exited 0, and the run exited on its own (a normal exit; a signal or a stop is red) and either exited 0 or blamed
@@ -60,9 +29,6 @@ pub const LEGS_ENV: &str = "FAB_GATE_LEGS";
 /// The declaration file every shard's inputs include.
 const DECLARED: &str = "gate.json";
 
-/// One declared shard: its name, the exact legs it is (every one must run and finish green for it to stand), the
-/// tracked files it reads, and whether it is live (its verdict depends on the node, an estate or the clock as much as on
-/// its inputs, gen3 pushtests.py :1935-1938: it never stands on another tree's receipt).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct NamedShard {
     pub name: String,
@@ -100,7 +66,6 @@ fn texts(v: Option<&Value>, what: &str, name: &str) -> Result<Vec<String>, Strin
         .collect()
 }
 
-/// A read pattern: a normalized repository-relative path whose `**` is a whole component (gen3 stepidentity `_path`).
 fn read_ok(p: &str) -> bool {
     !p.starts_with('/') && !p.contains('\\') && p.split('/').all(|c| !matches!(c, "" | "." | ".." | ".git") && (!c.contains("**") || c == "**"))
 }
@@ -186,9 +151,6 @@ pub fn runner(suite_command: &Value, argv: &[String]) -> Value {
     json!({"minter": crate::gate_mint::MINTER, "suite_command": suite_command, "argv": argv})
 }
 
-/// Whether `v` is a runtime identity as the mint records it: `{"runner", "toolchain", "sandbox"}`, each a sha256 of the
-/// bytes the run stood on (fleetd-fab steps.rs `IdentityContext`'s three digests; gen3 pushtests.py :1886 required the
-/// rung's own runtime of a kept record).
 pub fn is_runtime(v: &Value) -> bool {
     v.as_object().is_some_and(|o| {
         o.len() == 3
@@ -421,8 +383,6 @@ pub fn standings(ask: &Ask<'_>) -> Result<BTreeMap<String, Standing>, String> {
         let Some(id) = row.get("id").and_then(Value::as_str) else { continue };
         let exact = tree == ask.tree;
         if !is_evidence(row, ask.suite_command, &argv) {
-            // A whole run of this very tree that went red or stopped, with no keyed leg record of ours: its verdict is
-            // every shard's, red (codex read of e28f4b9481, finding 3).
             let green = rc_of(row) == Some(0) && row.get("status").and_then(Value::as_str) == Some("OK");
             if exact && of_command(row, ask.suite_command, &argv) && only_of(row).is_none() && !green {
                 let why = format!("its whole run of this tree is {} (rc {}) with no leg record", row.get("status").and_then(Value::as_str).unwrap_or("?"), rc_of(row).map_or("None".into(), |c| c.to_string()));

@@ -1,6 +1,3 @@
-//! Authenticated native `fleet store *` command handler (`store.command` / `store.options` /
-//! `store.learning`) over the server-owned store and registry (Gen3
-//! `fleetd/hooks/store/commands.py` + `writecmd.py` + `learning.py`).
 
 use crate::settings_catalog::SettingsCatalog;
 use crate::settings_ops::SettingsEngine;
@@ -39,9 +36,7 @@ const LEARNING: &str = "store.learning";
 const REGISTRY_READ: &str = "registry.read";
 const ROOTS_PATH: &str = "roots.path";
 const ROOTS_PLAN: &str = "roots.plan";
-/// `projectmap.read`'s out-of-scope sentence, verbatim (gen3 `projectmap.py:196-197`).
 const OUTSIDE_BINDING: &str = "registry.read: the requested project is outside this identity's binding; use your own already-authorized session for that project";
-/// gen3 `_authorize`'s missing-capability sentence, verbatim (`storage.py:723-725`).
 const SESSION_OPEN_DETAIL: &str = "session.open needs the session.open capability, which this key does not hold; ask the project/repository administrator to perform it from their own already-authorized session or review this identity's scoped grant";
 /// `storage.DEFAULT_LIMITS["max_identifier_bytes"]` / `["max_json_items"]`: this duty carries no store limits, so the
 /// shipped defaults judge the caller's ids and capability count.
@@ -83,13 +78,10 @@ pub struct ResolveDuty {
     front_state_root: Option<PathBuf>,
     settings: SettingsEngine,
     lens: store_scope::RegistryLens,
-    /// The operator binding document's rows (gen3 `startbindings.load`), one per proved `(project_id, repo_id)`.
     bindings: Vec<registry_bindings::Binding>,
     /// The canonical two-source registry `registry.read` folds, composed with the bindings above.
     registry: Option<registry_read::Registry>,
     doctor: Option<StoreVerb>,
-    /// The release tree whose `culture/` and `contrib/cultures/` a `fleet culture` read resolves (gen3
-    /// `culturepaths.REPO`); None falls back to `products::running_release_root` (FLEET_RELEASE_ROOT, then /proc/self/exe).
     release_root: Option<PathBuf>,
     warmed: AtomicBool,
 }
@@ -131,14 +123,6 @@ impl ResolveDuty {
         duty
     }
 
-    /// Compose the operator registry binding document and the canonical registry pair (gen3 `__main__.build`:
-    /// `startbindings.load(args.state_root)` into `compose(registry_bindings=...)`). The document is read once here,
-    /// before the front listens; an invalid or ambiguous one refuses this start by gen3's own sentence. Absence is an
-    /// empty input, never an inferred binding.
-    ///
-    /// `state_root` is the front's own state root (gen3 `args.state_root`), not the store's global dir: the document is
-    /// a native state-root input beside the admin key. The registry sources keep following the store's global dir
-    /// (`registry_paths`).
     pub fn with_operator_bindings(mut self, state_root: &Path) -> Result<Self, String> {
         let bindings = registry_bindings::load(state_root)?;
         let (registry_path, authored_path) =
@@ -150,10 +134,6 @@ impl ResolveDuty {
         Ok(self)
     }
 
-    /// The release-selected estate (gen3 `startbindings.estate`, `compose.py:782-788`): the one registry key whose
-    /// physical directory is the estate home joins the Store's own `(project_id, repo_id)` (`scope`) to one binding.
-    /// `registry` is the canonical pair `registry.read` folds.
-    ///
     /// The operator document stays authoritative for every pair it names. A document row for the estate's own
     /// `(project_id, repo_id)` wins when it names the same key and directory (one binding, not two); a document row
     /// for that pair naming a different key or directory refuses rather than merging two authorities. The estate adds
@@ -183,8 +163,6 @@ impl ResolveDuty {
             if named.project_id == selected.project_id && named.repo_id == selected.repo_id {
                 pair_rows.push(named);
             } else if same_loc(&named.path) {
-                // A different project/repository already claims this physical directory: two identities on one
-                // directory would alias each other's records (gen3 `startbindings.load`'s own sentence).
                 return Err("use explicit registry bindings or the estate home, not both".to_string());
             }
         }
@@ -228,23 +206,11 @@ impl ResolveDuty {
         self
     }
 
-    /// The release tree a `fleet culture` read resolves `culture/` and `contrib/cultures/` from (gen3
-    /// `culturepaths.REPO`). The front composes this from its own running exe (gen3's `own_release_root`), so a served
-    /// culture resolves against the release actually running, not the test process's exe.
     pub fn with_release_root(mut self, root: Option<PathBuf>) -> Self {
         self.release_root = root;
         self
     }
 
-    /// `store.learning`: gen3 `fleetd/hooks/store/learning.py::assess` with its
-    /// construction-bound `task_get` reader. Gen3 binds that reader only through
-    /// the `learning_scope` compose seam (`compose.py:871-873`), which production
-    /// `fleetd.__main__.build` never passes — so the faithful production answer
-    /// validates the `task` grammar exactly as `assess` does, then stops at the
-    /// missing-reader refusal. Oracle at gen3 53b388d0ad62:
-    /// `assess({}, t, task_get=None)` -> REFUSED canonical_task_id_required for
-    /// every non-`task/<id>` value, REFUSED canonical_task_reader_unavailable
-    /// for `task/<id>`.
     fn learning(&self, call: &Call<'_>) -> Result<Value, Refusal> {
         let reason = match call.request.get("task").and_then(Value::as_str) {
             Some(t) if t.starts_with("task/") && t != "task/" => {
@@ -255,17 +221,12 @@ impl ResolveDuty {
         Ok(json!({"status": "REFUSED", "reason": reason}))
     }
 
-    /// `registry.read` (gen3 `fleetd/projectmap.py::build`'s `read`): the caller's proved `(project_id, repo_id)`
-    /// selects the operator bindings (`scoped`), an explicit key must be inside that scope, and the canonical registry
-    /// must hold every scoped key at the binding's physical directory. A JSON null key is `request.get("key") is None`
-    /// in gen3 — absent, not malformed.
     fn registry_read(&self, call: &Call<'_>) -> Result<Value, Refusal> {
         let ctx = authorized(call)?;
         self.registry_answer(&ctx, call.request.get("key"))
     }
 
-    /// The registry read over an already-proved caller. `root` shares it: gen3 `projectstate.read` calls the same
-    /// `registry.read` handler before its own branch.
+    /// The registry read over an already-proved caller.
     fn registry_answer(&self, ctx: &Context, key: Option<&Value>) -> Result<Value, Refusal> {
         let wanted = match key.filter(|k| !k.is_null()) {
             None => None,
@@ -332,10 +293,6 @@ impl ResolveDuty {
         Ok(projects)
     }
 
-    /// `roots.path` / `roots.plan` (gen3 `fleetd/projectstate.py::build`'s `read`): an explicit project key is
-    /// demanded first (`invalid_request`), then the same `registry.read` handler runs and its refusal passes through
-    /// unchanged. Production composes no adopted project root (`projectstate.build(roots=())`), so every bound project
-    /// is `project_state_unknown` here, after the binding check — `rel` and the depth/inventory branches never run.
     fn roots(&self, call: &Call<'_>) -> Result<Value, Refusal> {
         let key = match call.request.get("key").and_then(Value::as_str).filter(|s| !s.is_empty()) {
             Some(key) => key,
@@ -365,16 +322,11 @@ impl ResolveDuty {
     }
 }
 
-/// gen3 `storage._context`'s caller half: the ids and scopes an attested identity row carries, reduced to what this
-/// read asks.
 struct Context {
     project_id: String,
     repo_id: Option<String>,
 }
 
-/// `registry.read`'s and `roots.*`'s authorization (gen3 `Store._context`, then `_authorize("session.open")` inside the
-/// read's own transaction, `storage.py:700-755`): the attested row's shape, then the live recheck.
-///
 /// The row is what the front attested when the key proved itself on this connection, a copy taken before this call:
 /// never the authority. The roster rechecks it against the identity store in this call ([`Roster::authorize`]), so a
 /// key revoked, a session ended, an incarnation retired or a team moved since the proof is `AUTH_DENIED` here, before
@@ -388,10 +340,6 @@ fn authorized(call: &Call<'_>) -> Result<Context, Refusal> {
     Ok(ctx)
 }
 
-/// gen3 `Store._context` and `has_capability`'s shape law over the attested row: required members, no unknown member,
-/// ids in `_ID`, capabilities a list of ids, `session.open` among them, with gen3's own refusals. It reads the row only;
-/// [`authorized`] rechecks what the row claims against the store. `harness` is the one member a gen5 row carries that a
-/// gen3 context does not: it names the seat record's harness and is never authority.
 fn context(caller: &Value) -> Result<Context, Refusal> {
     const REQUIRED: [&str; 5] = ["principal_id", "project_id", "repo_id", "session_id", "capabilities"];
     const OPTIONAL: [&str; 7] = [
@@ -477,8 +425,6 @@ fn classify_writes(request: &Map<String, Value>) -> bool {
     classify_argv_writes(&words)
 }
 
-/// `cli.run` write classifier for duty-11 verbs (`configs edit|restore` write unless help or
-/// `--dry-run`; `store backup` is read-only — gen3 `fleetd/seats/ops.py` `WRITES`/`writes`).
 fn classify_cli_writes(request: &Map<String, Value>) -> bool {
     let Some(words) = fleetd_infra::duty::words(request) else {
         return false;
@@ -492,8 +438,6 @@ fn classify_cli_writes(request: &Map<String, Value>) -> bool {
     )
 }
 
-/// The actor a store write records: the seat the caller's key proves, by name (gen3 fleetd/hooks/store/ops.py
-/// `caller.bind_seat(context.get("name") if context.get("seat_id") else None)`), else none.
 fn caller_actor(call: &Call<'_>) -> String {
     call.seat().unwrap_or("").to_string()
 }
@@ -602,12 +546,6 @@ impl ResolveDuty {
         }
     }
 
-    /// `fleet inject` (gen3 `fleetd/injectverb.py:32` `serve`): the per-turn context for some text. The grammar is gen3's
-    /// exactly (USAGE, KNOWN, VALUED, the cut flags refused by name, inline text else stdin, `--hook-json` over a hook
-    /// payload). The prose is gen5's budgeter (`crate::inject::build_inject`): the store JIT hits for the text, budgeted
-    /// to `inject.frontier_prose_max_tokens` (200) and `inject.max_bytes` (1600), gated by `inject.enabled` and a
-    /// sub-32B local model. A plain call answers the prose lines; `--json` the census; `--hook-json` the hook envelope;
-    /// `--explain` names what the budgeter spent (gen3's `_explain` is not yet ported, so it answers the budget summary).
     fn inject_cli(&self, words: &[String], stdin: Option<&str>, now: f64) -> Value {
         const USAGE: &str =
             "usage: fleet inject [TEXT] [--project P] [--json] [--explain] [--hook-json]  (TEXT or stdin)";
@@ -677,13 +615,9 @@ impl ResolveDuty {
 
         let stdin = stdin.unwrap_or("");
 
-        // The text: a hook payload under --hook-json, else an inline non-flag word, else stdin (gen3 `_turn`). The
-        // project is the hook payload's cwd-derived project (gen5 reads it by cwd alone, as `store resolve` does; gen3's
-        // session-fallback seat-project read is not built here), so the session is not read.
         let (text, hook_cwd) = if hook_json {
             let parsed: Value = match serde_json::from_str::<Value>(stdin) {
                 Ok(v) => v,
-                // A garbled hook payload injects nothing, rc 0, never blocks (gen3 `serve`).
                 Err(_) => return json!({"lines": [], "notes": [], "rc": 0}),
             };
             let prompt = parsed.get("prompt").and_then(Value::as_str).unwrap_or("");
@@ -693,7 +627,6 @@ impl ResolveDuty {
             (inline.unwrap_or_else(|| stdin.to_string()), None)
         };
 
-        // The project: --project, else a hook payload's cwd-derived project (gen3 `prompt.project_of`), else none.
         let project = project.or_else(|| {
             hook_cwd.as_deref().and_then(|cwd| self.lens.project_for_cwd(cwd).ok().flatten())
         });
@@ -711,12 +644,9 @@ impl ResolveDuty {
         });
 
         if hook_json {
-            // gen3 `--hook-json` answers `prompt.body`'s hook envelope as the call's lines; gen5's counterpart is
-            // `InjectResult::hook_json`, serialized as the one line the hook consumer reads.
             return json!({"lines": [result.hook_json().to_string()], "notes": [], "rc": 0});
         }
         if explain {
-            // gen3 `--explain` walks the JIT probe scores; gen5's `_explain` is not yet ported, so this names the budget.
             let mut lines = vec![format!(
                 "inject: {} tokens, {} bytes across {} admitted, {} dropped",
                 result.tokens,
@@ -804,8 +734,6 @@ impl ResolveDuty {
             return self.resolve(&tail, explicit, stdin, cwd);
         }
 
-        // `fleet store backup` is gen3's seats-ops verb: RAW words after the verb, no flag
-        // grammar, its own usage text — it must run before the generic --help/verb_spec arms.
         if cmd == "backup" {
             let now = wall_time()?;
             let (out, err, rc) =

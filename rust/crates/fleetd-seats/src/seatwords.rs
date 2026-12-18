@@ -1,25 +1,8 @@
-//! The rest of `fleet seat` (gen3 `fleetd/seats/seatwords.py`): every sub-verb that is not its own handler, served here so
-//! no spelling falls through to `not_implemented` when gen3 answers it.
-//!
-//! - **MOVED** (gen3 `seatwords.py:62-98` `MOVED`, `_moved`): a gen 1 word whose job a 0.1 verb does now answers with that
-//!   verb's name, exit 2, and runs nothing. `fleet seat show <seat>` is the logged one (hooks-unanswered, 12-07): gen3
-//!   answers it with exit 2: "fleet seat show: not in 0.1 as its own verb; `fleet seat where <seat>` and `fleet seat state <seat>`".
-//!   `seat wake` and `seat handoff` are among them, as gen3 answers them (seatwords.py MOVED since c37f73d3fb).
-//! - **boot-brief** (gen3 `seatwords.py:389-489` `boot_brief`): the calling seat's onboarding brief, or with `--rearm` its
-//!   restart brief, one instruction a line. Every sentence is a setting (`seats.brief_*`), read through the settings fold the
-//!   front binds (duty 11's fold, `SeatsDuty::with_fact_settings`); unbound, the verb refuses rather than print shipped
-//!   words a team re-worded.
-//! - **not a seat verb** (gen3 `seatwords.py` `SeatWords.serve`, cli_seat.rs `words_table`): a word neither [`MOVED`] nor
-//!   gen3's table ([`GEN3_VERBS`]) names is refused with the usage, exit 2, as gen3 refuses it; a gen3 table word gen5
-//!   does not serve yet stays the router's `not_implemented`, never a false "not a verb".
 
 use fleetd_infra::duty::{Call, CliAnswer};
 use serde_json::{Map, Value};
 use std::path::Path;
 
-/// gen3 `seatwords.py:62` `MOVED`, verbatim but for `remint`: each gen 1 word and the 0.1 verb that does its job now. gen3's
-/// `remint` named `scripts/seat_launchers.py`, which gen5 does not ship; it names `fleet seat relaunch` (ledger/divergences.jsonl
-/// `seat-remint-names-gen5-verb`).
 pub const MOVED: [(&str, &str); 35] = [
     ("remint", "a seat's start line is rendered from its record at every start, so there is no launch.sh to re-mint: `fleet seat recipe <seat>` prints the line it starts with, `fleet seat model <seat> <model>` records a model, and `fleet seat relaunch <seat>` starts the seat from its current record"),
     ("smoke", "`fleet seat spawn <seat> --print` checks a seat's start without starting it, and `fleet seat recipe <seat>` prints it"),
@@ -34,7 +17,7 @@ pub const MOVED: [(&str, &str); 35] = [
     ("help", "`fleet seat --help`"),
     ("info", "`fleet seat where <seat>` and `fleet seat state <seat>`"),
     ("show", "`fleet seat where <seat>` and `fleet seat state <seat>`"),
-    ("pane", "`fleet seat where <seat>` names the seat's pane and handle, and `fleet seat type <seat> --text LINE` types a line into it (a person at the pane gets the 60 s notice, their draft is set aside and comes back)"),
+    ("pane", "`fleet seat where <seat>` names the seat's pane and handle, and `fleet seat type <seat> --text LINE` types a line into it (a person's text in its box stops it: nothing is typed, and the answer says so)"),
     ("panes", "`fleet seat list` names each seat's pane state, and `fleet seat where <seat>` its handle"),
     ("runtime", "`fleet seat recipe <seat>` prints the harness, cwd and line a seat runs with"),
     ("usage", "`fleet capacity board` reads each seat's lanes and pool, and `fleet burn` the spend"),
@@ -58,15 +41,11 @@ pub const MOVED: [(&str, &str); 35] = [
     ("adopt", "`fleet seat add <seat> --adopt-pid PID` or `--adopt-launch PATH` takes a running seat into its record"),
 ];
 
-/// gen3 `_moved(word, text)`: the refusal a MOVED word answers with, exit 2, or None for a word the table does not hold.
 pub fn moved(word: &str) -> Option<CliAnswer> {
     MOVED.iter().find(|(w, _)| *w == word).map(|(w, text)| CliAnswer::refuse(2, format!("fleet seat {w}: not in 0.1 as its own verb; {text}")))
 }
 
-/// gen3 cli_seat.rs `VERBS` (fleetd/seats/ops.py `seat_verbs`, seatwords.py `SERVED`, `toggle`/`learn`): every
-/// `fleet seat` word some gen3 table serves, except the one owner 12-08 said not to port. That move is
-/// `fleet seat fold --switch`. A word outside it and outside [`MOVED`] is not a seat verb.
-pub const GEN3_VERBS: [&str; 56] = [
+pub const PRIOR_VERBS: [&str; 56] = [
     "add", "archive", "autocompact", "availability", "board", "boot-brief", "catalog", "check", "composers", "doctor",
     "down", "face", "faces", "fold", "freeze", "grant", "helper", "identity-status", "key", "launch", "learn",
     "list", "model", "molt", "mood", "names", "park", "rebind", "recipe", "recut", "rehome", "relaunch", "rename", "rerender",
@@ -74,22 +53,15 @@ pub const GEN3_VERBS: [&str; 56] = [
     "status", "stop", "succeed", "supervise", "thaw", "toggle", "type", "unpark", "up", "where", "who", "window",
 ];
 
-/// gen3 cli_seat.rs `words_table`'s last answer: a word no gen3 table names is refused with `usage`, exit 2. None for a
-/// word gen3's table does name (MOVED or [`GEN3_VERBS`]).
 pub fn not_a_verb(word: &str, usage: &str) -> Option<CliAnswer> {
-    (!GEN3_VERBS.contains(&word) && moved(word).is_none())
+    (!PRIOR_VERBS.contains(&word) && moved(word).is_none())
         .then(|| CliAnswer::refuse(2, format!("fleet seat: {} is not a fleet seat verb\n{usage}", crate::pytext::py_repr(word))))
 }
 
-/// gen3 `seatwords.py:410` boot-brief's usage.
 pub const BOOT_BRIEF_USAGE: &str = "usage: fleet seat boot-brief [--rearm]";
 
-/// The caller-environment names `boot-brief` reads (gen3 `ctx.peer_env`): the launch role and the room the seat was started
-/// for. The front reads only these from the kernel's peer, as it does for duty 14 (fleetd-front server.rs).
 pub const CALLER_ENV: [&str; 2] = ["FLEET_SEAT_ROLE", "FLEET_CHAT_ROOM"];
 
-/// The caller-environment name `fleet seat scrub-env` reads (`LD_LIBRARY_PATH`): gen3 ops.py `scrub_env` reads the CALLER's
-/// environ (`ctx.peer_env`) and drops the pane host's own bundled library dirs (hl/424; hosts/orca.py `scrub_library_path`).
 pub const SCRUB_ENV: [&str; 1] = ["LD_LIBRARY_PATH"];
 
 /// The caller-environment names a `cli.run` request reads: `fleet seat boot-brief` ([`CALLER_ENV`]) and `fleet seat
@@ -108,12 +80,8 @@ pub fn reads_caller_env(request: &Map<String, Value>) -> bool {
     caller_env_names(request).is_some()
 }
 
-/// gen3 `ops.py:351` `SCRUB_ENV_USAGE`.
 pub const SCRUB_ENV_USAGE: &str = "usage: fleet seat scrub-env";
 
-/// gen3 `hosts/orca.py:199 scrub_library_path` (hl/424): drop an AppImage's own bundled library dirs from
-/// `LD_LIBRARY_PATH`: entries under `/tmp/.mount_orca-`, `$HOME/Applications/orca-` or `$HOME/.local/share/orca-` go;
-/// every other entry stays, in order. Returns the value left (None when the variable is now unset).
 pub fn scrub_library_path(environ: &mut Map<String, Value>) -> Option<String> {
     let value = environ.get("LD_LIBRARY_PATH").and_then(Value::as_str).unwrap_or("").to_owned();
     if value.is_empty() {
@@ -141,10 +109,104 @@ pub fn scrub_library_path(environ: &mut Map<String, Value>) -> Option<String> {
     }
 }
 
-/// `fleet seat scrub-env` (gen3 `ops.py:354 scrub_env`): the CALLER's `LD_LIBRARY_PATH` from `call.request["env"]` with the
-/// pane host's bundled library dirs dropped; one line, or no line when nothing is left. It never reads this process's
-/// own environment. Without a caller env (the front could not read it, or the caller is another uid) it refuses, never
-/// answers an empty line.
+/// - **family** — who trained it. The register's verified record is the only family: a record that names none names
+///   no family, and no family is cut out of a seat's name.
+/// - **model** — the checkpoint inside the family (`model`, or a claude-proxy seat's `upstream_model`).
+/// - **program** — the harness it runs under (Claude Code, pi, own CLI), read through [`crate::recipe::program_row`].
+///   A program word is a program, never a family: the `agy` and `devin` rows name programs, not trainers. The
+///   record's `harness` word is the transport, and is read as neither.
+/// - **seat** — the named worker: the record's own name.
+/// - **window** — where its pane lives (orca, tmux, herdr): the record's own `pane_host`, the word the pane paths
+///   read.
+///
+/// `fleet seat list` and the Seats page both answer through [`five_words`], so no page carries a second copy of a
+/// seat's words.
+pub const UNKNOWN_WORD: &str = "unknown";
+
+pub(crate) fn family_word(word: &str) -> bool {
+    let b = word.as_bytes();
+    !b.is_empty() && b.len() <= 32 && b[0].is_ascii_lowercase() && b[1..].iter().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, b'_' | b'-'))
+}
+
+/// Seat identity comes from the register, not a program, provider, model or a slice of the seat name.
+pub fn registered_family<'a>(seat: &str, record: &'a Map<String, Value>) -> Option<&'a str> {
+    let family = record.get("family")?.as_str()?;
+    (family_word(family) && family != UNKNOWN_WORD && !family.eq_ignore_ascii_case(seat)).then_some(family)
+}
+
+/// UNKNOWN is a reading, never a blank: a seat of no family answers [`UNKNOWN_WORD`], and a seat of no recorded model
+/// or window answers `unknown` too. The words are the record's own: a record naming no window reads `unknown` rather
+/// than the fleet's default, because the register — not the face reading it — is what says where a pane lives.
+pub fn five_words(seat: &str, record: &Map<String, Value>) -> Map<String, Value> {
+    let word = |key: &str| record.get(key).and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned);
+    let family = registered_family(seat, record).unwrap_or(UNKNOWN_WORD);
+    let model = match record.get("harness").and_then(Value::as_str) {
+        Some(crate::recipe::CLAUDE_PROXY) => word("upstream_model").or_else(|| word("model")),
+        _ => word("model"),
+    };
+    let model = model.unwrap_or_else(|| UNKNOWN_WORD.to_owned());
+    let program = crate::recipe::program_row(record).map(|row| row.name.to_owned()).unwrap_or_else(|| UNKNOWN_WORD.to_owned());
+    let window = word("pane_host").unwrap_or_else(|| UNKNOWN_WORD.to_owned());
+    [("seat", seat.to_owned()), ("family", family.to_owned()), ("model", model), ("program", program), ("window", window)]
+        .into_iter().map(|(key, value)| (key.to_owned(), Value::String(value))).collect()
+}
+
+#[cfg(test)]
+mod five_words_tests {
+    use super::five_words;
+    use serde_json::json;
+
+    /// A record naming every word reads each one; a record naming none names no family and no model.
+    #[test]
+    fn a_record_of_no_family_names_no_family() {
+        let rec = json!({"seat": "seat-x", "family": "family-f", "model": "model-1", "pane_host": "tmux"})
+            .as_object().unwrap().clone();
+        let said = five_words("seat-x", &rec);
+        assert_eq!((said["seat"].as_str(), said["family"].as_str(), said["model"].as_str(), said["window"].as_str()),
+            (Some("seat-x"), Some("family-f"), Some("model-1"), Some("tmux")), "{said:?}");
+
+        let rec = json!({"seat": "seat-x", "harness": "vendor-cli", "pane_host": "orca"}).as_object().unwrap().clone();
+        let said = five_words("seat-x", &rec);
+        assert_eq!(said["family"], json!("unknown"), "{said:?}");
+        assert_eq!(said["window"], json!("orca"), "{said:?}");
+        assert_eq!(said["model"], json!("unknown"), "{said:?}");
+    }
+
+    /// A seat's name is no family and no program: only the record's own words are read.
+    #[test]
+    fn a_seat_name_is_neither_a_family_nor_a_program() {
+        let rec = json!({"seat": "seat-x", "harness": "claude-native"}).as_object().unwrap().clone();
+        let said = five_words("seat-x", &rec);
+        assert_eq!(said["family"], json!("unknown"), "{said:?}");
+        assert_eq!(said["seat"], json!("seat-x"), "{said:?}");
+    }
+
+    #[test]
+    fn only_a_registered_family_word_names_a_family() {
+        for family in [json!("seat-x"), json!("UNKNOWN"), json!("unknown"), json!("not a word"), json!(42)] {
+            let record = json!({"family": family, "cli": "agy", "model": "gemini-4"});
+            let map = record.as_object().unwrap();
+            assert_eq!(super::registered_family("seat-x", map), None, "{record}");
+            assert_eq!(five_words("seat-x", map)["family"], "unknown");
+        }
+    }
+
+    /// A claude-proxy seat's model is the checkpoint behind its alias.
+    #[test]
+    fn a_proxy_seat_reads_the_checkpoint_behind_its_alias() {
+        let rec = json!({"seat": "seat-x", "harness": "claude-proxy", "model": "opus-5-5", "upstream_model": "claude-opus-5-5"})
+            .as_object().unwrap().clone();
+        assert_eq!(five_words("seat-x", &rec)["model"], json!("claude-opus-5-5"), "{rec:?}");
+    }
+
+    /// A record naming no window reads unknown: never the fleet's default, never a word cut from its name.
+    #[test]
+    fn a_record_of_no_window_reads_unknown_and_no_more() {
+        let rec = json!({"seat": "seat-x", "family": "family-f", "pane_host": "  "}).as_object().unwrap().clone();
+        assert_eq!(five_words("seat-x", &rec)["window"], json!("unknown"), "{rec:?}");
+    }
+}
+
 pub(super) fn seat_scrub_env(call: &Call<'_>, rest: &[String]) -> CliAnswer {
     if fleetd_infra::argv::asks_help(rest) {
         return crate::duty::as_help(rest, CliAnswer::refuse(2, SCRUB_ENV_USAGE.to_owned()));
@@ -166,8 +228,6 @@ pub(super) fn seat_scrub_env(call: &Call<'_>, rest: &[String]) -> CliAnswer {
 const PANE_WOKEN_ARM: &str = "arm no `fleet chat wait` (pane-woken: fleet reaches you through your pane)";
 const PANE_WOKEN_EXPIRY: &str = "pane-woken: read `fleet chat read --dm` and your room at the start of each turn and before you stop";
 
-/// Python `str.format(**fields)` for the named fields a brief line uses: `{{`/`}}` are literal braces, a known `{name}` is
-/// its value, and any other `{...}` stays as written (gen3 would raise on it; a brief never fails on one line).
 pub fn pyfmt(template: &str, fields: &[(&str, &str)]) -> String {
     let (mut out, mut rest) = (String::with_capacity(template.len()), template);
     while let Some(i) = rest.find(['{', '}']) {
@@ -197,7 +257,6 @@ fn list_of(v: Option<Value>) -> Vec<String> {
     v.and_then(|v| v.as_array().map(|a| a.iter().map(|x| x.as_str().map_or_else(|| x.to_string(), str::to_owned)).collect())).unwrap_or_default()
 }
 
-/// gen3 `fleetd/recut.py:528` `brief_line(seat)` with its `WORDS` (`recut.py:26-34`): a recut exists and is preferred.
 pub fn recut_line(seat: &str) -> String {
     format!("When your context nears its limit, fleet prefers a recut to a compaction: `fleet seat fold {seat} --switch` starts the fold of \
 your session (every human message and reply word for word, the newest work whole) in a new pane as this seat, the lead; work \
@@ -205,8 +264,6 @@ still running stays with the keeper, the old process (`{seat}.keeper`), which ta
 is in. Any seat may have the keeper beside it: rows to a seat reach its lead.")
 }
 
-/// gen3 `fleetd/seats/mcp.py:138-195` `connector_line`: the claude.ai connector line a seat granted one in
-/// `mcp.connector_seats` is told at its start, else None. A refusal is the line, never a raise.
 pub fn connector_line(seat: &str, record: &Map<String, Value>, setting: &dyn Fn(&str) -> Option<Value>) -> Option<String> {
     let harness = record.get("harness").and_then(Value::as_str);
     if !matches!(harness, Some(crate::recipe::CLAUDE_NATIVE | crate::recipe::CLAUDE_PROXY)) { return None; }
@@ -222,7 +279,6 @@ pub fn connector_line(seat: &str, record: &Map<String, Value>, setting: &dyn Fn(
         if owner == seat { wanted = Some(account.trim().to_lowercase()); }
     }
     let wanted = wanted?;
-    // gen3 home_account: the resolved home's `.claude.json` `oauthAccount.emailAddress`, a missing file reading none.
     let path = std::fs::canonicalize(home).unwrap_or_else(|_| Path::new(home).to_path_buf()).join(".claude.json");
     let actual: Result<Option<String>, String> = match crate::wake::read::read_regular(&path) {
         Ok(None) => Ok(None),
@@ -239,8 +295,6 @@ pub fn connector_line(seat: &str, record: &Map<String, Value>, setting: &dyn Fn(
     })
 }
 
-/// gen3 `learn_actuator.Actuators.candidates` over `<global>/.state/owner-actuators.sqlite`, read only: each candidate ruling's
-/// text, by key. A store that will not read is the one omitted line gen3 prints (`seatwords.py:460-470`).
 pub fn candidates(global: &Path) -> Vec<String> {
     let db = global.join(".state").join("owner-actuators.sqlite");
     match std::fs::symlink_metadata(&db) {
@@ -288,12 +342,6 @@ pub struct WaiterProof {
     pub verdict: String,
 }
 
-/// gen3 `SeatWords.boot_brief` (`seatwords.py:389-489`): the lines and notes, or a refusal. `rearm` is `--rearm`.
-///
-/// gen3's `brief_budget.check` (the brief plus AGENTS.md and the plain culture files under 12,000 bytes) is not applied: a gen5
-/// release root carries none of the files it counts (measured 12-07 on release 7a96e9e4: only the plain-probe skill), so the
-/// check would refuse every brief. The budget's own CLI (`fleetd brief-budget`, fleetd-front brief.rs) checks the shipped
-/// default brief against a tree that carries them.
 pub fn boot_brief(inp: &BriefInputs<'_>, rearm: bool) -> CliAnswer {
     let setting = |k: &str| (inp.setting)(k);
     let (seat, record) = (inp.seat, inp.record);
@@ -316,8 +364,8 @@ pub fn boot_brief(inp: &BriefInputs<'_>, rearm: bool) -> CliAnswer {
     let room_flag = match room.as_deref() { None | Some("main") => String::new(), Some(r) => format!(" --room {r}") };
     let fields: [(&str, &str); 6] = [("seat", seat), ("role", role), ("room", &room_shown), ("room_flag", &room_flag), ("arm", &arm), ("expiry", expiry)];
     let team_template = text_of(setting("seats.brief_team_line")).unwrap_or_default();
-    // The `{lanes}` field is retired with the lane-plan memo (meta 12-15): an override that still names it renders the
-    // placeholder as written, never a stale file's line.
+    // The `{lanes}` field is retired with the lane-plan memo: an override that still names it renders the placeholder
+    // as written, never a stale file's line.
     let mut posture = vec![text_of(setting("seats.brief_pm_line")).unwrap_or_default(), team_template];
     posture.extend(list_of(setting("seats.brief_pm_lines")));
     let steps = list_of(setting(if rearm { "seats.brief_rearm_steps" } else { "seats.brief_steps" }));
@@ -345,7 +393,6 @@ pub fn boot_brief(inp: &BriefInputs<'_>, rearm: bool) -> CliAnswer {
         lines.push(recut_line(seat));
         if let Some(said) = connector_line(seat, record, &setting) { lines.push(said); }
     }
-    // The one-time face ask (owner 11-22): only while the seat wears no face, by its enrolled key, else by name.
     let ask = setting("face.ask_boot").is_none_or(|v| v.as_bool().unwrap_or(true) && !v.is_null());
     if ask {
         let worn = match crate::identity::faces_read(&crate::identity::path_for(&inp.global.join(".state"))) {
@@ -358,7 +405,6 @@ pub fn boot_brief(inp: &BriefInputs<'_>, rearm: bool) -> CliAnswer {
         }
     }
     let candidates = candidates(inp.global);
-    // gen3 beacons.startup_lines(record, seat): the native wait warmed in the main conversation.
     if pane_woken {
         lines.push("This seat is pane-woken: arm no `fleet chat wait`; your CLI starts no turn when a background command ends. Fleet reaches you through your pane; read `fleet chat read --dm` and your room at the start of each turn and before you stop. Keep peer-wake arrival framing intact.".to_owned());
     } else {
@@ -371,15 +417,9 @@ pub fn boot_brief(inp: &BriefInputs<'_>, rearm: bool) -> CliAnswer {
     }
     let mut notes = Vec::new();
     if rearm && record.get("harness").and_then(Value::as_str) == Some(crate::recipe::VENDOR_CLI) {
-        // gen3 panewake.observe_boot: no first-turn acknowledgement reader is ported, so delivery is UNKNOWN, as gen3 says
-        // when it reads none.
         notes.push("fleet seat boot-brief: its brief rendered, but no matching current first-turn intent was acknowledged; delivery remains UNKNOWN".to_owned());
     }
     let mut out = CliAnswer::out(0, lines.into_iter().chain(candidates).collect());
-    // `--rearm` SAYS SO ONLY WHEN IT IS TRUE (task/13753): a re-arm that prints and exits 0 while no waiter exists leaves
-    // the seat deaf and the caller certain it is not. On a Claude seat the waiter is its own Monitor, which a CLI cannot
-    // start, so the honest answer is the exact arm and a non-zero exit; a vendor seat can be spawned, so there it is the
-    // arm too. No census read (None) is UNKNOWN, and UNKNOWN refuses just as loudly rather than claim a waiter it cannot see.
     if rearm && !pane_woken {
         match inp.waiter.as_ref() {
             Some(w) if w.live > 0 => notes.push(format!(
@@ -421,7 +461,7 @@ mod tests {
     }
 
     #[test]
-    fn show_is_moved_with_gen3_words() {
+    fn show_is_moved_with_prior_words() {
         let a = moved("show").expect("show is MOVED");
         assert_eq!(a.rc, 2);
         assert_eq!(a.notes, vec!["fleet seat show: not in 0.1 as its own verb; `fleet seat where <seat>` and `fleet seat state <seat>`".to_owned()]);
@@ -471,8 +511,6 @@ mod tests {
         assert!(lines.iter().any(|line| line.contains("arm `fleet chat wait --seat seat-a`") && line.contains("re-arm after it exits")), "self-waking vendor brief lines: {lines:?}");
     }
 
-    /// The warm beacon (meta 01daa4b4): a Claude Code seat, whose Monitor streams a follower, is taught the follower its
-    /// `beacons.arm_recipes` entry names, re-armed only at the Monitor's timeout; a hooked vendor seat keeps the one-shot.
     #[test]
     fn boot_brief_arms_a_claude_seat_warm_and_a_vendor_seat_one_shot() {
         let setting = |key: &str| -> Option<Value> {
@@ -494,9 +532,6 @@ mod tests {
         assert!(!agy.iter().any(|l| l.contains("Monitor(") || l.contains("--follow")), "a vendor seat keeps the one-shot: {agy:?}");
     }
 
-    /// task/13753, the red-first tooth: `--rearm` must NOT print a re-arm it cannot prove. With no live waiter the answer
-    /// exits non-zero and names the exact arm; with a live one it exits 0 and says how many. A caller that read no census
-    /// is UNKNOWN and refused, never claimed.
     #[test]
     fn rearm_refuses_unless_a_waiter_is_proved_live() {
         let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
@@ -528,10 +563,8 @@ mod tests {
         let _ = std::fs::remove_dir_all(&global);
     }
 
-    /// The parity input fleet-codex ran against gen3 (job_228547b627bee31f91d4e1fc): the same two vendor records,
-    /// normalized as sorted compact JSON and hashed as ledger/divergences.jsonl hashes an outcome.
     #[test]
-    fn boot_brief_parity_input_hashes_the_gen5_outcome() {
+    fn boot_brief_parity_input_hashes_the_current_outcome() {
         let devin = boot_lines_at(serde_json::json!({"harness": crate::recipe::VENDOR_CLI, "cli": "devin"}), "parity-devin", "fixture-seat")
             .iter().any(|line| line.contains("arm `fleet chat wait --seat fixture-seat`"));
         let agy = boot_lines_at(serde_json::json!({"harness": crate::recipe::VENDOR_CLI, "cli": "agy"}), "parity-agy", "fixture-seat")

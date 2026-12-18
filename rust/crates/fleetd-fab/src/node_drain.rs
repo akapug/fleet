@@ -1,18 +1,5 @@
 //! `fab node drain|maintain|return`: a node's maintenance hold bound to a drain generation, on the one record every
 //! placement already reads (`StoreSnapshot::node_holds`, the hold `fab maint` sets).
-//!
-//! A plain `fab maint` hold keeps its holder's own jobs placing there (gen3 parity: the holder works on the node it held).
-//! A drain hold is a maintenance hold: it fences EVERY new placement and every launch on its node, its holder's own strict
-//! pins included, save the one return canary of its own generation (a job carrying `drain_canary` = the generation).
-//! Running jobs finish. `return` releases the hold only for the generation that set it and only once that generation's
-//! canary has succeeded on the node, so a stale return never clears a newer drain and a node whose canary failed stays
-//! held.
-//!
-//! The hold is also projected to the per-host maintenance markers (`<FAB_MAINT_DIR>/<host>`, first line
-//! `<expiry> <reason>`) read by maintenance tools (fab-suite, the deployment doctor, disk-watch, box-booking, fab-fit,
-//! root-cushion, orphan-spinner-watch, hw-vitals, pack-vitals-gen, node prerequisite checks, fleet vitals). gen1's `fab maint`
-//! wrote those files; nothing has since 2026-11-10 (~/.fab/fab-maint.log ends 23:22 that night), so every one of those
-//! readers saw no node under maintenance. `node.maint_marker_dir` names the directory (empty: no projection).
 
 use crate::store::{JobRecord, JobState, NodeHold, StoreSnapshot};
 use crate::{FabConfig, FabError};
@@ -28,7 +15,6 @@ pub const KIND_KEY: &str = "drain_kind";
 pub const CANARY_KEY: &str = "drain_canary";
 /// The tag a projected marker line ends with: only a marker carrying it is fabd's to rewrite or remove.
 pub const MARKER_TAG: &str = "[fabd node hold]";
-/// gen3's "no end" for a hold with no expiry (server.rs op_node_hold), as the markers' expiry epoch.
 pub const NO_END_S: u64 = 253_402_300_799;
 
 /// The settings a drain and a return read, each with its default (`node.*`, live via config.set).
@@ -79,15 +65,15 @@ pub fn live(hold: &NodeHold, now: u64) -> bool {
     hold.expires_ms.is_none_or(|e| e > now)
 }
 
-/// `hold` keeps a job of `actor`'s off its node: a drain hold keeps every job off save its own generation's canary; a
-/// plain hold keeps off every job but its holder's.
-pub fn fences(hold: &NodeHold, actor: &str, canary: Option<&str>, now: u64) -> bool {
+/// `hold` keeps a job off its node: every job while it lives, whoever submitted it, save a drain's own generation's
+/// return canary.
+pub fn fences(hold: &NodeHold, canary: Option<&str>, now: u64) -> bool {
     if !live(hold, now) {
         return false;
     }
     match gen_of(hold) {
         Some(gen) => canary != Some(gen),
-        None => hold.holder != actor,
+        None => true,
     }
 }
 
@@ -156,7 +142,7 @@ pub fn drain_hold(snap: &StoreSnapshot, config: &FabConfig, node: &str, actor: &
     let mut extra = BTreeMap::new();
     extra.insert(GEN_KEY.to_owned(), json!(gen));
     extra.insert(KIND_KEY.to_owned(), json!(kind));
-    extra.insert("gen3_reason".to_owned(), json!(crate::node_lifecycle::encode_drain_reason(reason, actor, i64::try_from(until_s).unwrap_or(i64::MAX), &gen, kind)));
+    extra.insert("prior_reason".to_owned(), json!(crate::node_lifecycle::encode_drain_reason(reason, actor, i64::try_from(until_s).unwrap_or(i64::MAX), &gen, kind)));
     Ok(NodeHold { host: node.to_owned(), holder: actor.to_owned(), reason: reason.to_owned(), created_ms: now, expires_ms, extra })
 }
 
@@ -188,11 +174,6 @@ pub fn marker_lines(snap: &StoreSnapshot, now: u64) -> BTreeMap<String, String> 
         .collect()
 }
 
-/// One hold's marker: `<expiry s> [drain_gen=<G>] <reason> (by <holder>) [fabd node hold]`, the gen3 `<expiry> <reason>`
-/// shape fab-suite and other maintenance tools parse. The drain_gen token comes from the hold's custody record
-/// (extra.drain_gen) alone and stands right after the expiry; a plain hold has none, so a reader sees an active
-/// unversioned hold, never an absent one. The reason is prose: its own `drain_gen=` is defused, so no reason can pose as
-/// a generation, and a gen of any other shape than fabd mints is written `drain_gen=invalid`.
 pub fn marker_line(h: &NodeHold) -> String {
     let until = h.expires_ms.map_or(NO_END_S, |e| e / 1000);
     let reason = crate::node_lifecycle::display_maint_reason(&h.reason).replace(['\n', '\r'], " ").replace("drain_gen=", "drain_gen:");
@@ -262,13 +243,13 @@ mod tests {
     #[test]
     fn a_drain_fences_its_own_holder_and_lets_only_its_canary_through() {
         let plain = hold("alice", None, None);
-        assert!(!fences(&plain, "alice", None, 10), "a plain fab maint hold keeps its holder's own jobs placing (gen3)");
-        assert!(fences(&plain, "bob", None, 10));
+        assert!(fences(&plain, None, 10), "a plain fab maint hold fences its holder's own jobs too (prior admission_held)");
+        assert!(fences(&plain, Some("d1-aa"), 10), "a plain hold lets no canary through");
         let drain = hold("alice", Some("d1-aa"), None);
-        assert!(fences(&drain, "alice", None, 10), "a drain fences its holder's own strict pins too");
-        assert!(fences(&drain, "alice", Some("d0-old"), 10), "another generation's canary is fenced");
-        assert!(!fences(&drain, "bob", Some("d1-aa"), 10), "its own generation's canary passes");
-        assert!(!fences(&hold("alice", Some("d1-aa"), Some(5)), "bob", None, 10), "an expired hold fences nothing");
+        assert!(fences(&drain, None, 10), "a drain fences its holder's own strict pins too");
+        assert!(fences(&drain, Some("d0-old"), 10), "another generation's canary is fenced");
+        assert!(!fences(&drain, Some("d1-aa"), 10), "its own generation's canary passes");
+        assert!(!fences(&hold("alice", Some("d1-aa"), Some(5)), None, 10), "an expired hold fences nothing");
     }
 
     #[test]

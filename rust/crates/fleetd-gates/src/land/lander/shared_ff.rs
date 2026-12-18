@@ -1,11 +1,3 @@
-//! After-land and after-revert shared checkout fast-forward (gen3 `fleetd/sharedff.py::fast_forward`
-//! and `land/lander.py::shared_ff`).
-//!
-//! Fast-forwards the repository's main checkout (`root`) to `head` when it is on `branch` (or
-//! detached when `shared_ff.follow_detached` is on), with no git operation in flight, no staged or
-//! unstaged tracked changes, and `HEAD` an ancestor of `head`. The move protects ignored files as
-//! well as other untracked files. Unlike gen3, it leaves even target-identical edits alone: staging
-//! them first could overwrite a different staged version or change the index before Git refuses.
 
 use super::git::short;
 use fleetd_infra::child::{capped, QUIET_GIT};
@@ -15,10 +7,8 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
 
-/// Gen3 `fleetd/sharedff.py` DETACHED_KEY: whether a clean detached shared checkout follows trunk.
 pub(super) const DETACHED_KEY: &str = "shared_ff.follow_detached";
 
-/// Git operations in flight that prevent any shared-checkout write (gen3 `fleetd/sharedff.py` IN_FLIGHT).
 const IN_FLIGHT: [&str; 7] = [
     "MERGE_HEAD",
     "CHERRY_PICK_HEAD",
@@ -236,8 +226,6 @@ fn has_parent_in(path: &[u8], set: &HashSet<&[u8]>) -> bool {
     false
 }
 
-/// Gen3 `fleetd/sharedff.py::_ff_refusal`: keep Git's refusal and add a bounded preview of
-/// non-ignored untracked paths overlapping target additions.
 fn ff_refusal(root: &Path, before: &str, target: &str, command: &str, out: &str) -> String {
     let reason = first_line(out).as_bytes();
     let clipped = String::from_utf8_lossy(&reason[..reason.len().min(200)]);

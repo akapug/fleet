@@ -1,16 +1,3 @@
-//! The fold **child's process half**: gen3 `sessionfold.load` / `snapshot` / the source stamp, and `foldjob.run_child`'s
-//! placement side, on top of [`crate::foldchild::compose`].
-//!
-//! gen3 `fleetd/sessionfold.py`:
-//! * `load` (:206) — every parseable line as `(line number, record)`; a line that does not parse is skipped, never fatal.
-//! * `_source_session` (:361) — the session id the records carry.
-//! * `snapshot` (:4510) and `sealed_tail` (:4568) — the file's own seal `(dev, ino, size)` and the tail read against it.
-//! * `foldjob.run_child` (:679) — the child is a fresh process that reads a job off stdin and answers one JSON line.
-//!
-//! * `make`'s size tail (:4455-4466, :4493-4501) — the notice's own size added to the estimate, the usage stamped onto the
-//!   written chain (`set_usage`), and the bound check ([`crate::fold::check_bound`]): a fold that reads at or over
-//!   `min(bound, threshold)` is refused [`Refused::OverBound`] with gen3's numbers, and nothing is answered as made.
-//!
 //! This module is the part a fold runs through before and around [`crate::foldnotice`]'s body: read, stamp, compose, check
 //! the bound, place.
 //! The notice body and the composition are [`crate::foldnotice`] and [`crate::foldchild`]; the interpreter spawn itself is
@@ -20,11 +7,8 @@ use serde_json::Value;
 use std::io::Read;
 use std::path::Path;
 
-/// One record as read: its 1-based line number and its parsed value (sessionfold.py:206 `load`).
 pub type Record = (i64, Value);
 
-/// Every parseable line of `path`, as `(line number, record)`; a line that does not parse is skipped (sessionfold.py:206).
-/// Read as a stream ([`snapshot`]): the file's bytes are never held whole.
 pub fn load(path: &Path) -> Result<Vec<Record>, String> {
     snapshot(path).map(|(recs, _)| recs)
 }
@@ -32,11 +16,6 @@ pub fn load(path: &Path) -> Result<Vec<Record>, String> {
 /// The bytes one read of the source holds at a time: the reader's buffer, never the file.
 const READ_CHUNK: usize = 1 << 20;
 
-/// ONE PASS over the source (gen3 sessionfold.py:4510 `snapshot`, after 5915cee801 "reads its source once"): every
-/// complete line up to the size the file had when it opened, parsed as it is read, its bytes hashed as they pass, so the
-/// seal covers exactly the bytes the records came from. A last line still being written (no newline yet) is not read and
-/// not sealed. The file's bytes are never held whole: 12-08 the front read a 1.7 GB transcript three times over (two
-/// whole-file seals and a whole-file load) beside its records and their clones, and the kernel OOM-killed the unit.
 pub fn snapshot(path: &Path) -> Result<(Vec<Record>, Stamp), String> {
     use std::io::BufRead;
     use std::os::unix::fs::MetadataExt;
@@ -81,16 +60,11 @@ pub fn parse(raw: &[u8]) -> Vec<Record> {
     out
 }
 
-/// The file's own seal: `(dev, ino, size)` AND a SHA-256 of the bytes up to `size` (gen3 sessionfold.py:4510-4530 and
-/// :4587-4595 `sealed_tail`). The identity triple alone cannot see a same-inode rewrite at the same length, so the digest
-/// covers the source BYTES: a file changed in place under the fold refuses with gen3's own words. A stamp that cannot be
-/// taken is a refusal, never a default.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Stamp {
     pub dev: u64,
     pub ino: u64,
     pub size: u64,
-    /// SHA-256 (hex) of the first `size` bytes: the prefix proof gen3 keeps in `seal["sha256"]`.
     pub sha256: String,
 }
 
@@ -119,15 +93,11 @@ impl Stamp {
         Ok(Stamp { dev, ino, size, sha256 })
     }
 
-    /// The same seal carried forward: true while it is the same file, at least as long, AND its first `self.size` bytes
-    /// still hash to `self.sha256` (gen3 :4590-4595). A same-inode rewrite at equal length fails the digest.
     pub fn still_holds(&self, now: &Stamp) -> bool {
         self.dev == now.dev && self.ino == now.ino && now.size >= self.size && self.sha256 == now.sha256
     }
 }
 
-/// The prefix proof for a file that has GROWN since its seal: hash only the sealed prefix and compare, which is what gen3's
-/// `sealed_tail` does before it appends the new tail. A seal that cannot read its prefix is a refusal.
 pub fn prefix_still_holds(path: &Path, seal: &Stamp) -> Result<bool, String> {
     let file = fleetd_infra::fs::open_no_follow(path, std::fs::OpenOptions::new().read(true), true)
         .map_err(|e| format!("{}: {e}", path.display()))?;
@@ -157,8 +127,6 @@ pub(crate) fn digest_prefix(file: impl Read, size: u64) -> std::io::Result<(Stri
     }
 }
 
-/// A refused fold: the child's `{why}` answer (foldjob.run_child returns it rather than raising across the pipe), or
-/// gen3's `OverBound` (`{why, over_bound}`, foldjob.py:669-670): every word kept, but the fold reads at or over its bound.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Refused {
     Why(String),
@@ -175,7 +143,6 @@ impl Refused {
     }
 }
 
-/// What the child made: the fold's records and what gen3's `make` report says about them (sessionfold.py:4472-4480).
 #[derive(Debug, Clone)]
 pub struct Made {
     pub records: Vec<Value>,
@@ -189,39 +156,32 @@ pub struct Made {
     pub estimate: i64,
     pub source_real: i64,
     pub verbatim: crate::foldverify::Counts,
-    /// The fold's walk (`history` in gen3's report).
     pub walk: Value,
-    /// The seal of exactly the bytes folded, and the uuid of the source chain's last record: a busy fold's catch-up proves
-    /// its appended tail against both (gen3 `snapshot_seal`'s offset, sha256 and tip).
     pub seal: Stamp,
     pub tip: Option<String>,
-    /// The fold's rate per sent and per signature character (gen3 `calibration`), which prices a caught-up tail.
     pub per_char: f64,
     pub per_sig: f64,
 }
 
-/// Read the source and every record in it, then fold, pair, compose a notice onto the chain, prove it, and bound it — gen3
-/// `make` (sessionfold.py:4400-4505) for the legacy fold, the child's main path once the source stamp holds.
-///
-/// `carried` is the seat's carried seed; it is passed straight through to [`crate::foldchild::compose`], which is where it
-/// lands on the notice. `bound` is the fold's bound in tokens (`compaction.fold_bound_tokens`, gen3 `make(bound=)`): a
-/// fold the harness would read at or over `min(bound, threshold)` is [`Refused::OverBound`]; a fold the verbatim proof
-/// (crate::foldverify) faults is refused with gen3's numbers and its violations, first.
 pub fn fold_source(
     path: &Path,
     carried: Option<String>,
     mut inputs: crate::foldnotice::Inputs,
     new_id: &str,
     made_at: &str,
-    bound: i64,
+    knobs: &crate::fold::FoldKnobs,
     draft: bool,
 ) -> Result<Made, Refused> {
-    // gen3 make() checks the bound's own contract before it folds anything (`fold_target`, sessionfold.py:4425).
+    let bound = knobs.bound;
     crate::fold::fold_target(None, bound).map_err(|e| Refused::Why(e.to_string()))?;
+    if inputs.lean.is_some() || inputs.expert.is_some() {
+        return Err(Refused::Why(
+            "only the legacy recipe's notice is ported; a lean/expert fold is refused".to_owned(),
+        ));
+    }
     // ONE read of the source: the records and the seal of exactly the bytes they came from.
     let (recs, stamp) = snapshot(path).map_err(Refused::Why)?;
     if recs.is_empty() {
-        // gen3: "the session is empty". A file with no parseable record is the same answer, not a different failure.
         return Err(Refused::Why("the session is empty".to_owned()));
     }
     let read_lines = recs.last().map(|(line, _)| *line).unwrap_or(0);
@@ -233,9 +193,8 @@ pub fn fold_source(
     // the fold's own.
     let source = crate::fold::source_size(&recs, 200_000.0, 93.0, 20_000);
     let mut fold = crate::fold::Fold::new(recs, source_id.clone());
-    let folded = match fold.run().map_err(|e| Refused::Why(format!("the fold: {e}")))? {
-        // gen3 make(): interrupted turns move after their results and a call left open is closed (`paired`, :4436), with
-        // the fold's own clock on any record it adds.
+    knobs.apply(&mut fold);
+    let mut folded = match fold.run().map_err(|e| Refused::Why(format!("the fold: {e}")))? {
         crate::fold::FoldAnswer::Folded(recs) => {
             let (recs, moved, closed) = crate::fold::paired(&recs, &made_at.replace('Z', ".000Z"), !draft, &crate::fold::uuid4);
             if let Value::Object(walk) = &mut fold.walk {
@@ -246,11 +205,8 @@ pub fn fold_source(
         }
         other => other,
     };
-    // gen3 `notice(fold, ...)` reads these off the fold it just ran (sessionfold.py:4244-4320); the job cannot know them
-    // before the child folds, so the fold's own values win over whatever the job carried.
     inputs.src = fold.src.clone();
     inputs.cut = fold.cut.clone();
-    inputs.stats = fold.stats.clone();
     inputs.walk = fold.walk.clone();
     inputs.beacon_wakes = fold.walk.get("beacon_wakes").and_then(Value::as_i64).unwrap_or(0);
     inputs.reports = fold.rep.clone();
@@ -264,8 +220,78 @@ pub fn fold_source(
             prompt: t.prompt.clone(),
         })
         .collect();
-    // THE SIZE LINE COMES FROM THE FOLD (gen3 make()'s `estimate(...)` before `notice`): the job cannot know the source's
-    // real size or the fold's own chars before the fold runs, and a Size line of zeros is a claim, not a reading.
+    let mut condensed_replies = std::collections::BTreeSet::new();
+    let mut condensed_owners = std::collections::BTreeSet::new();
+    if let (crate::fold::FoldAnswer::Folded(ref mut recs), Ok(ref src)) = (&mut folded, &source) {
+        let mut total_reply_before = 0i64;
+        let mut total_reply_after = 0i64;
+        let mut total_owner_before = 0i64;
+        let mut total_owner_after = 0i64;
+        let measure_notice = |recs: &[Value], stats: &crate::fold::FoldStats| -> Result<(usize, i64, f64), Refused> {
+            let est = crate::fold::estimate_from(src, recs, None)
+                .map_err(|e| Refused::Why(format!("the fold's size estimate: {e}")))?;
+            let rate = (est.cal.per_char * 10_000.0).round() / 10_000.0;
+            let mut preview = inputs.clone();
+            preview.new_id = new_id.to_owned();
+            preview.made_at = made_at.to_owned();
+            preview.carried = carried.clone();
+            preview.stats = stats.clone();
+            preview.est = est.est;
+            preview.real = est.real;
+            preview.src_chars = est.src_chars;
+            preview.fold_chars = est.fold_chars;
+            preview.fold_signature_chars = recs.iter().map(crate::fold::signature_chars).map(|n| n as i64).sum();
+            preview.per_char = est.cal.per_char;
+            preview.per_signature_char = est.cal.per_sig;
+            preview.requests = est.cal.requests;
+            let note_chars = crate::fold::jslen(&crate::foldnotice::notice(&preview));
+            let note_delta = rate * note_chars as f64;
+            if !note_delta.is_finite() {
+                return Err(Refused::Why("fold notice size estimate is non-finite".to_owned()));
+            }
+            let est_total = est.est.saturating_add(crate::fold::round_half_up(note_delta));
+            let projected = crate::fold::projected_size_with_notice(recs, est_total, note_chars)
+                .map_err(|e| Refused::Why(e.to_string()))?;
+            Ok((note_chars, projected, rate))
+        };
+        for _ in 0..3 {
+            let (note_chars, _, rate) = measure_notice(recs, &fold.stats)?;
+            let shed = crate::fold::shed_over_bound(
+                recs,
+                &source_id,
+                rate,
+                bound,
+                Some((src, note_chars)),
+            )
+            .map_err(|e| Refused::Why(e.to_string()))?;
+            if shed.replies_condensed == 0 && shed.condensed == 0 {
+                break;
+            }
+            if shed.replies_condensed > 0 {
+                condensed_replies.extend(shed.condensed_reply_ids);
+                total_reply_before += shed.reply_chars_before;
+                total_reply_after += shed.reply_chars_after;
+                fold.stats.insert(
+                    crate::fold::STAT_REPLIES_CONDENSED.to_owned(),
+                    [condensed_replies.len() as i64, total_reply_before, total_reply_after],
+                );
+            }
+            if shed.condensed > 0 {
+                condensed_owners.extend(shed.condensed_ids);
+                total_owner_before += shed.chars_before;
+                total_owner_after += shed.chars_after;
+                fold.stats.insert(
+                    crate::fold::STAT_OWNERS_CONDENSED.to_owned(),
+                    [condensed_owners.len() as i64, total_owner_before, total_owner_after],
+                );
+            }
+            let (_, projected_after, _) = measure_notice(recs, &fold.stats)?;
+            if projected_after < shed.limit_tokens {
+                break;
+            }
+        }
+    }
+    inputs.stats = fold.stats.clone();
     let folded_records: &[Value] = match &folded {
         crate::fold::FoldAnswer::Folded(recs) => recs,
         _ => &[],
@@ -273,7 +299,6 @@ pub fn fold_source(
     let est = source
         .and_then(|source| crate::fold::estimate_from(&source, folded_records, None))
         .map_err(|e| Refused::Why(format!("the fold's size estimate: {e}")))?;
-    // gen3 `_validate_calibration(cal)` reads `cal["per_char"]`, which `estimate` rounds to 4 places (sessionfold.py:4097).
     let per_char = (est.cal.per_char * 10_000.0).round() / 10_000.0;
     inputs.est = est.est;
     inputs.real = est.real;
@@ -295,10 +320,6 @@ pub fn fold_source(
         crate::foldchild::Refused::Empty(why) | crate::foldchild::Refused::Unfoldable(why) => Refused::Why(why),
     })?;
     drop(folded);
-    // make()'s size tail (sessionfold.py:4455-4463): the notice's own chars at the fold's rate join the estimate, and the
-    // chain is stamped so the harness reads that estimate for the whole of it. A fold with no counted usage anywhere has no
-    // anchor to stamp (gen3 `set_usage` refuses it); its harness reading is then its chars alone, which is what a resume of
-    // it reads, so the bound below still holds it.
     let note_chars = out.last().and_then(|r| r["message"]["content"].as_str()).map(crate::fold::jslen).unwrap_or(0);
     let note_delta = per_char * note_chars as f64;
     if !note_delta.is_finite() {
@@ -309,7 +330,6 @@ pub fn fold_source(
         crate::fold::set_usage(&mut out, est_total, crate::fold::MAKE_WINDOW, 93.0, 20_000, &crate::fold::uuid4)
             .map_err(|e| Refused::Why(e.to_string()))?;
     }
-    // THE PROOF (sessionfold.py:4465): the sealed source re-read one record at a time against the fold.
     let walked = crate::foldverify::Walked {
         source_id: &source_id,
         hist_ids: &fold.hist_ids,
@@ -318,9 +338,15 @@ pub fn fold_source(
         summaries_dropped: fold.drop_summaries,
         draft,
     };
-    let (verbatim, bad) = crate::foldverify::verify(path, stamp.size, &out, &walked).map_err(Refused::Why)?;
-    // THE BOUND (sessionfold.py:4493-4501): a fold the proof faults, or that reads at or over min(bound, threshold), is
-    // refused with its numbers, and nothing is answered as made. A violation refuses first.
+    let (verbatim, bad) = crate::foldverify::verify_with_condensed(
+        path,
+        stamp.size,
+        &out,
+        &walked,
+        &condensed_replies,
+        &condensed_owners,
+    )
+    .map_err(Refused::Why)?;
     let size = match crate::fold::check_bound(&out, per_char, bound).map_err(|e| Refused::Why(e.to_string()))? {
         crate::fold::Bound::Over(over, _) if bad.is_empty() => return Err(Refused::OverBound(over)),
         crate::fold::Bound::Over(_, reading) | crate::fold::Bound::Within(reading) => reading,
@@ -335,8 +361,6 @@ pub fn fold_source(
             .to_string(),
         ));
     }
-    // The seal re-check gen3 keeps after the fold (:4587-4595), every read a stream: the SAME file at the same length holds
-    // its whole digest (`still_holds`); one that GREW holds its sealed prefix (an append is fine, a rewrite in place is not).
     let after = Stamp::of(path).map_err(Refused::Why)?;
     if after.size == stamp.size {
         if !stamp.still_holds(&after) {
@@ -367,7 +391,6 @@ pub fn fold_source(
     })
 }
 
-/// The session id the records carry: the first record that names one (sessionfold.py:361 `_source_session`).
 pub fn source_session(recs: &[Record]) -> Option<String> {
     recs.iter()
         .find_map(|(_, d)| d.get("sessionId").and_then(Value::as_str))
@@ -377,12 +400,6 @@ pub fn source_session(recs: &[Record]) -> Option<String> {
 /// The front's pid, as the fold runner names it to its child (crate::foldjob::run_child): the child dies with it.
 pub const PARENT_ENV: &str = "FLEETD_FOLD_PARENT";
 
-/// `fleetd fold-child --memory-bytes N`: the fold's own process (gen3 foldjob.py `run_child` runs `python -m
-/// fleetd.seats.foldjob`, niced, in its own process group). Before it reads its job it bounds its own data to N bytes
-/// (`compaction.fold_child_memory_bytes`, which [`crate::foldjob`] passes): a fold that needs more fails ITS allocation and
-/// ends, so the kernel's OOM killer never reaches the front's unit (OOMPolicy=stop ends the whole unit for any one kill,
-/// 12-08 22:08Z). It also makes itself the first the OOM killer takes and yields the CPU (nice 10). Exit 0 with one JSON
-/// line on stdout ([`run`]); 2 for words it does not take.
 pub fn child_main(args: &[String]) -> i32 {
     let bytes = match args {
         [flag, n] if flag == "--memory-bytes" => n.parse::<u64>().ok().filter(|n| *n > 0),

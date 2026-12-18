@@ -44,8 +44,8 @@ pub enum SourceKind {
     Models,
     Landed,
     Signing,
-    /// The gen5 board (crate::gen5_board::PAGE), served only while its host file exists; not a PAGES row.
-    Gen5,
+    Current,
+    Activity,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -77,11 +77,10 @@ macro_rules! page {
     };
 }
 
-/// The 36 console pages shipped in Gen5 (Gen3's 37 less the owner-vetoed `/cutover` page).
 pub const PAGES: &[Page] = &[
     page!("home", "Home", "", "stable", "see each page", "home_read", SourceKind::Aggregate),
     page!("on-you", "On you", "", "stable", "fleet decide list; fleet asks list --open", "onyou_read", SourceKind::DecisionQueue),
-    page!("chat", "Chat", "", "stable", "fleet chat rooms; fleet chat read --room R --last N", "chat_read", SourceKind::ChatLog),
+    page!("chat", "Chat", "", "stable", "fleet chat rooms; fleet chat read --room R --last N", "chat_read", SourceKind::ChatLog, stream: true, parts: &[]),
     page!("work", "Work", "Work", "stable", "fab task list --all-projects", "work_read", SourceKind::TaskFold),
     page!("burndown", "Burndown", "Work", "stable", "fab task list --all-projects --json; fleetd tick burndown show", "console_burndown.burndown_read", SourceKind::Burndown),
     page!("morning-trend", "Morning trend", "Work", "stable", "this page with ?format=json", "console_morning_trend.morning_trend_read", SourceKind::MorningLog),
@@ -128,8 +127,6 @@ impl Page {
     }
 }
 
-/// The console's declared page catalog (`PAGES`) as JSON for `/?format=json` (task/13807).
-///
 /// Every entry mirrors one row of [`PAGES`] in registry order with its route, title, nav group,
 /// maturity state, and explicit `experimental` flag so the board and walkers read one source of
 /// truth without scraping HTML.
@@ -183,10 +180,8 @@ pub fn experimental_pages_json() -> serde_json::Value {
     )
 }
 
-/// The 16 routes admitted in-place by Gen3's default `console.write_routes`.
 pub const CONSOLE_WRITE_ROUTES: &[&str] = DEFAULT_WRITE_ROUTES;
 
-/// Route families for post-write cache invalidation (`fleetd/console.py:44-59`).
 pub const DECIDE_ROUTES: &[&str] = &[
     "/api/decisions/verdict",
     "/api/decisions/comment",

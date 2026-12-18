@@ -1,15 +1,6 @@
-//! `fleet notary status|digest SEAT`: what a seat's agents asked to run, from the notary log its model proxy keeps, and how
-//! far that record holds. Ports gen3 `fleetd/notaryread.py` (fleetd-rebuild 7e2b6155, 1127 lines) and the check its notary
-//! core ran in Python (`~/.fleet/_global/notary/core/notary.py` `check`/`Checker`), which now runs here, in Rust, on
-//! signatures verified by fleetd-infra's SLH-DSA (owner 11-25: the log check is CPU-heavy over large files).
-//!
 //! - `status`: one line. Entries recorded, the last head the witness kept and when, and the check's result in plain
 //!   words: unaltered since witnessed, self-signed only (from entry N), or ALTERED at entry N (chain.rs).
 //! - `digest`: what the agents did in a period, the record and a sorter's opinion shown apart (opinion.rs).
-//!
-//! Status holds a proved check per log, with bounded reads of a fixed target (chain.rs). Digest holds each period
-//! separately. Every limit is a setting: gen3's catalog keys (`notary.*` in fleetd-store's shipped catalog) and
-//! gen5's own beside them (settings.json here).
 
 pub mod chain;
 pub mod opinion;
@@ -18,6 +9,7 @@ pub mod witness;
 
 use chain::{report_words, Checker, Snapshot};
 use fleetd_infra::duty::{Call, CliAnswer, Duty, Refusal, Writes, WORDS_OP};
+use fleetd_infra::notary_chain::{resolve_seat_log, SeatLogError};
 use fleetd_infra::pyjson::{self, PyJson};
 use opinion::{digest, digest_lines, Embedder, Window};
 use serde_json::{Map, Value};
@@ -30,10 +22,7 @@ use witness::Witnesses;
 pub const USAGE: &str = "usage: fleet notary status SEAT [--log PATH] [--audit] [--json]
        fleet notary digest SEAT [--log PATH] [--since ISO] [--until ISO] [--embedder URL] [--json]
 What a seat's agents asked to run through its model proxy, from the proxy's notary log: `status` is one line (entries recorded, the last head fabd's witness kept, and whether the log is unaltered since witnessed, self-signed only or ALTERED at entry N); `digest` sorts a period's calls for a person, the record and the sorter's opinion shown apart. SEAT's log is the `notary.log` in its proxy config, or --log. `status` checks the log against the witness's FIRST and LATEST kept heads: an endpoint check, which does not look at the heads kept between them. `status --audit` is the whole check: it reads every head the witness keeps and verifies the log from its first byte against each one, exits 3 when any page of them did not arrive, and runs outside the resident (fleet notary answers with the line to run), since it takes longer than a resident call may.";
-/// gen3 fleetd/notary.py's disclaimer, which `fleet notary --help` prints beside this verb's usage and the land receipt's
-/// (receipt::USAGE), and a receipt's line ends with.
 const DISCLAIMER: &str = "Notary receipt shows the record unaltered, its origin, and what that executor saw; not that the work is right.";
-/// The smallest byte budget a cache setting may name (gen3 fleetd/bytelru.py MIN_BUDGET).
 const MIN_BUDGET: i64 = 1 << 20;
 
 /// Every limit one answer runs under, read from the settings at each answer.
@@ -57,10 +46,8 @@ pub struct Limits {
     pub checker_bytes: u64,
 }
 
-/// A setting by key: gen3's catalog with gen5's notary keys beside it, read through the fleet's overrides.
 pub type Lookup = dyn Fn(&str) -> Option<PyJson> + Send + Sync;
 
-/// The catalog the notary reads: gen3's shipped one, with gen5's notary keys (settings.json) beside it.
 pub fn catalog() -> &'static fleetd_store::settings::catalog::Catalog {
     static CAT: OnceLock<fleetd_store::settings::catalog::Catalog> = OnceLock::new();
     CAT.get_or_init(|| {
@@ -72,22 +59,64 @@ pub fn catalog() -> &'static fleetd_store::settings::catalog::Catalog {
     })
 }
 
-/// The fleet's settings over `global`, as gen3's `home.setting` reads them.
 pub fn fleet_lookup(global: &Path) -> Arc<Lookup> {
     let product = fleetd_store::settings::products::Product::fleet(global, None, catalog().clone());
-    Arc::new(move |key: &str| product.lookup(key, None).map(|(v, _)| v))
+    Arc::new(move |key: &str| match key {
+        // The one key a green answer rests on: a pin that did not read answers with its reason, which no witness key
+        // equals, never with the empty default that means "not pinned".
+        "notary.witness_pk" => Some(product.lookup_host_authority(key).unwrap_or_else(|why| PyJson::str(&format!("UNREAD: {why}")))),
+        _ => product.lookup(key, None).map(|(v, _)| v),
+    })
 }
 
-/// Defaults only, with gen3's `__main__` environment (NOTARY_WITNESS_CLIENT_ROOT, NOTARY_DIGEST_LOOK) over them: the
-/// audit's cold run outside the resident.
-pub fn env_lookup() -> Arc<Lookup> {
-    Arc::new(|key: &str| {
+/// The `_global` whose settings a cold run reads: the one the caller's environment names, else this user's own fleet
+/// home, and only where there is none the tree the log lies in, because the settings hold the key the log is judged by.
+fn cold_global(named: &[&Path], log: Option<&Path>) -> Option<PathBuf> {
+    let above = |hint: &Path| {
+        hint.ancestors().find(|a| a.file_name().and_then(|n| n.to_str()) == Some("_global") && a.is_dir()).map(Path::to_path_buf)
+    };
+    if let Some(found) = named.iter().find_map(|hint| above(hint)) {
+        return Some(found);
+    }
+    if let Ok(fh) = std::env::var("FLEET_HOME") {
+        if !fh.trim().is_empty() {
+            let g = PathBuf::from(fh).join("_global");
+            if g.is_dir() {
+                return Some(g);
+            }
+        }
+    }
+    if let Ok(home) = std::env::var("HOME") {
+        if !home.trim().is_empty() {
+            let g = PathBuf::from(home).join(".fleet").join("_global");
+            if g.is_dir() {
+                return Some(g);
+            }
+        }
+    }
+    log.and_then(above)
+}
+
+pub fn env_lookup(global: Option<&Path>) -> Arc<Lookup> {
+    let base: Option<Arc<Lookup>> = global.map(fleet_lookup);
+    Arc::new(move |key: &str| {
         let env = |name: &str| std::env::var(name).ok();
         match key {
-            "notary.witness_client_root" => Some(PyJson::str(&env("NOTARY_WITNESS_CLIENT_ROOT").unwrap_or_default())),
-            "notary.digest_look" => Some(env("NOTARY_DIGEST_LOOK").and_then(|v| v.parse().ok()).map_or(PyJson::int(5), PyJson::int)),
-            _ => catalog().default_of(key).cloned(),
+            "notary.witness_client_root" => {
+                if let Some(v) = env("NOTARY_WITNESS_CLIENT_ROOT") {
+                    return Some(PyJson::str(&v));
+                }
+            }
+            "notary.digest_look" => {
+                if let Some(n) = env("NOTARY_DIGEST_LOOK").and_then(|v| v.parse().ok()) {
+                    return Some(PyJson::int(n));
+                }
+            }
+            _ => {}
         }
+        base.as_ref()
+            .and_then(|f| f(key))
+            .or_else(|| catalog().default_of(key).cloned())
     })
 }
 
@@ -126,7 +155,6 @@ impl Limits {
     }
 }
 
-/// gen3 `expand`: a notary path setting as a path, `{fleet_home}` the fleet home and `~` the user's home.
 pub fn expand(value: &str, home: &Path) -> String {
     let text = value.replace("{fleet_home}", &home.to_string_lossy());
     match text.strip_prefix('~') {
@@ -135,8 +163,6 @@ pub fn expand(value: &str, home: &Path) -> String {
     }
 }
 
-/// Least recently used out past a byte budget; a value over the whole budget is not kept, and the key just used is
-/// never another's victim (gen3 fleetd/bytelru.py).
 struct Lru<T> {
     items: HashMap<PathBuf, (Arc<Mutex<T>>, u64, u64)>,
     tick: u64,
@@ -215,38 +241,18 @@ pub fn iso(text: &str) -> Option<f64> {
     Some(if zoned { at } else { at - fleetd_infra::time::Zone::local().offset_at(at as i64) as f64 })
 }
 
-/// gen3 `_config_log`: the notary log a seat's proxy config names, when its `notary` block is enabled. Only that block is
-/// read (fleetd/seats/proxyconfig.py renders it: top-level `notary:`, its members one indent in, strings JSON-quoted).
-fn config_log(seats_dir: &Path, seat: &str) -> Option<String> {
-    if seat.is_empty() || seat == "." || seat == ".." || seat.contains(['/', '\\', '\0']) {
-        return None;
+fn seat_log_error_line(seat: &str, err: SeatLogError) -> String {
+    match err {
+        SeatLogError::ProxyConfig(why) => format!("{seat}: its proxy config could not be read: {why}"),
+        SeatLogError::NotaryLog(why) => format!("{seat}: the notary log could not be read: {why}"),
     }
-    let seat_dir = seats_dir.join(seat);
-    if !std::fs::symlink_metadata(&seat_dir).is_ok_and(|m| m.file_type().is_dir()) {
-        return None;
+}
+
+fn seat_log_entry_error_why(err: SeatLogError) -> String {
+    match err {
+        SeatLogError::ProxyConfig(why) => format!("proxy config could not be read: {why}"),
+        SeatLogError::NotaryLog(why) => format!("notary log could not be read: {why}"),
     }
-    let bytes = fleetd_infra::fs::read_no_follow(&seat_dir.join("config.yaml"), 16 << 20, false).ok()?.0;
-    let text = String::from_utf8(bytes).ok()?;
-    let (mut inside, mut indent, mut enabled, mut log) = (false, None, false, None);
-    for raw in text.lines().filter(|l| !l.trim().is_empty() && !l.trim_start().starts_with('#')) {
-        let pad = raw.len() - raw.trim_start().len();
-        if pad == 0 {
-            inside = raw.trim_end() == "notary:";
-            continue;
-        }
-        if !inside || *indent.get_or_insert(pad) != pad {
-            continue;
-        }
-        let Some((key, value)) = raw.trim().split_once(':') else { continue };
-        let value = value.trim();
-        let scalar = if value.starts_with('"') { serde_json::from_str::<String>(value).ok() } else { Some(value.trim_matches('\'').to_string()) };
-        match key.trim() {
-            "enabled" => enabled = value == "true",
-            "log" => log = scalar.filter(|s| !s.is_empty()),
-            _ => {}
-        }
-    }
-    log.filter(|_| enabled)
 }
 
 fn unreadable(seat: &str, e: &std::io::Error) -> CliAnswer {
@@ -268,7 +274,6 @@ fn error_type(e: &std::io::Error) -> String {
 }
 
 impl Notary {
-    /// gen3 `answer`: (lines, rc). `resident`: inside fleetd, where an audit is not run.
     pub fn answer(&self, home: &Home, args: &[String], resident: bool, embedder_url: Option<String>) -> CliAnswer {
         let mut args = args.to_vec();
         let as_json = args.iter().any(|a| a == "--json");
@@ -288,7 +293,14 @@ impl Notary {
         }
         let (verb, seat) = (args[0].as_str(), args[1].as_str());
         let limits = Limits::read(&*home.setting, &home.fleet_home);
-        let Some(log) = log.or_else(|| config_log(&home.seats_dir, seat)) else {
+        let log = match log {
+            Some(l) => Some(l),
+            None => match resolve_seat_log(&home.seats_dir, seat) {
+                Ok(l) => l.map(|found| found.into_path().to_string_lossy().into_owned()),
+                Err(err) => return answer(vec![seat_log_error_line(seat, err)], 3),
+            },
+        };
+        let Some(log) = log else {
             return answer(vec![format!("{seat}: no notary log: its proxy config has notary off (notary.enabled) or names no log")], 3);
         };
         let path = PathBuf::from(&log);
@@ -303,7 +315,7 @@ impl Notary {
             )], 2);
         }
         if verb == "status" {
-            return self.status(seat, &path, as_json, audit, &limits);
+            return self.status(seat, &path, as_json, audit, &limits, Some(&*home.setting));
         }
         self.digest(seat, &path, since, until, embedder_url, as_json, home, &limits)
     }
@@ -350,7 +362,14 @@ impl Notary {
         answer(digest_lines(seat, &d), 0)
     }
 
-    fn status_check(&self, seat: &str, path: &Path, audit: bool, limits: &Limits) -> Result<StatusCheck, CliAnswer> {
+    fn status_check(
+        &self,
+        seat: &str,
+        path: &Path,
+        audit: bool,
+        limits: &Limits,
+        setting: Option<&Lookup>,
+    ) -> Result<StatusCheck, CliAnswer> {
         let mut target = match Snapshot::open(path, (!audit).then_some(limits.prefix_budget)) {
             Ok(target) => target,
             Err(e) => return status_read_error(seat, e),
@@ -369,7 +388,10 @@ impl Notary {
             return Err(answer(vec![format!("{seat}: the notary log does not open with its genesis row: ALTERED at entry 0")], 1));
         };
         let budget = if audit { limits.witness_call } else { limits.witness_budget };
-        let read = self.witnesses.rows(&limits.witness_root, log_id, audit, limits.pages, budget);
+        let read = match setting {
+            Some(s) => self.witnesses.rows_with_lookup(&limits.witness_root, log_id, audit, limits.pages, budget, Some(s)),
+            None => self.witnesses.rows(&limits.witness_root, log_id, audit, limits.pages, budget),
+        };
         let (witnessed, pk, witness_id, how) = match read {
             Ok(r) => (Some(witness::py(&r.rows)), r.pk, r.id, Some(r.read)),
             Err(why) => (None, None, why, None),
@@ -407,8 +429,16 @@ impl Notary {
         Ok(StatusCheck { words, at, entries, cold, witnessed, witness_id, how })
     }
 
-    fn status(&self, seat: &str, path: &Path, as_json: bool, audit: bool, limits: &Limits) -> CliAnswer {
-        let StatusCheck { words, at, entries, cold, witnessed, witness_id, how } = match self.status_check(seat, path, audit, limits) {
+    fn status(
+        &self,
+        seat: &str,
+        path: &Path,
+        as_json: bool,
+        audit: bool,
+        limits: &Limits,
+        setting: Option<&Lookup>,
+    ) -> CliAnswer {
+        let StatusCheck { words, at, entries, cold, witnessed, witness_id, how } = match self.status_check(seat, path, audit, limits, setting) {
             Ok(check) => check,
             Err(answer) => return answer,
         };
@@ -497,7 +527,6 @@ fn status_read_error(seat: &str, err: std::io::Error) -> Result<StatusCheck, Cli
     }
 }
 
-/// gen3 `read_status`: the proxy's `<log>.status.json`, or None.
 pub fn read_status(path: &Path) -> Option<PyJson> {
     let mut name = path.as_os_str().to_owned();
     name.push(".status.json");
@@ -505,7 +534,6 @@ pub fn read_status(path: &Path) -> Option<PyJson> {
     std::str::from_utf8(&bytes).ok().and_then(|t| pyjson::loads(t.trim()))
 }
 
-/// `fleet notary`: duty 1's verb (gen3 fleetd/seats/ops.py `notary`), answered from what this resident holds.
 pub struct NotaryDuty {
     notary: Notary,
     global: PathBuf,
@@ -517,6 +545,207 @@ impl NotaryDuty {
     pub fn new(global: &Path, state_root: &Path) -> NotaryDuty {
         NotaryDuty { notary: Notary::default(), global: global.to_path_buf(), state_root: state_root.to_path_buf(), setting: fleet_lookup(global) }
     }
+
+    fn home(&self) -> Home {
+        Home {
+            setting: Arc::clone(&self.setting),
+            seats_dir: self.global.join("seats"),
+            fleet_home: self.global.parent().unwrap_or(&self.global).to_path_buf(),
+            checkpoint_dir: Some(self.state_root.join("folds")),
+        }
+    }
+
+    pub fn signing_seats_doc(&self) -> Value {
+        let seats_dir = self.global.join("seats");
+        let dir = match std::fs::read_dir(&seats_dir) {
+            Ok(d) => d,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                return serde_json::json!({"state": "ok", "proxied": 0, "rows": []});
+            }
+            Err(e) => {
+                return serde_json::json!({"state": "UNKNOWN", "why": format!("seats folder unreadable: {e}")});
+            }
+        };
+        let mut names = Vec::new();
+        for entry in dir.flatten() {
+            let path = entry.path();
+            if !std::fs::symlink_metadata(&path).is_ok_and(|m| m.file_type().is_dir()) {
+                continue;
+            }
+            if let Some(name) = entry.file_name().to_str() {
+                if !name.is_empty() && !name.starts_with('.') {
+                    names.push(name.to_owned());
+                }
+            }
+        }
+        names.sort();
+        let home = self.home();
+        let since_iso = fleetd_infra::time::UtcTimestamp::now().and_then(|now| {
+            let secs = (now.as_unix_f64() - 86_400.0).floor() as i64;
+            fleetd_infra::time::UtcTimestamp::from_unix_parts(secs, 0).map(|t| t.format_utc_seconds())
+        });
+        let mut proxied = 0u64;
+        let mut rows = Vec::new();
+        for seat in names {
+            let cfg_path = seats_dir.join(&seat).join("config.yaml");
+            if std::fs::symlink_metadata(&cfg_path).is_ok_and(|m| m.file_type().is_file()) {
+                proxied += 1;
+            }
+            let log_path = match resolve_seat_log(&seats_dir, &seat) {
+                Ok(Some(found)) => found.into_path().to_string_lossy().into_owned(),
+                Ok(None) => continue,
+                Err(err) => {
+                    let msg = seat_log_error_line(&seat, err);
+                    rows.push(serde_json::json!({
+                        "seat": seat,
+                        "box": seat,
+                        "begins": Value::Null,
+                        "rc": 3,
+                        "status": {"line": msg},
+                        "digest": {"line": msg},
+                    }));
+                    continue;
+                }
+            };
+            let status_ans = self.notary.answer(
+                &home,
+                &["status".into(), seat.clone(), "--log".into(), log_path.clone(), "--json".into()],
+                true,
+                None,
+            );
+            let status_val = status_ans
+                .lines
+                .first()
+                .and_then(|l| serde_json::from_str::<Value>(l).ok())
+                .unwrap_or_else(|| serde_json::json!({"line": status_ans.lines.join("\n")}));
+            let mut digest_args = vec!["digest".into(), seat.clone(), "--log".into(), log_path.clone()];
+            if let Some(since) = &since_iso {
+                digest_args.push("--since".into());
+                digest_args.push(since.clone());
+            }
+            digest_args.push("--json".into());
+            let digest_ans = self.notary.answer(&home, &digest_args, true, None);
+            let digest_val = digest_ans
+                .lines
+                .first()
+                .and_then(|l| serde_json::from_str::<Value>(l).ok())
+                .unwrap_or_else(|| serde_json::json!({"line": digest_ans.lines.join("\n")}));
+            let (box_name, begins) = genesis_meta(Path::new(&log_path), &seat);
+            rows.push(serde_json::json!({
+                "seat": seat,
+                "box": box_name,
+                "begins": begins,
+                "rc": status_ans.rc,
+                "status": status_val,
+                "digest": digest_val,
+            }));
+        }
+        serde_json::json!({
+            "state": "ok",
+            "proxied": proxied,
+            "rows": rows,
+        })
+    }
+
+    /// Read a single signed entry `SEAT:SEQ` for `/signing?entry=SEAT:SEQ#record`, bounded by `notary.prefix_hash_bytes`.
+    pub fn signing_entry_doc(&self, seat: &str, seq: u64) -> Value {
+        let id = format!("{seat}:{seq}");
+        let status_cmd = format!("fleet notary status {seat}");
+        let seats_dir = self.global.join("seats");
+        let log_path = match resolve_seat_log(&seats_dir, seat) {
+            Ok(Some(found)) => found.into_path().to_string_lossy().into_owned(),
+            Ok(None) => {
+                return serde_json::json!({
+                    "kind": "entry",
+                    "id": id,
+                    "state": "missing",
+                    "why": "notary is off on this seat's proxy (notary.enabled)",
+                    "command": status_cmd,
+                });
+            }
+            Err(err) => {
+                return serde_json::json!({
+                    "kind": "entry",
+                    "id": id,
+                    "state": "UNKNOWN",
+                    "why": seat_log_entry_error_why(err),
+                    "command": status_cmd,
+                });
+            }
+        };
+        let Ok(seq_i64) = i64::try_from(seq) else {
+            return serde_json::json!({
+                "kind": "entry",
+                "id": id,
+                "state": "missing",
+                "why": format!("entry number {seq} out of range"),
+                "command": status_cmd,
+            });
+        };
+        let home = self.home();
+        let limits = Limits::read(&*home.setting, &home.fleet_home);
+        let mut target = match Snapshot::open(Path::new(&log_path), Some(limits.prefix_budget)) {
+            Ok(t) => t,
+            Err(e) => {
+                let why = chain::unknown(&e)
+                    .map_or_else(|| format!("{}: {e}", error_type(&e)), |rep| report_words(&rep).0);
+                return serde_json::json!({
+                    "kind": "entry",
+                    "id": id,
+                    "state": "UNKNOWN",
+                    "why": why,
+                    "command": status_cmd,
+                });
+            }
+        };
+        match target.find_entry(seq_i64, limits.read_chunk) {
+            Ok(Some(entry)) => serde_json::json!({
+                "kind": "entry",
+                "id": id,
+                "state": "ok",
+                "values": entry,
+                "command": format!("fleet notary digest {seat}"),
+            }),
+            Ok(None) => serde_json::json!({
+                "kind": "entry",
+                "id": id,
+                "state": "missing",
+                "why": format!("no entry {seq} in this seat's notary log"),
+                "command": status_cmd,
+            }),
+            Err(e) => {
+                let why = chain::unknown(&e)
+                    .map_or_else(|| format!("{}: {e}", error_type(&e)), |rep| report_words(&rep).0);
+                serde_json::json!({
+                    "kind": "entry",
+                    "id": id,
+                    "state": "UNKNOWN",
+                    "why": why,
+                    "command": status_cmd,
+                })
+            }
+        }
+    }
+}
+
+fn genesis_meta(log_path: &Path, fallback_box: &str) -> (String, Value) {
+    use std::io::{BufRead, BufReader, Read};
+    let Ok(file) = fleetd_infra::fs::open_no_follow(log_path, std::fs::OpenOptions::new().read(true), false) else { // fail-open-allow: genesis_meta only supplies display box/begins; status_check surfaces any unreadable log error
+        return (fallback_box.to_owned(), Value::Null);
+    };
+    let mut line = String::new();
+    let _ = BufReader::new(file.take(64 << 10)).read_line(&mut line);
+    let Some(doc) = serde_json::from_str::<Value>(line.trim()).ok().filter(|d| d.get("k").and_then(Value::as_str) == Some("g")) else {
+        return (fallback_box.to_owned(), Value::Null);
+    };
+    let box_name = doc
+        .get("box")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(fallback_box)
+        .to_owned();
+    let begins = doc.get("t").cloned().unwrap_or(Value::Null);
+    (box_name, begins)
 }
 
 fn never_writes(_request: &Map<String, Value>) -> bool {
@@ -542,37 +771,70 @@ impl Duty for NotaryDuty {
         if args.iter().take_while(|w| *w != "--").any(|w| w == "--help" || w == "-h") {
             return Ok(CliAnswer::out(0, vec![format!("{USAGE}\n{}", receipt::USAGE), DISCLAIMER.into()]).to_value());
         }
-        // gen3 ops.py `notary`: a lexically full SHA first selects a land's receipt (fleetd/notary.py), read in the caller's
-        // checkout (or --repo) under this front's fab home, where the push rung's MAC key lives.
         if args.first().is_some_and(|w| receipt::is_sha(w)) {
             let (_, fab_home) = fleetd_gates::land::duty::homes(&self.global);
             let cwd = call.request.get("cwd").and_then(Value::as_str);
             return Ok(receipt::serve(args, cwd, &fab_home).to_value());
         }
-        let home = Home {
-            setting: Arc::clone(&self.setting),
-            seats_dir: self.global.join("seats"),
-            fleet_home: self.global.parent().unwrap_or(&self.global).to_path_buf(),
-            checkpoint_dir: Some(self.state_root.join("folds")),
-        };
+        let home = self.home();
         Ok(self.notary.answer(&home, args, true, None).to_value())
     }
 
     fn writes(&self, op: &str) -> Option<Writes> {
         (op == WORDS_OP).then_some(never_writes as Writes)
     }
+
+    fn as_any(&self) -> Option<&dyn std::any::Any> {
+        Some(self)
+    }
 }
 
-/// `fleetd notary status SEAT --log PATH --audit` and the other forms, run as their own process (gen3 `python -m
-/// fleetd.notaryread`): settings from the environment as gen3's `__main__` reads them. -> the exit code.
 pub fn cold_main(args: &[String]) -> i32 {
+    if matches!(args.first().map(String::as_str), Some("witness-put" | "witness_put")) {
+        use std::io::Read;
+        let cap = fleetd_infra::frame::MAX_FRAME_BYTES as u64 + 1;
+        let mut buf = Vec::new();
+        if let Err(e) = std::io::stdin().take(cap).read_to_end(&mut buf) {
+            eprintln!("notary witness-put: read stdin: {e}");
+            return 1;
+        }
+        let (rc, stdout, stderr) = witness::witness_put_cli(&args[1..], &buf);
+        if !stdout.is_empty() {
+            print!("{stdout}");
+        }
+        if !stderr.is_empty() {
+            eprint!("{stderr}");
+        }
+        return rc;
+    }
     let mut args = args.to_vec();
     let url = std::env::var("NOTARY_EMBEDDER_URL").ok().filter(|u| !u.is_empty() && !args.iter().any(|a| a == "--embedder"));
-    let seats = std::env::var("NOTARY_SEATS_DIR").map(PathBuf::from).unwrap_or_default();
+    let env_seats = std::env::var("NOTARY_SEATS_DIR").ok().filter(|s| !s.is_empty()).map(PathBuf::from);
+    let env_witness_root = std::env::var("NOTARY_WITNESS_CLIENT_ROOT").ok().filter(|s| !s.is_empty()).map(PathBuf::from);
+    let log_arg = args.windows(2).find(|w| w[0] == "--log").map(|w| PathBuf::from(&w[1]));
+    let mut hints: Vec<&Path> = Vec::new();
+    if let Some(p) = env_seats.as_deref() {
+        hints.push(p);
+    }
+    if let Some(p) = env_witness_root.as_deref() {
+        hints.push(p);
+    }
+    let global = cold_global(&hints, log_arg.as_deref());
+    let fleet_home = global
+        .as_deref()
+        .and_then(Path::parent)
+        .map(Path::to_path_buf)
+        .or_else(|| env_seats.as_deref().and_then(Path::parent).and_then(Path::parent).map(Path::to_path_buf))
+        .or_else(|| std::env::var("FLEET_HOME").ok().filter(|s| !s.is_empty()).map(PathBuf::from))
+        .or_else(|| std::env::var("HOME").ok().filter(|s| !s.is_empty()).map(|h| PathBuf::from(h).join(".fleet")))
+        .unwrap_or_default();
+    let seats_dir = env_seats
+        .or_else(|| global.as_deref().map(|g| g.join("seats")))
+        .unwrap_or_default();
     let home = Home {
-        setting: env_lookup(),
-        fleet_home: seats.parent().and_then(Path::parent).map(Path::to_path_buf).unwrap_or_default(),
-        seats_dir: seats,
+        setting: env_lookup(global.as_deref()),
+        fleet_home,
+        seats_dir,
         checkpoint_dir: None,
     };
     let out = Notary::default().answer(&home, &std::mem::take(&mut args), false, url);
@@ -601,22 +863,43 @@ mod hardening_tests {
         symlink(&outside, seats.join("sym")).unwrap();
 
         assert_eq!(
-            config_log(&seats, "alpha").as_deref(),
-            Some("/tmp/synthetic-notary.log"),
+            resolve_seat_log(&seats, "alpha").ok().flatten().map(|s| s.into_path()),
+            Some(PathBuf::from("/tmp/synthetic-notary.log")),
             "positive control: valid seat config reads"
         );
         assert!(
-            config_log(&seats, "../outside").is_none(),
+            matches!(resolve_seat_log(&seats, "../outside"), Ok(None)),
             "relative traversal in seat name must be refused"
         );
         assert!(
-            config_log(&seats, outside.to_str().unwrap()).is_none(),
+            matches!(resolve_seat_log(&seats, outside.to_str().unwrap()), Ok(None)),
             "absolute path in seat name must be refused"
         );
         assert!(
-            config_log(&seats, "sym").is_none(),
+            matches!(resolve_seat_log(&seats, "sym"), Err(SeatLogError::NotaryLog(_))),
             "symlinked seat directory must be refused"
         );
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn a_corrupt_proxy_config_names_the_read_failure_not_notary_off() {
+        let base = std::env::temp_dir().join(format!("g5notarycfg-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let seats = base.join("seats");
+        let seat_dir = seats.join("broken");
+        std::fs::create_dir_all(&seat_dir).unwrap();
+        std::fs::write(seat_dir.join("config.yaml"), [0xff, 0xfe, 0xfd, b'\n']).unwrap();
+        assert!(
+            matches!(resolve_seat_log(&seats, "broken"), Err(SeatLogError::ProxyConfig(_))),
+            "a config that is not UTF-8 is a read failure, never 'off'"
+        );
+        let lookup = |_: &str| None;
+        let home = Home { setting: Arc::new(lookup), seats_dir: seats, fleet_home: base.clone(), checkpoint_dir: None };
+        let out = Notary::default().answer(&home, &["status".to_string(), "broken".to_string()], true, None);
+        assert_eq!(out.rc, 3);
+        assert!(out.lines.iter().any(|l| l.contains("could not be read")), "{:?}", out.lines);
+        assert!(!out.lines.iter().any(|l| l.contains("notary off")), "{:?}", out.lines);
         let _ = std::fs::remove_dir_all(&base);
     }
 

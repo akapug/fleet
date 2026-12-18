@@ -8,8 +8,6 @@ import (
 	"syscall"
 )
 
-// A wait that survives a release move (fleetd/chatread/parts/wait.py `chat.wait_carry`, scripts/move_seat.py carry_waiters).
-//
 // Every other fleet call starts on the client its seat runs now: its pin's when it is held (followPin, route.go), else the
 // selected release's. A wait starts once and then parks for hours, so a release used to leave it on the client it started
 // with. Now the wait says which release it runs (chatWaitRelease, in chat.wait's `client`), a fleetd of another release

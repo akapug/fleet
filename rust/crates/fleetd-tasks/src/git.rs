@@ -1,13 +1,28 @@
-//! Git, as duty 8 calls it: one bounded call in one directory, answering (exit code, stdout, stderr) (gen3 fabd/workverb.py
-//! LeaseVerbs.git, bounded by `work.lease_git_timeout_s`; gen3 fleetd/workread_git.py NativeGit.run for the board's reads,
-//! which run with `GIT_OPTIONAL_LOCKS=0` so a read never writes the index it reads). A call past its bound is killed and
-//! reads as failed. The bound is the shared runner's (fleetd_infra::child), which spawns git without forking the front and
-//! stops the call's whole group.
 
 use fleetd_infra::child::bounded;
-use std::path::Path;
+use std::cell::RefCell;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
+
+thread_local! {
+    static GIT_BIN: RefCell<Option<PathBuf>> = const { RefCell::new(None) };
+}
+
+/// Run `f` with this thread's `git` invocations routed to `bin` (when `Some`), restoring the prior
+/// binding on return or panic. Leaves sibling threads untouched.
+pub(crate) fn with_bin<T>(bin: Option<&Path>, f: impl FnOnce() -> T) -> T {
+    let Some(bin) = bin else { return f() };
+    struct Restore(Option<PathBuf>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            GIT_BIN.with(|slot| *slot.borrow_mut() = self.0.take());
+        }
+    }
+    let prev = GIT_BIN.with(|slot| slot.borrow_mut().replace(bin.to_path_buf()));
+    let _guard = Restore(prev);
+    f()
+}
 
 pub struct Git { pub timeout: Duration }
 
@@ -28,10 +43,6 @@ pub struct How<'a> {
 impl Git {
     pub fn run(&self, dir: &Path, args: &[&str]) -> Ran { self.run_with(dir, args, false) }
 
-    /// A call that talks to a remote (the claim's trunk refresh): it reads the stored credential helper even when the
-    /// caller's environment names `GIT_CONFIG_GLOBAL=/dev/null`, the sandbox override agents run git under, which hides
-    /// the helper, so an https fetch fails "could not read Username" and the room is cut from a stale trunk (gen3
-    /// 3c0e5aba scripts/run_judge.py `environment(origin_refresh=True)`). Config reads and writes keep the caller's.
     pub fn run_remote(&self, dir: &Path, args: &[&str]) -> Ran { self.run_with(dir, args, true) }
 
     fn run_with(&self, dir: &Path, args: &[&str], remote: bool) -> Ran {
@@ -64,7 +75,10 @@ impl Git {
 
 /// One git call in `dir`; `remote` drops a `GIT_CONFIG_GLOBAL=/dev/null` override the caller exported (`Git::run_remote`).
 fn command(dir: &Path, args: &[&str], remote: bool, caller_global: Option<&std::ffi::OsStr>) -> Command {
-    let mut cmd = Command::new("git");
+    let mut cmd = GIT_BIN.with(|slot| match slot.borrow().as_deref() {
+        Some(bin) => Command::new(bin),
+        None => Command::new("git"),
+    });
     cmd.arg("-C").arg(dir).args(args).env("GIT_TERMINAL_PROMPT", "0");
     if remote && hides_credentials(caller_global) { cmd.env_remove("GIT_CONFIG_GLOBAL"); }
     cmd
@@ -75,7 +89,6 @@ fn hides_credentials(value: Option<&std::ffi::OsStr>) -> bool { value.is_some_an
 
 #[cfg(test)]
 mod tests {
-    //! Gen3 3c0e5aba (tests/fleetd/test_lane_base_fresh.py): a lane's trunk refresh reads the credential helper.
     use super::*;
 
     fn removes_global(cmd: &Command) -> bool {
@@ -88,10 +101,8 @@ mod tests {
         (rest[0], rest[1], rest[2])
     }
 
-    /// 12-09 (suite_c retire red): each duty 8 git call ran the runner's pre-exec hook (setsid), which makes std fork the
-    /// whole front, 40 ms p50 in a ~1 GB process, so a room retirement's ~65 calls took 4.6 s and missed its caller's
-    /// bound under load. Duty 8's git is spawned the posix_spawn way (fleetd_infra::child): it leads a process group of its
-    /// own inside the front's session. Read from the shell git's alias starts: its parent is git, its group git's.
+    /// Duty 8's git is spawned the posix_spawn way (fleetd_infra::child): it leads a process group of its own inside
+    /// the front's session. Read from the shell git's alias starts: its parent is git, its group git's.
     #[test]
     fn a_duty_8_git_call_leads_its_own_group_inside_the_fronts_session() {
         let said = Git { timeout: Duration::from_secs(30) }.run(Path::new("/"), &["-c", "alias.ids=!cat /proc/$$/stat", "ids"]);

@@ -27,9 +27,9 @@ func opsOf(seen []map[string]any, op string) []map[string]any {
 	return out
 }
 
-// THE DEAF-SEAT TOOTH (12-02, a vendor seat): a saturated front refuses the wait AND the ack work_saturated several times,
-// then serves them. The waiter stays up through every refusal, delivers its row, and its ack is recorded in the same
-// process: no "fleetd has not recorded it". Before the cure the ack was asked once, the ring stayed unrecorded, and every
+// THE DEAF-SEAT TOOTH: a saturated front refuses the wait AND the ack work_saturated several times, then serves
+// them. The waiter stays up through every refusal, delivers its row, and its ack is recorded in the same process:
+// no "fleetd has not recorded it". Before the cure the ack was asked once, the ring stayed unrecorded, and every
 // later wait of the seat rang the same rows.
 func TestAWaiterRidesOutASaturatedFrontAndItsAckLands(t *testing.T) {
 	t.Setenv("FLEET_CHAT_NAME", "seat-a")
@@ -67,9 +67,9 @@ func TestAWaiterRidesOutASaturatedFrontAndItsAckLands(t *testing.T) {
 	}
 }
 
-// A ring whose ack never landed is not offered to the seat again as if new: the next wait of the key, offered it again,
-// records it without printing it and parks on NEWER rows (12-02: a seat's wait returned at once ~15 times in 30 min with "+157 waiting"). The
-// fake front re-offers ring-1 until it is recorded, as the doorbell does.
+// A ring whose ack never landed is not offered to the seat again as if new: the next wait of the key, offered it
+// again, records it without printing it and parks on NEWER rows. The fake front re-offers ring-1 until it is
+// recorded, as the doorbell does.
 func TestTheNextWaitRecordsAnUnackedPrintedRingAndWakesOnlyOnNewerRows(t *testing.T) {
 	t.Setenv("FLEET_CHAT_NAME", "seat-a")
 	t.Setenv("FLEET_NATIVE_SOCK", "")
@@ -113,13 +113,6 @@ func TestTheNextWaitRecordsAnUnackedPrintedRingAndWakesOnlyOnNewerRows(t *testin
 	}
 }
 
-// THE LOST-ROW TOOTH (codex 12-02): two identical posts by one caller are two rows unless the caller names one operation.
-// A RETRY of an unconfirmed post keeps its row id (chatintent.go; TestARerunOfAPostThatSaidNotStoredStoresItOnce), and a
-// deliberate identical post AFTER a confirmed store is a new row: the front's commit answer confirms it and ends the
-// intent. The fake answers as both live fronts do (fleetd/chatread/ops.py prepare_op and post_op; fleetd-bin chat_post.rs):
-// a prepare names the row to sign, never row:null for a fresh post, and a stored commit names its room and wrote:true. Its
-// earlier row:null prepare is a shape no front sends for a fresh post; the client ended there before any commit, so no
-// store was ever confirmed and the second post rightly read as a retry (12-02, inherited red on main).
 func TestTwoIdenticalPostsWithoutAKeyAreTwoRowsAndANamedKeyIsCarried(t *testing.T) {
 	t.Setenv("FLEET_CHAT_NAME", "seat-a")
 	t.Setenv("FLEET_NATIVE_SOCK", "")

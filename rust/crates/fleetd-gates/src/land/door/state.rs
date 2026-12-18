@@ -181,14 +181,14 @@ impl DoorState {
                 priority,
                 queued_at,
                 touched_paths,
-                touches_gen3_commit_pin,
+                touches_prior_commit_pin,
                 caller_declared_irreversible,
                 agreement,
                 builder_gate,
             } => {
                 let reversible = derive_reversible(
                     touched_paths,
-                    *touches_gen3_commit_pin,
+                    *touches_prior_commit_pin,
                     *caller_declared_irreversible,
                     &self.settings,
                 );
@@ -729,7 +729,7 @@ mod hardening_w4_tests {
             priority: "normal".to_owned(),
             queued_at: 10,
             touched_paths: vec!["checks/settings.json".to_owned()],
-            touches_gen3_commit_pin: false,
+            touches_prior_commit_pin: false,
             caller_declared_irreversible: false,
             agreement: None,
             builder_gate: None,

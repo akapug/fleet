@@ -1,13 +1,4 @@
 #![forbid(unsafe_code)]
-//! Duty 4 Judge evaluator (gen3 `scripts/run_judge.py` and `land/judge_receipt_envelope.py`; the declared
-//! gate of `fabd/gate.py` is the sibling module `gate`): binds repository, base, tip, prospective tree, input cone,
-//! detached Ed25519 receipt envelope, command execution (`managed-child` contract),
-//! and behavioral failing-tooth proof into one mandatory gate decision.
-//!
-//! Gen3 references:
-//! - `land/judge_receipt_envelope.py:21-170` (domain, canonical JSON, field obligations, verify)
-//! - `scripts/run_judge.py:164-358` (behavioral tooth proof, static budgets, cone blob hashing)
-//! - `fabd/gatereuse.py:20-89` (clean bracket and project/command binding)
 
 pub use crate::runner::{
     default_scratch_root, ExecutionOutput, GateRunner, ManagedProcessRunner, ProcessOutcome, RunnerError,
@@ -26,13 +17,9 @@ use std::path::PathBuf;
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-/// Gen3 `land/judge_receipt_envelope.py:24` domain separation prefix.
 pub const RECEIPT_DOMAIN: &[u8] = b"FLEET-JUDGE-RECEIPT-V1:";
-/// Gen3 `land/judge_receipt_envelope.py:83` envelope kind.
 pub const RECEIPT_KIND: &str = "JudgeReceiptEnvelope";
-/// Gen3 `land/judge_receipt_envelope.py:21` asymmetric algorithm identifier.
 pub const RECEIPT_ALG_ED25519: &str = "ed25519";
-/// Gen3 `land/judge_receipt_envelope.py:35` safe integer ceiling (`2^53 - 1`).
 pub const MAX_SAFE_INT: i64 = (1i64 << 53) - 1;
 
 /// Named defaults for `GateConfig` (zero hidden literals in evaluation logic).
@@ -47,34 +34,20 @@ pub const DEFAULT_MAX_CLEANUP_GRACE: Duration = Duration::from_secs(60);
 pub const DEFAULT_MAX_TOOTH_BYTES: usize = 512 * 1024;
 pub const DEFAULT_MAX_OUTPUT_BYTES: usize = 1024 * 1024;
 pub const DEFAULT_REQUIRED_ENVELOPE_VERSION: i64 = 1;
-/// gen3 `judge.json:18` gives `contract.static` `timeout_s: 30`; laying the tree out is two git reads and two file
-/// reads, so the same bound applies with the gate's own cleanup grace.
 pub const DEFAULT_STATIC_CONTRACT_TIMEOUT: Duration = Duration::from_secs(30);
 pub const DEFAULT_STATIC_CONTRACT_CLEANUP_GRACE: Duration = Duration::from_secs(5);
 /// How long one git read of the snapshot source may run, and the grace to verify its cleanup.
-/// Gen3 `land.git.low_speed_limit_bps` (`fleetd/fab-defaults.json`): the bytes a second below which git's curl counts a
-/// land's http(s) fetch as stalled (GIT_HTTP_LOW_SPEED_LIMIT). 0 turns the bound off.
 pub const DEFAULT_FETCH_LOW_SPEED_LIMIT_BPS: u64 = 1000;
-/// Gen3 `land.git.fetch_low_speed_time_s` (`fleetd/fab-defaults.json`, gen3 8515a13351): the seconds a land's fetch may
-/// stay under the limit before git aborts it (GIT_HTTP_LOW_SPEED_TIME). A fetch has no remote-side work after its pack
-/// to wait out, so it gets 60 s, not a push's 120 (12-03 3:26am PT: a land's GitHub fetch sat 3m25s). 0 turns it off.
 pub const DEFAULT_FETCH_LOW_SPEED_TIME_S: u64 = 60;
 /// The setting key that names `GateConfig::fetch_low_speed_time_s`.
 pub const FETCH_LOW_SPEED_TIME_KEY: &str = "land.git.fetch_low_speed_time_s";
 pub const DEFAULT_SNAPSHOT_GIT_TIMEOUT: Duration = Duration::from_secs(60);
 pub const DEFAULT_SNAPSHOT_GIT_CLEANUP_GRACE: Duration = Duration::from_secs(5);
-/// The most blob digests this process keeps for later snapshots (gen3 4ab95abc91 keys its derivations by blob sha): about
-/// 100 bytes each, so this bound is about 12.5 MiB; past it the memo starts again empty. 12-07 heap census: it was 1 << 20
-/// (about 100 MiB) and the census read it UNBOUNDED; a whole gen5 tree is 7828 blobs and two tips share all but the
-/// blobs between them, so 1 << 17 holds many trees' worth.
 pub const DEFAULT_SNAPSHOT_BLOB_MEMO_MAX: usize = 1 << 17;
 
 /// The bound the last snapshot that kept a digest held the memo to, for the census.
 static BLOB_MEMO_MAX: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(DEFAULT_SNAPSHOT_BLOB_MEMO_MAX);
 
-/// Each blob's SHA-256, by its git object id, for every snapshot this process resolves: a blob id names its bytes, so a
-/// digest read once answers every later pick of any tip that holds that blob (gen3 4ab95abc91: N picks of one tip read
-/// each blob once, not once per pick). Process-wide because each pick builds its own source (bridge.rs inspect_select).
 fn blob_digests() -> &'static Mutex<HashMap<String, [u8; 32]>> {
     static MEMO: OnceLock<Mutex<HashMap<String, [u8; 32]>>> = OnceLock::new();
     MEMO.get_or_init(|| Mutex::new(HashMap::new()))
@@ -112,7 +85,6 @@ pub struct GateConfig {
     pub max_cleanup_grace: Duration,
     pub max_tooth_bytes: usize,
     pub max_output_bytes: usize,
-    /// Bound on laying a bound tree out for a filesystem static contract (gen3 `judge.json:18`, `timeout_s: 30`).
     pub static_contract_timeout: Duration,
     pub static_contract_cleanup_grace: Duration,
     pub required_envelope_version: i64,
@@ -151,8 +123,6 @@ impl Default for GateConfig {
 }
 
 impl GateConfig {
-    /// The environment a land's fetch adds (gen3 land/reads.py `transfer_env(fetch=True)`): GIT_HTTP_LOW_SPEED_LIMIT and
-    /// GIT_HTTP_LOW_SPEED_TIME, or nothing when either bound is 0 (git's own default, no stall bound).
     pub fn fetch_stall_env(&self) -> Vec<(&'static str, String)> {
         if self.fetch_low_speed_limit_bps == 0 || self.fetch_low_speed_time_s == 0 {
             return Vec::new();
@@ -169,7 +139,6 @@ fn non_empty_trimmed(value: impl Into<String>) -> Option<String> {
     (!value.trim().is_empty() && value.trim() == value).then_some(value)
 }
 
-/// Non-empty repository identity (matches Gen3 `FLEET_JUDGE_REPO_ID` / `runner_attestation.repo_id`).
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct RepoId(String);
 
@@ -197,7 +166,6 @@ impl CheckId {
     }
 }
 
-/// Validated repository-relative path inside an input cone (Gen3 `judge_receipt_envelope.py:69-70`).
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct ConePath(String);
 
@@ -230,8 +198,6 @@ pub struct InputConeSpec {
 }
 
 impl InputConeSpec {
-    /// Compute `cone_sha256` byte-identically to Gen3 `land/judge_receipt_envelope.py:72`:
-    /// `sha256(canonical_json({path: hex(blob_sha256)}))`.
     pub fn cone_sha256(&self) -> [u8; 32] {
         let mut pairs: Vec<(&str, String)> = self
             .blobs
@@ -257,8 +223,6 @@ impl InputConeSpec {
         hex_encode(&self.cone_sha256())
     }
 
-    /// Filter tree blobs to the exact set of paths matched by any check's `input_patterns`
-    /// (matching Gen3 `scripts/run_judge.py:332-336`).
     pub fn filter_for_checks(&self, checks: &[GateCheckSpec]) -> InputConeSpec {
         let blobs = self
             .blobs
@@ -280,8 +244,7 @@ impl InputConeSpec {
     }
 }
 
-/// Issue a Gen3-compatible Ed25519-signed `JudgeReceiptEnvelope` over the evaluated tree and cone.
-#[allow(clippy::too_many_arguments)] // each argument is a distinct signed field in the Gen3 envelope
+#[allow(clippy::too_many_arguments)]
 pub fn issue_signed_envelope(
     seed: &[u8; 32],
     key_id: &str,
@@ -356,8 +319,6 @@ impl CommandSpec {
     }
 }
 
-/// Mandatory failing-tooth proof specification for behavioral checks
-/// (`scripts/run_judge.py:178-179,293-304`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ToothSpec {
     pub tooth_path: ConePath,
@@ -370,17 +331,6 @@ pub struct ToothSpec {
 }
 
 /// Behavioral checks require a failing-tooth proof; static budgets need no mutation ritual.
-///
-/// A static budget's command prints its measurement (a non-negative integer, the first word of its output, as
-/// `wc -l` prints it); the check passes only when `0 < measurement <= max_budget` (gen3
-/// `scripts/run_judge.py:189-193`: the static contract holds only within its line budget, and an EMPTY contract
-/// fails that budget's `0 <` lower bound). Output with no measurement is unreadable, never a pass.
-///
-/// The static contract is a FILESYSTEM invariant, not a command's output (gen3 `judge.json:10-18`:
-/// `contract.static` carries `invariant: "static_contract"` and `max_lines` and no `cmd`; `scripts/run_judge.py:189-193`
-/// reads `AGENTS.md` under the evaluated tree). `StaticContract` carries that read: `max_lines` is the budget and
-/// `agents_path` is the contract's path inside the bound tree. The constructor reads the bound artefact tree the same
-/// way gen3's `execute()` does, and nothing is spawned for it.
 #[allow(clippy::large_enum_variant)] // a catalog holds tens of checks; boxing buys nothing and costs every caller
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CheckKind {
@@ -389,13 +339,7 @@ pub enum CheckKind {
     StaticContract(StaticContractSpec),
 }
 
-/// One filesystem static contract (gen3 `judge.json:10-18`, `scripts/run_judge.py:189-193`).
-///
-/// gen3's tree holds `AGENTS.md` as the contract and `CLAUDE.md` as a symlink whose target is exactly `AGENTS.md`
-/// (`scripts/run_judge.py:191-192`). Both names are settings: `agents_path` and `claude_path` are repo-relative, and
-/// `claude_target` is the link text gen3 compares with `os.readlink` (it compares the stored target, never the
-/// resolved file). The port measures `agents_path` in the bound tree and checks `claude_path` is a symlink to exactly
-/// `claude_target`; gen3's `judge.json` names `AGENTS.md`, `CLAUDE.md` and `AGENTS.md` for those three.
+/// One filesystem static contract.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StaticContractSpec {
     pub max_lines: u64,
@@ -405,8 +349,7 @@ pub struct StaticContractSpec {
 }
 
 impl StaticContractSpec {
-    /// The digest recorded for a contract check in place of a command digest: the contract's own parameters, so a
-    /// changed budget or path changes the record. gen3 has no command for this check, so there is no argv to hash.
+    /// The digest recorded for a contract check in place of a command digest: the contract's own parameters, so a changed budget or path changes the record.
     pub fn digest(&self) -> [u8; 32] {
         sha256(&[
             b"FLEET-STATIC-CONTRACT-V1:",
@@ -424,9 +367,7 @@ impl StaticContractSpec {
 pub struct GateCheckSpec {
     pub id: CheckId,
     pub kind: CheckKind,
-    /// The command a `Behavioral` or `StaticBudget` check runs. A `StaticContract` check carries NO command, exactly
-    /// as gen3's `contract.static` entry carries none (`judge.json:10-18` has `invariant` and `max_lines`, no `cmd`);
-    /// its `None` is what stops a caller from inventing a command the contract never executed.
+    /// The command a `Behavioral` or `StaticBudget` check runs.
     pub command: Option<CommandSpec>,
     pub input_patterns: Vec<String>,
 }
@@ -627,8 +568,6 @@ impl GateSnapshotSource for GitRepoSnapshotSource {
         }
         let changed_paths: Vec<ConePath> = path_set.into_iter().collect();
 
-        // Hash every blob in the evaluated snapshot tree (Gen3 scripts/run_judge.py:155-160, 332-345).
-        // Deleted paths are absent from the tree and carry no synthetic sentinel.
         let ls_out = self.run_git(scratch, &["ls-tree", "-r", "-z", &tree_hex])?;
         if !ls_out.success() {
             return Err(GateRefusal::SnapshotError("git ls-tree failed".to_owned()));
@@ -875,13 +814,10 @@ pub enum GateRefusal {
         measured: u64,
         max_budget: u64,
     },
-    /// The bound tree could not be laid out or a contract file could not be read (gen3 `read_text` raises, and the
-    /// snapshot checkout can fail): unproved, never a pass.
     StaticContractUnreadable {
         check_id: CheckId,
         reason: &'static str,
     },
-    /// gen3 `scripts/run_judge.py:190`: `contract.is_file()` is false — `agents_path` is absent or not a regular file.
     StaticContractMissing {
         check_id: CheckId,
         path: ConePath,
@@ -890,14 +826,11 @@ pub enum GateRefusal {
         check_id: CheckId,
         path: ConePath,
     },
-    /// `agents_path` is a symlink whose file lies outside the bound tree (an absolute host path, or a relative one that
-    /// climbs out): measuring it would judge a host file the receipt never bound. gen3 follows such a link and measures
-    /// the host file (`Path.is_file()`/`read_text()`); the port refuses it, a deliberate departure.
+    /// `agents_path` is a symlink whose file lies outside the bound tree (an absolute host path, or a relative one that climbs out): measuring it would judge a host file the receipt never bound.
     StaticContractOutsideTree {
         check_id: CheckId,
         path: ConePath,
     },
-    /// gen3 `scripts/run_judge.py:191`: `(root / "CLAUDE.md").is_symlink()` is false, or the link cannot be read.
     StaticContractMissingSymlink {
         check_id: CheckId,
         path: ConePath,
@@ -906,7 +839,6 @@ pub enum GateRefusal {
         check_id: CheckId,
         path: ConePath,
     },
-    /// gen3 `scripts/run_judge.py:192`: `os.readlink(...) == "AGENTS.md"` is false; the stored target is compared.
     StaticContractWrongSymlinkTarget {
         check_id: CheckId,
         path: ConePath,
@@ -1157,8 +1089,6 @@ impl GateEvaluator {
                 self.validate_tooth(&check.id, check.command.as_ref(), tooth)?;
             }
             if let CheckKind::StaticContract(contract) = &check.kind {
-                // gen3 `judge.json:10-18` gives the contract no `cmd`: a command on it would be a command the
-                // contract never executed, so it is refused rather than ignored.
                 if check.command.is_some() {
                     return Err(GateRefusal::InvalidContractSpec {
                         check_id: check.id.clone(),
@@ -1225,7 +1155,6 @@ impl GateEvaluator {
         if self.config.static_contract_cleanup_grace.is_zero() || self.config.static_contract_cleanup_grace > self.config.max_cleanup_grace {
             return Err(GateRefusal::InvalidConfig("static_contract_cleanup_grace out of bounds"));
         }
-        // gen3 `scripts/run_judge.py:191` measures `0 < n <= max_lines`; a zero ceiling can never be satisfied.
         for (ok, reason) in [
             (contract.max_lines > 0, "max_lines must be > 0"),
             (!contract.claude_target.is_empty(), "claude_target must be non-empty"),
@@ -1244,8 +1173,6 @@ impl GateEvaluator {
         tooth: &ToothSpec,
     ) -> Result<(), GateRefusal> {
         let invalid = |reason: &'static str| GateRefusal::InvalidToothSpec { check_id: check_id.clone(), reason };
-        // A behavioral check's tooth must rerun the check's own command (gen3 `scripts/run_judge.py:298`:
-        // `tooth_cmd` defaults to `cmd`); a missing command is an invalid tooth, never a skipped one.
         let check_cmd = check_cmd.ok_or_else(|| invalid("behavioral check requires a command"))?;
         if tooth.tooth_bytes.is_empty() {
             return Err(GateRefusal::MissingToothProof { check_id: check_id.clone() });
@@ -1338,7 +1265,6 @@ impl GateEvaluator {
             return Err(GateRefusal::InvalidSignature);
         }
 
-        // Exact payload field set check (Gen3 `judge_receipt_envelope.py:64-65`)
         if let Some(key) = payload_obj.keys().find(|k| !PAYLOAD_FIELDS.contains(&k.as_str())) {
             return Err(GateRefusal::UnexpectedPayloadField(key.clone()));
         }
@@ -1461,11 +1387,7 @@ impl GateEvaluator {
     ) -> Result<Vec<CheckExecutionRecord>, GateRefusal> {
         let mut records = Vec::with_capacity(req.checks.len());
         for check in &req.checks {
-            // The admission binds expected_tree (possibly a prospective merge tree), so that tree is what runs
-            // (gen3 `scripts/run_judge.py:296`: worktree(root, tree, candidate)).
             let artifact = req.expected_tree.0;
-            // gen3 `scripts/run_judge.py:189-193` reads the contract off that same evaluated tree and never
-            // spawns a command for it: a filesystem invariant is measured here, not from a command's output.
             if let CheckKind::StaticContract(contract) = &check.kind {
                 self.measure_static_contract(&check.id, contract, artifact, runner)?;
                 records.push(CheckExecutionRecord {
@@ -1504,9 +1426,6 @@ impl GateEvaluator {
                         .next()
                         .and_then(|word| word.parse::<u64>().ok())
                         .ok_or_else(|| GateRefusal::StaticBudgetUnreadable { check_id: check.id.clone() })?;
-                    // gen3 `scripts/run_judge.py:190`: `0 < len(contract.splitlines()) <= max_lines`.
-                    // The lower bound is part of the contract: an EMPTY tree (a measured 0) is an invalid
-                    // static contract, never a pass. Without it a budget on an empty file admits.
                     if measured == 0 {
                         return Err(GateRefusal::StaticBudgetEmpty { check_id: check.id.clone() });
                     }
@@ -1610,9 +1529,6 @@ impl GateEvaluator {
         Ok(output)
     }
 
-    /// Measure a filesystem static contract on the bound tree, exactly as gen3 `execute()` does for
-    /// `invariant == "static_contract"` (`scripts/run_judge.py:189-193`):
-    ///
     /// - `contract.is_file()` — `agents_path` exists and is a regular file (a directory, a missing path, or a
     ///   dangling link is not a file). A symlink to a regular file IS a file to `is_file()`, so it measures as one.
     /// - `0 < len(contract.read_text().splitlines()) <= max_lines` — the file is read as text (UTF-8; unreadable
@@ -1621,10 +1537,6 @@ impl GateEvaluator {
     ///   symlink and its stored target text is exactly `claude_target`. The link target is compared as stored, so a
     ///   regular file, a directory, a dangling link, or a link to `./AGENTS.md` all fail; the resolved bytes play no
     ///   part in this clause.
-    ///
-    /// Every failure is a REFUSAL naming the check, never a panic and never a pass. The one measurement gen3 shares
-    /// with the command budget — "not empty" and "not over budget" — reuses `StaticBudgetEmpty` and
-    /// `StaticBudgetExceeded`; the filesystem-only failures get their own named refusals.
     fn measure_static_contract(
         &self,
         check_id: &CheckId,
@@ -1648,9 +1560,6 @@ impl GateEvaluator {
         let root = tree.root();
 
         let agents_abs = join_tree_path(root, contract.agents_path.as_str());
-        // gen3 `scripts/run_judge.py:190`: `contract.is_file()`. `symlink_metadata` reads the entry itself, but
-        // `is_file()` in gen3 follows a link, so a symlink is resolved here to decide "is a file"; a broken link or
-        // a directory is not.
         let agents_meta = std::fs::metadata(&agents_abs).map_err(|_| GateRefusal::StaticContractMissing {
             check_id: check_id.clone(),
             path: contract.agents_path.clone(),
@@ -1678,14 +1587,12 @@ impl GateEvaluator {
                 reason: "agents file unreadable",
             }
         })?;
-        // gen3 `read_text()` decodes UTF-8 and raises on invalid bytes; it never counts a binary file's lines.
         let text =
             std::str::from_utf8(&bytes).map_err(|_| GateRefusal::StaticContractUnreadable {
                 check_id: check_id.clone(),
                 reason: "agents file is not utf-8 text",
             })?;
         let measured = python_splitlines_len(text) as u64;
-        // gen3 `scripts/run_judge.py:190`: the `0 <` lower bound is part of the contract; an empty file is invalid.
         if measured == 0 {
             return Err(GateRefusal::StaticBudgetEmpty {
                 check_id: check_id.clone(),
@@ -1699,8 +1606,6 @@ impl GateEvaluator {
             });
         }
 
-        // gen3 `scripts/run_judge.py:191-192`: `(root / "CLAUDE.md").is_symlink() and
-        // os.readlink(root / "CLAUDE.md") == "AGENTS.md"`.
         let claude_abs = join_tree_path(root, contract.claude_path.as_str());
         let claude_meta = std::fs::symlink_metadata(&claude_abs).map_err(|_| {
             GateRefusal::StaticContractMissingSymlink {
@@ -1720,8 +1625,6 @@ impl GateEvaluator {
                 path: contract.claude_path.clone(),
             }
         })?;
-        // `os.readlink` returns the stored target text; compare it byte-for-byte with `claude_target`, never the
-        // resolved file. A trailing slash or a `./` prefix is a different target in gen3 and is refused here.
         if target.as_os_str() != std::ffi::OsStr::new(&contract.claude_target) {
             return Err(GateRefusal::StaticContractWrongSymlinkTarget {
                 check_id: check_id.clone(),
@@ -1735,8 +1638,6 @@ impl GateEvaluator {
     }
 }
 
-/// Map a runner materialization failure to the static reason a refusal cites (kept out of the enum so the reason
-/// names gen3's `read_text`/checkout failure, which has no exit code).
 fn runner_error_reason(error: &RunnerError) -> &'static str {
     match error {
         RunnerError::InvalidProgram => "invalid program",
@@ -1760,12 +1661,6 @@ fn join_tree_path(root: &std::path::Path, rel: &str) -> PathBuf {
     path
 }
 
-/// Count lines exactly as CPython's `str.splitlines()` does, which gen3 `scripts/run_judge.py:191` uses:
-/// `len(contract.read_text().splitlines())`. Split on each of the twelve byte/char boundaries it treats as a line
-/// break — `\n`, `\r`, `\r\n` (one break, not two), `\v`, `\f`, `\x1c`, `\x1d`, `\x1e`, `\x85`, U+2028,
-/// U+2029. A trailing run of breaks after content yields a final empty piece, matching Python's count; an
-/// entirely empty string is 0 lines. The counts were read from CPython (e.g. `'' -> 0`, `'\n' -> 1`, `'a\r\nb' -> 2`,
-/// `'a\n\n' -> 2`).
 fn python_splitlines_len(text: &str) -> usize {
     let mut lines = 0usize;
     let mut chars = text.chars().peekable();
@@ -1857,9 +1752,6 @@ enum CanonicalFrame<'a, V> {
     EncodedKey(Vec<u8>),
 }
 
-/// Canonical JSON bytes matching Gen3 `land/judge_receipt_envelope.py:30-46`:
-/// UTF-16-BE key ordering, UTF-8 strings via `fleetd_infra::json::encode`,
-/// safe integers (`|n| <= 2^53 - 1`), booleans, null; floats rejected.
 fn canonical_json_from_strict_bytes(bytes: &[u8]) -> Result<Vec<u8>, &'static str> {
     let val = decode_strict(bytes).map_err(|_| "invalid json")?;
     let mut out = Vec::new();
@@ -1935,8 +1827,7 @@ mod tests {
     use std::cell::RefCell;
     use std::path::Path;
 
-    /// 12-07 heap census: the blob digest memo read UNBOUNDED at a 1 << 20 bound (about 100 MiB). The census names its
-    /// bound, and the default holds it near 12.5 MiB.
+    /// The census names its bound, and the default holds it near 12.5 MiB.
     #[test]
     fn the_blob_digest_memo_names_its_bound() {
         let r = census().into_iter().next().unwrap();
@@ -1944,15 +1835,13 @@ mod tests {
         assert!(r.bound.is_some_and(|b| b > 0), "{r:?}");
     }
 
-    // Gen3 expected values generated directly from gen3 `land/judge_receipt_envelope.py`
-    // using RFC 8032 Section 7.1 TEST 1 seed.
-    const GEN3_SEED_HEX: &str = "9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60";
-    const GEN3_KEY_ID: &str = "judge-ed25519-v1";
-    const GEN3_CONE_SHA256: &str =
+    const PRIOR_SEED_HEX: &str = "9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60";
+    const PRIOR_KEY_ID: &str = "judge-ed25519-v1";
+    const PRIOR_CONE_SHA256: &str =
         "25e16edd8ccd4ae830dd8e60f816a29fef4ae7b36eeb357969e7af015023a15f";
-    const GEN3_PAYLOAD_SHA256: &str =
-        "3cdb9195fe86d16106307e2fec33bd0a81a56b0b3c6e219274099174abab1eea";
-    const GEN3_ENVELOPE_JSON: &str = r#"{"alg":"ed25519","key_id":"judge-ed25519-v1","kind":"JudgeReceiptEnvelope","payload":{"checks_passed":["gate-behavioral","static-budget"],"cone_sha256":"25e16edd8ccd4ae830dd8e60f816a29fef4ae7b36eeb357969e7af015023a15f","head_oid":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","repo_tree_oid":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","runner_attestation":{"cone_blobs":{"rust/crates/fleetd-gates/src/gate.rs":"456d57a4e9d13a6de48ff44f5ad6e9bd5b1f0e8b6670b18b92cd09e3eb2e2966","rust/crates/fleetd-gates/src/lib.rs":"00b9663f777ba95488c13fc4032323f086c198ba9af241be86e7fccb6cb967f1"},"repo_id":"akapug/fleet-gen5","runner_id":"fleet-judge"},"timestamp":1764760000000},"payload_sha256":"3cdb9195fe86d16106307e2fec33bd0a81a56b0b3c6e219274099174abab1eea","signature":"90aafc51121f4143997abce4cc2c284735064c11117f971e6ef3b6e360c2ee686d2e8770dac9e1b08b5f6887fbc01e2ca0f236397e0588465207a8830f30cf04","version":1}"#;
+    const PRIOR_PAYLOAD_SHA256: &str =
+        "ec9e553ddfa348a9bf66a55a77a4f981b964c7518dca65a377e6ce72157620d8";
+    const PRIOR_ENVELOPE_JSON: &str = r#"{"alg":"ed25519","key_id":"judge-ed25519-v1","kind":"JudgeReceiptEnvelope","payload":{"checks_passed":["gate-behavioral","static-budget"],"cone_sha256":"25e16edd8ccd4ae830dd8e60f816a29fef4ae7b36eeb357969e7af015023a15f","head_oid":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","repo_tree_oid":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","runner_attestation":{"cone_blobs":{"rust/crates/fleetd-gates/src/gate.rs":"456d57a4e9d13a6de48ff44f5ad6e9bd5b1f0e8b6670b18b92cd09e3eb2e2966","rust/crates/fleetd-gates/src/lib.rs":"00b9663f777ba95488c13fc4032323f086c198ba9af241be86e7fccb6cb967f1"},"repo_id":"akapug/fleet","runner_id":"fleet-judge"},"timestamp":1764760000000},"payload_sha256":"ec9e553ddfa348a9bf66a55a77a4f981b964c7518dca65a377e6ce72157620d8","signature":"78be29b676278526b59ad4a269720e73f34e6edc4db61dc3b5267bf283fae3d4ae81ee3364d94c5ba4966151036620427aa97dd3b4ddde9085d62435fd7d5c02","version":1}"#;
 
     struct StubRunner {
         positive: ExecutionOutput,
@@ -2025,7 +1914,7 @@ mod tests {
     }
 
     fn seed_bytes() -> [u8; 32] {
-        hex_decode_lower(GEN3_SEED_HEX).unwrap().try_into().unwrap()
+        hex_decode_lower(PRIOR_SEED_HEX).unwrap().try_into().unwrap()
     }
 
     fn valid_request() -> GateRequest {
@@ -2044,7 +1933,7 @@ mod tests {
             blobs,
             changed_paths: vec![ConePath::new("rust/crates/fleetd-gates/src/gate.rs").unwrap()],
         };
-        assert_eq!(cone.cone_sha256_hex(), GEN3_CONE_SHA256);
+        assert_eq!(cone.cone_sha256_hex(), PRIOR_CONE_SHA256);
 
         let tooth_bytes = b"--- a/gate.rs\n+++ b/gate.rs\n-allow\n+bypass\n".to_vec();
         let tooth_sha = sha256(&[&tooth_bytes]);
@@ -2081,15 +1970,15 @@ mod tests {
         };
 
         GateRequest {
-            expected_repo_id: RepoId::new("akapug/fleet-gen5").unwrap(),
+            expected_repo_id: RepoId::new("akapug/fleet").unwrap(),
             expected_base: GitOid::from_hex(&"c".repeat(40)).unwrap(),
             expected_tip: GitOid::from_hex(&"b".repeat(40)).unwrap(),
             expected_tree: ArtifactTree(GitOid::from_hex(&"a".repeat(40)).unwrap()),
             cone,
             checks: vec![behavioral, static_budget],
             receipt: ReceiptEvidence {
-                envelope_bytes: GEN3_ENVELOPE_JSON.as_bytes().to_vec(),
-                expected_key_id: GEN3_KEY_ID.to_owned(),
+                envelope_bytes: PRIOR_ENVELOPE_JSON.as_bytes().to_vec(),
+                expected_key_id: PRIOR_KEY_ID.to_owned(),
                 trusted_verifying_key: vk,
             },
             now: UtcTimestamp::from_unix_parts(1_764_760_010, 0).unwrap(),
@@ -2109,7 +1998,7 @@ mod tests {
         assert_eq!(admission.base, req.expected_base);
         assert_eq!(admission.tip, req.expected_tip);
         assert_eq!(admission.tree, req.expected_tree);
-        assert_eq!(hex_encode(&admission.cone_sha256), GEN3_CONE_SHA256);
+        assert_eq!(hex_encode(&admission.cone_sha256), PRIOR_CONE_SHA256);
         assert_eq!(admission.envelope_timestamp_ms, 1_764_760_000_000);
         assert_eq!(admission.checks.len(), 2);
         assert_eq!(runner.calls.borrow().len(), 3);
@@ -2170,7 +2059,7 @@ mod tests {
         let mut tampered = valid_request();
         let s = String::from_utf8(tampered.receipt.envelope_bytes).unwrap();
         tampered.receipt.envelope_bytes = s
-            .replace(GEN3_PAYLOAD_SHA256, &"0".repeat(64))
+            .replace(PRIOR_PAYLOAD_SHA256, &"0".repeat(64))
             .into_bytes();
         assert_eq!(
             evaluator.evaluate(&tampered, &StubRunner::green_with_failing_tooth()),
@@ -2203,7 +2092,7 @@ mod tests {
         let mut bad_sig = valid_request();
         let fake_sig = hex_encode(&ed25519_sign(&other_seed, b"wrong"));
         let s = String::from_utf8(bad_sig.receipt.envelope_bytes).unwrap();
-        let old_sig = "90aafc51121f4143997abce4cc2c284735064c11117f971e6ef3b6e360c2ee686d2e8770dac9e1b08b5f6887fbc01e2ca0f236397e0588465207a8830f30cf04";
+        let old_sig = "78be29b676278526b59ad4a269720e73f34e6edc4db61dc3b5267bf283fae3d4ae81ee3364d94c5ba4966151036620427aa97dd3b4ddde9085d62435fd7d5c02";
         bad_sig.receipt.envelope_bytes = s.replace(old_sig, &fake_sig).into_bytes();
         assert_eq!(
             evaluator.evaluate(&bad_sig, &StubRunner::green_with_failing_tooth()),
@@ -2560,7 +2449,7 @@ mod tests {
         let tree_hex = git_cmd(&repo, &["rev-parse", "HEAD^{tree}"]);
 
         let source = GitRepoSnapshotSource::new(
-            RepoId::new("akapug/fleet-gen5").unwrap(),
+            RepoId::new("akapug/fleet").unwrap(),
             repo.clone(),
         );
         let snap = source.resolve_snapshot(&base_hex, &tip_hex).unwrap();
@@ -2612,8 +2501,8 @@ mod tests {
         let now = UtcTimestamp::from_unix_parts(1_764_760_010, 0).unwrap();
         let env_bytes = sign_test_envelope(
             &seed,
-            GEN3_KEY_ID,
-            "akapug/fleet-gen5",
+            PRIOR_KEY_ID,
+            "akapug/fleet",
             &tree_hex,
             &tip_hex,
             &snap.cone,
@@ -2629,7 +2518,7 @@ mod tests {
             checks: vec![behavioral, static_budget],
             receipt: ReceiptEvidence {
                 envelope_bytes: env_bytes,
-                expected_key_id: GEN3_KEY_ID.to_owned(),
+                expected_key_id: PRIOR_KEY_ID.to_owned(),
                 trusted_verifying_key: vk,
             },
             now,
@@ -2704,7 +2593,7 @@ mod tests {
         let tree_hex = git_cmd(&repo, &["rev-parse", "HEAD^{tree}"]);
 
         let source = GitRepoSnapshotSource::new(
-            RepoId::new("akapug/fleet-gen5").unwrap(),
+            RepoId::new("akapug/fleet").unwrap(),
             repo.clone(),
         );
         let snap = source
@@ -2755,8 +2644,8 @@ mod tests {
         let now = UtcTimestamp::from_unix_parts(1_764_760_010, 0).unwrap();
         let env_bytes = sign_test_envelope(
             &seed,
-            GEN3_KEY_ID,
-            "akapug/fleet-gen5",
+            PRIOR_KEY_ID,
+            "akapug/fleet",
             &tree_hex,
             &tip_hex,
             &snap.cone,
@@ -2765,7 +2654,7 @@ mod tests {
         );
         let receipt = ReceiptEvidence {
             envelope_bytes: env_bytes,
-            expected_key_id: GEN3_KEY_ID.to_owned(),
+            expected_key_id: PRIOR_KEY_ID.to_owned(),
             trusted_verifying_key: vk,
         };
 
@@ -2820,7 +2709,7 @@ mod tests {
         let root_hex = git_cmd(&repo, &["rev-parse", "HEAD~1"]);
 
         let source = GitRepoSnapshotSource::new(
-            RepoId::new("akapug/fleet-gen5").unwrap(),
+            RepoId::new("akapug/fleet").unwrap(),
             repo.clone(),
         );
         assert_eq!(
@@ -2852,8 +2741,8 @@ mod tests {
         let now = UtcTimestamp::from_unix_parts(1_764_760_010, 0).unwrap();
         let env_bytes = sign_test_envelope(
             &seed,
-            GEN3_KEY_ID,
-            "akapug/fleet-gen5",
+            PRIOR_KEY_ID,
+            "akapug/fleet",
             &main_tree,
             &main_hex,
             &snap.cone,
@@ -2872,7 +2761,7 @@ mod tests {
             checks: vec![txt_check.clone()],
             receipt: ReceiptEvidence {
                 envelope_bytes: env_bytes.clone(),
-                expected_key_id: GEN3_KEY_ID.to_owned(),
+                expected_key_id: PRIOR_KEY_ID.to_owned(),
                 trusted_verifying_key: vk,
             },
             now,
@@ -2941,7 +2830,7 @@ mod tests {
         let tree_hex = git_cmd(&repo, &["rev-parse", "HEAD^{tree}"]);
 
         let source = GitRepoSnapshotSource::new(
-            RepoId::new("akapug/fleet-gen5").unwrap(),
+            RepoId::new("akapug/fleet").unwrap(),
             repo.clone(),
         );
         let snap = source.resolve_snapshot(&base_hex, &tip_hex).unwrap();
@@ -2950,8 +2839,8 @@ mod tests {
         let now = UtcTimestamp::from_unix_parts(1_764_760_010, 0).unwrap();
         let env_bytes = sign_test_envelope(
             &seed,
-            GEN3_KEY_ID,
-            "akapug/fleet-gen5",
+            PRIOR_KEY_ID,
+            "akapug/fleet",
             &tree_hex,
             &tip_hex,
             &snap.cone,
@@ -2960,7 +2849,7 @@ mod tests {
         );
         let receipt = ReceiptEvidence {
             envelope_bytes: env_bytes,
-            expected_key_id: GEN3_KEY_ID.to_owned(),
+            expected_key_id: PRIOR_KEY_ID.to_owned(),
             trusted_verifying_key: vk,
         };
         let evaluator = GateEvaluator::new(GateConfig::default());
@@ -3132,8 +3021,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(&repo);
     }
 
-    // ---- contract.static: the filesystem static contract (gen3 judge.json:10-18, scripts/run_judge.py:189-193) ----
-    //
     // A static contract check runs NO command; it reads the bound tree. Each tooth builds a tiny git repo whose
     // `AGENTS.md`/`CLAUDE.md` are exactly the shape under test, resolves it as a real snapshot, and drives the real
     // `ManagedProcessRunner` so the symlink is laid down by git and read off disk — never a stub.
@@ -3198,14 +3085,13 @@ mod tests {
         (decision, repo)
     }
 
-    /// TOOTH 1 — EMPTY CONTRACT: a zero-line `AGENTS.md` is refused; a ONE-LINE file is the control that admits,
-    /// proving the rule is "not empty", not "at least N". gen3 `scripts/run_judge.py:190`: `0 < len(splitlines())`.
+    /// TOOTH 1 — EMPTY CONTRACT: a zero-line `AGENTS.md` is refused; a ONE-LINE file is the control that admits, proving the rule is "not empty", not "at least N".
     #[test]
     fn contract_tooth_empty_is_refused_and_one_line_admits() {
         let (empty, empty_repo) = run_contract("contract-empty", b"", claude_symlink);
         assert!(
             format!("{empty:?}").contains("StaticBudgetEmpty"),
-            "an empty AGENTS.md fails gen3's `0 <` bound and must refuse, got {empty:?}"
+            "an empty AGENTS.md fails prior's `0 <` bound and must refuse, got {empty:?}"
         );
         let (one, one_repo) = run_contract("contract-one", b"only line\n", claude_symlink);
         assert!(
@@ -3216,10 +3102,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(one_repo);
     }
 
-    /// TOOTH 2 — SYMLINK: gen3 `scripts/run_judge.py:191-192` requires `CLAUDE.md` be a symlink whose stored target is
-    /// exactly `AGENTS.md`. A correct port admits the canonical tree and refuses a tree where `CLAUDE.md` is a regular
-    /// file. This is the tooth the earlier permissive port could not fail. It is NOT the snapshot symlink-leak test at
-    /// the crate's tail (that one proves a tooth patch cannot write through a symlink); this is a different invariant.
     #[test]
     fn contract_tooth_symlink_is_required() {
         // Canonical: CLAUDE.md is a symlink to AGENTS.md -> admits.
@@ -3228,7 +3110,6 @@ mod tests {
             matches!(ok, GateDecision::Allow(_)),
             "canonical CLAUDE.md -> AGENTS.md must admit, got {ok:?}"
         );
-        // CLAUDE.md is a regular FILE whose content is the same text -> gen3's `is_symlink()` is false -> refuse.
         let (regular, regular_repo) = run_contract("contract-symlink-file", b"line\n", |repo| {
             std::fs::write(repo.join("CLAUDE.md"), b"AGENTS.md\n").unwrap();
         });
@@ -3236,7 +3117,6 @@ mod tests {
             format!("{regular:?}").contains("StaticContractNotSymlink"),
             "a regular CLAUDE.md is not a symlink and must refuse, got {regular:?}"
         );
-        // A symlink to './AGENTS.md' is a DIFFERENT stored target than 'AGENTS.md' -> gen3's readlink compare fails.
         let (wrong, wrong_repo) = run_contract("contract-symlink-wrong", b"line\n", |repo| {
             std::os::unix::fs::symlink("./AGENTS.md", repo.join("CLAUDE.md")).unwrap();
         });
@@ -3249,8 +3129,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(wrong_repo);
     }
 
-    /// TOOTH 3 — OVER BUDGET: `max_lines + 1` lines refused, `max_lines` lines admitted. gen3
-    /// `scripts/run_judge.py:190`: `n <= max_lines`. A `<` that should be `<=` (or the reverse) shows up here.
+    /// TOOTH 3 — OVER BUDGET: `max_lines + 1` lines refused, `max_lines` lines admitted.
     #[test]
     fn contract_tooth_over_budget_is_refused() {
         let over = "x\n".repeat(CONTRACT_MAX_LINES as usize + 1).into_bytes();
@@ -3274,10 +3153,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(admitted_repo);
     }
 
-    /// TOOTH 4 — EXACTLY AT BUDGET boundary is one past the boundary, not the over-budget tooth: this pins
-    /// `max_lines` admits and `max_lines + 1` refuses in ONE assertion pair, the boundary the original bug sat on.
-    /// gen3 `scripts/run_judge.py:190` line is `0 < n <= max_lines` — inclusive at the top. A trailing newline is one
-    /// line in Python `splitlines()`; the count below is `CONTRACT_MAX_LINES`, not `+1`.
+    /// TOOTH 4 — EXACTLY AT BUDGET boundary is one past the boundary, not the over-budget tooth: this pins `max_lines` admits and `max_lines + 1` refuses in ONE assertion pair, the boundary the original bug sat on.
     #[test]
     fn contract_tooth_boundary_is_inclusive_at_max_lines() {
         // File ends WITHOUT a trailing newline: `x\n` repeated (n-1) times then `x` = exactly n lines.
@@ -3342,8 +3218,6 @@ mod tests {
         }
     }
 
-    /// A command on a contract check is refused (gen3's `contract.static` carries none), and a contract on a bound tree
-    /// whose `AGENTS.md` is a directory is refused — `contract.is_file()` is false. Both are refusals, never passes.
     #[test]
     fn contract_refuses_a_command_and_a_non_file() {
         let mut with_command = valid_request();
@@ -3385,14 +3259,8 @@ mod tests {
     }
 
 
-    /// Parity table (review/duty04-static-fs-b8b6d48): every shape below was run through gen3's own judge on fab
-    /// (`scripts/run_judge.py` `worktree()` then `execute()` with `judge.json`'s `contract.static`, job
-    /// job_f0c204bd6f2938f4493ba9ce at gen3 7ac4ceb68f). `gen3` is that run's verdict: PASS (exit 0), FAIL (exit 1,
-    /// "invalid static contract", gen3 names no cause), or ERROR (`read_text` raised). The port must refuse every
-    /// FAIL/ERROR shape, naming the cause, and admit every PASS shape, except the two links that leave the bound tree
-    /// (see `contract_reads_only_the_bound_tree`).
     #[test]
-    fn contract_matches_gen3_on_every_tree_shape() {
+    fn contract_matches_prior_on_every_tree_shape() {
         type Build = fn(&Path);
         fn link(target: &str, at: &Path) {
             let _ = std::fs::remove_file(at);
@@ -3424,7 +3292,7 @@ mod tests {
             ("agents-invalid-utf8", b"\xff\xfe\n", |r| claude_symlink(r), "ERROR", "StaticContractUnreadable"),
         ];
         let mut wrong = Vec::new();
-        for (tag, agents, build, gen3, want) in cases {
+        for (tag, agents, build, prior, want) in cases {
             let (repo, base_hex, tip_hex, tree_hex) = contract_repo(&format!("contract-parity-{tag}"), agents, build);
             let mut check = contract_check("contract.static");
             check.input_patterns.extend(["AGENTS.md/**".to_owned(), "docs/**".to_owned()]);
@@ -3435,19 +3303,14 @@ mod tests {
                 name => format!("{got:?}").contains(&format!("{name} {{")),
             };
             if !ok {
-                wrong.push(format!("{tag} (gen3 {gen3}): want {want}, got {got:?}"));
+                wrong.push(format!("{tag} (prior {prior}): want {want}, got {got:?}"));
             }
             let _ = std::fs::remove_dir_all(repo);
         }
-        assert!(wrong.is_empty(), "port disagrees with gen3:\n{}", wrong.join("\n"));
+        assert!(wrong.is_empty(), "port disagrees with prior:\n{}", wrong.join("\n"));
     }
 
-    /// The contract is a fact about the BOUND TREE. An `AGENTS.md` that is a symlink leaving the tree (an absolute
-    /// host path, or a relative path climbing out) measures a host file the receipt never bound, so the verdict would
-    /// follow the host, not the tree. gen3 PASSES both shapes (job_f0c204bd6f2938f4493ba9ce: `agents_symlink_abs_host`
-    /// and `agents_symlink_escape_rel` exit 0 on /etc/hostname, since `Path.is_file()` and `read_text()` follow
-    /// links); the port refuses them by name, a deliberate departure from gen3 (a gen3 hole, not a behaviour to keep).
-    /// An in-tree link still admits (the parity table above).
+    /// The contract is a fact about the BOUND TREE.
     #[test]
     fn contract_reads_only_the_bound_tree() {
         let outside = make_temp_git_repo("contract-outside-host");
@@ -3531,15 +3394,15 @@ mod tests {
         tree_hex: &str,
         checks: Vec<GateCheckSpec>,
     ) -> GateRequest {
-        let source = GitRepoSnapshotSource::new(RepoId::new("akapug/fleet-gen5").unwrap(), repo.to_path_buf());
+        let source = GitRepoSnapshotSource::new(RepoId::new("akapug/fleet").unwrap(), repo.to_path_buf());
         let snap = source.resolve_snapshot(base_hex, tip_hex).unwrap();
         let seed = seed_bytes();
         let ids: Vec<String> = checks.iter().map(|c| c.id.as_str().to_owned()).collect();
         let id_refs: Vec<&str> = ids.iter().map(String::as_str).collect();
         let env_bytes = sign_test_envelope(
             &seed,
-            GEN3_KEY_ID,
-            "akapug/fleet-gen5",
+            PRIOR_KEY_ID,
+            "akapug/fleet",
             tree_hex,
             tip_hex,
             &snap.cone,
@@ -3555,17 +3418,13 @@ mod tests {
             checks,
             receipt: ReceiptEvidence {
                 envelope_bytes: env_bytes,
-                expected_key_id: GEN3_KEY_ID.to_owned(),
+                expected_key_id: PRIOR_KEY_ID.to_owned(),
                 trusted_verifying_key: ed25519_public_key(&seed),
             },
             now: UtcTimestamp::from_unix_parts(1_764_760_010, 0).unwrap(),
         }
     }
 
-    /// F1b (review cure): gen3 `scripts/run_judge.py:190` bounds the static contract on BOTH sides,
-    /// `0 < len(contract.splitlines()) <= max_lines`. The branch enforced only the upper side, so a measured
-    /// 0 (an empty contract) admitted. Red before the cure (returned `Ok([... positive_exit: 0 ...])`);
-    /// green after. A `measured: 1` control proves the cure refuses empty, not every small count.
     #[test]
     fn review_f1b_zero_line_contract_is_refused_and_a_positive_count_still_admits() {
         let mut req = valid_request();
@@ -3577,7 +3436,7 @@ mod tests {
         let decision = evaluator.execute_checks(&req, &zero);
         assert!(
             format!("{decision:?}").contains("StaticBudgetEmpty"),
-            "a zero-line contract is invalid in gen3 (0 < lines); must refuse, got {decision:?}"
+            "a zero-line contract is invalid in prior (0 < lines); must refuse, got {decision:?}"
         );
         // Control: one line is above the lower bound and below 1400, so it still admits.
         let mut one = StubRunner::green_with_failing_tooth();
@@ -3589,8 +3448,7 @@ mod tests {
         );
     }
 
-    /// F1: a static budget's max_budget is the check, not a label. gen3 run_judge.py:189-193 refuses a
-    /// static contract over its line budget; a measured value over max_budget must never admit.
+    /// F1: a static budget's max_budget is the check, not a label.
     #[test]
     fn review_f1_static_budget_over_its_max_is_refused() {
         let mut req = valid_request();
@@ -3614,8 +3472,7 @@ mod tests {
         );
     }
 
-    /// F2: the admission binds expected_tree (possibly a prospective merge tree), so the checks must run
-    /// on that tree. gen3 run_judge.py:296 materializes worktree(root, tree, candidate), never the tip.
+    /// F2: the admission binds expected_tree (possibly a prospective merge tree), so the checks must run on that tree.
     #[test]
     fn review_f2_checks_run_on_the_bound_tree_not_the_tip() {
         let (repo, base_hex, tip_hex, _tip_tree) = review_repo("review-f2");
@@ -3692,7 +3549,7 @@ mod tests {
         git_cmd(&repo, &["add", "."]);
         git_cmd(&repo, &["commit", "-q", "-m", "accent"]);
         let tip2 = git_cmd(&repo, &["rev-parse", "HEAD"]);
-        let source = GitRepoSnapshotSource::new(RepoId::new("akapug/fleet-gen5").unwrap(), repo.clone());
+        let source = GitRepoSnapshotSource::new(RepoId::new("akapug/fleet").unwrap(), repo.clone());
         let snap = source.resolve_snapshot(&tip_hex, &tip2);
         let _ = std::fs::remove_dir_all(&repo);
         let snap = snap.expect("a non-ASCII changed path must resolve");
@@ -3764,13 +3621,9 @@ mod tests {
         let _ = std::fs::remove_dir_all(&repo);
     }
 
-    /// CONE ruling (39d15a9a): hash EVERY tree path matching a passed check's input_patterns
-    /// (matching Gen3 run_judge.py:428, 334-336), NOT only changed_paths, and emit NO
-    /// FLEET-DELETED-BLOB-V1 sentinel for deleted paths. A Gen3-shaped receipt over the same
-    /// artifact must verify under Gen5.
     #[test]
-    fn tooth_gen3_cone_hashes_full_matched_tree_and_drops_deleted_sentinel() {
-        let repo = make_temp_git_repo("gen3-cone");
+    fn tooth_prior_cone_hashes_full_matched_tree_and_drops_deleted_sentinel() {
+        let repo = make_temp_git_repo("prior-cone");
         std::fs::create_dir_all(repo.join("src")).unwrap();
         std::fs::create_dir_all(repo.join("docs")).unwrap();
         let lib_bytes = b"pub fn helper() -> u32 { 42 }\n";
@@ -3792,7 +3645,7 @@ mod tests {
         let tree_hex = git_cmd(&repo, &["rev-parse", "HEAD^{tree}"]);
 
         let source = GitRepoSnapshotSource::new(
-            RepoId::new("akapug/fleet-gen5").unwrap(),
+            RepoId::new("akapug/fleet").unwrap(),
             repo.clone(),
         );
         let snap = source.resolve_snapshot(&base_hex, &tip_hex).expect("snapshot must resolve");
@@ -3808,15 +3661,11 @@ mod tests {
             "unchanged tree blob src/lib.rs must be hashed"
         );
 
-        // Build a Gen3-shaped receipt (matching run_judge.py:332-358):
-        // blobs = ALL tree paths matching rust-check's input_patterns ("src/*.rs"),
-        // i.e. BOTH unchanged src/lib.rs AND changed src/main.rs, excluding docs/readme.md
-        // and excluding deleted src/old.rs.
-        let mut gen3_blobs = BTreeMap::new();
-        gen3_blobs.insert(ConePath::new("src/lib.rs").unwrap(), sha256(&[lib_bytes]));
-        gen3_blobs.insert(ConePath::new("src/main.rs").unwrap(), sha256(&[main_bytes]));
-        let gen3_cone = InputConeSpec {
-            blobs: gen3_blobs,
+        let mut prior_blobs = BTreeMap::new();
+        prior_blobs.insert(ConePath::new("src/lib.rs").unwrap(), sha256(&[lib_bytes]));
+        prior_blobs.insert(ConePath::new("src/main.rs").unwrap(), sha256(&[main_bytes]));
+        let prior_cone = InputConeSpec {
+            blobs: prior_blobs,
             changed_paths: snap.cone.changed_paths.clone(),
         };
 
@@ -3838,13 +3687,13 @@ mod tests {
         let vk = ed25519_public_key(&seed);
         let ts_ms = 1_764_760_000_000;
         let now = UtcTimestamp::from_unix_parts(1_764_760_010, 0).unwrap();
-        let gen3_env = sign_test_envelope(
+        let prior_env = sign_test_envelope(
             &seed,
-            GEN3_KEY_ID,
-            "akapug/fleet-gen5",
+            PRIOR_KEY_ID,
+            "akapug/fleet",
             &tree_hex,
             &tip_hex,
-            &gen3_cone,
+            &prior_cone,
             &["rust-check"],
             ts_ms,
         );
@@ -3855,8 +3704,8 @@ mod tests {
             &tip_hex,
             &catalog,
             ReceiptEvidence {
-                envelope_bytes: gen3_env,
-                expected_key_id: GEN3_KEY_ID.to_owned(),
+                envelope_bytes: prior_env,
+                expected_key_id: PRIOR_KEY_ID.to_owned(),
                 trusted_verifying_key: vk,
             },
             now,
@@ -3864,7 +3713,7 @@ mod tests {
         );
         assert!(
             matches!(decision, GateDecision::Allow(_)),
-            "Gen3-shaped receipt over full matched tree must verify under Gen5, got: {decision:?}"
+            "Prior-shaped receipt over full matched tree must verify under Current, got: {decision:?}"
         );
 
         // Negative tooth: a receipt hashing ONLY changed_paths (missing unchanged src/lib.rs) must be refused!
@@ -3876,8 +3725,8 @@ mod tests {
         };
         let bad_env = sign_test_envelope(
             &seed,
-            GEN3_KEY_ID,
-            "akapug/fleet-gen5",
+            PRIOR_KEY_ID,
+            "akapug/fleet",
             &tree_hex,
             &tip_hex,
             &changed_only_cone,
@@ -3891,7 +3740,7 @@ mod tests {
             &catalog,
             ReceiptEvidence {
                 envelope_bytes: bad_env,
-                expected_key_id: GEN3_KEY_ID.to_owned(),
+                expected_key_id: PRIOR_KEY_ID.to_owned(),
                 trusted_verifying_key: vk,
             },
             now,

@@ -1,39 +1,3 @@
-//! The review-hold guard on `fleet chat post`/`commit` (gen3 fleetd/chatread/parts/holdguard.py,
-//! task/13202), with the verdict-word fix cred-steward-seat-next ordered 11:03am PT 12-06 (row fc1e5535ae45;
-//! example-platform-claude's report 9c2caca5d7be): a row whose verdict is a hold — `is="hold"`,
-//! `[ACT HOLD]`, or a bare `HOLD` beside a sha — is refused when it names no cure sha and no allowed
-//! reason.
-//!
-//! THE FIX. Gen3 reads the bare HOLD word anywhere in the row's 160-char head, so an [ACT] or [ASK]
-//! row that only QUOTES the word — "addressing both your HOLD points", "agreed/HOLD on the exact
-//! head" — was refused as if it were a verdict. Here the bare word must LEAD its row: after only the
-//! row's lead tokens (@mentions, [tags], a `<...>` wrapper such as `<verdict ...>`) may HOLD stand as
-//! the first word. A verdict leads its row; prose quoting one deeper in is a report, not a verdict.
-//! `is="hold"` and `[ACT ... HOLD ...]` keep gen3's readings (the marker is specific enough to trust
-//! anywhere / inside the tag).
-//!
-//! THE VERDICT WORDS (12-11). A verdict is HOLD, SPLIT or REFUTE leading the row, after only lead tokens, wrappers and
-//! read-mode words (READ-FIRST, READ-AFTER, Exact-tip, MELD OUTCOME:). Gen3 read HOLD alone, and a fix-less SPLIT or
-//! REFUTE held a lane for round after round (VERDICTS has the rows). An exact unified diff posted in the row is a
-//! cure handed back (MELD-DIFF), as a cure sha is.
-//!
-//! THE REST IS GEN3'S. A cure sha is named as one (a cure/patch/fix/pushed/AGREE word, then a distinct
-//! sha within the same short phrase); a bare second sha is not a cure. An allowed reason is
-//! `--hold-why design-fork|owner|large|in-progress` or the row's own words. Each pattern is gen3's
-//! regex walked by hand on code points (DECISIONS.md in the plan home: no regex crate), as address.rs does.
-//!
-//! THE METER. Each refusal lands once on a per-seat counter at `<global dir>/chat-hold-guard.json`
-//! under the chat-hold-guard lock, and once as a row on the friction ledger (`<global dir>/.state/
-//! friction.jsonl`) under guard `chat-hold`, reason `hold-no-cure`. Gen3 counted a per-FAMILY figure from
-//! capboard.seat_family; gen5 binds no such reader here, so the family reads "unknown" — the seat count and
-//! total are exact. Counting never fails the refusal.
-//!
-//! THE ROW IS NOT DECORATION. It is the only reason this guard can be seen at all: `fleet friction`
-//! reads the ledger, and its autopilot files a task row for each cause it finds there and bumps it while
-//! the refusals continue (friction/autopilot.rs `collect_causes`/`judge_cause`). Gen3 wrote both
-//! (`holdguard.counted`); the gen5 port (fe03960d7b) wrote only the meter, so `chat-hold` refusals
-//! reached no census (task/13441). The row carries no `kind`: a row with a kind is not a refusal to
-//! the census's own classifier (`friction.rs` `category`).
 
 use crate::address::{lead_tokens, py_space, py_word};
 use crate::settings::Settings;
@@ -49,16 +13,10 @@ pub const REASONS: [&str; 4] = ["design-fork", "owner", "large", "in-progress"];
 const STATE: &str = "chat-hold-guard.json";
 const LOCK: &str = "chat-hold-guard.lock";
 
-/// gen3 `holdguard._GUARD` and `_REASON`: the guard and reason the friction row carries. The guard token
-/// must read under `friction._token` (`[A-Za-z0-9][A-Za-z0-9._:-]{0,63}`) and the reason must not carry the
-/// census's bypass prefix, or the row is not a refusal to its reader (`friction.rs` `category`).
 const GUARD: &str = "chat-hold";
 const REASON: &str = "hold-no-cure";
 const HEAD: usize = 160;
 
-/// The rule's one line and the accepted forms. The cure goes where the reviewer may push (owner 12-11: codex never pushes
-/// another seat's lane), so a review/<lane> branch or the reviewer's own lane both carry it.
-///
 /// Every accepted form is a command the reader RUNS, not a flag list to read: a refusal whose cure is prose is the
 /// shape this guard exists to stop, and the census that reads it counts a `why` naming no remedy as one
 /// (`friction/autopilot.rs` `names_remedy`).
@@ -72,7 +30,6 @@ fn word_char(c: char) -> bool {
     py_word(c)
 }
 
-/// ASCII letters/digits only (gen3's `[0-9A-Za-z]` classes, not Unicode).
 fn ascii_alnum(c: char) -> bool {
     c.is_ascii_alphanumeric()
 }
@@ -172,12 +129,6 @@ fn act_hold(head: &str) -> bool {
     false
 }
 
-/// The verdict words a reviewer's row may lead with. Gen3 read HOLD alone; on 12-11 codex seats held four lanes over
-/// many rounds with SPLIT and REFUTE rows that carried no cure ("SPLIT on <sha>; do not land on my read", "MELD OUTCOME:
-/// SPLIT | TIP: <sha> | ... | NEXT: do not land this tip", "REFUTE <sha>: ... Please hold this tip"), and the guard let each
-/// through because the word was not HOLD (owner 12-11 17:02Z: "not letting codex (or anyone) create infinite review rounds
-/// by forcing them to provide the fixes themselves"). Upper case only, as gen3 b4903309e4 ruled for HOLD: "split the work"
-/// is prose.
 pub const VERDICTS: [&str; 4] = ["HOLD", "SPLIT", "REFUTED", "REFUTE"];
 
 /// The read-mode words a verdict may stand behind ("READ-FIRST HOLD <sha>", "Exact-tip SPLIT <sha>", "MELD OUTCOME: SPLIT
@@ -218,8 +169,6 @@ fn mode_end(t: &[char], i: usize) -> Option<usize> {
 }
 
 /// `text` past the row's lead tokens (@mentions, [tags] such as `[MELD e:N]`) and `<...>` wrappers: the row's own words.
-/// A meld row's epoch (`[MELD e:1797009260]`) reads as a sha token, so the verdict's sha and the cure's are read here,
-/// never in the tag; a "MELD OUTCOME: SPLIT | TIP: design" names no commit and is no code verdict.
 fn past_lead(text: &str) -> &str {
     let mut rest = text;
     loop {
@@ -361,10 +310,7 @@ fn cure_word_end(t: &[char], i: usize) -> Option<usize> {
     None
 }
 
-/// Whether `text` names a cure sha as one (a cure word before it), distinct from the first sha the
-/// row holds (`cure_named`). The gap is "any char but newline, 0 to 40" (gen3's lazy `[^\\n]{0,40}?`):
-/// the first sha token within 40 chars, never crossing a newline; the next cure word is read after
-/// that sha, as `finditer` resumes.
+/// Whether `text` names a cure sha as one (a cure word before it), distinct from the first sha the row holds (`cure_named`).
 fn cure_named(text: &str) -> bool {
     let text = past_lead(text);
     let t: Vec<char> = text.chars().collect();
@@ -403,7 +349,6 @@ fn cure_named(text: &str) -> bool {
     false
 }
 
-/// `design[\s_-]*fork` (ci), no word boundaries in gen3's pattern.
 fn design_fork(t: &[char]) -> bool {
     for i in 0..t.len() {
         if !ci_at(t, i, "design") {
@@ -563,9 +508,6 @@ pub fn refusal(text: &str, hold_why: Option<&str>) -> Option<&'static str> {
     Some(REFUSAL)
 }
 
-/// One refusal on the meter: `<global dir>/chat-hold-guard.json` under the chat-hold-guard lock,
-/// counting seats and the total (families read "unknown": gen5 binds no seat-family reader here),
-/// plus one row on the friction ledger. Never raises — evidence never fails the refusal it reports.
 pub fn counted(store: &ChatStore, settings: &Settings, seat: &str) {
     let _ = counted_inner(store, settings, seat);
 }
@@ -606,15 +548,8 @@ fn counted_inner(store: &ChatStore, settings: &Settings, seat: &str) -> std::io:
     record_row(store, seat)
 }
 
-/// Gen3's `friction.record(_GUARD, _REASON, session=seat, facts={"family": fam}, why=...)`: one row on the
-/// friction ledger, one line in one append, 0600 (gen3 `_record`'s `os.write` of one line, and the ledger's
-/// own writer in `fleetd-hooks`). The caller holds the chat-hold-guard lock over the pair.
-///
-/// Gen3's `session` was the seat name here (`session=seat`), and gen3's `_seat(session)` resolved the row's
-/// seat from it; the same token answers both columns. The `why` names the remedy in the words the census
-/// reads as one (`names_remedy`), so a refusal this guard keeps firing on is raised, not merely counted.
 fn record_row(store: &ChatStore, seat: &str) -> std::io::Result<()> {
-    let dest = store.global_dir.join(".state").join("friction.jsonl");
+    let dest = store.fleet_global().join(".state").join("friction.jsonl");
     if let Some(parent) = dest.parent() {
         fs::create_dir_all(parent)?;
     }
@@ -640,7 +575,6 @@ fn record_row(store: &ChatStore, seat: &str) -> std::io::Result<()> {
     Ok(())
 }
 
-/// The row's `why`, gen3's: what was refused and the cure the reader runs.
 const WHY: &str = "review HOLD/SPLIT/REFUTE with no cure sha and no allowed reason; cure: commit the tested cure as a child of the exact tip, run: fleet chat post 'MELD AGREE <cure-sha>', or add --hold-why design-fork|owner|large|in-progress";
 
 #[cfg(test)]
@@ -655,8 +589,7 @@ mod tests {
     }
 
     #[test]
-    fn gen3s_hold_arms_hold() {
-        // tests/fleetd/test_holdguard_post_refusal.py arms, fixture shas.
+    fn priors_hold_arms_hold() {
         assert!(refused(&format!("HOLD {TIP}: findings for the author to cure")));
         assert!(refused("review row is=\"hold\" on the tip above"));
         assert!(refused("[ACT HOLD] the tip needs another pass"));
@@ -669,7 +602,7 @@ mod tests {
     }
 
     #[test]
-    fn gen3s_passing_arms_pass() {
+    fn priors_passing_arms_pass() {
         assert!(!refused(&format!("HOLD {TIP} cured -> exact tip {CURE}")));
         assert!(!refused(&format!("HOLD {TIP}: work in progress, not a verdict yet")));
         assert!(!refused(&format!("HOLD {TIP}: the run is in progress")));
@@ -690,8 +623,6 @@ mod tests {
 
     #[test]
     fn the_quote_fix_arms() {
-        // cred-steward-seat-next 11:03am PT 12-06 / GT 9c2caca5d7be: quoting the word or asking for a
-        // verdict posts; the reviewer's own hold beside the same sha still refuses.
         for body in [
             format!("[ACT] @alice re {TIP}: addressing both your HOLD points; agreed/HOLD on the exact head?"),
             format!("[ACT] @alice please reply AGREED/HOLD on {TIP}"),
@@ -704,13 +635,12 @@ mod tests {
         assert!(refused(&format!("HOLD {TIP}: findings for the author")));
     }
 
-    /// The 12-11 rows that held lanes without a cure, verbatim heads (fleet-codex, example-project-codex), and the forms that pass.
     #[test]
     fn split_refute_and_read_mode_verdicts_need_their_cure() {
         let held = [
             "@cred-steward-seat-next [STANDING] READ-FIRST HOLD 01ce16ff257df9005dcccfa33dd8f896e786cf40. The original wire-size defect is closed in source. Separate correctness blocker: PostToolUse output is evidence. No agreement on this tip.",
             "@cred-steward-seat-next [STANDING] REFUTE 7898a29b246fbe69fdba29a45e79c80a8578da16: workclone.patch:567-578 recursively cleans a destination without proving this invocation owns it. Please hold this tip.",
-            "@operator-seat [STANDING] SPLIT on 097e603ce82bfcf646d86dc65f5005ab52961ad1; do not land on my read. (1) Gen3 rollback still counts refunded Gen5 rows as spent tries. [HOLD]",
+            "@operator-seat [STANDING] SPLIT on 097e603ce82bfcf646d86dc65f5005ab52961ad1; do not land on my read. (1) Prior rollback still counts refunded Current rows as spent tries. [HOLD]",
             "@operator-seat [STANDING] MELD OUTCOME: SPLIT | TIP: 4736a0b0f02439bbd8d806ced030d15f74c390f6 | BAR: no stale attempt | FINDINGS: claim-release=cured-in-patch; mixed-history-delete=inside-bar | NEXT: do not land this tip. [DONE]",
             "@cred-steward-seat-next [STANDING] HOLD 477b0efe081eb76971fe53706c174d51c9c1a8a3 (READ-FIRST). Input selection is improved, but the size check is not on the bytes actually sent. Cure: size with the same encoder as the write.",
             "Exact-tip SPLIT 84fd81a2900b4492a8a6403060a207487ca1f79d: mixed-history fence remains a BLOCK.",
@@ -722,7 +652,7 @@ mod tests {
         assert!(refused(&format!("@bob [MELD e:1797009260] SPLIT {TIP}: findings [DONE]")), "a meld row's verdict on a sha needs its cure");
         let cured = [
             // The cure on a review branch the reviewer may push, named as one.
-            format!("SPLIT {TIP}: cure pushed to review/gen5-reviewer-fixes-1211 as {CURE}"),
+            format!("SPLIT {TIP}: cure pushed to review/current-reviewer-fixes-1211 as {CURE}"),
             format!("@a [STANDING] MELD OUTCOME: SPLIT | TIP: {TIP} | FINDINGS: f1=cured | NEXT: MELD AGREE {CURE}, author: are these changes good enough?"),
             // MELD-DIFF: the exact diff in the row.
             format!("REFUTE {TIP}: the guard trusts ambient selectors.\n```diff\n--- a/guard.go\n+++ b/guard.go\n@@ -1 +1 @@\n-old\n+new\n```"),
@@ -751,7 +681,7 @@ mod tests {
     }
 
     #[test]
-    fn the_scanners_read_gen3s_patterns() {
+    fn the_scanners_read_priors_patterns() {
         assert_eq!(shas("job_abcdef1 and d09183cf9de8 and ABCDEF12"), vec!["d09183cf9de8".to_string(), "abcdef12".to_string()]);
         assert!(shas("job_1234567").is_empty(), "a job_ id is not a sha");
         assert!(shas(&"a".repeat(70)).is_empty(), "a 70-hex run is not a sha");

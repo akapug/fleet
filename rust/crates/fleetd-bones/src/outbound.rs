@@ -1,26 +1,3 @@
-//! The outbound trio (gen3 `fleetd/bones/outbound.py`, census duty 9): an `[ACT]` a seat sent that its target neither
-//! answered nor acked past its due DMs the SENDER, with the target's live state as fleet already reads it.
-//!
-//!   projection `outbound` (`q:outbound`)   folds the kernel's own ring: `outbound.asked`/`outbound.answered` from
-//!                                          duty 8's `chat-asks` source, `seat.health`/`seat.idle`/`seat.width` from
-//!                                          the seat passes. Gen3 fed the projection synchronously inside `kernel.emit`;
-//!                                          here the ring is the same log, drained on the emitter jobs' `Changed`, on
-//!                                          `Bones::emit`'s `event:` inputs, and on a `bones.poll_s` re-arm (gen3's
-//!                                          per-pass fold cadence). `fleet q outbound [--seat S]`.
-//!   subscription `outbound-watch`          each (ask, target) at its latest due window opens obligation
-//!                                          `outbound/<ask>/<target>/<n>` on the sender, due at once; it discharges when
-//!                                          the target is no longer owed in the sender's own pending view
-//!                                          (`owed_pairs`). A due that passed before this resident read it is counted,
-//!                                          never DMed: a start is no storm.
-//!   remedy `outbound-dm` (idempotent)      the one DM line (gen3 `dm_text`), keyed `bones/<obligation id>` so a retry
-//!                                          writes nothing new; an undelivered DM answers `Retry` and the obligation
-//!                                          stays open.
-//!
-//! Two readers gen3 bound stay parameters so the front owns the chat seams (this crate holds no fleetd-chat dep):
-//! `owed(sender)` is the sender's `pending.owed_pairs`, `last_rows()` the chat-asks source's last-post map (unbound
-//! until duty 8 lands `timer:kernel:source:chat-asks`; the live state then says "last row UNKNOWN", as gen3 does when
-//! the source did not read). `send_reader`/`alive` are the handles `pending.bind_send_state` and the spawn guard's
-//! `capacity.bind_live` take.
 
 use crate::bnw::Tell;
 use crate::clock::{hold, now_system_time, Body, Ctx, Input, Mount, Outcome, Shared};
@@ -49,21 +26,15 @@ const SUB: &str = "timer:kernel:sub:outbound-watch";
 const SOURCE_CHAT_ASKS: &str = "timer:kernel:source:chat-asks";
 const TICK_SEAT_HEALTH: &str = "timer:kernel:tick:seat-health";
 const TICK_IDLE_SEAT: &str = "timer:kernel:tick:idle-seat";
-/// The event types the projection folds (gen3 `kernel.project("outbound", ..., (KIND, ANSWERED, ...))`).
 const TYPES: [&str; 5] = [KIND, ANSWERED, "seat.health", "seat.idle", "seat.width"];
 
-/// `owed(sender)` -> ({(ask id, folded target): state}, why): the sender's own pending view
-/// (fleetd-chat `pending.owed_pairs`; gen3 chatread/pendingview.py).
 pub type Owed = Arc<dyn Fn(&str) -> (BTreeMap<(String, String), String>, Option<String>) + Send + Sync>;
 /// `read()` -> {folded seat: (row time, room)} off the chat-asks source; Err is "the chat rooms did not read".
 pub type LastRows = Arc<dyn Fn() -> Result<BTreeMap<String, (f64, Option<String>)>, String> + Send + Sync>;
 /// `pending.bind_send_state`'s reader shape (fleetd_chat::pending::SendStateFn is the same type).
 pub type SendReader = Arc<dyn Fn(&str) -> Option<String> + Send + Sync>;
 
-/// gen3's `pk.setting_or` over `<root>/settings.json`, read live each call (the clock's `Settings` is read once at
-/// start; outbound's knobs are live in gen3, and a file that does not read is every default).
 fn values(root: &Path) -> Map<String, Value> {
-    // fail-open-allow: gen3's pk.setting_or answers every default when the file does not read, so an absent or bad settings.json is all defaults, never an error that stops the watch.
     std::fs::read(root.join("settings.json"))
         .ok()
         .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
@@ -89,8 +60,6 @@ fn knobs(root: &Path) -> Knobs {
             horizon_hours: num("bones.outbound.horizon_hours", 24.0),
             refused_min: num("bones.outbound.refused_min", 2.0).max(0.0) as u64,
         },
-        // gen3's kernel pump interval (`setting("bones.poll_s")`, default 60): the fold's re-arm and the sub's
-        // evaluation cadence, and twice it bounds a "late read" (a due that passed before this resident read it).
         poll_s: {
             let raw = num("bones.poll_s", 60.0);
             if raw.is_finite() { raw.clamp(0.05, crate::clock::MAX_DURATION_S) } else { 60.0 }
@@ -108,8 +77,14 @@ fn strs(v: Option<&Value>) -> Vec<String> {
         .unwrap_or_default()
 }
 
-/// gen3 `make_apply`: fold one ring event into the projection state. `at` is the event's own instant.
-fn apply(state: &mut OutboundState, etype: &str, at: f64, d: &Value, horizon_hours: f64) {
+fn apply(
+    state: &mut OutboundState,
+    dialog: &mut BTreeMap<String, String>,
+    etype: &str,
+    at: f64,
+    d: &Value,
+    horizon_hours: f64,
+) {
     match etype {
         KIND => {
             let Some(id) = d.get("id").and_then(Value::as_str) else { return };
@@ -176,6 +151,16 @@ fn apply(state: &mut OutboundState, etype: &str, at: f64, d: &Value, horizon_hou
                         },
                     );
                 }
+                Some("dialog") => {
+                    if d.get("firing").and_then(Value::as_bool).unwrap_or(false) {
+                        let why = opt_str(d, "why")
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or_else(|| "limit dialog open".into());
+                        dialog.insert(seat, why);
+                    } else {
+                        dialog.remove(&seat);
+                    }
+                }
                 _ => {}
             }
         }
@@ -203,8 +188,6 @@ fn apply(state: &mut OutboundState, etype: &str, at: f64, d: &Value, horizon_hou
     }
 }
 
-/// gen3 `still_owed`: (state, None) while (ask, target) is owed to the sender, (None, None) once answered or
-/// acked, (None, why) when the pending view did not read.
 fn still_owed(
     state: &OutboundState,
     owed: &Option<Owed>,
@@ -229,8 +212,6 @@ fn still_owed(
     }
 }
 
-/// gen3 `live_state`: the target's live state as fleet already reads it, one clause a source; a source that did
-/// not read says UNKNOWN.
 fn live_state(
     state: &OutboundState,
     seat: &str,
@@ -263,8 +244,6 @@ fn live_state(
         None => out.push("lanes UNKNOWN (no width reading)".into()),
         Some((_, w)) => out.push(format!("lanes {}", w.clone().unwrap_or_else(|| "UNKNOWN".into()))),
     }
-    // gen3 `got = read_rows().get(seat)`, False on a raise: unread is UNKNOWN, absent is "no row ... since this
-    // resident started", a row is its age and room.
     enum Got {
         Unread,
         Absent,
@@ -292,7 +271,6 @@ fn live_state(
     out.join("; ")
 }
 
-/// gen3 `query`: `fleet q outbound [--seat SENDER]`.
 fn query(state: &OutboundState, args: &[String], now: f64, k: &Knobs) -> Vec<String> {
     let seat = args
         .iter()
@@ -334,10 +312,11 @@ fn query(state: &OutboundState, args: &[String], now: f64, k: &Knobs) -> Vec<Str
     lines
 }
 
-/// The projection's fold state plus the sub's first-pass instant (gen3 `first = {}` in `mount`).
 #[derive(Default)]
 struct Record {
     state: OutboundState,
+    /// Seats with an active `seat.health` `sensor="dialog"` limit-dialog reading.
+    dialog: BTreeMap<String, String>,
     /// The ring seq already folded (events at or below it are seen).
     seq: u64,
     /// The sub's first run: a due before it was read at a start, never live (`late_read`).
@@ -353,8 +332,6 @@ struct Fold {
 
 impl Body for Fold {
     fn run(&mut self, ctx: &mut Ctx) -> Outcome {
-        // gen3's pump folded every pass; the ring drain re-arms on the same cadence so an emitter that does not
-        // propagate `Changed` (seat.width's ad-hoc emits) is still folded.
         let k = knobs(&self.root);
         ctx.wake_in(crate::clock::safe_duration_secs(k.poll_s));
         let mut rec = hold(&self.record);
@@ -372,7 +349,8 @@ impl Body for Fold {
             if TYPES.contains(&e.etype.as_str()) {
                 folded += 1;
             }
-            apply(&mut rec.state, &e.etype, secs(e.at), &e.data, k.config.horizon_hours);
+            let Record { state, dialog, .. } = &mut *rec;
+            apply(state, dialog, &e.etype, secs(e.at), &e.data, k.config.horizon_hours);
             rec.seq = e.seq;
         }
         if folded > 0 { Outcome::Changed } else { Outcome::Unchanged }
@@ -396,7 +374,6 @@ struct Watch {
 }
 
 impl Watch {
-    /// gen3 `answered`: discharge when `still_owed` clears; an unread pending view is not a discharge.
     fn discharge(&self, aid: &str, target: &str, sender: &str) -> Discharge {
         let (record, owed) = (Arc::clone(&self.record), self.owed.clone());
         let (aid, target, sender) = (aid.to_string(), target.to_string(), sender.to_string());
@@ -434,7 +411,6 @@ impl Body for Watch {
                 .collect();
             (rows, wake)
         };
-        // The next due, capped at the pump cadence (gen3 evaluated the subscription every pass).
         let until = wake.map_or(k.poll_s, |w| (w - now).min(k.poll_s).max(0.0));
         ctx.wake_in(crate::clock::safe_duration_secs(until + 0.001));
         let mut failed = Vec::new();
@@ -467,8 +443,48 @@ impl Body for Watch {
     }
 }
 
-/// gen3 `dm`: the one DM line; `late_read` and already-answered asks are counted, never sent; an undelivered DM
-/// is a `Retry` (gen3's default 60 s re-arm).
+fn is_limit_cause(cause: &str) -> bool {
+    let low = cause.to_ascii_lowercase();
+    low.contains("request over its cap")
+        || low.contains("429")
+        || low.contains("rate limit")
+        || low.contains("rate_limit")
+        || low.contains("usage limit")
+        || low.contains("quota")
+        || low.contains("too many requests")
+        || low.contains("resource_exhausted")
+}
+
+/// Skip outbound DMs for seats already paused/held on purpose or at their rate/proxy/dialog limit
+/// (the same send-state readings surfaced by `fleet chat pending`).
+fn paused_or_at_limit(rec: &Record, target: &str, refused_min: u64) -> Option<String> {
+    let low = target.to_lowercase();
+    if let Some(mem) = rec.state.send.get(&low) {
+        if let Some(rested) = mem.rested.as_deref().filter(|s| !s.is_empty()) {
+            return Some(format!("not sent: @{target} is paused/held ({rested})"));
+        }
+    }
+    if let Some(why) = rec.dialog.get(&low) {
+        return Some(format!("not sent: @{target} is at its limit (dialog: {why})"));
+    }
+    if let Some(ref_run) = rec.state.send.get(&low).and_then(|m| m.refused.as_ref()) {
+        if ref_run.held + ref_run.failed >= refused_min {
+            if ref_run.held > 0 {
+                let why = if ref_run.gates.is_empty() {
+                    format!("{} refused by fleet's proxy gate", ref_run.held)
+                } else {
+                    format!("{} refused by fleet's proxy gate ({})", ref_run.held, ref_run.gates.join(", "))
+                };
+                return Some(format!("not sent: @{target} is at its limit ({why})"));
+            }
+            if let Some(cause) = ref_run.cause.as_deref().filter(|c| is_limit_cause(c)) {
+                return Some(format!("not sent: @{target} is at its limit ({cause})"));
+            }
+        }
+    }
+    None
+}
+
 fn dm(
     record: &Arc<Mutex<Record>>,
     owed: &Option<Owed>,
@@ -490,6 +506,7 @@ fn dm(
     );
     let n = a["n"].as_u64().unwrap_or(0) as u32;
     let now = secs(now_system_time());
+    let refused_min = knobs(root).config.refused_min;
     let (text, word) = {
         let p = hold(record);
         let Some(rec) = p.state.asks.get(&ask) else {
@@ -498,6 +515,9 @@ fn dm(
         let (got, why) = still_owed(&p.state, owed, &seat, &ask, &target);
         if got.is_none() && why.is_none() {
             return Answer::Done(format!("not sent: @{target} answered or acked it"));
+        }
+        if let Some(skip) = paused_or_at_limit(&p, &target, refused_min) {
+            return Answer::Done(skip);
         }
         let word = match got.as_deref() {
             Some("sent") => "SENT-not-SEEN".to_string(),
@@ -508,12 +528,10 @@ fn dm(
                 why.clone().or(got.clone()).unwrap_or_default()
             ),
         };
-        let live = live_state(&p.state, &target, now, last_rows, knobs(root).config.refused_min);
+        let live = live_state(&p.state, &target, now, last_rows, refused_min);
         let text = outbound_dm_text(rec, &target, &word, &age_m_hm(now - rec.at), &live, n);
         (text, word)
     };
-    // gen3's `Reused` arm collapses here: the keyed machine row already on disk answers Ok, and the obligation
-    // is idempotent, so a re-run writes nothing new either way.
     match tell(&seat, &text, &format!("bones/{}", b.id)) {
         Ok(()) => Answer::Done(format!("DMed @{seat}: @{target} {word}")),
         Err(why) => Answer::Retry {
@@ -530,8 +548,6 @@ pub struct Outbound {
 }
 
 impl Outbound {
-    /// `send_reader` (gen3 outbound.py:371): the CANNOT SEND or HELD clause for `seat`, None when it reads neither.
-    /// Bind with `fleetd_chat::pending::bind_send_state`.
     pub fn send_reader(&self) -> SendReader {
         let (record, root) = (Arc::clone(&self.record), self.root.clone());
         Arc::new(move |seat: &str| {
@@ -544,9 +560,6 @@ impl Outbound {
     }
 }
 
-/// Mount the trio on `bones` (gen3 `mount(kernel, owed)`): the remedy first — gen3's `obligate` refuses an
-/// obligation naming an unmounted remedy — then the projection, then the subscription. `tell` is duty 9's keyed
-/// machine DM (`landtell::bones`); `pending_inputs` are the chat-store directories the discharge re-reads.
 pub fn mount(
     bones: &Bones,
     owed: Option<Owed>,

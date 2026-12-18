@@ -1,8 +1,3 @@
-// The padded-sha check, measured where it is free: in the caller's own checkout, by the process already running there.
-// fleetd used to run up to eight git processes in the caller's tree inside each post and meld call (11-15: every `meld agree`
-// carries a TIP); it now reads what this process found (client.shas) and runs none. Moved from fleetd/chatread/parts/shaguard.py
-// (`tokens`, `_patch_tokens`, `_current_patch_ids`, `_nearest`, `findings`), whose laws stand: say only what was measured,
-// 40-hex only, and every git trouble folds to silence.
 package main
 
 import (

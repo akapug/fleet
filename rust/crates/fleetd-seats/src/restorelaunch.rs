@@ -1,13 +1,3 @@
-//! `fleet seat restore-launch [--nul] [--cli PROGRAM] -- <argv>` and its keyless op `seat.restore` (gen3
-//! fleetd/seats/restorelaunch.py, ops.py `restore`): the entry shims' one question (`claude_shim.sh` for claude,
-//! `vendor_shim.sh` for the vendor CLIs). A `claude --resume <session>` no fleet start made (Orca
-//! restoring a pane after a boot, or a person typing it) asks here before it runs, and so does a vendor CLI Orca resumes by
-//! its own name and resume flag (`--cli agy -- --conversation ID`, `--cli devin -- --resume ID`, `--cli grok -- --resume
-//! ID`, `--cli opencode -- --session ID`, `--cli pi -- --session <transcript path>`: Orca's resume table, 12-09), which
-//! answers only that program's family's vendor seats (see [`vendor_holders`]). The answer is one word a line on stdout, or each word NUL-terminated with
-//! `--nul` first, which the shim asks for and reads NUL-delimited (the client frames both doors, client/cmd/fleet/seat.go
-//! `restoreLaunchEnd`):
-//!
 //! * the session is ONE claude seat's own (its record's `session`) and that seat runs nowhere: the words that start THAT
 //!   seat in THIS pane, `/bin/sh -c "cd <its folder> && <line>"`, where the line is exactly the start
 //!   `fleet seat relaunch <seat> --dry-run` plans (its config home, name, key, carry, `seat.env` words, settings, model,
@@ -38,13 +28,10 @@ use serde_json::{Map, Value};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
-/// The keyless op (gen3 ops.py `"seat.restore": Handler(restore, fields=("words",), authenticated=False)`).
 pub(super) const OP: &str = "seat.restore";
 
 const USAGE: &str = "usage: fleet seat restore-launch [--nul] [--cli PROGRAM] -- <argv>\n  the entry shim's question for a `claude --resume SID` (or, with --cli, a vendor CLI's own resume of SID) no fleet\n  start made: prints the start of the seat that owns SID, in this pane (one word per line; each NUL-terminated with\n  --nul), or nothing when the words run as typed. Read-only.";
 
-/// The exit code that tells the shim to start nothing: any other non-zero code is fleet not answering, which runs as typed
-/// (gen3 restorelaunch.py `REFUSED`; the shim's `case 3`).
 pub(super) const REFUSED: i32 = 3;
 
 /// The one caller-environment name the answer reads: the asking shell's config home, compared with the record's.
@@ -86,7 +73,6 @@ fn refused(text: String) -> CliAnswer {
     CliAnswer::refuse(REFUSED, text)
 }
 
-/// gen3 restorelaunch.py `serve` over gen5's start.
 fn answer(duty: &SeatsDuty, args: &[String], env: Option<&Map<String, Value>>) -> CliAnswer {
     let (nul, args) = match args.split_first() {
         Some((first, rest)) if first == "--nul" => (true, rest),
@@ -114,7 +100,6 @@ fn answer(duty: &SeatsDuty, args: &[String], env: Option<&Map<String, Value>>) -
     let records = names.into_iter().filter_map(|seat| register.get_map(&seat).ok().flatten().map(|record| (seat, record)));
     let found: Vec<(String, Map<String, Value>)> = match cli {
         Some(program) => vendor_holders(records, program, &asked),
-        // gen3 `holders`: every claude seat whose own record names the session now.
         None => records.filter(|(_, record)| {
             let claude = record.get("harness").and_then(Value::as_str).is_some_and(|h| CLAUDE_HARNESSES.contains(&h));
             claude && record.get("session").and_then(Value::as_str) == Some(asked.as_str())
@@ -144,23 +129,18 @@ fn answer(duty: &SeatsDuty, args: &[String], env: Option<&Map<String, Value>>) -
     let Some(cwd) = ["worktree", "repo"].iter().find_map(|k| record.get(*k).and_then(Value::as_str).filter(|s| !s.is_empty())).map(PathBuf::from) else {
         return refused(format!("{say} is seat {seat}'s, and its record names no folder (worktree or repo) to start it in; nothing started: `fleet seat relaunch {seat} --cwd DIR` starts it"));
     };
-    // A resting seat starts quiet: a first turn is a wake that spends (relaunch's --keep-rest, gen3 verbs.py:4172-4184).
     let mut turn = BTreeMap::new();
     if rested.is_some() { turn.insert("--no-first-turn", ""); }
     let start = match build_relaunch_start(duty, seat, record, &cwd, Some(&session), None, &turn, false) {
         Ok(start) => start,
         Err(err) => return refused(format!("{say} is seat {seat}'s, and its start did not build ({err}); nothing started, so it never comes up bare: `fleet seat relaunch {seat}` names why")),
     };
-    // The exec this answer feeds is a real start, so it carries the MCP launch projection as gen3's `fleet launch --seat` did.
     let start = match project_mcp(duty, seat, record, start, true) {
         Ok(start) => start,
         Err(err) => return refused(format!("{say} is seat {seat}'s, and its MCP preparation refused ({err}); nothing started, so it never comes up bare: `fleet seat relaunch {seat}` names why")),
     };
     // claude finds a session only under the project folder of the cwd it starts in: the seat's own folder, not the pane's.
-    let line = match start.line(None) {
-        Ok(line) => line,
-        Err(err) => return refused(format!("{say}: seat {seat}'s start did not read ({err}); nothing started")),
-    };
+    let line = start.line();
     let argv = vec!["/bin/sh".to_owned(), "-c".to_owned(), format!("cd {} && {}", crate::recipe::quote(&start.cwd), line)];
     if argv.iter().any(|w| w.contains('\0') || (!nul && w.contains('\n'))) {
         return refused(format!("{say}: seat {seat}'s start has an unrepresentable character; nothing started"));
@@ -184,12 +164,10 @@ fn answer(duty: &SeatsDuty, args: &[String], env: Option<&Map<String, Value>>) -
     out
 }
 
-/// A vendor CLI's own resume words (Orca's resume table, read 12-09 from its bundle: `agy --conversation ID`, `devin
-/// --resume ID`, `grok --resume ID`, `opencode --session ID`, `pi --session <transcript path>`; fleet's own starts spell
-/// devin's `-r ID`): the value its resume flag names, whatever the family, since the seat it must name is matched by its
-/// family and its record's session in [`vendor_holders`]. A print run is no pane's session (devin, grok and agy take
-/// `-p`/`--print`), so it names none. Vendor ids are not claude's UUIDs (devin's are words, `rainy-juice`), so any value
-/// that is not a flag is read.
+/// A vendor CLI's own resume words: the value its resume flag names, whatever the family, since the seat it must
+/// name is matched by its family and its record's session in [`vendor_holders`]. A print run is no pane's session
+/// (devin, grok and agy take `-p`/`--print`), so it names none. Vendor ids are not claude's UUIDs (devin's are
+/// words, `rainy-juice`), so any value that is not a flag is read.
 pub(crate) fn vendor_session_of(words: &[String]) -> crate::lifecycle::ShimQuestion {
     const FLAGS: [&str; 4] = ["--conversation", "--session", "--resume", "-r"];
     let (mut session, mut other, mut at) = (None, Vec::new(), 0);
@@ -224,7 +202,7 @@ fn vendor_holders(records: impl Iterator<Item = (String, Map<String, Value>)>, p
     ids.extend(transcript_session(asked));
     records.filter(|(_, record)| {
         record.get("harness").and_then(Value::as_str) == Some(crate::recipe::VENDOR_CLI)
-            && crate::recipe::family_of(record).is_some_and(|f| f.cli == Some(program) || f.name == program)
+            && crate::recipe::program_row(record).is_some_and(|f| f.cli == Some(program) || f.name == program)
             && record.get("session").and_then(Value::as_str).is_some_and(|s| ids.iter().any(|id| id == s))
     }).collect()
 }
@@ -234,10 +212,6 @@ fn vendor_holders(records: impl Iterator<Item = (String, Map<String, Value>)>, p
 fn transcript_session(path: &str) -> Option<String> {
     if !path.starts_with('/') { return None; }
     use std::io::Read;
-    // Its head only (a pi transcript runs to megabytes): opened without following a final link and non-blocking, so a
-    // FIFO named in its place never hangs the answer, and read only when it is a regular file.
-    // A transcript that does not read names no session here: the words run as typed, as for any value no record names.
-    // fail-open-allow: an unread transcript is no seat's session (the bare id still asks); gen3 restorelaunch.py likewise
     let file = fleetd_infra::fs::open_no_follow(std::path::Path::new(path), std::fs::OpenOptions::new().read(true), true).ok()?;
     if !file.metadata().is_ok_and(|m| m.is_file()) { return None; }
     let mut head = Vec::new();
@@ -249,14 +223,7 @@ fn transcript_session(path: &str) -> Option<String> {
         .flatten()
 }
 
-/// Why a claude process holds `session` by its own argv (`--resume SID`, `--resume=SID` or `-r SID`, anywhere among its
-/// words), or None. 12-09 live: Orca restored one worker seat's pane at boot as a BARE claude (pid 30648, its argv
-/// `<versions>/2.1.340 --plugin-dir ... --effort high --resume <sid>`), with no seat name and no hook-filed session, so
-/// neither the census's seat nor its session named it and restore-launch would have opened the session twice. A row whose
-/// program is a shell is the claude entry shim itself (a script's comm is its file name, `claude`): it wraps the process
-/// asking this question and holds nothing. FAIL CLOSED: an argv that does not read (other than the process having ended
-/// since the census) is a holder, since unread it could be one. A print run is not an interactive holder (`session_of`
-/// reads none for it), as gen3 skips a headless row.
+/// Why a claude process holds `session` by its own argv (`--resume SID`, `--resume=SID` or `-r SID`, anywhere among its words), or None.
 fn resumes_by_argv(proc_root: &std::path::Path, census: &crate::census::Census, session: &str) -> Option<String> {
     census.rows.iter().filter(|r| r.kind == crate::census::Kind::Anthropic && !r.headless).find_map(|row| {
         // A hook-backed current session supersedes the launch-time argv: an in-pane /resume keeps the process.
@@ -264,7 +231,7 @@ fn resumes_by_argv(proc_root: &std::path::Path, census: &crate::census::Census, 
         let dir = proc_root.join(row.pid.to_string());
         if let Ok(exe) = std::fs::read_link(dir.join("exe")) {
             let program = exe.file_name().and_then(|n| n.to_str()).unwrap_or("");
-            if crate::census::SHELL_COMMS.contains(&program.trim_end_matches(" (deleted)")) { return None; }
+            if crate::census::SHELL_COMMS.contains(&program.trim_end_matches(crate::harnessver::DELETED)) { return None; }
         }
         let raw = match fleetd_infra::fs::read_no_follow(&dir.join("cmdline"), 1024 * 1024, false) {
             Ok((raw, _)) => raw,
@@ -281,8 +248,6 @@ fn resumes_by_argv(proc_root: &std::path::Path, census: &crate::census::Census, 
 /// ESRCH: /proc answers it for a process that ended while its entry was read.
 const fn libc_esrch() -> i32 { 3 }
 
-/// Why the seat or its session runs now, by one census walk (gen3 `running`): a live main of the seat, a process holding
-/// the session, or a census that did not read whole (a start beside a live one is never risked on an UNKNOWN).
 fn running(duty: &SeatsDuty, seat: &str, record: &Map<String, Value>, session: &str) -> Option<String> {
     let census = duty.walk_census();
     if let Some(row) = census.rows.iter().find(|r| !r.child && !r.headless && r.session.as_deref() == Some(session)) {

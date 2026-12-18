@@ -1,20 +1,3 @@
-//! The front's own key: the administrator's, minted on a cold root and enrolled in the identity store (gen3
-//! fleetd/compose.py `_identity`, fleetd/storage.py `Store.bootstrap`, fleetd/seatauth.py `mint_key_file`,
-//! `check_private`). A staging fleet, the readiness probe and every script that acts as the resident sign with it; a
-//! front started from an empty home that never writes and enrols it is a fleet nobody can administer.
-//!
-//! What gen3 writes, measured by running its own front on an empty home (fab job_912cf7140ca432d3c935c7d3, gen3 release
-//! 30ff2f69e539): `<state root>/admin-key.json`, mode 0600, fleet's `<seat>.json` shape `{"seed_hex": 128 hex (a 64-byte
-//! master), "public_key_hex": 64 hex, "created_at": unix seconds}`, the public half derived as every fleet key is
-//! (`keysig.dregg_seed_key(master, "dregg/0")`, then Ed25519), then bound in the store to one seatless principal
-//! labelled `admin` holding every capability (`compose.py:94-96`: `store.bootstrap(capabilities=list(CAPABILITIES),
-//! identity=(public, ADMIN_NAME))`).
-//!
-//! Cold or warm is the store's answer (`Store.is_bootstrapped`), asked before gen3's export is imported: warm, the key
-//! must be a private regular file of this uid or the front refuses to start; cold, a private key the export just
-//! enrolled is gen3's own administrator and is kept, and otherwise the key is minted (a file left by a start that died
-//! between the mint and the enrolment is replaced, as gen3's `O_TRUNC` replaces it) and enrolled. One others can read is
-//! refused, never written over: gen3 would truncate it in place and keep its mode.
 
 use fleetd_infra::crypto::{dregg_seed_key, ed25519_public_key, hex_encode, random_bytes, SDK_KEY_PATH};
 use fleetd_infra::fs::{replace_atomic, ReplaceError, ReplaceOptions};
@@ -25,14 +8,10 @@ use std::io;
 use std::os::unix::fs::{FileTypeExt, MetadataExt};
 use std::path::Path;
 
-/// The administrator's key file beneath the state root: the name every client derives (gen3 routes.json
-/// `services.fleetd.key_file`, fleetd/seatclient.py `ADMIN_KEY_FILE`). The protocol's name, so not a setting.
 pub const ADMIN_KEY_FILE: &str = "admin-key.json";
 
-/// The first administrator's label (gen3 compose.py `ADMIN_NAME`): a person, not a seat.
 pub const ADMIN_NAME: &str = "admin";
 
-/// The master seed's bytes (gen3 seatauth.py `mint_key_file`: `secrets.token_bytes(64)`; keysig's master is 64 bytes).
 const MASTER_BYTES: usize = 64;
 
 /// The mode the key file is written with: the front's uid alone reads it.
@@ -119,7 +98,6 @@ fn mint(path: &Path) -> Result<String, String> {
     }
 }
 
-/// gen3 seatauth.py `check_private`: a non-empty regular file of this uid that no one else can read or write.
 fn check_private(path: &Path) -> Result<(), String> {
     let meta = std::fs::symlink_metadata(path)
         .map_err(|e| format!("admin key missing or unreadable: {ADMIN_KEY_FILE}: {e}"))?;

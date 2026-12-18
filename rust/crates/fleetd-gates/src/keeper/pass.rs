@@ -30,7 +30,6 @@ const JOB_OUTPUT_CAP: usize = 16 * 1024 * 1024;
 const UNSUBMITTED_RETRIES: usize = 2;
 const FLAKE_BASE_PATIENCE: &str = "tasks.trunk_keeper.flake_base_patience_s";
 
-/// gen3 3546546aa62f `base_bounded`: caps every host-flake base submission to `FLAKE_BASE_PATIENCE` from now.
 struct BaseBoundedRunner<'a> {
     inner: &'a dyn JobRunner,
     deadline: Instant,
@@ -277,7 +276,6 @@ fn split_env_argv(argv: &[String]) -> Option<SplitArgv<'_>> {
 
 // --------------------------------------------------------------------------- suite discovery & answer parsing
 
-/// gen3 `land/keeper.py modules_at`: `{needs: [module]}` read from git at `sha`, never touching the worktree.
 pub(crate) fn modules_at(top: &Path, sha: &str, conf: &Conf) -> Result<NeedGroups, String> {
     let bound = git_bound(conf);
     let mut listed: Vec<String> = conf.modules.iter().filter(|m| m.as_str() != "suite").cloned().collect();
@@ -294,7 +292,6 @@ pub(crate) fn modules_at(top: &Path, sha: &str, conf: &Conf) -> Result<NeedGroup
             .collect();
         listed.sort();
         listed.dedup();
-        // A gen5 tree (a Rust and Go workspace, no Python test module): its whole suite is scripts/land's gate.
         if listed.is_empty() && landgate::holds(top, sha, bound)? {
             return Ok(vec![(Vec::new(), vec![landgate::MODULE.to_owned()])]);
         }
@@ -350,8 +347,6 @@ fn job_of(text: &str) -> Option<String> {
     re.captures(text).map(|c| c[1].to_owned())
 }
 
-/// Gen3 job_of/terminal_of: only the final native --json record for the first
-/// client job is custody. Neither a body line nor a different job proves it ended.
 fn terminal_of(text: &str, job: Option<&str>) -> Option<Value> {
     let id = job?;
     let end = text.lines().rev().filter(|line| line.starts_with('{'))
@@ -378,21 +373,14 @@ fn refusal_of(text: &str) -> Option<String> {
     Some(stripped.trim().to_owned())
 }
 
-/// gen3 land/keeper.py KEY_CONFLICT: fabd's refusal of a key it already holds for another request
-/// (fabd/server.py `_existing_op`), and the `fab: key K` / `fab: source: uploading ` lines its text carries.
 const KEY_CONFLICT: &str = "PAYLOAD_CONFLICT";
 const UPLOADED: &str = "fab: source: uploading ";
 
-/// gen3 key_of: the key the job's client sent (its last `fab: key K` line), else None.
 fn key_of(text: &str) -> Option<String> {
     let re = Regex::new(r"(?m)^fab: key (\S+)").ok()?;
     re.captures_iter(text).last().map(|c| c[1].to_owned())
 }
 
-/// gen3 conflict_field: what differed between two requests under one keeper key. `request_key` digests every word the
-/// keeper sends, so a PAYLOAD_CONFLICT names a field the fab client derives from the checkout: a client that uploaded
-/// the source shipped a commit fabd did not hold (a shallow checkout's snapshot, or a commit only `top` holds), and a
-/// shallow `top` says so itself; anything else names the derived fields, never a guess.
 fn conflict_field(text: &str, top: &Path, conf: &Conf) -> String {
     if text.lines().any(|l| l.starts_with(UPLOADED)) {
         return format!(
@@ -433,9 +421,6 @@ pub(crate) struct JudgeSeen {
     pub red: BTreeSet<String>,
     pub raw_red: BTreeSet<String>,
     pub flaky: BTreeSet<String>,
-    /// gen3 4e405cd69925: one entry per module red in its part's run and green when its job ran it again alone,
-    /// naming the colliding modules (keeper::flakes::part_contention) - a contention event, filed as one thread per
-    /// colliding module pair, never one per test per commit.
     pub contention: Vec<Value>,
     pub unread: BTreeSet<String>,
     pub ran_unread: BTreeSet<String>,
@@ -444,12 +429,8 @@ pub(crate) struct JudgeSeen {
     pub confirm_nodes: BTreeMap<String, String>,
     pub module_red: BTreeSet<String>,
     pub watchdog: BTreeSet<String>,
-    /// gen3 9c65b35dd82f: split modules whose single piece hit the watchdog cleanly (`{module: piece}`) and modules
-    /// whose piece-scoped independent rerun passed cleanly with accounted outcomes.
     pub watchdog_pieces: BTreeMap<String, String>,
     pub selected_passes: BTreeSet<String>,
-    /// gen3 c5b8731c65a3: modules one job ran as pieces, and modules whose own retry in that job failed the same named
-    /// tests again. Both together mean the red is the test's, never the host's.
     pub split: BTreeSet<String>,
     pub reproduced: BTreeSet<String>,
     pub unloaded: BTreeSet<String>,
@@ -460,16 +441,10 @@ pub(crate) struct JudgeSeen {
     pub jobs: Vec<String>,
     pub blocked: Vec<Value>,
     pub diagnostics: BTreeMap<String, String>,
-    /// gen3 dcfcb6566d43 judge_once `signatures`: the exception lines each red module's run ended with (the job body's
-    /// `signatures`), which `code_breaks` reads across hosts.
     pub signatures: BTreeMap<String, Vec<String>>,
     pub isolated_home: Option<bool>,
     pub samples: Vec<Value>,
-    /// Reds no alone re-run read (a clippy, check or Go item on the gen5 suite): red on one run's word, never published
-    /// as "confirmed alone".
     pub first_sight: BTreeSet<String>,
-    /// The runs this reading rests on, each {role, job, node, isolation, cached} as fab reports it (the gen5 suite's
-    /// first run and its confirm), so a verdict names where each read happened.
     pub runs: Vec<Value>,
     pair_base: Option<Box<JudgeSeen>>,
     skipped: BTreeSet<String>,
@@ -516,7 +491,6 @@ impl JudgeSeen {
                     if obj_bool(row, "outcomes") && rc == Some(0) && first.is_empty() {
                         self.passed.insert(m.clone(), str_set(row, "passed"));
                     }
-                    // 894f9147038f: whole, isolated, fully accounted and reproduced *identically*.
                     let empty = |key: &str| row.get(key).is_none_or(|v| v.as_array().is_some_and(Vec::is_empty));
                     if rc != Some(0) && rc != Some(-9) && confirm.is_some_and(|c| c != 0 && c != -9) && obj_bool(row, "outcomes")
                         && !first.is_empty() && first == again
@@ -629,10 +603,7 @@ pub(crate) struct JudgeOpts<'a> {
     pub pair: Option<&'a str>,
     pub alone: bool,
     pub now: f64,
-    /// gen3 `keeper_flakes.raw_host_history`: the record's (module, raw host) host-flake observations, so a module the
-    /// record holds red on another host is red on two or more hosts and never settled as one host's flake.
     pub flake_history: Vec<(String, String)>,
-    /// gen3 3546546aa62f: prior judged/baseline ancestor SHA checked on the raw host before settling a disagreement.
     pub host_flake_base: Option<&'a str>,
     /// A reread never schedules a third wave. A proven independent first reading skips only its raw job.
     pub again: bool,
@@ -641,9 +612,6 @@ pub(crate) struct JudgeOpts<'a> {
     pub custody: Option<CustodyPlans<'a>>,
 }
 
-/// gen3 c5b8731c65a3 `keeper_flakes.raw_host_history`, read over the record's kept host-flake events: every
-/// (module, raw host) pair the record names a module red on inside `tasks.trunk_keeper.flake_window_s` before `now`
-/// (an event with no numeric `at`, or outside the window, is no history: gen3 reads the kept window only).
 fn flake_history(state: &Map<String, Value>, window_s: f64, now: f64) -> Vec<(String, String)> {
     let mut out = Vec::new();
     let named = |v: Option<&Value>| {
@@ -670,8 +638,6 @@ fn flake_history(state: &Map<String, Value>, window_s: f64, now: f64) -> Vec<(St
     out
 }
 
-/// gen3 c5b8731c65a3 `deterministic_words`: why a red the other host passed stays RED, in one line: it reproduces split
-/// from its module, it is red on two or more hosts, or neither.
 fn deterministic_words(raw: &str, other: &str, split: bool, elsewhere: &[String]) -> String {
     let mut said: Vec<String> = Vec::new();
     if split {
@@ -717,8 +683,6 @@ fn execute_requests(
             seen.unread.extend(req.modules.iter().cloned());
             continue;
         };
-        // gen3 judge_once: a request that placed nothing goes again as it is. A job that ended without a reading needs a
-        // key of its own, or fabd answers with that same ended job; one not proven ended keeps its key and is reattached.
         for (limit, pred, word) in [
             (UNSUBMITTED_RETRIES as i64, unsubmitted_of as fn(&str, i32) -> bool, None),
             (conf.cancelled_retries, cancelled_retry, Some("resubmit")),
@@ -752,7 +716,6 @@ fn execute_requests(
                 seen.unread.insert(m.clone());
                 seen.refused_mods.insert(m.clone());
             }
-            // gen3 judge_once: a PAYLOAD_CONFLICT is a key-conflict block naming the key and the differing field.
             let key_conflict = why.starts_with(KEY_CONFLICT);
             let mut block = json!({"needs": req.part.needs, "modules": req.modules, "why": why});
             if key_conflict {
@@ -832,8 +795,6 @@ fn execute_requests(
                 if row.get("watchdog").and_then(Value::as_bool) == Some(true) {
                     seen.watchdog.insert(m.clone());
                 }
-                // gen3 c5b8731c65a3 judge_once: a module this job ran as pieces, and a module whose own retry in this job
-                // failed the same named tests again (a watchdog-skipped confirm is the alone job's, not the job's retry).
                 if row.get("pieces").and_then(Value::as_array).is_some_and(|p| !p.is_empty()) {
                     seen.split.insert(m.clone());
                 }
@@ -896,8 +857,6 @@ pub(crate) fn module_of<'a>(test_id: &str, modules: &'a [String]) -> Option<&'a 
         .max_by_key(|m| m.len())
 }
 
-/// gen3 800161b019 `timed_out_under_load`: modules whose raw run died at its watchdog after at least `factor`
-/// times its recorded wall and passed whole alone on another host are held unread (never red, never flaky).
 fn timed_out_under_load(
     seen: &JudgeSeen,
     confirm_nodes: &BTreeMap<String, String>,
@@ -1049,8 +1008,6 @@ pub(crate) fn judge_with(
             let confirm_reqs = plan_with_custody(&confirm_groups, &confirm_ask)?;
             let mut conf_seen = JudgeSeen::default();
             execute_requests(&confirm_reqs, conf, runner, walls, opts.now, &confirm_ask, &ambient, &mut conf_seen, top, deadline);
-            // gen3 dcfcb6566d43: a red no confirm read (never placed, cancelled, unread) whose error reached modules on
-            // tasks.trunk_keeper.code_signature_hosts or more hosts is one code break, red wherever it ran.
             let broke = code_breaks(&seen, &conf_seen, &red_mods, conf.code_signature_hosts);
             if settle && tag == "judge" && !opts.again {
                 let eligible: Vec<_> = conf_seen.accounted_red.keys().filter(|m| seen.module_red.contains(*m)).cloned().collect();
@@ -1080,9 +1037,6 @@ pub(crate) fn judge_with(
                 seen.ran_unread.insert(m.clone());
                 seen.host_issues.insert(m.clone(), why.clone());
             }
-            // gen3 c5b8731c65a3: neither signature settles a red that is the test's and not a host's: one its retry in the
-            // job reproduced in a module the raw run ran as pieces, or one the record holds red on another host. Each stays
-            // RED and says which; no settlement is spent on it.
             let shape: BTreeSet<String> = seen.split.iter().filter(|m| seen.reproduced.contains(*m)).cloned().collect();
             let mut elsewhere: BTreeMap<String, Vec<String>> = BTreeMap::new();
             for (mod_, host) in &opts.flake_history {
@@ -1152,7 +1106,6 @@ pub(crate) fn judge_with(
             let mut kept_by_break = BTreeSet::new();
             let mut confirmed = BTreeSet::new();
             let mut flaky_mods: BTreeMap<String, Vec<String>> = BTreeMap::new();
-            // gen3 9c65b35dd82f: settle watchdogged split pieces from their piece-scoped independent rerun.
             for m in pieces.keys() {
                 // The independent job spent this piece's retry. Neither a raw -9 nor
                 // an inconclusive confirm may put it back in the whole-module wave.
@@ -1248,9 +1201,6 @@ pub(crate) fn judge_with(
                 seen.ran_unread.remove(m);
             }
             if !flaky_mods.is_empty() {
-                // gen3 judge_once's `part_flaky` -> `keeper_flakes.part_contention`: the part's own record names the
-                // modules that ran beside each red one; gen5's job body reports no `ran` span yet, so the rows are
-                // empty and the key names the red module(s) alone - the shape gen3 files by when the record cannot.
                 for tests in flaky_mods.values_mut() {
                     tests.sort();
                 }
@@ -1259,8 +1209,6 @@ pub(crate) fn judge_with(
             }
         }
     }
-    // Gen3 reread_unread: one bounded wave for the union of raw, independent
-    // and timeout holds. A refused placement or a possibly live job is not retried.
     if opts.again || opts.alone || opts.hosts.is_some() || seen.ran_unread.is_empty() { return Ok(seen); }
     if let Some(mine) = reread_groups(groups, &seen.unread.iter().cloned().collect::<Vec<_>>(),
         &seen.ran_unread.iter().cloned().collect::<Vec<_>>(), &seen.refused_mods.iter().cloned().collect::<Vec<_>>()) {
@@ -1305,8 +1253,6 @@ pub(crate) fn judge_with(
     Ok(seen)
 }
 
-/// gen3 3546546aa62f `flake_base_failures`: run the base SHA's red modules alone on their raw host,
-/// bounded by `tasks.trunk_keeper.flake_base_patience_s` (`BaseBoundedRunner`); returns `(failed, read)`.
 #[allow(clippy::too_many_arguments)]
 fn flake_base_failures(
     top: &Path,
@@ -1397,10 +1343,6 @@ fn flake_base_failures(
     (failed, read)
 }
 
-/// gen3 dcfcb6566d43 `code_breaks`: {module: why} for each of `candidates` whose raw red raised a signature that red modules
-/// on `hosts_min` or more distinct hosts raised, over the raw run and its confirm (each module's signatures and node);
-/// empty while `hosts_min` is under 2. 12-04 22:35 PT pass 45e0cc5d: one AttributeError failed 2,496 modules on four
-/// hosts, yet 82 whose confirms a killed pass had cancelled were held "not independently confirmed" and main read UNKNOWN.
 fn code_breaks(seen: &JudgeSeen, again: &JudgeSeen, candidates: &BTreeSet<String>, hosts_min: i64) -> BTreeMap<String, String> {
     let mut out = BTreeMap::new();
     if hosts_min < 2 {
@@ -1486,12 +1428,6 @@ fn publish(
 
         let prev_sha = obj_str(&prev_judged, "sha").filter(|s| !s.is_empty());
         let moved = prev_sha.is_some_and(|s| s != tip);
-        // gen3 8d82c93317 (task/13763): the baseline is "the reds main already had", and a rewrite of main makes that
-        // false while nothing reset it -- publish took it only from the previous verdict, so a red that survived the
-        // rewrite stayed carried forever, never new, never routed, never paged. `merge-base --is-ancestor` answers 1
-        // for a genuine rewrite (comparable, and not an ancestor), 0 for a forward move, and anything else (128 for a
-        // tip the checkout does not hold, -1 for a timeout) when the ancestry cannot be read: both reset nothing,
-        // which is gen3's `except Unread: rewritten = False`.
         let rewritten = moved && {
             let prev = prev_sha.unwrap_or(tip);
             git::run(top, &["merge-base", "--is-ancestor", prev, tip], bound, &[]).code == 1
@@ -1620,7 +1556,6 @@ pub(crate) fn verdict_pass(
 ) -> Result<(Vec<String>, Map<String, Value>), String> {
     let Some(_guard) = try_pass_lock(state_dir, LOCK)? else { return busy_lock_answer(state_dir, LOCK); };
     let (mut lines, mut state) = verdict_inner(top, state_dir, conf, now, force, unit_timeout_s, runner)?;
-    // gen3 land/keeper.py main (--apply): chase once when main moved during the pass (follow=false so LOCK never loops).
     match chase(top, state_dir, conf, now, false, false, runner) {
         Ok((chased, _)) if !chased.is_empty() => {
             lines.extend(chased);
@@ -2021,8 +1956,6 @@ fn page_red(
     Ok((vec![line], next))
 }
 
-/// gen3 `land/keeper.py route_red`: first-verdict no-job fast path under non-blocking `ATTRIBUTE_LOCK`,
-/// followed by `page_red` for any unresolved reds.
 #[allow(clippy::too_many_arguments)]
 fn route_red(
     top: &Path,
@@ -2060,8 +1993,6 @@ fn blocker_key(needs: &[String], why: &str) -> String {
     hex_encode(&sha256(&[payload.as_bytes()]))[..12].to_owned()
 }
 
-/// gen3 `land/keeper.py route_blocked`: route placement refusals, host-evidence disagreements, and non-yielded
-/// abandoned passes once to `tasks.trunk_keeper.escalation_seat`, persisting `state.blockers` under `JUDGE_OWN`.
 fn route_blocked(
     project: &str,
     state_dir: &Path,
@@ -2199,8 +2130,6 @@ pub(crate) fn attribute_pass(
     Ok((lines, next))
 }
 
-/// Gen3 samehost.red_nodes. Older Gen5 verdicts put the raw node in module_nodes
-/// and ended deterministic issues with the classification instead of prefixing it.
 fn split_hosts(judged: &Map<String, Value>, wanted: &BTreeSet<String>) -> BTreeMap<String, String> {
     let mut hosts = BTreeMap::new();
     let Some(issues) = obj_map(judged, "host_issues") else { return hosts };
@@ -2358,9 +2287,6 @@ fn attribute_core(
                 };
                 red
             } else {
-                // gen3 fefcb8fa974e `red_at` -> Unprobed: a probe that does not read the test (its module unread, or red as a whole)
-                // makes the attribution UNKNOWN in the record, never a culprit guessed past it (a module red as a whole names no
-                // test, so its new red would read green here and the bisect would walk past the step that broke it).
                 let unprobed: Vec<&str> = seen.unread.iter().chain(seen.module_red.iter()).map(String::as_str).collect();
                 if !unprobed.is_empty() {
                     let why = format!("probe at {} did not read the new tests ({})", short(sha), unprobed.join(" "));
@@ -2411,8 +2337,6 @@ fn attribute_core(
     let mut known = landed_tips(top, &reference, bound, state_dir);
     known.insert(base_sha.to_owned());
     known.insert(judged_sha.to_owned());
-    // Gen3 94140a9386fd: every merge reads the same pre-attribution selection.
-    // A retry reuses the journaled evidence, including an empty selection.
     let selection = if by_step.is_empty() { None } else {
         Selection::read(top, judged_sha, bound).unwrap_or_else(|why| {
             lines.push(format!("keeper: learned edges unavailable: {why}"));
@@ -2523,7 +2447,6 @@ pub(crate) fn curing_pass(
     seat: &str,
     now: f64,
 ) -> Result<(Vec<String>, Map<String, Value>), String> {
-    // gen3 28f0146ef744: a curing reply takes RECORD_LOCK alone via `write_reply`, never ATTRIBUTE_LOCK.
     let bound = git_bound(conf);
     if !hex_sha_ok(cure_sha) {
         return Err("curing requires an in-flight commit SHA, not a revision expression".into());
@@ -2823,9 +2746,6 @@ mod watchdog_slow_x_tests {
         }
     }
 
-    /// gen3 9f5dea30a94e + 800161b019: a watchdog kill many times its recorded wall (`tasks.trunk_keeper.watchdog_slow_x`,
-    /// default 5) that passes whole alone on another node is held unread (`ran_unread`, never red and never flaky) with
-    /// the load-timeout diagnostic in `host_issues`, and `watchdog` never leaks into `to_map()`. Setting `0` disables the hold.
     #[test]
     fn a_watchdog_kill_under_load_that_passes_whole_elsewhere_is_held_not_red() {
         let (repo, sha) = temp_repo("held");
@@ -2883,10 +2803,6 @@ mod watchdog_slow_x_tests {
         let _ = std::fs::remove_dir_all(&repo);
     }
 
-    /// gen3 800161b019 (`reread_unread` after the hold): a module held as a timeout under load is read again in the same
-    /// pass, raw then alone as its first reading was, never left unread for the next pass. A reading again that passes
-    /// reads it green, its first raw red noted flaky; one that dies at its watchdog again stays held, named, and is read
-    /// no third time.
     #[test]
     fn a_module_held_as_a_timeout_under_load_is_read_again_in_the_same_pass() {
         let (repo, sha) = temp_repo("again");
@@ -2925,8 +2841,6 @@ mod watchdog_slow_x_tests {
         let _ = std::fs::remove_dir_all(&repo);
     }
 
-    /// gen3 9f5dea30a94e + 800161b019: the hold is narrow — near its recorded wall, with no recorded wall, reproduced alone,
-    /// or a named assertion red (even with watchdog set) are NOT held as timeouts under load.
     #[test]
     fn a_watchdog_hold_needs_the_slow_wall_the_pass_and_a_watchdog() {
         let (repo, sha) = temp_repo("narrow");

@@ -1,6 +1,3 @@
-// Copied from gen3 client/internal/fabd/waitmux.go (0709e5f81b, 6fc186f1a2, 302c356e23, and 6c482ae1cb's lead
-// reconnect), as go/kept-client/470-follow_wait_mux.patch restores it for the kept client: the fabclient binary
-// the land driver runs never had it, so each of its follows dialed a new gateway channel per job revision.
 package fabclient
 
 import (
@@ -19,16 +16,17 @@ import (
 // WaitMuxFeature is the exact hello capability required before sending the opener.
 const WaitMuxFeature = "job-wait-mux/1"
 
-// WaitMuxFollowFeature is the hello capability a per-follower stream also needs: fabd charges the stream's own
-// connection apart from its principal's count (fabd/waitmux.py FOLLOW_FEATURE). Without it a stream per waiting client
-// would hold one of the key's stream.max_connections_per_principal each, and a judging pass's followers would fill it
-// and refuse its submits (12-02 02:06Z), so FollowScope's waits stay legacy against a fabd that does not say it.
 const WaitMuxFollowFeature = "job-wait-mux-follow/1"
 
 const waitMuxOp = "job.wait.mux"
 
 // A post-hello wire refusal is an answer, not connection admission. In
 // particular it cannot trigger another negotiation that might select legacy.
+// The one exception is fabd refusing the read as full (connectionsFull: its
+// wait pool at the opener, the principal's count at a member wait), which
+// admitted nothing: followAnswered reads it as no answer within
+// client.follow_patience_s, as it does a full hello, and asks again after
+// reconnectDelay's jittered draw.
 type waitMuxAnswer struct{ *Refused }
 
 // EnableWaitMux opts a gateway Binding into one read-only wait stream for
@@ -183,7 +181,7 @@ func (m *waitMuxBinding) acquire(ctx context.Context) (*waitMuxStream, *callConn
 		}
 	}
 	negotiated, err := throughDrain(ctx, m.binding.Gateway, waitMuxOp, func() (*waitNegotiation, error) {
-		return routeCall(&m.binding, func(one *Binding) (*waitNegotiation, error) {
+		return routeCall(&m.binding, waitMuxOp, func(one *Binding) (*waitNegotiation, error) {
 			return negotiateWait(ctx, one, m.need)
 		})
 	})
@@ -249,7 +247,7 @@ func negotiateWait(ctx context.Context, b *Binding, need string) (*waitNegotiati
 	var unchanged *Unchanged
 	switch {
 	case errors.As(err, &refused):
-		return nil, waitMuxAnswer{refused}
+		return nil, waitMuxAnswer{refused} // a full one (fabd's wait pool) is no answer yet: followAnswered asks again
 	case errors.As(err, &unchanged):
 		return nil, waitMuxProtocol("unexpected unchanged opener reply")
 	case err != nil:

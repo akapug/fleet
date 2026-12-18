@@ -92,12 +92,6 @@ func cmdWorkflow(kind string, argv []string) int {
 	if _, ok := fields["repo"]; !ok {
 		fields["repo"] = binding.Repo
 	}
-	// A missing registered binding refuses on the server. No path discovery,
-	// self-grants, branch publication or credentials are performed by this client.
-	// trunk.declare is a read of fabd's own land target: the trunk is declared in the checkout's git config, which
-	// fleet's hop writes (fabd/routewrap.py trunk_declare); fabd answers --apply TRUNK_IN_CHECKOUT, naming that store.
-	// Forge mutations are not retried after a lost reply: the response is
-	// UNKNOWN, never another publication attempt. config.set owns trunk replay.
 	reply, err := fabd.Call(binding, proto.Request{Op: op, Fields: fields}, "", 0)
 	if err != nil {
 		code := classifyJobErr(err)
@@ -110,11 +104,6 @@ func cmdWorkflow(kind string, argv []string) int {
 	return 0
 }
 
-// deniedHint names, from the caller's own request, why a DENIED that carries no
-// detail was given. fabd's denial to a caller with no foothold in the project or
-// repo discloses nothing (tests/fabd/test_matrix_f.py), so a bare `REFUSED
-// DENIED:` read as a lost grant (11-27, `fab trunk declare --apply`); the client
-// says what it sent instead. A denial with a detail already says why: "".
 func deniedHint(err error, op string, fields map[string]any) string {
 	var ref *fabd.Refused
 	if !errors.As(err, &ref) || ref.Code != "DENIED" || strings.TrimSpace(ref.Detail) != "" {

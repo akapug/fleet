@@ -1,13 +1,3 @@
-//! `fleet q overrides` (gen3 fleetd/queue_pull.py `mount_overrides`: `OverrideSource`, `overrides_init`, `overrides_apply`):
-//! the forced moves past a missing proof, counted per act they overrode (`displaced_action`) and per door, with the last
-//! 50 moves, as gen3's one JSON line (`json.dumps(state, sort_keys=True, default=str)`).
-//!
-//! The record is gen3's: custody's `overrides` table in `<state root>/custody.sqlite` (fleetd/custody.py `_override` writes it;
-//! gen5's custody port, fleetd-tasks actuator.rs, deliberately has no force door, so it writes none). gen3's projection is a
-//! function of that record: its source re-reads it from the first row on every start. This reads it the same way, every
-//! row in id order, read-only. A record that is not there holds no forced move (gen3's open creates it empty). A record
-//! that is there and does not read answers rc 1 naming why, never the empty fold, which gen3 would have printed beside a
-//! source `why` only `fleet q sources` shows.
 
 use fleetd_infra::duty::CliAnswer;
 use fleetd_infra::pyjson::dumps_value;
@@ -16,13 +6,10 @@ use rusqlite::{Connection, OpenFlags};
 use serde_json::{json, Map, Value};
 use std::path::Path;
 
-/// gen3 `overrides_apply`'s `kept`.
 const KEPT: usize = 50;
 
-/// The custody record's file, beneath the state root gen3's composition opens it under (fleetd/compose.py).
 pub const RECORD: &str = "custody.sqlite";
 
-/// `fleet q overrides`: gen3's projection line over `db`; its words after the name are ignored, as gen3's query ignores them.
 pub fn serve(db: Option<&Path>) -> CliAnswer {
     let Some(db) = db else {
         return CliAnswer::refuse(1, "fleet q overrides: no custody record is bound on this front; nothing was read".into());
@@ -33,7 +20,6 @@ pub fn serve(db: Option<&Path>) -> CliAnswer {
     }
 }
 
-/// Every forced move, oldest first, each row's columns but `active` (gen3 `OverrideSource.poll`'s event data).
 fn rows(db: &Path) -> Result<Vec<Map<String, Value>>, String> {
     match std::fs::symlink_metadata(db) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
@@ -70,8 +56,6 @@ fn rows(db: &Path) -> Result<Vec<Map<String, Value>>, String> {
     Ok(out)
 }
 
-/// gen3 `overrides_init` then `overrides_apply` per row: `by_actuator` keyed by `str(displaced_action)` (`None` for a move
-/// that displaced no automatic act), `by_door`, and the last `KEPT` rows with their `at`.
 fn fold(rows: Vec<Map<String, Value>>) -> Value {
     let (mut by_actuator, mut by_door) = (Map::new(), Map::new());
     let bump = |m: &mut Map<String, Value>, k: String| {

@@ -1,5 +1,3 @@
-//! Floor-slope resident memory growth and bounded-cache fill gate (Gen3 `fleetd/floorslope.py` +
-//! `fleetd/bones/residents.py`, hotfixes `c57407c49026` + `ac3f56d6874b`).
 
 use crate::doctor::{Check, FAULT};
 use crate::py_g;
@@ -57,7 +55,6 @@ pub struct GrowthSample { pub pid: u32, pub start_ticks: u64, pub uptime_s: Opti
 #[derive(Clone, Debug, PartialEq)]
 pub struct UnitGrowth { pub mb_h: Option<f64>, pub smaps_mb_h: Option<f64>, pub span_s: f64, pub pid: u32, pub floors: usize, pub peak_mb: f64 }
 
-/// Fail-closed bounded-fill check (Gen3 `residents.py` `filling`, `ac3f56d6874b`).
 pub fn filling(settings: &GrowthSettings, census: Option<&HeapCensusWalk>, pid: u32, since: f64) -> Option<(String, u64, i64, i64)> {
     let c = census?;
     if c.pid != pid || c.since_prev.is_empty() || !since.is_finite() || (c.at as f64) < since { return None; }
@@ -71,7 +68,6 @@ pub fn filling(settings: &GrowthSettings, census: Option<&HeapCensusWalk>, pid: 
     Some((holder.clone(), size, cap, *grew))
 }
 
-/// Derive per-unit floor-slope RSS growth past warm-up (Gen3 `residents.py` `_growth`).
 pub fn derive_growth(ring: &[(f64, BTreeMap<String, GrowthSample>)], now: f64, settings: &GrowthSettings) -> BTreeMap<String, UnitGrowth> {
     let mut out = BTreeMap::new();
     let Some((_, latest)) = ring.last() else { return out; };
@@ -99,7 +95,6 @@ pub fn derive_growth(ring: &[(f64, BTreeMap<String, GrowthSample>)], now: f64, s
     out
 }
 
-/// Judge the hub's `resident memory growth` item with floor slopes and bounded-fill gating (Gen3 `residents.py` `items`).
 pub fn items(settings: &GrowthSettings, growth: Option<&BTreeMap<String, UnitGrowth>>, now: f64, census: Option<&HeapCensusWalk>) -> Vec<StackItem> {
     let Some(growth) = growth else { return Vec::new(); };
     let bar = format!("< {} MB/h", py_g(settings.mb_h));

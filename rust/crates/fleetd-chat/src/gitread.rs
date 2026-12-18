@@ -1,7 +1,3 @@
-//! One git read in a checkout the caller names (gen3 parts/shaguard.py `_git`): `git -C ROOT ARGS` with the ambient GIT_*
-//! selection scrubbed (gitident.scrub_git_env, keeping the discovery bounds), no system config, no optional locks, and five
-//! seconds to answer on the shared bounded runner (fleetd_infra::child). -> (exit code, stdout), or (None, empty) when git
-//! did not run or ran out of time. Read-only callers only: the meld quote rule's diff, the round pack's spans and stats.
 
 use std::process::Command;
 use std::time::Duration;

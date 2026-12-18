@@ -1,5 +1,3 @@
-//! Gen5 main's own steps, each read for land evidence (task/13713, the example-project timer).
-//!
 //! A declared native trunk-source change gives us a pinned tip. The explicitly adopted predecessor
 //! cache is updated first, for every tip, without another network read. Its acknowledged cursor and
 //! the one room summary are separate: settle, classify, save pending, post by key, then acknowledge.
@@ -26,13 +24,12 @@ use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 pub const MAIN_STEPS: &str = "timer:kernel:sub:main-steps";
-const ROOM: &str = "fleet-rebuild";
+const ROOM: &str = "fleet-main";
 
 /// Each `main_watch.*` setting's shipped default (fleetd-store shipped_fleet.json), read by `Conf::read`.
 pub mod defaults {
     pub const ENABLED: bool = true;
-    /// scripts/land's own default queue (LAND_QUEUE_DIR: `${XDG_STATE_HOME:-~/.local/state}/gen5-land`).
-    pub const LAND_QUEUES: &[&str] = &["~/.local/state/gen5-land"];
+    pub const LAND_QUEUES: &[&str] = &["~/.local/state/current-land"];
     /// Shipped default: empty; an estate subscribes specific seats to path globs in `main_watch.seat_paths`.
     pub const SEAT_PATHS: &[&str] = &[];
     pub const SETTLE_S: f64 = 60.0;
@@ -112,15 +109,20 @@ pub fn mainline(repo: &Path, cursor: &str, tip: &str, max_steps: usize, conf: &C
     Ok(steps)
 }
 
-/// This process's effective uid and gid, as the kernel shows them on /proc/self.
-fn me() -> Option<(u32, u32)> {
-    fs::metadata("/proc/self").ok().map(|m| (m.uid(), m.gid()))
+/// This process's effective uid and (on Linux) effective gid.
+fn me() -> (u32, Option<u32>) {
+    let uid = fleetd_infra::peer::effective_uid();
+    #[cfg(target_os = "linux")]
+    let gid = fs::metadata("/proc/self").ok().map(|m| m.gid());
+    #[cfg(not(target_os = "linux"))]
+    let gid = None;
+    (uid, gid)
 }
 
 /// Owned by this user and writable by no other user but this user's own group (scripts/land makes its queue under umask
 /// 002): a member of that group could forge a line, a foreign group or the world cannot.
-fn only_we_write(m: &fs::Metadata, me: (u32, u32)) -> bool {
-    m.uid() == me.0 && m.mode() & 0o002 == 0 && (m.mode() & 0o020 == 0 || m.gid() == me.1)
+fn only_we_write(m: &fs::Metadata, me: (u32, Option<u32>)) -> bool {
+    m.uid() == me.0 && m.mode() & 0o002 == 0 && (m.mode() & 0o020 == 0 || me.1.is_some_and(|g| m.gid() == g))
 }
 
 /// scripts/land's transcript names: `driver.<ticket>.<pid>.log`, `driver.pinned.<12 hex>.<pid>.log`, `driver.recovery.<pid>.log`.
@@ -246,7 +248,7 @@ fn transcript_pushes(f: File, size: u64, file_bytes: u64, dests: &BTreeSet<Strin
 /// Every (admitted tip, train head) a trusted driver transcript in `queues` names, from transcripts touched at or after
 /// `since` (newest first, within `main_watch.log_scan_bytes`). Positive hints only: no file proves a step was not landed.
 pub fn driver_pushes(queues: &[PathBuf], dests: &BTreeSet<String>, since: f64, file_bytes: u64, scan_bytes: u64) -> Vec<(String, String)> {
-    let Some(me) = me() else { return Vec::new() };
+    let me = me();
     let mut out = Vec::new();
     for queue in queues {
         let dir = queue.join("logs");
@@ -514,7 +516,7 @@ impl Sub {
     }
 
     fn pass(&mut self, dir: &Path, w: &Where, tip: &str, now: f64, ctx: &mut Ctx) -> Result<Outcome, String> {
-        let uid = me().ok_or("main-steps: cannot resolve process ownership")?.0;
+        let uid = fleetd_infra::peer::effective_uid();
         let source = crate::land::lander::common_gitdir(&w.repo).ok_or("main-steps: no measured git directory")?
             .canonicalize().map_err(|e| format!("main-steps: measured git directory: {e}"))?;
         let commands = Git::new(bound(&self.conf), ctx.job_budget_until);
@@ -522,7 +524,7 @@ impl Sub {
         let mut state = Handoff::open(dir, &commands, &origin, uid)?;
         let mut moved = state.mirror(&commands, &source, tip)?;
         if moved {
-            ctx.emit("main.steps.fetched", tip, json!({"tip": tip, "ref": "refs/gen5-main-watch/fetched"}));
+            ctx.emit("main.steps.fetched", tip, json!({"tip": tip, "ref": "refs/current-main-watch/fetched"}));
         }
         if let Some(p) = state.pending.take() {
             if p.to == state.cursor {

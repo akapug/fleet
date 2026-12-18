@@ -1,4 +1,3 @@
-// The job a following `fab test` holds, ended with its client (gen3 client/cmd/fabc/cancel.go; fabd/client.py HeldJob).
 package fabclient
 
 import (

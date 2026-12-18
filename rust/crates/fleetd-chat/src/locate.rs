@@ -1,8 +1,3 @@
-//! The one chat row each bare id names, across every live lane, read once for all the ids
-//! (fleetd/chatread/pendingview.py _locate_rows, _resolve_row, _all_lanes). Exact id wins; an unambiguous prefix of at
-//! least 4 characters resolves too; a string of digits shorter than the id a read prints is a row NUMBER and matches
-//! only exactly. Ambiguous or unknown is a sentence, never a guess, and a lane that could not be read withdraws the
-//! prefix shortcut and any claim of absence.
 
 use crate::readop::{py_exc_name, rooms};
 use crate::render::ID_SHOWN;
@@ -58,8 +53,6 @@ fn scan(store: &ChatStore, tids: &[String], numeric_prefixes: bool) -> (Hits, BT
         let prefixes: Vec<String> = hits.keys().filter(|t| t.len() >= 4 && (numeric_prefixes || !is_row_number(t))).cloned().collect();
         let asked: BTreeSet<String> = hits.keys().cloned().collect();
         for room in lanes {
-            // The row-id index answers which lane holds each id (rowindex.rs; gen3 roomindex.locate);
-            // a lane it cannot name falls back to the whole-lane read, which also (re)builds the index.
             match crate::rowindex::scan_room(store, &room, &asked, &prefixes) {
                 crate::rowindex::RoomScan::Covered { found, fault } => {
                     faults.extend(fault);

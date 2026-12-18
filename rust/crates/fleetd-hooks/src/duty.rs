@@ -1,10 +1,4 @@
 //! Duty 6 (`HooksDuty`) implementing [`fleetd_infra::duty::Duty`].
-//!
-//! Serves all Duty 6 handler ops in `ledger/routes-duty1.jsonl`:
-//! - `hook.policy` (also backing the `hook` transport frame in `fleetd-front`)
-//! - `hook.after` (call-ID idempotent: an answer made elsewhere, settled here; gen3's only sender was fleetd-rs)
-//! - `hook.stats` (counters: `served`, `denied`, `unavailable`, `deadline`, `not_moved`, per-event & per-rung timings)
-//! - `relevance.score` (TF-IDF + keyword candidate scoring with scrub detection)
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::path::{Path, PathBuf};
@@ -20,8 +14,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 
 use crate::adapters::{
-    adapter_for, extract_hook_event, render_judgment, should_deny_json, AdapterConfig, AdapterKind,
-    AdapterRuntime,
+    adapter_for, extract_hook_event, render_judgment, should_deny_json, titled_by_carry, with_session_title, AdapterConfig,
+    AdapterKind, AdapterRuntime,
 };
 use crate::afterpool::{AfterLane, AfterPool, AfterPoolConfig};
 use crate::apart::ApartStats;
@@ -32,10 +26,6 @@ use crate::inject::{rerank, round4, score_candidates, scrub_hits, Candidate, Inj
 use crate::settle::Settlement;
 use crate::{Call, EvaluationError, Event, Object};
 
-/// One seat's served hook event, for a reader that learns from a seat's own events (duty 10's free-slots memo writer, gen3
-/// policy.py `_observe`): the seat the caller resolves to, the event, its payload, the hook process's pid (the front's
-/// SO_PEERCRED read, so the observer reads its parent while it still waits), and the refusal the answer carries (the
-/// stderr of an exit-2 answer, else a JSON deny's reason).
 #[derive(Clone, Debug)]
 pub struct Observed {
     pub seat: String,
@@ -52,26 +42,14 @@ pub type Observer = std::sync::Arc<dyn Fn(Observed) + Send + Sync>;
 /// is handed back: it must only hand the event over without blocking.
 pub type EventObserver = std::sync::Arc<dyn Fn(&str, &Object) + Send + Sync>;
 
-/// The slice-calibration producer a Stop that ends a turn hands its payload to (gen3 settle.py:81
-/// `learn_actuator.slice_turn`), bound by the front's composition (duty 14 owns the store): the global dir, the payload,
-/// the effective settings and the answer's time, or the fault (class, message) the duty files as a breadcrumb.
 pub type SliceTurn = std::sync::Arc<
     dyn Fn(&Path, &Object, &BTreeMap<String, Value>, f64) -> Result<(), (&'static str, String)> + Send + Sync,
 >;
 
-/// The friction catch-up a refusal wakes (gen3 learn_actuator.py:244 `Actuators.tail`), bound by the
-/// front's composition the way [`SliceTurn`] is: the global dir, the effective settings and the time.
-/// It is a WAKE HINT, not the delivery: `friction record` appends the counted row and then calls this,
-/// but a seat that dies between the append and the call is caught up by the next wake, because the
-/// durable log is the boundary and each record's own id is deduped. A fault here is a breadcrumb, never
-/// the refusal's answer — the refusal already happened and was already recorded.
 pub type FrictionWake = std::sync::Arc<
     dyn Fn(&Path, &BTreeMap<String, Value>, f64) -> Result<(), (&'static str, String)> + Send + Sync,
 >;
 
-/// gen3 settle.py `stop` -> `learn_actuator.slice_turn`, fail open: only a Stop whose answer lets the turn end, and a
-/// fault or panic is one `owner_actuator.slice` breadcrumb, never the Stop's. Unlike gen3's Python body, which wrote it
-/// before returning the answer, it runs only for a delivered answer (or `hook.after`), as every gen5 Stop settlement does.
 fn run_slice_turn(
     producer: Option<&SliceTurn>,
     global_dir: &Path,
@@ -93,7 +71,6 @@ fn run_slice_turn(
     crate::settle::saiddone::swallow(global_dir, "owner_actuator.slice", fault.0, &fault.1);
 }
 
-/// gen3 judge `denied`: the reason a JSON PreToolUse deny answer carries, or None.
 fn denied(action: &str) -> Option<String> {
     if !action.contains("\"deny\"") {
         return None;
@@ -117,22 +94,15 @@ pub const HOOKS_OPS: [&str; 4] = [
 
 /// Default per-event deadline budget in seconds for an event `fleetd.hook_policy_seconds` names no row for.
 pub const DEFAULT_EVENT_DEADLINE_SECS: f64 = 10.0;
-/// gen3 fleetd/hooks/policy.py `SECONDS_KEY`: how long a hook body may run, as EVENT=seconds rows.
 pub const POLICY_SECONDS_KEY: &str = "fleetd.hook_policy_seconds";
-/// gen3 `fleetd.hook_answer_margin_ms`: how far under the client's own patience the body is held, so its answer reaches
-/// a client still waiting (dial, hello, the request's write and the answer's read are the client's, not the body's).
 pub const ANSWER_MARGIN_KEY: &str = "fleetd.hook_answer_margin_ms";
-/// gen3 fleetd/hooks/policy.py `PATIENCE_ENV`: the client's `--timeout`, which the rendered hook command sets in its own
-/// environment (the front reads the caller's environment from /proc and hands it to the duty as `env`).
 pub const PATIENCE_ENV: &str = "FLEET_HOOK_PATIENCE_MS";
-/// gen3's shipped `fleetd.hook_answer_margin_ms`.
 pub const DEFAULT_ANSWER_MARGIN_MS: u64 = 1000;
 
 fn default_answer_margin_ms() -> u64 {
     DEFAULT_ANSWER_MARGIN_MS
 }
 
-/// `fleetd.hook_policy_seconds`' EVENT=seconds rows (gen3 policy.py `_rows`): a row that does not parse is skipped.
 fn policy_seconds(settings: &BTreeMap<String, Value>) -> BTreeMap<String, f64> {
     let rows = settings.get(POLICY_SECONDS_KEY).and_then(Value::as_array).into_iter().flatten();
     rows.filter_map(|row| {
@@ -151,19 +121,9 @@ fn max_inflight(settings: &BTreeMap<String, Value>) -> usize {
     let n = settings.get(MAX_INFLIGHT_KEY).and_then(Value::as_u64).filter(|n| *n >= 1).or_else(catalog);
     n.and_then(|n| usize::try_from(n).ok()).expect("the hooks' catalog carries hooks.max_inflight")
 }
-/// gen3 fleetd/hooks/policy.py:48 `WORKERS_KEY = "fleetd.hook_policy_workers"` (int, default 4, gen3's catalog min 1):
-/// gen3 sizes its hook thread pool with it (policy.py:175) and sheds past it plus the queue (policy.py:423). gen5's
-/// twin of the executing pool is the rulehost's own lane pool (hooks.rulehost.pool_size, chains.rs), so the gen3 key's
-/// gen5 reader is the shed bound it forms with [`QUEUE_KEY`]: a home naming the key sets how many calls the guard
-/// admits past the pool's waiting slots, as gen3 sheds past workers plus queue.
 pub const POLICY_WORKERS_KEY: &str = "fleetd.hook_policy_workers";
-/// gen3 fleetd/hooks/policy.py:49 `QUEUE_KEY = "fleetd.hook_policy_queue"` (int, default 32): hook bodies waiting for
-/// a hook thread at once, past the threads themselves. Past threads plus this queue a call answers ok:false
-/// hook_unavailable at once, counted queue_full in hook.stats (policy.py:423-427), instead of waiting out every body
-/// ahead of it to its deadline while holding its connection.
 pub const QUEUE_KEY: &str = "fleetd.hook_policy_queue";
 
-/// `fleetd.hook_policy_workers` as `settings` say (gen3's catalog refuses below 1), else its catalog default.
 fn hook_workers(settings: &BTreeMap<String, Value>) -> usize {
     let n = settings
         .get(POLICY_WORKERS_KEY)
@@ -172,9 +132,6 @@ fn hook_workers(settings: &BTreeMap<String, Value>) -> usize {
         .or_else(|| crate::facts::catalog_default(POLICY_WORKERS_KEY).and_then(Value::as_u64).filter(|n| *n >= 1));
     n.and_then(|n| usize::try_from(n).ok()).expect("the hooks' catalog carries fleetd.hook_policy_workers")
 }
-/// `fleetd.hook_policy_queue` as `settings` say, else its catalog default (gen3's catalog: min 0). A map that names
-/// the key nowhere and a catalog that carries none leaves the waiting slots at 0; a live host's effective settings
-/// carry the catalog's default layer, so its slots are the catalog's.
 fn hook_queue(settings: &BTreeMap<String, Value>) -> usize {
     let n = settings
         .get(QUEUE_KEY)
@@ -204,9 +161,6 @@ fn default_fold_wait() -> Duration {
     crate::powercompact::FOLD_WAIT
 }
 
-/// The least interval between journal drains a live settle triggers (gen3 2faa84a0f7dc drained on
-/// every commit; the journal scan is amortized here — `drain_after_work` is the forced path, and
-/// `at_state_root` drains at open).
 const AFTERFX_DRAIN_INTERVAL: Duration = Duration::from_secs(2);
 
 /// Per-root drain throttle, compaction watermark, and retry backoff state for `after-effects.jsonl`.
@@ -221,8 +175,6 @@ struct AfterfxWatermark {
     tracked_mtime: Option<SystemTime>,
 }
 
-/// What one settle's after-work came to (gen3 recordfx's three outcomes): the journal marks
-/// `done`, `conflict` or `fail` from it.
 enum AfterOutcome {
     /// Every writer ran (or nothing was asked); the key is done.
     Settled,
@@ -243,11 +195,8 @@ pub struct HooksDutyConfig {
     pub answer_margin_ms: u64,
     pub served_events: BTreeSet<String>,
     pub max_inflight: usize,
-    /// `fleetd.hook_policy_workers` ([`POLICY_WORKERS_KEY`]): gen3's hook-pool size, the guard's second bound together
-    /// with [`Self::hook_queue`] (gen3 policy.py:423 sheds past workers plus queue).
     #[serde(default = "default_hook_workers")]
     pub hook_workers: usize,
-    /// `fleetd.hook_policy_queue` ([`QUEUE_KEY`]): the waiting slots past the workers, gen3 policy.py:423's second term.
     #[serde(default = "default_hook_queue")]
     pub hook_queue: usize,
     pub after_seen_cap: usize,
@@ -298,10 +247,6 @@ impl HooksDutyConfig {
         }
     }
 
-    /// The seconds one call's body may run (gen3 policy.py `call_seconds`): its event's budget, held
-    /// [`Self::answer_margin_ms`] under the patience the caller's own command carries ([`PATIENCE_ENV`]), so the answer
-    /// reaches a client still waiting. A caller whose command names no patience keeps the event's budget. 12-07 22:12Z:
-    /// with every event held to 10 s, PostToolUse calls whose client waits 8 s ended as `i/o timeout`, never answered.
     pub fn budget_for(&self, event: Event, caller_env: Option<&Map<String, Value>>) -> Duration {
         let policy = self.deadline_for(event);
         let patience = caller_env
@@ -340,24 +285,15 @@ impl HooksDutyConfig {
 struct EventStats {
     calls: u64,
     wall_ms: f64,
-    /// The call's CPU ms (gen3 policy.py `by_event[event]["cpu_ms"]`), which `fleet hooks latency` divides: the answering
-    /// thread's plus its rules' worker threads' ([`crate::apart::take_worker_cpu`]).
     cpu_ms: f64,
-    /// The estimated tokens of the answers (gen3 policy.py:493-496, [`answer_tokens`]).
     tokens: u64,
-    /// The bytes the call's rule workers read for their fact reads (task/13906, [`crate::apart::take_worker_read_bytes`]):
-    /// the rulehost-world read rate, so the largest NAME of gate 2 run 2 is named per event instead of guessed from
-    /// thread totals. The answering thread's own reads are not here.
     read_bytes: u64,
-    /// Answers past the event's budget (`fleetd.hook_token_budget`; policy.py:497-500).
     over_budget: u64,
 }
 
-/// Where each answer's token estimate is charged (gen3 fleetd/hooks/policy.py `TOKEN_BUDGET_KEY`, `TOKEN_CHARS_KEY`).
 pub const TOKEN_BUDGET_KEY: &str = "fleetd.hook_token_budget";
 pub const TOKEN_CHARS_KEY: &str = "fleetd.hook_token_chars_per_token";
 
-/// Maximum total thread and process births allowed for one hook client call (Duty 6 row 420b3954e5ec).
 pub const CLIENT_MAX_BIRTHS_KEY: &str = "hooks.client_max_births_per_call";
 /// Default shipped bound for [`CLIENT_MAX_BIRTHS_KEY`] (matches `shipped_fleet.json`).
 pub const DEFAULT_CLIENT_MAX_BIRTHS: u64 = 4;
@@ -425,20 +361,15 @@ impl ClientBirthStats {
     }
 }
 
-/// gen3 fleetd/hooks/tokens.py `estimate_tokens`: ceil(chars / chars_per_token), 0 for no text; a divisor under 1 reads
-/// as tokens.py's own 4.
 fn estimate_tokens(text: &str, chars_per_token: i64) -> u64 {
     let per = if chars_per_token > 0 { chars_per_token as u64 } else { 4 };
     (text.chars().count() as u64).div_ceil(per)
 }
 
-/// gen3 tokens.py `answer_tokens`: what a hook answer spent, its stdout and stderr together.
 fn answer_tokens(stdout: &str, stderr: &str, chars_per_token: i64) -> u64 {
     estimate_tokens(stdout, chars_per_token) + estimate_tokens(stderr, chars_per_token)
 }
 
-/// gen3 tokens.py `budgets`: `event`'s budget among EVENT=tokens rows, None when no row parses for it (a later row for
-/// the same event wins, as the dict it builds keeps the last).
 pub(crate) fn token_budget(rows: Option<&Value>, event: &str) -> Option<i64> {
     rows.and_then(Value::as_array)?
         .iter()
@@ -458,14 +389,20 @@ struct RungStats {
     calls: u64,
     wall_ms: f64,
     max_ms: f64,
+    read_bytes: u64,
+    max_read_bytes: u64,
 }
 
 impl RungStats {
-    fn add(&mut self, wall_ms: f64) {
+    fn add(&mut self, wall_ms: f64, read_bytes: u64) {
         self.calls += 1;
         self.wall_ms += wall_ms;
         if wall_ms > self.max_ms {
             self.max_ms = wall_ms;
+        }
+        self.read_bytes += read_bytes;
+        if read_bytes > self.max_read_bytes {
+            self.max_read_bytes = read_bytes;
         }
     }
 }
@@ -478,8 +415,6 @@ struct StatsInner {
     deadline: u64,
     failed: u64,
     inflight_full: u64,
-    /// Calls shed past the hook pool plus its waiting slots (`fleetd.hook_policy_workers` +
-    /// `fleetd.hook_policy_queue`), gen3 policy.py:427's `queue_full`.
     queue_full: u64,
     after_only: u64,
     after_only_duplicate: u64,
@@ -491,7 +426,6 @@ struct StatsInner {
     settle_evicted: u64,
     /// Written answers of a call already settled (a redial of one attempt, both written): settled once.
     settle_repeat: u64,
-    /// Settlements whose after-work failed (gen3 policy.py `after_failed`).
     after_failed: u64,
     /// Slow-lane pieces discarded because the slow queue was saturated (`after_busy`).
     after_busy: u64,
@@ -508,12 +442,9 @@ struct StatsInner {
     events: BTreeMap<String, EventStats>,
     rungs: BTreeMap<String, RungStats>,
     client_births: ClientBirthStats,
-    /// The newest answered calls, oldest first: (seconds after this duty started, wall ms, CPU ms), at most
-    /// [`RECENT_WALLS`] (gen3 policy.py `Host.recent_ms`, the ring the stack's `hook p99` reads).
     recent: VecDeque<(f64, f64, f64)>,
 }
 
-/// gen3 policy.py `RECENT_WALLS`: the answered calls the recent-call ring keeps.
 pub const RECENT_WALLS: usize = 512;
 
 impl StatsInner {
@@ -530,7 +461,6 @@ impl StatsInner {
         }
     }
 
-    /// gen3 policy.py `note_wall`: one answered call onto the ring.
     fn note_wall(&mut self, age_s: f64, wall_ms: f64, cpu_ms: f64) {
         if self.recent.len() >= RECENT_WALLS {
             self.recent.pop_front();
@@ -542,8 +472,8 @@ impl StatsInner {
         for t in timings {
             // A known rung is found by reference: no allocation per rung per call under the lock.
             match self.rungs.get_mut(&t.id) {
-                Some(entry) => entry.add(t.wall_ms),
-                None => self.rungs.entry(t.id.clone()).or_default().add(t.wall_ms),
+                Some(entry) => entry.add(t.wall_ms, t.read_bytes),
+                None => self.rungs.entry(t.id.clone()).or_default().add(t.wall_ms, t.read_bytes),
             }
         }
     }
@@ -591,6 +521,8 @@ impl StatsInner {
                         "calls": v.calls,
                         "wall_ms": round4(v.wall_ms),
                         "max_ms": round4(v.max_ms),
+                        "read_bytes": v.read_bytes,
+                        "max_read_bytes": v.max_read_bytes,
                     }),
                 )
             })
@@ -653,9 +585,6 @@ impl Drop for InflightGuard<'_> {
     }
 }
 
-/// `hook.stats` `interpreter`: gen3 fleetd/ready.py `interpreter` + `interpreter_line` in its key shape, as gen3's own
-/// Rust hook engine answers it (gen3 rust/crates/fleetd-hooks/src/policy.rs `HookStats::to_json`): a Rust thread has no
-/// GIL and inherits no context, so `ok` is true, the facts ready.py's `ok` is false on being absent here.
 fn interpreter() -> Value {
     let executable = std::env::current_exe().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default();
     json!({"version": "rust", "free_threaded": false, "gil": false, "threads_inherit_context": false, "ok": true,
@@ -667,10 +596,7 @@ fn interpreter() -> Value {
 /// holds the answer — the drain leaves those keys alone until `settled` says delivered or not).
 type StagedEntry = (String, Settlement, Option<String>, Option<String>, Option<String>);
 
-/// One after-work key's apply slot (`afterfx_inflight`'s value): a second settle of the same key
-/// waits on `finished`/`cv` rather than running beside the holder. `finished` flips when the
-/// holder's whole apply-and-terminal-mark section ends — after `after_done` and the journal mark,
-/// so a woken waiter reads the outcome, never a half-written one (gen3 2faa84a0f7dc).
+/// One after-work key's apply slot (`afterfx_inflight`'s value): a second settle of the same key waits on `finished`/`cv` rather than running beside the holder.
 #[derive(Default)]
 struct AfterfxApply {
     finished: Mutex<bool>,
@@ -720,20 +646,11 @@ pub struct HooksDuty {
     /// The front's state root, where the client keeps its NO ANSWER rows (`fleet hooks unanswered`); the global dir
     /// until the composition names it.
     state_root: Option<std::path::PathBuf>,
-    /// The always-hold document's writer at the state root (crate::holds; gen3 policy.py:889-896 `holds.bind` and the
-    /// `hook-holds-publish` thread): bound with the state root, refreshed on each PreToolUse whose source moved.
     holds: Option<crate::holds::Publisher>,
-    /// gen3 `Host.mcp_use` (`fleetd/hooks/policy.py:141,178-180`): the resident MCP-use counters, noted for every
-    /// PreToolUse INTENT before the tool is judged, and gapped on each early return that never reaches a body. None
-    /// composes no counters (a test or build tree with no state root).
     mcp_use: Option<Mutex<fleetd_seats::mcpuse::Usage>>,
     /// Who learns each seat's served events (duty 10's memo writer), bound by the front's composition.
     observer: Option<Observer>,
-    /// When this duty started: the clock the recent-call ring dates each call on (gen3 policy.py `Host.started`).
     started: Instant,
-    /// The front's tail meter (gen3 1406c6534f55 `tailmeter.rs` FrontTail): each answered call's wall, and each call it
-    /// handed back `not_moved`, binned by minute; `hook.stats` `tail_fronts` serves its summary, whose `window` group
-    /// holds only the steady minutes of the last `stack.hook_recent_window_s`.
     tail: Mutex<crate::tailmeter::FrontTail>,
     /// Who learns every served hook event (duty 10's refusal-kick door), bound by the front's composition.
     event_observer: Option<EventObserver>,
@@ -741,9 +658,7 @@ pub struct HooksDuty {
     snapshot_clock: crate::facts::capacity_hubcost::SnapshotClock,
     /// Where a hook client's births are read: `/proc` (a test points it at a tree whose reads it controls).
     proc_root: std::path::PathBuf,
-    /// Bounded short + slow after-work pools (`gen3-hotfix-dfecc48fea5b`).
     after_pool: AfterPool,
-    /// Report lines from the most recent resident friction tick rotation (`gen3-hotfix-fe1d7032da59`).
     friction_tick_report: Mutex<Vec<String>>,
     /// The Stop's slice-calibration producer (duty 14's writer), bound by the front's composition.
     slice_turn: Option<SliceTurn>,
@@ -752,10 +667,6 @@ pub struct HooksDuty {
     friction_tasks: Option<Arc<fleetd_tasks::Tasks>>,
     /// Native task-verb and room-post seams for `fleet friction autopilot`, bound by the front composition.
     friction_seams: Option<crate::friction::FrictionSeams>,
-    /// Keys whose after-work completed this process (Settled/Conflict journaled or not): the
-    /// after-work journal's applied-once gate, apart from `after_seen`'s attempt claim — a failed
-    /// attempt claims the key but completes nothing, so the next drain still retries it
-    /// (gen3 2faa84a0f7dc).
     after_done: Mutex<VecDeque<String>>,
     /// Serializes journal drains against each other. Live settles never take it: a live settle and a drain exclude
     /// each other per key through `afterfx_inflight`, so one slow after-work never queues every other call's
@@ -763,13 +674,8 @@ pub struct HooksDuty {
     /// filled fleetd.max_connections under steady hook load, gap_front_memory_holds_flat_rss_anon_floor_under_steady_hook_load).
     afterfx_apply: Mutex<()>,
     /// Keys whose after-work runs right now (a live settle or a drain): one key never applies twice at once.
-    /// The entry's [`AfterfxApply`] is what a second settle of the same key waits out rather than
-    /// running beside the holder (gen3 2faa84a0f7dc).
     afterfx_inflight: Mutex<BTreeMap<String, Arc<AfterfxApply>>>,
-    /// After-work keys this process has staged an answer for but not yet settled (`Duty::settled`
-    /// has not said delivered or not), counted per key. The journal's `pending` row for one is in
-    /// flight to the front: a drain must leave it, or it could run after-work for an answer the
-    /// front never wrote (gen3 2faa84a0f7dc — only a crash's unknown delivery replays).
+    /// After-work keys this process has staged an answer for but not yet settled (`Duty::settled` has not said delivered or not), counted per key.
     afterfx_staged: Mutex<BTreeMap<String, usize>>,
     /// Journaled `fail` rows this process left open for a retry. A live settle's throttled drain scans the journal
     /// only while one is owed: a scan per interval under steady hook load re-read the whole growing journal and
@@ -779,10 +685,6 @@ pub struct HooksDuty {
     /// Live journal appends (a staged settlement, a live settle's terminal mark) share it; a compaction, which rewrites
     /// the file, takes it alone, so no append lands between its read and its replace. Appends never wait on each other.
     afterfx_journal: std::sync::RwLock<()>,
-    /// Per-root drain throttling, retry backoff, and post-compaction watermark: live settles
-    /// trigger a throttled drain, `drain_after_work` forces one (gen3 2faa84a0f7dc's per-commit
-    /// drain becomes a bounded one here), and compaction runs only when droppable growth or
-    /// expired retained rows warrant it.
     afterfx_last: Mutex<BTreeMap<PathBuf, AfterfxWatermark>>,
     /// Cached attempt counts for currently open failing keys, seeded by `drain_after_work` (or
     /// first live failure) so `settle_delivered` does not re-scan the entire journal per failure.
@@ -809,25 +711,19 @@ impl HooksDuty {
         let cfg = self.host.config();
         holds.refresh(true, &cfg.settings);
         self.holds = Some(holds);
-        // Each power-compact session's fold fallback, on disk before the session's first answered prompt (gen3 policy.py:900
-        // `_seed_carries`; crate::powercompact::fallback::seed). Its own thread: it reads transcripts, and nothing waits on it.
         let (root, global, settings) = (state_root.to_path_buf(), cfg.global_dir.clone(), cfg.settings.clone());
         let _ = std::thread::Builder::new()
             .name("hook-carry-seed".into())
             .spawn(move || crate::powercompact::fallback::seed(&root, &global, &settings));
-        // A dead process's journaled after-work replays at open, under the state root just named
-        // (gen3 2faa84a0f7dc: the drain the restart owes).
         self.drain_after_work();
         self
     }
 
-    /// Bind the resident MCP-use counters (`Host.mcp_use`, gen3 `policy.py:814`), kept under this root.
     pub fn with_mcp_use(mut self, usage: fleetd_seats::mcpuse::Usage) -> Self {
         self.mcp_use = Some(Mutex::new(usage));
         self
     }
 
-    /// Hand each served event of a seat to `observer` (gen3 policy.py `_observe`).
     pub fn with_observer(mut self, observer: Observer) -> Self {
         self.observer = Some(observer);
         self
@@ -839,13 +735,11 @@ impl HooksDuty {
         self
     }
 
-    /// Hand each Stop that ends a turn to duty 14's slice-calibration producer (gen3 settle.py:81).
     pub fn with_slice_turn(mut self, slice_turn: SliceTurn) -> Self {
         self.slice_turn = Some(slice_turn);
         self
     }
 
-    /// Bind the native record the resident already owns (gen3 compose.py:528, follow_rows).
     pub fn with_friction_tasks(mut self, tasks: Arc<fleetd_tasks::Tasks>) -> Self {
         let _ = self.host.config().tasks.set(Arc::clone(&tasks));
         self.friction_tasks = Some(tasks);
@@ -858,7 +752,6 @@ impl HooksDuty {
         self
     }
 
-    /// Wake the friction catch-up after a refusal is recorded (gen3 learn_actuator.py:244).
     pub fn with_friction_wake(mut self, friction_wake: FrictionWake) -> Self {
         self.friction_wake = Some(friction_wake);
         self
@@ -892,8 +785,19 @@ impl HooksDuty {
         crate::facts::seat::seat_of(seat, &environ, session, &cfg.state_root, &chat_dir, &cfg.global_dir)
     }
 
-    /// The seat a served call speaks for and its event, handed to the observer (gen3 `_observe`): a caller no seat names
-    /// is no seat's event.
+    /// The name a Claude call's session is owed ([`titled_by_carry`]): the one a start gives its seat (duty 2's rule, with its
+    /// `seats.session_rename`). Nothing is read from disk for a session under any other title.
+    fn owed_title(&self, call: &DutyCall<'_>, event: Event, payload: &Object, proved: Option<&str>) -> Option<String> {
+        if !titled_by_carry(event, payload) { return None; }
+        let seat = self.resolve_seat(call, payload, proved)?;
+        let global_dir = &self.host.config().global_dir;
+        let state_root = self.state_root.as_deref().unwrap_or(global_dir);
+        fleetd_seats::duty::session_title_of(global_dir, state_root, &seat).unwrap_or_else(|why| {
+            eprintln!("fleetd-hooks: {seat}'s session keeps the title its carry text gave it: {why}");
+            None
+        })
+    }
+
     fn observe(&self, observer: &Observer, call: &DutyCall<'_>, event: Event, payload: &Object, seat: Option<&str>,
                refused: Option<String>) {
         let Some(seat) = self.resolve_seat(call, payload, seat) else { return };
@@ -901,22 +805,14 @@ impl HooksDuty {
         observer(Observed { seat, event: event.as_str().to_owned(), payload: payload.clone(), hook_pid, refused });
     }
 
-    /// The rulehost's state root the after-work journal lives under — the claims journal's own root
-    /// (`<global>/.state/hooks`, so the file sits beside `effects.jsonl` at
-    /// `.state/rulehost/after-effects.jsonl`; gen3 recordfx's `<state>`).
     fn journal_root(&self) -> PathBuf {
         self.host.config().state_root.clone()
     }
 
-    /// Whether this engine journals and replays after-work (gen3 recordfx `WHOLE`, on unless
-    /// `fleetd.after_native_whole` is false — the rollback switch).
     fn journal_on(&self) -> bool {
         crate::settle::afterfx::owns(&self.host.live_settings())
     }
 
-    /// This process already completed `key`'s after-work: the drain's applied-once gate, apart from
-    /// `after_seen`'s attempt claim — a failed attempt claims the key but completes nothing, so the
-    /// next drain still retries it (gen3 2faa84a0f7dc).
     fn after_done(&self, key: &str) -> bool {
         self.after_done
             .lock()
@@ -948,10 +844,6 @@ impl HooksDuty {
         }
     }
 
-    /// Take `key`'s after-work slot, or wait out the apply already holding it: one key never applies
-    /// twice at once, and a second settle waits for the holder rather than running beside it (gen3
-    /// 2faa84a0f7dc). After [`AfterfxClaim::Waited`] the caller re-reads the once-gates
-    /// (`after_done`, `first_after`) before claiming again.
     fn claim_afterfx(&self, key: &str) -> AfterfxClaim<'_> {
         let apply = {
             let mut inflight = self.afterfx_inflight.lock().unwrap_or_else(|e| e.into_inner());
@@ -1014,11 +906,6 @@ impl HooksDuty {
         ok
     }
 
-    /// Drain the after-work journal once (gen3 2faa84a0f7dc): replay the settlements a dead process
-    /// journaled but never settled, and retry journaled failures under
-    /// `fleetd.after_native_attempts` until `conflict`. Serialized against live settles
-    /// (`afterfx_apply`); idempotent — a key this process completed is skipped, and every terminal
-    /// journal row also seeds `after_seen` so a `hook.after` retry of it is a duplicate.
     pub fn drain_after_work(&self) {
         let now_instant = Instant::now();
         let now_epoch = UtcTimestamp::now().map(UtcTimestamp::as_unix_f64).unwrap_or(0.0);
@@ -1046,9 +933,6 @@ impl HooksDuty {
             }
             return;
         }
-        // Terminal keys join the once-gate: a redial or a `hook.after` of settled work does nothing.
-        // `drop` is not seeded: it settles only the delivery that failed, and a redelivered answer
-        // of the same call may still run the after-work once (gen5's KNOWN-undelivered boundary).
         for (key, st) in &scan.keys {
             if matches!(st.terminal.as_deref(), Some("done") | Some("conflict")) {
                 let _ = self.first_after(key);
@@ -1082,10 +966,6 @@ impl HooksDuty {
                 .unwrap_or_else(|e| e.into_inner())
                 .contains_key(key)
             {
-                // This process staged the answer and the front has not reported it yet: the
-                // pending row is in flight to the front. Replaying it could run after-work for
-                // an answer never written — `settled` marks `drop` or claims the key itself
-                // (gen3 2faa84a0f7dc).
                 continue;
             }
             if st.attempts >= cap {
@@ -1124,7 +1004,7 @@ impl HooksDuty {
             // The answer was delivered once — the front wrote it before the process died, or the
             // journaled row is all that remains of it; only the after-work is owed.
             crate::settle::answered(&self.record_env(), &settlement, true, self.config.fold_wait);
-            let outcome = self.run_after_work(&settlement);
+            let outcome = self.run_after_work(&settlement, None);
             match outcome {
                 AfterOutcome::Settled => {
                     self.note_after_done(key);
@@ -1213,9 +1093,6 @@ impl HooksDuty {
         drop(_alone);
     }
 
-    /// The throttled drain live settles trigger (gen3 drained per commit; a journal scan per hook
-    /// call would cost more than the settle it guards, so this runs at most once per
-    /// [`AFTERFX_DRAIN_INTERVAL`] per root — `drain_after_work` stays the forced path).
     fn maybe_drain_afterfx(&self) {
         let now_instant = Instant::now();
         let now_epoch = UtcTimestamp::now().map(UtcTimestamp::as_unix_f64).unwrap_or(0.0);
@@ -1277,9 +1154,7 @@ impl HooksDuty {
         }
     }
 
-    /// `settled`'s token found no staged answer: the entry was evicted past `settle_held_cap` or
-    /// belonged to another process. The journal may still carry its settlement under this token —
-    /// replay it once through the same settle path (gen3 2faa84a0f7dc: eviction never loses work).
+    /// `settled`'s token found no staged answer: the entry was evicted past `settle_held_cap` or belonged to another process.
     fn settle_journaled(&self, token: &str, delivered: bool) {
         let root = self.journal_root();
         if !self.journal_on() {
@@ -1336,8 +1211,7 @@ impl HooksDuty {
         Self::with_config(chain_cfg, duty_cfg)
     }
 
-    /// Open `HooksDuty` with explicit [`ChainConfig`] and [`HooksDutyConfig`]. Settles the claim intents a dead process
-    /// left; replays the after-work journal a dead process left (crate::settle::afterfx, gen3 2faa84a0f7dc).
+    /// Open `HooksDuty` with explicit [`ChainConfig`] and [`HooksDutyConfig`].
     pub fn with_config(
         chain_cfg: ChainConfig,
         duty_cfg: HooksDutyConfig,
@@ -1361,8 +1235,6 @@ impl HooksDuty {
             host.config().settings.clone(),
         );
         let after_pool = AfterPool::new(AfterPoolConfig::from_settings(&host.config().settings));
-        // gen3 policy.py:178-180,815: bind the resident MCP-use counters on the global dir and
-        // record a startup gap so a fresh host never inherits full-window coverage. Lazy on disk.
         let mut usage = fleetd_seats::mcpuse::Usage::new(&host.config().global_dir);
         usage.gap();
         let tail = crate::tailmeter::FrontTail::with_settings(crate::tailmeter::TailSettings::from_settings(&host.config().settings));
@@ -1431,7 +1303,6 @@ impl HooksDuty {
         lines
     }
 
-    /// Render the pinned lane for an opening `agy:PreInvocation` wake (gen3 51f01fb836a8 + 0e619072 + f81c54bd).
     fn agy_wake_pinned(&self, kind: crate::adapters::AdapterKind, spoken: &str, payload: &Object) -> String {
         if !matches!(kind, crate::adapters::AdapterKind::Agy) || spoken != "agy:PreInvocation" { return String::new(); }
         let Some(opened) = self.adapters.agy_invocation(payload) else { return String::new(); };
@@ -1452,7 +1323,16 @@ impl HooksDuty {
             self.adapters.agy_unmark_woken(&opened);
             return String::new();
         }
-        crate::settle::prompt::record_agy_wake(&cfg.global_dir, &cfg.settings, &opened.0, &wake, began);
+        let home = cfg.environ.get("HOME").map(String::as_str);
+        let seen_dir = crate::settle::inject_seen_dir(&cfg.global_dir, &cfg.settings, home);
+        let digest = crate::settle::prompt::pinned_digest(&wake.0);
+        if self.host.pinned_once_per_context()
+            && matches!(crate::settle::prompt::heard_pinned(&seen_dir, &opened.0), Ok(Some(ref prior)) if prior == &digest)
+        {
+            self.adapters.agy_unmark_woken(&opened);
+            return String::new();
+        }
+        crate::settle::prompt::record_agy_wake(&cfg.global_dir, &cfg.settings, home, &opened.0, &digest, &wake, began);
         wake.0
     }
 
@@ -1466,9 +1346,6 @@ impl HooksDuty {
         let cpu_began = thread_cpu();
         // What the rule workers ran before this call is not this call's.
         let _ = crate::apart::take_worker_cpu();
-        // An event-less call: gen3 `Host._policy` (fleetd/hooks/policy.py:385-415) looks up the body for event `None`,
-        // finds none, counts it unavailable and answers `_unavailable("None is not served")` (gen3 rust fleetd-hooks
-        // lib.rs:378-388 `eventless_policy`, the same answer). A NO ANSWER the client runs past, never a malformed call.
         let spoken = extract_hook_event(call.request).ok_or_else(|| {
             self.record_unavailable(None);
             Refusal::with("hook_unavailable", "None is not served")
@@ -1522,9 +1399,6 @@ impl HooksDuty {
                 self.record_unavailable(None);
                 Refusal::with("hook_unavailable", format!("{spoken} is not served"))
             })?;
-            // Devin also loads `~/.claude/settings.json` hooks (gen3 a130c4c2ac9b): answer only the prompt's
-            // Claude-spelled copy empty (gen3 3740f6c868a9). Guard events (`PreToolUse`, etc.) stay judged so
-            // refusals still reach Devin rather than being silently allowed.
             let harness = call.request.get("env").and_then(Value::as_object)
                 .and_then(|e| e.get("FLEET_AGENT_HARNESS")).and_then(Value::as_str);
             if ev == Event::UserPromptSubmit
@@ -1544,7 +1418,6 @@ impl HooksDuty {
             ));
         }
 
-        // The always-hold document follows its source: two stats when nothing moved (crate::holds, gen3 pretool.body).
         if canonical_event == Event::PreToolUse {
             if let Some(holds) = &self.holds {
                 let cfg = self.host.config();
@@ -1552,12 +1425,6 @@ impl HooksDuty {
             }
         }
 
-        // Concurrency guard. Gen3 policy.py checks the hard cap first (:415), then the hook thread pool plus its
-        // waiting slots (:423): `fleetd.hook_policy_workers` plus `fleetd.hook_policy_queue`. A call past the hard
-        // cap is shed `over the in-flight limit` (`inflight_full`); a call past workers plus queue is shed
-        // `the hook queue is full` (`queue_full`) instead of waiting out every body ahead of it to its deadline
-        // while holding its connection. The gen5 pool's lanes are the rulehost's own (`hooks.rulehost.pool_size`,
-        // chains.rs): a home that names the gen3 keys sets how many calls are admitted past them, as gen3 sheds.
         let prev = self.inflight.fetch_add(1, Ordering::SeqCst);
         if prev >= self.config.max_inflight {
             self.inflight.fetch_sub(1, Ordering::SeqCst);
@@ -1575,7 +1442,6 @@ impl HooksDuty {
         }
         let _inflight_guard = InflightGuard(&self.inflight);
 
-        // Duty 6 row 420b3954e5ec: measure live thread+process births of the calling hook client while it waits.
         if let Some(peer_pid) = call.request.get("pid").and_then(Value::as_u64).and_then(|p| u32::try_from(p).ok()) {
             let bound = client_max_births_per_call(&self.host.config().settings);
             let reading = ClientBirthReading::read(&self.proc_root, peer_pid, bound);
@@ -1672,16 +1538,11 @@ impl HooksDuty {
                 &config.global_dir,
             )
         };
-        // The client's attempt names this invocation (gen3 claims.rs call_id_for_request); it never decides settlement.
         let attempt = call.request.get("attempt").and_then(Value::as_str);
         let call_id = crate::settle::call_id(canonical_event, attempt, &norm_payload, || self.host.next_call_id());
 
-        // THE PRODUCER NOTES INTENT, NOT VERDICT (gen3 `policy.py:263`): every PreToolUse call is recorded
-        // before it is judged, so a real MCP call counts whatever the later verdict is.
         if matches!(canonical_event, Event::PreToolUse) {
             if let Some(usage) = &self.mcp_use {
-                // The seat is the peer's own name in the hook env (gen3 `env.get("FLEET_CHAT_NAME")`),
-                // else the seat the caller's key proves.
                 let seat = call.request.get("env").and_then(Value::as_object)
                     .and_then(|env| env.get("FLEET_CHAT_NAME")).and_then(Value::as_str)
                     .or(proved).unwrap_or("");
@@ -1747,8 +1608,6 @@ impl HooksDuty {
             }
         }
         let rendered = render_judgment(canonical_event, &evaluated.judgment, &render_cfg);
-        // Charged on the answer as the rules wrote it, before a vendor adapter translates it (gen3 policy.py:493-500,
-        // ahead of `adapter.answer`): accounting only, never a refusal.
         let settings = &self.host.config().settings;
         let chars_per_token = settings.get(TOKEN_CHARS_KEY).and_then(Value::as_i64).unwrap_or(0);
         let tokens = answer_tokens(&rendered.action, &rendered.stderr, chars_per_token);
@@ -1781,14 +1640,16 @@ impl HooksDuty {
             }
             (adapted.action, adapted.stderr, adapted.exit)
         } else {
-            (rendered.action, rendered.stderr, rendered.exit)
+            let action = match self.owed_title(call, canonical_event, &norm_payload, proved).filter(|_| !rendered.denied) {
+                Some(title) => with_session_title(canonical_event, rendered.action, &title),
+                None => rendered.action,
+            };
+            (action, rendered.stderr, rendered.exit)
         };
 
         {
             // The CPU read is /proc/thread-self/schedstat: taken before the lock, which holds memory updates only.
             let workers = crate::apart::take_worker_cpu();
-            // The bytes the call's rule workers read for their fact reads (task/13906), taken beside the CPU so the
-            // rulehost-world read rate is named per event; the answering thread's own reads are not counted here.
             let read_bytes = crate::apart::take_worker_read_bytes();
             let cpu_ms = match (cpu_began, thread_cpu()) {
                 (Some(a), Some(b)) => (b.saturating_sub(a) + workers).as_secs_f64() * 1000.0,
@@ -1816,11 +1677,6 @@ impl HooksDuty {
             });
             if let Some(h) = harness { norm_payload.insert("_fleet_harness".into(), Value::String(h)); }
         }
-        // `judge.native_turn_door` (gen3 cbdf06f02805 policy.rs): the turn door's post-allow settlement —
-        // `away._turn_door` — emitted as an After effect at an allowed guarded PreToolUse or a final Stop,
-        // default on; rollback `fleet setting set judge.native_turn_door false`. Gen5's `native_ok` is
-        // unconditional: there is no Python front to double-write, and `Ledgers` reads the relay/pane-send
-        // ledgers gen3's gate guarded.
         let mut after = evaluated.after;
         let turn_door_allowed = match canonical_event {
             Event::PreToolUse => {
@@ -1930,23 +1786,17 @@ impl HooksDuty {
                 chat_dir: carried.chat_dir,
                 canonical: crate::settle::runtime_session::canonical_of(call.caller),
             };
-            // gen3's answer-commit records go with the answer, before it is written (crate::settle::committed).
             crate::settle::committed(&self.record_env(), &settlement);
             self.stage(settlement, seat, refused)
         })
     }
 
     /// Hold one answer's settlement until the front has tried to write it; the token goes in the answer.
-    /// The settlement is journaled first (gen3 2faa84a0f7dc): on disk, keyed, carrying the token —
-    /// a crash between here and `settled` replays it at the next drain. Fail-open: a journal that
-    /// cannot be written loses durability, never the answer.
     fn stage(&self, settlement: Settlement, seat: Option<String>, refused: Option<String>) -> String {
         let token = self.host.next_call_id();
         let mut afterfx_key = None;
         if self.journal_on() {
             let key = crate::settle::settle_key(&settlement.call_id, &settlement.payload);
-            // Marked BEFORE the pending row lands, so a drain that scans the row already sees the
-            // answer as in flight to the front and leaves it (gen3 2faa84a0f7dc).
             *self
                 .afterfx_staged
                 .lock()
@@ -1981,12 +1831,6 @@ impl HooksDuty {
         token
     }
 
-    /// `settled`'s delivered half: the once-gate ([`crate::settle::settle_key`], gen3 d62a311a0de4 —
-    /// the claims id is turn-constant, so the payload digest is what tells two calls of one turn
-    /// apart), the after-work itself, and the journal's terminal mark (gen3 2faa84a0f7dc: applied
-    /// once, retried under `fleetd.after_native_attempts`, `conflict` past it). `seat`/`refused`
-    /// are the staged answer's own (the journal's replay carries neither — its after-work runs
-    /// without the mood note a live delivery makes).
     fn settle_delivered(&self, settlement: &Settlement, token: &str, seat: Option<&str>, refused: Option<&str>) {
         let key = crate::settle::settle_key(&settlement.call_id, &settlement.payload);
         let root = self.journal_root();
@@ -2004,9 +1848,6 @@ impl HooksDuty {
             self.stats.lock().unwrap_or_else(|e| e.into_inner()).settle_repeat += 1;
             return;
         }
-        // This key alone is held across the apply, so a drain cannot run it concurrently while other
-        // calls settle. A drain already applying it is waited out — never run beside it (gen3
-        // 2faa84a0f7dc); once it finishes the once-gates above decide what this delivery still owes.
         let held = loop {
             match self.claim_afterfx(&key) {
                 AfterfxClaim::Held(held) => break held,
@@ -2021,7 +1862,7 @@ impl HooksDuty {
                 }
             }
         };
-        let outcome = self.run_after_work(settlement);
+        let outcome = self.run_after_work(settlement, seat);
         // The terminal mark is a shared journal append: a compaction (exclusive) never drops it between its read and its
         // replace, and marks of other calls never wait on this one.
         let apply = self.afterfx_journal.read().unwrap_or_else(|e| e.into_inner());
@@ -2112,11 +1953,7 @@ impl HooksDuty {
         }
     }
 
-    /// One settlement's whole after-work — the rules' after-effects, then what gen3 runs as
-    /// caller.after (crate::settle::after, the record rung's record) — answering what it came to
-    /// so the caller can journal it. A failed apply returns before the writers run: they ride the
-    /// retry, so a retried settlement never writes its records twice.
-    fn run_after_work(&self, settlement: &Settlement) -> AfterOutcome {
+    fn run_after_work(&self, settlement: &Settlement, seat: Option<&str>) -> AfterOutcome {
         let key = crate::settle::settle_key(&settlement.call_id, &settlement.payload);
         let mut conflicts = 0u64;
         if !settlement.after.is_empty() {
@@ -2135,12 +1972,7 @@ impl HooksDuty {
         }
         self.slice_turn(settlement);
         let env = self.record_env();
-        crate::settle::after(env.global_dir, settlement);
-        // gen3 policy.rs:2354 reads `judge.native_after_writes_batch2` (a plain bool, absent reading
-        // its catalog default false) and gates the Batch 2 after-writers. Its Stop-side writer
-        // `stop_turn_ended` (gen3 settle.rs:1865 -> settle_batch2_wired.rs:3045) appends the turn's
-        // end to `.state/turn-ended.jsonl`, and only where the Stop settles no held turn and a
-        // session is named.
+        crate::settle::after(&env, settlement);
         let batch2_writers = env
             .settings
             .get("judge.native_after_writes_batch2")
@@ -2163,10 +1995,22 @@ impl HooksDuty {
                 settlement.at,
             );
         }
-        // The record's counters rewrite is the call edge's commit point (gen3 d0d0ec87221e): a failed lock or write
-        // fails the settlement's record, counted with the after-work's own failures. Its writers already ran, so it ends
-        // the key terminally (conflict) rather than riding the retry, which would write the records twice.
-        let record = crate::settle::rung_writes(&env, settlement, Some(&key));
+        let live_settings = self.host.live_settings();
+        crate::settle::notary::record(env.global_dir, &live_settings, settlement, seat);
+        let record = crate::settle::record::with_git_bin(
+            self.host.config().git_bin.as_deref(),
+            || crate::settle::rung_writes(&env, settlement, Some(&key)),
+        );
+        let reset_conv = match settlement.event {
+            Event::SessionStart if settlement.after.iter().any(|e| e.op == "sessionstart_boundary") => true,
+            Event::PostCompact | Event::PreCompact => !crate::settle::blocks(&settlement.action, settlement.exit),
+            _ => false,
+        };
+        if reset_conv && !settlement.payload.get("agent_id").is_some_and(crate::facts::truthy) {
+            if let Some(session) = settlement.payload.get("session_id").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+                self.adapters.agy_forget_conversation(session);
+            }
+        }
         if settlement.event == Event::SessionStart
             && settlement.after.iter().any(|e| e.op == "sessionstart_boundary")
         {
@@ -2223,9 +2067,6 @@ impl HooksDuty {
         true
     }
 
-    /// `hook.after` (gen3 policy.py:534-620 `after_only`): an answer made elsewhere and already gone, settled here as the
-    /// event's records with that answer fixed (crate::settle::records), once per `call_id`. Gen3's only sender was its
-    /// native front; fleetc never sends it. No rule runs and nothing is answered but whether the call was taken.
     fn handle_after(&self, call: &DutyCall<'_>) -> Result<Value, Refusal> {
         let req = call.request;
         let invalid = || {
@@ -2316,7 +2157,6 @@ impl HooksDuty {
         Ok(self.stats())
     }
 
-    /// This duty's counters as `hook.stats` answers them, with when this process started (gen3 `hookverbs.counters`).
     pub fn stats(&self) -> Value {
         let inflight = self.inflight.load(Ordering::SeqCst);
         let apart = self.host.apart_stats();
@@ -2329,19 +2169,21 @@ impl HooksDuty {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clone();
-        // process_started reads /proc/self/stat and /proc/uptime: before the lock every hook call takes.
+        // process_started queries the OS process clock before taking the lock every hook call takes.
         let started = process_started();
         let mut stats = {
             let st = self.stats.lock().unwrap_or_else(|e| e.into_inner());
             st.snapshot(inflight, &apart, started, bound)
         };
         if let Some(out) = stats.as_object_mut() {
-            // gen3 policy.py:685-693 `Host.stats`: what the rules are read from (the store's owner) and what the bodies
-            // run on. The store lane this duty's rules read is the global dir's (fleetd_store::store_jit).
             out.insert("rules".into(), fleetd_store::store_jit::owner_stats(&self.host.config().global_dir));
             out.insert("interpreter".into(), interpreter());
             out.insert("after_waiting".into(), after_waiting);
             out.insert("after_slow_waiting".into(), after_slow_waiting);
+            out.insert(
+                "afterfx_inflight".into(),
+                json!(self.afterfx_inflight.lock().unwrap_or_else(|e| e.into_inner()).len()),
+            );
             out.insert("rungs_table".into(), rungs_table);
             out.insert("friction_tick".into(), json!(friction_tick));
             let tail = self.tail_summary();
@@ -2352,7 +2194,12 @@ impl HooksDuty {
             out.insert("synced_replaces".into(), json!(fleetd_infra::fs::synced_replaces()));
             out.insert("memory_duplicates_cache".into(), crate::facts::memory::cache_stats());
             let (bodies, bytes) = fleetd_store::settings_ops::settings_doc_read_stats();
-            out.insert("settings_doc_reads".into(), json!({"bodies": bodies, "bytes": bytes}));
+            let (global_bodies, global_bytes) =
+                fleetd_store::settings_ops::settings_doc_read_stats_for(&self.host.config().global_dir);
+            out.insert(
+                "settings_doc_reads".into(),
+                json!({"bodies": bodies, "bytes": bytes, "global_bodies": global_bodies, "global_bytes": global_bytes}),
+            );
         }
         stats
     }
@@ -2362,8 +2209,6 @@ impl HooksDuty {
         self.tail.lock().unwrap_or_else(|e| e.into_inner()).summary(crate::tailmeter::epoch_now())
     }
 
-    /// gen3 policy.py `recent_age` and `recent_calls`: seconds since this duty started, and the ring of its newest answered
-    /// calls as (seconds after the start, wall ms, CPU ms), oldest first. The stack's `hook p99` reads it each look.
     pub fn recent_calls(&self) -> (f64, Vec<(f64, f64, f64)>) {
         let st = self.stats.lock().unwrap_or_else(|e| e.into_inner());
         (self.started.elapsed().as_secs_f64(), st.recent.iter().copied().collect())
@@ -2551,7 +2396,6 @@ impl HooksDuty {
         }))
     }
 
-    /// One call onto the tail meter at the wall clock, aged from this duty's start (gen3 policy.py `tail.note`).
     fn note_tail(&self, wall_ms: f64, handed_back: bool) {
         let age_s = self.started.elapsed().as_secs_f64();
         self.tail.lock().unwrap_or_else(|e| e.into_inner()).note(crate::tailmeter::epoch_now(), age_s, wall_ms, handed_back);
@@ -2724,8 +2568,6 @@ impl Duty for HooksDuty {
             held.iter().position(|(t, _, _, _, _)| t == token).and_then(|at| held.remove(at))
         };
         let Some((_, settlement, seat, refused, afterfx_key)) = staged else {
-            // Evicted past `settle_held_cap` or another process's token: the journal may still
-            // carry the settlement (gen3 2faa84a0f7dc — eviction never loses the work).
             self.settle_journaled(token, delivered);
             self.maybe_drain_afterfx();
             return;
@@ -2740,9 +2582,8 @@ impl Duty for HooksDuty {
             }
             self.settle_delivered(&settlement, token, seat.as_deref(), refused.as_deref());
         } else {
-            // KNOWN-undelivered: terminal `drop`, never replayed — only a crash's unknown delivery
-            // replays (the codex 12-04 boundary the journal keeps). The `drop` mark lands BEFORE the
-            // staged hold lifts, so a drain never sees the row open and unmarked.
+            // KNOWN-undelivered: terminal `drop`, never replayed — only a crash's unknown delivery replays. The `drop` mark
+            // lands BEFORE the staged hold lifts, so a drain never sees the row open and unmarked.
             let key = crate::settle::settle_key(&settlement.call_id, &settlement.payload);
             if self.journal_on() {
                 let _ = self.mark_afterfx(&self.journal_root(), &key, token, "drop", Some("answer never written"));
@@ -2770,7 +2611,6 @@ impl Duty for HooksDuty {
     }
 
     fn stop(&self) {
-        // gen3 f9490d3d17fb: the drain verdict's one reader is the stop's journal; only "drained" certifies quiescence.
         let verdict = self.snapshot_clock.drain();
         if verdict != "drained" {
             let alive = self.snapshot_clock.alive();
@@ -2789,8 +2629,8 @@ impl Duty for HooksDuty {
         // The hub-cost trap folder lives under the hook chain's state root (`hubcost.trap_env` hands the rule
         // `ChainConfig::state_root`, `<global>/.state/hooks` by default; the trap effect writes
         // `<that>/.state/hub-cost/scripts/<id>.sh`). The front's own state root (`fleetd-front`) is a different folder:
-        // pruning it left the live trap folder (409k wrappers by 12-15) untouched. Both bounds are settings; one pass is
-        // bounded (hubcost::PRUNE_BATCH).
+        // pruning it left the live trap folder untouched. Both bounds are settings; one pass is bounded
+        // (hubcost::PRUNE_BATCH).
         let trap_root = &self.host.config().state_root;
         let settings = self.host.live_settings();
         let _ = crate::hubcost::sweep_with_settings(trap_root, &settings);
@@ -2814,36 +2654,17 @@ fn words_write(request: &Map<String, Value>) -> bool {
         && !crate::verbs::asks_help(&words[1..])
 }
 
-/// gen3 `as_help` (fleetd/seats/verbs.py): a usage refusal becomes the usage on stdout at exit 0 when help was asked.
 fn as_help(words: &[String], answer: fleetd_infra::duty::CliAnswer) -> fleetd_infra::duty::CliAnswer {
     answer.as_help(words)
 }
 
-/// The bound on one /proc read: /proc/self/stat and /proc/uptime are one line each.
-const PROC_READ_BYTES: u64 = 4096;
-
-/// When this process started, as an epoch (gen3 `hookverbs._started`: /proc/self/stat's start ticks past boot).
 fn process_started() -> Option<f64> {
-    Some(UtcTimestamp::now()?.as_unix_f64() - process_age_s()?)
+    fleetd_infra::proc::process_started_epoch()
 }
 
-/// How long this process has run, in seconds: boot time (/proc/uptime, CLOCK_BOOTTIME) less /proc/self/stat's start
-/// ticks past boot (gen3 settle_inject_ledgers.rs `process_wall_ms`, `hookverbs._started`).
 pub(crate) fn process_age_s() -> Option<f64> {
-    let proc_text = |path: &str| {
-        fleetd_infra::fs::read_no_follow(std::path::Path::new(path), PROC_READ_BYTES, false)
-            .ok()
-            .map(|(bytes, _)| String::from_utf8_lossy(&bytes).into_owned())
-    };
-    let stat = proc_text("/proc/self/stat")?;
-    let ticks: f64 = stat.rsplit_once(')')?.1.split_whitespace().nth(19)?.parse().ok()?;
-    let up: f64 = proc_text("/proc/uptime")?.split_whitespace().next()?.parse().ok()?;
-    Some((up - ticks / USER_HZ).max(0.0))
+    fleetd_infra::proc::process_age_secs()
 }
-
-/// The kernel's clock ticks per second in /proc (USER_HZ): fixed at 100 by Linux's user ABI on every architecture,
-/// whatever the kernel's own HZ, which is what `sysconf(_SC_CLK_TCK)` answers there.
-const USER_HZ: f64 = 100.0;
 
 /// What a policy call carries to its settlement besides the answer: the Stop's reads record, the caller's declared seat
 /// and the chat store its facts read ([`Settlement`]).
@@ -3167,7 +2988,10 @@ export function judge(_call: any, _host: any) {
     fn a_slow_births_read_never_delays_a_concurrent_hook_answer() {
         use std::io::Write;
         use std::os::unix::fs::OpenOptionsExt;
-        const O_NONBLOCK: i32 = 0o4000; // Linux, every architecture this crate builds for
+        #[cfg(target_os = "linux")]
+        const O_NONBLOCK: i32 = 0o4000;
+        #[cfg(target_os = "macos")]
+        const O_NONBLOCK: i32 = 0x0004;
         let root = std::env::temp_dir().join(format!("g5-births-lock-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(root.join("rules")).unwrap();
@@ -3989,5 +3813,17 @@ export function judge(_facts: any, _host: any) {
         assert!(blocker.is_file());
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn process_started_and_age_read_via_infra() {
+        let age = process_age_s().expect("process_age_s reads");
+        assert!(age.is_finite() && (0.0..86_400.0).contains(&age), "unexpected age: {age}");
+        let started = process_started().expect("process_started reads");
+        let now = UtcTimestamp::now().expect("now").as_unix_f64();
+        assert!(
+            started.is_finite() && started > 1_700_000_000.0 && started <= now + 1.0,
+            "unexpected started: {started} vs now {now}"
+        );
     }
 }

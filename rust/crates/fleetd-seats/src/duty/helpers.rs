@@ -1,7 +1,3 @@
-//! `fleet seat helper ...` (gen3 `fleetd/seats/helpers.py:340 Helpers.serve`): standing helpers a seat declares on its
-//! record and one session owns at a time (claim/beat/take/done/release/handover), the helper's brief, and the handover
-//! instant a live recut or an asked handover imposes.
-//!
 //! State: `<global>/.state/helpers/<seat>.<name>.json` (one JSON record per helper), read and rewritten under its lock
 //! (`<path>.lock`); the declaration lives on the seat record's `helpers` field, edited inside the seat's custody fence.
 //! `done` acks a row AS THE SEAT through the front-bound `HelperAckFn` (fleetd-chat's ack op), or leaves it open for the
@@ -18,6 +14,7 @@ const USAGE: &str = "usage: fleet seat helper add <seat> <name> --brief FILE [--
 const FIELD: &str = "helpers";
 const K_MODEL: &str = "helpers.model";
 const K_GRACE: &str = "helpers.handover_grace_s";
+const K_BEAT_STALE: &str = "helpers.beat_stale_s";
 const OWNS: [&str; 1] = ["inbox"];
 const HISTORY_MAX: usize = 50;
 const BRIEF_MAX: u64 = 200_000;
@@ -52,7 +49,6 @@ fn find(record: &Map<String, Value>, name: &str) -> Option<Value> {
     declared(record).into_iter().find(|h| h.get("name").and_then(Value::as_str) == Some(name))
 }
 
-/// Read the helper's state record; a missing file is `{}` (gen3 `read_state`).
 fn read_state(global: &Path, seat: &str, name: &str) -> Map<String, Value> {
     fleetd_infra::fs::read_regular(&state_path(global, seat, name)).ok()
         .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
@@ -60,7 +56,6 @@ fn read_state(global: &Path, seat: &str, name: &str) -> Map<String, Value> {
         .unwrap_or_default()
 }
 
-/// gen3 `locked`: read the record under its lock, apply `f`, write it back when it changed. Returns `(doc, result)`.
 fn locked<T>(global: &Path, seat: &str, name: &str, f: impl FnOnce(&mut Map<String, Value>) -> T) -> Result<(Map<String, Value>, T), String> {
     let path = state_path(global, seat, name);
     if let Some(parent) = path.parent() {
@@ -94,8 +89,6 @@ fn note(doc: &mut Map<String, Value>, now: f64, what: &str) {
     doc.insert("history".into(), json!(hist));
 }
 
-/// gen3 `instant`: `(epoch, why)` of the handover the owner owes, or `(None, None)`: its session became the keeper of
-/// a live recut (the instant is the recut's start), or a handover was asked (its stamp).
 fn instant(global: &Path, doc: &Map<String, Value>) -> (Option<f64>, Option<String>) {
     let seat = doc.get("seat").and_then(Value::as_str).unwrap_or("");
     let Some(owner) = doc.get("owner_session").and_then(Value::as_str).filter(|o| !o.is_empty()) else { return (None, None) };
@@ -320,7 +313,6 @@ fn start_line(seat: &str, entry: &Value, model_default: &str) -> String {
 }
 
 fn stop_clause(text: &str) -> Option<String> {
-    // gen3 STOP_CLAUSE: a brief may not tell its helper to stop for an escalation.
     let lower = text.to_lowercase();
     for (i, line) in lower.split(['.', '\n']).enumerate() {
         let _ = i;
@@ -504,15 +496,30 @@ fn serve_on(duty: &SeatsDuty, call: &Call<'_>, rest: &[String], ack: Option<Help
         }
         "status" => {
             let doc = read_state(&duty.global_dir, &seat, &name);
+            let stale_s = setting_f(duty, &raw, K_BEAT_STALE, 900.0).max(1.0);
+            let beat_at = doc.get("beat").and_then(Value::as_f64);
+            let beat_age_s = beat_at.map(|b| (now - b).max(0.0));
+            let has_owner = doc.get("owner_session").and_then(Value::as_str).is_some_and(|o| !o.is_empty());
+            let beat_stale = has_owner && beat_age_s.is_none_or(|age| age >= stale_s);
+            let beat_state = if !has_owner { "unowned" } else if beat_stale { "stale" } else { "alive" };
             if flags.contains_key("--json") {
-                return CliAnswer::out(0, vec![serde_json::to_string(&Value::Object(doc)).unwrap_or_default()]);
+                let mut out = doc;
+                out.insert("beat_stale_s".into(), json!(stale_s));
+                out.insert("beat_age_s".into(), beat_age_s.map_or(Value::Null, |a| json!(a)));
+                out.insert("beat_stale".into(), json!(beat_stale));
+                out.insert("beat_state".into(), json!(beat_state));
+                return CliAnswer::out(0, vec![serde_json::to_string(&Value::Object(out)).unwrap_or_default()]);
             }
-            let (at, why) = if doc.get("owner_session").and_then(Value::as_str).is_some_and(|o| !o.is_empty()) { instant(&duty.global_dir, &doc) } else { (None, None) };
+            let (at, why) = if has_owner { instant(&duty.global_dir, &doc) } else { (None, None) };
             let flying: Vec<String> = { let mut v: Vec<String> = in_flight_rows(&doc).into_iter().map(|(r, _)| r).collect(); v.sort(); v };
             let open = open_rows(&doc);
+            let beat_desc = match (beat_at, beat_age_s) {
+                (Some(b), Some(age)) => format!("{} ({}s ago, {beat_state}, threshold {}s)", stamp(b), age as i64, stale_s as i64),
+                _ => format!("never ({beat_state}, threshold {}s)", stale_s as i64),
+            };
             ok_lines(vec![
                 format!("{}: model {}, owns its {}, brief {}", label(&seat, &name), h.get("model").and_then(Value::as_str).unwrap_or("None"), h.get("owns").and_then(Value::as_str).unwrap_or("None"), h.get("brief").and_then(Value::as_str).unwrap_or("None")),
-                format!("  owner session: {} (since {}; last beat {})", doc.get("owner_session").and_then(Value::as_str).unwrap_or("none"), doc.get("owner_since").and_then(Value::as_str).unwrap_or("None"), doc.get("beat").and_then(Value::as_f64).map(stamp).unwrap_or_else(|| "never".to_owned())),
+                format!("  owner session: {} (since {}; last beat {beat_desc})", doc.get("owner_session").and_then(Value::as_str).unwrap_or("none"), doc.get("owner_since").and_then(Value::as_str).unwrap_or("None")),
                 format!("  cursor {}, handled {}, in flight {}, open {}", doc.get("cursor").and_then(Value::as_str).unwrap_or("none"), doc.get("handled").and_then(Value::as_i64).unwrap_or(0), if flying.is_empty() { "none".to_owned() } else { flying.join(", ") }, if open.is_empty() { "none".to_owned() } else { open.join(", ") }),
                 format!("  handover owed: {}", if at.is_some() { why.unwrap_or_default() } else { "no".to_owned() }),
             ])

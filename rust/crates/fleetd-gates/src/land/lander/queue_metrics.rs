@@ -120,12 +120,12 @@ pub struct QueueMetrics {
     truncated: bool,
     coverage: Coverage,
     windows: Vec<WindowMetrics>,
-    /// The most recent pushed terminal answer's time in the readable history, None when it names none (12-13, the
-    /// stall reading: minutes since the last pushed land while tickets wait).
+    /// The most recent pushed terminal answer's time in the readable history, None when it names none.
     last_pushed_s: Option<f64>,
-    /// The tickets actually waiting: the visible files minus the ones whose `tip` the land repo's main already holds
-    /// (a break-glass batch or a landed train leaves its ticket file until the driver sweeps it; 12-14). Equal to
-    /// `visible_depth` when no repo was read or git did not answer — the reading then fails toward alarming.
+    // Share the bounded parsed history with the stack fold. No second read or per-ticket reparse.
+    runs: Arc<ParsedRuns>,
+    /// The tickets actually waiting: the visible files minus the ones whose `tip` the land repo's main already holds.
+    /// Equal to `visible_depth` when no repo was read or git did not answer — the reading then fails toward alarming.
     waiting_depth: Option<u64>,
     /// The oldest waiting ticket's age, the `oldest_visible_ticket_age_s` rule over the waiting population alone.
     oldest_wait_s: Option<f64>,
@@ -158,16 +158,26 @@ impl QueueMetrics {
 }
 
 pub fn resolve_queue_dir() -> PathBuf {
-    if let Some(dir) = std::env::var_os("LAND_QUEUE_DIR").filter(|v| !v.is_empty()) {
-        return PathBuf::from(dir);
+    // No HOME at all reads as the current directory, the same fallback as before.
+    let env = |k: &str| {
+        let v = std::env::var_os(k).map(|v| v.to_string_lossy().into_owned());
+        if k == "HOME" { v.filter(|s| !s.is_empty()).or_else(|| Some(".".to_owned())) } else { v }
+    };
+    resolve_queue_dir_in(&env).unwrap_or_else(|| PathBuf::from("."))
+}
+
+/// The land queue dir the environment `env` names: LAND_QUEUE_DIR, else the queue's dir under XDG_STATE_HOME, else
+/// under `$HOME/.local/state`; None when it names none of the three (a reader with a host seam, the fab alarm, asks
+/// here so a fixture's environment decides and the process's never does).
+pub fn resolve_queue_dir_in(env: &dyn Fn(&str) -> Option<String>) -> Option<PathBuf> {
+    let named = |k: &str| env(k).filter(|v| !v.is_empty());
+    if let Some(dir) = named("LAND_QUEUE_DIR") {
+        return Some(PathBuf::from(dir));
     }
-    if let Some(xdg) = std::env::var_os("XDG_STATE_HOME").filter(|v| !v.is_empty()) {
-        return PathBuf::from(xdg).join("gen5-land");
+    if let Some(xdg) = named("XDG_STATE_HOME") {
+        return Some(PathBuf::from(xdg).join("current-land"));
     }
-    let home = std::env::var_os("HOME")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("."));
-    home.join(".local/state/gen5-land")
+    named("HOME").map(|home| PathBuf::from(home).join(".local/state/current-land"))
 }
 
 fn check_dir_no_symlink(path: &Path, label: &str) -> Result<bool, String> {
@@ -237,13 +247,14 @@ struct RunRow {
     door_wait_s: Option<f64>,
     arrival_s: Option<f64>,
     early_conflict: bool,
-    /// The answer's detail, cut to this many bytes: a red's carries the tests it names (12-13, the stall reading).
+    pushed_sha: Option<String>,
+    /// The answer's detail, cut to this many bytes: a red's carries the tests it names.
     detail: String,
 }
 
 impl HeapSize for RunRow {
     fn heap_bytes(&self) -> usize {
-        self.seat.heap_bytes().saturating_add(self.detail.heap_bytes())
+        self.seat.heap_bytes().saturating_add(self.detail.heap_bytes()).saturating_add(self.pushed_sha.heap_bytes())
     }
 }
 
@@ -302,6 +313,11 @@ fn parse_run(raw_line: &[u8]) -> Option<(String, RunRow)> {
             door_wait_s,
             arrival_s,
             early_conflict,
+            pushed_sha: match (&outcome, val["pushed"]["ref"].as_str()) {
+                (Terminal::Pushed, Some("refs/heads/main")) => val["pushed"]["sha"].as_str()
+                    .filter(|sha| crate::land::git::is_oid(sha)).map(str::to_owned),
+                _ => None,
+            },
             detail,
         },
     ))
@@ -748,9 +764,9 @@ impl HeapSize for MainAncestors {
     }
 }
 
-/// What one repo's main reads for the stale-ticket and last-land cures (12-14, the break-glass batch's false reds):
-/// the ref that verified, its head commit's committer time, and (when visible tickets actually carry OID tips) the
-/// cached set of commits its history holds, so a ticket whose `tip` main already contains is stale, not waiting.
+/// What one repo's main reads for the stale-ticket and last-land cures: the ref that verified, its head commit's
+/// committer time, and (when visible tickets actually carry OID tips) the cached set of commits its history holds,
+/// so a ticket whose `tip` main already contains is stale, not waiting.
 struct MainRead {
     git_ref: &'static str,
     head_s: f64,
@@ -896,9 +912,9 @@ fn fetch_main_ancestors(repo: &Path, rev: &str) -> Result<Arc<MainAncestors>, St
 }
 
 /// `refs/remotes/origin/main` only: what the land driver pushes and the follower fetches. A local `refs/heads/main`
-/// can run ahead of what was pushed, so falling back to it would read an unpushed commit as a pushed land (12-14
-/// reviewer fix). Resolves `refs/remotes/origin/main` without spawning git via `fleetd_infra::revlist_cache`,
-/// memoizes `(head_s, ancestors)` per `(repo, main_oid)`, and only runs `git rev-list` when `need_ancestors` is true.
+/// can run ahead of what was pushed, so falling back to it would read an unpushed commit as a pushed land. Resolves
+/// `refs/remotes/origin/main` without spawning git via `fleetd_infra::revlist_cache`, memoizes `(head_s,
+/// ancestors)` per `(repo, main_oid)`, and only runs `git rev-list` when `need_ancestors` is true.
 fn read_main_for(repo: &Path, need_ancestors: bool) -> Result<MainRead, String> {
     let Some(oid) = fleetd_infra::revlist_cache::resolve_ref_sha_no_spawn(repo, MAIN_REF) else {
         if let Some(cache) = MAIN_CACHE.get() {
@@ -982,11 +998,6 @@ pub fn collect_queue_metrics(
     collect_queue_metrics_in(queue_dir, now_s, max_runs_bytes, None)
 }
 
-/// `collect_queue_metrics` with the land repo the stale-ticket and last-land cures read (`release.gen5_follow.repo`,
-/// the gen5 checkout whose origin/main the land queue's tickets' `dest` names): `Some(repo)` adds the main head's
-/// commit time to "since last land" and drops tickets whose tip main already holds from the waiting population.
-/// `None` — `fleet q land-queue`, which knows no repo — keeps the RESULT rows and every visible ticket, failing
-/// toward alarming.
 pub fn collect_queue_metrics_in(
     queue_dir: &Path,
     now_s: f64,
@@ -1073,9 +1084,9 @@ pub fn collect_queue_metrics_in(
         }
     }
 
-    // The waiting population: visible tickets minus the ones whose tip the land repo's main already holds (12-14,
-    // the break-glass batch's false reds). Git unreadable or no repo named leaves every ticket waiting.
-    // Only request main's ancestor set when at least one visible ticket carries a valid OID tip.
+    // The waiting population: visible tickets minus the ones whose tip the land repo's main already holds. Git
+    // unreadable or no repo named leaves every ticket waiting. Only request main's ancestor set when at least one
+    // visible ticket carries a valid OID tip.
     let need_ancestors = parsed_tickets
         .iter()
         .any(|t| t.tip.as_deref().is_some_and(crate::land::git::is_oid));
@@ -1254,6 +1265,7 @@ pub fn collect_queue_metrics_in(
         coverage,
         windows,
         last_pushed_s,
+        runs,
         red_rows,
         pushed_24h_p50_min,
         pushed_24h_known,
@@ -1316,9 +1328,8 @@ fn name_set(segment: &str) -> Vec<String> {
         .collect()
 }
 
-/// The tests a red answer's detail names (12-13, the stall reading): its `new reds:` set beside its `red on main
-/// too:` set, each cut at the next `;`. A detail naming neither marker names no tests: `tests_unread`, never an
-/// empty list of failures.
+/// The tests a red answer's detail names: its `new reds:` set beside its `red on main too:` set, each cut at the
+/// next `;`. A detail naming neither marker names no tests: `tests_unread`, never an empty list of failures.
 fn red_tests(detail: &str) -> (Vec<String>, Vec<String>, bool) {
     let set = |marker: &str| -> Option<Vec<String>> {
         let at = detail.find(marker)?;
@@ -1441,8 +1452,58 @@ pub fn stack_reading(m: &QueueMetrics) -> fleetd_bones::stack_pass::layers::Land
             known: m.pushed_24h_known,
             total: m.pushed_24h_total,
         }),
+        prices: {
+            let pushed = m.runs.rows.values().flatten().filter(|r| r.ts_s <= m.now_s)
+                .filter_map(|r| r.pushed_sha.as_deref()).collect();
+            gate_prices(&m.queue_dir, m.last_pushed_s, m.now_s, &pushed)
+        },
         source,
     }
+}
+
+/// The parts' prices from the newest rows of `gate-costs.jsonl` (scripts/land `gate_costs`: one row per judged default
+/// gate, with its node and the CPU seconds of each part). Only green gates are compared: a red one stops early. A part
+/// needs two green gates now and three before them on one node, and at least a minute of CPU, under which a price is noise.
+fn gate_prices(queue_dir: &Path, last_push_s: Option<f64>, now_s: f64, pushed: &HashSet<&str>) -> Result<fleetd_bones::stack_pass::layers::GatePrices, String> {
+    use fleetd_bones::stack_pass::layers::{GatePrices, PartPrice};
+    const TAIL_BYTES: u64 = 512 * 1024;
+    const MIN_CPU_S: f64 = 60.0;
+    let path = queue_dir.join("gate-costs.jsonl");
+    let (bytes, cut, _) = fleetd_infra::fs::read_no_follow_meta(&path, TAIL_BYTES + 1, true).map_err(|e| format!("{}: {e}", path.display()))?;
+    let (complete, _, _) = runs_tail(&bytes, TAIL_BYTES, cut);
+    let mut newest_s: Option<f64> = None;
+    let mut costs: BTreeMap<(String, String), Vec<f64>> = BTreeMap::new();
+    for row in complete.split(|&b| b == b'\n').filter_map(|l| serde_json::from_slice::<Value>(l).ok()) {
+        let Some(at) = row["at"].as_f64().filter(|&at| at > 0.0 && at <= now_s) else { continue };
+        let (Some(verdict @ ("green" | "red")), Some(node), Some(parts)) =
+            (row["verdict"].as_str(), row["node"].as_str(), row["parts"].as_object()) else { continue };
+        let cpu = |v: &Value| v["cpu_s"].as_u64();
+        if node.is_empty() || node == "-" || !parts.values().any(|v| cpu(v).is_some()) { continue; }
+        // Even a red gate shows the writer is alive. A timestamp alone does not.
+        newest_s = Some(newest_s.map_or(at, |n| n.max(at)));
+        // Staging is absent from selective gates. A green train may never be pushed; join the
+        // exact head to typed pushed results, not the candidate's tip, free text or a ticket count.
+        if verdict != "green" || cpu(&row["parts"]["staging"]).is_none() { continue; }
+        let Some(head) = row["head"].as_str().filter(|h| crate::land::git::is_oid(h)) else { continue };
+        match row["kind"].as_str() {
+            Some("baseline") if row["base"].as_str() == Some(head) => (),
+            Some("train" | "pregate") if pushed.contains(head) => (),
+            _ => continue,
+        }
+        for (part, cost) in parts {
+            if let Some(seconds) = cpu(cost) {
+                costs.entry((node.to_owned(), part.clone())).or_default().push(seconds as f64);
+            }
+        }
+    }
+    let newest_s = newest_s.ok_or_else(|| format!("{}: no row reads", path.display()))?;
+    let parts = costs.into_iter().filter_map(|((node, part), c)| {
+        let (before, now) = c.split_at(c.len().checked_sub(2)?);
+        let before = &before[before.len().saturating_sub(5)..];
+        let before_s = before.iter().copied().fold(0.0, f64::max);
+        (before.len() >= 3 && before_s >= MIN_CPU_S).then(|| PartPrice { part, node, now_s: now.iter().copied().fold(f64::INFINITY, f64::min), before_s })
+    }).collect();
+    Ok(GatePrices { newest_s, last_push_s, parts })
 }
 
 pub fn format_queue_metrics(m: &QueueMetrics) -> Vec<String> {
@@ -1554,7 +1615,6 @@ mod tests {
     #[test]
     fn matched_windows_observed_service_per_seat_and_oldest_visible_age() {
         let dir = scratch("windows");
-        // Fixed reference: 2026-12-08T12:00:00Z = 1796731200
         let now_s: f64 = 1_796_731_200.0;
         let t1_enq_ns: u64 = ((now_s - 600.0) as u64) * 1_000_000_000; // 10m ago (in 1h, 6h, 24h)
         let t2_enq_ns: u64 = ((now_s - 7200.0) as u64) * 1_000_000_000; // 2h ago (in 6h, 24h)
@@ -1626,10 +1686,9 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// The stack's stall reading evidence (12-13, the owner's 3 h land stall): the rows carry the last pushed
-    /// answer's time and each red answer's detail; stack_reading parses the details into the named tests and the
-    /// red-on-main share, never inventing a test name a detail does not carry, and the newest driver transcript's
-    /// last phase line names the driver's phase.
+    /// The stack's stall reading evidence: the rows carry the last pushed answer's time and each red answer's detail;
+    /// stack_reading parses the details into the named tests and the red-on-main share, never inventing a test name a
+    /// detail does not carry, and the newest driver transcript's last phase line names the driver's phase.
     #[test]
     fn red_details_last_push_and_driver_phase_read_through_to_the_stack() {
         let dir = scratch("stall-evidence");
@@ -1704,6 +1763,88 @@ mod tests {
         assert_eq!(driver_phase(&dir), None, "no phase line is no phase, never a guess");
         std::fs::write(logs.join("not-a-driver.log"), "land: driving a train of 9 tip(s)\n").unwrap();
         assert_eq!(driver_phase(&dir), None, "a file that is no driver transcript is never read");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn part_prices_compare_green_gates_of_one_node_and_leave_one_odd_run_out() {
+        let dir = scratch("prices");
+        let read = |last_push| gate_prices(&dir, last_push, 120.0, &HashSet::new());
+        let row = |at: u64, node: &str, verdict: &str, checks: u64| {
+            let parts = json!({"checks": {"cpu_s": checks, "wall_s": 9}, "staging": {"cpu_s": 3, "wall_s": 1}});
+            let head = format!("{at:040x}");
+            json!({"at": at, "kind": "baseline", "head": head, "base": head, "node": node, "verdict": verdict, "parts": parts}).to_string() + "\n"
+        };
+        assert!(read(None).unwrap_err().contains("gate-costs.jsonl"), "no file is no reading, and says which");
+        let mut text = String::from("cut off line\n");
+        for (i, checks) in [230, 12, 245].into_iter().enumerate() {
+            text += &row(100 + i as u64, "fast", "green", checks);
+        }
+        text += &row(110, "slow", "green", 616);
+        text += &row(111, "fast", "red", 9000);
+        text += &row(112, "fast", "green", 480);
+        std::fs::write(dir.join("gate-costs.jsonl"), &text).unwrap();
+        assert_eq!(read(None).unwrap().parts, vec![], "two before is one too few");
+        std::fs::write(dir.join("gate-costs.jsonl"), text.clone() + &row(113, "fast", "green", 240)).unwrap();
+        let got = read(Some(120.0)).unwrap();
+        assert_eq!((got.newest_s, got.last_push_s), (113.0, Some(120.0)));
+        let checks = |got: &fleetd_bones::stack_pass::layers::GatePrices| {
+            assert_eq!(got.parts.len(), 1, "the slow node has one gate, and three seconds are no price: {got:?}");
+            (got.parts[0].part.clone(), got.parts[0].node.clone(), got.parts[0].now_s, got.parts[0].before_s)
+        };
+        assert_eq!(checks(&got), ("checks".into(), "fast".into(), 240.0, 245.0), "one dear run is an odd run");
+        std::fs::write(dir.join("gate-costs.jsonl"), text + &row(113, "fast", "green", 490)).unwrap();
+        assert_eq!(checks(&read(None).unwrap()), ("checks".into(), "fast".into(), 480.0, 245.0), "two in a row are its price");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn gate_prices_follow_pushed_whole_gates_not_probes_or_partial_rows() {
+        use fleetd_bones::stack_pass::{layers::{land_layer, Bound, LayerReads, LayerSettings, Taken}, LayerState};
+        let dir = scratch("published-prices");
+        let now = 1_796_731_200.0;
+        let grade = || {
+            let m = collect_queue_metrics(&dir, now, DEFAULT_MAX_RUNS_BYTES).unwrap();
+            let reads = LayerReads {
+                bound: Bound { land: true, ..Default::default() },
+                land: Some(Taken { asked: now, good: Some((now, stack_reading(&m))), why: None }),
+                ..Default::default()
+            };
+            land_layer(1.0, 1.0, &LayerSettings::defaults(), &reads, now).into_iter()
+                .find(|i| i.item == "gate part prices").unwrap()
+        };
+        assert_eq!(grade().state, LayerState::Unmeasured, "idle hub, no file");
+        let mut runs = String::new();
+        let mut costs = String::new();
+        for (i, cpu) in [120, 120, 120, 240, 240].into_iter().enumerate() {
+            let head = format!("{:040x}", i + 1);
+            let at = now - (4 - i) as f64 * 2100.0 - 30.0;
+            runs += &(json!({"ticket": i.to_string(), "ts": at + 15.0, "outcome": "pushed",
+                "pushed": {"ref":"refs/heads/main", "sha":head}}).to_string() + "\n");
+            costs += &(json!({"at":at, "node":"fast", "kind":"train", "head":head, "verdict":"green",
+                "parts":{"checks":{"cpu_s":cpu},"staging":{"cpu_s":1}}}).to_string() + "\n");
+        }
+        std::fs::write(dir.join("land_runs.jsonl"), runs).unwrap();
+        let missing = grade();
+        let path = dir.join("gate-costs.jsonl");
+        std::fs::write(&path, &costs).unwrap();
+        let dear = grade();
+        assert!(dear.state == LayerState::Broken && dear.reading.contains("2.0x"), "{dear:?}");
+        let mut extra = costs.clone();
+        for (i, kind) in ["pregate", "train", "train"].into_iter().enumerate() {
+            let mut parts = json!({"checks":{"cpu_s":60},"staging":{"cpu_s":1}});
+            if i == 2 { parts.as_object_mut().unwrap().remove("staging"); }
+            extra += &(json!({"at":now-10.0, "node":"fast", "kind":kind, "verdict":"green", "parts":parts,
+                "head":format!("{:040x}", if i == 2 { 5 } else { 9 })}).to_string() + "\n");
+            std::fs::write(&path, &extra).unwrap();
+            assert_eq!(grade(), dear, "unpublished or selective gate {i} cannot erase the rise");
+        }
+        let stale = costs.lines().next().unwrap();
+        std::fs::write(&path, format!("{stale}\n{}\n", json!({"at":now}))).unwrap();
+        assert_eq!(grade().state, LayerState::Broken, "a timestamp without costs is not a fresh price");
+        std::fs::write(&path, "bad row\n").unwrap();
+        assert_eq!(grade().state, LayerState::Broken, "lost all prices while landing");
+        assert_eq!(missing.state, LayerState::Broken, "active hub, no file: {missing:?}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -2033,17 +2174,13 @@ mod tests {
         git(repo, &["rev-parse", "HEAD"])
     }
 
-    /// The 12-14 falsifier (a)+(b)+(c): a ticket whose tip the land repo's main already holds (the break-glass
-    /// batch's shape — main moved, no RESULT `pushed` row) leaves the waiting population and its age, while a ticket
-    /// whose tip is not on main — and one whose tip cannot be read — still count and still read their real age. With
-    /// no pushed row in land_runs, "since last land" reads the main head's commit time, not staleness.
+    /// With no pushed row in land_runs, "since last land" reads the main head's commit time, not staleness.
     #[test]
     fn stale_on_main_tickets_leave_the_wait_and_main_head_reads_last_land() {
         let dir = scratch("stale-on-main");
         let repo = dir.join("repo");
         std::fs::create_dir_all(&repo).unwrap();
         git(&repo, &["init", "-q", "-b", "main"]);
-        // now_s = 2026-12-08T12:00:00Z; main's head landed 10m ago, the waiting tip is a sibling commit 30m ago.
         let now_s: f64 = 1_796_731_200.0;
         let now_i = now_s as i64;
         commit_at(&repo, "base", now_i - 7 * 3600);

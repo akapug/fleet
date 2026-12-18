@@ -1,0 +1,213 @@
+After a reboot nothing starts the fabd that `fab init-local` set up: 12-16, on a Mac, the next `fab test` waited
+client.door_restart_wait_s (20 s) and failed on its socket's path, and only a second `fab init-local` helped. A call that
+finds this machine's own init-local server closed now starts it as init-local did and is sent once it answers; a gateway, a
+token binding or a client root without the init-local marker is never started. It sits last: it wraps dialContext in
+internal/fabd/fabd.go, which 500-door_restart_gap.patch and 470-follow_wait_mux.patch change first.
+
+diff --git a/internal/fabd/fabd.go b/internal/fabd/fabd.go
+index 818614f..ac21095 100644
+--- a/internal/fabd/fabd.go
++++ b/internal/fabd/fabd.go
+@@ -298,7 +298,7 @@ func dialContext(ctx context.Context, b *Binding, request proto.Request, streamP
+ 	if timeout <= 0 {
+ 		timeout = callTimeout
+ 	}
+-	return throughDrain(ctx, b.Gateway, request.Op, func() (map[string]any, error) {
++	once := func() (map[string]any, error) {
+ 		return routeCall(b, func(one *Binding) (map[string]any, error) {
+ 			c, err := openCall(ctx, one, request.Op, timeout)
+ 			if err != nil {
+@@ -307,6 +307,13 @@ func dialContext(ctx context.Context, b *Binding, request proto.Request, streamP
+ 			defer c.close()
+ 			return c.exchange(ctx, one, request, streamPath, offset, length, to, timeout)
+ 		})
++	}
++	return throughDrain(ctx, b.Gateway, request.Op, func() (map[string]any, error) {
++		reply, err := once()
++		if err != nil && startedOwnServer(b, err) { // nothing was sent, so this is the first send
++			return once()
++		}
++		return reply, err
+ 	})
+ }
+ 
+diff --git a/internal/fabd/gen5_own_server_test.go b/internal/fabd/gen5_own_server_test.go
+new file mode 100644
+index 0000000..e0d2006
+--- /dev/null
++++ b/internal/fabd/gen5_own_server_test.go
+@@ -0,0 +1,77 @@
++package fabd
++
++import (
++	"os"
++	"path/filepath"
++	"sync/atomic"
++	"testing"
++	"time"
++
++	"github.com/akapug/fleet/client/internal/fabdtest"
++	"github.com/akapug/fleet/client/internal/proto"
++)
++
++// ownServerCase is a server whose door is closed, with a client root the way init-local leaves one; start reopens it.
++func ownServerCase(t *testing.T, marked bool) (*Binding, *atomic.Int32, *atomic.Int32) {
++	t.Helper()
++	shrinkDrain(t, 300*time.Millisecond)
++	var sent, starts atomic.Int32
++	s := fabdtest.New(t, func(string, map[string]any) map[string]any {
++		sent.Add(1)
++		return okReply(map[string]any{"job": "job_mine"})
++	})
++	reopen := hideSocket(t, s.Socket)
++	b := testBinding(t, s)
++	root := t.TempDir()
++	if err := os.MkdirAll(filepath.Join(root, "run"), 0o700); err != nil {
++		t.Fatal(err)
++	}
++	if err := os.WriteFile(filepath.Join(root, "fabd.json"), []byte("{}"), 0o600); err != nil {
++		t.Fatal(err)
++	}
++	real := s.Socket
++	b.Socket = filepath.Join(root, "run", "fabd.sock")
++	client := t.TempDir()
++	b.Identity = filepath.Join(client, "id_ed25519")
++	if marked {
++		if err := os.WriteFile(filepath.Join(client, ".init-local.json"), []byte(`{"fabd":"`+root+`"}`), 0o600); err != nil {
++			t.Fatal(err)
++		}
++	}
++	old := serveOwn
++	ownServerTried.Store(false)
++	serveOwn = func(got string) error {
++		starts.Add(1)
++		if got != root {
++			t.Errorf("started %q, want %q", got, root)
++		}
++		reopen()
++		b.Identity = "" // the stand-in server takes the token, not a key proof
++		return os.Symlink(real, b.Socket)
++	}
++	t.Cleanup(func() { serveOwn = old; ownServerTried.Store(false) })
++	return b, &sent, &starts
++}
++
++func TestGen5ACallStartsTheServerInitLocalSetUp(t *testing.T) {
++	b, sent, starts := ownServerCase(t, true)
++	reply, err := Call(b, proto.Request{Op: "job.submit"}, "", 0)
++	if err != nil || Str(reply["job"]) != "job_mine" || sent.Load() != 1 || starts.Load() != 1 {
++		t.Fatalf("a call to our own stopped server = %v, %v, sent %d, started %d; want it started once and sent once", reply, err, sent.Load(), starts.Load())
++	}
++}
++
++func TestGen5AServerSomebodyElseRunsIsNeverStarted(t *testing.T) {
++	b, sent, starts := ownServerCase(t, false)
++	if _, err := Call(b, proto.Request{Op: "job.submit"}, "", 0); err == nil || sent.Load() != 0 || starts.Load() != 0 {
++		t.Fatalf("no marker: err %v, sent %d, started %d; want the plain no-answer", err, sent.Load(), starts.Load())
++	}
++}
++
++func TestGen5WaitZeroStartsNothing(t *testing.T) {
++	b, _, starts := ownServerCase(t, true)
++	shrinkDrain(t, 0)
++	if _, err := Call(b, proto.Request{Op: "whoami"}, "", 0); err == nil || starts.Load() != 0 {
++		t.Fatalf("wait 0: err %v, started %d", err, starts.Load())
++	}
++}
+diff --git a/internal/fabd/ownserver.go b/internal/fabd/ownserver.go
+new file mode 100644
+index 0000000..969805e
+--- /dev/null
++++ b/internal/fabd/ownserver.go
+@@ -0,0 +1,91 @@
++package fabd
++
++import (
++	"encoding/json"
++	"errors"
++	"net"
++	"os"
++	"os/exec"
++	"path/filepath"
++	"sync/atomic"
++	"syscall"
++	"time"
++)
++
++// `fab init-local` starts this machine's own fabd in the background and nothing else ever starts it again: after a reboot
++// the next `fab test` waited client.door_restart_wait_s for a server nobody was starting, then failed on its socket's path.
++// A client root init-local set up names its server in .init-local.json, so a call that finds that server's door closed
++// starts it, the way init-local did, and is sent once it answers. A server somebody else runs (no marker, a gateway, a
++// token file) is never started. client.door_restart_wait_s 0 turns this off with the wait.
++
++// ownServerRoot is the state root of the fabd init-local set up for this binding, "" for any other binding.
++func ownServerRoot(b *Binding) string {
++	if b.Gateway != nil || b.Identity == "" {
++		return ""
++	}
++	data, err := os.ReadFile(filepath.Join(filepath.Dir(b.Identity), ".init-local.json"))
++	if err != nil {
++		return ""
++	}
++	var marker struct {
++		Fabd string `json:"fabd"`
++	}
++	if json.Unmarshal(data, &marker) != nil || marker.Fabd == "" || b.Socket != filepath.Join(marker.Fabd, "run", "fabd.sock") {
++		return ""
++	}
++	if _, err := os.Stat(filepath.Join(marker.Fabd, "fabd.json")); err != nil {
++		return ""
++	}
++	return marker.Fabd
++}
++
++// serveOwn runs `fabd --state-root ROOT serve` from this program's own release in a session of its own, its output in
++// ROOT/fabd.log. Two clients may both start one: fabd holds its state root, so the second ends and both reach the first.
++// A var so a test can stand in for it.
++var serveOwn = func(root string) error {
++	exe, err := os.Executable()
++	if err != nil {
++		return err
++	}
++	if resolved, err := filepath.EvalSymlinks(exe); err == nil {
++		exe = resolved
++	}
++	log, err := os.OpenFile(filepath.Join(root, "fabd.log"), os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
++	if err != nil {
++		return err
++	}
++	defer log.Close()
++	cmd := exec.Command(filepath.Join(filepath.Dir(exe), "fabd"), "--state-root", root, "serve")
++	cmd.Stdout, cmd.Stderr = log, log
++	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
++	return cmd.Start()
++}
++
++var ownServerTried atomic.Bool
++
++// startedOwnServer says whether err was this machine's own fabd not running and it answers now. One try per process.
++func startedOwnServer(b *Binding, err error) bool {
++	var un *Unreachable
++	if !errors.As(err, &un) || !un.Unsent || !un.Closed {
++		return false
++	}
++	wait := restartWait(b.Gateway)
++	root := ownServerRoot(b)
++	if wait <= 0 || root == "" || !ownServerTried.CompareAndSwap(false, true) {
++		return false
++	}
++	logPath := filepath.Join(root, "fabd.log")
++	errLine("your Fab server is not running; starting it (its log: %s)", logPath)
++	if err := serveOwn(root); err != nil {
++		errLine("could not start it: %v. Start it by hand: fab init-local", err)
++		return false
++	}
++	for deadline := time.Now().Add(wait); time.Now().Before(deadline); time.Sleep(50 * time.Millisecond) {
++		if c, err := net.Dial("unix", b.Socket); err == nil {
++			c.Close()
++			return true
++		}
++	}
++	errLine("it did not answer within %d s; its log says why: %s", int64(wait/time.Second), logPath)
++	return false
++}

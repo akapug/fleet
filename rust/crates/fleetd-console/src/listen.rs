@@ -1,9 +1,4 @@
 //! Network admission, loopback/tailnet validation, connection bounds, and local IPC binding.
-//!
-//! Loopback checks accept IPv4 `127.0.0.0/8`, IPv6 `::1`, and IPv4-mapped IPv6
-//! `::ffff:127.0.0.0/104`. Tailnet validation enforces Tailscale's CGNAT (`100.64.0.0/10`)
-//! and ULA (`fd7a:115c:a1e0::/48`) ranges and refuses startup when `console.tailnet_bind` is
-//! set without non-empty `console.tailnet_peers` (`fleetd/console.py:213-238`).
 
 use crate::door::OwnerDoor;
 use crate::http::{write_http_response, Console, HttpResponse};
@@ -28,8 +23,6 @@ pub struct TailnetDoor {
     pub allowed_peers: BTreeSet<IpAddr>,
 }
 
-/// True when `ip` is in Tailscale's IPv4 CGNAT (`100.64.0.0/10`) or IPv6 ULA
-/// (`fd7a:115c:a1e0::/48`) range (`fleetd/console.py:62`).
 pub fn is_tailnet_ip(ip: IpAddr) -> bool {
     match normalize_ip(ip) {
         IpAddr::V4(v4) => { let [a, b, _, _] = v4.octets(); a == 100 && (b & 0xC0) == 64 }
@@ -40,8 +33,6 @@ pub fn is_tailnet_ip(ip: IpAddr) -> bool {
 fn strip_brackets(s: &str) -> &str { s.trim_start_matches('[').trim_end_matches(']') }
 fn lock_unpoison<T>(m: &Mutex<T>) -> MutexGuard<'_, T> { m.lock().unwrap_or_else(|p| p.into_inner()) }
 
-/// Validate `console.tailnet_bind` and `console.tailnet_peers` at startup (`fleetd/console.py:213`).
-/// Returns `Ok(None)` when `bind` is empty; refuses non-tailnet addresses or empty peer sets.
 pub fn validate_tailnet_door(bind: &str, peers: &BTreeSet<IpAddr>) -> Result<Option<TailnetDoor>, String> {
     let clean = bind.trim();
     if clean.is_empty() { return Ok(None); }
@@ -68,8 +59,6 @@ pub fn normalize_ip(ip: IpAddr) -> IpAddr {
     }
 }
 
-/// True only when `ip` is a loopback address, including IPv4-mapped IPv6 loopback
-/// (`::ffff:127.0.0.1`, `fleetd/console.py:176-185`).
 pub fn is_loopback_peer(ip: IpAddr) -> bool { normalize_ip(ip).is_loopback() }
 
 /// True when `name` (without brackets or port) names a loopback host.
@@ -120,9 +109,24 @@ pub const TAILNET_NAME_SUFFIX: &str = concat!(".ts", ".net");
 /// This machine's short host name as one DNS label: the kernel's node name up to its first dot, lowercased, every
 /// character outside `[a-z0-9-]` dropped. Empty when the name cannot be read.
 pub fn machine_short_hostname() -> String {
-    ["/proc/sys/kernel/hostname", "/etc/hostname"].into_iter()
-        .find_map(|path| String::from_utf8(fleetd_infra::fs::read_regular(path.as_ref()).ok()?).ok())
-        .map_or_else(String::new, |raw| short_label(&raw))
+    #[cfg(target_os = "linux")]
+    {
+        ["/proc/sys/kernel/hostname", "/etc/hostname"].into_iter()
+            .find_map(|path| String::from_utf8(fleetd_infra::fs::read_regular(path.as_ref()).ok()?).ok())
+            .map_or_else(String::new, |raw| short_label(&raw))
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let raw = std::process::Command::new("/bin/hostname")
+            .output()
+            .or_else(|_| std::process::Command::new("hostname").output())
+            .ok()
+            .filter(|o| o.status.success())
+            .and_then(|o| String::from_utf8(o.stdout).ok())
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| std::env::var("HOSTNAME").ok().filter(|s| !s.trim().is_empty()));
+        raw.map_or_else(String::new, |raw| short_label(&raw))
+    }
 }
 
 fn short_label(raw: &str) -> String {
@@ -246,7 +250,6 @@ impl Drop for MdnsName {
     }
 }
 
-/// DNS-rebinding defence matching Gen3 `fleetd/console.py:194-210`.
 pub fn host_allowed(host_header: &str, bound: &str, port: u16) -> bool {
     let Some((name, Some(got_port))) = split_host(host_header) else { return false; };
     if got_port != port { return false; }
@@ -282,14 +285,28 @@ impl ConnectionLimiter {
     }
 }
 
-/// Bind a local Unix IPC socket through the shared `fleetd_infra::accept::Acceptor`
-/// (`DECISIONS.md` (plan home) 12-03 1:55am PT: one connection model for every gen5 Unix socket).
 pub fn bind_local_ipc(socket: &Path, limits: AcceptLimits) -> Result<Arc<Acceptor>, String> {
     Acceptor::bind(socket.to_path_buf(), limits)
 }
 
 /// Running TCP HTTP listener handle with clean shutdown on `stop()` or `Drop`.
-pub struct HttpServerHandle { addr: SocketAddr, stop: Arc<AtomicBool>, join: Mutex<Option<JoinHandle<()>>> }
+pub struct HttpServerHandle {
+    addr: SocketAddr,
+    stop: Arc<AtomicBool>,
+    join: Mutex<Option<JoinHandle<()>>>,
+    #[cfg(all(test, target_os = "linux"))]
+    accept_tid_rx: Mutex<Option<std::sync::mpsc::Receiver<u32>>>,
+    #[cfg(all(test, target_os = "linux"))]
+    worker_tids: Arc<Mutex<BTreeSet<u32>>>,
+}
+
+#[cfg(all(test, target_os = "linux"))]
+fn current_linux_tid() -> u32 {
+    std::fs::read_link("/proc/thread-self")
+        .ok()
+        .and_then(|p| p.file_name().and_then(|n| n.to_str()).and_then(|s| s.parse().ok()))
+        .unwrap_or(0)
+}
 
 impl HttpServerHandle {
     pub fn addr(&self) -> SocketAddr { self.addr }
@@ -343,16 +360,24 @@ fn serve_tcp_pool<F, R>(
     refuse: R,
 ) -> io::Result<HttpServerHandle>
 where
-    F: Fn(&mut TcpStream, IpAddr) + Send + Sync + 'static,
+    F: Fn(&mut TcpStream, IpAddr, &AtomicBool) + Send + Sync + 'static,
     R: Fn(&mut TcpStream, IpAddr) + Send + 'static,
 {
     let (addr, stop) = (listener.local_addr()?, Arc::new(AtomicBool::new(false)));
     let stop_flag = Arc::clone(&stop);
+    #[cfg(all(test, target_os = "linux"))]
+    let (accept_tid_tx, accept_tid_rx) = std::sync::mpsc::sync_channel(1);
+    #[cfg(all(test, target_os = "linux"))]
+    let worker_tids = Arc::new(Mutex::new(BTreeSet::new()));
+    #[cfg(all(test, target_os = "linux"))]
+    let worker_tids_bg = Arc::clone(&worker_tids);
     let max_workers = max_workers.max(1);
     let max_queued = max_workers.saturating_mul(2).max(16);
     let queue = Arc::new((Mutex::new(PoolState { jobs: VecDeque::new(), idle: 0, workers: 0, closed: false }), Condvar::new()));
     let handle_conn = Arc::new(handle_conn);
     let handle = thread::Builder::new().name(accept_name.into()).spawn(move || {
+        #[cfg(all(test, target_os = "linux"))]
+        let _ = accept_tid_tx.send(current_linux_tid());
         let mut workers = Vec::new();
         let mut err_streak = 0u32;
         loop {
@@ -372,8 +397,6 @@ where
             let spawn_worker = {
                 let mut st = lock_unpoison(&queue.0);
                 if st.jobs.len() >= max_queued {
-                    // The queue guard drops BEFORE the refusal write: a slow client must never
-                    // hold the pool's lock (task/13855 — this used to be a bare `drop(stream)`).
                     drop(st);
                     refuse(&mut stream, peer.ip());
                     false
@@ -386,8 +409,17 @@ where
                 }
             };
             if spawn_worker {
-                let (q, handler) = (Arc::clone(&queue), Arc::clone(&handle_conn));
+                let (q, handler, closing) = (Arc::clone(&queue), Arc::clone(&handle_conn), Arc::clone(&stop_flag));
+                #[cfg(all(test, target_os = "linux"))]
+                let wtids = Arc::clone(&worker_tids_bg);
                 match thread::Builder::new().name(worker_name.into()).spawn(move || {
+                    #[cfg(all(test, target_os = "linux"))]
+                    {
+                        let tid = current_linux_tid();
+                        if tid != 0 {
+                            lock_unpoison(&wtids).insert(tid);
+                        }
+                    }
                     let _guard = WorkerGuard { queue: Arc::clone(&q) };
                     loop {
                         let job = {
@@ -401,7 +433,7 @@ where
                             }
                         };
                         let Some((mut s, ip)) = job else { break; };
-                        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| handler(&mut s, ip)));
+                        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| handler(&mut s, ip, &closing)));
                     }
                 }) {
                     Ok(wh) => workers.push(wh),
@@ -417,7 +449,15 @@ where
         }
         for wh in workers { let _ = wh.join(); }
     })?;
-    Ok(HttpServerHandle { addr, stop, join: Mutex::new(Some(handle)) })
+    Ok(HttpServerHandle {
+        addr,
+        stop,
+        join: Mutex::new(Some(handle)),
+        #[cfg(all(test, target_os = "linux"))]
+        accept_tid_rx: Mutex::new(Some(accept_tid_rx)),
+        #[cfg(all(test, target_os = "linux"))]
+        worker_tids,
+    })
 }
 
 /// Start serving `console` on an already-bound `TcpListener` (so port 0 can be resolved before
@@ -427,7 +467,7 @@ pub fn start_console_http(listener: TcpListener, console: Arc<Console>, kind: Li
     if kind == ListenerKind::Loopback { console.warm_on_start(); }
     let metrics = Arc::clone(console.metrics());
     serve_tcp_pool(listener, "fleetd-console-http", "fleetd-console-req", max_workers, timeout,
-        move |s, ip| { let _ = console.handle_stream(s, ip, kind); },
+        move |s, _ip, closing| { if let Ok(peer) = s.peer_addr() { let _ = console.serve_peer(s, peer, kind, closing); } },
         move |s, _ip| {
             metrics.note_listener_refusal();
             let _ = write_http_response(s, HttpResponse::plain(503, "too many connections waiting; retry shortly"), false);
@@ -439,10 +479,8 @@ pub fn start_console_http(listener: TcpListener, console: Arc<Console>, kind: Li
 pub fn start_door_http(listener: TcpListener, door: Arc<OwnerDoor>) -> io::Result<HttpServerHandle> {
     let timeout = Duration::from_secs(door.settings().read_timeout_s.max(1));
     serve_tcp_pool(listener, "fleetd-door-http", "fleetd-door-req", DOOR_MAX_WORKERS, timeout,
-        move |s, ip| { let _ = door.handle_stream(s, ip); },
+        move |s, ip, _| { let _ = door.handle_stream(s, ip); },
         move |s, _ip| {
-            // The door speaks HTTP only (handle_stream reads an HTTP head); its 503 status line is also the
-            // refusal line a raw client on this socket reads (task/13855).
             let _ = write_http_response(s, HttpResponse::plain(503, "owner door busy: too many connections waiting; retry shortly"), true);
         })
 }
@@ -460,6 +498,17 @@ mod tests {
 
     static SERIAL: StdMutex<()> = StdMutex::new(());
 
+    /// A read for a test that counts answers: a signal's Interrupted is retried, never counted as
+    /// "no answer" (a silent skip would read as a flaky 503 count of zero).
+    fn read_retrying(s: &mut TcpStream, buf: &mut [u8]) -> io::Result<usize> {
+        loop {
+            match s.read(buf) {
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                other => return other,
+            }
+        }
+    }
+
     struct NoAuth;
     impl OwnerAuthority for NoAuth {
         fn valid_owner_session(&self, _token: &str) -> bool { false }
@@ -476,25 +525,28 @@ mod tests {
         fn write_api(&self, _path: &str, _payload: Value) -> BackendOutcome { BackendOutcome::Unknown("test".into()) }
     }
 
-    fn count_threads_named(comm_name: &str) -> usize {
-        let Ok(entries) = std::fs::read_dir("/proc/self/task") else { return 0 };
-        entries.flatten().filter(|e| std::fs::read_to_string(e.path().join("comm")).is_ok_and(|c| c.trim() == comm_name)).count()
+    #[cfg(target_os = "linux")]
+    fn wait_accept_tid(srv: &HttpServerHandle) -> u32 {
+        let rx = lock_unpoison(&srv.accept_tid_rx).take().expect("accept_tid_rx");
+        let tid = rx.recv().expect("accept thread sent its Linux TID");
+        assert_ne!(tid, 0, "accept thread must report a non-zero Linux TID");
+        tid
     }
 
-    fn thread_cpu_for_comm(comm_name: &str) -> Duration {
-        let Ok(entries) = std::fs::read_dir("/proc/self/task") else { return Duration::ZERO };
-        let mut total = Duration::ZERO;
-        for entry in entries.flatten() {
-            let Ok(comm) = std::fs::read_to_string(entry.path().join("comm")) else { continue };
-            if comm.trim() == comm_name {
-                if let Ok(tid) = entry.file_name().to_string_lossy().parse::<u32>() {
-                    if let Some(cpu) = fleetd_infra::proc::task_cpu(tid) { total += cpu; }
-                }
-            }
-        }
-        total
+    #[cfg(target_os = "linux")]
+    fn count_live_worker_tids(srv: &HttpServerHandle, comm_name: &str) -> usize {
+        let tids: Vec<u32> = lock_unpoison(&srv.worker_tids).iter().copied().collect();
+        tids.into_iter()
+            .filter(|tid| {
+                std::fs::read_to_string(format!("/proc/self/task/{tid}/comm"))
+                    .is_ok_and(|c| c.trim() == comm_name)
+            })
+            .count()
     }
 
+    // Reads this server's own accept-thread CPU from Linux `/proc/self/task/<tid>/stat`; off Linux
+    // the reader would return Duration::ZERO and assert vacuously.
+    #[cfg(target_os = "linux")]
     #[test]
     fn accept_error_loops_do_not_busy_spin_on_console_and_door() {
         let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
@@ -508,10 +560,11 @@ mod tests {
         let settings = ConsoleSettings { port, warm_on_start: false, request_timeout_s: 1.0, ..Default::default() };
         let console = Arc::new(Console::try_new(PathBuf::from(&dir), settings, Some("tok".into()), Arc::new(NoAuth), Arc::new(NoWrite)).unwrap());
         let console_srv = start_console_http(listener, console, ListenerKind::Loopback).unwrap();
+        let console_tid = wait_accept_tid(&console_srv);
         thread::sleep(Duration::from_millis(50));
-        let c0 = thread_cpu_for_comm("fleetd-console-");
+        let c0 = fleetd_infra::proc::task_cpu(console_tid).unwrap_or(Duration::ZERO);
         thread::sleep(Duration::from_millis(300));
-        let c1 = thread_cpu_for_comm("fleetd-console-");
+        let c1 = fleetd_infra::proc::task_cpu(console_tid).unwrap_or(Duration::ZERO);
         console_srv.stop();
         let console_cpu = c1.saturating_sub(c0);
 
@@ -520,10 +573,11 @@ mod tests {
         door_listener.set_nonblocking(true).unwrap();
         let door = Arc::new(OwnerDoor::new_unpublished(OwnerDoorSettings { port: door_port, read_timeout_s: 1, ..Default::default() }, Arc::new(NoDoorBackend)).unwrap());
         let door_srv = start_door_http(door_listener, door).unwrap();
+        let door_tid = wait_accept_tid(&door_srv);
         thread::sleep(Duration::from_millis(50));
-        let d0 = thread_cpu_for_comm("fleetd-door-htt");
+        let d0 = fleetd_infra::proc::task_cpu(door_tid).unwrap_or(Duration::ZERO);
         thread::sleep(Duration::from_millis(300));
-        let d1 = thread_cpu_for_comm("fleetd-door-htt");
+        let d1 = fleetd_infra::proc::task_cpu(door_tid).unwrap_or(Duration::ZERO);
         door_srv.stop();
         let door_cpu = d1.saturating_sub(d0);
 
@@ -532,6 +586,9 @@ mod tests {
         assert!(door_cpu < Duration::from_millis(50), "door accept loop busy-spun on accept errors: {door_cpu:?} CPU in 300ms wall");
     }
 
+    // Counts only THIS door server's live worker TIDs via Linux `/proc/self/task/<tid>/comm`; off
+    // Linux the reader would return 0 and assert vacuously.
+    #[cfg(target_os = "linux")]
     #[test]
     fn start_door_http_caps_concurrent_request_threads() {
         let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
@@ -542,7 +599,7 @@ mod tests {
         let mut conns = Vec::with_capacity(48);
         for _ in 0..48 { conns.push(TcpStream::connect(srv.addr()).unwrap()); }
         thread::sleep(Duration::from_millis(200));
-        let spawned = count_threads_named("fleetd-door-req");
+        let spawned = count_live_worker_tids(&srv, "fleetd-door-req");
         drop(conns);
         srv.stop();
         assert!(spawned <= 32, "start_door_http spawned {spawned} unbounded request threads for 48 connections");
@@ -565,16 +622,22 @@ mod tests {
         let mut conns = Vec::with_capacity(40);
         for _ in 0..40 {
             let s = TcpStream::connect(srv.addr()).unwrap();
-            let _ = s.set_read_timeout(Some(Duration::from_millis(80)));
+            let _ = s.set_read_timeout(Some(Duration::from_millis(20)));
             conns.push(s);
         }
-        thread::sleep(Duration::from_millis(300));
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while metrics.listener_refusals() == before && std::time::Instant::now() < deadline {
+            thread::park_timeout(Duration::from_millis(10));
+        }
         let mut refused = 0usize;
         let mut buf = [0u8; 64];
-        for s in &mut conns {
-            if let Ok(n) = s.read(&mut buf) {
-                if n > 0 && buf[..n].starts_with(b"HTTP/1.1 503") { refused += 1; }
+        while refused == 0 && std::time::Instant::now() < deadline {
+            for s in conns.iter_mut().rev() {
+                if let Ok(n) = read_retrying(s, &mut buf) {
+                    if n > 0 && buf[..n].starts_with(b"HTTP/1.1 503") { refused += 1; }
+                }
             }
+            if refused == 0 { thread::park_timeout(Duration::from_millis(10)); }
         }
         drop(conns);
         srv.stop();
@@ -596,16 +659,19 @@ mod tests {
         let mut conns = Vec::with_capacity(60);
         for _ in 0..60 {
             let s = TcpStream::connect(srv.addr()).unwrap();
-            let _ = s.set_read_timeout(Some(Duration::from_millis(80)));
+            let _ = s.set_read_timeout(Some(Duration::from_millis(20)));
             conns.push(s);
         }
-        thread::sleep(Duration::from_millis(300));
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
         let mut refused = 0usize;
         let mut buf = [0u8; 64];
-        for s in &mut conns {
-            if let Ok(n) = s.read(&mut buf) {
-                if n > 0 && buf[..n].starts_with(b"HTTP/1.1 503") { refused += 1; }
+        while refused == 0 && std::time::Instant::now() < deadline {
+            for s in conns.iter_mut().rev() {
+                if let Ok(n) = read_retrying(s, &mut buf) {
+                    if n > 0 && buf[..n].starts_with(b"HTTP/1.1 503") { refused += 1; }
+                }
             }
+            if refused == 0 { thread::park_timeout(Duration::from_millis(10)); }
         }
         drop(conns);
         srv.stop();
@@ -626,24 +692,41 @@ mod tests {
         let mut conns = Vec::with_capacity(40);
         for _ in 0..40 {
             let s = TcpStream::connect(srv.addr()).unwrap();
-            let _ = s.set_read_timeout(Some(Duration::from_millis(50)));
+            let _ = s.set_read_timeout(Some(Duration::from_millis(20)));
             conns.push(s);
         }
-        thread::sleep(Duration::from_millis(200));
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
         let mut closed = 0usize;
         let mut buf = [0u8; 64];
-        for s in &mut conns {
-            match s.read(&mut buf) {
-                // task/13855: a refused connection is answered 503 before the close, never a bare drop.
-                Ok(n) if n > 0 && buf[..n].starts_with(b"HTTP/1.1 503") => closed += 1,
-                Ok(0) => closed += 1,
-                Err(e) if matches!(e.kind(), io::ErrorKind::ConnectionReset | io::ErrorKind::BrokenPipe) => closed += 1,
-                _ => {}
+        while closed == 0 && std::time::Instant::now() < deadline {
+            for s in conns.iter_mut().rev() {
+                match read_retrying(s, &mut buf) {
+                    Ok(n) if n > 0 && buf[..n].starts_with(b"HTTP/1.1 503") => closed += 1,
+                    Ok(0) => closed += 1,
+                    Err(e) if matches!(e.kind(), io::ErrorKind::ConnectionReset | io::ErrorKind::BrokenPipe) => closed += 1,
+                    _ => {}
+                }
             }
+            if closed == 0 { thread::park_timeout(Duration::from_millis(10)); }
         }
         drop(conns);
         srv.stop();
         let _ = std::fs::remove_dir_all(&dir);
         assert!(closed > 0, "start_console_http hoarded all 40 saturated connections in an unbounded queue (0 closed or refused)");
+    }
+
+    #[test]
+    fn machine_short_hostname_and_darwin_local_label_match_install_url_contract() {
+        let host = machine_short_hostname();
+        assert!(!host.is_empty(), "machine_short_hostname must return a non-empty DNS label");
+        let expanded = expand_name(DEFAULT_HOST_NAME, &host);
+        assert_eq!(expanded, format!("fleet-{host}.localhost"));
+        assert_eq!(validate_name("console.host_name", &expanded, HOST_NAME_SUFFIX), Ok(()));
+
+        assert_eq!(short_label("Dev-MacBook.example\n"), "dev-macbook");
+        assert_eq!(
+            expand_name(DEFAULT_HOST_NAME, "Dev-MacBook.example\n"),
+            "fleet-dev-macbook.localhost"
+        );
     }
 }

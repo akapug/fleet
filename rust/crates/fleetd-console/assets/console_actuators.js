@@ -1,9 +1,3 @@
-// The Actuators page's own script: the owner's switches and oversight modes, and the sampler's rate, in place.
-// Sent only with a page the loopback listener drew with its token (console.py `_shell`), so the phone's page carries
-// none of it. A press posts to this console's own listener, which runs the door's handler for the route (console.py
-// `_write`): a switch or mode goes to the resident's one setter (`/api/owner/toggle`), and the rate goes to
-// fleetd/ownerweb.py `actuators_route` -> the fleet settings product's one locked writer, so every write is one logged
-// settings-changes.jsonl row naming him, and the page reads the change back after it.
 (() => {
 const key = document.body.dataset.key;
 if (!key) return;

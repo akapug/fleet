@@ -1,57 +1,20 @@
-//! Which harness release a live seat runs, whether a newer one is installed, and the queued relaunch that brings it
-//! current — gen3 `fleetd/seats/harnessver.py` (874564355c, 11-10) restored as a gen5 seat pass.
-//!
-//! THE CLASS (12-12, brief `seat-stale-binary-1212`). A seat keeps running an old or deleted vendor binary for days,
-//! because nothing compares a live seat's `/proc/<pid>/exe` to the version installed now. MEASURED: a seat's pid
-//! 644723 ran 28 h on `~/.local/libexec/fleet-vendor/agy.1797062561017095615.old (deleted)` while agy 1.5.30 was
-//! installed at 12-12 00:02Z; the hub's screenshots showed claude 2.1.335, 2.1.337 and 2.1.346 running side by side.
-//! Owner 12-12 (relayed by meta 7f788cd2), his words: "agy sucks as a harness, we should make sure we dont run old
-//! versions or anything".
-//!
-//! GEN3'S RULE, kept whole: a seat's release is read from its OWN process — the kernel's path for its mapped binary
-//! (`exe_of`) — never from a count of argv matches, and never from the seat's record, which names what the seat was
-//! STARTED with. The newest installed release is read beside the exe's own path (`versions_dir`), so no setting names a
-//! versions directory. `pending` is the one answer a seat state needs: the seat runs a version, a newer one is installed,
-//! and the seat is behind. An unreadable version is UNKNOWN and never behind: an unread version is not evidence of a
-//! stale one, so a shim or npm install (no version in its path) asks nothing.
-//!
-//! WHAT GEN5 EXTENDS (the divergence row `stale-binary-judged-for-every-vendor-cli`): gen3 read one layout, Claude
-//! Code's `.../claude/versions/<semver>`. Fleet installs four CLIs now, and this pass reads each one's own layout, all
-//! derived from the paths the processes and records already carry:
-//!
-//! - claude: `~/.local/share/claude/versions/<semver>` (gen3's own layout, and gen3's `DEFAULT_VERSIONS_DIR`);
-//! - devin: `~/.local/share/devin/cli/_versions/<semver>/bin/devin`, a release named by an ANCESTOR directory;
-//! - agy, grok and any other vendor CLI: one installed binary under `~/.local/libexec/fleet-vendor/<family>` (agy's
-//!   file, grok's and devin's symlink chain), whose releases carry no version in the path at all. A process is behind
-//!   when its exe ends ` (deleted)` (an install replaced the file under it — the measured case) or when it runs a
-//!   binary that is not the installed one and is older than it, by mtime.
-//!
 //! THE ACT IS THE EXISTING QUEUED RELAUNCH, NEVER MID-TURN. A behind seat is asked to relaunch through the front's own
 //! door (`Seams::relaunch`, `fleet seat relaunch <seat> --expect-pid PID --why ...`), which is the idle-gated door: a
 //! Claude Code seat has its exit typed and is held to its turn end, a vendor CLI seat is drained at its turn end
 //! (duty.rs `queue_turn_end`), and a seat between turns is ended and started now. This pass types nothing and stops
 //! nothing itself.
 //!
-//! THE ASK IS KEYED ON THE MOVE, NOT THE PROCESS (12-13, meta 37b, after 1fec4c2391 looped). The first cut keyed one ask
-//! on pid and starttime, and the relaunch it asked started the release the seat's record pinned (`claude_exe`
-//! `.../versions/2.1.337`), so every relaunch came back behind as a new pid and was asked again each look: a seat
-//! relaunched five times in an hour. Two fixes, one each side. The start resolves the release from the record's program at
-//! launch (crate::duty `start_release` over [`newest_release`]), so a relaunch lands on the newest release. And the ask is
-//! keyed on (the release it runs, the release installed): a new process on the same release is never asked again, the same
-//! process is asked again only past `bones.seat_harness.retry_s`, and once `bones.seat_harness.max_asks` asks have not
-//! moved it the bound pages ONE alarm (crate::seatmem's page, keyed) and stops until either release changes.
+//! AGY HAS NO RELEASE LAYOUT: one 345 MB binary, `~/.local/libexec/fleet-vendor/agy`, that agy's own updater
+//! (`~/.gemini/antigravity-cli/updater/`) replaces in place, leaving a running process on `agy.<n>.old (deleted)`.
+//! So a start already runs the newest installed agy ([`newest_release`] has nothing to move: the record's program
+//! IS the installed file), and a process the updater left behind is judged by its exe: deleted, or older than the
+//! installed file, is one release behind since the installed file landed.
 //!
-//! AGY HAS NO RELEASE LAYOUT (measured on the hub 12-14): one 345 MB binary, `~/.local/libexec/fleet-vendor/agy`, that agy's
-//! own updater (`~/.gemini/antigravity-cli/updater/`) replaces in place, leaving a running process on
-//! `agy.<n>.old (deleted)`. So a start already runs the newest installed agy ([`newest_release`] has nothing to move: the
-//! record's program IS the installed file), and a process the updater left behind is judged by its exe: deleted, or older
-//! than the installed file, is one release behind since the installed file landed.
-//!
-//! THE BOARD (12-14, brief harness-version-lag-1214): a reading also says HOW FAR behind (`behind_by` releases, and
-//! `installed_at`, when the newer release landed), and crate::versionlag's `harness_badge` judges it against one lag
-//! bound (`seats.version_lag_releases`, `seats.version_lag_days`): the seat card's `harness` badge reads yellow while the idle
-//! ask should still move it and red once it is past the bound (fleetd-console seat_walk.rs `versions`). Orca's GUI and
-//! daemons are read under the same bound by crate::versionlag.
+//! THE BOARD: a reading also says HOW FAR behind (`behind_by` releases, and `installed_at`, when the newer release
+//! landed), and crate::versionlag's `harness_badge` judges it against one lag bound (`seats.version_lag_releases`,
+//! `seats.version_lag_days`): the seat card's `harness` badge reads yellow while the idle ask should still move it
+//! and red once it is past the bound (fleetd-console seat_walk.rs `versions`). Orca's GUI and daemons are read
+//! under the same bound by crate::versionlag.
 //!
 //! THE SETTING: `seats.stale_binary_relaunch` (on/off, the act), `seats.stale_binary_scope` (`behind` asks every behind
 //! seat, `deleted` only one whose binary file is gone) and `seats.stale_binary_families` (the per-family allow list: a
@@ -71,7 +34,6 @@ use std::sync::Arc;
 
 /// The record this pass keeps under `<fleet global>/.state/`.
 pub const RECORD: &str = "seat-harness.json";
-/// The clock mount (gen3 `bones/live.py` mounted `harnessver` nowhere: gen3 judged in the seat state; gen5 asks).
 pub const TICK: &str = "timer:kernel:tick:seat-harness";
 /// The event every ask, refusal and reading is filed as.
 pub const EVENT: &str = "seat.stale_binary";
@@ -82,20 +44,17 @@ pub const FAMILIES_KEY: &str = "seats.stale_binary_families";
 /// How often the pass looks, and how long one process's ask holds.
 pub const LOOK_KEY: &str = "bones.seat_harness.look_s";
 pub const RETRY_KEY: &str = "bones.seat_harness.retry_s";
-/// How many asks one seat gets to move off one running release onto one installed release before the bound stops asking
-/// and pages once instead (the loop guard, 12-13).
+/// How many asks one seat gets to move off one running release onto one installed release before the bound stops
+/// asking and pages once instead.
 pub const MAX_ASKS_KEY: &str = "bones.seat_harness.max_asks";
-/// Which behind seats are asked: `behind` (every seat the judgement reads behind) or `deleted` (only a process whose own
-/// binary file is gone, the measured 12-12 agy case).
+/// Which behind seats are asked: `behind` (every seat the judgement reads behind) or `deleted`.
 pub const SCOPE_KEY: &str = "seats.stale_binary_scope";
-/// The suffix the kernel appends to a mapped binary whose file is gone (gen3 `harnessver.DELETED`, procs.py:278-281).
 pub const DELETED: &str = " (deleted)";
 /// Where fleet installs the vendor CLIs' one binary, and Claude Code's and Devin's releases, under `$HOME`.
 pub const VENDOR_DIR: &str = ".local/libexec/fleet-vendor";
 pub const CLAUDE_VERSIONS: &str = ".local/share/claude/versions";
 pub const DEVIN_VERSIONS: &str = ".local/share/devin/cli/_versions";
 
-/// gen3 `harnessver._semver` (20-26): a version as a comparable tuple of ints, or None when it is not one.
 pub fn semver(text: &str) -> Option<Vec<u64>> {
     let parts: Vec<&str> = text.trim().split('.').collect();
     if parts.is_empty() {
@@ -111,12 +70,10 @@ pub fn semver(text: &str) -> Option<Vec<u64>> {
     Some(out)
 }
 
-/// A release WORD as gen3's `VERSIONED_EXE` demands it: `\d+(\.\d+)+`, so `2.1.346` is one and `3000` or `agy` is not.
 fn release_word(text: &str) -> Option<String> {
     semver(text).filter(|_| text.contains('.')).map(|_| text.trim().to_owned())
 }
 
-/// gen3 `harnessver.version_of_exe`'s DELETED strip (procs.py:278-281), shared with the census.
 pub fn strip_deleted(exe: &str) -> &str {
     exe.strip_suffix(DELETED).unwrap_or(exe)
 }
@@ -125,9 +82,6 @@ fn basename(path: &str) -> &str {
     path.rsplit_once('/').map_or(path, |(_, tail)| tail)
 }
 
-/// The release a mapped executable path names, and the directory its install keeps releases in (gen3
-/// `harnessver.version_of_exe` + `versions_dir`, 31-47, extended to a release named by an ancestor directory).
-///
 /// Claude Code names the release by the binary's own name (`.../claude/versions/2.1.346`); Devin names it by a
 /// directory above the binary (`.../devin/cli/_versions/3000.15.14/bin/devin`). Neither reads a command line.
 pub fn release_in_path(exe: &str) -> Option<(String, PathBuf)> {
@@ -146,8 +100,6 @@ pub fn release_in_path(exe: &str) -> Option<(String, PathBuf)> {
     None
 }
 
-/// gen3 `harnessver.newest_installed` (50-62): the highest release installed in `folder`, by name, or None when none
-/// can be read. A folder that will not read is None, never an empty answer that would read as "nothing installed".
 pub fn newest_installed(folder: &Path) -> Option<String> {
     installed_releases(folder)?.pop().map(|(_, word)| word)
 }
@@ -155,8 +107,6 @@ pub fn newest_installed(folder: &Path) -> Option<String> {
 /// Installed releases, each as its comparable key and its word, oldest first.
 pub type Releases = Vec<(Vec<u64>, String)>;
 
-/// Every release installed in `folder`, oldest first, or None when the folder will not read or holds none (gen3
-/// `newest_installed`'s walk, kept whole so the board can say HOW MANY releases a seat runs behind, not only that it is).
 pub fn installed_releases(folder: &Path) -> Option<Releases> {
     let entries = std::fs::read_dir(folder).ok()?;
     let mut found: Releases = Vec::new();
@@ -171,8 +121,6 @@ pub fn installed_releases(folder: &Path) -> Option<Releases> {
     (!found.is_empty()).then_some(found)
 }
 
-/// gen3 `harnessver.update_pending` (79-84): a running release behind the newest installed one; either side UNKNOWN is
-/// False, because an unreadable version is not evidence of a stale one.
 pub fn update_pending(running: &str, newest: &str) -> bool {
     match (semver(running), semver(newest)) {
         (Some(mine), Some(theirs)) => mine < theirs,
@@ -189,12 +137,12 @@ pub struct Release {
     pub newest: String,
 }
 
-/// THE ONE LAUNCH-TIME RESOLUTION (12-13, crate::duty::start_release): an absolute program path that names an installed
-/// release resolves to the same install's newest release, the words below the release kept (`.../claude/versions/2.1.337`
-/// -> `.../claude/versions/2.1.346`; `.../_versions/3000.11.205/bin/devin` -> `.../_versions/3000.15.14/bin/devin`).
-/// None when the program is not an absolute path, names no release, or no installed release reads beside it: an unread
-/// install is never a reason to move, and neither is a newest release whose program file is not there (a half install is
-/// not a start).
+/// THE ONE LAUNCH-TIME RESOLUTION: an absolute program path that names an installed release resolves to the same
+/// install's newest release, the words below the release kept (`.../claude/versions/2.1.337` ->
+/// `.../claude/versions/2.1.346`; `.../_versions/3000.11.205/bin/devin` -> `.../_versions/3000.15.14/bin/devin`).
+/// None when the program is not an absolute path, names no release, or no installed release reads beside it: an
+/// unread install is never a reason to move, and neither is a newest release whose program file is not there (a
+/// half install is not a start).
 pub fn newest_release(program: &str) -> Option<Release> {
     let program = strip_deleted(program.trim());
     if !program.starts_with('/') {
@@ -216,7 +164,6 @@ pub fn newest_release(program: &str) -> Option<Release> {
 /// Where fleet installs this family's CLI now: the releases it names by version, or the one binary.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Install {
-    /// The directory holding releases named by version (gen3's one layout; Devin's `_versions`).
     pub versions: Option<PathBuf>,
     /// The one installed binary, for a vendor CLI whose releases carry no version in their path.
     pub binary: Option<PathBuf>,
@@ -244,8 +191,6 @@ fn installed_binary(record: &Map<String, Value>, family: &str, home: &Path) -> O
     named.or_else(|| Some(home.join(VENDOR_DIR).join(family)))
 }
 
-/// The install layout of one seat's family, derived from the exe's own path first (gen3's rule: no setting names it),
-/// else from the family's own home.
 pub fn install_for(exe: Option<&str>, record: &Map<String, Value>, family: &str, home: &Path) -> Install {
     let mut install = Install::default();
     if let Some((_, dir)) = exe.and_then(release_in_path) {
@@ -253,7 +198,7 @@ pub fn install_for(exe: Option<&str>, record: &Map<String, Value>, family: &str,
     }
     match family {
         // A Claude Code seat's family word is its transport row's (`claude-native`, `claude-proxy`: the family table
-        // has no `claude` row, so crate::recipe::family_of answers the transport for every Claude seat). `claude` is
+        // has no `claude` row, so crate::recipe::program_row answers the transport for every Claude seat). `claude` is
         // kept as the same layout's hand-written word.
         "claude" | crate::recipe::CLAUDE_NATIVE | crate::recipe::CLAUDE_PROXY => {
             if install.versions.is_none() {
@@ -273,8 +218,6 @@ pub fn install_for(exe: Option<&str>, record: &Map<String, Value>, family: &str,
     install
 }
 
-/// What one seat's process was read as (gen3 `harnessver.reading`): the release it runs, the one installed, and whether
-/// it is behind. `why` says how the answer was reached, or why it could not be.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Reading {
     pub running: Option<String>,
@@ -424,13 +367,6 @@ fn epoch_of(at: std::time::SystemTime) -> Option<f64> {
     at.duration_since(std::time::UNIX_EPOCH).ok().map(|d| d.as_secs_f64())
 }
 
-/// gen3's judgement (`update_pending`, 79-84) over every layout fleet installs: THE ONE ANSWER the pass acts on.
-///
-/// - an exe that did not read is UNKNOWN and never behind (gen3's rule, harnessver.py doc);
-/// - a release named by the path is compared to the newest installed beside it, and either side unread is UNKNOWN;
-/// - an exe ending ` (deleted)` is behind: the file it runs is gone, which is what an install leaves behind (the
-///   measured 12-12 case);
-/// - otherwise it is behind when it runs a binary that is not the installed one and is older than it.
 pub fn judge(exe: Option<&str>, install: &Install) -> Reading {
     judge_with(exe, install, &mut JudgeMemo::default())
 }
@@ -451,16 +387,13 @@ pub fn readings(global: &Path) -> BTreeMap<String, Value> {
     doc.get("readings").and_then(Value::as_object).cloned().unwrap_or_default().into_iter().collect()
 }
 
-/// What a pass reads of the machine, one seat at a time (gen3's injected readers, as `seatmem::Readers`).
 pub trait Readers: Send {
     fn enter_pass(&self) -> Option<crate::bodies::PassGuard<'_>> { None }
     /// Stat-cached seat record read (default delegates directly to `register.get_map`).
     fn seat_record(&self, register: &crate::record::Register, seat: &str) -> Result<Option<Arc<Map<String, Value>>>, crate::Error> {
         Ok(register.get_map(seat)?.map(Arc::new))
     }
-    /// The family row's name (gen3 `harnesses.family_of(record).name`).
     fn family(&self, record: &Map<String, Value>) -> Option<String>;
-    /// The pids of the seat's own window (gen3 `proctree.own_window` over `procs.for_seat`).
     fn mains(&self, seat: &str) -> Vec<i64>;
     /// Same as `mains`, reusing the already-read seat record instead of re-reading it from disk.
     fn mains_for(&self, seat: &str, _record: &Map<String, Value>) -> Vec<i64> {
@@ -474,7 +407,6 @@ pub trait Readers: Send {
     }
     /// Drop stale cache entries for seats no longer in the register and clear pass-local census.
     fn finish_pass(&self, _active_seats: &BTreeSet<String>) {}
-    /// The kernel's path for the pid's mapped binary, or None when it did not read (gen3 `harnessver.exe_of`, 65-71).
     fn exe(&self, pid: i64) -> Option<String>;
     /// The process's identity: its starttime in clock ticks (one ask per process, not per look).
     fn starttime(&self, pid: i64) -> Option<u64>;
@@ -558,11 +490,11 @@ impl<R: Readers> Watch<R> {
         if text(&self.seams.setting, SCOPE_KEY) == "deleted" && !exe.as_deref().is_some_and(|e| e.ends_with(DELETED)) {
             return with_why(format!("{}; not asked: {SCOPE_KEY} is deleted and its binary file is still there", reading.why));
         }
-        // THE ASK IS KEYED ON THE MOVE IT ASKS FOR (12-13, meta 37b): from the release the seat runs to the one installed. A
-        // relaunch that comes back on the same release did not move it, and asking again only relaunches it again (the 01:37Z
-        // loop, 5 relaunches of one worker seat in an hour, each new pid a new ask). So a new process on the same release is
-        // never asked again, the same process is asked again only past retry_s, and once max_asks asks have not moved it the
-        // bound pages ONE alarm and stops; an installed release or a running one that changed is a new move, asked afresh.
+        // THE ASK IS KEYED ON THE MOVE IT ASKS FOR: from the release the seat runs to the one installed. A relaunch that
+        // comes back on the same release did not move it, and asking again only relaunches it again. So a new process on
+        // the same release is never asked again, the same process is asked again only past retry_s, and once max_asks asks
+        // have not moved it the bound pages ONE alarm and stops; an installed release or a running one that changed is a
+        // new move, asked afresh.
         let prior = st.asked.get(seat).filter(|a| a.get("running") == Some(&json!(running)) && a.get("target") == Some(&json!(installed)));
         let asks = prior.and_then(|a| a.get("asks")).and_then(Value::as_u64).unwrap_or(0);
         if let Some(prior) = prior.cloned() {
@@ -730,7 +662,6 @@ impl<R: Readers> Pass for Watch<R> {
     }
 }
 
-/// The machine as gen5 reads it: the census's rows under the seat and its own window, and each pid's `/proc/<pid>/exe`.
 pub struct Live {
     pub duty: Arc<SeatsDuty>,
     pub home: PathBuf,
@@ -755,7 +686,7 @@ impl Readers for Live {
     }
 
     fn family(&self, record: &Map<String, Value>) -> Option<String> {
-        crate::recipe::family_of(record).map(|f| f.name.to_owned())
+        crate::recipe::program_row(record).map(|f| f.name.to_owned())
     }
 
     fn mains(&self, seat: &str) -> Vec<i64> {

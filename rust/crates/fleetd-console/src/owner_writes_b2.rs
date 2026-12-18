@@ -6,24 +6,28 @@
 
 use crate::decisions::DecisionStore;
 use crate::owner_reads::{
-    load_pieces_off, load_pieces_table, now_epoch, read_json_opt, read_regular, read_settings_map,
+    fleet_home_root, load_pieces_off, load_pieces_table, now_epoch, read_json_opt, read_regular, read_settings_map,
     read_skill, read_toggle, valid_word_token, validate_reboot_plan, STORE_SUBDIRS, TOGGLES,
 };
 use crate::owner_writes::{
-    append_jsonl, e400, e409, e503, find_task_mut, lock_for, lock_path_raw as lock_path,
-    now_iso as now_ts, plain_text as prose_arg, read_json_obj_or_empty, trim_s as trim_str,
+    append_jsonl, e400, e409, e503, find_task_mut, lock_path_raw as lock_path, now_iso as now_ts, owner_admit,
+    plain_text as prose_arg, read_json_obj_or_empty, set_setting, settings_product, trim_s as trim_str, verb_refused,
     write_atomic_bytes, write_json_atomic, WriteRes,
 };
 use fleetd_infra::crypto::{hex_encode, random_bytes};
 use fleetd_seats::lifecycle::parse_until;
 use fleetd_seats::wake::rest;
+use fleetd_store::registry_bindings::registry_paths;
+use fleetd_store::settings::products::Product;
+use fleetd_store::settings::products_write::SetOpts;
+use fleetd_store::settings::rungs::{is_shipped, rungs_after, RUNGS_KEY};
+use fleetd_store::settings::{cli::parse_cli_value, shipmode, val};
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
 const DEFAULT_ALLOW_KEYS: &[&str] = &["models.rank_gap"];
-const MAX_FAST_HOURS: f64 = 168.0;
 const OWNER_REST_LABEL: &str = "the owner door's rest";
 
 pub(crate) fn handle_post(store: &DecisionStore, path: &str, payload: &Map<String, Value>) -> Option<(u16, Value)> {
@@ -83,9 +87,6 @@ fn base_state(baseline: &Map<String, Value>, p: &str) -> &'static str { if basel
 fn save_loo(store: &DecisionStore, doc: &Value, row: &Value) -> Result<(), (u16, Value)> {
     write_json_atomic(&store.global_dir().join(".state/modules-loo.json"), doc)?;
     append_jsonl(&store.global_dir().join(".state/modules-loo.jsonl"), row)
-}
-fn append_settings_ledger(store: &DecisionStore, key: &str, value: &Value, because: &str) -> Result<(), (u16, Value)> {
-    append_jsonl(&store.global_dir().join("settings-ledger.jsonl"), &json!({"ts": now_ts(), "key": key, "value": value, "because": because, "by": store.owner_name(), "door": "web"}))
 }
 
 fn core_pieces_set(pieces: &Map<String, Value>, settings: &Map<String, Value>) -> BTreeSet<String> {
@@ -348,10 +349,6 @@ fn parse_seat_role_pairs(items: &[String], field: &str) -> Result<Vec<(String, S
         .map(|(s, r)| (s.to_owned(), r.to_owned())).ok_or_else(|| e400(format!("{field} entry {item:?} must be SEAT:ROLE")))).collect()
 }
 
-/// His team for a project (gen3 ownerweb.projects_team_route, which ran gen 1's `fleet team set P --expect V ... --apply`):
-/// written by the one team writer (`fleetd_seats::team::write_team`) into the authored file the lead reader reads, as the
-/// owner, compare-and-set on the version his card showed. An added member is SEAT:ROLE:FAMILY; `no_lead` lets the team
-/// name nobody lead. The registry projection is never written: the publish rebuilds it and no reader takes a team from it.
 fn post_projects_team(store: &DecisionStore, payload: &Map<String, Value>) -> WriteRes {
     use fleetd_seats::team::{self, TeamWrite, WriteRefusal};
     let (name, reason, expect) = (trim_str(payload.get("name")), prose_arg(payload.get("reason"), 2000), payload.get("expect").filter(|v| !v.is_boolean()).and_then(Value::as_u64));
@@ -479,8 +476,6 @@ fn load_seat_doc(store: &DecisionStore, path: &Path, seat: &str) -> Result<Map<S
     }
 }
 
-/// Run one of the owner's seat verbs (gen3 ownerweb.py `seat_route`, `launch_route`) -> Ok only when the verb took it. Its own
-/// words stay off the page, as gen3 kept them (local paths, launch detail).
 pub(crate) fn run_seat_verb(store: &DecisionStore, words: &[&str], not_done: &str, refused: &str) -> Result<(), (u16, Value)> {
     match ask_seat_verb(store, words, not_done)? {
         (0, _) => Ok(()),
@@ -488,7 +483,6 @@ pub(crate) fn run_seat_verb(store: &DecisionStore, words: &[&str], not_done: &st
     }
 }
 
-fn verb_refused(why: String) -> (u16, Value) { (400, json!({"error": why, "code": "refused"})) }
 
 /// The owner's seat verb's exit code and words, or why there are none: a door with no verb ran nothing.
 fn ask_seat_verb(store: &DecisionStore, words: &[&str], not_done: &str) -> Result<(i64, String), (u16, Value)> {
@@ -534,9 +528,9 @@ fn post_seat(store: &DecisionStore, payload: &Map<String, Value>) -> WriteRes {
             Ok(json!({"ok": true, "seat": seat, "action": action, "until": until, "rest": rest::phrase(&rec), "at_rest": outcome, "said": said, "notes": notes}))
         }
         "end-rest" | "unhold" => {
-            // THE PANE IS READ BEFORE A HOLD ENDS (12-15): a rest ended while the pane stands on its CLI's own question
-            // lets the next wake's Enter pick an option. `fleet seat rest --end` runs the same hand-ender, which also
-            // takes back the seat's unread rest note and releases a wall door's hold, so the two doors cannot differ.
+            // THE PANE IS READ BEFORE A HOLD ENDS: a rest ended while the pane stands on its CLI's own question lets the next
+            // wake's Enter pick an option. `fleet seat rest --end` runs the same hand-ender, which also takes back the seat's
+            // unread rest note and releases a wall door's hold, so the two doors cannot differ.
             let duty = seat_duty(store);
             match duty.rest_end_by_hand(seat, store.owner_name(), "owner", None, None, now).map_err(e503)? {
                 fleetd_seats::duty::RestEndOutcome::Refused(asked) => Err(e409(asked, "pane_at_question")),
@@ -572,8 +566,6 @@ fn post_seat(store: &DecisionStore, payload: &Map<String, Value>) -> WriteRes {
     }
 }
 
-/// Rename via the terminal's `fleet seat rename SEAT NEW [--apply]` (gen3 ownerweb.py `seat_rename_route`).
-/// The pane title changes after the move commits. A nonzero exit can be a warning, not a rollback.
 fn post_seat_rename(store: &DecisionStore, payload: &Map<String, Value>) -> WriteRes {
     let (seat, new) = (trim_str(payload.get("seat")), trim_str(payload.get("new")));
     if !valid_word_token(seat) || !valid_word_token(new) { return Err(e400("seat and new must be valid seat names")); }
@@ -593,7 +585,7 @@ fn post_seat_rename(store: &DecisionStore, payload: &Map<String, Value>) -> Writ
 
 fn allowed_door_settings_keys(store: &DecisionStore) -> Result<BTreeSet<String>, (u16, Value)> {
     let mut keys: BTreeSet<String> = DEFAULT_ALLOW_KEYS.iter().map(|s| (*s).to_owned()).collect();
-    if let Some((Value::Object(doc), _)) = read_json_opt(&store.global_dir().join("owner_door_gen1_keys.json"), store.max_bytes()).map_err(e503)? {
+    if let Some((Value::Object(doc), _)) = read_json_opt(&store.global_dir().join("owner_door_early_keys.json"), store.max_bytes()).map_err(e503)? {
         if let Some(map) = doc.get("keys").and_then(Value::as_object) { keys.extend(map.keys().cloned()); }
     }
     Ok(keys)
@@ -602,30 +594,32 @@ fn allowed_door_settings_keys(store: &DecisionStore) -> Result<BTreeSet<String>,
 fn post_settings(store: &DecisionStore, payload: &Map<String, Value>) -> WriteRes {
     let (key, because) = (trim_str(payload.get("key")), prose_arg(payload.get("because"), 2000).ok_or_else(|| e400("key, value (as the verb takes it) and because are required"))?);
     if !valid_word_token(key) { return Err(e400("key, value (as the verb takes it) and because are required")); }
-    let val = match payload.get("value") {
-        Some(Value::String(s)) if !s.starts_with('-') && s.len() <= 4000 => Value::String(s.clone()),
-        Some(v @ (Value::Number(_) | Value::Bool(_))) => v.clone(),
+    let raw = match payload.get("value") {
+        Some(Value::String(s)) if !s.starts_with('-') && s.len() <= 4000 => s.clone(),
+        Some(v @ (Value::Number(_) | Value::Bool(_))) => v.to_string(),
         _ => return Err(e400("key, value (as the verb takes it) and because are required")),
     };
     let project = match payload.get("project") {
         None | Some(Value::Null) => None,
         Some(Value::String(p)) if p.trim().is_empty() => None,
-        Some(Value::String(p)) if valid_word_token(p.trim()) => Some(p.trim().to_owned()),
+        Some(Value::String(p)) if valid_word_token(p.trim()) => Some(p.trim()),
         _ => return Err(e400("project is a project name")),
     };
-    if !allowed_door_settings_keys(store)?.contains(key) {
+    let mut product = settings_product(store)?;
+    product.projects_root = Some(fleet_home_root(store).unwrap_or(store.state_root()).to_path_buf());
+    let held = product.cat.resolve_key(key).and_then(|k| product.cat.entry(k));
+    let grant = held.and_then(|e| e.get("authority")).and_then(|a| a.get("write")).and_then(val::Value::as_str);
+    if let Some(grant) = grant {
+        return Err((400, json!({"error": format!("{key} steers who may do what ({grant}): set it with `fleet settings set`"), "code": "not_at_this_door"})));
+    }
+    if held.is_none() && !allowed_door_settings_keys(store)?.contains(key) {
         return Err((400, json!({"error": format!("CLI-only: {key} is not on the owner-door list"), "code": "not_at_this_door"})));
     }
-    let target = match &project {
-        Some(p) => store.global_dir().parent().filter(|d| !d.as_os_str().is_empty() && store.global_dir().ends_with("_global")).unwrap_or(store.state_root()).join(p).join("settings.json"),
-        None => store.global_dir().join("settings.json"),
-    };
-    let _guard = lock_for(&target)?;
-    let mut map = read_json_obj_or_empty(&target, store.max_bytes(), &format!("{} is not a JSON object", target.display()))?;
-    map.insert(key.to_owned(), val.clone());
-    write_json_atomic(&target, &Value::Object(map))?;
-    append_jsonl(&store.global_dir().join("settings-ledger.jsonl"), &json!({"ts": now_ts(), "key": key, "value": val, "project": project, "because": because, "by": store.owner_name(), "door": "web"}))?;
-    Ok(json!({"ok": true, "key": key, "value": val, "said": format!("Set {key}.")}))
+    let kind = product.cat.resolve_key(key).and_then(|k| product.cat.entry(k)?.get("type")?.as_str()).unwrap_or("text");
+    let value = val::to_serde(&parse_cli_value(kind, &raw, false));
+    let opts = SetOpts { project, because: &because, follow_default: true, refuse_clear: true, ..SetOpts::default() };
+    let (value, unchanged) = set_setting(store, &product, key, &value, &opts)?;
+    Ok(json!({"ok": true, "key": key, "value": value, "said": unchanged.unwrap_or_else(|| format!("Set {key}."))}))
 }
 
 fn post_ship_mode(store: &DecisionStore, payload: &Map<String, Value>) -> WriteRes {
@@ -636,17 +630,17 @@ fn post_ship_mode(store: &DecisionStore, payload: &Map<String, Value>) -> WriteR
     }
     let hours = match payload.get("hours") {
         None | Some(Value::Null) => None,
-        Some(v) if !v.is_boolean() => Some(v.as_f64().filter(|h| h.is_finite() && *h > 0.0 && *h <= MAX_FAST_HOURS).ok_or_else(|| e400("hours is a positive number"))?),
-        _ => return Err(e400("hours is a positive number")),
+        Some(v) => Some(v.as_f64().filter(|h| h.is_finite() && *h > 0.0).ok_or_else(|| e400("hours is a positive number"))?),
     };
-    let _guard = lock_rel(store, "settings.json.lock")?;
-    let mut settings = read_settings_map(store).map_err(e503)?;
-    let mut modes = obj_clone(settings.get("ship.mode_by_project"));
-    let expires_at = if mode == "fast" { Value::from(now_epoch().saturating_add((hours.unwrap_or(4.0) * 3600.0).round() as i64)) } else { Value::Null };
-    modes.insert(project.to_owned(), json!({"mode": mode, "because": because, "by": store.owner_name(), "ts": now_ts(), "expires_at": expires_at}));
-    settings.insert("ship.mode_by_project".into(), Value::Object(modes));
-    write_json_atomic(&store.global_dir().join("settings.json"), &Value::Object(settings))?;
-    Ok(json!({"ok": true, "project": project, "mode": mode, "said": format!("Ship mode for {project} set to {mode}.")}))
+    let product = settings_product(store)?;
+    let (projection, authored) = registry_paths(store.state_root(), store.global_dir());
+    let names = || shipmode::registered_names(&projection, &authored);
+    let reader = shipmode::Reader { product: &product, names: Some(&names), now: Product::now_secs() };
+    let (rc, lines) = shipmode::set_mode(&reader, project, mode, Some(&because), hours, Some(store.owner_name()), &owner_admit(&product));
+    if rc != 0 { return Err(verb_refused(lines.join(" "))); }
+    // The verb's first line says until when a fast word stands.
+    let until = lines[0].split_once(" until ").map_or_else(String::new, |(_, at)| format!(" until {at}"));
+    Ok(json!({"ok": true, "project": project, "mode": mode, "said": format!("Ship mode for {project} set to {mode}{until}.")}))
 }
 
 fn post_skill(store: &DecisionStore, payload: &Map<String, Value>) -> WriteRes {
@@ -775,11 +769,12 @@ fn post_toggle(store: &DecisionStore, payload: &Map<String, Value>) -> WriteRes 
         if row.get("allowed_levels").and_then(Value::as_array).is_some_and(|a| !a.iter().any(|v| v.as_str() == Some(level))) {
             return Err(e400(format!("level {level} is not allowed for {id}")));
         }
-        row.insert("level".into(), json!(level));
+        // An actuator's level is no settings key: who set it and why stand on its own row.
         let because = prose_arg(payload.get("because"), 2000).unwrap_or_else(|| "actuators console switch".into());
+        row.insert("level".into(), json!(level));
+        row.insert("level_set".into(), json!({"by": store.owner_name(), "because": because, "ts": now_ts()}));
         write_json_atomic(&path, &Value::Object(doc))?;
-        append_settings_ledger(store, &format!("actuator.mode.{id}"), &json!(level), &because)?;
-        return Ok(json!({"ok": true, "id": id, "level": level, "said": format!("Actuator {id} mode {level}. The engine's ledger records this explicit change, not a measured graduation.")}));
+        return Ok(json!({"ok": true, "id": id, "level": level, "said": format!("Actuator {id} mode {level}. Its row records this explicit change, not a measured graduation.")}));
     }
     let (name, action) = (trim_str(payload.get("name")), trim_str(payload.get("action")));
     if !matches!(action, "on" | "off") { return Err(e400("name (an optional control) and action on|off are required")); }
@@ -787,29 +782,26 @@ fn post_toggle(store: &DecisionStore, payload: &Map<String, Value>) -> WriteRes 
     let spec = TOGGLES.iter().find(|t| t.name == name);
     let hook_member = name.strip_prefix("hook.").filter(|r| !r.is_empty() && valid_word_token(r));
     if spec.is_none() && hook_member.is_none() { return Err(e400(format!("{name} is not an optional control"))); }
-    let _guard = lock_rel(store, "settings.json.lock")?;
+    // The writer takes the file's lock; the version refuses a write another settings write came before.
+    let product = settings_product(store)?;
+    let version = product.version().map_err(e503)?;
     let before = read_toggle(store, name).map_err(|(_, why)| e400(why))?;
     let cur = &before["toggles"][name];
     if str_f(cur, "status") != Some("observed") { return Err(e503("Not set: the control's setting is UNKNOWN")); }
     if expected.is_some_and(|exp| cur.get("enabled").and_then(Value::as_bool) != Some(exp)) {
         return Err(e409(format!("{name} changed since the page read it; nothing was set"), "stale"));
     }
-    let mut settings = read_settings_map(store).map_err(e503)?;
-    let (key_written, val_written) = if let Some(spec) = spec {
-        let v = match spec.on_str { Some(on_s) => json!(if action == "on" { on_s } else { "full" }), None => json!(action == "on") };
-        settings.insert(spec.key.to_owned(), v.clone());
-        (spec.key, v)
-    } else if let Some(member) = hook_member {
-        let mut rungs = str_array(settings.get("judge.rungs"));
-        if action == "on" { if !rungs.iter().any(|r| r == member) { rungs.push(member.to_owned()); } } else { rungs.retain(|r| r != member); }
-        let v = json!(rungs);
-        settings.insert("judge.rungs".into(), v.clone());
-        ("judge.rungs", v)
-    } else { return Err(e400(format!("{name} is not an optional control"))); };
+    let on = action == "on";
+    let (key, value) = match (spec, hook_member) {
+        (Some(spec), _) => (spec.key, spec.on_str.map_or(json!(on), |word| json!(if on { word } else { "off" }))),
+        (None, member) => {
+            let member = member.filter(|m| is_shipped(&product.cat, m)).ok_or_else(|| verb_refused("unknown toggle".into()))?;
+            (RUNGS_KEY, rungs_after(&product.cat, &cur["value"], member, on).map_err(verb_refused)?)
+        }
+    };
     let because = prose_arg(payload.get("because"), 2000).unwrap_or_else(|| "owner switch at his door".into());
-    write_json_atomic(&store.global_dir().join("settings.json"), &Value::Object(settings))?;
-    append_settings_ledger(store, key_written, &val_written, &because)?;
+    set_setting(store, &product, key, &value, &SetOpts { because: &because, expected_version: Some(version), ends_elsewhere: true, ..SetOpts::default() })?;
     let after = read_toggle(store, name).map_err(|(_, why)| e503(why))?;
-    let enabled = after["toggles"][name]["enabled"].as_bool().unwrap_or(action == "on");
+    let enabled = after["toggles"][name]["enabled"].as_bool().unwrap_or(on);
     Ok(json!({"ok": true, "said": format!("{name} is {}.", if enabled { "on" } else { "off" }), "toggles": after["toggles"]}))
 }

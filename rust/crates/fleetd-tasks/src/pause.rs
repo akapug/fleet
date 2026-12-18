@@ -1,18 +1,3 @@
-//! `fleet pause` (gen3 fleetd/pauseops.py, duty 8's by the route ledger's `pause.cmd` row): the pause registry's door.
-//! One JSON line per event in `<global>/.state/<pause.registry_file>`: an `add` opens an item (its reason, its resume
-//! condition, its owner and its due time), a later `add` for the same item replaces the earlier one, and a `resume`
-//! closes it. The file is append-only, so who paused what and why survives the resume. `by` is the proved caller's name,
-//! never a request field. A write needs the caller's `pause.write` capability; every call needs a proved key (the route
-//! is authenticated).
-//!
-//! Gen3 answers `list` from a CENSUS with three inputs: the registry's fold, the user timer population
-//! (`fleetd/timerhealth.py`) and the declared-dark records (`fleetd/declared_dark.py`). The registry half is here whole:
-//! past-due, malformed lines, and a registry that is there and will not read (UNMEASURED, never an empty one). The timer
-//! half is not duty 8's: `ledger/rows.jsonl` gives `py_file:fleetd/timerhealth.py` and `py_file:fleetd/declared_dark.py`
-//! to duty 13 (`docs/duty5-bones.md:349` proposes duty 5 own the timer table duty 13 reads), so this door cannot read a
-//! timer's verdict and does not pretend to. Its detail names that seam. A home whose registry reads empty is GREEN, as
-//! gen3 answers a fresh node home; a node where systemd cannot be asked is where the two differ, and that divergence is
-//! named rather than hidden behind a GREEN nobody measured.
 
 use crate::clock::{iso, now, parse_duration, parse_stamp};
 use crate::settings::Settings;
@@ -24,7 +9,6 @@ use serde_json::{Map, Value};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
-/// gen3 pauseops.USAGE, word for word.
 const USAGE: &str = "usage: fleet pause list [--json] | add ITEM --reason TEXT --resume-when TEXT --owner SEAT [--due WHEN] | resume ITEM [--note TEXT]   (WHEN: +8h, 90m, 2d or an ISO time; default pause.default_due_h; never past pause.max_due_h)";
 const GREEN: &str = "GREEN";
 const RED: &str = "RED";
@@ -32,7 +16,6 @@ const UNKNOWN: &str = "UNKNOWN";
 /// The duty the timer half of the census belongs to, and its rows: what this door does not read, said by name.
 const TIMER_SEAM: &str = "the user timer half of this census is not read by this command in fleet 0.1 yet, so no timer's verdict is judged here";
 
-/// Where a pause lives and the bounds its lines are judged against (gen3 configure's binding).
 struct At {
     registry: PathBuf,
     read_max: u64,
@@ -42,10 +25,6 @@ struct At {
 
 impl At {
     fn of(st: &Settings, root: &Path) -> At {
-        // gen3 binds the registry under `<fleet global dir>/.state/` (pauseops.path over andon.py:103
-        // `state_dir=os.path.join(global_dir, ".state")`). Duty 8 opens its settings on the global dir (front
-        // `Tasks::open(global)`, lib.rs:80), so `root` here is the global dir, NOT the front's state root: the two differ
-        // under the routed default (`<global>/fleetd-front`) and coincide only under an explicit FLEETD_STATE_ROOT.
         At {
             registry: root.join(".state").join(&st.pause_registry_file),
             read_max: st.health_read_max_bytes,
@@ -55,7 +34,6 @@ impl At {
     }
 }
 
-/// An open entry as its line reads (gen3 `read`'s entries value).
 struct Entry {
     key: String,
     due: String,
@@ -75,14 +53,19 @@ pub fn command(tasks: &Tasks, call: &Call<'_>) -> Result<Value, Refusal> {
     let args = crate::owner::string_args(call.request.get("args"), false, "args must be a list of strings")?;
     let at = At::of(&st, tasks.root());
     let verb = args.first().map(String::as_str).unwrap_or("list");
-    if matches!(verb, "add" | "resume") && !capable(call, "pause.write") {
+    let by = call.caller_text("name").unwrap_or("");
+    let resume_own = verb == "resume"
+        && args.get(1).is_some_and(|item| {
+            let key = key_of(item);
+            let (open, _bad, err) = read(&at);
+            err.is_none() && !by.trim().is_empty() && open.iter().any(|e| e.key == key && e.owner == by)
+        });
+    if matches!(verb, "add" | "resume") && !capable(call, "pause.write") && !resume_own {
         return Err(Refusal::with("capability_denied", "pause.write required"));
     }
-    let by = call.caller_text("name").unwrap_or("");
     Ok(run(&at, &args, by).to_value())
 }
 
-/// Whether the proved caller holds `cap` (gen3 seatauth.has_capability over the front's identity row).
 fn capable(call: &Call<'_>, cap: &str) -> bool {
     call.caller
         .and_then(|c| c.get("capabilities"))
@@ -90,7 +73,6 @@ fn capable(call: &Call<'_>, cap: &str) -> bool {
         .is_some_and(|arr| arr.iter().any(|v| v.as_str() == Some(cap)))
 }
 
-/// gen3 cmd_pause: the verb, then its tail, answers lines and notes with its rc.
 fn run(at: &At, args: &[String], by: &str) -> CliAnswer {
     let (verb, rest) = match args.split_first() {
         Some((v, r)) => (v.as_str(), r),
@@ -112,21 +94,16 @@ fn run(at: &At, args: &[String], by: &str) -> CliAnswer {
     }
 }
 
-/// gen3 argv.guard_tail: every tail word is a known flag; a valued one carries its value exactly once; a clean tail
-/// asking help is the usage on stdout. Any other word refuses with exit 2 before the verb runs.
 fn guard(prog: &str, tail: &[String], flags: &[&str], valued: &[&str]) -> Option<CliAnswer> {
     let (code, msg) = fleetd_infra::argv::guard_tail(prog, tail, flags, valued, USAGE)?;
     Some(if code == 0 { CliAnswer::out(0, vec![msg]) } else { CliAnswer::refuse(code, msg) })
 }
 
-/// The flag's value in a guarded tail (gen3 `_opt`).
 fn opt<'a>(tail: &'a [String], name: &str) -> Option<&'a str> {
     let i = tail.iter().position(|w| w == name)?;
     tail.get(i + 1).map(String::as_str)
 }
 
-/// gen3 read: (open entries by key, malformed lines, err). A registry that is not there is a home that never paused
-/// anything (no entries, no err). One that IS there and will not read is UNMEASURED, never empty.
 fn read(at: &At) -> (Vec<Entry>, Vec<(usize, String)>, Option<String>) {
     let bytes = match fleetd_infra::fs::read_no_follow(&at.registry, at.read_max, false) {
         Ok((bytes, _)) => bytes,
@@ -135,7 +112,11 @@ fn read(at: &At) -> (Vec<Entry>, Vec<(usize, String)>, Option<String>) {
             return (
                 Vec::new(),
                 Vec::new(),
-                Some(format!("pause registry UNMEASURED: {}", crate::text::strerror(&e))),
+                Some(format!(
+                    "pause registry UNMEASURED ({}): {}",
+                    at.registry.display(),
+                    crate::text::strerror(&e)
+                )),
             )
         }
     };
@@ -196,14 +177,11 @@ fn read(at: &At) -> (Vec<Entry>, Vec<(usize, String)>, Option<String>) {
     (open, malformed, None)
 }
 
-/// gen3 `_key`: `fab-autoland` and `fab-autoland.timer` name one item.
 fn key_of(item: &str) -> String {
     let item = item.trim();
     item.strip_suffix(".timer").unwrap_or(item).to_owned()
 }
 
-/// gen3 `_epoch`: an entry's due as an epoch. None when the value is not there at all, Some(None) when it is there and is
-/// no time (neither a finite number nor an ISO stamp), Some(Some(epoch)) when it is a time.
 fn due_epoch(value: &Value) -> Option<Option<f64>> {
     match value {
         Value::Number(n) => n.as_f64().filter(|f| f.is_finite()).map(Some),
@@ -212,10 +190,6 @@ fn due_epoch(value: &Value) -> Option<Option<f64>> {
     }
 }
 
-/// gen3 `_append`: one line appended under an exclusive non-blocking lock, never past the read bound. The lock is taken
-/// first (it creates a registry this home has never written with mode 0600, as the fresh-home read treats a missing
-/// registry as a home that never paused anything); the append is opened no-follow, so a symlink or a FIFO swapped in after
-/// the lock refuses rather than redirecting the write.
 fn append(at: &At, row: &Value) -> Result<(), String> {
     let mut line = fleetd_infra::json::encode(row).map_err(|e| e.to_string())?;
     line.push(b'\n');
@@ -238,8 +212,6 @@ fn append(at: &At, row: &Value) -> Result<(), String> {
     Ok(())
 }
 
-/// gen3 due_of: `+8h`/`90m`/`2d`/an ISO time, else `pause.default_due_h`; a due not in the future or past
-/// `pause.max_due_h` refuses.
 fn due_of(at: &At, text: Option<&str>, now: f64) -> Result<f64, String> {
     let text = text.unwrap_or("").trim();
     let due = if text.is_empty() {
@@ -261,7 +233,6 @@ fn due_of(at: &At, text: Option<&str>, now: f64) -> Result<f64, String> {
     Ok(due)
 }
 
-/// gen3 declared_dark.until_of: `+8h` / `90m` / `2d` / an ISO time, its message saying `--due` here.
 fn when_of(text: &str, now: f64) -> Result<f64, String> {
     let span = text.strip_prefix('+').unwrap_or(text);
     let digits = span.len() >= 2 && span.as_bytes()[..span.len() - 1].iter().all(u8::is_ascii_digit);
@@ -275,7 +246,6 @@ fn when_of(text: &str, now: f64) -> Result<f64, String> {
     })
 }
 
-/// gen3 add: one open entry. A matching repeat is unchanged and appends nothing.
 fn add(at: &At, item: &str, tail: &[String], by: &str) -> CliAnswer {
     if let Some(help) = guard("fleet pause add", tail, &[], &["--reason", "--resume-when", "--owner", "--due"]) {
         return help;
@@ -331,7 +301,6 @@ fn add(at: &At, item: &str, tail: &[String], by: &str) -> CliAnswer {
     )
 }
 
-/// gen3 resume: close the open entry for `item` with one line of its own; an item that is not open is unchanged.
 fn resume(at: &At, item: &str, tail: &[String], by: &str) -> CliAnswer {
     if let Some(help) = guard("fleet pause resume", tail, &[], &["--note"]) {
         return help;
@@ -364,15 +333,12 @@ fn resume(at: &At, item: &str, tail: &[String], by: &str) -> CliAnswer {
     )
 }
 
-/// One census finding: its kind, its item, and its detail (gen3 census findings).
 struct Finding {
     kind: &'static str,
     item: String,
     detail: String,
 }
 
-/// gen3 census over the half this door can read: past-due entries and malformed lines are RED, a registry that is there
-/// and will not read is UNKNOWN, and a registry read clean is GREEN. The timer half is named in the detail, never judged.
 struct Census {
     state: &'static str,
     findings: Vec<Finding>,
@@ -445,7 +411,6 @@ fn census(at: &At, at_now: f64) -> Census {
     }
 }
 
-/// `fleet pause list [--json]` (gen3 _cmd_list): the open entries, then findings, then the one state line.
 fn list(at: &At, rest: &[String]) -> CliAnswer {
     if let Some(help) = guard("fleet pause list", rest, &["--json"], &[]) {
         return help;
@@ -495,11 +460,35 @@ fn list(at: &At, rest: &[String]) -> CliAnswer {
     CliAnswer::out(rc_of(got.state), lines)
 }
 
-/// gen3's exit code for a census state.
 fn rc_of(state: &str) -> i32 {
     match state {
         GREEN => 0,
         RED => 1,
         _ => 2,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn over_cap_pause_registry_reports_unknown_file_and_size() {
+        let dir = std::env::temp_dir().join(format!("g5-pause-overcap-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join(".state")).unwrap();
+        let registry = dir.join(".state/pauses.jsonl");
+        std::fs::write(&registry, vec![b'x'; 2048]).unwrap();
+        let at = At { registry: registry.clone(), read_max: 1024, default_due_h: 8, max_due_h: 72 };
+        let got = census(&at, 1_796_500_000.0);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(got.state, UNKNOWN, "{}: {}", got.state, got.detail);
+        assert!(
+            got.detail.contains(&registry.display().to_string()),
+            "detail must name file path {}: {}",
+            registry.display(),
+            got.detail
+        );
+        assert!(got.detail.contains("2048"), "detail must name actual byte size: {}", got.detail);
     }
 }

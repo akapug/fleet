@@ -1,33 +1,5 @@
-//! `host` — B3 placement on pane hosts (MAP.md section 4, budget 1,800).
-//!
 //! Owns: the [`PaneHost`] trait and its orca/tmux/headless/herdr adapters, the pane folder order and
 //! location, mounted/parked tabs, orphan reattach, the presence check and the hold gate before typing.
-//!
-//! Ported from gen3 (all at `fleetd/seats/hosts/`, read at origin/main f9c8d4cf97):
-//! - the protocol, the adapter registry and the cached `Hosts` facade: `__init__.py:196-200`
-//!   (`REQUIRED`/`OPTIONAL`), `:207-220` (`PaneHost`), `:223-236` (`slots`/`conforming`), `:239-250`
-//!   (`DraftText`), `:916-1102` (`Hosts`, the one-list-in-flight cache, `forget`), `:515-561`
-//!   (the module-level PROGRAMS/SENDS/TARGETS/TEXTS/SUBMITS/GRAMMAR slots), `:678-720` (`split`,
-//!   `module`, `coordinator`);
-//! - the presence rule and the hold gate: `fleetd/seats/presence.py:114-133` (`attended`) and
-//!   `:136-222` (`boxed_send`), `fleetd/seats/holdtell.py:17-49` (`held`/`refuse`);
-//! - the Orca adapter: `orca.py:442-526` (`list`), `:528-550` (`worktree_inventory`), `:552-666`
-//!   (`place`, `seats.orca_place_order` rungs), `:720-881` (`parked`/`draft`/`send`/`replace`/
-//!   `reattach`);
-//! - the tmux adapter: `tmux.py:136-331` (`list`/`draft`/`send`/`replace`/`_inventory`);
-//! - the headless adapter: `headless.py:27-117` (a record per pane, `send` refuses).
-//!
-//! THE ONE LINE THIS MODULE EXISTS FOR. Before any key is typed, [`gate_send`] decides, as gen3
-//! `recut.type_into_empty` does. A non-Claude pane is typed into only when its box is PROVEN empty: an
-//! unreadable box is UNKNOWN, never an empty one (`Err(Unread)` is not `Ok("")`), and refuses. A Claude
-//! Code pane's box is never read for emptiness (its text is autosuggest, and Orca names no draft for its
-//! empty composer); only a person in it stops a blind send, and then the line goes to the
-//! notice-and-stash box. Refusing an unread Claude box arrests every wake into an idle pane (11-29).
-//!
-//! SETTINGS, NOT LITERALS. The host's name, its exe, its timeout, its placement order and its pane
-//! folder all come from [`Settings`]; no adapter names a path or an order of its own
-//! (DECISIONS.md "No hardcodes"). `seats.orca_place_order` and `seats.orca_pane_folder` are read at
-//! the moment a placement runs, so a changed setting changes the answer with no code edit.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -105,8 +77,6 @@ pub trait Settings {
     }
 
     /// A list-of-strings setting (the placement order).
-    /// The fleet global dir whose `.state/panetyped.jsonl` records every send a host built by [`host_of`] makes (gen3
-    /// hosts `typing`), or `None` for settings bound to no fleet home (a test's keys), whose hosts record nothing.
     fn typed_record(&self) -> Option<std::path::PathBuf> {
         None
     }
@@ -211,7 +181,6 @@ impl From<HostError> for Error {
 // Pane rows and the draft read
 // ---------------------------------------------------------------------------------------------
 
-/// One pane as its host lists it (gen3 `__init__.py:5-13`, `orca.py:513-525`, `tmux.py:218-219`).
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct Pane {
     /// The host's handle for the pane, unique within one list.
@@ -264,8 +233,6 @@ impl Pane {
     }
 }
 
-/// The composer read's provenance, carried beside the text (gen3 `DraftText`, `__init__.py:239-250`).
-///
 /// Orca omits the draft field for an EMPTY composer, so "the host named no box" and "the box is
 /// empty" are different facts and stay different here.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -278,8 +245,6 @@ pub enum DraftState {
     Null,
     /// The host named the field, but not as a string.
     NonString,
-    /// The host returned an empty string with no rendered screen behind it, which cannot authorize a
-    /// send (gen3 `DraftText` state `"unknown"`, `orca.py:775-776`).
     Unknown,
 }
 
@@ -298,8 +263,6 @@ pub type Draft = Result<(String, DraftState), HostError>;
 // The PaneHost trait
 // ---------------------------------------------------------------------------------------------
 
-/// A start request placed on a host (a subset of gen3 `harnesses.Start`). The host reads only the
-/// folder it files under, the display title, and the command line it runs.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Start {
     /// The seat's own working folder (the command enters it first when filed elsewhere).
@@ -312,10 +275,7 @@ pub struct Start {
     pub line: String,
     /// The project's own pane folder, when the record names one (`seats.pane_project_folders`).
     pub folder: Option<String>,
-    /// The seat this start is for. gen3 reads it from the launch env (`start.env["FLEET_CHAT_NAME"]`,
-    /// `tmux.py:271-273`) because a `Start` there carries the whole env; this port's [`Start`] carries
-    /// the name the env would hold, which is the one field a pane host reads from it (the tmux session
-    /// name derives from it, and a start that names none refuses).
+    /// The seat this start is for.
     pub seat: String,
     /// The pane the seat had, for a host that can start it there again (Orca). None starts it in a new one.
     pub had: Option<HadPane>,
@@ -356,9 +316,6 @@ pub struct Landed {
     pub said: Option<String>,
 }
 
-/// The pane-host protocol: the six slots every host answers, plus the optional ones a caller asks
-/// with a capability check and goes without (gen3 `REQUIRED`/`OPTIONAL`, `__init__.py:196-200`).
-///
 /// THE HOST CHOICE IS CONFIGURATION, NOT A MATCH. A caller names a host by a string from
 /// `seats.pane_host` and [`host_of`] builds it; a fourth host is a new `impl PaneHost` registered in
 /// [`registry`], never an edit to a match arm inside a verb.
@@ -391,11 +348,30 @@ pub trait PaneHost {
         self.tail(handle, lines)
     }
 
+    /// The pane's screen and the text its input box holds, as ONE look: a send that rests on both never joins two moments.
+    fn look(&self, handle: &str, lines: usize) -> Result<(String, Draft), HostError> {
+        let screen = self.tail(handle, lines)?;
+        Ok((screen, self.draft(handle).unwrap_or_else(|| Err(HostError::unreadable("no draft slot")))))
+    }
+
+    /// `text` and its Enter into a Claude Code input box that one [`PaneHost::look`] proves empty ([`bare_claude_box`]), the
+    /// keys straight after that look; else a refusal with not one key sent.
+    fn send_into_bare(&self, handle: &str, text: &str) -> Result<(), HostError> {
+        let (screen, draft) = self.look(handle, SUBMIT_TAIL_LINES)?;
+        bare_claude_box(&screen, &draft).map_err(HostError::refused)?;
+        self.send(handle, text, true)
+    }
+
     /// Type `text` into the pane, then Enter unless `enter` is false.
     ///
     /// A plain adapter writes the keys the caller gave it. Every fleet caller reaches a pane through
     /// the gated facade ([`Gated`]), which reads the box first; `send` is the host's raw keystroke.
     fn send(&self, handle: &str, text: &str, enter: bool) -> Result<(), HostError>;
+
+    /// Take back fleet's own key (a backspace): nothing is asked first, the key it takes back already went in.
+    fn take_back(&self, handle: &str, keys: &str) -> Result<(), HostError> {
+        self.send(handle, keys, false)
+    }
 
     /// Close the pane.
     fn stop(&self, handle: &str) -> Result<(), HostError>;
@@ -424,23 +400,21 @@ pub trait PaneHost {
         None
     }
 
-    /// Whether [`PaneHost::draft`] reads the composer field itself (Orca), not a screen row (tmux: a prompt glyph reads as
-    /// text whatever is typed), so a one-key probe can prove the box empty (gen3 hosts `reads_composer`,
-    /// `hosts/__init__.py:34`, `orca.py:443-444`, `tmux.py:139`; a host that names none reads as one, presence.py:214).
+    /// This is NOT [`Pane::parked`], the display list's boolean projection: a status read,
+    /// never proof enough to relax a safety gate. Only a host with a raw saved-tab query overrides
+    /// this; every other host answers `None`, and a caller treats `None` as "not proven".
+    fn parked(&self, _handle: &str) -> Option<bool> {
+        None
+    }
+
     fn reads_composer(&self) -> bool {
         true
     }
 
-    /// The adapter has the conditional fold send [`PaneHost::send_fold_input`] (gen3 `send_fold_input`, an
-    /// `OPTIONAL` slot, `hosts/__init__.py:39, 197`). Without it a fold's line goes through the read-then-send typer.
     fn conditional_send(&self) -> bool {
         false
     }
 
-    /// A fold line's conditional send (gen3 `send_fold_input`, task/13046): re-prove that pane `pane` is live under the
-    /// terminal leader `leader`, require its composer to still read `expected`, then send `text`. `Ok(true)`: the input
-    /// went out; `Ok(false)`: the pane or the composer no longer matches and nothing was sent; `Err`: UNKNOWN, never a
-    /// replay. `enter` false (the draft-stash keystroke) is refused by every adapter: none proves native stash custody.
     fn send_fold_input(
         &self,
         _pane: &str,
@@ -460,7 +434,7 @@ pub trait PaneHost {
     /// allows, `None` when no box was read. A plain adapter reads nothing and answers `None`; [`Typing`], the wrapper
     /// [`host_of`] puts on every adapter, reads the screen, types the extra Enter and writes the verdict to the typed record.
     /// Its own `send` and `send_fold_input` ask it after every line sent with Enter; a caller that types the Enter as a
-    /// key of its own (the notice-and-stash box) asks it after that key.
+    /// key of its own ([`probed_send`]) asks it after that key.
     fn confirm_submitted(&self, _handle: &str, _text: &str) -> Option<bool> {
         None
     }
@@ -479,7 +453,6 @@ pub trait PaneHost {
         self.send(handle, text, true).map(|()| None)
     }
 
-    /// Host command that queues a line behind a pane's draft without touching it (`02b1c44e`).
     fn queued_send_hint(&self, _handle: &str) -> Option<String> {
         None
     }
@@ -512,8 +485,6 @@ pub trait PaneHost {
         )))
     }
 
-    /// The tab proof the last `start` recorded for `handle`: `"tab"`, `"orphan"`, `"unknown"`, or `None`
-    /// (gen3 `Orca.mount_of`, `orca.py:712-714`).
     fn mount_of(&self, _handle: &str) -> Option<String> { None }
 
     /// Where the last `start` put `handle`.
@@ -538,15 +509,10 @@ pub trait PaneHost {
         )))
     }
 
-    /// The host's live per-provider rate-limit state: its `account list` `result` block, each Claude account row carrying
-    /// `login` ([`ratelimits::account_login`]) (optional: `None` is a host that keeps none, which a caller skips; gen3
-    /// `rate_limits`, orca.py:1047-1059). `refresh` false asks for the held state with no usage refresh of stale accounts.
     fn rate_limits(&self, _timeout: Option<f64>, _refresh: bool) -> Option<Result<serde_json::Value, HostError>> {
         None
     }
 
-    /// Each Claude config copy the host keeps under its account stores, `~` in its settings read as `user_home` (optional:
-    /// a host that keeps none answers empty; gen3 `kept_copies`, orca.py:1166-1179).
     fn kept_copies(&self, _user_home: &std::path::Path) -> Vec<std::path::PathBuf> {
         Vec::new()
     }
@@ -611,10 +577,6 @@ pub fn registry() -> BTreeMap<&'static str, Build> {
 }
 
 /// Build the host a setting or a record's `pane_host` names.
-///
-/// A name is `<adapter>` or `<adapter>@<node>` (gen3 `__init__.py:678-708`): the node form loads the
-/// adapter, which must be able to reach a node's panes. An unknown name is a refusal that names it,
-/// never a default host.
 pub fn host_of(settings: &dyn Settings, name: &str) -> Result<Box<dyn PaneHost>, HostError> {
     let (adapter, node) = split(name);
     if !valid_name(adapter) {
@@ -635,9 +597,6 @@ pub fn host_of(settings: &dyn Settings, name: &str) -> Result<Box<dyn PaneHost>,
 /// The caller's environment word that names the adapter in effect, or turns it off (`none`, `off`).
 pub const METAHARNESS_ENV: &str = "FLEET_METAHARNESS";
 
-/// [`detect`] for a caller whose own environment may name the adapter (gen3 fleetd/harness.py `detect`): the one `word` names
-/// ([`METAHARNESS_ENV`] in the caller's environment, trimmed and lower-cased here), else `seats.pane_host`. None when the
-/// word turns it off or this box cannot reach it; Err when the setting or the host does not read, or it names a node's.
 pub fn detect_for(settings: &dyn Settings, word: &str) -> Result<Option<DetectedHost>, &'static str> {
     let word = word.trim().to_ascii_lowercase();
     if turned_off(&word) { return Ok(None); }
@@ -652,8 +611,6 @@ pub fn detect_for(settings: &dyn Settings, word: &str) -> Result<Option<Detected
 
 fn turned_off(word: &str) -> bool { matches!(word.trim().to_ascii_lowercase().as_str(), "none" | "off") }
 
-/// One look at a pane host's panes: each bound pane's handle and folder (gen3 fabd/workcustody.py `panes`, its `pane_inventory`).
-/// The one reading a remover of rooms asks; [`PaneCensus::at`] answers each room from it. The default is a host with no pane.
 #[derive(Debug, Default)]
 pub struct PaneCensus(Vec<(String, std::path::PathBuf)>);
 
@@ -684,29 +641,23 @@ impl PaneCensus {
     }
 }
 
-/// A built host that records what it types and confirms each line it submits (gen3 hosts/__init__.py `typing`, `_Typed`):
-/// every `send` and fold-line send of text writes one row to the typed record (`fleetd_infra::panetyped`) before the keys
-/// go, so the owner-words readers read fleet's typing as fleet's; and a line sent with Enter is read back off the screen
-/// ([`submitted`]), typed one more Enter while it still sits in the box, and its verdict written as a second row. [`host_of`]
-/// wraps every adapter it builds, the one place every adapter is built, so a new adapter records and confirms without
-/// asking. Every other slot is the adapter's own: a slot added to [`PaneHost`] is forwarded here.
-///
-/// NO SEND GOES INTO A QUESTION (12-15 05:19Z-05:37Z, four Claude seats at "This session belongs to another account"): a
-/// fresh screen is read before every send, a key as much as a line, and while it waits on a `seats.blocking_prompts`
-/// question ([`crate::cliprompt::asking`]) the send is refused under [`crate::cliprompt::ASKING`] with nothing written and
-/// nothing recorded as typed. Only [`PaneHost::answer`] types there. A screen that does not read refuses nothing, as
-/// gen3's typers read none.
 pub struct Typing {
     inner: Box<dyn PaneHost>,
     global: std::path::PathBuf,
     submit: Submit,
     questions: Vec<crate::cliprompt::Prompt>,
+    ledger: fleetd_infra::panetyped::Cap,
 }
 
 impl Typing {
     /// `inner` as [`host_of`] wraps every adapter it builds, under `settings`.
     pub(crate) fn over(inner: Box<dyn PaneHost>, global: std::path::PathBuf, settings: &dyn Settings) -> Typing {
-        Typing { inner, global, submit: Submit::from_settings(settings), questions: crate::cliprompt::guarding(settings) }
+        // The typed record's bound (gate-2 memory): `panetyped.ledger_max_bytes`, the floor its shipped default.
+        let ledger = fleetd_infra::panetyped::Cap {
+            max_bytes: settings.count("panetyped.ledger_max_bytes").map_or(fleetd_infra::panetyped::DEFAULT_MAX_BYTES, |n| n.clamp(1, i64::MAX) as u64),
+            min_lines: fleetd_infra::panetyped::MIN_LINES,
+        };
+        Typing { inner, global, submit: Submit::from_settings(settings), questions: crate::cliprompt::guarding(settings), ledger }
     }
 
     /// Refuse a send while the pane's screen, read now, waits on its CLI's own question.
@@ -721,7 +672,7 @@ impl Typing {
     }
 
     fn typed(&self, via: &str, to: &str, text: &str) {
-        fleetd_infra::panetyped::record_quietly(&self.global, &format!("{}/{via}", self.inner.name()), Some(to), text);
+        fleetd_infra::panetyped::record_quietly(&self.global, &format!("{}/{via}", self.inner.name()), Some(to), text, self.ledger);
     }
 
     /// What a line typed with its Enter came to, and which proof decided it: the host's own receipt of a turn start
@@ -735,7 +686,7 @@ impl Typing {
             (verdict, enters, verdict.map(|_| "screen"))
         };
         let via = format!("{}/submit", self.inner.name());
-        fleetd_infra::panetyped::record_submitted_quietly(&self.global, &via, Some(handle), text, fleetd_infra::panetyped::Submitted { submitted: verdict, enters, proof });
+        fleetd_infra::panetyped::record_submitted_quietly(&self.global, &via, Some(handle), text, fleetd_infra::panetyped::Submitted { submitted: verdict, enters, proof }, self.ledger);
         if verdict == Some(false) {
             eprintln!("fleet: a line typed into pane {handle} still sits in its input box after {} Enter(s): typed, never submitted", enters + 1);
         }
@@ -767,6 +718,24 @@ impl PaneHost for Typing {
         self.confirm(handle, text, receipt);
         Ok(())
     }
+    fn look(&self, handle: &str, lines: usize) -> Result<(String, Draft), HostError> { self.inner.look(handle, lines) }
+    /// The question guard and the empty box rest on the same look, and the adapter's plain send follows it: a running turn
+    /// gives no receipt of a turn start to wait for, so only the box is asked afterwards whether the line left it.
+    fn send_into_bare(&self, handle: &str, text: &str) -> Result<(), HostError> {
+        let (screen, draft) = self.inner.look(handle, SUBMIT_TAIL_LINES)?;
+        if let Some(prompt) = crate::cliprompt::asking(&screen, &self.questions) {
+            return Err(HostError::coded(crate::cliprompt::unsent(prompt), crate::cliprompt::ASKING));
+        }
+        bare_claude_box(&screen, &draft).map_err(HostError::refused)?;
+        self.typed("send_into_bare", handle, text);
+        self.inner.send(handle, text, true)?;
+        self.confirm_submitted(handle, text);
+        Ok(())
+    }
+    fn take_back(&self, handle: &str, keys: &str) -> Result<(), HostError> {
+        self.typed("take_back", handle, keys);
+        self.inner.take_back(handle, keys)
+    }
     fn confirm_submitted(&self, handle: &str, text: &str) -> Option<bool> {
         if self.submit.settle_s <= 0.0 || text.trim().is_empty() {
             return None;
@@ -780,6 +749,7 @@ impl PaneHost for Typing {
     }
     fn close_dead_tabs(&self, titles: &[String], used: &str) -> String { self.inner.close_dead_tabs(titles, used) }
     fn draft(&self, handle: &str) -> Option<Draft> { self.inner.draft(handle) }
+    fn parked(&self, handle: &str) -> Option<bool> { self.inner.parked(handle) }
     fn reads_composer(&self) -> bool { self.inner.reads_composer() }
     fn conditional_send(&self) -> bool { self.inner.conditional_send() }
     fn send_fold_input(&self, pane: &str, leader: i64, expected: &str, text: &str, enter: bool) -> Result<bool, HostError> {
@@ -837,26 +807,51 @@ impl Submit {
     }
 }
 
-/// Claude Code's input box on `screen`: the rows from a `❯` row under a rule down to the next rule, the glyph dropped.
+/// Claude Code's input box on `screen`: the rows from a `❯` row under a rule down to the next rule, the glyph dropped. A named
+/// session, every fleet seat, has its name written into the rule over the box.
 fn claude_box(screen: &str) -> Option<String> {
-    const PROMPT: char = '\u{276f}';
-    let rule = |row: &str| {
-        let row = row.trim();
-        !row.is_empty() && row.chars().all(|c| c == '\u{2500}')
-    };
-    let rows: Vec<&str> = screen.lines().map(str::trim_end).collect();
-    let top = (1..rows.len()).rev().find(|&i| rows[i].starts_with(PROMPT) && rule(rows[i - 1]))?;
-    let bottom = (top + 1..rows.len()).find(|&i| rule(rows[i]))?;
-    Some(rows[top..bottom].join(" ")[PROMPT.len_utf8()..].to_owned())
+    claude_box_over(screen).map(|(held, _)| held)
 }
 
-/// THE TYPED LINE LEAVES THE BOX (12-12 18:01:47Z, owner 18:04Z "this was stuck in your input box, the system never pressed
-/// enter?"). The beacon reach line typed into a lead seat's pane, between two of its turns, was written with its Enter
-/// and Orca answered `accepted`; the line sat in Claude Code's input box until the owner added his words and pressed Enter
-/// at 18:04:31Z. Orca's `accepted` is that the bytes reached the pane, not that the harness took the line, so the
-/// screen is read: `settle_s` after the Enter, a box still holding the line is given one more Enter, up to `enters` times.
-/// A Claude Code box that is busy queues a submitted line and empties, so an empty box is a line taken, mid-turn or not.
-///
+const CLAUDE_PROMPT: char = '\u{276f}';
+
+/// A rule over a box, plain or with a session's name written into it: three rule marks at least, and one at its end.
+fn rules_off(row: &str) -> bool {
+    row.trim().starts_with("\u{2500}\u{2500}\u{2500}") && row.trim().ends_with('\u{2500}')
+}
+
+/// [`claude_box`]'s text and the rows drawn under it.
+fn claude_box_over(screen: &str) -> Option<(String, Vec<&str>)> {
+    let rule = |row: &str| !row.trim().is_empty() && row.trim().chars().all(|c| c == '\u{2500}');
+    let rows: Vec<&str> = screen.lines().map(str::trim_end).collect();
+    let top = (1..rows.len()).rev().find(|&i| rows[i].starts_with(CLAUDE_PROMPT) && rules_off(rows[i - 1]))?;
+    let bottom = (top + 1..rows.len()).find(|&i| rule(rows[i]))?;
+    Some((rows[top..bottom].join(" ")[CLAUDE_PROMPT.len_utf8()..].to_owned(), rows[bottom + 1..].to_vec()))
+}
+
+/// The most rows Claude Code draws under its input box. More than that and the box is not the screen's live one.
+const CLAUDE_FOOTER_ROWS: usize = 12;
+
+/// Whether one look at a pane proves Claude Code's input box empty, else why not. Two things must hold together.
+/// The SCREEN draws the box bare as its last thing, only the program's footer under it: a question, a shell line or
+/// later output under a box drawn earlier leaves that one no live box. And the HOST names no text: Orca takes typed
+/// text off the screen it renders and names it as the draft, so a bare box alone proves nothing.
+fn bare_claude_box(screen: &str, draft: &Draft) -> Result<(), String> {
+    match draft {
+        Ok((_, DraftState::Missing)) => {}
+        Ok((held, DraftState::String)) if held.is_empty() => {}
+        Ok((_, DraftState::String)) => return Err("its input box holds text".to_owned()),
+        _ => return Err("its input box is not proved empty".to_owned()),
+    }
+    let (held, under) = claude_box_over(screen).ok_or("its screen shows no input box")?;
+    let footer = under.iter().filter(|row| !row.is_empty()).count() <= CLAUDE_FOOTER_ROWS && !under.iter().any(|row| rules_off(row) || row.trim_start().starts_with(CLAUDE_PROMPT));
+    match (held.is_empty(), footer) {
+        (true, true) => Ok(()),
+        (false, _) => Err("its input box holds text".to_owned()),
+        (_, false) => Err("its screen shows something else under its input box".to_owned()),
+    }
+}
+
 /// `(Some(true), n)`: the box no longer holds the line after `n` extra Enters. `(Some(false), n)`: it still does after
 /// all `n`. `(None, n)`: no box read (the screen did not read, or frames no input box this reads), and no Enter typed
 /// past that point: a key into a screen that is not proved to show the line could answer a dialog. A screen at one of
@@ -866,7 +861,7 @@ pub fn submitted(host: &dyn PaneHost, handle: &str, line: &str, submit: Submit, 
     loop {
         sleep(submit.settle_s);
         let screen = host.tail(handle, SUBMIT_TAIL_LINES).ok().filter(|screen| crate::cliprompt::asking(screen, questions).is_none());
-        match screen.and_then(|screen| holds_line(&screen, line)) {
+        match screen.and_then(|screen| box_holds_line(host, handle, &screen, line)) {
             None => return (None, enters),
             Some(false) => return (Some(true), enters),
             Some(true) if enters >= submit.enters => return (Some(false), enters),
@@ -880,26 +875,42 @@ pub fn submitted(host: &dyn PaneHost, handle: &str, line: &str, submit: Submit, 
     }
 }
 
-/// Whether the input box on `screen` holds `line`: `None` when the screen frames no input box this reads, `Some(false)` for an
-/// empty box or one holding other text, `Some(true)` when the box's first non-blank characters stand in the line (compared
-/// with all white space dropped, so the box's wrapping cannot split a word apart), or the box shows only the harness's own
-/// `[Pasted text #N]` placeholder for it. The box is Claude Code's (a `❯` row under a rule, the rows down to the next
-/// rule), else any box the screen composers read (`orca::screen_box`: pi's ruled box, OpenCode's, grok's, Devin's,
-/// cursor-agent's): 12-12 18:52Z pi's box in fleet-rebuild-qwen's pane held 1410 characters of lines fleet typed there.
+/// Whether the pane's input box holds `line`, by the host's own read of the box where it has one: Orca draws the box bare on
+/// its screen whatever it holds and names the text as the draft. A host that names none is asked by its screen, which
+/// must still draw a box; one whose read fails says nothing.
+fn box_holds_line(host: &dyn PaneHost, handle: &str, screen: &str, line: &str) -> Option<bool> {
+    if host.reads_composer() {
+        match host.draft(handle) {
+            Some(Ok((held, DraftState::String))) => return Some(text_is_line(&held, line)),
+            Some(Err(_)) => return None,
+            _ => {}
+        }
+    }
+    holds_line(screen, line)
+}
+
+/// Whether the input box on `screen` holds `line`: `None` when the screen frames no input box this reads, `Some(false)` for an empty box or one holding other text, `Some(true)` when the box's first non-blank characters stand in the line (compared with all white space dropped, so the box's wrapping cannot split a word apart), or the box shows only the harness's own `[Pasted text #N]` placeholder for it.
 pub fn holds_line(screen: &str, line: &str) -> Option<bool> {
-    let squeeze = |s: &str| s.chars().filter(|c| !c.is_whitespace()).collect::<String>();
-    let held = squeeze(&match claude_box(screen) {
+    let held = match claude_box(screen) {
         Some(held) => held,
         None => orca::screen_box(screen)?,
-    });
+    };
+    Some(text_is_line(&held, line))
+}
+
+/// Whether `held`, a box's text, is `line` or the program's paste placeholder for it.
+fn text_is_line(held: &str, line: &str) -> bool {
+    let squeeze = |s: &str| s.chars().filter(|c| !c.is_whitespace()).collect::<String>();
+    let held = squeeze(held);
     if held.is_empty() {
-        return Some(false);
+        return false;
     }
     if held.starts_with("[Pastedtext#") && held.ends_with(']') {
-        return Some(true);
+        return true;
     }
-    let head: String = held.chars().take(SUBMIT_HEAD_CHARS).collect();
-    Some(squeeze(line).contains(&head))
+    // Text shorter than the head is the line only when it is the whole line: a person's first letters are found in any line.
+    let (line, head) = (squeeze(line), held.chars().take(SUBMIT_HEAD_CHARS).collect::<String>());
+    if head.chars().count() < SUBMIT_HEAD_CHARS { held == line } else { line.contains(&head) }
 }
 
 /// Whether `screen` draws an input box [`holds_line`] reads, empty or not.
@@ -935,8 +946,6 @@ pub fn split(name: &str) -> (&str, Option<&str>) {
     }
 }
 
-/// A valid adapter name: lowercase, starts with a letter, at most 32 characters
-/// (gen3 `NAME`, `__init__.py:140`).
 pub fn valid_name(name: &str) -> bool {
     !name.is_empty()
         && name.len() <= 32
@@ -951,21 +960,16 @@ pub fn node_reach(adapter: &str) -> bool {
     adapter == "tmux"
 }
 
-// ---------------------------------------------------------------------------------------------
-// The presence check and the hold gate (gen3 presence.py, holdtell.py)
-// ---------------------------------------------------------------------------------------------
 
 /// Why a send may not type blind into a pane, or `Pass` when it may.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Gate {
     /// The box is empty (or only placeholder chrome): type as the caller asked.
     Pass,
-    /// A person is in a Claude Code pane: hand the line to the notice-and-stash box.
-    Box {
+    /// A person is in a Claude Code pane: nothing is typed there now.
+    Person {
         /// Why a person is present (a proven owner prompt, or the box changing between two reads).
         why: String,
-        /// The text the box holds now, or `None` when the box did not read (UNKNOWN, never "").
-        held: Option<String>,
     },
     /// A pane whose box counts is not proven empty (unreadable, unknown, or holding text): no send.
     Refuse {
@@ -974,15 +978,11 @@ pub enum Gate {
     },
 }
 
-/// The placeholder chrome a Claude Code composer shows in an EMPTY box, which is no draft
-/// (gen3 `_pane.PLACEHOLDERS`, `rungs/_pane.py`).
 pub fn is_placeholder_chrome(text: &str) -> bool {
     let flat = collapse_blanks(text);
     flat.is_empty() || flat.eq_ignore_ascii_case("press up to edit queued messages")
 }
 
-/// Text with every run of blanks collapsed to one space and the ends trimmed (gen3
-/// `_pane.holds_text` and `presence.fold`'s one-space fold, `presence.py:58-60`).
 pub fn collapse_blanks(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut gap = false;
@@ -997,8 +997,6 @@ pub fn collapse_blanks(text: &str) -> String {
 }
 
 /// Does the box hold text a person may have typed (non-empty and not placeholder chrome)?
-///
-/// gen3 `_pane.holds_text` (`rungs/_pane.py:263-266`).
 pub fn holds_text(draft: &str) -> bool {
     if is_placeholder_chrome(draft) {
         return false;
@@ -1008,32 +1006,12 @@ pub fn holds_text(draft: &str) -> bool {
 
 /// The one decision every fleet send makes before it types: may this send be blind?
 ///
-/// THE DECISION is gen3 `recut.type_into_empty` (`recut.py:85-122`), the one typer every fleet send
-/// goes through, and it splits on the agent:
-/// 1. A Claude Code pane's box is NEVER read for emptiness (`recut.py:65-78`; owner 2026-11-21 20:25Z:
-///    its text is grey autosuggest that typing replaces). Orca names no draft for an EMPTY Claude
-///    composer, so a Missing, null or failed read there is the idle pane, not a reason to refuse: gen3
-///    refused on it once and every automatic fold's `/resume` sat until switched by hand (11-29,
-///    `presence.py:24-31`). Only a person in the pane (`person`, from [`attended`]) stops the blind
-///    send, and then the line goes through the notice-and-stash box ([`Gate::Box`]).
-/// 2. Every other agent (or an agent the host does not name, `recut.py:40-48`) is typed into only
-///    when its box is PROVEN empty: an unreadable, Missing, null or non-string read is
-///    [`Gate::Refuse`] (UNKNOWN, never empty: `recut.py:76-77`), and any text, blanks included, is a
-///    refusal too (`recut.py:78`; panewake answers it "held"). `person` is not consulted for these
-///    panes: gen3 asks presence only of a Claude pane (`recut.py:110`).
-///
 /// `draft` is the box read; `agent` the CLI the host names in the pane; `person` why a person is
 /// seen (from [`attended`]).
 pub fn gate_send(draft: &Draft, agent: Option<&str>, person: Option<String>) -> Gate {
     if !draft_counts(agent) {
         return match person {
-            Some(why) => Gate::Box {
-                why,
-                held: match draft {
-                    Ok((text, state)) if state.is_string() => Some(text.clone()),
-                    _ => None,
-                },
-            },
+            Some(why) => Gate::Person { why },
             None => Gate::Pass,
         };
     }
@@ -1056,19 +1034,8 @@ pub fn gate_send(draft: &Draft, agent: Option<&str>, person: Option<String>) -> 
     }
 }
 
-/// The agents whose box text is never a person's draft (gen3 `SUGGESTING`, `__init__.py:261`): a Claude
-/// Code pane's is grey autosuggest. Whether a person is in such a pane stays [`attended`]'s question.
-///
-/// pi is not one (12-12). gen3 d70a75d3a1fc put it here because Orca names no draft for a pi pane, so every typed
-/// line refused on "its input box is unknown"; but pi draws no suggestion, its box text is a person's typing, and the
-/// entry only ever matched a pane whose host names the agent `pi`: a pane fleet's relaunch opened names none, its
-/// record's harness `vendor-cli` answered, and the first turn still refused (fleet-rebuild-qwen 12-12 07:51Z and
-/// 08:47Z, its relaunch log). pi's box is read off its screen instead (`ScreenBox::Ruled`), so an empty one is
-/// proven empty and a typed one is kept, whatever the host names the pane.
 pub const SUGGESTING: [&str; 3] = ["claude", "claude-native", "claude-proxy"];
 
-/// Whether a draft read in a pane running `agent` may hold a person's typing: false for a Claude
-/// Code pane (gen3 `draft_counts`, `__init__.py:405-408`).
 pub fn draft_counts(agent: Option<&str>) -> bool {
     match agent {
         Some(name) => !SUGGESTING.contains(&name.trim().to_lowercase().as_str()),
@@ -1076,8 +1043,100 @@ pub fn draft_counts(agent: Option<&str>) -> bool {
     }
 }
 
-/// The live pane row a census process sits in, or `None` (gen3 `pane_of`, `hosts/__init__.py:418-433`).
+// The setting's own doc names what must exist before it may be turned on: the ACTUAL SEND, not the
+// earlier metadata read, must enforce that a relay lands only in a strictly proven parked target.
+// The decision below is that precondition, and it lives on the send path ([`Gated::relay_into`]).
+
+pub const PANE_ENV: &str = "ORCA_TERMINAL_HANDLE";
+
+/// This is the caller's identity for the parked-relay exception (conjunct 3). A process whose
+/// environment names no pane — or a blank one — is not positively identified, and the exception never
+/// applies to it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Caller {
+    handle: String,
+}
+
+impl Caller {
+    /// A caller identified by its own pane handle, or `None` for a blank name (an unproven caller).
+    pub fn new(handle: &str) -> Option<Self> {
+        let handle = handle.trim();
+        (!handle.is_empty()).then(|| Self {
+            handle: handle.to_owned(),
+        })
+    }
+
+    /// The caller this process is, from its own environment; `None` when the host named no pane.
+    pub fn from_env() -> Option<Self> {
+        std::env::var(PANE_ENV).ok().as_deref().and_then(Self::new)
+    }
+}
+
+/// A send shaped as an ORDINARY RELAY: one line of STATIC text typed with an explicit Enter.
 ///
+/// Conjunct 2 of the parked-relay precondition. Only [`Relay::new`] builds one, and it refuses text
+/// that carries any control character of its own (a newline or Enter, an escape, a tab): such a send
+/// is a different shape and keeps the original presence protection. The explicit Enter is the
+/// carriage itself — [`Gated::relay_into`] is the relay-shaped sender and always submits.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Relay {
+    text: String,
+}
+
+impl Relay {
+    /// One static line, or `None` when `text` is empty or carries a control character of its own.
+    pub fn new(text: &str) -> Option<Self> {
+        let static_line = !text.is_empty() && !text.chars().any(char::is_control);
+        static_line.then(|| Self {
+            text: text.to_owned(),
+        })
+    }
+
+    /// The text this relay types.
+    pub fn text(&self) -> &str {
+        &self.text
+    }
+}
+
+/// Conjuncts 1-3 of the parked-relay precondition — every one of them host-free.
+pub fn relay_candidate(
+    enabled: bool,
+    relay: Option<&Relay>,
+    caller: Option<&Caller>,
+    handle: &str,
+) -> bool {
+    enabled
+        && relay.is_some()
+        && caller.is_some_and(|caller| caller.handle != handle)
+}
+
+/// The whole parked-relay decision: may this send skip the changing-composer person inference?
+///
+/// THE FOUR CONJUNCTS, all required, each independently refusable (the setting's own doc,
+/// `seats.parked_relay_enabled`):
+/// 1. the opt-in is explicitly on (shipped `false`; a missing or unreadable key is OFF);
+/// 2. the send is static text with an explicit Enter ([`Relay`]);
+/// 3. the caller is positively identified and is NOT the target pane's own seat;
+/// 4. the host STRICTLY proves the target a connected, unmounted saved tab.
+///
+/// ANY failure keeps the original presence protection. `parked` is the host's strict read passed in
+/// by the caller, so this decision spends no host query of its own; `None` — no such query on the
+/// host, an unread host, an absent or duplicated handle — is NOT proof and refuses the exception.
+pub fn parked_relay_waives(
+    enabled: bool,
+    relay: Option<&Relay>,
+    caller: Option<&Caller>,
+    handle: &str,
+    parked: Option<bool>,
+) -> bool {
+    relay_candidate(enabled, relay, caller, handle) && parked == Some(true)
+}
+
+/// The parked-relay opt-in from settings (`seats.parked_relay_enabled`), shipped `false`.
+pub fn parked_relay_enabled(settings: &dyn Settings) -> bool {
+    settings.flag("seats.parked_relay_enabled").unwrap_or(false)
+}
+
 /// First by its terminal's session leader (`leader`, the session field of `/proc/<pid>/stat`), which a host row names:
 /// that binding survives a host that reissues its handles, as Orca does when it reattaches an orphaned terminal. Two
 /// live rows led by one session bind nothing. Else by the handle the process's environ carries (`handle`), the one its
@@ -1096,12 +1155,6 @@ pub fn pane_of<'a>(leader: Option<i64>, handle: Option<&str>, rows: &'a [Pane]) 
     live.into_iter().find(|row| row.handle == handle)
 }
 
-/// The reasons a person is present in a pane, or `None` (gen3 `presence.attended`, `presence.py:114-133`).
-///
-/// (a) A proven owner prompt in the pane's own transcript inside `seats.presence_prompt_s`; (b) the
-/// box changing between two reads `seats.presence_settle_s` apart. `read` is the host's draft read;
-/// one that fails proves nobody, exactly as gen3's bare `except` does (`presence.py:126-130`).
-///
 /// The clock and sleep are parameters so the decision is deterministic under test: `now` is epoch
 /// seconds and `sleep` advances the caller's clock by `seats.presence_settle_s`.
 pub fn attended(
@@ -1112,9 +1165,6 @@ pub fn attended(
     now: f64,
     sleep: &mut dyn FnMut(f64),
 ) -> Option<String> {
-    // (a) gen3 `presence.py:117-122`: `owner_prompt_at` is the epoch of the newest proven owner prompt in
-    // the pane's own transcript (gen3 `owner_prompted_at`); reading the transcript is the caller's
-    // (sessions, B10), and `None` is "no transcript or no proven prompt", which proves nobody.
     if let (Some(window), Some(at)) = (transcript_prompt_s, owner_prompt_at) {
         let ago = now - at;
         if window > 0.0 && ago < window {
@@ -1141,33 +1191,18 @@ pub fn attended(
     None
 }
 
-/// The bracketed notice the box writes into a person's composer (gen3 `presence.OPEN`/`CLOSE`,
-/// `presence.py:47`). Machine text inside a human channel.
 pub const BOX_OPEN: char = '\u{27E6}';
-/// The notice's closing bracket (gen3 `presence.CLOSE`).
 pub const BOX_CLOSE: char = '\u{27E7}';
-/// The harness's own stash key, backspace, line-clear, and Enter (gen3 `presence.py:48`).
-const BOX_STASH: &str = "\u{13}";
 const BOX_BACKSPACE: &str = "\u{7f}";
 const BOX_CLEAR: &str = "\u{15}";
 const BOX_ENTER: &str = "\r";
-/// Measured on 11-18: a key the harness has not drawn yet is not in the next read (gen3 `KEY_SETTLE_S`,
-/// `presence.py:51`).
 pub(crate) const KEY_SETTLE_S: f64 = 0.35;
-/// The box's own poll while a person has the grace, and the pause that counts as done typing (gen3
-/// `POLL_S`/`PAUSE_S`, `presence.py:53`).
 const BOX_POLL_S: f64 = 3.0;
-const BOX_PAUSE_S: f64 = 6.0;
-/// What the box answers when the person used the grace to send their own message (gen3 `SENT`,
-/// `presence.py:55`).
-pub const BOX_SENT: &str = "the person sent their message; a turn is running";
 
-/// Text with every blank removed, the fold the box compares with (gen3 `presence.fold`, `presence.py:58-60`).
 fn box_fold(text: &str) -> String {
     text.chars().filter(|c| !c.is_whitespace()).collect()
 }
 
-/// Raw text typed after `notice` in `held`, or `None` when `notice` is absent (gen3 `d3d974b0`).
 pub fn after_notice(held: &str, notice: &str) -> Option<String> {
     let want = box_fold(notice);
     if want.is_empty() { return None; }
@@ -1182,123 +1217,39 @@ pub fn after_notice(held: &str, notice: &str) -> Option<String> {
     Some(String::new())
 }
 
-/// Where the box's clock and sleeps come from: the caller's, so a test is deterministic (gen3
-/// `presence.boxed_send`'s `sleep`/`clock` parameters).
 pub struct BoxClock<'a> {
-    /// Sleep `s` seconds and advance [`BoxClock::now`] by the same, as gen3's `sleep` seam does.
     pub sleep: &'a mut dyn FnMut(f64),
-    /// The clock, in seconds, monotonic across one box call (gen3's `clock` seam).
     pub now: &'a mut dyn FnMut() -> f64,
 }
 
-/// Type `text` and Enter into a pane a person is in, through the notice-and-stash box (gen3
-/// `presence.boxed_send`, `presence.py:136-222`). `Ok(())` when it sent, `Err(why)` when it did not.
+/// Type `text` and Enter into a Claude Code box the one-key probe ([`box_probe`]) proves empty.
 ///
-/// THE BOX, each step measured on 11-18 (`presence.py:15-29`): `x` then backspace is net zero and clears
-/// a suggestion, so a box that reads exactly `x` after it held only a suggestion; a bracketed notice says
-/// the box is needed in `seats.box_grace_s` (until the person pauses, never past `seats.box_cap_s`); a box
-/// that empties meanwhile is the person sending their own message, and nothing is typed; the notice is
-/// taken back out with backspaces, then Ctrl+S stashes whatever was there, and Ctrl+U clears a box the
-/// stash did not empty; the line is typed, and Enter goes only when the box reads exactly that line.
-///
-/// A BOX THE HOST CANNOT READ IS NEVER A REFUSAL (11-29, `presence.py:24-31`): an unread box gets the
-/// notice and the whole grace, the notice is taken back out, the stash sets aside whatever was there
-/// (nothing, in an empty box), and the line and Enter go in without the read-back.
-///
-/// `stash=false` is for a line that must never set a person's text aside (a fold's post-resume continue
-/// line): a box the one-key probe does not prove empty refuses with no notice, no Ctrl+S and nothing typed
-/// (`presence.py:140-143`).
-///
-/// `ready`, when given, is the caller's last check (gen3 `ready`, `presence.py:233-236`): it runs once the box is set
-/// aside and before the line is typed, and answers why not (nothing of the line is typed and the stash is given back)
-/// or `None`. A fold's continue line passes its custody re-proof here.
-///
-/// `limits` answers `(seats.box_grace_s, seats.box_cap_s)`, asked only once the box holds text and may be set
-/// aside (`presence.py:196-198`): a box the probe proves empty never reads them.
-// The parameters are gen3 `presence.boxed_send`'s own (presence.py:136-222), its `setting` read as
-// `limits`; a context struct would break the 1:1 parity this port keeps with the function it mirrors.
-#[allow(clippy::too_many_arguments)]
-pub fn boxed_send(host: &dyn PaneHost, handle: &str, text: &str, grace_s: f64, cap_s: f64, why: &str, stash: bool, clock: &mut BoxClock<'_>) -> Result<(), String> {
-    boxed_send_ready(host, handle, text, grace_s, cap_s, why, stash, clock, None)
-}
-
-#[allow(clippy::too_many_arguments)]
-pub fn boxed_send_ready(host: &dyn PaneHost, handle: &str, text: &str, grace_s: f64, cap_s: f64, why: &str, stash: bool, clock: &mut BoxClock<'_>, ready: Option<&mut dyn FnMut(f64) -> Result<(), String>>) -> Result<(), String> {
-    boxed_send_limits(host, handle, text, &mut || Ok((grace_s, cap_s)), why, stash, clock, ready)
-}
-
-/// [`boxed_send_ready`] with gen3's lazy `setting` read: `limits` answers `(seats.box_grace_s, seats.box_cap_s)` and is
-/// asked only once the box holds text and may be set aside (`presence.py:196-198`), so a box the probe proves empty
-/// never reads them (a fold's continue line, foldresume.rs).
-#[allow(clippy::too_many_arguments)]
-pub fn boxed_send_limits(host: &dyn PaneHost, handle: &str, text: &str, limits: &mut dyn FnMut() -> Result<(f64, f64), String>, why: &str, stash: bool, clock: &mut BoxClock<'_>, ready: Option<&mut dyn FnMut(f64) -> Result<(), String>>) -> Result<(), String> {
-    let read = |host: &dyn PaneHost| -> Option<String> { match host.draft(handle) { Some(Ok((v, st))) if st.is_string() => Some(v), _ => None } };
-    let keys = |host: &dyn PaneHost, k: &str, clock: &mut BoxClock<'_>| -> Result<(), String> {
-        host.send(handle, k, false).map_err(|e| e.to_string())?; (clock.sleep)(KEY_SETTLE_S); Ok(())
-    };
-    let clear = |host: &dyn PaneHost, clock: &mut BoxClock<'_>| -> Result<bool, String> {
-        for _ in 0..60 { if box_fold(&read(host).unwrap_or_default()).is_empty() { return Ok(true); } keys(host, BOX_CLEAR, clock)?; }
-        Ok(box_fold(&read(host).unwrap_or_default()).is_empty())
-    };
-    let (mut stashed, mut alone, mut seen) = (false, false, read(host));
-    if seen.as_deref().map(|s| !box_fold(s).is_empty()).unwrap_or(true) {
-        keys(host, "x", clock)?;
-        let probe = read(host);
-        keys(host, BOX_BACKSPACE, clock)?;
-        if probe.as_deref().map(box_fold).as_deref() == Some("x") { seen = Some(String::new()); }
-        else if seen.is_some() || probe.is_some() { seen = read(host); }
+/// `ready`, when given, is the caller's last check: it runs once the box is proven empty and before the line is typed, and an
+/// `Err` types nothing. Enter goes only while the box reads exactly the line; a key that landed beside it is left in the box.
+pub fn probed_send(host: &dyn PaneHost, handle: &str, text: &str, clock: &mut BoxClock<'_>, ready: Option<&mut dyn FnMut(f64) -> Result<(), String>>) -> Result<(), String> {
+    let keys = |k: &str, clock: &mut BoxClock<'_>| box_keys(host, handle, k, clock).map_err(|e| e.to_string());
+    if box_probe(host, handle, clock).map_err(|e| e.to_string())?.is_none_or(|left| holds_text(&left)) {
+        return Err("its input box holds text or could not be proved empty; nothing was typed or set aside".to_owned());
     }
-    if seen.as_deref().map(|s| !box_fold(s).is_empty()).unwrap_or(true) {
-        if !stash { return Err("its input box holds text or could not be proved empty; nothing was typed or set aside".to_owned()); }
-        let (grace_s, cap_s) = limits()?;
-        if grace_s > 0.0 {
-            let notice = format!(" {BOX_OPEN}fleet\u{b7}notice: this box is needed in {grace_s}s for {why}. Send your message or leave it; it is set aside and comes back.{BOX_CLOSE}");
-            keys(host, &notice, clock)?;
-            let (start, mut changed, mut last) = ((clock.now)(), (clock.now)(), read(host));
-            let mut named = seen.is_some() || last.is_some();
-            loop {
-                (clock.sleep)(BOX_POLL_S);
-                let (now, cur) = ((clock.now)(), read(host));
-                if cur.as_deref().map(|s| box_fold(s).is_empty()).unwrap_or(false) && (cur.is_some() || named) { return Err(BOX_SENT.to_owned()); }
-                named = named || cur.is_some();
-                if cur != last { last = cur; changed = now; }
-                if (now - start >= grace_s && now - changed >= BOX_PAUSE_S) || now - start >= cap_s { break; }
+    still_idle(host, handle, None)?;
+    if let Some(check) = ready { check((clock.now)())?; }
+    keys(text, clock)?;
+    if let Some(held) = box_read(host, handle).filter(|s| box_fold(s) != box_fold(text)) {
+        match after_notice(&held, text) {
+            Some(after) => {
+                keys(&BOX_BACKSPACE.repeat(text.chars().count() + after.chars().count()), clock)?;
+                if !after.is_empty() { keys(&after, clock)?; }
             }
-            let held = read(host);
-            let typed = held.as_deref().and_then(|s| after_notice(s, &notice));
-            if held.is_none() || typed.is_some() {
-                keys(host, &BOX_BACKSPACE.repeat(notice.chars().count() + typed.as_deref().map_or(0, |t| t.chars().count())), clock)?;
-                if let Some(t) = typed.as_deref().filter(|t| !t.is_empty()) { keys(host, t, clock)?; }
-            }
-            alone = seen.is_none() && held.as_deref().map(box_fold).as_deref() == Some(&box_fold(&notice));
+            None => keys(BOX_CLEAR, clock)?,
         }
-        if !alone {
-            keys(host, BOX_STASH, clock)?;
-            stashed = true;
-            if read(host).map(|s| !box_fold(&s).is_empty()).unwrap_or(false) && !clear(host, clock)? { return Err("the box would not clear".to_owned()); }
-        }
-    }
-    if let Some(check) = ready {
-        if let Err(refused) = check((clock.now)()) {
-            if stashed { keys(host, BOX_STASH, clock)?; }
-            return Err(refused);
-        }
-    }
-    keys(host, text, clock)?;
-    if read(host).as_deref().map(|s| box_fold(s) != box_fold(text)).unwrap_or(false) {
-        clear(host, clock)?;
-        if stashed { keys(host, BOX_STASH, clock)?; }
         return Err("the box did not read exactly the line".to_owned());
     }
-    keys(host, BOX_ENTER, clock)?;
+    keys(BOX_ENTER, clock)?;
     host.confirm_submitted(handle, text);
     Ok(())
 }
 
-/// The box's text after the one-key probe: `Some("")` when it proved empty, else what it reads (`None`: unread). gen3
-/// presence.py `_probe` (at 44710a080e): an empty box answers at once; otherwise one `x` replaces a suggestion and makes an
-/// empty Orca composer name itself, so a box that reads exactly the key held no typing, and the key is taken back out
-/// either way.
+/// The box's text after the one-key probe: `Some("")` when it proved empty, else what it reads (`None`: unread).
 pub(crate) fn box_probe(host: &dyn PaneHost, handle: &str, clock: &mut BoxClock<'_>) -> Result<Option<String>, HostError> {
     let seen = box_read(host, handle);
     if seen.as_deref().is_some_and(|s| box_fold(s).is_empty()) {
@@ -1306,11 +1257,37 @@ pub(crate) fn box_probe(host: &dyn PaneHost, handle: &str, clock: &mut BoxClock<
     }
     box_keys(host, handle, "x", clock)?;
     let probe = box_read(host, handle);
-    box_keys(host, handle, BOX_BACKSPACE, clock)?;
+    // Straight after the read, no look at the screen between: a key a person types here would be the one taken back.
+    host.take_back(handle, BOX_BACKSPACE)?;
+    (clock.sleep)(KEY_SETTLE_S);
     if probe.as_deref().map(box_fold).as_deref() == Some("x") {
         return Ok(Some(String::new()));
     }
     Ok(if seen.is_some() || probe.is_some() { box_read(host, handle) } else { None })
+}
+
+/// One look after a probe that found the box empty: a person who pressed Enter just before fleet's key left an empty box and a
+/// turn of their own, which reads exactly like a suggestion taken away. A running turn stops the line, and so does text that is not what stood there
+/// before (`was`; `None` where the caller reads its own line back before Enter): the program may draw its suggestion again.
+fn still_idle(host: &dyn PaneHost, handle: &str, was: Option<&str>) -> Result<(), String> {
+    let (screen, draft) = host.look(handle, SUBMIT_TAIL_LINES).map_err(|e| e.to_string())?;
+    if matches!(&draft, Ok((held, DraftState::String)) if holds_text(held) && was.is_some_and(|was| box_fold(was) != box_fold(held))) {
+        return Err("a half-written line stands in its input box".to_owned());
+    }
+    if claude_turn_runs(&screen) { return Err("a turn started as its input box was read".to_owned()); }
+    Ok(())
+}
+
+/// How many rows over Claude Code's input box its working line can stand: a tip of two rows and a notice come between.
+const CLAUDE_WORKING_ROWS: usize = 6;
+
+/// Whether Claude Code draws a turn at work over its input box: a row from the edge, a star and a word with an ellipsis
+/// (`✳ Frosting…`, its time and tokens only after some seconds). The row of a turn that ended says `Baked for 8s`, with none.
+fn claude_turn_runs(screen: &str) -> bool {
+    let rows: Vec<&str> = screen.lines().map(str::trim_end).collect();
+    let Some(top) = (1..rows.len()).rev().find(|&i| rows[i].starts_with(CLAUDE_PROMPT) && rules_off(rows[i - 1])) else { return false };
+    let works = |row: &&str| row.contains('\u{2026}') && row.chars().next().is_some_and(|c| c == '*' || crate::state::is_spinner_glyph(c));
+    rows[..top - 1].iter().rev().filter(|row| !row.is_empty()).take(CLAUDE_WORKING_ROWS).any(works)
 }
 
 /// The box's read: its text, or `None` when the host cannot say (a failed read, a non-string state; presence.py `_reader`).
@@ -1336,12 +1313,7 @@ fn box_clip(text: &str, n: usize) -> String {
 
 /// Wait up to `wait_s` for pane `handle`'s box to hold no person's text, never setting it aside or clearing it:
 /// `Ok(None)` once it holds none, `Ok(Some(why))` naming the draft when it still holds one, `Err` when the host refused a
-/// key. For a typer whose line ends the session (`fleet seat relaunch --now`'s exit), where the box's Ctrl+S stash would
-/// come back only after a submit the exit never reaches, and Ctrl+U deletes the text.
-///
-/// gen3 presence.py `wait_empty` (:196-260, 44710a080e). THE CASE (12-06 6:00pm and 6:05pm PT, a lead seat):
-/// `relaunch --now` typed Escape, Ctrl+U and `/exit` while the owner was typing in that pane; `/exit` landed inside his
-/// message both times and the relaunch did nothing.
+/// key. For a typer whose line ends the session (`fleet seat relaunch --now`'s exit), which nothing asks again later.
 ///
 /// A host with no box read waits on nothing. Proved empty, or unread: `None` at once (a box the host cannot read is never
 /// a refusal). A screen-row host ([`PaneHost::reads_composer`] false) cannot prove a draft, so it waits for the row to
@@ -1400,7 +1372,7 @@ pub fn wait_empty(host: &dyn PaneHost, handle: &str, wait_s: f64, why: &str, wai
     let typed = held.as_deref().and_then(|h| after_notice(h, &notice));
     if held.is_none() || typed.is_some() {
         // Out the notice and whatever they typed after it, then their words again without it (only the end can be
-        // backspaced; an unread box gets the notice's own length, as `boxed_send` does).
+        // backspaced; an unread box gets the notice's own length).
         let after = typed.as_deref().unwrap_or("");
         box_keys(host, handle, &BOX_BACKSPACE.repeat(notice.chars().count() + after.chars().count()), clock)?;
         if !after.is_empty() {
@@ -1410,20 +1382,10 @@ pub fn wait_empty(host: &dyn PaneHost, handle: &str, wait_s: f64, why: &str, wai
     Ok(Some(format!("its input box holds a person's draft ({} chars: \"{}\"), which fleet never types over or clears; it waited {wait_s:.0}s ({wait_key}) for the box to empty, and the draft is left as it was", seen.chars().count(), box_clip(&seen, 40))))
 }
 
-// ---------------------------------------------------------------------------------------------
-// The hold gate before typing (gen3 holdtell.py)
-// ---------------------------------------------------------------------------------------------
 
 /// What the hold gate reads about a seat: whether it is held, and its episode token.
-///
-/// gen3's `Seats.hold_episode` (`fleetd/seats/state.py`) is the one light read of every hold (rest,
-/// wanted-down, wall park, freeze, stated wall). The `record`/`facts` lane supplies it; this module
-/// owns the gate's decision, which is the part every typer shares.
 pub trait Holds {
     /// `(why, episode)` when the seat must not be typed into now, else `(None, None)`.
-    ///
-    /// An `Err` is a hold record that did not read; the gate treats it as a hold (fail closed), the
-    /// same rule gen3 `holdtell.refuse` keeps (`holdtell.py:40-49`).
     fn hold_episode(&self, seat: &str) -> Result<(Option<String>, Option<String>), HostError>;
 }
 
@@ -1432,7 +1394,6 @@ pub trait Holds {
 pub enum Hold {
     /// Not held: the caller types.
     Clear,
-    /// Held: the caller types NOTHING and tells the lead once per episode (gen3 `holdtell.tell`).
     Held {
         /// Why the seat is held.
         why: String,
@@ -1441,8 +1402,6 @@ pub enum Hold {
     },
 }
 
-/// The one-call hold gate every pane typer shares (gen3 `holdtell.refuse`, `holdtell.py:35-49`).
-///
 /// An unreadable hold record reads as a hold: the caller types nothing (fail closed). `None` for the
 /// holds object gates nothing, exactly as a seats double that carries no state object.
 pub fn hold_gate(holds: Option<&dyn Holds>, seat: &str) -> Hold {
@@ -1453,8 +1412,6 @@ pub fn hold_gate(holds: Option<&dyn Holds>, seat: &str) -> Hold {
     match holds.hold_episode(seat) {
         Ok((None, _)) => Hold::Clear,
         Ok((Some(why), token)) => Hold::Held {
-            // No episode token: the why's own words, its ages collapsed, name one episode
-            // (gen3 `holdtell.tell`, `holdtell.py:70`).
             episode: token.unwrap_or_else(|| episode_of(&why)),
             why,
         },
@@ -1465,8 +1422,6 @@ pub fn hold_gate(holds: Option<&dyn Holds>, seat: &str) -> Hold {
     }
 }
 
-/// A stable episode token from a hold's words, collapsing numbers so "read 3m ago" and "read 9m ago"
-/// name one episode (gen3 `holdtell.tell`, `holdtell.py:70`).
 fn episode_of(why: &str) -> String {
     let collapsed: String = why
         .chars()
@@ -1497,22 +1452,22 @@ pub struct Gated<'a> {
     settle_s: f64,
     owner_prompt_at: Option<f64>,
     now: f64,
-    box_grace_s: f64,
-    box_cap_s: f64,
     harness: Option<String>,
+    /// `seats.parked_relay_enabled`, shipped `false`: the parked-relay exception ([`parked_relay_waives`])
+    /// is consulted on [`Gated::relay_into`]'s send path only, and only when this is on.
+    parked_relay_enabled: bool,
 }
 
 /// The answer a gated send gives: typed, held, or refused with a reason.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Typed {
-    /// The keys went out (blind, or through the box).
+    /// The keys went out.
     Sent,
-    /// The seat is held: nothing was typed. `episode` is the token the caller tells the lead once by
-    /// (gen3 `holdtell.tell`, keyed `seat-hold:<seat>:<token>`).
+    /// The seat is held: nothing was typed.
     Held { why: String, episode: String },
     /// The pane's box could not be read: nothing was typed (fail closed).
     Refused(String),
-    /// A person is in the pane and the caller asked for a blind send: nothing was typed.
+    /// A person is in the pane, or their text stands in its box: nothing was typed.
     Present(String),
 }
 
@@ -1531,56 +1486,75 @@ impl<'a> Gated<'a> {
             settle_s,
             owner_prompt_at: None,
             now: 0.0,
-            box_grace_s: 0.0,
-            box_cap_s: 0.0,
             harness: None,
+            parked_relay_enabled: false,
         }
     }
 
-    /// The harness the typed seat's record names (`claude-proxy`, `claude-native`, `vendor-cli`): the agent a send judges
-    /// the pane by when the host names none and does not call it a bare shell (gen3 `Hosts.agent` -> `recorded_harness`).
-    /// A pane fleet's relaunch or restart opened lists no agent in Orca (12-05, an ocgo seat), so a Claude Code box's grey
-    /// autosuggest read as a person's draft and `fleet seat type` refused on "its input box holds text" for good.
     pub fn with_harness(mut self, harness: Option<&str>) -> Self {
         self.harness = harness.map(str::trim).filter(|h| !h.is_empty()).map(str::to_owned);
         self
     }
 
-    /// The notice-and-stash box's windows (`seats.box_grace_s`, `seats.box_cap_s`): a box that runs with
-    /// both zero never waits through the grace.
-    pub fn with_box_windows(mut self, grace_s: f64, cap_s: f64) -> Self {
-        self.box_grace_s = grace_s;
-        self.box_cap_s = cap_s;
-        self
-    }
-
-    /// The newest proven owner prompt in the pane's own transcript (epoch seconds) and the clock it is
-    /// judged against: presence's half (a), gen3 `presence.py:117-122`.
     pub fn with_owner_prompt(mut self, owner_prompt_at: Option<f64>, now: f64) -> Self {
         self.owner_prompt_at = owner_prompt_at;
         self.now = now;
         self
     }
 
-    /// Type `text` into `seat`'s pane `handle`, through the hold gate and the presence gate.
+    /// The parked-relay opt-in (`seats.parked_relay_enabled`), read once with [`parked_relay_enabled`].
     ///
-    /// `boxed` says whether the caller wants the notice-and-stash box (a fold's `/resume`, a wake): with
-    /// it false, a person in the pane refuses the send rather than waiting through the box.
-    pub fn type_into(&self, seat: &str, handle: &str, text: &str, boxed: bool, sleep: &mut dyn FnMut(f64)) -> Typed {
+    /// A caller that omits it leaves it OFF, so a forgotten read can only keep the original protection.
+    /// Even ON, the exception needs the other three conjuncts (static text + Enter, a positively
+    /// identified distinct caller, and a strictly proven parked target) and applies only to
+    /// [`Gated::relay_into`].
+    pub fn with_parked_relay(mut self, enabled: bool) -> Self {
+        self.parked_relay_enabled = enabled;
+        self
+    }
+
+    /// Type `text` into `seat`'s pane `handle`, through the hold gate and the presence gate. A person's text in the box, moving
+    /// or at rest, is [`Typed::Present`]: nothing is typed and the caller asks again later.
+    pub fn type_into(&self, seat: &str, handle: &str, text: &str, sleep: &mut dyn FnMut(f64)) -> Typed {
         let t = std::cell::Cell::new(self.now);
         let mut advance = |s: f64| { sleep(s); t.set(t.get() + s); };
         let mut clock_at = || t.get();
         let mut clock = BoxClock { sleep: &mut advance, now: &mut clock_at };
-        self.type_into_core(seat, handle, text, boxed, None, &mut clock, None, false)
+        self.type_into_bounded(seat, handle, text, &mut clock, None)
     }
 
-    #[allow(clippy::too_many_arguments)]
-    pub fn type_into_bounded(&self, seat: &str, handle: &str, text: &str, cap_limit: Option<f64>, clock: &mut BoxClock<'_>, ready: Option<&mut dyn FnMut(f64) -> Result<(), String>>) -> Typed {
-        self.type_into_core(seat, handle, text, true, cap_limit, clock, ready, true)
+    /// Type an ORDINARY RELAY (`text` + explicit Enter) into `seat`'s pane `handle`.
+    ///
+    /// The waiver is spent HERE, on the send path, and nowhere earlier: it can only let a relay past the
+    /// presence inference an otherwise-ordinary send would run. A refused host send, a held seat, an
+    /// unread box read, or any send whose shape is not static text + Enter behaves exactly as
+    /// [`Gated::type_into`] does. `caller` is the sending process's own identity ([`Caller::from_env`]);
+    /// `None`, an unreadable setting, or a host with no strict parked query leaves the original
+    /// protection in force.
+    ///
+    /// One line into a Claude Code pane whose turn is RUNNING: the program queues it and reads it between two calls.
+    ///
+    /// Stricter than [`Gated::type_into`], whose Claude Code rule lets text in the box pass as the program's own grey
+    /// suggestion. A suggestion is drawn only once a turn has ended, so here any text is a person's. The line goes out only
+    /// when one look PROVES the box empty ([`PaneHost::send_into_bare`]). Anything else refuses with not one key sent: no
+    /// probe. What is left is the host's own time between that look and the keys.
+    pub fn type_into_turn(&self, seat: &str, handle: &str, text: &str) -> Typed {
+        if let Hold::Held { why, episode } = hold_gate(self.holds, seat) { return Typed::Held { why, episode }; }
+        if draft_counts(self.agent_in(handle).as_deref()) {
+            return Typed::Refused("its program queues no line typed into a running turn".to_owned());
+        }
+        self.host.send_into_bare(handle, text).map_or_else(|e| Self::unsent(e.to_string()), |()| Typed::Sent)
     }
 
-    /// The `seats.blocking_prompts` answer path (12-13, fleet-seats-expert): a dialog's KEYS are bytes, not a line —
-    /// `enter` is sent only when the row spells it, so `1` selects grok's allow-once without submitting a turn.
+    /// The agent a send judges the pane by: the host's word, else the record's harness unless the pane is a bare shell.
+    fn agent_in(&self, handle: &str) -> Option<String> {
+        let row = self.host.list(None).ok().and_then(|rows| rows.into_iter().find(|r| r.handle == handle));
+        let shell = row.as_ref().is_some_and(|r| r.shell);
+        row.and_then(|r| r.agent).filter(|a| !a.trim().is_empty()).or_else(|| if shell { None } else { self.harness.clone() })
+    }
+
+    /// The `seats.blocking_prompts` answer path: a dialog's KEYS are bytes, not a line — `enter` is sent only when the
+    /// row spells it, so `1` selects grok's allow-once without submitting a turn.
     ///
     /// A blocking modal dialog has no empty CLI composer on screen (Orca reads `DraftState::Missing`/`Null`; tmux's
     /// cursor sits on a menu row), so this path cannot require `gate_send`'s empty-composer proof: it gates on holds,
@@ -1612,50 +1586,82 @@ impl<'a> Gated<'a> {
     }
 
     /// A line the host refused. One refused at its CLI's own question is HELD, the answer every resident pass spends
-    /// nothing on, so it is asked again once the question is gone; any other is refused, or a person's (`present`).
-    fn unsent(why: String, present: bool) -> Typed {
+    /// nothing on, so it is asked again once the question is gone; any other is refused.
+    fn unsent(why: String) -> Typed {
         if why.contains(&format!("[{}]", crate::cliprompt::ASKING)) {
             Typed::Held { episode: episode_of(&why), why }
-        } else if present { Typed::Present(why) } else { Typed::Refused(why) }
+        } else { Typed::Refused(why) }
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn type_into_core(&self, seat: &str, handle: &str, text: &str, boxed: bool, cap_limit: Option<f64>, clock: &mut BoxClock<'_>, ready: Option<&mut dyn FnMut(f64) -> Result<(), String>>, refuse_box_err: bool) -> Typed {
+    /// [`Gated::type_into`] on the caller's clock. `ready`, when given, is the caller's last check before the line is typed: an
+    /// `Err` types nothing.
+    pub fn type_into_bounded(&self, seat: &str, handle: &str, text: &str, clock: &mut BoxClock<'_>, ready: Option<&mut dyn FnMut(f64) -> Result<(), String>>) -> Typed {
+        self.type_into_bounded_with_relay_caller(seat, handle, text, clock, ready, None)
+    }
+
+    /// [`Gated::type_into_bounded`] for an ORDINARY RELAY line (static text, explicit Enter), with the
+    /// parked-relay waiver ([`parked_relay_waives`]) consulted on the send path: `caller` is the sending
+    /// process's own identity ([`Caller::from_env`]). Every other behavior is identical — the waiver
+    /// spends on the changing-composer person inference only, never on the box probe's empty-box proof
+    /// or the hold gate, and `None` keeps the original protection.
+    pub fn relay_into_bounded(&self, seat: &str, handle: &str, text: &str, clock: &mut BoxClock<'_>, ready: Option<&mut dyn FnMut(f64) -> Result<(), String>>, caller: Option<&Caller>) -> Typed {
+        self.type_into_bounded_with_relay_caller(seat, handle, text, clock, ready, caller)
+    }
+
+    /// The one bounded send: the hold gate, the presence inference, the box probe and the send itself.
+    /// `relay_caller`, when given, is the only way the parked-relay waiver is ever consulted (and only
+    /// when [`Gated::parked_relay_enabled`] is on AND [`parked_relay_waives`] holds).
+    fn type_into_bounded_with_relay_caller(&self, seat: &str, handle: &str, text: &str, clock: &mut BoxClock<'_>, ready: Option<&mut dyn FnMut(f64) -> Result<(), String>>, relay_caller: Option<&Caller>) -> Typed {
         if let Hold::Held { why, episode } = hold_gate(self.holds, seat) { return Typed::Held { why, episode }; }
-        let row = self.host.list(None).ok().and_then(|rows| rows.into_iter().find(|r| r.handle == handle));
-        let shell = row.as_ref().is_some_and(|r| r.shell);
-        let agent = row.and_then(|r| r.agent).filter(|a| !a.trim().is_empty()).or_else(|| if shell { None } else { self.harness.clone() });
+        let agent = self.agent_in(handle);
+        let counts = draft_counts(agent.as_deref());
         let mut read = || -> Draft { self.host.draft(handle).unwrap_or(Err(HostError::unreadable("no draft slot"))) };
         let now = (clock.now)();
-        let person = if draft_counts(agent.as_deref()) { None } else { attended(&mut read, self.owner_prompt_at, self.presence_prompt_s, self.settle_s, now, clock.sleep) };
-        match gate_send(&read(), agent.as_deref(), person) {
-            Gate::Pass => self.host.send(handle, text, true).map(|()| Typed::Sent).unwrap_or_else(|e| Self::unsent(e.to_string(), false)),
-            Gate::Refuse { why } => Typed::Refused(why),
-            Gate::Box { why, .. } if !boxed => Typed::Present(why),
-            Gate::Box { why, .. } => {
-                let eff_cap = cap_limit.map_or(self.box_cap_s, |c| self.box_cap_s.min(c));
-                match boxed_send_ready(self.host, handle, text, self.box_grace_s, eff_cap, &why, true, clock, ready) {
-                    Ok(()) => Typed::Sent,
-                    Err(s) if s == BOX_SENT => Typed::Sent,
-                    Err(w) => Self::unsent(w, !refuse_box_err),
+        let mut person = if counts { None } else { attended(&mut read, self.owner_prompt_at, self.presence_prompt_s, self.settle_s, now, clock.sleep) };
+        let mut waived = false;
+        if let Some(caller) = relay_caller {
+            if let Some(relay) = Relay::new(text).as_ref().filter(|_| person.is_some()) {
+                let parked = self.host.parked(handle);
+                if parked_relay_waives(self.parked_relay_enabled, Some(relay), Some(caller), handle, parked) {
+                    person = None;
+                    waived = true;
                 }
             }
         }
+        let draft = read();
+        let asked = match &draft {
+            Ok((held, DraftState::String)) => holds_text(held),
+            Ok((_, state)) => *state == DraftState::Unknown,
+            Err(_) => false,
+        };
+        if !waived && person.is_none() && asked && !counts && self.host.reads_composer() {
+            match box_probe(self.host, handle, clock) {
+                Ok(Some(left)) if !holds_text(&left) => {
+                    if let Err(why) = still_idle(self.host, handle, draft.as_ref().ok().map(|(was, _)| was.as_str())) { return Typed::Present(why); }
+                }
+                Ok(Some(_)) => return Typed::Present("a half-written line stands in its input box".to_owned()),
+                Ok(None) => return Typed::Refused("its input box could not be read".to_owned()),
+                Err(e) => return Self::unsent(e.to_string()),
+            }
+        }
+        // A waived relay is admitted: the hold gate ran above, the waiver is the one exception the
+        // setting's doc names, and the box proof is the presence inference the waiver stands in for.
+        if !waived {
+            match gate_send(&draft, agent.as_deref(), person) {
+                Gate::Pass => {}
+                Gate::Refuse { why } => return Typed::Refused(why),
+                Gate::Person { why } => return Typed::Present(why),
+            }
+        }
+        if let Some(check) = ready {
+            if let Err(why) = check((clock.now)()) { return Typed::Refused(why); }
+        }
+        self.host.send(handle, text, true).map_or_else(|e| Self::unsent(e.to_string()), |()| Typed::Sent)
     }
 }
 
-// ---------------------------------------------------------------------------------------------
-// The Hosts cache (gen3 __init__.py:916-1102)
-// ---------------------------------------------------------------------------------------------
 
-/// A bounded, time-held view of one host's list and tails, so a walk over many seats asks the host
-/// once. Ported from gen3 `Hosts` (`__init__.py:916-1102`): rows may be up to `seats.pane_list_ttl_s`
-/// old; ONE list per host is in flight, and a second caller joins it; a lifecycle change `forget`s the
-/// held list and tails.
-///
-/// This port keeps the cache arithmetic and the one-list-in-flight rule deterministic and synchronous
-/// (the threading is the caller's, since `fleetd-seats` has no runtime of its own); the answer shape —
-/// `(rows, error)` where `(None, Some)` is UNKNOWN and `(Some, None)` is a reading — matches gen3.
+/// A bounded, time-held view of one host's list and tails, so a walk over many seats asks the host once.
 pub struct Hosts<H: PaneHost> {
     host: H,
     pane_list_ttl_s: f64,
@@ -1700,12 +1706,6 @@ impl<H: PaneHost> Hosts<H> {
         self.held_or_read(now, self.pane_list_ttl_s)
     }
 
-    /// The panes inside a kept walk (gen3 `Hosts.kept`, `__init__.py:1031`): a held list up to
-    /// `seats.kept_max_s` old answers without a host call, so a walk over every seat asks a slow host
-    /// once and reads the rest from one list. The next list runs behind the answer in gen3
-    /// (`list_behind`); this port is synchronous (the threading is the caller's), so the caller reads
-    /// again through [`Hosts::panes`] once the walk is out. Past `kept_max_s` the list is read now,
-    /// exactly as gen3's "a reader past kept_max_s asks itself".
     pub fn panes_kept(&mut self, now: f64) -> Result<Vec<Pane>, HostError> {
         self.held_or_read(now, self.kept_max_s)
     }
@@ -1776,9 +1776,6 @@ impl<H: PaneHost> Hosts<H> {
         Ok(text)
     }
 
-    /// Invalidate the held list and every tail after a pane lifecycle change (gen3 `forget`,
-    /// `__init__.py:1092-1102`): a list that began before the change is not held, and a stale tail is
-    /// never served.
     pub fn forget(&mut self) {
         self.held = None;
         self.tails.clear();
@@ -1786,9 +1783,6 @@ impl<H: PaneHost> Hosts<H> {
     }
 }
 
-/// `seats.pane_tail_cache_entries`, bounded: an unreadable, negative or absurd value answers the
-/// default, because a bound that fails open is not a bound (gen3 `tail_cache_entries`,
-/// `__init__.py:170-177`).
 pub fn tail_cache_entries(settings: &dyn Settings) -> Result<usize, HostError> {
     const DEFAULT: usize = 512;
     const MAX: usize = 1_000_000;
@@ -1798,8 +1792,6 @@ pub fn tail_cache_entries(settings: &dyn Settings) -> Result<usize, HostError> {
     }
 }
 
-/// Refuse a host list that names a handle twice: a duplicate handle makes every per-handle answer a
-/// guess (gen3 `orca.py:544` and `tmux.py:255` both refuse one).
 pub(crate) fn dedupe_panes(rows: Vec<Pane>) -> Result<Vec<Pane>, HostError> {
     let mut seen = BTreeSet::new();
     for row in &rows {
@@ -1818,9 +1810,6 @@ pub(crate) fn dedupe_panes(rows: Vec<Pane>) -> Result<Vec<Pane>, HostError> {
     Ok(rows)
 }
 
-// ---------------------------------------------------------------------------------------------
-// Orphan reattach (gen3 hosts.pane_of / orphan_of, __init__.py:418-440)
-// ---------------------------------------------------------------------------------------------
 
 /// What to do with each orphaned pane a fresh list named.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1833,10 +1822,6 @@ pub struct OrphanPlan {
 
 /// Plan the orphans a host listed: each is either reattached or named as parked, never silently
 /// dropped (the lane brief's `an_orphaned_pane_is_reattached_or_named_not_silently_dropped`).
-///
-/// A row's `orphaned` and `parked` are exclusive by the host's own projection
-/// (gen3 `orca.py:512-516`); a row that is both, or neither while `orphaned`, is unreadable, because a
-/// plan that guesses would reattach a mounted pane or drop a lost one.
 pub fn plan_orphans(rows: &[Pane]) -> Result<OrphanPlan, HostError> {
     let mut plan = OrphanPlan {
         reattach: Vec::new(),
@@ -1860,11 +1845,6 @@ pub fn plan_orphans(rows: &[Pane]) -> Result<OrphanPlan, HostError> {
 
 /// Reattach every orphan the host listed, naming each one it could not; returns the handles reattached
 /// and the `(handle, why)` of those it could not. A parked orphan is left mounted (never reattached).
-///
-/// gen3 `Orca.reattach` (`orca.py:853-856`) with the CALLER's setting `seats.reattach_orphans` gating it:
-/// the host's own list is a display projection, and a parked pane is the seat's live pane. After a
-/// reattach the screen ends on the seat `seats.reattach_end_seat` names (else `seats.integrator_seat`),
-/// gen3 `verbs.py` `_end_focus` (3823-3849), unless `seats.reattach_end_focus` is "off".
 pub fn reattach_orphans(
     host: &dyn PaneHost,
     settings: &dyn Settings,
@@ -1882,16 +1862,6 @@ pub fn reattach_orphans(
         return Ok((done, failed));
     }
     if !plan.reattach.is_empty() {
-        // gen3 reads `seats.reattach_end_focus` on this very path before the first switch (`_front_pane`,
-        // verbs.py:3815) and again in `_end_focus` (verbs.py:3828): "restore" ends on the pane in front
-        // before the switches, "lead" ends on `seats.reattach_end_seat`'s pane, "off" leaves the screen
-        // where the last `terminal switch` put it. This port's `PaneHost` has no focus slot — gen3's own
-        // `not callable(focus)` guard leaves the screen too — so the answer is the same whatever the
-        // mode; the read stays so the pass is decided on the setting the catalog ships, and an
-        // unreadable value is an error, never a literal.
-        // gen3's `setting()` answers the CATALOG's default when no layer names the key, so an absent key is
-        // "restore", never an unreadable error: this read shares the path with callers whose settings carry no
-        // entry for it (the reattach bound's own fixtures among them), and gen3 would not refuse them.
         const END_FOCUS_DEFAULT: &str = "restore";
         let end_focus = settings.text("seats.reattach_end_focus").unwrap_or_else(|_| END_FOCUS_DEFAULT.to_owned());
         if !matches!(end_focus.as_str(), "restore" | "lead" | "off") {
@@ -1901,11 +1871,6 @@ pub fn reattach_orphans(
         }
     }
 
-    // gen3 `seatwake.py:306` `_bound_readopts`: `seats.reattach_orphans_per_hour` (shipped default 1) bounds how many
-    // times in any hour the live-set look re-adopts one seat's orphan terminal — each re-adopt switches the owner's
-    // screen through the orphan's tab before the rebind restores it — and a seat past the bound is left orphaned until
-    // the hour clears. The bound applies to this look's re-adoptions: the cap'th-orphan-past is named, never switched
-    // to. An unread setting falls to the shipped default, as gen3's `setting` falls to the catalog default.
     let cap = settings.count("seats.reattach_orphans_per_hour").unwrap_or(1);
     for (i, handle) in plan.reattach.into_iter().enumerate() {
         if i as i64 >= cap {
@@ -1921,11 +1886,6 @@ pub fn reattach_orphans(
         }
     }
     if !done.is_empty() {
-        // gen3 `verbs.py` `_end_focus` (3823-3849): each reattach's `terminal switch` focuses the tab it puts
-        // back, so the screen ends on whichever orphan sorted last (owner 11-15). The screen ends on the
-        // seat the settings name instead: `seats.reattach_end_seat`, else `seats.integrator_seat` (the
-        // estate's lead), unless `seats.reattach_end_focus` is "off". A seat with no live pane on this
-        // host is never guessed past: the screen stays where the reattach left it.
         let mode = settings.text("seats.reattach_end_focus").unwrap_or_default();
         if mode != "off" {
             let seat = settings.text("seats.reattach_end_seat").unwrap_or_default().trim().to_owned();
@@ -1935,17 +1895,10 @@ pub fn reattach_orphans(
                 seat
             };
             if !seat.is_empty() {
-                // The list is read again: the reattach issued new handles (gen3 verbs.py:3808). The seat's
-                // live pane is the pane whose title or tab title is the seat's, as `gather.rs` `bind_pane`
-                // names it; gen3 reads it from the seat's register record and proves it live (verbs.py:3838-3841).
                 let rows = host.list(timeout).unwrap_or_default();
                 if let Some(target) = rows.iter().find(|p| {
                     p.live() && (p.title.as_deref() == Some(seat.as_str()) || p.tab_title.as_deref() == Some(seat.as_str()))
                 }) {
-                    // gen3 `named.focus(target)`: the host's switch is this crate's focus — a switch on the
-                    // pane focuses its tab and leaves its process running untouched. A refusal leaves the
-                    // screen where the reattach left it (gen3 verbs.py:3846-3847 answers the refusal as a line,
-                    // and this port has no line channel, so the switch's error is not carried).
                     let _ = host.reattach(&target.handle);
                 }
             }
@@ -1954,12 +1907,8 @@ pub fn reattach_orphans(
     Ok((done, failed))
 }
 
-// ---------------------------------------------------------------------------------------------
-// The module-level CLI slots (gen3 __init__.py:82-109; rungs read these, never a host's name)
-// ---------------------------------------------------------------------------------------------
 
-/// What each adapter declares so a hook rung can read a pane send without naming a host. Each adapter
-/// contributes its own entries; [`grammars`] and the rest merge them (gen3 `programs`/`sends`/...).
+/// What each adapter declares so a hook rung can read a pane send without naming a host.
 #[derive(Debug, Clone, Default)]
 pub struct Slots {
     /// The programs an agent types to drive this host.
@@ -1974,8 +1923,6 @@ pub struct Slots {
     pub submits: BTreeMap<&'static str, Vec<&'static str>>,
 }
 
-/// The slots every registered adapter declares, merged (gen3 `programs`/`sends`/`targets`/`texts`/
-/// `submits`, `__init__.py:515-553`).
 pub fn slots() -> Slots {
     let mut merged = Slots::default();
     for part in [orca::slots(), tmux::slots(), headless::slots(), herdr::slots()] {
@@ -2004,16 +1951,11 @@ pub fn slots() -> Slots {
 // The adapters
 // ---------------------------------------------------------------------------------------------
 
-// ---------------------------------------------------------------------------------------------
-// The one CLI seam every adapter shares (gen3 `__init__.py:404-415` `failed`, `subprocess.run`)
-// ---------------------------------------------------------------------------------------------
 
 // The primitives below are the project's ONE primitive layer for a pane host's CLI: a bounded child
 // process, its exit status as one line, and POSIX quoting. They live here rather than inside `orca`
 // because the tmux adapter runs a CLI too, and a second runner is refused at review.
 
-/// The exit status of a call as one line: a signal by name, else `rc N - <last own line>`, else
-/// `probe failed (rc N)` (gen3 `failed`, `__init__.py:404-415`).
 pub(crate) fn failed(rc: i32, said: &str) -> String {
     if rc < 0 {
         return format!("crashed (signal {}, rc {rc})", -rc);
@@ -2042,8 +1984,6 @@ pub(crate) fn failed(rc: i32, said: &str) -> String {
     }
 }
 
-/// The stderr as the reason a reader sees, or stdout when stderr is blank (gen3 `stderr or stdout`,
-/// `orca.py:337`).
 pub(crate) fn stderr_or<'a>(stdout: &'a str, stderr: &'a str) -> String {
     if stderr.trim().is_empty() {
         stdout.to_owned()
@@ -2052,7 +1992,6 @@ pub(crate) fn stderr_or<'a>(stdout: &'a str, stderr: &'a str) -> String {
     }
 }
 
-/// POSIX single-quote a word, as `shlex.quote` does (gen3 `shlex.quote`, `orca.py:674`).
 pub(crate) fn shlex_quote(word: &str) -> String {
     if !word.is_empty()
         && word
@@ -2084,18 +2023,13 @@ fn safe_duration_secs(s: f64, min_s: f64) -> std::time::Duration {
     }
 }
 
-/// Sleep a short backoff between retirement re-reads (gen3 `time.sleep(min(0.05, ...))`,
-/// `orca.py:850`; the tmux respawn proof uses the same bound, `tmux.py:445`).
 pub(crate) fn sleep_short(s: f64) {
     if s.is_finite() && s > 0.0 {
         std::thread::sleep(safe_duration_secs(s, 0.0));
     }
 }
 
-/// Run `cmd` to completion within `cap` seconds, killing it on timeout, and return its captured
-/// output. A timeout, a missing program or an I/O failure is `Err(why)` — the FAIL-CLOSED seam: a call
-/// that did not answer is never an empty success (gen3 `subprocess.run(..., timeout=timeout)`,
-/// `orca.py:323-326`).
+/// Run `cmd` to completion within `cap` seconds, killing it on timeout, and return its captured output.
 pub(crate) fn run_capped(cmd: &mut std::process::Command, cap: f64) -> Result<std::process::Output, String> {
     // A finite, non-negative cap. `None` is never an unbounded wait here: the caller passes the
     // configured `seats.host_timeout_s`, so a positive finite cap always arrives.
@@ -2107,7 +2041,6 @@ pub(crate) fn run_capped(cmd: &mut std::process::Command, cap: f64) -> Result<st
     }
 }
 
-/// An SSH host alias, never options or shell text (gen3 `alias_argv`, `fabd/transport.py:282-283`).
 fn valid_node_alias(node: &str) -> bool {
     let mut chars = node.chars();
     match chars.next() {
@@ -2131,11 +2064,6 @@ impl std::fmt::Display for AliasRefused {
     }
 }
 
-/// THE NODE DOOR: one command run on `node` through its SSH host alias and its normal known_hosts, never a gateway
-/// identity, a forwarded key or a host-key override (gen3 `transport.alias_argv`, `fabd/transport.py:276-286`): an alias,
-/// not options or shell text, and the remote login shell reads ONE quoted string. A node's tmux pane host
-/// ([`tmux::Tmux`]) and a node seat's relaunch (crate::duty's noderelaunch, gen3 `nodecensus.Reader.relaunch`) both
-/// reach a node through it. `allow_empty` admits an empty word (tmux's `capture-pane` start flag); a NUL never passes.
 pub(crate) fn alias_argv(ssh: &str, node: &str, words: &[String], allow_empty: bool) -> Result<Vec<String>, AliasRefused> {
     let prog = which(ssh).ok_or_else(|| AliasRefused::Unavailable(format!("{ssh:?} is not on PATH; set seats.node_census_ssh")))?;
     if !valid_node_alias(node) {
@@ -2167,9 +2095,6 @@ pub(crate) enum AliasRun {
     Oversize,
 }
 
-/// [`alias_argv`]'s command run once, with no stdin, killed with its group past `cap` seconds, its stderr never kept (a
-/// peer can fail noisily and print diagnostic credentials) and its stdout read to at most `limit` bytes; one more fails
-/// the read itself (gen3 `transport.alias_command`, `fabd/transport.py:331-346`) -> (exit code, stdout).
 pub(crate) fn alias_command(argv: &[String], cap: f64, limit: usize) -> Result<(Option<i32>, Vec<u8>), AliasRun> {
     let Some((prog, rest)) = argv.split_first() else { return Err(AliasRun::Os("no command".to_owned())) };
     let mut cmd = std::process::Command::new(prog);
@@ -2182,8 +2107,6 @@ pub(crate) fn alias_command(argv: &[String], cap: f64, limit: usize) -> Result<(
     Ok((status.code(), got.out))
 }
 
-/// The Orca adapter (gen3 `fleetd/seats/hosts/orca.py`): its CLI, read with `--json`, and a placement
-/// order from `seats.orca_place_order`.
 pub mod orca {
     use super::*;
     use crate::clock::{self, SharedClock};
@@ -2212,10 +2135,6 @@ pub mod orca {
     }
 
     /// The Orca adapter. Programme path, timeouts and the placement order all come from settings.
-    ///
-    /// The project's pane folder is NOT read here: gen3 derives it from the seat record
-    /// (`identity.pane_folder`, `fleetd/seats/identity.py:163-168`) into `Start.folder`, so the adapter
-    /// reads the caller's answer and never a second copy of `seats.pane_project_folders`.
     pub struct Orca {
         exe: String,
         host_timeout_s: f64,
@@ -2259,7 +2178,6 @@ pub mod orca {
     }
 
     impl Orca {
-        /// Build the adapter from settings (gen3 `Orca.__init__`/`_exe`/`_runtime`, `orca.py:446-459`).
         pub fn new(settings: &dyn Settings) -> Result<Self, HostError> {
             Self::new_with_runner(settings, None)
         }
@@ -2322,9 +2240,9 @@ pub mod orca {
             self
         }
 
-        /// Orca's daemon log (`<seats.orca_user_data>/logs/daemon.log`), whose `session-created` lines name each
-        /// pty's leader ([`leaders`]). None when no user-data dir is configured: an empty setting is UNKNOWN, never a
-        /// path joined onto nothing (12-08: `logs/daemon.log` against the process's cwd).
+        /// Orca's daemon log (`<seats.orca_user_data>/logs/daemon.log`), whose `session-created` lines name each pty's
+        /// leader ([`leaders`]). None when no user-data dir is configured: an empty setting is UNKNOWN, never a path joined
+        /// onto nothing.
         pub fn daemon_log(&self) -> Option<std::path::PathBuf> {
             self.user_data_root().map(|root| leaders::daemon_log(&root))
         }
@@ -2354,8 +2272,6 @@ pub mod orca {
             &self.user_data
         }
 
-        /// The runtime metadata path (`<user data>/orca-runtime.json`, gen3 `_orca_runtime.metadata_path`,
-        /// `_orca_runtime.py:63-64`). None when no user-data dir is configured (never `/orca-runtime.json`).
         pub fn runtime_path(&self) -> Option<std::path::PathBuf> {
             self.user_data_root().map(|root| std::path::Path::new(root.trim_end_matches('/')).join("orca-runtime.json"))
         }
@@ -2366,8 +2282,6 @@ pub mod orca {
             self.runtime_path().unwrap_or_else(cli_runtime_path)
         }
 
-        /// The cap a call runs under: `seats.host_timeout_s`, or `timeout` clamped into it (gen3 `_call`,
-        /// `orca.py:461-464`). `None` is the full configured cap, never an unbounded wait.
         fn cap(&self, timeout: Option<f64>) -> f64 {
             match timeout {
                 None => self.host_timeout_s,
@@ -2380,9 +2294,6 @@ pub mod orca {
             self.cap(timeout)
         }
 
-        /// The running Orca's runtime metadata when a call may go over its socket: this machine's own Orca (no remote
-        /// env points the CLI elsewhere) whose metadata stands (gen3 `_runtime_call`'s gate, `orca.py:239`).
-        ///
         /// With no user-data dir configured it is the metadata Orca's own CLI reads ([`Orca::metadata_path`]).
         fn runtime(&self) -> Option<std::path::PathBuf> {
             let remote = REMOTE_ENV.iter().any(|k| std::env::var_os(k).is_some_and(|v| !v.is_empty()));
@@ -2434,21 +2345,7 @@ pub mod orca {
             self.call(&["terminal", "list", "--include-visual-layouts"], timeout)
         }
 
-        /// One Orca call: over the running Orca's runtime socket where it carries the verb the same way
-        /// ([`runtime_request`], [`over_socket`]: a named pane's read, send, close and switch, and a list), else over
-        /// its CLI (`--json`), unless `fleetd.request_spawn` refuses the process ([`spawn_guarded`]): the reply's
-        /// `result` object, or the reason it did not read. The CLI is ported from gen3 `run` (`orca.py:304-342`):
-        ///
-        /// - the CLI is spawned once with `args + ["--json"]` (gen3 `subprocess.run`, `:324`);
-        /// - a launch failure or a timeout is `Unreadable`, never an empty success (`:325-326`);
-        /// - a reply `{"ok": false}` / `{"error": ...}` is the host's own `Refused`, carrying its
-        ///   `code` (`:331-335`);
-        /// - a non-zero exit is `Unreadable` (`:336-338`); so is stdout that is not JSON (`:339-340`);
-        /// - otherwise `result` if it is an object, else `{}` (`:341-342`).
-        ///
-        /// EXIT CODE AND STDERR. gen3 keeps the CLI's own last line as the reason (`failed`, `:337`); the
-        /// port keeps the exit code and the last non-empty stderr/stdout line, clipped. The config env
-        /// is passed through untouched.
+        /// One Orca call: over the running Orca's runtime socket where it carries the verb the same way ([`runtime_request`], [`over_socket`]: a named pane's read, send, close and switch, and a list), else over its CLI (`--json`), unless `fleetd.request_spawn` refuses the process ([`spawn_guarded`]): the reply's `result` object, or the reason it did not read.
         fn call(&self, args: &[&str], timeout: Option<f64>) -> Result<serde_json::Value, HostError> {
             self.call_in(args, timeout, None)
         }
@@ -2511,15 +2408,6 @@ pub mod orca {
             }
         }
 
-        /// One `terminal read --screen` reply, read through the vendor's own field names (gen3 `draft`,
-        /// `orca.py:754-777`). Returns `(draft text, state)` where a failed CLI call is the state's own
-        /// `Unreadable`: a box the host would not read is NEVER a value claiming the box is empty.
-        ///
-        /// THE DRAFT FIELD. `terminal.draft` is read retaining an explicit null/empty (gen3 `_walk`
-        /// `nullable`/`allow_empty`, `:764`). When it is absent and the reply says `source == "screen"`,
-        /// the framed box on the rendered screen answers (`screen_draft`, `__init__.py:373-396`), and a
-        /// screen that frames none stays `Missing`. An empty string with no rendered screen is `Unknown`
-        /// (it cannot authorize a send, `:775-776`).
         fn read_draft(&self, handle: &str) -> Draft {
             // Read now, always: this is the composer guard a send decides on. The read is kept for a later look.
             let shown = self.screen(handle, 0.0)?;
@@ -2561,9 +2449,6 @@ pub mod orca {
             Some(Ok(reply))
         }
 
-        /// `account list`: over the running Orca's runtime socket when one answers here (`accounts.list`, gen3
-        /// `_orca_runtime.list_accounts`), else the CLI; `--no-refresh-stale` is a runtime-only flag, so a held-state read
-        /// with no runtime socket is a refusal (gen3 orca.py `_runtime_call`, `run`'s `_RUNTIME_ONLY_FLAGS`).
         fn account_list(&self, timeout: Option<f64>, refresh: bool) -> Result<serde_json::Value, HostError> {
             if let Some(answer) = self.runtime_account_list(timeout, refresh) {
                 return answer;
@@ -2576,14 +2461,10 @@ pub mod orca {
             self.call(&["account", "list"], timeout)
         }
 
-        /// Every Claude account this host manages (gen3 orca.py `accounts`: `account list` as its CLI asks it), the
-        /// candidates duty 10's account switch picks from.
         pub fn claude_accounts(&self) -> Result<Vec<super::ratelimits::ClaudeAccount>, HostError> {
             self.account_list(None, true).map(|reply| super::ratelimits::claude_accounts(&reply))
         }
 
-        /// One `terminal send` and its reply (gen3 `Orca.send`, `orca.py:779-780`: `terminal send --terminal <h> --text <t>
-        /// [--enter]`), carrying `--wait-submit <wait>` when a receipt is asked ([`PaneHost::send_submit`]).
         fn send_reply(&self, handle: &str, text: &str, enter: bool, wait: Option<&str>) -> Result<serde_json::Value, HostError> {
             let mut args = vec!["terminal", "send", "--terminal", handle, "--text", text];
             if enter {
@@ -2592,10 +2473,8 @@ pub mod orca {
             if let Some(wait) = wait {
                 args.extend(["--wait-submit", wait]);
             }
-            // ORCA NAMES ITS OWN RETRY (12-09 20:16Z: a live pane's wake answered `terminal_handle_stale` "Terminal prompt
-            // request ID: <id>. Re-issue the exact command with --retry-request <id> --wait-submit <seconds>; do not retry it
-            // without that ID", and the beacon wake read the live seat unreachable). After an ambiguous transport failure the
-            // same command is reissued ONCE in that form; Orca replays the request's own result and never types it twice.
+            // ORCA NAMES ITS OWN RETRY. After an ambiguous transport failure the same command is reissued ONCE in that form;
+            // Orca replays the request's own result and never types it twice.
             match self.call(&args, None) {
                 Err(err) if err.code() == Some("terminal_handle_stale") => {
                     let Some(id) = retry_request_id(&err.to_string()) else { return Err(err) };
@@ -2631,9 +2510,22 @@ pub mod orca {
             }
             runtime_call(&self.metadata_path(), "accounts.selectClaude", Some(select_claude_params(account_id)), self.host_timeout_s)
         }
+        /// [`Orca::list`] projects a display row, and its boolean `parked` is fit for status, never for
+        /// relaxing a safety read. This fresh raw `terminal list --include-visual-layouts` instead proves,
+        /// for exactly ONE row naming `handle`:
+        /// - `Some(true)` only when `connected` is true, `orphaned` is true, and `recordedPaneKey` is a
+        ///   non-empty string (a connected saved tab no window mounts);
+        /// - `Some(false)` when the raw row proves the tab IS mounted (`connected` true, not orphaned);
+        /// - `None` when the pane is absent or named twice, a field is missing or not a boolean, the
+        ///   `terminals` reply is not an array, or the call fails: an unread or malformed fact is NOT
+        ///   proof, and the caller keeps its original protection.
+        pub fn strict_parked(&self, handle: &str) -> Option<bool> {
+            let reply = self.call(&["terminal", "list", "--include-visual-layouts"], None).ok()?;
+            strict_parked_from_reply(&reply, handle)
+        }
+
     }
 
-    /// Orca's Claude account stores and the config dir inside each entry (gen3 orca.py `ACCOUNT_LAYOUTS`).
     pub const ACCOUNT_LAYOUTS: [(&str, &str); 2] = [("claude-profiles", "home"), ("claude-accounts", "auth")];
     pub const SWITCH_SETTING: &str = "claudeAccountSwitchRunningSessions";
     pub const SWITCH_KEEPS: &str = "keep";
@@ -2642,11 +2534,7 @@ pub mod orca {
     const REMOTE_ENV: [&str; 2] = ["ORCA_ENVIRONMENT", "ORCA_PAIRING_CODE"];
     /// The code of a call `fleetd.request_spawn` kept from starting the CLI.
     pub const REQUEST_SPAWN_REFUSED: &str = "request_spawn_refused";
-    /// The verbs the CLI still carries alone, which `fleetd.request_spawn` never refuses: a send (its prompt delivery and
-    /// surface proof), a create, a close, a switch, the two titles, and the account verbs (`account list` refreshing
-    /// stale usage with no runtime here; `account select` is the autoswitch door). a6cd0db49 moves sends onto the runtime
-    /// socket (held until after the 12-08 freeze; seats-expert d9736c2e); account select has no socket path yet. A verb
-    /// leaves this list only when its socket path has landed and its CLI fallback is to be refused too.
+    /// The verbs the CLI still carries alone, which `fleetd.request_spawn` never refuses: a send (its prompt delivery and surface proof), a create, a close, a switch, the two titles, and the account verbs (`account list` refreshing stale usage with no runtime here; `account select` is the autoswitch door).
     pub const CLI_ONLY_VERBS: [(&str, &str); 8] = [
         ("terminal", "send"),
         ("terminal", "create"),
@@ -2671,8 +2559,34 @@ pub mod orca {
         serde_json::json!({"accountId": account_id, "movesRunningSessions": true})
     }
 
-    /// The runtime metadata Orca's CLI reads when nothing names its user-data dir (gen3 `default_runtime`, `data_roots`,
-    /// orca.py:384-393): `ORCA_USER_DATA_PATH`, else `$XDG_CONFIG_HOME/orca`, else `~/.config/orca`.
+    /// `Some(true)` only for exactly ONE row naming `handle` that is `connected`, `orphaned` and
+    /// `recordedPaneKey` non-empty (a connected saved tab no window mounts); `Some(false)` when that
+    /// one row proves the tab IS mounted; `None` — absent, duplicated, malformed or unread evidence —
+    /// is NOT proof, and the caller keeps its original protection.
+    pub fn strict_parked_from_reply(reply: &serde_json::Value, handle: &str) -> Option<bool> {
+        let rows = reply.get("terminals").and_then(|v| v.as_array())?;
+        let mut found = rows
+            .iter()
+            .filter(|row| row.get("handle").and_then(|v| v.as_str()) == Some(handle));
+        let row = found.next()?;
+        if found.next().is_some() {
+            // A duplicate handle names no one pane: never proof.
+            return None;
+        }
+        let connected = row.get("connected").and_then(|v| v.as_bool())?;
+        let orphaned = row.get("orphaned").and_then(|v| v.as_bool())?;
+        if connected && orphaned {
+            // A connected saved tab no window mounts: proven parked only when it still NAMES that tab.
+            match row.get("recordedPaneKey").and_then(|v| v.as_str()) {
+                Some(key) if !key.is_empty() => Some(true),
+                _ => None,
+            }
+        } else {
+            // The raw row proves the tab mounted (or the pane gone): not a parked target.
+            Some(false)
+        }
+    }
+
     fn cli_runtime_path() -> std::path::PathBuf {
         let env = |k: &str| std::env::var_os(k).filter(|v| !v.is_empty()).map(std::path::PathBuf::from);
         let root = env("ORCA_USER_DATA_PATH")
@@ -2690,14 +2604,6 @@ pub mod orca {
         kept.join("\n")
     }
 
-    /// The runtime method and params a CLI verb maps to, for the verbs the runtime socket answers exactly as the CLI does
-    /// (gen3 `_RUNTIME_FLAGS`, `_orca_runtime.read`, `send`, `list_terminals`, `close_terminal` and `focus_terminal`): a
-    /// named pane's `terminal read [--screen]`, `terminal send [--text T] [--enter]`, `terminal close` and `terminal switch`,
-    /// and `terminal list [--include-visual-layouts]`. Any other verb or flag stays the CLI's (`None`).
-    ///
-    /// A send is built as the CLI's `terminal send` handler builds it (gen3 `_orca_runtime.send`): text with Enter is an
-    /// agent prompt, anything else plain input, and the CLI names itself as the client. The prompt-delivery id and the
-    /// parked surface depend on the runtime and are added by [`over_socket`].
     pub fn runtime_request(args: &[&str]) -> Option<(&'static str, serde_json::Value)> {
         match args {
             ["terminal", "send", rest @ ..] => {
@@ -2770,10 +2676,9 @@ pub mod orca {
         args.iter().position(|a| *a == flag).and_then(|i| args.get(i + 1)).copied()
     }
 
-    /// The process's screen cache: each pane's last `terminal read --screen` reply with the clock it was read at, keyed by
-    /// the Orca it came from and the pane's handle. An Orca's epoch moves on every write into one of its panes, so a read in
-    /// flight across a write is never held. 12-08 13:48Z: every tick built its own adapter, the front read one Devin pane three times in
-    /// 10 s, and each read cost an Electron boot (about 200 % CPU) and a renderer serialize of the pane the owner types in.
+    /// The process's screen cache: each pane's last `terminal read --screen` reply with the clock it was read at, keyed
+    /// by the Orca it came from and the pane's handle. An Orca's epoch moves on every write into one of its panes, so a
+    /// read in flight across a write is never held.
     struct Screens {
         held: BTreeMap<(String, String), (f64, serde_json::Value)>,
         epochs: BTreeMap<String, u64>,
@@ -2886,15 +2791,9 @@ pub mod orca {
         }
     }
 
-/// The capability the runtime names when a prompt send carries a durable request id (gen3 `_orca_runtime.PROMPT_DELIVERY`).
     pub const PROMPT_DELIVERY: &str = "terminal.prompt-delivery.v1";
-    /// The capability the runtime names when `terminal.send` re-proves an `expectedSurface` at write time (gen3
-    /// `_orca_runtime.EXPECTED_SURFACE`). A host without it strips the param, so no send asks it of such a host.
     pub const EXPECTED_SURFACE: &str = "terminal.expected-surface.v1";
 
-    /// A runtime request that did not answer, and whether it left this process (`sent`): a write that never left typed
-    /// nothing, so the CLI may make it; one that left may have landed, so it is never made again (gen3 `Refused.sent`).
-    /// `refused` is Orca's own no: the request was answered, and not done.
     struct Failed {
         err: HostError,
         sent: bool,
@@ -2915,8 +2814,7 @@ pub mod orca {
     }
 
     impl RuntimeMeta {
-        /// Read the metadata at `path`. The token goes only to a socket whose folder is this user's and no other user can
-        /// write, so it never reaches a planted listener (gen3 `Runtime._metadata`).
+        /// Read the metadata at `path`.
         fn read(path: &std::path::Path) -> Result<Self, Failed> {
             use std::os::unix::fs::MetadataExt;
             let bytes = fleetd_infra::fs::read_regular(path).map_err(|e| Failed::unsent(format!("Orca's runtime unreadable: {e}")))?;
@@ -2984,7 +2882,6 @@ pub mod orca {
         RuntimeMeta::read(metadata_path).and_then(|meta| meta.exchange(method, params, None, timeout_s)).map_err(|f| f.err)
     }
 
-    /// Each runtime's capability names, asked once per runtime id (gen3 `Runtime.capabilities`).
     static CAPABILITIES: std::sync::Mutex<BTreeMap<(std::path::PathBuf, String), Vec<String>>> = std::sync::Mutex::new(BTreeMap::new());
 
     fn capabilities(runtime: &std::path::Path, meta: &RuntimeMeta, timeout_s: f64) -> Result<Vec<String>, Failed> {
@@ -3001,10 +2898,6 @@ pub mod orca {
         Ok(caps)
     }
 
-    /// The `expectedSurface` a send into a provably parked pane carries (gen3 `_parked_surface`, task/13042): the recorded
-    /// pane key and parked standing a fresh strict list just proved, which the host re-proves inside the write, so a pane
-    /// that remounted between this read and the bytes refuses instead of taking raw input. `None` when the pane is not
-    /// proven parked or its row is not unique.
     fn parked_surface(meta: &RuntimeMeta, handle: &str, timeout_s: f64) -> Result<Option<serde_json::Value>, Failed> {
         let reply = meta.exchange("terminal.list", Some(serde_json::json!({"includeVisualLayouts": false})), None, timeout_s)?;
         let rows: Vec<&serde_json::Value> = reply.get("terminals").and_then(|v| v.as_array()).map(|a| a.iter().filter(|r| r.get("handle").and_then(|h| h.as_str()) == Some(handle)).collect()).unwrap_or_default();
@@ -3031,18 +2924,6 @@ pub mod orca {
         Some(format!("{}-{}-{}-{}-{}", &h[..8], &h[8..12], &h[12..16], &h[16..20], &h[20..]))
     }
 
-    /// One verb over the runtime socket, as gen3 `_runtime_call` asks it: the reply, a refusal, or `None` when the CLI asks
-    /// instead. The CLI asks when no runtime answers here: for a read or a list on any `runtime_unavailable`; for a write
-    /// (send, close, switch) only when the request never left this process, so a send is never typed twice; or when an older
-    /// host answered a screen read with the stream (gen3 `_orca_runtime.read`).
-    ///
-    /// A send is gen3 `_orca_runtime.send` with `_parked_surface`: the runtime's capabilities (asked once a runtime), the
-    /// `expectedSurface` a fresh strict list proves for a parked pane where the host can re-prove it, a durable
-    /// `orchestrationRequestId` on an agent prompt where it offers prompt delivery; and it is delivered only when the runtime
-    /// answers `send.accepted: true`, else `input_not_accepted`. A close whose PTY still runs refuses with the CLI's code.
-    /// What the runtime socket made of one call: its answer (a reply or a refusal the CLI must not repeat), a screen read an
-    /// older host answered with its stream only (the CLI asks it the way it understands), or no runtime answering here,
-    /// and why (the CLI may carry it: nothing was typed).
     pub(super) enum Socket {
         Answered(Result<serde_json::Value, HostError>),
         StreamOnly,
@@ -3090,7 +2971,6 @@ pub mod orca {
         }
     }
 
-    /// The reply a write must carry to count as done (gen3 `_orca_runtime.send` and `close_terminal`).
     fn proven(method: &str, reply: serde_json::Value) -> Result<serde_json::Value, HostError> {
         let clip = |v: &serde_json::Value| v.to_string().chars().take(600).collect::<String>();
         match method {
@@ -3122,8 +3002,6 @@ pub mod orca {
         }
 
         fn kept_copies(&self, user_home: &std::path::Path) -> Vec<std::path::PathBuf> {
-            // gen3 `kept_copies` (orca.py:1166-1179): each layout store's entries, `~` the user home. An unset store names
-            // none (never this process's working folder).
             let spelled = self.user_data.trim();
             if spelled.is_empty() {
                 return Vec::new();
@@ -3144,30 +3022,21 @@ pub mod orca {
         }
 
         fn present(&self) -> bool {
-            // An absent launcher is a not-present host, never a refusal at call time (gen3 `present`,
-            // `orca.py:466-471`).
             which(&self.exe).is_some()
         }
 
         fn list(&self, timeout: Option<f64>) -> Result<Vec<Pane>, HostError> {
-            // gen3 `Orca.list` (`orca.py:473-526`): `terminal list --include-visual-layouts`, then each
-            // row projected. A reply with no `terminals` array is UNKNOWN, never an empty list.
             let reply = self.call(&["terminal", "list", "--include-visual-layouts"], timeout)?;
             self.panes_in(&reply)
         }
 
         fn start(&self, start: &Start) -> Result<String, HostError> {
-            // In the pane the seat had when that is there and free ([`samepane`]), else in a new tab as gen3
-            // `Orca.start` made every one (`orca.py:668-685`): prove the handle, then title and mount.
             let (made, in_place) = match self.start_in_place(start) {
                 samepane::InPlace::Started(made) => (made, true),
                 samepane::InPlace::NewTab => (self.create(start)?, false),
                 samepane::InPlace::Failed(err) => return Err(err),
             };
             let handle = need_str(&made, "terminal create", &["terminal.handle"])?;
-            // The create's --title is the pane's automatic title, which the CLI in it retitles at once
-            // (`orca.py:677-683`): set the custom pane and tab titles, and a refusal here never fails a
-            // start that already made the pane.
             let _ = self.title(&handle, &start.title);
             let (state, listed) = self.mount(&handle);
             if let Ok(mut map) = self.mounts.lock() { map.insert(handle.clone(), state); }
@@ -3180,12 +3049,21 @@ pub mod orca {
         }
 
         fn tail(&self, handle: &str, lines: usize) -> Result<String, HostError> {
-            // gen3 `Orca.tail` (`orca.py:716-718`): `terminal read --screen`, the last `lines` of `tail`, read now.
             Ok(screen_tail(&self.screen(handle, 0.0)?, lines))
         }
 
         fn tail_held(&self, handle: &str, lines: usize) -> Result<String, HostError> {
             Ok(screen_tail(&self.screen(handle, self.pane_tail_ttl_s)?, lines))
+        }
+
+        /// One `terminal read --screen`. Orca may answer it from the output stream when it has no rendered screen: that names no
+        /// draft whatever the box holds, so it is no look.
+        fn look(&self, handle: &str, lines: usize) -> Result<(String, Draft), HostError> {
+            let shown = self.screen(handle, 0.0)?;
+            if shown.get("terminal").and_then(|t| t.get("source")).and_then(|v| v.as_str()) != Some("screen") {
+                return Err(HostError::unreadable("its rendered screen did not read"));
+            }
+            Ok((screen_tail(&shown, lines), Ok(draft_from_read(&shown, &self.suggestion_hints))))
         }
 
         fn send(&self, handle: &str, text: &str, enter: bool) -> Result<(), HostError> {
@@ -3212,7 +3090,6 @@ pub mod orca {
         }
 
         fn stop(&self, handle: &str) -> Result<(), HostError> {
-            // gen3 `Orca.stop` (`orca.py:805-806`): `terminal close --terminal <h>`.
             self.call(&["terminal", "close", "--terminal", handle], None).map(|_| ())
         }
 
@@ -3225,13 +3102,14 @@ pub mod orca {
         }
 
         fn draft(&self, handle: &str) -> Option<Draft> {
-            // gen3 `Orca.draft` (`orca.py:754-777`). An unreadable reply is `Err`, never a value that
-            // claims the box is empty: the send gate reads the distinction (`recut.py:65-78`).
             Some(self.read_draft(handle))
         }
 
+        fn parked(&self, handle: &str) -> Option<bool> {
+            self.strict_parked(handle)
+        }
+
         fn reads_composer(&self) -> bool {
-            // gen3 `Orca.reads_composer = True` (`orca.py:443-444`): its draft is the composer field, not a screen row.
             true
         }
 
@@ -3247,9 +3125,6 @@ pub mod orca {
             text: &str,
             enter: bool,
         ) -> Result<bool, HostError> {
-            // gen3 `Orca.send_fold_input` (`orca.py:786-805`): the pane still connected under the same terminal leader,
-            // the composer field still reading `expected`, then the send. enter=false is the draft-stash keystroke: this
-            // adapter proves no native stash custody, so it refuses it by name rather than guess at a Ctrl+S.
             if !enter || pane.is_empty() || leader <= 0 {
                 return Ok(false);
             }
@@ -3282,14 +3157,10 @@ pub mod orca {
         }
 
         fn reattach(&self, handle: &str) -> Result<(), HostError> {
-            // gen3 `Orca.reattach` (`orca.py:853-856`): `terminal switch --terminal <h>` puts an orphaned
-            // terminal back in a tab; its pty and process run on untouched.
             self.call(&["terminal", "switch", "--terminal", handle], None).map(|_| ())
         }
 
         fn title(&self, handle: &str, label: &str) -> Result<(), HostError> {
-            // gen3 `Orca.title` (`orca.py:808-819`): set the pane title (a stale handle is fine to refuse)
-            // then the tab title, which the owner reads and which must not be refused.
             if label.is_empty() {
                 return Err(HostError::refused("orca terminal title: empty title"));
             }
@@ -3307,10 +3178,6 @@ pub mod orca {
         }
 
         fn replace(&self, handle: &str, start: &Start) -> Result<String, HostError> {
-            // gen3 `Orca.replace` (`orca.py:821-851`): prove the old pane's absence after close, then
-            // start; ZERO starts before retirement proof. This port keeps that order: read the list,
-            // end the captured handle if it is still listed, read again, and refuse if it persists. Its tab
-            // stands where Orca can keep it, and the start goes back into it.
             let before = self.list(None)?;
             let prior = before.iter().find(|row| row.handle == handle && row.live()).cloned();
             let mut start = start.clone();
@@ -3338,8 +3205,6 @@ pub mod orca {
         }
 
         fn worktree_inventory(&self) -> Result<Vec<(String, Option<String>)>, HostError> {
-            // gen3 `Orca.worktree_inventory` (`orca.py:528-550`): fresh custody, every row, each binding
-            // resolved by `placed`. A reply with no complete array is UNKNOWN, never empty.
             let reply = self.call(&["terminal", "list"], None)?;
             let terminals = reply
                 .get("terminals")
@@ -3404,10 +3269,6 @@ pub mod orca {
     }
 
     impl Orca {
-        /// Put a pane created with no tab into one, so a start never leaves the owner a seat he cannot see
-        /// (gen3 `_mount`, `orca.py:687-700`). Best effort: a reattach failure is swallowed; the caller
-        /// never fails a start that already made the pane.
-        ///
         /// Answers the tab's state and the pane's lasting key, from the one list it reads.
         fn mount(&self, handle: &str) -> (String, Option<String>) {
             let mut found = self.tab_state(handle);
@@ -3418,8 +3279,6 @@ pub mod orca {
             found
         }
 
-        /// `tab` when the pane is listed in a tab, `orphan` when it is listed with no tab, else `unknown`
-        /// (gen3 `_tab_state`, `orca.py:702-710`).
         fn tab_state(&self, handle: &str) -> (String, Option<String>) {
             match self.list(None).ok().and_then(|rows| rows.into_iter().find(|row| row.handle == handle)) {
                 None => ("unknown".to_owned(), None),
@@ -3428,7 +3287,6 @@ pub mod orca {
             }
         }
 
-        /// A new tab for `start`, over the CLI: the reply (gen3 `Orca.start`'s create, `orca.py:668-676`).
         fn create(&self, start: &Start) -> Result<serde_json::Value, HostError> {
             // Filed under `start.place` (else `cwd`), it enters the seat's own folder first when that differs.
             let where_ = start.place.as_deref().filter(|p| !p.is_empty()).unwrap_or(&start.cwd);
@@ -3448,8 +3306,6 @@ pub mod orca {
                 HostError::unreadable("orca terminal list did not return a terminal array")
             })?;
             let tabs = tab_titles(reply);
-            // Only a row naming its pty reads the daemon's log, so a host that names none costs nothing more
-            // (gen3 `orca.py:493-495`).
             let named = terminals.iter().any(|row| row.get("ptyId").and_then(|v| v.as_str()).is_some_and(|p| !p.is_empty()));
             let led = match self.daemon_log().filter(|_| named) {
                 Some(log) => leaders::pty_leaders(&log, self.daemon_log_read_bytes, self.leaders_max),
@@ -3469,9 +3325,6 @@ pub mod orca {
                 let handle = row.get("handle").and_then(|v| v.as_str()).unwrap_or_default();
                 let orphaned = row.get("orphaned").and_then(|v| v.as_bool()).unwrap_or(false);
                 let connected = row.get("connected").and_then(|v| v.as_bool()).unwrap_or(false);
-                // PARKED, NOT LOST (gen3 `orca.py:503-512`): a row that still names its tab
-                // (`recordedPaneKey`) has that tab in Orca's saved workspace, is connected and writable,
-                // and is never reattached. Only an orphan whose tab is gone is `orphaned`.
                 let parked = orphaned
                     && connected
                     && row
@@ -3488,7 +3341,6 @@ pub mod orca {
                 let leader = pty
                     .as_deref()
                     .and_then(|p| leaders::leader_of(p, &led, self.pty_start_slack_s, &self.proc_root, boot));
-                // gen3 `lastOutputAt` is epoch milliseconds (`orca.py:497,524`).
                 let last_output_ms = row.get("lastOutputAt").and_then(|v| v.as_f64());
                 rows.push(Pane {
                     handle: handle.to_owned(),
@@ -3511,12 +3363,6 @@ pub mod orca {
     }
 
     /// The placement walk: the folder `start` is filed under, from `seats.orca_place_order`.
-    ///
-    /// Ported from gen3 `Orca.place` (`orca.py:552-658`). A checkout is only a candidate:
-    /// every answer is proved by `worktree show`. Only `selector_not_found` skips a candidate;
-    /// any other refusal or unreadable call stops the walk before a caller retires its old pane.
-    /// `project` asks `worktree current` in the seat's cwd. `folder` makes the configured small
-    /// folder, adds it only if unknown, and proves it again. The order and folder remain settings.
     pub fn place(
         host: &Orca,
         start: &Start,
@@ -3532,8 +3378,6 @@ pub mod orca {
                     let Some(folder) = start.folder.as_deref().map(str::trim).filter(|s| !s.is_empty()) else { continue };
                     let path = normalize(&expand_home(folder));
                     let small = host.pane_folder().trim();
-                    // A project's own home need not contain its workers, but must be a checkout
-                    // or this host's configured small folder (gen3 `_project_home`, :616-638).
                     if !is_checkout(&path) && (small.is_empty() || path != normalize(&expand_home(small))) {
                         tried.push(format!("home {folder} (a folder workspace, no checkout: Orca would watch every folder under it)"));
                         continue;
@@ -3572,7 +3416,6 @@ pub mod orca {
             }
             if known_place(host, &path, rung, &mut tried)? { return Ok(Some(path)); }
         }
-        // No rung answered: nothing is proven, so refusal names every candidate (gen3 `place`'s tail).
         Err(HostError::coded(
             format!(
                 "orca terminal create: no worktree Orca knows holds {cwd}; tried {}",
@@ -3599,8 +3442,6 @@ pub mod orca {
         }
     }
 
-    /// The one bounded folder exception to the checkout rule (gen3 `_pane_folder`, :640-658).
-    /// The rung answers or refuses; neither an add nor a local directory is registration proof.
     fn pane_folder(host: &Orca, tried: &mut Vec<String>) -> Result<String, HostError> {
         let spelled = host.pane_folder().trim();
         if spelled.is_empty() {
@@ -3621,9 +3462,6 @@ pub mod orca {
         Ok(path)
     }
 
-    /// The folder a terminal row's ids name, for a row whose `worktreePath` is empty or null, or `None`
-    /// (gen3 `_named_folder`, `orca.py:403-417`).
-    ///
     /// Orca answers `worktreePath` "" for a terminal whose worktree it no longer registers, while its
     /// `worktreeId` (`<repo id>::<path>`) and `ptyId` (the same with an `@@<incarnation>` suffix) still
     /// name the folder. The ids are tried in that order; a relative or empty path names nothing.
@@ -3647,15 +3485,6 @@ pub mod orca {
         None
     }
 
-    /// The folder a terminal row is bound to, or `None` only for a DETACHED orphan that names no folder
-    /// at all (gen3 `_placed`, `orca.py:419-440`).
-    ///
-    /// THE TWO DEFECTS THIS FUNCTION EXISTS FOR. `dc1a355376`: an empty `worktreePath` made the whole
-    /// inventory UNKNOWN, so one parked pane blocked every room read; the ids (`named_folder`) now name
-    /// it. `1bf4000bde`: a NULL `worktreePath` read as "bound to no room" and every custody reader
-    /// skipped the row, so a live pane in a released room lost its claim. Here empty and null are ONE
-    /// answer (`None`/`""` both fall through to the ids), and a pane that may still be live and names
-    /// no folder is `Err` — a refusal, never a `None` that reads as "no room".
     pub fn placed(row: &serde_json::Value, handle: &str) -> Result<Option<String>, HostError> {
         if row.get("worktreePath").is_none() {
             return Err(HostError::unreadable(
@@ -3696,10 +3525,6 @@ pub mod orca {
         Ok(None)
     }
 
-    /// Complete removal custody from `terminal list`'s array (gen3 `worktree_inventory`,
-    /// `orca.py:528-550`): every row, skipped none, each binding resolved by [`placed`]. A missing
-    /// array, an omitted binding, or an invalid/duplicate handle is `Err` — vacancy is never proven by a
-    /// row the reader could not read.
     pub fn inventory(terminals: &[serde_json::Value]) -> Result<Vec<(String, Option<String>)>, HostError> {
         let mut rows = Vec::new();
         let mut seen = BTreeSet::new();
@@ -3728,8 +3553,6 @@ pub mod orca {
         Ok(rows)
     }
 
-    /// Say a detached orphan's unplaced state once per process (gen3 `_UNPLACED_SAID`, `orca.py:517-524`):
-    /// it binds no room, so one dead record never makes the whole inventory UNKNOWN.
     fn say_unplaced(handle: &str) {
         use std::sync::{Mutex, OnceLock};
         static SAID: OnceLock<Mutex<BTreeSet<String>>> = OnceLock::new();
@@ -3742,7 +3565,6 @@ pub mod orca {
         }
     }
 
-    /// A rung path holds another when it is the folder or an ancestor of it (gen3 `place`'s `holds`).
     fn holds(path: &str, cwd: &str) -> bool {
         let real = normalize(path);
         let cwd = normalize(cwd);
@@ -3756,8 +3578,7 @@ pub mod orca {
         real == cwd || real.starts_with(&(cwd.trim_end_matches('/').to_owned() + "/"))
     }
 
-    /// Does `path` name a checkout (it has `.git`)? A folder workspace is never a placement
-    /// (gen3 `place`, `orca.py:602-604`).
+    /// Does `path` name a checkout (it has `.git`)?
     fn is_checkout(path: &str) -> bool {
         std::path::Path::new(&expand_home(path)).join(".git").exists()
     }
@@ -3771,8 +3592,6 @@ pub mod orca {
         path.to_owned()
     }
 
-    /// Resolve an existing candidate as gen3's `realpath` does; for a not-yet-made folder,
-    /// make it absolute and collapse `.`/`..`/duplicate separators.
     fn normalize(path: &str) -> String {
         if let Ok(real) = std::fs::canonicalize(path) { return real.to_string_lossy().into_owned(); }
         let abs = if path.starts_with('/') {
@@ -3794,7 +3613,6 @@ pub mod orca {
         format!("/{}", parts.join("/"))
     }
 
-    /// The adapter's CLI slots (gen3 `PROGRAMS`/`SENDS`/`TARGETS`/`TEXTS`/`SUBMITS`, `orca.py:23-30`).
     pub fn slots() -> Slots {
         let mut slots = Slots::default();
         slots.programs.push("orca");
@@ -3805,14 +3623,7 @@ pub mod orca {
         slots
     }
 
-    // -----------------------------------------------------------------------------------------
-    // Vendor-shape readers (gen3 orca.py `_walk`/`pick`/`need`, `:348-381`) and the transport
-    // primitives the verbs above use. Every read of an Orca reply goes through one of these, never
-    // a bare subscript, so a moved shape is a refusal a person reads, not a panic (`orca.py:358-364`).
-    // -----------------------------------------------------------------------------------------
 
-    /// A required string read of a reply: the value at the first dotted `path` present, else a refusal
-    /// naming the verb and every path tried (gen3 `need`, `orca.py:371-381`).
     fn need_str(reply: &serde_json::Value, verb: &str, paths: &[&str]) -> Result<String, HostError> {
         for path in paths {
             if let Some(value) = walk(reply, path, false, false) {
@@ -3831,8 +3642,7 @@ pub mod orca {
         ))
     }
 
-    /// The dotted value at `path`, or `None`. `nullable`/`allow_empty` retain an explicit final null or
-    /// empty string instead of treating it as absent (gen3 `_walk`, `orca.py:348-355`).
+    /// The dotted value at `path`, or `None`.
     fn walk(
         reply: &serde_json::Value,
         path: &str,
@@ -3852,8 +3662,6 @@ pub mod orca {
         Some(value.clone())
     }
 
-    /// `{tabId: customTitle or title}` from `terminal list --include-visual-layouts` (gen3 `_tab_titles`,
-    /// `orca.py:953-972`), read through [`walk`] only.
     fn tab_titles(reply: &serde_json::Value) -> BTreeMap<String, String> {
         fn walk_node(
             node: &serde_json::Value,
@@ -3890,10 +3698,6 @@ pub mod orca {
         out
     }
 
-    /// The composer text from a `terminal read --screen` reply and its [`DraftState`] (gen3 `draft`,
-    /// `orca.py:754-777`). An absent `terminal.draft` whose reply is a rendered screen falls back to the
-    /// framed box ([`screen_draft`]); a screen that frames none stays `Missing`. An empty string with no
-    /// screen is `Unknown` and can never authorize a send (`:775-776`).
     fn draft_from_read(shown: &serde_json::Value, hints: &[(String, String)]) -> (String, DraftState) {
         let terminal = shown.get("terminal");
         let source_is_screen = terminal
@@ -3926,6 +3730,8 @@ pub mod orca {
             Some(v) => Some(v),
         };
         let state = match value {
+            // No draft named and no rendered screen: the answer came from the output stream, which names none whatever the box holds.
+            None if !source_is_screen => DraftState::Unknown,
             None => DraftState::Missing,
             Some(serde_json::Value::Null) => DraftState::Null,
             Some(serde_json::Value::String(s)) => {
@@ -3948,12 +3754,8 @@ pub mod orca {
         screen_draft(&rows, &[])
     }
 
-    /// The text in a known CLI's input box on a rendered screen (`SCREEN_COMPOSERS`, `__init__.py:282-396`):
-    /// `""` when it shows only its placeholder, the typed text when it shows some, or `None` when the
-    /// screen frames no known box (which proves nothing either way). A box whose CLI `hints` names a suggestion
-    /// footer, drawn below the box, holds that CLI's own autocomplete suggestion, not a person's typing: it reads `""`.
     fn screen_draft(lines: &[String], hints: &[(String, String)]) -> Option<String> {
-        let rows: Vec<String> = lines.iter().map(|line| line.trim_end().to_owned()).collect();
+        let rows: Vec<String> = lines.iter().map(|line| crate::health::strip_ansi(line).trim_end().to_owned()).collect();
         for box_spec in screen_composers() {
             match box_spec {
                 ScreenBox::Framed { glyph, placeholders } => {
@@ -4012,13 +3814,9 @@ pub mod orca {
         None
     }
 
-    /// One CLI's on-screen input box (gen3 `SCREEN_COMPOSERS`, `__init__.py:282-289`).
     enum ScreenBox {
         /// A box whose line sits between two rule lines (Devin).
         Framed { glyph: &'static str, placeholders: Vec<&'static str> },
-        /// A box drawn as a bar (`glyph`) down its left edge to a [`BAR_EDGE`] bottom edge at the bar's column, the
-        /// edge among the screen's last `within` non-blank rows; its first row is padding and its last its agent/model
-        /// row, the rows between them the typing (OpenCode v2, gen3 d1c5482762 `"barred"`).
         Barred { glyph: char, within: usize, placeholders: Vec<&'static str> },
         /// A box drawn with walls (`BOX`): a `╭..╮` top edge, `│` walls and a `╰..╯` bottom edge among the
         /// screen's last `within` non-blank rows (grok). "Walled" is the box's GEOMETRY; it is not the
@@ -4041,7 +3839,6 @@ pub mod orca {
         },
     }
 
-    /// The shipped screen composers (gen3 `SCREEN_COMPOSERS`). A new CLI's box is data here.
     fn screen_composers() -> Vec<ScreenBox> {
         vec![
             ScreenBox::Framed {
@@ -4065,9 +3862,6 @@ pub mod orca {
                     "Run a command",
                 ],
             },
-            // OpenCode v2 (2.4.4), measured 12-05 19:27Z in a scratch tmux pane and on the live free seat's 12-03 pane
-            // (gen3 d1c5482762, task/13447): an empty box draws `Ask anything… "<example>"`, the example one of the three
-            // strings in the binary; mid-session it is blank. Orca names no draft for it, so the screen is the only read.
             ScreenBox::Barred {
                 glyph: '\u{2503}',
                 within: 3,
@@ -4077,29 +3871,13 @@ pub mod orca {
                     "Ask anything\u{2026} \"Fix broken tests\"",
                 ],
             },
-            // gen3 0bc7bfc1da (2026-12-05): a grok pane's walled box. Orca names no `draft` for it, so
-            // without this row every line typed to a hookless grok seat refused on an unread box; the
-            // rows are fleet-rebuild-grok's pane of that day, its first inner row opening with U+276F and
-            // no placeholder (grok 2.0.9 draws none). Its autocomplete suggestion draws in the box as text; the footer
-            // it adds then (`seats.screen_suggestion_hints`, measured 12-06 on the same pane) says it is one.
             ScreenBox::Walled {
                 cli: "grok",
                 glyph: "\u{276f}",
                 within: 3,
                 placeholders: Vec::new(),
             },
-            // agy (Antigravity CLI): Orca names no draft for its pane, so before this row every line typed to an agy seat
-            // (`fleet seat type`, `fleet seat fold --from-session`) refused on "the pane's input box is unknown (draft Missing)"
-            // (12-15 03:45Z). Its idle box is gen3's measured empty composer; a typed one keeps the same frame.
             AGY_BOX,
-            // pi (@earendil-works/pi-coding-agent 1.0.2, pi-tui `Editor.render`): its editor is a rule line, the typed
-            // rows, a rule line, then its footer (the cwd row, the stats row `↑59M ↓327k 72.6%/216k (auto)  model`, any
-            // extension status rows; an open autocomplete list draws between the bottom rule and the footer). It draws
-            // no glyph and no placeholder, and Orca names no draft for it, so before this row every line typed to a
-            // pi pane (a relaunch's first turn, `fleet seat type`) refused on "its input box is unknown (draft
-            // Missing)": fleet-rebuild-qwen's pane term_9fc34c18 12-12 08:47Z, its screen read with the empty box as two
-            // adjacent rules (Orca's screen read drops blank rows, so the cursor row of an empty box is not there).
-            // Last, so every box above that names a glyph is tried first.
             ScreenBox::Ruled { within: 12, footer: pi_stats_row },
         ]
     }
@@ -4145,25 +3923,18 @@ pub mod orca {
             .collect()
     }
 
-    /// The indices of the screen's last `within` non-blank rows (gen3 `tail = [i for i, row in enumerate(rows)
-    /// if row.strip()][-within:]`).
     fn tail_rows(rows: &[String], within: usize) -> Vec<usize> {
         let nonblank: Vec<usize> = (0..rows.len()).filter(|&i| !rows[i].trim().is_empty()).collect();
         nonblank[nonblank.len().saturating_sub(within)..].to_vec()
     }
 
-    /// A row edged by `left` and `right` after trimming (gen3 `_edged`, `__init__.py:396-398`).
     fn edged(row: &str, left: char, right: char) -> bool {
         let s = row.trim();
         s.chars().count() >= 2 && s.starts_with(left) && s.ends_with(right)
     }
 
-    /// A barred box's bottom edge (gen3 `BAR_EDGE`): its corner, then upper half blocks.
     const BAR_EDGE: &str = "\u{2579}\u{2580}";
 
-    /// The text in a barred box whose bottom edge is among the screen's last `within` non-blank rows, else None (gen3
-    /// `_barred_draft`): the bar runs unbroken in the edge's column from the box's padding row down to its agent/model
-    /// row. A neighbour's columns past the box are its own. Columns count chars, as Python's str indexes.
     fn barred_draft(rows: &[String], glyph: char, within: usize, placeholders: &[&str]) -> Option<String> {
         let bottom = *tail_rows(rows, within).iter().rev().find(|&&i| rows[i].trim_start().starts_with(BAR_EDGE))?;
         let col = rows[bottom].chars().count() - rows[bottom].trim_start().chars().count();
@@ -4195,10 +3966,6 @@ pub mod orca {
         })
     }
 
-    /// The text in a whole walled box whose bottom edge is among the screen's last `within` non-blank rows,
-    /// else `None`: a `╭..╮` top edge, `│` walls and a `╰..╯` bottom edge, its first inner row opening with
-    /// the prompt glyph (gen3 `_walled_draft`, `__init__.py:401-421`). A row below the box carrying `suggestion`
-    /// (the CLI's "accept suggestion" footer) makes the box's text the CLI's own suggestion: the box reads `""`.
     fn walled_draft(rows: &[String], glyph: &str, within: usize, placeholders: &[&str], suggestion: Option<&str>) -> Option<String> {
         let bottom = tail_rows(rows, within).into_iter().rev().find(|&i| edged(&rows[i], '\u{2570}', '\u{256f}'))?;
         let mut top = bottom.checked_sub(1)?;
@@ -4220,21 +3987,16 @@ pub mod orca {
         Some(join_first(first, &inner[1..].iter().map(String::as_str).collect::<Vec<_>>()))
     }
 
-    /// One row inside a walled box, its wall chars and padding stripped (gen3 `rows[i].strip()[1:-1].strip()`).
     fn unwalled(row: &str) -> String {
         let cs: Vec<char> = row.trim().chars().collect();
         cs.get(1..cs.len().saturating_sub(1)).map(|m| m.iter().collect::<String>().trim().to_owned()).unwrap_or_default()
     }
 
-    /// A box's text: its first row, then any further rows below it joined by newlines (gen3's
-    /// `"\n".join([first] + extra).strip() if any(extra) else first`).
     fn join_first(first: String, extra: &[&str]) -> String {
         if extra.iter().all(|e| e.is_empty()) { return first; }
         std::iter::once(first.as_str()).chain(extra.iter().copied()).collect::<Vec<_>>().join("\n").trim().to_owned()
     }
 
-    /// `""` for an empty box (nothing, a placeholder, or one cut to the width with an ellipsis), else the
-    /// text typed in it (gen3 `_box_text`, `__init__.py:360-370`).
     fn box_text(text: &str, placeholders: &[&str], right: &[&str]) -> String {
         let mut text = text.trim();
         // A hint drawn at the right end of the line, past a run of spaces.
@@ -4262,10 +4024,6 @@ pub mod orca {
         }
     }
 
-    /// An agy (Antigravity) End-of-turn failure screen with an empty composer: True when the reply is a
-    /// rendered screen whose draft field is empty and whose tail carries a native failure (gen3
-    /// `_agy_ended`, `orca.py:741-748`). The retry seconds are the caller's when it needs them; the
-    /// draft read only needs the boolean.
     fn agy_ended(shown: &serde_json::Value) -> bool {
         let terminal = shown.get("terminal");
         if terminal.and_then(|t| t.get("source")).and_then(|v| v.as_str()) != Some("screen") {
@@ -4289,9 +4047,6 @@ pub mod orca {
         agy_failure_screen(&tail)
     }
 
-    /// Whether the native agy failure screen shows directly over the current empty composer (gen3
-    /// `agy_failure_screen`, `__init__.py:324-357`). Only the presence of a native warning is needed to
-    /// treat the empty composer as a measured empty box.
     fn agy_failure_screen(lines: &[String]) -> bool {
         let rows: Vec<String> = lines
             .iter()
@@ -4299,7 +4054,6 @@ pub mod orca {
             .map(|line| line.trim_end().to_owned())
             .collect();
         let Some(end) = agy_composer_end(&rows) else { return false };
-        // The warning sits three rows above the composer's end (gen3 `:336`).
         if end < 3 {
             return false;
         }
@@ -4314,21 +4068,15 @@ pub mod orca {
         })
     }
 
-    /// Index just past a whole EMPTY agy composer (gen3 `_agy_composer_end`, `__init__.py:325-344`): [`prompted_draft`] over
-    /// agy's box ([`AGY_BOX`]) when it reads `""`.
     fn agy_composer_end(rows: &[String]) -> Option<usize> {
         let ScreenBox::Prompted { glyph, below, footer } = AGY_BOX else { return None };
         prompted_draft(rows, glyph, below, footer).filter(|(_, text)| text.is_empty()).map(|(at, _)| at + 1)
     }
 
-    /// agy's (Antigravity CLI) box, measured on its idle panes (12-01 screens; 12-15 `tests/fixtures/agy-idle-composer.json`).
+    /// agy's (Antigravity CLI) box, measured on its idle panes.
     const AGY_BOX: ScreenBox = ScreenBox::Prompted { glyph: ">", below: &["\u{25cf} [", "\u{2193} "], footer: "? for shortcuts" };
 
-    /// The text in a prompted box ([`ScreenBox::Prompted`]) with the index of its prompt row among the screen's non-blank
-    /// rows, else `None`. The box is whole: its prompt row (`glyph` alone, or `glyph` then its typing) right under a rule
-    /// line, the same rule below its typed rows, then only rules and the CLI's own task rows (`below`) down to its idle
-    /// `footer` (or a last rule). A working footer, output under the box, or a partial frame proves nothing (gen3
-    /// `_agy_composer_end`, which read the empty box only).
+    /// The text in a prompted box ([`ScreenBox::Prompted`]) with the index of its prompt row among the screen's non-blank rows, else `None`.
     fn prompted_draft(rows: &[String], glyph: &str, below: &[&str], footer: &str) -> Option<(usize, String)> {
         let rows: Vec<&str> = rows.iter().map(|r| r.trim_end()).filter(|r| !r.trim().is_empty()).collect();
         let only_rule = |s: &str| !s.is_empty() && s.chars().all(|c| c == '\u{2500}');
@@ -4353,7 +4101,6 @@ pub mod orca {
         Some((at, join_first(first, &extra)))
     }
 
-    /// A bare shell Orca restored at login: `user@host: ~/path` (gen3 `SHELL_PROMPT`, `orca.py:95`).
     fn is_shell_prompt(title: &str) -> bool {
         // `^[^\s@]+@[^\s:]+:\s*\S`
         let Some((left, right)) = title.split_once(':') else { return false };
@@ -4407,11 +4154,50 @@ pub mod orca {
     }
 }
 
-/// The tmux adapter (gen3 `fleetd/seats/hosts/tmux.py`): a seat is a detached session named
-/// `<prefix><seat>`; a node host runs the same argv over ssh.
 pub mod tmux {
     use super::*;
     use crate::clock::{self, SharedClock};
+
+    /// The list is read at first use, not at construction, so the resolver holds only `Vec<Pane>` — plain
+    /// `Send + Sync` data — and never the pane host itself, whose `dyn PaneHost` is not `Sync` (the census
+    /// walk shares the resolver across threads). It is read lazily because a walk that meets no process
+    /// needing it (every environ carries `ORCA_TERMINAL_HANDLE`, as under Orca) must ask the host for no
+    /// pane: the zero-pane-host-calls tooth (`duty2_state_trust_dialog`) reads construction-time lists as
+    /// calls.
+    pub fn census_pane_resolver(global: &std::path::Path, state_root: &std::path::Path) -> Option<std::sync::Arc<dyn Fn(i32) -> Option<String> + Send + Sync>> {
+        // The pane list is read lazily, at the resolver's first pid — not at construction — so a walk that
+        // meets no process needing it (every environ carries `ORCA_TERMINAL_HANDLE`, as under Orca) asks the
+        // host for no pane: the zero-pane-host-calls tooth (`duty2_state_trust_dialog`) reads a
+        // construction-time list as a call. The list is read once and held as plain `Vec<Pane>` data for the
+        // life of the resolver; a server that will not answer reads no pane (absent), never a wrong one.
+        //
+        // The resolver holds the duty's own paths (owned `PathBuf`; `DutyHostSettings` reads through a static
+        // cache, so `&DutyHostSettings` is `Sync`), never the `Box<dyn PaneHost>` `detect` returns: `dyn
+        // PaneHost` carries no `Sync`, so the census walk cannot share it across threads. At first use the
+        // host is rebuilt from `seats.pane_host` and asked for its list; a host that will not rebuild or
+        // answer reads no pane. `None` when no pane host is present here.
+        let settings = crate::duty::DutyHostSettings { global, state_root };
+        let (name, host) = super::detect(&settings).ok()?.filter(|(_, host)| host.present())?;
+        let _ = host; // presence proved above; the resolver rebuilds the host by name at first use.
+        let global = global.to_path_buf();
+        let state_root = state_root.to_path_buf();
+        let panes: std::sync::OnceLock<Vec<Pane>> = std::sync::OnceLock::new();
+        Some(std::sync::Arc::new(move |pid: i32| {
+            let panes = panes.get_or_init(|| {
+                let duty = crate::duty::DutyHostSettings { global: &global, state_root: &state_root };
+                super::host_of(&duty, &name).ok().and_then(|h| h.list(None).ok()).unwrap_or_default()
+            });
+            panes
+                .iter()
+                .find(|pane| pane.alive && pane.leader == Some(i64::from(pid)))
+                .map(|pane| pane.handle.clone())
+        }))
+    }
+
+    /// `line` with the pane's own handle in its environment, under the one name the census proves a pane's owner by ([`crate::freezer::PANE_ENV`]).
+    fn marked(handle: &str, line: &str) -> String {
+        format!("export {}={}; {line}", crate::freezer::PANE_ENV, shlex_quote(handle))
+    }
 
     /// The tmux adapter. The session prefix, exe and node are configuration.
     pub struct Tmux {
@@ -4421,22 +4207,9 @@ pub mod tmux {
         height: i64,
         host_timeout_s: f64,
         node: Option<String>,
-        /// The ssh program a node's tmux runs through (`seats.node_census_ssh`, gen3 `_ssh`,
-        /// `tmux.py:143-144`).
         node_ssh: String,
-        /// The seconds one request to a node may take (`seats.node_census_timeout_s`, gen3
-        /// `Census.read_node`, `procs.py:658`: the node census read runs under this timeout, and
-        /// a timeout is UNKNOWN, never authoritative absence).
         node_timeout_s: f64,
-        /// How long a replaced pane's new process has to prove a new generation
-        /// (`seats.exit_wait_s`, gen3 `_respawn`, `tmux.py:432`).
         exit_wait_s: f64,
-        /// The bound a node's response is read under (`seats.node_census_bytes_max`, gen3
-        /// `nodecensus.py:59,84`: `Reader.__call__` and `Reader.relaunch` each hand
-        /// `limit=int(self.home.setting("seats.node_census_bytes_max"))` to `transport.alias_command`,
-        /// which reads a node's stdout spooled at most `limit + 1` bytes and refuses the read past the
-        /// bound — `fabd/transport.py:314-321` `ValueError("node census response exceeded its byte
-        /// bound")`, so an oversized response is UNKNOWN, never a parsed answer).
         node_bytes_max: i64,
         /// The clock a pane's quiet time is read against (the real one unless injected).
         clock: SharedClock,
@@ -4452,16 +4225,9 @@ pub mod tmux {
                 height: settings.count("seats.tmux_height")?,
                 host_timeout_s: settings.number("seats.host_timeout_s")?,
                 node: node.map(str::to_owned),
-                // gen3 reads these only when a call or a respawn needs them; this port resolves them at
-                // build so a missing key is an unreadable host, never a literal (DECISIONS.md "No
-                // hardcodes"). Each is a shipped default (`seats.node_census_ssh` = `ssh`,
-                // `seats.exit_wait_s` = 30, `seats.node_census_bytes_max` = 4194304) and
-                // [`crate::host::tmux`] tests supply them.
                 node_ssh: settings
                     .text("seats.node_census_ssh")
                     .unwrap_or_else(|_| "ssh".to_owned()),
-                // The shipped default (`seats.node_census_timeout_s` = 2); a node request runs under
-                // it, as gen3's `read_node` passes it as the node read's timeout (procs.py:658).
                 node_timeout_s: settings
                     .number("seats.node_census_timeout_s")
                     .unwrap_or(TMUX_NODE_CENSUS_TIMEOUT_DEFAULT_S),
@@ -4481,8 +4247,6 @@ pub mod tmux {
             self
         }
 
-        /// The session name a seat's pane is: `.` and `:` become `_`, as tmux itself writes them
-        /// (gen3 `session_name`, `tmux.py:125-127`).
         pub fn session_name(&self, seat: &str) -> String {
             let mut out = String::with_capacity(self.prefix.len() + seat.len());
             out.push_str(&self.prefix);
@@ -4497,10 +4261,6 @@ pub mod tmux {
             self.node.as_deref()
         }
 
-        /// The cap a call runs under: `seats.host_timeout_s`, or `timeout` clamped into it (gen3
-        /// `_call`, `tmux.py:171-184`). `None` is the full configured cap, never an unbounded wait.
-        /// A node's request additionally runs under `seats.node_census_timeout_s` (gen3
-        /// `Census.read_node`, `procs.py:658`): the setting is the bound one node request may take.
         fn cap(&self, timeout: Option<f64>) -> f64 {
             let bound = match self.node {
                 Some(_) => self.host_timeout_s.min(self.node_timeout_s),
@@ -4517,8 +4277,6 @@ pub mod tmux {
             self.cap(timeout)
         }
 
-        /// The seat a start names (`FLEET_CHAT_NAME` in the launch env, gen3 `_new_session`,
-        /// `tmux.py:271-273`), or the refusal naming what the start omitted.
         fn seat_of(start: &Start) -> Result<String, HostError> {
             let seat = start.seat.trim();
             let bad = seat.is_empty() || seat.chars().any(|c| c.is_whitespace() || c.is_control());
@@ -4531,8 +4289,6 @@ pub mod tmux {
             Ok(seat.to_owned())
         }
 
-        /// The label a call's error names: `tmux <verb>`, plus `on <node>` where a node is reached
-        /// (gen3 `_call`, `tmux.py:174`).
         fn label(&self, verb: &str) -> String {
             match &self.node {
                 None => format!("tmux {verb}"),
@@ -4540,12 +4296,6 @@ pub mod tmux {
             }
         }
 
-        /// The argv of one tmux call: this box's resolved tmux, or the node's tmux run through its ssh
-        /// alias (gen3 `_argv`, `tmux.py:146-161`).
-        ///
-        /// `allow_empty` admits an empty word (tmux's `capture-pane` start flag or a blank keystroke,
-        /// `tmux.py:159`); the ssh builder here never admits a NUL, as gen3
-        /// (`fabd/transport.py:284-286`) does not.
         fn argv(
             &self,
             words: &[String],
@@ -4564,18 +4314,14 @@ pub mod tmux {
                     argv.extend(words.iter().cloned());
                     Ok(argv)
                 }
-                // The one node door (super::alias_argv), which a node seat's relaunch takes too.
-                Some(node) => alias_argv(&self.node_ssh, node, words, allow_empty)
-                    .map_err(|why| HostError::unreadable(format!("{label} on {node}: {why}"))),
+                Some(node) => {
+                    let remote: Vec<String> = std::iter::once(self.exe.clone()).chain(words.iter().cloned()).collect();
+                    alias_argv(&self.node_ssh, node, &remote, allow_empty)
+                        .map_err(|why| HostError::unreadable(format!("{label} on {node}: {why}")))
+                }
             }
         }
 
-        /// One tmux call -> its stdout, or [`HostError`] naming the verb and tmux's own reason (gen3
-        /// `_call`, `tmux.py:171-184`).
-        ///
-        /// FAIL CLOSED: an unspawnable CLI, a timeout or a non-zero exit is `Unreadable`, never an empty
-        /// success. The reason keeps the exit code and tmux's own last line, so `list` can tell "no
-        /// server" (`tmux.py:194`) from a real refusal.
         fn call(
             &self,
             words: &[&str],
@@ -4598,10 +4344,6 @@ pub mod tmux {
                 Err(why) => return Err(HostError::unreadable(format!("{label}: {why}"))),
             };
             if self.node.is_some() && output.stdout.len() as i64 > self.node_bytes_max {
-                // gen3 `transport.alias_command` (`fabd/transport.py:314-321`): a node's response is
-                // spooled and read at most `limit + 1` bytes, and one over
-                // `seats.node_census_bytes_max` (`nodecensus.py:59,84`'s limit) fails the read itself —
-                // UNKNOWN, never a parsed answer.
                 return Err(HostError::unreadable(format!(
                     "{label}: node census response exceeded its byte bound"
                 )));
@@ -4618,9 +4360,6 @@ pub mod tmux {
         }
     }
 
-    /// What `list-panes -a -F` prints per pane (gen3 `_FIELDS`/`_FORMAT`, `tmux.py:55-59`). A session
-    /// name holds no `:` (tmux writes one as `_`), so a folder holding `:` still reads whole from the
-    /// last field.
     const LIST_FIELDS: [&str; 8] = [
         "#{session_name}",
         "#{window_active}",
@@ -4632,28 +4371,17 @@ pub mod tmux {
         "#{pane_current_path}",
     ];
 
-    /// The default `seats.exit_wait_s` (gen3 `defaults.d/seats.json:1694`), read when the caller's
-    /// settings do not name it.
     const TMUX_EXIT_WAIT_DEFAULT_S: f64 = 30.0;
-    /// The shipped `seats.node_census_timeout_s` (gen5's catalog ships 2): one node resident
-    /// metadata request may take this long; a timeout is UNKNOWN, never authoritative absence.
     const TMUX_NODE_CENSUS_TIMEOUT_DEFAULT_S: f64 = 2.0;
 
-    /// The default `seats.node_census_bytes_max` (gen3 `defaults.d/seats.json:2594-2600`), read when
-    /// the caller's settings do not name it.
     const NODE_CENSUS_BYTES_MAX_DEFAULT: i64 = 4_194_304;
 
-    /// tmux's answer when no server runs on its socket: no session, not a refusal (gen3 `_NO_SERVER`,
-    /// `tmux.py:60-61`).
     fn is_no_server(said: &str) -> bool {
         let low = said.to_ascii_lowercase();
         low.contains("no server running")
             || (low.contains("error connecting to") && low.contains("(no such file or directory)"))
     }
 
-    /// The agent a pane's foreground command names: `claude` for Claude Code, whose native binary runs
-    /// as its version (`2.1.331`), else `None` (gen3 `_agent`, `tmux.py:117-122`). A host-named agent is
-    /// what a typer asks before it reads a box (gen3 `draft_counts`).
     fn agent_of(command: &str) -> Option<String> {
         let word = command.trim().rsplit('/').next().unwrap_or("").trim();
         let versioned = word.contains('.')
@@ -4667,13 +4395,6 @@ pub mod tmux {
         }
     }
 
-    /// One `list-panes` row projected to a [`Pane`], or the reason the row would not parse (gen3 `list`,
-    /// `tmux.py:198-220`).
-    ///
-    /// A row that does not split into exactly [`LIST_FIELDS`] parts is UNREADABLE, never skipped: a
-    /// skipped row is a pane the caller cannot see. A row whose name lacks the prefix, whose window or
-    /// pane is not active, or which repeats a name already seen is dropped from the DISPLAY list, as gen3
-    /// drops it (`:205-206`).
     fn row_from_line(line: &str, prefix: &str, now: f64) -> Result<Option<Pane>, HostError> {
         let parts: Vec<&str> = line.splitn(LIST_FIELDS.len(), ':').collect();
         if parts.len() != LIST_FIELDS.len() {
@@ -4712,8 +4433,6 @@ pub mod tmux {
         }
 
         fn present(&self) -> bool {
-            // A node host is present when its ssh reaches; this box when its tmux resolves (gen3
-            // `present`, `tmux.py:186-187`).
             match &self.node {
                 None => which(&self.exe).is_some(),
                 Some(_) => which(&self.node_ssh).is_some(),
@@ -4721,9 +4440,6 @@ pub mod tmux {
         }
 
         fn list(&self, timeout: Option<f64>) -> Result<Vec<Pane>, HostError> {
-            // gen3 `Tmux.list` (`tmux.py:189-220`): one row per seat session, its active pane. NO SERVER
-            // is an EMPTY list (`:194`); a CLIPPED format is not. Every field is required, so a parse that
-            // drops an extra field FAILS rather than returning a shorter row.
             let format = LIST_FIELDS.join(":");
             // A server that closes while it is asked (its last session just ended) says so and answers nothing. The next
             // ask reads what is there now; one that keeps exiting stays an error.
@@ -4743,9 +4459,6 @@ pub mod tmux {
         }
 
         fn start(&self, start: &Start) -> Result<String, HostError> {
-            // gen3 `Tmux.start`/`_new_session` (`tmux.py:269-283`): a detached session for the seat the
-            // start names, sized by seats.tmux_width/height, running `start.line`. A node's pane starts
-            // on the node (`_local_only`, `:163-166`).
             self.local_only("new-session")?;
             let seat = Self::seat_of(start)?;
             check_cwd(&start.cwd, "new-session")?;
@@ -4757,9 +4470,6 @@ pub mod tmux {
         }
 
         fn tail(&self, handle: &str, lines: usize) -> Result<String, HostError> {
-            // gen3 `Tmux.tail` (`tmux.py:291-297`): `capture-pane -p -t =<h>: -S -<N>`, trailing blank
-            // rows dropped, the last `lines` kept. The blank-start flag is an EMPTY word, which gen3
-            // admits (`-S -0` stays whole).
             let target = format!("={handle}:");
             let depth = format!("-{lines}");
             let shown = self.call(
@@ -4776,9 +4486,6 @@ pub mod tmux {
         }
 
         fn send(&self, handle: &str, text: &str, enter: bool) -> Result<(), HostError> {
-            // gen3 `Tmux.send` (`tmux.py:299-305`): text goes literally (`-l --`, so a leading dash is
-            // no flag) when non-empty; Enter is its OWN call, guarded independently, so a send-keys hook
-            // between input and submission cannot swallow it.
             let target = format!("={handle}:");
             if !text.is_empty() {
                 self.call(&["send-keys", "-t", &target, "-l", "--", text], None, false)?;
@@ -4790,31 +4497,16 @@ pub mod tmux {
         }
 
         fn stop(&self, handle: &str) -> Result<(), HostError> {
-            // gen3 `Tmux.stop` (`tmux.py:327-328`): `kill-session -t =<h>` (exact, not a prefix match).
             let target = format!("={handle}");
             self.call(&["kill-session", "-t", &target], None, false)
                 .map(|_| ())
         }
 
         fn draft(&self, handle: &str) -> Option<Draft> {
-            // gen3 `Tmux.draft` (`tmux.py:222-236`): tmux reads no INPUT BOX, so the box read is the row
-            // under the cursor, in ONE tmux call (`display-message #{cursor_y}`, then `capture-pane`). The
-            // text is a MEASURED string (state `String`), so a send gate reads it as the screen shows it. A
-            // cursor row that will not parse, or a failed call, is `Err`, NEVER a value claiming the box is
-            // empty: gen3 raises `TmuxRefused` here (`:234`), and `None` would tell a caller "no box read".
-            //
-            // This is the presence READ (`recut.py:110-113` drives `host.draft` through
-            // `presence.attended`/`boxed_send`), NOT the fold draft-STASH arm. The stash arm
-            // (`autofold.py:3191` `draft_capable` -> `foldresume.draft_arm`) needs native Ctrl+S custody
-            // (`send_fold_stash`), which gen3 tmux deliberately refuses (`tmux.py:313-316`): that capability
-            // is genuinely absent and lives in a different slot, not here. A `None` here would be the old
-            // stub: it makes `boxed_send`/`attended` read "no draft slot" (`host.rs:688`, `:958`) and never
-            // see a person typing in a tmux pane, the harm `Tmux.draft` exists to prevent.
             Some(self.draft_read(handle))
         }
 
         fn reads_composer(&self) -> bool {
-            // gen3 `Tmux.reads_composer = False` (`tmux.py:139`): the draft read above is the cursor's screen row.
             false
         }
 
@@ -4830,12 +4522,6 @@ pub mod tmux {
             text: &str,
             enter: bool,
         ) -> Result<bool, HostError> {
-            // gen3 `Tmux.send_fold_input` (`tmux.py:307-325`): one live pane under this handle led by the same session
-            // leader in the inventory, the cursor row still reading `expected`, then the keys, each inside an
-            // `if-shell -F` whose guard is the generation that inventory captured (`send` with a `_Pane`,
-            // `tmux.py:299-305`, `:285-288`). A pane respawned between the check and the keys fails the guard on
-            // tmux's own queue and nothing is typed into its new process. enter=false (the draft-stash keystroke) is
-            // refused: tmux proves no native stash custody.
             if !enter || pane.is_empty() || leader <= 0 {
                 return Ok(false);
             }
@@ -4859,10 +4545,6 @@ pub mod tmux {
         }
 
         fn replace(&self, handle: &str, start: &Start) -> Result<String, HostError> {
-            // gen3 `Tmux.replace` (`tmux.py:392-398`): a node refuses (`_local_only`, `:163-166`); a
-            // missing start folder refuses before any tmux runs (`_check_cwd`, `:263-267`); a proven live
-            // pane is respawned in place with `-k` and its new generation proved (`_respawn`,
-            // `:430-445`).
             self.local_only("respawn-pane")?;
             check_cwd(&start.cwd, "respawn-pane")?;
             let pane = self.live_pane(handle)?;
@@ -4870,9 +4552,6 @@ pub mod tmux {
         }
     }
 
-    /// The generation a live pane is pinned to: its server incarnation, session, pane id, leader, pty and
-    /// dead flag (gen3 `_Pane.generation`, `tmux.py:86-88`). A `respawn` proves a NEW generation; a guarded
-    /// send proves the captured one still stands.
     #[derive(Debug, Clone, PartialEq, Eq)]
     struct Generation {
         server: String,
@@ -4885,7 +4564,6 @@ pub mod tmux {
     }
 
     impl Generation {
-        /// gen3 `_Pane.generation` (`tmux.py:86-88`): what `GENERATION` prints for this pane.
         fn stamp(&self) -> String {
             format!(
                 "{}|{}|{}|{}|{}|{}",
@@ -4898,20 +4576,16 @@ pub mod tmux {
             )
         }
 
-        /// gen3 `_Pane.target` (`tmux.py:82-84`): `<session id>:.<pane id>`.
         fn target(&self) -> String {
             format!("{}:.{}", self.session_id, self.pane_id)
         }
     }
 
-    /// `#{==:fmt,value}` with the value's `#`, `,` and `}` escaped (gen3 `_equals`, `tmux.py:91-93`).
     fn equals(fmt: &str, value: &str) -> String {
         let literal = value.replace('#', "##").replace(',', "#,").replace('}', "#}");
         format!("#{{==:{fmt},{literal}}}")
     }
 
-    /// One tmux command as the words `if-shell` parses (gen3 `_command_line`, `tmux.py:100-106`): shell
-    /// quoting, and a `%` word quoted too, since tmux reads `%if` and its kin as parser directives.
     fn command_line(words: &[&str]) -> String {
         words
             .iter()
@@ -4927,15 +4601,10 @@ pub mod tmux {
             .join(" ")
     }
 
-    /// The success branch's trailing marker and the else branch's (gen3 `_ACCEPTED`/`_REFUSED`, `tmux.py:66-67`).
     const ACCEPTED: &str = "ACCEPTED";
     const REFUSED: &str = "REFUSED";
 
     impl Tmux {
-        /// Run `words` on `pane` only while its captured generation still stands, in its own session
-        /// (gen3 `_pane_command` and `_guarded`, `tmux.py:285-288`, `:335-346`). `if-shell -F` evaluates the
-        /// guard and runs the command on the same server queue; a false guard (a missing target included) can
-        /// exit 0, so only the body's trailing ACCEPTED marker reads as done.
         fn pane_command(&self, pane: &Generation, words: &[&str]) -> Result<String, HostError> {
             let guard = format!(
                 "#{{&&:{},{}}}",
@@ -4957,8 +4626,6 @@ pub mod tmux {
             Ok(data.to_owned())
         }
 
-        /// A node's pane starts on the node, never from this box (gen3 `_local_only`,
-        /// `tmux.py:163-166`).
         fn local_only(&self, verb: &str) -> Result<(), HostError> {
             match &self.node {
                 None => Ok(()),
@@ -4969,7 +4636,6 @@ pub mod tmux {
             }
         }
 
-        /// The rows of a `list-panes` reply (gen3 `list`, `tmux.py:197-220`).
         fn list_rows(&self, out: &str) -> Result<Vec<Pane>, HostError> {
             let now = self.clock.now();
             let mut rows = Vec::new();
@@ -4989,8 +4655,6 @@ pub mod tmux {
             Ok(rows)
         }
 
-        /// The `new-session` words for a seat's session (gen3 `_new_session`, `tmux.py:269-277`). The one
-        /// shell line a pane runs is `start.line`.
         fn new_session_words(&self, name: &str, start: &Start) -> Vec<String> {
             vec![
                 "new-session".to_owned(),
@@ -5003,14 +4667,12 @@ pub mod tmux {
                 self.width.to_string(),
                 "-y".to_owned(),
                 self.height.to_string(),
-                start.line.clone(),
+                marked(name, &start.line),
             ]
         }
 
-        /// The row under the pane's cursor as the screen shows it (gen3 `draft`, `tmux.py:222-236`).
         fn draft_read(&self, handle: &str) -> Draft {
             let target = format!("={handle}:");
-            // TWO tmux commands on ONE call, separated by `;` (gen3 `:228-229`).
             let out = self.call(
                 &[
                     "display-message",
@@ -5036,16 +4698,16 @@ pub mod tmux {
             if row < 0 || (row as usize) >= screen.len() {
                 return Ok((String::new(), DraftState::String));
             }
-            // gen3 `screen[row].rstrip()`: trailing whitespace only, never the leading prompt glyph.
-            Ok((
-                screen[row as usize].trim_end().to_owned(),
-                DraftState::String,
-            ))
+            let whole = screen.join("\n");
+            if let Some(boxed) = super::orca::screen_box(&whole) {
+                return Ok((boxed, DraftState::String));
+            }
+            let held = screen[row as usize].trim_end();
+            let bare = held.chars().eq([super::CLAUDE_PROMPT])
+                && super::claude_box(&whole).is_some_and(|text| text.trim().is_empty());
+            Ok((if bare { String::new() } else { held.to_owned() }, DraftState::String))
         }
 
-        /// Every pane's generation on one server queue, or `None` for a server with no sessions (gen3
-        /// `_inventory`, `tmux.py:348-376`).
-        ///
         /// A live server with `exit-empty off` can hold no sessions, so `list-panes -a` errors instead of
         /// returning zero rows; emptiness is proven on the same queue as the stamp, and a list error is
         /// NEVER read as absence (`:349-358`).
@@ -5126,9 +4788,6 @@ pub mod tmux {
             Ok(Some((server, panes)))
         }
 
-        /// The unique live pane named `handle`, with its generation proved (gen3 `_live_pane`,
-        /// `tmux.py:378-385`). Zero or several matches, a zero leader, or a pty that is not a device path
-        /// REFUSES: a replace that guessed would kill the wrong terminal.
         fn live_pane(&self, handle: &str) -> Result<Generation, HostError> {
             let (_, panes) = self.inventory()?.unwrap_or((String::new(), Vec::new()));
             let matches: Vec<&Generation> = panes
@@ -5144,9 +4803,6 @@ pub mod tmux {
             }
         }
 
-        /// Respawn the pane in place and prove a NEW process generation (gen3 `_respawn`,
-        /// `tmux.py:430-445`); no `-k` here, because the caller proved the pane live and `-k` would kill
-        /// a live process the inventory raced.
         fn respawn(&self, pane: &Generation, start: &Start) -> Result<String, HostError> {
             self.call(
                 &[
@@ -5155,7 +4811,7 @@ pub mod tmux {
                     &pane.pane_id,
                     "-c",
                     &start.cwd,
-                    &start.line,
+                    &marked(&pane.handle, &start.line),
                 ],
                 None,
                 false,
@@ -5195,8 +4851,6 @@ pub mod tmux {
         }
     }
 
-    /// `#{pid}|#{start_time}` — two positive integers, else the server stamp is unreadable (gen3
-    /// `_inventory`, `tmux.py:360-361`).
     fn valid_server_stamp(stamp: &str) -> bool {
         match stamp.split_once('|') {
             Some((pid, start)) => positive_int(pid) && positive_int(start),
@@ -5208,19 +4862,16 @@ pub mod tmux {
         !word.is_empty() && word.chars().all(|c| c.is_ascii_digit()) && !word.starts_with('0')
     }
 
-    /// `$<n>` (gen3 `_inventory`, `tmux.py:371`).
     fn valid_session_id(word: &str) -> bool {
         word.strip_prefix('$')
             .is_some_and(|rest| !rest.is_empty() && rest.chars().all(|c| c.is_ascii_digit()))
     }
 
-    /// `%<n>` (gen3 `_inventory`, `tmux.py:371`).
     fn valid_pane_id(word: &str) -> bool {
         word.strip_prefix('%')
             .is_some_and(|rest| !rest.is_empty() && rest.chars().all(|c| c.is_ascii_digit()))
     }
 
-    /// `/dev/[\w/.-]+` (gen3 `_live_pane`, `tmux.py:383`, `re.ASCII`).
     fn valid_tty(word: &str) -> bool {
         match word.strip_prefix("/dev/") {
             Some(rest) => {
@@ -5233,13 +4884,10 @@ pub mod tmux {
         }
     }
 
-    /// `#{pid}|#{start_time}|#{session_id}|#{pane_id}|#{pane_pid}|#{pane_tty}|#{pane_dead}` (gen3
-    /// `_GENERATION`, `tmux.py:63-65`).
     const GENERATION: &str =
         "#{pid}|#{start_time}|#{session_id}|#{pane_id}|#{pane_pid}|#{pane_tty}|#{pane_dead}";
 
-    /// `Ok(None)` when `err` is tmux's "no server" and `empty_is_absence`; else the error. A list that
-    /// answers no server is an EMPTY list, not a refusal (gen3 `tmux.py:194`, `:243-245`, `:355-357`).
+    /// `Ok(None)` when `err` is tmux's "no server" and `empty_is_absence`; else the error.
     fn no_server_or<T>(err: HostError, empty_is_absence: bool) -> Result<Option<T>, HostError> {
         if empty_is_absence {
             if let HostError::Unreadable(why) = &err {
@@ -5251,8 +4899,6 @@ pub mod tmux {
         Err(err)
     }
 
-    /// A start whose `cwd` is not a folder on this host refuses before any tmux runs (gen3 `_check_cwd`,
-    /// `tmux.py:263-267`): tmux silently falls back to the home folder otherwise.
     fn check_cwd(cwd: &str, verb: &str) -> Result<(), HostError> {
         if cwd.is_empty() || !std::path::Path::new(cwd).is_dir() {
             return Err(HostError::refused(format!(
@@ -5274,7 +4920,6 @@ pub mod tmux {
         }
     }
 
-    /// The adapter's CLI slots (gen3 `PROGRAMS`/`SENDS`/`TARGETS`/`TEXTS`/`SUBMITS`, `tmux.py:28-38`).
     pub fn slots() -> Slots {
         let mut slots = Slots::default();
         slots.programs.push("tmux");
@@ -5293,37 +4938,20 @@ pub mod tmux {
     }
 }
 
-/// The headless adapter (gen3 `fleetd/seats/hosts/headless.py`): a seat with no terminal app; a pane is
-/// a process in its own session, whose output goes to a file, and its record survives this process.
-///
-/// Its `send` REFUSES by name: a headless pane reads no typed input (gen3 `headless.py:106-108`), which
-/// is what makes the adapter seam honest — a seat on a box with no terminal app starts and reads the
-/// same way, and a typer is told there is no box rather than typing into nothing.
 pub mod headless {
     use super::*;
     use crate::clock::{self, SharedClock};
     use std::os::unix::process::CommandExt;
 
-    /// The command a headless pane runs every start (gen3 `headless.py:84`): `/bin/sh -c <line>`. A
-    /// literal, not a setting: gen3 names the shell itself, and a seat's command line is already the
-    /// caller's (`Start.line`). It is not a policy, a limit or a path into fleet's own state, so
-    /// DECISIONS' no-hardcodes does not reach it.
     const SHELL: &str = "/bin/sh";
 
-    /// One pane's record as `start` wrote it (gen3 `headless.py:88-90`): the fields `tail` and `stop`
-    /// act on. Only the raw record carries the log path, pid and start time; the display [`Pane`] row
-    /// does not.
     struct Record {
         pid: i64,
         start: Option<i64>,
         log: std::path::PathBuf,
     }
 
-    /// Python's `str.splitlines()`: cut on every boundary Python cuts on (`\n`, `\r\n`, `\r`, `\v`,
-    /// `\f`, `\x1c`-`\x1e`, `\x85`, ` `, ` `). gen3's `tail` reads the log with
-    /// `stream.read().splitlines()` (`headless.py:100-101`), so a TUI's `\r` redraws count as lines
-    /// exactly as gen3 counts them. (Twin of the same rule in `fleetd-chat`'s outbound guard and
-    /// `fleetd-tasks`' cards; its shared home is `fleetd_infra::text`, outside this lane's cone.)
+    /// Python's `str.splitlines()`: cut on every boundary Python cuts on (`\n`, `\r\n`, `\r`, `\v`, `\f`, `\x1c`-`\x1e`, `\x85`, ` `, ` `).
     fn py_splitlines(text: &str) -> Vec<&str> {
         let mut out = Vec::new();
         let mut start = 0;
@@ -5356,7 +4984,7 @@ pub mod headless {
         out
     }
 
-    /// The headless adapter. Its panes live under `<state_root>/panes` (gen3 `headless.py:27-31`).
+    /// The headless adapter.
     pub struct Headless {
         panes: std::path::PathBuf,
         /// The clock a pane's quiet time is read against (the real one unless injected).
@@ -5371,11 +4999,20 @@ pub mod headless {
         /// neither setting is shipped). An empty root is a refusal, never a default: a caller with none of
         /// the three is refused, and the panes never land in a guessed shared folder.
         pub fn new(settings: &dyn Settings) -> Result<Self, HostError> {
+            Self::new_with_env(settings, |key| std::env::var(key).ok())
+        }
+
+        /// Same as [`Self::new`], reading environment fallbacks (`FLEETD_STATE_ROOT`) through `env`
+        /// rather than the process environment.
+        pub fn new_with_env(
+            settings: &dyn Settings,
+            env: impl Fn(&str) -> Option<String>,
+        ) -> Result<Self, HostError> {
             let root = settings
                 .text("seats.headless_state_root")
                 .or_else(|_| settings.text("seats.state_root"))
                 .or_else(|_| {
-                    std::env::var("FLEETD_STATE_ROOT").map_err(|_| {
+                    env("FLEETD_STATE_ROOT").ok_or_else(|| {
                         HostError::refused(
                             "the headless host keeps its panes under a state root, and this caller has none",
                         )
@@ -5404,10 +5041,6 @@ pub mod headless {
             &self.panes
         }
 
-        /// The start-time of `pid` (gen3 `_starttime`, `headless.py:17-24`) through the one stat reader,
-        /// [`crate::lifecycle::RealStat`]: `Ok(None)` once the pid is proven gone (no entry, or a zombie, so a dead
-        /// pane reads not-alive), `Err` when the stat would not read. gen3 folds both into `None`; here an unread
-        /// stat is UNKNOWN, never a dead pane or a stopped one.
         fn starttime(&self, pid: i64) -> Result<Option<i64>, String> {
             use crate::lifecycle::{StatRead, StatSource};
             match crate::lifecycle::RealStat::at(&self.proc).stat(pid) {
@@ -5417,11 +5050,6 @@ pub mod headless {
             }
         }
 
-        /// One pane's raw record by handle: `pid`, `start` and `log` (gen3 `_row` over `_rows`,
-        /// `headless.py:33-44,93-97`). Like gen3, it scans the record files and matches the handle the
-        /// record NAMES; a file that will not read or decode is skipped, and a handle no readable record
-        /// names is [`HostError::NotFound`]. Unlike [`PaneHost::list`], the record is read whole, so
-        /// `tail` and `stop` act on the log path, pid and start time the display row does not carry.
         fn record(&self, handle: &str) -> Result<Record, HostError> {
             let names = match std::fs::read_dir(&self.panes) {
                 Ok(entries) => entries,
@@ -5523,7 +5151,6 @@ pub mod headless {
         }
 
         fn worktree_inventory(&self) -> Result<Vec<(String, Option<String>)>, HostError> {
-            // Complete custody: a malformed record refuses, never skips (gen3 `headless.py:57-78`).
             let names = match std::fs::read_dir(&self.panes) {
                 Ok(entries) => entries,
                 Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
@@ -5549,10 +5176,6 @@ pub mod headless {
         }
 
         fn start(&self, start: &Start) -> Result<String, HostError> {
-            // gen3 `Headless.start` (`headless.py:80-91`): make the root private, mint the handle, append
-            // one log file per pane, spawn `/bin/sh -c <line>` in its own process group with stdin closed
-            // and both streams going to that log, reap it (a pane is this process's child), then write the
-            // record the next process reads.
             use std::os::unix::fs::DirBuilderExt;
             std::fs::DirBuilder::new()
                 .recursive(true)
@@ -5585,10 +5208,6 @@ pub mod headless {
                 .stdin(std::process::Stdio::null())
                 .stdout(out)
                 .stderr(errs)
-                // gen3 `start_new_session=True` (`headless.py:86`). `process_group(0)` makes the child its
-                // own group leader, which is what `killpg(pid)` in `stop` addresses; it stays in this
-                // session (the crate forbids the `unsafe` `setsid` pre-exec hook), so a session-wide
-                // signal still reaches a pane. The group, which `stop` and the PID guard use, is exact.
                 .process_group(0);
             let mut child = cmd.spawn().map_err(|err| {
                 HostError::unreadable(format!(
@@ -5607,8 +5226,6 @@ pub mod headless {
                     return Err(HostError::unreadable(format!("headless pane {handle} started but {why}, so it was stopped unrecorded")));
                 }
             };
-            // gen3 `threading.Thread(target=child.wait, name="pane-reap")` (`headless.py:87`): the pane is
-            // this process's child, so its exit stays a zombie until reaped.
             let _ = std::thread::Builder::new()
                 .name("pane-reap".to_owned())
                 .spawn(move || {
@@ -5663,8 +5280,6 @@ pub mod headless {
         }
 
         fn send(&self, handle: &str, _text: &str, _enter: bool) -> Result<(), HostError> {
-            // gen3 `Headless.send` (`headless.py:106-108`) looks the pane up first, so an unknown handle is
-            // `no pane`; only a pane that exists is refused. THE SEAM'S HONESTY: a headless pane reads no typed input.
             self.record(handle)?;
             Err(HostError::refused(format!(
                 "a headless pane reads no typed input: its stdin is closed at start, so {handle} takes no send"
@@ -5677,9 +5292,6 @@ pub mod headless {
             // `PIDFD_SIGNAL_PROCESS_GROUP`, so no numeric PID/PGID is signaled and PID reuse cannot
             // retarget the signal.
             let record = self.record(handle)?;
-            // gen3 `Headless.stop` (`headless.py:110-113`): read the pid's start time first, through this host's
-            // stat seam, and fail closed: an unreadable stat is UNKNOWN (no signal, an error), never a gone pane; a
-            // pid that is gone or carries another start time is not this pane, so there is nothing to stop.
             let pid = u32::try_from(record.pid).ok().filter(|&p| p > 1).ok_or_else(|| {
                 HostError::unreadable(format!(
                     "headless stop of {handle}: invalid pid {}",
@@ -5736,35 +5348,24 @@ pub(crate) fn which_on(path: Option<&std::ffi::OsStr>, exe: &str) -> Option<std:
         .find(|candidate| candidate.is_file())
 }
 
-/// `fleet seat key <seat> <key>`: type ONE named key into a seat's pane, never a control byte in the command's own text
-/// (gen3 `fleetd/seats/keys.py`). The key is a NAME resolved to bytes here, after argv is parsed, so the command a shell
-/// or an approval dialog sees is printable only. `esc` and `esc-esc` end or interrupt a turn: they go only through the
-/// door that leaves the seat a note first, and this module never types them itself.
 pub mod keys {
     use super::{HostError, PaneHost};
 
-    /// The keys fleet may type by name, and the bytes each means: gen3's four (`keys.py:24-29` `KEYS`), then `up` and `down`,
-    /// one row of a menu's cursor each, the bytes fleet's own answers press ([`crate::cliprompt`]).
     pub const KEYS: [(&str, &[u8]); 6] = [
         ("ctrl+b", b"\x02"), ("esc", b"\x1b"), ("esc-esc", b"\x1b\x1b"), ("enter", b"\r"),
         ("up", crate::cliprompt::UP.as_bytes()), ("down", crate::cliprompt::DOWN.as_bytes()),
     ];
-    /// The names whose key ends or interrupts a turn (`keys.py:33` `TURN_ENDING`).
     pub const TURN_ENDING: [&str; 2] = ["esc", "esc-esc"];
 
-    /// THE ONE NORMALIZER (`keys.name_of`, `keys.py:36-42`): stripped and case-folded, so a caller cannot spell a key
-    /// past the turn-ending refusal (`ESC` resolving to 0x1b while the refusal read the raw word).
     pub fn name_of(name: &str) -> String {
         name.trim().to_lowercase()
     }
 
-    /// The bytes `name` means, or None for a name the table does not hold, never a guessed key (`keys.py:45-47`).
     pub fn key_bytes(name: &str) -> Option<&'static [u8]> {
         let name = name_of(name);
         KEYS.iter().find(|(k, _)| *k == name).map(|(_, bytes)| *bytes)
     }
 
-    /// Whether `name` ends or interrupts a turn, read through the same normalizer (`keys.py:50-52`).
     pub fn is_turn_ending(name: &str) -> bool {
         TURN_ENDING.contains(&name_of(name).as_str())
     }
@@ -5774,8 +5375,6 @@ pub mod keys {
         data.iter().map(|b| char::from(*b)).collect()
     }
 
-    /// Type raw key bytes into `handle` with no Enter appended (`keys.type_key`, `keys.py:61-64`): a key is the TUI's
-    /// own input, not a line typed into a draft.
     pub fn type_key(host: &dyn PaneHost, handle: &str, data: &[u8]) -> Result<(), HostError> {
         host.send(handle, &text_of(data), false)
     }
@@ -5811,6 +5410,7 @@ mod typing_tests {
         }
     }
 
+
     #[test]
     fn every_send_through_a_built_host_writes_its_typed_row() {
         let dir = std::env::temp_dir().join(format!("typing-{}", std::process::id()));
@@ -5829,12 +5429,59 @@ mod typing_tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// A Claude Code pane whose input box swallows the first `swallow` Enters typed after a line, as a lead seat's
-    /// did at 12-12 18:01:47Z: the line is drawn in the box, the Enter goes in, and the box still holds the line.
+    /// Gate-2 memory: `panetyped.jsonl` grew without bound; every send appends and nothing trimmed. The record keeps
+    /// its newest whole lines under `panetyped.ledger_max_bytes`, never fewer than its keep-lines floor.
+    #[test]
+    fn the_typed_record_trims_past_its_byte_cap() {
+        struct Capped(std::path::PathBuf);
+        impl Settings for Capped {
+            fn get(&self, key: &str) -> Result<serde_json::Value, String> {
+                match key {
+                    "seats.headless_state_root" => Ok(serde_json::json!(self.0.join("hl").to_string_lossy())),
+                    "panetyped.ledger_max_bytes" => Ok(serde_json::json!(524288)),
+                    _ => Err(format!("{key} is not set")),
+                }
+            }
+            fn typed_record(&self) -> Option<std::path::PathBuf> {
+                Some(self.0.clone())
+            }
+        }
+        let dir = std::env::temp_dir().join(format!("typing-trim-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        // ~360 B rows; 1600 seeds ≈ 576 KiB, over the 512 KiB cap (floor 512 lines ≈ 130 KiB never binds).
+        let path = fleetd_infra::panetyped::path(&dir);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let pad = "x".repeat(280);
+        let mut seeded = String::new();
+        for i in 0..1600 {
+            let row = serde_json::json!({"at": 1.0, "chars": 1, "digest": format!("d{i}"), "to": null, "via": format!("seed/{pad}")});
+            seeded.push_str(&row.to_string());
+            seeded.push('\n');
+        }
+        std::fs::write(&path, seeded).unwrap();
+        let host = host_of(&Capped(dir.clone()), "headless").unwrap();
+        for i in 0..4 {
+            let _ = host.send("term_1", &format!("trim probe {i}"), false);
+        }
+        let kept: Vec<String> = std::fs::read_to_string(&path).unwrap().lines().map(str::to_owned).collect();
+        let bytes: usize = kept.iter().map(|l| l.len() + 1).sum();
+        assert!(
+            bytes <= 524288 || kept.len() <= 512,
+            "panetyped.jsonl holds {bytes} B in {} lines past its 512 KiB cap (floor 512 lines)",
+            kept.len()
+        );
+        assert!(kept.iter().all(|l| serde_json::from_str::<serde_json::Value>(l).is_ok()), "a trim cut a line");
+        assert!(kept.last().unwrap().contains(&fleetd_infra::panetyped::digest("trim probe 3")), "the newest send must survive: {:?}", kept.last());
+        assert!(kept.iter().any(|l| l.contains("seed/")), "recent seeds must survive");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[derive(Default)]
     struct Pane2 {
         swallow: usize,
         boxless: bool,
+        /// The host draws the box bare whatever it holds and names its text as the draft (Orca), under a named session's rule.
+        composer: bool,
         /// The host's own receipt of the line, when it gives one (Orca's `--wait-submit`).
         receipt: Option<bool>,
         tails: std::sync::atomic::AtomicUsize,
@@ -5856,6 +5503,9 @@ mod typing_tests {
                 return Ok("$ cargo build\n   Compiling fleetd".into());
             }
             let rule = "\u{2500}".repeat(60);
+            if self.0.composer {
+                return Ok(format!("\u{25cf} done\n{rule} seat-a \u{2500}\n\u{276f}\n{rule}\n  opus | ~/dev"));
+            }
             let held = self.0.held.lock().unwrap().clone();
             // The box wraps a long line at 60 columns, continuation rows indented as Claude Code draws them.
             let chars: Vec<char> = held.chars().collect();
@@ -5881,12 +5531,17 @@ mod typing_tests {
             self.send(handle, text, true)?;
             Ok(self.0.receipt)
         }
+        fn reads_composer(&self) -> bool { self.0.composer }
+        fn draft(&self, _: &str) -> Option<Draft> {
+            let held = self.0.held.lock().unwrap().clone();
+            self.0.composer.then_some(Ok(if held.is_empty() { (held, DraftState::Missing) } else { (held, DraftState::String) }))
+        }
     }
 
     const REACH: &str = "[from beacons] [reach] row 3ab85e5ea64f in #seats from seat-events, 309s past chat.reach_s and not yet seen: @seat-a SEAT DEAF IN ITS TURN: seat-b has read Working with no live listener since 2026-12-12T17:26:07Z -- stay reachable with the fleet-side typed wake and `fleet chat wait --seat seat-a`";
 
     fn typing(pane: &std::sync::Arc<Pane2>, dir: &std::path::Path) -> Typing {
-        Typing { inner: Box::new(Shared(pane.clone())), global: dir.to_path_buf(), submit: Submit { settle_s: 0.001, enters: 1 }, questions: Vec::new() }
+        Typing { inner: Box::new(Shared(pane.clone())), global: dir.to_path_buf(), submit: Submit { settle_s: 0.001, enters: 1 }, questions: Vec::new(), ledger: fleetd_infra::panetyped::Cap::default() }
     }
 
     fn rows(dir: &std::path::Path) -> Vec<serde_json::Value> {
@@ -5907,6 +5562,21 @@ mod typing_tests {
         assert_eq!((rows[1]["via"].as_str(), rows[1]["submitted"].as_bool(), rows[1]["enters"].as_i64()), (Some("fake/submit"), Some(true), Some(1)));
         assert_eq!(rows[1]["proof"], serde_json::json!("screen"), "no receipt: the screen decided it");
         assert_eq!(rows[1]["digest"], rows[0]["digest"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The same stuck line where the host takes the box's text off the screen and names it as the draft, under a rule
+    /// that carries the session's name: every fleet seat in Orca. The screen alone shows an empty box.
+    #[test]
+    fn a_line_stuck_in_a_box_only_the_hosts_draft_names_gets_its_enter_too() {
+        let dir = std::env::temp_dir().join(format!("typing-draftbox-{}", std::process::id()));
+        for (swallow, submitted, enters) in [(0, true, 0), (1, true, 1), (9, false, 1)] {
+            let _ = std::fs::remove_dir_all(&dir);
+            let pane = std::sync::Arc::new(Pane2 { swallow, composer: true, ..Pane2::default() });
+            typing(&pane, &dir).send("term_1", REACH, true).unwrap();
+            let rows = rows(&dir);
+            assert_eq!((rows[1]["submitted"].as_bool(), rows[1]["enters"].as_i64()), (Some(submitted), Some(enters)), "{swallow} swallowed: {rows:?}");
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -5966,11 +5636,16 @@ mod typing_tests {
         let rule = "\u{2500}".repeat(40);
         let screen = |body: &str| format!("out\n{rule}\n{body}\n{rule}\n  footer");
         assert_eq!(holds_line(&screen("\u{276f}"), REACH), Some(false), "an empty box");
+        assert_eq!(holds_line(&format!("out\n{rule} seat-a \u{2500}\n\u{276f}\n{rule}\n  footer"), REACH), Some(false), "the box of a named session");
         assert_eq!(holds_line(&screen("\u{276f} [from beacons] [reach] row 3ab85e\n  5ea64f in #seats from"), REACH), Some(true), "a wrapped head");
         assert_eq!(holds_line(&screen("\u{276f} what does the owner think of this"), REACH), Some(false), "a person's text");
+        for word in ["in", "[from", "a"] {
+            assert!(REACH.contains(word));
+            assert_eq!(holds_line(&screen(&format!("\u{276f} {word}")), REACH), Some(false), "a person's first letters, also found in the line");
+        }
+        assert_eq!(holds_line(&screen("\u{276f} go on"), "go on"), Some(true), "a short line whole");
         assert_eq!(holds_line(&screen("\u{276f} [Pasted text #2 +14 lines]"), REACH), Some(true), "the harness's paste placeholder");
         assert_eq!(holds_line("\u{276f} no rule above", REACH), None, "no framed box");
-        // pi (fleet-rebuild-qwen, 12-12 18:52Z): its box is two rules over its footer, the typed rows between them.
         let pi = |body: &str| format!("pi output\n{rule}\n{body}\n{rule}\n~/dev/akapug (lane)\n\u{2191}59M \u{2193}327k 72.6%/216k (auto)  qwen3");
         assert_eq!(holds_line(&pi("[from beacons] [reach] row 3ab85e5ea64f in\n#seats from seat-events"), REACH), Some(true), "a pi box holding the line");
         assert_eq!(holds_line(&format!("pi output\n{rule}\n{rule}\n~/dev\n\u{2191}59M \u{2193}327k 72.6%/216k (auto)  qwen3"), REACH), Some(false), "an empty pi box");
@@ -6017,10 +5692,10 @@ mod typing_tests {
         fn typed_record(&self) -> Option<std::path::PathBuf> { Some(self.0.clone()) }
     }
 
-    /// THE GUARD (12-15 05:19Z-05:37Z): the account switch left four Claude seats at "This session belongs to another account",
-    /// and fleet typed its lines into them: each Enter took the option under the cursor ("Exit Claude Code" first). A send
-    /// into a pane at its CLI's own question writes zero bytes, through every door: the gated line, the notice-and-stash box
-    /// a person at the pane gets, the raw send, one key, and the conditional send.
+    /// THE GUARD: the account switch left four Claude seats at "This session belongs to another account", and fleet
+    /// typed its lines into them: each Enter took the option under the cursor ("Exit Claude Code" first). A send into a
+    /// pane at its CLI's own question writes zero bytes, through every door: the gated line, the raw send, one key, and
+    /// the conditional send.
     #[test]
     fn a_send_into_a_pane_at_its_clis_question_writes_zero_bytes() {
         use crate::cliprompt::tests::{CLAUDE_ACCOUNT, CLAUDE_ACCOUNT_COPY, CLAUDE_TRUST, CLAUDE_TRUST_NARROW};
@@ -6037,10 +5712,11 @@ mod typing_tests {
                 let mut sleep = |s: f64| clock.set(clock.get() + s);
                 let mut now = || clock.get();
                 let mut clock = BoxClock { sleep: &mut sleep, now: &mut now };
-                let line = gated.type_into_bounded("seat-x", "p", REACH, None, &mut clock, None);
+                let line = gated.type_into_bounded("seat-x", "p", REACH, &mut clock, None);
                 let (send, key, fold) = (host.send("p", REACH, true), keys::type_key(&host, "p", b"\x1b"), host.send_fold_input("p", 1, "", REACH, true));
                 assert_eq!(*keys.lock().unwrap(), Vec::<String>::new(), "{question}: a send went into the question ({drafts:?})");
-                assert!(matches!(&line, Typed::Held { why, .. } if why.contains(question)), "the line stays owed, the question named: {line:?}");
+                let owed = match &line { Typed::Held { why, .. } => why.contains(question), Typed::Present(_) => drafts.len() > 1, _ => false };
+                assert!(owed, "the line stays owed, the question named or a person typing at it: {line:?}");
                 for said in [send.map(|()| true), key.map(|()| true), fold] {
                     assert!(said.as_ref().is_err_and(|e| e.to_string().contains(question)), "{question}: {said:?}");
                 }

@@ -16,7 +16,7 @@ Fleet has two programs and a command line:
 
 1. Read `CONTRIBUTING.md` for the build and test commands. A checkout needs Rust (stable, tested with 1.100), Go 1.23 or later, a C compiler and git.
 2. Read `docs/fleet/NEW_AGENT_GUIDE.md` if you will run inside an installed Fleet: it explains seats, lanes, tasks and `fleet seat boot-brief`.
-3. `fleet --help` and `fab --help` list the commands by topic once you have installed Fleet. `sh scripts/install` builds and installs one from a source checkout and prints two lines to add to your shell profile.
+3. `fleet --help` and `fab --help` list the commands by topic once you have installed Fleet. `sh scripts/install` builds and installs one from a source checkout and prints three lines to add to your shell profile.
 
 ## Fix a small bug
 

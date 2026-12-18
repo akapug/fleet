@@ -1,9 +1,3 @@
-//! Duty 9's reach and review-wait clocks: the owner's Gate 4 Row 18 feature asks (PLAN.md "Owner feature asks for gen5",
-//! 11:00am PT: "stay reachable (every addressed row reaches the seat whole within chat.reach_s)"; 10:23-10:55am PT:
-//! "review-wait is a first-class state with a clock: a review ask past chat.review_reroute_s ... re-routes to a reviewer with
-//! free lanes ... with a visible queue position"). Built for gen5, not ported: gen3 has neither clock. First cut on
-//! lane/gen5-d9-chat-unified-1207 (65684f2662, owner_asks.rs), re-cut here onto main's chat.wait and owed index.
-//!
 //! READ. `chat.pending` answers, for the asks its caller sent, each review ask's wait (`review-waiting` or
 //! `review-overdue`, its age, its clock and its place in the reviewer's queue) and each addressed row past `chat.reach_s`
 //! that never reached its seat.
@@ -17,16 +11,6 @@
 //! act that went through is never repeated, across passes and restarts. The first pass a front ever runs (no latch file)
 //! takes what is already overdue as its baseline and acts on none of it: a new front never floods the fleet with its
 //! backlog. `0` turns either clock off.
-//!
-//! WHAT IS CHASED. Only a name the roster holds is a seat to reach: a mention of anything else (a machine sender such as
-//! `@auto-land`, a unit, a typo) is nobody to wake, and chasing it paged a lead every pass (12-11 05:19Z, row
-//! 459616ece203). A row older than `chat.reach_max_age_s` is chased by neither clock, and a meld's outcome that closed the meld
-//! ([DONE]) is news, not an ask (12-13 02:04Z, one 8 days old paged a lead); both stay owed and in `chat.pending`. A meld's [HOLD]
-//! turn is the poster's "still working" note, not an ask: the sweep leaves it alone, because typing it into a seat's pane reads
-//! as the owner speaking in the owner's name (12-15, task/13879: stale [HOLD] rows woke nobody, then `chat.reach_s` typed them
-//! into the recipient's pane as owner-authored); it stays owed and `chat.pending` still shows it, as it does an ancient row, and a
-//! [HOLD] that is also an act, a mention, a question or urgent still pages. A [YIELD] turn still reaches. A [reach] note is never chased itself: it names the unreached seat without an `@`, and a row of the
-//! sweep's own sender tagged [reach] is not eligible, so a note never begets a note about itself (05:24Z, bb6bfd053914).
 
 use crate::address;
 use crate::deafwake::SENDER;
@@ -108,8 +92,18 @@ fn is_review_ask(row: &Map<String, Value>) -> bool {
     if !ask_shaped {
         return false;
     }
+    if address::has_tag(&lead, "REVIEW") {
+        return true;
+    }
     let lower = text.to_ascii_lowercase();
-    ["[review]", "review", "xrev", "re-read", "reread", "cross-family read"].iter().any(|n| lower.contains(n))
+    [
+        "review ask", "xrev", "re-read", "reread", "re-review", "cross-family read", "please review",
+        "needs review", "needs a review", "needs your review", "review this", "review it", "review that",
+        "review my", "review our", "review lane", "review tip", "review pr", "review patch", "review diff",
+        "review the lane", "review the tip", "review the pr", "review the patch", "review the diff",
+    ]
+    .iter()
+    .any(|n| lower.contains(n))
 }
 
 fn reach_eligible(settings: &Settings, row: &Map<String, Value>) -> bool {
@@ -127,7 +121,7 @@ fn reach_eligible(settings: &Settings, row: &Map<String, Value>) -> bool {
     if closed_meld_outcome(text) {
         return false;
     }
-    !(address::declared_fyi(text) && !crate::needs_act::owner_rail(row, settings))
+    !(address::declared_fyi(text) && !crate::needs_act::owner_message(row, settings))
 }
 
 /// Whether the row is the outcome a meld closed on: an outcome block, ended by the meld's own [DONE].
@@ -197,10 +191,7 @@ fn mechanism_with(settings: &Settings, row: Option<&Map<String, Value>>, seat: &
     }
 }
 
-/// The `fleet seat state` verdict words a review never reroutes onto, lowercased: the seat is dead, in custody
-/// (archived, retired, parked), resting or walled (a rest, the wall door's own included, reads Paused), or cut off,
-/// so the ask would sit exactly as unanswered as on the seat it left. 12-12 22:06Z, beacons row 57716352: a reroute
-/// landed on agy-opus, "Gone - nothing is saved to resume", because the candidate list never read a seat state.
+/// The `fleet seat state` verdict words a review never reroutes onto, lowercased: the seat is dead, in custody (archived, retired, parked), resting or walled (a rest, the wall door's own included, reads Paused), or cut off, so the ask would sit exactly as unanswered as on the seat it left.
 const DEAD_VERDICTS: [&str; 9] = ["gone", "archived", "retired", "paused", "cut off", "asleep", "saved only", "crashed", "parked"];
 
 /// Whether `states` (canonical seat name -> its `fleet seat state` word) proves `name` a dead candidate. A seat no
@@ -323,12 +314,6 @@ fn read_with_roster(
                 if !reach_latched {
                     let eligible = *reach.get_or_insert_with(|| reach_eligible(settings, &owe.row));
                     if eligible && !reached_cached(store, owe, &shown, &mut seen_cache, &mut room_meta_cache) {
-                        // A meld HOLD turn is the poster's "still working" note, not an ask: the reach clock leaves it alone
-                        // rather than typing it whole into the seat's pane as owner-authored (task/13879, 12-15). `hold_row`
-                        // is the doorbell wake law's own reading (doorbell.rs), so a HOLD that is also an act, a mention, a
-                        // question or urgent still pages — the owner's "every addressed row reaches" holds; a [YIELD] turn
-                        // still reaches. Only the sweep acts, so only it passes a hold turn over; chat.pending (no latch)
-                        // still shows it, as it does an ancient row.
                         let hold = latched.is_some() && {
                             let names: Vec<String> = roster::aliases_for(store, &cf).into_iter().collect();
                             crate::deliverable::hold_row(settings, &owe.row, &names)
@@ -437,8 +422,6 @@ pub fn sweep(store: &ChatStore, settings: &Settings, root: &Path, now: f64, seam
             continue;
         }
         let (age, place) = (wait["age_s"].as_f64().unwrap_or(0.0) as i64, wait["queue_position"].as_u64().unwrap_or(1));
-        // One census walk a pass, paid only when a reroute is actually due and only for roster-eligible candidates:
-        // duty 2's verdict of those seats so a dead, rested or walled candidate is passed over (module doc, 12-12 row 57716352).
         let states = states.get_or_insert_with(|| {
             let due_pairs: Vec<(&str, &str, Option<String>)> = due_reviews
                 .iter()

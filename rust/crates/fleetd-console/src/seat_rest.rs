@@ -1,8 +1,4 @@
-//! The console's side of a seat's rest record: the ONE record `fleet seat rest` writes and the seats, wake and hooks
-//! readers read, at `fleetd_seats::lifecycle::rest_path` (`<global>/<seats.rest_dir>/<seat>.json`). gen3's owner door
-//! wrote it through the canonical writer (ownerweb.py `rest_seat` -> seats/rest.py `mark_ordered`), and so does this
-//! console (wake::rest::mark/end). gen5's console once kept its own `<global>/rest/` copy in another shape that no
-//! other reader saw; [`import_legacy`] moves any such record onto the one path once and sets the old folder aside.
+//! The console's side of a seat's rest record: the ONE record `fleet seat rest` writes and the seats, wake and hooks readers read, at `fleetd_seats::lifecycle::rest_path` (`<global>/<seats.rest_dir>/<seat>.json`).
 
 use fleetd_seats::lifecycle::{rest_dir, rest_path};
 use fleetd_seats::record::valid_name;

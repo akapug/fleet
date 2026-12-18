@@ -1,6 +1,3 @@
-//! Gen3 rail's seam-declare rung (archive `land/pushhook/scanners/{seamdeclare,seamceil}.py`).
-//! Judge paths and declarations from the index, not the worktree. The second commit's catalog row
-//! cites the first commit's SHA, so this door must not require it. No base-debt or skip switch.
 
 use super::git::{show, Repo};
 use std::collections::{BTreeMap, BTreeSet};
@@ -162,7 +159,7 @@ fn warning(err: &mut dyn Write, why: &str) {
     );
 }
 
-/// Native rung entry, not an installer or a profile switch. Unknown warns and returns zero, as in Gen3.
+/// Native rung entry, not an installer or a profile switch.
 pub(super) fn run_staged(repo: &Repo, err: &mut dyn Write) -> i32 {
     match staged_state(repo) {
         State::Ok => 0,

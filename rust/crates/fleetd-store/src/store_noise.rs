@@ -1,8 +1,3 @@
-//! Gen3 `fleetd/hooks/store/noise.py` + the `keyword_noise`/`corpus_profile` half of
-//! `fleetd/hooks/store/resolve.py` and `fleetd/hooks/store/write.py` it measures with, plus the
-//! premise attestation chain (`fleetd/hooks/premise/_chain.py`, `fleetd/hooks/premise/_common.py`,
-//! `fleetd/hooks/premise/_verify.py`) the corpus floor verifies seals through.
-//!
 //! `fleet store noise [--all] [--json]` — every keyword that is ONE COMMON WORD, the entries it
 //! drags in, and the per-drag cut line. Reads only; never writes.
 
@@ -24,7 +19,7 @@ const STEM_COMMON_FLOOR: usize = 4;
 const LONE_COMMON: f64 = 0.04;
 const NOISE_COMMON: f64 = 0.01;
 const DUP_TAG: &str = "prem:b2b:";
-const CORE_KEYS_GEN3: [&str; 11] = [
+const CORE_KEYS_PRIOR: [&str; 11] = [
     "v", "op", "premise_id", "root", "project", "digest", "ts", "source", "attest_by",
     "supersedes", "supersedes_record",
 ];
@@ -34,7 +29,6 @@ const ATTEST_KEYS: [&str; 11] = [
     "attest_receipt", "attest_supersedes_turn",
 ];
 
-/// gen3 `pk.slug(s, cap=60)` — the coverage/noise id slug (NOT store_model::slug).
 fn pk_slug(s: &str, cap: usize) -> String {
     let mut out = String::new();
     let mut prev_dash = false;
@@ -94,8 +88,6 @@ fn weak_shape(w: &str) -> bool {
     w.chars().count() <= 2 || !w.chars().any(|c| c.is_ascii_lowercase())
 }
 
-/// `_tokens`: `[a-z0-9][a-z0-9'-]*`-ish — gen3 freetext.dup_tokens with no stoplist is
-/// `re.findall(r"[^\W_]+", s.lower())`: runs of word chars minus underscore.
 fn tokens(s: &str) -> HashSet<String> {
     let low = s.to_lowercase();
     let mut out = HashSet::new();
@@ -162,8 +154,6 @@ fn records_from(data: &[u8]) -> Vec<Value> {
 }
 
 fn chain_records(state_root: &Path) -> Vec<Value> {
-    // fail-open-allow: gen3's chain read treats an absent or unreadable attest-chain.jsonl
-    // as an empty chain (every record then reads unattested), never a store failure.
     match fleetd_infra::fs::read_regular(&chain_path(state_root)) {
         Ok(data) => records_from(&data),
         Err(_) => Vec::new(),
@@ -210,17 +200,13 @@ fn payload_digest(payload: &str) -> &str {
 }
 
 fn frontmatter_of(path: &Path) -> Option<HashMap<String, String>> {
-    // fail-open-allow: gen3 reads the seal's attest_* claims off the loaded entry dict;
-    // an artifact unreadable here is one load_all could not have produced, so "no claims"
-    // is gen3's own unattested answer, not a hidden failure.
     let raw = fleetd_infra::fs::read_regular(path).ok()?;
     let raw = String::from_utf8(raw).ok()?;
     let (fm, _) = store_model::parse_frontmatter(&raw);
     Some(fm)
 }
 
-/// `_front(e, key)`: the entry field, else its frontmatter file. StoreEntry carries no attest_*
-/// fields, so every claim reads the artifact's frontmatter (gen3's fallback arm).
+/// `_front(e, key)`: the entry field, else its frontmatter file.
 fn front(_e: &StoreEntry, key: &str, fm: &HashMap<String, String>) -> String {
     fm.get(key).cloned().unwrap_or_default()
 }
@@ -275,7 +261,7 @@ fn verify_record(
             );
         }
         let mut core = Map::new();
-        for k in CORE_KEYS_GEN3 {
+        for k in CORE_KEYS_PRIOR {
             core.insert(
                 k.to_string(),
                 rec.get(k).cloned().unwrap_or(Value::String(String::new())),
@@ -325,8 +311,7 @@ fn verify_record(
     (false, format!("no native record {short} in the chain"))
 }
 
-/// `_record_expect(e, project)`: the hashed fields a valid record must commit. project=None here
-/// (corpus_profile verifies store-wide), matching gen3's `corpus_profile(cand)` call.
+/// `_record_expect(e, project)`: the hashed fields a valid record must commit.
 fn record_expect(e: &StoreEntry, fm: &HashMap<String, String>) -> HashMap<String, String> {
     let sup = front(e, "attest_supersedes_record", fm);
     let mut m = HashMap::new();
@@ -386,8 +371,6 @@ fn attest_verdict(
             "no native record hash recorded — a digest match alone is not verification".into(),
         );
     }
-    // verify_record cannot raise in this port (every lookup is total), matching the contained
-    // gen3 arm's intent.
     let (ok, detail) = verify_record(&rec, &record_expect(e, &fm), recs);
     if ok {
         ("verified".into(), detail)
@@ -726,8 +709,6 @@ fn noise_cut(e: &StoreEntry, word: &str, suffix: &str) -> String {
     )
 }
 
-/// The `keyword_noise` report as a serde Value — entry dicts serialize the way gen3's
-/// `json.dumps(report, default=str)` writes them (the fields noise reads plus the entry's own).
 fn entry_json(e: &StoreEntry) -> Value {
     json!({
         "id": e.id, "type": e.entry_type, "status": e.status,
@@ -839,8 +820,6 @@ pub fn cmd_noise(
                 if spare.len() == 1 { "needs" } else { "need" }
             ));
         }
-        // Lifecycle verbs infer cwd when this flag is absent; pin the report's lens even for the
-        // global inventory — gen3 spells it `*` (FLEET).
         let suffix = format!(
             " --project {}",
             crate::store_backup::quote(project.unwrap_or("*"))

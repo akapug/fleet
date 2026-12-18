@@ -1,20 +1,6 @@
-//! `fleet index cap [--budget-lines N] [--apply] [--project P]`: the MEMORY.md budget actuator (gen3 `fleetd/indexcap.py`,
-//! fleet-rebuild d343085b0f; moved there from gen 1's fleet/store/index.py).
-//!
 //! Demote (unlink) index link lines whose backing file is a live typed jit-resolvable store entry, oldest first, until the
 //! index is under budget. Lossless: the content stays reachable through inject, so unlinking a line only drops the
 //! projection's pointer. An always-class (pinned) or dormant line, and a line with no live typed backing, is never demoted.
-//!
-//! WHICH INDEX (gen3 11-30): every `projects/<slug>/memory` dir under the Claude config homes `door.hook_homes` names
-//! (fleetd_seats::home::config_homes, the same expansion every seat's harness reads), then the adopted dir: the user
-//! home's own `.claude/projects/<slug(user home)>/memory` (gen3 hooks/home.py `adopted_memory_dir`), or
-//! `FLEET_ADOPTED_DIR` when the front's own environment names one. A dir is counted once by its real path.
-//!
-//! The repeat is Unchanged by rule: `--apply` on an index that is missing, under budget, or with nothing safely demotable
-//! writes no file and says so, exit 0. `--apply` writes under gen3's sibling `<MEMORY.md>.lock`
-//! (fleetd_infra::fs::chain::lock, gen3 ledgerfile.locked), re-reads under it, records the removed lines and a two-phase
-//! RECEIPT.json under `<memory>/archive/index-cap-<pid>-<ns>/` before and after it replaces the index. gen3's fail-open
-//! journal event (`index.cap`) has no gen5 journal to go to and is not written.
 
 use fleetd_infra::duty::CliAnswer;
 use serde_json::{json, Value};
@@ -22,13 +8,10 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 pub const BUDGET_KEY: &str = "store.index_budget_lines";
-/// gen3 `INDEX_BUDGET_LINES`: the shipped default, answered when the setting does not read.
 pub const INDEX_BUDGET_LINES: i64 = 60;
 pub const USAGE: &str = "usage: fleet index cap [--budget-lines N] [--apply] [--project P]   (the MEMORY.md budget actuator: demote link lines whose backing entry stays jit-resolvable, lossless, oldest first; dry run unless --apply)";
-/// gen3 ledgerfile.DEFAULT_LOCK_WAIT_S: a lock an old holder keeps answers "not had", never a hang.
 const LOCK_WAIT: Duration = Duration::from_secs(30);
 
-/// One index's receipt (gen3 `_cap_one`'s dict).
 #[derive(Clone, Debug, Default)]
 pub struct Cap {
     pub path: PathBuf,
@@ -54,7 +37,6 @@ pub struct Estate<'a> {
 }
 
 impl Estate<'_> {
-    /// gen3 `memory_index_dirs`: each config home's project memory dirs, then the adopted dir, each once by real path.
     pub fn dirs(&self) -> Vec<PathBuf> {
         let mut out: Vec<PathBuf> = Vec::new();
         let mut seen: Vec<PathBuf> = Vec::new();
@@ -82,13 +64,10 @@ impl Estate<'_> {
     }
 }
 
-/// gen3 hooks/home.py `_slug_path`: '/' and every other character outside [A-Za-z0-9-] become '-'.
 pub fn slug_path(path: &str) -> String {
     path.chars().map(|c| if c.is_ascii_alphanumeric() || c == '-' { c } else { '-' }).collect()
 }
 
-/// gen3 `adopted_dir()`: `FLEET_ADOPTED_DIR` (or legacy `MELD_ADOPTED_DIR`), else the user home's own memory dir; the
-/// user home is the fleet home's parent (gen3 hooks/home.py `user_home`).
 pub fn adopted_dir(fleet_home: &Path, env: &dyn Fn(&str) -> Option<String>) -> PathBuf {
     if let Some(dir) = env("FLEET_ADOPTED_DIR").or_else(|| env("MELD_ADOPTED_DIR")).filter(|d| !d.is_empty()) {
         return PathBuf::from(dir);
@@ -97,7 +76,6 @@ pub fn adopted_dir(fleet_home: &Path, env: &dyn Fn(&str) -> Option<String>) -> P
     user.join(".claude").join("projects").join(slug_path(&user.to_string_lossy())).join("memory")
 }
 
-/// gen3 `_index_link_backing`: the backing .md file name in a markdown link line, else None.
 fn backing(line: &str) -> Option<String> {
     let mut rest = line;
     while let Some(at) = rest.find("](") {
@@ -118,7 +96,6 @@ fn read_text(path: &Path) -> Option<String> {
     String::from_utf8(fleetd_infra::fs::read_regular(path).ok()?).ok()
 }
 
-/// gen3 `_lines`: the fragment after a trailing newline is no row.
 fn lines_of(raw: &str) -> Vec<String> {
     let mut lines: Vec<String> = raw.split('\n').map(str::to_owned).collect();
     if lines.last().is_some_and(String::is_empty) {
@@ -132,7 +109,6 @@ fn recency(e: &fleetd_store::store_model::StoreEntry) -> f64 {
     fleetd_store::store_model::recency(raw)
 }
 
-/// gen3 `_cap_one`: cap the one MEMORY.md at `path`.
 pub fn cap_one(path: &Path, budget: i64, apply: bool, project: Option<&str>, estate: &Estate<'_>) -> Cap {
     let empty = Cap { path: path.to_path_buf(), budget, ..Cap::default() };
     let Some(raw) = read_text(path) else { return empty };
@@ -184,8 +160,6 @@ pub fn cap_one(path: &Path, budget: i64, apply: bool, project: Option<&str>, est
     cap
 }
 
-/// The archive record, then the index: PREPARED is durable before the index changes and claims no completed demotion;
-/// once MEMORY.md changes, the receipt is marked committed (gen3 `_cap_one`'s --apply tail).
 fn write_demotion(path: &Path, cur: &str, kept: &[String], removed: &[String], budget: i64) -> Result<PathBuf, String> {
     use fleetd_infra::fs::{replace_atomic, ReplaceOptions};
     let put = |at: &Path, bytes: &[u8]| replace_atomic(at, bytes, ReplaceOptions { mode: 0o600 }).map_err(|e| format!("{}: {e}", at.display()));
@@ -207,7 +181,6 @@ fn write_demotion(path: &Path, cur: &str, kept: &[String], removed: &[String], b
     Ok(net)
 }
 
-/// gen3 `_report`: one present index's lines; `label` names its dir when the estate holds more than one.
 fn report(one: &Cap, label: bool) -> Vec<String> {
     let mut out = Vec::new();
     if label {
@@ -226,12 +199,10 @@ fn report(one: &Cap, label: bool) -> Vec<String> {
     out
 }
 
-/// gen3 `Unchanged("fleet index cap --apply", why)`: the do-nothing answer, exit 0.
 fn unchanged(why: &str) -> CliAnswer {
     CliAnswer::out(0, vec![format!("fleet index cap --apply: already {why}: nothing was written and nobody was told")])
 }
 
-/// `fleet index cap ...` (gen3 `serve`): `args` are the words after `fleet index`.
 pub fn serve(args: &[String], budget_setting: Option<&Value>, estate: &Estate<'_>) -> CliAnswer {
     let mut args = args.to_vec();
     let mut project = None;
@@ -246,7 +217,6 @@ pub fn serve(args: &[String], budget_setting: Option<&Value>, estate: &Estate<'_
     if let Some((rc, said)) = fleetd_infra::argv::guard_tail("fleet index cap", rest, &["--apply"], &["--budget-lines"], "index cap [--budget-lines N] [--apply]") {
         return if rc == 0 { CliAnswer::out(0, vec![said]) } else { CliAnswer::refuse(rc, said) };
     }
-    // gen3 `_budget`: the setting, else the shipped 60; a value that does not read keeps the shipped budget.
     let mut budget = budget_setting.and_then(|v| v.as_i64().or_else(|| v.as_f64().map(|f| f as i64)).or_else(|| v.as_str()?.trim().parse().ok())).unwrap_or(INDEX_BUDGET_LINES);
     if let Some(j) = rest.iter().position(|a| a == "--budget-lines") {
         match rest.get(j + 1).and_then(|v| v.trim().parse::<i64>().ok()) {
@@ -317,7 +287,6 @@ pub fn answer(global: &Path, args: &[String]) -> CliAnswer {
         .and_then(|v| v.as_array().map(|a| a.iter().filter_map(Value::as_str).map(str::to_owned).collect()))
         .unwrap_or_default();
     let root = global.to_path_buf();
-    // gen3 `load_all(include_retired=False)`, read as gen5's heal door reads it: live and provisional, not expired.
     let entries = move |project: Option<&str>| {
         let now = fleetd_store::time::now();
         fleetd_store::store_model::load_all_rows(&root, project, now)

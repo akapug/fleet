@@ -1,19 +1,5 @@
-//! gen3 `fleetd/proxy429.py` `reading`: the short-window 429 count a seat's own proxy wrote, and the request count it is a
-//! rate OF. gen5's `familylanes::gone_activity` had the other half of the activity split (a seat with no live process is
-//! idle) and handed every other seat `None` with the reason `"no proxy request reading in gen5"`, so a spending seat could
-//! never read ACTIVE.
-//!
 //! THE COUNT IS A RATE WITH BOTH PARTS. "13 429s" is unreadable without "of 180 requests in 3 minutes": 13 of 180 is a
 //! different fleet from 13 of 13. A verdict here always carries `reached`, `requests` and the window.
-//!
-//! UNKNOWN, NEVER 0, WHEN THE LEDGER CANNOT ANSWER. A missing or unreadable ledger is UNKNOWN with the reason; a readable
-//! ledger with no request rows for the seat in the window is a measured `0 of 0`, and says so. A zero from an unread log is
-//! the failure gen3 wrote this reader against (`capacity board` printed UNKNOWN while a peer's hand read saw the number).
-//!
-//! THE LEDGER, NOT THE PROXY LOG. gen3 reads the proxy's own log (and its unit's journal, taking the larger of the two);
-//! gen5's proxy writes `proxy-usage.jsonl`, one row per request with `seat`, `at`/`ts` and a `fail` block. This reader
-//! counts that ledger's rows, so the number agrees with every other gen5 fold over the same file instead of being a second
-//! reader of a second source that disagrees with the first.
 //!
 //! COST. One streamed pass from a bisected offset (`fleetd_infra::tail::seek_since`), never the whole file: the ledger is
 //! gigabytes on the hub.
@@ -26,7 +12,6 @@ use std::path::Path;
 use serde_json::{json, Value};
 
 
-/// The proxy-usage ledger gen5's proxies write, relative to the state root.
 pub const LEDGER: &str = "proxy-usage.jsonl";
 
 /// The shape `familylanes::Activity` consumes: a seat's `(is it spending, why/what)` over one window.
@@ -35,7 +20,6 @@ pub type SeatActivity = BTreeMap<String, (Option<bool>, String)>;
 /// A reader over many seats in one pass: `familylanes::gone_activity` takes this, so the ledger is read once per round.
 pub type ProxyReader = Arc<dyn Fn(&[String], f64) -> SeatActivity + Send + Sync>;
 
-/// The window a reading covers when the caller names none: gen3's `proxy429.window_min` default.
 pub const DEFAULT_WINDOW_MIN: i64 = 3;
 
 /// How far back the reader will look for rows before it gives up and says UNKNOWN rather than reading a whole huge file.
@@ -59,60 +43,78 @@ struct WindowScan {
     seats: BTreeMap<String, SeatCounts>,
 }
 
-/// One streamed pass over `proxy-usage.jsonl` from the bisected window start, shared by `read`, `read_many` and
-/// `activity_of`.
+/// One streamed pass over `proxy-usage.jsonl` and its UTC daily segments from the bisected window start, shared by
+/// `read`, `read_many` and `activity_of`.
 fn scan_window(state_root: &Path, now: f64, window_min: i64) -> Result<WindowScan, String> {
     let (window_min, path) = (window_min.max(1), state_root.join(LEDGER));
     let window_s = (window_min as f64) * 60.0;
-    // Through fleetd-infra's opener, not std::fs: this is a state file, and the base crate owns carrying an unreadable
-    // entry as an answer instead of letting a substituted FIFO or symlink decide (`fail-open-reads`).
-    let mut file = match fleetd_infra::fs::open_no_follow(&path, std::fs::OpenOptions::new().read(true), true) {
-        Ok(f) => f,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Err(format!("{LEDGER} is not at {}", path.display())),
-        Err(e) => return Err(format!("{} does not read: {e}", path.display())),
-    };
-    let meta = file.metadata().map_err(|e| format!("{}: {e}", path.display()))?;
-    if !meta.is_file() { return Err(format!("{} is not a regular file", path.display())); }
-    let since = now - window_s;
-    // Bisect from the newest offset whose clock is at least `since`, so a gigabyte ledger costs a tail, not a scan.
-    let start = fleetd_infra::tail::seek_since(&mut file, meta.len(), since, 65_536, 64, row_ts)
-        .map_err(|e| format!("{}: {e}", path.display()))?;
-    if meta.len().saturating_sub(start) > SPAN_MAX_BYTES {
-        return Err(format!("{}: the last {}s reach back {} bytes, past the {SPAN_MAX_BYTES}-byte bound",
-                           path.display(), window_s as i64, meta.len() - start));
+    let segs = fleetd_infra::ledger_resume::segments(&path)
+        .map_err(|e| format!("{} does not read: {e}", path.display()))?;
+    if segs.is_empty() {
+        return Err(format!("{LEDGER} is not at {}", path.display()));
     }
-    // The bisection probes can move the cursor even when the chosen offset is zero.
-    file.seek(std::io::SeekFrom::Start(start)).map_err(|e| format!("{}: {e}", path.display()))?;
+    let since = now - window_s;
+    let floor_day = fleetd_infra::ledger_resume::utc_day(since);
+    let now_day = fleetd_infra::ledger_resume::utc_day(now);
+    let candidates: Vec<_> = segs
+        .iter()
+        .filter(|s| s.day.is_none_or(|d| d >= floor_day && d <= now_day))
+        .collect();
     let (mut unparsed, mut saw_read_rows, mut seats) = (0i64, false, BTreeMap::<String, SeatCounts>::new());
-    for line in BufReader::new(file).lines() {
-        let line = line.map_err(|e| format!("{}: {e}", path.display()))?;
-        if line.trim().is_empty() { continue; }
-        let Ok(row) = fleetd_infra::json::decode::<Value>(line.as_bytes()) else { unparsed += 1; continue; };
-        let Some(seat) = row["seat"].as_str() else { continue };
-        match row["kind"].as_str() {
-            Some("request") => {
-                let when = row["at"].as_f64().or_else(|| row["ts"].as_f64()).unwrap_or(0.0);
-                // The window's leading edge is inclusive (gen3 proxy429.py `_count` drops only `stamp < since`).
-                if when < since || when > now { continue; }
-                let e = seats.entry(seat.to_owned()).or_default();
-                e.requests += 1;
-                e.last_at = Some(e.last_at.map_or(when, |l| l.max(when)));
-                // `fail` is the HTTP response block, not a failure flag: a 200 row carries it too.
-                if row.get("fail").and_then(Value::as_object).and_then(|f| f.get("status_code")).and_then(Value::as_f64) == Some(429.0) {
-                    e.reached += 1;
+    let mut total_span = 0u64;
+    for seg in candidates {
+        // Through fleetd-infra's opener, not std::fs: this is a state file, and the base crate owns carrying an unreadable
+        // entry as an answer instead of letting a substituted FIFO or symlink decide (`fail-open-reads`).
+        let mut file = match fleetd_infra::fs::open_no_follow(&seg.path, std::fs::OpenOptions::new().read(true), true) {
+            Ok(f) => f,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(format!("{} does not read: {e}", seg.path.display())),
+        };
+        let meta = file.metadata().map_err(|e| format!("{}: {e}", seg.path.display()))?;
+        if !meta.is_file() { return Err(format!("{} is not a regular file", seg.path.display())); }
+        let start = if seg.day.is_none() || seg.day == Some(floor_day) {
+            // Bisect from the newest offset whose clock is at least `since`, so a gigabyte ledger costs a tail, not a scan.
+            fleetd_infra::tail::seek_since(&mut file, meta.len(), since, 65_536, 64, row_ts)
+                .map_err(|e| format!("{}: {e}", seg.path.display()))?
+        } else {
+            0
+        };
+        total_span = total_span.saturating_add(meta.len().saturating_sub(start));
+        if total_span > SPAN_MAX_BYTES {
+            return Err(format!("{}: the last {}s reach back {total_span} bytes, past the {SPAN_MAX_BYTES}-byte bound",
+                               seg.path.display(), window_s as i64));
+        }
+        // The bisection probes can move the cursor even when the chosen offset is zero.
+        file.seek(std::io::SeekFrom::Start(start)).map_err(|e| format!("{}: {e}", seg.path.display()))?;
+        for line in BufReader::new(file).lines() {
+            let line = line.map_err(|e| format!("{}: {e}", seg.path.display()))?;
+            if line.trim().is_empty() { continue; }
+            let Ok(row) = fleetd_infra::json::decode::<Value>(line.as_bytes()) else { unparsed += 1; continue; };
+            let Some(seat) = row["seat"].as_str() else { continue };
+            match row["kind"].as_str() {
+                Some("request") => {
+                    let when = row["at"].as_f64().or_else(|| row["ts"].as_f64()).unwrap_or(0.0);
+                    if when < since || when > now { continue; }
+                    let e = seats.entry(seat.to_owned()).or_default();
+                    e.requests += 1;
+                    e.last_at = Some(e.last_at.map_or(when, |l| l.max(when)));
+                    // `fail` is the HTTP response block, not a failure flag: a 200 row carries it too.
+                    if row.get("fail").and_then(Value::as_object).and_then(|f| f.get("status_code")).and_then(Value::as_f64) == Some(429.0) {
+                        e.reached += 1;
+                    }
                 }
+                Some("read") => {
+                    let when = row["ts"].as_f64().or_else(|| row["at"].as_f64()).unwrap_or(0.0);
+                    if when < since || when > now { continue; }
+                    saw_read_rows = true;
+                    let status = row["status"].as_str().unwrap_or("UNKNOWN").to_owned();
+                    let ok = status == "READ" || row["closed"].as_bool() == Some(true);
+                    let reason = row["reason"].as_str().filter(|r| !r.is_empty()).map(str::to_owned);
+                    let e = seats.entry(seat.to_owned()).or_default();
+                    if e.last_read.as_ref().is_none_or(|(prev, ..)| when >= *prev) { e.last_read = Some((when, ok, status, reason)); }
+                }
+                _ => {}
             }
-            Some("read") => {
-                let when = row["ts"].as_f64().or_else(|| row["at"].as_f64()).unwrap_or(0.0);
-                if when < since || when > now { continue; }
-                saw_read_rows = true;
-                let status = row["status"].as_str().unwrap_or("UNKNOWN").to_owned();
-                let ok = status == "READ" || row["closed"].as_bool() == Some(true);
-                let reason = row["reason"].as_str().filter(|r| !r.is_empty()).map(str::to_owned);
-                let e = seats.entry(seat.to_owned()).or_default();
-                if e.last_read.as_ref().is_none_or(|(prev, ..)| when >= *prev) { e.last_read = Some((when, ok, status, reason)); }
-            }
-            _ => {}
         }
     }
     Ok(WindowScan { window_min, window_s: window_s as i64, unparsed, saw_read_rows, seats })
@@ -183,7 +185,6 @@ pub fn read_many(state_root: &Path, seats: &[String], now: f64, window_min: i64)
     }).collect()
 }
 
-/// `N of M requests, 0.500%`, the one shape every verdict reads in (gen3's `rate_text` twin in `board.rs`).
 fn rate_text(reached: i64, requests: i64) -> String {
     if requests <= 0 { format!("{reached} of no requests") }
     else { format!("{reached} of {requests} requests, {:.3}%", 100.0 * reached as f64 / requests as f64) }
@@ -219,14 +220,6 @@ pub fn activity_of(state_root: &Path, seats: &[String], now: f64, window_min: i6
 }
 
 
-// -- each seat's last FINAL proxy answer (gen3 proxy429 `reading`'s `last_final`, `_last_final`, `_status`) ----------------
-//
-// The family line's WALLED clause (gen3 familylanes `walled`) reads it: a family whose every read seat's proxy last answered
-// 401/403 is the key refusing (owner 11-23: the Morph key, disabled 18:37Z, answered 401 to every request and its seats went
-// quiet). Read where gen3 reads it, the seat's proxy log (its sidecar folder by the meter's one rule, key429
-// `sidecar_directory`) and its unit's journal, through key429's classifier (`proxylog::answer`): never the proxy-usage
-// ledger above, which carries no gate or auth_unavailable reading. The file is read from its end, one 64 kB chunk at a time
-// up to `proxy429.tail_bytes`, until a FINAL answer shows; the journal only over `proxy429.window_min`.
 
 /// What a seat's proxy last answered.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -239,13 +232,10 @@ pub enum Last {
     Unread(String),
 }
 
-/// The upstream errors behind a proxy's `auth_unavailable` that are the key itself refused (gen3 `REFUSED_UPSTREAM`).
 const REFUSED_UPSTREAM: [&str; 9] = ["client_attestation_denied", " 401", " 403", "balance exhausted", "revoked", "disabled",
                                     "invalid api key", "Unauthorized", "Forbidden"];
 const CHUNK: u64 = 65_536;
 
-/// The status of one FINAL answer line (gen3 `_status`): the proxy's own `auth_unavailable` over a refused key reads 401; a
-/// gate's answer is fleet's own, never the key refusing, so it is no FINAL here.
 fn final_status(line: &str) -> Option<Option<u16>> {
     match crate::key429::proxylog::answer(line) {
         Some((crate::key429::proxylog::Kind::Final, status, _)) => Some(
@@ -259,9 +249,6 @@ fn newest<'a>(lines: impl Iterator<Item = &'a str>) -> Option<Option<u16>> {
     lines.filter_map(final_status).last()
 }
 
-/// The log's newest FINAL answer, read back from its end a chunk at a time up to `most` bytes (gen3 `_last_final` reads
-/// 64 kB; its window read reaches `proxy429.tail_bytes`), with the log's mtime: None when none is there, Err when the log
-/// does not read.
 fn file_last(path: &Path, most: u64) -> Result<(Option<Option<u16>>, f64), String> {
     let said = |e: std::io::Error| format!("proxy log {} did not read ({})", path.display(), crate::key429::proxylog::io_kind(&e));
     let mut f = fleetd_infra::fs::open_no_follow(path, std::fs::OpenOptions::new().read(true), true).map_err(said)?;
@@ -292,9 +279,6 @@ fn file_last(path: &Path, most: u64) -> Result<(Option<Option<u16>>, f64), Strin
     Ok((None, mtime))
 }
 
-/// Each seat's last FINAL proxy answer (gen3 `reading(seat)["last_final"]`), for `seats` over their register `records`.
-/// One `systemctl --user show` and one journalctl call for every proxy when `proxy429.journal` is on (key429's `Units`,
-/// `journal_entries`), never a process per seat.
 pub fn last_answers(root: &Path, s: &crate::settings::Settings, seats: &[(String, Option<&Value>)], now: f64) -> BTreeMap<String, Last> {
     last_answers_with(root, s, seats, now, crate::key429::proxylog::real_run())
 }
@@ -313,7 +297,6 @@ fn last_answers_with(
     let mut out = BTreeMap::new();
     let mut folders: BTreeMap<String, std::path::PathBuf> = BTreeMap::new();
     for (seat, rec) in seats {
-        // A seat with no record reads at the flat `<seats>/<seat>/` spelling, as gen3's `log_path` does.
         static NULL: Value = Value::Null;
         let rec = rec.unwrap_or(&NULL);
         let harness = rec["harness"].as_str().filter(|h| !h.is_empty());
@@ -329,7 +312,6 @@ fn last_answers_with(
         folders.insert(seat.clone(), folder);
     }
     let window = s.number("proxy429.window_min").unwrap_or(DEFAULT_WINDOW_MIN as f64).max(1.0) * 60.0;
-    // None: the journal is off (gen3 `proxy429.journal`), the file alone answers.
     let journal: Option<Result<BTreeMap<std::path::PathBuf, Vec<String>>, String>> = s.flag("proxy429.journal").then(|| {
         let dirs: Vec<std::path::PathBuf> = folders.values().cloned().collect();
         proxylog::Units::new(run.clone(), proxylog::unit_patterns(&s.words("proxyaddr.units")), false).of(&dirs, now)
@@ -341,9 +323,6 @@ fn last_answers_with(
     });
     for (seat, dir) in folders {
         let file = file_last(&dir.join(&log_name), most);
-        // gen3 `_scan`: the file and the journal are two readings of one proxy, and a FINAL answer the journal holds for the
-        // window is the newer. A journal that did not read leaves only a file that answered in the window standing: a quiet
-        // file beside an unread journal is UNKNOWN, never its stale last answer.
         let last = match (&journal, file) {
             (Some(Ok(j)), file) => match j.get(&dir).and_then(|lines| newest(lines.iter().map(String::as_str))) {
                 Some(got) => Last::Answer(got),
@@ -363,6 +342,47 @@ fn last_answers_with(
     out
 }
 
+
+/// The proxy-log width follower's reading of one seat over `proxy429.window_min`: the window's own request and 429 counts.
+/// `measured` when the ledger read and holds the seat's rows, `no_traffic` when it read cleanly and holds none, `unread`
+/// (why) when it could not answer.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Width {
+    Measured { errors: i64, calls: i64, window_s: i64, measured_at: f64 },
+    NoTraffic { window_s: i64 },
+    Unread(String),
+}
+
+/// Every seat's width follower reading in one ledger pass over `proxy-usage.jsonl`.
+pub fn widths(root: &Path, s: &crate::settings::Settings, seats: &[String], now: f64) -> BTreeMap<String, Width> {
+    let window_min = s.number("proxy429.window_min").unwrap_or(DEFAULT_WINDOW_MIN as f64).max(1.0) as i64;
+    let scan = match scan_window(root, now, window_min) {
+        Ok(s) => s,
+        Err(why) => return seats.iter().map(|seat| (seat.clone(), Width::Unread(why.clone()))).collect(),
+    };
+    seats.iter().map(|seat| {
+        let w = match scan.seats.get(seat) {
+            Some(c) if c.requests > 0 => Width::Measured { errors: c.reached, calls: c.requests, window_s: scan.window_s, measured_at: c.last_at.unwrap_or(now) },
+            Some(c) if c.requests == 0 && c.last_read.is_none() => Width::NoTraffic { window_s: scan.window_s },
+            Some(SeatCounts { last_read: Some((_, false, status, reason)), .. }) => Width::Unread(proxy_unread_why(status, reason.as_deref())),
+            _ => Width::NoTraffic { window_s: scan.window_s },
+        };
+        (seat.clone(), w)
+    }).collect()
+}
+
+/// The width follower's evidence for the board's `width_evidence` column: `{"state": "measured", "errors", "calls",
+/// "window_s", "measured_at"}` when measured, `{"state": "no_traffic", ...}` on a cleanly read empty window, and
+/// `{"state": "UNKNOWN", "why"}` when the ledger could not answer.
+pub fn width_evidence(width: &Width) -> Value {
+    match width {
+        Width::Measured { errors, calls, window_s, measured_at } =>
+            json!({"state": "measured", "errors": errors, "calls": calls, "window_s": window_s, "measured_at": measured_at}),
+        Width::NoTraffic { window_s } => json!({"state": "no_traffic", "errors": 0, "calls": 0, "window_s": window_s}),
+        Width::Unread(why) => json!({"state": "UNKNOWN", "why": why}),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -372,7 +392,7 @@ mod tests {
     fn temp_dir(tag: &str) -> PathBuf {
         static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let dir = std::env::temp_dir().join(format!(
-            "gen5-proxy429-unit-{tag}-{}-{}",
+            "current-proxy429-unit-{tag}-{}-{}",
             std::process::id(),
             N.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
         ));
@@ -456,6 +476,57 @@ mod tests {
             Some(Some(401)),
             "4-byte UTF-8 straddling 64 KiB boundary must preserve raw byte offset and find FINAL 401"
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn widths_reads_the_window_own_request_and_429_counts() {
+        let dir = temp_dir("widths");
+        let now = 1_800_000_000.0;
+        let window_min = 3i64;
+        let since = now - (window_min as f64) * 60.0;
+        // Three requests for seat-a in the window, one a 429; one older request outside the window.
+        let rows = [
+            json!({"v": 1, "kind": "request", "seat": "seat-a", "ts": now - 10.0, "at": now - 10.0, "fail": {"status_code": 200}}),
+            json!({"v": 1, "kind": "request", "seat": "seat-a", "ts": now - 20.0, "at": now - 20.0, "fail": {"status_code": 429}}),
+            json!({"v": 1, "kind": "request", "seat": "seat-a", "ts": now - 30.0, "at": now - 30.0, "fail": {"status_code": 200}}),
+            json!({"v": 1, "kind": "request", "seat": "seat-a", "ts": since - 3600.0, "at": since - 3600.0, "fail": {"status_code": 200}}),
+        ];
+        let mut text = String::new();
+        for r in &rows {
+            text.push_str(&fleetd_infra::json::encode_compact_sorted(r).unwrap());
+            text.push('\n');
+        }
+        std::fs::write(dir.join(LEDGER), &text).unwrap();
+        let s = crate::settings::Settings::load(&dir).unwrap();
+        let got = widths(&dir, &s, &["seat-a".to_owned()], now);
+        match got.get("seat-a") {
+            Some(Width::Measured { errors, calls, window_s, measured_at }) => {
+                assert_eq!(*errors, 1, "one 429 among the window's rows: {got:?}");
+                assert_eq!(*calls, 3, "the three in-window requests, the older one dropped: {got:?}");
+                assert_eq!(*window_s, window_min * 60, "window_s is the window in seconds");
+                assert!(*measured_at >= now - 30.0 && *measured_at <= now, "measured_at is the newest row's clock: {measured_at}");
+            }
+            other => panic!("seat-a must read measured, got {other:?}"),
+        }
+        let ev = width_evidence(got.get("seat-a").unwrap());
+        assert_eq!(ev["state"], json!("measured"));
+        assert_eq!(ev["errors"], json!(1));
+        assert_eq!(ev["calls"], json!(3));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn widths_says_unread_when_the_ledger_does_not_read() {
+        let dir = temp_dir("widths-unread");
+        let s = crate::settings::Settings::load(&dir).unwrap();
+        let got = widths(&dir, &s, &["seat-a".to_owned()], 1_800_000_000.0);
+        match got.get("seat-a") {
+            Some(Width::Unread(why)) => assert!(why.contains(LEDGER), "the reason names the ledger: {why}"),
+            other => panic!("an absent ledger must read Unread, got {other:?}"),
+        }
+        let ev = width_evidence(got.get("seat-a").unwrap());
+        assert_eq!(ev["state"], json!("UNKNOWN"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

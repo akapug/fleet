@@ -1,16 +1,6 @@
-//! The spawn door's capacity reading and its one line (gen3 fleetd/capacity.py `read` and `line`; facts `capacity.read`,
-//! `capacity.line`, `capacity.seat_record`, read by the kept rule rules/capacity_note.ts): the asking seat's running
-//! children and limit, its own pool's wall, its family's burn mode, its family's lanes against their budget, and the seats
-//! with room.
-//!
 //! The pools, the seats' free-slots memos and the modes ledger's last rows are read once per resident round (`Room`, held
 //! in `resident::Held`); the reading is computed from them at the call, with the call's now, and the running count is the
 //! census's for the calling session. Nothing is rescanned per call.
-//!
-//! The memos are gen3's (`stopguard-slots-<seat>.json`, fleetd/hooks/seatlive.py writes them at each hook event that can move
-//! a seat's count): no memo, a stale one or one over `capacity.slots_memo_max` reads UNKNOWN naming why, never 0. A seat
-//! row's liveness is not read in gen5 yet (gen3's resident outbound projection): `live` is null with why, so the spawn
-//! guard names no other seat, as gen3's reads with no liveness reader bound.
 
 use crate::capacity::Inputs;
 use crate::modes::{self, family_word, hours, RosterSeat, Spender};
@@ -18,16 +8,15 @@ use crate::pools::{read_pools, vendor_pools, Pool};
 use crate::settings::Settings;
 use crate::{orcaread, stated, tokencost, vendorread};
 use serde_json::{json, Map, Value};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::Duration;
 use fleetd_infra::json::truthy;
 
-/// gen3 seatlive MEMO_PREFIX and MEMO_VERSION: the memo file's name and the version every reader checks.
 pub const MEMO_PREFIX: &str = "stopguard-slots-";
 const MEMO_VERSION: i64 = 1;
-/// What the spawn line says in place of the pool paragraph (gen3 `SPAWN_POINTER`, the lead's words 2026-11-19).
+/// What the spawn line says in place of the pool paragraph.
 const SPAWN_POINTER: &str = "Pool readings are gauges with ages: `fleet capacity board`. What each family did in the last hour: \
                              `fleet q context-cost --hours 1`.";
 
@@ -49,10 +38,7 @@ pub struct Room {
     pub pools: Result<Vec<Pool>, String>,
     pub memos: Result<Vec<Memo>, (&'static str, String)>,
     pub prev: Result<BTreeMap<String, Value>, String>,
-    /// Seats proven gone by duty 2's process census (`NOT_RUNNING`, gen3 `_gone` / `3a14592de230`).
     pub gone: BTreeSet<String>,
-    /// A longtail layer (pane host, vendor meter, stated readings) that read nothing and says why: the board names each
-    /// in `unread`, so a layer that failed is never a clean absence (gen3 `_orca_rooms`' `why`).
     pub unread: Vec<String>,
 }
 
@@ -83,10 +69,6 @@ impl Room {
             Some(pre) => (pre.published_pools, Some(pre.agy_doc)),
             None => (read_pools(&s.path(root, "planner.pace_record"), now, bound("planner.pace_record_max_bytes"), max_age, Some(&reader)), None),
         };
-        // The one pool source the board and the modes read: the published record's pools plus the pane-host layer, the
-        // vendor meter merged OVER the pane host by name, and the stated readings merged over that (gen3 `_orca_rooms`
-        // :2283-2285, usagestated `merge_rooms`; `_pools`' `native + orca_rooms`). Each record and its staleness is read
-        // here, once; a layer that read nothing names itself in `unread`, never a clean absence.
         let pane = orcaread::pools(orcaread::load(root, s).as_ref(), s, now);
         let vendor = match vendorread::load(root, s) {
             Ok(record) => vendor_pools(record.as_ref(), None, now, max_age),
@@ -96,18 +78,11 @@ impl Room {
         let stated = match rows.is_empty() {
             true => Vec::new(),
             false => {
-                // The programmatic families the stated ledger stands in for are the published record's (gen3 `pools`'
-                // `programmatic`): a record that did not read names none, so every stated family reads as its own room.
                 let prog: Vec<String> = published.as_ref().map(|v| v.iter().map(|p| family_word(&p.family, s)).collect()).unwrap_or_default();
                 let most = s.number("usagestated.stand_in_max_age_s").unwrap_or(43_200.0);
                 stated::pools(&rows, now, &|fam| stated::covered_by(fam, &prog, s))
                     .into_iter()
                     .map(|mut sp| {
-                        // A stated pool stands in for a meter only while young: past the bound it reads expired, UNKNOWN
-                        // naming its age (gen3 fleetd/usagestated.py:527 `merge_rooms` let key429's 11-27 zai wall, its
-                        // reset passed so `_effective` read it refilled, stand in for the failed vendor meter at 9 days
-                        // old, and its 100% ended both zai seats' hard-reserve parks at 12-06 13:03:55Z). `from_room`
-                        // reads the expired flag as unread, so a stale stated room never displaces a published one.
                         if let Some(age) = sp["age_s"].as_f64().filter(|a| *a > most) {
                             sp["expired"] = json!(true);
                             sp["why"] = json!(format!("its newest stated reading is {} old, past usagestated.stand_in_max_age_s \
@@ -123,9 +98,6 @@ impl Room {
             Ok((pools, why)) => (Ok(pools), why),
             Err(why) => (Err(why), Vec::new()),
         };
-        // One pool per distinct agy login from the agy usage record (gen3 `_agy_account_rooms` over `native + orca_rooms`).
-        // A valid agy usage record still yields its account pools even if earlier layers (even-pace / longtail / vendor)
-        // have not written yet; the earlier assemble error stays recorded in `unread`.
         let agy_loaded = match shared_agy {
             Some(pre) => pre,
             None => crate::agymeter::load(root, s),
@@ -149,7 +121,6 @@ impl Room {
                 pools
             }
         };
-        // Each burst meter paced on its quota's weekly (gen3 `_burst_rooms` over `_agy_account_rooms`' rooms).
         let pools = pools.map(|p| crate::pools::burst_paced(p, s, now));
         unread.extend(stated_why.into_iter().filter(|w| !w.is_empty()));
         let prev = ledger(&s.path(root, "planner.modes_ledger"), bound("planner.modes_tail_bytes"), s);
@@ -178,20 +149,157 @@ impl Room {
     }
 }
 
-/// The modes ledger's last row per family, read from its tail: an absent ledger has none; any other failure is the
-/// ledger's, said.
-fn ledger(path: &Path, max_bytes: u64, s: &Settings) -> Result<BTreeMap<String, Value>, String> {
-    match fleetd_infra::fs::read_no_follow(path, max_bytes, true) {
-        Ok((tail, cut)) => modes::last_rows(&tail, cut, s).map_err(|e| format!("{} {e}", path.display())),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(BTreeMap::new()),
-        Err(e) => Err(format!("{} did not read ({e})", path.display())),
+const CACHE_RACY_S: f64 = 2.0;
+const LEDGER_CACHE_CAP: usize = 16;
+const MEMO_CACHE_CAP: usize = 512;
+type FileStamp = (u64, u64, u64, u32, i128, i128);
+type MemoCacheMap = HashMap<PathBuf, (FileStamp, u64, Memo)>;
+
+fn file_stat_settled(path: &Path) -> Option<(FileStamp, bool)> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let m = std::fs::symlink_metadata(path).ok()?;
+        if !m.is_file() {
+            return None;
+        }
+        let mtime_ns = i128::from(m.mtime()) * 1_000_000_000 + i128::from(m.mtime_nsec());
+        let ctime_ns = i128::from(m.ctime()) * 1_000_000_000 + i128::from(m.ctime_nsec());
+        let now = fleetd_infra::time::unix_now_ns().map_or(0.0, |ns| ns as f64 * 1e-9);
+        let changed = (m.mtime() as f64 + m.mtime_nsec() as f64 * 1e-9)
+            .max(m.ctime() as f64 + m.ctime_nsec() as f64 * 1e-9);
+        Some(((m.dev(), m.ino(), m.len(), m.mode(), mtime_ns, ctime_ns), now - changed >= CACHE_RACY_S))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        None
     }
 }
 
-/// Every memo in the state dir, each through the base crate's no-follow bounded read. A memo that does not read as a
-/// version-1 memo with a time makes the memos UNKNOWN naming it (gen3 skips it as no fresh memo:
-/// docs/divergences-pending.md); one gone between the listing and its read is no memo.
+/// Where one append-only ledger's whole read stands: the file it read (device, inode), the bytes consumed (whole lines
+/// only), and what the lines so far folded into, under the reader's `key` (a fold of other settings starts again).
+pub(crate) struct LineCursor<T> {
+    path: PathBuf,
+    key: String,
+    file: (u64, u64),
+    offset: u64,
+    /// The consumed bytes' first and last (up to FINGERPRINT each): a file rewritten in place keeps its inode, and only
+    /// these say the bytes the fold stands on are gone.
+    marks: (Vec<u8>, Vec<u8>),
+    state: T,
+}
+
+const FINGERPRINT: u64 = 256;
+
+/// `len` bytes of `f` at `at`, or None when they do not read.
+fn bytes_at(f: &mut std::fs::File, at: u64, len: u64) -> Option<Vec<u8>> {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut buf = vec![0u8; usize::try_from(len).ok()?];
+    f.seek(SeekFrom::Start(at)).ok()?;
+    f.read_exact(&mut buf).ok()?;
+    Some(buf)
+}
+
+/// The marks of the first `offset` bytes of `f`.
+fn marks(f: &mut std::fs::File, offset: u64) -> Option<(Vec<u8>, Vec<u8>)> {
+    let n = offset.min(FINGERPRINT);
+    Some((bytes_at(f, 0, n)?, bytes_at(f, offset - n, n)?))
+}
+
+/// An append-only ledger read WHOLE, cheaply: the first read in a process walks the file once in bounded chunks, and each
+/// later read folds only the lines appended since (a cursor per path in `cache`). A file replaced or cut short is read
+/// again from its start, and so is one rewritten in place (its consumed bytes' first and last no longer match). `fold` takes each whole line with the offset it ends at. -> the fold and the file's length;
+/// Ok(None) when the file is absent.
+pub(crate) fn fold_appended<T: Clone + Default>(cache: &Mutex<Vec<LineCursor<T>>>, path: &Path, key: &str,
+                                                fold: &mut dyn FnMut(&mut T, u64, &[u8])) -> Result<Option<(T, u64)>, String> {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut held = cache.lock().unwrap_or_else(|e| e.into_inner());
+    let at = held.iter().position(|c| c.path == path);
+    // fail-open-allow: an absent file is no rows (Ok(None)); any other failure is returned, said, and drops the cursor
+    let opened = fleetd_infra::fs::open_no_follow(path, std::fs::OpenOptions::new().read(true), true)
+        .and_then(|f| f.metadata().map(|m| (f, m)));
+    let (mut f, meta) = match opened {
+        Ok(got) => got,
+        Err(e) => {
+            if let Some(i) = at { held.remove(i); }
+            return match e.kind() {
+                std::io::ErrorKind::NotFound => Ok(None),
+                _ => Err(format!("{} did not read ({e})", path.display())),
+            };
+        }
+    };
+    if !meta.is_file() {
+        if let Some(i) = at { held.remove(i); }
+        return Err(format!("{} did not read (not a regular file)", path.display()));
+    }
+    #[cfg(unix)]
+    let file = { use std::os::unix::fs::MetadataExt; (meta.dev(), meta.ino()) };
+    #[cfg(not(unix))]
+    let file = (0, 0);
+    let len = meta.len();
+    let mut cur = match at.map(|i| held.remove(i)) {
+        Some(c) if c.file == file && c.key == key && c.offset <= len && marks(&mut f, c.offset).as_ref() == Some(&c.marks) => c,
+        _ => LineCursor { path: path.to_path_buf(), key: key.to_owned(), file, offset: 0, marks: Default::default(), state: T::default() },
+    };
+    if len > cur.offset {
+        f.seek(SeekFrom::Start(cur.offset)).map_err(|e| format!("{} did not read ({e})", path.display()))?;
+        let (mut rest, mut chunk) = (Vec::new(), vec![0u8; 1 << 20]);
+        let (mut pos, mut left) = (cur.offset, len - cur.offset);
+        while left > 0 {
+            let want = chunk.len().min(usize::try_from(left).unwrap_or(usize::MAX));
+            let n = f.read(&mut chunk[..want]).map_err(|e| format!("{} did not read ({e})", path.display()))?;
+            if n == 0 { break; }
+            left -= n as u64;
+            rest.extend_from_slice(&chunk[..n]);
+            // Whole lines only: a line the writer has not finished waits for its newline.
+            let Some(end) = rest.iter().rposition(|b| *b == b'\n') else { continue };
+            let mut line_end = pos;
+            for line in rest[..end].split(|b| *b == b'\n') {
+                line_end += line.len() as u64 + 1;
+                if !line.iter().all(u8::is_ascii_whitespace) {
+                    fold(&mut cur.state, line_end, line);
+                }
+            }
+            pos += end as u64 + 1;
+            rest.drain(..=end);
+        }
+        cur.offset = pos;
+        cur.marks = marks(&mut f, pos).ok_or_else(|| format!("{} did not read back", path.display()))?;
+    }
+    let state = cur.state.clone();
+    while held.len() >= LEDGER_CACHE_CAP { held.remove(0); }
+    held.push(cur);
+    Ok(Some((state, len)))
+}
+
+/// The modes ledger's last row per family, read WHOLE (`fold_appended`), so a family whose last row is old keeps
+/// it. A row that does not read could be a family's last: inside the trailing `planner.modes_tail_bytes` the holds
+/// are then UNKNOWN, never the row before it; an older one was outlived by the rows after it. An absent ledger has
+/// no rows; any other failure is the ledger's, said.
+fn ledger(path: &Path, tail_bytes: u64, s: &Settings) -> Result<BTreeMap<String, Value>, String> {
+    type Rows = (BTreeMap<String, Value>, Vec<(u64, String)>);
+    static CACHE: OnceLock<Mutex<Vec<LineCursor<Rows>>>> = OnceLock::new();
+    let key = s.words("capacity.provider_families").join("\n");
+    let got = fold_appended(CACHE.get_or_init(Default::default), path, &key, &mut |(rows, bad): &mut Rows, end, line| {
+        match fleetd_infra::json::decode::<Value>(line) {
+            Ok(mut row) => if let Some(fam) = row["family"].as_str().filter(|f| !f.is_empty()).map(|f| family_word(f, s)) {
+                row["family"] = json!(fam);
+                rows.insert(fam, row);
+            },
+            Err(e) => bad.push((end, e.to_string())),
+        }
+    })?;
+    let Some(((rows, bad), len)) = got else { return Ok(BTreeMap::new()) };
+    match bad.iter().rev().find(|(end, _)| len.saturating_sub(*end) < tail_bytes) {
+        Some((_, e)) => Err(format!("{} holds a row that does not read ({e})", path.display())),
+        None => Ok(rows),
+    }
+}
+
+/// Every memo in the state dir, each through the base crate's no-follow bounded read.
 fn memos(dir: &Path, s: &Settings) -> Result<Vec<Memo>, (&'static str, String)> {
+    static CACHE: OnceLock<Mutex<MemoCacheMap>> = OnceLock::new();
     let unread = |why: String| ("UNKNOWN", why);
     let listed = |e: std::io::Error| unread(format!("resident slots memos unreadable: {}", e.kind()));
     let mut names: Vec<(String, std::path::PathBuf)> = Vec::new();
@@ -209,32 +317,80 @@ fn memos(dir: &Path, s: &Settings) -> Result<Vec<Memo>, (&'static str, String)> 
     let max = s.number("planner.slots_memo_max_bytes").unwrap_or_default() as u64;
     let int = |v: &Value| v.as_i64().filter(|_| v.is_i64() || v.is_u64());
     let text = |v: &Value| v.as_str().filter(|t| !t.is_empty()).map(str::to_owned);
-    let mut out = Vec::new();
+    let cache = CACHE.get_or_init(Default::default);
+    let live_paths: BTreeSet<&Path> = names.iter().map(|(_, p)| p.as_path()).collect();
+    {
+        let mut held = cache.lock().unwrap_or_else(|e| e.into_inner());
+        held.retain(|p, _| p.parent() != Some(dir) || live_paths.contains(p.as_path()));
+    }
+    let mut out = Vec::with_capacity(names.len());
     for (name, path) in &names {
+        let before = file_stat_settled(path);
+        if let Some((stamp, true)) = before {
+            if stamp.2 <= max {
+                let held = cache.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some((cached_stamp, cached_max, memo)) = held.get(path) {
+                    if *cached_stamp == stamp && *cached_max == max {
+                        out.push(memo.clone());
+                        continue;
+                    }
+                }
+            }
+        }
         let bad = |why: String| unread(format!("resident slots memo {name} {why}"));
         let bytes = match fleetd_infra::fs::read_no_follow(path, max, false) {
             Ok((bytes, _)) => bytes,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(e) => return Err(bad(format!("did not read ({e})"))),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                cache.lock().unwrap_or_else(|e| e.into_inner()).remove(path);
+                continue;
+            }
+            Err(e) => {
+                cache.lock().unwrap_or_else(|e| e.into_inner()).remove(path);
+                return Err(bad(format!("did not read ({e})")));
+            }
         };
-        let doc: Value = fleetd_infra::json::decode(&bytes).map_err(|e| bad(format!("does not read ({e})")))?;
-        let at = doc["at"]
+        let doc: Value = match fleetd_infra::json::decode(&bytes) {
+            Ok(doc) => doc,
+            Err(e) => {
+                cache.lock().unwrap_or_else(|e| e.into_inner()).remove(path);
+                return Err(bad(format!("does not read ({e})")));
+            }
+        };
+        let Some(at) = doc["at"]
             .as_f64()
             .filter(|_| fleetd_infra::json::py_eq_int(doc.get("v"), MEMO_VERSION))
-            .ok_or_else(|| bad(format!("is not a version-{MEMO_VERSION} memo with a time")))?;
+        else {
+            cache.lock().unwrap_or_else(|e| e.into_inner()).remove(path);
+            return Err(bad(format!("is not a version-{MEMO_VERSION} memo with a time")));
+        };
         let stem = &name[MEMO_PREFIX.len()..name.len() - ".json".len()];
-        out.push(Memo { name: text(&doc["seat"]).unwrap_or_else(|| stem.to_owned()), family: text(&doc["family"]),
-                        project: text(&doc["project"]), free: int(&doc["free"]), running: int(&doc["running"]),
-                        cap: doc["effective"].clone(), at });
+        let memo = Memo {
+            name: text(&doc["seat"]).unwrap_or_else(|| stem.to_owned()),
+            family: text(&doc["family"]),
+            project: text(&doc["project"]),
+            free: int(&doc["free"]),
+            running: int(&doc["running"]),
+            cap: doc["effective"].clone(),
+            at,
+        };
+        if let Some((stamp, true)) = before {
+            if file_stat_settled(path).is_some_and(|(after, settled)| settled && after == stamp) {
+                let mut held = cache.lock().unwrap_or_else(|e| e.into_inner());
+                if held.len() >= MEMO_CACHE_CAP && !held.contains_key(path) {
+                    held.clear();
+                }
+                held.insert(path.clone(), (stamp, max, memo.clone()));
+            } else {
+                cache.lock().unwrap_or_else(|e| e.into_inner()).remove(path);
+            }
+        } else {
+            cache.lock().unwrap_or_else(|e| e.into_inner()).remove(path);
+        }
+        out.push(memo);
     }
     Ok(out)
 }
 
-/// The family a seat is counted in, from its register record (gen3 `model_family`): its upstream model matched against its
-/// provider card's per-minute families, else its record family (a native Claude harness is `anthropic`) through
-/// `capacity.provider_families`.
-/// None where the record names none (no provider, no card); a card that is there and does not read is UNKNOWN, said.
-/// `cards` holds each provider card this look already read: a look reads one card once, however many seats name it.
 fn model_family(record: &Value, root: &Path, s: &Settings, cards: &Cards) -> Result<Option<String>, String> {
     if let Some(model) = record["upstream_model"].as_str().filter(|m| !m.is_empty()) {
         let Some(provider) = record["provider"].as_str().filter(|p| !p.is_empty() && !p.contains('/') && !p.starts_with('.')) else {
@@ -245,15 +401,12 @@ fn model_family(record: &Value, root: &Path, s: &Settings, cards: &Cards) -> Res
             let max = s.number("planpace.record_max_bytes").unwrap_or_default() as u64;
             crate::pace::card_families(&root.join("providers").join(provider).join("config.json"), max)
         });
-        return card.clone().map(|card| card.map(|card| crate::pace::family_of(model, &card)));
+        return card.clone().map(|card| card.map(|card| crate::pace::model_family(model, &card)));
     }
     let native = record["harness"].as_str() == s.get("seats.native_harness").as_str();
     Ok(record["family"].as_str().filter(|f| !f.is_empty()).or(native.then_some("anthropic")).map(|f| family_word(f, s)))
 }
 
-/// One seat's family from its record, for a verb that asks one seat rather than a look (gen3 capboard `seat_family`'s
-/// first key): the record's upstream model against its provider card, else its record family through
-/// `capacity.provider_families` (`model_family` above, over a cards map of its own).
 pub fn seat_family(record: &Value, root: &Path, s: &Settings) -> Result<Option<String>, String> {
     model_family(record, root, s, &Mutex::new(BTreeMap::new()))
 }
@@ -293,9 +446,6 @@ pub fn read_with(inputs: &Inputs, room: &Room, root: &Path, seat: &str, census: 
     Value::Object(out)
 }
 
-/// The burn modes one look reads for every seat's reading (gen3 da853bb65a6d, `publish_native_all`'s modes_doc): the room's
-/// fresh memos, the spend roster and the spenders folded once. None when the settings did not read (each seat's `read`
-/// then says so itself).
 pub fn look_modes(inputs: &Inputs, room: &Room, now: f64) -> Option<BTreeMap<String, modes::Mode>> {
     let s = inputs.settings.as_ref().ok()?;
     let fresh = room.fresh(s, now);
@@ -327,10 +477,6 @@ fn read_modes(root: &Path, now: f64, switching: bool) -> Result<BTreeMap<String,
     look_modes(&inputs, &room, now).ok_or_else(|| format!("settings unread ({})", inputs.settings.as_ref().err().cloned().unwrap_or_default()))
 }
 
-/// What one look reads ONCE for every seat it publishes (12-07, gen5 memory P0: the live `native-capacity` writer spent
-/// 2.3 CPU-s and read 9 MB a look over 108 seats, re-reading the token-cost record and re-folding the roster, the seats'
-/// room and the modes in every seat's reading, then dropping them): the fresh memos, the burn modes (gen3 da853bb65a6d)
-/// and the provider cards the seats' families are read from.
 struct Look<'a> {
     inputs: &'a Inputs,
     room: &'a Room,
@@ -393,8 +539,6 @@ impl<'a> Look<'a> {
     }
 }
 
-/// The burn modes a recording reader judges from one round's records (gen3 `modes(record=True)` over `_seats_room`): the
-/// fresh memos' spenders and the register's roster, as `read` counts them, against `prev` with the reader's `unread` clock.
 pub(crate) fn judge(inputs: &Inputs, room: &Room, prev: Result<&BTreeMap<String, Value>, &str>, unread: &mut BTreeMap<String, f64>,
                     s: &Settings, now: f64) -> BTreeMap<String, modes::Mode> {
     let fresh = room.fresh(s, now);
@@ -405,16 +549,12 @@ pub(crate) fn judge(inputs: &Inputs, room: &Room, prev: Result<&BTreeMap<String,
     modes::judge(pools, &spenders, roster.as_deref(), prev, &inputs.budgets, s, now, Some(unread))
 }
 
-/// Token-cost conclusion read from the bound global root (gen3 `capacity._tokens`, 4cf1a9cfd1bd).
 fn tokens_of(root: &Path, s: &Settings, now: f64) -> Value {
     let home = json!({"global_dir": root.to_string_lossy()});
     let max_bytes = s.number("planner.pace_record_max_bytes").unwrap_or(4_194_304.0) as u64;
     tokencost::read_home(&home, now, max_bytes.max(1 << 20), Some(&tokencost::setting_of(s)))
 }
 
-/// gen3 `_refused_of`: why the seat's own register record says it is refused now, a wall park that has not ended (duty 2's
-/// custody check, fleetd_seats::lifecycle). A park whose custody does not validate refuses nothing here (gen3's action:
-/// nothing is walled on a guess); duty 2's own door holds that seat.
 pub fn refused_of(inputs: &Inputs, seat: &str) -> Option<String> {
     let record = inputs.register.as_ref().ok()?.get(seat)?.record.as_ref()?;
     fleetd_seats::lifecycle::admission_reason(record).ok().flatten()
@@ -426,9 +566,6 @@ pub fn spenders<'a>(memos: &[&'a Memo], refused: &'a [Option<String>]) -> Vec<Sp
                                                        running: m.running, refused: r.as_deref() }).collect()
 }
 
-/// Positive spend evidence from one seat's register record (gen3 `_spend_evidence`, `_agy_account`): an open wall park,
-/// `desired_down`, proven Antigravity model group, and the agy account its `agent_cmd` runs on. An unread or errored
-/// record proves nothing.
 fn spend_evidence(record: Option<&Value>, family: Option<&str>, s: &Settings) -> (bool, bool, Option<String>, Option<String>) {
     let Some(rec) = record.filter(|r| r.is_object() && !r.get("error").is_some_and(truthy)) else {
         return (false, false, None, None);
@@ -453,9 +590,6 @@ fn spend_evidence(record: Option<&Value>, family: Option<&str>, s: &Settings) ->
     (parked, down, group, account)
 }
 
-/// The seats the spent-pools binding asks the process census about (gen3 3a14592de230 `_gone`): every register seat and
-/// every memo's seat, when `capacity.bind_only_spent_pools` holds over a several-pool family; none otherwise. The resident
-/// and the board ask the same set, so both judge a family's binding pool on the same proof of who is gone.
 pub(crate) fn roster_asks(inputs: &Inputs, room: &Room, s: &Settings) -> BTreeSet<String> {
     let mut ask = BTreeSet::new();
     if s.flag("capacity.bind_only_spent_pools") && room.pools.as_ref().is_ok_and(|p| modes::has_multi_pool(p, s)) {
@@ -469,13 +603,7 @@ pub(crate) fn roster_asks(inputs: &Inputs, room: &Room, s: &Settings) -> BTreeSe
     ask
 }
 
-/// The seats a process census's answers prove gone (`NOT_RUNNING`); any other word, or an answer that did not read,
-/// proves nothing.
-/// One seat's liveness for its row, from duty 2's own verdict word (never a second reader), meaning the one thing the
-/// spawn guard needs: can this seat take work? True only for the words that say yes (Working, Listening); false for every
-/// other word duty 2 names, each with the word as why (Gone, Crashed, Asleep, Saved only, Retired, Archived, Unattended,
-/// Parked, Paused, Frozen, Cut off, Not listening, Stuck); null for Unknown and for a verdict that did not read, so an
-/// unread seat is never handed work as if it were live (reviewer 12-16, task/13687).
+/// The seats a process census's answers prove gone (`NOT_RUNNING`); any other word, or an answer that did not read, proves nothing.
 fn live_of(answers: &BTreeMap<String, Result<String, String>>, seat: &str) -> (Value, Value) {
     // The words that mean the seat can take a spawn, exactly as fleetd-seats' state words spell them (state::WORKING,
     // state::LISTENING), read case-insensitively.
@@ -496,9 +624,6 @@ pub(crate) fn proven_gone(answers: BTreeMap<String, Result<String, String>>) -> 
     answers.into_iter().filter(|(_, word)| word.as_deref() == Ok(fleetd_seats::lifecycle::NOT_RUNNING)).map(|(seat, _)| seat).collect()
 }
 
-/// Every seat that could spend a pool, whatever its memo's age (gen3 `_spend_roster`, 6365a13584d7 + c91801772739):
-/// union of register members and all memos, filling missing register family/project from the memo without displacing
-/// known register values. None when membership or memos did not read.
 pub(crate) fn spend_roster(inputs: &Inputs, room: &Room, s: &Settings) -> Option<Vec<RosterSeat>> {
     let register = inputs.register.as_ref().ok()?;
     let all_memos = room.memos.as_ref().ok()?;
@@ -532,8 +657,6 @@ fn room_json(p: &Pool) -> Value {
            "pace_reset_h": p.pace_reset_h, "act": p.spent.then_some("spent"), "says": p.says})
 }
 
-/// The pools the asking seat itself draws: those whose family word is its family's (gen3 `_own`), preferring the
-/// account/naming-bound Antigravity pool when the seat is Antigravity (af9cd18e3594).
 fn own_pools(inputs: &Inputs, pools: &[Pool], seat: &str, s: &Settings) -> Value {
     let Ok(family) = inputs.family_of(seat) else { return Value::Null };
     let want = family_word(&family, s);
@@ -564,7 +687,6 @@ fn own_pools(inputs: &Inputs, pools: &[Pool], seat: &str, s: &Settings) -> Value
     json!({"kind": "pools", "family": want, "rooms": mine})
 }
 
-/// `your pool is at its wall: codex pool spent, next reset 5.0h`, or None (gen3 `wall_text`).
 pub(crate) fn wall(reading: &Value) -> Option<String> {
     let spent: Vec<String> = reading["own"]["rooms"]
         .as_array()?
@@ -578,8 +700,6 @@ pub(crate) fn wall(reading: &Value) -> Option<String> {
     (!spent.is_empty()).then(|| format!("your pool is at its wall: {}", spent.join("; ")))
 }
 
-/// `capacity.line(reading)`: the count and the limit, the seat's own pool only at its wall, its family's burn mode while it
-/// constrains, and where the pool readings are (gen3 `line(reading, spawning=True)`). It refuses nothing.
 pub fn line(reading: &Value) -> String {
     line_with_wall(reading, wall(reading).as_deref())
 }
@@ -609,7 +729,6 @@ pub(crate) fn line_with_wall(reading: &Value, wall: Option<&str>) -> String {
     format!("{head}{wall}{mode}. {SPAWN_POINTER}")
 }
 
-// -- native capacity publication (gen3 2ea800a560cd, 7c85c255022b, 4015e3ecc9a6) -------------------------------------------
 
 pub const NATIVE_SHARED_FILE: &str = "native-capacity-shared.json";
 const NATIVE_CAPACITY_MAX: u64 = 4 << 20;
@@ -624,7 +743,6 @@ pub fn native_snapshot_path(seat: &str, out_dir: &Path) -> Result<PathBuf, Strin
     Ok(out_dir.join(format!("native-capacity-{}.json", &fleetd_infra::crypto::sha256_hex(seat.as_bytes())[..24])))
 }
 
-/// Every seat that can spawn (gen3 `subagent_cap.spawn_seats`, 2ea800a560cd): register seats union chat roster seats.
 pub fn spawn_seats(inputs: &Inputs, chat_dir: Option<&Path>) -> Vec<String> {
     let mut names = BTreeSet::new();
     if let Ok(reg) = &inputs.register { names.extend(reg.keys().cloned()); }
@@ -635,8 +753,6 @@ pub fn spawn_seats(inputs: &Inputs, chat_dir: Option<&Path>) -> Vec<String> {
     names.into_iter().collect()
 }
 
-/// The chat store a call reads: the one the front bound, else gen3's default beneath the state root
-/// (`<state root>/<fleetd.chat_dir>`, default `chat`, fleetd/chatread/_home.py:144-149).
 pub(crate) fn chat_dir(bound: Option<&Path>, state_root: &Path) -> PathBuf {
     bound.map_or_else(|| state_root.join("chat"), Path::to_path_buf)
 }
@@ -649,10 +765,6 @@ pub(crate) fn roster_max(s: &Settings) -> u64 {
 /// The roster bound when no settings read (the shipped `planner.roster_max_bytes`' order, 1 MiB).
 const ROSTER_MAX_UNSET: u64 = 1 << 20;
 
-/// The chat roster's rows by seat (gen3 fleetd/chatread/roster.py `_parse`, read through `roster_checked`): a missing file
-/// is a proven empty roster; an unreadable, over-bound, malformed or wrong-shaped one is a failed read, which a caller says
-/// is UNKNOWN, never an empty fleet. The one roster reader this duty has: the board's seat list, the spawn seats and the
-/// free-slots memo's project all read it.
 pub fn roster_rows(chat_dir: &Path, max_bytes: u64) -> Result<Map<String, Value>, String> {
     let path = chat_dir.join(".roster.json");
     let said = |e: &dyn std::fmt::Display| format!("{}: {e}", path.display());
@@ -714,11 +826,7 @@ fn shared_half(fresh: &Result<Vec<&Memo>, (&'static str, String)>, inputs: &Inpu
     json!({"pools": pools, "seats_room": seats_room, "hub": {}, "tokens": tokens_of(root, s, now)})
 }
 
-/// What this process last wrote (or last read back unchanged) at each native capacity path: the file's identity then
-/// (device, inode, size, mtime, ctime), its `at` and `seq`, and a digest of the rest. While the file still has that
-/// identity a look compares against this instead of reading the file back (12-07, gen5 memory P0: the live writer read every
-/// unchanged seat file back on every look). A file anything else replaced or touched has another identity and is read as
-/// before. It holds only the paths of each out dir's latest look.
+/// What this process last wrote (or last read back unchanged) at each native capacity path: the file's identity then (device, inode, size, mtime, ctime), its `at` and `seq`, and a digest of the rest.
 struct Written { id: FileId, at: f64, seq: i64, digest: String }
 type FileId = (u64, u64, u64, i64, i64, i64, i64);
 static WRITTEN: Mutex<BTreeMap<PathBuf, Written>> = Mutex::new(BTreeMap::new());
@@ -733,9 +841,6 @@ fn written() -> std::sync::MutexGuard<'static, BTreeMap<PathBuf, Written>> {
     WRITTEN.lock().unwrap_or_else(|p| p.into_inner())
 }
 
-/// Write `doc` stamped with `(at, seq)` unless `existing.seq > seq` (4015e3ec: same-seq change IS written) or content
-/// (ignoring `at`, `seq`) is unchanged and younger than `max_age_s / 2` (7c85c255). The existing file is read back only
-/// when it is not the one this process last saw there (`WRITTEN`).
 fn publish_doc(path: &Path, doc: &Map<String, Value>, now: f64, seq: i64, max_age_s: f64) -> Result<bool, String> {
     // The look's burn-modes evaluation count is a stamp like at and seq (it moves on every look), so an unchanged look
     // still writes nothing.
@@ -782,9 +887,6 @@ fn publish_doc(path: &Path, doc: &Map<String, Value>, now: f64, seq: i64, max_ag
     Ok(true)
 }
 
-/// Publish one shared file plus one small file per spawning seat over ONE look (`Look`: 2ea800a5 + 7c85c255 + 4015e3ec,
-/// gen3 da853bb65a6d): the seat-independent half and the token-cost record are read once, each seat's file holds its own
-/// half only, and an unchanged file is neither read back nor rewritten.
 #[allow(clippy::too_many_arguments)]
 pub fn publish_native_all(inputs: &Inputs, room: &Room, root: &Path, seats: &[String], now: f64, out_dir: &Path,
                           max_age_s: f64, seq: Option<i64>) -> Result<BTreeMap<String, PathBuf>, String> {
@@ -793,9 +895,6 @@ pub fn publish_native_all(inputs: &Inputs, room: &Room, root: &Path, seats: &[St
     for seat in &seats { paths.insert((*seat).clone(), native_snapshot_path(seat, out_dir)?); }
     if seats.is_empty() { return Ok(paths); }
     let seq = seq.unwrap_or((now * 1_000_000.0) as i64);
-    // ONE burn-modes reading per look, not one per seat (gen3 da853bb65a6d, 12-04 on the live front: a look over 57 spawning
-    // seats spent 10.2 of its 10.9 CPU-s recomputing the modes in every seat's family_lanes, and the native capacity writer
-    // held 38% of a core on the 30 s look clock).
     let look = inputs.settings.as_ref().ok().map(|s| Look::new(inputs, room, root, s, now, None));
     let shared = match &look {
         Some(look) => look.shared(now),
@@ -803,8 +902,6 @@ pub fn publish_native_all(inputs: &Inputs, room: &Room, root: &Path, seats: &[St
     };
     let mut sdoc = Map::from_iter([("v".into(), json!(1)), ("max_age_s".into(), json!(max_age_s))]);
     for k in SHARED_KEYS { sdoc.insert(k.into(), shared[k].clone()); }
-    // The burn-modes evaluations this process has made, stamped on the shared half: the count a look's cost is read by
-    // (gen3 da853bb65a6d: one evaluation per look, never one per seat).
     sdoc.insert("modes_evaluations".into(), json!(modes::evaluations()));
     let shared_path = native_shared_path(out_dir);
     publish_doc(&shared_path, &sdoc, now, seq, max_age_s)?;
@@ -839,7 +936,6 @@ fn read_fresh_native_doc(path: &Path, now: f64) -> Result<Map<String, Value>, St
     Ok(doc)
 }
 
-/// Merge a seat's native capacity file with the shared half (7c85c255 + 4015e3ec); defers (`Err`) on missing/stale half.
 pub fn read_native_capacity(out_dir: &Path, seat: &str, now: f64) -> Result<Value, String> {
     let published = read_fresh_native_doc(&native_snapshot_path(seat, out_dir)?, now)?;
     let shared = read_fresh_native_doc(&native_shared_path(out_dir), now)?;
@@ -852,11 +948,13 @@ pub fn read_native_capacity(out_dir: &Path, seat: &str, now: f64) -> Result<Valu
 }
 
 type NativeJob = Box<dyn FnOnce() + Send>;
-struct WriterState { job: Option<NativeJob>, busy: bool, running: bool }
-
-/// Test seam (task/13855): the next writer spawn fails once, so the caller-visible spawn-error path is exercised.
-#[cfg(test)]
-static FAIL_NEXT_WRITER_SPAWN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+struct WriterState {
+    job: Option<NativeJob>,
+    busy: bool,
+    running: bool,
+    #[cfg(test)]
+    fail_next_spawn: bool,
+}
 
 struct WriterRunningGuard(Arc<(Mutex<WriterState>, Condvar)>);
 
@@ -870,7 +968,6 @@ impl Drop for WriterRunningGuard {
     }
 }
 
-/// Ordered latest-wins off-lock writer for native capacity snapshots (gen3 `_NativeWriter`, 7c85c255022b).
 #[derive(Clone)]
 pub struct NativeWriter { inner: Arc<(Mutex<WriterState>, Condvar)> }
 
@@ -878,19 +975,39 @@ impl Default for NativeWriter { fn default() -> Self { Self::new() } }
 
 impl NativeWriter {
     pub fn new() -> Self {
-        Self { inner: Arc::new((Mutex::new(WriterState { job: None, busy: false, running: false }), Condvar::new())) }
+        Self {
+            inner: Arc::new((
+                Mutex::new(WriterState {
+                    job: None,
+                    busy: false,
+                    running: false,
+                    #[cfg(test)]
+                    fail_next_spawn: false,
+                }),
+                Condvar::new(),
+            )),
+        }
     }
 
-    /// Queue `job` for the writer thread, spawning it when idle. `Err` is the spawn failure itself: the job is
-    /// dropped and the caller says so — a submit that cannot start its writer never reports success (task/13855).
+    #[cfg(test)]
+    fn fail_next_spawn(&self) {
+        let mut st = self.inner.0.lock().unwrap_or_else(|e| e.into_inner());
+        st.fail_next_spawn = true;
+    }
+
+    /// Queue `job` for the writer thread, spawning it when idle.
     pub fn submit(&self, job: NativeJob) -> Result<(), std::io::Error> {
         let (lock, cv) = &*self.inner;
         let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
         st.job = Some(job);
         if !st.running {
             st.running = true;
+            #[cfg(test)]
+            let fail_next = std::mem::take(&mut st.fail_next_spawn);
+            #[cfg(not(test))]
+            let fail_next = false;
             let inner = Arc::clone(&self.inner);
-            match spawn_writer(inner) {
+            match spawn_writer(inner, fail_next) {
                 Ok(_) => {}
                 Err(e) => {
                     st.running = false;
@@ -912,11 +1029,10 @@ impl NativeWriter {
     }
 }
 
-/// Spawn the writer thread; under `cfg(test)` the `FAIL_NEXT_WRITER_SPAWN` seam fails it once so the
-/// spawn-error path is exercised without resource exhaustion.
-fn spawn_writer(inner: Arc<(Mutex<WriterState>, Condvar)>) -> Result<std::thread::JoinHandle<()>, std::io::Error> {
-    #[cfg(test)]
-    if FAIL_NEXT_WRITER_SPAWN.swap(false, std::sync::atomic::Ordering::SeqCst) {
+/// Spawn the writer thread; under `cfg(test)` the per-writer `fail_next_spawn` seam fails it once so the
+/// spawn-error path is exercised without resource exhaustion or global cross-test interference.
+fn spawn_writer(inner: Arc<(Mutex<WriterState>, Condvar)>, fail_next: bool) -> Result<std::thread::JoinHandle<()>, std::io::Error> {
+    if fail_next {
         return Err(std::io::Error::other("injected native-capacity writer spawn failure"));
     }
     std::thread::Builder::new().name("native-capacity-writer".into()).spawn(move || {
@@ -938,24 +1054,33 @@ fn spawn_writer(inner: Arc<(Mutex<WriterState>, Condvar)>) -> Result<std::thread
     })
 }
 
+pub use fleetd_tasks::resident::idleseat::SeatHeadroom;
+
 /// seat with no room". The two are different claims and only one of them is evidence.
-/// The idle-seat wake's headroom (duty 8's `Headroom`): each seat's free lanes off the shared read, and 0 for a seat whose
-/// API-credit key is gated (crate::apicredit), so a seat on a spent balance is never woken to start a row.
-pub fn headroom(inputs: &Inputs, room: &Room, root: &Path, now: f64) -> Result<std::collections::BTreeMap<String, Option<i64>>, String> {
-    let mut out = seat_headroom(&shared_read(inputs, room, root, now))?;
-    for (seat, free) in out.iter_mut() {
-        if inputs.credit_gate(seat).is_some() {
-            *free = Some(0);
+/// The idle-seat wake's headroom (duty 8's `Headroom`): each seat's free lanes, running helpers and effective cap off
+/// the shared read, 0 for a seat whose API-credit key is gated (crate::apicredit), and any expiring API credit unlocked
+/// for end-of-cycle drain (`drain_usd`).
+pub fn headroom(inputs: &Inputs, room: &Room, root: &Path, now: f64) -> Result<std::collections::BTreeMap<String, SeatHeadroom>, String> {
+    let raw = seat_headroom(&shared_read(inputs, room, root, now))?;
+    let mut out = BTreeMap::new();
+    for (seat, mut entry) in raw {
+        if inputs.credit_gate(&seat).is_some() {
+            entry.free_lanes = Some(0);
+            entry.cap = Some(0);
+            entry.drain_usd = None;
+        } else {
+            entry.drain_usd = inputs.credit_drain_usd(&seat);
         }
+        out.insert(seat, entry);
     }
     Ok(out)
 }
 
 /// Fast path for `timer:kernel:tick:idle-seat`'s headroom closure: reads only `settings.json`, the fresh slots memos
-/// (extracted through [`seat_headroom`]), and (only when `capacity.api_credit_budgets` is configured) `Inputs::load`
-/// for credit gating — skipping pool, register, vendor, orca, agy, modes-ledger, and token-cost reads when no
-/// API-credit budget is configured.
-pub fn headroom_at(root: &Path, now: f64) -> Result<std::collections::BTreeMap<String, Option<i64>>, String> {
+/// (extracted through [`seat_headroom`]), and (only when `capacity.api_credit_budgets` is configured)
+/// `Inputs::load` for credit gating and end-of-cycle drain detection — skipping pool, register, vendor, orca, agy,
+/// modes-ledger, and token-cost reads when no API-credit budget is configured.
+pub fn headroom_at(root: &Path, now: f64) -> Result<std::collections::BTreeMap<String, SeatHeadroom>, String> {
     let Ok(s) = Settings::load(root) else {
         return Err("the seats' room did not read".to_owned());
     };
@@ -974,26 +1099,46 @@ pub fn headroom_at(root: &Path, now: f64) -> Result<std::collections::BTreeMap<S
     let mut out = seat_headroom(&doc)?;
     let credit = crate::apicredit::Credit::load(root, &s, now);
     if !credit.accounts.is_empty() {
-        let inputs = Inputs::load(root, now);
-        for (seat, free) in out.iter_mut() {
-            if inputs.credit_gate(seat).is_some() {
-                *free = Some(0);
+        let mut register = crate::capacity::read_register_with_current(root, &s);
+        if let Ok(ref mut seats) = register {
+            crate::capacity::check_recorded_families(seats, &s);
+        }
+        for (seat, entry) in out.iter_mut() {
+            let family = register
+                .as_ref()
+                .ok()
+                .and_then(|r| r.get(seat))
+                .and_then(|s| s.family.as_deref().ok());
+            if credit.gate(seat, family).is_some() {
+                entry.free_lanes = Some(0);
+                entry.cap = Some(0);
+                entry.drain_usd = None;
+            } else {
+                entry.drain_usd = credit.drain_usd(seat, family);
             }
         }
     }
     Ok(out)
 }
 
-pub fn seat_headroom(doc: &Value) -> Result<std::collections::BTreeMap<String, Option<i64>>, String> {
+pub fn seat_headroom(doc: &Value) -> Result<std::collections::BTreeMap<String, SeatHeadroom>, String> {
     let room = &doc["seats_room"];
     if room["state"] != json!("ok") {
         return Err(room["why"].as_str().filter(|w| !w.is_empty()).unwrap_or("the seats' room did not read").to_owned());
     }
+    let int = |v: &Value| v.as_i64().filter(|_| v.is_i64() || v.is_u64());
     let mut out = std::collections::BTreeMap::new();
     for seat in room["seats"].as_array().map(Vec::as_slice).unwrap_or(&[]) {
         let Some(name) = seat["name"].as_str().filter(|n| !n.is_empty()) else { continue };
-        // `room` is the memo's own free-lane count; absent or non-integer stays None.
-        out.insert(name.to_owned(), seat["room"].as_i64());
+        out.insert(
+            name.to_owned(),
+            SeatHeadroom {
+                free_lanes: int(&seat["room"]),
+                running: int(&seat["running"]),
+                cap: int(&seat["cap"]),
+                drain_usd: None,
+            },
+        );
     }
     Ok(out)
 }
@@ -1002,8 +1147,6 @@ pub fn seat_headroom(doc: &Value) -> Result<std::collections::BTreeMap<String, O
 mod v1_tests {
     use super::*;
 
-    /// task/13687: a row carries duty 2's verdict word as live true/false, and a verdict that does not read stays null
-    /// with its reason, never false (an unread seat is not a dead one).
     #[test]
     fn a_seat_row_carries_its_verdict_as_true_false_or_null_with_a_reason() {
         let memo = Memo { name: "s1".into(), family: Some("anthropic".into()), project: Some("p".into()), free: Some(2),
@@ -1084,17 +1227,30 @@ mod v1_tests {
         let full = headroom(&inputs, &room, &dir, now).unwrap();
         let fast = headroom_at(&dir, now).unwrap();
         assert_eq!(fast, full);
-        assert_eq!(fast.get("w1"), Some(&Some(2)));
-        assert_eq!(fast.get("w2"), Some(&Some(0)));
+        assert_eq!(
+            fast.get("w1"),
+            Some(&SeatHeadroom { free_lanes: Some(2), running: Some(1), cap: Some(3), drain_usd: None })
+        );
+        assert_eq!(
+            fast.get("w2"),
+            Some(&SeatHeadroom { free_lanes: Some(0), running: Some(2), cap: Some(2), drain_usd: None })
+        );
         assert!(!fast.contains_key("stale"));
         let _ = std::fs::remove_dir_all(&dir);
     }
     #[test]
     fn native_writer_reports_a_spawn_failure_instead_of_dropping_the_job() {
-        // task/13855 r36 cure: a writer thread that fails to spawn used to drop its job and
-        // return nothing; submit must hand the spawn error to the caller.
-        FAIL_NEXT_WRITER_SPAWN.store(true, std::sync::atomic::Ordering::SeqCst);
         let writer = NativeWriter::new();
+        let sibling = NativeWriter::new();
+        writer.fail_next_spawn();
+        // A sibling writer must not steal or observe this writer's injected spawn failure.
+        let sib_ran = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let sib_ran_c = Arc::clone(&sib_ran);
+        sibling.submit(Box::new(move || sib_ran_c.store(true, std::sync::atomic::Ordering::SeqCst)))
+            .expect("a sibling writer must not steal another writer's injected spawn failure");
+        assert!(sibling.idle(Duration::from_secs(2)));
+        assert!(sib_ran.load(std::sync::atomic::Ordering::SeqCst));
+
         let ran = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let ran_c = Arc::clone(&ran);
         let failed = writer.submit(Box::new(move || ran_c.store(true, std::sync::atomic::Ordering::SeqCst)));

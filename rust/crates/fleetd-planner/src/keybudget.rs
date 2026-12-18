@@ -1,26 +1,3 @@
-//! The key budgets `fleet capacity board` prints above its seat rows (gen3 fleetd/proxy429.py `budget`, `pool_line`,
-//! `axes_line`; fleetd/capboard.py `_budget`, `_axes`, `budget_lines`; the Rust twin's cli_capacity_board.rs
-//! `read_budgets`): one block per upstream CREDENTIAL and model, every seat and proxy that spends it summed inside it.
-//!
-//! THE CLASS (gen3 11-16): several seats share ONE key while each is its own row, so a shared key being refused read as
-//! `0 / N` on every seat and no line summed them. The budget is the key (its `sha256[:8]`, the `cred:` spelling the
-//! proxy-usage ledger carries; a key is never printed) AND the upstream model (a model with its own limit on the same key is
-//! a different budget). Inside it, one row per PROXY: seats on one proxy share one row, never divided by a guess. Live
-//! 12-11 19:34Z gen5 printed "key budgets UNKNOWN: the key budget reader is not built in gen5 yet".
-//!
-//! THE COUNTS are gen5's one reading of the proxy-usage ledger (crate::proxy429 `read_many`: requests and the 429s that
-//! reached the seat over `proxy429.window_min`), never a second reader of the proxy logs: the upstream retries, local
-//! cooldowns and limiter holds gen3 counted from the logs are the key 429 alarm's (crate::key429), not repeated here.
-//! THE AXES (gen3 `_axes`, owner 11-16 20:05Z: "all of the stress on each apikey's model") are the board's own minutes
-//! fold (crate::usagefold `fold_minutes`): uncached input and output tokens per minute on the key and model, the peak and
-//! the mean over `proxyusage.axes_window_min` whole minutes ending where the meter last read every proxy of the key, each
-//! against its provider card's `limits.per_minute`.
-//!
-//! UNKNOWN, NEVER 0: a proxy whose reading did not read is UNKNOWN naming why and left out of the totals (the pool says how
-//! many of its proxies read); a seat whose credential or model cannot be read is named under `unattributed`, never summed
-//! and never dropped; a meter older than `proxyusage.axes_max_age_s` or a card with no limit for the model is UNKNOWN on
-//! that axis. A board with no keyed proxy among its seats says so in one line (gen3 printed nothing).
-//!
 //! WHERE A SEAT'S PROXY IS: the meter's one rule without its port probe (crate::key429 `sidecar_directory` asks the port;
 //! the board does not open a socket per seat): the record's `proxy_dir`, else its folder, holding a config.yaml, when the
 //! record names a proxy harness or a `proxy_dir`, or the ledger read the seat's requests in the window.
@@ -31,7 +8,7 @@ use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
-/// The two labels a key's block carries, so a seat never reads the key's aggregate as its own width (gen3 11-20).
+/// The two labels a key's block carries, so a seat never reads the key's aggregate as its own width.
 pub const SEAT_LABEL: &str = "this seat's own line, the one it reads for its own width";
 pub const KEY_LABEL: &str = "AGGREGATE of every seat and project on this key, not one seat's width";
 
@@ -130,8 +107,6 @@ fn entry(proxy: &str, seats: &[String], counts: &BTreeMap<String, Value>) -> Val
     out
 }
 
-/// gen3 capboard `_axes`: the key and model's uncached input and output tokens per minute, peak and mean over the window
-/// ending where the meter last read every proxy of the key in full, against the provider card's limits.
 #[allow(clippy::too_many_arguments)]
 fn axes(root: &Path, s: &Settings, fold: Option<&Value>, creds: &[String], model: &str, entries: &[Value], provider: Option<&str>,
         now: f64) -> Value {
@@ -175,7 +150,7 @@ advancing", (now - through) as i64, max_age as i64));
     let max_bytes = s.number("planpace.record_max_bytes").unwrap_or(1_048_576.0).max(0.0) as u64;
     let (family, limits, limits_why) = match crate::pace::card_axes(&card, max_bytes) {
         Ok(Some((known, limits))) => {
-            let family = crate::pace::family_of(model, &known);
+            let family = crate::pace::model_family(model, &known);
             let got = limits.get(&family).copied().unwrap_or((None, None));
             (family, got, None)
         }
@@ -206,7 +181,6 @@ fn tokens(n: Option<f64>) -> String {
     }
 }
 
-/// gen3 `axes_line`.
 fn axes_line(a: &Value) -> String {
     if a["state"] != "measured" {
         return format!("    tokens on the provider's limit axes: UNKNOWN ({})", a["why"].as_str().unwrap_or("not read"));
@@ -225,8 +199,6 @@ fn axes_line(a: &Value) -> String {
             a["card"].as_str().unwrap_or("?"), parts.join("; "))
 }
 
-/// gen3 capboard `budget_lines` over proxy429 `pool_line`: each seat's own line first, then the key's AGGREGATE, then its
-/// token axes; an unattributed seat by name; and one line when the board's seats hold no keyed proxy.
 pub fn lines(b: &Value) -> Vec<String> {
     if let Some(why) = b["why"].as_str() {
         return vec![format!("  key budgets UNKNOWN: {why}")];

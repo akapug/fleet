@@ -16,8 +16,6 @@ func probeTable() map[string]any {
 	return table
 }
 
-// TestDoorProbeAnswersTheRunnersClassificationRead: gen 1's runner asks `fleet WORD --help` under FLEET_DOOR_PROBE=1
-// and refuses before its snapshot only on a first line `fleet WORD` or `fab WORD` with exit 0 (doorprobe.go).
 func TestDoorProbeAnswersTheRunnersClassificationRead(t *testing.T) {
 	estate, entry := plantPair(t, buildClient(t), probeTable())
 	for word, want := range map[string]string{"chat": "fleet chat", "task": "fleet task", "work": "fab work", "ci": "fab ci"} {
@@ -39,10 +37,6 @@ func TestDoorProbeAnswersTheRunnersClassificationRead(t *testing.T) {
 	}
 }
 
-// TestDoorProbeClassifiesAVerbTypoOnlyOnAnAuthoritativeProjection is fleet/708's discrimination: with a present,
-// readable local-names projection that carries the `fab-pins` key, an unknown word provably names no node, so the
-// probe answers the dedicated doorProbeUnknownVerb (exit 3) — the signal a corrected gen 1 runner refuses on BEFORE
-// its snapshot. With NO projection the same word stays exit 2 (a possible unprojected node).
 func TestDoorProbeClassifiesAVerbTypoOnlyOnAnAuthoritativeProjection(t *testing.T) {
 	estate, entry := plantPair(t, buildClient(t), probeTable())
 	// The probe spawns the built fleetc, which reads envhome from its own process env, so the projection must live at
@@ -103,16 +97,6 @@ func TestDoorProbeRequiresReadablePinFacts(t *testing.T) {
 	}
 }
 
-// runnerGuard is gen 1's runner's order at the first word it does not serve (48cb8b2 runner/bin/fab:236-245 and
-// :10287), with the fleet/708 consumer arm this front's exit-3 contract ships for: ask fleet, refuse on its answer
-// (a SERVED word, or a definitive verb typo the front classifies with the dedicated exit doorProbeUnknownVerb=3),
-// else defer and snapshot the tree (a temp index and write-tree) before finding the word names no node.
-//
-// The discrimination is the cure: exit 3 alone refuses BEFORE the snapshot, because the front emits it only when the
-// host's projection is authoritative and the word provably names no node. Exit 2 still falls through to the snapshot:
-// it means "fleet refused, inventory unknown — possibly a real, unprojected node," so a blanket exit-2 refusal would
-// block a legitimate unprojected node. The deployed gen 1 runner at 48cb8b2 has NO exit-3 arm (it reads exit 2 as
-// "defer"); the consumer arm that refuses on exit 3 is the fabric-repo follow-on this producer contract requires.
 const runnerGuard = `#!/bin/sh
 w=$1; shift
 out=$(FLEET_DOOR_PROBE=1 fleet "$w" --help 2>/dev/null </dev/null); rc=$?
@@ -129,10 +113,6 @@ echo "fab: role/host '$w' not in nodes.toml" >&2
 exit 2
 `
 
-// TestRunnerRefusesAServedVerbBeforeAnyObject is the 11-07 report replayed: `work` and `task` given to the runner
-// leave the caller's object count unchanged. An unknown word is the fleet/708 residual control: a deployed gen 1 runner
-// still snapshots it and misblames the inventory — the front's cure reaches only a runner that obeys the probe
-// contract (TestRunnerObeysTheProbeAndRefusesAnUnknownVerbBeforeItsSnapshot).
 func TestRunnerRefusesAServedVerbBeforeAnyObject(t *testing.T) {
 	estate, entry := plantPair(t, buildClient(t), probeTable())
 	git, err := exec.LookPath("git")
@@ -216,12 +196,6 @@ func TestRunnerRefusesAServedVerbBeforeAnyObject(t *testing.T) {
 	}
 }
 
-// TestRunnerObeysTheProbeAndRefusesAnUnknownVerbBeforeItsSnapshot is fleet/708's producer-contract cure, proven on
-// the runner side of the doorProbe read: with an authoritative local-names projection the front classifies an unknown
-// `fab lane show`/`zzz` with the dedicated exit doorProbeUnknownVerb (3), and a runner that honors that code
-// (runnerGuard's exit-3 arm) refuses it as an unknown VERB — writes no object on a dirty tree, never blames the node
-// inventory. The served-verb arms still refuse before any object. This is the contract the gen 1 consumer arm (a
-// fabric-repo follow-on) consumes: the front here is the producer of exit 3.
 func TestRunnerObeysTheProbeAndRefusesAnUnknownVerbBeforeItsSnapshot(t *testing.T) {
 	estate, entry := plantPair(t, buildClient(t), probeTable())
 	// An authoritative projection (present, readable, carrying fab-pins) so an unknown word is a definitive verb typo.

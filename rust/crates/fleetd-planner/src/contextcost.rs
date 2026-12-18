@@ -1,6 +1,3 @@
-//! `fleet q context-cost`: what each model family pays to re-read its own context, folded from the proxy-usage ledger
-//! (gen3 fleetd/contextcost.py, read at gen3 b0f0e5a847; the file is unchanged through a8e73dcfbc).
-//!
 //! ONE LINE PER FAMILY over a window (`--hours H`, default contextcost.window_h, capped at contextcost.retain_h): requests,
 //! mean context, the share of input served from cache, the uncached share, the compactions (how many, how many routed to
 //! another model, their mean input and own cache hit, the share of the family's uncached input they and the re-prime after
@@ -19,10 +16,6 @@
 //! INCREMENTAL: one cursor (device, inode, offset) held by the planner; the first read bisects to the row where
 //! contextcost.retain_h begins (the base tail's seek), every later read takes only whole appended lines; a replaced or
 //! shrunk ledger reseeks; a read inside contextcost.refresh_s of the last touches no file.
-//!
-//! What differs from gen3: the contract a row is read under (gen3 `proxyusage.Contracts` over the seat home) is a resolver
-//! the fold takes (`Fold::new`'s `contracts`, tokencost's type); gen5 has not ported the proxy-usage contract reader, so the
-//! mounted reading binds none and reads each row as the proxy wrote it, as gen3's fold does with no seat home.
 
 use crate::settings::Settings;
 use crate::tokencost::{self, Contracts};
@@ -41,14 +34,10 @@ pub const HOUR: f64 = 3600.0;
 pub const SESSION_GAP_S: f64 = 900.0;
 /// The next request reads under this share of a compaction candidate's input: the context was replaced.
 pub const DROP_SHARE: f64 = 0.5;
-/// Claude Code compacts at its window word less its 20,000 summary reserve and 13,000 buffer (gen3 fleetd/morphwindow.py
-/// OUTPUT_RESERVE + THRESHOLD_BUFFER).
 pub const WINDOW_OVERHEAD: f64 = 20_000.0 + 13_000.0;
-/// gen3 proxyusage.seek_offset's bisection grain and probe.
 const SEEK_GRAIN: u64 = 65_536;
 const SEEK_PROBE: usize = 64;
 
-/// One family's sums over an hour or a window (gen3 FIELDS + UNREAD_FIELDS).
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Sums {
     pub req: u64, pub inp: f64, pub unc: f64, pub cr: f64, pub out: f64,
@@ -133,15 +122,14 @@ fn word(v: Option<&Value>, dflt: &str) -> String {
     }
 }
 
-/// The resident's one fold of the ledger: hour buckets and per-family effort counts (gen3 `Fold`).
 pub struct Fold {
     path: PathBuf,
     retain_s: f64,
     min_input: f64,
     min_output: f64,
     contracts: Option<Contracts>,
-    /// (st_dev, st_ino, offset of the first byte not yet read).
-    cursor: Option<(u64, u64, u64)>,
+    /// (optional UTC day segment, st_dev, st_ino, offset of the first byte not yet read).
+    cursor: Option<(Option<i64>, u64, u64, u64)>,
     buckets: Buckets,
     effort: Efforts,
     sessions: HashMap<(String, String), Session>,
@@ -149,8 +137,6 @@ pub struct Fold {
 }
 
 impl Fold {
-    /// A fold of the ledger at `path`, keeping `retain_s` of hour buckets; `contracts` names the contract each row is read
-    /// under (gen3 `proxyusage.Contracts.of`), None reading each row as written.
     pub fn new(path: &Path, retain_s: f64, min_input: f64, min_output: f64, contracts: Option<Contracts>) -> Fold {
         Fold {
             path: path.to_path_buf(),
@@ -168,7 +154,7 @@ impl Fold {
 
     /// The byte the next read starts at (0 before a read found the ledger).
     pub fn cursor(&self) -> u64 {
-        self.cursor.map_or(0, |c| c.2)
+        self.cursor.map_or(0, |c| c.3)
     }
 
     /// The bytes folded since this fold started.
@@ -176,27 +162,9 @@ impl Fold {
         self.bytes_read
     }
 
-    /// Fold the whole lines appended since the last read, in request-clock order; -> bytes read. A missing ledger reads
-    /// nothing; a ledger that will not open is the caller's error.
-    pub fn read(&mut self, now: f64) -> std::io::Result<u64> {
-        let mut file = match open_no_follow(&self.path, OpenOptions::new().read(true), true) {
-            Ok(f) => f,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(0),
-            Err(e) => return Err(e),
-        };
-        let meta = file.metadata()?;
-        let (dev, ino, size) = (meta.dev(), meta.ino(), meta.len());
-        if self.cursor.is_none_or(|c| (c.0, c.1) != (dev, ino) || size < c.2) {
-            self.buckets.clear();
-            self.effort.clear();
-            self.sessions.clear();
-            // gen3 seek_offset: a read that fails starts at the head.
-            let start = fleetd_infra::tail::seek_since(&mut file, size, now - self.retain_s, SEEK_GRAIN, SEEK_PROBE, ts_of).unwrap_or(0);
-            self.cursor = Some((dev, ino, start));
-        }
-        let offset = self.cursor.map_or(0, |c| c.2);
+    fn read_file_lines(&mut self, mut file: std::fs::File, size: u64, offset: u64, batch: &mut Vec<Row>) -> std::io::Result<u64> {
         file.seek(SeekFrom::Start(offset))?;
-        let (mut reader, mut raw, mut got, mut batch) = (BufReader::new(file), Vec::new(), 0u64, Vec::new());
+        let (mut reader, mut raw, mut got) = (BufReader::new(file), Vec::new(), 0u64);
         while offset + got < size {
             raw.clear();
             if reader.read_until(b'\n', &mut raw)? == 0 || !raw.ends_with(b"\n") {
@@ -212,15 +180,77 @@ impl Fold {
                 }
             }
         }
+        Ok(got)
+    }
+
+    /// Fold the whole lines appended since the last read across legacy and daily segments, in request-clock order;
+    /// -> bytes read. A missing ledger reads nothing; a ledger that will not open is the caller's error.
+    pub fn read(&mut self, now: f64) -> std::io::Result<u64> {
+        let segs = fleetd_infra::ledger_resume::segments(&self.path)?;
+        if segs.is_empty() {
+            return Ok(0);
+        }
+        let mut total_got = 0u64;
+        let mut batch = Vec::new();
+        let mut resumed = false;
+
+        if let Some((c_day, c_dev, c_ino, c_off)) = self.cursor {
+            if let Some(idx) = segs.iter().position(|s| s.day == c_day) {
+                let file = open_no_follow(&segs[idx].path, OpenOptions::new().read(true), true)?;
+                let meta = file.metadata()?;
+                let (dev, ino, size) = (meta.dev(), meta.ino(), meta.len());
+                if (dev, ino) == (c_dev, c_ino) && size >= c_off {
+                    let got = self.read_file_lines(file, size, c_off, &mut batch)?;
+                    total_got += got;
+                    self.cursor = Some((segs[idx].day, dev, ino, c_off + got));
+                    for seg in &segs[idx + 1..] {
+                        let next_file = open_no_follow(&seg.path, OpenOptions::new().read(true), true)?;
+                        let next_meta = next_file.metadata()?;
+                        let (ndev, nino, nsize) = (next_meta.dev(), next_meta.ino(), next_meta.len());
+                        let ngot = self.read_file_lines(next_file, nsize, 0, &mut batch)?;
+                        total_got += ngot;
+                        self.cursor = Some((seg.day, ndev, nino, ngot));
+                    }
+                    resumed = true;
+                }
+            }
+        }
+
+        if !resumed {
+            self.buckets.clear();
+            self.effort.clear();
+            self.sessions.clear();
+            let floor = now - self.retain_s;
+            let floor_day = fleetd_infra::ledger_resume::utc_day(floor);
+            let mut candidates: Vec<_> = segs.iter().filter(|s| s.day.is_none_or(|d| d >= floor_day)).collect();
+            if candidates.is_empty() {
+                if let Some(last) = segs.last() {
+                    candidates.push(last);
+                }
+            }
+            for (i, seg) in candidates.iter().enumerate() {
+                let mut file = open_no_follow(&seg.path, OpenOptions::new().read(true), true)?;
+                let meta = file.metadata()?;
+                let (dev, ino, size) = (meta.dev(), meta.ino(), meta.len());
+                let start = if i == 0 || seg.day.is_none() || seg.day == Some(floor_day) {
+                    fleetd_infra::tail::seek_since(&mut file, size, floor, SEEK_GRAIN, SEEK_PROBE, ts_of).unwrap_or(0)
+                } else {
+                    0
+                };
+                let got = self.read_file_lines(file, size, start, &mut batch)?;
+                total_got += got;
+                self.cursor = Some((seg.day, dev, ino, start + got));
+            }
+        }
+
         // A pop writes a session's concurrent requests out of their own order: each read folds its batch in clock order.
         batch.sort_by(|a, b| a.req.at.total_cmp(&b.req.at));
         for row in batch {
             self.add(row);
         }
-        self.cursor = Some((dev, ino, offset + got));
-        self.bytes_read += got;
+        self.bytes_read += total_got;
         self.prune(now);
-        Ok(got)
+        Ok(total_got)
     }
 
     fn prune(&mut self, now: f64) {
@@ -235,7 +265,6 @@ impl Fold {
         }
     }
 
-    /// Record one dropped request row and its unclassified tokens (gen3 `Fold.unread`, 37481e5f4085 + 765d3a115df4).
     fn unread(&mut self, at: f64, family: &str, tokens: u64, failed: bool) {
         let b = bucket(&mut self.buckets, at, family);
         b.unread = b.unread.saturating_add(1u64);
@@ -243,8 +272,7 @@ impl Fold {
         if failed { b.fail_n = b.fail_n.saturating_add(1u64); }
     }
 
-    /// One request row, or None. Precedence (gen3 765d3a115df4): quality is checked BEFORE failed so a row that is both
-    /// `failed: true` and `quality != "complete"` is counted by BOTH `fail_n` and `unread` (with `fail_in = 0`).
+    /// One request row, or None.
     fn extract(&mut self, ev: &Value) -> Option<Row> {
         if ev.get("kind").and_then(Value::as_str) != Some("request") { return None; }
         match ev.get("v") {
@@ -302,7 +330,6 @@ impl Fold {
         self.sessions.insert(key, s);
     }
 
-    /// One request on a live session (gen3 `Fold.add` past the session lookup).
     fn step(&mut self, s: &mut Session, r: Req) {
         s.at = r.at;
         if r.model != s.main {
@@ -373,7 +400,6 @@ impl Fold {
     }
 }
 
-/// A ledger row's write time `ts`, the clock gen3's seek reads (proxyusage._ts_after).
 fn ts_of(raw: &[u8]) -> Option<f64> {
     fleetd_infra::json::decode::<Value>(raw).ok()?.get("ts")?.as_f64().filter(|t| t.is_finite())
 }
@@ -447,7 +473,6 @@ pub fn py_g(x: f64) -> String {
     }
 }
 
-/// Clause naming unread traffic left out of a family figure (gen3 `unread_note`, 37481e5f4085).
 pub fn unread_note(b: &Sums) -> Option<String> {
     if b.unread == 0 { return None; }
     let seen = b.req.saturating_add(b.unread);
@@ -494,7 +519,6 @@ pub fn family_line(family: &str, b: &Sums, levels: &BTreeMap<String, u64>, w: Op
     format!("{head}; {tail}")
 }
 
-/// The planner's one held fold, refreshed at most once a contextcost.refresh_s (gen3 `Reading`).
 pub struct Reading {
     root: PathBuf,
     fold: Option<Fold>,
@@ -527,7 +551,6 @@ impl Reading {
 
     /// `fleet q context-cost [--hours H] [--family F]`: one header line, then one line per family by input, largest first.
     pub fn lines(&mut self, args: &[String], now: f64) -> CliAnswer {
-        // A reading never fails over a setting it cannot read (gen3 Reading._s): the shipped defaults stand.
         let s = Settings::load(&self.root).unwrap_or_else(|_| Settings::empty());
         let after = |flag: &str| args.iter().position(|a| a == flag).and_then(|i| args.get(i + 1));
         let mut hours = s.number("contextcost.window_h").unwrap_or(24.0);

@@ -1,18 +1,18 @@
-//! `KEEP-WHOLE` from Gen3 `rust/crates/fleetd-hooks/src/store/resolve.rs` (`b0f0e5a84707`).
-//!
 //! Keyword probe lane: the law `fleet store resolve` answers with and `fleet store coverage`
 //! scores a clause by, over the rows the store's own reader loads:
 //!   - `link_gates`: the gate fold (each live entry naming a gate trades its id + keywords with it);
 //!   - `Lane::new`: JIT candidates + `_probes` + `_df_map`;
 //!   - `Lane::resolve`: `_probe_hits` (word-boundary, inflection-tolerant `_probe_re`, heuristic token
-//!     floor, specificity guard), `multi` (`distinct_support`), lone-word census hold (`LONE_COMMON`
-//!     over `promptcensus`), `whisper.rank_multi_over_single`, confidence x sum(1/df), recency, cap.
+//!   floor, specificity guard), `multi` (`distinct_support`), lone-word census hold (`LONE_COMMON`
+//!   over `promptcensus`), `whisper.rank_multi_over_single`, confidence x sum(1/df), recency, cap.
 
+use crate::store_cmd_read::parse_typed_id;
 use crate::store_model::{
     cells, expired, gate_ids, recency, slug, split_gate, Generic, StoreEntry, STATUS_LIVE,
     STATUS_PROVISIONAL, STATUS_RETRACTED, TYPE_ORDER,
 };
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::borrow::Borrow;
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::path::Path;
 use std::sync::Arc;
 
@@ -53,7 +53,7 @@ struct HeldCensus {
 fn read_prompt_census(path: &Path) -> Option<Census> {
     let bytes = match fleetd_infra::fs::read_regular(path) {
         Ok(b) => b,
-        Err(_) => return None, // fail-open-allow: gen3 promptcensus treats missing/unreadable census as empty
+        Err(_) => return None,
     };
     let Ok(raw) = serde_json::from_slice::<RawCensus>(&bytes) else {
         return None;
@@ -245,10 +245,154 @@ fn injectable(e: &StoreEntry) -> bool {
     matches!(e.status.as_str(), STATUS_LIVE | STATUS_PROVISIONAL)
 }
 
+/// Whether `e` explicitly names a successor in `superseded_by` or `replaced_by`.
+pub fn entry_is_self_superseded(e: &StoreEntry) -> bool {
+    !e.superseded_by.trim().is_empty() || !e.display.replaced_by.trim().is_empty()
+}
+
+/// Parse clean entry-id references from a `supersedes` CSV field (`id`, `type:id`, or `a, b`).
+/// Legacy prose-shaped `supersedes` values containing internal whitespace are ignored so they
+/// never cause false or self suppression.
+pub fn parse_supersedes_refs(raw: &str) -> Vec<(Option<&'static str>, String)> {
+    let mut out = Vec::new();
+    for tok in raw.split(',') {
+        let trimmed = tok.trim();
+        if trimmed.is_empty() || trimmed.chars().any(char::is_whitespace) {
+            continue;
+        }
+        let (want_type, target_slug) = parse_typed_id(trimmed);
+        if !target_slug.is_empty() {
+            out.push((want_type, target_slug));
+        }
+    }
+    out
+}
+
+/// Split a versioned slug `<base>-v<N>` (`N >= 1`) into `(base, N)`.
+pub fn versioned_stem(slug_str: &str) -> Option<(&str, u32)> {
+    let (base, num_str) = slug_str.rsplit_once("-v")?;
+    if base.is_empty() || num_str.is_empty() || !num_str.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let ver = num_str.parse::<u32>().ok().filter(|&v| v >= 1)?;
+    Some((base, ver))
+}
+
+/// Whether superseding `old` with `new_entry` should tombstone `old` on disk, or leave `old`
+/// intact and shadow it via `new_entry.display.supersedes`:
+/// - read-only `culture` entries are never mutated on disk;
+/// - a project-scoped entry (`owner != "*"`) overriding a fleet-global or sibling-project rule
+///   shadows it in its own project lens rather than tombstoning the shared rule for other projects.
+pub fn should_tombstone_target(new_entry: &StoreEntry, old: &StoreEntry) -> bool {
+    if old.source_root == "culture" {
+        return false;
+    }
+    let new_owner = new_entry.project_owner();
+    new_owner == "*" || old.project_owner() == new_owner
+}
+
+/// Find an active, non-superseded versioned sibling (`<base>` vs `<base>-vN` or `<base>-vM`)
+/// that would conflict with adding `(entry_type, new_slug)` in `project`'s lens at `now`.
+pub fn find_versioned_conflict<'a>(
+    rows: &'a [StoreEntry],
+    entry_type: &str,
+    new_slug: &str,
+    excluded: &HashSet<(String, String)>,
+    project: Option<&str>,
+    now: f64,
+) -> Option<&'a StoreEntry> {
+    let already_superseded = superseded_row_indices(rows, project, now);
+    let new_base = versioned_stem(new_slug).map(|(b, _)| b);
+    rows.iter()
+        .enumerate()
+        .find(|(i, e)| {
+            if already_superseded.contains(i)
+                || e.entry_type != entry_type
+                || !injectable(e)
+                || expired(e, now)
+                || !e.injects_into(project, true)
+                || excluded.contains(&(e.entry_type.clone(), e.slug.clone()))
+            {
+                return false;
+            }
+            let e_base = versioned_stem(&e.slug).map(|(b, _)| b);
+            match (new_base, e_base) {
+                (Some(nb), Some(eb)) => nb == eb && e.slug != new_slug,
+                (Some(nb), None) => e.slug == nb,
+                (None, Some(eb)) => new_slug == eb,
+                (None, None) => false,
+            }
+        })
+        .map(|(_, e)| e)
+}
+
+/// Indices in `rows` that are superseded in `project`'s lens at `now`:
+/// - any row carrying non-empty `superseded_by` / `replaced_by`;
+/// - any row targeted (directly or transitively) by an active, unexpired, visible row's
+///   `supersedes` field, never allowing a row to supersede itself.
+pub fn superseded_row_indices<T: Borrow<StoreEntry>>(
+    rows: &[T],
+    project: Option<&str>,
+    now: f64,
+) -> HashSet<usize> {
+    let mut superseded: HashSet<usize> = HashSet::new();
+    let mut by_slug: HashMap<&str, Vec<usize>> = HashMap::new();
+    let mut queue: VecDeque<usize> = VecDeque::new();
+    let mut visited: HashSet<usize> = HashSet::new();
+
+    for (i, row) in rows.iter().enumerate() {
+        let e = row.borrow();
+        by_slug.entry(e.slug.as_str()).or_default().push(i);
+        if entry_is_self_superseded(e) {
+            superseded.insert(i);
+            continue;
+        }
+        if injectable(e)
+            && !expired(e, now)
+            && project.is_none_or(|p| e.injects_into(Some(p), true))
+            && !e.display.supersedes.trim().is_empty()
+            && visited.insert(i)
+        {
+            queue.push_back(i);
+        }
+    }
+
+    while let Some(src_idx) = queue.pop_front() {
+        let src = rows[src_idx].borrow();
+        let src_owner = src.project_owner();
+        for (want_type, target_slug) in parse_supersedes_refs(&src.display.supersedes) {
+            let Some(candidates) = by_slug.get(target_slug.as_str()) else {
+                continue;
+            };
+            for &dst_idx in candidates {
+                if dst_idx == src_idx {
+                    continue;
+                }
+                let dst = rows[dst_idx].borrow();
+                if want_type.is_some_and(|t| dst.entry_type != t) {
+                    continue;
+                }
+                // When project-agnostic (project == None), a project-scoped rule only suppresses
+                // rows within its own project, not global `"*"` rules read by sibling projects.
+                if project.is_none() && src_owner != "*" && dst.project_owner() != src_owner {
+                    continue;
+                }
+                superseded.insert(dst_idx);
+                if !dst.display.supersedes.trim().is_empty() && visited.insert(dst_idx) {
+                    queue.push_back(dst_idx);
+                }
+            }
+        }
+    }
+
+    superseded
+}
+
 /// The row-local part of `_jit_candidates`; callers supply their own scope and expiry proof.
 pub fn jit_candidate(e: &StoreEntry) -> bool {
     JIT_TYPES.contains(&e.entry_type.as_str())
         && injectable(e)
+        && !entry_is_self_superseded(e)
         && !matches!(e.load_class.as_str(), "always" | "dormant")
         && !(e.entry_type == "lexicon" && !e.canonical.trim().is_empty())
 }
@@ -263,9 +407,11 @@ pub fn link_gates(rows: &mut [StoreEntry], now: f64) {
     if !rows.iter().any(|e| !gate_ids(&e.gates).is_empty()) {
         return;
     }
+    let superseded = superseded_row_indices(rows, None, now);
     let live: Vec<bool> = rows
         .iter()
-        .map(|e| injectable(e) && !expired(e, now))
+        .enumerate()
+        .map(|(i, e)| injectable(e) && !expired(e, now) && !superseded.contains(&i))
         .collect();
     let mut by_slug: HashMap<String, Vec<usize>> = HashMap::new();
     for (i, e) in rows.iter().enumerate() {
@@ -326,9 +472,11 @@ pub fn link_gates(rows: &mut [StoreEntry], now: f64) {
 pub fn link_gates_shared(rows: &mut [Arc<StoreEntry>], now: f64) {
     let mut donors: HashMap<usize, Vec<usize>> = HashMap::new();
     if rows.iter().any(|e| !gate_ids(&e.gates).is_empty()) {
+        let superseded = superseded_row_indices(rows, None, now);
         let live: Vec<bool> = rows
             .iter()
-            .map(|e| injectable(e) && !expired(e, now))
+            .enumerate()
+            .map(|(i, e)| injectable(e) && !expired(e, now) && !superseded.contains(&i))
             .collect();
         let mut by_slug: HashMap<String, Vec<usize>> = HashMap::new();
         for (i, e) in rows.iter().enumerate() {
@@ -634,14 +782,17 @@ impl Lane {
         generic: &Generic,
         now: f64,
     ) -> Self {
+        let superseded = superseded_row_indices(rows, project, now);
         let mut cand: Vec<Arc<StoreEntry>> = rows
             .iter()
-            .filter(|e| {
-                jit_candidate(e)
+            .enumerate()
+            .filter(|(i, e)| {
+                !superseded.contains(i)
+                    && jit_candidate(e)
                     && project.is_none_or(|p| e.injects_into(Some(p), true))
                     && !expired(e, now)
             })
-            .map(Arc::clone)
+            .map(|(_, e)| Arc::clone(e))
             .collect();
         cand.shrink_to_fit();
         let mut probes: Vec<Probes> = cand.iter().map(|e| Probes::of(e, generic)).collect();
@@ -669,7 +820,10 @@ impl Lane {
         withdrawn.shrink_to_fit();
         let mut scope_counts = ScopeCounts::default();
         if let Some(project) = project {
-            for row in rows.iter().filter(|e| injectable(e) && !expired(e, now)) {
+            for (i, row) in rows.iter().enumerate() {
+                if superseded.contains(&i) || !injectable(row) || expired(row, now) {
+                    continue;
+                }
                 match row.project_owner() {
                     "*" => scope_counts.shared += 1,
                     _ if row.project.trim().is_empty() && !row.scope.starts_with("project:") => {
@@ -710,8 +864,6 @@ impl Lane {
         self.resolve_with_df(text, census, rank_multi, cap, &self.df)
     }
 
-    /// `resolve_prompt` with a caller-supplied DF map — `fleet store noise`'s drag check resolves
-    /// a carrier subset against the WHOLE candidate set's df exactly as gen3's `df=df` does.
     pub(crate) fn resolve_with_df(
         &self,
         text: &str,

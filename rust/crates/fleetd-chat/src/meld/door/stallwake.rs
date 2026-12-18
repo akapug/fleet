@@ -1,18 +1,9 @@
-//! A stalled meeting as an event from the resident's timer (gen3 fleetd/chatread/stallwake.py, docs/meetings.md need 1).
-//! Last week 71 of 162 meetings stalled and 46 got one side's AGREED and never the second, because a stall was only seen
-//! when someone read the room.
-//!
 //! One clock pass looks at a room only when the room was written (the chat plane's stream, `wake.WakePlane::since`) or
 //! its stall is due, so a quiet fleet costs one timer and no room reads. At the first stall it posts one row that wakes
 //! the seat whose move it is with an addressed typed ask (meeting.lifecycle's `owed`); a seat that is resting or has no
 //! live beacon isn't woken, and the wake goes to the other side instead, saying why. At the next stall it invites one
 //! live seat with room from the capacity memos. The rows are the record (a sealed `meld-stall` fact plus one ask per
 //! woken seat), so a restart reads its typed epoch/count and neither repeats nor forgets one.
-//!
-//! Who can be woken reads the beacon registry and the owner-rest record through the post door's one `reach` read
-//! (postop.rs `held_line`/`wake_verdict`, gen3 meld.reach's `posttime._held_line` + `beacons.wake_path`). Who has room
-//! reads the resident's free-slots memos (`stopguard-slots-<seat>.json`, gen3 stallwake.free_seats). Neither is a new
-//! list.
 //!
 //! The same pass reveals a converge meld's blind round when its entry window passes (parts/converge.py `look`), and
 //! ends a rapid meld (door::rapid `look`) that passed its time bound with no party waiting to see it: a room written
@@ -31,7 +22,6 @@ pub const LOOK_MAX: &str = "meeting.stall_look_max_s";
 const SLOTS_PREFIX: &str = "stopguard-slots-";
 const SLOTS_VERSION: i64 = 1;
 const SLOTS_FRESH: &str = "stopguard.slots_memo_s";
-/// gen3 stopguard.slots_memo_s's catalog default (defaults.d/stop-clean.json), for a settings document that names none.
 const SLOTS_FRESH_DEFAULT: f64 = 300.0;
 const WAKES: &str = "meeting.stall_wakes";
 const REWAKE: &str = "meeting.stall_rewake_m";
@@ -100,10 +90,13 @@ fn seed_norms(seed: &str, settings: &Settings) -> meeting::Norms {
     meeting::read_norms(seed, &fallback)
 }
 
-/// `meld.life_of`: (the lifecycle, its norms, the time of its last move or None) for one epoch, read from every row of
-/// it. A help ask's answer may come from the seat a stall invited (`rescuers`); the agreement record is the door's
-/// per-seat read and the timer passes none, as gen3's `life_of(..., record=None)`.
-fn life_of(room: &Room, epoch: i64, seed: &str, convener: &str, invited: &[String], now: i64, settings: &Settings) -> (meeting::Life, meeting::Norms, Option<i64>) {
+fn live_seat(store: &ChatStore, name: &str, now: i64) -> String {
+    crate::roster::resolve_live_seat(store, name, now).unwrap_or_else(|| name.to_string())
+}
+
+/// `meld.life_of`: (the lifecycle, its norms, the time of its last move or None) for one epoch, read from every row of it.
+#[allow(clippy::too_many_arguments)]
+fn life_of(store: &ChatStore, room: &Room, epoch: i64, seed: &str, convener: &str, invited: &[String], now: i64, settings: &Settings) -> (meeting::Life, meeting::Norms, Option<i64>) {
     let spoken: Vec<meeting::Spoken> = room
         .rows
         .iter()
@@ -111,7 +104,7 @@ fn life_of(room: &Room, epoch: i64, seed: &str, convener: &str, invited: &[Strin
         .filter_map(|(m, s)| {
             let s = s.as_ref().filter(|s| s.epoch == Some(epoch))?;
             Some(meeting::Spoken {
-                from: s.from.clone(),
+                from: live_seat(store, &s.from, now),
                 text: s.text.clone(),
                 at: meeting::row_time(m.get("ts").and_then(Value::as_str)),
                 marker: s.marker.map(str::to_string),
@@ -120,10 +113,10 @@ fn life_of(room: &Room, epoch: i64, seed: &str, convener: &str, invited: &[Strin
         })
         .collect();
     let n = seed_norms(seed, settings);
-    let mut parties: BTreeSet<String> = invited.iter().cloned().collect();
-    parties.insert(convener.to_string());
+    let mut parties: BTreeSet<String> = invited.iter().map(|s| live_seat(store, s, now)).collect();
+    parties.insert(live_seat(store, convener, now));
     if n.ask() == Some("help") {
-        parties.extend(meeting::rescuers(&room.rows, epoch));
+        parties.extend(meeting::rescuers(&room.rows, epoch).into_iter().map(|s| live_seat(store, &s, now)));
     }
     let last = spoken.iter().filter_map(|r| r.at).max();
     let parties: Vec<String> = parties.into_iter().collect();
@@ -248,10 +241,12 @@ fn stall_look(store: &ChatStore, settings: &Settings, plane: &WakePlane, poster:
     };
     let (epoch, convener, seed) = room.seed(None, false);
     let (Some(epoch), Some(convener), Some(seed)) = (epoch, convener, seed) else { return Ok((None, None)) };
-    let invited = invited(&seed);
-    let (life, n, last) = life_of(&room, epoch, &seed, &convener, &invited, now as i64, settings);
+    let now_i = now as i64;
+    let convener = live_seat(store, &convener, now_i);
+    let invited: Vec<String> = invited(&seed).into_iter().map(|s| live_seat(store, &s, now_i)).collect();
+    let (life, n, last) = life_of(store, &room, epoch, &seed, &convener, &invited, now_i, settings);
     let wakes = meeting::wakes_of(&room.rows, epoch, last);
-    let (stage, again) = meeting::next_wake(&life, last, &wakes, now as i64, &n, settings.int(WAKES), settings.int(REWAKE));
+    let (stage, again) = meeting::next_wake(&life, last, &wakes, now_i, &n, settings.int(WAKES), settings.int(REWAKE));
     let Some(stage) = stage else { return Ok((None, again)) };
     let mut parties: Vec<String> = std::iter::once(convener.clone()).chain(invited.iter().cloned()).collect();
     parties.sort();
@@ -260,7 +255,7 @@ fn stall_look(store: &ChatStore, settings: &Settings, plane: &WakePlane, poster:
     let closed: BTreeSet<String> = room
         .said()
         .filter(|s| s.epoch == Some(epoch) && s.marker == Some("DONE"))
-        .map(|s| s.from.clone())
+        .map(|s| live_seat(store, &s.from, now_i))
         .collect();
     let open_parties: Vec<String> = parties.iter().filter(|p| !closed.contains(*p)).cloned().collect();
     let (words, to) = if stage == 1 {
@@ -315,7 +310,6 @@ fn converge_look(store: &ChatStore, plane: &WakePlane, poster: &Poster, room_nam
     let mut parties: Vec<String> = vec![convener.clone()];
     parties.extend(invited.iter().filter(|p| **p != convener).cloned());
     let req = converge::required_parties(Some(convener.as_str()), &invited);
-    // The door's own reads, on a seat-less door: the REVEAL is the timer's, as gen3's converge.look posts it.
     let review_fn = |_: &str, _: &[String]| BTreeMap::<String, Value>::new();
     let door = Door {
         store,
@@ -351,8 +345,7 @@ fn converge_look(store: &ChatStore, plane: &WakePlane, poster: &Poster, room_nam
     Ok(None)
 }
 
-/// The timer. `pass_once` is the whole of its work; the clock re-arms at what it answers, or `meeting.stall_look_max_s`
-/// so a meeting opened meanwhile is picked up before its own stall can fall due (gen3 stallwake.Watch).
+/// The timer.
 #[derive(Default)]
 pub struct Watch {
     due: BTreeMap<String, f64>,
@@ -400,8 +393,6 @@ impl Watch {
         let poster = Poster::new(store, settings, plane, caller).with_seats(seats);
         for room in rooms {
             self.due.remove(&room);
-            // gen3's one try per room: a look that raises ends the room's looks, keeps what earlier looks answered,
-            // and re-reads it a cap later; the others go on.
             let mut due: Vec<f64> = Vec::new();
             let mut failed = false;
             match rapid::look(store, &room, now, plane) {

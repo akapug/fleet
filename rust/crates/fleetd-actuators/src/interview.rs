@@ -1,6 +1,3 @@
-//! Duty 14 `fleet interview [--questions] [--redo]` (`task/13229`):
-//! gen3 `fleetd/seats/ops.py:956` + `rust/crates/fleetd-bin/src/cli_interview.rs` + `fleetd/interview.py`.
-//!
 //! `cli.run` answers `--help`/`-h` with `USAGE` (rc 0), refuses unknown flags (rc 2), and for a valid
 //! call returns an `exec` spec pointing at `<fleetd> interview --global <global> [args...]` so
 //! interactive terminal I/O runs in the caller's terminal via `cliExec` without blocking the resident.
@@ -19,7 +16,6 @@ use std::fs;
 use std::io::{self, BufRead, IsTerminal, Write};
 use std::path::{Path, PathBuf};
 
-/// Gen3 `fleetd/interview.py` `USAGE`.
 pub const USAGE: &str = "usage: fleet interview [--questions] [--redo]";
 
 const VERBS: [&str; 1] = ["interview"];
@@ -326,8 +322,6 @@ impl ProfileStore {
             .map_err(|e| format!("cannot write {}: {e}", self.profile_path().display()))
     }
 
-    /// Writes a dated note compatible with `fleet whoami` (`fleetd-tasks/src/owner/posture.rs`),
-    /// skipping when an identical active note already exists (gen3 `Unchanged`).
     fn add_note(&self, text: &str, topic: &str) -> Result<(), String> {
         let dir = self.notes_dir();
         if self.has_identical_active_note(text, topic) {
@@ -646,7 +640,6 @@ fn run_interactive(
     Ok(0)
 }
 
-/// Core decision tree from gen3 `fleetd/interview.py` `interview()`.
 pub fn run_interview_flow(
     global: &Path,
     args: &[String],
@@ -704,7 +697,7 @@ mod tests {
     }
 
     #[test]
-    fn help_bad_args_and_exec_spec_match_gen3() {
+    fn help_bad_args_and_exec_spec_match_prior() {
         let duty = Interview::new(Path::new("/tmp/g")).with_exe(PathBuf::from("/usr/local/bin/fleetd"));
         let mut req = Map::new();
         req.insert("cwd".into(), json!("/work"));

@@ -28,8 +28,6 @@ func write(t *testing.T, path, body string) {
 	}
 }
 
-// 11-07: a routed build's fetched .fab-artifacts/<job> rode the next snapshot's untracked files. client.py's twin is
-// tests/fabd/test_artifacts_out_of_snapshot.py.
 func TestABuildThenATestShipsNoArtifact(t *testing.T) {
 	repo := filepath.Join(t.TempDir(), "repo")
 	runGit(t, filepath.Dir(repo), "init", "-q", repo)

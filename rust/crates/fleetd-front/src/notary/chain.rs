@@ -1,7 +1,4 @@
-//! The record's check: a notary log's hash chain, its signed heads and its witness's countersignatures, judged the way
-//! the notary core judges them, kept across appends and rotations. Ports the core's `check`, `Checker` and `Report`
-//! (gen3 `~/.fleet/_global/notary/core/notary.py` from notary-core 20b99ed, sha256 348ab48a) and `fleetd/notaryread.py`
-//! `report_words` / `_box_pk` (gen3 fleetd-rebuild 7e2b6155).
+//! The record's check: a notary log's hash chain, its signed heads and its witness's countersignatures, judged the way the notary core judges them, kept across appends and rotations.
 //!
 //! A status proves the byte targets captured at open, under one total ledger-read budget. A cached prefix can be
 //! reused for an unchanged file, or after hashing that prefix again on the same descriptor as the suffix. A tail
@@ -88,8 +85,6 @@ pub struct Report {
     pub unknown: Option<String>,
 }
 
-/// Where a held digest stands: gen3's five-field identity (dev, ino, size, mtime_ns, ctime_ns), the offset through
-/// its last whole line, and the sha256 of the `tail` bytes just before that offset.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Cursor {
     dev: u64,
@@ -256,6 +251,35 @@ impl Snapshot {
         });
         self.stable()?;
         result.map(|()| entries)
+    }
+
+    pub(super) fn find_entry(&mut self, seq: i64, chunk: usize) -> io::Result<Option<serde_json::Value>> {
+        let mut found: Option<serde_json::Value> = None;
+        let result = (0..self.files.len()).try_for_each(|i| {
+            if found.is_some() {
+                return Ok(());
+            }
+            let closed = self.closed(i);
+            let mut reader = self.reader(i, 0, self.files[i].stamp.len())?;
+            let chunk = reader.chunk(chunk);
+            each_line(&mut reader, chunk, closed, None, |line| {
+                if found.is_some() {
+                    return Ok(());
+                }
+                let parsed = row(line)?;
+                let matches_seq = int(parsed.get("seq")) == Some(seq)
+                    || (seq == 0 && text(&parsed, "k") == Some("g"));
+                if matches_seq {
+                    let doc: serde_json::Value = serde_json::from_slice(line)
+                        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+                    found = Some(doc);
+                }
+                Ok(())
+            })
+            .map(|_| ())
+        });
+        self.stable()?;
+        result.map(|()| found)
     }
 
     fn closed(&self, i: usize) -> bool {
@@ -618,8 +642,6 @@ impl Checker {
         }
     }
 
-    /// The rows handed now, each judged once: from the last hand when it was there, else verified here (the core's
-    /// `wrows`, task/12840: only the last hand is kept).
     fn judge(&mut self, rows: Option<&[PyJson]>, keys: Option<&[String]>) {
         let (Some(rows), Some(keys)) = (rows, keys) else {
             self.wrows.clear();

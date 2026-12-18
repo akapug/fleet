@@ -1,8 +1,5 @@
 //! Folded chat verbs (`fleet chat standup`, `fleet chat council*`, `fleet chat reveal`,
 //! `fleet chat verdict`) and the `fleet chat retire-rooms` seam on Duty 9 (`fleetd-chat`).
-//!
-//! Lifted verbatim from gen3 `rust/crates/fleetd-bin/src/cli_folded.rs` (`chat standup`)
-//! and `rust/crates/fleetd-bin/src/cli_chat_write.rs` (`council`, `retire-rooms`).
 
 use fleetd_infra::duty::CliAnswer;
 use serde_json::{Map, Value};
@@ -39,14 +36,12 @@ fn folded_answer(args: &[String], usage: String, body: String) -> CliAnswer {
     if asks_help(args) { help_answer(vec![usage, body]) } else { CliAnswer::refuse(2, body) }
 }
 
-/// Gen3 `cli_folded.rs` `chat standup` arm.
 pub fn serve_standup(args: &[String]) -> CliAnswer {
     let usage = format!("usage: fleet chat standup is folded into `{MELD_INVITE}`: name the peers and the topic there. A standup's style is the team norm `meeting.style` (pair, standup or council), stamped into the room at invite.");
     let body = format!("fleet chat standup is folded into one meeting verb: `{MELD_INVITE}` opens a standup (a peer list of two or more, under the team's `meeting.style=standup` norm, ending when every invited seat closes [DONE]). Nothing was posted.");
     folded_answer(args, usage, body)
 }
 
-/// Gen3 `cli_chat_write.rs` `council` (`chat council`, `council-abort`, `council-status`, `reveal`, `verdict`).
 pub fn serve_council(sub: &str, args: &[String]) -> CliAnswer {
     let mut text = COUNCIL_INTRO.to_string();
     if matches!(sub, "verdict" | "reveal") {
@@ -55,7 +50,6 @@ pub fn serve_council(sub: &str, args: &[String]) -> CliAnswer {
     folded_answer(args, COUNCIL_USAGE.to_string(), text)
 }
 
-/// Gen3 `cli_chat_write.rs` `retirement` (`fleet chat retire-rooms`).
 pub fn serve_retire_rooms(seam: Option<&RetireRoomsFn>, args: &[String]) -> CliAnswer {
     if let Some(f) = seam {
         let refs: Vec<&str> = args.iter().map(String::as_str).collect();
@@ -64,14 +58,7 @@ pub fn serve_retire_rooms(seam: Option<&RetireRoomsFn>, args: &[String]) -> CliA
     if asks_help(args) { help_answer(vec![RETIRE_USAGE.to_string()]) } else { CliAnswer::refuse(1, RETIRE_NOT_MOUNTED.to_string()) }
 }
 
-/// Write classifier for Duty 9 `cli.run` words:
-/// - `beacons`: writes iff `--post` (and not help).
-/// - `chat retire-rooms`: writes iff `--apply` (and not help and not `--dry-run`, matching gen3 `writes.rs`).
-/// - `chat log-flush`: never — it reads the rooms, appends their new rows to the disk journal and advances the
-///   flush marks; no room row changes, so the verb is classified read-only.
-/// - `chat restore-journal`: never — only dry-run `--positions` digest is served here (no room or cursor writes;
-///   `--apply` is refused rc=2).
-/// - Folded verbs (`chat standup`, `chat council*`, `chat reveal`, `chat verdict`): never write.
+/// Write classifier for Duty 9 `cli.run` words: - `beacons`: writes iff `--post` (and not help).
 pub fn chat_words_writes(request: &Map<String, Value>) -> bool {
     let Some(words) = fleetd_infra::duty::words(request).filter(|w| !w.is_empty() && !asks_help(w)) else {
         return false;
@@ -92,7 +79,7 @@ mod tests {
     use serde_json::json;
 
     #[test]
-    fn standup_and_council_match_gen3_folded_contract() {
+    fn standup_and_council_match_prior_folded_contract() {
         let help = serve_standup(&["--help".into()]);
         assert_eq!(help.rc, 0);
         assert_eq!(help.lines.len(), 2);

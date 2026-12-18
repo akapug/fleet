@@ -1,4 +1,50 @@
 {
- "wip_cap": {"floor": [1, 50], "hours": [1, 24], "window_hours": [1, 72], "stale_hours": [1, 72]},
- "lane_suite": {"max_in_flight": [1, 8], "min_free_cores": [1, 256], "min_free_disk_gb": [0, 1000000], "capacity_backoff_s": [30, 86400], "capacity_retries": [1, 64], "status_record_max_bytes": [512, 65536], "status_poll_ms": [1, 1000]}
+  "wip_cap": {
+    "floor": [
+      1,
+      50
+    ],
+    "hours": [
+      1,
+      24
+    ],
+    "window_hours": [
+      1,
+      72
+    ],
+    "stale_hours": [
+      1,
+      72
+    ]
+  },
+  "lane_suite": {
+    "max_in_flight": [
+      1,
+      8
+    ],
+    "min_free_cores": [
+      1,
+      256
+    ],
+    "min_free_disk_gb": [
+      0,
+      1000000
+    ],
+    "capacity_backoff_s": [
+      30,
+      86400
+    ],
+    "capacity_retries": [
+      1,
+      64
+    ],
+    "status_record_max_bytes": [
+      512,
+      65536
+    ],
+    "status_poll_ms": [
+      1,
+      1000
+    ]
+  }
 }

@@ -1,0 +1,136 @@
+Allow GOOS=darwin cross-compilation of cmd/fabc (diskcushion statfs unit and rungwait SO_PEERCRED).
+Sits after 380-fabc_disk_cushion.patch and 470-follow_wait_mux.patch; Linux behaviour is unchanged.
+
+diff --git a/cmd/fabc/diskcushion.go b/cmd/fabc/diskcushion.go
+index 337b259..56c8b7a 100644
+--- a/cmd/fabc/diskcushion.go
++++ b/cmd/fabc/diskcushion.go
+@@ -73,10 +73,7 @@ var statVolume = func(path string) (cushionVolume, error) {
+ 	if err := syscall.Statfs(where, &fs); err != nil {
+ 		return cushionVolume{}, &os.PathError{Op: "statfs", Path: where, Err: err}
+ 	}
+-	unit := int64(fs.Frsize)
+-	if unit <= 0 {
+-		unit = int64(fs.Bsize)
+-	}
++	unit := statfsBlockUnit(&fs)
+ 	mount := where
+ 	for mount != "/" {
+ 		var up syscall.Stat_t
+diff --git a/cmd/fabc/diskcushion_linux.go b/cmd/fabc/diskcushion_linux.go
+new file mode 100644
+index 0000000..0d17151
+--- /dev/null
++++ b/cmd/fabc/diskcushion_linux.go
+@@ -0,0 +1,12 @@
++//go:build linux
++
++package main
++
++import "syscall"
++
++func statfsBlockUnit(fs *syscall.Statfs_t) int64 {
++	if fs.Frsize > 0 {
++		return int64(fs.Frsize)
++	}
++	return int64(fs.Bsize)
++}
+diff --git a/cmd/fabc/diskcushion_other.go b/cmd/fabc/diskcushion_other.go
+new file mode 100644
+index 0000000..eee22ad
+--- /dev/null
++++ b/cmd/fabc/diskcushion_other.go
+@@ -0,0 +1,9 @@
++//go:build !linux
++
++package main
++
++import "syscall"
++
++func statfsBlockUnit(fs *syscall.Statfs_t) int64 {
++	return int64(fs.Bsize)
++}
+diff --git a/cmd/fabc/rungwait.go b/cmd/fabc/rungwait.go
+index 50b3218..c9702c2 100644
+--- a/cmd/fabc/rungwait.go
++++ b/cmd/fabc/rungwait.go
+@@ -123,7 +123,13 @@ func cmdRungWaitBroker() int {
+ // rungWaitSocket consumes file, returning a pollable CLOEXEC duplicate only
+ // for a connected Unix socket of the requested kind. SO_PEERCRED describes
+ // the creator of a Linux socketpair, even after its other end is inherited.
+-func rungWaitSocket(file *os.File, kind int, parent *syscall.Ucred) (*net.UnixConn, *syscall.Ucred, error) {
++type rungWaitPeer struct {
++	Pid int32
++	Uid uint32
++	Gid uint32
++}
++
++func rungWaitSocket(file *os.File, kind int, parent *rungWaitPeer) (*net.UnixConn, *rungWaitPeer, error) {
+ 	defer file.Close()
+ 	fd := int(file.Fd())
+ 	socketType, err := syscall.GetsockoptInt(fd, syscall.SOL_SOCKET, syscall.SO_TYPE)
+@@ -134,7 +140,7 @@ func rungWaitSocket(file *os.File, kind int, parent *syscall.Ucred) (*net.UnixCo
+ 	if _, ok := addr.(*syscall.SockaddrUnix); err != nil || !ok {
+ 		return nil, nil, errors.New("rung wait descriptor is not a connected Unix socket")
+ 	}
+-	peer, err := syscall.GetsockoptUcred(fd, syscall.SOL_SOCKET, syscall.SO_PEERCRED)
++	peer, err := rungWaitPeerCred(fd)
+ 	if err != nil || peer == nil || (parent != nil && *peer != *parent) {
+ 		return nil, nil, errors.New("rung wait descriptor does not belong to the control peer")
+ 	}
+@@ -240,7 +246,7 @@ func recvRungWaitFD(ctl *net.UnixConn) (int, error) {
+ 	return -1, nil
+ }
+ 
+-func serveRungWaitBroker(ctl *net.UnixConn, parent *syscall.Ucred, b *fabd.Binding, scope rungWaitBinding, wait rungWaitCall) error {
++func serveRungWaitBroker(ctl *net.UnixConn, parent *rungWaitPeer, b *fabd.Binding, scope rungWaitBinding, wait rungWaitCall) error {
+ 	ctx, cancel := context.WithCancel(context.Background())
+ 	var children sync.WaitGroup
+ 	defer func() { cancel(); children.Wait() }()
+diff --git a/cmd/fabc/rungwait_linux.go b/cmd/fabc/rungwait_linux.go
+new file mode 100644
+index 0000000..986fab3
+--- /dev/null
++++ b/cmd/fabc/rungwait_linux.go
+@@ -0,0 +1,13 @@
++//go:build linux
++
++package main
++
++import "syscall"
++
++func rungWaitPeerCred(fd int) (*rungWaitPeer, error) {
++	u, err := syscall.GetsockoptUcred(fd, syscall.SOL_SOCKET, syscall.SO_PEERCRED)
++	if err != nil || u == nil {
++		return nil, err
++	}
++	return &rungWaitPeer{Pid: u.Pid, Uid: u.Uid, Gid: u.Gid}, nil
++}
+diff --git a/cmd/fabc/rungwait_other.go b/cmd/fabc/rungwait_other.go
+new file mode 100644
+index 0000000..9f04b44
+--- /dev/null
++++ b/cmd/fabc/rungwait_other.go
+@@ -0,0 +1,9 @@
++//go:build !linux
++
++package main
++
++import "errors"
++
++func rungWaitPeerCred(int) (*rungWaitPeer, error) {
++	return nil, errors.New("rung wait peer credentials require linux")
++}
+diff --git a/cmd/fabc/rungwait_test.go b/cmd/fabc/rungwait_test.go
+index ac16423..1febfd6 100644
+--- a/cmd/fabc/rungwait_test.go
++++ b/cmd/fabc/rungwait_test.go
+@@ -37,7 +37,7 @@ func rungTestPair(t *testing.T, kind int) (*os.File, *os.File) {
+ 	return a, b
+ }
+ 
+-func rungTestConn(t *testing.T, f *os.File, kind int) (*net.UnixConn, *syscall.Ucred) {
++func rungTestConn(t *testing.T, f *os.File, kind int) (*net.UnixConn, *rungWaitPeer) {
+ 	t.Helper()
+ 	conn, peer, err := rungWaitSocket(f, kind, nil)
+ 	if err != nil {

@@ -1,23 +1,7 @@
-//! The beacon registry and the seat wake-path census (gen3 `fleetd/chatread/beacons.py`, 501 normalized lines).
-//!
 //! Two kinds of waiter wake a seat: one armed through this resident and still live (the owed index's
 //! `owedindex.live_waiter`), and an OLD RELEASE's `fleet chat wait`, which registers `<casefold seat>.<pid>.json` under
 //! `<global>/.state/beacons` and stamps `ended` on its own row when a one-shot rings (`end_wait`). A one-shot's exit IS
 //! the wake, so a row that ended inside the re-arm grace reads WAKING, not dead, exactly as the census reads it.
-//!
-//! THE BOUND (gen3 beacons.py:75-99, measured 11-23: 18,069 row files, 17,978 a pid that had exited, the oldest from
-//! August). Every `fleet chat wait` is a row `<seat>.<pid>.json` (`register_wait`) and its end only stamps the row
-//! (`end_wait`); nothing deleted one, so every reader paid for the whole history and `fleet beacons` ran past fleetd's
-//! handler deadline. `select` keeps a row when its pid is running (never deleted, whoever runs it), when it was written
-//! inside `horizon_s` (it may still read WAKING), or when it is among the seat's newest `beacons.history_per_seat` rows
-//! written inside `beacons.history_s`. The rest is DROPPED. Ages are the file's own mtime: `register_wait` writes a row at
-//! its arm and `end_wait` at its end, so the mtime is the row's last event, read with a stat, never a parse.
-//!
-//! WHAT THIS MODULE DOES NOT OWN. Three readings are another duty's, all still `status: rewrite` in `ledger/rows.jsonl`
-//! (`fleetd/waiters.py` duty 01, `fleetd/hooks/seatwho.py` duty 06, `fleetd/chatread/liveness.py` + `fleetd/seats/state.py`
-//! duty 02/09). They arrive through [`Readings`], filled by the caller from what is built and left [`Reading::Unknown`]
-//! where nothing is: an unknown reading never denies a wake path (gen3 beacons.py:14-17, "a row a reader cannot prove is
-//! never reported DEAF"). This is the seam, named, never a fabricated verdict.
 
 use crate::error::{ChatError, Result};
 use crate::settings::Settings;
@@ -26,21 +10,16 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-/// The verdict words gen3's census prints (beacons.py:35-36).
 pub const COVERED: &str = "covered";
 pub const WAKING: &str = "WAKING";
 pub const BUSY: &str = "BUSY";
 pub const DEAF: &str = "DEAF";
-/// `wake_path`'s word for a seat only its pane wakes (gen3 beacons.py:39, `seatwho.pane_woken`): reachable by a line
-/// typed into its pane, whatever wait it holds.
 pub const PANE: &str = "PANE";
 
-/// Phases in which a live wait is NOT waiting (gen3 beacons.py:41). A row in one of these is not a wake path.
 pub const NOT_WAITING: &[&str] = &["arming", "deferring"];
 /// The end causes a one-shot's or a WARM wait's exit records, after which it reads WAKING inside the re-arm grace.
 pub const ONCE_HOWS: &[&str] = &["once", "warm-expiry"];
 
-/// The causes a STOPPED beacon record may name (gen3 beacons.py:219). A record with any other `how` is not a record.
 pub const STOPPED_HOWS: &[&str] = &[
     "no_reader",
     "superseded",
@@ -51,7 +30,6 @@ pub const STOPPED_HOWS: &[&str] = &[
     "lease-inferred",
     "unknown",
 ];
-/// How long a STOPPED record stands before it is silence (gen3 beacons.py:222).
 pub const STOPPED_TTL_S: f64 = 6.0 * 3600.0;
 
 // ---------------------------------------------------------------------------
@@ -78,8 +56,6 @@ impl<T> Reading<T> {
     }
 }
 
-/// `fleetd/waiters.py` `prove(pid, proc)` (duty 01): the seat a live pid's argv proves it waits for, its start time, and
-/// whether its output reaches a reader (`wakes`). `None` when the process has gone or its argv proves nothing.
 pub type ProveFn = fn(u64, &Path) -> Option<Proven>;
 
 /// A live pid's proof of what it waits for: the seat `waiters.prove` names, its start time, and whether `waiters.wakes`
@@ -95,15 +71,8 @@ pub struct Proven {
 /// the registry half only and never fabricates a verdict from a reading it cannot make.
 #[derive(Debug, Clone, Default)]
 pub struct Readings {
-    /// `fleetd/waiters.py` `prove` + `wakes` (duty 01), bound per pid. `None` where the waiters reader is not bound:
-    /// no row is a PROVEN wake path, and none is called DEAF on that account either.
     pub prove: Option<ProveFn>,
-    /// `fleetd/hooks/seatwho.py` `pane_woken(seat)` (duty 06): whether only this seat's pane wakes it. Unknown where
-    /// seatwho is not bound.
     pub pane_wakes: Reading<bool>,
-    /// `fleetd/chatread/liveness.py` `read(seat)` (duty 02/09): the recipient's measured DOWN state, or `None` when duty
-    /// 2's census does not read it down. Unknown where no census is bound. The post door and the meld invite bind it from
-    /// duty 2's census (`Poster::down_of`, `beaconcensus::SeatSide::down_verdict`); it vetoes [`Readings::busy`].
     pub down: Reading<Option<String>>,
     /// `owedindex.live_waiter(seat)` (duty 09 data plane): the pid of a live wait armed through this resident, or `None`.
     pub live_waiter: Reading<Option<u64>>,
@@ -116,7 +85,6 @@ pub struct Readings {
 // The registry: where the rows live and how a name reads.
 // ---------------------------------------------------------------------------
 
-/// The old registry's key: the casefolded seat, never the cursor key (gen3 beacons.py:45-47).
 pub fn registry_key(seat: &str) -> String {
     seat.to_lowercase()
 }
@@ -126,8 +94,6 @@ pub fn registry_dir(global_dir: &Path) -> PathBuf {
     global_dir.join(".state").join("beacons")
 }
 
-/// `(stem, pid)` for a registry row's file name `<seat>.<pid>.json`, or `None` for anything else in the directory
-/// (gen3 beacons.py:51-55).
 pub fn row_name(name: &str) -> Option<(String, u64)> {
     let stem_ext = name.strip_suffix(".json")?;
     let (stem, pid) = stem_ext.rsplit_once('.')?;
@@ -140,23 +106,21 @@ pub fn row_name(name: &str) -> Option<(String, u64)> {
     Some((stem.to_string(), pid.parse().ok()?))
 }
 
-/// Any process holds this pid. Deliberately WIDER than `alive` (no incarnation check): a row is never deleted while its
-/// pid runs, whoever runs it, so a reused pid can only keep a row longer, never cost a live waiter its row
-/// (gen3 beacons.py:58-62).
+/// Any process holds this pid.
 pub fn pid_running(pid: u64, proc: &Path) -> bool {
+    #[cfg(target_os = "macos")]
+    if proc == Path::new("/proc") {
+        return u32::try_from(pid).is_ok_and(fleetd_infra::proc::pid_alive);
+    }
     proc.join(pid.to_string()).exists()
 }
 
-/// Seconds after its last write during which a pid-gone row can still be read WAKING: the harness lease (`lease_age`),
-/// the re-arm grace (`once_age`, `cap_age`) and the recorded-end skew (gen3 beacons.py:65-69).
 pub fn horizon_s(settings: &Settings) -> f64 {
     settings.number("beacons.lease_s")
         + settings.number("beacons.rearm_grace_s")
         + settings.number("beacons.expiry_skew_s")
 }
 
-/// One registry row as `select` returns it: its file name, the stem (the casefolded seat, as written), its pid and the
-/// file's own mtime in Unix seconds (gen3 beacons.py:74-107).
 #[derive(Debug, Clone, PartialEq)]
 pub struct RegistryRow {
     pub name: String,
@@ -165,9 +129,6 @@ pub struct RegistryRow {
     pub mtime: f64,
 }
 
-/// `(kept, dropped)`: the registry rows a reader needs and the rows nobody reads, kept newest first per seat
-/// (gen3 beacons.py:75-107). A missing directory is an empty registry; any other listing failure is an error. `seat`
-/// reads one seat's rows only.
 pub fn select(
     where_: &Path,
     seat: Option<&str>,
@@ -240,9 +201,6 @@ pub fn select(
     Ok((kept, dropped))
 }
 
-/// Delete the registry rows `select` drops, plus an atomic write's leftover `.tmp` and an unproven arm record past
-/// `beacons.history_s`, and a stopped record past `STOPPED_TTL_S` (gen3 beacons.py:109-151). A pid is re-proved gone and the mtime unchanged at the unlink, so a waiter
-/// that registered on a reused pid in between keeps its row. `apply=false` counts and deletes nothing.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct PruneReport {
     pub kept: usize,
@@ -253,7 +211,6 @@ pub struct PruneReport {
     pub skipped: usize,
 }
 
-/// The pruning half of `prune` (gen3 beacons.py:109-151).
 pub fn prune(
     where_: &Path,
     now: f64,
@@ -334,8 +291,6 @@ pub fn prune(
     Ok(out)
 }
 
-/// One row's parsed JSON body, with its pid from the file name merged in (gen3 beacons.py:153-171). An unreadable row
-/// is `{}` with its pid: the name still speaks. `blind` is true when the registry could not be listed.
 pub fn entries(where_: &Path, seat: &str, now: f64, proc: &Path, settings: &Settings) -> (Vec<RegistryRow>, bool) {
     match select(where_, Some(seat), now, proc, settings) {
         Ok((kept, _dropped)) => (kept, false),
@@ -343,9 +298,6 @@ pub fn entries(where_: &Path, seat: &str, now: f64, proc: &Path, settings: &Sett
     }
 }
 
-/// Read a registry row's JSON body, merging in the pid the file name carries (gen3 beacons.py:153-171). An unreadable
-/// body is `{"unreadable": true}` with its pid: the pid in the name still speaks, and `proven_wake` refuses it.
-/// `None` only when the row vanished between listing and read.
 pub fn row_body(where_: &Path, row: &RegistryRow) -> Option<serde_json::Value> {
     let bytes = match fleetd_infra::fs::read_regular(&where_.join(&row.name)) {
         Ok(b) => b,
@@ -366,8 +318,6 @@ pub fn row_body(where_: &Path, row: &RegistryRow) -> Option<serde_json::Value> {
 // Registration: persist a proven process incarnation across resident restarts.
 // ---------------------------------------------------------------------------
 
-/// The fields `register_wait` records with a row (gen3 beacons.py:173-198). `arm` is an opaque record of what the wait
-/// will look at, merged as items under `waiter`; evidence, never a decision.
 #[derive(Debug, Clone)]
 pub struct WaitArm<'a> {
     pub seat: &'a str,
@@ -379,8 +329,6 @@ pub struct WaitArm<'a> {
     pub arm: Option<serde_json::Map<String, serde_json::Value>>,
 }
 
-/// Persist a proven process incarnation (gen3 beacons.py:173-198). A row already carrying the same start, session and no
-/// end keeps its `armed` stamp; otherwise a fresh one. Returns the path written.
 pub fn register_wait(global_dir: &Path, arm: &WaitArm<'_>, now: f64) -> Result<PathBuf> {
     if !valid_name(arm.seat) {
         return Ok(PathBuf::new());
@@ -409,7 +357,6 @@ pub fn register_wait(global_dir: &Path, arm: &WaitArm<'_>, now: f64) -> Result<P
         arm.room.map(|r| serde_json::json!(r)).unwrap_or(serde_json::Value::Null),
     );
     if let Some(extra) = &arm.arm {
-        // "the two are merged as items: the record's own value wins, nothing collides" (gen3 beacons.py:196).
         for (k, v) in extra {
             waiter.insert(k.clone(), v.clone());
         }
@@ -427,7 +374,6 @@ pub fn register_wait(global_dir: &Path, arm: &WaitArm<'_>, now: f64) -> Result<P
     Ok(path)
 }
 
-/// Keep the explicit terminal cause for the census and re-arm grace (gen3 beacons.py:200-214).
 pub fn end_wait(global_dir: &Path, seat: &str, pid: u64, how: &str, now: f64) -> Result<()> {
     if !valid_name(seat) {
         return Ok(());
@@ -534,10 +480,6 @@ pub fn stopped_path(global_dir: &Path, seat: &str) -> PathBuf {
     registry_dir(global_dir).join(format!("{}.stopped.json", registry_key(seat)))
 }
 
-/// Record that this seat's beacon STOPPED without delivering a row (gen3 beacons.py:230-273). ONE STOP, ONE RECORD: a
-/// record already standing for the same `how` (and `by`) is left alone, so its `at` never moves forward and re-nags the
-/// seat. The census's record replaces a wait's exit record of the same `how`, and an exit record never replaces the
-/// census's (11-26). `waiters` is `[[pid, start], ...]`, refreshed in place when a pass judges the same spell again.
 #[allow(clippy::too_many_arguments)]
 pub fn record_stopped(
     global_dir: &Path,
@@ -597,7 +539,6 @@ pub fn record_stopped(
     Ok(())
 }
 
-/// A beacon armed again: the seat is covered, so the stopped record is spent (gen3 beacons.py:275-281).
 pub fn clear_stopped(global_dir: &Path, seat: &str) {
     let _ = fs::remove_file(stopped_path(global_dir, seat));
 }
@@ -632,8 +573,7 @@ fn read_stopped(global_dir: &Path, seat: &str, now: f64) -> Result<Option<serde_
     }
 }
 
-/// The seat's last STOPPED beacon inside `STOPPED_TTL_S`, or `None`. A record older than the TTL, or one that will not
-/// read, is not a claim (gen3 beacons.py:283-299).
+/// The seat's last STOPPED beacon inside `STOPPED_TTL_S`, or `None`.
 pub fn stopped(global_dir: &Path, seat: &str, now: f64) -> Option<serde_json::Value> {
     read_stopped(global_dir, seat, now).ok().flatten()
 }
@@ -642,7 +582,6 @@ pub fn stopped(global_dir: &Path, seat: &str, now: f64) -> Option<serde_json::Va
 // Liveness and the wake path.
 // ---------------------------------------------------------------------------
 
-/// The row's own process is still running, and is the same incarnation when the row names one (gen3 beacons.py:311-317).
 pub fn alive(row: &serde_json::Value, proc: &Path) -> bool {
     let Some(pid) = row.get("pid").and_then(serde_json::Value::as_u64) else {
         return false;
@@ -656,8 +595,13 @@ pub fn alive(row: &serde_json::Value, proc: &Path) -> bool {
     }
 }
 
-/// The process's `(start time ticks, session id)` from `/proc/<pid>/stat`, or `None` when gone or zombie/dead.
+/// The process's `(start time ticks, session id)` from `/proc/<pid>/stat` (or `libproc`/`getsid` on macOS when
+/// `proc` is `/proc`), or `None` when gone or zombie/dead.
 pub(crate) fn proc_life_sid(pid: u64, proc: &Path) -> Option<(u64, i64)> {
+    #[cfg(target_os = "macos")]
+    if proc == Path::new("/proc") {
+        return u32::try_from(pid).ok().and_then(fleetd_infra::proc::process_life_sid);
+    }
     let Ok(raw) = fleetd_infra::fs::read_regular(&proc.join(pid.to_string()).join("stat")) else {
         return None;
     };
@@ -670,7 +614,6 @@ pub(crate) fn proc_life_sid(pid: u64, proc: &Path) -> Option<(u64, i64)> {
     Some((start, sid))
 }
 
-/// The process's start time from its one stat file, or `None` when it has gone or is a zombie (gen3 beacons.py:301-309).
 pub fn starttime(pid: u64, proc: &Path) -> Option<u64> { proc_life_sid(pid, proc).map(|(start, _)| start) }
 
 fn phase_not_waiting(row: &serde_json::Value) -> bool {
@@ -679,9 +622,6 @@ fn phase_not_waiting(row: &serde_json::Value) -> bool {
         .is_some_and(|p| NOT_WAITING.contains(&p))
 }
 
-/// Whether one registry row is a wake path for `seat` by the census's own reads (gen3 beacons.py:320-340): the wait still
-/// waiting, its process running in the incarnation the row names, proved by its argv to be this seat's waiter, and its
-/// output reaching a reader. A reading the caller could not supply (`Reading::Unknown`) never denies the row.
 pub fn proven_wake(row: &serde_json::Value, seat: &str, proc: &Path, readings: &Readings) -> bool {
     if phase_not_waiting(row) || !row.get("ended").map(serde_json::Value::is_null).unwrap_or(true) {
         return false;
@@ -707,12 +647,9 @@ pub fn proven_wake(row: &serde_json::Value, seat: &str, proc: &Path, readings: &
             return false;
         }
     }
-    // `waiters.wakes`: the row's output reaches a reader (`waiters.py:171`). A proof whose fd 1 reaches no reader is not
-    // a wake path (11-09: a `--seat S &` job whose output file outlived its Bash call woke nobody).
     proof.wakes
 }
 
-/// `[pid]` of the seat's registered waits that can wake it now, for `session` alone when named (gen3 beacons.py:342-358).
 pub fn waking(
     where_: &Path,
     seat: &str,
@@ -729,7 +666,6 @@ pub fn waking(
     let mut out = Vec::new();
     for row in rows {
         let Some(body) = row_body(where_, &row) else { continue };
-        // gen3: `row.get("session") in (None, session)` — a null session row waits for any session.
         let session_ok = match session {
             None => true,
             Some(s) => match body.get("session") {
@@ -745,8 +681,6 @@ pub fn waking(
     out
 }
 
-/// Seconds since a one-shot rang or a WARM wait expired, while inside the re-arm grace, else `None`
-/// (gen3 beacons.py:423-432).
 pub fn once_age(row: &serde_json::Value, now: f64, settings: &Settings) -> Option<f64> {
     if phase_not_waiting(row) {
         return None;
@@ -773,7 +707,6 @@ fn positive(value: Option<f64>) -> Option<f64> {
     (got.is_finite() && got > 0.0).then_some(got)
 }
 
-/// The instant this row's OWN declared cap ends its watch, or `None` when nothing declared one (gen3 beacons.py:443-461).
 pub fn cap_deadline(row: &serde_json::Value, settings: &Settings) -> Option<f64> {
     let waiter = row
         .get("waiter")
@@ -790,7 +723,6 @@ pub fn cap_deadline(row: &serde_json::Value, settings: &Settings) -> Option<f64>
     None
 }
 
-/// True when a capped watch's own declared deadline has passed (gen3 beacons.py:463-473).
 pub fn cap_lapsed(row: &serde_json::Value, now: f64, settings: &Settings) -> bool {
     if phase_not_waiting(row)
         || row.get("ended_how").is_some_and(|v| !v.is_null())
@@ -804,7 +736,6 @@ pub fn cap_lapsed(row: &serde_json::Value, now: f64, settings: &Settings) -> boo
     }
 }
 
-/// Seconds past a capped watch's declared deadline, inside the re-arm grace (gen3 beacons.py:475-486).
 pub fn cap_age(row: &serde_json::Value, now: f64, settings: &Settings) -> Option<f64> {
     if !cap_lapsed(row, now, settings) {
         return None;
@@ -819,8 +750,6 @@ pub fn cap_age(row: &serde_json::Value, now: f64, settings: &Settings) -> Option
     }
 }
 
-/// Seconds past the row's harness lease deadline, when its death has the lease's shape, else `None`
-/// (gen3 beacons.py:488-503).
 pub fn lease_age(row: &serde_json::Value, now: f64, settings: &Settings) -> Option<f64> {
     if phase_not_waiting(row)
         || row.get("ended_how").is_some_and(|v| !v.is_null())
@@ -842,7 +771,6 @@ pub fn lease_age(row: &serde_json::Value, now: f64, settings: &Settings) -> Opti
     }
 }
 
-/// Project an already-ended/gone row without discarding its cause at the grace boundary (gen3 beacons.py:505-527).
 pub fn terminal_state(row: &serde_json::Value, now: f64, settings: &Settings) -> serde_json::Value {
     let how = row.get("ended_how").and_then(serde_json::Value::as_str);
     let capped = cap_lapsed(row, now, settings);
@@ -886,7 +814,6 @@ pub fn terminal_state(row: &serde_json::Value, now: f64, settings: &Settings) ->
     out
 }
 
-/// Name observed ends, not an invented cause for every absent waiter (gen3 beacons.py:529-532).
 pub fn terminal_reason(rows: &[serde_json::Value]) -> String {
     let mut seen = std::collections::BTreeSet::new();
     let mut ordered = Vec::new();
@@ -909,9 +836,6 @@ fn ago(seconds: f64) -> String {
     }
 }
 
-/// `(verdict, why)`: covered, WAKING, BUSY, DEAF or PANE (gen3 beacons.py:558-608). An unreadable registry never claims
-/// absence.
-///
 /// A SEAT ONLY ITS PANE WAKES (`readings.pane_wakes`) reads PANE, or DEAF when its program is measured DOWN: never
 /// COVERED or WAKING from a wait it armed, because no wait wakes it. A one-shot exits between its wake and the next arm,
 /// even while the seat works: where no beacon is WAKING, first veto a measured DOWN, then read the one live-turn sensor
@@ -1001,18 +925,10 @@ pub fn wake_path(seat: &str, readings: &Readings, now: f64, proc: &Path, setting
     )
 }
 
-/// The BUSY verdict's lead: a seat in a turn is reachable by the doorbell its next tool-boundary hook rings, never "no live
-/// beacon" (12-08: a one-shot exits between its wake and the next arm, even while the seat works).
+/// The BUSY verdict's lead: a seat in a turn is reachable by the doorbell its next tool-boundary hook rings, never
+/// "no live beacon".
 pub const MID_TURN: &str = "mid-turn: hears it at its next hook";
 
-/// `busy_hook` (gen3 chatread/beacons.py:544-552): whether `seat` is in a turn whose next tool-boundary hook hands it an
-/// addressed row, the [`Readings::busy`] a post or invite binds. gen3's one sensor: a session of the seat's roster row
-/// whose own hook record (fleetd-seats `gather::hook_edges`, duty 2's reader) has a call or a turn start after its last
-/// turn end, inside `beacon_doorbell.busy_hook_s` (`look::edges_running`). A presence beat alone is not read: gen3 prints
-/// "no live beacon" for a seat whose only evidence is its own chat calls (chat_contract oracles job_c209aee8bf709cfc78ab3beb,
-/// job_ea231d3cb95049fc5a39d9c1), so the rescued lane's beat reading, which gen3 never had, is not carried.
-///
-/// Unread or stale reads not busy, as gen3's does: this never claims a wake path it did not read.
 pub fn busy_hook(store: &crate::store::ChatStore, seat: &str, now: f64) -> bool {
     let window = store.settings().number("beacon_doorbell.busy_hook_s");
     crate::wake::seat_sessions(store, seat, None).into_iter().flatten().any(|session| {
@@ -1020,8 +936,6 @@ pub fn busy_hook(store: &crate::store::ChatStore, seat: &str, now: f64) -> bool 
     })
 }
 
-/// [[pid, start], ...] of the waits of `seat` that are registered and running now, whatever they are proved to be
-/// (gen3 beacons.py:387-399). What a census record's `waiters` is held against.
 pub fn registered_waits(
     where_: &Path,
     seat: &str,
@@ -1044,7 +958,6 @@ pub fn registered_waits(
     out
 }
 
-/// The seat-name rule (gen3 fleetd/seats/patterns.py:3-11), the one `fleetd_seats::record::valid_name` owns.
 pub use fleetd_seats::record::valid_name;
 
 
@@ -1339,5 +1252,21 @@ mod tests {
         assert_eq!(verdict, DEAF);
         assert!(why.starts_with("no live beacon"), "{why}");
         let _ = fs::remove_dir_all(&global);
+    }
+
+    #[test]
+    fn proc_life_sid_matches_infra_process_life_sid_and_synthetic_stat() {
+        let pid = std::process::id();
+        let infra = fleetd_infra::proc::process_life_sid(pid).expect("infra process_life_sid must read");
+        assert_eq!(proc_life_sid(u64::from(pid), Path::new("/proc")), Some(infra));
+
+        let fake = tmpdir("darwin-stat-seam");
+        let pdir = fake.join("4242");
+        fs::create_dir_all(&pdir).unwrap();
+        let line = fleetd_infra::proc::format_synthetic_stat(4242, "fleet (wait)", 10, 4242, 88, 1_700_000_123_456_789);
+        fs::write(pdir.join("stat"), line).unwrap();
+        assert_eq!(proc_life_sid(4242, &fake), Some((1_700_000_123_456_789, 88)));
+        assert_eq!(starttime(4242, &fake), Some(1_700_000_123_456_789));
+        let _ = fs::remove_dir_all(&fake);
     }
 }

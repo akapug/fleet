@@ -233,7 +233,6 @@ fn a_failing_mutation_leaves_no_partial_row_on_the_engine() {
 
 #[test]
 fn a_duplicate_public_key_is_key_taken_and_writes_no_second_principal() {
-    // Tooth 3 (`storage.py:739` on the real engine): the same key twice is KEY_TAKEN.
     let key = fixture_key();
     let root = TempRoot::new("duplicate-real");
     let mut store = open_engine(&root);

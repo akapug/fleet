@@ -1,7 +1,3 @@
-//! Gen5 Duty 3 node GC duty: `<state_root>/node-gc.json` persistence, `capacity.read` `"gc"`
-//! 21-key projection (`GC_FACTS`), gen3 report parsing (`gc_report`, `gc_classes`, `gc_target`,
-//! `gc_cache`, `gc_failure`, `gc_line`), and the periodic `fabd-node-gc` background loop
-//! (gen3 `fabd/engine.py:5366-5531`, `fabd/server.py:3017-3019, 4183-4185`, `fabd/executors.py:5962-6044`).
 
 use crate::node_power::NodePower;
 use crate::node_runner::{NodeRunner, SshCallOpts};
@@ -21,7 +17,6 @@ pub const SKIP_HELD: &str = "held";
 /// not dialed and its silence is no failure.
 pub const SKIP_ASLEEP: &str = "asleep";
 
-/// State file storing per-node GC facts beside `fabd.sqlite3` (`gen3: <state_root>/node-gc.json`).
 pub const NODE_GC_FILE_NAME: &str = "node-gc.json";
 
 pub const DEFAULT_GC_EVERY_S: u64 = 3600;
@@ -31,20 +26,13 @@ pub const DEFAULT_GC_FILL_PCT: u64 = 85;
 pub const DEFAULT_GC_TAIL_LINES: usize = 12;
 pub const DEFAULT_GC_STORE_SHARE_MIN: f64 = 0.5;
 pub const DEFAULT_GC_TIMEOUT_S: u64 = 1800;
-/// node.gc_target_cap_gb: the GiB a node's warm targets may hold when its inventory names no capabilities.target_cap_gb
-/// (gen3 fabd/defaults.json; 0 is off).
 pub const DEFAULT_GC_TARGET_CAP_GB: u64 = 250;
-/// node.gc_idle_s: a warm target or cache entry used within this many seconds is never reaped (gen3 fabd/defaults.json).
 pub const DEFAULT_GC_IDLE_S: u64 = 900;
 /// node.gc_waiter_after_s: a job that has waited this long on a node's disk gets a pass that frees what it is short of,
 /// cold build units and idle slots first; 0 leaves such a job to the cap and the fill line.
 pub const DEFAULT_GC_WAITER_AFTER_S: u64 = 120;
-/// node.gc_target_sweep_days: a cap whole idle slots cannot meet is met from units this many days cold (gen3; 0 is off).
 pub const DEFAULT_GC_TARGET_SWEEP_DAYS: u64 = 3;
-/// node.gc_target_child_age_s: under fill pressure, units this many seconds cold go first (gen3; 0 is off).
 pub const DEFAULT_GC_TARGET_CHILD_AGE_S: u64 = 86_400;
-/// node.gc_cache_cap_gb: the GiB every repo's derived cache may hold together when the inventory names no
-/// capabilities.cache_cap_gb (gen3 fabd/defaults.json; 0 is off).
 pub const DEFAULT_GC_CACHE_CAP_GB: u64 = 40;
 
 /// One node's caps for its gc pass, in GiB (0 is off): its inventory capabilities, else the node.gc_* defaults.
@@ -53,23 +41,18 @@ pub struct NodeGcCaps {
     pub target_gb: u64, pub cache_gb: u64,
     /// The MiB a job waiting on this node's disk needs free there ([`NodeGcBook::waiting_need_mb`]); 0 when none waits.
     pub free_mb: u64,
+    /// This node's own word on node.gc_docker_reclaim, its inventory capabilities.gc_docker_reclaim; None: the policy's.
+    pub docker_reclaim: Option<bool>,
 }
-/// node.gc_docker: a container, network or volume a finished job's docker calls left on a node is removed by the labels the
-/// job's producer gave it (gen3 fabd/dockergc.py; REMOTE_GC_SH's class docker).
+
+pub const RECLAIM_CAPABILITY: &str = "gc_docker_reclaim";
 pub const DEFAULT_GC_DOCKER: bool = true;
-/// node.gc_docker_grace_s: how long after the job's end, and the object's creation, such an object stays (gen3).
 pub const DEFAULT_GC_DOCKER_GRACE_S: u64 = 900;
-/// node.gc_docker_keep_default_s: how long after its creation an empty fab.keep-until label keeps one (gen3).
 pub const DEFAULT_GC_DOCKER_KEEP_DEFAULT_S: u64 = 172_800;
-/// node.gc_docker_keep_max_s: the longest after its creation any fab.keep-until keeps one (gen3).
 pub const DEFAULT_GC_DOCKER_KEEP_MAX_S: u64 = 604_800;
-/// node.gc_docker_reclaim: a dead dir the login cannot remove because a docker job's container left entries owned by
-/// another uid is handed back to the login through the node's docker, then removed (task/13765). Off until a
-/// cross-family read of the identity-bound reclaim sets it on.
 pub const DEFAULT_GC_DOCKER_RECLAIM: bool = false;
-/// node.gc_docker_reclaim_image: the image that reclaim runs `chown -R` in, pinned by digest (a tag can move under it);
-/// used only when present on the node, never pulled. On 2026-12-10 four nodes held this alpine:latest image
-/// (created 2026-12-04); a fifth held the older 3f4d6b32e267..., created 2026-11-05.
+/// node.gc_docker_reclaim_image: the image that reclaim runs `chown -R` in, pinned by digest (a tag can move under
+/// it); used only when present on the node, never pulled.
 pub const DEFAULT_GC_DOCKER_RECLAIM_IMAGE: &str = "alpine@sha256:69447917796609cfd4bc55d0e4989e311549510ca3c5ee4eb768e25dce5f78bc";
 
 /// A node.gc_docker_reclaim_image value: an image pinned by digest, `NAME@sha256:<64 lowercase hex>`, NAME of letters,
@@ -83,7 +66,6 @@ pub fn reclaim_image_ok(image: &str) -> bool {
         && digest.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
-/// Exact 21 keys projected into `capacity.read` `nodes[i]["gc"]` (gen3 `fabd/server.py:4183-4185`).
 pub const GC_FACTS: &[&str] = &[
     "last_gc_at", "last_gc_rc", "last_gc_reason", "last_gc_tail", "last_gc_target",
     "last_gc_cache", "last_gc_classes", "last_gc_failure", "last_gc_line", "freed_bytes",
@@ -95,16 +77,11 @@ const GC_KEEP_PREFIXES: &[&str] = &[
     "reaped ", "SKIP ", "FAILED", "fill:", "target-cap:", "class ", "gc:", "out-volume:",
 ];
 
-/// Remote hot-base fill reading: `<used KiB> <free KiB>` (gen3 `fabd/executors.py:2431`).
 pub const HOT_FILL_SH: &str = r#"H=${FAB_HOT_BASE:-$R/hot}; [ -e "$H" ] || H=$R
 df -Pk -- "$H" 2>/dev/null | awk 'NR==2 {print $3, $4}'
 "#;
 
-/// Bounded remote node GC pass (`$1`: keep_days, `$2`: fill_pct, `$3`: node.gc_docker_reclaim as 1/0, `$4`:
-/// node.gc_docker_reclaim_image, `$5`: the node's target cap in GiB, `$6`: node.gc_idle_s). Uses `$R/.gc.lock` (exit 75 on
-/// busy, matching gen3 `GC_SH`) and reaps only expired finished non-gate artifacts/logs/orphan hot
-/// dirs (a dead dir holding a docker job's foreign-owned entries reclaimed through the node's docker first), LRU-reaps idle
-/// unleased warm target slots past the target cap (its `target-cap:` lines), while emitting gen3-compatible `fill:`, `gc-sum:`, and `gc: node cpu` summary lines.
+/// Bounded remote node GC pass (`$1`: keep_days, `$2`: fill_pct, `$3`: the node's gc_docker_reclaim as 1/0, `$4`: node.gc_docker_reclaim_image, `$5`: the node's target cap in GiB, `$6`: node.gc_idle_s).
 pub const REMOTE_GC_SH: &str = include_str!("node_gc_remote.sh");
 
 #[derive(Debug, Clone)]
@@ -146,13 +123,17 @@ fn extra_f64(extra: &BTreeMap<String, Value>, key: &str, default: f64) -> f64 {
 }
 
 impl NodeGcPolicy {
-    /// `node`'s caps: its inventory capabilities.target_cap_gb and cache_cap_gb, else node.gc_target_cap_gb and
-    /// node.gc_cache_cap_gb (gen3 executors.NodeRunner.target_cap_gb/cache_cap_gb; 0 is no cap). A fractional cap rounds.
     pub fn caps(&self, node: &NodeRecord) -> NodeGcCaps {
-        let cap = |key: &str, dflt: u64| node.extra.get("capabilities").and_then(|c| c.get(key))
+        let caps = node.extra.get("capabilities");
+        let cap = |key: &str, dflt: u64| caps.and_then(|c| c.get(key))
             .and_then(|v| v.as_u64().or_else(|| v.as_f64().filter(|f| f.is_finite() && *f >= 0.0).map(|f| f.round() as u64)))
             .unwrap_or(dflt);
-        NodeGcCaps { target_gb: cap("target_cap_gb", self.gc_target_cap_gb), cache_gb: cap("cache_cap_gb", self.gc_cache_cap_gb), free_mb: 0 }
+        NodeGcCaps {
+            target_gb: cap("target_cap_gb", self.gc_target_cap_gb),
+            cache_gb: cap("cache_cap_gb", self.gc_cache_cap_gb),
+            free_mb: 0,
+            docker_reclaim: caps.and_then(|c| c.get(RECLAIM_CAPABILITY)).and_then(Value::as_bool),
+        }
     }
 
     pub fn from_config(cfg: &FabConfig) -> Self {
@@ -194,7 +175,6 @@ impl NodeGcPolicy {
             gc_target_sweep_days: u("node.gc_target_sweep_days", DEFAULT_GC_TARGET_SWEEP_DAYS),
             gc_target_child_age_s: u("node.gc_target_child_age_s", DEFAULT_GC_TARGET_CHILD_AGE_S),
             ssh_timeout_s: cfg.node_lifecycle.ssh_timeout_s.max(1),
-            // gen3 placement_floor_mb: node.min_free_gb + node.expected_disk_gb, the free a node keeps before a job lands.
             placement_floor_mb: cfg.node_min_free_gb.saturating_add(cfg.disk_policy.expected_disk_gb).saturating_mul(1024),
             default_executor,
             exclude_hosts,
@@ -224,7 +204,6 @@ fn map_of<const N: usize>(pairs: [(&str, Value); N]) -> Map<String, Value> {
     pairs.into_iter().map(|(k, v)| (k.to_owned(), v)).collect()
 }
 
-/// Parse `(tail, sums)` from one node GC report (gen3 `fabd/engine.py:748`).
 pub fn gc_report(report: &str, keep: usize) -> (Vec<String>, GcSums) {
     let lines: Vec<&str> = report.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
     let mut sums = GcSums::default();
@@ -254,7 +233,6 @@ pub fn gc_report(report: &str, keep: usize) -> (Vec<String>, GcSums) {
     (kept.into_iter().skip(start).collect(), sums)
 }
 
-/// Parse `{class: [bytes, trees]}` from per-class summary lines (gen3 `fabd/engine.py:766`).
 pub fn gc_classes(report: &str) -> BTreeMap<String, [u64; 2]> {
     let mut found = BTreeMap::new();
     for rest in report.lines().filter_map(|raw| raw.trim().strip_prefix("class ")) {
@@ -269,13 +247,10 @@ pub fn gc_classes(report: &str) -> BTreeMap<String, [u64; 2]> {
     found
 }
 
-/// Last `target-cap:` line from a GC report (gen3 `fabd/engine.py:777`).
 pub fn gc_target(report: &str) -> Option<String> { last_prefixed(report, "target-cap:") }
 
-/// Last `cache-cap:` line from a GC report (gen3 `fabd/engine.py:785`).
 pub fn gc_cache(report: &str) -> Option<String> { last_prefixed(report, "cache-cap:") }
 
-/// Failure reason for a non-zero GC exit (gen3 `fabd/engine.py:795`).
 pub fn gc_failure(report: &str, code: i32) -> Option<String> {
     if code == 0 { return None; }
     let lines: Vec<&str> = report.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
@@ -293,8 +268,6 @@ pub fn gc_failure(report: &str, code: i32) -> Option<String> {
     Some(format!("no step named its failure; the report ends: {ending}"))
 }
 
-/// One-line pass summary for `fab capacity` (gen3 `fabd/engine.py:812`). A pass reads the store's size only while the disk
-/// stays over its fill line (REMOTE_GC_SH), so a line without it leaves it out.
 pub fn gc_line(reason: &str, code: i32, sums: &GcSums, share_min: f64, failure: Option<&str>) -> String {
     let gib = |v: Option<u64>| v.map_or_else(|| "?".to_owned(), |b| format!("{:.1}G", b as f64 / (1u64 << 30) as f64));
     let fail_part = failure.filter(|f| !f.is_empty()).map_or_else(String::new, |f| format!("{f}; "));
@@ -311,8 +284,6 @@ pub fn gc_line(reason: &str, code: i32, sums: &GcSums, share_min: f64, failure: 
     line
 }
 
-/// Parse `<used KiB> <free KiB>` from `HOT_FILL_SH` into `(fill_pct, free_mb)`
-/// (gen3 `fabd/executors.py:6034-6039`).
 pub fn parse_hot_fill(stdout: &str) -> Option<(u64, u64)> {
     let mut parts = stdout.split_whitespace();
     let (used_s, free_s) = (parts.next()?, parts.next()?);
@@ -386,8 +357,6 @@ impl NodeGcBook {
                 if let Ok(Value::Object(root)) = serde_json::from_slice::<Value>(&bytes) {
                     for (key, val) in root {
                         if let Value::Object(mut entry) = val {
-                            // A pass the previous process began is no pass this process runs
-                            // (gen3 `fabd/engine.py:5512-5513`).
                             entry.remove("gc_running_at");
                             loaded.insert(key, entry);
                         }
@@ -406,10 +375,6 @@ impl NodeGcBook {
     }
 
     /// Project a node's GC facts for `capacity.read` (`Value::Null` for `local` or when absent).
-    ///
-    /// Resolves `"{executor}/{host}"`, then `"{default_executor}/{host}"`, then any unique
-    /// non-local `"*/{host}"` entry so migrated nodes without an explicit executor still match
-    /// gen3 `"fab-nodes/<host>"` records.
     pub fn project_for_node(&self, executor_id: &str, host: &str) -> Value {
         if executor_id == "local" { return Value::Null; }
         let Ok(mut guard) = self.entries.lock() else { return Value::Null };
@@ -454,7 +419,6 @@ impl NodeGcBook {
         Ok(())
     }
 
-    /// Record one completed GC pass into `node-gc.json` with all gen3 summary/tail/sum fields.
     #[allow(clippy::too_many_arguments)]
     pub fn record_gc_pass(
         &self,
@@ -512,7 +476,7 @@ impl NodeGcBook {
         // A waiter asks for exact free space, not a tighter rounded fill percentage.
         let (child_s, cache_s, floor_s) = (pol.gc_target_child_age_s.to_string(), caps.cache_gb.to_string(), pol.placement_floor_mb.to_string());
         let waiter_s = caps.free_mb.to_string();
-        let reclaim_s = if self.policy.gc_docker_reclaim { "1" } else { "0" };
+        let reclaim_s = if caps.docker_reclaim.unwrap_or(pol.gc_docker_reclaim) { "1" } else { "0" };
         let docker_s = if pol.gc_docker { "1" } else { "0" };
         let (grace_s, keep_s, keep_max_s) = (pol.gc_docker_grace_s.to_string(), pol.gc_docker_keep_default_s.to_string(), pol.gc_docker_keep_max_s.to_string());
         let opts = SshCallOpts { timeout: Some(Duration::from_secs(self.policy.gc_timeout_s)), own: true, ..SshCallOpts::default() };
@@ -605,8 +569,6 @@ impl NodeGcBook {
             && node.extra.get("sampled_at").and_then(Value::as_i64) <= state.get("gc_skip_at").and_then(Value::as_i64)
     }
 
-    /// One node's periodic GC turn (gen3 `Engine._node_gc_turn`). `skip`: why it runs no pass now, from
-    /// [`Self::collect_candidates`].
     pub fn run_node_turn(&self, runner: &NodeRunner, executor_id: &str, host: &str, caps: NodeGcCaps, moment_s: i64, skip: Option<&str>) {
         let pol = &self.policy;
         if pol.gc_every_s == 0 { return; }
@@ -690,11 +652,7 @@ impl NodeGcBook {
         let _ = self.execute_and_record(runner, executor_id, host, moment_s, pol.gc_keep_days, caps, &reason, true);
     }
 
-    /// Every node this loop may clean, as (executor, host, why it is skipped, caps). A node in `asleep` (the ones fabd
-    /// powered off) is not dialed at all ([`Self::is_asleep`]). A held node has its fill read but runs no pass: one fab is kept off, by a live `fab maint` hold or a live booking that leaves it no fab capacity (a whole-node booking, or
-    /// a core booking of every core it has). A core or memory booking that leaves the node taking fab jobs, or a yielded
-    /// one, holds nothing here (gen3 Engine.held_nodes: `partial_booking` rows are no whole-node hold), so its hot store
-    /// keeps being cleaned (12-11: a node went 143 min without a pass under a 6-core card booking beside a 24-core job).
+    /// Every node this loop may clean, as (executor, host, why it is skipped, caps).
     pub fn collect_candidates(&self, snap: &StoreSnapshot, asleep: &BTreeSet<String>, now_ms_val: u64) -> Vec<(String, String, Option<&'static str>, NodeGcCaps)> {
         if self.policy.gc_every_s == 0 { return Vec::new(); }
         let mut out = Vec::new();

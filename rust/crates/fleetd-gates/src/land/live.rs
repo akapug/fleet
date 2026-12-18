@@ -1,5 +1,3 @@
-//! After-land console probe, resident restart and drift line (gen3 `land/live.py`, hotfixes `c6281062155f` and `be999a12ab45`).
-//! Report only: a land stands whatever this says, and the land row keeps it as `live`.
 
 use super::lander::{over, override_doc};
 use fleetd_infra::child::{bounded, QUIET_GIT};
@@ -13,9 +11,8 @@ use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-// Gen3 dbcc38594326: console.residents is the incident watch's restart list, not this report's fronts.
 const FRONTS_KEY: &str = "land.run.front_units";
-const GEN5_FRONT_UNIT_KEY: &str = "release.gen5_follow.front_unit";
+const CURRENT_FRONT_UNIT_KEY: &str = "release.follow.front_unit";
 const PORT_KEY: &str = "console.port";
 const PROBES_KEY: &str = "land.run.probe_paths";
 const PROBE_WAIT_KEY: &str = "land.run.probe_wait_s";
@@ -30,7 +27,7 @@ const CLK_TCK_HZ: f64 = 100.0;
 #[derive(Clone, Debug)]
 pub struct LiveSettings {
     pub residents: Vec<String>,
-    pub gen5_front_unit: String,
+    pub current_front_unit: String,
     pub port: u16,
     pub probe_paths: Vec<String>,
     pub probe_wait_s: f64,
@@ -46,7 +43,7 @@ impl Default for LiveSettings {
         let fab_catalog = Catalog::shipped_fab();
         Self {
             residents: fab_catalog.default_of(FRONTS_KEY).map(to_serde).as_ref().and_then(str_list).unwrap_or_default(),
-            gen5_front_unit: catalog.default_of(GEN5_FRONT_UNIT_KEY)
+            current_front_unit: catalog.default_of(CURRENT_FRONT_UNIT_KEY)
                 .and_then(|v| v.as_str()).unwrap_or_default().to_owned(),
             port: 7433,
             probe_paths: vec!["/".into(), "/health?format=json".into()],
@@ -75,10 +72,10 @@ impl LiveSettings {
         if let Some(v) = over(&doc, FRONTS_KEY, now).and_then(str_list) {
             s.residents = v;
         }
-        if let Some(v) = over(&fdoc, GEN5_FRONT_UNIT_KEY, now).and_then(Value::as_str)
+        if let Some(v) = over(&fdoc, CURRENT_FRONT_UNIT_KEY, now).and_then(Value::as_str)
             .filter(|v| valid_unit_name(unit_base(v)))
         {
-            s.gen5_front_unit = v.to_owned();
+            s.current_front_unit = v.to_owned();
         }
         if let Some(v) = num(&fdoc, PORT_KEY, 0.0, 65535.0) { s.port = v as u16; }
         if let Some(v) = num(&fdoc, SETTLE_KEY, 0.0, 3600.0) { s.settle_s = v; }
@@ -373,7 +370,11 @@ fn http_get_status(host: &str, port: u16, path: &str, timeout: Duration) -> Resu
             return Err("OSError: timed out reading HTTP status".into());
         }
         stream.set_read_timeout(Some(left)).map_err(|e| format!("OSError: {e}"))?;
-        let n = stream.read(&mut buf[used..]).map_err(|e| format!("OSError: {e}"))?;
+        let n = match stream.read(&mut buf[used..]) {
+            Ok(n) => n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(format!("OSError: {e}")),
+        };
         if n == 0 { break; }
         if let Some(end) = buf[used..used + n].iter().position(|b| *b == b'\n') {
             let line = String::from_utf8_lossy(&buf[..used + end]);
@@ -456,7 +457,6 @@ pub(crate) fn drift(root: &Path, head: &str, legacy_release_root: Option<&str>, 
             parts.push(format!("this land's {} is not based on it", super::git::short(head)));
         }
         _ => {
-            // gen3 dbcc38594326: the front runs another repository's commit (gen5's own releases, or another project).
             parts.push("a commit this repository does not hold".into());
         }
     }
@@ -479,7 +479,7 @@ pub(crate) fn after_land_with(ops: &dyn LiveOps, root: &Path, head: &str, cfg: &
             youngest = Some(youngest.map_or(age, |y| y.min(age)));
         }
         // A unit alias can name the front that is answering this very request.
-        let report_only = pid == ops.current_pid() || unit_base(unit) == unit_base(&cfg.gen5_front_unit);
+        let report_only = pid == ops.current_pid() || unit_base(unit) == unit_base(&cfg.current_front_unit);
         let (checkout_backed, blind) = runs_checkout(&seen, &checkout);
         if checkout_backed {
             if report_only {
@@ -503,7 +503,6 @@ pub(crate) fn after_land_with(ops: &dyn LiveOps, root: &Path, head: &str, cfg: &
         let status = match blind { Some(b) => format!("{b}; {runs}"), None => runs };
         live.residents.insert(unit.clone(), status);
         if let Some((rel_root, sha)) = rel {
-            // Gen5's drop-in selects the release; the legacy door's `front` is not its selector.
             let legacy_release_root = (!report_only).then_some(rel_root.as_str());
             let line = ops.drift_line(root, head, legacy_release_root, &sha);
             say(format!("live: {unit}: {line}"));
@@ -621,11 +620,11 @@ mod tests {
         let fleet = base.join("fleet");
         let fab = base.join("fab");
         let catalog = Catalog::shipped_fleet();
-        let default = catalog.default_of(GEN5_FRONT_UNIT_KEY).unwrap().as_str().unwrap();
-        write_overrides(&fab, json!({ "release.gen5_follow.front_unit": "wrong-home.service" }));
-        assert_eq!(LiveSettings::load(&fleet, &fab).gen5_front_unit, default);
-        write_overrides(&fleet, json!({ "release.gen5_follow.front_unit": "node-a.service" }));
-        assert_eq!(LiveSettings::load(&fleet, &fab).gen5_front_unit, "node-a.service");
+        let default = catalog.default_of(CURRENT_FRONT_UNIT_KEY).unwrap().as_str().unwrap();
+        write_overrides(&fab, json!({ "release.follow.front_unit": "wrong-home.service" }));
+        assert_eq!(LiveSettings::load(&fleet, &fab).current_front_unit, default);
+        write_overrides(&fleet, json!({ "release.follow.front_unit": "node-a.service" }));
+        assert_eq!(LiveSettings::load(&fleet, &fab).current_front_unit, "node-a.service");
         let _ = std::fs::remove_dir_all(&base);
     }
 
@@ -661,23 +660,23 @@ mod tests {
     }
 
     #[test]
-    fn checkout_backed_gen5_front_and_self_alias_are_reported_and_probed_without_restart() {
-        let (base, checkout, _, _) = mk_fixture("gen5-checkout");
+    fn checkout_backed_current_front_and_self_alias_are_reported_and_probed_without_restart() {
+        let (base, checkout, _, _) = mk_fixture("current-checkout");
         let fleet = base.join("fleet");
         let fab = base.join("fab");
         for (resident, front_override, is_self) in [
-            ("fleet-fleetd-gen5", None, false),
+            ("fleet-fleetd-current", None, false),
             ("custom-front.service", Some("custom-front"), false),
             ("front-alias.service", None, true),
         ] {
             write_overrides(&fab, json!({
                 "land.run.front_units": [resident],
                 "land.run.probe_paths": ["/configured"],
-                "release.gen5_follow.front_unit": "not-the-fleet-front.service",
+                "release.follow.front_unit": "not-the-fleet-front.service",
             }));
             let mut overrides = json!({});
             if let Some(unit) = front_override {
-                overrides["release.gen5_follow.front_unit"] = json!(unit);
+                overrides["release.follow.front_unit"] = json!(unit);
             }
             write_overrides(&fleet, overrides);
             let cfg = LiveSettings::load(&fleet, &fab);
@@ -703,15 +702,15 @@ mod tests {
     }
 
     #[test]
-    fn a_gen5_release_reports_running_sha_and_ancestry_without_the_legacy_selector() {
-        let (base, checkout, release, sha) = mk_fixture("gen5-release");
+    fn a_current_release_reports_running_sha_and_ancestry_without_the_legacy_selector() {
+        let (base, checkout, release, sha) = mk_fixture("current-release");
         let mut cfg = base_cfg();
-        cfg.residents = vec![cfg.gen5_front_unit.clone()];
+        cfg.residents = vec![cfg.current_front_unit.clone()];
         let seen = Seen { cwd: release.display().to_string(), exe: Some("/bin/fleetd".into()), words: vec![] };
         let ops = FakeOps::new(Some(seen), None);
         let row = after_land_with(&ops, &checkout, &"b".repeat(40), &cfg, &mut |_| {});
         assert_eq!(*ops.drift_legacy_roots.borrow(), vec![None]);
-        assert_eq!(row.residents[&cfg.gen5_front_unit], format!("runs release {}", &sha[..12]));
+        assert_eq!(row.residents[&cfg.current_front_unit], format!("runs release {}", &sha[..12]));
         assert_eq!(row.drift.len(), 1);
         assert!(row.drift[0].contains("1 commit(s) past it"));
         let _ = std::fs::remove_dir_all(&base);
@@ -794,7 +793,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(&base);
     }
 
-    /// Gen3 hotfix c6281062155f: a console started inside consolefollow.settle_s (420 s) is probed until it settles, not once.
     #[test]
     fn a_console_inside_its_settle_is_asked_until_it_settles() {
         let (base, checkout, release, _) = mk_fixture("settle-wait");
@@ -813,7 +811,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(&base);
     }
 
-    /// Gen3 hotfix c6281062155f: a settled console (or one whose start time is unreadable) is asked once, as before.
     #[test]
     fn a_settled_console_is_asked_once_as_before() {
         let (base, checkout, release, _) = mk_fixture("settled-once");
@@ -834,7 +831,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(&base);
     }
 
-    /// Gen3 hotfix be999a12ab45: a settling console that answers HTTP 500 must return 500 at once, never wait out the settle.
     #[test]
     fn a_settling_console_that_answers_a_status_is_not_waited_on() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -856,17 +852,16 @@ mod tests {
     }
 
     #[test]
-    fn gen3_dbcc38594326_front_units_and_foreign_commit_drift() {
+    fn prior_dbcc38594326_front_units_and_foreign_commit_drift() {
         let (base, _, _, _) = mk_fixture("dbcc3859-front-units");
         let fleet = base.join("fleet");
         let fab = base.join("fab");
-        // Default reads land.run.front_units = ["fleet-fleetd-gen5"].
-        assert_eq!(LiveSettings::load(&fleet, &fab).residents, vec!["fleet-fleetd-gen5".to_owned()]);
+        assert_eq!(LiveSettings::load(&fleet, &fab).residents, vec!["fleet-fleetd-current".to_owned()]);
         // The incident watch's units must never supply the land report's front list.
         write_overrides(&fleet, json!({ "console.residents": ["sample-other-resident"] }));
-        assert_eq!(LiveSettings::load(&fleet, &fab).residents, vec!["fleet-fleetd-gen5"]);
-        write_overrides(&fab, json!({ "land.run.front_units": ["custom-gen5-front"] }));
-        assert_eq!(LiveSettings::load(&fleet, &fab).residents, vec!["custom-gen5-front".to_owned()]);
+        assert_eq!(LiveSettings::load(&fleet, &fab).residents, vec!["fleet-fleetd-current"]);
+        write_overrides(&fab, json!({ "land.run.front_units": ["custom-current-front"] }));
+        assert_eq!(LiveSettings::load(&fleet, &fab).residents, vec!["custom-current-front".to_owned()]);
 
         // Foreign commit SHA not present in this repository reports "a commit this repository does not hold".
         let repo = base.join("repo");

@@ -1,8 +1,4 @@
 //! Bounded HTTP/1.1 console surface, SSE sensor stream, fragment parts, and write admission.
-//!
-//! Enforces `console.max_connections` (503), `console.max_header_bytes` (431),
-//! `Transfer-Encoding` refusal, loopback + tailnet admission, exact Gen3 `write_refusal` order,
-//! RAII post-write cache invalidation, `/sensors?stream=1` SSE, and `/signing?part=receipts`.
 
 use crate::backing::{BackingStore, PageData, ReadLimits};
 use crate::chat::{ChatPage, UnreadCache, UnreadSummary};
@@ -17,16 +13,22 @@ use crate::listen::{
 };
 use crate::registry::{page_by_key, Page, ACTUATOR_ROUTES, EXPERT_ROUTES, MODEL_ROUTES};
 use crate::render::{
-    make_read_only, render_html, render_html_with_meta, render_json_envelope, render_part_html,
+    make_read_only, render_html_with_meta, sign_in_card, signed_in_line, Entry, render_json_envelope, render_part_html,
     shipped_js, RenderOptions, ShellMeta, Stamp,
 };
 use crate::settings::ConsoleSettings;
+use crate::console_board::PAGE as BOARD_PAGE;
 use fleetd_infra::time::UtcTimestamp;
 use serde_json::{Map, Value};
 use std::collections::BTreeMap;
 use std::io::{self, Read, Write};
-use std::net::IpAddr;
+use std::net::{IpAddr, SocketAddr};
+
+mod device;
+mod window;
+pub use device::{DeviceMatch, OwnerDevice};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -38,8 +40,16 @@ pub trait OwnerAuthority: Send + Sync {
     /// Whether the `fleet_owner` cookie's token is a live owner session. There is no
     /// implicit or default identity; an absent or invalid token is always `false`.
     fn valid_owner_session(&self, token: &str) -> bool;
-    /// The owner door's own origin, where every write a page offers opens (gen3 `console.door_url`,
-    /// fleetd/console.py:580-585); `None` while no door serves.
+    fn device_controls(&self, _page_key: &str) -> Option<String> { None }
+    fn device_read(&self, _path: &str, _param: &str) -> Result<Value, (u16, String)> {
+        Err((404, "no such page".into()))
+    }
+    fn sign_out_device(&self, _token: &str) -> Option<String> { None }
+    fn mint_device_cookie(&self, _binding: &str) -> Option<String> { None }
+    fn renew_device_cookie(&self, _token: &str, _binding: &str) -> Option<String> { None }
+    fn record_console_write(&self, _path: &str, _status: u16, _device: &str) -> io::Result<()> {
+        Err(io::Error::other("no owner receipt writer"))
+    }
     fn door_url(&self) -> Option<String> { None }
     fn signs_in_owner(&self) -> bool { false }
     fn handoff_cookie(&self, _code: &str) -> Option<String> { None }
@@ -81,6 +91,9 @@ pub struct Console {
     write_token: String,
     tailnet: Option<TailnetDoor>,
     tailnet_name: String,
+    owner_device: Option<device::Lookup>,
+    windows: crate::sessions::windows::Windows,
+    window_changes: Mutex<()>,
     lan_bind: Option<IpAddr>,
     store: BackingStore,
     cache: Arc<PageCache>,
@@ -99,22 +112,25 @@ pub struct Console {
     roster_sources: Option<Arc<crate::seat_walk::RosterSources>>,
     live: crate::live::LiveSources,
     board_cache: crate::live::BoardCache,
-    gen5: Arc<crate::gen5_board::Gen5Board>,
+    current: Arc<crate::console_board::ConsoleBoard>,
     unread_cache: Mutex<UnreadCache>,
 }
 
-/// Duty 14's slice record (gen3 learn_actuator.py:285 `slice_view`), bound by the front's composition: `(newest) -> record`.
 pub type SliceRead = Arc<dyn Fn(usize) -> Value + Send + Sync>;
 
-/// Page-specific styles and stripped inline scripts (comment lines and indentation omitted, matching gen3 `shipped_js`).
-const CHAT_STYLE: &str = include_str!("../assets/console_chat.css");
+static CHAT_STYLE: LazyLock<String> = LazyLock::new(|| crate::render::shipped_css(&[include_str!("../assets/console_chat.css")]));
 const HOME_STYLE: &str = include_str!("../assets/console_homegrid.css");
+static ON_YOU_STYLE: LazyLock<String> = LazyLock::new(|| crate::render::shipped_css(&[include_str!("../assets/console_on_you.css")]));
+static SEATS_STYLE: LazyLock<String> = LazyLock::new(|| crate::render::shipped_css(&[include_str!("../assets/console_seats.css")]));
+static ACTIVITY_STYLE: LazyLock<String> = LazyLock::new(|| crate::render::shipped_css(&[include_str!("../assets/console_activity.css")]));
 const HOMEGRID_CSS: &[u8] = include_bytes!("../assets/console_homegrid.css");
 const HOMEGRID_JS: &[u8] = include_bytes!("../assets/console_homegrid.js");
+/// On Home and On you, the pages whose first line says who is signed in.
+const SIGN_OUT_JS: &str = include_str!("../assets/console_sign_out.js");
 static SHELL_SCRIPT: LazyLock<String> = LazyLock::new(|| shipped_js(&[include_str!("../assets/console.js")]));
 static CHAT_SCRIPT: LazyLock<String> = LazyLock::new(|| shipped_js(&[include_str!("../assets/console.js"), include_str!("../assets/console_chat.js")]));
-static DECIDE_SCRIPT: LazyLock<String> = LazyLock::new(|| shipped_js(&[include_str!("../assets/console.js"), include_str!("../assets/console_decide.js")]));
-static HOME_SCRIPT: LazyLock<String> = LazyLock::new(|| shipped_js(&[include_str!("../assets/console.js"), include_str!("../assets/console_homegrid.js")]));
+static DECIDE_SCRIPT: LazyLock<String> = LazyLock::new(|| shipped_js(&[include_str!("../assets/console.js"), SIGN_OUT_JS, include_str!("../assets/console_decide.js")]));
+static HOME_SCRIPT: LazyLock<String> = LazyLock::new(|| shipped_js(&[include_str!("../assets/console.js"), SIGN_OUT_JS, include_str!("../assets/console_homegrid.js")]));
 static PARTS_SCRIPT: LazyLock<String> = LazyLock::new(|| shipped_js(&[include_str!("../assets/console.js"), include_str!("../assets/console_parts.js")]));
 static ACTUATORS_SCRIPT: LazyLock<String> = LazyLock::new(|| shipped_js(&[include_str!("../assets/console.js"), include_str!("../assets/console_actuators.js")]));
 static EXPERTS_SCRIPT: LazyLock<String> = LazyLock::new(|| shipped_js(&[include_str!("../assets/console.js"), include_str!("../assets/console_experts.js")]));
@@ -149,14 +165,15 @@ impl Console {
         fleetd_infra::heap::register(move || held.upgrade().map(|cache| cache.census()));
         let fills = FillPool::new(settings.fill_workers, settings.max_memo_entries);
         let metrics = Arc::new(PageMetrics::new(settings.timings_window));
-        let gen5 = Arc::new(crate::gen5_board::Gen5Board::new(crate::gen5_board::Gen5Sources::live(&state_root), true));
+        let current = Arc::new(crate::console_board::ConsoleBoard::new(crate::console_board::ConsoleSources::live(&state_root), true));
         Ok(Self {
-            state_root, settings, write_token: token, tailnet, tailnet_name: String::new(), lan_bind: None, store, cache, fills, metrics,
+            windows: crate::sessions::windows::Windows::new(&state_root), window_changes: Mutex::new(()),
+            state_root, settings, write_token: token, tailnet, tailnet_name: String::new(), owner_device: None, lan_bind: None, store, cache, fills, metrics,
             limiter: ConnectionLimiter::new(), authority, writer,
             chat: None, decisions: None, front_health: None, slice: None, seat_walk: None,
             tasks: None, child_census: None, roster_sources: None,
-            live: crate::live::LiveSources::default(), board_cache: crate::live::BoardCache::default(), gen5, unread_cache: Mutex::new(UnreadCache::default()),
-        })
+            live: crate::live::LiveSources::default(), board_cache: crate::live::BoardCache::default(), current, unread_cache: Mutex::new(UnreadCache::default()),
+        }.with_board_cache(crate::live::BoardCache::default()))
     }
 
     /// The address actually bound by the optional LAN listener.
@@ -192,7 +209,6 @@ impl Console {
         self
     }
 
-    /// Bind duty 14's slice record to the Slice page (gen3 console_pages.py:1401 `slice_read`).
     pub fn with_slice(mut self, slice: SliceRead) -> Self {
         self.slice = Some(slice);
         self
@@ -203,7 +219,6 @@ impl Console {
         self
     }
 
-    /// Bind duty 8's open task rows to the Work page and Home's Work tile (gen3 `_tasks` over the task handler).
     pub fn with_tasks(mut self, tasks: crate::home_work::TaskRows) -> Self {
         self.tasks = Some(tasks);
         self
@@ -213,6 +228,19 @@ impl Console {
     /// read from the one warm task fold instead of re-streaming `follow.jsonl` from disk.
     pub fn with_follow_rows(mut self, rows: crate::home_work::TaskRows) -> Self {
         self.store = self.store.with_follow_rows(rows);
+        self
+    }
+
+    /// Bind `fleetd-front`'s `NotaryDuty` seat notary reader so `/signing`, `/seats`, `/health`, and `/sensors`
+    /// serve real seat notary status and cards.
+    pub fn with_signing_seats(mut self, reader: crate::backing::SigningSeats) -> Self {
+        self.store = self.store.with_signing_seats(reader);
+        self
+    }
+
+    /// Bind `fleetd-front`'s `NotaryDuty` single-entry reader so `/signing?entry=SEAT:SEQ` serves the signed entry.
+    pub fn with_signing_entry(mut self, reader: crate::backing::SigningEntry) -> Self {
+        self.store = self.store.with_signing_entry(reader);
         self
     }
 
@@ -234,23 +262,50 @@ impl Console {
         self
     }
 
+    /// Replace the console's capacity-board SWR cache (e.g. with a deterministic clock in tests).
+    pub fn with_board_cache(mut self, board_cache: crate::live::BoardCache) -> Self {
+        self.board_cache = board_cache;
+        self
+    }
+
     /// A page's data: live Chat, Health, Home, Work, Slice, Seats, Team, Roster, and bound resident readers, every other page from backing reads.
     fn read_data(&self, page: &Page, arg: &str, query: &Map<String, Value>) -> PageData {
+        // A stale held seat read is refilled off the request on the fill pool, as the "seats" page's own stale draw
+        // is (`spawn_background_fill` for page "seats", key "seats").
+        let refill = |claim: u64| {
+            if let Some(seats) = crate::registry::page_by_key("seats") {
+                self.spawn_background_fill(seats, "seats".to_owned(), claim, String::new(), Map::new());
+            } else {
+                self.cache.cancel_fill("seats", claim);
+            }
+        };
+        let old_orca_refill = |claim: u64| self.spawn_old_orca_fill(claim);
         read_page_data(
             &self.store, &self.settings,
             self.chat.as_deref(), self.decisions.as_deref(),
             self.front_health.as_deref(), &self.metrics,
             self.seat_walk.as_deref(), self.slice.as_ref(), self.tasks.as_ref(),
-            self.child_census.as_deref(), self.roster_sources.as_deref(), &self.live, &self.gen5,
+            self.child_census.as_deref(), self.roster_sources.as_deref(), &self.live, &self.current,
+            Some(&self.cache), Some(&refill), Some(&old_orca_refill),
             page, arg, query,
         )
     }
 
-    /// `fleet seat check <seat>`'s reader (gen3 `fleetd/seats/doctor.py` `check_reading` -> `console_roster.seat_check`):
-    /// the `/roster` page's own [`Self::read_data`] for the one seat — the same records walk, enrichment and sensors the
-    /// page draws — narrowed to `{"state","seat","row","dots","green","bad"}` by [`crate::roster::seat_check_doc`], so
-    /// the CLI verb and the page cannot disagree. Bound into duty 2's seats duty by the front (fleetd-console depends on
-    /// fleetd-seats, never the reverse).
+    fn board_on(&self) -> bool {
+        self.current.enabled()
+    }
+
+    /// `fleet q goal`'s reader: the board page's own [`Self::read_data`] (the same health, seats and in-process ops),
+    /// narrowed to the card crate::goal graded there, so the verb and the page cannot disagree. Null while the board's
+    /// host file is absent (the page answers 404 then too).
+    pub fn goal_card(&self) -> serde_json::Value {
+        if !self.board_on() {
+            return serde_json::Value::Null;
+        }
+        let data = self.read_data(&BOARD_PAGE, "", &Map::new());
+        data.facts.get("card").cloned().unwrap_or(serde_json::Value::Null)
+    }
+
     pub fn seat_check(&self, seat: &str) -> serde_json::Value {
         let Some(page) = page_by_key("roster") else {
             return serde_json::json!({"state": "unknown", "why": "the roster page is not registered"});
@@ -289,7 +344,7 @@ impl Console {
 
     /// Bind the estate's `_global` directory so backing readers resolve `<global>/*` when `state_root` is a front directory.
     pub fn with_global_root(mut self, global: PathBuf) -> Self {
-        self.gen5 = Arc::new(crate::gen5_board::Gen5Board::new(crate::gen5_board::Gen5Sources::live(&global), true));
+        self.current = Arc::new(crate::console_board::ConsoleBoard::new(crate::console_board::ConsoleSources::live(&global), true));
         self.store = self.store.with_global_root(global);
         self
     }
@@ -301,6 +356,17 @@ impl Console {
         peer: IpAddr,
         listener: ListenerKind,
     ) -> io::Result<()> {
+        self.handle_peer(stream, SocketAddr::new(peer, 0), listener)
+    }
+
+    /// Only the accepted TCP peer is supplied by the listener. No forwarded headers.
+    pub fn handle_peer<S: Read + Write>(&self, stream: &mut S, addr: SocketAddr, listener: ListenerKind) -> io::Result<()> {
+        self.serve_peer(stream, addr, listener, &AtomicBool::new(false))
+    }
+
+    /// As [`Self::handle_peer`], for a listener that raises `closing` when it stops: an open stream ends then, so a restart
+    /// never waits out `console.stream_hold_s` for a page somebody left open.
+    pub(crate) fn serve_peer<S: Read + Write>(&self, stream: &mut S, addr: SocketAddr, listener: ListenerKind, closing: &AtomicBool) -> io::Result<()> {
         let Some(_conn_guard) = self
             .limiter
             .try_admit_connection(self.settings.max_connections)
@@ -316,15 +382,15 @@ impl Console {
             HeadRead::Head { head, leftover } => {
                 let outcome = {
                     let mut body_stream = io::Cursor::new(leftover).chain(&mut *stream);
-                    self.dispatch(&head, &mut body_stream, peer, listener)
+                    self.dispatch(&head, &mut body_stream, addr, listener)
                 };
                 match outcome {
-                    Dispatch::Response(resp) => write_http_response(stream, resp, false),
+                    Dispatch::Response(resp) => write_http_response(stream, resp, listener == ListenerKind::Tailnet),
                     Dispatch::Sse {
-                        seat,
+                        of,
                         head_only,
                         max_events,
-                    } => self.serve_sse(stream, &seat, head_only, max_events),
+                    } => self.serve_sse(stream, &of, head_only, max_events, closing),
                 }
             }
             HeadRead::TooLarge => {
@@ -345,9 +411,10 @@ impl Console {
         &self,
         head: &[u8],
         body_stream: &mut S,
-        peer: IpAddr,
+        addr: SocketAddr,
         listener: ListenerKind,
     ) -> Dispatch {
+        let peer = normalize_ip(addr.ip());
         let request = match parse_http_request(head) {
             Ok(req) => req,
             Err(()) => return Dispatch::Response(HttpResponse::plain(400, "bad request")),
@@ -374,22 +441,62 @@ impl Console {
                 return Dispatch::Response(refused);
             }
         }
+        let remote = listener == ListenerKind::Tailnet && self.owner_device.is_some();
+        // Assets and fragments never carry controls. Keep them read-only and
+        // off the identity pool, even when the browser sends its session cookie.
+        let ancillary = matches!(request.method.as_str(), "GET" | "HEAD")
+            && (matches!(target.path.as_str(), "/console_homegrid.css" | "/console_homegrid.js" | "/console_windows.js" | "/console_decide.js")
+                || target.query.contains_key("part"));
+        let matched = if remote && !ancillary && addr.port() != 0 && self.tailnet.as_ref().is_some_and(|d| d.bind_ip != peer)
+            && self.authority.signs_in_owner() && !self.settings.write_routes.is_empty()
+        {
+            self.lookup_device(SocketAddr::new(peer, addr.port()))
+        } else { None };
+        let (device, missing_worker) = match matched {
+            Some(DeviceMatch::Verified(device)) => (Some(device), None),
+            Some(DeviceMatch::MissingWorker(worker)) if request.method == "GET" => (None, Some(worker)),
+            _ => (None, None),
+        };
         if request.method == "POST" {
-            if listener == ListenerKind::Loopback
-                && self.settings.write_routes.contains(&target.path)
-            {
-                return Dispatch::Response(self.answer_write(
-                    &target.path,
-                    &request,
-                    body_stream,
-                    peer,
-                ));
+            if target.path.starts_with("/api/window/") || request.header("x-fleet-window").is_some() {
+                return Dispatch::Response(self.window_post(&target.path, &request, body_stream, addr, listener, device.as_ref()));
+            }
+            if remote && target.path == device::SIGN_IN {
+                drain_content_length(body_stream, &request, self.settings.max_request_bytes);
+                return Dispatch::Response(self.device_page(&request, device.as_ref()));
+            }
+            let inline = self.settings.write_routes.contains(&target.path)
+                && (!remote || crate::registry::CONSOLE_WRITE_ROUTES.contains(&target.path.as_str()));
+            let control = remote && device::control_post(&target.path)
+                && (target.path == device::SIGN_OUT || self.default_inline_policy() || self.settings.write_routes.contains(&target.path));
+            if (listener == ListenerKind::Loopback || remote) && (inline || control) {
+                let renewal = if remote {
+                    let Some(cookie) = device.as_ref().and_then(|d| self.device_write(&request, d)) else {
+                        drain_content_length(body_stream, &request, self.settings.max_request_bytes);
+                        return Dispatch::Response(HttpResponse::json(403, serde_json::json!({"error":"Sign in on an enrolled owner device and reload."})));
+                    };
+                    Some(cookie)
+                } else {
+                    if let Some(why) = self.write_refusal(&request, peer) {
+                        drain_content_length(body_stream, &request, self.settings.max_request_bytes);
+                        return Dispatch::Response(HttpResponse::json(403, serde_json::json!({"error":why,"code":"not_the_owners_page"})));
+                    }
+                    None
+                };
+                let mut response = self.answer_write(&target.path, &request, body_stream, device.as_ref());
+                if let Some(cookie) = renewal.filter(|_| target.path != device::SIGN_OUT) {
+                    response.extra_headers.push_str(&format!("Set-Cookie: {cookie}\r\n"));
+                }
+                return Dispatch::Response(response);
             }
             drain_content_length(body_stream, &request, self.settings.max_request_bytes);
             return Dispatch::Response(method_not_allowed_405());
         }
         if request.method != "GET" && request.method != "HEAD" {
             return Dispatch::Response(method_not_allowed_405());
+        }
+        if remote && request.method == "GET" && device::control_get(&target.path) {
+            return Dispatch::Response(self.controls_response(&target, &request, device.as_ref()));
         }
         if let Some(location) = self.canonical_redirect(&request, listener, peer) {
             return Dispatch::Response(HttpResponse {
@@ -405,7 +512,7 @@ impl Console {
                 self.metrics.note_walk(walk);
             }
         }
-        self.answer_page(&target, &request, peer, listener)
+        self.answer_page(&target, &request, peer, listener, device.as_ref(), missing_worker.as_deref())
     }
 
     fn answer_page(
@@ -414,6 +521,8 @@ impl Console {
         request: &HttpRequest,
         peer: IpAddr,
         listener: ListenerKind,
+        device: Option<&OwnerDevice>,
+        missing_worker: Option<&str>,
     ) -> Dispatch {
         if target.path == "/console_homegrid.css" {
             return Dispatch::Response(HttpResponse {
@@ -424,11 +533,17 @@ impl Console {
                 head_only: request.method == "HEAD",
             });
         }
-        if target.path == "/console_homegrid.js" {
+        let asset: Option<&[u8]> = match target.path.as_str() {
+            "/console_homegrid.js" => Some(HOMEGRID_JS),
+            "/console_windows.js" => Some(include_bytes!("../assets/console_windows.js")),
+            "/console_decide.js" => Some(include_bytes!("../assets/console_decide.js")),
+            _ => None,
+        };
+        if let Some(asset) = asset {
             return Dispatch::Response(HttpResponse {
                 status: 200,
                 content_type: "text/javascript; charset=utf-8".into(),
-                body: HOMEGRID_JS.to_vec(),
+                body: asset.to_vec(),
                 extra_headers: String::new(),
                 head_only: request.method == "HEAD",
             });
@@ -442,10 +557,10 @@ impl Console {
         }
         let first = target.path.trim_start_matches('/').split('/').next().unwrap_or("");
         let key = if first.is_empty() { "home" } else { first };
-        // /gen5 is no PAGES row: it answers only while its host file names the board's sources (crate::gen5_board).
         let page = match page_by_key(key) {
             Some(page) => page,
-            None if key == crate::gen5_board::PAGE.key && self.gen5.enabled() => &crate::gen5_board::PAGE,
+            None if key == BOARD_PAGE.key && self.board_on() => &BOARD_PAGE,
+            None if key == crate::activity_page::PAGE.key && self.board_on() => &crate::activity_page::PAGE,
             None => return Dispatch::Response(HttpResponse::plain(404, "no such page")),
         };
         let arg = target
@@ -454,8 +569,10 @@ impl Console {
             .split_once('/')
             .map(|(_, rest)| rest.to_owned())
             .unwrap_or_default();
+        // Chat streams an opened room, never the list.
         if page.supports_stream
             && target.query.get("stream").and_then(Value::as_str) == Some("1")
+            && (page.key != "chat" || !arg.is_empty())
         {
             let max_events = target
                 .query
@@ -463,7 +580,7 @@ impl Console {
                 .and_then(Value::as_str)
                 .and_then(|s| s.parse::<usize>().ok());
             return Dispatch::Sse {
-                seat: arg,
+                of: if page.key == "chat" { Streamed::Room(arg) } else { Streamed::Seat(arg) },
                 head_only: request.method == "HEAD",
                 max_events,
             };
@@ -473,13 +590,43 @@ impl Console {
             && is_loopback_peer(peer)
             && request.header(GAUGE_HEADER) == Some("1");
         let began = Instant::now();
-        let owner_ok = self.owner_can_act(
-            listener,
-            peer,
-            &cookie_value(request.header("cookie"), "fleet_owner"),
-        );
-        let read_only = listener == ListenerKind::Tailnet || !owner_ok;
+        let renewal = device.and_then(|d| self.device_cookie(request, d));
         let is_json = target.query.get("format").and_then(Value::as_str) == Some("json");
+        if !is_json && matches!(page.key, "roster" | "team") {
+            let mut params: Vec<String> = Vec::new();
+            let has_group = target.query.get("group").and_then(Value::as_str).is_some_and(|s| !s.trim().is_empty());
+            if page.key == "team" && !has_group {
+                params.push("group=project".to_owned());
+            }
+            for k in ["group", "state", "project", "q", "seat", "all"] {
+                if let Some(v) = target.query.get(k).and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) {
+                    params.push(format!("{k}={}", crate::pages_b2::qenc(v)));
+                }
+            }
+            let loc = if params.is_empty() { "/seats".to_owned() } else { format!("/seats?{}", params.join("&")) };
+            return Dispatch::Response(HttpResponse {
+                status: 302,
+                content_type: "text/plain; charset=utf-8".into(),
+                body: format!("Redirecting to {loc}\n").into_bytes(),
+                extra_headers: format!("Location: {loc}\r\n"),
+                head_only: request.method == "HEAD",
+            });
+        }
+        let limited = listener == ListenerKind::Loopback && request.header("x-fleet-window").is_some();
+        let owner_ok = !limited && (renewal.is_some() || self.owner_can_act(
+            listener, peer, &cookie_value(request.header("cookie"), "fleet_owner"),
+        ));
+        // Only HTML gets a request-specific projection. JSON, parts and held
+        // data never share controls between an owner, a reader and a window.
+        let window = if limited && !is_json && !target.query.contains_key("part") {
+            self.active_window(request)
+        } else { None };
+        let window_write = window.is_some() && match page.key {
+            "chat" => self.chat.is_some() && self.settings.write_routes.contains("/api/owner/chat"),
+            "on-you" => self.decisions.is_some() && self.settings.write_routes.contains("/api/decisions/verdict"),
+            _ => false,
+        };
+        let read_only = !owner_ok && !window_write;
 
         // Handle `?part=<name>` (e.g. `/signing?part=receipts`), always fresh & uncached.
         if let Some(part) = target.query.get("part").and_then(Value::as_str) {
@@ -517,14 +664,23 @@ impl Console {
 
         let ttl_s = self.settings.effective_ttl_s(page.key, gauge);
         let cache_key = page_cache_key(page, &arg, &target.query);
-        // The page hold is filled only by an HTML draw, so an agent's JSON read never stands in for the owner's page. A
-        // JSON read may serve a held answer, except the Chat page's, which is the verb and always reads fresh (gen3
-        // console_pages.py `_chat_key` is None for ?format=json).
-        let held = ttl_s > 0.0 && !(is_json && page.key == "chat");
+        let signing_fresh = page.key == "signing"
+            && (target.query.contains_key("entry") || target.query.contains_key("land"));
+        let held = ttl_s > 0.0 && !(is_json && page.key == "chat") && !signing_fresh;
         let built_at = UtcTimestamp::now();
         let (mut data, mut gen, read_at, from_hold) = if held {
             // A new install's first visit: the read kept since the start found no seats, and the seats came after it.
             let looked = if !gauge && self.cache.holds_nothing(&cache_key) { CacheLookup::Miss } else { self.cache.lookup(&cache_key, ttl_s) };
+            // A room that moved since it was held is read again: an open page asks because it moved.
+            let moved = |facts: &Map<String, Value>| page.key == "chat" && self.chat.as_ref().is_some_and(|c| c.moved(facts, &arg));
+            let looked = match looked {
+                CacheLookup::Fresh(cached, _) if moved(&cached.facts) => CacheLookup::Miss,
+                CacheLookup::Stale { data: cached, claim, .. } if moved(&cached.facts) => {
+                    if let Some(claim) = claim { self.cache.cancel_fill(&cache_key, claim); }
+                    CacheLookup::Miss
+                }
+                kept => kept,
+            };
             match looked {
                 CacheLookup::Fresh(cached, gen) => {
                     let at = self.cache.read_at(&cache_key);
@@ -566,10 +722,13 @@ impl Console {
         if read_only {
             make_read_only(&mut data);
         } else if let (Some(chat), "chat") = (&self.chat, page.key) {
-            // The write controls are about THIS request, never the held data (gen3 `_chat_controls`).
             if data.facts.get("room").is_some_and(Value::is_object) {
                 chat.controls(&mut data.facts, &self.settings);
+                if window_write { data.facts.remove("reacts"); }
             }
+        } else if window_write && page.key == "on-you" {
+            data.facts.insert("answers".into(), serde_json::json!(["verdict"]));
+            data.facts.insert("window".into(), Value::Bool(true));
         }
         let status = data.facts.remove("status").and_then(|s| s.as_u64()).map_or(200, |s| s as u16);
 
@@ -609,6 +768,7 @@ impl Console {
             cookie_value(request.header("cookie"), "advanced")
         };
         let mut extra_headers = String::new();
+        if let Some(cookie) = renewal { extra_headers.push_str(&format!("Set-Cookie: {cookie}\r\n")); }
         let effective_adv = if !cross_nav && matches!(query_adv, Some("0" | "1")) {
             let val = query_adv.unwrap_or("0");
             extra_headers.push_str(&format!(
@@ -621,8 +781,7 @@ impl Console {
             self.settings.user_mode == "engineer"
         };
 
-        let token = if owner_ok
-            && listener == ListenerKind::Loopback
+        let token = if (owner_ok || window_write)
             && !self.settings.write_routes.is_empty()
         {
             Some(self.write_token.as_str())
@@ -634,26 +793,47 @@ impl Console {
         let has_route = |rs: &[&str]| !read_only && token.is_some() && rs.iter().any(|r| self.settings.write_routes.contains(*r));
         let (can_act, can_exp, can_mod) = (has_route(ACTUATOR_ROUTES), has_route(EXPERT_ROUTES), has_route(MODEL_ROUTES));
         let page_write = match page.key { "actuators" => can_act, "experts" => can_exp, "models" => can_mod, _ => !read_only };
-        let main = if chat_page {
+        let door = match listener {
+            ListenerKind::Loopback if owner_ok => self.authority.door_url(),
+            ListenerKind::Tailnet if owner_ok && matches!(page.key, "settings" | "seats" | "team" | "quota" | "roster" | "capacity")
+                && self.default_inline_policy() => Some(device::CONTROLS.to_owned()),
+            _ => None,
+        };
+        let mut main = if chat_page {
             Some(crate::chat::draw(&Value::Object(data.facts.clone())))
         } else if on_you_page {
-            Some(crate::decisions::draw_on_you(&data))
+            Some(crate::decisions::draw_on_you_with(&data, &self.settings))
         } else if page.key == "health" {
             Some(crate::health::draw(&data))
-        } else if page.key == crate::gen5_board::PAGE.key {
-            Some(crate::gen5_board::draw(&data))
+        } else if page.key == BOARD_PAGE.key {
+            Some(crate::console_board::draw(&data))
+        } else if page.key == "seats" {
+            let can_dm = !read_only && self.settings.write_routes.contains("/api/owner/dm");
+            let zone = crate::render::display_zone(&self.settings);
+            Some(crate::pages_people_trace::draw_seats_page(&data, door.as_deref(), can_dm, &target.query, &zone))
+        } else if page.key == crate::activity_page::PAGE.key {
+            Some(crate::activity_page::draw(&data))
         } else if page.key == "home" {
-            let door = (!read_only && listener == ListenerKind::Loopback).then(|| self.authority.door_url()).flatten();
             Some(crate::home_work::draw_home(&data, door.as_deref()))
         } else {
-            let door = (!read_only && listener == ListenerKind::Loopback)
-                .then(|| self.authority.door_url())
-                .flatten();
             crate::pages_b1::draw(page, &data, &target.query, page_write, door.as_deref())
                 .or_else(|| crate::render::draw_view(page.key, &data, door.as_deref(), &target.query))
         };
+        if let Some(body) = &mut main {
+            if owner_ok && matches!(page.key, "home" | "on-you") {
+                let controls = if device.is_some() { Some(device::CONTROLS.to_owned()) } else { self.authority.door_url() };
+                body.insert_str(0, &signed_in_line(device.map(|d| d.name.as_str()), controls.as_deref()));
+            } else if listener == ListenerKind::Tailnet && read_only && self.owner_device.is_some() {
+                let entry = match (device, missing_worker) {
+                    (Some(_), _) => Entry::Device,
+                    (None, Some(worker)) => Entry::Unproven(worker),
+                    (None, None) => Entry::Viewer,
+                };
+                body.insert_str(0, &sign_in_card(entry));
+            }
+        }
         let room = chat_page && data.facts.get("room").is_some_and(Value::is_object);
-        let script = if room { CHAT_SCRIPT.as_str() }
+        let script = if chat_page { CHAT_SCRIPT.as_str() }
             else if on_you_page && !read_only && token.is_some() { DECIDE_SCRIPT.as_str() }
             else if page.key == "actuators" && can_act { ACTUATORS_SCRIPT.as_str() }
             else if page.key == "experts" && can_exp { EXPERTS_SCRIPT.as_str() }
@@ -661,28 +841,28 @@ impl Console {
             else if page.key == "home" { HOME_SCRIPT.as_str() }
             else if !page.parts.is_empty() { PARTS_SCRIPT.as_str() }
             else { SHELL_SCRIPT.as_str() };
-        let style = if room { CHAT_STYLE } else if page.key == "home" { HOME_STYLE } else { "" };
+        let style = if chat_page { CHAT_STYLE.as_str() } else if page.key == "home" { HOME_STYLE } else if on_you_page { ON_YOU_STYLE.as_str() } else if page.key == "seats" { SEATS_STYLE.as_str() } else if page.key == crate::activity_page::PAGE.key { ACTIVITY_STYLE.as_str() } else { "" };
         let unread = self.chat.as_deref().map(|c| c.unread_summary(&self.settings, &self.unread_cache));
         let chat_badge = unread.as_ref().and_then(UnreadSummary::badge);
+        let total = unread.as_ref().map(UnreadSummary::total);
         let mentions = unread.as_ref().map_or(0, |u| u.mentions);
         let beacon = (unread.as_ref().map_or(0, |u| u.unread as u64), mentions as u64);
         let badge_pair = chat_badge.as_deref().map(|b| [("chat", b)]);
         let render_opts = RenderOptions {
-            // gen3 `_shell`: write tokens go only with pages whose write route is admitted.
             write_token: if (chat_page && !room) || (matches!(page.key, "actuators" | "experts" | "models") && !page_write) { None } else { token },
             advanced: effective_adv, read_only, main: main.as_deref(), style, script,
-            reading_only_notice: listener == ListenerKind::Loopback && !owner_ok, beacon,
+            reading_only_notice: listener == ListenerKind::Loopback && !owner_ok && window.is_none(), beacon,
         };
-        let html = if read_at.is_none() && chat_badge.is_none() && mentions == 0 {
-            render_html(page, &data, &self.settings, render_opts)
-        } else {
-            let meta = ShellMeta {
-                stamp: Some(Stamp::from_page_data(&data, read_at, built_at)),
-                beacon: chat_badge.as_deref(), mentions,
-                badges: badge_pair.as_ref().map_or(&[], |pair| pair.as_slice()),
-            };
-            render_html_with_meta(page, &data, &self.settings, render_opts, meta)
+        let meta = ShellMeta {
+            // The direct TCP listener serves HTTP; never infer transport from a Host or forwarding header.
+            tailnet_http: listener == ListenerKind::Tailnet,
+            stamp: Some(Stamp::from_page_data(&data, read_at, built_at)),
+            beacon: total.as_deref(), mentions,
+            badges: badge_pair.as_ref().map_or(&[], |pair| pair.as_slice()),
+            window_ttl: self.windows_enabled().then_some(self.settings.window_ttl_s),
+            approved_window: window.as_ref().map(|a| (a.device.as_str(), a.until)),
         };
+        let html = render_html_with_meta(page, &data, &self.settings, render_opts, meta);
         let weight = page_weight(&html);
         self.metrics.record_overweight(page.key, over_budget(&self.settings.budgets, page.key, &weight));
         self.metrics.note_page_wall(page.key, began.elapsed().as_secs_f64() * 1000.0, Some(0.0), gauge);
@@ -696,20 +876,43 @@ impl Console {
         let (store, settings) = (self.store.clone(), self.settings.clone());
         let (chat, decisions, front_health) = (self.chat.clone(), self.decisions.clone(), self.front_health.clone());
         let (metrics, seat_walk, slice, tasks) = (Arc::clone(&self.metrics), self.seat_walk.clone(), self.slice.clone(), self.tasks.clone());
-        let (child_census, roster_sources, live, gen5) = (self.child_census.clone(), self.roster_sources.clone(), self.live.clone(), Arc::clone(&self.gen5));
+        let (child_census, roster_sources, live, current) = (self.child_census.clone(), self.roster_sources.clone(), self.live.clone(), Arc::clone(&self.current));
         let (cache, cancel_key) = (Arc::clone(&self.cache), cache_key.clone());
         let submitted = self.fills.submit(Box::new(move || {
             let mut guard = FillClaimGuard { cache: Arc::clone(&cache), key: cache_key.clone(), claim, armed: true };
             let fresh = read_page_data(
                 &store, &settings, chat.as_deref(), decisions.as_deref(),
                 front_health.as_deref(), &metrics, seat_walk.as_deref(), slice.as_ref(), tasks.as_ref(),
-                child_census.as_deref(), roster_sources.as_deref(), &live, &gen5,
+                child_census.as_deref(), roster_sources.as_deref(), &live, &current,
+                Some(&cache), None, None,
                 page, &arg, &query,
             );
             cache.finish_fill(cache_key, claim, fresh);
             guard.armed = false;
         }));
         if !submitted { self.cache.cancel_fill(&cancel_key, claim); }
+    }
+
+    fn spawn_old_orca_fill(&self, claim: u64) {
+        let Some(walk) = self.seat_walk.clone() else {
+            self.cache.cancel_fill(OLD_ORCA_CACHE_KEY, claim);
+            return;
+        };
+        let (store, cache) = (self.store.clone(), Arc::clone(&self.cache));
+        let submitted = self.fills.submit(Box::new(move || {
+            let mut guard = FillClaimGuard {
+                cache: Arc::clone(&cache),
+                key: OLD_ORCA_CACHE_KEY.to_owned(),
+                claim,
+                armed: true,
+            };
+            let fresh = pack_old_orca_report(store.read_old_orca_daemons(walk.as_ref()));
+            cache.finish_fill(OLD_ORCA_CACHE_KEY.to_owned(), claim, fresh);
+            guard.armed = false;
+        }));
+        if !submitted {
+            self.cache.cancel_fill(OLD_ORCA_CACHE_KEY, claim);
+        }
     }
 
     fn read_part(&self, page: &Page, part: &str) -> PageData {
@@ -722,9 +925,10 @@ impl Console {
     fn serve_sse<S: Read + Write>(
         &self,
         stream: &mut S,
-        seat: &str,
+        of: &Streamed,
         head_only: bool,
         max_events: Option<usize>,
+        closing: &AtomicBool,
     ) -> io::Result<()> {
         let Some(_stream_guard) = self.limiter.try_admit_stream(self.settings.max_streams()) else {
             let msg = format!(
@@ -742,8 +946,12 @@ impl Console {
         if head_only {
             return Ok(());
         }
-        let Some(mut gen) = self.store.sensors_generation(seat) else {
-            stream.write_all(b"event: gone\ndata: no such seat\n\n")?;
+        let (generation, gone): (Box<dyn Fn() -> Option<u64> + '_>, &[u8]) = match of {
+            Streamed::Seat(seat) => (Box::new(move || self.store.sensors_generation(seat)), b"event: gone\ndata: no such seat\n\n"),
+            Streamed::Room(room) => (Box::new(move || self.chat.as_ref()?.generation(room)), b"event: gone\ndata: no such room\n\n"),
+        };
+        let Some(mut gen) = generation() else {
+            stream.write_all(gone)?;
             return stream.flush();
         };
         write!(
@@ -758,11 +966,18 @@ impl Console {
         }
         let deadline = Instant::now() + fleetd_infra::time::safe_duration_secs(self.settings.stream_hold_s.max(1) as f64);
         let poll = Duration::from_millis(self.settings.stream_poll_ms.max(10));
-        while Instant::now() < deadline {
+        let mut beat = Instant::now();
+        while Instant::now() < deadline && !closing.load(Ordering::SeqCst) {
             thread::sleep(poll);
-            match self.store.sensors_generation(seat) {
+            // A reader who left is only noticed by a write, so a quiet stream says nothing now and then instead of
+            // holding its place until the deadline.
+            if beat.elapsed() >= STREAM_BEAT {
+                beat = Instant::now();
+                if stream.write_all(b":\n\n").and_then(|()| stream.flush()).is_err() { break; }
+            }
+            match generation() {
                 None => {
-                    let _ = stream.write_all(b"event: gone\ndata: no such seat\n\n");
+                    let _ = stream.write_all(gone);
                     let _ = stream.flush();
                     break;
                 }
@@ -784,57 +999,65 @@ impl Console {
         Ok(())
     }
 
+    fn write_payload<S: Read>(&self, request: &HttpRequest, stream: &mut S) -> Result<Value, HttpResponse> {
+        let too_large = || HttpResponse::plain(413, "the body is required, and at most console.max_request_bytes");
+        let size = request.header("content-length").and_then(|x| x.parse::<usize>().ok())
+            .filter(|size| *size <= self.settings.max_request_bytes).ok_or_else(too_large)?;
+        if size == 0 { return Ok(Value::Object(Map::new())); }
+        let mut body = vec![0u8; size];
+        stream.read_exact(&mut body).map_err(|_| too_large())?;
+        serde_json::from_slice(&body).map_err(|_| HttpResponse::json(400, serde_json::json!({"error":"the body is JSON"})))
+    }
+
     fn answer_write<S: Read>(
         &self,
         path: &str,
         request: &HttpRequest,
         body_stream: &mut S,
-        peer: IpAddr,
+        device: Option<&OwnerDevice>,
     ) -> HttpResponse {
-        // Exact Gen3 write_refusal check BEFORE parsing body (`fleetd/console.py:1357`),
-        // draining bounded Content-Length first so TCP close sends FIN rather than RST.
-        if let Some(why) = self.write_refusal(request, peer) {
-            drain_content_length(body_stream, request, self.settings.max_request_bytes);
-            return HttpResponse::json(
-                403,
-                serde_json::json!({"error": why, "code": "not_the_owners_page"}),
-            );
-        }
-        let size = match request
-            .header("content-length")
-            .and_then(|x| x.parse::<usize>().ok())
-        {
-            Some(size) if size <= self.settings.max_request_bytes => size,
-            _ => {
-                return HttpResponse::plain(
-                    413,
-                    "the body is required, and at most console.max_request_bytes",
-                )
-            }
+        let payload = match self.write_payload(request, body_stream) {
+            Ok(payload) => payload,
+            Err(response) => return response,
         };
-        let mut body = vec![0u8; size];
-        if size > 0 && body_stream.read_exact(&mut body).is_err() {
-            return HttpResponse::plain(
-                413,
-                "the body is required, and at most console.max_request_bytes",
-            );
-        }
-        let payload = if body.is_empty() {
-            Value::Object(Map::new())
-        } else {
-            match serde_json::from_slice::<Value>(&body) {
-                Ok(payload) => payload,
-                Err(_) => {
-                    return HttpResponse::json(400, serde_json::json!({"error": "the body is JSON"}))
-                }
-            }
-        };
-        if !payload.is_object() {
+        let Some(fields) = payload.as_object() else {
             return HttpResponse::json(
                 400,
                 serde_json::json!({"error": "the body is a JSON object"}),
             );
+        };
+        let response = if let Some(d) = device.filter(|_| path == device::SIGN_OUT) {
+            let Ok(_serial) = self.window_changes.lock() else { return HttpResponse::plain(503, "Cannot confirm sign-out.") };
+            if window::now().and_then(|now| self.windows.sign_out(&d.binding, now).ok()).is_none() {
+                return HttpResponse::plain(503, "Unable to revoke windows. Sign out again.");
+            }
+            let token = cookie_value(request.header("cookie"), "fleet_owner");
+            let Some(clear) = self.authority.sign_out_device(&token) else {
+                return HttpResponse::plain(503, "Sign out could not be confirmed.");
+            };
+            let mut response = HttpResponse::json(200, serde_json::json!({"ok":true}));
+            response.extra_headers = format!("Set-Cookie: {clear}\r\n");
+            response
+        } else if device.is_some() && device::control_post(path) {
+            match crate::door::validate_post_shape(path, fields) {
+                Err(why) => HttpResponse::json(400, serde_json::json!({"error":why,"code":"invalid_shape"})),
+                Ok(()) => self.dispatch_write(path, payload),
+            }
+        } else {
+            self.dispatch_write(path, payload)
+        };
+        let label = device.map_or("hub:loopback", |d| d.binding.as_str());
+        self.with_write_receipt(path, response, label)
+    }
+
+    fn with_write_receipt(&self, path: &str, response: HttpResponse, label: &str) -> HttpResponse {
+        if self.authority.signs_in_owner() && self.authority.record_console_write(path, response.status, label).is_err() {
+            return HttpResponse::json(503, serde_json::json!({"code":"unknown", "error":"Outcome UNKNOWN: receipt unavailable. Check the result before retrying."}));
         }
+        response
+    }
+
+    fn dispatch_write(&self, path: &str, payload: Value) -> HttpResponse {
         // RAII Drop guard guarantees cache invalidation even if writer errors or panics.
         let _invalidator = PostWriteInvalidator::new(Arc::clone(&self.cache), path);
         if let (Some(chat), Some(fields)) = (&self.chat, payload.as_object()) {
@@ -868,41 +1091,33 @@ impl Console {
         }
     }
 
-    /// Exact Gen3 `Console.write_refusal` check order (`fleetd/console.py:1297-1320`):
-    /// 1. loopback peer
-    /// 2. loopback Host with matching port
-    /// 3. Origin == http://<host>:<port>
-    /// 4. Sec-Fetch-Site == same-origin
-    /// 5. Content-Type == application/json
-    /// 6. valid `fleet_owner` session cookie
-    /// 7. constant-time `X-Fleet-Page` == `write_token`
-    pub fn write_refusal(&self, request: &HttpRequest, peer: IpAddr) -> Option<&'static str> {
+    fn check_loopback_page(&self, request: &HttpRequest, peer: IpAddr) -> Result<(), &'static str> {
         if !is_loopback_peer(peer) {
-            return Some(
+            return Err(
                 "a write is made from a loopback socket on your laptop; non-loopback peers may not write",
             );
         }
         let Some(host) = request.header("host") else {
-            return Some(
+            return Err(
                 "a write is made on your laptop's console (a loopback Host); the phone's listener answers no write",
             );
         };
         let Some((name, Some(port))) = split_host(host) else {
-            return Some(
+            return Err(
                 "a write is made on your laptop's console (a loopback Host); the phone's listener answers no write",
             );
         };
         if port != self.settings.port || !is_local_name(&name, &self.settings.host_name) {
-            return Some(
+            return Err(
                 "a write is made on your laptop's console (a loopback Host); the phone's listener answers no write",
             );
         }
         let expected_origin = format!("http://{}:{}", host_printable(&name), self.settings.port);
         if request.header("origin").map(str::to_ascii_lowercase) != Some(expected_origin) {
-            return Some("a write comes from this console's own page (its Origin)");
+            return Err("a write comes from this console's own page (its Origin)");
         }
         if request.header("sec-fetch-site") != Some("same-origin") {
-            return Some("a write comes from this console's own page (Sec-Fetch-Site)");
+            return Err("a write comes from this console's own page (Sec-Fetch-Site)");
         }
         if request
             .header("content-type")
@@ -911,8 +1126,13 @@ impl Console {
             .map(|v| v.eq_ignore_ascii_case("application/json"))
             != Some(true)
         {
-            return Some("a write is a JSON body from the page's own script");
+            return Err("a write is a JSON body from the page's own script");
         }
+        Ok(())
+    }
+
+    pub fn write_refusal(&self, request: &HttpRequest, peer: IpAddr) -> Option<&'static str> {
+        if let Err(reason) = self.check_loopback_page(request, peer) { return Some(reason); }
         let token = cookie_value(request.header("cookie"), "fleet_owner");
         if !self.authority.valid_owner_session(&token) {
             return Some("a write carries the owner's session cookie; sign in on your door first");
@@ -1032,9 +1252,7 @@ impl Console {
         let (store, seat_walk, cache) = (self.store.clone(), self.seat_walk.clone(), Arc::clone(&self.cache));
         let (child_census, roster_sources) = (self.child_census.clone(), self.roster_sources.clone());
         let _ = self.fills.submit(Box::new(move || {
-            let (mut fresh, census) = store.read_seats_with_walk(seat_walk.as_deref());
-            crate::roster::enrich_team(&mut fresh, census.as_ref(), child_census.as_deref(), roster_sources.as_ref().map(|r| r.chat_dir.as_path()), roster_sources.as_ref().map(|r| r.global_dir.as_path()));
-            crate::roster::enrich_mood(&mut fresh, store.root(), &store.global_dir());
+            let fresh = read_seats_unified(&store, seat_walk.as_deref(), child_census.as_deref(), roster_sources.as_deref());
             let _ = cache.put("seats".into(), fresh);
         }));
     }
@@ -1043,18 +1261,28 @@ impl Console {
 enum Dispatch {
     Response(HttpResponse),
     Sse {
-        seat: String,
+        of: Streamed,
         head_only: bool,
         max_events: Option<usize>,
     },
 }
 
+/// How often a quiet stream checks that its reader is still there.
+const STREAM_BEAT: Duration = Duration::from_secs(5);
+
+/// What an open page waits on: a seat's sensor feeds, or a chat room's log.
+enum Streamed { Seat(String), Room(String) }
+
 fn page_cache_key(page: &Page, arg: &str, query: &Map<String, Value>) -> String {
-    if page.source == crate::registry::SourceKind::SeatRecords {
+    if matches!(page.source, crate::registry::SourceKind::SeatRecords | crate::registry::SourceKind::RosterRecords) {
         return "seats".to_owned();
     }
+    if page.key == "sensors" && arg.is_empty() {
+        if let Some(seat) = query.get("seat").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) {
+            return format!("sensors:{seat}");
+        }
+    }
     if page.key == "chat" {
-        // gen3 console_pages.py `_chat_key`: one held answer per view, a room or lane and every query that shapes it.
         let mut parts = vec![arg.to_owned()];
         for name in ["dms", "q", "unread", "all", "last", "full"] {
             match query.get(name).and_then(Value::as_str) {
@@ -1194,7 +1422,11 @@ pub(crate) fn read_http_head<S: Read>(stream: &mut S, max_bytes: usize) -> io::R
     loop {
         let want = limit.saturating_sub(bytes.len()).min(chunk.len());
         if want == 0 { return Ok(HeadRead::TooLarge); }
-        let got = stream.read(&mut chunk[..want])?;
+        let got = match stream.read(&mut chunk[..want]) {
+            Ok(n) => n,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        };
         if got == 0 {
             return Ok(if bytes.is_empty() { HeadRead::Bad } else { HeadRead::Head { head: bytes, leftover: Vec::new() } });
         }
@@ -1210,6 +1442,116 @@ pub(crate) fn read_http_head<S: Read>(stream: &mut S, max_bytes: usize) -> io::R
     }
 }
 
+pub(crate) type SeatsRefill<'a> = dyn Fn(u64) + 'a;
+
+/// A held entry past `seats_ttl_s` is served stale and refilled off the request (stale-while-revalidate, the same
+/// contract `PageCache::lookup` + `spawn_background_fill` give every other console page): the draw that lands on
+/// the expiry answers from the held read at once instead of paying the synchronous 35-44 MB seat walk on its own
+/// request thread. `refill` spawns that fill for the claim `lookup` returns; a caller that is itself an off-request
+/// fill (no refill spawner: `None`) refreshes synchronously, and a claim already in flight (`claim` None) is
+/// joined, never doubled.
+pub(crate) fn held_seats(
+    cache: Option<&Arc<PageCache>>, settings: &ConsoleSettings,
+    store: &BackingStore, seat_walk: Option<&dyn crate::seat_walk::SeatWalk>,
+    child_census: Option<&dyn crate::seat_walk::ChildCensus>, roster_sources: Option<&crate::seat_walk::RosterSources>,
+    refill: Option<&SeatsRefill<'_>>,
+) -> PageData {
+    let mut writer = true;
+    if let Some(c) = cache {
+        match c.lookup("seats", settings.seats_ttl_s) {
+            CacheLookup::Fresh(held, _) => return held,
+            CacheLookup::Stale { data, claim, .. } => match (claim, refill) {
+                (Some(claim), Some(spawn)) => {
+                    spawn(claim);
+                    return data;
+                }
+                (Some(claim), None) => c.cancel_fill("seats", claim),
+                // No claim taken and no spawner: this caller is the in-flight refill itself (its `finish_fill`
+                // commits what it returns; putting here would drop the claim and the fresh read with it).
+                (None, None) => writer = false,
+                (None, Some(_)) => return data,
+            },
+            CacheLookup::Miss => {}
+        }
+    }
+    let fresh = read_seats_unified(store, seat_walk, child_census, roster_sources);
+    if let Some(c) = cache {
+        if writer {
+            c.put("seats".into(), fresh.clone());
+        }
+    }
+    fresh
+}
+
+const OLD_ORCA_CACHE_KEY: &str = "health:old_orca_daemons";
+
+fn pack_old_orca_report(report: Option<Value>) -> PageData {
+    let mut facts = Map::new();
+    if let Some(r) = report {
+        facts.insert("report".into(), r);
+    }
+    PageData { state: "ok".into(), sources: Vec::new(), facts }
+}
+
+/// Stale-while-revalidate cache for `store.read_old_orca_daemons(walk)` keyed under `console.seats_ttl_s`.
+/// Avoids reading all seat JSON files + walking `/proc` (~6,800 read syscalls) on every uncached `/health` draw.
+fn held_old_orca_daemons(
+    cache: Option<&Arc<PageCache>>,
+    settings: &ConsoleSettings,
+    store: &BackingStore,
+    walk: &dyn crate::seat_walk::SeatWalk,
+    refill: Option<&SeatsRefill<'_>>,
+) -> Option<Value> {
+    let mut writer = true;
+    let ttl_cache = cache.filter(|_| settings.seats_ttl_s > 0.0);
+    if let Some(c) = ttl_cache {
+        match c.lookup(OLD_ORCA_CACHE_KEY, settings.seats_ttl_s) {
+            CacheLookup::Fresh(held, _) => return held.facts.get("report").cloned(),
+            CacheLookup::Stale { data, claim, .. } => match (claim, refill) {
+                (Some(claim), Some(spawn)) => {
+                    spawn(claim);
+                    return data.facts.get("report").cloned();
+                }
+                (Some(claim), None) => c.cancel_fill(OLD_ORCA_CACHE_KEY, claim),
+                (None, None) => writer = false,
+                (None, Some(_)) => return data.facts.get("report").cloned(),
+            },
+            CacheLookup::Miss => {}
+        }
+    }
+    let fresh = store.read_old_orca_daemons(walk);
+    if let Some(c) = ttl_cache.filter(|_| writer) {
+        c.put(OLD_ORCA_CACHE_KEY.into(), pack_old_orca_report(fresh.clone()));
+    }
+    fresh
+}
+
+/// Project `seats.facts["records"]` down to the fields [`crate::pages_people_trace::draw_health_ops`]
+/// and `/health?format=json` consumers read (`seat`, `state`, `status`, `reason`, `notary`, `claims`).
+/// Keeps `/health` HTML identical and preserves each seat's live state reason while dropping ~750 KB
+/// of per-seat `traits`/`dots`/`launch_env`/`processes`/`mood` from `/health?format=json`.
+fn project_health_ops_records(records: &Value) -> Value {
+    let Some(arr) = records.as_array() else {
+        return records.clone();
+    };
+    let slim: Vec<Value> = arr
+        .iter()
+        .map(|row| {
+            let Some(obj) = row.as_object() else {
+                return row.clone();
+            };
+            let mut out = Map::new();
+            for k in ["seat", "state", "status", "reason", "notary", "claims"] {
+                if let Some(v) = obj.get(k) {
+                    out.insert(k.into(), v.clone());
+                }
+            }
+            Value::Object(out)
+        })
+        .collect();
+    Value::Array(slim)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn read_page_data(
     store: &BackingStore, settings: &ConsoleSettings,
@@ -1217,19 +1559,28 @@ fn read_page_data(
     metrics: &PageMetrics, seat_walk: Option<&dyn crate::seat_walk::SeatWalk>,
     slice: Option<&SliceRead>, tasks: Option<&crate::home_work::TaskRows>,
     child_census: Option<&dyn crate::seat_walk::ChildCensus>, roster_sources: Option<&crate::seat_walk::RosterSources>,
-    live: &crate::live::LiveSources, gen5: &crate::gen5_board::Gen5Board,
+    live: &crate::live::LiveSources, current: &crate::console_board::ConsoleBoard,
+    cache: Option<&Arc<PageCache>>, refill: Option<&SeatsRefill<'_>>, old_orca_refill: Option<&SeatsRefill<'_>>,
     page: &Page, arg: &str, query: &Map<String, Value>,
 ) -> PageData {
     match page.key {
-        "gen5" => {
-            let seats = store.read_seats_stated(seat_walk);
-            gen5.read_with_seats(&crate::health::read(front_health, metrics, settings), live.op.as_ref(), Some(&seats))
+        "current" => {
+            let seats = held_seats(cache, settings, store, seat_walk, child_census, roster_sources, refill);
+            current.read_with_seats(&crate::health::read(front_health, metrics, settings), live.op.as_ref(), Some(&seats))
         }
-        "home" => crate::home_work::read_home(store, settings, chat, decisions, seat_walk, tasks, live),
+        "activity" => {
+            let seats = held_seats(cache, settings, store, seat_walk, child_census, roster_sources, refill);
+            let board = current.read_with_seats(&crate::health::read(front_health, metrics, settings), live.op.as_ref(), Some(&seats));
+            let journal = board.facts.get("config").and_then(|c| c.get("journal")).and_then(Value::as_str).map(std::path::Path::new);
+            crate::activity_page::build(&board, journal)
+        }
+        "home" => crate::home_work::read_home(
+            store, settings, chat, decisions, seat_walk, child_census, roster_sources, tasks, live, cache, refill,
+        ),
         "work" => crate::live::read("work", live, settings, query)
             .unwrap_or_else(|| crate::home_work::read_work(tasks, settings)),
         "projects" => crate::projects::read(store, settings, tasks, live, page, arg, query),
-        "signing" => crate::live::signing(store.read_signing(), live),
+        "signing" => crate::live::signing(store.read_signing_with_query(query), live),
         "chat" => match chat {
             Some(chat) => {
                 let (status, data) = chat.read(arg, query, settings);
@@ -1243,33 +1594,43 @@ fn read_page_data(
             Some(d) => d.read_on_you(settings),
             None => store.read_page(page, arg, query),
         },
-        "health" => crate::health::read(front_health, metrics, settings),
+        "health" => {
+            let mut page = crate::health::read(front_health, metrics, settings);
+            if let Some(walk) = seat_walk {
+                if let Some(report) = held_old_orca_daemons(cache, settings, store, walk, old_orca_refill) {
+                    crate::health::attach_old_orca_daemons(&mut page, report);
+                }
+            }
+            if seat_walk.is_some() || store.root().join("seats").is_dir() {
+                // Gate 2 read rate: a /health draw is not page-cached (page_ttl_s("health") == 0), so on every draw this read the
+                // seats fresh — the child census and the seat transcripts behind it cost 33-40 MB per draw (151 warm health draws
+                // in the console's own window). The /seats page already holds this exact read under the "seats" key for
+                // console.seats_ttl_s.
+                let seats = held_seats(cache, settings, store, seat_walk, child_census, roster_sources, refill);
+                if seats.state == "ok" {
+                    let mut ops = Map::new();
+                    for k in ["readiness", "orca", "notary", "claims", "claims_why", "panes", "pane_error"] {
+                        if let Some(v) = seats.facts.get(k) {
+                            ops.insert(k.into(), v.clone());
+                        }
+                    }
+                    if let Some(records) = seats.facts.get("records") {
+                        ops.insert("records".into(), project_health_ops_records(records));
+                    }
+                    if !ops.is_empty() {
+                        page.facts.insert("ops".into(), Value::Object(ops));
+                    }
+                }
+            }
+            page
+        }
         "slice" => match slice {
             Some(read) => crate::backing::slice_page(read(settings.slice_turns_shown)),
             None => store.read_page(page, arg, query),
         },
-        "roster" => {
-            let (mut data, census) = store.read_seats_with_walk(seat_walk);
-            if let Some(rs) = roster_sources {
-                crate::roster::enrich_roster(&mut data, store.root(), rs, census.as_ref(), child_census);
-            }
-            data
-        }
-        _ if page.source == crate::registry::SourceKind::SeatRecords => {
-            let (mut data, census) = store.read_seats_with_walk(seat_walk);
-            crate::roster::enrich_team(&mut data, census.as_ref(), child_census, roster_sources.map(|r| r.chat_dir.as_path()), roster_sources.map(|r| r.global_dir.as_path()));
-            let store_global = store.global_dir();
-            crate::roster::enrich_mood(&mut data, store.root(), &store_global);
-            let readiness_global = roster_sources
-                .map(|r| r.global_dir.as_path())
-                .or_else(|| seat_walk.and_then(|w| w.global_dir()))
-                .unwrap_or(store_global.as_path());
-            crate::seats_readiness::enrich_readiness(
-                &mut data,
-                readiness_global,
-                roster_sources.map(|r| &*r.settings as &dyn fleetd_seats::host::Settings),
-            );
-            data
+        "roster" | "seats" | "team" => read_seats_unified(store, seat_walk, child_census, roster_sources),
+        _ if matches!(page.source, crate::registry::SourceKind::SeatRecords | crate::registry::SourceKind::RosterRecords) => {
+            read_seats_unified(store, seat_walk, child_census, roster_sources)
         }
         "whispers" => crate::live::read("whispers", live, settings, query)
             .filter(|d| {
@@ -1281,8 +1642,70 @@ fn read_page_data(
                         .contains("is not served by a built ")
             })
             .unwrap_or_else(|| store.read_page(page, arg, query)),
+        "settings" => {
+            let mut data = crate::live::read("settings", live, settings, query).unwrap_or_else(|| store.read_page(page, arg, query));
+            if query.get("product").and_then(Value::as_str) != Some("fab") {
+                let boot = crate::estate_readers::read_boot_return(store);
+                for (k, v) in boot.facts { data.facts.insert(k, v); }
+            }
+            data
+        }
         key => crate::live::read(key, live, settings, query).unwrap_or_else(|| store.read_page(page, arg, query)),
     }
+}
+
+fn read_seats_unified(
+    store: &BackingStore,
+    seat_walk: Option<&dyn crate::seat_walk::SeatWalk>,
+    child_census: Option<&dyn crate::seat_walk::ChildCensus>,
+    roster_sources: Option<&crate::seat_walk::RosterSources>,
+) -> PageData {
+    let (mut data, census) = store.read_seats_with_walk(seat_walk);
+    if let Some(rs) = roster_sources {
+        crate::roster::enrich_roster(&mut data, store.root(), rs, census.as_ref(), child_census);
+    } else {
+        crate::roster::enrich_team(&mut data, census.as_ref(), child_census, None, None);
+    }
+    let store_global = store.global_dir();
+    crate::roster::enrich_mood(&mut data, store.root(), &store_global);
+    let readiness_global = roster_sources
+        .map(|r| r.global_dir.as_path())
+        .or_else(|| seat_walk.and_then(|w| w.global_dir()))
+        .unwrap_or(store_global.as_path());
+    crate::seats_readiness::enrich_readiness(
+        &mut data,
+        readiness_global,
+        roster_sources.map(|r| &*r.settings as &dyn fleetd_seats::host::Settings),
+    );
+    if !data.facts.contains_key("notary") {
+        if let Some(seats_doc) = store.read_signing_seats_if_bound() {
+            if seats_doc.get("state").and_then(Value::as_str) == Some("ok") {
+                let lines: Vec<Value> = seats_doc
+                    .get("rows")
+                    .and_then(Value::as_array)
+                    .into_iter()
+                    .flatten()
+                    .map(|row| {
+                        let seat = row.get("seat").and_then(Value::as_str).unwrap_or("");
+                        let rc = row.get("rc").and_then(Value::as_i64);
+                        let line = crate::backing::notary_summary_line(row);
+                        serde_json::json!({"seat": seat, "rc": rc, "line": line})
+                    })
+                    .collect();
+                if !lines.is_empty() {
+                    data.facts.insert("notary".into(), serde_json::json!({"lines": lines}));
+                }
+            } else {
+                let why = seats_doc
+                    .get("why")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("seat notary unread");
+                data.facts.insert("notary".into(), serde_json::json!({"why": why}));
+            }
+        }
+    }
+    data
 }
 
 struct FillClaimGuard { cache: Arc<PageCache>, key: String, claim: u64, armed: bool }
@@ -1327,6 +1750,9 @@ pub(crate) fn parse_http_request(bytes: &[u8]) -> Result<HttpRequest, ()> {
         };
         let key = name.trim().to_ascii_lowercase();
         let clean = value.trim().to_owned();
+        if matches!(key.as_str(), "origin" | "cookie" | "sec-fetch-site" | "content-length" | "content-type" | "x-fleet-page" | "x-fleet-device") && headers.contains_key(&key) {
+            return Err(());
+        }
         if key == "host" && headers.contains_key("host") && headers.get("host") != Some(&clean) {
             headers.insert("host".into(), String::new());
         } else {
@@ -1425,8 +1851,10 @@ fn drain_bounded<S: Read>(stream: &mut S, max_bytes: usize) {
     while left > 0 {
         let want = left.min(buf.len());
         match stream.read(&mut buf[..want]) {
-            Ok(0) | Err(_) => break,
+            Ok(0) => break,
             Ok(n) => left = left.saturating_sub(n),
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(_) => break,
         }
     }
 }
@@ -1443,4 +1871,54 @@ pub(crate) fn token_equal(got: &str, expected: &str) -> bool {
         diff |= x ^ y;
     }
     diff == 0
+}
+
+#[cfg(test)]
+mod eintr_tests {
+    use super::*;
+
+    struct EintrOnceReader {
+        interrupted: bool,
+        rest: &'static [u8],
+        pos: usize,
+    }
+
+    impl EintrOnceReader {
+        fn new(rest: &'static [u8]) -> Self {
+            Self { interrupted: false, rest, pos: 0 }
+        }
+    }
+
+    impl Read for EintrOnceReader {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            if !self.interrupted {
+                self.interrupted = true;
+                return Err(io::Error::from(io::ErrorKind::Interrupted));
+            }
+            let avail = &self.rest[self.pos..];
+            let n = avail.len().min(buf.len());
+            buf[..n].copy_from_slice(&avail[..n]);
+            self.pos += n;
+            Ok(n)
+        }
+    }
+
+    #[test]
+    fn read_http_head_retries_eintr() {
+        let mut r = EintrOnceReader::new(b"GET / HTTP/1.1\r\nHost: x\r\n\r\nbody");
+        match read_http_head(&mut r, 1024).expect("read_http_head must retry EINTR") {
+            HeadRead::Head { head, leftover } => {
+                assert_eq!(head, b"GET / HTTP/1.1\r\nHost: x\r\n\r\n");
+                assert_eq!(leftover, b"body");
+            }
+            HeadRead::TooLarge | HeadRead::Bad => panic!("expected parsed head"),
+        }
+    }
+
+    #[test]
+    fn drain_bounded_retries_eintr() {
+        let mut r = EintrOnceReader::new(b"0123456789abcdef");
+        drain_bounded(&mut r, 16);
+        assert_eq!(r.pos, 16, "drain_bounded must retry EINTR and drain all bytes");
+    }
 }

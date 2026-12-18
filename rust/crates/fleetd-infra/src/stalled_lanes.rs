@@ -1,5 +1,3 @@
-//! Shared reader for the Gen5 stalled-lane projection. The writer runs off the request path
-//! and publishes by atomic replacement. A failed read is not an empty inventory.
 
 use serde::Deserialize;
 use std::collections::HashSet;
@@ -72,9 +70,7 @@ fn clean_label(value: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
 }
 
-/// A ref name git itself accepts (git check-ref-format): non-empty `/`-separated parts, none starting with `.` or ending
-/// `.lock`, no `..`, no `@{`, and none of space, control bytes, `~ ^ : ? * [ \\`. A branch named `lane/a+b` or
-/// `user@x` is a ref like any other, so one such leaf never voids the whole inventory (neon e0f2effb P1).
+/// A ref name git itself accepts (git check-ref-format): non-empty `/`-separated parts, none starting with `.` or ending `.lock`, no `..`, no `@{`, and none of space, control bytes, `~ ^: ? * [\\`.
 fn ref_ok(name: &str) -> bool {
     name != "@"
         && !name.contains("..")

@@ -1,15 +1,3 @@
-//! `fleet capacity board` (gen3 fleetd/capboard.py `board` and `lines`): per project, per seat, the family, role and
-//! liveness, the authorized cap and its source (the one resolver, `capacity::Inputs::resolve`), the live subagents its
-//! fresh memo reads, its measured ceiling (crate::ceilings, gen3 capacity.seat_caps) with AVAILABLE and overcommitted, the
-//! rows it holds in the task fold and the load verdict those make; above them each family's burn
-//! mode (crate::modes), the pools with their accounts, failover and fold (crate::rooms), the key spend notes and the family
-//! lanes.
-//!
-//! Other duties' readers come in bound (`Sources`, wired by the front): duty 2's seat verdicts and duty 8's task fold. One
-//! that is not bound, or does not read, is UNKNOWN naming why, never an empty fleet. What gen5 does not read yet is said in
-//! gen3's own unread forms: the beacons (duty 9): docs/divergences-pending.md `capacity:board-unread-readers`. The key budgets are
-//! crate::keybudget's (gen3 fleetd/proxy429.py `budget` over the proxy-usage ledger and the board's minutes fold). Each seat's reached-429 reading reads `proxy-usage.jsonl`
-//! once per board through `crate::proxy429`.
 
 use crate::capacity::{Inputs, Limit};
 use crate::modes::{self, family_word};
@@ -25,10 +13,12 @@ use std::sync::Arc;
 /// A word per seat from duty 2 over one census walk: its verdict (`fleet seat state`'s), or its program fact (running or
 /// gone); Err names why a seat's did not read.
 pub type LiveReader = Arc<dyn Fn(&[String]) -> BTreeMap<String, Result<String, String>> + Send + Sync>;
-/// Duty 8's task records that the caller's filter keeps, in the record's order, or why they did not read: only those are
-/// copied out of the fold (most of a live record is closed; 079e7cf6 #3 cloned all ~24k rows for each board).
-/// The caller selects from one snapshot of the fold (`fleetd_tasks::Select`): every pick it makes reads the same instant.
 pub type TaskReader = Arc<dyn Fn(&fleetd_tasks::Select<'_>) -> Result<Vec<Value>, String> + Send + Sync>;
+/// Each seat's owed inbox row count from duty 9 (`None` per seat when reading its inbox hit a fault).
+pub type OwedReader = Arc<dyn Fn(&[String]) -> BTreeMap<String, Option<i64>> + Send + Sync>;
+/// Each seat's beacon verdict and why (duty 9's `wake_path`): the board's `beacon` column. `None` per seat when the seat's
+/// beacon did not read; the front binds it from `fleetd-chat`'s beacon registry reader.
+pub type BeaconReader = Arc<dyn Fn(&[String], f64) -> BTreeMap<String, Option<(String, String)>> + Send + Sync>;
 
 /// The other duties' readers the board reads; None is not bound (UNKNOWN on the board, said).
 #[derive(Clone, Default)]
@@ -36,8 +26,11 @@ pub struct Sources {
     /// Each seat's verdict word (the board's live column).
     pub live: Option<LiveReader>,
     pub tasks: Option<TaskReader>,
-    /// Each seat's program fact: the plan-pace family census counts a seat with no fresh memo as zero only when it reads
-    /// gone (gen3 `seatwho.seat_program`).
+    /// Each seat's owed inbox row count from duty 9 (`fleetd-chat`): None means not bound on this front.
+    pub owed: Option<OwedReader>,
+    /// Each seat's beacon verdict and why (duty 9's `wake_path` over the beacon registry): the board's `beacon` column.
+    /// None means not bound on this front (the board says BEACON_UNREAD).
+    pub beacons: Option<BeaconReader>,
     pub program: Option<LiveReader>,
     /// Each seat's live main processes (duty 2's census): the free-slots memo writer adopts a seat no hook reached from it.
     pub rows: Option<crate::seatlive::RowsReader>,
@@ -45,12 +38,9 @@ pub struct Sources {
     pub chat_dir: Option<std::path::PathBuf>,
     /// The process census's state dir, where the memo writer files each harness process's session.
     pub sessions_dir: Option<std::path::PathBuf>,
-    /// gen3's custody record (`<state root>/custody.sqlite`), whose forced moves `fleet q overrides` counts.
     pub custody: Option<std::path::PathBuf>,
     /// The account switch's effects (pane host, seat register and lifecycle, panes, chat, proofs), bound by the front.
     pub autoswitch: Option<crate::autoswitch::Bound>,
-    /// Duty 8's board-ordered open rows (gen3 `queue_pull.pull`) and its custody receipts (gen3 `digest_read`): what
-    /// `fleet plan` and the lead's hourly row (crate::planlead) read.
     pub pull: Option<crate::planlead::Pull>,
     pub digest: Option<crate::planlead::Digest>,
 }
@@ -58,15 +48,10 @@ pub struct Sources {
 const HEAD: &str = "fleet capacity board (basic) — per project, per seat: family, role, live subagents of authorized cap, held rows, \
 load verdict; not read here: launch caps, lands, dispatch rows, lane leases, walls";
 pub const UNPLACED: &str = "(unplaced)";
-/// gen3 capboard LOAD_WORDS, in its count order.
 const LOAD_WORDS: [&str; 7] = ["OVERLOADED", "NEEDS WORK", "IDLE LANES", "OK", "STALLED", "PARKED", "UNKNOWN"];
-/// gen3 laneslots HIDDEN: the verdict words of a dead or asleep seat, left off the board unless --all.
 const HIDDEN: [&str; 7] = ["gone", "crashed", "retired", "archived", "unattended", "asleep", "saved only"];
-/// gen3 capboard SEAT_COL: the seat column's width.
 const SEAT_COL: usize = 24;
-/// gen3 capboard `_source_text`'s column width.
 const SOURCE_COL: usize = 34;
-/// The shared scope (gen3 pacecore SHARED): a pool every seat of its family spends, always shown.
 const SHARED: &str = "shared";
 /// The ceiling of a seat the ceilings were not read for: a gone seat `--all` lists shares no pool's lanes.
 const CEILING_GONE: &str = "the seat is gone or retired: it shares no pool's lanes";
@@ -90,8 +75,6 @@ pub(crate) fn serve_in(
     let (want, all) = (flags.get("--project").and_then(Value::as_str), flags.contains_key("--all"));
     let (inputs, shared) = Inputs::load_with_shared(call.state_root, call.now);
     let s = match &inputs.settings {
-        // gen3 computes the board under its defaults when the overrides do not read; a reading under settings nobody set
-        // is no reading (docs/divergences-pending.md capacity:unread-record-is-unknown).
         Ok(s) => s,
         Err(why) => {
             if want.is_none() && !all {
@@ -100,7 +83,6 @@ pub(crate) fn serve_in(
             return crate::capverbs::refuse(1, "settings_unread", format!("fleet capacity board: UNKNOWN: settings unread ({why}); nothing read"), flags.contains_key("--json"));
         }
     };
-    // A roster that does not read refuses the board (gen3 `_compute`: "the seat roster did not read"), never an empty fleet.
     let got = match board(call, &inputs, shared, s, (want, all), usage_slot, pace) {
         Ok(got) => got,
         Err(why) => {
@@ -116,14 +98,10 @@ pub(crate) fn serve_in(
     CliAnswer::out(0, lines(&got, s))
 }
 
-/// The board's whole document for a verb that judges the same rows (gen3 `_compute`'s `got`, which `fleet capacity
-/// longtail` reads): the caller passes `all` because the longtail shows the seats the board hides (gen3
-/// `show_all = verb == "longtail" or "--all" in rest`). A filtered or all-seats board publishes no seat-facts.
 pub(crate) fn doc(call: &Verb, inputs: &Inputs, s: &Settings, all: bool) -> Result<Value, String> {
     board(call, inputs, None, s, (None, all), None, None)
 }
 
-/// gen3 `board`: the whole board as one document; `lines` prints it.
 fn board(
     call: &Verb,
     inputs: &Inputs,
@@ -134,7 +112,6 @@ fn board(
     pace: Option<&Value>,
 ) -> Result<Value, String> {
     let now = call.now;
-    // The seats the board lists are the chat roster's (gen3 capboard `roster_seats`, read in `_compute`).
     let chat_roster = reading::roster_rows(&reading::chat_dir(call.sources.chat_dir.as_deref(), call.state_root), reading::roster_max(s))
         .map_err(|why| format!("the seat roster did not read ({why})"))?;
     // The merged room can read from another layer when the publication is missing. Keep the latter's status
@@ -147,10 +124,6 @@ fn board(
             memo.running = memo.running.filter(|n| *n >= 0);
         }
     }
-    // The process census's proof of which roster seats are gone, asked as the resident asks it (gen3 `modes` judged the
-    // board's modes over `_spend_roster` with `_gone`). THE CLASS (12-09 17:02Z): the board judged with no roster, so every
-    // several-pool family bound its most constrained pool: "mode antigravity EMPTY ... gemini models pool acct2 binds" while
-    // the family's one working seat drew acct1 at 94% and no live seat drew acct2.
     if let Some(program) = call.sources.program.as_ref() {
         let asks: Vec<String> = reading::roster_asks(inputs, &room, s).into_iter().collect();
         if !asks.is_empty() {
@@ -180,8 +153,6 @@ fn board(
     let modes = modes::modes_with_roster(pools, &spenders, roster.as_deref(), room.prev.as_ref().map_err(String::as_str), &inputs.budgets, s, now);
     let mut resolver = ProjectResolver::new(call.state_root);
     let want_key = want.map(|p| resolver.canonical(p));
-    // gen3 capboard.roster_seats: the chat roster's seats, each with its register record; a rostered seat the register does
-    // not hold reads no record, and a seat only the register holds is not on the board (staging planner, 2a7afa3ab).
     let register = inputs.register.as_ref().ok();
     let unrecorded: Vec<crate::capacity::Seat> = chat_roster.keys().filter(|n| register.is_none_or(|r| !r.contains_key(*n)))
         .map(|n| crate::capacity::Seat::unrecorded(n)).collect();
@@ -191,6 +162,7 @@ fn board(
         .filter(|x| want_key.as_deref().is_none_or(|p| resolver.place(x, &memos) == p)).collect();
     let names: Vec<String> = seats.iter().map(|x| x.name.clone()).collect();
     let live = call.sources.live.as_ref().map(|read| read(&names));
+    let beacons = call.sources.beacons.as_ref().map(|read| read(&names, now));
     // The seat-exemption review the seat doctor reads too (fleetd_seats::exemptions): each seat's off-words and its
     // lapsed or expiring timed words on its own lines, and a RED or lapsed one whose seat the board does not show.
     // A register that did not read is already an unread line above; the review over it is not said twice.
@@ -236,7 +208,7 @@ fn board(
     let proxy_status: BTreeMap<&str, Result<Option<String>, String>> = visible.iter().map(|(x, _, _)| (x.name.as_str(), no_proxy(x))).collect();
     let proxy_names: Vec<String> = proxy_status.iter().filter(|(_, r)| matches!(r, Ok(None))).map(|(n, _)| (*n).to_owned()).collect();
     let reached_map = if proxy_names.is_empty() { BTreeMap::new() } else { crate::proxy429::read_many(call.state_root, &proxy_names, now, window_min) };
-    // The key budgets read over the seats the board shows (gen3 capboard `_budget` over its seat rows).
+    let widths_map = if proxy_names.is_empty() { BTreeMap::new() } else { crate::proxy429::widths(call.state_root, s, &proxy_names, now) };
     let budget_seats: Vec<(String, Option<Value>)> = visible.iter().map(|(x, _, _)| (x.name.clone(), x.record.clone())).collect();
     let usage_fold = match usage_slot {
         Some(m) => crate::usagefold::fold_minutes(call.state_root, s, now, &mut m.lock().unwrap_or_else(|p| p.into_inner())),
@@ -245,8 +217,6 @@ fn board(
     let budgets = crate::keybudget::read(call.state_root, s, &budget_seats, usage_fold.as_ref(), now);
     // Each seat's door, read once: the rows print it and the ceilings bound each seat's share of its pool by it.
     let mut doors: BTreeMap<String, Door> = BTreeMap::new();
-    // The measured ceilings (crate::ceilings, gen3 capboard `capacity.seat_caps` over every seat row): read over every roster
-    // seat that is not gone, whatever --project shows, so a pool's lanes are shared by every seat that draws it.
     let spenders: Vec<&crate::capacity::Seat> = chat_roster.keys()
         .filter_map(|n| register.and_then(|r| r.get(n)).or_else(|| unrecorded.iter().find(|x| &x.name == n)))
         .filter(|x| x.gone.is_none() && !room.gone.contains(&x.name)).collect();
@@ -254,19 +224,23 @@ fn board(
     for x in &spenders {
         let memo = memos.iter().find(|m| m.name.eq_ignore_ascii_case(&x.name));
         let limit = doors.entry(x.name.clone()).or_insert_with(|| door_of(inputs, &x.name)).0.limit.clone();
+        // A seat keeps no constant lane while at rest, refused, or its live word reads it stopped (crate::ceilings `parked`).
+        let rested = matches!(fleetd_seats::wake::read::rest_record(call.state_root, &x.name),
+                              fleetd_seats::wake::Reader::Read(rec) if !fleetd_seats::wake::rest::over(&rec, now));
+        let stopped = live.as_ref().and_then(|l| l.get(x.name.as_str())).and_then(|w| w.as_ref().ok())
+            .is_some_and(|w| HIDDEN.contains(&w.trim().to_lowercase().as_str()));
+        let parked = rested || stopped || reading::refused_of(inputs, &x.name).is_some();
         owned.push((x.name.clone(), memo.and_then(|m| m.family.clone()).or_else(|| x.family.clone().ok()),
                     memo.and_then(|m| m.project.clone()).or_else(|| x.project.clone()),
-                    x.record.as_ref().and_then(|r| r["role"].as_str().map(str::to_owned)), limit, memo.and_then(|m| m.running)));
+                    x.record.as_ref().and_then(|r| r["role"].as_str().map(str::to_owned)), limit, memo.and_then(|m| m.running), parked));
     }
-    let ceiling_seats: Vec<crate::ceilings::Seat<'_>> = owned.iter().map(|(name, family, project, role, limit, running)| crate::ceilings::Seat {
+    let ceiling_seats: Vec<crate::ceilings::Seat<'_>> = owned.iter().map(|(name, family, project, role, limit, running, parked)| crate::ceilings::Seat {
         name: name.as_str(), family: family.as_deref(), project: project.as_deref(), role: role.as_deref(),
         cap: match limit { Limit::Lanes(n) => i64::try_from(*n).ok(), _ => None }, uncapped: matches!(limit, Limit::Uncapped), running: *running,
+        parked: *parked,
     }).collect();
     let publication = room.pools.as_ref().err().or(publication_why.as_ref()).map_or(Ok(()), |why| Err(why.as_str()));
     let ceilings = crate::ceilings::seat_caps(&ceiling_seats, publication, &modes, &budgets, s);
-    // seat.facts' model fallback (gen3 seat_facts_publish `model_of`): the session transcript's newest assistant
-    // model, else the record's. `seats.transcript_tail_bytes` unread/invalid answers no fallback at all (gen3
-    // `SeatModels::open` -> None), the shipped default 262144 otherwise.
     let model_tail = s.number("seats.transcript_tail_bytes").filter(|n| *n > 0.0).map(|n| n as usize);
     let mut seat_models: BTreeMap<String, String> = BTreeMap::new();
     for (seat, word, live_why) in visible {
@@ -276,12 +250,24 @@ fn board(
             seat_models.insert(name.to_owned(), model);
         }
         let (cap, cap_share, qualification, width_evidence) = doors.remove(name).unwrap_or_else(|| door_of(inputs, name));
+        // The proxy-log width follower over the seat's own proxy answers, when the seat runs a proxy: the board's cap
+        // provenance reads the window's own request and 429 counts, never the door's unmeasured width placeholder.
+        let width_evidence = match (proxy_status.get(name), widths_map.get(name)) {
+            (Some(Ok(None)), Some(w)) => crate::proxy429::width_evidence(w),
+            _ => width_evidence,
+        };
         let (lanes, cap_source, cap_why) = match cap.limit {
             Limit::Lanes(n) => (Some(n), Some(cap.source), None),
             Limit::Uncapped => (None, Some(cap.source), None),
             Limit::Unknown => (None, None, Some(cap.source)),
         };
-        let family = memo.and_then(|m| m.family.clone()).or_else(|| seat.family.clone().ok());
+        // The slots memo measures running work. It cannot rename a registered seat or undo a refused family.
+        let family = seat.family.clone().ok();
+        // The capacity class may come from the launcher (e.g. agy -> antigravity).
+        // Display only a recorded identity that passed the register's checks.
+        let registered_family = seat.record.as_ref().and_then(Value::as_object)
+            .and_then(|record| fleetd_seats::seatwords::registered_family(name, record))
+            .filter(|word| Some(*word) == family.as_deref());
         let running = memo.and_then(|m| m.running);
         let mine: Option<Vec<String>> = open.as_ref().ok().map(|open| {
             let mut ids: Vec<String> = open.iter().filter(|r| r["owner"].as_str() == Some(name)).map(|r| py(&r["id"])).collect();
@@ -298,11 +284,17 @@ fn board(
         let ceiling = ceilings.get(name).cloned()
             .unwrap_or_else(|| crate::ceilings::Ceiling { why: Some(CEILING_GONE.to_owned()), ..Default::default() });
         let available = crate::ceilings::free_of(ceiling.cap, running);
-        // gen3 passed `uncapped_memo` False (an UNKNOWN pool is no uncapped measurement); a seat no pool meters whose
-        // authorization reads uncapped is judged at subagent_cap.declared_uncapped_width, and says so.
         let uncapped = ceiling.fallback && lanes.is_none() && cap_why.is_none();
+        let stalled: Option<String> = match &rested {
+            Some(_) => None,
+            None => match beacons.as_ref().and_then(|b| b.get(name)) {
+                Some(Some((verdict, _))) if verdict.eq_ignore_ascii_case("deaf") => Some("its beacon is down".to_owned()),
+                _ => None,
+            },
+        };
         let (load, load_why, load_more) = match &rested {
             Some(r) => ("PARKED".to_owned(), r.clone(), None),
+            None if stalled.is_some() => ("STALLED".to_owned(), stalled.clone().unwrap_or_default(), None),
             None => load_verdict(running, available, held, &th, uncapped, ceiling.cap),
         };
         let reached_429 = match proxy_status.get(name) {
@@ -312,7 +304,8 @@ fn board(
         };
         let seat_project = resolver.place(seat, &memos);
         let mut row = json!({
-            "seat": name, "project": &seat_project, "family": family, "role": seat.record.as_ref().map(|r| r["role"].clone()),
+            "seat": name, "project": &seat_project, "family": family, "registered_family": registered_family,
+            "role": seat.record.as_ref().map(|r| r["role"].clone()),
             "upstream_model": seat.record.as_ref().map(|r| r["upstream_model"].clone()),
             "live": word, "live_why": live_why, "klass": klass(family.as_deref(), lanes, cap_why.is_some(), inputs, &modes, s),
             "running": running, "cap": lanes, "cap_source": cap_source, "cap_share": cap_share, "cap_why": cap_why,
@@ -335,7 +328,17 @@ fn board(
         }
         match rested {
             Some(r) => row["rested"] = json!(r),
-            None => row["beacon_why"] = json!(BEACON_UNREAD),
+            None => match beacons.as_ref().and_then(|b| b.get(name)) {
+                Some(Some((verdict, why))) => {
+                    row["beacon"] = json!(verdict);
+                    if let Some(st) = &stalled {
+                        row["stalled"] = json!(st);
+                    } else {
+                        row["beacon_why"] = json!(why);
+                    }
+                }
+                _ => row["beacon_why"] = json!(BEACON_UNREAD),
+            },
         }
         // Present only when an off-word names the seat, so a board with none answers byte for byte as before.
         if let Ok(r) = &exemptions {
@@ -407,6 +410,21 @@ fn board(
                 let week = modes.get("antigravity").filter(|m| m.weekly_group.is_some());
                 let mut lines = rooms::pool_lines(&lined, pools.len() - shown.len(), |p| {
                     let mut events = modes::sense(p, s, now);
+                    // A family whose mode counts promised room also says this pool's overspend on that room: the break-even the mode
+                    // reads and the mode's own verdict, BESIDE the raw forecast's. The raw verdict stays: the promised room counts
+                    // each earned reset as a whole pool's weekly (+100) though a credit held by a small member restores only that
+                    // member's share, so dropping the raw OVERSPEND would hide a real overspend until earned resets are sized by their
+                    // holder.
+                    let all: &[crate::pools::Pool] = room.pools.as_deref().unwrap_or_default();
+                    let raw = events.iter().any(|(kind, _)| kind == "overspend");
+                    let counted = modes.values().find_map(|m| modes::counted(p, m, all, s, now).map(|c| (m, c)))
+                        .filter(|(_, (_, over))| raw || over.is_some());
+                    if let Some((m, (even, over))) = counted {
+                        let even = even.map_or_else(|| "UNKNOWN (the adjusted walk did not run)".to_owned(), |e| format!("{e:.2}%/h"));
+                        events.push(("counted".to_owned(), format!("the {} mode counts +{}% promised room beside this reading; on it the \
+break-even is {even} (the raw reading's verdict stays beside it)", m.family, crate::rooms::g(m.promised_pct))));
+                        events.extend(over.map(|w| ("overspend".to_owned(), w)));
+                    }
                     if let Some(group) = week.and_then(|m| m.weekly_group.as_deref()) {
                         let same = |k| p.room.get(k).and_then(Value::as_str).is_some_and(|g| g.eq_ignore_ascii_case(group));
                         if (same("quota_group") && p.room.contains_key("account") && !p.homed) || (same("burst_of") && p.room.contains_key("weekly_view")) {
@@ -425,8 +443,6 @@ fn board(
         },
         "budgets": budgets,
         "family_lanes": family_rows(call, inputs, s, &groups, room.pools.as_deref().ok(), pace),
-        // The catalogue's advisory key-spend rows: notes about observed spend, never a pool or a lane clamp (gen3
-        // capboard.board `spend_notes`, fleetd/meters.py keyspend_notes).
         "spend_notes": meters::keyspend_notes(call.state_root, s, now),
     });
     // The API-credit accounts the door gates by (crate::apicredit), read once with the inputs; a board with no budget word
@@ -442,8 +458,6 @@ fn board(
     if !exemptions_elsewhere.is_empty() {
         doc["exemptions_elsewhere"] = json!(exemptions_elsewhere);
     }
-    // Only the unfiltered estate-wide board publishes seat-facts.json (gen3 SeatFactsPublisher always reads
-    // `fleet capacity board --json` without `--project` or `--all`); filtered views would clobber or pollute the roster.
     if want.is_none() && !all {
         crate::usagefold::publish_seat_facts(call.state_root, &doc, now, &|name| seat_models.get(name).cloned());
     }
@@ -463,7 +477,6 @@ fn door_of(inputs: &Inputs, name: &str) -> Door {
     }
 }
 
-/// Whether a seat's own record proves it runs no proxy (gen3 `proxy429.py` `PROXY_HARNESS` rule).
 fn no_proxy(seat: &crate::capacity::Seat) -> Result<Option<String>, String> {
     let Some(rec) = seat.record.as_ref() else { return Ok(None) };
     let Some(harness) = rec["harness"].as_str().filter(|h| !h.is_empty()) else { return Ok(None) };
@@ -483,9 +496,6 @@ fn no_proxy(seat: &crate::capacity::Seat) -> Result<Option<String>, String> {
     Ok(Some(format!("seat {} runs harness {harness}: it has no proxy", seat.name)))
 }
 
-/// The family rows over the board's own seat rows (gen3 capboard: `familylanes.board_rows` over `out["projects"]`' seats): a
-/// seat `--project` filtered out reads "?" there, never 0. The key's last answer is read for every split seat; the model
-/// families come from the resident's plan-pace reading when the call holds one.
 fn family_rows(call: &Verb, inputs: &Inputs, s: &Settings, groups: &Map<String, Value>, rooms: Option<&[crate::pools::Pool]>,
                pace: Option<&Value>) -> Vec<Value> {
     use crate::familyboard::{self, SeatFact};
@@ -511,8 +521,6 @@ fn family_rows(call: &Verb, inputs: &Inputs, s: &Settings, groups: &Map<String, 
     familyboard::rows(&familyboard::Board { inputs, fams: &fams, facts: &facts, rooms, models: &models, settings: s })
 }
 
-/// gen3 capboard `_cap_provenance`: names the family share and its `override=` when the share IS the door's cap,
-/// never "from default" or "grown to".
 pub fn cap_provenance(row: &Value) -> String {
     let (q, width, basis) = (&row["qualification"], &row["width_evidence"], row["qualification"]["basis"].as_str());
     let shared = row["cap_share"].as_object().filter(|s| {
@@ -542,12 +550,12 @@ pub fn cap_provenance(row: &Value) -> String {
     format!("from {floor}; {grew}")
 }
 
-/// The shown pools the board folds into one line (each with why), `capacity.board.fold_unread_s` (0: none): a pool that
-/// does not read (no level) and either its newest reading is older than the bound or every seat that draws it is retired,
-/// archived or proven gone. THE CLASS (live 12-11 19:34Z): the pools of accounts the owner retired (Morph, Z.ai,
-/// OpenCode Go, ocgo-*) printed a pool row and an UNKNOWN mode row each, their stated readings 112 to 504 hours old, eight
-/// of the board's fourteen mode lines, drowning the live ones. A homed pool stays a room (its project's UNKNOWN), and a
-/// pool that reads is never folded however old.
+/// The shown pools the board folds into one line (each with why), `capacity.board.fold_unread_s` (0: none): a pool
+/// that does not read (no level) and either its newest reading is older than the bound or every seat that draws it
+/// is retired, archived or proven gone. THE CLASS: the pools of accounts the owner retired (Morph, Z.ai, OpenCode
+/// Go, ocgo-*) printed a pool row and an UNKNOWN mode row each, their stated readings 112 to 504 hours old, eight
+/// of the board's fourteen mode lines, drowning the live ones. A homed pool stays a room (its project's UNKNOWN),
+/// and a pool that reads is never folded however old.
 fn fold_unread<'a>(shown: &[&'a crate::pools::Pool], register: Option<&BTreeMap<String, crate::capacity::Seat>>,
                    gone: &std::collections::BTreeSet<String>, s: &Settings, now: f64) -> Vec<(&'a crate::pools::Pool, String)> {
     let Some(most) = s.number("capacity.board.fold_unread_s").filter(|n| *n > 0.0) else { return Vec::new() };
@@ -586,7 +594,6 @@ fn folded_line(folded: &[(&crate::pools::Pool, String)], modes: usize, s: &Setti
 --all shows each): {}", folded.len(), most as i64, said.join("; ")))
 }
 
-/// gen3 `_pools`: a shared, homed, read or quota-group pool is a room; a detail pool that did not read is counted, not shown.
 pub(crate) fn shown(p: &crate::pools::Pool) -> bool {
     p.scope.as_deref() == Some(SHARED) || p.state != "UNKNOWN" || p.homed || p.room.get("quota_group").is_some_and(|g| !g.is_null())
 }
@@ -617,8 +624,6 @@ impl<'a> ProjectResolver<'a> {
         self.resolve(label).unwrap_or_else(|| label.to_owned())
     }
 
-    /// gen3 `_place` without the chat roster, keyed on canonical registry project id: the fresh memo's project, then
-    /// the record's project, then the record's worktree path, else unplaced.
     fn place(&mut self, seat: &crate::capacity::Seat, memos: &[&reading::Memo]) -> String {
         let memo_proj = memos.iter().find(|m| m.name.eq_ignore_ascii_case(&seat.name)).and_then(|m| m.project.as_deref());
         let worktree = seat.record.as_ref().and_then(|r| r.get("worktree").and_then(Value::as_str)).filter(|w| !w.is_empty());
@@ -632,8 +637,6 @@ impl<'a> ProjectResolver<'a> {
     }
 }
 
-/// gen3 laneslots `class_of` over what gen5 reads: one lane or none is 1-lane; a family a lane budget names is variable,
-/// as is one whose window pool has a burn mode; otherwise fixed. None when the cap did not read.
 fn klass(family: Option<&str>, lanes: Option<u64>, unread: bool, inputs: &Inputs, modes: &BTreeMap<String, modes::Mode>,
          s: &Settings) -> Value {
     if unread {
@@ -649,14 +652,10 @@ fn klass(family: Option<&str>, lanes: Option<u64>, unread: bool, inputs: &Inputs
     }
 }
 
-/// gen3 capboard `open_status`: the row's status word (`fleetd_tasks::record::status_word`) is one `statuses` names; a row
-/// with neither a ledger status nor a native state is not counted.
-fn open_status(row: &Map<String, Value>, statuses: &[String]) -> bool {
+pub(crate) fn open_status(row: &Map<String, Value>, statuses: &[String]) -> bool {
     fleetd_tasks::record::status_word(row).is_some_and(|st| statuses.iter().any(|w| w == st))
 }
 
-/// gen3 `capacity.load_thresholds`: the verdict's four thresholds (`LOAD_KEYS`, each an int or unread) and `uncapped_width`
-/// (`subagent_cap.declared_uncapped_width`), the width an uncapped seat is judged at.
 pub struct Thresholds {
     pub own: Option<i64>,
     pub margin: Option<i64>,
@@ -676,8 +675,6 @@ pub fn thresholds(s: &Settings) -> Thresholds {
     }
 }
 
-/// gen3 `capacity.load_verdict`: (word, why, more). An `uncapped` seat with no AVAILABLE count is judged at `uncapped_width`
-/// and says so (11-13: an uncapped seat with 0 running and 8 rows held read "UNKNOWN: AVAILABLE unread").
 pub fn load_verdict(running: Option<i64>, available: Option<i64>, held: Option<i64>, th: &Thresholds, uncapped: bool,
                     effective: Option<i64>) -> (String, String, Option<i64>) {
     let (mut available, mut basis) = (available, String::new());
@@ -718,7 +715,6 @@ pub fn load_verdict(running: Option<i64>, available: Option<i64>, held: Option<i
     ("OK".into(), format!("holds {held}, runs at most {can_run}{basis}"), None)
 }
 
-/// gen3 `_totals`: each column summed over the seats that measured it, with its coverage.
 fn totals(rows: &[Value]) -> Value {
     let uncapped = rows.iter().filter(|r| r["authorized_uncapped"] == true).count();
     let mut out = Map::new();
@@ -736,8 +732,6 @@ fn totals(rows: &[Value]) -> Value {
     Value::Object(out)
 }
 
-/// gen3 `_priorities`: owner-asked rows, then `capacity.priority_ranks`: every row of the first rank, the rest up to the
-/// project's effective lanes.
 fn priorities(rows: &[&Value], totals: &Value, s: &Settings) -> Value {
     let ranks = s.words("capacity.priority_ranks");
     let Some(first) = ranks.first() else { return Value::Null };
@@ -781,12 +775,10 @@ fn n(v: &Value) -> String {
     if v.is_null() { "UNKNOWN".into() } else { py(v) }
 }
 
-/// gen3 `_title`: cut at `chars` with an ellipsis.
 fn title(text: &str, chars: usize) -> String {
     if text.chars().count() <= chars { text.into() } else { text.chars().take(chars.saturating_sub(1)).collect::<String>() + "…" }
 }
 
-/// gen3 `_seat_name`: the seat in its column, elided in the middle so the distinguishing suffix survives.
 pub(crate) fn seat_name(name: &str) -> String {
     let chars: Vec<char> = name.chars().collect();
     if chars.len() <= SEAT_COL {
@@ -796,7 +788,6 @@ pub(crate) fn seat_name(name: &str) -> String {
     chars[..SEAT_COL - 1 - tail].iter().chain(['…'].iter()).chain(chars[chars.len() - tail..].iter()).collect()
 }
 
-/// gen3 `_sum_text`: a total as the seats measured it; a count no seat read never renders as 0.
 fn sum_text(totals: &Value, key: &str) -> String {
     let unknown = totals["coverage"][key]["unknown"].as_i64().unwrap_or(0) > 0;
     match totals[key].as_i64() {
@@ -807,7 +798,6 @@ fn sum_text(totals: &Value, key: &str) -> String {
     }
 }
 
-/// gen3 `_total_text`.
 fn total_text(totals: &Value, key: &str) -> String {
     let c = &totals["coverage"][key];
     if c["unknown"].as_i64().unwrap_or(0) > 0 {
@@ -817,7 +807,6 @@ fn total_text(totals: &Value, key: &str) -> String {
     }
 }
 
-/// gen3 `lines`.
 fn lines(got: &Value, s: &Settings) -> Vec<String> {
     let strs = |v: &Value| v.as_array().into_iter().flatten().filter_map(Value::as_str).map(str::to_owned).collect::<Vec<_>>();
     let mut out = vec![HEAD.to_owned()];
@@ -910,13 +899,15 @@ fn lines(got: &Value, s: &Settings) -> Vec<String> {
             out.push(format!("  {:<24} {:<10} {:<13} {:>8} {:<34} {:>10} {:>9} {:>9}  {:<12} {}: {}", seat_name(&name), klass, live, cap,
                              source, run, n(&r["effective_cap"]), n(&r["available"]), held, py(&r["load"]), py(&r["load_why"])));
             out.push(format!("    {name} family {}, role {}", py_or(&r["family"], "UNKNOWN"), py_or(&r["role"], "-")));
-            // gen3 `lines`: the ceiling with its source and pool, or why it did not read (a seat no pool meters says why too).
             let ev = &r["effective_cap_evidence"];
             let from = match ev["source"].as_str() {
                 Some(src) if ev["fallback"] != true => format!(" from {src}, pool {}", n(&ev["pool_id"])),
                 _ => format!(" ({})", py_or(&r["effective_why"], "UNKNOWN")),
             };
-            out.push(format!("    {name} qualified {}; measured ceiling {}{from}", n(&r["qualification"]["count"]), n(&r["effective_cap"])));
+            // Each binding width word with its age and its because (capacity.rs width_door), so a stale word reads stale.
+            let words = r["qualification"]["words"].as_array().map(|w| w.iter().filter_map(Value::as_str).collect::<Vec<_>>())
+                .filter(|w| !w.is_empty()).map_or_else(String::new, |w| format!(" [{}]", w.join("; ")));
+            out.push(format!("    {name} qualified {}{words}; measured ceiling {}{from}", n(&r["qualification"]["count"]), n(&r["effective_cap"])));
             let reached = &r["reached_429"];
             let saw = match reached["state"].as_str() {
                 Some("measured") => format!("{} / {} requests over the last {} min", n(&reached["reached"]), n(&reached["requests"]), n(&reached["window_min"])),

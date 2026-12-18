@@ -1,5 +1,3 @@
-//! Keeper state, repository placement, `mainstate` verdict view, and read-side formatting
-//! (gen3 `land/keeper.py` + `land/mainstate.py` + `scripts/keeper_lag.py` + `fabd/routeread.py`).
 
 use super::conf::Conf;
 use super::parts::{node_throughput, Speeds, Walls};
@@ -17,7 +15,7 @@ use std::time::{Duration, Instant};
 
 pub(crate) const SPELLING: &str = "fab ci trunk";
 pub(crate) const STATE: &str = ".state/trunk-keeper.json";
-pub(crate) const GEN1_STATE: &str = ".state/trunk-keeper.gen1.json";
+pub(crate) const EARLY_STATE: &str = ".state/trunk-keeper.early.json";
 pub(crate) const LOGS: &str = ".state/trunk-keeper";
 pub(crate) const VERDICTS: &str = ".state/trunk-keeper.verdicts.jsonl";
 pub(crate) const LOCK: &str = ".state/trunk-keeper.lock";
@@ -121,10 +119,7 @@ pub(crate) struct Placed {
     pub state_dir: PathBuf,
 }
 
-/// gen3 `land/keeper.py place`: resolve `(top, project, state_dir)` or fail closed (`Unread`).
 #[allow(clippy::too_many_arguments)]
-/// The runs a verdict rests on (judged.runs: the gen5 suite's first run and its confirm), each as "ROLE job JOB on NODE"
-/// and ", cached" when the land queue answered it from its cache; empty when the verdict names none.
 pub(crate) fn runs_words(judged: &Map<String, Value>) -> String {
     judged
         .get("runs")
@@ -197,7 +192,6 @@ pub(crate) fn write_json_atomic(path: &Path, doc: &Value) -> Result<(), String> 
     replace_atomic(path, text.as_bytes(), ReplaceOptions { mode: 0o600 }).map_err(|e| format!("writing {}: {e}", path.display()))
 }
 
-/// gen3 `land/keeper.py load`: fail closed on corrupt/unreadable state; empty map when absent.
 pub(crate) fn load(state_dir: &Path) -> Result<Map<String, Value>, String> {
     let mut state = read_json_object(&state_dir.join(STATE), "the keeper state")?;
     if let Some(j) = state.get("judged") {
@@ -236,7 +230,6 @@ pub(crate) fn load(state_dir: &Path) -> Result<Map<String, Value>, String> {
     Ok(state)
 }
 
-/// gen3 `land/keeper.py save`: archive non-OWN keys to `trunk-keeper.gen1.json` once, atomic write state.
 pub(crate) fn save_state(state_dir: &Path, state: &mut Map<String, Value>) -> Result<(), String> {
     let extra_keys: Vec<String> = state.keys().filter(|k| !OWN.contains(&k.as_str())).cloned().collect();
     if !extra_keys.is_empty() {
@@ -246,7 +239,7 @@ pub(crate) fn save_state(state_dir: &Path, state: &mut Map<String, Value>) -> Re
                 old.insert(k, v);
             }
         }
-        let aside = state_dir.join(GEN1_STATE);
+        let aside = state_dir.join(EARLY_STATE);
         if !aside.exists() {
             write_json_atomic(&aside, &Value::Object(old))?;
         }
@@ -345,7 +338,6 @@ pub(crate) fn superseded(state_dir: &Path, state: &Map<String, Value>, held: Opt
     Ok(Some(format!("superseded by the verdict on main {}", short(sha))))
 }
 
-/// gen3 28f0146ef744 `write_reply`: a seat's curing reply takes only `RECORD_LOCK`, never `ATTRIBUTE_LOCK`.
 pub(crate) fn write_reply<F>(state_dir: &Path, apply: F) -> Result<(Vec<String>, Map<String, Value>), String>
 where
     F: FnOnce(&mut Map<String, Value>) -> Result<(Vec<String>, bool), String>,
@@ -360,7 +352,6 @@ where
     })
 }
 
-/// gen3 28f0146ef744 `same_episode`: the same red episode in two copies of the record.
 pub(crate) fn same_episode(a: &Map<String, Value>, b: &Map<String, Value>) -> bool {
     let a_null = a.get("culprit").is_none_or(Value::is_null);
     let b_null = b.get("culprit").is_none_or(Value::is_null);
@@ -371,8 +362,6 @@ pub(crate) fn same_episode(a: &Map<String, Value>, b: &Map<String, Value>) -> bo
     a.get("culprit") == b.get("culprit") && a.get("judged") == b.get("judged")
 }
 
-/// gen3 28f0146ef744 `fold_replies`: fold into `state` (a pass's snapshot) each curing reply recorded in `fresh`
-/// (`episodes[].curing` + `converge.unattributed_cures`), idempotently and without double-extending deadlines.
 pub(crate) fn fold_replies(state: &mut Map<String, Value>, fresh: &Map<String, Value>) -> usize {
     let Some(theirs) = fresh.get("converge").and_then(Value::as_object) else {
         return 0;
@@ -658,7 +647,6 @@ pub(crate) struct MainView {
     pub provenance: &'static str,
 }
 
-/// gen3 `land/mainstate.py view`: compact complete verdict view, failing closed on incomplete records.
 pub(crate) fn mainstate_view(judged: &Map<String, Value>, main_tip: Option<&str>) -> MainView {
     let provenance = if judged.get("incremental").is_some_and(|v| !v.is_null()) {
         "incremental"
@@ -749,7 +737,6 @@ pub(crate) fn mainstate_view(judged: &Map<String, Value>, main_tip: Option<&str>
     }
 }
 
-/// gen3 `land/mainstate.py publication_order`: maximal frontier via `merge-base --independent`.
 pub(crate) fn publication_order(judged: &Map<String, Value>, tip: &str, tree: &str, top: &Path, bound: Duration) -> (Value, bool) {
     let mut candidates: Vec<String> = judged
         .get("main_order")
@@ -895,7 +882,7 @@ fn unplaced_lines(running: &Map<String, Value>, state_dir: &Path) -> Vec<String>
     for path in names {
         let bytes = match read_regular(&path) {
             Ok(b) => b,
-            Err(_) => continue, // fail-open-allow: gen3 unplaced_lines skips unreadable part files (diagnostic only, never a verdict)
+            Err(_) => continue,
         };
         let text = String::from_utf8_lossy(&bytes);
         let Some(cap) = acc_re.captures_iter(&text).last() else { continue };
@@ -920,7 +907,7 @@ fn unplaced_lines(running: &Map<String, Value>, state_dir: &Path) -> Vec<String>
 pub(crate) fn ledger_rows(state_dir: &Path) -> Vec<Map<String, Value>> {
     let bytes = match read_regular(&state_dir.join(LEDGER)) {
         Ok(b) => b,
-        Err(_) => return Vec::new(), // fail-open-allow: gen3 land/keeper.py ledger_rows returns [] when the land ledger does not read
+        Err(_) => return Vec::new(),
     };
     String::from_utf8_lossy(&bytes)
         .lines()
@@ -939,7 +926,6 @@ pub(crate) fn landed_tips(top: &Path, reference: &str, bound: Duration, state_di
     seen
 }
 
-/// gen3 `land/keeper.py mainline`: ordered `(before, after)` steps on main from `base` to `tip`.
 pub(crate) fn mainline(top: &Path, base: &str, tip: &str, reference: &str, bound: Duration, state_dir: &Path) -> Result<Vec<(String, String)>, String> {
     if git::run(top, &["merge-base", "--is-ancestor", base, tip], bound, &[]).code != 0 {
         return Ok(Vec::new());
@@ -1020,12 +1006,11 @@ fn unjudged_line(top: &Path, state_dir: &Path, judged: &Map<String, Value>, now:
     }
 }
 
-/// The checkout a trunk-health read is about, named on its FIRST line (absolute path, and the trunk it resolves: the
-/// remote and branch, with the remote's push URL). A seat works one repo and reads other seats' answers all day; a
-/// verdict about another checkout used to read exactly like a verdict about the caller's (12-05: a reader printed
-/// trunk shas its own object store did not contain, and nothing on the line said which repository it was about).
-/// `fleet land` names its checkout the same way on its first line (`fleet land: started, pid N, <realpath>`); this is
-/// the keeper's read spelling of that shape, and it prepends the answer without changing what the answer computes.
+/// The checkout a trunk-health read is about, named on its FIRST line (absolute path, and the trunk it resolves:
+/// the remote and branch, with the remote's push URL). A seat works one repo and reads other seats' answers all
+/// day; a verdict about another checkout used to read exactly like a verdict about the caller's. `fleet land` names
+/// its checkout the same way on its first line (`fleet land: started, pid N, <realpath>`); this is the keeper's
+/// read spelling of that shape, and it prepends the answer without changing what the answer computes.
 pub(crate) fn repository_line(top: &Path) -> String {
     let trunk = match lander::trunk_of(top) {
         Ok((remote, branch)) => {
@@ -1042,7 +1027,6 @@ pub(crate) fn repository_line(top: &Path) -> String {
     format!("{SPELLING}: repository {}: {trunk}", top.display())
 }
 
-/// gen3 `land/keeper.py read_lines`: render verdict lines and return `(lines, rc)`.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn read_lines(
     state: &Map<String, Value>,
@@ -1069,8 +1053,6 @@ pub(crate) fn read_lines(
     let node = judged.get("node").and_then(Value::as_str).unwrap_or("?");
     let log = judged.get("log").and_then(Value::as_str).unwrap_or("?");
     let confirmed = if judged.get("confirmed").and_then(Value::as_str) == Some("alone") { "confirmed alone" } else { "on first sight" };
-    // The runs the reading rests on (the gen5 suite's first run and its confirm): each job, its node, and whether the
-    // answer was the land queue's cached one, so a page names where every red was read.
     let runs_word = runs_words(judged);
     let runs_note = if runs_word.is_empty() { String::new() } else { format!("; runs: {runs_word}") };
     let run_isolation: Vec<&str> = judged
@@ -1165,7 +1147,6 @@ pub(crate) fn read_lines(
     (lines, rc)
 }
 
-/// gen3 `land/keeper.py abandon_by_hand`: move pending pass on `sha` to `abandoned_passes` under `LOCK`.
 pub(crate) fn abandon_by_hand(state_dir: &Path, sha: &str, seat: Option<&str>, now: f64) -> Result<(String, i32), String> {
     let lock_path = state_dir.join(LOCK);
     if let Some(parent) = lock_path.parent() {
@@ -1199,7 +1180,6 @@ pub(crate) fn abandon_by_hand(state_dir: &Path, sha: &str, seat: Option<&str>, n
     Ok((format!("keeper: abandoned the pending pass on {}; the next pass judges main fresh", short(&pending_sha)), RC_OK))
 }
 
-/// gen3 `land/keeper.py verdict_lines`: read appended verdicts for `sha` from `VERDICTS`.
 pub(crate) fn verdict_lines(state_dir: &Path, sha: &str) -> (Vec<String>, Value, i32) {
     let path = state_dir.join(VERDICTS);
     let (rows, problem) = match read_regular(&path) {
@@ -1431,8 +1411,6 @@ fn release_evidence(judged: &Map<String, Value>) -> bool {
     mainstate_view(&no_load, None).colour == "RED"
 }
 
-/// gen3 dfb2e3a29bfb `remember_verdict` / `RELEASE_KEYS`: keep a bounded ring of complete whole-suite verdicts
-/// (including `host_issues`) under `release_history` so a kept red's node pairing survives later `judged` overwrites.
 pub(crate) fn remember_release(state: &mut Map<String, Value>, judged: &Map<String, Value>) {
     if !release_evidence(judged) {
         return;

@@ -431,18 +431,18 @@ fn push_entries(buf: &mut Vec<u8>, section: &str, entries: &[TreeEntry]) {
 
 /// Compute a canonical SHA-256 selection digest over sorted `(path, mode, presence/blob_oid)`
 /// for `selection_paths` and `toolchain_paths`, plus `gate_env_digest` and a pinned 40-hex
-/// `gen3_commit_pin` (refusing any non-40-hex pin).
+/// `prior_commit_pin` (refusing any non-40-hex pin).
 pub fn compute_selection_digest(
     repo: &Path,
     tree_oid: &str,
     selection_paths: &[&str],
     toolchain_paths: &[&str],
     gate_env_digest: &str,
-    gen3_commit_pin: &str,
+    prior_commit_pin: &str,
 ) -> Result<String, String> {
-    if !is_sha1_40(gen3_commit_pin) {
+    if !is_sha1_40(prior_commit_pin) {
         return Err(format!(
-            "gen3_commit_pin must be a 40-char lowercase hex SHA-1, got {gen3_commit_pin:?}"
+            "prior_commit_pin must be a 40-char lowercase hex SHA-1, got {prior_commit_pin:?}"
         ));
     }
     if !is_git_oid(tree_oid) {
@@ -455,7 +455,7 @@ pub fn compute_selection_digest(
 
     let mut payload = Vec::with_capacity(512);
     push_len_prefixed(&mut payload, DIGEST_DOMAIN);
-    push_len_prefixed(&mut payload, gen3_commit_pin);
+    push_len_prefixed(&mut payload, prior_commit_pin);
     push_len_prefixed(&mut payload, gate_env_digest);
     push_entries(&mut payload, "selection", &selection);
     push_entries(&mut payload, "toolchain", &toolchain);
@@ -742,15 +742,8 @@ fn transfer_objects_local(
     Ok(())
 }
 
-/// The gen5 release follower's user unit (`fleet-gen5-release-follow.timer` ticks it every
-/// `release.gen5_follow` period; a landed main otherwise waits for the next tick).
-pub const RELEASE_FOLLOW_UNIT: &str = "fleet-gen5-release-follow.service";
+pub const RELEASE_FOLLOW_UNIT: &str = "fleet-release-follow.service";
 
-/// Best-effort kick of the gen5 release follower after a publish lands on main:
-/// `systemctl --user start --no-block fleet-gen5-release-follow.service`. `--no-block` returns
-/// once the oneshot is queued, and `start` on an already-active unit is a no-op, so a tick in
-/// flight is never doubled. The timer stays the net: a kick that fails changes nothing but the
-/// reported string, never the publish.
 pub fn kick_release_follow() -> Result<(), String> {
     kick_release_follow_via("systemctl")
 }

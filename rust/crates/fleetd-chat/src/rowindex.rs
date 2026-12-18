@@ -1,11 +1,3 @@
-//! A per-room index of row ids to their byte spans, so `locate` asks the index which lane holds an id
-//! instead of parsing every lane whole (gen3 fleetd/chatread/roomindex.py `locate`: the log stays the
-//! truth; any doubt falls back to the whole-room scan). gen3's index is a sqlite file a keeper keeps
-//! caught up; this one is humbler: one append-only TSV per room under `<chat>/state/rowindex/`, built
-//! and caught up by the reads that need it, and validated by the room file's own (dev, ino) — every
-//! rewrite in this crate replaces the file (redact, rotation, restore all rename), so a matching
-//! inode means append-only and every span the index names is still the row it named.
-//!
 //! THE FILE. `<state>/rowindex/<room>.idx`, one TSV record per line:
 //!   `r\t<rid>\t<dev>\t<ino>\t<off>\t<end>`  a row's id and the byte span of its line
 //!   `m\t<dev>\t<ino>\t<cov>\t<fault>`       how far the index provably covers the room, and its scan fault
@@ -95,8 +87,7 @@ fn idx_hold() -> &'static IdxHold {
 ///
 /// O(WHAT WAS APPENDED): each idx file's parse is held with the offset it was read to, and a call on the same file
 /// (device, inode, no shorter) parses only the lines appended since; a rebuild replaces the file, so it reads whole
-/// again. 12-07: every `fleet chat read --id` re-read every lane's idx whole (476 files, 4.4 MB). Past
-/// `chat.rowindex_hold_bytes` of idx files held, every held parse is dropped and read again.
+/// again. Past `chat.rowindex_hold_bytes` of idx files held, every held parse is dropped and read again.
 fn with_idx<T>(store: &ChatStore, path: &Path, f: impl FnOnce(&IdxEntries, &IdxMarks) -> T) -> Option<T> {
     // fail-open-allow: the index is a cache — an unreadable one is no index, and the lane falls back to the whole read
     let mut fh = std::fs::File::open(path).ok()?;
@@ -454,7 +445,7 @@ mod tests {
     /// the old parse's bytes out of the total, or the total over-counts and clears every held parse early.
     #[test]
     fn a_replaced_idx_takes_its_old_bytes_out_of_the_held_total() {
-        let dir = std::env::temp_dir().join(format!("gen5-rowindex-hold-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("current-rowindex-hold-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let store = ChatStore::new(dir.join("chat"), &dir);

@@ -1,5 +1,3 @@
-//! `fab release export follow`: follows confirmed production deploys (or a pinned candidate)
-//! and cuts a clean-history scrubbed export into a local bare repo (porting `fabd/exportfollow.py`).
 
 use super::{export_tree_with_runtime, git_cmd, scrub, ExportMode, ExportOptions, ExportRunOutcome, ResourceLimits};
 use super::scrub::{ScrubClass, ScrubFinding};
@@ -13,10 +11,10 @@ use fleetd_infra::settings_until::until_view;
 use fleetd_infra::time::UtcTimestamp;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::ErrorKind;
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
@@ -32,10 +30,10 @@ const STATE_SUBDIR: &str = "export-follow";
 const STATE_FILE: &str = "state.json";
 const LOCK_FILE: &str = "run.lock";
 const CANARY_STATE_REL: &str = ".state/release-canary.json";
-const GEN5_FOLLOW_STATE: &str = "follow-state.json";
-const GEN5_FOLLOW_ACTIVATION: &str = "follow-activation.json";
-const GEN5_WATCH_S_KEY: &str = "release.gen5_follow.watch_s";
-const DEFAULT_GEN5_WATCH_S: u64 = 1200;
+const CURRENT_FOLLOW_STATE: &str = "follow-state.json";
+const CURRENT_FOLLOW_ACTIVATION: &str = "follow-activation.json";
+const CURRENT_WATCH_S_KEY: &str = "release.follow.watch_s";
+const DEFAULT_CURRENT_WATCH_S: u64 = 1200;
 const REVIEW_SCRIPT: &str = "staging/naive_review.py";
 const REVIEW_FINDINGS: &str = "staging/naive-review-findings.json";
 const DEFAULT_RECEIPTS_DIR: &str = "{global}/.state/goal-receipts";
@@ -51,6 +49,8 @@ pub struct ExportFollowCursor {
     pub last_file_count: usize,
     pub last_target: Option<String>,
     pub last_refused_source: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_refused_target: Option<String>,
     pub last_refused_at: Option<u64>,
     pub last_refusals: Vec<String>,
     // The display cursor can be reconstructed from a checkout. Only a scan can supply this receipt.
@@ -76,10 +76,11 @@ pub struct ExportFollowRunOpts {
     pub public_cut: bool,
     pub public_repo: Option<String>,
     pub as_json: bool,
+    pub fab_home: Option<PathBuf>,
 }
 
-fn fab_state_dir() -> Option<PathBuf> {
-    let fab = fleetd_infra::fabhome::fab_home()?;
+fn fab_state_dir(fab_home: Option<&Path>) -> Option<PathBuf> {
+    let fab = fab_home.map(Path::to_path_buf).or_else(fleetd_infra::fabhome::fab_home)?;
     Some(fab.join("_global").join(".state").join(STATE_SUBDIR))
 }
 
@@ -192,7 +193,6 @@ fn canary_state_hold_reason(estate: &Path, now_secs: u64) -> Option<String> {
         Ok(v) => v,
         Err(e) => return Some(format!("the release canary cannot clear a review ({e})")),
     };
-    // gen3 fabd/releasecanary.py load + open_until: a state of another version, or with no active key, clears nothing.
     if doc.get("v").and_then(Value::as_u64) != Some(1) || !doc.get("rejected").is_some_and(Value::is_array) {
         return Some("the release canary cannot clear a review (release canary state unread)".to_owned());
     }
@@ -220,43 +220,46 @@ fn canary_state_hold_reason(estate: &Path, now_secs: u64) -> Option<String> {
     Some(format!("the release canary cannot clear a review (unknown canary state {status:?})"))
 }
 
-/// Fail-closed canary check over gen3 (`journal.jsonl`, `.state/release-canary.json`) and,
-/// when a gen5 estate is present, gen5 (`follow-activation.json`, `follow-state.json` `watch`) (task/12632).
 fn canary_hold_check(
     estate: &Path,
-    gen5_estate: Option<&Path>,
+    follower_estate: Option<&Path>,
     cfg: &BTreeMap<String, Value>,
     door_cfg: &DoorSettings,
     now_secs: u64,
+    target: Option<&str>,
 ) -> Result<Vec<Value>, String> {
     let rows = read_journal_rows(estate, door_cfg)
         .map_err(|why| format!("the door's journal cannot be read whole, so no canary window can be ruled out ({why})"))?;
     if let Some(hold) = canary_hold_reason(&rows, now_secs) { return Err(hold); }
     if let Some(hold) = canary_state_hold_reason(estate, now_secs) { return Err(hold); }
-    if let Some(g5) = gen5_estate {
-        if let Some(hold) = gen5_canary_hold_reason(g5, cfg, now_secs) { return Err(hold); }
+    if let Some(g5) = follower_estate {
+        match flip_hold(g5, cfg, now_secs) {
+            FlipHold::Clear => {}
+            FlipHold::Whole(why) => return Err(why),
+            FlipHold::Releases { why, held, .. } => if target.is_none_or(|t| held.contains(t)) { return Err(why) },
+        }
     }
     Ok(rows)
 }
 
-fn is_gen5_estate_present(dir: &Path, door_cfg: &DoorSettings) -> bool {
-    fs::symlink_metadata(dir.join(crate::gen5follow::LIVE_LINK)).is_ok()
+fn is_current_estate_present(dir: &Path, door_cfg: &DoorSettings) -> bool {
+    fs::symlink_metadata(dir.join(crate::release_follower::LIVE_LINK)).is_ok()
         || dir.join(&door_cfg.releases_dir).is_dir()
-        || fs::symlink_metadata(dir.join(GEN5_FOLLOW_STATE)).is_ok()
-        || fs::symlink_metadata(dir.join(GEN5_FOLLOW_ACTIVATION)).is_ok()
+        || fs::symlink_metadata(dir.join(CURRENT_FOLLOW_STATE)).is_ok()
+        || fs::symlink_metadata(dir.join(CURRENT_FOLLOW_ACTIVATION)).is_ok()
 }
 
-fn resolve_gen5_estate(cfg: &BTreeMap<String, Value>, global: &Path, estate: &Path, door_cfg: &DoorSettings) -> Option<PathBuf> {
-    if let Some(raw) = cfg.get(crate::gen5follow::ESTATE_ROOT_KEY).and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) {
+fn resolve_current_estate(cfg: &BTreeMap<String, Value>, global: &Path, estate: &Path, door_cfg: &DoorSettings) -> Option<PathBuf> {
+    if let Some(raw) = cfg.get(crate::release_follower::ESTATE_ROOT_KEY).and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) {
         let p = PathBuf::from(expand_path(raw, global));
-        return is_gen5_estate_present(&p, door_cfg).then_some(p);
+        return is_current_estate_present(&p, door_cfg).then_some(p);
     }
-    let under_estate = estate.join("gen5");
-    if is_gen5_estate_present(&under_estate, door_cfg) {
+    let under_estate = estate.join("runtime");
+    if is_current_estate_present(&under_estate, door_cfg) {
         return Some(under_estate);
     }
-    let default_root = PathBuf::from(expand_path(crate::gen5follow::ESTATE_ROOT_DEFAULT, global));
-    is_gen5_estate_present(&default_root, door_cfg).then_some(default_root)
+    let default_root = PathBuf::from(expand_path(crate::release_follower::ESTATE_ROOT_DEFAULT, global));
+    is_current_estate_present(&default_root, door_cfg).then_some(default_root)
 }
 
 fn follow_link_sha(link: &Path) -> Option<(String, PathBuf)> {
@@ -291,86 +294,138 @@ fn path_in_dir(path: &Path, dir: &Path) -> bool {
 
 struct LiveRelease {
     sha: String,
-    gen5_active: bool,
+    follower_live: bool,
 }
 
-fn resolve_live_release(estate: &Path, gen5_estate: Option<&Path>, door_cfg: &DoorSettings) -> Option<LiveRelease> {
+fn resolve_live_release(estate: &Path, follower_estate: Option<&Path>, door_cfg: &DoorSettings) -> Option<LiveRelease> {
     let front_or_current = follow_link_sha(&Channel::Prod.front_link(estate, door_cfg))
         .or_else(|| follow_link_sha(&Channel::Prod.current_link(estate, door_cfg)));
     if let Some((sha, resolved)) = front_or_current {
-        let gen5_active = gen5_estate.is_some_and(|g5| path_in_dir(&resolved, g5));
-        return Some(LiveRelease { sha, gen5_active });
+        let follower_live = follower_estate.is_some_and(|g5| path_in_dir(&resolved, g5));
+        return Some(LiveRelease { sha, follower_live });
     }
-    if let Some((sha, _)) = gen5_estate.and_then(|g5| follow_link_sha(&g5.join(crate::gen5follow::LIVE_LINK))) {
-        return Some(LiveRelease { sha, gen5_active: true });
+    if let Some((sha, _)) = follower_estate.and_then(|g5| follow_link_sha(&g5.join(crate::release_follower::LIVE_LINK))) {
+        return Some(LiveRelease { sha, follower_live: true });
     }
     crate::follow::live_release_sha(estate, Channel::Prod, door_cfg)
         .filter(|s| is_hex40(s))
-        .map(|sha| LiveRelease { sha, gen5_active: false })
+        .map(|sha| LiveRelease { sha, follower_live: false })
 }
 
 fn resolve_release_dir(
     estate: &Path,
-    gen5_estate: Option<&Path>,
+    follower_estate: Option<&Path>,
     door_cfg: &DoorSettings,
     sha: &str,
-    gen5_active: bool,
+    follower_live: bool,
 ) -> Option<PathBuf> {
-    let gen3 = Channel::Prod.releases_root(estate, door_cfg).join(sha);
-    let gen5 = gen5_estate.map(|g5| g5.join(&door_cfg.releases_dir).join(sha));
-    if gen5_active {
-        if let Some(p) = gen5.filter(|p| p.is_dir()) { return Some(p); }
-        return gen3.is_dir().then_some(gen3);
+    let prior = Channel::Prod.releases_root(estate, door_cfg).join(sha);
+    let current = follower_estate.map(|g5| g5.join(&door_cfg.releases_dir).join(sha));
+    if follower_live {
+        if let Some(p) = current.filter(|p| p.is_dir()) { return Some(p); }
+        return prior.is_dir().then_some(prior);
     }
-    if gen3.is_dir() { return Some(gen3); }
-    gen5.filter(|p| p.is_dir())
+    if prior.is_dir() { return Some(prior); }
+    current.filter(|p| p.is_dir())
 }
 
-fn gen5_canary_hold_reason(gen5_estate: &Path, cfg: &BTreeMap<String, Value>, now_secs: u64) -> Option<String> {
-    let act_path = gen5_estate.join(GEN5_FOLLOW_ACTIVATION);
-    match read_regular(&act_path) {
+enum FlipHold {
+    /// No flip is in flight and no post-flip watch is open.
+    Clear,
+    /// The records cannot be read whole, so no release can be ruled out of a flip or a watch.
+    Whole(String),
+    /// A flip is in flight or a post-flip watch is open. `held` waits: the release being flipped to or watched, a breached
+    /// one, and every release the follower marked tried (failed or rolled back). `settled` is the newest release the
+    /// follower left with its own watch closed (it flips only with no watch open), which an export may take meanwhile.
+    Releases { why: String, held: BTreeSet<String>, settled: Option<String> },
+}
+
+fn flip_hold(follower_estate: &Path, cfg: &BTreeMap<String, Value>, now_secs: u64) -> FlipHold {
+    let hex = |v: Option<&Value>| v.and_then(Value::as_str).filter(|s| is_hex40(s)).map(str::to_owned);
+    let activation = match read_regular(&follower_estate.join(CURRENT_FOLLOW_ACTIVATION)) {
         Ok(raw) => match serde_json::from_slice::<Value>(&raw) {
-            Ok(Value::Null) => {}
-            Ok(_) => return Some("a release activation is in progress".to_owned()),
-            Err(e) => return Some(format!("release activation state unreadable ({e})")),
+            Ok(Value::Null) => None,
+            Ok(a) => Some(a),
+            Err(e) => return FlipHold::Whole(format!("release activation state unreadable ({e})")),
         },
-        Err(e) if e.kind() == ErrorKind::NotFound => {}
-        Err(e) => return Some(format!("release activation state unreadable ({e})")),
+        Err(e) if e.kind() == ErrorKind::NotFound => None,
+        Err(e) => return FlipHold::Whole(format!("release activation state unreadable ({e})")),
+    };
+    let mut why = None;
+    let mut held = BTreeSet::new();
+    let mut settled = None;
+    if let Some(a) = &activation {
+        why = Some("a release activation is in progress".to_owned());
+        let Some(to) = hex(a.get("to")) else {
+            return FlipHold::Whole("a release activation is in progress and names no release it flips to".to_owned());
+        };
+        held.insert(to);
+        // The release a flip leaves had its watch closed, unless the flip reverts it for a breach.
+        match hex(a.get("from")) {
+            Some(from) if a.get("reverts_breached_release").and_then(Value::as_bool).unwrap_or(false) => { held.insert(from); }
+            from => settled = from,
+        }
     }
-    let state_path = gen5_estate.join(GEN5_FOLLOW_STATE);
-    let raw = match read_regular(&state_path) {
-        Ok(b) => b,
-        Err(e) if e.kind() == ErrorKind::NotFound => return None,
-        Err(e) => return Some(format!("release follow state unreadable ({e})")),
+    let raw = match read_regular(&follower_estate.join(CURRENT_FOLLOW_STATE)) {
+        Ok(b) => Some(b),
+        Err(e) if e.kind() == ErrorKind::NotFound => None,
+        Err(e) => return FlipHold::Whole(format!("release follow state unreadable ({e})")),
     };
-    let doc: Value = match serde_json::from_slice(&raw) {
-        Ok(v) => v,
-        Err(e) => return Some(format!("release follow state unreadable ({e})")),
-    };
-    let Some(obj) = doc.as_object() else {
-        return Some("release follow state is not a JSON object".to_owned());
-    };
-    let watch = match obj.get("watch") {
-        None | Some(Value::Null) => return None,
-        Some(Value::Object(w)) => w,
-        Some(_) => return Some("post-flip watch arm unreadable".to_owned()),
-    };
-    let watch_s = cfg.get(GEN5_WATCH_S_KEY).and_then(Value::as_u64).unwrap_or(DEFAULT_GEN5_WATCH_S);
-    if watch_s == 0 { return None; }
-    let Some(armed_at) = parse_ts_u64(watch.get("armed_at").filter(|v| v.is_number())) else {
-        return Some("post-flip watch armed_at unreadable".to_owned());
-    };
-    let deadline = armed_at.saturating_add(watch_s);
-    if deadline > now_secs {
-        let label = watch.get("sha").and_then(Value::as_str).map(|s| &s[..s.len().min(12)]).unwrap_or("unknown");
-        return Some(format!("the post-flip watch on {label} is open until epoch {deadline}"));
+    if let Some(raw) = raw {
+        let doc: Value = match serde_json::from_slice(&raw) {
+            Ok(v) => v,
+            Err(e) => return FlipHold::Whole(format!("release follow state unreadable ({e})")),
+        };
+        let Some(obj) = doc.as_object() else {
+            return FlipHold::Whole("release follow state is not a JSON object".to_owned());
+        };
+        held.extend(obj.get("tried").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str).map(str::to_owned));
+        match obj.get("watch") {
+            None | Some(Value::Null) => {}
+            Some(Value::Object(w)) => {
+                let watch_s = cfg.get(CURRENT_WATCH_S_KEY).and_then(Value::as_u64).unwrap_or(DEFAULT_CURRENT_WATCH_S);
+                if watch_s > 0 {
+                    let Some(armed_at) = parse_ts_u64(w.get("armed_at").filter(|v| v.is_number())) else {
+                        return FlipHold::Whole("post-flip watch armed_at unreadable".to_owned());
+                    };
+                    let deadline = armed_at.saturating_add(watch_s);
+                    if deadline > now_secs {
+                        let Some(sha) = hex(w.get("sha")) else {
+                            return FlipHold::Whole("post-flip watch names no release".to_owned());
+                        };
+                        why.get_or_insert_with(|| format!("the post-flip watch on {} is open until epoch {deadline}", &sha[..12]));
+                        // An ordinary follow flips only with no watch open, so its `previous` had its watch closed; a cure (a
+                        // break-glass intent or a now-priority land) flips inside an open watch and proves nothing of it. The
+                        // follower's `last_follow_decision` names the flip that armed this watch and its trigger.
+                        let decision = obj.get("last_follow_decision");
+                        let ordinary = decision.is_some_and(|d| {
+                            hex(d.get("candidate")).as_deref() == Some(sha.as_str())
+                                && hex(d.get("live")) == hex(w.get("previous"))
+                                && d.pointer("/trigger/kind").and_then(Value::as_str) == Some("ordinary")
+                        });
+                        settled = match settled {
+                            None if ordinary => hex(w.get("previous")),
+                            Some(s) if ordinary && s == sha => hex(w.get("previous")),
+                            _ => None,
+                        };
+                        held.insert(sha);
+                    }
+                }
+            }
+            Some(_) => return FlipHold::Whole("post-flip watch arm unreadable".to_owned()),
+        }
     }
-    None
+    match why {
+        None => FlipHold::Clear,
+        Some(why) => {
+            let settled = settled.filter(|s| !held.contains(s));
+            FlipHold::Releases { why, held, settled }
+        }
+    }
 }
 
-/// Confirm the live gen5 release against `<gen5_estate>/follow-state.json` (fail-closed when absent or unconfirmed).
-fn gen5_confirmed_deploy(gen5_estate: &Path, live: &str) -> Result<Option<String>, String> {
-    let state_path = gen5_estate.join(GEN5_FOLLOW_STATE);
+fn current_confirmed_deploy(follower_estate: &Path, live: &str) -> Result<Option<String>, String> {
+    let state_path = follower_estate.join(CURRENT_FOLLOW_STATE);
     let raw = match read_regular(&state_path) {
         Ok(b) => b,
         Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
@@ -465,10 +520,6 @@ fn resolve_home_repo(release_dir: &Path) -> Result<PathBuf, String> {
     Err(format!("release {} has no home_repo in {} and is not a git checkout", release_dir.display(), DoorSettings::DEFAULT_MANIFEST_FILENAME))
 }
 
-/// The cut's HARM-1 step: gen5 never allows what gen3 denies. Its run needs a staging fleet on a fab node, which nothing
-/// in an export can start, so every cut of `sha` waits for that run's receipt and an absent, failed or foreign one refuses
-/// it, naming the one command that files it. The command's other half is `scripts/harm1-wrong-allows`; the receipt is
-/// go/replay/harm1.go's. No setting turns this off: an empty `bones.goal.receipts_dir` reads the shipped store.
 fn harm1_gate(cfg: &BTreeMap<String, Value>, global: &Path, repo: &Path, sha: &str) -> Result<Harm1Pass, String> {
     let dir = cfg.get("bones.goal.receipts_dir").and_then(Value::as_str).filter(|s| !s.trim().is_empty()).unwrap_or(DEFAULT_RECEIPTS_DIR);
     let dir = expand_path(dir, global);
@@ -517,8 +568,8 @@ fn read_harm1_receipt(path: &Path, sha: &str) -> Result<Harm1Pass, String> {
     if text("/schema") != "harm1-corpus/1" {
         return Err(format!("its receipt is {}, not harm1-corpus/1", text("/schema")));
     }
-    if text("/gen5/commit") != sha {
-        return Err(format!("its receipt judged {}, not this commit", text("/gen5/commit")));
+    if text("/current/commit") != sha {
+        return Err(format!("its receipt judged {}, not this commit", text("/current/commit")));
     }
     let counted = receipt.pointer("/counts/wrong_allows").and_then(Value::as_u64);
     match names("wrong_allows") {
@@ -571,6 +622,16 @@ fn export_main_sha(repo: &Path) -> Option<String> {
     is_hex40(&sha).then_some(sha)
 }
 
+// A refusal is about the source AND the history audited at the destination. A replacement
+// can reuse the path, and a tag alone can change that history without moving main.
+fn refusal_target_key(repo: &Path) -> Option<String> {
+    let dir = fs::metadata(repo).ok()?;
+    let refs = git_cmd(repo, &["for-each-ref", "--format=%(objectname) %(refname)"], None, &[]).ok()?;
+    if !refs.ok() { return None; }
+    let digest = fleetd_infra::crypto::sha256_hex(&refs.out);
+    Some(format!("{}:{}:{digest}:{}", dir.dev(), dir.ino(), repo.display()))
+}
+
 fn export_file_count(repo: &Path) -> usize {
     let Ok(got) = git_cmd(repo, &["ls-tree", "-r", "--name-only", "refs/heads/main"], None, &[]) else { return 0; };
     if !got.ok() { return 0; }
@@ -602,6 +663,7 @@ fn sync_cursor_from_existing_export(
     cursor.last_file_count = export_file_count(repo_path);
     cursor.last_target = Some(repo_str.to_owned());
     cursor.last_refused_source = None;
+    cursor.last_refused_target = None;
     cursor.last_refused_at = None;
     cursor.last_refusals.clear();
     let _ = save_cursor(state_dir, &cursor);
@@ -831,8 +893,6 @@ pub fn is_guarded_github_target(target: &str) -> bool {
     extract_github_slug(target).is_some_and(|slug| slug.eq_ignore_ascii_case(GUARDED_GITHUB_REPO))
 }
 
-/// Fail-closed check on the GitHub `repos/<slug>` JSON payload for `akapug/fleet`:
-/// requires `full_name == "akapug/fleet"` and `id != 1481891433` (the rename redirect to private `akapug/fleet-gen5`).
 pub fn verify_github_target_identity(target: &str, api_json: &str) -> Result<(), String> {
     if !is_guarded_github_target(target) {
         return Ok(());
@@ -905,7 +965,7 @@ fn record_and_answer(
     extra: Value,
     result: ExportFollowResult<'_>,
     outcome: (i32, Vec<String>),
-    as_json: bool,
+    opts: &ExportFollowRunOpts,
 ) -> CliAnswer {
     let (rc, notes) = outcome;
     let mut row = match extra { Value::Object(map) => map, _ => serde_json::Map::new() };
@@ -913,10 +973,10 @@ fn record_and_answer(
     row.insert("why".into(), json!(why));
     row.insert("at".into(), json!(now_secs));
     // Preserve last-decision.json's `refusals` field as a string array (when present) so
-    // fleetd-console/src/gen5_board_g9.rs::opt_string_list(m, "refusals", ...) parses cleanly.
+    // fleetd-console/src/console_board_g9.rs::opt_string_list(m, "refusals", ...) parses cleanly.
     let decision_val = Value::Object(row.clone());
-    write_last_decision(STATE_SUBDIR, &decision_val);
-    let lines = if as_json {
+    write_last_decision(opts.fab_home.as_deref(), STATE_SUBDIR, &decision_val);
+    let lines = if opts.as_json {
         if let Some(refusal_lines) = row.remove("refusals") {
             row.insert("refusal_lines".into(), refusal_lines);
         }
@@ -957,7 +1017,7 @@ where
     let cfg = match load_fleet_settings(global, now_secs) {
         Ok(c) => c,
         Err(why) if opts.public_cut => return public_cut_refusal(format!("fleet settings unreadable: {why}"), opts.as_json),
-        Err(why) => return record_and_answer("deferred", &format!("fleet settings unreadable: {why}"), now_secs, json!({}), ExportFollowResult::unchecked(None, None, "deferred"), (3, vec![why]), opts.as_json),
+        Err(why) => return record_and_answer("deferred", &format!("fleet settings unreadable: {why}"), now_secs, json!({}), ExportFollowResult::unchecked(None, None, "deferred"), (3, vec![why]), opts),
     };
     let repo_str = expand_path(cfg.get("bones.goal.export_repo").and_then(Value::as_str).unwrap_or_default(), global);
     let configured_target = (!repo_str.is_empty()).then_some(repo_str.as_str());
@@ -966,9 +1026,9 @@ where
         if opts.public_cut {
             return public_cut_refusal("export.follow_enabled is not true: export follow is disabled".to_owned(), opts.as_json);
         }
-        return record_and_answer("off", "export.follow_enabled is not true: export follow is disabled", now_secs, json!({}), ExportFollowResult::unchecked(configured_target, None, "off"), (0, Vec::new()), opts.as_json);
+        return record_and_answer("off", "export.follow_enabled is not true: export follow is disabled", now_secs, json!({}), ExportFollowResult::unchecked(configured_target, None, "off"), (0, Vec::new()), opts);
     }
-    let state_dir = fab_state_dir().unwrap_or_else(|| global.join(".state").join(STATE_SUBDIR));
+    let state_dir = fab_state_dir(opts.fab_home.as_deref()).unwrap_or_else(|| global.join(".state").join(STATE_SUBDIR));
     let _ = fs::create_dir_all(&state_dir);
     let _lock = match LockGuard::try_exclusive(&state_dir.join(LOCK_FILE)) {
         Ok(g) => g,
@@ -1028,7 +1088,7 @@ where
         return review_public_cut(&cfg, global, repo, &prepare_limits(), now_secs, opts.as_json);
     }
     if repo_str.is_empty() {
-        return record_and_answer("off", "bones.goal.export_repo is empty: no export repo to follow", now_secs, json!({ "memory_max_bytes": memory_max_bytes }), ExportFollowResult::unchecked(None, None, "off"), (0, Vec::new()), opts.as_json);
+        return record_and_answer("off", "bones.goal.export_repo is empty: no export repo to follow", now_secs, json!({ "memory_max_bytes": memory_max_bytes }), ExportFollowResult::unchecked(None, None, "off"), (0, Vec::new()), opts);
     }
     if is_guarded_github_target(&repo_str) {
         if let Err(why) = check_github_target_identity_with(&repo_str, fetch_github_api) {
@@ -1039,62 +1099,78 @@ where
                 json!({ "refusals": [why.clone()] }),
                 ExportFollowResult { target: Some(&repo_str), export_main: None, source_main: None, refusals: Some(1), private_names: None, status: "refused" },
                 (1, vec![why.clone()]),
-                opts.as_json,
+                opts,
             );
         }
     }
     let repo_path = PathBuf::from(&repo_str);
     if !repo_path.is_dir() {
-        return record_and_answer("off", &format!("no export repo at {repo_str} (bones.goal.export_repo)"), now_secs, json!({}), ExportFollowResult::unchecked(Some(&repo_str), None, "off"), (0, Vec::new()), opts.as_json);
+        return record_and_answer("off", &format!("no export repo at {repo_str} (bones.goal.export_repo)"), now_secs, json!({}), ExportFollowResult::unchecked(Some(&repo_str), None, "off"), (0, Vec::new()), opts);
     }
-    let gen5_estate = resolve_gen5_estate(&cfg, global, estate, door_cfg);
-    let Some(live) = resolve_live_release(estate, gen5_estate.as_deref(), door_cfg) else {
-        return record_and_answer("none", &format!("no release is live on {} (neither front nor current selects one)", estate.display()), now_secs, json!({}), ExportFollowResult::unchecked(Some(&repo_str), None, "none"), (0, Vec::new()), opts.as_json);
+    let follower_estate = resolve_current_estate(&cfg, global, estate, door_cfg);
+    let Some(live) = resolve_live_release(estate, follower_estate.as_deref(), door_cfg) else {
+        return record_and_answer("none", &format!("no release is live on {} (neither front nor current selects one)", estate.display()), now_secs, json!({}), ExportFollowResult::unchecked(Some(&repo_str), None, "none"), (0, Vec::new()), opts);
     };
-    let journal_rows = match canary_hold_check(estate, gen5_estate.as_deref(), &cfg, door_cfg, now_secs) {
+    let pinned = pinned_candidate(&cfg);
+    let mut settled: Option<(String, PathBuf)> = None;
+    let journal_rows = match canary_hold_check(estate, follower_estate.as_deref(), &cfg, door_cfg, now_secs, None) {
         Ok(rows) => rows,
         Err(hold) => {
-            let cand_or_live = pinned_candidate(&cfg);
-            let hold_source = cand_or_live.as_deref().unwrap_or(&live.sha);
-            return record_and_answer("deferred", &format!("{hold}; the export waits for the canary window to close"), now_secs, json!({ "source": live.sha }), ExportFollowResult::unchecked(Some(&repo_str), Some(hold_source), "deferred"), (0, Vec::new()), opts.as_json);
+            let take = follower_estate.as_deref()
+                .filter(|_| pinned.is_none() && live.follower_live)
+                .and_then(|g5| match flip_hold(g5, &cfg, now_secs) { FlipHold::Releases { settled, .. } => settled.map(|s| (g5, s)), _ => None })
+                .filter(|(_, s)| !export_source_sha(&repo_path).is_some_and(|have| sha_matches(&have, s)))
+                .and_then(|(g5, s)| resolve_release_dir(estate, Some(g5), door_cfg, &s, true).map(|dir| (s, dir)))
+                .and_then(|(s, dir)| canary_hold_check(estate, follower_estate.as_deref(), &cfg, door_cfg, now_secs, Some(&s)).ok().map(|rows| (s, dir, rows)));
+            let Some((s, dir, rows)) = take else {
+                let hold_source = pinned.as_deref().unwrap_or(&live.sha);
+                return record_and_answer("deferred", &format!("{hold}; the export waits for the canary window to close"), now_secs, json!({ "source": live.sha }), ExportFollowResult::unchecked(Some(&repo_str), Some(hold_source), "deferred"), (0, Vec::new()), opts);
+            };
+            settled = Some((s, dir));
+            rows
         }
     };
 
-    let (target_sha, release_dir, noun) = if let Some(cand) = pinned_candidate(&cfg) {
-        let Some(dir) = resolve_release_dir(estate, gen5_estate.as_deref(), door_cfg, &cand, live.gen5_active) else {
-            return record_and_answer("none", &format!("the pinned candidate {} (bones.goal.candidate) is no release on {}", &cand[..12], estate.display()), now_secs, json!({ "source": cand }), ExportFollowResult::unchecked(Some(&repo_str), Some(&cand), "none"), (0, Vec::new()), opts.as_json);
+    let (target_sha, release_dir, noun) = if let Some((sha, dir)) = settled {
+        (sha, dir, "the newest settled release")
+    } else if let Some(cand) = pinned.clone() {
+        let Some(dir) = resolve_release_dir(estate, follower_estate.as_deref(), door_cfg, &cand, live.follower_live) else {
+            return record_and_answer("none", &format!("the pinned candidate {} (bones.goal.candidate) is no release on {}", &cand[..12], estate.display()), now_secs, json!({ "source": cand }), ExportFollowResult::unchecked(Some(&repo_str), Some(&cand), "none"), (0, Vec::new()), opts);
         };
         (cand, dir, "the pinned candidate")
-    } else if live.gen5_active {
-        let Some(g5) = gen5_estate.as_deref() else {
-            return record_and_answer("none", "no release estate root resolved; an export waits for a confirmed deploy", now_secs, json!({ "source": live.sha }), ExportFollowResult::unchecked(Some(&repo_str), Some(&live.sha), "none"), (0, Vec::new()), opts.as_json);
+    } else if live.follower_live {
+        let Some(g5) = follower_estate.as_deref() else {
+            return record_and_answer("none", "no release estate root resolved; an export waits for a confirmed deploy", now_secs, json!({ "source": live.sha }), ExportFollowResult::unchecked(Some(&repo_str), Some(&live.sha), "none"), (0, Vec::new()), opts);
         };
         let Some(dir) = resolve_release_dir(estate, Some(g5), door_cfg, &live.sha, true) else {
-            return record_and_answer("none", &format!("the live release {} is no release on {}", &live.sha[..12], g5.display()), now_secs, json!({ "source": live.sha }), ExportFollowResult::unchecked(Some(&repo_str), Some(&live.sha), "none"), (0, Vec::new()), opts.as_json);
+            return record_and_answer("none", &format!("the live release {} is no release on {}", &live.sha[..12], g5.display()), now_secs, json!({ "source": live.sha }), ExportFollowResult::unchecked(Some(&repo_str), Some(&live.sha), "none"), (0, Vec::new()), opts);
         };
-        match gen5_confirmed_deploy(g5, &live.sha) {
+        match current_confirmed_deploy(g5, &live.sha) {
             Ok(Some(newest)) if newest == live.sha => (live.sha, dir, "the live release"),
             Ok(Some(newest)) => {
-                return record_and_answer("none", &format!("the newest confirmed deploy {} is not the live release {}; an export waits for a confirmed deploy", &newest[..12], &live.sha[..12]), now_secs, json!({ "source": live.sha }), ExportFollowResult::unchecked(Some(&repo_str), Some(&live.sha), "none"), (0, Vec::new()), opts.as_json);
+                return record_and_answer("none", &format!("the newest confirmed deploy {} is not the live release {}; an export waits for a confirmed deploy", &newest[..12], &live.sha[..12]), now_secs, json!({ "source": live.sha }), ExportFollowResult::unchecked(Some(&repo_str), Some(&live.sha), "none"), (0, Vec::new()), opts);
             }
             Ok(None) => {
-                return record_and_answer("none", "no confirmed deploy in follow-state.json; an export waits for a confirmed deploy", now_secs, json!({ "source": live.sha }), ExportFollowResult::unchecked(Some(&repo_str), Some(&live.sha), "none"), (0, Vec::new()), opts.as_json);
+                return record_and_answer("none", "no confirmed deploy in follow-state.json; an export waits for a confirmed deploy", now_secs, json!({ "source": live.sha }), ExportFollowResult::unchecked(Some(&repo_str), Some(&live.sha), "none"), (0, Vec::new()), opts);
             }
             Err(why) => {
-                return record_and_answer("deferred", &format!("release follow state unreadable ({why}); an export waits for a confirmed deploy"), now_secs, json!({ "source": live.sha }), ExportFollowResult::unchecked(Some(&repo_str), Some(&live.sha), "deferred"), (0, Vec::new()), opts.as_json);
+                return record_and_answer("deferred", &format!("release follow state unreadable ({why}); an export waits for a confirmed deploy"), now_secs, json!({ "source": live.sha }), ExportFollowResult::unchecked(Some(&repo_str), Some(&live.sha), "deferred"), (0, Vec::new()), opts);
             }
         }
     } else {
         let Some(newest) = newest_confirmed_deploy(&journal_rows) else {
-            return record_and_answer("none", "no confirmed production deploy in journal.jsonl; an export waits for a confirmed deploy", now_secs, json!({ "source": live.sha }), ExportFollowResult::unchecked(Some(&repo_str), Some(&live.sha), "none"), (0, Vec::new()), opts.as_json);
+            return record_and_answer("none", "no confirmed production deploy in journal.jsonl; an export waits for a confirmed deploy", now_secs, json!({ "source": live.sha }), ExportFollowResult::unchecked(Some(&repo_str), Some(&live.sha), "none"), (0, Vec::new()), opts);
         };
         if newest != live.sha {
-            return record_and_answer("none", &format!("the newest confirmed deploy {} is not the live release {}; an export waits for a confirmed deploy", &newest[..12], &live.sha[..12]), now_secs, json!({ "source": live.sha }), ExportFollowResult::unchecked(Some(&repo_str), Some(&live.sha), "none"), (0, Vec::new()), opts.as_json);
+            return record_and_answer("none", &format!("the newest confirmed deploy {} is not the live release {}; an export waits for a confirmed deploy", &newest[..12], &live.sha[..12]), now_secs, json!({ "source": live.sha }), ExportFollowResult::unchecked(Some(&repo_str), Some(&live.sha), "none"), (0, Vec::new()), opts);
         }
         let dir = Channel::Prod.releases_root(estate, door_cfg).join(&live.sha);
         (live.sha, dir, "the live release")
     };
 
+    // A recheck holds this export only for a flip or watch on its own release (or one the follower marked tried);
+    // a pinned candidate keeps the whole hold.
+    let hold_target = (pinned.is_none() && live.follower_live).then_some(target_sha.as_str());
     let receipt_path = resolve_receipt_path(&cfg, global, &release_dir);
     let receipts_dir = cfg.get("bones.goal.receipts_dir").and_then(Value::as_str).filter(|s| !s.trim().is_empty()).map(|s| expand_path(s, global));
 
@@ -1122,9 +1198,9 @@ where
                 _ => true,
             };
             if source_ok && main_ok {
-                return record_and_answer("none", &format!("the export and the review receipt are already of {noun} {}", &target_sha[..12]), now_secs, json!({ "source": target_sha, "review": { "ran": false } }), none_result, (0, Vec::new()), opts.as_json);
+                return record_and_answer("none", &format!("the export and the review receipt are already of {noun} {}", &target_sha[..12]), now_secs, json!({ "source": target_sha, "review": { "ran": false } }), none_result, (0, Vec::new()), opts);
             }
-            if let Err(hold) = canary_hold_check(estate, gen5_estate.as_deref(), &cfg, door_cfg, now_secs) {
+            if let Err(hold) = canary_hold_check(estate, follower_estate.as_deref(), &cfg, door_cfg, now_secs, hold_target) {
                 let def_result = ExportFollowResult {
                     target: Some(&repo_str),
                     export_main: main_sha.as_deref(),
@@ -1133,40 +1209,43 @@ where
                     private_names: None,
                     status: "deferred",
                 };
-                return record_and_answer("deferred", &format!("{hold}; the review waits for it to close"), now_secs, json!({ "source": target_sha, "review": { "ran": false } }), def_result, (0, Vec::new()), opts.as_json);
+                return record_and_answer("deferred", &format!("{hold}; the review waits for it to close"), now_secs, json!({ "source": target_sha, "review": { "ran": false } }), def_result, (0, Vec::new()), opts);
             }
             let rev = run_naive_review(&release_dir, &repo_str, rcp, &target_sha, receipts_dir.as_deref(), &prepare_limits(), now_secs);
             let rc = i32::from(rev.failed());
             let notes = rev.why.clone().into_iter().collect();
-            return record_and_answer("none", &format!("the export is already of {noun} {}{}", &target_sha[..12], rev.summary(Some(rcp))), now_secs, json!({ "source": target_sha, "review": rev.to_json(Some(rcp)) }), none_result, (rc, notes), opts.as_json);
+            return record_and_answer("none", &format!("the export is already of {noun} {}{}", &target_sha[..12], rev.summary(Some(rcp))), now_secs, json!({ "source": target_sha, "review": rev.to_json(Some(rcp)) }), none_result, (rc, notes), opts);
         }
-        return record_and_answer("none", &format!("the export is already of {noun} {}", &target_sha[..12]), now_secs, json!({ "source": target_sha }), none_result, (0, Vec::new()), opts.as_json);
+        return record_and_answer("none", &format!("the export is already of {noun} {}", &target_sha[..12]), now_secs, json!({ "source": target_sha }), none_result, (0, Vec::new()), opts);
     }
 
     let mut cursor = match load_cursor(&state_dir) {
         Ok(c) => c,
-        Err(why) => return record_and_answer("refused", &format!("export-follow state unreadable: {why}"), now_secs, json!({ "source": target_sha }), ExportFollowResult::unchecked(Some(&repo_str), Some(&target_sha), "refused"), (1, vec![why]), opts.as_json),
+        Err(why) => return record_and_answer("refused", &format!("export-follow state unreadable: {why}"), now_secs, json!({ "source": target_sha }), ExportFollowResult::unchecked(Some(&repo_str), Some(&target_sha), "refused"), (1, vec![why]), opts),
     };
-    if !opts.force && !opts.dry_run && cursor.last_refused_source.as_deref() == Some(target_sha.as_str()) {
-        // gen3 cmd_follow:744-749: a refused export is a failed pass on every tick until another source is due, never green.
-        let why = format!("the export of {noun} {} was refused and is not re-attempted until another source is due: {}", &target_sha[..12], cursor.last_refusals.join("; "));
+    // A legacy cursor or unreadable ref set cannot prove a repeat. Run the normal checks.
+    let target_key = if opts.dry_run { None } else { refusal_target_key(&repo_path) };
+    if !opts.force && cursor.last_refused_source.as_deref() == Some(target_sha.as_str())
+        && target_key.is_some() && cursor.last_refused_target == target_key
+    {
+        // A repeated refusal is still a failed timer pass, never green.
+        let why = format!("the export of {noun} {} was refused and is not re-attempted until the source or target changes: {}", &target_sha[..12], cursor.last_refusals.join("; "));
         let (refusals, private_names) = refusal_counts_from_lines(&cursor.last_refusals);
         let res = ExportFollowResult { target: Some(&repo_str), export_main: None, source_main: Some(&target_sha), refusals, private_names, status: "refused" };
-        return record_and_answer("refused", &why, now_secs, json!({ "source": target_sha }), res, (1, cursor.last_refusals.clone()), opts.as_json);
+        return record_and_answer("refused", &why, now_secs, json!({ "source": target_sha }), res, (1, cursor.last_refusals.clone()), opts);
     }
 
     let home_repo = match resolve_home_repo(&release_dir) {
         Ok(r) => r,
-        Err(why) => return record_and_answer("refused", &why, now_secs, json!({ "source": target_sha }), ExportFollowResult::unchecked(Some(&repo_str), Some(&target_sha), "refused"), (1, vec![why.clone()]), opts.as_json),
+        Err(why) => return record_and_answer("refused", &why, now_secs, json!({ "source": target_sha }), ExportFollowResult::unchecked(Some(&repo_str), Some(&target_sha), "refused"), (1, vec![why.clone()]), opts),
     };
     // Never saved as the cursor's refused source: the receipt, once filed, lets the next pass go on.
     let harm1 = match harm1_gate(&cfg, global, &home_repo, &target_sha) {
         Ok(pass) => pass,
-        Err(why) => return record_and_answer("refused", &why, now_secs, json!({ "source": target_sha }), ExportFollowResult::unchecked(Some(&repo_str), Some(&target_sha), "refused"), (1, vec![why.clone()]), opts.as_json),
+        Err(why) => return record_and_answer("refused", &why, now_secs, json!({ "source": target_sha }), ExportFollowResult::unchecked(Some(&repo_str), Some(&target_sha), "refused"), (1, vec![why.clone()]), opts),
     };
-    // Pre-launch canary recheck (task/12632).
-    if let Err(hold) = canary_hold_check(estate, gen5_estate.as_deref(), &cfg, door_cfg, now_secs) {
-        return record_and_answer("deferred", &format!("{hold}; the export waits for it to close"), now_secs, json!({ "source": target_sha }), ExportFollowResult::unchecked(Some(&repo_str), Some(&target_sha), "deferred"), (0, Vec::new()), opts.as_json);
+    if let Err(hold) = canary_hold_check(estate, follower_estate.as_deref(), &cfg, door_cfg, now_secs, hold_target) {
+        return record_and_answer("deferred", &format!("{hold}; the export waits for it to close"), now_secs, json!({ "source": target_sha }), ExportFollowResult::unchecked(Some(&repo_str), Some(&target_sha), "deferred"), (0, Vec::new()), opts);
     }
     let export_opts = ExportOptions {
         repo: home_repo,
@@ -1179,20 +1258,21 @@ where
         pull_label: None,
     };
     let limits = prepare_limits();
-    let outcome = match export_tree_with_runtime(&export_opts, &limits, || canary_hold_check(estate, gen5_estate.as_deref(), &cfg, door_cfg, now_secs).map(|_| ())) {
+    let outcome = match export_tree_with_runtime(&export_opts, &limits, || canary_hold_check(estate, follower_estate.as_deref(), &cfg, door_cfg, now_secs, hold_target).map(|_| ())) {
         Ok(ExportRunOutcome::Done(o)) => o,
         Ok(ExportRunOutcome::Deferred(hold)) => {
-            return record_and_answer("deferred", &format!("{hold}; the export aborted before updating refs"), now_secs, json!({ "source": target_sha }), ExportFollowResult::unchecked(Some(&repo_str), Some(&target_sha), "deferred"), (0, Vec::new()), opts.as_json);
+            return record_and_answer("deferred", &format!("{hold}; the export aborted before updating refs"), now_secs, json!({ "source": target_sha }), ExportFollowResult::unchecked(Some(&repo_str), Some(&target_sha), "deferred"), (0, Vec::new()), opts);
         }
         Err(err) => {
             let msg = err.to_string();
             if !opts.dry_run {
                 cursor.last_refused_source = Some(target_sha.clone());
+                cursor.last_refused_target = target_key;
                 cursor.last_refused_at = Some(now_secs);
                 cursor.last_refusals = vec![msg.clone()];
                 let _ = save_cursor(&state_dir, &cursor);
             }
-            return record_and_answer("refused", &msg, now_secs, json!({ "source": target_sha }), ExportFollowResult::unchecked(Some(&repo_str), Some(&target_sha), "refused"), (1, vec![msg.clone()]), opts.as_json);
+            return record_and_answer("refused", &msg, now_secs, json!({ "source": target_sha }), ExportFollowResult::unchecked(Some(&repo_str), Some(&target_sha), "refused"), (1, vec![msg.clone()]), opts);
         }
     };
     if !outcome.ok {
@@ -1207,17 +1287,18 @@ where
         };
         if !opts.dry_run {
             cursor.last_refused_source = Some(target_sha.clone());
+            cursor.last_refused_target = target_key;
             cursor.last_refused_at = Some(now_secs);
             cursor.last_refusals = refusal_lines.clone();
             if let Err(e) = save_cursor(&state_dir, &cursor) {
-                return record_and_answer("refused", &format!("{}; state save failed: {e}", outcome.summary), now_secs, json!({ "source": target_sha, "refusals": refusal_lines }), res, (1, refusal_lines), opts.as_json);
+                return record_and_answer("refused", &format!("{}; state save failed: {e}", outcome.summary), now_secs, json!({ "source": target_sha, "refusals": refusal_lines }), res, (1, refusal_lines), opts);
             }
         }
-        return record_and_answer("refused", &outcome.summary, now_secs, json!({ "source": target_sha, "refusals": refusal_lines }), res, (1, refusal_lines), opts.as_json);
+        return record_and_answer("refused", &outcome.summary, now_secs, json!({ "source": target_sha, "refusals": refusal_lines }), res, (1, refusal_lines), opts);
     }
     if opts.dry_run {
         let dry_res = ExportFollowResult { target: Some(&repo_str), export_main: None, source_main: Some(&target_sha), refusals: Some(0), private_names: Some(0), status: "none" };
-        return record_and_answer("dry_run", &format!("dry-run passed for {} ({} files; nothing written); {}", &target_sha[..12], outcome.kept_files, harm1.line()), now_secs, json!({ "source": target_sha, "kept_files": outcome.kept_files, "harm1": harm1.to_json() }), dry_res, (0, Vec::new()), opts.as_json);
+        return record_and_answer("dry_run", &format!("dry-run passed for {} ({} files; nothing written); {}", &target_sha[..12], outcome.kept_files, harm1.line()), now_secs, json!({ "source": target_sha, "kept_files": outcome.kept_files, "harm1": harm1.to_json() }), dry_res, (0, Vec::new()), opts);
     }
 
     // Apply returns the commit it verified (including an already-exported tag). Never substitute
@@ -1234,11 +1315,12 @@ where
     cursor.last_file_count = outcome.kept_files;
     cursor.last_target = Some(repo_str.clone());
     cursor.last_refused_source = None;
+    cursor.last_refused_target = None;
     cursor.last_refused_at = None;
     cursor.last_refusals.clear();
     if let Err(e) = save_cursor(&state_dir, &cursor) {
         let err_res = ExportFollowResult { target: Some(&repo_str), export_main: exported_main, source_main: Some(&target_sha), refusals: Some(refusals), private_names, status: "refused" };
-        return record_and_answer("refused", &format!("export succeeded but saving cursor failed: {e}"), now_secs, json!({ "source": target_sha }), err_res, (1, vec![e]), opts.as_json);
+        return record_and_answer("refused", &format!("export succeeded but saving cursor failed: {e}"), now_secs, json!({ "source": target_sha }), err_res, (1, vec![e]), opts);
     }
 
     let done_result = ExportFollowResult {
@@ -1249,10 +1331,9 @@ where
         private_names,
         status: if outcome.written { "written" } else { "none" },
     };
-    // Naive-review second-pass contract (Gen3 fabd/exportfollow.py:591-603).
     let mut review = ReviewOutcome::not_run();
     if let Some(rcp) = receipt_path.as_deref() {
-        if let Err(hold) = canary_hold_check(estate, gen5_estate.as_deref(), &cfg, door_cfg, now_secs) {
+        if let Err(hold) = canary_hold_check(estate, follower_estate.as_deref(), &cfg, door_cfg, now_secs, hold_target) {
             return record_and_answer(
                 "exported",
                 &format!("exported {} into {repo_str}; {}; {hold}, so the review waits for it to close", &target_sha[..12], harm1.line()),
@@ -1260,7 +1341,7 @@ where
                 json!({ "harm1": harm1.to_json(), "source": target_sha, "commit": outcome.commit, "tag": outcome.tag, "kept_files": outcome.kept_files, "already_exported": outcome.already_exported, "memory_max_bytes": memory_max_bytes, "review": { "ran": false } }),
                 done_result,
                 (0, Vec::new()),
-                opts.as_json,
+                opts,
             );
         }
         review = run_naive_review(&release_dir, &repo_str, rcp, &target_sha, receipts_dir.as_deref(), &limits, now_secs);
@@ -1274,18 +1355,25 @@ where
         json!({ "harm1": harm1.to_json(), "source": target_sha, "commit": outcome.commit, "tag": outcome.tag, "kept_files": outcome.kept_files, "already_exported": outcome.already_exported, "memory_max_bytes": memory_max_bytes, "review": review.to_json(receipt_path.as_deref()) }),
         done_result,
         (rc, notes),
-        opts.as_json,
+        opts,
     )
 }
 
 /// Serve `fab release export follow [status] [--json]`.
-pub fn export_follow_status(global: &Path, estate: &Path, door_cfg: &DoorSettings, as_json: bool, now_secs: u64) -> CliAnswer {
+pub fn export_follow_status(
+    global: &Path,
+    estate: &Path,
+    door_cfg: &DoorSettings,
+    fab_home: Option<&Path>,
+    as_json: bool,
+    now_secs: u64,
+) -> CliAnswer {
     let cfg = match load_fleet_settings(global, now_secs) {
         Ok(c) => c,
         Err(why) => return CliAnswer::refuse(3, format!("fab export follow: UNKNOWN \u{2014} {why}")),
     };
-    let gen5_estate = resolve_gen5_estate(&cfg, global, estate, door_cfg);
-    let live = resolve_live_release(estate, gen5_estate.as_deref(), door_cfg).map(|l| l.sha);
+    let follower_estate = resolve_current_estate(&cfg, global, estate, door_cfg);
+    let live = resolve_live_release(estate, follower_estate.as_deref(), door_cfg).map(|l| l.sha);
     let cand = pinned_candidate(&cfg);
     let (target, noun) = match &cand {
         Some(c) => (Some(c.as_str()), "the pinned candidate"),
@@ -1294,7 +1382,7 @@ pub fn export_follow_status(global: &Path, estate: &Path, door_cfg: &DoorSetting
     let repo_str = expand_path(cfg.get("bones.goal.export_repo").and_then(Value::as_str).unwrap_or_default(), global);
     let have = (!repo_str.is_empty() && Path::new(&repo_str).is_dir()).then(|| export_source_sha(Path::new(&repo_str))).flatten();
     let current = matches!((have.as_deref(), target), (Some(h), Some(t)) if sha_matches(h, t));
-    let state_dir = fab_state_dir().unwrap_or_else(|| global.join(".state").join(STATE_SUBDIR));
+    let state_dir = fab_state_dir(fab_home).unwrap_or_else(|| global.join(".state").join(STATE_SUBDIR));
     let last_dec = match read_regular(&state_dir.join("last-decision.json")) {
         Ok(raw) => serde_json::from_slice::<Value>(&raw).ok(),
         Err(_) => None,

@@ -1,12 +1,7 @@
-//! A converge meld's ROUND PACK (gen3 parts/roundpack.py, owner 2026-11-23): one bounded, verbatim seed file every
-//! participant's fresh context reads whole. Built where the REVEAL is built and at the say that posts a new round's tip;
-//! `pack ROOM [--round N] [--winner SEAT] [--print]` rebuilds or prints it by hand. It holds, verbatim and in the order
-//! `meld.round_pack_order`: the problem (the seed), the owner's words, the winning take (typed CONTEST best lines), every
-//! other take and HOLD, the tip with its diff stat and the spans the takes cite by path:line (read with git in the caller's
-//! checkout or `meld.round_pack_repo`), and the fab receipts they cite. Over `meld.round_pack_max_tokens`, cited spans
-//! drop oldest citation first; takes, HOLDs and owner words never drop.
+//! A converge meld's ROUND PACK: one bounded, verbatim seed file every participant's fresh context reads whole.
 
 use super::*;
+use crate::citations::cites;
 use crate::gitread::git;
 use fleetd_infra::regex::Regex;
 
@@ -58,32 +53,6 @@ fn tipline() -> &'static Regex {
 fn receipt() -> &'static Regex {
     static CELL: OnceLock<Regex> = OnceLock::new();
     regex(&CELL, r"\b(?:job|rcpt)_[0-9a-f]{12,40}\b")
-}
-
-/// `_CITE` less its lookbehind, which `cites` applies: a path with a known extension, then `:` and its line items.
-fn cite() -> &'static Regex {
-    static CELL: OnceLock<Regex> = OnceLock::new();
-    static PATTERN: OnceLock<String> = OnceLock::new();
-    let item = r"\d+(?:\s*[–-]\s*\d+|ff)?";
-    let p = PATTERN.get_or_init(|| format!(r"((?:[\w.-]+/)*[\w-][\w.-]*\.(?:py|go|md|json|jsonl|js|mjs|ts|tsx|toml|sh|rs|ya?ml|txt|sql)):({item}(?:\s*,\s*{item})*)"));
-    regex(&CELL, p)
-}
-
-/// `_CITE.findall`: (path, spec) of each citation not preceded by a path character (`(?<![\w/.-])`).
-fn cites(text: &str) -> Vec<(String, String)> {
-    let re = cite();
-    let (mut out, mut at) = (Vec::new(), 0);
-    while at <= text.len() {
-        let Some(c) = re.captures_at(text, at) else { break };
-        let whole = c.get(0).expect("group 0");
-        if text[..whole.start()].chars().next_back().is_some_and(|ch| is_name_char(ch) || ch == '/') {
-            at = whole.start() + text[whole.start()..].chars().next().map_or(1, char::len_utf8);
-            continue;
-        }
-        out.push((c[1].to_string(), c[2].to_string()));
-        at = if whole.end() > whole.start() { whole.end() } else { whole.end() + 1 };
-    }
-    out
 }
 
 /// `_SHA.search`: the first run of exactly 40 lowercase hex.
@@ -565,7 +534,6 @@ impl Door<'_> {
     /// `_cwd`: the caller's checkout, when its client said one (an absolute path).
     pub(super) fn cwd(&self) -> Option<&str> { vstr(&self.client, "cwd").filter(|c| c.starts_with('/')) }
 
-    /// `_pack`: `pack ROOM [--round N] [--winner SEAT] [--repo PATH] [--print]`, by hand (gen3 ce667d6876ee).
     pub(super) fn pack(&self, args: Vec<String>) -> R<Answer> {
         let usage = || self.refuse("pack_usage", &[kv("via", &self.via)]);
         let tail = &args[1..];

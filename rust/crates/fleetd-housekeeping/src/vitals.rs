@@ -1,6 +1,3 @@
-//! Gen5 port of Gen3 `cli_vitals.rs` and `fleetd/vitals.py`:
-//! `fleet vitals collect [--dry] [--json] [--install-timer]`.
-//!
 //! Reads `fab nodes` / `fab capacity --json`, probes targets, updates
 //! `<state_root>/vitals-cores.json` under `LockGuard` on `<path>.lock`, and
 //! publishes the schema-1 vitals document to `vitals.path` unless another living
@@ -8,7 +5,6 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, Instant};
@@ -52,7 +48,6 @@ pub const USAGE: &str = concat!(
 const KNOWN_COLLECT_FLAGS: &[&str] = &["--dry", "--json", "--install-timer", "-h", "--help"];
 const FAB_COLUMNS: &[&str] = &["NODE", "UP", "CARGO", "LEAN", "FREE-GB", "ACCEPT?", "ROLES"];
 
-/// Settings for `fleet vitals`, defaulting to Gen3 `fleetd/defaults.d/vitals.json`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct VitalsSettings {
     pub collect: bool,
@@ -63,7 +58,6 @@ pub struct VitalsSettings {
     pub claim_file: String,
     pub probe_timeout_s: i64,
     pub excluded_fs_types: Vec<String>,
-    /// The argv the remote probe runs before `<host> sh -s` (gen3 probe_box's literal ssh -o BatchMode=yes -o ConnectTimeout=5).
     pub ssh_argv: Vec<String>,
     /// Fab node names that are this box (fab calls the node fabd runs beside `local`): read in process, one row.
     pub self_aliases: Vec<String>,
@@ -79,7 +73,6 @@ impl Default for VitalsSettings {
 }
 
 impl VitalsSettings {
-    /// gen3 fleetd/vitals.py's `home.setting` reads (catalog vitals.json; servicetier.slice from slice-limits.json).
     pub fn from_settings(s: &Settings) -> Self {
         Self {
             collect: s.bool(ON_KEY),
@@ -112,8 +105,34 @@ pub fn timestamp_age_s(text: &str, now_s: f64) -> Option<f64> {
     Some(now_s - ts.as_unix_f64())
 }
 
+#[cfg(target_os = "linux")]
 pub fn short_hostname() -> String {
-    let raw = fs::read_to_string("/proc/sys/kernel/hostname").unwrap_or_default();
+    let raw = fleetd_infra::fs::read_regular(Path::new("/proc/sys/kernel/hostname"))
+        .ok()
+        .and_then(|b| String::from_utf8(b).ok())
+        .unwrap_or_default();
+    let host = raw.trim().split('.').next().unwrap_or("");
+    if host.is_empty() {
+        "localhost".to_string()
+    } else {
+        host.to_string()
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn short_hostname() -> String {
+    let raw = std::env::var("HOSTNAME")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| {
+            std::process::Command::new("hostname")
+                .output()
+                .or_else(|_| std::process::Command::new("/bin/hostname").output())
+                .ok()
+                .filter(|o| o.status.success())
+                .and_then(|o| String::from_utf8(o.stdout).ok())
+        })
+        .unwrap_or_default();
     let host = raw.trim().split('.').next().unwrap_or("");
     if host.is_empty() {
         "localhost".to_string()
@@ -171,12 +190,38 @@ fn json_obj(v: Value) -> Map<String, Value> {
     }
 }
 
-/// Synthesize `fab_nodes` rows from `fab capacity --json` when `fab nodes` uses the modern column layout without `CARGO`.
-pub fn fab_nodes_from_capacity(capacity: &BTreeMap<String, Map<String, Value>>) -> Vec<Map<String, Value>> {
+/// fab's probe states for a box that answered ssh but not the probe in time: the box is up and stalled. UNREACHABLE
+/// (no connect), DOWN and SLEEPING are down.
+const STALLED_PROBE_STATES: [&str; 2] = ["NO_ANSWER", "LATE"];
+
+/// A fab node's liveness from fab's own reads: `state` from `fab capacity --json` (UP, LATE, NO_ANSWER, UNREACHABLE,
+/// DOWN, SLEEPING, MAINT, EXCLUDED) and `probe_state` from `fab nodes --json`, which a hold or an exclusion does not
+/// mask. Returns (up, stalled): stalled is fab's word for why an up node is slow (its probe did not answer in time, or
+/// fabd's stall reading), None for a calm or a down node.
+pub fn fab_liveness(cap: &Map<String, Value>, probe_state: Option<&str>) -> (bool, Option<String>) {
+    let state = cap.get("state").and_then(Value::as_str).unwrap_or("");
+    let observed = match state {
+        "MAINT" | "EXCLUDED" | "" => probe_state.unwrap_or(state),
+        s => s,
+    };
+    let stall_text = cap.get("stalled").and_then(Value::as_str).filter(|s| !s.trim().is_empty());
+    match observed {
+        "UP" => (true, stall_text.map(str::to_owned)),
+        s if STALLED_PROBE_STATES.contains(&s) => (true, Some(format!("fab's probe did not answer in time ({s})"))),
+        _ => (false, None),
+    }
+}
+
+/// Synthesize `fab_nodes` rows from `fab capacity --json` when `fab nodes` uses the modern column layout without `CARGO`;
+/// `probe_states` is `fab nodes --json`'s probe_state per node (parse_fab_probe_states).
+pub fn fab_nodes_from_capacity(
+    capacity: &BTreeMap<String, Map<String, Value>>,
+    probe_states: &BTreeMap<String, String>,
+) -> Vec<Map<String, Value>> {
     capacity.iter().map(|(host, cap)| {
         let held = cap.get("held").and_then(Value::as_bool).unwrap_or(false);
         let excluded = cap.get("excluded").and_then(Value::as_bool).unwrap_or(false);
-        let up = cap.get("state").and_then(Value::as_str) == Some("UP");
+        let (up, stalled) = fab_liveness(cap, probe_states.get(host).map(String::as_str));
         let roles = cap.get("roles").and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_str).collect::<Vec<_>>().join(",")).unwrap_or_default();
         let free_gb = cap.get("probe").and_then(|p| p.get("disk_mb")).and_then(Value::as_f64).map(|mb| format!("{:.0}", mb / 1024.0));
         json_obj(json!({
@@ -187,8 +232,47 @@ pub fn fab_nodes_from_capacity(capacity: &BTreeMap<String, Map<String, Value>>) 
             "free_gb": free_gb,
             "accept": if held || excluded || !up { "no" } else { "yes" },
             "roles": (!roles.is_empty()).then_some(roles),
+            "state": cap.get("state").cloned().unwrap_or(Value::Null),
+            "stalled": stalled,
         }))
     }).collect()
+}
+
+/// `fab nodes --json`'s probe_state per node; empty when the text is no JSON array.
+pub fn parse_fab_probe_states(text: &str) -> BTreeMap<String, String> {
+    let Ok(Value::Array(rows)) = serde_json::from_str::<Value>(text) else { return BTreeMap::new() };
+    rows.iter()
+        .filter_map(Value::as_object)
+        .filter_map(|r| {
+            let host = r.get("host").or_else(|| r.get("node")).and_then(Value::as_str).filter(|s| !s.is_empty())?;
+            Some((host.to_owned(), r.get("probe_state").and_then(Value::as_str)?.to_owned()))
+        })
+        .collect()
+}
+
+/// The fleet's fab queue from `fab capacity --json`: every job accepted and not yet running. fabd's `placement`
+/// counts every project's waiting jobs whoever reads (queued unplaced + pin_waiting + hard_pinned), while its `queued`
+/// list holds only the jobs the reader's binding may read, so the list is the answer only when the counts are absent
+/// (an older fab), and then says its scope. Empty when the text carries neither.
+pub fn parse_fab_queue(text: &str) -> Map<String, Value> {
+    let Ok(Value::Object(doc)) = serde_json::from_str::<Value>(text) else { return Map::new() };
+    if let Some(p) = doc.get("placement").and_then(Value::as_object).filter(|p| p.get("queued").is_some_and(Value::is_u64)) {
+        let n = |k: &str| p.get(k).and_then(Value::as_u64).unwrap_or(0);
+        return json_obj(json!({
+            "queued": n("queued") + n("pin_waiting") + n("hard_pinned"),
+            "unplaced": n("queued"), "pin_waiting": n("pin_waiting"), "hard_pinned": n("hard_pinned"),
+            "placed": p.get("placed").cloned().unwrap_or(Value::Null),
+            "oldest_wait_s": p.get("oldest_wait_s").cloned().unwrap_or(Value::Null),
+            "scope": "all",
+        }));
+    }
+    match doc.get("queued").and_then(Value::as_array) {
+        Some(rows) => json_obj(json!({
+            "queued": rows.len(),
+            "scope": doc.get("scope").and_then(Value::as_str).unwrap_or("granted"),
+        })),
+        None => Map::new(),
+    }
 }
 
 fn payload_from_capacity(cap: &Map<String, Value>) -> Map<String, Value> {
@@ -225,11 +309,14 @@ pub fn fetch_fab_snapshot(settings: &VitalsSettings) -> FabSnapshot {
     let (nrc, nout, _) = run_bounded_env(&fab, &["nodes", "--json"], None, timeout, fab_home.as_deref());
     let (crc, cout, _) = run_bounded_env(&fab, &["capacity", "--json"], None, timeout, fab_home.as_deref());
     let capacity = if crc == 0 { parse_fab_capacity(&cout) } else { BTreeMap::new() };
-    // A fab that answers `nodes --json` names each node's build storage; an older fab's table is read as before.
+    let queue = if crc == 0 { parse_fab_queue(&cout) } else { Map::new() };
+    // A fab that answers `nodes --json` names each node's build storage and probe state; an older fab's table is read as
+    // before.
     let hot = if nrc == 0 { parse_fab_hot(&nout) } else { None };
+    let probe_states = if nrc == 0 { parse_fab_probe_states(&nout) } else { BTreeMap::new() };
     let mut nodes = if nrc == 0 && hot.is_none() { parse_fab_nodes(&nout) } else { Vec::new() };
-    if nodes.is_empty() && !capacity.is_empty() { nodes = fab_nodes_from_capacity(&capacity); }
-    FabSnapshot { nodes, capacity, hot: hot.unwrap_or_default() }.alias_self(&settings.self_aliases, &short_hostname())
+    if nodes.is_empty() && !capacity.is_empty() { nodes = fab_nodes_from_capacity(&capacity, &probe_states); }
+    FabSnapshot { nodes, capacity, hot: hot.unwrap_or_default(), queue }.alias_self(&settings.self_aliases, &short_hostname())
 }
 
 /// `vitals.py` `parse_fab_nodes(text)`.
@@ -629,7 +716,8 @@ pub fn apply_cores(
 
 /// `vitals.py` `holder(path, setting, now)` — yields if another living producer wrote the file.
 pub fn holder(path: &Path, stale_after_s: i64, now_s: f64) -> Option<String> {
-    let raw = fs::read_to_string(path).ok()?;
+    let bytes = fleetd_infra::fs::read_regular(path).ok()?;
+    let raw = String::from_utf8(bytes).ok()?;
     let Value::Object(doc) = serde_json::from_str::<Value>(&raw).ok()? else {
         return None;
     };
@@ -650,8 +738,18 @@ pub fn holder(path: &Path, stale_after_s: i64, now_s: f64) -> Option<String> {
 
 /// `vitals.py` `load_maintenance(now, fab_home)`.
 pub fn load_maintenance(now_s: i64, fab_home: &Path) -> BTreeMap<String, Value> {
-    let root = match std::env::var("FAB_MAINT_DIR") {
-        Ok(v) if !v.is_empty() => PathBuf::from(v),
+    let env_dir = std::env::var("FAB_MAINT_DIR").ok();
+    load_maintenance_with_override(now_s, fab_home, env_dir.as_deref())
+}
+
+/// [`load_maintenance`] with an explicit `FAB_MAINT_DIR` override instead of reading process env.
+pub fn load_maintenance_with_override(
+    now_s: i64,
+    fab_home: &Path,
+    maint_dir_override: Option<&str>,
+) -> BTreeMap<String, Value> {
+    let root = match maint_dir_override {
+        Some(v) if !v.is_empty() => PathBuf::from(v),
         _ => fab_home.join("fab-maint"),
     };
     let mut out = BTreeMap::new();
@@ -746,9 +844,6 @@ pub fn apply_payload(node: &mut Map<String, Value>, payload: &Map<String, Value>
 }
 
 
-// ---------------------------------------------------------------------------
-// One box's own reading: gen3 fleetd/vitals_probe.py, which gen3 feeds to `python3 -` on the box and gen5 runs in process.
-// ---------------------------------------------------------------------------
 
 /// vitals_probe.py PSEUDO_FS: filesystem types that are no disk.
 const PSEUDO_FS: [&str; 15] = [
@@ -761,9 +856,9 @@ const FUSE_PREFIX: &str = "fuse.";
 const PROBE_READ_BYTES: usize = 65_536;
 
 fn read_bounded(path: &Path, limit: usize) -> String {
-    let Ok(file) = fs::File::open(path) else { return String::new() };
-    let mut buf = Vec::new();
-    let _ = file.take(limit as u64).read_to_end(&mut buf);
+    let Ok(buf) = fleetd_infra::fs::read_head(path, limit as u64) else {
+        return String::new();
+    };
     String::from_utf8_lossy(&buf).into_owned()
 }
 
@@ -820,9 +915,7 @@ fn skipping(types: &[String], fstype: &str) -> bool {
     types.contains(&low) || low.starts_with(FUSE_PREFIX)
 }
 
-/// vitals_probe.py `disks`: every real filesystem from ONE `df` (the root first), plus each excluded mount named but not
-/// measured. `df_out` is `df -B1 -T -P -x TYPE...`'s stdout; a mount reads read-only from its table options (gen3 asks
-/// statvfs for the same ST_RDONLY flag).
+/// vitals_probe.py `disks`: every real filesystem from ONE `df` (the root first), plus each excluded mount named but not measured.
 pub fn disks(hot_base: &str, types: &[String], table: &[(String, String, String, String)], df_out: &str) -> Vec<Value> {
     let mut out: Vec<Map<String, Value>> = Vec::new();
     let mut seen: BTreeSet<(String, String)> = BTreeSet::new();
@@ -1027,7 +1120,7 @@ const SMI_QUERY: [&str; 3] =
 pub fn probe_local_box(settings: &VitalsSettings) -> Map<String, Value> {
     let home = std::env::var("HOME").unwrap_or_default();
     let hot_base = std::env::var("FAB_HOT_BASE").ok().filter(|s| !s.is_empty()).unwrap_or_else(|| format!("{home}/fab"));
-    let mounts = read_bounded(Path::new("/proc/mounts"), PROBE_READ_BYTES * 4);
+    let mounts = read_bounded(Path::new("/proc/self/mounts"), PROBE_READ_BYTES * 4);
     let types = excluded_types(&settings.excluded_fs_types, &mount_table(&mounts));
     let reading = BoxReading {
         hot_base,
@@ -1057,10 +1150,6 @@ fn sh_quote(word: &str) -> String {
     format!("'{}'", word.replace('\'', "'\\''"))
 }
 
-/// The probe's script, fed to `sh -s` on the box (gen3 fed vitals_probe.py to `python3 -` the same way): one section per
-/// read, each child bounded by `timeout` where the box has it. A third of vitals.probe_timeout_s per child leaves df and
-/// nvidia-smi together inside the whole ssh's bound, with the rest for the connect. Every `fuse.*` type the box's own
-/// mount table carries is excluded by name besides the setting's list, as probe_local_box does.
 pub fn remote_probe_script(settings: &VitalsSettings) -> String {
     let child_s = (settings.probe_timeout_s / 3).max(1);
     let named: Vec<String> = settings
@@ -1150,10 +1239,6 @@ fn probe_error(why: String) -> Map<String, Value> {
     json_obj(json!({ "probe_error": why }))
 }
 
-/// Another box's whole reading over ONE ssh (gen3 vitals.py `probe_box`): `vitals.ssh_argv` + host + `sh -s`, the
-/// probe script on its stdin, vitals.probe_timeout_s its whole bound. A box that does not answer gives
-/// `{"probe_error": why}` and one that outruns the bound `{"probe_timeout_s": n}`; collect_with fills either from
-/// `fab capacity` and says why on the node.
 pub fn probe_remote_box_with(settings: &VitalsSettings, host: &str, run: RemoteRun) -> Map<String, Value> {
     if host.is_empty() || host.starts_with('-') || host.chars().any(|c| c.is_whitespace() || c.is_control()) {
         return probe_error(format!("not probed: {host:?} is no ssh host name"));
@@ -1195,6 +1280,8 @@ pub struct FabSnapshot {
     /// Each node's build storage as `fab nodes --json` names it (`hot.path`, else `hot_dir`, else `node_root`): absolute,
     /// or relative to the box's $HOME (`fabd-rb/hot`). A box fab names none for keeps FAB_HOT_BASE, else $HOME/fab.
     pub hot: BTreeMap<String, String>,
+    /// The fleet's fab queue (parse_fab_queue); the document's `fab_queue`.
+    pub queue: Map<String, Value>,
 }
 
 impl FabSnapshot {
@@ -1287,6 +1374,7 @@ where
         nodes: fab_nodes,
         capacity,
         hot,
+        queue,
     } = fab;
     let me = short_hostname();
     let fab_hosts: BTreeSet<String> = fab_nodes
@@ -1318,8 +1406,6 @@ where
     if !fab_hosts.contains(&me) {
         targets.push(me.clone());
     }
-    // Every box at once, one thread each (gen3 collect's ThreadPoolExecutor): a pass costs the slowest box's bound,
-    // never the sum of them.
     let probe = &probe;
     let answers: Vec<(String, Map<String, Value>)> = std::thread::scope(|scope| {
         let running: Vec<_> = targets.into_iter().map(|host| { let h = host.clone(); (host, scope.spawn(move || probe(&h))) }).collect();
@@ -1349,6 +1435,7 @@ where
         node.insert("fab_accept".into(), json!(row.get("accept").and_then(Value::as_str).unwrap_or("?")));
         node.insert("fab_free_gb".into(), json!(row.get("free_gb").and_then(Value::as_str).unwrap_or("?")));
         node.insert("reachable".into(), row.get("up").cloned().unwrap_or(Value::Bool(false)));
+        node.insert("fab_stalled".into(), row.get("stalled").cloned().unwrap_or(Value::Null));
         if node.get("role").and_then(Value::as_str).unwrap_or("").is_empty() { node.insert("role".into(), Value::String(roles)); }
         if let Some(p) = payloads.get(&host) {
             row.insert("disks".into(), p.get("disks").cloned().unwrap_or_else(|| Value::Array(Vec::new())));
@@ -1407,6 +1494,9 @@ where
         "devices_registry": "",
         "devices_count": 0,
     }));
+    if !queue.is_empty() {
+        doc.insert("fab_queue".into(), Value::Object(queue));
+    }
     if !fab_nodes_out.is_empty() {
         doc.insert("fab_generated".into(), Value::String(epoch_ts(now_s)));
         if let Some(err) = cores_err { doc.insert("fab_cores_error".into(), Value::String(err)); }
@@ -1521,14 +1611,12 @@ where
     }
 }
 
-/// gen3 vitals.py install_timer's systemctl: None when it is not on PATH, else (rc, stderr), bounded by `timeout_s`.
 pub fn systemctl(args: &[&str], timeout_s: i64) -> Option<(i32, String)> {
     let bin = which_bin("systemctl")?;
     let (rc, _out, err) = run_bounded(bin.to_str()?, args, None, Duration::from_secs(timeout_s.max(1) as u64));
     Some((rc, err))
 }
 
-/// CLI entrypoint matching Gen3 `vitals.py` `serve` and `cli_vitals.rs` `serve`.
 pub fn serve_cli<P, R>(
     settings: &VitalsSettings,
     state_root: &Path,
@@ -1649,7 +1737,7 @@ mod audit18_fail_open_state_tests {
 
     #[test]
     fn audit18_apply_cores_refuses_corrupt_state_overwrite() {
-        let dir = std::env::temp_dir().join(format!("gen5-audit18-vitals-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("current-audit18-vitals-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let path = cores_state_path(&dir);
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();

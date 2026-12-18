@@ -1,15 +1,3 @@
-//! `KEEP-WHOLE` from Gen3 `rust/crates/fleetd-hooks/src/store/jit.rs` (`b0f0e5a84707`).
-//!
-//! The JIT lane a prompt resolves against, held between prompts (`whisper-gather`'s store read):
-//!   - a held lane is keyed by what it was built FROM, never by who asked: the store content (every non-empty
-//!     walked root's `StoreRoot` and `FileSig`s, plus `local-names.json`) and the lane's `View` of it (all rows,
-//!     one project's own rows, or no project's). Projects reading one store share one lane, and a store change
-//!     rebuilds it once;
-//!   - LRU capacity = `store.held_lenses` (named default `DEFAULT_HELD_LENSES`, 8);
-//!   - `FileSig(path, len, mtime_ns, ino)` checked on every prompt (walk stays per prompt, parse does not);
-//!   - `valid_until` horizon: earliest `valid_until` ahead among rows forces rebuild at/past expiry;
-//!   - `RACY_S = 2.0s` fresh-write no-cache guard: files modified within 2s are used once and not held;
-//!   - Lock-free walk and build: mutex is held only during lookup/insert.
 
 use crate::store_model::{
     host_generic_words, scoped_roots, Generic, StoreEntry, StoreRoot,
@@ -22,8 +10,6 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
-/// Named default for `fleetd.stat_racy_s` (gen3 fleetd.json): a signature whose newest change is this recent
-/// is not held (filesystem clock granularity guard).
 pub const RACY_S: f64 = 2.0;
 
 /// The racy window in seconds: `fleetd.stat_racy_s`, else `RACY_S`.
@@ -42,7 +28,6 @@ pub fn held_lenses(state_root: &Path) -> usize {
         .filter(|n| (1..=64).contains(n))
         .unwrap_or(DEFAULT_HELD_LENSES)
 }
-/// Default prompt resolution result cap (gen3 live value: 4).
 pub const DEFAULT_RESOLVE_CAP: usize = 4;
 
 /// Prompt resolution result cap: `store.resolve_prompt_cap`, else the catalog default 4.
@@ -239,8 +224,6 @@ impl View {
 }
 
 /// A held lane's key: the `state_root` whose cap bounds it, the content it was built from, and its view of it.
-/// The `state_root` is in the key so `held()` is partitioned per root: one root filling its own `store.held_lenses`
-/// evicts only its own lanes, never a sibling root's held lane (task/13953).
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 struct Key {
     state_root: PathBuf,
@@ -281,15 +264,20 @@ impl Held {
     }
 }
 
-/// Bounded stat-keyed cache of parsed store markdown entries shared across lenses and rebuilds.
 const PARSED_FILE_CACHE_MAX: usize = 8192;
 
 type ParsedFileKey = (ExactFileSig, &'static str, String);
+
+/// Maximum distinct `state_root` partitions retained in [`PARSED_FILES`].
+const PARSED_FILE_ROOTS_MAX: usize = 64;
+/// Maximum distinct `state_root` entries retained in [`STATS`].
+const STATS_ROOTS_MAX: usize = 256;
 
 #[derive(Default)]
 struct ParsedFileCache {
     map: HashMap<ParsedFileKey, (u64, Option<Arc<StoreEntry>>)>,
     clock: u64,
+    last_used: u64,
 }
 
 impl ParsedFileCache {
@@ -301,6 +289,22 @@ impl ParsedFileCache {
         self.clock = self.clock.wrapping_add(1);
         self.clock
     }
+
+    /// Insert `key` under this root's own cap, dropping the oldest quarter of THIS root's entries when
+    /// full (a sibling root's entries are never collateral: the cap is per-root).
+    fn insert(&mut self, key: ParsedFileKey, tick: u64, entry: Option<Arc<StoreEntry>>) {
+        if self.map.len() >= PARSED_FILE_CACHE_MAX && !self.map.contains_key(&key) {
+            // Drop the oldest 25% in one pass when full so repeated inserts never scan O(N) every call.
+            let drop_n = (PARSED_FILE_CACHE_MAX / 4).max(1);
+            let mut by_age: Vec<(u64, ParsedFileKey)> =
+                self.map.iter().map(|(k, (u, _))| (*u, k.clone())).collect();
+            by_age.sort_unstable_by_key(|(u, _)| *u);
+            for (_, old_key) in by_age.into_iter().take(drop_n) {
+                self.map.remove(&old_key);
+            }
+        }
+        self.map.insert(key, (tick, entry));
+    }
 }
 
 fn lock_cell<T: Default>(cell: &'static OnceLock<Mutex<T>>) -> std::sync::MutexGuard<'static, T> {
@@ -309,19 +313,30 @@ fn lock_cell<T: Default>(cell: &'static OnceLock<Mutex<T>>) -> std::sync::MutexG
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
-static PARSED_FILES: OnceLock<Mutex<ParsedFileCache>> = OnceLock::new();
+#[derive(Default)]
+struct ParsedFileRoots {
+    clock: u64,
+    roots: HashMap<PathBuf, ParsedFileCache>,
+}
 
-fn parsed_files() -> std::sync::MutexGuard<'static, ParsedFileCache> {
+static PARSED_FILES: OnceLock<Mutex<ParsedFileRoots>> = OnceLock::new();
+
+fn parsed_files() -> std::sync::MutexGuard<'static, ParsedFileRoots> {
     lock_cell(&PARSED_FILES)
 }
 
-/// Look up a settled parsed store entry by `(ExactFileSig, root.name, root.scope)`.
+/// Look up a settled parsed store entry for `state_root` by `(ExactFileSig, root.name, root.scope)`.
 pub(crate) fn lookup_parsed_file(
+    state_root: &Path,
     sig: &FileSig,
     root: &StoreRoot,
 ) -> Option<Option<Arc<StoreEntry>>> {
     let key = ParsedFileCache::key(sig, root);
-    let mut cache = parsed_files();
+    let mut caches = parsed_files();
+    let outer_tick = caches.clock.wrapping_add(1);
+    caches.clock = outer_tick;
+    let cache = caches.roots.get_mut(state_root)?;
+    cache.last_used = outer_tick;
     let tick = cache.tick();
     cache.map.get_mut(&key).map(|(used, entry)| {
         *used = tick;
@@ -329,8 +344,10 @@ pub(crate) fn lookup_parsed_file(
     })
 }
 
-/// Cache a cleanly-read, settled parsed store entry (never caches unread/error files or racy writes).
+/// Cache a cleanly-read, settled parsed store entry under `state_root`'s own cap (never caches
+/// unread/error files or racy writes).
 pub(crate) fn store_parsed_file(
+    state_root: &Path,
     sig: &FileSig,
     root: &StoreRoot,
     entry: Option<Arc<StoreEntry>>,
@@ -341,19 +358,25 @@ pub(crate) fn store_parsed_file(
         return;
     }
     let key = ParsedFileCache::key(sig, root);
-    let mut cache = parsed_files();
-    let tick = cache.tick();
-    if cache.map.len() >= PARSED_FILE_CACHE_MAX && !cache.map.contains_key(&key) {
-        // Drop the oldest 25% in one pass when full so repeated inserts never scan O(N) every call.
-        let drop_n = (PARSED_FILE_CACHE_MAX / 4).max(1);
-        let mut by_age: Vec<(u64, ParsedFileKey)> =
-            cache.map.iter().map(|(k, (u, _))| (*u, k.clone())).collect();
+    let mut caches = parsed_files();
+    let outer_tick = caches.clock.wrapping_add(1);
+    caches.clock = outer_tick;
+    if caches.roots.len() >= PARSED_FILE_ROOTS_MAX && !caches.roots.contains_key(state_root) {
+        let drop_n = (PARSED_FILE_ROOTS_MAX / 4).max(1);
+        let mut by_age: Vec<(u64, PathBuf)> = caches
+            .roots
+            .iter()
+            .map(|(k, v)| (v.last_used, k.clone()))
+            .collect();
         by_age.sort_unstable_by_key(|(u, _)| *u);
-        for (_, old_key) in by_age.into_iter().take(drop_n) {
-            cache.map.remove(&old_key);
+        for (_, old_root) in by_age.into_iter().take(drop_n) {
+            caches.roots.remove(&old_root);
         }
     }
-    cache.map.insert(key, (tick, entry));
+    let cache = caches.roots.entry(state_root.to_path_buf()).or_default();
+    cache.last_used = outer_tick;
+    let tick = cache.tick();
+    cache.insert(key, tick, entry);
 }
 
 /// Lock-free O(1) heap-census snapshot of the held JIT lenses (`store_jit::HELD`).
@@ -418,7 +441,6 @@ fn held() -> std::sync::MutexGuard<'static, HashMap<Key, Held>> {
 pub struct WarmStats {
     pub hits: u64,
     pub builds: u64,
-    /// Entry files parsed over every build (gen3 `Owner.parses`).
     pub parses: u64,
     pub warmups: u64,
     pub lenses_warmed: usize,
@@ -431,25 +453,51 @@ pub struct WarmReport {
     pub total_candidates: usize,
 }
 
-fn stats_map() -> std::sync::MutexGuard<'static, HashMap<PathBuf, WarmStats>> {
-    static STATS: OnceLock<Mutex<HashMap<PathBuf, WarmStats>>> = OnceLock::new();
+#[derive(Default)]
+struct StatsRoots {
+    clock: u64,
+    roots: HashMap<PathBuf, (u64, WarmStats)>,
+}
+
+static STATS: OnceLock<Mutex<StatsRoots>> = OnceLock::new();
+
+fn stats_map() -> std::sync::MutexGuard<'static, StatsRoots> {
     lock_cell(&STATS)
+}
+
+fn update_stats(state_root: &Path, update: impl FnOnce(&mut WarmStats)) {
+    let mut map = stats_map();
+    let tick = map.clock.wrapping_add(1);
+    map.clock = tick;
+    if map.roots.len() >= STATS_ROOTS_MAX && !map.roots.contains_key(state_root) {
+        let drop_n = (STATS_ROOTS_MAX / 4).max(1);
+        let mut by_age: Vec<(u64, PathBuf)> = map
+            .roots
+            .iter()
+            .map(|(k, &(u, _))| (u, k.clone()))
+            .collect();
+        by_age.sort_unstable_by_key(|(u, _)| *u);
+        for (_, old_root) in by_age.into_iter().take(drop_n) {
+            map.roots.remove(&old_root);
+        }
+    }
+    let entry = map
+        .roots
+        .entry(state_root.to_path_buf())
+        .or_insert((tick, WarmStats::default()));
+    entry.0 = tick;
+    update(&mut entry.1);
 }
 
 /// Current warm/cold telemetry for `state_root`.
 pub fn stats_for(state_root: &Path) -> WarmStats {
     stats_map()
+        .roots
         .get(state_root)
-        .copied()
+        .map(|(_, s)| *s)
         .unwrap_or_default()
 }
 
-/// What `hook.stats` answers as `rules` for `state_root`'s store, in gen3's key shape (fleetd/hooks/store/owner.py
-/// `Owner.stats`: generation, parses, rebuilds, entries, watches, events). gen3's owner holds the store parsed under an
-/// inotify watch per directory and moves `generation` when a root's map changes; this lane holds it parsed under a stat
-/// walk per prompt and rebuilds only when a signature moved, so a build IS a changed map: `generation` and `rebuilds`
-/// both count builds, `entries` counts the rows of the lenses held now, and `watches` 0 with `events` false say,
-/// truthfully, that no inotify watch is placed.
 pub fn owner_stats(state_root: &Path) -> serde_json::Value {
     let stats = stats_for(state_root);
     let snap = held_snapshot();
@@ -483,12 +531,8 @@ pub fn clear_cache() {
     guard.shrink_to_fit();
     sync_held_snapshot(&guard);
     drop(guard);
-    {
-        let mut pcache = parsed_files();
-        pcache.map.clear();
-        pcache.map.shrink_to_fit();
-    }
-    stats_map().clear();
+    parsed_files().roots.clear();
+    stats_map().roots.clear();
 }
 
 /// Discover sibling project store directories under `<fleet_home>/<project>/` when `state_root`
@@ -557,10 +601,10 @@ pub fn warm(state_root: &Path, projects: &[String], now: f64) -> WarmReport {
         }
     }
 
-    let mut map = stats_map();
-    let entry = map.entry(state_root.to_path_buf()).or_default();
-    entry.warmups += 1;
-    entry.lenses_warmed = lenses_warmed;
+    update_stats(state_root, |entry| {
+        entry.warmups += 1;
+        entry.lenses_warmed = lenses_warmed;
+    });
 
     WarmReport { lenses_warmed, total_candidates }
 }
@@ -631,10 +675,9 @@ fn lane_read_inner(state_root: &Path, project: Option<&str>, now: f64, strict: b
                     sync_held_snapshot(&guard);
                 }
                 drop(guard);
-                stats_map()
-                    .entry(state_root.to_path_buf())
-                    .or_default()
-                    .hits += 1;
+                update_stats(state_root, |entry| {
+                    entry.hits += 1;
+                });
                 return read;
             }
         }
@@ -642,7 +685,7 @@ fn lane_read_inner(state_root: &Path, project: Option<&str>, now: f64, strict: b
 
     // Lock-free walk/parse/build, reusing settled Arc<StoreEntry> across lenses and 1-file edits.
     let racy = racy_s(state_root);
-    let read = crate::store_model::rows_of_read_shared(&roots, &files, racy, now);
+    let read = crate::store_model::rows_of_read_shared(state_root, &roots, &files, racy, now);
     let unread = unread.into_iter().chain(read.unread).collect::<Vec<_>>();
     let rows = &read.rows;
     let owners: BTreeSet<String> = rows
@@ -655,12 +698,10 @@ fn lane_read_inner(state_root: &Path, project: Option<&str>, now: f64, strict: b
     let generic = Generic::new(&host_generic_words(state_root));
     let built = Arc::new(store_resolve::Lane::from_shared(&read.rows, project, &generic, now));
     let until = next_expiry_shared(&read.rows, now);
-    {
-        let mut map = stats_map();
-        let entry = map.entry(state_root.to_path_buf()).or_default();
+    update_stats(state_root, |entry| {
         entry.builds += 1;
         entry.parses += read.parsed as u64;
-    }
+    });
 
     let wall = time::now();
     if !read.unverified
@@ -689,8 +730,6 @@ fn lane_read_inner(state_root: &Path, project: Option<&str>, now: f64, strict: b
             view,
         };
         release(&mut guard, &lens, &key);
-        // The cap is this root's own: evict only this root's stalest lanes, so a sibling root's held lane is its
-        // own and never collateral (task/13953). The lane being inserted counts against the cap.
         while guard
             .iter()
             .filter(|(k, _)| k.state_root == state_root)
@@ -827,7 +866,8 @@ fn next_expiry_shared(rows: &[Arc<StoreEntry>], now: f64) -> f64 {
 }
 
 /// The resolved store lanes held per lens (store root, scope), from the lock-free snapshot each change to the held map
-/// writes ([`held_snapshot`]), plus the bounded parsed-file cache (`PARSED_FILES`), read non-blocking.
+/// writes ([`held_snapshot`]), plus the bounded parsed-file caches (`PARSED_FILES`, one per `state_root`, summed),
+/// read non-blocking.
 pub(crate) fn census() -> Vec<fleetd_infra::heap::Reading> {
     let s = held_snapshot();
     let lanes = fleetd_infra::heap::Reading::new("store.jit.lanes", "store_jit.rs:HELD", "store.held_lenses")
@@ -839,32 +879,58 @@ pub(crate) fn census() -> Vec<fleetd_infra::heap::Reading> {
         "PARSED_FILE_CACHE_MAX",
     )
     .bound(PARSED_FILE_CACHE_MAX);
+    // The parsed-file cache is partitioned per `state_root`; the census reports the sum across roots.
     let parsed = match PARSED_FILES.get() {
-        Some(lock) => parsed_base.read(lock, |r, cache| {
+        Some(lock) => parsed_base.read(lock, |r, caches| {
             fleetd_infra::heap::take_sampled();
-            let table_bytes = cache.map.capacity().saturating_mul(
-                std::mem::size_of::<(ParsedFileKey, (u64, Option<Arc<StoreEntry>>))>() + 1,
-            );
-            let items_bytes = fleetd_infra::heap::sampled(
-                cache.map.len(),
-                cache.map.iter(),
-                |(((path, _), _, scope), (_, entry))| {
-                    let entry_b = entry.as_ref().map_or(0, |e| {
-                        (2 * std::mem::size_of::<usize>())
-                            .saturating_add(std::mem::size_of::<StoreEntry>())
-                            .saturating_add(e.heap_bytes())
-                    });
-                    path.capacity()
-                        .saturating_add(scope.capacity())
-                        .saturating_add(entry_b)
-                },
-            );
-            r.entries(cache.map.len())
-                .bytes(table_bytes.saturating_add(items_bytes) as u64)
+            let entry_size =
+                std::mem::size_of::<(ParsedFileKey, (u64, Option<Arc<StoreEntry>>))>() + 1;
+            let mut entries = 0usize;
+            let mut bytes = 0u64;
+            for cache in caches.roots.values() {
+                let table_bytes = cache.map.capacity().saturating_mul(entry_size) as u64;
+                let items_bytes = fleetd_infra::heap::sampled(
+                    cache.map.len(),
+                    cache.map.iter(),
+                    |(((path, _), _, scope), (_, entry))| {
+                        let entry_b = entry.as_ref().map_or(0, |e| {
+                            (2 * std::mem::size_of::<usize>())
+                                .saturating_add(std::mem::size_of::<StoreEntry>())
+                                .saturating_add(e.heap_bytes())
+                        });
+                        path.capacity()
+                            .saturating_add(scope.capacity())
+                            .saturating_add(entry_b)
+                    },
+                );
+                entries = entries.saturating_add(cache.map.len());
+                bytes = bytes.saturating_add(table_bytes).saturating_add(items_bytes as u64);
+            }
+            r.entries(entries).bytes(bytes)
         }),
         None => parsed_base.entries(0).bytes(0),
     };
-    vec![lanes, parsed]
+    let parsed_roots_base = fleetd_infra::heap::Reading::new(
+        "store.jit.parsed_roots",
+        "store_jit.rs:PARSED_FILES",
+        "PARSED_FILE_ROOTS_MAX",
+    )
+    .bound(PARSED_FILE_ROOTS_MAX);
+    let parsed_roots = match PARSED_FILES.get() {
+        Some(lock) => parsed_roots_base.read(lock, |r, caches| r.entries(caches.roots.len())),
+        None => parsed_roots_base.entries(0),
+    };
+    let stats_roots_base = fleetd_infra::heap::Reading::new(
+        "store.jit.stats_roots",
+        "store_jit.rs:STATS",
+        "STATS_ROOTS_MAX",
+    )
+    .bound(STATS_ROOTS_MAX);
+    let stats_roots = match STATS.get() {
+        Some(lock) => stats_roots_base.read(lock, |r, stats| r.entries(stats.roots.len())),
+        None => stats_roots_base.entries(0),
+    };
+    vec![lanes, parsed, parsed_roots, stats_roots]
 }
 
 #[cfg(test)]
@@ -874,7 +940,7 @@ mod tests {
 
     fn root(tag: &str) -> (PathBuf, PathBuf) {
         let home = std::env::temp_dir()
-            .join(format!("gen5-jit-lane-{tag}-{}", std::process::id()))
+            .join(format!("current-jit-lane-{tag}-{}", std::process::id()))
             .join("home");
         let _ = fs::remove_dir_all(&home);
         let state_root = home.join(".fleet").join("_global");
@@ -1089,8 +1155,6 @@ mod tests {
         let _ = fs::remove_dir_all(fleet_home.parent().unwrap());
     }
 
-    /// task/13953: `store.held_lenses` is a per-`state_root` cap. One root filling its own cap past its own
-    /// bound must evict only its own lanes: a lane another `state_root` holds is its own, never collateral.
     #[test]
     fn one_states_roots_lanes_never_evict_another_states_root_held_lane() {
         let (root_a, premises_a) = root("per-root-a");
@@ -1320,7 +1384,7 @@ mod tests {
         );
         let shared = held()
             .keys()
-            .filter(|k| k.content.state_root == state_root)
+            .filter(|k| k.state_root == state_root)
             .count();
         assert_eq!(shared, 1, "two projects over one store hold {shared} lanes");
 
@@ -1336,7 +1400,7 @@ mod tests {
         );
         let after = held()
             .keys()
-            .filter(|k| k.content.state_root == state_root)
+            .filter(|k| k.state_root == state_root)
             .count();
         assert_eq!(after, 1, "the lane of the store before the change is still held");
 

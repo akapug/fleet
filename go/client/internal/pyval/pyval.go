@@ -1,8 +1,8 @@
-// Package pyval holds decoded JSON values the way Python's json module and str()/repr() hold and print them, for the
-// compiled clients' ports of Python readers whose output must stay byte for byte (fabc's gate reads,
+// Package pyval holds decoded JSON values the way Python's json module and str()/repr() hold and print them, for
+// the compiled clients' ports of Python readers whose output must stay byte for byte (fabc's gate reads,
 // client/cmd/fabc/gateread.go; the fleet front's land reads, client/cmd/fleet/landread.go). Moved whole from
-// gateread.go, where it was written for the gate ledger (12-02), so the second port reads through the same values
-// instead of a copy.
+// gateread.go, where it was written for the gate ledger, so the second port reads through the same values instead
+// of a copy.
 package pyval
 
 import (

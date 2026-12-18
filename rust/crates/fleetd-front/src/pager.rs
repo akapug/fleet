@@ -1,10 +1,3 @@
-//! Pages: a list answer bigger than one page leaves the front as pages its client follows (client/PROTOCOL.md "Pages",
-//! gen3 fleetd/pager.py). A route names the data member its text streams in (the table's `pages`: "stdout" for an
-//! {stdout, stderr, exit} answer, "lines" for a {lines, notes, rc} one), and a client that follows pages says
-//! `"pages": true`. An answer that fits one page goes out as it is. A bigger one goes out as {page, next_cursor}: the
-//! start of the text (`lines` as "line\n" each) and a single-use cursor the same caller redeems with page.next. The last
-//! page says `next_cursor: null` and carries `rest`, the answer with its streamed member emptied. The pages joined are
-//! the text byte for byte. The answer is computed once; the front holds its text, never the client.
 
 use fleetd_infra::crypto::{hex_encode, random_bytes};
 use fleetd_infra::duty::Refusal;
@@ -372,7 +365,7 @@ mod page_bytes_default_tests {
     /// A full `task.list --all` of ~12k rows is ~8 MiB of text. Paged at 8 MiB it is ONE answer (the front copies all
     /// 8 MiB per call; two landing together were gate 2's 50-150 MB resident steps). Paged at 1 MiB -- the default the
     /// settings tooth in settings.rs pins -- the same answer streams in many pages, every one under the cap. This is the
-    /// page-count evidence the gate-2 cure names; it compares the two page sizes, and settings.rs::defaults_are_gen3s
+    /// page-count evidence the gate-2 cure names; it compares the two page sizes, and settings.rs::defaults_are_priors
     /// pins that the DEFAULT is the 1 MiB one.
     fn paged(p: &Pager) -> (usize, usize) {
         let row = format!("{:<640}\n", "task row: id=t00001 status=open owner=<seat> title=----");

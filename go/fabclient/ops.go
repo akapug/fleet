@@ -1,4 +1,3 @@
-// Typed helpers over the exact gen3 fabd op shapes (cmd/fabc/main.go, cancel.go, oldforms.go, read.go).
 package fabclient
 
 import (
@@ -52,9 +51,6 @@ func TestResources(cores, memory, scratch, wall string) (map[string]any, error) 
 	return resources, nil
 }
 
-// CoresRange reads --cores as (least, most): "N" is (0, "N"), "MIN:MAX" is (MIN, "MAX"), and "" passes through
-// (client.py cores_range; gen3 client/cmd/fabc/main.go coresRange). MIN is the hard admission floor fabd holds the job
-// unstarted below (resources.cpu_min_millicores); MAX is the ask it grows into.
 func CoresRange(word string) (int, string, error) {
 	low, high, ranged := strings.Cut(word, ":")
 	if !ranged {
@@ -116,15 +112,8 @@ func SubmitRetrying(b *Binding, fields map[string]any, key string) (map[string]a
 	return CallRetrying(b, Request{Op: "job.submit", Fields: fields}, key)
 }
 
-// HubPortWaitDelays is a hub-port preview's first wait, doubling to the last, between asks while no node can take the
-// job now (gen3 client.py HUB_PORT_WAIT_DELAYS_S; fabd's grant_release::HUB_PORT_WAIT_DELAYS_S).
 var HubPortWaitDelays = [2]time.Duration{5 * time.Second, 60 * time.Second}
 
-// HubPortPreview is gen3 client.py hub_port_preview: job.preview picks the node a --hub-port job will run on, before its
-// carrier starts and its submit pins it there. While no node it may use can take it now, fabd answers PLACEMENT_UNKNOWN
-// and this asks again with backoff (HubPortWaitDelays), as a queued job would wait, for up to the job's own --wall, else
-// client.hub_port_place_wait_s (the door's, else the shipped default; 0 waits not at all); past that the refusal stands,
-// said with the wait. PLACEMENT_UNSATISFIABLE and every other refusal stand at once.
 func HubPortPreview(b *Binding, fields map[string]any, key string, wallMS int64, quiet bool) (string, error) {
 	bound, named := time.Duration(wallMS)*time.Millisecond, "its --wall"
 	if wallMS <= 0 {

@@ -1,4 +1,4 @@
-//! Does this row need an ACT from this seat? gen3 `fleetd/chatread/needs_act.py`, the one classifier a wake and a delivery read.
+//! Does this row need an ACT from this seat?
 //!
 //! Unclassifiable is ACT: every arm that cannot prove a row inert answers `true`. Nothing here consumes, parks or drops a row;
 //! FYI means "delivered at the next wake". The urgency and ask word lists are settings (`needs_act.urgent_words`,
@@ -19,7 +19,6 @@ pub const SEAT_EVENTS: &str = "seat-events";
 const STALEBOT: &str = "stale-bot";
 const STALEBOT_TAG: &str = "[stale-bot]";
 
-/// What a sealed row is to a reader, by its form (gen3's RING / FILE / LEAVE).
 pub const RING: &str = "ring";
 pub const FILE: &str = "file";
 pub const LEAVE: &str = "leave";
@@ -38,8 +37,8 @@ pub struct Law<'a> {
 impl Law<'_> {
     /// Read the owner names once; every method below uses the bundle rather than re-reading the setting.
     pub fn of(settings: &Settings) -> Law<'_> { Law { settings, owners: owner_names(settings) } }
-    /// `machine.owner_rail`: a row the owner posted through one of his own doors.
-    pub fn owner_rail(&self, row: &Row) -> bool { owner_rail(row, self.settings) }
+    /// Delivery includes approved windows, not just full-authority doors.
+    pub fn owner_message(&self, row: &Row) -> bool { owner_message_with_names(row, &self.owners) }
     /// Does this row need an ACT from the seat whose names are given?
     pub fn needs_act(&self, row: &Row, names: &[String]) -> bool { needs_act(self.settings, row, names) }
 }
@@ -65,7 +64,7 @@ fn rfrom_matches(row: &Row, names: &[String]) -> bool {
 }
 
 fn is_broadcast(settings: &Settings, row: &Row, text: &str) -> bool {
-    broadcast(text, settings.flag("wake.broadcast_lead_only"), owner_rail(row, settings))
+    broadcast(text, settings.flag("wake.broadcast_lead_only"), owner_message(row, settings))
 }
 
 /// The `addressees` stamp is one the classifier can read: every entry a JOINED, resolved, named seat.
@@ -77,11 +76,41 @@ pub fn stamp_resolved(row: &Row) -> bool {
     }
 }
 
-/// `machine.owner_rail(row)`: a row the owner posted through one of his own doors.
+/// An approved console tab can send chat, but cannot supply an owner authorization.
+pub const WINDOW_ORIGIN: &str = "approved-window";
+
+/// Delivery only. Use `owner_rail` for decisions that require full owner authority.
+pub fn owner_message_origin(origin: &str) -> bool {
+    origin == WINDOW_ORIGIN || crate::owneraway::OWNER_RAILS.contains(&origin)
+}
+
+pub(crate) fn owner_message_parts(origin: &str, foreign: bool, from: &str, names: &[String]) -> bool {
+    if foreign || !owner_message_origin(origin) || from.is_empty() { return false; }
+    let from = from.to_lowercase();
+    names.iter().any(|n| n.to_lowercase() == from)
+}
+
+/// For readers that already have the owner's names, including the console unread count.
+pub fn owner_message_with_names(row: &Row, names: &[String]) -> bool {
+    owner_message_parts(
+        row.get("origin").and_then(Value::as_str).unwrap_or_default(),
+        row.get("foreign").is_some_and(|v| !v.is_null()),
+        row.get("from").and_then(Value::as_str).unwrap_or_default(),
+        names,
+    )
+}
+
+/// A local owner message, including one sent from an approved window.
+pub fn owner_message(row: &Row, settings: &Settings) -> bool {
+    row.get("origin").and_then(Value::as_str).is_some_and(owner_message_origin)
+        && owner_message_with_names(row, &owner_names(settings))
+}
+
+/// Full owner authority only. Never use the broader message origins here.
 pub fn owner_rail(row: &Row, settings: &Settings) -> bool {
     if row.get("foreign").is_some_and(|v| !v.is_null()) { return false; }
     let origin = row.get("origin").and_then(Value::as_str).unwrap_or_default();
-    ["web", "tui", "telegram"].contains(&origin) && owner_names(settings).iter().any(|n| *n == from_str(row).to_lowercase())
+    crate::owneraway::OWNER_RAILS.contains(&origin) && owner_names(settings).iter().any(|n| *n == from_str(row).to_lowercase())
 }
 
 /// `machine.owner_names()`: `chat.owner_names`, then the login, then `owner`.
@@ -110,8 +139,6 @@ fn setting_words(settings: &Settings, key: &str) -> Option<Vec<String>> {
 /// Each urgency list's compiled alternation by its text, cleared whole past 64 (read by the heap census, crate::heap_census).
 pub(crate) static COMPILED: OnceLock<Mutex<std::collections::HashMap<String, Option<WordList>>>> = OnceLock::new();
 
-/// The compiled urgency alternation for `key`, cached by its text (gen3 `_urgency_re`): an override is live at the next read,
-/// so the list's own text is the key. `None` when the list does not read or does not compile (the caller answers ACT then).
 fn urgency_re(settings: &Settings, key: &str) -> Option<WordList> {
     let words = setting_words(settings, key)?;
     let mut held = COMPILED.get_or_init(Default::default).lock().ok()?;
@@ -260,12 +287,11 @@ fn owner_of(body: &str) -> Option<String> {
     (!name.is_empty()).then_some(name)
 }
 
-/// `machine.is_machine` on a row's sender (gen3 stringifies, then casefolds).
 pub fn sender_is_machine(row: &Row) -> bool { is_machine(&sender_key(row)) }
 
 /// `service_fyi`: routine service FYI under `wake.service_fyi_quiet`, readable but never a wake.
 pub fn service_fyi(settings: &Settings, row: &Row) -> bool {
-    if !settings.flag("wake.service_fyi_quiet") || owner_rail(row, settings) || declared_act(text_of(row).unwrap_or_default()) {
+    if !settings.flag("wake.service_fyi_quiet") || owner_message(row, settings) || declared_act(text_of(row).unwrap_or_default()) {
         return false;
     }
     let who = sender_key(row);
@@ -285,7 +311,7 @@ pub fn addressed_elsewhere(settings: &Settings, row: &Row, names: &[String]) -> 
     if !known_names(names) { return false; }
     let (Some(addrs), Some(text)) = (row.get("addressees").and_then(Value::as_array), text_of(row)) else { return false };
     if addrs.is_empty() || truthy(row.get("dm")) || truthy(row.get("react")) || is_broadcast(settings, row, text)
-        || owner_rail(row, settings) || urgent(settings, row) || declared_act(text) || rfrom_matches(row, names)
+        || owner_message(row, settings) || urgent(settings, row) || declared_act(text) || rfrom_matches(row, names)
     {
         return false;
     }
@@ -300,7 +326,6 @@ pub fn mentions_any(text: &str, names: &[String]) -> bool {
     names.iter().any(|n| !n.is_empty() && mentions(&clean, n))
 }
 
-/// `mentions(text, name)`: the canonical answer, boundary-aware and case-insensitive (gen3 `_mention_re`).
 pub fn mentions(clean: &str, seat: &str) -> bool {
     if clean.is_empty() || seat.is_empty() { return false; }
     let t: Vec<char> = clean.chars().collect();
@@ -366,7 +391,7 @@ pub fn sealed_form(settings: &Settings, row: &Row, names: &[String]) -> Option<&
 pub fn needs_act(settings: &Settings, row: &Row, names: &[String]) -> bool {
     if !known_names(names) { return true; }
     let from = from_str(row);
-    if from.trim().is_empty() || !stamp_resolved(row) || owner_rail(row, settings) { return true; }
+    if from.trim().is_empty() || !stamp_resolved(row) || owner_message(row, settings) { return true; }
     if let Some(sealed) = sealed_form(settings, row, names) { return sealed == RING; }
     if declared_act(text_of(row).unwrap_or_default()) { return true; }
     let Some(text) = text_of(row).filter(|t| !t.trim().is_empty()) else { return true };
@@ -435,6 +460,22 @@ mod tests {
     }
 
     #[test]
+    fn approved_window_delivers_owner_fyi_without_owner_authority() {
+        let s = settings();
+        let law = Law::of(&s);
+        let mut msg = row(json!({"from":law.owners[0], "origin":"approved-window", "text":"[FYI] the build is green"}));
+        assert!(law.owner_message(&msg));
+        assert!(law.needs_act(&msg, &names()));
+        assert!(!owner_rail(&msg, &s));
+        msg.insert("foreign".into(), json!(false));
+        assert!(!owner_message(&msg, &s));
+        msg.insert("foreign".into(), Value::Null);
+        msg.insert("from".into(), json!(format!("{}-peer", law.owners[0])));
+        assert!(!owner_message(&msg, &s));
+        assert!(!law.needs_act(&msg, &names()));
+    }
+
+    #[test]
     fn an_ask_leads_with_a_question_and_a_typed_fyi_does_not() {
         let s = settings();
         let ask = row(json!({"from": "seat-a", "text": "can you land this?"}));
@@ -460,9 +501,6 @@ mod tests {
     #[test]
     fn a_sealed_ask_rings_only_the_seat_it_is_of() {
         let s = settings();
-        // `of="seat:b"` names the bare token `b`; the seat here is spelled `seat-b`, which `names_match` never folds to `b`
-        // (gen3 run 2026-12-03: sealed_form(row, ["seat-b"]) == "leave", sealed_form(row, ["b"]) == "ring"). So the ask rings
-        // only the seat whose name IS `b`.
         let ask = row(json!({
             "from": "seat-a",
             "text": "<ask of=\"seat:b\" wants=\"verdict:tip:abc\">go</ask>",

@@ -1,34 +1,5 @@
-//! `recipe` — B4 harness launch recipes per family (MAP.md section 4).
-//!
-//! Ported from gen3 `fleetd/seats/` (MAP.md section 6): `harnesses.py` (the family adapter table and the
-//! launch line), `sandbox.py` (bwrap), `namedmodel.py` (the name/family↔model guard), `paidgate.py`
-//! (the owner's metered-family gate) and `driver.py` (a driven vendor seat's record rewrites). Every
-//! branch below names the gen3 `file:line` it came from.
-//!
-//! THE RULING (row `95f63390fd65`). A gen5 reader NEVER COLLAPSES. An unreadable setting is
-//! [`Lookup::Unreadable`]; an absent one is [`Lookup::Absent`]; they never compare equal. gen3's
-//! `home.setting(key)` both raised `KeyError` (absent) and could fail to read at all; gen3's readers
-//! folded the ABSENCE into a benign default — `_words` returns `()` for a `KeyError` (`harnesses.py:213-218`),
-//! `sandbox_mode` returns `"off"` (`sandbox.py:46-57`) — and mostly let the unreadable read abort the
-//! start. The gen5 split keeps the two apart: every
-//! setting is read through [`Settings`] and the reading is never widened. Where gen3 took a confident
-//! action on an absent value, that ACTION survives as a small named policy function at the
-//! CONSUMER, citing the line — [`word_list`], [`bool_flag`]; where gen3 aborted on an unreadable one,
-//! the consumer refuses ([`sandbox_mode`], [`oom_value_opt`]). Parity of what is blocked or allowed
-//! lives there, not in the reader. So an unreadable recipe is not an empty recipe.
-//!
-//! WHAT THIS SLICE OWNS, AND THE SEAM. This module carries the parts of a recipe that stand on their
-//! own: the family adapter table and [`family_of`] / [`hookless`] (which `facts` reads), the rendered
-//! [`Start::line`], the bwrap sandbox, the named-model guard, the paid-family gate and the driver
-//! rewrites — each pure or reaching only the standard library, so each is proven here against values
-//! captured from RUNNING gen3 (never from its assertions). The launch ORCHESTRATION (`_start_for`,
-//! `harnesses.py:1719`) is not faked here: it reads a seat home (`launch_home`, `setting`,
-//! `socket_for`, `isolation_env`), a pane host (`hosts.coordinator`), an identity (`title`,
-//! `pane_folder`), the token source, the workspace environment and the proxy config — modules that are
-//! still `slice 2` stubs in this crate. Its branch map (native / proxy / vendor-direct / vendor-
-//! coordinator / launcher, each with the gen3 line that decides it) is recorded on [`Start`] so the
-//! lane that lands `home`, `host` and `identity` builds it on this table instead of beside it.
 
+use crate::census::SHELL_COMMS;
 use crate::pytext::epoch_ts;
 use crate::pytext::py_repr;
 use crate::Error;
@@ -45,7 +16,6 @@ use crate::Error;
 pub enum Lookup {
     /// The key is not in this home's catalog. The benign default applies, and it is a known absence.
     Absent,
-    /// The key read to a value (a string, a bool, an int, a list — gen3's `setting` returns any of them).
     Value(serde_json::Value),
     /// The home could not be read at all: a catalog that would not decode, a store that would not open.
     /// UNKNOWN — never `Absent`, never a value.
@@ -73,9 +43,7 @@ impl Lookup {
     }
 }
 
-/// The home a recipe reads its settings from. gen3's `home.setting(key)` (`harnesses.py`, `home.py`)
-/// returns a Python value or raises; the port fixes that into three states so a caller cannot lose the
-/// difference between "not set" and "would not read".
+/// The home a recipe reads its settings from.
 pub trait Settings {
     /// Read `key`. Absent is [`Lookup::Absent`], an unreadable catalog is [`Lookup::Unreadable`].
     fn setting(&self, key: &str) -> Lookup;
@@ -83,26 +51,18 @@ pub trait Settings {
 
 /// How a turn is measured: the hook record, or the coordinator's row plus the pane's last output.
 pub const TURN_HOOKS: &str = "hooks";
-/// The driver turn source (`harnesses.py:5`).
 pub const TURN_DRIVER: &str = "driver";
 
-/// The three harness transports (`harnesses.py:21-23`).
 pub const CLAUDE_NATIVE: &str = "claude-native";
-/// Claude Code in front of another family's card (`harnesses.py:22`).
 pub const CLAUDE_PROXY: &str = "claude-proxy";
-/// A vendor's own CLI in the pane (`harnesses.py:23`).
 pub const VENDOR_CLI: &str = "vendor-cli";
 
-/// The harness word a driven seat's turn source is `vendor-cli` for (`harnesses.py:165-166`).
 pub fn turn_source(harness: &str) -> &'static str {
     if harness == VENDOR_CLI {
         TURN_DRIVER
     } else { TURN_HOOKS }
 }
 
-/// One limit a family's spend counts against (`harnesses.py:262-272`). `kind` is one of
-/// [`METER_KINDS`], `counts` one of [`COUNTS`]; `source` is the reader (a path, or None:
-/// unmeasured); `limit` the ceiling in the unit `counts` names (None: the vendor publishes no number).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Meter {
     /// Stable across readings.
@@ -119,7 +79,6 @@ pub struct Meter {
     pub limit: Option<i64>,
 }
 
-/// A family's fold target and its range in tokens (`harnesses.py:275-280`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Fold {
     /// The token count a fold aims at.
@@ -130,9 +89,6 @@ pub struct Fold {
     pub high: i64,
 }
 
-/// The per-family answers `fleet seat fold` needs (`harnesses.py:283-312`). A field left `None` is
-/// UNMEASURED: the family is capability-gated and fold refuses it by name rather than guessing a
-/// Claude shape.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct FoldPort {
     /// cv `--harness` name; None: no port, fold stays Claude-only.
@@ -145,13 +101,15 @@ pub struct FoldPort {
     pub session_path: Option<&'static str>,
     /// The argv tail that resumes one through the family's own CLI, `{session}` filled.
     pub resume_argv: Option<&'static str>,
+    /// The CLI only fills its input box with a first-turn word when it reopens a session, so a resume types that turn
+    /// into the pane instead.
+    pub resume_types_first_turn: bool,
     /// The prefix cv's catalog puts before the family's native session id.
     pub cv_id_prefix: Option<&'static str>,
     /// `cv port --thinking` for the read-out.
     pub cv_thinking: Option<&'static str>,
     /// fleet's own writer for the family's store; None: cv ports the fold back.
     pub writer: Option<&'static str>,
-    /// File path template in the family's own store (`~` = launch HOME, `{session}` = id, one `*` = any folder; gen3 14e124b2).
     pub session_store: Option<&'static str>,
     /// Every entry of the family's store its reader (cv) reads for one session, as `session_store` templates: a carry
     /// reads the session from a quiet copy holding links to these and nothing else (crate::foldcarry::snapshot_home).
@@ -170,7 +128,6 @@ impl FoldPort {
     }
 }
 
-/// Where a vendor family's MCP servers are declared (`harnesses.py:314-322`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct McpSource {
     /// Config files each holding one `mcpServers` map (`~`, `{worktree}`, `*` a glob).
@@ -181,16 +138,11 @@ pub struct McpSource {
     pub none: Option<&'static str>,
 }
 
-/// The counted axes a meter names (`harnesses.py:251`).
 pub const COUNTS: &[&str] = &["requests", "all-input", "uncached-input", "output", "usd", "opaque"];
-/// The meter kinds (`harnesses.py:253`).
 pub const METER_KINDS: &[&str] = &["minute", "session", "weekly", "monthly", "other"];
-/// Where a family's hook config is written (`harnesses.py:257`).
 pub const HOOK_HOMES: &[&str] = &["claude-settings", "gemini-hooks", "devin-config", "cursor-hooks"];
-/// How a family's agent may push (`harnesses.py:259`).
 pub const PUSHES: &[&str] = &["agent", "person-request"];
 
-/// One family's row: the generic adapter, with the fields its CLI differs in (`harnesses.py:359-398`).
 #[derive(Debug, Clone)]
 pub struct Family {
     /// The word a record names (its `cli` for a vendor CLI).
@@ -227,8 +179,6 @@ pub struct Family {
     /// The model ids a claude-proxy family serves.
     pub models: &'static [&'static str],
     /// The launcher this family's seats run behind, when the seat's process is that launcher and not the CLI.
-    /// A row with a launcher serves only a record whose command runs it. In gen3 this is a regex; here it is a
-    /// [`Launcher`] the port matches by hand.
     pub launcher: Option<Launcher>,
     /// The env name a vendor process's config home is read from.
     pub home_env: &'static str,
@@ -254,11 +204,8 @@ pub struct Family {
 }
 
 impl Family {
-    /// Nothing but a pane line or a coordinator can wake a seat of this family (`harnesses.py:412-415`).
     pub fn hookless(&self) -> bool { self.turn == TURN_DRIVER && !(self.hooks.is_some() && self.wakes_itself == Some(true)) }
 
-    /// Whether `agent_cmd` runs behind this row's launcher (True for a row that names none)
-    /// (`harnesses.py:417-419`, the regex `launches`).
     pub fn launches(&self, agent_cmd: Option<&str>) -> bool {
         match self.launcher {
             None => true,
@@ -267,9 +214,6 @@ impl Family {
     }
 }
 
-/// A hand-written matcher for gen3's `pi` launcher regex `(?:^|[\s/])pi_local\.py\s+seat(?:\s|$)`
-/// (`harnesses.py:594`). The crate carries no `regex`, so the one launcher grammar fleet ships is a
-/// small predicate. A new launcher adds its predicate here beside it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Launcher {
     /// `pi_local.py seat` as a word, preceded by a separator or the line start and followed by space or end.
@@ -308,13 +252,10 @@ impl Launcher {
     }
 }
 
-/// The runtime labels a claude seat's join reads (`harnesses.py:39-41`): (harness word, backend), by harness.
 pub const RUNTIME_LABELS_NATIVE: &[(&str, &str)] =
     &[("FLEET_AGENT_HARNESS", "claude"), ("FLEET_MODEL_BACKEND", "native")];
-/// The proxy transport's runtime labels (`harnesses.py:39-41`).
 pub const RUNTIME_LABELS_PROXY: &[(&str, &str)] =
     &[("FLEET_AGENT_HARNESS", "claude"), ("FLEET_MODEL_BACKEND", "proxy")];
-/// The vendor CLI transport's runtime labels (`harnesses.py:39-41`).
 pub const RUNTIME_LABELS_VENDOR: &[(&str, &str)] =
     &[("FLEET_AGENT_HARNESS", VENDOR_CLI), ("FLEET_MODEL_BACKEND", VENDOR_CLI)];
 
@@ -326,19 +267,16 @@ const FAMILY_BASE: Family = Family {
     mcp: None, context: None, first_turn_argv: None, wall_dialog: None, turn_end: None, no_turn: None,
 };
 const FOLD_PORT_BASE: FoldPort = FoldPort {
-    cv: None, window: None, resume: None, session_path: None, resume_argv: None,
+    cv: None, window: None, resume: None, session_path: None, resume_argv: None, resume_types_first_turn: false,
     cv_id_prefix: None, cv_thinking: None, writer: None, session_store: None, session_entries: &[], mint_session: None,
 };
 
-/// The transport rows (`harnesses.py:515-519`). Each harness is a `Family` too, so a seat whose family has
-/// no row of its own is served by its harness's.
 pub static TRANSPORTS: &[Family] = &[
     Family { name: CLAUDE_NATIVE, harness: CLAUDE_NATIVE, turn: TURN_HOOKS, hooks: Some("claude-settings"), labels: RUNTIME_LABELS_NATIVE, first_turn_argv: Some("{prompt}"), ..FAMILY_BASE },
     Family { name: CLAUDE_PROXY, harness: CLAUDE_PROXY, turn: TURN_HOOKS, hooks: Some("claude-settings"), labels: RUNTIME_LABELS_PROXY, first_turn_argv: Some("{prompt}"), ..FAMILY_BASE },
     Family { name: VENDOR_CLI, labels: RUNTIME_LABELS_VENDOR, ..FAMILY_BASE },
 ];
 
-// -- the family rows' static payloads (gen3 builds these inline; Rust needs a `'static` binding) ----
 
 static AGY_METERS: &[Meter] = &[
     Meter { id: "5h", kind: "session", counts: "opaque", window_mins: Some(300), source: Some("vendorread"), limit: None },
@@ -348,10 +286,6 @@ static AGY_PORT: FoldPort = FoldPort {
     session_path: Some(r"/presence/([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})\.lock$"),
     resume_argv: Some("--conversation {session}"),
     session_store: Some("~/.gemini/antigravity-cli/conversations/{session}.db"),
-    // What cv reads for one agy conversation (emberian/cv 963de452 cv-core harness/antigravity.rs: select_brain_log,
-    // sqlite_files, read_pbtxt_title): its brain (logs/transcript*.jsonl, their chunks, overview.txt, subagents, swarm), its
-    // store and the store's SQLite sidecars, and its title. The store's shared conversation_summaries.db, which every
-    // live agy rewrites, stays out: cv refuses a source that changes under it.
     session_entries: &[
         "~/.gemini/antigravity-cli/brain/{session}",
         "~/.gemini/antigravity-cli/conversations/{session}.db",
@@ -376,17 +310,15 @@ static DEVIN_PORT: FoldPort = FoldPort {
 static DEVIN_MCP: McpSource = McpSource { files: &[], argv: &["devin", "mcp", "list"], none: None };
 
 static OPENCODE_PORT: FoldPort = FoldPort {
-    resume_argv: Some("--session {session}"),
+    resume_argv: Some("--session {session}"), resume_types_first_turn: true,
     // opencode2's id is chosen at launch and no hook reports it: fleet mints one so the record can name it.
     mint_session: Some("ses_{id}"),
     ..FOLD_PORT_BASE
 };
-/// OpenCode turn footer (`Build · <model> · 1.2s`), including a wrapped head (`Build · <model> ·`
-/// at row end or before a neighbour column) (gen3 71e92e5be2e2 + 71b0463bda23).
 const OPENCODE_TURN_END: &str = r"^\s*[A-Z][\w-]* · [^·]+ ·(?:\s*\d|\s*$|\s{2,})";
-/// OpenCode's input box (its `┃` rows and the `╹` edge under them) and, as the screen's last row, its folder: the place its
-/// spinner and `esc interrupt` take while a turn runs or is tried again. A row that counts running subagents (`↓`) is none.
-/// Captured 12-15 on its TUI 1.18.35, idle, typed into and mid-turn, at 48, 89 and 148 columns (crate::cliprompt's tests).
+/// OpenCode's input box (its `┃` rows and the `╹` edge under them) and, as the screen's last row, its folder: the
+/// place its spinner and `esc interrupt` take while a turn runs or is tried again. A row that counts running
+/// subagents (`↓`) is none.
 const OPENCODE_NO_TURN: &str = r"(?:\A|\n) *┃[^\n]*\n *╹(?:[^\n■⬝⋯↓]*\n){0,2}[ ▀]*[/~][^\n■⬝⋯↓]*\Z";
 
 static PI_MCP: McpSource = McpSource {
@@ -402,7 +334,6 @@ static CURSOR_PORT: FoldPort = FoldPort {
 };
 static CURSOR_MCP: McpSource = McpSource { files: &["~/.cursor/mcp.json", "{worktree}/.cursor/mcp.json"], argv: &[], none: None };
 
-// Grok Build (`grok`) (gen3 `harnesses.py` grok row, hotfix 84ae53e67593; measured 12-04 on grok 2.0.9).
 static GROK_METERS: &[Meter] = &[
     Meter { id: "weekly", kind: "weekly", counts: "opaque", window_mins: Some(7 * 24 * 60), source: Some("scripts/orca_seat.py"), limit: None },
 ];
@@ -412,7 +343,6 @@ static GROK_PORT: FoldPort = FoldPort {
 };
 static GROK_MCP: McpSource = McpSource { files: &["~/.claude.json"], argv: &[], none: None };
 
-/// THE FAMILY ROWS, keyed by the word a record names (`harnesses.py:523-629`).
 pub static FAMILIES: &[Family] = &[
     Family {
         name: "agy", cli: Some("agy"), hooks: Some("gemini-hooks"), acp: true, meters: AGY_METERS,
@@ -425,7 +355,6 @@ pub static FAMILIES: &[Family] = &[
         lost_regex: Some(r"Agent connection lost|Devin crashed\. Send a message to attempt recovery"),
         mcp: Some(DEVIN_MCP), context: Some("devin"), first_turn_argv: Some("-- {prompt}"), ..FAMILY_BASE
     },
-    // OpenCode v2 (`opencode2`, 2.4.4; gen3 530a6eacd021, 1b0223027626, 71e92e5be2e2, 71b0463bda23).
     Family {
         name: "opencode", cli: Some("opencode"), comms: &["opencode", "opencode2"], port: Some(OPENCODE_PORT), wakes_itself: Some(false),
         first_turn_argv: Some("--prompt {prompt}"), wall_dialog: Some("Free limit reached"),
@@ -440,10 +369,6 @@ pub static FAMILIES: &[Family] = &[
         name: "cursor", cli: Some("cursor"), hooks: Some("claude-settings"), port: Some(CURSOR_PORT),
         mcp: Some(CURSOR_MCP), context: Some("cursor"), first_turn_argv: Some("{prompt}"), ..FAMILY_BASE
     },
-    // Grok Build (`grok`) (gen3 84ae53e67593; measured 12-04 on grok 2.0.9). That row left `hooks`
-    // unset because a grok turn was unmeasured, so the wake stays the pane (`hookless`). The prompt
-    // home is the user's Claude settings: grok loads those hooks and does not run Cursor's hooks.json
-    // (12-11 `grok inspect`). `fleet seat start` refuses a family that declares none.
     Family {
         name: "grok", cli: Some("grok"), hooks: Some("claude-settings"), meters: GROK_METERS,
         port: Some(GROK_PORT), exit_text: Some("/exit"), mcp: Some(GROK_MCP),
@@ -513,9 +438,6 @@ pub fn launch_env(agent_cmd: &str) -> Vec<(String, String)> {
 /// The transport row for a harness (`TRANSPORTS.get(harness)`), or None.
 pub fn transport(harness: &str) -> Option<&'static Family> { TRANSPORTS.iter().find(|row| row.harness == harness) }
 
-/// The process comm a vendor-cli record runs: `process`, else `cli`, else the binary basename in
-/// `agent_cmd`, else None (`procs.py:50-86`).
-///
 /// The `agent_cmd` segment is split on `&&`, `||` or `;` (last segment), then shell-split; `exec`,
 /// `env` and leading `NAME=value` words are skipped and the first real token's basename is returned
 /// unless it is a shell/wrapper comm.
@@ -599,12 +521,6 @@ fn shell_line_program(line: &str) -> Option<String> {
     None
 }
 
-/// The comms that are a shell or wrapper, never the agent (`procs.py:37`).
-const SHELL_COMMS: &[&str] = &[
-    "sh", "bash", "dash", "zsh", "fish", "ksh", "env", "exec", "timeout", "nohup", "nice", "cd",
-];
-
-/// `\A[A-Za-z_][A-Za-z0-9_]*=` (`procs.py:38`).
 fn is_env_assign(word: &str) -> bool {
     let bytes = word.as_bytes();
     if bytes.is_empty() || !(bytes[0].is_ascii_alphabetic() || bytes[0] == b'_') { return false; }
@@ -623,7 +539,6 @@ fn basename(path: &str) -> String {
     }
 }
 
-/// The last `&&`/`||`/`;`-separated segment of a shell line (`procs.py:60`).
 fn split_segment(cmd: &str) -> &str {
     let bytes = cmd.as_bytes();
     let mut last = 0;
@@ -644,12 +559,7 @@ fn split_segment(cmd: &str) -> &str {
     &cmd[last..]
 }
 
-/// The family that serves a seat record (`harnesses.py:632-668`): its CLI's row, else its `family`
-/// word's row, else (a vendor CLI seat) the row whose `cli` is the process its command runs or whose
-/// `launcher` its command runs, else the row whose `models` names the record's model, else its
-/// harness's transport row, else the generic vendor CLI row for a record that names a `cli` the table
-/// has no row for.
-pub fn family_of(record: &serde_json::Map<String, serde_json::Value>) -> Option<&'static Family> {
+pub fn program_row(record: &serde_json::Map<String, serde_json::Value>) -> Option<&'static Family> {
     let harness = record.get("harness").and_then(|v| v.as_str());
     let agent_cmd = record.get("agent_cmd").and_then(|v| v.as_str());
 
@@ -695,9 +605,6 @@ pub fn family_of(record: &serde_json::Map<String, serde_json::Value>) -> Option<
     None
 }
 
-/// Whether a seat of this harness runs no fleet hook host, so nothing but a pane line can wake it
-/// (`harnesses.py:169-181`).
-///
 /// A hookless seat is a KNOWN state, not an unreadable one: it is alive and simply has no self-wake.
 /// A harness whose turn source is its hooks is hooked; a vendor-cli seat is hooked when the family row
 /// serving its record runs fleet's hooks and wakes itself (`Family::hookless`: agy, pi).
@@ -706,7 +613,7 @@ pub fn hookless(harness: &str, record: Option<&serde_json::Map<String, serde_jso
     let mut owned = serde_json::Map::new();
     if let Some(record) = record { owned = record.clone(); }
     owned.insert("harness".to_owned(), serde_json::Value::String(harness.to_owned()));
-    match family_of(&owned) {
+    match program_row(&owned) {
         None => true,
         Some(row) => row.hookless(),
     }
@@ -715,7 +622,7 @@ pub fn hookless(harness: &str, record: Option<&serde_json::Map<String, serde_jso
 /// The names a seat's beacon recipe (`beacons.arm_recipes`, [`crate::wake::waiters::beacon_arm`]) is looked up by, most
 /// specific first: its family's (`agy`, `morph-kimi`, `claude-native`), then its harness (`vendor-cli`, `claude-proxy`).
 pub fn arm_names(record: &serde_json::Map<String, serde_json::Value>) -> Vec<String> {
-    let mut names: Vec<String> = family_of(record).map(|f| f.name).filter(|n| !n.is_empty()).map(str::to_owned).into_iter().collect();
+    let mut names: Vec<String> = program_row(record).map(|f| f.name).filter(|n| !n.is_empty()).map(str::to_owned).into_iter().collect();
     if let Some(harness) = record.get("harness").and_then(serde_json::Value::as_str).filter(|h| !h.is_empty()) {
         if !names.iter().any(|n| n.eq_ignore_ascii_case(harness)) {
             names.push(harness.to_owned());
@@ -724,9 +631,8 @@ pub fn arm_names(record: &serde_json::Map<String, serde_json::Value>) -> Vec<Str
     names
 }
 
-/// The family's resume port (gen3 `harnesses.resume_port`), when it declares a `resume_argv`.
 pub fn resume_port(record: &serde_json::Map<String, serde_json::Value>) -> Option<FoldPort> {
-    family_of(record).and_then(|f| f.port).filter(|p| p.resume_argv.is_some())
+    program_row(record).and_then(|f| f.port).filter(|p| p.resume_argv.is_some())
 }
 
 fn scan_literal_word(s: &str) -> Option<(&str, &str)> {
@@ -752,7 +658,6 @@ fn scan_literal_word(s: &str) -> Option<(&str, &str)> {
     (i > 0).then(|| (&s[..i], &s[i..]))
 }
 
-/// Literal absolute `HOME=` proved from a direct local `/bin/sh -c` launch line (gen3 `6a3bc460`).
 pub fn local_store_home(start: &Start, cli: Option<&str>) -> Option<String> {
     let cli = cli.filter(|s| !s.is_empty())?;
     if !matches!(start.node.as_deref(), None | Some("" | "hub" | "local")) || start.argv.len() != 3 || start.argv[0] != "/bin/sh" || start.argv[1] != "-c" {
@@ -803,13 +708,12 @@ pub fn local_store_home(start: &Start, cli: Option<&str>) -> Option<String> {
     bin_ok.then_some(home)
 }
 
-/// Whether the family's own store holds `start.session`: `Some(true)` present, `Some(false)` PROVED ABSENT, `None` UNKNOWN (`14e124b2`/`6a3bc460`).
 pub fn stored_session(record: &serde_json::Map<String, serde_json::Value>, start: &Start) -> Option<bool> {
     let pattern = resume_port(record)?.session_store?;
     let session = start.session.as_deref().filter(|s| !s.is_empty() && !matches!(*s, "." | "..") && !s.contains(['/', '\0']))?;
     let replaced = pattern.replace("{session}", session);
     let full = if let Some(tail) = replaced.strip_prefix("~/") {
-        std::path::PathBuf::from(local_store_home(start, family_of(record).and_then(|f| f.cli))?).join(tail)
+        std::path::PathBuf::from(local_store_home(start, program_row(record).and_then(|f| f.cli))?).join(tail)
     } else if replaced.starts_with('/') { std::path::PathBuf::from(replaced) } else { return None; };
     let (parent, want) = (full.parent()?, full.file_name()?);
     for entry in std::fs::read_dir(parent).ok()? {
@@ -818,9 +722,6 @@ pub fn stored_session(record: &serde_json::Map<String, serde_json::Value>, start
     Some(false)
 }
 
-/// The `(--config-dir, DIR)` paths a pi seat's launcher line names (gen3 harnesses.py `_pi_launch_paths`):
-/// `pi_local.py seat [--pi PI] [--config-dir D] RECIPE DIR [PI ARGS...]`, read by the launcher's own grammar so a pi
-/// argument after DIR is never taken for it; each path is None unless it is an absolute path with no NUL.
 fn pi_launch_paths(agent_cmd: &str) -> Option<(Option<String>, Option<String>)> {
     let words = split_words(agent_cmd).ok()?;
     let at = (0..words.len().saturating_sub(1)).find(|&i| std::path::Path::new(&words[i]).file_name().is_some_and(|n| n == "pi_local.py") && words[i + 1] == "seat")?;
@@ -840,11 +741,9 @@ fn pi_launch_paths(agent_cmd: &str) -> Option<(Option<String>, Option<String>)> 
 
 fn pi_run_dir(agent_cmd: &str) -> Option<String> { pi_launch_paths(agent_cmd).and_then(|(_, run)| run) }
 
-/// The `--config-dir` a pi seat's launcher line names (gen3 harnesses.py `_pi_launch_paths`, the first half),
-/// when the record runs `pi_local.py seat` and names an absolute path.
 pub fn pi_config_dir(record: &serde_json::Map<String, serde_json::Value>) -> Option<String> {
     if record.get("harness").and_then(serde_json::Value::as_str) != Some(VENDOR_CLI) { return None; }
-    if family_of(record).and_then(|f| f.launcher) != Some(Launcher::PiLocal) { return None; }
+    if program_row(record).and_then(|f| f.launcher) != Some(Launcher::PiLocal) { return None; }
     record.get("agent_cmd").and_then(serde_json::Value::as_str).and_then(pi_launch_paths).and_then(|(cfg, _)| cfg)
 }
 
@@ -852,7 +751,7 @@ pub fn pi_config_dir(record: &serde_json::Map<String, serde_json::Value>) -> Opt
 /// none; None for every other seat, which keeps no such file.
 pub fn own_session_file(record: &serde_json::Map<String, serde_json::Value>) -> Option<Result<std::path::PathBuf, String>> {
     if record.get("harness").and_then(serde_json::Value::as_str) != Some(VENDOR_CLI) { return None; }
-    let (kept, Launcher::PiLocal) = family_of(record).and_then(|f| Some((f.own_session?, f.launcher?)))?;
+    let (kept, Launcher::PiLocal) = program_row(record).and_then(|f| Some((f.own_session?, f.launcher?)))?;
     let run_dir = record.get("agent_cmd").and_then(serde_json::Value::as_str).and_then(pi_run_dir);
     Some(run_dir.map(|dir| std::path::Path::new(&dir).join(kept))
         .ok_or_else(|| "its launch command names no run dir, so the session its launcher resumes is unknown".to_owned()))
@@ -885,9 +784,6 @@ pub fn store_holds(record: &serde_json::Map<String, serde_json::Value>, store: &
     if named.is_some() { Ok(false) } else { Err(format!("it is not under {home}, and its launch line names no HOME")) }
 }
 
-/// The session a seat whose family's launcher keeps and resumes its own session file (`Family::own_session`, a pi seat)
-/// lands on at its next start: the id in that file's header line (gen3 harnesses.py `own_session`). `(None, None)` for every
-/// other seat, which keeps no such file; `(None, Some(why))` when the file is there to read and does not say.
 pub fn own_session(record: &serde_json::Map<String, serde_json::Value>) -> (Option<String>, Option<String>) {
     use std::io::{BufRead, Read};
     let path = match own_session_file(record) {
@@ -896,8 +792,6 @@ pub fn own_session(record: &serde_json::Map<String, serde_json::Value>) -> (Opti
         Some(Ok(path)) => path,
     };
     let mut head = String::new();
-    // A fold leaves session.jsonl a link to the folded file (gen3 fleetd/pisession.py rotate), so this opens through it, as gen3's
-    // open() does, and reads only the header line; a read that fails refuses the resume, never opens it.
     let opened = std::fs::File::open(&path); // fail-open-allow: follows pisession's link by design; an error refuses the resume
     if let Err(err) = opened.and_then(|f| std::io::BufReader::new(f.take(1 << 20)).read_line(&mut head)) {
         return (None, Some(format!("its launcher's session file {} does not read ({:?})", path.display(), err.kind())));
@@ -911,7 +805,6 @@ pub fn own_session(record: &serde_json::Map<String, serde_json::Value>) -> (Opti
     }
 }
 
-/// Whether the byte at `at` is escaped by an odd run of backslashes before it (`driver.py:189-194`).
 fn is_escaped(text: &str, at: usize) -> bool {
     let bytes = text.as_bytes();
     let mut run = 0;
@@ -919,10 +812,6 @@ fn is_escaped(text: &str, at: usize) -> bool {
     run % 2 == 1
 }
 
-/// `shlex.split(s)` in posix mode with `comments=''` and `whitespace_split=True` — the split gen3 uses
-/// for every launch line and `agent_cmd` (`harnesses.py`, `driver.py`, `procs.py`). The crate carries no
-/// `shlex`, so this is the state machine, hand-coded. An unterminated quote is an `Err` exactly as
-/// `shlex` raises `ValueError` (callers fall back the same way gen3 does).
 pub fn split_words(text: &str) -> Result<Vec<String>, String> {
     let chars: Vec<char> = text.chars().collect();
     let mut out: Vec<String> = Vec::new();
@@ -1000,8 +889,6 @@ pub fn split_words(text: &str) -> Result<Vec<String>, String> {
     Ok(out)
 }
 
-/// `shlex.quote(s)` (`harnesses.py:134`, `Start::line`, `_fill`): empty stays `''`; a string of only
-/// `\w@%+=:,./-` stays bare; anything else is single-quoted with embedded `'` as `'"'"'`.
 pub fn quote(text: &str) -> String {
     if text.is_empty() { return "''".to_owned(); }
     let safe = !text.is_empty()
@@ -1012,91 +899,9 @@ pub fn quote(text: &str) -> String {
     format!("'{}'", text.replace('\'', "'\"'\"'"))
 }
 
-/// `shlex.join(argv)` (`harnesses.py:141`): every word quoted, joined by one space.
 pub fn join(words: &[String]) -> String { words.iter().map(|w| quote(w)).collect::<Vec<_>>().join(" ") }
 
-// -- the kill order (`slicelimits.py:276-316`) ------------------------------------------------------
 
-/// The two setting keys the kill order reads (`slicelimits.py:122-123`).
-pub const OOM_TOOL_KEY: &str = "slicelimits.oom_score_adj_tool";
-/// The harness key.
-pub const OOM_HARNESS_KEY: &str = "slicelimits.oom_score_adj_harness";
-/// The kernel's range (`slicelimits.py:130`).
-pub const OOM_RANGE: (i64, i64) = (-1000, 1000);
-/// The shipped values a refused order falls back to (`slicelimits.py:292`).
-pub const OOM_TOOL_DEFAULT: i64 = 900;
-/// The shipped harness value.
-pub const OOM_HARNESS_DEFAULT: i64 = 100;
-
-/// The kill order when a line is hit (`slicelimits.py:276-312`): `(tool, harness)`.
-///
-/// A TOOL dies first and a SEAT HARNESS last, so the harness that would relaunch survives its own tools'
-/// hoard. A value outside the kernel range, or a tool that does not outrank the harness, refuses the
-/// WHOLE order to its shipped values by name — never re-sorted silently.
-///
-/// THE CONSUMER POLICY (the ruling). The start site (`harnesses.py:150-162` `oom_prefix`) reads through
-/// `oom_value`, which reads through `oom_order`, and CATCHES `(KeyError, LookupError, TypeError,
-/// ValueError)` to write nothing. So an ABSENT key and an UNREADABLE key both yield NO prefix; the
-/// shipped 900/100 defaults are the OTHER write sites' path (a lookup that returns None for absent). Both
-/// gen3 actions survive here as [`oom_value_opt`].
-pub fn oom_order(lookup: &dyn Fn(&str) -> Option<i64>) -> (i64, i64) {
-    let mut tool = OOM_TOOL_DEFAULT;
-    let mut harness = OOM_HARNESS_DEFAULT;
-    for (slot, key, default) in [
-        (&mut tool, OOM_TOOL_KEY, OOM_TOOL_DEFAULT),
-        (&mut harness, OOM_HARNESS_KEY, OOM_HARNESS_DEFAULT),
-    ] {
-        match lookup(key) {
-            None => *slot = default,
-            Some(value) if OOM_RANGE.0 <= value && value <= OOM_RANGE.1 => *slot = value,
-            Some(_) => *slot = default,
-        }
-    }
-    if tool > harness {
-        (tool, harness)
-    } else {
-        // Refused the order: a tool must outrank the seat harness (`slicelimits.py:306-309`).
-        (OOM_TOOL_DEFAULT, OOM_HARNESS_DEFAULT)
-    }
-}
-
-/// The oom_score_adj a harness writes THROUGH the order, or None when gen3 would write nothing
-/// (`slicelimits.py:314-316` + the `oom_prefix` exception handler at `harnesses.py:150-162`).
-///
-/// gen3's start site passes `home.setting`, which RAISES on an absent key, so the whole prefix is `""`
-/// whenever either key is absent — the 900/100 defaults are not reached from here. An unreadable home
-/// raises too, but as `SettingsNotBound` (an OSError) that the handler does NOT catch, so the start
-/// aborts. The two stay apart here: `Absent` is `Ok(None)` (no prefix), `Unreadable` is an `Err`
-/// naming the key and why, which the start refuses on.
-pub fn oom_value_opt(kind: &str, settings: &dyn Settings) -> Result<Option<i64>, Error> {
-    let tool = match settings.setting(OOM_TOOL_KEY) {
-        Lookup::Value(v) => v.as_i64(),
-        Lookup::Absent => return Ok(None),
-        Lookup::Unreadable(why) => return Err(Error::unreadable(format!("{OOM_TOOL_KEY}: {why}"))),
-    };
-    let harness = match settings.setting(OOM_HARNESS_KEY) {
-        Lookup::Value(v) => v.as_i64(),
-        Lookup::Absent => return Ok(None),
-        Lookup::Unreadable(why) => return Err(Error::unreadable(format!("{OOM_HARNESS_KEY}: {why}"))),
-    };
-    let (Some(tool), Some(harness)) = (tool, harness) else {
-        return Ok(None);
-    };
-    let order = oom_order(&|key| match key {
-        OOM_TOOL_KEY => Some(tool),
-        OOM_HARNESS_KEY => Some(harness),
-        _ => None,
-    });
-    Ok(match kind {
-        "tool" => Some(order.0),
-        "harness" => Some(order.1),
-        _ => None,
-    })
-}
-
-// -- what a pane host needs (`harnesses.py:104-162`) ------------------------------------------------
-
-/// What a pane host needs: nothing here reaches a host until a verb says to (`harnesses.py:104-123`).
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Start {
     /// The argv the pane runs.
@@ -1179,14 +984,7 @@ impl Start {
         Ok(())
     }
 
-    /// The one shell line a pane runs, which is also what `--print` shows (`harnesses.py:125-141`). The
-    /// stamp names are unset, then the seat's env set, sorted.
-    ///
-    /// THE KILL ORDER (11-10): the harness writes its own `oom_score_adj` before it execs, so when a
-    /// memory line is hit the kernel ends a tool first and the harness LAST. The value comes through
-    /// [`oom_value_opt`] when a [`Settings`] is bound; with none, nothing is written. An oom setting
-    /// the reader could not read refuses the line (gen3's start aborted on it), never renders as none.
-    pub fn line(&self, settings: Option<&dyn Settings>) -> Result<String, Error> {
+    pub fn line(&self) -> String {
         let unset = self
             .exec_unset()
             .into_iter()
@@ -1204,36 +1002,14 @@ impl Start {
             if !valid_env_name(name) {
                 continue;
             }
-            // The shell's own value stays behind ours (`harnesses.py:135-137`).
             pairs.push_str(&format!(" {name}={}:\"${name}\"", quote(value)));
         }
         if let Some(prefix) = &self.path_prefix {
-            // The shell expands the caller's PATH behind the seat's own directory (`harnesses.py:138-140`).
             pairs.push_str(&format!(" PATH={}:\"$PATH\"", quote(prefix)));
         }
-        Ok(format!(
-            "{}exec env {} {} {}",
-            self.oom_prefix(settings)?,
-            unset,
-            pairs,
-            join(&self.argv)
-        ))
+        format!("exec env {} {} {}", unset, pairs, join(&self.argv))
     }
 
-    /// The shell words that set this harness's oom_score_adj, or `""` when no reader is bound
-    /// (`harnesses.py:150-162`). An unreadable oom key is an `Err` the start refuses on.
-    pub fn oom_prefix(&self, settings: Option<&dyn Settings>) -> Result<String, Error> {
-        let Some(settings) = settings else {
-            return Ok(String::new());
-        };
-        match oom_value_opt("harness", settings)? {
-            Some(value) => Ok(format!("echo {value} >/proc/$$/oom_score_adj 2>/dev/null; ")),
-            None => Ok(String::new()),
-        }
-    }
-
-    /// The env an in-place exec sets, with PATH the seat's directory ahead of the caller's
-    /// (`harnesses.py:143-148`), filtered through [`valid_env_name`] identically to [`Start::line`].
     pub fn exec_env(&self, inherited_path: Option<&str>) -> std::collections::BTreeMap<String, String> {
         let mut env: std::collections::BTreeMap<String, String> = self
             .env
@@ -1264,22 +1040,16 @@ impl Start {
 
 // -- the bwrap sandbox (`sandbox.py`) ---------------------------------------------------------------
 
-/// The setting that selects the sandbox posture (`sandbox.py:20`).
 pub const SANDBOX_MODE_KEY: &str = "seats.sandbox_mode";
-/// The accepted postures (`sandbox.py:21`).
 pub const SANDBOX_MODES: &[&str] = &["off", "auto", "bwrap"];
-/// The host trees a sandbox re-exposes read-only (`sandbox.py:23`).
 pub const SYSTEM_PATHS: &[&str] = &["/usr", "/bin", "/sbin", "/lib", "/lib64", "/etc", "/opt", "/nix", "/run/systemd/resolve"];
-/// The env names whose absolute value is a writable scratch dir (`sandbox.py:24`).
 pub const SCRATCH_ENV_KEYS: &[&str] = &["TMPDIR", "CLAUDE_CODE_TMPDIR", "FAB_SCRATCH_DIR", "FAB_CACHE_DIR", "npm_config_cache"];
 
 const STAGE_TMPFS: u8 = 0;
 const STAGE_RW: u8 = 1;
 const STAGE_RO: u8 = 2;
 
-/// The filesystem facts `build_bwrap_argv` needs. gen3 calls `os.path` / `os.readlink` directly; the
-/// port takes them through this seam so a test pins a host shape and the argv is deterministic, the same
-/// way gen3 injects `which`/`platform` into `resolve_bwrap` (`sandbox.py:60`).
+/// The filesystem facts `build_bwrap_argv` needs.
 pub trait Fs {
     /// `os.path.exists`.
     fn exists(&self, path: &str) -> bool;
@@ -1295,11 +1065,9 @@ pub trait Fs {
     fn real_path(&self, path: &str) -> String;
     /// Read a file's first line (`strip()`ed), or None when it will not read.
     fn first_line(&self, path: &str) -> Option<String>;
-    /// `os.listdir`, or None when the directory will not read (`driver.py:40-43`).
     fn list_dir(&self, path: &str) -> Option<Vec<String>>;
 }
 
-/// The host's own filesystem behind [`Fs`]: what a real start's sandbox reads (gen3 calls `os.path` directly).
 pub struct RealFs;
 
 impl Fs for RealFs {
@@ -1342,7 +1110,6 @@ fn executable_on_path(name: &str, path: &std::ffi::OsStr, cwd: &std::path::Path)
     std::env::split_paths(path).map(|dir| cwd.join(dir).join(name)).find(|p| executable(p))
 }
 
-/// `os.path.expanduser` + `abspath` + `normpath`, or None for an empty path (`sandbox.py:34-38`).
 pub fn norm(path: &str) -> Option<String> {
     if path.is_empty() { return None; }
     let expanded = if path == "~" {
@@ -1370,7 +1137,6 @@ fn protected_system_root(cand: &str) -> Option<String> {
     SYSTEM_PATHS.iter().copied().chain(["/dev", "/proc"]).find(|sys| path_overlaps(cand, sys)).map(|sys| format!("overlaps protected system root {sys}"))
 }
 
-/// `path.strip("/").split("/")` depth (`sandbox.py:41-44`).
 fn depth(path: &str) -> usize {
     let stripped = path.trim_matches('/');
     if stripped.is_empty() {
@@ -1378,16 +1144,6 @@ fn depth(path: &str) -> usize {
     } else { stripped.split('/').count() }
 }
 
-/// Read `seats.sandbox_mode`, defaulting to `"off"` when absent (`sandbox.py:46-57`).
-///
-/// THE CONSUMER POLICY (the ruling). gen3 raises `SandboxUnavailable("unsupported ...")` for a value
-/// outside [`SANDBOX_MODES`], and returns `"off"` for a home that raises `(KeyError, LookupError,
-/// AttributeError)` — an ABSENT key became `"off"`. An unreadable home raised `SettingsNotBound`
-/// (an OSError), which gen3 does NOT catch, so the start aborted. Gen5 keeps the three apart in the
-/// reader ([`Lookup`]) and acts on each here: `Absent` gives gen3's `"off"`; `Unreadable` is an
-/// `Err` naming the key and why (the start refuses, as gen3's abort did); a `Value` outside the
-/// modes is `Err(SandboxUnavailable)` with gen3's exact sentence. A silent fallback for a value
-/// that READ but is wrong would be the collapse gen3 avoids.
 pub fn sandbox_mode(settings: &dyn Settings) -> Result<String, SandboxUnavailable> {
     match settings.setting(SANDBOX_MODE_KEY) {
         Lookup::Absent => Ok("off".to_owned()),
@@ -1415,7 +1171,6 @@ pub fn sandbox_mode(settings: &dyn Settings) -> Result<String, SandboxUnavailabl
     }
 }
 
-/// `sandbox.py:30`'s `SandboxUnavailable`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SandboxUnavailable(pub String);
 
@@ -1425,7 +1180,6 @@ impl std::fmt::Display for SandboxUnavailable {
 
 impl std::error::Error for SandboxUnavailable {}
 
-/// Return the `bwrap` executable path when sandboxing is active, or None when off (`sandbox.py:60-75`).
 pub fn resolve_bwrap(
     mode: &str,
     platform: &str,
@@ -1452,7 +1206,6 @@ pub fn resolve_bwrap(
     }
 }
 
-/// `(rw_dirs, ro_paths)` for a checkout or linked git worktree's metadata and hooks (`sandbox.py:78-121`).
 pub fn discover_git_mounts(fs: &dyn Fs, worktree: Option<&str>) -> (Vec<String>, Vec<String>) {
     let mut rw = Vec::new();
     let mut ro = Vec::new();
@@ -1521,8 +1274,6 @@ pub struct SandboxHome {
     pub release_dir: Option<String>,
 }
 
-/// The inputs to [`build_bwrap_argv`], mirroring gen3's keyword arguments (`sandbox.py:124-137`). Owned,
-/// so a caller can build one per start without threading lifetimes.
 #[derive(Debug, Clone, Default)]
 pub struct BwrapRequest {
     /// The argv the sandbox wraps.
@@ -1550,9 +1301,6 @@ pub struct BwrapRequest {
 type MountSpec = (u8, &'static str, Option<String>);
 type Mounts = std::collections::BTreeMap<String, MountSpec>;
 
-/// Register one mount, keyed by normalized destination; `/`, `/dev`, `/proc` and `/tmp` are never
-/// mounted (`sandbox.py:161-165`). A writable (`STAGE_RW`) mount never overwrites a protected
-/// (`STAGE_TMPFS` or `STAGE_RO`) mount at the same destination.
 fn add_mount(mounts: &mut Mounts, dest: &str, flag: &'static str, stage: u8, src: Option<&str>) {
     let Some(norm_dest) = norm(dest) else {
         return;
@@ -1745,9 +1493,6 @@ impl ProtectedRoots {
     }
 }
 
-/// Construct a prefix-ordered `bwrap ... -- <argv>` command (`sandbox.py:124-250`), enforcing the
-/// protected-root invariant for every writable mount. Violating writable mounts are omitted so
-/// direct callers can never clobber or punch through a protected mask.
 pub fn build_bwrap_argv(
     fs: &dyn Fs,
     req: &BwrapRequest,
@@ -1879,7 +1624,6 @@ fn plan_bwrap_argv(
         }
     }
 
-    // A SYMLINKED SOCKET IS MOUNTED BY ITS DIRECTORY, NOT ITS OWN PATH (11-25) (`sandbox.py:204-226`).
     let sock_path = req
         .env
         .get("FLEETD_SOCK")
@@ -1913,7 +1657,6 @@ fn plan_bwrap_argv(
     Ok(finish(cmd, mounts, req, chdir_wt))
 }
 
-/// The tail of [`build_bwrap_argv`]: sort the mounts shallowest-first and emit (`sandbox.py:239-250`).
 fn finish(mut cmd: Vec<String>, mounts: Mounts, req: &BwrapRequest, chdir_wt: Option<String>) -> Vec<String> {
     let mut ordered: Vec<(&String, &MountSpec)> = mounts.iter().collect();
     ordered.sort_by(|a, b| {
@@ -1938,7 +1681,6 @@ fn finish(mut cmd: Vec<String>, mounts: Mounts, req: &BwrapRequest, chdir_wt: Op
     cmd
 }
 
-/// Wrap a seat's `argv` per `seats.sandbox_mode`, or return it unchanged when off (`sandbox.py:253-283`).
 #[allow(clippy::too_many_arguments)]
 pub fn wrap_start_argv(
     fs: &dyn Fs,
@@ -1969,13 +1711,9 @@ pub fn wrap_start_argv(
 
 // -- the name/family↔model guard (`namedmodel.py`) --------------------------------------------------
 
-/// `<glob>=<model>,<model>` words (`namedmodel.py:19`).
 pub const MODELS_BY_NAME_KEY: &str = "seat.models_by_name";
-/// The window suffix, not part of a model's identity (`namedmodel.py:20`).
 pub const MODEL_WINDOW_SUFFIX_KEY: &str = "seat.model_window_suffix";
-/// Extra upstream models added per family glob (`proxy.config_extra_models`, hotfix `c8a7a4f038f5`).
 pub const PROXY_EXTRA_MODELS_KEY: &str = "proxy.config_extra_models";
-/// Per-seat compaction window overrides and their ceiling (`9e5adc01890b`).
 pub const SEAT_WINDOWS_KEY: &str = "compaction.seat_windows";
 pub const WINDOW_CAP_KEY: &str = "seat.window_cap";
 pub const MIN_WINDOW_TOKENS: i64 = 100_000;
@@ -2029,8 +1767,7 @@ pub fn apply_seat_window(
 /// The launch-env overlay words (`harnesses.py` `ENV_KEY`): `<family>:<NAME>=<VALUE>` and `@<seat>:<NAME>=<VALUE>`.
 pub const SEAT_ENV_KEY: &str = "seat.env";
 
-/// Names a `seat.env` word may never set (`harnesses.py` `OWNED + STRIPPED + SCRUBBED + (ROLE_ENV, SECURE_STORE_ENV,
-/// MCP_TIMEOUT_ENV)`): this tree computes or strips each. FAB_HOME is gen5's beside FLEET_HOME: every start computes it.
+/// Names a `seat.env` word may never set (`harnesses.py` `OWNED + STRIPPED + SCRUBBED + (ROLE_ENV, SECURE_STORE_ENV, MCP_TIMEOUT_ENV)`): this tree computes or strips each.
 pub const SEAT_ENV_REFUSED: &[&str] = &[
     "CLAUDE_CONFIG_DIR", "FLEET_CHAT_NAME", "FLEET_SEAT_HARNESS", "FLEETD_KEY_FILE", "FLEETD_SOCK", "FLEET_STATE_ROOT", "FLEET_HOME", "FAB_HOME", "PATH",
     "ANTHROPIC_BASE_URL", "ANTHROPIC_AUTH_TOKEN", "FLEET_MODEL_BACKEND", "FLEET_CHAT_ROOM", "FLEET_RESTORE_LAUNCH",
@@ -2040,19 +1777,11 @@ pub const SEAT_ENV_REFUSED: &[&str] = &[
     "FLEET_SEAT_ROLE", "CLAUDE_SECURESTORAGE_CONFIG_DIR", "MCP_TOOL_TIMEOUT",
 ];
 
-/// The census's family label (gen3 `tokensource.FAMILY_ENV`): the family a start carries and `seat.env` keys on.
 pub const FAMILY_ENV: &str = "FLEET_MODEL_FAMILY";
-/// The credential store rides with a native seat's config home (gen3 `harnesses.py` `SECURE_STORE_ENV`).
 pub const SECURE_STORE_ENV: &str = "CLAUDE_SECURESTORAGE_CONFIG_DIR";
-/// The adopted compaction percentage a proxy start sheds (gen3 `_claude_env`).
 pub const PCT_ENV: &str = "CLAUDE_AUTOCOMPACT_PCT_OVERRIDE";
-/// Feedback about fleet never leaves fleet (gen3 `harnesses.py` `FEEDBACK_PAIR`): both claude harnesses set it.
 pub const FEEDBACK_PAIR: [(&str, &str); 2] = [("DISABLE_FEEDBACK_COMMAND", "1"), ("DISABLE_BUG_COMMAND", "1")];
 
-/// The record's adopted launch words a claude start carries (gen3 `harnesses.py` `_claude_env` over `launch_env`): every
-/// string value except a name this tree computes, strips or scrubs, the role marker and the secure store
-/// ([`SEAT_ENV_REFUSED`]); MCP_TOOL_TIMEOUT alone rides, as gen3's adopted words let it. gen3 let the stripped session
-/// and API-key names through here too; they are unset on every start, so carrying them would contradict that unset.
 pub fn adopted_env(record: &serde_json::Map<String, serde_json::Value>) -> std::collections::BTreeMap<String, String> {
     record.get("launch_env").and_then(serde_json::Value::as_object).into_iter().flatten()
         .filter(|(name, _)| valid_env_name(name) && (name.as_str() == "MCP_TOOL_TIMEOUT" || !SEAT_ENV_REFUSED.contains(&name.as_str())))
@@ -2091,7 +1820,6 @@ pub fn family_env(words: &[String], family: Option<&str>, seat: Option<&str>) ->
     out
 }
 
-/// Extra-model `(name, alias)` rows for `named` families whose glob matches via [`fnmatch_case`] (`c8a7a4f038f5`).
 pub fn extra_model_rows(words: &[String], named: &[String], taken: &[String]) -> Vec<(String, String)> {
     let (mut seen, mut rows) = (taken.iter().cloned().collect::<std::collections::BTreeSet<_>>(), Vec::new());
     for word in words {
@@ -2114,7 +1842,6 @@ pub fn parse_py_int(text: &str) -> Option<i64> {
     digits.chars().filter(|&c| c != '_').collect::<String>().parse::<i64>().ok().map(|n| if neg { -n } else { n })
 }
 
-/// Last in-range `[MIN_WINDOW_TOKENS, cap]` override for `seat` in `compaction.seat_windows` (`9e5adc01890b`).
 pub fn seat_window_override(words: &[String], seat: &str, cap: i64) -> Option<i64> {
     words.iter().filter_map(|w| w.split_once('='))
         .filter(|(who, _)| *who == seat)
@@ -2129,8 +1856,6 @@ pub fn set_window_word(words: &[String], seat: &str, tokens: Option<i64>) -> Vec
     kept
 }
 
-/// `[(glob, (model, ...))]` from `<glob>=<model>,<model>` words, in order; a malformed word is skipped
-/// (`namedmodel.py:23-31`).
 pub fn name_table(words: &[String]) -> Vec<(String, Vec<String>)> {
     let mut out = Vec::new();
     for word in words {
@@ -2149,14 +1874,12 @@ pub fn name_table(words: &[String]) -> Vec<(String, Vec<String>)> {
     out
 }
 
-/// `model[:-len(suffix)]` when it ends in the suffix, else `model` (`namedmodel.py:34-35`).
 fn bare(model: &str, suffix: &str) -> String {
     if !suffix.is_empty() && model.ends_with(suffix) {
         model[..model.len() - suffix.len()].to_owned()
     } else { model.to_owned() }
 }
 
-/// `fnmatch.fnmatchcase(name, pattern)` — `*`, `?`, `[seq]`, `[!seq]` (case-sensitive) (`namedmodel.py:46`).
 pub fn fnmatch_case(name: &str, pattern: &str) -> bool {
     fn go(name: &[char], pat: &[char]) -> bool {
         if pat.is_empty() { return name.is_empty(); }
@@ -2208,8 +1931,6 @@ fn match_class(c: char, pat: &[char]) -> (bool, Option<&[char]>) {
     (false, None)
 }
 
-/// The seat/family names this record's name maps to, with their globs (`namedmodel.py:45-55`:
-/// `table(home.setting(KEY))`).
 fn matching(table: &[(String, Vec<String>)], seat: &str, family: &str) -> Vec<(String, Vec<String>)> {
     table
         .iter()
@@ -2227,10 +1948,6 @@ type NameInputs = (Vec<(String, Vec<String>)>, String);
 /// Where the name words and suffix come from, resolved once for the guard functions.
 fn name_inputs(settings: &dyn Settings) -> Result<NameInputs, Error> {
     let words = word_list(settings, MODELS_BY_NAME_KEY)?;
-    // gen3 reads the suffix with `str(home.setting(SUFFIX_KEY) or "")` (`namedmodel.py:43`) and NEVER
-    // catches: an unreadable home raised there and blocked the start. So an ABSENT suffix is the benign
-    // `""`, but an UNREADABLE one is [`Error::Unreadable`] — folding it to `""` would proceed where gen3
-    // stopped, the collapse the ruling forbids.
     let suffix = match settings.setting(MODEL_WINDOW_SUFFIX_KEY) {
         Lookup::Value(v) => v.as_str().map(str::to_owned).unwrap_or_default(),
         Lookup::Absent => String::new(),
@@ -2239,14 +1956,6 @@ fn name_inputs(settings: &dyn Settings) -> Result<NameInputs, Error> {
     Ok((name_table(&words), suffix))
 }
 
-/// None when `model` may launch on the seat `record` names, else one line naming the seat, the word and
-/// both models (`namedmodel.py:38-54`).
-///
-/// THE CONSUMER POLICY (the ruling). gen3 reads `home.setting(KEY)` directly; an absent key returns
-/// `()` from the shipped default and an unreadable home raises. This reader never collapses: an
-/// unreadable name table is [`Error::Unreadable`] — the guard cannot know whether the launch is allowed,
-/// so it says so instead of allowing. An ABSENT table is legitimately empty (no name is bound), so it
-/// allows, matching gen3's `table(())` = `[]`.
 pub fn refusal(
     settings: &dyn Settings,
     record: &serde_json::Map<String, serde_json::Value>,
@@ -2276,7 +1985,6 @@ pub fn refusal(
     Ok(None)
 }
 
-/// The models the seat's name or family maps to, bare and sorted (`namedmodel.py:70-78`).
 pub fn named(
     settings: &dyn Settings,
     record: &serde_json::Map<String, serde_json::Value>,
@@ -2291,7 +1999,6 @@ pub fn named(
     Ok(found.into_iter().collect())
 }
 
-/// Every `--model` value in launch words, before the positional separator (`namedmodel.py:57-67`).
 pub fn launch_models(argv: &[String]) -> Vec<String> {
     let mut out = Vec::new();
     for (at, word) in argv.iter().enumerate() {
@@ -2303,19 +2010,9 @@ pub fn launch_models(argv: &[String]) -> Vec<String> {
     out
 }
 
-// -- reading a word-list setting (`harnesses.py:213-218`, `paidgate.py:157-158`) ---------------------
 
-/// A settings word list (`harnesses.py:213-218` `_words`, `paidgate.py:157-158` `_words`).
-///
-/// THE CONSUMER POLICY (the ruling). gen3 returns `()` for a `KeyError`/`LookupError` (absent) AND for a
-/// home that would not read. The two are different facts here: `Absent` yields `Ok(vec![])` (gen3's
-/// benign empty), while `Unreadable` yields `Err(Error::Unreadable)` — a list the reader could not read
-/// is not a list with nothing in it. `harnesses.py:218` also drops the literal word `"none"`;
-/// `paidgate.py:157-158` does not. `drop_none` names which.
 pub fn word_list(settings: &dyn Settings, key: &str) -> Result<Vec<String>, Error> { words_from(settings, key, true) }
 
-/// [`word_list`] with gen3's "a `none` word is no word" rule switched by `drop_none`
-/// (`harnesses.py:218` drops it; `paidgate.py:157-158` keeps every truthy word).
 pub fn words_from(settings: &dyn Settings, key: &str, drop_none: bool) -> Result<Vec<String>, Error> {
     match settings.setting(key) {
         Lookup::Absent => Ok(Vec::new()),
@@ -2338,8 +2035,6 @@ pub fn words_from(settings: &dyn Settings, key: &str, drop_none: bool) -> Result
     }
 }
 
-/// The value of `word`'s `<word>=<value>` entry in the words setting `key` (last wins), else None
-/// (`harnesses.py:221-228`).
 pub fn keyed(settings: &dyn Settings, key: &str, word: &str) -> Result<Option<String>, Error> {
     let mut found = None;
     for entry in word_list(settings, key)? {
@@ -2350,9 +2045,8 @@ pub fn keyed(settings: &dyn Settings, key: &str, word: &str) -> Result<Option<St
     Ok(found)
 }
 
-/// A seat's pane wall regex (gen3 `harnesses.wall_regex`).
 pub fn wall_regex(record: &serde_json::Map<String, serde_json::Value>, settings: &dyn Settings) -> Result<Option<String>, Error> {
-    let fam = family_of(record);
+    let fam = program_row(record);
     let mut parts: Vec<String> = record.get("limit_regex").and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned).into_iter().collect();
     let cli = record.get("cli").and_then(|v| v.as_str()).filter(|s| !s.is_empty()).or_else(|| fam.and_then(|f| f.cli));
     let cat = match cli {
@@ -2366,15 +2060,13 @@ pub fn wall_regex(record: &serde_json::Map<String, serde_json::Value>, settings:
     Ok((!parts.is_empty()).then(|| parts.join("|")))
 }
 
-/// A known vendor CLI's configured reset zone (`seats.vendor_reset_zone`, gen3 7193cbf61162 + 71e92e5be2e2).
 pub fn wall_zone(record: &serde_json::Map<String, serde_json::Value>, settings: &dyn Settings) -> Result<Option<String>, Error> {
-    let Some(cli) = family_of(record).filter(|f| f.harness == VENDOR_CLI).and_then(|f| f.cli) else { return Ok(None); };
+    let Some(cli) = program_row(record).filter(|f| f.harness == VENDOR_CLI).and_then(|f| f.cli) else { return Ok(None); };
     Ok(crate::health::vendor_zone(cli, &word_list(settings, "seats.vendor_reset_zone")?))
 }
 
-/// The named key that closes a modal CLI's limit dialog (`seats.vendor_cli_dismiss_key`, gen3 1b0223027626).
 pub fn dismiss_key(record: &serde_json::Map<String, serde_json::Value>, settings: &dyn Settings) -> Result<Option<String>, Error> {
-    let Some(fam) = family_of(record).filter(|f| f.wall_dialog.is_some()) else { return Ok(None); };
+    let Some(fam) = program_row(record).filter(|f| f.wall_dialog.is_some()) else { return Ok(None); };
     match record.get("cli").and_then(|v| v.as_str()).filter(|s| !s.is_empty()).or(fam.cli) {
         Some(cli) => keyed(settings, "seats.vendor_cli_dismiss_key", cli),
         None => Ok(None),
@@ -2383,18 +2075,15 @@ pub fn dismiss_key(record: &serde_json::Map<String, serde_json::Value>, settings
 
 /// The pane line regex a seat's CLI prints when a turn finishes (`Family::turn_end`), or None.
 pub fn turn_end(record: &serde_json::Map<String, serde_json::Value>) -> Option<&'static str> {
-    family_of(record).and_then(|f| f.turn_end)
+    program_row(record).and_then(|f| f.turn_end)
 }
 
-// -- the vendor CLI catalog fill (`harnesses.py` `Family.catalog`, gen3 d1c5482762 task/13447) ----------------------
 
 /// Where a catalog vendor CLI is installed (`seats.vendor_cli_bin`): one `<cli>=<path>` word, filled as `{bin}` into its
 /// launch line and login check, a leading `~/` read as the Home's user's. OpenCode v2 ships at
 /// `~/.local/opt/opencode-<ver>/opencode`, so a fresh install runs the binary where it was put, never a hand-made link.
 pub const VENDOR_BIN_KEY: &str = "seats.vendor_cli_bin";
 
-/// The record fields a catalog CLI supplies (gen3 `VENDOR_CLI_KEYS`, `VENDOR_CLI_SHELL`): field, words key, whether the
-/// value is a shell line whose slots are filled.
 pub const VENDOR_CLI_KEYS: &[(&str, &str, bool)] = &[
     ("agent_cmd", "seats.vendor_cli_cmd", true),
     ("require_cmd", "seats.vendor_cli_login_check", true),
@@ -2403,7 +2092,6 @@ pub const VENDOR_CLI_KEYS: &[(&str, &str, bool)] = &[
     ("usage_cmd", "seats.vendor_cli_usage_cmd", true),
 ];
 
-/// The slots a catalog shell line names (gen3 `_SLOT`).
 pub const SLOTS: &[&str] = &["model", "repo", "worktree", "room", "seatdir", "globaldir", "bin"];
 
 /// The Home folders a catalog line's slots are rendered from: the seats root (`{seatdir}` is the seat's folder under
@@ -2414,7 +2102,6 @@ pub struct CatalogHome<'a> {
     pub user_home: &'a std::path::Path,
 }
 
-/// gen3 `_fill`: every [`SLOTS`] slot replaced by its value shell-quoted (an absent one is `''`); any other brace stays.
 pub fn fill_slots(template: &str, values: &std::collections::BTreeMap<&str, Option<String>>) -> String {
     let mut out = String::with_capacity(template.len());
     let mut rest = template;
@@ -2437,10 +2124,6 @@ pub fn fill_slots(template: &str, values: &std::collections::BTreeMap<&str, Opti
     out
 }
 
-/// gen3 `Family.catalog`: the record with every field its catalog CLI supplies filled in ([`VENDOR_CLI_KEYS`]) and its
-/// model chosen (the spawn's, the record's, else `seats.vendor_cli_model`). A record with no `cli` comes back as it is;
-/// a field the record carries wins; a CLI word that is no catalog word, a CLI with no launch line and no record
-/// `agent_cmd`, no model, or a model outside `seats.vendor_cli_model_regex` is Refused.
 pub fn catalog(
     record: &serde_json::Map<String, serde_json::Value>,
     settings: &dyn Settings,
@@ -2500,9 +2183,6 @@ pub fn catalog(
     Ok(out)
 }
 
-/// The launch-line guard: refused when the launch line's model is outside the model the seat's name or
-/// family names (`harnesses.py:247-257`).
-///
 /// Every start reaches this one boundary, so a record that already carries an outside model refuses to
 /// start instead of starting on it. The refusal and its cure sentence are [`refusal`]'s.
 pub fn named_model_guard(
@@ -2526,16 +2206,10 @@ pub fn named_model_guard(
 
 // -- the paid-family gate (`paidgate.py`) -----------------------------------------------------------
 
-/// The families whose tokens are metered on this host (owner-declared; ships empty) (`paidgate.py:150`).
 pub const METERED_KEY: &str = "seat.metered_families";
-/// The metered families the owner admits (owner-declared; ships empty) (`paidgate.py:152`).
 pub const ALLOWED_KEY: &str = "seat.paid_families_allowed";
-/// The native harness word a claude-native seat spends its native family through (`paidgate.py:166`,
-/// `tokensource.NATIVE_HARNESS`).
 pub const NATIVE_HARNESS: &str = "claude-native";
 
-/// The family a record spends, or None: its own `family`, else `native` for a claude-native seat
-/// (`paidgate.py:161-167`).
 pub fn named_family(
     record: &serde_json::Map<String, serde_json::Value>,
     native: Option<&str>,
@@ -2547,8 +2221,6 @@ pub fn named_family(
     None
 }
 
-/// The family a seat's start spends: its record's `family`, else the native family of a claude-native
-/// seat (`paidgate.py:170-175`).
 pub fn paid_family_of(
     settings: &dyn Settings,
     record: &serde_json::Map<String, serde_json::Value>,
@@ -2556,17 +2228,11 @@ pub fn paid_family_of(
     let native = match settings.setting("seats.native_family") {
         Lookup::Value(v) => v.as_str().map(str::to_owned),
         Lookup::Absent => None,
-        // gen3 `paidgate.family_of` reads this with `home.setting(...)` and NEVER catches
-        // (`paidgate.py:63`): an unreadable home raised there and the start was refused before the gate
-        // could run. Folding it to `None` would make a record that names no `family` skip the money gate
-        // entirely and start unmetered — a fail-open on the owner's spend. So an unreadable read is
-        // [`Error::Unreadable`], and `paid_refusal` refuses rather than admitting a family it never judged.
         Lookup::Unreadable(why) => return Err(Error::unreadable(why)),
     };
     Ok(named_family(record, native.as_deref()))
 }
 
-/// The census's family-word grammar (`paidgate.py:154`, `tokensource._WORD`): `\A[a-z][a-z0-9_-]{0,31}\Z`.
 pub(crate) fn is_family_word(word: &str) -> bool {
     let bytes = word.as_bytes();
     let len_ok = (1..=32).contains(&bytes.len());
@@ -2577,13 +2243,6 @@ pub(crate) fn is_family_word(word: &str) -> bool {
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'_' || *b == b'-')
 }
 
-/// Why this start is refused — a metered family the owner has not allowed — else None
-/// (`paidgate.py:177-194`).
-///
-/// THE CONSUMER POLICY (the ruling). gen3's `_words` folds an unreadable home into `()`. Here the two
-/// lists are read through [`words_from`], so an unreadable `seat.metered_families` or
-/// `seat.paid_families_allowed` is [`Error::Unreadable`] rather than a silent empty — the gate cannot
-/// know what is metered or allowed, so it says so instead of admitting a family it never checked.
 pub fn paid_refusal(
     settings: &dyn Settings,
     record: &serde_json::Map<String, serde_json::Value>,
@@ -2607,14 +2266,9 @@ pub fn paid_refusal(
 
 // -- a driven vendor seat's record rewrites (`driver.py`) ------------------------------------------
 
-/// The words that clear a driver's `until` rather than naming an instant (`driver.py:22`).
 pub const NEVER: &[&str] = &["none", "never", "-"];
-/// The verb-recorded antigravity launch witness (`driver.py:23`).
 pub const AGY_LAUNCH: &str = "antigravity_launch";
 
-/// The record's `driver_state` while a coordinator can still drive the seat, else None
-/// (`driver.py:26-44`).
-///
 /// A state dir holding an exit.json and an empty queue names a driver that is gone. A queue absent or
 /// unreadable keeps the driver: only a READ empty queue retires it, never an unread instrument.
 pub fn live_state(
@@ -2635,7 +2289,6 @@ pub fn live_state(
     }
 }
 
-/// `\A[A-Za-z0-9][A-Za-z0-9._:/@+-]{0,99}(\[1m\])?\Z` (`patterns.py:7`, `MODEL`).
 pub fn model_shape(model: &str) -> bool {
     let Some(body) = model.strip_suffix("[1m]").or(Some(model)) else {
         return false;
@@ -2648,7 +2301,6 @@ pub fn model_shape(model: &str) -> bool {
     })
 }
 
-/// One explicit model in launch words (`patterns.py:14-30` `launch_model`).
 pub fn launch_model(args: &[String]) -> Option<String> {
     let mut args = args;
     if args.len() >= 3 && args[0] == "cd" && args[2] == "&&" { args = &args[3..]; }
@@ -2697,8 +2349,6 @@ pub fn launch_model(args: &[String]) -> Option<String> {
     }
 }
 
-/// The effective agy selector carried by a Start, never an env label or a model written on a seat
-/// (`driver.py:47-64`).
 pub fn antigravity_model(command: &str, shell: bool) -> Option<String> {
     let words: Vec<String> = if shell {
         if command.contains('\n') || command.contains('\r') { return None; }
@@ -2811,8 +2461,6 @@ fn mount_char(buf: &mut String, chars: &[char], i: &mut usize) {
     }
 }
 
-/// `(epoch, why)` for a record's `until` (`driver.py:98-118`).
-///
 /// A value neither reads as is UNKNOWN, never a guess: the coordinator parses this field with
 /// `datetime.fromisoformat` at startup, so a value this tree cannot read is one that kills the seat at
 /// once.
@@ -2845,7 +2493,6 @@ pub fn until_epoch(value: &serde_json::Value) -> (Option<f64>, Option<String>) {
     }
 }
 
-/// Why a driven seat's coordinator would stop on its first pass, or None (`driver.py:121-134`).
 pub fn past_until(
     record: &serde_json::Map<String, serde_json::Value>,
     now: f64,
@@ -2867,8 +2514,6 @@ pub fn past_until(
     } else { None }
 }
 
-/// Why a driven seat's `repo` names no clone on this host, or None (`driver.py:137-146`). A seat on
-/// another node is not judged here.
 pub fn missing_repo(
     record: &serde_json::Map<String, serde_json::Value>,
     node: Option<&str>,
@@ -2885,8 +2530,6 @@ pub fn missing_repo(
     None
 }
 
-/// The model a driven seat's `agent_cmd` actually runs: its single `--model <value>` token, else None
-/// (`driver.py:149-161`).
 pub fn command_model(record: &serde_json::Map<String, serde_json::Value>) -> Option<String> {
     let command = record.get("agent_cmd")?.as_str()?;
     let words = split_words(command).ok()?;
@@ -2900,9 +2543,6 @@ pub fn command_model(record: &serde_json::Map<String, serde_json::Value>) -> Opt
     Some(words[at[0] + 1].clone())
 }
 
-/// `[(word, start, end)]` for a shell line, with each word's byte span in the ORIGINAL text, or an error
-/// naming why (`driver.py:164-186`).
-///
 /// The spans are what makes a rewrite safe: the one word that moves is spliced in place, so every other
 /// byte of the command (a redirect, a pipe, a quoted prompt) is the byte it was. `end` is the word's own
 /// last byte: a trailing escaped space belongs to the word, so the trim stops at a backslash.
@@ -2989,20 +2629,10 @@ pub fn tokens(command: &str) -> Result<Vec<(String, usize, usize)>, String> {
     Ok(out)
 }
 
-/// `command` with the bytes `[start, end)` replaced by `value`, quoted only when it needs quoting
-/// (`driver.py:197-199`).
 fn splice(command: &str, start: usize, end: usize, value: &str) -> String {
     format!("{}{}{}", &command[..start], quote(value), &command[end..])
 }
 
-/// `(fields, why)`: the record fields a driven seat's command must carry to run `model`, or why it
-/// cannot (`driver.py:221-242`).
-///
-/// `agent_cmd` is shell text, so its model is rewritten at the TOKEN level, never by substring: a
-/// `--model` inside a quoted prompt is data, not a selection, and only the one word after the flag
-/// moves. `require_cmd` is the login check and its pattern names the model literally, so the command's
-/// old selector is replaced there too.
-/// Catalog CLIs whose model is a file the start writes, not a flag (`driver.py` `MODEL_FILE_CLIS`, 5c75bb70ff6b).
 const MODEL_FILE_CLIS: &[&str] = &["opencode"];
 
 pub fn with_model(
@@ -3066,14 +2696,6 @@ pub fn with_model(
 
 /// The record fields that make a vendor seat's launch line run `model`, the ONE aimer every writer and every start
 /// shares (`fleet seat set --model`, `fleet seat model`, and the start a relaunch, resume or wake builds).
-///
-/// THE CLASS (12-10, fleet-rebuild-neon): `fleet seat model fleet-rebuild-neon claude-opus-5-5-high` wrote the record's
-/// `model` while its `agent_cmd` still spelled `--model gemini-4-neon-medium`, so `fleet seat relaunch --dry-run` planned
-/// `agy --model gemini-4-neon-medium` beside `FLEET_MODEL_ID=claude-opus-5-5-high`: the label said one model and the line
-/// ran another. A line that names one model is aimed at the record's ([`with_model`]); a line that names none (a catalog
-/// seat whose line the start fills from the record, a model-file CLI) needs no aiming; a line whose model this tree cannot
-/// aim (two `--model` words, unsplittable text) is Err, so the caller refuses naming the disagreement rather than starting
-/// on a model nobody recorded.
 pub fn aim_at_model(
     record: &serde_json::Map<String, serde_json::Value>,
     model: &str,
@@ -3082,9 +2704,9 @@ pub fn aim_at_model(
     let command = record.get("agent_cmd").and_then(|v| v.as_str()).filter(|c| !c.trim().is_empty());
     let model_file = record.get("cli").and_then(|v| v.as_str()).is_some_and(|cli| MODEL_FILE_CLIS.contains(&cli));
     if command.is_none() && !model_file { return Ok(only_model()); }
-    // THE LINE KEEPS ITS OWN SPELLING (census 12-10: devin seats record `devin/swe-2-1-medium` and run `--model
-    // swe-2-1-medium`): a record id is the line's model under a provider prefix, so a line naming the record's last
-    // segment already runs it and is left as written, and a line that spells no prefix is aimed at the last segment.
+    // THE LINE KEEPS ITS OWN SPELLING: a record id is the line's model under a provider prefix, so a line naming the
+    // record's last segment already runs it and is left as written, and a line that spells no prefix is aimed at the
+    // last segment.
     let bare = model.rsplit('/').next().unwrap_or(model);
     let spelled = match command.and_then(|c| launch_model(&split_words(c).ok()?)) {
         Some(old) if old == model || old == bare => return Ok(only_model()),
@@ -3106,9 +2728,6 @@ pub fn aim_at_model(
     }
 }
 
-/// `(fields, why)`: the record fields a driven seat's command must carry to work in `cwd`, or why it
-/// cannot (`driver.py:202-218`).
-///
 /// The coordinator's `--repo` is the clone it confirms a claimed sha in, and the recorded `agent_cmd`
 /// opens with `cd <path> && exec ...`; both name the same folder, so both move together. A command with
 /// no leading `cd` keeps its words: only the folder the record names moves.

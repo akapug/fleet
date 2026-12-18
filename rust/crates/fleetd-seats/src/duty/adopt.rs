@@ -1,6 +1,3 @@
-//! `fleet seat add <seat> --adopt-launch PATH`: a seat's gen 1 `launch.sh`, read ONCE into its record, so this tree
-//! starts it with no gen 1 catalog and no gen 1 code (gen3 `fleetd/seats/adopt.py`, ported word for word).
-//!
 //! What a launch line may hold, and what each becomes. Anything else REFUSES by name, so no word is dropped silently:
 //!   comments and the shebang                        nothing (`#`)
 //!   `unset CLAUDE_CODE_CHILD_SESSION ...`           nothing: `harnesses.STRIPPED` unsets them
@@ -8,11 +5,11 @@
 //!   `ANTHROPIC_AUTH_TOKEN=$(cat <dir>/token ...)`   nothing: the start reads the same 0600 file; another file refuses
 //!   the guard preflight block                       nothing: the hooks are rendered at launch
 //!   `exec python3 <owner> -- /bin/sh -c '<inner>' fleet-seat-harness "$@"`, whose inner is
-//!     `exec env -u N ... K=V ... python3 [-I -B] <owner> --recipe-exec claude <args> "$@"`:
-//!       each `-u N`   `launch_unset`
-//!       each `K=V`    `launch_env` (a name the harness owns is computed per start, never adopted — the caller filters)
-//!       the wall-hold `$(python3 -I <release>/fleet/seat_front.py route <file> <port> <path> <s>)` word   `front_route`
-//!       `<args>`      `launch_args`, in order
+//!   `exec env -u N ... K=V ... python3 [-I -B] <owner> --recipe-exec claude <args> "$@"`:
+//!   each `-u N`   `launch_unset`
+//!   each `K=V`    `launch_env` (a name the harness owns is computed per start, never adopted — the caller filters)
+//!   the wall-hold `$(python3 -I <release>/fleet/seat_front.py route <file> <port> <path> <s>)` word   `front_route`
+//!   `<args>`      `launch_args`, in order
 //!
 //! A file that is already fleet 0.1's own launcher (it execs `fleetc cli launch`) is refused as native: its record holds
 //! its words already, so re-reading it would adopt the adopter.
@@ -30,7 +27,6 @@ pub struct Launched {
 }
 
 impl Launched {
-    /// Gen3 `adopt.record`: retain unrelated facts and ignore empty launcher fields.
     pub(super) fn apply_to(self, held: &mut serde_json::Map<String, serde_json::Value>, origin: serde_json::Value) {
         use serde_json::{json, Value};
         for key in ["backend", "attempt", "pane_key", "source", "error", "v", "updated"] {
@@ -62,17 +58,14 @@ impl Launched {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Unparsed(pub String);
 
-/// Whether the text is already fleet 0.1's own launcher (gen3 `NATIVE`): such a file is adopted already.
 fn is_native(text: &str) -> bool {
     text.contains("/bin/fleetc cli launch --from-launcher --seat ")
 }
 
-/// `true` when `word` is an owner path: it ends in `/seat_launch_owner.py` (gen3 `OWNER`).
 fn is_owner(word: &str) -> bool {
     word.ends_with("/seat_launch_owner.py")
 }
 
-/// Remove only the matched substitution (gen3 `WALLHOLD`), leaving any following quote for the word splitter.
 fn wallhold(line: &str) -> Result<(Option<String>, String), Unparsed> {
     const PREFIX: &str = " $(python3 -I ";
     let mut found = line.match_indices(PREFIX).filter_map(|(start, _)| {
@@ -104,7 +97,6 @@ pub fn split_words(line: &str) -> Result<Vec<String>, Unparsed> {
     crate::recipe::split_words(line).map_err(Unparsed)
 }
 
-/// `K=V` with a shell name on the left (gen3 `ENV_WORD`), `None` when `word` is not one.
 fn env_word(word: &str) -> Option<(String, String)> {
     let (name, value) = word.split_once('=')?;
     let mut ch = name.chars();
@@ -114,8 +106,6 @@ fn env_word(word: &str) -> Option<(String, String)> {
     Some((name.to_owned(), value.to_owned()))
 }
 
-/// Read one gen 1 `launch.sh`'s text (gen3 `from_launch_sh`), or the word that refused it. `directory` is the seat's own:
-/// a token line reading another folder's token names a proxy directory.
 pub fn from_launch_sh(text: &str, directory: Option<&std::path::Path>) -> Result<Launched, Unparsed> {
     if is_native(text) {
         return Err(Unparsed("this launcher is fleet 0.1's already (it execs `fleetc cli launch`); its seat's record holds its words".into()));
@@ -208,24 +198,19 @@ pub fn from_launch_sh(text: &str, directory: Option<&std::path::Path>) -> Result
     Ok(Launched { launch_env: env, launch_args: args.to_vec(), launch_unset: unset, front_route: route, proxy_dir })
 }
 
-/// The token line's file, when `line` is `ANTHROPIC_AUTH_TOKEN=$(cat <file> 2>/dev/null); export ANTHROPIC_AUTH_TOKEN;?`
-/// (gen3 `TOKEN`).
 fn token_line(line: &str) -> Option<&str> {
     let rest = line.strip_prefix("ANTHROPIC_AUTH_TOKEN=$(cat ")?;
     let (file, tail) = rest.split_once(" 2>/dev/null); export ANTHROPIC_AUTH_TOKEN")?;
     (!file.is_empty() && !file.contains(char::is_whitespace) && matches!(tail, ";" | "")).then_some(file)
 }
 
-/// `realpath` (gen3 `os.path.realpath`) for the token's directory comparison; a path that does not resolve is itself.
 fn real(path: &std::path::Path) -> std::path::PathBuf {
     std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
 }
 
-/// Whether `line` is one of the shapes gen 1's renderer wrote around the exec, each dropped (gen3 `DROPPED`).
 fn dropped(line: &str) -> bool {
     if line.starts_with('#') { return true; }
     if let Some(rest) = line.strip_prefix("unset ") {
-        // gen3's shape is `unset (CLAUDE_CODE_[A-Z_]+ ?)+`: EVERY name is a CLAUDE_CODE_ constant, at least one.
         let names: Vec<&str> = rest.split_whitespace().collect();
         let all_claude = !names.is_empty()
             && names.iter().all(|w| {

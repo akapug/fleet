@@ -1,4 +1,3 @@
-//! Self-healing loop outcome decoders, ratings projection, and `fleet heal judge` (Gen3 `fleetd/bones/loops.py`).
 
 use super::{BusEvent, RawEvent};
 use crate::kernel::clock_hm;
@@ -69,7 +68,6 @@ impl LoopsSettings {
     }
 }
 
-/// Map a kernel remedy result string to a loop outcome (Gen3 `loops._kind_of`).
 pub fn kind_of(result: &str, applied: &str) -> &'static str {
     if result.starts_with("remedy failed")
         || result.starts_with("page undelivered")
@@ -141,7 +139,6 @@ fn kernel_remedy_spec(remedy: &str) -> Option<(&'static str, &'static str, bool,
     }
 }
 
-/// Decode one line from `loop-outcomes.jsonl` (Gen3 `loops.ledger_decoder`).
 pub fn decode_ledger_line(line: &str, now: f64, horizon_s: f64) -> Result<Vec<RawEvent>, String> {
     if line.trim().is_empty() {
         return Ok(Vec::new());
@@ -205,7 +202,6 @@ pub fn decode_ledger_line(line: &str, now: f64, horizon_s: f64) -> Result<Vec<Ra
     }
 }
 
-/// Decode one line from `bones-outcomes.jsonl` (Gen3 `loops.kernel_decoder`).
 pub fn decode_kernel_line(line: &str, now: f64, horizon_s: f64) -> Result<Vec<RawEvent>, String> {
     if !line.contains("\"done\"") {
         return Ok(Vec::new());
@@ -257,7 +253,6 @@ pub fn decode_kernel_line(line: &str, now: f64, horizon_s: f64) -> Result<Vec<Ra
     }])
 }
 
-/// Decode one line from `release-follow/decisions.jsonl` (Gen3 `loops.decisions_decoder`).
 pub fn decode_decisions_line(
     line: &str,
     now: f64,
@@ -305,7 +300,6 @@ pub fn decode_decisions_line(
     }])
 }
 
-/// Decode one line from `artifacts/fleet/journal.jsonl` (Gen3 `loops.journal_decoder`).
 pub fn decode_journal_line(
     line: &str,
     now: f64,
@@ -412,7 +406,6 @@ pub struct LoopCounts {
     pub episodes: usize,
 }
 
-/// Folded loop ratings projection (Gen3 `loops.init` / `apply` / `counts`).
 #[derive(Clone, Debug, Default)]
 pub struct LoopState {
     pub episodes: BTreeMap<String, BTreeMap<String, LoopEpisode>>,
@@ -566,7 +559,6 @@ impl LoopState {
         None
     }
 
-    /// The loop a hand remedy counts against (Gen3 `loops.hand_owner`).
     pub fn hand_owner<'a>(&'a self, h: &'a LoopHand, join_s: f64) -> &'a str {
         let prefix = format!("{}|", h.target);
         let mut best: Option<(f64, &str)> = None;
@@ -654,7 +646,6 @@ pub fn append_loop_row(
         .map_err(|e| e.to_string())
 }
 
-/// `fleet heal judge LOOP EPISODE false|right --why TEXT` -> `(lines, rc)` (Gen3 `loops.serve_judge`).
 pub fn serve_judge(
     global_dir: &Path,
     by: Option<&str>,
@@ -750,7 +741,6 @@ fn format_loop_row(loop_name: &str, window: &str, c: &LoopCounts, clock: &str) -
     }
 }
 
-/// Render `fleet q loops [--episodes]` (Gen3 `loops.query`).
 pub fn query_loops(
     state: &LoopState,
     probes: &BTreeMap<String, ProbeReading>,
@@ -1085,7 +1075,7 @@ impl Loops {
                     };
                 };
                 let where_ = root.join(path);
-                match std::fs::read(&where_).and_then(|b| {
+                match fleetd_infra::fs::read_regular(&where_).and_then(|b| {
                     decode::<Value>(&b).map_err(|e| std::io::Error::other(e.to_string()))
                 }) {
                     Ok(doc) => match doc.get(field).and_then(Value::as_f64) {
@@ -1113,8 +1103,6 @@ impl Loops {
         }
     }
 
-    /// Render `fleet q loops [--episodes]` over the ratings the loop tails folded; None while they are not mounted (gen3
-    /// mounts the loops projection only under `heal.enabled`).
     pub fn query(
         &self,
         values: &Map<String, Value>,
@@ -1154,5 +1142,70 @@ impl LoopState {
             + self.judged.values().map(BTreeMap::len).sum::<usize>()
             + self.hands.values().map(Vec::len).sum::<usize>();
         (entries, (nested(&self.episodes) + judged + hands + self.last.heap_bytes()) as u64)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::symlink;
+
+    #[test]
+    fn read_probe_refuses_symlink_file_and_reads_regular() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.subsec_nanos());
+        let tmp = std::env::temp_dir().join(format!(
+            "fleetd-bones-ratings-probe-{}-{nanos}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let global = tmp.join("global");
+        let fab = tmp.join("fab");
+        let dir = fab.join(".state/release-follow");
+        std::fs::create_dir_all(&global).unwrap();
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let outside = tmp.join("outside.json");
+        std::fs::write(&outside, r#"{"epoch": 1700000123.0}"#).unwrap();
+
+        let probe_file = dir.join("last-decision.json");
+        symlink(&outside, &probe_file).unwrap();
+
+        let loops = Loops::new(global, Some(fab), LoopsSettings::default(), None);
+        let values = Map::new();
+
+        // Symlink must be refused (fail closed), never followed to read `outside.json`.
+        let sym = loops.read_probe(catalogue_probe("release-follow"), &values, None, &[]);
+        assert!(
+            sym.last_at.is_none(),
+            "symlink probe file must be refused, got {sym:?}"
+        );
+        assert!(
+            sym.why.as_deref().is_some_and(|w| w.contains("unread")),
+            "symlink refusal must report unread reason, got {sym:?}"
+        );
+
+        // Directory at the probe path must also report unread.
+        std::fs::remove_file(&probe_file).unwrap();
+        std::fs::create_dir(&probe_file).unwrap();
+        let dir_read = loops.read_probe(catalogue_probe("release-follow"), &values, None, &[]);
+        assert!(
+            dir_read.last_at.is_none(),
+            "directory probe path must be refused, got {dir_read:?}"
+        );
+        assert!(
+            dir_read.why.as_deref().is_some_and(|w| w.contains("unread")),
+            "directory refusal must report unread reason, got {dir_read:?}"
+        );
+
+        // Regular file must succeed.
+        std::fs::remove_dir(&probe_file).unwrap();
+        std::fs::write(&probe_file, r#"{"epoch": 1700000123.0}"#).unwrap();
+        let ok = loops.read_probe(catalogue_probe("release-follow"), &values, None, &[]);
+        assert_eq!(ok.last_at, Some(1700000123.0));
+        assert!(ok.why.is_none(), "regular file must have no error: {ok:?}");
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

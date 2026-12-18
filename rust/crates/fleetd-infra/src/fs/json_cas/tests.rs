@@ -195,8 +195,6 @@ fn sync_failure_reports_the_new_visible_version() {
 
 #[test]
 fn a_serde_token_member_name_survives_a_rewrite() {
-    // The record reads as a plain object in Gen3 (json.loads); the rewrite must
-    // keep it and stay readable, not brick the record with its own output.
     let dir = Sandbox::new();
     let record = dir.seeded(br#"{"$serde_json::private::RawValue":"{\"a\":1}"}"#, 512);
     let version = record.snapshot().unwrap().version();
@@ -259,7 +257,6 @@ fn span_contract_workspace_value_decode_keeps_literal_member_names() {
 
 #[test]
 fn the_byte_limit_is_the_callers_setting_not_a_literal_ceiling() {
-    // DECISIONS.md line 8: a limit is a setting the caller fills, never a literal.
     let dir = Sandbox::new();
     let path = dir.0.join("record.json");
     for cap in [32 * 1024 * 1024, usize::MAX] {

@@ -1,17 +1,5 @@
 //! The resident that holds this duty's capacity reading for the spawn door: one read of the inputs, kept in memory and
 //! answered by function call, recomputed when an input moves.
-//!
-//! THE GEN3 FAILURE IT REPLACES (12-03, hook.stats on gen3's native front at 11:50am PT: plan-pace 246 and subagent-cap
-//! about 35 hand-backs to the Python front after one front start). Gen3's door facts were a snapshot file the Python
-//! resident wrote only when something read it (the sensor look, a subscription of the main clock's pass), each entry good
-//! for 60 s. After a start the first pass ran for minutes, nothing read, nothing published, and the native reader judged the
-//! file stale and handed every call back. Gen5 has no snapshot and no hand-back: the reading is computed before the front
-//! takes its first call (`Resident::start` returns after round 0), held here, and recomputed on the kernel's change signal
-//! for each input it reads (the settings override file, the seat register, the seat catalog: inotify through their
-//! directories, fleetd_infra::wait), at the next instant a standing word or budget ends (its owner-zone day), and at once
-//! after this duty's own write (`capacity set`). At rest it makes no wakeup. A reader always gets the held answer with its
-//! age; nothing it reads can be too old to answer, because nothing but an input change makes it older than the truth.
-//! (Design row: PLAN.md 11:53am PT, 5b350a8; DECISIONS 12:35pm PT, measured gen3 failures are redesigned.)
 
 use crate::capacity::Inputs;
 use crate::census::{Census, Knobs};
@@ -62,8 +50,6 @@ impl Held {
                     max_bytes: s.number("planner.slots_memo_max_bytes").unwrap_or_default() as u64,
                     stopped: Default::default(),
                 };
-                // One process census a round: seats with no fresh memo for plan-pace, plus spend-roster seats when a
-                // multi-pool family uses capacity.bind_only_spent_pools (gen3 3a14592de230 `_gone`).
                 if let Some(program) = program {
                     let unproven: std::collections::BTreeSet<String> = records
                         .as_ref()
@@ -82,9 +68,6 @@ impl Held {
             }
             Err(why) => (pace::Knobs::of(root, &Settings::empty()), pace::Reading::unread(at, format!("settings unread ({why})"))),
         };
-        // The family budgets split over the seats spending them, from the census this round already took (no second one:
-        // a seat with no live process is idle) AND from its own proxy's 429s over the window (`proxy429`, gen3's other
-        // half of `activity_of`). One ledger pass answers every seat the census did not prove gone.
         if !room.gone.is_empty() {
             // The board's own window (`planpace.error_window_s` through Knobs::window_s), in whole minutes.
             let window_min = if knobs.window_s > 0.0 {
@@ -128,7 +111,6 @@ struct Shared {
     program: Option<LiveReader>,
     /// Duty 2's seat verdicts (the front's `live` reader): each spawn-reading row's liveness word.
     verdicts: Option<LiveReader>,
-    /// Ordered latest-wins off-lock writer for native capacity snapshots (`2ea800a560cd`, `7c85c255022b`).
     native_writer: reading::NativeWriter,
 }
 
@@ -154,7 +136,6 @@ impl Shared {
         }
         let held = Arc::clone(held);
         let root = self.root.clone();
-        // A writer that cannot start says so here (task/13855): the job is dropped, never silently.
         if let Err(e) = self.native_writer.submit(Box::new(move || {
             let _ = reading::publish_native_all(&held.inputs, &held.room, &root, &seats, held.at, &state_dir, 120.0, None);
         })) {
@@ -200,8 +181,7 @@ impl Resident {
             .filter(|n| n.is_finite() && *n > 0.0)
             .map_or(0, |n| n.min((16 * 1024 * 1024) as f64) as usize);
         // The watches are taken BEFORE round 0 reads: a change after round 0's read is then always signalled, and one
-        // before it is in round 0 (12-03, the resident test: a write right after start was missed when the thread took
-        // its watches only once it ran).
+        // before it is in round 0.
         let waiter = Waiter::new(buffer).map(|mut w| {
             for (dir, _) in watched_with(root, &init_settings)
                 .into_iter()
@@ -392,10 +372,7 @@ fn watched_with(root: &Path, s: &Settings) -> WatchList {
     out
 }
 
-/// The free-slots memos: every seat's memo writer restamps on its own hook events (about one write a second across the
-/// estate on 12-07), so a memo that moved is read at most once per `planner.memo_round_floor_s` after the last round, never a
-/// round per write (12-07, meta b70cab24: a round per memo write held planner-resident at 32-82% of a core). A name ending
-/// in `*` names a prefix.
+/// The free-slots memos: every seat's memo writer restamps on its own hook events, so a memo that moved is read at most once per `planner.memo_round_floor_s` after the last round, never a round per write.
 fn memo_watched_with(root: &Path, s: &Settings) -> WatchList {
     vec![(s.path(root, "planner.slots_dir"), Some(vec![format!("{MEMO_PREFIX}*").into()]))]
 }
@@ -480,9 +457,6 @@ fn watch(shared: &Shared, mut waiter: Waiter) {
         if shared.stop.load(Ordering::SeqCst) {
             return;
         }
-        // A deadline that passed is due even when the wait came back on other entries of a watched directory: .state takes
-        // hundreds of unrelated writes a second, so a wait that ends on its timeout is rare, and a floored memo or an
-        // expiry waited on it (12-07, neon's read of meta b70cab24).
         let timed_out = signals.is_empty() || end.is_some_and(|e| now() >= e);
         let moved = signals.iter().any(|sig| names(&dirs, sig));
         let paced = signals.iter().any(|sig| names(&pace_dirs, sig));
@@ -572,9 +546,7 @@ mod tests {
     }
 
 
-    /// Work per write is bounded: N free-slots memo writes inside `planner.memo_round_floor_s` of the last round are one
-    /// round at the floor, never N (12-07, meta b70cab24: a round per memo write, about one a second across the estate,
-    /// held planner-resident at 32-82% of a core; each round re-reads every input and walks /proc).
+    /// Work per write is bounded: N free-slots memo writes inside `planner.memo_round_floor_s` of the last round are one round at the floor, never N.
     #[test]
     fn a_burst_of_memo_writes_is_one_round_at_the_floor() {
         let root = root();

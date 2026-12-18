@@ -56,7 +56,6 @@ func TestAWaitWithNoPinCarriesOntoTheSelectedRelease(t *testing.T) {
 	}
 }
 
-// fleet-codex's read of 8207c4fdd5: every Readlink error read as "no pin", so a pin that is there and is no link fell back to front.
 func TestAPinThatIsNotALinkIsNeverReadAsNoPin(t *testing.T) {
 	root := carryEstate(t, "")
 	if err := os.Symlink(filepath.Join("releases", "bbb"), filepath.Join(root, "front")); err != nil {

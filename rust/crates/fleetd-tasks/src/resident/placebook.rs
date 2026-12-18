@@ -1,7 +1,3 @@
-//! The placement door's ledger as a source (gen3 fleetd/bones/places.py `mount`: `FileTail("places", ..., decode)`): each
-//! act and refusal the door appends (`places.ledger_file`, crate::places) is read past its cursor and emitted as one
-//! `place.outcome` event at the row's own instant, keyed `place/<row>/<act>/<at>`. A line that is not a JSON object with a
-//! representable numeric `at` is skipped. `fleet q places` folds the same ledger at read (crate::books).
 
 use fleetd_bones::clock::{Body, Ctx, Input, Mount, Outcome};
 use fleetd_bones::Bones;
@@ -12,7 +8,6 @@ use std::time::{Duration, UNIX_EPOCH};
 pub const TAIL: &str = "timer:kernel:tail:places";
 const FIELDS: [&str; 9] = ["ok", "act", "row", "seat", "by", "role", "key", "refusal", "why"];
 
-/// gen3 `decode`: (key, data, at) for one ledger line, or None.
 pub fn decode(line: &[u8]) -> Option<(String, Value, f64)> {
     let row: Map<String, Value> = fleetd_infra::json::decode(line).ok()?;
     let at = row.get("at").filter(|v| v.is_number())?.as_f64()?;

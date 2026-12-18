@@ -1,24 +1,3 @@
-//! SessionStart, every leg (startup, resume, clear, compact): gen3 fleetd/hooks/sessionstart.py and rungs/session_start.py
-//! (d7641b7c). The hosted rule (rules/session_start.ts) says what the `sessionstart.answer` fact answers; this module is that
-//! fact and the two writes it asks for, both run only once the answer has left (crate::settle):
-//!
-//! 1. the join (`sessionstart_join`): an enrolled seat's native join, through the SessionStart seam ([`SessionStartSeam`],
-//!    served by the front over duty 9's join). gen3 joined inside the call; here the call reads what the join would answer
-//!    (the seam's `plan`) and the join itself is settled with the answer, so a reply that never reached the seat joins
-//!    nothing (fleet-codex's ruling, meld row 12-04 01:54Z).
-//! 2. the context boundary (`sessionstart_boundary`, gen3 `boundary`): the session's start edge in counters.json
-//!    (`record.session_started`), and for every source that does not keep its context (`inject.context_preserving_sources`)
-//!    the inject seen-state dropped with its epoch marker (`_ledger.forget_session`), the taught hook texts
-//!    (`hooktext.forget`) and the steer latches (`door_notes.forget_steers`). For an enabled compact, the same boundary
-//!    consumes the exact PreCompact record vouched for before the answer and records the resume-turn outcome.
-//!
-//! WHO IS JOINING. A hook call carries no proof. gen3 reads the caller's FLEETD_KEY_FILE, from the kernel's read of the
-//! peer (SO_PEERCRED and /proc), proves the file's seed makes the public key it names, and takes that key's enrolled
-//! context (parts/join.py HookSeam). That is a same-UID compatibility signal, never a launch binding or an RPC identity:
-//! here it is read natively ([`key_seat`]) only from the effective `seats.key_dir` (absolute as given, else under the global
-//! dir; empty reads no key), held without following a link, and its key resolved through the front's identity store. A key
-//! anywhere else answers the unenrolled banner (divergence `sessionstart-key-outside-key-dir`). Hosted code and the reply
-//! see only the typed result's seat name, never the path or the key.
 
 mod resume;
 
@@ -37,39 +16,27 @@ use crate::settle::pk_slug;
 use fleetd_infra::pyjson::{self, PyJson};
 use serde_json::{json, Map, Value};
 
-/// gen3 actors.SIDECHAIN_RULE.
 pub(crate) const SIDECHAIN_RULE: &str = "the parent alone arms the bare-seat waiter; helpers do not arm, replace, or stop it; use only existing authorized role addresses; report to your parent";
-/// gen3 `SEATS_ONLY`: who the arm is for.
 const SEATS_ONLY: &str = "the seat's own conversation only; the parent alone arms the bare-seat waiter; helpers do not arm, replace, or stop it; use only existing authorized role addresses";
-/// gen3 `PROJECT_BEACON`: what the arm covers, and what it does not (gen3 916e590e: a project's own beacon sat unarmed about
-/// 2.5 days behind "Your beacon is already armed ..., so nothing is owed").
 const PROJECT_BEACON: &str = "If your project runs its own beacon or wake monitor, arm that too; this line covers only the fleet chat waiter.";
-/// gen3 `CV_LINE`.
 const CV_LINE: &str = "cv: `cv search QUERY`, `cv show <id>`, `cv cat <id> <tool_use_id>`, `cv pack`, `cv splice`; `cv --help`.";
 /// The real shipping command that enrolls a seat. The binary is named by its full path: it is not always on a seat's PATH.
 fn enroll() -> String {
     format!("{} tick seat_keys --enrol-missing --apply", fleetd_seats::duty::fleetd_word())
 }
-/// gen3 inject/_common.py SEEN_TTL: an epoch marker older than this is swept at the next boundary.
 const SEEN_TTL_S: u64 = 7 * 86_400;
-/// gen3 record.COUNTERS_LOCK_WAIT_S: the counters' dir flock, waited for at most a second.
 const COUNTERS_LOCK_WAIT: Duration = Duration::from_secs(1);
 const COUNTERS_LOCK_STEP: Duration = Duration::from_millis(5);
-/// gen3 _ledger.forget_session's seen-lock wait (`pk.flock_ex(..., timeout=5.0)`).
 const SEEN_LOCK_WAIT: Duration = Duration::from_secs(5);
 /// The most bytes a seat key document may hold, metadata included (fleet-codex's confined reader).
 const MAX_SEAT_KEY_BYTES: u64 = 4096;
-/// The labels a launch reports about itself (gen3 `_runtime`, client/cmd/fleet/chatjoin.go), each read as `home.env`.
 const RUNTIME_LABELS: &[(&str, &str)] =
     &[("agent_harness", "AGENT_HARNESS"), ("family", "MODEL_FAMILY"), ("backend", "MODEL_BACKEND"), ("model", "MODEL_ID")];
 
-/// gen3 `SUBAGENT_NOTE`: a subagent's whole SessionStart answer.
 pub fn subagent_note() -> String {
     format!("[fleet chat] you are a subagent of this seat, not the seat: {SIDECHAIN_RULE}.")
 }
 
-/// An enrolled identity, as the front's identity store holds it (gen3 seatauth context). Native only: hosted code sees
-/// its name and nothing else, and its Debug shows the name alone.
 #[derive(Clone, PartialEq, Eq)]
 pub struct EnrolledSeat {
     pub name: String,
@@ -84,7 +51,6 @@ impl std::fmt::Debug for EnrolledSeat {
     }
 }
 
-/// What the caller's key file proves (gen3 HookSeam.context): typed, never the path or the key.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum KeySeat {
     /// The key is one this resident holds for an enrolled seat.
@@ -98,7 +64,6 @@ pub enum KeySeat {
     NotHeld,
 }
 
-/// The join a SessionStart asks for (gen3 `answer`'s request).
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct JoinAsk {
     pub runtime: Value,
@@ -124,18 +89,14 @@ pub trait SessionStartSeam: Send + Sync {
     fn plan(&self, seat: &EnrolledSeat, ask: &JoinAsk) -> Result<Joined, String>;
     /// The join itself (run once the answer has left).
     fn join(&self, seat: &EnrolledSeat, ask: &JoinAsk) -> Result<Joined, String>;
-    /// The room a working directory's checkout names (gen3 seatwho `_room_of_root`), or None.
     fn room_of(&self, cwd: &str) -> Option<String>;
-    /// The chat roster's rows (gen3 seatwho.roster): {} when unreadable.
     fn roster(&self) -> Map<String, Value>;
-    /// gen3 seatwho.pane_woken: only a pane line wakes this seat (a hookless family).
     fn pane_woken(&self, seat: &str) -> bool;
     /// The names the seat's beacon recipe is looked up by (`fleetd_seats::recipe::arm_names` over its register record):
     /// none for a seat with no record, which arms the `*` recipe.
     fn arm_names(&self, _seat: &str) -> Vec<String> {
         Vec::new()
     }
-    /// gen3 sessionstart.covering: who already serves (seat, session) as a live beacon, or None.
     fn covering(&self, seat: &str, session: &str) -> Option<String>;
     /// The chat folder (the steer latches live there).
     fn chat_dir(&self) -> PathBuf;
@@ -149,33 +110,25 @@ pub trait SessionStartSeam: Send + Sync {
 #[derive(Clone)]
 pub struct SessionStartSeams(pub Arc<dyn SessionStartSeam>);
 
-/// What a SessionStart call's caller is, read natively from the peer environment the front read (gen3 `caller.environ`)
-/// before the call is evaluated. The key file's path stays here; the fact sees `seat`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Caller {
     pub seat: KeySeat,
-    /// The launch's self-reported labels (gen3 `_runtime`).
     pub runtime: Value,
-    /// FLEET_CHAT_ROOM and FLEET_CHAT_ROOM_SOURCE (gen3 resolve_homing's launch seam).
     pub chat_room: Option<String>,
     pub chat_room_derived: bool,
     /// The pane: ORCA_TERMINAL_HANDLE, HERDR_PANE_ID, TMUX_PANE, the first that is set.
     pub pane: Option<String>,
-    /// The declared seat name (gen3 home.chat_name); None when unset or not a seat name.
     pub chat_name: Option<String>,
-    /// gen3 resumeturn.enabled: FLEET_RESUME_TURN is not 0/off/no.
     pub resume_turn: bool,
     resume_actor: String,
     resume_spiral: Option<String>,
     resume_window: Option<String>,
 }
 
-/// gen3 `home.env(name)`: FLEET_<name>, then MELD_<name>.
 fn home_env<'a>(env: &'a BTreeMap<String, String>, name: &str) -> Option<&'a str> {
     env.get(&format!("FLEET_{name}")).or_else(|| env.get(&format!("MELD_{name}"))).map(String::as_str)
 }
 
-/// gen3 home.chat_name: the declared name, the keeper suffix cut; a control character is no name.
 fn chat_name(env: &BTreeMap<String, String>) -> Option<String> {
     let raw = home_env(env, "CHAT_NAME").filter(|s| !s.is_empty())?;
     if raw.chars().any(char::is_control) {
@@ -292,14 +245,12 @@ pub fn key_seat(path: &Path, key_dir: Option<&Path>, seam: &dyn SessionStartSeam
     }
 }
 
-/// gen3 pk.launder: controls, format characters and line separators dropped, tabs kept.
 fn launder(s: &str) -> String {
     s.chars()
         .filter(|&c| c == '\t' || !(c.is_control() || matches!(c, '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2028}' | '\u{2029}' | '\u{2060}'..='\u{2064}' | '\u{2066}'..='\u{206f}' | '\u{feff}')))
         .collect()
 }
 
-/// A path setting with `{global}` read as the global dir and `~` expanded (gen3 `os.path.expanduser`).
 fn dir_setting(global_dir: &Path, settings: &BTreeMap<String, Value>, key: &str) -> Option<PathBuf> {
     let raw = settings.get(key).and_then(Value::as_str).filter(|s| !s.is_empty())?;
     let raw = raw.replace("{global}", &global_dir.to_string_lossy());
@@ -323,8 +274,6 @@ pub struct Answering<'a> {
     pub daemon_home: Option<&'a str>,
 }
 
-/// gen3 `sessionstart.answer`, as the `sessionstart.answer` fact: `{line}` and, when it records, the two writes it asks
-/// for (`join`, `boundary`) as their effect args; or `{not_moved}`.
 pub fn answer(a: &Answering<'_>) -> Value {
     let text = |key: &str| a.payload.get(key).and_then(Value::as_str);
     if text("agent_id").is_some_and(|s| !s.trim().is_empty()) {
@@ -386,7 +335,6 @@ pub fn answer(a: &Answering<'_>) -> Value {
                                   "request": {"runtime": ask.runtime, "room": ask.room, "room_source": ask.room_source, "cwd": ask.cwd}});
                 (joined.seat, Some(joined.room.clone()), joined.room, Some(join))
             }
-            // A refused join is said, and the boundary still records (gen3's caller.after#2).
             Err(why) => return json!({"line": format!("[fleet chat] JOIN REFUSED: {}", launder(&why)), "boundary": boundary}),
         }
     } else {
@@ -404,7 +352,6 @@ pub fn answer(a: &Answering<'_>) -> Value {
     out
 }
 
-/// gen3 `bound_seat`: the one seat whose roster row binds `session` as its current session, agreeing with the declared name.
 fn bound_seat(session: &str, roster: &Map<String, Value>, declared: Option<&str>) -> Option<String> {
     let current: Vec<&String> = roster.iter().filter(|(_, row)| row.get("session").and_then(Value::as_str) == Some(session)).map(|(n, _)| n).collect();
     let [one] = current.as_slice() else { return None };
@@ -414,7 +361,6 @@ fn bound_seat(session: &str, roster: &Map<String, Value>, declared: Option<&str>
     Some((*one).clone())
 }
 
-/// gen3 seatwho.seat_for_session: the current binding's seat, else a historical one, the first by name.
 fn seat_for_session(session: &str, roster: &Map<String, Value>) -> Option<String> {
     let mut current: Vec<&String> = Vec::new();
     let mut historical: Vec<&String> = Vec::new();
@@ -430,7 +376,6 @@ fn seat_for_session(session: &str, roster: &Map<String, Value>) -> Option<String
     current.first().or(historical.first()).map(|s| (*s).clone())
 }
 
-/// gen3 `unenrolled_banner`, with a separate diagnostic when SessionStart did not check the key.
 fn unenrolled_banner(caller: &Caller) -> String {
     let who = caller.chat_name.as_ref().map_or_else(|| "this seat".to_string(), |s| format!("seat '{s}'"));
     let state = match caller.seat {
@@ -444,7 +389,6 @@ fn unenrolled_banner(caller: &Caller) -> String {
     )
 }
 
-/// gen3 `scope_clause`.
 fn scope_clause(home_room: Option<&str>) -> String {
     match home_room {
         Some(room) if room != "main" => format!("; your home room {room} does NOT wake you row-by-row — catch up with fleet chat read when you wake, or arm the beacon with --ambient if the room is quiet"),
@@ -452,7 +396,6 @@ fn scope_clause(home_room: Option<&str>) -> String {
     }
 }
 
-/// gen3 `guide_path`: `chat.join_guide_path` when a file stands there.
 fn guide_path(global_dir: &Path, settings: &BTreeMap<String, Value>) -> Option<String> {
     dir_setting(global_dir, settings, "chat.join_guide_path").filter(|p| p.is_file()).map(|p| p.to_string_lossy().into_owned())
 }
@@ -462,7 +405,6 @@ fn constitution_path(global_dir: &Path, settings: &BTreeMap<String, Value>) -> O
     dir_setting(global_dir, settings, "chat.join_constitution_path").filter(|p| p.is_file()).map(|p| p.to_string_lossy().into_owned())
 }
 
-/// gen3 `join_banner`.
 fn join_banner(
     seat: &str,
     room: &str,
@@ -500,7 +442,6 @@ fn join_banner(
 }
 
 
-/// gen3 `droppable`: the seen-state is absent, or its directory takes an unlink, or the file a truncation.
 fn droppable(path: &Path) -> bool {
     if fs::symlink_metadata(path).is_err() {
         return true;
@@ -515,8 +456,6 @@ fn droppable(path: &Path) -> bool {
     path.parent().is_some_and(|d| writable(d, 0o3)) || writable(path, 0o2)
 }
 
-/// gen3 `compactend.py` (`93e114a82526`): harnesses that fire no SessionStart after a fold (default `["devin"]`)
-/// drop their seen-state and steer latches on a main-thread `PreCompact`, stamped `vouch: "precompact"`.
 pub(crate) fn precompact_boundary_effect(
     call: &crate::Call,
     default_env: &BTreeMap<String, String>,
@@ -556,9 +495,7 @@ fn clear_session_context(
     epoch: Option<&Value>,
 ) -> bool {
     let seen_dir = crate::settle::inject_seen_dir(global_dir, settings, daemon_home);
-    if let Some(taught) = dir_setting(global_dir, settings, "hooktext.taught_dir") {
-        let _ = fs::remove_file(taught.join(format!("{}.json", pk_slug(session))));
-    }
+    crate::hooktext::forget(global_dir, settings, daemon_home, session);
     let dropped = forget_session(&seen_dir, session, epoch);
     if let Some(chat_dir) = chat_dir { forget_steers(chat_dir, session); }
     dropped
@@ -569,8 +506,6 @@ fn write_py_json_atomic(path: &Path, doc: &PyJson) {
     let _ = fleetd_infra::fs::replace_atomic(path, text.as_bytes(), fleetd_infra::fs::ReplaceOptions { mode: 0o644 });
 }
 
-/// The `sessionstart_boundary` effect (gen3 `boundary`): the start edge, then for a source that does not keep its context
-/// the seen-state, its epoch marker, the taught texts and the steer latches. Fail-open as gen3's: each record is lost alone.
 pub fn settle_boundary(
     global_dir: &Path,
     settings: &BTreeMap<String, Value>,
@@ -596,9 +531,6 @@ pub fn settle_boundary(
     Ok(())
 }
 
-/// PreCompact context-boundary reset for harnesses in `inject.precompact_boundary_harnesses` (Devin by default;
-/// gen3 93e114a82526 / c1ac3bb22712): drops seen-state, taught texts and steer latches and marks the epoch as
-/// `{"source": "compact", "vouch": "precompact"}` so pinned rules return on the next prompt.
 pub(crate) fn precompact_boundary(
     global_dir: &Path,
     settings: &BTreeMap<String, Value>,
@@ -611,7 +543,6 @@ pub(crate) fn precompact_boundary(
     let _ = clear_session_context(global_dir, settings, daemon_home, chat_dir, session, Some(&epoch));
 }
 
-/// gen3 record.session_started: the birth edge in `<reflex-state>/<sid>/counters.json`, under the counters' dir lock.
 fn session_started(global_dir: &Path, sid: &str, pane: Option<&str>, source: &str) {
     if sid.len() > 80 || !sid.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-') { return; }
     let sd = crate::settle::session_dir(global_dir, sid);
@@ -636,14 +567,11 @@ fn session_started(global_dir: &Path, sid: &str, pane: Option<&str>, source: &st
     write_py_json_atomic(&path, &doc);
 }
 
-/// gen3 `_ledger.forget_session`: the seen-state dropped (unlink, else truncate) under its lock, then the epoch marker.
-/// False only when the suppression provably survived.
-fn forget_session(seen_dir: &Path, session: &str, epoch: Option<&Value>) -> bool {
+/// Drop `<seen_dir>/<slug>.json` (unlink, else truncate) under its lock. False only when suppression provably survived.
+fn drop_seen_file(seen_dir: &Path, session: &str) -> bool {
     let slug = pk_slug(session);
     let (seen, lock) = (seen_dir.join(format!("{slug}.json")), seen_dir.join(format!("{slug}.json.lock")));
     if !seen_dir.is_dir() {
-        // No directory, no state to drop; the boundary still happened, so its provenance is said.
-        mark_epoch(seen_dir, session, epoch);
         return true;
     }
     let lock_ok = fleetd_infra::fs::open_no_follow(&lock, OpenOptions::new().append(true).create(true), true)
@@ -657,11 +585,32 @@ fn forget_session(seen_dir: &Path, session: &str, epoch: Option<&Value>) -> bool
             .is_ok();
         if !truncated { return false; }
     }
+    true
+}
+
+/// Drop only `<seen_dir>/<slug>.json` under its lock without touching `.epoch` (for `PostCompact`,
+/// where `SessionStart(compact)` may have already stamped a vouched epoch marker).
+pub(crate) fn forget_seen_only(
+    global_dir: &Path,
+    settings: &BTreeMap<String, Value>,
+    daemon_home: Option<&str>,
+    session: &str,
+) -> bool {
+    if session.is_empty() {
+        return true;
+    }
+    let seen_dir = crate::settle::inject_seen_dir(global_dir, settings, daemon_home);
+    drop_seen_file(&seen_dir, session)
+}
+
+fn forget_session(seen_dir: &Path, session: &str, epoch: Option<&Value>) -> bool {
+    if !drop_seen_file(seen_dir, session) {
+        return false;
+    }
     mark_epoch(seen_dir, session, epoch);
     true
 }
 
-/// gen3 `_mark_epoch`: the old marker removed first, then this boundary's written when it says anything; then the sweep.
 fn mark_epoch(seen_dir: &Path, session: &str, epoch: Option<&Value>) {
     let path = seen_dir.join(format!("{}.json.epoch", pk_slug(session)));
     let _ = fs::remove_file(&path);
@@ -673,7 +622,6 @@ fn mark_epoch(seen_dir: &Path, session: &str, epoch: Option<&Value>) {
     sweep_epochs(seen_dir);
 }
 
-/// gen3 `_sweep_epochs`: markers older than SEEN_TTL go, at the boundary's rate.
 fn sweep_epochs(seen_dir: &Path) {
     let Ok(entries) = fs::read_dir(seen_dir) else { return };
     let now = std::time::SystemTime::now();
@@ -685,9 +633,6 @@ fn sweep_epochs(seen_dir: &Path) {
     }
 }
 
-/// Plan how SessionStart after-work splits between the short lane (boundary records: session_started,
-/// seen-state & steer drops) and the slow lane (skill-restore trim when a transcript is present and
-/// `skills.restore_drop_stale` is enabled; gen3 `dfecc48fea5b`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BoundaryPlan {
     pub boundary_short: bool,
@@ -695,14 +640,13 @@ pub struct BoundaryPlan {
 }
 
 pub fn plan_boundary_work(payload: &Map<String, Value>, settings: &BTreeMap<String, Value>) -> BoundaryPlan {
-    let drop_stale = settings.get("skills.restore_drop_stale").and_then(Value::as_bool).unwrap_or(false);
+    let drop_stale = settings.get("skills.restore_drop_stale").and_then(Value::as_bool).unwrap_or(true);
     let transcript = drop_stale.then(|| {
         payload.get("transcript_path").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()).map(PathBuf::from)
     }).flatten();
     BoundaryPlan { boundary_short: true, trim_slow: transcript }
 }
 
-/// gen3 door_notes.forget_steers: `ptusteer.<steer>.<blake2b8(session)>[.a<agent>]` in the chat folder, each dropped.
 fn forget_steers(chat_dir: &Path, session: &str) {
     let sid = session.trim();
     if sid.is_empty() {

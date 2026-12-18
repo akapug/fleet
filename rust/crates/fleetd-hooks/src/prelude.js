@@ -40,7 +40,7 @@
       const args = rest.length === 0 ? "null" : rest.length === 1 ? stringify(rest[0]) : stringify(rest);
       const got = native("" + name, args, count);
       if (typeof got === "number") return held[got];
-      const value = deepFreeze(parse(got));
+      const value = typeof got === "string" ? parse(got) : got[0];
       held[count] = value;
       count += 1;
       return value;
@@ -55,11 +55,9 @@
   delete globalThis.queueMicrotask;
   // A pattern a rule builds from text (`new RegExp(source, flags)`: a setting's pattern, said-done's `pyRe`) is
   // compiled once per world and copied after: a copy of a compiled RegExp shares its compiled program, and is a new
-  // object with its own lastIndex, as a fresh construction is. 12-06, duty 6: said-done compiled its eight setting
-  // patterns, each \b a pair of Unicode lookarounds, on every Stop: ~50 ms of the Stop's 57 ms CPU (fab job
-  // job_a6832361294b74a660731ed7). Bounded by `hooks.rulehost.regexp_cache_max` patterns a world, emptied when full; a
-  // source that does not compile throws as it always did, and is not kept. Anything but a text source and text flags (a
-  // RegExp to copy, a subclass's construction) goes to the built-in unchanged.
+  // object with its own lastIndex, as a fresh construction is. Bounded by `hooks.rulehost.regexp_cache_max` patterns
+  // a world, emptied when full; a source that does not compile throws as it always did, and is not kept. Anything
+  // but a text source and text flags (a RegExp to copy, a subclass's construction) goes to the built-in unchanged.
   const BuiltinRegExp = RegExp;
   const construct = Reflect.construct;
   const apply = Reflect.apply;

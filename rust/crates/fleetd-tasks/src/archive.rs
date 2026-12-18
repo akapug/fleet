@@ -1,15 +1,3 @@
-//! The comment archive (gen3 fleetd/taskarchive.py, task/12108): a row's OLDEST comments move into a proven archive
-//! file before its line reaches the ledger's cap, so a long-running row keeps taking comments instead of becoming
-//! write-only. `tasks.archive_trigger_pct` is the share of `ledger.max_row_bytes` a line may reach before it archives;
-//! the cap itself is never raised. Both writers reach it: the native record's `publish` and the routed legacy write
-//! (`Tasks::legacy_amend`), each before its append.
-//!
-//! The file is what gen3's reader (fleetd/taskrows.py `_proven`, `_archived`, `_indexed`) proves: a JSON body
-//! `{kind: task-comments, task: <row id>, comments: [...]}` at `<dir>/<blake2b-128 hex>.txt`, the row's reference carrying
-//! that digest, the body's byte length and the exact comment count; references are appended at the END of
-//! `comment_archives` (the reader reads them in order, then the inline comments), and runs of references fold into
-//! index files (`task-comment-index`, level above the entries) so the reference list stays bounded too. NOTHING IS
-//! DROPPED SILENTLY: an archive that cannot be written, or does not read back as written, fails the row write with it.
 
 use crate::clock;
 use crate::ledger::Row;
@@ -23,18 +11,13 @@ use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
 use fleetd_infra::json::truthy;
 
-/// gen3 refstore.DIR: the directory, beneath the fab home's `_global`, the reader proves archives from.
 pub const DIR: &str = "dispatch-briefs";
-/// gen3 taskrows.ARCHIVE_KIND and ARCHIVE_INDEX_KIND: the body kinds the reader proves.
 pub const KIND: &str = "task-comments";
 pub const INDEX_KIND: &str = "task-comment-index";
-/// gen3 taskarchive.INDEX_FANOUT: the references one index folds, bounding both the row's list and each index.
 const INDEX_FANOUT: usize = 32;
 
 /// Where a write archives and when.
 pub struct Archive {
-    /// `<fab home>/_global/dispatch-briefs`; None when no fab home is named, and then no archive is attempted and the
-    /// write goes on to the cap refusal, never a silent drop (gen3 Follow._archive_directory with no fab home).
     pub dir: Option<PathBuf>,
     /// The line size, in bytes and with its newline, past which the oldest comments move.
     pub trigger: usize,
@@ -43,7 +26,6 @@ pub struct Archive {
 }
 
 impl Archive {
-    /// The archive a write under `st` uses (gen3 Follow._archive_trigger and _archive_directory).
     pub fn of(st: &Settings) -> Archive {
         let cap = st.ledger.max_row_bytes;
         Archive {
@@ -53,8 +35,6 @@ impl Archive {
         }
     }
 
-    /// gen3 taskarchive.archive_oldest: move `row`'s oldest comments into archives until its line fits the trigger;
-    /// the number moved. Err when an archive could not be written or did not prove: the row write must fail with it.
     pub fn fit(&self, row: &mut Row) -> Result<usize, String> {
         let Some(dir) = self.dir.as_deref() else {
             return Ok(0);
@@ -100,14 +80,11 @@ impl Archive {
     }
 }
 
-/// gen3 taskrows.comment_count: the comments a row carries, archived ones included.
 pub fn comment_count(row: &Row) -> u64 {
     let inline = row.get("comments").and_then(Value::as_array).map_or(0, Vec::len) as u64;
     inline.saturating_add(list(row, "comment_archives").iter().map(count).fold(0u64, u64::saturating_add))
 }
 
-/// gen3 follow._archive_summary_line: how many comments the row carries in all, how many live off it in how many files,
-/// and where. The native show prints it two spaces less indented, as gen3's does.
 pub fn summary_line(row: &Row, dir: Option<&Path>) -> Option<String> {
     let refs = list(row, "comment_archives");
     if refs.is_empty() {
@@ -125,7 +102,6 @@ pub fn summary_line(row: &Row, dir: Option<&Path>) -> Option<String> {
     ))
 }
 
-/// gen3 taskrows._archive_level: 0 for a comment archive, its level for an index, None for anything else.
 fn level(reference: &Value) -> Option<u64> {
     let reference = reference.as_object()?;
     match reference.get("index") {
@@ -134,12 +110,10 @@ fn level(reference: &Value) -> Option<u64> {
     }
 }
 
-/// gen3 taskrows._archive_count: an entry's integer count, else 0.
 fn count(reference: &Value) -> u64 {
     reference.get("count").and_then(Value::as_u64).unwrap_or(0)
 }
 
-/// gen3 taskrows.archive_files: 1 for an archive, the count of files an index carries for an index.
 fn files(reference: &Value) -> u64 {
     match level(reference) {
         Some(l) if l > 0 => reference.get("archives").and_then(Value::as_u64).unwrap_or(0),
@@ -147,8 +121,6 @@ fn files(reference: &Value) -> u64 {
     }
 }
 
-/// gen3 taskarchive._compact: fold ordered, well-formed reference runs into indexes; a malformed entry is never folded
-/// and never discarded.
 fn compact(dir: &Path, row: &mut Row, trigger: usize, id: &Value) -> Result<(), String> {
     let before = list(row, "comment_archives");
     let mut refs = before.clone();
@@ -191,7 +163,6 @@ fn compact(dir: &Path, row: &mut Row, trigger: usize, id: &Value) -> Result<(), 
     Ok(())
 }
 
-/// gen3 taskarchive.write_archive: archive `comments` for `id` -> the reference the row carries.
 fn write_archive(dir: &Path, id: &Value, comments: &[Value]) -> Result<Value, String> {
     let comments: Vec<Value> = comments.iter().filter(|c| c.is_object()).cloned().collect();
     if comments.is_empty() {
@@ -205,8 +176,6 @@ fn write_archive(dir: &Path, id: &Value, comments: &[Value]) -> Result<Value, St
     Ok(Value::Object(reference))
 }
 
-/// gen3 taskarchive._write_body: durably write `body` under its digest and prove it the way the reader will, before the
-/// row may name it -> {digest, bytes}. A file already there with these bytes is proved, never rewritten.
 fn write_body(dir: &Path, body: &Value) -> Result<Map<String, Value>, String> {
     let text = encoded(body)?;
     let digest = fleetd_infra::crypto::blake2b_hex(&text, 16);
@@ -263,7 +232,6 @@ fn encoded(value: &Value) -> Result<Vec<u8>, String> {
     fleetd_infra::json::encode(value).map_err(|e| format!("comment archive encode: {e}"))
 }
 
-/// gen3 taskarchive._line: the row's ledger line with its newline, the bytes the cap bounds.
 fn line(row: &Row) -> Result<usize, String> {
     Ok(fleetd_infra::json::encode(row).map_err(|e| format!("row encode: {e}"))?.len() + 1)
 }
@@ -276,7 +244,6 @@ fn list(row: &Row, key: &str) -> Vec<Value> {
     row.get(key).and_then(Value::as_array).cloned().unwrap_or_default()
 }
 
-/// gen3 taskrows.stamp_epoch: a positive finite number as-is, an ISO stamp as its instant, anything else none.
 pub(crate) fn stamp(value: Option<&Value>) -> Option<f64> {
     match value? {
         Value::Number(n) => n.as_f64().filter(|x| x.is_finite() && *x > 0.0),

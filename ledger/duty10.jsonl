@@ -28,7 +28,7 @@
 {"id":"invocation:shape:fleet creds --json","duty":10}
 {"id":"invocation:shape:fleet offpeak --json","duty":10}
 {"id":"invocation:shape:fleet capacity --help","duty":10}
-{"id":"invocation:shape:fleet capacity set fleet-rebuild-morph-ultra-ds41f <n> --until <v> --because <v>","duty":10}
+{"id":"invocation:shape:fleet capacity set fleet-main-morph-ultra-ds41f <n> --until <v> --because <v>","duty":10}
 {"id":"invocation:shape:fleet capacity show <seat>","duty":10}
 {"id":"invocation:shape:fleet capacity stated","duty":10}
 {"id":"invocation:shape:fleet offpeak --apply","duty":10}
@@ -606,7 +606,7 @@
 {"id":"invocation_flag:fleetd/autoswitch.py:--install-units","duty":10}
 {"id":"invocation_flag:fleetd/autoswitch.py:--state-root","duty":10}
 {"id":"py_file:fleetd/autoswitch.py","duty":10}
-{"id":"gen4_rs:rust/crates/fleetd-bin/src/cli_autoswitch.rs","duty":10}
+{"id":"earlier_rs:rust/crates/fleetd-bin/src/cli_autoswitch.rs","duty":10}
 {"id":"routes_domain:autoswitch","duty":10}
 {"id":"setting:autoswitch.json:autoswitch.every","duty":10}
 {"id":"setting:autoswitch.json:autoswitch.argv","duty":10}

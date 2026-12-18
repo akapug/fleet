@@ -1,20 +1,4 @@
-//! A pane seat's CPU quota, set when fleet starts it (gen3 `fleetd/seats/panequota.py`, task/13587;
-//! the 12-06 incident: Devin's TUI busy-loops at 94-95% of a core inside Orca's per-pty scope, whose
-//! cpu.max reads "max", and meta set CPUQuota by hand after every relaunch).
-//!
-//! A seat a pane host starts runs in the host's own per-pty scope (`orca_pty_<daemon>_<n>.scope`
-//! under `orca_ptys_<daemon>.slice`), never in an `agents-` slice, so no seat line reaches it.
-//! `seats.pane_cpu_quota_pct` names a quota per harness family (`devin=60`; meta's 12-06 7:35am PT
-//! ruling — gen3 shipped 25 and its live settings write moved it to 60). Right after a start,
-//! [`after_start`] takes the pane's session leader (the pane row's `leader`, else nothing — the
-//! record's `session_pid` at this point names the PREVIOUS generation, so the caller passes a
-//! record with it stripped), resolves its `.scope` from `/proc/<pid>/cgroup` under
-//! `seat_availability.cgroup_root`, proves the scope is that pane's alone — a `.scope`, and every
-//! process in its subtree carrying the pane's `ORCA_TERMINAL_HANDLE` (gen3
-//! `freezeverb._pid_targets`) — then sets `CPUQuota=<pct>%` through
-//! `systemctl --user set-property --runtime` ([`systemctl`]), so nothing is left on disk once the
-//! scope ends with its pane. A family with no word is never asked; a scope that will not prove is
-//! named in the start's answer and left as it is. It never fails a start: every refusal is a line.
+//! A pane seat's CPU quota, set when fleet starts it.
 //!
 //! Rollback: drop the family's word from `seats.pane_cpu_quota_pct` (the next start sets nothing); a
 //! live scope keeps its quota until it ends or `systemctl --user set-property --runtime <scope>
@@ -34,7 +18,6 @@ const SET_TIMEOUT: Duration = Duration::from_secs(10);
 /// The host may record the pane's leader a moment after the create answers: looks this far apart.
 const LOOKS: usize = 3;
 const LOOK_GAP: Duration = Duration::from_millis(500);
-/// gen3 `procs.PANE_ENV` — the env every process a pane host starts carries naming its pane.
 const PANE_ENV: &str = "ORCA_TERMINAL_HANDLE";
 
 /// The pane row a start just made, as much of it as the quota proof reads.
@@ -47,9 +30,8 @@ pub struct PaneRef {
 }
 
 /// The CPUQuota percent `seats.pane_cpu_quota_pct` names for this record's harness family, or None.
-/// A word that is not `<family>=<1..10000>` names nothing (gen3 `panequota.quota_pct`).
 pub fn quota_pct(settings: &dyn Settings, record: &Map<String, Value>) -> Option<u64> {
-    let family = recipe::family_of(record)?.name;
+    let family = recipe::program_row(record)?.name;
     let words = match settings.setting(SETTING) {
         Lookup::Value(Value::Array(words)) => words
             .iter()
@@ -76,8 +58,6 @@ pub fn quota_pct(settings: &dyn Settings, record: &Map<String, Value>) -> Option
     None
 }
 
-/// `systemctl --user set-property --runtime <unit> <Property=value>...` for one unit: the one runtime
-/// writer the pane slices and the tool scopes share (gen3 `boxweight.set_unit`). -> None, or why not set.
 pub fn systemctl(argv: &[String]) -> Result<(), String> {
     let mut cmd = std::process::Command::new("systemctl");
     cmd.args(argv.iter().skip(1)); // argv[0] is the program name, as `run` records it
@@ -105,11 +85,6 @@ pub fn systemctl(argv: &[String]) -> Result<(), String> {
     }
 }
 
-/// One start's quota answer: `Some(line)` when the record's family names a quota (set or refused),
-/// `None` when it names none and nothing was asked (gen3 `panequota.after_start`). `pane` is asked
-/// once per look (the host writes the pane's leader a moment after the create answers); `run` is the
-/// `systemctl` writer, `sleep` the look gap — both injectable so a test never waits or asks systemd.
-/// It never fails the start: every refusal is a line.
 pub fn after_start(
     settings: &dyn Settings,
     seat: &str,
@@ -193,8 +168,6 @@ pub fn after_start(
     ))
 }
 
-/// The cgroup v2 mount the pane's scope resolves under (gen3 `freezeverb._cgroup_root`):
-/// `seat_availability.cgroup_root`, realpathed, `/sys/fs/cgroup` when the setting does not say.
 fn cgroup_root(settings: &dyn Settings) -> PathBuf {
     let said = match settings.setting(CGROOT) {
         Lookup::Value(Value::String(s)) if !s.trim().is_empty() => s.trim().to_owned(),
@@ -204,12 +177,6 @@ fn cgroup_root(settings: &dyn Settings) -> PathBuf {
     std::fs::canonicalize(&path).unwrap_or(path)
 }
 
-/// `[(unit, cgroup dir)]`: the pane-host `.scope`(s) the seat's own pids sit in (gen3
-/// `freezeverb._pid_targets`). A pid-derived target is only ever a `.scope` — the pane host's
-/// per-pty unit — never a `.slice` or `.service` ancestor, which would cap sibling panes or the
-/// whole user manager. And every process anywhere inside that scope's subtree must carry
-/// `pane_handle` (the pane's ORCA_TERMINAL_HANDLE), so a scope holding even one process outside the
-/// pane is refused, never capped. An unreadable environ or cgroup is UNKNOWN, not absence.
 fn pid_targets(
     proc_root: &Path,
     root: &Path,
@@ -292,10 +259,7 @@ fn pid_targets(
     Ok(found)
 }
 
-/// The unified (v2) cgroup path of one process, or None when /proc will not say (gen3
-/// `freezeverb._cgroup_path`).
 fn cgroup_path(proc_root: &Path, pid: i64) -> Option<String> {
-    // fail-open-allow: gen3 freezeverb._cgroup_path: an unreadable /proc cgroup is None (UNKNOWN), never an absent one
     let text = std::fs::read_to_string(proc_root.join(pid.to_string()).join("cgroup")).ok()?;
     for line in text.lines() {
         if let Some((_hier, path)) = line.split_once("::") {
@@ -307,7 +271,6 @@ fn cgroup_path(proc_root: &Path, pid: i64) -> Option<String> {
     None
 }
 
-/// gen3 `freezeverb.UNIT` (`\\A[A-Za-z0-9:_.\\\\-]+\\.(scope|service)\\Z`): the unit-name alphabet.
 fn unit_name(name: &str) -> bool {
     !name.is_empty()
         && name
@@ -315,14 +278,11 @@ fn unit_name(name: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b':' | b'_' | b'.' | b'\\' | b'-'))
 }
 
-/// Every pid in the cgroup and below it (gen3 `freezeverb._procs`): unreadable folders and files are
-/// skipped, exactly as `os.walk` + a failed open skips them.
 fn scope_procs(cg: &Path) -> Vec<i64> {
     let mut out = Vec::new();
     let mut stack = vec![cg.to_path_buf()];
     while let Some(dir) = stack.pop() {
         let procs = dir.join("cgroup.procs");
-        // fail-open-allow: gen3 freezeverb._procs: an unreadable cgroup.procs holds no pids, as os.walk's failed open skips it
         if let Ok(text) = std::fs::read_to_string(&procs) {
             out.extend(
                 text.split_whitespace()
@@ -340,10 +300,7 @@ fn scope_procs(cg: &Path) -> Vec<i64> {
     out
 }
 
-/// The `ORCA_TERMINAL_HANDLE` one process's environ carries, or None when /proc will not say (gen3
-/// `procs.read_environ` + `PANE_ENV`): environ is NUL-separated `NAME=value` words.
 fn environ_handle(proc_root: &Path, pid: i64) -> Option<String> {
-    // fail-open-allow: gen3 procs.read_environ: an unreadable environ is None, which the custody proof reads as a foreign process, never as this pane's
     let bytes = std::fs::read(proc_root.join(pid.to_string()).join("environ")).ok()?;
     for word in bytes.split(|b| *b == 0) {
         if let Some(value) = word.strip_prefix(format!("{PANE_ENV}=").as_bytes()) {

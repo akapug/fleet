@@ -1,0 +1,303 @@
+A store verb's read budget is its op's client.op_deadline_ms (floored at the handler deadline), not the release's read timeout alone, and a write cut by the budget is asked once more with its attempt id.
+The front may run store.command to fleetd.handler_deadlines_s[store.command], else the route table's deadline_s, else fleetd.handler_timeout_s (30 s); services.fleetd.timeout_ms is 2000, so the client gave up at 2 s with the call still running, a write reading "the write's outcome is unknown".
+
+diff --git a/cmd/fleet/gen5_store_budget_test.go b/cmd/fleet/gen5_store_budget_test.go
+new file mode 100644
+--- /dev/null
++++ b/cmd/fleet/gen5_store_budget_test.go
+@@ -0,0 +1,185 @@
++package main
++
++// gen5_store_budget_test.go -- gen5: a store verb's read budget covers the front's own deadline for
++// store.command, and a write the front is still running is asked once more with its attempt.
++//
++// The routed store path took its bound from services.fleetd.timeout_ms (2000 ms) alone, while fleetd
++// answers store.command at fleetd.handler_deadlines_s[store.command], else the route table's deadline_s,
++// else fleetd.handler_timeout_s (30 s): the client gave up at 2 s with the call still running. A write
++// then read "the write's outcome is unknown" (store.go), and a fence wait (store.lock_wait_ms, 30 s) or a
++// backup could outlast any 2 s budget. The bound now comes from client.op_deadline_ms, floored at the
++// handler deadline, the same resolution every other op takes (opdeadline.go).
++
++import (
++	"net"
++	"os"
++	"path/filepath"
++	"sync"
++	"testing"
++	"time"
++
++	"github.com/akapug/fleet/client/internal/proto"
++)
++
++// storeBudgetTable routes one store read and one store write to the front, with the release's own
++// read budget tiny, so only the op's deadline can carry the call past it.
++func storeBudgetTable() map[string]any {
++	table := testTable("new")
++	table["routes"] = map[string]string{"fleet store list": "new", "fleet store add": "new"}
++	table["domains"] = map[string]any{"store": map[string]any{"prefix": "fleet store", "writer": "new",
++		"reads": []string{"fleet store list"}, "written_by": []string{"fleet store add"}}}
++	service := table["services"].(map[string]any)["fleetd"].(map[string]any)
++	service["timeout_ms"] = 60
++	return table
++}
++
++// heldStoreFront answers hello, then holds each request for hold before answering it as the native store
++// would (an answer object), counting the requests it took.
++func heldStoreFront(t *testing.T, root string, hold time.Duration) (func() int, func()) {
++	t.Helper()
++	sockDir := filepath.Join(root, "_global", "fleetd-front", "run")
++	if err := os.MkdirAll(sockDir, 0o700); err != nil {
++		t.Fatal(err)
++	}
++	ln, err := net.Listen("unix", filepath.Join(sockDir, "fleetd.sock"))
++	if err != nil {
++		t.Fatal(err)
++	}
++	var mu sync.Mutex
++	taken := 0
++	stop, done := make(chan struct{}), make(chan struct{})
++	go func() {
++		defer close(done)
++		for {
++			conn, err := ln.Accept()
++			if err != nil {
++				return
++			}
++			go func(c net.Conn) {
++				defer c.Close()
++				c.SetDeadline(time.Now().Add(hold + 5*time.Second))
++				var hello, req map[string]any
++				if proto.ReadFrame(c, &hello) != nil {
++					return
++				}
++				if proto.WriteFrame(c, map[string]any{"ok": true, "proto": proto.Version,
++					"min_proto": proto.Version, "max_proto": proto.Version,
++					"domain_id": "held", "challenge": "held"}) != nil {
++					return
++				}
++				if proto.ReadFrame(c, &req) != nil {
++					return
++				}
++				mu.Lock()
++				taken++
++				mu.Unlock()
++				select {
++				case <-time.After(hold):
++					proto.WriteFrame(c, map[string]any{"ok": true, "data": map[string]any{
++						"stdout": "held answer\n", "stderr": "", "rc": 0, "moved": true}})
++				case <-stop:
++				}
++			}(conn)
++		}
++	}()
++	return func() int { mu.Lock(); defer mu.Unlock(); return taken },
++		func() { close(stop); ln.Close(); <-done }
++}
++
++// TestStoreBudgetCoversTheFrontsHandlerDeadline: the front holds store.command past the release's 60 ms
++// read budget but well inside the 30 s the front may take; the client must still be waiting for it.
++func TestStoreBudgetCoversTheFrontsHandlerDeadline(t *testing.T) {
++	client := buildClient(t)
++	_, entry := plantPair(t, client, storeBudgetTable())
++	home, err := os.MkdirTemp("/tmp", "sb")
++	if err != nil {
++		t.Fatal(err)
++	}
++	t.Cleanup(func() { os.RemoveAll(home) })
++	taken, stop := heldStoreFront(t, home, 400*time.Millisecond)
++	defer stop()
++	out, stderr, code := runEntry(t, home, filepath.Join(filepath.Dir(entry), "fleet"),
++		[]string{"FLEETD_KEY_FILE=" + writeSeatKey(t)}, "store", "list")
++	if code != 0 || out != "held answer\n" {
++		t.Fatalf("store list under a 400ms hold: code %d out %q stderr %q (requests %d); want the front's answer, not a 60 ms timeout",
++			code, out, stderr, taken())
++	}
++}
++
++// TestStoreWriteLostToTheBudgetIsAskedOnceMoreWithItsAttempt: a write the client stopped waiting for may
++// still run in the front; the retry carries the same attempt id, so the front joins that run instead of
++// writing twice (PROTOCOL.md "Attempts").
++func TestStoreWriteLostToTheBudgetIsAskedOnceMoreWithItsAttempt(t *testing.T) {
++	client := buildClient(t)
++	_, entry := plantPair(t, client, storeBudgetTable())
++	home, err := os.MkdirTemp("/tmp", "sbw")
++	if err != nil {
++		t.Fatal(err)
++	}
++	t.Cleanup(func() { os.RemoveAll(home) })
++	sockDir := filepath.Join(home, "_global", "fleetd-front", "run")
++	if err := os.MkdirAll(sockDir, 0o700); err != nil {
++		t.Fatal(err)
++	}
++	ln, err := net.Listen("unix", filepath.Join(sockDir, "fleetd.sock"))
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer ln.Close()
++	var mu sync.Mutex
++	var attempts []string
++	stop, done := make(chan struct{}), make(chan struct{})
++	go func() {
++		defer close(done)
++		for {
++			conn, err := ln.Accept()
++			if err != nil {
++				return
++			}
++			go func(c net.Conn) {
++				defer c.Close()
++				c.SetDeadline(time.Now().Add(5 * time.Second))
++				var hello, req map[string]any
++				if proto.ReadFrame(c, &hello) != nil {
++					return
++				}
++				if proto.WriteFrame(c, map[string]any{"ok": true, "proto": proto.Version,
++					"min_proto": proto.Version, "max_proto": proto.Version,
++					"domain_id": "held", "challenge": "held"}) != nil {
++					return
++				}
++				if proto.ReadFrame(c, &req) != nil {
++					return
++				}
++				id, _ := req["attempt"].(string) // flat at the top level: a domain op's fields are the request's own
++				mu.Lock()
++				attempts = append(attempts, id)
++				first := len(attempts) == 1
++				mu.Unlock()
++				if first {
++					select { // the first try is never answered: the client's 60 ms budget runs out
++					case <-time.After(2 * time.Second):
++					case <-stop:
++					}
++					return
++				}
++				proto.WriteFrame(c, map[string]any{"ok": true, "data": map[string]any{
++					"stdout": "written once\n", "stderr": "", "rc": 0, "moved": true}})
++			}(conn)
++		}
++	}()
++	defer func() { close(stop); ln.Close(); <-done }()
++	out, stderr, code := runEntry(t, home, filepath.Join(filepath.Dir(entry), "fleet"),
++		[]string{"FLEETD_KEY_FILE=" + writeSeatKey(t)}, "store", "add", "prior", "an-entry", "| a statement | kw")
++	if code != 0 {
++		t.Fatalf("store add: code %d out %q stderr %q; want the retry's answer", code, out, stderr)
++	}
++	mu.Lock()
++	defer mu.Unlock()
++	if len(attempts) != 2 {
++		t.Fatalf("the front took %d requests, want the first try and one retry", len(attempts))
++	}
++	if attempts[0] == "" || attempts[0] != attempts[1] {
++		t.Fatalf("retry attempt %q != first %q (or empty): the front cannot join the run it started", attempts[1], attempts[0])
++	}
++}
+diff --git a/PROTOCOL.md b/PROTOCOL.md
+--- a/PROTOCOL.md
++++ b/PROTOCOL.md
+@@ -45,7 +45,9 @@
+   request gets a close.
+ - **Per-phase deadlines**: connect, the hello round trip, and the request
+   round trip are each bounded independently by the client's `--timeout`
+-  (default 2000 ms). A slow handshake does not eat the call budget and vice
++  (default 2000 ms, or the op's `client.op_deadline_ms` rank where the client
++  reads it: a verb the front may run to its handler deadline gets a budget
++  that covers it). A slow handshake does not eat the call budget and vice
+   versa. fleetd should treat each phase's deadline as the client's whole
+   patience for that phase.
+ 
+diff --git a/cmd/fleet/store.go b/cmd/fleet/store.go
+--- a/cmd/fleet/store.go
++++ b/cmd/fleet/store.go
+@@ -5,6 +5,8 @@
+ // store's reads and writes here (domain store, writer new); only the unported reads
+ // it keeps old reach the old release.
+ import (
++	"crypto/rand"
++	"encoding/hex"
+ 	"encoding/json"
+ 	"errors"
+ 	"fmt"
+@@ -58,23 +60,45 @@
+ 		}
+ 	}
+ 	whole := len(args) > 0 && (args[0] == "list" || args[0] == "events") && chatFiltered() != ""
+-	resp, err := callOp(call.socket, "", call.timeout, proto.Request{Op: "store.command", Fields: map[string]any{
++	// The front answers store.command at its handler deadline (fleetd.handler_deadlines_s[store.command], else
++	// the route table's deadline_s, else fleetd.handler_timeout_s, 30 s): a fence wait or a backup outlasts the
++	// release's 2 s read timeout, and a client that gave up first read a write as failed while it landed. The
++	// budget is the op's client.op_deadline_ms, floored at that deadline; the table's own stays a floor.
++	budget := call.timeout
++	if ms := opTimeoutMs(call.socket, "store.command", -1); time.Duration(ms)*time.Millisecond > budget {
++		budget = time.Duration(ms) * time.Millisecond
++	}
++	request := proto.Request{Op: "store.command", Fields: map[string]any{
+ 		"args": args, "cwd": cwd, "stdin": body, "whole": whole,
+-	}})
++	}}
++	resp, err := callStoreOp(call.socket, budget, request)
+ 	if err != nil {
+ 		if needsStdin {
+ 			err = sock.AfterRequest(err) // store.options already ran and stdin may be spent
+ 		}
+ 		_, dialErr := sock.IsDialError(err)
+ 		var preDial unretried
+-		if id, write := storeWriteID(args); write && !dialErr && !errors.As(err, &preDial) {
+-			// A write whose answer was lost may still have landed (11-12: a store add
+-			// timed out at the client and the entry was live in the store). Say so and
+-			// name the check, as chat post does for its row; a blind retry of an add
+-			// is refused as a duplicate, so the check is the caller's next step.
+-			return routeOutcome{miss: fmt.Errorf("the write's outcome is unknown: %v; check with fleet store get %s", err, id)}
++		id, write := storeWriteID(args)
++		if write && !dialErr && !errors.As(err, &preDial) && !sock.IsNativePostConnect(err) {
++			// A try the client stopped waiting for is still running in the front: the same attempt joins
++			// that run instead of writing twice (PROTOCOL.md "Attempts").
++			var retried error
++			resp, retried = callStoreOp(call.socket, budget, request)
++			if retried == nil {
++				err = nil
++			} else {
++				err = retried
++			}
++			if err != nil {
++				// A write whose answer was lost may still have landed (11-12: a store add
++				// timed out at the client and the entry was live in the store). Say so and
++				// name the check, as chat post does for its row; a blind retry of an add
++				// is refused as a duplicate, so the check is the caller's next step.
++				return routeOutcome{miss: fmt.Errorf("the write's outcome is unknown: %v; check with fleet store get %s", err, id)}
++			}
++		} else {
++			return routeOutcome{miss: err}
+ 		}
+-		return routeOutcome{miss: err}
+ 	}
+ 	if !resp.OK {
+ 		return routeOutcome{miss: frontRefusalErr(resp)}
+@@ -99,6 +123,28 @@
+ 	return routeOutcome{served: true, exit: answer.RC}
+ }
+ 
++// callStoreOp asks the store one request with one attempt id, minted here once so every try of it shares
++// the id: a try the client gave up on is still running in the front, and a later try joins that run
++// instead of starting the write again (PROTOCOL.md "Attempts"). A front from before attempts refuses the
++// field, and then gets the call once more without it.
++func callStoreOp(sockPath string, timeout time.Duration, req proto.Request) (proto.Response, error) {
++	if req.Fields == nil {
++		req.Fields = map[string]any{}
++	}
++	if _, held := req.Fields["attempt"]; !held {
++		id := make([]byte, 16)
++		if _, err := rand.Read(id); err == nil {
++			req.Fields["attempt"] = hex.EncodeToString(id)
++		}
++	}
++	resp, err := callOp(sockPath, "", timeout, req)
++	if err == nil && !resp.OK && resp.Error == "unsupported_field" {
++		delete(req.Fields, "attempt")
++		return callOp(sockPath, "", timeout, req)
++	}
++	return resp, err
++}
++
+ func storeNeedsStdin(args []string) bool {
+ 	if len(args) == 0 || args[0] != "resolve" {
+ 		return false

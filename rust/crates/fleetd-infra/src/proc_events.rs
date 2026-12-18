@@ -1,11 +1,4 @@
-//! The kernel's fork stream: the process events connector (netlink `NETLINK_CONNECTOR`, `CN_IDX_PROC`), which hands a
-//! listener one FORK event per task created (threads included) with its parent's pid and tgid, one EXEC per exec and
-//! one EXIT per task gone. A reader of /proc sees only what is still there when it looks; this stream names every
-//! birth's parent even when the child lived a millisecond (gen3 76fc9ae2e988, fleetd/bones/births.py `listen`).
-//!
-//! Unprivileged since Linux 6.6 (read live on the gen5 hub 12-12 as uid 1000, kernel 7.0: FORK, EXEC and EXIT arrived); an
-//! older kernel refuses the subscribe without CAP_NET_ADMIN or ignores its event filter, and a listener in a pid namespace
-//! of its own hears nothing of the host. The caller says so; this file only subscribes, drains and decodes.
+//! The kernel's fork stream: the process events connector (netlink `NETLINK_CONNECTOR`, `CN_IDX_PROC`), which hands a listener one FORK event per task created (threads included) with its parent's pid and tgid, one EXEC per exec and one EXIT per task gone.
 //!
 //! `decode` is pure, so a recorded datagram is a test fixture; `ForkStream` owns the socket and unsubscribes on drop.
 
@@ -245,7 +238,6 @@ mod tests {
         (0..s.len()).step_by(2).map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap()).collect()
     }
 
-    /// Datagrams read live on the hub 12-12 (kernel 7.0, uid 1000): python 287161 ran `sh -c '/bin/true; /bin/true'`.
     #[cfg(target_endian = "little")]
     #[test]
     fn recorded_fork_exec_exit_decode_to_parent_and_child() {

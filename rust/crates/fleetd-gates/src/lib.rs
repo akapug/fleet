@@ -195,9 +195,8 @@ pub fn qualify<'a>(
     })
 }
 
-/// Upper bound in seconds (9999-12-31T23:59:59Z) for converting untrusted floats into
-/// `Duration` or `SystemTime` without panicking in `Duration::from_secs_f64`, `UNIX_EPOCH + d`,
-/// or downstream `Instant::now() + d` / `SystemTime::now() + d`.
+/// Upper bound in seconds for converting untrusted floats into `Duration` or `SystemTime` without panicking in
+/// `Duration::from_secs_f64`, `UNIX_EPOCH + d`, or downstream `Instant::now() + d` / `SystemTime::now() + d`.
 pub(crate) const MAX_SAFE_SECS: u64 = 253_402_300_799;
 
 pub(crate) fn safe_duration_secs(secs: f64) -> std::time::Duration {

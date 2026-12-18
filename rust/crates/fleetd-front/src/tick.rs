@@ -1,11 +1,3 @@
-//! `fleetd tick NAME [ARGS...]`: the program every unit timer of the timer table runs (gen3 routes.json `timers`, whose
-//! rows name an argv setting the door renders into each unit's ExecStart). Gen3 ran a Python file per timer
-//! (`{python} -I {release}/fleetd/burndowntick.py run ...`, or a client verb its route table sent to one: `fab ci trunk` to
-//! land/keeper.py, `fab release ...` to fabd/releaseverb.py); gen5 has no Python (PLAN.md gate (c), the no-Python witness),
-//! so each of those rows names this one binary instead: `{release}/bin/fleetd tick NAME` and the gen3 file's own words
-//! after its name. NAME is the pass, ARGS are the words gen3's file took, and the pass runs in this process, outside the
-//! front, as gen3's file did.
-//!
 //! Each body lives in the crate of the duty that produces it (ledger/duty5.jsonl `producer_duty`); this table names
 //! every ported pass directly (`body: Body`).
 
@@ -14,7 +6,6 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-/// A tick's body: its gen3 file's words after the file name, its output and its error stream; the exit code.
 pub type Body = fn(&[String], &mut dyn Write, &mut dyn Write) -> i32;
 
 /// One pass a unit timer runs.
@@ -23,34 +14,31 @@ pub struct Tick {
     pub name: &'static str,
     /// The duty whose crate holds the body (ledger/duty5.jsonl `producer_duty` of its timer row).
     pub duty: u8,
-    /// The gen3 program the timer ran, by its path in a gen3 release.
-    pub gen3: &'static str,
-    /// The timer table rows (gen3 routes.json `timers`) whose argv setting names this pass.
+    pub prior: &'static str,
     pub timers: &'static [&'static str],
     /// The ported body.
     pub body: Body,
 }
 
-/// Every pass the timer table runs that gen3 ran in Python, by the timer rows that name it.
 pub const TICKS: &[Tick] = &[
-    Tick { name: "burndown", duty: 8, gen3: "fleetd/burndowntick.py", timers: &["burndown"], body: burndown },
-    Tick { name: "calibrate", duty: 6, gen3: "fleetd/calibrate.py", timers: &["calibrate"], body: calibrate },
-    Tick { name: "ci_trunk", duty: 4, gen3: "land/keeper.py", timers: &["ci_trunk", "ci_trunk_attribution", "ci_trunk_incremental"], body: ci_trunk },
-    Tick { name: "corpus", duty: 2, gen3: "fleetd/corpus.py", timers: &["corpus"], body: corpus },
-    Tick { name: "console_follow", duty: 12, gen3: "fabd/consolefollow.py", timers: &["console_follow"], body: console_follow },
-    Tick { name: "fabd_node", duty: 3, gen3: "scripts/fabd_node.py", timers: &["fabd_node"], body: fabd_node },
-    Tick { name: "offpeak", duty: 10, gen3: "fleetd/offpeakverb.py", timers: &["offpeak"], body: offpeak },
-    Tick { name: "owner_words", duty: 6, gen3: "fleetd/hooks/ownerwords.py", timers: &["owner_words"], body: owner_words },
-    Tick { name: "registry_publish", duty: 11, gen3: "fleetd/registrytick.py", timers: &["registry_publish"], body: registry_publish },
-    Tick { name: "release", duty: 7, gen3: "fabd/releaseverb.py", timers: &["export_follow", "release_follow", "release_gc"], body: release },
-    Tick { name: "scoreboard", duty: 14, gen3: "fleetd/scoretick.py", timers: &["scoreboard"], body: scoreboard },
-    Tick { name: "seat_keys", duty: 2, gen3: "scripts/move_seat.py", timers: &["seat_keys"], body: seat_keys },
-    Tick { name: "stale", duty: 8, gen3: "fleetd/staletick.py", timers: &["stale"], body: stale },
-    Tick { name: "superfan", duty: 14, gen3: "fleetd/superfan.py", timers: &["superfan"], body: superfan },
-    Tick { name: "tmp_quota", duty: 13, gen3: "fleetd/tmpquota.py", timers: &["tmp_quota"], body: tmp_quota },
-    Tick { name: "tuning", duty: 14, gen3: "fleetd/tuning.py", timers: &["tuning"], body: tuning },
-    Tick { name: "upstream_watch", duty: 13, gen3: "fleetd/upstreamtick.py", timers: &["upstream_watch"], body: upstream_watch },
-    Tick { name: "vitals", duty: 13, gen3: "fleetd/vitals.py", timers: &["vitals_collect"], body: vitals },
+    Tick { name: "burndown", duty: 8, prior: "burndowntick", timers: &["burndown"], body: burndown },
+    Tick { name: "calibrate", duty: 6, prior: "calibrate", timers: &["calibrate"], body: calibrate },
+    Tick { name: "ci_trunk", duty: 4, prior: "land/keeper.py", timers: &["ci_trunk", "ci_trunk_attribution", "ci_trunk_incremental"], body: ci_trunk },
+    Tick { name: "corpus", duty: 2, prior: "corpus", timers: &["corpus"], body: corpus },
+    Tick { name: "console_follow", duty: 12, prior: "fabd/consolefollow.py", timers: &["console_follow"], body: console_follow },
+    Tick { name: "fabd_node", duty: 3, prior: "scripts/fabd_node.py", timers: &["fabd_node"], body: fabd_node },
+    Tick { name: "offpeak", duty: 10, prior: "offpeakverb", timers: &["offpeak"], body: offpeak },
+    Tick { name: "owner_words", duty: 6, prior: "hooks/ownerwords", timers: &["owner_words"], body: owner_words },
+    Tick { name: "registry_publish", duty: 11, prior: "registrytick", timers: &["registry_publish"], body: registry_publish },
+    Tick { name: "release", duty: 7, prior: "fabd/releaseverb.py", timers: &["export_follow", "release_follow", "release_gc"], body: release },
+    Tick { name: "scoreboard", duty: 14, prior: "scoretick", timers: &["scoreboard"], body: scoreboard },
+    Tick { name: "seat_keys", duty: 2, prior: "scripts/move_seat.py", timers: &["seat_keys"], body: seat_keys },
+    Tick { name: "stale", duty: 8, prior: "staletick", timers: &["stale"], body: stale },
+    Tick { name: "superfan", duty: 14, prior: "superfan", timers: &["superfan"], body: superfan },
+    Tick { name: "tmp_quota", duty: 13, prior: "tmpquota", timers: &["tmp_quota"], body: tmp_quota },
+    Tick { name: "tuning", duty: 14, prior: "tuning", timers: &["tuning"], body: tuning },
+    Tick { name: "upstream_watch", duty: 13, prior: "upstreamtick", timers: &["upstream_watch"], body: upstream_watch },
+    Tick { name: "vitals", duty: 13, prior: "vitals", timers: &["vitals_collect"], body: vitals },
 ];
 
 const USAGE: &str = "usage: fleetd tick NAME [ARGS...]: one pass of a unit timer, in this process";
@@ -80,15 +68,11 @@ pub fn run_pass(tick: &Tick, rest: &[String], out: &mut dyn Write, err: &mut dyn
     (tick.body)(rest, out, err)
 }
 
-/// The fleet home a unit's process names, as gen3 fleetd/fleethome.py `resolve` reads it: FLEET_HOME, else MELD_HOME, else
-/// `~/.fleet`. None when none of them is set.
 pub fn fleet_home() -> Option<PathBuf> {
     let var = |k: &str| std::env::var_os(k).filter(|v| !v.is_empty()).map(PathBuf::from);
     var("FLEET_HOME").or_else(|| var("MELD_HOME")).or_else(|| var("HOME").map(|h| h.join(".fleet")))
 }
 
-/// The pass's estate (`<fleet home>/_global`): `--state-root DIR` when the words name one (gen3's ticks), else the fleet
-/// home's.
 pub fn global_dir(args: &[String]) -> Option<PathBuf> {
     if let Some(at) = args.iter().position(|a| a == "--state-root") {
         return args.get(at + 1).filter(|v| !v.is_empty()).map(PathBuf::from);
@@ -106,13 +90,10 @@ fn answer(a: &fleetd_infra::duty::CliAnswer, out: &mut dyn Write, err: &mut dyn 
     a.rc
 }
 
-/// `scripts/fabd_node.py follow|hotfix|digest|rows|policy|disk|prune ...` (duty 3, fleetd_fab::fabd_node).
 fn fabd_node(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> i32 {
     fleetd_fab::fabd_node::tick_main(args, out, err)
 }
 
-/// `land/keeper.py` (`fab ci trunk`, duty 4): judging (`--apply`), attribution (`--attribute`), incremental
-/// (`--incremental`), and read/operator modes, in this process.
 fn ci_trunk(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> i32 {
     let Some(fleet) = fleet_home() else {
         let _ = writeln!(err, "fab ci trunk: UNKNOWN \u{2014} no fleet home: set FLEET_HOME");
@@ -134,12 +115,27 @@ const CHECK_WORKER: &str = "--export-check-worker";
 static CHECK_SLOT: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 pub(crate) fn export_check(global: &Path, args: &[String], left: Duration) -> Value {
-    let mut cmd = std::process::Command::new("/proc/self/exe");
+    #[cfg(target_os = "linux")]
+    let exe = std::path::PathBuf::from("/proc/self/exe");
+    #[cfg(not(target_os = "linux"))]
+    let exe = match std::env::current_exe() {
+        Ok(p) => p,
+        Err(_) => {
+            let report = json!({"ok":false, "unmeasured":"export check could not locate executable"});
+            return fleetd_infra::duty::CliAnswer::out(2, vec![report.to_string()]).to_value();
+        }
+    };
+    let mut cmd = std::process::Command::new(exe);
     cmd.args(["tick", "release", CHECK_WORKER]).args(args).env("FLEETD_STATE_ROOT", global);
-    run_check(&mut cmd, left)
+    run_check_inner(&mut cmd, left, true)
 }
 
+#[cfg(test)]
 fn run_check(cmd: &mut std::process::Command, left: Duration) -> Value {
+    run_check_inner(cmd, left, false)
+}
+
+fn run_check_inner(cmd: &mut std::process::Command, left: Duration, self_exec: bool) -> Value {
     let unmeasured = |why: &str| {
         let report = json!({"ok":false, "unmeasured":why});
         fleetd_infra::duty::CliAnswer::out(2, vec![report.to_string()]).to_value()
@@ -149,13 +145,12 @@ fn run_check(cmd: &mut std::process::Command, left: Duration) -> Value {
     let budget = left.mul_f64(0.95);
     if budget.is_zero() { return unmeasured("export check timed out"); }
     let cap = crate::settings::MAX_WIRE_FRAME_BYTES as usize;
-    // Name this child in the children table (meta 2:10am: the /proc/self/exe worker gets its own name). The argv[0]
-    // is /proc/self/exe for every self-exec; the label is the fixed worker name, not raw arguments.
+    // Name this child in the children table (meta 2:10am: the self-exec worker gets its own name). The argv[0]
+    // is the running executable for every self-exec; the label is the fixed worker name, not raw arguments.
     fleetd_infra::child::set_pending_subcommand("tick-release-export-check".to_string());
     // The first worker hashes its running image. Keep only that digest, not its tree or
     // verdicts. This relay dies with the front, including on a release handover.
     static IMAGE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
-    let self_exec = cmd.get_program() == "/proc/self/exe";
     let input = IMAGE.get().filter(|_| self_exec).map(String::as_bytes);
     let Ok(child) = fleetd_infra::child::capped(cmd, input, budget, cap + 1) else {
         return unmeasured("export check could not start");
@@ -175,9 +170,6 @@ fn run_check(cmd: &mut std::process::Command, left: Duration) -> Value {
     }
 }
 
-/// `fab release ...` (gen3 fabd/releaseverb.py, reached through the release's fabc): duty 7's own grammar, the same the
-/// front serves on cli.run, here in the unit's process: `follow run --timer`, `export follow run --timer`, `door gc
-/// --scheduled`.
 fn release(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> i32 {
     let worker = args.first().is_some_and(|arg| arg == CHECK_WORKER);
     let (args, root) = if worker {
@@ -199,9 +191,9 @@ fn release(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> i32 {
         return 1;
     };
     if args.first().map(String::as_str) == Some("follow")
-        && (args.get(1).is_some_and(|a| a == "lag") || args.windows(2).any(|w| w[0] == "--channel" && w[1] == "gen5"))
+        && (args.get(1).is_some_and(|a| a == "lag") || args.windows(2).any(|w| w[0] == "--channel" && w[1] == "current"))
     {
-        return release_follow_gen5(&global, args, now, out, err);
+        return run_release_follower(&global, args, now, out, err);
     }
     let mut settings = fleetd_release::ReleaseSettings::with_estate_root(
         fleetd_release::duty::estate_root_for_global(&global),
@@ -250,10 +242,10 @@ fn release(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> i32 {
     rc
 }
 
-const GEN5_FOLLOW_USAGE: &str = "usage: fleetd tick release follow [run [--timer] | install | status | units [--dry-run] | seat-config [--state-root DIR] | flip-units [--state-root DIR]] --channel gen5\n       fleetd tick release follow lag --channel gen5 --timer";
+const CURRENT_FOLLOW_USAGE: &str = "usage: fleetd tick release follow [run [--timer] | install | status | units [--dry-run] | seat-config [--state-root DIR] | flip-units [--state-root DIR]] --channel current\n       fleetd tick release follow lag --channel current --timer";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Gen5FollowSubcmd {
+enum ReleaseFollowSubcmd {
     Run,
     Install,
     Status,
@@ -268,7 +260,7 @@ enum Gen5FollowSubcmd {
     FlipUnits,
 }
 
-fn parse_gen5_follow_args(args: &[String]) -> Result<Gen5FollowSubcmd, String> {
+fn parse_release_follow_args(args: &[String]) -> Result<ReleaseFollowSubcmd, String> {
     let rest = args.get(1..).unwrap_or(&[]);
     let mut positional: Vec<&str> = Vec::new();
     let mut saw_timer = false;
@@ -280,8 +272,8 @@ fn parse_gen5_follow_args(args: &[String]) -> Result<Gen5FollowSubcmd, String> {
     while i < rest.len() {
         match rest[i].as_str() {
             "--channel" => match rest.get(i + 1).map(String::as_str) {
-                Some("gen5") => i += 2,
-                other => return Err(format!("expected --channel gen5, got {}", other.unwrap_or("<missing>"))),
+                Some("current") => i += 2,
+                other => return Err(format!("expected --channel current, got {}", other.unwrap_or("<missing>"))),
             },
             "--timer" => {
                 saw_timer = true;
@@ -318,17 +310,17 @@ fn parse_gen5_follow_args(args: &[String]) -> Result<Gen5FollowSubcmd, String> {
         return Err("--state-root goes with seat-config or flip-units".to_owned());
     }
     match positional.as_slice() {
-        ["units"] if !saw_timer && !saw_breakglass_word => Ok(Gen5FollowSubcmd::Units { dry_run: saw_dry_run }),
+        ["units"] if !saw_timer && !saw_breakglass_word => Ok(ReleaseFollowSubcmd::Units { dry_run: saw_dry_run }),
         ["units"] => Err("units takes no --timer or --break-glass".to_owned()),
-        ["seat-config"] if !saw_timer && !saw_breakglass_word => Ok(Gen5FollowSubcmd::SeatConfig),
+        ["seat-config"] if !saw_timer && !saw_breakglass_word => Ok(ReleaseFollowSubcmd::SeatConfig),
         ["seat-config"] => Err("seat-config takes no --timer or --break-glass".to_owned()),
-        ["flip-units"] if !saw_timer && !saw_breakglass_word => Ok(Gen5FollowSubcmd::FlipUnits),
+        ["flip-units"] if !saw_timer && !saw_breakglass_word => Ok(ReleaseFollowSubcmd::FlipUnits),
         ["flip-units"] => Err("flip-units takes no --timer or --break-glass".to_owned()),
-        ["lag"] if args == ["follow", "lag", "--channel", "gen5", "--timer"] => Ok(Gen5FollowSubcmd::Lag),
-        ["lag"] => Err("lag requires exactly --channel gen5 --timer".to_owned()),
-        [] | ["run"] => Ok(Gen5FollowSubcmd::Run),
-        ["install"] if !saw_timer && !saw_breakglass => Ok(Gen5FollowSubcmd::Install),
-        ["status"] if !saw_timer && !saw_breakglass_word => Ok(Gen5FollowSubcmd::Status),
+        ["lag"] if args == ["follow", "lag", "--channel", "current", "--timer"] => Ok(ReleaseFollowSubcmd::Lag),
+        ["lag"] => Err("lag requires exactly --channel current --timer".to_owned()),
+        [] | ["run"] => Ok(ReleaseFollowSubcmd::Run),
+        ["install"] if !saw_timer && !saw_breakglass => Ok(ReleaseFollowSubcmd::Install),
+        ["status"] if !saw_timer && !saw_breakglass_word => Ok(ReleaseFollowSubcmd::Status),
         ["status"] => Err("status takes no --timer or --break-glass".to_owned()),
         ["install"] if saw_breakglass => Err("install does not accept --break-glass".to_owned()),
         ["install"] => Err("install does not accept --timer".to_owned()),
@@ -336,16 +328,16 @@ fn parse_gen5_follow_args(args: &[String]) -> Result<Gen5FollowSubcmd, String> {
     }
 }
 
-fn install_gen5_follow(
-    s: &fleetd_release::gen5follow::Gen5FollowSettings,
+fn install_release_follower(
+    s: &fleetd_release::release_follower::CurrentFollowSettings,
     release: &Path,
-    host: &mut dyn fleetd_release::gen5follow::Host,
+    host: &mut dyn fleetd_release::release_follower::Host,
     out: &mut dyn Write,
     err: &mut dyn Write,
 ) -> i32 {
     // Bound under follow.lock before anything is written or enabled: the exact serving tree of the configured estate,
-    // the release the front runs, certified for seats (gen5follow::install).
-    match fleetd_release::gen5follow::install(s, host, release) {
+    // the release the front runs, certified for seats (release_follower::install).
+    match fleetd_release::release_follower::install(s, host, release) {
         Ok(line) => {
             let _ = writeln!(out, "fab release follow: {line}");
             0
@@ -357,87 +349,88 @@ fn install_gen5_follow(
     }
 }
 
-/// The gen5 follower and its independent lag timer share the same catalog (`release.gen5_follow.*`).
-fn release_follow_gen5(global: &Path, args: &[String], now: u64, out: &mut dyn Write, err: &mut dyn Write) -> i32 {
-    use fleetd_release::gen5follow;
-    let subcmd = match parse_gen5_follow_args(args) {
+fn run_release_follower(global: &Path, args: &[String], now: u64, out: &mut dyn Write, err: &mut dyn Write) -> i32 {
+    use fleetd_release::release_follower;
+    let subcmd = match parse_release_follow_args(args) {
         Ok(cmd) => cmd,
         Err(why) => {
-            let _ = writeln!(err, "fab release follow: {why}\n{GEN5_FOLLOW_USAGE}");
+            let _ = writeln!(err, "fab release follow: {why}\n{CURRENT_FOLLOW_USAGE}");
             return 2;
         }
     };
     let num = |k: &str, d: u64| setting(global, k).as_u64().unwrap_or(d);
     let text = |k: &str, d: &str| setting(global, k).as_str().unwrap_or(d).to_string();
     let unit_dir = expand("~/.config/systemd/user", global);
-    let s = gen5follow::Gen5FollowSettings {
-        enabled: setting(global, "release.gen5_follow.enabled").as_bool().unwrap_or(true),
-        estate_root: gen5follow::estate_root(global),
-        repo: expand(&text("release.gen5_follow.repo", ""), global),
-        front_unit: text("release.gen5_follow.front_unit", "fleet-fleetd-gen5.service"),
-        scratch: expand(&text("release.gen5_follow.scratch", "{global}/.state/release-follow-gen5"), global),
+    let s = release_follower::CurrentFollowSettings {
+        enabled: setting(global, "release.follow.enabled").as_bool().unwrap_or(true),
+        estate_root: release_follower::estate_root(global),
+        repo: expand(&text("release.follow.repo", ""), global),
+        front_unit: text("release.follow.front_unit", "fleet-fleetd-current.service"),
+        scratch: expand(&text("release.follow.scratch", "{global}/.state/release-follow-current"), global),
         unit_dir,
-        route_unit_global: setting(global, gen5follow::ROUTE_UNITS_KEY).as_bool().filter(|on| *on)
+        route_unit_global: setting(global, release_follower::ROUTE_UNITS_KEY).as_bool().filter(|on| *on)
             .map(|_| global.to_path_buf()),
-        min_behind: num("release.gen5_follow.min_behind", 1),
-        quiet_s: num("release.gen5_follow.quiet_s", 1100),
-        min_interval_s: num("release.gen5_follow.min_interval_s", 900),
-        flip_at_behind: num("release.gen5_follow.flip_at_behind", 50),
-        canary_s: num("release.gen5_follow.canary_s", 300),
-        land_runs: expand(&text("release.gen5_follow.land_runs", "~/.local/state/gen5-land/land_runs.jsonl"), global),
-        now_priorities: setting(global, "release.gen5_follow.now_priorities")
+        min_behind: num("release.follow.min_behind", 1),
+        quiet_s: num("release.follow.quiet_s", 1100),
+        min_interval_s: num("release.follow.min_interval_s", 900),
+        flip_at_behind: num("release.follow.flip_at_behind", 50),
+        quiet_start: text("release.follow.quiet_start", ""),
+        quiet_end: text("release.follow.quiet_end", ""),
+        canary_s: num("release.follow.canary_s", 300),
+        land_runs: expand(&text("release.follow.land_runs", "~/.local/state/current-land/land_runs.jsonl"), global),
+        now_priorities: setting(global, "release.follow.now_priorities")
             .as_array()
             .map(|a| a.iter().filter_map(|v| v.as_str().map(str::to_owned)).collect())
             .unwrap_or_else(|| vec!["p0".to_owned()]),
-        breakglass_ttl_s: num("release.gen5_follow.breakglass_ttl_s", 7200),
-        client_root: expand(&text("release.gen5_follow.client_root", "~/.local/state/gen5-land/gen3-client"), global),
-        hub_bin_dir: expand(&text("release.gen5_follow.hub_bin_dir", "~/.local/bin"), global),
-        hub_bin_names: setting(global, "release.gen5_follow.hub_bin_names")
+        breakglass_ttl_s: num("release.follow.breakglass_ttl_s", 7200),
+        client_root: expand(&text("release.follow.client_root", "~/.local/state/current-land/prior-client"), global),
+        hub_bin_dir: expand(&text("release.follow.hub_bin_dir", "~/.local/bin"), global),
+        hub_bin_names: setting(global, "release.follow.hub_bin_names")
             .as_array()
             .map(|a| a.iter().filter_map(|v| v.as_str().map(str::to_owned)).collect())
             .unwrap_or_else(|| ["fleet", "lab", "fab"].map(str::to_owned).to_vec()),
-        hook_sock: expand(&text("release.gen5_follow.hook_sock", "{global}/fleetd-front/run/fleetd-seat.sock"), global),
+        hook_sock: expand(&text("release.follow.hook_sock", "{global}/fleetd-front/run/fleetd-seat.sock"), global),
         front_state_root: global.join("fleetd-front"),
-        watch: fleetd_release::gen5watch::WatchSettings {
-            window_s: num("release.gen5_follow.watch_s", 1200),
-            revert: setting(global, "release.gen5_follow.watch_revert").as_bool().unwrap_or(true),
-            cores_max: setting(global, "release.gen5_follow.watch_cores_max").as_f64().unwrap_or(0.8),
-            sustain_s: num("release.gen5_follow.watch_sustain_s", 300),
-            warm_s: num("release.gen5_follow.watch_warm_s", 420),
-            call_rate_x: setting(global, "release.gen5_follow.watch_call_rate_x").as_f64().unwrap_or(1.5),
-            baseline_s: num("release.gen5_follow.watch_baseline_s", 60),
-            unanswered_ticks: u32::try_from(num("release.gen5_follow.watch_unanswered_ticks", 2)).unwrap_or(u32::MAX),
-            unit_cores_max: setting(global, "release.gen5_follow.unit_cores_max").as_f64().unwrap_or(0.8),
-            unit_sustain_s: num("release.gen5_follow.unit_sustain_s", 300),
-            unit_warm_s: num("release.gen5_follow.unit_warm_s", 420),
-            answer_samples: u32::try_from(num("release.gen5_follow.answer_samples", 3)).unwrap_or(3),
-            answer_sample_s: num("release.gen5_follow.answer_sample_s", 60),
-            answer_min_calls: num("release.gen5_follow.answer_min_calls", 100),
-            answer_x: setting(global, "release.gen5_follow.answer_handback_x").as_f64().unwrap_or(2.0),
-            answer_points: setting(global, "release.gen5_follow.answer_handback_points").as_f64().unwrap_or(5.0),
-            answer_unanswered_per_min: setting(global, "release.gen5_follow.answer_unanswered_per_min").as_f64().unwrap_or(3.0),
-            notice_room: text("release.gen5_follow.notice_room", "release"),
+        watch: fleetd_release::release_follow_watch::WatchSettings {
+            window_s: num("release.follow.watch_s", 1200),
+            revert: setting(global, "release.follow.watch_revert").as_bool().unwrap_or(true),
+            cores_max: setting(global, "release.follow.watch_cores_max").as_f64().unwrap_or(0.8),
+            sustain_s: num("release.follow.watch_sustain_s", 300),
+            warm_s: num("release.follow.watch_warm_s", 420),
+            call_rate_x: setting(global, "release.follow.watch_call_rate_x").as_f64().unwrap_or(1.5),
+            baseline_s: num("release.follow.watch_baseline_s", 60),
+            unanswered_ticks: u32::try_from(num("release.follow.watch_unanswered_ticks", 2)).unwrap_or(u32::MAX),
+            unit_cores_max: setting(global, "release.follow.unit_cores_max").as_f64().unwrap_or(0.8),
+            unit_sustain_s: num("release.follow.unit_sustain_s", 300),
+            unit_warm_s: num("release.follow.unit_warm_s", 420),
+            answer_samples: u32::try_from(num("release.follow.answer_samples", 3)).unwrap_or(3),
+            answer_sample_s: num("release.follow.answer_sample_s", 60),
+            answer_min_calls: num("release.follow.answer_min_calls", 100),
+            answer_x: setting(global, "release.follow.answer_handback_x").as_f64().unwrap_or(2.0),
+            answer_points: setting(global, "release.follow.answer_handback_points").as_f64().unwrap_or(5.0),
+            answer_unanswered_per_min: setting(global, "release.follow.answer_unanswered_per_min").as_f64().unwrap_or(3.0),
+            notice_room: text("release.follow.notice_room", "release"),
         },
-        prebuild_during_watch: setting(global, "release.gen5_follow.prebuild_during_watch").as_bool().unwrap_or(true),
-        build_min_cores: num("release.gen5_follow.build_min_cores", gen5follow::BUILD_MIN_CORES_DEFAULT),
-        build_strict: text("release.gen5_follow.build_strict", gen5follow::BUILD_STRICT_DEFAULT),
-        build_priority: text("release.gen5_follow.build_priority", gen5follow::BUILD_PRIORITY_DEFAULT),
-        build_min_core_speed: gen5follow::build_min_core_speed(fab_home().as_deref(), global),
-        lag: gen5follow::lag_page(fab_home().as_deref(), global),
+        prebuild_during_watch: setting(global, "release.follow.prebuild_during_watch").as_bool().unwrap_or(true),
+        build_min_cores: num("release.follow.build_min_cores", release_follower::BUILD_MIN_CORES_DEFAULT),
+        build_strict: text("release.follow.build_strict", release_follower::BUILD_STRICT_DEFAULT),
+        build_priority: text("release.follow.build_priority", release_follower::BUILD_PRIORITY_DEFAULT),
+        build_min_core_speed: release_follower::build_min_core_speed(fab_home().as_deref(), global),
+        lag: release_follower::lag_page(fab_home().as_deref(), global),
         hook_homes: Some(global.to_path_buf()),
-        land_repin: fleetd_release::gen5land::LandRepinSettings {
-            enabled: setting(global, "release.gen5_follow.land_repin").as_bool().unwrap_or(true),
-            timeout_s: num("release.gen5_follow.land_repin_timeout_s", fleetd_release::gen5land::LandRepinSettings::DEFAULT_TIMEOUT_S),
-            retries: u32::try_from(num("release.gen5_follow.land_repin_retries", fleetd_release::gen5land::LandRepinSettings::DEFAULT_RETRIES)).unwrap_or(u32::MAX),
-            readback_s: num("release.gen5_follow.land_repin_readback_s", fleetd_release::gen5land::LandRepinSettings::DEFAULT_READBACK_S),
+        land_repin: fleetd_release::release_follow_repin::LandRepinSettings {
+            enabled: setting(global, "release.follow.land_repin").as_bool().unwrap_or(true),
+            timeout_s: num("release.follow.land_repin_timeout_s", fleetd_release::release_follow_repin::LandRepinSettings::DEFAULT_TIMEOUT_S),
+            retries: u32::try_from(num("release.follow.land_repin_retries", fleetd_release::release_follow_repin::LandRepinSettings::DEFAULT_RETRIES)).unwrap_or(u32::MAX),
+            readback_s: num("release.follow.land_repin_readback_s", fleetd_release::release_follow_repin::LandRepinSettings::DEFAULT_READBACK_S),
             page_seat: Some(text("land.red_cap.lead", "")).filter(|lead| !lead.trim().is_empty())
-                .unwrap_or_else(|| gen5follow::lag_page(fab_home().as_deref(), global).seat),
+                .unwrap_or_else(|| release_follower::lag_page(fab_home().as_deref(), global).seat),
         },
     };
     let lag_page = |to: &str, text: &str, key: &str| release_lag_page(global, &s.front_state_root, to, text, key);
-    let host = |timeout_s| gen5follow::RealHost { timeout_s, lag_page: &lag_page };
+    let host = |timeout_s| release_follower::RealHost { timeout_s, lag_page: &lag_page };
     match subcmd {
-        Gen5FollowSubcmd::Lag => match gen5follow::run_lag_tick(&s, &mut host(120), now) {
+        ReleaseFollowSubcmd::Lag => match release_follower::run_lag_tick(&s, &mut host(120), now) {
             Ok(line) => {
                 let _ = writeln!(out, "fab release follow lag: {line}");
                 0
@@ -447,7 +440,7 @@ fn release_follow_gen5(global: &Path, args: &[String], now: u64, out: &mut dyn W
                 1
             }
         },
-        Gen5FollowSubcmd::Units { dry_run } => match gen5follow::rerender_units(&s, &mut host(120), now, dry_run) {
+        ReleaseFollowSubcmd::Units { dry_run } => match release_follower::rerender_units(&s, &mut host(120), now, dry_run) {
             Ok(line) => {
                 let _ = writeln!(out, "fab release follow units: {line}");
                 0
@@ -457,7 +450,7 @@ fn release_follow_gen5(global: &Path, args: &[String], now: u64, out: &mut dyn W
                 1
             }
         },
-        Gen5FollowSubcmd::SeatConfig => match seat_config(&s, global) {
+        ReleaseFollowSubcmd::SeatConfig => match seat_config(&s, global) {
             Ok(line) => {
                 let _ = writeln!(out, "{line}");
                 0
@@ -467,7 +460,7 @@ fn release_follow_gen5(global: &Path, args: &[String], now: u64, out: &mut dyn W
                 1
             }
         },
-        Gen5FollowSubcmd::FlipUnits => match flip_units(&s, &mut host(120), now) {
+        ReleaseFollowSubcmd::FlipUnits => match flip_units(&s, &mut host(120), now) {
             Ok(line) => {
                 let _ = writeln!(out, "{line}");
                 0
@@ -477,8 +470,8 @@ fn release_follow_gen5(global: &Path, args: &[String], now: u64, out: &mut dyn W
                 1
             }
         },
-        // What the follower last did and its release-lag reading (gen5follow::status), as JSON.
-        Gen5FollowSubcmd::Status => match gen5follow::status(&s) {
+        // What the follower last did and its release-lag reading (release_follower::status), as JSON.
+        ReleaseFollowSubcmd::Status => match release_follower::status(&s) {
             Ok(doc) => {
                 let _ = writeln!(out, "{}", serde_json::to_string_pretty(&doc).unwrap_or_default());
                 0
@@ -488,7 +481,7 @@ fn release_follow_gen5(global: &Path, args: &[String], now: u64, out: &mut dyn W
                 1
             }
         },
-        Gen5FollowSubcmd::Install => {
+        ReleaseFollowSubcmd::Install => {
             let release = match std::env::current_exe().map(|p| p.parent().and_then(Path::parent).map(Path::to_path_buf)) {
                 Ok(Some(r)) => r,
                 Ok(None) | Err(_) => {
@@ -496,9 +489,9 @@ fn release_follow_gen5(global: &Path, args: &[String], now: u64, out: &mut dyn W
                     return 1;
                 }
             };
-            install_gen5_follow(&s, &release, &mut host(120), out, err)
+            install_release_follower(&s, &release, &mut host(120), out, err)
         }
-        Gen5FollowSubcmd::Run => {
+        ReleaseFollowSubcmd::Run => {
             // `--break-glass SHA --actor NAME --reason TEXT [--ttl SECS]`: record the intent (follow's grammar, its ledger row
             // shape), then run a tick at once; a tick that holds follow.lock leaves it to the next, which deploys it past both waits.
             let mut breakglass = None;
@@ -508,10 +501,10 @@ fn release_follow_gen5(global: &Path, args: &[String], now: u64, out: &mut dyn W
                     .map(|(_, a)| a.clone()).collect();
                 let req = match fleetd_release::argv::parse_release_argv(&words) {
                     Ok(fleetd_release::argv::ParsedReleaseCommand::FollowBreakGlass(req)) => req,
-                    Ok(_) => { let _ = writeln!(err, "fab release follow --channel gen5: --break-glass SHA --actor NAME --reason TEXT [--ttl SECS]"); return 2; }
-                    Err(e) => { let _ = writeln!(err, "fab release follow --channel gen5: {e}"); return 2; }
+                    Ok(_) => { let _ = writeln!(err, "fab release follow --channel current: --break-glass SHA --actor NAME --reason TEXT [--ttl SECS]"); return 2; }
+                    Err(e) => { let _ = writeln!(err, "fab release follow --channel current: {e}"); return 2; }
                 };
-                match gen5follow::record_break_glass(&s, &req, now) {
+                match release_follower::record_break_glass(&s, &req, now) {
                     Ok(i) => breakglass = Some(format!("break-glass intent for {} recorded by {} (owed until {}); ", &i.sha[..12], i.actor, i.expires_at)),
                     Err(e) => { let _ = writeln!(err, "fab release follow --break-glass: {e}"); return 1; }
                 }
@@ -521,7 +514,7 @@ fn release_follow_gen5(global: &Path, args: &[String], now: u64, out: &mut dyn W
                 let _ = writeln!(err, "fab release follow: {}: {e}", s.scratch.display());
                 return 1;
             }
-            match gen5follow::run_tick(&s, &mut host(5400), now) {
+            match release_follower::run_tick(&s, &mut host(5400), now) {
                 Ok(line) => {
                     let _ = writeln!(out, "fab release follow: {breakglass}{line}");
                     0
@@ -539,9 +532,9 @@ fn release_follow_gen5(global: &Path, args: &[String], now: u64, out: &mut dyn W
 /// The harness keys go last, after the writes to the same files. The follower that runs this holds follow.lock and has
 /// moved `live` already, so it takes no lock, and a release `live` does not name is refused: run by hand, an older binary
 /// would put its own culture into every home.
-fn seat_config(s: &fleetd_release::gen5follow::Gen5FollowSettings, global: &Path) -> Result<String, String> {
+fn seat_config(s: &fleetd_release::release_follower::CurrentFollowSettings, global: &Path) -> Result<String, String> {
     let own = crate::phase::own_release_root().ok_or("this binary is not in a release's bin/; nothing rendered")?;
-    let link = s.estate_root.join(fleetd_release::gen5follow::LIVE_LINK);
+    let link = s.estate_root.join(fleetd_release::release_follower::LIVE_LINK);
     let live = std::fs::canonicalize(&link).map_err(|e| format!("{}: {e}; nothing rendered", link.display()))?;
     if live != own {
         return Err(format!("{} names {}, not this binary's release {}; nothing rendered", link.display(), live.display(), own.display()));
@@ -553,14 +546,14 @@ fn seat_config(s: &fleetd_release::gen5follow::Gen5FollowSettings, global: &Path
 /// The flip's unit render, from the release this binary is installed in: only the release `live` names renders, so run
 /// by hand an older binary cannot write its own units over the serving release's (a rollback's put-back release renders
 /// its own, which is correct). The follower that spawned this holds follow.lock and takes no lock here.
-fn flip_units(s: &fleetd_release::gen5follow::Gen5FollowSettings, host: &mut dyn fleetd_release::gen5follow::Host, now: u64) -> Result<String, String> {
+fn flip_units(s: &fleetd_release::release_follower::CurrentFollowSettings, host: &mut dyn fleetd_release::release_follower::Host, now: u64) -> Result<String, String> {
     let own = crate::phase::own_release_root().ok_or("this binary is not in a release's bin/; nothing rendered")?;
-    let link = s.estate_root.join(fleetd_release::gen5follow::LIVE_LINK);
+    let link = s.estate_root.join(fleetd_release::release_follower::LIVE_LINK);
     let live = std::fs::canonicalize(&link).map_err(|e| format!("{}: {e}; nothing rendered", link.display()))?;
     if live != own {
         return Err(format!("{} names {}, not this binary's release {}; nothing rendered", link.display(), live.display(), own.display()));
     }
-    fleetd_release::gen5follow::flip_units(s, host, &own, &own, now)
+    fleetd_release::release_follower::flip_units(s, host, &own, &own, now)
 }
 
 /// Match the serving front's chat store, not the standalone ticks' global directory.
@@ -569,21 +562,15 @@ fn release_lag_page(global: &Path, root: &Path, to: &str, text: &str, key: &str)
     crate::landtell::release_page(&root.join(settings.chat_dir), root, to, text, key)
 }
 
-/// One machine row as gen3's standalone ticks post it (upstreamtick/staletick `bind_standalone`: chathome.bind of
-/// `chathome.resolve(global)` over the global dir): the store is `<global>/<fleetd.chat_dir>` and its keys are the global
-/// dir's, signed by the machine key there when it has one. -> the row's id.
 pub fn post_machine_row(global: &std::path::Path, room: &str, sender: &str, text: &str, key: Option<&str>) -> Result<Option<String>, String> {
     let settings = crate::settings::Settings::load(global).map_err(|e| e.to_string())?;
     fleetd_housekeeping::post_machine(&global.join(&settings.chat_dir), global, room, sender, text, key)
 }
 
-/// `fleetd/offpeakverb.py --apply --state-root DIR` (duty 10): one pass over every gated seat proxy config.
 fn offpeak(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> i32 {
     fleetd_planner::offpeak::tick(args, out, err)
 }
 
-/// `fleetd/upstreamtick.py run --state-root DIR --scheduled` (duty 13): the changelog watch's pass, posted as the resident
-/// posts it.
 fn upstream_watch(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> i32 {
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0);
     let (rc, said, notes) = fleetd_housekeeping::upstream_watch::tick_main(
@@ -598,7 +585,6 @@ fn upstream_watch(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> 
     rc
 }
 
-/// The wall clock as a fractional Unix second (gen3's `time.time()`), for a pass that names a dated dir or a ts row.
 fn now_f64() -> f64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs_f64()).unwrap_or(0.0)
 }
@@ -608,7 +594,6 @@ fn texts(v: Value) -> Vec<String> {
     v.as_array().map(|a| a.iter().filter_map(|x| x.as_str().map(str::to_string)).collect()).unwrap_or_default()
 }
 
-/// `fleetd/corpus.py backup --state-root DIR` (duty 2): the transcript corpus's nightly backup (fleetd_seats::corpus).
 fn corpus(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> i32 {
     let settings = |global: &std::path::Path| fleetd_seats::corpus::Settings {
         compare_buffer_bytes: setting(global, "corpus.compare_buffer_bytes").as_u64().unwrap_or(1 << 20) as usize,
@@ -638,8 +623,6 @@ fn owner_words(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> i32
     rc
 }
 
-/// One fleet setting as the resident reads it: `<global>/settings.json` over the shipped catalog (duty 11's settings
-/// product, gen3 hooks settings.bind over defaults.json). Null for a key the catalog does not have.
 pub fn setting(global: &std::path::Path, key: &str) -> serde_json::Value {
     use fleetd_store::settings::{catalog::Catalog, products::Product};
     Product::fleet(global, None, Catalog::shipped_fleet())
@@ -648,7 +631,6 @@ pub fn setting(global: &std::path::Path, key: &str) -> serde_json::Value {
         .unwrap_or(serde_json::Value::Null)
 }
 
-/// gen3 `expand` (burndowntick, the setting's path): `{global}` the global dir, `{fleet}` its parent, `~` the home.
 pub fn expand(raw: &str, global: &std::path::Path) -> PathBuf {
     let fleet = global.parent().unwrap_or(global);
     let text = raw.replace("{global}", &global.to_string_lossy()).replace("{fleet}", &fleet.to_string_lossy());
@@ -662,7 +644,6 @@ pub use fleetd_infra::fabhome::fab_home;
 
 const BURNDOWN_USAGE: &str = "usage: burndowntick [-h] [--state-root STATE_ROOT] [--file FILE] [--days DAYS] [--json] {run,show}";
 
-/// `fleetd/burndowntick.py run|show [--state-root DIR] [--file PATH] [--days N] [--json]` (duty 8, fleetd_tasks::burndown).
 fn burndown(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> i32 {
     let (mut verb, mut root, mut file, mut days, mut as_json) = (None::<String>, global_dir(&[]), None::<String>, 7usize, false);
     let mut i = 0;
@@ -744,8 +725,6 @@ fn burndown(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> i32 {
     rc
 }
 
-/// `fleetd/staletick.py run [--state-root DIR] [--dry-run] [--quiet] [--json]` (duty 8, fleetd_tasks::stale::tick): the
-/// stale sweep over `stale.projects`' own ledgers in `stale.fab_home`, outside fleetd.
 fn stale(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> i32 {
     use fleetd_tasks::stale::TICK_USAGE;
     if args.first().map(String::as_str) != Some("run") {
@@ -805,16 +784,6 @@ fn stale(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> i32 {
     rc
 }
 
-/// `scripts/move_seat.py --enrol-missing [--dry-run | --apply]` (duty 2, fleetd_seats::keycheck), the seat-key check the timer
-/// runs, and `--seat NAME --enrol-only [--public-half FILE]`, the same for one seat: the kept client runs it as `fleet seat add`
-/// records a seat (go/kept-client/570-seat_key_at_add.patch), and `--public-half` enrols a key that lives on another machine.
-/// This binds gen3's estate half (move_seat.py `main`, `enrol_missing`, `enrol_only`, `select_front`): the artifact root
-/// (`FLEET_ARTIFACT_ROOT`, else `~/.fleet/_global/artifacts/fleet`, deploy.py `_default_root`), its estate lock under
-/// `--apply`, and the selected front, which must be a release on that estate that verifies. The front is asked on its
-/// socket with the administrator key its state root holds (listen::SOCKET_REL, keys::ADMIN_KEY_FILE): a gen5 release
-/// carries no routes.json `services.fleetd` row to name them, so they are the protocol's own names. Gen3's other modes
-/// (a seat's move, a hold, `--write-public-half`) are not ported here.
-///
 /// A person waits on one seat's run, so what it refuses ends with what is owed and who makes it, in the refusal's one line.
 fn seat_keys(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> i32 {
     let asked = match parse_seat_keys_args(args) {
@@ -852,10 +821,9 @@ fn seat_keys(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> i32 {
     }
 }
 
-/// The gen5 estate root under `root` (`<root>/gen5` or `<root>` itself) when it holds a `live` link.
-fn gen5_live_estate(root: &Path) -> Option<PathBuf> {
-    let link = fleetd_release::gen5follow::LIVE_LINK;
-    [root.join("gen5"), root.to_path_buf()]
+fn current_live_estate(root: &Path) -> Option<PathBuf> {
+    let link = fleetd_release::release_follower::LIVE_LINK;
+    [root.join("runtime"), root.to_path_buf()]
         .into_iter()
         .find(|dir| std::fs::symlink_metadata(dir.join(link)).is_ok())
 }
@@ -863,8 +831,8 @@ fn gen5_live_estate(root: &Path) -> Option<PathBuf> {
 fn seat_keys_pass(global: &Path, fab_global: &Path, root: &Path, asked: &SeatKeysAsk, out: &mut dyn Write, err: &mut dyn Write) -> Result<(), String> {
     use fleetd_release::door::{verify_artifact, Channel, DoorSettings};
     let door = DoorSettings::default();
-    let gen5 = gen5_live_estate(root);
-    let releases = gen5.as_deref().unwrap_or(root).join(&door.releases_dir);
+    let current = current_live_estate(root);
+    let releases = current.as_deref().unwrap_or(root).join(&door.releases_dir);
     let read = |key: &str| setting(global, key);
     let spec = fleetd_store::settings::catalog::Catalog::shipped_fleet();
     let entry: Value = spec.entry(fleetd_seats::keycheck::READY_SETTING)
@@ -898,9 +866,9 @@ fn seat_keys_pass(global: &Path, fab_global: &Path, root: &Path, asked: &SeatKey
         }
         false => None,
     };
-    let release = if let Some(gen5_root) = gen5 {
+    let release = if let Some(runtime_root) = current {
         let canon_releases = std::fs::canonicalize(&releases).unwrap_or(releases);
-        let front = std::fs::canonicalize(gen5_root.join(fleetd_release::gen5follow::LIVE_LINK)).ok();
+        let front = std::fs::canonicalize(runtime_root.join(fleetd_release::release_follower::LIVE_LINK)).ok();
         let Some(sha) = front.as_ref().and_then(|f| {
             let sha = f.file_name()?.to_str()?;
             let valid = sha.len() == 40
@@ -945,7 +913,6 @@ fn seat_keys_pass(global: &Path, fab_global: &Path, root: &Path, asked: &SeatKey
     }
 }
 
-/// The front's socket as gen3 seatclient.call dials it: hello, then the request proved by the key file, one answer.
 struct FrontSocket(PathBuf, usize);
 
 impl fleetd_seats::keycheck::Front for FrontSocket {
@@ -1080,7 +1047,6 @@ fn parse_seat_keys_args(args: &[String]) -> Result<SeatKeysAsk, String> {
     Ok(SeatKeysAsk { mode: SeatKeysMode::One { seat, half: public_half }, apply })
 }
 
-/// `fleetd/registrytick.py run [--state-root DIR] [--json]` (duty 11, fleetd_store::registry_publish::tick_main).
 fn registry_publish(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> i32 {
     let (rc, said, notes) = fleetd_store::registry_publish::tick_main(args, fleet_home().map(|h| h.join("_global")), fab_home());
     let _ = out.write_all(said.as_bytes());
@@ -1088,8 +1054,6 @@ fn registry_publish(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -
     rc
 }
 
-/// gen3 `Meter._load` over `<root>/.state/land-meter.json`: a state that does not read, or is not version 1,
-/// is a blank one (no verdict folded). Shared by `tick::scoreboard` and the resident `Score` duty.
 pub(crate) fn read_land_meter_verdicts(root: &Path) -> Vec<serde_json::Value> {
     fleetd_infra::fs::read_regular(&root.join(".state").join("land-meter.json"))
         .ok()
@@ -1099,11 +1063,6 @@ pub(crate) fn read_land_meter_verdicts(root: &Path) -> Vec<serde_json::Value> {
         .unwrap_or_default()
 }
 
-/// `fleetd/scoretick.py run [--state-root DIR] [--json]` (duty 14, fleetd_actuators::score): one refresh of the score board
-/// outside the resident, its sources bound from disk as gen3's bind_sources binds them: the task fold (here the routed union
-/// the resident reads, duty 8's), the keeper verdicts gen3's land meter keeps in `<state root>/.state/land-meter.json`, and git.
-/// The fab settings are the shipped catalog's (gen3 home_for's fab lookup). Exit NO_READING_RC (3) when every metric read
-/// UNKNOWN, 1 when the snapshot did not publish.
 fn scoreboard(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> i32 {
     use fleetd_actuators::score;
     if args.first().map(String::as_str) != Some("run") {
@@ -1137,7 +1096,6 @@ fn scoreboard(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> i32 
         let rows = fleetd_tasks::Tasks::open(&state_root).union_rows(&st).map_err(|e| format!("the task fold did not read: {e}"))?;
         Ok(rows.rows.iter().map(|(id, row)| (id.clone(), (**row).clone())).collect())
     };
-    // gen3 Meter._load: a state that does not read, or is not version 1, is a blank one: no verdict folded.
     let verdicts = || read_land_meter_verdicts(&state_root);
     let binds = score::Binds {
         state_root: state_root.clone(),
@@ -1167,12 +1125,10 @@ fn scoreboard(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> i32 
 }
 
 
-/// `fleetd/tuning.py run --state-root DIR [--json] [--dry]` (duty 14, fleetd_actuators::tuning::tick_main).
 fn tuning(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> i32 {
     fleetd_actuators::tuning::tick_main(args, fab_home(), out, err)
 }
 
-/// `fleetd/superfan.py run|status|selftest|stats|outcome ...` (duty 14, fleetd_actuators::superfan::tick_main).
 fn superfan(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> i32 {
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs_f64()).unwrap_or(0.0);
     let (rc, said, notes) = fleetd_actuators::superfan::tick_main(
@@ -1258,7 +1214,7 @@ fn console_follow_walk(args: &[String], out: &mut dyn Write, err: &mut dyn Write
 /// the pages render their empty-estate states, which is the markup the browser-overflow rule grades. `--port 0`
 /// binds an ephemeral port and the bound address is printed on stdout for the caller to read.
 fn console_follow_serve(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> i32 {
-    let (mut port, mut root) = (0u16, None::<PathBuf>);
+    let (mut port, mut root, mut no_walk) = (0u16, None::<PathBuf>, false);
     let mut it = args.iter();
     while let Some(flag) = it.next() {
         match flag.as_str() {
@@ -1270,6 +1226,7 @@ fn console_follow_serve(args: &[String], out: &mut dyn Write, err: &mut dyn Writ
                 Some(v) => root = Some(PathBuf::from(v)),
                 None => { let _ = writeln!(err, "console_follow serve: --root requires a directory"); return 2; }
             },
+            "--no-walk" => no_walk = true,
             other => { let _ = writeln!(err, "console_follow serve: unknown flag {other:?}"); return 2; }
         }
     }
@@ -1290,8 +1247,8 @@ fn console_follow_serve(args: &[String], out: &mut dyn Write, err: &mut dyn Writ
     // The console's estate reads resolve through its global root: point it at the same dir the decisions
     // store reads, so a seeded staging estate (files under <root>/_global) reaches the pages.
     let console_global = global.clone();
-    let decisions = std::sync::Arc::new(fleetd_console::DecisionStore::new(global, chat_dir, root.clone()));
-    let backend = std::sync::Arc::new(fleetd_console::ConsoleDoorBackend::new(decisions));
+    let decisions = std::sync::Arc::new(fleetd_console::DecisionStore::new(global, chat_dir.clone(), root.clone()));
+    let backend = std::sync::Arc::new(fleetd_console::ConsoleDoorBackend::new(std::sync::Arc::clone(&decisions)));
     let door_settings = fleetd_console::OwnerDoorSettings { state_root: root.clone(), ..Default::default() };
     let door = match fleetd_console::OwnerDoor::new_unpublished(door_settings, backend.clone()) {
         Ok(d) => std::sync::Arc::new(d),
@@ -1300,6 +1257,14 @@ fn console_follow_serve(args: &[String], out: &mut dyn Write, err: &mut dyn Writ
     // Bind before constructing the Console: admission (host_allowed) compares the request's Host port with
     // settings.port, so an ephemeral --port 0 must be resolved to the bound port first or every page 403s.
     let mut settings = fleetd_console::ConsoleSettings { port, ..Default::default() };
+    if let Ok(raw) = fleetd_infra::fs::read_head(&console_global.join("settings.json"), 1 << 20) {
+        if let Ok(serde_json::Value::Object(map)) = serde_json::from_slice::<serde_json::Value>(&raw) {
+            settings.apply_overrides(&map);
+            settings.bind_host = "127.0.0.1".into();
+            settings.port = port;
+        }
+    }
+    let has_tailnet = !settings.tailnet_bind.is_empty() && !settings.tailnet_peers.is_empty();
     let listener = match std::net::TcpListener::bind((settings.bind_host.as_str(), settings.port)) {
         Ok(l) => l,
         Err(e) => { let _ = writeln!(err, "console_follow serve: bind {}:{}: {e}", settings.bind_host, settings.port); return 1; }
@@ -1309,8 +1274,52 @@ fn console_follow_serve(args: &[String], out: &mut dyn Write, err: &mut dyn Writ
         Err(e) => { let _ = writeln!(err, "console_follow serve: local_addr: {e}"); return 1; }
     };
     settings.port = addr.port();
-    let console = match fleetd_console::Console::try_new(root.clone(), settings, None, door, backend) {
-        Ok(c) => std::sync::Arc::new(c.with_global_root(console_global)),
+    let notary = std::sync::Arc::new(crate::notary::NotaryDuty::new(&console_global, &root));
+    let notary_for_entry = std::sync::Arc::clone(&notary);
+    struct StagedWalk(PathBuf);
+    impl fleetd_console::seat_walk::SeatWalk for StagedWalk {
+        fn global_dir(&self) -> Option<&Path> { Some(&self.0) }
+        fn states(&self, records: &[(String, serde_json::Map<String, serde_json::Value>)]) -> Vec<(String, String)> {
+            records.iter().map(|(_, m)| (
+                m.get("state").and_then(serde_json::Value::as_str).unwrap_or("Working").to_owned(),
+                m.get("reason").and_then(serde_json::Value::as_str).unwrap_or("staged").to_owned(),
+            )).collect()
+        }
+        fn walk(&self, records: &[(String, serde_json::Map<String, serde_json::Value>)]) -> fleetd_console::seat_walk::WalkResult {
+            fleetd_console::seat_walk::WalkResult { states: self.states(records), panes: Some(Ok(records.len() as u64)), ..Default::default() }
+        }
+    }
+    struct EmptySeatSettings;
+    impl fleetd_seats::host::Settings for EmptySeatSettings {
+        fn get(&self, key: &str) -> Result<serde_json::Value, String> {
+            Err(format!("setting {key} does not resolve"))
+        }
+    }
+    let chat_page = std::sync::Arc::new(fleetd_console::ChatPage::with_settings_root(&chat_dir, &root, &console_global));
+    let roster_sources = std::sync::Arc::new(fleetd_console::seat_walk::RosterSources {
+        global_dir: console_global.clone(),
+        chat_dir,
+        settings: std::sync::Arc::new(EmptySeatSettings),
+        seat_health: Some(std::sync::Arc::new(|| Ok(serde_json::Map::new()))),
+    });
+    let console = match fleetd_console::Console::try_new(root.clone(), settings, Some("staged-tok".into()), door, backend) {
+        Ok(c) => {
+            let mut c = c
+                .with_chat(chat_page)
+                .with_decisions(decisions)
+                .with_global_root(console_global.clone())
+                .with_signing_seats(std::sync::Arc::new(move || notary.signing_seats_doc()))
+                .with_signing_entry(std::sync::Arc::new(move |seat, seq| notary_for_entry.signing_entry_doc(seat, seq)));
+            if !no_walk {
+                c = c
+                    .with_seat_walk(std::sync::Arc::new(StagedWalk(console_global)))
+                    .with_roster_sources(roster_sources);
+            }
+            if has_tailnet {
+                c = c.with_owner_device_lookup(std::sync::Arc::new(|_| None));
+            }
+            std::sync::Arc::new(c)
+        }
         Err(e) => { let _ = writeln!(err, "console_follow serve: console init: {e}"); return 1; }
     };
     let handle = match fleetd_console::start_console_http(listener, console, fleetd_console::ListenerKind::Loopback) {
@@ -1325,8 +1334,6 @@ fn console_follow_serve(args: &[String], out: &mut dyn Write, err: &mut dyn Writ
     }
 }
 
-/// `fabd/consolefollow.py [status] | run [--timer] | walk ...` (duty 12 `fleetd_console::console_follow` +
-/// `fleetd_fab::console_follow` + `fleetd_bones::land_passes::receipts`), executing zero Python.
 fn console_follow(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> i32 {
     use fleetd_console::console_follow as d12;
     use fleetd_fab::console_follow as cf;
@@ -1433,7 +1440,6 @@ impl fleetd_fab::console_follow::ConsoleFollowHost for ConsoleFollowRunner {
     }
 }
 
-/// `fleetd/calibrate.py {scan,propose,run,undo,fires,relabel} ...` (duty 6, fleetd_hooks::calibrate::tick_main).
 fn calibrate(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> i32 {
     fleetd_hooks::calibrate::tick_main(
         args,
@@ -1523,7 +1529,7 @@ fn vitals(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> i32 {
 
 #[cfg(test)]
 mod tests {
-    use super::{install_gen5_follow, parse_gen5_follow_args, release_follow_gen5, Gen5FollowSubcmd, TICKS};
+    use super::{install_release_follower, parse_release_follow_args, run_release_follower, ReleaseFollowSubcmd, TICKS};
     use std::collections::BTreeMap;
     use std::fs;
     use std::os::unix::fs::PermissionsExt;
@@ -1568,13 +1574,13 @@ mod tests {
         assert!(!check(&["export", "follow", "run"]));
     }
 
-    static GEN5_TEST_N: AtomicU64 = AtomicU64::new(0);
+    static CURRENT_TEST_N: AtomicU64 = AtomicU64::new(0);
 
     fn temp_dir(tag: &str) -> PathBuf {
         let d = std::env::temp_dir().join(format!(
             "fleetd-tick-{tag}-{}-{}",
             std::process::id(),
-            GEN5_TEST_N.fetch_add(1, Ordering::Relaxed)
+            CURRENT_TEST_N.fetch_add(1, Ordering::Relaxed)
         ));
         let _ = fs::remove_dir_all(&d);
         fs::create_dir_all(&d).expect("temp dir");
@@ -1589,7 +1595,7 @@ mod tests {
         calls: Vec<Vec<String>>,
     }
 
-    impl fleetd_release::gen5follow::Host for RecordingHost {
+    impl fleetd_release::release_follower::Host for RecordingHost {
         fn run(&mut self, argv: &[String], _cwd: &Path) -> (i32, String) {
             self.calls.push(argv.to_vec());
             if argv.iter().any(|a| a == "hook-certify") {
@@ -1608,14 +1614,7 @@ mod tests {
         fn sleep(&mut self, _secs: u64) {}
     }
 
-    /// The table names each pass at most once: `run_with_io` resolves a name with `.find()` (first match wins), so a
-    /// duplicate row silently shadows its twin. A both-sides 3-way merge on `TICKS` (one row per line) unions the two
-    /// sides cleanly and leaves two rows for a name — a stale `body: None` beside the live `body: Some` — with no git
-    /// conflict, and every set-based property (`BTreeSet` of names) still reads correct because a set drops the
-    /// duplicate key. This is the assertion that sees such a table: it counts ROWS per name, never a set of names.
-    /// The failure mode it guards: on 2026-12-06 lane/gen5-dutybatch-n7-1206 @ 8f9191152 held 20 rows over 16 distinct
-    /// names (`corpus`, `console_follow`, `superfan`, `tuning` each twice), and the stale `None` answered
-    /// `not_implemented` for four passes whose bodies the same tree held.
+    /// The table names each pass at most once: `run_with_io` resolves a name with `.find()` (first match wins), so a duplicate row silently shadows its twin.
     #[test]
     fn the_tick_table_names_each_pass_at_most_once() {
         let mut rows_per_name: BTreeMap<&str, usize> = BTreeMap::new();
@@ -1630,86 +1629,84 @@ mod tests {
         );
     }
 
-    /// P1-4 (`51addff98`): `release_follow_gen5` refuses unknown subcommands/flags (e.g. `status`,
-    /// `--help`, `run --dry-run`) with exit 2 and usage instead of falling through into `run_tick`.
     #[test]
-    fn release_follow_gen5_refuses_unknown_subcommands_and_flags() {
-        assert_eq!(parse_gen5_follow_args(&words(&["follow", "--channel", "gen5"])), Ok(Gen5FollowSubcmd::Run));
-        assert_eq!(parse_gen5_follow_args(&words(&["follow", "run", "--channel", "gen5"])), Ok(Gen5FollowSubcmd::Run));
+    fn release_follow_current_refuses_unknown_subcommands_and_flags() {
+        assert_eq!(parse_release_follow_args(&words(&["follow", "--channel", "current"])), Ok(ReleaseFollowSubcmd::Run));
+        assert_eq!(parse_release_follow_args(&words(&["follow", "run", "--channel", "current"])), Ok(ReleaseFollowSubcmd::Run));
         assert_eq!(
-            parse_gen5_follow_args(&words(&["follow", "run", "--channel", "gen5", "--timer"])),
-            Ok(Gen5FollowSubcmd::Run)
+            parse_release_follow_args(&words(&["follow", "run", "--channel", "current", "--timer"])),
+            Ok(ReleaseFollowSubcmd::Run)
         );
         assert_eq!(
-            parse_gen5_follow_args(&words(&["follow", "--channel", "gen5", "run", "--timer"])),
-            Ok(Gen5FollowSubcmd::Run)
+            parse_release_follow_args(&words(&["follow", "--channel", "current", "run", "--timer"])),
+            Ok(ReleaseFollowSubcmd::Run)
         );
         assert_eq!(
-            parse_gen5_follow_args(&words(&["follow", "install", "--channel", "gen5"])),
-            Ok(Gen5FollowSubcmd::Install)
+            parse_release_follow_args(&words(&["follow", "install", "--channel", "current"])),
+            Ok(ReleaseFollowSubcmd::Install)
         );
         assert_eq!(
-            parse_gen5_follow_args(&words(&["follow", "--channel", "gen5", "install"])),
-            Ok(Gen5FollowSubcmd::Install)
+            parse_release_follow_args(&words(&["follow", "--channel", "current", "install"])),
+            Ok(ReleaseFollowSubcmd::Install)
         );
 
         assert_eq!(
-            parse_gen5_follow_args(&words(&["follow", "seat-config", "--channel", "gen5", "--state-root", "/estate"])),
-            Ok(Gen5FollowSubcmd::SeatConfig)
+            parse_release_follow_args(&words(&["follow", "seat-config", "--channel", "current", "--state-root", "/estate"])),
+            Ok(ReleaseFollowSubcmd::SeatConfig)
         );
-        assert!(parse_gen5_follow_args(&words(&["follow", "seat-config", "--channel", "gen5", "--timer"])).is_err());
+        assert!(parse_release_follow_args(&words(&["follow", "seat-config", "--channel", "current", "--timer"])).is_err());
         assert_eq!(
-            parse_gen5_follow_args(&words(&["follow", "flip-units", "--channel", "gen5", "--state-root", "/estate"])),
-            Ok(Gen5FollowSubcmd::FlipUnits)
+            parse_release_follow_args(&words(&["follow", "flip-units", "--channel", "current", "--state-root", "/estate"])),
+            Ok(ReleaseFollowSubcmd::FlipUnits)
         );
-        assert!(parse_gen5_follow_args(&words(&["follow", "flip-units", "--channel", "gen5", "--timer"])).is_err());
-        assert!(parse_gen5_follow_args(&words(&["follow", "run", "--channel", "gen5", "--state-root", "/estate"])).is_err());
+        assert!(parse_release_follow_args(&words(&["follow", "flip-units", "--channel", "current", "--timer"])).is_err());
+        assert!(parse_release_follow_args(&words(&["follow", "run", "--channel", "current", "--state-root", "/estate"])).is_err());
 
         // main's --break-glass (merged with this parser): its words parse as Run; parse_release_argv validates them there.
         assert_eq!(
-            parse_gen5_follow_args(&words(&["follow", "--channel", "gen5", "--break-glass", "abc", "--actor", "a", "--reason", "r"])),
-            Ok(Gen5FollowSubcmd::Run)
+            parse_release_follow_args(&words(&["follow", "--channel", "current", "--break-glass", "abc", "--actor", "a", "--reason", "r"])),
+            Ok(ReleaseFollowSubcmd::Run)
         );
-        assert!(parse_gen5_follow_args(&words(&["follow", "install", "--channel", "gen5", "--break-glass", "abc"])).is_err());
-        assert!(parse_gen5_follow_args(&words(&["follow", "--channel", "gen5", "--actor", "a"])).is_err());
+        assert!(parse_release_follow_args(&words(&["follow", "install", "--channel", "current", "--break-glass", "abc"])).is_err());
+        assert!(parse_release_follow_args(&words(&["follow", "--channel", "current", "--actor", "a"])).is_err());
 
-        let t = temp_dir("gen5-subcmd");
+        let t = temp_dir("current-subcmd");
         let global = t.join("_global");
         fs::create_dir_all(&global).expect("global dir");
         for bad in [
-            words(&["follow", "--help", "--channel", "gen5"]),
-            words(&["follow", "install", "--channel", "gen5", "--timer"]),
-            words(&["follow", "run", "--dry-run", "--channel", "gen5"]),
-            words(&["follow", "status", "--channel", "gen5", "--timer"]),
-            words(&["follow", "status", "extra", "--channel", "gen5"]),
+            words(&["follow", "--help", "--channel", "current"]),
+            words(&["follow", "install", "--channel", "current", "--timer"]),
+            words(&["follow", "run", "--dry-run", "--channel", "current"]),
+            words(&["follow", "status", "--channel", "current", "--timer"]),
+            words(&["follow", "status", "extra", "--channel", "current"]),
         ] {
             let mut out = Vec::new();
             let mut err = Vec::new();
-            let rc = release_follow_gen5(&global, &bad, 1_700_000_000, &mut out, &mut err);
+            let rc = run_release_follower(&global, &bad, 1_700_000_000, &mut out, &mut err);
             assert_eq!(rc, 2, "must refuse {bad:?}, stderr={}", String::from_utf8_lossy(&err));
             assert!(out.is_empty(), "refused {bad:?} must write nothing to stdout");
             let stderr = String::from_utf8_lossy(&err);
             assert!(stderr.contains("usage:"), "refused {bad:?} must show usage, got {stderr}");
             assert!(
-                !global.join(".state/release-follow-gen5").exists(),
+                !global.join(".state/release-follow-current").exists(),
                 "refused {bad:?} must not create scratch dir"
             );
         }
-        // `status` (12-12, the release-lag reading) reads the follower's record and runs no tick: it writes nothing.
-        for status in [words(&["follow", "status", "--channel", "gen5"]), words(&["follow", "--channel", "gen5", "status"])] {
+        // `status` reads the follower's record and runs no tick: it writes nothing.
+        for status in [words(&["follow", "status", "--channel", "current"]), words(&["follow", "--channel", "current", "status"])] {
             let (mut out, mut err) = (Vec::new(), Vec::new());
-            let rc = release_follow_gen5(&global, &status, 1_700_000_000, &mut out, &mut err);
+            let rc = run_release_follower(&global, &status, 1_700_000_000, &mut out, &mut err);
             assert_eq!(rc, 0, "status {status:?}: {}", String::from_utf8_lossy(&err));
             let doc: serde_json::Value = serde_json::from_slice(&out).expect("status prints JSON");
-            assert_eq!(doc["channel"], "gen5");
+            assert_eq!(doc["channel"], "current");
             assert!(doc.get("release_lag").is_some() && doc.get("lag_settings").is_some(), "{doc}");
-            assert!(!global.join(".state/release-follow-gen5").exists(), "status must not create the scratch dir");
+            assert!(!global.join(".state/release-follow-current").exists(), "status must not create the scratch dir");
         }
         let _ = fs::remove_dir_all(&t);
     }
 
     #[test]
-    fn release_follow_gen5_lag_reaches_the_joined_inbox_once_without_a_seat() {
+    fn release_follow_current_lag_reaches_the_joined_inbox_once_without_a_seat() {
         use fleetd_chat::{deliverable, pending, store::{dm_room, ChatStore}};
         let global = temp_dir("lag-inbox");
         let root = global.join(crate::listen::DEFAULT_ROOT_DIR);
@@ -1720,7 +1717,7 @@ mod tests {
         let room = dm_room(seat);
         let key = "release-lag/abcdef123456-1234";
         let text = fleetd_release::releaselag::render_page(key, seat, "31 commits behind");
-        use fleetd_release::gen5follow::{Host, RealHost};
+        use fleetd_release::release_follower::{Host, RealHost};
         let lag_page = |to: &str, text: &str, key: &str| super::release_lag_page(&global, &root, to, text, key);
         let mut host = RealHost { timeout_s: 120, lag_page: &lag_page };
         let mut send = |body: &str| host.page_lag(seat, body, key);
@@ -1749,55 +1746,53 @@ mod tests {
     }
 
     #[test]
-    fn release_follow_gen5_lag_only_dispatches_the_exact_timer_argv() {
-        let args = words(&["follow", "lag", "--channel", "gen5", "--timer"]);
-        assert_eq!(parse_gen5_follow_args(&args), Ok(Gen5FollowSubcmd::Lag));
+    fn release_follow_current_lag_only_dispatches_the_exact_timer_argv() {
+        let args = words(&["follow", "lag", "--channel", "current", "--timer"]);
+        assert_eq!(parse_release_follow_args(&args), Ok(ReleaseFollowSubcmd::Lag));
         for bad in [
             words(&["follow", "lag", "--timer"]),
-            words(&["follow", "lag", "--channel", "gen3", "--timer"]),
-            words(&["follow", "lag", "--channel", "gen5"]),
-            words(&["follow", "lag", "--timer", "--channel", "gen5"]),
-            words(&["follow", "lag", "--channel", "gen5", "--timer", "--timer"]),
-            words(&["follow", "lag", "--channel", "gen5", "--channel", "gen5", "--timer"]),
-            words(&["follow", "lag", "--channel", "gen5", "--timer", "--break-glass", "abc"]),
-            words(&["follow", "lag", "--channel", "gen5", "--timer", "run"]),
-            words(&["follow", "lag", "install", "--channel", "gen5"]),
+            words(&["follow", "lag", "--channel", "prior", "--timer"]),
+            words(&["follow", "lag", "--channel", "current"]),
+            words(&["follow", "lag", "--timer", "--channel", "current"]),
+            words(&["follow", "lag", "--channel", "current", "--timer", "--timer"]),
+            words(&["follow", "lag", "--channel", "current", "--channel", "current", "--timer"]),
+            words(&["follow", "lag", "--channel", "current", "--timer", "--break-glass", "abc"]),
+            words(&["follow", "lag", "--channel", "current", "--timer", "run"]),
+            words(&["follow", "lag", "install", "--channel", "current"]),
         ] {
-            assert!(parse_gen5_follow_args(&bad).is_err(), "must refuse {bad:?}");
+            assert!(parse_release_follow_args(&bad).is_err(), "must refuse {bad:?}");
         }
 
-        let global = temp_dir("gen5-lag");
-        let estate = fleetd_release::gen5follow::estate_root(&global);
+        let global = temp_dir("current-lag");
+        let estate = fleetd_release::release_follower::estate_root(&global);
         assert!(estate.starts_with(&global));
         fs::create_dir_all(&estate).unwrap();
         let (mut out, mut err) = (Vec::new(), Vec::new());
-        assert_eq!(release_follow_gen5(&global, &args, 1_700_000_000, &mut out, &mut err), 0);
+        assert_eq!(run_release_follower(&global, &args, 1_700_000_000, &mut out, &mut err), 0);
         assert_eq!(out.as_slice(), b"fab release follow lag: no build wait\n");
         assert!(err.is_empty());
         out.clear();
         fs::write(estate.join("follow-state.json"), "not json").unwrap();
-        assert_eq!(release_follow_gen5(&global, &args, 1_700_000_300, &mut out, &mut err), 1);
+        assert_eq!(run_release_follower(&global, &args, 1_700_000_300, &mut out, &mut err), 1);
         assert!(String::from_utf8_lossy(&err).contains("parse"));
         assert!(out.is_empty());
-        assert!(!global.join(".state/release-follow-gen5").exists());
+        assert!(!global.join(".state/release-follow-current").exists());
         assert!(!estate.join("follow.lock").exists());
         let _ = fs::remove_dir_all(&global);
     }
 
-    /// P1-4 (`51addff98`): `install` enforces `guard_estate()` and requires a valid 40-hex release
-    /// SHA before writing units, calling systemctl, or calling `point_live()`.
     #[test]
-    fn release_follow_gen5_install_enforces_guard_estate_and_40_hex_sha() {
-        let t = temp_dir("gen5-install");
-        let gen3 = t.join("estate");
-        let gen5 = gen3.join("gen5");
+    fn release_follow_current_install_enforces_guard_estate_and_40_hex_sha() {
+        let t = temp_dir("current-install");
+        let prior = t.join("estate");
+        let current = prior.join("runtime");
         let units = t.join("units");
         let sha = "1e61765747e6a6f0baecb4119ae67ea6a3516974";
-        fs::create_dir_all(gen3.join("releases/gen3sha")).expect("gen3");
-        std::os::unix::fs::symlink("releases/gen3sha", gen3.join("current")).expect("current");
-        std::os::unix::fs::symlink("releases/gen3sha", gen3.join("front")).expect("front");
-        let valid_release = gen5.join("releases").join(sha);
-        fs::create_dir_all(valid_release.join("bin")).expect("gen5 bin");
+        fs::create_dir_all(prior.join("releases/priorsha")).expect("prior");
+        std::os::unix::fs::symlink("releases/priorsha", prior.join("current")).expect("current");
+        std::os::unix::fs::symlink("releases/priorsha", prior.join("front")).expect("front");
+        let valid_release = current.join("releases").join(sha);
+        fs::create_dir_all(valid_release.join("bin")).expect("current bin");
         fs::create_dir_all(valid_release.join("entry-points")).expect("entry-points");
         for bin in ["bin/fleetc", "bin/fabclient", "bin/fabc-client"] {
             fs::write(valid_release.join(bin), b"elf").expect("write bin");
@@ -1807,17 +1802,17 @@ mod tests {
         for name in ["fleet", "lab", "fab"] {
             std::os::unix::fs::symlink("../bin/fleetc", valid_release.join("entry-points").join(name)).expect("entry");
         }
-        fs::create_dir_all(units.join("fleet-fleetd-gen5.service.d")).expect("units");
+        fs::create_dir_all(units.join("fleet-fleetd-current.service.d")).expect("units");
         fs::write(
-            units.join("fleet-fleetd-gen5.service.d/30-front.conf"),
+            units.join("fleet-fleetd-current.service.d/30-front.conf"),
             format!("[Service]\nExecStart=\nExecStart=/usr/bin/env -u FLEET_RULES_DIR {}/bin/fleetd\n", valid_release.display()),
         )
         .expect("drop-in");
-        let base_settings = fleetd_release::gen5follow::Gen5FollowSettings {
+        let base_settings = fleetd_release::release_follower::CurrentFollowSettings {
             enabled: true,
-            estate_root: gen5.clone(),
+            estate_root: current.clone(),
             repo: t.join("repo"),
-            front_unit: "fleet-fleetd-gen5.service".into(),
+            front_unit: "fleet-fleetd-current.service".into(),
             unit_dir: units.clone(),
             route_unit_global: None,
             scratch: t.join("scratch"),
@@ -1825,6 +1820,8 @@ mod tests {
             quiet_s: 1100,
             min_interval_s: 1800,
             flip_at_behind: 50,
+            quiet_start: String::new(),
+            quiet_end: String::new(),
             canary_s: 300,
             land_runs: t.join("land_runs.jsonl"),
             now_priorities: vec!["p0".into()],
@@ -1834,49 +1831,47 @@ mod tests {
             hub_bin_names: vec!["fleet".into(), "lab".into(), "fab".into()],
             hook_sock: t.join("front.sock"),
             front_state_root: t.join("front-state"),
-            watch: fleetd_release::gen5watch::WatchSettings::off(),
+            watch: fleetd_release::release_follow_watch::WatchSettings::off(),
             prebuild_during_watch: true,
-            build_min_cores: fleetd_release::gen5follow::BUILD_MIN_CORES_DEFAULT,
-            build_strict: fleetd_release::gen5follow::BUILD_STRICT_DEFAULT.to_owned(),
-            build_priority: fleetd_release::gen5follow::BUILD_PRIORITY_DEFAULT.to_owned(),
-            build_min_core_speed: fleetd_release::gen5follow::BUILD_MIN_CORE_SPEED_DEFAULT,
-            lag: fleetd_release::gen5follow::LagPage::default(),
+            build_min_cores: fleetd_release::release_follower::BUILD_MIN_CORES_DEFAULT,
+            build_strict: fleetd_release::release_follower::BUILD_STRICT_DEFAULT.to_owned(),
+            build_priority: fleetd_release::release_follower::BUILD_PRIORITY_DEFAULT.to_owned(),
+            build_min_core_speed: fleetd_release::release_follower::BUILD_MIN_CORE_SPEED_DEFAULT,
+            lag: fleetd_release::release_follower::LagPage::default(),
             hook_homes: None,
-            land_repin: fleetd_release::gen5land::LandRepinSettings::off(),
+            land_repin: fleetd_release::release_follow_repin::LandRepinSettings::off(),
         };
 
-        // 1. gen3 estate root is refused before writing units, calling systemctl, or pointing live.
-        let mut gen3_settings = base_settings.clone();
-        gen3_settings.estate_root = gen3.clone();
+        let mut prior_settings = base_settings.clone();
+        prior_settings.estate_root = prior.clone();
         let mut host = RecordingHost { calls: Vec::new() };
         let (mut out, mut err) = (Vec::new(), Vec::new());
-        let rc = install_gen5_follow(&gen3_settings, &valid_release, &mut host, &mut out, &mut err);
-        assert_eq!(rc, 1, "gen3 estate must be refused");
+        let rc = install_release_follower(&prior_settings, &valid_release, &mut host, &mut out, &mut err);
+        assert_eq!(rc, 1, "prior estate must be refused");
         assert!(String::from_utf8_lossy(&err).contains("legacy release estate"));
         assert!(host.calls.is_empty(), "refused install must not call systemctl");
-        assert!(!units.join("fleet-gen5-release-follow.service").exists());
-        assert!(fs::symlink_metadata(gen3.join("live")).is_err());
+        assert!(!units.join("fleet-release-follow.service").exists());
+        assert!(fs::symlink_metadata(prior.join("live")).is_err());
 
         // 2. Non-40-hex release dir is refused before writing units, calling systemctl, or pointing live.
         for bad_rel in [
             t.join("target"),
-            gen5.join("releases/1e61765747e6a6f0baecb4119ae67ea6a351697"),
-            gen5.join("releases/zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz"),
+            current.join("releases/1e61765747e6a6f0baecb4119ae67ea6a351697"),
+            current.join("releases/zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz"),
         ] {
             let mut host = RecordingHost { calls: Vec::new() };
             let (mut out, mut err) = (Vec::new(), Vec::new());
-            let rc = install_gen5_follow(&base_settings, &bad_rel, &mut host, &mut out, &mut err);
+            let rc = install_release_follower(&base_settings, &bad_rel, &mut host, &mut out, &mut err);
             assert_eq!(rc, 1, "non-40-hex {} must be refused", bad_rel.display());
             assert!(String::from_utf8_lossy(&err).contains("names no release"));
             assert!(host.calls.is_empty(), "refused install must not call systemctl");
-            assert!(!units.join("fleet-gen5-release-follow.service").exists());
-            assert!(fs::symlink_metadata(gen5.join("live")).is_err());
+            assert!(!units.join("fleet-release-follow.service").exists());
+            assert!(fs::symlink_metadata(current.join("live")).is_err());
         }
 
-        // 3. Valid gen5 estate + 40-hex release installs units, enables timer, and points live.
         let mut host = RecordingHost { calls: Vec::new() };
         let (mut out, mut err) = (Vec::new(), Vec::new());
-        let rc = install_gen5_follow(&base_settings, &valid_release, &mut host, &mut out, &mut err);
+        let rc = install_release_follower(&base_settings, &valid_release, &mut host, &mut out, &mut err);
         assert_eq!(rc, 0, "valid install failed: {}", String::from_utf8_lossy(&err));
         assert!(String::from_utf8_lossy(&out).contains(&format!("live -> {}", &sha[..12])));
         let sysctl: Vec<_> = host
@@ -1885,9 +1880,9 @@ mod tests {
             .filter(|c| c.first().map(String::as_str) == Some("systemctl"))
             .collect();
         assert_eq!(sysctl.len(), 2, "expected daemon-reload and enable --now: {:?}", host.calls);
-        assert!(units.join("fleet-gen5-release-follow.service").exists());
-        assert!(units.join("fleet-gen5-release-follow.timer").exists());
-        assert_eq!(fs::read_link(gen5.join("live")).expect("live link"), PathBuf::from(format!("releases/{sha}")));
+        assert!(units.join("fleet-release-follow.service").exists());
+        assert!(units.join("fleet-release-follow.timer").exists());
+        assert_eq!(fs::read_link(current.join("live")).expect("live link"), PathBuf::from(format!("releases/{sha}")));
         let _ = fs::remove_dir_all(&t);
     }
 }

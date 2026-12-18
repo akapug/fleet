@@ -1,8 +1,8 @@
-//! Claude Code's account question, the last thing an account switch leaves open. After the fleet home moved, a running seat's
-//! next message is answered by two pages (2.1.347): "This session belongs to another account", its cursor on "Exit Claude
-//! Code", and after "Copy to <email> (<name>) and continue" a second one, "Copy this session to <email>?", its cursor on
-//! "Go Back". A bare Enter ends the seat on the first page and undoes the choice on the second, so no key goes that a read
-//! of the screen did not place (12-15 05:19Z: two seats ended while the question was on their screens).
+//! Claude Code's account question, the last thing an account switch leaves open. After the fleet home moved, a
+//! running seat's next message is answered by two pages (2.1.347): "This session belongs to another account", its
+//! cursor on "Exit Claude Code", and after "Copy to <email> (<name>) and continue" a second one, "Copy this session
+//! to <email>?", its cursor on "Go Back". A bare Enter ends the seat on the first page and undoes the choice on the
+//! second, so no key goes that a read of the screen did not place.
 //!
 //! Copying shares the conversation with another account, so `autoswitch.account_copy_auto_send` is off as shipped: the seat's
 //! lead is told once, with the exact choice. On, it is answered only for the account the fleet home points at now, in the
@@ -30,6 +30,8 @@ const CONFIRM_HEAD: &str = "Copy this session to ";
 const CONTINUE: &str = "Continue";
 const BACK: &str = "Go Back";
 const FOOTER: &str = "enter to confirm";
+/// How many more settles the last page gets to leave the screen.
+const COPY_READS: usize = 5;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Page {
@@ -156,14 +158,16 @@ impl Pass<'_> {
     }
 
     /// Why `seat`'s project keeps its conversations to itself, or Ok: a seat of that project runs on an account the owner
-    /// excluded, so the project has an account of its own. A seat whose project is not recorded is a person's to place.
+    /// excluded, so the project has an account of its own. A seat whose project is not recorded is a person's to place. Only a
+    /// Claude Code seat is on a Claude account: another vendor's seat of the project names none and says nothing here.
     fn project_shares(&self, rec: &Value) -> Result<(), String> {
         // By its folder's name, as never_copied reads it: a record may name the project or its path.
         let of = |r: &Value| r["project"].as_str().map(str::trim).map(|p| Path::new(p).file_name().and_then(|n| n.to_str()).unwrap_or(p).to_lowercase()).filter(|p| !p.is_empty());
         let project = of(rec).ok_or("its record names no project to hold against excluded accounts and autoswitch.account_copy_never")?;
         let records = self.seams.records().map_err(|e| format!("the seat register did not read ({e})"))?;
         let max = self.bytes("autoswitch.claude_json_max_bytes");
-        for (seat, r) in records.iter().filter(|(_, r)| of(r).as_ref() == Some(&project)) {
+        let native = self.s.text("seats.native_harness");
+        for (seat, r) in records.iter().filter(|(_, r)| of(r).as_ref() == Some(&project) && r["harness"].as_str().is_none_or(|h| h.starts_with(&native))) {
             let Some(home) = r["config_home"].as_str().filter(|h| !h.trim().is_empty()) else { continue };
             // An account that does not read may be the excluded one: it refuses.
             let email = email_of(Path::new(home), max).ok_or_else(|| format!("the account of {seat}, a seat of its project {project}, did not read"))?;
@@ -310,10 +314,6 @@ needs: {choice}. Move the cursor there before Enter: it starts on \"{EXIT}\", th
         None
     }
 
-    /// THE COPY FLEET MADE IS OWED THE SEAT'S NAME. Claude Code titles a copy from its first message, which after a compaction
-    /// is fleet's carry text (owner 12-16), and `--name` named only the conversation that was copied. A later pass types one
-    /// `/rename` (`Seams::rename`) into an empty box, between turns, over a screen that shows no question; once per copy,
-    /// confirmed or not. Until then it types nothing and says why, once for each kind of reason.
     pub(super) fn name_copy(&self, seat: &str, read: &Result<Option<DialogPane>, String>, asked: &mut Map<String, Value>, lines: &mut Vec<String>) {
         let Some(row) = asked.get_mut(seat).filter(|row| row["name"] == "owed") else { return };
         let last_rows = self.num("autoswitch.dialog_last_rows").max(1.0) as usize;
@@ -380,7 +380,14 @@ needs: {choice}. Move the cursor there before Enter: it starts on \"{EXIT}\", th
             }
             std::thread::sleep(settle);
             let unproven = || Halt::Stuck(format!("{key:?} on \"{}\" was sent, but no read proved what it did", now.options[at]));
-            let pane = self.seams.pane(seat).ok().flatten().filter(|p| !p.screen.trim().is_empty()).ok_or_else(unproven)?;
+            let read = || self.seams.pane(seat).ok().flatten().filter(|p| !p.screen.trim().is_empty());
+            let mut pane = read().ok_or_else(unproven)?;
+            // Claude Code draws the copied conversation anew, which can outlast one settle.
+            for _ in 0..COPY_READS {
+                if key != DialogKey::Enter || now.page != Page::Confirm || self.question_on(&pane.screen).is_none() { break; }
+                std::thread::sleep(settle);
+                pane = read().ok_or_else(unproven)?;
+            }
             let seen = self.question_on(&pane.screen);
             if key == DialogKey::Enter && now.page == Page::Confirm {
                 // The copy is a conversation of its own, so the generation may change here, and only here; the pane may not.

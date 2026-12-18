@@ -1,7 +1,3 @@
-// Package seatkey proves a seat's identity to fleetd with the seat's own key:
-// fleet's <seat>.json (fleet/keystore.py), signed the way fleet/keysig.py signs
-// and checked by fleetd/seatauth.py. No token and no second store.
-//
 // The file's seed never leaves this package. Key.Public is the only half
 // anything prints.
 package seatkey
@@ -22,8 +18,6 @@ import (
 // sdkKeyPath is keysig.SDK_KEY_PATH: the BLAKE3 context a profile seed derives under.
 const sdkKeyPath = "dregg/0"
 
-// proofPrefix is fleetd/seatauth.py PROOF_PREFIX. It keeps a chat row or a
-// rebind proof signed by the same key from counting as a proof here.
 const proofPrefix = "fleetd-seat-auth/1\x00"
 
 // Key is a seat's signing key, read once per call.
@@ -65,7 +59,6 @@ func (k *Key) Sign(domainID, challenge string) string {
 	return hex.EncodeToString(ed25519.Sign(k.signer, []byte(message)))
 }
 
-// rowPrefix is fleetd/chatread/sig.py DOMAIN. A row's signature is over these bytes and nothing else signs under them.
 const rowPrefix = "arc-chat-row/1\n"
 
 // SignRow is the sig of a chat row's ksig: the canonical bytes fleetd answered. Bytes that do not open with the row domain are
@@ -77,7 +70,6 @@ func (k *Key) SignRow(body []byte) (string, error) {
 	return hex.EncodeToString(ed25519.Sign(k.signer, body)), nil
 }
 
-// The canonical family grammar is fleetd/seats/patterns.py's SEAT_NAME, also used by custody.check.
 var landFamily = regexp.MustCompile(`^[A-Za-z0-9._-]{1,64}$`)
 
 // SignLandIntent is a closed additional purpose, NOT a general signing API.
@@ -175,9 +167,6 @@ func (k *Key) SignLandIntent(body []byte) (string, error) {
 	return hex.EncodeToString(ed25519.Sign(k.signer, body)), nil
 }
 
-// One-chunk BLAKE3, which is every input key derivation reads: a context
-// string and a 64-byte seed. A port of fleet/keysig.py, pinned to it by a vector
-// in this package's test.
 
 var iv = [8]uint32{0x6A09E667, 0xBB67AE85, 0x3C6EF372, 0xA54FF53A,
 	0x510E527F, 0x9B05688C, 0x1F83D9AB, 0x5BE0CD19}

@@ -22,7 +22,7 @@
 {"id":"invocation:routes:fab release nightly run","duty":7}
 {"id":"invocation:routes:fab release nightly status","duty":7}
 {"id":"invocation:routes:fab work release","duty":7}
-{"id":"setting:bones.json:bones.goal.cutover_flat_page_s","duty":7}
+{"id":"setting:bones.json:bones.goal.rollout_flat_page_s","duty":7}
 {"id":"setting:bones.json:bones.goal.offhub_seat_max_releases_behind","duty":7}
 {"id":"setting:bones.json:bones.release.flip_actions","duty":7}
 {"id":"setting:bones.json:bones.threads.release_link","duty":7}
@@ -67,10 +67,10 @@
 {"id":"state:setting:door.json:release.sole_ready_file","duty":7}
 {"id":"state:setting:door.json:release.sole_unit_dir","duty":7}
 {"id":"state:setting:fab-release.json:exportfollow.tmp_dir","duty":7}
-{"id":"py_file:fleetd/bones/cutover.py","duty":7}
+{"id":"py_file:fleetd/bones/rollout.py","duty":7}
 {"id":"py_file:fleetd/releasehealth.py","duty":7}
-{"id":"gen4_rs:rust/crates/fleetd-bin/src/cli_release.rs","duty":7}
-{"id":"gen4_rs:rust/crates/fleetd-bin/src/cutover.rs","duty":7}
+{"id":"earlier_rs:rust/crates/fleetd-bin/src/cli_release.rs","duty":7}
+{"id":"earlier_rs:rust/crates/fleetd-bin/src/rollout.rs","duty":7}
 {"id":"routes_domain:fab-release","duty":7}
 {"id":"routes_domain:fab-release-run","duty":7}
 {"id":"routes_domain:fab-release-timer","duty":7}

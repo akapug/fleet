@@ -44,8 +44,8 @@ fn record_stat_at(path: &Path, now: f64) -> Option<(RecordStamp, bool)> {
     Some(((m.dev(), m.ino(), m.len(), m.mode(), mtime_ns, ctime_ns), settled))
 }
 
-/// The wall memory keeps only the seats the register still names (12-07 heap census: one told wall and one owed turn per
-/// seat ever walled, never dropped). A seat the register no longer names has no turn the pass could take.
+/// The wall memory keeps only the seats the register still names. A seat the register no longer names has no turn
+/// the pass could take.
 pub(super) fn forget_gone_seats(walls: &mut (crate::health::WallWatcher, crate::wallturn::Owing), names: &BTreeSet<String>) {
     walls.0.notified.retain(|seat, _| names.contains(seat));
     walls.1.owed.retain(|seat, _| names.contains(seat));
@@ -70,7 +70,6 @@ impl<'a> ParkSeams<'a> {
     }
 }
 
-/// The caller `fleet seat relaunch` sees when the wall worker relaunches a seat (gen3 `wallpark.worker_caller`).
 struct WorkerRoster;
 
 impl fleetd_infra::duty::Roster for WorkerRoster {
@@ -85,8 +84,6 @@ impl crate::wallpark::Seams for ParkSeams<'_> {
         DutyRecipeSettings { global: &self.duty.global_dir }.setting(key)
     }
 
-    /// gen3 `_lease_free`: a live grant held by the seat in the custody book (`fleetd_infra::claimsbook`), then
-    /// `desired-down.json` beside an imported seat. A book or a grant that does not read is None, and the caller parks nothing.
     fn lease_free(&self, seat: &str, _record: &Map<String, Value>) -> Option<bool> {
         let root = &self.duty.global_dir;
         let settings = read_settings_cached(root).ok()?;
@@ -150,15 +147,11 @@ impl crate::wallpark::Seams for ParkSeams<'_> {
         Ok(self.duty.read_panes()?.into_iter().map(|p| crate::wallpark::Pane { handle: p.handle, alive: p.alive, leader: p.leader.map(i64::from) }).collect())
     }
 
-    /// gen3 `seats.pane_wall`: the wall's dated reset read off the seat's pane tail (gen5's wall reader, [`crate::wallfront::wall_of`]).
     fn pane_wall(&self, _seat: &str, record: &Map<String, Value>, now: f64) -> Option<crate::wallpark::Reset> {
         let tail = self.duty.pane_tail(record, 200, now, true).0?;
         crate::wallfront::wall_of(&tail, now).map(|w| crate::wallpark::Reset { at: w.at, zone: None })
     }
 
-    /// The cgroup freeze of the seat's `agents-<seat>.slice` (gen3 `freezeverb` through `interrupts.freeze`). A seat with
-    /// no slice (a vendor CLI's pane scope: gen3 `freezeverb._pid_targets` is not ported) refuses, and the park falls
-    /// back to the stop or the watch.
     fn freeze(&self, seat: &str, until: f64, because: &str, now: f64, _record: &Map<String, Value>, _process: crate::wallpark::Birth) -> Result<(), String> {
         use crate::wallfront::Freezer;
         match crate::wallfront::NativeFreezer.freeze(&self.freeze_spec(seat)?, until, because, now)? {
@@ -181,8 +174,6 @@ impl crate::wallpark::Seams for ParkSeams<'_> {
         }
     }
 
-    /// gen3 `verbs._stop_pane`: the stop set is [`crate::lifecycle::stop_plan`]'s (ONE window, a census that did not read
-    /// refuses); the pane closes on its host and every pid of the window is waited out for `lifecycle::EXIT_WAIT_S`.
     fn stop_pane(&self, seat: &str, record: &Map<String, Value>) -> Result<(), String> {
         let rec = crate::SeatRecord::from_bytes(&serde_json::to_vec(record).map_err(|e| e.to_string())?).map_err(|e| format!("{seat}'s record does not read: {e}"))?;
         let census = self.duty.walk_census();
@@ -228,9 +219,6 @@ impl crate::wallpark::Seams for ParkSeams<'_> {
 
     fn look(&self, seat: &str, line: &str, key: &str, stated: f64) -> (String, String) {
         let knobs = crate::wallturn::Knobs::read(&DutyRecipeSettings { global: &self.duty.global_dir });
-        // The wake's typed turn goes through the waker BOUND to the episode now due (main 9a7bedcbbd): its holds read
-        // this seat's own wake_due park as the custody it carries, never as a wall that refuses the turn, and recheck
-        // the wake policy at the send. An episode that does not read is a waker with no binding, which then refuses.
         let id = self.register.get_map(seat).ok().flatten()
             .and_then(|r| crate::lifecycle::episode(&Value::Object(r)).ok().flatten()).map(|e| e.id);
         let fleet_held = || crate::wallpark::Seams::fleet_held(self);
@@ -248,7 +236,6 @@ impl crate::wallpark::Seams for ParkSeams<'_> {
     }
 }
 
-/// The pane lines the agy switch reads for its quota banner (`SeatsDuty::pane_wall`; gen3 Seats.pane_wall's tail).
 const PANE_WALL_LINES: usize = 200;
 
 impl DutyWaker<'_> {
@@ -270,13 +257,12 @@ impl crate::wallturn::Waker for DutyWaker<'_> {
         let census = self.duty.walk_census();
         let turn = |record: &Map<String, Value>| {
             // A vendor CLI with no hook session has no hook/transcript sensor: its turn sensor IS its screen (the idle marker
-            // the fact pass reads), so its wall wake reads that, never "unknown" (12-13: a Devin seat's wake read busy on
-            // "the seat record names no session" and its continue turn was never typed). A Devin seat reads its screen whatever
-            // its record names: the session there is its lock's (crate::devinstore::locked_session), and a hook record gone
-            // quiet behind a wall reads unknown, the same silence.
+            // the fact pass reads), so its wall wake reads that, never "unknown". A Devin seat reads its screen whatever its
+            // record names: the session there is its lock's (crate::devinstore::locked_session), and a hook record gone quiet
+            // behind a wall reads unknown, the same silence.
             let unhooked_vendor = record.get("harness").and_then(Value::as_str) == Some(crate::recipe::VENDOR_CLI)
                 && (record.get("session").and_then(Value::as_str).is_none_or(|s| s.trim().is_empty())
-                    || crate::recipe::family_of(record).is_some_and(|f| f.name == "devin"));
+                    || crate::recipe::program_row(record).is_some_and(|f| f.name == "devin"));
             if self.waking.is_some() && !unhooked_vendor {
                 // verdict_with's lightweight facts do not read turn counters. Use the seat's
                 // hook/transcript sensor, not the fact that its pane or process exists.
@@ -342,9 +328,6 @@ impl crate::wallturn::Waker for DutyWaker<'_> {
 }
 
 impl SeatsDuty {
-    /// The quota banner on `seat`'s own pane by its wall pattern (gen3 `Seats.pane_wall` as agyswitch `walled` reads
-    /// it): `Some(banner)` when the newest turn shows the wall, None when it shows none, Err when the pane or the pattern
-    /// did not read.
     pub fn pane_wall(&self, seat: &str, now: f64) -> Result<Option<String>, String> {
         let record = self.register().get_map(seat).map_err(|e| format!("the register did not read: {e}"))?.ok_or("no seat record")?;
         let (tail, why) = self.pane_tail(&record, PANE_WALL_LINES, now, true);
@@ -356,15 +339,9 @@ impl SeatsDuty {
         }
     }
 
-    /// The reset a seat's family meter states for its timeless quota wall's `window` (gen3 wallhold.py `_devin_accounts` +
-    /// `_devin_quota_reset`; the reading `fleet creds` shows): the money readers' snapshot (`planner.money_record` under the
-    /// fleet global, the devin-user-status reader) for the account whose credential the seat's data home holds. That home is
-    /// its launch line's `XDG_DATA_HOME`, else `<seats>/<seat>/devin-cli`; the `<seats>` entry holding it is the credential's
-    /// seat, whose family the reading names. None when any step does not read (or the window has no meter): the wall is
-    /// then UNKNOWN, never dated by gen3's fallback 08:00 UTC boundary.
     pub(crate) fn meter_reset(&self, seat: &str, record: &Map<String, Value>, window: &str, now: f64) -> Option<f64> {
         let label = match window { "daily" => "1d", "weekly" => "7d", _ => return None };
-        if crate::recipe::family_of(record).map(|f| f.name) != Some("devin") { return None; }
+        if crate::recipe::program_row(record).map(|f| f.name) != Some("devin") { return None; }
         let seats_root = self.global_dir.join("seats");
         let data_home = record.get("agent_cmd").and_then(Value::as_str)
             .and_then(|cmd| crate::recipe::launch_env(cmd).into_iter().rev().find(|(name, _)| name == "XDG_DATA_HOME").map(|(_, v)| v))
@@ -468,12 +445,6 @@ impl SeatsDuty {
         }
     }
 
-    /// One wall-turn pass (gen3 `wallhold.mount_devin_continue`'s tick and the wall park's wake over a `watch`; see
-    /// [`crate::wallturn`]). Per seat, in gen3's order: a stated wall's owed turn first, then a `watch` park whose absolute
-    /// deadline passed, then a vendor seat's pane read for a newly stated wall, which owes its turn at its reset. The
-    /// pane host this tree's settings name is the waker; none bound is `unbound` and closes a turn without a page.
-    /// `pager` resolves the seat's lead and delivers a missed turn's page; `fleet_held` replaces the drain custody's
-    /// whole-fleet hold read (`crate::admission::fleet_held`, the default) for a caller that must observe it. -> one line per act, for the mount's log.
     pub fn wall_turns(&self, now: f64, pager: Option<&crate::wallturn::Pager<'_>>, fleet_held: Option<&dyn Fn() -> Option<bool>>) -> Vec<String> {
         use crate::wallturn::{Knobs, Owing, Waker};
         if self.walls.is_poisoned() { return vec!["wall turns: the wall memory is poisoned".into()]; }
@@ -587,8 +558,6 @@ impl SeatsDuty {
         lines
     }
 
-    /// gen3 `walldoor.mount`'s cadence: seconds between the wall door's looks, `bones.seathealth.look_s` (gen3
-    /// `pk.setting_or(..., 60)`); a value that is not a positive finite number reads 60.
     pub fn wall_door_look_s(&self) -> f64 {
         use crate::recipe::{Lookup, Settings};
         match (DutyRecipeSettings { global: &self.global_dir }).setting(crate::walldoor::LOOK_KEY) {
@@ -597,13 +566,6 @@ impl SeatsDuty {
         }
     }
 
-    /// gen3 `seathealth.mount`'s continue remedy for a wall the error dates (0f15854706): the wall door's pass. Its tick
-    /// resumes each held seat whose wall passed, then each registered seat's newest API-error ending (`ended(record)`,
-    /// the harness's own word) is read through the errored-turn arm ([`crate::health::turn_reading`]); a continue whose
-    /// wall is dated at least `bones.seathealth.wall_door_min_s` ahead opens the door, behind `bones.seathealth.wall_door`.
-    /// A seat at rest reads no episode. `seams` carries the doors the front binds; the pane waker is this duty's own.
-    /// `meter` reads a pool's own reset (duty 10's, bound by the front): asked for the one window the page names, for a
-    /// seat whose login is this host's ([`Self::host_login`]).
     pub fn wall_door_turn(&self, door: &crate::walldoor::Door, seams: &crate::walldoor::Seams<'_>, ended: &dyn Fn(&Map<String, Value>) -> Option<Value>, meter: &crate::walldoor::MeterFn<'_>, now: f64) -> Vec<String> {
         use crate::health::{ledger_reading, turn_reading, ApiSettings, ApiState, LedgerInput, MainBinding};
         use crate::recipe::{Lookup, Settings};
@@ -652,7 +614,22 @@ impl SeatsDuty {
             let provider = record.get("provider").and_then(Value::as_str).map(str::to_owned);
             let input = LedgerInput { state: &state, why: None, main: MainBinding::Unbound, settings: &api, provider_from_record: provider, posted_epoch: None };
             let got = ledger_reading(&seat, now, input);
-            let reading = turn_reading(now, got, Some(&ending), resting.as_deref(), None, None, &api, None);
+            // A reach can provoke a fresh refusal just before each quiet period ends. Only the wall door,
+            // and only for a rate limit whose stated wait already qualifies, need not wait for silence.
+            // Keep the normal health and undated retry clocks, including for the next seat in this pass.
+            let immediate;
+            let settings = if ending.get("at").and_then(Value::as_f64).is_some_and(|at| {
+                at <= now && now - at < api.errored_min * 60.0
+                    && crate::health::ending_remedy(&ending).0 == "rate limit"
+                    && ending.get("text").and_then(Value::as_str).and_then(|text| crate::health::stated_end(text, at))
+                        .is_some_and(|until| until > now && until - now >= min_s)
+            }) {
+                immediate = ApiSettings { errored_min: 0.0, ..api.clone() };
+                &immediate
+            } else {
+                &api
+            };
+            let reading = turn_reading(now, got, Some(&ending), resting.as_deref(), None, None, settings, None);
             if let Some(until) = crate::walldoor::opens(enabled, min_s, &reading, now) {
                 let by_meter = || {
                     let cli = self.host_login(&seat, &record)?;
@@ -673,7 +650,7 @@ impl SeatsDuty {
     /// and one whose launch line moves the home or carries a key spend another login.
     fn host_login(&self, seat: &str, record: &Map<String, Value>) -> Result<&'static str, String> {
         if crate::census::remote_node(&Value::Object(record.clone())).is_some() { return Err("its login is on another node".into()); }
-        let cli = crate::recipe::family_of(record).and_then(|family| family.cli).ok_or("its harness is no vendor CLI with a login on this host")?;
+        let cli = crate::recipe::program_row(record).and_then(|family| family.cli).ok_or("its harness is no vendor CLI with a login on this host")?;
         let launched = catalog_record(self, seat, record, None).map_err(|why| format!("its launch line did not read ({why})"))?;
         if launched.get("cred_home").and_then(Value::as_str).is_some_and(|home| !home.is_empty()) { return Err("it runs on a login of its own (cred_home)".into()); }
         let moves = |name: &str| name == "HOME" || name.starts_with("XDG_") || ["_HOME", "_CONFIG_DIR", "_API_KEY", "_TOKEN"].iter().any(|end| name.ends_with(end));
@@ -684,10 +661,6 @@ impl SeatsDuty {
         }
     }
 
-    /// gen3 bones `wallpark.Work`'s deadline and worker over ONE seat's live park whose absolute reset passed: the
-    /// kernel's write first (`defer_wake`: `wake_due` is durable before any effect), then the wake itself
-    /// ([`crate::wallpark::Lifecycle::wake`]), as the worker's own `wall-wake` caller. A thawed or watched seat that
-    /// lives is typed its turn; a stopped one is relaunched; any refusal leaves the episode readable and says why.
     pub(super) fn wall_park_due(&self, seams: &ParkSeams<'_>, seat: &str, record: &Map<String, Value>, now: f64) -> Option<String> {
         use crate::lifecycle::{episode, PARK_FIELD};
         let held = match episode(&Value::Object(record.clone())) {
@@ -728,36 +701,62 @@ impl SeatsDuty {
         }
     }
 
-    /// gen3 bones `wallpark.Work.observe` over a newly told wall (the vendor pane watcher's dated reset): a seat whose
-    /// live park reads an EARLIER reset takes the longer one (`defer_reset`); a seat with no live park is parked on
-    /// the observed reset (`park`). Every policy refusal is the actuator's own.
+    /// Post ONE `[FYI]` row to the seat's project room through the existing keyed room-notice door
+    /// (`self.room_post`, bound to `landtell::bones_room` by `fleetd-front`), naming the seat and its reset.
+    /// Keyed by `wall-park/<seat>/<episode-id>` so a retry or restart never double-posts.
+    fn note_wall_parked(&self, seat: &str, record: &Map<String, Value>, held: &Map<String, Value>) -> Option<String> {
+        if held.get("phase").and_then(Value::as_str) != Some("parked") { return None; }
+        let room = record.get("project").and_then(Value::as_str).map(str::trim).filter(|p| !p.is_empty())?;
+        let post = self.room_post.as_ref()?;
+        let ep_id = held.get("id").and_then(Value::as_str).filter(|s| !s.is_empty())?;
+        let reset_at = held.get("reset_at").and_then(Value::as_f64).filter(|v| v.is_finite())?;
+        let hold = held.get("hold").and_then(Value::as_str).unwrap_or("watch");
+        let reset = crate::health::clock_day_hm(reset_at);
+        let text = format!(
+            "[FYI] @{seat} parked on a wall ({hold}) until {reset}; fleet will wake it at the reset. Reroute its open work if it cannot wait."
+        );
+        let key = format!("wall-park/{seat}/{ep_id}");
+        match post(room, &text, &key) {
+            Ok(()) => None,
+            Err(err) => Some(format!("the wall notice did not post ({err})")),
+        }
+    }
+
     fn wall_park_observe(&self, seams: &ParkSeams<'_>, seat: &str, record: &Map<String, Value>, at: f64, now: f64) -> Option<String> {
         use crate::lifecycle::{episode, park_binding, PARK_TERMINAL};
         let reset = crate::wallpark::Reset { at, zone: None };
         let clock = move || now;
         let life = crate::wallpark::Lifecycle::new(seams, &clock);
         let caller = crate::wallpark::Caller::worker();
-        let got = match episode(&Value::Object(record.clone())) {
+        let (prior_live_id, got) = match episode(&Value::Object(record.clone())) {
             Err(_) => return None,
             Ok(Some(held)) if matches!(held.phase.as_str(), "parked" | "wake_due") => {
                 let earlier = record.get(crate::lifecycle::PARK_FIELD).and_then(|p| p.get("reset_at")).and_then(Value::as_f64).is_some_and(|was| was < at);
                 if !earlier { return None; }
-                life.defer_reset(&caller, seat, &held.id, &reset, now)
+                (Some(held.id.clone()), life.defer_reset(&caller, seat, &held.id, &reset, now))
             }
             Ok(Some(held)) if !PARK_TERMINAL.contains(&held.phase.as_str()) => return None,
             Ok(_) => {
                 let offer = crate::wallpark::Candidate { expected: Some(park_binding(&Value::Object(record.clone()))), reset: Some(reset), observed_at: Some(now), expected_process: None };
-                life.park(&caller, seat, offer, false)
+                (None, life.park(&caller, seat, offer, false))
             }
         };
         Some(match got {
-            Ok(held) => format!("{seat}: wall park {} {} until {}", held.get("id").and_then(Value::as_str).unwrap_or("?"), held.get("phase").and_then(Value::as_str).unwrap_or("?"), crate::health::clock_hm(at)),
+            Ok(held) => {
+                let id = held.get("id").and_then(Value::as_str).unwrap_or("?");
+                let phase = held.get("phase").and_then(Value::as_str).unwrap_or("?");
+                let mut line = format!("{seat}: wall park {id} {phase} until {}", crate::health::clock_hm(at));
+                if prior_live_id.as_deref() != Some(id) {
+                    if let Some(err) = self.note_wall_parked(seat, record, &held) {
+                        line.push_str(&format!("; {err}"));
+                    }
+                }
+                line
+            }
             Err(why) => format!("{seat}: wall park refused: {why}"),
         })
     }
 
-    /// gen3 `Lifecycle._policy` + `_wake_policy` for an automated wake: the policy switch, the integrator and self, the
-    /// whole-fleet hold (unbound or unread refuses), desired-down, an owner rest, retirement and a freeze the park did not make.
     pub(super) fn wall_wake_policy(&self, seat: &str, record: &Map<String, Value>, now: f64, fleet_held: Option<&dyn Fn() -> Option<bool>>) -> Result<(), String> {
         let settings = read_settings_map(&self.global_dir)?;
         if settings.get("seats.wall_park_enabled") != Some(&json!(true)) {
@@ -789,23 +788,37 @@ impl SeatsDuty {
         Ok(())
     }
 
-    /// `fleet seat park SEAT | unpark SEAT --episode ID` (gen3 `Lifecycle.serve`, routed from `verbs.py` `park`/`unpark`):
-    /// the caller's own authority (seats.manage) is the guard's first refusal; no whole-fleet hold reader is bound in
-    /// a verb call, so the policy refuses as gen3's UNKNOWN fleet hold does until one is.
     pub(super) fn seat_park(&self, call: &Call<'_>, which: &str, rest: &[String]) -> CliAnswer {
         let target = rest.iter().find(|w| !w.starts_with("--")).map(String::as_str);
         let denied = require_manage(self, call, which, target).err().map(|ans| ans.lines.join(" "));
         let caller = crate::wallpark::Caller { name: call.caller_text("name").unwrap_or("caller").to_owned(), denied };
         let register = self.register();
+        let before_id = (which == "park").then_some(target).flatten()
+            .and_then(|s| register.get_map(s).ok().flatten())
+            .and_then(|r| crate::lifecycle::episode(&Value::Object(r)).ok().flatten())
+            .filter(|e| matches!(e.phase.as_str(), "parked" | "wake_due"))
+            .map(|e| e.id);
         let seams = ParkSeams::new(self, &register, None, None, None, crate::record::now_epoch());
         let clock = crate::record::now_epoch;
         let args: Vec<String> = std::iter::once(which.to_owned()).chain(rest.iter().cloned()).collect();
-        let (rc, lines) = crate::wallpark::Lifecycle::new(&seams, &clock).serve(&caller, &args);
+        let (rc, mut lines) = crate::wallpark::Lifecycle::new(&seams, &clock).serve(&caller, &args);
+        if rc == 0 && which == "park" {
+            if let Some(seat) = target {
+                if let Ok(Some(rec)) = register.get_map(seat) {
+                    if let Some(held) = rec.get(crate::lifecycle::PARK_FIELD).and_then(Value::as_object) {
+                        let now_id = held.get("id").and_then(Value::as_str);
+                        if before_id.as_deref() != now_id {
+                            if let Some(err) = self.note_wall_parked(seat, &rec, held) {
+                                lines.push(err);
+                            }
+                        }
+                    }
+                }
+            }
+        }
         if rc == 0 { CliAnswer::out(0, lines) } else { CliAnswer::refuse(rc, lines.join("\n")) }
     }
 
-    /// gen3 `autoswitch.lift_parks`' act: the wall the episode waits out is gone (the fleet home moved off the walled
-    /// account), so its park is lifted ([`crate::wallpark::Lifecycle::lift`]) as the worker's caller.
     pub fn wall_lift(&self, seat: &str, episode: &str, why: &str) -> Result<String, String> {
         let register = self.register();
         let now = crate::record::now_epoch();

@@ -1,6 +1,3 @@
-//! The shared `shell.parse` / `shell.read` shell command grammar, ported from Gen3
-//! `rust/crates/fleetd-rulehost/src/shellread.rs` (DECISIONS.md 12-03 4:55am PT).
-//!
 //! Parses shell commands into simple commands (past keywords, assignments, and wrappers),
 //! tracks `cd` chains (`cwd`, `cwds`, `cwd_unsettled`), resolves `~` and bound literals,
 //! handles nested `$(...)`, backticks, `bash -c`, `ssh`, and here-documents, and enforces
@@ -15,7 +12,7 @@ pub mod py_spawns;
 
 pub use model::{
     basename, git_checkout_root, is_py_space, normpath, py_isdigit, Assigns, Command, LoopBody,
-    OverCap, Read, ShellReadConfig, Word,
+    OverCap, Read, ShellReadConfig, Word, DATA_LITERAL_BYTES_DEFAULT,
 };
 use model::{
     after, ansi_c, any_expansion_at, ascii_name, ascii_name_start, assign_match, dedup, env_split,

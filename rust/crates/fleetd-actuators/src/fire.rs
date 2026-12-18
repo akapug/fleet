@@ -5,7 +5,7 @@
 
 use crate::{arg_val, atomic_write, ensure_dir_0700, now_secs, CommandResult, Duty14Context};
 use fleetd_infra::crypto::sha256_hex;
-use fleetd_infra::fs::LockGuard;
+use fleetd_infra::fs::{open_no_follow, read_regular, LockGuard};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
@@ -24,6 +24,147 @@ pub const EXIT_TAMPERED: i32 = 7;
 
 pub const GENESIS_HASH: &str = "0000000000000000000000000000000000000000000000000000000000000000";
 pub const SDK_PIN_DEFAULT: &str = "bridge-mjs-v1";
+
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct FireConfig {
+    pub(crate) login_home: String,
+    pub(crate) sdk_vendor_dir: String,
+    pub(crate) sdk_vendor_sha256: String,
+    pub(crate) default_model: String,
+    pub(crate) auto_route: bool,
+    pub(crate) budget_tokens: u64,
+    pub(crate) budget_requests: u64,
+    pub(crate) budget_output_weight: f64,
+    pub(crate) repo: String,
+    pub(crate) adopt_tools: bool,
+    pub(crate) inbox_ack_forms: Vec<String>,
+}
+
+impl Default for FireConfig {
+    fn default() -> Self {
+        Self {
+            login_home: String::new(),
+            sdk_vendor_dir: String::new(),
+            sdk_vendor_sha256: String::new(),
+            default_model: "claude-haiku-5-5".to_string(),
+            auto_route: true,
+            budget_tokens: 60_000,
+            budget_requests: 12,
+            budget_output_weight: 5.0,
+            repo: String::new(),
+            adopt_tools: false,
+            inbox_ack_forms: vec![
+                "fact:landed".to_string(),
+                "fact:task-closed".to_string(),
+                "claim:taken".to_string(),
+                "claim:released".to_string(),
+            ],
+        }
+    }
+}
+
+impl FireConfig {
+    pub(crate) fn load(global: &Path) -> Self {
+        let mut cfg = Self::default();
+        if global.as_os_str().is_empty() {
+            return cfg;
+        }
+        let vals = crate::secrets_notify::fleet_settings(
+            global,
+            &[
+                "fire.login_home",
+                "fire.sdk_vendor_dir",
+                "fire.sdk_vendor_sha256",
+                "fire.default_model",
+                "fire.auto_route",
+                "fire.budget_tokens",
+                "fire.budget_requests",
+                "fire.budget_output_weight",
+                "fire.repo",
+                "fire.adopt_tools",
+                "fire.inbox_ack_forms",
+            ],
+        );
+        let text = |idx: usize, fallback: &str| -> String {
+            vals.get(idx)
+                .and_then(|o| o.as_ref())
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+                .unwrap_or_else(|| fallback.to_owned())
+        };
+        let flag = |idx: usize, fallback: bool| -> bool {
+            vals.get(idx)
+                .and_then(|o| o.as_ref())
+                .and_then(Value::as_bool)
+                .unwrap_or(fallback)
+        };
+        cfg.login_home = text(0, &cfg.login_home);
+        cfg.sdk_vendor_dir = text(1, &cfg.sdk_vendor_dir);
+        cfg.sdk_vendor_sha256 = text(2, &cfg.sdk_vendor_sha256);
+        let model = text(3, &cfg.default_model);
+        if !model.trim().is_empty() {
+            cfg.default_model = model;
+        }
+        cfg.auto_route = flag(4, cfg.auto_route);
+        if let Some(n) = vals.get(5).and_then(|o| o.as_ref()).and_then(Value::as_u64).filter(|&n| n > 0) {
+            cfg.budget_tokens = n;
+        }
+        if let Some(n) = vals.get(6).and_then(|o| o.as_ref()).and_then(Value::as_u64).filter(|&n| n > 0) {
+            cfg.budget_requests = n;
+        }
+        if let Some(w) = vals
+            .get(7)
+            .and_then(|o| o.as_ref())
+            .and_then(Value::as_f64)
+            .filter(|w| w.is_finite() && *w > 0.0)
+        {
+            cfg.budget_output_weight = w;
+        }
+        cfg.repo = text(8, &cfg.repo);
+        cfg.adopt_tools = flag(9, cfg.adopt_tools);
+        if let Some(arr) = vals.get(10).and_then(|o| o.as_ref()).and_then(Value::as_array) {
+            cfg.inbox_ack_forms = arr
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::to_owned)
+                .collect();
+        }
+        cfg
+    }
+
+    pub(crate) fn weighted_tokens(&self, input_tokens: u64, output_tokens: u64) -> u64 {
+        let weighted_out = (output_tokens as f64 * self.budget_output_weight).ceil() as u64;
+        input_tokens.saturating_add(weighted_out)
+    }
+
+    /// Whether a sealed form (`tag:kind` / `tag:state`) is admitted for code auto-ack (`fire.inbox_ack_forms`).
+    pub(crate) fn form_ackable(&self, form: &str) -> bool {
+        self.inbox_ack_forms.iter().any(|f| f == form)
+    }
+
+    /// Active SDK pin: configured `fire.sdk_vendor_sha256` when non-empty, else `SDK_PIN_DEFAULT`.
+    pub(crate) fn effective_sdk_pin(&self) -> &str {
+        if self.sdk_vendor_sha256.trim().is_empty() {
+            SDK_PIN_DEFAULT
+        } else {
+            self.sdk_vendor_sha256.as_str()
+        }
+    }
+
+    /// Whether a model step has its box-local login and vendor SDK tree configured.
+    pub(crate) fn step_ready(&self) -> Result<(), &'static str> {
+        if self.login_home.trim().is_empty() {
+            return Err("fire.login_home is empty");
+        }
+        if self.sdk_vendor_dir.trim().is_empty() {
+            return Err("fire.sdk_vendor_dir is empty");
+        }
+        if self.sdk_vendor_sha256.trim().is_empty() {
+            return Err("fire.sdk_vendor_sha256 is empty");
+        }
+        Ok(())
+    }
+}
 
 // ---------------------------------------------------------------------------
 // Sealed causal hash-chain ledger
@@ -102,7 +243,12 @@ impl SealedLedger {
                 return Err(self.err(0, format!("cannot check ledger path {}: {e}", self.path.display())))
             }
         }
-        let raw = fs::read_to_string(&self.path).map_err(|e| TamperError {
+        let bytes = read_regular(&self.path).map_err(|e| TamperError {
+            path: self.path.clone(),
+            line: 0,
+            reason: format!("read error: {e}"),
+        })?;
+        let raw = String::from_utf8(bytes).map_err(|e| TamperError {
             path: self.path.clone(),
             line: 0,
             reason: format!("read error: {e}"),
@@ -171,11 +317,22 @@ impl SealedLedger {
         };
         let line = serde_json::to_string(&entry)
             .map_err(|e| self.err(seq as usize, format!("serialize error: {e}")))?;
-        let mut f = OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&self.path)
+        let mut opts = OpenOptions::new();
+        opts.create(true).append(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut f = open_no_follow(&self.path, &mut opts, true)
             .map_err(|e| self.err(seq as usize, format!("open error: {e}")))?;
+        if !f
+            .metadata()
+            .map_err(|e| self.err(seq as usize, format!("stat error: {e}")))?
+            .is_file()
+        {
+            return Err(self.err(seq as usize, "open error: target is not a regular file"));
+        }
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -496,7 +653,7 @@ impl FireHome {
             Ok(false) => {}
             Err(e) => return Err(format!("cannot check record.json ({}): {e}", path.display())),
         }
-        let bytes = fs::read(&path).map_err(|e| format!("read record.json: {e}"))?;
+        let bytes = read_regular(&path).map_err(|e| format!("read record.json: {e}"))?;
         let rec: TrajectoryRecord =
             serde_json::from_slice(&bytes).map_err(|e| format!("parse record.json: {e}"))?;
         Ok(Some(rec))
@@ -945,7 +1102,15 @@ fn tamper_err(e: TamperError) -> (i32, String) {
 // `console_fire` cached fold
 // ---------------------------------------------------------------------------
 
-static FIRE_FOLD_CACHE: OnceLock<Mutex<BTreeMap<PathBuf, (String, Value)>>> = OnceLock::new();
+const FIRE_FOLD_CACHE_MAX: usize = 64;
+
+#[derive(Default)]
+struct FireFoldCache {
+    clock: u64,
+    entries: BTreeMap<PathBuf, (u64, String, Value)>,
+}
+
+static FIRE_FOLD_CACHE: OnceLock<Mutex<FireFoldCache>> = OnceLock::new();
 
 fn compute_fire_fingerprint(root: &Path) -> String {
     let mut parts = Vec::new();
@@ -977,10 +1142,13 @@ fn compute_fire_fingerprint(root: &Path) -> String {
 /// Cached fold for console display of Fire state.
 pub fn console_fire(fire_root: &Path) -> Result<Value, String> {
     let fp = compute_fire_fingerprint(fire_root);
-    let cache = FIRE_FOLD_CACHE.get_or_init(|| Mutex::new(BTreeMap::new()));
-    if let Ok(guard) = cache.lock() {
-        if let Some((cached_fp, val)) = guard.get(fire_root) {
+    let cache = FIRE_FOLD_CACHE.get_or_init(|| Mutex::new(FireFoldCache::default()));
+    if let Ok(mut guard) = cache.lock() {
+        let tick = guard.clock.wrapping_add(1);
+        guard.clock = tick;
+        if let Some((used, cached_fp, val)) = guard.entries.get_mut(fire_root) {
             if cached_fp == &fp {
+                *used = tick;
                 return Ok(val.clone());
             }
         }
@@ -1009,7 +1177,23 @@ pub fn console_fire(fire_root: &Path) -> Result<Value, String> {
         "inbox": inbox,
     });
     if let Ok(mut guard) = cache.lock() {
-        guard.insert(fire_root.to_path_buf(), (fp, val.clone()));
+        let tick = guard.clock.wrapping_add(1);
+        guard.clock = tick;
+        if guard.entries.len() >= FIRE_FOLD_CACHE_MAX && !guard.entries.contains_key(fire_root) {
+            let drop_n = (FIRE_FOLD_CACHE_MAX / 4).max(1);
+            let mut by_age: Vec<(u64, PathBuf)> = guard
+                .entries
+                .iter()
+                .map(|(k, (u, _, _))| (*u, k.clone()))
+                .collect();
+            by_age.sort_unstable_by_key(|(u, _)| *u);
+            for (_, old_root) in by_age.into_iter().take(drop_n) {
+                guard.entries.remove(&old_root);
+            }
+        }
+        guard
+            .entries
+            .insert(fire_root.to_path_buf(), (tick, fp, val.clone()));
     }
     Ok(val)
 }
@@ -1054,6 +1238,7 @@ pub fn dispatch(args: &[&str], ctx: &Duty14Context) -> CommandResult {
         Ok(h) => h,
         Err(e) => return CommandResult::fail(1, e),
     };
+    let cfg = FireConfig::load(&ctx.global);
     let ts = ctx.now();
     let sub = args.first().copied().unwrap_or("list");
     let rest = if args.is_empty() { &[][..] } else { &args[1..] };
@@ -1091,7 +1276,12 @@ pub fn dispatch(args: &[&str], ctx: &Duty14Context) -> CommandResult {
                 EXIT_TAMPERED,
             )
         }
-        "sdk-pin" => CommandResult::ok_json(json!({"sdk_pin": SDK_PIN_DEFAULT})),
+        "sdk-pin" => CommandResult::ok_json(json!({
+            "sdk_pin": cfg.effective_sdk_pin(),
+            "sdk_vendor_dir": cfg.sdk_vendor_dir,
+            "sdk_vendor_sha256": cfg.sdk_vendor_sha256,
+            "step_ready": cfg.step_ready().is_ok(),
+        })),
         "start" => {
             let rules = arg_val(rest, "--allow")
                 .map(|allow_tool| ScopeRule {
@@ -1109,7 +1299,37 @@ pub fn dispatch(args: &[&str], ctx: &Duty14Context) -> CommandResult {
             None => CommandResult::fail(2, "usage: fire lift <stop_id>"),
         },
         "step" => match id_arg(rest) {
-            Some(id) => home.step(id, arg("--tool", "shell"), arg_val(rest, "--target"), hook_mode(rest), ts),
+            Some(id) => {
+                let tool = arg("--tool", "shell");
+                if (tool == "adopt_tool" || tool.starts_with("adopt_tool:")) && !cfg.adopt_tools {
+                    return CommandResult::fail_json(
+                        EXIT_SCOPE_REFUSED,
+                        "scope refused: fire.adopt_tools is off",
+                        json!({"traj_id": id, "tool": tool, "reason": "fire.adopt_tools is off"}),
+                    );
+                }
+                if let Ok(entries) = home.log_ledger(id).verify_and_read() {
+                    let steps = entries.iter().filter(|e| e.kind == "step").count() as u64;
+                    if steps >= cfg.budget_requests {
+                        return CommandResult::fail_json(
+                            EXIT_SCOPE_REFUSED,
+                            format!("budget exhausted: {steps} >= fire.budget_requests ({})", cfg.budget_requests),
+                            json!({"traj_id": id, "steps": steps, "budget_requests": cfg.budget_requests}),
+                        );
+                    }
+                }
+                let in_toks = arg_val(rest, "--tokens").and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
+                let out_toks = arg_val(rest, "--output-tokens").and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
+                let weighted = cfg.weighted_tokens(in_toks, out_toks);
+                if weighted > cfg.budget_tokens {
+                    return CommandResult::fail_json(
+                        EXIT_SCOPE_REFUSED,
+                        format!("budget exhausted: {weighted} > fire.budget_tokens ({})", cfg.budget_tokens),
+                        json!({"traj_id": id, "weighted_tokens": weighted, "budget_tokens": cfg.budget_tokens, "budget_output_weight": cfg.budget_output_weight}),
+                    );
+                }
+                home.step(id, tool, arg_val(rest, "--target"), hook_mode(rest), ts)
+            }
             None => CommandResult::fail(2, "usage: fire step <id> --tool <tool>"),
         },
         "correct" => match id_arg(rest) {
@@ -1122,7 +1342,24 @@ pub fn dispatch(args: &[&str], ctx: &Duty14Context) -> CommandResult {
         "event" => json_res(home.record_event(arg("--id", ""), arg("--kind", "note"), json!({"msg": arg("--msg", "")}), ts)),
         "cure-red" => json_res(home.record_event(id_arg(rest).unwrap_or(""), "cure_red", json!({"note": arg("--note", "cured")}), ts)),
         "recover" | "follow" | "route" => json_res(
-            home.cold_read(id_arg(rest).unwrap_or("")).map(|v| json!({"op": sub, "state": v, "ts": now_secs()})),
+            home.cold_read(id_arg(rest).unwrap_or("")).map(|v| {
+                json!({
+                    "op": sub,
+                    "state": v,
+                    "ts": now_secs(),
+                    "config": {
+                        "default_model": cfg.default_model,
+                        "auto_route": cfg.auto_route,
+                        "budget_tokens": cfg.budget_tokens,
+                        "budget_requests": cfg.budget_requests,
+                        "budget_output_weight": cfg.budget_output_weight,
+                        "login_home": cfg.login_home,
+                        "repo": cfg.repo,
+                        "adopt_tools": cfg.adopt_tools,
+                        "inbox_ack_forms": cfg.inbox_ack_forms,
+                    }
+                })
+            }),
         ),
         "cold-read" => json_res(home.cold_read(id_arg(rest).unwrap_or(""))),
         "inbox" | "inbox-row" => json_res(home.inbox().map_err(|e| (1, e)).and_then(|rows| {
@@ -1135,14 +1372,37 @@ pub fn dispatch(args: &[&str], ctx: &Duty14Context) -> CommandResult {
                         .ok_or_else(|| (EXIT_NOT_FOUND, format!("no inbox row for {id}")));
                 }
             }
-            Ok(json!({"rows": rows}))
+            if let Some(form) = arg_val(rest, "--form") {
+                return Ok(json!({
+                    "rows": rows,
+                    "ack_forms": cfg.inbox_ack_forms,
+                    "form": form,
+                    "ackable": cfg.form_ackable(form),
+                }));
+            }
+            Ok(json!({"rows": rows, "ack_forms": cfg.inbox_ack_forms}))
         })),
         "scope" => {
+            let tool = arg("--tool", "");
+            if (tool == "adopt_tool" || tool.starts_with("adopt_tool:")) && !cfg.adopt_tools {
+                let decision = ScopeDecision {
+                    allowed: false,
+                    mode: hook_mode(rest),
+                    tool: tool.to_string(),
+                    target: arg_val(rest, "--target").map(str::to_string),
+                    reason: "fire.adopt_tools is off: model-written tools are refused".to_string(),
+                };
+                return CommandResult::fail_json(
+                    EXIT_SCOPE_REFUSED,
+                    decision.reason.as_str(),
+                    serde_json::to_value(&decision).unwrap_or(Value::Null),
+                );
+            }
             let policy = arg_val(rest, "--id")
                 .and_then(|id| home.read_record(id).ok().flatten())
                 .map(|r| r.scope)
                 .unwrap_or_default();
-            let decision = policy.decide(hook_mode(rest), arg("--tool", ""), arg_val(rest, "--target"));
+            let decision = policy.decide(hook_mode(rest), tool, arg_val(rest, "--target"));
             let (rc, stderr) = if decision.allowed { (EXIT_OK, "") } else { (EXIT_SCOPE_REFUSED, decision.reason.as_str()) };
             CommandResult::fail_json(rc, stderr, serde_json::to_value(&decision).unwrap_or(Value::Null))
         }
@@ -1151,22 +1411,26 @@ pub fn dispatch(args: &[&str], ctx: &Duty14Context) -> CommandResult {
     }
 }
 
-/// The console's fire fold, one per fire root, replaced when its fingerprint moves.
+/// The console's fire fold, one per fire root, replaced when its fingerprint moves; bounded LRU.
 pub(crate) fn census() -> Vec<fleetd_infra::heap::Reading> {
     let Some(cache) = FIRE_FOLD_CACHE.get() else { return Vec::new() };
-    vec![fleetd_infra::heap::Reading::new("actuators.fire_fold", "fire.rs:FIRE_FOLD_CACHE", "fire roots").read(cache, |r, held| r.of(held.len(), held))]
+    vec![fleetd_infra::heap::Reading::new(
+        "actuators.fire_fold",
+        "fire.rs:FIRE_FOLD_CACHE",
+        "FIRE_FOLD_CACHE_MAX",
+    )
+    .bound(FIRE_FOLD_CACHE_MAX)
+    .read(cache, |r, held| r.of(held.entries.len(), &held.entries))]
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    /// A stop or trajectory ledger whose path cannot be checked (its directory has no search permission) is a
-    /// tamper error, never an empty chain: gen5 read `Path::exists()` (false on any error) as an absent ledger.
     #[test]
     fn an_uncheckable_sealed_ledger_is_a_tamper_error_not_an_empty_chain() {
         use std::os::unix::fs::PermissionsExt;
-        let root = std::env::temp_dir().join(format!("gen5-fire-uncheckable-{}", std::process::id()));
+        let root = std::env::temp_dir().join(format!("current-fire-uncheckable-{}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
         let home = FireHome::open(&root).unwrap();
         // A ledger that is genuinely absent still reads empty (the control).
@@ -1220,7 +1484,7 @@ mod tests {
     #[test]
     fn a_dangling_link_at_a_sealed_ledger_path_refuses_an_append() {
         use std::os::unix::fs::symlink;
-        let root = std::env::temp_dir().join(format!("gen5-fire-dangling-{}", std::process::id()));
+        let root = std::env::temp_dir().join(format!("current-fire-dangling-{}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
         let home = FireHome::open(&root).unwrap();
         let target = root.join("nowhere.jsonl");
@@ -1230,6 +1494,92 @@ mod tests {
         assert!(read.is_err(), "a dangling link is a tamper error, never an empty chain: {read:?}");
         assert!(appended.is_err(), "append refuses: {appended:?}");
         assert!(!target.exists(), "the link's target was never created");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn fire_settings_drive_scope_budgets_sdk_pin_route_and_inbox_ack_forms() {
+        let root = std::env::temp_dir().join(format!("fleet-fire-settings-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let global = root.join("_global");
+        let state = root.join("state");
+        fs::create_dir_all(&global).unwrap();
+        fs::create_dir_all(&state).unwrap();
+        fs::write(
+            global.join("settings.json"),
+            json!({
+                "fire.login_home": "/var/lib/fire-login",
+                "fire.sdk_vendor_dir": "/opt/fire-sdk",
+                "fire.sdk_vendor_sha256": "deadbeef1234",
+                "fire.default_model": "claude-sonnet-4-6",
+                "fire.auto_route": false,
+                "fire.budget_tokens": 1000,
+                "fire.budget_requests": 1,
+                "fire.budget_output_weight": 10.0,
+                "fire.repo": "/srv/repo",
+                "fire.adopt_tools": false,
+                "fire.inbox_ack_forms": ["fact:landed", "claim:released"]
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let cfg = FireConfig::load(&global);
+        assert_eq!(cfg.login_home, "/var/lib/fire-login");
+        assert_eq!(cfg.sdk_vendor_dir, "/opt/fire-sdk");
+        assert_eq!(cfg.sdk_vendor_sha256, "deadbeef1234");
+        assert_eq!(cfg.default_model, "claude-sonnet-4-6");
+        assert!(!cfg.auto_route);
+        assert_eq!(cfg.budget_tokens, 1000);
+        assert_eq!(cfg.budget_requests, 1);
+        assert!((cfg.budget_output_weight - 10.0).abs() < 1e-9);
+        assert_eq!(cfg.repo, "/srv/repo");
+        assert!(!cfg.adopt_tools);
+        assert!(cfg.form_ackable("fact:landed") && !cfg.form_ackable("fact:task-closed"));
+        assert!(cfg.step_ready().is_ok());
+        assert_eq!(cfg.weighted_tokens(100, 100), 1100);
+
+        let ctx = Duty14Context {
+            state_root: state.clone(),
+            repo_root: root.clone(),
+            env: BTreeMap::new(),
+            stdin: String::new(),
+            now_override: Some(1_700_000_000),
+            global: global.clone(),
+            caller: None,
+            cwd: None,
+        };
+        let pin = dispatch(&["sdk-pin"], &ctx);
+        assert_eq!(pin.exit_code, 0);
+        assert_eq!(pin.data.as_ref().unwrap()["sdk_pin"], json!("deadbeef1234"));
+        assert_eq!(pin.data.as_ref().unwrap()["sdk_vendor_dir"], json!("/opt/fire-sdk"));
+
+        let started = dispatch(&["start", "t-cfg", "--goal", "test", "--allow", "*"], &ctx);
+        assert_eq!(started.exit_code, 0);
+
+        // fire.adopt_tools=false refuses adopt_tool even under wildcard allow.
+        let adopt_refused = dispatch(&["scope", "--id", "t-cfg", "--tool", "adopt_tool"], &ctx);
+        assert_eq!(adopt_refused.exit_code, EXIT_SCOPE_REFUSED);
+
+        // fire.budget_tokens + fire.budget_output_weight=10 refuses 100 in + 100 out (1100 > 1000).
+        let over_tok = dispatch(&["step", "t-cfg", "--tool", "shell", "--tokens", "100", "--output-tokens", "100"], &ctx);
+        assert_eq!(over_tok.exit_code, EXIT_SCOPE_REFUSED);
+
+        // First step within budget succeeds; second exceeds fire.budget_requests=1.
+        let ok_step = dispatch(&["step", "t-cfg", "--tool", "shell", "--tokens", "50", "--output-tokens", "10"], &ctx);
+        assert_eq!(ok_step.exit_code, 0);
+        let over_req = dispatch(&["step", "t-cfg", "--tool", "shell"], &ctx);
+        assert_eq!(over_req.exit_code, EXIT_SCOPE_REFUSED);
+
+        // route reports resolved model/auto_route/repo/login_home.
+        let routed = dispatch(&["route", "t-cfg"], &ctx);
+        assert_eq!(routed.exit_code, 0);
+        let rc = &routed.data.as_ref().unwrap()["config"];
+        assert_eq!(rc["default_model"], json!("claude-sonnet-4-6"));
+        assert_eq!(rc["auto_route"], json!(false));
+        assert_eq!(rc["repo"], json!("/srv/repo"));
+        assert_eq!(rc["login_home"], json!("/var/lib/fire-login"));
+
         let _ = fs::remove_dir_all(&root);
     }
 }

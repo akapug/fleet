@@ -1,6 +1,3 @@
-//! Certified clean-history export (`scripts/export.py` native Rust port) and `export follow`
-//! (`fabd/exportfollow.py` native Rust port).
-//!
 //! Writes one parentless commit per export into a local bare git repo — never touches any
 //! remote URL and never carries development history. Every scrub and manifest check runs
 //! before any object or ref is written.
@@ -12,6 +9,7 @@ pub mod follow;
 pub mod graph;
 pub mod land;
 pub(crate) mod picture;
+pub mod public_copy;
 pub(crate) mod review;
 pub mod scrub;
 pub(crate) mod verdictdisk;
@@ -87,8 +85,6 @@ impl ReviewedNameSpan {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RefAdmitRule { pub path: String, pub refs: Vec<String>, pub why: String }
 
-/// Gen3 `gated_omissions`: a module the export leaves out that shipped code may still import, provided the import sits
-/// behind a setting whose shipped value is `expected` (always false) and the graph proves the gate cuts it.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct GatedOmission { pub path: String, pub key: String, pub expected: bool, pub why: String }
@@ -116,6 +112,7 @@ pub struct ExportManifest {
     #[serde(default, skip_serializing_if = "Vec::is_empty")] pub reviewed_name_spans: Vec<ReviewedNameSpan>,
     #[serde(default)] pub refs: Option<ExportRefs>,
     #[serde(default)] pub gated_omissions: Vec<GatedOmission>,
+    #[serde(default, skip_serializing_if = "Option::is_none")] pub public_copy_scrub: Option<public_copy::PublicCopyScrub>,
 }
 
 impl ExportManifest {
@@ -160,6 +157,13 @@ impl ExportManifest {
             {
                 return Err(ReleaseError::ManifestInvalid(format!(
                     "{MANIFEST_PATH}: refs requires non-empty kinds, older_roots, history, history_header, and valid admit rows"
+                )));
+            }
+        }
+        if let Some(spec) = &m.public_copy_scrub {
+            if !spec.valid() {
+                return Err(ReleaseError::ManifestInvalid(format!(
+                    "{MANIFEST_PATH}: public_copy_scrub requires relative script and words paths and finite positive max_dated_per_1k"
                 )));
             }
         }
@@ -227,7 +231,6 @@ impl ResourceLimits {
 
     pub(crate) fn build_command(&self, program: &str, args: &[&str]) -> Command {
         let mut prefix: Vec<String> = Vec::new();
-        // The whole form or no step (gen3 _low_priority): a missing tool fails the step to start, never runs it unbounded.
         if self.low_priority { prefix.extend(["nice", "-n", "19", "ionice", "-c", "3"].map(str::to_owned)); }
         if let Some(bytes) = self.memory_max_bytes.filter(|b| *b > 0) {
             prefix.extend(["prlimit".to_owned(), format!("--as={bytes}"), "--".to_owned()]);
@@ -247,9 +250,9 @@ impl ResourceLimits {
     }
 }
 
-struct TempDirGuard(PathBuf);
+pub(crate) struct TempDirGuard(PathBuf);
 impl TempDirGuard {
-    fn new(prefix: &str, base: Option<&Path>) -> Result<Self, ReleaseError> {
+    pub(crate) fn new(prefix: &str, base: Option<&Path>) -> Result<Self, ReleaseError> {
         use std::os::unix::fs::DirBuilderExt;
         let root = base.map(Path::to_path_buf).unwrap_or_else(std::env::temp_dir);
         fs::create_dir_all(&root).map_err(|e| ReleaseError::Blocked(format!("create temp root {}: {e}", root.display())))?;
@@ -264,7 +267,7 @@ impl TempDirGuard {
             .map_err(|e| ReleaseError::Blocked(format!("create temp dir {}: {e}", dir.display())))?;
         Ok(Self(dir))
     }
-    fn path(&self) -> &Path { &self.0 }
+    pub(crate) fn path(&self) -> &Path { &self.0 }
 }
 impl Drop for TempDirGuard {
     fn drop(&mut self) { let _ = fs::remove_dir_all(&self.0); }
@@ -550,9 +553,6 @@ fn collect_pre_replace_oids(
             add(entry);
         }
     }
-    // Match graph::graph_checks (graph.rs:343-378): only when gated_omissions is non-empty AND
-    // the source carries a non-symlink reach.json blob does graph_checks pass the full source tree
-    // to land/reach.py.
     if !manifest.gated_omissions.is_empty()
         && by_path
             .get(graph::DECLARATION)
@@ -602,7 +602,7 @@ fn collect_transform_and_check_oids(
 }
 
 /// Compute (or write with `write=true`) OIDs for `items` in ONE batched `git hash-object --stdin-paths` spawn.
-fn hash_blobs_batch(
+pub(crate) fn hash_blobs_batch(
     repo: &Path,
     items: &[&[u8]],
     write: bool,
@@ -637,17 +637,6 @@ fn hash_blobs_batch(
 
 pub(crate) fn short_oid(s: &str) -> &str {
     s.char_indices().nth(12).map_or(s, |(i, _)| &s[..i])
-}
-
-fn render_public_card(source: &str, when_utc: &str, kept_count: usize, excluded_count: usize, pull: Option<&str>) -> String {
-    let pull_note = match pull.map(str::trim).filter(|p| !p.is_empty()) {
-        Some(p) => format!("Composed pull: {p}."),
-        None => "Composed pull: deliberately unnamed (this public copy is a standalone single-tree export with no external composition).".to_owned(),
-    };
-    format!(
-        "# What Goes Public\n\nGenerated clean-history export of `{}` ({when_utc}).\n\n- Shipped files: {kept_count}\n- Excluded working files: {excluded_count}\n- {pull_note}\n",
-        short_oid(source)
-    )
 }
 
 fn parse_git_tree(body: &[u8], raw_oid_len: usize) -> Option<Vec<(String, String, String)>> {
@@ -720,8 +709,6 @@ fn collect_target_blob_entries(
     Some(out)
 }
 
-/// Audit all existing objects reachable from refs in `target` bare repo before writing (gen3 scripts/export.py:
-/// every object reachable from any target ref is checked with the same privacy policy, streaming one blob at a time).
 fn audit_target_history(target: &Path, cfg: &scrub::ScrubConfig<'_>, limits: &ResourceLimits) -> Vec<ScrubFinding> {
     let fail = |msg: &str| vec![ScrubFinding::new(ScrubClass::HistoryResidue, target.display().to_string(), msg)];
     if git_stdout_limits(target, &["rev-parse", "--is-shallow-repository"], limits).ok().as_deref() == Some("true") {
@@ -1111,7 +1098,6 @@ where
     let transform_oids = collect_transform_and_check_oids(&kept, &manifest, &blobs);
     blobs.extend(blobcache::read_git_blobs_cached(&opts.repo, &repo_key, &transform_oids, limits)?);
 
-    // Transform `@source_only` tests before dangling-import, public-card, and scrub checks (Gen3 litany #9).
     let shipped_paths: BTreeSet<String> = kept.keys().cloned().collect();
     let mut pending_synth: Vec<(String, String, Vec<u8>)> = Vec::new();
     for (path, entry) in &kept {
@@ -1122,11 +1108,6 @@ where
         if changed { pending_synth.push((path.clone(), entry.mode.clone(), stripped)); }
     }
     let when_epoch: i64 = git_stdout_limits(&opts.repo, &["log", "-1", "--format=%ct", &full], limits)?.parse().unwrap_or(0);
-    let when_utc = fleetd_infra::time::UtcTimestamp::from_unix_parts(when_epoch, 0)
-        .map(fleetd_infra::time::UtcTimestamp::format_utc_seconds)
-        .unwrap_or_else(|| "1970-01-01T00:00:00Z".to_owned());
-    let card_bytes = render_public_card(&full, &when_utc, kept.len() + 1, excluded_count, opts.pull_label.as_deref()).into_bytes();
-    pending_synth.push((PUBLIC_CARD_PATH.to_owned(), "100644".to_owned(), card_bytes));
 
     let synth_slices: Vec<&[u8]> = pending_synth.iter().map(|(_, _, b)| b.as_slice()).collect();
     let synth_oids_vec = hash_blobs_batch(&opts.repo, &synth_slices, false, limits)?;
@@ -1136,8 +1117,6 @@ where
         kept.insert(path, TreeEntry { mode, kind: "blob".to_owned(), oid });
     }
 
-    // The graph half (gen3 graph_checks): the gated omissions and the reach ratchet. It runs before the scrub, so the scan
-    // reads the reach.json the export ships (gen3 scans its first projection and ships the ratchet's).
     let found = graph::graph_checks(&by_path, &kept, &blobs, &manifest, &full, limits);
     refusals.extend(found.refusals);
     if let Some(decl) = found.shipped_declaration {
@@ -1168,6 +1147,31 @@ where
     let private_policy = !manifest.reviewed_name_spans.is_empty() || manifest.replace.iter().any(|r| !r.edits.is_empty());
     if private_policy && kept.values().any(|entry| entry.oid == manifest_entry.oid) {
         return Err(ReleaseError::ManifestInvalid(format!("{MANIFEST_PATH}: source-only review policy would ship")));
+    }
+    if let Some(spec) = &manifest.public_copy_scrub {
+        let mut cfg_refusals = public_copy::validate_config(
+            spec,
+            &by_path,
+            &decided,
+            &kept,
+            lists.names_slice(),
+            lists.needles_slice(),
+        );
+        let cfg_ok = cfg_refusals.is_empty();
+        refusals.append(&mut cfg_refusals);
+        if cfg_ok && opts.mode == ExportMode::Apply {
+            public_copy::apply_public_copy_scrub(
+                spec,
+                opts,
+                &by_path,
+                &mut kept,
+                &mut blobs,
+                &mut synthetic_oids,
+                limits,
+                &mut refusals,
+                &mut warnings,
+            )?;
+        }
     }
     let secret_admit_raw = by_path
         .get(scrub::SECRET_ADMIT)
@@ -1303,7 +1307,6 @@ where
     }
     let commit = write_parentless_commit(&opts.repo, &target, &kept, &blobs, &synthetic_oids, &manifest.author, when_epoch, &message, limits)?;
     verify_exported_commit(&target, &commit, &kept, limits)?;
-    // Recheck canary/hold right before moving refs (task/12632): abort cleanly if a hold opened mid-export.
     if let Err(hold) = pre_ref_check() {
         return Ok(ExportRunOutcome::Deferred(hold));
     }
@@ -1318,7 +1321,7 @@ where
 
 #[cfg(test)]
 mod tests {
-    use super::{apply_replace_edits, render_public_card, ReplaceEdit, ReplaceRule};
+    use super::{apply_replace_edits, ReplaceEdit, ReplaceRule};
 
     #[test]
     fn replace_edits_apply_in_order_and_unmatched_edits_refuse() {
@@ -1373,24 +1376,4 @@ mod tests {
         assert!(apply_replace_edits(&row, &b"a ".repeat(4096), usize::MAX).unwrap_err().contains("size limit"));
     }
 
-    #[test]
-    fn render_public_card_handles_non_ascii_and_short_sources() {
-        let non_ascii = render_public_card("0123456789a\u{00e9}bc", "2026-01-01T00:00:00Z", 3, 1, None);
-        assert!(non_ascii.contains("`0123456789a\u{00e9}`"), "unexpected card: {non_ascii}");
-        assert!(
-            non_ascii.contains("Composed pull: deliberately unnamed (this public copy is a standalone single-tree export with no external composition)."),
-            "unnamed pull should explicitly say deliberately unnamed: {non_ascii}"
-        );
-        assert!(!non_ascii.contains("Composed pull: not named"), "legacy ambiguous wording remains: {non_ascii}");
-        let blank = render_public_card("0123456789abcdef0123456789abcdef01234567", "2026-01-01T00:00:00Z", 3, 1, Some("   "));
-        assert!(
-            blank.contains("Composed pull: deliberately unnamed (this public copy is a standalone single-tree export with no external composition)."),
-            "blank pull label should normalize to deliberately unnamed: {blank}"
-        );
-        let full = render_public_card("0123456789abcdef0123456789abcdef01234567", "2026-01-01T00:00:00Z", 3, 1, Some("pull-1"));
-        assert!(full.contains("`0123456789ab`"), "unexpected card: {full}");
-        assert!(full.contains("Composed pull: pull-1."), "unexpected card: {full}");
-        let short = render_public_card("abc", "2026-01-01T00:00:00Z", 0, 0, None);
-        assert!(short.contains("`abc`"), "unexpected card: {short}");
-    }
 }

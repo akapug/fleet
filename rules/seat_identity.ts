@@ -1,16 +1,3 @@
-// fleetd/hooks/rungs/seat_identity.py as a hosted rule: a prompt that addresses another seat's model family or role
-// hears, in one line, whose pane this is.
-//
-// WHERE IT LEAVES GEN3 (ledger/divergences.jsonl seat-identity-canonical-family-and-owner-pane, 12-12). Two things.
-// (1) The family is the canonical one: `seat.record` carries `family_word`, the word the seat-naming canon resolves
-// (`seats.name_families`: model, upstream model, family, provider, harness), and the label and the seat's own words read
-// it before the raw `family`. gen3 records were written with a family word at seat add; gen5 native Claude seats carry
-// `family: null` and qwen seats `qwen4`, so the port named every native seat "model family UNKNOWN" and took the owner's
-// "qwen" on a qwen seat, and "claude" on a Claude seat, for another family (meta 8d8e79be, 12-12 03:59Z). (2) A prompt
-// typed at the owner's own pane (`prompt.provenance` owner or typed) is the owner talking about his fleet, which names
-// families all the time: it hears the note only when it ADDRESSES another seat by its name (`seat.names`: opening with
-// it, or "you are <seat>"). A relayed prompt keeps gen3's family and role test whole.
-//
 // The rung's whole decision is here, in its order: a prompt that is text and not blank, the payload's machine stamps
 // (`_machine_prompt`'s keys, asked until one is truthy), the machine frames (promptshape's opening envelope, the
 // ghost-tip label, `drain._injected_prompt`), the seat, the word it names (`identity.addressed_elsewhere`) and the

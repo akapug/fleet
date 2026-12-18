@@ -2,8 +2,6 @@ package main
 
 import "testing"
 
-// Pin preference (fabd/testoptions.rst): a --host pin is a preference fabd overrides after node.pin_patience_s;
-// --strict WHY makes it hard and rides the submit as placement.strict, as fabd/client.py sends it.
 func submittedArgs(t *testing.T, args ...string) (map[string]any, int) {
 	t.Helper()
 	repo := makeGitRepo(t)
@@ -41,8 +39,6 @@ func TestStrictWithoutHostIsRefusedBeforeSubmit(t *testing.T) {
 	}
 }
 
-// Pin fallback (fabd/testoptions.rst): under node.pin_fallback queue a --host pin waits for its node; --fallback lets
-// this job's pin move after node.pin_patience_s and rides the submit as placement.fallback, as fabd/client.py sends it.
 func TestFallbackRidesThePin(t *testing.T) {
 	placement, code := submittedArgs(t, "--host", "node-a", "--fallback")
 	if code != 0 || placement["host"] != "node-a" || placement["fallback"] != true {

@@ -1,5 +1,3 @@
-//! Pure `fab review done` and `fab dispatch verdict` preparation (Gen3 reviewrows.py).
-//! The owner resolves the prefix and calls `prepare` against the locked row before publication.
 
 use crate::argv::{self, Arity, Flag};
 use crate::verbs::Say;
@@ -143,8 +141,6 @@ impl Request {
         ev["seq"] = json!(seq);
         ev["ts"] = json!(super::now_ts());
         ev["reviewed_tip"] = json!(head);
-        // Gen3 checks the recipient before row state, and only a paired dispatch model/run
-        // is a model read. A refused binding is never a verdict, even when its read is kept.
         if !model && !recipient_matches(seat, recipient) {
             return self.unbound(row, ev, seat, format!("row {short} is addressed to {recipient}, and its read is that seat's to record; you are {seat}. A model run's read names --reviewer-model and --reviewer-run"));
         }
@@ -174,8 +170,6 @@ impl Request {
     }
 
     fn unbound(&self, row: &Value, mut ev: Value, seat: &str, why: String) -> Result<Value, Say> {
-        // Gen3 _UNBOUND_KEPT: identity excludes stamp and refusal wording, but includes
-        // older kept fields that these two commands do not themselves produce.
         const KEPT: &[&str] = &[
             "reviewed_tip", "polarity", "basis", "verdict_ref", "patch_tip", "no_patch_because", "recorded_by",
             "findings", "findings_carried", "notes", "design_findings", "worse_than_main_paths",

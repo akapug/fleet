@@ -1,15 +1,3 @@
-//! `fleet stale` and `fleet stale sweep|doctor` on `cli.run` (gen3 fleetd/seats/ops.py stale_verb over fleetd/staleverb.py
-//! serve, behind cli.run's help reading): one housekeeping pass over the routed task union (crate::union, read through
-//! `Tasks::task_rows`, the fold gen3's `queue_pull.read_tasks` answers) that names every open row untouched past
-//! `stale.untouched_after_s` in ONE digest per owner, posted to the alerts room (`chat.alerts_room`) as a keyed machine row
-//! from `stale-bot` through duty 9's writer (`fleetd_chat::post::machine_row`), each line proposing a disposition (CONCUR
-//! keeps it, OVERRULE says why). The pass writes no task row: it proposes and never cancels, closes or claims. The latch
-//! that keeps one ask from nagging is `stale.file` (gen3's `{global}/.state/stale/sweep.json`) under its `.lock`, keyed by
-//! row id and the ask's fingerprint; a row is proposed again when its ask changes or `stale.repropose_s` passes.
-//!
-//! An unread fold is said, never swept as empty (gen3 RO3): the pass reports the source UNAVAILABLE and proposes nothing.
-//! The door's timer (gen3 fleetd/staletick.py, reading `stale.projects` from `stale.fab_home`'s own ledgers outside
-//! fleetd) is [`tick`]: the same sweep over a different row source, run by `fleetd tick stale`.
 
 use crate::settings::Settings;
 use crate::text::repr;
@@ -21,7 +9,6 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
-/// gen3 staleverb SCHEMA, OPEN and SENDER (chatread/machine.py STATUS, signed when fleetd has a machine key).
 const SCHEMA: &str = "fleet-stale-sweep/1";
 const OPEN: [&str; 2] = ["open", "in_progress"];
 const SENDER: &str = "stale-bot";
@@ -43,12 +30,10 @@ fn refused(text: &str, rc: i32) -> CliAnswer {
     CliAnswer { lines: Vec::new(), notes: lines(text), rc }
 }
 
-/// Whether a `cli.run` call writes: `stale sweep` that is no help and no --dry-run (gen3 ops.py WRITES and writes()).
 pub fn writes(words: &[String]) -> bool {
     words.len() >= 2 && words[0] == "stale" && words[1] == "sweep" && !argv::asks_help(words) && !words.iter().any(|w| w == "--dry-run")
 }
 
-/// `fleet stale <words>`: gen3 stale_verb, then cli.run's as_help when the words ask for usage.
 pub fn command(tasks: &Tasks, st: &Settings, words: &[String]) -> CliAnswer {
     let args = &words[1.min(words.len())..];
     let answer = verb(tasks, st, args);
@@ -59,7 +44,6 @@ pub fn command(tasks: &Tasks, st: &Settings, words: &[String]) -> CliAnswer {
     }
 }
 
-/// gen3 fleetd/seats/verbs.py as_help: a usage refusal asked for is the usage on stdout, exit 0.
 fn as_help(answer: CliAnswer) -> CliAnswer {
     if answer.rc != 2 {
         return answer;
@@ -78,7 +62,6 @@ fn as_help(answer: CliAnswer) -> CliAnswer {
     CliAnswer::out(0, text)
 }
 
-/// gen3 ops.py stale_verb: only a sweep reads the fold; an unread fold is reported and proposes nothing.
 fn verb(tasks: &Tasks, st: &Settings, words: &[String]) -> CliAnswer {
     let sweeping = words.first().is_some_and(|w| w == "sweep") && !words[1..].iter().any(|w| w == "-h" || w == "--help");
     let mut unavailable = Vec::new();
@@ -96,7 +79,6 @@ fn verb(tasks: &Tasks, st: &Settings, words: &[String]) -> CliAnswer {
     serve(tasks.root(), st, words, &rows, post, &unavailable)
 }
 
-/// gen3 staleverb.serve.
 fn serve(root: &Path, st: &Settings, words: &[String], rows: &crate::union::View, post: bool, unavailable: &[String]) -> CliAnswer {
     if words.is_empty() || matches!(words[0].as_str(), "-h" | "--help" | "help") {
         return CliAnswer::out(0, lines(USAGE));
@@ -135,7 +117,6 @@ fn serve(root: &Path, st: &Settings, words: &[String], rows: &crate::union::View
     CliAnswer { lines: report.lines(dry), notes, rc }
 }
 
-/// One aged row (gen3 staleverb.aged's item).
 struct Item {
     id: String,
     owner: String,
@@ -143,7 +124,6 @@ struct Item {
     age_s: i64,
 }
 
-/// gen3 staleverb._stamp: a number as-is, a stamp as its instant, anything else none.
 fn stamp(value: Option<&Value>) -> Option<f64> {
     match value? {
         Value::Number(n) => n.as_f64(),
@@ -160,7 +140,6 @@ fn text_of(row: &Map<String, Value>, key: &str) -> String {
     }
 }
 
-/// gen3 staleverb.aged: (aged items, oldest first then by id; the count of open rows no stamp measures).
 fn aged<R: std::borrow::Borrow<Map<String, Value>>>(rows: &BTreeMap<String, R>, now: f64, bound: u64) -> (Vec<Item>, u64) {
     let (mut out, mut unmeasured) = (Vec::new(), 0);
     for (id, row) in rows {
@@ -183,7 +162,6 @@ fn aged<R: std::borrow::Borrow<Map<String, Value>>>(rows: &BTreeMap<String, R>, 
     (out, unmeasured)
 }
 
-/// gen3 staleverb._fmt_age.
 fn fmt_age(seconds: i64) -> String {
     if seconds >= 86_400 {
         format!("{}d", seconds / 86_400)
@@ -194,7 +172,6 @@ fn fmt_age(seconds: i64) -> String {
     }
 }
 
-/// gen3 staleverb.digest: one owner's ask.
 fn digest(owner: &str, items: &[&Item], bound: u64) -> String {
     let mut out = vec![format!("fleet stale sweep: {} row(s) untouched past {}{}", items.len(), fmt_age(bound as i64), if owner.is_empty() { " (no owner recorded)" } else { "" })];
     for item in items {
@@ -205,7 +182,6 @@ fn digest(owner: &str, items: &[&Item], bound: u64) -> String {
     out.join("\n")
 }
 
-/// gen3 staleverb._fingerprint: the ask's owner, its rows and the day each has been aged.
 fn fingerprint(owner: &str, items: &[&Item]) -> String {
     let mut ids: Vec<&str> = items.iter().map(|i| i.id.as_str()).collect();
     ids.sort();
@@ -215,7 +191,6 @@ fn fingerprint(owner: &str, items: &[&Item]) -> String {
     fleetd_infra::crypto::sha256_hex(key.as_bytes())[..16].to_owned()
 }
 
-/// gen3 staleverb._still_latched: the same ask, inside the repropose window.
 fn still_latched(prior: Option<&Value>, fingerprint: &str, now: f64, repropose_s: u64) -> bool {
     let Some(prior) = prior.and_then(Value::as_object) else { return false };
     prior.get("fingerprint").and_then(Value::as_str) == Some(fingerprint)
@@ -236,8 +211,8 @@ fn state_path(root: &Path, st: &Settings) -> PathBuf {
     }
 }
 
-/// The latch's document: absent is Ok(None); a link, a non-regular file, or bytes that are no JSON are Err naming why,
-/// never an empty latch (DECISIONS 12-03: readers never collapse). Opened without following a link or blocking.
+/// The latch's document: absent is Ok(None); a link, a non-regular file, or bytes that are no JSON are Err naming
+/// why, never an empty latch. Opened without following a link or blocking.
 fn read_latch(path: &Path) -> Result<Option<Value>, String> {
     const MAX_LATCH_BYTES: u64 = 16 << 20;
     let (bytes, _) = match fleetd_infra::fs::read_no_follow(path, MAX_LATCH_BYTES, false) {
@@ -248,16 +223,10 @@ fn read_latch(path: &Path) -> Result<Option<Value>, String> {
     fleetd_infra::json::decode(&bytes).map(Some).map_err(|e| e.to_string())
 }
 
-/// The latch's rows as gen3's sweep acts on them (staleverb.py `_read_state`): a latch that is absent or does not read
-/// is no rows, so every aged row is proposed again and the pass's record replaces the latch. This keeps gen3's action
-/// on an unreadable latch; the reader above says why it did not read.
 fn latched_rows(latch: Result<Option<Value>, String>) -> Map<String, Value> {
     latch.ok().flatten().and_then(|d| d.get("rows").and_then(Value::as_object).cloned()).unwrap_or_default()
 }
 
-/// The latch's writer lock (gen3 ledgerfile.locked: `<latch>.lock`), held across the pass's read and its record so two
-/// sweeps never lose each other's rows; None when it could not be had in `ledger.lock_wait_s`, where gen3's pass reads
-/// unlocked and its record is skipped.
 fn latch_lock(path: &Path, st: &Settings) -> Option<fleetd_infra::fs::LockGuard> {
     let dir = path.parent()?;
     std::fs::DirBuilder::new().recursive(true).mode(0o700).create(dir).ok()?;
@@ -268,7 +237,6 @@ fn latch_lock(path: &Path, st: &Settings) -> Option<fleetd_infra::fs::LockGuard>
     fleetd_infra::fs::LockGuard::exclusive_until(&lock, deadline, st.ledger.lock_poll).ok()
 }
 
-/// gen3 staleverb._record: the latch written whole, under the lock the pass holds.
 fn record(path: &Path, latched: &Map<String, Value>, now: f64) -> bool {
     let body = pyjson::dumps_value(&json!({"schema": SCHEMA, "at": now, "rows": latched}), None, true) + "\n";
     fleetd_infra::fs::replace_atomic(path, body.as_bytes(), fleetd_infra::fs::ReplaceOptions { mode: 0o600 }).is_ok()
@@ -276,8 +244,6 @@ fn record(path: &Path, latched: &Map<String, Value>, now: f64) -> bool {
 
 use std::os::unix::fs::DirBuilderExt;
 
-/// One digest into the alerts room: a keyed machine row from `stale-bot` through duty 9's writer over its store, signed
-/// when the resident has a machine key (gen3 staletick.poster and ops.py's). Ok(true) when the row was written.
 fn post_digest(root: &Path, st: &Settings, _owner: &str, text: &str, key: &str) -> Result<bool, String> {
     let store = fleetd_chat::ChatStore::new(root.join(&st.chat_dir), root);
     let seed = fleetd_chat::agreement::load_machine_seed(&store).ok().flatten();
@@ -286,7 +252,6 @@ fn post_digest(root: &Path, st: &Settings, _owner: &str, text: &str, key: &str) 
         .map_err(|e| format!("ChatError: {e}"))
 }
 
-/// What one pass decided (gen3 staleverb.sweep's report).
 struct Report {
     swept: usize,
     digests: Vec<(String, String)>,
@@ -300,7 +265,6 @@ struct Report {
 }
 
 impl Report {
-    /// gen3's report dict, in its key order.
     fn json(&self) -> PyJson {
         let s = |t: &str| PyJson::Str(t.to_owned());
         let n = |v: u64| PyJson::Int(v.to_string());
@@ -317,7 +281,6 @@ impl Report {
         ])
     }
 
-    /// gen3 staleverb._lines.
     fn lines(&self, dry: bool) -> Vec<String> {
         let mut out = Vec::new();
         for (owner, text) in &self.digests {
@@ -347,8 +310,6 @@ impl Report {
 
 type Poster<'a> = &'a dyn Fn(&str, &str, &str) -> Result<bool, String>;
 
-/// gen3 staleverb.sweep: one pass. `post` false writes NOTHING (not the latch, not a chat row); `quiet` records the pass
-/// without posting; a failed post never latches its rows.
 #[allow(clippy::too_many_arguments)]
 fn sweep<R: std::borrow::Borrow<Map<String, Value>>>(root: &Path, st: &Settings, rows: &BTreeMap<String, R>, now: f64, post: bool, quiet: bool, poster: Option<Poster>, unavailable: &[String]) -> Report {
     let bound = st.stale_untouched_after_s;
@@ -392,14 +353,12 @@ fn sweep<R: std::borrow::Borrow<Map<String, Value>>>(root: &Path, st: &Settings,
         }
     }
     if post && (!posted.is_empty() || quiet) && held.is_some() {
-        // gen3's pass ignores its record's answer (staleverb.sweep); so does this one.
         record(&path, &latched, now);
     }
     drop(held);
     Report { swept: items.len(), digests, posted, failed, latched: kept, unmeasured, unavailable: unavailable.to_vec(), bound_s: bound, at: now }
 }
 
-/// gen3 staleverb._doctor: READ-ONLY, when the last pass ran and what its latch holds.
 fn doctor(root: &Path, st: &Settings) -> CliAnswer {
     let path = state_path(root, st);
     let unknown = |line: String| CliAnswer::out(1, vec![line]);
@@ -418,11 +377,8 @@ fn doctor(root: &Path, st: &Settings) -> CliAnswer {
     CliAnswer::out(0, vec![format!("OK  fleet stale doctor: the last pass was {} ago, {rows} latched row(s) in {}", fmt_age(age), path.display())])
 }
 
-/// gen3 staletick.py USAGE.
 pub const TICK_USAGE: &str = "usage: fleetd tick stale run [--state-root DIR] [--dry-run] [--quiet] [--json]";
 
-/// gen3 staleverb.read_ledgers: ({id: latest row}, unavailable notes), every project's ledger folded, later lines winning, a
-/// torn tail skipped, in the canonical line grammar (crate::burndown's reader, gen3 taskstate._row_verdict).
 pub fn read_ledgers(projects: &[String], fab: &Path) -> (BTreeMap<String, Map<String, Value>>, Vec<String>) {
     read_ledgers_with(projects, fab, None)
 }
@@ -450,8 +406,6 @@ fn read_ledgers_with(projects: &[String], fab: &Path, root: Option<&Path>) -> (B
     (rows, unavailable)
 }
 
-/// gen3 staletick.py `main` after its words are read: one sweep over `rows` under `root` (the fleet's global dir, where
-/// the latch and the chat store it posts into live, as gen3's standalone binding puts them). -> (rc, stdout, stderr).
 pub fn tick(root: &Path, st: &Settings, rows: &BTreeMap<String, Map<String, Value>>, unavailable: &[String], dry: bool, quiet: bool, as_json: bool) -> (i32, String, String) {
     let poster = |owner: &str, text: &str, key: &str| post_digest(root, st, owner, text, key);
     let report = sweep(root, st, rows, clock::now(), !dry, quiet, (!dry).then_some(&poster as &dyn Fn(&str, &str, &str) -> Result<bool, String>), unavailable);

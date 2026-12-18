@@ -1,9 +1,5 @@
 package main
 
-// `fab task` uses fleetd's native task routes (fleetd/ownerops.py over Follow's record), on the socket the release's
-// table names, as `fab work list` is (workread.go). The arguments
-// go over whole: fleetd's reader owns their policy and its output. `whole` tells it what fab/readbudget.py's filtered()
-// told the old one: another program of this session reads stdout, so the listing prints whole instead of one page.
 
 import (
 	"errors"
@@ -42,7 +38,6 @@ func taskDeadlineError(err error, timeout time.Duration, write bool) error {
 func serveTaskRead(verb string) func(args []string, call routeCall) routeOutcome {
 	return func(args []string, call routeCall) routeOutcome {
 		keyPath := chatKeyPath("")
-		// A bare `show` is the verb's usage ask: fleetd's reader prints it and exits 2, as gen 1's did.
 		if keyPath == "" {
 			return routeOutcome{}
 		}
@@ -67,7 +62,6 @@ func serveTaskRead(verb string) func(args []string, call routeCall) routeOutcome
 		}
 		defer c.Close()
 		fields := map[string]any{"args": args, "cwd": cwd, "whole": chatFiltered() != ""}
-		// A listing past one page prints page by page as it arrives (fleetd/pager.py); resp is then the rest of it.
 		resp, err := c.CallOrDefer(call.socket, proto.Request{Op: "task." + verb, Fields: fields}, timeout, os.Stdout)
 		if err != nil {
 			return routeOutcome{miss: taskDeadlineError(err, timeout, taskWrites(verb))}

@@ -8,12 +8,9 @@ import (
 	"sync"
 	"testing"
 
-	"github.com/akapug/fleet-gen5/go/fabclient"
+	"github.com/akapug/fleet/go/fabclient"
 )
 
-// TestBuildVerbSubmitsABuildJob: `fab build` sends kind BUILD, never the verb's CARGO_BUILD word, and with no
-// command it is `cargo build` plus cargo's own flags (gen3 fabd/client.py:1966-1973). A gen3 fabd refuses
-// CARGO_BUILD (INVALID: kind must be one of TEST, BUILD, LAND); a gen5 fabd books it as an unknown kind word.
 func TestBuildVerbSubmitsABuildJob(t *testing.T) {
 	t.Setenv("FAB_HOME", t.TempDir())
 	repoDir, tree := initGitBranchRepo(t, "feat/build-verb-kind")
@@ -63,7 +60,6 @@ func TestBuildVerbSubmitsABuildJob(t *testing.T) {
 			t.Fatalf("%v: kind=%v argv=%q, want kind=%s argv=%q", c.line, got[0]["kind"], argv, c.kind, c.argv)
 		}
 	}
-	// A word left over beside an explicit command is no cargo flag: refused before any submit, as gen3 does.
 	code, _, stderr := captureRun(append(append([]string{"build"}, common...), "--release", "--", "make"))
 	if code == 0 || !strings.Contains(stderr, "--release") {
 		t.Fatalf("leftover flag beside a command: exit=%d stderr=%q", code, stderr)

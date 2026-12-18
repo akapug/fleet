@@ -1,4 +1,3 @@
-//! Scoreboard follow parsers and standing route-eligibility diagnostics (`a9f8e66946a0`, `84eb90995e6f`, `4c903bc2b4d8`).
 
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, BTreeSet};
@@ -7,7 +6,6 @@ pub const DEFAULT_SEAT_UNKNOWN_MAX_SHARE: f64 = 0.5;
 pub const DEFAULT_REATTACH_ATTEMPTS: usize = 2;
 const MAX_REATTACH_ATTEMPTS: usize = 64;
 
-/// Judge a `fleet seat list` / `fleet chat seats` roster (`a9f8e66946a0`, `ea4ae63891b4`).
 pub fn seat_state_answer(stdout: &str, max_share: f64) -> Value {
     let (mut seats, mut pending) = (Vec::<(String, String)>::new(), None::<String>);
     for line in stdout.lines() {
@@ -50,7 +48,6 @@ fn routes_natively(route: Option<&Value>, event: &str, seat: &str) -> bool {
     }
 }
 
-/// Standing after-writer twin floor + native route-eligibility diagnostic (`84eb90995e6f`, `4c903bc2b4d8`).
 pub fn standing_diag(params: &Value) -> Value {
     let route = params.get("route").filter(|v| v.is_object());
     let after_evidence = params.get("after_evidence").cloned().unwrap_or_else(|| json!({}));
@@ -98,8 +95,6 @@ pub fn standing_diag(params: &Value) -> Value {
     json!({"after_evidence": after_evidence, "calls": calls, "route_eligible": {"route": route, "writers": eligible.into_iter().collect::<Vec<_>>(), "why": why, "diagnostic": diag}})
 }
 
-/// Gen3 6eb4b1f6a805 (`fabd/scoreboardfollow.py` `_board_run`): key each board job as `<run_key>-r<n>`,
-/// re-attach on timeout up to `reattach_attempts` times (bounded by `1 + attempts`), and fail open keeping `prev_board`.
 pub fn follow_reattach(params: &Value, default_reattach: usize) -> Value {
     let sha = params.get("sha").and_then(Value::as_str).unwrap_or("");
     let prev_board = params.get("prev_board").cloned().unwrap_or(Value::Null);

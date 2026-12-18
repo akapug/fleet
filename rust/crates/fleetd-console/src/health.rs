@@ -1,22 +1,8 @@
 //! The Health page: live in-memory front gauges judged against configured `ConsoleSettings` bars.
 //!
-//! No gen5 crate writes `run/health.json`. `fleetd-front` exposes its live in-memory gauges
-//! (hook latency sample ring, unanswered call counter) through [`FrontHealth`]; the chat page's own
-//! draw times are this console's (`PageMetrics`, the one place a chat page draw is recorded). This
-//! module renders both `/health` HTML and `/health?format=json` from the exact same [`PageData`] model.
-//!
-//! THE GAUGES WITH SAMPLES DECIDE THE STATUS. A gauge with no sample in its window is a NOTE (`notes`),
-//! never the status: live hot27 read UNKNOWN for hours on a healthy front because nobody had drawn /chat
-//! since it started, which hid real reds behind a word everyone learned to ignore (12-08). A measured gauge
-//! over its bar is degraded as before. UNKNOWN is kept only where nothing is measured: no latency gauge
-//! (hook or chat) has a sample in the window, so an "ok" would be a green read from no reading at all
-//! (98db7f9d9's review cure, kept that narrowly). Every p95 is taken over `console.page_window_s`; a gauge
-//! with no sample there says that window and its newest held sample's age, never the expired number.
-//!
-//! EVERY STATUS NAMES ITS REASONS: `reasons` says why the status is what it is. Degraded: each bar a
-//! gauge is over. UNKNOWN: each unmeasured gauge, and why (12-08: hot26's board read "UNKNOWN ... reasons
-//! []"). `notes` lists every unmeasured gauge beside any status. A front record failing to write (FrontHealth::faults, the
-//! heap census's file) is a degraded reason as an over-bar gauge is.
+//! EVERY STATUS NAMES ITS REASONS: `reasons` says why the status is what it is. Degraded: each bar a gauge is over.
+//! UNKNOWN: each unmeasured gauge, and why. `notes` lists every unmeasured gauge beside any status. A front record
+//! failing to write (FrontHealth::faults, the heap census's file) is a degraded reason as an over-bar gauge is.
 
 use crate::backing::{PageData, SourceReport};
 use crate::cache::PageMetrics;
@@ -26,9 +12,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use std::path::Path;
 
-/// One call the front left unanswered: what it was (its op, or the phase a connection ended in before it named one),
-/// when (unix ms), and why. The health page names each, so a reading explains itself (12-09: a restart's "1 unanswered"
-/// and a work.list NO ANSWER the gauge never counted read the same: a bare number).
+/// One call the front left unanswered: what it was (its op, or the phase a connection ended in before it named
+/// one), when (unix ms), and why. The health page names each, so a reading explains itself.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct UnansweredCall {
     pub ts_ms: u64,
@@ -70,7 +55,7 @@ pub trait FrontHealth: Send + Sync {
     /// Snapshot filtered to a rolling `window_s` (`0.0` keeps all samples and unanswered events).
     fn snapshot_window(&self, _window_s: f64) -> FrontGaugesSnapshot { self.snapshot() }
     /// The front's own records that are failing to write now (the heap census's file), each one a reason the page is
-    /// degraded until it writes again. A failed writer is never only a journal line (12-08).
+    /// degraded until it writes again. A failed writer is never only a journal line.
     fn faults(&self) -> Vec<String> { Vec::new() }
 }
 
@@ -167,6 +152,46 @@ pub(crate) fn read_at(gauges: Option<&dyn FrontHealth>, metrics: &PageMetrics, s
     PageData { state: status.into(), sources: vec![SourceReport::ready("front in-memory gauges", Path::new("<in-memory>"), true, 0)], facts }
 }
 
+/// Attach the old-Orca-daemon seat sensor report (`fleetd_seats::versionlag::read_old_daemon_seats`)
+/// onto a `/health` [`PageData`]. Overdue seats (>= `seats.version_lag_days`, default 1 day) degrade Health
+/// with an explicit reason; younger mixed seats appear as a note; 0 seats keeps Health clean.
+pub fn attach_old_orca_daemons(data: &mut PageData, report: Value) {
+    let count = report.get("count").and_then(Value::as_u64).unwrap_or(0);
+    let overdue_count = report.get("overdue_count").and_then(Value::as_u64).unwrap_or(0);
+    let drifted_count = report.get("drifted_count").and_then(Value::as_u64).unwrap_or(0);
+    let line = report
+        .get("line")
+        .and_then(Value::as_str)
+        .unwrap_or("0 seats on an old Orca daemon")
+        .to_owned();
+    data.facts.insert("old_orca_daemons".into(), report);
+    if overdue_count > 0 || drifted_count > 0 {
+        let mut reasons = data
+            .facts
+            .get("reasons")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        if data.state == "UNKNOWN" {
+            reasons.clear();
+        }
+        reasons.push(Value::String(line));
+        data.facts.insert("reasons".into(), Value::Array(reasons));
+        data.facts.insert("degraded".into(), json!(true));
+        data.facts.insert("status".into(), json!("degraded"));
+        data.state = "degraded".into();
+    } else if count > 0 {
+        let mut notes = data
+            .facts
+            .get("notes")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        notes.push(Value::String(line));
+        data.facts.insert("notes".into(), Value::Array(notes));
+    }
+}
+
 
 fn round_s(s: f64) -> f64 { (s * 10.0).round() / 10.0 }
 
@@ -193,11 +218,65 @@ fn utc_clock(ts_ms: u64) -> String {
 
 fn fmt_ms(v: &Value) -> String { v.as_f64().map_or_else(|| "none".into(), |ms| format!("{ms:.2} ms")) }
 
-/// Render `/health` HTML from the `PageData` produced by [`read`].
+/// Render `/health` HTML from the `PageData` produced by [`read`], including operational
+/// Readiness, Orca version, Notary, and Claims moved here from `/seats`.
 pub fn draw(data: &PageData) -> String {
+    let ops_html = data
+        .facts
+        .get("ops")
+        .and_then(Value::as_object)
+        .map(crate::pages_people_trace::draw_health_ops)
+        .unwrap_or_default();
+    let old_orca_html = match data.facts.get("old_orca_daemons").filter(|v| v.is_object()) {
+        Some(old) => {
+            let st = old.get("status").and_then(Value::as_str).unwrap_or("ok");
+            let (ocls, oword) = match st {
+                "overdue" => ("bad", "OVERDUE"),
+                "drifted" => ("bad", "STUCK"),
+                "stale" => ("warn", "MIXED"),
+                _ => ("ok", "CLEAN"),
+            };
+            let line = old.get("line").and_then(Value::as_str).unwrap_or("0 seats on an old Orca daemon");
+            let mut rows_html: String = old
+                .get("seats")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .map(|r| {
+                    let seat = r.get("seat").and_then(Value::as_str).unwrap_or("?");
+                    let dver = r.get("daemon_version").and_then(Value::as_str).unwrap_or("unknown");
+                    let dexe = r.get("daemon_exe").and_then(Value::as_str).or_else(|| r.get("host_exe").and_then(Value::as_str)).unwrap_or("unknown");
+                    let since_iso = r.get("since_iso").and_then(Value::as_str).unwrap_or("unknown");
+                    let tag = if r.get("overdue").and_then(Value::as_bool) == Some(true) { " (OVERDUE)" } else { "" };
+                    format!("<li>{} — daemon {} ({}), since {}{}</li>", esc(seat), esc(dver), esc(dexe), esc(since_iso), tag)
+                })
+                .collect();
+            for d in old.get("drifted_daemons").and_then(Value::as_array).into_iter().flatten() {
+                let ver = d.get("version").and_then(Value::as_str).unwrap_or("unknown");
+                let pid = d.get("pid").and_then(Value::as_u64).unwrap_or(0);
+                let drift = d.get("drift_ms").and_then(Value::as_u64).unwrap_or(0);
+                let limit = d.get("limit_ms").and_then(Value::as_u64).unwrap_or(1500);
+                rows_html.push_str(&format!(
+                    "<li>daemon {} pid {} — startedAtMs drifted {} ms (limit {} ms, STUCK: cannot hand over)</li>",
+                    esc(ver), pid, drift, limit
+                ));
+            }
+            let list = if rows_html.is_empty() { String::new() } else { format!(r#"<ul class="notice note">{rows_html}</ul>"#) };
+            format!(
+                r#"<div class="node" data-sensor="old-orca-daemons"><h3>Orca daemons <span class="pill {ocls}">{oword}</span></h3><p>{}</p>{list}</div>"#,
+                esc(line)
+            )
+        }
+        None => String::new(),
+    };
     if data.state == "unknown" {
         let why = data.sources.first().and_then(|s| s.why.as_deref()).unwrap_or("front gauges unavailable");
-        return format!(r#"<h1>Health <span class="pill warn">UNKNOWN</span></h1><p class="notice warn">{}</p>"#, esc(why));
+        let old_orca_block = if old_orca_html.is_empty() {
+            String::new()
+        } else {
+            format!(r#"<div class="nodes">{old_orca_html}</div>"#)
+        };
+        return format!(r#"<h1>Health <span class="pill warn">UNKNOWN</span></h1><p class="notice warn">{}</p>{old_orca_block}{ops_html}"#, esc(why));
     }
     let status = data.facts.get("status").and_then(Value::as_str).unwrap_or(&data.state);
     let pill = match status { "ok" => "ok", "UNKNOWN" => "warn", _ => "bad" };
@@ -221,14 +300,14 @@ pub fn draw(data: &PageData) -> String {
     let unanswered_html = if unanswered_html.is_empty() { String::new() } else { format!(r#"<ul class="notice note">{unanswered_html}</ul>"#) };
     let con = data.facts.get("console").cloned().unwrap_or(Value::Null);
     let con_bind = con["bind"].as_str().unwrap_or("");
-    format!(
-        r#"<h1>Health <span class="pill {pill}">{}</span></h1>{notices_html}<div class="nodes">\
+    let mut out = format!(
+        r#"<h1>Health <span class="pill {pill}">{}</span> <small><a href="{}">node history</a> · <a href="{}">activity</a></small></h1>{notices_html}<div class="nodes">\
 <div class="node"><h3>Front process</h3><dl><dt>PID</dt><dd>{}</dd><dt>Uptime</dt><dd>{}s</dd><dt>Calls</dt><dd>{}</dd><dt>Refused</dt><dd>{}</dd><dt>Unanswered</dt><dd>{} (max {}){unanswered_html}</dd><dt>Silent dials</dt><dd>{}</dd></dl></div>\
 <div class="node"><h3>Hook latency</h3><dl><dt>Hook calls</dt><dd>{}</dd><dt>Samples</dt><dd>{}</dd><dt>p50</dt><dd>{}</dd><dt>p95</dt><dd>{}</dd><dt>Bar</dt><dd>{}</dd></dl></div>\
 <div class="node"><h3>Chat page</h3><dl><dt>Samples</dt><dd>{}</dd><dt>p50</dt><dd>{}</dd><dt>p95</dt><dd>{}</dd><dt>Bar</dt><dd>{}</dd></dl></div>\
 <div class="node"><h3>Console</h3><dl><dt>Draws</dt><dd>{}</dd><dt>Median build</dt><dd>{}</dd><dt>Listener refusals</dt><dd>{}</dd><dt>Bind</dt><dd>{}:{}</dd></dl></div>\
-</div>"#,
-        esc(status), g["pid"].as_u64().unwrap_or(0), g["uptime_s"].as_u64().unwrap_or(0),
+{old_orca_html}</div>"#,
+        esc(status), crate::node_history::PATH, crate::activity_page::PATH, g["pid"].as_u64().unwrap_or(0), g["uptime_s"].as_u64().unwrap_or(0),
         g["total_calls"].as_u64().unwrap_or(0), g["refused_calls"].as_u64().unwrap_or(0),
         g["unanswered_calls"].as_u64().unwrap_or(0), bars["unanswered_max"].as_u64().unwrap_or(0),
         g["silent_dials"].as_u64().unwrap_or(0),
@@ -238,7 +317,9 @@ pub fn draw(data: &PageData) -> String {
         esc(&fmt_ms(&g["chat_page_p95_ms"])), esc(&fmt_ms(&bars["chat_p95_ms"])),
         con["draws"].as_u64().unwrap_or(0), esc(&fmt_ms(&con["median_build_ms"])),
         con["listener_refusals"].as_u64().unwrap_or(0), esc(con_bind), con["port"].as_u64().unwrap_or(0),
-    )
+    );
+    out.push_str(&ops_html);
+    out
 }
 
 #[cfg(test)]

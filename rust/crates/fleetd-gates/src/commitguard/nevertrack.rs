@@ -1,19 +1,3 @@
-//! THE NEVER-TRACK RUNG (gen3 land/pushhook/scanners/nevertrack.py `--staged`, with its law from publish_law.py): the
-//! staged set may not carry material that must never enter history. Five legs, in gen3's order per staged path:
-//!
-//! 1. a path under a never-track prefix (the shipped table below, plus the machine-local list
-//!    `<fleet global>/never-track.txt` or `$FAB_NEVER_TRACK_LOCAL`);
-//! 2. a private needle (`<fleet global>/private-needles.txt` or `$FAB_PRIVATE_NEEDLES`) in the PATH;
-//! 3. bulk data: a blob over the 1 MiB ceiling, or bulk-shaped (archive/database magic, a WordPress export, a database dump,
-//!    a browser-session snapshot), unless the published trunk already holds that blob or `.gitattributes` declares
-//!    `fleet-bulk=ok` (or `=quotes` for source that quotes a dump or export);
-//! 4. twenty or more distinct non-reserved e-mail addresses ADDED across the commit;
-//! 5. a private needle in the CONTENT this commit adds, with gen3's exemptions (the committing identity's own address; the
-//!    repository's own network identity as a whole word; a line that carries it no more often than a parent's copy).
-//!
-//! What the native port does differently, each on the conservative (refusing) side: Python source is never read as
-//! "source that only quotes a dump" (gen3 parsed it with `ast`; a `.py` file of dump rows refuses unless declared
-//! `fleet-bulk=quotes`), and an object a parent tree names is taken as present without a batch-check.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write;
@@ -50,10 +34,8 @@ const SHAPE_ARCHIVE: &str = "an archive or database file";
 const SHAPE_WXR: &str = "a WordPress export (WXR)";
 const SHAPE_DUMP: &str = "a database dump";
 const SHAPE_SESSION: &str = "a browser-session snapshot";
-/// gen3 `_SELF_DECLARED`: the shapes `fleet-bulk=quotes` waives.
 const SELF_DECLARED: [&str; 2] = [SHAPE_WXR, SHAPE_DUMP];
 
-/// gen3 publish_law `NEVER_TRACK`: prefix -> why, the shipped table.
 pub const NEVER_TRACK: [(&str, &str); 5] = [
     ("agents/claudecode/skills/fleet-usage/", "irreducibly coupled to a PRIVATE project's MCP surface (its usage tool). Useless to a public installer and it leaks a private project name; no public-integration ruling covers it, unlike the deliberately-kept public deps."),
     ("evals/", "internal BUILD DOCUMENTS, not published artifacts: dated dogfood reports carrying kanban card ids, internal PRD paths under ~/.fleet, internal lane and branch names, and a verbatim owner quote about his private infrastructure and training-data plans. Nothing public links them (the ARCHITECTURE mention of evals/ describes fab's ~/.fleet/<project> shelves, a different thing entirely)."),
@@ -72,7 +54,6 @@ fn published(label: &str) -> String {
     format!(" — the SAME blob is already at this path in {label}, so this commit publishes nothing new there and is NOT blocked")
 }
 
-/// The fleet's `_global` directory (gen3 catalog_names `live_fleet_global`): `$FLEET_HOME/_global`, else `~/.fleet/_global`.
 pub fn fleet_global() -> PathBuf {
     let home = std::env::var_os("FLEET_HOME").filter(|v| !v.is_empty()).map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(".fleet"));
@@ -88,7 +69,6 @@ fn name_lines(text: &str) -> Vec<String> {
         .filter(|l| !l.is_empty() && !l.starts_with('#')).map(str::to_owned).collect()
 }
 
-/// gen3 `never_track_set`: the machine-local entries first, then the shipped table (a shipped prefix's why wins).
 pub fn never_track_set(repo: &Repo) -> (Vec<(String, String)>, PathBuf) {
     let path = name_file(repo, "FAB_NEVER_TRACK_LOCAL", NEVER_TRACK_FILE);
     let why = format!("listed in the machine-local never-track file {}", path.display());
@@ -106,14 +86,12 @@ pub fn never_track_set(repo: &Repo) -> (Vec<(String, String)>, PathBuf) {
     (table, path)
 }
 
-/// Missing policy refuses the scan (Gen3 publish_law.py, task/6739). An intentionally empty file is the explicit opt-out.
 fn private_needles(repo: &Repo) -> Result<(Vec<String>, PathBuf), String> {
     let path = name_file(repo, "FAB_PRIVATE_NEEDLES", NEEDLES_FILE);
     let needles = match fleetd_infra::fs::read_regular(&path) {
         Ok(bytes) => name_lines(std::str::from_utf8(&bytes)
             .map_err(|_| format!("the private needle file {} is not UTF-8", path.display()))?),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            // gen3 publish_law.py _read_name_lines NameFileMissing, word for word.
             return Err(format!("the private needle file {} is MISSING — refusing rather than scanning for nothing. Create it (one entry per line, '#' comments; an EMPTY file declares this machine has none) or point $FAB_PRIVATE_NEEDLES at one", path.display()));
         }
         Err(e) => return Err(format!("the private needle file {} cannot be read ({:?})", path.display(), e.kind())),
@@ -121,14 +99,12 @@ fn private_needles(repo: &Repo) -> Result<(Vec<String>, PathBuf), String> {
     Ok((needles, path))
 }
 
-/// gen3 `loose_note`.
 fn loose_note(path: &Path) -> Option<String> {
     use std::os::unix::fs::PermissionsExt;
     let mode = std::fs::metadata(path).ok()?.permissions().mode();
     (mode & 0o077 != 0).then(|| format!("note: {} carries group or other permissions (mode {:o}) and it lists what this guard keeps private; chmod 600 it", path.display(), mode & 0o777))
 }
 
-/// gen3 `needle_shape`.
 pub fn needle_shape(needle: &str) -> &'static str {
     if needle.contains('@') {
         "address"
@@ -155,7 +131,6 @@ fn contains(hay: &[u8], needle: &[u8]) -> bool {
     needle.is_empty() || hay.windows(needle.len()).any(|w| w == needle)
 }
 
-/// gen3 `_needle_offsets` over text: each char offset where the ASCII-folded needle starts (overlapping).
 fn offsets(text: &str, needle: &str) -> Vec<usize> {
     let t: Vec<char> = text.chars().map(|c| c.to_ascii_lowercase()).collect();
     let n: Vec<char> = needle.chars().map(|c| c.to_ascii_lowercase()).collect();
@@ -165,14 +140,12 @@ fn offsets(text: &str, needle: &str) -> Vec<usize> {
     (0..=t.len() - n.len()).filter(|&i| t[i..i + n.len()] == n[..]).collect()
 }
 
-/// gen3 `_context_occurrence`: the needle at `at` (chars) stands as a whole word.
 fn context_occurrence(text: &str, at: usize, needle: &str) -> bool {
     let chars: Vec<char> = text.chars().collect();
     let end = at + needle.chars().count();
     (at == 0 || !chars[at - 1].is_alphanumeric()) && (end >= chars.len() || !chars[end].is_alphanumeric())
 }
 
-/// gen3 `needle_spans`: (line, first col, last col) of each occurrence on a line `added` carries (None: every line).
 fn needle_spans(full: &[u8], added: Option<&[u8]>, needle: &str) -> Vec<(usize, usize, usize)> {
     let nb = lower(needle.as_bytes());
     let lines: Option<BTreeSet<&[u8]>> = added.map(|a| a.split(|b| *b == b'\n').collect());
@@ -189,14 +162,12 @@ fn needle_spans(full: &[u8], added: Option<&[u8]>, needle: &str) -> Vec<(usize, 
     spans
 }
 
-/// gen3 `_private_needle_count`.
 fn private_needle_count(blob: &[u8], needle: &str, own_context: bool) -> usize {
     let text = String::from_utf8_lossy(blob);
     let at = offsets(&text, needle);
     if own_context { at.into_iter().filter(|a| !context_occurrence(&text, *a, needle)).count() } else { at.len() }
 }
 
-/// gen3 `identity_emails`: the address in each of the committer and author identities git will write.
 fn identity_emails(repo: &Repo) -> BTreeSet<String> {
     let mut emails = BTreeSet::new();
     for var in ["GIT_COMMITTER_IDENT", "GIT_AUTHOR_IDENT"] {
@@ -214,7 +185,6 @@ fn identity_emails(repo: &Repo) -> BTreeSet<String> {
     emails
 }
 
-/// gen3 `_network_identity`: a remote URL's host and path components (its last one without `.git`), or none.
 fn network_identity(url: &str) -> BTreeSet<String> {
     let none = BTreeSet::new();
     if url.is_empty() || url.chars().any(|c| c.is_whitespace() || (c as u32) < 32) {
@@ -266,7 +236,6 @@ fn network_identity(url: &str) -> BTreeSet<String> {
     out
 }
 
-/// gen3 `_remote_urls`: the URL of each remote the repository's own (local or worktree) config names.
 fn remote_urls(base: &Repo, root: &Path) -> Vec<String> {
     let repo = Repo { root: root.to_path_buf(), env: base.env.clone() };
     let o = repo.git(&["config", "-z", "--show-scope", "--get-regexp", r"^remote\..*\.url$"]);
@@ -300,7 +269,6 @@ fn remote_urls(base: &Repo, root: &Path) -> Vec<String> {
     }).collect()
 }
 
-/// gen3 `network_repository_identity`: the network identity of each remote, through one hop of a local-path remote.
 fn network_repository_identity(base: &Repo) -> BTreeSet<String> {
     let root = base.root.as_path();
     let mut identity = BTreeSet::new();
@@ -336,7 +304,6 @@ fn network_repository_identity(base: &Repo) -> BTreeSet<String> {
 
 type Payload = (Vec<u8>, Option<Vec<u8>>);
 
-/// The staged set as gen3's `_StagedView` reads it: each staged path's blob oid, the parent trees, and what each adds.
 struct View<'a> {
     repo: &'a Repo,
     parents: Vec<String>,
@@ -412,7 +379,6 @@ impl<'a> View<'a> {
         Ok(None)
     }
 
-    /// gen3 `payload`: (full blob, what this commit adds to it; None = every line), or None for no readable blob.
     fn payload(&mut self, rel: &str) -> Result<Option<Payload>, String> {
         let Some(oid) = self.oid(rel).map(str::to_owned) else { return Ok(None) };
         let Some(full) = git::blob(self.repo, &oid) else { return Ok(None) };
@@ -448,8 +414,6 @@ impl<'a> View<'a> {
     }
 }
 
-/// gen3 `_scan` (JS-family, Ruby, shell and the other non-Python sources): (code with strings blanked, string count), or
-/// None when the text does not lex as balanced source.
 fn lex(text: &[char], mut i: usize, in_expr: bool, depth: usize, hash_comments: bool, regex: bool) -> Option<(usize, String, usize)> {
     let (mut code, mut stack, mut strings) = (String::new(), Vec::new(), 0usize);
     let (mut value, mut word) = (false, String::new());
@@ -589,8 +553,6 @@ fn suffix_of(rel: &str) -> String {
     }
 }
 
-/// gen3 `_sql_source`: whether `blob` is program source that only QUOTES SQL (so dump-shaped rows in it are not a dump).
-/// Python source answers false here (gen3 parsed it with `ast`; the native port takes the refusing side).
 fn sql_source(rel: &str, blob: &[u8]) -> bool {
     let suffix = suffix_of(rel);
     if !SOURCE_SUFFIXES.contains(&suffix.as_str()) || blob.len() > BULK_CEILING || blob.contains(&0) || suffix == ".py" {
@@ -621,7 +583,6 @@ fn sql_source(rel: &str, blob: &[u8]) -> bool {
     Regex::new(r"\b[A-Za-z_$][\w$]*\s*(?:[=(]|:=)").expect("fixed pattern").is_match(&code)
 }
 
-/// gen3 `_data_rows`: (rows, bytes) of INSERT ... VALUES tuples and COPY ... FROM stdin lines.
 fn data_rows(blob: &[u8]) -> (usize, usize) {
     let text = String::from_utf8_lossy(&blob[..blob.len().min(BULK_CEILING)]).into_owned();
     let insert = Regex::new(r"(?im)^[ \t]*INSERT[ \t]+(?:IGNORE[ \t]+)?INTO\b").expect("fixed pattern");
@@ -660,7 +621,6 @@ fn bulk_rows(blob: &[u8]) -> bool {
     rows >= DUMP_ROWS && (size as f64) >= DUMP_ROW_SHARE * (blob.len().min(BULK_CEILING) as f64)
 }
 
-/// gen3 `bulk_shape`: the first bulk shape `blob` has that `waived` does not name.
 pub fn bulk_shape(rel: &str, blob: &[u8], waived: &[&str]) -> Option<&'static str> {
     let head = &blob[..blob.len().min(SNIFF)];
     let magic: [&[u8]; 5] = [b"PK\x03\x04", b"\x1f\x8b", b"SQLite format 3\x00", b"7z\xbc\xaf\x27\x1c", b"BZh"];
@@ -675,7 +635,6 @@ pub fn bulk_shape(rel: &str, blob: &[u8], waived: &[&str]) -> Option<&'static st
     [SHAPE_ARCHIVE, SHAPE_WXR, SHAPE_DUMP, SHAPE_SESSION].into_iter().find(|reason| !waived.contains(reason) && hit(reason))
 }
 
-/// gen3 `reserved_address`.
 fn reserved_address(addr: &[u8]) -> bool {
     let at = addr.iter().rposition(|b| *b == b'@').map_or(0, |i| i + 1);
     let mut domain = lower(&addr[at..]);
@@ -689,7 +648,6 @@ fn reserved_address(addr: &[u8]) -> bool {
     [&b"example.com"[..], b"example.net", b"example.org"].iter().any(|d| domain == *d || domain.ends_with(&[b".", *d].concat()))
 }
 
-/// gen3 `addresses_in`: each distinct address-shaped run in `added`, lower-cased.
 fn addresses_in(added: &[u8]) -> BTreeSet<Vec<u8>> {
     let local_ok = |c: u8| c.is_ascii_alphanumeric() || b"._%+-".contains(&c);
     let mut seen = BTreeSet::new();
@@ -709,8 +667,6 @@ fn addresses_in(added: &[u8]) -> BTreeSet<Vec<u8>> {
     seen
 }
 
-/// gen3 `_DOMAIN_RE.match`: `label(.label){0,8}.tld` (labels 1-63 of [A-Za-z0-9-], tld 2-24 letters), the longest such
-/// prefix not followed by another domain character.
 fn domain_at(s: &[u8]) -> Option<&[u8]> {
     let label = |b: u8| b.is_ascii_alphanumeric() || b == b'-';
     let mut labels: Vec<(usize, usize)> = Vec::new();
@@ -744,8 +700,6 @@ fn domain_at(s: &[u8]) -> Option<&[u8]> {
     None
 }
 
-/// gen3 `_bulk_declaration`: the staged `.gitattributes` `fleet-bulk` value of `rel` ("ok" | "quotes"), read in a
-/// sandbox git dir so no hook-time config, system attribute or worktree file answers for the index.
 fn bulk_declaration(repo: &Repo, rel: &str, notes: &mut Vec<String>) -> Option<&'static str> {
     let (gitdir, common) = repo.dirs()?;
     let index = std::env::var_os("GIT_INDEX_FILE").map(PathBuf::from).unwrap_or_else(|| gitdir.join("index"));
@@ -816,7 +770,6 @@ fn done_err(why: Option<String>) -> String {
     why.unwrap_or_default().chars().take(120).collect()
 }
 
-/// gen3 `published_trunk`.
 fn published_trunk(repo: &Repo) -> Option<(String, String)> {
     for r in PUBLISHED_REFS {
         let o = repo.git(&["rev-parse", "--verify", "--quiet", &format!("{r}^{{commit}}")]);
@@ -828,7 +781,6 @@ fn published_trunk(repo: &Repo) -> Option<(String, String)> {
     None
 }
 
-/// gen3 `bulk_credit`: the merged parents the published trunk contains, then the trunk itself.
 fn bulk_credit(repo: &Repo, parents: &[String]) -> Vec<(String, String)> {
     let Some((label, oid)) = published_trunk(repo) else { return Vec::new() };
     let mut credit = Vec::new();
@@ -872,7 +824,6 @@ fn mib(n: usize) -> String {
     format!("{:.1} MiB", n as f64 / (1u64 << 20) as f64)
 }
 
-/// gen3 `size_finding`.
 fn size_finding(rel: &str, size: usize) -> String {
     let (amount, ceiling) = if size <= BULK_CEILING * 11 / 10 {
         (format!("{}-byte", thousands(size)), format!("{} bytes, over by {}", thousands(BULK_CEILING), thousands(size - BULK_CEILING)))
@@ -887,7 +838,6 @@ fn size_finding(rel: &str, size: usize) -> String {
 
 type BulkFindings = (Vec<String>, Vec<String>, BTreeSet<Vec<u8>>);
 
-/// gen3 `bulk_findings`: (violations, notes, addresses) for one staged path.
 #[allow(clippy::too_many_arguments)]
 fn bulk_findings(repo: &Repo, view: &mut View<'_>, rel: &str, full: &[u8], added: &[u8], new_path: bool, notes: &mut Vec<String>,
     parents: &[String], credit: &[(String, String)]) -> Result<BulkFindings, String> {
@@ -927,7 +877,6 @@ fn bulk_findings(repo: &Repo, view: &mut View<'_>, rel: &str, full: &[u8], added
     Ok((violations, kept, addrs))
 }
 
-/// gen3 `_needle_census`.
 fn needle_census(needles: &[String]) -> String {
     let total = needles.len();
     let has_addr = needles.iter().any(|n| n.contains('@'));
@@ -953,7 +902,6 @@ pub struct Scan {
     pub rewrites: Vec<String>,
 }
 
-/// gen3 `scan`.
 pub fn scan(repo: &Repo) -> Result<Scan, String> {
     let (needles, needles_path) = private_needles(repo)?;
     let (never_track, local_path) = never_track_set(repo);

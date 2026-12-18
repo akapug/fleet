@@ -2,17 +2,6 @@
 //! direct push (GitHub branch protection, a trunk that IS production) lands as one pull request, through the same
 //! `fleet land --apply` and the same station as every other land, never a seat's private push queue.
 //!
-//! LINEAGE (NNUTS). example-project 0fddd820e8 (10-08, task/5594) gave helm a GitHub adapter for the Forge port: mr.open,
-//! mr.reviews and mr.merge through `gh`, `--match-head-commit` so only the tip that was read lands, settings
-//! forge.github_{cli,remote,merge_method,timeout_s}. gen3 moved it into fabd/github.py (the program boundary: no prompt,
-//! the command named in every error, the remote URL grammar) and land/pullrequests.py (open with read-back, merge on the
-//! exact head, never --admin), read from a project's forge config; gen3 5399747f99 (11-06) then dropped the host
-//! forge.github_* keys as unread, and gen3's forge kinds said "github: land pushes one fast-forward". No generation
-//! wired a pull request into `fleet land` itself, and gen5 ported neither file, so the first such project ran its own queue
-//! (a seat-private pushq.sh + mog.sh, 12-09..12-12: push the branch, gh pr create or reuse, wait for the gt-gate
-//! status on the exact head with one staging.yml dispatch and its "tree already passed" receipt, squash with
-//! --match-head-commit). This module ports those pieces into the lander's push step; every literal is a project setting.
-//!
 //! ONE AT A TIME PER PROJECT. The whole flow runs inside the land's station turn (one destination, one turn), so a second
 //! lane of the project boards only after the first has merged or refused, and its compose merges the squashed trunk.
 //!
@@ -187,7 +176,6 @@ pub(crate) fn config(top: &Path, fleet_home: &Path, fab_home: &Path) -> Result<O
     }))
 }
 
-/// gen3 fabd/github.py FORGE_NAME: an owner or repository name that is safe in an API path.
 fn forge_name(s: &str) -> bool {
     !s.is_empty()
         && !s.starts_with('-')
@@ -206,8 +194,6 @@ fn repo_spec(spec: &str) -> Result<(String, String), String> {
     }
 }
 
-/// gen3 fabd/github.py parse_repository: (host, owner/name) of a git remote URL, scp-like `[user@]host:owner/name.git`
-/// or `scheme://[user@]host[:port]/owner/name.git`; a local path names none.
 fn url_repo(url: &str) -> Result<(String, String), String> {
     let url = url.trim();
     let (host, path) = if let Some((scheme, rest)) = url.split_once("://") {
@@ -229,7 +215,6 @@ fn url_repo(url: &str) -> Result<(String, String), String> {
     repo_spec(&format!("{host}/{path}")).map_err(|_| format!("the push URL {url:?} names no GitHub repository; set {REPO_KEY}"))
 }
 
-/// The command as an error names it: the program and its leading words, up to the first flag (gen3 fabd/github.py shown).
 fn shown(cli: &str, args: &[String]) -> String {
     let words: Vec<&str> = args.iter().take(3).take_while(|a| !a.starts_with('-')).map(String::as_str).collect();
     std::iter::once(cli).chain(words).collect::<Vec<_>>().join(" ")
@@ -252,7 +237,6 @@ impl Gh<'_> {
     }
 
     /// stdout of one gh call; why not, naming this door and the command, on spawn trouble, the bound or a nonzero exit.
-    /// gh never prompts (gen3 fabd/github.py program_env).
     fn run(&self, args: &[String]) -> Result<String, String> {
         let mut cmd = Command::new(&self.cfg.cli);
         cmd.args(args).current_dir(self.cwd).env("GH_PROMPT_DISABLED", "1").env("GIT_TERMINAL_PROMPT", "0").env("GH_NO_UPDATE_NOTIFIER", "1");
@@ -488,8 +472,6 @@ fn remote_ref(where_: &Path, url: &str, refname: &str, bound: Duration) -> Optio
     ran.ok().then(|| ran.out.lines().find_map(|l| l.split_once('\t').filter(|(_, r)| *r == refname).map(|(s, _)| s.to_owned())))?
 }
 
-/// Whether `hay` holds `needle` with no name character (letter, digit, `/`, `.`, `_`, `-`) right before or after it, so
-/// a receipt for lane/x never matches a log line about lane/x2 or feature/lane/x.
 fn holds_words(hay: &str, needle: &str) -> bool {
     let name = |c: char| c.is_ascii_alphanumeric() || matches!(c, '/' | '.' | '_' | '-');
     !needle.is_empty()
@@ -782,7 +764,9 @@ impl Lander {
         let dir = self.state_dir(&project_root(where_)).join("github");
         std::fs::create_dir_all(&dir).map_err(|e| format!("cannot make {}: {e}", dir.display()))?;
         let name: String = lane.chars().map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '-' }).collect();
-        let mut log = log_text(where_, &["log", "--no-merges", "--format=* %s%n%n%b", &format!("{base}..{tip}")], bound);
+        let raw_log = log_text(where_, &["log", "--no-merges", "--format=* %s%n%n%b", &format!("{base}..{tip}")], bound);
+        let stripped = crate::commitguard::provenance::strip_fleet_trailers(raw_log.as_bytes(), false);
+        let mut log = String::from_utf8_lossy(&stripped).trim_end().to_owned();
         if log.len() > BODY_MAX_BYTES {
             let mut cut = BODY_MAX_BYTES;
             while !log.is_char_boundary(cut) {

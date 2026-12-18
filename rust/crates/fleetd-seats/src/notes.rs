@@ -1,19 +1,8 @@
-//! The line a seat reads after fleet stopped its turn (gen3 `fleetd/seats/interrupts.py`, lead ruling 11-24).
+//! The line a seat reads after fleet stopped its turn.
 //!
 //! A freeze stops a seat's whole tree mid-request; when it thaws, the seat finds time gone and maybe a failed request, with
 //! no word of why. So the freezer's caller leaves a note first: PENDING before the freeze, `typed` once a freeze record
 //! this call wrote stands, else `failed` (a seat never reads that it was frozen when it was not).
-//!
-//! WHERE IT IS KEPT: `<global>/.state/interrupt-notes/<seat casefolded>.json`, a JSON list, locked by its `.lock` sibling:
-//! gen3's file and record shape, which gen3's `interrupt-note` rung read (interrupts.py `peek`/`text`/`take`). A notes file
-//! that will not read is never written over: [`leave`] refuses and writes nothing.
-//!
-//! THE READ AND THE CLAIM (gen3 `take` = `peek` + `consume`): duty 6's `interrupts.take` fact reads this file through
-//! [`peek`], which renders each note with gen3's `text`, and the hosted `interrupt-note` rule claims exactly the ids it read
-//! with a `consume_note` effect, which the hooks sink carries out through [`claim`] on this same file under the global dir.
-//! So a note is said once: the claim runs before the line is published, and a note left since the read is not eaten.
-//!
-//! NOT CARRIED: the ambient DM copy gen3 posts (`interrupts._dm`); the file is the seat's copy and the one the rule reads.
 
 use fleetd_infra::fs::{create_private_dirs, replace_atomic, LockGuard, ReplaceOptions};
 use serde_json::{json, Map, Value};
@@ -23,7 +12,6 @@ use std::time::{Duration, Instant};
 /// Finite read bound for one seat's interrupt notes file (1 MiB).
 const MAX_NOTES_BYTES: u64 = 1 << 20;
 
-/// gen3 `interrupts.SUBDIR`.
 pub fn path(global: &Path, seat: &str) -> PathBuf { global.join(".state").join("interrupt-notes").join(format!("{}.json", seat.to_lowercase())) }
 
 fn checked_path(global: &Path, seat: &str) -> Result<PathBuf, String> {
@@ -36,7 +24,6 @@ pub struct Ask<'a> {
     pub asked: &'a str,
     pub carry_on: &'a str,
     pub session: Option<&'a str>,
-    /// `Some(until)` for a freeze (gen3 `act="freeze"`), None for a typed key.
     pub freeze_until: Option<f64>,
 }
 
@@ -47,7 +34,7 @@ fn lock(where_: &Path) -> std::io::Result<LockGuard> {
     LockGuard::exclusive_until(&lp, Instant::now() + Duration::from_millis(250), Duration::from_millis(10))
 }
 
-/// The notes on disk; None for no file. Err for a file that is there and will not read (gen3 `NotesUnreadable`).
+/// The notes on disk; None for no file.
 fn read(where_: &Path) -> Result<Option<Vec<Value>>, String> {
     let bytes = match fleetd_infra::fs::read_no_follow(where_, MAX_NOTES_BYTES, false) {
         Ok((b, _)) => b,
@@ -63,8 +50,6 @@ fn read(where_: &Path) -> Result<Option<Vec<Value>>, String> {
 
 fn stamp(v: Option<&Value>) -> String { v.and_then(Value::as_f64).and_then(crate::lifecycle::epoch_ts).unwrap_or_else(|| "None".into()) }
 
-/// gen3 `text`: the line the stopped seat reads. A rest's note (`act` "rest", [`leave_rest`]) is gen5's: gen3 never told a
-/// rested seat it rests, so a seat its own background task woke went on working (12-08 22:05Z to 02:12Z, seat-a).
 fn text(rec: &Map<String, Value>) -> String {
     let s = |k: &str| rec.get(k).and_then(Value::as_str).unwrap_or("").to_owned();
     if rec.get("act").and_then(Value::as_str) == Some("rest") {
@@ -79,10 +64,6 @@ fn text(rec: &Map<String, Value>) -> String {
              {} Do not wait for the user on account of this interrupt.", stamp(rec.get("at")), s("by"), s("asked"), s("carry_on"))
 }
 
-/// gen3 `peek` (a take's read, `unreadable=True`): the notes a take would claim, read under the lock and not consumed:
-/// (id, the line, or None for a note the seat never reads: failed, or no sender named). A pending note waits for its
-/// confirmation and is not here. A contested lock reads as no notes (the note waits for the next hook); Err: the seat
-/// name is invalid or the file/lock is there and will not read.
 pub fn peek(global: &Path, seat: &str) -> Result<Vec<(Value, Option<String>)>, String> {
     let where_ = checked_path(global, seat)?;
     match std::fs::symlink_metadata(&where_) {
@@ -109,8 +90,6 @@ pub fn peek(global: &Path, seat: &str) -> Result<Vec<(Value, Option<String>)>, S
 #[derive(Debug, PartialEq, Eq)]
 pub enum Unclaimed { Missing(String), Io(String) }
 
-/// gen3 `consume` as the `consume_note` settlement: every named non-pending note removed, or none (one id not there to
-/// take returns `Unclaimed::Missing`). Unnamed notes stay; the file is removed when nothing is left.
 pub fn claim(global: &Path, seat: &str, ids: &[String]) -> Result<(), Unclaimed> {
     let where_ = checked_path(global, seat).map_err(Unclaimed::Io)?;
     let _g = match lock(&where_) {
@@ -137,7 +116,6 @@ fn write(where_: &Path, notes: &[Value]) -> Result<(), String> {
     replace_atomic(where_, &bytes, ReplaceOptions { mode: 0o600 }).map_err(|e| e.to_string())
 }
 
-/// gen3 `leave`: append one note in `state` and answer it. Nothing is written over a file that will not read.
 pub fn leave(global: &Path, seat: &str, ask: &Ask<'_>, state: &str, now: f64) -> Result<Map<String, Value>, String> {
     let mut rec = note(seat, ask, state, now);
     if let Some(until) = ask.freeze_until { rec.insert("act".into(), json!("freeze")); rec.insert("until".into(), json!(until)); }
@@ -149,9 +127,6 @@ pub const REST_CARRY_ON: &str = "Finish the step in hand, checkpoint what you ha
     re-arm your waiter: a resting seat's `fleet chat wait` is refused. A background task's check-in is not work: read it, \
     stop it if it is yours to stop, and end the turn. The rest's end (`fleet seat rest <seat> --end`) brings you back.";
 
-/// A rest's note (owner 12-08: "`fleet seat rest` records the rest, but the seat is never told"): `act` "rest", typed at
-/// once (no key is sent, so there is nothing to confirm), read once by the `interrupt-note` rule on the seat's next prompt,
-/// whatever starts that turn (a harness task check-in fires UserPromptSubmit too).
 pub fn leave_rest(global: &Path, seat: &str, by: &str, because: &str, now: f64) -> Result<Map<String, Value>, String> {
     let carry_on = REST_CARRY_ON.replace("<seat>", seat);
     let ask = Ask { by, asked: because, carry_on: &carry_on, session: None, freeze_until: None };
@@ -195,7 +170,6 @@ fn append(global: &Path, seat: &str, rec: Map<String, Value>) -> Result<Map<Stri
     Ok(rec)
 }
 
-/// gen3 `mark`: a pending note's state set to `typed` or `failed`.
 pub fn mark(global: &Path, seat: &str, id: &str, state: &str) -> Result<(), String> {
     let where_ = checked_path(global, seat)?;
     let _g = lock(&where_).map_err(|e| format!("interrupt-notes lock: {e}"))?;

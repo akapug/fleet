@@ -1,17 +1,10 @@
-//! The disk step of the resident gc loop: declared classes with per-class retention, aged RAM scratch archived before it
-//! is freed, and the empty `agents-pid*.slice` units reaped. Port of gen3 fleetd/gcdisk.py.
+//! The disk step of the resident gc loop: declared classes with per-class retention, aged RAM scratch archived before it is freed, and the empty `agents-pid*.slice` units reaped.
 //!
 //! THE LAYOUT IS DECLARED, NEVER GUESSED, AND SHIPS EMPTY: each class names its roots (`disk.class.<name>.paths`) and its
 //! idle age. What a class does is code: tool_caches deletes idle children of a cache root; idle_unowned moves to the cold
 //! tier; ram_scratch, seat_scratch and job_scratch archive through the scratch eviction pair before they free; fleet_estate
 //! renames into `disk.trash_path`. A path under or holding a fence, younger than its bound, held by a process, a link,
 //! another user's, or unreadable is kept, and UNKNOWN frees nothing. Dry unless the verb or `disk.auto_apply` applies.
-//!
-//! THE ARCHIVE AND COLD MOVES ARE DUTY 3'S. gen3 hands them to fab's archive-then-evict pair (fabd/scratch_eviction.py
-//! over fabd/scratch_archive.py), the one implementation `fab scratch evicted` lists and `fab scratch restore` restores.
-//! That pair is duty 3's (fleetd-fab), not wired in gen5 (ledger/unwired-duties.jsonl, row `invocation:routes:fab
-//! build`), so a candidate of an archive or cold class reads UNKNOWN naming it and nothing moves; the report, the
-//! fences, the census and the record verdicts are this step's own and are ported whole.
 
 use std::collections::BTreeSet;
 use std::fs;
@@ -26,12 +19,10 @@ use crate::settings::Settings;
 pub const DAY: f64 = 86400.0;
 pub const VOLATILE_FS: [&str; 3] = ["tmpfs", "ramfs", "devtmpfs"];
 pub const MOUNTS: &str = "/proc/mounts";
-/// The terminal witnesses a job record carries (fabd/nodejob.py).
 pub const TERMINAL_SUFFIXES: [&str; 2] = [".exit", ".orphaned"];
 /// The refusal an archive or cold candidate reads while duty 3's eviction pair is not wired.
 pub const EVICTION_PAIR_UNWIRED: &str = "the archive-then-evict pair is not wired in fleet 0.1 yet";
 
-/// One class (gen3 CLASSES): its unit, its act and the keys it reads.
 pub struct Class {
     pub name: &'static str,
     pub unit: &'static str,
@@ -59,7 +50,6 @@ pub const CLASSES: [Class; 6] = [
             paths: "disk.class.fleet_estate.paths", idle: "disk.class.fleet_estate.idle_days", estate: true },
 ];
 
-/// The step's report (gen3 Report).
 #[derive(Default, Debug)]
 pub struct Report {
     pub acts: Vec<Value>,
@@ -83,11 +73,9 @@ impl Report {
     }
 }
 
-/// This process's real uid (Python's os.getuid), from /proc/self/status.
+/// This process's real uid (Python's os.getuid).
 fn getuid() -> u32 {
-    fs::read_to_string("/proc/self/status").ok()
-        .and_then(|s| s.lines().find_map(|l| l.strip_prefix("Uid:").and_then(|r| r.split_whitespace().next()).and_then(|n| n.parse().ok())))
-        .unwrap_or_else(fleetd_infra::peer::effective_uid)
+    fleetd_infra::fs::current_uid()
 }
 
 fn expand(text: &str) -> String {
@@ -209,7 +197,13 @@ fn emptiness(path: &Path) -> Result<(bool, f64, u64), String> {
 
 /// [(mount point, fstype)] longest first; Err when unreadable.
 pub fn mount_table(path: &str) -> Result<Vec<(String, String)>, String> {
-    let text = fs::read_to_string(path).map_err(|e| format!("mount table unreadable ({})", exc(&e)))?;
+    // On Linux, /proc/mounts is a kernel symlink to self/mounts; resolve only that well-known path so
+    // arbitrary caller-supplied symlinks remain refused by read_regular.
+    let target = if path == "/proc/mounts" { Path::new("/proc/self/mounts") } else { Path::new(path) };
+    let bytes = fleetd_infra::fs::read_regular(target)
+        .map_err(|e| format!("mount table unreadable ({})", exc(&e)))?;
+    let text = String::from_utf8(bytes)
+        .map_err(|_| "mount table unreadable (UnicodeDecodeError)".to_string())?;
     let mut rows: Vec<(String, String)> = text.lines().map(|l| l.split_whitespace().collect::<Vec<_>>())
         .filter(|r| r.len() >= 3).map(|r| (r[1].replace("\\040", " "), r[2].to_string())).collect();
     rows.sort_by_key(|r| std::cmp::Reverse(r.0.len()));
@@ -276,11 +270,7 @@ fn record_state(dirs: &[PathBuf], name: &str) -> Result<&'static str, String> {
 }
 
 fn proc_bytes(base: &Path, leaf: &str) -> Option<Vec<u8>> {
-    use std::io::Read;
-    let f = fs::File::open(base.join(leaf)).ok()?;
-    let mut buf = Vec::new();
-    f.take(1 << 20).read_to_end(&mut buf).ok()?;
-    Some(buf)
+    fleetd_infra::fs::read_head(&base.join(leaf), 1 << 20).ok()
 }
 
 fn is_uuid(s: &[u8]) -> bool {
@@ -304,8 +294,6 @@ fn tokens(raw: &[u8]) -> BTreeSet<String> {
     out
 }
 
-/// A pid whose argv or environ would not read is measured unable to be a session: a zombie, or a comm that is neither a
-/// claude binary name nor a version string (gen3 workread_procid.could_be_seat).
 fn seat_excused(base: &Path) -> bool {
     let Some(status) = proc_bytes(base, "status") else { return false };
     let status = String::from_utf8_lossy(&status);
@@ -373,7 +361,6 @@ fn py_value(v: &Value) -> String {
     }
 }
 
-/// The declared classes but fleet_estate (gen3 run_classes).
 pub fn run_classes(settings: &Settings, apply: bool, now: f64, rep: &mut Report, proc: &Path, mounts: &str) {
     let mut fences = fences(settings);
     let me = getuid();
@@ -553,9 +540,6 @@ pub fn run_classes(settings: &Settings, apply: bool, now: f64, rep: &mut Report,
     }
 }
 
-/// The fleet_estate class's prelude (gen3 run_estate): with no paths declared it reads nothing; with paths, its trash and
-/// moves ledger must be declared, and its custody (process naming, lane leases, git links) is not ported on this tip, so
-/// every match reads UNKNOWN and nothing moves.
 pub fn run_estate(settings: &Settings, rep: &mut Report, global_dir: Option<&Path>) {
     let class = &CLASSES[5];
     let entries = settings.words(class.paths);
@@ -563,7 +547,20 @@ pub fn run_estate(settings: &Settings, rep: &mut Report, global_dir: Option<&Pat
         return;
     }
     let idle = settings.number(class.idle);
-    rep.note(format!("disk class {}: rename to the trash, idle {} d", class.name, crate::py_g(idle)));
+    let max_moves = settings.int("disk.class.fleet_estate.max_moves").clamp(0, 1_000_000);
+    rep.note(format!(
+        "disk class {}: rename to the trash, idle {} d (max_moves {})",
+        class.name,
+        crate::py_g(idle),
+        max_moves
+    ));
+    if max_moves == 0 {
+        rep.note(format!(
+            "class {}: disk.class.fleet_estate.max_moves is 0; no estate entries moved this pass",
+            class.name
+        ));
+        return;
+    }
     let raw = settings.text("disk.trash_path");
     let trash = raw.trim();
     if trash.is_empty() {
@@ -613,7 +610,10 @@ pub fn run_slices(settings: &Settings, apply: bool, now: f64, rep: &mut Report, 
             continue;
         }
         let here = Path::new(&root).join(&name);
-        let read = fs::read_to_string(here.join("cgroup.events")).map_err(|e| exc(&e)).and_then(|text| {
+        let read = fleetd_infra::fs::read_regular(&here.join("cgroup.events"))
+            .map_err(|e| exc(&e))
+            .and_then(|bytes| String::from_utf8(bytes).map_err(|_| "UnicodeDecodeError".to_string()))
+            .and_then(|text| {
             let mut events = std::collections::BTreeMap::new();
             for line in text.lines().filter(|l| !l.trim().is_empty()) {
                 let (k, v) = line.split_once(char::is_whitespace).ok_or_else(|| "ValueError".to_string())?;
@@ -675,7 +675,6 @@ fn stop_with_timeout(argv: &[String], names: &[String], timeout: std::time::Dura
     }
 }
 
-/// One disk pass (gen3 gcdisk.run): the classes, the estate, the slices; one part's failure never stops the others.
 pub fn run(settings: &Settings, apply: bool, now: f64, global_dir: &Path) -> Report {
     let mut rep = Report::default();
     run_classes(settings, apply, now, &mut rep, Path::new("/proc"), MOUNTS);
@@ -684,11 +683,9 @@ pub fn run(settings: &Settings, apply: bool, now: f64, global_dir: &Path) -> Rep
     rep
 }
 
-// -- the process census (gen3 gcdisk._census, _complete, held_paths) -------------------------------------------------
 
-/// gen3 workread_process._proc_status: (state letter, {uids}, ppid) from /proc/<pid>/status, or None.
 fn proc_status(proc: &Path, pid: &str) -> Option<(String, BTreeSet<u32>, i64)> {
-    let raw = fs::read(proc.join(pid).join("status")).ok()?;
+    let raw = fleetd_infra::fs::read_regular(&proc.join(pid).join("status")).ok()?;
     let text = String::from_utf8_lossy(&raw);
     let field = |k: &str| text.lines().find_map(|l| l.split_once(':').filter(|(a, _)| *a == k).map(|(_, b)| b.to_string()));
     let state = field("State")?.split_whitespace().next()?.to_string();
@@ -697,8 +694,6 @@ fn proc_status(proc: &Path, pid: &str) -> Option<(String, BTreeSet<u32>, i64)> {
     Some((state, uids, ppid))
 }
 
-/// gen3 NativeProcesses._unreadable_cannot_occupy: a pid whose links would not read is MEASURED unable to sit in `roots`
-/// (gone, a zombie, another user's, or forked under a readable or other-user ancestor outside every root).
 fn unreadable_cannot_occupy(pid: &str, proc: &Path, roots: &[String]) -> bool {
     let me = fleetd_infra::peer::effective_uid();
     let (mut hop, mut seen) = (pid.to_string(), BTreeSet::new());
@@ -775,17 +770,14 @@ pub fn census(proc: &Path) -> Result<(BTreeSet<String>, Vec<String>), String> {
     Ok((held, unread))
 }
 
-/// The census once, with the pids it could not read (gen3 _census).
 fn census_of(proc: &Path) -> Result<(BTreeSet<String>, Vec<String>), String> {
     census(proc)
 }
 
-/// gen3 _complete: every unread pid of this user is measured unable to sit in `roots`.
 fn complete(unread: &[String], proc: &Path, roots: &[String]) -> bool {
     unread.iter().all(|pid| unreadable_cannot_occupy(pid, proc, roots))
 }
 
-/// gen3 gcdisk.held_paths: (held set, complete) for one caller.
 pub fn held_paths(proc: &Path, roots: &[String]) -> Result<(BTreeSet<String>, bool), String> {
     let (held, unread) = census(proc)?;
     Ok((held, complete(&unread, proc, roots)))
@@ -810,5 +802,46 @@ mod slice_stop_timeout_tests {
         let _ = fs::remove_dir_all(&dir);
         assert!(rc.is_none(), "timed-out stop must return None rc, got {rc:?}");
         assert!(err.contains("timed out"), "expected timeout detail, got {err:?}");
+    }
+
+    #[test]
+    fn run_estate_honours_disk_class_fleet_estate_max_moves() {
+        let dir = std::env::temp_dir().join(format!("fleetd-gcdisk-estate-max-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let trash = dir.join("trash");
+        fs::create_dir_all(&trash).unwrap();
+        let cfg = serde_json::json!({
+            "disk.class.fleet_estate.paths": [dir.join("work/*").display().to_string()],
+            "disk.class.fleet_estate.idle_days": 7,
+            "disk.class.fleet_estate.max_moves": 0,
+            "disk.trash_path": trash.display().to_string()
+        });
+        fs::write(dir.join("settings.json"), cfg.to_string()).unwrap();
+        let settings = Settings::load(&dir);
+        let mut rep = Report::default();
+        run_estate(&settings, &mut rep, Some(&dir));
+        assert!(
+            rep.lines.iter().any(|n| n.contains("disk.class.fleet_estate.max_moves is 0")),
+            "max_moves=0 must stop early with a note: {:?}",
+            rep.lines
+        );
+        assert_eq!(rep.errors, 0, "max_moves=0 must not emit custody unknown: {:?}", rep.lines);
+
+        let cfg2 = serde_json::json!({
+            "disk.class.fleet_estate.paths": [dir.join("work/*").display().to_string()],
+            "disk.class.fleet_estate.idle_days": 7,
+            "disk.class.fleet_estate.max_moves": 12,
+            "disk.trash_path": trash.display().to_string()
+        });
+        fs::write(dir.join("settings.json"), cfg2.to_string()).unwrap();
+        let settings2 = Settings::load(&dir);
+        let mut rep2 = Report::default();
+        run_estate(&settings2, &mut rep2, Some(&dir));
+        assert!(
+            rep2.lines.iter().any(|n| n.contains("max_moves 12")),
+            "max_moves=12 must report cap: {:?}",
+            rep2.lines
+        );
+        let _ = fs::remove_dir_all(&dir);
     }
 }

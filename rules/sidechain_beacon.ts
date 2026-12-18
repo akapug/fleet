@@ -1,5 +1,3 @@
-// fleetd/hooks/rungs/sidechain_beacon.py as a hosted rule: a subagent arming its parent's beacon is refused.
-//
 // Ported by hand, line for line. `actors.sidechain_agent` is the payload's `agent_id`, stripped as Python's str.strip()
 // strips; `_git.wants_help` is a `-h` or `--help` word. The refusal is `actors.sidechain_beacon_refusal()`, whose one
 // read of the world, `home.chat_name()`, is the `seat.chat_name` fact, asked only when the rule refuses.
@@ -14,8 +12,7 @@ export const descriptor: RungDescriptor = {
 };
 
 const ABSTAIN: Verdict = { kind: "abstain" };
-const PROGRAMS: readonly string[] = ["fleet", "fab", "arc", "helm"];
-/** fleetd/hooks/actors.py SIDECHAIN_RULE. */
+const PROGRAMS: readonly string[] = ["fleet", "fab", "arc", "legacy-cli"];
 const SIDECHAIN_RULE =
   "the parent alone arms the bare-seat waiter; helpers do not arm, replace, or stop it; use only existing authorized " +
   "role addresses; report to your parent";

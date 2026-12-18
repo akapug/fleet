@@ -1,5 +1,3 @@
-//! Reachability census for the export check's graph half (gen3 land/reach.py, hotfix 15ff51d56b93).
-//!
 //! A text node asks the facts cache (`t:<blob_sha>:<rel>`) BEFORE reading its blob from git, so a warm census spawns 0
 //! `git cat-file` blob reads for text nodes it already holds facts for while reaching the exact same answer.
 
@@ -169,7 +167,6 @@ where
         if !is_py && DOC_SUFFIXES.iter().any(|s| rel.ends_with(s)) {
             continue;
         }
-        // gen3 15ff51d56b93: check the facts cache FIRST by (kind, blob_sha, rel) BEFORE reading the blob!
         let prefix = if is_py { "p" } else { "t" };
         let key = format!("{prefix}:{sha}:{rel}");
         let facts = if let Some(hit) = cache.get(&key) {

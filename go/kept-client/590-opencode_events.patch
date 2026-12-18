@@ -55,12 +55,13 @@ diff --git a/cmd/fleet/cursor.go b/cmd/fleet/cursor.go
 diff --git a/internal/sock/native.go b/internal/sock/native.go
 --- a/internal/sock/native.go
 +++ b/internal/sock/native.go
-@@ -380,6 +380,8 @@ var vendorHookEvents = map[string]string{
+@@ -380,6 +380,9 @@ var vendorHookEvents = map[string]string{
  	"devin:PreCompact":       "PreCompact",
  	"devin:PostCompact":      "PostCompact",
  	"devin:SessionEnd":       "SessionEnd",
 +	// opencode:<Event>, from fleet's plugin (fleetd-hooks adapters.rs VENDOR_EVENT_SPELLINGS)
-+	"opencode:PreToolUse": "PreToolUse",
++	"opencode:PreToolUse":   "PreToolUse",
++	"opencode:SessionStart": "SessionStart",
  	// Cursor's camelCase names (fleetd/hooks/cursor.py EVENTS)
  	"preToolUse":         "PreToolUse",
  	"postToolUse":        "PostToolUse",

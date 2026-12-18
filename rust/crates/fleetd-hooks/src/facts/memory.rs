@@ -1,14 +1,9 @@
-//! `memory.duplicates`: which notes of a repo memory folder a write repeats, scored as gen3's `memorygc.duplicates`
-//! scores them (fleetd/memorygc.py, carried by fleetd-housekeeping `memory_gc::telling_words`), for rules/memory_stamp.ts.
-//!
 //! WHY A FACT. The rule used to list the folder and read every sibling through `path.listdir`, `path.stat` and
-//! `path.read`, then split and tokenize each one in QuickJS on every PostToolUse write. That is O(folder) script work
-//! per call: 12-07 on live hot20 it stopped 52 times in a day past its 50 ms budget (hooks-unanswered.jsonl
-//! 'memory-stamp (wall)'), on folders of 51 to 1,039 notes (the hub's largest memory folder holds 5.7 MB).
-//! Here each sibling's telling words are kept for the life of the process, keyed by the file's identity and change
-//! stamp (dev, ino, size, mtime, ctime), so a call stats the folder and tokenizes only the notes that changed since a
-//! call last saw them: O(change) reads, O(folder) stats. The score and its bar are the rule's; only the pairs at or
-//! past the bar come back.
+//! `path.read`, then split and tokenize each one in QuickJS on every PostToolUse write. Here each sibling's telling
+//! words are kept for the life of the process, keyed by the file's identity and change stamp (dev, ino, size,
+//! mtime, ctime), so a call stats the folder and tokenizes only the notes that changed since a call last saw them:
+//! O(change) reads, O(folder) stats. The score and its bar are the rule's; only the pairs at or past the bar come
+//! back.
 //!
 //! What a sibling is, as the rule read it: a name ending .md that is not an index (`memory_gc::is_index`), not
 //! `only` (the file written, whose text the rule hands over), an lstat'd regular file with one link, at most the
@@ -29,8 +24,7 @@ use super::{LiveFactContext, LiveReader};
 
 pub(crate) static READERS: &[(&str, LiveReader)] = &[("memory.duplicates", read_duplicates)];
 
-/// The most sibling word sets the process keeps, over every folder: past it the cache starts over (12-07 the hub's
-/// memory folders held about 4,000 notes in all).
+/// The most sibling word sets the process keeps, over every folder: past it the cache starts over.
 const KEPT_MAX: usize = 32_768;
 /// The most distinct folder entries kept, so churned directories cannot grow the outer table without bound.
 const KEPT_FOLDERS_MAX: usize = 4_096;

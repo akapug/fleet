@@ -1,12 +1,3 @@
-//! The owner-rulings slice's firing record, read only: gen3 fleetd/learn_actuator.py:285 `slice_view` over
-//! `<global>/.state/owner-actuators.sqlite`, with `Actuators.slice_record` (:121) and fleetd/owner_rulings.py:8 `lines`.
-//! The console's Slice page and `fleet seat learn slice` read it; the read never creates the store and never writes it.
-//!
-//! [`slice_turn`] is the store's producer, gen3's `slice_turn` (learn_actuator.py:310) and `Actuators._apply`'s
-//! `slice.turn` arm (:226), fired by the hooks duty at each Stop that ends a turn (gen3 fleetd/hooks/settle.py:81), and
-//! [`undo`] (`fleet seat learn undo N`, [`seat_learn`]) reverts one of its receipts; both open the store through
-//! `open_store`, the only path that creates it, in gen3's schema, so a gen3-written and a gen5-written store read alike. The slice's lines are the plain culture's `culture/plain/rules.md`, carried byte-identical
-//! from gen3 (PROVENANCE.json) and shipped in this binary as gen3 ships it in its tree.
 
 use rusqlite::{params, Connection, OpenFlags, OptionalExtension, TransactionBehavior};
 use serde_json::{json, Map, Value};
@@ -15,11 +6,8 @@ use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::Path;
 use std::time::Duration;
 
-/// gen3 fleetd/owner_rulings.py:5 `RULES`: the plain culture's slice, as the release carries it.
 pub const PLAIN_RULES: &str = include_str!("../../../../culture/plain/rules.md");
 
-/// gen3 owner_rulings.py:8 `lines`: `{id: text}` in file order, from `^- \[([a-z_]+)\] (.*?)(?=\n- \[|\Z)` (multiline,
-/// dot-all), each text's white space folded to one space. A later duplicate id keeps the first one's place.
 pub fn lines(rules: &str) -> Vec<(String, String)> {
     let starts: Vec<usize> = rules
         .match_indices("- [")
@@ -50,8 +38,6 @@ fn unknown(why: String) -> Value {
     json!({"state": "UNKNOWN", "why": why, "lines": null, "turns": null})
 }
 
-/// gen3 learn_actuator.py:285 `slice_view(home, newest)`: UNKNOWN when no store exists yet, when it does not open, or when
-/// its record does not read; otherwise `slice_record(newest)`.
 pub fn slice_view(global_dir: &Path, rules: &str, newest: usize) -> Value {
     let path = global_dir.join(".state").join("owner-actuators.sqlite");
     let file = match fleetd_infra::fs::open_no_follow(
@@ -70,7 +56,6 @@ pub fn slice_view(global_dir: &Path, rules: &str, newest: usize) -> Value {
         Ok(_) => return unknown("store unread: not a regular file".into()),
         Err(e) => return unknown(format!("store unread: {e}")),
     }
-    // Read only: gen3 opens through `Actuators`, whose schema step creates nothing a gen3-made store lacks.
     let db = match Connection::open_with_flags(&path, OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX) {
         Ok(db) => db,
         Err(e) => return unknown(format!("store unread: {e}")),
@@ -90,9 +75,6 @@ fn strings(v: &Value) -> Vec<String> {
     v.as_array().into_iter().flatten().filter_map(Value::as_str).map(str::to_owned).collect()
 }
 
-/// gen3 learn_actuator.py:121 `Actuators.slice_record(newest)`: which slice line fired on which observed turn, and per line
-/// whether it fired on the right turns (fired and not overridden). A line that fired on no observed turn has no share: it
-/// is UNKNOWN, never 0 and never 100; with no observed turn at all the record is UNKNOWN with the unmeasured count.
 fn slice_record(db: &Connection, rules: &str, newest: usize) -> Result<Value, String> {
     let sql = |e: rusqlite::Error| e.to_string();
     let mut turns: Vec<(String, Vec<String>, Vec<String>)> = Vec::new();
@@ -149,7 +131,6 @@ fn slice_record(db: &Connection, rules: &str, newest: usize) -> Result<Value, St
     }))
 }
 
-/// gen3 `Actuators.__init__` (learn_actuator.py:62-81): the store's tables, created when missing.
 const SCHEMA: &str = "
     CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
     CREATE TABLE IF NOT EXISTS seen (id TEXT PRIMARY KEY);
@@ -161,16 +142,12 @@ const SCHEMA: &str = "
     CREATE TABLE IF NOT EXISTS slice_unmeasured (seq INTEGER PRIMARY KEY AUTOINCREMENT, id TEXT UNIQUE NOT NULL);
 ";
 
-/// A writer fault, as gen3's `hookrecord.swallow` files it: the exception's class name and its message. A store fault is
-/// filed as the base class `sqlite3.Error`, where gen3 names the subclass Python raised (usually `OperationalError`).
 pub type Fault = (&'static str, String);
 
 fn db_fault(e: rusqlite::Error) -> Fault {
     ("sqlite3.Error", e.to_string())
 }
 
-/// gen3 `_json`: `json.dumps(value, sort_keys=True)`. gen3 also passes ensure_ascii=False; this spells non-ASCII as
-/// `\uXXXX`, which every reader parses to the same value (slice ids themselves are ASCII).
 fn dumps(v: &Value) -> String {
     fleetd_infra::pyjson::dumps_value(v, None, true)
 }
@@ -183,7 +160,6 @@ fn number(settings: &BTreeMap<String, Value>, key: &str) -> Result<f64, Fault> {
     setting(settings, key)?.as_f64().ok_or_else(|| ("TypeError", format!("{key} is not a number")))
 }
 
-/// gen3 alive_toggles.py:202 `enabled(setting, "actuators")`: on only when `actuators.enabled` == True (Python's `==`).
 fn actuators_on(settings: &BTreeMap<String, Value>) -> Result<bool, Fault> {
     let v = setting(settings, "actuators.enabled")?;
     Ok(v == &Value::Bool(true) || v.as_f64() == Some(1.0))
@@ -203,9 +179,6 @@ fn name_at(s: &str) -> Option<usize> {
     ((2..=41).contains(&len) && !s[len..].starts_with(is_word)).then_some(len)
 }
 
-/// gen3 `SLICE_REF.finditer` (learn_actuator.py:307, `(?<![\w-])(?:rule:)?([a-z][a-z0-9-]{1,40})(?![\w-])`) when
-/// `overridden` is false; the `rule:<id>:overridden` markers (`(?<![\w-])rule:([a-z][a-z0-9-]{1,40}):overridden(?![\w-])`,
-/// :343) when true. Each yields its group, non-overlapping, left to right.
 fn slice_refs(text: &str, overridden: bool) -> BTreeSet<String> {
     let mut out = BTreeSet::new();
     let mut prev: Option<char> = None;
@@ -252,11 +225,6 @@ fn truthy_text(v: Option<&Value>) -> Option<String> {
     }
 }
 
-/// gen3 learn_actuator.py:310 `slice_turn`, the slice-calibration producer: one typed `slice.turn` per Stop that ends a
-/// turn, from the turn's final answer. A turn that names a slice line (`rule:prevention`, or the bare id) USED it; one that
-/// marks it `rule:<id>:overridden` overrode it; a turn that names none is UNMEASURED, never "unused". None when the answer
-/// is empty; `{"status": "disabled"}` under the global actuator off, before any store is touched. The caller files a fault
-/// and lets the Stop go on (gen3's `except Exception: hookrecord.swallow("owner_actuator.slice", exc)`).
 pub fn slice_turn(
     global_dir: &Path,
     rules: &str,
@@ -290,7 +258,6 @@ pub fn slice_turn(
     Ok(Some(out))
 }
 
-/// gen3 `Actuators(path)`: the parent made, the file created 0600 when missing (never through a link), the schema.
 fn open_store(global_dir: &Path) -> Result<Connection, Fault> {
     let dir = global_dir.join(".state");
     let os = |e: std::io::Error| ("OSError", e.to_string());
@@ -324,7 +291,6 @@ fn open_store(global_dir: &Path) -> Result<Connection, Fault> {
     Ok(db)
 }
 
-/// gen3 `_apply`'s `slice.turn` arm (learn_actuator.py:226-241), inside `apply`'s one transaction, with its `seen` dedupe.
 fn apply_turn(
     db: &Connection,
     known: &[(String, String)],
@@ -366,12 +332,9 @@ fn apply_turn(
         receipts.push(put(db, &key, p)?);
     }
     db.execute("INSERT INTO seen VALUES (?)", [id]).map_err(db_fault)?;
-    // gen3 `result or dict(status="unchanged")`: an empty list of receipts is falsy.
     Ok(if receipts.is_empty() { unchanged } else { Value::Array(receipts) })
 }
 
-/// gen3 owner_rulings.py:14 `slice_calibration`: fold one measured turn into the per-line streaks; a streak reaching the
-/// threshold is a proposal to the lead's digest, never an edit of the slice. Threshold counts consecutive turns.
 fn calibrate(
     prior: &Value,
     known: &[(String, String)],
@@ -405,7 +368,6 @@ fn calibrate(
     Ok((Value::Object(state), proposals))
 }
 
-/// gen3 `Actuators._put`: a noun's next revision and its reversible receipt, or null when the value is unchanged.
 fn put(db: &Connection, key: &str, value: &Value) -> Result<Value, Fault> {
     let row: Option<(i64, Option<String>)> = db
         .query_row("SELECT revision,value FROM nouns WHERE key=?", [key], |r| Ok((r.get(0)?, r.get(1)?)))
@@ -427,10 +389,6 @@ fn put(db: &Connection, key: &str, value: &Value) -> Result<Value, Fault> {
         "evidence": "local durable write; content remains attested", "undo": format!("fleet seat learn undo {receipt}")}))
 }
 
-/// gen3 learn_actuator.py:146 `Actuators.undo(receipt)`: restore the receipt's noun to its before value at revision+1 and
-/// mark the receipt undone, inside one immediate transaction; "unchanged" when it was undone already, "refused" when newer
-/// work touched the noun since, "UNKNOWN" when no such receipt exists. The answer to every `undo` recipe [`put`] hands
-/// out ("fleet seat learn undo N"). Rescued from lane/gen5-learn-undo-1205 (deac8583a8 learn.rs `undo`).
 pub fn undo(global_dir: &Path, receipt: i64) -> Result<Value, Fault> {
     let mut db = open_store(global_dir)?;
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate).map_err(db_fault)?;
@@ -460,13 +418,8 @@ pub fn undo(global_dir: &Path, receipt: i64) -> Result<Value, Fault> {
     Ok(json!({"status": "observed", "noun": noun, "revision": revision + 1, "action": "undone"}))
 }
 
-/// `fleet seat learn`'s usage as gen5 serves it: the two words this record names (the console's "Same facts: fleet seat
-/// learn slice" and every receipt's "fleet seat learn undo N"). gen3's `apply`, `digest` and `tail` are not served here.
 pub const LEARN_USAGE: &str = "usage: fleet seat learn slice|undo RECEIPT";
 
-/// gen3 seats/verbs.py:432 `learn(ctx, args)`, its `slice` and `undo N` arms: `slice` reads (never creates) the store;
-/// `undo N` needs `settings.set` (`caps`, the caller's attested capabilities) and runs [`undo`]. Each answer is gen3's
-/// `json_answer` (indent 2, sorted keys), rc 0; a fault or a bad receipt number is gen3's `refused(str(exc))`, rc 2.
 pub fn seat_learn(global_dir: &Path, caps: Option<&BTreeSet<String>>, args: &[String]) -> fleetd_infra::duty::CliAnswer {
     use fleetd_infra::duty::CliAnswer;
     let json_answer = |v: &Value| {
@@ -501,21 +454,6 @@ fn num_or_default(settings: &BTreeMap<String, Value>, key: &str, default: f64) -
     }
 }
 
-/// gen3 `Actuators._apply`'s `hook.refused` arm (learn_actuator.py:215-225), one proposal per check per bucket.
-///
-/// DIVERGENCE FROM GEN3, stated because it is real and narrow: gen3 counts refusals per check per bucket and
-/// its `_put` (learn_actuator.py:97-107) issues a NEW receipt whenever the noun's value changes — which is every
-/// time the count changes, i.e. on each new refusal past the first. This arm proposes once for a check in a
-/// bucket and issues nothing for the refusals after it, so no further receipt is written for that bucket.
-/// The proposal COUNT is not a divergence: gen3's own test
-/// (tests/fleetd/test_owner_rulings_and_toggles.py:78-88) asserts `len(digest()) == 1` for three refusals.
-///
-/// gen3's window semantics are kept exactly: `window = int(at // window_s)` is a BUCKET INDEX, not a slide.
-/// Dedupe is durable in the existing `meta` table, so a restart proposes nothing twice. An absent setting key
-/// takes the catalog default; a value that is not a number refuses.
-/// `event_id` is the refusal's own stable identity, the counterpart of gen3's `seen` table
-/// (learn_actuator.py:72-81, fed at :215-225): a refusal delivered twice — the same guard run retried, or a
-/// hook that fires again for one event — must not be counted twice. Durable, so a restart does not re-count it.
 pub fn friction_refusal(
     global_dir: &Path,
     check: &str,
@@ -535,7 +473,6 @@ pub fn friction_refusal(
             format!("actuators.friction.window_s and .threshold must be positive, got {window_s} and {threshold}"),
         ));
     }
-    // gen3 learn_actuator.py:215 `int(at // window_s)`: a bucket index, not a sliding window.
     if event_id.is_empty() {
         return Err(("ValueError", "friction_refusal needs a stable, non-empty event id".into()));
     }
@@ -549,8 +486,6 @@ pub fn friction_refusal(
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(db_fault)?;
 
-    // gen3's `seen`, and gen5 already has the table for it (SCHEMA `seen (id TEXT PRIMARY KEY)`, the same
-    // one `slice_turn` dedupes through at slice.rs:338,368). One event counts once, ever, across restarts.
     let seen = tx
         .query_row("SELECT 1 FROM seen WHERE id=?", [&seen_key], |_| Ok(()))
         .optional()
@@ -584,13 +519,6 @@ pub fn friction_refusal(
         return Ok(Some(json!({"status": "counted", "count": counted, "window": bucket})));
     }
 
-    // The one divergence from gen3, and it is about RECEIPTS only. gen3's `_put`
-    // (learn_actuator.py:97-107) writes a receipt whenever the noun's value moves, and the count moves on
-    // every refusal, so gen3 issues a new receipt each time. Here the bucket proposes once; refusals after
-    // it still grow the digest entry's count — gen3's own oracle asserts that count reaches 3
-    // (tests/fleetd/test_owner_rulings_and_toggles.py:78-88) — but issue no further receipt. An earlier
-    // version of this function stopped the count at the threshold; that was my dedupe marker leaking into
-    // the observable, not a requirement, and it failed the oracle.
     let already = tx
         .query_row("SELECT 1 FROM meta WHERE key=?", [&proposed_key], |_| Ok(()))
         .optional()
@@ -627,20 +555,10 @@ pub fn friction_refusal(
 
 /// Consume `.state/friction.jsonl` from this store's cursor and apply every refusal not yet applied.
 ///
-/// This is the delivery path, and it exists because a callback cannot be the only one. gen3's
-/// `Actuators.tail` (learn_actuator.py:244-280) consumes the appended log from a cursor held in `meta`
-/// with a source identity of [dev, ino]; codex f9385bfb named the window it closes — a restart between
-/// the producer's append and this arm's apply must still catch up. The duty slot is a wake hint that
-/// calls this. The log is the boundary, and the record's own `id` is the event id (settle/friction.rs
-/// writes it), never a second id invented here.
-///
 /// Ordering: the cursor is committed AFTER the effects, never before. Committing first would lose events
 /// on a crash between the two; committing last can only re-read records, and re-reading is harmless
 /// because `friction_refusal` dedupes on the id through the durable `seen` table. That idempotence is
 /// what makes the two-step safe, so the replay needs no shared transaction.
-///
-/// A source that changed identity or shrank returns UNKNOWN rather than silently replaying a whole log
-/// (gen3's words at learn_actuator.py:249-250), and a torn line stops the sweep without advancing past it.
 pub fn friction_catch_up(
     global_dir: &Path,
     settings: &BTreeMap<String, Value>,
@@ -650,8 +568,6 @@ pub fn friction_catch_up(
 
     let log = global_dir.join(".state").join("friction.jsonl");
     let meta_key = format!("cursor:{}", log.display());
-    // Bounded, not the whole file: gen3's tail reads a chunk from the cursor (learn_actuator.py:246
-    // `limit=262144`), and codex 0325920f held the version that read the entire growing log per refusal.
     const CHUNK: u64 = 262_144;
 
     let mut opts = std::fs::OpenOptions::new();
@@ -680,8 +596,6 @@ pub fn friction_catch_up(
         })
     };
 
-    // A different file, or one that shrank: rotated or truncated. gen3 refuses to replay that silently
-    // (learn_actuator.py:249-250), and so does this.
     if let Some((old_ident, old_off)) = &stored {
         if old_ident != &identity || size < *old_off {
             return Ok(json!({"status": "UNKNOWN", "reason": "source rotated or truncated"}));
@@ -721,9 +635,6 @@ pub fn friction_catch_up(
         };
         let id = doc.get("id").and_then(Value::as_str).unwrap_or("");
         let guard = doc.get("guard").and_then(Value::as_str).unwrap_or("");
-        // Bucket by the row's OWN timestamp, as gen3 did (`friction._epoch(event["ts"])`,
-        // learn_actuator.py:274). Bucketing a replayed row by wake time would let a restart move an
-        // event into a different window, which codex 0325920f held.
         let ts = doc.get("ts").and_then(Value::as_str).unwrap_or("");
         let at = match fleetd_infra::time::parse_ts_epoch(ts) {
             Some(v) => v,
@@ -799,9 +710,8 @@ mod tests {
         json!({"session_id": "s", "prompt_id": prompt, "last_assistant_message": answer}).as_object().unwrap().clone()
     }
 
-    /// gen3 SLICE_REF and the overridden marker, as Python's re.finditer reads them (expected sets taken from gen3's regex).
     #[test]
-    fn slice_refs_port_gen3_regexes() {
+    fn slice_refs_port_prior_regexes() {
         let refs = |t: &str| slice_refs(t, false).into_iter().collect::<Vec<_>>();
         let over = |t: &str| slice_refs(t, true).into_iter().collect::<Vec<_>>();
         assert_eq!(refs("Held rule:prevention; rule:evidence:overridden."), ["evidence", "overridden", "prevention"]);
@@ -816,11 +726,8 @@ mod tests {
         assert!(over(decoys).is_empty());
     }
 
-    /// gen3 slice_turn -> _apply's slice.turn arm: the observed and unmeasured turns, the dedupe, the store's schema and
-    /// JSON spelling, the streaks, a proposal at the threshold, the trim, and the global off creating nothing. Every
-    /// expected value is what gen3 20365020 `Actuators.apply` wrote for these turns.
     #[test]
-    fn slice_turn_ports_gen3_producer_and_apply_arm() {
+    fn slice_turn_ports_prior_producer_and_apply_arm() {
         let dir = scratch("parity");
         let off = slice_turn(&dir, PLAIN_RULES, &stop("p0", "rule:scope"), &settings(json!(false), 2, 2), 0.0);
         assert_eq!(off, Ok(Some(json!({"status": "disabled"}))));

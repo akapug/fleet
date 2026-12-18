@@ -1,0 +1,40 @@
+`fleet sessions resume ID [--model M] [--json] [--go]` is served natively (duty 2, fleetd-seats
+sessions_resume.rs; gen 1's verb, which gen3 retired). routes.json and routes-client.json move the
+spelling from retired to routes new; the client routes it to serveCLI("sessions", "resume") and the
+93-spelling fallback tooth moves it from retiredFallbackNotYet to retiredFallbackRouted.
+
+diff --git a/cmd/fleet/retired_fallback_test.go b/cmd/fleet/retired_fallback_test.go
+index d825081..55413b4 100644
+--- a/cmd/fleet/retired_fallback_test.go
++++ b/cmd/fleet/retired_fallback_test.go
+@@ -94,7 +94,6 @@ var retiredFallbackNotYet = []string{
+ 	"fleet roots",
+ 	"fleet route",
+ 	"fleet saguide",
+-	"fleet sessions resume",
+ 	"fleet sessions resume-brief",
+ 	"fleet swap",
+ 	"fleet sweep",
+@@ -117,7 +116,9 @@ var retiredFallbackNotYet = []string{
+ // front answered "fleet burn: not in fleet 0.1 yet", naming the parent verb, which is served. Their rows answer
+ // by the spelling. A spelling moves here only when its handler serves it, and then its not_yet row goes
+ // (tests/test_the_cut.py test_a_spelling_in_the_fronts_fallback_lists_has_one_answer).
+-var retiredFallbackRouted = []string{}
++var retiredFallbackRouted = []string{
++	"fleet sessions resume",
++}
+ 
+ func TestRetiredFallback93(t *testing.T) {
+ 	if len(retiredFallbackNotYet)+len(retiredFallbackRouted) != 93 {
+diff --git a/cmd/fleet/route.go b/cmd/fleet/route.go
+index 8eab845..37c83b8 100644
+--- a/cmd/fleet/route.go
++++ b/cmd/fleet/route.go
+@@ -359,6 +359,7 @@ var routeHandlers = map[string]func(args []string, call routeCall) routeOutcome{
+ 	"fleet now capture":           serveCLI("now", "capture"),
+ 	"fleet now carry":             serveCLI("now", "carry"),
+ 	"fleet sessions":              serveCLI("sessions"),
++	"fleet sessions resume":       serveCLI("sessions", "resume"),
+ 	"fleet ship":                  serveCLI("ship"),
+ 	"fleet search":                serveCLI("search"),
+ 	"fleet session":               serveCLI("session"),

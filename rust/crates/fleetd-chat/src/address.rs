@@ -1,6 +1,3 @@
-//! Who a row addresses (gen3 fleetd/chatread/address.py, classify.py's lead grammar, needs_act.py's FYI tag): code spans
-//! masked, the addressee tokens a post records, the address lead a broadcast and a refusal read, and the typed lead tags.
-//! Each pattern is gen3's regex walked by hand (DECISIONS.md in the plan home: no regex crate), on code points as Python indexes them.
 
 /// Python's `str.isspace` (and so `\s` in a str pattern): Unicode whitespace plus the four ASCII separators.
 pub fn py_space(c: char) -> bool {
@@ -233,8 +230,6 @@ pub fn addressed_tokens(text: &str) -> Vec<String> {
     out
 }
 
-/// `broadcast(row)` with `wake.broadcast_lead_only` (gen3's default on): a broadcast token in a line's address lead. The
-/// owner's own rail row (`machine.owner_rail`) keeps the token-anywhere reading; `owner` says whether this row is one.
 pub fn broadcast(text: &str, lead_only: bool, owner: bool) -> bool {
     let clean = strip_code_spans(text);
     if !broadcast_token(&clean) {
@@ -341,7 +336,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_address_grammar_reads_as_gen3s() {
+    fn the_address_grammar_reads_as_priors() {
         assert_eq!(addressee_tokens("@seat-b please, @all and x@y @-no"), vec!["seat-b", "all"]);
         assert_eq!(addressee_tokens("@ok. @bad`"), vec!["ok."]);
         assert_eq!(strip_code_spans("a `@x` b"), "a      b");

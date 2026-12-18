@@ -28,7 +28,6 @@ impl SigVerdict {
     }
 }
 
-/// A tombstone's `redacted` field, as gen3's redact writes it (fleetd/chatread/redactrow.py _tombstone): who, when, why.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Redaction {
     pub by: String, pub at: String, pub because: String,
@@ -94,7 +93,6 @@ pub struct VerifyRowResult {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VerifySummary {
     pub room: String, pub rows: usize, pub verified: usize, pub unsigned: usize, pub bad_sig: usize, pub mismatch: usize,
-    /// The payload tally gen3's verify prints beside MISMATCH (fleetd/chatread/signing.py verify_answer).
     #[serde(default)] pub ok: usize,
     #[serde(default)] pub legacy: usize,
     #[serde(default)] pub chain_unsigned: usize,
@@ -177,8 +175,6 @@ pub struct SeatRenameRecord {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct FlushMark {
     pub n: usize,
-    /// The last journaled row's fingerprint; gen3 writes null for a room it marked empty (or a DM lane it re-based), and
-    /// the marks file is shared with it.
     #[serde(default)] pub tail: Option<String>,
     #[serde(default, flatten)] pub extra: BTreeMap<String, serde_json::Value>,
 }
@@ -189,9 +185,7 @@ pub struct FlushReport {
     pub journal_file: String, pub rooms_flushed: usize, pub rows_flushed: usize, pub rotation_gaps: usize,
     /// Why this flush wrote nothing (`rotate_flush::write_refusal`: a scratch bus over the live journal).
     #[serde(default, skip_serializing_if = "Option::is_none")] pub isolated: Option<String>,
-    /// Rooms read and checked without error (gen3 `flushed_rooms`), including healthy rooms with no new rows.
     #[serde(default)] pub rooms_ok: usize,
-    /// Rooms that refused to read or validate during this pass (`room -> reason`), matching gen3 `quarantined`.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")] pub quarantined: BTreeMap<String, String>,
     /// Valid rows past the previous flush mark in quarantined rooms, still stranded in RAM.
     #[serde(default)] pub stranded_rows: usize,

@@ -97,10 +97,6 @@ pub fn hmac_sha256_hex(key: &[u8], msg: &[u8]) -> String {
     hex_encode(&sha256(&[&opad, &inner]))
 }
 
-/// A running SHA-256 fed in pieces — gen3 `hashlib.sha256()` used as a fold's digest (the
-/// foldcheckpoint cursor carries the sha256 of the folded prefix). Duty crates hash through the
-/// base crate only (checks infra_only), so the hasher lives here. A clone carries the digest so far on: gen3's
-/// `digest.copy()` (fleetd/follow.py `_append_rows_unlocked` hashes a pending append past the folded prefix).
 #[derive(Clone)]
 pub struct Sha256Running(Sha256);
 
@@ -170,7 +166,11 @@ pub fn sha512(parts: &[&[u8]]) -> [u8; 64] {
     hasher.finalize().into()
 }
 
-/// Standard base64 with padding (gen3 `base64.b64decode` of a notary signature), or None when it does not decode.
+pub fn base64_encode(bytes: &[u8]) -> String {
+    use base64ct::Encoding;
+    base64ct::Base64::encode_string(bytes)
+}
+
 pub fn base64_decode(text: &str) -> Option<Vec<u8>> {
     use base64ct::Encoding;
     base64ct::Base64::decode_vec(text).ok()
@@ -337,13 +337,8 @@ pub fn ed25519_verify(public: &[u8; 32], msg: &[u8], sig: &[u8; 64]) -> bool {
     vk.verify_strict(msg, &signature).is_ok()
 }
 
-// ---------------------------------------------------------------------------
-// SHA-1 (FIPS 180-1): the restore marker's id is the one digest gen3 spells SHA-1, not SHA-256
-// ---------------------------------------------------------------------------
 
-/// SHA-1 of `data`, lowercase hex. gen3's `restorejournal.marker` ids a marker with
-/// `sha1("restore-marker|" + room).hexdigest()[:12]`, so that id matches the row a restore writes. The digest lives here
-/// because hand-rolled SHA outside the base crate is refused (checks/settings.json infra_only_patterns).
+/// SHA-1 of `data`, lowercase hex.
 pub fn sha1(data: &[u8]) -> [u8; 20] {
     let mut h: [u32; 5] = [0x67452301, 0xEFCDAB89, 0x98BADCFE, 0x10325476, 0xC3D2E1F0];
     let mut msg = data.to_vec();
@@ -505,10 +500,7 @@ mod tests {
     }
 
     #[test]
-    fn blake2b_matches_an_independent_implementation_at_every_digest_size_gen3_uses() {
-        // Expected digests from b2sum -l (uutils coreutils 0.10.0, an implementation independent of this one) over
-        // bytes i % 251, lengths around the 128-byte block edge. gen3's sizes: 4 (fleetd/chatread/names.py:131
-        // _seat_key), 8 (the journal's blake2b8 frame), 32 (signing.py _b2b), and 64 (the full digest).
+    fn blake2b_matches_an_independent_implementation_at_every_digest_size_prior_uses() {
         let corpus: [(usize, &str, &str, &str, &str); 11] = [
         (0, "1271cf25", "e4a6a0577479b2b4", "0e5751c026e543b2e8ab2eb06099daa1d1e5df47778f7787faab45cdf12fe3a8", "786a02f742015903c6c6fd852552d272912f4740e15847618a86e217f71f5419d25e1031afee585313896444934eb04b903a685b1448b755d56f701afe9be2ce"),
         (1, "0ad83173", "94f6d9cdd1ea8248", "03170a2e7597b7b7e3d84c05391d139a62b157e78786d8c082f29dcf4c111314", "2fa3f686df876995167e7c2e5d74c4c7b6e48f8068fe0e44208344d480f7904c36963e44115fe3eb2a3ac8694c28bcb4f5a0f3276f2e79487d8219057a506e4b"),

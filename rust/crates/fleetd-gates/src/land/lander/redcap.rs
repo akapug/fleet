@@ -1,17 +1,7 @@
-//! Duty 4 red-cap gate and ask routing (gen3 land/lander.py and fleetd/landmeter.py).
-//!
-//! The target main's keeper ledger supplies the 24 h measurement; its current keeper record supplies the
-//! open episodes. A dated, exactly repo-tagged Gen3 snapshot is only a fallback when the ledger is absent.
-//!
-//! Gen3 `land/lander.py:304` hardcoded a resting seat literal as `RED_CAP_LEAD`. Here, every red-cap
-//! ask resolves its addressee from the land's project roster (role == "lead", skipping any RESTING
-//! or archived seat), falling back to `land.red_cap.lead` and `land.red_cap.room` settings with
-//! named defaults (`""` and `"fleet-rebuild"`). No literal seat is ever hardcoded, and a RESTING
-//! seat is never addressed.
 
 use super::super::ports::LandedStamp;
 use super::cureproof;
-use super::{checkout_root, common_gitdir, now, over, project_identity, realpath, refusal, repo_state_dir, round, short, train_root, Lander, Stop};
+use super::{checkout_root, common_gitdir, current_branch, now, over, project_identity, realpath, refusal, repo_state_dir, round, short, train_root, Lander, Stop};
 use crate::keeper::{escalation::seat_ok, mainstate, Conf as KeeperConf};
 use crate::watch::views::spans;
 use fleetd_infra::child::{capped, QUIET_GIT};
@@ -31,24 +21,18 @@ pub(crate) const ROOM_KEY: &str = "land.red_cap.room";
 /// Named defaults for `land.red_cap.lead` and `land.red_cap.room` (never a hardcoded seat name).
 pub(crate) const DEFAULT_LEAD: &str = "";
 pub(crate) const DEFAULT_ROOM: &str = "";
-/// Red-minutes cap setting named in ask wording (gen3 land/lander.py `RED_CAP_KEY`).
 pub(crate) const RED_CAP_KEY: &str = "land.red_minutes_cap_per_day";
 /// Compatibility verdict and ask-once latch under `<fleet_home>/_global/.state/`.
 pub(crate) const RED_CAP_FILE: &str = "land-red-cap.json";
 pub(crate) const RED_CAP_ASKED: &str = "land-red-cap.asked";
-/// gen3 `land/pushtrain.py:hold` (82669d1a2325): the held slots live in their own dir under the project's land state dir,
-/// and each carries `held: "red cap"` — the marker the resident driver reads once the meter reads the cap open.
 const HELD_DIR: &str = "red-cap-held";
 const HELD: &str = "held";
 const RED_CAP_HELD: &str = "red cap";
-/// gen3 `pushtrain.WHY_CHARS`: the cap's words are truncated on the slot, so a long refusal cannot fill the queue.
 const WHY_CHARS: usize = 400;
 const DAY: f64 = 86_400.0;
 // Bound this preflight read like the keeper's own push-counter tail. Truncation is never evidence of under-cap main.
 const VERDICT_TAIL_BYTES: u64 = 8 * 1024 * 1024;
 
-/// gen3 land/reads.py red_cap_door: what the red cap does to a land that is not a --fix, the ONE predicate the land path
-/// and the land meter's answer (fleetd-gates watch/cap.rs) share. `halts` None: the cap has no answer.
 pub(crate) struct Door<'a> {
     pub halts: Option<bool>,
     pub word: &'static str,
@@ -86,7 +70,6 @@ fn read_json_optional(path: &Path) -> Result<Option<Value>, String> {
 }
 
 fn read_settings_doc(home: &Path) -> Map<String, Value> {
-    // fail-open-allow: gen3 settings override files read as empty defaults when absent or unreadable.
     read_regular(&home.join("_global").join("settings.json"))
         .ok()
         .and_then(|raw| fleetd_infra::json::decode(&raw).ok())
@@ -105,8 +88,6 @@ fn is_inactive_state(word: &str) -> bool {
     matches!(word.trim().to_ascii_lowercase().as_str(), "resting" | "archived" | "retired" | "gone")
 }
 
-/// gen3 land/lander.py `_cap_stop`'s owner clause: `@seat` and, when the seat owns it through a held cure lane rather
-/// than a routing, that lane (`lane/<key>`), so the line names who is curing it and where.
 fn named_owner(e: &Value) -> String {
     let seat = e.get("seat").and_then(Value::as_str).unwrap_or("");
     match e.get("claim").and_then(Value::as_str).filter(|c| !c.is_empty()) {
@@ -403,8 +384,6 @@ fn cap_stop(why: &str, owned: &[Value], proof_why: Option<&str>) -> Stop {
     Stop::with("red-cap", msg, witness)
 }
 
-/// The keeper record's OPEN red episodes plus the one a published RED owes while no attribution pass has journalled it
-/// yet (gen3 land/reads.py red_episodes); red_cap_halt and red_cap_check both read them, then claim_owners.
 fn open_red_episodes(state: &Map<String, Value>) -> Vec<Value> {
     let book: Vec<Value> = state.get("converge").and_then(|c| c.get("episodes")).and_then(Value::as_array).cloned().unwrap_or_default();
     let mut open: Vec<Value> = book.iter().filter(|e| e.get("state").and_then(Value::as_str) == Some("OPEN")).cloned().collect();
@@ -421,7 +400,6 @@ struct CapEvidence {
 }
 
 /// The keeper ledger keeps raw counts beside `mainstate::view`'s colour and reason, not the test lists.
-/// Charge them as Gen3 `land/mainstate.py:ledger_charge` does, including partial reads and load-confounded reds.
 pub(crate) fn ledger_charge(row: &Value, colour: &str) -> Option<(u64, u64)> {
     let (red, unread) = (row["red"].as_u64()?, row["unread"].as_u64()?);
     let why = row["why"].as_str().unwrap_or("");
@@ -489,8 +467,6 @@ fn keeper_cap(path: &Path, mine: &str, judged: Option<&Value>, at: f64, fab_home
     if !matches_head {
         return Err("stale verdict ledger: its latest publication does not match the keeper's current record".into());
     }
-    // The last transition before the window still charges time inside it, as in Gen3 spans.
-    // An owned red that has never been cleared must not stop counting after 24 hours.
     if meta.len() > VERDICT_TAIL_BYTES && prior.is_none() {
         return Err("bounded verdict tail does not reach the start of the 24 h window".into());
     }
@@ -502,7 +478,6 @@ fn keeper_cap(path: &Path, mine: &str, judged: Option<&Value>, at: f64, fab_home
     if covered_s - unknown_s <= 0.0 {
         return Err("no measured keeper verdict in the last 24 h (only UNKNOWN coverage)".into());
     }
-    // One trailing day never prorates partial coverage up to a full day (Gen3 Meter._judge_cap_reading).
     let mins = round(red_s / 60.0, 1);
     let limit = super::meter::MeterSettings::read(fab_home, at).red_min_per_day;
     let over_cap = mins > limit as f64;
@@ -607,9 +582,6 @@ impl Lander {
         }
     }
 
-    /// Fast pre-fetch red-cap gate (gen3 `land/lander.py:red_cap_halt`): returns the refusal reason when an ordinary
-    /// land (no `--fix`) is certain to halt before any git/fetch work, or `None` when under cap, UNKNOWN, another
-    /// main, unowned, or every owned episode carries a native cure witness in `lands.jsonl` (deferring to `on_main`).
     pub fn red_cap_halt(&self, root: &Path, row: Option<&mut Map<String, Value>>) -> Option<String> {
         crate::land::git::with_env(&self.git_env, || self.red_cap_halt_inner(root, row))
     }
@@ -622,9 +594,6 @@ impl Lander {
         let Ok(Some(state)) = keeper else {
             return None;
         };
-        // The same owners red_cap_check reads (gen3 land/reads.py red_episodes + claim_owners): the OPEN episodes plus the
-        // one a published RED owes, a seatless one owned by the holder of a live cure-lane lease. A seat-only read here
-        // disagreed with the check: a red owned through its cure lane halted nothing on this fast path.
         let owned = super::redread::claim_owners(&open_red_episodes(&state), self, Some(root));
         if owned.is_empty() || cureproof::witnessed(&self.state_dir(root), &owned) {
             return None;
@@ -644,16 +613,9 @@ impl Lander {
         Some(cap_stop(&why, &owned, None).why)
     }
 
-    /// gen3 `land/pushtrain.py:hold` (RED CAP FIRST, 82669d1a2325): the land this halt refuses queues its tip HELD instead
-    /// of ending, so the seat does not run `fleet land --apply` again by hand once the cap opens. The slot is a file in the
-    /// project's land state dir: no process (`pid` null — the land that wrote it ends now), no receipt (it was never
-    /// proved, and it is not proved while held), and the cap's own words. A tip already held keeps its one slot and its
-    /// place. The resident driver reads it once the meter reads the cap open and boards it, running the gates this land
-    /// skipped, so its seat runs nothing again.
-    ///
     /// -> the slot's id. `None` when the slot could not be written: a held queue is a convenience, and a land the cap
     /// refuses is still refused when its ticket could not be queued, so the write's failure is a note, never a second refusal.
-    pub(crate) fn hold_at_red_cap(&self, root: &Path, tip: &str, lane: &str, why: &str) -> Option<String> {
+    pub(crate) fn hold_at_red_cap(&self, root: &Path, where_: &Path, tip: &str, lane: &str, why: &str) -> Option<String> {
         let dir = self.state_dir(root);
         let held_dir = dir.join(HELD_DIR);
         std::fs::create_dir_all(&held_dir).ok()?;
@@ -664,6 +626,7 @@ impl Lander {
             "id": id,
             "tip": tip,
             "lane": lane,
+            "where": realpath(where_).to_string_lossy(),
             "pid": Value::Null,
             "ts": now(),
             "receipt": Value::Null,
@@ -686,12 +649,11 @@ impl Lander {
         self.state_dir(root).join(HELD_DIR)
     }
 
-    /// The tips waiting in the held dir, oldest first: `(id, tip)`. A slot that will not parse is skipped, not fatal —
-    /// the reader of a convenience queue never fails the land that reads it.
-    fn held_slots(&self, root: &Path) -> Vec<(String, String)> {
+    /// The tips waiting in the held dir, oldest first: `(id, tip, where)`.
+    fn held_slots(&self, root: &Path) -> Vec<(String, String, String)> {
         let dir = self.held_dir(root);
         let Ok(entries) = std::fs::read_dir(&dir) else { return Vec::new() };
-        let mut slots: Vec<(f64, String, String)> = Vec::new();
+        let mut slots: Vec<(f64, String, String, String)> = Vec::new();
         for ent in entries.flatten() {
             let name = ent.file_name().to_string_lossy().into_owned();
             if !name.ends_with(".json") || name.starts_with('.') {
@@ -706,22 +668,20 @@ impl Lander {
             if id.is_empty() || tip.is_empty() {
                 continue;
             }
+            let where_ = doc.get("where").and_then(Value::as_str).unwrap_or_default().to_owned();
             let ts = doc.get("ts").and_then(Value::as_f64).unwrap_or_default();
-            slots.push((ts, id, tip));
+            slots.push((ts, id, tip, where_));
         }
         slots.sort_by(|a, b| a.0.total_cmp(&b.0));
-        slots.into_iter().map(|(_, id, tip)| (id, tip)).collect()
+        slots.into_iter().map(|(_, id, tip, where_)| (id, tip, where_)).collect()
     }
 
-    /// What the held queue is holding, said to the land that found the cap open: gen3 82669d1a2325 holds a refused land
-    /// for the driver, and a driver that never says so leaves the seat wondering whether its tip was lost. -> the lines
-    /// for the land's notes, empty when nothing is held.
     pub fn announce_held(&self, root: &Path, out: &mut super::Answer) {
         let slots = self.held_slots(root);
         if slots.is_empty() {
             return;
         }
-        let ids: Vec<&str> = slots.iter().map(|(id, _)| id.as_str()).collect();
+        let ids: Vec<&str> = slots.iter().map(|(id, _, _)| id.as_str()).collect();
         out.notes.push(format!(
             "fleet land: {} tip(s) held at the red cap are waiting for the cap to open: {}",
             slots.len(),
@@ -729,9 +689,51 @@ impl Lander {
         ));
     }
 
-    /// Check the red-cap meter verdict, ask the resolved lead once on UNKNOWN/blind/unowned states, and halt
-    /// ordinary lands on an owned breached episode unless every episode has a witnessed cure on fetched main
-    /// disjoint from this candidate's files (gen3 `land/lander.py:_red_cap`).
+    pub(crate) fn board_held(&self, root: &Path, out: &mut super::Answer) {
+        let slots = self.held_slots(root);
+        for (id, tip, where_) in slots {
+            // A slot whose checkout no longer reads, or whose tip no longer reads, leaves the queue with its words: the
+            // board cannot run from a checkout that is gone, and a tip the trunk holds is already landed.
+            let checkout = PathBuf::from(&where_);
+            if !checkout.is_dir() {
+                let _ = self.drop_held_slot(root, &id);
+                out.notes.push(format!(
+                    "fleet land: the held ticket {id} ({tip}) cannot board: its checkout {} no longer reads, so it leaves the queue",
+                    where_
+                ));
+                continue;
+            }
+            let repo = self.repo(&super::checkout_root(&checkout).unwrap_or_else(|| checkout.clone()));
+            match repo.resolve_commit(&format!("{tip}^{{commit}}")) {
+                Ok(Some(oid)) if super::is_oid(&oid) && oid == tip => {}
+                _ => {
+                    let _ = self.drop_held_slot(root, &id);
+                    out.notes.push(format!(
+                        "fleet land: the held ticket {id} ({tip}) cannot board: its tip no longer reads in {}, so it leaves the queue",
+                        checkout.display()
+                    ));
+                    continue;
+                }
+            }
+            let lane = current_branch(&checkout).unwrap_or_else(|| super::short(&tip).to_owned());
+            let _ = self.drop_held_slot(root, &id);
+            out.notes.push(format!(
+                "fleet land: the red cap opened; boarding the held ticket {id} ({lane} at {tip}) from {}",
+                checkout.display()
+            ));
+            let req = super::Request { where_: &checkout, apply: true, seat: None };
+            let answer = self.land(&req);
+            out.notes.extend(answer.notes);
+        }
+    }
+
+    /// Remove a held slot after its ticket has been boarded or dropped. A slot that is already gone is not a fault: the
+    /// board reads the queue, not the file's continued existence.
+    fn drop_held_slot(&self, root: &Path, id: &str) -> Result<(), String> {
+        let path = self.held_dir(root).join(format!("{id}.json"));
+        std::fs::remove_file(&path).map_err(|e| format!("{} did not remove: {e}", path.display()))
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(super) fn red_cap_check(
         &self,
@@ -787,9 +789,6 @@ impl Lander {
                         Ok(())
                     }
                     Ok(state) => {
-                        // gen3 land/reads.py red_episodes + claim_owners (lane/gen5-cure-owns-red-1206-r1): the OPEN episodes plus the one a
-                        // published RED owes while no attribution pass has journalled it yet; a seatless episode is owned by the holder of a
-                        // LIVE fab work lease on its cure claim (lander/redread.rs).
                         let open = open_red_episodes(&state);
                         let owned = super::redread::claim_owners(&open, self, Some(root));
                         if open.is_empty() {
@@ -880,9 +879,6 @@ impl Lander {
         }
     }
 
-    /// After-land task attach (`landed:`): resolves the task from `branch.<lane>.fabTask` or the lane name,
-    /// stamps `landed` via duty 8's `TaskDoor` when `go_live` is declared, and posts ONE keyed `[ACT]` notice
-    /// latched in `go-live-noticed` (gen3 `land/landed.py:after_land`). Report-only: never fails a landed push.
     pub(super) fn after_land_task_attach(
         &self,
         where_: &Path,
@@ -1043,7 +1039,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn clock_day_hm_matches_gen3_utc_format() {
+    fn clock_day_hm_matches_prior_utc_format() {
         // 2025-11-24 16:00:00 UTC -> "11-24 16:00Z"
         assert_eq!(clock_day_hm(1764000000.0), "11-24 16:00Z");
     }

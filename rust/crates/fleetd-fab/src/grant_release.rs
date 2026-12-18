@@ -1,9 +1,8 @@
 //! Elastic grant-release round, count-free `PASSED OVER:` queue reasons, and
 //! `hub_port_preview` / `PLACEMENT_UNSATISFIABLE` placement wait handling.
-//!
-//! Gen3 sources: `fabd/engine.py`, `fabd/resourceuse.py`, `fabd/policy.py`,
-//! `fabd/client.py`, `fabd/server.py`, `fabd/transport.py`.
 
+use serde_json::Value;
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 
 pub const RESERVE_CLASSES: &[&str] = &["land", "keeper", "gate-authority"];
@@ -14,6 +13,10 @@ pub const DEFAULT_GRANT_RELEASE_INTERVAL_S: u64 = 60;
 pub const DEFAULT_GRANT_RELEASE_MARGIN: f64 = 1.25;
 pub const DEFAULT_GRANT_RELEASE_FLOOR_CORES: u32 = 1;
 pub const DEFAULT_GRANT_RELEASE_GROW_SHARE: f64 = 1.0;
+/// job.grant_release_grow_min_factor: a GROW gives at least this many times the claim it grows from.
+pub const DEFAULT_GRANT_RELEASE_GROW_MIN_FACTOR: f64 = 2.0;
+/// The policy key of `GrantReleasePolicy::grant_release_grow_min_factor`.
+pub const POLICY_KEY_GRANT_RELEASE_GROW_MIN_FACTOR: &str = "job.grant_release_grow_min_factor";
 pub const DEFAULT_GRANT_RELEASE_RESERVE: bool = true;
 pub const DEFAULT_LEARNED_CLAIM_FRESH_S: f64 = 900.0;
 pub const DEFAULT_HUB_PORT_PLACE_WAIT_S: u64 = 1800;
@@ -29,15 +32,20 @@ pub const POLICY_KEY_HUB_PORT_PLACE_WAIT_S: &str = "client.hub_port_place_wait_s
 pub struct GrantReleasePolicy {
     pub busy_window_s: u64, pub busy_window_fab_s: u64, pub grant_release_interval_s: u64,
     pub grant_release_margin: f64, pub grant_release_floor_cores: u32, pub grant_release_grow_share: f64,
+    /// job.grant_release_grow_min_factor (1 to 4, default 2): the least jump of a GROW, as a factor of the claim it
+    /// grows from. A GROW goes to max(ceil(newest reading x job.grant_release_margin), ceil(claim x this)), then no
+    /// further than its ceiling (`grow_ceiling`) and the free cores. 1: no forced jump, the reading alone decides; 2: a
+    /// reading at its claim doubles it.
+    pub grant_release_grow_min_factor: f64,
     pub grant_release_reserve: bool, pub learned_claim_fresh_s: f64, pub push_proof_class: Option<String>,
     pub cores_min_share: BTreeMap<String, f64>, pub hub_port_place_wait_s: u64, pub gate_keeps_width: bool,
 }
 
-/// Settings the one resize round replaced (fab placement rebuild wave 2 E+G, 12-14), ignored in a policy file and refused
-/// by `config.set`: `job.idle_claim_window_s` (a waiting job's own reclaim: the round's contested shrink reads
-/// job.busy_window_fab_s), `job.grow_past_placed` (asks are ceilings: an elastic GROW always may reach its ask, a strict one
-/// its placed grant), `placement.exact_p0_yield_after_s` (an exact p0 ask reclaims as every outranking waiter does) and
-/// `node.pinned_drain_patience_s` (one pin patience, node.pin_patience_s).
+/// Settings the one resize round replaced, ignored in a policy file and refused by `config.set`:
+/// `job.idle_claim_window_s` (a waiting job's own reclaim: the round's contested shrink reads
+/// job.busy_window_fab_s), `job.grow_past_placed` (asks are ceilings: an elastic GROW always may reach its ask, a
+/// strict one its placed grant), `placement.exact_p0_yield_after_s` (an exact p0 ask reclaims as every outranking
+/// waiter does) and `node.pinned_drain_patience_s` (one pin patience, node.pin_patience_s).
 pub fn retired(key: &str) -> bool {
     matches!(key, "job.idle_claim_window_s" | "job.grow_past_placed" | "placement.exact_p0_yield_after_s" | "node.pinned_drain_patience_s")
 }
@@ -48,6 +56,7 @@ impl Default for GrantReleasePolicy {
             busy_window_s: DEFAULT_BUSY_WINDOW_S, busy_window_fab_s: DEFAULT_BUSY_WINDOW_FAB_S,
             grant_release_interval_s: DEFAULT_GRANT_RELEASE_INTERVAL_S, grant_release_margin: DEFAULT_GRANT_RELEASE_MARGIN,
             grant_release_floor_cores: DEFAULT_GRANT_RELEASE_FLOOR_CORES, grant_release_grow_share: DEFAULT_GRANT_RELEASE_GROW_SHARE,
+            grant_release_grow_min_factor: DEFAULT_GRANT_RELEASE_GROW_MIN_FACTOR,
             grant_release_reserve: DEFAULT_GRANT_RELEASE_RESERVE, learned_claim_fresh_s: DEFAULT_LEARNED_CLAIM_FRESH_S,
             push_proof_class: Some(DEFAULT_PUSH_PROOF_CLASS.to_string()),
             cores_min_share: BTreeMap::from([("land".into(), 0.0), ("keeper".into(), 0.0), ("gate-authority".into(), 0.0), ("bulk".into(), 0.25)]),
@@ -57,6 +66,53 @@ impl Default for GrantReleasePolicy {
 }
 
 fn finite_in(v: f64, lo: f64, hi: f64) -> bool { v.is_finite() && (lo..=hi).contains(&v) }
+
+/// The settings `GrantReleasePolicy` holds. Each is read live: a `config.set` of one lays over fabd's policy file
+/// at the next read (`effective_policy`), as crate::gate_calm's keys do, so an admin's tweak moves the next grant
+/// round with no restart.
+pub(crate) fn live_key(k: &str) -> bool {
+    matches!(k, "placement.gate_keeps_width" | "job.grant_release_reserve" | "job.busy_window_s" | "job.busy_window_fab_s"
+        | "job.grant_release_interval_s" | "job.grant_release_margin" | "job.grant_release_floor_cores" | "job.grant_release_grow_share"
+        | POLICY_KEY_GRANT_RELEASE_GROW_MIN_FACTOR | "placement.learned_claim_fresh_s" | POLICY_KEY_HUB_PORT_PLACE_WAIT_S | DOOR_SETTING_HUB_PORT_PLACE_WAIT_S)
+}
+
+/// One setting of `live_key` into `policy`, judged as fabd's policy file and a live `config.set` both are: a value the
+/// round cannot use is refused, never kept and dropped at each read. Ok(false): not a grant setting.
+pub fn apply_policy_entry(policy: &mut GrantReleasePolicy, k: &str, v: &Value) -> Result<bool, String> {
+    // Accept 2.0 like 2, but never truncate (0.5 would disable rounds) or saturate at 2^64.
+    let whole = |v: &Value| v.as_u64().or_else(|| v.as_f64()
+        .filter(|f| (0.0..u64::MAX as f64).contains(f) && f.fract() == 0.0).map(|f| f as u64));
+    let flag = |v: &Value| v.as_bool().ok_or_else(|| format!("policy.{k} must be true or false"));
+    match k {
+        "placement.gate_keeps_width" => policy.gate_keeps_width = flag(v)?,
+        "job.grant_release_reserve" => policy.grant_release_reserve = flag(v)?,
+        "job.busy_window_s" => policy.busy_window_s = whole(v).filter(|n| *n >= 1).ok_or_else(|| format!("policy.{k} must be a whole number of seconds >= 1"))?,
+        "job.busy_window_fab_s" => policy.busy_window_fab_s = whole(v).filter(|n| *n >= 1).ok_or_else(|| format!("policy.{k} must be a whole number of seconds >= 1"))?,
+        "job.grant_release_interval_s" => policy.grant_release_interval_s = whole(v).ok_or_else(|| format!("policy.{k} must be a whole number of seconds (0: no grant round)"))?,
+        "job.grant_release_margin" => policy.grant_release_margin = v.as_f64().filter(|f| finite_in(*f, 1.0, 4.0)).ok_or_else(|| format!("policy.{k} must be a number from 1 to 4"))?,
+        "job.grant_release_floor_cores" => policy.grant_release_floor_cores = whole(v).and_then(|n| u32::try_from(n).ok()).filter(|n| *n >= 1).ok_or_else(|| format!("policy.{k} must be a whole number of cores >= 1"))?,
+        "job.grant_release_grow_share" => policy.grant_release_grow_share = v.as_f64().filter(|f| f.is_finite() && *f > 0.0 && *f <= 4.0).ok_or_else(|| format!("policy.{k} must be above 0 and at most 4"))?,
+        POLICY_KEY_GRANT_RELEASE_GROW_MIN_FACTOR => policy.grant_release_grow_min_factor = v.as_f64().filter(|f| valid_grow_min_factor(*f)).ok_or_else(|| GROW_MIN_FACTOR_RULE.to_owned())?,
+        "placement.learned_claim_fresh_s" => policy.learned_claim_fresh_s = v.as_f64().filter(|f| f.is_finite() && *f >= 1.0).ok_or_else(|| format!("policy.{k} must be at least 1"))?,
+        POLICY_KEY_HUB_PORT_PLACE_WAIT_S | DOOR_SETTING_HUB_PORT_PLACE_WAIT_S => policy.hub_port_place_wait_s = whole(v).ok_or_else(|| format!("policy.{k} must be a whole number of seconds"))?,
+        _ => return Ok(false),
+    }
+    Ok(true)
+}
+
+/// fabd's policy file (`base`) with each live `config.set` of a `live_key` laid over it: what every reader of the grant
+/// policy reads (JobEngine::grant_policy). Borrowed when no grant setting was set live.
+pub fn effective_policy<'a>(base: &'a GrantReleasePolicy, settings: &BTreeMap<String, Value>) -> Cow<'a, GrantReleasePolicy> {
+    let mut live = settings.iter().filter(|(k, _)| live_key(k)).peekable();
+    if live.peek().is_none() { return Cow::Borrowed(base); }
+    let mut policy = base.clone();
+    // config.set refused every value apply_policy_entry refuses, so none is dropped here.
+    for (k, v) in live { let _ = apply_policy_entry(&mut policy, k, v); }
+    Cow::Owned(policy)
+}
+/// What a policy file or a live `config.set` of job.grant_release_grow_min_factor must hold.
+pub const GROW_MIN_FACTOR_RULE: &str = "policy.job.grant_release_grow_min_factor must be a number from 1 to 4";
+pub fn valid_grow_min_factor(v: f64) -> bool { finite_in(v, 1.0, 4.0) }
 fn ask_cores(ask: &CoreAsk) -> u32 { (ask.cpu_millicores / 1000).max(1) as u32 }
 fn held_cores(state: &RunningJobGrantState) -> u32 { state.granted.unwrap_or_else(|| ask_cores(&state.ask)) }
 fn ceil_cores(v: f64, floor: u32) -> u32 { ((v - 1e-9).ceil() as i64).max(i64::from(floor)) as u32 }
@@ -69,6 +125,7 @@ impl GrantReleasePolicy {
             (self.grant_release_floor_cores >= 1, "policy.job.grant_release_floor_cores must be at least 1"),
             (finite_in(self.grant_release_margin, 1.0, 4.0), "policy.job.grant_release_margin must be a number from 1 to 4"),
             (self.grant_release_grow_share.is_finite() && self.grant_release_grow_share > 0.0 && self.grant_release_grow_share <= 4.0, "policy.job.grant_release_grow_share must be above 0 and at most 4"),
+            (valid_grow_min_factor(self.grant_release_grow_min_factor), GROW_MIN_FACTOR_RULE),
             (self.learned_claim_fresh_s.is_finite() && self.learned_claim_fresh_s >= 0.0, "policy.placement.learned_claim_fresh_s must be >= 0"),
             (self.cores_min_share.contains_key("bulk") && self.cores_min_share.values().all(|&v| finite_in(v, 0.0, 1.0)), "policy.fab.cores_min_share must map classes to 0..=1 and name bulk"),
         ];
@@ -221,15 +278,6 @@ pub fn claimed_cores(state: &RunningJobGrantState, moment_s: f64) -> f64 {
     }
 }
 
-/// The least a running job's grant may be moved to, or None when no move may touch it (gen3 `fabd/engine.py:grant_move`):
-/// an exact ask, a size a principal set (`grant_by`), one the meter cannot read, and fab's own sizes while
-/// job.grant_release_reserve is off. A seat's stated least is where it may start, not a floor (gen3 11-24: `--cores 12:16`
-/// held 12 through runs using under 1), so a seat's is 0; fab's own sizes keep their initial grant (placement.gate_keeps_width; off: stated least): a
-/// reserve class's (land, keeper, gate-authority, the push proof) and a gate declaration's (`is_gate`: the job record's
-/// `gate` block, gen3 doc["gate"]). A seat's `fab gate` run is a seat's ask (gen3 seat_ask; 11-22 seats' 16:16 gate jobs
-/// used 2 to 6): its least holds only under `--strict WHY`, which `fab gate` sends with or without `--host`. A strict ask keeps its least too: `--strict WHY` declares the need (12-11 17:42Z: a strict
-/// `--cores 10:16` batch gate read 0.49 cores of p90 between its legs' bursts and was shrunk to 1, and the cores
-/// its next burst needed were placed to other work).
 pub fn movable_least(state: &RunningJobGrantState, policy: &GrantReleasePolicy) -> Option<u32> {
     let (span, seat) = (core_range(&state.ask, policy)?, seat_ask(&state.ask, policy));
     if state.grant_by.is_some() || !(seat || policy.grant_release_reserve) || state.unmetered.iter().any(|m| !(m == "docker" && state.docker_metered)) { return None; }
@@ -257,11 +305,6 @@ impl IdleClaim {
     pub fn idle(&self) -> u32 { self.held.saturating_sub(self.target) }
 }
 
-/// What a running job's readings say it holds idle (the reclaimable count in fab-holders, 60baeea4a4: granted less
-/// max(least, ceil(used x margin))): None before its readings span job.busy_window_fab_s, when its newest one is
-/// staler than placement.learned_claim_fresh_s or a gap in them is, when no move may touch it (`movable_least`), or when
-/// it uses what it holds. Read over its own readings from their first, not a p90: a waiting job takes only cores the
-/// window shows idle throughout, and its newest reading counts in full.
 pub fn idle_claim(state: &RunningJobGrantState, samples: &[CpuSample], now_s: f64, policy: &GrantReleasePolicy) -> Option<IdleClaim> {
     if samples.len() < 2 { return None; }
     let least = movable_least(state, policy)?;
@@ -285,13 +328,7 @@ pub fn protected_width(state: &RunningJobGrantState, policy: &GrantReleasePolicy
 /// The grant placed with a running job: what it started on, never moved after (`move_claim`).
 pub fn placed_cores(state: &RunningJobGrantState) -> u32 { state.claim_placed.unwrap_or_else(|| held_cores(state)) }
 
-/// The most a GROW gives a running job. gen3 (fabd/engine.py grant_move, claim_ceiling): the claim it was placed with, or
-/// its own release's lower one, so a job placed on 1 core of 64 held 1 for its whole run. gen5 (DECISIONS 12-11; one
-/// rule since wave 2 E, 12-14): asks are ceilings and a job gets min(ceiling, the free cores), so an elastic job's GROW
-/// may pass its placed grant up to its ask (12-11: job_eb07951e75011efd25b6ad4f ran 40 min on 1 core of 64 with cores
-/// free). Its own release still bounds it (`claim_ceiling`), and a strict ask keeps gen3's ceiling: it declared its size.
-/// The engine clamps every grow to its node's claim room. A job cannot grow past placement while an equal or higher
-/// priority job waits for cores there, nor at all where an outranking waiter is reclaiming (`JobEngine::run_grant_release_round`).
+/// The most a GROW gives a running job.
 pub fn grow_ceiling(state: &RunningJobGrantState) -> u32 {
     let ask = ask_cores(&state.ask);
     match state.claim_ceiling {
@@ -301,13 +338,6 @@ pub fn grow_ceiling(state: &RunningJobGrantState) -> u32 {
     }
 }
 
-/// Decides a single running job's elastic GROW or SHRINK move (`fabd/engine.py:grant_move`): the one resize rule (fab
-/// placement rebuild wave 2 E, 12-14). It grows to use, and shrinks what its readings show idle: over its own window
-/// (job.busy_window_s for a seat's ask, job.busy_window_fab_s for fab's sizes) when nobody waits, and at once over the
-/// shorter job.busy_window_fab_s when `contested` names a job no less urgent waiting for cores on its node (`idle_claim`:
-/// idle throughout that window, its newest reading counted in full; 12-11 17:28Z one node held 124 claimed cores with 8
-/// busy while 9 jobs waited up to 41 min, each holder a cargo test that ends inside the 300 s window). A waiter that
-/// outranks it may take more (its least): `JobEngine::outranked_room`.
 pub fn grant_move(state: &RunningJobGrantState, samples: &[CpuSample], moment_s: f64, now_mono_s: f64, last: Option<LastGrantMove>, policy: &GrantReleasePolicy, contested: Option<&str>) -> Option<GrantMove> {
     let (seat, least) = (seat_ask(&state.ask, policy), movable_least(state, policy)?);
     let (margin, interval) = (policy.grant_release_margin, policy.grant_release_interval_s as f64);
@@ -315,8 +345,12 @@ pub fn grant_move(state: &RunningJobGrantState, samples: &[CpuSample], moment_s:
     let ceiling = grow_ceiling(state);
     if last.is_some_and(|p| !p.ok && (now_mono_s - p.at_mono_s) < interval) { return None; }
     if let Some(rate) = (claim < ceiling).then(|| latest_rate(samples)).flatten().filter(|&r| r >= policy.grant_release_grow_share * claim as f64) {
-        let cores = ((rate * margin).ceil() as u32).max(claim.saturating_mul(2)).min(ceiling);
-        return Some(GrantMove { cores, direction: GrantDirection::Grow, why: format!("used {rate:.2} of its {claim}-core claim in its last reading") });
+        let least_jump = ceil_cores(f64::from(claim) * policy.grant_release_grow_min_factor, 0);
+        let cores = ((rate * margin).ceil() as u32).max(least_jump).min(ceiling);
+        // At factor 1 the reading can already fit. A no-op would restart the post-grow shrink window.
+        if cores > claim {
+            return Some(GrantMove { cores, direction: GrantDirection::Grow, why: format!("used {rate:.2} of its {claim}-core claim in its last reading") });
+        }
     }
     if let Some(waiter) = contested {
         if let Some(ic) = idle_claim(state, samples, moment_s, policy) {
@@ -334,7 +368,6 @@ pub fn grant_move(state: &RunningJobGrantState, samples: &[CpuSample], moment_s:
     Some(GrantMove { cores, direction: GrantDirection::Shrink, why: format!("p90 {p90:.2} cores over its last {window}s, margin {margin}, floor {floor}{suffix}") })
 }
 
-/// Dispatch pass-over cause carrying only policy caps, never live counts (`447d622d30b5`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PassOverCause {
     MaxInflight { limit: usize }, MaxInflightPerProject { limit: usize },
@@ -365,7 +398,6 @@ pub fn should_write_pass_over(existing_last_reason: Option<&str>, new_reason: &s
     existing_last_reason.is_none_or(|existing| existing.starts_with(PASSED_OVER) && existing != new_reason)
 }
 
-/// Server-side placement failure kinds for `--hub-port` dry-run preview (`7b864c64f8c6`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PreviewPlaceError { Unsatisfiable(String), NoNodeNow(String), NodeUnreachable(String) }
 
@@ -386,7 +418,6 @@ pub fn door_hub_port_place_wait_s(gateway: &BTreeMap<String, u64>) -> u64 {
     gateway.get(DOOR_SETTING_HUB_PORT_PLACE_WAIT_S).copied().unwrap_or(DEFAULT_HUB_PORT_PLACE_WAIT_S)
 }
 
-/// Dry-run placement preview loop for `--hub-port` jobs (`7b864c64f8c6`, `44e3722b9875`).
 pub fn hub_port_preview<FProbe, FNow, FSleep, FErr>(gateway: &BTreeMap<String, u64>, wall_ms: Option<u64>, quiet: bool, mut probe: FProbe, mut now_mono_s: FNow, mut sleep_s: FSleep, mut on_err: FErr) -> Result<PreviewAnswer, PreviewRefusal>
 where FProbe: FnMut() -> Result<PreviewAnswer, PreviewRefusal>, FNow: FnMut() -> f64, FSleep: FnMut(u64), FErr: FnMut(&str) {
     let (bound_s, named) = match wall_ms.filter(|&ms| ms > 0) {

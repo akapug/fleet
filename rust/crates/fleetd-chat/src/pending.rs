@@ -1,8 +1,3 @@
-//! gen3's sender view of its own outbound rows (fleetd/chatread/pendingview.py pending, consume_state, render_pending; the
-//! owed ledger's rule, owedindex.py _owed_to and _ledger with classify.py Said; ack.py withdraw and expire_older). The
-//! incremental owed index (`crate::owedindex`) folds only newly appended bytes per room (`O(change)`) and reads only the
-//! surviving owed rows by byte span: a row addressed to a seat is owed until that seat acks it, replies to it, or writes
-//! a later row naming its sender.
 
 use crate::address;
 use crate::names::{canonical, clip, recipient_matches, seat_label};
@@ -54,7 +49,6 @@ fn get<'a>(row: &'a Row, k: &str) -> &'a str {
     row.get(k).and_then(Value::as_str).unwrap_or("")
 }
 
-/// gen3 pendingview.epoch: pk.strict_ts_epoch on a row's ts (a stamp it cannot read is None).
 pub fn epoch(ts: Option<&Value>) -> Option<i64> {
     ts.and_then(Value::as_str).and_then(fleetd_infra::time::strict_ts_epoch).map(|e| e as i64)
 }
@@ -67,15 +61,30 @@ pub(crate) fn commit_key(row: &Row) -> Option<i128> {
     epoch(row.get("ts")).map(|e| e as i128 * 1_000_000_000)
 }
 
+/// A missing stamp is legacy name-based settlement. An empty stamp is positive
+/// evidence that this post answers no shown asks. Both replay paths use this rule.
+pub(crate) fn exact_answers(ids: &mut BTreeSet<String>, shown: Option<&Value>) -> bool {
+    let Some(shown) = shown else { return false };
+    if !ids.is_empty() { return true; }
+    if let Some(rows) = shown.as_array() {
+        ids.extend(rows.iter().filter_map(Value::as_str).filter(|s| !s.is_empty()).map(str::to_owned));
+    }
+    true
+}
+
 /// classify.answer_of: (row ids it answers, folded names it answers).
-fn answer_of(row: &Row) -> (BTreeSet<String>, BTreeSet<String>) {
+pub(crate) fn answer_of(row: &Row) -> (BTreeSet<String>, BTreeSet<String>) {
     let mut ids: BTreeSet<String> = ack_ids(row).into_iter().collect();
-    // A sealed verdict tag's `re=` names the row it answers, as a reply_to does (task/13914).
     ids.extend(crate::tags::answer_ids(row.get("tagged")));
     if let Some(reply) = row.get("reply_to").filter(|v| truthy(Some(v))) {
         ids.insert(crate::render::py_str(reply));
         return (ids, BTreeSet::new());
     }
+    let shown = match row.get("ksig") {
+        Some(sig) => sig.get("shown_answers"),
+        None => row.get("shown_answers"),
+    };
+    if exact_answers(&mut ids, shown) { return (ids, BTreeSet::new()); }
     let text = text_of(row);
     let mut named = BTreeSet::new();
     if text.contains('@') {
@@ -1026,11 +1035,6 @@ thread_local! {
 }
 
 /// read.py ack_acts: a room's ack records in the shape of the ack rows they replace, or the fault that hid them.
-///
-/// The records are append-only (record) and a rotation replaces the file whole (crate::rotate_flush), so a call reads
-/// only the bytes appended since the last one (O(change); 12-06: gen3's chat-wait driver re-read every ack file whole per
-/// pass). The held offset is trusted only on the file it names: another inode, a shorter file, or a byte before the
-/// offset that is not the newline it stood past reads the file from its first byte again.
 pub fn ack_acts(store: &ChatStore, room: &str) -> (Vec<Row>, Option<String>) {
     #[cfg(test)]
     ACK_ACTS_CLONES.with(|c| c.set(c.get() + 1));
@@ -1871,11 +1875,6 @@ pub struct Act<'a> {
     pub evidence: Option<&'a [(String, String)]>,
 }
 
-/// `ack.py _record` line bytes: the outer object's keys in `serde_json::Map` (BTreeMap) order,
-/// the `evidence` object in the caller's flag order — Python's `json.dumps(row, ensure_ascii=False)`
-/// writes `dict(evidence)` in insertion order (gen3 335838c557). The line is spelled by the infra
-/// encoder (`pyjson::dumps_utf8`), which keeps each object's pair order and writes Python's compact
-/// `separators=(",", ":")` with ensure_ascii=False.
 pub fn encode(act: &Act<'_>) -> std::io::Result<Vec<u8>> {
     use fleetd_infra::pyjson::PyJson;
     let Act { seat, keys, state, session, note, evidence } = *act;
@@ -2077,7 +2076,7 @@ mod tests {
     }
 
     #[test]
-    fn durations_and_ages_read_as_gen3s() {
+    fn durations_and_ages_read_as_priors() {
         assert_eq!(parse_withdraw_duration("30m"), Some(1800.0));
         assert_eq!(parse_withdraw_duration("1.5h"), Some(5400.0));
         assert_eq!(parse_withdraw_duration("0d"), None);
@@ -2134,7 +2133,6 @@ mod tests {
         std::fs::write(root.join("settings.json"), "{}").unwrap();
         let store = ChatStore::new(&root, &root);
 
-        // Build a ~500 KB (~3000-line) ack file matching live hot25 fleet-rebuild ack shape.
         let ack_path = store.ack_path("room");
         let mut body = String::with_capacity(550_000);
         for i in 0..3_000u64 {

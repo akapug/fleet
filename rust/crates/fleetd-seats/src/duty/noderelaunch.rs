@@ -1,14 +1,13 @@
-//! A node seat's relaunch, both legs (gen3 fleetd/seats/noderelaunch.py over nodecensus.py `Reader.relaunch`, pin a760f49072).
-//!
-//! THE HUB'S LEG ([`hub`]): a seat whose record names another node is relaunched there, by that node's own relaunch owner,
-//! never on this box (lead 11-15 CA4: relaunching on the wrong node is a real side effect). The hub forwards the ask over
-//! the node's SSH alias, through the one node door a node's tmux pane host already takes (crate::host::alias_argv and
-//! alias_command: the alias and its normal known_hosts, `BatchMode`, stderr never kept), binding the session and cwd the
-//! hub's record holds, on its own `relaunch-<seat>` thread, and logs the node's typed answer: a receipt naming the seat's process before and after, or
-//! its refusal. No hub recipe, proxy identity, process manager, key or grant crosses this seam: the node runs `fleet seat
-//! relaunch --node-local` as its own login, and its relaunch owner admits it by its own `require_manage` and census. The
-//! binding words are assertions, never grants. The hub has already admitted its own caller (the asker holding
-//! seats.manage, or a kernel act such as the node return's) before anything is forwarded.
+//! THE HUB'S LEG ([`hub`]): a seat whose record names another node is relaunched there, by that node's own relaunch
+//! owner, never on this box. The hub forwards the ask over the node's SSH alias, through the one node door a node's
+//! tmux pane host already takes (crate::host::alias_argv and alias_command: the alias and its normal known_hosts,
+//! `BatchMode`, stderr never kept), binding the session and cwd the hub's record holds, on its own
+//! `relaunch-<seat>` thread, and logs the node's typed answer: a receipt naming the seat's process before and
+//! after, or its refusal. No hub recipe, proxy identity, process manager, key or grant crosses this seam: the node
+//! runs `fleet seat relaunch --node-local` as its own login, and its relaunch owner admits it by its own
+//! `require_manage` and census. The binding words are assertions, never grants. The hub has already admitted its
+//! own caller (the asker holding seats.manage, or a kernel act such as the node return's) before anything is
+//! forwarded.
 //!
 //! THE NODE'S LEG ([`receive`]): this box is the node. Its relaunch owner relaunches its own seat on the bound session and
 //! cwd, proves a new process birth by its own complete census, and answers the receipt. Every refusal is also said on
@@ -22,21 +21,16 @@ use super::*;
 use super::relaunch::Underway;
 use crate::host::{alias_argv, alias_command, AliasRefused, AliasRun};
 
-/// The binding words of the node wire (gen3 `WIRE`): assertions the node checks against its own record, never grants.
 pub(super) const WIRE: [&str; 2] = ["--node-session", "--node-cwd"];
 
-/// The relaunch's wait on its node: the node's whole relaunch (its drain, its `--now` exit, its start's proof) plus one
-/// node request (gen3 `Reader.relaunch`'s timeout, nodecensus.py:80-81), each key's shipped default where it does not read.
 const TIMEOUT_KEYS: [(&str, f64); 4] = [("seats.node_census_timeout_s", 2.0), ("seats.relaunch_drain_s", 600.0), ("seats.relaunch_now_exit_s", 60.0), ("seats.start_confirm_s", 20.0)];
 
-/// gen3 `procs.SESSION_ID` (procs.py:366): a lowercase uuid.
 pub(super) fn session_id(word: &str) -> bool {
     let parts: Vec<&str> = word.split('-').collect();
     parts.len() == 5
         && parts.iter().zip([8, 4, 4, 4, 12]).all(|(p, n)| p.len() == n && p.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)))
 }
 
-/// The (session, cwd) a seat's record binds its relaunch to (gen3 `_binding`): never a hub session or a guessed cwd.
 fn binding(record: &Map<String, Value>) -> Result<(String, String), &'static str> {
     let session = record.get("session").and_then(Value::as_str).filter(|s| session_id(s)).ok_or("recorded session UNKNOWN; no hub session fallback")?;
     let cwd = record.get("worktree").and_then(Value::as_str).filter(|c| Path::new(c).is_absolute() && !c.contains('\0')).ok_or("recorded cwd UNKNOWN")?;
@@ -47,19 +41,14 @@ fn refused(text: &str) -> CliAnswer {
     CliAnswer::refuse(1, format!("fleet seat relaunch: {text}"))
 }
 
-/// gen3 `json_answer`: the document, indented 2 with its keys sorted, one stdout line a line.
 pub(super) fn json_answer(doc: &Value) -> CliAnswer {
     CliAnswer::out(0, fleetd_infra::pyjson::dumps_value(doc, Some(2), true).split('\n').map(str::to_owned).collect())
 }
 
-/// The hub's leg (gen3 `hub`): forward `seat`'s relaunch to `node` on its own `relaunch-<seat>` thread and answer
-/// "queued" at once, every caller alike (gen3 noderelaunch.py:77-88): the node's answer goes to the seat's relaunch log, so
-/// a node slow to answer never holds a request or the seat waker's look (the node return starts each seat by this verb).
-/// `held` is the seat's one relaunch ([`SeatsDuty::hold_relaunch`]), kept to the forward's end.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn hub(duty: &SeatsDuty, call: &Call<'_>, seat: &str, record: &Map<String, Value>, node: &str, words: &[&str], flags: &BTreeMap<&str, &str>, bools: &BTreeSet<&str>, held: Option<Underway>) -> CliAnswer {
     if !super::seatset::node_alias(node) {
-        // CA4 (lead 11-15, STAYS-CLOSED): an unread node still refuses, naming the reader, the re-read and that it FAILED.
+        // CA4: an unread node still refuses, naming the reader, the re-read and that it FAILED.
         return refused(&format!("canonical node UNREAD (the reader FAILED, not a real hold) — the seat record's node (crate::census::remote_node) answered {} for seat {seat}; re-read with `fleet q seats` and `fleet seat show {seat}`, then relaunch. Nothing changed.", crate::pytext::py_repr(node)));
     }
     let (session, cwd) = match binding(record) { Ok(b) => b, Err(why) => return refused(why) };
@@ -106,14 +95,9 @@ fn as_caller<R>(caller: Option<&Value>, act: impl FnOnce(&Call<'_>) -> R) -> R {
 /// One planned forward: it owns exactly the binding it planned, never a later record, session or node.
 struct Forward { seat: String, node: String, session: String, cwd: String, extra: Vec<String>, record: Map<String, Value> }
 
-/// Why a forward did not come back with a receipt: the node's own typed refusal, or the failure's class (gen3 names the
-/// exception's type alone: the receipt names no secret, and a lost answer can mean the node acted).
 enum NodeErr { Refused(String), Failed(&'static str) }
 
 impl Forward {
-    /// The forward on its own thread (gen3 noderelaunch.py:77-88): the asker's authority and the planned binding are asked
-    /// again before any transport (a change is gen3's ValueError, "authority or node/session binding changed while
-    /// queued"), then the node is asked once; the seat is free again before its outcome is logged.
     fn run(self, duty: &SeatsDuty, caller: Option<&Value>, held: Option<Underway>) {
         let Forward { seat, .. } = &self;
         let denied = as_caller(caller, |call| require_manage(duty, call, "fleet seat relaunch", Some(seat)).is_err());
@@ -133,7 +117,6 @@ impl Forward {
         crate::wake::relaunch::append_log(&duty.state_root.join("seats"), seat, &said);
     }
 
-    /// gen3 `Reader.relaunch`: the node's native relaunch over its alias -> its receipt, checked to bind this ask.
     fn relaunch(&self, duty: &SeatsDuty) -> Result<Value, NodeErr> {
         use crate::host::Settings;
         let hs = DutyHostSettings { global: &duty.global_dir, state_root: &duty.state_root };
@@ -154,8 +137,6 @@ impl Forward {
         self.bound(&doc).then_some(doc).ok_or(NodeErr::Failed("ValueError"))
     }
 
-    /// The receipt binds exactly this ask (gen3 nodecensus.py:93-104): its seven keys, this node, seat, session and cwd,
-    /// rc 0, a process after (and before, unless the node's complete census proved none ran), and a new birth.
     fn bound(&self, doc: &Value) -> bool {
         let Some(map) = doc.as_object() else { return false };
         let keys: BTreeSet<&str> = map.keys().map(String::as_str).collect();
@@ -172,8 +153,6 @@ impl Forward {
     }
 }
 
-/// The node's typed refusal from a nonzero relaunch's stdout (gen3 nodecensus.py `_refusal`): exactly {"refused": str,
-/// "rc": int}, its text flattened to one printable line and cut at `seats.node_refusal_chars_max` characters.
 fn node_refusal(body: &[u8], chars: usize) -> Option<String> {
     let doc = fleetd_infra::json::decode_strict(body).ok()?;
     let map = doc.as_object()?;
@@ -183,9 +162,6 @@ fn node_refusal(body: &[u8], chars: usize) -> Option<String> {
     Some(crate::pytext::clip(&crate::pytext::one_line(&printable), chars))
 }
 
-/// A refusal on the node wire, also said on stdout as one {"refused": text, "rc": rc} object (gen3 `typed_refusal`): the
-/// SSH hop keeps no stderr, so the node's own refusal text is its typed answer; its rc stays nonzero and its stderr text
-/// stays as it was.
 pub(super) fn typed_refusal(answer: CliAnswer) -> CliAnswer {
     if answer.rc == 0 { return answer; }
     let said = if answer.notes.is_empty() { answer.lines.clone() } else { answer.notes.clone() };
@@ -193,15 +169,10 @@ pub(super) fn typed_refusal(answer: CliAnswer) -> CliAnswer {
     CliAnswer { lines: vec![line], notes: said, rc: answer.rc }
 }
 
-/// The node's leg (gen3 `receive`): the wire, typed.
 pub(super) fn receive(duty: &SeatsDuty, call: &Call<'_>, seat: &str, words: &[&str], flags: &BTreeMap<&str, &str>, bools: &BTreeSet<&str>) -> CliAnswer {
     typed_refusal(received(duty, call, seat, words, flags, bools))
 }
 
-/// What a seat runs on this node: a main's (pid, birth), [`None`] when a complete census proved no process of the seat
-/// runs (gen3 `ABSENT`, said on the wire as `"before": null`), or why it cannot say (gen3 `_local`). A dead seat has
-/// nothing to bind (11-27 01:05Z): zero rows on a census that read whole is a proof; a census that did not read, a child
-/// left without its main, or a live main whose session, home or birth does not read is never taken for one.
 fn local(duty: &SeatsDuty, seat: &str, bound: &(String, String)) -> Result<Option<(i32, u64)>, String> {
     let record = match duty.register().get_map(seat) {
         Ok(Some(r)) if crate::census::remote_node(&Value::Object(r.clone())).is_none() => r,
@@ -233,9 +204,6 @@ fn local(duty: &SeatsDuty, seat: &str, bound: &(String, String)) -> Result<Optio
     Ok(Some((row.pid, row.starttime)))
 }
 
-/// Whether `seat`'s turn has ended (gen3 `_drained`, verbs.py:4765-4795, and the IDLE/ERRORED read after it, 4281): a
-/// turn that does not read is no turn end, at once; a turn in flight is waited on, re-read each seats.node_drain_poll_s
-/// (gen3 slept on the hook record's inotify), up to seats.relaunch_drain_s; it ends between turns or errored.
 fn drained(duty: &SeatsDuty, seat: &str) -> bool {
     use crate::host::Settings;
     let hs = DutyHostSettings { global: &duty.global_dir, state_root: &duty.state_root };
@@ -270,7 +238,6 @@ fn received(duty: &SeatsDuty, call: &Call<'_>, seat: &str, words: &[&str], flags
     for (flag, value) in [("--why", why), ("--cwd", flags.get("--cwd").copied()), ("--first-turn", flags.get("--first-turn").copied()), ("--expect-pid", flags.get("--expect-pid").copied())] {
         if let Some(value) = value { args.extend([flag.to_owned(), value.to_owned()]); }
     }
-    // The seat's one relaunch, held from the census before to the census after (gen3's lifecycle lock).
     let Ok(_held) = duty.hold_relaunch(seat, call.caller_text("name").unwrap_or("caller")) else { return refused("destination lifecycle lock refused") };
     let before = match local(duty, seat, &bound) { Ok(b) => b, Err(why) => return refused(&why) };
     // The process an ask names, held before a turn end is waited on and again by the relaunch itself.
@@ -282,10 +249,6 @@ fn received(duty: &SeatsDuty, call: &Call<'_>, seat: &str, words: &[&str], flags
         args.retain(|w| w != "--now");
         if !args.iter().any(|w| w == "--no-drain") { args.insert(1, "--no-drain".to_owned()); }
     } else if !bools.contains("--now") && !bools.contains("--no-drain") {
-        // A LIVE SEAT'S DRAIN IS DONE HERE, never queued behind its turn (gen3 verbs.py:4279-4283 under `_node_local`): the
-        // wire observes its census before and after in this call, so it waits for the turn end within
-        // seats.relaunch_drain_s ([`drained`]) and then replaces the process now, stopping the old one first (gen3
-        // `_launch(stop_first=True)`), or refuses with nothing typed, queued or started.
         if !drained(duty, seat) { return refused("destination turn boundary UNKNOWN; nothing started"); }
         args.insert(1, "--no-drain".to_owned());
     }

@@ -1,11 +1,3 @@
-//! Native Rust naive-agent review of a clean-history export (`task/13808`).
-//!
-//! Replaces the missing Python `staging/naive_review.py` in gen5 staged releases so
-//! `fab release export follow run --timer` runs completely inside `fleetd` with zero
-//! Python processes and zero temporary `git clone` copies. Inspects `refs/heads/main`
-//! in the export bare repository directly via batched `git cat-file --batch` streaming,
-//! writes the board-compatible `naive-review.json` receipt (preserving any `owner`
-//! section), and mirrors it into the durable `bones.goal.receipts_dir` store when set.
 
 use super::follow::{is_hex40, receipt_main_sha, receipt_source_sha, sha_matches, ReviewOutcome};
 use super::{git_cmd_with_limits, read_git_tree, short_oid, stream_git_objects, ResourceLimits, PUBLIC_CARD_PATH};
@@ -157,6 +149,9 @@ pub(super) struct PublishedCut {
     export_main: String,
     export_tree: String,
     source_main: String,
+    /// The last public release's commit, which this one stands on. Absent for the first release, a root commit.
+    #[serde(default)]
+    export_parent: Option<String>,
 }
 
 impl PublishedCut {
@@ -165,6 +160,9 @@ impl PublishedCut {
         let cut: Self = serde_json::from_slice(&bytes).map_err(|e| format!("public-cut.json has no valid cut identity: {e}"))?;
         if cut.status != "written" || ![&cut.export_main, &cut.export_tree, &cut.source_main].into_iter().all(|s| is_hex40(s)) {
             return Err("public-cut.json must name a written cut with full export_main, export_tree, and source_main IDs".to_owned());
+        }
+        if cut.export_parent.as_deref().is_some_and(|p| !is_hex40(p)) {
+            return Err("public-cut.json's export_parent must be a full commit ID".to_owned());
         }
         Ok(cut)
     }
@@ -229,13 +227,17 @@ fn execute_native_review(
             (cut.source_main.clone(), true)
         }
     };
-    let mut is_parentless = false;
+    let on_top_of = match target {
+        ReviewTarget::Published(cut) => cut.export_parent.as_deref(),
+        ReviewTarget::Private(_) => None,
+    };
+    let mut parent_ok = false;
     if !public {
         let parents = git_cmd_with_limits(export_repo, &["rev-list", "--parents", "-n", "1", &main_sha], None, &[], limits)
             .map_err(|e| e.to_string())?;
         let parents_text = parents.out_text();
         let parent_tokens: Vec<&str> = parents_text.split_whitespace().collect();
-        is_parentless = parents.ok() && parent_tokens.len() == 1 && parent_tokens[0] == main_sha;
+        parent_ok = parents.ok() && parent_tokens.len() == 1 && parent_tokens[0] == main_sha;
     }
 
     // Do not follow a moving ref after binding the proof; read the immutable tree.
@@ -247,9 +249,7 @@ fn execute_native_review(
     let mut private_in_tree = false;
     if public { oids.insert(main_sha.clone()); }
     for (path, entry) in &by_path {
-        if public {
-            private_in_tree |= contains_source_id(path.as_bytes(), &source_sha) || entry.oid == source_sha;
-        }
+        private_in_tree |= contains_source_id(path.as_bytes(), &source_sha) || entry.oid == source_sha;
         shipped_paths.insert(path.clone());
         let mut cur = path.as_str();
         while let Some((dir, _)) = cur.rsplit_once('/') {
@@ -265,7 +265,6 @@ fn execute_native_review(
     let forms = home_leak_forms();
     let mut readme_text: Option<String> = None;
     let mut license_text: Option<String> = None;
-    let mut card_text: Option<String> = None;
     let mut front_bad = Vec::new();
     let mut other_bad = Vec::new();
     let mut leak_hits = Vec::new();
@@ -274,17 +273,17 @@ fn execute_native_review(
     stream_git_objects(export_repo, &oids, limits, |oid, kind, body| {
         if public && oid == main_sha && kind == "commit" {
             // A shallow checkout can hide parents in a rev-list, but not in the commit object.
-            is_parentless = body.split(|b| *b == b'\n').take_while(|line| !line.is_empty())
-                .all(|line| !line.starts_with(b"parent "));
+            parent_ok = body.split(|b| *b == b'\n').take_while(|line| !line.is_empty())
+                .filter_map(|line| line.strip_prefix(b"parent ")).eq(on_top_of.map(str::as_bytes));
             private_in_commit |= contains_source_id(&body, &source_sha);
         }
         if kind != "blob" { return; }
-        if public { private_in_tree |= contains_source_id(&body, &source_sha); }
+        private_in_tree |= contains_source_id(&body, &source_sha);
         let Some(paths) = oid_to_paths.get(oid) else { return };
         let is_binary = body[..body.len().min(8192)].contains(&0);
         let needs_text = !is_binary
             && paths.iter().any(|p| {
-                p == "README.md" || p == "LICENSE" || p == PUBLIC_CARD_PATH || p.ends_with(".md")
+                p == "README.md" || p == "LICENSE" || p.ends_with(".md")
                     || (!forms.is_empty() && is_text_path(p))
             });
         if !needs_text { return; }
@@ -292,7 +291,6 @@ fn execute_native_review(
         for rel in paths {
             if rel == "README.md" { readme_text = Some(text.as_ref().to_owned()); }
             if rel == "LICENSE" { license_text = Some(text.as_ref().to_owned()); }
-            if rel == PUBLIC_CARD_PATH { card_text = Some(text.as_ref().to_owned()); }
             if rel.ends_with(".md") {
                 scan_markdown_links(rel, &text, &shipped_paths, &shipped_dirs, &mut front_bad, &mut other_bad);
             }
@@ -308,12 +306,20 @@ fn execute_native_review(
     .map_err(|e| e.to_string())?;
 
     let mut checks = Vec::new();
-    checks.push(CheckRow::new(
-        "a: export commit on main is parentless",
-        is_parentless,
-        true,
-        if is_parentless { "root commit (0 parents)" } else { "commit has parent history" },
-    ));
+    checks.push(match on_top_of {
+        None => CheckRow::new(
+            "a: export commit on main is parentless",
+            parent_ok,
+            true,
+            if parent_ok { "root commit (0 parents)" } else { "commit has parent history" },
+        ),
+        Some(last) => CheckRow::new(
+            "a: the release is one commit on top of the last one",
+            parent_ok,
+            true,
+            format!("{} {last}", if parent_ok { "its one parent is" } else { "its parent is not, or not alone," }),
+        ),
+    });
     match readme_text.as_deref() {
         None => checks.push(CheckRow::new("a: README.md ships with opening description and command block", false, true, "missing README.md")),
         Some(text) => {
@@ -333,27 +339,20 @@ fn execute_native_review(
             ));
         }
     }
-    if public {
-        let card_ships = shipped_paths.iter().any(|p| p.split('/').any(|name| name == PUBLIC_CARD_PATH));
-        checks.push(CheckRow::new("b: WHAT-GOES-PUBLIC.md does not ship", !card_ships, true,
-            if card_ships { "private export card is present" } else { "private export card is absent" }));
-        let detail = match (private_in_commit, private_in_tree) {
-            (true, true) => "private source ID in the export commit and shipped tree",
-            (true, false) => "private provenance in the export commit",
-            (false, true) => "private source ID in the shipped tree",
-            (false, false) => "no private source ID in the export commit or shipped tree",
-        };
-        checks.push(CheckRow::new("b: no private source commit ID ships", !private_in_commit && !private_in_tree, true, detail));
-    } else {
-        let short_src = short_oid(&source_sha);
-        let card_ok = card_text.as_deref().is_some_and(|c| c.contains(short_src));
-        checks.push(CheckRow::new(
-            "b: WHAT-GOES-PUBLIC.md ships and names this source",
-            card_ok,
-            true,
-            if card_ok { format!("names source {short_src}") } else { format!("missing or does not name {short_src}") },
-        ));
-    }
+    // The public copy is made from the export commit's tree, so the tree itself must carry no
+    // private provenance for either review target. The commit object's own message is scanned only
+    // for a published cut: the export commit is private bookkeeping whose message names the source,
+    // while the published commit is re-made with a message that must not.
+    let card_ships = shipped_paths.iter().any(|p| p.split('/').any(|name| name == PUBLIC_CARD_PATH));
+    checks.push(CheckRow::new("b: WHAT-GOES-PUBLIC.md does not ship", !card_ships, true,
+        if card_ships { "private export card is present" } else { "private export card is absent" }));
+    let detail = match (private_in_commit, private_in_tree) {
+        (true, true) => "private source ID in the export commit and shipped tree",
+        (true, false) => "private provenance in the export commit",
+        (false, true) => "private source ID in the shipped tree",
+        (false, false) => "no private source ID in the export commit or shipped tree",
+    };
+    checks.push(CheckRow::new("b: no private source commit ID ships", !private_in_commit && !private_in_tree, true, detail));
     checks.push(CheckRow::new(
         "c: every relative link in README.md and docs/ resolves in the export",
         front_bad.is_empty(),

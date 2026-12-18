@@ -3,18 +3,15 @@
 #
 #   sh scripts/install [--service]        from a source tree: builds it (needs Rust, Go and a C compiler)
 #   curl -fsSL <release>/install | sh     from a release page: downloads that release, already built
-#
-# Both put one release under ~/.fleet/_global/artifacts/fleet/runtime/releases/<commit>: the server (fleetd), Fab
-# (fabd), the command line (fleet/fab) and their rules and guides. Both then point live at it and print the lines
-# to add to your shell profile. A missing program is named before anything is written. Everything it writes is under
-# ~/.fleet and ~/.fab, except that --service also writes two systemd user units (fleet-fleetd-gen5.service,
-# fleet-fabd.service). Running it again changes nothing when that release is already staged and live.
 set -eu
 
 # Empty in a source tree. scripts/package-release fills these in the copy of this script it ships with a release, so
 # the copy installs exactly the release it was packed with: a download whose SHA-256 differs is refused.
 prebuilt_commit=''
 prebuilt_sha256=''
+prebuilt_sha256_linux_aarch64=''
+prebuilt_sha256_darwin_arm64=''
+prebuilt_sha256_darwin_x86_64=''
 prebuilt_url=''
 prebuilt_time=''   # of its commit, in seconds; fleet-upgrade reads it
 prebuilt_file='fleet-linux-x86_64.tar.gz'
@@ -23,38 +20,92 @@ prebuilt_file='fleet-linux-x86_64.tar.gz'
 main() {
 
 usage() {
-    printf '%s\n' 'usage: sh scripts/install [--service]' >&2
-    exit 2
+    script=scripts/install
+    if [ -n "$prebuilt_commit" ]; then script=install; fi
+    printf 'usage: sh %s [--service]\n' "$script"
 }
 service=0
 while [ "$#" -gt 0 ]; do
     case "$1" in
         --service) service=1; shift ;;
-        -h|--help) usage ;;
-        *) printf 'install: unknown argument: %s\n' "$1" >&2; usage ;;
+        -h|--help) usage; exit 0 ;;
+        *) printf 'install: unknown argument: %s\n' "$1" >&2; usage >&2; exit 2 ;;
     esac
 done
 
 here=$(dirname -- "$0")
 home=$HOME
+os=$(uname -s)
+arch=$(uname -m)
+if [ "$service" = 1 ] && [ "$os" = 'Darwin' ]; then
+    printf 'install: --service writes Linux systemd user units, which are not available on macOS; run without --service and start fleetd in its own terminal; nothing was changed\n' >&2
+    exit 1
+fi
 runtime="$home/.fleet/_global/artifacts/fleet/runtime"
 profile_root_line='export FLEET_ARTIFACT_ROOT="$HOME/.fleet/_global/artifacts/fleet/runtime"'
 profile_path_line='export PATH="$FLEET_ARTIFACT_ROOT/live/entry-points:$FLEET_ARTIFACT_ROOT/live/bin:$PATH"'
 profile_key_line='export FLEETD_KEY_FILE="$HOME/.fleet/_global/fleetd-front/admin-key.json"'
 
+is_prebuilt=0
+if [ -n "$prebuilt_commit" ] || [ -n "$prebuilt_sha256" ] || [ -n "$prebuilt_sha256_linux_aarch64" ] || [ -n "$prebuilt_sha256_darwin_arm64" ] || [ -n "$prebuilt_sha256_darwin_x86_64" ]; then
+    is_prebuilt=1
+fi
+
 # 1. Tools: every one named when missing, before anything is built or written.
 missing=""
+sha256_cmd=""
+target_sha256=""
 have() { command -v "$1" >/dev/null 2>&1; }
 have git || missing="$missing git"
 have ssh-keygen || missing="$missing ssh-keygen(OpenSSH client)"   # Fab signs each request with it
-if [ -n "$prebuilt_sha256" ]; then
-    if [ "$(uname -s) $(uname -m)" != 'Linux x86_64' ]; then
-        printf 'install: this release is built for Linux on x86-64, and this is %s; nothing was changed\n' "$(uname -s) $(uname -m)" >&2
+if [ "$is_prebuilt" = 1 ]; then
+    case "$os $arch" in
+        'Linux x86_64')
+            want_file='fleet-linux-x86_64.tar.gz'
+            if [ "$prebuilt_file" = "$want_file" ]; then
+                target_sha256=$prebuilt_sha256
+            fi
+            ;;
+        'Linux aarch64'|'Linux arm64')
+            want_file='fleet-linux-aarch64.tar.gz'
+            target_sha256=$prebuilt_sha256_linux_aarch64
+            if [ -z "$target_sha256" ] && [ "$prebuilt_file" = "$want_file" ]; then
+                target_sha256=$prebuilt_sha256
+            fi
+            ;;
+        'Darwin arm64')
+            want_file='fleet-darwin-arm64.tar.gz'
+            target_sha256=$prebuilt_sha256_darwin_arm64
+            if [ -z "$target_sha256" ] && [ "$prebuilt_file" = "$want_file" ]; then
+                target_sha256=$prebuilt_sha256
+            fi
+            ;;
+        'Darwin x86_64')
+            want_file='fleet-darwin-x86_64.tar.gz'
+            target_sha256=$prebuilt_sha256_darwin_x86_64
+            if [ -z "$target_sha256" ] && [ "$prebuilt_file" = "$want_file" ]; then
+                target_sha256=$prebuilt_sha256
+            fi
+            ;;
+        *)
+            printf 'install: this release is built for Linux (x86-64, aarch64) and macOS (arm64, x86-64), and this is %s %s; nothing was changed\n' "$os" "$arch" >&2
+            exit 1
+            ;;
+    esac
+    prebuilt_file=$want_file
+    if [ -z "$target_sha256" ]; then
+        printf 'install: this release has no prebuilt archive for %s %s (%s); nothing was changed\n' "$os" "$arch" "$prebuilt_file" >&2
         exit 1
     fi
     have tar || missing="$missing tar"
     have gzip || missing="$missing gzip"
-    have sha256sum || missing="$missing sha256sum"
+    if have sha256sum; then
+        sha256_cmd='sha256sum'
+    elif have shasum; then
+        sha256_cmd='shasum'
+    else
+        missing="$missing sha256sum(or shasum)"
+    fi
     # The file lies beside this script when both came by another road (a private page, a machine with no network).
     beside=''
     if [ -f "$0" ] && [ -f "$here/$prebuilt_file" ]; then beside="$here/$prebuilt_file"; fi
@@ -80,7 +131,7 @@ if [ -n "$missing" ]; then
     exit 1
 fi
 
-if [ -n "$prebuilt_sha256" ]; then
+if [ "$is_prebuilt" = 1 ]; then
     commit=$prebuilt_commit
 elif ! { root=$(CDPATH='' cd -- "$here/.." && pwd -P) && commit=$(GIT_CONFIG_GLOBAL=/dev/null git -C "$root" rev-parse HEAD 2>/dev/null); }; then
     printf 'install: %s is not a git checkout, so no release can be named after its commit\n' "${root:-$here}" >&2
@@ -88,24 +139,53 @@ elif ! { root=$(CDPATH='' cd -- "$here/.." && pwd -P) && commit=$(GIT_CONFIG_GLO
 fi
 rel="$runtime/releases/$commit"
 live="$runtime/live"
+die() { printf 'install: %s; nothing was changed\n' "$1" >&2; exit 1; }
+# Another Fleet already lives in this home under a different layout (a folder beside runtime with its own live link, as
+# a source-built Fleet keeps one, or a current link that leads anywhere but this runtime): putting a second layout beside
+# it would leave two trees and confuse every later upgrade. Refuse and name it. This install's own runtime, live link and
+# all, is the release being upgraded and goes on. No folder is named here: the public copy renames the private ones to
+# runtime, and a check that spelled one refused the shipped install's own live link (v0.1.2-nightly.1 over a v0.1.1 home).
+for other in "${runtime%/*}"/*/live; do
+    [ "$other" != "$live" ] || continue
+    [ -e "$other" ] || [ -L "$other" ] || continue
+    die "this home already holds a Fleet in another layout ($other); this install writes only $runtime and leaves it alone"
+done
+current="$home/.fleet/_global/artifacts/fleet/current"
+if [ -L "$current" ]; then
+    to=$(CDPATH='' cd -P -- "$current" 2>/dev/null && pwd -P) || to=''
+    own=$(CDPATH='' cd -P -- "$runtime" 2>/dev/null && pwd -P) || own=''
+    case "$to/" in "$own"/*) ;; *) own='' ;; esac
+    [ -n "$own" ] && [ -n "$to" ] ||
+        die "this home already holds a Fleet in another layout ($current leads to ${to:-nothing}); this install writes only $runtime and leaves it alone"
+fi
+
+sha256_file() {
+    if [ "$sha256_cmd" = 'sha256sum' ]; then
+        _sum=$(sha256sum < "$1")
+    else
+        _sum=$(shasum -a 256 < "$1")
+    fi
+    set -- $_sum
+    printf '%s\n' "${1:-}"
+}
 
 # 2. Fetch the built release, or build one (under ~/.fleet so nothing is written beside the source) and stage it.
 already=0
 if [ -x "$rel/bin/fleetd" ] && [ -x "$rel/bin/fabd" ] && [ -x "$rel/bin/fleetc" ] && [ -L "$live" ] && [ "$(readlink "$live")" = "releases/$commit" ]; then
     already=1
 fi
-if [ "$already" = 0 ] && [ -n "$prebuilt_sha256" ] && [ -x "$rel/bin/fleetd" ] && [ -x "$rel/bin/fabd" ] && [ -x "$rel/bin/fleetc" ]; then
+if [ "$already" = 0 ] && [ "$is_prebuilt" = 1 ] && [ -x "$rel/bin/fleetd" ] && [ -x "$rel/bin/fabd" ] && [ -x "$rel/bin/fleetc" ]; then
     printf 'install: release %s is here already; pointing live back at it\n' "$commit"
-elif [ "$already" = 0 ] && [ -n "$prebuilt_sha256" ]; then
+elif [ "$already" = 0 ] && [ "$is_prebuilt" = 1 ]; then
     umask 022
-    mkdir -p "$runtime/releases"
+    mkdir -p "$runtime/releases" || die "cannot create $runtime/releases (is the disk full or the home read-only?)"
     fetched="$runtime/.fetch.$$"
     trap 'rm -rf -- "$fetched"' EXIT
     trap 'exit 1' HUP INT TERM
     rm -rf -- "$fetched"
-    mkdir "$fetched"
+    mkdir "$fetched" || die "cannot create $fetched"
     if [ -n "$beside" ]; then
-        cp -- "$beside" "$fetched/$prebuilt_file"
+        cp -- "$beside" "$fetched/$prebuilt_file" || die "could not copy $beside into $fetched (is the disk full?)"
     else
         from="${FLEET_INSTALL_URL:-$prebuilt_url}/$prebuilt_file"
         printf 'install: downloading %s\n' "$from"
@@ -114,17 +194,18 @@ elif [ "$already" = 0 ] && [ -n "$prebuilt_sha256" ]; then
             exit 1
         }
     fi
-    if ! printf '%s  %s\n' "$prebuilt_sha256" "$fetched/$prebuilt_file" | sha256sum -c - >/dev/null 2>&1; then
+    actual_sha256=$(sha256_file "$fetched/$prebuilt_file" 2>/dev/null) || actual_sha256=''
+    if [ -z "$actual_sha256" ] || [ "$actual_sha256" != "$target_sha256" ]; then
         printf 'install: %s is not the file this script was published with (its SHA-256 differs); nothing was changed\n' "$prebuilt_file" >&2
         exit 1
     fi
-    tar -xzof "$fetched/$prebuilt_file" -C "$fetched"
+    tar -xzof "$fetched/$prebuilt_file" -C "$fetched" || die "could not unpack $prebuilt_file into $fetched (is the disk full?)"
     "$fetched/$commit/bin/fleetd" --version >/dev/null && [ -x "$fetched/$commit/bin/fabd" ] && [ -x "$fetched/$commit/bin/fleetc" ] || {
         printf 'install: the downloaded programs do not run on this machine; nothing was changed\n' >&2
         exit 1
     }
     rm -rf -- "$rel"   # a release folder without its programs: a leftover of an interrupted run
-    mv -T -- "$fetched/$commit" "$rel"
+    mv -- "$fetched/$commit" "$rel"
 elif [ "$already" = 0 ]; then
     mkdir -p "$runtime/releases" "$runtime/build"
     printf 'install: building fleetd, fabd and the client (a first build takes a few minutes)...\n'
@@ -143,16 +224,29 @@ if [ "$already" = 0 ]; then
     tmp_link="$runtime/.live.tmp.$$"
     rm -f -- "$tmp_link"
     ln -s "releases/$commit" "$tmp_link"
-    mv -Tf -- "$tmp_link" "$live"
+    if [ ! -e "$live" ] && [ ! -L "$live" ]; then
+        mv -f -- "$tmp_link" "$live"
+    elif [ "$os" = 'Darwin' ]; then
+        if ! mv -hf -- "$tmp_link" "$live" 2>/dev/null; then
+            rm -f -- "$tmp_link"
+            [ -L "$live" ] || { printf 'install: %s is not a symlink; nothing was changed\n' "$live" >&2; exit 1; }
+            ln -sfn "releases/$commit" "$live"
+        fi
+    else
+        mv -Tf -- "$tmp_link" "$live"
+    fi
 fi
 
 # 3. Home folders the server and Fab keep their state in (the server also makes them on its first start).
-mkdir -p "$home/.fleet/_global/fleetd-front" "$home/.fleet/_global/seats" "$home/.fab"
+mkdir -p "$home/.fleet/_global/fleetd-front" "$home/.fleet/_global/seats" "$home/.fab" || {
+    printf 'install: could not create the folders under %s/.fleet and %s/.fab; the release staged before this line is live\n' "$home" "$home" >&2
+    exit 1
+}
 chmod 700 "$home/.fleet/_global/fleetd-front" "$home/.fleet/_global/seats" 2>/dev/null || true
 
 # 4. Optional: two systemd user units when asked for.
 units="${XDG_CONFIG_HOME:-$home/.config}/systemd/user"
-for unit in fleet-fleetd-gen5.service fleet-fabd.service; do
+for unit in fleet-fleetd-current.service fleet-fabd.service; do
     # Never replace a service someone already runs; a second run leaves the first run's units as they are.
     if [ "$service" = 1 ] && { [ -e "$units/$unit" ] || [ -L "$units/$unit" ]; }; then
         printf 'install: %s/%s exists already; no service file was written\n' "$units" "$unit" >&2
@@ -165,7 +259,7 @@ if [ "$service" = 1 ]; then
     # A systemd user service starts with a short PATH: without this one, the server would not find the agent programs
     # this shell finds, such as ~/.local/bin/claude. systemd reads % and backslash as its own marks.
     unit_path=$(printf '%s' "$live/entry-points:$live/bin:$PATH" | sed 's/%/%%/g; s/["\\]/\\&/g')
-    cat >"$units/fleet-fleetd-gen5.service" <<EOF
+    cat >"$units/fleet-fleetd-current.service" <<EOF
 [Unit]
 Description=Fleet server (fleetd)
 After=network.target
@@ -201,7 +295,7 @@ RestartSec=5
 [Install]
 WantedBy=default.target
 EOF
-    printf 'install: wrote %s/fleet-fleetd-gen5.service and fleet-fabd.service; start the server with: systemctl --user daemon-reload && systemctl --user enable fleet-fabd.service && systemctl --user enable --now fleet-fleetd-gen5.service\n' "$units"
+    printf 'install: wrote %s/fleet-fleetd-current.service and fleet-fabd.service; start the server with: systemctl --user daemon-reload && systemctl --user enable fleet-fabd.service && systemctl --user enable --now fleet-fleetd-current.service\n' "$units"
     printf 'install: `fab init-local` starts Fab the first time; its service takes over at your next login (or at boot, after `loginctl enable-linger`)\n'
 fi
 
@@ -210,7 +304,11 @@ if [ "$already" = 1 ]; then
 else
     printf 'install: release %s is live at %s\n' "$commit" "$live"
 fi
-printf 'install: add these lines to your shell profile (~/.profile or ~/.bashrc), then open a new terminal:\n'
+if [ "$os" = 'Darwin' ]; then
+    printf 'install: add these lines to your shell profile (~/.zshrc or ~/.zprofile), then open a new terminal:\n'
+else
+    printf 'install: add these lines to your shell profile (~/.profile or ~/.bashrc), then open a new terminal:\n'
+fi
 printf '%s\n' "$profile_root_line" "$profile_path_line" "$profile_key_line"
 printf 'install: next: start the server in its own terminal with `fleetd`, then run `fab init-local` from your repository to set up Fab\n'
 # No daemon is required at install time. The client reads this home's settings without printing a sign-in token.

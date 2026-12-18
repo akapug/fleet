@@ -1,21 +1,3 @@
-//! Duty 4's resident watches on duty 5's clock (gen3 fleetd/bones/land.py and fleetd/bones/lag.py at a8e73dcfbc): the trunk
-//! keeper's record read as main's colour and its red episodes, main's moves read from the trunk reflog, and what the
-//! kernel holds the keeper to. One shared fold (`Land`) is read by every job here; each job is the ledger registration
-//! gen3 runs (ledger/duty5.jsonl, producer duty 4), mounted on the one clock (`fleetd_bones::Bones::mount`):
-//!
-//!   deferred `land`, `lag`   resolve the measured checkout on the clock's first turn (a git call), never at compose,
-//!                            then mount what reads it; a checkout that does not resolve is tried again, its why said.
-//!   source `keeper-record`   the keeper's record (`<repo state>/.state/trunk-keeper.json`) and the trunk reflog
-//!                            (`<git common dir>/logs/<keeper_lag.trunk_ref>`, gen3's TrunkTail, which the ledger gives no
-//!                            registration of its own: its one reader here is this source, whose verdict is graded against
-//!                            main's current tip). Each change folds main's moves, the current fact, the judged tip and
-//!                            each red episode whose state moved.
-//!   tail `runs`              the lander's run record: one land call per landed run (the lands fold's call-to-main).
-//!   red.rs                   subs `red-episode`, `main-red`, `main-unknown`; remedies `page`, `keeper`.
-//!   lag.rs                   tick `trunk-fetch`; subs `keeper-lag`, `keeper-on-land`; remedy `owner-push`.
-//!   cap.rs                   pass `landmeter` (the land meter's pass, its one path); sub `landmeter-cap` (the red cap the
-//!                            land path reads); and `measured`, the checkout duty 5's self-healing reads.
-//!
 //! On startup, `Source` seeds `MainState` from the keeper's appended verdict ledger (`trunk-keeper.verdicts.jsonl` beside
 //! `trunk-keeper.json`) through `lands::read_verdict_samples` so `fleet q main`'s spans and `landmeter-cap`'s red minutes
 //! cover the full window across restarts. Not ported here, each with its reader: the `settled` count (the meter's
@@ -46,9 +28,7 @@ pub const DEFERRED_LAND: &str = "timer:kernel:deferred:land";
 pub const DEFERRED_LAG: &str = "timer:kernel:deferred:lag";
 pub const SOURCE: &str = "timer:kernel:source:keeper-record (KeeperRecord)";
 pub const RUNS: &str = "timer:kernel:tail:runs";
-/// gen3 bones/land.py OPEN_EPISODE.
 pub const OPEN: &str = "OPEN";
-/// gen3 bones/land.py EPISODE: the fields of an episode the kernel reads.
 const EPISODE: [&str; 25] = [
     "culprit", "parent", "subject", "tests", "seat", "judged", "routed_at", "deadline", "window_min", "state", "room", "revert",
     "fixed_on", "why", "closed_at", "was", "superseded_by", "receipt", "override", "first_red_at", "first_red_tip", "first_seen",
@@ -61,9 +41,7 @@ const DAY: f64 = 86_400.0;
 pub type Tell = fleetd_bones::bnw::Tell;
 /// The owner push (duty 14's Notifier): (text) -> whether a channel took it.
 pub type Push = Arc<dyn Fn(&str) -> bool + Send + Sync>;
-/// Start a keeper unit unless it is already doing a pass: (unit) -> what was done (gen3 scripts/keeper_lag.py `remedy`).
 pub type Wake = Arc<dyn Fn(&str, u64) -> String + Send + Sync>;
-/// Bring the trunk ref up to date: (repo, ref, timeout s) (gen3 scripts/keeper_lag.py `fetch`).
 pub type Fetch = Arc<dyn Fn(&Path, &str, u64) -> Result<(), String> + Send + Sync>;
 
 /// What the front binds for these watches.
@@ -80,12 +58,9 @@ pub struct Binds {
     /// The fleet home and fab home the lander reads (`land::duty::homes`).
     pub fleet_home: PathBuf,
     pub fab_home: PathBuf,
-    /// This release's own root, whose `artifact-manifest.json` names its home checkout (gen3 measured_repo).
     pub release_root: Option<PathBuf>,
 }
 
-/// The fleet settings these watches run under, read once at mount from the state root's settings (`Bones::settings`), each
-/// with gen3's default (fleetd/defaults.d/bones.json, land.json, landmeter.json).
 #[derive(Clone, Debug)]
 pub struct Conf {
     pub retain_s: f64,
@@ -96,7 +71,6 @@ pub struct Conf {
     pub incremental_unit: String,
     /// The keeper's attribution unit (keeper/wake.rs ATTRIBUTION_SERVICE), the one pass whose converge reverts.
     pub attribution_unit: String,
-    /// `keeper_lag.attribute_every` (gen3 "300s"): the attribution tick's cadence, in seconds.
     pub attribute_every_s: f64,
     pub git_timeout_s: u64,
     pub max_minutes: f64,
@@ -110,21 +84,13 @@ pub struct Conf {
     pub red_after_min: f64,
     pub red_grace_min: f64,
     pub unattributed_after_min: f64,
-    /// None: `bones.unknown.after_min` does not read as an int, and main-unknown pages nothing (gen3 `unknown_for`).
     pub unknown_after_min: Option<i64>,
-    /// `land.meter.last_min` (gen3, 60): the short recent window `fleet q lands` prints beside the release window.
     pub meter_last_min: f64,
-    /// `land.meter.every_s` (gen3 120): the meter's pass and the cap's re-judging cadence.
     pub meter_every_s: f64,
-    /// `land.red_minutes_cap_per_day` (gen3 30).
     pub red_cap: i64,
-    /// `land.phases.run_tail_bytes` (gen3, 8 MiB): the bounded land-runs tail the phases read.
     pub phases_run_tail_bytes: u64,
-    /// `land.phases.top_modules` (gen3, 5): how many rung modules the phase line names.
     pub phases_top_modules: usize,
-    /// `land.project_lands.hours` (gen3, 24): the window `fleet q lands --project P|--all` reads fab job records over.
     pub project_lands_hours: f64,
-    /// `main_watch.*` (task/13713, the example-project gen5-main-watch timer): watch/mainsteps.rs.
     pub main_watch_enabled: bool,
     /// Explicit predecessor state directory. None leaves its timer and outputs alone.
     pub main_watch_handover_dir: Option<String>,
@@ -205,7 +171,6 @@ impl Conf {
     }
 }
 
-/// The measured checkout, resolved once (gen3 live.py `where`).
 #[derive(Clone, Debug)]
 pub struct Where {
     pub repo: PathBuf,
@@ -215,7 +180,6 @@ pub struct Where {
     pub land_runs: PathBuf,
 }
 
-/// The keeper's whole verdicts, as the lag reads them (gen3 lag.py `state["verdict"]`).
 #[derive(Clone, Debug, Default)]
 pub struct Verdict {
     pub sha: String,
@@ -226,7 +190,6 @@ pub struct Verdict {
     pub whole: bool,
 }
 
-/// The lag fold (gen3 lag.py `init`/`apply`).
 #[derive(Clone, Debug, Default)]
 pub struct Lag {
     pub moves: Vec<(f64, String)>,
@@ -237,7 +200,6 @@ pub struct Lag {
     pub off_since: Option<f64>,
 }
 
-/// gen3 lag.py MOVES_KEPT.
 const MOVES_KEPT: usize = 2000;
 
 impl Lag {
@@ -250,7 +212,6 @@ impl Lag {
         }
     }
 
-    /// gen3 apply(land.pushed).
     pub fn pushed(&mut self, at: f64, new: &str) {
         if !self.index.contains_key(new) {
             self.moves.push((at, new.to_string()));
@@ -264,7 +225,6 @@ impl Lag {
         self.settle(false, at);
     }
 
-    /// gen3 apply(keeper.judged): only a whole verdict settles a land.
     pub fn judged(&mut self, at: f64, v: Verdict) {
         if v.whole {
             self.judged = Some(v.sha.clone());
@@ -274,7 +234,6 @@ impl Lag {
         self.settle(true, at);
     }
 
-    /// gen3 `behind`: (since, key, lands behind) of the oldest land main carries that the keeper has not judged.
     pub fn behind(&self) -> Option<(f64, String, Option<usize>)> {
         let last = self.moves.last()?;
         if self.judged.as_deref() == Some(last.1.as_str()) {
@@ -288,7 +247,6 @@ impl Lag {
         Some((since, format!("off@{}", since as i64), None))
     }
 
-    /// gen3 `_unjudged`: the newest verdict's own words when it judged nothing.
     pub fn unjudged(&self) -> String {
         let Some(v) = self.verdict.as_ref().filter(|v| !v.whole) else { return String::new() };
         let said = v.why.clone().filter(|w| !w.is_empty()).unwrap_or_else(|| match (v.unread, v.provenance.as_deref()) {
@@ -301,8 +259,6 @@ impl Lag {
     }
 }
 
-/// The trunk reflog's read state as gen3 `FileTail.read_state` names it; `Read` is the state whose empty fold is a real
-/// zero, never an unknown.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub enum TrunkRead {
     #[default]
@@ -324,7 +280,6 @@ pub struct Land {
     pub lands: LandsState,
     pub lag: Lag,
     pub main: MainState,
-    /// The keeper's record as last read (gen3 KeeperRecord.snapshot): `judged`, `episodes`, `running`.
     pub snapshot: Option<Map<String, Value>>,
     verdicts_seeded: bool,
     record_stamp: Option<(u64, u64, i128)>,
@@ -333,8 +288,6 @@ pub struct Land {
     judged_whole: Option<(String, String, Option<String>, Option<String>)>,
     /// Each episode by `<culprit>@<routed_at>`, as the record last read it, and the fact its dedup keys on.
     pub episodes: BTreeMap<String, Map<String, Value>>,
-    /// The episode ids in the order each was first folded (gen3's `by`, a Python dict): `fleet q episodes` breaks a tie of
-    /// `routed_at` by it.
     pub episode_order: Vec<String>,
     seen: HashMap<String, (Value, Value, Value)>,
     /// True once `pass:landmeter` is mounted on the clock (`Binds::meter` is Some).
@@ -349,7 +302,6 @@ fn text(v: Option<&Value>) -> Option<String> {
     v.and_then(Value::as_str).map(str::to_owned)
 }
 
-/// gen3 landmeter.py `parse_reflog`: (old, new, at, kind) of one reflog line.
 pub fn parse_reflog(line: &str) -> Option<(String, String, f64, &'static str)> {
     let (head, msg) = line.split_once('\t').unwrap_or((line, ""));
     let words: Vec<&str> = head.split_whitespace().collect();
@@ -371,8 +323,6 @@ pub(crate) fn freshness_judged(main: &MainState, row: &JudgedRow) -> Value {
     doc
 }
 
-/// A row of the fold `main` from one `view` fact and the publication it read (gen3 KeeperRecord `_record_events`'
-/// `judged`: the fact, and the publication's own `charge`).
 pub fn judged_row(fact: &Map<String, Value>, judged: Option<&Value>) -> JudgedRow {
     let f = |k: &str| fact.get(k).and_then(Value::as_f64);
     let n = |k: &str| fact.get(k).and_then(Value::as_u64).unwrap_or(0);
@@ -397,7 +347,6 @@ pub fn judged_row(fact: &Map<String, Value>, judged: Option<&Value>) -> JudgedRo
 }
 
 impl Land {
-    /// gen3 TrunkTail: main's moves past the reflog cursor, each a land (`land.pushed`) the lag and the lands fold read.
     fn read_trunk(&mut self, w: &Where, now: f64, retain_s: f64, timeout_s: u64) -> bool {
         let before = self.trunk_read.clone();
         let mut tail = self
@@ -561,8 +510,6 @@ impl Land {
         true
     }
 
-    /// gen3 KeeperRecord.poll: re-read the record when its file moved, then fold the current fact, the judged tip and each
-    /// episode whose state moved. A record caught mid-write reads as nothing this run and is read again on the next.
     fn read_record(&mut self, path: &Path, now: f64, retain_s: f64, tail_bytes: u64) -> bool {
         use std::os::unix::fs::MetadataExt;
         match std::fs::metadata(path) {
@@ -596,8 +543,6 @@ impl Land {
         seeded | self.fold_record(&doc, now, retain_s)
     }
 
-    /// gen3 KeeperRecord `_read`: what one already-read record document folds, graded against `current_tip`: the current
-    /// fact (`main`), the judged tip (`lag`) and each episode whose state moved. `read_record` calls it on each read.
     pub fn fold_record(&mut self, doc: &Map<String, Value>, now: f64, retain_s: f64) -> bool {
         let judged = doc.get("judged").filter(|j| j.is_object()).cloned();
         let mut changed = self.record_events(judged.as_ref(), now, retain_s);
@@ -606,7 +551,6 @@ impl Land {
         changed
     }
 
-    /// gen3 `_record_events`: one complete current fact, graded against main's current tip.
     fn record_events(&mut self, judged: Option<&Value>, now: f64, retain_s: f64) -> bool {
         let next_checked = judged.and_then(|j| {
             let sha = j.get("sha").and_then(Value::as_str).filter(|s| !s.is_empty())?;
@@ -636,7 +580,6 @@ impl Land {
         true
     }
 
-    /// gen3 `_read`'s `keeper.judged`: what the verdict read, not only the tip it names; an UNKNOWN judged nothing.
     fn judged_events(&mut self, doc: &Map<String, Value>, judged: Option<&Value>, now: f64) -> bool {
         let whole_view = |v: &Map<String, Value>| {
             matches!(v.get("colour").and_then(Value::as_str), Some("GREEN" | "RED"))
@@ -683,7 +626,6 @@ impl Land {
         changed
     }
 
-    /// gen3 `_read`'s `keeper.episode`: each episode whose state, cure claim or deadline moved; an OPEN one waits until routed.
     fn episode_events(&mut self, doc: &Map<String, Value>, now: f64) -> bool {
         let book = doc.get("converge").and_then(|c| c.get("episodes")).and_then(Value::as_array).cloned().unwrap_or_default();
         let mut changed = false;
@@ -716,7 +658,6 @@ impl Land {
     }
 }
 
-/// gen3 bones/land.py `open_episodes`: the OPEN episodes, oldest routed first.
 pub fn open_episodes(land: &Land) -> Vec<&Map<String, Value>> {
     let mut out: Vec<_> = land.episodes.values().filter(|e| e.get("state").and_then(Value::as_str) == Some(OPEN)).collect();
     out.sort_by(|a, b| num(a.get("routed_at")).total_cmp(&num(b.get("routed_at"))));
@@ -727,7 +668,6 @@ fn num(v: Option<&Value>) -> f64 {
     v.and_then(Value::as_f64).unwrap_or(0.0)
 }
 
-/// gen3 `run_episodes`: every episode the keeper opened for the red run main is in now, but a cure (FIXED, GONE).
 pub fn run_episodes<'a>(land: &'a Land, since: f64, tip: &str) -> Vec<&'a Map<String, Value>> {
     let mut out: Vec<_> = land
         .episodes
@@ -759,15 +699,12 @@ impl Body for Source {
     }
 }
 
-/// gen3 bones/land.py `land_call`/`runs_decoder`: one land call per landed `land` row inside the retain window. A gen5 land
-/// driver row (scripts/land, its `ts` an ISO string) is read as `lands::gen5_driver_row` gives it: a pushed row is a
-/// landed call at its waiter's start.
 pub fn land_call(line: &str, now: f64, retain_s: f64) -> Option<(String, f64, Option<f64>)> {
     if !line.contains("\"landed\"") && !line.contains("\"pushed\"") {
         return None;
     }
     let row: Value = serde_json::from_str(line).ok()?;
-    let row = if row.get("ts").is_some_and(Value::is_string) { lands::gen5_driver_row(&row)? } else { row };
+    let row = if row.get("ts").is_some_and(Value::is_string) { lands::current_driver_row(&row)? } else { row };
     if row.get("kind").and_then(Value::as_str) != Some("land") || row.get("outcome").and_then(Value::as_str) != Some("landed") {
         return None;
     }
@@ -810,9 +747,6 @@ impl Body for Runs {
     }
 }
 
-/// The measured checkout (gen3 landmeter.py `measured_repo` and live.py `where`): `land.meter.repo`, else
-/// `keeper_lag.repo`, else the release's home repo, its main checkout and its land state found from the files (the lander's
-/// own `project_root`, `common_gitdir` and state dir), so composing runs no process.
 pub fn resolve(conf: &Conf, binds: &Binds) -> Result<Where, String> {
     let named = conf.measured.clone().map(PathBuf::from).or_else(|| {
         let root = binds.release_root.as_ref()?;
@@ -838,9 +772,7 @@ pub fn resolve(conf: &Conf, binds: &Binds) -> Result<Where, String> {
     })
 }
 
-/// One deferred resolve: the first run finds the checkout and mounts its jobs, then retires. One that does not resolve says
-/// why and is tried again when the settings that name the checkout move (gen3 tried each pass; this clock has no pass, and
-/// a timer would wake a fleet at rest for a checkout nobody named).
+/// One deferred resolve: the first run finds the checkout and mounts its jobs, then retires.
 struct Deferred {
     land: Held,
     /// Whether its jobs are mounted (at compose, when the checkout resolved there).
@@ -886,9 +818,8 @@ fn mount_land(m: &Mounter, land: &Held, conf: &Conf, binds: &Binds, w: &Where) -
     let inputs = vec![Input::File(w.keeper_record.clone()), Input::File(w.reflog.clone())];
     m.mount(SOURCE, Mount { inputs, due_in: None, at_start: true, doc: "the keeper's record and main's moves: main's colour, the judged tip, the red episodes".into(), body: Box::new(source) })?;
     let runs = Runs { land: Arc::clone(land), conf: conf.clone() };
-    // The gen5 land driver's record (scripts/land) beside the land service's: on gen5 every land call is there.
     let mut inputs = vec![Input::Ledger(w.land_runs.clone())];
-    inputs.extend(lands::gen5_runs_path(&w.land_runs, &w.repo, &binds.fleet_home, &binds.fab_home).map(Input::Ledger));
+    inputs.extend(lands::current_runs_path(&w.land_runs, &w.repo, &binds.fleet_home, &binds.fab_home).map(Input::Ledger));
     m.mount(RUNS, Mount { inputs, due_in: None, at_start: true, doc: "the lander's and the land driver's run records: one land call per landed run".into(), body: Box::new(runs) })?;
     cap::mount_pass(m, land, conf, binds, w)
 }
@@ -959,7 +890,6 @@ pub fn escalation(fab_home: &Path) -> Option<String> {
     crate::land::lander::over(&doc, "tasks.trunk_keeper.escalation_seat", now()).and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned)
 }
 
-/// One keyed DM to `seat`, or why it was not delivered (gen3 Kernel.deliver).
 pub fn deliver(tell: &Tell, seat: Option<&str>, text: &str, key: &str) -> Result<(), String> {
     match seat.filter(|s| !s.is_empty()) {
         Some(seat) => tell(seat, text, key),
@@ -971,7 +901,6 @@ fn now() -> f64 {
     secs(fleetd_bones::clock::utc_to_system_time(fleetd_bones::clock::now_utc()))
 }
 
-/// gen3 scripts/keeper_lag.py `remedy`: start a keeper unit unless it is already doing a pass.
 pub fn systemctl_wake(unit: &str, timeout_s: u64) -> String {
     let run = |args: &[&str]| {
         let mut cmd = std::process::Command::new("systemctl");
@@ -1015,7 +944,6 @@ fn valid_full_ref(reference: &str) -> bool {
     }
 }
 
-/// gen3 scripts/keeper_lag.py `fetch`: bring a `refs/remotes/<remote>/<branch>` ref up to date, with no repo upkeep.
 pub fn git_fetch(repo: &Path, trunk_ref: &str, timeout_s: u64) -> Result<(), String> {
     if !valid_full_ref(trunk_ref) {
         return Err(format!("invalid trunk_ref: {trunk_ref:?}"));

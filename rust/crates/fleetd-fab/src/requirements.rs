@@ -8,7 +8,6 @@ pub(crate) const RUST_TARGET: &str = "rust_target";
 pub(crate) const RUST_TOOLCHAIN_TARGET: &str = "rust_toolchain_target";
 pub(crate) const BROWSER: &str = "browser";
 pub(crate) const INSTALLED_TARGETS_LIMIT: usize = 16 * 1024;
-/// Gen3 `fabd/server.py:104-119`: `--require` asks that widen sandbox authority and require explicit grants.
 pub(crate) const USER_MANAGER_ASK: &str = "user_manager=bus";
 const UNSANDBOXED_ASKS: &[&str] = &["sandbox=bwrap", "root=uid0", "userns=1"];
 const SCRIPT_LIMIT: usize = 64 * 1024;
@@ -74,8 +73,6 @@ pub(crate) fn declared_list(req: &SubmitRequest) -> Result<Vec<String>, FabError
     Ok(declared(req)?.into_iter().collect())
 }
 
-/// First unsandboxed `--require` ask present in `requires`, in gen3's refusal order
-/// (`sandbox=bwrap`, `root=uid0`, `userns=1`).
 pub(crate) fn unsandboxed_ask(requires: &[String]) -> Option<&'static str> {
     UNSANDBOXED_ASKS
         .iter()
@@ -83,7 +80,6 @@ pub(crate) fn unsandboxed_ask(requires: &[String]) -> Option<&'static str> {
         .find(|&ask| requires.iter().any(|r| r.as_str() == ask))
 }
 
-/// True when `requires` carries gen3's `user_manager=bus` ask.
 pub(crate) fn has_user_manager_ask(requires: &[String]) -> bool {
     requires.iter().any(|r| r.as_str() == USER_MANAGER_ASK)
 }
@@ -191,8 +187,6 @@ fn source_git(bare: &Path) -> Command {
     cmd
 }
 
-/// Gen3 testoptions.resolve: a named test asks for its module's facilities before grants are checked.
-/// Only the server-bound source is evidence. Never inspect the caller's tree word or a workdir.
 pub(crate) fn include_module_needs(req: &mut SubmitRequest, timeout: Duration) -> Result<(), FabError> {
     use crate::test_options::{argv_modules, declared_needs, id_modules, id_paths};
     let (None, Some(bare), Some(tree)) = (&req.workdir, &req.source_bare_dir, req.verified_tree.as_deref()) else { return Ok(()); };
@@ -283,7 +277,6 @@ fn module_sources(bare: &Path, entries: &BTreeMap<String, (String, usize)>, modu
     for (path, header, size) in frames {
         let (body, tail) = rest.strip_prefix(header.as_bytes()).and_then(|data| data.split_at_checked(size)).ok_or_else(module_read_error)?;
         rest = tail.strip_prefix(b"\n").ok_or_else(module_read_error)?;
-        // gen3 declared_needs decodes with surrogateescape: a Latin-1 comment never refuses the job.
         sources.insert(path.clone(), String::from_utf8_lossy(body).into_owned());
     }
     Ok(sources)

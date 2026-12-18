@@ -1,86 +1,86 @@
 {
- "keys": {
-  "notary.param": {
-   "type": "text",
-   "default": "128s",
-   "doc": "the SLH-DSA-SHAKE parameter set a notary log's heads and its witness's rows are verified under (128s, 128f, 192s, 192f, 256s, 256f)."
-  },
-  "notary.check_threads": {
-   "type": "int",
-   "default": 4,
-   "min": 1,
-   "max": 64,
-   "doc": "how many threads verify a notary log's new head signatures and witness rows at once: a cold check of a large log is CPU-bound in them, and only a cold check has many (fleetd-front/src/notary/chain.rs)"
-  },
-  "notary.witness_pages": {
-   "type": "int",
-   "default": 4,
-   "min": 1,
-   "max": 1000,
-   "doc": "pages of the witness's kept heads one `fleet notary status` reads before it answers: a first read of a large store is spread over a few statuses, each inside the handler's deadline."
-  },
-  "notary.witness_seconds": {
-   "type": "number",
-   "default": 4,
-   "min": 0.1,
-   "max": 600,
-   "doc": "wall-clock seconds one status's witness read may spend, each call bounded by what is left, before it answers with how far it read."
-  },
-  "notary.witness_call_timeout_s": {
-   "type": "number",
-   "default": 120,
-   "min": 1,
-   "max": 3600,
-   "doc": "seconds one page of `fleet notary status --audit`'s read of every kept head may take (the audit runs outside the resident)."
-  },
-  "notary.read_chunk_bytes": {
-   "type": "int",
-   "default": 8388608,
-   "min": 4096,
-   "max": 1073741824,
-   "doc": "bytes a notary reader reads its log in per step, so the peak of a whole read is about two of these, not the log."
-  },
-  "notary.entry_scan_bytes": {
-   "type": "int",
-   "default": 65536,
-   "min": 512,
-   "max": 67108864,
-   "doc": "below this many bytes between the bounds, finding one entry by bisection reads the rest line by line."
-  },
-  "notary.text_keep": {
-   "type": "int",
-   "default": 2000,
-   "min": 160,
-   "max": 1048576,
-   "doc": "characters of a call's command text a held digest entry keeps: the most any reader takes (the embedder's input; the digest shows 160)."
-  },
-  "notary.window_save_every_s": {
-   "type": "number",
-   "default": 1800,
-   "min": 1,
-   "max": 86400,
-   "doc": "seconds a held digest window's checkpoint may lag the window: a window read whole is saved at once, a refill only past this."
-  },
-  "notary.embedder_timeout_s": {
-   "type": "number",
-   "default": 30,
-   "min": 1,
-   "max": 600,
-   "doc": "seconds one call to the LAN embedder `fleet notary digest --embedder URL` names may take before the rules' answer stands."
-  },
-  "notary.cursor_tail_bytes": {
-   "type": "int",
-   "default": 65536,
-   "min": 512,
-   "max": 67108864,
-   "doc": "bytes just before the held digest window's offset whose sha256 it checks before resuming. This is not used to prove a status or audit verdict (fleetd-front/src/notary/chain.rs Cursor)"
-  },
-  "notary.prefix_hash_bytes": {
-   "type": "int",
-   "default": 268435456,
-   "min": 1048576,
-   "max": 17179869184,
-   "doc": "total bytes one `fleet notary status` may read from its ledger files, including its genesis probe, prefix proof, suffix, and any rebuild. If the captured target cannot be proved within this budget, status says UNKNOWN. Audit reads the full captured target without this budget; both need stable files through the check (fleetd-front/src/notary/chain.rs)"
+  "keys": {
+    "notary.param": {
+      "type": "text",
+      "default": "128s",
+      "doc": "the SLH-DSA-SHAKE parameter set a notary log's heads and its witness's rows are verified under (128s, 128f, 192s, 192f, 256s, 256f)."
+    },
+    "notary.check_threads": {
+      "type": "int",
+      "default": 4,
+      "min": 1,
+      "max": 64,
+      "doc": "how many threads verify a notary log's new head signatures and witness rows at once: a cold check of a large log is CPU-bound in them, and only a cold check has many (fleetd-front/src/notary/chain.rs)"
+    },
+    "notary.witness_pages": {
+      "type": "int",
+      "default": 4,
+      "min": 1,
+      "max": 1000,
+      "doc": "pages of the witness's kept heads one `fleet notary status` reads before it answers: a first read of a large store is spread over a few statuses, each inside the handler's deadline."
+    },
+    "notary.witness_seconds": {
+      "type": "number",
+      "default": 4,
+      "min": 0.1,
+      "max": 600,
+      "doc": "wall-clock seconds one status's witness read may spend, each call bounded by what is left, before it answers with how far it read."
+    },
+    "notary.witness_call_timeout_s": {
+      "type": "number",
+      "default": 120,
+      "min": 1,
+      "max": 3600,
+      "doc": "seconds one page of `fleet notary status --audit`'s read of every kept head may take (the audit runs outside the resident)."
+    },
+    "notary.read_chunk_bytes": {
+      "type": "int",
+      "default": 8388608,
+      "min": 4096,
+      "max": 1073741824,
+      "doc": "bytes a notary reader reads its log in per step, so the peak of a whole read is about two of these, not the log."
+    },
+    "notary.entry_scan_bytes": {
+      "type": "int",
+      "default": 65536,
+      "min": 512,
+      "max": 67108864,
+      "doc": "below this many bytes between the bounds, finding one entry by bisection reads the rest line by line."
+    },
+    "notary.text_keep": {
+      "type": "int",
+      "default": 2000,
+      "min": 160,
+      "max": 1048576,
+      "doc": "characters of a call's command text a held digest entry keeps: the most any reader takes (the embedder's input; the digest shows 160)."
+    },
+    "notary.window_save_every_s": {
+      "type": "number",
+      "default": 1800,
+      "min": 1,
+      "max": 86400,
+      "doc": "seconds a held digest window's checkpoint may lag the window: a window read whole is saved at once, a refill only past this."
+    },
+    "notary.embedder_timeout_s": {
+      "type": "number",
+      "default": 30,
+      "min": 1,
+      "max": 600,
+      "doc": "seconds one call to the LAN embedder `fleet notary digest --embedder URL` names may take before the rules' answer stands."
+    },
+    "notary.cursor_tail_bytes": {
+      "type": "int",
+      "default": 65536,
+      "min": 512,
+      "max": 67108864,
+      "doc": "bytes just before the held digest window's offset whose sha256 it checks before resuming. This is not used to prove a status or audit verdict (fleetd-front/src/notary/chain.rs Cursor)"
+    },
+    "notary.prefix_hash_bytes": {
+      "type": "int",
+      "default": 268435456,
+      "min": 1048576,
+      "max": 17179869184,
+      "doc": "total bytes one `fleet notary status` may read from its ledger files, including its genesis probe, prefix proof, suffix, and any rebuild. If the captured target cannot be proved within this budget, status says UNKNOWN. Audit reads the full captured target without this budget; both need stable files through the check (fleetd-front/src/notary/chain.rs)"
+    }
   }
- }
 }

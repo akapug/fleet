@@ -1,19 +1,8 @@
-//! The routed legacy write path: gen3 fleetd/taskverbs.py `route` and its legacy arms `_legacy_claim` and `_legacy_amend`
-//! (its `update` leg too: a priority or a project move is written in the row's ledger; a clock move refuses, naming the
-//! doors that hold the row),
-//! over fleetd/tasklegacy.py. Two records answer to one id space: the native record (crate::record, what `fleet step` and
-//! `fab task add` write) and the routed task union (crate::union), the legacy ledgers the board and the goal's ledger gate
-//! count. A fenced write (`claim`, `comment`, `close`, `observed`) goes where `pick` says the id is, and a legacy row is
-//! amended IN THE LEDGER IT LIVES IN (`home`: the union's home for the row before its id's shape), never through the
-//! native append, which the gate does not read. The row is re-read under that ledger's own writer lock through the union
-//! reader (`union::Union::amend`), so what the change sees is the ledger's latest snapshot, and the whole amended row is
-//! appended there carrying `read_root`. Nothing is copied into the native record, so nothing is counted twice. The union
-//! is read before any lock, and one write never holds two ledgers' locks.
-//!
 //! A row past `tasks.archive_trigger_pct` has its oldest comments archived before the append (crate::archive, applied in
 //! `Tasks::legacy_amend`), as on the native path.
 //!
-//! Not built here, as on the native path: the auto-meld door's after-commit reconcile and the claim's disclosure line. A
+//! Auto-meld prepare and post-commit reconciliation (`crate::automeld`) run on legacy claim, handoff and update writes
+//! without inventing a native task row; the claim's disclosure line is not built here. A
 //! cited commit is proven before the write (crate::commitproof, in `verbs::fenced`) and rides on the row as
 //! `observed.commit` or `closed_commit`.
 
@@ -26,10 +15,8 @@ use crate::verbs::{bare_verdict, flag, hold_why, plain, row_evidence, switch, tr
 use serde_json::{json, Value};
 use std::path::PathBuf;
 
-/// gen3 tasklegacy.LEGACY_OPEN: the statuses a routed legacy row is open in.
 pub(crate) const LEGACY_OPEN: [&str; 2] = ["open", "in_progress"];
 
-/// Which record an id is (gen3 tasklegacy.pick).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Home {
     Native,
@@ -41,8 +28,6 @@ pub(crate) fn open(row: &Row) -> bool {
     LEGACY_OPEN.contains(&s(row, "status"))
 }
 
-/// gen3 tasklegacy.pick, one tie-break: a live native record, then an open legacy row (the gate counts it), then a
-/// closed native record (a repeated close keeps its answer), then a closed legacy row; neither is absent.
 pub(crate) fn pick(native: Option<&Row>, legacy: Option<&Row>) -> Home {
     match (native, legacy) {
         (Some(n), _) if !closed(n) => Home::Native,
@@ -53,9 +38,6 @@ pub(crate) fn pick(native: Option<&Row>, legacy: Option<&Row>) -> Home {
     }
 }
 
-/// gen3 tasklegacy.ledger_for and taskverbs.ledger_of: the ledger `id` lives in and the id that ledger holds it under. The
-/// row's home in the union wins over its id's shape (task/5954); else a `prefix/N` a route publishes (one that does not keep
-/// the shared numbers) lives in its project's ledger, and `task/N` and every other id in the fleet ledger.
 pub(crate) fn home(rows: &Rows, paths: &Paths, id: &str) -> Result<(PathBuf, String), String> {
     let held = rows.resolve(id).to_owned();
     if let Some(project) = rows.homes.get(&held) {
@@ -72,8 +54,6 @@ pub(crate) fn home(rows: &Rows, paths: &Paths, id: &str) -> Result<(PathBuf, Str
     Ok((paths.ledger.clone(), held))
 }
 
-/// gen3 tasklegacy.read_root: the digest of the snapshot a write derives from (gen1 tasks._read_root), Python's
-/// `json.dumps(prev, sort_keys=True, separators=(",", ":"))` hashed, its first 16 hex digits.
 pub(crate) fn read_root(prev: &Row) -> String {
     let text = fleetd_infra::pyjson::dumps(&fleetd_infra::pyjson::PyJson::from(&Value::Object(prev.clone())));
     fleetd_infra::crypto::sha256_hex(text.as_bytes())[..16].to_owned()
@@ -98,8 +78,6 @@ pub(crate) struct Write {
     qa: String,
     fold: Option<Result<(), String>>,
     now: f64,
-    /// The verified commit-citation proof (gen3 taskverbs commit_proof), written on the row as `observed.commit` and, on a
-    /// close, `closed_commit`; None when the note cites no commit.
     proof: Option<Value>,
     /// The message a held close answers with, and the position a repeated comment's text already holds.
     held: Option<String>,
@@ -112,18 +90,17 @@ pub(crate) struct Write {
     remove_labels: Vec<String>,
     because: String,
     moved: Option<String>,
+    /// The rank the door mints into this write's `observed` record (the sig-v2 epistemic-rank port): `told` for
+    /// the CLI door, `measured` for an in-process machine write. Set by the caller, never read from the request.
+    pub(crate) observed_rank: &'static str,
 }
 
 impl Write {
-    /// gen3 `_legacy_claim` and `_legacy_amend`'s checks made before the ledger's lock: a forced claim refuses (a legacy
-    /// claim has no fence), an empty note refuses. A cited commit arrives already proven (`proof`), so nothing is refused
-    /// here for being a citation.
     pub(crate) fn new(verb: &str, id: &str, by: &str, got: &Parsed, qa: &str, fold: Option<Result<(), String>>, proof: Option<Value>) -> Result<Write, String> {
         if verb == "claim" && switch(&got.opts, "force") {
             return Err(format!("--force moves a native row; {id} lives in a legacy ledger, whose claim has no fence"));
         }
         if verb == "update" && crate::update::clock_asked(got) {
-            // gen3 _legacy_amend's own refusal, and the hold a seat reached for when it asked for a clock (41b2be4a).
             return Err(format!("{id} has no native clock record; `fleet step {id} --act TEXT --due WHEN` admits one. A row is held from dispatch, and from the idle-credit and lane-deficit nags, by `fab task comment {id} \"BLOCKED: <why>\"`"));
         }
         let (priority, project) = (flag(&got.opts, "priority").map(str::to_owned), flag(&got.opts, "project").map(str::to_owned));
@@ -159,6 +136,7 @@ impl Write {
             remove_labels,
             because: crate::update::because(got),
             moved: None,
+            observed_rank: "told",
         })
     }
 
@@ -207,7 +185,6 @@ impl Write {
                 return Err(format!("{id} is {status} in {}, an ended row in the old ledger; nobody reads its comments. Comment on the live row ({onward}), or file one", ledger.display()));
             }
             let mut comments: Vec<Value> = prev.get("comments").and_then(Value::as_array).into_iter().flatten().filter(|c| c.is_object()).cloned().collect();
-            // gen3 comment_present: the text on the row is the only evidence of an already-landed write (task/12153).
             self.found = comments.iter().rposition(|c| c.get("by").and_then(Value::as_str) == Some(by.as_str()) && c.get("text").and_then(Value::as_str) == Some(self.note.as_str())).map(|at| at + 1);
             if self.found.is_some() {
                 return Ok(None);
@@ -252,9 +229,7 @@ impl Write {
         if self.verb == "observed" {
             // The observation is the seen-working record the QA hold asked for, so it releases the hold either way.
             let mut seen = derived(&prev, now);
-            let mut observed = json!({"evidence": note, "by": by, "ts": now, "owner": land.get("owner"), "land": land.get("land"), "sha": land.get("sha")});
-            // THE PROOF RIDES ON THE ROW (task/12860): a reader sees which commit was checked, against which trunk, and
-            // which of the row's paths it touched, rather than re-running the check to believe the close.
+            let mut observed = json!({"evidence": note, "by": by, "ts": now, "owner": land.get("owner"), "land": land.get("land"), "sha": land.get("sha"), "rank": self.observed_rank});
             if let Some(proof) = &self.proof {
                 observed["commit"] = proof.clone();
             }
@@ -285,8 +260,6 @@ impl Write {
         Ok(Some(row))
     }
 
-    /// gen3 _legacy_amend's update leg: the project moved with its witnessed project_move, or the priority set with its
-    /// reason (an empty reason drops the old one); None when the row already says so.
     fn updated(&mut self, prev: &Row) -> Option<Row> {
         let (by, now, why) = (self.by.clone(), self.now, self.because.clone());
         if let Some(target) = self.project.clone() {

@@ -12,9 +12,8 @@ use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 
-// ============================================================================
-// 7. saiddone (fleetd/bones/saiddone.py)
-// ============================================================================
+pub mod leftovers;
+
 
 #[derive(Clone, Debug, Default)]
 pub struct PromiseItem {
@@ -127,9 +126,6 @@ pub fn saiddone_due_text(turns: i64, sentence: &str, width: usize) -> String {
     )
 }
 
-// ============================================================================
-// 8. retrocomplete (fleetd/bones/retrocomplete.py)
-// ============================================================================
 
 pub fn norm_relpath(path: &str) -> Result<String, String> {
     let raw = path.trim().replace('\\', "/");
@@ -250,7 +246,6 @@ pub fn lint_same_scope(
 
 pub const RETRO_SUB: &str = "timer:kernel:sub:retro-complete-open";
 pub const RETRO_REMEDY: &str = "retro-complete-digest";
-/// gen3 retrocomplete.DEFAULT_DEADLINE_S: a claimer has 12 h to touch the original artifact.
 pub const RETRO_DEADLINE_S: f64 = 12.0 * 3600.0;
 
 const RETRO_CACHE_CAP: usize = 32;
@@ -486,13 +481,11 @@ fn retro_state_arc(ledger: &Path) -> Arc<RetroData> {
     }
 }
 
-/// gen3 retrocomplete load_state: `<global>/.state/retro-complete.jsonl` folded into ({id: open row}, {id: close row}).
 pub fn retro_state(ledger: &Path) -> (BTreeMap<String, Value>, BTreeMap<String, Value>) {
     let data = retro_state_arc(ledger);
     (data.opened.clone(), data.closed.clone())
 }
 
-/// gen3 retrocomplete query: `fleet q retro-complete [--seat S] [--all]`.
 pub fn retro_query(ledger: &Path, args: &[String]) -> Vec<String> {
     let (opened, closed) = retro_state(ledger);
     let all = args.iter().any(|a| a == "--all");
@@ -521,8 +514,6 @@ struct RetroOpen {
 }
 
 impl crate::clock::Body for RetroOpen {
-    /// gen3 retro-complete-open: each open id not closed is held as obligation `retro-complete/<id>` on its claimer, due
-    /// 12 h after it opened, kept when breached, discharged by a close row touching its original artifact.
     fn run(&mut self, _ctx: &mut crate::clock::Ctx) -> crate::clock::Outcome {
         let data = retro_state_arc(&self.ledger);
         let mut changed = false;
@@ -568,8 +559,6 @@ impl crate::clock::Body for RetroView {
     }
 }
 
-/// gen3 retrocomplete.mount: subscription `retro-complete-open` on the ledger, remedy `retro-complete-digest`, and the
-/// projection `fleet q retro-complete`.
 pub fn mount_retro(bones: &crate::Bones) -> Result<(), String> {
     let ledger = bones.state_root().join(".state").join("retro-complete.jsonl");
     bones.remedy(RETRO_REMEDY, true, Box::new(|b: &crate::kernel::Breach| {
@@ -583,9 +572,6 @@ pub fn mount_retro(bones: &crate::Bones) -> Result<(), String> {
     bones.project("retro-complete", 5, crate::clock::Mount { inputs: Vec::new(), due_in: None, at_start: false, doc, body: Box::new(RetroView(ledger)) })
 }
 
-// ============================================================================
-// 9. waits (fleetd/bones/waits.py)
-// ============================================================================
 
 pub const WAIT_TERMINAL: [&str; 4] = ["SUCCEEDED", "FAILED", "UNKNOWN", "CANCELLED"];
 
@@ -915,9 +901,6 @@ pub fn serve_waits(waits: &[WaitRow], args: &[String], now: f64, default_min_s: 
     (out, 0)
 }
 
-// ============================================================================
-// 10. leftovers (fleetd/bones/leftovers.py)
-// ============================================================================
 
 #[derive(Clone, Debug)]
 pub struct LeftoversConfig {
@@ -959,14 +942,27 @@ pub struct PaneEntry {
     pub last_output_s: f64,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct LeftoverItem {
     pub key: String,
     pub pattern: String,
     pub pid: u32,
+    pub start: u64,
+    pub what: String,
+    pub age_s: i64,
     pub owner: Option<String>,
     pub act: String,
     pub why: String,
+}
+
+fn what_of(row: &ProcEntry) -> String {
+    let argv = row.argv.join(" ");
+    let clipped: String = argv.chars().take(160).collect();
+    if clipped.is_empty() {
+        format!("pid {} `{}`", row.pid, row.comm)
+    } else {
+        format!("pid {} `{}`", row.pid, clipped)
+    }
 }
 
 pub fn find_leftover_candidates(
@@ -1010,6 +1006,9 @@ pub fn find_leftover_candidates(
                     key: format!("hung-stdin/{}@{}", row.pid, row.start),
                     pattern: "hung-stdin".into(),
                     pid: row.pid,
+                    start: row.start,
+                    what: what_of(row),
+                    age_s: row.age_s as i64,
                     owner: Some(seat.clone()),
                     act: "stop".into(),
                     why: format!(
@@ -1035,8 +1034,11 @@ pub fn find_leftover_candidates(
                 key: format!("orphan-script/{}@{}", row.pid, row.start),
                 pattern: "orphan-script".into(),
                 pid: row.pid,
+                start: row.start,
+                what: what_of(row),
+                age_s: row.age_s as i64,
                 owner: row.seat.clone(),
-                act: "stop".into(),
+                act: "report".into(),
                 why: format!(
                     "reparented script in session {sess}, running {}",
                     format_span(row.age_s)
@@ -1058,6 +1060,9 @@ pub fn find_leftover_candidates(
                 key: format!("idle-shell-pane/{}@{}", p.handle, p.leader),
                 pattern: "idle-shell-pane".into(),
                 pid: p.leader,
+                start: lead.start,
+                what: format!("pane {} ({}, pid {})", p.handle, if p.title.is_empty() { "shell" } else { &p.title }, p.leader),
+                age_s: p.last_output_s as i64,
                 owner: None,
                 act: "close".into(),
                 why: format!(
@@ -1070,9 +1075,6 @@ pub fn find_leftover_candidates(
     out
 }
 
-// ============================================================================
-// 11. discards (fleetd/bones/discards.py)
-// ============================================================================
 
 #[derive(Clone, Debug)]
 pub struct DiscardConfig {
@@ -1138,7 +1140,7 @@ pub fn parse_block_stat(text: &str) -> Option<DeviceStat> {
     })
 }
 
-/// Parse systemd's English UTC ExecMainStartTimestamp (`"Mon 2025-11-24 16:00:00 UTC"`) -> epoch.
+/// Parse systemd's English UTC ExecMainStartTimestamp -> epoch.
 pub fn parse_utc_start(text: &str) -> Option<f64> {
     let body = text.strip_suffix(" UTC")?;
     let mut parts = body.split_whitespace();
@@ -1274,9 +1276,6 @@ pub fn discard_item(
     })
 }
 
-// ============================================================================
-// 12. conflict (fleetd/bones/conflict.py)
-// ============================================================================
 
 #[derive(Clone, Debug)]
 pub struct ConflictDelivery {

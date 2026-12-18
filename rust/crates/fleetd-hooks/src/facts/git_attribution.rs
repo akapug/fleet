@@ -1,13 +1,6 @@
 //! Bounded git fact readers for `seat-attribution` (`rules/seat_attribution.ts`).
-//!
-//! Ported from Gen3 `fleetd/hooks/rungs/seat_attribution.py`, `fleetd/attribution.py`,
-//! and `rust/crates/fleetd-rulehost/src/git_attribution.rs`:
-//! - `git.rev_parse`: `git -C <at> rev-parse --verify <rev>^{commit}`
-//! - `git.published_tips`: config walk + push URL + live `ls-remote --refs` (with tracking-ref fallback)
-//! - `git.other_remote_tips`: live `ls-remote` branch/tag tips from sibling remotes
-//! - `git.scan_commits`: `git -C <at> rev-list` + column-0 credit trailer / footer / identity scan
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
@@ -23,6 +16,46 @@ pub(super) use fleetd_infra::attribution::{credit, py_casefold};
 use fleetd_infra::attribution::py_splitlines;
 
 const MAX_ATTR_STDOUT: usize = 16 << 20;
+/// Reserve kept ahead of a hook call's wall deadline for remote git reads (`git.published_tips`,
+/// `git.other_remote_tips`) so a slow remote falls back cleanly before `hook_deadline` abandons
+/// the worker thread, leaving headroom for local `git.scan_commits` and response encoding.
+const REMOTE_DEADLINE_RESERVE: Duration = Duration::from_millis(450);
+/// Reserve kept ahead of a hook call's wall deadline for local git reads (`git.scan_commits`, `git.rev_parse`).
+const LOCAL_DEADLINE_RESERVE: Duration = Duration::from_millis(50);
+
+/// One shared wall deadline across every git subprocess inside a single attribution fact read,
+/// bounded by both `judge.attribution_git_seconds` and the enclosing hook call's deadline.
+#[derive(Clone, Copy)]
+pub(super) struct Budget {
+    deadline: Instant,
+}
+
+impl Budget {
+    fn from_seconds(seconds: f64, call_deadline: Option<Instant>, reserve: Duration) -> Result<Self, AttrGitErr> {
+        if !seconds.is_finite() || seconds <= 0.0 {
+            return Err(AttrGitErr::InvalidTimeout);
+        }
+        let dur = Duration::try_from_secs_f64(seconds).map_err(|_| AttrGitErr::InvalidTimeout)?;
+        let now = Instant::now();
+        let mut deadline = now.checked_add(dur).unwrap_or(now);
+        if let Some(cap) = call_deadline {
+            let capped = now + cap.saturating_duration_since(now).saturating_sub(reserve);
+            if capped < deadline {
+                deadline = capped;
+            }
+        }
+        Ok(Self { deadline })
+    }
+
+    pub(super) fn remaining(&self) -> Option<Duration> {
+        let rem = self.deadline.checked_duration_since(Instant::now())?;
+        (!rem.is_zero()).then_some(rem)
+    }
+
+    pub(super) fn remaining_secs(&self) -> Option<f64> {
+        self.remaining().map(|d| d.as_secs_f64())
+    }
+}
 
 pub(super) enum AttrGitErr { InvalidTimeout, Timeout, Truncated, Spawn }
 #[derive(Clone, Copy)]
@@ -72,8 +105,20 @@ fn run_attr_git_with(
     Ok((got.code().unwrap_or(-1), got.out_text()))
 }
 
-pub(super) fn run_attr_git(at: &str, args: &[&str], stdin: Option<&[u8]>, seconds: f64) -> Result<(i32, String), AttrGitErr> {
-    run_attr_git_with(Some(at), None, args, stdin, seconds)
+pub(super) fn run_attr_git_budget(at: &str, args: &[&str], stdin: Option<&[u8]>, budget: Budget) -> Result<(i32, String), AttrGitErr> {
+    let Some(rem) = budget.remaining_secs() else { return Err(AttrGitErr::Timeout); };
+    run_attr_git_with(Some(at), None, args, stdin, rem)
+}
+
+fn run_attr_git_with_budget(
+    dir: Option<&str>,
+    git_dir: Option<&Path>,
+    args: &[&str],
+    stdin: Option<&[u8]>,
+    budget: Budget,
+) -> Result<(i32, String), AttrGitErr> {
+    let Some(rem) = budget.remaining_secs() else { return Err(AttrGitErr::Timeout); };
+    run_attr_git_with(dir, git_dir, args, stdin, rem)
 }
 
 pub(super) fn is_oid(s: &str) -> bool {
@@ -160,7 +205,7 @@ fn local_dest(at: &str, destination: &str) -> Option<LocalDest> {
 
 /// Partition `<oid> <objecttype>` rows into commit OIDs, peeling only annotated `tag` objects via stdin
 /// `cat-file --batch-check` (zero `rev-parse` argv explosion) and failing closed on non-commit objects.
-fn commits_from_typed_rows(at: &str, typed_rows: &str, seconds: f64) -> Result<Vec<String>, LiveErr> {
+fn commits_from_typed_rows(at: &str, typed_rows: &str, budget: Budget) -> Result<Vec<String>, LiveErr> {
     let (mut commits, mut tags) = (BTreeSet::new(), BTreeSet::new());
     for row in py_splitlines(typed_rows) {
         let Some((oid, ty)) = row.split_once(' ') else { return Err(LiveErr::Unreadable); };
@@ -183,11 +228,11 @@ fn commits_from_typed_rows(at: &str, typed_rows: &str, seconds: f64) -> Result<V
             tag_in.push_str(oid);
             tag_in.push_str("^{commit}\n");
         }
-        let (rc, peeled) = match run_attr_git(
+        let (rc, peeled) = match run_attr_git_budget(
             at,
             &["cat-file", "--batch-check=%(objectname) %(objecttype)"],
             Some(tag_in.as_bytes()),
-            seconds,
+            budget,
         ) {
             Ok(res) => res,
             Err(AttrGitErr::Truncated) => return Err(LiveErr::Truncated),
@@ -205,28 +250,193 @@ fn commits_from_typed_rows(at: &str, typed_rows: &str, seconds: f64) -> Result<V
     Ok(commits.into_iter().collect())
 }
 
-fn resolve_local_oids(at: &str, unique_oids: &[String], seconds: f64) -> Result<Vec<String>, LiveErr> {
+fn resolve_local_oids(at: &str, unique_oids: &[String], budget: Budget) -> Result<Vec<String>, LiveErr> {
     if unique_oids.is_empty() { return Ok(Vec::new()); }
     let mut batch_in = String::with_capacity(unique_oids.len() * 41);
     for oid in unique_oids {
         batch_in.push_str(oid);
         batch_in.push('\n');
     }
-    let (rc, present) = match run_attr_git(
+    let (rc, present) = match run_attr_git_budget(
         at,
         &["cat-file", "--batch-check=%(objectname) %(objecttype)"],
         Some(batch_in.as_bytes()),
-        seconds,
+        budget,
     ) {
         Ok(res) => res,
         Err(AttrGitErr::Truncated) => return Err(LiveErr::Truncated),
         Err(_) => return Err(LiveErr::Unreadable),
     };
     if rc != 0 { return Err(LiveErr::Unreadable); }
-    commits_from_typed_rows(at, &present, seconds)
+    commits_from_typed_rows(at, &present, budget)
 }
 
+const LS_REMOTE_CACHE_MAX: usize = 64;
+const LS_REMOTE_CACHE_TTL: Duration = Duration::from_secs(60);
+const LS_REMOTE_MAX_REFRESHERS: usize = 16;
+const LS_REMOTE_BG_TIMEOUT: Duration = Duration::from_secs(10);
+
 type LsRemoteKey = (Option<String>, String, Vec<String>);
+
+#[derive(Default)]
+struct LsRemoteCache {
+    tick: u64,
+    entries: HashMap<LsRemoteKey, (u64, Instant, Arc<Vec<String>>)>,
+}
+
+fn ensure_ls_remote_heap_registered() {
+    static ONCE: OnceLock<()> = OnceLock::new();
+    ONCE.get_or_init(|| {
+        fleetd_infra::heap::register(|| {
+            let r = fleetd_infra::heap::Reading::new(
+                "hooks.git_attribution.ls_remote",
+                "facts/git_attribution.rs:ls_remote_cache",
+                "TTL-cached network git ls-remote tip OIDs",
+            )
+            .bound(LS_REMOTE_CACHE_MAX)
+            .read(ls_remote_cache(), |r, st| r.of(st.entries.len(), &st.entries));
+            Some(vec![r])
+        });
+    });
+}
+
+fn ls_remote_cache() -> &'static Mutex<LsRemoteCache> {
+    static CACHE: OnceLock<Mutex<LsRemoteCache>> = OnceLock::new();
+    ensure_ls_remote_heap_registered();
+    CACHE.get_or_init(|| Mutex::new(LsRemoteCache::default()))
+}
+
+fn ls_remote_refreshing() -> &'static Mutex<HashSet<LsRemoteKey>> {
+    static SET: OnceLock<Mutex<HashSet<LsRemoteKey>>> = OnceLock::new();
+    SET.get_or_init(|| Mutex::new(HashSet::new()))
+}
+
+#[cfg(test)]
+fn ls_remote_refresh_signal() -> &'static (Mutex<HashMap<LsRemoteKey, u64>>, Condvar) {
+    static SIG: OnceLock<(Mutex<HashMap<LsRemoteKey, u64>>, Condvar)> = OnceLock::new();
+    SIG.get_or_init(|| (Mutex::new(HashMap::new()), Condvar::new()))
+}
+
+struct RefreshGuard {
+    key: LsRemoteKey,
+}
+
+impl Drop for RefreshGuard {
+    fn drop(&mut self) {
+        ls_remote_refreshing().lock().unwrap_or_else(|e| e.into_inner()).remove(&self.key);
+        #[cfg(test)]
+        {
+            let (lock, cv) = ls_remote_refresh_signal();
+            let mut counts = lock.lock().unwrap_or_else(|e| e.into_inner());
+            *counts.entry(self.key.clone()).or_default() += 1;
+            cv.notify_all();
+        }
+    }
+}
+
+fn ls_remote_key(at: &str, destination: &str, patterns: &[&str]) -> LsRemoteKey {
+    (
+        find_git_dir(at).map(|g| git_common_dir(&g)),
+        destination.to_string(),
+        if patterns.is_empty() { vec!["refs/*".into()] } else { patterns.iter().map(|s| (*s).to_string()).collect() },
+    )
+}
+
+fn spawn_ls_remote_refresh(key: LsRemoteKey, at: &str, destination: &str, patterns: &[&str]) {
+    {
+        let mut refreshing = ls_remote_refreshing().lock().unwrap_or_else(|e| e.into_inner());
+        if refreshing.contains(&key) || refreshing.len() >= LS_REMOTE_MAX_REFRESHERS {
+            return;
+        }
+        refreshing.insert(key.clone());
+    }
+    let at_owned = at.to_string();
+    let dest_owned = destination.to_string();
+    let pats_owned: Vec<String> = patterns.iter().map(|s| (*s).to_string()).collect();
+    let spawn_key = key.clone();
+    let spawned = std::thread::Builder::new()
+        .name("git-ls-remote-refresh".into())
+        .spawn(move || {
+            let _guard = RefreshGuard { key: spawn_key.clone() };
+            let pat_refs: Vec<&str> = pats_owned.iter().map(String::as_str).collect();
+            let bg_budget = Budget { deadline: Instant::now() + LS_REMOTE_BG_TIMEOUT };
+            match fetch_ls_remote_oids(&at_owned, &dest_owned, &pat_refs, bg_budget) {
+                Ok(oids) => {
+                    let mut cache = ls_remote_cache().lock().unwrap_or_else(|e| e.into_inner());
+                    cache.tick = cache.tick.wrapping_add(1);
+                    let tick = cache.tick;
+                    if !cache.entries.contains_key(&spawn_key) && cache.entries.len() >= LS_REMOTE_CACHE_MAX {
+                        if let Some(evict) = cache
+                            .entries
+                            .iter()
+                            .min_by_key(|(_, (t, _, _))| *t)
+                            .map(|(k, _)| k.clone())
+                        {
+                            cache.entries.remove(&evict);
+                        }
+                    }
+                    cache.entries.insert(spawn_key, (tick, Instant::now(), oids));
+                }
+                Err(_) => {
+                    let mut cache = ls_remote_cache().lock().unwrap_or_else(|e| e.into_inner());
+                    if cache
+                        .entries
+                        .get(&spawn_key)
+                        .is_some_and(|(_, fetched_at, _)| fetched_at.elapsed() >= LS_REMOTE_CACHE_TTL)
+                    {
+                        cache.entries.remove(&spawn_key);
+                    }
+                }
+            }
+        });
+    if spawned.is_err() {
+        ls_remote_refreshing().lock().unwrap_or_else(|e| e.into_inner()).remove(&key);
+    }
+}
+
+/// Read `ls-remote` tip OIDs without blocking the hook hot path on network RTT.
+/// Local destinations (`names_local_path`) stay 100% live via `ls_remote_oids_in_flight`.
+/// Network destinations serve fresh/stale entries from a bounded TTL cache and refresh off-path;
+/// cold misses schedule a background refresh and immediately fail closed to local tracking refs.
+fn ls_remote_oids_cached(at: &str, destination: &str, patterns: &[&str], budget: Budget) -> Result<Arc<Vec<String>>, LiveErr> {
+    if destination.is_empty() || destination.starts_with('-') {
+        return Err(LiveErr::Unreadable);
+    }
+    if names_local_path(destination) {
+        return ls_remote_oids_in_flight(at, destination, patterns, budget);
+    }
+    #[cfg(test)]
+    TEST_GIT_LOG.with(|cell| {
+        if let Some(log) = cell.borrow_mut().as_mut() {
+            log.push(GitCallLog { subcmd: "ls-remote-bg".into(), argc: 0, had_stdin: false });
+        }
+    });
+    let key = ls_remote_key(at, destination, patterns);
+    let lookup = {
+        let mut cache = ls_remote_cache().lock().unwrap_or_else(|e| e.into_inner());
+        let next_tick = cache.tick.wrapping_add(1);
+        if let Some((tick, fetched_at, oids)) = cache.entries.get_mut(&key) {
+            let fresh = fetched_at.elapsed() < LS_REMOTE_CACHE_TTL;
+            *tick = next_tick;
+            let oids = Arc::clone(oids);
+            cache.tick = next_tick;
+            Some((fresh, oids))
+        } else {
+            None
+        }
+    };
+    match lookup {
+        Some((true, oids)) => Ok(oids),
+        Some((false, oids)) => {
+            spawn_ls_remote_refresh(key, at, destination, patterns);
+            Ok(oids)
+        }
+        None => {
+            spawn_ls_remote_refresh(key, at, destination, patterns);
+            Err(LiveErr::Unreadable)
+        }
+    }
+}
 
 struct LsFlight {
     state: Mutex<Option<Result<Arc<Vec<String>>, LiveErr>>>,
@@ -264,13 +474,13 @@ impl Drop for FlightGuard {
     fn drop(&mut self) { self.finish(Err(LiveErr::Unreadable)); }
 }
 
-fn fetch_ls_remote_oids(at: &str, destination: &str, patterns: &[&str], seconds: f64) -> Result<Arc<Vec<String>>, LiveErr> {
+fn fetch_ls_remote_oids(at: &str, destination: &str, patterns: &[&str], budget: Budget) -> Result<Arc<Vec<String>>, LiveErr> {
     if destination.is_empty() || destination.starts_with('-') {
         return Err(LiveErr::Unreadable);
     }
     let mut ls_args = vec!["ls-remote", "--refs", "--", destination];
     if patterns.is_empty() { ls_args.push("refs/*"); } else { ls_args.extend_from_slice(patterns); }
-    let (rc, out) = match run_attr_git(at, &ls_args, None, seconds) {
+    let (rc, out) = match run_attr_git_budget(at, &ls_args, None, budget) {
         Ok(res) => res,
         Err(AttrGitErr::Truncated) => return Err(LiveErr::Truncated),
         Err(_) => return Err(LiveErr::Unreadable),
@@ -287,15 +497,9 @@ fn fetch_ls_remote_oids(at: &str, destination: &str, patterns: &[&str], seconds:
 }
 
 /// Coalesce strictly overlapping concurrent `ls-remote` calls (0 ms TTL: never cached after completion).
-fn ls_remote_oids_in_flight(at: &str, destination: &str, patterns: &[&str], seconds: f64) -> Result<Arc<Vec<String>>, LiveErr> {
-    if !seconds.is_finite() || seconds <= 0.0 { return Err(LiveErr::Unreadable); }
-    let Ok(budget) = Duration::try_from_secs_f64(seconds) else { return Err(LiveErr::Unreadable); };
-    let deadline = Instant::now() + budget;
-    let key: LsRemoteKey = (
-        find_git_dir(at).map(|g| git_common_dir(&g)),
-        destination.to_string(),
-        if patterns.is_empty() { vec!["refs/*".into()] } else { patterns.iter().map(|s| (*s).to_string()).collect() },
-    );
+fn ls_remote_oids_in_flight(at: &str, destination: &str, patterns: &[&str], budget: Budget) -> Result<Arc<Vec<String>>, LiveErr> {
+    if budget.remaining().is_none() { return Err(LiveErr::Unreadable); }
+    let key = ls_remote_key(at, destination, patterns);
     let existing = {
         let mut map = in_flight_ls().lock().unwrap_or_else(|e| e.into_inner());
         if let Some(flight) = map.get(&key) {
@@ -305,7 +509,7 @@ fn ls_remote_oids_in_flight(at: &str, destination: &str, patterns: &[&str], seco
             map.insert(key.clone(), Arc::clone(&flight));
             let mut guard = FlightGuard { key, flight, finished: false };
             drop(map);
-            let res = fetch_ls_remote_oids(at, destination, patterns, seconds);
+            let res = fetch_ls_remote_oids(at, destination, patterns, budget);
             guard.finish(res.clone());
             return res;
         }
@@ -313,7 +517,7 @@ fn ls_remote_oids_in_flight(at: &str, destination: &str, patterns: &[&str], seco
     if let Some(flight) = existing {
         let mut st = flight.state.lock().unwrap_or_else(|e| e.into_inner());
         while st.is_none() {
-            let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
+            let Some(rem) = budget.remaining() else {
                 return Err(LiveErr::Unreadable);
             };
             let (guard, timed) = flight.cv.wait_timeout(st, rem).unwrap_or_else(|e| e.into_inner());
@@ -325,11 +529,8 @@ fn ls_remote_oids_in_flight(at: &str, destination: &str, patterns: &[&str], seco
             Err(LiveErr::Truncated) => return Err(LiveErr::Truncated),
             Err(LiveErr::Unreadable) => {
                 // Leader may have had a shorter timeout; retry once if our own budget remains.
-                let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
-                    return Err(LiveErr::Unreadable);
-                };
-                if rem.as_secs_f64() > 0.05 {
-                    return fetch_ls_remote_oids(at, destination, patterns, rem.as_secs_f64());
+                if budget.remaining().is_some_and(|rem| rem > Duration::from_millis(50)) {
+                    return fetch_ls_remote_oids(at, destination, patterns, budget);
                 }
                 return Err(LiveErr::Unreadable);
             }
@@ -338,31 +539,31 @@ fn ls_remote_oids_in_flight(at: &str, destination: &str, patterns: &[&str], seco
     Err(LiveErr::Unreadable)
 }
 
-fn live_commits(at: &str, destination: &str, seconds: f64, patterns: &[&str]) -> Result<Vec<String>, LiveErr> {
+fn live_commits(at: &str, destination: &str, budget: Budget, patterns: &[&str]) -> Result<Vec<String>, LiveErr> {
     if let (Some(dest), Some(prefixes)) = (local_dest(at, destination), for_each_ref_prefixes(patterns)) {
         match dest {
             LocalDest::SelfRepo => {
                 let mut args: Vec<&str> = Vec::with_capacity(2 + prefixes.len());
                 args.extend(["for-each-ref", "--format=%(objectname) %(objecttype)"]);
                 args.extend(prefixes.iter().map(String::as_str));
-                let (rc, out) = match run_attr_git(at, &args, None, seconds) {
+                let (rc, out) = match run_attr_git_budget(at, &args, None, budget) {
                     Ok(res) => res,
                     Err(AttrGitErr::Truncated) => return Err(LiveErr::Truncated),
                     Err(_) => return Err(LiveErr::Unreadable),
                 };
                 if rc != 0 { return Err(LiveErr::Unreadable); }
                 if out.is_empty() { return Ok(Vec::new()); }
-                return commits_from_typed_rows(at, &out, seconds);
+                return commits_from_typed_rows(at, &out, budget);
             }
             LocalDest::Worktree(ref path) | LocalDest::Bare(ref path) => {
                 let mut args: Vec<&str> = Vec::with_capacity(2 + prefixes.len());
                 args.extend(["for-each-ref", "--format=%(objectname)"]);
                 args.extend(prefixes.iter().map(String::as_str));
                 let run = if matches!(dest, LocalDest::Bare(_)) {
-                    run_attr_git_with(None, Some(path), &args, None, seconds)
+                    run_attr_git_with_budget(None, Some(path), &args, None, budget)
                 } else {
                     let Some(path_str) = path.to_str() else { return Err(LiveErr::Unreadable); };
-                    run_attr_git(path_str, &args, None, seconds)
+                    run_attr_git_budget(path_str, &args, None, budget)
                 };
                 let (rc, out) = match run {
                     Ok(res) => res,
@@ -373,20 +574,20 @@ fn live_commits(at: &str, destination: &str, seconds: f64, patterns: &[&str]) ->
                 let unique: BTreeSet<String> = py_splitlines(&out).into_iter().map(str::to_string).collect();
                 if unique.iter().any(|o| !is_oid(o)) { return Err(LiveErr::Unreadable); }
                 let oids: Vec<String> = unique.into_iter().collect();
-                return resolve_local_oids(at, &oids, seconds);
+                return resolve_local_oids(at, &oids, budget);
             }
         }
     }
-    let oids = ls_remote_oids_in_flight(at, destination, patterns, seconds)?;
-    resolve_local_oids(at, &oids, seconds)
+    let oids = ls_remote_oids_cached(at, destination, patterns, budget)?;
+    resolve_local_oids(at, &oids, budget)
 }
 
-fn tracking_commits(at: &str, target: &str, destination: &str, seconds: f64) -> Vec<String> {
+fn tracking_commits(at: &str, target: &str, destination: &str, budget: Budget) -> Vec<String> {
     if target.is_empty() || target.starts_with('-') || target.contains(['*', '?', '[', '\\']) { return Vec::new(); }
-    let Ok((0, fetched)) = run_attr_git(at, &["remote", "get-url", "--all", "--", target], None, seconds) else { return Vec::new(); };
+    let Ok((0, fetched)) = run_attr_git_budget(at, &["remote", "get-url", "--all", "--", target], None, budget) else { return Vec::new(); };
     if py_splitlines(&fetched) != [destination] { return Vec::new(); }
     let prefix = format!("refs/remotes/{target}/");
-    let Ok((0, refs)) = run_attr_git(at, &["for-each-ref", "--format=%(objectname) %(objecttype)", &prefix], None, seconds) else {
+    let Ok((0, refs)) = run_attr_git_budget(at, &["for-each-ref", "--format=%(objectname) %(objecttype)", &prefix], None, budget) else {
         return Vec::new();
     };
     let unique: BTreeSet<String> = py_splitlines(&refs).into_iter()
@@ -395,13 +596,16 @@ fn tracking_commits(at: &str, target: &str, destination: &str, seconds: f64) -> 
     unique.into_iter().collect()
 }
 
-pub(crate) fn read_git_rev_parse(args: &Value) -> Result<Value, String> {
+pub(crate) fn read_git_rev_parse(ctx: Option<&LiveFactContext>, args: &Value) -> Result<Value, String> {
     let obj = args.as_object().ok_or("git.rev_parse wants object")?;
     let at = obj.get("at").and_then(Value::as_str).ok_or("git.rev_parse wants at: string")?;
     let rev = obj.get("rev").and_then(Value::as_str).ok_or("git.rev_parse wants rev: string")?;
     let secs = req_seconds(obj, "git.rev_parse")?;
+    let Ok(budget) = Budget::from_seconds(secs, ctx.and_then(|c| c.deadline), LOCAL_DEADLINE_RESERVE) else {
+        return Ok(Value::Null);
+    };
     let spec = format!("{rev}^{{commit}}");
-    Ok(match run_attr_git(at, &["rev-parse", "--verify", "--end-of-options", &spec], None, secs) {
+    Ok(match run_attr_git_budget(at, &["rev-parse", "--verify", "--end-of-options", &spec], None, budget) {
         Ok((rc, out)) => json!({ "rc": rc, "out": out }),
         Err(_) => Value::Null,
     })
@@ -417,10 +621,10 @@ fn escape_ere(s: &str) -> String {
     out
 }
 
-fn resolve_default_target(at: &str, secs: f64) -> Option<String> {
+fn resolve_default_target(at: &str, budget: Budget) -> Option<String> {
     let (_gitdir, cur) = git_head_info(at);
     let Some(b) = cur else {
-        let Ok((rc, out)) = run_attr_git(at, &["config", "--get", "remote.pushDefault"], None, secs) else {
+        let Ok((rc, out)) = run_attr_git_budget(at, &["config", "--get", "remote.pushDefault"], None, budget) else {
             return None;
         };
         if rc == 0 {
@@ -430,7 +634,7 @@ fn resolve_default_target(at: &str, secs: f64) -> Option<String> {
         return Some("origin".to_string());
     };
     let pat = format!("^(branch\\.{}\\.(pushremote|remote)|remote\\.pushdefault)$", escape_ere(&b));
-    let Ok((rc, out)) = run_attr_git(at, &["config", "--null", "--get-regexp", &pat], None, secs) else {
+    let Ok((rc, out)) = run_attr_git_budget(at, &["config", "--null", "--get-regexp", &pat], None, budget) else {
         return None;
     };
     if rc != 0 { return Some("origin".to_string()); }
@@ -461,15 +665,18 @@ pub(crate) fn read_git_published_tips(ctx: Option<&LiveFactContext>, args: &Valu
         _ => return Err("git.published_tips target must be a string or null".into()),
     };
     let secs = req_seconds(obj, "git.published_tips")?;
+    let Ok(budget) = Budget::from_seconds(secs, ctx.and_then(|c| c.deadline), REMOTE_DEADLINE_RESERVE) else {
+        return Ok(json!({ "ok": false, "commits": [], "target": null, "destination": null }));
+    };
     let named = target_arg.clone();
     let target = match target_arg {
         Some(t) => t,
-        None => match resolve_default_target(at, secs) {
+        None => match resolve_default_target(at, budget) {
             Some(t) => t,
             None => return Ok(json!({ "ok": false, "commits": [], "target": null, "destination": null })),
         },
     };
-    let Ok((rc, out)) = run_attr_git(at, &["remote", "get-url", "--push", "--all", "--", &target], None, secs) else {
+    let Ok((rc, out)) = run_attr_git_budget(at, &["remote", "get-url", "--push", "--all", "--", &target], None, budget) else {
         return Ok(json!({ "ok": false, "commits": [], "target": null, "destination": null }));
     };
     let destination = if rc == 0 {
@@ -480,23 +687,48 @@ pub(crate) fn read_git_published_tips(ctx: Option<&LiveFactContext>, args: &Valu
         target.clone()
     };
     if let Some(ctx) = ctx.filter(|_| !names_local_path(&destination)) {
-        if let Some(mut clean) = attribution_clean::tips_for_push(ctx, at, named.as_deref(), secs) {
+        if let Some(mut clean) = attribution_clean::tips_for_push(ctx, at, named.as_deref(), budget) {
             // The mark carries the clean path to `git.scan_commits` (the rule hands `commits` on as its exclusions).
             clean.push(attribution_clean::CLEAN_MARK.to_string());
             return Ok(json!({ "ok": false, "commits": clean, "target": target, "destination": destination, "clean": true }));
         }
     }
-    match live_commits(at, &destination, secs, &["refs/*"]) {
+    match live_commits(at, &destination, budget, &["refs/*"]) {
         Ok(commits) => Ok(json!({ "ok": true, "commits": commits, "target": target, "destination": destination })),
         Err(LiveErr::Truncated) => Err("git.published_tips output truncated".into()),
         Err(LiveErr::Unreadable) => {
-            let tracking = tracking_commits(at, &target, &destination, secs);
+            let tracking = tracking_commits(at, &target, &destination, budget);
             Ok(json!({ "ok": false, "commits": tracking, "target": target, "destination": destination }))
         }
     }
 }
 
-pub(crate) fn read_git_other_remote_tips(args: &Value) -> Result<Value, String> {
+fn plain_github_slug(url: &str) -> Option<String> {
+    let word = |s: &str| !s.is_empty() && s.chars().all(|c| c.is_ascii_alphanumeric() || "_.~-".contains(c));
+    let rest = if let Some(r) = url.strip_prefix("git@github.com:").or_else(|| url.strip_prefix("ssh://git@github.com/")) {
+        r
+    } else {
+        let r = url.strip_prefix("https://")?;
+        match r.strip_prefix("github.com/") {
+            Some(r) => r,
+            None => {
+                let (user, host) = r.split_once('@')?;
+                let (name, pass) = user.split_once(':').unwrap_or((user, ""));
+                if !word(name) || !(pass.is_empty() || word(pass)) {
+                    return None;
+                }
+                host.strip_prefix("github.com/")?
+            }
+        }
+    };
+    let rest = rest.strip_suffix('/').unwrap_or(rest);
+    let rest = rest.strip_suffix(".git").filter(|r| !r.ends_with('/')).unwrap_or(rest);
+    let (owner, repo) = rest.split_once('/')?;
+    let ok = |s: &str, extra: &str| !s.is_empty() && s.chars().all(|c| c.is_ascii_alphanumeric() || extra.contains(c));
+    (ok(owner, "-") && ok(repo, "_.-") && !repo.trim_matches('.').is_empty()).then(|| format!("{owner}/{repo}"))
+}
+
+pub(crate) fn read_git_other_remote_tips(ctx: Option<&LiveFactContext>, args: &Value) -> Result<Value, String> {
     let obj = args.as_object().ok_or("git.other_remote_tips wants object")?;
     let at = obj.get("at").and_then(Value::as_str).ok_or("git.other_remote_tips wants at: string")?;
     let target = match obj.get("target") {
@@ -510,16 +742,24 @@ pub(crate) fn read_git_other_remote_tips(args: &Value) -> Result<Value, String> 
         _ => return Err("git.other_remote_tips destination must be a string or null".into()),
     };
     let secs = req_seconds(obj, "git.other_remote_tips")?;
-    let (rc, out) = match run_attr_git(at, &["remote"], None, secs) {
+    let Ok(budget) = Budget::from_seconds(secs, ctx.and_then(|c| c.deadline), REMOTE_DEADLINE_RESERVE) else {
+        return Ok(json!([]));
+    };
+    let (rc, out) = match run_attr_git_budget(at, &["remote"], None, budget) {
         Ok(res) => res,
         Err(AttrGitErr::Truncated) => return Err("git.other_remote_tips output truncated".into()),
         Err(_) => return Ok(json!([])),
     };
     if rc != 0 { return Ok(json!([])); }
+    let approved: Vec<String> = ctx.and_then(|c| c.settings.get("judge.attribution_upstreams").and_then(Value::as_array))
+        .map(|words| words.iter().filter_map(Value::as_str).map(str::to_string).collect())
+        .unwrap_or_default();
+    let approved_urls: BTreeSet<&str> = approved.iter().map(String::as_str).collect();
+    let approved_slugs: BTreeSet<String> = approved.iter().map(|w| py_casefold(w)).collect();
     let mut extra = BTreeSet::new();
     for name in py_splitlines(&out) {
         if name.is_empty() || target == Some(name) { continue; }
-        let (rc, fetched) = match run_attr_git(at, &["remote", "get-url", "--all", "--", name], None, secs) {
+        let (rc, fetched) = match run_attr_git_budget(at, &["remote", "get-url", "--all", "--", name], None, budget) {
             Ok(res) => res,
             Err(AttrGitErr::Truncated) => return Err("git.other_remote_tips output truncated".into()),
             Err(_) => continue,
@@ -527,7 +767,13 @@ pub(crate) fn read_git_other_remote_tips(args: &Value) -> Result<Value, String> 
         if rc != 0 { continue; }
         let urls = py_splitlines(&fetched);
         if urls.len() != 1 || destination == Some(urls[0]) { continue; }
-        match live_commits(at, urls[0], secs, &["refs/heads/*", "refs/tags/*"]) {
+        // Verified: when the owner has named upstreams, only those lend; when none are configured,
+        // fall back to the old behavior (all reachable remote tips lend).
+        let verified = approved.is_empty()
+            || approved_urls.contains(urls[0])
+            || approved_slugs.iter().any(|slug| plain_github_slug(urls[0]).is_some_and(|s| *slug == py_casefold(&s)));
+        if !verified { continue; }
+        match live_commits(at, urls[0], budget, &["refs/heads/*", "refs/tags/*"]) {
             Ok(commits) => extra.extend(commits),
             Err(LiveErr::Truncated) => return Err("git.other_remote_tips output truncated".into()),
             Err(LiveErr::Unreadable) => {}
@@ -536,13 +782,16 @@ pub(crate) fn read_git_other_remote_tips(args: &Value) -> Result<Value, String> 
     Ok(Value::Array(extra.into_iter().map(Value::String).collect()))
 }
 
-pub(crate) fn read_git_scan_commits(args: &Value) -> Result<Value, String> {
+pub(crate) fn read_git_scan_commits(ctx: Option<&LiveFactContext>, args: &Value) -> Result<Value, String> {
     let obj = args.as_object().ok_or("git.scan_commits wants object")?;
     let at = obj.get("at").and_then(Value::as_str).ok_or("git.scan_commits wants at: string")?;
     let revs = req_str_list(obj, "revs", "git.scan_commits")?;
     let excluded = req_str_list(obj, "excluded", "git.scan_commits")?;
     let cap = obj.get("cap").and_then(Value::as_i64).ok_or("git.scan_commits wants cap: integer")?;
     let secs = req_seconds(obj, "git.scan_commits")?;
+    let Ok(budget) = Budget::from_seconds(secs, ctx.and_then(|c| c.deadline), LOCAL_DEADLINE_RESERVE) else {
+        return Ok(Value::Null);
+    };
     let marks: Vec<String> = req_str_list(obj, "marks", "git.scan_commits")?.into_iter().map(|s| py_casefold(&s)).collect();
     let models: Vec<String> = req_str_list(obj, "models", "git.scan_commits")?.into_iter().map(|s| py_casefold(&s)).collect();
     let mut rev_flags: Vec<&str> = Vec::new();
@@ -581,12 +830,12 @@ pub(crate) fn read_git_scan_commits(args: &Value) -> Result<Value, String> {
             with_past.extend(rev_flags.iter().copied());
             with_past.push("--end-of-options");
             with_past.extend(rev_refs.iter().copied());
-            if let Ok((0, out)) = run_attr_git(at, &with_past, Some(input.as_bytes()), secs) {
+            if let Ok((0, out)) = run_attr_git_budget(at, &with_past, Some(input.as_bytes()), budget) {
                 return Ok(credit_hit(&out, &marks, &models));
             }
             attribution_clean::forget(at, &words);
         }
-        return Ok(match run_attr_git(at, &git_args, None, secs) {
+        return Ok(match run_attr_git_budget(at, &git_args, None, budget) {
             Ok((0, out)) => credit_hit(&out, &marks, &models),
             _ => Value::Null,
         });
@@ -615,7 +864,7 @@ pub(crate) fn read_git_scan_commits(args: &Value) -> Result<Value, String> {
         git_args.extend(rev_flags.iter().copied());
         git_args.push("--end-of-options");
         git_args.extend(rev_refs.iter().copied());
-        let Ok(res) = run_attr_git(at, &git_args, Some(stdin_buf.as_bytes()), secs) else {
+        let Ok(res) = run_attr_git_budget(at, &git_args, Some(stdin_buf.as_bytes()), budget) else {
             return Ok(Value::Null);
         };
         res
@@ -627,7 +876,7 @@ pub(crate) fn read_git_scan_commits(args: &Value) -> Result<Value, String> {
         git_args.push("--end-of-options");
         git_args.extend(rev_refs.iter().copied());
         git_args.extend(neg.iter().map(String::as_str));
-        let Ok(res) = run_attr_git(at, &git_args, None, secs) else { return Ok(Value::Null); };
+        let Ok(res) = run_attr_git_budget(at, &git_args, None, budget) else { return Ok(Value::Null); };
         res
     };
     if rc != 0 { return Ok(json!({ "rc": rc, "hit": null })); }
@@ -808,7 +1057,7 @@ mod tests {
         assert_eq!(dash_pub["ok"], json!(true), "remote named -v must resolve via `--`: {dash_pub}");
         assert!(dash_pub["commits"].as_array().unwrap().contains(&json!(c1)), "{dash_pub}");
 
-        let other = read_git_other_remote_tips(&json!({
+        let other = read_git_other_remote_tips(None, &json!({
             "at": repo.to_str().unwrap(),
             "target": "origin",
             "destination": null,
@@ -821,7 +1070,7 @@ mod tests {
         );
 
         // 4. rev-parse --verify must pass --end-of-options so flag-like revs are never parsed as options.
-        let rp = read_git_rev_parse(&json!({
+        let rp = read_git_rev_parse(None, &json!({
             "at": repo.to_str().unwrap(),
             "rev": "--git-path=foo",
             "seconds": 5.0,
@@ -847,7 +1096,7 @@ mod tests {
 
         // Both live scan branches: stdin (non-empty excluded) and non-stdin (empty excluded).
         for excluded in [vec![base.clone()], Vec::new()] {
-            let scan = read_git_scan_commits(&json!({
+            let scan = read_git_scan_commits(None, &json!({
                 "at": repo.to_str().unwrap(),
                 "revs": [bad],
                 "excluded": excluded,
@@ -882,7 +1131,7 @@ mod tests {
         git(&repo, &["checkout", "-q", "main"]);
 
         // --branches finds side-ai while HEAD (main) is clean.
-        let by_branches = read_git_scan_commits(&json!({
+        let by_branches = read_git_scan_commits(None, &json!({
             "at": repo.to_str().unwrap(),
             "revs": ["--branches"],
             "excluded": [base],
@@ -897,7 +1146,7 @@ mod tests {
 
         // --tags finds v-dirty while HEAD (main) is clean (also with empty excluded / non-stdin path).
         for excluded in [vec![base.clone()], Vec::new()] {
-            let by_tags = read_git_scan_commits(&json!({
+            let by_tags = read_git_scan_commits(None, &json!({
                 "at": repo.to_str().unwrap(),
                 "revs": ["--tags"],
                 "excluded": excluded,
@@ -912,7 +1161,7 @@ mod tests {
         }
 
         // --all finds unpublished AI commit across all refs.
-        let by_all = read_git_scan_commits(&json!({
+        let by_all = read_git_scan_commits(None, &json!({
             "at": repo.to_str().unwrap(),
             "revs": ["--all"],
             "excluded": [base],
@@ -926,7 +1175,7 @@ mod tests {
         assert!(by_all["hit"].is_array(), "{by_all}");
 
         // Combined selector + explicit ref (`HEAD` + `--tags` as emitted for --follow-tags).
-        let by_combo = read_git_scan_commits(&json!({
+        let by_combo = read_git_scan_commits(None, &json!({
             "at": repo.to_str().unwrap(),
             "revs": ["HEAD", "--tags"],
             "excluded": [base],
@@ -940,7 +1189,7 @@ mod tests {
         assert_eq!(by_combo["hit"][0], json!(tag_bad), "{by_combo}");
 
         // Unknown leading-`-` option must fail closed (Null), never return rc != 0.
-        let bad_flag = read_git_scan_commits(&json!({
+        let bad_flag = read_git_scan_commits(None, &json!({
             "at": repo.to_str().unwrap(),
             "revs": ["--upload-pack=evil"],
             "excluded": [],
@@ -978,7 +1227,7 @@ mod tests {
         let tip_clean = commit(&repo, "clean.txt", "ok\n", "clean commit");
 
         let (ans, log) = record_git(|| {
-            read_git_scan_commits(&json!({
+            read_git_scan_commits(None, &json!({
                 "at": repo.to_str().unwrap(),
                 "revs": [tip_clean],
                 "excluded": large_excluded,
@@ -996,7 +1245,7 @@ mod tests {
 
         let tip_bad = commit(&repo, "bad.txt", "bad\n", "bad\n\nCo-Authored-By: Claude <bot@example.com>");
         let (bad_ans, bad_log) = record_git(|| {
-            read_git_scan_commits(&json!({
+            read_git_scan_commits(None, &json!({
                 "at": repo.to_str().unwrap(),
                 "revs": [tip_bad],
                 "excluded": large_excluded,
@@ -1199,7 +1448,10 @@ mod tests {
         let (res, log) = record_git(|| read_git_published_tips(Some(&ctx), &ask).unwrap());
         assert_eq!((&res["clean"], &res["ok"]), (&json!(true), &json!(false)), "{res}");
         assert!(res["commits"].as_array().unwrap().contains(&json!(tip)), "{res}");
-        assert!(!log.iter().any(|c| c.subcmd == "ls-remote"), "a clean history must not read the destination: {log:?}");
+        assert!(
+            !log.iter().any(|c| matches!(c.subcmd.as_str(), "ls-remote" | "ls-remote-bg")),
+            "a clean history must not read the destination: {log:?}"
+        );
         // 2. Held: zero rev-list calls (every source is already a held clean tip) and no scan.
         let (again, log2) = record_git(|| read_git_published_tips(Some(&ctx), &ask).unwrap());
         assert_eq!(again["clean"], json!(true), "{again}");
@@ -1211,17 +1463,18 @@ mod tests {
         for i in 0..3 {
             top = commit(&repo, "d.txt", &format!("{i}\n"), "clean on top");
         }
-        let scan = read_git_scan_commits(&json!({
+        let scan = read_git_scan_commits(None, &json!({
             "at": at, "revs": [top], "excluded": again["commits"], "cap": 1, "seconds": 5.0,
             "marks": ["anthropic"], "models": ["claude"],
         }))
         .unwrap();
         assert_eq!(scan["hit"][0], json!(bad), "past held clean tips every commit is read, not the first cap: {scan}");
 
-        // 4. A credited history is never skipped: the destination is read live.
+        // 4. A credited history is never skipped: the destination read runs via the non-blocking network cache path.
         let (live, log3) = record_git(|| read_git_published_tips(Some(&ctx), &ask).unwrap());
         assert!(live.get("clean").is_none(), "{live}");
-        assert!(log3.iter().any(|c| c.subcmd == "ls-remote"), "{log3:?}");
+        assert!(!log3.iter().any(|c| c.subcmd == "ls-remote"), "network ls-remote must stay off hook thread: {log3:?}");
+        assert!(log3.iter().any(|c| c.subcmd == "ls-remote-bg"), "credited history must consult network ls-remote path: {log3:?}");
 
         // 5. Local destinations are always read live: `.`, and a local bare whose config asks for ls-remote.
         let (clean_tmp, clean) = clean_repo("clean-local");
@@ -1240,8 +1493,6 @@ mod tests {
         drop(tmp);
     }
 
-    // codex 613ce571 (1): only a push whose command line alone selects its refs is read on the clean path; git config
-    // (push.default, remote.<name>.push, the upstream) and ref-selecting options take the live read.
     #[test]
     fn clean_history_path_only_reads_a_push_whose_command_line_names_its_refs() {
         let (_tmp, repo) = clean_repo("clean-select");
@@ -1249,7 +1500,8 @@ mod tests {
         let at = repo.to_str().unwrap();
         let clean = |command: &str, target: Option<&str>| -> Value {
             let (res, log) = record_git(|| read_git_published_tips(Some(&push_ctx(&repo, command)), &clean_ask(at, target)).unwrap());
-            assert_eq!(res.get("clean").is_some(), !log.iter().any(|c| c.subcmd == "ls-remote"), "{command}: {res} {log:?}");
+            assert!(!log.iter().any(|c| c.subcmd == "ls-remote"), "{command}: network ls-remote must not block hook thread: {log:?}");
+            assert_eq!(res.get("clean").is_some(), !log.iter().any(|c| c.subcmd == "ls-remote-bg"), "{command}: {res} {log:?}");
             res
         };
         assert_eq!(clean("git push origin main", Some("origin"))["clean"], json!(true));
@@ -1269,8 +1521,6 @@ mod tests {
         assert!(clean("git push origin main", Some("origin")).get("clean").is_none(), "a named push under remote.origin.push");
     }
 
-    // codex 613ce571 (2): a held tip that no longer reads (its object pruned) never turns the post-proof scan into "the
-    // push fails on its own": the held tips are forgotten and the pushed history is read whole.
     #[test]
     fn a_held_tip_that_fails_to_read_never_answers_the_push_fails_on_its_own() {
         let (_tmp, repo) = clean_repo("clean-pruned");
@@ -1285,7 +1535,7 @@ mod tests {
         git(&repo, &["reflog", "expire", "--expire=now", "--all"]);
         git(&repo, &["gc", "-q", "--prune=now"]);
         let bad = commit(&repo, "c.txt", "2\n", "credited\n\nCo-Authored-By: Claude <bot@example.com>");
-        let scan = read_git_scan_commits(&json!({
+        let scan = read_git_scan_commits(None, &json!({
             "at": at, "revs": [bad], "excluded": held["commits"], "cap": 200, "seconds": 5.0,
             "marks": ["anthropic"], "models": ["claude"],
         }))
@@ -1293,8 +1543,6 @@ mod tests {
         assert_eq!(scan["hit"][0], json!(bad), "a held tip that fails to read must not answer rc != 0: {scan}");
     }
 
-    // codex a8e3d68f: the clean path's proof evicted between `git.published_tips` and `git.scan_commits` never sends the
-    // scan to the capped live branch over the answer's tips: it reads the whole history, uncapped.
     #[test]
     fn a_proof_evicted_between_the_two_facts_reads_the_whole_history_uncapped() {
         let (_tmp, repo) = clean_repo("clean-evicted");
@@ -1308,7 +1556,7 @@ mod tests {
         for i in 0..3 {
             top = commit(&repo, "d.txt", &format!("{i}\n"), "clean on top");
         }
-        let scan = read_git_scan_commits(&json!({
+        let scan = read_git_scan_commits(None, &json!({
             "at": at, "revs": [top], "excluded": answer["commits"], "cap": 1, "seconds": 5.0,
             "marks": ["anthropic"], "models": ["claude"],
         }))
@@ -1316,9 +1564,6 @@ mod tests {
         assert!(scan.is_null() || scan["hit"][0] == json!(bad), "an evicted proof must refuse or cannot-decide, never pass: {scan}");
     }
 
-    // neon 1a0a11f4: a push source written as revision syntax (an exclusion, a range) once fed rev-list raw, so the clean
-    // read skipped the excluded commits and held the rest as clean tips; the next plain push of the same ref then counted
-    // nothing past them and passed a credited commit. Every source is resolved to one commit first, or the push is read live.
     #[test]
     fn a_range_or_exclusion_source_never_holds_a_tip_over_a_credited_commit() {
         for poison in ["{c1}..lane", "lane ^{c1}", "+{c1}..lane:refs/heads/x"] {
@@ -1332,7 +1577,7 @@ mod tests {
             let plain = read_git_published_tips(Some(&push_ctx(&repo, "git push origin lane")), &clean_ask(at, Some("origin"))).unwrap();
             assert!(plain.get("clean").is_none(), "after {words}, a plain push of a credited history must not be clean: {plain}");
             let excluded = first["commits"].as_array().unwrap().iter().chain(plain["commits"].as_array().unwrap()).cloned().collect::<Vec<_>>();
-            let scan = read_git_scan_commits(&json!({
+            let scan = read_git_scan_commits(None, &json!({
                 "at": at, "revs": [c2], "excluded": excluded, "cap": 200, "seconds": 5.0,
                 "marks": ["anthropic"], "models": ["claude"],
             }))
@@ -1376,5 +1621,227 @@ mod tests {
             let res = clean(&words);
             assert_eq!(res["clean"], json!(true), "{words} names one commit: the fast path: {res}");
         }
+    }
+
+    fn ls_remote_refresh_count(key: &LsRemoteKey) -> u64 {
+        let (lock, _) = ls_remote_refresh_signal();
+        lock.lock().unwrap_or_else(|e| e.into_inner()).get(key).copied().unwrap_or(0)
+    }
+
+    fn wait_for_ls_remote_refresh(key: &LsRemoteKey, prev: u64, max_wait: Duration) -> u64 {
+        let (lock, cv) = ls_remote_refresh_signal();
+        let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        let (guard, timed) = cv
+            .wait_timeout_while(guard, max_wait, |counts| counts.get(key).copied().unwrap_or(0) <= prev)
+            .unwrap_or_else(|e| e.into_inner());
+        let now = guard.get(key).copied().unwrap_or(0);
+        assert!(
+            !timed.timed_out() && now > prev,
+            "timed out waiting for background ls-remote refresh (prev={prev}, now={now})"
+        );
+        now
+    }
+
+    fn age_ls_remote_cache_entry(key: &LsRemoteKey, age: Duration) {
+        let mut cache = ls_remote_cache().lock().unwrap_or_else(|e| e.into_inner());
+        let entry = cache.entries.get_mut(key).expect("expected cached ls-remote entry");
+        entry.1 = Instant::now().checked_sub(age).expect("instant checked_sub");
+    }
+
+    #[test]
+    fn cold_and_warm_network_ls_remote_never_blocks_hook_path() {
+        use std::fs::OpenOptions;
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = TmpDir::new("net-ls-remote-cache");
+        let bare = tmp.path().join("origin.git");
+        fs::create_dir_all(&bare).unwrap();
+        git(&bare, &["init", "-q", "--bare"]);
+
+        let repo = tmp.path().join("work");
+        init_repo(&repo);
+        let legacy_ai = commit(&repo, "legacy.txt", "0\n", "legacy\n\nCo-Authored-By: Claude <bot@example.com>");
+        git(&repo, &["push", "-q", bare.to_str().unwrap(), "main"]);
+
+        // Configure a network remote (`ssh://...`) whose transport is gated by a FIFO so any
+        // synchronous `ls-remote` on the hook thread blocks instead of returning immediately.
+        let count_file = tmp.path().join("ssh_count.txt");
+        let done_file = tmp.path().join("ssh_done.txt");
+        let gate_fifo = tmp.path().join("ssh_gate.fifo");
+        let mkfifo = Command::new("mkfifo").arg(&gate_fifo).status().expect("mkfifo");
+        assert!(mkfifo.success(), "mkfifo failed");
+
+        let wrapper = tmp.path().join("ssh-wrap.sh");
+        let script = format!(
+            "#!/bin/sh\nprintf '1\\n' >> '{}'\nif [ -p '{}' ]; then\n  timeout 15 cat '{}' >/dev/null 2>&1 || true\nfi\nprintf 'done\\n' > '{}'\nexec git-upload-pack '{}'\n",
+            count_file.display(),
+            gate_fifo.display(),
+            gate_fifo.display(),
+            done_file.display(),
+            bare.display(),
+        );
+        fs::write(&wrapper, script).unwrap();
+        fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let ssh_count = || -> usize {
+            fs::read_to_string(&count_file).map(|s| s.lines().count()).unwrap_or(0)
+        };
+
+        git(&repo, &["remote", "add", "origin", "ssh://slow.test/repo.git"]);
+        git(&repo, &["config", "ssh.variant", "simple"]);
+        git(&repo, &["config", "core.sshCommand", wrapper.to_str().unwrap()]);
+        git(&repo, &["update-ref", "refs/remotes/origin/main", &legacy_ai]);
+
+        let clean_tip = commit(&repo, "clean.txt", "1\n", "clean commit on top of legacy");
+        git(&repo, &["checkout", "-q", "-b", "lane/dirty", &legacy_ai]);
+        let dirty_ai = commit(&repo, "dirty.txt", "2\n", "new dirty\n\nCo-Authored-By: Claude <bot@example.com>");
+        git(&repo, &["checkout", "-q", "main"]);
+
+        let at = repo.to_str().unwrap();
+        let cache_key = ls_remote_key(at, "ssh://slow.test/repo.git", &["refs/*"]);
+        let prev_refreshes = ls_remote_refresh_count(&cache_key);
+
+        // 1. Cold call: must NEVER run synchronous `ls-remote` on the hook thread; must return
+        //    immediately with ok: false + local tracking commits while background refresh warms.
+        let (cold, cold_log) = record_git(|| {
+            read_git_published_tips(None, &json!({
+                "at": at,
+                "target": "origin",
+                "seconds": 3.0,
+            }))
+            .unwrap()
+        });
+        assert!(
+            !cold_log.iter().any(|c| c.subcmd == "ls-remote"),
+            "cold network read must not block hook thread on synchronous ls-remote: {cold_log:?}"
+        );
+        assert!(
+            !done_file.exists(),
+            "hook call must return before gated background ssh finishes"
+        );
+        assert_eq!(cold["ok"], json!(false), "cold miss must fail closed to tracking refs: {cold}");
+        let cold_commits = cold["commits"].as_array().unwrap();
+        assert!(
+            cold_commits.contains(&json!(legacy_ai)),
+            "cold fallback must include tracking ref commit: {cold}"
+        );
+
+        // With cold fallback commits, clean push is allowed while a dirty push is still refused.
+        let clean_scan = read_git_scan_commits(None, &json!({
+            "at": at,
+            "revs": [clean_tip],
+            "excluded": cold_commits,
+            "cap": 200,
+            "seconds": 5.0,
+            "marks": ["anthropic"],
+            "models": ["claude"],
+        }))
+        .unwrap();
+        assert_eq!(clean_scan, json!({ "rc": 0, "hit": null }), "clean push must pass on cold fallback: {clean_scan}");
+
+        let dirty_scan = read_git_scan_commits(None, &json!({
+            "at": at,
+            "revs": [dirty_ai],
+            "excluded": cold_commits,
+            "cap": 200,
+            "seconds": 5.0,
+            "marks": ["anthropic"],
+            "models": ["claude"],
+        }))
+        .unwrap();
+        assert_eq!(dirty_scan["rc"], json!(0), "{dirty_scan}");
+        assert_eq!(dirty_scan["hit"][0], json!(dirty_ai), "dirty push must still refuse on cold fallback: {dirty_scan}");
+
+        // Release the FIFO gate and wait on the Condvar for the background refresh to populate the cache.
+        drop(OpenOptions::new().write(true).open(&gate_fifo).expect("release cold gate"));
+        let count1 = wait_for_ls_remote_refresh(&cache_key, prev_refreshes, Duration::from_secs(5));
+        let _ = fs::remove_file(&gate_fifo);
+        assert_eq!(ssh_count(), 1, "cold miss should trigger exactly 1 background ssh invocation");
+
+        // Delete local tracking ref so ONLY the cached `ls-remote` tips know `legacy_ai` is published.
+        git(&repo, &["update-ref", "-d", "refs/remotes/origin/main"]);
+
+        // 2. Warm call: must return immediately with ok: true + published legacy AI commit and 0 new ssh calls.
+        let (warm, warm_log) = record_git(|| {
+            read_git_published_tips(None, &json!({
+                "at": at,
+                "target": "origin",
+                "seconds": 3.0,
+            }))
+            .unwrap()
+        });
+        assert!(
+            !warm_log.iter().any(|c| c.subcmd == "ls-remote"),
+            "warm hit must never spawn synchronous ls-remote: {warm_log:?}"
+        );
+        assert_eq!(warm["ok"], json!(true), "warm cache hit must return ok: true: {warm}");
+        assert!(
+            warm["commits"].as_array().unwrap().contains(&json!(legacy_ai)),
+            "warm cache hit must include published legacy AI commit: {warm}"
+        );
+        assert_eq!(ssh_count(), 1, "warm cache hit must trigger 0 new ssh invocations");
+
+        // 3. Stale call: push a new commit to the bare repo, re-arm the FIFO gate, and age the cache
+        //    entry past LS_REMOTE_CACHE_TTL. The hook call must STILL return immediately with the
+        //    held commits while the background refresh runs off-path and updates the cache.
+        git(&repo, &["push", "-q", bare.to_str().unwrap(), "HEAD:refs/heads/extra"]);
+        let _ = fs::remove_file(&done_file);
+        let mkfifo2 = Command::new("mkfifo").arg(&gate_fifo).status().expect("mkfifo 2");
+        assert!(mkfifo2.success(), "mkfifo 2 failed");
+        age_ls_remote_cache_entry(&cache_key, LS_REMOTE_CACHE_TTL + Duration::from_secs(1));
+
+        let (stale, stale_log) = record_git(|| {
+            read_git_published_tips(None, &json!({
+                "at": at,
+                "target": "origin",
+                "seconds": 3.0,
+            }))
+            .unwrap()
+        });
+        assert!(
+            !stale_log.iter().any(|c| c.subcmd == "ls-remote"),
+            "stale hit must never block hook thread on synchronous ls-remote: {stale_log:?}"
+        );
+        assert!(
+            !done_file.exists(),
+            "stale hit must return before gated background refresh finishes"
+        );
+        assert_eq!(stale["ok"], json!(true), "stale cache hit must return ok: true: {stale}");
+        assert!(
+            stale["commits"].as_array().unwrap().contains(&json!(legacy_ai)),
+            "stale cache hit must return held commits immediately: {stale}"
+        );
+
+        // Release stale refresh gate, wait for refresh completion, and verify updated tips are cached.
+        drop(OpenOptions::new().write(true).open(&gate_fifo).expect("release stale gate"));
+        let _count2 = wait_for_ls_remote_refresh(&cache_key, count1, Duration::from_secs(5));
+        let _ = fs::remove_file(&gate_fifo);
+        assert_eq!(ssh_count(), 2, "stale hit must kick off a background refresh");
+
+        let (refreshed, refreshed_log) = record_git(|| {
+            read_git_published_tips(None, &json!({
+                "at": at,
+                "target": "origin",
+                "seconds": 3.0,
+            }))
+            .unwrap()
+        });
+        assert!(!refreshed_log.iter().any(|c| c.subcmd == "ls-remote"), "{refreshed_log:?}");
+        assert_eq!(refreshed["ok"], json!(true), "{refreshed}");
+        let refreshed_commits = refreshed["commits"].as_array().unwrap();
+        assert!(
+            refreshed_commits.contains(&json!(legacy_ai)) && refreshed_commits.contains(&json!(clean_tip)),
+            "refreshed cache must include newly published tip: {refreshed}"
+        );
+        assert_eq!(ssh_count(), 2, "fresh post-refresh hit must trigger 0 new ssh invocations");
+
+        // 4. Verify heap registration with finite bound.
+        let registered = fleetd_infra::heap::registered();
+        let reading = registered
+            .iter()
+            .find(|r| r.owner == "hooks.git_attribution.ls_remote")
+            .expect("missing heap reading hooks.git_attribution.ls_remote");
+        assert_eq!(reading.bound, Some(LS_REMOTE_CACHE_MAX));
+        assert!(reading.entries >= 1, "heap reading must report live entries: {reading:?}");
     }
 }

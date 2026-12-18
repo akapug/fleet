@@ -1,9 +1,3 @@
-//! The MELD OUTCOME block's grammar (gen3 fleetd/meldblock.py): one line, or a refusal naming what it lacks. The agreement
-//! record (agreement.rs) and the meld door judge rows of them.
-//!
-//! Provenance: gen4's rust/crates/fleetd-chat/src/meldblock.rs at gen3 dd698074 (ledger gen4_rs row: keep_whole), synced to
-//! gen3 dd698074's meldblock.py (FINDINGS' placeholder `zero`; a missing field is named in capitals, as the refusal prints it).
-//! `casefold()` is `to_lowercase` (identical for ASCII).
 
 use std::collections::BTreeMap;
 use fleetd_infra::text::repr as py_repr;
@@ -115,9 +109,7 @@ fn review_next(reviewers: &[String], tip: &str) -> String {
 /// NEXT of a close whose room names no reviewers: nobody is owed a read of the tip.
 pub const NO_READER: &str = "none";
 
-/// NEXT left off is the room's: its reviewers read the tip, or [`NO_READER`] in a room that names none. The printed recipe
-/// spells `--next` only for reviewers, so the door derives the same words from the same room and accepts the recipe as
-/// printed (gen3 refused its own recipe here with exit 2: agree_usage named a --next the room could not supply).
+/// NEXT left off is the room's: its reviewers read the tip, or [`NO_READER`] in a room that names none.
 pub fn room_next(reviewers: &[String], tip: &str) -> String {
     if reviewers.is_empty() {
         NO_READER.to_string()

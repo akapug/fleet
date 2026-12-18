@@ -1,0 +1,18 @@
+The patch's context uses spaces where Go source indents with tabs; only
+context whitespace is ignored, not the handler line being replaced.
+
+Add chat.activity and chat.seat_day to the native read allowlist so the
+front can route these ops through the native socket.
+
+diff --git a/internal/sock/phase1_native_read_ops_gen.go b/internal/sock/phase1_native_read_ops_gen.go
+--- a/internal/sock/phase1_native_read_ops_gen.go
++++ b/internal/sock/phase1_native_read_ops_gen.go
+@@ -17,6 +17,8 @@ var phase1NativeReadOps = map[string]bool{
+ 	"chat.search": true,
+ 	"chat.transport": true,
+ 	"chat.verify": true,
++	"chat.activity": true,
++	"chat.seat_day": true,
+ 	"eval.cmd": true,
+ 	"events.tail": true,
+ 	"health.read_text": true,

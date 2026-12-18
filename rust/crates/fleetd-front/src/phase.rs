@@ -1,6 +1,3 @@
-//! What the front says about itself: the serve phase gen3's client reads while a front is starting
-//! (client/internal/sock/wait.go, `serve-phase.json` in the state root), the domain record whose id every proof signs and
-//! whose store versions every hello carries, and the release the front runs from.
 
 use fleetd_infra::crypto::{hex_encode, random_bytes};
 use fleetd_infra::fs::{read_no_follow, read_regular, replace_atomic, ReplaceError, ReplaceOptions};
@@ -62,7 +59,6 @@ pub struct BootReadyRecord {
     pub ok: bool,
 }
 
-/// The phases gen3 publishes (fleetd/ready.py), which the client reads by word.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Phase {
@@ -71,9 +67,6 @@ pub enum Phase {
     Stopping,
 }
 
-/// The record (gen3 fleetd/ready.py `publish_phase`): the phase, since when (unix seconds), and enough to tell the
-/// writer is still the process that wrote it (pid, boot, start tick). A `ready` record gains `warm` (`publish_warm`).
-/// A start's first `starting` (`announce_start`) has no instance or epoch yet, and says none.
 #[derive(Serialize, Deserialize)]
 struct PhaseRecord<'a> {
     pid: u32,
@@ -85,10 +78,6 @@ struct PhaseRecord<'a> {
     epoch: u64,
     phase: Phase,
     since: f64,
-    /// A `ready` record's bound on its warm mark (since + `fleetd.ready_warm_wait_ms`): until then a ready record not yet
-    /// `warm` is a start a caller waits out (go/client sock.Starting), as gen3's fleetd-rs held a ready-not-warm Python
-    /// front for `fleetd.front_warm_grace_s` (fleetd-hooks frontphase.rs). Past it the front stops asking and the record
-    /// is plainly ready. Other phases carry none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     warm_by: Option<f64>,
 }
@@ -108,10 +97,7 @@ pub struct Publisher {
 
 impl Publisher {
     pub fn new(state_root: &Path, instance_id: String, epoch: u64) -> io::Result<Publisher> {
-        let boot_id = String::from_utf8(read_regular(Path::new("/proc/sys/kernel/random/boot_id"))?)
-            .map_err(io::Error::other)?
-            .trim()
-            .to_owned();
+        let boot_id = read_kernel_boot_id()?;
         Ok(Publisher {
             path: state_root.join(PHASE_FILE),
             global_dir: None,
@@ -171,9 +157,6 @@ impl Publisher {
         replace(&self.path, &fleetd_infra::json::encode(&record).map_err(io::Error::other)?)
     }
 
-    /// Mark this process's own `ready` record warm, now (gen3 fleetd/ready.py:216-235 `publish_warm`): `since` stays
-    /// the ready time. A record another process wrote, or one that no longer says ready (a stop's), is left as it is.
-    /// True when the mark was written.
     pub fn publish_warm(&self) -> io::Result<bool> {
         let _one = self.writing.lock().unwrap_or_else(|e| e.into_inner());
         let bytes = match read_regular(&self.path) {
@@ -211,8 +194,53 @@ fn now_unix() -> io::Result<f64> {
         .ok_or_else(|| io::Error::other("the clock does not read"))
 }
 
+#[cfg(target_os = "linux")]
+fn read_kernel_boot_id() -> io::Result<String> {
+    Ok(String::from_utf8(read_regular(Path::new("/proc/sys/kernel/random/boot_id"))?)
+        .map_err(io::Error::other)?
+        .trim()
+        .to_owned())
+}
+
+#[cfg(not(target_os = "linux"))]
+fn read_kernel_boot_id() -> io::Result<String> {
+    let out = std::process::Command::new("/usr/sbin/sysctl")
+        .args(["-n", "kern.bootsessionuuid"])
+        .output()
+        .or_else(|_| {
+            std::process::Command::new("sysctl")
+                .args(["-n", "kern.bootsessionuuid"])
+                .output()
+        });
+    if let Ok(output) = out {
+        if output.status.success() {
+            if let Ok(text) = std::str::from_utf8(&output.stdout) {
+                let id = text.trim();
+                if valid_boot_id(id) {
+                    return Ok(id.to_owned());
+                }
+            }
+        }
+    }
+    Ok("unknown-boot".to_owned())
+}
+
+#[cfg(target_os = "linux")]
 fn own_start_ticks() -> io::Result<u64> {
     start_ticks(Path::new("/proc/self/stat"))
+}
+
+#[cfg(not(target_os = "linux"))]
+fn own_start_ticks() -> io::Result<u64> {
+    static START_TICKS: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    let ticks = *START_TICKS.get_or_init(|| {
+        let micros = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_micros())
+            .unwrap_or(1);
+        u64::try_from(micros).unwrap_or(u64::MAX).max(1)
+    });
+    Ok(ticks)
 }
 
 /// /proc/<pid>/stat's 22nd field, the 20th after a comm that may hold spaces and parentheses.
@@ -226,9 +254,6 @@ pub fn start_ticks(path: &Path) -> io::Result<u64> {
         .ok_or_else(|| io::Error::other(format!("{} has no start tick", path.display())))
 }
 
-/// The store versions this front reads, as gen3's store stamps them (fleetd/storage.py:47 SCHEMA_VERSION, :49
-/// STATE_MODEL_FLOOR) and every hello carries them (fleetd/server.py:1187-1188). Versions of the record's shape, so
-/// names, not tunables: a record of another version is refused, never read.
 pub const SCHEMA_VERSION: u64 = 3;
 pub const STATE_MODEL_FLOOR: u64 = 1;
 
@@ -247,16 +272,9 @@ pub struct Domain {
 }
 
 impl Domain {
-    /// Read the record, or mint one for a root that has none, and count this start. A record that does not read, or
-    /// that names store versions other than this front's, refuses the start: a new id would void every proof callers
-    /// hold the old one for, and another version is a store this front cannot answer for (gen3 fleetd/storage.py:433,
-    /// SCHEMA_UNSAFE). A record from before the versions is stamped with this front's, as gen3 stamps a store it
-    /// upgrades (fleetd/storage.py:303).
+    /// Read the record, or mint one for a root that has none, and count this start.
     pub fn start(path: &Path) -> Result<Domain, String> { Self::start_with(path, None) }
 
-    /// Align `domain.json` with the opened identity store (`state.sqlite3`, gen3 `Store.domain_id`/`Store.epoch`):
-    /// the store's authority row is canonical whenever present (healing a missing or diverged `domain.json`, including
-    /// when `state.sqlite3` was recreated fresh while a stale `domain.json` remained on disk).
     pub fn start_for_store(path: &Path, sid: &str, sepoch: u64) -> Result<Domain, String> {
         Self::start_with(path, Some((sid, sepoch)))
     }
@@ -294,10 +312,7 @@ impl Domain {
     }
 }
 
-/// The release this front runs from: the directory two up from its binary (`<release>/bin/fleetd`) when that directory
-/// sits directly in a `releases` directory, else None (a build tree, a test). Gen3's rule, the client's own
-/// (fleetd/server.py:348 `own_release`, client/cmd/fleet/route.go:831 `ownRelease`, waitcarry.go `chatWaitRelease`).
-/// A move reads it from the hello (scripts/move_seat.py:385 `front_hello`) and judges a front that names none stale.
+/// The release this front runs from: the directory two up from its binary (`<release>/bin/fleetd`) when that directory sits directly in a `releases` directory, else None (a build tree, a test).
 pub fn own_release() -> Option<String> {
     release_of(&running_exe()?)
 }
@@ -332,9 +347,7 @@ pub(crate) fn own_land_watch() -> fleetd_actuators::superfan::LandWatch {
     }
 }
 
-/// Whether this process is the live resident's front: the `fleetd` binary of an INSTALLED release (the staged channel
-/// does not confer host-write authority) running inside the front's own systemd unit. Host-writing mounts gate on it
-/// (gen3 live.py binds them on the resident's kernel only).
+/// Whether this process is the live resident's front: the `fleetd` binary of an INSTALLED release (the staged channel does not confer host-write authority) running inside the front's own systemd unit.
 pub(crate) fn is_live_resident() -> bool {
     let Some(exe) = running_exe() else { return false };
     let Ok(cgroup) = fleetd_infra::fs::read_regular(Path::new("/proc/self/cgroup")) else { return false };
@@ -439,6 +452,32 @@ fn parse_proc_uptime_s(uptime_text: &str) -> Option<f64> {
     (val.is_finite() && val >= 0.0).then_some(val)
 }
 
+#[cfg_attr(target_os = "linux", allow(dead_code))]
+fn parse_sysctl_boottime(text: &str) -> Option<u64> {
+    let idx = text.find("sec")?;
+    let rest = text[idx + 3..].trim_start().strip_prefix('=')?.trim_start();
+    let digits: String = rest.chars().take_while(char::is_ascii_digit).collect();
+    let val = digits.parse::<u64>().ok()?;
+    (val > 0).then_some(val)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn non_linux_btime() -> u64 {
+    let out = std::process::Command::new("/usr/sbin/sysctl")
+        .args(["-n", "kern.boottime"])
+        .output()
+        .or_else(|_| {
+            std::process::Command::new("sysctl")
+                .args(["-n", "kern.boottime"])
+                .output()
+        });
+    out.ok()
+        .filter(|o| o.status.success())
+        .and_then(|o| String::from_utf8(o.stdout).ok())
+        .and_then(|text| parse_sysctl_boottime(&text))
+        .unwrap_or(0)
+}
+
 fn check_crypttab_absent(etc_root: &Path) -> bool {
     let path = etc_root.join("crypttab");
     match read_no_follow(&path, MAX_PROC_READ_BYTES, false) {
@@ -512,11 +551,15 @@ fn write_boot_ready_once_in(
     roots: &BootReadyRoots,
 ) -> io::Result<bool> {
     let boot_id_path = roots.proc_root.join("sys/kernel/random/boot_id");
-    let (boot_id_bytes, _) = read_no_follow(&boot_id_path, 4096, false)?;
-    let boot_id = String::from_utf8(boot_id_bytes)
-        .map_err(io::Error::other)?
-        .trim()
-        .to_owned();
+    let boot_id = match read_no_follow(&boot_id_path, 4096, false) {
+        Ok((boot_id_bytes, _)) => String::from_utf8(boot_id_bytes)
+            .map_err(io::Error::other)?
+            .trim()
+            .to_owned(),
+        #[cfg(not(target_os = "linux"))]
+        Err(e) if e.kind() == io::ErrorKind::NotFound => read_kernel_boot_id()?,
+        Err(e) => return Err(e),
+    };
     if !valid_boot_id(&boot_id) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
@@ -556,18 +599,31 @@ fn write_boot_ready_once_in(
     }
 
     let stat_path = roots.proc_root.join("stat");
-    let (stat_bytes, _) = read_no_follow(&stat_path, MAX_PROC_READ_BYTES, false)?;
-    let stat_text = std::str::from_utf8(&stat_bytes).map_err(io::Error::other)?;
-    let btime = parse_proc_btime(stat_text)
-        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, format!("{} has no valid btime", stat_path.display())))?;
-
-    let uptime_path = roots.proc_root.join("uptime");
-    let (uptime_bytes, _) = read_no_follow(&uptime_path, 4096, false)?;
-    let uptime_text = std::str::from_utf8(&uptime_bytes).map_err(io::Error::other)?;
-    let uptime_s = parse_proc_uptime_s(uptime_text)
-        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, format!("{} has no valid uptime", uptime_path.display())))?;
+    let btime = match read_no_follow(&stat_path, MAX_PROC_READ_BYTES, false) {
+        Ok((stat_bytes, _)) => {
+            let stat_text = std::str::from_utf8(&stat_bytes).map_err(io::Error::other)?;
+            parse_proc_btime(stat_text)
+                .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, format!("{} has no valid btime", stat_path.display())))?
+        }
+        #[cfg(not(target_os = "linux"))]
+        Err(e) if e.kind() == io::ErrorKind::NotFound => non_linux_btime(),
+        Err(e) => return Err(e),
+    };
 
     let now = UtcTimestamp::now().ok_or_else(|| io::Error::other("the clock does not read"))?;
+    let uptime_path = roots.proc_root.join("uptime");
+    let uptime_s = match read_no_follow(&uptime_path, 4096, false) {
+        Ok((uptime_bytes, _)) => {
+            let uptime_text = std::str::from_utf8(&uptime_bytes).map_err(io::Error::other)?;
+            parse_proc_uptime_s(uptime_text)
+                .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, format!("{} has no valid uptime", uptime_path.display())))?
+        }
+        #[cfg(not(target_os = "linux"))]
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            if btime > 0 { (now.as_unix_f64() - btime as f64).max(0.0) } else { 0.0 }
+        }
+        Err(e) => return Err(e),
+    };
     let crypttab_absent = check_crypttab_absent(&roots.etc_root);
     let linger_enabled = check_linger_enabled(
         &roots.etc_root,
@@ -597,9 +653,6 @@ fn write_boot_ready_once_in(
     Ok(true)
 }
 
-/// Send a systemd sd_notify datagram to `$NOTIFY_SOCKET` (gen3 `fleetd/ready.py` `notify`,
-/// gen4 `fleetd-bin/src/main.rs`). Supports filesystem paths and Linux `@abstract` names;
-/// absent `$NOTIFY_SOCKET` is a silent no-op and send errors warn without aborting the front.
 pub fn sd_notify(state: &str) {
     let Some(where_) = std::env::var_os("NOTIFY_SOCKET").filter(|v| !v.is_empty()) else { return };
     let Some(target) = where_.to_str() else { eprintln!("fleetd: sd_notify: NOTIFY_SOCKET is not UTF-8"); return };
@@ -659,8 +712,19 @@ mod tests {
     }
 
     #[test]
+    fn parse_sysctl_boottime_extracts_positive_seconds() {
+        assert_eq!(
+            parse_sysctl_boottime("{ sec = 1797200000, usec = 123456 } Mon Dec 16 01:00:00 2026\n"),
+            Some(1_797_200_000)
+        );
+        assert_eq!(parse_sysctl_boottime("{ sec=42, usec=0 }"), Some(42));
+        assert_eq!(parse_sysctl_boottime("{ sec = 0, usec = 0 }"), None);
+        assert_eq!(parse_sysctl_boottime("garbage"), None);
+    }
+
+    #[test]
     fn is_live_resident_requires_installed_fleetd_inside_front_unit() {
-        let live_cg = "0::/user.slice/user-1000.slice/user@1000.service/fleet.slice/fleet-fleetd-gen5.service\n";
+        let live_cg = "0::/user.slice/user-1000.slice/user@1000.service/fleet.slice/fleet-fleetd-current.service\n";
         let other_cg = "0::/user.slice/user-1000.slice/session-1.scope\n";
         let installed = Path::new("/e/releases/abc/bin/fleetd");
         let staged = Path::new("/e/releases-staging/abc/bin/fleetd");

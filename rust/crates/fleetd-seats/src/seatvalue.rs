@@ -1,18 +1,10 @@
-//! Seat value's three sources on the kernel's clock (gen3 fleetd/bones/seatvalue.py `mount`, :236-293) and the
-//! `seat-value` projection they feed (`fleet q seat-value [--seat S]`).
-//!
 //!   source `seat-value-prices`        `<global>/accounts.json`, the declared inventory: one `seat.value_prices` event each
-//!                                     time what it declares (or why it does not read) changes. Prices are declared monthly
-//!                                     prices, never measured spend or quota.
+//!   time what it declares (or why it does not read) changes. Prices are declared monthly
+//!   prices, never measured spend or quota.
 //!   tail `seat-value-attribution`     `<global>/.state/seat-value-attribution.jsonl`: an explicitly inferred attribution per
-//!                                     sha (`inferred: true` with its evidence), one `seat.value_attribution` per row.
+//!   sha (`inferred: true` with its evidence), one `seat.value_attribution` per row.
 //!   tail `seat-value-mood`            `<global>/.state/seat-mood.jsonl`, the mood history: each check-in row naming a seat,
-//!                                     one `seat.value_mood` (a kudos row names a seat but no word; the fold skips it).
-//!
-//! Seat value is a join, not a score: each event replaces one contribution in the per-seat totals
-//! (`fleetd_bones::seat_passes::SeatValueState`). The other joins gen3's projection folds (land.cost, land.pushed,
-//! keeper.episode, follow.record, seat.wall_park, review.findings) are other duties' sources and are not folded here
-//! until their owners hand their events to this projection; the projection says its gaps, and UNKNOWN is not zero.
+//!   one `seat.value_mood` (a kudos row names a seat but no word; the fold skips it).
 
 use crate::bodies::epoch;
 use fleetd_bones::clock::{hold, Body, Ctx, Input, Mount, Outcome};
@@ -46,7 +38,6 @@ pub fn price(value: &Value) -> Option<f64> {
     }
 }
 
-/// The declared inventory as the event carries it, and why it does not read (gen3 `Prices.poll`).
 pub fn declared(path: &Path) -> Value {
     let (doc, mut why) = match crate::wake::read::read_regular(path) {
         Ok(None) => (None, Some(format!("{} is absent", path.display()))),
@@ -102,7 +93,6 @@ fn row_at(row: &Map<String, Value>, now: f64) -> f64 {
     }
 }
 
-/// gen3 `decoder(kind)`: one event per row the kind accepts, at its own instant.
 pub fn decode(kind: &str, line: &str, now: f64) -> DecodeAction {
     let Ok(Value::Object(row)) = fleetd_infra::json::decode::<Value>(line.as_bytes()) else { return DecodeAction::Events(Vec::new()) };
     let truthy = |v: Option<&Value>| match v {
@@ -164,7 +154,6 @@ fn query(state: &SeatValueState, args: &[String], now: f64) -> Vec<String> {
     state.query(seat, now)
 }
 
-/// Mount the three sources and `fleet q seat-value` over `global` (gen3 `mount(kernel, global_dir)`).
 pub fn mount(bones: &Bones, global: &Path) -> Result<(), String> {
     let state: State = Arc::new(Mutex::new(SeatValueState::default()));
     crate::bodies::project(bones, "seat-value", "lands, native task closes, keeper charges, walls, mood and declared prices [--seat S]",

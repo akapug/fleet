@@ -1,6 +1,3 @@
-//! `fleet friction dial [N] [--json]` (gen3 `fleetd/hooks/friction.py` `dial()`, `fleetd/frictiondial.py` `set_dial()`,
-//! and `fleetd/frictionloop.py` `_serve_dial`).
-//!
 //! Answers even when `frictionpilot.enabled` is off: the dial belongs to the hooks layer and lives in the authored
 //! registry's `host.friction_dial` block (`<fab_home>/_global/registry-authored.json`), written under the shared
 //! `<global>/.state/registry.lock` via `fleetd_store::registry_write::set_host_value`.
@@ -23,8 +20,6 @@ pub const DIAL_USAGE: &str = "fleet friction dial [N] [--json]  (N is a whole nu
 const LOCK_WAIT_KEY: &str = "projects.lock_wait_s";
 const LOCK_WAIT_DEFAULT_S: f64 = 10.0;
 
-/// gen3 `fleetd/hooks/friction.py:590` `dial(path=...)`: read the owner's dial from the authored registry's `host` block.
-/// Corrupt or out-of-bounds state never silently invents a value: it returns the default with `problem` naming why.
 pub fn read_dial(authored: &Path) -> Value {
     let mut out = json!({
         "value": DIAL_DEFAULT,
@@ -74,7 +69,6 @@ pub fn read_dial(authored: &Path) -> Value {
     out
 }
 
-/// `fleet friction dial [N] [--json]` (gen3 `frictionloop._serve_dial`, lines 2806-2858).
 pub(super) fn serve(
     global_dir: &Path,
     state_root: &Path,
@@ -87,7 +81,6 @@ pub(super) fn serve(
         Some((head, tail)) if !head.starts_with('-') => (Some(head.as_str()), tail),
         _ => (None, args),
     };
-    // gen3 argv.guard_tail("fleet friction dial", rest, flags=("--json",), usage=DIAL_USAGE)
     let mut junk: Vec<&str> = Vec::new();
     let mut want_help = false;
     let mut want_json = false;

@@ -1,21 +1,8 @@
-//! Gen3 `fleetd/hooks/store/coverage.py`: `fleet store coverage [--json] [--store] [paths...]`.
-//!
 //! Two directions. The CLAUSE direction (default) splits each instruction file into clauses and
 //! asks the store's own JIT lane whether each fires — a PROXY, never proof. The STORE direction
 //! (`--store`) asks the reverse: does each store rule reach a seat, each unreachable rule named
 //! with its class and why. Reads only; never writes. Inputs that cannot be stood on REFUSE the
 //! whole run by name before anything resolves.
-//!
-//! Divergences from gen3, all fail-loud or documented:
-//!  * `{repo}` in `store.coverage_files` expands from `$FLEET_REPO_ROOT`; unset, the literal
-//!    `{repo}` stays in the path and `read_text` refuses it by name (gen3 derived the checkout
-//!    from `__file__`, which a compiled binary does not have).
-//!  * gen3's `OWNER.unlistable_dirs` walk-failure census has no gen5 counterpart: `scoped_files`
-//!    skips unreadable entries silently, so `_population` cannot refuse on an unlistable store
-//!    dir the way gen3 does (the short-census guard is weaker here — ledgered).
-//!  * The seat-roster read (`seatwho`) is not in this crate: `seats_known` is always false and
-//!    no entry is ever classed UNREACHABLE-NO-SEAT — gen3's own fail-open arm for an unbound
-//!    register, which is the honest answer for a process with no roster.
 
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -169,7 +156,6 @@ fn compile_marks(settings: &SettingsEngine, now: f64) -> Result<Vec<Regex>, Refu
     setting_strings(settings, "store.coverage_verbatim_marks", now)
         .into_iter()
         .map(|p| {
-            // fleetd_infra::regex::python for Python-dialect parity with gen3's `re`.
             fleetd_infra::regex::python(&p)
                 .map_err(|e| Refusal::new(format!("store.coverage_verbatim_marks: {p:?} does not compile ({e})")))
         })
@@ -238,7 +224,6 @@ fn clauses(text: &str, pats: &[Regex]) -> Vec<Clause> {
             }
             continue;
         }
-        // gen3 uses re.match — anchored at column 0.
         if let Some(c) = re.fence.captures(line).filter(|c| c.get(0).is_some_and(|m| m.start() == 0)) {
             let f = c.get(1).map(|m| m.as_str()).unwrap_or("").to_string();
             begin!(n, line, "fence");
@@ -398,8 +383,7 @@ fn build_lane(state_root: &Path, lens: Option<&str>, now: f64) -> LaneView {
 }
 
 impl LaneView {
-    /// `_Lane.measure`: (class, top, fired, pins, cited). `top` is the TOP entry's
-    /// ROUNDED score — gen3 reads it back off `fired[0]["score"]`, not the raw float.
+    /// `_Lane.measure`: (class, top, fired, pins, cited).
     fn measure(&self, text: &str, hit: f64, headings: &[String]) -> (String, f64, Vec<Value>, Vec<String>, Vec<Value>) {
         let fired: Vec<Value> = self
             .lane
@@ -611,18 +595,13 @@ fn unreadable_registry(why: &str) -> Refusal {
     ))
 }
 
-/// `_project_lenses`: the registered project keys, or a Refusal. Reads registry.json directly —
-/// the same document RegistryLens compiles, read for its KEYS (gen3's lenses are registry keys).
+/// `_project_lenses`: the registered project keys, or a Refusal.
 fn project_lenses(state_root: &Path) -> Result<Vec<String>, Refusal> {
-    // A front's state root carries gen3's registry.json as a file link (fleetd_infra::fs::shared_target): its lenses are
-    // the file the link names. A link that does not resolve refuses; one that names a file not yet made stays the
-    // dangling-link refusal below (gen3 reads lexists-but-unopenable as present and unreadable).
     let named = state_root.join("registry.json");
     let reg = fleetd_infra::fs::shared_target(&named).map_err(|e| unreadable_registry(&e.to_string()))?;
     let dangling = reg != named && std::fs::symlink_metadata(&reg).is_err();
     let meta = if dangling { std::fs::symlink_metadata(&named) } else { std::fs::symlink_metadata(&reg) };
     let Ok(meta) = meta else {
-        // absent (or not a file): gen3 checks for orphaned project stores on disk
         let orphans = project_stores_on_disk(state_root)?;
         if orphans.is_empty() {
             return Ok(Vec::new());

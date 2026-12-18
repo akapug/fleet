@@ -1,12 +1,3 @@
-//! `fleet seat composers [--json]` (gen3 `fleetd/seats/composers.py` `ComposerProbe`): the read-only probe for
-//! HELD-BUT-UNSENT composer text, resident in fleetd.
-//!
-//! A seat's own resume directive typed into its composer and never submitted leaves the seat with its next instruction on
-//! screen, IDLE-AND-HEALTHY to every liveness reader. The probe is KEYSTROKE-FREE: it reads each pane's input box once
-//! through the pane host (`PaneHost::draft`) and compares it with the exact injections recorded in this fleet home's
-//! `<global>/.state/resumeturn.json` (`recorded_injections`). Screen-read text that matches no recorded injection is the
-//! harness's autosuggest and reads `clear`, never a human draft (task/11476).
-//!
 //! FOUR ANSWERS, NEVER TWO: `fleet-pending` (exact recorded injection, seen once), `fleet-stranded` (the same injection
 //! held past PERSIST_S = 30 s, or past its freshness horizon), `clear` (empty, placeholder chrome, or text no fleet
 //! record matches) and `cannot-tell` (unreadable pane, no draft read on the host, or no pane inventory). JSON:
@@ -22,8 +13,6 @@ pub(super) const CANNOT_TELL: &str = "cannot-tell";
 pub(super) const STATES: [&str; 4] = [FLEET_PENDING, FLEET_STRANDED, CLEAR, CANNOT_TELL];
 
 const USAGE: &str = "usage: fleet seat composers [--json]";
-/// How long an exact recorded injection must remain held before it reads STRANDED rather than PENDING (gen 1's
-/// RECOVERY_PERSIST_S, fleet/resumeturn.py): a second independent reading, not a poll.
 const PERSIST_S: f64 = 30.0;
 const PLACEHOLDERS: [&str; 1] = ["press up to edit queued messages"];
 const AUTOSUGGEST: &str = "composer text matches no line fleet recorded: it is the harness's autosuggest (real only once Tab is pressed), never a human draft";
@@ -40,11 +29,8 @@ fn digest(text: &str) -> String {
 }
 
 /// `{handle: injection}` for the valid records in this fleet home's resume state (`resumeturn.json` -> entry -> `injection`).
-/// A record is valid when its text is non-empty, it names a generation, and its digest is the sha256 of the text (gen 3
-/// `recorded_injections`). Two entries claiming one handle are ambiguous and both are dropped.
 fn recorded_injections(global_dir: &Path, now: f64) -> BTreeMap<String, Injection> {
     let path = global_dir.join(".state").join("resumeturn.json");
-    // fail-open-allow: gen3 recorded_injections answers {} when the resume state is absent or unreadable (OSError/ValueError).
     let Ok(bytes) = std::fs::read(&path) else { return BTreeMap::new() };
     let Ok(Value::Object(state)) = serde_json::from_slice::<Value>(&bytes) else { return BTreeMap::new() };
     let mut found: BTreeMap<String, Injection> = BTreeMap::new();
@@ -71,8 +57,6 @@ fn recorded_injections(global_dir: &Path, now: f64) -> BTreeMap<String, Injectio
     found
 }
 
-/// One pane's draft -> `(state, why)` (gen 3 `composers.classify`): ONLY an exact match against a recorded fleet
-/// injection is ever fleet's, and everything else reads `clear`.
 fn classify(draft: &str, injection: Option<&Injection>, now: f64) -> (&'static str, String) {
     let flat = draft.split_whitespace().collect::<Vec<_>>().join(" ");
     if flat.is_empty() {
@@ -113,7 +97,6 @@ pub(super) fn seat_composers(duty: &SeatsDuty, rest: &[String]) -> CliAnswer {
     seat_composers_on(duty, rest, &hosts)
 }
 
-/// The answer when no pane host could be built: `--json` keeps gen3's shape with `error` set and rc 2; plain refuses rc 2.
 fn inventory_error(rest: &[String], err: String) -> CliAnswer {
     if rest.iter().any(|a| a == "--submit" || a.starts_with("--submit=")) {
         return CliAnswer::refuse(2, "fleet seat composers --submit: the guarded bare-Enter actuator has not moved to 0.1; `fleet seat composers --json` reads the composer, and the pane is resolved by hand".into());

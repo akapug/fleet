@@ -784,12 +784,6 @@ where
                     cur = step.commit;
                 }
                 Err(reason) => {
-                    // A conflict is reported only when it is certain (scripts/land point 2:
-                    // "Conflicts become final only when the preceding tips have survived the gate";
-                    // 935fe329b: an uncertain classification never answers). Classify the tip
-                    // against the current shadow base alone: a tip that merges cleanly there
-                    // conflicted only with an unlanded sibling, so it waits for this batch to
-                    // resolve; only git's own conflict exit records Conflict (read-only).
                     match merge_probe(&self.cfg.work_repo, &self.live_base, &t.tip) {
                         Ok(MergeProbe::Clean) if !accepted.is_empty() => {
                             self.deferred.push(t.clone());

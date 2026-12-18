@@ -1,5 +1,3 @@
-//! The SessionStart custody seam for gen3's `resumeturn` store. The transcript is examined before
-//! the hook answers; only a delivered answer may spend that observation, under the producer's lock.
 
 use std::fs::{self, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom};
@@ -126,8 +124,6 @@ fn transcript_binds(path: &Path, rec: &Map<String, Value>, at: f64) -> bool {
         let len = rec.get("transcript_len")?.as_u64()?;
         let ino = rec.get("transcript_ino")?.as_u64()?;
         let dev = rec.get("transcript_dev")?.as_u64()?;
-        // One regular descriptor: stat and read cannot see different files, and a FIFO cannot stall the hook.
-        // fail-open-allow: as in gen3, an unreadable transcript leaves the hook answer alone but cannot vouch for a write.
         let mut file = open_no_follow(path, OpenOptions::new().read(true), true).ok()?;
         let meta = file.metadata().ok()?;
         let grown = meta.len().checked_sub(len)?;
@@ -156,8 +152,6 @@ fn transcript_binds(path: &Path, rec: &Map<String, Value>, at: f64) -> bool {
             ) || row
                 .get("timestamp")
                 .and_then(Value::as_str)
-                // Only a harness timestamp proves a late flush. In particular, the legacy
-                // ISO reader admits 24:00, which gen3's datetime.fromisoformat rejects.
                 .filter(|stamp| !stamp.ends_with('z'))
                 .and_then(UtcTimestamp::parse_rfc3339)
                 .is_some_and(|t| t.as_unix_f64() < at)
@@ -194,7 +188,6 @@ fn charge_unnamed(entry: &mut Map<String, Value>, now: f64, window: f64) -> Opti
 }
 
 fn number(value: &Value) -> Option<f64> {
-    // Unlike the evidence stamps, gen3's charge filter accepts booleans as old numeric rows.
     value
         .as_f64()
         .or_else(|| value.as_bool().map(|b| f64::from(u8::from(b))))
@@ -268,8 +261,6 @@ pub(super) fn settle(
         ),
         _ => return,
     };
-    // Like gen3 `pk.event`, the journal is Fab-owned and best effort. An unbound
-    // journal loses only its receipt; it cannot redirect or block the native write.
     if let Some(fab_global) = fab_global.filter(|root| fs::create_dir_all(root).is_ok()) {
         receipts::record(fab_global, actor, "seat.resume-turn", key, &summary, now);
     }

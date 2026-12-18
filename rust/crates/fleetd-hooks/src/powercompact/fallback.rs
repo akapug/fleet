@@ -1,25 +1,7 @@
-//! The fold fallback on disk (gen3 fleetd/hooks/compaction.py `publish_fallback`, `_publish`, `publish_carry`,
-//! `seed_carries`, and powercompact.py `fallback_carry`, at gen3 6acbdc96).
-//!
-//! THE CLASS IT CURES. A fold whose PreCompact or SessionStart(compact) the front never answered (a restart, a stalled
-//! front, a lost answer) reached the fresh context with nothing of fleet's and none of the owner's words. The kept client
-//! cannot ask the front then, so the front leaves the answer under its state root ahead of time, beside the always-hold
-//! denials (crate::holds), and the client prints it on a miss (gen3 client/cmd/fleet/carry.go `carryOnMiss`):
-//!
 //! - `<state root>/hook-carry/<session>.txt`: the recovery pointer (SessionStart compact and resume print it);
 //! - `<state root>/hook-carry/<session>.owner.txt`: for a power-compact session, the owner-words carry, the block a fold
 //!   would deliver from the session's whole transcript (the owner's words newest first, any that fit no answer kept
 //!   verbatim in the overflow file it names), with no working tail; blank when the words are OWED (not yet read).
-//!
-//! WHEN. At the front's start for every opted-in seat's registered session ([`seed`], gen3 policy.py:900: 12-01 a lead
-//! seat folded 3 min 48 s after a restart and found none), after each answered PreCompact (its capture has just read the
-//! words), and after each answered prompt of an opted-in seat ([`publish`] under `carry.seed_scan_bytes`).
-//!
-//! FLOORS (gen3 behaviour not carried): relayed directives, the STANDING GRANTS card in the file (the answered carry
-//! renders it fresh), and the codex, pi and devin owner readers (a seat whose record names one of those harnesses is
-//! not seeded: the claude reader would misread it). The pinned-rules restore IS carried (gen3 `rules_restore`): the
-//! PreCompact arm and each power-compact SessionStart(compact) rebuild it from the project's pinned lane
-//! (crate::pinnedlane::PinnedSource::rules_restore) and `publish_pointer` writes it generation-ordered.
 
 use std::collections::{BTreeMap, HashMap};
 use std::fs;
@@ -49,6 +31,10 @@ const KEEP: Duration = Duration::from_secs(7 * 86_400);
 const FRAME_BYTES: usize = 512;
 /// `CLAUDE_HOOK_PERSIST_THRESHOLD_CHARS`: what the harness keeps of a hook's stdout; the client prints both files.
 const PERSIST_CHARS: usize = 10_000;
+/// Compact condensed working tail budget carried inside `<session>.fallback.carry.full.txt` for `plugins/fleet-carry`.
+const DEFAULT_FALLBACK_TAIL_BYTES: usize = 8192;
+/// Trailing transcript bytes scanned during `fallback::publish` for condensed commands + transcript withdrawals.
+const FALLBACK_TAIL_SCAN_BYTES: u64 = 1024 * 1024;
 
 /// `_FALLBACK_SID`: a session id that is one plain file name.
 pub fn valid_session(session: &str) -> bool {
@@ -63,17 +49,12 @@ pub fn folder(state_root: &Path) -> PathBuf {
     state_root.join(DIR)
 }
 
-/// The order rules restores were computed in, process-wide (gen3 7f8a0dd6fa2a `RULES_GEN`): a restore takes its
-/// number when its rules are read, so a write queued behind the answer carries the age of what it holds, not the
-/// time the worker reached it.
 static RULES_GEN: AtomicU64 = AtomicU64::new(1);
 /// Cap on per-path generation entries kept in `RULES_WRITTEN`.
 const RULES_WRITTEN_MAX: usize = 4096;
 /// Cap on per-session transcript marks kept in `SEEN`.
 const SEEN_MAX: usize = 4096;
 
-/// The newest generation written to each rules file this process; a write older than it is dropped (gen3
-/// `RULES_WRITTEN`).
 static RULES_WRITTEN: Mutex<Option<HashMap<PathBuf, u64>>> = Mutex::new(None);
 
 /// A fresh generation for a rules restore read now.
@@ -81,10 +62,6 @@ pub fn rules_generation() -> u64 {
     RULES_GEN.fetch_add(1, Ordering::SeqCst)
 }
 
-/// Publish `<session>.txt` — the rules restore and the recovery pointer a missed start prints (gen3 06af749903c2
-/// `publish_rules`). `Ok(true)` wrote it; `Ok(false)` kept identical bytes or a readable newer restore; `Err` rejects
-/// an unpublished path (such as a directory blocking rename or a vanished newer restore) without advancing
-/// `RULES_WRITTEN`. The lock spans publication to order concurrent writers.
 pub fn try_publish_pointer(dir: &Path, session: &str, rules: &str, generation: u64) -> std::io::Result<bool> {
     if !valid_session(session) {
         return Err(std::io::Error::new(
@@ -121,17 +98,11 @@ pub fn try_publish_pointer(dir: &Path, session: &str, rules: &str, generation: u
     Ok(wrote)
 }
 
-/// Write `<session>.txt` — the rules restore and the recovery pointer a missed start prints — unless a newer
-/// restore already landed there; true when it wrote (gen3 7f8a0dd6fa2a + 06af749903c2 `publish_rules`).
 pub fn publish_pointer(dir: &Path, session: &str, rules: &str, generation: u64) -> bool {
     try_publish_pointer(dir, session, rules, generation).unwrap_or(false)
 }
 
-/// `fallback_overflow_path`: the session's whole carry, every owner word of the fallback in full. The fleet-carry plugin
-/// reads this file in every compaction it rides (register.ts `carried`: `<store>/<session>.fallback.carry.full.txt`) and
-/// says "not read inline" when it is absent, so [`publish`] writes it at every whole publish, not only when the owner
-/// file overflows (12-12: eight opted-in sessions whose carry fit the owner file had none, and every compaction of
-/// fleet-seats-expert and fleet-rebuild-qwen-2 reached the agent by the hook answer alone).
+/// `fallback_overflow_path`: the session's whole carry, every owner word of the fallback in full.
 pub fn carry_path(global_dir: &Path, session: &str) -> PathBuf {
     store_dir(global_dir).join(format!("{}.fallback.carry.full.txt", super::safe_name(session)))
 }
@@ -145,13 +116,7 @@ pub struct Published {
     pub read: u64,
 }
 
-/// One session's fold fallback (`_publish` + `publish_fallback`): the recovery pointer for every session, and for a
-/// `power` session the owner-words carry over its whole transcript. `scan` bounds the owner-words read: a session with
-/// more unread than that is left OWED (a blank owner file, unless one is already there) for a later publish. Never
-/// raises; an invalid session id writes nothing. `rules` is the precompact's own rules restore and the generation it
-/// was read at (gen3 f07eab246ed8): a publish carrying it writes that file; one without (`None`, a prompt's refresh or
-/// a sweep) keeps a rules file a precompact already wrote, writing the pointer alone only when none stands or the
-/// restore is off — gen3 `publish_fallback`'s `rules_off || !rules_path.exists()` arm.
+/// One session's fold fallback (`_publish` + `publish_fallback`): the recovery pointer for every session, and for a `power` session the owner-words carry over its whole transcript.
 #[allow(clippy::too_many_arguments)]
 pub fn publish(
     state_root: &Path,
@@ -172,8 +137,6 @@ pub fn publish(
     if fs::DirBuilder::new().recursive(true).mode(0o700).create(&dir).is_err() {
         return out;
     }
-    // The pointer goes through the generation book (gen3 7f8a0dd6fa2a): a publish queued behind a newer answer-path
-    // write is dropped rather than landing over it.
     let pointer = dir.join(format!("{session}.txt"));
     out.wrote = match rules {
         Some((rules, generation)) => publish_pointer(&dir, session, rules, generation),
@@ -200,19 +163,54 @@ pub fn publish(
                 let manifest = manifest.as_object().cloned().unwrap_or_default();
                 let frame = knobs.selfcheck_frame_text();
                 let budgets = (knobs.carry_max_bytes(seat), Some(0), Some(room));
-                // The whole carry first, uncapped: the file the plugin reads, whether or not the owner file below spills
-                // into it (gen3 `render_verbatim_carry` wrote it only on a spill, so a carry that fit left the plugin
-                // nothing to read; ledger/divergences.jsonl `fallback-carry-file-written-at-every-publish`).
+                let window = knobs.tail_window_s(seat);
+                let raw_tail = super::attach::fallback_recent_tail(
+                    transcript,
+                    window,
+                    snap.cut,
+                    Some((meta.dev(), meta.ino())),
+                    FALLBACK_TAIL_SCAN_BYTES,
+                );
+                super::condense::sync_transcript_withdrawals_bounded(
+                    global_dir,
+                    session,
+                    transcript,
+                    FALLBACK_TAIL_SCAN_BYTES,
+                );
+                let withdrawn = super::condense::active_withdrawals_bounded(
+                    global_dir,
+                    settings,
+                    session,
+                    Some(transcript),
+                    FALLBACK_TAIL_SCAN_BYTES,
+                );
+                let words = super::condense::substitute_withdrawn_owner_words(&snap.words, &withdrawn);
+                let tail = super::condense::substitute_withdrawn_tail(&raw_tail, &withdrawn);
+                let mut whole_manifest = manifest.clone();
+                if !tail.is_empty() {
+                    whole_manifest.insert("tail_window_s".into(), json!(window));
+                    whole_manifest.insert("transcript_path".into(), json!(transcript));
+                    whole_manifest.insert("recent_tail".into(), Value::Array(tail));
+                }
                 let whole = carry_path(global_dir, session);
-                let (all, _) = render_manifest(&manifest, &snap.words, (budgets.0, budgets.1, Some(0)), None, frame.as_deref(), None);
-                match write_whole(&whole, &all, snap.words.len()) {
+                let tail_budget = DEFAULT_FALLBACK_TAIL_BYTES.min(knobs.tail_max_bytes(seat));
+                let whole_carry_budget = budgets.0.max(tail_budget.saturating_add(512));
+                let (all, _) = render_manifest(
+                    &whole_manifest,
+                    &words,
+                    (whole_carry_budget, Some(tail_budget), Some(0)),
+                    None,
+                    frame.as_deref(),
+                    None,
+                );
+                match write_whole(&whole, &all, words.len()) {
                     Ok(Some(wrote)) => out.wrote |= wrote,
                     // A staler cut than the one on disk: nothing of it is written.
                     Ok(None) => return out,
                     // Not on disk: the publish is not whole, so a sweep marks nothing and the next one writes it again.
                     Err(_) => out.whole = false,
                 }
-                let (block, _) = render_manifest(&manifest, &snap.words, budgets, Some(&whole), frame.as_deref(), None);
+                let (block, _) = super::attach::render_manifest_ref(&manifest, &words, budgets, Some(&whole), frame.as_deref(), None);
                 match super::write_text_checked(&owner_path, &format!("{block}\n")) {
                     Ok(w) => out.wrote |= w,
                     Err(_) => out.whole = false,
@@ -233,9 +231,6 @@ pub fn publish(
     out
 }
 
-/// Every whole-carry check-and-write of this process, one at a time: the prompt publishes (settle) and the start sweep
-/// run in the front's one process, so the word count read and the replace that follows it are one step for them
-/// (fleet-codex read-after 0f25e317: the count and the atomic replace were separate, so two writers were not fenced).
 static WHOLE_WRITE: Mutex<()> = Mutex::new(());
 
 /// Write `text`, a cut holding `words` owner words, as the whole carry at `path` unless the file already holds more
@@ -281,7 +276,6 @@ fn inject_enabled(settings: &BTreeMap<String, Value>) -> bool {
     settings.get("inject.enabled").and_then(Value::as_bool).unwrap_or(false)
 }
 
-/// gen3 `rules_restore_off`: `compaction.rules_chars` <= 0 turns the restore off, so the file holds the pointer alone.
 fn rules_off(settings: &BTreeMap<String, Value>) -> bool {
     settings
         .get("compaction.rules_chars")
@@ -290,10 +284,6 @@ fn rules_off(settings: &BTreeMap<String, Value>) -> bool {
         .is_some_and(|n| n <= 0)
 }
 
-/// After an answered PreCompact of a power-compact main thread: its capture has just read the owner words through the
-/// cut, so this publish reads only what was appended since (gen3 runs `seed_carries` there; this front publishes the
-/// session that compacted). The rules restore and generation the answer path read ride the capture (gen3 f07eab246ed8):
-/// the queued publish writes the same file, generation-ordered behind the answer's own write.
 pub fn after_precompact(state_root: &Path, global_dir: &Path, settings: &BTreeMap<String, Value>, effect: &crate::effects::ValidatedEffect) -> Published {
     let Some(cap) = effect.args.get("capture").and_then(Value::as_object) else { return Published::default() };
     let text = |k: &str| cap.get(k).and_then(Value::as_str).unwrap_or("");
@@ -317,13 +307,35 @@ pub fn after_prompt(state_root: &Path, global_dir: &Path, settings: &BTreeMap<St
     publish(state_root, global_dir, settings, text("session_id"), text("transcript_path"), seat, power, Some(scan_bytes(settings)), None)
 }
 
-/// A transcript's identity and size, as the last whole publish saw it (`_transcript_mark`).
-type Mark = (u64, u64, u64, i64);
+/// One file's identity and size (`dev, ino, len, mtime_ns`).
+type FileMark = (u64, u64, u64, i64);
 
-fn mark(transcript: &Path) -> Option<Mark> {
+/// A transcript's identity and size plus its withdrawal sidecars, as the last whole publish saw them (`_transcript_mark`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Mark {
+    transcript: FileMark,
+    global_withdrawn: Option<FileMark>,
+    session_withdrawn: Option<FileMark>,
+}
+
+impl fleetd_infra::heap::HeapSize for Mark {
+    fn heap_bytes(&self) -> usize {
+        0
+    }
+}
+
+fn mark(transcript: &Path) -> Option<FileMark> {
     let m = fs::metadata(transcript).ok()?;
     let mtime_ns = m.mtime().saturating_mul(1_000_000_000_i64).saturating_add(m.mtime_nsec());
     Some((m.dev(), m.ino(), m.len(), mtime_ns))
+}
+
+fn seed_mark(transcript: &Path, global_withdrawn: &Path, session_withdrawn: &Path) -> Option<Mark> {
+    Some(Mark {
+        transcript: mark(transcript)?,
+        global_withdrawn: mark(global_withdrawn),
+        session_withdrawn: mark(session_withdrawn),
+    })
 }
 
 fn published() -> &'static Mutex<HashMap<String, Mark>> {
@@ -391,8 +403,8 @@ pub(crate) fn cache_census() -> (Value, Value) {
 /// The opted-in seats' registered sessions the last sweep found, for the census bound (0 until a sweep).
 static SWEPT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
-/// Keep only the marks of sessions an opted-in seat still registers (12-07 heap census: one mark per session ever
-/// published, never dropped). A session no seat registers is never swept again; its own prompt publishes without a mark.
+/// Keep only the marks of sessions an opted-in seat still registers. A session no seat registers is never swept
+/// again; its own prompt publishes without a mark.
 fn keep_sessions(marks: &mut HashMap<String, Mark>, live: &std::collections::HashSet<String>) {
     SWEPT.store(live.len(), std::sync::atomic::Ordering::Relaxed);
     marks.retain(|session, _| live.contains(session));
@@ -407,10 +419,7 @@ pub struct Seeded {
     pub owed: usize,
 }
 
-/// `seed_carries`: publish the fold fallback of every opted-in seat's registered session, newest transcript first, so
-/// the owner-words file is on disk before the session's first answered prompt. A session whose transcript has not moved
-/// since its last whole publish costs one stat; the sweep's reads together take at most `carry.seed_scan_bytes`, and a
-/// session past what is left is marked OWED for a later sweep or its own prompt. Under `inject.enabled`, as gen3.
+/// `seed_carries`: publish the fold fallback of every opted-in seat's registered session, newest transcript first, so the owner-words file is on disk before the session's first answered prompt.
 pub fn seed(state_root: &Path, global_dir: &Path, settings: &BTreeMap<String, Value>) -> Seeded {
     let mut out = Seeded::default();
     if !inject_enabled(settings) {
@@ -434,9 +443,11 @@ pub fn seed(state_root: &Path, global_dir: &Path, settings: &BTreeMap<String, Va
     let live: std::collections::HashSet<String> = found.iter().map(|row| row.2.clone()).collect();
     keep_sessions(&mut published().lock().unwrap_or_else(|e| e.into_inner()), &live);
     let mut left = scan_bytes(settings);
+    let global_withdrawn = super::condense::global_withdrawn_path(global_dir, settings);
     for (_, seat, session, transcript) in found {
         out.seen += 1;
-        let now = mark(&transcript);
+        let session_withdrawn = super::condense::session_withdrawn_path(global_dir, &session);
+        let now = seed_mark(&transcript, &global_withdrawn, &session_withdrawn);
         let owner = folder(state_root).join(format!("{session}{OWNER_SUFFIX}"));
         let last = published().lock().unwrap_or_else(|e| e.into_inner()).get(&session).copied();
         if last.is_some() && last == now && fs::metadata(&owner).is_ok_and(|m| m.len() > 0) {
@@ -448,8 +459,8 @@ pub fn seed(state_root: &Path, global_dir: &Path, settings: &BTreeMap<String, Va
         left = left.saturating_sub(p.read);
         if p.whole {
             out.published += 1;
-            if let Some(now) = now {
-                record_published(session, now);
+            if let Some(after) = seed_mark(&transcript, &global_withdrawn, &session_withdrawn).or(now) {
+                record_published(session, after);
             }
         } else {
             out.owed += 1;
@@ -476,7 +487,11 @@ mod tests {
         {
             let mut map = local.lock().unwrap();
             for i in 0..(SEEN_MAX + 64) {
-                record_published_in(&mut map, format!("sess-cap-{i}"), (1, i as u64, 128, 1_000));
+                record_published_in(
+                    &mut map,
+                    format!("sess-cap-{i}"),
+                    Mark { transcript: (1, i as u64, 128, 1_000), global_withdrawn: None, session_withdrawn: None },
+                );
             }
         }
         let seen = seen_census_of(&local);
@@ -495,13 +510,15 @@ mod tests {
         assert_eq!(skipped["bound"].as_u64(), Some(SEEN_MAX as u64));
     }
 
-    /// 12-07 heap census: the fallback kept one mark per session ever published. A sweep keeps only the sessions the
-    /// opted-in seats register, and the census names that bound.
+    /// A sweep keeps only the sessions the opted-in seats register, and the census names that bound.
     #[test]
     fn a_sweep_keeps_only_the_marks_of_sessions_a_seat_registers() {
         let mut marks: HashMap<String, Mark> = HashMap::new();
         for s in ["live", "gone-1", "gone-2"] {
-            marks.insert(s.into(), (1, 2, 3, 4));
+            marks.insert(
+                s.into(),
+                Mark { transcript: (1, 2, 3, 4), global_withdrawn: None, session_withdrawn: None },
+            );
         }
         keep_sessions(&mut marks, &std::collections::HashSet::from(["live".to_string()]));
         assert_eq!(marks.keys().collect::<Vec<_>>(), vec!["live"]);

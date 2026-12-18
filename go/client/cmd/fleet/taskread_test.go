@@ -11,9 +11,6 @@ import (
 	"github.com/akapug/fleet/client/internal/proto"
 )
 
-// A bare `fab task show` is the verb's usage ask, not a spelling the front declines. gen 1 printed the verb's usage and
-// exited 2; the front used to return a miss for it, so the call answered a protocol error (or, before the cut, went to
-// the old release). It now reaches fleetd's reader, which prints the usage.
 func TestBareTaskShowReachesFleetdForItsUsage(t *testing.T) {
 	dir := t.TempDir()
 	socket := filepath.Join(dir, "s.sock")

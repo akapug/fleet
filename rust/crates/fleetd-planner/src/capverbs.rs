@@ -1,5 +1,3 @@
-//! `fleet capacity`: the board, the cap rule table, and the cap word door (gen3 fleetd/capboard.py, fleetd/capwords.py),
-//! each rendering the one resolver's answer (`capacity::Inputs::resolve`).
 
 use crate::capacity::{Cap, Inputs, Limit};
 use crate::settings;
@@ -15,12 +13,10 @@ probe [--dry] [--json] | lanes [--json] | set <seat-or-family> (<n>|default) --b
 [--premise <store-id>] | stated [--json] | stated add ... | stated paste ...]";
 const SET_USAGE: &str =
     "capacity set <seat-or-family> (<n>|default) --because TEXT [--until YYYY-MM-DD] [--premise <store-id>] [--ceiling]";
-/// `capacity stated`'s own usage line, as gen3's door prints it (fleetd/usagestated.py USAGE).
 pub const STATED_USAGE: &str = "capacity stated [--json] | stated add --family F --account A --window \
 5h|daily|weekly|monthly --used PCT [--resets-at ISO | --resets-in \"16d 8h\"] [--seat S ...] [--source \
 owner|owner-paste|programmatic] [--read-at ISO] [--note T] | stated paste --family F --account A [--seat S ...] \
 [--read-at ISO] [--note T] [--text T] < console text";
-/// The owner's rule for a seat's own width, verbatim (typed 2026-11-20 12:29Z, typos kept), as gen3's help prints it.
 const WIDTH_RULE: &str = "the owner's rule, verbatim: \"i think as longas you see no 429s on your seat, you cna keep bumping \
 up\" — read YOUR seat's own line, never the key's AGGREGATE line over every seat and project";
 const AUTOROUTE: &str = "fleet capacity autoroute is consolidated into run-next: `fleet plan` prints \
@@ -64,7 +60,6 @@ pub(crate) fn refuse(rc: i32, error: &str, detail: String, json_out: bool) -> Cl
     CliAnswer::out(rc, vec![String::from_utf8_lossy(&fleetd_infra::json::encode(&doc).unwrap_or_default()).into()])
 }
 
-/// The flags a read takes, or the refusal (gen3 argv.guard_tail): only `flags`, and `valued` with one value each.
 pub(crate) fn guard(
     verb: &str,
     rest: &[String],
@@ -183,7 +178,6 @@ pub(crate) fn op_sign(op: &str) -> &'static str {
     }
 }
 
-/// The metrics a rule may read, by source (gen3 capwords.METRICS).
 const METRICS: [(&str, &[&str]); 2] = [
     (
         "codex-pool",
@@ -192,7 +186,6 @@ const METRICS: [(&str, &[&str]); 2] = [
     ("native", &["longest_pct", "window_5h_pct"]),
 ];
 
-/// One `capacity.rules` word as its record, or why it is malformed (gen3 capwords.parse_rule, its wording).
 pub fn parse_rule(word: &str) -> Result<Value, String> {
     const REQUIRED: [&str; 7] = ["name", "target", "source", "metric", "op", "value", "cap"];
     let mut c: Map<String, Value> = Map::new();
@@ -294,8 +287,6 @@ fn set_in(call: &Verb, rest: &[String], store: Option<(&SettingsDuty, &Call)>) -
     let mut it = rest.iter();
     while let Some(a) = it.next() {
         if a == "--ceiling" {
-            // A ceiling write (task/13679): the same door, its word in subagent_cap.ceiling instead of by_family, so a
-            // hard ceiling never edits the person's standing word.
             if flags.contains_key(a) {
                 return bad(format!("duplicate {a}"));
             }
@@ -480,6 +471,10 @@ a seat's own word and a scoped grant ({SCOPED_CAP}) each cover one word in {BY_F
             }
         }
         out.push(enforced_line(&seat, &after.resolve(&seat)));
+        if let Some(words) = door.as_ref().ok().and_then(|d| d.evidence["qualification"]["words"].as_array()).filter(|w| !w.is_empty()) {
+            let words: Vec<&str> = words.iter().filter_map(Value::as_str).collect();
+            out.push(format!("    its width words: {}", words.join("; ")));
+        }
         if let Ok(door) = door {
             if let Some(sh) = after.cap_share(&seat, &door).filter(|s| s.binds) {
                 let wins = sh.override_by.as_ref().map(|who| format!("; the setting that wins is its override={who}")).unwrap_or_default();
@@ -560,9 +555,6 @@ pub fn enforced_line(seat: &str, cap: &Cap) -> String {
     )
 }
 
-/// A seat's write of its OWN word with no settings grant (gen3 `Door._own_word`): within its family's budget, which a
-/// standing family word caps; -1 refused; at most until tomorrow (UTC), which is also the default. Answers the budget
-/// a count past it is clamped to, with its source, or the refusal.
 fn own_word(
     inputs: &Inputs,
     seat: &str,
@@ -594,13 +586,9 @@ fn own_word(
         Some(_) => {}
         None => *until = Some(tomorrow),
     }
-    // The seat's family and project (gen3 `_own_family`: the authored team naming it, else the register's custody; the team
-    // read is duty 11's scopedsettings, so the register's record answers both here).
     let own = inputs.register.as_ref().ok().and_then(|r| r.get(seat));
     let family = own.and_then(|s| s.family.clone().ok());
     let project = own.and_then(|s| s.project.clone());
-    // gen3 `capacity.family_budget`: a family-lanes budget whose split names the seat or whose family is the seat's, else
-    // the burn-mode row of the pool the seat draws (its lanes), else UNKNOWN with why.
     let (n_budget, source) = match (&inputs.settings, family.as_deref()) {
         (Ok(s), Some(f)) => {
             let modes = crate::reading::modes_at(call.state_root, call.now).unwrap_or_default();
@@ -616,8 +604,6 @@ fn own_word(
         ));
     };
     let mut ceiling = (n_budget, source);
-    // A STANDING FAMILY WORD CAPS THE BUDGET A SEAT MAY RAISE ITSELF TO (gen3 owner 11-29, kimi=0): the seat's family and
-    // the family-lanes budget naming the seat (gen3 `familylanes.budget_of`).
     let budget_of = inputs.share(seat).map(|sh| sh.family.clone());
     for name in [family.as_deref(), budget_of.as_deref()]
         .into_iter()

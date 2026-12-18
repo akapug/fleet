@@ -21,7 +21,6 @@ use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 
-/// The racy window: a stat whose mtime or ctime is younger than this proves nothing (2 s, gen3 `stat_racy_s`).
 const RACY_NS: i64 = 2_000_000_000;
 /// Distinct `(path, slice)` entries the cache holds; past it the least recently read goes.
 const CACHE_MAX_ENTRIES: usize = 1024;
@@ -241,6 +240,7 @@ mod tests {
     }
 
     /// This thread's read bytes so far (`/proc/thread-self/io` `rchar`), the fleet read-rate teeth' measure.
+    #[cfg(target_os = "linux")]
     fn thread_rchar() -> u64 {
         let raw = fs::read_to_string("/proc/thread-self/io").expect("read /proc/thread-self/io");
         raw.lines()
@@ -263,11 +263,15 @@ mod tests {
 
         let first = read_bounded(&path, 1 << 20).expect("first read");
         assert_eq!(&*first, &body[..]);
+        #[cfg(target_os = "linux")]
         let before = thread_rchar();
         let second = read_bounded(&path, 1 << 20).expect("second read");
-        let delta = thread_rchar() - before;
         assert!(Arc::ptr_eq(&first, &second), "the held bytes answer, not a re-read");
-        assert!(delta < 4096, "an unchanged file's second read moved {delta} rchar bytes");
+        #[cfg(target_os = "linux")]
+        {
+            let delta = thread_rchar() - before;
+            assert!(delta < 4096, "an unchanged file's second read moved {delta} rchar bytes");
+        }
 
         // A rewrite moves the stamp: the next read pays the file again and sees the new bytes.
         let grown = vec![b'y'; 300 << 10];
@@ -290,12 +294,16 @@ mod tests {
         assert_eq!(start, (head.len() - cap as usize) as u64);
         assert_eq!(first.len(), cap as usize);
 
+        #[cfg(target_os = "linux")]
         let before = thread_rchar();
         let (again, again_start) = read_tail(&path, cap).expect("second tail");
-        let delta = thread_rchar() - before;
         assert_eq!(again_start, start);
         assert!(Arc::ptr_eq(&first, &again), "the held tail answers, not a re-read");
-        assert!(delta < 4096, "an unchanged file's second tail read moved {delta} rchar bytes");
+        #[cfg(target_os = "linux")]
+        {
+            let delta = thread_rchar() - before;
+            assert!(delta < 4096, "an unchanged file's second tail read moved {delta} rchar bytes");
+        }
 
         // Append one new line and let the stamp settle: the stamp moved, so the next tail read pays
         // the bounded window once — never the 256 KiB head — and answers the same last `cap` bytes
@@ -304,11 +312,15 @@ mod tests {
         grown.extend_from_slice(b"{\"outcome\":\"pushed\"}\n");
         fs::write(&path, &grown).unwrap();
         settle();
+        #[cfg(target_os = "linux")]
         let before = thread_rchar();
         let (tail, tail_start) = read_tail(&path, cap).expect("tail after append");
-        let delta = thread_rchar() - before;
         assert_eq!(tail_start, (grown.len() - cap as usize) as u64);
-        assert!(delta < cap + 4096, "the append's tail read moved {delta} bytes, over the {cap}-byte window");
+        #[cfg(target_os = "linux")]
+        {
+            let delta = thread_rchar() - before;
+            assert!(delta < cap + 4096, "the append's tail read moved {delta} bytes, over the {cap}-byte window");
+        }
         assert!(tail.ends_with(b"{\"outcome\":\"pushed\"}\n"), "the tail ends on the appended row");
     }
 

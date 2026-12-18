@@ -1,17 +1,6 @@
-//! `home` — B5 config homes and folder trust (MAP.md section 4, budget 1,000).
-//!
 //! Owns: the layout of a seat's config home as data (one place that answers "what is in a seat
 //! home"), the bounded, link-refusing creation of that home, a four-way readability/trust query,
 //! and folder trust for every family's new seat worktree.
-//!
-//! Ported from gen3 `fleetd/seatconfig.py` (the home layout and creation: `config_dir` line 117,
-//! `seat_config_dir` 141, `prepare_home` 252, `plan_roles` 497, `plan_skills` 564, `plan_guide` 369)
-//! and `fleetd/seathooks.py` (folder trust: `CLAUDE_STATE` 353, `checkout_top` 356, `_own_regular`
-//! 368, `_claimed_admin` 380, `attested_member` 395, `_trusted` 424, `claude_config_lock` 434,
-//! `ensure_claude_trust` 456, `claude_trust_held` 497) at the origin/main of
-//! `akapug/fleet-rebuild` (hotfix `b34b05afc3`). The parity fixture `tests/home_cases.json` holds the
-//! trust outcomes the REAL gen3 functions produced when run over real scaffold layouts;
-//! `tests/home_parity.rs` rebuilds the same layouts and diffs the port against them.
 //!
 //! THE ONE RULE THIS MODULE EXISTS TO HOLD. `home` is a trust boundary, so "the directory does not
 //! exist" and "I could not examine the directory" must never share a value. If they did, a
@@ -36,12 +25,8 @@ use std::os::unix::fs::{DirBuilderExt, MetadataExt};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-/// The file Claude Code keeps its per-project records in, inside a config home (gen3
-/// `seathooks.py:353` `CLAUDE_STATE`).
 pub const CLAUDE_STATE: &str = ".claude.json";
 
-/// How long a trust write waits on Claude Code's own config lock (`<file>.lock`, a lock directory)
-/// before it refuses (gen3 `seathooks.py:430` `CLAUDE_LOCK_WAIT_S`).
 pub const CLAUDE_LOCK_WAIT: Duration = Duration::from_secs(5);
 
 /// One entry a seat home comprises: its path relative to the home, whether it is a directory or a
@@ -53,7 +38,6 @@ pub struct HomeEntry {
     pub path: &'static str,
     /// A directory or a file.
     pub kind: EntryKind,
-    /// Why the entry exists, with the gen3 line it comes from.
     pub why: &'static str,
 }
 
@@ -66,11 +50,6 @@ pub enum EntryKind {
     File,
 }
 
-/// Every path a seat config home comprises, each with the gen3 source it mirrors.
-///
-/// The set is the Claude-shaped config home gen3's `seatconfig.py` renders (`agents/`, `skills/`,
-/// `settings.json`, `CLAUDE.md`) plus Claude Code's own `.claude.json` (the file folder trust lives
-/// in, `seathooks.py:353`). A family that needs another entry adds it here, not with a bare `join`.
 pub const LAYOUT: &[HomeEntry] = &[
     HomeEntry {
         path: "agents",
@@ -131,23 +110,14 @@ impl HomeState {
     }
 }
 
-/// This user's effective uid, read from `/proc/self` (owned by the euid on Linux), or `None` when it
-/// cannot be read. Used only to say whether a home is *ours*; `None` never downgrades a trust answer
-/// on its own (the mode and readability checks still fail closed).
+/// This user's effective uid. Used only to say whether a home is *ours*; `None` never downgrades
+/// a trust answer on its own (the mode and readability checks still fail closed).
 pub fn effective_uid() -> Option<u32> {
-    fs::metadata("/proc/self").ok().map(|md| md.uid())
+    Some(fleetd_infra::peer::effective_uid())
 }
 
 /// Examine `root` and answer with a [`HomeState`]. Never follows a symlink at the home root; opens the
 /// directory only to prove it can be read. The four answers are kept apart:
-///
-/// - `symlink_metadata` failing `NotFound` is [`HomeState::Absent`] (safe to create);
-/// - any other stat error (EACCES on an ancestor, ENOTDIR, ELOOP) is [`HomeState::Unreadable`] — the
-///   read failed, so the answer is UNKNOWN and no home may be created over it;
-/// - a symlink, a non-directory, or another user's directory is [`HomeState::Untrusted`] (an existing
-///   home's mode is kept, as gen3 keeps it; a home this module CREATES is 0700);
-/// - a real owned directory that cannot be opened is [`HomeState::Unreadable`] (chmod 0o000);
-/// - otherwise [`HomeState::Trusted`].
 pub fn probe_home(root: &Path) -> HomeState {
     probe_home_with_uid(root, effective_uid())
 }
@@ -172,9 +142,6 @@ fn probe_home_with_uid(root: &Path, uid: Option<u32>) -> HomeState {
     if !md.is_dir() {
         return HomeState::Untrusted(format!("{} is not a directory", root.display()));
     }
-    // OWNER, not mode: gen3 keeps an existing home's permissions (seatconfig.py:255, 265) and refuses one another
-    // user owns (`_skills_parent`, :207). 72 of the hub's 87 live homes are 0775. A uid that cannot be read
-    // fails closed: the answer is UNKNOWN, never "ours".
     match uid {
         Some(uid) if md.uid() == uid => {}
         Some(_) => {
@@ -203,11 +170,6 @@ fn probe_home_with_uid(root: &Path, uid: Option<u32>) -> HomeState {
 }
 
 /// Create a seat home at `root` if and only if it is absent, and return the resulting [`HomeState`].
-///
-/// Idempotent: an existing trusted home is returned unchanged. Refuses (`Error::Refused`) an existing
-/// path of an unexpected shape — a file where the home belongs, a link escaping the home, a file-kind
-/// layout entry that is a symlink (gen3 `seatconfig.py:117`: "a planted CLAUDE.md or settings.json
-/// link still refuses"). A home it could not examine is [`Error::Unreadable`], never created over.
 pub fn ensure_home(root: &Path) -> Result<HomeState, Error> {
     match probe_home(root) {
         HomeState::Trusted => {
@@ -230,11 +192,6 @@ pub fn ensure_home(root: &Path) -> Result<HomeState, Error> {
     }
 }
 
-/// Refuse a layout entry that is a link the trust rule forbids: a `File` entry (a rendered
-/// `settings.json`, `CLAUDE.md`, `.claude.json`) that is a symlink is refused, because a planted file
-/// link would let the writer follow it out of the home (gen3 `seatconfig.py:117`). A `Dir` entry that
-/// is a symlink is allowed only when it resolves to an existing directory (the shared skills hub is a
-/// legitimate out-of-home link); a dangling directory link is refused.
 fn validate_entries(root: &Path) -> Result<(), Error> {
     for entry in LAYOUT {
         let path = root.join(entry.path);
@@ -272,10 +229,7 @@ fn validate_entries(root: &Path) -> Result<(), Error> {
     Ok(())
 }
 
-/// Create `path` and any missing ancestors as private (0700) directories, refusing any existing
-/// component that is a symlink or a non-directory, and any component owned by another user. This is
-/// gen3 `seats/mcp.py:private_dir` (line 390) without `O_NOFOLLOW`: every existing component is
-/// `lstat`-checked as a real directory this user owns before descending.
+/// Create `path` and any missing ancestors as private (0700) directories, refusing any existing component that is a symlink or a non-directory, and any component owned by another user.
 pub fn create_private_dir(path: &Path) -> Result<(), Error> {
     if !path.is_absolute()
         || path
@@ -294,9 +248,6 @@ pub fn create_private_dir(path: &Path) -> Result<(), Error> {
         let is_final = idx + 1 == total;
         let was_root = here.as_os_str().is_empty() && comp == std::path::Component::RootDir;
         here.push(comp);
-        // The filesystem root and every existing ancestor are not ours to own or type-check (gen3
-        // `private_dir` checks ownership only on the final directory; here the final component is the
-        // seat home, which must be ours).
         if was_root {
             continue;
         }
@@ -361,14 +312,11 @@ fn probe_home_or_err(root: &Path) -> Result<HomeState, Error> {
     }
 }
 
-/// The folder a seat's recorded config home is written in, resolved ONCE through a link the estate made (gen3
-/// `seatconfig.py:117` `config_dir` over `linkanchor.anchor`).
-///
 /// A plain folder (or an absent one) is itself. A link is accepted only when it is one of the homes the estate
 /// names (`estate`, the caller's expansion of `door.hook_homes`), its parents below `user_home` carry no link, and
 /// it names, absolutely, a real directory that is another of those homes. The live hub needs this:
-/// `~/.fleet/fleet-claude-home`, the shared home of the native seats, links to an Orca profile home (11-11). Every
-/// other link refuses; below the answer the no-link rule stands.
+/// `~/.fleet/fleet-claude-home`, the shared home of the native seats, links to an Orca profile home. Every other
+/// link refuses; below the answer the no-link rule stands.
 pub fn config_dir(cdir: &Path, estate: &[PathBuf], user_home: &Path) -> Result<PathBuf, Error> {
     let path = normalize(cdir);
     match fs::symlink_metadata(&path) {
@@ -424,8 +372,6 @@ pub fn config_dir(cdir: &Path, estate: &[PathBuf], user_home: &Path) -> Result<P
     }
 }
 
-/// The first component of `path` strictly below `root` that is a link (gen3 `linkanchor.planted`). A `path`
-/// outside `root` is judged from `/`.
 fn planted(path: &Path, root: &Path) -> Option<PathBuf> {
     let root = if path.starts_with(root) {
         root
@@ -484,17 +430,13 @@ pub fn read_bounded(dir: &Path, max: usize) -> Result<Bounded, Error> {
     })
 }
 
-// ---------------------------------------------------------------------------------------------
-// Folder trust for a seat worktree (gen3 `seathooks.py`, hotfix `b34b05afc3`).
-//
 // A seat's checkout must be trusted in its OWN config home before Claude Code launches, or the
 // harness parks on the folder-trust dialog and the seat is dead until a hand answers. Trust is
 // WRITTEN only for a worktree the repository itself ATTESTs, and only where the same home already
 // trusts the repo the worktree belongs to: trust the owner never accepted is never widened.
 // ---------------------------------------------------------------------------------------------
 
-/// The top of the git checkout holding `path` (the folder whose `.git` is a dir or a `gitdir:` file),
-/// or `None`. `path` is resolved first (gen3 `seathooks.py:356` `checkout_top`).
+/// The top of the git checkout holding `path` (the folder whose `.git` is a dir or a `gitdir:` file), or `None`.
 pub fn checkout_top(path: &Path) -> Option<PathBuf> {
     let mut here = realpath(path)?;
     loop {
@@ -505,9 +447,7 @@ pub fn checkout_top(path: &Path) -> Option<PathBuf> {
     }
 }
 
-/// `path` resolved to an absolute real path, tolerating a missing final component (its existing
-/// parent is resolved and the name re-joined). gen3 uses `os.path.realpath`, which does not require
-/// the path to exist.
+/// `path` resolved to an absolute real path, tolerating a missing final component (its existing parent is resolved and the name re-joined).
 fn realpath(path: &Path) -> Option<PathBuf> {
     if let Ok(real) = fs::canonicalize(path) {
         return Some(real);
@@ -517,30 +457,25 @@ fn realpath(path: &Path) -> Option<PathBuf> {
     fs::canonicalize(parent).ok().map(|p| p.join(name))
 }
 
-/// The text of `path` when it is a regular file (never a link) this user owns, else `None` (gen3
-/// `seathooks.py:368` `_own_regular`). Reads at most 4096 bytes.
 fn own_regular(path: &Path) -> Option<String> {
-    let md = fs::symlink_metadata(path).ok()?;
+    let mut opts = fs::OpenOptions::new();
+    opts.read(true);
+    let file = match fleetd_infra::fs::open_no_follow(path, &mut opts, true) {
+        Ok(f) => f,
+        Err(_) => return None,
+    };
+    let md = file.metadata().ok()?;
     if !md.file_type().is_file() {
         return None;
     }
-    // gen3 compares with `os.getuid()`, which always answers; an unread uid is no proof of ownership.
     if Some(md.uid()) != effective_uid() {
         return None;
     }
-    // Bounded: read at most 4096 bytes, as gen3's `fh.read(4096)` does, never the whole file.
     let mut bytes = Vec::new();
-    io::Read::read_to_end(
-        &mut io::Read::take(fs::File::open(path).ok()?, 4096),
-        &mut bytes,
-    )
-    .ok()?;
+    io::Read::read_to_end(&mut io::Read::take(file, 4096), &mut bytes).ok()?;
     String::from_utf8(bytes).ok().map(|s| s.trim().to_owned())
 }
 
-/// `(admin dir, repo)` a linked worktree's own `.git` file CLAIMS: `<repo>/.git/worktrees/<id>`, by its
-/// words alone; `None` when `top` is not a linked worktree of a main checkout (gen3 `seathooks.py:380`
-/// `_claimed_admin`). A claim, never proof — [`attested_member`] proves it.
 pub fn claimed_admin(top: &Path) -> Option<(PathBuf, PathBuf)> {
     let line = own_regular(&top.join(".git"))?;
     let rest = line.strip_prefix("gitdir:")?;
@@ -553,17 +488,9 @@ pub fn claimed_admin(top: &Path) -> Option<(PathBuf, PathBuf)> {
     Some((admin.clone(), common.parent()?.to_path_buf()))
 }
 
-/// `None` when the REPOSITORY attests `top` is its linked worktree, else the reason it does not (gen3
-/// `seathooks.py:395` `attested_member`). Both directions, no link anywhere: the worktree's `.git`
-/// names `<repo>/.git/worktrees/<id>`; that admin dir is a real directory under the repo's own `.git`;
-/// its `commondir` resolves to that `.git`; and its `gitdir` file names exactly this worktree's
-/// `.git`. Every directory is `lstat`ed (never followed), must be owned by this user, and `top`'s and
-/// the admin/common dirs' real paths must equal their spelled paths — a symlinked admin dir is not
-/// attested.
 pub fn attested_member(top: &Path, admin: &Path, repo: &Path) -> Option<String> {
     let common = repo.join(".git");
     let me = effective_uid();
-    // The worktree itself must not be reached through a link (gen3 `realpath(top) != top`).
     if realpath(top).as_deref() != Some(top) {
         return Some(format!(
             "the worktree {} is reached through a link",
@@ -638,8 +565,7 @@ pub fn attested_member(top: &Path, admin: &Path, repo: &Path) -> Option<String> 
     None
 }
 
-/// Is `path` trusted in `doc`? A project row with `hasTrustDialogAccepted` exactly `true` (gen3
-/// `seathooks.py:424` `_trusted`).
+/// Is `path` trusted in `doc`?
 pub fn trusted(doc: &Value, path: &Path) -> bool {
     let key = match path.to_str() {
         Some(key) => key,
@@ -660,9 +586,7 @@ fn trust_answered(doc: &Value, path: &Path) -> bool {
     })
 }
 
-/// Read the trust document at `path`. Absent is an empty object (nothing trusted yet — an answer);
-/// unreadable, not JSON, or not a JSON object is [`Error::Unreadable`], never an empty object (gen3
-/// `seathooks.py:690` `_read_object`).
+/// Read the trust document at `path`.
 pub fn read_trust_doc(path: &Path) -> Result<Value, Error> {
     match fleetd_infra::fs::read_regular(path) {
         Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(Value::Object(Default::default())),
@@ -697,15 +621,10 @@ pub enum TrustPlan {
     /// Nothing is owed (no checkout, a main checkout, already trusted, or a repo this home never
     /// trusts).
     Nothing,
-    /// Owed but unprovable: refuse and write nothing, carrying the reason (gen3
-    /// `ensure_claude_trust`'s refusal branches).
     Refuse(String),
 }
 
-/// Decide what folder trust owes for `cwd`, against the config home's trust `doc`. The order is gen3's
-/// (`seathooks.py:456` `ensure_claude_trust`): no checkout or no claim is nothing owed; an already
-/// trusted top or an untrusted repo is nothing owed; a claimed worktree the repository does not attest
-/// is a refusal; otherwise a write.
+/// Decide what folder trust owes for `cwd`, against the config home's trust `doc`.
 pub fn plan_trust(doc: &Value, cwd: &Path) -> TrustPlan {
     let top = match checkout_top(cwd) {
         Some(top) => top,
@@ -728,9 +647,6 @@ pub fn plan_trust(doc: &Value, cwd: &Path) -> TrustPlan {
     TrustPlan::Write { top }
 }
 
-/// `None` when the checkout holding `cwd` is trusted in `doc` (or owes no trust), else why not — the
-/// re-read a start makes right before the harness launches (gen3 `seathooks.py:497`
-/// `claude_trust_held`).
 pub fn trust_held(doc: &Value, cwd: &Path) -> Option<String> {
     let top = checkout_top(cwd)?;
     let (_, repo) = claimed_admin(&top)?;
@@ -770,9 +686,6 @@ pub fn accept_trust(doc: &mut Value, top: &Path) -> Result<(), Error> {
     Ok(())
 }
 
-/// Claude Code's own lock on its config file: the directory `<path>.lock` (gen3 `seathooks.py:434`
-/// `claude_config_lock`). Acquired by `mkdir`; released on drop. A lock held past `wait` refuses and
-/// is never broken.
 #[derive(Debug)]
 #[must_use = "dropping the guard releases the config lock"]
 pub struct ConfigLock {
@@ -817,15 +730,12 @@ impl Drop for ConfigLock {
     }
 }
 
-/// The lock directory path gen3 uses: `<path>.lock`.
 fn lock_path(path: &Path) -> PathBuf {
     let mut name = path.as_os_str().to_owned();
     name.push(".lock");
     PathBuf::from(name)
 }
 
-/// The approved folder fleet recorded when it minted this seat's own config home (`minted_home`),
-/// or `None` (gen3 `seathooks.py:463` `minted_cwd`). Never reads legacy `minted`.
 pub fn minted_cwd(record: &serde_json::Map<String, Value>) -> Option<PathBuf> {
     let cdir = record.get("config_home").and_then(Value::as_str).filter(|s| !s.is_empty())?;
     let stamp = record.get("minted_home")?.as_object()?;
@@ -879,8 +789,6 @@ fn owed_seed(doc: &Value, cwd: &Path, top: Option<&Path>, minted: Option<&Path>)
     Ok((&new != doc).then_some(new))
 }
 
-/// Seed `config_home`'s Claude state for a start in `cwd`, with optional minted-home approval
-/// (gen3 `seathooks.py:514` `ensure_claude_trust`). Written under Claude Code's config lock and read back.
 pub fn seed_claude_state(
     config_home: &Path, cwd: &Path, minted: Option<&Path>, lock_wait: Duration, attempts: u32,
 ) -> Result<Option<PathBuf>, Error> {
@@ -968,7 +876,6 @@ pub fn start_trust(config_home: &Path, cwd: &Path, minted: Option<&Path>) -> Res
     Ok(if trusted(&doc, &repo) { StartTrust::Declined(top) } else { StartTrust::Untrusted(repo) })
 }
 
-/// Launch re-read (gen3 `seathooks.py:537` `claude_trust_held`): `Ok(None)` when the approved trust holds.
 pub fn claude_trust_held(config_home: &Path, cwd: &Path, minted: Option<&Path>) -> Result<Option<String>, Error> {
     let doc = read_trust_doc(&config_home.join(CLAUDE_STATE))?;
     if let Some(approved) = minted.filter(|a| realpath(cwd).as_deref() == Some(*a) && !trusted(&doc, a)) {
@@ -1021,9 +928,6 @@ fn normalize(path: &Path) -> PathBuf {
 }
 
 
-/// The config homes `patterns` name (gen3 fleetd/history.py `config_homes`; the same expansion as seatconfig.homes): `~` is
-/// the fleet home's user (the fleet home's parent), `{fleet_home}` the fleet home; each pattern globbed, each home once by
-/// its real path, in sorted glob order. `door.hook_homes` and `seatconfig.claude_homes` are read through it.
 pub fn config_homes(patterns: &[String], fleet_home: &Path) -> Vec<PathBuf> {
     let home = fleet_home.display().to_string();
     let user = fleet_home.parent().map(|p| p.display().to_string()).unwrap_or_default();
@@ -1044,8 +948,6 @@ pub fn config_homes(patterns: &[String], fleet_home: &Path) -> Vec<PathBuf> {
     out
 }
 
-/// Every path `patterns` name (gen3 `seatconfig.py:101` `estate_homes`), uncanonicalized so [`config_dir`] sees both
-/// an estate-managed symlink (`{fleet_home}/fleet-claude-home`) and the real directory it links to.
 pub fn estate_homes(patterns: &[String], fleet_home: &Path) -> Vec<PathBuf> {
     let home = fleet_home.display().to_string();
     let user = fleet_home.parent().map(|p| p.display().to_string()).unwrap_or_default();
@@ -1105,10 +1007,8 @@ pub fn glob(pattern: &str) -> Vec<PathBuf> {
 }
 
 pub const VENDOR_SKILLS_KEY: &str = "seats.vendor_cli_skills_home";
-/// The Claude config homes `fleet seat supervise --skills-sync` links to the hub (gen3 `seatconfig.claude_homes`, scripts/seat_config.py).
 pub const CLAUDE_HOMES_KEY: &str = "seatconfig.claude_homes";
 
-/// Result of checking a seat's `skills` symlink (`seatconfig.py` `seat_skills_link`, hotfix `41ea2f5faf81`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SkillsLinkStatus { Ok, Missing, Noncanonical, Unknown }
 
@@ -1143,10 +1043,8 @@ pub fn seat_skills_link(
         return (SkillsLinkStatus::Unknown, "skills home or canonical hub unreadable; needs user".into());
     };
     let cdir = if record.get("harness").and_then(Value::as_str) == Some(crate::recipe::VENDOR_CLI) {
-        // gen3 seatconfig.py:148 vendor_cli_word: record's `cli`, else the CLI its family row runs (`family_of` reads
-        // `agent_cmd`, so live agy/devin seats without a `cli` field still resolve their skills folder), else `family`.
         let cli = record.get("cli").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty())
-            .or_else(|| crate::recipe::family_of(record).and_then(|f| f.cli))
+            .or_else(|| crate::recipe::program_row(record).and_then(|f| f.cli))
             .or_else(|| record.get("family").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()))
             .unwrap_or("");
         vendor_words.iter().rev().find_map(|w| {
@@ -1183,7 +1081,6 @@ pub fn seat_skills_link(
     (SkillsLinkStatus::Noncanonical, "skills is an existing directory, file or noncanonical link; needs user; left untouched".into())
 }
 
-/// Plan/apply skills symlinks across Claude homes and vendor CLI homes (`scripts/seat_config.py`, `41ea2f5faf81`).
 pub fn sync_skills_homes(
     claude_homes: &[(String, PathBuf)], aside: &std::collections::BTreeMap<PathBuf, (String, String, Vec<String>)>,
     vendor_words: &[String], user_home: &Path, hub: &Path, apply: bool,
@@ -1227,18 +1124,12 @@ pub fn sync_skills_homes(
     Ok(lines)
 }
 
-// --------------------------------------------------------------------------- the skills census (gen 1's `fleet skills [dupes]`)
 
-/// The setting naming every Claude config home fleet manages, proxy seat homes included: the homes whose `rules/` a byte
-/// copy of the operator's rules can hide in (gen3 seatconfig.py `RULES_HOMES_KEY`, ops.py:570).
 pub const RULES_HOMES_KEY: &str = "door.hook_homes";
-/// Why a byte copy is flagged: the census line names it and the cure (gen3 seatconfig.py `RULES_COPY`).
 const RULES_COPY: &str = "byte copy of {src}: the operator's rules load twice every session (fleet/684); move it to ~/.trash and symlink it to {src}, as the other seat homes do";
 
-/// The census's hygiene flags: `(path, why)` (gen3 `bad`).
 pub type Flags = Vec<(String, String)>;
 
-/// One skill directory a census home lists (gen3 seatconfig.py `census`'s dict).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SkillEntry {
     pub name: String,
@@ -1248,11 +1139,7 @@ pub struct SkillEntry {
     pub has_manifest: bool,
 }
 
-/// gen3 `_sha`: the first 12 hex digits of the file's sha256, None when it will not read.
 fn sha12(path: &Path) -> Option<String> {
-    // gen3 `_sha` answers None on OSError: an unreadable SKILL.md prints hash None ([None], DIVERGED) and a rules file that
-    // will not read is no copy, so the census reads on and the gap shows.
-    // fail-open-allow: gen3 _sha answers None on OSError; the None is printed, never a silent pass
     fs::read(path).ok().map(|b| fleetd_infra::crypto::sha256_hex(&b)[..12].to_owned())
 }
 
@@ -1264,16 +1151,12 @@ fn link_text(path: &Path) -> String {
     fs::read_link(path).map(|t| t.display().to_string()).unwrap_or_default()
 }
 
-/// [`glob`] in Python's `sorted(glob.glob(..))` order: by the whole string, so `fleet-x/skills` sorts before `fleet/skills`
-/// as gen3 lists them (a path's component order would put it after).
 fn glob_sorted(pattern: &str) -> Vec<PathBuf> {
     let mut out = glob(pattern);
     out.sort_by(|a, b| a.as_os_str().cmp(b.as_os_str()));
     out
 }
 
-/// gen 1's skill homes (gen3 `census_homes`): `~/.claude/skills` and every `~/.claude-homes/*/skills`, deduped on real path
-/// (the first spelling kept), and the broken ones as `(path, why)`.
 pub fn census_homes(user_home: &Path) -> (Vec<PathBuf>, Flags) {
     let mut candidates = vec![user_home.join(".claude").join("skills")];
     candidates.extend(glob_sorted(&format!("{}/.claude-homes/*/skills", user_home.display())));
@@ -1296,9 +1179,6 @@ pub fn census_homes(user_home: &Path) -> (Vec<PathBuf>, Flags) {
     (homes, bad)
 }
 
-/// gen3 `rules_copies`: `(path, why)` for each regular file under a home's `rules/` whose bytes are `~/.claude/CLAUDE.md`'s. A
-/// symlink to that file is read once; a copy is read again beside it, so every session pays the operator's rules twice. The
-/// homes are the `door.hook_homes` patterns, `{fleet_home}` and `~` spelled, proxy seat homes kept.
 pub fn rules_copies(patterns: &[String], fleet_home: &Path, user_home: &Path) -> Flags {
     let source = user_home.join(".claude").join("CLAUDE.md");
     let Some(want) = sha12(&source) else { return Vec::new() };
@@ -1323,9 +1203,6 @@ pub fn rules_copies(patterns: &[String], fleet_home: &Path, user_home: &Path) ->
     out
 }
 
-/// gen3 `census`: every skill directory the homes list, name order within each home, and the hygiene flags; `rules`,
-/// (patterns, fleet home), adds each `rules/` byte copy of the operator's rules file. A home that will not list is an error,
-/// as gen3's `os.listdir` raised.
 pub fn skills_census(user_home: &Path, rules: Option<(&[String], &Path)>) -> Result<(Vec<SkillEntry>, Flags), Error> {
     let (homes, mut bad) = census_homes(user_home);
     if let Some((patterns, fleet_home)) = rules {
@@ -1357,7 +1234,6 @@ pub fn skills_census(user_home: &Path, rules: Option<(&[String], &Path)>) -> Res
 
 type Groups<'a> = std::collections::BTreeMap<String, Vec<&'a SkillEntry>>;
 
-/// gen3 `dupes`: names held at more than one real path, and contents held under more than one name.
 fn skill_dupes(skills: &[SkillEntry]) -> (Groups<'_>, Groups<'_>) {
     let (mut by_name, mut by_hash) = (Groups::new(), Groups::new());
     for s in skills {
@@ -1372,7 +1248,6 @@ fn skill_dupes(skills: &[SkillEntry]) -> (Groups<'_>, Groups<'_>) {
     (by_name, by_hash)
 }
 
-/// gen 1's bare `fleet skills` lines (gen3 `census_lines`): one line per real path, by name.
 pub fn census_lines(skills: &[SkillEntry], bad: &[(String, String)]) -> Vec<String> {
     let mut uniq: Vec<&SkillEntry> = Vec::new();
     for s in skills {
@@ -1391,7 +1266,6 @@ pub fn census_lines(skills: &[SkillEntry], bad: &[(String, String)]) -> Vec<Stri
     lines
 }
 
-/// gen 1's `fleet skills dupes` lines (gen3 `dupes_lines`).
 pub fn dupes_lines(skills: &[SkillEntry], bad: &[(String, String)]) -> Vec<String> {
     let (name_dupes, content_dupes) = skill_dupes(skills);
     if name_dupes.is_empty() && content_dupes.is_empty() && bad.is_empty() {
@@ -1456,11 +1330,6 @@ pub fn set_aside_of(global_dir: &Path, seat: &str, verdict: Option<(&str, Option
     }
 }
 
-/// The document a launch render merges into (gen3 `seathooks._read`, fleetd/seathooks.py:182-197):
-/// an absent file reads `{}`, and a file that will not read, is not JSON, is not an object, or whose
-/// `hooks` is not an object is REFUSED — the launch fails closed and the file is left exactly as it
-/// is. Every key the file already holds is kept; the render sets only the keys it owns
-/// (`seathooks.ensure`, :267-303, writes `dict(doc, hooks=block)` back over the held document).
 fn launch_settings_doc(path: &Path) -> Result<serde_json::Map<String, Value>, Error> {
     let Some(bytes) = crate::wake::read::read_regular(path).map_err(Error::unreadable)? else {
         return Ok(serde_json::Map::new());
@@ -1484,7 +1353,7 @@ pub fn render_for_launch(record: &serde_json::Map<String, Value>, global_dir: &P
     let is_claude = matches!(harness, crate::recipe::CLAUDE_NATIVE | crate::recipe::CLAUDE_PROXY | "claude");
     let (target, cur_why, ren_why) = if harness == crate::recipe::VENDOR_CLI {
         let is_agy = record.get("cli").and_then(Value::as_str) == Some("agy")
-            || crate::recipe::family_of(record).is_some_and(|f| f.hooks == Some("gemini-hooks"));
+            || crate::recipe::program_row(record).is_some_and(|f| f.hooks == Some("gemini-hooks"));
         if is_agy {
             let settings = crate::duty::hook_settings(global_dir);
             let p = record.get("hooks_file").and_then(Value::as_str).filter(|s| !s.is_empty()).map(PathBuf::from)
@@ -1513,9 +1382,6 @@ pub fn render_for_launch(record: &serde_json::Map<String, Value>, global_dir: &P
         let h = if harness.is_empty() { "none" } else { harness };
         return Ok(RenderRow { seat, action: "skip".into(), state: Some("no hooks file".into()), why: format!("its harness ({h}) has no settings file fleet renders hooks into") });
     };
-    // MERGE, never replace: the held document keeps every key it has (gen3 `seathooks.ensure`
-    // writes the held doc back with only the fleet-owned keys set). A file the render cannot read
-    // as a settings object is refused above, before anything is written.
     let mut doc = launch_settings_doc(&target)?;
     let held = doc.clone();
     // A bad or unreadable seats.claude_attribution must never refuse a launch (a seat that cannot start is an arrest,
@@ -1545,40 +1411,26 @@ pub fn render_seat(record: &serde_json::Map<String, Value>, global_dir: &Path, v
     render_for_launch(record, global_dir)
 }
 
-/// The proxy renderer a duty wires in (gen3 `proxyrerender.rerender` calls `proxyconfig.plan`/`ensure`,
-/// fleetd/seats/proxyrerender.py:34-80): it renders `<seat dir>/config.yaml` from today's settings and
-/// carries every key the file holds. Gen5's renderer is `fleetd_store::proxyconfig::ensure`, bound as
-/// `SeatsDuty::proxy_ensure` by the front; this module never writes a config.yaml itself.
 pub type ProxyRenderer<'a> =
     &'a (dyn Fn(&serde_json::Map<String, Value>) -> Result<PathBuf, String> + Send + Sync);
 
-/// The http1 drop-in half of the re-render (gen3 `fleetd/seats/http1dropin.py`, task/12050; the re-render that calls it
-/// is `fleetd/seats/proxyrerender.py` `rerender`): `proxy.http1_families` names the families whose proxy credential
-/// renders HTTP/1.1-off, and each named family's proxy unit gets `Environment=GODEBUG=http2client=0` in
-/// `~/.config/systemd/user/morph-proxy@<seat>.service.d/http1.conf` (gen3 `http1dropin.directory`/`_render`). The setting
-/// is the single source: a family taken out of it has its drop-in taken away (gen3 `http1dropin.remove`), and the
-/// setting resolves the way every other reader resolves it — the shipped default under the host's file (gen3's
-/// `_words` reads `home.setting`, not the raw mapping).
-fn http1_dropin(seat: &str, record: &serde_json::Map<String, Value>, global_dir: &Path) -> Result<Option<String>, String> {
+fn http1_dropin(seat: &str, record: &serde_json::Map<String, Value>, global_dir: &Path, user_home: Option<&Path>) -> Result<Option<String>, String> {
     let settings = crate::duty::start_settings_map(global_dir)?;
     let names: Vec<String> = settings
         .get("proxy.http1_families")
         .and_then(Value::as_array)
         .map(|a| a.iter().filter_map(Value::as_str).map(str::to_owned).collect())
         .unwrap_or_default();
-    // gen3 `http1dropin.wanted` over `proxyconfig.families(record)`: a listed name that is a substring of one of the
-    // seat's families wants the drop-in.
     let family = crate::duty::start_env::families(record);
-    // The check that guards the removal below, as gen3 does: `http1dropin.plan` reaches its removing state
-    // ("changed") only when `wanted` is decided — a record that names no family is "unknown-family"
-    // ("undecidable", proxyrerender.py "http1 drop-in undecidable (no family on the record)"), and its drop-in is
-    // neither written nor taken away. So a family-less record leaves any drop-in untouched.
     if family.is_empty() {
         return Ok(None);
     }
     let wanted = names.iter().any(|name| family.iter().any(|f| f.contains(name.as_str())));
-    let home = std::env::var("HOME").map_err(|_| "HOME is unset, so the drop-in directory cannot be placed".to_owned())?;
-    let dir = Path::new(&home).join(".config").join("systemd").join("user").join(format!("morph-proxy@{seat}.service.d"));
+    let home = match user_home {
+        Some(h) => h.to_path_buf(),
+        None => PathBuf::from(std::env::var("HOME").map_err(|_| "HOME is unset, so the drop-in directory cannot be placed".to_owned())?),
+    };
+    let dir = home.join(".config").join("systemd").join("user").join(format!("morph-proxy@{seat}.service.d"));
     let path = dir.join("http1.conf");
     if wanted {
         let text = "[Service]\n# Rendered from proxy.http1_families by `fleet seat rerender`. Do not hand-edit:\n# a family taken out of that setting has this file removed.\nEnvironment=GODEBUG=http2client=0\n";
@@ -1602,6 +1454,19 @@ pub fn rerender_proxy(
     verdict: Option<(&str, Option<&str>)>,
     ensure: Option<ProxyRenderer<'_>>,
 ) -> Result<RenderRow, Error> {
+    rerender_proxy_with_home(record, global_dir, apply, verdict, ensure, None)
+}
+
+/// Same as [`rerender_proxy`], with an explicit `user_home` seam for the systemd user drop-in directory
+/// (when `None`, reads `HOME` from the process environment).
+pub fn rerender_proxy_with_home(
+    record: &serde_json::Map<String, Value>,
+    global_dir: &Path,
+    apply: bool,
+    verdict: Option<(&str, Option<&str>)>,
+    ensure: Option<ProxyRenderer<'_>>,
+    user_home: Option<&Path>,
+) -> Result<RenderRow, Error> {
     let seat = record.get("seat").and_then(Value::as_str).unwrap_or("").to_owned();
     let harness = record.get("harness").and_then(Value::as_str).unwrap_or("");
     if harness != crate::recipe::CLAUDE_PROXY {
@@ -1621,8 +1486,6 @@ pub fn rerender_proxy(
             why: "no proxy renderer is wired on this duty; its config.yaml is left as it is".into() });
     };
     if !apply {
-        // gen3's plan half (`proxyconfig.plan`, proxyrerender.py:34) is not ported; a plan that cannot
-        // read the desired text must not claim one, and it writes nothing either way.
         return Ok(RenderRow { seat, action: "refused".into(), state: None,
             why: "a plan needs proxyconfig.plan, which is not ported; --apply renders through the wired renderer".into() });
     }
@@ -1634,13 +1497,15 @@ pub fn rerender_proxy(
         },
     };
     let cfg = dir.join("config.yaml");
+    // Read before anything is written: settings that did not read name no notary seat, and a render over them would end a
+    // seat's recording without a word.
+    let settings = match crate::duty::start_settings_map(global_dir) {
+        Ok(map) => map,
+        Err(why) => return Ok(RenderRow { seat, action: "failed".into(), state: None, why: format!("the settings did not read, so its config.yaml is left as it is: {why}") }),
+    };
     let before = crate::wake::read::read_regular(&cfg).ok().flatten();
     match render(record) {
         Ok(_) => {
-            // gen3 `proxyconfig.render` owns the seat's `notary` block (`_notary`, proxyconfig.py:697-714):
-            // a seat named in `"notary.seats"` renders it, any other seat's render drops it. gen5's wired
-            // renderer (fleetd-store) predates the block, so the gate rides the re-render here.
-            let settings = crate::duty::read_settings_map(global_dir).unwrap_or_default();
             let after = match gate_notary(&cfg, &seat, &dir, global_dir, &settings) {
                 Ok(Some(bytes)) => Some(bytes),
                 Ok(None) => crate::wake::read::read_regular(&cfg).ok().flatten(),
@@ -1648,7 +1513,7 @@ pub fn rerender_proxy(
             };
             let action = if before == after { "current" } else { "rendered" };
             let mut why = format!("proxy config {action}");
-            match http1_dropin(&seat, record, global_dir) {
+            match http1_dropin(&seat, record, global_dir, user_home) {
                 Ok(Some(note)) => why.push_str(&format!("; {note}")),
                 Ok(None) => {}
                 Err(why_dropin) => return Ok(RenderRow { seat, action: "failed".into(), state: None, why: format!("http1 drop-in failed: {why_dropin}") }),
@@ -1659,13 +1524,9 @@ pub fn rerender_proxy(
     }
 }
 
-/// gen3 `proxyconfig._notary` (fleetd/seats/proxyconfig.py:697-714), read through the host settings
-/// (`<global>/settings.json`, the way `crate::duty::read_settings_map` reads them): the seat's `notary`
-/// block's YAML text, or None — the seat is not named in `"notary.seats"`, `"notary.core"` names nothing,
-/// or `<dir>/notary/box-key.json` is not made yet. A seat out of the list, or one whose box key fleet
-/// has not made, renders no block: gen3's `_notary` answers None and `render` omits the key.
 fn notary_block(seat: &str, dir: &Path, fleet_home: &Path, settings: &serde_json::Map<String, Value>) -> Option<String> {
-    let named = match settings.get("notary.seats") {
+    let get = |key: &str| settings.get(key).or_else(|| crate::duty::shipped_defaults().get(key));
+    let named = match get("notary.seats") {
         Some(Value::Array(words)) => words.iter().filter_map(Value::as_str).any(|w| w == seat),
         Some(Value::String(words)) => words.split_whitespace().any(|w| w == seat),
         _ => false,
@@ -1673,27 +1534,63 @@ fn notary_block(seat: &str, dir: &Path, fleet_home: &Path, settings: &serde_json
     if !named { return None; }
     let own = dir.join("notary");
     let key = own.join("box-key.json");
-    let core = notary_home_path(settings.get("notary.core").and_then(Value::as_str).unwrap_or(""), fleet_home);
+    let core = notary_home_path(get("notary.core").and_then(Value::as_str).unwrap_or(""), fleet_home);
     if core.is_empty() || !key.is_file() { return None; }
-    // gen3's `int(_setting(home, "notary.sign_interval_s"))` reads the shipped default (60,
-    // fleetd/defaults.d/notary.json) when the file holds none.
-    let seconds = settings.get("notary.sign_interval_s").and_then(Value::as_i64).unwrap_or(60);
+    let seconds = get("notary.sign_interval_s").and_then(Value::as_i64).unwrap_or(60);
     let mut out = format!("notary:\n  enabled: true\n  core: {}\n  log: {}\n  key: {}\n  box: {}\n  sign-interval-seconds: {seconds}\n",
         yaml_str(&Path::new(&core).join("notary.py").to_string_lossy()), yaml_str(&own.join("notary.jsonl").to_string_lossy()),
         yaml_str(&key.to_string_lossy()), yaml_str(seat));
-    let fabc = notary_home_path(settings.get("notary.fabc").and_then(Value::as_str).unwrap_or(""), fleet_home);
+    let fabc = notary_home_path(get("notary.fabc").and_then(Value::as_str).unwrap_or(""), fleet_home);
+    let shipped_fabc = notary_home_path(
+        crate::duty::shipped_defaults()
+            .get("notary.fabc")
+            .and_then(Value::as_str)
+            .unwrap_or(""),
+        fleet_home,
+    );
     let client_root = own.join("fabd-client");
-    if !fabc.is_empty() && client_root.join("fabd-client.json").is_file() {
+    let has_root_cfg = ["fabd-client.json", "witness.json", "client.json"]
+        .iter()
+        .any(|name| client_root.join(name).is_file());
+    let has_seat_key = ["id_ed25519", "identity"]
+        .iter()
+        .any(|name| client_root.join(name).is_file());
+    let witness_root = notary_home_path(
+        get("notary.witness_client_root").and_then(Value::as_str).unwrap_or(""),
+        fleet_home,
+    );
+    let has_witness_host = get("notary.witness_host")
+        .and_then(Value::as_str)
+        .is_some_and(|s| !s.trim().is_empty());
+    let is_default_fabc = !fabc.is_empty()
+        && fabc == shipped_fabc
+        && Path::new(&fabc).file_name().and_then(|n| n.to_str()) == Some("fabc-client");
+    let (witness_bin, is_fleetd) = if Path::new(&fabc).file_name().and_then(|n| n.to_str()) == Some("fleetd") {
+        (fabc, true)
+    } else if has_witness_host && !has_root_cfg && is_default_fabc {
+        (Path::new(&fabc).with_file_name("fleetd").to_string_lossy().into_owned(), true)
+    } else {
+        (fabc, false)
+    };
+    if !witness_bin.is_empty() && (has_root_cfg || (is_fleetd && has_witness_host)) {
         let client_root_s = client_root.to_string_lossy();
         out.push_str("  witness-command:\n");
-        for word in [fabc.as_str(), "witness", "put", "--client-root", client_root_s.as_ref()] {
+        let words: Vec<&str> = if is_fleetd && (has_root_cfg || has_seat_key) {
+            vec![witness_bin.as_str(), "notary", "witness-put", "--client-root", client_root_s.as_ref()]
+        } else if is_fleetd && !witness_root.is_empty() {
+            vec![witness_bin.as_str(), "notary", "witness-put", "--client-root", witness_root.as_str()]
+        } else if is_fleetd {
+            vec![witness_bin.as_str(), "notary", "witness-put"]
+        } else {
+            vec![witness_bin.as_str(), "witness", "put", "--client-root", client_root_s.as_ref()]
+        };
+        for word in words {
             out.push_str(&format!("    - {}\n", yaml_str(word)));
         }
     }
     Some(out)
 }
 
-/// gen3 `proxyconfig._home_path` (proxyconfig.py:692-694): `{fleet_home}` is the fleet home, `~` the user's.
 fn notary_home_path(value: &str, fleet_home: &Path) -> String {
     let out = value.replace("{fleet_home}", &fleet_home.to_string_lossy());
     let home = std::env::var_os("HOME").map(|h| h.to_string_lossy().into_owned());
@@ -1707,14 +1604,10 @@ fn notary_home_path(value: &str, fleet_home: &Path) -> String {
     }
 }
 
-/// A YAML double-quoted scalar for a path (gen3 `yaml.safe_dump` quotes what carries spaces).
 fn yaml_str(s: &str) -> String {
     format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\""))
 }
 
-/// gen3 `proxyconfig.render`'s ownership of the top-level `notary:` key (NOTARY_KEY, proxyconfig.py:96,
-/// in the render's `owned` set): the render holds the block the seat is entitled to and drops any other.
-/// `Ok(Some(bytes))` says the file was rewritten; `Ok(None)` says it already held what the gate wants.
 fn gate_notary(cfg: &Path, seat: &str, dir: &Path, global_dir: &Path, settings: &serde_json::Map<String, Value>) -> Result<Option<Vec<u8>>, String> {
     // Fail-closed, as every other read of the seat's files here: a link, a FIFO or a non-UTF-8 config is an error, never
     // an empty config the gate would then write back.
@@ -1742,13 +1635,9 @@ fn gate_notary(cfg: &Path, seat: &str, dir: &Path, global_dir: &Path, settings: 
     Ok(Some(gated.into_bytes()))
 }
 
-/// Gen3 `seatwake._follow_proxies` (seatwake.py:414) reads `proxy.rerender_follow_retry_s`
-/// (seats.json, type int, default 3600): Seconds a refused or failed follow waits before the seat
-/// is tried again.
 pub const PROXY_FOLLOW_RETRY_KEY: &str = "proxy.rerender_follow_retry_s";
 /// The shipped default (fleetd/defaults.d/seats.json).
 const PROXY_FOLLOW_RETRY_DEFAULT_S: f64 = 3600.0;
-/// Gen3 `proxyrerender.RERENDER_FAILED` (proxyrerender.py:9): the acts that latch the seat.
 pub(crate) const RERENDER_FAILED: [&str; 3] = ["unknown", "refused", "failed"];
 
 /// `float(self.setting("proxy.rerender_follow_retry_s"))`, the estate's settings.json over the catalog default.
@@ -1762,17 +1651,10 @@ fn proxy_follow_retry_s(global_dir: &Path) -> f64 {
 #[derive(Debug, Default)]
 pub struct ProxyFollowLatch {
     aside: std::collections::BTreeMap<String, String>,
-    /// Gen3 `proxy_refused`: seat -> (earliest retry, the refusal's reason).
     refused: std::collections::BTreeMap<String, (f64, String)>,
-    /// seat → the epoch this seat's render was last read owed and acted on (gen3 `proxy_owed`,
-    /// `bones/seatwake.py:179`): the follow's spread counts from here, so a settings flip spreads its
-    /// re-renders the way a release flip does instead of firing every proxy together.
     owed: std::collections::BTreeMap<String, f64>,
 }
 
-/// This proxy's stable share of the spread, in [0, 1] (`seats/wallhold.py:76-79` `follow_share`): the
-/// first 8 hex digits of the sha256 of the config file's realpath, over 0xffffffff — the same hash the
-/// fronts' unit is named by, so a seat's share is stable for its whole life.
 pub(crate) fn follow_share(route: &Path) -> f64 {
     let real = fs::canonicalize(route).unwrap_or_else(|_| route.to_path_buf());
     let hex = fleetd_infra::crypto::sha256_hex(real.to_string_lossy().as_bytes());
@@ -1782,15 +1664,7 @@ pub(crate) fn follow_share(route: &Path) -> f64 {
 impl ProxyFollowLatch {
     pub fn step(&mut self, record: &serde_json::Map<String, Value>, global_dir: &Path, ensure: Option<ProxyRenderer<'_>>, verdict: Option<(&str, Option<&str>)>) -> Result<(RenderRow, bool), Error> {
         let seat = record.get("seat").and_then(Value::as_str).unwrap_or("").to_owned();
-        // THE SPREAD (gen3 `bones/seatwake.py` `_proxy_ready`, 474-480): no proxy re-renders before the
-        // epoch its render was last read owed plus its own stable share of
-        // `proxy.freeze_front_follow_spread_s` — `due = first + spread_s * follow_share(key)` — and the
-        // deferral is unlogged, emitted never, with the owed stamp kept. gen3 asks the gate only once a
-        // plan moves; gen5 has no plan port (`rerender_proxy` renders directly), so the gate guards every
-        // seat whose follow would act, before any write.
         let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs_f64()).unwrap_or(0.0);
-        // seatwake.py:419-423, ahead of the spread: inside the retry window the seat is not tried again;
-        // the pass only reports "refused; retried at <stamp>: <why>" and emits nothing new.
         if let Some((until, why)) = self.refused.get(&seat) {
             if now < *until {
                 let said = format!("refused; retried at {until:.0}: {why}");
@@ -1818,16 +1692,12 @@ impl ProxyFollowLatch {
             }
         }
         let row = rerender_proxy(record, global_dir, true, verdict, ensure)?;
-        // seatwake.py:437: a refused or failed act latches the seat for proxy.rerender_follow_retry_s;
-        // any other act clears the latch.
         if RERENDER_FAILED.contains(&row.action.as_str()) {
             self.refused.insert(row.seat.clone(), (now + proxy_follow_retry_s(global_dir), row.why.clone()));
         } else {
             self.refused.remove(&row.seat);
         }
         if gated {
-            // gen3 `seatwake.py:439-440`: any action but the deferral clears the owed read; this pass's
-            // act stamps the seat for the next pass's share of the spread.
             match row.action.as_str() {
                 "rendered" | "current" | "rerendered" => { self.owed.insert(seat, now); }
                 _ => { self.owed.remove(&seat); }
@@ -1867,18 +1737,10 @@ pub fn set_aside_homes(register: &crate::record::Register, global_dir: &Path, ve
     Ok(out)
 }
 
-// -----------------------------------------------------------------------------------------------
-// Idle compaction off for leads: gen3 `fleetd/seats/idlecompact.py`.
-// -----------------------------------------------------------------------------------------------
 
-/// The roles whose config home renders `idleCompaction: false` (`idlecompact.py:16` `KEY`).
 pub const IDLE_COMPACTION_KEY: &str = "seat.idle_compaction_off_roles";
-/// The Claude Code settings field (`idlecompact.py:17` `FIELD`).
 pub const IDLE_COMPACTION_FIELD: &str = "idleCompaction";
 
-/// The seat's role for this render (`idlecompact.role_of`, `idlecompact.py:21-36`): `lead` when its record says so
-/// or it is its project's authored lead (`lead_of`, the project's lead seat when one is authored), else its
-/// record's role case-folded, else `worker`.
 pub fn idle_compaction_role(record: &serde_json::Map<String, Value>, lead_of: Option<&str>) -> String {
     let role = record.get("role").and_then(Value::as_str).unwrap_or("").trim().to_lowercase();
     if role == "lead" {
@@ -1892,10 +1754,6 @@ pub fn idle_compaction_role(record: &serde_json::Map<String, Value>, lead_of: Op
     if role.is_empty() { "worker".to_owned() } else { role }
 }
 
-/// Write `idleCompaction: false` into the seat home's `settings.json` when its role is in `roles`
-/// (`idlecompact.apply`, `idlecompact.py:39-68`); the path written (or that would be, `write` false), else None:
-/// another harness, no config home, a role outside the setting, already off, a symlinked file, or a file that
-/// is not a JSON object (left exactly as it is). The render only ever turns the key OFF.
 pub fn apply_idle_compaction(
     record: &serde_json::Map<String, Value>,
     roles: &[String],
@@ -1937,20 +1795,8 @@ pub fn apply_idle_compaction(
     Ok(Some(path))
 }
 
-/// The compaction words a proxy start sheds from its process env, which Claude Code ALSO reads from the seat home's
-/// `settings.json` `env` (gen3 fleetd/seatconfig.py `COMPACTION_WORDS`): a start that shed one from its env alone left
-/// the file still setting it.
 pub const COMPACTION_WORDS: [&str; 1] = [crate::recipe::PCT_ENV];
 
-/// Remove from a claude-proxy seat home's `settings.json` `env` every [`COMPACTION_WORDS`] name this start does NOT carry
-/// (gen3 fleetd/seatconfig.py `retire_compaction_words`, called after the start is built by verbs.py `_launch` and
-/// `fleet launch`); the names removed (or that would be, `write` false).
-///
-/// WHY (gen3 task/3458, 11-15): the start sheds `CLAUDE_AUTOCOMPACT_PCT_OVERRIDE` from a proxy's process env so Claude
-/// Code uses its own 0.85w arm, but the same word stayed in the home's settings file, which Claude Code reads beside the
-/// env. Precompute read the env, placed its head start at 0.85w, and the seat compacted at 0.80w: 0 of 12 compactions
-/// were precomputed. gen5 ported the shed (duty/start.rs) without this half (task/13732: a live proxy home still set 80).
-///
 /// A word `start_env` carries (a `seat.env` family word, laid over last) is intent and stays. Another harness, no config
 /// home, a symlinked, non-regular, unreadable or malformed file, a non-object root or `env`, or nothing to remove is a
 /// no-op: a file fleet cannot read is left exactly as a person last wrote it.
@@ -1966,7 +1812,6 @@ pub fn retire_compaction_words(
         return Ok(Vec::new());
     };
     let path = Path::new(config_home).join("settings.json");
-    // gen3 `os.path.isfile(path) and not os.path.islink(path)`: a regular file, never through a link.
     if !path.symlink_metadata().is_ok_and(|m| m.file_type().is_file()) {
         return Ok(Vec::new());
     }
@@ -2087,7 +1932,6 @@ mod retire_compaction_words_teeth {
         let proxy = record(crate::recipe::CLAUDE_PROXY, &dir);
         let carried = BTreeMap::from([(PCT.to_owned(), "80".to_owned())]);
         assert!(retire_compaction_words(&proxy, &carried, true).unwrap().is_empty(), "a word the start carries stays");
-        // An empty carried value is no word (gen3 `not start_env.get(name)`).
         let empty = BTreeMap::from([(PCT.to_owned(), String::new())]);
         assert_eq!(retire_compaction_words(&proxy, &empty, false).unwrap(), vec![PCT]);
         assert!(retire_compaction_words(&record(crate::recipe::CLAUDE_NATIVE, &dir), &BTreeMap::new(), true).unwrap().is_empty());
@@ -2111,6 +1955,23 @@ mod retire_compaction_words_teeth {
         fs::remove_file(&path).unwrap();
         fs::create_dir(&path).unwrap();
         assert!(retire_compaction_words(&proxy, &BTreeMap::new(), true).unwrap().is_empty(), "a directory is no file");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn own_regular_reads_regular_and_refuses_symlink_and_dir_wave6() {
+        let dir = home("own-regular-w6");
+        let reg = dir.join("regular.txt");
+        fs::write(&reg, format!("  {}\n", "a".repeat(5000))).unwrap();
+        let got = super::own_regular(&reg).expect("owned regular file reads");
+        assert!(got.len() <= 4096, "own_regular must bound reads to 4096 bytes: {}", got.len());
+        let link = dir.join("link.txt");
+        std::os::unix::fs::symlink(&reg, &link).unwrap();
+        assert!(super::own_regular(&link).is_none(), "own_regular must refuse a symlink");
+        let sub = dir.join("subdir");
+        fs::create_dir_all(&sub).unwrap();
+        assert!(super::own_regular(&sub).is_none(), "own_regular must refuse a directory");
+        assert!(super::own_regular(&dir.join("missing")).is_none(), "own_regular must refuse a missing path");
         let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -1,8 +1,3 @@
-//! The dead-trigger guard: an ENABLED `.path` or `.timer` whose target is masked, missing, broken, or (for a
-//! `.service`) has no ExecStart does nothing, and nothing in gen5 checked. Measured 12-13:
-//! `fleet-seat-rebind-orca.path` was enabled while its downstream target `fleet-seat-rebind.service` was masked by the
-//! 12-09 cutover's `_retire_dead_cwd`, so the Orca-start rebind had done nothing since 12-09 and read as healthy.
-//!
 //! Live reads take ONE bounded `systemctl --user list-unit-files` plus batched `systemctl --user show` calls (one for
 //! non-ignored enabled triggers, one for their unique targets — at most 3 bounded child reads on a normal hub, never a
 //! 2N per-unit subprocess loop). Fixtures drive [`guard_batched`] and [`judge`] directly, so no tooth touches the live

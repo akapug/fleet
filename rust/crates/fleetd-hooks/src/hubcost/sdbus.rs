@@ -1,6 +1,3 @@
-//! A D-Bus connection from the resident to the user's systemd manager, so a call scope costs no process
-//! (gen3 `fleetd/sdbus.py`, `2d0a1f4b60` + `77190698ec` persistent stream framing).
-//!
 //! Peer-to-peer little-endian D-Bus wire over `$XDG_RUNTIME_DIR/systemd/private`: SASL EXTERNAL with this uid,
 //! then `BEGIN`, no bus daemon (no `Hello`). A dropped connection is dropped and reopened once on the next call;
 //! manager D-Bus errors (such as `UnitExists`) are returned immediately without retry. It reads only inside a call:
@@ -529,7 +526,11 @@ fn open_private_socket(path: &PathBuf, timeout: Duration) -> Result<UnixStream, 
     let mut line = Vec::new();
     let mut chunk = [0u8; 256];
     while !line.ends_with(b"\r\n") {
-        let n = stream.read(&mut chunk).map_err(|e| SdbusError::disconnected(e.to_string()))?;
+        let n = match stream.read(&mut chunk) {
+            Ok(n) => n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(SdbusError::disconnected(e.to_string())),
+        };
         if n == 0 {
             return Err(SdbusError::auth_failed("the manager closed the socket"));
         }
@@ -548,7 +549,6 @@ fn open_private_socket(path: &PathBuf, timeout: Duration) -> Result<UnixStream, 
 
 struct ManagerInner {
     sock: Option<UnixStream>,
-    /// Persistent receive buffer across frames/calls (`77190698ec` stream framing cure).
     buf: Vec<u8>,
     serial: u32,
     opened: u64,
@@ -613,12 +613,18 @@ impl Manager {
         let mut tmp = [0u8; 65536];
         loop {
             let Some(header) = parse_message(&inner.buf, false)? else {
-                let n = inner
-                    .sock
-                    .as_mut()
-                    .expect("sock open")
-                    .read(&mut tmp)
-                    .map_err(|e| SdbusError::disconnected(e.to_string()))?;
+                let n = loop {
+                    match inner
+                        .sock
+                        .as_mut()
+                        .expect("sock open")
+                        .read(&mut tmp)
+                    {
+                        Ok(n) => break n,
+                        Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                        Err(e) => return Err(SdbusError::disconnected(e.to_string())),
+                    }
+                };
                 if n == 0 {
                     return Err(SdbusError::disconnected("the manager closed the connection"));
                 }

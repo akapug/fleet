@@ -1,13 +1,3 @@
-//! Paused work (gen3 fleetd/bones/pausedwork.py, duty 8's by ledger/rows.jsonl): the open rows a dry family holds, and the
-//! claims whose work never left a sandbox. Gen3 has no verb of its own for it: its answers reach a lead as the lane-capacity
-//! tick's [ACT] rows (fleetd/bones/lanecap.py:509-600) and through the Stop guard (fleetd/hooks/rungs/stop_clean.py:54-72).
-//! Gen5 serves the same answers as the book `fleet q paused-work` (ledger/duty8.jsonl `invocation:q:fleet q paused-work`), the one
-//! read every one of those consumers takes; the page itself is the tick's (duty 5) and its delivery chat's (duty 9).
-//!
-//! Each answer is gen3's: a seat whose family did not read is left out with its why, never guessed dry; a row whose claim
-//! clock or lane tip did not read is UNKNOWN, never flagged. A seat's family is the seat register's and the lane-capacity
-//! sample's (duty 2), a family's dry mode the capacity table's (duty 10); neither is read by duty 8 in gen5, so every
-//! holder's family is unread and said so, and the idle seats a text offers are "none read".
 
 use crate::owner::py;
 use crate::record::{owner_of, s, status, Record, Row};
@@ -17,47 +7,30 @@ use serde_json::Value;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-/// Where the family of a seat and the dry mode of a family are read, which duty 8 does not read in gen5.
 pub const FAMILY_UNREAD: &str = "seat families and family dry-mode status are not wired into this command in fleet 0.1 yet, so no holder is called dry and no idle seat is offered";
 
-/// gen3 pausedwork REMOTE: the namespace a pushed lane tip lives under.
 const REMOTE: &str = "refs/remotes/origin/";
 
-/// One holding seat whose family is dry (gen3 dry_holders' value).
 pub struct Holder {
     pub seat: String,
     pub family: String,
     pub mode: String,
     pub why: String,
     pub rows: Vec<String>,
-    /// The holder's rows that stand down on a proven block whose clock has not come round (gen3 3e207e913c `holds`):
-    /// left out of `rows`, said once in [`held_text`].
     pub holds: Vec<Hold>,
 }
 
-/// A row held out of paused work on a proven block (gen3 pausedwork `proven_hold`'s answer): its id, the block's why and
-/// the instant its own clock next asks for it (None: the block has no clock and holds while it stands).
 pub struct Hold {
     pub id: String,
     pub why: String,
     pub until: Option<f64>,
 }
 
-/// gen3 pausedwork.held_until (3e207e913c): the instant a row's own clock next asks for it, or None when it carries none:
-/// `due` when set, else `touched + recheck_s` (the clock `fleet step --due/--recheck` keeps on the native record). A
-/// legacy row's `touched` is a lease record, not an instant, so it answers None.
 pub fn held_until(row: &Row) -> Option<f64> {
     let instant = |k: &str| row.get(k).filter(|v| v.is_number()).and_then(Value::as_f64);
     instant("due").or_else(|| Some(instant("touched")? + instant("recheck_s")?))
 }
 
-/// gen3 pausedwork.proven_hold (3e207e913c): (why, until) while an open row stands down on a PROVEN block and its own
-/// clock has not come round, else None. The block is the one per-row reader's (`crate::actuator::row_block`, gen3
-/// rowreason.row_block: a typed operation blocker with a why, the row's `BLOCKED (proven):` act, or a `BLOCKED:`
-/// comment); a block it cannot prove (unknown), or one that did not read, holds nothing. Past `until` the row is paused
-/// work again until its holder re-dates the block. THE CLASS: the paused-work [ACT] said "record a proven block with its
-/// reason" and nothing read one, so rows whose act read `BLOCKED (proven): ... Recheck at the reset` were re-raised
-/// hourly and offered to idle seats that declined them by hand (12-06, eight hl rows).
 pub fn proven_hold(row: &Row, now: f64) -> Option<(String, Option<f64>)> {
     let (why, unknown) = crate::actuator::row_block(&Value::Object(row.clone())).ok()??;
     if unknown {
@@ -70,7 +43,6 @@ pub fn proven_hold(row: &Row, now: f64) -> Option<(String, Option<f64>)> {
     Some((why, until))
 }
 
-/// gen3 pausedwork.held_text (3e207e913c): the one [status] line naming a holder's rows left out on a proven block.
 pub fn held_text(seat: &str, holds: &[Hold]) -> String {
     let named = holds
         .iter()
@@ -90,7 +62,6 @@ pub fn held_text(seat: &str, holds: &[Hold]) -> String {
     )
 }
 
-/// gen3 pausedwork.holder_of (e6cc6844f12b): who holds an open row — the `claimed:` mark's seat first, else its owner.
 pub(crate) fn holder_of(row: &Row) -> String {
     if let Some(refs) = row.get("refs").and_then(Value::as_array) {
         for r in refs {
@@ -106,7 +77,6 @@ pub(crate) fn holder_of(row: &Row) -> String {
     owner_of(row).to_owned()
 }
 
-/// A claimed row with no pushed lane tip past the bound (gen3 stalled_claims' item).
 pub struct Stalled {
     pub id: String,
     pub seat: String,
@@ -114,7 +84,6 @@ pub struct Stalled {
     pub why: String,
 }
 
-/// gen3 open_owned (e6cc6844f12b): every open row with its holder (`holder_of`: claimant first, else owner), oldest first.
 pub fn open_owned(rec: &Record) -> Vec<(&Row, String)> {
     rec.items(false)
         .into_iter()
@@ -126,9 +95,6 @@ pub fn open_owned(rec: &Record) -> Vec<(&Row, String)> {
         .collect()
 }
 
-/// One owner read per id across the routed task union and native record (gen3 e6cc6844f12b `queue_pull.read_tasks` +
-/// `pausedwork.open_owned`): a live native record replaces its union row, native-only rows are included, and each open
-/// row is grouped under `holder_of` (claimant first, else owner), oldest first.
 pub(crate) fn merged_open_owned(rec: &Record, union: Option<&crate::union::Rows>) -> Vec<(Row, String)> {
     let Some(u) = union else {
         return open_owned(rec)
@@ -167,9 +133,6 @@ pub(crate) fn merged_open_owned(rec: &Record, union: Option<&crate::union::Rows>
         .collect()
 }
 
-/// gen3 dry_holders: open rows whose holder's family is dry, grouped by seat, plus every seat whose family did not read.
-/// With `now`, a row standing down on a proven block whose clock has not come round ([`proven_hold`]) is not paused
-/// work: it goes to the holder's `holds` instead of `rows` (gen3 3e207e913c).
 pub fn dry_holders(
     open: &[(&Row, String)],
     family_of: impl Fn(&str) -> Option<String>,
@@ -209,8 +172,6 @@ pub fn dry_holders(
     (held, unread)
 }
 
-/// gen3 stalled_claims: (claimed rows with no pushed lane tip `after_s` past the claim; the whys of rows whose claim clock or
-/// lane tip did not read). The claim clock is the record's (Record::claimed_at), else the row's own `at`.
 pub fn stalled_claims(
     rec: &Record,
     open: &[(&Row, String)],
@@ -259,7 +220,6 @@ pub fn stalled_claims(
     (out, unread)
 }
 
-/// gen3 paused_text: the [ACT] line a dry holder's lead reads.
 pub fn paused_text(
     h: &Holder,
     idle: &[(String, String, i64)],
@@ -294,7 +254,6 @@ pub fn paused_text(
     )
 }
 
-/// gen3 paused_claim_text: the [ACT] line for a seat's claims whose work never left its sandbox.
 pub fn paused_claim_text(
     seat: &str,
     stalled: &[&Stalled],
@@ -320,8 +279,6 @@ pub fn paused_claim_text(
     )
 }
 
-/// gen3 lane_tip_reader over the registered projects' checkouts: each checkout's {task: pushed lane tip}, read from its
-/// own files (config, refs, packed-refs), no process.
 pub struct Tips {
     roots: Vec<PathBuf>,
     indexes: Vec<BTreeMap<String, String>>,
@@ -329,10 +286,9 @@ pub struct Tips {
 }
 
 impl Tips {
-    /// The registered projects' checkout paths (gen3 bones/live.py _project_roots: `<global>/registry.json` projects whose path
-    /// is a directory; a registry that will not read is no checkout, never a guess), each checkout indexed once.
     pub fn of_registry(root: &Path) -> Tips {
-        let roots = std::fs::read(root.join("registry.json"))
+        let roots = fleetd_infra::fs::shared_target(&root.join("registry.json"))
+            .and_then(|target| fleetd_infra::fs::read_regular(&target))
             .ok()
             .and_then(|b| fleetd_infra::json::decode::<Value>(&b).ok())
             .and_then(|doc| doc.get("projects").and_then(Value::as_object).cloned())
@@ -407,7 +363,6 @@ fn read_bounded_no_follow(path: &Path, cap: u64) -> Option<Vec<u8>> {
     Some(out)
 }
 
-/// gen3 laneledger.common_of_checkout: the common git dir at or above `path` (a linked worktree's or a main checkout's).
 fn common_of_checkout(path: &Path) -> Option<PathBuf> {
     let mut here = path.to_path_buf();
     for _ in 0..8 {
@@ -442,7 +397,6 @@ fn common_of_checkout(path: &Path) -> Option<PathBuf> {
     None
 }
 
-/// gen3 laneledger.packed_refs: {ref: sha}, the first line naming a ref winning.
 fn packed_refs(common: &Path) -> BTreeMap<String, String> {
     let mut out = BTreeMap::new();
     let bytes = read_bounded_no_follow(&common.join("packed-refs"), 16 << 20).unwrap_or_default();
@@ -463,7 +417,6 @@ fn sha_like(s: &str) -> bool {
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
-/// gen3 laneledger.ref_sha: a ref's sha from its loose file, else packed-refs.
 fn ref_sha(common: &Path, packed: &BTreeMap<String, String>, name: &str) -> Option<String> {
     let loose = is_safe_rel_ref(name)
         .then(|| read_bounded_no_follow(&common.join(name), 128))
@@ -475,17 +428,12 @@ fn ref_sha(common: &Path, packed: &BTreeMap<String, String>, name: &str) -> Opti
     }
 }
 
-/// gen3 _tip_index: {task id: pushed lane tip} for one checkout. A row's lanes are the checkout's `branch.lane/<name>.fabTask`
-/// (or helmTask) bindings, else the local lane branches whose name cites the row (tasktrunk.literal_task); the first with a
-/// pushed tip (`refs/remotes/origin/lane/<name>`) wins.
 fn tip_index(common: &Path) -> BTreeMap<String, String> {
     let packed = packed_refs(common);
     let mut bound: BTreeMap<String, Vec<String>> = BTreeMap::new();
     for (lane, task) in lane_bindings(common) {
         bound.entry(task).or_default().push(lane);
     }
-    // gen3 branch_refs_ro names each local lane branch `lane/<name>` and the index then asks for `origin/lane/` + that name:
-    // a literal-name lane's pushed tip is looked for at `refs/remotes/origin/lane/lane/<name>`, as gen3 does.
     let mut literal: BTreeMap<String, Vec<String>> = BTreeMap::new();
     let mut branches: Vec<String> = std::fs::read_dir(common.join("refs/heads/lane"))
         .map(|d| {
@@ -526,8 +474,6 @@ fn tip_index(common: &Path) -> BTreeMap<String, String> {
     out
 }
 
-/// gen3 _lane_bindings: {lane name: task id} from the checkout's own config, each `[branch "lane/<name>"]` section's
-/// `fabTask` (or `helmTask`) value, the first one kept.
 pub(crate) fn lane_bindings(common: &Path) -> Vec<(String, String)> {
     let text = read_bounded_no_follow(&common.join("config"), 1 << 20).unwrap_or_default();
     let text = String::from_utf8_lossy(&text);
@@ -556,7 +502,7 @@ pub(crate) fn lane_bindings(common: &Path) -> Vec<(String, String)> {
         };
         if matches!(
             key.trim().to_ascii_lowercase().as_str(),
-            "fabtask" | "helmtask"
+            "fabtask" | "fleettask"
         ) && !out.iter().any(|(l, _)| l == name)
         {
             out.push((name.clone(), value.trim().to_owned()));
@@ -565,8 +511,6 @@ pub(crate) fn lane_bindings(common: &Path) -> Vec<(String, String)> {
     out
 }
 
-/// gen3 tasktrunk.literal_task: the one task a lane's name cites, as `task/N` or by LEADING (its last segment) with its only
-/// 5-6 digit number; two different cited tasks cite none.
 fn literal_task(lane: &str) -> Option<String> {
     let mut cited: Vec<String> = Vec::new();
     for (i, _) in lane.match_indices("task/") {
@@ -609,7 +553,6 @@ pub fn book(rec: &Record, st: &Settings, root: &Path, now: f64) -> Vec<String> {
     book_with_union(rec, None, st, root, now)
 }
 
-/// `book` over the merged union + native view (gen3 e6cc6844f12b one owner read per id).
 pub(crate) fn book_with_union(
     rec: &Record,
     union: Option<&crate::union::Rows>,
@@ -672,14 +615,14 @@ mod tests {
     #[test]
     fn a_lane_name_cites_one_task_or_none() {
         assert_eq!(
-            literal_task("lane/lane/12023-preview-retire").as_deref(),
-            Some("task/12023")
+            literal_task("lane/lane/22023-preview-retire").as_deref(),
+            Some("task/22023")
         );
         assert_eq!(
-            literal_task("lane/lane/12023").as_deref(),
-            Some("task/12023")
+            literal_task("lane/lane/22023").as_deref(),
+            Some("task/22023")
         );
-        assert_eq!(literal_task("lane/lane/12023-and-12024"), None);
+        assert_eq!(literal_task("lane/lane/22023-and-22024"), None);
         assert_eq!(literal_task("lane/lane/2026-11-13-fix"), None);
         assert_eq!(
             literal_task("lane/lane/fix-task/77").as_deref(),

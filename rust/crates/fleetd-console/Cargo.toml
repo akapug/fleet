@@ -12,6 +12,8 @@ fleetd-infra = { path = "../fleetd-infra" }
 # A seat's rest record is the seat domain's ONE record (lifecycle::rest_path, wake::rest::mark/end); the console reads
 # and writes it there, never a store of its own.
 fleetd-seats = { path = "../fleetd-seats" }
+# The one fleet settings writer (products_write `set_key`): an owner's press writes through it, never a file of the door's own.
+fleetd-store = { path = "../fleetd-store" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "=1.0.154"
 

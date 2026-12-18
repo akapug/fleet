@@ -1,17 +1,9 @@
-//! The process allocator's bounds and interior-arena trimming. gen3's front ran under jemalloc with `narenas:4`
-//! (preloaded at launch); gen5's `fleetd` runs on glibc malloc, which gives each busy thread its own arena (up to 8 a
-//! core) and keeps each arena's high water. 12-06 the hub's `fleetd` (71 threads) held 6.8 GB of RssAnon in 175 arena
-//! heaps until `MemoryMax=8G` killed it; 12-08 with `M_ARENA_MAX=4` and `M_MMAP_THRESHOLD=1 MiB`, live `hot22` still
-//! inflated its 4 arenas to 1.72 GiB (949 MiB free interior holes) because transient 128 KiB..1 MiB buffers went into
-//! arenas and `M_TRIM_THRESHOLD` only trims the top of the main arena. Fixed `MMAP_THRESHOLD=128 KiB` sends transient
-//! buffers of 128 KiB or more straight to `mmap`/`munmap` on drop, and `trim()` (`malloc_trim(0)`) releases interior
-//! freed arena pages via `madvise(MADV_DONTNEED)` after boot warmup and periodically thereafter.
+//! The process allocator's bounds and interior-arena trimming.
 
 use std::sync::atomic::{AtomicU64, Ordering};
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
 use std::sync::OnceLock;
 
-/// The most arenas glibc may make: gen3's jemalloc `narenas:4`.
 pub const ARENA_MAX: i32 = 4;
 /// Fixed mmap threshold (128 KiB, glibc's initial default): allocations at or above this are their own `mmap` mapping
 /// and `munmap` immediately on drop rather than fragmenting the 4 arenas, and setting it explicitly disables glibc's

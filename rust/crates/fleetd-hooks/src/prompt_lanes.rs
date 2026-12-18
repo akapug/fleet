@@ -150,7 +150,6 @@ fn load_reflex_dir(global_dir: &Path, dir: &Path) -> std::sync::Arc<Vec<CachedRe
     for sig in &files {
         let path = sig.path();
         let Some(name) = path.file_name().and_then(|n| n.to_str()) else { continue };
-        // fail-open-allow: gen3 reflex.py skips unreadable reflex files
         let bytes = match read_regular(path) {
             Ok(b) => b,
             Err(_) => {
@@ -170,7 +169,6 @@ fn load_reflex_dir(global_dir: &Path, dir: &Path) -> std::sync::Arc<Vec<CachedRe
         if !(status.is_empty() || status == "live") || !has_sig { continue; }
         let pat = entry.pattern.trim();
         if pat.is_empty() { continue; }
-        // fail-open-allow: gen3 reflex.py skips invalid regex patterns without panicking
         let Ok(regex) = compile_python_regex(&format!("(?i){pat}")) else { continue };
         let arrivals: Vec<String> = entry
             .arrival
@@ -206,8 +204,6 @@ fn load_reflex_dir(global_dir: &Path, dir: &Path) -> std::sync::Arc<Vec<CachedRe
     entries
 }
 
-/// Classify the turn's arrival kind for reflex `arrival:` gating (gen3 `moments.py` + `owner_provenance::hook_prompt`),
-/// purely in memory without reading transcripts: `"typed"` for human-typed prompts, else a non-typed kind.
 pub(crate) fn classify_prompt_arrival(payload: &serde_json::Map<String, Value>, prompt: &str) -> &'static str {
     if crate::settle::owner_provenance::injected_prompt(payload)
         || ["isSynthetic", "isSidechain", "isCompactSummary", "agentId", "agent_id"]
@@ -296,11 +292,7 @@ fn read_posture_doc(path: &Path) -> Option<Result<serde_json::Map<String, Value>
     }
 }
 
-/// Render what stands about the owner beside the prompt, from `<chat_dir>/owner-notice` and the away flag's read status,
-/// capped to `budget` UTF-8 bytes. The away flag itself is no longer posture (gen3 task/11073, ownernotice.turn_lines: "THE
-/// FLAG IS NO LONGER POSTURE ... presence is the prompt"): a standing flag says nothing per turn, so a seat is never
-/// handed "owner away" on every prompt (codex 3a92cdb467a7); the presence line is [`ending_lane`]'s. A flag that cannot be
-/// examined still says so (read through `fleetd_chat::owneraway`, its one reader), and so does a notice that does not read.
+/// Render what stands about the owner beside the prompt, from `<chat_dir>/owner-notice` and the away flag's read status, capped to `budget` UTF-8 bytes.
 pub(crate) fn posture_lane(global_dir: &Path, chat_dir: Option<&Path>, budget: usize) -> Option<String> {
     if budget == 0 { return None; }
     let dir = chat_dir.map(Path::to_path_buf).unwrap_or_else(|| global_dir.join("chat"));
@@ -330,7 +322,6 @@ impl Settings for MapRef<'_> {
     }
 }
 
-/// What this prompt is, as the posture lane hears it (gen3 `_whisper._posture`'s arms).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Arrival {
     /// A proven owner prompt: this turn is PRESENT and ends normally.
@@ -347,22 +338,9 @@ pub(crate) enum Arrival {
 pub(crate) struct Ending {
     pub(crate) block: Option<String>,
     pub(crate) memo: Option<Value>,
+    pub(crate) over_budget: Option<usize>,
 }
 
-/// The owner's posture for this turn and the passive ending it owes, said ONCE PER CHANGE in this context (gen3
-/// `_whisper._posture` and `_ending_said`, task/11073, docs/habits.md cut 2). A PRESENT turn says so every time; the
-/// first passive turn after one, or in a fresh context (no seen file: the SessionStart boundary drops it), or under a
-/// changed rule (mode, face, wording: the fingerprint of the directive) says the passive ending; a passive turn after a
-/// passive turn under the same rule says nothing. A seen file that does not read says the line (fail visible: the memo
-/// written after this answer makes the next turn quiet again).
-///
-/// The directive is signed with the seat's claimed face (gen3 `hooks/away.py` `_face_for` + `FACE_MODES`,
-/// `_common.ending_lever`; owner 11-22). `headline` is the owner's one-line rule with the seat's glyph in place of "your
-/// face" when it wears one; `journal` and `custom` keep their own directive text, so a worn face adds only the signing
-/// clause. `marker`, `count`, `time` and `off` are exact-match or absent: no line. A headless entrypoint has no pane
-/// the owner types into (`away.owner_door`), and a call with no session has no context to remember for: no line.
-/// `face.show_away` off hides the glyph and nothing else.
-///
 /// `arrival` is checked in active modes even without a face: only proven owner prompts get PRESENT.
 /// `heard` is checked only when a passive directive exists and returns the pair the context last recorded
 /// (`settle::prompt::heard_ending`).
@@ -378,8 +356,9 @@ pub(crate) fn ending_lane(
     budget: usize,
 ) -> Ending {
     if budget == 0 || session.is_none_or(str::is_empty) { return Ending::default(); }
-    let mode = settings.get("away.ending_mode").and_then(Value::as_str).unwrap_or("off");
-    if !matches!(mode, "headline" | "journal" | "custom") { return Ending::default(); }
+    let mode_owned = crate::away_ending::ending_mode(settings);
+    let mode = mode_owned.as_str();
+    if mode == "off" { return Ending::default(); }
     let entry = environ.get("CLAUDE_CODE_ENTRYPOINT").map(|s| s.trim()).unwrap_or("");
     let headless = settings.get("away.headless_entrypoints").and_then(Value::as_array)
         .is_some_and(|a| a.iter().any(|v| v.as_str() == Some(entry)));
@@ -387,7 +366,7 @@ pub(crate) fn ending_lane(
     let render = |line: String, memo| {
         // A clipped line is still visible, but it must not count as heard.
         let whole = line.len() <= budget;
-        Ending { block: join_within_budget(&[line], budget), memo: whole.then_some(memo) }
+        Ending { block: join_within_budget(&[line], budget), memo: whole.then_some(memo), over_budget: None }
     };
     let arrival = arrival();
     if arrival == Arrival::Present {
@@ -396,15 +375,19 @@ pub(crate) fn ending_lane(
             serde_json::json!(["present", null]),
         );
     }
-    let face = seat.filter(|_| identity::shown(&MapRef(settings), "away")).and_then(|name| {
+    let face = seat.filter(|_| identity::shown(&MapRef(settings), "face.show_away")).and_then(|name| {
         let path = identity::path_for(&identity::state_dir_of(global_dir));
         identity::worn_for_display(identity::faces_read(&path), name)
     });
-    let directive = match (mode, face) {
-        ("headline", Some(f)) => format!("End a passive turn with one line: ACL<0-100> // what changed | your project's parts as name N↑→↓ | your face {f}"),
-        ("headline", None) => "End a passive turn with one line: ACL<0-100> // what changed | your project's parts as name N↑→↓ | your face".to_string(),
-        (_, Some(f)) => format!("A passive turn's ending line ends with your face {f}."),
-        _ => return Ending::default(),
+    let directive = if crate::away_ending::has_explicit_directive_config(settings, mode) {
+        crate::away_ending::ending_directive(settings, face.as_deref())
+    } else {
+        match (mode, face) {
+            ("headline", Some(f)) => format!("End a passive turn with one line: ACL<0-100> // what changed | your project's parts as name N↑→↓ | your face {f}"),
+            ("headline", None) => "End a passive turn with one line: ACL<0-100> // what changed | your project's parts as name N↑→↓ | your face".to_string(),
+            (_, Some(f)) => format!("A passive turn's ending line ends with your face {f}."),
+            _ => return Ending::default(),
+        }
     };
     if arrival == Arrival::Pending {
         return render(
@@ -415,33 +398,113 @@ pub(crate) fn ending_lane(
     let fp = fleetd_infra::crypto::sha256_hex(format!("{mode}\0{directive}").as_bytes())[..16].to_string();
     let memo = serde_json::json!(["passive", fp]);
     if matches!(heard(), Ok(Some(ref prior)) if *prior == memo) {
-        return Ending { block: None, memo: Some(memo) };
+        return Ending { block: None, memo: Some(memo), over_budget: None };
     }
-    render(format!("{POSTURE_TAG}passive ending: {directive}"), memo)
+    let line = format!("{POSTURE_TAG}passive ending: {directive}");
+    let past = crate::hooktext::over(&line, crate::hooktext::posture_line_chars(settings));
+    let mut out = render(line, memo);
+    if past > 0 {
+        out.over_budget = Some(past);
+    }
+    out
 }
 
-/// Render the bones pulse state lane (`[fleet state] ...`), never collapsing an unreadable pulse. `owed` is what the
-/// prompting seat started or sent that waits on it (facts/owed_by.rs), counted into the line's obligations so it never
-/// reads 0 while any of them stand: the bones pulse counts only the kernel's own held obligations, for no seat (12-12).
+fn tokens_word(n: i64) -> String {
+    if n >= 1_000_000 {
+        let s = format!("{:.1}M", n as f64 / 1e6);
+        s.replace(".0M", "M")
+    } else {
+        format!("{}k", ((n as f64) / 1000.0).round() as i64)
+    }
+}
+
+pub(crate) fn fill_clause(
+    global_dir: &Path,
+    settings: &BTreeMap<String, Value>,
+    seat: Option<&str>,
+    transcript_path: Option<&str>,
+) -> Option<String> {
+    let share = settings
+        .get("inject.fill_share")
+        .or_else(|| crate::facts::catalog_default("inject.fill_share"))
+        .and_then(|v| v.as_f64().or_else(|| v.as_i64().map(|i| i as f64)))
+        .filter(|v| v.is_finite())
+        .unwrap_or(0.4);
+    if share <= 0.0 {
+        return None;
+    }
+    let seat = seat.filter(|s| !s.is_empty())?;
+    let transcript = transcript_path.filter(|s| !s.is_empty())?;
+    let fill_path = global_dir.join(".state").join("autofold-fill.json");
+    let bytes = match read_regular(&fill_path) {
+        Ok(b) => b,
+        Err(_) => return None,
+    };
+    let Value::Object(doc) = serde_json::from_slice::<Value>(&bytes).ok()? else {
+        return None;
+    };
+    let row = doc.get(seat).and_then(Value::as_object)?;
+    let window = row.get("window").and_then(Value::as_i64)?;
+    let trigger = row.get("trigger").and_then(Value::as_i64)?;
+    if window <= 0 {
+        return None;
+    }
+    let tokens = fleetd_seats::foldresume::context_tokens(transcript, 262_144)?;
+    if tokens <= 0 || (tokens as f64) < share * (window as f64) {
+        return None;
+    }
+    Some(format!(
+        "context {} of {}, fold at {}",
+        tokens_word(tokens),
+        tokens_word(window),
+        tokens_word(trigger)
+    ))
+}
+
+/// Render the bones pulse state lane (`[fleet state]...`), never collapsing an unreadable pulse. `owed` is what the
+/// prompting seat started or sent that waits on it (facts/owed_by.rs), counted into the line's obligations so it
+/// never reads 0 while any of them stand: the bones pulse counts only the kernel's own held obligations, for no
+/// seat.
+#[cfg(test)]
 pub(crate) fn state_lane(global_dir: &Path, budget: usize, active: bool, owed: usize) -> Option<String> {
+    state_lane_with_fill(global_dir, budget, active, owed, None)
+}
+
+/// State lane with an optional context-fill clause (`inject.fill_share`).
+pub(crate) fn state_lane_with_fill(
+    global_dir: &Path,
+    budget: usize,
+    active: bool,
+    owed: usize,
+    fill: Option<&str>,
+) -> Option<String> {
     if budget == 0 { return None; }
     let pulse_path = global_dir.join(".state").join("pulse.json");
-    let line = match read_regular(&pulse_path) {
+    let base = match read_regular(&pulse_path) {
         Ok(bytes) => match json::decode::<Value>(&bytes) {
             Ok(Value::Object(obj)) => match obj.get("line").or_else(|| obj.get("pulse")).and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) {
-                Some(text) => format!("{STATE_TAG}{}", text.split_whitespace().collect::<Vec<_>>().join(" ")),
-                None => format!("{STATE_TAG}unread: pulse file has no line"),
+                Some(text) => Some(format!("{STATE_TAG}{}", text.split_whitespace().collect::<Vec<_>>().join(" "))),
+                None => Some(format!("{STATE_TAG}unread: pulse file has no line")),
             },
-            Ok(Value::String(s)) if !s.trim().is_empty() => format!("{STATE_TAG}{}", s.trim()),
-            Ok(_) | Err(_) => format!("{STATE_TAG}unread: pulse file did not decode"),
+            Ok(Value::String(s)) if !s.trim().is_empty() => Some(format!("{STATE_TAG}{}", s.trim())),
+            Ok(_) | Err(_) => Some(format!("{STATE_TAG}unread: pulse file did not decode")),
         },
         Err(e) if e.kind() == ErrorKind::NotFound => {
-            if !active { return None; }
-            format!("{STATE_TAG}unread: bones pulse not published")
+            if active {
+                Some(format!("{STATE_TAG}unread: bones pulse not published"))
+            } else {
+                None
+            }
         }
-        Err(e) => format!("{STATE_TAG}unread: pulse read failed ({e})"),
+        Err(e) => Some(format!("{STATE_TAG}unread: pulse read failed ({e})")),
     };
-    join_within_budget(&[fold_owed(&line, owed)], budget)
+    let combined = match (base, fill.filter(|s| !s.is_empty())) {
+        (Some(line), Some(f)) => format!("{} \u{00b7} {f}", fold_owed(&line, owed)),
+        (Some(line), None) => fold_owed(&line, owed),
+        (None, Some(f)) => format!("{STATE_TAG}{f}"),
+        (None, None) => return None,
+    };
+    join_within_budget(&[combined], budget)
 }
 
 /// `obligations: N open` becomes `obligations: N+owed open (owed yours: ...)`; a line with no obligations clause gets one.
@@ -508,9 +571,6 @@ mod tests {
         dir
     }
 
-    /// 12-07 live: the lane said "[fleet posture] unread: .../owner-away did not decode" on every prompt; then, read
-    /// right, "owner away: declared by ..." on every prompt (codex 3a92cdb467a7). The flag is no longer posture
-    /// (task/11073): its live shape (50 bytes, its owner's name stood in for) says nothing per turn, never "unread".
     #[test]
     fn the_live_away_flag_says_nothing_per_turn() {
         let dir = scratch("flag");
@@ -740,7 +800,6 @@ mod tests {
             lane.as_deref(),
             Some("[fleet state] obligations: 0 open \u{00b7} BNW RED: 1 (oldest 65m: task/1)")
         );
-        // 12-12: what the seat owes counts into the obligations, so the line is never 0 while any of it stands.
         assert_eq!(
             owed.as_deref(),
             Some("[fleet state] obligations: 3 open (3 yours: fleet chat pending, fleet chat meld status, fleet q lands) \u{00b7} BNW RED: 1 (oldest 65m: task/1)")
@@ -763,10 +822,6 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
-    /// `63ce318f1`: `"agent_id": null` / `""` (and `"agentId": null` / `""`) are falsy in gen3
-    /// (`bool(payload.get("agent_id"))`) and classify as `"typed"` (firing `arrival: typed`
-    /// reflexes), while a non-empty subagent id (`"sub-1"`) classifies as `"non-typed"` and
-    /// suppresses them.
     #[test]
     fn null_or_empty_agent_id_classifies_typed_and_fires_arrival_typed_reflex() {
         let prompt = "Please stop doing that.";

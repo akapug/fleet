@@ -7,7 +7,7 @@ import (
 	"os"
 	"strconv"
 
-	"github.com/akapug/fleet-gen5/go/fabclient"
+	"github.com/akapug/fleet/go/fabclient"
 )
 
 const capacityUsage = "usage: fab capacity [--json] [--meter] [--check] [--project P] [--client-root DIR] [HOST...]"
@@ -16,9 +16,6 @@ const capacityLegend = "(RUNNING jobs/cores: jobs and held cores; FREE-CORES: co
 	"CPU-SOURCE: CPU sample source @age, ? unknown; " +
 	"QUEUED: jobs waiting for a node)"
 
-// cmdCapacity calls fabd's `capacity.read` (gen3 client/cmd/fabc/read.go cmdCapacity) rather than
-// aliasing `nodes`, so `fab capacity --json` emits the JSON census object expected by superfan and
-// keeper while `fab nodes --json` preserves its JSON array contract.
 func cmdCapacity(args []string) int {
 	var clientRoot, project string
 	var asJSON, compact, check bool

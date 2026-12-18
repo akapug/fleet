@@ -1,30 +1,25 @@
-//! A Listening seat with room and unclaimed rows beside it is woken once, carrying those rows (gen3 fleetd/bones/idleseat.py
-//! `mount` and idleseatread.py `reading`, task/11949).
-//!
 //!   tick `idle-seat`        every `bones.idleseat.look_s`: each registered seat's state verdict, project and role (duty 2),
-//!                           its held and oldest unclaimed rows of its project (the task rows, one index a pass), as
-//!                           `seat.idle`; then, when a seat is idle, its free lanes (duty 10's headroom) and the rows a
-//!                           wake would name, as the brief.
+//!   its held and oldest unclaimed rows of its project (the task rows, one index a pass), as
+//!   `seat.idle`; then, when a seat is idle, its free lanes (duty 10's headroom) and the rows a
+//!   wake would name, as the brief.
 //!   projection `idle-seat`  `fleet q idle-seat`: each seat Listening with zero claimed rows, its role, since when.
 //!   sub `idle-seat-wake`    each such worker seat past `bones.idleseat.after_min` with room and a row to name opens
-//!                           `idle-seat/<seat>@<since>` on itself, due at once, once per empty stretch.
+//!   `idle-seat/<seat>@<since>` on itself, due at once, once per empty stretch.
 //!   remedy `idle-seat-wake` the seat's one DM; each stale claim offered beside it tells its holder in one line.
-//!
-//! Gen3 reads the offered rows off `queue_pull.plan()`'s board-ordered items; here they are the same open rows read off the
-//! task rows, so stale claims come in row-id order, not the board's.
 
 use super::{secs, values, Rows, Tell};
 use fleetd_bones::clock::{hold, Body, Ctx, Input, Mount, Outcome};
 use fleetd_bones::kernel::{Answer, Breach, Obligation};
 use fleetd_bones::seat_passes::format_span;
-use fleetd_bones::seat_passes::lifecycle::{idleseat_wake_text, IdleIndex, IdleSeatState, IDLE_SEAT_PREFIX};
+use fleetd_bones::seat_passes::lifecycle::{
+    idleseat_undercap_wake_text, idleseat_wake_text, IdleIndex, IdleSeatState, IDLE_SEAT_CAP_PREFIX, IDLE_SEAT_PREFIX,
+};
 use fleetd_bones::{Bones, Opener};
 use serde_json::{json, Map, Value};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
-/// The width half of the same pass (gen3 idleseat.py:437-441), run by the front when duty 10's sensor is mounted.
 pub type Half = Arc<dyn Fn(&mut Ctx) -> Outcome + Send + Sync>;
 
 pub const TICK: &str = "timer:kernel:tick:idle-seat";
@@ -41,12 +36,320 @@ pub struct SeatFacts {
     pub role: Option<String>,
 }
 
+/// One seat's idle-seat wake headroom: free lanes (`None` when unread), measured running helpers and effective cap
+/// (from `subagent_cap`, via the seat's fresh slots memo), and expiring API credit unlocked for drain.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct SeatHeadroom {
+    pub free_lanes: Option<i64>,
+    /// Live running helpers/subagents from the seat's fresh slots memo (`None` when unread).
+    pub running: Option<i64>,
+    /// Effective lane cap resolved by `subagent_cap` (`None` when unread or uncapped).
+    pub cap: Option<i64>,
+    /// Expiring API credit above reserve unlocked for end-of-cycle drain (`Some(usd)` when `> 0.0`, else `None`).
+    pub drain_usd: Option<f64>,
+}
+
+impl SeatHeadroom {
+    pub fn lanes(free_lanes: Option<i64>) -> Self {
+        Self { free_lanes, running: None, cap: None, drain_usd: None }
+    }
+
+    pub fn is_draining_credit(&self) -> bool {
+        self.drain_usd.is_some_and(|d| d.is_finite() && d > 0.0)
+    }
+
+    /// `(running, cap)` when both are measured and `running < cap` (with `cap > 0` and positive free lanes when known).
+    pub fn under_cap(&self) -> Option<(i64, i64)> {
+        let (running, cap) = (self.running?, self.cap?);
+        if cap <= 0 || running < 0 || running >= cap {
+            return None;
+        }
+        if self.free_lanes.is_some_and(|f| f <= 0) {
+            return None;
+        }
+        Some((running, cap))
+    }
+}
+
 /// Every registered seat's facts; Err: the register did not read (no seat is read this pass).
 pub type Seats = Arc<dyn Fn() -> Result<BTreeMap<String, SeatFacts>, String> + Send + Sync>;
-/// Each seat's free lanes (duty 10's capacity headroom, gen3 `capacity.headroom`); Err: UNKNOWN, so no seat has room.
-pub type Headroom = Arc<dyn Fn() -> Result<BTreeMap<String, Option<i64>>, String> + Send + Sync>;
+pub type Headroom = Arc<dyn Fn() -> Result<BTreeMap<String, SeatHeadroom>, String> + Send + Sync>;
 /// Clock source returning Unix epoch seconds (`None` uses the kernel/system clock).
 pub type Clock = Arc<dyn Fn() -> f64 + Send + Sync>;
+
+/// Chat-store-backed answer-ack checker and DM ack-ledger path resolver for under-cap wakes.
+#[derive(Clone)]
+pub struct BlockerAcks {
+    store: fleetd_chat::store::ChatStore,
+}
+
+fn is_answered_ack_state(state: &str) -> bool {
+    matches!(state.to_ascii_lowercase().as_str(), "blocked" | "done")
+}
+
+fn is_row_id_token(token: &str) -> bool {
+    let Some((prefix, suffix)) = token.split_once('/') else {
+        return false;
+    };
+    !prefix.is_empty()
+        && !suffix.is_empty()
+        && prefix.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+        && suffix
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_' || b == b'.')
+}
+
+fn starts_with_next_waiting_item(s: &str) -> bool {
+    let end = s.find([' ', ',']).unwrap_or(s.len());
+    let tok = &s[..end];
+    if !is_row_id_token(tok) {
+        return false;
+    }
+    let rest = &s[end..];
+    rest.is_empty() || rest.starts_with(" (") || rest.starts_with(", ")
+}
+
+/// Extract waiting row IDs from an `idleseat_undercap_wake_text` DM body.
+/// Handles commas, nested parens, and truncated unbalanced open parens inside item titles.
+pub(crate) fn parse_undercap_waiting_row_ids(text: &str) -> Option<BTreeSet<String>> {
+    if !text.starts_with("[ACT] @") {
+        return None;
+    }
+    let (_, after) = text.split_once(" lanes running, these rows wait: ")?;
+    let mut list = after.trim();
+    if let Some(stripped) = list.strip_suffix('.') {
+        list = stripped.trim_end();
+    }
+    let mut out = BTreeSet::new();
+    while !list.is_empty() {
+        list = list.trim_start();
+        let rid_end = list.find([' ', ',']).unwrap_or(list.len());
+        let rid = &list[..rid_end];
+        if !is_row_id_token(rid) {
+            break;
+        }
+        out.insert(rid.to_owned());
+        let rest = &list[rid_end..];
+        if rest.is_empty() {
+            break;
+        }
+        if let Some(next) = rest.strip_prefix(", ") {
+            list = next;
+            continue;
+        }
+        if let Some(after_open) = rest.strip_prefix(" (") {
+            let bytes = after_open.as_bytes();
+            let mut next_slice: Option<&str> = None;
+            for i in 0..bytes.len() {
+                if bytes[i] != b')' {
+                    continue;
+                }
+                let tail = &after_open[i + 1..];
+                if tail.is_empty() {
+                    next_slice = Some("");
+                    break;
+                }
+                if let Some(next) = tail.strip_prefix(", ") {
+                    if starts_with_next_waiting_item(next) {
+                        next_slice = Some(next);
+                        break;
+                    }
+                }
+            }
+            let Some(next) = next_slice else {
+                break;
+            };
+            list = next;
+            continue;
+        }
+        break;
+    }
+    Some(out)
+}
+
+fn undercap_obligation_row_ids(obligation_id: &str) -> BTreeSet<String> {
+    let mut ids = BTreeSet::new();
+    let Some(rest) = obligation_id.strip_prefix(IDLE_SEAT_CAP_PREFIX) else {
+        return ids;
+    };
+    let key = format!("bones/{obligation_id}");
+    ids.insert(fleetd_chat::post::keyed_id("bones", &key));
+    if let Some((prefix, wake_us)) = rest.rsplit_once('@') {
+        if let Some((seat, _since_us)) = prefix.split_once('@') {
+            let legacy_key = format!("bones/{IDLE_SEAT_CAP_PREFIX}{seat}@{wake_us}");
+            ids.insert(fleetd_chat::post::keyed_id("bones", &legacy_key));
+        }
+    }
+    ids
+}
+
+impl BlockerAcks {
+    pub fn from_store(store: fleetd_chat::store::ChatStore) -> Self {
+        Self { store }
+    }
+
+    fn dm_room_for(&self, seat: &str) -> String {
+        let dm = fleetd_chat::store::dm_room(seat);
+        self.store.resolve_dm_target(&dm).unwrap_or(dm)
+    }
+
+    /// Resolve the seat's DM ack ledger path (`state/ack/<slug>.jsonl`).
+    pub fn ack_path(&self, seat: &str) -> PathBuf {
+        let room = self.dm_room_for(seat);
+        self.store.ack_path(&room)
+    }
+
+    fn latest_ack_states(&self, seat: &str) -> Result<BTreeMap<String, String>, String> {
+        let room = self.dm_room_for(seat);
+        let (acts, fault) = fleetd_chat::pending::ack_acts_shared(&self.store, &room);
+        if let Some(why) = fault {
+            return Err(why);
+        }
+        if acts.is_empty() {
+            return Ok(BTreeMap::new());
+        }
+        let mut aliases = fleetd_chat::roster::aliases_for(&self.store, seat);
+        aliases.insert(seat.to_owned());
+        let mut latest: BTreeMap<String, String> = BTreeMap::new();
+        for act in acts.iter() {
+            let from = act.get("from").and_then(Value::as_str).unwrap_or("");
+            if !aliases.iter().any(|name| fleetd_chat::names::recipient_matches(from, name)) {
+                continue;
+            }
+            let state = act.get("ackstate").and_then(Value::as_str).unwrap_or("");
+            for rid in fleetd_chat::render::ack_ids(act) {
+                latest.insert(rid, state.to_ascii_lowercase());
+            }
+        }
+        Ok(latest)
+    }
+
+    /// Whether `seat` has a latest answered ack state (`blocked` or `done`, never `withdrawn`/`seen`)
+    /// on any wake DM row ID in `wake_row_ids`.
+    pub fn stretch_blocked(&self, seat: &str, wake_row_ids: &BTreeSet<String>) -> Result<bool, String> {
+        if wake_row_ids.is_empty() {
+            return Ok(false);
+        }
+        let latest = self.latest_ack_states(seat)?;
+        Ok(wake_row_ids
+            .iter()
+            .any(|rid| latest.get(rid).is_some_and(|state| is_answered_ack_state(state))))
+    }
+
+    /// Alias for [`Self::stretch_blocked`]: whether `seat` answered (`blocked` or `done`) any row ID in `wake_row_ids`.
+    pub fn stretch_answered(&self, seat: &str, wake_row_ids: &BTreeSet<String>) -> Result<bool, String> {
+        self.stretch_blocked(seat, wake_row_ids)
+    }
+
+    /// Whether an `idle-seat-cap/...` obligation has already been answered (`blocked` or `done`) by `owner`
+    /// in the chat ack ledger (checked against both current `@<since>@<wake>` and legacy `@<wake>` row keys).
+    pub fn obligation_answered(&self, owner: &str, obligation_id: &str) -> Result<bool, String> {
+        let row_ids = undercap_obligation_row_ids(obligation_id);
+        if row_ids.is_empty() {
+            return Ok(false);
+        }
+        self.stretch_blocked(owner, &row_ids)
+    }
+
+    /// Whether `seat`'s DM room holds a non-cleared `bones` under-cap wake DM whose latest ack from `seat`
+    /// (or aliases) is `blocked` or `done` and whose waiting row IDs cover every ID in `waiting_ids`.
+    pub fn waiting_rows_answered(
+        &self,
+        seat: &str,
+        waiting_ids: &[String],
+        cleared_wake_rows: &BTreeSet<String>,
+    ) -> Result<bool, String> {
+        let empty = BTreeSet::new();
+        self.undercap_suppressed(seat, waiting_ids, &empty, cleared_wake_rows)
+    }
+
+    fn undercap_suppressed(
+        &self,
+        seat: &str,
+        waiting_ids: &[String],
+        prior_row_ids: &BTreeSet<String>,
+        cleared_wake_rows: &BTreeSet<String>,
+    ) -> Result<bool, String> {
+        if waiting_ids.is_empty() {
+            return Ok(false);
+        }
+        let latest = self.latest_ack_states(seat)?;
+        if !latest.values().any(|state| is_answered_ack_state(state)) {
+            return Ok(false);
+        }
+        let room = self.dm_room_for(seat);
+        let rows = fleetd_chat::read::read_room_all(&self.store, &room).map_err(|e| e.to_string())?;
+        let mut saw_prior_in_dm = false;
+        for row in &rows {
+            let Some(rid) = row.id.as_deref() else {
+                continue;
+            };
+            if prior_row_ids.contains(rid) {
+                saw_prior_in_dm = true;
+            }
+            if row.from != "bones" || cleared_wake_rows.contains(rid) {
+                continue;
+            }
+            if !latest.get(rid).is_some_and(|state| is_answered_ack_state(state)) {
+                continue;
+            }
+            if let Some(covered) = row.text.as_deref().and_then(parse_undercap_waiting_row_ids) {
+                if waiting_ids.iter().all(|w| covered.contains(w)) {
+                    return Ok(true);
+                }
+            }
+        }
+        if !prior_row_ids.is_empty() && !saw_prior_in_dm {
+            return Ok(prior_row_ids
+                .iter()
+                .any(|rid| latest.get(rid).is_some_and(|state| is_answered_ack_state(state))));
+        }
+        Ok(false)
+    }
+
+    fn undercap_wake_row_ids_in_dm(&self, seat: &str) -> Result<BTreeSet<String>, String> {
+        let room = self.dm_room_for(seat);
+        let rows = fleetd_chat::read::read_room_all(&self.store, &room).map_err(|e| e.to_string())?;
+        let mut ids = BTreeSet::new();
+        for row in rows {
+            if row.from == "bones"
+                && row
+                    .text
+                    .as_deref()
+                    .and_then(parse_undercap_waiting_row_ids)
+                    .is_some()
+            {
+                if let Some(id) = row.id {
+                    ids.insert(id);
+                }
+            }
+        }
+        Ok(ids)
+    }
+}
+
+fn undercap_ob_id(seat: &str, since_us: i64, wake_us: i64) -> String {
+    format!("{IDLE_SEAT_CAP_PREFIX}{seat}@{since_us}@{wake_us}")
+}
+
+fn undercap_row_ids(seat: &str, since_us: i64, wake_us: i64) -> [String; 2] {
+    let key = format!("bones/{}", undercap_ob_id(seat, since_us, wake_us));
+    let legacy_key = format!("bones/{IDLE_SEAT_CAP_PREFIX}{seat}@{wake_us}");
+    [
+        fleetd_chat::post::keyed_id("bones", &key),
+        fleetd_chat::post::keyed_id("bones", &legacy_key),
+    ]
+}
+
+fn stretch_row_ids(seat: &str, since_us: i64, wakes: &[i64]) -> BTreeSet<String> {
+    let mut ids = BTreeSet::new();
+    for &wake_us in wakes {
+        for id in undercap_row_ids(seat, since_us, wake_us) {
+            ids.insert(id);
+        }
+    }
+    ids
+}
 
 fn now_secs(clock: Option<&Clock>, at: std::time::SystemTime) -> f64 {
     match clock {
@@ -83,7 +386,6 @@ impl Knobs {
     }
 }
 
-/// gen3 `_not_a_build_slot`: a RECORDED role that is not `worker`. An unrecorded role is no known non-worker.
 fn not_a_build_slot(role: Option<&str>) -> bool {
     role.map(str::trim).is_some_and(|r| !r.is_empty() && !r.eq_ignore_ascii_case("worker"))
 }
@@ -96,10 +398,24 @@ struct Brief {
     stale: BTreeMap<String, Vec<(String, String, f64)>>,
 }
 
+#[derive(Clone, Debug)]
+struct UnderCapEntry {
+    since: f64,
+    at: f64,
+    running: i64,
+    cap: i64,
+    waiting: Vec<(String, Option<String>)>,
+    listening: bool,
+}
+
 #[derive(Default)]
 struct Watch {
     proj: IdleSeatState,
     brief: Option<Brief>,
+    undercap: BTreeMap<String, UnderCapEntry>,
+    undercap_last_woken: BTreeMap<String, f64>,
+    undercap_wakes: BTreeMap<String, (i64, Vec<i64>)>,
+    undercap_cleared_rows: BTreeMap<String, BTreeSet<String>>,
 }
 
 type Held = Arc<Mutex<Watch>>;
@@ -112,6 +428,7 @@ struct Tick {
     root: PathBuf,
     half: Option<Half>,
     clock: Option<Clock>,
+    acks: Option<BlockerAcks>,
 }
 
 impl Body for Tick {
@@ -127,7 +444,7 @@ impl Body for Tick {
         }
         let seats = (self.seats)().unwrap_or_default();
         let index = (self.rows)().ok().map(|rows| IdleIndex::build_maps(&rows, k.stale_s.is_some()));
-        let mut idle = Vec::new();
+        let mut candidates = BTreeSet::new();
         let mut w = hold(&self.watch);
         for (seat, facts) in &seats {
             let state = match &facts.state {
@@ -142,8 +459,14 @@ impl Body for Tick {
                 None => (None, Vec::new(), Some("the task fold answered nothing")),
             };
             let listening = state == LISTENING;
-            if listening && held == Some(0) {
-                idle.push(seat.clone());
+            if listening && !not_a_build_slot(facts.role.as_deref()) {
+                let empty = held == Some(0);
+                let has_waiting = index
+                    .as_ref()
+                    .is_some_and(|ix| ix.has_waiting_rows(seat, facts.project.as_deref()));
+                if empty || has_waiting {
+                    candidates.insert(seat.clone());
+                }
             }
             let data = json!({"seat": seat, "listening": listening, "held": held, "rows": rows, "why": why,
                 "project": facts.project, "role": facts.role, "after_s": k.after_min as f64 * 60.0, "fresh_s": k.look_s * 3.0});
@@ -151,33 +474,98 @@ impl Body for Tick {
             ctx.emit("seat.idle", &format!("{seat}@{}", (now * 1e6).round() as i64), data);
         }
         w.brief = None;
-        // Filter to build-slot candidates before reading headroom: when no worker seat is idle, skip
-        // the planner headroom read entirely (avoiding eager tuple evaluation on every tick).
-        let candidates: Vec<String> = idle
-            .into_iter()
-            .filter(|seat| !not_a_build_slot(seats[seat].role.as_deref()))
-            .collect();
-        if let Some(ix) = index.as_ref().filter(|_| !candidates.is_empty()) {
-            if let Ok(room) = (self.headroom)() {
+        let mut evicted_undercap = Vec::new();
+        // Filter to build-slot candidates before reading headroom: when no Listening worker is empty or has waiting
+        // rows and no seat is being carried in `w.undercap`, skip the planner headroom read entirely.
+        if let Some(ix) = index.as_ref() {
+            if candidates.is_empty() && w.undercap.is_empty() {
+                w.undercap_wakes.clear();
+                w.undercap_last_woken.clear();
+            } else if let Ok(room) = (self.headroom)() {
                 let mut brief = Brief { at: now, ..Brief::default() };
-                for seat in candidates {
-                    let facts = &seats[&seat];
-                    if !room.get(&seat).copied().flatten().is_some_and(|f| f > 0) {
+                let mut seen_undercap = BTreeSet::new();
+                let mut eval_seats = candidates;
+                eval_seats.extend(w.undercap.keys().cloned());
+                for seat in eval_seats {
+                    let Some(facts) = seats.get(&seat) else {
+                        continue;
+                    };
+                    if not_a_build_slot(facts.role.as_deref()) {
                         continue;
                     }
-                    let (_, mine) = ix.unclaimed(&seat, k.row_limit, facts.project.as_deref());
-                    let theirs = ix.stale_claims(&seat, k.row_limit, facts.project.as_deref(), k.stale_s.map(|s| now - s));
-                    if !mine.is_empty() {
-                        brief.rows.insert(seat.clone(), mine);
-                    }
-                    if !theirs.is_empty() {
-                        brief.stale.insert(seat, theirs);
+                    let listening = matches!(&facts.state, Ok(s) if s == LISTENING);
+                    let Some(slot) = room.get(&seat).copied() else {
+                        continue;
+                    };
+                    let is_empty = w.proj.seats.contains_key(&seat);
+                    let undercap_pair = slot.under_cap();
+                    if listening && is_empty && undercap_pair.is_none_or(|(running, _)| running == 0) {
+                        if !slot.free_lanes.is_some_and(|f| f > 0) {
+                            continue;
+                        }
+                        let draining = slot.is_draining_credit();
+                        let (_, mine) = ix.unclaimed_with_drain(&seat, k.row_limit, facts.project.as_deref(), draining);
+                        if draining {
+                            if let Some(entry) = w.proj.seats.get_mut(&seat) {
+                                entry.rows = mine.clone();
+                            }
+                        }
+                        let theirs = ix.stale_claims(&seat, k.row_limit, facts.project.as_deref(), k.stale_s.map(|s| now - s));
+                        if !mine.is_empty() {
+                            brief.rows.insert(seat.clone(), mine);
+                        }
+                        if !theirs.is_empty() {
+                            brief.stale.insert(seat, theirs);
+                        }
+                    } else if let Some((running, cap)) = undercap_pair {
+                        let draining = slot.is_draining_credit();
+                        let waiting = ix.waiting_rows(&seat, k.row_limit, facts.project.as_deref(), draining);
+                        if !waiting.is_empty() {
+                            let since = w.undercap.get(&seat).map_or(now, |prev| prev.since);
+                            w.undercap.insert(
+                                seat.clone(),
+                                UnderCapEntry { since, at: now, running, cap, waiting, listening },
+                            );
+                            seen_undercap.insert(seat);
+                        }
                     }
                 }
+                evicted_undercap = w
+                    .undercap
+                    .keys()
+                    .filter(|seat| !seen_undercap.contains(*seat))
+                    .cloned()
+                    .collect();
+                for seat in &evicted_undercap {
+                    if let Some((since_us, wakes)) = w.undercap_wakes.get(seat).cloned() {
+                        w.undercap_cleared_rows
+                            .entry(seat.clone())
+                            .or_default()
+                            .extend(stretch_row_ids(seat, since_us, &wakes));
+                    }
+                }
+                w.undercap.retain(|seat, _| seen_undercap.contains(seat));
+                w.undercap_wakes.retain(|seat, _| seen_undercap.contains(seat));
+                w.undercap_last_woken.retain(|seat, _| seen_undercap.contains(seat));
                 w.brief = Some(brief);
             }
         }
         drop(w);
+        if !evicted_undercap.is_empty() {
+            if let Some(acks) = self.acks.as_ref() {
+                for seat in evicted_undercap {
+                    if let Ok(dm_ids) = acks.undercap_wake_row_ids_in_dm(&seat) {
+                        if !dm_ids.is_empty() {
+                            hold(&self.watch)
+                                .undercap_cleared_rows
+                                .entry(seat)
+                                .or_default()
+                                .extend(dm_ids);
+                        }
+                    }
+                }
+            }
+        }
         match &self.half {
             Some(half) => match half(ctx) {
                 Outcome::Failed(why) => Outcome::Failed(why),
@@ -188,17 +576,14 @@ impl Body for Tick {
     }
 }
 
-/// gen3 `wake_why`: how long the seat has read empty, from its stretch's `since` (microseconds).
 fn wake_why(seat: &str, since_us: i64, now: f64) -> String {
     format!("{seat} has read Listening with zero claimed rows and a free lane for {} min", ((now - since_us as f64 / 1e6) / 60.0).floor())
 }
 
-/// gen3 `holder_key`: the chat key of a stale row's holder line, per row and progress stamp.
 fn holder_key(rid: &str, at: f64) -> String {
     format!("bones/stale-claim/{rid}@{}", at.round() as i64)
 }
 
-/// gen3 `stale_owner_text`: the one line a stale row's holder reads.
 fn stale_owner_text(owner: &str, rid: &str, seat: &str, at: f64, now: f64) -> String {
     format!("[FYI] @{owner} {rid} shows no progress from you for {} (task.stale_claim_h), so fleet offered it to {seat}, which is \
         idle with a free lane. Keep it by acting on it (a comment or step on the row), or hand it: `fab task handoff {rid} {seat} \
@@ -210,6 +595,7 @@ struct Wake {
     opener: Opener,
     root: PathBuf,
     clock: Option<Clock>,
+    acks: Option<BlockerAcks>,
 }
 
 impl Body for Wake {
@@ -221,19 +607,54 @@ impl Body for Wake {
             Err(why) => return Outcome::Failed(why),
         };
         let wait = k.after_min as f64 * 60.0;
-        let (mut due, mut next) = (Vec::new(), None::<f64>);
+        let (mut due, mut undercap_due, mut next) = (Vec::new(), Vec::new(), None::<f64>);
         {
             let w = hold(&self.watch);
-            let Some(brief) = w.brief.as_ref().filter(|b| k.fresh(b.at, now)) else { return Outcome::Unchanged };
-            for (seat, row) in &w.proj.seats {
-                if !k.fresh(row.at, now) || !(brief.rows.contains_key(seat) || brief.stale.contains_key(seat)) {
+            if let Some(brief) = w.brief.as_ref().filter(|b| k.fresh(b.at, now)) {
+                for (seat, row) in &w.proj.seats {
+                    if !k.fresh(row.at, now) || !(brief.rows.contains_key(seat) || brief.stale.contains_key(seat)) {
+                        continue;
+                    }
+                    let at = row.since + wait;
+                    if now >= at {
+                        let rows = brief.rows.get(seat).cloned().unwrap_or_default();
+                        let stale = brief.stale.get(seat).cloned().unwrap_or_default();
+                        due.push((seat.clone(), (row.since * 1e6).round() as i64, rows, stale));
+                    } else if next.is_none_or(|n| at < n) {
+                        next = Some(at);
+                    }
+                }
+            }
+            for (seat, entry) in &w.undercap {
+                if !entry.listening || !k.fresh(entry.at, now) || entry.waiting.is_empty() {
                     continue;
                 }
-                let at = row.since + wait;
+                let since_us = (entry.since * 1e6).round() as i64;
+                let since_due = entry.since + wait;
+                let cooldown_due = w
+                    .undercap_last_woken
+                    .get(seat)
+                    .copied()
+                    .filter(|last| now >= *last)
+                    .map(|last| last + wait);
+                let at = cooldown_due.map_or(since_due, |cd| since_due.max(cd));
                 if now >= at {
-                    let rows = brief.rows.get(seat).cloned().unwrap_or_default();
-                    let stale = brief.stale.get(seat).cloned().unwrap_or_default();
-                    due.push((seat.clone(), (row.since * 1e6).round() as i64, rows, stale));
+                    let prior_wakes = w
+                        .undercap_wakes
+                        .get(seat)
+                        .filter(|(s, _)| *s == since_us)
+                        .map(|(_, ws)| ws.clone())
+                        .unwrap_or_default();
+                    let cleared_rows = w.undercap_cleared_rows.get(seat).cloned().unwrap_or_default();
+                    undercap_due.push((
+                        seat.clone(),
+                        since_us,
+                        entry.running,
+                        entry.cap,
+                        entry.waiting.clone(),
+                        prior_wakes,
+                        cleared_rows,
+                    ));
                 } else if next.is_none_or(|n| at < n) {
                     next = Some(at);
                 }
@@ -261,7 +682,6 @@ impl Body for Wake {
                     let w = hold(&watch);
                     let gone = format!("{held_seat} took work or stopped reading Listening-and-empty");
                     Ok(match w.proj.seats.get(&held_seat) {
-                        // The seat's own reply turn is not the stretch ending (task/11949): a carried stretch keeps it open.
                         None => match w.proj.carried.get(&held_seat) {
                             Some((c_since, until)) if (c_since * 1e6).round() as i64 == since && now - until <= wait => None,
                             _ => Some(gone),
@@ -276,7 +696,100 @@ impl Body for Wake {
                 failed.push(format!("{seat}: {e}"));
             }
         }
-        if failed.is_empty() { Outcome::Unchanged } else { Outcome::Failed(failed.join("; ")) }
+        let wake_us = (now * 1e6).round() as i64;
+        let mut opened_undercap = false;
+        for (seat, since, running, cap, waiting, prior_wakes, cleared_rows) in undercap_due {
+            let waiting_ids: Vec<String> = waiting.iter().map(|(rid, _)| rid.clone()).collect();
+            if let Some(acks) = self.acks.as_ref() {
+                let prior_row_ids = stretch_row_ids(&seat, since, &prior_wakes);
+                if matches!(
+                    acks.undercap_suppressed(&seat, &waiting_ids, &prior_row_ids, &cleared_rows),
+                    Ok(true)
+                ) {
+                    continue;
+                }
+            }
+            let (watch, held_seat, window, clock) = (Arc::clone(&self.watch), seat.clone(), k.look_s * 3.0, self.clock.clone());
+            let acks = self.acks.clone();
+            let own_row_ids = undercap_row_ids(&seat, since, wake_us);
+            let ob_waiting_ids = waiting_ids;
+            let mut inputs = vec![Input::Job(TICK.into()), Input::Job(SUB.into())];
+            if let Some(acks_ref) = self.acks.as_ref() {
+                inputs.push(Input::File(acks_ref.ack_path(&seat)));
+            }
+            let waiting_json: Vec<Value> = waiting.iter().map(|(rid, title)| json!([rid, title])).collect();
+            let ob = Obligation {
+                id: undercap_ob_id(&seat, since, wake_us),
+                owner: seat.clone(),
+                deadline: ctx.now,
+                remedy: REMEDY.into(),
+                args: json!({"kind": "under_cap", "seat": seat, "running": running, "cap": cap, "waiting": waiting_json}),
+                why: format!("{seat} has {running} of {cap} lanes running with {} waiting row(s)", waiting.len()),
+                keep_breached: true,
+                revisable: None,
+                inputs,
+                discharge: Box::new(move |at| {
+                    let now = now_secs(clock.as_ref(), at);
+                    let (ground, cleared_rows) = {
+                        let w = hold(&watch);
+                        let ground = match w.undercap.get(&held_seat) {
+                            None => Some(format!("{held_seat} is no longer under cap with waiting rows")),
+                            Some(h) if (h.since * 1e6).round() as i64 != since => {
+                                Some(format!("{held_seat}'s under-cap stretch ended"))
+                            }
+                            Some(h) if now - h.at >= window => Some(format!("{held_seat}'s reading went stale")),
+                            Some(_) => match w.undercap_wakes.get(&held_seat) {
+                                Some((s, ws)) if *s == since && ws.last().is_some_and(|&latest| latest > wake_us) => {
+                                    Some(format!("{held_seat}'s under-cap wake was superseded by a newer wake"))
+                                }
+                                _ => None,
+                            },
+                        };
+                        let cleared = w
+                            .undercap_cleared_rows
+                            .get(&held_seat)
+                            .cloned()
+                            .unwrap_or_default();
+                        (ground, cleared)
+                    };
+                    if ground.is_some() {
+                        return Ok(ground);
+                    }
+                    if let Some(acks) = acks.as_ref() {
+                        let own_ids: BTreeSet<String> = own_row_ids.iter().cloned().collect();
+                        if acks.stretch_answered(&held_seat, &own_ids)? {
+                            return Ok(Some(format!("{held_seat} acknowledged this under-cap wake")));
+                        }
+                        if acks.waiting_rows_answered(&held_seat, &ob_waiting_ids, &cleared_rows)? {
+                            return Ok(Some(format!("{held_seat} already answered all waiting rows for this under-cap wake")));
+                        }
+                    }
+                    Ok(None)
+                }),
+            };
+            match self.opener.obligate(ob) {
+                Ok(true) => {
+                    let mut w = hold(&self.watch);
+                    w.undercap_last_woken.insert(seat.clone(), now);
+                    let entry = w.undercap_wakes.entry(seat).or_insert_with(|| (since, Vec::new()));
+                    if entry.0 != since {
+                        *entry = (since, vec![wake_us]);
+                    } else if !entry.1.contains(&wake_us) {
+                        entry.1.push(wake_us);
+                    }
+                    opened_undercap = true;
+                }
+                Ok(false) => {}
+                Err(e) => failed.push(format!("{seat}: {e}")),
+            }
+        }
+        if !failed.is_empty() {
+            Outcome::Failed(failed.join("; "))
+        } else if opened_undercap {
+            Outcome::Changed
+        } else {
+            Outcome::Unchanged
+        }
     }
 }
 
@@ -292,9 +805,33 @@ impl Body for Query {
     }
 }
 
-/// gen3 `wake`: the seat's DM (an undelivered one retries), then one line to each offered stale row's holder.
 fn wake(root: &std::path::Path, tell: &Tell, clock: Option<&Clock>, b: &Breach) -> Answer {
     let retry = super::safe_duration(Knobs::of(&values(root)).map_or(60.0, |k| k.retry_s));
+    let seat = b.args.get("seat").and_then(Value::as_str).unwrap_or("");
+    if b.args.get("kind").and_then(Value::as_str) == Some("under_cap") {
+        let waiting: Vec<(String, Option<String>)> = b
+            .args
+            .get("waiting")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(|item| {
+                let rid = item.get(0)?.as_str()?.to_owned();
+                let title = item.get(1).and_then(Value::as_str).map(str::to_owned);
+                Some((rid, title))
+            })
+            .collect();
+        if waiting.is_empty() {
+            return Answer::Done("nothing to hand it: no waiting row was read beside it".into());
+        }
+        let running = b.args.get("running").and_then(Value::as_i64).unwrap_or(0);
+        let cap = b.args.get("cap").and_then(Value::as_i64).unwrap_or(0);
+        let text = idleseat_undercap_wake_text(seat, running, cap, &waiting);
+        if let Err(why) = tell(seat, &text, &format!("bones/{}", b.id)) {
+            return Answer::Retry { why: format!("wake undelivered: {why}"), after: retry };
+        }
+        return Answer::Done(format!("woke {seat} ({running}/{cap} lanes)"));
+    }
     let words = |k: &str| -> Vec<String> {
         b.args.get(k).and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str).map(str::to_owned).collect()
     };
@@ -304,7 +841,6 @@ fn wake(root: &std::path::Path, tell: &Tell, clock: Option<&Clock>, b: &Breach) 
     if rows.is_empty() && stale.is_empty() {
         return Answer::Done("nothing to hand it: no unclaimed or stale-claimed row was read beside it".into());
     }
-    let seat = b.args.get("seat").and_then(Value::as_str).unwrap_or("");
     let now = now_secs(clock, std::time::SystemTime::now());
     let after_min = b.args.get("after_min").and_then(Value::as_u64).unwrap_or(0);
     if let Err(why) = tell(seat, &idleseat_wake_text(seat, &rows, after_min, &stale, now), &format!("bones/{}", b.id)) {
@@ -319,7 +855,6 @@ fn wake(root: &std::path::Path, tell: &Tell, clock: Option<&Clock>, b: &Breach) 
     Answer::Done(format!("woke {seat}{offered}{untold}"))
 }
 
-/// Mount the projection, the tick, the subscription and the remedy (gen3 `idleseat.mount`).
 pub fn mount(bones: &Bones, seats: Seats, rows: Rows, headroom: Headroom, tell: Tell) -> Result<(), String> {
     mount_with(bones, seats, rows, headroom, tell, None)
 }
@@ -340,6 +875,21 @@ pub fn mount_with_clock(
     half: Option<Half>,
     clock: Option<Clock>,
 ) -> Result<(), String> {
+    mount_with_acks(bones, seats, rows, headroom, tell, half, clock, None)
+}
+
+/// As `mount_with_clock`, with an optional `ChatStore`-backed blocker-ack checker for under-cap wakes.
+#[allow(clippy::too_many_arguments)]
+pub fn mount_with_acks(
+    bones: &Bones,
+    seats: Seats,
+    rows: Rows,
+    headroom: Headroom,
+    tell: Tell,
+    half: Option<Half>,
+    clock: Option<Clock>,
+    acks: Option<BlockerAcks>,
+) -> Result<(), String> {
     let watch: Held = Arc::default();
     let root = bones.state_root().to_path_buf();
     let mount = |inputs, at_start, doc: &str, body: Box<dyn Body>| Mount { inputs, due_in: None, at_start, doc: doc.into(), body };
@@ -353,9 +903,9 @@ pub fn mount_with_clock(
     };
     crate::books::register(bones.state_root(), "idle-seat", &reader);
     bones.project("idle-seat", 8, mount(Vec::new(), false, doc, Box::new(Query(reader))))?;
-    let sub = Wake { watch: Arc::clone(&watch), opener: bones.opener(), root: root.clone(), clock: clock.clone() };
+    let sub = Wake { watch: Arc::clone(&watch), opener: bones.opener(), root: root.clone(), clock: clock.clone(), acks: acks.clone() };
     bones.mount(SUB, mount(vec![Input::Job(TICK.into())], false, "each idle worker seat with room and rows opens idle-seat/<seat>@<since>", Box::new(sub)))?;
-    let tick = Tick { watch, seats, rows, headroom, root, half, clock };
+    let tick = Tick { watch, seats, rows, headroom, root, half, clock, acks };
     bones.mount(TICK, mount(Vec::new(), true, "each seat's state, held rows and the rows it could take, every bones.idleseat.look_s", Box::new(tick)))
 }
 
@@ -413,7 +963,10 @@ mod idleseat_zero_clone_tests {
             ]))
         });
         let headroom_fn: Headroom = Arc::new(|| {
-            Ok(BTreeMap::from([("idle-seat".to_owned(), Some(2)), ("busy-seat".to_owned(), Some(2))]))
+            Ok(BTreeMap::from([
+                ("idle-seat".to_owned(), SeatHeadroom::lanes(Some(2))),
+                ("busy-seat".to_owned(), SeatHeadroom::lanes(Some(2))),
+            ]))
         });
         let tell_fn: Tell = Arc::new(|_, _, _| Ok(()));
 
@@ -463,7 +1016,7 @@ mod hardening_tests {
         let held = Arc::new(Mutex::new(watch));
 
         let bones = Bones::start(&dir).unwrap();
-        let sub = Wake { watch: held, opener: bones.opener(), root: dir.clone(), clock: None };
+        let sub = Wake { watch: held, opener: bones.opener(), root: dir.clone(), clock: None, acks: None };
         bones
             .mount(
                 SUB,
@@ -488,5 +1041,85 @@ mod hardening_tests {
             job.runs >= 1 && !matches!(job.last.as_ref().map(|r| &r.outcome), Some(Outcome::Failed(_))),
             "idle-seat wake must not panic on extreme since: {outcome:?}"
         );
+    }
+
+    #[test]
+    fn parse_undercap_waiting_row_ids_handles_nested_and_truncated_parens() {
+        let nested_text = "[ACT] @acme-worker-a 0 of 48 lanes running, these rows wait: \
+            acme/59 (acme: carry the guide 'staging is never owner-gated' paragraph as a determi), \
+            acme/63 (ledger D2 demurrage: settle SPEC §11 (decayed credits destroyed) vs the unwire), \
+            mesh/37 (LAUNCH BOARD: community credit launch on the mesh (rung tracker;), \
+            mesh/41 (RUNG R7-R10 federate / governance / stewardship / volunteer economy), \
+            mesh/42 (TRACK staging member trial: fresh net + shadow -> mirror -> mesh_o).";
+        let got = parse_undercap_waiting_row_ids(nested_text).expect("must parse nested and truncated parens DM");
+        let want: BTreeSet<String> = ["acme/59", "acme/63", "mesh/37", "mesh/41", "mesh/42"]
+            .into_iter()
+            .map(str::to_owned)
+            .collect();
+        assert_eq!(got, want);
+
+        let comma_text = "[ACT] @acme-worker-b 0 of 4 lanes running, these rows wait: \
+            mesh/74 (ops@example.com inbox cleanup: when the fleet runs on the ops@example.com cred,).";
+        let got_comma = parse_undercap_waiting_row_ids(comma_text).expect("must parse trailing-comma title DM");
+        assert_eq!(got_comma, BTreeSet::from(["mesh/74".to_owned()]));
+
+        let mixed = "[ACT] @worker 1 of 4 lanes running, these rows wait: task/1, task/2 (note (see bar/9), more), task/3.";
+        let got_mixed = parse_undercap_waiting_row_ids(mixed).expect("must parse mixed untitled + titled rows");
+        assert_eq!(
+            got_mixed,
+            BTreeSet::from(["task/1".to_owned(), "task/2".to_owned(), "task/3".to_owned()])
+        );
+
+        let non_undercap = "[ACT] @worker you have read Listening with no claimed rows for 5 min.";
+        assert!(parse_undercap_waiting_row_ids(non_undercap).is_none());
+    }
+
+    #[test]
+    fn obligation_answered_matches_done_and_blocked_not_withdrawn() {
+        let dir = std::env::temp_dir().join(format!("g5-idleseat-ob-ans-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = fleetd_chat::store::ChatStore::new(dir.join("chat"), dir.clone());
+        store.ensure_dirs().unwrap();
+        let acks = BlockerAcks::from_store(store.clone());
+
+        let ob_id = "idle-seat-cap/acme-worker-a@1797528293633913@1797529317723605";
+        let expected_rid = fleetd_chat::post::keyed_id("bones", &format!("bones/{ob_id}"));
+        assert!(!acks.obligation_answered("acme-worker-a", ob_id).unwrap());
+
+        let room = fleetd_chat::store::dm_room("acme-worker-a");
+        let keys = vec![expected_rid.clone()];
+        fleetd_chat::pending::record(
+            &store,
+            &room,
+            &fleetd_chat::pending::Act {
+                seat: "acme-worker-a",
+                keys: &keys,
+                state: "done",
+                session: Some("3f3444ad"),
+                note: Some("evidence: reply 4adf3a6b0964"),
+                evidence: None,
+            },
+        )
+        .unwrap();
+        assert!(acks.obligation_answered("acme-worker-a", ob_id).unwrap());
+        assert!(!acks.obligation_answered("acme-worker-a", "stack/other-1").unwrap());
+
+        fleetd_chat::pending::record(
+            &store,
+            &room,
+            &fleetd_chat::pending::Act {
+                seat: "acme-worker-a",
+                keys: &keys,
+                state: "withdrawn",
+                session: Some("3f3444ad"),
+                note: None,
+                evidence: None,
+            },
+        )
+        .unwrap();
+        assert!(!acks.obligation_answered("acme-worker-a", ob_id).unwrap());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

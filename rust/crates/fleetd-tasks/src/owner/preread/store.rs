@@ -1,9 +1,3 @@
-//! The pre-read's native receipts and artifacts (gen3 `fleetd/prereadstore.py`).
-//!
-//! The legacy home is a read-only, one-time import source, never a writer or a fallback. The import receipt closes that
-//! source even when it was empty. Nothing in this module can write a review verdict or dispatch row. Receipts commit
-//! through the identity store's `apply_operation` (`events.append`), exactly as gen3's `store.apply_operation` does;
-//! the artifact bytes are content-addressed under `<native>/reports/`.
 
 use super::super::reviewrows::{self, Rows};
 use fleetd_infra::crypto::sha256_hex;
@@ -43,9 +37,6 @@ pub fn directory(native_dir: &Path) -> PathBuf {
     native_dir.join("reports")
 }
 
-/// `_source`'s three outcomes: gen3 raises `FileNotFoundError` for an absent path — the ONLY absence a caller may
-/// treat as "nothing there" — while every other I/O or UTF-8 failure propagates. Folding the two together would let
-/// an unreadable source freeze an empty import or overwrite existing data, so they stay distinct here.
 enum Source {
     Text(String),
     Absent,
@@ -104,8 +95,6 @@ fn remove_created(created: &[PathBuf]) {
 }
 
 /// `store.results(namespace=..., verb=...)`: `(commit_seq, result)` of each accepted operation, in commit order.
-/// The receipt blob is the store's own canonical encoding; only its `result` member is read back, as gen3's
-/// `_decode_receipt(...) ["result"]` does.
 fn results(store: &Shared, namespace: &str, verb: &str) -> Result<Vec<(i64, Value)>, String> {
     store
         .read(|s| {
@@ -139,7 +128,6 @@ pub(crate) fn import_receipt(store: &Shared) -> Result<Option<Value>, String> {
     Ok(Some(result))
 }
 
-/// Whether the one-time import receipt exists yet (gen3 `_imported(store) is not None`).
 pub(super) fn is_imported(store: &Shared) -> Result<bool, String> {
     Ok(import_receipt(store)?.is_some())
 }
@@ -151,7 +139,6 @@ pub(crate) fn load_verified_rows(receipt: &Value) -> Result<Rows, String> {
         return Err("native pre-read import receipt is malformed".to_owned());
     }
     if receipt["manifest"].is_null() {
-        // gen3 `record["manifest"] is None`: an import that found nothing still closes the legacy source.
         return Ok(Rows::new());
     }
     let manifest = receipt["manifest"]
@@ -162,8 +149,6 @@ pub(crate) fn load_verified_rows(receipt: &Value) -> Result<Rows, String> {
         .ok_or("native pre-read import receipt carries no manifest digest")?;
     let text = match source_text(Path::new(manifest)) {
         Source::Text(text) => text,
-        // gen3 `_source` propagates FileNotFoundError here too: a receipt naming a manifest that is not
-        // there is UNKNOWN, never an empty backlog.
         Source::Absent | Source::Failed(_) => {
             return Err("native pre-read import manifest unreadable".to_owned())
         }
@@ -179,8 +164,6 @@ pub(crate) fn load_verified_rows(receipt: &Value) -> Result<Rows, String> {
     Ok(map.into_iter().collect())
 }
 
-/// `ended_kind` (gen3 reviewrows.py:402): how this row's work ENDED without being owed — "superseded" or
-/// "retired" — or None for a row that is owed, answered, or not work at all. Only `kind` review/build rows name.
 fn ended_kind(row: &Value) -> Option<&'static str> {
     if !matches!(row["kind"].as_str(), Some("review" | "build")) {
         return None;
@@ -194,8 +177,6 @@ fn ended_kind(row: &Value) -> Option<&'static str> {
     None
 }
 
-/// `retain_for_owed` (gen3 reviewrows.py:744): whether the import keeps `row` — an unanswered FIX, a row that can
-/// still become one, a successor edge, an undeclared verdict, or work that ended (unknown, not an all-clear).
 fn retain_for_owed(row: &Value) -> bool {
     if truthy(&row["supersedes"]) || truthy(&row["superseded_by"]) {
         return true;
@@ -218,9 +199,6 @@ fn retain_for_owed(row: &Value) -> bool {
     }
 }
 
-/// `review_rows` (gen3 prereadstore.py:73): the imported row references, consulting the old source only
-/// pre-import. Reuses the pure event transitions, not the live ledger fold. Every referenced field is copied into
-/// the native manifest at import time.
 pub fn rows(store: &Shared, _root: &Path, legacy_dir: &Path) -> Result<Arc<Rows>, String> {
     if let Some(receipt) = import_receipt(store)? {
         return Ok(Arc::new(load_verified_rows(&receipt)?));
@@ -230,9 +208,7 @@ pub fn rows(store: &Shared, _root: &Path, legacy_dir: &Path) -> Result<Arc<Rows>
     let path = legacy_dir.join(LEDGER);
     let file = match open_no_follow(&path, OpenOptions::new().read(true), true) {
         Ok(file) => file,
-        // gen3 `except FileNotFoundError: pass` — an absent ledger is an empty import.
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Arc::new(rows)),
-        // Every other failure propagates (gen3's OSError), never folds into absence.
         Err(e) => return Err(format!("cannot read {}: {e}", path.display())),
     };
     let meta = file
@@ -275,9 +251,6 @@ pub fn rows(store: &Shared, _root: &Path, legacy_dir: &Path) -> Result<Arc<Rows>
     Ok(Arc::new(rows))
 }
 
-/// `import_once` (gen3 prereadstore.py:114): forward-copy legacy configuration/history once, under native authority.
-/// Called only after repository admission. A missing old source is an empty import, not permission to consult it
-/// later; the receipt closes the source even when it was empty.
 pub fn import_once(
     store: &Shared,
     root: &Path,
@@ -373,8 +346,6 @@ pub fn import_once(
                                 json!({"path": path.to_string_lossy(), "sha256": digest}),
                             );
                         }
-                        // gen3 catches FileNotFoundError alone: a missing report is {"missing": true};
-                        // every other failure refuses the commit.
                         Source::Absent => {
                             reports.insert(subject, json!({"missing": true}));
                         }
@@ -425,10 +396,6 @@ pub fn import_once(
     }
 }
 
-/// `publish` (gen3 prereadstore.py:183): commit a native receipt before exposing its immutable report.
-/// The report is content-addressed and the receipt records its digest. A failed commit removes only newly
-/// created native artifacts; no previous reading or legacy file is replaced or restored. `render` is the
-/// pre-read file's own renderer (the ops layer's, kept out of the store's concern).
 pub fn publish(
     store: &Shared,
     context: &Context,
@@ -628,8 +595,6 @@ mod tests {
         let doc: Value = serde_json::from_str(&text).unwrap();
         assert!(doc["dispatch_rows"]["d-one"].is_object());
 
-        // A tampered manifest is UNKNOWN, never an empty backlog — and only before the resident's
-        // snapshot is cached, exactly as gen3's `_IMPORTS` fills `rows` once and keeps them.
         fs::write(&manifest, "{\"dispatch_rows\":{}}").unwrap();
         assert!(rows(&store, &root, &legacy).is_err());
         // The failed read cached nothing: the verified bytes read clean on the next call.

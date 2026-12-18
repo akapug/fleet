@@ -1,15 +1,3 @@
-//! The meld door (gen3 fleetd/chatread/parts/meld.py): a room two or more seats converge in, as rows and nothing else.
-//!
-//! The room is the state: a seat's status and members are a function of the room's rows and one read position, so there is
-//! no second store to replay. `answer` builds the rows, the client signs each (`sign_hex`), and `chat.post` commits them. A
-//! row that closes on a commit carries the block it owes the agreement record (`block_of`): the client has fleetd hear it
-//! (`meld.block`) before the row posts, and `chat.post` refuses a close nobody heard (`unheard`). An outcome on a commit is
-//! the agreement record's alone: no count of rows in the room agrees anything. What the door prints is data, meld.json
-//! beside this file (gen3's own).
-//!
-//! Every verb gen3's door serves is served here. Each call that read a room ends by printing again what the seat is still owed
-//! among the rows it passed (`_again`, over delivery.rs `owed`). Left out: a stall wake's rescuers are not read, and a rapid
-//! meld's end record is not written, since both are the meeting timer's (stallwake.py) and no meeting timer runs here yet.
 
 use super::block::{self as meldblock};
 use super::{converge, meeting, standing};
@@ -285,8 +273,6 @@ fn parse(m: &Row) -> Option<Said> {
     Some(Said { from, text: text.to_string(), epoch: epoch_stamp(text), ready: ready_stamp(text), marker })
 }
 
-/// gen3 fleetd/gcrooms.py `finished`: every party of the newest round (the convener and the seats its problem statement
-/// invited) closed its side with a DONE the door sealed or an ABORT; a room with no stamped round is not finished.
 pub fn finished(rows: Vec<Row>) -> bool {
     let room = Room::of(rows);
     let (Some(epoch), Some(convener), seed) = room.seed(None, true) else { return false };
@@ -303,7 +289,6 @@ pub fn finished(rows: Vec<Row>) -> bool {
     parties.is_subset(&closed)
 }
 
-/// gen3 meldstanding.fold(rows, carries)["pair"]: the standing room's pair as its rows (and carried resume points) say.
 pub fn standing_pair(rows: &[Row], carries: Option<&[Value]>) -> Vec<String> {
     let parsed = pair::standing_rows(rows);
     let head = parsed.first().map(|r| standing::tkey(r.id.as_deref(), r.ts.as_deref(), &r.from, &r.text));
@@ -677,10 +662,6 @@ fn resolve(rows: &[Row], idx: i64, last: Option<&Value>) -> usize {
 }
 
 impl Door<'_> {
-    /// `_cursor_index`: how many of `rows` this session's delivery cursor (gen3's file under state/cursor) stands past.
-    /// len(rows) with no session or no cursor: nothing would deliver, so nothing is carried. A cursor that names no row it
-    /// stands after reads 0. Rows match by id; an id-less row's digest key is not computed here, so it matches nothing and
-    /// reads 0 (a re-show, never a loss).
     fn cursor_index(&self, room: &str, rows: &[Row]) -> usize {
         let Some(session) = self.session.as_deref() else { return rows.len() };
         let mut name = format!("{}.cursor.{}", slug(room), seat_key(&self.seat));
@@ -702,7 +683,6 @@ impl Door<'_> {
         }
     }
 
-    /// `_path`: `<chat_dir>/<slug(room)>.<kind>.<seat_key>.json`, gen3's own file.
     fn path(&self, room: &str, kind: &str) -> std::path::PathBuf {
         self.store.chat_dir.join(format!("{}.{kind}.{}.json", slug(room), seat_key(&self.seat)))
     }
@@ -768,7 +748,6 @@ impl Door<'_> {
 
     // ------------------------------------------------------------------------------------------- norms and the meeting
 
-    /// `_team_norms`: the convener's team norms now (gen3 reads them per project; one estate here).
     fn team_norms(&self) -> meeting::Norms {
         let s = self.poster.settings;
         meeting::Norms {
@@ -846,9 +825,6 @@ impl Door<'_> {
             return if got.is_some_and(|r| !r.heard.contains(&self.seat)) { "sealing" } else { "abandoned" }.into();
         }
         if status == "done-mutual" {
-            // The land ledger's word on the tip (agreementops.landing_state: `land.log` through the project's fabd-client.json
-            // binding) is duty 03's read, ledger row py_file:fabd/client.py (status rewrite). Until that client answers, the
-            // tip's landing reads unknown, as gen3 answers with no binding.
             return if tip.is_none() { "sealed" } else { "unknown_review" }.into();
         }
         if matches!(life.state.as_str(), "abandoned" | "stalled") {
@@ -1200,8 +1176,6 @@ struct Answer {
     read: Option<(String, Vec<Row>, usize, Seen)>,
     /// The wait the client makes once the posts are in (`rapid`): {room, hold_ms}.
     rapid_wait: Option<Value>,
-    /// gen3's answer members past the seven every verb carries, in gen3's order (`contests`: contests, aggregates, scope,
-    /// unreadable_rooms).
     extra: Vec<(String, PyJson)>,
 }
 
@@ -1224,6 +1198,51 @@ fn flag(args: &mut Vec<String>, name: &str) -> Option<String> {
     let val = (i + 1 < args.len()).then(|| args.remove(i + 1));
     args.remove(i);
     val
+}
+
+/// Strip and validate explicit foreign fab target flags (`--project`, `--fabd-repo`) before `--`.
+fn take_foreign_target(args: &mut Vec<String>, via: &str) -> R<()> {
+    let mut kept = Vec::with_capacity(args.len());
+    let (mut project, mut repo) = (false, false);
+    let mut i = 0;
+    while i < args.len() {
+        let word = &args[i];
+        if word == "--" {
+            kept.extend_from_slice(&args[i..]);
+            break;
+        }
+        let (slot, flag_name, val) = if word == "--project" {
+            if i + 1 >= args.len() {
+                return Err(refused(format!("fleet chat {via}: --project wants a project name")));
+            }
+            i += 1;
+            (&mut project, "--project", args[i].as_str())
+        } else if let Some(v) = word.strip_prefix("--project=") {
+            (&mut project, "--project", v)
+        } else if word == "--fabd-repo" {
+            if i + 1 >= args.len() {
+                return Err(refused(format!("fleet chat {via}: --fabd-repo wants a repository name")));
+            }
+            i += 1;
+            (&mut repo, "--fabd-repo", args[i].as_str())
+        } else if let Some(v) = word.strip_prefix("--fabd-repo=") {
+            (&mut repo, "--fabd-repo", v)
+        } else {
+            kept.push(word.clone());
+            i += 1;
+            continue;
+        };
+        if *slot {
+            return Err(refused(format!("fleet chat {via}: {flag_name} may be given at most once")));
+        }
+        if !agreement::is_valid_project(val) {
+            return Err(refused(format!("fleet chat {via}: {flag_name} must name a valid fabd target, got {val:?}")));
+        }
+        *slot = true;
+        i += 1;
+    }
+    *args = kept;
+    Ok(())
 }
 
 fn switch(args: &mut Vec<String>, name: &str) -> bool {
@@ -1374,8 +1393,6 @@ impl Door<'_> {
         PyJson::Object(vec![("seat".into(), PyJson::str(name)), ("family".into(), PyJson::Str(or_unknown(fam))), ("model".into(), PyJson::Str(or_unknown(model)))])
     }
 
-    /// `reach` (gen3 parts/meld.py:140-148): `Err(why)` when no wake can reach `seat` (resting, or DEAF), a warning, never a
-    /// refusal; `Ok(true)` when it is mid-turn and hears the invite at its next hook (BUSY); `Ok(false)` for any other path.
     fn reach(&self, seat: &str) -> Result<bool, String> {
         let now = crate::readop::now_epoch() as f64;
         if self.poster.held_line(seat, now).is_some() {
@@ -1996,6 +2013,7 @@ impl Door<'_> {
 
     /// `_agree`: one seat's AGREED block by named fields, checked before it posts: the row `say` writes is what the agreement reads.
     fn agree(&self, mut args: Vec<String>) -> R<Answer> {
+        take_foreign_target(&mut args, &self.via)?;
         let (bar, falsifiers, findings, nxt) = (flag(&mut args, "--bar"), flag(&mut args, "--falsifiers"), flag(&mut args, "--findings"), flag(&mut args, "--next"));
         let author = switch(&mut args, "--author");
         let (room_name, epoch) = match args.first() {
@@ -2099,11 +2117,10 @@ pub struct OwedMeld {
 }
 
 /// The melds that wait on `seat`, over the rooms `fleet chat meld status` lists for it (each it read inside
-/// `meld.owed_turn_window_h`), each judged by the meeting lifecycle `status` reads (`Door::life`), read with no poster: a
-/// stalled meeting whose owed seats name it, or a converge meld where another party posted its take, this seat posted
-/// none, and the problem has stood `take_after_s` (a convener owes its own take like any party; 12-12: the console meld
-/// waited 4h42m on its convener's take while `status` called it active). An agreed or abandoned meeting owes nothing.
-/// The refocus line's "melds waiting on you" (fleetd-hooks facts/owed_by.rs) reads it.
+/// `meld.owed_turn_window_h`), each judged by the meeting lifecycle `status` reads (`Door::life`), read with no
+/// poster: a stalled meeting whose owed seats name it, or a converge meld where another party posted its take, this
+/// seat posted none, and the problem has stood `take_after_s`. An agreed or abandoned meeting owes nothing. The
+/// refocus line's "melds waiting on you" (fleetd-hooks facts/owed_by.rs) reads it.
 pub fn owed_melds(store: &ChatStore, settings: &crate::settings::Settings, seat: &str, take_after_s: i64, now: i64) -> Vec<OwedMeld> {
     let suffix = format!(".meldread.{}.json", seat_key(seat));
     let window = settings.int(SETTING_STATUS_H) * 3600;
@@ -2168,7 +2185,6 @@ pub fn owed_melds(store: &ChatStore, settings: &crate::settings::Settings, seat:
     out
 }
 
-/// Gen3 `review_of`: only a real meld's newest seed can name a review, never an arbitrary room or reply.
 pub(super) fn review_of(store: &ChatStore, room: &str) -> std::io::Result<Option<(String, String)>> {
     if slug(room) != room || !(is_minted(room) || is_pair(room)) { return Ok(None); }
     let got = read_checked(store, room);
@@ -2178,8 +2194,6 @@ pub(super) fn review_of(store: &ChatStore, room: &str) -> std::io::Result<Option
     Ok(author.zip(tip))
 }
 
-/// Gen3 `conveners_of_tip`: a bare tip shared by different conveners is ambiguous. Never count a failed
-/// candidate read as a design room: its newest seed could identify a different author.
 pub(super) fn conveners_of_tip(store: &ChatStore, settings: &crate::settings::Settings, tip: &str) -> std::io::Result<BTreeSet<String>> {
     let window = settings.int(SETTING_STATUS_H).saturating_mul(3600);
     let mut authors = BTreeSet::new();
@@ -2244,8 +2258,6 @@ fn unheard_line(room: &str, tip: &str, reviewers: &[String]) -> String {
     t("not_heard", &[kv("room", room), kv("tip", tip), kv("agree", meldblock::agree_command(room, tip, true, reviewers))])
 }
 
-/// A meld row that closes on a commit posts only once fleetd holds its block (ops.py `_heard_first`): the room and the record
-/// never disagree, and a block nobody heard closes nothing. -> the refusal, or None.
 pub fn heard_first(store: &ChatStore, seat: &str, row: &Value, room: &str) -> Option<String> {
     heard_first_in(store, None, seat, row, room)
 }
@@ -2271,12 +2283,12 @@ fn verb_flags(verb: &str) -> Option<(&'static [&'static str], &'static [&'static
         "pull" => (&[], &[], Some(2), &[]),
         "advise" => (&[], &["--class", "--hold-class"], Some(2), &[]),
         "invite" => (&["--threshold", "--question", "--converge", "--no-converge", "--blind"], &["--into", "--ring", "--tip", "--topic"], Some(1), &[]),
-        "say" => (&[], &["--marker", "--class", "--hold-class"], Some(1), &[]),
+        "say" => (&[], &["--marker", "--class", "--hold-class", "--project", "--fabd-repo"], Some(1), &[]),
         "join" | "status" | "leave" => (&[], &[], None, &[]),
         "recv" => (&[], &["--timeout"], None, &[]),
         "contests" => (&["--json"], &["--hours", "--topic", "--family"], None, &[]),
         "pack" => (&["--print"], &["--round", "--winner", "--repo"], None, &[]),
-        "agree" => (&["--author"], &["--bar", "--falsifiers", "--findings", "--next"], None, &[]),
+        "agree" => (&["--author"], &["--bar", "--falsifiers", "--findings", "--next", "--project", "--fabd-repo"], None, &[]),
         "help" => (&[], &["--lane", "--decision", "--option", "--read", "--turns"], None, &[]),
         "rapid" => (&["--open", "--agree", "--split"], &["--hold"], Some(1), &[]),
         _ => return None,
@@ -2292,9 +2304,60 @@ pub struct Request<'a> {
     pub session: Option<String>,
 }
 
-/// `answer`: one `fleet chat meld` call. Lines to print and rows the client signs, each with the block it owes; nothing a
-/// seat could write under another's name, since the seat is the key's. `review(tip, peers)`: each peer's review eligibility.
-/// The answer is gen3's (ops.py `meld_op`), its members in gen3's order: `contests --json` prints it as it came.
+/// Prepared blind converge meld invite for a machine opener (`auto-meld`).
+pub struct ConvergeInvite {
+    pub room: String,
+    pub epoch: Option<i64>,
+    pub posts: Vec<Map<String, Value>>,
+}
+
+pub fn seed_epoch(rows: &[Map<String, Value>]) -> Option<i64> {
+    Room::of(rows.to_vec()).seed(None, true).0
+}
+
+pub fn invite_converge_blind(
+    store: &ChatStore,
+    settings: &crate::settings::Settings,
+    peers: &str,
+    topic: &str,
+    sender: &str,
+    room: &str,
+) -> Result<ConvergeInvite, String> {
+    let wake = crate::wait::WakePlane::new();
+    let poster = Poster::new(
+        store,
+        settings,
+        &wake,
+        crate::postop::Caller {
+            name: sender.to_string(),
+            public_key_hex: String::new(),
+            principal_id: None,
+            project_id: None,
+        },
+    );
+    let review = |_: &str, _: &[String]| BTreeMap::new();
+    let door = Door {
+        store,
+        poster: &poster,
+        seat: sender.to_string(),
+        via: "meld".to_string(),
+        client: json!({"family": "fleetd", "model": "fleetd"}),
+        session: None,
+        review: &review,
+    };
+    let (invited_room, out) = door
+        .invite(peers, topic, Some(room), None, None, None, true, true, None)
+        .map_err(|r| r.text)?;
+    let post_rows: Vec<Map<String, Value>> = out
+        .posts
+        .iter()
+        .filter_map(|p| p.get("row").and_then(Value::as_object).cloned())
+        .collect();
+    let epoch = seed_epoch(&post_rows);
+    Ok(ConvergeInvite { room: invited_room, epoch, posts: out.posts })
+}
+
+/// `answer`: one `fleet chat meld` call.
 pub fn answer(store: &ChatStore, poster: &Poster<'_>, req: Request<'_>, review: Review<'_>) -> PyJson {
     let door = Door { store, poster, seat: poster.me.name.clone(), via: req.via.to_string(), client: req.client, session: req.session, review };
     let mut got = door.verb(req.args, req.body).unwrap_or_else(|r| Answer { notes: vec![r.text], rc: r.rc, ..Answer::default() });
@@ -2412,6 +2475,7 @@ impl Door<'_> {
                 }
             }
             "say" if args.len() >= 2 => {
+                take_foreign_target(&mut args, &self.via)?;
                 let marker = flag(&mut args, "--marker");
                 let hold_cls = self.hold_class_flag(&mut args)?;
                 if hold_cls.is_some() && marker.as_deref().unwrap_or("").to_uppercase() != "HOLD" {
@@ -2420,7 +2484,7 @@ impl Door<'_> {
                 if args.len() < 2 {
                     return Ok(Answer { notes: vec![usage(&self.via)], rc: 2, ..Answer::default() });
                 }
-                crate::postop::refuse_leading_words(&mut args, 2, &["--marker", "--seat", "--class", "--hold-class"], &format!("{} say", self.via), "<room> [--marker M] [--class C] <text...>")?;
+                crate::postop::refuse_leading_words(&mut args, 2, &["--marker", "--seat", "--class", "--hold-class", "--project", "--fabd-repo"], &format!("{} say", self.via), "<room> [--marker M] [--class C] <text...>")?;
                 let mut text = crate::postop::one_body(args[2..].join(" "), body, &format!("{} say", self.via))?;
                 if let Some(cls) = hold_cls {
                     text = crate::holdclass::format_hold_text(&text, cls).map_err(|why| refused(format!("fleet chat {}: {why}", self.via)))?;

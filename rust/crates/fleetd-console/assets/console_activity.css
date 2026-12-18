@@ -1,0 +1,7 @@
+
+.legend{display:flex;flex-wrap:wrap;gap:4px 16px;font-size:var(--t-sm);color:var(--mut);margin:6px 0 10px}
+.legend i{display:inline-block;width:10px;height:10px;border-radius:2px;margin-right:6px;vertical-align:-1px}
+.act-chart{overflow-x:auto;max-width:100%}
+.act-chart svg{display:block;width:100%;height:auto}
+.act-chart .grid{stroke:var(--line);stroke-width:1}
+.act-chart .base{stroke:var(--line2);stroke-width:1}

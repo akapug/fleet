@@ -1,15 +1,9 @@
-//! THE pool fold (gen3 fleetd/poolfold.py, PURE): one account pool's figures from its kept facts, each naming what it rests
-//! on and its age. Every family's pool is folded here (`super::fold_pool`); a family whose facts differ adds them as data
-//! (an account's size, its counted credit), never a second fold. The figures are gen3's: per named window the pace the pool
-//! spent (`window_pace`, THE rate primitive), the room by size, the next reset, the sustainable rate, the dry walk at the
-//! `poolfold.dry_window` pace (`super::kernel::forecast`), the base-load account and the proxy-usage ledger's requests.
 
 use super::kernel::{self, HOUR};
 use super::{n, round, text};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 
-/// A fold's settings, read once per fold (gen3 `config`).
 #[derive(Clone, Debug)]
 pub struct FoldCfg {
     pub windows: Vec<(String, u64)>,
@@ -23,7 +17,6 @@ pub struct FoldCfg {
     pub min_refill_pct: f64,
 }
 
-/// gen3 `windows_s`: [(word, seconds)] of `1h`/`24h`/`2d` words; a word that does not read is skipped.
 pub fn windows_s(words: &[String]) -> Vec<(String, u64)> {
     words.iter().filter_map(|w| {
         let s = w.trim().to_lowercase();
@@ -38,7 +31,6 @@ pub fn windows_s(words: &[String]) -> Vec<(String, u64)> {
     }).collect()
 }
 
-/// gen3 `named_window`: one window word, the shipped 24h when it does not read.
 pub fn named_window(word: &str) -> (String, u64) {
     windows_s(&[word.to_owned()]).pop().unwrap_or(("24h".into(), 86400))
 }
@@ -55,8 +47,6 @@ fn sorted(series: &[Point]) -> Vec<Point> {
     pts
 }
 
-/// gen3 `window_pace`: one meter's spend over the NAMED window [now - window, now], anchored by the newest reading at or
-/// before its start; a reset taken starts a new run, and the spend around it is unread (a floor).
 pub fn window_pace(series: &[Point], now: f64, word: &str, window_s: u64, tol: f64, drop: f64) -> Value {
     let pts = sorted(series);
     let start = now - window_s as f64;
@@ -122,7 +112,6 @@ pub fn window_pace(series: &[Point], now: f64, word: &str, window_s: u64, tol: f
     out
 }
 
-/// gen3 `_taken`: the resets one account took in its readings (observed, applied, implied), oldest first.
 fn taken(pts: &[Point], now: f64, week_s: f64, tol: f64, drop: f64) -> Vec<Value> {
     let (mut out, mut level) = (Vec::new(), None::<f64>);
     for pair in pts.windows(2) {
@@ -143,7 +132,6 @@ fn taken(pts: &[Point], now: f64, week_s: f64, tol: f64, drop: f64) -> Vec<Value
     out
 }
 
-/// One account the fold reads (gen3 `fold`'s `account` fact).
 #[derive(Clone, Debug, Default)]
 pub struct Account {
     pub key: String,
@@ -247,8 +235,6 @@ fn drawable(r: &Value) -> bool {
     r["state"] != "unread" && !super::truthy(&r["excluded"]) && r["unsized"] != true && (r["takeable"] != false || r["state"] == "walled")
 }
 
-/// gen3 `fold`: one pool's figures from its facts. `base` is the observed base-load fact, `prior_base` the last fold's
-/// (carried with its age), `held` the resets held in reserve, `ledger` the proxy-usage ledger's requests per window.
 pub fn fold(accounts: &[Account], now: f64, cfg: &FoldCfg, base: Option<Value>, prior_base: &Value, held: &[Value], ledger: Value) -> Value {
     let mut base_fact = base.filter(|b| super::truthy(&b["key"])).map(|mut b| { b["carried"] = json!(false); b })
         .or_else(|| super::truthy(&prior_base["key"]).then(|| { let mut b = prior_base.clone(); b["carried"] = json!(true); b }));
@@ -339,7 +325,7 @@ fn dry(draw: &[&Value], rate: Option<&Value>, now: f64, cfg: &FoldCfg, reserve: 
     let window_h = cfg.week_s / HOUR;
     let Some(r) = rate.and_then(|r| n(&r["pct_per_h"])) else {
         if !draw.is_empty() && !quota_unread && draw.iter().all(|r| r["next_reset_at"].is_number()) {
-            let walk = refill_walk(draw, 0.0, now, window_h, 0.0);
+            let walk = refill_walk(draw, 0.0, now, window_h, 0.0, None, 0.0);
             out["through"] = walk["through"].clone();
             out["break_even_pct_per_h"] = walk["break_even_pct_per_h"].clone();
             out["quota_only"] = json!(true);
@@ -350,7 +336,7 @@ fn dry(draw: &[&Value], rate: Option<&Value>, now: f64, cfg: &FoldCfg, reserve: 
     out["pct_per_h"] = json!(r);
     out["floor"] = rate.map_or(json!(false), |x| x["floor"].clone());
     out["window_h"] = json!(window_h);
-    let walk = refill_walk(draw, r, now, window_h, 0.0);
+    let walk = refill_walk(draw, r, now, window_h, 0.0, None, 0.0);
     for (k, w) in [("known", "known"), ("at", "dry_at"), ("until", "dry_until"), ("label", "dry_label"), ("through", "through"),
                    ("why", "why"), ("break_even_pct_per_h", "break_even_pct_per_h")] {
         out[k] = walk.get(w).cloned().unwrap_or(Value::Null);
@@ -358,23 +344,58 @@ fn dry(draw: &[&Value], rate: Option<&Value>, now: f64, cfg: &FoldCfg, reserve: 
     out["known"] = json!(walk["known"] == true);
     let weekly = reserve["weekly"].as_i64().unwrap_or(0);
     if weekly != 0 && out["known"] == true {
-        let held = refill_walk(draw, r, now, window_h, 100.0 * weekly as f64);
+        let held = refill_walk(draw, r, now, window_h, 100.0 * weekly as f64, None, 0.0);
         out["reserve_at"] = held["dry_at"].clone();
         out["reserve_known"] = json!(held["known"] == true);
     }
     out
 }
 
-pub(crate) fn refill_walk(draw: &[&Value], rate: f64, now: f64, window_h: f64, extra_credit: f64) -> Value {
+pub(crate) fn refill_walk(draw: &[&Value], rate: f64, now: f64, window_h: f64, extra_credit: f64,
+                         base_key: Option<&str>, base_draw: f64) -> Value {
     let mut sizes = BTreeMap::new();
     let rows: Vec<kernel::Row> = draw.iter().map(|r| {
         let key = Some(text(&r["key"])).filter(|k| !k.is_empty()).unwrap_or_else(|| text(&r["label"]));
-        sizes.insert(key.clone(), size(r));
+        let sz = size(r);
+        sizes.insert(key.clone(), sz);
+        let mut left = n(&r["left_pct"]).unwrap_or(0.0);
+        if base_draw != 0.0 && base_key.is_some_and(|k| r["key"].as_str() == Some(k)) && sz > 0.0 {
+            left = (left - base_draw / sz).max(0.0);
+        }
         (json!({"key": key, "label": r["label"]}),
-         json!({"used_pct": 100.0 - n(&r["left_pct"]).unwrap_or(0.0), "reset_at": r["next_reset_at"], "banked": null}))
+         json!({"used_pct": 100.0 - left, "reset_at": r["next_reset_at"], "banked": null}))
     }).collect();
     let credit = draw.iter().map(|r| n(&r["credit_pct"]).unwrap_or(0.0)).sum::<f64>() + extra_credit;
     kernel::forecast(&rows, &sizes, Some(rate), now, window_h, 0.0, credit, None, None, &[], &[])
+}
+
+pub(crate) fn adjusted_forecast(fig: &Value, now: f64, rate: Option<f64>, promised: f64, base_draw: f64) -> crate::pools::Forecast {
+    use crate::pools::Forecast;
+    let dry = &fig["dry"];
+    let through = n(&dry["through"]);
+    // Older fold records did not carry window length: their known horizon already bounds the one-refill walk.
+    let window_h = n(&dry["window_h"]).or_else(|| {
+        let (at, through) = (n(&fig["at"])?, through?);
+        Some((through - at) / HOUR)
+    }).unwrap_or(0.0);
+    let base_key = fig["base"]["key"].as_str().filter(|k| !k.is_empty());
+    let drawable: Vec<&Value> = fig["accounts"].as_array().into_iter().flatten().filter(|r| drawable(r)).collect();
+    let unread = rate.is_none() || dry["known"] != true || drawable.is_empty() || window_h <= 0.0
+        || drawable.iter().any(|r| n(&r["next_reset_at"]).is_some_and(|at| at <= now))
+        || (base_draw != 0.0 && !base_key.is_some_and(|k| drawable.iter().any(|r| r["key"].as_str() == Some(k))));
+    if unread {
+        return Forecast { through, why: Some("current refill inputs for quota adjustments unread".into()),
+                          adjustment_unread: true, ..Forecast::default() };
+    }
+    let walk = refill_walk(&drawable, rate.unwrap_or_default(), now, window_h, promised, base_key, base_draw);
+    Forecast {
+        break_even: n(&walk["break_even_pct_per_h"]),
+        dry_at: n(&walk["dry_at"]),
+        through: n(&walk["through"]),
+        known: walk["known"] == Value::Bool(true),
+        why: walk["why"].as_str().filter(|w| !w.is_empty()).map(str::to_owned),
+        adjustment_unread: walk["known"] != Value::Bool(true),
+    }
 }
 
 #[cfg(test)]

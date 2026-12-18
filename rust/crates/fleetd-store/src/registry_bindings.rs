@@ -1,5 +1,3 @@
-//! Explicit operator registry bindings (`registry-bindings.json`; `fleetd/startbindings.py`).
-//!
 //! Read once at startup: joins a proved `(project_id, repo_id)` to one registry key and existing
 //! physical directory. Absence yields an empty list; an invalid, non-private, or changed document
 //! refuses startup.
@@ -72,10 +70,6 @@ impl Binding {
     }
 }
 
-/// `startbindings.estate` (gen3 `startbindings.py:35-75`, task/11991): a release-selected estate home joins the Store's
-/// sole `(project_id, repo_id)` to the one canonical registry key whose physical directory is that home. `scope` is the
-/// Store's answer (`Some` only when it names exactly one project/repository); `registry` is the pair `registry.read`
-/// folds. Ambiguity refuses by gen3's own sentence instead of choosing a first row.
 pub fn estate(
     registry: &crate::registry_read::Registry,
     scope: Option<(String, String)>,
@@ -109,8 +103,6 @@ pub fn estate(
         return Err(reason("needs exactly one registry physical directory"));
     };
     let binding = Binding::new(project_id, repo_id, key, path)?;
-    // gen3's final stamp: the binding names the home the search began at (never a location re-taken from its own
-    // path), the home still resolves there, and the record still names it.
     if binding.location != location
         || Binding::location(&here).as_ref() != Some(&location)
         || !binding.check(&record)

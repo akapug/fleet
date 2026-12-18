@@ -80,8 +80,6 @@ impl<'a> ServerSelection<'a> {
             if catalog.insert(d.id, (d, false)).is_some() { return Err(Unsettled(DuplicateRule(d.id.into()))); }
         }
         let mut ids = Vec::with_capacity(order.len());
-        // Gen3 b0f0e5a84707, rungs/mod.rs: decide_chain -> hosted_ids ->
-        // run_hosted. Filter in judge.rungs order; do not phase-sort the batch.
         for &id in order {
             let (descriptor, seen) = catalog.get_mut(id).ok_or_else(|| Unknown(DescriptorMissing(id.into())))?;
             if *seen { return Err(Unsettled(DuplicateRule(id.into()))); }

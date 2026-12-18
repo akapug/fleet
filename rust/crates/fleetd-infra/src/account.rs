@@ -1,4 +1,4 @@
-//! Account home lookup through libc's reentrant passwd API (with the system's NSS configuration).
+//! Account home and login lookup through libc's reentrant passwd API (with the system's NSS / Open Directory configuration).
 
 use std::ffi::{CStr, CString, OsString};
 use std::io;
@@ -11,9 +11,13 @@ pub enum Account<'a> {
     Name(&'a str),
 }
 
-/// The account's home, or `None` when no such account exists. An NSS error is not a missing account.
+/// Look up one `passwd` entry via `getpwnam_r` / `getpwuid_r` and extract a field from the live entry while
+/// its backing buffer is valid.
 #[allow(unsafe_code)]
-pub fn home(account: Account<'_>) -> io::Result<Option<OsString>> {
+fn lookup_passwd<T>(
+    account: Account<'_>,
+    extract: impl FnOnce(&libc::passwd) -> io::Result<T>,
+) -> io::Result<Option<T>> {
     let name = match account {
         Account::Name(name) => Some(CString::new(name)?),
         Account::Uid(_) => None,
@@ -57,8 +61,17 @@ pub fn home(account: Account<'_>) -> io::Result<Option<OsString>> {
         if result.is_null() {
             return Ok(None);
         }
-        // SAFETY: a successful, non-null result points to the initialized entry.
-        let dir = unsafe { (*result).pw_dir };
+        // SAFETY: a successful, non-null result points to the initialized entry backed by `buf`.
+        let passwd = unsafe { &*result };
+        return extract(passwd).map(Some);
+    }
+}
+
+/// The account's home, or `None` when no such account exists. An NSS error is not a missing account.
+#[allow(unsafe_code)]
+pub fn home(account: Account<'_>) -> io::Result<Option<OsString>> {
+    lookup_passwd(account, |passwd| {
+        let dir = passwd.pw_dir;
         if dir.is_null() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -67,6 +80,39 @@ pub fn home(account: Account<'_>) -> io::Result<Option<OsString>> {
         }
         // SAFETY: pw_dir is a NUL-terminated string in buf, copied while the buffer is still live.
         let bytes = unsafe { CStr::from_ptr(dir) }.to_bytes();
-        return Ok(Some(OsString::from_vec(bytes.to_vec())));
+        Ok(OsString::from_vec(bytes.to_vec()))
+    })
+}
+
+/// The account's login name (`pw_name`) for `uid`, or `None` when no such account exists.
+/// Uses `getpwuid_r` so macOS Open Directory and Linux NSS accounts both resolve without `/etc/passwd` parsing.
+#[allow(unsafe_code)]
+pub fn login(uid: u32) -> io::Result<Option<String>> {
+    lookup_passwd(Account::Uid(uid), |passwd| {
+        let name = passwd.pw_name;
+        if name.is_null() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "passwd has no name field",
+            ));
+        }
+        // SAFETY: pw_name is a NUL-terminated string in buf, copied while the buffer is still live.
+        let bytes = unsafe { CStr::from_ptr(name) }.to_bytes();
+        let text = std::str::from_utf8(bytes)
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "passwd name is not UTF-8"))?;
+        Ok(text.to_owned())
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn login_resolves_current_uid() {
+        let uid = crate::fs::current_uid();
+        let got = login(uid).expect("getpwuid_r for current uid must not fail");
+        let name = got.expect("current uid must have a passwd login");
+        assert!(!name.is_empty(), "login name must be non-empty");
     }
 }

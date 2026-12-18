@@ -1,6 +1,3 @@
-//! Native multi-listener wall-hold HTTP relay (`fleet-wallfront`), ported from gen3
-//! `fleetd/seats/wallhold.py`, `fleetd/seats/wallfront.py`, and `fleetd/seats/wallreset.py`.
-//!
 //! One Rust process serves N `front.route.owner.json` loopback listeners (`127.0.0.1:<port>` ->
 //! `127.0.0.1:<upstream_port>`), holding dated quota walls across restarts via `<route>.hold.json`,
 //! coordinating freeze custody under `<global>/.state/<freeze_record_dir>/<seat>.json`, serving
@@ -58,11 +55,6 @@ impl FrontSpec {
     fn max_wait_s(&self) -> f64 { self.s_f64("proxy.freeze_max_seconds", 3900.0).max(0.0) }
     fn request_max_bytes(&self) -> usize { self.s_usize("proxy.freeze_request_max_bytes", 67_108_864) }
     fn reprobe_s(&self) -> f64 { self.s_f64("proxy.freeze_reprobe_s", 300.0).max(0.0) }
-    /// gen3 `wallhold.settled` floats `proxy.freeze_front_follow_settle_s` on every follow check
-    /// (wallhold.py:91-94, reached through `wallfront.py` `follow_due`): the seconds the live link
-    /// (`<seats.artifact_root>/front`) must be quiet after it last changed before this front re-execs
-    /// onto it, each front then waiting its own stable share of `proxy.freeze_front_follow_spread_s`.
-    /// A value that is no number kills that read, so it reads as `Err` instead of a guess.
     fn follow_settle_s(&self) -> Result<f64, String> {
         match self.settings.get("proxy.freeze_front_follow_settle_s") {
             None => Ok(600.0), // the catalog ships 600
@@ -70,7 +62,6 @@ impl FrontSpec {
         }
     }
     pub fn freeze_record_dir(&self) -> String { self.s_str("proxy.freeze_record_dir", FREEZE_RECORD_DIR) }
-    /// The freezer's settings: the spec's own map over `settings.json` and gen3's defaults.
     pub fn knobs(&self) -> crate::freezer::Knobs {
         let file = crate::duty::read_settings_map(&self.global_dir()).unwrap_or_default();
         crate::freezer::Knobs::of(&self.global_dir(), &|k| self.settings.get(k).or_else(|| file.get(k)).cloned())
@@ -173,7 +164,6 @@ pub struct ReloadReport {
 /// Persisted hold file path alongside `route` (`<route>.hold.json`).
 pub fn hold_path_for(route: &Path) -> PathBuf { PathBuf::from(format!("{}.hold.json", route.display())) }
 
-/// Read `<route>.hold.json` with gen3 `wallhold.saved_hold` fail-closed validation.
 pub fn saved_hold(path: &Path) -> Result<Option<HoldRecord>, String> {
     let bytes = match read_regular(path) {
         Ok(b) => b,
@@ -203,9 +193,6 @@ pub fn save_hold(path: &Path, hold: &HoldRecord) -> Result<(), String> {
     replace_atomic(path, &bytes, ReplaceOptions { mode: 0o600 }).map_err(|e| format!("hold write: {e}"))
 }
 
-// -------------------------------------------------------------------------------------------------
-// Quota wall parser — gen3 `fleetd/seats/wallreset.py` `wall_of` + `health::dated_wait` fallback.
-// -------------------------------------------------------------------------------------------------
 
 fn parse_duration_s(raw: &str) -> Option<f64> {
     let s = raw.trim();
@@ -274,7 +261,6 @@ fn find_vendor_reset_s(said: &str) -> Option<f64> {
     None
 }
 
-/// Port of gen3 `wallreset.wall_of(text, observed_at)` with key-gate `dated_wait` and vendor daily-wall fallback.
 pub fn wall_of(text: &str, observed_at: f64) -> Option<ParsedWall> { wall_of_in_zone(text, observed_at, None) }
 
 fn wall_of_in_zone(text: &str, observed_at: f64, zone: Option<&str>) -> Option<ParsedWall> {
@@ -331,7 +317,6 @@ pub trait Freezer: Send + Sync {
     fn thaw(&self, spec: &FrontSpec, now: f64) -> Result<bool, String>;
 }
 
-/// The wall front's note to the seat it froze (gen3 wallhold.py:233-238).
 const WALL_NOTE: crate::notes::Ask<'static> = crate::notes::Ask {
     by: "fleet's wall-hold front",
     asked: "to hold you at the dated quota wall a request of yours met",
@@ -454,10 +439,14 @@ fn is_hop_header(name: &str) -> bool {
         "connection" | "keep-alive" | "proxy-authenticate" | "proxy-authorization" | "te" | "trailer" | "transfer-encoding" | "upgrade" | "host" | "content-length")
 }
 
-fn read_line_bounded(reader: &mut BufReader<TcpStream>, max_len: usize) -> io::Result<String> {
+fn read_line_bounded<R: BufRead>(reader: &mut R, max_len: usize) -> io::Result<String> {
     let (mut buf, mut total) = (Vec::new(), 0usize);
     loop {
-        let avail = reader.fill_buf()?;
+        let avail = match reader.fill_buf() {
+            Ok(b) => b,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        };
         if avail.is_empty() { break; }
         let (take, done) = avail.iter().position(|&b| b == b'\n').map_or((avail.len(), false), |nl| (nl + 1, true));
         total += take;
@@ -572,7 +561,7 @@ fn read_upstream_body(reader: &mut BufReader<TcpStream>, is_chunked: bool, conte
     Ok(buf)
 }
 
-fn stream_chunked_to_client(reader: &mut BufReader<TcpStream>, client: &mut TcpStream) -> io::Result<()> {
+fn stream_chunked_to_client<R: BufRead, W: Write>(reader: &mut R, client: &mut W) -> io::Result<()> {
     let mut scratch = vec![0u8; 16_384];
     loop {
         let line = read_line_bounded(reader, MAX_HEADER_BYTES)?;
@@ -581,7 +570,11 @@ fn stream_chunked_to_client(reader: &mut BufReader<TcpStream>, client: &mut TcpS
         if rem == 0 { break; }
         while rem > 0 {
             let cap = scratch.len();
-            let n = reader.read(&mut scratch[..rem.min(cap)])?;
+            let n = match reader.read(&mut scratch[..rem.min(cap)]) {
+                Ok(n) => n,
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(e),
+            };
             if n == 0 { return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "truncated upstream chunk")); }
             client.write_all(&scratch[..n])?;
             client.flush()?;
@@ -589,6 +582,24 @@ fn stream_chunked_to_client(reader: &mut BufReader<TcpStream>, client: &mut TcpS
         }
         let mut crlf = [0u8; 2];
         reader.read_exact(&mut crlf)?;
+    }
+    Ok(())
+}
+
+fn relay_body<R: Read, W: Write>(reader: &mut R, client: &mut W, mut remaining: Option<u64>) -> io::Result<()> {
+    let mut buf = vec![0u8; 16_384];
+    loop {
+        let want = remaining.map_or(buf.len(), |r| (r as usize).min(buf.len()));
+        if want == 0 { break; }
+        let n = match reader.read(&mut buf[..want]) {
+            Ok(n) => n,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        };
+        if n == 0 { break; }
+        client.write_all(&buf[..n])?;
+        client.flush()?;
+        if let Some(ref mut r) = remaining { *r = r.saturating_sub(n as u64); }
     }
     Ok(())
 }
@@ -614,24 +625,11 @@ fn write_upstream_answer(client: &mut TcpStream, method: &str, answer: UpstreamA
             client.flush()?;
             if method == "HEAD" || (100..200).contains(&status) || status == 204 || status == 304 { return Ok(()); }
             if is_chunked { return stream_chunked_to_client(&mut reader, client); }
-            let (mut buf, mut remaining) = (vec![0u8; 16_384], content_length);
-            loop {
-                let want = remaining.map_or(buf.len(), |r| (r as usize).min(buf.len()));
-                if want == 0 { break; }
-                let n = reader.read(&mut buf[..want])?;
-                if n == 0 { break; }
-                client.write_all(&buf[..n])?;
-                client.flush()?;
-                if let Some(ref mut r) = remaining { *r = r.saturating_sub(n as u64); }
-            }
-            Ok(())
+            relay_body(&mut reader, client, content_length)
         }
     }
 }
 
-// -------------------------------------------------------------------------------------------------
-// Guarded continue-on-reset seams (gen3 `wallhold.py:880-928` + `wallpark.py` `type_continue` / lead page).
-// -------------------------------------------------------------------------------------------------
 
 pub trait ContinueWaker: Send + Sync {
     fn resume(&self, spec: &FrontSpec, line: &str, key: &str, now: f64) -> Result<Option<(String, String)>, String>;
@@ -650,7 +648,6 @@ impl<F: Fn(&FrontSpec, &str, &str, &str) -> Result<(), String> + Send + Sync> Le
     fn deliver(&self, spec: &FrontSpec, to: &str, text: &str, key: &str) -> Result<(), String> { (self.0)(spec, to, text, key) }
 }
 
-/// Native Gen5 pane waker backed by `SeatsDuty` (`panewake::continue_pane` + per-seat typed-row ledger).
 pub struct NativeContinueWaker;
 
 impl ContinueWaker for NativeContinueWaker {
@@ -1111,6 +1108,7 @@ impl WallfrontManager {
                         let f = Arc::clone(&front_bg);
                         thread::spawn(move || f.handle_connection(stream));
                     }
+                    Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
                     Err(e) if e.kind() == io::ErrorKind::WouldBlock => thread::sleep(Duration::from_millis(10)),
                     Err(_) => break,
                 }
@@ -1277,8 +1275,6 @@ pub fn validate_specs(spec_paths: &[PathBuf]) -> Result<Vec<ValidatedSpec>, Vec<
             None
         };
         if let Some(why) = bad { errs.push((path.clone(), why)); continue; }
-        // gen3's follow read floats this setting on every check (wallhold.py `settled`); a spec whose
-        // settle is no number is refused here instead of served with a follow wait it could never read.
         if let Err(why) = spec.follow_settle_s() { errs.push((path.clone(), why)); continue; }
         let held = match saved_hold(&hold_path_for(&spec.route)) {
             Ok(h) => h.is_some(),
@@ -1348,10 +1344,6 @@ pub mod cli {
         if check_only {
             return match validate_specs(&collect(&specs, &seats_dir)) {
                 Ok(valid) if valid.is_empty() => {
-                    // FAIL CLOSED ON A GREEN THAT CHECKED NOTHING. `discover_specs` answers Ok(empty) for a seats dir that
-                    // is ABSENT, so a typo'd `--seats-dir` used to print `ok: true, count: 0` and exit 0: a preflight that
-                    // validated no spec at all reads exactly like a preflight that validated everything. A cutover script
-                    // runs this before it stops a live unit, so a silent green here is the shape that takes seats down.
                     let _ = writeln!(err, "wallfront: --check validated 0 specs; a check that checked nothing does not pass");
                     1
                 }
@@ -1427,5 +1419,73 @@ mod hardening_tests {
         };
         let timeout_s = spec.upstream_timeout_s();
         assert!(Duration::try_from_secs_f64(timeout_s).is_ok(), "upstream_timeout_s must fit Duration: {timeout_s}");
+    }
+
+    struct EintrOnceReader {
+        interrupted: bool,
+        rest: &'static [u8],
+        pos: usize,
+    }
+
+    impl EintrOnceReader {
+        fn new(rest: &'static [u8]) -> Self {
+            Self { interrupted: false, rest, pos: 0 }
+        }
+    }
+
+    impl Read for EintrOnceReader {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            if !self.interrupted {
+                self.interrupted = true;
+                return Err(io::Error::from(io::ErrorKind::Interrupted));
+            }
+            let avail = &self.rest[self.pos..];
+            let n = avail.len().min(buf.len());
+            buf[..n].copy_from_slice(&avail[..n]);
+            self.pos += n;
+            Ok(n)
+        }
+    }
+
+    struct ChunkStepReader {
+        step: usize,
+    }
+
+    impl Read for ChunkStepReader {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            let chunk: &[u8] = match self.step {
+                0 => { self.step = 1; b"5\r\n" }
+                1 => { self.step = 2; return Err(io::Error::from(io::ErrorKind::Interrupted)); }
+                2 => { self.step = 3; b"hello" }
+                3 => { self.step = 4; b"\r\n0\r\n" }
+                _ => return Ok(0),
+            };
+            let n = chunk.len().min(buf.len());
+            buf[..n].copy_from_slice(&chunk[..n]);
+            Ok(n)
+        }
+    }
+
+    #[test]
+    fn read_line_bounded_retries_eintr() {
+        let mut reader = BufReader::new(EintrOnceReader::new(b"HTTP/1.1 200 OK\r\n"));
+        let line = read_line_bounded(&mut reader, 1024).expect("read_line_bounded must retry EINTR");
+        assert_eq!(line, "HTTP/1.1 200 OK\r\n");
+    }
+
+    #[test]
+    fn stream_chunked_to_client_retries_eintr() {
+        let mut reader = BufReader::with_capacity(3, ChunkStepReader { step: 0 });
+        let mut out = Vec::new();
+        stream_chunked_to_client(&mut reader, &mut out).expect("chunked relay must retry EINTR");
+        assert_eq!(out, b"hello");
+    }
+
+    #[test]
+    fn relay_body_retries_eintr() {
+        let mut reader = EintrOnceReader::new(b"payload");
+        let mut out = Vec::new();
+        relay_body(&mut reader, &mut out, Some(7)).expect("body relay must retry EINTR");
+        assert_eq!(out, b"payload");
     }
 }

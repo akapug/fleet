@@ -1,6 +1,3 @@
-//! Default-off switch census over the shipped `fleet` and `fab` settings catalogs against live values
-//! (gen3 `fleetd/defaultoff.py` `is_falsy`, `record_error`, `overdue`, `still_off` and `stack.py` `default_off_items`).
-//!
 //! Reads the process-cached shipped catalogs (`Catalog::cached_fleet` / `Catalog::cached_fab`, zero re-parse per look)
 //! and checks every falsy default against its record and live setting override (via `SettingsDuty::fold`).
 
@@ -18,8 +15,6 @@ const OWED: &str = "OWED";
 const OWED_BY: &str = "2026-11-18";
 const SWEEP_BY: &str = "2026-12-03";
 
-/// Records whose `until` stood more than a week past 2026-11-26 when the leash landed; the census names each from
-/// `SWEEP_BY` if still off while carrying its grandfathered `until`.
 const UNTIL_GRANDFATHERED: [(&str, &str); 50] = [
     ("alive.statusline", "2026-12-15"),
     ("away.ending_enforced", "2026-12-15"),
@@ -188,7 +183,6 @@ fn is_not_a_switch(entry: &Value) -> bool {
         .is_some_and(|s| !s.trim().is_empty())
 }
 
-/// Shape check for a default-off record (gen3 `record_error(..., tree=None)`).
 pub fn record_error(key: &str, entry: &Value) -> Option<String> {
     if !matches!(entry, Value::Object(_)) {
         return Some(format!("{key} has no record"));
@@ -372,12 +366,11 @@ mod tests {
                     "trash.reap_apply": {
                         "type": "bool", "default": false,
                         "off_because": "dry run", "off_class": "deliberate",
-                        "flip_row": "task/12364", "until": "2026-12-15", "on_test": "tests/a.py"
+                        "flip_row": "task/22364", "until": "2026-12-15", "on_test": "tests/a.py"
                     }
                 }
             }"#,
         );
-        // 2026-12-13T12:00:00Z = 1797163200
         let now_s = 1_797_163_200.0;
         let live = |_prod: &str, key: &str| match key {
             "e.past_flipped_on" => Some(Value::Bool(true)),
@@ -399,7 +392,7 @@ mod tests {
                 ("f.choice_off", "owner since 2026-12-01 (task/103)"),
                 (
                     "trash.reap_apply",
-                    "deliberate since 2026-12-03 (task/12364), grandfathered until 2026-12-15"
+                    "deliberate since 2026-12-03 (task/22364), grandfathered until 2026-12-15"
                 ),
             ]
         );
@@ -421,7 +414,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         let global = dir.join("_global");
         std::fs::create_dir_all(&global).unwrap();
-        let now_s = 1_797_163_200.0; // 2026-12-13T12:00:00Z
+        let now_s = 1_797_163_200.0;
         let duty_off = SettingsDuty::with_homes(&global, None);
         let before = evaluate_shipped(&duty_off, now_s).unwrap();
         assert!(before.switches >= 150, "expected shipped switches: {}", before.switches);

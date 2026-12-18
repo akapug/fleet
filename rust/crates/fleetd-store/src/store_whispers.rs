@@ -1,13 +1,3 @@
-//! Gen3 `fleetd/hooks/store/whispers.py` + the read half of `fleetd/hooks/firelog.py`:
-//! `fleet store whispers [--stats] [--seat S] [--hours N] [--json]` — what each seat's turns
-//! fired and withheld, off the live fire log at `inject.fire_log_dir`.
-//!
-//! Restores gen3 `firelog._HELD`: each log file is held in an in-process bounded incremental
-//! cache keyed by path and `(dev, ino)` + `size` + `mtime` so a read at rest reads 0 bytes and
-//! parses 0 lines, an append seeks to the last newline boundary and parses only new lines, and
-//! rotation/truncation/symlink replacement evicts and re-reads cleanly. `.jsonl.1` rotation files
-//! are read before their live file, exactly as `_logs` orders them, and a file whose mtime
-//! precedes the window is skipped unread (and evicted from `_HELD`).
 
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, HashMap};
@@ -62,9 +52,7 @@ fn log_dir(state_root: &Path, settings: &SettingsEngine, now: f64) -> PathBuf {
     )))
 }
 
-/// `firelog._logs(since, seat_key)`: [(seat key, [paths])] — each seat's `.jsonl.1` then `.jsonl`,
-/// files last written before `since` skipped unread. A `*.jsonl.1` file is NOT a seat log
-/// (it ends `.1`, not `.jsonl`), matching gen3's `name.endswith(".jsonl")` filter.
+/// `firelog._logs(since, seat_key)`: [(seat key, [paths])] — each seat's `.jsonl.1` then `.jsonl`, files last written before `since` skipped unread.
 fn log_files(dir: &Path, since: f64, seat_key_want: Option<&str>) -> Vec<(String, Vec<PathBuf>)> {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return Vec::new();
@@ -281,7 +269,6 @@ fn read_held_file(path: &Path, since: f64, out: &mut Vec<Row>, metrics: &mut Rea
             next_resume
         };
 
-        // fail-open-allow: gen3 firelog.read skips an unreadable seat file (except OSError: continue)
         let Ok(mut file) = fleetd_infra::fs::open_no_follow(path, OpenOptions::new().read(true), true) else {
             evict_path(path);
             return;
@@ -372,9 +359,7 @@ fn read_held_file(path: &Path, since: f64, out: &mut Vec<Row>, metrics: &mut Rea
     }
 }
 
-/// `firelog.read(since, seat)`: `{seat: [line, ...]}` for lines at/after `since`, oldest first,
-/// each seat's rotation before its live file. `seat` is the raw --seat value (gen3 passes it
-/// through `seat_key` inside `_logs`).
+/// `firelog.read(since, seat)`: `{seat: [line,...]}` for lines at/after `since`, oldest first, each seat's rotation before its live file.
 fn read_log(dir: &Path, since: f64, seat: Option<&str>) -> BTreeMap<String, Vec<Row>> {
     read_log_measured(dir, since, seat).0
 }
@@ -559,7 +544,6 @@ fn p95(values: &[usize]) -> Option<usize> {
     }
     let mut s = values.to_vec();
     s.sort_unstable();
-    // gen3 `s[max(0, ceil(len*95/100) - 1)]`.
     let idx = (s.len() * 95).div_ceil(100).saturating_sub(1);
     Some(s[idx.min(s.len() - 1)])
 }

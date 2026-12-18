@@ -1,6 +1,3 @@
-// fleetd/hooks/rungs/fable_spawn.py as a hosted rule: a spawn that NAMES the Fable model is refused while
-// `capacity.fable_lanes_allowed` is false.
-//
 // Ported by hand, line for line: the whole decision is the rung's own (the model field, the Workflow script's option
 // lexer, the structural walk of `args`). Its one read of the world is the setting, which `usageread._fable_allowed` reads
 // as `setting(...) is True`; the payload fields are `payload` facts, asked where Python reads them.

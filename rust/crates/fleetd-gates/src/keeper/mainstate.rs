@@ -1,26 +1,13 @@
-//! The keeper's current-main contract (gen3 land/mainstate.py at a8e73dcfbc): what one publication of the trunk keeper's
-//! record (`.state/trunk-keeper.json`, its `judged` row) says about main, and how fresh it is. No journal, file or process
-//! read here; every reader of the record grades it through this one owner, so one verdict reads one colour everywhere.
-//!
-//! Ported: `timestamp`, `age`, `freshness` (with fleetd/staleage.py `bounds`, `age` and `parenthetical`),
-//! `incremental_valid`, `slow`, `red_pressure`, `view` and `charge` (`charged` is `JudgedRow::charged`). Not ported here:
-//! `verdict_id`, `ledger_charge`,
-//! `publication_order` and `release_proposal` (the verdict ledger's backfill, the publisher's own frontier and the release
-//! follow's proposal are their readers', none of them a resident watch's).
 
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, BTreeSet};
 
-/// gen3 GREEN_WORDS.
 const GREEN_WORDS: [&str; 2] = ["PASS", "NO NEW RED"];
-/// gen3 BOUNDS: the three fab settings every reader grades a verdict's freshness by.
 pub const STALE_S: &str = "tasks.trunk_keeper.verdict_stale_s";
 pub const BROKEN_S: &str = "tasks.trunk_keeper.verdict_broken_s";
 pub const UNJUDGED_MAX: &str = "tasks.trunk_keeper.unjudged_lands_max";
-/// gen3 SLOW_FACTOR.
 const SLOW_FACTOR: f64 = 0.7;
 
-/// gen3 `timestamp`: a finite positive number (a bool is not one).
 pub fn timestamp(v: Option<&Value>) -> bool {
     v.and_then(Value::as_f64).is_some_and(|t| t.is_finite() && t > 0.0) && !v.is_some_and(Value::is_boolean)
 }
@@ -33,7 +20,6 @@ fn is_sha(v: Option<&Value>) -> bool {
     v.and_then(Value::as_str).is_some_and(|s| s.len() == 40 && s.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)))
 }
 
-/// gen3 `_names`: a list of distinct non-empty strings.
 fn names(v: Option<&Value>) -> Option<Vec<&str>> {
     let list: Vec<&str> = v?.as_array()?.iter().map(|x| x.as_str().filter(|s| !s.is_empty())).collect::<Option<_>>()?;
     (list.iter().collect::<BTreeSet<_>>().len() == list.len()).then_some(list)
@@ -43,14 +29,11 @@ fn set<'a>(v: &[&'a str]) -> BTreeSet<&'a str> {
     v.iter().copied().collect()
 }
 
-/// gen3 `age`: seconds since the keeper published `judged` (`published_at`, else `at`), None when that does not read or
-/// is stamped in the future.
 pub fn age(judged: &Value, now: f64) -> Option<f64> {
     let at = ts(judged.get("published_at")).or_else(|| ts(judged.get("at")))?;
     (now.is_finite() && now > 0.0 && at <= now).then_some(now - at)
 }
 
-/// fleetd/staleage.py `bounds`: (warn, page) in seconds, refusing a pair that cannot order an age.
 fn age_bounds(warn: Option<&Value>, page: Option<&Value>) -> Result<(f64, f64), String> {
     let secs = |v: Option<&Value>, name: &str| match v {
         Some(Value::Number(n)) if n.as_f64().is_some_and(|x| x.is_finite() && x >= 0.0) => Ok(n.as_f64().unwrap_or(0.0)),
@@ -71,8 +54,6 @@ pub enum Lands {
     Unread(String),
 }
 
-/// gen3 `freshness`'s answer: `state` ("fresh", "stale", "broken" or "unknown"), the verdict's age when it reads, the
-/// lands count a caller graded by (None for one that does not grade lands, or whose count did not read), and why.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Fresh {
     pub state: &'static str,
@@ -81,7 +62,6 @@ pub struct Fresh {
     pub why: Option<String>,
 }
 
-/// gen3 `freshness` (clock `verdict`, no in-flight grace).
 pub fn freshness(judged: &Value, now: f64, bounds: Option<&Map<String, Value>>, lands: &Lands) -> Fresh {
     let counted = match lands {
         Lands::Count(n) => Some(*n),
@@ -115,8 +95,6 @@ pub fn freshness(judged: &Value, now: f64, bounds: Option<&Map<String, Value>>, 
     Fresh { state, age_s: Some(age_s), lands: counted, why }
 }
 
-/// gen3 `_in_flight`: the keeper's record shows a pass that may stand in for a verdict going stale (the red cap's grace,
-/// `freshness(..., grace=True)`): started at or after it, judging another tip, and still inside its own `bound_s`.
 pub fn in_flight(running: Option<&Value>, judged_sha: Option<&str>, verdict_at: f64, now: f64) -> bool {
     let Some(r) = running.filter(|r| r.is_object()) else { return false };
     let (at, bound) = (r.get("at"), r.get("bound_s"));
@@ -127,8 +105,6 @@ pub fn in_flight(running: Option<&Value>, judged_sha: Option<&str>, verdict_at: 
         && at.and_then(Value::as_f64).is_some_and(|a| (verdict_at..=now).contains(&a) && now - a <= bound.and_then(Value::as_f64).unwrap_or(0.0))
 }
 
-/// fleetd/staleage.py `parenthetical` over a `freshness` answer: the words inside a stale reading's own parentheses,
-/// `23m old, 17 land(s) unjudged`, or why its age does not read.
 pub fn parenthetical(fact: &Fresh) -> String {
     let Some(age_s) = fact.age_s else {
         return fact.why.clone().filter(|w| !w.is_empty()).unwrap_or_else(|| "its age does not read".into());
@@ -142,10 +118,6 @@ pub fn parenthetical(fact: &Fresh) -> String {
     said
 }
 
-/// gen3 `charge` (litany #24): (red, unread) one publication charges, from the publication itself. A red confirmed only
-/// under load (`red_pressure` `pressured`, task/12680) charges as unread beside the modules left unread; a readable
-/// whole-suite green (or its incremental twin with a complete proof) charges nothing; anything else, and a publication
-/// that does not read, charges gen3's UNREAD_CHARGE (one unread).
 pub fn charge(judged: Option<&Value>) -> (u64, u64) {
     const UNREAD_CHARGE: (u64, u64) = (0, 1);
     let null = Value::Null;
@@ -167,7 +139,6 @@ pub fn charge(judged: Option<&Value>) -> (u64, u64) {
     UNREAD_CHARGE
 }
 
-/// gen3 `incremental_valid`: a complete composed-coverage witness.
 pub fn incremental_valid(proof: &Value) -> bool {
     let part = |k: &str| proof.get(k).filter(|v| v.is_object());
     let (Some(prior), Some(rerun), Some(cleared), Some(recovered)) = (part("prior"), part("rerun"), part("cleared"), part("recovered")) else {
@@ -215,14 +186,12 @@ fn speed(row: Option<&Value>) -> Option<f64> {
     row.filter(|r| r.is_object()).and_then(|r| r.get("speed")).filter(|s| s.is_number()).and_then(Value::as_f64)
 }
 
-/// gen3 `slow`: is `host` far slower than the fastest node of this `node_load` reading other than `raw`?
 pub fn slow(load: &Map<String, Value>, host: Option<&str>, raw: Option<&str>) -> bool {
     let mine = host.and_then(|h| speed(load.get(h)));
     let best = load.iter().filter(|(h, _)| Some(h.as_str()) != raw).filter_map(|(_, r)| speed(Some(r))).reduce(f64::max);
     matches!((mine, best), (Some(m), Some(b)) if m < SLOW_FACTOR * b)
 }
 
-/// gen3 `red_pressure`: each confirmed red bucketed by the load its confirm host was observed under.
 pub fn red_pressure(d: &Value) -> BTreeMap<&'static str, Vec<String>> {
     let empty = Map::new();
     let obj = |k: &str| d.get(k).and_then(Value::as_object);
@@ -252,7 +221,6 @@ pub fn red_pressure(d: &Value) -> BTreeMap<&'static str, Vec<String>> {
     out
 }
 
-/// gen3 `_incomplete`: 'incomplete keeper publication' when a field of the publication or its `main_order` is missing.
 fn incomplete(d: &Value) -> bool {
     let lists_ok = ["red", "unread", "new"].iter().all(|k| names(d.get(*k)).is_some());
     let head_ok = is_sha(d.get("sha"))
@@ -277,7 +245,6 @@ fn incomplete(d: &Value) -> bool {
         || !frontier.contains(&d["sha"].as_str().unwrap_or(""))
 }
 
-/// gen3 `_forked`: why a complete publication's judged ancestry is not one line, or None.
 fn forked(d: &Value) -> Option<String> {
     let order = &d["main_order"];
     if let Some(why) = order.get("why").and_then(Value::as_str) {
@@ -292,8 +259,6 @@ fn sorted(v: &Value) -> Vec<String> {
     out
 }
 
-/// gen3 `view`: a compact complete current fact; malformed input fails closed (UNKNOWN). `at` is the observation time of a
-/// missing or malformed record; `main_tip`, when given and not the judged tip, makes the fact stale.
 pub fn view(judged: Option<&Value>, at: Option<f64>, main_tip: Option<&str>) -> Map<String, Value> {
     let null = Value::Null;
     let d = judged.filter(|j| j.is_object()).unwrap_or(&null);
@@ -344,7 +309,6 @@ pub fn view(judged: Option<&Value>, at: Option<f64>, main_tip: Option<&str>) -> 
     row_map(complete(d, row))
 }
 
-/// gen3 `_complete`: `view`'s answer for a readable publication with nothing unread and no red confirmed only under load.
 fn complete(d: &Value, mut row: Value) -> Value {
     let incremental = d.get("incremental").filter(|v| !v.is_null());
     if incremental.is_some_and(|p| !incremental_valid(p)) {

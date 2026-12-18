@@ -1,6 +1,3 @@
-//! Read existing compute bindings without importing dispatch or onboarding (`fabd/routeread.py`).
-//!
-//! Gen3 source: `fabd/routeread.py` at `4eb323f0e9` (113 lines).
 
 use std::fs;
 use std::path::{Path, PathBuf};

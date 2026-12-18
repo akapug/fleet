@@ -1,14 +1,3 @@
-//! `fab task mirror`: one pass that settles the follow records a harness task list filed (gen3 fleetd/taskmirror.py).
-//!
-//! It FILES NOTHING (gen 1's own ruling, fleet/452). What is left is the status leg, one way: every open record whose refs
-//! name a harness item (`harness:<config home's basename>/<session>/<task id>`) is read against that item's own file, and
-//! a record whose item finished (completed, deleted, cancelled, canceled, done) and which nobody touched since it was
-//! filed (still `open`, still its first revision) is CLOSED through the record's normal close (`goals::close`), the
-//! reason naming the source. A touched record stays open and is counted; pending, live, gone and unreadable items act on
-//! nothing, and an unreadable file is REPORTED, never skipped. The harness lists are read-only inputs under each config
-//! home `task_mirror.homes` names (glob patterns; `~` the user's home, `{fleet_home}` the fleet home), never the
-//! process environment. `--apply` writes, at most `task_mirror.write_cap` closes a pass; the plain form decides and
-//! writes nothing. Its timer was retired 12-02 (`--ensure-timer` says so).
 
 use crate::argv::{take, Arity, Flag};
 use crate::goals::{self, Stop};
@@ -35,14 +24,12 @@ const FLAGS: [Flag; 4] = [
     Flag("--dry-run", "dry", Arity::Switch),
 ];
 
-/// Whether a `cli.run` call writes: `task mirror` that is no help and no --dry-run (gen3 ops.py WRITES and writes()).
 pub fn writes(words: &[String]) -> bool {
     words.len() >= 2 && words[0] == "task" && words[1] == "mirror" && !crate::argv::asks_help(words)
         && !words.iter().any(|w| w == "--dry-run")
 }
 
-/// The verb: `fab task mirror [--apply] [--json] [--ensure-timer]`, words after `task mirror`. A help ask answers the
-/// usage (gen3 ops.py task_verb).
+/// The verb: `fab task mirror [--apply] [--json] [--ensure-timer]`, words after `task mirror`.
 pub fn command(t: &Tasks, st: &Settings, args: &[String]) -> CliAnswer {
     if crate::argv::asks_help(args) {
         return CliAnswer::out(0, USAGE.split('\n').map(str::to_owned).collect());
@@ -81,7 +68,6 @@ pub fn command(t: &Tasks, st: &Settings, args: &[String]) -> CliAnswer {
     CliAnswer::out(rc, render(&report, apply))
 }
 
-/// gen3 sweep: count what the harness lists hold, then settle every mirrored record -> the report.
 fn sweep(r: &mut Record, st: &Settings, fleet_home: &Path, apply: bool) -> Value {
     let (mut homes, mut sessions, mut seen, mut unreadable) = (0u64, 0u64, 0u64, Vec::new());
     let mut sources = BTreeMap::new();
@@ -101,8 +87,6 @@ fn sweep(r: &mut Record, st: &Settings, fleet_home: &Path, apply: bool) -> Value
            "unfiled": unfiled, "finished": finished})
 }
 
-/// gen3 settle: close every open mirrored record whose source item finished -> its report. A key no walk saw is a
-/// source that is gone: unknown is not done. The close is decided against the row the record holds under its lock.
 fn settle(r: &mut Record, sources: &BTreeMap<String, String>, apply: bool, cap: u64) -> Value {
     let (mut closed, mut kept, mut refused) = (Vec::new(), Vec::new(), Vec::new());
     let (mut live, mut vanished, mut deferred, mut writes) = (0u64, 0u64, 0u64, 0u64);
@@ -150,7 +134,6 @@ fn settle(r: &mut Record, sources: &BTreeMap<String, String>, apply: bool, cap: 
            "write_cap": cap})
 }
 
-/// gen3 render: the human report.
 fn render(report: &Value, apply: bool) -> Vec<String> {
     let fin = &report["finished"];
     let n = |v: &Value| v.as_u64().unwrap_or(0);
@@ -212,7 +195,6 @@ fn plain(v: &Value) -> String {
     }
 }
 
-/// gen3 config_homes: every config home whose `tasks/` tree this pass reads, each by real path once.
 fn config_homes(st: &Settings, fleet_home: &Path) -> Vec<PathBuf> {
     let user = std::env::var_os("HOME").map(PathBuf::from);
     let (mut out, mut seen) = (Vec::new(), BTreeSet::new());
@@ -242,8 +224,6 @@ struct Home {
     seen: u64,
 }
 
-/// gen3 read_home: ({key: status}, unreadable paths, sessions, items seen) for one config home, id-sorted. A file that
-/// does not parse is handed back, never skipped.
 fn read_home(home: &Path) -> Home {
     let mut got = Home { sources: BTreeMap::new(), bad: Vec::new(), sessions: 0, seen: 0 };
     let root = home.join(TASKS);
@@ -279,12 +259,9 @@ fn sorted_names(dir: &Path) -> Vec<String> {
     names
 }
 
-/// One harness item, read as gen3's pk.open_regular reads it: through its links to a regular file, never blocking on
-/// anything else. None for a file that is not one, does not read, or is not JSON.
 fn read_item(path: &Path) -> Option<Value> {
     const MAX_ITEM_BYTES: u64 = 4 << 20;
     let real = std::fs::canonicalize(path).ok()?;
-    // fail-open-allow: gen3 taskmirror.py:126-129 catches (OSError, ValueError) and appends the path to bad; None here reaches read_home's `got.bad.push(path)`, so an unreadable item is named, never silently dropped
     let (bytes, _) = fleetd_infra::fs::read_no_follow(&real, MAX_ITEM_BYTES, false).ok()?;
     let text = String::from_utf8(bytes).ok()?;
     serde_json::from_str(&text).ok()

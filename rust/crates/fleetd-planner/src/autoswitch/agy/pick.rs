@@ -1,8 +1,3 @@
-//! Which login an agy seat that stands at no wall runs on (task/13915). Every registry home holds its own login and all their
-//! weeks are one budget, so the seat goes where the week left per day until that login's reset is clearly higher, and a
-//! login that resets sooner goes first once the seat's measured pace only just uses it up in time. The plain rate alone came
-//! back too late: at 8%/day it left 9.9% of a 14.7% remainder to lapse, and it turned back and forth as the rates crossed.
-//!
 //! The move is the wall's own (`super::switch`): recipe by compare-and-swap, shared store, relaunch on the same
 //! conversation, undone on a failure. Unlike the wall's, it stops the seat only if its turn still reads ended at the stop: a
 //! turn that starts while the move is prepared is left to run. Orca's selection is never turned for it, and no token is read.
@@ -132,8 +127,8 @@ pub(super) fn pick(p: &mut Pass, accts: &[Account], seat: &Seat, metered: bool, 
     if finishing && held["home"].as_str() == Some(&seat.on.home.name) && cur.left > 0.0 {
         return hold(format!("it was moved here to use this login up before {}", rule::short(Some(cur.reset))));
     }
-    // A seat that works is not moved, and no login is read for it: it is judged on the meter's record alone, so each pass
-    // still says which login it should be on and why (12-16: a seat busy at every pass never heard it).
+    // A seat that works is not moved, and no login is read for it: it is judged on the meter's record alone, so each
+    // pass still says which login it should be on and why.
     let works = hold_after_proof(p, seat.name);
     let terms = terms_of(p);
     let mut lines = Vec::new();

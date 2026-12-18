@@ -9,6 +9,7 @@ use fleetd_chat::rows::read_checked;
 use fleetd_chat::store::ChatStore;
 use fleetd_infra::crypto::{hex_encode, sha256};
 use fleetd_infra::time::UtcTimestamp;
+use fleetd_store::settings::{rungs::RUNGS_KEY, val};
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fs;
@@ -211,7 +212,21 @@ fn read_burn_families(store: &DecisionStore) -> Result<Value, (u16, String)> {
     Ok(json!({ "families": names.into_iter().collect::<Vec<_>>() }))
 }
 
-fn parse_word_cap(words: &[String], name: &str, now_s: i64) -> Option<(Option<i64>, String)> {
+/// The width a seat's own -1 word ("uncapped") stands for at the spawn door: `subagent_cap.declared_uncapped_width` from the
+/// settings map already read, else the shipped catalog default (12). The same law fleetd-planner's `Inputs::word_width`
+/// reads for the door and `capacity set`; this door cannot depend on that crate, so it reads the key itself.
+fn uncapped_width(settings: &Map<String, Value>) -> Option<i64> {
+    const KEY: &str = "subagent_cap.declared_uncapped_width";
+    if let Some(n) = settings.get(KEY).and_then(Value::as_i64) {
+        return Some(n);
+    }
+    // Else the shipped catalog's default (12): the same key fleetd-planner's Settings reads when no override saved it.
+    fleetd_store::settings::catalog::Catalog::shipped_fleet()
+        .default_of(KEY)
+        .and_then(|v| val::to_serde(v).as_i64())
+}
+
+fn parse_word_cap(words: &[String], name: &str, now_s: i64, uncapped: Option<i64>) -> Option<(Option<i64>, String)> {
     for word in words {
         let Some((head, rest)) = word.split_once('=') else { continue };
         if head != name { continue; }
@@ -225,7 +240,8 @@ fn parse_word_cap(words: &[String], name: &str, now_s: i64) -> Option<(Option<i6
                 }
             }
         }
-        if !expired { return Some((if n < 0 { None } else { Some(n) }, word.clone())); }
+        // A -1 word is the width the door admits at, not an unread cap: null reads as "not checked" downstream.
+        if !expired { return Some((if n < 0 { uncapped } else { Some(n) }, word.clone())); }
     }
     None
 }
@@ -238,15 +254,16 @@ fn read_capacity(store: &DecisionStore, name: &str) -> Result<Value, (u16, Strin
     let words: Vec<String> = settings.get("subagent_cap.by_family").and_then(Value::as_array)
         .into_iter().flatten().filter_map(Value::as_str).map(str::to_owned).collect();
     let default_cap = settings.get("subagent_cap.default").and_then(Value::as_i64).unwrap_or(1);
+    let uncapped = uncapped_width(&settings);
     let direct_word = words.iter().find(|w| w.split_once('=').is_some_and(|(h, _)| h == name)).cloned();
     let now_s = now_epoch();
-    if let Some((limit, word)) = parse_word_cap(&words, name, now_s) {
+    if let Some((limit, word)) = parse_word_cap(&words, name, now_s, uncapped) {
         return Ok(json!({"name": name, "limit": limit, "source": format!("subagent_cap.by_family ({word})"), "word": direct_word}));
     }
     let seat_path = store.state_root().join("seats").join(format!("{name}.json"));
     if let Some((seat_doc, _)) = read_json_opt(&seat_path, store.max_bytes()).map_err(|e| (503, e))? {
         if let Some(family) = seat_doc.get("family").and_then(Value::as_str).filter(|s| !s.is_empty()) {
-            if let Some((limit, word)) = parse_word_cap(&words, family, now_s) {
+            if let Some((limit, word)) = parse_word_cap(&words, family, now_s, uncapped) {
                 return Ok(json!({"name": name, "limit": limit, "source": format!("family {family} via subagent_cap.by_family ({word})"), "word": direct_word}));
             }
         }
@@ -343,7 +360,7 @@ fn is_under_run_dir(root: &Path, path: &Path) -> bool {
     path.starts_with(root.join("run"))
 }
 
-fn fleet_home_root(store: &DecisionStore) -> Option<&Path> {
+pub(crate) fn fleet_home_root(store: &DecisionStore) -> Option<&Path> {
     if store.global_dir().file_name().and_then(|n| n.to_str()) != Some("_global") {
         return None;
     }
@@ -979,8 +996,10 @@ fn read_task_notes(store: &DecisionStore, raw_id: &str) -> Result<Value, (u16, S
     Ok(json!({"id": tid, "comments": comments, "note": s_of(row, "note"), "meld": meld}))
 }
 
-fn eval_toggle(spec: &ToggleSpec, settings: &Map<String, Value>, ga: Result<bool, ()>) -> Value {
-    let raw = settings.get(spec.key).cloned().unwrap_or_else(|| spec.default_str.map_or(Value::Bool(spec.default_bool), |s| json!(s)));
+fn eval_toggle(spec: &ToggleSpec, settings: &Map<String, Value>, ga: Result<bool, ()>, cat_default: Option<Value>) -> Value {
+    // No override saved: the catalog entry's own default is the switch's state; the compiled-in
+    // value is only the fallback when the catalog cannot be read.
+    let raw = settings.get(spec.key).cloned().or(cat_default).unwrap_or_else(|| spec.default_str.map_or(Value::Bool(spec.default_bool), |s| json!(s)));
     let enabled = if let Some(on_str) = spec.on_str { raw.as_str().map(|s| s == on_str).ok_or(()) }
     else { raw.as_bool().ok_or(()).and_then(|b| if spec.name.starts_with("actuators.") { ga.map(|g| b && g) } else { Ok(b) }) };
     match enabled {
@@ -1004,9 +1023,16 @@ pub(crate) fn read_toggle(store: &DecisionStore, name: &str) -> Result<Value, (u
         }
         Ok(settings) => {
             let ga = match settings.get("actuators.enabled") { None => Ok(true), Some(Value::Bool(b)) => Ok(*b), Some(_) => Err(()) };
-            for spec in requested { toggles.insert(spec.name.to_owned(), eval_toggle(spec, &settings, ga)); }
+            let product = crate::owner_writes::settings_product(store).ok();
+            for spec in requested {
+                let cat_default = if settings.contains_key(spec.key) { None }
+                else { product.as_ref().and_then(|p| p.lookup(spec.key, None)).map(|(v, _)| val::to_serde(&v)) };
+                toggles.insert(spec.name.to_owned(), eval_toggle(spec, &settings, ga, cat_default));
+            }
             if let Some(member) = hook_member {
-                let raw = settings.get("judge.rungs").cloned().unwrap_or_else(|| json!([]));
+                // No override is the shipped list, which the judge runs; never no rung.
+                let shipped = || crate::owner_writes::settings_product(store).ok().and_then(|p| p.lookup(RUNGS_KEY, None)).map(|(v, _)| val::to_serde(&v));
+                let raw = settings.get(RUNGS_KEY).cloned().or_else(shipped).unwrap_or_default();
                 let entry = match raw.as_array() {
                     Some(arr) if arr.iter().all(|v| v.as_str().is_some_and(|s| !s.is_empty())) =>
                         json!({"key": "judge.rungs", "value": raw, "enabled": arr.iter().any(|v| v.as_str() == Some(member)), "status": "observed", "producer": ["hooks:judge"]}),

@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 autotests = false
-description = "Gen5 Fleet release door, systemd units, follow/handover, canary, export, and pieces."
+description = "Current Fleet release door, systemd units, follow/handover, canary, export, and pieces."
 
 [dependencies]
 fleetd-infra = { path = "../fleetd-infra" }
@@ -18,3 +18,5 @@ serde_json = "=1.0.154"
 # The flip's seat-config pass runs in the selected release's own binary (fleetd-front's `tick release follow seat-config`);
 # the follower tests stand that binary in with the same passes.
 fleetd-seats = { path = "../fleetd-seats" }
+# tests/public_docs.rs binds the console addresses and page names the public docs give to the console's own definitions.
+fleetd-console = { path = "../fleetd-console" }

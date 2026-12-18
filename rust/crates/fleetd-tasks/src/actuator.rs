@@ -1,11 +1,7 @@
-//! The custody actuator: gen3 fleetd/custody.py's transactional task custody, ported as one JSON document
-//! (`custody.store_file`, default `custody.json`) replaced whole under `<file>.lock`, since gen5 vendors no sqlite.
-//! The document is gen3's schema mapped member for member:
-//!
 //! ```text
 //! {"nouns":   {"row": {ID: REV}, "seat": {NAME: REV}},        -- CAS revisions, bumped on every body change and act
 //!  "bodies":  {"row": {ID: BODY}, "seat": {NAME: BODY}},     -- the folded facts each revision covers
-//!  "leases":  {ROW ID: {"receipt_id", "seat", "iid"}},       -- active custody only (gen3's custody table, active=1)
+//!  "leases":  {ROW ID: {"receipt_id", "seat", "iid"}},       -- active custody only (prior's custody table, active=1)
 //!  "overrides":{"next": N, "items": {ID: {"receipt_id","row_id","old_holder","new_holder","by","reason","door",
 //!                                     "kind","displaced","displaced_action","lead","undo","at","active","id"}}},
 //!  "receipts":{"RID":  {"payload","state","before","after","at","iid"}},
@@ -18,46 +14,6 @@
 //!
 //! Members the task-write fence already reads (`nouns`, `leases[].seat`) keep their names so `Store::task_write`
 //! fences claims against the same leases these acts take.
-//!
-//! Ported whole: the dated-reading acquisition (`snapshot`, gen3 `_refresh`/`_publish_status`/`_snapshot`), the
-//! claim/handoff/park acts with CAS revisions, the `custody.trust` spectrum and replay-before-acquisition
-//! (hotfixes c92164f3 + 69011f43), lane_advisor's `advise`/`policy_scope`/`row_ready`/`row_reason`/`row_block` and
-//! capacity's `routing_headroom` (the admission judgement), the dated status index (`status`, `peek`), the durable
-//! outbox (`deliver`, `retry_pending`), `expire_leases`, `release`, conditional `undo_claim`, `versions`, `digest`,
-//! `acts`, `lease_of`, `fingerprint` and `claim_policy` — and the override door's custody half (`force`,
-//! `_admit_force`, `_settle_force`, `recover_force`, `prepared_forces`, `moved`, the `overrides` table and its
-//! `notice` effects; gen3 fleetd/override.py + fleetd/custody.py's force paths). The native owner
-//! (`verbs::claim_forced`) supplies callbacks for the native witness and publish. Like `Store::task_write`, they
-//! take the record only inside custody. The prepared receipt protects the witness between transactions.
-//!
-//! Deliberately NOT ported (each named where it would matter; the composition that binds the ports is a later
-//! duty's, exactly as gen3's compose.py binds custody_live):
-//!
-//! - The override door's native side beyond `claim --force`: gen3's `Follow.revise`/`fleet step` owner moves
-//!   (`kind="owner"`), the console's Force move (`door="console"`), `undo_claim`'s force branch and
-//!   `recover_forces`' own sweep (verbs runs it, supplying the native witness). `force` itself takes any `kind`, so
-//!   those doors land on this machinery when their verbs do. gen3's `Custody.fenced`/`overrides_since` readers land
-//!   with their consumers (the console's fence read and duty 10's `override.forced` projection) — nothing calls
-//!   them yet, so they are not dead weight here. gen3's `automeld.prepare` mark is not ported: gen5
-//!   has no meld door (crate::override_door's doc says why).
-//! - Adoption (`adopt`, `adopt_authorized`, `approve_adopt`, `recover_adoptions`, `report_adoption_causes`) and
-//!   owner handoffs (`_sync_owner_handoff`, `owner_handoff` receipts, the `native_force`/`native_adopt`/`lead_of`
-//!   ports). Receipts in gen3's prepared/adopt states can never be produced here; `deliver`, `status` and
-//!   `expire_leases` still honour those states if a foreign document carries them, and `undo_claim` answers
-//!   UNKNOWN for their receipts rather than guess a native undo.
-//! - `task_write` itself stays on `custody::Store` (the claims book's sibling); its verb fence reads the same
-//!   `leases` table these acts maintain.
-//! - `custody_live`'s live-evidence composition: the reader port IS the complete fresh projection, so
-//!   `_execution_fence` normalisation and the `TaskRows`/`ColdRow` derived-index optimisations are the reader's
-//!   and the fold's respectively — `live_at` still rides the ANSWER's seat entries and never the noun body,
-//!   as gen3 requires.
-//! - Antigravity live-model group resolution (`capacity._antigravity_binding`'s vendor-cli driver/vendorread
-//!   legs): the trusted `antigravity_group` projection and the provider/cli/family words are ported; a
-//!   vendor-cli seat whose group only the live driver could prove reads UNKNOWN headroom, never a guessed pool.
-//!   Agy pools carrying raw `remaining_pct` need gen3's `room_to_reset` projection — also UNKNOWN here.
-//! - `pk.touched` front-record bookkeeping and `fresh_read` (only gen3's task_write claim path used it).
-//! - `comment_archives`: gen3 resolves archive files at read time; a row carrying them reads UNKNOWN-blocked
-//!   here rather than admit past a BLOCKED: comment it cannot see.
 
 use crate::custody::Store;
 use crate::settings::Settings;
@@ -68,11 +24,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 pub(crate) use fleetd_infra::json::truthy;
 
-/// gen3 fleetd/capacity.py's pool states this port names.
 const UNKNOWN: &str = "UNKNOWN";
 const SPENT: &str = "SPENT";
 const SHARED: &str = "shared";
-/// gen3 lane_advisor.WIDTHS plus its `anthropic` entry: family word to lane count when a seat declares neither.
 const WIDTHS: [(&str, u64); 7] = [
     ("kimi", 1),
     ("k31", 1),
@@ -82,15 +36,11 @@ const WIDTHS: [(&str, u64); 7] = [
     ("claude", 6),
     ("anthropic", 6),
 ];
-/// gen3 rowreason's typed blocker grammar.
 const OPERATIONS: [&str; 4] = ["source", "test", "land", "dispatch"];
 const SCOPES: [&str; 5] = ["task", "project", "repo", "lane", "seat"];
 pub(crate) const NO_REASON: &str = "names no reason";
-/// gen3 custody.TRUST, least to most strict.
 const TRUST: [&str; 3] = ["yolo", "propose", "approve-every-change"];
-/// Receipt states that mean a native move is still in flight (gen3's prepared set).
 const PREPARED: [&str; 3] = ["prepared", "adopt-prepared", "adopt-returning"];
-/// gen3 custody.STATUS_FIELDS / STATUS_COUNTS: what the dated seat index carries.
 const STATUS_FIELDS: [&str; 12] = [
     "name",
     "project",
@@ -112,14 +62,12 @@ const STATUS_COUNTS: [&str; 4] = [
     "native_claims",
 ];
 
-/// The complete custody reader port: the estate's fresh projection, exactly what gen3's `read` callable answers.
 pub type Read = Box<dyn Fn() -> Result<Value, String> + Send + Sync>;
 /// The idempotent effect owner: `(effect id, fenced body) -> {"state": "OK"|...}`; delivery is at-least-once.
 pub type Effect = Box<dyn Fn(&str, &Value) -> Result<Value, String> + Send + Sync>;
 /// The engine ledger's `note`: `(kind, owner, agent, body) -> {"state": "OK"|...}`; a non-OK refuses the act.
 pub type Record = Box<dyn Fn(&str, &str, &str, &Value) -> Result<Value, String> + Send + Sync>;
 
-/// A refused act: gen3's `Refused(state, why)`. Store and settings failures arrive as `UNKNOWN` through `From`.
 struct Refused {
     state: &'static str,
     why: String,
@@ -162,7 +110,6 @@ fn stamped_map(val: &Value, key: &str) -> Map<String, Value> {
     out
 }
 
-/// Merge `fields` (an object) into an answer's top level, gen3's `answer(state, why, **fields)`.
 fn fields(mut a: Value, extra: Value) -> Value {
     if let (Some(m), Value::Object(f)) = (a.as_object_mut(), extra) {
         for (k, v) in f {
@@ -172,7 +119,6 @@ fn fields(mut a: Value, extra: Value) -> Value {
     a
 }
 
-/// gen3 `capacity._num`: a finite JSON number, or None.
 fn num(v: &Value) -> Option<f64> {
     v.as_f64().filter(|f| f.is_finite())
 }
@@ -199,7 +145,6 @@ fn py_str(v: &Value) -> String {
     }
 }
 
-/// `str(v).strip().casefold()` for a topic/title word; the first TRUTHY of topic, title, as gen3's `or` chains.
 fn topic_of(row: &Value) -> String {
     let pick = if truthy(&row["topic"]) {
         &row["topic"]
@@ -211,7 +156,6 @@ fn topic_of(row: &Value) -> String {
     py_str(pick).trim().to_lowercase()
 }
 
-/// The settings an act or a status read binds, loaded fresh each time (gen3 reads `hooks.settings` live).
 pub(crate) struct Live {
     pub(crate) trust: String,
     pub(crate) floor: f64,
@@ -223,10 +167,10 @@ pub(crate) struct Live {
     pub(crate) status_stale_max_s: f64,
     #[allow(dead_code)]
     pub(crate) lease_grace_s: u64,
+    pub(crate) actuators_enabled: bool,
 }
 
-/// The custody actuator. Ports bind exactly as gen3's compose.py binds `custody_live`: `reading` is the complete
-/// fresh projection, `effect` the idempotent effect owner, `record` the actuator engine's `note`.
+/// The custody actuator.
 pub struct Actuator {
     root: PathBuf,
     store: Store,
@@ -246,7 +190,6 @@ impl Actuator {
         }
     }
 
-    /// The complete custody reader (gen3 `read=`).
     pub fn reading(
         mut self,
         read: impl Fn() -> Result<Value, String> + Send + Sync + 'static,
@@ -255,7 +198,6 @@ impl Actuator {
         self
     }
 
-    /// The idempotent effect owner (gen3 `effect=`).
     pub fn effect(
         mut self,
         effect: impl Fn(&str, &Value) -> Result<Value, String> + Send + Sync + 'static,
@@ -264,7 +206,6 @@ impl Actuator {
         self
     }
 
-    /// The engine ledger's note (gen3 `record=`); unbound, acts land in the store's own `ledger` table.
     pub fn record(
         mut self,
         record: impl Fn(&str, &str, &str, &Value) -> Result<Value, String> + Send + Sync + 'static,
@@ -273,8 +214,16 @@ impl Actuator {
         self
     }
 
+    /// The store's path: what a pass ([`crate::custody::pass_scope`]) is keyed on.
+    pub(crate) fn store_path(&self) -> &Path {
+        self.store.path()
+    }
+
     pub(crate) fn live(&self) -> Result<Live, String> {
-        let s = Settings::load(&self.root)?;
+        let s = match crate::custody::in_pass(self.store.path(), |p| p.settings(&self.root)) {
+            Some(got) => got?,
+            None => Settings::load(&self.root)?,
+        };
         Ok(Live {
             trust: s.custody_trust,
             floor: s.custody_headroom_floor_pct,
@@ -283,6 +232,7 @@ impl Actuator {
             status_limit: s.custody_status_limit,
             status_stale_max_s: s.custody_status_stale_max_s,
             lease_grace_s: s.custody_lease_grace_s,
+            actuators_enabled: s.actuators_enabled,
         })
     }
 
@@ -335,34 +285,70 @@ impl Actuator {
         if limit > 1000 {
             return json!({"state": "FAIL", "why": format!("{label} limit must be 0..1000"), "items": Value::Null});
         }
-        match self.store.doc() {
+        match self.store.doc_summary() {
             Ok(doc) => fields(answer("OK"), json!({"items": read(&doc)})),
             Err(e) => json!({"state": UNKNOWN, "why": e, "items": Value::Null}),
         }
     }
 
-    /// `actuators.enabled` read at the moment gen3 reads it: inside the act's transaction.
     fn enabled_now(&self) -> Result<bool, Refused> {
-        Settings::load(&self.root)
+        self.live()
             .map(|s| s.actuators_enabled)
             .map_err(|e| refused(UNKNOWN, format!("actuators setting unread: {e}")))
     }
 
+    fn store_summary_refused(&self) -> Result<std::sync::Arc<Value>, Refused> {
+        self.store
+            .doc_summary()
+            .map_err(|e| refused(UNKNOWN, format!("{e}; nothing was written")))
+    }
+
+    fn require_enabled(&self) -> Result<(), Refused> {
+        if !self.enabled_now()? {
+            return Err(refused("FAIL", "actuators disabled"));
+        }
+        Ok(())
+    }
+
+    fn read_refresh_evidence(&self) -> Result<Value, Refused> {
+        let raw = self.read_evidence(true)?;
+        for (kind, key) in [("row", "rows"), ("seat", "seats")] {
+            if raw[key]
+                .as_object()
+                .into_iter()
+                .flat_map(Map::values)
+                .any(|body| !body.is_object())
+            {
+                return Err(refused(UNKNOWN, format!("malformed {kind}")));
+            }
+        }
+        Ok(raw)
+    }
+
     // -- the dated reading -------------------------------------------------------------------------------------------
 
-    /// gen3 `Custody.snapshot`: one acquisition folded into nouns, bodies and the status index, under the store's
-    /// lock. A refused or unreadable reading answers its state, never an empty estate.
     pub fn snapshot(&self) -> Value {
+        // Validate the store via its stat-keyed summary (0 disk reads when unchanged, fail-closed on
+        // symlink/unreadable/corrupt store) and acquire+validate estate evidence before locking and
+        // strict-parsing the multi-MiB custody.json.
+        if let Err(r) = self.store_summary_refused() {
+            return refused_answer(&r);
+        }
+        let raw = match self.read_refresh_evidence() {
+            Ok(raw) => raw,
+            Err(r) => return refused_answer(&r),
+        };
         self.store
-            .change(|doc| self.refresh(doc).map(|snap| (snap, true)))
+            .change(|doc| self.refresh_with(doc, &raw).map(|snap| (snap, true)))
             .unwrap_or_else(|r| refused_answer(&r))
     }
 
-    /// gen3 `_refresh`: validate the complete dated reading, fold rows and seats into nouns (a body change moves the
-    /// CAS revision, an identical body never does), build the answer and republish the status index. Runs inside the
-    /// caller's store change, so a refusal anywhere rolls the whole fold back.
     fn refresh(&self, doc: &mut Value) -> Result<Value, Refused> {
-        let raw = self.read_evidence(true)?;
+        let raw = self.read_refresh_evidence()?;
+        self.refresh_with(doc, &raw)
+    }
+
+    fn refresh_with(&self, doc: &mut Value, raw: &Value) -> Result<Value, Refused> {
         let mut seat_revs = Map::new();
         for (kind, key, stamp) in [("row", "rows", "id"), ("seat", "seats", "name")] {
             for (ident, body) in raw[key].as_object().into_iter().flatten() {
@@ -372,8 +358,6 @@ impl Actuator {
                 let mut folded = body.clone();
                 folded.insert(stamp.to_owned(), Value::String(ident.clone()));
                 if kind == "seat" {
-                    // `live_at` rides the ANSWER's seat entries, never the noun body: a stamp inside the body would
-                    // bump the seat's CAS revision on every acquisition (gen3 custody.py `_refresh`).
                     folded.remove("live_at");
                 }
                 self.put(doc, kind, ident, &Value::Object(folded))?;
@@ -382,12 +366,11 @@ impl Actuator {
                 }
             }
         }
-        let snap = self.snapshot_of(doc, &raw)?;
-        self.publish_status(doc, &raw, &snap, &seat_revs)?;
+        let snap = self.snapshot_of(doc, raw)?;
+        self.publish_status(doc, raw, &snap, &seat_revs)?;
         Ok(snap)
     }
 
-    /// gen3 `_put`: write the folded body and move the revision only when the body actually changed.
     fn put(&self, doc: &mut Value, kind: &str, ident: &str, body: &Value) -> Result<(), Refused> {
         if nested_obj_mut(doc, "bodies", kind)?.get(ident) == Some(body) {
             return Ok(());
@@ -398,8 +381,6 @@ impl Actuator {
         Ok(())
     }
 
-    /// gen3 `_snapshot`: the answer a refresh hands its caller — folded nouns with revisions, the reading's pools,
-    /// the active leases, the policy revision and values, and `live_at` re-attached to seat entries only.
     fn snapshot_of(&self, doc: &Value, raw: &Value) -> Result<Value, Refused> {
         let mut rows = Map::new();
         for ident in raw["rows"].as_object().into_iter().flat_map(Map::keys) {
@@ -432,8 +413,6 @@ impl Actuator {
         Ok(snap)
     }
 
-    /// gen3 `_publish_status`: the compact dated index a `status` read answers from, rewritten at every acquisition.
-    /// Custody mutations invalidate it transactionally (`touch_status`), so a cooled seat never reads stale facts.
     fn publish_status(
         &self,
         doc: &mut Value,
@@ -486,10 +465,8 @@ impl Actuator {
         Ok(())
     }
 
-    /// gen3 `Custody.fingerprint`: (active leases, newest lease iid, receipts, newest receipt iid), the cheap
-    /// change witness a held read compares. A read that cannot answer is an error, and the caller holds on its TTL.
     pub fn fingerprint(&self) -> Result<(usize, usize, usize, usize), String> {
-        let doc = self.store.doc()?;
+        let doc = self.store.doc_summary()?;
         let stats = |key: &str| {
             let m = doc[key].as_object();
             let count = m.map_or(0, Map::len);
@@ -501,12 +478,10 @@ impl Actuator {
         Ok((lease_count, lease_iid, receipt_count, receipt_iid))
     }
 
-    /// gen3 `Custody.peek`: a read-only reading for a disclosure — the reader's complete fresh document and the
-    /// active leases, with no write transaction.
     pub fn peek(&self) -> Value {
         let got = (|| -> Result<Value, Refused> {
             let doc = self.read_evidence(false)?;
-            let store = self.store.doc()?;
+            let store = self.store.doc_summary()?;
             Ok(json!({
                 "state": "OK",
                 "why": Value::Null,
@@ -518,8 +493,6 @@ impl Actuator {
         got.unwrap_or_else(|r| refused_answer(&r))
     }
 
-    /// gen3 `Custody.status`: the owner's dated selected-seat index. Cold, stale or invalidated evidence is UNKNOWN,
-    /// never a request to scan; it reads the store only, never the estate reader.
     pub fn status(&self, seat: &str, limit: Option<u64>) -> Value {
         if seat.is_empty() {
             return err_answer("FAIL", "handoff status needs a caller seat or --seat NAME");
@@ -534,12 +507,10 @@ impl Actuator {
             return err_answer(UNKNOWN, "custody status age limit unread");
         }
         let got = (|| -> Result<Value, Refused> {
-            let doc = self.store.doc()?;
+            let doc = self.store.doc_summary()?;
             let Some(meta) = doc["status"]["reading"].as_object() else {
                 return Err(refused(UNKNOWN, "no dated custody status evidence acquired"));
             };
-            // gen3 keeps generation as a column beside the {at,valid_until,policy_rev} body; the JSON document
-            // carries it in the same object, so the schema check names all four.
             let mut keys: Vec<&str> = meta.keys().map(String::as_str).collect();
             keys.sort_unstable();
             if keys != ["at", "generation", "policy_rev", "valid_until"] {
@@ -566,7 +537,6 @@ impl Actuator {
             if rec["current"] != Value::Bool(true) || rec["rev"].as_u64() != noun_rev {
                 return Ok(fields(err_answer(UNKNOWN, "custody status evidence invalidated by a mutation"), meta_out));
             }
-            // A prepared native intent naming this seat (as target or source) cools the index, as gen3's trigger did.
             let pending = doc["receipts"].as_object().into_iter().flat_map(Map::values).any(|r| {
                 PREPARED.contains(&r["state"].as_str().unwrap_or(""))
                     && (r["payload"]["seat"].as_str() == Some(seat) || r["payload"]["source"].as_str() == Some(seat))
@@ -608,8 +578,6 @@ impl Actuator {
 
     // -- the acts ----------------------------------------------------------------------------------------------------
 
-    /// gen3 `lane_advisor.advise` as a served read: the gate chain over a snapshot the caller already took, answered
-    /// as the advice document (`{state, why, prior_art, headroom, width}` on OK). `moving` is gen3's handoff flag.
     pub fn advise_doc(&self, row: &Value, seat: &Value, snap: &Value, moving: bool) -> Value {
         let live = match self.live_refused("custody settings") {
             Ok(l) => l,
@@ -624,9 +592,6 @@ impl Actuator {
         }
     }
 
-    /// gen3 `lane_advisor.advise`'s answer for queue_pull's wall pass (`wallhandoff::wall_handoff`): `{"state":
-    /// "OK"}` when the admission judgement passes, else the refused state and why. The judgement is the same one
-    /// the acts run — one admission law, never a second guess.
     pub(crate) fn advise_answer(&self, row: &Value, seat: &Value, snap: &Value, moving: bool) -> Value {
         self.live_refused("custody settings")
             .and_then(|live| advise(row, seat, snap, crate::clock::now(), live.floor, moving, &live))
@@ -634,7 +599,6 @@ impl Actuator {
             .unwrap_or_else(|r| refused_answer(&r))
     }
 
-    /// gen3 `Custody.claim`: take an unclaimed open row for `seat` under CAS revisions.
     #[allow(clippy::too_many_arguments)]
     pub fn claim(
         &self,
@@ -663,8 +627,6 @@ impl Actuator {
         )
     }
 
-    /// gen3 `Custody.handoff`: move a held row from `source` to `seat`. `propose` records the proposal without the
-    /// rest proof's park acknowledgement (queue_pull's wall pass sets it for seats custody must not wake).
     #[allow(clippy::too_many_arguments)]
     pub fn handoff(
         &self,
@@ -696,7 +658,6 @@ impl Actuator {
         )
     }
 
-    /// gen3 `Custody.park`: ask the effect owner to park all of `seat`'s lanes; no handoff until it proves rest.
     pub fn park(&self, seat: &str, seat_rev: u64, approve: bool) -> Value {
         let live = match self.live_refused("custody settings") {
             Ok(l) => l,
@@ -706,11 +667,16 @@ impl Actuator {
             Ok(m) => m,
             Err(r) => return refused_answer(&r),
         };
+        if let Err(r) = self.store_summary_refused().and_then(|_| self.require_enabled()) {
+            return refused_answer(&r);
+        }
+        let raw = match self.read_refresh_evidence() {
+            Ok(raw) => raw,
+            Err(r) => return refused_answer(&r),
+        };
         let ran = self.store.change(|doc| -> Result<((Value, Option<String>), bool), Refused> {
-            if !self.enabled_now()? {
-                return Err(refused("FAIL", "actuators disabled"));
-            }
-            let snap = self.refresh(doc)?;
+            self.require_enabled()?;
+            let snap = self.refresh_with(doc, &raw)?;
             let Some(old) = snap["seats"].get(seat) else {
                 return Err(refused(UNKNOWN, "seat unread"));
             };
@@ -751,26 +717,29 @@ impl Actuator {
         self.finish_act(ran)
     }
 
-    /// gen3 `Custody.undo_claim`: conditional undo — only while the receipt's own after-fence still holds.
     pub fn undo_claim(&self, receipt_id: &str, by: Option<&str>) -> Value {
-        // gen3 routes force/owner_handoff receipts through their native witness doors and adopt through its own undo;
-        // none are served here, so a foreign receipt of those actions reads UNKNOWN rather than a guessed undo.
-        if let Ok(doc) = self.store.doc() {
-            if let Some(rec) = receipt(&doc, receipt_id) {
-                let action = rec["payload"]["action"].as_str().unwrap_or("");
-                if action == "owner_handoff" {
-                    if by != rec["payload"]["source"].as_str() {
-                        return err_answer("FAIL", "only the original owner may cancel an uncommitted owner handoff");
-                    }
-                    return err_answer(UNKNOWN, "owner handoff undo is not served by this build");
+        let summary = match self.store_summary_refused() {
+            Ok(doc) => doc,
+            Err(r) => return refused_answer(&r),
+        };
+        if let Some(rec) = receipt(&summary, receipt_id) {
+            let action = rec["payload"]["action"].as_str().unwrap_or("");
+            if action == "owner_handoff" {
+                if by != rec["payload"]["source"].as_str() {
+                    return err_answer("FAIL", "only the original owner may cancel an uncommitted owner handoff");
                 }
-                if matches!(action, "force" | "adopt") {
-                    return err_answer(UNKNOWN, "native move undo is not served by this build");
-                }
+                return err_answer(UNKNOWN, "owner handoff undo is not served by this build");
+            }
+            if matches!(action, "force" | "adopt") {
+                return err_answer(UNKNOWN, "native move undo is not served by this build");
             }
         }
+        let raw = match self.read_refresh_evidence() {
+            Ok(raw) => raw,
+            Err(r) => return refused_answer(&r),
+        };
         let ran = self.store.change(|doc| -> Result<(Value, bool), Refused> {
-            let snap = self.refresh(doc)?;
+            let snap = self.refresh_with(doc, &raw)?;
             let Some(rec) = receipt(doc, receipt_id) else {
                 return Err(refused(UNKNOWN, "receipt unread"));
             };
@@ -819,8 +788,6 @@ impl Actuator {
         ran.unwrap_or_else(|r| refused_answer(&r))
     }
 
-    /// gen3 `Custody.expire_leases`: release active leases whose seat's program is gone, or — when `grace_s` is
-    /// passed — that never claimed or committed inside the window. Returns one answer per lease judged.
     pub fn expire_leases(&self, snap: Option<&Value>, grace_s: Option<f64>, approve: bool) -> Value {
         let live = match self.live_refused("custody settings") {
             Ok(l) => l,
@@ -831,15 +798,38 @@ impl Actuator {
             Err(r) => return Value::Array(vec![refused_answer(&r)]),
         };
         let now = crate::clock::now();
+        // Validate the store summary and actuators.enabled before locking/parsing the multi-MiB
+        // custody.json; empty caller-supplied active lists and disabled/failed-reader calls avoid
+        // acquiring the store lock or reading custody.json when unchanged.
+        if let Err(r) = self.store_summary_refused().and_then(|_| self.require_enabled()) {
+            return Value::Array(vec![refused_answer(&r)]);
+        }
+        if let Some(s) = snap {
+            if s["active"].as_array().is_none_or(Vec::is_empty) {
+                return Value::Array(Vec::new());
+            }
+        }
+        let raw = match snap {
+            Some(_) => None,
+            None => match self.read_refresh_evidence() {
+                Ok(raw) => Some(raw),
+                Err(r) => return Value::Array(vec![refused_answer(&r)]),
+            },
+        };
         let ran = self.store.change(|doc| -> Result<(Vec<Value>, bool), Refused> {
             if !self.enabled_now()? {
                 return Ok((vec![err_answer("FAIL", "actuators disabled")], false));
             }
             let mut refreshed = false;
             let snap_owned;
-            let snap = match snap {
-                Some(s) => s,
-                None => {
+            let snap = match (snap, raw.as_ref()) {
+                (Some(s), _) => s,
+                (None, Some(r)) => {
+                    snap_owned = self.refresh_with(doc, r)?;
+                    refreshed = true;
+                    &snap_owned
+                }
+                (None, None) => {
                     snap_owned = self.refresh(doc)?;
                     refreshed = true;
                     &snap_owned
@@ -850,7 +840,6 @@ impl Actuator {
                 let rid_old = lease["receipt_id"].as_str().unwrap_or("");
                 let row_id = lease["row_id"].as_str().unwrap_or("");
                 let seat = lease["seat"].as_str().unwrap_or("");
-                // Still active? (gen3 re-reads the row inside the transaction.)
                 if doc["leases"].get(row_id).and_then(|l| l["receipt_id"].as_str()) != Some(rid_old) {
                     continue;
                 }
@@ -897,8 +886,6 @@ impl Actuator {
         }
     }
 
-    /// gen3 `Custody.deliver`: the retryable durable outbox. The effect owner must dedupe the exact key and
-    /// validate the fence at admission; a fence that moved refuses the effect, never delivers it stale.
     pub fn deliver(&self, receipt_id: &str) -> Value {
         if self.effect.is_none() {
             return err_answer(UNKNOWN, "no idempotent effect owner bound; delivery pending");
@@ -914,7 +901,6 @@ impl Actuator {
                 return Err(refused(UNKNOWN, "native move commit is not witnessed; effects remain pending"));
             }
             if rec["payload"]["action"].as_str() == Some("owner_handoff") {
-                // gen3 proves the native witness here; no native reader is bound in this build.
                 return Err(refused(UNKNOWN, "owner handoff delivery is not served by this build"));
             }
         }
@@ -925,7 +911,6 @@ impl Actuator {
             return Err(refused("FAIL", "actuators disabled"));
         }
         if has_fenced {
-            // Re-read after the refresh: a fold may have settled or cancelled effects (gen3 re-queries).
             self.refresh(doc)?;
         }
         for eff in pending_effects(doc, receipt_id) {
@@ -949,12 +934,11 @@ impl Actuator {
         Ok(answer("OK"))
     }
 
-    /// gen3 `Custody.retry_pending`: bounded restart recovery on the resident's existing clock.
     pub fn retry_pending(&self, limit: usize) -> Value {
         if !(1..=100).contains(&limit) {
             return Value::Array(vec![err_answer("FAIL", "pending batch must be 1..100")]);
         }
-        let doc = match self.store.doc() {
+        let doc = match self.store.doc_summary() {
             Ok(d) => d,
             Err(e) => return Value::Array(vec![err_answer(UNKNOWN, e)]),
         };
@@ -985,30 +969,19 @@ impl Actuator {
         Value::Array(out)
     }
 
-    /// gen3 `Custody.versions`: the durable after-state revisions of an acted receipt — the CAS truth a batch
-    /// caller carries forward instead of rescanning the estate for every act.
     pub fn versions(&self, receipt_id: &str) -> Option<Value> {
-        let doc = self.store.doc().ok()?;
+        let doc = self.store.doc_summary().ok()?;
         let rec = receipt(&doc, receipt_id)?;
         let after = rec.get("after").filter(|v| v.is_object())?;
         Some(after.get("versions").filter(|v| v.is_object()).unwrap_or(after).clone())
     }
 
-    /// gen3 `Custody.lease_of`: the seat holding `row_id`'s active custody lease, or None.
     pub fn lease_of(&self, row_id: &str) -> Result<Option<String>, String> {
-        let doc = self.store.doc()?;
+        let doc = self.store.doc_summary()?;
         Ok(doc["leases"][row_id]["seat"].as_str().map(str::to_owned))
     }
 
-    // -- the override door (gen3 fleetd/custody.py `force` and its recovery) -----------------------------------------
 
-    /// gen3 `Custody.force`: durable intent BEFORE the native append. Trust gates preparation exactly as gen3's
-    /// `_mode` does: `propose` records the proposal and moves nothing (the answer names the `--apply` command); an
-    /// approved or `yolo`/`act_into_digest` act prepares the receipt, drops the displaced lease, fences its holder
-    /// through the `overrides` table and queues the `notice` effects — all in one store transaction. `native` binds
-    /// the exact pre-row and planned append; `native_now` is the caller's freshest read of that row, compared where
-    /// gen3's `native_force` reader compares its own (see the module doc for why the caller supplies it).
-    /// `actor` is the proved caller the engine record names (gen3's `custody.calling(by)`).
     #[allow(clippy::too_many_arguments)]
     pub fn force(
         &self,
@@ -1145,9 +1118,6 @@ impl Actuator {
             .unwrap_or_else(|r| refused_answer(&r))
     }
 
-    /// gen3 `Follow._append`'s forced leg: `_admit_force` inside the custody transaction, before the native lock.
-    /// The receipt must be `prepared` with its native binding, the custody post-state must be exactly what `force`
-    /// recorded, and `seat` must not be a holder an active override fenced off this row (gen3 `_fence_why`'s words).
     pub(crate) fn publish_and_settle_force(
         &self, receipt_id: &str, row_id: &str, seat: &str,
         publish: impl FnOnce(Map<String, Value>) -> Result<Value, String>,
@@ -1213,8 +1183,6 @@ impl Actuator {
         Ok(prepared_on(&doc, row_id)?.map(str::to_owned))
     }
 
-    /// gen3 `Custody.moved`: the row moved again — an override whose new holder no longer holds it lifts, the row
-    /// body's owner's and the mover's status entries go stale. Best-effort, as gen3's `_moved` is.
     pub fn moved(&self, row_id: &str, owner: &str) {
         if row_id.is_empty() || owner.is_empty() {
             return;
@@ -1247,10 +1215,6 @@ impl Actuator {
         changed
     }
 
-    /// gen3 `_settle_force` (the `undo` answer branch is not ported — no undo verb serves it yet): `current` is the
-    /// exact native row under the caller's witness. A committed native move stays committed; a pre-row match is the
-    /// only noncommit proof — it restores the displaced lease, the previous override and the cancelled effects,
-    /// and a changed row (including a later row retaining the witness) stays UNKNOWN.
     fn settle_force_in(&self, doc: &mut Value, receipt_id: &str, current: &Value) -> Result<Value, Refused> {
         let Some(rec) = receipt(doc, receipt_id) else {
             return Ok(err_answer(UNKNOWN, "force receipt unread"));
@@ -1347,7 +1311,6 @@ impl Actuator {
         Ok(json!({"state": "undone", "why": Value::Null, "receipt_id": receipt_id}))
     }
 
-    /// gen3 `Custody.digest`: recent receipts, newest first, each in `_receipt`'s public shape.
     pub fn digest(&self, limit: usize) -> Value {
         self.list_table("digest", limit, |doc| {
             let mut recs: Vec<(&str, &Value)> = doc["receipts"]
@@ -1363,7 +1326,6 @@ impl Actuator {
         })
     }
 
-    /// gen3 `Custody.acts`: the engine-side ledger of acts this store wrote, newest first.
     pub fn acts(&self, limit: usize) -> Value {
         self.list_table("acts", limit, |doc| {
             let mut rows: Vec<&Value> = doc["ledger"].as_array().into_iter().flatten().collect();
@@ -1372,14 +1334,12 @@ impl Actuator {
         })
     }
 
-    /// gen3 `Custody.claim_policy`: the policy one act reads, as the values it reads them by; None fences by revision.
     pub fn claim_policy(snap: &Value, row: &Value, seat: &Value) -> Option<Value> {
         snap.is_object().then(|| policy_scope(row, seat, &snap["policy"])).flatten()
     }
 
     // -- internals --------------------------------------------------------------------------------------------------
 
-    /// gen3 `_act`: claim and handoff's shared propose/act/replay machinery.
     #[allow(clippy::too_many_arguments)]
     fn act(
         &self,
@@ -1416,21 +1376,36 @@ impl Actuator {
         }
         let request_id = sha256_hex(encode_compact_sorted(&payload).unwrap_or_default().as_bytes());
         let proposal = action == "claim" && mode == "propose";
+        // Validate the store summary and actuators.enabled before acquiring evidence or locking and
+        // parsing the multi-MiB custody store.
+        let summary = match self.store_summary_refused() {
+            Ok(s) => s,
+            Err(r) => return refused_answer(&r),
+        };
+        if let Err(r) = self.require_enabled() {
+            return refused_answer(&r);
+        }
+        // Propose-mode replay fast path: answer from the stat-keyed summary without acquiring fresh
+        // evidence or locking and parsing the full custody store.
+        if proposal && receipt(&summary, &request_id).is_some_and(|p| p["state"].as_str() == Some("proposed")) {
+            return fields(answer("proposed"), json!({"receipt_id": request_id, "replay": true}));
+        }
+        let raw = match self.read_refresh_evidence() {
+            Ok(raw) => raw,
+            Err(r) => return refused_answer(&r),
+        };
+        if raw["rows"].get(row_id).is_none() || raw["seats"].get(seat).is_none() {
+            return err_answer(UNKNOWN, "row or seat absent from complete reading");
+        }
         let ran = self.store.change(|doc| -> Result<((Value, Option<String>), bool), Refused> {
-            if !self.enabled_now()? {
-                return Err(refused("FAIL", "actuators disabled"));
-            }
-            // Replay before acquisition for proposals (c92164f3): the outbox's repeated identical ask costs one
-            // keyed receipt read, never a fresh estate reading.
+            self.require_enabled()?;
             if proposal && receipt(doc, &request_id).is_some_and(|p| p["state"].as_str() == Some("proposed")) {
                 return Ok(((fields(answer("proposed"), json!({"receipt_id": request_id, "replay": true})), None), false));
             }
-            let snap = self.refresh(doc)?;
+            let snap = self.refresh_with(doc, &raw)?;
             let (Some(row), Some(dest)) = (snap["rows"].get(row_id), snap["seats"].get(seat)) else {
                 return Err(refused(UNKNOWN, "row or seat absent from complete reading"));
             };
-            // Any non-proposed replay (acted, undone, or a proposal whose receipt moved) pays the acquisition
-            // first and requires the current row and seat (gen3 69011f43); the CAS the caller passed is never re-judged.
             if let Some(prior) = receipt(doc, &request_id) {
                 let state = prior["state"].as_str().unwrap_or(UNKNOWN);
                 let leaky = match state { "acted" | "proposed" | "undone" => state, _ => UNKNOWN };
@@ -1457,8 +1432,6 @@ impl Actuator {
                 if !old_lease.as_ref().is_some_and(|l| l["seat"].as_str() == Some(src)) {
                     return Err(refused("FAIL", "source has no active custody"));
                 }
-                // The rest proof is the default path; a forced move (fleetd/override.py, not ported) is the one
-                // way past it — and it does not exist in this build, so the proof always stands.
                 let room = headroom(old, &snap["pools"], crate::clock::now(), live.floor, &live.provider_families);
                 if !truthy(&old["walled"]) && !truthy(&old["parked"]) && room["state"] != "FAIL" {
                     let state = if room["state"] == "UNKNOWN" { UNKNOWN } else { "FAIL" };
@@ -1496,8 +1469,6 @@ impl Actuator {
                 drop_lease(doc, row_id, l["receipt_id"].as_str().unwrap_or(""))?;
             }
             set_lease(doc, row_id, &rid, seat)?;
-            // The wake's fence is the act's own after-revisions; its source fence names the source facts the move
-            // relied on (gen3 `_act`'s `_enqueue`).
             let source_fence_seats: Map<String, Value> = participants
                 .iter()
                 .map(|name| (name.clone(), snap["seats"].get(name.as_str()).and_then(|s| s.get("source_rev")).cloned().unwrap_or(Value::Null)))
@@ -1523,8 +1494,6 @@ impl Actuator {
         self.finish_act(ran)
     }
 
-    /// gen3 `_record_act`: one engine ledger row for a custody act, inside the act's own transaction. A missing or
-    /// failed record refuses the act and rolls it back; with no `record` port the row lands in the store's `ledger`.
     fn record_act(
         &self,
         doc: &mut Value,
@@ -1535,8 +1504,6 @@ impl Actuator {
     ) -> Result<(), Refused> {
         // dict(receipt_id=rid, **payload): the payload's own keys win a collision, as Python's do.
         let body = fields(json!({"receipt_id": rid}), payload.clone());
-        // The agent column is the ACTOR, not the seat the act is about (task/12912); a proved caller wins, an
-        // unbound internal act keeps the payload's seat.
         let agent = actor.or_else(|| payload["seat"].as_str()).unwrap_or("");
         if let Some(record) = &self.record {
             let got = record(kind, "custody", agent, &body)
@@ -1561,8 +1528,6 @@ impl Actuator {
     }
 }
 
-/// gen3 `_mode`: the mode this act runs under, from the per-user trust setting alone. No act chooses its own
-/// authority.
 fn mode(trust: &str, approve: bool, proposal_only: bool) -> Result<&'static str, Refused> {
     if !TRUST.contains(&trust) {
         return Err(refused(UNKNOWN, format!("custody trust unread: {trust:?}")));
@@ -1615,7 +1580,6 @@ fn noun_rev(doc: &Value, kind: &str, ident: &str) -> Result<u64, Refused> {
         .ok_or_else(|| refused(UNKNOWN, format!("custody noun {kind}/{ident} unread")))
 }
 
-/// gen3 `_versions`: {"row": {ID: REV}, "seat": {NAME: REV}} — every named noun must exist.
 fn versions(doc: &Value, row_id: &str, seats: &[String]) -> Result<Value, Refused> {
     let row_rev = noun_rev(doc, "row", row_id)?;
     let mut seat_map = Map::new();
@@ -1625,7 +1589,6 @@ fn versions(doc: &Value, row_id: &str, seats: &[String]) -> Result<Value, Refuse
     Ok(json!({"row": {row_id: row_rev}, "seat": seat_map}))
 }
 
-/// gen3 `_same`: every noun a fence names exists at exactly that revision.
 fn same(doc: &Value, fence: &Value) -> Result<bool, Refused> {
     let Some(entries) = fence.as_object() else { return Ok(true) };
     for (kind, ids) in entries {
@@ -1639,7 +1602,6 @@ fn same(doc: &Value, fence: &Value) -> Result<bool, Refused> {
     Ok(true)
 }
 
-/// The active leases as gen3's `SELECT * FROM custody WHERE active=1` rows: {receipt_id,row_id,seat,active}.
 fn active_leases(doc: &Value) -> Vec<Value> {
     let mut out: Vec<Value> = table(doc, "leases")
         .into_iter()
@@ -1650,8 +1612,6 @@ fn active_leases(doc: &Value) -> Vec<Value> {
     out
 }
 
-/// Insert or replace the active lease on `row_id` (gen3's `INSERT INTO custody ... active=1`); the status index's
-/// lease triggers cool the seat's entry transactionally.
 fn set_lease(doc: &mut Value, row_id: &str, receipt_id: &str, seat: &str) -> Result<(), Refused> {
     let iid = next_iid(doc, "iid");
     table_obj_mut(doc, "leases")?.insert(
@@ -1662,7 +1622,6 @@ fn set_lease(doc: &mut Value, row_id: &str, receipt_id: &str, seat: &str) -> Res
     Ok(())
 }
 
-/// Retire the lease on `row_id` when it is `receipt_id`'s (gen3's `UPDATE custody SET active=0 WHERE receipt_id=?`).
 fn drop_lease(doc: &mut Value, row_id: &str, receipt_id: &str) -> Result<(), Refused> {
     let matched = doc["leases"]
         .get(row_id)
@@ -1677,7 +1636,6 @@ fn drop_lease(doc: &mut Value, row_id: &str, receipt_id: &str) -> Result<(), Ref
     Ok(())
 }
 
-/// gen3's status triggers: a mutation naming `seat` marks its dated status entry no longer current.
 fn touch_status(doc: &mut Value, seat: &str) {
     if let Some(entry) = doc
         .get_mut("status")
@@ -1688,10 +1646,6 @@ fn touch_status(doc: &mut Value, seat: &str) {
     }
 }
 
-/// gen3 `_bump`: the revision moves even when the body is unchanged — custody revisions are never rolled back.
-/// Reads go through `get`, never `doc["nouns"][kind]` IndexMut: an absent kind must stay absent — indexing it
-/// mutably would materialize `"row": null`, which `Store::read`'s noun census then refuses as "not a count".
-/// (The act path always refreshes first, so the nouns exist there; the force path may not have.)
 fn bump(doc: &mut Value, kind: &str, ident: &str) {
     let rev = doc
         .get("nouns")
@@ -1717,7 +1671,6 @@ fn bump(doc: &mut Value, kind: &str, ident: &str) {
     }
 }
 
-/// gen3 `_record`: sha256 of the canonical payload is the receipt id; INSERT OR IGNORE keeps the first record.
 fn record(
     doc: &mut Value,
     payload: &Value,
@@ -1740,7 +1693,6 @@ fn record(
     Ok(rid)
 }
 
-/// gen3 `_enqueue`: INSERT OR IGNORE on `receipt_id/operation` — a repeated identical ask never double-queues.
 fn enqueue(doc: &mut Value, rid: &str, operation: &str, tag: Option<&str>, args: Value) -> Result<(), Refused> {
     let key = format!("{rid}/{}", tag.unwrap_or(operation));
     if table(doc, "effects").is_some_and(|e| e.contains_key(&key)) {
@@ -1770,8 +1722,6 @@ fn receipt(doc: &Value, rid: &str) -> Option<Value> {
     Some(Value::Object(out))
 }
 
-/// A receipt as `digest` prints it, gen3's `_receipt` shape: {id, payload, state, before_state, after_state, at,
-/// effects:[{id,state,why}]}.
 fn receipt_public(rid: &str, rec: &Value, doc: &Value) -> Value {
     let mut effects: Vec<(&String, &Value)> = table(doc, "effects")
         .into_iter()
@@ -1831,11 +1781,7 @@ fn cancel_pending(doc: &mut Value, rid: &str) -> Result<(), Refused> {
     Ok(())
 }
 
-// -- the overrides table (gen3 fleetd/custody.py `_override`/`_fence_of`/`_force_local`) -----------------------------
 
-/// gen3's `native=` binding on `Custody.force`: the exact pre-row and the planned append the native owner will
-/// publish, plus the ledger source identity (`os.path.realpath` of gen3's follow ledger; gen5's record path). The
-/// native owner supplies `native_now` to check the pre-row under custody before recording this intent.
 pub struct NativeIntent {
     pub source: String,
     pub before: Value,
@@ -1876,7 +1822,6 @@ fn overrides_items_mut(doc: &mut Value) -> Result<&mut Map<String, Value>, Refus
         .ok_or_else(|| refused(UNKNOWN, "custody store overrides unread"))
 }
 
-/// gen3 `_fence_of`: the latest ACTIVE override for `row_id` (items are keyed by their id, so the highest id wins).
 fn fence_of(doc: &Value, row_id: &str) -> Result<Option<Value>, Refused> {
     let mut best: Option<(u64, Value)> = None;
     for (id, rec) in override_items(doc).into_iter().flatten() {
@@ -1891,8 +1836,6 @@ fn fence_of(doc: &Value, row_id: &str) -> Result<Option<Value>, Refused> {
     Ok(best.map(|(_, r)| r))
 }
 
-/// gen3 `Custody.fenced`'s match, over an already-read document (the claims fence `Store::task_write` runs inside
-/// its own lock): the active override whose `old_holder` is `seat`, case-folded as gen3's is.
 pub(crate) fn fenced_seat(doc: &Value, row_id: &str, seat: &str) -> Option<Value> {
     if row_id.is_empty() || seat.is_empty() {
         return None;
@@ -1953,9 +1896,6 @@ fn force_local(doc: &Value, rid: &str) -> Result<Value, Refused> {
     }))
 }
 
-/// gen3 `_override`: inside the force transaction — every active override on the row deactivates, the displaced
-/// act's identity is read for `displaced_action`, the record is inserted under the next override id, and the
-/// `notice` effects queue to the old holder and the lead (never the forcer, never twice).
 #[allow(clippy::too_many_arguments)]
 fn override_insert(
     doc: &mut Value,
@@ -2025,9 +1965,7 @@ fn override_insert(
     Ok(rec)
 }
 
-// -- the admission judgement (gen3 lane_advisor + capacity + rowreason) ----------------------------------------------
 
-/// gen3 `lane_advisor.advise`'s OK payload: what the act's before-state and wake effect carry forward.
 struct Advice {
     prior_art: Vec<Value>,
 }
@@ -2058,7 +1996,6 @@ pub(crate) fn headroom_of(
     headroom(seat, pools, now, floor, provider_words)
 }
 
-/// gen3 `lane_advisor.width`: the seat's declared lanes, or its family's default.
 pub(crate) fn width(seat: &Value) -> Option<u64> {
     let cap = if seat.get("width").is_some() {
         &seat["width"]
@@ -2071,8 +2008,6 @@ pub(crate) fn width(seat: &Value) -> Option<u64> {
     cap.as_u64().filter(|c| *c > 0)
 }
 
-/// gen3 `lane_advisor.serves`: the seat's own project's rows always; every project's when its name is in
-/// `custody.any_project_seats`.
 fn serves(seat: &Value, row: &Value, any_project: &[String]) -> bool {
     if !seat.is_object() || !row.is_object() || !truthy(&row["project"]) {
         return false;
@@ -2085,7 +2020,6 @@ fn serves(seat: &Value, row: &Value, any_project: &[String]) -> bool {
         .is_some_and(|n| !n.is_empty() && any_project.iter().any(|a| a == n))
 }
 
-/// gen3 `lane_advisor.policy_scope`: the policy one act reads, as the values it reads them by.
 fn policy_scope(row: &Value, seat: &Value, policy: &Value) -> Option<Value> {
     if !policy.is_object() || !row.is_object() || !seat.is_object() {
         return None;
@@ -2121,7 +2055,6 @@ fn policy_scope(row: &Value, seat: &Value, policy: &Value) -> Option<Value> {
     Some(scope)
 }
 
-/// gen3 `tokensource.families`: {provider: family} from `provider=family` words; the last word wins a provider.
 fn families(words: &[&str]) -> BTreeMap<String, String> {
     let mut out = BTreeMap::new();
     for word in words {
@@ -2135,13 +2068,10 @@ fn families(words: &[&str]) -> BTreeMap<String, String> {
     out
 }
 
-/// gen3 `tokensource.family_word`: the family a provider's pool is named for, else the provider's own word.
 fn family_word<'a>(provider: &'a str, fam_map: &'a BTreeMap<String, String>) -> &'a str {
     fam_map.get(provider).map(String::as_str).unwrap_or(provider)
 }
 
-/// gen3 `policy_fence`: refuse when the policy an act's caller read has changed. A `claim_policy` fences by the
-/// values the claim reads; a bare `policy_rev` fences by the whole revision.
 fn policy_fence(
     snap: &Value,
     row: &Value,
@@ -2162,8 +2092,6 @@ fn policy_fence(
     Ok(())
 }
 
-/// gen3 `lane_advisor.row_ready`: the row must be open and `rowreason.row_reason` must find no claim, dispatch,
-/// lane, blocker or foreign owner.
 fn row_ready(row: &Value, seat: &str, moving: bool) -> Result<(), Refused> {
     if row.get("status").is_none_or(Value::is_null) {
         return Err(refused(UNKNOWN, "row state unread"));
@@ -2184,8 +2112,6 @@ fn row_ready(row: &Value, seat: &str, moving: bool) -> Result<(), Refused> {
     }
 }
 
-/// gen3 `rowreason.row_reason`: (why, unknown) for why `row` cannot be dispatched for `seat` now, or None. Err: the row's
-/// ownership or blocker schema did not read. Duty 10's width reading asks it per held row (fleetd/bones/widthread.py).
 pub fn row_reason(row: &Value, seat: &str) -> Result<Option<(String, bool)>, &'static str> {
     let refs: Vec<&str> = row["refs"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
     for &r in &refs {
@@ -2223,8 +2149,6 @@ pub fn row_blocker(row: &Value) -> Option<(String, bool)> {
     row_block(row).ok().flatten()
 }
 
-/// gen3 `rowreason.row_block`: the row's own operation blocker or a `BLOCKED:` comment. An archived comment
-/// history cannot be resolved from a flat reading, so its presence is UNKNOWN, never clear.
 pub(crate) fn row_block(row: &Value) -> Result<Option<(String, bool)>, ()> {
     let empty = Vec::new();
     let blockers = match row.get("operation_blockers") {
@@ -2260,8 +2184,6 @@ pub(crate) fn row_block(row: &Value) -> Result<Option<(String, bool)>, ()> {
             }));
         }
     }
-    // gen3 3e207e913c (rowreason.row_block): the row's current act, the field `fleet step ID --act 'BLOCKED (proven): ...'`
-    // writes, holds it when it STARTS with the marker; an act that mentions a block further on is no block.
     if let Some(found) = row["next"].as_str().and_then(|act| blocked_line(act.lines().next().unwrap_or(""))) {
         return Ok(Some((format!("blocked: {found}"), false)));
     }
@@ -2284,13 +2206,10 @@ pub(crate) fn row_block(row: &Value) -> Result<Option<(String, bool)>, ()> {
     Ok(None)
 }
 
-/// gen3 rowreason's `BLOCKED` regex `(?im)^[ \t]*BLOCKED(?:[ \t]*\(proven\))?[ \t]*:[ \t]*(\S.*)$`, hand-scanned per line.
 fn blocked_comment(text: &str) -> Option<String> {
     text.lines().find_map(blocked_line)
 }
 
-/// One line of gen3's `BLOCKED` grammar: `BLOCKED:` or `BLOCKED (proven):` (the spelling `fleet step --act` writes, gen3
-/// 3e207e913c), then the reason, at most 200 characters of it.
 fn blocked_line(line: &str) -> Option<String> {
     let t = line.trim_start_matches([' ', '\t']);
     let rest = t.strip_prefix("BLOCKED")?.trim_start_matches([' ', '\t']);
@@ -2300,11 +2219,6 @@ fn blocked_line(line: &str) -> Option<String> {
     Some(captured.trim().chars().take(200).collect())
 }
 
-/// Whether a row's stand-down holds it from an offer to an idle seat (gen3 taskrows.standdown_blocks_offer, the work-offer
-/// rung's read): (why, unknown), or None when it carries none or it has lapsed. Only a missing key or null is absence; a
-/// stand-down without `until` is live; one whose `until` has passed still holds while its `reason_test` is owed, at most
-/// `lift_max_s` past it (`tasks.standdown.principal_lift_max_h`, task/10836); any other shape is a stand-down that did not
-/// read, and holds as UNKNOWN (gen3's UNREADABLE blocks). The field-size budget gen3's writer keeps is not re-judged here.
 pub fn standdown_hold(row: &Value, now: f64, lift_max_s: f64) -> Option<(String, bool)> {
     let raw = row.get("standdown").filter(|v| !v.is_null())?;
     let unreadable = |why: &str| Some((format!("stood down, but the stand-down does not read ({why})"), true));
@@ -2328,7 +2242,6 @@ pub fn standdown_hold(row: &Value, now: f64, lift_max_s: f64) -> Option<(String,
     (text("reason_test").is_some() && now < until + lift_max_s).then(|| (format!("stood down, reason re-test owed: {reason}"), false))
 }
 
-/// gen3 `lane_advisor.advise`: no optimistic default for coverage, freshness, project, width or custody.
 fn advise(
     row: &Value,
     seat: &Value,
@@ -2425,7 +2338,6 @@ fn advise(
 
 // -- capacity.routing_headroom ---------------------------------------------------------------------------------------
 
-/// gen3 `capacity.routing_headroom`: measured family supply for admission. UNKNOWN is never capacity.
 fn headroom(seat: &Value, pools: &Value, now: f64, floor: f64, provider_words: &[String]) -> Value {
     let words: Vec<&str> = provider_words.iter().map(String::as_str).collect();
     let fam_map = families(&words);
@@ -2457,7 +2369,6 @@ fn headroom(seat: &Value, pools: &Value, now: f64, floor: f64, provider_words: &
     }
     let pool = matched[0];
     if is_agy && pool.get("remaining_pct").is_some() {
-        // gen3's room_to_reset projection is not ported; an agy raw held publication reads UNKNOWN, never guessed.
         return json!({"state": UNKNOWN, "remaining": Value::Null, "why": "Antigravity pool projection unread"});
     }
     let left = num(&pool["left_pct"]).or_else(|| num(&pool["remaining_pct"])).or_else(|| num(&pool["remaining"]));
@@ -2519,9 +2430,6 @@ fn headroom(seat: &Value, pools: &Value, now: f64, floor: f64, provider_words: &
     out
 }
 
-/// gen3 `capacity._antigravity_binding`, the portable half: the trusted `antigravity_group` projection, then the
-/// provider/cli/family words. The vendor-cli live-driver legs are unserved (see the module header), so a group only
-/// the driver could prove stays unproven and its headroom reads UNKNOWN.
 fn antigravity_bound(seat: &Value, fam_map: &BTreeMap<String, String>) -> (bool, Value) {
     if seat.get("antigravity_group").is_some() {
         return (true, seat["antigravity_group"].clone());
@@ -2529,12 +2437,9 @@ fn antigravity_bound(seat: &Value, fam_map: &BTreeMap<String, String>) -> (bool,
     let known = seat["provider"].as_str() == Some("antigravity")
         || seat["cli"].as_str() == Some("agy")
         || seat["family"].as_str().is_some_and(|f| family_word(f, fam_map) == "antigravity");
-    // harness == "vendor-cli" would consult the live driver for the launched model's group; unserved, the answer is
-    // (known, no group) — the same "cannot tell" branch gen3 takes when the driver names no model.
     (known, Value::Null)
 }
 
-/// gen3 `_antigravity_rooms`: the native room with the seat's named meter, or None when the seat is not antigravity.
 fn antigravity_rooms<'a>(seat: &Value, rooms: &'a [Value], fam_map: &BTreeMap<String, String>) -> Option<Vec<&'a Value>> {
     let (agy, group) = antigravity_bound(seat, fam_map);
     if !agy {

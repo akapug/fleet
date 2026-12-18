@@ -1,9 +1,6 @@
-//! `fleet seat rest SEAT --end` reads the pane before it ends a rest, and takes back what the wall door told the seat
-//! (task/13834 items 2 and 4). Each tooth drives the duty's own words door with a pane host that records every key.
-//!
-//! THE INCIDENT (12-15): a rest was ended while the seat's pane stood on its CLI's own page, where Enter picks an option, so
-//! the next typed wake could have pressed it; and the wall door's "RESTING until <date>" row stayed in the seat's inbox, so
-//! the seat read it after the rest was over and rested again by itself.
+//! THE INCIDENT: a rest was ended while the seat's pane stood on its CLI's own page, where Enter picks an option,
+//! so the next typed wake could have pressed it; and the wall door's "RESTING until <date>" row stayed in the
+//! seat's inbox, so the seat read it after the rest was over and rested again by itself.
 use super::*;
 use crate::cliprompt::tests::{CLAUDE_ACCOUNT, CLAUDE_BOX};
 use crate::host::{Draft, HostError, Pane, PaneHost, Start};
@@ -58,7 +55,7 @@ impl Estate {
     /// `SEAT` with its pane showing `screen`, and a chat door that records each row (or refuses it: `post_fails`).
     fn new(screen: Option<&str>) -> Self {
         static SEQ: AtomicU64 = AtomicU64::new(0);
-        let root = std::env::temp_dir().join(format!("gen5-rest-end-{}-{}", std::process::id(), SEQ.fetch_add(1, Ordering::Relaxed)));
+        let root = std::env::temp_dir().join(format!("current-rest-end-{}-{}", std::process::id(), SEQ.fetch_add(1, Ordering::Relaxed)));
         let _ = fs::remove_dir_all(&root);
         let global = root.join("_global");
         let state = global.join("front");

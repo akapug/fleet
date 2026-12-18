@@ -12,6 +12,7 @@ If you give each agent its own folder with `--config-home`, as the Quickstart do
 | `settings.json` `autoContinueAtUsageLimit` | `false` | Claude Code does not wait and resume spending by itself after a usage limit resets. | nothing turns this off |
 | `settings.json` `env.CLAUDE_CODE_AUTO_COMPACT_WINDOW` | the compaction window (1,000,000 by default) | Sets when Claude Code compacts without changing the profile's maximum context size. | `seatconfig.auto_compact_window` |
 | `settings.json` `subagentPromptCacheTtl` | `"1h"` by default | Subagent requests get the one-hour prompt cache a subscription's main conversation has, so a subagent waiting past five minutes does not rewrite its whole context. | `seatconfig.subagent_prompt_cache_ttl` |
+| `settings.json` `env.CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG` | nothing by default; `"1"` on a shared account's home when you let Fleet answer Claude Code's account question, removed from a project's own account | After Fleet moves agents to another of your shared accounts, each one goes on with its next message instead of stopping at "This session belongs to another account". | `autoswitch.account_copy_auto_send` |
 | `settings.json` `env.CLAUDE_CODE_EXPERIMENTAL_CODE_MODE` | `"1"` on a home a listed seat names, removed from every other | Turns on Claude Code's experimental code mode for the agents you list, and removes it from every other folder. | `seatconfig.code_mode_seats` |
 | `settings.json` `skillListingBudgetFraction` | a fraction sized from the installed skill descriptions | Leaves room for the descriptions of Fleet's listed skills. | `seatconfig.skill_listing_bundled_chars` |
 | `settings.json` `skillOverrides` | every shared skill outside `skills.front` set to `user-invocable-only` | Skills outside `skills.front` stay out of the model's list to save context. They still load by name. | `skills.rest_listing` |
@@ -28,7 +29,7 @@ If you give each agent its own folder with `--config-home`, as the Quickstart do
 | `.claude.json` `cachedGrowthBookFeatures` | Claude Code's precomputed-compaction flag forced on | Lets Claude Code prepare a compaction before it is needed. Repeated on a timer. | `precompute.force_flags` |
 | `settings.json` `env` (an agent behind a proxy) | a stale `CLAUDE_AUTOCOMPACT_PCT_OVERRIDE` removed | Lets Claude Code choose its own compaction point. | `seat.env` |
 | `fleet-claude-home` (a symlink) | re-pointed on an account switch | Agents that share this link follow you to the new account. | `accounts.fleet_home_path` |
-| `.claude.json` `projects` | re-keyed after `fleet projects move --apply` | Keeps folder trust and session history when you move a project. | nothing (an explicit command) |
+| `.claude.json` `projects` | unchanged when you move a project folder | Updating the project path in Fleet does not transfer Claude Code’s folder trust or session history. | nothing |
 | `claude` argv | `--permission-mode bypassPermissions` | **Agents start with permission prompts off.** Other values: `acceptEdits`, `auto`, `manual`, `dontAsk`, `plan`. | `seat.launch_permission_mode` |
 | `claude` on `PATH` (`~/.local/bin/claude`) | Fleet's own start script | Sets a temporary folder, finds the right session on `--resume`, and limits memory. The manual install does not add it. | nothing |
 

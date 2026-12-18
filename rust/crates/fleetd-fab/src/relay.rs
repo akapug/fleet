@@ -7,17 +7,11 @@ use fleetd_infra::crypto::{hex_encode, random_bytes, sha256_hex};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 
-// ---------------------------------------------------------------------------
-// Rooms: share / unshare / post / pull / ack (gen3 `fabd/roomrelay.py`)
-// ---------------------------------------------------------------------------
-//
 // One fleet (A) shares one room of one project with one principal of another fleet (B); B posts text under its own
 // operation key; A's own daemon drains the outbox (`room.pull`), writes each post as its own row, and answers
 // (`room.ack`). Nothing B sends is authority: a post's body is its text alone, and the sender is the fact fabd
 // authenticated. Never-pulled posts are DROPPED on unshare; a pulled-but-unanswered outcome stays UNKNOWN until a
 // persisted final-ack deadline, then EXPIRES — never read as dropped.
-//
-// Gen3 refusal codes map onto gen5's typed codes: DENIED -> FORBIDDEN, INVALID/KEY_REQUIRED -> BAD_REQUEST.
 
 /// A room as its fleet names it on disk: one spelling per room, and a DM lane (`dm-`) is a seat's private lane, never
 /// shareable.
@@ -50,7 +44,6 @@ fn req_key<'a>(params: &'a Value, policy: &crate::policy::PolicyEngine) -> Resul
     Ok(key)
 }
 
-/// The project a relay op names, refused when it is not one this fab knows (gen3 `_project` -> DENIED).
 fn relay_project(store: &dyn FabStore, params: &Value) -> Result<String, FabError> {
     let name = params
         .get("project")
@@ -89,8 +82,6 @@ fn new_grant_id() -> Result<String, FabError> {
     Ok(format!("rgnt_{}", hex_encode(&random_bytes::<12>()?)))
 }
 
-/// The keyed replay of a relay write: the same key with the same payload is the same operation (its op id), and the
-/// same key with other words is `PAYLOAD_CONFLICT` (gen3 `_existing_op`).
 fn replay_op(
     store: &dyn FabStore,
     project: &str,
@@ -140,10 +131,6 @@ pub fn room_share(
         .ok_or_else(|| FabError::bad_request("principal: another principal's id"))?
         .to_owned();
     let key = req_key(params, policy)?.to_owned();
-    // gen3 (`fabd/roomrelay.py:66` -> `_require` -> `_granted`) holds `room.share` only where an admin named it: its
-    // admin shortcut covers `ADMIN_READ_CAPS` alone, which is `("job.read",)` (`fabd/server.py:98`), so a domain
-    // admin with no explicit grant is DENIED. The general `authorize` shortcut would let any domain admin (the seeded
-    // `root` included) expose any project's room to another fleet, so this one capability checks the grant itself.
     policy.ensure_credential_stands(&*store, actor)?;
     if !store.principal_has_grant(actor, "room.share", Some(&project), None) {
         return Err(FabError::forbidden(format!(
@@ -315,9 +302,6 @@ pub fn room_post(
 ) -> Result<Value, FabError> {
     let project = relay_project(&*store, params)?;
     let room = room_name(params.get("room").and_then(Value::as_str))?.to_owned();
-    // gen3 validates the key at `server.py:803-807` (`_key`, called from `roomrelay.py:123`) before it looks at
-    // anything else: 8..=128 printable characters or `KEY_REQUIRED`. Dispatch-level validation skips `room.post`
-    // because it is not a keyed-idempotency op (`policy.rs` `op_uses_key_as_idempotency`), so the op validates here.
     let key = req_key(params, policy)?.to_owned();
     let text = params
         .get("text")
@@ -495,11 +479,6 @@ pub fn room_pull(
         })
         .map(|(op_id, d)| (op_id.clone(), d.created_ms))
         .collect();
-    // Oldest first, as gen3 orders the outbox (fabd/roomrelay.py:178 `ORDER BY d.created_at, d.rowid`): the delivery's
-    // created time, a same-millisecond tie broken by the order the posts were written, which is the order of their ops in
-    // the append-only `room_ops` (gen3's rowid). 12-10: the tie fell to the op id, a random token, so three posts sent in
-    // one millisecond were handed out as n0,n2 or n1,n0 (5 of 12 runs of the_pull_hands_out_only_active_grant_pending_
-    // posts_oldest_first alone, job_791e340097817fb68fc47733).
     let written: std::collections::HashMap<&str, usize> = store
         .snapshot()
         .room_ops

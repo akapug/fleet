@@ -1,39 +1,9 @@
-//! An [ACT] ask or a meeting invite this seat never answered, said again at its tool boundary (gen3
-//! fleetd/chatread/owedasks.py; its native twins rust/crates/fleetd-chat/src/owedasks.rs and
-//! rust/crates/fleetd-rulehost/src/owed_facts.rs). One ledger per seat under the chat store,
-//! `<chat>/state/owedask/owed.<slug>`, beside its room cursor `cur.<slug>` and its lock `lock.<slug>`:
-//!
-//!  - [`due`] reads the ledger as the last scan left it (`due(seat, scan_first=False, report=said)`, the rung's read):
-//!    the unread-span UNKNOWN line, then each ask past its `chat.owed_ask_after_s` wait and its last telling that no
-//!    ack closes, worded as gen3 words it, and whether a scan is owed (`stale`).
-//!  - [`work`] is the after-answer pass under the seat's ledger lock (`_owed_work`): the told marks of the asks the
-//!    note said (`mark_told`), and a scan when the ledger read stale (`refresh` -> `scan`), the ledger saved when
-//!    either wrote.
-//!
-//! Who answered what is `pending`'s `Said` (gen3 `classify.Said`), the record the inbox's view keeps too, persisted
-//! here (`ids`, `named`).
-//!
-//! ONE AUTHORITATIVE CHECKPOINT: the scan's per-room positions (`cursor`) live in the owed ledger beside the asks and
-//! are written with them in one atomic save ([`commit`]), so a save that fails moves neither and the rows are read
-//! again (gen3 saves `cur` first, so a failed ledger save after it lost the asks it read). gen3's `cur` file is read
-//! only for a ledger gen3 wrote, and kept as a mirror for a rollback.
-//!
-//! A LOST OR REWOUND CHECKPOINT NEVER REPLAYS OLD ROWS AS NEW (the 12-04 replay class: a cursor re-created behind where
-//! the reader had been re-delivered 320 old rows). A separate file, `floor.<slug>`, holds per room the furthest offset
-//! any committed scan read, moved forward only and written after the ledger. A row at or below it (or below the
-//! checkpoint's offset) is never filed as a new ask: a re-read for proof, capped or not, re-proves the asks already held
-//! and files nothing else, and never lowers the floor. A missing or rewound checkpoint for a room holding no ask resumes
-//! at the floor, and a lost ledger beside a floor is no first join, so rows appended since the last scan are still read.
-//!
-//! FLOORS (each changes an answer only where named):
-//!  - No resident index (gen3 `owedindex.settled()` is None wherever no resident runs): every listed room is visited
-//!    from its own cursor.
-//!  - The room listing yields only names that are their own slug (`readop::rooms`), so no two listed names share one
-//!    file and gen3's alias mirroring has nothing to mirror.
-//!  - The ledger lock is waited for at most `chat.owed_ask_lock_wait_s`; past it the pass does nothing and no retry is
-//!    armed: the ledger stays stale, so the seat's next boundary owes the scan again (gen3's Rust twin's floor).
-//!  - An obligation's page (`tags.paged_ask`) is not read as an ask: `pending::is_ask` has no page arm yet, so `bound`
-//!    is never set here.
+//! A LOST OR REWOUND CHECKPOINT NEVER REPLAYS OLD ROWS AS NEW. A separate file, `floor.<slug>`, holds per room the
+//! furthest offset any committed scan read, moved forward only and written after the ledger. A row at or below it
+//! (or below the checkpoint's offset) is never filed as a new ask: a re-read for proof, capped or not, re-proves
+//! the asks already held and files nothing else, and never lowers the floor. A missing or rewound checkpoint for a
+//! room holding no ask resumes at the floor, and a lost ledger beside a floor is no first join, so rows appended
+//! since the last scan are still read.
 
 use crate::names::{canonical, clip, names_match, row_text};
 use crate::pending::{commit_key, epoch, is_ask, AckMap, Said};
@@ -399,8 +369,6 @@ struct Span {
 /// `_span(room, ident, off, cap)`: the rows past `off` on the file `ident` names, at most `cap` bytes; None when it is
 /// another file now or would not read.
 fn span(store: &ChatStore, room: &str, ident: (u64, u64), off: u64, cap: u64) -> Option<Span> {
-    // gen3 _span opens the room as every chat reader does.
-    // fail-open-allow: a room that will not open is availability unknown, said as an unread span, never a clean zero
     let mut fh = fs::File::open(store.room_path(room)).ok()?;
     let md = fh.metadata().ok()?;
     if (md.dev(), md.ino()) != ident {
@@ -556,7 +524,6 @@ fn carry_forward_reborn(
     Some(mapped_off)
 }
 
-/// Resume a proven cursor, or upgrade a prejoined cursor that need not prove a held ask (gen3 `scan`'s reset test).
 fn resume_offset(proof: &mut Map<String, Value>, prev: Option<&Value>, ident: (u64, u64), size: u64, stamp: i64,
                  has_ask: bool) -> Option<u64> {
     let [dev, ino, off] = triple(prev)?;
@@ -582,16 +549,11 @@ pub struct Scanned {
     pub floor: Map<String, Value>,
 }
 
-/// Make a scan durable, in this order: the owed ledger with its asks, answers and checkpoint (`cursor`) in ONE atomic
-/// write, so a scan whose save fails moved nothing and its rows are read again; then the replay floor, which therefore
-/// never runs ahead of a ledger that holds what was read below it; then gen3's `cur` file, a mirror kept only so a
-/// rollback to gen3 resumes where this ledger is (gen5 never reads it back while the ledger holds a checkpoint).
 fn commit(store: &ChatStore, seat: &str, state: &Map<String, Value>, scanned: Option<&Scanned>) -> Result<(), String> {
     save(&ledger_path(store, seat, "owed"), state)?;
     let Some(scanned) = scanned else { return Ok(()) };
     save(&ledger_path(store, seat, "floor"), &scanned.floor)?;
     if let Some(Value::Object(cursor)) = state.get("cursor") {
-        // The mirror holds each room's trusted offset, never a capped re-read's progress (gen3 has no floor to stop it).
         let mut mirror = cursor.clone();
         if let Some(Value::Object(rooms)) = mirror.get_mut("rooms") {
             for (room, pos) in rooms.iter_mut() {
@@ -606,10 +568,19 @@ fn commit(store: &ChatStore, seat: &str, state: &Map<String, Value>, scanned: Op
                 }
             }
         }
-        // A mirror that did not write leaves gen3's resume behind gen5's; the ledger's own checkpoint is unaffected.
         let _ = save(&ledger_path(store, seat, "cur"), &mirror);
     }
     Ok(())
+}
+
+fn with_aliases(store: &ChatStore, seat: &str, names: &[String], now: i64) -> Vec<String> {
+    let mut out = names.to_vec();
+    for alias in crate::roster::seat_all_aliases(store, seat, now) {
+        if !alias.is_empty() && !out.iter().any(|n| n.eq_ignore_ascii_case(&alias)) {
+            out.push(alias);
+        }
+    }
+    out
 }
 
 /// `scan(seat, names, state, now)`: fold the rows appended since this seat's last scan into `state` (asks to it,
@@ -617,7 +588,8 @@ fn commit(store: &ChatStore, seat: &str, state: &Map<String, Value>, scanned: Op
 /// it already owes are read back.
 pub fn scan(store: &ChatStore, seat: &str, names: &[String], state: &mut Map<String, Value>, now: f64, s: &Settings)
     -> Result<Scanned, String> {
-    // The checkpoint is the ledger's own; gen3's cur file is read only for a ledger gen3 wrote (it has none).
+    let expanded = with_aliases(store, seat, names, now as i64);
+    let names = expanded.as_slice();
     let cur = match state.get("cursor") {
         Some(Value::Object(cur)) => cur.clone(),
         _ => load(&ledger_path(store, seat, "cur"))?,
@@ -663,8 +635,6 @@ pub fn scan(store: &ChatStore, seat: &str, names: &[String], state: &mut Map<Str
             prev_triple = Some([dev, ino, seen_off]);
         }
         let prev_val = prev_triple.map(|[d, i, o]| at_json(d, i, o));
-        // A file a journal-proven retention cut replaced (state/rowhome/<room>.reborn) carries its cursor forward
-        // (main 2b0dd844bd); the replay floor is per file, so the new file starts with no guard below the carried spot.
         let prev = resume_offset(proof, prev_val.as_ref(), (dev, ino), size, stamp, has_ask).or_else(|| {
             let old = (!faults.contains(room)).then(|| triple(rooms.get(room)))??;
             carry_forward_reborn(store, room, proof, old, (dev, ino, size), &mut asks)
@@ -744,10 +714,6 @@ pub fn scan(store: &ChatStore, seat: &str, names: &[String], state: &mut Map<Str
             proof.insert("complete".to_string(), Value::Bool(true));
             proof.insert("stamp".to_string(), json!(stamp));
         }
-        // Two positions: `progress`, where this scan's (possibly capped) proof re-read stopped, which gen5 resumes from;
-        // and the trusted one, forward only, which a proof re-read never lowers. gen3 reads a room's proof `at` and its
-        // cur offset as one resume point (owedasks.py scan's reset test) and has no floor, so `at` and the cur mirror
-        // carry the trusted offset: a gen3 reader resumes there, and never re-reads history it would file as new.
         let trusted = off.max(guard.unwrap_or(0));
         proof.insert("progress".to_string(), at_json(dev, ino, off));
         proof.insert("at".to_string(), at_json(dev, ino, trusted));
@@ -822,11 +788,7 @@ pub fn work(store: &ChatStore, seat: &str, names: &[String], marks: &[String], s
     Ok(pass_scan.is_some())
 }
 
-/// `redact_ask(row_id, tombstone)`: replace any cached ask snippet for `row_id` across every seat's ledger with the
-/// tombstone, each under its seat's ledger lock. The redaction door calls it once the room is rewritten
-/// (redactrow.scrub), and again on a retry of a row already redacted: it is idempotent. `Err` names every ledger it
-/// could not scrub (a lock not had, a ledger that did not read or write, a directory that did not list), so the door
-/// says the redaction is incomplete rather than claiming a full scrub; gen3 skips such a ledger silently.
+/// `redact_ask(row_id, tombstone)`: replace any cached ask snippet for `row_id` across every seat's ledger with the tombstone, each under its seat's ledger lock.
 pub fn redact_ask(store: &ChatStore, s: &Settings, row_id: &str, tombstone: &str) -> Result<(), String> {
     let dir = store.state_family_dir(FAMILY);
     let entries = match fs::read_dir(&dir) {
@@ -919,10 +881,7 @@ fn text_or(v: Option<&Value>, default: &str) -> String {
 /// One due row: the ask's id (None for the unread-span line) and the line `due` words for it.
 pub type DueRow = (Option<String>, String);
 
-/// `due(seat, names, now, scan_first=False, report)`: the seat's due rows in `due`'s order and `report["stale"]`
-/// (whether a scan is owed). Err is the raise `due` would raise on an unreadable or corrupt ledger (its type and text).
-/// The seat's names (`address.seat_names`: it and its live aliases, a roster read) are asked only of an ask due to be
-/// said, as gen3 asks them.
+/// `due(seat, names, now, scan_first=False, report)`: the seat's due rows in `due`'s order and `report["stale"]` (whether a scan is owed).
 pub fn due(store: &ChatStore, seat: &str, names: impl FnOnce() -> Vec<String>, now: f64, s: &Settings)
     -> Result<(Vec<DueRow>, bool), String> {
     let mut names = Some(names);
@@ -957,7 +916,7 @@ pub fn due(store: &ChatStore, seat: &str, names: impl FnOnce() -> Vec<String>, n
         }
         let room = text_or(ask.get("room"), "");
         if let Some(read) = names.take() {
-            known = read();
+            known = with_aliases(store, seat, &read(), now as i64);
         }
         let by = rooms.entry(room.clone()).or_insert_with(|| ack_map(store, &room)).get(aid.as_str());
         if acked(by, ask.get("from"), &known) {
@@ -1002,7 +961,7 @@ mod tests {
     use super::*;
     use std::io::Write as _;
 
-    const NOW: f64 = 1_790_000_000.0; // 2026-09-21T14:13:20Z
+    const NOW: f64 = 1_790_000_000.0;
 
     fn chat(tag: &str) -> (PathBuf, ChatStore) {
         let root = std::env::temp_dir().join(format!("owedasks-{tag}-{}", std::process::id()));
@@ -1030,9 +989,6 @@ mod tests {
         fleetd_infra::time::UtcTimestamp::from_unix_parts(at as i64, 0).unwrap().format_utc_seconds()
     }
 
-    /// gen3 owedasks.rs a_scan_files_asks_and_a_reply_settles_one_for_good: a first scan baselines history; an [ACT] ask
-    /// and a meeting invite are filed, a plain mention is not; a reply settles the ask, and the kept answer still settles it
-    /// on the next scan; a ledger scanned under scan_every_s ago is not scanned again.
     #[test]
     fn a_scan_files_asks_and_a_reply_settles_one_for_good() {
         let (root, store) = chat("settle");
@@ -1080,9 +1036,6 @@ mod tests {
         let _ = fs::remove_dir_all(&root);
     }
 
-    /// gen3 owed_facts.rs each_due_ask_is_worded_as_due_words_it_in_ts_order, and its ack cases: the unread-span line,
-    /// then each due ask in ts order, worded as gen3's due() words it; the seat's own ack (under any of its names) or the
-    /// sender's withdrawal closes one; a missing ledger is stale.
     #[test]
     fn each_due_ask_is_worded_as_due_words_it_in_ts_order() {
         let (root, store) = chat("worded");
@@ -1142,7 +1095,6 @@ mod tests {
         let owed_path = ledger_path(&store, "seat-a", "owed");
         fs::create_dir_all(owed_path.parent().unwrap()).unwrap();
 
-        // Build a ~25 KB owed ledger with 20 due asks in `fleet-rebuild`.
         let mut asks_map = Map::new();
         let pad = "p".repeat(1_000);
         for i in 0..20u64 {
@@ -1150,7 +1102,7 @@ mod tests {
             asks_map.insert(
                 aid,
                 json!({
-                    "room": "fleet-rebuild",
+                    "room": "fleet-main",
                     "from": "lead",
                     "ts": "2026-09-21T12:00:00Z",
                     "text": format!("ask-{i} {pad}"),
@@ -1161,15 +1113,14 @@ mod tests {
         }
         let doc = json!({
             "asks": asks_map,
-            "proofs": {"fleet-rebuild": {"availability": "observed", "generation": 7, "complete": true}},
+            "proofs": {"fleet-main": {"availability": "observed", "generation": 7, "complete": true}},
             "scanned": NOW - 10.0,
         })
         .to_string();
         assert!(doc.len() > 20_000, "owed fixture len={}", doc.len());
         fs::write(&owed_path, &doc).unwrap();
 
-        // Build a ~500 KB ack file for `fleet-rebuild`.
-        let ack_path = store.ack_path("fleet-rebuild");
+        let ack_path = store.ack_path("fleet-main");
         fs::create_dir_all(ack_path.parent().unwrap()).unwrap();
         let mut ack_body = String::with_capacity(550_000);
         for i in 0..3_000u64 {
@@ -1238,7 +1189,7 @@ mod tests {
         // Invalidation 1: appending an ack immediately closes that ask.
         crate::pending::record(
             &store,
-            "fleet-rebuild",
+            "fleet-main",
             &crate::pending::Act {
                 seat: "seat-a",
                 keys: &["aaaa000000000000".to_string()],
@@ -1295,8 +1246,6 @@ mod tests {
         keys
     }
 
-    /// gen3 `redactrow.scrub` -> `owedasks.redact_ask`: redacting a row through the redaction door replaces its cached
-    /// snippet in every seat's ledger with the tombstone's text and invalidates the settled ledger cache.
     #[test]
     fn a_redaction_replaces_the_cached_snippet() {
         let (root, store) = chat("redact-scrub");
@@ -1355,9 +1304,9 @@ mod tests {
         let _ = fs::remove_dir_all(&root);
     }
 
-    /// THE CHECKPOINT INVARIANT (12-04): a lost checkpoint never files an old row as a new ask. Here the checkpoint is
-    /// the ledger's own, so a lost cur file changes nothing; and a lost ledger beside the replay floor files only what
-    /// was posted since: never history, never an ask it held before.
+    /// THE CHECKPOINT INVARIANT: a lost checkpoint never files an old row as a new ask. Here the checkpoint is the
+    /// ledger's own, so a lost cur file changes nothing; and a lost ledger beside the replay floor files only what was
+    /// posted since: never history, never an ask it held before.
     #[test]
     fn a_lost_checkpoint_never_replays_old_rows_as_new_asks() {
         let (root, store) = chat("lost-checkpoint");
@@ -1379,7 +1328,6 @@ mod tests {
         let (said, _) = due(&store, "bob", || names.clone(), NOW + 2200.0, &limits(60)).unwrap();
         assert!(!said.is_empty() && said.iter().all(|(_, l)| l.starts_with("[fleet chat] OWED ASK")), "{said:?}");
 
-        // The whole ledger lost, its gen3 mirror too: only what was posted since is filed.
         fs::remove_file(ledger_path(&store, "bob", "owed")).unwrap();
         fs::remove_file(ledger_path(&store, "bob", "cur")).unwrap();
         append_room(&root, "ops", &json!({"id": "0000000000a4", "from": "carol", "ts": at, "text": "@bob [ACT] posted after the loss"}));
@@ -1416,7 +1364,6 @@ mod tests {
         let _ = fs::remove_dir_all(&root);
     }
 
-    /// Codex HOLD 18170b32 (1): a scan whose ledger save fails moves nothing, so the next scan reads its rows again.
     #[test]
     fn a_scan_whose_save_fails_reads_its_rows_again() {
         let (root, store) = chat("failed-save");
@@ -1435,8 +1382,6 @@ mod tests {
         let _ = fs::remove_dir_all(&root);
     }
 
-    /// Codex HOLD 18170b32 (2): a capped proof re-read takes multiple passes and never lowers the replay floor or
-    /// refiles history, and the gen3 `cur` mirror keeps the trusted offset.
     #[test]
     fn a_capped_proof_rebuild_never_lowers_the_floor() {
         let (root, store) = chat("capped-rebuild");
@@ -1577,7 +1522,6 @@ mod tests {
         assert!(work(&store, "bob", &names, &[], true, NOW - 50.0, &big_lim).unwrap());
         assert_eq!(asks(&store).len(), 2);
 
-        // Rotate with .reborn dropping aaaa000000000001 while keeping aaaa000000000002 (> 15 KB retained).
         let (new_dev, new_ino) = rotate_room(&root, &store, cut, true);
         let kept_size = fs::metadata(root.join("main.jsonl")).unwrap().len();
         assert!(kept_size > cap_lim.scan_cap_bytes * 3);
@@ -1608,8 +1552,6 @@ mod tests {
         let unrec_off = load(&ledger_path(&store, "bob", "cur")).unwrap()["rooms"]["main"][2].as_u64().unwrap();
         assert!(unrec_off <= cap_lim.scan_cap_bytes, "unrecorded replacement must rewind to 0, got off={unrec_off}");
 
-        // 3. Fail-closed: if the checkpoint's faults name the room, a .reborn cut MUST NOT carry forward past the fault.
-        // The checkpoint is the owed ledger's own `cursor` (gen3's cur file is a mirror gen5 never reads back).
         assert!(work(&store, "bob", &names, &[], true, NOW + 20.0, &big_lim).unwrap());
         let owed_path = ledger_path(&store, "bob", "owed");
         let mut owed_doc = load(&owed_path).unwrap();

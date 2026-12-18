@@ -1,36 +1,3 @@
-//! Duty 10's width sensor on duty 5's clock (gen3 a8e73dcfbc). The reading of one seat's width (fleetd/bones/widthread.py
-//! `reading`, with widthresource.py `idle_resource` and `continuity`), its producer (the width half of the idle-seat pass,
-//! fleetd/bones/idleseat.py:437-441, and the seat's own turn, width.py `notes`), and what fleetd/bones/width.py `mount`
-//! registers over it: the `width` projection, the `under-width` and `lane-owing` subscriptions and their remedies
-//! `width-post` and `lane-owing-post`. The fold, its keys and its texts are duty 5's (fleetd_bones::lane_passes, width.py's
-//! `apply`, `query`, `due` and texts); this module reads and mounts them.
-//!
-//! THE READING joins the seat's fresh free-slots memo (duty 8's reader of gen3 capacity.slots_memo_state), the project
-//! its memo places it in and that project's lead (the registry), and its own rows of the task union (duty 8's
-//! `task_rows`, gen3 queue_pull.read_tasks), walked once per union version by owner (gen3 widthread `_owned`). On them it
-//! judges the capacity board's own load verdict (crate::board::load_verdict), the proven-no-work state (duty 8's
-//! row_reason per held row), the oldest own ready row behind an IDLE LANES deficit (`owing`), and, beside ready rows, the
-//! seat's positively idle binding resource (`capacity.width_resources`: fresh takeable credit in the pool publication, or a
-//! free device in the box-booking plan). Gen3's open [ACT] asks counted as held work (widthread `bind_acts`) have no reader
-//! bound in gen5 yet: like gen3 with none bound, they count none.
-//!
-//! THE PRODUCER. Gen3 read every registered seat each `bones.idleseat.look_s` and emitted `seat.width` for each; here the pass
-//! runs on that deadline and emits a seat's event only when its data moved since the last one said (O(change) downstream:
-//! the fold's own clocks, `valid_until` and `owing_valid_until`, already judge staleness at every read). The seat's own turn
-//! reads the same way through duty 6's `width.notes` fact and posts its event into the kernel (`Bones::post`); both share the
-//! last-said map, so neither hides the other's newer reading. The seat.idle half of gen3's pass is duty 8's (OPEN-C).
-//!
-//! ONE POST PER (obligation, recipient) PER RESIDENT (gen3 2e1b722168, 6304c4ec65): each subscription posts at the opening
-//! of an obligation, and the remedy at its deadline delivers only to a recipient the opening did not reach; a reused key
-//! after a restart is posted, not undelivered.
-//!
-//! ONE LANE-OWING POST PER SEAT AND OWED ROW (12-07 hl/18, 12-09 hl/67): a deficit's episode lapses and reopens whenever
-//! the slots memo outlives its freshness or one reading names no deficit, and gen3's episode key (width.py
-//! `lane-owing/<seat>@<owing_since>`, kept here as the obligation id) re-told the same row at each reopening: hl/67 four
-//! times in two hours at local-ai-claude, after two BLOCKED acks. The obligation stays per episode; its post is keyed by
-//! the seat and the owed row id, told again only when the seat comes to owe another row or `capacity.owing_retell_s`
-//! passes (0: never), and that key is the chat delivery key, so a restart re-tells nothing either. The row's revision is
-//! not in the key: the seat's own answer (an `observed` record, a comment) writes the row.
 
 use crate::settings::Settings;
 use fleetd_bones::clock::{Body, Ctx, Input, Mount, Outcome};
@@ -55,18 +22,14 @@ pub const SUB_UNDER: &str = "timer:kernel:sub:under-width";
 pub const SUB_OWING: &str = "timer:kernel:sub:lane-owing";
 pub const POST_UNDER: &str = "width-post";
 pub const POST_OWING: &str = "lane-owing-post";
-/// duty 6's fact: the seat's own clauses for this turn's state line (gen3 width.py `notes`).
 pub const NOTES_FACT: &str = "width.notes";
-/// gen3 capacity.OPEN_STATUSES (fleetd/taskrows.py).
 const OPEN_STATUSES: [&str; 2] = ["open", "in_progress"];
-/// gen3 capacity SHARED, BEHIND, ON_PACE, UNKNOWN and TRANSITION_KEYS.
 const SHARED: &str = "shared";
 const TAKEABLE: [&str; 2] = ["BEHIND", "ON PACE"];
 const TRANSITION_KEYS: [&str; 4] = ["authority_until", "next_reset_at", "horizon_at", "evidence_until"];
 /// chat's typed refusal of a reused key with other words (fleetd-chat ChatError::KeyReused): the row is on disk.
 const REUSED: &str = "operation key reused";
 
-/// Duty 8's task union (gen3 read_tasks): the rows by id and the published union whose `homes` place an own-ledger row.
 #[derive(Clone)]
 pub struct Union {
     pub rows: Arc<View>,
@@ -77,14 +40,12 @@ pub type Tasks = Arc<dyn Fn() -> Result<Union, String> + Send + Sync>;
 /// Nonblocking hook union reader: `Ok(None)` when a cold multi-MiB ledger is still warming in the background.
 pub type HookTasks = Arc<dyn Fn() -> Result<Option<Union>, String> + Send + Sync>;
 
-/// The proven-no-work state (gen3 widthread `_nowork`).
 #[derive(Clone, Debug, PartialEq)]
 pub enum NoWork {
     Unknown(String),
     Proven(Vec<(String, String)>),
 }
 
-/// One seat's reading (gen3 widthread `_reading`'s doc). Every field gen3 leaves None when it did not read is None here.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Reading {
     pub seat: String,
@@ -113,7 +74,6 @@ pub struct Reading {
 }
 
 impl Reading {
-    /// The `seat.width` event's data (gen3 width.py `event`).
     pub fn event(&self) -> Value {
         json!({"seat": self.seat, "under": self.under, "width": lanes::width_text(self.running, self.effective), "held": self.held,
                "project": self.project, "lead": self.lead, "since": self.since, "ready": self.ready, "resource": self.resource,
@@ -121,8 +81,6 @@ impl Reading {
                "owing_valid_until": self.owing_valid_until})
     }
 
-    /// The seat's own clauses for this turn (gen3 width.py `notes`): the width clause while it is under its width, else the
-    /// proven-no-work state, else the lane-deficit clause; none when it is none of them.
     pub fn notes(&self) -> Vec<String> {
         let (run, eff) = (self.running, self.effective);
         let said = lanes::width_clause(self.under == Some(true), run, eff, self.held, self.resource.as_deref())
@@ -152,9 +110,7 @@ fn hold<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// The union's rows by owner (casefold), and the umbrellas (rows an open row names through one of
-/// `capacity.width_umbrella_links`), walked once per union version (gen3 widthread `_owned`, 11-16: 0.79 CPU-s a pass over
-/// 11,518 rows when each seat walked the whole fold).
+/// The union's rows by owner (casefold), and the umbrellas (rows an open row names through one of `capacity.width_umbrella_links`), walked once per union version.
 #[derive(Default)]
 struct Owned {
     of: Option<Arc<View>>,
@@ -187,12 +143,6 @@ impl Owned {
     }
 }
 
-/// Why a row is held from dispatch, and so is neither a ready row of the idle-credit nag nor owed by the lane deficit: duty
-/// 8's row reason (a claim, a dispatch, a lane, a `BLOCKED:` comment or act, an operation blocker), a placement whose
-/// state `capacity.width_hold_states` names (`fab task place --hold`), an umbrella whose open children carry the work, or,
-/// while `capacity.width_hold_standdown` is on, a live stand-down (`standdown`, gen3 taskrows.standdown_blocks_offer: the
-/// work-offer rung never hands such a row to an idle seat, so the lane deficit does not ask for it either; `standdown`
-/// holds the reason re-test's bound, `tasks.standdown.principal_lift_max_h`, in seconds).
 struct Holds {
     states: Vec<String>,
     umbrellas: BTreeSet<String>,
@@ -280,7 +230,6 @@ impl Reader {
         }
     }
 
-    /// gen3 widthread `reading`: the joined reading with its resource stretch carried across restarts (`continuity`).
     pub fn reading(&self, seat: &str, now: f64, s: &Settings, union: &Fold) -> Reading {
         let mut doc = self.raw(seat, now, s, union);
         if doc.under == Some(true) {
@@ -295,7 +244,6 @@ impl Reader {
         doc
     }
 
-    /// gen3 widthread `_reading`.
     fn raw(&self, seat: &str, now: f64, s: &Settings, union: &Fold) -> Reading {
         let mut doc = Reading { seat: seat.to_owned(), ..Reading::default() };
         let memo_s = s.number("stopguard.slots_memo_s").unwrap_or_default();
@@ -356,7 +304,6 @@ impl Reader {
         }
         let ready_statuses = s.words("capacity.width_ready_statuses");
         let skip: &[String] = if is_lead { &queue } else { &[] };
-        // A held row is no ready work (gen3 counted it: the idle-credit nag asked a parked seat for a row it may not start).
         let ready = rows.iter().filter(|(id, row)| {
             let status = row.get("status").and_then(Value::as_str).unwrap_or_default();
             ready_statuses.iter().any(|w| w == status) && !skip.iter().any(|w| w == status)
@@ -380,7 +327,6 @@ impl Reader {
         doc
     }
 
-    /// gen3 seats.ops `project_lead`: the authored lead, or None; an unread registry is UNKNOWN (gen3 RegistryUnknown).
     fn lead(&self, project: &str) -> Result<Option<String>, String> {
         let (s_reg, ok_reg) = lead_file_stamp(&self.root.join("registry.json"));
         let (s_auth, ok_auth) = lead_file_stamp(&self.root.join("registry-authored.json"));
@@ -414,7 +360,6 @@ impl Reader {
         res
     }
 
-    /// gen3 widthresource `idle_resource`: (resource, evidence expiry, why); no positive resource on busy or unknown.
     fn idle_resource(&self, seat: &str, memo: &Value, now: f64, s: &Settings) -> (Option<String>, Option<f64>, Option<String>) {
         let none = |why: &str| (None, None, Some(why.to_owned()));
         let source = lanes::width_resource_binding(&s.words("capacity.width_resources"), seat);
@@ -513,7 +458,6 @@ impl Reader {
     }
 }
 
-/// The plan's `generated` instant, gen3's `%Y-%m-%dT%H:%MZ` exactly.
 fn plan_instant(text: &str) -> Option<f64> {
     let b = text.as_bytes();
     let shape = b.len() == 17 && b[4] == b'-' && b[7] == b'-' && b[10] == b'T' && b[13] == b':' && b[16] == b'Z';
@@ -552,8 +496,6 @@ impl<'a> ProjectResolver<'a> {
     }
 }
 
-/// gen3 capacity `held_row_list`: the seat's open and in-progress rows in its project; a lead's rows in a queue status are its
-/// dispatch queue, not its load. Gen1 also added the seat's open dispatch rows; not read (as gen3).
 fn held_row_list<'a>(resolver: &mut ProjectResolver<'_>, rows: &[(&'a String, &'a Row)], seat: &str, project: &str, lead: bool,
                      queue: &[String]) -> Vec<(&'a String, &'a Row)> {
     rows.iter().copied().filter(|(id, row)| {
@@ -564,7 +506,6 @@ fn held_row_list<'a>(resolver: &mut ProjectResolver<'_>, rows: &[(&'a String, &'
     }).collect()
 }
 
-/// gen3 rowreason `row_reason` (duty 8's port): an unreadable blocker schema is UNKNOWN, never dispatchable.
 fn reason(row: &Row, seat: &str) -> Option<(String, bool)> {
     match fleetd_tasks::actuator::row_reason(&Value::Object(row.clone()), seat) {
         Ok(got) => got,
@@ -572,8 +513,6 @@ fn reason(row: &Row, seat: &str) -> Option<(String, bool)> {
     }
 }
 
-/// gen3 widthread `_nowork`: below its floor with held rows, each named with why it cannot be dispatched; one dispatchable row
-/// is no no-work state. The floor is the owner's (record 5cf5b855): an uncapped seat's is one lane per held row.
 fn nowork(doc: &Reading, held: &[(&String, &Row)], seat: &str, holds: &Holds) -> Option<NoWork> {
     let running = doc.running?;
     let below = match doc.available {
@@ -595,8 +534,6 @@ fn nowork(doc: &Reading, held: &[(&String, &Row)], seat: &str, holds: &Holds) ->
     (!reasons.is_empty()).then_some(NoWork::Proven(reasons))
 }
 
-/// gen3 widthread `_deficit`: the board's own load verdict on this reading, and the deficit sentence only when it names a free slot
-/// beside waiting work (IDLE LANES) or the fold that would say so did not read (UNKNOWN beside a running count).
 fn deficit(mut doc: Reading, s: &Settings, why: Option<String>) -> Reading {
     let th = crate::board::thresholds(s);
     let (load, said, _more) = crate::board::load_verdict(doc.running, doc.available, doc.held, &th, doc.effective.is_none(), doc.effective);
@@ -606,8 +543,6 @@ fn deficit(mut doc: Reading, s: &Settings, why: Option<String>) -> Reading {
     doc
 }
 
-/// gen3 widthread `_owing` (task/11206): the oldest own ready, not-running row behind the SAME measured deficit, with the memo's
-/// freshness. A lead holds allocation visibility, not its own lane: it never owes.
 fn owing(doc: &Reading, memo: &Value, held: &[(&String, &Row)], seat: &str, lead: bool, s: &Settings, holds: &Holds) -> (Option<lanes::OwingRef>, Option<f64>) {
     if lead || doc.load.as_deref() != Some("IDLE LANES") || !doc.available.is_some_and(|a| a >= 1) {
         return (None, None);
@@ -686,8 +621,6 @@ impl Width {
         hold(&self.state).query(now)
     }
 
-    /// The seat's own clauses for this turn's state line (gen3 width.py `notes`), its reading posted as a `seat.width` event
-    /// when it moved. Settings that do not read, or a seat named by no one, say nothing.
     pub fn notes(&self, seat: &str, now: f64) -> Vec<String> {
         if seat.is_empty() {
             return Vec::new();
@@ -710,10 +643,6 @@ impl Width {
         doc.notes()
     }
 
-    /// One recipient's delivery under its once-per-`key` delivery key (gen3 width.py `deliver_once`): what it said, and
-    /// whether every recipient now holds it. A resting seat's work pages nobody, and a resting lead is not paged (autoswitch
-    /// `resting`: a rest, an archive, or a record of either that does not read); the obligation stays open, so its remedy
-    /// delivers once the rest ends.
     fn deliver_once(&self, key: &str, seat: &str, lead: Option<&str>, now: f64, render: &dyn Fn(&str) -> String) -> (String, bool) {
         if !may_page(&self.root, seat, now) {
             return (format!("{seat} rests; nobody is paged for its work"), false);
@@ -774,12 +703,10 @@ impl Width {
         said
     }
 
-    /// Keep only the posted keys of `prefix`'s live obligations (gen3 width.py `forget`).
     fn forget(&self, prefix: &str, live: &BTreeSet<String>) {
         hold(&self.posted).retain(|(oid, _)| !oid.starts_with(prefix) || live.contains(oid));
     }
 
-    /// The remedy at the deadline, and the opening's post (gen3 width.py `post` and `owing_post`).
     fn post(&self, kind: Kind, oid: &str, seat: &str, now: f64) -> String {
         let row = hold(&self.state).seats.get(seat).cloned();
         match (kind, row) {
@@ -824,10 +751,7 @@ impl Kind {
     }
 }
 
-/// Whether the width's nags may page `seat` now: the one seat-eligibility call both nags make, read at delivery. Today it
-/// is autoswitch `resting` (a rest, an archive, or a record of either that does not read pages nobody); the fleet's shared
-/// fail-closed predicate (fleet-codex, `fleetd_tasks::resident::may_nag` over the seat's roster verdict, row df2c4620)
-/// replaces this body when it reaches main, and no second predicate is kept beside it.
+/// Whether the width's nags may page `seat` now: the one seat-eligibility call both nags make, read at delivery.
 fn may_page(root: &Path, seat: &str, now: f64) -> bool {
     !crate::autoswitch::resting(root, seat, now)
 }
@@ -854,7 +778,6 @@ fn after(at: f64, now: f64) -> Duration {
     safe_duration(at - now, 86_400.0 * 365.0)
 }
 
-/// The producer: the width half of gen3's idle-seat pass, every registered seat each `bones.idleseat.look_s`.
 struct Tick(Arc<Width>);
 
 impl Body for Tick {
@@ -863,8 +786,6 @@ impl Body for Tick {
     }
 }
 
-/// The width half of gen3's one idle-seat pass (idleseat.py:437-441). Duty 8's tick calls this when both are mounted,
-/// so the kernel holds a single `timer:kernel:tick:idle-seat`.
 pub fn produce(w: &Width, ctx: &mut Ctx) -> Outcome {
         let s = match Settings::load(&w.root) {
             Ok(s) => s,
@@ -877,7 +798,7 @@ pub fn produce(w: &Width, ctx: &mut Ctx) -> Outcome {
         if !s.flag("bones.idleseat.enabled") {
             return Outcome::Unchanged;
         }
-        let names: Vec<String> = match crate::capacity::read_register_with_gen5(&w.root, &s) {
+        let names: Vec<String> = match crate::capacity::read_register_with_current(&w.root, &s) {
             Ok(register) => register.into_iter().filter(|(_, seat)| seat.gone.is_none()).map(|(name, _)| name).collect(),
             Err(why) => return Outcome::Failed(format!("the seat register did not read: {why}")),
         };
@@ -1014,8 +935,6 @@ impl Sub {
     }
 }
 
-/// Mount the sensor on `bones` (gen3 width.mount and the idle-seat Tick): the remedies, the projection, the two subscriptions
-/// over it and the producer pass.
 pub fn mount(bones: &Bones, width: &Arc<Width>) -> Result<(), String> {
     mount_parts(bones, width, true)
 }

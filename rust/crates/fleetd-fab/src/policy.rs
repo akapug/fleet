@@ -18,23 +18,15 @@ pub const REPO_CAPS: &[&str] = &[
 pub const EXPLICIT_CAPS: &[&str] = &[
     "node.operate", "node.book", "node.pin", "node.power", "node.maintenance", "node.gc", "disk.manage",
     "project.onboard", "room.use",
-    // Lets a fleet's principal share one of its rooms with another fleet (fabd/roomrelay.py). Like the docker socket
-    // in gen3's taxonomy, `*` does not carry it: an admin names it, so fleets connect only where an admin said so.
     "room.share", "grant.share", "record.read", "records.read",
     "state.lease", "witness.put", "witness.write", "config.read", "config.write",
-    // Gen3 `fabd/server.py` `EXPLICIT_CAPS`: `*` never carries these; an admin names them on the repo.
     "job.unsandboxed", "job.user_manager", "job.docker",
 ];
 
-/// Node-operator capabilities held by domain admins and `node.operate` holders everywhere
-/// (matches Gen3 `Server._operator`).
 pub const ADMIN_OPERATOR_CAPS: &[&str] = &[
     "node.operate", "node.book", "node.pin", "node.power", "node.maintenance", "node.gc", "disk.manage",
 ];
 
-/// Repo capabilities a domain admin holds in every project with no grant row: Gen3 `fabd/server.py`
-/// `ADMIN_READ_CAPS = ("job.read",)`, honoured in `_granted`. Listing (`_readable_repos`: job.list,
-/// step.reuse) is not covered; those doors read grants alone (`PolicyEngine::holds_grant`).
 pub const ADMIN_GRANTLESS_REPO_CAPS: &[&str] = &["job.read"];
 
 /// Capabilities that a holder may delegate via `grant.share` / `grant.unshare`.
@@ -112,10 +104,6 @@ impl PolicyEngine {
         )))
     }
 
-    /// Whether `actor` holds any non-revoked `node.operate` grant regardless of project or repo
-    /// scope (gen3 `Server._operator`: `SELECT 1 FROM grants WHERE principal_id=? AND
-    /// capability='node.operate' AND revoked_at IS NULL`; gen3 schema 16 `grants.project_id` is
-    /// `NOT NULL`, so every migrated `node.operate` row carries a project id).
     fn holds_node_operate(store: &dyn FabStore, actor: &str) -> bool {
         store
             .snapshot()
@@ -124,9 +112,6 @@ impl PolicyEngine {
             .any(|g| !g.revoked && g.principal == actor && g.capability == "node.operate")
     }
 
-    /// Check whether `actor` holds node-operator privileges (gen3 `Server._operator`): either a
-    /// domain admin (`domain_admins`), or any non-revoked `node.operate` grant on any project (or
-    /// unscoped).
     pub fn ensure_node_operator(
         &self,
         store: &dyn FabStore,
@@ -166,8 +151,6 @@ impl PolicyEngine {
             return Ok(());
         }
         if ADMIN_READ_CAPS.contains(&capability) {
-            // Domain admins hold ADMIN_READ_CAPS everywhere (matching Gen3 fabd/server.py);
-            // any active principal with an explicit admin_read grant or any grant may also read.
             if principal.domain_admin
                 || store.principal_has_grant(actor, capability, None, None)
                 || store.principal_has_any_grant(actor)
@@ -183,8 +166,6 @@ impl PolicyEngine {
         )))
     }
 
-    /// Whether `actor` (credential standing) holds an explicit grant row, with no admin shortcut: Gen3
-    /// `_readable_repos` lists only the repos a caller was granted `job.read` on, domain admins included.
     pub fn holds_grant(
         &self,
         store: &dyn FabStore,
@@ -197,8 +178,6 @@ impl PolicyEngine {
             && store.principal_has_grant(actor, capability, project, repo)
     }
 
-    /// Gen3 `_readable_repos`: the repos of `project` the caller holds an explicit repo-scoped `capability` grant on,
-    /// read from the grant rows themselves (a grant may name a repo the registry does not list), no admin shortcut.
     pub fn granted_repos(
         &self,
         store: &dyn FabStore,
@@ -226,14 +205,6 @@ impl PolicyEngine {
         repos
     }
 
-    /// Derive the scope from the stored job, never from a caller's scope claim; the request must name the job's own
-    /// project (gen3 `_project` refuses a missing or empty name DENIED before any lookup, and `_resolved_job_scope`
-    /// looks a job up by (request project, job id), so a job absent from that project is a scope denial too). A job id
-    /// alone never carries its own scope. The scope check runs before the capability check, so a domain
-    /// admin's grantless job.read cannot answer a job.get sent under another project: the Go client's RootHolding probe
-    /// reads that success as "this root holds the job" and sends the next job.cancel from the wrong root.
-    /// A job past the store's load window is read from the store (`job_beyond_snapshot`) and judged by the same rules;
-    /// that read comes back as Some, so a caller answers from it instead of a snapshot that does not hold the job.
     pub(crate) fn authorize_job(
         &self,
         store: &dyn FabStore,
@@ -295,7 +266,6 @@ pub fn canonical_json_bytes(value: &Value) -> Result<Vec<u8>, FabError> {
         .map_err(FabError::from)
 }
 
-/// Ops where Gen3 `fabc` carries the idempotency key in the top-level `"key"` field.
 pub fn op_uses_key_as_idempotency(op: &str, params: &Value) -> bool {
     match op {
         "job.submit" | "job.cancel" | "job.reconcile" | "agreement.publish" | "trunk.declare" => {
@@ -306,7 +276,6 @@ pub fn op_uses_key_as_idempotency(op: &str, params: &Value) -> bool {
     }
 }
 
-/// Extract the idempotency key from `params` (`idempotency_key`, or `key` for Gen3 keyed ops).
 pub fn extract_idempotency_key<'a>(op: &str, params: &'a Value) -> Option<&'a str> {
     if let Some(k) = params.get("idempotency_key").and_then(Value::as_str) {
         return Some(k);
@@ -318,8 +287,6 @@ pub fn extract_idempotency_key<'a>(op: &str, params: &'a Value) -> Option<&'a st
 }
 
 /// Compute the `fabd-canon/1` SHA-256 hex digest of a request payload.
-/// `idempotency_key` (and `key` for Gen3 keyed ops) is excluded from the payload hash
-/// so callers can safely compare canonical bodies across retries.
 pub fn canonical_payload_hash(op: &str, params: &Value) -> Result<String, FabError> {
     let strip_key = op_uses_key_as_idempotency(op, params);
     let mut stripped = params.clone();
@@ -329,7 +296,6 @@ pub fn canonical_payload_hash(op: &str, params: &Value) -> Result<String, FabErr
             obj.remove("key");
         }
         if op == "job.submit" {
-            // Custody is an admission hint, not workload identity (gen3 fabd/server.py:1098).
             obj.remove("keep_on_loss");
             obj.remove("attached");
         }

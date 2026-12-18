@@ -1,21 +1,11 @@
-//! task/13623 part (c) — a seat whose pane sits at Claude Code's folder-trust dialog is DEAF, and the start must say so.
-//!
-//! THE INCIDENT (12-06 3:20-3:36pm PT): a seat relaunched onto a `pug@` Team home sat ~16 min DEAF at "Do you trust the
-//! files in this folder?", because that home had never trusted the seat's repository, until a human clicked it. Nothing
-//! failed and nothing said why: the seat simply produced no turn.
-//!
 //! THE RULE, as the seats expert ruled it: **refuse**. The seat is dead in the dialog either way, so the honest answer
 //! is a start verdict that fails, naming the seat, the home and the dialog. Three things it must NOT do: kill the pane,
 //! kill the process, or claim the start succeeded. A person can still walk up and accept the dialog.
-//!
-//! The pattern is a SETTING (`seats.trust_dialog_regex`, gen5-first: gen3 has no such guard), read through the same
-//! `Settings` seam every other seat knob uses, with the dialog's own heading as the shipped default. An empty value
-//! turns the guard off — the rollback, as `seats.wall_continue_line` empties to one.
 
 use crate::recipe::{Lookup, Settings};
 use serde_json::Value;
 
-/// The pattern setting. gen5-first (task/13623): gen3 has no trust-dialog guard.
+/// The pattern setting.
 pub const TRUST_DIALOG_KEY: &str = "seats.trust_dialog_regex";
 
 /// The shipped default: Claude Code's own heading for the dialog. Matched case-insensitively against the pane's tail,

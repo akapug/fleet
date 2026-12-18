@@ -1,5 +1,3 @@
-//! gen3's recipient identity (fleetd/chatread/names.py _canonical_recipient, recipient_matches, names_match): an exact
-//! seat token, @-stripped and casefolded. Never substring or slug equality.
 
 /// names.py MAX_BYTES: the delivery clip, in UTF-8 bytes.
 pub const MAX_BYTES: usize = 200;
@@ -42,11 +40,11 @@ pub fn clip(s: &str, cap: usize) -> String {
     format!("{}…", &s[..end])
 }
 
-/// names.py _scrub_cut: `(clip(launder(s), cap), cut)` where `cut` says whether this is not all of `launder(s)`. Only
-/// the prefix the clip keeps is laundered: a view showing `cap` bytes of a 55 KB body paid for the whole body before
-/// (11-08, the inbox past fleetc's 2 s deadline). `launder` drops characters one by one, so a prefix launders to a
-/// prefix of the whole: once a prefix launders past `cap` + 3 bytes (the clip's "…" included) the clip reads nothing
-/// after it, and the answer is the whole one, byte for byte.
+/// names.py _scrub_cut: `(clip(launder(s), cap), cut)` where `cut` says whether this is not all of `launder(s)`.
+/// Only the prefix the clip keeps is laundered: a view showing `cap` bytes of a 55 KB body paid for the whole body
+/// before. `launder` drops characters one by one, so a prefix launders to a prefix of the whole: once a prefix
+/// launders past `cap` + 3 bytes (the clip's "…" included) the clip reads nothing after it, and the answer is the
+/// whole one, byte for byte.
 pub fn scrub_cut(s: &str, cap: usize) -> (String, bool) {
     let chars: Vec<char> = s.chars().collect();
     let mut take = cap.saturating_add(4);
@@ -61,10 +59,6 @@ pub fn scrub_cut(s: &str, cap: usize) -> (String, bool) {
     (shown, cut)
 }
 
-/// names.py _row_text: a row's text as a line a seat reads — clipped to `cap` bytes, and a clip SAYS it is cut and
-/// names the exact command that prints the row whole. The marker is RESERVED inside `cap`, so a cut row's envelope does
-/// not grow; a row that fits is returned untouched, so no short row grows at all. A bare "…" read as the row's own
-/// ending (owner 11-22: three rows in one night, each needing a second exchange to learn the text continued).
 pub fn row_text(s: &str, rid: Option<&str>, cap: usize) -> String {
     let (shown, cut) = scrub_cut(s, cap);
     if !cut { return shown; }
@@ -78,6 +72,43 @@ pub fn row_text(s: &str, rid: Option<&str>, cap: usize) -> String {
 
 /// names.py _sentence_safe: a value fit for one line of a stderr sentence (`_scrub(str(value))`, laundered).
 pub fn sentence_safe(value: &str) -> String { crate::render::launder(value) }
+
+pub(crate) fn safe_reason_cap(settings: &crate::settings::Settings) -> usize {
+    settings
+        .foreign("freetext.reason_cap")
+        .and_then(|v| v.as_i64())
+        .filter(|&n| (16..=8192).contains(&n))
+        .map_or(360, |n| n as usize)
+}
+
+pub(crate) fn safe_reason(settings: &crate::settings::Settings, reason: &str) -> String {
+    safe_reason_with_cap(reason, safe_reason_cap(settings))
+}
+
+pub(crate) fn safe_reason_with_cap(reason: &str, cap: usize) -> String {
+    let clean: String = crate::render::launder(reason).split_whitespace().collect::<Vec<_>>().join(" ");
+    let chars: Vec<char> = clean.chars().collect();
+    if chars.len() <= cap {
+        return clean;
+    }
+    if cap <= 1 {
+        return "…".to_string();
+    }
+    let marker = format!(" …{} chars elided… ", chars.len());
+    let marker_len = marker.chars().count();
+    let keep = cap.saturating_sub(marker_len);
+    if keep < 4 {
+        let head: String = chars.iter().take(cap - 1).collect();
+        return format!("{head}…");
+    }
+    let head_n = keep / 2;
+    let tail_n = keep - head_n;
+    let elided = chars.len().saturating_sub(head_n + tail_n);
+    let actual_marker = format!(" …{elided} chars elided… ");
+    let head: String = chars.iter().take(head_n).collect();
+    let tail: String = chars[chars.len() - tail_n..].iter().collect();
+    format!("{head}{actual_marker}{tail}")
+}
 
 #[cfg(test)]
 mod tests {
@@ -93,7 +124,6 @@ mod tests {
 
     #[test]
     fn scrub_cut_launders_only_the_prefix_and_clips_on_a_codepoint() {
-        // gen3 run 2026-12-03: names._scrub_cut("a"*500, 200) -> 200 'a's + "…", cut True.
         let (shown, cut) = scrub_cut(&"a".repeat(500), 200);
         assert_eq!(shown.chars().count(), 201, "200 kept bytes and the ellipsis");
         assert!(shown.ends_with('…') && cut);
@@ -108,7 +138,6 @@ mod tests {
 
     #[test]
     fn row_text_reserves_the_read_command_inside_the_cap() {
-        // gen3 run 2026-12-03: names._row_text("z"*500, "deadbeefcafe", 200) is 199 bytes + " [fleet chat read --id deadbeefcafe --full]".
         let long = row_text(&"z".repeat(500), Some("deadbeefcafe"), 200);
         assert!(long.ends_with("… [fleet chat read --id deadbeefcafe --full]"));
         // No id: the marker says the id is unavailable, never a bare "…".
@@ -116,5 +145,26 @@ mod tests {
         assert!(noid.ends_with("… [id unavailable]"));
         // A row that fits is not touched at all (no marker, no ellipsis): the whole row keeps its exact bytes.
         assert_eq!(row_text("hello there", Some("x"), 200), "hello there");
+    }
+
+    #[test]
+    fn safe_reason_respects_freetext_reason_cap() {
+        let dir = std::env::temp_dir().join(format!("fleetd-chat-reason-cap-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let default_settings = crate::settings::Settings::new(&dir);
+        assert_eq!(safe_reason_cap(&default_settings), 360);
+        let long = format!("HEAD-{}-TAIL", "x".repeat(500));
+        let capped_default = safe_reason(&default_settings, &long);
+        assert!(capped_default.chars().count() <= 360, "default cap 360: len={}", capped_default.chars().count());
+        assert!(capped_default.starts_with("HEAD-") && capped_default.ends_with("-TAIL") && capped_default.contains("chars elided"));
+
+        std::fs::write(dir.join("settings.json"), br#"{"freetext.reason_cap": 64}"#).unwrap();
+        let custom_settings = crate::settings::Settings::new(&dir);
+        assert_eq!(safe_reason_cap(&custom_settings), 64);
+        let capped_custom = safe_reason(&custom_settings, &long);
+        assert!(capped_custom.chars().count() <= 64, "custom cap 64: len={}", capped_custom.chars().count());
+        assert!(capped_custom.starts_with("HEAD-") && capped_custom.ends_with("-TAIL"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

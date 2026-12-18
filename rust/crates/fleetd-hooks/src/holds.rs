@@ -1,29 +1,6 @@
-//! The always-hold denials, published as data for the client to apply when the front does not answer (gen3
-//! fleetd/hooks/holds.py, PLAN.md: "Explicit denials and nested-spawn refusal always hold, but a timeout alone never
-//! refuses a call"), and the one live predicate they come from: a subagent's own spawn, judged against the spawn budget
-//! (gen3 pretool.py `nested`, actors.py `nested_spawn_refusal`).
-//!
-//! THE CLASS IT CURES. A guard that holds only while its resident is up: with the front down, hung or refusing the
-//! hello, the kept client's `fleetc hook` exits 1 and the harness runs the call, so a subagent's nested spawn ran
-//! whenever the socket was dead (fleet-codex 11-07, row 971761b375f7). The client holds no policy, so the front writes
-//! `<state root>/hook-holds.json` (the socket's grandparent, as the client's `sock.StateRoot` derives it) and on a NO
-//! ANSWER the client reads that one file and applies only what it lists (gen3 client/cmd/fleet/holds.go
-//! `heldOnMiss`).
-//!
 //! WHAT A HOLD IS. Data only: `{"name", "event", "when": [clause...], "stderr"}`; a clause names a payload `field`
 //! (dotted for a nested object) and one test, `in` a list of strings or `nonblank`. [`matches`] is the reference
 //! reading of that data, holds.go `holdMatches` in Rust.
-//!
-//! A BUDGET, NOT A BAN (owner 12-08: "reenable ability for subagents to run subagents (within limits)"). While
-//! `subagent-cap` is a named rung, a sidechain caller's (non-blank `agent_id`) Agent or Task call is admitted live when
-//! the harness's own record of the caller says it sits above the depth limit and holds fewer live children than the
-//! width: `spawn_budget.max_depth` (a caller at depth D spawns while D < max_depth; 2 lets a main thread's child spawn
-//! and refuses its grandchild) and `spawn_budget.max_children_per_subagent` (0 is the standing ban). Both are settings
-//! (the shipped Fleet catalog), read from the hooks' effective settings on each call. The records are the harness's
-//! `<session>/subagents/agent-<id>.meta.json` (`spawnDepth`; a child's `parentAgentId` and `finished`), gen3
-//! actors.py `spawn_depth` and `sidechain_children`; a depth or a count no record answers is refused, so runaway
-//! recursion stays bounded when the harness moves its record. A sidechain Workflow is refused at any width: its script's
-//! fan-out has no count a PreToolUse hook can read, and gen3's Workflow admission ledger is not ported.
 //!
 //! A DEAD FRONT FAILS CLOSED. Depth and live children are harness records only the front reads, so the published hold is
 //! the payload half alone: every sidechain delegation call is refused while the front does not answer, whatever the
@@ -46,13 +23,9 @@ use crate::adapters::ARGV_GUARD_PREFIX;
 pub const FORMAT: &str = "fleet-hook-holds/1";
 /// The file under the state root (holds.go `holdsFile`).
 pub const FILE: &str = "hook-holds.json";
-/// The tools that reach another agent (gen3 spawn_budget.DELEGATION_TOOLS, in pretool.SPAWNS's sorted order).
 pub const DELEGATION_TOOLS: [&str; 3] = ["Agent", "Task", "Workflow"];
-/// The rung whose naming arms the nested-spawn refusal (gen3 pretool.nested).
 const SUBAGENT_CAP: &str = "subagent-cap";
-/// The setting bounding one subagent's live children (gen3 spawn_budget.KEYS `max_children_per_subagent`).
 pub const MAX_CHILDREN_KEY: &str = "spawn_budget.max_children_per_subagent";
-/// The setting bounding the depth a subagent may spawn from (gen3 spawn_budget.KEYS `max_depth`).
 pub const MAX_DEPTH_KEY: &str = "spawn_budget.max_depth";
 
 /// The spawn budget one call is judged against: the width (live children per caller) and the depth limit.
@@ -94,7 +67,6 @@ fn blank(text: &str) -> bool {
 /// The bounded-delegate contract every refusal ends with.
 const CURE: &str = "The bounded-delegate contract: do your own slice, spawn nothing more, and report to your parent what should run next.";
 
-/// gen3 actors.sidechain_children_refusal: the fact, the setting that bounds it, and the cure.
 fn children_refusal(children: Option<i64>, limit: i64, tool: &str) -> String {
     let fact = match children {
         Some(n) => format!("{tool} called from a subagent already holding {n} live children"),
@@ -106,7 +78,6 @@ fn children_refusal(children: Option<i64>, limit: i64, tool: &str) -> String {
     )
 }
 
-/// gen3 actors.sidechain_spawn_refusal: the caller's depth fact, the setting that bounds it, and the cure.
 fn depth_refusal(depth: Option<i64>, limit: i64, tool: &str) -> String {
     let fact = match depth {
         Some(d) => format!("{tool} called from a subagent at depth {d}"),
@@ -128,8 +99,6 @@ fn workflow_refusal(tool: &str) -> String {
     )
 }
 
-/// The caller a payload names: its agent id and the `subagents/` roots its harness record may sit in (gen3
-/// actors.spawn_depth's derivation: the transcript is the session's own, or a file already inside `subagents/`).
 struct Caller {
     agent: String,
     roots: Vec<PathBuf>,
@@ -191,7 +160,6 @@ fn meta(path: &Path) -> Option<Map<String, Value>> {
     serde_json::from_slice::<Value>(&read_regular(path).ok()?).ok()?.as_object().cloned()
 }
 
-/// The caller's nesting depth as its harness record says (gen3 actors.spawn_depth), or None when no record answers.
 fn spawn_depth(caller: &Caller) -> Option<i64> {
     let leaf = format!("agent-{}.meta.json", caller.agent);
     caller.roots.iter().find_map(|root| {
@@ -201,8 +169,6 @@ fn spawn_depth(caller: &Caller) -> Option<i64> {
     })
 }
 
-/// Live children the caller holds (gen3 actors.sidechain_children): metas whose `parentAgentId` is the caller and whose
-/// `finished` is not true. None when a root will not list.
 fn live_children(caller: &Caller) -> Option<i64> {
     let mut live = 0;
     for root in &caller.roots {
@@ -216,8 +182,6 @@ fn live_children(caller: &Caller) -> Option<i64> {
     Some(live)
 }
 
-/// Why this PreToolUse call is a refused nested spawn, or None (gen3 pretool.nested): `subagent-cap` named, a delegation
-/// tool, a non-blank `agent_id`, and a spawn the budget does not admit. A main-thread call is never this rung's.
 pub fn nested(settings: &BTreeMap<String, Value>, payload: &Map<String, Value>) -> Option<String> {
     let tool = payload.get("tool_name").and_then(Value::as_str)?;
     if !DELEGATION_TOOLS.contains(&tool) {
@@ -247,8 +211,6 @@ pub fn nested(settings: &BTreeMap<String, Value>, payload: &Map<String, Value>) 
     }
 }
 
-/// The published document: every hold the sources give (gen3 holds.document). `undecided` stays in the format and is
-/// empty: a dead front refuses every sidechain delegation call rather than leaving one to run.
 pub fn document(settings: &BTreeMap<String, Value>) -> Value {
     document_for(armed(settings), budget(settings))
 }
@@ -426,9 +388,6 @@ mod tests {
     use std::sync::{mpsc, Arc};
     use std::time::Duration;
 
-    /// READ-AFTER ecfb4ba1d: if publish A is in flight with stale S1 (disarmed) and concurrent `refresh(false, S2)`
-    /// arrives with S2 (nested-spawn armed, at another budget), B must NOT block on A's disk I/O,
-    /// AND A must re-publish S2 before finishing so `hook-holds.json` on disk never stays stuck on stale S1.
     #[test]
     fn concurrent_refresh_with_newer_source_does_not_leave_stale_document_on_disk() {
         let root = std::env::temp_dir().join(format!("g5-holds-race-{}", std::process::id()));

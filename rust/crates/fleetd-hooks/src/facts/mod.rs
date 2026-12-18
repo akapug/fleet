@@ -1,8 +1,5 @@
 //! Call scalars, memoized fact host, path/shell readers, per-fact byte caps,
 //! and live fact readers covering all 44 hosted TypeScript rules.
-//!
-//! Ported from Gen3 `fleetd-rulehost/src/facts.rs` and its `*_facts.rs` modules.
-//! Every limit/cap is configurable through [`FactCaps`]; no ambient default identity is invented.
 
 pub mod capacity_hubcost;
 pub mod file_write;
@@ -11,6 +8,7 @@ pub mod git;
 mod git_attribution;
 pub mod lane_spawn;
 pub mod lane_stop;
+mod reply_cache;
 pub mod path_log;
 pub(crate) mod memory;
 pub mod mood;
@@ -22,10 +20,10 @@ pub mod seat;
 pub mod state_claim;
 mod unlanded;
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::io::Read as _;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::UNIX_EPOCH;
 
 use fleetd_infra::time::UtcTimestamp;
@@ -51,6 +49,7 @@ pub const BUILTIN_FACT_NAMES: &[&str] = &[
     "path.realpath",
     "path.stat",
     "path.read",
+    "path.sha256",
     "path.entries",
     "path.listdir",
     "path.walk",
@@ -182,7 +181,6 @@ impl Scalars {
     }
 }
 
-/// Configurable per-fact byte caps and reader bounds (Gen3 `FACT_CAPS`).
 #[derive(Debug, Clone)]
 pub struct FactCaps {
     pub default_json_bytes: usize,
@@ -194,7 +192,7 @@ pub struct FactCaps {
 impl Default for FactCaps {
     fn default() -> Self {
         let per_fact: &[(&str, usize)] = &[
-            ("setting", 64 << 10), ("path.stat", 1 << 10), ("path.read", 1 << 20), ("lanes.unlanded", 1 << 20), ("lanes.content_landed", 256 << 10), ("path.entries", 64),
+            ("setting", 64 << 10), ("path.stat", 1 << 10), ("path.read", 1 << 20), ("path.sha256", 256), ("lanes.unlanded", 1 << 20), ("lanes.content_landed", 256 << 10), ("path.entries", 64),
             ("path.listdir", 2 << 20), ("path.walk", 4 << 20), ("shell.parse", 4 << 20), ("shell.read", 4 << 20), ("env", 8 << 10),
             ("payload", 1 << 20), ("git.calls", 256 << 10), ("git.head", 4 << 10), ("git.push_words", 256 << 10),
             ("git.worktree", 1 << 10), ("git.stash_top", 8 << 10), ("git.common_dir", 4 << 10), ("git.remote_slugs", 16 << 10), ("git.push_to", 16 << 10),
@@ -239,9 +237,7 @@ impl FactCaps {
     }
 }
 
-/// Shared read-only context for one hook call's live fact readers. The settings and the caps are the loaded rules'
-/// own, behind one handle each: a call's context copies neither (12-06: copying the 3,000-odd settings twice per fact
-/// host cost 1.5-2.4 ms a host against gen3's 0.057).
+/// Shared read-only context for one hook call's live fact readers.
 pub struct LiveFactContext {
     pub global_dir: PathBuf,
     pub state_root: PathBuf,
@@ -252,6 +248,8 @@ pub struct LiveFactContext {
     pub caps: Arc<FactCaps>,
     pub now_epoch: f64,
     pub door_store: Option<Arc<DoorStoreWarmService>>,
+    /// Optional git binary override for in-process callers (`None` runs `git` on PATH).
+    pub git_bin: Option<PathBuf>,
     /// The chat store the chat duty serves, when the front wired it in ([`crate::chatdelivery`]).
     chat_dir: Option<PathBuf>,
     /// A SessionStart's caller as the duty read it, and the front's seam (`crate::sessionstart`); none: no key, no seat.
@@ -273,8 +271,6 @@ pub struct LiveFactContext {
     /// The host's store-backed pinned lane ([`crate::pinnedlane::PinnedSource`]), which the power-compact rules
     /// restore reads; none (tests, an unwired host): the restore is empty.
     pub(crate) lane: Option<Arc<crate::pinnedlane::PinnedSource>>,
-    /// The front's bound state root once `at_state_root` names it: where the fold fallback's rules file lives
-    /// (gen3 `carry_dir`); unset until then, and forever on an unbound duty.
     pub(crate) fallback_root: Arc<OnceLock<PathBuf>>,
     /// Duty 8's shared resident task fold (`ChainConfig::tasks`), set by `HooksDuty::with_friction_tasks`.
     pub(crate) tasks: Arc<OnceLock<Arc<fleetd_tasks::Tasks>>>,
@@ -309,6 +305,7 @@ impl LiveFactContext {
             caps: caps.into(),
             now_epoch,
             door_store,
+            git_bin: None,
             chat_dir: None,
             session_start: None,
             session_start_home: None,
@@ -447,12 +444,6 @@ impl LiveFactContext {
     }
 }
 
-/// The hooks' settings catalog, one source per key (meld row d40b70ea): the shipped Fleet catalog fleetd-store serves
-/// (`settings::catalog::SHIPPED_FLEET_JSON`, gen3's fleetd/defaults.d and gen5's own keys, with the fab catalog's
-/// `cross_read` keys as gen3's build_products merges them), the same table `fleet settings set|get|explain` resolves, so
-/// every key a hook reads is one the settings door writes (12-09: a key the hooks kept in their own extension was refused
-/// there). Built once per process: the catalogs are compiled in, so a catalog that does not load is a build defect, never
-/// a fleet state.
 pub fn hooks_catalog() -> &'static fleetd_store::settings_catalog::SettingsCatalog {
     use fleetd_store::settings::catalog::{SHIPPED_FAB_JSON, SHIPPED_FLEET_JSON};
     use fleetd_store::settings_catalog::SettingsCatalog;
@@ -478,7 +469,6 @@ pub fn hooks_catalog() -> &'static fleetd_store::settings_catalog::SettingsCatal
     })
 }
 
-/// A key's default in [`hooks_catalog`]: what an empty value of a key gen3 reads as unset falls back to.
 pub fn catalog_default(key: &str) -> Option<&'static Value> {
     hooks_catalog().resolve(key).map(|spec| &spec.default)
 }
@@ -826,7 +816,7 @@ mod live_settings_tests {
 
 /// Read and decode a JSON file if it exists; returns `Ok(None)` on ENOENT.
 pub(crate) fn read_json_opt(path: &std::path::Path) -> Result<Option<Value>, String> {
-    let bytes = match std::fs::read(path) {
+    let bytes = match fleetd_infra::fs::read_regular(path) {
         Ok(b) => b,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(format!("{}: {e}", path.display())),
@@ -890,8 +880,6 @@ fn read_door_scope(ctx: &LiveFactContext, args: &Value) -> Result<Value, String>
     }
 }
 
-/// The live reader of fact `name`: one table, built once per process (gen3 `FactHost::with` closures over a
-/// call's borrowed facts), so a call's fact host registers nothing and a reader runs only when a rule asks its fact.
 fn live_reader(name: &str) -> Option<LiveReader> {
     static TABLE: OnceLock<HashMap<&'static str, LiveReader>> = OnceLock::new();
     TABLE
@@ -925,12 +913,13 @@ pub(crate) struct FactBase {
     pub(crate) fallback_root: Arc<OnceLock<PathBuf>>,
     /// Duty 8's shared resident task fold holder (`ChainConfig::tasks`), set by `with_friction_tasks`.
     pub(crate) tasks: Arc<OnceLock<Arc<fleetd_tasks::Tasks>>>,
+    pub(crate) git_bin: Option<PathBuf>,
 }
 
 impl FactBase {
     /// The fact host of one hook call, made once per call and read by every rule and settle pack it runs.
     pub(crate) fn host_for(&self, call: &crate::Call) -> CallFactHost {
-        let ctx = LiveFactContext::new(
+        let mut ctx = LiveFactContext::new(
             self.global_dir.clone(),
             self.state_root.clone(),
             Scalars::of_call(call),
@@ -950,6 +939,7 @@ impl FactBase {
         .with_lane(self.lane.clone())
         .with_fallback_root(Arc::clone(&self.fallback_root))
         .with_tasks(Arc::clone(&self.tasks));
+        ctx.git_bin = self.git_bin.clone();
         let ctx = Arc::new(ctx);
         let mut host = CallFactHost::with_live_readers(Arc::clone(&ctx));
         // Another duty's fact reads the call's payload too (the census: its session's transcript), when it is asked.
@@ -1096,10 +1086,17 @@ impl CallFactHost {
                     .cloned()
                     .ok_or_else(|| format!("unknown setting {key:?}"))
             }
-            "shell.parse" => ctx
-                .shell_read()?
-                .to_json_with_loops_within(ctx.caps.cap_for("shell.parse"))
-                .map_err(|over| over.to_string()),
+            "shell.parse" => {
+                let data = ctx
+                    .settings
+                    .get("shell_parse.data_literal_bytes")
+                    .and_then(Value::as_u64)
+                    .map(|n| n as usize)
+                    .unwrap_or(shellread::DATA_LITERAL_BYTES_DEFAULT);
+                ctx.shell_read()?
+                    .to_json_with_loops_data_within(ctx.caps.cap_for("shell.parse"), data)
+                    .map_err(|over| over.to_string())
+            }
             "shell.read" => {
                 let obj = args
                     .as_object()
@@ -1116,21 +1113,22 @@ impl CallFactHost {
                 let parsed = shellread::read_with_config(text, cwd, &env, ctx.caps.shell_read)
                     .map_err(|over| over.to_string())?;
                 let cap = ctx.caps.cap_for("shell.read");
-                if obj.get("projection").and_then(Value::as_str) == Some("commands") {
-                    parsed.commands_json_within(cap)
-                } else {
-                    parsed.to_json_with_loops_within(cap)
+                match obj.get("projection").and_then(Value::as_str) {
+                    Some("script") => parsed.script_commands_json_within(cap, cwd),
+                    Some("commands") => parsed.commands_json_within(cap),
+                    _ => parsed.to_json_with_loops_within(cap),
                 }
                 .map_err(|over| over.to_string())
             }
             "path.realpath" => read_realpath(args),
             "path.stat" => read_stat(args),
-            "path.read" => read_text(args, ctx.caps.path_read_max_bytes),
+            "path.read" => read_text_with_settings(args, ctx.caps.path_read_max_bytes, &ctx.settings),
+            "path.sha256" => read_sha256(args),
             "path.entries" => read_entries(args),
             "path.listdir" => read_listdir(args),
             "path.walk" => read_walk(args),
             "friction.bypass_prefix" => Ok(Value::String(
-                ctx.settings.get("friction.bypass_prefix").and_then(Value::as_str).unwrap_or("").to_string(),
+                ctx.settings.get("friction.bypass_prefix").and_then(Value::as_str).unwrap_or("bypass:").to_string(),
             )),
             _ => Err(format!("no reader registered for fact {name:?}")),
         }
@@ -1147,15 +1145,14 @@ impl FactHost for CallFactHost {
         }
         let result = self.read_uncached(name, args).and_then(|value| {
             let cap = self.ctx.caps.cap_for(name);
-            let encoded = serde_json::to_string(&value)
-                .map_err(|err| format!("fact {name}: cannot serialize answer: {err}"))?;
-            if encoded.len() > cap {
+            // `<Value as Display>::fmt` stays compiled in `serde_json` (opt-level 3 even in dev/test builds).
+            let encoded_len = value.to_string().len();
+            if encoded_len > cap {
                 if name == "path.read" {
                     return Ok(serde_json::json!({ "error": "too_large" }));
                 }
                 return Err(format!(
-                    "fact {name}: answer ({} bytes) exceeds cap ({cap})",
-                    encoded.len()
+                    "fact {name}: answer ({encoded_len} bytes) exceeds cap ({cap})",
                 ));
             }
             Ok(value)
@@ -1170,9 +1167,8 @@ impl FactHost for CallFactHost {
     }
 }
 
-/// The JSON bytes of a cut content's head: room for a note's frontmatter and the quotes near its top, while every rule
-/// that parses the `tool_input` stays inside its wall (12-08: a head that filled the 1 MiB cap ran file-write and
-/// memory-stamp past their 50 ms wall).
+/// The JSON bytes of a cut content's head: room for a note's frontmatter and the quotes near its top, while every
+/// rule that parses the `tool_input` stays inside its wall.
 const CUT_HEAD_BYTES: usize = 64 << 10;
 
 /// The JSON bytes a plain field of a cut `tool_input` (a path, a flag) may take.
@@ -1186,14 +1182,6 @@ const EDIT_ROWS: usize = 2048;
 /// no write may go unanswered because it is big. Under the cap (and [`EDIT_ROWS`]) it is the input as given, less the
 /// names below that belong to the host. Past it, the tool's own fields stay (any other is dropped) and its texts are cut
 /// to heads of [`CUT_HEAD_BYTES`] in all:
-///
-/// - a Write's `content` (a NotebookEdit's `new_source`) keeps its head beside what the rules read of the whole one:
-///   `content_bytes` (its UTF-8 bytes, the staging size), `content_lines` (its lines as `file_write._lines` counts them: a
-///   trailing newline ends the last line) and `content_cut: true` (live 12-04..12-08: 30 Writes of 1.6-2.2 MB, each one's
-///   file-write and memory-stamp answer dropped to gen3);
-/// - an Edit's and a MultiEdit's `old_string` and `new_string` keep their heads, and `edits` the rows there is room for,
-///   beside `edits_bytes` (the UTF-8 bytes of every old and new text) and `edits_cut: true`. A cut edit cannot be applied
-///   to the file, so a rule that needs the file it leaves reads `edits_cut` first and refuses.
 fn write_input_fact(tool: &str, value: Value, cap: usize) -> Value {
     let Value::Object(mut tin) = value else { return value };
     let text = match tool {
@@ -1507,10 +1495,135 @@ pub fn read_stat(args: &Value) -> Result<Value, String> {
     Ok(Value::Object(map))
 }
 
+const DEFAULT_SCRIPT_CACHE_ENTRIES: usize = 256;
+const MIN_SCRIPT_CACHE_ENTRIES: usize = 1;
+const MAX_SCRIPT_CACHE_ENTRIES: usize = 65_536;
+
+type ScriptTextStamp = (u64, u64, u64, i64, i64, i64, i64);
+
+struct CachedScriptText {
+    stamp: ScriptTextStamp,
+    text: Arc<str>,
+    bytes: usize,
+}
+
+#[derive(Default)]
+struct ScriptTextCache {
+    entries: HashMap<PathBuf, (u64, CachedScriptText)>,
+    order: VecDeque<(u64, PathBuf)>,
+    seq: u64,
+}
+
+impl ScriptTextCache {
+    fn get(&self, path: &Path, stamp: ScriptTextStamp, max_bytes: u64) -> Option<(Arc<str>, usize)> {
+        let (_, entry) = self.entries.get(path)?;
+        if entry.stamp == stamp && entry.bytes as u64 <= max_bytes {
+            Some((Arc::clone(&entry.text), entry.bytes))
+        } else {
+            None
+        }
+    }
+
+    fn insert(&mut self, path: PathBuf, entry: CachedScriptText, max_entries: usize) {
+        self.seq = self.seq.wrapping_add(1);
+        let s = self.seq;
+        self.entries.insert(path.clone(), (s, entry));
+        self.order.push_back((s, path));
+        self.trim(max_entries);
+    }
+
+    fn remove(&mut self, path: &Path) {
+        self.entries.remove(path);
+    }
+
+    fn trim(&mut self, max_entries: usize) {
+        while self.entries.len() > max_entries {
+            let Some((s, k)) = self.order.pop_front() else {
+                self.entries.clear();
+                break;
+            };
+            if self.entries.get(&k).is_some_and(|(cur, _)| *cur == s) {
+                self.entries.remove(&k);
+            }
+        }
+        let compact_bar = max_entries.saturating_mul(4).max(64);
+        if self.order.len() > compact_bar {
+            let entries = &self.entries;
+            self.order.retain(|(s, k)| entries.get(k).is_some_and(|(cur, _)| *cur == *s));
+        }
+    }
+}
+
+static SCRIPT_TEXT_CACHE: OnceLock<Mutex<ScriptTextCache>> = OnceLock::new();
+
+fn script_text_cache() -> &'static Mutex<ScriptTextCache> {
+    SCRIPT_TEXT_CACHE.get_or_init(|| Mutex::new(ScriptTextCache::default()))
+}
+
+fn script_stamp_of_meta(meta: &std::fs::Metadata) -> Option<ScriptTextStamp> {
+    if !meta.file_type().is_file() {
+        return None;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        Some((
+            meta.dev(),
+            meta.ino(),
+            meta.size(),
+            meta.mtime(),
+            meta.mtime_nsec(),
+            meta.ctime(),
+            meta.ctime_nsec(),
+        ))
+    }
+    #[cfg(not(unix))]
+    {
+        let t = meta.modified().ok()?.duration_since(UNIX_EPOCH).ok()?;
+        Some((0, 0, meta.len(), t.as_secs() as i64, t.subsec_nanos() as i64, 0, 0))
+    }
+}
+
+fn script_file_stamp(path: &Path) -> Option<ScriptTextStamp> {
+    let meta = std::fs::symlink_metadata(path).ok()?;
+    script_stamp_of_meta(&meta)
+}
+
+fn script_cache_entries(settings: &BTreeMap<String, Value>) -> usize {
+    settings
+        .get("hub_cost.script_cache_entries")
+        .or_else(|| catalog_default("hub_cost.script_cache_entries"))
+        .and_then(|v| {
+            v.as_u64()
+                .or_else(|| v.as_i64().and_then(|n| u64::try_from(n).ok()))
+                .or_else(|| v.as_f64().filter(|f| f.is_finite() && *f >= 0.0).map(|f| f as u64))
+        })
+        .map(|n| (n as usize).clamp(MIN_SCRIPT_CACHE_ENTRIES, MAX_SCRIPT_CACHE_ENTRIES))
+        .unwrap_or(DEFAULT_SCRIPT_CACHE_ENTRIES)
+}
+
 /// `path.read`: a bare path reads strict UTF-8 (`{text}`, or `{error: "decode"}`), as `open(path, encoding="utf-8")`;
 /// `{path, lossy: true}` reads the bytes and decodes them as Python's `data.decode("utf-8", "replace")` does (each
-/// maximal invalid subpart one U+FFFD, `String::from_utf8_lossy`), answering `{text, bytes}` with the raw byte length.
+/// maximal invalid subpart one U+FFFD, `String::from_utf8_lossy`), answering `{text, bytes}` with the raw byte length,
+/// backed by the resident-wide stat-keyed script text cache bounded by `hub_cost.script_cache_entries`.
 pub fn read_text(args: &Value, max_bytes: u64) -> Result<Value, String> {
+    read_text_with_cache_cap(args, max_bytes, DEFAULT_SCRIPT_CACHE_ENTRIES)
+}
+
+fn read_text_with_settings(
+    args: &Value,
+    max_bytes: u64,
+    settings: &BTreeMap<String, Value>,
+) -> Result<Value, String> {
+    let cap = script_cache_entries(settings);
+    read_text_with_cache_cap(args, max_bytes, cap)
+}
+
+fn read_text_with_cache_cap(
+    args: &Value,
+    max_bytes: u64,
+    cache_entries: usize,
+) -> Result<Value, String> {
     const WANT: &str = "path.read wants one path string, or {path, lossy}";
     let (path, lossy) = match args {
         Value::String(path) => (path.as_str(), false),
@@ -1521,14 +1634,43 @@ pub fn read_text(args: &Value, max_bytes: u64) -> Result<Value, String> {
         _ => return Err(WANT.to_string()),
     };
     let path = checked_abs("path.read", path)?;
-    let mut file = match std::fs::File::open(path) {
+    let target = match fleetd_infra::fs::shared_target(Path::new(path)) {
+        Ok(target) => target,
+        Err(err) => return Ok(serde_json::json!({ "error": errno_name(&err) })),
+    };
+    let before_stamp = if lossy { script_file_stamp(&target) } else { None };
+    if lossy {
+        if let Some(stamp) = before_stamp {
+            if stamp.2 <= max_bytes {
+                let mut cache = script_text_cache().lock().unwrap_or_else(|e| e.into_inner());
+                cache.trim(cache_entries);
+                if let Some((text, bytes)) = cache.get(&target, stamp, max_bytes) {
+                    return Ok(serde_json::json!({ "text": text.as_ref(), "bytes": bytes }));
+                }
+            } else {
+                script_text_cache().lock().unwrap_or_else(|e| e.into_inner()).remove(&target);
+            }
+        } else {
+            script_text_cache().lock().unwrap_or_else(|e| e.into_inner()).remove(&target);
+        }
+    }
+    let mut file = match fleetd_infra::fs::open_no_follow(
+        &target,
+        std::fs::OpenOptions::new().read(true),
+        true,
+    ) {
         Ok(file) => file,
         Err(err) => return Ok(serde_json::json!({ "error": errno_name(&err) })),
     };
-    let size = match file.metadata() {
-        Ok(meta) => meta.len(),
+    let meta = match file.metadata() {
+        Ok(meta) => meta,
         Err(err) => return Ok(serde_json::json!({ "error": errno_name(&err) })),
     };
+    if !meta.is_file() {
+        let code = if meta.is_dir() { "EISDIR" } else { "EINVAL" };
+        return Ok(serde_json::json!({ "error": code }));
+    }
+    let size = meta.len();
     if size > max_bytes {
         return Ok(serde_json::json!({ "error": "too_large" }));
     }
@@ -1540,12 +1682,73 @@ pub fn read_text(args: &Value, max_bytes: u64) -> Result<Value, String> {
         return Ok(serde_json::json!({ "error": "too_large" }));
     }
     if lossy {
-        return Ok(serde_json::json!({ "text": String::from_utf8_lossy(&bytes), "bytes": bytes.len() }));
+        let text = String::from_utf8_lossy(&bytes).into_owned();
+        let byte_len = bytes.len();
+        let fd_stamp = script_stamp_of_meta(&meta);
+        let after_stamp = script_file_stamp(&target);
+        if let Some(stamp) = before_stamp.filter(|b| fd_stamp == Some(*b) && after_stamp == Some(*b)) {
+            let mut cache = script_text_cache().lock().unwrap_or_else(|e| e.into_inner());
+            cache.insert(
+                target,
+                CachedScriptText {
+                    stamp,
+                    text: Arc::from(text.as_str()),
+                    bytes: byte_len,
+                },
+                cache_entries,
+            );
+        }
+        return Ok(serde_json::json!({ "text": text, "bytes": byte_len }));
     }
     match String::from_utf8(bytes) {
         Ok(text) => Ok(serde_json::json!({ "text": text })),
         Err(_) => Ok(serde_json::json!({ "error": "decode" })),
     }
+}
+
+/// Stream SHA-256 of one regular file (bounded at 2 GiB so binary release artifacts hash safely without reading into RAM).
+/// Callers pass a canonicalized path (`path.realpath`), so opening with `O_NOFOLLOW` via `fleetd_infra::fs::open_no_follow`
+/// eliminates symlink/TOCTOU races while checking `is_file()` on the opened descriptor.
+pub fn read_sha256(args: &Value) -> Result<Value, String> {
+    const MAX_HASH_BYTES: u64 = 2 << 30;
+    let raw = args
+        .as_str()
+        .ok_or_else(|| "path.sha256 wants one path string".to_string())?;
+    let path = checked_abs("path.sha256", raw)?;
+    let mut file = match fleetd_infra::fs::open_no_follow(
+        Path::new(path),
+        std::fs::OpenOptions::new().read(true),
+        false,
+    ) {
+        Ok(f) => f,
+        Err(err) => return Ok(serde_json::json!({ "error": errno_name(&err) })),
+    };
+    let meta = match file.metadata() {
+        Ok(m) => m,
+        Err(err) => return Ok(serde_json::json!({ "error": errno_name(&err) })),
+    };
+    if !meta.is_file() {
+        return Ok(serde_json::json!({ "error": "not_regular" }));
+    }
+    if meta.len() > MAX_HASH_BYTES {
+        return Ok(serde_json::json!({ "error": "too_large" }));
+    }
+    let mut hasher = fleetd_infra::crypto::Sha256Running::new();
+    let mut buf = vec![0u8; 256 * 1024];
+    let mut total: u64 = 0;
+    loop {
+        let n = match file.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(err) => return Ok(serde_json::json!({ "error": errno_name(&err) })),
+        };
+        total = total.saturating_add(n as u64);
+        if total > MAX_HASH_BYTES {
+            return Ok(serde_json::json!({ "error": "too_large" }));
+        }
+        hasher.update(&buf[..n]);
+    }
+    Ok(serde_json::json!({ "sha256": hasher.hexdigest() }))
 }
 
 pub fn read_entries(args: &Value) -> Result<Value, String> {
@@ -1622,8 +1825,7 @@ pub fn read_listdir(args: &Value) -> Result<Value, String> {
 }
 
 const WALK_MAX_CAP: usize = 20_000;
-// operator-seat 2026-12-12 11:36:37Z: an unfiltered path.walk answered 832193 bytes of JSON and the
-// runtime stopped on its memory limit, which lets the write through unchecked. Fail closed first.
+// Fail closed first.
 const WALK_MAX_BYTES: usize = 32 << 10;
 
 fn read_walk(args: &Value) -> Result<Value, String> {
@@ -1696,10 +1898,6 @@ fn read_walk(args: &Value) -> Result<Value, String> {
     Ok(serde_json::json!({ "ok": true, "rels": rels }))
 }
 
-/// The chat store a call reads and writes: the caller's FLEET_CHAT_DIR, else the chat duty's store where the front wired
-/// one in, else the front's own placing, `<state root>/<fleetd.chat_dir>` (gen3 fleetd/chatread/_home.py 144-149; neon's
-/// alignment, b81ad319), the state root named by FLEETD_STATE_ROOT when it lies under this home. The facts and the
-/// settlement of one call name the same store.
 pub(crate) fn call_chat_dir(
     environ: &BTreeMap<String, String>,
     wired: Option<&std::path::Path>,
@@ -1728,4 +1926,58 @@ pub(crate) fn call_chat_dir(
                 .filter(|p| p.starts_with(global_dir))
         });
     root.unwrap_or_else(|| global_dir.to_path_buf()).join(rel)
+}
+
+#[cfg(test)]
+mod failopen_wave4_tests {
+    use super::*;
+    use std::os::unix::fs::symlink;
+
+    #[test]
+    fn read_json_opt_refuses_symlink_and_dangling_symlink() {
+        let dir = std::env::temp_dir().join(format!("failopen-w4-facts-json-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let decoy = dir.join("decoy.json");
+        std::fs::write(&decoy, serde_json::to_vec(&serde_json::json!({"ok": true})).unwrap()).unwrap();
+        let sym = dir.join("doc.json");
+        symlink(&decoy, &sym).unwrap();
+        assert!(
+            read_json_opt(&sym).is_err(),
+            "read_json_opt must refuse symlinked JSON file"
+        );
+
+        let dangling = dir.join("dangling.json");
+        symlink(dir.join("missing.json"), &dangling).unwrap();
+        assert!(
+            read_json_opt(&dangling).is_err(),
+            "read_json_opt must refuse dangling symlink instead of returning Ok(None)"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn read_text_rejects_directory_and_symlink_to_dir_before_size_cap() {
+        let dir = std::env::temp_dir().join(format!("failopen-w4-facts-text-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let sub = dir.join("sub");
+        std::fs::create_dir_all(&sub).unwrap();
+        let link = dir.join("sub-link");
+        symlink(&sub, &link).unwrap();
+
+        let dir_res = read_text(&serde_json::json!(sub.to_str().unwrap()), 0).unwrap();
+        assert_ne!(
+            dir_res["error"],
+            serde_json::json!("too_large"),
+            "directory must be refused as non-regular before max_bytes check: {dir_res}"
+        );
+        let link_res = read_text(&serde_json::json!(link.to_str().unwrap()), 0).unwrap();
+        assert_ne!(
+            link_res["error"],
+            serde_json::json!("too_large"),
+            "symlink to directory must be refused as non-regular before max_bytes check: {link_res}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

@@ -1,22 +1,6 @@
-//! gen3's post door (fleetd/chatread/post.py parse, prepare, prepare_keyed, commit, echo; parts/posttime.py notes): a post is
-//! two calls, a prepare that answers the whole row and the bytes the client signs, and a commit that verifies the signature
-//! under the key the caller proved and appends under the room lock, deduping by the client's row id. A keyed post binds its
-//! operation key to one prepared row in a retained record beneath the state root (post.py:1043-1145), so a retry answers the
-//! same row and another body under the same key is refused.
-//!
 //! The sender's door every row passes, a post's and the meld door's alike (`door_text`, `seal`): shortcodes expand
 //! (emoji.rs), the outbound secret guard (outboundguard.rs) and the padded-sha guard (shaguard.rs) refuse, and the tag door
 //! (tags.rs) seals a tagged row or sends it as speech with a note; the commit holds the outbound guard and the sealed field again.
-//!
-//! The hold-verdict guard (parts/holdguard.py) is crate::holdguard, asked at prepare and again at commit.
-//! Not built here, each a refusal or a note where it would act, never a silent pass: the DM FYI typing (needs_act type_dm), the meld door's move of an ask into the
-//! pair's room (parts/meld.py into_room), the lane-cap judgement (duty 8's lane slots, ledger py_file:fleetd/laneslots.py), the
-//! relayed owner record (duty 6, hooks directives) and the recipient-down reading (duty 2, fleetd/seats/state.py, which gen3
-//! itself leaves unbound when no seat domain is composed).
-//!
-//! The pane wake (gen3 posttime.py notes :139-218, panewake.py wake): a row addressed to a seat its pane drives is typed
-//! into its idle pane at post time through duty 9's beacon waker ([`Poster::with_pane`]), once per row in the ledger the
-//! beacon pass shares.
 
 use crate::address;
 use crate::names::{canonical, recipient_matches, seat_label};
@@ -134,13 +118,9 @@ pub struct Poster<'a> {
     /// Duty 2's seat side (the front binds `beaconcensus::SeatsReads` through `ChatDuty::with_census`); None where nothing
     /// binds it, and then every addressee's program reads UNKNOWN.
     seats: Option<&'a dyn crate::beaconcensus::SeatSide>,
-    /// The one DOWN reading this answer took, per seat (gen3 post.py `echo`'s `dead`): the wake note and the RECIPIENT
-    /// DOWN line read the same measurement, so a post walks the census at most once per addressee.
     down_seen: std::sync::Mutex<std::collections::BTreeMap<String, Down>>,
-    /// The pane waker (gen3 parts/posttime.py `bind_pane_wake`): duty 9's beacon census, whose waker holds the
-    /// once-per-row ledger and the pane cooldown the beacon pass shares, and the front's pane side. None where nothing
-    /// binds it, and then a pane addressee is told no wake was typed.
     pane: Option<PaneWaker<'a>>,
+    party: bool,
 }
 
 /// The post door's pane waker: the beacon census whose waker types, and the pane side it types through.
@@ -151,10 +131,19 @@ pub(crate) type Down = Option<(String, Option<bool>, Map<String, Value>)>;
 
 impl<'a> Poster<'a> {
     pub fn new(store: &'a ChatStore, settings: &'a Settings, wake: &'a WakePlane, me: Caller) -> Self {
-        Poster { store, settings, wake, me, seats: None, down_seen: Default::default(), pane: None }
+        Poster { store, settings, wake, me, seats: None, down_seen: Default::default(), pane: None, party: true }
     }
 
-    /// The post door typing a pane seat's read into its idle pane through `pane` (gen3 posttime.py `bind_pane_wake`).
+    /// Whether the caller is a meld party (a proved seat identity, not a `seat_id: null` service/unit identity).
+    pub fn with_party(mut self, party: bool) -> Self {
+        self.party = party;
+        self
+    }
+
+    pub(crate) fn is_party(&self) -> bool {
+        self.party
+    }
+
     pub fn with_pane(mut self, pane: Option<PaneWaker<'a>>) -> Self {
         self.pane = pane;
         self
@@ -172,9 +161,9 @@ impl<'a> Poster<'a> {
     }
 }
 
-const ROW_FIELDS: [&str; 19] = [
+const ROW_FIELDS: [&str; 20] = [
     "ts", "from", "text", "id", "addressees", "dm", "dm_display", "slot", "reply_to", "rts", "rfrom", "rtext", "display_from",
-    "meld_marker", "foreign", "tagged", "rapid", "hold_why", "relay_owner",
+    "meld_marker", "foreign", "tagged", "rapid", "hold_why", "relay_owner", "routed_to",
 ];
 const FOREIGN_FLAGS: [(&str, &str); 4] = [
     ("--foreign-service", "service"),
@@ -635,7 +624,7 @@ impl Poster<'_> {
     }
 
     /// post.py recipient_capability.
-    fn recipient_capability(store: &ChatStore, raw: &str, rows: &Map<String, Value>, failed: bool) -> Map<String, Value> {
+    pub(crate) fn recipient_capability(store: &ChatStore, raw: &str, rows: &Map<String, Value>, failed: bool) -> Map<String, Value> {
         let empty = Map::new();
         let mut cap = Map::new();
         cap.insert("raw".into(), json!(raw));
@@ -649,12 +638,12 @@ impl Poster<'_> {
             Ok((canon, _)) => {
                 let (membership, evidence) = if failed {
                     ("UNKNOWN", "read-failed")
-                } else if rows.is_empty() {
-                    ("UNKNOWN", "empty")
                 } else if rows.keys().any(|k| recipient_matches(&canon, k)) {
                     ("JOINED", "populated")
                 } else if roster::register_record(store, &canon).is_some() {
-                    ("REGISTERED", "populated")
+                    ("REGISTERED", if rows.is_empty() { "empty" } else { "populated" })
+                } else if rows.is_empty() {
+                    ("UNKNOWN", "empty")
                 } else {
                     ("ABSENT", "populated")
                 };
@@ -668,16 +657,18 @@ impl Poster<'_> {
     }
 
     /// post.py addressee_capabilities.
-    fn addressee_capabilities(&self, text: &str, rows: &Map<String, Value>, failed: bool) -> Vec<Value> {
+    /// The addressee capabilities of `text`'s @-tokens, then of each name in `also` the text does not name (a store
+    /// reply's parent sender): the stamp the signed post writes and the store writer's route (`restroute::stamp`) reads.
+    pub(crate) fn addressee_caps(store: &ChatStore, text: &str, also: &[String], rows: &Map<String, Value>, failed: bool) -> Vec<Value> {
         let mut out = Vec::new();
         let mut seen = std::collections::BTreeSet::new();
-        for token in address::addressee_tokens(&address::strip_code_spans(text)) {
+        for token in address::addressee_tokens(&address::strip_code_spans(text)).into_iter().chain(also.iter().cloned()) {
             let raw = token.trim_end_matches('.').to_string();
             if raw.is_empty() || address::is_broadcast(&format!("@{raw}")) || !seen.insert(raw.to_lowercase()) {
                 continue;
             }
             let parts = address::split(&raw);
-            let mut cap = self.capability(parts.as_ref().map_or(raw.as_str(), |p| p.0.as_str()), rows, failed);
+            let mut cap = Self::recipient_capability(store, parts.as_ref().map_or(raw.as_str(), |p| p.0.as_str()), rows, failed);
             if parts.is_some() {
                 cap.insert("raw".into(), json!(raw));
                 cap.insert("subaddress".into(), json!(raw));
@@ -695,8 +686,6 @@ impl Poster<'_> {
 
     /// post.py _unknown_addressee_refusal.
     fn unknown_addressee_refusal(&self, name: &str, rows: &Map<String, Value>, failed: bool) -> Option<String> {
-        // A node front's roster holds only its own seats: with a rooms' writer named, the writer judges every other
-        // addressee (gen3 post.py `_writer_holds_the_roster`).
         if failed || rows.is_empty() || crate::outbox::has_writer(&self.store.global_dir) {
             return None;
         }
@@ -711,6 +700,9 @@ impl Poster<'_> {
             return None;
         }
         if let Some(record) = roster::register_record(self.store, &canon) {
+            if matches!(self.pane_woken(&canon), crate::beacons::Reading::Known(true)) {
+                return None;
+            }
             return Some(format!("fleet chat: {shown} is a {} that has no roster row, so a chat row to it addresses nobody and would stay owed forever. Nothing was sent.\n  {}", registered_kind(&record), seat_door(&record, &shown[1..])));
         }
         let near = suggest(&canon, &known);
@@ -908,7 +900,10 @@ impl Poster<'_> {
         if let Some(parent) = path.parent() {
             let _ = fs::create_dir_all(parent);
         }
-        let _ = OpenOptions::new().create(true).append(true).open(&path).and_then(|f| f.set_modified(std::time::SystemTime::now()));
+        let mut opts = OpenOptions::new();
+        opts.create(true).append(true);
+        let _ = fleetd_infra::fs::open_no_follow(&path, &mut opts, true)
+            .and_then(|f| f.set_modified(std::time::SystemTime::now()));
     }
 
     /// The text a row carries past the guards (post.py prepare and meld.py _seal): shortcodes expanded, then refused when it
@@ -931,9 +926,10 @@ impl Poster<'_> {
         let seat = self.me.name.clone();
         let (text, _warned) = self.door_text(text, client, "fleet chat meld")?;
         let text = text.as_str();
-        // holdguard at the meld door (12-11): a SPLIT on a commit closes with an outcome block the client says to fleetd
-        // (meld.block) BEFORE the row commits, so a verdict refused only at commit would leave its block heard and the room
-        // reading SPLIT with no row. Refused here, nothing is handed out; commit still asks (a client that skipped the door).
+        // holdguard at the meld door: a SPLIT on a commit closes with an outcome block the client says to fleetd
+        // (meld.block) BEFORE the row commits, so a verdict refused only at commit would leave its block heard and the
+        // room reading SPLIT with no row. Refused here, nothing is handed out; commit still asks (a client that skipped
+        // the door).
         if let Some(hold_refusal) = crate::holdguard::refusal(text, None) {
             crate::holdguard::counted(self.store, self.settings, &seat);
             return Err(no(hold_refusal));
@@ -946,7 +942,8 @@ impl Poster<'_> {
         if let Some(display) = self.display_from(&seat, client.and_then(|c| c.get("label")).and_then(Value::as_str)) {
             row.insert("display_from".into(), json!(display));
         }
-        let caps = self.addressee_capabilities(text, &rows, failed);
+        let mut caps = Self::addressee_caps(self.store, text, &[], &rows, failed);
+        self.route_rested(&mut caps, room, &rows, failed, epoch_now());
         if !caps.is_empty() {
             row.insert("addressees".into(), Value::Array(caps));
         }
@@ -956,6 +953,9 @@ impl Poster<'_> {
         let (sealed, note) = crate::tags::door(text, &seat, Some(room), self);
         if let Some(field) = sealed {
             row.insert(crate::tags::FIELD.into(), field);
+        }
+        if let Some(resend) = self.resend_refusal(&row, room) {
+            return Err(no1(resend));
         }
         let id = crypto::random_bytes::<6>().map_err(|e| no(format!("fleet chat: no row id: {e}")))?;
         row.insert("id".into(), json!(crypto::hex_encode(&id)));
@@ -968,6 +968,27 @@ impl Poster<'_> {
             out.insert("note".into(), json!(note));
         }
         Ok(out)
+    }
+
+    fn resend_refusal(&self, row: &Map<String, Value>, room: &str) -> Option<String> {
+        let window = self.settings.number(DUP_SEND_WINDOW);
+        if window <= 0.0 {
+            return None;
+        }
+        let text = row.get("text").and_then(Value::as_str)?;
+        let target = if crate::render::truthy(row.get("dm")) {
+            self.store.resolve_dm_target(room).unwrap_or_else(|_| room.to_string())
+        } else {
+            room.strip_prefix('#').unwrap_or(room).to_string()
+        };
+        let now = epoch_now();
+        let (id, at) = sent_since(&self.store.room_path(&target), &self.me.name, text, row.get("reply_to"), now - window)?;
+        let place = row.get("dm").and_then(Value::as_str).map_or_else(|| format!("#{target}"), |to| format!("@{to}"));
+        Some(format!(
+            "fleet chat: already sent as {id} {}s ago to {place}. The same words to the same place inside {DUP_SEND_WINDOW} ({}s) are a resend, so nothing more was sent and nothing more is needed. If a note found the first one wrong, send ONE new row that says what it corrects.",
+            (now - at).max(0.0) as i64,
+            window as i64,
+        ))
     }
 
     /// post.py resolve_seat: the roster seat `name` names (a live alias resolves to its seat), or the refusal a post to it
@@ -998,8 +1019,15 @@ impl Poster<'_> {
         cap.get("membership").and_then(Value::as_str).unwrap_or("UNKNOWN").to_string()
     }
 
-    /// post.py prepare.
+    /// post.py prepare (with `room_chosen = false`, matching an implicit home room).
     pub fn prepare(&self, verb: &str, args: &[String], body: Option<&str>, room: &str, row_id: &str, client: Option<&Value>) -> R<Map<String, Value>> {
+        self.prepare_in(verb, args, body, (room, false), row_id, client)
+    }
+
+    /// post.py prepare with `place = (room, room_chosen)`: when `room_chosen` is true, the caller explicitly named
+    /// the room so an `@peer` ask stays there instead of moving into the pair's standing room.
+    pub fn prepare_in(&self, verb: &str, args: &[String], body: Option<&str>, place: (&str, bool), row_id: &str, client: Option<&Value>) -> R<Map<String, Value>> {
+        let (room, room_chosen) = place;
         let seat = self.me.name.clone();
         let got = self.parse(verb, args, body)?;
         if let Some(claimed) = got.seat.as_deref().filter(|s| !s.is_empty()) {
@@ -1044,16 +1072,23 @@ impl Poster<'_> {
         if got.integrator {
             return Err(no("fleet chat: --to-integrator names the live integrator seat, which duty 2's seat register resolves (setting seats.integrator_seat); this resident does not serve it yet, so nothing was sent. Address the seat by name."));
         }
-        if got.relay_owner.is_some() {
-            return Err(no("fleet chat: --relay-owner reads the authenticated owner-directives record, which this resident does not serve yet; nothing was sent."));
-        }
         let (expanded, mut warned) = self.door_text(&text, client, "fleet chat")?;
         text = expanded;
-        // holdguard.refusal at the act (post.py:1195): a bare review HOLD with no cure sha and no
-        // allowed reason is refused; the bare word must lead its row, so a row quoting it posts.
         if let Some(hold_refusal) = crate::holdguard::refusal(&text, got.hold_why.as_deref()) {
             crate::holdguard::counted(self.store, self.settings, &seat);
             return Err(no(hold_refusal));
+        }
+        let mut before_rows: Vec<Value> = Vec::new();
+        if got.reference.is_none() && !got.integrator {
+            if let Some(peer) = self.asked_seat(&seat, &text, to.as_deref(), room_chosen || got.room.is_some(), &rows, failed, epoch_now()) {
+                if let Some((moved_room, moved_text, before, note)) = self.move_into_room(&seat, &peer, &text, client, &rows, failed) {
+                    room = moved_room;
+                    text = moved_text;
+                    before_rows = before;
+                    to = None;
+                    warned.push(note);
+                }
+            }
         }
         let mut row = Map::new();
         row.insert("ts".into(), json!(now_ts()));
@@ -1078,6 +1113,11 @@ impl Poster<'_> {
             }
             row.insert("dm".into(), json!(canon));
             row.insert("dm_display".into(), json!(display));
+            // A DM to a resting seat is copied to its route target's own lane once it is in (`restroute::deliver`); the
+            // stamp is signed with the row, so the sender is told where it went and the copy is written once.
+            if let Some(lead) = self.rest_route(&canon, epoch_now()) {
+                row.insert(crate::restroute::ROUTED_TO.into(), json!(lead));
+            }
             room = dm_room(&canon);
             to = Some(canon);
         } else {
@@ -1085,8 +1125,8 @@ impl Poster<'_> {
             if let Some(refusal) = refusal {
                 return Err(no1(refusal));
             }
-            let mut caps = self.addressee_capabilities(&text, &rows, failed);
-            self.route_rested(&mut caps, &rows, failed, epoch_now());
+            let mut caps = Self::addressee_caps(self.store, &text, &[], &rows, failed);
+            self.route_rested(&mut caps, &room, &rows, failed, epoch_now());
             if !caps.is_empty() {
                 row.insert("addressees".into(), Value::Array(caps));
             }
@@ -1115,11 +1155,28 @@ impl Poster<'_> {
             }
         }
         row.insert("id".into(), json!(row_id));
+        if let Some(word) = got.relay_owner.as_deref() {
+            let record = crate::ackop::owner_record_path(self.store, self.settings);
+            let has_recipients = row.get("dm").is_some_and(|v| crate::render::truthy(Some(v)))
+                || row.get("addressees").and_then(Value::as_array).is_some_and(|a| !a.is_empty());
+            if !has_recipients {
+                return Err(no("fleet chat: --relay-owner requires a --dm recipient or explicit @seat addressee; nothing was sent."));
+            }
+            match crate::ownerrelay::resolve_owner_source(&record, word, Some(&seat)) {
+                Ok((ident, _)) => {
+                    row.insert("relay_owner".into(), json!(ident));
+                }
+                Err(exc) => return Err(no(format!("fleet chat: --relay-owner refused ({exc}); nothing was sent."))),
+            }
+        }
         let (sealed, tag_note) = crate::tags::door(&text, &seat, Some(&room), self);
         if let Some(field) = sealed {
             row.insert(crate::tags::FIELD.into(), field);
         }
         warned.extend(tag_note);
+        if let Some(resend) = self.resend_refusal(&row, &room) {
+            return Err(no1(resend));
+        }
         self.touch_seen(&seat);
         let sign = canonical_row_bytes(&Value::Object(row.clone())).map_err(|e| no(format!("chat.post: {e}")))?;
         let mut answer = Map::new();
@@ -1129,7 +1186,7 @@ impl Poster<'_> {
         answer.insert("to".into(), to.map_or(Value::Null, Value::String));
         answer.insert("sign_hex".into(), json!(crypto::hex_encode(&sign)));
         answer.insert("notes".into(), json!(warned));
-        answer.insert("before".into(), json!([]));
+        answer.insert("before".into(), Value::Array(before_rows));
         Ok(answer)
     }
 
@@ -1226,7 +1283,7 @@ impl Poster<'_> {
             }
             return Ok(prior.get("prepared").and_then(Value::as_object).cloned().unwrap_or_default());
         }
-        let ready = self.prepare(verb, args, body, room, &row_id, client)?;
+        let ready = self.prepare_in(verb, args, body, place, &row_id, client)?;
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent).map_err(|e| no(format!("chat.post: operation key custody was not written ({e}); nothing was written")))?;
         }
@@ -1320,11 +1377,21 @@ impl Poster<'_> {
                 return Some(format!("chat.post: --hold-why is one of {}", HOLD_REASONS.join("|")));
             }
         }
-        if row.contains_key("relay_owner") {
+        if let Some(word) = row.get("relay_owner").and_then(Value::as_str) {
+            let record = crate::ackop::owner_record_path(self.store, self.settings);
+            let has_recipients = row.get("dm").is_some_and(|v| crate::render::truthy(Some(v)))
+                || row.get("addressees").and_then(Value::as_array).is_some_and(|a| !a.is_empty());
+            if !has_recipients {
+                return Some("chat.post: relay_owner requires a --dm recipient or explicit @seat addressee".into());
+            }
+            match crate::ownerrelay::resolve_owner_source(&record, word, Some(&self.me.name)) {
+                Ok((ident, _)) if ident == word => {}
+                Ok(_) => return Some("chat.post: relay_owner must be the resolved owner record id".into()),
+                Err(exc) => return Some(format!("chat.post: relay_owner refused ({exc})")),
+            }
+        } else if row.contains_key("relay_owner") {
             return Some("chat.post: relay_owner must name an authenticated owner record id".into());
         }
-        // holdguard.refusal asked of the row's own bytes (post.py:1366): a commit that skipped
-        // prepare cannot post a bare HOLD verdict either.
         if let Some(hold_refusal) = crate::holdguard::refusal(text, row.get("hold_why").and_then(Value::as_str)) {
             crate::holdguard::counted(self.store, self.settings, &self.me.name);
             return Some(hold_refusal.to_string());
@@ -1351,7 +1418,9 @@ impl Poster<'_> {
         let id = row.get("id").and_then(Value::as_str).unwrap_or("").to_string();
         let path = self.post_key_path(&id);
         if !path.exists() {
-            return self.append(&row, room, signature.unwrap_or(""), false, &mut |_| Ok(()));
+            let (stored, target, wrote) = self.append(&row, room, signature.unwrap_or(""), false, &mut |_| Ok(()))?;
+            self.after_append(&stored, &target, wrote);
+            return Ok((stored, target, wrote));
         }
         let _lock = self.post_key_lock(&path)?;
         let mut custody = Self::read_post_key(&path)?.ok_or_else(|| no("chat.post: operation key custody disappeared; nothing was written"))?;
@@ -1383,7 +1452,32 @@ impl Poster<'_> {
         let mut custody = Self::read_post_key(&path)?.unwrap_or_default();
         custody.insert("committed".into(), json!({"row": stored, "room": target}));
         Self::save_post_key(&path, &custody)?;
+        self.after_append(&stored, &target, wrote);
         Ok((stored, target, wrote))
+    }
+
+    /// What a committed row owes once it is in: its relayed owner directives, and the routed copy of a DM to a resting seat
+    /// (`restroute::deliver`). The row is already committed, so a failed copy is logged, never turned into a refused post.
+    fn after_append(&self, stored: &Map<String, Value>, target: &str, wrote: bool) {
+        self.record_relays(stored);
+        if !wrote {
+            return;
+        }
+        if let Some(Err(e)) = crate::restroute::deliver(self.store, target, stored) {
+            eprintln!("fleet chat: the copy of this row for its resting addressee's lead was not written: {e}");
+        }
+    }
+
+    fn record_relays(&self, stored: &Map<String, Value>) {
+        if !stored.contains_key("relay_owner") {
+            return;
+        }
+        let record = crate::ackop::owner_record_path(self.store, self.settings);
+        for result in crate::ownerrelay::relay_from_committed_row(&record, stored) {
+            if let Err(e) = result {
+                eprintln!("fleet chat: relayed owner directive was not recorded: {e}");
+            }
+        }
     }
 
     /// post.py _commit_append: the signed append under the room lock; a row already there under this id is answered.
@@ -1399,8 +1493,10 @@ impl Poster<'_> {
         let id = row.get("id").and_then(Value::as_str).unwrap_or("").to_string();
         let locked = self.store.room_lock(&target).map_err(|e| no(format!("chat.post: the room stayed locked and nothing was written; retry ({e})")))?;
         // The final encoded row, stamped under the lock, is checked against the room line bound before the room changes.
+        let shown = crate::delivery::shown_answers(self.store, &stored);
         if let Some(ksig) = stored.get_mut("ksig").and_then(Value::as_object_mut) {
             ksig.insert("at".into(), json!(commit_stamp()));
+            if let Some(ids) = &shown { ksig.insert("shown_answers".into(), ids.clone()); }
         }
         let mut line = serde_json::to_vec(&stored).map_err(|e| no(format!("chat.post: {e}")))?;
         line.push(b'\n');
@@ -1447,36 +1543,41 @@ impl Poster<'_> {
         drop(locked);
         self.touch_seen(&self.me.name);
         self.wake.notify_room(&target);
+        crate::delivery::retire_whole(self.store, &self.me.name, shown.as_ref());
         Ok((stored, target, true))
     }
 
-    /// posttime.notes: for each addressee, whether it has a wake path. gen3 asks `chatread/beacons.py` `wake_path`, the one
-    /// registry reader; this port asks `crate::beacons::wake_path` over the same registry and names the addressee DEAF
-    /// only on a real DEAF verdict (an unreadable registry or an unbound live-waiter reading claims no absence, so a
-    /// COVERED/UNKNOWN verdict never produces this note). The in-process `wake` plane answers for a wait armed through this
-    /// resident; old-release rows and the STOPPED/ended states come from the registry the reader owns.
+    /// posttime.notes: for each addressee, whether it has a wake path.
     fn wake_notes(&self, row: &Map<String, Value>, room: Option<&str>) -> Vec<String> {
         let sender = row.get("from").and_then(Value::as_str).unwrap_or("").to_lowercase();
         let text = row.get("text").and_then(Value::as_str).unwrap_or("");
-        let mut targets: Vec<String> = Vec::new();
+        let mut targets: Vec<(String, bool)> = Vec::new();
         if crate::render::truthy(row.get("dm")) {
             let name = row.get("dm_display").filter(|v| crate::render::truthy(Some(v))).or(row.get("dm"));
-            targets.push(name.map(crate::render::py_str).unwrap_or_default());
+            targets.push((name.map(crate::render::py_str).unwrap_or_default(), true));
         } else {
             for cap in row.get("addressees").and_then(Value::as_array).into_iter().flatten() {
-                if cap.get("error").is_some_and(|e| !e.is_null()) || cap.get("membership").and_then(Value::as_str) != Some("JOINED") {
+                if cap.get("error").is_some_and(|e| !e.is_null()) {
                     continue;
                 }
+                let is_joined = match cap.get("membership").and_then(Value::as_str) {
+                    Some("JOINED") => true,
+                    Some("REGISTERED") => false,
+                    _ => continue,
+                };
                 let name = cap.get("canonical").filter(|v| crate::render::truthy(Some(v))).or(cap.get("raw"));
-                targets.push(name.map(crate::render::py_str).unwrap_or_default());
+                targets.push((name.map(crate::render::py_str).unwrap_or_default(), is_joined));
             }
         }
         let now = epoch_now();
         let routed = routed_of(row);
         let mut seen = std::collections::BTreeSet::new();
         let mut out = Vec::new();
-        for name in targets {
+        for (name, is_joined) in targets {
             if !seen.insert(name.clone()) {
+                continue;
+            }
+            if !is_joined && !matches!(self.pane_woken(&name), crate::beacons::Reading::Known(true)) {
                 continue;
             }
             // A rested addressee whose row the post routed to its lead: the sender is told where the row went.
@@ -1486,7 +1587,6 @@ impl Poster<'_> {
                     continue;
                 }
             }
-            // posttime.py:133-137: a rested addressee (or one whose rest will not read) is told first, sender or not.
             if let Some(line) = self.held_line(&name, now) {
                 out.push(format!("{line} No pane wake typed."));
                 continue;
@@ -1507,9 +1607,6 @@ impl Poster<'_> {
         out
     }
 
-    /// gen3 posttime.py:143-218 for a PANE addressee: the row's read typed into its idle pane by the bound waker
-    /// (crate::beaconpass `Beacons::wake`), once per row in the ledger the beacon pass shares, never into a running turn and
-    /// never over text in its input box (the `fleet seat type` door's guards); the sender is told what the writer did.
     fn pane_wake_note(&self, name: &str, row: &Map<String, Value>, room: Option<&str>) -> String {
         let lead = format!("fleet chat: {} wakes through its pane", launder(name));
         let id = row.get("id").and_then(Value::as_str).unwrap_or("");
@@ -1543,24 +1640,49 @@ impl Poster<'_> {
         format!("{lead}; {action} ({})", launder(&detail))
     }
 
-    /// gen3 `seatwho.pane_woken` (fleetd/hooks/seatwho.py:83-94) at the post door: the addressee's register record names a
-    /// family only its pane wakes (`harnesses.hookless`: a pane-driven family that does not both run fleet's hooks and wake
-    /// itself, e.g. Devin). A self-waking family (agy, pi) is woken by its one-shot wait ending, never by this. Unknown with
-    /// no census bound; a seat with no record reads false.
     fn pane_woken(&self, name: &str) -> crate::beacons::Reading<bool> {
         let Some(seats) = self.seats else { return crate::beacons::Reading::Unknown };
         let record = seats.record(name);
         crate::beacons::Reading::known(!record.is_empty() && seats.hookless(&record))
     }
 
-    /// The wake census's `(verdict, why)` for `name`, or None when the plane reaches it (a wait parked here, or one that
-    /// rang inside beacons.rearm_grace_s). The seat's turn is bound (`beacons::busy_hook`, gen3 beacons.py:609): a seat
-    /// whose one-shot rang and exited and that is in a turn reads BUSY, reachable at its next hook, never DEAF. The post
-    /// note and the meld invite's reach line both read this.
-    ///
-    /// The busy reading is vetoed by the program's liveness (gen3 beacons.py:600-609): a hook edge or a presence beat
-    /// outlives a crashed program by up to `beacon_doorbell.busy_hook_s`, so a seat duty 2's census reads down is DEAF
-    /// ("program down"), and one no census reads stays BUSY with the census named UNKNOWN in the why.
+    /// Whether `beacons::wake_path` reads `name` as `COVERED` right now (a live waiter parked on this resident or
+    /// a live non-ended registry row; never `WAKING`/re-arming, `BUSY`, `PANE`, or `DEAF`).
+    pub(crate) fn peer_covered(&self, name: &str, now: f64) -> bool {
+        use crate::beacons::{Reading, Readings};
+        let pane_wakes = self.pane_woken(name);
+        if matches!(pane_wakes, Reading::Known(true)) {
+            return false;
+        }
+        if self.wake.parked(name) {
+            return true;
+        }
+        if self.wake.rang_within(name, now, self.settings.number("beacons.rearm_grace_s")) {
+            return false;
+        }
+        let down = match self.seats {
+            None => Reading::Unknown,
+            Some(_) => Reading::known(self.down_claim(name, None, now).map(|(state, _, _)| state)),
+        };
+        let readings = Readings {
+            pane_wakes,
+            live_waiter: Reading::Unknown,
+            busy: Reading::known(crate::beacons::busy_hook(self.store, name, now)),
+            down,
+            ..Readings::default()
+        };
+        let (verdict, _) = crate::beacons::wake_path(
+            name,
+            &readings,
+            now,
+            std::path::Path::new("/proc"),
+            self.settings,
+            &self.store.global_dir,
+        );
+        verdict == crate::beacons::COVERED
+    }
+
+    /// The wake census's `(verdict, why)` for `name`, or None when the plane reaches it (a wait parked here, or one that rang inside beacons.rearm_grace_s).
     pub(crate) fn wake_verdict(&self, name: &str, now: f64) -> Option<(String, String)> {
         self.wake_verdict_in(name, now, None)
     }
@@ -1568,24 +1690,27 @@ impl Poster<'_> {
     /// [`Self::wake_verdict`] for a post to `room`, whose own rows are evidence of life (`Self::down_claim`).
     pub(crate) fn wake_verdict_in(&self, name: &str, now: f64, room: Option<&str>) -> Option<(String, String)> {
         use crate::beacons::Reading;
-        // gen3 wake_path rule 1 comes before any wait: a seat only its pane wakes reads PANE even while a wait of its is parked.
-        let pane_wakes = self.pane_woken(name);
+        let live = roster::resolve_live_seat(self.store, name, now as i64);
+        let target = live.as_deref().unwrap_or(name);
+        let pane_wakes = self.pane_woken(target);
         let pane = matches!(pane_wakes, Reading::Known(true));
-        if !pane && (self.wake.parked(name) || self.wake.rang_within(name, now, self.settings.number("beacons.rearm_grace_s"))) {
+        let grace = self.settings.number("beacons.rearm_grace_s");
+        let awake = |s: &str| self.wake.parked(s) || self.wake.rang_within(s, now, grace);
+        if !pane && (awake(target) || (target != name && awake(name))) {
             return None;
         }
         let down = match self.seats {
             None => Reading::Unknown,
-            Some(_) => Reading::known(self.down_claim(name, room, now).map(|(state, _, _)| state)),
+            Some(_) => Reading::known(self.down_claim(target, room, now).map(|(state, _, _)| state)),
         };
         let readings = crate::beacons::Readings {
             pane_wakes,
             live_waiter: Reading::Unknown,
-            busy: Reading::known(crate::beacons::busy_hook(self.store, name, now)),
+            busy: Reading::known(crate::beacons::busy_hook(self.store, target, now)),
             down,
             ..crate::beacons::Readings::default()
         };
-        Some(crate::beacons::wake_path(name, &readings, now, std::path::Path::new("/proc"), self.settings, &self.store.global_dir))
+        Some(crate::beacons::wake_path(target, &readings, now, std::path::Path::new("/proc"), self.settings, &self.store.global_dir))
     }
 
     /// `name`'s DOWN verdict from duty 2's census, read once per answer (`SeatSide::down_verdict`, which confirms a DOWN
@@ -1596,10 +1721,6 @@ impl Poster<'_> {
         seen.entry(name.to_owned()).or_insert_with(|| seats.down_verdict(name)).clone()
     }
 
-    /// The DOWN claim this answer makes about `name`, the one the wake note and the RECIPIENT DOWN line both read: duty 2's
-    /// verdict ([`Self::down_of`]), refused by the seat's own evidence of life, whatever its record says: a presence beat
-    /// younger than `chat.roster_fresh_s` (gen3 1a7b639d8a liveness.py:70 `beating`) or a row it posted in `room` inside
-    /// `chat.recipient_posted_fresh_s` (12-09 ~12:00Z: "RECIPIENT DOWN: example-org-inc-codex Crashed" while it posted in that room).
     pub(crate) fn down_claim(&self, name: &str, room: Option<&str>, now: f64) -> Down {
         let down = self.down_of(name)?;
         if self.beating(name, now) {
@@ -1613,87 +1734,59 @@ impl Poster<'_> {
         Some(down)
     }
 
-    /// gen3 reader_for `beating`: the seat's newest presence beat is younger than `chat.roster_fresh_s`.
     pub(crate) fn beating(&self, name: &str, now: f64) -> bool {
         let fresh_s = match self.settings.number("chat.roster_fresh_s") { v if v > 0.0 => v, _ => 120.0 };
         let rows = roster::load_roster_doc(self.store);
         roster::last_seen(self.store, name, roster::seat_row(name, &rows)).is_some_and(|seen| (0.0..fresh_s).contains(&(now - seen)))
     }
 
-    /// posttime.py `_held_line`: the sender's line for an addressee the owner has rested, read through the seat domain's
-    /// one rest reader (`look::rest_record`: gen3 seats/rest.py read, at `seats.rest_dir` from chat's cached settings) and
-    /// said in its one `phrase` (rest.py:126, the owner's words plain; laundered of control characters only, as every
-    /// line chat prints). An unreadable record holds as resting and says UNKNOWN; an absent or ended rest says nothing.
     pub(crate) fn held_line(&self, name: &str, now: f64) -> Option<String> {
         use fleetd_seats::wake::{rest, Reader};
+        let live = roster::resolve_live_seat(self.store, name, now as i64);
+        let target = live.as_deref().unwrap_or(name);
         let say = |s: &str, cap: usize| crate::names::clip(launder(s).replace('\t', " ").trim(), cap);
-        match crate::look::rest_record(self.store, self.settings, name) {
+        match crate::look::rest_record(self.store, self.settings, target) {
             Reader::Absent => None,
             Reader::Unknown(why) => {
                 let reason = format!(
                     "the owner-rest record for {seat} is UNREADABLE ({why}): every waker holds as if the seat were resting, and no surface calls it RESTING; \u{60}fleet seat rest {seat} --end\u{60} rewrites it",
-                    seat = say(name, 64),
+                    seat = say(target, 64),
                     why = say(&why, 240)
                 );
-                Some(self.settings.text("chat.rest_unknown_sender_line").replace("{seat}", &launder(name)).replace("{reason}", &reason))
+                Some(self.settings.text("chat.rest_unknown_sender_line").replace("{seat}", &launder(target)).replace("{reason}", &reason))
             }
             Reader::Read(rec) if rest::over(&rec, now) => None,
-            Reader::Read(rec) => Some(self.settings.text("chat.rest_held_sender_line").replace("{seat}", &launder(name)).replace("{reason}", &launder(&rest::phrase(&rec)))),
+            Reader::Read(rec) => Some(self.settings.text("chat.rest_held_sender_line").replace("{seat}", &launder(target)).replace("{reason}", &launder(&rest::phrase(&rec)))),
         }
     }
 
-    /// Where a row addressed to `seat` goes while `seat` rests: None when it is not resting (no rest record, or one
-    /// past its `until`), when `seats.rest_rows_to` is `hold`, or when no one but the seat and the sender is named.
-    /// An unreadable rest record routes too: every waker holds on it as a rest. The target is the first name of duty 2's
-    /// paging order (`fleetd_seats::lead::candidates`: the seat's room project's lead, the outbox project's lead, then
-    /// `seats.integrator_seat`, each through its stand-in when it rests), then `stack.lead_seat`; the seat itself and
-    /// the sender are passed over, so a lead never gets its own row back.
+    /// Where a row this caller addresses to `seat` goes while `seat` rests (`restroute::target`): the seat side's record
+    /// of it (the store's register read where none is bound), and duty 2's DOWN reading, cached a candidate an answer.
     pub(crate) fn rest_route(&self, seat: &str, now: f64) -> Option<String> {
-        use fleetd_seats::duty::{ROWS_TO_DEFAULT, ROWS_TO_KEY};
-        let mode = self.settings.foreign(ROWS_TO_KEY).and_then(|v| v.as_str().map(str::to_owned)).unwrap_or_else(|| ROWS_TO_DEFAULT.into());
-        if mode.trim() != "lead" || !crate::look::rest_of(self.store, seat, now).0 {
-            return None;
-        }
-        let record = self.seats.map(|s| s.record(seat)).unwrap_or_default();
-        let setting = |key: &str| self.settings.foreign(key);
-        let lead = self.settings.foreign("stack.lead_seat").and_then(|v| v.as_str().map(|s| s.trim().to_owned())).filter(|s| !s.is_empty());
-        fleetd_seats::lead::candidates(self.store.settings_root(), Some(&self.store.chat_dir), &record, &setting, now)
-            .into_iter()
-            .chain(lead)
-            // 12-12 (reach.rs row 57716352 measured the same hole on the review rerouter): a route target duty 2's
-            // census reads down (Gone, Crashed) takes the row nowhere, exactly as unanswered as the rested seat it
-            // left; the next live name in the paging order takes it instead. `down_of` is cached a candidate an answer.
-            .find(|c| !recipient_matches(c, seat) && !recipient_matches(c, &self.me.name) && self.down_of(c).is_none())
+        let record = || self.seats.map_or_else(|| crate::restroute::record_of(self.store, seat), |s| s.record(seat));
+        crate::restroute::target(self.store, self.settings, seat, &self.me.name, now, &record, &|c| self.down_of(c).is_some())
     }
 
     /// Each JOINED addressee that rests gains its route target as a further addressee, stamped `routed_from` with the
-    /// rested seat: the row is owed to the target at once and still to the rested seat when it returns (the text keeps its
-    /// name). A target the row already addresses is not added twice.
-    fn route_rested(&self, caps: &mut Vec<Value>, rows: &Map<String, Value>, failed: bool, now: f64) {
-        let rested: Vec<String> = caps
-            .iter()
-            .filter(|c| c.get("error").is_none_or(Value::is_null) && c.get("membership").and_then(Value::as_str) == Some("JOINED"))
-            .filter_map(|c| c.get("canonical").and_then(Value::as_str).map(str::to_owned))
-            .collect();
-        for seat in rested {
-            let Some(to) = self.rest_route(&seat, now) else { continue };
-            let named = |c: &Value| c.get("canonical").and_then(Value::as_str).is_some_and(|n| recipient_matches(n, &to));
-            if caps.iter().any(named) {
-                continue;
-            }
-            let mut cap = self.capability(&to, rows, failed);
-            cap.insert("routed_from".into(), json!(seat));
-            caps.push(Value::Object(cap));
-        }
+    /// rested seat (`restroute::route_caps`, the one routing every writer of an addressed row applies).
+    /// `room` is where the row goes: in a pair's standing room the other of the pair is owed it unnamed.
+    fn route_rested(&self, caps: &mut Vec<Value>, room: &str, rows: &Map<String, Value>, failed: bool, now: f64) {
+        let partner = crate::restroute::pair_partner(self.store, self.settings, room, &self.me.name);
+        crate::restroute::route_caps(caps, partner.as_deref(), &|seat| self.rest_route(seat, now), &|to| self.capability(to, rows, failed));
     }
 
     /// The sender's line for an addressee whose row the post routed to `to` (`chat.rest_routed_sender_line`): the
     /// rest's own phrase, and who holds the row now. None when the seat no longer reads resting.
     pub(crate) fn routed_line(&self, seat: &str, to: &str, now: f64) -> Option<String> {
         use fleetd_seats::wake::{rest, Reader};
+        // A seat resting by its record's desired-down mark alone (no standing rest record) says that mark.
+        let down = || {
+            let record = self.seats.map_or_else(|| crate::restroute::record_of(self.store, seat), |s| s.record(seat));
+            rest::down_of(&record).map(|d| launder(&rest::describe_down(&d)))
+        };
         let reason = match crate::look::rest_record(self.store, self.settings, seat) {
-            Reader::Absent => return None,
-            Reader::Read(rec) if rest::over(&rec, now) => return None,
+            Reader::Absent => down()?,
+            Reader::Read(rec) if rest::over(&rec, now) => down()?,
             Reader::Read(rec) => launder(&rest::phrase(&rec)),
             Reader::Unknown(why) => format!("UNREADABLE as a rest record ({}), which every waker holds as a rest", launder(&why)),
         };
@@ -1775,7 +1868,7 @@ impl Poster<'_> {
     }
 
     /// post.py report_lead: the report verb a row leads with, past its leading tokens.
-    fn report_lead(&self, text: &str) -> Option<String> {
+    pub(crate) fn report_lead(&self, text: &str) -> Option<String> {
         if text.trim().is_empty() {
             return None;
         }
@@ -1813,6 +1906,9 @@ impl Poster<'_> {
                 continue;
             }
             if let Some(record) = roster::register_record(self.store, &parent) {
+                if matches!(self.pane_woken(&parent), crate::beacons::Reading::Known(true)) {
+                    continue;
+                }
                 out.push(format!("fleet chat: @{} is a {} that has no roster row, so this row does not wake it; the row was still written. {}", launder(&raw), registered_kind(&record), seat_door(&record, &parent)));
                 continue;
             }
@@ -1838,7 +1934,7 @@ pub fn notice_recipients(text: &str) -> bool {
 }
 
 /// post.py _SEALED_MARKER: the [YIELD|HOLD|DONE|ABORT] a text ends with.
-fn sealed_marker(text: &str) -> Option<String> {
+pub(crate) fn sealed_marker(text: &str) -> Option<String> {
     let t = text.trim_end();
     let inner = t.strip_suffix(']')?;
     let open = inner.rfind('[')?;
@@ -1858,9 +1954,13 @@ fn seat_door(record: &Map<String, Value>, seat: &str) -> String {
 }
 
 /// {rested seat (folded): the seat its row was routed to}, from the addressees the post stamped `routed_from`.
+/// A DM stamped `routed_to` names its own seat's route the same way.
 fn routed_of(row: &Map<String, Value>) -> std::collections::BTreeMap<String, String> {
+    let dm = row.get("dm").and_then(Value::as_str).zip(row.get(crate::restroute::ROUTED_TO).and_then(Value::as_str))
+        .map(|(seat, to)| (seat.to_lowercase(), to.to_owned()));
     row.get("addressees").and_then(Value::as_array).into_iter().flatten()
         .filter_map(|c| Some((c.get("routed_from")?.as_str()?.to_lowercase(), c.get("canonical")?.as_str()?.to_owned())))
+        .chain(dm)
         .collect()
 }
 
@@ -1898,9 +1998,7 @@ pub fn disclosure(row: &Map<String, Value>) -> Vec<String> {
     lines
 }
 
-/// tags.LiveChecks: the records a tagged row's check reads. The roster and the rooms are this crate's; the task board, lanes
-/// and trunk ancestry are the work source's (duty 8 and duty 4, ledger py_file:fleetd/lanesread.py), which no resident binds
-/// here yet, so they answer UNKNOWN as gen3's do when `lanesread.bound()` is None.
+/// tags.LiveChecks: the records a tagged row's check reads.
 impl crate::tags::Checks for Poster<'_> {
     fn task(&self, _reference: &str) -> (crate::tags::Answer, String) {
         (crate::tags::Answer::Unknown, crate::tags::NO_WORK_SOURCE.into())
@@ -1949,24 +2047,58 @@ impl crate::tags::Checks for Poster<'_> {
 /// How far back from a room file's end `last_post_at` looks: a recent post sits in its tail, and a DOWN claim reads no more.
 const POSTED_TAIL_BYTES: u64 = 512 * 1024;
 
-/// The time of `seat`'s newest row in the room file `path` (its `from` and `ts`), read from the file's last
-/// `POSTED_TAIL_BYTES`, else None. Unsigned evidence of life only: it can suppress a DOWN line, never make one.
-pub(crate) fn last_post_at(path: &std::path::Path, seat: &str) -> Option<f64> {
+/// How far back from a room file's end `sent_since` looks: a resend inside `chat.dup_send_window_s` sits in the last rows,
+/// and a post's prepare reads O(delta), never the room (chat_span_reads.rs holds 4 prepares on a 3 MiB room under 1 MiB). A
+/// room that took more than this in the window reads no resend, and the send goes on.
+const RESEND_TAIL_BYTES: u64 = 64 * 1024;
+
+/// The setting that bounds how long a resend of the same words to the same place is refused (`Poster::resend_refusal`).
+const DUP_SEND_WINDOW: &str = "chat.dup_send_window_s";
+
+/// `seat`'s rows in the room file `path`, newest first, each with its time, read from the file's last `bytes`.
+/// An unreadable file reads as no rows. A cut first line (start > 0) is no row; serde refuses it and the scan moves on.
+fn rows_from(path: &std::path::Path, seat: &str, bytes: u64) -> Vec<(Value, f64)> {
     use std::io::{Read, Seek, SeekFrom};
+    let tail = (|| {
+        // fail-open-allow: an unreadable room reads as no rows (a DOWN claim stands, a resend is not refused).
+        let mut fh = std::fs::File::open(path).ok()?;
+        let len = fh.metadata().ok()?.len();
+        fh.seek(SeekFrom::Start(len.saturating_sub(bytes))).ok()?;
+        let mut buf = Vec::new();
+        fh.take(bytes).read_to_end(&mut buf).ok()?;
+        Some(String::from_utf8_lossy(&buf).into_owned())
+    })()
+    .unwrap_or_default();
+    tail.lines()
+        .rev()
+        .filter(|line| line.contains(seat))
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .filter(|row| row.get("from").and_then(Value::as_str) == Some(seat))
+        .filter_map(|row| {
+            let at = crate::readop::parse_ts_epoch(row.get("ts").and_then(Value::as_str)?)? as f64;
+            Some((row, at))
+        })
+        .collect()
+}
+
+/// The time of `seat`'s newest row in the room file `path` (its `from` and `ts`), else None. Unsigned evidence of life
+/// only: it can suppress a DOWN line, never make one.
+pub(crate) fn last_post_at(path: &std::path::Path, seat: &str) -> Option<f64> {
     // fail-open-allow: an unreadable room file is no evidence of life, so the DOWN verdict stands (this read can only suppress).
-    let mut fh = std::fs::File::open(path).ok()?;
-    let len = fh.metadata().ok()?.len();
-    let start = len.saturating_sub(POSTED_TAIL_BYTES);
-    fh.seek(SeekFrom::Start(start)).ok()?;
-    let mut buf = Vec::new();
-    fh.take(POSTED_TAIL_BYTES).read_to_end(&mut buf).ok()?;
-    let text = String::from_utf8_lossy(&buf);
-    // A cut first line (start > 0) is no row; serde refuses it and the scan moves on.
-    text.lines().rev().find_map(|line| {
-        if !line.contains(seat) { return None; }
-        let row: Value = serde_json::from_str(line).ok()?;
-        (row.get("from").and_then(Value::as_str) == Some(seat)).then_some(())?;
-        crate::readop::parse_ts_epoch(row.get("ts").and_then(Value::as_str)?).map(|t| t as f64)
+    rows_from(path, seat, POSTED_TAIL_BYTES).first().map(|(_, at)| *at)
+}
+
+/// The id and time of `seat`'s newest row in the room file `path` from `since` on that says `text` (whitespace aside) under
+/// the parent `reply_to`, else None.
+fn sent_since(path: &std::path::Path, seat: &str, text: &str, reply_to: Option<&Value>, since: f64) -> Option<(String, f64)> {
+    // fail-open-allow: an unreadable room is no proof of a resend, so the send goes on (this read can only refuse).
+    let words = |t: &str| t.split_whitespace().collect::<Vec<_>>().join(" ");
+    let want = words(text);
+    rows_from(path, seat, RESEND_TAIL_BYTES).into_iter().find_map(|(row, at)| {
+        let same = at >= since
+            && row.get("reply_to").filter(|v| crate::render::truthy(Some(v))) == reply_to.filter(|v| crate::render::truthy(Some(v)))
+            && row.get("text").and_then(Value::as_str).is_some_and(|t| words(t) == want);
+        same.then(|| (row.get("id").and_then(Value::as_str).unwrap_or("?").to_string(), at))
     })
 }
 
@@ -1999,9 +2131,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// The held line reads the one rest record under `seats.rest_dir` from chat's cached settings, at the fleet global dir
-    /// the front binds as chat's settings root (on 1f13f991a it read `<state root>/settings.json`, which the front does not
-    /// have, so it looked in the default folder under the state root and said nothing), and a null `kind` is an owner pause.
     #[test]
     fn the_held_line_reads_the_rest_dir_setting_under_the_fleet_global() {
         let global = std::env::temp_dir().join(format!("fleetd-chat-rest-dir-{}", crypto::hex_encode(&crypto::random_bytes::<6>().unwrap())));
@@ -2013,15 +2142,11 @@ mod tests {
         let store = ChatStore::new(state_root.join("chat"), &state_root).with_settings_root(&global);
         let (settings, wake) = (store.settings(), WakePlane::new());
         let p = Poster::new(&store, &settings, &wake, Caller { name: "a".into(), public_key_hex: String::new(), principal_id: None, project_id: None });
-        // The held line is now the sender's line only for a row the post did not route (a DM, `seats.rest_rows_to` hold, or
-        // no lead but the sender, owner 12-12): a room row to a resting seat says `chat.rest_routed_sender_line` instead.
         let held = p.held_line("napper", 1000.0).expect("a standing rest under seats.rest_dir is held");
         assert!(held.contains("@napper is RESTING (owner pause since 1970-01-01T00:01:40Z: \"back at \"noon\"\"; recorded by owner)"), "{held}");
         let _ = std::fs::remove_dir_all(&global);
     }
 
-    /// The held line says the seat domain's one `phrase` (gen3 seats/rest.py:126): the owner's words plain, a quote, a tab
-    /// and a trailing space kept as written. On 1f13f991a chat spelled its own phrase, turning the tab to a space and trimming.
     #[test]
     fn the_held_line_says_the_one_phrase_plain() {
         let dir = std::env::temp_dir().join(format!("fleetd-chat-rest-phrase-{}", crypto::hex_encode(&crypto::random_bytes::<6>().unwrap())));
@@ -2039,11 +2164,6 @@ mod tests {
     }
 
 
-    /// Owner 12-12 (meta f27ad3cb, the generalize skill: "an arrested seat ... its rows are routed at once and a notice is
-    /// left"): a room row to a resting seat gains the seat's lead as an addressee stamped `routed_from`, so the lead owes
-    /// it now and the rested seat still owes it on its return, and the sender is told where it went. Red before: the row
-    /// carried only @napper and the sender read "its deliveries are held". A row to a live seat is unchanged;
-    /// `seats.rest_rows_to` hold keeps the old held line; a sender who is the only lead is never handed its own row.
     #[test]
     fn a_post_to_a_resting_seat_lands_with_its_lead_and_the_sender_is_told() {
         let setup = |tag: &str, settings: Value| {
@@ -2065,7 +2185,7 @@ mod tests {
         let dir = setup("lead", json!({"seats.integrator_seat": "lead-seat"}));
         let (store, settings, wake) = poster(&dir);
         let p = Poster::new(&store, &settings, &wake, caller("a"));
-        let ready = p.prepare("post", &["@napper please run the gen3 driver".into()], None, "ops", "aa0000000001", None).unwrap();
+        let ready = p.prepare("post", &["@napper please run the prior driver".into()], None, "ops", "aa0000000001", None).unwrap();
         let row = ready["row"].as_object().unwrap().clone();
         let routed = cap_of(&row, "lead-seat").expect("the resting seat's lead is an addressee");
         assert_eq!(routed["routed_from"], json!("napper"), "{routed}");
@@ -2082,6 +2202,10 @@ mod tests {
         let live = p.prepare("post", &["@calm look".into()], None, "ops", "aa0000000002", None).unwrap();
         let caps = live["row"]["addressees"].as_array().cloned().unwrap_or_default();
         assert!(caps.len() == 1 && caps[0].get("routed_from").is_none(), "{caps:?}");
+
+        let sealed = p.seal("pair-13748", "@napper look at the pair plan", None, None).unwrap();
+        let routed = cap_of(sealed["row"].as_object().unwrap(), "lead-seat").expect("the meld say gains the lead");
+        assert_eq!(routed["routed_from"], json!("napper"), "{routed}");
 
         // The lead posting to the seat it covers is not handed its own row back: held, as before.
         let lead = Poster::new(&store, &settings, &wake, caller("lead-seat"));
@@ -2110,8 +2234,6 @@ mod tests {
         std::fs::create_dir_all(&rests).unwrap();
         assert_eq!(p.held_line("calm", 1000.0), None, "no rest record: nothing to say");
         std::fs::write(rests.join("napper.json"), br#"{"v":1,"seat":"napper","by":"owner","because":"lunch","at":100}"#).unwrap();
-        // Held, not routed: this store names no lead (no project, no `seats.integrator_seat`, no `stack.lead_seat`), so the
-        // post has nowhere to route a row and the sender is told it waits (owner 12-12: routed when a lead reads).
         assert_eq!(p.rest_route("napper", 1000.0), None, "no lead is named, so nothing routes");
         let held = p.held_line("napper", 1000.0).expect("a standing rest is held");
         assert!(held.contains("@napper is RESTING (owner pause since 1970-01-01T00:01:40Z: \"lunch\"; recorded by owner)"), "{held}");
@@ -2164,10 +2286,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// A mention rings the addressee's one-shot wait, which then leaves the plane before the post's own echo asks whether the
-    /// addressee can be woken. The ring is the wake: the addressee reads re-arming, never "no live beacon" (12-08 10:14 PT, a
-    /// seat read that note as "seat dead" and nearly duplicated two live seats' work). Past beacons.rearm_grace_s with no
-    /// re-arm it reads deaf again.
     #[test]
     fn a_seat_whose_one_shot_wait_the_post_just_rang_is_not_named_deaf() {
         use std::time::{Duration, Instant};
@@ -2260,11 +2378,6 @@ mod tests {
         Caller { name: "a".into(), public_key_hex: String::new(), principal_id: None, project_id: None }
     }
 
-    /// The liveness veto (gen3 chatread/beacons.py:600-609; rescued from lane/gen5-d2-beacon-liveness-1208 1200cf5c32). A
-    /// crashed seat's last hook edge stays inside beacon_doorbell.busy_hook_s for up to 300 s; without this veto the post door
-    /// reads it "mid-turn: hears it at its next hook", a wrong-allow, since no hook will ever fire. Duty 2's census reading
-    /// it down makes it DEAF, "program down"; a census reading it not down keeps it BUSY and says so; no census bound keeps
-    /// it BUSY naming the census UNKNOWN; a fresh presence beat beside a DOWN verdict is the verdict's blind spot.
     #[test]
     fn a_mid_turn_seat_reads_deaf_only_when_duty_2_reads_its_program_down() {
         let dir = std::env::temp_dir().join(format!("fleetd-chat-veto-{}", crypto::hex_encode(&crypto::random_bytes::<6>().unwrap())));
@@ -2299,8 +2412,44 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// A row the seat posted in this post's room inside chat.recipient_posted_fresh_s refuses a stale DOWN verdict for the
-    /// wake note exactly as it does for the RECIPIENT DOWN line (12-09 ~12:00Z example-org-inc-codex): one claim, both lines.
+    #[test]
+    fn a_resend_of_the_same_words_to_the_same_place_inside_the_window_is_refused() {
+        let dir = std::env::temp_dir().join(format!("fleetd-chat-resend-{}", crypto::hex_encode(&crypto::random_bytes::<6>().unwrap())));
+        std::fs::create_dir_all(dir.join("chat").join("dm")).unwrap();
+        std::fs::write(dir.join("chat").join(".roster.json"), json!({"a": {}, "seat-c": {}}).to_string()).unwrap();
+        let (store, settings, wake) = poster(&dir);
+        let p = Poster::new(&store, &settings, &wake, me());
+        assert_eq!(settings.number(DUP_SEND_WINDOW), 30.0, "the shipped window");
+        let now = epoch_now();
+        let sent = |room: &str, id: &str, text: &str, ago: f64| {
+            let path = store.room_path(room);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            let row = json!({"id": id, "from": "a", "ts": crate::readop::epoch_ts((now - ago) as i64), "text": text});
+            let mut f = OpenOptions::new().create(true).append(true).open(&path).unwrap();
+            writeln!(f, "{row}").unwrap();
+        };
+        let w = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        sent("ops", "aa00000000a1", "the gate is green at the lane tip", 5.0);
+        let again = p.prepare("post", &w(&["the gate is  green at the lane tip "]), None, "ops", "aa00000000b1", None).unwrap_err();
+        assert!(again.text.contains("already sent as aa00000000a1") && again.text.contains("to #ops"), "{}", again.text);
+        assert!(again.text.contains("nothing more is needed"), "{}", again.text);
+        assert_eq!(again.rc, 1);
+        p.prepare("post", &w(&["the gate is red at the lane tip"]), None, "ops", "aa00000000b2", None).expect("a changed body posts");
+        p.prepare("post", &w(&["the gate is green at the lane tip"]), None, "elsewhere", "aa00000000b3", None).expect("another room posts");
+        sent("late", "aa00000000a2", "old news, said again", 120.0);
+        p.prepare("post", &w(&["old news, said again"]), None, "late", "aa00000000b4", None).expect("a row past the window posts");
+        let lane = store.resolve_dm_target(&dm_room("seat-c")).unwrap_or_else(|_| dm_room("seat-c"));
+        sent(&lane, "aa00000000a3", "please take the parity pins", 3.0);
+        let dm = p.prepare("dm", &w(&["seat-c", "please take the parity pins"]), None, "ops", "aa00000000b5", None).unwrap_err();
+        assert!(dm.text.contains("already sent as aa00000000a3") && dm.text.contains("to @seat-c"), "{}", dm.text);
+        std::fs::write(dir.join("settings.json"), json!({DUP_SEND_WINDOW: 0}).to_string()).unwrap();
+        assert_eq!(settings.number(DUP_SEND_WINDOW), 0.0, "the override reads");
+        p.prepare("post", &w(&["the gate is green at the lane tip"]), None, "ops", "aa00000000b6", None).expect("0 turns the guard off");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A row the seat posted in this post's room inside chat.recipient_posted_fresh_s refuses a stale DOWN verdict for
+    /// the wake note exactly as it does for the RECIPIENT DOWN line: one claim, both lines.
     #[test]
     fn a_row_posted_in_the_room_refuses_a_stale_down_for_the_wake_note_too() {
         let dir = std::env::temp_dir().join(format!("fleetd-chat-posted-{}", crypto::hex_encode(&crypto::random_bytes::<6>().unwrap())));
@@ -2324,11 +2473,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// The one-shot reachability tooth (12-08 07:33Z: invites to fleet-codex, fleet-rebuild-neon and
-    /// fleet-gen5-transition-expert read "no live beacon" while all three had posted inside the hour; rescued from
-    /// lane/gen5-d2-beacon-liveness-1208 cf1c0ff047). A seat whose one-shot rang and exited long past the re-arm grace and
-    /// that is now in a turn hears an addressed row at its next hook, so the post door reads it not deaf and says nothing;
-    /// only a seat with no waiter AND no turn activity inside beacon_doorbell.busy_hook_s reads DEAF.
+    /// The one-shot reachability tooth.
     #[test]
     fn a_one_shot_seat_mid_turn_is_reachable_and_only_a_quiet_one_reads_no_live_beacon() {
         let dir = std::env::temp_dir().join(format!("fleetd-chat-midturn-{}", crypto::hex_encode(&crypto::random_bytes::<6>().unwrap())));
@@ -2336,7 +2481,7 @@ mod tests {
         let p = Poster::new(&store, &settings, &wake, Caller { name: "a".into(), public_key_hex: String::new(), principal_id: None, project_id: None });
         let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs_f64();
         let window = settings.number("beacon_doorbell.busy_hook_s");
-        assert!(window > 60.0, "gen3's live-turn window: {window}");
+        assert!(window > 60.0, "prior's live-turn window: {window}");
         let row = |seat: &str| {
             let mut m = Map::new();
             m.insert("from".into(), Value::String("a".into()));
@@ -2376,8 +2521,6 @@ mod tests {
         let quiet = p.wake_notes(&row("quiet"), None);
         assert_eq!(quiet.len(), 1, "{quiet:?}");
         assert!(quiet[0].contains("quiet has no live beacon"), "{quiet:?}");
-        // (2b) A stale hook record and a fresh presence beat: gen3 reads only the hook record, and prints "no live beacon"
-        // for a seat whose only evidence is its own chat calls (chat_contract oracles), so a beat alone reads DEAF.
         counters("posted", json!({"call-at": now - 90_000.0, "turn-ended-at": now - 89_000.0}));
         beat("posted", now - 30.0);
         assert!(deaf(&p, "posted", now).is_some());
@@ -2393,7 +2536,7 @@ mod tests {
     }
 
     #[test]
-    fn parse_reads_gen3s_flags_and_keeps_a_body_flag_as_text() {
+    fn parse_reads_priors_flags_and_keeps_a_body_flag_as_text() {
         let dir = std::env::temp_dir().join(format!("fleetd-chat-parse-{}", crypto::hex_encode(&crypto::random_bytes::<6>().unwrap())));
         let (store, settings, wake) = poster(&dir);
         let p = Poster::new(&store, &settings, &wake, Caller { name: "a".into(), public_key_hex: String::new(), principal_id: None, project_id: None });
@@ -2407,5 +2550,96 @@ mod tests {
         assert!(p.parse("post", &w(&["--measured", "--inferred", "x"]), None).unwrap_err().text.contains("ONE basis"));
         assert!(p.parse("post", &w(&["--subject", "x"]), None).unwrap_err().text.contains("no subject field"));
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_post_with_relay_owner_records_one_relay_and_refuses_the_ungranted_ones() {
+        let dir = std::env::temp_dir().join(format!("fleetd-chat-relay-{}", crypto::hex_encode(&crypto::random_bytes::<6>().unwrap())));
+        std::fs::create_dir_all(dir.join("chat").join("dm")).unwrap();
+        std::fs::create_dir_all(dir.join(".state")).unwrap();
+        std::fs::write(dir.join("chat").join(".roster.json"), json!({"seat-b": {}, "seat-c": {}, "a": {}}).to_string()).unwrap();
+        let record = dir.join(".state").join("owner-words.jsonl");
+        std::fs::write(
+            &record,
+            format!(
+                "{}\n{}\n",
+                json!({"id": "aaaa1111-0000-4000-8000-000000000001", "seat": "a", "session": "s-1", "text": "keep the heron ledger whole"}),
+                json!({"id": "aaaa2222-0000-4000-8000-000000000002", "seat": "seat-b", "session": "s-2", "text": "ship it"})
+            ),
+        )
+        .unwrap();
+        let acts = dir.join(".state").join("owner-words.directives.jsonl");
+        let lines = || std::fs::read_to_string(&acts).unwrap_or_default().lines().filter(|l| !l.is_empty()).map(|l| serde_json::from_str::<Value>(l).unwrap()).collect::<Vec<_>>();
+        let (store, settings, wake) = poster(&dir);
+        let seed = [0x42u8; 32];
+        let pk = crypto::hex_encode(&crypto::ed25519_public_key(&seed));
+        let caller = |name: &str, pk: String| Caller { name: name.into(), public_key_hex: pk, principal_id: None, project_id: None };
+        let p = Poster::new(&store, &settings, &wake, caller("a", pk));
+
+        // Refusals at prepare: unknown id, no recipient, not the row's seat owner.
+        let err = |args: &[&str]| p.prepare("dm", &args.iter().map(|s| s.to_string()).collect::<Vec<_>>(), None, "ops", "aa0000000011", None).unwrap_err().text;
+        let unknown = err(&["seat-c", "hello", "--relay-owner", "dddd9999"]);
+        assert!(unknown.contains("--relay-owner refused") && unknown.contains("0 rows of the record"), "{unknown}");
+        let unaddressed = p.prepare("post", &["hello".to_string(), "--relay-owner".to_string(), "aaaa1111".to_string()], None, "ops", "aa0000000012", None).unwrap_err().text;
+        assert!(unaddressed.contains("requires a --dm recipient or explicit @seat addressee"), "{unaddressed}");
+        let not_owner = p.prepare("dm", &["seat-c".to_string(), "hello".to_string(), "--relay-owner".to_string(), "aaaa2222".to_string()], None, "ops", "aa0000000013", None).unwrap_err().text;
+        assert!(not_owner.contains("is not authorized to relay owner record"), "{not_owner}");
+        assert!(lines().is_empty(), "nothing recorded by a refused prepare");
+
+        // A DM with a valid prefix resolves to the full id in the row, commits, and records exactly one relay.
+        let ready = p.prepare("dm", &["seat-c".to_string(), "please do it".to_string(), "--relay-owner".to_string(), "aaaa1111".to_string()], None, "ops", "aa0000000014", None).expect("prepare accepts the relay");
+        let mut row = ready["row"].as_object().unwrap().clone();
+        assert_eq!(row["relay_owner"], json!("aaaa1111-0000-4000-8000-000000000001"));
+        assert_eq!(row["dm"], json!("seat-c"));
+        let room = ready["room"].as_str().unwrap().to_string();
+        let sig = crypto::hex_encode(&crypto::ed25519_sign(&seed, &canonical_row_bytes(&Value::Object(row.clone())).unwrap()));
+        let (stored, target, wrote) = p.commit(&Value::Object(row.clone()), &room, Some(&sig), false).map_err(|r| r.text).expect("the post commits");
+        assert!(wrote, "{stored:?} {target}");
+        let recorded = lines();
+        assert_eq!(recorded.len(), 1, "{recorded:?}");
+        assert_eq!(recorded[0]["act"], json!("relay"));
+        assert_eq!(recorded[0]["source_id"], json!("aaaa1111-0000-4000-8000-000000000001"));
+        assert_eq!(recorded[0]["recipient"], json!("seat-c"));
+        assert_eq!(recorded[0]["by"], json!("a"));
+        assert_eq!(recorded[0]["relay_row_id"], json!("aa0000000014"));
+        assert_eq!(recorded[0]["id"], json!(crate::ownerrelay::relay_id("aaaa1111-0000-4000-8000-000000000001", "seat-c")));
+
+        // A commit that skipped prepare with an unresolved prefix is refused by check_row.
+        row.insert("relay_owner".into(), json!("aaaa2222"));
+        row.insert("id".into(), json!("aa0000000015"));
+        let sig2 = crypto::hex_encode(&crypto::ed25519_sign(&seed, &canonical_row_bytes(&Value::Object(row.clone())).unwrap()));
+        let refused = p.commit(&Value::Object(row), &room, Some(&sig2), false).unwrap_err().text;
+        assert!(refused.contains("relay_owner refused") && refused.contains("not authorized"), "{refused}");
+        let _ = ready;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn touch_seen_refuses_symlink_target_wave6() {
+        let dir = std::env::temp_dir().join(format!(
+            "fleetd-chat-touch-seen-w6-{}",
+            crypto::hex_encode(&crypto::random_bytes::<6>().unwrap())
+        ));
+        std::fs::create_dir_all(dir.join("chat").join("dm")).unwrap();
+        let (store, settings, wake) = poster(&dir);
+        let caller = Caller {
+            name: "alpha".into(),
+            public_key_hex: String::new(),
+            principal_id: None,
+            project_id: None,
+        };
+        let p = Poster::new(&store, &settings, &wake, caller);
+        let outside = dir.join("outside-target");
+        let seen_path = store.state_path("seen", &format!(".seen.{}", crate::store::seat_key("alpha")));
+        if let Some(parent) = seen_path.parent() {
+            std::fs::create_dir_all(parent).unwrap();
+        }
+        std::os::unix::fs::symlink(&outside, &seen_path).unwrap();
+        p.touch_seen("alpha");
+        assert!(
+            !outside.exists(),
+            "touch_seen must refuse a symlink rather than creating/touching its target"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

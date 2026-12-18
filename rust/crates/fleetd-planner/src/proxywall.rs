@@ -1,32 +1,23 @@
-//! The proxy-dead wall — gen3 `fleetd/bones/proxywall.py` (commits 56d0d51c657e and its review cure 3b25fe6ce73e) and the
-//! `Reader.proxy_wall` step of `fleetd/bones/seathealthread.py` (`Reader.__call__` runs it before every reading, so a wall
-//! it states this pass is a hold the same pass's line reads).
-//!
-//! THE DEFECT (12-04, measured off the hub's proxy-usage ledger): Morph's Flash seat answered 0 of about 235 requests an
-//! hour from 3am to 9:34am PT — about 50 `429 rate_limit_error "Service temporarily overloaded"` and the rest `499
-//! context canceled` — while its pane and subagents read busy; no wall was stated and its rows moved only when a person
-//! saw it.
-//!
 //! THE RULE (`verdict`, review-cured): over the last `seats.proxy_dead_window_s` of a seat's own proxy-usage rows (the
 //! seat-health api fold's retained rows — an incremental cursor, never a ledger rescan), count requests, successes and
 //! failures by class. A request fleet's own key gate answered is neither (the limiter doing its job).
 //!   - WALL: at least `seats.proxy_dead_min_requests` requests, none succeeded, and the vendor's rate-limit or overload
-//!     answers (`is_upstream_overload`) outnumber every other failure class at a floor — a tenth of the request minimum,
-//!     at least 3 — so one stray 429 in a window of cancels is thin evidence, not a wall. A client cancel (499) is
-//!     neither for nor against: it is the harness timing out a request the proxy was still retrying.
+//!   answers (`is_upstream_overload`) outnumber every other failure class at a floor — a tenth of the request minimum,
+//!   at least 3 — so one stray 429 in a window of cancels is thin evidence, not a wall. A client cancel (499) is
+//!   neither for nor against: it is the harness timing out a request the proxy was still retrying.
 //!   - DEAD: as many requests, none succeeded, and the failures are another class (or the overload answers are too few
-//!     or do not dominate). Said on the seat's api reading, never stated: a wall says "the account or service refuses
-//!     it", which a 400 is not.
+//!   or do not dominate). Said on the seat's api reading, never stated: a wall says "the account or service refuses
+//!   it", which a 400 is not.
 //!   - None otherwise: too few requests, or one went through.
 //!
-//! THE HOLD (12-11, subq-savant on api.subq.ai): a provider can throttle by HOLDING a request open (keepalives, no token)
-//! instead of answering 429. One "Input tokens per minute limit exceeded" 429, then every ~513k-token request held until
-//! Claude Code cancelled it at 339-360 s, for an hour: about four requests in the dead window, far under its request
-//! minimum, so the seat read busy and nothing was walled. A held request is its own class (`fleetd_seats::health::
-//! HOLD_CLASS`, counted with the overload answers), and a window with no success, at least one hold and at least
-//! `seats.proxy_hold_min` rate-limit, overload or hold answers outnumbering every other failure is a WALL whatever the
-//! request count. Its words carry the provider's own (`ApiState::said`) and the until it gives: its Retry-After, else
-//! the next minute boundary its per-minute limit documents. A wall it states is paged once to the seat's lead (`Page`).
+//! THE HOLD: a provider can throttle by HOLDING a request open (keepalives, no token) instead of answering 429. One
+//! "Input tokens per minute limit exceeded" 429, then every ~513k-token request held until Claude Code cancelled it
+//! at 339-360 s, for an hour: about four requests in the dead window, far under its request minimum, so the seat
+//! read busy and nothing was walled. A held request is its own class (`fleetd_seats::health:: HOLD_CLASS`, counted
+//! with the overload answers), and a window with no success, at least one hold and at least `seats.proxy_hold_min`
+//! rate-limit, overload or hold answers outnumbering every other failure is a WALL whatever the request count. Its
+//! words carry the provider's own (`ApiState::said`) and the until it gives: its Retry-After, else the next minute
+//! boundary its per-minute limit documents. A wall it states is paged once to the seat's lead (`Page`).
 //!
 //! THE WALL (`state`): a WALL appends one programmatic row to the usage-stated ledger (`stated::append`, by `proxywall`,
 //! account `proxy-dead`, family the seat, window 5h, 100% used) whose reset is one window ahead, or the proxy's own
@@ -40,22 +31,6 @@
 //! the pass that hosts them (`WallPass`, mounted on duty 5's clock beside the vendor-usage pass): the seat-health api
 //! fold over `proxy-usage.jsonl` (`fleetd_seats::health_read`'s rows and checkpoint shape, an incremental checkpointed cursor, never a ledger rescan), the per-seat
 //! judgment, the stated-ledger write or lift, and the annotated api reading emitted as a `seat.api` event.
-//!
-//! WHAT HAS NO HOST YET (documented, not silently dropped):
-//!   - THE PHANTOM-POOL SKIP (3b25fe6ce73e): gen3's `usagestated.pools()` skips rows whose `by == "proxywall"` — seat-health
-//!     evidence, never a pool. `stated::pool_rows` is that skip and `stated::pools` reads through it; `merge_rooms`/
-//!     `covered`/`_pool_word` (see `stated`'s module doc: they need vendorread.PROVIDERS and the burnread duty) remain owed.
-//!   - THE WALL-DATED PARK: `fleet seat park` is unserved in gen5, so gen3's `Seats.pane_wall` stated-wall-first dating and
-//!     the Rust park deferral (`cli_seat_park.rs`/`seatlive::stated_wall_names` → `cli.run.seat_park.stated_wall`) have no
-//!     base here. `stated::seat_wall` and `stated::wall_text` are the readers the park verb will call.
-//!   - THE SEAT-HEALTH READING SURFACE (corrected 12-14): gen3's `Reader.__call__` annotates the api reading inside the
-//!     seat-health doc (`fleet q seat-health`, the doctor checks), and gen5 DOES build that surface — duty 2's Tick,
-//!     `rust/crates/fleetd-seats/src/healthtick.rs` (`TICK` = `timer:kernel:tick:seat-health`, `PROJECTION` =
-//!     `seat-health`; its `read_seat_api` is gen3's `Reader.api_reading` over `health_read`). The annotation is not on
-//!     it: that surface lives in `fleetd-seats`, which this crate depends on and which never depends on this one, so the
-//!     wall's tally cannot compose into its reading without a second copy of the wall beneath it. The clause rides this
-//!     pass's own `seat.api` event instead (`fleet q events`), and the wall's hold is stated where every stated-wall
-//!     reader already reads it — the usage-stated ledger.
 //!
 //! THE SWITCH: `seats.proxy_dead_wall` ships on (defaults.d/seats.json); false is the rollback — no row written or lifted.
 
@@ -72,11 +47,8 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use fleetd_infra::json::truthy;
 
-/// The ledger writer's `by` tag (gen3 `BY`). Also the phantom-pool skip token `usagestated.pools()` will test.
 pub const BY: &str = "proxywall";
-/// The stated-ledger account the wall is written under (gen3 `ACCOUNT`).
 pub const ACCOUNT: &str = "proxy-dead";
-/// The stated-ledger window word the wall is written on (gen3 `WINDOW`).
 pub const WINDOW: &str = "5h";
 /// `seats.proxy_dead_wall` — the rollback switch (ships on).
 pub const ENABLED_KEY: &str = "seats.proxy_dead_wall";
@@ -86,10 +58,8 @@ pub const WINDOW_KEY: &str = "seats.proxy_dead_window_s";
 pub const MIN_KEY: &str = "seats.proxy_dead_min_requests";
 /// The fewest rate-limit, overload or hold answers that wall a window holding a hold (THE HOLD).
 pub const HOLD_MIN_KEY: &str = "seats.proxy_hold_min";
-/// A client's own cancel: the harness gave up on a request the proxy was still retrying — evidence neither way (gen3 `CANCEL`).
 pub const CANCEL: &str = "499";
 
-/// The judgment (gen3 `WALL`/`DEAD`/`None`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Verdict {
     /// The vendor's rate limit or overload answered and nothing went through: state the wall.
@@ -99,7 +69,6 @@ pub enum Verdict {
 }
 
 impl Verdict {
-    /// gen3's word for the verdict (`"wall"`/`"dead"`).
     pub fn as_str(&self) -> &'static str {
         match self {
             Verdict::Wall => "wall",
@@ -108,7 +77,6 @@ impl Verdict {
     }
 }
 
-/// What `state` did to the ledger (gen3 `state`'s `action`; None is "nothing").
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Action {
     /// A wall row was written where none stood.
@@ -122,7 +90,6 @@ pub enum Action {
 }
 
 impl Action {
-    /// gen3's word for the action.
     pub fn as_str(&self) -> &'static str {
         match self {
             Action::Stated => "stated",
@@ -133,7 +100,6 @@ impl Action {
     }
 }
 
-/// `tally`'s answer: a seat's api-fold rows at or after `floor`, counted (gen3 `tally`).
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Tally {
     /// Requests seen (a held/gate-answered row is not counted — it never reached the vendor).
@@ -159,8 +125,6 @@ pub struct Tally {
     pub until: Option<(f64, &'static str)>,
 }
 
-/// gen3 `tally(rows, floor)`: the seat's retained api-fold rows (`_Api` rows) at or after `floor`; a row fleet's own
-/// gate held (`row.held`) is skipped — the limiter doing its job is not the vendor's answer.
 pub fn tally(rows: &[ApiRow], floor: f64) -> Tally {
     let mut out = Tally::default();
     for row in rows {
@@ -194,9 +158,6 @@ pub fn tally(rows: &[ApiRow], floor: f64) -> Tally {
     out
 }
 
-/// gen3 `verdict(t, min_requests)`: WALL, DEAD or None (this module's THE RULE). A wall also needs the overload class
-/// at a floor — a tenth of the request minimum, at least 3 — so one stray 429 in a window of cancels is thin evidence,
-/// not a wall (review of this lane). Cancels stay neutral; the floor counts only the overload answers.
 pub fn verdict(t: &Tally, min_requests: f64, hold_min: f64) -> Option<Verdict> {
     let min_u = if min_requests.is_finite() && min_requests >= 1.0 {
         min_requests.trunc() as u64
@@ -219,8 +180,6 @@ pub fn verdict(t: &Tally, min_requests: f64, hold_min: f64) -> Option<Verdict> {
     }
 }
 
-/// gen3 `words(t, v, window_s)`: one clause a reading carries —
-/// "0 of 61 requests went through in 15 min (429 x13, 499 x48)".
 pub fn words(t: &Tally, v: Option<Verdict>, window_s: f64) -> String {
     let mix = if t.classes.is_empty() {
         "none failed".to_owned()
@@ -261,7 +220,6 @@ pub fn words(t: &Tally, v: Option<Verdict>, window_s: f64) -> String {
     }
 }
 
-/// `state`'s answer (gen3 `{action, why}`): what the ledger write or lift did, or why it did not.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct WallEffect {
     pub action: Option<Action>,
@@ -287,8 +245,6 @@ impl StatedSnapshot {
         Self { rows_empty, why, newest }
     }
 
-    /// This writer's newest stated row for the seat's wall key, `by == proxywall` only — a person's or another
-    /// reader's wall is theirs (gen3 `_mine`).
     fn mine(&self, seat: &str) -> Option<&stated::Reading> {
         let key = (
             stated::family_word(seat),
@@ -301,8 +257,6 @@ impl StatedSnapshot {
     }
 }
 
-/// One stated-ledger write and its gen3 outcome mapping: written -> `done`; deduped unchanged -> `standing` (gen3's
-/// `except Unchanged`); refused -> said in `why`, never raised on the clock.
 fn append_wall(
     root: &Path,
     settings: &Settings,
@@ -339,8 +293,6 @@ fn append_wall(
     }
 }
 
-/// gen3 `state(global_dir, setting, seat, t, v, now, window_s, retry_until)`: write or lift the seat's wall (THE WALL).
-/// A ledger that will not read or take the row is said in `why`, never raised.
 #[allow(clippy::too_many_arguments)]
 pub fn state(
     root: &Path,
@@ -426,12 +378,9 @@ pub fn state(
     WallEffect::default()
 }
 
-/// `proxy_wall`'s answer (gen3 `dict(got, verdict=v, words=..., tally=t)`): the judgment, its clause, what the ledger
-/// did, and the tally it read.
 #[derive(Clone, Debug)]
 pub struct ProxyWall {
     pub verdict: Option<Verdict>,
-    /// The clause the api reading carries when a verdict is set (gen3 `words`).
     pub words: String,
     pub action: Option<Action>,
     /// Why the ledger write or lift did not happen, when it did not.
@@ -439,10 +388,6 @@ pub struct ProxyWall {
     pub tally: Tally,
 }
 
-/// gen3 `Reader.proxy_wall(seat, now)`: the enabled check, the fold-read check, the window clipped to the fold's
-/// visibility (`fold.window_s` — a slow tick can leave the newest rows outside it for one pass, self-healing), the
-/// tally, the verdict, and the wall write or lift. `fold_why` is the fold's own "did not read" reason: an unread fold
-/// judges nothing (returns None, never a guessed verdict).
 pub fn proxy_wall(
     root: &Path,
     settings: &Settings,
@@ -496,8 +441,6 @@ pub fn proxy_wall(
     })
 }
 
-/// gen3 `Reader.__call__`'s last lines: `doc["api"]["reading"] += "; " + dead["words"]` when the verdict is set. For the
-/// composed seat-health pass this annotates the api reading `ledger_reading` produced; a `None` verdict says nothing.
 pub fn annotate(reading: &mut ApiReading, dead: &ProxyWall) {
     if dead.verdict.is_some() {
         reading.text = format!("{}; {}", reading.text, dead.words);
@@ -506,26 +449,21 @@ pub fn annotate(reading: &mut ApiReading, dead: &ProxyWall) {
 
 // -- the pass (the seat-health tick's `Reader.proxy_wall` step, hosted on duty 5's clock) ------------------------------
 
-/// The api fold's retained window (gen3 `bones.seathealth.api_window_s` default 1800 — the same window
-/// `fleetd_housekeeping::seat_health::seat_api_check` binds its `ApiState` to).
 pub const API_WINDOW_S: f64 = 1800.0;
-/// The proxy-usage ledger the wall judges, beneath the fleet global dir (gen3 `proxyusage.LEDGER`).
 pub const LEDGER: &str = "proxy-usage.jsonl";
 /// The fold's checkpoint name under `.state/capacity-board/` (ledger_resume's one checkpoint folder).
 const FOLD_KIND: &str = "proxy-api-fold";
 
-/// The ledger the pass watches (gen3 `proxyusage.LEDGER` under the fleet global dir).
 pub fn ledger_path(root: &Path) -> PathBuf {
     root.join(LEDGER)
 }
 
+/// The append stamp touched by the daily proxy-usage writer so `timer:pass:proxy-dead-wall` wakes on daily appends.
+pub fn stamp_path(root: &Path) -> PathBuf {
+    root.join(".state/proxy-usage.stamp")
+}
 
-/// The proxy-dead wall pass on duty 5's clock (gen3 `Reader.proxy_wall` run before every seat-health reading): the api
-/// fold over `proxy-usage.jsonl`, then `proxy_wall` per seat the fold retained — the stated-ledger wall write or lift,
-/// and the annotated api reading as a `seat.api` event when a verdict is set. The reading surface it annotates is duty
-/// 2's Tick, `rust/crates/fleetd-seats/src/healthtick.rs` (the `seat-health` projection `fleet q seat-health` reads),
-/// which does not carry the wall's clause: that crate is below this one, so the clause rides the event (module doc). It
-/// runs when the ledger gains bytes and once at mount.
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum StatedStamp {
     Missing,
@@ -566,10 +504,7 @@ pub struct WallPass {
     emitted: BTreeMap<String, String>,
 }
 
-/// The pass's line in duty 5's book. It names the reading surface the wall's clause belongs on and where that surface
-/// is: gen3's `Reader.__call__` is duty 2's Tick in `rust/crates/fleetd-seats/src/healthtick.rs`, read as the
-/// `fleet q seat-health` projection; the clause rides this pass's `seat.api` event because that crate sits below this
-/// one (module doc).
+/// The pass's line in duty 5's book.
 pub const PASS_DOC: &str = "the proxy-dead wall: the seat-health api fold over proxy-usage.jsonl, the per-seat \
                             wall judgment, and the stated-ledger write or lift; the \
                             seat-health reading surface it annotates is duty 2's Tick \
@@ -581,9 +516,6 @@ fn row_ts(raw: &[u8]) -> Option<f64> {
     row["ts"].as_f64().or_else(|| row["at"].as_f64()).filter(|t| t.is_finite())
 }
 
-/// The lead page (gen3 lanecap `walled_alert`'s lead copy): `(seat, text, key)` -> the seat paged, or why not. The front
-/// binds it to the seat's lead (`fleetd_seats::lead::lead_for` over its register record) through duty 9's machine tell;
-/// the key dedupes a redelivery.
 pub type Page = std::sync::Arc<dyn Fn(&str, &str, &str) -> Result<String, String> + Send + Sync>;
 
 /// The page a newly stated wall sends its seat's lead: who is walled, the provider's words, and what to do. Said once a
@@ -604,13 +536,12 @@ impl WallPass {
         self
     }
 
-    /// One pass at `now`: the fold's catch-up, then every retained seat judged. Answers what the ledger did, or why the
-    /// fold did not read (an unread fold judges nothing, as gen3's `why` does).
+    /// One pass at `now`: the fold's catch-up, then every retained seat judged.
     fn tick(&mut self, now: f64, ctx: &mut Ctx) -> Result<Vec<String>, String> {
         let settings = Settings::load(&self.root)?;
         let path = ledger_path(&self.root);
         let mut fold_why: Option<String> = None;
-        if path.is_file() {
+        if ledger_resume::has_ledger(&path) {
             let ckpt = checkpoint_path(&path, FOLD_KIND);
             if self.slot.is_none() {
                 self.slot = ledger_resume::load(&ckpt);
@@ -621,7 +552,7 @@ impl WallPass {
                 &path,
                 &mut self.slot,
                 // A seek that cannot read is the fold's error (ledger_resume resets and counts it), never byte 0.
-                |file, size| fleetd_infra::tail::seek_since(file, size, floor, 65_536, 64, row_ts),
+                ledger_resume::window_start_with(floor, row_ts),
                 || ApiState::new(API_WINDOW_S),
                 |s, _, line| fold_line(s, line),
             );

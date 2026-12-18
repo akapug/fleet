@@ -1,90 +1,105 @@
 {
- "keys": {
-  "upstream_watch.enabled": {
-   "type": "bool",
-   "default": true,
-   "node": false,
-   "doc": "Whether the daily Claude Code installed-version/CHANGELOG content pass runs. False posts nothing and leaves all content/version snapshots alone."
-  },
-  "upstream_watch.versions_dir": {
-   "type": "text",
-   "default": "~/.local/share/claude/versions",
-   "doc": "Installed Claude Code version directory; regular files named by semver form its read-only installed-version inventory. Missing or unreadable inventory is UNAVAILABLE, never no releases."
-  },
-  "upstream_watch.max_installed_versions": {
-   "type": "int",
-   "default": 1000,
-   "min": 2,
-   "max": 100000,
-   "doc": "Bound for one installed Claude Code version-directory listing. Non-version entries are ignored by predicate, not read."
-  },
-  "upstream_watch.changelog_url": {
-   "type": "text",
-   "default": "https://raw.githubusercontent.com/anthropics/claude-code/main/CHANGELOG.md",
-   "doc": "Public Claude Code CHANGELOG read without a credential. A failure, malformed JSON elsewhere, or byte-limit truncation does not masquerade as an unchanged release.",
-   "authority": {
-    "steers_nothing": "the public Claude Code CHANGELOG fetched without a credential by fleetd/upstreamwatch.py; a read-only source location, it admits, refuses or grants nothing ('_url$' matches)"
-   }
-  },
-  "upstream_watch.fetch_timeout_s": {
-   "type": "int",
-   "default": 45,
-   "min": 1,
-   "max": 600,
-   "doc": "Seconds one public CHANGELOG fetch may take before it is a named unavailable result."
-  },
-  "upstream_watch.fetch_max_bytes": {
-   "type": "int",
-   "default": 2097152,
-   "min": 1024,
-   "max": 16777216,
-   "doc": "Maximum response bytes the public CHANGELOG reader accepts, including one sentinel byte used to reject truncation."
-  },
-  "upstream_watch.changelog_excerpt_chars": {
-   "type": "int",
-   "default": 6000,
-   "min": 200,
-   "max": 50000,
-   "doc": "Maximum public CHANGELOG characters one release excerpt carries into the keyed digest. The source URL accompanies bounded evidence."
-  },
-  "upstream_watch.row_max_chars": {
-   "type": "int",
-   "default": 24000,
-   "min": 200,
-   "max": 64000,
-   "doc": "Maximum characters in one keyed [FYI] row. Long public evidence is visibly shortened and retained under the digest's evidence identity."
-  },
-  "upstream_watch.state_max_bytes": {
-   "type": "int",
-   "default": 1048576,
-   "min": 1024,
-   "max": 16777216,
-   "doc": "Maximum bytes of each native watcher's own private schema-1 state. A corrupt, linked or oversized file never resets the baseline."
-  },
-  "upstream_watch.argv": {
-   "type": "words",
-   "default": [
-    "{release}/bin/fleetd",
-    "tick",
-    "upstream_watch",
-    "run",
-    "--state-root",
-    "{fleet_home}/_global",
-    "--scheduled"
-   ],
-   "doc": "The one daily upstream-watch timer command. The service's scheduled route marker, independent of this saved argv, honors seats.do_not_track before any public source read; an explicit operator watch remains available. It runs Claude Code's content watch in process, one oneshot and no model call. cut the infeasible the operator repository stage. Gen5 runs the pass in its own binary, `{release}/bin/fleetd tick upstream_watch` with the words gen3's fleetd/upstreamtick.py took (fleetd_front:tick): no timer runs Python."
-  },
-  "upstream_watch.at": {
-   "type": "text",
-   "default": "05:52",
-   "doc": "Daily local time for fleet-upstream-watch, rendered by the door. Gen 1's hub watch ran at 05:52; Persistent catches a missed day."
-  },
-  "upstream_watch.timeout_s": {
-   "type": "int",
-   "default": 900,
-   "min": 60,
-   "max": 3600,
-   "doc": "Hard wall bound for the daily Claude Code content-watch timer, separate from its bounded source read; no headless model calls are involved."
+  "keys": {
+    "upgrades.dependencies": {
+      "type": "words",
+      "keyed": true,
+      "empty_ok": true,
+      "default": [
+        "orca={\"owner\":\"lead\",\"new_version\":\"orca-release-check / seats.orca_release_tag_file (~/.local/state/orca-release-watch/last-tag)\",\"what_to_read\":\"release notes and diff for terminal/daemon lifecycle, daemon protocol version, agent hooks, CLI terminal list/read/send, resume wrappers, and local-vs-remote skew\",\"rehearsal\":\"launch candidate AppImage in an isolated HOME/XDG_CONFIG_HOME scratch directory and record pid + exe path of daemon and orca-terminal-host serving old vs new panes\",\"act\":\"two-half handover: Half A swaps the AppImage/window only when Half B can finish; Half B rolls each seat at a quiet pause onto the new daemon/host (lead last) until zero old-version processes remain\",\"check\":\"orca-host-check PASS (exit 0), zero old-version daemon or terminal-host processes, Health page reports 0 seats on an old daemon, and every resumed seat beacon is green\",\"way_back\":\"restore the previous AppImage binary/symlink, reopen the window, and verify orca-host-check PASS\"}",
+        "claude-code={\"owner\":\"lead\",\"new_version\":\"fleetd tick upstream_watch (upstream_watch.versions_dir + upstream_watch.changelog_url) or .state/upgrades/releases/claude-code\",\"what_to_read\":\"CHANGELOG entries between installed and candidate versions for CLI flags, hook payloads, resume behavior, and auth changes\",\"rehearsal\":\"run candidate binary with --version and a throwaway prompt in a scratch CLAUDE_CONFIG_DIR\",\"act\":\"install new binary beside the running version so live seats finish their turn and roll onto it via fleet seat relaunch\",\"check\":\"claude --version matches target, fleet seat state shows no harness lag, and a live test turn completes cleanly\",\"way_back\":\"point the active claude symlink back to the previous installed binary in upstream_watch.versions_dir\"}",
+        "codex={\"owner\":\"lead\",\"new_version\":\"npm view @openai/codex version against codex --version or .state/upgrades/releases/codex\",\"what_to_read\":\"release notes for CLI flags, sandbox/approval defaults, config.toml keys, and rollout resume format\",\"rehearsal\":\"install candidate into a scratch prefix and run codex --version plus a read-only exec check\",\"act\":\"install new codex binary beside running seats and roll codex seats at idle via fleet seat relaunch\",\"check\":\"codex --version matches target and resumed codex seat completes a turn with its configured model pin\",\"way_back\":\"reinstall previous @openai/codex version or restore previous binary symlink\"}",
+        "opencode={\"owner\":\"lead\",\"new_version\":\"upstream release tag against opencode --version or .state/upgrades/releases/opencode\",\"what_to_read\":\"release notes for plugin API, config schema, CLI flags, and session storage changes\",\"rehearsal\":\"run candidate binary in a scratch config home and verify plugin load and --version\",\"act\":\"replace opencode binary when seats are idle and roll opencode seats via fleet seat relaunch\",\"check\":\"opencode --version matches target and seat plugin hooks fire cleanly\",\"way_back\":\"restore the previous opencode binary backup and verify opencode --version\"}",
+        "cv={\"owner\":\"lead\",\"new_version\":\"upstream release tag against cv --version or .state/upgrades/releases/cv\",\"what_to_read\":\"release notes for index schema changes, CLI flags, and pack/show output format\",\"rehearsal\":\"run candidate cv against a scratch index copy with cv stats and cv pack\",\"act\":\"install updated cv binary and run incremental index refresh without stopping live seats\",\"check\":\"cv --version matches target and fleet session doctor reports healthy recall\",\"way_back\":\"restore previous cv binary backup and verify cv stats\"}",
+        "cli-proxy-api={\"owner\":\"lead\",\"new_version\":\"upstream release tag against installed proxy binary version or .state/upgrades/releases/cli-proxy-api\",\"what_to_read\":\"release notes for config keys, OAuth/token handling, provider routing, and port/listen flags\",\"rehearsal\":\"start candidate proxy on an isolated scratch port with a copy of proxy config and send a health check\",\"act\":\"install candidate binary beside current, restart proxy cleanly via fleet seat up / supervisor, preserving live seat processes\",\"check\":\"fleet seat status shows proxy up with healthy credentials and a live request succeeds\",\"way_back\":\"restore previous proxy binary and restart via fleet seat up\"}",
+        "tailscale={\"owner\":\"lead\",\"new_version\":\"tailscale version --json / package manager candidate or .state/upgrades/releases/tailscale\",\"what_to_read\":\"release notes for daemon restart behavior, SSH/tailnet ACLs, MagicDNS, and kernel/netstack changes\",\"rehearsal\":\"verify package upgrade plan in dry-run mode (apt-get -s install tailscale) and confirm local console/SSH reachability\",\"act\":\"upgrade package during a quiet window while verifying active tailnet peers reconnect cleanly\",\"check\":\"tailscale status shows all nodes online and console tailnet listener responds\",\"way_back\":\"downgrade to the pinned previous tailscale package version and restart tailscaled\"}"
+      ],
+      "doc": "Per-dependency upgrade registry, one keyed `<name>=<json>` entry per managed dependency. Each JSON object names `owner`, `new_version`, `what_to_read`, `rehearsal`, `act`, `check`, and `way_back` so any operator or site can inspect the shipped list or replace it with its own dependencies. Read by the housekeeping upgrades watcher and the fleet-maintenance Upgrades runbook."
+    },
+    "upstream_watch.enabled": {
+      "type": "bool",
+      "default": true,
+      "node": false,
+      "doc": "Whether the daily Claude Code installed-version/CHANGELOG content pass runs. False posts nothing and leaves all content/version snapshots alone."
+    },
+    "upstream_watch.versions_dir": {
+      "type": "text",
+      "default": "~/.local/share/claude/versions",
+      "doc": "Installed Claude Code version directory; regular files named by semver form its read-only installed-version inventory. Missing or unreadable inventory is UNAVAILABLE, never no releases."
+    },
+    "upstream_watch.max_installed_versions": {
+      "type": "int",
+      "default": 1000,
+      "min": 2,
+      "max": 100000,
+      "doc": "Bound for one installed Claude Code version-directory listing. Non-version entries are ignored by predicate, not read."
+    },
+    "upstream_watch.changelog_url": {
+      "type": "text",
+      "default": "https://raw.githubusercontent.com/anthropics/claude-code/main/CHANGELOG.md",
+      "doc": "Public Claude Code CHANGELOG read without a credential. A failure, malformed JSON elsewhere, or byte-limit truncation does not masquerade as an unchanged release.",
+      "authority": {
+        "steers_nothing": "the public Claude Code CHANGELOG fetched without a credential by the runtime module; a read-only source location, it admits, refuses or grants nothing ('_url$' matches)"
+      }
+    },
+    "upstream_watch.fetch_timeout_s": {
+      "type": "int",
+      "default": 45,
+      "min": 1,
+      "max": 600,
+      "doc": "Seconds one public CHANGELOG fetch may take before it is a named unavailable result."
+    },
+    "upstream_watch.fetch_max_bytes": {
+      "type": "int",
+      "default": 2097152,
+      "min": 1024,
+      "max": 16777216,
+      "doc": "Maximum response bytes the public CHANGELOG reader accepts, including one sentinel byte used to reject truncation."
+    },
+    "upstream_watch.changelog_excerpt_chars": {
+      "type": "int",
+      "default": 6000,
+      "min": 200,
+      "max": 50000,
+      "doc": "Maximum public CHANGELOG characters one release excerpt carries into the keyed digest. The source URL accompanies bounded evidence."
+    },
+    "upstream_watch.row_max_chars": {
+      "type": "int",
+      "default": 24000,
+      "min": 200,
+      "max": 64000,
+      "doc": "Maximum characters in one keyed [FYI] row. Long public evidence is visibly shortened and retained under the digest's evidence identity."
+    },
+    "upstream_watch.state_max_bytes": {
+      "type": "int",
+      "default": 1048576,
+      "min": 1024,
+      "max": 16777216,
+      "doc": "Maximum bytes of each native watcher's own private schema-1 state. A corrupt, linked or oversized file never resets the baseline."
+    },
+    "upstream_watch.argv": {
+      "type": "words",
+      "default": [
+        "{release}/bin/fleetd",
+        "tick",
+        "upstream_watch",
+        "run",
+        "--state-root",
+        "{fleet_home}/_global",
+        "--scheduled"
+      ],
+      "doc": "The one daily upstream-watch timer command. The service's scheduled route marker, independent of this saved argv, honors seats.do_not_track before any public source read; an explicit operator watch remains available. It runs Claude Code's content watch in process, one oneshot and no model call. cut the infeasible the operator repository stage."
+    },
+    "upstream_watch.at": {
+      "type": "text",
+      "default": "05:52",
+      "doc": "Daily local time for fleet-upstream-watch, rendered by the door."
+    },
+    "upstream_watch.timeout_s": {
+      "type": "int",
+      "default": 900,
+      "min": 60,
+      "max": 3600,
+      "doc": "Hard wall bound for the daily Claude Code content-watch timer, separate from its bounded source read; no headless model calls are involved."
+    }
   }
- }
 }

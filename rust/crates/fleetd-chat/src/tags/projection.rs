@@ -1,5 +1,3 @@
-//! `fleet q tagged` (gen3 chatread/tags.py:469-677). Count stored rows, not just this resident's posts.
-//! Each lane's v2 cursor and counts move together. The projection body serializes queries.
 
 use crate::statkey::{is_settled, stamp_of, Stamp};
 use crate::store::{blake2b_hex, ChatStore, DM_PREFIX, STATE_SUBDIR};
@@ -20,7 +18,6 @@ struct Cursor {
     off: u64, proof: Option<String>, counts: Counts,
 }
 
-// Gen3 jsonl.mark_proof: prove the bytes immediately before the last complete line boundary.
 fn proof(file: &File, off: u64) -> io::Result<String> {
     let mut buf = [0; 256];
     let n = off.min(buf.len() as u64);
@@ -88,7 +85,6 @@ fn fold(mut file: File, dir: Option<&HeldDirectory>, lane: &str, budget: &mut u6
     Ok((counts, off == size))
 }
 
-/// Gen3's bound-store view. A missing namespace is empty; a failed listing or incomplete fold is not.
 pub fn lines(store: &ChatStore) -> Vec<String> { view(store, BUDGET) }
 
 fn view(store: &ChatStore, mut budget: u64) -> Vec<String> {

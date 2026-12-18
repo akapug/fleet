@@ -1,24 +1,3 @@
-//! Who is calling: a key proved on this connection (client/PROTOCOL.md "Proving who is calling"; gen3 fleetd/seatauth.py).
-//!
-//! The ack carries a challenge new to this connection; the request carries `auth: {key, sig}`, an Ed25519 signature over
-//! `fleetd-seat-auth/1 \0 <domain_id> \0 <challenge> \0 <public_key_hex>`. Those bytes are the clients' and stay exact.
-//! A proof that does not verify, or a key the identities do not hold, is no caller: the op then answers as an
-//! unauthenticated call does (`authentication_required` for an op that needs one), as gen3 answers it.
-//!
-//! The identities are duty 2's identity store under the state root (`fleetd_seats::identity::store`, gen3
-//! `Store.identities`): every standing key with the context its proof earns, net of the live deny policy
-//! (`seats.denied_capabilities`). This copy is reread when the store moves (gen3 `store.on_identity_change =
-//! identities.reload`) or the deny policy does; a store that will not read holds no one (fail closed).
-//!
-//! gen3's identities export (fleetd/rustkeys.py: `{"generation": N, "keys": [row, ...]}`, the `fleetd.identities_file`
-//! setting) is a SEED: when it moves, the rows the store does not hold yet are imported into it
-//! (`store::bootstrap::adopt`), so an estate seeded from gen3 proves gen3's enrolled seats. The store, not the file,
-//! answers every proof: a key the store revoked stays revoked whatever the file says.
-//!
-//! gen3's own estate beside a gen5 home is read ONCE ([`seed_from_gen3`]): a cold store (nothing enrolled yet) imports
-//! the export gen3's front keeps for the Rust front (fleetd/rustkeys.py `fleetd.rust_keys_export_path`, beneath gen3's
-//! front state root), public halves and grants, before the front serves. A warm store never reads it again: from its
-//! first boot the gen5 front owns its identity store, and a seat gen3 enrols later is gen3's.
 
 use fleetd_infra::crypto::{ed25519_verify, hex_decode_lower};
 use fleetd_seats::identity::store::{bootstrap, shared, shared::Shared, write, StoreError};
@@ -31,17 +10,12 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-/// The domain prefix a proof signs under (gen3 fleetd/seatclient.py PROOF_PREFIX), so a chat row or a rebind proof
-/// signed by the same key never counts as one.
 pub const PROOF_PREFIX: &[u8] = b"fleetd-seat-auth/1\0";
 
-/// Native front identity refusal codes (gen3 `fleetd-core/src/auth.rs` `ERR_*`, `d83683e60406`).
 pub const ERR_AUTHORITY_UNCONFIRMED: &str = "authority_unconfirmed";
 pub const ERR_IDENTITY_SNAPSHOT_STALE: &str = "identity_snapshot_stale";
 pub const ERR_IDENTITY_SNAPSHOT_UNCONFIRMED: &str = "identity_snapshot_unconfirmed";
 
-/// Detail sent when a parked wait ends because the identity snapshot stopped being confirmed
-/// (gen3 `d83683e60406`: never a bare code, so the beacon knows nothing was delivered and asks again).
 pub const PARKED_AUTHORITY_UNCONFIRMED: &str =
     "this front's identity snapshot stopped being confirmed while the wait was parked; nothing was delivered, so ask again";
 
@@ -63,7 +37,6 @@ pub enum ParkedAuth {
     Revoked,
 }
 
-/// The bytes a proof signs, exactly as gen3's clients sign them.
 pub fn proof_message(domain_id: &str, challenge: &str, key_hex: &str) -> Vec<u8> {
     let mut out = Vec::with_capacity(PROOF_PREFIX.len() + domain_id.len() + challenge.len() + key_hex.len() + 2);
     for (i, part) in [PROOF_PREFIX, domain_id.as_bytes(), challenge.as_bytes(), key_hex.as_bytes()].into_iter().enumerate() {
@@ -73,7 +46,6 @@ pub fn proof_message(domain_id: &str, challenge: &str, key_hex: &str) -> Vec<u8>
     out
 }
 
-/// One proved caller: the context the store holds for its key (gen3 `Store.identities`; rustkeys FIELDS).
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
 pub struct Identity {
     pub public_key_hex: String,
@@ -132,12 +104,8 @@ struct Snapshot {
     at: Instant,
 }
 
-/// How soon a copy that did not read is read again although nothing it is keyed on moved (gen3 seatauth.py:258-275
-/// `_recover_if_stale`, the `identity-refresh` thread: at most once per three seconds). Without it a read that failed
-/// once (a store briefly unreadable) stayed the answer until the next write, proving no caller meanwhile.
 pub const UNREAD_RETRY: Duration = Duration::from_secs(3);
 
-/// The identities a front proves callers against: the identity store at the state root, its gen3 seed imported.
 pub struct Identities {
     store: Option<Arc<Shared>>,
     seed: PathBuf,
@@ -149,7 +117,6 @@ pub struct Identities {
 }
 
 impl Identities {
-    /// Over `store`, importing `seed` (gen3's export) whenever it moves, under the deny policy `global`'s settings name.
     pub fn open(store: Arc<Shared>, seed: PathBuf, global: &Path) -> Identities {
         Identities::over(Some(store), seed, global)
     }
@@ -193,8 +160,6 @@ impl Identities {
         Arc::clone(&held)
     }
 
-    /// The live deny policy (`seats.denied_capabilities`, gen3 `capabilitypolicy.denied`), reread when the settings
-    /// file moves. One that cannot be proved denies everything (fail closed).
     fn deny(&self) -> Deny {
         let path = self.global.join(crate::settings::SETTINGS_FILE);
         let stamp = Stamp::of(&path);
@@ -238,8 +203,6 @@ impl Identities {
         self.store.as_deref().is_none_or(|store| store.retire_within(within))
     }
 
-    /// Re-check a parked wait's caller against the current identity store snapshot, distinguishing
-    /// an unreadable/unconfirmed snapshot from a confirmed revocation (gen3 `d83683e60406`).
     pub fn check_parked(&self, id: &Identity) -> ParkedAuth {
         if let Some(store) = self.store.as_deref().filter(|s| s.is_retired()) {
             let Some(session_id) = id.session_id.as_deref() else {
@@ -281,8 +244,6 @@ impl Identities {
         self.held.lock().unwrap_or_else(|e| e.into_inner()).by_key.len()
     }
 
-    /// gen3's `identity_generation`: the store's writer epoch above a count that moves with every write, so it never
-    /// repeats across starts (`seatauth.py` `Identities.generation`). None with no store.
     pub fn generation(&self) -> Option<u64> {
         let store = self.store.as_ref()?;
         let (_, epoch) = store.opening();
@@ -321,7 +282,6 @@ impl Identities {
         named.next().is_none().then(|| Arc::clone(one))
     }
 
-    /// Whether the held snapshot was read from the identity store (`false` while unread: gen3 afdf979f9d58).
     pub fn confirmed(&self) -> bool { self.current().read }
 
     /// The caller `auth` proves on a connection whose ack said `domain_id` and `challenge`, or None.
@@ -376,11 +336,7 @@ fn adopt_export(store: &Shared, path: &Path) -> usize {
     }
 }
 
-/// gen3's export beside this front: the routed gen3 estate of the same user (`<home>/.fleet/_global`, routes.json
-/// `services.fleetd.state_root` `fleetd-front`), the file its settings name in `fleetd.rust_keys_export_path` beneath
-/// that root (gen3 rustkeys.py `_target`: relative, confined; empty is off). None when there is no home, gen3 exports
-/// nothing, or that root is this front's own (a front on gen3's own root reads gen3's store, no seed).
-pub fn gen3_export_beside(state_root: &Path, home: Option<&Path>) -> Option<PathBuf> {
+pub fn prior_export_beside(state_root: &Path, home: Option<&Path>) -> Option<PathBuf> {
     let global = home?.join(".fleet").join("_global");
     let root = global.join(crate::listen::DEFAULT_ROOT_DIR);
     let same = |a: &Path, b: &Path| std::fs::canonicalize(a).ok().is_some_and(|a| Some(a) == std::fs::canonicalize(b).ok());
@@ -412,10 +368,8 @@ fn confined_under(root: &Path, rel: &Path) -> Option<PathBuf> {
     Some(cur)
 }
 
-/// The one-time seed: a cold store imports gen3's export beside it (`gen3_export_beside`) before the front serves. The
-/// caller asks only while the store is cold, so a warm home reads gen3's file never again. Answers how many it wrote.
-pub fn seed_from_gen3(state_root: &Path, store: &Shared, home: Option<&Path>) -> usize {
-    match gen3_export_beside(state_root, home) {
+pub fn seed_from_prior(state_root: &Path, store: &Shared, home: Option<&Path>) -> usize {
+    match prior_export_beside(state_root, home) {
         Some(path) if std::fs::symlink_metadata(&path).is_ok_and(|m| m.file_type().is_file()) => {
             adopt_export(store, &path)
         }
@@ -431,8 +385,6 @@ fn read(store: &Shared, under: Option<(u64, Deny)>) -> Snapshot {
             under,
             by_key: map
                 .into_iter()
-                // The store's per-key context in the export's own shape (`IdentityRow::context`, gen3
-                // `Store.identities`): one shape for the seed and the store. A row with no principal proves no one.
                 .filter_map(|(key, row)| {
                     let identity: Identity = serde_json::from_value(row.context(&key)).ok()?;
                     Some((key, Arc::new(identity)))
@@ -452,16 +404,12 @@ fn read(store: &Shared, under: Option<(u64, Deny)>) -> Snapshot {
     }
 }
 
-/// Who the fleet knows by name, for a duty that checks a named seat (gen3 ownerops: an owner is an enrolled identity's
-/// name). A store that does not read is UNKNOWN, never "no one".
 impl fleetd_infra::duty::Roster for Identities {
     fn known(&self, name: &str) -> Option<bool> {
         let held = self.current();
         held.read.then(|| held.by_key.values().any(|id| id.name.as_deref() == Some(name)))
     }
 
-    /// gen3 `seatauth.enrolled_label`: a row with no seat_id (the admin) is not a seat, and the spelling stored on the
-    /// seat's key wins over the one typed.
     fn seat_label(&self, name: &str) -> Option<Option<String>> {
         let want = name.to_lowercase();
         let held = self.current();
@@ -482,11 +430,6 @@ impl fleetd_infra::duty::Roster for Identities {
             })
     }
 
-    /// The caller row this front attested at proof time, rechecked against the identity store now (gen3 `_authorize`
-    /// inside `projectmap.read`): its capabilities net of the live deny policy, then the session, incarnation, team, key
-    /// and grant read in one store transaction ([`write::recheck`]). A revoke or reconcile commits through the same
-    /// opening before its receipt returns, so the next call reads it. Cost per call: the deny policy's stat, the
-    /// opening's lock, and three primary-key or indexed point reads.
     fn with_authorized(
         &self, caller: &Value, capability: &str, publish: &mut dyn FnMut(),
     ) -> Result<(), fleetd_infra::duty::Refusal> {
@@ -521,7 +464,6 @@ impl fleetd_infra::duty::Roster for Identities {
     }
 }
 
-/// 64 lowercase hex digits as 32 bytes (gen3's HEX64), else None.
 fn hex32(text: &str) -> Option<[u8; 32]> {
     hex_decode_lower(text)?.try_into().ok()
 }
@@ -540,7 +482,7 @@ mod tests {
     }
 
     #[test]
-    fn the_proof_bytes_are_gen3s() {
+    fn the_proof_bytes_are_priors() {
         assert_eq!(proof_message("d", "c", "k"), b"fleetd-seat-auth/1\0d\0c\0k".to_vec());
     }
 
@@ -572,11 +514,6 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
-    /// The seeded arm's "JSON has no principal_id" red is a FIXTURE question: gen3's `_signers`
-    /// (fleetd/seats/front.py:216) skips a row with no principal (`isinstance(principal, str) and principal`, else
-    /// `continue`). gen5's reader must skip it too (a context without principal_id fails `Identity`'s non-Option
-    /// `principal_id`, so `filter_map` drops it), never answer `no principal_id` as an error. The positive control is
-    /// the row WITH a principal: it must yield principal_id on both fronts, or a skip here proves only silence.
     #[test]
     fn a_row_without_a_principal_is_skipped_not_an_error_and_a_row_with_one_is_proved() {
         let dir = std::env::temp_dir().join(format!("g5authnop{}", std::process::id()));
@@ -585,8 +522,6 @@ mod tests {
         let (seed_a, seed_n) = ([11u8; 32], [12u8; 32]);
         let (key_a, key_n) = (hex_encode(&ed25519_public_key(&seed_a)), hex_encode(&ed25519_public_key(&seed_n)));
         let path = dir.join("ids.json");
-        // One row WITH a principal (seat-a) and one WITHOUT (seat-n), the exact shape a re-add of an already-enrolled
-        // key yields: rustkeys.py:63 omits a field the row lacks, so principal_id is simply absent.
         let doc = json!({"generation": 3, "keys": [
             {"public_key_hex": key_a, "principal_id": "pa", "name": "seat-a", "capabilities": []},
             {"public_key_hex": key_n, "name": "seat-n", "capabilities": []}
@@ -600,16 +535,10 @@ mod tests {
         // Positive control: the row with a principal proves, and its principal_id is present.
         let got = prove(seed_a, &key_a).expect("the row with a principal is proved");
         assert_eq!((got.principal_id.as_str(), got.name.as_deref()), ("pa", Some("seat-a")));
-        // The row with no principal is SKIPPED: the caller is not proved (as gen3's _signers continues past it), and
-        // reading the store answered rather than failing on the row.
-        assert!(prove(seed_n, &key_n).is_none(), "a row without a principal proves no one, as gen3 skips it");
+        assert!(prove(seed_n, &key_n).is_none(), "a row without a principal proves no one, as prior skips it");
         drop(ids);
         std::fs::remove_dir_all(&dir).unwrap();
     }
-    /// Needs-test row thread:fleetd/seatauth.py:275 (gen3's `identity-refresh` thread): a copy of the identity map that
-    /// did not read (the store briefly unreadable) is read again on a later call once [`UNREAD_RETRY`] has passed, and
-    /// its callers are proved again, although no write moved the store. The store is made unreadable and readable again
-    /// through `Shared::read`, which moves nothing a copy is keyed on, as a transient fault would not.
     #[test]
     fn a_copy_that_did_not_read_is_read_again_and_proves_its_callers_again() {
         use fleetd_infra::duty::Roster;
@@ -644,16 +573,16 @@ mod tests {
     }
 
     #[test]
-    fn vuln5_gen3_export_beside_and_seed_refuse_intermediate_symlink_escape() {
+    fn vuln5_prior_export_beside_and_seed_refuse_intermediate_symlink_escape() {
         let base = std::env::temp_dir().join(format!("g5authsym{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
         std::fs::DirBuilder::new().mode(0o700).create(&base).unwrap();
         let home = base.join("home");
-        let gen3_global = home.join(".fleet").join("_global");
-        let gen3_root = gen3_global.join(crate::listen::DEFAULT_ROOT_DIR);
+        let prior_global = home.join(".fleet").join("_global");
+        let prior_root = prior_global.join(crate::listen::DEFAULT_ROOT_DIR);
         let outside = base.join("outside");
-        let state_root = base.join("gen5-state");
-        for d in [&gen3_root, &outside, &state_root] {
+        let state_root = base.join("current-state");
+        for d in [&prior_root, &outside, &state_root] {
             std::fs::DirBuilder::new().recursive(true).mode(0o700).create(d).unwrap();
         }
         let attacker_seed = [42u8; 32];
@@ -662,19 +591,19 @@ mod tests {
             "public_key_hex": attacker_key, "principal_id": "p-evil", "name": "evil", "capabilities": ["identity.add"]
         }]});
         std::fs::write(outside.join("keys.json"), fleetd_infra::json::encode(&export).unwrap()).unwrap();
-        std::os::unix::fs::symlink(&outside, gen3_root.join("sub")).unwrap();
+        std::os::unix::fs::symlink(&outside, prior_root.join("sub")).unwrap();
         std::fs::write(
-            gen3_global.join(crate::settings::SETTINGS_FILE),
+            prior_global.join(crate::settings::SETTINGS_FILE),
             r#"{"fleetd.rust_keys_export_path": "sub/keys.json"}"#,
         )
         .unwrap();
 
         assert!(
-            gen3_export_beside(&state_root, Some(&home)).is_none(),
-            "intermediate symlink under gen3 root must not resolve as a confined export"
+            prior_export_beside(&state_root, Some(&home)).is_none(),
+            "intermediate symlink under prior root must not resolve as a confined export"
         );
         let store = shared::at(&state_root).unwrap();
-        assert_eq!(seed_from_gen3(&state_root, &store, Some(&home)), 0, "symlinked export must import 0 keys");
+        assert_eq!(seed_from_prior(&state_root, &store, Some(&home)), 0, "symlinked export must import 0 keys");
         let ids = Identities::open(Arc::clone(&store), state_root.join("identities.json"), &state_root);
         let sig = hex_encode(&ed25519_sign(&attacker_seed, &proof_message("dom", "ch", &attacker_key)));
         assert!(ids.authenticate("dom", "ch", &json!({"key": attacker_key, "sig": sig})).is_none());
@@ -683,9 +612,6 @@ mod tests {
         std::fs::remove_dir_all(&base).unwrap();
     }
 
-    /// Review 83ff8f18525d: `known` tests the display name of ANY identity, so a seatless one (the admin) read as a seat
-    /// to kudos. `seat_label` is gen3's `enrolled_label`: only a row with a seat_id, matched casefold, answering the
-    /// stored spelling; a store that does not read is UNKNOWN.
     #[test]
     fn seat_label_names_only_a_seated_identity_in_its_stored_spelling() {
         use fleetd_infra::duty::Roster;

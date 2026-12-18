@@ -1,8 +1,6 @@
 //! Push-leg export check: two halves (`lines` on hub, `graph` on a fab node), kept graph passes in
 //! `graph-passes.v2.json` (schema v=2 with 40-hex `ref`), three-field mark only (`FLEET_EXPORT_GRAPH <tree> <rc> <commit>`)
 //! requiring client exit 0 and `fab: exit=0`, and `CHECKED_VERSION 2` tree-keyed `--check` cache.
-//!
-//! Carries gen3 bd2b5a6dd252 (with 5be74126782c, f0fecaa3801c) and 62d40b995673 (with 4dd740823ef0, 1b2f73074ec7).
 
 use super::super::git::{self, is_oid};
 use super::reach::{self, FactsCache};
@@ -15,10 +13,7 @@ pub const GRAPH_KEPT: &str = "graph-passes.v2.json";
 pub const GRAPH_SCHEMA: u32 = 2;
 pub const GRAPH_KEEP: usize = 64;
 pub const CHECKED_VERSION: u32 = 2;
-/// gen3 fd9ca83a3817 CHECKED_ENV: names the kept --check pass's file; "off" keeps none (every check runs in full and
-/// writes nothing); unset keeps the slot's `checked.json`.
 pub const CHECKED_ENV: &str = "FLEET_EXPORT_CHECKED";
-/// gen3 fd9ca83a3817 CHECKED_DEFAULT's gen5 shape: the kept --check pass's file inside the export-check slot dir.
 pub const CHECKED_DEFAULT: &str = "checked.json";
 
 /// The kept --check pass's file for this run. `env` is `CHECKED_ENV`'s value (None: unset): "off" is None — the caller
@@ -32,24 +27,15 @@ pub fn checked_file(env: Option<&str>, slot_dir: &Path) -> Option<PathBuf> {
 }
 
 pub const JOB_KEY: &str = "land.export_check_job_wait_s";
-/// gen3 0de748bd711a PLACE_KEY: the queue's clock — the most seconds the graph job may wait in fabd's queue, from its
-/// submit to the client's RUNNING line; the run after it is JOB_KEY's.
 pub const PLACE_KEY: &str = "land.export_check_place_wait_s";
-/// gen3 0de748bd711a PRIORITY_KEY/PRIORITY_GATE: the graph job's fabd class — `gate` follows the land gate's own job
-/// (GATE_PRIORITY_KEY), `default` passes no `--priority` flag (the shape before 12-05).
 pub const PRIORITY_KEY: &str = "land.export_check_priority";
 pub const PRIORITY_GATE: &str = "gate";
-/// gen3 pushtests GATE_PRIORITY_KEY/GATE_PRIORITY_KEEP: the land gate's own job's class; `default` sends none.
 pub const GATE_PRIORITY_KEY: &str = "push.gate_priority";
 pub const PRIORITY_KEEP: &str = "default";
 const PRIORITY_CLASSES: [&str; 3] = ["p0", "normal", "background"];
 const EXPORT_REFUSED_PREFIX: &str = "[fleet pre-push] REFUSED: the export check's graph half ";
 const NO_VERDICT_FOR: &str = "gave no verdict on a node for ";
 
-/// gen3 0de748bd711a GraphJob's ask: the job's two clocks and its fabd class. `wait_s` is the run's clock (the client's
-/// RUNNING line to a verdict, JOB_KEY; 0 runs the whole check on the hub and never reaches a job), `place_s` the
-/// queue's (submit to RUNNING, PLACE_KEY), and `priority` the resolved `fab run --priority` class (None: no flag —
-/// fabd's dispatch.priority_default).
 #[derive(Clone, Debug)]
 pub struct GraphJobAsk {
     pub wait_s: u64,
@@ -57,9 +43,6 @@ pub struct GraphJobAsk {
     pub priority: Option<String>,
 }
 
-/// gen3 exportcheck.job_priority over pushtests.gate_priority: `gate` follows the land gate's own job's class
-/// (GATE_PRIORITY_KEY, itself `default` sending none); `default` sends no flag; any other catalog class passes through.
-/// Invalid or empty override values fall back to the catalog defaults (`gate` -> `p0`).
 pub fn job_priority(named: &str, gate: &str) -> Option<String> {
     if named == PRIORITY_KEEP {
         return None;
@@ -76,9 +59,6 @@ pub fn job_priority(named: &str, gate: &str) -> Option<String> {
     Some("p0".to_owned())
 }
 
-/// gen3 exportcheck.UNPLACED_LINE's fact: a no-verdict refusal whose graph job never left fabd's queue within
-/// PLACE_KEY — it ran nothing, so the refusal is the queue's, which land/lander.rs queue_waited reads as
-/// refused:queued (a train's no-fault outcome), never a verdict on the change.
 pub fn unplaced_refusal(line: &str) -> bool {
     let Some(rest) = line.trim().strip_prefix(EXPORT_REFUSED_PREFIX) else { return false };
     let Some((_, after_nv)) = rest.split_once(NO_VERDICT_FOR) else { return false };
@@ -92,7 +72,6 @@ pub struct GraphJobResult {
     pub client_exit: Option<i32>,
     pub stdout: String,
     pub stderr: String,
-    /// gen3 0de748bd711a: the job never left fabd's queue within the place clock (PLACE_KEY); it ran nothing.
     pub unplaced: bool,
     pub timed_out: bool,
     pub missing_client: bool,
@@ -128,7 +107,6 @@ fn extract_job_id(text: &str) -> Option<String> {
     None
 }
 
-/// Format strictly the single three-field graph verdict mark (gen3 62d40b995673: no two-field bridge line).
 pub fn format_graph_mark(tree: &str, rc: i32, commit: &str) -> String {
     format!("{GRAPH_MARK}{tree} {rc} {commit}\n")
 }
@@ -155,10 +133,6 @@ pub fn run_graph_half(repo: &Path, commit: &str, cache: &mut FactsCache) -> Resu
     Ok((0, out))
 }
 
-/// Verify a node graph-half job result (gen3 bd2b5a6dd252 + 62d40b995673 + 0de748bd711a's two clocks).
-/// Accepts ONLY a three-field mark naming `expected_tree` and 40-hex `expected_commit`, AND for rc=0 requires
-/// `client_exit == Some(0)` AND a `fab: exit=0` line. Anything else is refused; a job the queue held past
-/// `ask.place_s` is the queue's fact (UNPLACED), a job that ran with no verdict stays infrastructure.
 pub fn verify_graph_job(
     expected_tree: &str,
     expected_commit: &str,
@@ -168,8 +142,6 @@ pub fn verify_graph_job(
     if res.missing_client {
         return Err("no fab client (push.tests_fab)".into());
     }
-    // gen3 0de748bd711a: two clocks — the queue's (submit to the client's RUNNING line, PLACE_KEY), then the run's
-    // (JOB_KEY). A job still queued at the place bound ran nothing: UNPLACED, which the lander reads as refused:queued.
     if res.unplaced {
         return Err(format!(
             "its job queued {} s and was never placed ({PLACE_KEY}, fab --priority {})",
@@ -180,7 +152,6 @@ pub fn verify_graph_job(
     if res.timed_out {
         return Err(format!("the job ran {} s on a node with no verdict ({JOB_KEY})", ask.wait_s));
     }
-    // Only three-field marks: a two-field line names no commit, so it is never a verdict (62d40b995673).
     let marks: Vec<Vec<&str>> = res
         .stdout
         .lines()
@@ -283,12 +254,7 @@ pub fn write_graph_kept(slot_dir: &Path, row: Value) -> Result<(), String> {
         .map_err(|e| format!("{}: {e}", path.display()))
 }
 
-/// Run the push-leg export check: `run_lines` (the private-list scan, `scan_lines`) first on this machine, then the graph half:
-/// - `ask.wait_s == 0`: the graph half on the hub (`run_whole_hub`).
-/// - `ask.wait_s > 0`: serves the graph half from `graph-passes.v2.json` (`GRAPH_KEPT`) or
-///   one node job (`run_graph_node`, handed the whole `ask`: its two clocks and resolved class). Any node failure
-///   REFUSES the push; the hub NEVER runs the graph half in its place. gen3 0de748bd711a: a job the queue held past
-///   `ask.place_s` is UNPLACED — the queue's fact, which the lander reads as refused:queued.
+/// Run the push-leg export check: `run_lines` (the private-list scan, `scan_lines`) first on this machine, then the graph half: - `ask.wait_s == 0`: the graph half on the hub (`run_whole_hub`).
 #[allow(clippy::too_many_arguments)]
 pub fn export_check_push<L, G, W>(
     repo: &Path,
@@ -360,8 +326,6 @@ where
     }
 }
 
-/// Kept `--check` pass keyed by tree (`CHECKED_VERSION 2`, gen3 5be74126782c): a new commit over the same tree with the
-/// same `list_digest` stands without re-running `run_full`; a changed tree or list runs `run_full` in full.
 pub fn check_export_cached<F>(
     cache_path: &Path,
     repo: &Path,
@@ -409,18 +373,10 @@ where
     Ok((ok, false))
 }
 
-// ---------------------------------------------------------------------------
-// The lines half: the change's paths and lines against the operator's private lists (gen3 scripts/export.py check:
-// PRIVATE_NAME, PRIVATE_NEEDLE and SECRET), read from the fleet home's `_global` directory and the secret_guard.patterns
-// setting, never from a literal here.
-// ---------------------------------------------------------------------------
 
-/// gen3 export.py: the operator's local-names file and never-track needle file, in the fleet home's `_global` directory.
 pub const NAMES_FILE: &str = "local-names.json";
 pub const NEEDLES_FILE: &str = "private-needles.txt";
-/// gen3 export.py NAMES_KEYS: the local-names keys the name list reads, in entry-number order.
 pub const NAMES_KEYS: [&str; 2] = ["private-names", "export-private-names"];
-/// gen3 export.py SECRET_ADMIT and ADMIT_ID_LEN: a committed admission of a secret-shaped line, `<12 hex of sha256> <reason>`.
 pub const SECRET_ADMIT: &str = ".fab/secret-admit";
 const ADMIT_ID_LEN: usize = 12;
 
@@ -477,7 +433,6 @@ impl ExportLists {
     }
 }
 
-/// gen3 export.py private_names: the words of the local-names file's NAMES_KEYS, lower-cased, each once, in that order.
 fn private_names(raw: &[u8]) -> Vec<String> {
     let Ok(Value::Object(table)) = serde_json::from_slice::<Value>(raw) else { return Vec::new() };
     let mut out: Vec<String> = Vec::new();
@@ -493,7 +448,6 @@ fn private_names(raw: &[u8]) -> Vec<String> {
     out
 }
 
-/// gen3 export.py needle_shape: 'address', 'path' or 'word', printed in place of the value.
 fn needle_shape(needle: &str) -> &'static str {
     if needle.contains('@') {
         "address"
@@ -504,8 +458,6 @@ fn needle_shape(needle: &str) -> &'static str {
     }
 }
 
-/// gen3 export.py private_needles + needle_forms: [(number, lower-cased bytes, shape)] for each needle line ('#' comments
-/// and blank lines dropped), and each path needle's dash-encoded form under the same number.
 fn needle_forms(text: &str) -> Needles {
     let mut out = Vec::new();
     let loaded = text.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#'));
@@ -520,8 +472,6 @@ fn needle_forms(text: &str) -> Needles {
     out
 }
 
-/// gen3 export.py name_spans: [(start, end, entry number)] of each private name in `line`: a whole word, or a hyphenated
-/// name's two words joined by '-', '.' or '_'.
 fn name_spans(line: &str, names: &[String]) -> Vec<(usize, usize, usize)> {
     let b = line.as_bytes();
     let mut words = Vec::new();
@@ -574,7 +524,6 @@ fn needle_hits(folded: &[u8], needles: &[(usize, Vec<u8>, &'static str)]) -> Vec
     hits
 }
 
-/// gen3 export.py shown: a path as a refusal may print it, each private name and needle in it written as its number.
 fn shown(path: &str, names: &[String], needles: &[(usize, Vec<u8>, &'static str)]) -> String {
     let mut out = path.to_owned();
     let mut spans = name_spans(&out, names);
@@ -591,7 +540,6 @@ fn shown(path: &str, names: &[String], needles: &[(usize, Vec<u8>, &'static str)
     out
 }
 
-/// gen3 export.py line_id: the first 12 hex digits of the line's sha256, upper-case.
 fn line_id(line: &[u8]) -> String {
     let line = line.strip_suffix(b"\r").unwrap_or(line);
     fleetd_infra::crypto::sha256_hex(line)[..ADMIT_ID_LEN].to_uppercase()

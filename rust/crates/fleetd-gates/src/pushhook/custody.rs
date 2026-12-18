@@ -1,11 +1,6 @@
-//! Closed land custody grammar for the push-tests fix door (gen3 `44c48ccb1b6d`:
-//! `land/custody.py` `check`, `rust/crates/fleetd-land/src/custody.rs` `check_fix_door`,
-//! `client/internal/seatkey/landcost.go` `landCost.valid`).
 
 use serde_json::{json, Value};
 
-/// The closed fix-door field set: every key the writer emits, plus `audits_skipped` kept for rows
-/// that carry it, and `could_not` (the named ids the door could not run, gen3 `44c48ccb1b6d`).
 pub const FIX_DOOR_FIELDS: [&str; 9] = [
     "requested_ids",
     "ids",

@@ -1,25 +1,3 @@
-//! What a credential's tokens cost per month, per dollar of its plan, and THE one price function every token cost in fleet goes
-//! through (gen3 fleetd/tokencost.py, ported whole at the ledger pin; docs/duty10-planner.md puts it in this crate's
-//! `meters` cut: "one price table and cost views").
-//!
-//! Three parts, as gen3's module has them:
-//! - the price (`ratios`, `model_price`, `price`, `usd_per_million`, `zai_credits`): input-equivalent = uncached + r x
-//!   cached read + w5 x 5-minute cache write + w1 x 1-hour cache write, in input tokens of the model spent on, output beside it,
-//!   and dollars only where a price is set. The weights are the vendor's own per model where its page prices the cache
-//!   (`MODEL_PRICES`' cache columns), else the settings `tokencost.cache_read_ratio`, `tokencost.cache_write_5m_ratio` and
-//!   `tokencost.cache_write_1h_ratio`; a model's price is a `tokencost.model_prices` word, else a plan's own price line.
-//! - the fold (`classify`, `kinds_of`, `restate`, `row_state`, `Fold`): one streaming pass over the proxy-usage ledger
-//!   into per (plan, account, model, seat) totals and hourly buckets, every row it leaves out counted with its reason.
-//! - the conclusion (`conclusions`, `read`, `token_text`, `table`): per credential, tokens per month and per dollar of its
-//!   plan, MEASURED or DOCS on every cell, and a credential with no tokens is UNKNOWN with its reason, never 0.
-//!
-//! The record the conclusion reads is `<state root>/.state/tokencost-usage.json`; the state root is gen3's fleet global
-//! directory, as every reader of this crate takes it. Gen3's record writer is its staging pass (the export leaves it out as
-//! unreachable), so no clock job here writes it either.
-//!
-//! The contract a ledger row is READ under (gen3 `proxyusage.Contracts`: the seat record's provider card) belongs to the
-//! proxy-usage reader, which gen5 has not ported; a `Fold` takes it as a resolver (`Fold::with_contracts`), and with none
-//! it reads as gen3's fold with no home bound does (Morph's rows by this module's own cohort classifier).
 
 use crate::rooms::g;
 use crate::settings::Settings;
@@ -40,7 +18,6 @@ pub const QUALITY_COMPLETE: &str = "complete";
 /// The token kinds every account row carries, in the order a table lists them.
 pub const KINDS: [&str; 5] = ["uncached_input", "cached_input", "cache_write", "output_non_reasoning", "output_reasoning"];
 
-/// The contracts a provider card declares (gen3 proxyconfig.CONTRACTS, read by proxyusage).
 pub const SUBSET: &str = "subset";
 pub const INDEPENDENT: &str = "independent";
 pub const SEPARATE_REASONING: &str = "separate-reasoning";
@@ -53,14 +30,10 @@ pub const RATIO_KEYS: [(&str, &str); 3] = [
 ];
 pub const PRICES_KEY: &str = "tokencost.model_prices";
 pub const RECORD_MAX_AGE_KEY: &str = "tokencost.record_max_age_s";
-/// The freshness bound when no setting is bound (gen3 `tokencost.MAX_AGE_S` / defaults.d/quota.json: 2 days).
 pub const MAX_AGE_S: f64 = 172_800.0;
-/// Catalog bounds of `tokencost.record_max_age_s` (gen3 defaults.d/quota.json: 60..=2592000).
 pub const MAX_AGE_MIN_S: f64 = 60.0;
 pub const MAX_AGE_MAX_S: f64 = 2_592_000.0;
 
-/// A settings reader as the price takes it: a key's value, or None where it is unset or will not read (gen3's `setting`
-/// callable; a price never fails over a setting it cannot read).
 pub type Setting<'a> = &'a dyn Fn(&str) -> Option<Value>;
 
 /// This duty's effective settings as the price reads them, at one instant for the whole lookup.
@@ -76,10 +49,6 @@ const SHORT_CONTEXT: &str = "standard tier, short context (<=272K input tokens)"
 const ZEN_PAGE: &str = "https://opencode.ai/docs/zen/#pricing";
 const READ_AT: &str = "2026-11-20";
 
-/// Sourced public API list prices (USD per 1M tokens) for the models fleet runs, read from vendor pricing pages on
-/// 2026-11-20, in gen3's order (the shipped `tokencost.model_prices` words follow it). `cache_read` is the dollar price of
-/// one million cache hits, `cache_write_5m` / `cache_write_1h` of one million tokens written to the 5-minute / 1-hour
-/// cache; a row without a column falls back to the `tokencost.*_ratio` settings.
 pub fn model_prices() -> Vec<(&'static str, Value)> {
     let src = |v: Value, source: &str| {
         let mut v = v;
@@ -169,7 +138,6 @@ pub fn wall() -> Value {
 
 // -- Python's number reads ----------------------------------------------------------------------------------------------------
 
-/// gen3 `_num`: a number (never a bool) as a float.
 fn num(v: Option<&Value>) -> Option<f64> { v.and_then(Value::as_f64) }
 
 /// `float(x or 0)`.
@@ -220,8 +188,6 @@ pub fn ledger_path(root: &Path) -> PathBuf { root.join(LEDGER) }
 /// The small record under the fleet global's .state, where the capacity reader and every other small file live.
 pub fn record_path(root: &Path) -> PathBuf { root.join(".state").join(RECORD) }
 
-/// The home's fleet global directory, refused unless it is a non-empty path (gen3 `tokencost._global`, 4cf1a9cfd1bd):
-/// a home whose `global_dir` is not a path fails loud naming `global_dir`, never opening a stringified sentinel path.
 pub fn global_dir(home: &Value) -> Result<PathBuf, String> {
     let val = home.get("global_dir");
     let kind = match val {
@@ -295,8 +261,6 @@ pub fn kinds_of(tb: &Value) -> BTreeMap<&'static str, f64> {
     ])
 }
 
-/// The contract CLIProxyAPI stamped one row under, read off the row (gen3 proxyusage.written_semantics): the breakdown's own
-/// `token_accounting` stamp, else a copy of the proxy's substring rule over `provider` and `executor_type`.
 pub fn written_semantics(ev: &Value) -> Option<&'static str> {
     let stamped = ev.get("token_breakdown").filter(|t| t.is_object()).and_then(|t| t.get("token_accounting")).and_then(Value::as_str);
     if let Some(s) = [SUBSET, INDEPENDENT, SEPARATE_REASONING].into_iter().find(|c| Some(*c) == stamped) {
@@ -324,9 +288,6 @@ pub fn written_semantics(ev: &Value) -> Option<&'static str> {
     None
 }
 
-/// (uncached, cache_read, input_total) for one request row read under `contract` (gen3 proxyusage.restate): a row a `subset`
-/// provider's proxy stamped `independent` holds its whole input in `uncached_tokens`, so the cache read comes out once;
-/// every other row reads back as written.
 pub fn restate_row(ev: &Value, contract: Option<&str>) -> (f64, f64, f64) {
     let Some(inp) = ev.get("token_breakdown").filter(|t| t.is_object()).and_then(|t| t.get("input")).and_then(Value::as_object) else {
         return (0.0, 0.0, 0.0);
@@ -345,9 +306,6 @@ pub fn restate_row(ev: &Value, contract: Option<&str>) -> (f64, f64, f64) {
     (uncached, cache_read, total)
 }
 
-/// One row's token kinds under ITS PROVIDER'S OWN cache contract, and the contract named: with no contract a Morph row reads
-/// as `subset` (this module's own cohort classifier, gen3's fold with no home bound); a `subset` read of a row stamped
-/// `independent` is `restate_row`'s inversion; every other row is returned unchanged.
 pub fn restate(kinds: &BTreeMap<&'static str, f64>, plan: &str, contract: Option<&str>, ev: Option<&Value>) -> (BTreeMap<&'static str, f64>, &'static str) {
     let mut out = kinds.clone();
     let contract = if contract.is_none() && plan == "morph" { Some(SUBSET) } else { contract };
@@ -385,10 +343,7 @@ pub fn semantics_of(plan: &str) -> &'static str {
     }
 }
 
-/// One row's measurement usability, with `failed_measurable` saying whether a failed request's measured spend still
-/// counts. The minutes fold answers true (gen3 40b2f11955c3: a failed request spent its input); the tokencost fold
-/// answers false, because its per-account receipt is successful usage. Everything else is the one shared predicate:
-/// ledger envelope, v2 breakdown, complete quality, and a clock.
+/// One row's measurement usability, with `failed_measurable` saying whether a failed request's measured spend still counts.
 fn measurement_state(ev: &Value, failed_measurable: bool) -> (&'static str, Option<String>) {
     if ev.get("kind").and_then(Value::as_str) != Some("request") {
         return ("skipped", Some("not a request row".into()));
@@ -444,7 +399,6 @@ fn zero() -> BTreeMap<&'static str, f64> { KINDS.iter().map(|k| (*k, 0.0)).colle
 fn add(into: &mut BTreeMap<&'static str, f64>, more: &BTreeMap<&'static str, f64>) {
     for k in KINDS { *into.entry(k).or_insert(0.0) += more.get(k).copied().unwrap_or(0.0); }
 }
-/// Integer counts as JSON integers, the way gen3's fold writes them.
 fn counts(kinds: &BTreeMap<&'static str, f64>) -> Value {
     Value::Object(KINDS.iter().map(|k| ((*k).to_owned(), json!(kinds.get(k).copied().unwrap_or(0.0) as i64))).collect())
 }
@@ -460,8 +414,6 @@ struct Slot {
     first: Option<f64>, last: Option<f64>, latency_ms: f64, latency_rows: i64,
 }
 
-/// The contract a row is read under, from the seat's declared provider card (gen3 proxyusage.Contracts).
-/// Send, so a fold that holds one can sit in a duty's held reading.
 pub type Contracts = Box<dyn FnMut(&Value) -> Option<String> + Send>;
 
 /// One streaming pass over the ledger into per (plan, account, model, seat) totals and hourly buckets: `feed` takes raw
@@ -478,7 +430,6 @@ impl Fold {
                first: None, last: None, counted: 0, failed: 0, unread: 0, unread_tokens: 0 }
     }
 
-    /// Read each row under the contract `contracts` resolves for it (gen3: a fold with a home bound).
     pub fn with_contracts(mut self, contracts: Contracts) -> Fold {
         self.contracts = Some(contracts);
         self
@@ -663,12 +614,12 @@ pub fn cache_ratios(line: &Value) -> Map<String, Value> {
 fn is_price_rate(rate: &f64) -> bool { rate.is_finite() && *rate >= 0.0 }
 
 /// {input, output[, ratios][, long]} dollars per million tokens for `model`, or None (the answer stays in
-/// input-equivalents). A valid `tokencost.model_prices` word names the model exactly; else a plan's price line that holds the
-/// model; with no settings at all, the sourced shipped table. Whichever names the price, the vendor's own cache columns ride
-/// along as `ratios`: a word sets the price level, the vendor's page sets the cache structure. A word that carries its own
-/// cache prices (`<model>:<input>/<output>/<cache read>[/<5-minute write>[/<1-hour write>]]`) sets those columns itself, so a
-/// model the shipped table does not hold is never weighed at the global `tokencost.cache_read_ratio` (12-12: gpt-6.3-astra
-/// lists $0.40 cached against $8 input, 0.05, where the global ratio is 0.1).
+/// input-equivalents). A valid `tokencost.model_prices` word names the model exactly; else a plan's price line that
+/// holds the model; with no settings at all, the sourced shipped table. Whichever names the price, the vendor's own
+/// cache columns ride along as `ratios`: a word sets the price level, the vendor's page sets the cache structure. A
+/// word that carries its own cache prices (`<model>:<input>/<output>/<cache read>[/<5-minute write>[/<1-hour
+/// write>]]`) sets those columns itself, so a model the shipped table does not hold is never weighed at the global
+/// `tokencost.cache_read_ratio`.
 pub fn model_price(model: &str, setting: Option<Setting<'_>>) -> Option<Value> {
     let words = setting.and_then(|s| s(PRICES_KEY)).and_then(|w| w.as_array().cloned()).unwrap_or_default();
     let table = price_row(model).unwrap_or_else(|| json!({}));
@@ -1211,8 +1162,6 @@ pub fn max_age_s(setting: Option<Setting<'_>>) -> f64 {
         .filter(|v| v.is_finite() && v.fract() == 0.0 && (MAX_AGE_MIN_S..=MAX_AGE_MAX_S).contains(v)).unwrap_or(MAX_AGE_S)
 }
 
-/// `reading` as it is while its record is within `bound` seconds old; past it, UNKNOWN keeping only its age (gen3
-/// `tokencost.stale`, `cli_capacity_tokens.rs::stale_py`). A non-finite or negative bound falls back to `MAX_AGE_S`.
 pub fn stale(reading: Value, bound: f64) -> Value {
     let bound = if bound.is_finite() && bound >= 0.0 { bound } else { MAX_AGE_S };
     let Some(age) = num(reading.get("age_s")).filter(|a| *a > bound) else { return reading };
@@ -1242,8 +1191,6 @@ pub fn read_with(root: &Path, now: f64, max_bytes: u64, setting: Option<Setting<
     }
 }
 
-/// Read the token-cost record from a home descriptor whose `global_dir` must be a path (gen3 4cf1a9cfd1bd): refuses a
-/// non-path `global_dir` loudly instead of opening a bogus relative path.
 pub fn read_home(home: &Value, now: f64, max_bytes: u64, setting: Option<Setting<'_>>) -> Value {
     let unread = |why: String| json!({"at": null, "age_s": null, "basis": null, "accounts": [], "ratio": null,
                                       "why": format!("token-cost reader unread (TypeError: {why})")});
@@ -1251,9 +1198,7 @@ pub fn read_home(home: &Value, now: f64, max_bytes: u64, setting: Option<Setting
     read_with(&global_dir(home).expect("validated"), now, max_bytes, setting)
 }
 
-/// The conclusion from the small record under the state root's .state: one file, no fold (the capacity reader's cost rule).
-/// Read through the base crate's no-follow open, held to `max_bytes` (the caller's bound; gen3's open had none), and
-/// bounded in age by `tokencost.record_max_age_s` from `<root>/settings.json` (else `MAX_AGE_S`: never unbounded).
+/// The conclusion from the small record under the state root's.state: one file, no fold (the capacity reader's cost rule).
 pub fn read(root: &Path, now: f64, max_bytes: u64) -> Value {
     match Settings::load(root) {
         Ok(s) => read_with(root, now, max_bytes, Some(&s.effective_at(now))),

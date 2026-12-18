@@ -1,6 +1,3 @@
-//! Gen5 Duty 3 Slice 3: Native compute dispatch options (`fabd/computeoptions.py`),
-//! per-thread one-instant projection scope (`fabd/projscope.py`), and the four-rung
-//! box-inventory provider chain (`fabd/boxes.py`).
 
 use fleetd_infra::crypto::sha256_hex;
 use fleetd_infra::fs::read_regular;
@@ -11,25 +8,18 @@ use std::any::{Any, TypeId};
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt;
-use std::path::{Path, PathBuf};
+#[cfg(target_os = "linux")]
+use std::path::Path;
+use std::path::PathBuf;
 use std::process::Command;
 use std::time::Instant;
 
-// ---------------------------------------------------------------------------
-// Constants & environment variable names (exact gen3 defaults)
-// ---------------------------------------------------------------------------
 
-/// Historical isolated-sockets profile (`computeoptions.py:14`).
-pub const SOCKET_PROFILE: &str = "helm-unittest-v1";
-/// Allowed `--isolated-toolchain` values (`computeoptions.py:83`).
+pub const SOCKET_PROFILE: &str = "fleet-unittest-v1";
 pub const ALLOWED_TOOLCHAINS: &[&str] = &["private-job-v1", "warm-rust-v1"];
-/// Allowed gate identity formats (`computeoptions.py:118`).
-pub const ALLOWED_GATE_FORMATS: &[&str] = &["fab-gate-job-v2", "helm-fab-gate-job-v2"];
-/// Allowed gate classes (`computeoptions.py:134`).
+pub const ALLOWED_GATE_FORMATS: &[&str] = &["fab-gate-job-v2", "fleet-fab-gate-job-v2"];
 pub const ALLOWED_GATE_CLASSES: &[&str] = &["ordinary", "shadow", "land-authority"];
-/// Exclusive upper bound on gate queue/execution milliseconds (`computeoptions.py:60,129`).
 pub const MAX_GATE_DURATION_MS: u64 = 315_576_000_000;
-/// Unconsented SSH candidate note (`boxes.py:43-44`).
 pub const CANDIDATE_NOTE: &str =
     "listed from the SSH config, not probed — opt in with FAB_BOXES_SSH_CONSENT=all or name this host in it";
 
@@ -87,9 +77,6 @@ impl fmt::Display for ComputeOptionsError {
 
 impl std::error::Error for ComputeOptionsError {}
 
-// ---------------------------------------------------------------------------
-// Part 1: Compute Dispatch Options (`fabd/computeoptions.py`)
-// ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct IsolatedLimits {
@@ -302,7 +289,6 @@ pub fn validate_source_spec(doc: &Value) -> Result<SourceSpec, ComputeOptionsErr
 }
 
 fn take_single_flag(argv: &mut Vec<String>, name: &str) -> Result<Option<String>, ComputeOptionsError> {
-    // gen3's `_take` drains EVERY occurrence and the LAST wins (`fabd/client.py:1544-1554`).
     Ok(take_multi_flag(argv, name)?.pop())
 }
 
@@ -391,7 +377,6 @@ pub fn take_options_with_env(
         if !ALLOWED_TOOLCHAINS.contains(&toolchain.as_str()) { return Err(err("--isolated-toolchain needs private-job-v1 or warm-rust-v1")); }
         result.isolated_toolchain = Some(toolchain);
     }
-    // --isolated-network: a job may NARROW its node's network, never widen it (`computeoptions.py:86-90`).
     if let Some(network) = take_single_flag(argv, "--isolated-network")? {
         if network != "none" { return Err(err("--isolated-network needs none: a job may narrow its node's network, never widen it")); }
         result.isolated_network = Some(network);
@@ -427,9 +412,6 @@ pub fn take_options_with_env(
     Ok(result)
 }
 
-// ---------------------------------------------------------------------------
-// Part 2: One-Instant Projection Scope (`fabd/projscope.py`)
-// ---------------------------------------------------------------------------
 
 /// Distinct error returned when the ambient cooperative budget is already spent.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -578,9 +560,6 @@ pub fn on_exit<F: FnOnce() + 'static>(close: F) -> bool {
     })
 }
 
-// ---------------------------------------------------------------------------
-// Part 3: Boxes Inventory Provider Chain (`fabd/boxes.py`)
-// ---------------------------------------------------------------------------
 
 /// Validate a box/SSH host name (`\A[A-Za-z0-9._][A-Za-z0-9._-]{0,127}\Z`).
 /// Rejects SSH wildcard patterns (`*`, `?`, `!`) and leading hyphens.
@@ -634,12 +613,32 @@ pub struct LocalProvider {
 impl LocalProvider {
     fn resolve_hostname(&self) -> String {
         if let Some(ref h) = self.hostname_override { return h.clone(); }
-        match read_regular(Path::new("/proc/sys/kernel/hostname")) {
-            Ok(bytes) => {
-                let s = String::from_utf8_lossy(&bytes).trim().to_owned();
-                if s.is_empty() { "localhost".to_owned() } else { s }
+        #[cfg(target_os = "linux")]
+        {
+            match read_regular(Path::new("/proc/sys/kernel/hostname")) {
+                Ok(bytes) => {
+                    let s = String::from_utf8_lossy(&bytes).trim().to_owned();
+                    if s.is_empty() { "localhost".to_owned() } else { s }
+                }
+                Err(_) => "localhost".to_owned(),
             }
-            Err(_) => "localhost".to_owned(),
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let raw = std::env::var("HOSTNAME")
+                .ok()
+                .filter(|s| !s.trim().is_empty())
+                .or_else(|| {
+                    std::process::Command::new("hostname")
+                        .output()
+                        .or_else(|_| std::process::Command::new("/bin/hostname").output())
+                        .ok()
+                        .filter(|o| o.status.success())
+                        .and_then(|o| String::from_utf8(o.stdout).ok())
+                })
+                .unwrap_or_default();
+            let s = raw.trim().to_owned();
+            if s.is_empty() { "localhost".to_owned() } else { s }
         }
     }
 }
@@ -667,7 +666,6 @@ impl ExternalInventoryProvider {
         }
     }
 
-    /// Parse raw JSON stdout from the external/native inventory CLI (`boxes.py:111-134`).
     pub fn parse_output(stdout: &str, native: bool) -> (Vec<Value>, Option<String>) {
         let parsed: Value = match serde_json::from_str(stdout) {
             Ok(v) => v,
@@ -806,11 +804,6 @@ impl BoxProvider for SshConfigProvider {
 }
 
 /// Merge box-inventory provider rungs into `({"nodes": [...]}, warning_or_none)`.
-///
-/// Merge law (`boxes.py:23-27`):
-/// - Local floor comes first; a later rung's `probe_mode: "local"` row enriches it.
-/// - Any other host is owned by the first rung that names it; later rungs fill missing keys only.
-/// - An unprobed `candidate` contributes nothing to a host a richer rung already named.
 pub fn merge_inventory(providers: &[&dyn BoxProvider]) -> (Value, Option<String>) {
     let (mut nodes, mut warnings, mut by_host, mut local_idx) = (Vec::<Value>::new(), Vec::<String>::new(), HashMap::<String, usize>::new(), None::<usize>);
 

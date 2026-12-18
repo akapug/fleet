@@ -1,19 +1,6 @@
-//! Duty 14 `fleet digest [--json]`: the lead's pull of durable records (gen3
-//! `fleetd/actuator_verbs.py` `serve("digest")` and `rust/crates/fleetd-bin/src/cli_digest.rs`).
-//!
-//! Read-only (`writes` is always false; never marks actuator rows read and never creates absent
-//! stores). Answers a single sorted-key Python-default JSON line with six top-level keys:
-//! - `actuators`: newest 100 `actuator_ledger` rows for the caller in `<state_root>/actuators.sqlite`,
-//!   with `data` decoded from JSON;
-//! - `custody`: newest 30 custody receipts from duty 8's bound custody digest (each item enriched with
-//!   `undo: "fleet undo custody:<id>"`);
-//! - `learned`: non-null `nouns` rows from `<global>/.state/owner-actuators.sqlite`, each with its
-//!   newest receipt's `undo: "fleet undo learn:<id>"`;
-//! - `goal`: bound goal summary (`goal_part`), or gen3's unmounted UNKNOWN answer when no resident
-//!   goal loop is mounted;
-//! - `recovery` and `obligations`: gen3's unmounted UNKNOWN answer (`no recovery oversight is mounted`).
 
 use fleetd_infra::argv::asks_help;
+use crate::obligation_digest::{recovery_view, RecoveryReader};
 use fleetd_infra::duty::{Call, CliAnswer, Duty, Refusal, Writes, WORDS_OP};
 use fleetd_infra::fs::open_no_follow;
 use fleetd_infra::pyjson::{self, PyJson};
@@ -26,7 +13,6 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-/// Gen3 `fleetd/actuator_verbs.py` `USAGE["digest"]`.
 pub const USAGE: &str =
     "usage: fleet digest [--json]   (actuator receipts, custody items, and the durable red-fixer/overdue obligation record)";
 
@@ -47,6 +33,7 @@ pub struct Digest {
     global: PathBuf,
     state_root: PathBuf,
     custody: Option<CustodyReader>,
+    recovery: Option<RecoveryReader>,
     #[cfg(test)]
     goal: Option<GoalReader>,
 }
@@ -57,6 +44,7 @@ impl Digest {
             global: global.to_owned(),
             state_root: state_root.to_owned(),
             custody: None,
+            recovery: None,
             #[cfg(test)]
             goal: None,
         }
@@ -64,6 +52,11 @@ impl Digest {
 
     pub fn with_custody(mut self, custody: CustodyReader) -> Self {
         self.custody = Some(custody);
+        self
+    }
+
+    pub fn with_recovery(mut self, recovery: RecoveryReader) -> Self {
+        self.recovery = Some(recovery);
         self
     }
 
@@ -97,17 +90,14 @@ impl Digest {
         };
         #[cfg(not(test))]
         let goal = unmounted_goal();
-        let recovery = json!({
-            "obligations": Value::Null,
-            "state": "UNKNOWN",
-            "why": "no recovery oversight is mounted",
-        });
+        let recovery = recovery_view(self.recovery.as_ref());
+        let obligations = recovery.get("obligations").cloned().unwrap_or(Value::Null);
         Ok(json!({
             "actuators": actuators,
             "custody": custody,
             "goal": goal,
             "learned": learned,
-            "obligations": Value::Null,
+            "obligations": obligations,
             "recovery": recovery,
         }))
     }
@@ -223,7 +213,6 @@ fn parse_json_text(v: Option<&Value>, what: &str) -> Result<Value, String> {
     serde_json::from_str(s).map_err(|e| format!("invalid JSON in {what}: {e}"))
 }
 
-/// Gen3 `ActuatorEngine.digest(agent_id, mark_read=False, newest=True)`.
 fn actuator_rows(state_root: &Path, caller: &str) -> Result<Value, String> {
     let Some(conn) = open_ro(&state_root.join(ACTUATORS_DB))? else {
         return Ok(Value::Array(Vec::new()));
@@ -249,7 +238,6 @@ fn actuator_rows(state_root: &Path, caller: &str) -> Result<Value, String> {
     Ok(Value::Array(out))
 }
 
-/// Gen3 `Custody.digest()` enriched with each item's `fleet undo custody:<id>`.
 fn custody_part(reader: Option<&CustodyReader>) -> Value {
     let mut doc = match reader {
         Some(f) => f(CUSTODY_LIMIT),
@@ -267,7 +255,6 @@ fn custody_part(reader: Option<&CustodyReader>) -> Value {
     doc
 }
 
-/// Gen3 `learn_actuator.Actuators.digest()` over `<global>/.state/owner-actuators.sqlite`.
 fn learned_part(global: &Path) -> Result<Value, String> {
     let Some(conn) = open_ro(&global.join(LEARNED_DB))? else {
         return Ok(Value::Array(Vec::new()));
@@ -296,7 +283,7 @@ fn learned_part(global: &Path) -> Result<Value, String> {
         if row.get("kind").and_then(Value::as_str) == Some("guard_scaffold") {
             row.insert(
                 "binding".into(),
-                json!({"state": "UNKNOWN", "why": "gen5 has no Python ast guard_binding reader"}),
+                json!({"state": "UNKNOWN", "why": "current has no Python ast guard_binding reader"}),
             );
         }
         let receipt: Option<i64> = conn
@@ -326,7 +313,6 @@ fn unmounted_goal() -> Value {
     })
 }
 
-/// Gen3 `fleetd/actuator_verbs.py` `goal_digest` over a held goal summary.
 #[cfg(test)]
 fn goal_part(held: &Value) -> Result<Value, String> {
     let headline = held
@@ -399,7 +385,7 @@ mod tests {
     }
 
     #[test]
-    fn absent_stores_and_bound_goal_match_gen3_format() {
+    fn absent_stores_and_bound_goal_match_prior_format() {
         let dir = scratch("absent");
         let summary = json!({
             "headline": "h",

@@ -1,7 +1,3 @@
-//! What one keeper part asks fab for (gen3 land/keeper.py job_argv and the pricing it reads): the `fab test` words of a
-//! part at the judged sha, its body (keeper/body.py and the JSON it reads), and how the pass packs its suite into parts
-//! (judge_once's plan) and reads a part's answer back as host evidence. The words are gen3's client argv, word for word:
-//! the kept Go client is the contract (DECISIONS 12-03 1:52am PT), and a request's key digests them (`request_key`).
 
 use super::conf::{Conf, PRIORITY_KEEP};
 use super::parts::{lpt, pack, parts_for, tier_exclusion, tier_slots, Fabric, Slot, Speeds, Walls};
@@ -12,37 +8,23 @@ use serde_json::{json, Map, Value};
 use std::cell::OnceCell;
 use std::collections::{BTreeMap, BTreeSet};
 
-/// gen3 land/keeper.py FAB: the client on PATH a keeper job is submitted through (a job goes where any seat's would).
 pub const FAB: &str = "fab";
-/// gen3 land/keeper.py STRICT_EXCLUDE: the `--strict` reason of a confirm's hard exclusions.
 pub const STRICT_EXCLUDE: &str = "trunk keeper: a raw red is confirmed on another node";
-/// gen3 job_argv's `--strict` reason for a base run pinned to its raw host.
 pub const STRICT_HOST: &str = "the base failure must be observed on the raw host";
-/// gen3 land/pushhook/pushtests.py QUIET_NODE_FLAG: a part holding a FLEET_TEST_QUIET module asks a quiet node.
 pub const QUIET_NODE_FLAG: &str = "--quiet-node";
-/// gen3 land/runner.py GUARDED and PLAIN: the runners that take test ids, so a part may name the tests it runs.
 pub const GUARDED: [&str; 2] = ["-m", "tests"];
 pub const PLAIN: [&str; 2] = ["-m", "unittest"];
-/// gen3 land/keeper.py REREAD_TAG and QUIET_TAG: the plan tags of a pass's second reading and its quiet rerun.
 pub const REREAD_TAG: &str = "judge-reread";
 pub const QUIET_TAG: &str = "judge-quiet";
-/// gen3's fabd serves NAMES (the one spelling owner of submit metadata): the `--serves NAME=VALUE` words, in the order a
-/// command line reads best.
 const SERVES: [&str; 5] = ["seat", "session", "lane", "pass", "sha"];
-/// gen3 land/keeper.py UNHASHED_FLAGS and UNHASHED_ENV: words a request's digest leaves out.
 const UNHASHED_FLAGS: [&str; 3] = ["--key", "--repo", "--serves"];
 const UNHASHED_ENV: [&str; 3] = ["FAB_EXPECT_S=", "FAB_REPLACE_X=", "FAB_EXPECT_SPEEDS="];
-/// The job body: gen3 land/keeper_run.py, which gen3 ships as the job's command text so it runs in any tree the keeper
-/// judges with the stdlib only; gen5 ships it the same way.
 pub const BODY: &str = include_str!("body.py");
 
-/// gen3 measured_wall: a wall the census measured (finite and positive).
 pub fn measured_wall(wall: Option<f64>) -> bool {
     wall.is_some_and(|w| w > 0.0 && w.is_finite())
 }
 
-/// gen3 land/pushhook/pushtests.py expected_wall: its longest module, or its work over its slots when longer, an
-/// unmeasured module priced at the measured ones' mean; None when none is measured.
 pub fn expected_wall(longest: f64, total: f64, measured: usize, unmeasured: usize, parallel: i64) -> Option<f64> {
     if measured == 0 || !longest.is_finite() || longest <= 0.0 || !total.is_finite() || total < 0.0 {
         return None;
@@ -52,11 +34,6 @@ pub fn expected_wall(longest: f64, total: f64, measured: usize, unmeasured: usiz
     wall.is_finite().then_some(wall)
 }
 
-/// gen3 expected_part_wall: a part's expected wall from the walls, its modules run `parallel` at once. A FLEET_TEST_QUIET
-/// module runs after the batch, one at a time; a module run as pieces (`split`) keeps its pieces' serial sum in the walls
-/// but spans that sum over min(`parallel`, its pieces): the CORES census `units` of its last run, `parallel` unknown
-/// (gen3 bad3f257c01a: priced at its serial sum, a part of one split module expected 470 s and ran 120 s on the 1.0
-/// node, and every node's keeper speed read 2-4x its real one).
 pub fn expected_part_wall(
     modules: &[String],
     walls: &Walls,
@@ -88,8 +65,6 @@ pub fn expected_part_wall(
     expected_wall(longest, seen.iter().sum(), seen.len(), modules.len() - seen.len(), parallel)
 }
 
-/// gen3 width_asked: `width`, raised to `cores_min` (a least above the width runs that many at once); 0 never happens
-/// here, since every pass's conf carries the width.
 pub fn width_asked(conf: &Conf) -> i64 {
     if conf.width == 0 {
         0
@@ -98,8 +73,6 @@ pub fn width_asked(conf: &Conf) -> i64 {
     }
 }
 
-/// gen3 parallel_asked: how many of a job's `n` modules run at once: 1 alone, the width when it splits a module, else
-/// min(width, n).
 pub fn parallel_asked(conf: &Conf, n: usize, alone: bool, split: bool) -> i64 {
     if alone {
         return 1;
@@ -112,9 +85,6 @@ pub fn parallel_asked(conf: &Conf, n: usize, alone: bool, split: bool) -> i64 {
     }
 }
 
-/// gen3 split_of with the push rung's shard_names: each of `modules` the walls saw take longer than
-/// `module_wall_budget_s` in one process (none another module of the job lies under), and each deeper name the walls
-/// call that slow under one of them. Empty alone, with no budget, or with no walls.
 pub fn split_of(modules: &[String], walls: Option<&Walls>, conf: &Conf, alone: bool) -> BTreeSet<String> {
     let budget = conf.module_wall_budget_s;
     let Some(walls) = walls.filter(|w| !w.is_empty() && !alone && budget > 0.0) else {
@@ -130,7 +100,6 @@ pub fn split_of(modules: &[String], walls: Option<&Walls>, conf: &Conf, alone: b
     out
 }
 
-/// gen3 cores_asked: a job alone asks `confirm_cores`; otherwise the width its pieces can use.
 pub fn cores_asked(conf: &Conf, n: usize, alone: bool, split: bool) -> i64 {
     if alone {
         return conf.confirm_cores;
@@ -143,13 +112,10 @@ pub fn cores_asked(conf: &Conf, n: usize, alone: bool, split: bool) -> i64 {
     }
 }
 
-/// gen3 census_rate: a CORES row's measured rate, or None.
 pub fn census_rate(row: Option<&Value>) -> Option<f64> {
     row.and_then(|r| r.get("rate")).filter(|r| !r.is_boolean()).and_then(Value::as_f64).filter(|r| *r >= 0.0)
 }
 
-/// gen3 use_ask: the cores a part's modules were measured to keep busy, weighted by their walls, times the processes it
-/// runs at once, times `cores_headroom`, rounded up; None (the width ask stands) while any module is unmeasured.
 pub fn use_ask(
     conf: &Conf,
     modules: &[String],
@@ -178,7 +144,6 @@ pub fn use_ask(
     Some((raw.ceil() as i64).max(1))
 }
 
-/// gen3 cores_words: `fab test --cores`'s word, `MIN:MAX` when the job runs modules side by side with a least.
 pub fn cores_words(conf: &Conf, n: usize, alone: bool, split: bool, keep_floor: bool, need: Option<i64>) -> String {
     let mut most = cores_asked(conf, n, alone, split);
     let floor = conf.cores_min;
@@ -200,7 +165,6 @@ pub fn cores_words(conf: &Conf, n: usize, alone: bool, split: bool, keep_floor: 
     }
 }
 
-/// gen3 heavy_modules: measured modules that can exceed `heavy_alone_s` at the slowest speed the pass read.
 pub fn heavy_modules(modules: &[String], walls: Option<&Walls>, conf: &Conf, speeds: Option<&Speeds>) -> BTreeSet<String> {
     let mut limit = conf.heavy_alone_s;
     let Some(walls) = walls.filter(|w| !w.is_empty() && limit != 0.0) else { return BTreeSet::new() };
@@ -214,7 +178,6 @@ pub fn heavy_modules(modules: &[String], walls: Option<&Walls>, conf: &Conf, spe
     modules.iter().filter(|m| walls.get(*m).is_some_and(|w| limit < *w && w.is_finite())).cloned().collect()
 }
 
-/// gen3 pushtests.quiet_words: `--quiet-node` when any of `modules` is (or lies under) a FLEET_TEST_QUIET module.
 pub fn quiet_words(modules: &[String], quiet: &BTreeSet<String>) -> Vec<String> {
     let hit = modules.iter().any(|name| quiet.iter().any(|q| name == q || name.starts_with(&format!("{q}."))));
     if hit {
@@ -224,7 +187,6 @@ pub fn quiet_words(modules: &[String], quiet: &BTreeSet<String>) -> Vec<String> 
     }
 }
 
-/// gen3's fabd serves words: the `--serves NAME=VALUE` pairs, in SERVES order.
 pub fn serves_words(serves: &BTreeMap<&str, String>) -> Vec<String> {
     SERVES
         .iter()
@@ -268,7 +230,6 @@ fn round_even(x: f64) -> i64 {
     }
 }
 
-/// One keeper part's ask (gen3 job_argv's arguments).
 #[derive(Clone, Debug, Default)]
 pub struct Ask<'a> {
     /// `--require KIND=VALUE` needs its modules declare.
@@ -292,7 +253,6 @@ pub struct Ask<'a> {
     pub strict: Option<bool>,
     /// The pass's recorded caller exclusions; None reads the environment's now (`env_exclusions`).
     pub caller_exclusions: Option<&'a [String]>,
-    /// gen3 exclusions_now: FAB_EXCLUDE_HOSTS as this process holds it.
     pub env_exclusions: &'a [String],
     pub confirm_watchdog: bool,
     /// The CORES census ({module: {rate, units}}) the pass recorded.
@@ -304,13 +264,6 @@ pub struct Ask<'a> {
     pub speeds: Option<&'a Speeds>,
 }
 
-/// gen3 job_argv: the `fab test` words of one part. A read of the tree that fails is Unread (Err), never a guessed request.
-///
-/// The modules whose run builds Rust (`tree.rust_reaching`) are read only where the answer changes the request (gen3
-/// be925ca7f8d0: a proof's tree may hold no git to read): a split module among them is named `rust` in the body, whose
-/// runner builds one of its pieces first, alone on the whole grant (79424e529161); a part holding one keeps the width ask
-/// and declares no re-place multiple, since its walls hold none of the build and a move restarts it cold (79424e529161);
-/// and a job running alone leases a warm target and asks the width (9ef096218ecd).
 pub fn request(ask: &Ask<'_>, conf: &Conf, tree: &dyn TreeRead) -> Result<Vec<String>, String> {
     let modules = ask.modules;
     let runner = tree.runner(&conf.module_runner);
@@ -451,8 +404,6 @@ pub fn request(ask: &Ask<'_>, conf: &Conf, tree: &dyn TreeRead) -> Result<Vec<St
     Ok(argv)
 }
 
-/// gen3 request_words: the words fabd hashes, every word but the unhashed flags (with their values), the unhashed
-/// environment, `env` and the client, up to `--`, then the whole command.
 pub fn request_words(argv: &[String]) -> Vec<String> {
     let mut out = Vec::new();
     let mut i = 0;
@@ -478,7 +429,6 @@ fn digest(text: &str, chars: usize) -> String {
     hex_encode(&sha256(&[text.as_bytes()]))[..chars].to_owned()
 }
 
-/// gen3 job_key: a part's place in its pass's plan, `keeper-TAG-SHA12-NEEDS-DIGEST`.
 pub fn job_key(tag: &str, sha: &str, needs: &[String], modules: &[String], exists: &[String], placement: &Value) -> String {
     let words = if needs.is_empty() { "plain".to_owned() } else { needs.iter().map(|n| n.replace('=', "-")).collect::<Vec<_>>().join("-") };
     let mut sorted: Vec<&String> = exists.iter().collect();
@@ -488,15 +438,10 @@ pub fn job_key(tag: &str, sha: &str, needs: &[String], modules: &[String], exist
     format!("keeper-{tag}-{sha12}-{words}-{}", digest(&body, 16))
 }
 
-/// gen3 request_key: the plan key and a digest of the whole request.
 pub fn request_key(base: &str, argv: &[String]) -> String {
     format!("{base}-{}", digest(&dumps_value(&json!(["request-v1", request_words(argv)]), None, false), 12))
 }
 
-/// gen3 judge_once's second request for a part whose job ended without a reading: the same words under a key of their own
-/// (fabd answers a repeated key with the job it already has), its ordinal named from the second on. The key grows from
-/// the part's recorded one, so a resumed pass finds its own retry. `off` is a node the job died on: it joins the hard
-/// exclusions. None for a part pinned to a host: gen3 never moves one.
 pub(crate) fn retry_argv(argv: &[String], word: &str, n: i64, off: Option<&str>) -> Option<Vec<String>> {
     let mut argv = argv.to_vec();
     let end = argv.iter().position(|w| w == "--").unwrap_or(argv.len());
@@ -523,7 +468,6 @@ pub(crate) fn retry_argv(argv: &[String], word: &str, n: i64, off: Option<&str>)
     Some(argv)
 }
 
-/// gen3 land/keeper.py CustodyBroken: a pending pass's recorded plan is no longer the request's plan.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct CustodyBroken;
 
@@ -535,11 +479,6 @@ impl std::fmt::Display for CustodyBroken {
 
 impl std::error::Error for CustodyBroken {}
 
-/// gen3 land/keeper.py recorded_keys: a pending pass resumes its recorded keys word for word — a recorded key is
-/// the plan key itself or its digest form `<plan key>-<digest>` (gen3's `key != base and key.rsplit("-", 1)[0] != base`).
-/// A record of other jobs' plans (or of another count) is refused CustodyBroken and leaves the pass, as gen3's
-/// `del custody["plans"][tag]`; gen3 re-plans through kept_parts on a mismatch, gen5 keeps no kept_parts, so it refuses.
-/// No record: the pass plans fresh.
 pub(crate) fn recorded_keys(
     plans: &mut BTreeMap<String, Vec<String>>,
     tag: &str,
@@ -560,7 +499,6 @@ pub(crate) fn recorded_keys(
     Err(CustodyBroken)
 }
 
-/// gen3 selectable: the red ids of `module` a runner can name one by one, or None (the whole module runs).
 pub fn selectable(module: &str, ids: &[String]) -> Option<Vec<String>> {
     let ids: BTreeSet<&String> = ids.iter().collect();
     if ids.is_empty() {
@@ -578,7 +516,6 @@ pub fn selectable(module: &str, ids: &[String]) -> Option<Vec<String>> {
     Some(ids.into_iter().cloned().collect())
 }
 
-/// One planned part: (needs, pinned host, excluded hosts, its name in the plan); gen3 judge_once's plan key.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Part {
     pub needs: Vec<String>,
@@ -587,8 +524,6 @@ pub struct Part {
     pub one: String,
 }
 
-/// gen3 judge_once's plan: the parts `groups` packs into, sorted, with each part's tier exclusions and the modules no
-/// host was named for.
 #[derive(Clone, Debug, Default)]
 pub struct Planned {
     pub parts: Vec<(Part, Vec<String>)>,
@@ -596,7 +531,6 @@ pub struct Planned {
     pub missing: Vec<String>,
 }
 
-/// What a pass hands its plan (gen3 judge_once's keyword arguments).
 #[derive(Clone, Debug, Default)]
 pub struct PassAsk<'a> {
     pub top: &'a str,
@@ -626,8 +560,6 @@ impl PassAsk<'_> {
     }
 }
 
-/// gen3 judge_once plan(): each need group cut into shares (a heavy module alone, the Rust-leasing modules, the quiet
-/// modules, the rest), each share's parts sized for the slots they are expected to take and kept to their tier.
 pub fn plan(groups: &[(Vec<String>, Vec<String>)], pass: &PassAsk<'_>, conf: &Conf, tree: &dyn TreeRead) -> Result<Planned, String> {
     let ambient = pass.ambient();
     let quiet_slots: Option<Vec<(String, f64)>> =
@@ -776,9 +708,6 @@ fn build_part_requests(
     Ok(out)
 }
 
-/// gen3 judge_once's requests with pending-pass key custody: resumes `plans[pass.tag]` word for word
-/// (bare plan key or `<plan key>-<digest>`) via [`recorded_keys`], records fresh keys when none is
-/// stored, and refuses [`CustodyBroken`] (removing the broken tag) on a plan mismatch.
 pub(crate) fn part_requests_with_custody(
     groups: &[(Vec<String>, Vec<String>)],
     pass: &PassAsk<'_>,
@@ -807,17 +736,10 @@ pub(crate) fn part_requests_with_custody(
     Ok(pairs.into_iter().map(|(_, req)| req).collect())
 }
 
-/// gen3 judge_once's requests (a fresh plan, no custody): each planned part's `job_argv` under its `request_key`.
 pub fn part_requests(groups: &[(Vec<String>, Vec<String>)], pass: &PassAsk<'_>, conf: &Conf, tree: &dyn TreeRead) -> Result<Vec<PartRequest>, String> {
     part_requests_with_custody(groups, pass, conf, tree, None)
 }
 
-/// gen3 judge_once's host evidence: why a part's reading does not count, or None when it does. A reading binds to the
-/// hosts a part may not run on, its modules' own exclusions and the caller's; a tier's exclusion only sized the part and
-/// is no evidence (gen3 94450cd21541: a 147-module part sized for the slow tier ran on a 0.55 node past its patience,
-/// read all 147 green, and each was read unread as a host mismatch).
-/// `part` is the plan's entry, whose `excluded` also holds its tier's nodes; only `exclude` (each module's own) and
-/// `ambient` (the caller's) bind the reading.
 pub fn host_evidence(
     node: Option<&str>,
     part: &Part,
@@ -843,8 +765,6 @@ pub fn host_evidence(
     })
 }
 
-/// gen3 reread_unread's choice: the unread modules whose job natively ended having run (`ran_unread`), less every module
-/// of a placement fabd refused, as their need groups hold them; None when nothing is to be read again.
 pub fn reread_groups(
     groups: &[(Vec<String>, Vec<String>)],
     unread: &[String],
@@ -864,9 +784,6 @@ pub fn reread_groups(
     )
 }
 
-/// gen3 reread_unread's requests: the second reading packed into parts as the first wave is, with the pass's own walls
-/// and slots, so each part declares its expected wall, its tier and the speeds fabd moves it by (gen3 94450cd21541: 147
-/// modules re-read as one 4-core job with no expected wall took a 0.35 node 1460 s, the pass's last 25 min).
 pub fn reread_requests(
     groups: &[(Vec<String>, Vec<String>)],
     unread: &[String],
@@ -881,9 +798,6 @@ pub fn reread_requests(
     part_requests(&mine, &again, conf, tree)
 }
 
-/// gen3 part_sample: one completed part's throughput sample {node, expect_s, wall_s, at}, or None: a part that declared
-/// an expected wall (no quiet node, no host pin, no confirm) whose body reported its run wall on a named node. `expect_s`
-/// is priced again from the pass's walls and census, as the part was declared (gen3 bad3f257c01a), never read back.
 pub fn part_sample(argv: &[String], result: &Value, node: Option<&str>, walls: &Walls, at: f64, census: Option<&Map<String, Value>>) -> Option<Value> {
     let head = &argv[..argv.iter().position(|w| w == "--").unwrap_or(0)];
     if head.iter().any(|w| w == QUIET_NODE_FLAG) || !head.iter().any(|w| w.starts_with("FAB_EXPECT_S=")) {
@@ -937,10 +851,6 @@ mod hardening_w3_tests {
 
 #[cfg(test)]
 mod teeth {
-    //! `recorded_keys` teeth: gen3 hotfix 3e9ac36f688b (land/keeper.py recorded_keys — a pending pass resumes its
-    //! recorded keys word for word; a plan for other jobs refuses CustodyBroken). Folded in from
-    //! `tests/gen3_hotfix_3e9ac36f688b.rs` when `recorded_keys` went crate-internal for the reach law; the assertions
-    //! and the gen3 pins are unchanged.
 
     use super::{part_requests, recorded_keys, Conf, CustodyBroken, GUARDED, PassAsk, TreeRead};
     use std::collections::{BTreeMap, BTreeSet};
@@ -987,10 +897,6 @@ mod teeth {
         (reqs[0].key.clone(), reqs[0].argv.clone())
     }
 
-    /// gen3 test_trunk_keeper_b.py's recorded_keys: a pending pass resumes its recorded keys word for word — the bare
-    /// plan key or the digest-form key its request made — while a plan recorded for other jobs refuses CustodyBroken
-    /// and leaves no record behind. gen3 re-plans through kept_parts on a mismatch; gen5's keeper keeps no kept_parts,
-    /// so a mismatch refuses instead of re-planning (the case's third arm).
     #[test]
     fn a_pending_pass_resumes_its_recorded_keys_and_a_plan_for_other_jobs_refuses() {
         let conf = Conf::default();

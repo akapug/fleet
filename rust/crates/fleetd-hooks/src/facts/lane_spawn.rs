@@ -1,12 +1,3 @@
-//! `lane.spawn_lines` (gen3 fleetd-rulehost `laneledger.rs` `spawn_lines`, hotfix fd5eb1d97dca): the capacity-note
-//! spawn lines, weighed on the call path against the lane view the resident publishes off it
-//! (`<global>/.state/native-lane-spawn.json`, duty 8's `lane_spawn` tick — gen3 `laneledger.spawn_view` over
-//! `native-lane-spawn.json`). The view carries each known seat's exception line and its live lanes' line heads and
-//! subjects; the overlap with THIS call's brief is the only part that needs the call, so it is computed here.
-//!
-//! The note is ADVICE, never a hold: a view that does not read — none published, stale, malformed, or no row for this
-//! seat — skips the lane lines (`[]`), as gen3 counted `(advisory-skip)/capacity-note/lane.spawn_lines:<why>`; it never
-//! defers the rule and never refuses the call.
 
 use std::collections::BTreeSet;
 
@@ -20,7 +11,6 @@ pub(crate) static READERS: &[(&str, LiveReader)] = &[("lane.spawn_lines", read_l
 /// `laneledger.NOTE_TAIL`: how every overlap line ends, after its reason.
 const NOTE_TAIL: &str = ". A note, not a refusal: check it is not a duplicate before it spawns.";
 
-/// `lane_ledger.overlap_stopwords`' catalog default (gen3 `laneledger.STOPWORDS`).
 const STOPWORDS: &[&str] = &[
     "the", "and", "for", "with", "from", "into", "fleet", "fix", "fixes", "add", "adds", "make", "one", "its", "not", "new",
     "old", "lane", "lanes", "build", "builder", "port", "test", "tests", "read", "when", "that", "this", "seat", "seats",
@@ -164,7 +154,6 @@ fn read_view(ctx: &LiveFactContext) -> Option<Map<String, Value>> {
     }
     let at = doc.get("at").and_then(Value::as_f64)?;
     let max_age = doc.get("max_age_s").and_then(Value::as_f64).filter(|n| *n >= 0.0)?;
-    // Fresh by `at + max_age_s`, never from the future (gen3 `capacity_note_facts::snapshot`).
     let age = ctx.now_epoch - at;
     if age < 0.0 || age > max_age {
         return None;

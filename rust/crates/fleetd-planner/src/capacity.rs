@@ -1,28 +1,4 @@
 //! The capacity model: who may run how many lanes, and from what.
-//!
-//! ONE resolver (`Inputs::door`, gen3 fleetd/hooks/rungs/subagent_cap.py `door_cap` over `qualification_limit_and_source`)
-//! answers the cap the spawn door judges a seat at and the bracket its refusal names. Every surface renders it: the door's
-//! facts (`facts`, read by the kept TS rule subagent_cap.ts through the resident's held table), `fleet capacity board`'s cap
-//! column and `fleet capacity set`'s last line. Gen3 had three readers of one number, and on 12-03 they said 8, "8
-//! authorized" and 4 in one minute; here they are one function.
-//!
-//! The door, in gen3's order:
-//! 1. family custody must read unless the seat's own word stands; otherwise FamilyUnknown means an unread cap;
-//! 2. a declared qualification (the seat's own word, else its family share; gen3 `declared_width`) is the width: 0 or 1
-//!    permits no child; `capacity.one_ceiling` bounds it by a proved share; a standing family word caps it unless the
-//!    seat's own word stands;
-//! 3. an undeclared seat is unmeasured and judged at its authorization (`Inputs::limit`, gen3 `limit_and_source`): its
-//!    share capped by a family word, the pool word, its family's catalog card, the family word, the provider words, else
-//!    subagent_cap.default; bounded the same way by a proved share.
-//!
-//! A layer that cannot read makes the answer a `Raised` with gen3's exception name and text: never a number, and never
-//! the next layer's number in its place.
-//!
-//! A seat's own word stands over its family share, except in priority mode: a non-top split seat's priority share caps it
-//! (gen3 familylanes `priority_cap`, subagent_cap `limit_and_source` and `declared_width`).
-//!
-//! Owed here (named in docs/duty10-planner.md): the S5 measured width, a measured pool qualification, gen3's share source
-//! words (familylanes `share_of`), and walls lowering a limit.
 
 use crate::board::LiveReader;
 use crate::clock::Clock;
@@ -43,7 +19,6 @@ pub enum Limit {
 }
 
 impl Limit {
-    /// A gen3 count: -1 (or any negative) is uncapped, as `_word_cap` reads -1.
     fn of(n: i64) -> Limit {
         if n < 0 {
             Limit::Uncapped
@@ -52,7 +27,6 @@ impl Limit {
         }
     }
 
-    /// The count as gen3's facts carry it: a number, or null for uncapped or unread.
     pub fn json(&self) -> Value {
         match self {
             Limit::Lanes(n) => json!(n),
@@ -86,9 +60,6 @@ impl Cap {
     }
 }
 
-/// What a reader raised where gen3's raises: the exception's name (FamilyUnknown for no family custody, OSError for a file
-/// that did not read) and its text. The door's facts carry it as `{raised, text}`, which the kept TS rule says as an
-/// unread cap (a note, never a refusal).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Raised {
     pub kind: &'static str,
@@ -105,9 +76,6 @@ impl Raised {
     }
 }
 
-/// The door's answer for one seat (gen3 subagent_cap.py `qualification_limit_and_source` with `door_cap`): the cap it
-/// judges at, the bracket its refusal names, the binding share's source when the share is what binds, and the evidence the
-/// kept TS rule reads (`subagent_cap.qualification`).
 #[derive(Clone, Debug, PartialEq)]
 pub struct Door {
     pub cap: Limit,
@@ -116,7 +84,6 @@ pub struct Door {
     /// `{qualified, qualification: {basis, why, ...}, one_ceiling, family_word?, share_bound?, ceiling_word?,
     /// ceiling_until?, ...}`.
     pub evidence: Value,
-    /// The authorization (gen3 `limit_and_source`) an unmeasured seat is judged at, as the `subagent_cap.limit` fact.
     pub limit: Result<Cap, Raised>,
 }
 
@@ -150,18 +117,23 @@ impl Bound {
     }
 }
 
-/// What gen3's qualification says of a seat no declaration and no measured pool covers (capacity.qualified over gen3's
-/// `unknown` pool answer). Gen5 has no pool measurement yet (the pace module), so every undeclared seat reads it.
 const UNMEASURED: &str = "pool measurement UNKNOWN; no fallback: an unread meter is never room";
 
-/// The key a family budget share is declared under (gen3 familylanes.KEY).
+/// When each `subagent_cap.by_family` word was written, and by whom why, from the settings ledger beside the overrides
+/// (`settings::LEDGER`, read whole and then only what is appended: crate::reading `fold_appended`). A ledger that does not
+/// read leaves every word's age unread, said nowhere: the words still stand as written.
+fn word_history(root: &Path) -> words::WordHistory {
+    static CACHE: OnceLock<Mutex<Vec<crate::reading::LineCursor<words::WordHistory>>>> = OnceLock::new();
+    let path = root.join(crate::settings::LEDGER);
+    crate::reading::fold_appended(CACHE.get_or_init(Default::default), &path, WORDS_KEY, &mut |hist, _, line| {
+        if let Ok(row) = fleetd_infra::json::decode::<Value>(line) {
+            words::fold_history(hist, &row, WORDS_KEY);
+        }
+    }).ok().flatten().map(|(h, _)| h).unwrap_or_default()
+}
+
 const LANES_KEY: &str = "subagent_cap.family_lanes";
 const WORDS_KEY: &str = "subagent_cap.by_family";
-/// The probe's hard ceiling over a seat's width (task/13679): `seat=N` or `family=N` words the capacity probe writes
-/// while its 5-hour rule holds (`premise=capacity-rule-<name>`), each ending by itself at the reset it was judged by
-/// (`valid_until` an instant, words.rs `ceilings`) and removed sooner when the reading clears or does not read. Unlike a family word in
-/// [`WORDS_KEY`], a ceiling applies even over a seat's own word: the door takes the smaller, and the person's word is
-/// never edited, so it counts again by itself when the ceiling goes.
 pub const CEILING_KEY: &str = "subagent_cap.ceiling";
 
 /// A seat's share of its family's budget.
@@ -170,14 +142,10 @@ pub struct Share {
     pub lanes: u64,
     pub family: String,
     pub source: String,
-    /// `override=<who>` on the active family budget, when present (gen3 familylanes `override_of`).
     pub override_by: Option<String>,
-    /// A non-top split seat's share in priority mode, which caps its own word (gen3 familylanes `priority_cap`): its source.
     pub priority: Option<String>,
 }
 
-/// The family budget share that IS the door's cap (gen3 capboard `_cap_share`): its source, its `override=` and whether
-/// it bound the seat's own word.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CapShare {
     pub source: String,
@@ -185,7 +153,6 @@ pub struct CapShare {
     pub binds: bool,
 }
 
-/// One seat as the register records it (gen3 `<fleet global>/seats/<seat>.json`; duty 2 owns it, this is its read).
 #[derive(Clone, Debug)]
 pub struct Seat {
     pub name: String,
@@ -198,7 +165,6 @@ pub struct Seat {
 }
 
 impl Seat {
-    /// A seat the register holds no record for (gen3 capboard.roster_seats reads `{}`): its family is UNKNOWN.
     pub fn unrecorded(name: &str) -> Seat {
         Seat { name: name.to_owned(), family: Err(format!("family UNKNOWN for {name}: the register holds no record for it")),
                project: None, gone: None, record: None }
@@ -221,7 +187,6 @@ pub struct Inputs {
     /// rows carry it, so the spawn guard sees which other-family seat with room is really live. None is a front that
     /// bound no reader, and each row says so.
     pub verdicts: Option<LiveReader>,
-    /// The family-lanes derivation's record (familylanes.rs, gen3 family-lanes-derived.json); {} is the typed words alone.
     pub derived: Map<String, Value>,
     /// Which split seats spend now (familylanes.rs `Activity`); None reads every seat unread.
     pub activity: Option<crate::familylanes::Activity>,
@@ -248,10 +213,6 @@ impl Inputs {
 
     pub(crate) fn load_with_shared(root: &Path, now: f64) -> (Inputs, Option<SharedRoundReads>) {
         let settings = Settings::load(root);
-        // Settings that do not read leave every record this answer would find through them unread, naming why: the
-        // register and the catalog live where the settings say, so a read under the defaults would be a guess (gen3 reads
-        // an unreadable settings.json as no overrides, fleetd/hooks/settings.py:57-65; docs/divergences-pending.md
-        // capacity:unread-record-is-unknown).
         let mut shared = None;
         let (clock, register, catalog, pool_words, agy_room) = match &settings {
             Ok(s) => {
@@ -272,7 +233,7 @@ impl Inputs {
                 shared = Some(SharedRoundReads { published_pools: published, publication_stale, agy_doc });
                 (
                     Clock::new(now, Path::new(&s.text("clock.zoneinfo_dir")), &s.text("clock.zone")),
-                    read_register_with_gen5(root, s),
+                    read_register_with_current(root, s),
                     read_catalog(&s.path(root, "planner.catalog_file")),
                     pool_words,
                     agy_room,
@@ -285,8 +246,14 @@ impl Inputs {
         };
         let credit = settings.as_ref().map_or_else(|_| crate::apicredit::Credit::default(), |s| crate::apicredit::Credit::load(root, s, now));
         let mut inputs = Inputs::new(clock, settings, register, catalog).with_credit(credit).with_agy_room(agy_room);
-        sanitize_register(&mut inputs.register, &inputs.settings, &pool_words);
-        // Off, the typed words stand at this shared reader too (gen3 derivation_on: a stored record never keeps enforcing).
+        // Each width word with its write (the settings ledger): of two words of one name the newer stands, and the door and
+        // the board say each binding word's age and because, so a stale word reads as stale.
+        if let Ok(s) = &inputs.settings {
+            inputs.words = words::cap_words_aged(&s.words(WORDS_KEY), &inputs.clock, &word_history(root));
+        }
+        if let (Ok(seats), Ok(s)) = (&mut inputs.register, &inputs.settings) {
+            sanitize_register(seats, s, &pool_words);
+        }
         if inputs.settings.as_ref().is_ok_and(crate::familylanes::derivation_on) {
             inputs.derived = crate::familylanes::derived_record(root);
         }
@@ -300,8 +267,9 @@ impl Inputs {
         mut register: Result<BTreeMap<String, Seat>, String>,
         catalog: Result<BTreeMap<String, Option<i64>>, String>,
     ) -> Inputs {
-        let pool_words = settings.as_ref().map_or_else(|_| Vec::new(), |s| pool_name_words(s, &[]));
-        sanitize_register(&mut register, &settings, &pool_words);
+        if let (Ok(seats), Ok(s)) = (&mut register, &settings) {
+            check_recorded_families(seats, s);
+        }
         // No settings read, no word and no budget: each answer that needs one says the settings did not read.
         let (words, ceilings, budgets) = match &settings {
             Ok(s) => (words::cap_words(&s.words(WORDS_KEY), &clock), words::ceilings(&s.words(CEILING_KEY), &clock),
@@ -351,7 +319,11 @@ impl Inputs {
         self.credit.gate(seat, self.seat_family(seat).ok().as_deref())
     }
 
-    /// These inputs with `activity` read: a budget concentrates on the split seats spending it (gen3 familylanes `_idle`).
+    /// Expiring API credit unlocked for drain for `seat` (its own key, else its family's), or `None` when not draining.
+    pub fn credit_drain_usd(&self, seat: &str) -> Option<f64> {
+        self.credit.drain_usd(seat, self.seat_family(seat).ok().as_deref())
+    }
+
     pub fn with_activity(mut self, activity: crate::familylanes::Activity) -> Inputs {
         self.activity = Some(activity);
         self.shares = self.compute_shares();
@@ -369,8 +341,6 @@ impl Inputs {
             .min_by(f64::total_cmp)
     }
 
-    /// Each active budget's members (its split, then every register seat of its family at weight 1, less the seats the
-    /// register proves gone), shared by largest remainder (gen3 familylanes `_budgets`).
     fn compute_shares(&self) -> BTreeMap<String, Share> {
         let mut out = BTreeMap::new();
         for (_, f) in self.fams() {
@@ -436,8 +406,6 @@ impl Inputs {
         self.shares.get(seat)
     }
 
-    /// The family share that IS the door's cap for `seat` (gen3 capboard `_cap_share`): None when no share names the
-    /// seat or the door enforces something else.
     pub fn cap_share(&self, seat: &str, door: &Door) -> Option<CapShare> {
         let sh = self.share(seat)?;
         let binds = door.binds.is_some();
@@ -451,7 +419,6 @@ impl Inputs {
         })
     }
 
-    /// The seat's family custody (gen3 subagent_cap `_family`): its record's family, or FamilyUnknown with gen3's words.
     pub fn family_of(&self, seat: &str) -> Result<String, Raised> {
         self.seat_family(seat)
     }
@@ -477,23 +444,22 @@ impl Inputs {
         }
     }
 
-    /// The seat's own standing word's count (gen3 `_word_cap`), or None.
     fn own_word(&self, seat: &str) -> Option<i64> {
         self.words.get(seat).and_then(CapWord::standing)
     }
 
-    /// gen3 familylanes `priority_cap` over the seat's own word `own`: (lanes, source) when a non-top seat's priority share
-    /// is below the word (or the word is uncapped), else None.
     fn priority_cap(&self, seat: &str, own: i64) -> Option<(u64, String)> {
         let sh = self.share(seat)?;
         let said = sh.priority.as_ref().filter(|_| own < 0 || (sh.lanes as i64) < own)?;
         Some((sh.lanes, format!("{said} caps seat word {seat}={own}")))
     }
 
-    /// The lowest standing word over the seat's family and the budget whose split names it (gen3 subagent_cap
-    /// `family_ceiling` over capwords.family_ceiling): an expired word caps nothing, -1 no ceiling, the seat's own word and
-    /// the pool word are not a family's.
     fn ceiling(&self, seat: &str, family: Option<&str>) -> Option<(u64, String)> {
+        self.ceiling_word(seat, family).map(|(c, w)| (c, format!("family word {}={c}", w.name)))
+    }
+
+    /// [`Self::ceiling`]'s word itself, with its write.
+    fn ceiling_word(&self, seat: &str, family: Option<&str>) -> Option<(u64, &CapWord)> {
         let budget = self.share(seat).map(|s| s.family.as_str());
         [family, budget]
             .into_iter()
@@ -502,12 +468,8 @@ impl Inputs {
             .filter_map(|n| self.words.get(n))
             .filter_map(|w| w.standing().filter(|c| *c >= 0).map(|c| (c as u64, w)))
             .min_by_key(|(c, _)| *c)
-            .map(|(c, w)| (c, format!("family word {}={c}", w.name)))
     }
 
-    /// The lowest standing hard ceiling over `seat` or its family (task/13679, [`CEILING_KEY`]), when it is under `cap`: its
-    /// count, how a source names it, and when it ends. A ceiling is the probe's, not a person's width: it bounds the standing
-    /// word and never rewrites it, so the person's count answers again by itself the moment the ceiling ends.
     fn ceiling_under(&self, seat: &str, family: Option<&str>, cap: &Limit) -> Option<Bound> {
         std::iter::once(seat)
             .chain(family)
@@ -518,10 +480,6 @@ impl Inputs {
             .map(|(n, w)| Bound { lanes: n, said: format!("ceiling {}={n}", w.name), until: w.ends.map(crate::clock::utc_stamp) })
     }
 
-    /// The authorization (gen3 subagent_cap `limit_and_source`): the seat's own word, else its family share capped by a
-    /// standing family word, else (custody must read) the pool word, its family's catalog card, the family word, the
-    /// provider words, and the default lane cap. Sources are gen3's words (`seat word <seat>=`, ...). A hard ceiling bounds
-    /// it here, for every reader of it: the spawn rule judges an unmeasured seat at this answer, not at the door's.
     pub fn limit(&self, seat: &str) -> Result<Cap, Raised> {
         self.bounded_limit(seat).map(|(cap, _)| cap)
     }
@@ -631,11 +589,6 @@ impl Inputs {
         })
     }
 
-    /// The width a seat's own by_family word stands for at the spawn door (gen3 subagent_cap `declared_width`): a plain
-    /// count is itself, and -1 (uncapped) declares `subagent_cap.declared_uncapped_width` when no pool meter reads (gen5
-    /// has none). THE one reading of an uncapped word: the door's qualification and `capacity set`'s answer both call it,
-    /// so the verb never says "uncapped" where the door admits at a width (task/13666). None when the declared width
-    /// setting does not read as a count.
     pub fn word_width(&self, s: &Settings, n: i64) -> Option<u64> {
         if n < 0 {
             s.get("subagent_cap.declared_uncapped_width").as_u64()
@@ -644,8 +597,6 @@ impl Inputs {
         }
     }
 
-    /// The seat's declared plan qualification (gen3 subagent_cap `declared_width`): its own word, else its family share,
-    /// as gen3's qualification dict; None when neither declares it. -1 declares subagent_cap.declared_uncapped_width.
     fn declared(&self, s: &Settings, seat: &str, family: Option<&str>) -> Option<(u64, Value)> {
         let plan = |count: u64, pool: &str, source: String, why: &str| {
             json!({"basis": "plan", "count": count, "seat": seat, "family": family, "pool_id": format!("setting:{pool}"),
@@ -678,12 +629,6 @@ impl Inputs {
         }
     }
 
-    /// THE resolver: the door's answer for `seat` (gen3 `door_cap` over `qualification_limit_and_source`). A declared
-    /// qualification of 0 or 1 permits no child; above that the width is the count (no S5 proxy evidence in gen5 yet).
-    /// With `capacity.one_ceiling` on, a proved share bounds the width; a standing family word caps it unless the seat's own
-    /// word stands. An undeclared seat is unmeasured and judged at its authorization (`limit`), bounded the same way.
-    /// A seat whose API-credit key is gated (crate::apicredit) answers 0 lanes whatever its width, the reason in its source
-    /// and its evidence's `api_credit`.
     pub fn door(&self, seat: &str) -> Result<Door, Raised> {
         let mut door = self.width_door(seat)?;
         if let Some(why) = self.credit_gate(seat) {
@@ -702,11 +647,6 @@ impl Inputs {
             .settings
             .as_ref()
             .map_err(|why| Raised::os(format!("the settings did not read: {why}")))?;
-        // The seat's own word is keyed by its name, so reading it needs no family custody (gen3 subagent_cap
-        // `limit_and_source` reads it first; gen3 cli_capacity_board.rs `door_cap_bound` takes the family as optional).
-        // A proxy seat's register family is its own name, which the record-family refusal rightly rejects
-        // (`family_names_the_seat`), so the door must not hang the owner's word for it on that custody (12-14: both
-        // OpenCode Go proxy seats on the hub, worded 6 and 0, read "cap unread"). Every other layer still requires custody.
         let family = match self.seat_family(seat) {
             Ok(f) => Some(f),
             Err(_) if self.own_word(seat).is_some() => None,
@@ -720,8 +660,6 @@ impl Inputs {
         };
         let Some((count, q)) = self.declared(s, seat, family.as_deref()) else {
             let q = json!({"basis": "unmeasured", "source": null, "why": UNMEASURED});
-            // An authorization that did not read leaves the door UNKNOWN with its reason (gen3 `door_cap` raises it); the
-            // qualification itself still read as unmeasured, which is what the fact says.
             let (cap, source, binds) = match &limit {
                 Ok(a) => {
                     let (cap, said, binds) = bind_share(a.limit.clone(), a.source.clone(), share);
@@ -730,8 +668,6 @@ impl Inputs {
                 Err(raised) => (Limit::Unknown, raised.text.clone(), None),
             };
             let mut evidence = json!({"qualified": null, "qualification": q, "one_ceiling": one_ceiling});
-            // Gen3's unmeasured evidence names a standing family word over an unread width (`_worded`: an unread width
-            // takes the word), unless the seat's own word stands.
             if let (None, Some((_, said))) = (self.own_word(seat), self.ceiling(seat, family.as_deref())) {
                 evidence["family_word"] = json!(said);
             }
@@ -747,15 +683,31 @@ impl Inputs {
                 limit,
             });
         };
-        let width = if count <= 1 { 0 } else { count };
+        let width = count;
         let (mut cap, _, binds) = bind_share(Limit::Lanes(width), String::new(), share);
         let mut evidence = json!({"qualified": count, "qualification": q.clone(), "cap": null, "one_ceiling": one_ceiling,
             "width_evidence": {"width": width, "state": "UNKNOWN", "why": "no seat proxy-log width follower in fleet 0.1 yet"}});
+        let now = self.clock.now;
+        let own = self.words.get(seat).filter(|w| w.standing().is_some());
+        let mut said: Vec<String> = own.and_then(|w| w.said_aged(now)).into_iter().collect();
         let mut source = format!("qualified {count} (plan: {})", q["why"].as_str().unwrap_or_default());
-        let worded = match (self.own_word(seat), self.ceiling(seat, family.as_deref())) {
-            (None, Some((c, said))) if cap.lanes_over(c) => Some((c, said)),
+        // A family word caps the width unless the seat's own word stands, and even then when the family word is the NEWER
+        // write: the owner's later word on the family supersedes an older seat word he never removed (an overburn 12 left
+        // standing under a 2 he set after it).
+        let worded = match (own, self.ceiling_word(seat, family.as_deref())) {
+            (None, Some((c, w))) if cap.lanes_over(c) => Some((c, format!("family word {}={c}", w.name), w.said_aged(now))),
+            (Some(o), Some((c, w))) if cap.lanes_over(c) && o.set_at.zip(w.set_at).is_some_and(|(a, b)| b > a) => {
+                Some((c, format!("family word {}={c}, newer than seat word {}={}", w.name, o.name, o.cap.unwrap_or_default()), w.said_aged(now)))
+            }
             _ => None,
         };
+        if let Some((_, _, Some(w))) = &worded {
+            said.push(w.clone());
+        }
+        let worded = worded.map(|(c, s, _)| (c, s));
+        if !said.is_empty() {
+            evidence["qualification"]["words"] = json!(said);
+        }
         if let Some((c, said)) = &worded {
             cap = Limit::Lanes(*c);
             evidence["family_word"] = json!(said);
@@ -766,7 +718,6 @@ impl Inputs {
             evidence["share_bound"] = json!(b);
             source.push_str(&format!("; {b} caps it"));
         }
-        // A hard ceiling bounds every answer, the seat's own word included (task/13679).
         let bound = self.ceiling_under(seat, family.as_deref(), &cap);
         if let Some(b) = &bound {
             cap = Limit::Lanes(b.lanes);
@@ -813,12 +764,8 @@ impl Limit {
     }
 }
 
-/// An unreadable `subagent_cap.default` reads one lane (gen3 subagent_cap.ONE_LANE, owner 11-27 16:41Z: "the default lane
-/// cap is 1").
 const ONE_LANE: u64 = 1;
 
-/// The one ceiling (gen3 subagent_cap `bind_share` over `bounded`): nothing above a proved share, and an uncapped limit
-/// takes it. -> (limit, source, binds): when the share is what lowered it, a source naming it and the share's own source.
 fn bind_share(limit: Limit, source: String, share: Option<&Share>) -> (Limit, String, Option<String>) {
     match share {
         Some(sh) if limit.lanes_over(sh.lanes) => (
@@ -830,10 +777,7 @@ fn bind_share(limit: Limit, source: String, share: Option<&Share>) -> (Limit, St
     }
 }
 
-/// The register the capacity reading uses: gen3's `planner.seats_dir` with duty 2's gen5 records
-/// (`planner.gen5_seats_dir`) read over it, so a seat gen5 alone records is on the board and a seat in both reads its gen5
-/// record. An absent gen5 dir adds nothing; an unreadable one is the whole register's error, as the gen3 dir's is.
-pub fn read_register_with_gen5(root: &Path, s: &Settings) -> Result<BTreeMap<String, Seat>, String> {
+pub fn read_register_with_current(root: &Path, s: &Settings) -> Result<BTreeMap<String, Seat>, String> {
     let mut out = BTreeMap::new();
     for dir in register_dirs(root, s).iter().rev() {
         out.extend(read_register(dir, s)?);
@@ -841,12 +785,10 @@ pub fn read_register_with_gen5(root: &Path, s: &Settings) -> Result<BTreeMap<Str
     Ok(out)
 }
 
-/// The folders the register is in, the one whose record of a seat wins first (gen3 fleetd/seats `record_dirs`): duty 2's
-/// (`planner.gen5_seats_dir`), then gen3's (`planner.seats_dir`); one folder once.
 pub(crate) fn register_dirs(root: &Path, s: &Settings) -> Vec<PathBuf> {
     let base = s.path(root, "planner.seats_dir");
-    let gen5 = Some(s.text("planner.gen5_seats_dir")).filter(|d| !d.is_empty()).map(|d| root.join(d)).filter(|d| !same_dir(&base, d));
-    gen5.into_iter().chain([base]).collect()
+    let current = Some(s.text("planner.current_seats_dir")).filter(|d| !d.is_empty()).map(|d| root.join(d)).filter(|d| !same_dir(&base, d));
+    current.into_iter().chain([base]).collect()
 }
 
 fn same_dir(a: &Path, b: &Path) -> bool {
@@ -953,16 +895,15 @@ fn read_register_doc_cached(path: &Path, now_s: f64) -> Result<Arc<Value>, Strin
 
 /// The register: each `<seat>.json` record's family and project. A record that does not read leaves that seat's family
 /// UNKNOWN; a directory that does not read is the whole register's.
-/// One folder of the two the register is in: a reader of the fleet's seats wants `read_register_with_gen5`.
+/// One folder of the two the register is in: a reader of the fleet's seats wants `read_register_with_current`.
 /// Uses a bounded (1024-entry) stat-validated per-file cache with a 2 s racy-write settle guard so unchanged seat JSON
 /// files are not re-read on every 10 s planner round.
 pub(crate) fn read_register(dir: &Path, s: &Settings) -> Result<BTreeMap<String, Seat>, String> {
-    let now_s = fleetd_infra::time::UtcTimestamp::now().map_or(0.0, fleetd_infra::time::UtcTimestamp::as_unix_f64);
+    let now_s = fleetd_infra::time::unix_now_ns().map_or(0.0, |ns| ns as f64 * 1e-9);
     read_register_at(dir, s, now_s)
 }
 
 fn read_register_at(dir: &Path, s: &Settings, now_s: f64) -> Result<BTreeMap<String, Seat>, String> {
-    // An absent register holds no seat (gen3 seatwho.seat_record of a missing file is None): every seat reads "no record".
     let entries = match std::fs::read_dir(dir) {
         Ok(entries) => entries,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
@@ -1037,8 +978,6 @@ fn read_register_at(dir: &Path, s: &Settings, now_s: f64) -> Result<BTreeMap<Str
     Ok(out)
 }
 
-/// Gen3 subagent_cap `_agy_record_family`: the recipe names the program `agy`, not the capacity family
-/// `antigravity`. Only a vendor record with neither CLI nor provider can fall back to its command or model.
 fn agy_record_family(rec: &Map<String, Value>) -> bool {
     let text = |key: &str| rec.get(key).and_then(Value::as_str).unwrap_or_default().trim();
     let provider = text("provider");
@@ -1074,7 +1013,7 @@ fn cli_family(rec: &Value, s: &Settings) -> Option<String> {
     if rec.get("harness").and_then(Value::as_str) != Some(fleetd_seats::recipe::VENDOR_CLI) {
         return None;
     }
-    let row = fleetd_seats::recipe::family_of(rec).filter(|row| row.cli == Some(cli))?;
+    let row = fleetd_seats::recipe::program_row(rec).filter(|row| row.cli == Some(cli))?;
     Some(crate::modes::family_word(row.name, s)).filter(|f| words::is_name(f))
 }
 
@@ -1086,7 +1025,6 @@ fn known_family_word(s: &Settings, word: &str) -> bool {
     })
 }
 
-/// Rendered pool names only, never a word known as a provider or family (gen3 cli_capacity_board.rs `pool_name_words`).
 fn pool_name_words(s: &Settings, pools: &[crate::pools::Pool]) -> Vec<String> {
     let mut out: Vec<String> = pools
         .iter()
@@ -1103,14 +1041,12 @@ fn pool_name_words(s: &Settings, pools: &[crate::pools::Pool]) -> Vec<String> {
     out
 }
 
-/// Refuse mislabelled recorded family fields (seat's own name, rendered pool name, literal UNKNOWN, or unproven peer seat)
-/// while keeping canonical families and native-harness fallback intact (gen3 a1c077090c63 / b6113468d7).
-fn sanitize_register(
-    register: &mut Result<BTreeMap<String, Seat>, String>,
-    settings: &Result<Settings, String>,
-    pool_words: &[String],
-) {
-    let (Ok(seats), Ok(s)) = (register.as_mut(), settings.as_ref()) else { return };
+/// Without a live pool snapshot, use the same configured pool and peer checks as Inputs::new.
+pub(crate) fn check_recorded_families(seats: &mut BTreeMap<String, Seat>, s: &Settings) {
+    sanitize_register(seats, s, &pool_name_words(s, &[]));
+}
+
+fn sanitize_register(seats: &mut BTreeMap<String, Seat>, s: &Settings, pool_words: &[String]) {
     let peers: Vec<String> = seats.keys().map(|k| k.to_ascii_lowercase()).collect();
     let native_harness = s.text("seats.native_harness");
     for (name, seat) in seats.iter_mut() {
@@ -1153,8 +1089,6 @@ fn sanitize_register(
 }
 
 
-/// The seat catalog's per-family `max_subagents` (gen3 `<fleet global>/seat-catalog.json` `families`). An absent catalog
-/// names no card; one that does not read, or a card that is not a count of 0 or more, is UNKNOWN (gen3 `_card_cap`).
 pub fn read_catalog(path: &Path) -> Result<BTreeMap<String, Option<i64>>, String> {
     let bytes = match fleetd_infra::fs::read_regular(path) {
         Ok(b) => b,
@@ -1218,11 +1152,8 @@ mod tests {
         }
     }
 
-    // Expected sources are gen3's words: blackbox/10-planner-capacity-creds/door/expected.json (gen3 1315f4a6, fab
-    // job_73ec85417979ac7b959ab4ee) for the seat word, family word and default; fleetd/hooks/rungs/subagent_cap.py:221-259
-    // for the provider word.
     #[test]
-    fn the_authorization_answers_in_gen3s_order_and_words() {
+    fn the_authorization_answers_in_priors_order_and_words() {
         let i = inputs(
             json!({"subagent_cap.by_family": ["a=8", "flash=2", "anthropic=5", "kimi=0", "pool=-1:valid_until=1970-01-01"],
                    "subagent_cap.family_lanes": ["flash=8:split=b/1+c/1"]}),
@@ -1256,14 +1187,16 @@ mod tests {
     }
 
     #[test]
-    fn a_declared_width_of_one_permits_no_child_and_an_undeclared_seat_is_unmeasured() {
+    fn a_declared_width_is_the_count_and_a_zero_permits_no_child_and_an_undeclared_seat_is_unmeasured() {
         let i = inputs(
-            json!({"subagent_cap.by_family": ["a=1", "b=3"]}),
-            vec![seat("a", "flash"), seat("b", "flash"), seat("c", "claude")],
+            json!({"subagent_cap.by_family": ["a=1", "b=3", "z=0"]}),
+            vec![seat("a", "flash"), seat("b", "flash"), seat("c", "claude"), seat("z", "flash")],
         );
         let a = i.door("a").unwrap();
-        assert_eq!(a.cap, Limit::Lanes(0), "gen3: qualified 0/1 permits no child");
+        assert_eq!(a.cap, Limit::Lanes(1), "one helper is exactly what a word of 1 says");
         assert_eq!(a.source, "qualified 1 (plan: the seat's declared width in settings)");
+        let z = i.door("z").unwrap();
+        assert_eq!(z.cap, Limit::Lanes(0), "0 admits none");
         let b = i.door("b").unwrap();
         assert_eq!((b.cap.clone(), b.measured()), (Limit::Lanes(3), true));
         let c = i.door("c").unwrap();
@@ -1275,8 +1208,6 @@ pool measurement UNKNOWN; no fallback: an unread meter is never room"
         );
     }
 
-    /// task/13679: a hard ceiling takes the smaller of itself and the seat's own word, and never edits the word:
-    /// with the ceiling gone the person's count answers again. RED BEFORE (8c34ebad23): no ceiling list existed.
     #[test]
     fn a_hard_ceiling_bounds_a_seat_own_word_and_the_word_counts_again_without_it() {
         let i = inputs(
@@ -1293,8 +1224,6 @@ pool measurement UNKNOWN; no fallback: an unread meter is never room"
         assert_eq!(i.door("a").unwrap().cap, Limit::Lanes(3));
     }
 
-    /// 12-15, task/13679: the spawn rule judges an unmeasured seat at the `subagent_cap.limit` fact and the board prints the
-    /// door, so a ceiling bounds both, and every other reader of `limit` (slot memos, the dispatch budget).
     #[test]
     fn the_door_and_the_limit_fact_answer_alike_under_a_ceiling() {
         let i = inputs(
@@ -1326,7 +1255,6 @@ pool measurement UNKNOWN; no fallback: an unread meter is never room"
         assert!(a.source.ends_with("; family flash share 3 of 8 lanes (the typed word) caps it"), "{a:?}");
         // -1 declares subagent_cap.declared_uncapped_width (6), which the share then bounds.
         assert_eq!(i.door("b").unwrap().cap, Limit::Lanes(3));
-        // Unbounded, -1 declares the shipped default width (gen3 defaults.d/subagent-cap.json: 12).
         let off = inputs(json!({"subagent_cap.by_family": ["b=-1"]}), vec![seat("b", "flash")]);
         assert_eq!(off.door("b").unwrap().cap, Limit::Lanes(12));
         // c's share is declared (plan), so it is its own width and nothing binds.
@@ -1390,7 +1318,7 @@ pool measurement UNKNOWN; no fallback: an unread meter is never room"
     }
 
     #[test]
-    fn read_register_with_gen5_skips_duplicate_read_when_same_dir() {
+    fn read_register_with_current_skips_duplicate_read_when_same_dir() {
         let dir = std::env::temp_dir().join(format!("g5-cap-samedir-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let seats_dir = dir.join("seats");
@@ -1401,7 +1329,7 @@ pool measurement UNKNOWN; no fallback: an unread meter is never room"
         }
         let mut doc = Map::new();
         doc.insert("planner.seats_dir".into(), serde_json::json!("seats"));
-        doc.insert("planner.gen5_seats_dir".into(), serde_json::json!("seats"));
+        doc.insert("planner.current_seats_dir".into(), serde_json::json!("seats"));
         let s = Settings::from_doc(doc);
 
         let rchar = || -> u64 {
@@ -1412,11 +1340,11 @@ pool measurement UNKNOWN; no fallback: an unread meter is never room"
                 .expect("rchar")
         };
         let b0 = rchar();
-        let got = read_register_with_gen5(&dir, &s).unwrap();
+        let got = read_register_with_current(&dir, &s).unwrap();
         let delta = rchar().saturating_sub(b0);
         assert_eq!(got.len(), 30);
         // 30 * ~1.5 KiB = ~45 KiB single read; a duplicate second pass would read ~90 KiB.
-        assert!(delta < 65_000, "same-dir gen5 read {delta} B (expected single pass < 65 KiB)");
+        assert!(delta < 65_000, "same-dir current read {delta} B (expected single pass < 65 KiB)");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

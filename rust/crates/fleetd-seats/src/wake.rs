@@ -1,59 +1,10 @@
-//! `wake` — B8+B9 beacons and boot wake (MAP.md section 4, budget 1,600; this lane 1,400).
-//!
 //! Owns: the beacon verdict ladder; the `reboot-plan.json` contract; the seat waker's boot-pass JUDGEMENT
 //! (which seats come back and whether a pane may be woken); the waiter answer to "is this a seat's waiter
 //! and does its wake reach anyone"; and the pane-wake LINE and its once-per-row ledger. The live/attendance
 //! census bodies and the pane host are neighbours (`census`, `host`); this module owns the DECISIONS those
 //! bodies feed.
 //!
-//! ## The ruling this module is built to (DECISIONS.md line 17; the fleet lead's row `95f63390`, 12-03)
-//!
-//! A gen5 READER NEVER COLLAPSES. An unreadable fact is [`Reader::Unknown`], an absent one is [`Reader::Absent`],
-//! and **the two never compare equal**. No tooth here pins a collapse. Where gen3 collapses an unreadable into a
-//! confident action, this module keeps gen3's ACTION in a small NAMED POLICY FUNCTION at the consumer that cites
-//! the gen3 `file:line` — never in the reader.
-//!
 //! ## The collapse that decides this module: the rest file
-//!
-//! gen3 reads a seat's rest record with `fleetd/seats/rest.py:read` (94-107); an unreadable rest is `(None, why)`,
-//! a distinct answer each caller turns into a decision. Tracing every `rest.read` consumer at `f9c8d4cf97`:
-//!
-//! - the boot pass and supervisor resume a seat through `fleetd/seats/resume.py:plan` (188-192), where
-//!   `rest UNKNOWN` REFUSES the resume: the seat stays down (**fails CLOSED** on the wake path);
-//! - the pane typer's hold gate `fleetd/seats/holdtell.py:held` (17-32) raises on an unreadable rest and its caller
-//!   types nothing (**fails CLOSED**);
-//! - the beacon census `fleetd/seats/beacons.py:census` (413-417) sets `UNPROVEN`, a hold on the reachability
-//!   ladder, not a wake;
-//! - the state rule `fleetd/seats/state.py` (1568-1571) keeps `paused` UNKNOWN, so the classifier answers Unknown;
-//! - the ONE consumer that fails OPEN is the rest-until-live writer `fleetd/seats/restlive.py:plan` (102): it hands
-//!   `plan` `rest.read(...)[0]`, so an unreadable rest reads as `held=None` and it may WRITE a derived rest over an
-//!   owner's record.
-//!
-//! So the reader here is honest ([`rest::read`] answers `Unknown`, never "not stopped"), and each consumer's gen3
-//! action is preserved in [`policy`], with the restlive OPEN case named explicitly rather than hidden. The
-//! divergence this could print is owed a `ledger/divergences.jsonl` row; that file does not exist on this branch,
-//! so the row is noted in the commit message instead (DECISIONS.md).
-//!
-//! ## What is ported, with citations (gen3 `f9c8d4cf97`)
-//!
-//! - **waiters** — `fleetd/waiters.py` `words` (39-49), `wrapper`/`wrapping` (52-70), `parse` (73-102),
-//!   `seat` (105-112), `keyless` (115-124), `follower` (127-130), `beacon` (133-135), `argv_of` (138-144),
-//!   `env_of` (147-158), `wakes` (171-184), `unread` (192-228), `prints_whole` (231-237), `prove` (240-258). The
-//!   `prove`/`wakes` pair is the one the census lane left uncovered and named as belonging here (MAP.md line 16).
-//!   The pure words/parse/seat/follower/beacon surface is ported here because the brief assigns it to this module; an
-//!   integration lane may dedupe it against `census`.
-//! - **rest record** — `fleetd/seats/rest.py`: `invalid` (48-75), `_read`/`read` (78-107), `over` (110-112), `kind_words`
-//!   (115-123), `phrase` (126-130), `mark`/`end` (153-191), `down_of`/`describe_down` (335-343), `_time` (36-45), the
-//!   KIND_WORDS / VERSION constants (20-23; SUBDIR is the `seats.rest_dir` setting, `lifecycle::rest_path`). [`rest`] is
-//!   the ONE model of the file, read and written; `lifecycle` keeps only the start gate's view of it.
-//! - **beacon verdict** — `fleetd/seats/beacons.py:verdict` (331-360).
-//! - **boot plan** — `fleetd/rebootplan.py`: `validate` (64-85), `PRESETS`/`DEFAULT_PRESET`/`PRESET_OTHERS` (48-61),
-//!   `choices` (160-172), `RebootPlan.read` (198-211).
-//! - **boot-pass judgement** — `fleetd/bones/seatwake.py:_judge` (863-935): which seats come back, the drain's own rest
-//!   as the one hold it lifts (fleet/334), and the quiet-vs-page split. The live-set ticks, the resume door and the
-//!   pane host are the caller's acts.
-//! - **pane line** — `fleetd/seats/panewake.py`: `wake_line` (313-345), `nag_line` (411-424), `lane_fill_line`
-//!   (427-435), the typed-row ledger (59-104, LEDGER_KEEP 500). The TYPING is the `host` lane's.
 //!
 //! ## What this module does NOT cover (named so a caller is not lied to)
 //!
@@ -99,13 +50,7 @@ impl<T> Reader<T> {
     }
 }
 
-// =============================================================================================
-// Waiters — the ONE answer to "is this a seat's waiter and does its wake reach anyone".
-// Ported from fleetd/waiters.py. Pure over argv words, an environment, and an fd table.
-// =============================================================================================
 
-/// An fd's kind, as the wake test reads it (waiters.py:171-184). The census lane's `ProcFs::fd_kind` produces this;
-/// the wake module consumes it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FdKind {
     /// A pipe: a reader is on the other end.
@@ -123,23 +68,14 @@ pub enum FdKind {
 pub mod waiters {
     use super::{FdKind, Why};
     use std::collections::BTreeMap;
-    /// The commands a waiter runs under, by basename (waiters.py:26).
     pub const CLI_NAMES: [&str; 2] = ["fleet", "fab"];
-    /// The verb a waiter runs (waiters.py:27).
     pub const VERB: [&str; 2] = ["chat", "wait"];
-    /// The environment keys a waiter names its seat by, when no flag does (waiters.py:28).
     pub const SEAT_ENV: [&str; 2] = ["FLEET_CHAT_NAME", "MELD_CHAT_NAME"];
-    /// Where the compiled client takes its seat key when no `--key-file` names it (waiters.py:30).
     pub const KEY_ENV: &str = "FLEETD_KEY_FILE";
-    /// The most of a process's cmdline this reader takes (waiters.py:31).
     pub const ARGV_BYTES: usize = 65_536;
-    /// The boolean flags `fleet chat wait` takes (waiters.py:33).
     pub const BOOLEAN: [&str; 7] = ["ambient", "follow", "once", "replace", "down", "any", "on-behalf"];
-    /// The valued flags `fleet chat wait` takes (waiters.py:34). Baseline `f9c8d4cf97` carries `waiter`.
     pub const VALUED: [&str; 7] = ["sock", "key-file", "timeout", "hold-ms", "room", "seat", "waiter"];
 
-    /// The index just past a hub-cost wrapper in `command`: `hub-cost/scripts/call_<hex>.sh` (gen3 `_CALL_SH`) or
-    /// `hub-cost/scripts/repl_<uuid>.sh`. The command the wrapper runs begins there. Shared with `gather::open_tool`.
     pub fn wrapper_end(command: &str) -> Option<usize> {
         const CALL: &str = "hub-cost/scripts/call_";
         const REPL: &str = "hub-cost/scripts/repl_";
@@ -213,8 +149,6 @@ pub mod waiters {
         None
     }
 
-    /// What follows `fleet chat wait` in a process's own argv, else `None` (waiters.py:39-49). A hub-cost wrapper
-    /// (`call_<hex>.sh` or `repl_<uuid>.sh`) is not the command: the words after it are.
     pub fn words(argv: &[String]) -> Option<Vec<String>> {
         if let Some(rest) = command_after_wrapper(argv) {
             return words_of(&rest);
@@ -247,7 +181,6 @@ pub mod waiters {
         path.rsplit_once('/').map_or(path, |(_, tail)| tail)
     }
 
-    /// `strconv.ParseBool` spellings (waiters.py:36).
     fn parse_bool(value: &str) -> Option<bool> {
         match value {
             "1" | "t" | "T" | "TRUE" | "true" | "True" => Some(true),
@@ -263,9 +196,6 @@ pub mod waiters {
         Word(String),
     }
 
-    /// `(flags, proved)` (waiters.py:73-102): the words read as Go's flag package reads them for `runChatWait`. `proved`
-    /// is false when a word is not a flag this client serves exactly; its mode is then unknown and every reader takes
-    /// the reading that claims no wake. Flags after an unknown one still read.
     pub fn parse(words: &[String]) -> (BTreeMap<String, Flag>, bool) {
         let (mut flags, mut proved, mut i) = (BTreeMap::new(), true, 0);
         while i < words.len() {
@@ -290,8 +220,6 @@ pub mod waiters {
         (flags, proved)
     }
 
-    /// The seat a waiter's words name, then its environment's (waiters.py:105-112). `env` is read only when no flag
-    /// names the seat.
     pub fn seat(words: &[String], env: &BTreeMap<String, String>) -> Option<String> {
         if let Some(Flag::Word(seat)) = parse(words).0.get("seat") {
             if !seat.is_empty() {
@@ -303,8 +231,6 @@ pub mod waiters {
             .find_map(|key| env.get(*key).filter(|value| !value.is_empty()).cloned())
     }
 
-    /// A compiled client's wait that names no seat key reaches no fleetd (waiters.py:115-124). Gen 1's Python client
-    /// needs no key and is not asked.
     pub fn keyless(words: &[String], env: &BTreeMap<String, String>) -> bool {
         if matches!(parse(words).0.get("key-file"), Some(Flag::Word(_))) {
             return false;
@@ -312,8 +238,6 @@ pub mod waiters {
         !env.get(KEY_ENV).is_some_and(|value| !value.is_empty())
     }
 
-    /// It prints each ring and runs on: its line, not its exit, is the wake (waiters.py:127-130). Words whose mode is
-    /// unknown read as a follower.
     pub fn follower(words: &[String]) -> bool {
         let (flags, proved) = parse(words);
         !proved
@@ -321,15 +245,10 @@ pub mod waiters {
                 && !matches!(flags.get("once"), Some(Flag::Bool(true))))
     }
 
-    /// A seat's beacon, not a room watch (`--any`) (waiters.py:133-135).
     pub fn beacon(words: &[String]) -> bool {
         !matches!(parse(words).0.get("any"), Some(Flag::Bool(true)))
     }
 
-    /// The `unread` proof (waiters.py:192-228): why nothing reads this process's prints, when that is PROVED, else
-    /// `None` (it reaches a reader, or it cannot be told). It is [`wakes`] with a person's terminal counted as a reader;
-    /// anything unreadable answers `None` (an unknown refuses nothing). `owned`: the proc entry is this user's. `alive`:
-    /// `life` returned a non-zombie process.
     pub fn unread(fd1: FdKind, follower: bool, owned: bool, alive: bool, sid: SidProof) -> Option<&'static str> {
         if !owned || !alive {
             return None;
@@ -350,14 +269,10 @@ pub mod waiters {
         }
     }
 
-    /// Whether a character device major is a terminal a person reads: the console and virtual terminals (4, 5) and
-    /// pseudo-terminals (136-143) (waiters.py:187-189).
     pub fn terminal_major(major: u32) -> bool {
         matches!(major, 4 | 5 | 136..=143)
     }
 
-    /// Whether a one-shot's stdout file's launching call is still open (waiters.py:181-184): proved when its session id
-    /// is its own pid, or the session leader's proc entry still exists.
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     pub struct SidProof {
         /// The session id, when it read.
@@ -378,11 +293,6 @@ pub mod waiters {
         }
     }
 
-    /// Why nothing reads what this process prints (waiters.py:171-184 `wakes`), the half the census lane left
-    /// uncovered. `true` when its wake reaches someone, by its fd 1: a pipe or a socket always; a ONE-SHOT's regular
-    /// file while its launching call is still open; a follower's file never; `/dev/null`, a terminal and anything else
-    /// never. gen3's own rule: an fd that will NOT read is NO PROOF, so [`wakes`] answers `false` there (while
-    /// [`unread`] answers `None`, an unknown that refuses nothing).
     pub fn wakes(fd1: FdKind, follower: bool, sid: SidProof) -> bool {
         match fd1 {
             FdKind::Fifo | FdKind::Socket => true,
@@ -401,9 +311,6 @@ pub mod waiters {
             .unwrap_or_default()
     }
 
-    /// The beacon arm recipe from the `beacons.arm_recipes` setting (`<name>=<cmd>`; task/13593) for the first of `names`
-    /// an entry lists (a register record's family, then its harness: [`crate::recipe::arm_names`]), else the `*` entry,
-    /// else `fleet chat wait --seat {seat}`.
     pub fn arm_recipe_of(names: &[&str], seat: &str, entries: &[String]) -> String {
         let listed: Vec<(&str, &str)> = entries
             .iter()
@@ -419,9 +326,7 @@ pub mod waiters {
             .replace("{seat}", seat)
     }
 
-    /// The description a beacon's Monitor carries (gen3 fleet/seats_advice.py `BEACON_DESCRIPTION`).
     pub const BEACON_DESCRIPTION: &str = "inbox beacon";
-    /// How a one-shot beacon is re-armed (gen3 sessionstart.py `BEACON_EXPIRY_TERSE`).
     pub const ONE_SHOT_EXPIRY: &str = "one-shot: a wake ends with exactly one live waiter; if the duplicate guard says one is live, that is the re-arm; never on NO RE-ARM DUE; never record its ID";
     /// How a follower is re-armed: its rows reach the seat as Monitor events while it runs, so nothing re-arms per row,
     /// and only the Monitor's own timeout (the harness's lease, `beacons.lease_s`) ends it.
@@ -480,20 +385,12 @@ pub mod waiters {
         .said()
     }
 
-    /// Whether `seats_advice.beacon_mode` `burst` may make this seat's arm follow: only where the shipped
-    /// `beacons.arm_recipes` recipe for its names follows, the class of harness whose Monitor streams a follower (the Claude
-    /// Code harnesses). A seat whose shipped recipe is the one-shot (agy, pi, any vendor CLI, the `*` fallback) takes a turn
-    /// only when its background task ends, so a follower never wakes it and burst leaves its one-shot (12-15: an agy and a pi
-    /// seat armed Claude-shaped `--follow` waits and went deaf for hours). Gen3 `seatwords._beacon` gave every seat the
-    /// Monitor under burst (divergence arm-texts-render-the-seats-own-recipe).
+    /// Whether `seats_advice.beacon_mode` `burst` may make this seat's arm follow: only where the shipped `beacons.arm_recipes` recipe for its names follows, the class of harness whose Monitor streams a follower (the Claude Code harnesses).
     pub fn burst_follows(names: &[&str], seat: &str) -> bool {
         arm_follows(&arm_recipe_of(names, seat, &shipped_arm_recipes()))
     }
 
-    /// The seat's [`Arm`] from its settings: `beacons.arm_recipes` (a recipe with `--follow` is the WARM beacon, the
-    /// shipped default for the Claude Code harnesses, whose Monitor streams it), `seats_advice.beacon_mode` (`burst`
-    /// makes the arm follow for a seat of the following class, [`burst_follows`]) and `beacons.lease_s` (the Monitor's
-    /// `timeout_ms`). An unread setting reads as absent: no recipe (the one-shot), no burst, gen3's 1800 s lease.
+    /// The seat's [`Arm`] from its settings: `beacons.arm_recipes` (a recipe with `--follow` is the WARM beacon, the shipped default for the Claude Code harnesses, whose Monitor streams it), `seats_advice.beacon_mode` (`burst` makes the arm follow for a seat of the following class, [`burst_follows`]) and `beacons.lease_s` (the Monitor's `timeout_ms`).
     pub fn beacon_arm(names: &[&str], seat: &str, setting: &dyn Fn(&str) -> Option<serde_json::Value>) -> Arm {
         // Read each key through one named accessor, so the ledger's reader scan (fleetd-chat duty9_ledger_routes) sees
         // this file read beacons.arm_recipes, seats_advice.beacon_mode and beacons.lease_s.
@@ -523,7 +420,6 @@ pub mod waiters {
         Arm { command, call, warm, expiry: if warm { WARM_EXPIRY } else { ONE_SHOT_EXPIRY } }
     }
 
-    /// A line this process prints reaches its harness whole, as an event: its fd 1 is a socket (waiters.py:231-237).
     pub fn prints_whole(fd1: FdKind) -> bool {
         matches!(fd1, FdKind::Socket)
     }
@@ -531,18 +427,12 @@ pub mod waiters {
     /// A reader that cannot answer is UNKNOWN, not "no waiter".
     #[derive(Debug, Clone, PartialEq, Eq)]
     pub enum Proven {
-        /// A waiter: the seat it waits for, whether it is a follower, and its start time (waiters.py:258).
         Waiter { seat: String, follower: bool, starttime: u64 },
         /// Not a waiter of any seat: a proved absence.
         NotWaiter,
-        /// The read failed: UNKNOWN, never "no waiter" (waiters.py:245-248).
         Unknown(Why),
     }
 
-    /// `(seat, follower, starttime)` of a process of this user that is a seat's waiter by its argv, and (when no
-    /// `--seat` names one) its environment, read between two reads of its start time that agree (waiters.py:240-258
-    /// `prove`). Its sink isn't judged here: [`wakes`] is asked each time.
-    ///
     /// The caller has read: whether the proc entry is this user's (`owned`); the before- and after-starttime (equal
     /// means one incarnation); the argv; and (lazily) the environment. An unreadable argv or environment is
     /// [`Proven::Unknown`], never a presence or absence.
@@ -593,7 +483,6 @@ pub mod waiters {
         }
     }
 
-    /// A cmdline's words (`\0`-separated, empty dropped) (waiters.py:138-144).
     pub fn argv_of(raw: &[u8]) -> Option<Vec<String>> {
         let raw = &raw[..raw.len().min(ARGV_BYTES)];
         let words: Vec<String> = raw
@@ -608,7 +497,6 @@ pub mod waiters {
         }
     }
 
-    /// `\0`-separated `KEY=VALUE` (waiters.py:147-158).
     pub fn env_of(raw: &[u8]) -> BTreeMap<String, String> {
         let mut env = BTreeMap::new();
         for pair in raw.split(|byte| *byte == 0) {
@@ -621,15 +509,11 @@ pub mod waiters {
         env
     }
 
-    /// True when this process is one of `wrappers`: its argv[0]'s basename, or its executable's (or that resolved), is one
-    /// of them (waiters.py:52-59).
     pub fn wrapper(argv: &[String], exe: Option<&str>, wrappers: &[String]) -> bool {
         let named = |path: &str| wrappers.iter().any(|word| word == basename(path));
         !argv.is_empty() && (named(&argv[0]) || exe.is_some_and(|exe| named(exe) || named(&realpath(exe))))
     }
 
-    /// The pids that only wrap a waiter: a known wrapper whose argv reads as a waiter and one of whose children is a
-    /// waiter too (waiters.py:62-70). `rows` is `(pid, ppid, argv, exe_basename)`.
     pub fn wrapping(rows: &[(i32, i32, Vec<String>, Option<String>)], wrappers: &[String]) -> Vec<i32> {
         let waiting: std::collections::BTreeSet<i32> = rows.iter().filter(|(_, _, argv, _)| words(argv).is_some()).map(|(pid, _, _, _)| *pid).collect();
         let parents: std::collections::BTreeSet<i32> = rows.iter().filter(|(pid, _, _, _)| waiting.contains(pid)).map(|(_, ppid, _, _)| *ppid).collect();
@@ -639,36 +523,19 @@ pub mod waiters {
     use crate::pytext::normpath as realpath;
 }
 
-// =============================================================================================
-// The rest record — the reader is honest, the decision is a named policy (DECISIONS.md line 17).
-// =============================================================================================
 
 pub mod rest {
-    //! THE rest record: the one model of `<global>/<seats.rest_dir>/<seat>.json` (gen3 `fleetd/seats/rest.py`), its shape
-    //! law, its reader and its two writers. Every gen5 reader and writer of the file goes through this module: the seat
-    //! verbs and the owner door write it ([`mark`]/[`end`]), the wake census and its policies, the seat facts, the
-    //! lifecycle start gate (`lifecycle::read_rest`), the hooks' hold, the planner and the chat holds read it
-    //! ([`super::read::rest_record`]). gen5 once kept a second model in `lifecycle` whose shape law refused a null
-    //! `kind` gen3 accepts, so one record read HELD at the start gate and ENDED in the census; that model is gone.
     use super::{Reader, Why};
     use crate::pytext::{clip, py_repr, py_str, py_truthy};
     use serde_json::{Map, Value};
     use std::collections::BTreeMap;
 
-    /// The record version this reader accepts (rest.py:20).
     pub const VERSION: i64 = 1;
-    /// The known `kind` values and their words (rest.py:23 `KIND_WORDS`).
     pub const KIND_WORDS: [(&str, &str); 3] = [("wall", "pool wall"), ("furlough", "furlough"), ("retired", "retirement")];
-    /// `phrase`'s cut of the owner's words (rest.py:128 `[:400]`).
     pub const PHRASE_BECAUSE_MAX: usize = 400;
-    /// `phrase`'s cut of the recorder (rest.py:129 `[:64]`).
     pub const PHRASE_BY_MAX: usize = 64;
-    /// `mark`'s and `end`'s cut of the words they write (rest.py:163, :190 `[:400]`).
     pub const MARK_BECAUSE_MAX: usize = 400;
 
-    /// A seat's rest record, the shape gen3's `mark` writes (rest.py:163) and `end` writes over (rest.py:190
-    /// `dict(base, ended=...)`). A record [`invalid`] accepts always decodes; a field this type does not model rides in
-    /// `rest` and is written back unchanged (DECISIONS.md "Unknown fields round-trip").
     #[derive(Debug, Clone, Default, PartialEq, serde::Serialize, serde::Deserialize)]
     pub struct RestRecord {
         pub v: i64,
@@ -678,10 +545,8 @@ pub mod rest {
         pub role: Option<String>,
         pub because: String,
         pub at: f64,
-        /// `null` on disk when open-ended, as gen3 writes it.
         #[serde(default)]
         pub until: Option<f64>,
-        /// Absent for the owner's pause; a null `kind` is no kind (rest.py:62).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub kind: Option<String>,
         #[serde(default)]
@@ -691,7 +556,6 @@ pub mod rest {
         pub rest: BTreeMap<String, serde_json::Value>,
     }
 
-    /// The ending of a rest, as `end` writes it (rest.py:190 `{"by", "role", "at", "because"}`).
     #[derive(Debug, Clone, Default, PartialEq, serde::Serialize, serde::Deserialize)]
     pub struct Ended {
         pub by: String,
@@ -702,8 +566,6 @@ pub mod rest {
         pub because: Option<String>,
     }
 
-    /// What kind of rest a record is, in the words every renderer says (rest.py:115-123 `kind_words`): a pool wall, a
-    /// furlough, a retirement, a DERIVED rest, else the owner's pause.
     pub fn kind_words(record: &RestRecord) -> String {
         if let Some(word) = record
             .kind
@@ -718,8 +580,6 @@ pub mod rest {
         "owner pause".to_owned()
     }
 
-    /// Why `rec` is not this seat's rest record, or `None` (rest.py:48-75 `invalid`) — THE one shape law for the record
-    /// `mark` writes. An unreadable record is UNKNOWN to every reader and the answer leans towards holding.
     pub fn invalid(rec: &serde_json::Value, seat: &str) -> Option<String> {
         let Some(object) = rec.as_object() else {
             return Some("not a JSON object".to_owned());
@@ -737,7 +597,6 @@ pub mod rest {
                 return Some(format!("field {} missing or not text", py_repr(key)));
             }
         }
-        // rest.py:62 `rec.get("kind") is not None and rec.get("kind") not in KIND_WORDS`: a null kind is no kind.
         if let Some(kind) = object.get("kind").filter(|value| !value.is_null()) {
             if !kind.as_str().is_some_and(|word| KIND_WORDS.iter().any(|(key, _)| *key == word)) {
                 return Some(format!("field 'kind' is {}, which is not a kind fleet knows", json_short(Some(kind))));
@@ -760,13 +619,10 @@ pub mod rest {
         None
     }
 
-    /// A JSON int, and only an int, as `type(value) is int` (rest.py:59).
     fn is_int(value: &serde_json::Value) -> bool {
         value.is_i64() || value.is_u64()
     }
 
-    /// A time a clock can spell (rest.py:36-45 `_time`): a finite number whose epoch renders. `NaN`/`Infinity` and a
-    /// timestamp past an ISO renderer are refused, so an unreadable `until` never reads as ended.
     fn is_time(value: Option<&serde_json::Value>) -> bool {
         match value {
             Some(serde_json::Value::Number(number)) => number.as_f64().and_then(crate::lifecycle::epoch_ts).is_some(),
@@ -775,8 +631,6 @@ pub mod rest {
     }
 
     fn json_short(value: Option<&serde_json::Value>) -> String {
-        // gen3 spells the value with Python's `%r`: `True`/`False`/`None` for a bool and a null, a single-quoted
-        // repr for a string, else the JSON text for a number/array/object.
         match value {
             None | Some(serde_json::Value::Null) => "None".to_owned(),
             Some(serde_json::Value::Bool(true)) => "True".to_owned(),
@@ -786,18 +640,10 @@ pub mod rest {
         }
     }
 
-    /// Parse one rest record from its bytes and the seat it must name, answering the THREE-WAY reader: absent is
-    /// [`Reader::Absent`]; a file that will not parse or is not a v1 record is [`Reader::Unknown`] (gen3's `_read`+`read`
-    /// collapse the parse failure into `(None, why)`; here it stays distinct from absence); a valid record is
-    /// [`Reader::Read`]. A member named twice does not parse (rest.py:85 `object_pairs_hook=pk.unique_fields`): two
-    /// readers once took different `ended` members of one file, one answering a held seat and the other an awake one.
     pub fn read(bytes: Result<Option<Vec<u8>>, Why>, seat: &str) -> Reader<RestRecord> {
         parse("rest", bytes, seat)
     }
 
-    /// [`read`], each UNKNOWN naming `label` (the file's path, from [`super::read::rest_record`]) as gen3 names it:
-    /// `<path> unreadable (...)` for bytes that do not parse, `<path> is not a rest record (<why>)` for a value the
-    /// shape law refuses (rest.py:91, :105).
     pub(super) fn parse(label: &str, bytes: Result<Option<Vec<u8>>, Why>, seat: &str) -> Reader<RestRecord> {
         let bytes = match bytes {
             Ok(Some(bytes)) => bytes,
@@ -809,7 +655,6 @@ pub mod rest {
         }
         let value = match fleetd_infra::json::decode_strict(&bytes) {
             Ok(value) => value,
-            // gen3 names the exception class (`JSONDecodeError`); gen5 names the step, as the start gate always has.
             Err(_) => return Reader::Unknown(format!("{label} unreadable (decode)")),
         };
         if value.is_null() {
@@ -824,13 +669,11 @@ pub mod rest {
         }
     }
 
-    /// Is the rest over at `now`? (rest.py:110-112 `over`): an ending, or `until` reached.
+    /// Is the rest over at `now`?
     pub fn over(record: &RestRecord, now: f64) -> bool {
         record.ended.is_some() || record.until.is_some_and(|until| now >= until)
     }
 
-    /// The rendered rest line (rest.py:126-130 `phrase`): the owner's words between plain double quotes, cut, never
-    /// escaped. A derived rest names its writer.
     pub fn phrase(record: &RestRecord) -> String {
         let until = record.until.map(|until| format!("; until {}", epoch_ts(until))).unwrap_or_default();
         format!(
@@ -847,12 +690,10 @@ pub mod rest {
         crate::lifecycle::epoch_ts(seconds).unwrap_or_default()
     }
 
-    /// The seat's desired-down mark on its record, or `None` (rest.py:335-338 `down_of`).
     pub fn down_of(record: &Map<String, Value>) -> Option<Value> {
         record.get("desired_down").filter(|down| down.is_object()).cloned()
     }
 
-    /// The desired-down line (rest.py:341-343 `describe_down`), each value as Python's `%s` spells it.
     pub fn describe_down(rec: &Value) -> String {
         let reason = if py_truthy(rec.get("reason")) { format!("reason: {}", py_str(rec.get("reason"))) } else { "no reason given".to_owned() };
         format!("desired-down by {} at {} ({reason})", py_str(rec.get("by")), py_str(rec.get("at")))
@@ -871,8 +712,6 @@ pub mod rest {
         super::write_atomic_json(&crate::lifecycle::rest_path(global_dir, seat), &doc)
     }
 
-    /// Write the seat's rest record whole (rest.py:153-166 `mark`). A record already on disk that does not read is
-    /// UNKNOWN owner intent and is never replaced unread; a name that is no seat name writes nothing (`mark_ordered`).
     pub fn mark(global_dir: &std::path::Path, seat: &str, because: &str, by: &str, role: &str, until: Option<f64>, now: f64) -> Result<RestRecord, String> {
         mark_with(global_dir, seat, because, by, role, until, now, serde_json::Map::new())
     }
@@ -906,8 +745,6 @@ pub mod rest {
         Ok(record)
     }
 
-    /// End the seat's live rest (rest.py:169-191 `end`): the ending is written over the whole record it ends, so its
-    /// `kind` and every field this type does not model stay on it. Answers the rest it ended, `None` when none stood.
     pub fn end(global_dir: &std::path::Path, seat: &str, by: &str, role: &str, because: Option<&str>, now: f64) -> Result<Option<RestRecord>, String> {
         if !super::safe_segment(seat) {
             return Err(format!("invalid seat name {seat:?}"));
@@ -940,7 +777,6 @@ pub mod rest {
         Ok(Some(was))
     }
 
-    /// Answer from bringing a seat to rest (gen3 `atrest.py::AtRest`, 694c9d1fc51d; answer-only per 55c8a28f).
     #[derive(Debug, Clone, PartialEq, Eq)]
     pub struct AtRest { pub sentence: Option<String>, pub notes: Vec<String>, pub outcome: &'static str, pub not_ended: Option<String> }
     #[derive(Debug, Clone, PartialEq, Eq)]
@@ -952,8 +788,6 @@ pub mod rest {
         AtRest { sentence: Some(format!("turn NOT ended: {why}.")), notes, outcome, not_ended: Some(why) }
     }
 
-    /// Bring a seat to zero requests after writing its rest record (gen3 `atrest.py::_quiet_or_raise`, 694c9d1fc51d).
-    /// `at_once`: the relaunch that ends its turn ([`crate::relaunchstop::at_once`]).
     #[allow(clippy::too_many_arguments)]
     pub fn quiet(seat: &str, harness: Option<&str>, at_once: &str, label: &str, turn: TurnState, may_interrupt: bool, quiet_s: f64, mut interrupt_pane: impl FnMut() -> Result<bool, String>, mut freeze_seat: impl FnMut() -> FreezeStep) -> AtRest {
         let TurnState::MidTurn = turn else {
@@ -991,16 +825,12 @@ pub mod rest {
     }
 }
 
-// =============================================================================================
-// The POLICY functions — gen3's actions on an unreadable or absent rest, at the consumer, each citing the gen3 line.
-// THE ruling: the reader never collapses; these name gen3's choice explicitly.
-// =============================================================================================
 
 pub mod policy {
     use super::rest::{self, RestRecord};
     use super::Reader;
 
-    /// THE REST-FILE COLLAPSE, at the resume door. gen3 `fleetd/seats/resume.py:plan` (188-192):
+    /// THE REST-FILE COLLAPSE, at the resume door.
     ///
     /// ```text
     /// held, why = rest.read(verbs.home, seat)
@@ -1009,9 +839,6 @@ pub mod policy {
     /// if held and not rest.over(held):
     ///     return None, None, rest.phrase(held)           # refuse while resting
     /// ```
-    ///
-    /// An unreadable rest REFUSES the resume: the seat stays down. This is gen3's ACTION on the boot pass's and the
-    /// supervisor's wake path, and it FAILS CLOSED. Kept here, the reader above keeping the three answers apart.
     pub fn resume_hold(rest: &Reader<RestRecord>, now: f64) -> ResumeHold {
         match rest {
             Reader::Unknown(why) => ResumeHold::Refused { why: format!("rest UNKNOWN: {why}"), unreadable: true },
@@ -1024,11 +851,7 @@ pub mod policy {
     #[derive(Debug, Clone, PartialEq, Eq)]
     pub enum ResumeHold { Admitted, Refused { why: String, unreadable: bool } }
 
-    /// THE RELAUNCH'S REST GATE. gen3 `fleetd/seats/verbs.py` `_standing_rest` (2324-2342): why a rest that stands holds
-    /// `seat` from a relaunch, or `None`. A rest record that will not read holds it (what the rest says is unknown).
-    /// `keep_rest` (`fleet seat relaunch --keep-rest`) is upkeep of a resting seat: a DERIVED rest (role "derived", no
-    /// kind) does not hold it, and the seat comes back resting with no first turn; an owner's pause, a pool wall, a furlough
-    /// or a retirement still holds it, since `fleet seat rest --end` re-arms no replacement.
+    /// THE RELAUNCH'S REST GATE.
     pub fn standing_rest(rest: &Reader<RestRecord>, seat: &str, now: f64, keep_rest: bool) -> Option<String> {
         match rest {
             Reader::Unknown(why) => Some(format!("the rest record for {seat} will not read ({why})")),
@@ -1043,16 +866,12 @@ pub mod policy {
         }
     }
 
-    /// Whether a readable rest stands on the seat now (gen3 verbs.py `_rests`, 2344).
     pub fn rests(rest: &Reader<RestRecord>, now: f64) -> bool {
         matches!(rest, Reader::Read(record) if !rest::over(record, now))
     }
     impl ResumeHold { pub fn admits(&self) -> bool { matches!(self, ResumeHold::Admitted) } }
 
-    /// THE PANE TYPER'S HOLD, at the hold gate. gen3 `fleetd/seats/holdtell.py:held` (17-32) and its caller's rule
-    /// (holtell.py:10-11): "an unreadable rest or freeze record raises, and the caller types nothing". An unreadable
-    /// rest is a HOLD, so a rested seat is never typed into: it FAILS CLOSED. `Some(why)` means held; `None` means
-    /// typing may proceed.
+    /// THE PANE TYPER'S HOLD, at the hold gate.
     pub fn pane_hold(rest: &Reader<RestRecord>, now: f64) -> Option<String> {
         match rest {
             Reader::Unknown(why) => Some(format!("its rest record does not read: {why}")),
@@ -1062,7 +881,7 @@ pub mod policy {
         }
     }
 
-    /// THE BEACON CENSUS'S REST WORD. gen3 `fleetd/seats/beacons.py:census` (413-417):
+    /// THE BEACON CENSUS'S REST WORD.
     ///
     /// ```text
     /// held, held_why = rest.read(self.verbs.home, seat)
@@ -1083,12 +902,7 @@ pub mod policy {
         }
     }
 
-    /// THE REST-UNTIL-LIVE WRITE GATE, at the derived-rest consumer. gen3 `fleetd/seats/restlive.py:plan` (102,
-    /// 116-121): the consumer hands `plan` `rest.read(home, seat)[0]` as `held`, so an unreadable rest reads as
-    /// `held=None`. `plan` then, on a not-yet-rested seat, WRITES a derived rest over it, because it does not think the
-    /// seat is rested. This is the ONE place gen3's rest collapse fails toward ACTION, not toward holding. The named
-    /// policy keeps gen3's action but names the case: a caller that must not clobber owner intent branches on
-    /// [`DerivedRest::unreadable`].
+    /// THE REST-UNTIL-LIVE WRITE GATE, at the derived-rest consumer.
     pub fn derived_rest_gate(rest: &Reader<RestRecord>, now: f64) -> DerivedRest {
         match rest {
             Reader::Unknown(why) => DerivedRest { action: DerivedRestAction::Hold, unreadable: Some(why.clone()) },
@@ -1119,7 +933,7 @@ pub mod policy {
         }
     }
 
-    /// THE STATE RULE'S REST FACTS. gen3 `fleetd/seats/state.py` (1568-1571):
+    /// THE STATE RULE'S REST FACTS.
     ///
     /// ```text
     /// rested, rest_error = rest.read(self.home, seat)
@@ -1139,9 +953,6 @@ pub mod policy {
     }
 }
 
-// =============================================================================================
-// The beacon verdict ladder — fleetd/seats/beacons.py:verdict (331-360).
-// =============================================================================================
 
 pub mod beacon {
     pub const COVERED: &str = "covered";
@@ -1153,13 +964,10 @@ pub mod beacon {
     pub const UNPROVEN: &str = "UNPROVEN";
     pub const MISROUTED: &str = "MISROUTED";
 
-    /// Is a verdict one an operator is paged for (attendance.py:20-24 `unreachable`)? VACANT has a live wake path, and
-    /// an UNPROVEN with a live path is not an alarm.
     pub fn unreachable(verdict: &str, live: bool) -> bool {
         matches!(verdict, DEAF | DEAF_IN_EFFECT | MISROUTED) || (verdict == UNPROVEN && !live)
     }
 
-    /// The verdict's inputs (beacons.py:331-334), each a measured fact the census lane supplies.
     #[derive(Debug, Clone, Default)]
     pub struct Inputs {
         pub live: bool,
@@ -1175,20 +983,14 @@ pub mod beacon {
         /// The row `waited` was measured on, as [`named_row`] renders it (`None` -> "a row addressed to it").
         pub oldest: Option<String>,
         pub nonwaking: bool,
-        /// `registry.terminal_reason(expired)`: the observed end of the beacons inside the re-arm grace (beacons.py:353),
-        /// empty when none was named ("one-shot or lease ended").
         pub expired_why: String,
-        /// `registry.terminal_reason(terminal)`: every observed end of the seat's beacons (beacons.py:359), empty for none.
         pub terminal_why: String,
     }
 
-    /// The row an undrained age is measured on, as a reader finds it (beacons.py:295-300 `named_row`).
     pub fn named_row(oldest: Option<&str>) -> &str {
         oldest.filter(|row| !row.is_empty()).unwrap_or("a row addressed to it")
     }
 
-    /// The verdict and its reason (beacons.py:331-360). `fresh` is the caller's `fresh_evidence` answer for
-    /// DEAF-IN-EFFECT; an UNPROVEN blind census is never DEAF.
     pub fn verdict(inputs: &Inputs, fresh: bool) -> (String, String) {
         if inputs.blind { return (UNPROVEN.to_owned(), "the process table could not be listed".to_owned()); }
         if inputs.live {
@@ -1213,9 +1015,6 @@ pub mod beacon {
     }
 }
 
-// =============================================================================================
-// The reboot-plan.json contract — fleetd/rebootplan.py. READ ONLY here; the writer is the owner door.
-// =============================================================================================
 
 pub mod rebootplan {
     use super::Reader;
@@ -1228,7 +1027,6 @@ pub mod rebootplan {
     pub const DOWN: &str = "down";
     pub const CHOICES: [&str; 3] = [RESUME, IDLE, DOWN];
 
-    /// The schema-v1 presets (rebootplan.py:54-61): `(id, label, doc, others)`.
     pub const PRESETS: [(&str, &str, &str, &str); 4] = [
         ("as-is", "All active, as is", "every seat up now comes back as it is; seats down now stay down", RESUME),
         ("standing", "Standing roster", "the standing roster's seats come back as they are; the rest stay down", DOWN),
@@ -1237,7 +1035,6 @@ pub mod rebootplan {
     ];
     pub const DEFAULT_PRESET: &str = "as-is";
 
-    /// The unlisted seat's action for a preset (rebootplan.py:61 `PRESET_OTHERS`).
     pub fn preset_others(preset: &str) -> Option<&'static str> {
         PRESETS.iter().find(|(id, _, _, _)| *id == preset).map(|(_, _, _, others)| *others)
     }
@@ -1297,7 +1094,6 @@ pub mod rebootplan {
         }
     }
 
-    /// `{seat: choice}` for the named seats, from the plan alone (rebootplan.py:160-172 `choices`).
     pub fn choices(plan: &Plan, seats: &[&str]) -> Result<BTreeMap<String, String>, String> {
         let mut folded = BTreeSet::new();
         for seat in seats {
@@ -1323,9 +1119,6 @@ pub mod rebootplan {
     }
 }
 
-// =============================================================================================
-// The boot pass JUDGEMENT — fleetd/bones/seatwake.py `_judge` (863-935). The act is the caller's.
-// =============================================================================================
 
 pub mod boot {
     use super::rebootplan::{Plan, DOWN, IDLE, RESUME};
@@ -1419,8 +1212,6 @@ pub mod boot {
         Some(match choice { RESUME => RESUME, IDLE => IDLE, _ => DOWN })
     }
 
-    /// Whether a seat is one a plan would END THE DRAIN REST for: a `resume`/`idle` pick whose ONLY hold is the drain's
-    /// own rest (seatwake.py:873-884). A `down` pick's rest stands.
     pub fn ends_drain_rest(pick: Option<&str>, refusal: Option<&str>, drain_rest: Option<f64>) -> bool {
         drain_rest.is_some() && matches!(pick, Some(RESUME) | Some(IDLE)) && refusal.is_some_and(is_rest_refusal)
     }
@@ -1456,33 +1247,51 @@ pub mod boot {
         fn prove_live(&mut self, seat: &str) -> Result<(), String>;
     }
 
-    /// The session a vendor process was started on by its own resume flag, read from its argv (`--conversation`,
-    /// `--resume`, `-r` or `--session`, restore-launch's one reader, gen3 harnesses.argv_session): agy's
-    /// `--conversation ID`, grok's and devin's `--resume ID` (12-13: Orca restored fleet-rebuild-grok as a bare
-    /// `grok --resume afa89431-…`, and an agy-only reader named nothing). Its launch's word only: the fds a process holds
-    /// ([`live_sessions`]) outrank it. None for a print run or when the argv does not read.
     pub fn argv_session(proc_root: &std::path::Path, pid: i32) -> Option<String> {
-        let argv = super::waiters::argv_of(&super::read::read_regular(&proc_root.join(pid.to_string()).join("cmdline")).ok()??)?;
+        #[cfg(target_os = "macos")]
+        let raw = if proc_root == std::path::Path::new("/proc") {
+            let pid_u32 = u32::try_from(pid).ok()?;
+            fleetd_infra::proc::macos_procargs2(pid_u32).ok()?.cmdline_bytes()
+        } else {
+            super::read::read_regular(&proc_root.join(pid.to_string()).join("cmdline")).ok()??
+        };
+        #[cfg(not(target_os = "macos"))]
+        let raw = super::read::read_regular(&proc_root.join(pid.to_string()).join("cmdline")).ok()??;
+        let argv = super::waiters::argv_of(&raw)?;
         crate::duty::restorelaunch::vendor_session_of(argv.get(1..).unwrap_or_default()).session
     }
 
-    /// The sessions a live vendor process holds open, read from its own fds: an older agy holds
-    /// `presence/<id>.lock`, a current one holds its conversation store `conversations/<id>.db` (12-07: neon's agy held
-    /// `conversations/bf0d40da-….db`, its record's session, and no presence lock, while its argv still named the launch's
-    /// `--conversation db58f815-…`); every other family by its recipe's `session_path` (grok holds
-    /// `.grok/agent-host/session-leases/<id>.lock`, cursor its `chats/…/<id>/store.db`). 12-13: an Orca host loss restored
-    /// fleet-rebuild-grok as a bare `grok --resume afa89431-…` holding only its lease, and an agy-only read left it
-    /// unattributed ("a process no seat names may be this seat") and unbindable. Each id once, in fd order. Empty when no fd
-    /// names one; None when the fd table would not list (nothing read).
+    /// The sessions a live vendor process holds open, read from its own fds: an older agy holds `presence/<id>.lock`, a current one holds its conversation store `conversations/<id>.db`; every other family by its recipe's `session_path` (grok holds `.grok/agent-host/session-leases/<id>.lock`, cursor its `chats/…/<id>/store.db`).
     pub fn live_sessions(proc_root: &std::path::Path, pid: i32) -> Option<Vec<String>> {
         static SHAPES: std::sync::OnceLock<Vec<fleetd_infra::regex::Regex>> = std::sync::OnceLock::new();
         let shapes = SHAPES.get_or_init(|| crate::recipe::FAMILIES.iter()
             .filter_map(|f| f.port.and_then(|p| p.session_path))
             .filter_map(|p| fleetd_infra::regex::python(p).ok()).collect());
-        let fds = std::fs::read_dir(proc_root.join(pid.to_string()).join("fd")).ok()?;
+        #[cfg(target_os = "macos")]
+        let targets: Vec<String> = if proc_root == std::path::Path::new("/proc") {
+            let pid_u32 = u32::try_from(pid).ok()?;
+            fleetd_infra::proc::macos_vnode_fds(pid_u32)
+                .ok()?
+                .into_iter()
+                .filter_map(|fd| fleetd_infra::proc::macos_fd_vnode_path(pid_u32, fd).ok())
+                .collect()
+        } else {
+            let fds = std::fs::read_dir(proc_root.join(pid.to_string()).join("fd")).ok()?;
+            fds.flatten()
+                .filter_map(|e| std::fs::read_link(e.path()).ok())
+                .filter_map(|p| p.to_str().map(str::to_owned))
+                .collect()
+        };
+        #[cfg(not(target_os = "macos"))]
+        let targets: Vec<String> = {
+            let fds = std::fs::read_dir(proc_root.join(pid.to_string()).join("fd")).ok()?;
+            fds.flatten()
+                .filter_map(|e| std::fs::read_link(e.path()).ok())
+                .filter_map(|p| p.to_str().map(str::to_owned))
+                .collect()
+        };
         let mut out: Vec<String> = Vec::new();
-        for target in fds.flatten().filter_map(|e| std::fs::read_link(e.path()).ok()) {
-            let Some(target) = target.to_str() else { continue };
+        for target in &targets {
             let agy = if let Some((_, tail)) = target.rsplit_once("/presence/") { tail.strip_suffix(".lock") }
                 else { target.rsplit_once("/conversations/").and_then(|(_, tail)| tail.strip_suffix(".db")) };
             let id = agy.map(str::to_owned).or_else(|| shapes.iter().find_map(|rx| rx.captures(target).and_then(|c| c.get(1)).map(|m| m.as_str().to_owned())));
@@ -1493,12 +1302,9 @@ pub mod boot {
         Some(out)
     }
 
-    /// The sessions the live process `pid` of `record`'s seat provably holds, by its family's own proof (gen3
-    /// harnesses.live_session): its open files ([`live_sessions`]), or, for a Devin seat none of them names, the CLI's
-    /// session lock, whose content is its holder's pid ([`crate::devinstore::locked_session`]). No other family reads a lock.
     pub fn held_sessions(record: &serde_json::Map<String, serde_json::Value>, proc_root: &std::path::Path, pid: i32) -> Option<Vec<String>> {
         let open = live_sessions(proc_root, pid);
-        if open.as_ref().is_some_and(|held| !held.is_empty()) || crate::recipe::family_of(record).is_none_or(|f| f.name != "devin") { return open; }
+        if open.as_ref().is_some_and(|held| !held.is_empty()) || crate::recipe::program_row(record).is_none_or(|f| f.name != "devin") { return open; }
         crate::devinstore::locked_session(record, proc_root, pid).map(|held| vec![held]).or(open)
     }
 
@@ -1510,14 +1316,9 @@ pub mod boot {
         let names = crate::census::vendor_names(record);
         let mut unattributed = false;
         for row in census.rows.iter().filter(|r| r.cli == "vendor" && r.seat.is_none() && !r.child && !r.headless && (names.is_empty() || names.contains(&r.comm))) {
-            // A row whose program is a shell is a vendor entry shim (fleet-rebuild fleetd/seats/vendor_shim.sh, its comm
-            // its file name when run as a script): it wraps the CLI, holds no conversation, and its argv carries the
-            // `--conversation ID` it is asking restore-launch about, so reading that argv would refuse the very start it asks for.
-            if std::fs::read_link(proc_root.join(row.pid.to_string()).join("exe")).ok()
-                .and_then(|exe| exe.file_name().and_then(|n| n.to_str()).map(|n| n.trim_end_matches(" (deleted)").to_owned()))
+            if crate::census::ProcFs::link(&crate::census::RealProc { root: proc_root.to_path_buf() }, row.pid, "exe").ok()
+                .and_then(|exe| std::path::Path::new(&exe).file_name().and_then(|n| n.to_str()).map(|n| n.trim_end_matches(crate::harnessver::DELETED).to_owned()))
                 .is_some_and(|program| crate::census::SHELL_COMMS.contains(&program.as_str())) { continue; }
-            // The sessions its own fds hold decide; with none held, the launch argv's `--conversation` (gen3 0a8c5a36). An fd
-            // table that would not list read nothing, so the process may be this seat.
             let Some(live) = held_sessions(record, proc_root, row.pid) else { unattributed = true; continue };
             let held = if live.is_empty() { argv_session(proc_root, row.pid).into_iter().collect() } else { live };
             match own {
@@ -1614,9 +1415,6 @@ pub mod boot {
         let mut rows = Vec::with_capacity(members.len());
         for seat in members {
             let mut ev = hooks.eval_seat(seat);
-            // THE REST GATE, read by the pass itself (gen3 resume.py:188-192, the resume door every gen3 wake went through):
-            // a standing rest refuses the start in the rest's own words (a quiet skip), and a rest record that will not read
-            // refuses it as UNKNOWN. A hook's own refusal (a desired-down record) is kept; the rest is read only when none came.
             if ev.resume_refusal.is_none() {
                 ev.resume_refusal = rest_gate(&super::read::rest_record(global_dir, seat), cfg.now);
             }
@@ -1664,8 +1462,6 @@ pub mod rebind {
     /// A record's recorded pid proven gone: no such process, a zombie, or one born at another time than the record says.
     pub(crate) fn pid_gone(proc_root: &Path, rec: &Map<String, Value>) -> Option<String> {
         let pid = rec.get("session_pid").and_then(Value::as_i64).filter(|p| *p > 0)?;
-        // Gone is proven only by /proc itself: no entry for the pid, a zombie, or a live pid born at another time than the
-        // record's identity. A stat that will not read or parse proves nothing (fleet-codex 26af461e), so the beat stands.
         let gone = match super::read::read_regular(&proc_root.join(pid.to_string()).join("stat")) {
             Ok(None) => true,
             Err(_) => return None,
@@ -1794,12 +1590,7 @@ pub mod rebind {
     #[derive(Debug, Clone, PartialEq)]
     pub enum Refreshed { Unchanged, Bound(i32), Cleared(i32), Ambiguous(usize) }
 
-    /// THE RECORD FOLLOWS THE PROCESS, not only the start that made it (12-11, meta 8f6bc073: `fleet seat where
-    /// seat-a` named dead pid 142563, written at its start and never again). On every live-set pass each seat's
-    /// `session_pid` pair and `session` are read again from the census: its one main harness process (the one whose own
-    /// environ names the seat, else the one on the seat's config home in its worktree), its birth proven from /proc, is
-    /// written when the record names another or a dead one; a recorded process that is gone, on a complete census that
-    /// finds none, is cleared. The session stays when no process names one: a resume still needs it.
+    /// THE RECORD FOLLOWS THE PROCESS, not only the start that made it.
     pub fn refresh_process(register: &Register, seat: &str, census: &Census, proc_root: &Path) -> Result<Refreshed, String> {
         let Some(record) = register.get_map(seat).map_err(|e| e.to_string())? else { return Ok(Refreshed::Unchanged) };
         let text = |k: &str| record.get(k).and_then(Value::as_str).filter(|s| !s.is_empty());
@@ -1820,9 +1611,6 @@ pub mod rebind {
             [row] => {
                 let identity = format!("proc:{}", row.starttime);
                 if proc_birth_identity(proc_root, row.pid).as_deref() != Some(identity.as_str()) { return Ok(Refreshed::Unchanged); }
-                // A vendor CLI files no hook session: the one session its family's own proof names is its session (12-13: fleet-rebuild-neon's
-                // agy held conversation cf063370 and fleet-rebuild-grok's grok its lease afa89431 while both records said null, so
-                // restore-launch mapped neither when Orca restored them after a host loss, and rebind had nothing to match).
                 let session = row.session.clone().or_else(|| (record.get("harness").and_then(Value::as_str) == Some(crate::recipe::VENDOR_CLI))
                     .then(|| boot::held_sessions(&record, proc_root, row.pid)).flatten().filter(|held| held.len() == 1).and_then(|mut held| held.pop()));
                 let same_session = session.is_none() || session.as_deref() == text("session");
@@ -1867,10 +1655,6 @@ pub mod rebind {
         }).map_err(|e| e.to_string())
     }
 
-    /// The harness process a start just made, as the census and /proc prove it (gen3 verbs.py `_confirm_started`): this
-    /// seat's one main process in the pane the host just named, on the start's session when it named one, born as /proc
-    /// says now (a pid reused between the walk and the write proves nothing). Its session is the census's reading
-    /// (the harness's own `sessions/<pid>.json`), which is how a fresh start learns the session it opened.
     pub(crate) fn harness_in_pane(census: &Census, proc_root: &Path, seat: &str, session: Option<&str>, handle: &str) -> Option<Proven> {
         let row = window(census, seat, session, |r| r.pane.as_deref() == Some(handle))?;
         let identity = proc_birth_identity(proc_root, row.pid)?;
@@ -1881,17 +1665,8 @@ pub mod rebind {
     #[derive(Debug, Clone, PartialEq)]
     pub(crate) struct Proven { pub pid: i32, pub identity: String, pub session: Option<String> }
 
-    /// What a start publishes besides its proven process: the pane the host named, the verb that started it (gen3
-    /// `started_by`), and the session it was started on (a resume's or a relaunch's; none for a fresh start).
-    /// `pane_key` is the pane's lasting name when the host told one; without it the record keeps the one it has.
     pub(crate) struct Launch<'a> { pub handle: &'a str, pub pane_key: Option<&'a str>, pub by: &'a str, pub session: Option<&'a str>, pub role: Option<&'a str> }
 
-    /// Bind the launch in one fenced write, for every start verb and the relaunch (gen3 verbs.py `_launch`'s one
-    /// publication: `session`, `handle`, `started_at`, `started_by`, `release_commit` when known, and the confirmed
-    /// `session_pid` pair). The harness may not yet be visible: the old pid pair is then cleared and the rebind finishes
-    /// it, rather than a shell pid or a stale pid standing for the harness. The session is the proven process's, else
-    /// the start's own; a fresh start that proved none names none (12-11: qwen-2 relaunched and kept no session, so its
-    /// queued relaunch could not read what ran in the background).
     #[cfg(test)]
     pub(crate) fn record_start(register: &Register, seat: &str, prior: &Map<String, Value>, launch: &Launch<'_>, process: Option<Proven>) -> Result<(), String> {
         record_start_with_release(register, seat, prior, launch, process, None)
@@ -1921,11 +1696,11 @@ pub mod rebind {
             if (moved("handle") && !rebound_here) || moved("started_at") || (!ours && (moved("session_pid") || moved("session_pid_identity"))) { return false; }
             current.extend(handle_fields(current, handle));
             if let Some(key) = launch.pane_key.filter(|k| !k.is_empty()) { current.insert(crate::record::PANE_KEY.into(), Value::from(key)); }
-            current.insert("started_at".into(), Value::from(crate::record::now_epoch()));
+            let started = crate::record::now_epoch();
+            current.insert("started_at".into(), Value::from(started));
+            if let Some(stamp) = crate::record::epoch_ts(started) { current.insert("ts".into(), Value::from(stamp)); }
             current.insert("started_by".into(), Value::from(launch.by));
             current.insert("session".into(), Value::from(session.clone()));
-            // The seat's role, when its record names none and its project's authored team does (a seat added with no
-            // `--role` read null in `fleet seat where`, 12-11 local-ai 57180bf7); a recorded role is never replaced.
             if let Some(role) = launch.role.filter(|r| !r.is_empty()) {
                 if current.get("role").and_then(Value::as_str).is_none_or(|r| r.trim().is_empty()) { current.insert("role".into(), Value::from(role)); }
             }
@@ -1935,9 +1710,6 @@ pub mod rebind {
                 Some(sha) => { current.insert(crate::record::RELEASE_COMMIT_FIELD.into(), Value::from(sha)); }
                 None => { current.remove(crate::record::RELEASE_COMMIT_FIELD); }
             }
-            // A start runs on `config_home` (CLAUDE_CONFIG_DIR), so it ends the move `launched_home` described: the home the
-            // process it replaced was seen on (autoswitch's move). Left, it outlives every later start and names a home no
-            // process runs on (12-12 one worker seat kept a gen3 move's fleet home while it ran on its profile home).
             current.remove("launched_home");
             true
         }).map_err(|e| format!("{seat}: {e}"))?;
@@ -1945,18 +1717,13 @@ pub mod rebind {
     }
 }
 
-// =============================================================================================
-// The pane-wake line and its once-per-row ledger — fleetd/seats/panewake.py. The TYPING is the host lane's.
-// =============================================================================================
 
 pub mod panewake {
     use crate::host::keys::key_bytes;
     use std::collections::BTreeMap;
 
-    /// How many typed row ids one seat's ledger keeps (panewake.py:57).
     pub const LEDGER_KEEP: usize = 500;
 
-    /// gen3 `panewake._ledger_path`: `<chat_dir>/state/panewake/<pk.slug(seat)>.json`, one typed-row ledger per seat.
     pub fn ledger_path(chat_dir: &std::path::Path, seat: &str) -> std::path::PathBuf {
         let slug: String = seat.chars().map(|c| if c.is_ascii_alphanumeric() || c == '_' || c == '-' { c } else { '-' }).collect();
         let slug: String = slug.trim_matches('-').to_lowercase().chars().take(60).collect();
@@ -2050,20 +1817,6 @@ pub mod panewake {
         }
     }
 
-    /// A JAMMED TURN NEVER ENDS BY ITSELF (gen3 lane/wallend-unjam-1205; 12-05 the OpenCode seat ds41free's wall ended
-    /// 4:41 PM PT while its pane had shown only its redraw for 5h behind the free-limit dialog: five looks read `busy`
-    /// and its lead was paged with nothing cleared). None once the turn has ended, so [`continue_pane`] types the wall's
-    /// line; else the answer, and nothing more is typed. Once per wall `key`, in order:
-    /// 1. READ THE PANE FIRST: a screen that does not read is `blind` (nothing typed; the wall's arm pages once,
-    ///    [`crate::wallturn::FINAL`]); the box goes through [`crate::host::gate_send`]: text holds, and an unread box
-    ///    is `blind` unless the family's limit dialog is drawn over it (the dialog owns the keyboard, no draft is reached).
-    /// 2. THE NOTICE on the pane's title for `seats.wall_unjam_notice_s` (a title is the one notice a TUI holding a
-    ///    dialog or a spinner cannot swallow as input); the look answers `noticed`, a miss, so the arm's own retry brings
-    ///    the next look after it has run.
-    /// 3. ONE ESCAPE, only for a CLI whose `seats.vendor_cli_dismiss_key` word is `esc` (OpenCode's dialog and turn both
-    ///    answer it); another family's pane gets no key and answers `held`.
-    /// 4. CONFIRM for `seats.wall_unjam_settle_s`: ended, None; still jammed, `stuck`, never pressed again.
-    ///
     /// `seats.wall_unjam_notice_s` 0 is the rollback: a jammed turn is `busy` as before.
     #[allow(clippy::too_many_arguments, clippy::type_complexity)]
     fn unjam(
@@ -2091,14 +1844,14 @@ pub mod panewake {
         let Some(screen) = host.tail(handle, 200).ok().filter(|t| !t.trim().is_empty()) else {
             return out("blind", format!("its turn is jammed ({jam}) and its pane screen does not read, so nothing was typed"));
         };
-        let dialog = crate::recipe::family_of(record).and_then(|f| f.wall_dialog)
+        let dialog = crate::recipe::program_row(record).and_then(|f| f.wall_dialog)
             .and_then(|d| fleetd_infra::regex::python(d).ok()).is_some_and(|re| re.is_match(&screen));
         let draft = host.draft(handle).unwrap_or_else(|| Err(crate::host::HostError::unreadable("the host reads no input box")));
         match crate::host::gate_send(&draft, None, None) {
             crate::host::Gate::Pass => {}
             crate::host::Gate::Refuse { why } if why.contains("holds text") => return out("held", format!("its turn is jammed and no key is pressed: {why}")),
             crate::host::Gate::Refuse { .. } if dialog => {}
-            crate::host::Gate::Refuse { why } | crate::host::Gate::Box { why, .. } => {
+            crate::host::Gate::Refuse { why } | crate::host::Gate::Person { why } => {
                 return out("blind", format!("its turn is jammed ({jam}) and nothing was typed: {why}"));
             }
         }
@@ -2132,13 +1885,9 @@ pub mod panewake {
         }
     }
 
-    /// Answer of [`continue_pane`]: `"sent"`, `"already"`, `"held"`, `"held-seat"`, `"running"` (its hooks read a turn
-    /// running: a wall's end reads it as the turn it owed, gen3 b775eb6686ae), `"busy"` (an unknown or unread turn), or
-    /// [`unjam`]'s `"noticed"`, `"blind"` or `"stuck"` for a jammed one.
     #[derive(Debug, Clone, PartialEq, Eq)]
     pub struct ContinueOutcome { pub status: &'static str, pub why: String }
 
-    /// Type one seat-health continue into a pane, with modal-dialog guard and one-key dismiss (gen3 fc7197f5e012 + 1b0223027626 + 71e92e5be2e2).
     #[allow(clippy::too_many_arguments, clippy::type_complexity)]
     pub fn continue_pane(
         seat: &str, record: &serde_json::Map<String, serde_json::Value>,
@@ -2190,7 +1939,7 @@ pub mod panewake {
             Ok(fresh)
         };
         if let (Some(refusal), _) = draft_refusal() { return refusal; }
-        if let Some((fam, dialog_re)) = crate::recipe::family_of(record).and_then(|f| f.wall_dialog.map(|d| (f, d))) {
+        if let Some((fam, dialog_re)) = crate::recipe::program_row(record).and_then(|f| f.wall_dialog.map(|d| (f, d))) {
             let name = fam.cli.unwrap_or("vendor CLI");
             let Ok(title) = fleetd_infra::regex::python(dialog_re) else { return out("held", format!("its {name} dialog pattern is invalid")); };
             let fresh = match prove_pane() { Ok(fresh) => fresh, Err(refusal) => return refusal };
@@ -2257,11 +2006,6 @@ pub mod live_set {
     pub const LIVE_DIR: &str = "resume-live-set";
     pub const RECORD: &str = "seat-wake.json";
     pub const HOLD_MARKER: &str = "fleet-hold";
-    /// How long a member no read finds live is carried, counted from its `last_live` (gen 1's CARRY_BOUND_S, gen3
-    /// seatwake.py:554). The writer (waketick `write_live_set`) drops a member past it, and every reader of a set already
-    /// written treats a CARRIED member past it as gone ([`carried_past`]): a set written days ago still names it, and the
-    /// boot pass and the CRASHED reading must not wake a seat last live a week before (meta 1dbe3688, 12-13: 11 of 33
-    /// members carried from 12-07, among them a cancelled family's seats and an expert folded into another).
     pub const CARRY_KEY: &str = "seats.live_set_carry_s";
     /// [`CARRY_KEY`]'s shipped default (settings/shipped_fleet.json): one day.
     pub const CARRY_DEFAULT_S: f64 = 86_400.0;
@@ -2316,8 +2060,6 @@ pub mod read {
     use super::{rebootplan, rest, safe_segment, Reader};
     use std::path::Path;
 
-    /// The seat's rest record from its one path (rest.py:94-107 `read`). A name that is no seat name has no record
-    /// (rest.py:96 `if not valid_name(seat): return None, None`).
     pub fn rest_record(global_dir: &Path, seat: &str) -> Reader<rest::RestRecord> {
         if !safe_segment(seat) {
             return Reader::Absent;
@@ -2366,9 +2108,6 @@ pub(crate) fn write_atomic_json(path: &std::path::Path, value: &serde_json::Valu
     fleetd_infra::fs::replace_atomic(path, &bytes, fleetd_infra::fs::ReplaceOptions { mode: 0o600 }).map_err(|e| e.to_string())
 }
 
-// =============================================================================================
-// Relaunch intent survival + vendor-cli prove-first fold (gen3 55c55019, 499481f3, 565047bc, 14e124b2)
-// =============================================================================================
 
 pub mod relaunch {
     use super::{boot, rebind};
@@ -2380,17 +2119,12 @@ pub mod relaunch {
     use std::path::{Path, PathBuf};
 
     pub const PENDING: &str = ".relaunch.pending";
-    // `--node-session`, `--node-cwd` and `--node-local` are the node relaunch wire (gen3 noderelaunch.py `WIRE`): the hub
-    // asks a node's own relaunch owner with them, and the node refuses them unless all are there (duty/noderelaunch.rs).
     const VALUED: [&str; 8] = ["--session", "--cwd", "--why", "--first-turn", "--expect-pid", "--node", "--node-session", "--node-cwd"];
     const FLAGS: [&str; 9] = ["--now", "--no-drain", "--force", "--keep-rest", "--no-first-turn", "--dry-run", "--json", "--wait", "--node-local"];
 
     /// `fleet seat relaunch`'s words as (positionals, valued flags, bare flags).
     pub type Args<'a> = (Vec<&'a str>, BTreeMap<&'a str, &'a str>, BTreeSet<&'a str>);
 
-    /// The one grammar the verb and the intent check both read (gen3 `parse` over `RELAUNCH_VALUED`/`RELAUNCH_FLAGS`,
-    /// verbs.py:129-155). `Err(Some(flag))`: a `--flag` the verb does not take; `Err(None)`: a usage error — a help word,
-    /// or a valued flag without its one value or given twice.
     pub fn parse_args(args: &[String]) -> Result<Args<'_>, Option<String>> {
         let (mut out, mut i): (Args<'_>, usize) = Default::default();
         while i < args.len() {
@@ -2413,8 +2147,13 @@ pub mod relaunch {
         fleetd_infra::time::UtcTimestamp::now().and_then(|t| crate::record::epoch_ts(t.as_unix_f64())).unwrap_or_default()
     }
 
-    /// A process's state letter and its start time in clock ticks since boot (`/proc/<pid>/stat` fields 3 and 22).
+    /// A process's state letter and its start time (`/proc/<pid>/stat` fields 3 and 22 on Linux;
+    /// `PROC_PIDTBSDINFO` via `fleetd_infra::proc::process_state_and_starttime` on macOS when `proc_root == "/proc"`).
     pub(crate) fn stat_info(proc_root: &Path, pid: i32) -> Result<(String, u64), std::io::ErrorKind> {
+        if proc_root == Path::new("/proc") {
+            let pid_u32 = u32::try_from(pid).map_err(|_| std::io::ErrorKind::NotFound)?;
+            return fleetd_infra::proc::process_state_and_starttime(pid_u32);
+        }
         let raw = fleetd_infra::fs::read_regular(&proc_root.join(pid.to_string()).join("stat")).map_err(|e| e.kind())?;
         let tail = std::str::from_utf8(&raw).ok().and_then(|s| s.rsplit_once(')')).ok_or(std::io::ErrorKind::InvalidData)?.1;
         let mut parts = tail.split_whitespace();
@@ -2423,9 +2162,20 @@ pub mod relaunch {
         Ok((state, start))
     }
 
-    /// What the terminal of the session `leader` leads has in front (`tpgid`, field 8 of its stat): the program's process
-    /// name, and whether that is the leader itself. `Ok(None)` when the leader ended, `Err` when /proc does not say.
+    /// What the terminal of the session `leader` leads has in front (`tpgid`, field 8 of its stat; `e_tpgid` on macOS):
+    /// the program's process name, and whether that is the leader itself. `Ok(None)` when the leader ended, `Err` when /proc does not say.
     pub(crate) fn in_front(proc_root: &Path, leader: i64) -> Result<Option<(String, bool)>, ()> {
+        #[cfg(target_os = "macos")]
+        if proc_root == Path::new("/proc") {
+            let read = |pid: i64| -> Result<Option<fleetd_infra::proc::MacOsProcInfo>, ()> {
+                let Ok(pid_u32) = u32::try_from(pid) else { return Ok(None); };
+                fleetd_infra::proc::macos_bsdinfo(pid_u32).map_err(|_| ())
+            };
+            let Some(info) = read(leader)? else { return Ok(None) };
+            let front = i64::from(info.tpgid);
+            if front <= 0 || front == leader { return Ok(Some((info.comm, true))); }
+            return read(front)?.map(|f| Some((f.comm, false))).ok_or(());
+        }
         let read = |pid: i64| match fleetd_infra::fs::read_regular(&proc_root.join(pid.to_string()).join("stat")) {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
             Err(_) => Err(()),
@@ -2459,8 +2209,6 @@ pub mod relaunch {
         let hex = fleetd_infra::crypto::hex_encode(&fleetd_infra::crypto::random_bytes::<6>().unwrap_or([0; 6]));
         let path = records_dir.join(format!("{seat}.{hex}{PENDING}"));
         let doc = json!({"seat": seat, "args": args, "by": by, "at": now_ts(), "how": if now_mode { "now" } else { "drain" }, "resident": {"pid": resident.pid, "born": resident.born}});
-        // A write that fails is said in the seat's log and the relaunch still runs: the intent only matters if this
-        // resident dies under it (gen3 `_relaunch_intent`).
         super::write_atomic_json(&path, &doc).inspect_err(|why| append_log(records_dir, seat, &format!("relaunch intent not written ({why}); if this resident stops before it ends, nothing finishes it")))?;
         Ok(path)
     }
@@ -2479,8 +2227,6 @@ pub mod relaunch {
         }
     }
 
-    /// A census about one seat cannot authorize replay of an ask for another (gen3 565047bc): the words parse, name
-    /// `seat` first, and carry at most `--now`'s reason beside it.
     pub fn valid_relaunch_args(seat: &str, args: &[String]) -> bool {
         parse_args(args).is_ok_and(|(words, _, flags)| words.first() == Some(&seat) && words.len() <= if flags.contains("--now") { 2 } else { 1 })
     }
@@ -2521,9 +2267,7 @@ pub mod relaunch {
         census.rows.iter().any(|r| r.pid == pid && r.starttime == birth.starttime && !r.child && !r.headless)
     }
 
-    /// Why [`process_gone`] read UNKNOWN, in its own order: the census, then a seatless vendor process no proof attributes,
-    /// then /proc. A refusal names the cause it hit, never "the census" for all three (12-13: `fleet seat relaunch
-    /// fleet-rebuild-grok --now` said its census did not read complete while a bare grok held the seat's session).
+    /// Why [`process_gone`] read UNKNOWN, in its own order: the census, then a seatless vendor process no proof attributes, then /proc.
     pub fn unknown_why(seat: &str, record: &Map<String, Value>, census: &Census, proc_root: &Path) -> String {
         if !census.complete() { return "its process census did not read complete".to_owned(); }
         if let (crate::Fact::Unknown, why) = boot::vendor_program(seat, record, census, proc_root) {
@@ -2545,9 +2289,6 @@ pub mod relaunch {
                 for fd in fds.flatten() {
                     let Ok(t) = std::fs::read_link(fd.path()) else { continue };
                     let s = t.to_string_lossy();
-                    // task/13889: a transcript READER (cv, a log follower, a helper) is a bystander, not the seat: at the
-                    // 12-15 hub restart the lead was refused "already live" with no process of its own. A vendor presence
-                    // lock is a hold whatever the fd's mode; a transcript counts only when it is not opened read-only.
                     let holds = s.ends_with(&l) || (s.ends_with(&j) && !opened_read_only(&e.path().join("fdinfo").join(fd.file_name())));
                     if holds { held.insert(pid); break; }
                 }
@@ -2611,7 +2352,6 @@ pub mod relaunch {
                 continue;
             }
             append_log(records_dir, seat, &format!("{lost}, and {seat}'s process is gone: it is relaunched now"));
-            // A replay that panics is a logged rc-1 answer, never a dead tick (gen3's `except Exception`).
             match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| relaunch(seat, &args))).unwrap_or_else(|p| Err(p.downcast_ref::<&str>().map(|s| (*s).to_owned()).or_else(|| p.downcast_ref::<String>().cloned()).unwrap_or_else(|| "the relaunch panicked".to_owned()))) {
                 Ok(_) => said.push(format!("{seat}: {lost}; relaunched again (rc 0)")),
                 Err(why) => { append_log(records_dir, seat, &format!("the relaunch after the lost one was refused: {why}")); said.push(format!("{seat}: {lost}; relaunched again (rc 1)")); }
@@ -2627,11 +2367,6 @@ pub mod relaunch {
             .collect()
     }
 
-    /// A start's proof, read again until it holds or its window ends (gen3 verbs.py `_confirm_started`: the census re-read
-    /// every `seats.start_confirm_poll_s` inside `seats.start_confirm_s`, its pane-only vendor proof included). 12-13: the
-    /// relaunch read the census once, right after the host's create, while Orca held agy's command behind its shell-ready
-    /// barrier, so every `fleet seat relaunch <vendor seat> --session X` refused and closed the pane 0.9 s after making it
-    /// (since 24c4c25091, 12-05). `probe` is one read; its last refusal is the answer at the deadline, with the window named.
     pub fn prove_within<T>(window_s: f64, poll_s: f64, clock: &mut crate::host::BoxClock<'_>, mut probe: impl FnMut() -> Result<T, String>) -> Result<T, String> {
         let poll = if poll_s.is_finite() && poll_s > 0.0 { poll_s } else { 0.5 };
         let window = if window_s.is_finite() && window_s > 0.0 { window_s } else { 0.0 };
@@ -2650,7 +2385,7 @@ pub mod relaunch {
         let old_pid = record.get("session_pid").and_then(Value::as_i64).and_then(|p| i32::try_from(p).ok());
         let old_id = record.get("session_pid_identity").and_then(Value::as_str);
         let seat_home = record.get("config_home").and_then(Value::as_str);
-        let agy_session = (crate::recipe::family_of(record).map(|f| f.name) == Some("agy")).then_some(start.session.as_deref()).flatten();
+        let agy_session = (crate::recipe::program_row(record).map(|f| f.name) == Some("agy")).then_some(start.session.as_deref()).flatten();
         for row in census.rows.iter().filter(|r| !r.child && !r.headless) {
             let in_pane = row.pane.as_deref() == Some(new_handle) || (pane_leader.is_some() && row.leader == pane_leader);
             let ours = row.seat.as_deref() == Some(seat) || (seat_home.is_some() && row.home.as_deref() == seat_home);

@@ -3,8 +3,14 @@ name = "fleetd-store"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "Gen5 Duty 11: typed knowledge store, JIT prompt resolver, prose budgeter, layered settings, and events/replica."
+description = "Current Duty 11: typed knowledge store, JIT prompt resolver, prose budgeter, layered settings, and events/replica."
 autotests = false
+
+[features]
+# The library's own clock seam: `Product::now_secs` reads `fleetd_infra::time::unix_now_ns` under it,
+# whose thread-local shift `advance_test_clock` moves, so a test settles the 2 s racy window on paper.
+# Opt-in only from integration-test dev dependencies (the fleetd-hooks pattern), never a runtime API.
+test-support = []
 
 [dependencies]
 base64ct = { version = "=1.8.3", features = ["alloc"] }
@@ -14,9 +20,11 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "=1.0.154"
 
 [dev-dependencies]
-# Duty 11 ledger carries `env_var:FAB_BOXES_SSH_CONFIG`, whose gen5 reader lives in `fleetd-fab::compute_options`.
+# The test-only clock shift (`advance_test_clock`) the read-once tooth settles its racy window with,
+# and this crate's own `test-support`, which is what routes `Product::now_secs` through it.
+fleetd-infra = { path = "../fleetd-infra", features = ["test-support"] }
+fleetd-store = { path = ".", features = ["test-support"] }
 fleetd-fab = { path = "../fleetd-fab" }
-# Gen3 hotfix 4f60adbbaa69 (blackbox/11-store-settings) exercises the identity store's retire door and hub store pages reading.
 fleetd-seats = { path = "../fleetd-seats" }
 fleetd-bones = { path = "../fleetd-bones" }
 

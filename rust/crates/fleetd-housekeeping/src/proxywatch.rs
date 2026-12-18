@@ -1,6 +1,3 @@
-//! Gen5 port of Gen3 `fleetd/proxyaddr.py` and `cli_proxywatch.rs` (`fleet proxywatch addr`):
-//! reads `<fleet_global>/.state/proxyaddr.json`, scans `<seats_dir>/<seat>/config.yaml` for
-//! upstream timeout bounds (`--configs`), and restarts a unit-backed seat proxy (`--restart SEAT`).
 
 use std::collections::BTreeSet;
 use std::fs;
@@ -33,7 +30,6 @@ pub const USAGE: &str = concat!(
     "now, through the same act the watcher uses. Help reads nothing and restarts nothing.",
 );
 
-/// Settings for `proxywatch addr`, defaulting to Gen3 `fleetd/defaults.d/proxy-address.json`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ProxyAddrSettings {
     pub units: Vec<String>,
@@ -47,7 +43,6 @@ impl Default for ProxyAddrSettings {
 }
 
 impl ProxyAddrSettings {
-    /// gen3 fleetd/proxyaddr.py's setting reads (catalog proxy-address.json).
     pub fn from_settings(s: &Settings) -> Self {
         Self {
             units: s.words("proxyaddr.units"),
@@ -105,8 +100,6 @@ pub fn parse_duration_s(text: &str) -> Option<i64> {
 /// `(idle, tls, fault)`: a missing file is `(None, None, None)`; a file that does not read carries its reason in
 /// `fault`, never a silent `(None, None)` that downstream reads as "unbounded".
 pub fn config_timeouts(path: &Path) -> (Option<i64>, Option<i64>, Option<String>) {
-    // A config laid as a final link reads its regular target, as gen3's shared files do; a link to no regular
-    // file carries its reason like any unreadable config.
     let target = match fleetd_infra::fs::shared_target(path) {
         Ok(t) => t,
         Err(e) => return (None, None, Some(format!("{e}"))),
@@ -171,7 +164,6 @@ pub fn read_state(fleet_global: &Path) -> (Option<Value>, Option<String>) {
     } else { meta };
     if target.is_dir() { return read_fault("IsADirectoryError"); }
     if !target.is_file() { return read_fault("NotRegularFile"); }
-    // fail-open-allow: regular-file check above guards symlinks/dirs; io error returns read_fault (gen3 parity)
     let bytes = match fs::read(&path) { Ok(b) => b, Err(e) => return read_fault(io_exc_name(&e)) };
     let Ok(text) = String::from_utf8(bytes) else { return read_fault("UnicodeDecodeError"); };
     match parse_json_no_dup_keys(&text) {
@@ -313,8 +305,6 @@ pub fn systemctl_restart_unit(unit: &str) -> (i32, String) {
         let label = if unit.is_empty() { "no unit" } else { unit };
         return (1, format!("not a service unit ({label}): a transient scope has no restart"));
     }
-    // Bounded as gen3's `_run` (30 s): the address watcher holds its turn across this act, so a manager that never
-    // answers must not hold it forever.
     let mut cmd = Command::new("systemctl");
     cmd.args(["--user", "restart", "--", unit]);
     let out = match fleetd_infra::child::bounded(&mut cmd, None, std::time::Duration::from_secs(30)) {
@@ -327,7 +317,6 @@ pub fn systemctl_restart_unit(unit: &str) -> (i32, String) {
     (out.code().unwrap_or(1), tail)
 }
 
-/// CLI entrypoint matching Gen3 `proxyaddr.py` `serve` with injectable unit loader and restarter.
 pub fn serve_addr_cli<L, R>(
     args: &[&str],
     fleet_global: &Path,

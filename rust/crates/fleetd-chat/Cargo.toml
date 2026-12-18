@@ -3,7 +3,7 @@ name = "fleetd-chat"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "Gen5 Duty 9: Fleet chat, signed rows, melds, acks, roster, and disk-journal durability."
+description = "Current Duty 9: Fleet chat, signed rows, melds, acks, roster, and disk-journal durability."
 autotests = false
 
 [dependencies]

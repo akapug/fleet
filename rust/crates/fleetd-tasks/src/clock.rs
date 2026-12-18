@@ -1,10 +1,6 @@
-//! Wall-clock time in the spellings gen3 writes and reads: UTC epoch seconds and `YYYY-MM-DDTHH:MM:SSZ` stamps
-//! (fleetd/pk.py epoch_ts, parse_ts_epoch), both fleetd_infra::time's; and this duty's own relative grammar,
-//! `NNs/NNm/NNh/NNd` durations (fleetd/follow.py parse_duration), which infra leaves to callers.
 
 use fleetd_infra::time::UtcTimestamp;
 
-/// Now, as epoch seconds (0 for a wall clock outside years 0001-9999, as gen3's reader of a broken clock reads it).
 pub fn now() -> f64 {
     UtcTimestamp::now().map_or(0.0, UtcTimestamp::as_unix_f64)
 }
@@ -29,7 +25,6 @@ pub fn parse_duration(text: &str) -> Option<u64> {
         .and_then(|n| n.checked_mul(unit))
 }
 
-/// An instant: a duration from `now`, or a stamp (gen3 parse_when).
 pub fn parse_when(text: &str, now: f64) -> Option<f64> {
     match parse_duration(text) {
         Some(rel) => Some(now + rel as f64),
@@ -37,13 +32,10 @@ pub fn parse_when(text: &str, now: f64) -> Option<f64> {
     }
 }
 
-/// A stamp fleet rows carry (full seconds, omitted seconds, a date alone; a trailing Z optional), read as gen3's
-/// parse_ts_epoch reads it (fleetd_infra::time::UtcTimestamp::parse_iso_utc).
 pub fn parse_stamp(text: &str) -> Option<f64> {
     UtcTimestamp::parse_iso_utc(text).map(UtcTimestamp::as_unix_f64)
 }
 
-/// The stamp gen3 writes for an instant, whole seconds, UTC.
 pub fn iso(epoch: f64) -> String {
     if !epoch.is_finite() {
         return String::new();
@@ -52,7 +44,6 @@ pub fn iso(epoch: f64) -> String {
         .map_or_else(String::new, UtcTimestamp::format_utc_seconds)
 }
 
-/// How long ago (positive) or from now (negative), in gen3's one word (fleetd/follow.py `_ago`).
 pub fn ago(seconds: f64) -> String {
     let s = seconds.abs() as u64;
     let word = match s {
@@ -72,7 +63,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn stamps_round_trip_in_gen3s_spelling() {
+    fn stamps_round_trip_in_priors_spelling() {
         assert_eq!(iso(1_796_000_000.25), "2026-11-30T00:53:20Z");
         assert_eq!(parse_stamp("2026-11-30T00:53:20Z"), Some(1_796_000_000.0));
         assert_eq!(parse_stamp("2026-11-30T00:53"), Some(1_795_999_980.0));
@@ -82,7 +73,7 @@ mod tests {
     }
 
     #[test]
-    fn durations_and_ages_read_as_gen3_reads_them() {
+    fn durations_and_ages_read_as_prior_reads_them() {
         assert_eq!(parse_duration("48h"), Some(172_800));
         assert_eq!(parse_duration("0h"), None);
         assert_eq!(parse_duration("h"), None);

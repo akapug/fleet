@@ -1,5 +1,3 @@
-//! The two words settings capacity is made of, read as gen3 reads them (fleetd/capwordvalues.py, fleetd/familylanes.py):
-//!
 //! - `subagent_cap.by_family`: `<name>=<N>[:valid_until=YYYY-MM-DD][:premise=<store-id>]`, a cap for a seat, family, provider
 //!   or the pool. -1 uncaps. The first word of a name wins. A word stands through its owner-zone day.
 //! - `subagent_cap.family_lanes`: `<family>=<N>[:split=<seat>/<w>+...][:basis=..][:floor=N][:ceiling=N][:override=who]
@@ -25,14 +23,12 @@ impl State {
     }
 }
 
-/// A name a word may carry (gen3 capwords.NAME).
 pub fn is_name(s: &str) -> bool {
     (1..=64).contains(&s.len())
         && s.bytes()
             .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
 }
 
-/// A canonical store id, the only premise a word takes (gen3 WORD_PREMISE).
 pub fn is_premise(s: &str) -> bool {
     let b = s.as_bytes();
     (1..=128).contains(&b.len())
@@ -54,9 +50,20 @@ pub struct CapWord {
     pub premise: Option<String>,
     pub state: State,
     pub why: Option<String>,
+    /// When the settings ledger says this exact word was written, and who wrote it why (`word_history`); None when no row
+    /// of the ledger names it.
+    pub set_at: Option<f64>,
+    pub because: Option<String>,
 }
 
 impl CapWord {
+    /// The word with its age and its because, as the door and the board say it: `word codex=2 set 2h05m ago (who: why)`.
+    /// None when the ledger names no write of it, so a word with no history reads as it always did.
+    pub fn said_aged(&self, now: f64) -> Option<String> {
+        let at = self.set_at?;
+        let because: String = self.because.as_deref().unwrap_or("no reason given").chars().take(120).collect();
+        Some(format!("word {} set {} ago ({because})", self.word, crate::pools::span((now - at).max(0.0))))
+    }
     /// Whether the word caps anything now: active, or malformed with a readable head (an unreadable word never uncaps).
     pub fn standing(&self) -> Option<i64> {
         (self.state != State::Expired).then_some(self.cap).flatten()
@@ -73,7 +80,6 @@ fn head_count(s: &str) -> Option<i64> {
     s[..s.len() - digits.len() + n].parse().ok()
 }
 
-/// One `name=value` cap word, or None for a word with no `=` (gen3 `all_words` skips those).
 pub fn cap_word(word: &str, clock: &Clock) -> Option<CapWord> {
     word_ending(word, clock, &|end| clock.day_end(end))
 }
@@ -128,7 +134,6 @@ fn word_ending(word: &str, clock: &Clock, end_of: &dyn Fn(&str) -> Option<f64>) 
             }
         }
     }
-    // The door caps at a readable head whatever else the word carries, but a good day still ends it (gen3 `_word_cap`).
     let expired = ends.is_some_and(|end| clock.now >= end);
     let state = if expired {
         State::Expired
@@ -146,12 +151,50 @@ fn word_ending(word: &str, clock: &Clock, end_of: &dyn Fn(&str) -> Option<f64>) 
         premise,
         state,
         why,
+        set_at: None,
+        because: None,
     })
 }
 
 /// Every `name=` word standing, by name; the first of a name wins, as the door reads it.
 pub fn cap_words(words: &[String], clock: &Clock) -> BTreeMap<String, CapWord> {
     first_of_each(words.iter().filter_map(|w| cap_word(w, clock)))
+}
+
+/// When each word of `key` was written, by the exact word: the settings ledger's rows (`settings-changes.jsonl`, each
+/// `{key, ts, who, why, change: [before, after]}`), a word's time the last row that added it. A word several rows carry
+/// unchanged keeps the time it was first added.
+pub type WordHistory = BTreeMap<String, (f64, String)>;
+
+pub fn cap_words_aged(words: &[String], clock: &Clock, history: &WordHistory) -> BTreeMap<String, CapWord> {
+    let mut out: BTreeMap<String, CapWord> = BTreeMap::new();
+    for mut rec in words.iter().filter_map(|w| cap_word(w, clock)) {
+        if let Some((at, why)) = history.get(&rec.word) {
+            (rec.set_at, rec.because) = (Some(*at), Some(why.clone()));
+        }
+        match out.get(&rec.name) {
+            Some(old) if old.set_at.zip(rec.set_at).is_none_or(|(a, b)| b <= a) => {}
+            _ => {
+                out.insert(rec.name.clone(), rec);
+            }
+        }
+    }
+    out
+}
+
+/// Folds one settings-ledger row into `history` when it changed `key`: each word its `after` list holds that its `before`
+/// list did not is stamped with the row's time and its who and why.
+pub fn fold_history(history: &mut WordHistory, row: &serde_json::Value, key: &str) {
+    if row["key"].as_str() != Some(key) {
+        return;
+    }
+    let Some(at) = row["ts"].as_str().and_then(fleetd_infra::time::parse_ts_epoch) else { return };
+    let list = |v: &serde_json::Value| v.as_array().into_iter().flatten().filter_map(|w| w.as_str().map(str::to_owned)).collect::<Vec<_>>();
+    let (before, after) = (list(&row["change"][0]), list(&row["change"][1]));
+    let why = format!("{}: {}", row["who"].as_str().unwrap_or("someone"), row["why"].as_str().unwrap_or("no reason given"));
+    for w in after.into_iter().filter(|w| !before.contains(w)) {
+        history.insert(w, (at, why.clone()));
+    }
 }
 
 fn first_of_each(words: impl Iterator<Item = CapWord>) -> BTreeMap<String, CapWord> {
@@ -171,7 +214,6 @@ pub struct Budget {
     pub weights: Vec<(String, u64)>,
     pub basis: Option<String>,
     pub override_by: Option<String>,
-    /// The word's own `floor=`/`ceiling=` clamps on a derived N (gen3 lanewords read_word).
     pub floor: Option<u64>,
     pub ceiling: Option<u64>,
     pub valid_until: Option<String>,
@@ -185,7 +227,7 @@ fn is_slug(s: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b"._%/+-".contains(&b))
 }
 
-/// One family-lanes word. A malformed one names no share (gen3 `read_word` returns before its shares).
+/// One family-lanes word.
 pub fn budget(word: &str, clock: &Clock) -> Budget {
     let mut rec = Budget {
         word: word.to_owned(),
@@ -200,8 +242,6 @@ pub fn budget(word: &str, clock: &Clock) -> Budget {
         state: State::Malformed,
         why: None,
     };
-    // A malformed word's reason is the settings writer's (fleetd-store wordgrammar, gen3 lanewords: one parser, one set of
-    // words), so the board and the writer's refusal say the same thing.
     let said = || fleetd_store::settings::wordgrammar::word_error("family_lanes", word)
         .unwrap_or_else(|| "the word does not read as <family>=<N>[:clause=value...]".into());
     let fail = |mut rec: Budget| {
@@ -287,7 +327,6 @@ pub fn budgets(words: &[String], clock: &Clock) -> BTreeMap<String, Budget> {
     out
 }
 
-/// `n` shared by `weights` by largest remainder, ties to the earlier seat; sums to `n` (gen3 familylanes.split).
 pub fn split(n: u64, weights: &[(String, u64)]) -> Vec<(String, u64)> {
     let total: u128 = weights
         .iter()
@@ -319,7 +358,7 @@ mod tests {
 
     #[test]
     fn cap_words_read_as_the_door_reads_them() {
-        let c = at(1796342400.0 - 1.0); // 2026-12-03T23:59:59Z
+        let c = at(1796342400.0 - 1.0);
         let w = cap_word("seat-a=8:valid_until=2026-12-03", &c).unwrap();
         assert_eq!((w.cap, w.state), (Some(8), State::Active));
         let w = cap_word("seat-a=8:valid_until=2026-12-03", &at(1796342400.0)).unwrap();
@@ -369,14 +408,12 @@ mod tests {
         let s = split(15, &b.weights);
         assert_eq!(s.iter().map(|x| x.1).sum::<u64>(), 15);
         assert_eq!(s[0], ("s1".into(), 12));
-        // The live hub's flash word (12-03) carries a timestamp, whose colons split it into clauses: gen3 reads it
-        // malformed, naming the stray clause, and so does gen5.
         let b = budget("flash=15:split=s1/12:valid_until=2026-12-04T16:00:00Z", &c);
         assert_eq!(b.state, State::Malformed);
         assert!(b
             .why
             .unwrap()
-            .contains("the clause '00' is none of split"), "gen3 lanewords' words, quoted as Python's %r quotes");
+            .contains("the clause '00' is none of split"), "prior lanewords' words, quoted as Python's %r quotes");
         assert_eq!(
             split(5, &[("a".into(), 1), ("b".into(), 1)]),
             vec![("a".into(), 3), ("b".into(), 2)]

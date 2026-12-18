@@ -1,50 +1,24 @@
 //! `fleet seat drain --node N` and `fleet seat return --node N`: a node goes under maintenance (the hub, or the GPU node a
 //! seat's model is served from) and comes back with every seat it held, each one proven back as itself.
 //!
-//! THE CLASS (owner 12-09 21:39Z: "whatever the reboot did destroyed all working culture, insturctions, powercompaction
-//! and other customized features"; owner 12-12 17:02Z: "we will need to be muchmore flexible about draining and putting
-//! particular nodes under maintenance"). The 12-08 hub reboot was drained by hand: meta rested every seat with one reason
-//! row naming a bring-up order, the reboot stopped the seats with no resume recipe, and nothing checked a seat that came
-//! back, so seats returned without their waiter, carry plugin or face. gen3 owned this as fleetd/fleetdrain.py (drain epoch
-//! custody, 85ecd27a06 "preserve drain epoch validation") and was never ported: gen5's `fleet fleet drain` refuses
-//! (crate::fleet FLEET_LEVERS). The meld (meta 6758d58e, room meld-1797094988-converge--node-maintenan) split the work:
-//! `fab node drain|maintain|return` is fab's own half, the seat half is this module.
+//! NOTHING WAITS IN THE REQUEST (a `cli.run` answers inside `client.op_deadline_ms`, 30 s). The verbs write the
+//! record and answer; the seat waker's look (crate::waketick, every `bones.seat_wake.look_s`, beside the queued
+//! relaunches) runs [`step`] on each node with work: it queues each drained seat's stop, and on a requested return
+//! starts the seats tier by tier in the order `seats.node_return_order` names, ending only this generation's rest
+//! on each. A started seat is then proven back as what it was at the drain: its chat waiter armed
+//! (crate::census::seat_waiter), its carry plugin loaded from no stale release root
+//! (`seats.node_return_stale_roots`), its face bound. One that fails within `seats.node_return_check_s` is rested
+//! again under the same generation with the failure named, so it stays in maintenance at zero capacity; asking the
+//! return again retries it.
 //!
-//! NOTHING NEW UNDER IT. A drain is the pieces that already hold and stop a seat, bound by one record:
-//! * the hold is THE rest record (`wake::rest::mark_with`), open-ended, its reason `maintenance <node> <gen>`, and
-//!   a [`MAINTENANCE`] field naming the node, generation and epoch. Every reader already treats a rest as zero capacity
-//!   (the planner board, the seat waker, the hooks' hold), and `fleet seat status` names the maintenance;
-//! * the stop is the queued relaunch (duty.rs `queue_relaunch`, crate::relaunchqueue): the family's exit typed for the CLI
-//!   to hold to its turn end, refused while background work runs. Its fire meets the standing rest and is held there, so
-//!   the seat stays down and its status says why; a vendor CLI is stopped between turns only;
-//! * the custody is gen3's drain manifest rule: `<global>/.state/node-drain/<node>/latest.json` and the epoch record it
-//!   names, written epoch-first, read only when both agree (gen3 fleetdrain.py `_read_manifest` pair);
-//! * the GENERATION is the node's own maintenance hold's (hub meld 7df90f0d: fabd's `node_holds[<node>]` that `fab
-//!   maint` sets, `extra.drain_gen`, projected (opt-in, fab's `node.maint_marker_dir`) to `<fab home>/fab-maint/<node>` and read by [`node_hold`]), or `--gen`
-//!   for a seat-only drain, minted only when neither names one. A return of any other gen than the drain record's, or
-//!   while the node's hold names a different gen, is refused, and a seat's rest is ended only when it is still the very
-//!   rest this gen wrote (gen3 `_end_drain_rest`: `at` unchanged), so a stale return never clears a newer drain or an
-//!   owner's own hold.
-//!
-//! NOTHING WAITS IN THE REQUEST (a `cli.run` answers inside `client.op_deadline_ms`, 30 s). The verbs write the record and
-//! answer; the seat waker's look (crate::waketick, every `bones.seat_wake.look_s`, beside the queued relaunches) runs
-//! [`step`] on each node with work: it queues each drained seat's stop, and on a requested return starts the seats tier by
-//! tier in the order `seats.node_return_order` names (shipped empty: one tier, each project's lead first; the hub's
-//! override carries the 12-08 rest row's bring-up order, one group of projects, then a second group, then the
-//! longtail; `seats.node_return_batch` at once),
-//! ending only this generation's rest on each. A started seat is then proven back as what it was at the drain: its chat
-//! waiter armed (crate::census::seat_waiter), its carry plugin loaded from no stale release root
-//! (`seats.node_return_stale_roots`), its face bound. One that fails within `seats.node_return_check_s` is rested again
-//! under the same generation with the failure named, so it stays in maintenance at zero capacity; asking the return
-//! again retries it.
-//!
-//! THE NODE'S OWN HOLD OPENS AND RETURNS IT TOO ([`follow_hold`], 12-14). A unit identity is never granted seats.manage
-//! (units.grants), so a node's maintenance service unit could not run `fleet seat drain` before it power-cycled a node. The look
-//! follows each node's hold marker instead (the one fab projects from `fab node drain|maintain`, which the unit already
-//! sets): a marker naming a drain gen opens that gen's seat drain when none is open, as the waker's own act, and the record
-//! says so (`opened` [`OPENED_BY_HOLD`]); once no hold stands (the marker cleared or expired) the waker returns that drain as
-//! `fleet seat return` would. A drain opened by hand is only ever returned by hand; a plain hold (no gen: `fab maint`, a game,
-//! a booking) opens nothing; a missing marker directory or `seats.node_hold_follow` false changes nothing.
+//! THE NODE'S OWN HOLD OPENS AND RETURNS IT TOO. A unit identity is never granted seats.manage (units.grants), so a
+//! node's maintenance service unit could not run `fleet seat drain` before it power-cycled a node. The look follows
+//! each node's hold marker instead (the one fab projects from `fab node drain|maintain`, which the unit already
+//! sets): a marker naming a drain gen opens that gen's seat drain when none is open, as the waker's own act, and
+//! the record says so (`opened` [`OPENED_BY_HOLD`]); once no hold stands (the marker cleared or expired) the waker
+//! returns that drain as `fleet seat return` would. A drain opened by hand is only ever returned by hand; a plain
+//! hold (no gen: `fab maint`, a game, a booking) opens nothing; a missing marker directory or
+//! `seats.node_hold_follow` false changes nothing.
 //!
 //! `--dry-run` reads everything and writes nothing. The acts are behind [`Ports`], so a fake process table proves the plan.
 
@@ -113,7 +87,6 @@ pub struct Member {
     pub why: Option<String>,
 }
 
-/// The drain of one node at one generation (gen3 fleetdrain.py's manifest, scoped to a node).
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct Manifest {
     pub v: i64,
@@ -168,8 +141,6 @@ pub fn node_dir(global: &Path, node: &str) -> PathBuf { global.join(".state").jo
 
 pub fn epoch_of(node: &str, gen: &str) -> String { format!("{node}-{gen}") }
 
-/// The node's maintenance hold, as a drain and a return need it (one worker seat read fe16d6d2: an active hold that names
-/// no gen must never read as no hold, or a newer hold could not stop a stale return).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum NodeHold {
     /// No active hold: no marker, or one past its expiry.
@@ -185,15 +156,10 @@ pub enum NodeHold {
     Unreadable(String),
 }
 
-/// fabd's marker token for a hold's drain gen, right after the expiry (hub meld 516ac542).
 pub const GEN_TOKEN: &str = "drain_gen=";
 /// The gen fabd writes for a gen it did not mint.
 pub const INVALID_GEN: &str = "invalid";
 
-/// The node's maintenance hold from fabd's marker §<dir>/<node>§ (hub meld 516ac542, fab §node.maint_marker_dir§):
-/// §<expiry> drain_gen=<G> <reason> (by <holder>) [fabd node hold]§, the gen only as the word right after the expiry (a
-/// reason's own §drain_gen=§ is defused to §drain_gen:§ by the writer); a plain hold writes no token. A line whose expiry
-/// is no number has no known end, so it is active.
 pub fn node_hold(dir: &Path, node: &str, now: f64) -> NodeHold {
     if !valid_node(node) { return NodeHold::Unreadable(format!("{node:?} is not a node name")); }
     if std::fs::symlink_metadata(dir).is_err() {
@@ -232,7 +198,6 @@ pub fn return_refusal(node: &str, gen: &str, hold: &NodeHold) -> Option<String> 
 
 pub fn valid_gen(gen: &str) -> bool { gen != INVALID_GEN && valid_node(gen) }
 
-/// The node's latest drain: absent, read (its epoch record agrees), or UNKNOWN (gen3 `_read_manifest` with `pair`).
 pub fn read_latest(global: &Path, node: &str) -> Reader<Manifest> {
     if !valid_node(node) { return Reader::Unknown(format!("{node:?} is not a node name")); }
     let dir = node_dir(global, node);
@@ -259,7 +224,6 @@ fn read_one(path: &Path) -> Result<Option<Manifest>, String> {
     Ok(Some(m))
 }
 
-/// Write the epoch record, then latest (gen3 `_write`: the epoch first, so a torn write reads UNKNOWN, never older custody).
 pub fn write(global: &Path, m: &Manifest) -> Result<(), String> {
     if !valid_node(&m.node) { return Err(format!("{:?} is not a node name", m.node)); }
     let dir = node_dir(global, &m.node);
@@ -282,7 +246,6 @@ pub fn status_phrase(rest: &RestRecord, now: f64) -> Option<String> {
     Some(format!("MAINTENANCE node {node} {gen}: 0 capacity until `fleet seat return --node {node}` proves it back"))
 }
 
-/// The rest this gen wrote, still standing and unchanged (gen3 `_end_drain_rest`): only it is ended by a return.
 pub fn ours(rest: &Reader<RestRecord>, node: &str, gen: &str, rest_at: Option<f64>, now: f64) -> bool {
     let Reader::Read(r) = rest else { return false };
     !crate::wake::rest::over(r, now) && Some(r.at) == rest_at && maintenance_of(r).is_some_and(|(n, g)| n == node && g == gen)

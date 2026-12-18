@@ -1,13 +1,6 @@
-//! The frame card a stack breach page carries: the breached number broken down by its own parts, and the frame question
-//! (gen3 fleetd/framecard.py, hotfix eccac68243d2 covering e5ee4bc729ff, 7bb1b10f173f and 34e48d1f0e21).
-//!
-//! THE CLASS (12-04). A breach page named a suspect or a total; the seat cured the suspect; nobody broke the breached
-//! number down by its own parts. Every cure of "the Python front over a core" aimed at the bones clock, which a per-thread
-//! read of the front then showed was 19% of its CPU (lane-wait 24%, hook-after 19%, the land meter 11%).
-//!
-//! THE CURE. A page carries, when first sent, its own number by its parts, largest first (`PARTS:`), and the frame
-//! question (`FRAME:`). One helper; each page site appends its lines. gen3's third site, the land meter's timed revert
-//! that missed its band (CURE + FRAME), is duty 4's: gen5's meter doses no revert yet.
+//! THE CLASS. A breach page named a suspect or a total; the seat cured the suspect; nobody broke the breached
+//! number down by its own parts. Every cure of "the Python front over a core" aimed at the bones clock, which a
+//! per-thread read of the front then showed was 19% of its CPU (lane-wait 24%, hook-after 19%, the land meter 11%).
 //!
 //! PARTS SOURCES, each read once when a page is composed, never per tick:
 //! - `front_cpu`: the front's CPU by thread-name prefix, from `/proc/<pid>/task/*/stat` read twice. The page site takes
@@ -28,8 +21,6 @@ use serde_json::{Map, Value};
 use std::collections::BTreeMap;
 use std::path::Path;
 
-/// The clock ticks a second of `/proc/<pid>/task/*/stat`'s utime and stime count in: Linux's USER_HZ, 100 on every
-/// architecture fleet runs on (gen3 reads `os.sysconf("SC_CLK_TCK")` and falls back to the same 100).
 pub const USER_HZ: u64 = 100;
 
 /// The stack items whose number has a parts source here, by the item name the stack prints, and that source's kind.
@@ -41,7 +32,6 @@ const ITEM_KINDS: [(&str, &str); 4] = [
     ("task births", "births"),
 ];
 
-/// The settings the card reads, each with gen3's shipped catalog default.
 #[derive(Clone, Debug, PartialEq)]
 pub struct FrameCardSettings {
     /// `stack.breach_breakdown` (true): whether a breach page carries its card when first sent.
@@ -75,8 +65,6 @@ impl Default for FrameCardSettings {
 }
 
 impl FrameCardSettings {
-    /// The card's settings from the state root's flat settings: a key that is absent, of another type or outside its
-    /// catalog bounds keeps its default (gen3 `pk.setting_or`).
     pub fn from_values(values: &Map<String, Value>) -> Self {
         let d = Self::default();
         let num = |key: &str, lo: f64, hi: f64| values.get(key).and_then(Value::as_f64).filter(|v| (lo..=hi).contains(v));
@@ -123,8 +111,6 @@ pub enum FrontRead<'a> {
 /// One thread-level hook rung row: (name, calls, wall ms); a `<rung>/<step>` name is inside its rung.
 pub type Rung = (String, u64, f64);
 
-/// One hook event's rung table (gen3 `fleet hooks status --json` stats.rungs): its whole wall, the wall no rung named,
-/// and its rungs.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct RungEvent {
     pub wall_ms: f64,
@@ -173,7 +159,7 @@ fn thread_ticks(proc_root: &Path, pid: u32) -> Result<BTreeMap<String, (String, 
         let tid = entry.map_err(|e| unread(&e))?.file_name().to_string_lossy().into_owned();
         let raw = match fleetd_infra::fs::read_regular(&base.join(&tid).join("stat")) {
             Ok(bytes) => String::from_utf8_lossy(&bytes).into_owned(),
-            Err(_) => continue, // a thread that ended between the listing and the read (gen3 does the same)
+            Err(_) => continue,
         };
         let (Some(open), Some(close)) = (raw.find('('), raw.rfind(')')) else { continue };
         if close <= open {
@@ -271,7 +257,6 @@ fn front_cpu(facts: &Facts, settings: &FrameCardSettings) -> String {
         .filter(|p| p.1 > 0)
         .map(|(name, ticks, n)| format!("{name} {}{}", pct(*ticks as f64, total), if *n > 1 { format!(" x{n}") } else { String::new() }))
         .collect();
-    // gen3 7bb1b10f173f: the other names are the threads past the top that spent CPU in the window, never every name.
     let rest: Vec<&(String, u64, usize)> = got.parts[top..].iter().filter(|p| p.1 > 0).collect();
     let rest_ticks: u64 = rest.iter().fold(0u64, |acc, p| acc.saturating_add(p.1));
     if rest_ticks > 0 {
@@ -395,8 +380,6 @@ pub fn for_items(items: &[StackItem], facts: &Facts, settings: &FrameCardSetting
     for_breach(&kinds, facts, settings)
 }
 
-/// The `CURE:` and `FRAME:` lines a timed revert that did not bring its stage back inside its band carries
-/// (gen3 `fleetd/framecard.py::cure_missed`, hotfix `eccac68243d2`). Empty when `stack.breach_breakdown` is off.
 pub fn cure_missed(what: &str, settings: &FrameCardSettings, read: bool) -> Vec<String> {
     if !settings.enabled {
         return Vec::new();

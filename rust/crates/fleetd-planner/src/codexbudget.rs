@@ -1,6 +1,3 @@
-//! The Codex pool budget, history, runway and per-seat burn pass (gen3 `fleetd/codexbudgetpass.py` over
-//! `fleetd/proxyusage.py` and `fleetd/codexresetcore.py`).
-//!
 //! Writes `.state/codex-pool-budget.json`, appends `.state/codex-budget-history.jsonl`, and writes
 //! `.state/codex-runway.json` + `.state/seat-burn.json` under `<global>/.state` for `publisher::Facts::codex_facts`,
 //! `burn::accounts::codex_account_block`, `burn::runway`, and `fleetd-console`'s reset inventory reader.
@@ -21,8 +18,7 @@ use crate::settings::Settings;
 use fleetd_infra::child;
 use fleetd_infra::fs::{open_no_follow, read_no_follow, replace_atomic, LockGuard, ReplaceOptions};
 use fleetd_infra::json::{decode, encode, truthy, truthy_opt};
-use fleetd_infra::ledger_resume::{self, bits_json, bits_of, checkpoint_path, fold_kept_since, pace_this_thread, Checkpoint, LedgerCursor};
-use fleetd_infra::tail::seek_since;
+use fleetd_infra::ledger_resume::{self, bits_json, bits_of, checkpoint_path, fold_kept_since, pace_this_thread, window_start_with, Checkpoint, LedgerCursor};
 use fleetd_infra::time::{civil_from_days, UtcTimestamp, Zone};
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, BTreeSet};
@@ -52,8 +48,6 @@ const CREDITS_DEPLETED_TYPES: [&str; 2] = ["workspace_member_credits_depleted", 
 const WALL_UNRECOGNISED: &str = "unrecognised";
 const RECORD_MAX_BYTES: u64 = 16 << 20;
 const MAX_PROBE_BODY: usize = 1 << 20;
-const SEEK_GRAIN: u64 = 65536;
-const SEEK_PROBE: usize = 64;
 const USAGE_CKPT_NAME: &str = "codex-budget-usage";
 const MAX_CREDITS_PER_ACCOUNT: i64 = 256;
 const MAX_WORKER_DELAY_S: f64 = 86_400.0;
@@ -312,6 +306,36 @@ pub(crate) fn weekly_used(data: &Value, now: f64) -> Option<f64> {
     num(fleetd_infra::codexreset::weekly_window(&row)?.get("used_percent"))
 }
 
+/// One pooled budget row re-read from a fresh `wham/usage` answer: the same fields `probe` derives,
+/// over the standing row's identity (the auto-reset pass's near-member re-read). None when the answer
+/// does not read as a usage body — the caller keeps the standing row.
+pub(crate) fn refresh_row(row: &Value, data: &Value, now: f64, ceiling: f64) -> Option<Value> {
+    let obj = data.as_object()?;
+    validate_windows(data).ok()?;
+    let keep = |k: &str| row.get(k).cloned().unwrap_or(Value::Null);
+    let plan = if obj.contains_key("plan_type") { account_plan(data, "plan_type") }
+        else { row.get("plan").and_then(Value::as_str).map(str::trim).filter(|p| !p.is_empty()).map(str::to_owned) };
+    let email = non_empty_str(obj.get("email")).or_else(|| row.get("email").and_then(Value::as_str).map(str::to_owned));
+    let reached = reached_type(data);
+    let balance = usage_balance(data);
+    let (rl, gauges) = (obj.get("rate_limit").and_then(Value::as_object), codex_gauges(data));
+    let windows = windows_of(&gauges, now);
+    let binding = windows.iter().max_by(|a, b| {
+        num(a.get("used_percent")).unwrap_or(0.0).total_cmp(&num(b.get("used_percent")).unwrap_or(0.0))
+            .then_with(|| a["seconds"].as_i64().unwrap_or(0).cmp(&b["seconds"].as_i64().unwrap_or(0)))
+    }).cloned();
+    let allowed = rl.and_then(|r| r.get("allowed")).cloned().unwrap_or(Value::Null);
+    let exhausted = rl.is_some_and(|r| truthy_opt(r.get("limit_reached"))) || allowed == Value::Bool(false)
+        || windows.iter().any(|w| num(w.get("used_percent")).unwrap_or(0.0) >= 100.0);
+    let longest_pct = windows.first().and_then(|w| num(w.get("used_percent")));
+    let state = if exhausted { "exhausted" } else if longest_pct.is_some_and(|p| p >= ceiling) { "near" } else { "ok" };
+    Some(json!({"account_id": keep("account_id"), "user_id": keep("user_id"), "email": email,
+               "plan": plan, "tier": keep("tier"), "file": keep("file"), "state": state,
+               "status": if exhausted { "blocked" } else { "allowed" }, "allowed": allowed,
+               "reached_type": reached, "note": null, "windows": windows, "binding": binding,
+               "longest_pct": longest_pct, "reset_credits": balance}))
+}
+
 fn longest_window(windows: Option<&Value>) -> Option<&Value> {
     let best = windows?.as_array()?.iter().filter(|w| w.is_object())
         .max_by(|a, b| num(a.get("seconds")).unwrap_or(0.0).total_cmp(&num(b.get("seconds")).unwrap_or(0.0)))?;
@@ -517,9 +541,17 @@ impl UsageFold {
         let bucket_s = bucket_s.max(1);
         let since = now - retain_s;
         let ckpt = checkpoint_path(path, USAGE_CKPT_NAME);
-        let meta = std::fs::symlink_metadata(path).map_err(|e| {
+        let segs = ledger_resume::segments(path).map_err(|e| {
             self.slot = None;
             format!("{}: {e}", path.display())
+        })?;
+        let Some(active) = segs.last() else {
+            self.slot = None;
+            return Err(format!("{}: No such file or directory", path.display()));
+        };
+        let meta = std::fs::symlink_metadata(&active.path).map_err(|e| {
+            self.slot = None;
+            format!("{}: {e}", active.path.display())
         })?;
         let key = file_key(&meta);
         if self.slot.is_none() {
@@ -539,7 +571,7 @@ impl UsageFold {
             path,
             &ckpt,
             &mut self.slot,
-            |file, size| seek_since(file, size, seek_at, SEEK_GRAIN, SEEK_PROBE, ts_of_line),
+            window_start_with(seek_at, ts_of_line),
             || UsageState { key, bucket_s, floor: since, ..UsageState::default() },
             |f, off, line| f.fold_line(off, line),
             |f| { f.key = key; f.prune(since); },
@@ -716,6 +748,10 @@ fn runway_account(
     let reached = non_empty_str(entry.get("reached_type"));
     let mut rec = json!({
         "account": if label.is_empty() { "?".to_owned() } else { mask_identity(label) },
+        // The login's one-way digest (label_of: the email, else the short account id, else the file): the name an
+        // owner writes in capacity.promised_resets, hashed the same way by the pool's member_logins; the raw login
+        // is private and is never published.
+        "login_digest": if label.is_empty() { Value::Null } else { json!(credhomes::login_digest(label)) },
         "effective_plan": bound["effective_plan"], "plan_member": bound["plan_member"], "plan_proven": proven,
         "member": member, "proven": proven, "plan": plan, "state": "unread", "why": null, "window": null,
         "used_pct": null, "pct_per_hour": null, "pace_window": pace_cfg.dry_window.0, "points": 0, "reset_at": null,

@@ -15,18 +15,13 @@ use std::process::{Child, Command};
 use std::time::{Duration, Instant};
 
 mod at;
-pub use at::EntryStat;
+pub use at::{EntryStat, HeldDirEntry, HeldFileType, HeldReadDir};
 pub mod chain;
 pub mod configwrite;
 pub mod json_cas;
 mod walk;
 pub use walk::DirStack;
 
-/// Exclusive flock(2) lock, the same lock gen3's Python `fcntl.flock` takes, so the
-/// two contend on one inode. It is granted only while the path still names the
-/// locked inode. Dropping the guard explicitly unlocks the open file description
-/// before closing the descriptor, so a concurrent thread's pre-exec child cannot
-/// keep the lock alive after drop.
 #[derive(Debug)]
 #[must_use = "dropping the guard releases the lock"]
 pub struct LockGuard {
@@ -48,8 +43,6 @@ impl LockGuard {
         Self::try_lock_with(path, true)
     }
 
-    /// Like `try_exclusive` on a lock file that must already exist: a missing one is `NotFound`, never created (gen3
-    /// opens a victim that is its own lock without O_CREAT, so a victim gone since the scan is never minted again).
     pub fn try_existing(path: &Path) -> io::Result<Self> {
         Self::try_lock_with(path, false)
     }
@@ -98,9 +91,8 @@ impl LockGuard {
 /// Exclusive flock(2) lock that a child spawned through [`InheritedLock::spawn_holding`] keeps held until the last
 /// descriptor for its open file description closes: once lent so, dropping this guard never explicitly unlocks a
 /// description that child may still hold. A guard that lent it to no child unlocks on drop as [`LockGuard`] does: a
-/// sibling thread's fork(2) duplicates every descriptor until its child reaches exec, so a guard that only closed would
-/// leave its lock held by a process that never asked for it (12-11: a follow tick read "hold: another follow ... holds
-/// follow.lock" behind its own previous tick under a loaded suite).
+/// sibling thread's fork(2) duplicates every descriptor until its child reaches exec, so a guard that only closed
+/// would leave its lock held by a process that never asked for it.
 #[derive(Debug)]
 #[must_use = "keep the guard alive while the parent needs the lock"]
 pub struct InheritedLock(File, std::sync::atomic::AtomicBool);
@@ -221,10 +213,13 @@ pub fn is_symlink_error(err: &io::Error) -> bool {
 /// contents (even if it is a device or FIFO) or following a final symlink.
 /// The caller owns ancestor stability and must reject unwanted file types.
 pub fn pin_no_follow(path: &Path) -> io::Result<File> {
-    OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_PATH | libc::O_NOFOLLOW)
-        .open(path)
+    #[cfg(target_os = "linux")]
+    let flags = libc::O_PATH | libc::O_NOFOLLOW;
+    #[cfg(target_os = "macos")]
+    let flags = libc::O_EVTONLY | libc::O_SYMLINK;
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    let flags = libc::O_NOFOLLOW | libc::O_NONBLOCK;
+    OpenOptions::new().read(true).custom_flags(flags).open(path)
 }
 
 /// A state file's bytes, read through its final component without following a link: a regular file, else
@@ -233,13 +228,66 @@ pub fn read_regular(path: &Path) -> io::Result<Vec<u8>> {
     read_no_follow(path, u64::MAX, false).map(|(bytes, _)| bytes)
 }
 
-/// A file gen3 and gen5 share, as its readers and writers must name it: the regular file a final link names, else
-/// `path` itself. gen3's scripts/deploy.py `lay_front_state` lays gen3's own files into the front's state root as file
-/// links (FRONT_SHARED: `.state/actors.json`, `.state/proxywatch.json`, `.state/.proxywatch-state.lock`,
-/// `registry.json`). [`replace_atomic`] replaces a final link and [`read_regular`] refuses one, so a writer handed that
-/// root would leave gen3 and gen5 two files that diverge silently from then on. Resolve first, then lock, read and
-/// replace the target. A link to a directory, a FIFO, a socket or a device is refused, never followed, and so is a loop.
-///
+/// FIFO-trim a JSONL state file to its newest whole lines. Keeps the smallest suffix that is at most `max_bytes`
+/// AND holds at least `min_lines` complete lines; when even `min_lines` lines would exceed `max_bytes` the floor
+/// wins and exactly `min_lines` lines are kept. A file already within the bound, missing, or holding fewer complete
+/// lines than the floor is left alone (`Ok(false)`). The kept bytes start on a line boundary, so no reader ever
+/// sees half a row; the file's mode is preserved. The rewrite is a temp file renamed over `path` in the same
+/// directory ([`replace_atomic`]), never a truncate in place, so a reader's fold sees the new inode whole. The
+/// caller owns the path's parent and any writer lock shared with appenders.
+pub fn trim_jsonl_tail(path: &Path, max_bytes: u64, min_lines: usize) -> io::Result<bool> {
+    // The common case is an append that stayed under the cap: a stat, not a read.
+    if fs::symlink_metadata(path).map(|m| m.is_file() && m.len() <= max_bytes).unwrap_or(true) {
+        return Ok(false);
+    }
+    let data = read_regular(path)?;
+    let n = data.len();
+    if n as u64 <= max_bytes {
+        return Ok(false);
+    }
+    // floor_start: the earliest offset that still keeps `min_lines` complete lines (a trailing partial line rides
+    // along but is not counted). 0 when the file holds fewer complete lines than the floor: keep everything.
+    let mut floor_start = 0usize;
+    if min_lines > 0 {
+        let mut seen = 0usize;
+        for (i, b) in data.iter().enumerate().rev() {
+            if *b == b'\n' {
+                seen += 1;
+                if seen == min_lines {
+                    floor_start = i + 1;
+                    break;
+                }
+            }
+        }
+        if seen < min_lines {
+            return Ok(false);
+        }
+    }
+    // byte_start: the earliest offset whose suffix fits `max_bytes`, advanced to the next line boundary. It can
+    // reach `n` when no line boundary sits inside the last `max_bytes` (one giant tail line): the byte bound is then
+    // infeasible and the floor's own start governs.
+    let mut byte_start = n.saturating_sub(max_bytes as usize);
+    while byte_start > 0 && byte_start < n && data[byte_start - 1] != b'\n' {
+        byte_start += 1;
+    }
+    let start = if min_lines > 0 && !(byte_start < n && byte_start <= floor_start) {
+        floor_start
+    } else {
+        byte_start
+    };
+    if start == 0 || start >= n {
+        return Ok(false);
+    }
+    let meta = fs::symlink_metadata(path)?;
+    if !meta.is_file() {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "not a regular file"));
+    }
+    let mode = meta.permissions().mode() & 0o777;
+    replace_atomic(path, &data[start..], ReplaceOptions { mode })
+        .map_err(|e| io::Error::other(e.to_string()))?;
+    Ok(true)
+}
+
 /// A link whose name is not there yet names where its writer creates it: `lay_front_state` lays the file links before
 /// their writers ever run (a fresh node has a `registry.json` link and no registry), so a dangling chain answers the
 /// absent name its last link names, in that link's real directory, and a reader of it reads an absent file. Only the
@@ -332,11 +380,15 @@ impl HeldDirectory {
         if !path.is_absolute() {
             return Err(io::ErrorKind::InvalidInput.into());
         }
+        #[cfg(target_os = "linux")]
+        let step_flags = libc::O_PATH | libc::O_DIRECTORY;
+        #[cfg(not(target_os = "linux"))]
+        let step_flags = libc::O_RDONLY | libc::O_DIRECTORY;
         let mut dir = open_directory(Path::new("/"))?;
         for part in path.components() {
             match part {
                 Component::RootDir | Component::CurDir => {}
-                Component::Normal(name) => dir = open_child(&dir, name, libc::O_PATH | libc::O_DIRECTORY)?,
+                Component::Normal(name) => dir = open_child(&dir, name, step_flags)?,
                 _ => return Err(io::ErrorKind::InvalidInput.into()),
             }
         }
@@ -374,20 +426,29 @@ impl HeldDirectory {
         open_child(&self.0, name, libc::O_RDONLY | libc::O_DIRECTORY).map(Self)
     }
 
+    #[cfg(target_os = "linux")]
     fn descriptor_path(&self) -> std::path::PathBuf {
         std::path::PathBuf::from(format!("/proc/self/fd/{}", self.0.as_raw_fd()))
     }
 
     /// Enumerate this held inode, not the path it was opened from. Callers should open each returned name relative to `self`.
-    pub fn read_dir(&self) -> io::Result<fs::ReadDir> {
-        fs::read_dir(self.descriptor_path())
+    pub fn read_dir(&self) -> io::Result<HeldReadDir> {
+        at::read_dir(&self.0)
     }
 
-    /// Durably replace one plain child on this held inode. The shared replacement primitive opens the
-    /// kernel's descriptor link (not the original name), so it also works when `self` was opened with `O_PATH`.
+    /// Durably replace one plain child on this held inode. On Linux this routes through the
+    /// kernel's descriptor link so it also works when `self` was opened with `O_PATH`; on macOS
+    /// it stages and renames directly under `&self.0` without `/proc`.
     pub fn replace_atomic(&self, name: &std::ffi::OsStr, data: &[u8], options: ReplaceOptions) -> Result<(), ReplaceError> {
         check_child_name(name).map_err(ReplaceError::NotPublished)?;
-        replace_atomic(&self.descriptor_path().join(name), data, options)
+        #[cfg(target_os = "linux")]
+        {
+            replace_atomic(&self.descriptor_path().join(name), data, options)
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            replace_in_open_dir(&self.0, name, data, options)
+        }
     }
 
     /// Open a plain child directory, creating it if absent. A link at that name is never followed.
@@ -396,11 +457,7 @@ impl HeldDirectory {
             Err(e) if e.kind() == io::ErrorKind::NotFound => {}
             opened => return opened,
         }
-        // std has no mkdirat: name the held parent through the kernel's procfs descriptor entry.
-        // Only a checked, plain component reaches here; mkdir does not follow that component.
-        use std::os::fd::AsRawFd;
-        let parent = std::path::PathBuf::from(format!("/proc/self/fd/{}", self.0.as_raw_fd()));
-        match fs::create_dir(parent.join(name)) {
+        match at::mkdirat(&self.0, name, 0o777) {
             Ok(()) => {}
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
             Err(e) => return Err(e),
@@ -500,16 +557,37 @@ impl HeldDirectory {
                 Ok(child)
             }
             Err(err) if matches!(err.raw_os_error(), Some(libc::EACCES | libc::EPERM)) => {
-                let pinned = open_child(&self.0, name, libc::O_PATH | libc::O_DIRECTORY)?;
-                let st = at::fstat(&pinned)?;
-                require_dir_identity(&st, expected_dev, expected_ino, expected_mnt_id, "changed before its mode could be restored")?;
-                require_write_custody(&st, euid, "directory lacks write custody")?;
-                // A 0o000 dir has no +x so fstatat(pinned, "..") returns EACCES until mode is restored;
-                // verify `self/name` still pins the exact `(dev, ino, mnt_id)` right before restoring u+rwx.
-                require_dir_identity(&at::fstatat_no_follow(&self.0, name)?, expected_dev, expected_ino, expected_mnt_id, "directory moved outside custody")?;
-                fs::set_permissions(format!("/proc/self/fd/{}", pinned.as_raw_fd()), Permissions::from_mode((st.mode & 0o7777) | 0o700))?;
-                let file = open_child(&self.0, name, libc::O_RDONLY | libc::O_DIRECTORY)?;
-                Ok(verify_opened(file)?.0)
+                #[cfg(target_os = "linux")]
+                {
+                    let pinned = open_child(&self.0, name, libc::O_PATH | libc::O_DIRECTORY)?;
+                    let st = at::fstat(&pinned)?;
+                    require_dir_identity(&st, expected_dev, expected_ino, expected_mnt_id, "changed before its mode could be restored")?;
+                    require_write_custody(&st, euid, "directory lacks write custody")?;
+                    // A 0o000 dir has no +x so fstatat(pinned, "..") returns EACCES until mode is restored;
+                    // verify `self/name` still pins the exact `(dev, ino, mnt_id)` right before restoring u+rwx.
+                    require_dir_identity(&at::fstatat_no_follow(&self.0, name)?, expected_dev, expected_ino, expected_mnt_id, "directory moved outside custody")?;
+                    let restored = (st.mode & 0o7777) | 0o700;
+                    fs::set_permissions(format!("/proc/self/fd/{}", pinned.as_raw_fd()), Permissions::from_mode(restored))?;
+                    let file = open_child(&self.0, name, libc::O_RDONLY | libc::O_DIRECTORY)?;
+                    Ok(verify_opened(file)?.0)
+                }
+                #[cfg(target_os = "macos")]
+                {
+                    // XNU returns `EBADF` for `fchmod` on `O_EVTONLY` descriptors; verify `self/name`'s
+                    // `(dev, ino)` and write custody via `fstatat(AT_SYMLINK_NOFOLLOW)`, then restore
+                    // `u+rwx` through the held parent fd via `fchmodat(AT_SYMLINK_NOFOLLOW)` before reopen.
+                    let st = at::fstatat_no_follow(&self.0, name)?;
+                    require_dir_identity(&st, expected_dev, expected_ino, expected_mnt_id, "changed before its mode could be restored")?;
+                    require_write_custody(&st, euid, "directory lacks write custody")?;
+                    let restored = (st.mode & 0o7777) | 0o700;
+                    at::fchmodat_no_follow(&self.0, name, restored)?;
+                    let file = open_child(&self.0, name, libc::O_RDONLY | libc::O_DIRECTORY)?;
+                    Ok(verify_opened(file)?.0)
+                }
+                #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+                {
+                    Err(err)
+                }
             }
             Err(err) => Err(err),
         }
@@ -604,9 +682,7 @@ fn try_lock(file: &File) -> io::Result<()> {
     }
 }
 
-/// Whether `path` still names the inode `file` holds. A holder may unlink its
-/// lock file before releasing it (gen3 fabd/cachecap.py evict does); a waiter
-/// that opened the old inode would otherwise hold a lock nobody else contends.
+/// Whether `path` still names the inode `file` holds.
 fn names_inode(path: &Path, file: &File) -> io::Result<bool> {
     let held = file.metadata()?;
     match fs::symlink_metadata(path) {
@@ -621,6 +697,16 @@ fn wait_lock(
     open: fn(&Path) -> io::Result<File>,
     deadline: Instant,
     poll: Duration,
+) -> io::Result<LockGuard> {
+    wait_lock_with(path, open, deadline, poll, || {})
+}
+
+fn wait_lock_with(
+    path: &Path,
+    open: fn(&Path) -> io::Result<File>,
+    deadline: Instant,
+    poll: Duration,
+    mut on_contended: impl FnMut(),
 ) -> io::Result<LockGuard> {
     if poll.is_zero() {
         return Err(io::ErrorKind::InvalidInput.into());
@@ -637,7 +723,10 @@ fn wait_lock(
                 file = open(path)?;
                 false
             }
-            Err(err) if err.kind() == io::ErrorKind::WouldBlock => true,
+            Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
+                on_contended();
+                true
+            }
             Err(err) if err.kind() == io::ErrorKind::Interrupted => false,
             Err(err) => return Err(err),
         };
@@ -684,9 +773,6 @@ impl std::error::Error for ReplaceError {
     }
 }
 
-/// Create `path` and any missing parents as private folders (0o700 before the umask), the way gen3's ledgerfile makes
-/// `.state/`: a record a writer keeps beneath the global is the fleet's alone, so its folder is too. An existing folder
-/// keeps its mode.
 pub fn create_private_dirs(path: &Path) -> io::Result<()> {
     fs::DirBuilder::new().recursive(true).mode(0o700).create(path)
 }
@@ -739,10 +825,7 @@ pub fn synced_replaces() -> u64 { SYNCED_REPLACES.load(std::sync::atomic::Orderi
 
 static SYNCED_REPLACES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-/// [`replace_atomic`] without its two syncs: one rename still shows a reader the old record or the new one whole, but a
-/// crash may keep the old. gen3's `pk.atomic_write` (fleetd/pk.py:568-593) and its native `write_py_json`
-/// (fleetd-hooks/src/settle.rs:192-212) write so. For the per-call records a hook writes on its answer's path, where the
-/// two syncs were most of the answer-commit cost (12-06: 6.8 ms of a 20 ms PreToolUse on one node).
+/// [`replace_atomic`] without its two syncs: one rename still shows a reader the old record or the new one whole, but a crash may keep the old.
 pub fn replace_unsynced(path: &Path, data: &[u8], options: ReplaceOptions) -> Result<(), ReplaceError> { replace_with_sync(path, data, options, false, |_| Ok(())).map(|_| ()) }
 
 #[cfg(target_os = "linux")]
@@ -917,13 +1000,41 @@ fn replace_with_validation(
     staged.commit_with(durable, validate, sync_directory)
 }
 
-/// A directory a writer publishes into, held open: a link to a directory is followed to the directory it names, as
-/// gen3's own `os.replace` follows it. The gen5 front's state root carries gen3's compatibility links into the fleet's
-/// `_global` (gen3 scripts/deploy.py `lay_front_state`: `chat`, `keys`, FRONT_SHARED, a row's shared_state); opened
-/// O_NOFOLLOW, every replace beneath one failed ENOTDIR (12-07: each doorbell save, so each `chat.wait` exited 2). Only
-/// the directory is followed: the names beneath it are opened, renamed and removed by the *at calls, never followed.
 pub(crate) fn open_parent_dir(dir: &Path) -> io::Result<File> {
     OpenOptions::new().read(true).custom_flags(libc::O_DIRECTORY).open(dir)
+}
+
+/// Stage a temporary file directly inside an already-open readable directory descriptor,
+/// sync it, atomically rename it over `name`, and sync `dir` — zero `/proc/self/fd` dependency.
+#[cfg(any(not(target_os = "linux"), test))]
+fn replace_in_open_dir(
+    dir: &File,
+    name: &std::ffi::OsStr,
+    data: &[u8],
+    options: ReplaceOptions,
+) -> Result<(), ReplaceError> {
+    use ReplaceError::{NotPublished, PublishedButNotSynced};
+    check_child_name(name).map_err(NotPublished)?;
+    if options.mode & !0o777 != 0 {
+        return Err(NotPublished(io::ErrorKind::InvalidInput.into()));
+    }
+    let staged = random_bytes::<16>().map_err(NotPublished)?;
+    let mut temporary = name.to_os_string();
+    temporary.push(format!(".{}.{}.tmp", std::process::id(), hex_encode(&staged)));
+    let flags = libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL;
+    let mut file = at::openat(dir, &temporary, flags, 0o600).map_err(NotPublished)?;
+    let mut cleanup = RemoveOnDrop(dir, Some(temporary));
+    file.write_all(data).map_err(NotPublished)?;
+    file.set_permissions(Permissions::from_mode(options.mode)).map_err(NotPublished)?;
+    SYNCED_REPLACES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    file.sync_all().map_err(NotPublished)?;
+    drop(file);
+    if let Some(staged_name) = cleanup.1.as_ref() {
+        at::renameat(dir, staged_name, name).map_err(NotPublished)?;
+        cleanup.1 = None;
+    }
+    dir.sync_all().map_err(PublishedButNotSynced)?;
+    Ok(())
 }
 
 /// The staged name beneath its held directory, removed unless it was published.
@@ -946,9 +1057,6 @@ fn pid_exists(pid: u32) -> bool {
     unsafe { libc::kill(raw, 0) == 0 || io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH) }
 }
 
-/// Remove dead writers' scratch files beside `path` (Gen3 `fleetd/pk.py` `reap_scratch`, `01db0372807f`..`42968ab58b`):
-/// `<base>.<pid>.<hex_tid>.tmp` whose pid no longer runs and bare legacy `<base>.tmp`. Live writers' scratches,
-/// other targets' scratches, and unrelated `.tmp` names stand untouched; unlink errors are best-effort.
 pub fn reap_scratch(path: &Path) -> Vec<String> {
     let Some(base) = path.file_name().and_then(|n| n.to_str()) else { return Vec::new(); };
     let parent = parent_dir(path);
@@ -1099,10 +1207,6 @@ pub fn read_head(path: &Path, max_bytes: u64) -> io::Result<Vec<u8>> {
     Ok(out)
 }
 
-/// A whole regular file and the metadata it was read under, gen3's `capture_claims` (fleetd/workread_claims.py): opened
-/// without following a final link, a regular file, unchanged (device, inode, size, change times) from its open to the
-/// end of the read, its length the bytes read, and still the file its name names. A writer that publishes only over
-/// what it read compares a later capture with this one. Only an initial open can report NotFound (absent).
 pub fn capture_no_follow(path: &Path) -> io::Result<(Vec<u8>, fs::Metadata)> {
     let file = open_no_follow(path, OpenOptions::new().read(true), true)?;
     capture_opened(path, file)
@@ -1122,8 +1226,15 @@ fn capture_opened(path: &Path, mut file: File) -> io::Result<(Vec<u8>, fs::Metad
     if !before.is_file() {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, "not a regular file"));
     }
-    let mut bytes = Vec::new();
-    file.read_to_end(&mut bytes).map_err(still_present)?;
+    let limit = before.size().saturating_add(1);
+    let mut bytes = Vec::with_capacity(usize::try_from(before.size().min(4 << 20)).unwrap_or(0));
+    Read::by_ref(&mut file)
+        .take(limit)
+        .read_to_end(&mut bytes)
+        .map_err(still_present)?;
+    if bytes.len() as u64 > before.size() {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "it changed while it was read"));
+    }
     let after = file.metadata().map_err(still_present)?;
     let named = fs::symlink_metadata(path).map_err(still_present)?;
     if stamp(&before) != stamp(&after) || stamp(&after) != stamp(&named) || bytes.len() as u64 != after.size() {
@@ -1142,6 +1253,16 @@ pub struct Space {
     pub files_avail: u64,
 }
 
+fn space_from_statvfs_fields(frsize: u64, bsize: u64, blocks: u64, bavail: u64, files: u64, favail: u64) -> Space {
+    let unit = if frsize != 0 { frsize } else if bsize != 0 { bsize } else { 1 };
+    Space {
+        total: blocks.saturating_mul(unit),
+        avail: bavail.saturating_mul(unit),
+        files,
+        files_avail: favail,
+    }
+}
+
 /// The filesystem holding `path` (`Space`). std has no wrapper for statvfs(3).
 #[allow(unsafe_code)]
 pub fn statvfs(path: &Path) -> io::Result<Space> {
@@ -1153,13 +1274,14 @@ pub fn statvfs(path: &Path) -> io::Result<Space> {
     if rc != 0 {
         return Err(io::Error::last_os_error());
     }
-    let unit = if got.f_frsize != 0 { got.f_frsize as u64 } else if got.f_bsize != 0 { got.f_bsize as u64 } else { 1 };
-    Ok(Space {
-        total: got.f_blocks as u64 * unit,
-        avail: got.f_bavail as u64 * unit,
-        files: got.f_files as u64,
-        files_avail: got.f_favail as u64,
-    })
+    Ok(space_from_statvfs_fields(
+        got.f_frsize as u64,
+        got.f_bsize as u64,
+        got.f_blocks as u64,
+        got.f_bavail as u64,
+        got.f_files as u64,
+        got.f_favail as u64,
+    ))
 }
 
 /// Create a named FIFO at `path` with `mode` (e.g. `0o600`). Returns `AlreadyExists` if an entry is already there.
@@ -1189,6 +1311,29 @@ pub fn open_fifo_rdwr(path: &Path) -> io::Result<File> {
     let file = unsafe { File::from_raw_fd(fd) };
     if !file.metadata()?.file_type().is_fifo() {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, "not a fifo"));
+    }
+    Ok(file)
+}
+
+/// Take descriptor `fd`, which the parent left open for this process (a pipe it reads, such as `fleet watch`'s event
+/// channel), as this process's own [`File`]. It must be above the three standard ones, open, and a pipe or FIFO; from
+/// here it is close-on-exec, so no program this process starts inherits it. Call it once per descriptor: the file owns it.
+#[allow(unsafe_code)]
+pub fn take_inherited_pipe(fd: i32) -> io::Result<File> {
+    use std::os::unix::fs::FileTypeExt;
+    if fd < 3 {
+        return Err(bad_input("descriptors 0 to 2 are the standard streams, not a channel"));
+    }
+    // SAFETY: fcntl(F_GETFD) on a number reads no memory of ours; -1 says it is not open.
+    let flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
+    // SAFETY: as above, F_SETFD only changes the descriptor's own flag.
+    if flags < 0 || unsafe { libc::fcntl(fd, libc::F_SETFD, flags | libc::FD_CLOEXEC) } < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: fd is open (F_GETFD answered) and the caller takes it once, so this File is its only owner.
+    let file = unsafe { File::from_raw_fd(fd) };
+    if !file.metadata()?.file_type().is_fifo() {
+        return Err(bad_input("the descriptor is not a pipe"));
     }
     Ok(file)
 }
@@ -1233,8 +1378,6 @@ pub fn effective_settings_root(dir: &Path) -> &Path {
 
 #[cfg(test)]
 mod tests {
-    /// A name unlinked after its open is a failure, never an absent file (neon, row on f683708d, item A): only a name
-    /// absent at the open reads NotFound.
     #[test]
     fn a_name_unlinked_after_its_open_refuses_and_never_reads_absent() {
         let scratch = Scratch::new();
@@ -1286,8 +1429,6 @@ mod tests {
         assert_eq!(fs::read(&path).unwrap(), b"keep");
     }
 
-    /// The bounded no-follow read fails closed on every shape that is not a regular file within its bound, and never hands
-    /// back a silent prefix (neon's read of 05ae3cd2, blocker 2).
     #[test]
     fn read_no_follow_refuses_links_fifos_dirs_and_anything_past_its_bound() {
         let scratch = Scratch::new();
@@ -1313,6 +1454,7 @@ mod tests {
 
     /// A file whose stat says less than it reads (st_size 0, as a /proc file states; or one that grew after the stat) is
     /// past its bound once the bytes read are: an error, in both modes, never the first `max_bytes` of it.
+    #[cfg(target_os = "linux")]
     #[test]
     fn read_no_follow_holds_its_bound_on_the_bytes_read_not_the_stat() {
         let status = Path::new("/proc/self/status");
@@ -1444,7 +1586,7 @@ mod tests {
     #[test]
     fn shared_target_follows_only_a_link_to_a_regular_file() {
         let scratch = Scratch::new();
-        let (file, dir) = (scratch.0.join("gen3.json"), scratch.0.join("dir"));
+        let (file, dir) = (scratch.0.join("prior.json"), scratch.0.join("dir"));
         fs::write(&file, b"{}").unwrap();
         fs::create_dir(&dir).unwrap();
         for (name, to) in [("file-link", &file), ("dir-link", &dir), ("dangling", &scratch.0.join("gone"))] {
@@ -1458,9 +1600,6 @@ mod tests {
         assert_eq!(shared_target(&scratch.0.join("dangling")).unwrap(), fs::canonicalize(&scratch.0).unwrap().join("gone"));
     }
 
-    /// A fresh node: gen3's `lay_front_state` lays the front's `registry.json` and `.state/actors.json` links before
-    /// either file exists. The link names where the writer creates the file, through a chain and a relative link too;
-    /// a missing directory, a loop, a directory, a FIFO and a socket stay refused.
     #[test]
     fn shared_target_names_the_absent_file_a_fresh_nodes_link_names() {
         use std::os::unix::net::UnixListener;
@@ -1471,7 +1610,7 @@ mod tests {
         let real_global = fs::canonicalize(&global).unwrap();
         symlink(global.join("registry.json"), front.join("registry.json")).unwrap();
         assert_eq!(shared_target(&front.join("registry.json")).unwrap(), real_global.join("registry.json"),
-            "a fresh node's registry link names gen3's registry, not an error");
+            "a fresh node's registry link names prior's registry, not an error");
         symlink("../../.state/actors.json", front.join(".state/actors.json")).unwrap();
         assert_eq!(shared_target(&front.join(".state/actors.json")).unwrap(), real_global.join(".state/actors.json"),
             "a relative link resolves against its own directory");
@@ -1501,8 +1640,6 @@ mod tests {
         assert_eq!(shared_target(&scratch.0.join("sock-link")).unwrap_err().kind(), io::ErrorKind::InvalidInput);
     }
 
-    /// A dangling link whose target ends in `/`, `/.` or `/..` names a directory, never a file a writer may create:
-    /// refused, never answered with the link itself or a missing directory read as a file (neon's read, 26c618e057a6).
     #[test]
     fn shared_target_refuses_a_dangling_target_that_names_a_directory() {
         let scratch = Scratch::new();
@@ -1581,23 +1718,26 @@ mod tests {
 
     #[test]
     fn a_lock_on_an_unlinked_inode_is_not_granted() {
-        // gen3 fabd/cachecap.py evict() unlinks a .lock while holding it; a waiter
-        // that opened the old inode must not share the lock with the new one's holder.
         let scratch = Scratch::new();
         let path = scratch.0.join("entry.lock");
         let held = LockGuard::try_exclusive(&path).unwrap();
         let (tx, rx) = mpsc::channel();
         let waiter_path = path.clone();
+        let mut notify = Some(tx);
         let waiter = thread::spawn(move || {
-            tx.send(()).unwrap();
-            LockGuard::exclusive_until(
+            wait_lock_with(
                 &waiter_path,
+                open_lock_file,
                 Instant::now() + Duration::from_millis(250),
                 POLL,
+                move || {
+                    if let Some(tx) = notify.take() {
+                        let _ = tx.send(());
+                    }
+                },
             )
         });
         rx.recv().unwrap();
-        thread::sleep(Duration::from_millis(40));
         fs::remove_file(&path).unwrap();
         let successor = LockGuard::try_exclusive(&path).unwrap();
         drop(held);
@@ -1650,8 +1790,7 @@ mod tests {
     fn dropping_an_inherited_lock_it_never_lent_unlocks_even_with_a_forked_copy() {
         // A sibling thread's fork() between this guard's lock and its drop leaves the child a copy of the open file
         // description until that child execs; try_clone makes that copy here, deterministically. Never lent to a
-        // spawn_holding child, the guard's drop must release the lock all the same (main: WouldBlock, the follow
-        // tick's "hold: another follow ... holds follow.lock" behind itself under a loaded suite, 12-11).
+        // spawn_holding child, the guard's drop must release the lock all the same.
         let scratch = Scratch::new();
         let path = scratch.0.join("follow.lock");
         let lock = InheritedLock::try_exclusive(&path).unwrap();
@@ -1748,6 +1887,150 @@ mod tests {
             delta <= iters * 2 + 20,
             "50x read_no_follow(64 KiB) took {delta} syscr (expected <= {}; un-presized takes ~650)",
             iters * 2 + 20
+        );
+    }
+
+    #[test]
+    fn held_directory_read_dir_and_mkdirat_work_without_proc() {
+        let scratch = Scratch::new();
+        let real = fs::canonicalize(&scratch.0).unwrap();
+        let held = HeldDirectory::open(&real).unwrap();
+
+        let sub = held.open_or_create_dir_child(std::ffi::OsStr::new("nested")).unwrap();
+        assert!(real.join("nested").is_dir());
+        // Calling again opens the existing directory.
+        let sub_again = held.open_or_create_dir_child(std::ffi::OsStr::new("nested")).unwrap();
+        assert_eq!(sub.stat().unwrap().ino, sub_again.stat().unwrap().ino);
+        // Refuses non-plain names and symlinks.
+        assert_eq!(
+            held.open_or_create_dir_child(std::ffi::OsStr::new("../escape"))
+                .err()
+                .expect("must refuse traversal")
+                .kind(),
+            io::ErrorKind::InvalidInput
+        );
+        symlink(real.join("nested"), real.join("sym_dir")).unwrap();
+        assert!(held.open_or_create_dir_child(std::ffi::OsStr::new("sym_dir")).is_err());
+
+        fs::write(real.join("file.txt"), b"hello").unwrap();
+
+        let mut seen = std::collections::BTreeMap::new();
+        for entry in held.read_dir().unwrap() {
+            let entry = entry.unwrap();
+            let ft = entry.file_type().unwrap();
+            seen.insert(
+                entry.file_name().to_string_lossy().into_owned(),
+                (ft.is_dir(), ft.is_file(), ft.is_symlink()),
+            );
+        }
+        assert_eq!(seen.get("nested"), Some(&(true, false, false)));
+        assert_eq!(seen.get("file.txt"), Some(&(false, true, false)));
+        assert_eq!(seen.get("sym_dir"), Some(&(false, false, true)));
+        assert_eq!(seen.len(), 3, "must skip . and ..: {seen:?}");
+
+        // Also works on a readable child descriptor returned by open_dir_child.
+        fs::write(real.join("nested/inner"), b"x").unwrap();
+        let inner: Vec<_> = sub
+            .read_dir()
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(inner, vec!["inner"]);
+    }
+
+    #[test]
+    fn replace_in_open_dir_publishes_replaces_symlinks_and_cleans_stage() {
+        let scratch = Scratch::new();
+        let dir = open_directory(&scratch.0).unwrap();
+        let referent = scratch.0.join("referent");
+        fs::write(&referent, b"keep").unwrap();
+        symlink(&referent, scratch.0.join("target")).unwrap();
+
+        let before = synced_replaces();
+        replace_in_open_dir(&dir, std::ffi::OsStr::new("target"), b"fresh", ReplaceOptions { mode: 0o640 }).unwrap();
+        assert!(synced_replaces() > before);
+        assert_eq!(fs::read(&referent).unwrap(), b"keep");
+        assert!(!fs::symlink_metadata(scratch.0.join("target")).unwrap().file_type().is_symlink());
+        assert_eq!(fs::read(scratch.0.join("target")).unwrap(), b"fresh");
+        assert_eq!(fs::metadata(scratch.0.join("target")).unwrap().permissions().mode() & 0o777, 0o640);
+
+        // Renaming over a directory fails NotPublished and cleans up the staged temp file.
+        fs::create_dir(scratch.0.join("sub")).unwrap();
+        assert!(matches!(
+            replace_in_open_dir(&dir, std::ffi::OsStr::new("sub"), b"nope", ReplaceOptions { mode: 0o600 }),
+            Err(ReplaceError::NotPublished(_))
+        ));
+        let names: Vec<_> = fs::read_dir(&scratch.0)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert!(!names.iter().any(|n| n.ends_with(".tmp")), "leftover temp file: {names:?}");
+    }
+
+    #[test]
+    fn open_dir_child_restore_mode_recovers_zero_mode_dir() {
+        let scratch = Scratch::new();
+        let real = fs::canonicalize(&scratch.0).unwrap();
+        let child_path = real.join("locked");
+        fs::create_dir(&child_path).unwrap();
+        let held = HeldDirectory::open(&real).unwrap();
+        let st = held.stat_child(std::ffi::OsStr::new("locked")).unwrap();
+        fs::set_permissions(&child_path, Permissions::from_mode(0o000)).unwrap();
+
+        let reopened = held
+            .open_dir_child_restore_mode(std::ffi::OsStr::new("locked"), st.dev, st.ino, st.mnt_id, st.uid)
+            .unwrap();
+        assert_eq!(reopened.stat().unwrap().ino, st.ino);
+        assert_eq!(fs::metadata(&child_path).unwrap().permissions().mode() & 0o700, 0o700);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn capture_opened_bounds_read_to_stat_size_plus_one() {
+        use std::io::Seek;
+
+        let status = Path::new("/proc/self/status");
+        assert_eq!(fs::metadata(status).unwrap().len(), 0);
+        assert!(fs::read(status).unwrap().len() > 64);
+        let opened = open_no_follow(status, OpenOptions::new().read(true), true).unwrap();
+        let mut dup = opened.try_clone().unwrap();
+        let err = capture_opened(status, opened).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData, "{err}");
+        let pos = dup.stream_position().unwrap();
+        assert!(
+            pos <= 1,
+            "capture_opened read {pos} bytes past st_size=0 instead of stopping at st_size + 1"
+        );
+    }
+
+    #[test]
+    fn statvfs_space_saturates_on_block_count_overflow() {
+        assert_eq!(
+            space_from_statvfs_fields(4096, 4096, u64::MAX / 2, u64::MAX / 2, 100, 50),
+            Space {
+                total: u64::MAX,
+                avail: u64::MAX,
+                files: 100,
+                files_avail: 50,
+            }
+        );
+        assert_eq!(
+            space_from_statvfs_fields(0, 512, 10, 4, 7, 3),
+            Space {
+                total: 5120,
+                avail: 2048,
+                files: 7,
+                files_avail: 3,
+            }
+        );
+        assert_eq!(
+            space_from_statvfs_fields(0, 0, 10, 4, 7, 3),
+            Space {
+                total: 10,
+                avail: 4,
+                files: 7,
+                files_avail: 3,
+            }
         );
     }
 }

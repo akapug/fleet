@@ -18,8 +18,6 @@ type catalogDoc struct {
 	Keys  map[string]catalogEntry `json:"keys"`
 }
 
-// fleetd/defaults.json is an index of parts (fleetd/settings_catalog.py read_document): its keys live in the files it
-// lists, each {"keys": {...}}, beside it.
 func readCatalog(t *testing.T) catalogDoc {
 	dir := filepath.Join("..", "..", "..", "fleetd")
 	raw, err := os.ReadFile(filepath.Join(dir, "defaults.json"))

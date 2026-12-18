@@ -1,43 +1,8 @@
-//! THE RAIL PRE-PUSH RUNGS (gen3 land/pushhook/cli.py, the rungs pre-push v19 runs after shared-history), native, for the
-//! rail profile's pre-push (hooks.rs `rail_pre_push`). Each reads git's pre-push ref lines on stdin and keeps gen3's exit
-//! contract (0 passes, 1 refused, 2 UNKNOWN) and its `[fab <rung>]` lines; the hook's trap hands the first `REFUSED:` line
-//! to the friction recorder.
-//!
 //! ```text
 //!     push-land [remote [url]]     a trunk push that drops trunk work the pusher never saw, or carries held history
 //!     lease-fence [remote [url]]   a lane push by a seat whose lease moved away; then lane-base and authorship ride it
 //!     push-tests [remote [url]]    a trunk push whose selected tests show a NEW red
 //! ```
-//!
-//! PUSH-LAND (gen3 landmerge.py `main`). Each ref line that moves the trunk (`trunk_destination`, gen3's spelling) is asked
-//! the land's own question, `Lander::push_land_verdict`: held history (`land.held_refs`), then the trunk work the push
-//! drops (land check_guards.rs `push_land_losses`, which `fleet land check` asks too). A read that fails refuses: an unmeasured
-//! trunk push is not a proven one. A push that creates the trunk drops nothing.
-//!
-//! LEASE-FENCE (gen3 leasefence.py). A push to `lane/<lane>` by the declared seat ($FLEET_CHAT_NAME, else gen3's
-//! $FAB_CHAT_NAME or $MELD_CHAT_NAME) is refused when the lane's record (git's `branch.lane/<lane>.fabLease*`, which
-//! `fab work claim` writes) says the lease moved from that seat to another holder, or when the record's holder pushes with a
-//! grant (fence counter) the custody book has moved past. A lane on record as held whose book or record does not read is
-//! refused; one neither names as held passes with a WARNING. A process that declares no seat is no lease holder and passes.
-//! THE CUSTODY BOOK is the native writer's validated binding (fleetd-tasks settings.rs): the shared chat book by default,
-//! or the configured standalone book. The legacy `$FAB_CHAT_DIR` and explicit `push.lease_fence.claims_file` can name that
-//! same book but cannot redirect the fence; a mismatch or unreadable authority settings refuse. A grant is live by its
-//! wall-clock `exp_wall`, as the book's owner judges it.
-//!
-//! THE RIDERS (gen3 cli.py RIDES), run only when the fence passes, each on its own copy of the ref lines:
-//! - lane-base (gen3 lanebase.py): a lane push whose tip lacks more than `push.lane_base.max_behind` of the commits the
-//!   destination's trunk holds now (one `git ls-remote`, one fetch when that tip is not here) is refused; a read that
-//!   fails warns and passes (a lane push is reversible).
-//! - authorship (gen3 authorship.py): a push carrying a commit that credits a model (fleetd-infra attribution.rs, the grammar
-//!   the seat-attribution shell rung reads) is refused under `judge.attribution_mode` refuse, warned under warn; a read that
-//!   fails refuses a trunk push (exit 2) and warns on any other.
-//! - gen3's third rider, public-trailers, rides the shared-history rung here (history.rs `guard_trailers`).
-//!
-//! LAND AUTHORSHIP (`authorship --base BASE TIP...`, land_authorship): the authorship grammar over each land member's
-//! commits not on the trunk base, asked by scripts/land's build (row 0b69aae5).
-//!
-//! PUSH-TESTS (gen3 pushtests.py). gen5's port, land::pushtests `push_tests`, the rung the land door hook runs, judging the
-//! ref line that updates the trunk; FAB_PUSH_IS_LAND marks a land, FAB_PUSH_TRAIN a land train.
 
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -64,7 +29,6 @@ fn is_zero(sha: &str) -> bool {
     !sha.is_empty() && sha.bytes().all(|b| b == b'0')
 }
 
-/// git's ref lines, or why they did not read (gen3 `git.ref_lines` over hostpath's parse).
 fn pushes(stdin: &mut dyn Read) -> Result<(String, Vec<Push>), String> {
     let mut raw = String::new();
     stdin.read_to_string(&mut raw).map_err(|e| format!("git's pre-push ref lines did not read ({e})"))?;
@@ -129,8 +93,6 @@ fn say(err: &mut dyn Write, line: &str) {
 
 const LAND_RUNG: &str = "[fab push-land]";
 
-/// gen3 landmerge.py `main`: 0 passes; 1 refuses a trunk push that drops trunk work or carries held history, and every read
-/// that fails. `args[0]` is git's remote.
 pub fn push_land(args: &[String], repo: &Repo, global: &Path, stdin: &mut dyn Read, err: &mut dyn Write) -> i32 {
     let refuse = |err: &mut dyn Write, detail: &str| {
         say(err, &format!("{LAND_RUNG} REFUSED: {detail}"));
@@ -169,13 +131,11 @@ pub fn push_land(args: &[String], repo: &Repo, global: &Path, stdin: &mut dyn Re
 
 const FENCE_RUNG: &str = "[fab lease-fence]";
 
-/// The seat this process declares, a legitimate seat name only (gen3 `seat`).
 fn seat(repo: &Repo) -> Option<String> {
     let raw = SEAT_ENV.iter().find_map(|k| repo.var(k))?;
     (raw.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))).then_some(raw)
 }
 
-/// The lane's record (gen3 `lane_record`).
 #[derive(Debug, Default)]
 struct Record {
     generation: i64,
@@ -231,7 +191,6 @@ fn lane_record(repo: &Repo, common: &Path, lane: &str) -> Result<Record, String>
     Ok(rec)
 }
 
-/// The explicit legacy name, in gen3's order. Its catalog default is not an explicit binding.
 fn legacy_claims_file(repo: &Repo, s: &Settings) -> Option<(&'static str, PathBuf)> {
     if let Some(dir) = repo.var("FAB_CHAT_DIR") {
         return Some(("FAB_CHAT_DIR", Path::new(&dir).join(".claims.json")));
@@ -253,8 +212,6 @@ fn claims_file(root: &Path, legacy: Option<(&str, PathBuf)>) -> Result<PathBuf, 
     Ok(book)
 }
 
-/// (live, last): the lane's live grant and the last grant the book wrote for it, live or lapsed (gen3 `ledger_grant`);
-/// Err when the book does not read. An absent book holds no grant.
 fn ledger_grant(path: &Path, resource: &str) -> Result<(Option<Row>, Option<Row>), String> {
     let raw = match fleetd_infra::fs::read_regular(path) {
         Ok(raw) => raw,
@@ -279,7 +236,6 @@ fn project_token(common: &Path, top: &Path) -> String {
     root.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()
 }
 
-/// gen3 `rescue_ref`: the fresh ref the refusal names, its lane part cut until the last segment is a lane word.
 fn rescue_ref(lane: &str, generation: i64, tip: &str, template: &str) -> String {
     let short = if tip.is_empty() { "tip" } else { &tip[..tip.len().min(8)] };
     let mut keep = lane.chars().count();
@@ -294,7 +250,6 @@ fn rescue_ref(lane: &str, generation: i64, tip: &str, template: &str) -> String 
     }
 }
 
-/// gen3 `builds_on`: whether `tip` contains the remote's tip of the lane; anything git cannot answer is false.
 fn builds_on(repo: &Repo, lane: &str, tip: &str, remote: &str) -> bool {
     if tip.is_empty() {
         return false;
@@ -305,7 +260,6 @@ fn builds_on(repo: &Repo, lane: &str, tip: &str, remote: &str) -> bool {
     repo.git(&["merge-base", "--is-ancestor", head, tip]).ok()
 }
 
-/// gen3 `fence`: (refusal, note).
 #[allow(clippy::too_many_arguments)]
 fn fence(repo: &Repo, top: &Path, common: &Path, lane: &str, who: &str, tip: &str, remote: &str, book: &Path, s: &Settings) -> (Option<String>, Option<String>) {
     let rec = lane_record(repo, common, lane);
@@ -340,7 +294,6 @@ fn fence(repo: &Repo, top: &Path, common: &Path, lane: &str, who: &str, tip: &st
     let holder = word(live.as_ref(), "holder").or_else(|| rec.holder.clone());
     let branch = format!("{LANE_PREFIX}{lane}");
     let top_s = top.display();
-    // gen3 moved_past: the record's holder pushing with a grant the book has moved past, whatever the clock says.
     if rec.holder.as_deref() == Some(who) {
         let current = last.as_ref().and_then(|r| r.get("fence")).filter(|v| !v.is_boolean()).and_then(Value::as_i64);
         if let (Some(carried), Some(current)) = (rec.fence.filter(|f| *f != 0), current) {
@@ -382,7 +335,6 @@ fn fence(repo: &Repo, top: &Path, common: &Path, lane: &str, who: &str, tip: &st
         shown(&was), rescue_ref(lane, gen, tip, &template))), None)
 }
 
-/// gen3 leasefence.py `main` and the rungs that ride it (gen3 cli.py `_ridden`): 0 passes; the first refusal's code.
 pub fn lease_fence(args: &[String], repo: &Repo, global: &Path, custody_root: impl FnOnce() -> Result<PathBuf, String>, stdin: &mut dyn Read, err: &mut dyn Write) -> i32 {
     let remote = args.first().filter(|r| !r.is_empty()).map_or("origin", String::as_str);
     let lines = match pushes(stdin) {
@@ -447,7 +399,6 @@ const BASE_ON_KEY: &str = "push.lane_base.enabled";
 const BASE_MAX_KEY: &str = "push.lane_base.max_behind";
 const BASE_TIMEOUT_KEY: &str = "push.lane_base.timeout_s";
 
-/// Whether `rref` is a lease-fence rescue ref (`work.lease_rescue_ref` with its fields as wildcards; gen3 `rescue_shape`).
 fn is_rescue(rref: &str, template: &str) -> bool {
     let Some(name) = rref.strip_prefix("refs/heads/") else { return false };
     let mut rest = name;
@@ -550,9 +501,6 @@ fn attribution_words(s: &Settings) -> (Vec<String>, Vec<String>, u64) {
     (words("judge.attribution_marks"), words("judge.attribution_models"), cap)
 }
 
-/// gen3 `_commits` then `judge`: the commits reachable from `tip` and from none of `not` (nor, with `tracking`, any ref
-/// under it), newest first, at most `cap`, each judged by the shared grammar (fleetd-infra attribution.rs `credit`): the
-/// first that credits a model, as (its sha cut to 12, the credit cut to 120 characters); Err when the walk did not read.
 fn first_credit(repo: &Repo, tip: &str, not: &[String], tracking: Option<&str>, cap: u64, marks: &[String], models: &[String])
     -> Result<Option<(String, String)>, String> {
     let feed: String = not.iter().map(|sha| format!("^{sha}\n")).collect();
@@ -580,8 +528,6 @@ fn first_credit(repo: &Repo, tip: &str, not: &[String], tracking: Option<&str>, 
     Ok(None)
 }
 
-/// gen3 `_held` and `_commits` then `judge`: the refusal sentence for the first commit this push sends that credits a
-/// model, else None; Err when a read the verdict needs did not answer.
 fn credited(repo: &Repo, remote: &str, lines: &[Push], s: &Settings) -> Result<Option<String>, String> {
     let writes: Vec<&str> = lines.iter()
         .filter(|[_, new, _, _]| !is_zero(new) && repo.git(&["cat-file", "-e", &format!("{new}^{{commit}}")]).ok())
@@ -614,15 +560,7 @@ fn credited(repo: &Repo, remote: &str, lines: &[Push], s: &Settings) -> Result<O
     Ok(None)
 }
 
-/// `fleetd commit-guard authorship --base BASE TIP...`: THE LAND'S AUTHORSHIP RUNG (row 0b69aae5, 12-12). 6bcf8c9916 carried
-/// a Co-Authored-By trailer crediting Claude Code onto the trunk because the land clone's leak-profile hooks run no
-/// authorship rung (the rail pre-push's lease-fence rider above is this grammar's only push-side caller) and the push rung
-/// would excuse it anyway: it subtracts every ref the remote holds, and a landed tip is held on its lane and its
-/// land-queue ref. Here only BASE (the trunk the land composes onto) is subtracted: each TIP's commits not on BASE, newest
-/// first, at most `judge.attribution_max_commits`, judged by the same `credit` under `judge.attribution_mode`.
-/// stdout: one line per crediting TIP, `TIP<TAB>[fab authorship] REFUSED: ...` (scripts/land's build answers that ticket
-/// refused). Exit 0 none credits (or mode warn: WARNING lines on stderr; or off), 1 some TIP refused, 2 usage or a walk that
-/// did not read (the trunk takes nothing unread).
+/// `fleetd commit-guard authorship --base BASE TIP...`: THE LAND'S AUTHORSHIP RUNG.
 pub fn land_authorship(args: &[String], repo: &Repo, global: &Path, out: &mut dyn Write, err: &mut dyn Write) -> i32 {
     let hex = |s: &str| (7..=64).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_hexdigit());
     let (base, tips) = match args {
@@ -696,8 +634,6 @@ fn authorship(repo: &Repo, top: &Path, remote: &str, lines: &[Push], s: &Setting
 
 // ------------------------------------------------------------------------------------------------------------ push-tests
 
-/// gen3 pushtests.py through gen5's port (land::pushtests `push_tests`, the land door hook's rung): its verdict lines on
-/// stderr, its exit code the rung's.
 pub fn push_tests(_args: &[String], repo: &Repo, global: &Path, stdin: &mut dyn Read, err: &mut dyn Write) -> i32 {
     use crate::land::pushtests::{self, Push as TestPush, RungSettings};
     let (raw, lines) = match pushes(stdin) {

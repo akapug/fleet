@@ -1,58 +1,10 @@
-//! `facts` — B13 seat facts (MAP.md section 4, budget 500).
-//!
 //! Owns: the `seat.facts` publisher (fold card, door), plus the hook-side seat reads (seatlive, seatwho,
 //! seat_reading/role, `_seat`) that TS rules consume.
-//!
-//! Builds the FILE-SHAPED half of a seat's [`Facts`]: what gen3's `Seats.facts`
-//! (`fleetd/seats/state.py` @ `ce667d6876`, lines 86-144) assembles from small records. Every on-disk
-//! source goes through one tri-state [`Source`]; [`crate::state::Facts::classify`] stays pure. `now` is a
-//! parameter here, as in gen3 — no clock is read.
-//!
-//! ## Covered sources (file-shaped; no census, pane, transcript-history or hook read)
-//! - `archived` — `<global>/.state/seat-archive/<seat>.json` (`archive.read`/`over`/`phrase`, 99-102)
-//! - `paused`, `stopped` — `lifecycle::rest_path` (`<global>/<seats.rest_dir>/<seat>.json`) + the record's `desired_down` (103-106)
-//! - `park` — the record's `wall_park` episode (`wallpark.episode`, 107-119)
-//! - `frozen` — `<global>/.state/<proxy.freeze_record_dir>/<seat>.json` (`_frozen`, 1796-1806)
-//! - `saved`, `settings` — session + start recipe against a config home (`_saved`, 1531-1563); a vendor seat's `saved`
-//!   against its own CLI's store ([`vendor_saved`], a departure: gen3 answered false for every one)
-//! - `coordinator` — `<driver_state>/exit.json` anchored to this record's start (`coordinator_read`, 972-1001)
-//! - `hookless` — `harnesses.hookless(harness, record)` (state.py:1771) over [`crate::recipe::hookless`]: a harness whose
-//!   turn source is its hooks is hooked; a vendor seat is its family row's answer
 //!
 //! ## NOT covered; each stays `Unknown` with a `details` reason a caller can see
 //! - `retired`, `expected`, `program`, `turn`, `listener`, `line`, `answered` — the roster, live sets, census, pane and
 //!   hook/transcript reads [`crate::gather`] owns; it calls this reader and fills them.
 //! - `harness`, `hooks` — no rule reads them (harnessver, `seatpins.reading`).
-//!
-//! ## Also here
-//! - [`seat_model`] — the `seat.facts` publisher's model fallback (gen3 cli_autocompact `model_of_record`):
-//!   the session transcript tail's newest assistant model, else the record's `model`.
-//!
-//! ## The two rules
-//! **An unreadable fact is not an absent one.** [`Source`] is `Absent` / `Read(v)` / `Unread(why)`. gen3's
-//! file readers already keep this apart (`(None, error)` vs `(None, None)`), so the port is faithful; an
-//! `Unread` becomes [`Fact::Unknown`] with its reason, an absent one the benign default. No `unwrap_or`.
-//!
-//! **A record that will not read poisons only the facts that NEED it.** gen3's `Register.get` answers a
-//! broken record with an error-shaped dict (register.py:240), so every `.get()` reads a default — the exact
-//! class this project is built against. This module takes [`RecordInput::Unread`]: record-derived facts go
-//! `Unknown`; facts that read their OWN file (`archived`, `paused`, `frozen`) still read. The ONE
-//! deliberate departure; `tests/facts_readable.rs` is its tooth.
-//!
-//! ## Collapses ported faithfully and marked (NOT fixed)
-//! - `frozen`/`coordinator` truthiness is tested BEFORE the unread check in `classify` (state.py:134-149):
-//!   an unreadable freeze reads `Frozen`, an unreadable coordinator `Unattended`. That is in `state`; this
-//!   module keeps the fact `Unknown`. Do not "fix" either side.
-//! - `stopped` for an unreadable rest file is `Unknown` with its reason, as gen3 answers it since rest-unread-holds-1203
-//!   (state.py:1731-1733 @ 4c3f308854); the earlier `bool(live_rest)` collapse is gone on both sides. Teeth in
-//!   `facts_readable.rs`.
-//! - An invalid seat name reads as "no rest / no archive" (`valid_name` first, `(None, None)`): a malformed
-//!   name is indistinguishable from an absent record. Ported.
-//! - A freeze record that parses but is not an object reads `false` (1801). Ported.
-//! - An unreadable `projects/` dir reads as "no transcript" (`_saved` swallows `OSError` into `[]`, 1557):
-//!   [`Listing::Missing`]. A scan a BOUND truncates answers `Unknown`, not absent.
-//! - The `wall_park` episode id is not re-hashed here: shape checks kept, the id comparison is the park
-//!   writer's lane. MARKED — a forged-but-well-shaped id is not caught by this reader.
 
 use crate::pytext::{py_str, py_truthy};
 use crate::lifecycle::{PARK_HOLDS, PARK_PHASES, PARK_TERMINAL};
@@ -64,15 +16,12 @@ use serde_json::Value;
 use std::collections::BTreeMap;
 use std::path::Path;
 
-/// Harness and word constants (harnesses.py:21-25, state.py:48).
 pub const SETTINGS_KEPT: &str = "kept";
 pub const SETTINGS_MISSING: &str = "missing";
 pub const VENDOR_CLI: &str = "vendor-cli";
 pub const CLAUDE_NATIVE: &str = "claude-native";
 pub const CLAUDE_PROXY: &str = "claude-proxy";
 
-/// The shipped default of `proxy.freeze_record_dir` (gen3 `fleetd/defaults.d/seats.json`). The settings lane
-/// owns the live value; this is the default a caller passes until it reads one.
 pub const FREEZE_RECORD_DIR: &str = "freeze";
 
 
@@ -95,9 +44,6 @@ pub enum Source {
 }
 
 /// One seat record as the reader receives it: absent, read, or unreadable.
-///
-/// Mirrors `Register.get` (register.py:228-241) but keeps the third answer apart, where gen3 returns an
-/// error-shaped dict every `.get()` then reads a default out of. See the module doc.
 #[derive(Debug, Clone, Copy)]
 pub enum RecordInput<'a> {
     /// No record file names this seat.
@@ -124,9 +70,7 @@ impl<'a> RecordInput<'a> {
     }
 }
 
-/// Bounds on the one directory-shaped read (`projects/` under a config home); what was skipped is reported in
-/// [`Reading::skipped`]. The limit is a parameter, not a literal, because a limit is a setting (DECISIONS.md
-/// "No hardcodes"); the settings lane names the key and [`Bounds::default`] is the shipped default.
+/// Bounds on the one directory-shaped read (`projects/` under a config home); what was skipped is reported in [`Reading::skipped`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Bounds {
     /// The most `projects/` entries one `saved` read will scan.
@@ -157,9 +101,7 @@ pub struct Reading {
 /// What `facts` needs to run: the fleet global dir, the freeze dir name, and the bounds.
 #[derive(Debug, Clone)]
 pub struct Loadout<'a> {
-    /// `<fleet home>/_global` (gen3 `Home.global_dir`).
     pub global_dir: &'a Path,
-    /// `proxy.freeze_record_dir` (gen3 default [`FREEZE_RECORD_DIR`]).
     pub freeze_dir: &'a str,
     pub bounds: Bounds,
 }
@@ -175,8 +117,6 @@ impl<'a> Loadout<'a> {
     }
 }
 
-/// One seat's inputs: its name, its record (three ways), and the roster session when the record names none
-/// (`_saved`'s `(row or {}).get("session")`, state.py:1535).
 #[derive(Debug, Clone, Copy)]
 pub struct Inputs<'a> {
     pub seat: &'a str,
@@ -188,17 +128,14 @@ pub struct Inputs<'a> {
 pub fn read(loadout: &Loadout<'_>, inputs: &Inputs<'_>, now: f64) -> Reading {
     let mut facts = Facts::default();
     let mut skipped = Vec::new();
-    // The det map mirrors gen3's `{key: value for key, value in det.items() if value}` (state.py:144).
     let mut det: BTreeMap<String, String> = BTreeMap::new();
     let record = inputs.record.read();
     let unread = inputs.record.unread_reason();
 
-    // archived reads its OWN file, so an unreadable seat record does not touch it (state.py:99-102).
     let (archived, archived_why) = archived(loadout, inputs.seat);
     facts.archived = archived;
     note(&mut det, "archived", archived_why);
 
-    // paused / stopped (state.py:103-106). `live_rest` is the standing rest, or None.
     let rest_src = crate::wake::read::rest_record(loadout.global_dir, inputs.seat);
     let live_rest = match &rest_src {
         Reader::Read(rec) if !rest::over(rec, now) => Some(rec),
@@ -217,15 +154,11 @@ pub fn read(loadout: &Loadout<'_>, inputs: &Inputs<'_>, now: f64) -> Reading {
     } else {
         match (record.and_then(crate::lifecycle::down_of), &rest_src) {
             (Some(mark), _) => (Fact::Bool(true), Some(rest::describe_down(&mark))),
-            // An unread rest holds: `stopped` is UNKNOWN (gen3 state.py:1716-1722 @ 4c3f308854, rest-unread-holds-1203).
             (None, Reader::Unknown(why)) => (Fact::Unknown, Some(why.clone())),
             (None, _) => (Fact::Bool(live_rest.is_some()), live_rest.map(rest::phrase)),
         }
     };
 
-    // park (state.py:107-119). A held episode, or a readable record whose custody law fails, also makes
-    // `stopped` true. A record-unreadable park reason (custody is the record's own unread state) does NOT:
-    // `stopped` already carries that reason as UNKNOWN above, and is not forced to a confident true.
     let (park, park_why) = park_of(inputs.record);
     if unread.is_none() {
         if let Some(why) = &park_why {
@@ -240,12 +173,10 @@ pub fn read(loadout: &Loadout<'_>, inputs: &Inputs<'_>, now: f64) -> Reading {
     facts.stopped = stopped;
     note(&mut det, "stopped", stopped_why);
 
-    // frozen reads its OWN file (state.py:119).
     let (frozen, frozen_why) = frozen(loadout, inputs.seat, now);
     facts.frozen = frozen;
     note(&mut det, "frozen", frozen_why);
 
-    // saved / settings (state.py:131) — record-derived, so an unreadable record makes them UNKNOWN.
     let ((saved, saved_why), (settings, settings_why)) = match &unread {
         Some(why) => (
             (Fact::Unknown, Some(why.clone())),
@@ -258,7 +189,6 @@ pub fn read(loadout: &Loadout<'_>, inputs: &Inputs<'_>, now: f64) -> Reading {
     facts.settings = settings;
     note(&mut det, "settings", settings_why);
 
-    // coordinator (state.py:141-143) — record-derived.
     let (coordinator, coordinator_why) = match &unread {
         Some(why) => (Fact::Unknown, Some(why.clone())),
         None => coordinator(record),
@@ -266,7 +196,6 @@ pub fn read(loadout: &Loadout<'_>, inputs: &Inputs<'_>, now: f64) -> Reading {
     facts.coordinator = coordinator;
     note(&mut det, "coordinator", coordinator_why);
 
-    // hookless (state.py:139) — record-derived.
     let (hookless, hookless_why) = match &unread {
         Some(why) => (Fact::Unknown, Some(why.clone())),
         None => hookless(record),
@@ -341,7 +270,6 @@ pub(crate) fn num_or_bool(value: &Value) -> Option<f64> {
     }
 }
 
-// -- archived (archive.read/over/phrase, state.py:99-102) -------------------------------------
 
 /// `archive.read` then the live/phrase split, through the one port ([`crate::record::archive_live`]). An absent seat,
 /// or one whose name is invalid, is `false`; an unreadable or shape-invalid record is `Unknown`; an ended record is
@@ -354,11 +282,7 @@ fn archived(loadout: &Loadout<'_>, seat: &str) -> (Fact, Option<String>) {
     }
 }
 
-// -- park (wallpark.episode, state.py:107-119) ------------------------------------------------
 
-/// `wallpark.episode` (wallpark.py:78-105) as the `park` fact and the reason a park (or an unreadable episode)
-/// gives `stopped`. No `wall_park` field is `false`; a terminal phase is `false`; a live phase is that word; a
-/// record whose custody law fails, or a record that will not read, is `Unknown` ("wall park custody UNKNOWN").
 fn park_of(record: RecordInput<'_>) -> (Fact, Option<String>) {
     if let Some(why) = record.unread_reason() {
         return (Fact::Unknown, Some(why));
@@ -385,9 +309,6 @@ fn park_of(record: RecordInput<'_>) -> (Fact, Option<String>) {
     )
 }
 
-/// The episode custody checks a read makes (wallpark.py:84-103), short of the id re-hash (see the module doc's
-/// last marked collapse): phase in PHASES, a non-empty id, a binding that names this seat, a positive pid, a
-/// positive reset_at, and a known hold.
 fn custody_ok(held: &Value, record: &SeatRecord) -> bool {
     let Some(object) = held.as_object() else {
         return false;
@@ -422,10 +343,7 @@ fn custody_ok(held: &Value, record: &SeatRecord) -> bool {
 }
 
 
-// -- frozen (_frozen, state.py:1796-1806) -----------------------------------------------------
 
-/// `_frozen`: an absent record is `false`; one that will not read is `Unknown`; one that parses but is not an
-/// object is `false` (gen3's collapse, ported); a finite `until` still ahead holds it.
 pub(crate) fn frozen(loadout: &Loadout<'_>, seat: &str, now: f64) -> (Fact, Option<String>) {
     let path = loadout
         .global_dir
@@ -439,7 +357,6 @@ pub(crate) fn frozen(loadout: &Loadout<'_>, seat: &str, now: f64) -> (Fact, Opti
             let Some(object) = doc.as_object() else {
                 return (Fact::Bool(false), None);
             };
-            // `isinstance(until, (int, float))` (state.py:1804): a Python bool is an int there.
             let until = object.get("until").and_then(|until| match until {
                 Value::String(text) => parse_ts_epoch(text),
                 Value::Bool(flag) => Some(f64::from(u8::from(*flag))),
@@ -448,7 +365,6 @@ pub(crate) fn frozen(loadout: &Loadout<'_>, seat: &str, now: f64) -> (Fact, Opti
             if until.is_some_and(|until| until <= now) {
                 return (Fact::Bool(false), None);
             }
-            // `doc.get("until") or "thawed"` (state.py:1807).
             let said = if py_truthy(object.get("until")) {
                 py_str(object.get("until"))
             } else {
@@ -464,7 +380,6 @@ pub(crate) fn frozen(loadout: &Loadout<'_>, seat: &str, now: f64) -> (Fact, Opti
     }
 }
 
-// -- coordinator (coordinator_read, state.py:960-1001) ----------------------------------------
 
 /// `coordinator_read`: no `driver_state` is `false`; an `exit.json` that will not read, is not an object, dates
 /// no time, or cannot be anchored to this record's start is `Unknown`; an absent exit is `false`; an exit dated
@@ -521,7 +436,6 @@ pub(crate) fn coordinator(record: Option<&SeatRecord>) -> (Fact, Option<String>)
     )
 }
 
-/// `coordinator_started` (state.py:960-970): a numeric `started_at`, else a parsed `ts`.
 fn coordinator_started(record: &SeatRecord) -> Option<f64> {
     if let Some(at) = record.rest.get(KEY_STARTED_AT).and_then(num) {
         return Some(at);
@@ -529,12 +443,9 @@ fn coordinator_started(record: &SeatRecord) -> Option<f64> {
     record.ts.as_deref().and_then(parse_ts_epoch)
 }
 
-// -- saved / settings (_saved, state.py:1531-1563) --------------------------------------------
 
 type Pair = (Fact, Option<String>);
 
-/// gen3 `_saved` alone, `(saved, settings)` each with its reason: what duty 2's facts pass reads of [`read`] without the
-/// rest, archive and freeze files it reads on its own.
 pub fn saved_settings(loadout: &Loadout<'_>, inputs: &Inputs<'_>) -> (Pair, Pair) {
     match inputs.record.unread_reason() {
         Some(why) => ((Fact::Unknown, Some(why.clone())), (Fact::Unknown, Some(why))),
@@ -673,10 +584,10 @@ fn saved_and_settings(
     )
 }
 
-/// Whether a vendor seat's conversation is saved, read where its CLI keeps it and agreeing with what `fleet seat resume`
-/// does: a launcher's own session file (pi), else the recorded session in its family's store (agy and cursor by path,
-/// Devin by its database). A CLI whose store fleet does not read is UNKNOWN, never "nothing is saved" (12-16: every vendor
-/// seat read false, so a pi seat with its whole conversation on disk was called lost).
+/// Whether a vendor seat's conversation is saved, read where its CLI keeps it and agreeing with what `fleet seat
+/// resume` does: a launcher's own session file (pi), else the recorded session in its family's store (agy and
+/// cursor by path, Devin by its database). A CLI whose store fleet does not read is UNKNOWN, never "nothing is
+/// saved".
 fn vendor_saved(record: Option<&SeatRecord>, session: Option<&str>, seat: &str) -> Pair {
     let unknown = |why: String| (Fact::Unknown, Some(why));
     let Some(Ok(Value::Object(map))) = record.map(serde_json::to_value) else {
@@ -691,7 +602,7 @@ fn vendor_saved(record: Option<&SeatRecord>, session: Option<&str>, seat: &str) 
             (None, why) => unknown(why.unwrap_or_default()),
         };
     }
-    let family = crate::recipe::family_of(&map).map_or("", |f| f.name);
+    let family = crate::recipe::program_row(&map).map_or("", |f| f.name);
     let Some(port) = crate::recipe::resume_port(&map) else {
         return unknown("fleet does not know where its CLI keeps its sessions".to_owned());
     };
@@ -717,9 +628,7 @@ fn saved_true() -> Pair {
     )
 }
 
-/// The bounded `projects/` listing. `Missing` covers an absent AND an unreadable directory, matching gen3's
-/// `except OSError: folders = []` (state.py:1557-1558) — the one scan failure that still reads as absence,
-/// ported and named in the module doc. A bound that TRUNCATES answers `Truncated` instead.
+/// The bounded `projects/` listing.
 enum Listing {
     Missing,
     Names(Vec<String>),
@@ -747,7 +656,6 @@ fn listed(folder: &Path, bound: usize) -> Listing {
     }
 }
 
-/// `cwd.replace("/", "-").replace(".", "-")` (state.py:1551): Claude Code's project folder spelling.
 fn munge(path: &str) -> String {
     path.replace(['/', '.'], "-")
 }
@@ -760,10 +668,7 @@ fn remote_node(record: &SeatRecord) -> Option<&str> {
     }
 }
 
-// -- hookless (harnesses.hookless, state.py:139) ----------------------------------------------
 
-/// `harnesses.hookless(record.get("harness"), record)` (state.py:1771): a seat whose turn source is its hooks is hooked; a
-/// vendor seat is hookless unless the family row serving its record runs fleet's hooks and wakes itself.
 pub(crate) fn hookless(record: Option<&SeatRecord>) -> Pair {
     let Some(record) = record else { return (Fact::Bool(false), None) };
     let map = match serde_json::to_value(record) {
@@ -779,10 +684,7 @@ pub(crate) fn hookless(record: Option<&SeatRecord>) -> Pair {
 // The model is what the seat's session last answered with — the newest non-sidechain assistant row's
 // `message.model` in the transcript's tail — else the record's own `model`, else None.
 
-/// `model_of_record(record, tail)`: the session transcript's newest main-chain assistant model
-/// ([`fleetd_infra::transcript::served_model`]), else the record's `model`. `record` is the seat record's JSON object (the
-/// capacity board's `Seat.record`); `tail_bytes` is `seats.transcript_tail_bytes` — the caller resolves it and passes
-/// nothing when it does not read, as gen3's `SeatModels::open` answers None there (no fallback at all, not even the record's).
+/// `model_of_record(record, tail)`: the session transcript's newest main-chain assistant model ([`fleetd_infra::transcript::served_model`]), else the record's `model`.
 pub fn seat_model(record: Option<&Value>, tail_bytes: usize) -> Option<String> {
     let rec = record?;
     let from_transcript = || {
@@ -809,8 +711,6 @@ fn one_line(text: &str, cap: usize) -> String {
     crate::pytext::one_line(text).chars().take(cap).collect()
 }
 
-/// Gen3 `cli_autocompact.rs` `model_of_record` / `newest_assistant_model` (f359df1fc715).
-/// Delegates to [`fleetd_infra::transcript::served_model`], which memoizes unchanged transcripts by stamp.
 pub(crate) fn session_model(record: &serde_json::Map<String, Value>, tail_bytes: u64) -> Option<String> {
     let from_tx = || -> Option<String> {
         let home = record.get("config_home").and_then(Value::as_str)?;

@@ -1,8 +1,3 @@
-//! The Claude family's adapter (gen3 fleetd/pacefacts.py `Facts.claude`, `claude_read`, `claude_accounts`, `projected_failover`,
-//! with fleetd/credhomes.py `measured` and the pane host's kept logins, fleetd/usageread.py `dormant`, `observed_words`
-//! and `stand_in`): each Claude account the native usage history, the home census or the pane host names, read as gen3's
-//! producer reads it, then bound to the pane host's live reading and the switch's saved evidence.
-//!
 //! THE FACTS (`ClaudeFacts::acquire`). The native usage history is folded by the body (`history::Native`: each
 //! appended byte once, the rows of the last week and its band kept); the census reads each claude home's own identity record
 //! (`quota.claude_homes`, `~/.claude`) and the logins the pane host keeps (`seats.orca_user_data`), never a token; the usage
@@ -39,16 +34,12 @@ const WATCH: &str = "WATCH";
 const TIGHT: &str = "TIGHT";
 const UNKNOWN: &str = "UNKNOWN";
 const CLAUDE_V: u64 = 1;
-/// gen3 burnread READ_STATUSES: a native row the probe read.
 const READ_STATUSES: [&str; 2] = ["allowed", "blocked"];
-/// gen3 usageread: the dormant verdict's word, the record's version, the observed reading's source.
 const EXPIRED_EVERY_COPY: &str = "expired-token on every copy";
 const OBSERVED: &str = "owner-observed";
 const OBSERVED_KEY: &str = "capacity.observed_readings";
 const WEEK_S: f64 = 7.0 * 86400.0;
 const CLAUDE_JSON: &str = ".claude.json";
-/// The pane host's two Claude account layouts, newest first (gen3 seats/hosts/orca.py ACCOUNT_LAYOUTS): (store dir, config
-/// subdir, marker file, marker inside the config dir).
 const ACCOUNT_LAYOUTS: [(&str, &str, &str, bool); 2] = [("claude-profiles", "home", "profile.json", false),
                                                          ("claude-accounts", "auth", ".orca-managed-claude-auth", true)];
 const ACCOUNT_JSON: &str = "oauth-account.json";
@@ -62,7 +53,6 @@ fn read_status(v: &Value) -> bool {
     READ_STATUSES.iter().any(|r| s.starts_with(r))
 }
 
-/// gen3 `_hm`: an instant's `HH:MMZ`, or `?`.
 fn hm(at: Option<f64>) -> String {
     match at.filter(|a| a.is_finite() && *a != 0.0) {
         Some(a) => {
@@ -73,7 +63,6 @@ fn hm(at: Option<f64>) -> String {
     }
 }
 
-/// A path setting with `~` read as `user` (gen3's `user_home + spelled[1:]`), resolved as far as it exists.
 pub fn expand(spelled: &str, user: &Path) -> PathBuf {
     let path = match spelled.strip_prefix('~') {
         Some(rest) => user.join(rest.trim_start_matches('/')),
@@ -87,7 +76,6 @@ fn real(path: &Path) -> PathBuf {
     std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
 }
 
-// -- the switch rule's judgements (gen3 pacefacts `Rule`) -------------------------------------------------------------
 
 /// The switch rule as the adapter reads it: the switch's own (`crate::autoswitch::rule::Rule`) with the two words it reads
 /// as spelled (`switchrule.pool_plan`, case kept) and the idle bound.
@@ -102,7 +90,6 @@ impl Rule {
         Rule { sw: switch::Rule::of(s), pool_plan: s.text("switchrule.pool_plan"), idle_fresh_s: s.number("switchrule.idle_fresh_s").unwrap_or_default() }
     }
 
-    /// gen3 `Rule.candidate`.
     #[allow(clippy::too_many_arguments)]
     fn candidate(&self, w: &Reading, idle: bool, stale: bool, pressed: bool, hard: bool, pool: bool, excluded: bool) -> bool {
         if !pool || excluded || w.locked.is_some() || w.session_percent.is_some_and(|s| s >= self.sw.session_room) {
@@ -126,17 +113,14 @@ fn reading_of(rec: &Value) -> Reading {
               session_percent: snum(&rec["used_pct"]), ..Reading::default() }
 }
 
-/// gen3 `at_hard_wall`.
 fn at_hard_wall(rule: &Rule, rec: &Value) -> Option<String> {
     rule.sw.hard(&reading_of(rec))
 }
 
-/// gen3 burnverbs `plan_actionable`.
 fn plan_actionable(row: &Value, now: f64) -> bool {
     super::adapters::plan_actionable(row, now)
 }
 
-/// gen3 `switchable`: may the switch move the baseload home onto this account.
 fn switchable(rule: &Rule, rec: &Value, now: f64) -> bool {
     if !truthy(&rec["pool"]) || rec["homed"] != true || !plan_actionable(rec, now) {
         return false;
@@ -144,7 +128,6 @@ fn switchable(rule: &Rule, rec: &Value, now: f64) -> bool {
     rule.candidate(&reading_of(rec), rec["idle"] == true, truthy(&rec["idle_stale"]), rec["state"] != OK, false, true, truthy(&rec["excluded"]))
 }
 
-// -- the 5h and weekly reading (gen3 claudepace) ------------------------------------------------------------------------
 
 fn same_window(cfg: &Cfg, prior: &Value, reset: Option<f64>) -> bool {
     let at = n(&prior["reset_at"]);
@@ -158,7 +141,6 @@ fn latched(cfg: &Cfg, mut rec: Value, prior: &Value, now: f64) -> Value {
     rec
 }
 
-/// gen3 pacecore `slope_of`: least-squares percent per hour.
 fn slope_of(points: &[Point]) -> Option<f64> {
     if points.is_empty() {
         return None;
@@ -170,7 +152,6 @@ fn slope_of(points: &[Point]) -> Option<f64> {
     (den > 0.0).then(|| points.iter().map(|p| (p.0 - mt) * (p.1 - mu)).sum::<f64>() / den * HOUR)
 }
 
-/// gen3 `account_reading`: one account's 5h readings (oldest first) and its prior record -> its record.
 fn account_reading(cfg: &Cfg, rule: &Rule, points: &[Point], now: f64, prior: &Value) -> Value {
     let mut rec = json!({"state": UNKNOWN, "why": null, "used_pct": null, "pct_per_hour": null, "projected_pct": null, "hit_at": null,
                          "reset_at": null, "measured_at": null, "points": 0, "span_s": 0, "idle": false, "no_window": false});
@@ -230,8 +211,6 @@ fn account_reading(cfg: &Cfg, rule: &Rule, points: &[Point], now: f64, prior: &V
     latched(cfg, rec, prior, now)
 }
 
-/// gen3 `_with_unopened`: `five` plus an idle point (at, 0, None) for each read row that answered gauges and no 5h gauge,
-/// when no 5h window it knows of is still open at that instant.
 fn with_unopened(mut five: BTreeMap<String, Vec<Point>>, rows: &[Value]) -> BTreeMap<String, Vec<Point>> {
     for row in rows {
         if !truthy(&row["account"]) || row["status"] != READ_STATUSES[0] {
@@ -252,7 +231,6 @@ fn with_unopened(mut five: BTreeMap<String, Vec<Point>>, rows: &[Value]) -> BTre
     five
 }
 
-/// gen3 `_tiers`: each account's newest `tier` word (None for a non-text one; a row without one forgets it).
 fn tiers(rows: &[Value]) -> BTreeMap<String, Option<String>> {
     let mut out = BTreeMap::new();
     for row in rows.iter().filter(|r| truthy(&r["account"])) {
@@ -265,8 +243,6 @@ fn tiers(rows: &[Value]) -> BTreeMap<String, Option<String>> {
     out
 }
 
-/// gen3 `_last_rows`: each account's newest probe instant, and its newest row (two at one instant that disagree on the
-/// reset counts or status are a conflict).
 fn last_rows(rows: &[Value]) -> (BTreeMap<String, f64>, BTreeMap<String, (f64, Value)>) {
     let (mut out, mut newest): (BTreeMap<String, f64>, BTreeMap<String, (f64, Value)>) = (BTreeMap::new(), BTreeMap::new());
     for row in rows.iter().filter(|r| truthy(&r["account"])) {
@@ -286,7 +262,6 @@ fn last_rows(rows: &[Value]) -> (BTreeMap<String, f64>, BTreeMap<String, (f64, V
     (out, newest)
 }
 
-/// gen3 pacecore `week_of`.
 fn week_of(assumed: f64, used: Option<f64>, reset: Option<f64>, now: f64) -> Option<(f64, Option<f64>, bool)> {
     let used = used?;
     match reset {
@@ -296,7 +271,6 @@ fn week_of(assumed: f64, used: Option<f64>, reset: Option<f64>, now: f64) -> Opt
     }
 }
 
-/// gen3 `week_reading`: one account's weekly readings -> its weekly fields.
 fn week_reading(cfg: &Cfg, s: &Settings, points: &[Point], now: f64) -> Map<String, Value> {
     let mut rec: Map<String, Value> = ["weekly_pct", "weekly_reset_at", "weekly_at", "weekly_spent_pct", "weekly_spent_from", "weekly_basis",
                                        "weekly_refilled_at"].iter().map(|k| (k.to_string(), Value::Null)).collect();
@@ -318,7 +292,6 @@ fn week_reading(cfg: &Cfg, s: &Settings, points: &[Point], now: f64) -> Map<Stri
     rec
 }
 
-/// gen3 `_week_pace`: one account's week burn over the dry window, or None.
 fn week_pace(cfg: &Cfg, points: &[Point], now: f64, reset: &Value) -> Value {
     let mut points = points.to_vec();
     points.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.total_cmp(&b.1)));
@@ -335,7 +308,6 @@ fn week_pace(cfg: &Cfg, points: &[Point], now: f64, reset: &Value) -> Value {
            "since": now - secs as f64, "points": points.len()})
 }
 
-/// gen3 burnread `account_identity`: WHO a native row measured: the address it answered as, else its label less `#home`.
 fn account_identity(row: &Value) -> Value {
     let label = text(&row["account"]);
     let picked = [&row["answers_as"], &row["email"]].into_iter().find(|v| truthy(v)).cloned()
@@ -350,7 +322,6 @@ fn identity_of(name: &str) -> String {
     text(&account_identity(&json!({"account": name})))
 }
 
-/// gen3 accountsread `mask_identity`: an address rendered as an identity.
 fn mask_identity(value: &str) -> String {
     let is_email = value.split_whitespace().any(|w| {
         let Some((local, domain)) = w.rsplit_once('@') else { return false };
@@ -364,7 +335,6 @@ fn mask_identity(value: &str) -> String {
     format!("{}\u{2026}@{domain}", local.chars().next().map_or("?".to_owned(), |c| c.to_string()))
 }
 
-/// gen3 `_switched`: the default home's account and its last switch.
 fn switched(prior: &Value, key: Option<&str>, now: f64) -> (Value, Value) {
     let held = if prior["default"].is_object() { prior["default"].clone() } else { json!({}) };
     let mut last = if prior["switch"].is_object() { prior["switch"].clone() } else { Value::Null };
@@ -378,9 +348,6 @@ fn switched(prior: &Value, key: Option<&str>, now: f64) -> (Value, Value) {
     (json!({"key": key, "since": since}), last)
 }
 
-/// gen3 `recent_rows`: the last week's rows, and each account's newest read row (and newest row of any status) from the
-/// `switchrule.reading_max_age_s` before that.
-/// [(account, row index)]: each account's newest row of one kind.
 type Newest = Vec<(String, usize)>;
 
 fn recent_rows(rule: &Rule, rows: &[Value], now: f64) -> Vec<Value> {
@@ -407,8 +374,6 @@ fn recent_rows(rule: &Rule, rows: &[Value], now: f64) -> Vec<Value> {
     older.iter().map(|(_, i)| rows[*i].clone()).chain(later).chain(recent).collect()
 }
 
-/// gen3 usageread `dormant`: {address: (token_until, attempt_at)} of each account whose newest attempt, at most `fresh_s`
-/// old, found every copy's token expired.
 fn dormant(rec: &Value, now: f64, fresh_s: f64) -> BTreeMap<String, (f64, f64)> {
     rec["accounts"].as_object().into_iter().flatten().filter_map(|(email, e)| {
         if !e["why"].as_str().unwrap_or_default().starts_with(EXPIRED_EVERY_COPY) {
@@ -419,7 +384,6 @@ fn dormant(rec: &Value, now: f64, fresh_s: f64) -> BTreeMap<String, (f64, f64)> 
     }).collect()
 }
 
-/// One owner-observed word (gen3 usageread `observed_words`).
 #[derive(Clone, Debug)]
 pub struct Observed {
     account: String,
@@ -429,8 +393,6 @@ pub struct Observed {
     word: String,
 }
 
-/// gen3 `observed_words(words, family)`: `family:account:week=P[,model=P...]@YYYY-MM-DDTHH:MM:SSZ`; a word that does not parse is
-/// skipped.
 fn observed_words(words: &[String], family: &str) -> Vec<Observed> {
     words.iter().filter_map(|word| {
         let word = word.trim();
@@ -454,13 +416,11 @@ fn observed_words(words: &[String], family: &str) -> Vec<Observed> {
     }).collect()
 }
 
-/// gen3 usageread `account_key`: a login's measured key, or a key as it is.
 fn account_key(name: &str) -> String {
     let name = name.trim();
     if name.starts_with("m-") { name.to_owned() } else { measured_key(name) }
 }
 
-/// gen3 usageread `stand_in`: the owner-observed reading of `ident` that stands in for the blind sensor, or None.
 fn stand_in(words: &[Observed], ident: &str, last_good: Option<f64>, recorded_reset: Option<f64>, now: f64) -> Option<Value> {
     let legacy = |name: &str| format!("m-{}", &fleetd_infra::crypto::sha256_hex(name.as_bytes())[..16]);
     let mut mine: Vec<&Observed> = words.iter().filter(|w| {
@@ -481,7 +441,6 @@ fn stand_in(words: &[Observed], ident: &str, last_good: Option<f64>, recorded_re
                 "says": format!("{OBSERVED}: read by the owner on the account's own page {} ago, at {} ({OBSERVED_KEY})", age_hm(age), epoch_ts(w.at))}))
 }
 
-// -- the census: the logins this machine holds (gen3 credhomes `measured` and the pane host's kept logins) --------------
 
 const IDENTITY_CACHE_MAX: usize = 256;
 
@@ -585,8 +544,6 @@ fn identity_stat(path: &Path, wall_now: f64) -> Option<(IdentityStamp, bool)> {
     Some((stamp, wall_now - changed >= 2.0))
 }
 
-/// gen3 credhomes `read_plain` and `identity_block`: (state, block) of one identity file: `absent`, `unread`, `notdict` or
-/// `ok`; the block a `.claude.json`'s `oauthAccount` (`cfg`) or the document itself (`acct`).
 fn identity_read(path: &Path, cfg: bool, max: u64, cache: &mut Option<&mut IdentityCache>, wall_now: f64) -> IdentityResult {
     let stat = identity_stat(path, wall_now);
     if let (Some(c), Some((stamp, true))) = (cache.as_deref_mut(), stat) {
@@ -615,7 +572,6 @@ fn identity_read(path: &Path, cfg: bool, max: u64, cache: &mut Option<&mut Ident
     result
 }
 
-/// gen3 credhomes `clean_email`: a normalized login address, or None.
 fn clean_email(v: &Value) -> Option<String> {
     let email = v.as_str()?.trim().to_lowercase();
     let domain = email.rsplit_once('@').map(|d| d.1)?;
@@ -623,7 +579,6 @@ fn clean_email(v: &Value) -> Option<String> {
         && email.chars().any(char::is_alphanumeric)).then_some(email)
 }
 
-/// gen3 credhomes `plan_tier`: the human plan tier an oauthAccount block names.
 fn plan_tier(oa: &Value) -> Option<String> {
     let word = |k: &str| oa[k].as_str().filter(|s| !s.is_empty()).unwrap_or_default().to_owned();
     let org = word("organizationType");
@@ -641,7 +596,6 @@ fn claude_email(dir: &Path, max: u64, cache: &mut Option<&mut IdentityCache>, wa
     identity_read(&real(dir).join(CLAUDE_JSON), true, max, cache, wall_now).1.and_then(|oa| clean_email(&oa["emailAddress"]))
 }
 
-/// gen3 credhomes `_dedup_dirs`: each directory under `root`, resolved, in sorted order, once per inode.
 fn dedup_dirs(root: &Path, seen: &mut BTreeSet<(u64, u64)>) -> Vec<PathBuf> {
     use std::os::unix::fs::MetadataExt;
     let mut names: Vec<PathBuf> = std::fs::read_dir(root).into_iter().flatten().flatten().map(|e| e.path()).collect();
@@ -659,7 +613,6 @@ fn entries(root: &Path) -> std::io::Result<Vec<String>> {
     Ok(out)
 }
 
-/// One account dir of the pane host's store (gen3 orca `_account_index` entry).
 struct Entry {
     name: String,
     config: PathBuf,
@@ -742,7 +695,6 @@ fn found(index: &Index, email: &str) -> bool {
     false
 }
 
-/// gen3 orca `kept_logins`: each Claude login the pane host keeps one proven copy of, in its own order, once.
 fn kept_logins(s: &Settings, user: &Path, max: u64, cache: &mut Option<&mut IdentityCache>, wall_now: f64) -> Vec<String> {
     let root_dir = expand(&s.text("seats.orca_user_data"), user);
     let index = account_index(&root_dir, max, cache, wall_now);
@@ -773,10 +725,6 @@ fn kept_logins(s: &Settings, user: &Path, max: u64, cache: &mut Option<&mut Iden
     out
 }
 
-/// gen3 credhomes `measured`, the Claude rows: [(name, email)] of every Claude login this machine holds, named as the
-/// quota rows key it (a claude home by the address its content names, else `unidentified#<dir>`; the default `~/.claude` when it
-/// holds a login; each pane-host-kept login no home holds). The codex homes share the inode set and the names.
-/// [(name, provider, email)]: the logins `measured` has named so far.
 type Logins = Vec<(String, &'static str, Option<String>)>;
 
 fn measured(s: &Settings, user: &Path, kept: &[(String, String)], max: u64, emails_by_dir: &BTreeMap<PathBuf, Option<String>>,
@@ -834,7 +782,6 @@ fn measured(s: &Settings, user: &Path, kept: &[(String, String)], max: u64, emai
     rows.into_iter().filter(|r| r.1 == FAMILY).map(|r| (r.0, r.2)).collect()
 }
 
-/// gen3 `Facts.census`: ({account: plan} of each claude home's own identity record, {homed address}).
 fn census(s: &Settings, user: &Path, says: &BTreeMap<String, Option<String>>, max: u64, mut cache: Option<&mut IdentityCache>) -> (BTreeMap<String, String>, BTreeSet<String>) {
     let wall_now = fleetd_infra::time::UtcTimestamp::now().map_or(0.0, fleetd_infra::time::UtcTimestamp::as_unix_f64);
     let kept: Vec<(String, String)> = kept_logins(s, user, max, &mut cache, wall_now).into_iter().map(|e| (e, "orca".to_owned())).collect();
@@ -866,15 +813,11 @@ fn census(s: &Settings, user: &Path, says: &BTreeMap<String, Option<String>>, ma
 
 // -- the facts ----------------------------------------------------------------------------------------------------------
 
-/// What one production read of the Claude family (gen3 `acquired["anthropic"]`).
 pub struct ClaudeFacts {
-    /// The reading (gen3 `claude_read`): {v, ts, accounts, baseline_capacity_weight, census_error, default, switch}.
     pub reading: Value,
     /// Each account's weekly points by its key.
     pub points: BTreeMap<String, Vec<Point>>,
-    /// The owner's horizon for the Claude pool (gen3 burnverbs `load_horizon`), or Null.
     pub horizon: Value,
-    /// The pane host's per-account readings (gen3 orcaread `account_readings`).
     pub orca: BTreeMap<String, Value>,
     pub observed: Vec<Observed>,
     /// The switch's saved candidates/choose projection and its proven answers (`autoswitch.state_file`).
@@ -884,8 +827,6 @@ pub struct ClaudeFacts {
     pub policies: Result<(), String>,
 }
 
-/// gen3 burnverbs `load_horizon`: the owner's horizon for the Claude pool while it is ahead, else None; {error} when it
-/// will not read.
 fn load_horizon(state: &Path, now: f64, max: u64) -> Value {
     let doc = match fleetd_infra::fs::read_no_follow(&state.join("pace-horizon.json"), max, false) {
         Ok((bytes, _)) => match serde_json::from_slice::<Value>(&bytes) {
@@ -916,8 +857,6 @@ fn load_horizon(state: &Path, now: f64, max: u64) -> Value {
 }
 
 impl ClaudeFacts {
-    /// gen3 `Facts.claude`: the reading from the native history's window, the census, the dormant record and the prior
-    /// `claude-pace5h.json`, with the pane host's readings, the observed words and the switch's evidence.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn acquire(root: &Path, user: &Path, s: &Settings, cfg: &Cfg, now: f64, native: &super::history::Native, orca: Option<&Value>,
                           policies: &Result<(), String>, identities: &std::sync::Mutex<IdentityCache>) -> ClaudeFacts {
@@ -952,8 +891,6 @@ impl ClaudeFacts {
     }
 }
 
-/// gen3 `claude_read` (gen 1's claudepace.read): history plus the account inventory -> the pacing reading, and each
-/// account's weekly points by its key. PURE.
 #[allow(clippy::too_many_arguments)]
 fn read(cfg: &Cfg, rule: &Rule, s: &Settings, rows: &[Value], now: f64, prior: &Value, census: BTreeMap<String, String>,
         census_error: Option<String>, default_account: Option<String>, homed: Option<BTreeSet<String>>, policies: &Result<(), String>,
@@ -1043,9 +980,7 @@ fn read(cfg: &Cfg, rule: &Rule, s: &Settings, rows: &[Value], now: f64, prior: &
             "default": default, "switch": switch}), points)
 }
 
-// -- the accounts (gen3 `claude_accounts`) -------------------------------------------------------------------------
 
-/// gen3 `dormant_carry`: the carry of a dormant account's last reading, or None.
 fn dormant_carry(cfg: &Cfg, s: &Settings, rule: &Rule, rec: &Value, now: f64) -> Option<(Map<String, Value>, f64, String)> {
     let held = rec["dormant"].as_object()?;
     let at = n(&rec["weekly_at"])?;
@@ -1061,7 +996,6 @@ fn dormant_carry(cfg: &Cfg, s: &Settings, rule: &Rule, rec: &Value, now: f64) ->
     Some((fields, attempt + cfg.max_age_s, format!("carried from {}: no live token on this host since {}", hm(Some(at)), hm(Some(until)))))
 }
 
-/// gen3 pacecore `_valid_bank`: a typed native reset proof bound to the producing clock and policy epoch.
 fn valid_bank(assumed: f64, proof: &Value, policy: &Value, now: f64) -> bool {
     let keys = ["bound_at", "observed_at", "closed_reset_at", "closed_used_pct", "assumed_used_pct"];
     if !policy.is_object() || proof.get("epoch").is_none() || proof.get("epoch_from").is_none() || proof["basis"] != "native-reset-since"
@@ -1087,14 +1021,11 @@ fn valid_bank(assumed: f64, proof: &Value, policy: &Value, now: f64) -> bool {
         && matches!((start, effective), (Some(st), Some(ef)) if ef <= st && st <= v("observed_at"))
 }
 
-/// gen3 pacecore `wall_evidence_until`.
 fn wall_evidence_until(cfg: &Cfg, used: Option<f64>, reset: Option<f64>, now: f64) -> Option<f64> {
     let (used, reset) = (used?, reset?);
     (used >= 100.0 && reset > now && cfg.wall_evidence_until_reset).then_some(reset)
 }
 
-/// gen3 `claude_accounts`: THIS production's bound native facts adapted to account records, each member's paced series left
-/// in `series`, and the switch's evidence read onto them.
 pub fn accounts(cfg: &Cfg, facts: &mut super::Facts, now: f64) -> super::adapters::Adapted {
     let Some(data) = facts.claude.as_ref() else { return (vec![], Some("native watch-pass facts absent".into())) };
     let s = &cfg.settings;
@@ -1104,11 +1035,10 @@ pub fn accounts(cfg: &Cfg, facts: &mut super::Facts, now: f64) -> super::adapter
     let mut out: Vec<Value> = Vec::new();
     let mut series: Vec<(String, Vec<Point>)> = Vec::new();
     // The board's account list is the census's plus the autoswitch roster's (the pane host's kept logins), never the
-    // census alone: a home the switch can move to still publishes when the file census lost its proven copy. The roster
-    // row contributes its masked label, its measured key and its own live windows only -- never a token. Only a switch
-    // target synthesizes: a host login the switch cannot move to (unswitchable in the evidence, in no candidate order)
-    // is not a pool member, and printing it would fight the retired-meter rule (live 12-11: the host still carried
-    // `claude:b…@ember.software`, evidence unswitchable, no pool holding it).
+    // census alone: a home the switch can move to still publishes when the file census lost its proven copy. The
+    // roster row contributes its masked label, its measured key and its own live windows only -- never a token. Only a
+    // switch target synthesizes: a host login the switch cannot move to (unswitchable in the evidence, in no candidate
+    // order) is not a pool member, and printing it would fight the retired-meter rule.
     let mut records: Vec<(String, Value)> = data.reading["accounts"].as_object().into_iter().flatten()
         .map(|(k, v)| (k.clone(), v.clone())).collect();
     let held: BTreeSet<String> = records.iter().map(|(k, _)| k.clone()).collect();
@@ -1140,13 +1070,10 @@ pub fn accounts(cfg: &Cfg, facts: &mut super::Facts, now: f64) -> super::adapter
         let (has_week, has_short) = (has(&week), has(&short));
         let unopened = live["session_unopened"] == true && has_week;
         let weekly_at = n(&rec["weekly_at"]);
-        // An idle account's reading stands as long as the switch counts it as room (switchrule.idle_fresh_s): nothing draws
-        // it, so its level is its reading. 12-11 19:34Z the pane host's refresh spacing (orcaread.refresh_min_s 900, backing
-        // off to orcaread.refresh_max_s) left cto@'s idle reading 38 minutes old, past orcaread.max_age_s, and the pool
-        // summed 51% where hey@ and cto@ held 49% + 64%, while the switch still projected cto@ as its next target. One
-        // freshness for an idle reading, the switch's and the pace's.
-        // The idle proof is the host's own answer, so it holds only while the host is still asking: an answer older than the
-        // widest spacing the host's refresh backs off to (orcaread.refresh_max_s) is a frozen record, never proof of idle.
+        // An idle account's reading stands as long as the switch counts it as room (switchrule.idle_fresh_s): nothing
+        // draws it, so its level is its reading. One freshness for an idle reading, the switch's and the pace's. The idle
+        // proof is the host's own answer, so it holds only while the host is still asking: an answer older than the widest
+        // spacing the host's refresh backs off to (orcaread.refresh_max_s) is a frozen record, never proof of idle.
         let idle_read = !has_week && live["active"] == false && live["quota_read_issue"].is_null()
             && crate::orcaread::pane_event(live.get("why"))
             && weekly_at.is_some_and(|w| (0.0..=rule.idle_fresh_s.max(orca_max)).contains(&(now - w)));
@@ -1293,7 +1220,6 @@ pub fn accounts(cfg: &Cfg, facts: &mut super::Facts, now: f64) -> super::adapter
         }
         out.push(acct);
     }
-    // The switch's evidence over this production's members (gen3 _switch_evidence: the reader the switch's own lane holds).
     let mut members: Vec<Map<String, Value>> = out.into_iter().map(|v| match v { Value::Object(m) => m, _ => Map::new() }).collect();
     crate::autoswitch::evidence::switch_evidence(s, &data.evidence, &mut members, now);
     let why = data.reading["census_error"].as_str().map(str::to_owned);
@@ -1307,8 +1233,6 @@ fn obj_of(v: &Value) -> Value {
     if v.is_object() { v.clone() } else { json!({}) }
 }
 
-/// gen3 `claude_base`: the base-load fact {key, at, source}: the pane host's active identity, else the default home's login
-/// as this production probed it, else None.
 pub fn base(facts: &ClaudeFacts, keys: &[&str]) -> Option<Value> {
     let live: Vec<&Value> = facts.orca.iter().filter(|(k, v)| k.starts_with("claude:") && v["active"] == true
         && v["identity_key"].as_str().is_some_and(|i| keys.contains(&i))).map(|(_, v)| v).collect();
@@ -1320,9 +1244,7 @@ pub fn base(facts: &ClaudeFacts, keys: &[&str]) -> Option<Value> {
         .map(|k| json!({"key": k, "at": n(&facts.reading["ts"]), "source": "the default home's login"}))
 }
 
-// -- the failover order between gauge fires (gen3 `projected_failover`) ---------------------------------------------------
 
-/// gen3 `_carried_switch`: each account's last PROVEN switch answer.
 fn carried_switch(proven: &Value, evidence: &Value) -> BTreeMap<String, Value> {
     let mut out: BTreeMap<String, Value> = proven.as_object().into_iter().flatten().filter(|(_, v)| v.is_object()).map(|(k, v)| (k.clone(), v.clone())).collect();
     if let (Some(at), Some(order)) = (n(&evidence["at"]), evidence["order"].as_array()) {
@@ -1335,9 +1257,6 @@ fn carried_switch(proven: &Value, evidence: &Value) -> BTreeMap<String, Value> {
     out
 }
 
-/// gen3 `projected_failover`: the failover order between gauge fires, ranked by the switch's own rule over the pool's members
-/// as it counts them now and each account's last proven switchability; None when live evidence answered, the scope is not
-/// the shared pool, or `evenpace.assume_stale` is off.
 pub fn projected_failover(cfg: &Cfg, p: &Value, facts: &ClaudeFacts, now: f64) -> Option<Value> {
     if truthy(&p["failover_basis"]) || p["scope"] != SHARED || !cfg.assume_stale {
         return None;
@@ -1429,8 +1348,6 @@ fn weekday_hm(at: f64) -> String {
     format!("{day} {}", hm(Some(at)))
 }
 
-/// gen3 `projected_switch_why`: the account rows' switch suffix with the carried answer and its age instead of "routing
-/// candidate evidence stale".
 pub fn projected_switch_why(p: &mut Value, projection: &Value) {
     let ranked: BTreeMap<String, &Value> = projection["order"].as_array().into_iter().flatten().map(|o| (text(&o["label"]), o)).collect();
     let outs: BTreeMap<String, Value> = projection["out"].as_array().into_iter().flatten().map(|o| (text(&o["label"]), o["why"].clone())).collect();

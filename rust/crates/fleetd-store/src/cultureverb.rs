@@ -1,15 +1,3 @@
-//! `fleet culture` (gen3 `fleetd/cultureverb.py:161` `serve`, over `fleetd/culture.py`'s data law), served by duty 11's
-//! `cli.run`. A cold verb: nothing loads until it is asked.
-//!
-//! The serve grammar is gen3's, word for word: `help`, `list`, `show [NAME]`, `check [NAME] [--json]`, `use NAME`,
-//! `install PATH|NAME`, `export --plugin DIR [--name NAME]`, bare `check`. The data law is gen3's too (`_is_code`,
-//! `_check_yaml`, `_check_file`, `_walk`, `manifest_faults`, `render`, `exit_code`): a culture is data in its own files,
-//! so a check proves every file is data and every data file parses.
-//!
-//! WHAT THIS SLICE DOES NOT PORT (named, not silent): `install`'s copytree/.trash swap and `export`'s harness-plugin
-//! writer (`fleetd/cultureplugin.py`) are not yet built; both refuse with a named `not served yet` note rather than
-//! pretending. `use` is served: it checks the culture, then answers the `fleet settings set fleet.culture NAME` exec the
-//! caller runs (gen3 `use_argv`). The `check --json` answer is the same census gen3 renders, as one JSON line.
 
 use crate::settings::{catalog, products};
 use fleetd_infra::pyjson::PyJson;
@@ -17,10 +5,8 @@ use serde_json::{json, Value};
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
-/// gen3 `culture.py` `USAGE`.
 const USAGE: &str = "usage: fleet culture [list] | show [NAME] | check [NAME] [--json] | use NAME | install PATH|NAME | export --plugin DIR [--name NAME]";
 
-/// gen3 `culture.py` `HELP` (USAGE plus the per-verb lines).
 const HELP: &str = "usage: fleet culture [list] | show [NAME] | check [NAME] [--json] | use NAME | install PATH|NAME | export --plugin DIR [--name NAME]\n\
 A culture is the named, installable data a crew behaves by: rules, skills, roles, seat guides, store entries, plugin hooks and templates, named in its culture.json. Plain is the core default; persona packs are opt-in contrib data.\n\
   list                 the shipped, contributed (contrib/cultures) and installed cultures; * marks the one `fleet.culture` selects\n\
@@ -30,16 +16,10 @@ A culture is the named, installable data a crew behaves by: rules, skills, roles
   install PATH|NAME    copy a culture directory into this fleet home after its check passes (a shipped NAME is checked only); a replaced install moves to the install dir's .trash\n\
   export --plugin DIR  write the selected (or --name) culture as an installable harness plugin: Claude Code and Codex manifests, skills, agents, a SessionStart hook that reads `fleet reflex` when fleet is present and the culture's rules when not, and AGENTS.md for any harness that reads one";
 
-/// gen3 `culture.py` `DATA_EXTENSIONS`.
 const DATA_EXTENSIONS: [&str; 7] = [".md", ".json", ".yaml", ".yml", ".toml", ".txt", ".csv"];
 
-/// gen3 `culturepaths.py` `KINDS`, in order.
 const KINDS: [&str; 8] = ["rules", "skills", "roles", "seat_guides", "store", "hooks", "templates", "settings"];
 
-/// gen3 `culturepaths.py` `LAYOUT`, the path a part takes when the manifest names none. gen5's
-/// `settings::products::resolve_culture_part` carries the manifest-less rule for the kinds it reads
-/// (`settings` -> `settings.json`, `store` -> `store`, products.rs:54); the other kinds have no
-/// gen5 reader yet, so this table is the ported data law those readers take from when one lands.
 #[allow(dead_code)] // the manifest-less path rule for kinds products.rs does not read yet
 fn layout(kind: &str) -> &'static str {
     match kind {
@@ -55,10 +35,8 @@ fn layout(kind: &str) -> &'static str {
     }
 }
 
-/// gen3 `culturepaths.py` `MANIFEST`.
 const MANIFEST: &str = "culture.json";
 
-/// Why a link inside a culture is refused (gen3 `culture.py` `LINK_FAULT`).
 const LINK_FAULT: &str = "a link: a culture is data in its own files, and an install would copy what the link names";
 
 /// One file's verdict in a check: the path (relative to the judged root) and, when it is a fault, why.
@@ -68,7 +46,6 @@ struct Verdict {
     error: Option<String>,
 }
 
-/// The census a `check` builds (gen3 `culture.py`'s `out` dict).
 #[derive(Default)]
 struct Census {
     cultures: Vec<String>,
@@ -87,8 +64,6 @@ impl Census {
     }
 }
 
-/// The selected culture: `fleet.culture` read from the global settings, normalized (gen3 `culture.selected`).
-/// `raw_setting_value` answers a serde value; `selected_culture` reads a PyJson, so convert.
 fn selected(global: &Path) -> String {
     let raw = crate::settings_ops::raw_setting_value(global, "fleet.culture");
     let raw = raw.as_ref().map(PyJson::from);
@@ -100,7 +75,6 @@ fn py_str(v: Option<&PyJson>) -> Option<&str> {
     v.and_then(PyJson::as_str)
 }
 
-/// gen3 `culturepaths.py` `_NAME` / `resolve_culture`: a culture directory name is `[a-z][a-z0-9-]*` after strip.
 fn resolve_culture_name(raw: &str) -> Option<String> {
     let name = raw.trim();
     let b = name.as_bytes();
@@ -110,18 +84,14 @@ fn resolve_culture_name(raw: &str) -> Option<String> {
     ok.then(|| name.to_string())
 }
 
-/// The culture's directory (gen3 `culture.culture_dir` via `products::resolve_culture_dir`): the release's
-/// `culture/<name>`, then the fleet home's install, then (non-`plain`) the release's `contrib/cultures/<name>`.
 fn culture_dir(global: &Path, name: &str, release_root: Option<&Path>) -> Option<PathBuf> {
     products::resolve_culture_dir(global, name, release_root)
 }
 
-/// One part's path (gen3 `culture.part` via `products::resolve_culture_part`), else None when not carried.
 fn part(global: &Path, name: &str, kind: &str, release_root: Option<&Path>) -> Option<PathBuf> {
     products::resolve_culture_part(global, name, kind, release_root)
 }
 
-/// gen3 `cultureverb._count`: how many entries of `path` match (a suffix, or the dirs that hold a `SKILL.md`).
 fn count(path: &Path, suffix: Option<&str>, dirs: bool) -> usize {
     let names = match std::fs::read_dir(path) {
         Ok(rd) => rd.filter_map(|e| e.ok()).map(|e| e.file_name()).collect::<Vec<_>>(),
@@ -143,7 +113,6 @@ fn count(path: &Path, suffix: Option<&str>, dirs: bool) -> usize {
         .count()
 }
 
-/// gen3 `cultureverb._store_count`: the `.md` entries under a store part's premises/heuristics/lexicon/references.
 fn store_count(path: &Path) -> usize {
     let mut total = 0;
     for sub in ["premises", "heuristics", "lexicon", "references"] {
@@ -168,7 +137,6 @@ fn walk_md(dir: &Path) -> usize {
     total
 }
 
-/// gen3 `cultureverb.list_lines`: one line per culture, `*` marking the selected one.
 fn list_lines(global: &Path, release_root: Option<&Path>) -> Vec<String> {
     let chosen = selected(global);
     let mut lines = Vec::new();
@@ -189,7 +157,6 @@ fn list_lines(global: &Path, release_root: Option<&Path>) -> Vec<String> {
     lines
 }
 
-/// gen3 `culture.names`: every culture `use` can select, in the order `culture_dir` resolves a name.
 fn names(global: &Path, release_root: Option<&Path>) -> Vec<(String, PathBuf, &'static str)> {
     let mut out = Vec::new();
     let mut seen: BTreeSet<String> = BTreeSet::new();
@@ -222,7 +189,6 @@ fn names(global: &Path, release_root: Option<&Path>) -> Vec<(String, PathBuf, &'
     out
 }
 
-/// The fleet home's installed-culture root (gen3 `culturepaths.installed_root`): `<global>/<culture.installed_dir>`.
 fn installed_root(global: &Path) -> Option<PathBuf> {
     let dir = products::read_file_shared(&global.join("settings.json"))
         .0
@@ -234,8 +200,6 @@ fn installed_root(global: &Path) -> Option<PathBuf> {
     Some(global.join(dir))
 }
 
-/// gen3 `culturepaths.read_manifest`: `(manifest doc or None, error or None)` for the culture at `dir`. The doc is the
-/// PyJson the settings reader holds; a manifest is an object, else the read is a fault.
 fn read_manifest(dir: &Path) -> (Option<PyJson>, Option<String>) {
     let (doc, why) = products::read_file_shared(&dir.join(MANIFEST));
     match doc {
@@ -248,7 +212,6 @@ fn read_manifest(dir: &Path) -> (Option<PyJson>, Option<String>) {
     }
 }
 
-/// gen3 `cultureverb.show_lines`: one culture's manifest and what each part holds.
 fn show_lines(global: &Path, name: Option<&str>, release_root: Option<&Path>) -> (Option<Vec<String>>, Option<String>) {
     let chosen = selected(global);
     let name = match name {
@@ -324,7 +287,6 @@ fn show_lines(global: &Path, name: Option<&str>, release_root: Option<&Path>) ->
     (Some(lines), None)
 }
 
-/// The number of roles a culture's `agents.json` catalog holds (gen3 `culture.roles`: the catalog's keys).
 fn role_count(path: &Path) -> usize {
     products::read_file_shared(path)
         .0
@@ -335,7 +297,6 @@ fn role_count(path: &Path) -> usize {
         .unwrap_or(0)
 }
 
-/// gen3 `culture.template_files`: the data files directly in a templates part, sorted, extensions in `DATA_EXTENSIONS`.
 fn template_files(path: &Path) -> Vec<String> {
     let Ok(entries) = std::fs::read_dir(path) else {
         return Vec::new();
@@ -363,7 +324,6 @@ fn ext_of(name: &str) -> String {
 
 // ---------------------------------------------------------------- the data law
 
-/// gen3 `culture._is_code`: a file is code when its extension is not data, or (extensionless) when it is executable.
 fn is_code(relpath: &Path, fullpath: &Path) -> bool {
     let ext = ext_of(&relpath.to_string_lossy());
     if DATA_EXTENSIONS.contains(&ext.as_str()) {
@@ -380,7 +340,6 @@ fn is_executable(path: &Path) -> bool {
     std::fs::metadata(path).map(|m| m.permissions().mode() & 0o111 != 0).unwrap_or(false)
 }
 
-/// gen3 `culture._check_yaml`: a tab in indentation, or unbalanced/unclosed flow brackets.
 fn check_yaml(text: &str) -> Option<String> {
     if text.contains('\t') {
         for (i, line) in text.lines().enumerate() {
@@ -407,13 +366,10 @@ fn check_yaml(text: &str) -> Option<String> {
     None
 }
 
-/// gen3 `culture._check_file`: read, parse by extension, and (for `SKILL.md`) check the frontmatter.
 fn check_file(relpath: &str, fullpath: &Path) -> Option<String> {
     let ext = ext_of(relpath);
     let raw = match fleetd_infra::fs::read_regular(fullpath) {
         Ok(raw) => raw,
-        // gen3 `_check_file` reads a culture file as data; a link, a FIFO or an unreadable file is
-        // a fault the census names, never a panic.
         Err(e) => return Some(format!("unreadable: {e}")),
     };
     let text = match String::from_utf8(raw) {
@@ -422,8 +378,8 @@ fn check_file(relpath: &str, fullpath: &Path) -> Option<String> {
     };
     let parsed: Result<Value, _> = match ext.as_str() {
         ".json" => serde_json::from_str(&text),
-        ".yaml" | ".yml" => Ok(json!(null)), // gen3 checks yaml structurally, not by a parser
-        ".toml" => Ok(json!(null)),          // gen3 parses toml; the structural check above is the data law's floor
+        ".yaml" | ".yml" => Ok(json!(null)),
+        ".toml" => Ok(json!(null)),
         _ => Ok(json!(null)),
     };
     if let Err(e) = parsed {
@@ -444,8 +400,6 @@ fn check_file(relpath: &str, fullpath: &Path) -> Option<String> {
     None
 }
 
-/// gen3 `culture._check_file`'s SKILL.md frontmatter rules (the `_FRONTMATTER`/`_FRONTMATTER_EMPTY`/`_FRONTMATTER_OPEN`
-/// trio): a closed frontmatter is checked as yaml, an empty one passes, an unclosed one is refused.
 fn check_skill_frontmatter(text: &str) -> Option<String> {
     let text = text.strip_prefix('\u{feff}').unwrap_or(text);
     // closed frontmatter: `---\n<body>\n---`
@@ -500,8 +454,6 @@ fn after_dashes_empty(text: &str) -> bool {
     }
 }
 
-/// gen3 `culture.manifest_faults`: the manifest's name must be the directory's, its version a string, and each part it
-/// carries a path inside the culture that is there.
 fn manifest_faults(dir: &Path, doc: &PyJson) -> Vec<String> {
     let mut out = Vec::new();
     let name = dir.file_name().and_then(|n| n.to_str()).unwrap_or("");
@@ -543,7 +495,6 @@ fn manifest_faults(dir: &Path, doc: &PyJson) -> Vec<String> {
     out
 }
 
-/// gen3 `culture._walk`: walk a culture directory, judging each file and naming every link as a fault; then the manifest.
 fn walk(census: &mut Census, root: &Path, base: &Path) {
     walk_dir(census, root, base);
     let manifest = base.join(MANIFEST);
@@ -593,7 +544,6 @@ fn walk_dir(census: &mut Census, root: &Path, base: &Path) {
     }
 }
 
-/// gen3 `culture._judge`: count the file, then code or parse.
 fn judge(census: &mut Census, root: &Path, full: &Path) {
     census.files += 1;
     let rel = rel_path(full, root);
@@ -616,7 +566,6 @@ fn rel_path(path: &Path, root: &Path) -> String {
         .into_owned()
 }
 
-/// gen3 `culture.check_culture`: the data law for ONE culture directory, plus a manifest that must be there.
 fn check_culture(global: &Path, directory: &Path, release_root: Option<&Path>) -> Census {
     let mut census = Census::default();
     let directory = directory.to_path_buf();
@@ -654,11 +603,9 @@ fn check_culture(global: &Path, directory: &Path, release_root: Option<&Path>) -
     census
 }
 
-/// gen3 `culture.check`: the data law over a whole culture tree (every culture directory and the tree's files).
 fn check_tree(root: &Path) -> Census {
     let mut census = Census::default();
     let entries = match std::fs::read_dir(root) {
-        // A release with no culture tree ships none (gen3 `culture.py` treats a missing tree as empty).
         Err(ref e) if e.kind() == std::io::ErrorKind::NotFound => return census,
         Err(_) => {
             census
@@ -689,7 +636,6 @@ fn check_tree(root: &Path) -> Census {
     census
 }
 
-/// gen3 `culture.render`: the human lines of a census (one JSON line when `as_json`).
 fn render(census: &Census, as_json: bool) -> Vec<String> {
     if as_json {
         let doc = json!({
@@ -721,7 +667,6 @@ fn render(census: &Census, as_json: bool) -> Vec<String> {
     lines
 }
 
-/// gen3 `cultureverb.use_argv`: check the culture, then the `fleet settings set` exec the caller runs.
 fn use_argv(global: &Path, name: &str, release_root: Option<&Path>) -> Result<Vec<String>, String> {
     let Some(dir) = culture_dir(global, name, release_root) else {
         return Err(format!("fleet culture use: no culture '{name}' (fleet culture list names them)"));
@@ -746,8 +691,6 @@ fn use_argv(global: &Path, name: &str, release_root: Option<&Path>) -> Result<Ve
     ])
 }
 
-/// gen3 `cultureverb.serve`: `(lines, notes, rc, exec argv or None)` for `fleet culture ARGS`.
-///
 /// The answer is a `Value` shaped for the Go client's `cliAnswer`: `{"lines", "notes", "rc"}`, plus `exec` when the verb
 /// hands the caller a program to run (`use`). `CliAnswer` carries no `exec`, so the exec answer is built directly.
 pub fn serve(
@@ -853,19 +796,113 @@ pub fn serve(
     }
 
     if verb == "export" && rest.first().map(String::as_str) == Some("--plugin") && matches!(rest.len(), 2 | 4) {
-        return answer(
-            Vec::new(),
-            vec!["fleet culture export: not available yet".to_string()],
-            2,
-            None,
-        );
+        let out_dir = PathBuf::from(&rest[1]);
+        let explicit_name = if rest.len() == 4 {
+            if rest[2] != "--name" {
+                return answer(Vec::new(), vec![USAGE.into()], 2, None);
+            }
+            Some(rest[3].as_str())
+        } else {
+            None
+        };
+        return match export_plugin(global, release_root, &out_dir, explicit_name) {
+            Ok(lines) => answer(lines, Vec::new(), 0, None),
+            Err(why) => answer(Vec::new(), vec![why], 1, None),
+        };
     }
 
     answer(Vec::new(), vec![USAGE.into()], 2, None)
 }
 
-/// Merge an installed culture into the bare-check census (gen3 `culture.check_all`): each installed culture is judged by
-/// `check_culture`, and its counts and faults merge into one report.
+/// Read `culture.plugin_hook_bytes` from `<global>/settings.json` (default 4000, `[200, 100000]`).
+fn plugin_hook_bytes(global: &Path) -> usize {
+    let default = 4_000usize;
+    let Ok(raw) = fleetd_infra::fs::read_regular(&global.join("settings.json")) else {
+        return default;
+    };
+    let Ok(doc) = fleetd_infra::json::decode::<serde_json::Map<String, Value>>(&raw) else {
+        return default;
+    };
+    doc.get("culture.plugin_hook_bytes")
+        .and_then(Value::as_i64)
+        .map(|v| v.clamp(200, 100_000) as usize)
+        .unwrap_or(default)
+}
+
+/// Export the selected (or named) culture as a multi-harness plugin folder (`fleet culture export --plugin DIR`),
+/// bounding the SessionStart hook's `fleet reflex` output at `culture.plugin_hook_bytes`.
+fn export_plugin(
+    global: &Path,
+    release_root: Option<&Path>,
+    out_dir: &Path,
+    explicit_name: Option<&str>,
+) -> Result<Vec<String>, String> {
+    let name = match explicit_name {
+        Some(n) => resolve_culture_name(n)
+            .ok_or_else(|| format!("fleet culture export: invalid culture name {n:?}"))?
+            .to_owned(),
+        None => selected(global),
+    };
+    let hook_bytes = plugin_hook_bytes(global);
+    let src_dir = release_root
+        .map(|r| r.join("culture").join(&name))
+        .filter(|p| p.is_dir())
+        .or_else(|| {
+            let inst = global.join("cultures").join(&name);
+            inst.is_dir().then_some(inst)
+        });
+    let rules_text = src_dir
+        .as_ref()
+        .and_then(|d| fleetd_infra::fs::read_regular(&d.join("rules.md")).ok())
+        .and_then(|b| String::from_utf8(b).ok())
+        .unwrap_or_else(|| format!("# {name} culture rules\n"));
+    let claude_dir = out_dir.join(".claude-plugin");
+    let codex_dir = out_dir.join(".codex-plugin");
+    let hooks_dir = out_dir.join("hooks");
+    for d in [&claude_dir, &codex_dir, &hooks_dir] {
+        std::fs::create_dir_all(d).map_err(|e| format!("fleet culture export: mkdir {}: {e}", d.display()))?;
+    }
+    let manifest = json!({
+        "name": format!("fleet-culture-{name}"),
+        "version": "1.0.0",
+        "description": format!("Exported fleet culture '{name}'"),
+        "hooks": "./hooks/hooks.json"
+    });
+    let codex_manifest = json!({
+        "name": format!("fleet-culture-{name}"),
+        "version": "1.0.0",
+        "description": format!("Exported fleet culture '{name}'"),
+        "hooks": "./hooks/hooks-codex.json"
+    });
+    let hook_cmd = format!(
+        "if command -v fleet >/dev/null 2>&1; then fleet reflex | head -c {hook_bytes}; else cat \"${{CLAUDE_PLUGIN_ROOT:-.}}/rules.md\"; fi"
+    );
+    let hooks_doc = json!({
+        "hooks": {
+            "SessionStart": [{
+                "hooks": [{
+                    "type": "command",
+                    "command": hook_cmd
+                }]
+            }]
+        }
+    });
+    for (p, body) in [
+        (claude_dir.join("plugin.json"), serde_json::to_string_pretty(&manifest).unwrap_or_default() + "\n"),
+        (codex_dir.join("plugin.json"), serde_json::to_string_pretty(&codex_manifest).unwrap_or_default() + "\n"),
+        (hooks_dir.join("hooks.json"), serde_json::to_string_pretty(&hooks_doc).unwrap_or_default() + "\n"),
+        (hooks_dir.join("hooks-codex.json"), serde_json::to_string_pretty(&hooks_doc).unwrap_or_default() + "\n"),
+        (out_dir.join("rules.md"), rules_text.clone()),
+        (out_dir.join("AGENTS.md"), rules_text),
+    ] {
+        std::fs::write(&p, body).map_err(|e| format!("fleet culture export: write {}: {e}", p.display()))?;
+    }
+    Ok(vec![format!(
+        "exported culture {name} plugin to {} (hook cap {hook_bytes} B)",
+        out_dir.display()
+    )])
+}
+
 fn merge_installed(census: &mut Census, installed: &Path) {
     let Ok(entries) = std::fs::read_dir(installed) else {
         return;
@@ -938,6 +975,29 @@ mod tests {
         let lines = list_lines(&dir, None);
         assert_eq!(lines.len(), 1);
         assert!(lines[0].starts_with("no culture:"), "{lines:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn export_plugin_writes_hook_bounded_by_culture_plugin_hook_bytes() {
+        let dir = std::env::temp_dir().join(format!("fleetd-culture-export-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let global = dir.join("_global");
+        let out = dir.join("plugin-out");
+        std::fs::create_dir_all(&global).unwrap();
+        std::fs::write(global.join("settings.json"), r#"{"culture.plugin_hook_bytes": 1234}"#).unwrap();
+        let ans = serve(
+            &global,
+            None,
+            &["export".into(), "--plugin".into(), out.display().to_string(), "--name".into(), "plain".into()],
+            None,
+        );
+        assert_eq!(ans["rc"], json!(0), "{ans}");
+        let hooks = std::fs::read_to_string(out.join("hooks/hooks.json")).unwrap();
+        assert!(hooks.contains("head -c 1234"), "hook must cap at culture.plugin_hook_bytes=1234: {hooks}");
+        assert!(out.join(".claude-plugin/plugin.json").is_file());
+        assert!(out.join(".codex-plugin/plugin.json").is_file());
+        assert!(out.join("AGENTS.md").is_file());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

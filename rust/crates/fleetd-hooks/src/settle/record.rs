@@ -1,10 +1,3 @@
-//! `record.record` (gen3 fleetd/hooks/record.py:537-636): what one answered tool call leaves in its session's
-//! records once the answer has left: the edit logs, the working-set row ([`super::workingset`]), counters.json's call
-//! edge and streaks, and tool-signals.json (`toolsignal.observe`); and what the seat's tool mix counts of the call ([`Mix`],
-//! folded by settlement into fleetd_seats::toolmix). The `record` rung (rules/record.ts) asks for it with
-//! its `record_event` effect named "record", so a call the rung is off for records nothing, as gen3's `_rung_on("record")`
-//! gates `post_record` (settle.py:271-276). Everything here is safe to lose one of: a fault costs only itself.
-//!
 //! Not here yet: `todos.capture` (a task tool's todos.json and its room post), `firelog.followed` and
 //! `fabbind.observe` (the rung's other two writes).
 
@@ -28,12 +21,7 @@ const LOG_MAX: u64 = 1024 * 1024;
 const HASH_WINDOW: usize = 8;
 /// `fleetd.seats.state.CALL_EDGES`: the counters' call-edge schema.
 const CALL_EDGES: i64 = 2;
-/// The counters.json field that holds the marks of the settlements whose call edge it already carries (gen3
-/// d0d0ec87221e's `fx-applied`): the record's counters rewrite is the commit point, and the mark rides the same rewrite,
-/// so a settlement re-driven after a restart (its in-memory after-work gate gone with the process) counts nothing
-/// twice. [`fleetd.after_native_applied_window`] bounds how many marks the field keeps.
 pub const APPLIED: &str = "fx-applied";
-/// How many marks [`APPLIED`] keeps (`fleetd.after_native_applied_window`, gen3's `fleetd.after_native_applied_window`).
 pub const APPLIED_WINDOW_KEY: &str = "fleetd.after_native_applied_window";
 const APPLIED_WINDOW_DEFAULT: usize = 8;
 /// `record._loop_event`: the friction edges kept.
@@ -85,7 +73,6 @@ impl Env<'_> {
         self.setting(key).and_then(Value::as_f64).filter(|f| f.is_finite()).unwrap_or(default)
     }
 
-    /// Daemon home (`env.home`, falling back to process `$HOME` when `ChainConfig::environ` is empty, as in gen3 `expanduser`).
     pub(super) fn resolved_home(&self) -> Option<std::borrow::Cow<'_, str>> {
         self.home
             .filter(|h| !h.is_empty())
@@ -184,6 +171,56 @@ pub struct Mix {
 }
 
 const SEARCHES: &[&str] = &["grep", "egrep", "fgrep", "rg"];
+/// The shells a fleet rewrite can wrap a call in by script path (`bash <trap>.sh '<cmd>'`).
+const TRAP_SHELLS: &[&str] = &["bash", "sh", "zsh", "dash", "ksh"];
+/// `rules/hub_cost.ts`'s trap folder under the front's state root; its scripts end `eval "$1"`, so the first operand
+/// after the script path IS the command the call runs.
+const TRAP_SCRIPTS: &str = ".state/hub-cost/scripts";
+const TRAP_SCRIPT_MAX: u64 = 64 * 1024;
+
+/// The commands a hub-cost trap wrapper hides: `bash|sh <state>/.state/hub-cost/scripts/<id>.sh '<cmd>'` runs `<cmd>`
+/// through the script's `eval "$1"`, so the seat-tools counter reads that payload as a command line of its own.
+/// Only OUR trap scripts unwrap — the file must exist, stay small, and carry the `eval "$1"` tail the rule writes;
+/// a foreign script's operand is data, not a command. Bounded: one payload level per wrapper, at most `depth` deep.
+fn trap_commands(env: &Env<'_>, commands: &[shell::Command], depth: usize) -> Vec<shell::Command> {
+    if depth == 0 {
+        return Vec::new();
+    }
+    let scripts = env.state_root.join(TRAP_SCRIPTS);
+    let mut out = Vec::new();
+    for c in commands {
+        if !TRAP_SHELLS.contains(&c.program()) {
+            continue;
+        }
+        let args: Vec<&str> = c.args().iter().map(|w| w.text.as_str()).collect();
+        // The rewrite writes the absolute path; only a file directly inside the trap folder, `.sh`-named, unwraps.
+        let Some(at) = args.iter().position(|w| {
+            let p = std::path::Path::new(w);
+            p.is_absolute()
+                && p.starts_with(&scripts)
+                && p.strip_prefix(&scripts).is_ok_and(|r| r.components().count() == 1)
+                && w.ends_with(".sh")
+        }) else {
+            continue;
+        };
+        let script = std::path::Path::new(args[at]);
+        let Ok((bytes, cut)) = fleetd_infra::fs::read_no_follow(script, TRAP_SCRIPT_MAX, true) else {
+            continue;
+        };
+        if cut || !String::from_utf8_lossy(&bytes).contains("eval \"$1\"") {
+            continue;
+        }
+        let Some(payload) = args.get(at + 1).copied().filter(|w| !w.is_empty()) else {
+            continue;
+        };
+        let inner = shell::read(payload, None, &BTreeMap::new(), depth - 1);
+        let inner_commands: Vec<shell::Command> =
+            inner.commands.into_iter().filter(|c| c.origin != "remote").collect();
+        out.extend(trap_commands(env, &inner_commands, depth - 1));
+        out.extend(inner_commands);
+    }
+    out
+}
 
 fn mix(env: &Env<'_>, tool: &str, cmd: &str, cache: &mut Option<Vec<shell::Command>>) -> Mix {
     // `assistant.command`: the configured call's words — binary first, its counted subcommand second.
@@ -206,9 +243,11 @@ fn mix(env: &Env<'_>, tool: &str, cmd: &str, cache: &mut Option<Vec<shell::Comma
         return Mix::default();
     }
     let commands = cached_commands(env, cmd, cache);
+    let wrapped = trap_commands(env, commands, 4);
+    let all = commands.iter().chain(wrapped.iter());
     let pa = maybe_pa
         && program.is_some()
-        && commands.iter().any(|c| {
+        && all.clone().any(|c| {
             c.program() == program.unwrap()
                 && match sub {
                     Some(sub) => words(c).into_iter().find(|w| !w.starts_with('-')) == Some(sub),
@@ -216,7 +255,7 @@ fn mix(env: &Env<'_>, tool: &str, cmd: &str, cache: &mut Option<Vec<shell::Comma
                 }
         });
     let grep = maybe_grep
-        && commands.iter().any(|c| {
+        && all.clone().any(|c| {
             let words = words(c);
             match c.program() {
                 p if SEARCHES.contains(&p) => true,
@@ -303,13 +342,7 @@ fn rearm_only(env: &Env<'_>, cmd: &str, cache: &mut Option<Vec<shell::Command>>)
     })
 }
 
-/// `record._probe_due`, claimed: a commit asks again at once; else once per `record.dirty_probe_s` per session. The call
-/// that finds a probe due stamps `last-dirty-probe-at` under the session's lock before it runs git, so the session's
-/// other calls in that window read the stamp and do not probe. 12-10: the stamp was written only after git answered, so
-/// every call of a session that arrived while its first `git status` ran also found the probe due; under a hook replay at
-/// 16 in flight that was ~250 concurrent `git status` children, each holding its call's admission slot, and the front
-/// closed dials unanswered at `fleetd.max_connections` (job_c306b61568f9e29cd8291dcd, job_724c5fa59241384f234bd4db). gen3
-/// stamped after the probe too; its calls were one process each and rarely overlapped within a session.
+/// `record._probe_due`, claimed: a commit asks again at once; else once per `record.dirty_probe_s` per session.
 fn claim_probe(env: &Env<'_>, sd: &Path, is_commit: bool) -> bool {
     let window = env.seconds("record.dirty_probe_s", 30.0);
     let due = |c: Option<&PyJson>| {
@@ -341,13 +374,30 @@ fn claim_probe(env: &Env<'_>, sd: &Path, is_commit: bool) -> bool {
     true
 }
 
-/// `record._git_dirty`: `git --no-optional-locks status --porcelain` in the tool's workdir within
-/// `record.dirty_probe_timeout_s` (gen3 `743201e08ee2`: a SIGKILLed probe never leaves a 0-byte `index.lock`), the
-/// ambient `GIT_*` selection scrubbed (`gitident.scrub_git_env` keeps `GIT_CEILING_DIRECTORIES`). None when git failed
-/// or ran out its time: unknown never reads as clean.
+thread_local! {
+    static RECORD_GIT_BIN: std::cell::RefCell<Option<std::path::PathBuf>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Run `f` with this thread's `git_dirty` probes routed to `bin` (when `Some`), restoring the prior binding on return or panic.
+pub(crate) fn with_git_bin<T>(bin: Option<&Path>, f: impl FnOnce() -> T) -> T {
+    let Some(bin) = bin else { return f() };
+    struct Restore(Option<std::path::PathBuf>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            RECORD_GIT_BIN.with(|slot| *slot.borrow_mut() = self.0.take());
+        }
+    }
+    let prev = RECORD_GIT_BIN.with(|slot| slot.borrow_mut().replace(bin.to_path_buf()));
+    let _guard = Restore(prev);
+    f()
+}
+
 fn git_dirty(env: &Env<'_>, wd: &str) -> Option<bool> {
     let timeout = env.seconds("record.dirty_probe_timeout_s", 3.0).clamp(0.0, 60.0);
-    let mut cmd = Command::new("git");
+    let mut cmd = RECORD_GIT_BIN.with(|slot| match slot.borrow().as_deref() {
+        Some(bin) => Command::new(bin),
+        None => Command::new("git"),
+    });
     cmd.args([
         "-C",
         wd,
@@ -467,7 +517,6 @@ fn loop_signature(env: &Env<'_>, command: &str) -> Option<String> {
     if let Ok(mut f) = fleetd_infra::fs::open_no_follow(&path, OpenOptions::new().write(true).create_new(true).mode(0o600), false) {
         f.write_all(&crypto::random_bytes::<32>().ok()?).ok()?;
     }
-    // fail-open-allow: gen3 hooks/record.py:312-338 _loop_signature answers None on any OSError, its own contract being that the loop goes unkeyed rather than fileable
     let f = fleetd_infra::fs::open_no_follow(&path, OpenOptions::new().read(true), true).ok()?;
     let meta = f.metadata().ok()?;
     if !meta.file_type().is_file() || meta.mode() & 0o077 != 0 {
@@ -599,8 +648,6 @@ fn no_call_edge(c: &PyJson, now: f64) -> bool {
     }
 }
 
-/// A settlement's mark in [`APPLIED`]: 16 hex of the sha1 of its after-work key, so the field stays small in a document
-/// read on every call (gen3 d0d0ec87221e `applied_mark`).
 fn applied_mark(key: &str) -> String {
     crypto::sha1_hex(key.as_bytes())[..16].to_string()
 }
@@ -612,14 +659,7 @@ fn applied_marks(c: &PyJson) -> Vec<String> {
     }
 }
 
-/// `record.record(event, at)`: one tool call, stamped with its answer's time `at`. `key` is the settlement's after-work
-/// key ([`super::settle_key`]): the counters rewrite carries its [`APPLIED`] mark, and a call whose mark the document
-/// already holds was applied before the process that ran it ended, so it is applied nothing again. The counters
-/// rewrite is the commit point: a failed lock or write is an `Err`, failing the settlement's record as gen3's
-/// journaled `post_record` failed its entry (d0d0ec87221e). The edit logs, working-set row and tool signals are
-/// written around it, at most once, as `record.record` says of them: safe to lose one of, never to double. The call's
-/// [`Mix`] is answered once its counters committed (none for a call recorded nothing, or applied before), so the seat's
-/// tool mix counts it once too.
+/// `record.record(event, at)`: one tool call, stamped with its answer's time `at`.
 pub fn record(env: &Env<'_>, payload: &Map<String, Value>, at: f64, key: Option<&str>) -> Result<Option<Mix>, String> {
     let sid = field(payload, "session_id");
     let tool = Some(field(payload, "tool_name")).filter(|t| !t.is_empty()).unwrap_or_else(|| field(payload, "tool"));
@@ -638,9 +678,6 @@ pub fn record(env: &Env<'_>, payload: &Map<String, Value>, at: f64, key: Option<
     let sd = session_dir(env.global_dir, &sid);
     let tool = tool.as_str();
     let mark = key.map(applied_mark);
-    // A settlement whose mark the counters document already holds was applied before the process that ran it ended
-    // (gen3 d0d0ec87221e): it is applied nothing again, its side-effect writes included. This unlocked read is the
-    // replay's fast path; the locked rewrite below re-checks the mark as the commit point's own evidence.
     if let Some(mark) = &mark {
         if applied_marks(&read(&sd.join("counters.json")).unwrap_or(PyJson::Null)).contains(mark) {
             return Ok(None);
@@ -727,7 +764,6 @@ pub fn record(env: &Env<'_>, payload: &Map<String, Value>, at: f64, key: Option<
         }
         c.set("v", PyJson::int(1));
         c.set("ts", PyJson::Str(now_ts()));
-        // THE SEAT'S OWN EDGE (fleetd/seats/state.py hook_turn): a subagent's call is `helper-call-at`, never `call-at`.
         let now = now();
         if sidechain {
             if py_int(c.get("call-edges")) != CALL_EDGES && no_call_edge(&c, now) {
@@ -757,9 +793,6 @@ pub fn record(env: &Env<'_>, payload: &Map<String, Value>, at: f64, key: Option<
         write_checked(&path, &c)?;
     }
     drop(_held);
-    // The side-effect writes ride the commit point (gen3 8e92ddcf080d's teeth): a failed counters lock or write
-    // returned above, so a settlement re-driven after a restart — its mark never landed — writes each row once,
-    // never twice; a crash between the commit and these writes loses one, which `record.record` says is safe.
     if EDITS.contains(&tool) && !failed {
         let fp = ["file_path", "path", "notebook_path"].iter().map(|k| field(tin, k)).find(|v| !v.is_empty());
         if let Some(fp) = fp {
@@ -776,9 +809,6 @@ pub fn record(env: &Env<'_>, payload: &Map<String, Value>, at: f64, key: Option<
     Ok(Some(mix(env, tool, &cmd, &mut cmd_cache)))
 }
 
-// ---------------------------------------------------------------------------------------------
-// toolsignal.observe (gen3 fleetd/hooks/toolsignal.py): the session's live scan observations
-// ---------------------------------------------------------------------------------------------
 
 const SCANNERS: &[&str] = &["find", "grep", "egrep", "fgrep", "rg", "ag", "ack", "locate", "pgrep"];
 const GIT_SCANS: &[&str] = &["grep", "log", "ls-files", "branch", "tag", "show-ref"];
@@ -1009,8 +1039,7 @@ mod hardening_tests {
         dir
     }
 
-    /// 12-10 tooth: sixteen calls of one session that race for the dirty probe start one `git status`, not sixteen; a
-    /// commit still asks again at once. Before, each read the stamp the first had not yet written and all probed.
+    /// Before, each read the stamp the first had not yet written and all probed.
     #[test]
     fn racing_calls_of_one_session_claim_one_dirty_probe_per_window() {
         let dir = fresh_dir("probe-claim");

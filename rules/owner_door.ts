@@ -1,5 +1,3 @@
-// fleetd/hooks/rungs/owner_door.py as a hosted rule: sending to the door only the owner answers.
-//
 // Ported by hand, line for line. Python's `re` and a JS RegExp disagree in exactly the places a guard is probed, so
 // each pattern below is the Python one rewritten, not copied:
 //   \b    lookarounds on [\p{L}\p{N}_], Python's Unicode \w  (JS \b and \w are ASCII-only, also under /u)

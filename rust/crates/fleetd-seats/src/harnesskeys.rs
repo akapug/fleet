@@ -1,32 +1,7 @@
-//! What fleet renders into each Claude config home's `settings.json`, beside the hook rows (crate::seathooks), the role
-//! recipes (crate::roles) and the skills link (crate::home): gen3 fleetd/seatconfig.py `plan_settings`, `with_compaction`,
-//! `with_no_auto_continue`, `with_subagent_cache_ttl`, `skill_overrides`, `listing_fraction` and
-//! `retire_settings` (read at fleet-gen3-archive 47b4f3cf50, 2ccce459a1), rendered by gen3 scripts/seat_config.py after every
-//! release selection. Gen5 runs it at every green flip (crate::duty::converge_harness_keys), at a Claude seat's launch, and
-//! on `fleet seat supervise --render-harness-keys [--apply]`.
-//!
-//! THE KEYS, each fleet's word, every other key and env word the home's own:
-//! * the compaction: `autoCompactEnabled` and `env.CLAUDE_CODE_AUTO_COMPACT_WINDOW` from seatconfig.auto_compact_enabled and
-//!   seatconfig.auto_compact_window, and `autoContinueAtUsageLimit: false` beside them (fleet's modes govern spend);
-//! * the subagents' prompt-cache lifetime: `subagentPromptCacheTtl` from seatconfig.subagent_prompt_cache_ttl, removed when
-//!   the word is empty or one Claude Code ignores;
-//! * the model's skill listing: `skillOverrides` (every hub skill outside skills.front at skills.rest_listing) and
-//!   `skillListingBudgetFraction` sized from the shipped descriptions against the home's declared window; a home whose own
-//!   fraction already covers the need keeps it;
-//! * a retired key (`promptSuggestionEnabled: false`, gen3 RETIRED_SETTINGS) is removed while it holds fleet's old value.
-//!
-//! Experimental code mode (`env.CLAUDE_CODE_EXPERIMENTAL_CODE_MODE`, gen3 `with_code_mode`) is NOT here: crate::seathooks
-//! `with_code_mode` converges it on the hook-home pass and at a Claude seat's start (neon 6240b31b06), one writer for it.
-//! This module never opens `.claude.json` (its consent flag is the user's).
-//!
 //! Writes go through the config writer (a CAS on the revision read, a backup of what they replace); a file that is not a
 //! JSON object, an `env` that is not an object, or a link where the file goes refuses the home and is left as it is.
-//!
-//! WHY (12-14, meta a613f6ba): gen5 ported the readers of these keys (fleetd-front claudewrites.rs `read_subagent_cache_ttl`,
-//! `read_budget`, `read_listing`, `read_compaction`) and no writer, so a home gen3 never rendered (a new Orca profile) or
-//! a key a person changed was never brought back to fleet's word.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use fleetd_infra::fs::configwrite;
@@ -36,13 +11,15 @@ pub const COMPACT_ENABLED_KEY: &str = "seatconfig.auto_compact_enabled";
 pub const COMPACT_WINDOW_KEY: &str = "seatconfig.auto_compact_window";
 /// Claude Code's own compaction switch (settings.json top level).
 pub const COMPACT_ENABLED: &str = "autoCompactEnabled";
-/// Claude Code defaults it true: an open session waits out a usage limit and resumes spending by itself (gen3 task/12766).
 pub const AUTO_CONTINUE: &str = "autoContinueAtUsageLimit";
 pub const AUTO_COMPACT_WINDOW_ENV: &str = "CLAUDE_CODE_AUTO_COMPACT_WINDOW";
 pub const SUBAGENT_CACHE_TTL_KEY: &str = "seatconfig.subagent_prompt_cache_ttl";
 pub const SUBAGENT_CACHE_TTL: &str = "subagentPromptCacheTtl";
 /// The values Claude Code reads (v2.1.242+); any other it ignores, so fleet renders none other.
 pub const SUBAGENT_CACHE_TTLS: [&str; 2] = ["1h", "5m"];
+/// Claude Code's own switch for its account question (2.1.339); read from a home's env when a session starts, never after.
+pub const ACCOUNT_DIALOG_OFF: &str = "CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG";
+pub const ACCOUNT_COPY_KEY: &str = "autoswitch.account_copy_auto_send";
 pub const FRONT_KEY: &str = "skills.front";
 pub const REST_KEY: &str = "skills.rest_listing";
 /// Claude Code's per-skill listing states (settings.json `skillOverrides`, 2.1.319).
@@ -68,12 +45,47 @@ pub struct Listing {
     pub headroom: f64,
 }
 
+/// Which homes ask no account question: those proven on a switch-pool account, the owner's accounts that seats share. A
+/// project's own account, one off the pool plan, and a home a seat fleet may never answer for lives on keep the question.
+#[derive(Debug, Clone, Default)]
+pub struct AccountQuestion {
+    /// `switchrule.pool_plan`, lowercased: a plan that does not start with it is not in the pool; empty names no pool.
+    pub pool_plan: String,
+    /// The accounts of `switchrule.excluded_homes` and `capacity.homed_pools`, lowercased.
+    pub own: BTreeSet<String>,
+    /// Homes, by real path, with the seat that keeps its question and why.
+    pub kept: BTreeMap<PathBuf, String>,
+}
+
+/// What a home's word about the account question should be.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum QuestionWord {
+    Off,
+    Asked(String),
+    /// Its account or plan does not read: its word stays as it is.
+    Unread(String),
+}
+
+impl AccountQuestion {
+    pub fn word(&self, cdir: &Path) -> QuestionWord {
+        let real = std::fs::canonicalize(cdir).unwrap_or_else(|_| cdir.to_path_buf());
+        if let Some(why) = self.kept.get(&real) { return QuestionWord::Asked(why.clone()); }
+        let Some(account) = crate::rehome::account_of(cdir) else { return QuestionWord::Unread("its account does not read".into()) };
+        if self.own.contains(&account) { return QuestionWord::Asked(format!("{account} is a project's own account")); }
+        let Some(plan) = crate::rehome::plan_of(cdir) else { return QuestionWord::Unread(format!("the plan of {account} does not read")) };
+        if self.pool_plan.is_empty() || !plan.starts_with(&self.pool_plan) { return QuestionWord::Asked(format!("{account} is not in the switch pool ({plan})")); }
+        QuestionWord::Off
+    }
+}
+
 /// What one pass renders into every home; a leg that is None leaves its keys as they are, and `notes` says why.
 #[derive(Debug, Clone, Default)]
 pub struct Want {
     pub compaction: Option<(bool, i64)>,
     pub subagent_ttl: Option<String>,
     pub listing: Option<Listing>,
+    /// None: `autoswitch.account_copy_auto_send` is off, and a home's own word stays as it is.
+    pub account_question: Option<AccountQuestion>,
     pub notes: Vec<String>,
 }
 
@@ -135,7 +147,6 @@ fn env_mut<'a>(doc: &'a mut Map<String, Value>, what: &str) -> Result<&'a mut Ma
     env_of(doc, what)?.ok_or_else(|| format!("its env did not take: its {what} is left as it is"))
 }
 
-/// gen3 `with_compaction` and `with_no_auto_continue`.
 pub fn with_compaction(doc: &mut Map<String, Value>, (enabled, window): (bool, i64)) -> Result<(), String> {
     env_mut(doc, "compaction")?.insert(AUTO_COMPACT_WINDOW_ENV.to_owned(), Value::String(window.to_string()));
     doc.insert(COMPACT_ENABLED.to_owned(), Value::Bool(enabled));
@@ -143,7 +154,6 @@ pub fn with_compaction(doc: &mut Map<String, Value>, (enabled, window): (bool, i
     Ok(())
 }
 
-/// gen3 `with_subagent_cache_ttl`: the key set, or removed for "".
 pub fn with_subagent_cache_ttl(doc: &mut Map<String, Value>, ttl: &str) {
     if ttl.is_empty() {
         doc.remove(SUBAGENT_CACHE_TTL);
@@ -152,7 +162,6 @@ pub fn with_subagent_cache_ttl(doc: &mut Map<String, Value>, ttl: &str) {
     }
 }
 
-/// gen3 `retire_settings`: a retired key is removed only while it still holds the value fleet wrote.
 pub fn retire(doc: &mut Map<String, Value>) {
     for (key, wrote) in RETIRED_SETTINGS {
         if doc.get(key) == Some(&Value::Bool(wrote)) {
@@ -170,9 +179,6 @@ fn skill_names(hub: &Path) -> Vec<String> {
     names
 }
 
-/// A skill's frontmatter description when it is one plain line, else "" (gen3 seatconfig.py `_description`), read only
-/// inside the frontmatter, as `fleet claude-changes` reads it (fleetd-front claudewrites.rs `skill_description`): a
-/// `description:` line in the body is no description.
 pub fn description(path: &Path) -> String {
     let Ok(bytes) = fleetd_infra::fs::read_regular(path) else { return String::new() };
     let Ok(text) = std::str::from_utf8(&bytes) else { return String::new() };
@@ -203,8 +209,6 @@ pub fn description(path: &Path) -> String {
     value.to_owned()
 }
 
-/// gen3 `skill_overrides`: every hub skill outside the front at `rest`; an entry the home holds for a skill outside the hub,
-/// or at another state, is its own and stays; a front skill set to `rest` is listed again.
 pub fn skill_overrides(listing: &Listing, current: &Map<String, Value>) -> Map<String, Value> {
     let mut out = current.clone();
     let rest = Value::String(listing.rest.clone());
@@ -224,8 +228,6 @@ pub fn skill_overrides(listing: &Listing, current: &Map<String, Value>) -> Map<S
     out
 }
 
-/// gen3 `listing_chars` + `listing_need`: the characters the listing spends on the hub's skills under these overrides,
-/// plus the bundled descriptions the harness keeps first.
 pub fn listing_need(listing: &Listing, overrides: &Map<String, Value>) -> i64 {
     let mut total = listing.bundled;
     for name in skill_names(&listing.hub) {
@@ -244,15 +246,12 @@ pub fn listing_need(listing: &Listing, overrides: &Map<String, Value>) -> i64 {
     total
 }
 
-/// gen3 `listing_fraction`: the smallest fraction whose `floor(window*4*fraction)` covers `need * headroom`, rounded up to
-/// the next 1e-6.
 pub fn listing_fraction(need: i64, window_tokens: i64, headroom: f64) -> f64 {
     let target = need as f64 * headroom;
     let raw = ((target / (window_tokens * LISTING_CHARS_PER_TOKEN) as f64) / 1e-6).ceil() * 1e-6;
     (raw * 1e6).round() / 1e6
 }
 
-/// gen3 `declared_window`: `env.CLAUDE_CODE_MAX_CONTEXT_TOKENS` when it is a positive integer, else the harness default.
 pub fn declared_window(doc: &Map<String, Value>) -> i64 {
     let raw = doc.get("env").and_then(|e| e.get("CLAUDE_CODE_MAX_CONTEXT_TOKENS"));
     let value = match raw {
@@ -270,8 +269,6 @@ fn with_listing(doc: &mut Map<String, Value>, listing: &Listing) -> Result<(), S
         Some(_) => return Err(format!("{OVERRIDES_KEY} is not an object")),
     };
     let want = skill_overrides(listing, &current);
-    // The need is measured under the overrides this render writes (gen3 `listing_chars` recomputes them from `current`):
-    // measured under the held ones, a fresh home counted every hidden skill and kept that bloated fraction for ever.
     let need = listing_need(listing, &want);
     let fraction = listing_fraction(need, declared_window(doc), listing.headroom);
     // A home whose own fraction already covers the need keeps it: a larger budget is the owner's deliberate spend.
@@ -293,8 +290,6 @@ fn env_word<'a>(doc: &'a Map<String, Value>, key: &str) -> Option<&'a Value> {
     doc.get("env").and_then(|e| e.get(key))
 }
 
-/// What fleet renders into one home's settings.json (gen3 `plan_settings`), read once; Err names why the home is refused
-/// and left as it is.
 pub fn plan(cdir: &Path, want: &Want) -> Result<Plan, String> {
     let path = cdir.join("settings.json");
     let got = configwrite::read(&path).map_err(|e| format!("{}: {e}", path.display()))?;
@@ -331,6 +326,21 @@ pub fn plan(cdir: &Path, want: &Want) -> Result<Plan, String> {
             said.push(format!("skill listing: {hidden} hub skill(s) at {} outside {FRONT_KEY}", listing.rest));
         }
     }
+    if let Some(question) = &want.account_question {
+        let mut told = None;
+        match question.word(cdir) {
+            QuestionWord::Off => {
+                env_mut(&mut doc, "account question").map_err(refused)?.insert(ACCOUNT_DIALOG_OFF.to_owned(), Value::String("1".into()));
+                told = Some("account question: off, a shared account".to_owned());
+            }
+            QuestionWord::Asked(why) => if let Some(env) = env_of(&mut doc, "account question").map_err(refused)? {
+                env.remove(ACCOUNT_DIALOG_OFF);
+                told = Some(format!("account question: asked again ({why})"));
+            },
+            QuestionWord::Unread(_) => {}
+        }
+        if env_word(&held, ACCOUNT_DIALOG_OFF) != env_word(&doc, ACCOUNT_DIALOG_OFF) { said.extend(told); }
+    }
     retire(&mut doc);
     for (key, _) in RETIRED_SETTINGS {
         if held.contains_key(key) && !doc.contains_key(key) {
@@ -366,7 +376,7 @@ mod tests {
 
     #[test]
     fn a_description_is_read_only_inside_the_frontmatter() {
-        let dir = std::env::temp_dir().join(format!("gen5-harnesskeys-desc-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("current-harnesskeys-desc-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let body_only = dir.join("body.md");
         std::fs::write(&body_only, "---\nname: x\n---\ndescription: not the frontmatter\n").unwrap();
@@ -379,7 +389,7 @@ mod tests {
 
     #[test]
     fn the_need_is_measured_under_the_overrides_the_render_writes() {
-        let hub = std::env::temp_dir().join(format!("gen5-harnesskeys-need-{}", std::process::id()));
+        let hub = std::env::temp_dir().join(format!("current-harnesskeys-need-{}", std::process::id()));
         for (name, desc) in [("alpha", "Alpha does a thing."), ("beta", "Beta does another.")] {
             std::fs::create_dir_all(hub.join(name)).unwrap();
             std::fs::write(hub.join(name).join("SKILL.md"), format!("---\ndescription: {desc}\n---\n")).unwrap();
@@ -404,7 +414,7 @@ mod tests {
 
     #[test]
     fn non_positive_headroom_or_negative_bundled_leaves_listing_as_is() {
-        let hub = std::env::temp_dir().join(format!("gen5-harnesskeys-bounds-{}", std::process::id()));
+        let hub = std::env::temp_dir().join(format!("current-harnesskeys-bounds-{}", std::process::id()));
         std::fs::create_dir_all(&hub).unwrap();
         for (bundled, headroom) in [(9000, 0.0), (9000, -1.25), (-1, 1.25)] {
             let s = map(json!({

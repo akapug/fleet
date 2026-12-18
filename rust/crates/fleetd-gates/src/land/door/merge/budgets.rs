@@ -1,40 +1,34 @@
 //! checks/budgets.json under the land door (C3, kind `duty_budgets_json`).
 //!
-//! Schema (the rules a composed budgets file must meet; anything not modelled refuses):
-//! - S1 Inputs are the three sides of checks/budgets.json and the three sides of its companion record, the budget
-//!   admissions (checks/admissions/budget/<id>.json, checks/admissions.go), each side rendered as JSONL: one admission
-//!   object a line, the file's own JSON compacted (scripts/land renders it from the side's tree); without the companion
-//!   the merge refuses.
-//! - S2 Each side is a JSON object whose `duties` is an array of objects, each with a unique non-empty string
-//!   `crate` and a non-negative integer `budget`.
-//! - S0 Ours is the destination (main, or the train composed on it): what it already holds was landed and gated, so
-//!   its own changes since the merge base (a fall, an edit outside duties, its record's clauses) are taken as they are
-//!   and are never audited here. Only theirs, the lane, is audited (S3, S7, S8), and only its credit composes onto
-//!   ours (S9, S11). Before 12-08 the door audited ours too, so a lane far behind main (main lowered fleetd-seats by
-//!   375 after the lane's base) refused, and 5 of 19 budgets conflicts in 6 h (land_runs, 12-08) stayed hand conflicts.
-//! - S3 Every key outside `duties` (unit, source, raise, compat_ceiling, scenarios, any other) on theirs equals the
-//!   base's or ours's; ours's value stands. A spawn-budget scenario raise theirs makes is not modelled, so it refuses.
-//! - S4 A duty row's fields other than `budget` are equal on every side that holds the row.
-//! - S5 A row the base holds and either side drops refuses (a deletion).
-//! - S6 Each side holds every admission the base holds, unchanged (an admission is a record: checks/admissions.go's
-//!   ADMISSION_CHANGED). An admission reads as checks/run's budget admission: id, crate, a positive integer delta, a
-//!   7-40 lowercase hex base, an optional hex migrated, a date and a why, and nothing else; a malformed one refuses. A
-//!   side's own admissions are those the base lacks. A migrated one credits nothing.
-//! - S7 Each side's credit for a crate is the sum of its own admissions' deltas. An id added on both sides must be the
-//!   identical admission and counts once; a different admission under one id refuses. An admission theirs adds naming a
-//!   crate theirs has no row for refuses.
-//! - S8 If theirs holds a row, its rise over the base (from 0 for a new row) equals its credit exactly. A fall, a rise
-//!   without credit, a credit without a rise, or a mismatch refuses. Ours is not audited (S0).
-//! - S9 The composed budget is ours's budget plus the deltas of theirs's credited ids ours does not already hold (a
-//!   theirs-only row: its own audited budget).
-//! - S10 The file's layout is Python's json.dumps(indent=2), keys in their written order, with an optional single
-//!   trailing newline preserved from ours (so both `json.dumps(indent=2)` and `json.dumps(indent=2) + '\n'` match);
-//!   ours not already in it refuses, so the merge never rewrites bytes it did not compose. The output is ours with
-//!   only changed `budget` values set and theirs-only rows appended, read and written through fleetd-infra's
-//!   order-keeping pyjson; it is re-read and must equal the composed value, or it refuses.
-//! - S11 The admissions and checks/budgets.json are one composed record: the composed admissions are the union of the
-//!   sides (one file an id, so they never conflict), and those beyond ours's, summed per crate, equal the written
-//!   budgets' rises over ours's.
+//! Schema (the rules a composed budgets file must meet; anything not modelled refuses): - S1 Inputs are the three
+//! sides of checks/budgets.json and the three sides of its companion record, the budget admissions
+//! (checks/admissions/budget/<id>.json, checks/admissions.go), each side rendered as JSONL: one admission object a
+//! line, the file's own JSON compacted (scripts/land renders it from the side's tree); without the companion the
+//! merge refuses. - S2 Each side is a JSON object whose `duties` is an array of objects, each with a unique
+//! non-empty string `crate` and a non-negative integer `budget`. - S0 Ours is the destination (main, or the train
+//! composed on it): what it already holds was landed and gated, so its own changes since the merge base (a fall, an
+//! edit outside duties, its record's clauses) are taken as they are and are never audited here. Only theirs, the
+//! lane, is audited (S3, S7, S8), and only its credit composes onto ours (S9, S11). - S3 Every key outside `duties`
+//! (unit, source, raise, compat_ceiling, scenarios, any other) on theirs equals the base's or ours's; ours's value
+//! stands. A spawn-budget scenario raise theirs makes is not modelled, so it refuses. - S4 A duty row's fields
+//! other than `budget` are equal on every side that holds the row. - S5 A row the base holds and either side drops
+//! refuses (a deletion). - S6 Each side holds every admission the base holds, unchanged (an admission is a record:
+//! checks/admissions.go's ADMISSION_CHANGED). An admission reads as checks/run's budget admission: id, crate, a
+//! positive integer delta, a 7-40 lowercase hex base, an optional hex migrated, a date and a why, and nothing else;
+//! a malformed one refuses. A side's own admissions are those the base lacks. A migrated one credits nothing. - S7
+//! Each side's credit for a crate is the sum of its own admissions' deltas. An id added on both sides must be the
+//! identical admission and counts once; a different admission under one id refuses. An admission theirs adds naming
+//! a crate theirs has no row for refuses. - S8 If theirs holds a row, its rise over the base (from 0 for a new row)
+//! equals its credit exactly. A fall, a rise without credit, a credit without a rise, or a mismatch refuses. Ours
+//! is not audited (S0). - S9 The composed budget is ours's budget plus the deltas of theirs's credited ids ours
+//! does not already hold (a theirs-only row: its own audited budget). - S10 The file's layout is Python's
+//! json.dumps(indent=2), keys in their written order, with an optional single trailing newline preserved from ours
+//! (so both `json.dumps(indent=2)` and `json.dumps(indent=2) + '\n'` match); ours not already in it refuses, so the
+//! merge never rewrites bytes it did not compose. The output is ours with only changed `budget` values set and
+//! theirs-only rows appended, read and written through fleetd-infra's order-keeping pyjson; it is re-read and must
+//! equal the composed value, or it refuses. - S11 The admissions and checks/budgets.json are one composed record:
+//! the composed admissions are the union of the sides (one file an id, so they never conflict), and those beyond
+//! ours's, summed per crate, equal the written budgets' rises over ours's.
 //!
 //! Not proved here: that a clause's base= is an ancestor of the merge base, or that the crates fit their budgets.
 //! checks/run's budget check stays the mandatory proof on the composed tree before the door publishes.

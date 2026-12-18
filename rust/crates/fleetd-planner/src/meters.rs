@@ -1,20 +1,5 @@
 //! The provider meter catalogue: `fleetd/meters.json`'s contract and the one join rule a spend record needs.
 //!
-//! Gen3 `fleetd/meters.py::{catalog, _joins, declared}`. Two measured defects are why this contract lives in gen5 at
-//! all (gen3 cured them on `origin/lane/keyspend-name-join-1203`):
-//!
-//! - **A display name is not an identity.** `keyspend` stamps a spend record entry with the catalogue row's display
-//!   name, and every reader joined the record to the catalogue on that name. Renaming the Morph row therefore
-//!   orphaned every entry written before the rename: the record still held the dollars, and the board read "no key
-//!   spend reading" until a fresh pass rewrote the file (`68d8223bb9`). An entry now carries `reader` beside
-//!   `provider` and `meter`, and joins on `(provider, reader)`; an entry written before that field existed joins on
-//!   `(provider, name)` or on a name the row records in `was_named`, so records already on disk keep reading.
-//! - **One identity, one row.** Two `keyspend` rows with different names and the same `(provider, reader)` are one
-//!   identity: one record entry matches both and each row counts its dollars, reporting the spend twice. The
-//!   catalogue REFUSES that pair at load, naming the row it collides with (`4712c4fc19`). The rule is keyspend's
-//!   alone: other readers join on their own `field` and legitimately share `(provider, reader)` (capboard's
-//!   per-minute axes).
-//!
 //! A row that cannot be read as declared fails where it is written, never as UNKNOWN forever.
 //!
 //! This module is the catalogue's validation, its join rule, and its readers: the key-spend dollars `fleet creds` and
@@ -27,12 +12,10 @@ use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
-/// The readers a row may name (gen3 `meters.READERS`).
 pub const READERS: [&str; 7] = [
     "money", "vendor", "usage", "board", "capboard", "keyspend", "none",
 ];
 
-/// Every field a row must carry (gen3 `meters.FIELDS`).
 pub const FIELDS: [&str; 10] = [
     "provider", "name", "window", "reader", "source", "field", "models", "pool", "paid", "reset",
 ];
@@ -75,7 +58,6 @@ pub struct MeterRow {
 }
 
 impl MeterRow {
-    /// Whether this row is the one a `keyspend` record entry belongs to (gen3 `meters._joins`).
     pub fn joins_keyspend_entry(&self, entry: &Map<String, Value>) -> bool {
         keyspend_entry_joins(entry, &self.provider, &self.reader, &self.name, &self.was_named)
     }
@@ -130,7 +112,6 @@ impl MeterCatalog {
         Self::parse(&serde_json::from_str::<Value>(text).map_err(|e| format!("parse meters: {e}"))?)
     }
 
-    /// The rows for a provider (and reader/source), in catalogue order (gen3 `meters.declared`).
     pub fn declared(&self, provider: Option<&str>, reader: Option<&str>, source: Option<&str>) -> Vec<&MeterRow> {
         self.meters.iter().filter(|r| provider.is_none_or(|p| r.provider == p) && reader.is_none_or(|rd| r.reader == rd) && source.is_none_or(|s| r.source == s)).collect()
     }
@@ -181,18 +162,10 @@ fn parse_row(m: &Map<String, Value>, windows: &BTreeMap<String, i64>) -> Result<
 
 // ---------------------------------------------------------------------------------------------------------------
 // The reader: the `fleet creds` answer's `provider_meters`, from the catalogue on disk and the key spend record.
-//
-// This is the production caller the catalogue contract needs. It loads `<state root>/meters.json`, reads the key-429
-// pass's record (`<state root>/.state/keyspend.json`, gen3 `keyspend.record_path`), and JOINS each record entry to its
-// row through `keyspend_entry_joins`: an entry written before the `reader` field existed joins on its row's name or a
-// name the row records in `was_named`, so a row renamed after the entry was written still counts its dollars (gen3
-// `68d8223bb9`). A reader this duty has not built answers UNKNOWN with the reason, never a number, and a `none` row
-// carries the catalogue's own `missing` note.
 
 use crate::pools::span;
 use fleetd_infra::time::UtcTimestamp;
 
-/// What one reading measured, or why it measured nothing (gen3 `meters.meter`'s keyword arguments).
 #[derive(Clone, Debug, Default)]
 struct Measurement {
     used_pct: Option<f64>,
@@ -204,7 +177,6 @@ struct Measurement {
     source: Option<String>,
 }
 
-/// One epoch second as gen3's `pk.epoch_ts` prints it (`2026-12-03T20:00:00Z`).
 fn stamp(t: f64) -> String {
     let secs = t.floor();
     let nanos = ((t - secs) * 1e9).round().clamp(0.0, 999_999_999.0) as u32;
@@ -213,15 +185,11 @@ fn stamp(t: f64) -> String {
         .unwrap_or_else(|| format!("{t}"))
 }
 
-/// One meter's state on one account, as the `fleet creds` answer carries it (gen3 `meters.meter`): READ only with a
-/// measured value or an advisory observation, else UNKNOWN with its `why`.
 fn reading(row: &MeterRow, now: f64, m: Measurement, max_age_s: f64) -> Value {
     let mut used = m.used_pct.filter(|v| v.is_finite());
     let mut why = m.why;
     let mut probe = m.next_probe_at;
     let mut walled_then = None;
-    // A RESET SCHEDULES A PROBE, NEVER A RELEASE (gen3 meters.meter, meld-1795545039): a reading that said spent before
-    // its reset passed is UNKNOWN until a reading taken after that reset, and its probe is due now.
     if used.is_some_and(|u| u >= 100.0)
         && m.reset_at.is_some_and(|r| r <= now)
         && m.read_at.is_none_or(|at| at < m.reset_at.unwrap_or(now))
@@ -280,9 +248,6 @@ fn unknown_reading(row: &MeterRow, now: f64, why: String) -> Value {
     )
 }
 
-/// The consumers' one-word verdict per pool over one account's binding meters (gen3 `meters.can_work`): a meter at
-/// 100% with its reset ahead walls the pool until the latest such reset; else any UNKNOWN or stale meter makes it
-/// UNKNOWN, never yes.
 pub fn can_work(meters: &[Value], now: f64) -> Value {
     let binding: Vec<&Value> = meters.iter().filter(|m| m.get("note").is_none()).collect();
     let is_wall = |m: &Value| {
@@ -342,8 +307,6 @@ fn load_keyspend(root: &Path, rel: &str) -> Result<Option<Value>, String> {
     Ok(Some(doc))
 }
 
-/// Each key's observed daily dollars, one account per (cred, model) the row prices (gen3 `meters._keyspend`). The join
-/// is the contract above: `(provider, reader)` when the entry carries its reader, else the row's name or `was_named`.
 fn keyspend_readings(
     rows: &[&MeterRow],
     record: Option<&Value>,
@@ -364,7 +327,7 @@ fn keyspend_readings(
     };
     let at = doc.get("at").and_then(Value::as_f64);
     let next_probe = at.map(|a| a + sample_s);
-    let max_age_s = 3.0 * sample_s; // gen3 meters.bounds: three missed key-429 passes
+    let max_age_s = 3.0 * sample_s;
     let mut out: BTreeMap<String, Vec<Value>> = BTreeMap::new();
     for (cred, key) in keys {
         let Some(entry) = key.as_object() else { continue };
@@ -440,7 +403,6 @@ fn keyspend_readings(
     (out, None)
 }
 
-/// `~/x` beneath the fleet user's home; anything else as typed (gen3's `pk` path expansion).
 pub fn expand(path: &str) -> PathBuf {
     match (path.strip_prefix("~/"), std::env::var_os("HOME")) {
         (Some(rest), Some(home)) => Path::new(&home).join(rest),
@@ -448,9 +410,7 @@ pub fn expand(path: &str) -> PathBuf {
     }
 }
 
-/// One reader's bounds: (max age of a fresh reading, seconds; probe period, seconds or None). Gen3 `meters.bounds` over
-/// `_BOUNDS`: the money pass's own interval sets both (two missed passes), the vendor and usage records carry their max
-/// age and probe period as separate shipped settings, and every other reader falls back to an hour.
+/// One reader's bounds: (max age of a fresh reading, seconds; probe period, seconds or None).
 fn bounds(s: &Settings, reader: &str) -> (f64, Option<f64>) {
     let number = |key: &str, fallback: f64| s.number(key).unwrap_or(fallback);
     match reader {
@@ -471,11 +431,9 @@ fn bounds(s: &Settings, reader: &str) -> (f64, Option<f64>) {
     }
 }
 
-// Gen3 moneyread.SNAPSHOT_VERSION (the vendor record's version is vendorread::RECORD_V, read by vendorread::load).
 const MONEY_SNAPSHOT_VERSION: u64 = 1;
 
-/// The bound a versioned reader record is read under. Gen3's `pk.open_regular` refuses anything but a regular file at
-/// the final component; the byte bound is gen5's addition, and 4 MiB is far above the readings these records carry.
+/// The bound a versioned reader record is read under.
 const RECORD_MAX_BYTES: u64 = 4 << 20;
 
 /// One versioned JSON record a reader keeps, or why it did not read. An absent file is `Ok(None)`; the reader's own
@@ -502,9 +460,6 @@ pub(crate) fn load_record(
     Ok(Some(doc))
 }
 
-/// The money readers' snapshot -> each account's declared meters (gen3 `meters._money`/`money_record_meters`). The record's
-/// `reader` matches the row's `source`, and its window `label` matches the row's `field`. A record whose last probe
-/// failed reads UNKNOWN naming the status, never its last percent; an account the record cannot name is skipped.
 fn money_readings(rows: &[&MeterRow], snap: Option<&Value>, read_why: Option<String>, now: f64, s: &Settings) -> (BTreeMap<String, Vec<Value>>, Option<String>) {
     let Some(snap) = snap else {
         return (BTreeMap::new(), Some(read_why.unwrap_or_else(|| "the money readers' snapshot did not read".into())));
@@ -523,7 +478,6 @@ fn money_readings(rows: &[&MeterRow], snap: Option<&Value>, read_why: Option<Str
     (out, None)
 }
 
-/// gen3 `meters.money_record_meters`: one money-snapshot record -> the declared meters it carries, one per row.
 pub(crate) fn money_record_meters(rec: &Value, rows: &[&MeterRow], now: f64, max_age_s: f64, next_probe: Option<f64>) -> Vec<Value> {
     let wins: BTreeMap<&str, &Value> = rec["windows"].as_array().into_iter().flatten().filter_map(|w| w["label"].as_str().map(|l| (l, w))).collect();
     let status = rec["status"].as_str().unwrap_or_default();
@@ -536,7 +490,6 @@ pub(crate) fn money_record_meters(rec: &Value, rows: &[&MeterRow], now: f64, max
     }).collect()
 }
 
-/// The catalogue as this root reads it (gen3 `meters.catalog`): the shipped one, or the override beneath the state root.
 pub(crate) fn catalog(root: &Path, s: &Settings) -> Result<MeterCatalog, String> {
     MeterCatalog::from_json(&catalog_text(root, s)?)
 }
@@ -590,9 +543,8 @@ fn usage_readings(rows: &[&MeterRow], accounts: Result<&[crate::creds::Account],
     let (max_age_s, period) = bounds(s, "usage");
     let mut out = BTreeMap::new();
     for acct in accounts {
-        // A stale usage row of an account the capacity record no longer pools is a retired meter, not a live account:
-        // it leaves `fleet creds` instead of printing forever (bott@ 577 h and tobb@ 542 h, 12-11). A fresh record that
-        // cannot say membership filters nothing.
+        // A stale usage row of an account the capacity record no longer pools is a retired meter, not a live account: it
+        // leaves `fleet creds` instead of printing forever. A fresh record that cannot say membership filters nothing.
         let key = crate::publisher::measured_key(&acct.account);
         let stale = acct.read_at.is_none_or(|at| now - at > max_age_s);
         if stale && pooled.is_some_and(|keys| !keys.contains(&key)) { continue; }
@@ -617,9 +569,6 @@ fn no_reading_why(row: &MeterRow, reader_whys: &BTreeMap<&str, String>, fallback
         .unwrap_or_else(|| fallback.to_string())
 }
 
-/// gen3's catalogue (its package file fleetd/meters.json, beside meters.py; copied at gen3 6eda4360), shipped inside gen5:
-/// what an empty `planner.meters_catalog` reads, so a state root that holds no catalogue still reads the providers' meters.
-/// A non-empty setting names an override file beneath the state root.
 pub const SHIPPED_CATALOG: &str = include_str!("meters.json");
 
 /// The catalogue's text: the shipped one when `planner.meters_catalog` is empty, else the override file beneath the state
@@ -635,23 +584,15 @@ fn catalog_text(root: &Path, s: &Settings) -> Result<String, String> {
     String::from_utf8(bytes).map_err(|e| format!("the meter catalogue {} is not UTF-8 ({e})", path.display()))
 }
 
-/// What the resident's own passes hold for the `board` and `capboard` readers, from the caller that holds them (gen3
-/// `meters.read`'s `rooms`, `rooms_why`, `seat_rows` and `budgets` keywords). Not in hand, each reader says why.
 #[derive(Default)]
 pub struct Held<'a> {
-    /// The capacity record's pool rooms (`crate::pools::Pool::room`, gen3 `capacity.held_pools`' rooms), or None.
     pub rooms: Option<Vec<&'a Map<String, Value>>>,
     pub rooms_why: Option<String>,
-    /// The key budgets over the register's seats (`crate::keybudget::read`, gen3 `capboard._budget` over its seat rows), or
-    /// None; with each seat's `provider`, which names the catalogue `source` a budget's seats spend.
     pub budgets: Option<Value>,
     pub providers: BTreeMap<String, String>,
     pub seats_why: Option<String>,
 }
 
-/// gen3 `meters._board`: each account row of the rooms of a row's family (its `source`), its meters joined by `kind` to the
-/// row's `field`, read at the row's `observed_at`, the next probe due at the room's `fresh_until`. A family whose rooms
-/// read no account says why from its room's own words, never a bare "no account read".
 fn board_readings(rows: &[&MeterRow], held: &Held, now: f64, s: &Settings) -> (BTreeMap<String, Vec<Value>>, Option<String>) {
     let Some(rooms) = held.rooms.as_ref() else {
         return (BTreeMap::new(), Some(held.rooms_why.clone().unwrap_or_else(|| "no resident capacity pass in hand".into())));
@@ -691,9 +632,6 @@ fn board_readings(rows: &[&MeterRow], held: &Held, now: f64, s: &Settings) -> (B
     (out, (!whys.is_empty()).then(|| whys.join("; ")))
 }
 
-/// gen3 `meters._capboard`: per key budget whose seats spend a row's `source` (each seat's provider, else the budget's own),
-/// the per-minute axis the row's `field` names (`in_uncached` -> `uncached_input`, `out_total` -> `output`) as the peak
-/// share of its card's limit, reset at the next minute. Axes not measured read UNKNOWN with their own why.
 fn capboard_readings(rows: &[&MeterRow], held: &Held, now: f64, s: &Settings) -> (BTreeMap<String, Vec<Value>>, Option<String>) {
     let Some(budgets) = held.budgets.as_ref() else {
         return (BTreeMap::new(), Some(held.seats_why.clone().unwrap_or_else(|| "no seat rows in hand for capboard per-minute budget".into())));
@@ -867,11 +805,7 @@ pub fn read(root: &Path, s: &Settings, now: f64, held: &Held) -> Result<Vec<Valu
     Ok(out)
 }
 
-/// The capacity board's key-spend notes (gen3 `meters.keyspend_notes`): the advisory `keyspend` rows' own words, from
-/// the same reader `fleet creds` reads, printed on the board and never a pool or a lane clamp. An unread catalogue or
-/// record is one UNKNOWN line, the way gen3's board carries the reader's failure.
 pub fn keyspend_notes(root: &Path, s: &Settings, now: f64) -> Vec<String> {
-    // An unread catalogue is one UNKNOWN line on the board, as gen3's board carries the failure.
     let cat = match catalog_text(root, s)
         .and_then(|text| {
             fleetd_infra::json::decode::<Value>(text.as_bytes()).map_err(|e| format!("the meter catalogue did not read ({e})"))
@@ -911,7 +845,6 @@ pub fn keyspend_notes(root: &Path, s: &Settings, now: f64) -> Vec<String> {
         .collect()
 }
 
-/// Binding keyspend allowance rooms for the board (gen3 `capacity.allowance_rooms`).
 pub(crate) fn keyspend_allowance_rooms(root: &Path, s: &Settings, now: f64) -> Vec<Value> {
     let Ok(cat) = catalog_text(root, s).and_then(|t| MeterCatalog::from_json(&t)) else { return Vec::new() };
     crate::keyspend::refresh_if_sources(root, s, &cat, now);
@@ -920,7 +853,6 @@ pub(crate) fn keyspend_allowance_rooms(root: &Path, s: &Settings, now: f64) -> V
     crate::keyspend::allowance_rooms(&cat, record.as_ref(), now, max_age_s)
 }
 
-/// One meter as a `fleet creds` text line (gen3 `meters.meter_word`).
 pub fn meter_word(m: &Value, now: f64) -> String {
     let name = m["name"].as_str().unwrap_or("?");
     let probe = m["next_probe_at"].as_f64().map_or(String::new(), |p| {
@@ -973,8 +905,6 @@ pub fn meter_word(m: &Value, now: f64) -> String {
     )
 }
 
-/// `reset passed 2026-12-03T00:00:00Z`, `resets 2026-12-04T00:00:00Z (in 3h12m)`, or `reset UNKNOWN`
-/// (gen3 `meters._reset`).
 fn reset_word(at: Option<f64>, now: f64) -> String {
     let Some(at) = at else {
         return "reset UNKNOWN".into();
@@ -987,7 +917,6 @@ fn reset_word(at: Option<f64>, now: f64) -> String {
     }
 }
 
-/// A pool's verdict as a text line (gen3 `meters.can_word`).
 fn can_word(pool: &str, c: &Value, now: f64) -> String {
     match c["can"].as_bool() {
         Some(true) => format!("{pool}: can work"),
@@ -1007,8 +936,6 @@ fn can_word(pool: &str, c: &Value, now: f64) -> String {
     }
 }
 
-/// The `fleet creds` provider meters section (gen3 `meters.lines`): one block per provider, one line per account meter,
-/// then its can-work per pool.
 pub fn lines(providers: &[Value], now: f64) -> Vec<String> {
     let mut out = vec![
         "provider meters (meters.json; each declared meter's level, reset, age and source, or UNKNOWN):".to_string(),
@@ -1081,7 +1008,6 @@ mod hardening_tests {
     }
 }
 
-/// gen3 fleetd/meters.py `_capboard`: the per-minute meters off the key budgets the caller holds.
 #[cfg(test)]
 mod capboard_reader {
     use super::*;
@@ -1113,18 +1039,16 @@ mod capboard_reader {
         assert_eq!(capboard_readings(&rows, &unread, now, &Settings::empty()).1.as_deref(), Some("the seat register did not read (x)"));
     }
 
-    /// divergence duty10-capboard-seats-from-register: a register seat that never joined the chat roster names its key
-    /// budget's provider, so its per-minute meter reads (gen3 took the providers from the roster's rows: no account).
     #[test]
     fn a_register_seat_off_the_chat_roster_names_its_budgets_provider() {
-        let root = std::env::temp_dir().join(format!("gen5-capboard-register-{}", std::process::id()));
+        let root = std::env::temp_dir().join(format!("current-capboard-register-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(root.join("seats")).unwrap();
         std::fs::write(root.join("settings.json"), "{}").unwrap();
         std::fs::write(root.join("seats/s9.json"), serde_json::to_string(&json!({"v": 1, "seat": "s9", "provider": "morph",
             "upstream_model": "dsv4", "harness": "claude-proxy"})).unwrap()).unwrap();
         let s = Settings::load(&root).unwrap();
-        let register = crate::capacity::read_register_with_gen5(&root, &s).unwrap();
+        let register = crate::capacity::read_register_with_current(&root, &s).unwrap();
         let (_seats, providers) = crate::creds::register_seats(&register);
         let _ = std::fs::remove_dir_all(&root);
         let now = 1_800_000_030.0;

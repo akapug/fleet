@@ -1,5 +1,3 @@
-//! Shared managed invocation of Gen3's staged rail checks.
-//! As in the original rungs, bad invocation is a visible skipped check, not a finding.
 use super::{
     git::Repo, rail_change_note, rail_help_companion, rail_runner_manifest, rail_seam_declare,
 };

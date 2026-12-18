@@ -1,11 +1,5 @@
-//! The STANDING GRANTS card: the owner's standing authorizations, in his own words, as one card every compaction carry
-//! types into the seat he typed them at (gen3 `fleetd/hooks/standinggrants.py` at cf5730477f62, meld-1796336248; duty 6,
-//! task/13503).
-//!
-//! THE CLASS IT CURES. An owner's standing grant reached a seat only as hook text, and a strict harness ranks hook text
-//! under its own "commit or push only when the user asks": fleet-codex refused to push all day on 12-03 until the owner
-//! typed the grant into its pane. Text in the user channel binds where hook text does not, so the card rides the
-//! compaction carry beside the owner words.
+//! THE CLASS IT CURES. Text in the user channel binds where hook text does not, so the card rides the compaction
+//! carry beside the owner words.
 //!
 //! WHICH WORDS ARE GRANTS: ONE PINNED SETTING. `compaction.standing_grant_records` lists the exact owner-words record ids
 //! that are standing grants. It is a settings write under the owner's act (the catalog's `authority`), never a store tag:
@@ -25,11 +19,6 @@
 //! record id), then the one fixed line of what stays the owner's call, which no grant covers. At most
 //! `compaction.grants_card_max_chars` characters: a grant whose whole row does not fit is not shown at all, and a line
 //! counts it, "too long for the card". No grant for the seat, no card: "".
-//!
-//! ONE RENDERER, EVERY CARRIER (gen3 `fleetd/seats/ownergrants.py`): the compaction carry (duty 6) and duty 2's seat
-//! carriers — the default first turn of every start and the fold seed — all call [`card`], so the bytes are the same
-//! in each. The renderer lives in fleetd-store, the crate that owns the settings catalog and the `.state` records it
-//! reads, because fleetd-hooks already depends on fleetd-seats and the dependency cannot run the other way.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
@@ -45,7 +34,6 @@ use serde_json::Value;
 pub const RECORDS_SETTING: &str = "compaction.standing_grant_records";
 /// The card's own bound, in characters.
 pub const MAX_CHARS_SETTING: &str = "compaction.grants_card_max_chars";
-/// The bound when the setting does not read (the fleet facts card's own, gen3 `DEFAULT_MAX_CHARS`).
 pub const DEFAULT_MAX_CHARS: i64 = 3500;
 pub const TITLE: &str = "STANDING GRANTS (the owner's standing authorizations: each is his whole words from his owner-words record, for the seat he typed them at, and covers nothing wider).";
 /// What no grant covers, in the words of store premise `public-push-release-money-and-logins-are-the-owners-call`.
@@ -53,7 +41,6 @@ pub const STILL_HIS: &str = "Still only the owner's call, whatever a grant above
 /// The command that prints every grant for a seat, past any bound.
 pub const PRINT_ALL: &str = "fleet settings get compaction.standing_grant_records";
 
-/// Why a pinned grant is not shown, as the card counts it (gen3's reason constants).
 const UNREADABLE: &str = "provenance not readable";
 const NOT_HIS: &str = "record id not in his record";
 const WITHDRAWN: &str = "withdrawn from his record";
@@ -90,10 +77,6 @@ pub fn card(global_dir: &Path, settings: &BTreeMap<String, Value>, seat: Option<
     render(&rows, &unshown, max_chars(settings))
 }
 
-/// `quote_check.record_file` resolved the way gen3's dir settings read (the hooks' `settle::expand_dir` twin, moved
-/// here with the renderer so duty 2's carriers — the default first turn and the fold seed — render the same bytes the
-/// compaction carry does): the setting's own word when it reads, else the shipped Fleet catalog's default, then
-/// `{global}`/`{fleet}` and a leading `~/` expanded.
 fn record_file(global_dir: &Path, settings: &BTreeMap<String, Value>) -> PathBuf {
     const KEY: &str = "quote_check.record_file";
     static CATALOG: OnceLock<crate::settings::catalog::Catalog> = OnceLock::new();
@@ -141,8 +124,6 @@ struct Grant {
     seat: String,
 }
 
-/// One owner-words record as one render reads it (gen3 `ownerwords.Index`): the first row per id, and why the record is
-/// not cleanly readable at all.
 #[derive(Clone)]
 struct Record {
     ids: HashSet<String>,
@@ -150,7 +131,6 @@ struct Record {
     why: Option<&'static str>,
 }
 
-/// The record's own version, so one version is parsed once (gen3's `Index` reads past a byte cursor).
 type Stamp = (u64, u64, u64, i64, i64, i64, i64);
 const CACHE_CAP: usize = 16;
 const PROBE_BYTES: usize = 64;
@@ -161,6 +141,9 @@ fn stamp_of(meta: &fs::Metadata) -> Stamp {
 }
 
 fn is_settled(meta: &fs::Metadata) -> bool {
+    #[cfg(test)]
+    let now = fleetd_infra::time::unix_now_ns().map(|ns| ns as f64 / 1e9).unwrap_or(0.0);
+    #[cfg(not(test))]
     let now = UtcTimestamp::now().map_or(0.0, UtcTimestamp::as_unix_f64);
     let mtime = meta.mtime() as f64 + meta.mtime_nsec() as f64 * 1e-9;
     let ctime = meta.ctime() as f64 + meta.ctime_nsec() as f64 * 1e-9;
@@ -378,7 +361,6 @@ fn parse_lines(bytes: &[u8], rec: &mut Record) -> usize {
     end
 }
 
-/// The rows a withdrawal stands on now (gen3 `ownerwords.Withdrawals`): the newest sidecar line per id decides.
 struct Gone {
     ids: HashSet<String>,
     why: Option<&'static str>,
@@ -463,7 +445,6 @@ fn read_sidecar_stamped<T>(path: &Path, cache: &SidecarCache<T>) -> Sidecar<T> {
     }
 }
 
-/// The session bindings the directives sidecar holds (gen3 `directives.Acts` `bound`/`read_complete`/`corrupt`).
 struct Acts {
     bound: HashMap<String, HashSet<String>>,
     corrupt: bool,
@@ -647,7 +628,6 @@ fn render(rows: &[Grant], unshown: &BTreeMap<&'static str, usize>, max_chars: i6
     for line in rows.iter().map(row_line) {
         let mut candidate = body.clone();
         candidate.push(line);
-        // While fitting, the cut line is reserved for as many rows as are still unplaced (gen3 passes `len(rows)`).
         if text(&candidate, rows.len()).chars().count() as i64 <= max_chars {
             body = candidate;
         } else {
@@ -669,7 +649,7 @@ mod tests {
         // blackbox/ and export/manifest.json are both held out of the source export, so a missing
         // manifest marks the clean copy: there the recorded fixture skips by name, while the
         // development tree still fails on its absence.
-        let fixture = root.join("blackbox/06-hooks-rulehost/gen3-hotfix-cf5730477f62-standing-grants-card.json");
+        let fixture = root.join("blackbox/06-hooks-rulehost/prior-hotfix-cf5730477f62-standing-grants-card.json");
         if !root.join("export/manifest.json").exists() && !fixture.exists() {
             eprintln!(
                 "skipping: fixture {} absent under {}; run it in the development checkout",
@@ -756,7 +736,8 @@ mod tests {
                 .unwrap();
             }
         }
-        std::thread::sleep(std::time::Duration::from_millis(2_100));
+        // Past the settle window on the shifted clock, not slept out on the wall (the read-once tooth's cure).
+        let _settled = fleetd_infra::time::advance_test_clock(std::time::Duration::from_secs(3));
 
         let mut settings = BTreeMap::new();
         settings.insert(RECORDS_SETTING.into(), serde_json::json!(["grant-1"]));

@@ -1,30 +1,15 @@
-//! The whole-fleet hold the wall-park actuator asks before it acts (gen3 `fleetd/seats/admission.py` `Arrivals.fleet_held`
-//! over `_read` / `_validate` / `resolved` / `_snapshot`, task/11826).
-//!
 //! THE HOLD IS THE DRAIN OWNER'S OWN MANIFEST, never a second ledger: `<global>/fleet_drain/latest.json` and the epoch
 //! record it names (`<global>/fleet_drain/<epoch>.json`). An unresolved drain owns admission, so the fleet is held; a
 //! resolved drain, or no `latest.json` at all, is no hold.
-//!
-//! FAIL CLOSED: anything this reader cannot prove reads UNKNOWN (`None`), never clear. A dangling or non-regular
-//! `latest.json`, bytes that are not one strict JSON object (a duplicate member, a NaN), a schema or membership or unit
-//! custody gen3 would refuse, a dry manifest, and a `latest.json` whose epoch record is missing or differs: each is
-//! UNKNOWN, and the actuator's policy refuses on it exactly as it refuses on a real hold.
 
 use serde_json::{Map, Value};
 use std::collections::BTreeSet;
 use std::path::Path;
 
-/// gen3 `SETTLED`: the member wake words of a finished wake.
 const SETTLED: [&str; 4] = ["woken", "kept-resting", "dormant", "stays-down"];
 
-/// gen3 `HELD`: the one open-row wake word a finished drain may carry and still lapse past
-/// `seats.arrival_held_lapse_s` (`admission.py:81`).
 const HELD: &str = "held";
 
-/// gen3 `verbs.py:313` binds this setting as `Arrivals(held_lapse_s=...)`: seconds after its wake a finished drain
-/// whose only open rows are held seats keeps owning arrival admission; past it those held seats are the drain's
-/// report, not a fleet-wide fence. 0 keeps the hold until the wake resolves it (`admission.py` `lapsed`). Read as the
-/// crate reads its other settings (`crate::duty::read_settings_map`), gen3's shipped 21600 when the file names none.
 const HELD_LAPSE_KEY: &str = "seats.arrival_held_lapse_s";
 const HELD_LAPSE_DEFAULT: f64 = 21_600.0;
 
@@ -35,10 +20,6 @@ fn held_lapse_s(global: &Path) -> f64 {
         .unwrap_or(HELD_LAPSE_DEFAULT)
 }
 
-/// gen3 `lapsed`: whether a finished drain (phase done, `woken_at` set, not dry) whose only open rows are held seats,
-/// and whose every paused unit restarted (`wake_units` `started`, or a gen 1 manifest's `resumed_units`), has passed
-/// `limit` seconds past its wake. A drain that never woke, is still in flight, or whose limit has not run does not
-/// lapse; a limit of 0 never lapses (`admission.py:93`).
 fn lapsed(rec: &Map<String, Value>, limit: f64) -> bool {
     let Some(at) = rec.get("woken_at").and_then(Value::as_f64) else { return false };
     let now = std::time::SystemTime::now()
@@ -76,10 +57,6 @@ fn lapsed(rec: &Map<String, Value>, limit: f64) -> bool {
         .unwrap_or(true)
 }
 
-/// gen3 `Arrivals.fleet_held`: `Some(true)` while an unresolved drain owns admission, `Some(false)` on a resolved or
-/// absent drain custody record, `None` when it will not read. Never a wait. A finished drain whose only open rows are
-/// held seats stops owning admission once `seats.arrival_held_lapse_s` has run past its wake (gen3 `_owned` over
-/// `lapsed`), so the whole-fleet hold lifts with it.
 pub fn fleet_held(global: &Path) -> Option<bool> {
     match snapshot(&global.join("fleet_drain")) {
         Ok(None) => Some(false),
@@ -88,7 +65,6 @@ pub fn fleet_held(global: &Path) -> Option<bool> {
     }
 }
 
-/// gen3 `Arrivals._snapshot`: `latest.json`, then the epoch record it names, which must hold the same record.
 fn snapshot(dir: &Path) -> Result<Option<Map<String, Value>>, String> {
     let Some(rec) = read(&dir.join("latest.json"))? else { return Ok(None) };
     let epoch = rec.get("epoch").and_then(Value::as_str).unwrap_or_default().to_owned();
@@ -98,8 +74,6 @@ fn snapshot(dir: &Path) -> Result<Option<Map<String, Value>>, String> {
     }
 }
 
-/// gen3 `_read`: a regular file's strict JSON, validated; absent is `None`, a dangling link or anything unreadable is
-/// a refusal.
 fn read(path: &Path) -> Result<Option<Map<String, Value>>, String> {
     let bytes = match fleetd_infra::fs::read_regular(path) {
         Ok(bytes) => bytes,
@@ -123,7 +97,6 @@ fn positive_finite(v: &Value) -> bool {
     v.is_number() && v.as_f64().is_some_and(|x| x.is_finite() && x > 0.0)
 }
 
-/// gen3 `_validate`: every rule, each refusing with gen3's own sentence.
 fn validate(rec: Map<String, Value>) -> Result<Map<String, Value>, String> {
     let v_is_one = rec.get("v").is_some_and(|v| v.is_i64() || v.is_u64()) && rec.get("v").and_then(Value::as_i64) == Some(1);
     let Some(members) = rec.get("members").and_then(Value::as_array).filter(|_| v_is_one && valid_epoch(rec.get("epoch"))) else {
@@ -171,8 +144,6 @@ fn validate(rec: Map<String, Value>) -> Result<Map<String, Value>, String> {
     Ok(rec)
 }
 
-/// gen3 `resolved`: the drain finished (phase done, woken, nothing held at wake), every member settled, every paused
-/// unit restarted.
 fn resolved(rec: &Map<String, Value>) -> bool {
     let truthy = |v: Option<&Value>| match v {
         None | Some(Value::Null) | Some(Value::Bool(false)) => false,

@@ -9,8 +9,6 @@ import (
 	"github.com/akapug/fleet/client/internal/proto"
 )
 
-// A submit fabd refuses at its connection cap (BACKPRESSURE stream.max_connections_per_principal, before dispatch) is
-// asked again with the same idempotency key and admits one job: 12-02 02:46Z keeper parts exited 2 there instead.
 func TestASubmitRefusedAtTheConnectionCapIsAskedAgainOnce(t *testing.T) {
 	saved := fullSleep
 	var waited []time.Duration

@@ -1,31 +1,7 @@
-//! The routed task union: gen3's canonical task fold (fleetd/taskstate.py Owner, strict, over fleetd/taskroutes.py's route
-//! index and union, as fleetd/cliverb.py bind_tasks composes it) and the merged view fleetd/queue_pull.py `_read_tasks`
-//! answers over it with the native record (`current_tasks`). The fleet ledger, the route index and each routed project's
-//! own ledger are read from the paths the settings name (`tasks.fab_home`, `tasks.union_ledger`, `tasks.union_routes`;
-//! crate::settings), and every member must live under the fab home.
-//!
 //! One reader, kept in the resident: a member is read through the ledger module (`ledger`: its chain verified cold when
 //! first opened or when its file was replaced or shortened, then only the lines appended since), the route index is
 //! parsed again only when its file identity moved, and the union is rebuilt only when a member or the index changed.
 //! A read with nothing moved costs one stat per file and returns the published union itself.
-//!
-//! UNKNOWN is never empty (gen3's rule): a routed ledger that is absent, a ledger that is not an owned private regular
-//! file, a chain that does not verify, a corrupt line (the strict grammar: valid UTF-8 JSON, an object with a non-empty
-//! id, shorter than `ledger.max_row_bytes`), a route index that does not read or contradicts itself, a member outside the
-//! fab home, a row in two own ledgers and an alias whose row its ledger lacks each answer Err naming what, and where a
-//! file is at fault, its path. A torn last line waits for its newline. With no route index the fleet ledger may be
-//! absent (a healthy empty union); a published route makes it and every own ledger required.
-//!
-//! Not built here: the union's side tables (gen3 TaskRows episodes, cursors, close_times, claim_times, evidence masks;
-//! their readers are `fab task priorities` and `--evidence`), the cold-row offsets (gen3 keeps an ended row's prose on
-//! its ledger line; gen5 keeps rows whole).
-//!
-//! The fold checkpoint IS built (`fleetd_infra::checkpoint`, gen3 fleetd/foldcheckpoint.py + taskstate Owner.checkpoint/resume):
-//! [`Union::save_checkpoint`] writes each member's cursor and folded rows atomically, and
-//! [`Union::load_checkpoint`] installs them so the next read proves each resumed prefix from the cold
-//! verification's own collected bytes (`Ledger::resume`) and parses only the tail — the ledger is read
-//! once, never a second pass over the prefix (gen3 2f130bd5725e). The residents read through
-//! [`Union::read_kept`] (gen3 workread_live.warm_tasks/save_tasks).
 
 use crate::ledger::{Bounds, Fault, Ledger, Row};
 use crate::record::{s, Record};
@@ -38,14 +14,10 @@ use std::os::unix::fs::MetadataExt;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 
-/// gen3 taskroutes SCHEMA and KIND: the only route index document read.
 const SCHEMA: u64 = 1;
 const KIND: &str = "fab-ledger-routes";
-/// gen3 taskroutes RESERVED: a prefix no project may route (the fleet ledger's own).
 const RESERVED: [&str; 1] = ["task"];
-/// gen3 taskroutes ROUTE_FIELDS: exactly these, no more and no fewer.
 const ROUTE_FIELDS: [&str; 8] = ["prefix", "keep_numbers", "org", "ledger", "aliases", "archive", "switched", "proof"];
-/// gen3 taskrows CONTINUED_AS.
 const CONTINUED_AS: &str = "continued_as";
 
 /// Where the union reads: the fab home and, beneath it, the fleet ledger and the route index.
@@ -71,16 +43,11 @@ impl Paths {
     }
 }
 
-/// Where a resident keeps its union's checkpoint: `<tasks root>/.state/folds/task-union-<12 hex of the fleet ledger's
-/// path>.ckpt` (gen3 workread_live.checkpoint_path's naming). gen5's payload is its own (each member's rows whole; gen3
-/// writes ColdRow parts under `{"strict", "ledgers"}`), so it is named apart from gen3's `tasks-<hex>.ckpt`, which
-/// gen5 can neither read nor may overwrite for a rollback.
 pub fn checkpoint_path(root: &Path, paths: &Paths) -> PathBuf {
     let digest = fleetd_infra::crypto::sha256_hex(paths.ledger.to_string_lossy().as_bytes());
     root.join(".state/folds").join(format!("task-union-{}.ckpt", &digest[..12]))
 }
 
-/// One project's published route (gen3 taskroutes _check_route).
 #[derive(Clone, Debug, PartialEq)]
 pub struct Route {
     pub prefix: String,
@@ -91,8 +58,7 @@ pub struct Route {
 }
 
 /// The task rows a reader gets: id to row. A row is shared (`Arc`) with the member fold it was read into and the
-/// published union it came through: a row nothing changed is one allocation however many views hold it (12-07: three
-/// deep copies of every row, 433 MB of the live front's heap for 50 MB of latest-row JSON).
+/// published union it came through: a row nothing changed is one allocation however many views hold it.
 pub type View = BTreeMap<String, Arc<Row>>;
 
 /// The published union: the latest row of every id, each migrated id's current one, and each own-ledger row's project.
@@ -107,10 +73,8 @@ pub struct Rows {
 }
 
 impl Rows {
-    /// The id `id` names now: a migrated id's current one, else itself (gen3 TaskRows.resolve_id).
     pub fn resolve<'a>(&'a self, id: &'a str) -> &'a str { self.aliases.get(id).map_or(id, String::as_str) }
 
-    /// The row `id` names, through a migration (gen3 TaskRows.get).
     pub fn get(&self, id: &str) -> Option<&Row> { self.rows.get(self.resolve(id)).map(|r| &**r) }
 }
 
@@ -123,21 +87,16 @@ pub struct Stats {
     pub routes_parsed: u64,
     /// Unions built from the members' folds.
     pub unions_built: u64,
-    /// Ledger bytes read, over every member: the cold chain verification's and the fold's own tail past each cursor
-    /// (gen3 `Ledger.verified_bytes` + `Ledger.bytes_read`, summed by workread_live.py `resume_line`).
     pub bytes_read: u64,
-    /// The resumed prefixes those reads proved (gen3 `Ledger.prefix_bytes`).
     pub prefix_bytes: u64,
 }
 
-/// gen3 taskstate.identity: a file is unchanged while all of these are.
 type Ident = (u64, u64, u64, i64, i64, i64, i64, u32, u64);
 
 fn ident(m: &std::fs::Metadata) -> Ident {
     (m.dev(), m.ino(), m.len(), m.mtime(), m.mtime_nsec(), m.ctime(), m.ctime_nsec(), m.mode(), m.nlink())
 }
 
-/// gen3 taskstate.identity as the checkpoint's JSON list of ints.
 fn ident_vec(s: &Ident) -> Vec<i64> {
     vec![s.0 as i64, s.1 as i64, s.2 as i64, s.3, s.4, s.5, s.6, s.7 as i64, s.8 as i64]
 }
@@ -187,7 +146,6 @@ impl RouteIndex {
     }
 }
 
-/// gen3 taskroutes PREFIX: a letter or digit, then up to 63 of letters, digits, `.`, `_` and `-`.
 fn valid_prefix(p: &str) -> bool {
     let mut chars = p.chars();
     chars.next().is_some_and(|c| c.is_ascii_alphanumeric()) && p.len() <= 64
@@ -218,8 +176,6 @@ fn check_route(project: &str, r: &Value) -> Result<Route, String> {
     Ok(Route { prefix: prefix.to_owned(), keep_numbers, org: org.to_owned(), ledger: PathBuf::from(ledger), aliases })
 }
 
-/// gen3 taskroutes.parse_routes: one index document checked whole. One bad route makes the whole index UNKNOWN, because
-/// the union could not be told apart from a backlog that lost a project.
 pub fn parse_routes(doc: &Value, place: &str) -> Result<BTreeMap<String, Route>, String> {
     let projects = doc.as_object()
         .filter(|d| d.get("schema").and_then(Value::as_u64) == Some(SCHEMA) && d.get("kind").and_then(Value::as_str) == Some(KIND))
@@ -243,10 +199,6 @@ pub fn parse_routes(doc: &Value, place: &str) -> Result<BTreeMap<String, Route>,
     Ok(out)
 }
 
-/// gen3 taskstate.Generation as plain checkpoint data: the file identity the fold stood on, the
-/// byte cursor and its sha256, the line count, the latest-row fold, and how the last fold went.
-/// `key` is the union's [`Ident`] spelled as ints (gen3's 7-field taskstate identity is the same
-/// idea); an empty key is gen3's absent-ledger generation.
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct Generation {
     pub key: Vec<i64>,
@@ -257,9 +209,6 @@ pub struct Generation {
     pub rows: BTreeMap<String, Arc<Row>>,
 }
 
-/// One checkpoint entry waiting for its ledger's path — gen3 `Owner.resume`'s
-/// `(project, path, generation)` plus the cursor path `resume_fold` also judges ("the checkpoint
-/// is another ledger's" refuses on either).
 struct PendingEntry {
     project: Option<String>,
     path: String,
@@ -270,7 +219,6 @@ struct PendingEntry {
 /// One checkpointed member as the payload carries it: which ledger, its generation, its rows.
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 struct MemberEntry {
-    /// The routed project, or null for the fleet ledger (gen3 Owner.checkpoint's "" slot).
     project: Option<String>,
     path: String,
     generation: Generation,
@@ -281,28 +229,18 @@ struct MemberEntry {
 pub enum SaveOutcome {
     /// The checkpoint was written; the count is the bytes.
     Written(usize),
-    /// gen3 save_fold's "unchanged": the fold read less than `tail_bytes` since the checkpoint on
-    /// disk this process wrote or resumed, so the state on disk already names it.
     Unchanged,
-    /// gen3 save_fold's "not folded": no member holds a folded file, so there is nothing to name.
     NotFolded,
 }
 
-/// One member ledger's fold: the latest row of each id, read on from where the last read stopped. A file whose whole
-/// identity (gen3 taskstate.identity) is unchanged is not read at all; one that moved is read on only when the append
-/// protocol's chain witnesses that every byte past the proven prefix was appended (`Ledger::witness`, gen3
-/// `ledgerfile.sealed`), else it is proved cold and folded from its start, so a rewrite in place is never served stale.
+/// One member ledger's fold: the latest row of each id, read on from where the last read stopped.
 struct Member {
     path: PathBuf,
     ledger: Option<Ledger>,
     rows: HashMap<String, Arc<Row>>,
     lines: u64,
     seen: Option<Ident>,
-    /// How the last completed fold went (gen3 Generation.observation): "initial", "appended",
-    /// "resumed", "rewritten", "truncated", "partial" or "absent".
     observation: String,
-    /// A checkpointed generation installed by [`Union::load_checkpoint`], consumed by the next
-    /// fold's cold open — only before the first read, as gen3 `Fold.resume` demands.
     pending: Option<Generation>,
 }
 
@@ -338,13 +276,10 @@ impl Member {
             Ok(meta) => ident(&meta),
         };
         if self.ledger.is_some() && self.seen == Some(seen) { return Ok(false); }
-        // gen3 taskstate's observation for this fold; a diagnosed rewrite survives the reopen it causes.
         let (mut changed, mut how) = (false, "initial");
         loop {
             let opened = self.ledger.is_none();
             if opened {
-                // gen3 Fold.resume: a checkpointed generation installs only before the first read,
-                // and only when the cold verification's own bytes prove its prefix.
                 let pending = self.pending.take();
                 let had = self.forget();
                 changed |= had;
@@ -394,7 +329,6 @@ impl Member {
             let mut blanks = tail.blanks.iter().peekable();
             for (i, (row, size)) in tail.rows.into_iter().zip(tail.sizes).enumerate() {
                 if blanks.peek().is_some_and(|b| **b == i) {
-                    // gen3 _row_verdict: an empty line is no JSON, so a strict reader refuses it.
                     return Err(format!("corrupt ledger line {} is not valid UTF-8 JSON", self.lines + 1));
                 }
                 self.lines += 1;
@@ -417,9 +351,6 @@ impl Member {
         Ok(changed)
     }
 
-    /// gen3 taskstate.Generation for the checkpoint payload: the file identity, the byte cursor and
-    /// its running sha256, the line count, the latest-row fold and how the fold went. `None` before
-    /// the member ever folded a file (gen3 skips a generation whose key is None).
     fn generation(&self) -> Option<Generation> {
         let ledger = self.ledger.as_ref()?;
         Some(Generation {
@@ -428,15 +359,12 @@ impl Member {
         })
     }
 
-    /// gen3 foldcheckpoint.cursor for this member's fold.
     fn cursor(&self) -> Option<Cursor> {
         let ledger = self.ledger.as_ref()?;
         Some(Cursor { path: self.path.to_string_lossy().into_owned(), identity: ident_vec(&self.seen?), offset: ledger.offset(), sha256: Some(ledger.digest_hex()) })
     }
 }
 
-/// One member's cursor and payload entry, when it has folded a file — gen3 `Owner.checkpoint`
-/// skips a generation whose key is None.
 fn member_checkpoint(project: Option<&str>, m: &Member, cursors: &mut Vec<Cursor>, entries: &mut Vec<MemberEntry>) {
     if let (Some(c), Some(g)) = (m.cursor(), m.generation()) {
         cursors.push(c);
@@ -444,9 +372,6 @@ fn member_checkpoint(project: Option<&str>, m: &Member, cursors: &mut Vec<Cursor
     }
 }
 
-/// gen3 foldcheckpoint.within_tail, the union's unchanged-save skip: whether folds at cursors `now` may stand on the
-/// checkpoint written at cursors `written`: the same ledgers, each on the same file (device and inode) and not behind it,
-/// and fewer than `tail_bytes` read past it in all. With `tail_bytes` 0 only the very cursors written stand.
 fn within_tail(written: &[Cursor], now: &[Cursor], tail_bytes: u64) -> bool {
     if tail_bytes == 0 { return written == now; }
     if written.len() != now.len() { return false; }
@@ -460,13 +385,11 @@ fn within_tail(written: &[Cursor], now: &[Cursor], tail_bytes: u64) -> bool {
     gained < tail_bytes
 }
 
-/// gen3 foldcheckpoint.mark: the checkpoint file's (dev, ino, size), for [`still_written`].
 fn mark(path: &Path) -> Option<(u64, u64, u64)> {
     let m = std::fs::symlink_metadata(path).ok()?;
     Some((m.dev(), m.ino(), m.len()))
 }
 
-/// gen3 foldcheckpoint.still_written: whether the checkpoint at `path` is still the file this process wrote.
 fn still_written(path: &Path, written: Option<(u64, u64, u64)>) -> bool { written.is_some_and(|w| mark(path) == Some(w)) }
 
 fn fault(path: &Path, f: Fault) -> String {
@@ -477,7 +400,6 @@ fn fault(path: &Path, f: Fault) -> String {
     }
 }
 
-/// gen3 Owner._bound: a member lives under the fab home, by its words and, where it exists, by where it resolves.
 fn bound(home: &Path, path: &Path) -> Result<PathBuf, String> {
     let outside = || format!("canonical source is outside the explicit state root: {}", path.display());
     if !path.is_absolute() || path.components().any(|c| c == Component::ParentDir) || !path.starts_with(home) { return Err(outside()); }
@@ -487,8 +409,6 @@ fn bound(home: &Path, path: &Path) -> Result<PathBuf, String> {
     Ok(path.to_path_buf())
 }
 
-/// gen3 taskroutes.relinked: a row's story links (`continues`, `order`) naming each migrated id by its current one. A row
-/// whose links name no migrated id is the same row, shared, never a copy.
 fn relinked(row: &Arc<Row>, aliases: &BTreeMap<String, String>) -> Arc<Row> {
     let names = |v: Option<&Value>| v.and_then(Value::as_str).is_some_and(|id| aliases.contains_key(id));
     if !names(row.get("continues")) && !row.get("order").and_then(Value::as_array).is_some_and(|o| o.iter().any(|x| names(Some(x)))) {
@@ -504,8 +424,6 @@ fn relinked(row: &Arc<Row>, aliases: &BTreeMap<String, String>) -> Arc<Row> {
     Arc::new(row)
 }
 
-/// gen3 taskroutes.union, pure: the fleet ledger's fold and each routed project's own fold made one population. A row in
-/// two own ledgers, or an alias whose row its project's ledger does not hold, is UNKNOWN.
 pub fn union(
     fleet: &HashMap<String, Arc<Row>>,
     projects: &BTreeMap<String, &HashMap<String, Arc<Row>>>,
@@ -543,9 +461,6 @@ pub fn union(
     Ok(Rows { rows: out, aliases, homes, routes: routes.clone(), bound: false })
 }
 
-/// gen3 follow.Follow.task_row: a native record as the task row the union's readers know (`status` from its state, done
-/// closed and abandoned archived; `last_updated` its `ts`; a goal's criteria as `goal`; `native_revision` the sha256 of
-/// the record's compact key-sorted JSON, the change key a reader compares).
 pub fn task_row(record: &Row) -> Row {
     let mut row = record.clone();
     row.insert("last_updated".into(), record.get("ts").cloned().unwrap_or(Value::Null));
@@ -569,10 +484,6 @@ pub fn task_row(record: &Row) -> Row {
 }
 
 /// Python truth of a JSON value.
-/// gen3 queue_pull.current_tasks: the union with each row a native record continues replaced by that record's row laid
-/// over it (same id, or its `continued_as`), and a row continued elsewhere with no native successor dropped. `native`
-/// is each native record by id, made a task row (`task_row`) only where one is laid: a row laid over is the one new
-/// allocation, every other row is the union's own, shared.
 pub fn current(rows: &Rows, native: &HashMap<&str, &Row>) -> View {
     let mut merged = BTreeMap::new();
     for (key, row) in &rows.rows {
@@ -592,6 +503,37 @@ pub fn current(rows: &Rows, native: &HashMap<&str, &Row>) -> View {
     merged
 }
 
+/// The merged task view including native-only records: starts from [`current`] (each union row overlaid by its native
+/// successor, same id or `continued_as`, dropping continued-elsewhere rows with no native successor) and adds every
+/// remaining native record with a non-null `state` whose resolved id is not already in the view.
+pub fn current_with_native(rows: &Rows, native: &HashMap<&str, &Row>) -> View {
+    let mut merged = current(rows, native);
+    let mut extras: Vec<(&str, &str, &Row)> = native
+        .iter()
+        .filter_map(|(&id, &record)| {
+            if id.is_empty() || !record.get("state").is_some_and(|v| !v.is_null()) {
+                return None;
+            }
+            let resolved = rows.resolve(id);
+            (!merged.contains_key(resolved)).then_some((resolved, id, record))
+        })
+        .collect();
+    // Canonical ids (id == resolved) win over aliases; tie-break by id for deterministic order.
+    extras.sort_unstable_by(|a, b| a.0.cmp(b.0).then_with(|| (a.1 != a.0).cmp(&(b.1 != b.0))).then_with(|| a.1.cmp(b.1)));
+    for (resolved, _, record) in extras {
+        merged.entry(resolved.to_owned()).or_insert_with(|| Arc::new(task_row(record)));
+    }
+    for row in merged.values_mut() {
+        if s(row, "project").is_empty() {
+            let about = s(row, "about").to_owned();
+            if !about.is_empty() {
+                Arc::make_mut(row).insert("project".into(), Value::String(about));
+            }
+        }
+    }
+    merged
+}
+
 /// The resident's union reader: the members, the route index and the published union, each kept across reads.
 #[derive(Default)]
 pub struct Union {
@@ -600,34 +542,26 @@ pub struct Union {
     fleet: Option<Member>,
     projects: BTreeMap<String, Member>,
     published: Option<Arc<Rows>>,
-    /// The merged view, kept against the union it was laid over and the native record's generation.
-    merged: Option<(Arc<Rows>, u64, Arc<View>)>,
-    /// Checkpoint entries [`Union::load_checkpoint`] took, installed into a member when its ledger's
-    /// path comes up in a gather — gen3 `Owner.resume`'s `[(project, path, generation)]`.
+    /// The merged view, kept against the union it was laid over, the native record's generation, and whether
+    /// native-only rows were included.
+    merged: Option<(Arc<Rows>, u64, bool, Arc<View>)>,
     pending: Vec<PendingEntry>,
-    /// The checkpoint this process last wrote or resumed from: its path, the cursors it named and
-    /// the file's mark — gen3 `Fold._checkpointed`, for save_fold's unchanged skip.
     checkpointed: Option<Checkpointed>,
     /// [`Union::read_kept`]'s resume, tried once before the first read: how many entries it installed, or why none.
     resumed: Option<Result<usize, String>>,
-    /// When [`Union::read_kept`] last tried a save (gen3 LiveWork's checkpoint cadence).
     saved_at: Option<std::time::Instant>,
     /// What the saves said (crate::warmup): a failure once per change, the first round once.
     latch: crate::warmup::SaveLatch,
     pub stats: Stats,
 }
 
-/// The checkpoint's path, the cursors it named and the file's mark (gen3 `Fold._checkpointed`).
 type Checkpointed = (PathBuf, Vec<Cursor>, Option<(u64, u64, u64)>);
 
 impl Union {
-    /// The member ledgers this union reads: the fleet ledger and each routed project's (gen3 workread_live.py
-    /// `resume_line`'s `[owner.ledger] + owner.projects`).
     pub fn ledgers(&self) -> usize {
         usize::from(self.fleet.is_some()) + self.projects.len()
     }
 
-    /// Whether this union has read nothing yet, so a checkpoint may still install (gen3 `owner.ledger.generation is None`).
     pub fn unread(&self) -> bool {
         self.fleet.is_none() && self.projects.is_empty() && self.published.is_none()
     }
@@ -635,9 +569,6 @@ impl Union {
     /// The union now. Err is UNKNOWN, naming why; never an empty union in its place.
     pub fn read(&mut self, paths: &Paths, bounds: Bounds) -> Result<Arc<Rows>, String> {
         if self.paths.as_ref() != Some(paths) {
-            // The paths' first arrival resets the union — but a checkpoint loaded before the first
-            // read (gen3 Owner.resume) survives it: its entries install into the members this read
-            // creates, and its receipt is what save_fold's unchanged skip judges.
             let (stats, pending, checkpointed, resumed, saved_at, latch) = (
                 self.stats, std::mem::take(&mut self.pending), self.checkpointed.take(), self.resumed.take(), self.saved_at,
                 std::mem::take(&mut self.latch),
@@ -649,11 +580,6 @@ impl Union {
         got
     }
 
-    /// A resident's read (gen3 workread_live.warm_tasks then save_tasks): before the first read the checkpoint at
-    /// [`checkpoint_path`] is installed, so each ledger's cold open proves its resumed prefix and only the tail is
-    /// parsed; one that does not stand is a whole fold, as before. The saving reader writes one right after its first
-    /// read, so the next start resumes, then at most every `tasks.fold_checkpoint_s`, and only once the ledgers gained
-    /// `tasks.fold_checkpoint_tail_bytes` past the one on disk (`save_checkpoint`'s unchanged skip).
     pub fn read_kept(&mut self, root: &Path, st: &Settings, paths: &Paths, save: bool) -> Result<Arc<Rows>, String> {
         let (ckpt, first, began) = (checkpoint_path(root, paths), self.resumed.is_none(), std::time::Instant::now());
         if first { self.resumed = Some(self.load_checkpoint(&ckpt)); }
@@ -665,7 +591,6 @@ impl Union {
             }
         };
         if first {
-            // gen3 warm_tasks SAYS WHICH (5775741eaab3): one line per start, so a start's own log tells a resume from a refold.
             let age = std::fs::metadata(&ckpt)
                 .and_then(|m| m.modified())
                 .ok()
@@ -684,8 +609,6 @@ impl Union {
         Ok(rows)
     }
 
-    /// The last save, at the duty's stop (gen3 `server.on_close(warmup.stop)`), so a restart folds only what the ledgers
-    /// gained. A union that never read keeps the checkpoint it has.
     pub fn save_at_stop(&mut self, root: &Path, st: &Settings, paths: &Paths) {
         if self.resumed.is_some() {
             self.save_said(&checkpoint_path(root, paths), st, paths);
@@ -747,11 +670,6 @@ impl Union {
         Ok(rows)
     }
 
-    /// gen3 tasklegacy.amend through this reader: under `ledger`'s own writer lock (`<ledger>.lock`, the one gen3's writers
-    /// take), the union is read on, so `change` is handed the row `id` holds in THAT ledger as it stands now, never the
-    /// published projection; the whole row it answers is appended there and sealed in the ledger's chain. Ok(false) is a
-    /// change that wrote nothing. A ledger that holds no such row, a lock not had, an unread union and a row past the line
-    /// cap each refuse by name.
     pub fn amend(
         &mut self, paths: &Paths, bounds: Bounds, ledger: &Path, id: &str,
         change: impl FnOnce(&Row) -> Result<Option<Row>, String>,
@@ -771,9 +689,6 @@ impl Union {
         Ok(true)
     }
 
-    /// gen3 `Owner.resume`'s per-ledger install: the checkpoint entry naming this project (None
-    /// for the fleet ledger) and this path — on BOTH the payload's path and its cursor's, as
-    /// gen3's resume_fold refuses "another ledger's" on the cursor — taken once.
     fn take_pending(pending: &mut Vec<PendingEntry>, project: Option<&str>, path: &Path) -> Option<Generation> {
         let at = pending.iter().position(|e| {
             e.project.as_deref() == project && Path::new(e.path.as_str()) == path
@@ -782,17 +697,10 @@ impl Union {
         Some(pending.remove(at).generation)
     }
 
-    /// gen3 foldcheckpoint.resume_fold + taskstate.Owner.resume over the union: take a checkpoint's
-    /// generations before the first read. -> how many entries the checkpoint carried; the next
-    /// [`Union::read`] installs each into the member folding its ledger, whose cold open proves the
-    /// prefix from the verification's own bytes and parses only the tail — the ledger is read once.
-    /// A checkpoint that does not read, or whose payload is another shape, is Err and the union
-    /// folds whole, never a state.
     pub fn load_checkpoint(&mut self, path: &Path) -> Result<usize, String> {
         let cp = checkpoint::load(path)?;
         let entries: Vec<MemberEntry> = serde_json::from_slice(&cp.payload)
             .map_err(|e| format!("the checkpoint holds another state shape: {e}"))?;
-        // gen3 Owner.resume installs only into an owner that has not read.
         if self.fleet.is_some() || !self.projects.is_empty() || self.published.is_some() { return Ok(0); }
         let count = entries.len();
         // The checkpoint resumed is the one on disk, so a save inside its tail writes nothing.
@@ -803,10 +711,6 @@ impl Union {
         Ok(count)
     }
 
-    /// gen3 foldcheckpoint.save_fold over the union: fold first, then write each member's cursor
-    /// and folded rows atomically. -> the outcome; a checkpoint on disk this process wrote or
-    /// resumed already names a fold within `tail_bytes`, so the save is "unchanged" and writes
-    /// nothing (gen3's idle-ledger skip).
     pub fn save_checkpoint(&mut self, checkpoint: &Path, paths: &Paths, bounds: Bounds, tail_bytes: u64) -> Result<SaveOutcome, String> {
         self.read(paths, bounds)?;
         let (mut cursors, mut entries) = (Vec::new(), Vec::new());
@@ -829,15 +733,30 @@ impl Union {
         self.fleet.as_mut().filter(|m| m.path == ledger).or_else(|| self.projects.values_mut().find(|m| m.path == ledger))
     }
 
-    /// gen3 queue_pull `_read_tasks`: the union with the native record's rows laid over the rows they continue, kept
-    /// until the union or the record moves.
     pub fn current(&mut self, rows: &Arc<Rows>, record: &Record) -> Arc<View> {
-        if let Some((laid_on, generation, view)) = &self.merged {
-            if Arc::ptr_eq(laid_on, rows) && *generation == record.generation() { return Arc::clone(view); }
+        self.current_view(rows, record, false)
+    }
+
+    /// The union with native overlays AND native-only records (`current_with_native`), kept until the union or the
+    /// native record moves.
+    pub fn current_with_native(&mut self, rows: &Arc<Rows>, record: &Record) -> Arc<View> {
+        self.current_view(rows, record, true)
+    }
+
+    fn current_view(&mut self, rows: &Arc<Rows>, record: &Record, include_native: bool) -> Arc<View> {
+        if let Some((laid_on, generation, with_native, view)) = &self.merged {
+            if Arc::ptr_eq(laid_on, rows) && *generation == record.generation() && *with_native == include_native {
+                return Arc::clone(view);
+            }
         }
         let native: HashMap<&str, &Row> = record.records().map(|r| (s(r, "id"), r)).collect();
-        let view = Arc::new(current(rows, &native));
-        self.merged = Some((Arc::clone(rows), record.generation(), Arc::clone(&view)));
+        let built = if include_native {
+            current_with_native(rows, &native)
+        } else {
+            current(rows, &native)
+        };
+        let view = Arc::new(built);
+        self.merged = Some((Arc::clone(rows), record.generation(), include_native, Arc::clone(&view)));
         view
     }
 }
@@ -854,11 +773,7 @@ fn arc_cell<T>() -> usize {
 }
 
 impl Union {
-    /// The routed task union under `owner`: its entries the member folds' latest rows, its bytes each allocation once. A
-    /// row is one `Arc<Row>` shared by its member fold, the published union and the merged view (edeae756a), so the members
-    /// own the rows, and the published union and the view add their own trees and only the rows no member holds (a
-    /// relinked row, a row a native record was laid over). A view laid on a union since replaced keeps that union alive
-    /// and is counted the same way. Counting each holder whole read every row three times (12-08: the N9 census on hot25).
+    /// The routed task union under `owner`: its entries the member folds' latest rows, its bytes each allocation once.
     pub fn census(&self, owner: &str, source: &str) -> fleetd_infra::heap::Reading {
         use fleetd_infra::heap::bytes_of;
         let entries = self.members().map(|m| m.rows.len()).sum();
@@ -867,7 +782,7 @@ impl Union {
         if let Some(rows) = published {
             bytes += self.rows_beyond(rows);
         }
-        if let Some((laid_on, _, view)) = &self.merged {
+        if let Some((laid_on, _, _, view)) = &self.merged {
             if !published.is_some_and(|p| Arc::ptr_eq(p, laid_on)) {
                 bytes += self.rows_beyond(laid_on);
             }
@@ -879,8 +794,8 @@ impl Union {
     /// The heap a reader's `(view, rows)` snapshot keeps alive past this union: none while they are the union's own
     /// published rows and merged view; for a snapshot of a union since replaced, its trees and the rows no member holds.
     pub fn census_beyond(&self, view: &Arc<View>, rows: &Arc<Rows>) -> u64 {
-        let held_rows = self.published.iter().chain(self.merged.iter().map(|(r, _, _)| r)).any(|r| Arc::ptr_eq(r, rows));
-        let held_view = self.merged.as_ref().is_some_and(|(_, _, v)| Arc::ptr_eq(v, view));
+        let held_rows = self.published.iter().chain(self.merged.iter().map(|(r, _, _, _)| r)).any(|r| Arc::ptr_eq(r, rows));
+        let held_view = self.merged.as_ref().is_some_and(|(_, _, _, v)| Arc::ptr_eq(v, view));
         (if held_rows { 0 } else { self.rows_beyond(rows) }) + if held_view { 0 } else { view_beyond(view, rows) }
     }
 

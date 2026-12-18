@@ -1,22 +1,35 @@
-//! The record of what fleet typed into a pane (gen3 fleetd/hooks/panetyped.py `record`, `digest`, `path`): one append-only
-//! row per send, so the owner-words readers (fleetd-hooks `settle::owner_provenance` `Ledgers::pane_sends`) can tell fleet's
-//! typing from his. The harness stamps a send into a pane exactly as it stamps the owner's own keys (origin.kind human,
-//! promptSource typed), so only the sender knows it typed, and the sender writes it down.
-//!
-//! A row is `{"at": epoch seconds, "chars": n, "digest": sha256 of the whitespace-folded text, "to": the pane handle, session or
-//! seat typed into (null when unknown), "via": the door}`, Python's `json.dumps(row, sort_keys=True)`. The text itself is never
-//! written. Gen 5 wrote no row from the reboot until 12-12 (the file's last row, 12-06 21:40Z, is gen3's), so every line fleet
-//! typed read as the owner's unless an upkeep wire named it.
 
 use std::fs::OpenOptions;
 use std::io::Write;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 use crate::pyjson::{self, PyJson};
 
 /// The record's name under `<global>/.state`.
 pub const FILE: &str = "panetyped.jsonl";
+
+/// The typed record's shipped bound: the file keeps its newest whole lines under `panetyped.ledger_max_bytes`,
+/// never fewer than [`MIN_LINES`]. 4 MiB holds months of sends at the shipped rate (~40 KB/day live) while the
+/// readers' windows (`punt.typed_window_s`, `resumeturn.relay_text_window_secs`) are hours, so the floor never
+/// comes near binding.
+pub const DEFAULT_MAX_BYTES: u64 = 4 << 20;
+/// The fewest whole lines a trim keeps, however far over the byte cap the file sits: far more than any reader's window.
+pub const MIN_LINES: usize = 512;
+
+/// One ledger's trim bound: `max_bytes` byte cap with a `min_lines` whole-line floor ([`crate::fs::trim_jsonl_tail`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Cap {
+    pub max_bytes: u64,
+    pub min_lines: usize,
+}
+
+impl Default for Cap {
+    fn default() -> Self {
+        Cap { max_bytes: DEFAULT_MAX_BYTES, min_lines: MIN_LINES }
+    }
+}
 
 /// `panetyped.path(global_dir)`: the record under the fleet global dir.
 pub fn path(global: &Path) -> PathBuf {
@@ -34,13 +47,20 @@ pub fn digest(text: &str) -> String {
     crate::crypto::sha256_hex(folded.as_bytes())
 }
 
-/// `panetyped.record`: append one send's row. A blank text is no send (nothing written, `Ok(false)`).
+/// `panetyped.record`: append one send's row under the shipped [`Cap`]. A blank text is no send (nothing written,
+/// `Ok(false)`).
 pub fn record(global: &Path, via: &str, to: Option<&str>, text: &str, at: f64) -> std::io::Result<bool> {
+    record_capped(global, via, to, text, at, Cap::default())
+}
+
+/// `record` under `cap`: after the append, a file past `cap.max_bytes` is FIFO-trimmed to its newest whole lines
+/// ([`crate::fs::trim_jsonl_tail`]). A trim failure is reported, never raised into the send: the row is already down.
+pub fn record_capped(global: &Path, via: &str, to: Option<&str>, text: &str, at: f64, cap: Cap) -> std::io::Result<bool> {
     if text.trim_matches(py_space).is_empty() {
         return Ok(false);
     }
     let to = to.filter(|t| !t.is_empty());
-    append(global, &PyJson::obj([
+    append(global, cap, &PyJson::obj([
         ("at", PyJson::Float(at)),
         ("chars", PyJson::int(text.chars().count() as i64)),
         ("digest", PyJson::str(&digest(text))),
@@ -59,19 +79,13 @@ pub struct Submitted<'a> {
     pub proof: Option<&'a str>,
 }
 
-/// What one send's Enter came to, a second row after the send's own (gen5 only; gen3 wrote none): the send's fields plus
-/// `submitted`, whether the line left the pane's input box (`null` when nothing proved it), `enters`, the extra Enters typed
-/// after the first, and `proof`, which proof decided it ([`Submitted`]). A row reading `submitted: false` is a line that still sits in the box, typed and never
-/// sent (12-12 18:01:47Z: a beacon reach line sat in cred-steward-seat-next's box until the owner pressed Enter at 18:04:31Z).
-/// The send's own row is written before its keys go, so a reader that asks "did fleet type these words" never waits on
-/// this one. A blank text is no send (nothing written, `Ok(false)`).
-pub fn record_submitted(global: &Path, via: &str, to: Option<&str>, text: &str, verdict: Submitted<'_>, at: f64) -> std::io::Result<bool> {
+pub fn record_submitted_capped(global: &Path, via: &str, to: Option<&str>, text: &str, verdict: Submitted<'_>, at: f64, cap: Cap) -> std::io::Result<bool> {
     let Submitted { submitted, enters, proof } = verdict;
     if text.trim_matches(py_space).is_empty() {
         return Ok(false);
     }
     let to = to.filter(|t| !t.is_empty());
-    append(global, &PyJson::obj([
+    append(global, cap, &PyJson::obj([
         ("at", PyJson::Float(at)),
         ("chars", PyJson::int(text.chars().count() as i64)),
         ("digest", PyJson::str(&digest(text))),
@@ -83,32 +97,42 @@ pub fn record_submitted(global: &Path, via: &str, to: Option<&str>, text: &str, 
     ]))
 }
 
-/// Append one row to the record, creating it private.
-fn append(global: &Path, row: &PyJson) -> std::io::Result<bool> {
+/// The record's writer lock wait: `panetyped.jsonl.lock`, taken by every append so the trim's rewrite never races one.
+const LOCK_WAIT: Duration = Duration::from_secs(5);
+const LOCK_STEP: Duration = Duration::from_millis(5);
+
+/// Append one row to the record, creating it private, then trim it to `cap` when it sits past the byte bound. The
+/// append and the trim share `<record>.lock`, so a trim's rename never loses a row another writer just appended.
+fn append(global: &Path, cap: Cap, row: &PyJson) -> std::io::Result<bool> {
     let line = pyjson::dumps_spaced(row) + "\n";
     let p = path(global);
     if let Some(dir) = p.parent() {
         std::fs::create_dir_all(dir)?;
     }
+    let lock = p.with_file_name(format!("{}.lock", FILE));
+    let _held = crate::fs::LockGuard::exclusive_until(&lock, Instant::now() + LOCK_WAIT, LOCK_STEP)?;
     let mut opts = OpenOptions::new();
     opts.append(true).create(true).mode(0o600);
     crate::fs::open_no_follow(&p, &mut opts, true)?.write_all(line.as_bytes())?;
+    if let Err(e) = crate::fs::trim_jsonl_tail(&p, cap.max_bytes, cap.min_lines) {
+        eprintln!("fleet: the typed record's trim failed: {e}");
+    }
     Ok(true)
 }
 
-/// `panetyped.record_quietly`: `record` for a door that types whatever happens; a failure is said on stderr, never raised
-/// into the send.
-pub fn record_quietly(global: &Path, via: &str, to: Option<&str>, text: &str) {
+/// `panetyped.record_quietly`: `record` under `cap` for a door that types whatever happens; a failure is said on
+/// stderr, never raised into the send.
+pub fn record_quietly(global: &Path, via: &str, to: Option<&str>, text: &str, cap: Cap) {
     let at = crate::time::UtcTimestamp::now().map_or(0.0, crate::time::UtcTimestamp::as_unix_f64);
-    if let Err(e) = record(global, via, to, text, at) {
+    if let Err(e) = record_capped(global, via, to, text, at, cap) {
         eprintln!("fleet: a pane send by {via} was not written to the typed record: {e}");
     }
 }
 
-/// `record_submitted` for a door that types whatever happens: a failure is said on stderr, never raised.
-pub fn record_submitted_quietly(global: &Path, via: &str, to: Option<&str>, text: &str, verdict: Submitted<'_>) {
+/// `record_submitted` under `cap` for a door that types whatever happens: a failure is said on stderr, never raised.
+pub fn record_submitted_quietly(global: &Path, via: &str, to: Option<&str>, text: &str, verdict: Submitted<'_>, cap: Cap) {
     let at = crate::time::UtcTimestamp::now().map_or(0.0, crate::time::UtcTimestamp::as_unix_f64);
-    if let Err(e) = record_submitted(global, via, to, text, verdict, at) {
+    if let Err(e) = record_submitted_capped(global, via, to, text, verdict, at, cap) {
         eprintln!("fleet: what a pane send by {via} came to was not written to the typed record: {e}");
     }
 }
@@ -118,7 +142,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_row_is_gen3s_shape_and_never_the_text() {
+    fn a_row_is_priors_shape_and_never_the_text() {
         let dir = std::env::temp_dir().join(format!("panetyped-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         assert!(record(&dir, "orca/send", Some("term_1"), "ship  it\n now", 1_796_621_930.5).unwrap());

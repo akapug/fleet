@@ -1,6 +1,3 @@
-//! A file's stat identity, trusted only once it has settled (gen3 fleetd statkey.settled): a reader that keeps what it parsed
-//! while the file stands at the stamp it was read at uses [settled] for the stamp, so two writes inside one timestamp tick
-//! can never leave a stale copy held.
 
 use std::collections::HashMap;
 use std::fs;
@@ -11,7 +8,6 @@ use std::sync::Mutex;
 /// `(dev, ino, size, mtime_ns, ctime_ns)` of one file.
 pub type Stamp = (u64, u64, u64, i64, i64);
 
-/// The racy window: a stat whose mtime or ctime is younger than this proves nothing (gen3 `fleetd.stat_racy_s`, 2 s).
 const RACY_NS: i64 = 2_000_000_000;
 const CACHE_CAP: usize = 4096;
 
@@ -63,7 +59,6 @@ pub fn is_settled(stamp: Stamp) -> bool {
     now - stamp.3.max(stamp.4) > RACY_NS
 }
 
-/// Bounded racy-clean + inode-verified write-through file cache (gen3 9201abecc6a0).
 pub struct StatCache<T> {
     inner: Mutex<HashMap<PathBuf, (Stamp, T, bool)>>,
 }

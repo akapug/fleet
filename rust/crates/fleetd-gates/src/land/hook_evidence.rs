@@ -1,5 +1,3 @@
-//! One push's ephemeral hook-to-lander verdict channel reader and after-land `hook evidence:` evaluator
-//! (gen3 `land/pushhook/verdict.py` and `land/lander.py` hook evidence judgment).
 
 use fleetd_infra::crypto::{hex_encode, random_bytes, sha256_hex};
 use fleetd_infra::fs::{create_private_dirs, open_no_follow, read_no_follow};

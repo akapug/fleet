@@ -1,6 +1,3 @@
-//! The one regex engine (regex-lite), for patterns a setting holds: gen3 compiled them with Python's `re`, so `python`
-//! reads that dialect. A pattern that needs what this engine lacks (lookaround, backreferences) is refused by name, never
-//! matched some other way. Fixed patterns stay hand-written scanners in their crates; this is for the words an operator sets.
 
 pub use regex_lite::Regex;
 
@@ -82,8 +79,6 @@ pub fn python(pattern: &str) -> Result<Regex, String> {
 /// The setting every secret scanner reads its shapes from (fab's catalog owns it).
 pub const SECRET_PATTERNS_KEY: &str = "secret_guard.patterns";
 
-/// gen3 outboundguard.py DEFAULT_PATTERNS_JSON, as (label, Python regex): `secret_guard.patterns`' default, the one list the
-/// outbound chat guard and the land's export check read when the setting is unset or does not compile.
 pub const SECRET_PATTERNS_DEFAULT: [(&str, &str); 11] = [
     ("anthropic key", r"sk-ant-[A-Za-z0-9_-]{8,}"),
     ("api key", r"\bsk-[A-Za-z0-9]{20,}"),
@@ -103,8 +98,6 @@ pub fn secret_patterns_default() -> Vec<(String, Regex)> {
     SECRET_PATTERNS_DEFAULT.iter().map(|(l, r)| ((*l).to_owned(), python(r).expect("default secret shapes compile"))).collect()
 }
 
-/// `secret_guard.patterns`(text): [(label, regex)], or why the setting's list is not one (gen3 fleetd/authored.py
-/// secret_patterns: a non-empty JSON list of {label, regex} objects, each value a non-empty string).
 pub fn secret_patterns(text: &str) -> Result<Vec<(String, Regex)>, String> {
     use serde_json::Value;
     let key = SECRET_PATTERNS_KEY;

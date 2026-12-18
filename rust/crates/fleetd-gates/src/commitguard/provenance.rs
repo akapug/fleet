@@ -1,28 +1,8 @@
-//! COMMIT PROVENANCE (gen3 land/pushhook/commithooks.py `stamp_message`, `provenance_policy`, `destination_private`,
-//! `_canonical`, `_authored_model`, `record_optout`, `write_record`; cli.py `--commit-message` and `--record-provenance`).
-//!
-//! The commit-msg door stamps the committing seat's `Fleet-Seat`, `Fleet-Session` and `Fleet-Model` trailers when the commit's
-//! provenance policy is on, and strips every authored `Fleet-*` line when it is off (a public destination never carries the
-//! fleet's own metadata). The policy: `branch.<name>.fleetProvenance`, else `fleet.provenance`, else the destination: on only when
-//! every push URL of every remote (local repositories followed, 3 hops) is a GitHub repository fab's
-//! `pushhook.provenance_private_repos` names, or the repository pushes nowhere off this machine. A policy or message that
-//! cannot be read REFUSES the commit (exit 2), as gen3's did; a seat record that cannot be read only omits the trailers.
-//!
 //! The post-commit door, when the policy is off, keeps the identity beside the sha instead:
 //! `<common dir>/fleet-commit-provenance/<sha>.json` (watch/lands.rs reads it back). It never refuses.
 //!
 //! A claude-proxy seat with neither `provider` nor `upstream_model` on its verified record can derive the pair from its
 //! own proxy config. An explicit field, even if malformed, prevents that fallback.
-//!
-//! The MODEL in `Fleet-Model` is the newest main-chain assistant model ID usable in a trailer, read from the COMMITTING
-//! SESSION's own transcript using the same bounded reader as `fleet seat model`'s live column. The transcript is under the
-//! seat record's `config_home` (absolute, no `..`, a directory) and named by the commit's own session id ([`session_of`]),
-//! never the record's `session`, so another session's transcript cannot be paired with this commit. A model attachment or
-//! a launch line names a proxy seat's Claude-side alias, not a served model. A seat on another node reads none here.
-//! When no usable transcript model is found, the record's known model is kept (a proxy's `upstream_model` or its config's
-//! owned upstream, never its alias in `model`); with neither the model is unknown and not stamped. gen3 `_snapshot` read
-//! the record alone, so a switch the record never took (fleet-codex 12-12: recorded gpt-6.3-astra, served gpt-6.2-sol,
-//! 27 commits stamped astra) was stamped as the old model (ledger/divergences.jsonl `commit-model-trailer-reads-the-live-model`).
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -39,15 +19,19 @@ pub const RECORDS: &str = "fleet-commit-provenance";
 pub const PRIVATE_REPOS_KEY: &str = "pushhook.provenance_private_repos";
 const LOCAL_HOPS: usize = 3;
 const TAG: &str = "[fleet provenance]";
-/// gen3 SESSION_ENV_VARS: the first one set names the session.
-const SESSION_ENV_VARS: [&str; 6] = ["CLAUDE_CODE_SESSION_ID", "CLAUDE_SESSION_ID", "ANTIGRAVITY_CONVERSATION_ID", "CODEX_SESSION_ID",
-    "CODEX_THREAD_ID", "MUSE_SESSION_ID"];
+/// The first session variable set names the committing session and its harness (shared with `commit_note`).
+pub(crate) const SESSION_ENV: [(&str, &str); 6] = [
+    ("CLAUDE_CODE_SESSION_ID", "claude"),
+    ("CLAUDE_SESSION_ID", "claude"),
+    ("ANTIGRAVITY_CONVERSATION_ID", "antigravity"),
+    ("CODEX_SESSION_ID", "codex"),
+    ("CODEX_THREAD_ID", "codex"),
+    ("MUSE_SESSION_ID", "muse"),
+];
 
 /// What the policy reads that is not git: the private-repository list (fab settings).
 pub type PrivateRepos<'a> = &'a dyn Fn() -> Result<Vec<String>, String>;
 
-/// The fab settings reader the verbs use: `pushhook.provenance_private_repos` on the host (gen3 settings.get), in the fab
-/// home the committing process's environment names (gen3 read `fleethome.resolve_fab` of the hook's own environ).
 pub fn private_repos_of<'a>(global: &'a Path, repo: &'a Repo) -> impl Fn() -> Result<Vec<String>, String> + 'a {
     move || {
         let home = fleetd_infra::fabhome::for_global_in(global, &|k| repo.var(k));
@@ -58,9 +42,8 @@ pub fn private_repos_of<'a>(global: &'a Path, repo: &'a Repo) -> impl Fn() -> Re
     }
 }
 
-/// gen3 `session_of`.
 fn session_of(repo: &Repo) -> Option<String> {
-    let value = SESSION_ENV_VARS.iter().find_map(|k| repo.var(k))?;
+    let value = SESSION_ENV.iter().find_map(|(k, _)| repo.var(k))?;
     (value != "UNKNOWN" && valid_session(&value)).then_some(value)
 }
 
@@ -76,7 +59,6 @@ fn boolean(repo: &Repo, key: &str) -> Result<Option<bool>, String> {
     }
 }
 
-/// gen3 `provenance_policy`: (enabled, why it is off when the destination decided).
 pub fn policy(repo: &Repo, private: PrivateRepos) -> Result<(bool, Option<String>), String> {
     let configured = boolean(repo, "fleet.provenance")?;
     let o = repo.git(&["symbolic-ref", "--quiet", "HEAD"]);
@@ -125,7 +107,6 @@ fn local_identity_keeps_parent_components_for_filesystem_resolution() {
     assert_eq!(local_path("file:///synthetic/mirror", root).as_deref(), Some(Path::new("/synthetic/mirror")));
 }
 
-/// gen3 `destination_private`.
 pub fn destination_private(repo: &Repo, private: PrivateRepos) -> (bool, Option<String>) {
     let top = repo.root.clone();
     let (mut seen, mut slugs, mut todo) = (std::collections::BTreeSet::new(), Vec::new(), vec![(top.clone(), 0usize)]);
@@ -188,7 +169,6 @@ pub fn destination_private(repo: &Repo, private: PrivateRepos) -> (bool, Option<
     (true, None)
 }
 
-/// gen3 `_records_root`: the front's seat records, `<state root>/seats` (the socket's grandparent is the state root).
 fn records_dir(repo: &Repo, global: &Path) -> PathBuf {
     match repo.var("FLEETD_SOCK") {
         Some(sock) => {
@@ -203,7 +183,6 @@ fn read_record(path: &Path) -> Option<Value> {
     serde_json::from_slice(&fleetd_infra::fs::read_no_follow(path, 1 << 20, false).ok()?.0).ok()
 }
 
-/// gen3 `_worktree_seat`: the one seat whose record names this worktree.
 fn worktree_seat(records: &Path, top: &Path) -> Option<String> {
     let want = std::fs::canonicalize(top).ok()?;
     let mut names: Vec<String> = std::fs::read_dir(records).ok()?.flatten().filter_map(|e| e.file_name().to_str().map(str::to_owned)).collect();
@@ -218,7 +197,15 @@ fn worktree_seat(records: &Path, top: &Path) -> Option<String> {
 
 pub type Canonical = (Vec<(String, String)>, Option<String>);
 
-/// gen3 `_canonical`: the trailers (in gen3's order) and the canonical model, or why the record did not read.
+/// Format `Fleet-Model` as `<provider>/<model>` without duplicating `<provider>/` when `model` already carries it.
+pub(crate) fn format_fleet_model(provider: &str, model: &str) -> String {
+    let rest = model
+        .split_once('/')
+        .filter(|(head, tail)| head.eq_ignore_ascii_case(provider) && !tail.is_empty())
+        .map_or(model, |(_, tail)| tail);
+    format!("{provider}/{rest}")
+}
+
 pub fn canonical(repo: &Repo, global: &Path) -> Result<Canonical, String> {
     let records = records_dir(repo, global);
     let seat = match repo.var("FLEET_CHAT_NAME") {
@@ -256,12 +243,11 @@ pub fn canonical(repo: &Repo, global: &Path) -> Result<Canonical, String> {
         out.push(("Fleet-Session".into(), s));
     }
     if let (Some(p), Some(m)) = (provider.as_deref(), model.as_deref()) {
-        out.push(("Fleet-Model".into(), format!("{p}/{m}")));
+        out.push(("Fleet-Model".into(), format_fleet_model(p, m)));
     }
     Ok((out, model))
 }
 
-/// gen3 `_authored_model`: the one `Fleet-Model` trailer the author wrote, when it is well formed.
 fn authored_model(repo: &Repo, message: &[u8]) -> Result<Option<String>, String> {
     let o = repo.git_in(&["interpret-trailers", "--parse", "--no-divider"], Some(message));
     if !o.ok() {
@@ -277,7 +263,6 @@ fn authored_model(repo: &Repo, message: &[u8]) -> Result<Option<String>, String>
     Ok(values[0].split_once('/').filter(|(p, m)| valid_name(p) && model_id(m)).map(|_| values[0].clone()))
 }
 
-/// gen3 `_RESERVED` (`reserved_only`) or `FLEET_FAMILY`: a line that opens a Fleet-* trailer.
 pub(super) fn fleet_line(line: &[u8], reserved_only: bool) -> bool {
     let s = &line[line.iter().position(|b| *b != b' ' && *b != b'\t').unwrap_or(line.len())..];
     if s.len() < 6 || !s[..6].eq_ignore_ascii_case(b"fleet-") {
@@ -295,7 +280,23 @@ pub(super) fn fleet_line(line: &[u8], reserved_only: bool) -> bool {
     matches!(tail.first(), Some(b':' | b'='))
 }
 
-/// gen3 `stamp_message`, run as the commit-msg door: 0, or 2 refused.
+/// Strip `Fleet-*` trailer lines (reserved-only when `reserved_only`, or the whole `Fleet-*` family)
+/// and their RFC 822 continuation lines from `raw`.
+pub(crate) fn strip_fleet_trailers(raw: &[u8], reserved_only: bool) -> Vec<u8> {
+    let (mut body, mut reserved) = (Vec::new(), false);
+    for line in raw.split_inclusive(|b| *b == b'\n') {
+        if fleet_line(line, reserved_only) {
+            reserved = true;
+        } else if reserved && matches!(line.first(), Some(b' ' | b'\t')) && !line.trim_ascii().is_empty() {
+            continue;
+        } else {
+            reserved = false;
+            body.extend_from_slice(line);
+        }
+    }
+    body
+}
+
 pub fn stamp_message(path: &Path, repo: &Repo, global: &Path, private: PrivateRepos, err: &mut dyn Write) -> Result<(), String> {
     let (enabled, why) = policy(repo, private)?;
     if let Some(why) = why {
@@ -311,29 +312,18 @@ pub fn stamp_message(path: &Path, repo: &Repo, global: &Path, private: PrivateRe
             }
         }
     }
-    // fail-open-allow: an unreadable message is refused by the caller (gen3 cli.py), never stamped around.
     let original = std::fs::read(path).map_err(|_| "commit message or Git policy could not be read or rewritten".to_owned())?;
     let has = |t: &[(String, String)], k: &str| t.iter().any(|(key, _)| key == k);
     if has(&trailers, "Fleet-Seat") && !has(&trailers, "Fleet-Model") {
         match authored_model(repo, &original) {
-            Ok(Some(m)) if own_model.as_deref().is_none_or(|own| m.split_once('/').map(|x| x.1) == Some(own)) => trailers.push(("Fleet-Model".into(), m)),
+            Ok(Some(m)) if own_model.as_deref().is_none_or(|own| m == own || m.split_once('/').map(|x| x.1) == Some(own)) => trailers.push(("Fleet-Model".into(), m)),
             Ok(_) => {}
             Err(kind) => {
                 let _ = writeln!(err, "{TAG} authored model omitted: {kind}");
             }
         }
     }
-    let (mut body, mut reserved) = (Vec::new(), false);
-    for line in original.split_inclusive(|b| *b == b'\n') {
-        if fleet_line(line, enabled) {
-            reserved = true;
-        } else if reserved && matches!(line.first(), Some(b' ' | b'\t')) && !line.trim_ascii().is_empty() {
-            continue;
-        } else {
-            reserved = false;
-            body.extend_from_slice(line);
-        }
-    }
+    let mut body = strip_fleet_trailers(&original, enabled);
     if !trailers.is_empty() {
         let mut args = vec!["interpret-trailers".to_owned(), "--no-divider".to_owned()];
         for (k, v) in &trailers {
@@ -357,7 +347,6 @@ fn is_sha40(s: &str) -> bool {
     s.len() == 40 && s.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
-/// gen3 `record_optout` and `write_record` (source=False), run as the post-commit door.
 pub fn record_optout(repo: &Repo, global: &Path, private: PrivateRepos, err: &mut dyn Write) -> Result<(), String> {
     if policy(repo, private)?.0 {
         return Ok(());

@@ -192,11 +192,11 @@ pub fn derive_speculative_depth(
 /// Derive whether a ticket is reversible. A caller can force `false`, never `true`.
 pub fn derive_reversible(
     touched_paths: &[String],
-    touches_gen3_commit_pin: bool,
+    touches_prior_commit_pin: bool,
     caller_declared_irreversible: bool,
     settings: &DoorSettings,
 ) -> bool {
-    if caller_declared_irreversible || touches_gen3_commit_pin {
+    if caller_declared_irreversible || touches_prior_commit_pin {
         return false;
     }
     !touched_paths.iter().any(|path| {
@@ -225,7 +225,7 @@ pub struct SelectionClosure {
     pub entries: Vec<TreeEntry>,
     pub toolchain_inputs: Vec<TreeEntry>,
     pub gate_env_digest: String,
-    pub pinned_gen3_commit: Option<String>,
+    pub pinned_prior_commit: Option<String>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -243,7 +243,7 @@ impl fmt::Display for PlanError {
             Self::UnpinnedGen3Commit { selection_id } => {
                 write!(
                     f,
-                    "selection {selection_id} requires a pinned 40-hex lowercase gen3_commit"
+                    "selection {selection_id} requires a pinned 40-hex lowercase prior_commit"
                 )
             }
         }
@@ -254,7 +254,7 @@ impl std::error::Error for PlanError {}
 
 impl SelectionClosure {
     /// Canonical SHA-256 digest over sorted `(path, mode, presence/blob_oid)`, toolchain inputs,
-    /// `gate_env_digest`, and pinned 40-hex lowercase `gen3_commit`.
+    /// `gate_env_digest`, and pinned 40-hex lowercase `prior_commit`.
     pub fn input_digest(&self) -> Result<String, PlanError> {
         if self.selection_id.trim().is_empty() {
             return Err(PlanError::EmptySelectionId);
@@ -262,7 +262,7 @@ impl SelectionClosure {
         if self.gate_env_digest.trim().is_empty() {
             return Err(PlanError::EmptyGateEnvDigest);
         }
-        let needs_gen3_pin = self.selection_id == "ledger/check.py"
+        let needs_prior_pin = self.selection_id == "ledger/check.py"
             || self.selection_id.contains("ledger/check.py")
             || self.entries.iter().any(|e| {
                 matches!(
@@ -270,14 +270,14 @@ impl SelectionClosure {
                     Some("ledger/check.py" | "ledger/manifest.json")
                 )
             });
-        match self.pinned_gen3_commit.as_deref() {
+        match self.pinned_prior_commit.as_deref() {
             Some(pin) if is_sha1_lower_hex(pin) => {}
             Some(_) => {
                 return Err(PlanError::UnpinnedGen3Commit {
                     selection_id: self.selection_id.clone(),
                 });
             }
-            None if needs_gen3_pin => {
+            None if needs_prior_pin => {
                 return Err(PlanError::UnpinnedGen3Commit {
                     selection_id: self.selection_id.clone(),
                 });
@@ -289,7 +289,7 @@ impl SelectionClosure {
         buf.extend_from_slice(b"fleet.land.door.selection.v1\0");
         push_len_bytes(&mut buf, self.selection_id.as_bytes());
         push_len_bytes(&mut buf, self.gate_env_digest.as_bytes());
-        match self.pinned_gen3_commit.as_deref() {
+        match self.pinned_prior_commit.as_deref() {
             Some(pin) => {
                 buf.push(b'P');
                 push_len_bytes(&mut buf, pin.as_bytes());
@@ -604,7 +604,7 @@ mod hardening_w4_tests {
     }
 
     #[test]
-    fn input_digest_requires_gen3_pin_for_non_canonical_manifest_path() {
+    fn input_digest_requires_prior_pin_for_non_canonical_manifest_path() {
         for path in [
             "./ledger/manifest.json",
             "ledger/./manifest.json",
@@ -620,7 +620,7 @@ mod hardening_w4_tests {
                 }],
                 toolchain_inputs: Vec::new(),
                 gate_env_digest: "env".to_owned(),
-                pinned_gen3_commit: None,
+                pinned_prior_commit: None,
             };
             let res = closure.input_digest();
             assert!(

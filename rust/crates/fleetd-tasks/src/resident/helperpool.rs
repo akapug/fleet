@@ -1,22 +1,3 @@
-//! The helper pool (gen3 fleetd/bones/helperpool.py, docs/bones.md): a helper seat with no open claim takes the next row a
-//! lead marked for helpers (`--ref helper-pool`), on its own; its result file closes the row and reaches the lead.
-//!
-//!   tick `helper-pool`            the native record's pooled rows (each write folded as gen3's `follow.record` apply),
-//!                                 the ready edges (a keyed helper's claimed row closing, an already parked waiter at the
-//!                                 first pass, or a fresh one-shot chat.wait process, gen3 `Pool.waited`) and the settled
-//!                                 result files. A record write, result file or qualified wait starts the pool, never the
-//!                                 restart itself (docs/duty1-front.md, Restart without rebuild). Until then: UNKNOWN.
-//!   projection `helper-pool`      `fleet q helper-pool [--all]`: the pool, the claims and the ready seats.
-//!   sub `helper-pool-claim`       each ready helper with no open claim takes the first row that fits it (rank, then age)
-//!                                 by one exclusive `claimed:<seat>` mark, then the row's brief is delivered; an
-//!                                 undelivered claim is released at once.
-//!   sub `helper-pool-results`     a settled result file of an open claimed row moves under `done/` and closes the row.
-//!   sub `helper-pool-done`        the lead of each row a helper held hears it closed, once, with the result.
-//!   sub `helper-pool-ttl`         each claim opens `helper-pool/<row>@<claimed at>`, due `helperpool.claim_ttl_s` on.
-//!   remedy `helper-pool-release`  a breached claim goes back to the pool and the lead is told.
-//!
-//! A pane helper (`helperpool.panes`) is typed to only through a pane host and a seat-hold reader; a composition that binds
-//! neither types to no pane (gen3 `typable`), so its rows stay free for keyed helpers.
 
 use super::{secs, values, Tell};
 use crate::Keep;
@@ -43,19 +24,15 @@ const CLAIMED: &str = "claimed:";
 const CLOSED: [&str; 2] = ["done", "abandoned"];
 const RANKS: [&str; 4] = ["P0", "P1", "P2", "P3"];
 
-/// The native record's rows that `Keep` passes (the pool's own: `pooled`; `Tasks::rows_where`), in the record's order; Err:
-/// unread, so nothing moves this pass. Only the pool's rows are copied: the whole record was cloned and re-encoded on every write (079e7cf6 #3).
+/// The native record's rows that `Keep` passes (the pool's own: `pooled`; `Tasks::rows_where`), in the record's order; Err: unread, so nothing moves this pass.
 pub type Record = Arc<dyn Fn(&Keep<'_>) -> Result<Vec<Value>, String> + Send + Sync>;
-/// gen3 `Follow.mark`: (row, seat, take, note) puts (take) or lifts the row's `claimed:<seat>`, exclusive on `claimed:`.
 pub type Mark = Arc<dyn Fn(&str, &str, bool, &str) -> Result<(), String> + Send + Sync>;
-/// gen3 `Follow.close(rid, "done", why, SENDER)`.
 pub type Close = Arc<dyn Fn(&str, &str) -> Result<(), String> + Send + Sync>;
 /// Every registered seat's record (family, retired), duty 2's register.
 pub type Members = Arc<dyn Fn() -> Result<BTreeMap<String, Map<String, Value>>, String> + Send + Sync>;
 /// Whether a keyed seat has a live waiter now (duty 9).
 pub type Waiting = Arc<dyn Fn(&str) -> bool + Send + Sync>;
 
-/// The settings, read at each pass with gen3's defaults (fleetd/defaults.d/bones.json `helperpool.*`).
 struct Knobs {
     enabled: bool,
     tag: String,
@@ -76,7 +53,6 @@ struct Knobs {
     act_chars: usize,
 }
 
-/// gen3 `_pairs`: `name=rest` words.
 fn pairs(words: &[String]) -> BTreeMap<String, String> {
     words.iter().filter_map(|w| w.split_once('=')).filter(|(n, _)| !n.trim().is_empty())
         .map(|(n, r)| (n.trim().to_owned(), r.trim().to_owned())).collect()
@@ -107,7 +83,6 @@ impl Knobs {
         })
     }
 
-    /// gen3 `Roster.keyed`: the family patterns plus opt_in, minus opt_out, the panes and retired records.
     fn keyed(&self, records: &BTreeMap<String, Map<String, Value>>) -> BTreeSet<String> {
         let mut out: BTreeSet<String> = self.opt_in.iter().cloned().collect();
         for (seat, rec) in records {
@@ -138,7 +113,6 @@ impl Knobs {
     }
 }
 
-/// One pooled row as the projection holds it (gen3 `make_apply`).
 #[derive(Clone, Debug, Default)]
 pub struct Pooled {
     pub raw: Map<String, Value>,
@@ -161,7 +135,6 @@ impl Pooled {
     fn needs(&self) -> BTreeSet<String> {
         self.refs.iter().filter_map(|r| r.strip_prefix("needs:")).filter(|n| !n.is_empty()).map(str::to_owned).collect()
     }
-    /// gen3 `row_size`: the first `size:` ref, 0 when none, None when it does not read.
     fn size(&self) -> Option<i64> {
         self.refs.iter().find_map(|r| r.strip_prefix("size:")).map_or(Some(0), |n| n.parse().ok())
     }
@@ -171,8 +144,6 @@ impl Pooled {
     }
 }
 
-/// The projection (gen3 `init`): rows, ready marks, result files waiting to settle a row, and rows whose lead is owed.
-/// A row's refs as `apply` reads them: each text ref, and each number as its text.
 fn refs_of(d: &Map<String, Value>) -> Vec<String> {
     d.get("refs").and_then(Value::as_array).into_iter().flatten()
         .filter_map(|r| r.as_str().map(str::to_owned).or_else(|| r.is_number().then(|| r.to_string()))).collect()
@@ -198,7 +169,6 @@ impl State {
         self.rows.values().filter(|r| r.open()).filter_map(|r| r.claimed.clone().map(|s| (s, r))).collect()
     }
 
-    /// gen3 `plan`: each ready helper holding no open claim, oldest mark first, with the first free row that fits it.
     fn plan(&self, k: &Knobs, keyed: &BTreeSet<String>, now: f64, tried: &BTreeSet<String>) -> Vec<(String, String)> {
         let held = self.open_claims();
         let mut free: Vec<&Pooled> = self.rows.values().filter(|r| r.open() && r.claimed.is_none()).collect();
@@ -221,7 +191,6 @@ impl State {
         out
     }
 
-    /// gen3 `make_apply` for one record row at `at`; `pane` says whether a seat is a pane helper.
     fn apply(&mut self, d: &Map<String, Value>, tag: &str, at: f64, mounted_at: f64, pane: impl Fn(&str) -> bool) {
         let refs = refs_of(d);
         let Some(rid) = d.get("id").and_then(Value::as_str).map(str::to_owned) else { return };
@@ -250,7 +219,6 @@ impl State {
         self.rows.insert(rid, row);
     }
 
-    /// gen3 `query`.
     fn query(&self, args: &[String], now: f64, k: &Knobs, keyed: &BTreeSet<String>) -> Vec<String> {
         let mut open: Vec<&Pooled> = self.rows.values().filter(|r| r.open()).collect();
         open.sort_by(|a, b| { let (x, y) = (a.rank(), b.rank()); x.0.cmp(&y.0).then(x.1.total_cmp(&y.1)).then(x.2.cmp(&y.2)) });
@@ -280,7 +248,6 @@ impl State {
     }
 }
 
-/// gen3 `result_name`.
 pub fn result_name(rid: &str) -> String {
     format!("{}.md", rid.replace('/', "-"))
 }
@@ -289,7 +256,6 @@ fn squeeze(s: &str) -> String {
     s.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-/// gen3 `brief`: the one DM a keyed taker reads.
 fn brief(row: &Pooled, seat: &str, lead: &str, path: &Path, chars: usize) -> String {
     let mut act = squeeze(row.str("next").unwrap_or(""));
     if act.chars().count() > chars {
@@ -507,7 +473,6 @@ impl Part {
             moved = true; // a fresh process also renews an existing (possibly expired) ready mark
             ctx.emit("pool.ready", &format!("{seat}@{now}"), json!({"seat": seat, "why": why}));
         }
-        // gen3 `_results`: a result file is taken once it has stood `helperpool.result_settle_s`.
         let mut next = None::<f64>;
         for entry in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
             let (name, path) = (entry.file_name().to_string_lossy().into_owned(), entry.path());
@@ -534,7 +499,6 @@ impl Part {
         if !s.last_unread && (moved || before != after) { Outcome::Changed } else { Outcome::Unchanged }
     }
 
-    /// gen3 `Pool.claim`: the mark first, then the brief; an undelivered claim is released at once.
     fn claim(&self, k: &Knobs, seat: &str, row: &Pooled) -> (Option<bool>, String) {
         let id = row.str("id").unwrap_or("");
         if k.panes.contains_key(seat) {
@@ -589,7 +553,6 @@ impl Part {
         }
     }
 
-    /// gen3 `Pool.settle`: a result for an open claimed row is kept under `done/` and closes the row.
     fn settle(&self, rid: &str, path: &Path, row: Option<&Pooled>) -> String {
         if !path.exists() {
             return format!("{rid}: result gone");
@@ -610,7 +573,6 @@ impl Part {
         }
     }
 
-    /// gen3 `Pool.tell_lead`.
     fn tell_lead(&self, k: &Knobs, row: &Pooled) -> String {
         let rid = row.str("id").unwrap_or("");
         let (seat, Some(lead)) = (row.last_taker.as_deref().unwrap_or("a helper"), row.str("owner")) else {
@@ -733,7 +695,6 @@ impl Body for Part {
     }
 }
 
-/// gen3 `release`: the claim lifted, the lead told.
 fn release(io: &Io, b: &Breach) -> Answer {
     let arg = |k: &str| b.args.get(k).and_then(Value::as_str).unwrap_or("");
     if let Err(err) = (io.mark)(arg("row"), arg("seat"), false, "no result within helperpool.claim_ttl_s; back to the pool") {
@@ -747,8 +708,6 @@ fn release(io: &Io, b: &Breach) -> Answer {
     Answer::Done(format!("released {} from {}", arg("row"), arg("seat")))
 }
 
-/// The task record's writers the pool acts through (gen3 `Follow.mark` and `Follow.close`), each one append under the
-/// record's lock: an exclusive `claimed:<seat>` mark put or lifted, and a close to `done` by the pool.
 pub fn writers(tasks: Arc<crate::Tasks>) -> (Mark, Close) {
     use crate::record::{closed, Expect};
     use crate::verbs::stamp;
@@ -782,7 +741,7 @@ pub fn writers(tasks: Arc<crate::Tasks>) -> (Mark, Close) {
             }
             let (mut row, now) = (rec.clone(), crate::clock::now());
             row.insert("state".into(), Value::from("done"));
-            row.insert("closed".into(), json!({"why": why, "by": SENDER, "at": now}));
+            row.insert("closed".into(), json!({"why": why, "by": SENDER, "at": now, "rank": "measured"}));
             row.insert("rev".into(), Value::from(rec.get("rev").and_then(Value::as_u64).unwrap_or(1) + 1));
             stamp(&mut row, "close", SENDER, Value::from(why), now);
             r.publish(row, Expect::Row(&rec)).map(|_| ())
@@ -802,7 +761,6 @@ pub struct Binds {
     pub tell: Tell,
 }
 
-/// Mount the projection, the tick, the four subscriptions and the remedy (gen3 `helperpool.mount`).
 pub fn mount(bones: &Bones, global: &Path, b: Binds) -> Result<Handle, String> {
     let root = bones.state_root().to_path_buf();
     // The watched result directory is the one the settings name at the mount; a bad value watches the default's.
@@ -890,8 +848,6 @@ mod resident_panic_tests {
     use std::ffi::OsStr;
     use std::os::unix::ffi::OsStrExt;
 
-    /// task/13842 (4): a result file whose name is not UTF-8 must not panic the pool tick: `json!(PathBuf)`
-    /// refuses a non-UTF-8 path (`path.to_string_lossy()` is what the event carries).
     #[test]
     fn resident_panic_helperpool_non_utf8_result_path() {
         let dir = std::env::temp_dir().join(format!("helperpool-panic-{}", std::process::id()));

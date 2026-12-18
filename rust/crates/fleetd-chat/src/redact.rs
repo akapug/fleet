@@ -1,11 +1,3 @@
-//! gen3's `fleet chat redact ID --because TEXT` (fleetd/chatread/redactrow.py): the row's body becomes a tombstone across the
-//! room file, the replies that quote it, the delivery cursors and receipts that name its byte offsets, and the disk journal,
-//! keeping its id and recording who redacted it and why. Each redaction is also a line in the room's ledger ({n, id, by, at,
-//! because}), the one `chat.rows` sends a node's copy past its mark, so the copy rewrites the row too.
-//!
-//! gen3's in-memory holders of a row's words (the doorbell's queued lines, the owed-ask index, the room and search indexes,
-//! the signing cursor) have no counterpart here: this crate reads every one of them from the room file, so the rewrite is
-//! what they read next.
 
 use crate::rotate::{remap_cursor, Offsets, Receipts};
 use crate::rotate_flush::{
@@ -453,9 +445,6 @@ impl Redactor<'_> {
         Ok(Rewrite::Done(orig, tomb, old, off))
     }
 
-    /// Every delivery cursor of the room that names the old file moves to the new one's offsets, under gen3's cursor locks,
-    /// in one cursor transaction with `install` (the file replace) hanging on it (gen3 `redactrow._rewrite_room`). `None`
-    /// when every cursor already names a generation other than `old`, so the caller installs directly.
     fn remap_cursors(
         &self,
         room: &str,

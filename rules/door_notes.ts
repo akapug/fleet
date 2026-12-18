@@ -1,11 +1,3 @@
-// fleetd/hooks/rungs/door_notes.py as a hosted rule: the rule about an act, said once per context.
-//
-// Ported line for line from `fleetd/hooks/rungs/door_notes.py`. The rung's own route extraction,
-// glob/brief/cone matching, foreground/read-only filtering, and `fit()` stay here; Python's
-// atomically published store snapshot is read via `door.store_routes` / `door.store_entries`
-// (inotify-backed, background-warmed, cap-safe), unread-routes via `door.unread_routes`,
-// sensor admission via `door.sensor_admit`, and once-per-context latches via pure read-only
-// `door.said` + `mark_scope_note` effects.
 import type {
   DoorSensorAdmit,
   DoorStoreEntries,
@@ -78,13 +70,6 @@ const PY_RUNS = new RegExp(PY_BLANK + "+", "g");
 const ELLIPSIS = "\u2026";
 const ABSTAIN: Verdict = { kind: "abstain" };
 
-// `meld-first` (`fleetd/hooks/rungs/meld_first.py::_reads`) is the sole rung declaring `reads=`
-// (held by `test_door_notes_review.py::test_only_meld_first_declares_reads_hook`). Its owned routes minus the routes
-// `call` stands in are the unread routes `judge.unread_routes(call, skip=("door-notes",))` returns. The reading of a
-// command is meld_first.ts's own, the two `shared:` blocks below, not a second port of it.
-// BEGIN shared:meld-route. One text in meld_first.ts and door_notes.ts, held byte-equal by
-// tests/parity/test_door_notes_review.py: the host loads no module (RULES.md), so an edit here lands in every copy.
-/** fleetd/hooks/rungs/meld_first.py ROUTES. */
 const DM = "act.fleet.dm";
 const CHAT_DM = "act.fleet.chat.dm";
 const CHAT_POST = "act.fleet.chat.post";
@@ -194,8 +179,6 @@ function lstripPy(text: string): string {
 }
 // END shared:meld-route
 
-// BEGIN shared:pane-grammar. One text in pane_typing.ts, meld_first.ts and door_notes.ts, held byte-equal by
-// tests/parity/test_door_notes_review.py: the host loads no module (RULES.md), so an edit here lands in every copy.
 /** `hosts._spelled`: the spelling `words` start with, or null. */
 function spelled(words: readonly ShellWord[], spellings: readonly (readonly string[])[]): readonly string[] | null {
   return spellings.find((s) => words.length >= s.length && s.every((part, idx) => words[idx].text === part)) ?? null;
@@ -670,10 +653,6 @@ export function judge(facts: Facts, host: Host): Verdict {
   if (routeIndex.status === "cold") return { kind: "cannot_decide", why: "not_moved:door.store_cold" };
   if (routeIndex.status === "unreadable") return { kind: "cannot_decide", why: "not_moved:door.store_unreadable" };
 
-  // The tool_input is asked only where it is read: a brief's words (Agent, Task, SendMessage), and run_in_background once
-  // an entry door.foreground_rules names is reached. A file tool's route is its path, facts.target, so a Write's content
-  // never comes into this rule (gen3's twin asked the tool_input on every call: ledger/divergences.jsonl
-  // door-notes-tool-input-only-when-read, a same-outcome row).
   let tin: { readonly [key: string]: Json } | null = null;
   const inputsOf = (): { readonly [key: string]: Json } => {
     if (tin === null) {

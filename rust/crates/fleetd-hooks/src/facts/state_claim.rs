@@ -1,24 +1,3 @@
-//! `state.read`: the state-claim rule's read of the system at the act (gap row
-//! `blackbox/06-hooks-rulehost/gap-state-claim-check.json`, task/13148).
-//!
-//! args `{read, subject, object}` answer `{holds, source}`:
-//!   `live`      the subject in the live release — a sha by `git merge-base --is-ancestor` against the release's
-//!               commit, a name by that release's rule, verb and setting tables;
-//!   `landed`    ancestry against a configured remote's main in the project's shared checkout;
-//!   `assigned`  the task ledger's owner of the subject task equals `object`;
-//!   `exists`    the subject in the live release's verb table, settings catalog, rule ids or fact table.
-//! `holds` null means no reader could answer; an unreadable source is never a benign default.
-//! WHERE a git read runs (12-09): the call cwd's shared checkout first, then the checkouts the claim's own `paths` name
-//! (an absolute path's repository; a relative path under a registered git project's root, `registry.json`), the first
-//! that knows the subject answering. A brief sent from a directory that is no checkout and naming
-//! `rust/crates/...` reads in fleet-gen5, never "no shared checkout" against an author who had read it.
-//! SESSION (12-09): an answer that stays null says, in `session`, which of the subject or its paths this session's own
-//! tool calls (its transcript's last `SESSION_SCAN_BYTES`, the asking call's own tool_use left out) read, so the rule
-//! says nothing of a claim its author read and the hook could not.
-//! COST: every state.read of one act shares `state_claim.read_budget_ms`, measured from the act's first read (the
-//! call's fact context is built per call, so its clock, `LiveFactContext::state_read_first`, is the act's). Each read is bounded by what remains
-//! of it; a spent budget answers `holds: null` with source "not read in time" without touching the system, and the
-//! rule — not this reader — decides that no further claim is read.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -28,7 +7,7 @@ use std::time::{Instant, SystemTime};
 
 use serde_json::{json, Value};
 
-use super::git::{cached_registry, find_git_dir, git_common_dir, run_git_bounded_ex, GitRun};
+use super::git::{cached_registry, find_git_dir, git_common_dir, run_git_bounded_ex_with, GitRun};
 use super::{LiveFactContext, LiveReader};
 
 /// `state.read` ([`super::live_reader`]): the act's shared read clock is the call's, so the instant the first state.read
@@ -218,22 +197,22 @@ fn sha_like(subject: &str) -> bool {
 }
 
 /// Discovery and ancestry share the act's deadline, including across checkouts.
-fn git_before(at: &str, args: &[&str], deadline: Instant) -> GitRun {
+fn git_before(git_bin: Option<&Path>, at: &str, args: &[&str], deadline: Instant) -> GitRun {
     let secs = deadline.saturating_duration_since(Instant::now()).as_secs_f64();
     if secs <= 0.0 { return GitRun::OutOfTime; }
-    run_git_bounded_ex(at, args, secs)
+    run_git_bounded_ex_with(git_bin, at, args, secs)
 }
 
 /// A tracking ref can outlive its remote. Use the sole configured remote, or main's fetch remote
 /// (Git defaults to origin) when there are several. Never guess among forks or fall back to local main.
-fn main_tip(at: &str, deadline: Instant) -> Option<(String, String)> {
-    let GitRun::Exited(0, names) = git_before(at, &["remote"], deadline) else { return None };
+fn main_tip(git_bin: Option<&Path>, at: &str, deadline: Instant) -> Option<(String, String)> {
+    let GitRun::Exited(0, names) = git_before(git_bin, at, &["remote"], deadline) else { return None };
     let mut remotes = names.lines();
     let first = remotes.next()?;
     let remote = if remotes.next().is_none() {
         first.to_owned()
     } else {
-        let preferred = match git_before(at, &["config", "--get", "branch.main.remote"], deadline) {
+        let preferred = match git_before(git_bin, at, &["config", "--get", "branch.main.remote"], deadline) {
             GitRun::Exited(0, name) => name.trim_end().to_owned(),
             GitRun::Exited(1, _) => "origin".to_owned(),
             _ => return None,
@@ -244,7 +223,7 @@ fn main_tip(at: &str, deadline: Instant) -> Option<(String, String)> {
     // Pin the exact tracking ref: a tag or local branch named <remote>/main must not answer.
     let label = format!("{remote}/main");
     let full = format!("refs/remotes/{label}");
-    let GitRun::Exited(0, oid) = git_before(at, &["show-ref", "--verify", "--hash", &full], deadline) else { return None };
+    let GitRun::Exited(0, oid) = git_before(git_bin, at, &["show-ref", "--verify", "--hash", &full], deadline) else { return None };
     Some((oid.trim().to_owned(), label))
 }
 
@@ -295,8 +274,6 @@ fn checkouts(ctx: &LiveFactContext, paths: &[&str]) -> Vec<String> {
             }
             continue;
         }
-        // Every registered root that holds it (fleet-gen5 and its gate checkout both hold rust/crates/...): the git read
-        // asks each until one knows the subject.
         let rel = path.trim_start_matches("./");
         for (_, root) in roots.iter().filter(|(_, root)| Path::new(root).join(rel).exists()) {
             if let Some(c) = checkout_of(root) {
@@ -314,13 +291,14 @@ fn ancestor_holds_in(ctx: &LiveFactContext, places: &[String], subject: &str, re
         return holds(None, "git merge-base unreadable: no shared checkout for the call's cwd, and the claim names no path a registered checkout holds".into());
     }
     let cwd = ctx.scalars.cwd.as_deref().and_then(checkout_of);
+    let git_bin = ctx.git_bin.as_deref();
     for at in places {
         let target = match release {
             Some(sha) => Some((sha.to_owned(), sha.to_owned())),
-            None => main_tip(at, deadline),
+            None => main_tip(git_bin, at, deadline),
         };
         let Some((oid, rev)) = target else { continue };
-        let (hit, tag) = match git_before(at, &["merge-base", "--is-ancestor", subject, &oid], deadline) {
+        let (hit, tag) = match git_before(git_bin, at, &["merge-base", "--is-ancestor", subject, &oid], deadline) {
             GitRun::Exited(0, _) => (Some(true), "an ancestor"),
             GitRun::Exited(1, _) => (Some(false), "not an ancestor"),
             GitRun::OutOfTime => return holds(None, "not read in time".into()),
@@ -394,7 +372,7 @@ fn live_release(ctx: &LiveFactContext) -> Option<LiveRelease> {
 /// The physical package of this executable, not the release selected by the caller or a follow pointer.
 /// As in the front's phase.rs, packaged executables are under `<estate>/{releases,releases-staging}/<sha>/bin/`.
 fn running_release_root() -> Option<PathBuf> {
-    let exe = fs::canonicalize("/proc/self/exe").ok()?;
+    let exe = std::env::current_exe().and_then(fs::canonicalize).ok()?;
     let bin = exe.parent()?;
     let root = bin.parent()?;
     let channel = root.parent()?.file_name()?.to_str()?;
@@ -580,8 +558,6 @@ fn read_host_dts_fact_table(path: &Path) -> Result<Arc<String>, ()> {
     Ok(arc)
 }
 
-/// The ledger's `setting:<catalog>.json:<key>` rows are the release's wider settings catalog (gen3's catalogs, which
-/// the live fleet still reads); `setting_retired:` rows are keys that existed.
 fn setting_named(rows: &BTreeSet<String>, subject: &str) -> bool {
     rows.iter().any(|id| {
         ["setting:", "setting_retired:"].iter().any(|prefix| {
@@ -771,7 +747,7 @@ mod tests {
         assert!(!sha_like("abcdef"));
         assert!(!sha_like(&"a".repeat(41)));
         assert!(!sha_like("state-claim"));
-        assert!(!sha_like("task/13148"));
+        assert!(!sha_like("task/23148"));
     }
 
     fn ctx_at(cwd: &Path, release: Option<&Path>) -> LiveFactContext {
@@ -851,8 +827,7 @@ mod tests {
         let _ = fs::remove_dir_all(&repo);
     }
 
-    /// Live 12-09: a brief sent from a directory that is no checkout named `rust/crates/...` and a sha, and the read said
-    /// "no shared checkout for the call's cwd". The claim's own path names the registered checkout the read runs in.
+    /// The claim's own path names the registered checkout the read runs in.
     #[test]
     fn landed_reads_in_the_checkout_the_claims_paths_name() {
         let home = scratch("paths");

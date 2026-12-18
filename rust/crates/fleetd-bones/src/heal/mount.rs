@@ -1,15 +1,3 @@
-//! Self-healing's subscriptions and remedies (gen3 fleetd/bones/heal.py `mount`, `unmeasured_record`, `plan`/`proposal`,
-//! `pointers`): `unearned` opens unearned-check/<item> on the lead seat per unearned row (at most `heal.max_open`) and
-//! posts its evidence and act, `heal-post` posts the lead once more at its breach; `drift-bar` opens drift-bar/<test>@<window>
-//! for a test past `heal.drift_bar.fires` and `drift-bar-page` pages it; `unmeasured-record` keeps the not-measurable
-//! backlog on disk. Each runs when the labels or inject tail folds, as gen3's subscriptions run on its projection's fold.
-//!
-//! The presence reader, the keeper's judge logs and the land ledger resolve the measured checkout, which only duty 4
-//! names: `timer:kernel:deferred:heal` (heal/sources.rs) mounts them on the clock's first pass once `bind_measured`
-//! lands, and the projection reads presence through its fold's state. Not here: the `episodes` and `sessions`
-//! projections and the trunk keeper's escalation seat — a drift-bar owner falls back to the lead, as gen3 reads it
-//! with neither bound, and no proposal names a session. The store door is the caller's (`Door`); with none bound a
-//! rule's proposal asks the lead to read it.
 
 use super::sources::{self, Look};
 use super::{bar_owner, bar_window, describe, g, head, hm, judge, over_bar, BarOwner, Fold, HealSettings, Row, BAR, HOUR, PREFIX, UNMEASURED_FILE};
@@ -37,11 +25,8 @@ pub struct Door {
     pub dry: Dry,
 }
 
-/// gen3 `SETTLE`: what measurement ends a not-measurable entry.
 const SETTLE: &str = "a MEASURED `helped` or `ignored` label from calibrate (a `how: MEASURED` row for this rule), or a demotion; a rule that changes behaviour rather than text can only ever draw INFERRED labels, so the blind rows are the whisper rules whose effect calibrate cannot observe: an `act-did-not-name-the-rule` is a non-observation, never a verdict";
 const RECORD_DOC: &str = "rules the heal classifier cannot see (unmeasured(), never unearned()): a suspension of judgement, NOT a conviction. An entry leaves when the rule is measured, demoted, gone from the code, or its fires age out.";
-/// The jobs whose folds move the heal projection, plus presence's re-read event: the subscriptions re-evaluate when
-/// any of them changes (gen3's kernel marks them dirty on each source's fold and on `presence._publish`).
 const TAILS: [&str; 4] = [
     "timer:kernel:tail:labels",
     "timer:kernel:tail:inject",
@@ -81,7 +66,6 @@ struct Heal {
     tell: Tell,
     door: Door,
     opener: Opener,
-    /// Each unearned-check this mount opened: the seat it is on now and its text (gen3 keeps them in `ob.args`).
     posted: Mutex<BTreeMap<String, (Option<String>, String)>>,
     record: PathBuf,
 }
@@ -103,12 +87,10 @@ impl Heal {
         judge(&hold(&self.fold), now, &self.s).1
     }
 
-    /// gen3 `presence.generation` riding the edge-triggered keys: a re-read that moves a row in or out re-fires.
     fn generation(&self) -> u64 {
         hold(&self.fold).presence.as_ref().map_or(0, |p| p.generation())
     }
 
-    /// gen3 `record_crossing`: the blind rows' items, fires and starts; `clear` while a record is on disk and none is blind.
     fn record_key(&self, now: f64) -> Option<String> {
         let mut rows = self.blind(now);
         rows.sort_by(|a, b| a.item.cmp(&b.item));
@@ -119,8 +101,6 @@ impl Heal {
         self.record.exists().then(|| format!("clear|g{}", self.generation()))
     }
 
-    /// gen3 `unmeasured_record` + `record_fire`: one entry per blind rule, `first_seen` its counted record's start or a v2
-    /// record's earlier stamp; written whole when it changed. No obligation: a suspension is not a conviction.
     fn record_fire(&self, now: f64) -> Result<(), String> {
         let held = fleetd_infra::fs::read_no_follow(&self.record, RECORD_MAX_BYTES, false)
             .ok()
@@ -148,14 +128,12 @@ impl Heal {
             .map_err(|e| fail(e.to_string()))
     }
 
-    /// gen3 `crossing`: the open-able rows' items and the seat they go to.
     fn unearned_key(&self, now: f64) -> Option<String> {
         let rows = self.unearned(now);
         let items: Vec<&str> = rows.iter().take(self.s.max_open).map(|r| r.item.as_str()).collect();
         (!items.is_empty()).then(|| format!("{}\n{}", items.join("|"), said(&self.lead_seat())))
     }
 
-    /// gen3 `fire`: open each row's obligation once and post it; an open one whose seat changed moves to the new lead.
     fn unearned_fire(&self, at: std::time::SystemTime) -> Result<(), String> {
         let (now, seat) = (secs(at), self.lead_seat());
         let entries = (self.door.entries)();
@@ -189,13 +167,9 @@ impl Heal {
                 revisable: None,
                 inputs: tails(),
                 discharge: Box::new(move |at| {
-                    // gen3 `still`: the row still unearned keeps it open; PENDING keeps it open on a guess never;
-                    // `gone` discharges it as earned out, anything else as no longer unearned.
                     if judge(&hold(&fold), secs(at), &s).0.iter().any(|r| r.item == item) {
                         return Ok(None);
                     }
-                    // Read presence off the fold at discharge time: `timer:kernel:deferred:heal` binds it after
-                    // obligations may already be open (gen3's `still` reads the live `presence` object the same way).
                     let presence = hold(&fold).presence.clone();
                     let Some(presence) = &presence else {
                         return Ok(Some(format!("{item} no longer reads unearned (a real catch, a demotion, a narrowing, or its fires aged out)")));
@@ -229,13 +203,9 @@ impl Heal {
         let (rows, _) = over_bar(&hold(&self.fold), now, &self.s);
         let start = bar_window(now, self.s.drift_bar_window_days).0 as i64;
         let key = rows.iter().map(|r| format!("{}@{start}", r.item)).collect::<Vec<_>>().join("|");
-        // gen3's bar_crossing key carries presence.generation: an owner not yet read holds its row back a pass, and a
-        // re-read that moves it re-fires (the obligation id is per test per window, so a re-fire opens nothing twice).
         (!key.is_empty()).then(|| format!("{key}|g{}", self.generation()))
     }
 
-    /// gen3 `bar_fire`: one obligation per test per window, due at once; its breach is the page. The owner is the
-    /// test's declared seat (presence), else the lead; PENDING holds the row back a pass, never a guess.
     fn bar_fire(&self, at: std::time::SystemTime) -> Result<(), String> {
         let now = secs(at);
         let presence = hold(&self.fold).presence.clone();
@@ -247,7 +217,6 @@ impl Heal {
             if self.opener.held(&oid).is_some() {
                 continue;
             }
-            // gen3 `bar_owner`: declared owner, else (no episodes projection in gen5) the lead.
             let (owner, why_owner) = match bar_owner(&row.item, presence.as_deref()) {
                 BarOwner::Pending => continue, // its file is not read at the running commit yet: page the right seat next pass
                 BarOwner::Seat { seat, why } => (Some(seat), why),
@@ -283,7 +252,6 @@ impl Heal {
                 revisable: None,
                 inputs: Vec::new(),
                 discharge: Box::new(move |at| {
-                    // gen3 `still`: the window closing discharges; PENDING keeps it open; `gone` earns it out.
                     if secs(at) >= end {
                         return Ok(Some(format!("the drift-bar window closed at {}", hm(Some(end)))));
                     }
@@ -311,7 +279,6 @@ enum Which {
     Bar,
 }
 
-/// One subscription: fired once per new key, never on a pass whose key did not move (gen3 kernel `_evaluate`).
 struct Sub {
     heal: Arc<Heal>,
     which: Which,
@@ -378,14 +345,11 @@ pub fn mount(bones: &Bones, tell: Tell, lead: Lead, door: Door) -> Result<(), St
         let body = Box::new(Sub { heal: Arc::clone(&heal), which, key: None });
         bones.mount(&format!("timer:kernel:sub:{name}"), Mount { inputs: tails(), due_in: None, at_start: true, doc: doc.into(), body })?;
     }
-    // gen3 `Deferred("heal", ...)`: the checkout-bound sources — presence, keeper-logs, land-cost — mount on the
-    // clock's first pass once duty 4's `bind_measured` resolves the checkout (heal/sources.rs).
     let presence = sources::Presence::new();
     sources::mount_deferred(bones, presence, &heal.fold, &heal.s)?;
     Ok(())
 }
 
-/// gen3 `pointers`: where the lead reads why. With no `sessions` projection only a check names `cv touched`.
 fn pointers(row: &Row) -> String {
     if row.kind != "check" {
         return String::new();
@@ -401,7 +365,6 @@ fn id_of(e: &Value) -> String {
     e.get("id").map_or("None".into(), py_str)
 }
 
-/// gen3 `_lookup`: the entry `ident` names, else the ONE entry whose id starts with it (an inject line truncates ids).
 fn lookup<'a>(ident: &str, entries: Option<&'a Entries>) -> Option<&'a Value> {
     let entries = entries.filter(|e| !e.is_empty())?;
     entries.get(ident).or_else(|| {
@@ -414,7 +377,6 @@ fn argv(words: &[&str]) -> Vec<String> {
     words.iter().map(|w| w.to_string()).collect()
 }
 
-/// gen3 `plan()[0]`: the lead's next act for an item, every command held to the store door's dry check first.
 fn proposal(row: &Row, entries: Option<&Entries>, door: &Door) -> String {
     if row.item == "pinned-lane" {
         return pinned_plan(row, entries, door);
@@ -426,7 +388,6 @@ fn proposal(row: &Row, entries: Option<&Entries>, door: &Door) -> String {
     }
 }
 
-/// gen3 `_rule_plan`: an always-lane rule is demoted; a jit rule loses the cell that fired it most, if the door takes it.
 fn rule_plan(row: &Row, entries: Option<&Entries>, door: &Door) -> String {
     let ident = row.item.split_once(':').map_or("", |(_, b)| b);
     let Some(e) = lookup(ident, entries) else {
@@ -470,7 +431,6 @@ fn demote_plan(ident: &str, row: &Row, door: &Door) -> String {
     }
 }
 
-/// gen3 `_pinned_plan`: the pinned rules to unpin, most fires first, each the door accepts; the refused ones named.
 fn pinned_plan(row: &Row, entries: Option<&Entries>, door: &Door) -> String {
     let reason = "self-healing: no measured help";
     let (mut unpin, mut refused) = (Vec::new(), Vec::new());

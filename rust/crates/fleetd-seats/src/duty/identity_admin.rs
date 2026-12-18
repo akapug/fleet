@@ -1,9 +1,7 @@
 use super::*;
 
-/// gen3 `fleetd/seats/role.py` `REVOKE`, verbatim: what every refused/answered `seat role` and `seat grant` adds.
 const REVOKE_NOTE: &str = "  Ending a grant ends the key: `fleetc identity-revoke --name <seat> --dry-run` (then --confirm), and\n  `fleetd tick seat_keys --enrol-missing --apply` enrols a new key with its declared role.";
 
-/// gen3 `role.py` `ROLE_USAGE`: the declared roles and the policy key, from the catalogue.
 fn role_usage() -> String {
     format!(
         "usage: fleet seat role <seat> <role> [--apply | --dry-run] [--json]\n  Gives an enrolled seat every capability of a declared role (integrator, seat). A preview until --apply.\n  The caller holds {} (default identity.add).\n{REVOKE_NOTE}",
@@ -11,7 +9,6 @@ fn role_usage() -> String {
     )
 }
 
-/// gen3 `role.py` `GRANT_USAGE`, in catalogue order, excluding dedicated grant capabilities.
 fn grant_usage() -> String {
     let allowed: Vec<_> = crate::identity::store::promote::promotable_capabilities().collect();
     format!(
@@ -32,7 +29,6 @@ fn promotion_policy(duty: &SeatsDuty) -> Result<&'static str, crate::Error> {
     })
 }
 
-/// gen3 `role.py` `_preview`: the two plan lines, the apply that would do it, and nothing written.
 fn promotion_preview(seat: &str, plan: &Value, then: &str) -> Vec<String> {
     let enrolled = plan.get("enrolled_role").and_then(Value::as_str).filter(|s| !s.is_empty());
     let held = plan.get("held").and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_str).collect::<Vec<_>>()).unwrap_or_default();
@@ -49,10 +45,6 @@ fn promotion_preview(seat: &str, plan: &Value, then: &str) -> Vec<String> {
     lines
 }
 
-/// `fleet seat role <seat> <role> [--apply | --dry-run] [--json]` and `fleet seat grant <seat> <cap>[,<cap>] [--dry-run]
-/// [--json]` (gen3 `fleetd/seats/role.py` `serve_role`/`serve_grant` over `seatauth.promote`): widen an enrolled seat's
-/// grants in one journaled identity operation. `role` previews until `--apply`; `grant` applies unless `--dry-run`.
-/// The promotion key is the store's (`<verb>:<32 hex>`); this front reads `seats.promote_by` per call.
 pub(super) fn seat_promote(duty: &SeatsDuty, call: &Call<'_>, rest: &[String], which: &str) -> CliAnswer {
     use crate::identity::store::{promote, promote::Promoted, shared, Context};
     let role_verb = which == "role";
@@ -100,7 +92,6 @@ pub(super) fn seat_promote(duty: &SeatsDuty, call: &Call<'_>, rest: &[String], w
         return CliAnswer::refuse(1, format!("fleet seat {which}: the identity store would not open"));
     };
     let limits = *store.limits();
-    // A preview only reads (as gen3's `_transaction` dry-run does); a promotion is a write.
     let answer = if dry_run {
         store.read(|opened| promote::promote(opened, &context, &request, &limits))
     } else {
@@ -144,7 +135,7 @@ pub(super) fn seat_promote(duty: &SeatsDuty, call: &Call<'_>, rest: &[String], w
     }
 }
 
-pub(super) fn require_manage(duty: &SeatsDuty, call: &Call<'_>, label: &str, target: Option<&str>) -> Result<(), CliAnswer> {
+pub(crate) fn require_manage(duty: &SeatsDuty, call: &Call<'_>, label: &str, target: Option<&str>) -> Result<(), CliAnswer> {
     let actor = call.caller_text("name");
     if target.is_some() && actor == target { return Ok(()); }
     let held: BTreeSet<String> = call.caller.and_then(|c| c.get("capabilities")).and_then(Value::as_array)
@@ -156,8 +147,6 @@ pub(super) fn require_manage(duty: &SeatsDuty, call: &Call<'_>, label: &str, tar
     }
 }
 
-/// gen3 `_may_act` (`verbs.py:317-329`) for the `add` verb, with its exact refusal: a seat acts on itself and reads
-/// `Ok`; another seat's add needs `seats.manage`, which the deny policy can strike (then a fail-closed `Err`).
 pub(super) fn add_may_act(duty: &SeatsDuty, call: &Call<'_>, seat: &str) -> Option<CliAnswer> { may_act(duty, call, "add", seat) }
 
 fn deny_gate(global_dir: &Path) -> Result<identity::Deny, Refusal> {
@@ -171,11 +160,7 @@ fn may_manage(global_dir: &Path, held: &BTreeSet<String>) -> Result<bool, Refusa
     Ok(identity::effective(held, &deny_gate(global_dir)?).contains("seats.manage"))
 }
 
-/// Seat-add authority (gen3 `_may_act`, `verbs.py:317-329`) for a validated seat name and an attested caller row.
-/// Self, otherwise effective `seats.manage`. The seat register is neither read nor written.
 pub fn may_act_on_seat(global_dir: &Path, caller: Option<&Value>, seat: &str) -> Result<bool, Refusal> {
-    // gen3's `ctx.name` has already been through `recut.as_keeper` at the door (`ops.py:345`); gen5 makes no keeper
-    // rename, so the caller's name is compared as the front proved it, the same comparison `require_manage` makes.
     if caller.and_then(|c| c.get("name")).and_then(Value::as_str) == Some(seat) { return Ok(true); }
     let held: BTreeSet<String> = caller.and_then(|c| c.get("capabilities")).and_then(Value::as_array)
         .into_iter().flatten().filter_map(Value::as_str).map(str::to_owned).collect();
@@ -193,7 +178,6 @@ pub(super) fn may_act(duty: &SeatsDuty, call: &Call<'_>, verb: &str, seat: &str)
     }
 }
 
-/// gen3 `verbs.py` `key`'s usage, both forms, its keys read off the one table.
 fn key_usage() -> String {
     let names = key_names("|");
     format!("usage: fleet seat key <seat> [{names}] [--json]\n       fleet seat key <seat> {names} - type one named key into its pane")
@@ -202,17 +186,12 @@ fn key_usage() -> String {
 fn key_names(between: &str) -> String {
     crate::host::keys::KEYS.iter().map(|(name, _)| *name).collect::<Vec<_>>().join(between)
 }
-/// gen3 `verbs.py` `key --apply`: the mint is the seat_keys check's, never this verb's; the binary is named by its full
-/// path because it is not always on a seat's PATH.
 fn key_apply() -> String {
     let word = super::fleetd_word();
     format!("fleet seat key --apply: not in 0.1 as its own verb; `{word} tick seat_keys --enrol-missing --apply` mints and enrols a key for every catalog seat with no enrolled key, and `{word} tick seat_keys --seat <seat> --enrol-only --public-half FILE --apply` enrols an existing public key file")
 }
 const IDENTITY_STATUS_USAGE: &str = "usage: fleet seat identity-status [--json]";
 
-/// `seats.key_dir` as gen3 `verbs.py` `key` reads it: the flat settings.json word joined under the global dir when relative
-/// (absolute stands); ABSENT or a non-string reads the catalog default `keys`, EMPTY is "no key dir" (None). The same law
-/// as rename.rs `key_dir`, kept apart so this read-only verb shares no code with the rename's key-link step.
 fn seat_key_dir(global_dir: &Path) -> Result<Option<PathBuf>, String> {
     let doc = read_settings_map(global_dir)?;
     let dir = match doc.get("seats.key_dir") {
@@ -224,10 +203,6 @@ fn seat_key_dir(global_dir: &Path) -> Result<Option<PathBuf>, String> {
     Ok(Some(if dir.is_absolute() { dir.to_path_buf() } else { global_dir.join(dir) }))
 }
 
-/// `fleet seat identity-status [--json]` (gen3 `seatwords.py` `identity_status`): the enforcement mode and the caller's own
-/// proof, the name and capabilities its key proved. Read-only. The mode is the one `identity.stats` reports
-/// ([`identity::flat_enforcement_mode`]); gen5 makes no keeper rename (see [`add_may_act`]). With no proved caller it
-/// refuses, as gen3's door builds its caller only from an admitted identity.
 pub(super) fn seat_identity_status(duty: &SeatsDuty, call: &Call<'_>, rest: &[String]) -> Result<CliAnswer, Refusal> {
     let (words, flags) = match parse(rest, &["--json"]) {
         Scan::Help => return Ok(CliAnswer::refuse(2, IDENTITY_STATUS_USAGE.into())),
@@ -248,9 +223,6 @@ pub(super) fn seat_identity_status(duty: &SeatsDuty, call: &Call<'_>, rest: &[St
     Ok(CliAnswer::out(0, vec![format!("identity enforcement: {mode}"), format!("this process: enrolled as {shown} ({caps})")]))
 }
 
-/// `fleet seat key <seat> [--json]` (gen3 `verbs.py` `key`, the one-word form): whether a regular key file sits where a
-/// mint would put one, `<seats.key_dir>/<seat>.json` under the fleet global dir. A no-follow lstat only: symlinks are
-/// never followed, and the file is never opened, read or minted.
 fn seat_key_presence(duty: &SeatsDuty, seat: &str, as_json: bool) -> CliAnswer {
     let dir = match seat_key_dir(&duty.global_dir) {
         Ok(dir) => dir,
@@ -281,11 +253,6 @@ fn cursor_line(name: &str, before: &Looked, now: &Looked) -> Option<String> {
     })
 }
 
-/// `fleet seat key <seat> <key>` (gen3 `verbs.py:1137` `_type_key` over `fleetd/seats/keys.py`): type ONE named key into
-/// the seat's pane. The name is resolved to bytes here, so no command text carries a control byte. A turn-ending key
-/// (`esc`, `esc-esc`) is refused: it is typed only through the note door, so the seat reads that fleet typed it. A menu's
-/// cursor is moved by `up` and `down`, one row a call, and the answer names the row it is on ([`cursor_line`]). The
-/// one-word form is gen3's key-file existence read ([`seat_key_presence`]); `--apply` names the mint's own door.
 pub(super) fn seat_key(duty: &SeatsDuty, call: &Call<'_>, rest: &[String]) -> Result<CliAnswer, Refusal> {
     if asks_help(rest) { return Ok(refuse_lines(2, &key_usage())); }
     if rest.iter().any(|w| w == "--apply") { return Ok(CliAnswer::refuse(2, key_apply())); }
@@ -318,7 +285,7 @@ pub(super) fn seat_key(duty: &SeatsDuty, call: &Call<'_>, rest: &[String]) -> Re
     let questions = crate::cliprompt::guarding(&hs);
     let read = || if questions.is_empty() { Ok(String::new()) } else { host.tail(handle, crate::host::SUBMIT_TAIL_LINES).map_err(|e| e.to_string()) };
     let before = read().map(|screen| crate::cliprompt::cursor(&screen, &questions));
-    // An Enter takes the row the cursor is on, and grok's limit page, whose first row buys credits, marks none (12-15).
+    // An Enter takes the row the cursor is on, and grok's limit page, whose first row buys credits, marks none.
     if let ("enter", Ok(Some((question, Err(why))))) = (crate::host::keys::name_of(name).as_str(), &before) {
         return Ok(CliAnswer::refuse(1, format!("fleet seat key {seat} enter: its page asks {question:?} and the cursor's row is UNKNOWN ({why}), so what Enter would choose is unknown; nothing was typed. `up` or `down` moves the cursor and names its row; else a person answers in the pane")));
     }
@@ -390,8 +357,6 @@ impl SeatsDuty {
 }
 
 impl SeatsDuty {
-    /// Unauthenticated `identity.stats` (`seatauth.Gate.handlers`, `seatauth.py:349-357`): live enforcement mode,
-    /// process-local gate counters, and active enrolled seat count (`seat_id IS NOT NULL`).
     pub(super) fn identity_stats(&self) -> Result<Value, Refusal> {
         use crate::identity::store::{shared, Sql};
         let refused = |e: crate::identity::store::StoreError| e.detail.map_or_else(|| Refusal::new(e.code), |d| Refusal::with(e.code, d));

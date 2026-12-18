@@ -1,13 +1,3 @@
-//! The `fleetd/bones/goal.py` rust-alone tally slice (gen3 hotfix 414e514eb20e, duty 05-bones-timers):
-//! `_rust_alone_live_release`, `_rust_alone_board_on_live_release`, `_read_rust_alone_tally` and
-//! `_rust_alone_board_max_age_s`, as goalnative.rs carried them. The tally is what the cutover_flat stall sensor
-//! reads; the sensor itself is still owed, so this module is the measured half only.
-//!
-//! The release relation splits three ways (owner 11-30, cured 12-05): a board whose `main_sha` IS the live release
-//! sha is fresh at any age — the scoreboard follower rebuilds only on a release flip, so an unmoved release keeps
-//! an old, correct board; a board on an ANCESTOR of the live release is judged by
-//! `bones.goal.rust_alone_board_max_age_s` (default 21600); a board on a release the live one does not contain is
-//! UNKNOWN at any age. The comparison is against the LIVE RELEASE, never main's tip.
 
 use fleetd_infra::child::{bounded, QUIET_GIT};
 use fleetd_infra::fs::read_no_follow;
@@ -24,21 +14,16 @@ const RUST_ALONE_BOARD_MAX_AGE_S: i64 = 21600;
 /// Maximum JSON file size read for artifact manifests and rust-only scoreboards (16 MiB).
 const MAX_JSON_BYTES: u64 = 16 * 1024 * 1024;
 
-/// gen3 `run=subprocess.run` for the ancestry probe: argv as strings, the exit code, None when the run itself
-/// failed (gen3's `.ok()` — an unread ancestry, never green). The production seam is [`system_git`].
 pub type GitRun = dyn Fn(&[String]) -> Option<i32> + Send + Sync;
 
 const GIT_BOUND: Duration = Duration::from_secs(30);
 
-/// The word every native deferral carries (gen3 goalnative.rs `NOT_NATIVE`): a reader tells "not ported" from
-/// "read and failed" by it, and every caller reads it as UNKNOWN, never as a value.
 const NOT_NATIVE: &str = "op_not_native";
 
 fn not_native(what: &str) -> String {
     format!("NotNativeError: {NOT_NATIVE}: {what}")
 }
 
-/// The production seam: `git` through the shared bounded child runner at gen3's `RunOpts::new(30)`.
 pub fn system_git() -> impl Fn(&[String]) -> Option<i32> + Send + Sync {
     |argv: &[String]| {
         let (program, args) = argv.split_first()?;
@@ -51,12 +36,8 @@ pub fn system_git() -> impl Fn(&[String]) -> Option<i32> + Send + Sync {
     }
 }
 
-/// goal.py `_rust_alone_live_release(global_dir)`, moved to gen5 discovery (meta 37d4cb77): the basename of
-/// the `artifacts/fleet/gen5/live` symlink's target — the release the fleet is running. The gen3-era
-/// front/current links retired with the gen3 archive 12-12: no gen3 unit can still run, so no fallback
-/// to them is kept.
 fn live_release(global_dir: &Path) -> Option<String> {
-    if let Ok(target) = std::fs::read_link(global_dir.join("artifacts/fleet/gen5/live")) {
+    if let Ok(target) = std::fs::read_link(global_dir.join("artifacts/fleet/runtime/live")) {
         let t = target.to_string_lossy().into_owned();
         let t = t.trim_end_matches('/');
         let base = t.rsplit('/').next().unwrap_or("");
@@ -95,10 +76,8 @@ fn board_on_live_release(
     if !hex_sha(&live) {
         return Ok(None);
     }
-    // gen5's live link resolves inside `artifacts/fleet/gen5/releases/<sha>/` — the release dir the link
-    // itself names, so the manifest discovery follows the gen5 layout, never a hardcoded sibling.
     let manifest = global_dir
-        .join("artifacts/fleet/gen5/releases")
+        .join("artifacts/fleet/runtime/releases")
         .join(&live)
         .join("artifact-manifest.json");
     let home_repo = match read_no_follow(&manifest, MAX_JSON_BYTES, false) {
@@ -212,7 +191,6 @@ fn iso_epoch(at: &Value) -> Result<f64, String> {
         )));
     }
     let offset = (oh * 3600 + om * 60) * if rb[0] == b'-' { -1 } else { 1 };
-    // gu::timegm: the UTC fields as epoch seconds (fleetd_infra's civil conversion, as gen3's).
     let epoch = days_from_civil(y, mo, d) * 86_400 + h * 3600 + mi * 60 + se - offset;
     Ok(epoch as f64 + frac)
 }

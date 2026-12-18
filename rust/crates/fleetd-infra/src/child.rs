@@ -22,14 +22,7 @@ const POLL: Duration = Duration::from_millis(5);
 const ETXTBSY_RETRY_WAIT: Duration = Duration::from_millis(5);
 const ETXTBSY_RETRY_BUDGET: Duration = Duration::from_millis(500);
 
-/// Reaped children by program (batch 70, meta ACT (a) 9ceb9f9b, corrected by meta e03ab7ba719c): every bounded child
-/// counted under its argv[0] at the reap, so `fleet q clock --passes` can list them off the same clock as the passes.
-/// The bytes are the parent's own `/proc/self/io` rchar delta across `child.wait()`: the kernel charges a reaped
-/// child's reads to its parent at the reap (meta's childio.py, re-verified here: dd 50 MB → +52.5 MB after wait(),
-/// +0.0 before; /bin/cat is the trap — it copies via copy_file_range without read(), so it never moves rchar).
-/// The delta is noisy by every other thread reading in the same window, so the line says "about".
-/// `None` bytes when procfs cannot say (then the count stands alone).
-type ReapTally = (u64, Option<u64>);
+type ReapTally = (u64, Option<u64>, Option<u64>);
 static REAPED_CHILDREN: Mutex<Option<BTreeMap<(String, String), ReapTally>>> = Mutex::new(None);
 
 thread_local! {
@@ -167,45 +160,56 @@ fn take_pending_subcommand() -> Option<String> {
     PENDING_SUBCOMMAND.with(|cell| cell.borrow_mut().take())
 }
 
-/// Note one reaped child under its program name (argv[0]): one more reap, and the bytes the parent's io gained
-/// across the wait (None when procfs cannot say). The program is the caller's; the count and bytes are the kernel's.
-fn note_reaped_child(program: &str, subcommand: Option<&str>, bytes: Option<u64>) {
+fn note_reaped_child(program: &str, subcommand: Option<&str>, (read, write): (Option<u64>, Option<u64>)) {
     let mut guard = REAPED_CHILDREN.lock().unwrap_or_else(|e| e.into_inner());
     let map = guard.get_or_insert_with(BTreeMap::new);
     let key = (program.to_string(), subcommand.unwrap_or("").to_string());
-    let entry = map.entry(key).or_insert((0, None));
-    entry.0 += 1;
-    if let Some(b) = bytes { entry.1 = Some(entry.1.unwrap_or(0).saturating_add(b)); }
+    let (count, reads, writes) = map.entry(key).or_insert((0, Some(0), Some(0)));
+    *count += 1;
+    *reads = reads.zip(read).and_then(|(a, b)| a.checked_add(b));
+    *writes = writes.zip(write).and_then(|(a, b)| a.checked_add(b));
 }
 
-/// The reaped-children tally: (program, subcommand, reap count, bytes attributed across the waits, None when
-/// unmeasured), sorted by program then subcommand; empty before the first bounded child. The subcommand is "" when the
-/// child was spawned without a label (every non-git child, and any git child whose verb is not a known label).
-pub fn reaped_children() -> Vec<(String, String, u64, Option<u64>)> {
+/// Program, fixed subcommand (empty if absent), reap count, rchar, wchar, in program/subcommand order.
+pub type ReapedChild = (String, String, u64, Option<u64>, Option<u64>);
+
+/// Cumulative bounded children, sorted by program and label.
+pub fn reaped_children() -> Vec<ReapedChild> {
     match REAPED_CHILDREN.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
-        Some(map) => map.iter().map(|((p, s), (n, b))| (p.clone(), s.clone(), *n, *b)).collect(),
+        Some(map) => map.iter().map(|((p, s), (n, r, w))| (p.clone(), s.clone(), *n, *r, *w)).collect(),
         None => Vec::new(),
     }
 }
 
-/// The process's own rchar (`/proc/self/io`, summed over its threads), or None while procfs cannot say.
-fn process_rchar() -> Option<u64> {
-    std::fs::read_to_string("/proc/self/io").ok().and_then(|io| {
-        io.lines().find_map(|l| l.strip_prefix("rchar:").and_then(|v| v.trim().parse::<u64>().ok()))
-    })
+/// The runner is the sole waiter. Open immediately after spawn: on Linux the zombie's io
+/// file can become root-owned. The descriptor pins this proc entry, but read nothing until
+/// WNOWAIT confirms exit, even if poll reported an error. A missed open stays unknown.
+struct Reap {
+    program: String,
+    subcommand: Option<String>,
+    #[cfg(target_os = "linux")]
+    io: Option<std::fs::File>,
 }
 
-/// Reap `child` and give the bytes its reads added to the parent's io to `program`. The kernel charges a reaped
-/// child's reads to the parent at the reap, so the delta across `wait()` is the child's reads (plus noise from every
-/// other thread reading in the same window — the line says "about").
-fn wait_and_note(child: Child, program: &str, subcommand: Option<String>) -> io::Result<ExitStatus> {
-    let mut child = child;
-    let before = process_rchar();
-    let status = child.wait()?;
-    let after = process_rchar();
-    let delta = match (before, after) { (Some(a), Some(b)) => Some(b.saturating_sub(a)), _ => None };
-    note_reaped_child(program, subcommand.as_deref(), delta);
-    Ok(status)
+#[cfg(target_os = "linux")]
+fn exited_io(child: &mut Child, file: Option<std::fs::File>) -> (Option<u64>, Option<u64>) {
+    let Some(mut file) = file else { return (None, None); };
+    if !matches!(exited_unreaped(child), Ok(true)) { return (None, None); }
+    let mut text = String::new();
+    if file.read_to_string(&mut text).is_err() { return (None, None); }
+    (crate::proc::io_counter(&text, "rchar:"), crate::proc::io_counter(&text, "wchar:"))
+}
+
+impl Reap {
+    fn wait_and_note(self, mut child: Child) -> io::Result<ExitStatus> {
+        #[cfg(target_os = "linux")]
+        let counters = exited_io(&mut child, self.io);
+        #[cfg(not(target_os = "linux"))]
+        let counters = (None, None);
+        let status = child.wait()?;
+        note_reaped_child(&self.program, self.subcommand.as_deref(), counters);
+        Ok(status)
+    }
 }
 
 fn is_etxtbsy(err: &io::Error) -> bool { err.kind() == io::ErrorKind::ExecutableFileBusy || err.raw_os_error() == Some(libc::ETXTBSY) }
@@ -220,9 +224,6 @@ fn spawn_retry_until(cmd: &mut Command, deadline: Deadline) -> io::Result<Child>
     }
 }
 
-/// Global git options for git commands Fleet runs on its own behalf (gen3 `fleetd/gitident.py` `QUIET_GIT`,
-/// commit `330d198c8189`): suppresses `git maintenance run --auto` children, optional index writes, and
-/// index preload threads (`core.preloadIndex=false`). Cost only, never changes an answer.
 pub const QUIET_GIT: &[&str] = &["--no-optional-locks", "-c", "maintenance.auto=false", "-c", "gc.auto=0", "-c", "core.preloadIndex=false"];
 
 /// A bounded call's answer. `status` is None when the child or its pipes missed the deadline; then both streams are
@@ -248,17 +249,16 @@ pub fn bounded(cmd: &mut Command, stdin: Option<&[u8]>, timeout: Duration) -> io
 
 /// `bounded`, keeping at most `cap` bytes of each stream: past it the pipe is closed, as a reader that stops reading.
 ///
-/// No pre-exec hook: one makes std fork the whole caller, copying its page tables per call. In the hub's front (~0.7-0.9 GB
-/// RSS) that fork was 20-57 ms of every child's start, about 230 a minute (12-10 00:44Z sample), and 40 ms p50 of a git
-/// call in the suite_c retire replay (fab job_9ddc8786cb669bab67a22ae1, forked, vs job_c7b462b818e50cef00abf63a). So
-/// the child is not armed to die with the caller (`PR_SET_PDEATHSIG` is a pre-exec hook).
+/// No pre-exec hook: one makes std fork the whole caller, copying its page tables per call. In the hub's front
+/// (~0.7-0.9 GB RSS) that fork was 20-57 ms of every child's start, about 230 a minute, and 40 ms p50 of a git call
+/// in the suite_c retire replay (fab job_9ddc8786cb669bab67a22ae1, forked, vs job_c7b462b818e50cef00abf63a). So the
+/// child is not armed to die with the caller (`PR_SET_PDEATHSIG` is a pre-exec hook).
 ///
-/// The contract is narrower than the hook's, not equivalent to it. Before 12-10 a child died the moment its parent did,
-/// wherever it ran. Now a child is ended only by:
-/// - the deadline's group kill, while the caller lives to enforce it;
-/// - a front's stop and its reload's exit tail (`proc::end_children_except`, which walks process groups);
-/// - the unit's cgroup, which systemd kills whole when the unit stops or its main process dies
-///   (`KillMode=control-group`; a spawned child stays in its caller's cgroup).
+/// The contract is narrower than the hook's, not equivalent to it. Now a child is ended only by: - the deadline's
+/// group kill, while the caller lives to enforce it; - a front's stop and its reload's exit tail
+/// (`proc::end_children_except`, which walks process groups); - the unit's cgroup, which systemd kills whole when
+/// the unit stops or its main process dies (`KillMode=control-group`; a spawned child stays in its caller's
+/// cgroup).
 ///
 /// So an ordinary child does NOT die promptly with its parent when the caller runs outside a managed unit (a `fleet` or
 /// `fab` CLI killed mid-call leaves its child to run to its own end), or when a reload's exit tail runs out of time (a
@@ -273,6 +273,10 @@ pub fn capped(cmd: &mut Command, stdin: Option<&[u8]>, timeout: Duration, cap: u
     { use std::os::unix::process::CommandExt; cmd.process_group(0); }
     let retry_deadline = Deadline::after(ETXTBSY_RETRY_BUDGET).map_or(deadline, |d| if d.instant() < deadline.instant() { d } else { deadline });
     let child = spawn_retry_until(cmd, retry_deadline)?;
+    #[cfg(target_os = "linux")]
+    let pidfd = open_pidfd(child.id()); // Readiness gets the last available fd before accounting.
+    #[cfg(target_os = "linux")]
+    let io = std::fs::File::open(format!("/proc/{}/io", child.id())).ok();
     let (program, subcommand, batch) = if Path::new(cmd.get_program()).file_name() == Some(OsStr::new("git")) {
         let verb = git_subcommand_label(cmd);
         let start = git_started(verb.unwrap_or("other"));
@@ -280,12 +284,18 @@ pub fn capped(cmd: &mut Command, stdin: Option<&[u8]>, timeout: Duration, cap: u
     } else {
         (cmd.get_program().to_string_lossy().into_owned(), pending, None)
     };
+    let reap = Reap {
+        program,
+        subcommand,
+        #[cfg(target_os = "linux")]
+        io,
+    };
     let run = || {
         #[cfg(target_os = "linux")]
-        if let Ok(pidfd) = open_pidfd(child.id()) {
-            return capped_poll(child, pidfd, stdin, deadline, cap, program, subcommand);
+        if let Ok(pidfd) = pidfd {
+            return capped_poll(child, pidfd, stdin, deadline, cap, reap);
         }
-        capped_threads(child, stdin, deadline, cap, program, subcommand)
+        capped_threads(child, stdin, deadline, cap, reap)
     };
     let answer = run()?;
     if let (Some(start), Some(input)) = (batch, stdin) { note_batch(start, cmd, input, &answer); }
@@ -304,7 +314,7 @@ fn open_pidfd(pid: u32) -> io::Result<std::os::fd::OwnedFd> {
     Ok(unsafe { std::os::fd::OwnedFd::from_raw_fd(fd as libc::c_int) })
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 #[allow(unsafe_code)]
 fn set_nonblocking(fd: libc::c_int) -> io::Result<()> {
     // SAFETY: `fd` is an open descriptor owned by this call; F_GETFL takes no pointer.
@@ -319,7 +329,7 @@ fn set_nonblocking(fd: libc::c_int) -> io::Result<()> {
 /// Drain pipes, feed stdin, and wait for child exit in one poll(2) loop on Linux: zero helper threads,
 /// zero 5 ms polling sleeps, while keeping the leader unreaped until its pipes close or the deadline hits.
 #[cfg(target_os = "linux")]
-fn capped_poll(mut child: Child, pidfd: std::os::fd::OwnedFd, stdin: Option<&[u8]>, deadline: Deadline, cap: usize, program: String, subcommand: Option<String>) -> io::Result<Bounded> {
+fn capped_poll(mut child: Child, pidfd: std::os::fd::OwnedFd, stdin: Option<&[u8]>, deadline: Deadline, cap: usize, reap: Reap) -> io::Result<Bounded> {
     use std::os::fd::AsRawFd;
     let mut in_pipe = stdin.filter(|b| !b.is_empty()).and_then(|_| child.stdin.take());
     if in_pipe.is_none() { drop(child.stdin.take()); }
@@ -398,7 +408,7 @@ fn capped_poll(mut child: Child, pidfd: std::os::fd::OwnedFd, stdin: Option<&[u8
         stop(&mut child);
         return Ok(Bounded { status: None, out: Vec::new(), err: Vec::new() });
     }
-    let status = wait_and_note(child, &program, subcommand)?;
+    let status = reap.wait_and_note(child)?;
     Ok(Bounded { status: Some(status), out, err })
 }
 
@@ -419,7 +429,7 @@ fn drain_nonblocking<R: Read>(pipe: &mut Option<R>, dst: &mut Vec<u8>, cap: usiz
     }
 }
 
-fn capped_threads(mut child: Child, stdin: Option<&[u8]>, deadline: Deadline, cap: usize, program: String, subcommand: Option<String>) -> io::Result<Bounded> {
+fn capped_threads(mut child: Child, stdin: Option<&[u8]>, deadline: Deadline, cap: usize, reap: Reap) -> io::Result<Bounded> {
     // Written beside the reads, so input larger than the pipe never blocks the bound; dropped, it closes stdin.
     let feed = stdin.zip(child.stdin.take()).map(|(bytes, mut pipe)| {
         let bytes = bytes.to_vec();
@@ -440,7 +450,7 @@ fn capped_threads(mut child: Child, stdin: Option<&[u8]>, deadline: Deadline, ca
         std::thread::sleep(POLL.min(deadline.remaining()));
     }
     if !exited { stop(&mut child); return Ok(Bounded { status: None, out: Vec::new(), err: Vec::new() }); }
-    let status = wait_and_note(child, &program, subcommand)?;
+    let status = reap.wait_and_note(child)?;
     if let Some(feed) = feed { let _ = feed.join(); }
     Ok(Bounded { status: Some(status), out: out.join().unwrap_or_default(), err: err.join().unwrap_or_default() })
 }
@@ -456,14 +466,14 @@ fn drain<R: Read + Send + 'static>(pipe: Option<R>, cap: usize) -> JoinHandle<Ve
 /// Kill the child's whole group, then reap the leader.
 fn stop(child: &mut Child) { kill_group(child); let _ = child.kill(); let _ = child.wait(); }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn kill_group(child: &Child) { let _ = crate::isolation::kill_process_group(child.id()); }
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
 fn kill_group(_child: &Child) {}
 
 /// Whether the child has exited, leaving it unreaped (waitid WNOWAIT), so its pid still names its group.
 /// The caller must be the sole waiter for this child.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[allow(unsafe_code)]
 pub fn exited_unreaped(child: &mut Child) -> io::Result<bool> {
     let pid = libc::id_t::try_from(child.id()).map_err(|_| io::Error::other("child pid out of range"))?;
@@ -473,16 +483,20 @@ pub fn exited_unreaped(child: &mut Child) -> io::Result<bool> {
     if unsafe { libc::waitid(libc::P_PID, pid, &mut info, libc::WEXITED | libc::WNOHANG | libc::WNOWAIT) } != 0 {
         return Err(io::Error::last_os_error());
     }
+    #[cfg(target_os = "linux")]
     // SAFETY: waitid filled `info` (or left it zeroed under WNOHANG); si_pid reads the field it set for SIGCHLD.
-    Ok(unsafe { info.si_pid() } != 0)
+    let reported_pid = unsafe { info.si_pid() };
+    #[cfg(target_os = "macos")]
+    let reported_pid = info.si_pid;
+    Ok(reported_pid != 0)
 }
 
-#[cfg(not(target_os = "linux"))]
-fn exited_unreaped(child: &mut Child) -> io::Result<bool> { child.try_wait().map(|s| s.is_some()) }
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+pub fn exited_unreaped(child: &mut Child) -> io::Result<bool> { child.try_wait().map(|s| s.is_some()) }
 
 /// Take at most one buffer of diagnostic bytes from a child-owned stderr pipe without waiting for EOF.
 /// Consumes the read end; an empty pipe is a successful read of zero bytes even if a writer is still open.
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 pub fn take_available_stderr(mut pipe: std::process::ChildStderr, buf: &mut [u8]) -> io::Result<usize> {
     use std::os::fd::{AsFd, AsRawFd};
     set_nonblocking(pipe.as_fd().as_raw_fd())?;
@@ -507,6 +521,39 @@ mod tests {
         let mut cmd = Command::new("sh");
         cmd.arg("-c").arg(script);
         cmd
+    }
+
+    #[test]
+    fn running_child_has_no_sample_and_missing_totals_stay_unknown() {
+        let mut child = sh("read line").stdin(Stdio::piped()).spawn().unwrap();
+        let file = std::fs::File::open(format!("/proc/{}/io", child.id())).unwrap();
+        let running = exited_io(&mut child, Some(file));
+        drop(child.stdin.take());
+        child.wait().unwrap();
+        assert_eq!(running, (None, None));
+        let label = "test-incomplete-io";
+        for sample in [(Some(3), Some(0)), (None, Some(4)), (Some(7), Some(5))] {
+            note_reaped_child(label, None, sample);
+        }
+        let row = reaped_children().into_iter().find(|r| r.0 == label).unwrap();
+        assert_eq!((row.2, row.3, row.4), (3, None, Some(9)));
+    }
+
+    #[test]
+    fn threaded_fallback_samples_after_exit_before_wait() {
+        let child = sh("read line; printf %s \"$line\"")
+            .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+        let label = "test-threaded-io";
+        let reap = Reap {
+            program: label.into(), subcommand: None,
+            io: std::fs::File::open(format!("/proc/{}/io", child.id())).ok(),
+        };
+        let deadline = Deadline::after(Duration::from_secs(10)).unwrap();
+        let got = capped_threads(child, Some(b"hello\n"), deadline, 32, reap).unwrap();
+        assert_eq!(got.out, b"hello");
+        let row = reaped_children().into_iter().find(|r| r.0 == label).unwrap();
+        assert!(row.3.is_some_and(|r| r >= 6));
+        assert_eq!(row.4, Some(5));
     }
 
     /// The pid a test child wrote to `file`, waited for briefly (the child writes it as it starts).
@@ -619,9 +666,8 @@ mod tests {
         FORKS.with(std::cell::Cell::get)
     }
 
-    /// 12-10: every bounded child forked the whole caller (a pre-exec hook), 20-57 ms of each start in the hub's front at
-    /// about 230 a minute. A bounded child is spawned without a fork, answers whole, leads its own process group, and stays
-    /// in its caller's cgroup, so a unit's stop still ends it.
+    /// A bounded child is spawned without a fork, answers whole, leads its own process group, and stays in its caller's
+    /// cgroup, so a unit's stop still ends it.
     #[test]
     #[allow(unsafe_code)]
     fn a_bounded_child_never_forks_its_caller_and_stays_in_its_cgroup() {

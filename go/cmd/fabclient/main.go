@@ -1,5 +1,3 @@
-// Command fabclient is gen5's pure-Go fabd CLI (task/13604), built directly on the exact
-// gen3 fabd wire protocol shapes in go/fabclient (zero Python, zero gen3 bin/fabc).
 package main
 
 import (
@@ -17,8 +15,8 @@ import (
 	"strings"
 	"unicode"
 
-	"github.com/akapug/fleet-gen5/go/fabclient"
-	_ "github.com/akapug/fleet-gen5/go/internal/procs" // size this short-lived process before main
+	"github.com/akapug/fleet/go/fabclient"
+	_ "github.com/akapug/fleet/go/internal/procs" // size this short-lived process before main
 )
 
 const (
@@ -37,7 +35,6 @@ const (
 		"  --again JOB, --job-id ID, --steps FILE [--only NAME]..., --state NAME\n" +
 		"  --control main, --cache-results, --rerun-since REF"
 	jobUsage = "usage: fab job <get|list|log|cancel|wait|tail|top|artifacts|resize> [OPTIONS] [JOB_ID]"
-	// resizeUsage is gen3 cmd/fabc's: a running job's cores move between 1 and its ask, its wall is raised only.
 	resizeUsage = "usage: fab job resize JOB [--cores N] [--wall-min M]  (cores between 1 and the cores the job asked; " +
 		"the wall in minutes from its start, raised only)"
 	tailUsage = "usage: fab tail|logs [-n LINES] [-f|--follow] [--project P] [--client-root DIR] JOB_ID"
@@ -118,10 +115,6 @@ func exitForErr(err error) int {
 	return 1
 }
 
-// classifyTestErr matches gen3 cmd/fabc's cmdTest error lines: Unreachable prints the
-// "no answer from fabd ... outcome UNKNOWN, retry with --key <key>" hint (94), and
-// Refused prints "fab: REFUSED <CODE>: <detail> (key <key>)" (2) so staging/follow.go
-// detects refusals and distinguishes them from dropped submits.
 func classifyTestErr(err error, key string) int {
 	if code, ok := fabclient.SaidUnchanged(err); ok {
 		return code
@@ -244,8 +237,6 @@ func cmdTest(args []string) int {
 }
 
 func cmdTestRouted(args []string, onboard func() string) int {
-	// --patch beside --control or --push-qualification-json refuses before any other word is read, as gen3's cmd_test did
-	// (client.py: "the job would not run the patched tree"), whichever parser owns those two flags.
 	if name := fabclient.PatchConflict(args); name != "" {
 		fmt.Fprintf(os.Stderr, "fab: --patch conflicts with %s: the job would not run the patched tree; drop one\n", name)
 		return 1
@@ -306,7 +297,7 @@ func cmdTestRouted(args []string, onboard func() string) int {
 		command        []string
 		cargoWords     []string
 		lane           laneC    // --again, --steps, --only, --job-id, --control, --cache-results, --rerun-since, --state
-		optionWords    []string // each option word before `--`, in order: gen3's conflict checks read them (replay.go)
+		optionWords    []string
 	)
 	for i := 0; i < len(args); i++ {
 		a := args[i]
@@ -393,8 +384,6 @@ func cmdTestRouted(args []string, onboard func() string) int {
 			}
 			kind = v
 		case "--suite":
-			// The project's ci.suites entry the job runs (gen3 client.py:1812): its kind when none is named, and its argv
-			// when no command follows (fabd fills both).
 			v, ok := needVal(flagName)
 			if !ok {
 				return 1
@@ -413,14 +402,12 @@ func cmdTestRouted(args []string, onboard func() string) int {
 			}
 			coresMax = v
 		case "--exact":
-			// --exact WHY places the job all or nothing on its --cores N, the reason recorded (gen3 client.py:1839).
 			v, ok := needVal(flagName)
 			if !ok {
 				return 1
 			}
 			coresExact, exactNamed = v, true
 		case "--slots":
-			// No slots on fabd: --cores is the job's weight (gen3 client.py:1881). Accepted so a command line moves over.
 			if _, ok := needVal(flagName); !ok {
 				return 1
 			}
@@ -573,7 +560,6 @@ func cmdTestRouted(args []string, onboard func() string) int {
 			}
 			noSupersede = true
 		case "--independent-of-key":
-			// No key is shared unless asked for (gen3 client.py:1880): a legacy no-op.
 			if !needBool() {
 				return 1
 			}
@@ -646,8 +632,6 @@ func cmdTestRouted(args []string, onboard func() string) int {
 			}
 			fabSourceParts[flagName] = v
 		default:
-			// fab build with no -- is cargo build plus the words left over, which are cargo's own flags (gen3
-			// fabd/client.py cmd_test default_kind CARGO_BUILD).
 			if kind == "CARGO_BUILD" && (strings.HasPrefix(a, "-") || len(cargoWords) > 0) {
 				cargoWords = append(cargoWords, a)
 				continue
@@ -670,9 +654,6 @@ func cmdTestRouted(args []string, onboard func() string) int {
 		fmt.Fprintln(os.Stderr, msg)
 		return 1
 	}
-	// CARGO_BUILD is the build verb's word, never a job kind: the job is a BUILD (gen3 client.py:1969-1973), so fabd
-	// books and places it as one (a gen3 fabd refuses any other word: INVALID, kind must be one of TEST, BUILD, LAND).
-	// `fab build --again JOB` reruns JOB's own command (client.py: no cargo build is made up for a rerun).
 	if kind == "CARGO_BUILD" {
 		if len(command) == 0 && !lane.againNamed && !lane.stepsNamed {
 			command = append([]string{"cargo", "build"}, cargoWords...)
@@ -686,20 +667,16 @@ func cmdTestRouted(args []string, onboard func() string) int {
 		fmt.Fprintln(os.Stderr, "fab: --input-follow-outside is about an --input; name one")
 		return 1
 	}
-	// --fab-source[-repo|-commit|-tree] (gen3 computeoptions.take; the same check as fleetd-fab compute_options.rs:413-422,
-	// which Go cannot link): a partial triple refuses as gen3 did. Any source then refuses before a fabd call, since gen5
-	// fabd lays out no independent source (gen3 fabd/nodejob.py source_room) and would run the job without it.
 	if len(fabSourceParts) > 0 && (fabSourceParts["--fab-source-repo"] == "" ||
 		fabSourceParts["--fab-source-commit"] == "" || fabSourceParts["--fab-source-tree"] == "") {
 		fmt.Fprintln(os.Stderr, "fab: explicit --fab-source needs --fab-source-repo, --fab-source-commit and --fab-source-tree together")
 		return 1
 	}
 	if fabSource || len(fabSourceParts) > 0 {
-		fmt.Fprintln(os.Stderr, "fab: --fab-source: gen5 fabd lays out no independent source (gen3 fabd/nodejob.py source_room is"+
+		fmt.Fprintln(os.Stderr, "fab: --fab-source: current fabd lays out no independent source (prior fabd/nodejob.py source_room is"+
 			" not ported), so the job would run without it; nothing was sent")
 		return 1
 	}
-	// --p0 and --research name a priority class (gen3 client.py:1863-1865); fabd maps research to its research class.
 	named := 0
 	for _, chosen := range []bool{priorityNamed, p0, research} {
 		if chosen {
@@ -715,8 +692,6 @@ func cmdTestRouted(args []string, onboard func() string) int {
 	} else if research {
 		priority = "research"
 	}
-	// gen3 sent focus beside --plan's no-write preview (fabd/testoptions.py:178), and fabd's focused selection is not
-	// ported: refuse here, never run the whole suite under a focused ask.
 	if focus {
 		fmt.Fprintln(os.Stderr, "fab: --focus previews a native module selection beside --plan, and this fab serves neither the preview nor the selection; name the modules after -- instead. Nothing was submitted")
 		return 1
@@ -824,7 +799,6 @@ func cmdTestRouted(args []string, onboard func() string) int {
 	if repoID == "" {
 		repoID = b.Repo
 	}
-	// gen3 client.py: the carrier's policy and each port's caller listener are proven before anything is sent.
 	var carrier *fabclient.Carrier
 	if len(hubPorts) > 0 {
 		policy, err := fabclient.ReadHubPortPolicy(project)
@@ -1244,8 +1218,6 @@ func cmdTestRouted(args []string, onboard func() string) int {
 	}
 	code := fabclient.ExitFor(final)
 	delivered := len(artifacts) == 0 || !fabclient.Truthy(final["terminal"]) || fabclient.FetchArtifacts(b, projectID, jobID, say)
-	// The command's exit footer is the run's last line, after the artifact lines: a reader that binds the run to it
-	// (GT's sharded gate, gen3 landfast) finds it whatever the client's own exit says.
 	if footer := fabclient.ExitFooter(final); footer != "" {
 		if logged.Open {
 			footer = "\n" + footer
@@ -1282,14 +1254,9 @@ func cmdJob(args []string) int {
 		return 0
 	}
 	rest := args[1:]
-	// The verb is judged before its flags: the front hands this client every job call whose root gen3's probes miss
-	// (another seat's job, usually), writes included, and a verb it lacked once answered as its first flag
-	// ('fab: unknown flag "--cores"' for a resize fabd was never asked).
 	switch verb {
 	case "get", "list", "log", "cancel", "wait", "top", "artifacts", "resize":
 	case "reconcile":
-		// Gen5 op_job_reconcile runs a queue-wide placement pass, ignoring job and decision.
-		// Refuse before sending: even checking for a receipt afterwards would be too late.
 		const detail = "fab job reconcile is unavailable: fabd's job.reconcile runs a queue-wide placement pass and ignores the job and decision, so no per-job reconcile is served yet"
 		if len(rest) == 1 && isHelpWord(rest[0]) {
 			fmt.Println(jobUsage + "\n" + detail)
@@ -1633,7 +1600,6 @@ func cmdJob(args []string) int {
 		}
 		return 0
 	case "resize":
-		// gen3 cmd/fabc's resize: the node's line (fabd's said), and a wall asked of a fabd that drops it said, never "raised".
 		resize["project"], resize["job"] = project, positional[0]
 		reply, err := fabclient.CallRetrying(b, fabclient.Request{Op: "job.resize", Fields: resize}, "")
 		if err != nil {
@@ -1658,8 +1624,6 @@ func cmdJob(args []string) int {
 	}
 }
 
-// resizeFields is gen3 cmd/fabc's: --cores and --wall-min as job.resize's cores and wall_ms, one or both; --wall-min is
-// minutes, a decimal allowed as at submit, sent as whole milliseconds.
 func resizeFields(cores string, hasCores bool, wall string, hasWall bool) (map[string]any, error) {
 	if !hasCores && !hasWall {
 		return nil, errors.New(resizeUsage)
@@ -1685,8 +1649,6 @@ func resizeFields(cores string, hasCores bool, wall string, hasWall bool) (map[s
 	return fields, nil
 }
 
-// printNodeLogPages reads the node log from offset up to want bytes (want < 0 reads to eof),
-// looping across fabd's per-page cap (DEFAULT_LOG_PAGE_BYTES) as gen3 cmd/fabc/read.go:333-362 does.
 func printNodeLogPages(b *fabclient.Binding, project, jobID string, offset, want int64, out io.Writer) error {
 	for want != 0 {
 		reply, err := fabclient.JobLog(b, project, jobID, offset, want, true)

@@ -1,5 +1,3 @@
-//! `goalrearm` — Duty 2 `timer:pass:goal-rearm` (gen3 `fleetd/seats/goalrearm.py`).
-//!
 //! When a harness `/goal` is cleared by an API auth error (`goal_status` `met:true` followed by
 //! `"Goal cleared after an unrecoverable error..."`), and the seat is idle past `seats.goal_rearm_idle_s`,
 //! types `/goal <condition>` back into the seat's pane once per `(seat, session, clear_at)` latch in
@@ -13,7 +11,6 @@ use std::path::{Path, PathBuf};
 pub const SENDER: &str = "goal-rearm";
 pub const RECORD: &str = "goal-rearm.json";
 const CLEAR_PREFIX: &str = "Goal cleared after an unrecoverable error";
-/// Git's racy-clean window (gen3 `fleetd.stat_racy_s`, 2 s): a stat younger than this is never trusted for caching.
 const RACY_WINDOW_NS: i64 = 2_000_000_000;
 const MAX_SEEN_ENTRIES: usize = 2048;
 const MAX_DONE_ENTRIES: usize = 4096;
@@ -153,14 +150,12 @@ fn collapse_ws(s: &str) -> String {
     s.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-/// Strip ASCII control characters (`< 32` or `127`) from a goal condition (gen3 `goalrearm.py:229`).
 pub fn sanitize_condition(condition: &str) -> Option<String> {
     let clean: String = condition.chars().filter(|&c| (c as u32) >= 32 && (c as u32) != 127).collect();
     let trimmed = clean.trim();
     (!trimmed.is_empty()).then(|| trimmed.to_owned())
 }
 
-/// Parse the newest goal end in transcript tail lines (gen3 `goalrearm.py:41-78`).
 pub fn cleared_goal(lines: &[&str]) -> Option<ClearedGoal> {
     let mut goal: Option<(String, String)> = None;
     let mut met: Option<(String, String)> = None;

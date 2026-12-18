@@ -1,50 +1,12 @@
-//! Loose threads: an anomaly stays open, aged and owned until a reading closes it (`fleet q threads`). Gen3
-//! rust/crates/fleetd-bones/src/threads.rs (edbc1853e4, 12-02), with hotfix 408f7b6d7626 (12-04): every thread names the
-//! reading that closes it ([`closes_on`], stamped on each row as `closes_on`, on the page and in the listing), and
-//! `fleet q threads`, the command every loose-thread page names, answers on the front that serves the page.
+//! Loose threads: an anomaly stays open, aged and owned until a reading closes it (`fleet q threads`).
 //!
-//! Owner, 2026-12-02: "imbue an actual constant sense of curiousity about 'flakes' 'UNKNOWN' sensors ... the classes of
-//! things that just get ignored in a flood of urgent priorities". A seat's head is wiped at every fold; this record is the
-//! head that is not.
-//!
-//! RECORDS ONLY, ONE COMPUTER. Threads are computed from records other owners already write:
-//! - board (`bones.threads.board`): the board's data.json (`bones.threads.board_path`): a row reading UNKNOWN, or measured
-//!   longer ago than `bones.threads.board_stale_s`, is a thread `board:<row key>`; a board whose data.json is older than
-//!   `bones.threads.board_data_stale_s` is one thread, `board:data`. The row reading a fresh value closes it.
-//! - flakes (`bones.threads.flakes`): a red that passed on a rerun at the same sha, from the trunk keeper's record and its
-//!   flakes.jsonl FLAKED rows past a byte cursor, keyed `flake:<test id>@<sha12>`; a commit on main naming the test closes it.
-//!   Where the record carries `flakes.thread_commits` (the keeper's `tasks.trunk_keeper.flake_thread_commits`, written by
-//!   fleetd-gates keeper/flakes.rs), only a test red ALONE at that many distinct commits keeps that key ([`FlakeIndex`]); a
-//!   red in a part that was green alone (the keeper's `flakes.contention`, keyed by the colliding modules) and a red-alone
-//!   test below the bar file under one [`CONTENTION`] thread, open while the keeper's window holds a sighting of it,
-//!   closed (`quiet`) when it holds none, reopened by the next; an open per-test thread the record now files elsewhere is
-//!   folded into that thread each look ([`fold`]). gen3 4e405cd69925, 12-05: 238 of 261 open flake threads were one
-//!   contention event filed once per test per commit, and the 3 tests red alone at 2+ commits drowned.
-//! - cures (`bones.threads.cures`): a commit on main saying `cures <board row key>`; once the live release carries it and
-//!   `bones.threads.cure_settle_s` has passed, a row still reading what it read before is `cure:<row key>@<sha12>`.
-//! - verbs (`bones.threads.verbs`): the score board follower's ratchet state: a smoke verb that flapped
-//!   `bones.threads.flap_changes` times is `verb:<verb>`; its last `bones.threads.flap_settle_runs` all ok close it.
+//! A seat's head is wiped at every fold; this record is the head that is not.
 //!
 //! A source that cannot be read is itself a thread, `unread:<source>`, closed by its next read. A NOTE NEVER CLOSES A
 //! THREAD: a thread closes only on a reading, recorded in `closed_by`. ONE ROW PER THREAD in one jsonl
 //! (`bones.threads.path`), rewritten whole each look, cursors beside it in `<path>.state.json`. ONE MENTION: an open owned
 //! thread older than `bones.threads.age_bar_s` is delivered to its owner once (key `loose-thread:<key>`), at most
 //! `bones.threads.mentions_per_look` a look; UNOWNED threads are flagged in the listing, never paged.
-//!
-//! THE CURSOR IS A SPEED, NOT A FENCE (gen3 lane/ds41f-thread-strand-1206, 12-06, task/13534). An open
-//! `flake:<test>@<sha12>` names the commit it was red at, so the commits that can cure it are bounded: its own
-//! sha..tip. A look reads that range for each open per-test flake whose sha is not the tip, at most
-//! bones.threads.git_first_n commits a row, and a commit in it naming the test closes the row even when the trunk
-//! cursor ran past that commit before the row was written (12-05: four rows on the live record, their cure already an
-//! ancestor of the cursor, read `cursor..main` as empty for ever and nothing could close them). Widening the matcher
-//! was measured and refused: a bare `test_a` names 689 commits, `test_c` 112. A row whose curing commit never landed
-//! stays open: the range is bounded by what landed after its own red, never by the whole trunk.
-//!
-//! The look runs on the bones clock as the `threads` projection ([`mount`]) every `bones.threads.look_s`, gen3's cadence:
-//! its readings are time (the age bar, a board row's staleness), and the board it reads is rewritten every 20 s, so a
-//! look on each rewrite would cost fifteen times gen3's; `fleet q threads [--json] [--owner SEAT]
-//! [--all]` reads the record it writes. The git-fed sources (flakes, cures) read the measured checkout the trunk keeper
-//! judges ([`Place`]); a front that binds none reads flakes as unread, naming why, as gen3 does.
 
 use fleetd_infra::json::truthy_opt;
 use fleetd_infra::time::pk_span;
@@ -76,7 +38,6 @@ fn is_live(source: &str, key: &str) -> bool {
 /// The keyed delivery's prefix: `loose-thread:<thread key>`.
 pub const MENTION_PREFIX: &str = "loose-thread:";
 
-/// gen3's shipped catalog defaults for the organ's settings, read where the state root's flat settings name none.
 pub const DEFAULTS: [(&str, &str); 22] = [
     ("bones.threads.look_s", "300"),
     ("bones.threads.path", "\"{global}/.state/loose-threads.jsonl\""),
@@ -88,7 +49,7 @@ pub const DEFAULTS: [(&str, &str); 22] = [
     ("bones.threads.board_stale_s", "21600"),
     ("bones.threads.board_data_stale_s", "600"),
     ("bones.threads.ratchet_path", "\"{global}/.state/scoreboard-follow/ratchet-state.json\""),
-    ("bones.threads.release_link", "\"{global}/artifacts/fleet/gen5/live\""),
+    ("bones.threads.release_link", "\"{global}/artifacts/fleet/runtime/live\""),
     ("bones.threads.flap_changes", "3"),
     ("bones.threads.flap_settle_runs", "5"),
     ("bones.threads.cure_settle_s", "3600"),
@@ -109,7 +70,6 @@ pub type Closes = BTreeMap<String, Value>;
 /// A commit on main: (sha, commit time, message).
 pub type Commit = (String, f64, String);
 
-/// `setting(key)` -> its value: the flat settings', else gen3's default.
 pub type SettingFn = Arc<dyn Fn(&str) -> Option<Value> + Send + Sync>;
 /// Where the git-fed sources read, or why none is bound.
 pub type WhereFn = Arc<dyn Fn() -> Result<Place, String> + Send + Sync>;
@@ -427,7 +387,6 @@ pub fn board_values(doc: &Value) -> BTreeMap<String, Value> {
     out
 }
 
-/// A FLAKED row's stamp, read as gen3 pk.strict_ts_epoch reads it (the one keeper, fleetd_infra::time).
 fn iso(ts: Option<&Value>) -> Option<f64> {
     ts.and_then(Value::as_str).and_then(fleetd_infra::time::strict_ts_epoch)
 }
@@ -537,8 +496,6 @@ fn add_entry(row: &mut Map<String, Value>, field: &str, entry: &str) {
     }
 }
 
-/// What the keeper's record says a flake files under (land/keeper_flakes.py). None for a record that carries no
-/// `flakes.thread_commits` (written before it): its flakes keep the per-test-per-commit key.
 pub struct FlakeIndex {
     /// A test red alone at this many distinct commits or more is its own thread at each (the keeper's setting).
     pub thread_commits: usize,
@@ -671,14 +628,13 @@ pub fn flake_readings(
     Ok((seen, live))
 }
 
-/// Folds each open per-test flake thread that `ix` files elsewhere into that thread, and returns how many it folded:
-/// a red in a part that was green alone into its contention thread (the keeper's key, else its module's), a red-alone
-/// test below `thread_commits` into its module's. The folded row closes (`{kind: folded, into}`) and the thread it
-/// joined lists it in `folded` and its flake id in `flakes` or `alone`, so a revert can reopen each by name. A thread
-/// the fold makes takes the earliest first_seen and any mention already made of what it holds (no second page), and
-/// closes as quiet in the same look when the keeper's window holds no sighting of it. Idempotent: a folded row is
-/// closed, so the next look finds nothing to fold. 12-05: 238 of 261 open flake threads were one contention event filed
-/// once per test per commit.
+/// Folds each open per-test flake thread that `ix` files elsewhere into that thread, and returns how many it
+/// folded: a red in a part that was green alone into its contention thread (the keeper's key, else its module's), a
+/// red-alone test below `thread_commits` into its module's. The folded row closes (`{kind: folded, into}`) and the
+/// thread it joined lists it in `folded` and its flake id in `flakes` or `alone`, so a revert can reopen each by
+/// name. A thread the fold makes takes the earliest first_seen and any mention already made of what it holds (no
+/// second page), and closes as quiet in the same look when the keeper's window holds no sighting of it. Idempotent:
+/// a folded row is closed, so the next look finds nothing to fold.
 pub fn fold(rows: &mut Rows, ix: &FlakeIndex, now: f64) -> usize {
     let keys: Vec<String> = open_of(rows, "flakes").map(|(k, _)| k.clone()).filter(|k| k.starts_with("flake:")).collect();
     let mut folded = 0;
@@ -741,9 +697,6 @@ pub fn test_names(test: &str) -> BTreeSet<String> {
     out
 }
 
-/// The test file a unittest id sits in, as a path from the repo root: `tests.fleetd.test_a.Case.test_one` ->
-/// `tests/fleetd/test_a.py`. The segments before the first upper-case one are the module; a module-level id is its own.
-/// Read only to scope a commit search to the one file that holds the test, never to find the test itself.
 pub fn test_file(test: &str) -> Option<String> {
     let parts: Vec<&str> = test.split('.').collect();
     let n = parts.iter().position(|p| p.chars().next().is_some_and(char::is_uppercase)).unwrap_or(parts.len());
@@ -753,12 +706,7 @@ pub fn test_file(test: &str) -> Option<String> {
     Some(format!("{}.py", parts[..n].join("/")))
 }
 
-/// The commits in `since..tip` whose message names `test`: its full id, Class.method, or -- only when the search is
-/// scoped to the test's own file ([`test_file`]) -- its bare function name. A bare `test_a` names 689 commits on the
-/// whole trunk; a bare name inside the one file that holds it names only the commits that edited that file and called
-/// the test, which measured 0-1 commits each over gen3's whole history. No `-n`: the range (`since..tip`, `since` the
-/// row's own red sha) and the per-row cursor that keeps later looks to the new commits are what bound the walk, so a
-/// cure older than the newest window is still found. Oldest first.
+/// The commits in `since..tip` whose message names `test`: its full id, Class.method, or -- only when the search is scoped to the test's own file ([`test_file`]) -- its bare function name.
 fn stranded_commits(git: &GitFn, repo: &Path, since: &str, tip: &str, test: &str) -> Result<Vec<Commit>, String> {
     let fmt = "--format=%H%x1f%ct%x1f%B%x1e";
     let range = format!("{since}..{tip}");
@@ -871,8 +819,6 @@ fn word_at(t: &[char], i: usize, word: &str) -> Option<usize> {
     Some(i + w.len())
 }
 
-/// The cure pattern matched at `i` (case-insensitive), tried in the order gen3's regex engine tries it (optional words
-/// `the`, `board`, `row` taken first, a backticked key, the key as short as it can be) -> (key, match end).
 fn cure_at(t: &[char], i: usize) -> Option<(String, usize)> {
     if i > 0 && is_word(t[i - 1]) == is_word(t[i]) {
         return None;
@@ -1163,12 +1109,10 @@ fn is_hex40(t: &str) -> bool {
     t.len() == 40 && t.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
-/// The organ's settings over a state root's flat settings: the flat value, else gen3's default ([`DEFAULTS`]).
 pub fn settings_from(values: Map<String, Value>) -> SettingFn {
     Arc::new(move |key: &str| values.get(key).cloned().or_else(|| default_of(key)))
 }
 
-/// gen3's shipped default for one of the organ's keys ([`DEFAULTS`]).
 fn default_of(key: &str) -> Option<Value> {
     DEFAULTS.iter().find(|(k, _)| *k == key).and_then(|(_, raw)| fleetd_infra::json::decode::<Value>(raw.as_bytes()).ok())
 }
@@ -1251,8 +1195,6 @@ impl Looker {
             .filter(|c| truthy_opt(Some(c)))
             .map(py_str)
             .filter(|c| !c.is_empty() && !c.starts_with('-'));
-        // The tip is rev-parsed before this, so a look with no new commit still hands back the tip the stranded probe
-        // reads `<row sha>..<tip>` from (task/13534): the cursor is a speed, not a fence.
         if cursor.as_deref() == Some(tip.as_str()) {
             return Ok((Vec::new(), tip));
         }
@@ -1278,12 +1220,6 @@ impl Looker {
         Ok((got, tip))
     }
 
-    /// Closes the open per-test flake rows a commit that landed BEFORE the cursor names (task/13534). The cursor range
-    /// above only ever sees commits newer than the cursor, so a row written after its cure had already gone by could
-    /// never close. Each row carries the sha it was red at, so the cure is bounded: `<row sha>..<tip>`, scoped to the
-    /// test's own file, searched for its full id, Class.method or bare name. Each row's `flake_probe` cursor keeps later
-    /// looks to the commits new since the last look, so the walk is paid once per row, not every look. A row whose
-    /// curing commit never landed stays open. `tip` empty (no git or no checkout) closes nothing.
     fn stranded(&self, state: &mut Map<String, Value>, rows: &Rows, tip: &str) -> Result<Closes, String> {
         let mut closes = Closes::new();
         if tip.is_empty() {
@@ -1570,9 +1506,6 @@ impl Looker {
     }
 }
 
-/// The page a loose thread's owner is delivered once: what is open, whose and why, the reading that closes it (gen3
-/// 408f7b6d7626: a page that said only "a reading" left its owner nothing to do but note it, and a note never closes),
-/// and the read that lists the owner's open threads.
 pub fn page(key: &str, row: &Map<String, Value>, now: f64) -> String {
     let first = row.get("first_seen").and_then(number).unwrap_or(now);
     format!(
@@ -1730,9 +1663,6 @@ impl Body for Threads {
 /// `deliver` (duty 9's DM lane). `place` and `git` feed the flakes and cures sources; a front that binds none reads
 /// flakes as unread, naming why.
 pub fn mount(bones: &Bones, deliver: Option<DeliverFn>, place: Option<WhereFn>, git: Option<GitFn>) -> Result<(), String> {
-    // Each key is read from settings.json when the look asks for it, never once at start: gen3's resident reads the
-    // fleet settings per key (fleetd-bin main.rs `threads_source`, cli_q.rs `release_setting_key`), so a change takes at
-    // the next look and the next `fleet q threads`.
     let root = bones.state_root().to_path_buf();
     let setting: SettingFn =
         Arc::new(move |key: &str| crate::settings::file_values(&root).remove(key).or_else(|| default_of(key)));
@@ -1760,12 +1690,12 @@ mod hardening_tests {
     #[test]
     fn a_flake_keys_cure_is_bounded_and_file_scoped() {
         // The test file an id sits in, so a bare fn name can be searched inside it alone.
-        assert_eq!(test_file("tests.fleetd.test_a.Case.test_one").as_deref(), Some("tests/fleetd/test_a.py"));
+        assert_eq!(test_file("tests.sample.test_a.Case.test_one").as_deref(), Some("tests/sample/test_a.py"));
         assert_eq!(test_file("tests.fabd.test_b").as_deref(), Some("tests/fabd/test_b.py"));
         assert_eq!(test_file("single"), None);
         // The strong names a commit may use anywhere.
-        let names = test_names("tests.fleetd.test_a.Case.test_one");
-        assert!(names.contains("tests.fleetd.test_a.Case.test_one"));
+        let names = test_names("tests.sample.test_a.Case.test_one");
+        assert!(names.contains("tests.sample.test_a.Case.test_one"));
         assert!(names.contains("Case.test_one"));
         assert!(!names.contains("test_one"), "the bare fn is added only inside the test's file, by stranded_commits");
     }

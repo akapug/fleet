@@ -5,7 +5,7 @@
 use super::{clock_day_hm, compact_text, format_span, parse_ts_epoch, row_owner};
 use fleetd_infra::time::pk_span;
 use fleetd_infra::crypto::sha256_hex;
-use fleetd_infra::fs::{replace_atomic, LockGuard, ReplaceOptions};
+use fleetd_infra::fs::{read_regular, replace_atomic, LockGuard, ReplaceOptions};
 use fleetd_infra::json;
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, BTreeSet};
@@ -64,7 +64,7 @@ pub fn reserve_boot_try(
         Duration::from_millis(10),
     )
     .map_err(|e| format!("lock: {e}"))?;
-    let mut doc: Value = match std::fs::read(record_path) {
+    let mut doc: Value = match read_regular(record_path) {
         Ok(b) => json::decode(&b).map_err(|e| format!("decode: {e}"))?,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => json!({"v": 1}),
         Err(e) => return Err(format!("read: {e}")),
@@ -114,7 +114,6 @@ pub fn memory_ceilings(words: &[&str]) -> BTreeMap<String, u64> {
     for word in words {
         let Some((name, val)) = word.split_once('=') else { continue };
         let name = name.trim();
-        // seatmem.py:111 `int(value)`: Python's grammar, so `1_0` is 10 and `1.5` skips.
         let Some(mb) = py_int(val).filter(|mb| *mb > 0) else { continue };
         let mb = mb as u64;
         if !name.is_empty() {
@@ -166,9 +165,6 @@ pub fn memory_kb_from_status(status_text: &str) -> Option<u64> {
     rss.map(|r| r + swap)
 }
 
-/// `fleet q seat-memory` (gen3 fleetd/bones/seatmem.py `init`/`apply`/`query` :358-385): the newest `seat.memory` row of each
-/// seat, and, past gen3 (divergence `seat-memory-query-reads-its-record-after-a-restart`), `now`: the memory bound's last
-/// pass over the seats it read over their ceiling, each with the reason that pass did not relaunch it.
 #[derive(Clone, Debug, Default)]
 pub struct SeatMemState {
     pub seats: BTreeMap<String, (f64, Value)>,
@@ -436,7 +432,6 @@ impl ValueCounts {
 #[derive(Clone, Debug, Default)]
 pub struct DeclaredPrice {
     pub price_month: Option<f64>,
-    /// The price as gen3's `str(amount)` prints it (`200` for an integer, `200.0` for a float).
     pub price_text: Option<String>,
     pub plan: Option<String>,
     pub vendor: Option<String>,
@@ -451,7 +446,6 @@ pub struct SeatValueState {
     pub lands: BTreeMap<String, Value>,
     pub attribution: BTreeMap<String, Value>,
     pub prices: BTreeMap<String, DeclaredPrice>,
-    /// seatvalue.py:139-142: one declared account per (vendor, plan); a plan two accounts share is `None`.
     pub plan_prices: BTreeMap<(String, String), Option<DeclaredPrice>>,
     pub profiles: BTreeMap<String, BTreeMap<ProfileKey, i64>>,
     pub land_profiles: BTreeMap<String, (String, ProfileKey)>,
@@ -459,7 +453,6 @@ pub struct SeatValueState {
     pub mood: BTreeMap<String, (f64, String, Option<String>)>,
     pub gaps: BTreeMap<String, String>,
     pub review_why: Option<String>,
-    /// seatvalue.py:153-158 `reviews`: the proof-aware owner's per-seat snapshot, `None` until it binds.
     pub reviews: Option<BTreeMap<String, serde_json::Map<String, Value>>>,
 }
 
@@ -505,7 +498,6 @@ impl SeatValueState {
         let seat = recorded_seat.or(inferred_seat).map(str::to_string);
         let mut guessed = identity.and_then(|i| i.get("inferred").and_then(Value::as_bool)) == Some(true);
         let can_enrich = inferred_seat.is_some_and(|s| recorded_seat.is_none() || recorded_seat == Some(s));
-        // seatvalue.py:72-76 walks "seat" first: an inferred seat filling an absent recorded one is a guess too.
         if can_enrich && recorded_seat.is_none() && inferred_seat.is_some_and(|s| !s.is_empty()) {
             guessed = true;
         }
@@ -539,7 +531,6 @@ impl SeatValueState {
         match ev_type {
             "land.cost" => {
                 if let Some(sha) = data.get("sha").and_then(Value::as_str) {
-                    // seatvalue.py:87-89: `dict(data, at=ev.at)`.
                     let mut row = data.clone();
                     if let Some(m) = row.as_object_mut() {
                         m.insert("at".into(), json!(ev_at));
@@ -549,8 +540,6 @@ impl SeatValueState {
                 }
             }
             "land.pushed" => {
-                // seatvalue.py:90-104: only this move's exact tip may supply its fallback seat, from a single valid
-                // Fleet-Seat trailer; recorded identity keeps precedence (fold_land).
                 if let Some(sha) = data.get("new").and_then(Value::as_str) {
                     for commit in data.get("commits").and_then(Value::as_array).into_iter().flatten() {
                         if commit.get("sha").and_then(Value::as_str) != Some(sha) {
@@ -572,8 +561,6 @@ impl SeatValueState {
                 }
             }
             "seat.value_prices" => {
-                // seatvalue.py:131-140: the declared inventory replaces the last; a (vendor, plan) two accounts share is
-                // no price at all, never an arbitrary pick.
                 let accounts = data.get("accounts").and_then(Value::as_object);
                 self.prices = BTreeMap::new();
                 self.plan_prices = BTreeMap::new();
@@ -599,7 +586,6 @@ impl SeatValueState {
                 }
             }
             "review.findings" => {
-                // seatvalue.py:149-157: the proof-aware owner's snapshot replaces the last; nothing accumulates.
                 if let Some(seats) = data.get("seats").and_then(Value::as_object) {
                     self.reviews = Some(seats.iter().map(|(k, v)| (k.clone(), v.as_object().cloned().unwrap_or_default())).collect());
                     self.review_why = data.get("why").and_then(Value::as_str).map(str::to_owned);
@@ -691,7 +677,6 @@ impl SeatValueState {
     }
 
     pub fn query(&self, seat_filter: Option<&str>, now: f64) -> Vec<String> {
-        // seatvalue.py:163-232 `document` + `query`.
         let mut lines = vec![
             "seat-value: observed resident facts; gaps can undercount; closed rows are native task rows only; UNKNOWN is not zero".into(),
         ];
@@ -776,6 +761,7 @@ impl SeatValueState {
 // ============================================================================
 
 pub const IDLE_SEAT_PREFIX: &str = "idle-seat/";
+pub const IDLE_SEAT_CAP_PREFIX: &str = "idle-seat-cap/";
 
 trait RowFields {
     fn field(&self, key: &str) -> Option<&Value>;
@@ -831,11 +817,74 @@ pub fn progress_at(row: &Value, owner_lower: &str) -> Option<f64> {
     progress_at_fields(row, owner_lower)
 }
 
-/// Single-walk index over open task rows for unclaimed & stale-claim queries (`idleseatread.Index`).
+/// Whether a task row is tagged as independent read/eval/batch work suitable for prioritizing during
+/// end-of-cycle API-credit drain: any ref in (`needs:read-only`, `api-drain`, `helper-pool`) or any
+/// label in (`read-only`, `api-drain`), matched case-insensitively after trimming.
+fn is_drain_priority_row<R: RowFields>(row: &R) -> bool {
+    let has_ref = row
+        .field("refs")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .any(|r| {
+            let t = r.trim();
+            t.eq_ignore_ascii_case("needs:read-only")
+                || t.eq_ignore_ascii_case("api-drain")
+                || t.eq_ignore_ascii_case("helper-pool")
+        });
+    if has_ref {
+        return true;
+    }
+    row.field("labels")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .any(|l| {
+            let t = l.trim();
+            t.eq_ignore_ascii_case("read-only") || t.eq_ignore_ascii_case("api-drain")
+        })
+}
+
+fn row_title<R: RowFields>(row: &R, rid: &str) -> Option<String> {
+    let raw = row.field("title").and_then(Value::as_str)?;
+    let clean = compact_text(raw, 80);
+    (!clean.is_empty() && clean != rid).then_some(clean)
+}
+
+fn has_active_blocker<R: RowFields>(row: &R) -> bool {
+    row.field("operation_blockers")
+        .and_then(Value::as_array)
+        .is_some_and(|arr| {
+            arr.iter()
+                .any(|b| b.get("state").and_then(Value::as_str) != Some("clear"))
+        })
+}
+
+#[derive(Clone, Debug)]
+struct FreeRow {
+    filed_at: f64,
+    rid: String,
+    title: Option<String>,
+    marks: BTreeSet<String>,
+    drain_priority: bool,
+}
+
+#[derive(Clone, Debug)]
+struct HeldRow {
+    filed_at: f64,
+    rid: String,
+    title: Option<String>,
+    drain_priority: bool,
+}
+
+/// Single-walk index over open task rows for unclaimed, unstarted-held & stale-claim queries (`idleseatread.Index`).
 #[derive(Clone, Debug, Default)]
 pub struct IdleIndex {
     held: BTreeMap<String, usize>,
-    free: BTreeMap<String, Vec<(f64, String, BTreeSet<String>)>>,
+    unstarted: BTreeMap<String, Vec<HeldRow>>,
+    free: BTreeMap<String, Vec<FreeRow>>,
     stale: BTreeMap<String, Vec<(usize, f64, String, String)>>,
 }
 
@@ -856,16 +905,41 @@ impl IdleIndex {
                 continue;
             }
             let owner = row.field("owner").and_then(Value::as_str).and_then(super::row_owner_str);
-            let marks: BTreeSet<String> = row
-                .field("refs")
-                .and_then(Value::as_array)
-                .into_iter()
-                .flatten()
-                .filter_map(Value::as_str)
-                .filter_map(|r| r.to_lowercase().strip_prefix("claimed:").map(String::from))
-                .collect();
+            let mut marks = BTreeSet::new();
+            let mut carried = matches!(
+                row.field("plan_outbox").and_then(|p| p.get("state")).and_then(Value::as_str),
+                Some("pending" | "accepted")
+            );
+            for r in row.field("refs").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str) {
+                let lower = r.to_lowercase();
+                if let Some(holder) = lower.strip_prefix("claimed:") {
+                    marks.insert(holder.to_owned());
+                } else if r.starts_with("dispatch:") || r.strip_prefix("lane:").is_some_and(|l| !l.is_empty()) {
+                    carried = true;
+                }
+            }
             for s in &marks {
                 *idx.held.entry(s.clone()).or_insert(0) += 1;
+            }
+            if st == "open" && !carried && !has_active_blocker(row) {
+                let has_owner_unmarked = owner.as_ref().is_some_and(|_| marks.is_empty());
+                if !marks.is_empty() || has_owner_unmarked {
+                    let entry = HeldRow {
+                        filed_at: filed_at_fields(row),
+                        rid: rid.clone(),
+                        title: row_title(row, rid),
+                        drain_priority: is_drain_priority_row(row),
+                    };
+                    if marks.is_empty() {
+                        if let Some(own) = owner.as_ref() {
+                            idx.unstarted.entry(own.to_lowercase()).or_default().push(entry);
+                        }
+                    } else {
+                        for s in &marks {
+                            idx.unstarted.entry(s.clone()).or_default().push(entry.clone());
+                        }
+                    }
+                }
             }
             if let Some(own) = owner {
                 let mine = own.to_lowercase();
@@ -888,26 +962,129 @@ impl IdleIndex {
                 idx.free
                     .entry(scope.to_lowercase())
                     .or_default()
-                    .push((filed_at_fields(row), rid.clone(), marks));
+                    .push(FreeRow {
+                        filed_at: filed_at_fields(row),
+                        rid: rid.clone(),
+                        title: row_title(row, rid),
+                        marks,
+                        drain_priority: is_drain_priority_row(row),
+                    });
             }
         }
+        for list in idx.unstarted.values_mut() {
+            list.sort_by(|a, b| a.filed_at.total_cmp(&b.filed_at).then_with(|| a.rid.cmp(&b.rid)));
+        }
         for list in idx.free.values_mut() {
-            list.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+            list.sort_by(|a, b| a.filed_at.total_cmp(&b.filed_at).then_with(|| a.rid.cmp(&b.rid)));
         }
         idx
     }
 
+    /// Whether `seat` has any unstarted held row or any unclaimed open row in `project`.
+    pub fn has_waiting_rows(&self, seat: &str, project: Option<&str>) -> bool {
+        let want = seat.to_lowercase();
+        if self.unstarted.get(&want).is_some_and(|list| !list.is_empty()) {
+            return true;
+        }
+        let scope = project.map(str::to_lowercase).filter(|s| !s.is_empty());
+        scope
+            .and_then(|s| self.free.get(&s))
+            .is_some_and(|list| list.iter().any(|entry| !entry.marks.contains(&want)))
+    }
+
+    /// Waiting rows for an under-cap wake: `seat`'s own unstarted held rows first, then unclaimed rows of `project`,
+    /// deduplicated and capped at `limit`, preserving `(filed_at, id)` order (or drain-priority order when draining).
+    pub fn waiting_rows(
+        &self,
+        seat: &str,
+        limit: usize,
+        project: Option<&str>,
+        drain_priority: bool,
+    ) -> Vec<(String, Option<String>)> {
+        let want = seat.to_lowercase();
+        let mut out: Vec<(String, Option<String>)> = Vec::new();
+        let mut seen: BTreeSet<String> = BTreeSet::new();
+        let mut push = |rid: &str, title: &Option<String>| {
+            if out.len() < limit && seen.insert(rid.to_owned()) {
+                out.push((rid.to_owned(), title.clone()));
+            }
+        };
+        if let Some(held) = self.unstarted.get(&want) {
+            if drain_priority {
+                for e in held.iter().filter(|e| e.drain_priority) {
+                    push(&e.rid, &e.title);
+                }
+                for e in held.iter().filter(|e| !e.drain_priority) {
+                    push(&e.rid, &e.title);
+                }
+            } else {
+                for e in held {
+                    push(&e.rid, &e.title);
+                }
+            }
+        }
+        let scope = project.map(str::to_lowercase).filter(|s| !s.is_empty());
+        if let Some(sc) = scope.and_then(|s| self.free.get(&s)) {
+            if drain_priority {
+                for e in sc.iter().filter(|e| e.drain_priority && !e.marks.contains(&want)) {
+                    push(&e.rid, &e.title);
+                }
+                for e in sc.iter().filter(|e| !e.drain_priority && !e.marks.contains(&want)) {
+                    push(&e.rid, &e.title);
+                }
+            } else {
+                for e in sc.iter().filter(|e| !e.marks.contains(&want)) {
+                    push(&e.rid, &e.title);
+                }
+            }
+        }
+        out
+    }
+
     pub fn unclaimed(&self, seat: &str, limit: usize, project: Option<&str>) -> (usize, Vec<String>) {
+        self.unclaimed_with_drain(seat, limit, project, false)
+    }
+
+    /// Unclaimed candidate rows for `seat`: when `drain_priority` is true, rows carrying independent
+    /// read/eval/batch tags (`needs:read-only`, `api-drain`, `helper-pool`, or label `read-only` /
+    /// `api-drain`) rank before ordinary stateful build rows, preserving `(filed_at, id)` tie-break
+    /// within each bucket. When `drain_priority` is false, matches `unclaimed` byte-for-byte.
+    pub fn unclaimed_with_drain(
+        &self,
+        seat: &str,
+        limit: usize,
+        project: Option<&str>,
+        drain_priority: bool,
+    ) -> (usize, Vec<String>) {
         let want = seat.to_lowercase();
         let scope = project.map(str::to_lowercase).filter(|s| !s.is_empty());
         let mut free = Vec::new();
         if let Some(sc) = scope.and_then(|s| self.free.get(&s)) {
-            for (_, rid, marks) in sc {
-                if free.len() >= limit {
-                    break;
+            if drain_priority {
+                for entry in sc {
+                    if free.len() >= limit {
+                        break;
+                    }
+                    if entry.drain_priority && !entry.marks.contains(&want) {
+                        free.push(entry.rid.clone());
+                    }
                 }
-                if !marks.contains(&want) {
-                    free.push(rid.clone());
+                for entry in sc {
+                    if free.len() >= limit {
+                        break;
+                    }
+                    if !entry.drain_priority && !entry.marks.contains(&want) {
+                        free.push(entry.rid.clone());
+                    }
+                }
+            } else {
+                for entry in sc {
+                    if free.len() >= limit {
+                        break;
+                    }
+                    if !entry.marks.contains(&want) {
+                        free.push(entry.rid.clone());
+                    }
                 }
             }
         }
@@ -960,8 +1137,6 @@ fn role_word(role: Option<&str>) -> &str {
     role.map(str::trim).filter(|s| !s.is_empty()).unwrap_or("UNKNOWN")
 }
 
-/// gen3 `_build_slot` (ba4d0c0d6dcc): free build capacity is anything the wake would wake, i.e. not a RECORDED
-/// non-worker. An unrecorded role is listed UNKNOWN and counted as a build slot, as the wake treats it.
 fn is_build_slot(role: Option<&str>) -> bool {
     !is_not_build_slot(role)
 }
@@ -1101,7 +1276,6 @@ pub fn idleseat_wake_text(
     if !stale.is_empty() {
         let items: Vec<String> = stale
             .iter()
-            // idleseat.py:247-251 `_since` is `pk.span`.
             .map(|(rid, owner, at)| format!("{rid} (held by {owner}, no progress for {})", pk_span(now - at)))
             .collect();
         text.push_str(&format!(
@@ -1112,6 +1286,32 @@ pub fn idleseat_wake_text(
     }
     text.push_str(" `fleet q idle-seat` names every empty Listening seat.");
     text
+}
+
+/// Wake text for a Listening seat whose running helpers are below its cap while rows wait.
+pub fn idleseat_undercap_wake_text(
+    seat: &str,
+    running: i64,
+    cap: i64,
+    waiting: &[(String, Option<String>)],
+) -> String {
+    let items: Vec<String> = waiting
+        .iter()
+        .map(|(rid, title)| {
+            match title
+                .as_deref()
+                .map(str::trim)
+                .filter(|t| !t.is_empty() && *t != rid.as_str())
+            {
+                Some(t) => format!("{rid} ({t})"),
+                None => rid.clone(),
+            }
+        })
+        .collect();
+    format!(
+        "[ACT] @{seat} {running} of {cap} lanes running, these rows wait: {}.",
+        items.join(", ")
+    )
 }
 
 // ============================================================================
@@ -1191,7 +1391,6 @@ impl ReserveParkState {
 // 8. Wall Park & Pure Cannot-Work Reducer (`wallpark.py`)
 // ============================================================================
 
-/// Format a Python-style JSON array with `", "` separators for deterministic SHA-256 parity with Gen3.
 fn py_array_json(items: &[String]) -> String {
     format!("[{}]", items.join(", "))
 }
@@ -1208,7 +1407,6 @@ fn py_float(x: f64) -> String {
     }
 }
 
-/// Deterministic offer id matching Gen3 `wallpark.make_offer_id`.
 pub fn make_offer_id(
     claim_id: &str,
     from_seat: &str,
@@ -1228,7 +1426,6 @@ pub fn make_offer_id(
     sha256_hex(payload.as_bytes())[..24].to_string()
 }
 
-/// Deterministic probe attempt id matching Gen3 `wallpark.make_probe_attempt_id`.
 pub fn make_probe_attempt_id(episode_id: &str, incarnation: &str, target_at: f64) -> String {
     let payload = py_array_json(&[
         py_quote(episode_id),
@@ -1399,5 +1596,68 @@ mod idle_index_build_maps_tests {
         }
         assert_eq!(Arc::strong_count(&shared), 1);
         assert_eq!(Arc::strong_count(&arc_rows), 1);
+    }
+
+    #[test]
+    fn reserve_boot_try_refuses_symlink_and_directory_record() {
+        use std::os::unix::fs::symlink;
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.subsec_nanos());
+        let tmp = std::env::temp_dir().join(format!(
+            "fleetd-bones-lifecycle-boot-try-{}-{nanos}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+
+        // Live symlink to valid v1 JSON must be refused, not followed.
+        let target = tmp.join("outside.json");
+        std::fs::write(&target, r#"{"v": 1}"#).unwrap();
+        let link = tmp.join("seat-wake-live.json");
+        symlink(&target, &link).unwrap();
+        let err = reserve_boot_try(
+            &link,
+            "boot-1",
+            "alpha",
+            "boot",
+            "2026-12-17T10:00:00Z",
+            2,
+            Duration::from_secs(2),
+        )
+        .expect_err("live symlink record_path must fail closed");
+        assert!(err.starts_with("read:"), "expected read error, got: {err}");
+
+        // Dangling symlink must be refused with read error, not treated as NotFound.
+        let dangling = tmp.join("seat-wake-dangling.json");
+        symlink(tmp.join("absent-target.json"), &dangling).unwrap();
+        let err = reserve_boot_try(
+            &dangling,
+            "boot-1",
+            "alpha",
+            "boot",
+            "2026-12-17T10:00:00Z",
+            2,
+            Duration::from_secs(2),
+        )
+        .expect_err("dangling symlink record_path must fail closed");
+        assert!(err.starts_with("read:"), "expected read error, got: {err}");
+
+        // Directory at record_path must be refused with read error.
+        let dir_rec = tmp.join("seat-wake-dir.json");
+        std::fs::create_dir(&dir_rec).unwrap();
+        let err = reserve_boot_try(
+            &dir_rec,
+            "boot-1",
+            "alpha",
+            "boot",
+            "2026-12-17T10:00:00Z",
+            2,
+            Duration::from_secs(2),
+        )
+        .expect_err("directory record_path must fail closed");
+        assert!(err.starts_with("read:"), "expected read error, got: {err}");
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

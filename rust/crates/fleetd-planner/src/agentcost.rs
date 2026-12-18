@@ -1,21 +1,3 @@
-//! Transcript cost fold with private atomic checkpoint resume (gen3 `fleetd/agentcost.py`, 5db54443cd8e), its pass on duty 5's
-//! clock and its model-switch sensor.
-//!
-//! THE PASS (`Pass`, mounted as `timer:pass:agent-cost`): gen3's Tick that starts one incremental read of the transcripts
-//! every `agentcost.refresh_s` (`Reading.tick`/`refresh`), folding each helper's model history beside the hour buckets and
-//! saving the checkpoint. `fleet q cost` reads the same held fold. THE READ RUNS ON A WORKER, never on duty 5's clock
-//! thread (gen3 agentcost.py:26 and `Reading.tick`, :726-740): a cold read is every transcript's retention (the hub, 12-06:
-//! more than 30 minutes of one core inside `Fold::read`), and while it held the clock thread no other clock job ran, so the
-//! usage passes, seat health and every subscription stopped until the front was OOM-killed. The Tick only starts the worker
-//! when none runs; the sensor never waits for the fold's lock (it looks again on its next deadline).
-//!
-//! THE SENSOR (`Sensor`, mounted as `timer:kernel:tick:agent-cost`, gen3's Tick every `agentcost.refresh_s`): gen3 `Reading.sense`.
-//! A helper whose requests change model after its first request, or whose first request is off the family its meta file
-//! says it was spawned on, is delivered ONCE per agent to the seat holding its session (else the escalation seat), keyed
-//! `agentcost-switch:<agent>`, when the switch is younger than `agentcost.sensor_fresh_s`. A switch with no seat to tell
-//! stays owed and the sensor looks again on its next deadline. The escalation seat is the front's binding of duty 4's one
-//! lookup (fleetd_gates::keeper::escalation::lead: gen3 live.py `escalation`, `tasks.trunk_keeper.escalation_seat` for the
-//! measured repo's project).
 
 use crate::codemode::{self, Knobs};
 use crate::settings::Settings;
@@ -33,11 +15,6 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 const HOUR: f64 = 3600.0;
-/// The most transcript bytes one refresh (one slice of the pass's worker, or one `fleet q cost`) folds. A cold read is
-/// the whole `agentcost.retain_h` window of every transcript in every home (gen3 measured 6.5 GB a start, quota.json
-/// `agentcost.checkpoint_every_s`); gen3 read it on a worker of its own (agentcost.py `tick`), and on duty 5's one clock it
-/// held every other pass for half an hour (12-06 22:06 PT, the hub's retry 5: 49 GB read, RSS 5.8 GB). The pass reads on a
-/// worker as gen3 did, so the clock never waits on a slice; cut at this many bytes, the read saves and resumes from its cursors.
 const SLICE_BYTES: u64 = 32 << 20;
 /// How long the pass rests between two slices of a read cut at [`SLICE_BYTES`]: at most a slice a second, so a cold read paces
 /// itself under the hooks' disks.
@@ -50,7 +27,6 @@ type Listing = Arc<Vec<(PathBuf, String, String)>>;
 
 /// The lead's own line, as the fold names a session's main transcript.
 const LEAD: &str = "lead";
-/// The spawn models a meta file names that a first request is compared with (gen3 `Fold.add`).
 const SPAWN_FAMILIES: [&str; 4] = ["opus", "sonnet", "haiku", "fable"];
 /// The ledger ids duty 5's clock runs these bodies under.
 pub const PASS_ID: &str = "timer:pass:agent-cost";
@@ -59,7 +35,6 @@ pub const SENSOR_ID: &str = "timer:kernel:tick:agent-cost";
 type BucketMap = BTreeMap<(String, String, String), [u64; 7]>;
 type GroupSum = ([u64; 7], f64, f64, bool);
 
-/// A helper's model moving under it: from which model to which, and when (gen3 `agents[a]["switch"]`).
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct Switch {
     from: String,
@@ -67,8 +42,6 @@ struct Switch {
     at: f64,
 }
 
-/// One helper agent's history (gen3 `Fold.agents`): its session, kind and spawn model from its meta file, its first model,
-/// its last request, and its sums since a switch.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct Agent {
     session: String,
@@ -108,7 +81,6 @@ struct FoldWire {
     meta: Vec<(String, Option<String>, Option<String>)>,
 }
 
-/// gen3 `family`: the family word of a model name (`claude-opus-5-5` -> `opus`), to compare with a meta file's spawn model.
 fn family(model: &str) -> &str {
     let mut parts = model.split('-');
     match (parts.next(), parts.next()) {
@@ -117,7 +89,6 @@ fn family(model: &str) -> &str {
     }
 }
 
-/// gen3 `tokens_of`: a bucket's sums as tokencost's kinds, so the one price function reads them.
 fn tokens_of(s: &[u64; 7]) -> Value {
     json!({"uncached_input": s[2], "cached_input": s[3], "cache_write": s[4].saturating_add(s[5]), "cache_write_1h": s[5], "output_non_reasoning": s[6]})
 }
@@ -186,8 +157,6 @@ impl Fold {
             let (path, sess, agent) = (path.clone(), sess.clone(), agent.clone());
             let key = path.to_string_lossy().into_owned();
             let Ok(st) = std::fs::metadata(&path) else { *self.failures.entry("transcript stat failed".into()).or_default() += 1; continue; };
-            // gen3 agentcost.py `Fold.read`: a transcript untouched since before the retention holds nothing that counts,
-            // is never opened, and drops any stale cursor held from an earlier window or checkpoint.
             if (st.mtime() as f64) < floor {
                 self.cursors.remove(&key);
                 continue;
@@ -209,8 +178,6 @@ impl Fold {
             while self.bytes_read - start < budget && { raw.clear(); r.read_until(b'\n', &mut raw).is_ok_and(|n| n > 0 && raw.ends_with(b"\n")) } {
                 off += raw.len() as u64;
                 self.bytes_read += raw.len() as u64;
-                // gen3 `Fold._lines` (agentcost.py:446): only a line naming both words can be a request, so the rest (tool
-                // results, often megabytes of escaped text) is never parsed.
                 if codemode::find(&raw, b"\"usage\"").is_none() || codemode::find(&raw, b"\"assistant\"").is_none() { continue; }
                 let Ok(rec) = fleetd_infra::json::decode::<Value>(&raw) else { continue };
                 let Some((mid, req)) = codemode::request_of(&rec) else { continue };
@@ -249,7 +216,6 @@ impl Fold {
         cut
     }
 
-    /// gen3 `Fold._meta`: the agent's kind and spawn model from `agent-<id>.meta.json` beside its transcript, read once.
     fn meta_of(&mut self, path: &Path, agent: &str) {
         if self.meta.contains_key(agent) { return; }
         let meta = path.with_file_name(format!("agent-{agent}.meta.json"));
@@ -265,8 +231,6 @@ impl Fold {
         self.meta.insert(agent.to_owned(), (text("agentType"), text("model")));
     }
 
-    /// gen3 `Fold.add` for a helper's request: its first model, a switch when the model changes (or the first request is off
-    /// the family it was spawned on), and the sums since the switch.
     fn add_agent(&mut self, agent: &str, session: &str, model: &str, at: f64, sums: [u64; 7]) {
         let (kind, spawn) = self.meta.get(agent).cloned().unwrap_or_default();
         let a = self.agents.entry(agent.to_owned()).or_insert_with(|| {
@@ -286,7 +250,6 @@ impl Fold {
         }
     }
 
-    /// gen3 `Fold.switches`: every agent whose model changed, oldest switch first.
     fn switches(&self) -> Vec<(&String, &Agent, &Switch)> {
         let mut rows: Vec<_> = self.agents.iter().filter_map(|(id, a)| a.switch.as_ref().map(|s| (id, a, s))).collect();
         rows.sort_by(|x, y| x.2.at.total_cmp(&y.2.at).then_with(|| x.0.cmp(y.0)));
@@ -294,7 +257,6 @@ impl Fold {
     }
 }
 
-/// gen3 `_when`: `%m-%d %H:%MZ`.
 fn when(at: f64) -> String {
     let iso = UtcTimestamp::from_unix_parts(at.floor() as i64, 0).map(|u| u.format_utc_seconds()).unwrap_or_default();
     match (iso.get(5..10), iso.get(11..16)) {
@@ -304,9 +266,6 @@ fn when(at: f64) -> String {
 }
 
 fn transcripts(homes: &[PathBuf], floor: f64) -> Vec<(PathBuf, String, String)> {
-    // Deduplicate `<home>/projects` by canonical path (gen3 `agentcost.roots`, matching `codemode::claude_paths`
-    // and `trace.rs`): multiple Claude homes on the hub symlink `projects -> ~/.claude/projects`, so walking them
-    // uncanonicalized reads every multi-GB transcript 15x and evicts page cache between copies via fadvise_dontneed.
     let mut roots: Vec<PathBuf> = Vec::new();
     for home in homes {
         if let Ok(real) = std::fs::canonicalize(home.join("projects")) {
@@ -346,7 +305,6 @@ fn transcripts(homes: &[PathBuf], floor: f64) -> Vec<(PathBuf, String, String)> 
     out
 }
 
-/// The resident's one held fold, its sensor's memory and `fleet q cost` (gen3 `Reading`).
 pub(crate) struct Reading {
     ckpt: PathBuf,
     fold: Option<Fold>,
@@ -379,9 +337,6 @@ impl Reading {
                session_seat: BTreeMap::new(), delivered: BTreeMap::new(), error: None, behind: false, backlog: None }
     }
 
-    /// gen3 `refresh` minus its sensor: begin the fold (the checkpoint's, else cold), read every transcript's appended lines,
-    /// and save the checkpoint when it is due. -> (bytes read by this call, whether the read caught up), at most
-    /// [`SLICE_BYTES`] of them.
     fn refresh(&mut self, root: &Path, s: &Settings, now: f64) -> (u64, bool) {
         let retain_s = s.number("agentcost.retain_h").unwrap_or(48.0).max(1.0) * HOUR;
         if self.fold.is_none() {
@@ -406,8 +361,8 @@ impl Reading {
         self.backlog = next.map(|at| (list, at));
         self.delivered.retain(|agent, _| fold.agents.contains_key(agent));
         let pruned_cursors = fold.cursors.len() < cursors_before;
-        // A read that just caught up with a backlog saves at once: a restart before the next timed save would read the whole
-        // backlog again (12-06: two restarts in 40 min each threw a cold read away).
+        // A read that just caught up with a backlog saves at once: a restart before the next timed save would read the
+        // whole backlog again.
         let finished_backlog = self.behind && caught_up;
         self.behind = !caught_up;
         let every = s.number("agentcost.checkpoint_every_s").unwrap_or(600.0);
@@ -431,7 +386,6 @@ impl Reading {
         while self.session_seat.len() > SESSION_SEAT_MAX { let _ = self.session_seat.pop_first(); }
     }
 
-    /// gen3 `switch_line`.
     fn switch_line(s: &Settings, agent: &str, a: &Agent, sw: &Switch) -> String {
         let setting = tokencost::setting_of(s);
         let p = tokencost::price(&tokens_of(&a.since), Some(tokencost::ratios(Some(&setting))),
@@ -441,8 +395,6 @@ impl Reading {
                 when(sw.at), a.since[0], fmt_k(p.input_equivalent), p.usd.map_or(String::new(), |u| format!(" (${u:.2})")))
     }
 
-    /// gen3 `sense`: each fresh switch delivered once to the seat holding its session (else the escalation seat).
-    /// -> (told now, owed: a fresh switch no seat could be named for yet).
     fn sense(&mut self, s: &Settings, now: f64, lead: Option<&Lead>, tell: Option<&Tell>) -> (usize, bool) {
         let fresh = s.number("agentcost.sensor_fresh_s").unwrap_or(3600.0);
         let Some(fold) = self.fold.as_ref() else { return (0, false) };
@@ -471,6 +423,9 @@ impl Reading {
 
     pub(crate) fn serve(&mut self, root: &Path, args: &[String], now: f64) -> CliAnswer {
         let s = match Settings::load(root) { Ok(s) => s, Err(why) => return CliAnswer::refuse(1, format!("cost: {why}")) };
+        if args.first().map(String::as_str) == Some("what-if") {
+            return self.what_if(root, &s, &args[1..], now);
+        }
         let by = args.windows(2).find(|w| w[0] == "--by").map(|w| w[1].as_str()).unwrap_or("model");
         if !["model", "agent", "session", "seat"].contains(&by) { return CliAnswer::refuse(2, "cost: --by takes model, agent, session or seat".into()); }
         let retain_s = s.number("agentcost.retain_h").unwrap_or(48.0).max(1.0) * HOUR;
@@ -519,6 +474,91 @@ impl Reading {
         }
         CliAnswer::out(0, out)
     }
+
+    fn what_if(&mut self, root: &Path, s: &Settings, args: &[String], now: f64) -> CliAnswer {
+        let Some(prefix) = args.first().map(String::as_str).filter(|p| !p.starts_with('-')) else {
+            return CliAnswer::refuse(2, "usage: fleet q cost what-if <session-prefix> [--idle-s N]".into());
+        };
+        let idle_s = args
+            .windows(2)
+            .find(|w| w[0] == "--idle-s")
+            .and_then(|w| w[1].parse::<f64>().ok())
+            .filter(|v| v.is_finite() && *v >= 0.0)
+            .unwrap_or(0.0);
+        let lifetime_s = s
+            .number("agentcost.cache_lifetime_s")
+            .filter(|v| v.is_finite())
+            .unwrap_or(3600.0)
+            .clamp(0.0, 86_400.0);
+        self.refresh(root, s, now);
+        let fold = self.fold.as_ref().expect("initialized");
+        let mut matches: BTreeMap<String, (String, u64)> = BTreeMap::new();
+        for keys in fold.buckets.values() {
+            for ((model, sess, agent), sums) in keys {
+                if agent == "lead" && sess.starts_with(prefix) {
+                    let ctx = sums[1].saturating_add(sums[3]).saturating_add(sums[4]).saturating_add(sums[5]);
+                    matches
+                        .entry(sess.clone())
+                        .and_modify(|e| {
+                            if ctx > e.1 {
+                                *e = (model.clone(), ctx);
+                            }
+                        })
+                        .or_insert_with(|| (model.clone(), ctx));
+                }
+            }
+        }
+        if matches.len() > 1 {
+            return CliAnswer::out(0, vec![format!("cost what-if: {} sessions start {prefix}; name more of the id", matches.len())]);
+        }
+        let Some((sid, (model, prefix_tokens))) = matches.into_iter().next() else {
+            return CliAnswer::out(0, vec![format!("cost what-if: no lead line of a session starting {prefix} in the retention")]);
+        };
+        let setting = tokencost::setting_of(s);
+        let rates = tokencost::ratios(Some(&setting));
+        let warm = idle_s <= lifetime_s;
+        let (mode, ratio) = if warm {
+            ("cache-read", rates.cache_read)
+        } else if lifetime_s > 300.0 {
+            ("cache-write-1h", rates.cache_write_1h)
+        } else {
+            ("cache-write-5m", rates.cache_write_5m)
+        };
+        let equiv = (prefix_tokens as f64) * ratio;
+        CliAnswer::out(
+            0,
+            vec![format!(
+                "cost what-if {sid} ({model}): prefix={} idle={idle_s:.0}s lifetime={lifetime_s:.0}s -> {mode} (ratio={ratio:.2}, input-equiv={})",
+                fmt_k(prefix_tokens as f64),
+                fmt_k(equiv),
+            )],
+        )
+    }
+}
+
+pub(crate) fn serve_bounded(reading: &Mutex<Reading>, root: &Path, args: &[String], now: f64) -> CliAnswer {
+    let wall_s = Settings::load(root)
+        .ok()
+        .and_then(|s| s.number("agentcost.read_wall_s"))
+        .filter(|v| v.is_finite())
+        .unwrap_or(20.0)
+        .clamp(1.0, 600.0);
+    let deadline = std::time::Instant::now() + fleetd_infra::time::safe_duration_secs(wall_s);
+    loop {
+        match reading.try_lock() {
+            Ok(mut guard) => return guard.serve(root, args, now),
+            Err(std::sync::TryLockError::Poisoned(p)) => return p.into_inner().serve(root, args, now),
+            Err(std::sync::TryLockError::WouldBlock) => {
+                if std::time::Instant::now() >= deadline {
+                    return CliAnswer::out(
+                        0,
+                        vec!["cost: the first read of the transcripts is still running; ask again".into()],
+                    );
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+    }
 }
 
 fn now_of(ctx: &Ctx) -> f64 {
@@ -539,9 +579,6 @@ fn hold(r: &Mutex<Reading>) -> std::sync::MutexGuard<'_, Reading> {
     r.lock().unwrap_or_else(|p| p.into_inner())
 }
 
-/// The fold's refresh on duty 5's clock (`timer:pass:agent-cost`): every `agentcost.refresh_s`, one incremental read on a
-/// worker thread when none runs (gen3 `Reading.tick`), the next slice a [`SLICE_PAUSE`] after one that did not catch up.
-/// Changed when the worker it collects read bytes.
 pub struct Pass {
     root: PathBuf,
     reading: Arc<Mutex<Reading>>,
@@ -566,7 +603,6 @@ impl Pass {
         Pass { root: root.to_path_buf(), reading, worker: None }
     }
 
-    /// The first deadline: one refresh interval after the mount, as gen3's Tick.
     pub(crate) fn first(root: &Path) -> Duration {
         every(&Settings::load(root).unwrap_or_else(|_| Settings::empty()))
     }
@@ -698,10 +734,6 @@ mod tests {
         dir
     }
 
-    /// 12-06 22:06 PT, the hub's gen5 retry 5: a cold fold (the checkpoint did not load) read the whole retention of every
-    /// transcript in ONE run on duty 5's clock: 49 GB, every other pass held behind it for half an hour, RSS 5.8 GB. A run
-    /// now folds at most a slice and says it is behind; the next runs resume from the cursors and catch up; caught up, a run
-    /// reads only what was appended; and a transcript untouched since before the retention is never read (gen3 Fold.read).
     #[test]
     fn a_cold_read_is_cut_into_slices_and_a_caught_up_read_takes_only_the_append() {
         let root = scratch();
@@ -755,9 +787,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
-    /// The owner's P0 12-06: a cold read (no checkpoint) of a 1 GiB transcript with 1 h of new lines reads that hour, not the
-    /// file: under 50 MB. And a cold read of a home full of transcripts untouched since before the retention reads nothing,
-    /// opens none of them and keeps no cursor for them.
     #[test]
     fn a_cold_read_of_a_big_transcript_reads_only_its_window() {
         let root = scratch();
@@ -797,9 +826,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
-    /// 12-06 23:10 PT the hub's RSS kept climbing after the reads fell. The fold's state is bounded by the corpus and the
-    /// window: passes over an unchanged corpus read nothing and leave every map the size the first pass left it, and a
-    /// transcript that goes away takes its saved offset with it.
     #[test]
     fn passes_over_an_unchanged_corpus_leave_the_fold_the_same_size() {
         let root = scratch();
@@ -828,10 +854,10 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
-    /// Live hot21 (12-07): `agentcost.retain_h=1` held 261,526 stale cursors (98.1 MiB census, 64.5 MiB ckpt,
-    /// 100% of sampled files older than 1h), `backlog` held all 434k historical paths, and `delivered`/`session_seat`
-    /// never pruned. Every cursor whose file mtime is older than `floor` must be evicted (including on checkpoint
-    /// resume), `backlog` must hold only in-window transcripts, and `delivered` / `session_seat` must stay bounded.
+    /// Live hot21: `agentcost.retain_h=1` held 261,526 stale cursors (98.1 MiB census, 64.5 MiB ckpt, 100% of sampled
+    /// files older than 1h), `backlog` held all 434k historical paths, and `delivered`/`session_seat` never pruned.
+    /// Every cursor whose file mtime is older than `floor` must be evicted (including on checkpoint resume), `backlog`
+    /// must hold only in-window transcripts, and `delivered` / `session_seat` must stay bounded.
     #[test]
     fn stale_cursors_backlog_and_delivered_are_evicted_past_retention() {
         let root = scratch();
@@ -925,9 +951,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
-    /// Live hot21 (12-07): `agentcost.refresh_s = 3600` caused `Pass::run` to schedule `wake_in(3600s)` BEFORE
-    /// spawning slice 1, pinning `Reading::backlog` in RAM for a full hour when slice 1 hit `SLICE_BYTES`.
-    /// `Pass::run` must wake on `SLICE_PAUSE` until the worker finishes and catches up.
     #[test]
     fn pass_drains_multi_slice_backlog_without_waiting_refresh_s() {
         let root = scratch();
@@ -966,11 +989,6 @@ mod tests {
                 },
             )
             .expect("mount agentcost pass");
-        // A stall is time with no slice landing, never wall time over the whole read: a slice of debug-build JSON takes
-        // seconds alone and many times that beside a full workspace run (12-11 job_f8d3eacd: a 10 s deadline caught slice
-        // 2 unstarted). The worker holds the lock for its whole slice, so an observation that saw no new bytes is the pass
-        // idle between slices; the fixed pass is idle about SLICE_PAUSE, the bug idled refresh_s (3600 s). STALL sits
-        // between, far from both, and a read that keeps landing slices is never cut short.
         const STALL: Duration = Duration::from_secs(60);
         let mut seen = None;
         let mut since = std::time::Instant::now();
@@ -1161,5 +1179,69 @@ mod hardening_w3_tests {
         fold.add_agent("a1", "s1", "claude-sonnet-4", 101.0, [1, u64::MAX, u64::MAX, 0, 0, 0, 0]);
         fold.add_agent("a1", "s1", "claude-sonnet-4", 102.0, [1, 1, 1, 0, 0, 0, 0]);
         assert_eq!(fold.agents["a1"].since[1], u64::MAX);
+    }
+
+    #[test]
+    fn what_if_respects_cache_lifetime_s_and_serve_bounded_respects_read_wall_s() {
+        let dir = std::env::temp_dir().join(format!("g5-agentcost-settings-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let proj = dir.join("home/projects/demo");
+        std::fs::create_dir_all(&proj).unwrap();
+        let now = UtcTimestamp::now().unwrap().as_unix_f64();
+        let ts = UtcTimestamp::from_unix_parts(now.floor() as i64, 0).unwrap().format_utc_seconds();
+        let row = json!({
+            "type": "assistant",
+            "timestamp": ts,
+            "message": {
+                "id": "m-1",
+                "model": "claude-opus-5-5",
+                "usage": {
+                    "input_tokens": 1000,
+                    "cache_read_input_tokens": 9000,
+                    "cache_creation_input_tokens": 0,
+                    "output_tokens": 100
+                }
+            }
+        });
+        std::fs::write(proj.join("sess-abc.jsonl"), format!("{row}\n")).unwrap();
+        std::fs::write(
+            dir.join("settings.json"),
+            json!({
+                "seatconfig.claude_homes": [dir.join("home").display().to_string()],
+                "agentcost.cache_lifetime_s": 120,
+                "agentcost.read_wall_s": 1
+            }).to_string(),
+        ).unwrap();
+
+        let mut r = Reading::new(&dir);
+        let warm = r.serve(&dir, &["what-if".into(), "sess-abc".into(), "--idle-s".into(), "60".into()], now);
+        assert_eq!(warm.rc, 0);
+        assert!(warm.lines[0].contains("cache-read"), "{:?}", warm.lines);
+
+        let cold_5m = r.serve(&dir, &["what-if".into(), "sess-abc".into(), "--idle-s".into(), "200".into()], now);
+        assert_eq!(cold_5m.rc, 0);
+        assert!(cold_5m.lines[0].contains("cache-write-5m"), "{:?}", cold_5m.lines);
+
+        std::fs::write(
+            dir.join("settings.json"),
+            json!({
+                "seatconfig.claude_homes": [dir.join("home").display().to_string()],
+                "agentcost.cache_lifetime_s": 3600,
+                "agentcost.read_wall_s": 1
+            }).to_string(),
+        ).unwrap();
+        let cold_1h = r.serve(&dir, &["what-if".into(), "sess-abc".into(), "--idle-s".into(), "4000".into()], now);
+        assert_eq!(cold_1h.rc, 0);
+        assert!(cold_1h.lines[0].contains("cache-write-1h"), "{:?}", cold_1h.lines);
+
+        // Busy fold lock honors agentcost.read_wall_s
+        let shared = Arc::new(Mutex::new(r));
+        let _held = shared.lock().unwrap();
+        let busy = serve_bounded(&shared, &dir, &[], now);
+        assert_eq!(busy.rc, 0);
+        assert!(busy.lines[0].contains("still running; ask again"), "{:?}", busy.lines);
+        drop(_held);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -1,9 +1,5 @@
-// The memory-stamp rung (gen3 fleetd/hooks/rungs/memory_stamp.py over fleetd/memorygc.py's write seam, answered natively
-// by rust/crates/fleetd-hooks/src/rungs/memstamp.rs and held equal to the Python rung by
-// tests/parity/test_memory_stamp_native.py) as a hosted rule.
-//
-// THE CLASS (owner 2026-12-01 17:45Z). A harness's repo memory folder (<claude home>/projects/<slug>/memory) is shared by
-// every Claude-harness seat in the repo and reloaded after a fold, so whatever is written there reaches every seat's
+// THE CLASS. A harness's repo memory folder (<claude home>/projects/<slug>/memory) is shared by every
+// Claude-harness seat in the repo and reloaded after a fold, so whatever is written there reaches every seat's
 // start until someone deletes it. Repo memory holds ONLY dated circumstances; base rules live in the fleet store.
 //
 // WHAT IT DOES, on a Write, Edit or MultiEdit of a repo memory FILE (an .md in projects/<slug>/memory at its real path,
@@ -17,29 +13,6 @@
 // fact: a Write or Edit anywhere else never carries its content into this rule (the tool_input of a big Write is
 // serialized, copied into the engine and parsed there, on the rule's own wall). Nothing here refuses by throwing: what
 // cannot be read abstains.
-//
-// THE REWRITE IS AN EFFECT. A rule writes nothing: the stamped text goes out as memory_stamp_write {path, expect, text},
-// a claim the host takes inside the commit, before the answer is published (effects/sinks.rs), as gen3's rung wrote the
-// file before it answered: the answer that says "stamped" is read with the stamp on disk. The host writes it only while
-// the file still reads exactly expect (the text this rule read and stamped) and still stands, unlinked, at its real path
-// in a memory folder; a stamp it cannot write leaves the call with no answer, as gen3's failed write said nothing. That
-// guard is a byte re-read then an atomic replace, not an atomic compare-and-swap: a write another editor makes between
-// the host's re-read and its rename is lost (docs/duty6-hooks.md).
-//
-// What it reads of the world, where gen3 reads it:
-//   os.path.realpath(folder)                 path.realpath
-//   os.path.islink(real)                     path.stat {path, follow: false}
-//   open(real, encoding="utf-8").read()      path.read (newlines translated here, as text mode does)
-//   memorygc._files + memorygc.duplicates    memory.duplicates (the host keeps each sibling's words until it changes)
-//   time.time()                              clock.time
-//   home.chat_name()                         seat.chat_name
-//   tool_input["file_path"], cwd             facts.target, facts.cwd (the call's scalars: no fact is asked)
-//   tool_input, tool_response                payload:<key>, asked only of a write to a memory file (tool_input only
-//                                            before it: after it the file on disk is read)
-//   settings.get(key)                        setting:<key>
-// One gap: gen3 reads a sibling that is not UTF-8 with errors="replace"; the host leaves such a sibling out of the
-// duplicate score. The sibling listing is bounded by memory.stamp_siblings_max (gen3 lists the whole folder): past it
-// no sibling is scored.
 import type { Effect, Facts, Host, Json, PathStat, RungDescriptor, Verdict } from "../host.d.ts";
 
 export const descriptor: RungDescriptor = {

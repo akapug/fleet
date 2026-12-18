@@ -5,9 +5,6 @@ import (
 	"testing"
 )
 
-// fabd notes an exact core ask past its kind's learned use (fabd/kinduse.py advise) on the submit reply; the native
-// client prints it as one warning line, even when quiet, and sends the ask as given (tests/fabd/test_exact_ask_note.py
-// ClientLine is client.py's half).
 func TestExactAskNoteIsOneWarningLineAndTheAskStands(t *testing.T) {
 	const note = "exact ask: kind abc asks 16 cores and used at most 2 over 5 runs"
 	for _, withNote := range []bool{true, false} {

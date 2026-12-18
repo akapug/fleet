@@ -5,8 +5,8 @@ import (
 	"testing"
 )
 
-// A seat calls `fleet chat read --caught-up [--room R]` from a runtime that names its session in the environment, so the read's
-// fields always carry it. 11-11: every such call refused "--caught-up takes only --room, not --session".
+// A seat calls `fleet chat read --caught-up [--room R]` from a runtime that names its session in the environment,
+// so the read's fields always carry it.
 func TestCaughtUpCarriesTheRuntimeSessionAndRefusesATypedFlag(t *testing.T) {
 	for _, name := range []string{"CLAUDE_SESSION_ID", "CODEX_SESSION_ID", "MUSE_SESSION_ID"} {
 		t.Setenv(name, "")

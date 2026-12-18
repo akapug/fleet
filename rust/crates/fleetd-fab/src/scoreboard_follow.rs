@@ -1,7 +1,3 @@
-//! Rust-only standing scoreboard follower (`fabd/scoreboardfollow.py`): dispatches a detached,
-//! bounded 1-round scoreboard plus 11-verb live smoke check on a release flip, validates and
-//! atomically publishes `scoreboard.json`, and runs the regression ratchet with confirming reruns,
-//! 3-run hysteresis, and 24h storm cooldown. All errors fail open.
 
 use fleetd_infra::fs::configwrite::expand_path;
 use fleetd_infra::fs::{open_no_follow, read_regular, replace_atomic, LockGuard, ReplaceOptions};
@@ -30,7 +26,6 @@ pub const SEAT_UNKNOWN_MAX_SHARE_KEY: &str = "scoreboard.seat_unknown_max_share"
 
 pub const CORPUS_DEFAULT: &str = "{global}/artifacts/fleet/rust-only/corpus.tar";
 pub const DEFAULT_TIMEOUT_S: u64 = 900;
-/// One smoke call's backstop above fleetc's 60s cliCallTimeout (`a6fbb0643c`).
 pub const LIVE_SMOKE_TIMEOUT_S: u64 = 65;
 pub const LIVE_SMOKE_WARMING_TIMEOUT_S: f64 = 180.0;
 pub const LIVE_SMOKE_WARMING_BACKOFF_INITIAL_S: f64 = 1.0;
@@ -39,7 +34,7 @@ pub const LIVE_SMOKE_RESTART_WINDOW_S: f64 = 300.0;
 pub const DEFAULT_SMOKE_PREMISE_ID: &str = "a2a-comms-vision-taxonomy";
 pub const DEFAULT_SEAT_UNKNOWN_MAX_SHARE: f64 = 0.5;
 pub const ALERT_TIMEOUT_S: u64 = 15;
-pub const RATCHET_CHAT_ROOM: &str = "fleet-rebuild";
+pub const RATCHET_CHAT_ROOM: &str = "fleet-main";
 pub const SYSTEMD_LAUNCH_TIMEOUT_S: u64 = 15;
 pub const INSTRUMENT_FAULT: &str = "instrument_fault";
 pub const STALE_VENDOR_METER: &str = "stale_vendor_meter";
@@ -385,8 +380,6 @@ fn setting_words(map: &BTreeMap<String, Value>, key: &str) -> Vec<String> {
     out
 }
 
-/// Resolve the live native route (exact `fleetd/seats/nativeroute.py` semantics),
-/// or `None` when it routes nothing or settings do not supply ops + pilots.
 pub fn live_native_route(read: Option<&BTreeMap<String, Value>>) -> Option<Value> {
     let map = read?;
     let pilots = setting_words(map, NATIVE_PILOTS_KEY);
@@ -684,8 +677,6 @@ pub fn is_instrument_fault(
     None
 }
 
-/// Parse `fleet seat list` (`<seat>  <harness> <State> ...`) and `fleet chat seats`
-/// (`  <icon> <seat> [...]` + indented `state: <State> ...`) rows (`ea4ae63891`, `a9f8e66946`).
 pub fn seat_states(stdout: &str) -> (Option<String>, Vec<(String, String)>) {
     let mut seats = Vec::new();
     let mut pending_name: Option<String> = None;
@@ -901,8 +892,6 @@ fn env_value(environ: Option<&BTreeMap<String, String>>, key: &str) -> Option<St
     }
 }
 
-/// gen3 `fleetd/fleethome.py` `resolve`: the fleet home the environment names (`fleetd_infra::fabhome::named`), user-expanded
-/// and absolute, else `<HOME>/.fleet`.
 pub fn fleet_home(environ: Option<&BTreeMap<String, String>>) -> Option<PathBuf> {
     let env = |k: &str| env_value(environ, k);
     let named = fleetd_infra::fabhome::named(&env);
@@ -919,20 +908,14 @@ pub fn fab_home(environ: Option<&BTreeMap<String, String>>) -> Option<PathBuf> {
     fleetd_infra::fabhome::fab_home_in(&|k| env_value(environ, k))
 }
 
-/// gen3 `fabd/releasefollow.py` `fleet_global`: `<fleet home>/_global`.
 pub fn fleet_global(environ: Option<&BTreeMap<String, String>>) -> Option<PathBuf> {
     fleet_home(environ).map(|h| h.join("_global"))
 }
 
-/// The release follower's own state dir (gen3 `fabd/releasefollow.py` `state_dir()`): under the FAB home's `_global`,
-/// never the fleet home this worker's global_dir names (gen3 ffc8e54a36, 12-01 review: on the hub only
-/// `~/.fab/_global/.state/release-follow/state.json` exists).
 pub fn release_follow_state_dir(environ: Option<&BTreeMap<String, String>>) -> Option<PathBuf> {
     fab_home(environ).map(|h| h.join("_global").join(RELEASE_FOLLOW_STATE_SUBDIR))
 }
 
-/// gen3 `_front_restart_time` (scoreboardfollow.py:568-587): the later of the release follower's `deployed_at`
-/// (`releasefollow.load_state(releasefollow.state_dir())`, the FAB home) and the front's own READY time.
 pub fn front_restart_time(
     global_dir: Option<&Path>,
     now: Option<f64>,
@@ -1159,9 +1142,6 @@ fn wait_bounded(child: &mut Child, timeout_s: u64) -> io::Result<Option<i32>> {
     }
 }
 
-/// gen3's `subprocess.run(..., stdout=PIPE, stderr=PIPE, timeout=...)`: both pipes drain while the child runs (a child
-/// that writes past the pipe buffer, as `fleet store list`'s ~550 KB does, never blocks on a reader that is not reading),
-/// `input` is written on its own thread, and past `timeout_s` the child is killed.
 fn run_captured(mut cmd: Command, input: Option<&str>, timeout_s: u64) -> io::Result<Captured> {
     cmd.stdin(if input.is_some() { Stdio::piped() } else { Stdio::null() })
         .stdout(Stdio::piped())
@@ -1779,8 +1759,6 @@ pub fn is_live_release(global_dir: Option<&Path>, sha: &str) -> bool {
     if sha.is_empty() {
         return false;
     }
-    // gen3 releasefollow.live_release + seatpins._release_of: `front`, else `current`, counts only when it resolves to a
-    // directory directly in <estate>/releases.
     let estate = g.join("artifacts").join("fleet");
     let Ok(releases) = fs::canonicalize(estate.join("releases")) else {
         return false;
@@ -2564,7 +2542,6 @@ impl BoardRunner for ProcessBoardRunner {
             .stderr(Stdio::from(err_file))
             .spawn()
             .map_err(|e| e.to_string())?;
-        // gen3 _board_run: subprocess.run(..., timeout=timeout_s) -> "scoreboard job timed out after Ns".
         match wait_bounded(&mut child, timeout_s).map_err(|e| e.to_string())? {
             Some(rc) => Ok(rc),
             None => Err(format!("scoreboard job timed out after {timeout_s}s")),
@@ -2664,7 +2641,6 @@ fn board_run(
     }
 }
 
-/// A count as gen3's `%s` renders it: the number, or `None`.
 fn py_opt(n: Option<i64>) -> String {
     n.map_or_else(|| "None".to_string(), |v| v.to_string())
 }
@@ -2690,8 +2666,6 @@ pub struct WorkerOptions<'a> {
     pub environ: Option<&'a BTreeMap<String, String>>,
     pub now: Option<f64>,
     pub front_restart_override: Option<Option<f64>>,
-    /// The worker program a detached dispatch launches (gen3 `worker_argv`'s `sys.executable -m fabd.scoreboardfollow`,
-    /// the running program itself); None names [`WORKER_BIN`] on PATH.
     pub worker_bin: Option<&'a Path>,
 }
 
@@ -2895,8 +2869,6 @@ pub fn run_worker(
         .iter()
         .map(|r| json!({ "job_id": r.job_id, "pass": r.pass }))
         .collect();
-    // Same code, different nodes: judge and publish the highest pass count. Reverse so ties
-    // keep the first run, as in gen3's max. Only a first-run drop ever gets a rerun.
     let best = runs.iter_mut().rev().max_by_key(|r| r.pass).expect("runs non-empty");
     let drop_check = if unavailable.is_some() {
         DROP_UNAVAILABLE
@@ -3232,9 +3204,6 @@ pub fn parse_cli_args(args: &[String]) -> Result<CliArgs, String> {
     })
 }
 
-/// gen3 `main` (scoreboardfollow.py:1821-1856): `--run ...` runs the worker synchronously; `run [--detach] ...` is the
-/// release follower's trigger. Prints the result as one sorted JSON object and exits 0; a bad command line exits 2
-/// (argparse's code). `--global-dir` defaults to `releasefollow.fleet_global()` (`<fleet home>/_global`).
 pub fn main_with_args(args: &[String]) -> i32 {
     let cli = match parse_cli_args(args) {
         Ok(c) => c,

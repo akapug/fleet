@@ -1,12 +1,8 @@
-//! Systemd unit generation, `servicetier` slice/CPUWeight enforcement,
-//! deterministic host-standard `unit_path` (`92f5045a`), `old_timers_off`,
-//! sd-bus `unit_drain`, `unit_identity`, `restart-residents`, and `install_skills`.
 
 use crate::{atomic_write_file, ReleaseError};
 use fleetd_infra::crypto::{ed25519_public_key, hex_encode, sha256_hex, valid_public_key};
 use fleetd_infra::fs::read_regular;
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::ErrorKind;
@@ -40,6 +36,8 @@ pub struct UnitsSettings {
     #[serde(default = "UnitsSettings::def_bed_settle")] pub bed_settle_ms: u64,
     #[serde(default = "UnitsSettings::def_resident_stop_timeout", alias = "servicetier.resident_stop_timeout_s")]
     pub resident_stop_timeout_s: u64,
+    #[serde(default = "UnitsSettings::def_restart_front_only_on_change")]
+    pub(crate) restart_front_only_on_change: bool,
 }
 
 impl UnitsSettings {
@@ -63,10 +61,12 @@ impl UnitsSettings {
     pub const RESIDENT_STOP_TIMEOUT_KEY: &'static str = "servicetier.resident_stop_timeout_s";
     pub const MIN_RESIDENT_STOP_TIMEOUT_S: u64 = 1;
     pub const MAX_RESIDENT_STOP_TIMEOUT_S: u64 = 3600;
+    const RESTART_FRONT_ONLY_ON_CHANGE_KEY: &'static str = "deploy.restart_front_only_on_change";
     fn def_replace_batch() -> usize { Self::DEFAULT_FAB_RESTART_REPLACE_BATCH_SIZE }
     fn def_replace_interval() -> u64 { Self::DEFAULT_FAB_RESTART_REPLACE_INTERVAL_SECS }
     fn def_bed_settle() -> u64 { Self::DEFAULT_BED_SETTLE_MS }
     fn def_resident_stop_timeout() -> u64 { Self::DEFAULT_RESIDENT_STOP_TIMEOUT_S }
+    fn def_restart_front_only_on_change() -> bool { true }
 
     /// Overlay `servicetier.resident_stop_timeout_s` from a fleet `settings.json` object (honouring
     /// `_settings_until` deadlines via `fleetd_infra::settings_until::over`). A missing/unreadable file or an
@@ -84,6 +84,11 @@ impl UnitsSettings {
             .filter(|v| (Self::MIN_RESIDENT_STOP_TIMEOUT_S..=Self::MAX_RESIDENT_STOP_TIMEOUT_S).contains(v))
         {
             out.resident_stop_timeout_s = secs;
+        }
+        if let Some(only_on_change) = fleetd_infra::settings_until::over(&doc, Self::RESTART_FRONT_ONLY_ON_CHANGE_KEY, at)
+            .and_then(serde_json::Value::as_bool)
+        {
+            out.restart_front_only_on_change = only_on_change;
         }
         out
     }
@@ -108,6 +113,7 @@ impl Default for UnitsSettings {
             fab_restart_replace_interval_secs: Self::DEFAULT_FAB_RESTART_REPLACE_INTERVAL_SECS,
             bed_settle_ms: Self::DEFAULT_BED_SETTLE_MS,
             resident_stop_timeout_s: Self::DEFAULT_RESIDENT_STOP_TIMEOUT_S,
+            restart_front_only_on_change: true,
         }
     }
 }
@@ -158,9 +164,6 @@ pub fn verify_cgroup_readback(cpu_idle_raw: &str, settings: &UnitsSettings) -> R
     Ok(parsed)
 }
 
-// ---------------------------------------------------------------------------
-// Deterministic host-standard servicetier.unit_path (92f5045a)
-// ---------------------------------------------------------------------------
 
 /// Input for computing deterministic systemd `Environment=PATH=...`.
 /// Never reads ambient process `PATH` by default.
@@ -177,16 +180,13 @@ pub struct UnitPathInput {
 }
 
 impl UnitPathInput {
-    /// The installing user's own home, as gen3 `servicetier._resolve_home(None)` read it: `$HOME`, else the passwd entry
-    /// of this process's uid. A unit rendered from `UnitPathInput::default()` names no home, so its PATH carries no
-    /// ~/.local/bin, and a unit the user manager starts at boot (before any login imports a PATH) cannot find `claude`,
-    /// `fab` or `cv` (12-09 06:02Z boot: the front's usage keepalive answered "no `claude` on PATH" for every lapsed
-    /// pool account, and the claude max pool read UNKNOWN; gen3 92f5045aa6 fixed the same class and never landed).
     pub fn installing_user() -> Self {
-        use std::os::unix::fs::MetadataExt;
-        let passwd_home = std::fs::metadata("/proc/self").ok()
-            .and_then(|m| fleetd_infra::account::home(fleetd_infra::account::Account::Uid(m.uid())).ok().flatten())
-            .map(|h| h.to_string_lossy().into_owned());
+        let passwd_home = fleetd_infra::account::home(fleetd_infra::account::Account::Uid(
+            fleetd_infra::peer::effective_uid(),
+        ))
+        .ok()
+        .flatten()
+        .map(|h| h.to_string_lossy().into_owned());
         Self { home: std::env::var("HOME").ok(), passwd_home, ..Self::default() }
     }
 }
@@ -210,7 +210,6 @@ fn resolve_usable_home(home: Option<&str>, passwd_home: Option<&str>) -> Option<
     pick(home).or_else(|| pick(passwd_home))
 }
 
-/// Compute deterministic host-standard `PATH` for systemd units (`92f5045a`).
 pub fn unit_path(input: &UnitPathInput, settings: &UnitsSettings) -> Result<String, ReleaseError> {
     let (mut dirs, mut seen) = (Vec::new(), BTreeSet::new());
     let mut push_unique = |c: String| { if seen.insert(c.clone()) { dirs.push(c); } };
@@ -294,7 +293,7 @@ pub fn render_front_service(
     spec: &FrontServiceSpec,
     settings: &UnitsSettings,
 ) -> Result<String, ReleaseError> {
-    reject_retired_gen3_unit(&spec.unit_name)?;
+    reject_retired_prior_unit(&spec.unit_name)?;
     validate_slice_policy(&spec.slice_policy, settings)?;
     reject_unit_control("description", &spec.description)?;
     reject_unit_control("working_directory", &spec.working_directory)?;
@@ -337,85 +336,37 @@ pub fn render_front_service(
     Ok(lines.join("\n") + "\n")
 }
 
-// ---------------------------------------------------------------------------
-// Gen5 Land Resident boot-started user .service unit (zero Python)
-// ---------------------------------------------------------------------------
 
 pub const LAND_RESIDENT_DEFAULT_NICE: i8 = 19;
 pub const LAND_RESIDENT_DEFAULT_IO_CLASS: &str = "idle";
 pub const LAND_RESIDENT_DEFAULT_DRAIN_SECS: u64 = 1800;
 pub const LAND_RESIDENT_DEFAULT_RESTART_SEC: u32 = 5;
-const LAND_RESIDENT_DEFAULT_WIDTH: i32 = 4;
-const LAND_RESIDENT_WIDTH_KEY: &str = "land.pregate_max_concurrent";
 const LAND_RESIDENT_WIDTH_VARS: [&str; 2] = ["LAND_PREGATE_MAX_CONCURRENT", "LAND_PROBE_MAX"];
+pub const LAND_RESIDENT_SCRIPT_DEFAULTS: [(&str, &str); 5] = [
+    ("LAND_TRAIN_MAX", "12"),
+    ("LAND_TRAIN_GATHER_S", "240"),
+    ("LAND_GATE_CORES", "12:12"),
+    ("LAND_BATCH", "on"),
+    ("LAND_BATCH_P0", "on"),
+];
 
-/// Compute the deterministic systemd user unit name for a land destination key,
-/// matching `scripts/land`'s `resident_unit()`: `gen5-land-<sha256(dest)[:16]>.service`.
 pub fn land_resident_unit_name(dest_key: &str) -> Result<String, ReleaseError> {
     if dest_key.trim().is_empty() {
         return Err(ReleaseError::Usage("land resident dest_key must not be empty".to_owned()));
     }
     reject_unit_control("dest_key", dest_key)?;
     let digest = sha256_hex(dest_key.as_bytes());
-    Ok(format!("gen5-land-{}.service", &digest[..16]))
+    Ok(format!("current-land-{}.service", &digest[..16]))
 }
 
-/// Default live `LAND_*` environment contract for the boot-started Gen5 land resident.
 pub fn default_land_resident_env() -> BTreeMap<String, String> {
-    land_resident_env(LAND_RESIDENT_DEFAULT_WIDTH)
-}
-
-pub(crate) fn land_resident_env(width: i32) -> BTreeMap<String, String> {
     BTreeMap::from([
-        ("LAND_BATCH".to_owned(), "on".to_owned()),
-        ("LAND_BATCH_P0".to_owned(), "on".to_owned()),
         ("LAND_DOOR_ENGINE".to_owned(), "on".to_owned()),
         ("LAND_EARLY_CONFLICT".to_owned(), "on".to_owned()),
-        ("LAND_GATE_CORES".to_owned(), "12:12".to_owned()),
         ("LAND_GATE_PRIORITY".to_owned(), "p0".to_owned()),
         ("LAND_INPUT".to_owned(), String::new()),
-        (LAND_RESIDENT_WIDTH_VARS[0].to_owned(), width.to_string()),
-        (LAND_RESIDENT_WIDTH_VARS[1].to_owned(), width.to_string()),
         ("LAND_TIMEOUT_S".to_owned(), "2400".to_owned()),
-        ("LAND_TRAIN_GATHER_S".to_owned(), "240".to_owned()),
-        ("LAND_TRAIN_MAX".to_owned(), "12".to_owned()),
     ])
-}
-
-/// Read the same Fab settings file as `scripts/land` unless the release door was given an explicit path.
-pub(crate) fn land_resident_width(configured_path: &str, now_secs: u64) -> Result<i32, ReleaseError> {
-    let env = fleetd_infra::fabhome::process_env;
-    let some_env = |key| env(key).filter(|value| !value.is_empty());
-    let home = some_env("HOME");
-    let path = if configured_path.trim().is_empty() {
-        let Some(root) = some_env("FAB_HOME")
-            .or_else(|| some_env("FLEET_HOME"))
-            .map(PathBuf::from)
-            .or_else(|| home.as_deref().map(|home| Path::new(home).join(".fleet")))
-        else {
-            return Ok(LAND_RESIDENT_DEFAULT_WIDTH);
-        };
-        root.join("_global/settings.json")
-    } else {
-        fleetd_infra::fabhome::absolute(configured_path, home.as_deref(), None)
-    };
-    let invalid = |why: &str| {
-        ReleaseError::Usage(format!("invalid {LAND_RESIDENT_WIDTH_KEY} settings in {}: {why}", path.display()))
-    };
-    let raw = match fleetd_infra::fs::shared_target(&path).and_then(|p| read_regular(&p)) {
-        Ok(raw) => raw,
-        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(LAND_RESIDENT_DEFAULT_WIDTH),
-        Err(err) => return Err(invalid(&err.to_string())),
-    };
-    let settings: Value = serde_json::from_slice(&raw).map_err(|err| invalid(&err.to_string()))?;
-    let obj = settings.as_object().ok_or_else(|| invalid("expected one settings object"))?;
-    let width = fleetd_infra::settings_until::over(obj, LAND_RESIDENT_WIDTH_KEY, now_secs as f64)
-        .or_else(|| settings.pointer("/land/pregate_max_concurrent"));
-    let Some(width) = width else { return Ok(LAND_RESIDENT_DEFAULT_WIDTH) };
-    match width.as_f64() {
-        Some(n) if (1.0..=f64::from(i32::MAX)).contains(&n) && n.fract() == 0.0 => Ok(n as i32),
-        _ => Err(invalid("expected a whole number in 1..2147483647")),
-    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -485,9 +436,9 @@ pub struct InstalledLandResidentUnit {
 const LAND_RESIDENT_INSTALL_OWNS: [&str; 6] =
     ["LAND_DRIVER", "LAND_QUEUE_DIR", "LAND_LOCK", "LAND_REPO_ID", LAND_RESIDENT_WIDTH_VARS[0], LAND_RESIDENT_WIDTH_VARS[1]];
 
-/// Keep every `LAND_*` value the unit on disk holds unless the caller names that key (`extra_env`), and say each
-/// disagreement in one line. 12-08: the hub's reboot turned LAND_BATCH off and an install then made that the standing
-/// value; nobody decided it and nothing said so for six days.
+/// Keep every `LAND_*` value the unit on disk holds unless the caller names that key (`extra_env`), it is owned by
+/// the installer (identity and the two widths), or it equals one of `scripts/land`'s own defaults; say each
+/// disagreement, gone or kept, in one line.
 fn keep_land_switches(spec: &mut LandResidentUnitSpec, on_disk: &str, fresh: &str) -> Vec<String> {
     let values = |body: &str| -> BTreeMap<String, String> {
         body.lines()
@@ -503,7 +454,10 @@ fn keep_land_switches(spec: &mut LandResidentUnitSpec, on_disk: &str, fresh: &st
         if new == Some(&old) {
             continue;
         }
-        if LAND_RESIDENT_INSTALL_OWNS.contains(&key.as_str()) || spec.extra_env.contains_key(&key) {
+        if LAND_RESIDENT_INSTALL_OWNS.contains(&key.as_str())
+            || spec.extra_env.contains_key(&key)
+            || (new.is_none() && LAND_RESIDENT_SCRIPT_DEFAULTS.contains(&(key.as_str(), old.as_str())))
+        {
             lines.push(format!("{key}: {old} -> {}", new.map_or("unset", String::as_str)));
         } else {
             lines.push(format!("{key}: keeps {old} (this install's own value is {})", new.map_or("unset", String::as_str)));
@@ -537,8 +491,6 @@ fn validate_land_resident_widths(env: &BTreeMap<String, String>) -> Result<(), R
     Ok(())
 }
 
-/// Render a deterministic boot-started systemd `--user` `.service` unit for the Gen5 land resident
-/// running `main`'s `scripts/land --resident` directly (zero Python).
 pub fn render_land_resident_service(
     spec: &LandResidentUnitSpec,
     settings: &UnitsSettings,
@@ -661,18 +613,16 @@ pub fn install_land_resident_unit(
     })
 }
 
-/// Gen3 units retired live in the 12-10 gen3 census (Rows 7 & 8): refusing them in the
-/// renderer and release unit installer prevents any future render from resurrecting them.
-const RETIRED_GEN3_UNITS: [&str; 4] = [
+const RETIRED_PRIOR_UNITS: [&str; 4] = [
     "fab-ci-trunk",
     "fab-ci-trunk-attribution",
     "fab-ci-trunk-incremental",
     "fab-release-nightly",
 ];
 
-fn is_retired_gen3_unit(unit: &str) -> bool {
+fn is_retired_prior_unit(unit: &str) -> bool {
     let (base, _) = split_unit_suffix(unit.trim());
-    RETIRED_GEN3_UNITS.iter().any(|&retired| {
+    RETIRED_PRIOR_UNITS.iter().any(|&retired| {
         if base == retired {
             return true;
         }
@@ -689,8 +639,8 @@ fn is_retired_gen3_unit(unit: &str) -> bool {
     })
 }
 
-fn reject_retired_gen3_unit(unit: &str) -> Result<(), ReleaseError> {
-    if is_retired_gen3_unit(unit) {
+fn reject_retired_prior_unit(unit: &str) -> Result<(), ReleaseError> {
+    if is_retired_prior_unit(unit) {
         return Err(ReleaseError::Blocked(format!(
             "unit '{unit}' is a retired legacy unit and cannot be rendered or installed"
         )));
@@ -700,8 +650,8 @@ fn reject_retired_gen3_unit(unit: &str) -> Result<(), ReleaseError> {
 
 /// Render a deterministic systemd `.socket` unit (`Backlog=4096`, `SocketMode=0600`).
 pub fn render_front_socket(spec: &FrontSocketSpec, settings: &UnitsSettings) -> Result<String, ReleaseError> {
-    reject_retired_gen3_unit(&spec.unit_name)?;
-    reject_retired_gen3_unit(&spec.service_name)?;
+    reject_retired_prior_unit(&spec.unit_name)?;
+    reject_retired_prior_unit(&spec.service_name)?;
     let backlog = spec.backlog.unwrap_or(settings.socket_backlog);
     let mode = spec.socket_mode.as_deref().unwrap_or(&settings.socket_mode);
     Ok(format!(
@@ -712,7 +662,7 @@ pub fn render_front_socket(spec: &FrontSocketSpec, settings: &UnitsSettings) -> 
 
 /// Render door-managed timer `.service`, `.timer`, and optional `.path` units.
 pub fn render_timer_units(spec: &TimerUnitSpec, settings: &UnitsSettings) -> Result<RenderedTimerBundle, ReleaseError> {
-    reject_retired_gen3_unit(&spec.base_name)?;
+    reject_retired_prior_unit(&spec.base_name)?;
     validate_slice_policy(&spec.slice_policy, settings)?;
     let env_path = unit_path_env_line(&spec.path_input, settings)?;
     let (service_name, timer_name) = (format!("{}.service", spec.base_name), format!("{}.timer", spec.base_name));
@@ -914,9 +864,6 @@ fn exec_rust_binary_digest(line: &str) -> Option<&str> {
     ok.then_some(digest)
 }
 
-/// Describe what moved between two unit texts for the door's restart leg (`8cc5bdc2eef7` and
-/// follow-ups): only directive names / `[Section]` headers / `"a line with no directive"`, and
-/// `ExecStart`'s Rust binary digest cut to 12. No other values are ever emitted.
 pub fn describe_unit_text_diff(was: &str, now: &str) -> String {
     let (old, new) = (logical_unit_lines(was), logical_unit_lines(now));
     let (mut names, mut binary): (Vec<String>, Option<String>) = (Vec::new(), None);
@@ -961,6 +908,15 @@ pub fn plan_restart_residents_with_texts(
     let (mut selected, mut skipped, mut reasons, mut seen) = (Vec::new(), Vec::new(), BTreeMap::new(), BTreeSet::new());
     for unit in units {
         if unit.trim().is_empty() || !seen.insert(unit.clone()) { continue; }
+        if settings.restart_front_only_on_change {
+            if let Some((was, now)) = text_diffs.get(unit) {
+                if was == now {
+                    skipped.push(unit.clone());
+                    reasons.insert(unit.clone(), "front unchanged, not restarted".to_owned());
+                    continue;
+                }
+            }
+        }
         if selected.len() < settings.resident_restart_batch_limit {
             if let Some((was, now)) = text_diffs.get(unit) {
                 if let Some(line) = restart_leg_text_line(unit, was, now) { reasons.insert(unit.clone(), line); }
@@ -1211,7 +1167,7 @@ pub fn install_release_units(release_dir: &Path, unit_dir: &Path, scope: Option<
     let (discovered, front_socket) = discover_release_units(release_dir)?;
     let bases: Vec<String> = discovered.iter().map(|(b, _, _)| b.clone()).collect();
     for base in &bases {
-        reject_retired_gen3_unit(base)?;
+        reject_retired_prior_unit(base)?;
     }
     validate_release_unit_duties(release_dir, &bases)?;
     let real_release = release_dir.canonicalize().unwrap_or_else(|_| release_dir.to_path_buf());
@@ -1326,7 +1282,6 @@ pub trait UnitRestartRunner {
     fn restart_unit(&mut self, unit: &str) -> Result<UnitRestartResult, ReleaseError>;
 }
 
-/// Live `systemctl --user` restart runner with an enforced estate-scope guard and bed-life binding (`65b87429aa26`).
 pub struct ScopedSystemctlRunner {
     pub scope: Option<String>,
     pub systemctl_path: PathBuf,
@@ -1486,10 +1441,49 @@ impl StagingBedRunner {
     }
 }
 
-fn stop_bed_child(mut child: Child) {
-    let _ = fleetd_infra::isolation::kill_process_group(child.id());
-    let _ = child.kill();
-    let _ = child.wait();
+const BED_STOP_TERM_GRACE: Duration = Duration::from_secs(6);
+const BED_STOP_GROUP_DRAIN: Duration = Duration::from_secs(2);
+const BED_STOP_POLL: Duration = Duration::from_millis(10);
+
+fn drain_process_group(pgid: u32, drain_grace: Duration) {
+    let deadline = Instant::now() + drain_grace;
+    while fleetd_infra::isolation::process_group_alive(pgid) {
+        let _ = fleetd_infra::isolation::kill_process_group(pgid);
+        if Instant::now() >= deadline {
+            break;
+        }
+        std::thread::sleep(BED_STOP_POLL);
+    }
+}
+
+fn stop_bed_child(child: Child) {
+    stop_bed_child_with_grace(child, BED_STOP_TERM_GRACE, BED_STOP_GROUP_DRAIN);
+}
+
+fn stop_bed_child_with_grace(mut child: Child, term_grace: Duration, drain_grace: Duration) {
+    let pgid = child.id();
+    // Ask the unit leader to stop gracefully first (SIGTERM) so services like `fleetd` run
+    // orderly shutdown (`LockGuard::drop` explicit unlock + child cleanup) instead of being
+    // SIGKILLed while a background thread's pre-exec child still holds an inherited lock fd.
+    let _ = fleetd_infra::isolation::signal_pid(pgid, fleetd_infra::proc::SIGTERM);
+    let term_deadline = Instant::now() + term_grace;
+    let mut exited = false;
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) | Err(_) => {
+                exited = true;
+                break;
+            }
+            Ok(None) if Instant::now() >= term_deadline => break,
+            Ok(None) => std::thread::sleep(BED_STOP_POLL),
+        }
+    }
+    if !exited {
+        let _ = fleetd_infra::isolation::kill_process_group(pgid);
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+    drain_process_group(pgid, drain_grace);
 }
 
 impl Drop for StagingBedRunner {
@@ -1563,8 +1557,10 @@ impl UnitRestartRunner for StagingBedRunner {
             match fleetd_infra::child::exited_unreaped(&mut child) {
                 Ok(true) => {
                     // Own the group until teardown; a reaped leader's pid can be reused.
-                    let cleanup = fleetd_infra::isolation::kill_process_group(child.id());
+                    let pgid = child.id();
+                    let cleanup = fleetd_infra::isolation::kill_process_group(pgid);
                     let status = child.wait()?;
+                    drain_process_group(pgid, BED_STOP_GROUP_DRAIN);
                     let mut detail = format!("exited with {status}");
                     if let Some(pipe) = child.stderr.take() {
                         let mut buf = [0; 4096];
@@ -1747,6 +1743,210 @@ mod zombie_orphan_audit13_tests {
         assert!(
             proc_has_exited(grand_state),
             "StagingBedRunner::drop leaked alive grandchild pid {grand_pid} (state={grand_state:?})"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn staging_bed_restart_sends_sigterm_and_drains_group_lock_before_successor() {
+        use std::io::{BufRead, BufReader, Read, Write};
+        const MODE_ENV: &str = "FLEET_TEST_BED_RESTART_MODE";
+        const DIR_ENV: &str = "FLEET_TEST_BED_RESTART_DIR";
+        if let Ok(mode) = std::env::var(MODE_ENV) {
+            let dir = PathBuf::from(std::env::var_os(DIR_ENV).expect("fixture dir"));
+            let lock_file = dir.join("writer.lock");
+            let hold_fifo = dir.join("hold.fifo");
+            if mode == "hold_lock" {
+                let _lock = fleetd_infra::fs::LockGuard::try_exclusive(&lock_file)
+                    .expect("grandchild acquires writer lock");
+                let mut ready = fleetd_infra::fs::open_fifo_rdwr(&dir.join("ready.fifo")).unwrap();
+                writeln!(ready, "{}", std::process::id()).unwrap();
+                ready.flush().unwrap();
+                drop(ready);
+                let mut hold = fleetd_infra::fs::open_fifo_rdwr(&hold_fifo).unwrap();
+                let mut buf = [0u8; 1];
+                let _ = hold.read(&mut buf);
+                std::process::exit(0);
+            }
+            if mode == "v2" {
+                let mut v2 = fleetd_infra::fs::open_fifo_rdwr(&dir.join("v2.fifo")).unwrap();
+                let term_ok = fleetd_infra::fs::read_regular(&dir.join("term.ok"))
+                    .is_ok_and(|bytes| bytes == b"sigterm");
+                if !term_ok {
+                    let _ = writeln!(v2, "NO_SIGTERM_GRACE");
+                    let _ = v2.flush();
+                    eprintln!("NO_SIGTERM_GRACE");
+                    std::process::exit(1);
+                }
+                let _lock = match fleetd_infra::fs::LockGuard::try_exclusive(&lock_file) {
+                    Ok(guard) => guard,
+                    Err(err) => {
+                        let _ = writeln!(v2, "WRITER_LOCKED:{err}");
+                        let _ = v2.flush();
+                        eprintln!("WRITER_LOCKED: {err}");
+                        std::process::exit(1);
+                    }
+                };
+                writeln!(v2, "ok").unwrap();
+                v2.flush().unwrap();
+                drop(v2);
+                let mut hold = fleetd_infra::fs::open_fifo_rdwr(&hold_fifo).unwrap();
+                let mut buf = [0u8; 1];
+                let _ = hold.read(&mut buf);
+                std::process::exit(0);
+            }
+            panic!("unknown fixture mode {mode}");
+        }
+
+        struct Clean(PathBuf);
+        impl Drop for Clean {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let dir = std::env::temp_dir().join(format!(
+            "release-bed-restart-term-drain-{}-{nonce}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let _clean = Clean(dir.clone());
+        let units_dir = dir.join("units");
+        std::fs::create_dir_all(&units_dir).unwrap();
+        let ready_fifo = dir.join("ready.fifo");
+        let v2_fifo = dir.join("v2.fifo");
+        let hold_fifo = dir.join("hold.fifo");
+        fleetd_infra::fs::create_fifo(&ready_fifo, 0o600).unwrap();
+        fleetd_infra::fs::create_fifo(&v2_fifo, 0o600).unwrap();
+        fleetd_infra::fs::create_fifo(&hold_fifo, 0o600).unwrap();
+        let ready_rx = fleetd_infra::fs::open_fifo_rdwr(&ready_fifo).unwrap();
+        let v2_rx = fleetd_infra::fs::open_fifo_rdwr(&v2_fifo).unwrap();
+        let term_marker = dir.join("term.ok");
+        let exe = std::env::current_exe().unwrap();
+        let test_name = "units::zombie_orphan_audit13_tests::staging_bed_restart_sends_sigterm_and_drains_group_lock_before_successor";
+
+        // V1 installs a SIGTERM handler and spawns an in-group grandchild holding the
+        // `fleetd_infra::fs::LockGuard` exclusive writer lock.
+        let v1_sh = dir.join("v1.sh");
+        std::fs::write(
+            &v1_sh,
+            format!(
+                "#!/bin/sh\n\
+                 trap 'printf sigterm > \"{term}\"; exit 0' TERM\n\
+                 {mode_env}=hold_lock {dir_env}='{dir}' '{exe}' --exact '{test}' --test-threads=1 >/dev/null 2>&1 &\n\
+                 wait\n",
+                term = term_marker.display(),
+                mode_env = MODE_ENV,
+                dir_env = DIR_ENV,
+                dir = dir.display(),
+                exe = exe.display(),
+                test = test_name,
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&v1_sh, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        let unit_name = "fleet-scope-bed-term-svc.service";
+        std::fs::write(
+            units_dir.join(unit_name),
+            format!("[Service]\nExecStart=/bin/sh {}\n", v1_sh.display()),
+        )
+        .unwrap();
+
+        let mut bed = StagingBedRunner::new(&units_dir, "bed-term", 200).unwrap();
+        let first = bed.restart_unit(unit_name).unwrap();
+        assert!(first.ok, "v1 failed to start: {first:?}");
+        let v1_pid = first.pid.expect("v1 pid");
+
+        let mut grand_line = String::new();
+        BufReader::new(ready_rx).read_line(&mut grand_line).unwrap();
+        let grand_pid: u32 = grand_line.trim().parse().expect("numeric grand pid");
+
+        // Point the unit at V2 and restart through StagingBedRunner.
+        std::fs::write(
+            units_dir.join(unit_name),
+            format!(
+                "[Service]\nEnvironment={MODE_ENV}=v2\nEnvironment={DIR_ENV}={}\nExecStart={} --exact {test_name} --test-threads=1\n",
+                dir.display(),
+                exe.display(),
+            ),
+        )
+        .unwrap();
+        let second = bed.restart_unit(unit_name).unwrap();
+        assert!(
+            second.ok,
+            "v2 restart must observe graceful SIGTERM and drained writer lock: {second:?}"
+        );
+        assert!(
+            !fleetd_infra::isolation::process_group_alive(v1_pid),
+            "old unit process group {v1_pid} still alive after restart"
+        );
+        assert!(
+            proc_has_exited(proc_state(grand_pid)),
+            "in-group grandchild {grand_pid} still alive after restart"
+        );
+        let mut v2_line = String::new();
+        BufReader::new(v2_rx).read_line(&mut v2_line).unwrap();
+        assert_eq!(v2_line.trim(), "ok", "v2 reported error: {v2_line}");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn staging_bed_stop_escalates_to_sigkill_and_drains_group_when_sigterm_ignored() {
+        use std::io::{BufRead, BufReader};
+        struct Clean(PathBuf);
+        impl Drop for Clean {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let dir = std::env::temp_dir().join(format!(
+            "release-bed-stop-escalate-{}-{nonce}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let _clean = Clean(dir.clone());
+        let ready_fifo = dir.join("ready.fifo");
+        fleetd_infra::fs::create_fifo(&ready_fifo, 0o600).unwrap();
+        let ready_rx = fleetd_infra::fs::open_fifo_rdwr(&ready_fifo).unwrap();
+        let sh = dir.join("stubborn.sh");
+        std::fs::write(
+            &sh,
+            format!(
+                "#!/bin/sh\n\
+                 trap '' TERM\n\
+                 sleep 60 &\n\
+                 echo $! > '{ready}'\n\
+                 wait\n",
+                ready = ready_fifo.display(),
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&sh, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        let mut cmd = Command::new("/bin/sh");
+        cmd.arg(&sh).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+        fleetd_infra::isolation::configure_child_isolation(&mut cmd, &[], None).unwrap();
+        let child = cmd.spawn().unwrap();
+        let pgid = child.id();
+
+        let mut grand_line = String::new();
+        BufReader::new(ready_rx).read_line(&mut grand_line).unwrap();
+        let grand_pid: u32 = grand_line.trim().parse().expect("numeric grand pid");
+
+        stop_bed_child_with_grace(child, Duration::from_millis(100), Duration::from_secs(2));
+        assert!(
+            !fleetd_infra::isolation::process_group_alive(pgid),
+            "escalated stop left process group {pgid} alive"
+        );
+        assert!(
+            proc_has_exited(proc_state(grand_pid)),
+            "escalated stop left grandchild {grand_pid} alive"
         );
     }
 }
@@ -1966,5 +2166,41 @@ mod failopen_hardening_tests {
             victim.exists(),
             "remove_bed_scope_files followed symlinked default.target.wants and deleted outside file"
         );
+    }
+
+    #[test]
+    fn restart_front_only_on_change_skips_unchanged_units_when_true_and_restarts_when_false() {
+        let dir = std::env::temp_dir().join(format!("g5-units-restart-change-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let cfg = dir.join("settings.json");
+        fs::write(&cfg, r#"{"deploy.restart_front_only_on_change": true}"#).unwrap();
+        let on = UnitsSettings::default().with_fleet_settings(&cfg, 1_700_000_000.0);
+        let diffs = BTreeMap::from([(
+            "fleet-front-resident.service".to_owned(),
+            ("[Service]\nMemoryMax=1G\n".to_owned(), "[Service]\nMemoryMax=1G\n".to_owned()),
+        )]);
+        let plan_on = plan_restart_residents_with_texts(
+            &["fleet-front-resident.service".to_owned()],
+            &diffs,
+            &on,
+        );
+        assert!(plan_on.units.is_empty());
+        assert_eq!(plan_on.skipped, vec!["fleet-front-resident.service".to_owned()]);
+        assert_eq!(
+            plan_on.reasons.get("fleet-front-resident.service").map(String::as_str),
+            Some("front unchanged, not restarted")
+        );
+
+        fs::write(&cfg, r#"{"deploy.restart_front_only_on_change": false}"#).unwrap();
+        let off = UnitsSettings::default().with_fleet_settings(&cfg, 1_700_000_000.0);
+        let plan_off = plan_restart_residents_with_texts(
+            &["fleet-front-resident.service".to_owned()],
+            &diffs,
+            &off,
+        );
+        assert_eq!(plan_off.units, vec!["fleet-front-resident.service".to_owned()]);
+        assert!(plan_off.skipped.is_empty());
+        let _ = fs::remove_dir_all(&dir);
     }
 }

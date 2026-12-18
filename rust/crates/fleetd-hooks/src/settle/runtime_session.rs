@@ -1,6 +1,3 @@
-//! The runtime-session link (gen3 fleetd/hooks/record.py `note_runtime_session`, fired for every seat event from
-//! fleetd/hooks/policy.py `_observe`:322 once the answer has left).
-//!
 //! A natively joined seat's chat session is its key's session (the roster row's `session`, `native_binding.session_id`),
 //! but its hooks write counters.json under the harness's own session (Claude's session id, agy's conversationId). The link
 //! `<global>/.state/reflex-state/<canonical>/runtime-session.json` = `{"v": 1, "session_id": <harness session>}` joins
@@ -63,8 +60,6 @@ pub(crate) fn census() -> Vec<fleetd_infra::heap::Reading> {
     })]
 }
 
-/// gen3 `_seat.chat_session`'s canonical half: the proved caller's key session when its principal joined natively
-/// (`context["native_joined"]`), else none (its chat session is the harness session itself, so nothing is linked).
 pub fn canonical_of(caller: Option<&Value>) -> Option<String> {
     let caller = caller?;
     if caller.get("native_joined").and_then(Value::as_bool) != Some(true) {
@@ -73,10 +68,6 @@ pub fn canonical_of(caller: Option<&Value>) -> Option<String> {
     caller.get("session_id").and_then(Value::as_str).filter(|s| !s.is_empty()).map(str::to_owned)
 }
 
-/// gen3 `note_runtime_session(canonical, runtime)`: point the canonical session's link at `runtime`. Nothing is
-/// written when either is empty, they are the same session, or the link already names `runtime`. Uses a settled
-/// stat-keyed memo (2 s racy-clean window) so unchanged links skip disk reads while any external move or recent
-/// write is always read fresh from disk. True when the link was written.
 pub fn note(global_dir: &Path, canonical: &str, runtime: &str) -> bool {
     if canonical.is_empty() || runtime.is_empty() || canonical == runtime {
         return false;

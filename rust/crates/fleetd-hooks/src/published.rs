@@ -1,9 +1,3 @@
-//! A file this process just wrote, kept whole so a same-process reader answers from memory instead of
-//! re-reading and re-parsing it (gate-2 row 556f1e52d23f: `hubcost.book_entries` re-read and re-parsed the
-//! 1.61 MB `hub-cost-book.json` on nearly every call because the resident look clock rewrites it every
-//! `bones.snapshot_publish_s` with a fresh `published_at`, and the stat-keyed read cache missed every
-//! tick).
-//!
 //! THE STAMP IS THE POST-WRITE STAT, not the content: [`note`] runs right after the write lands and
 //! records the file's [`fleetd_infra::tail::StatKey`] beside the doc. [`doc`] re-stats the path and
 //! serves the held doc only while the key still matches — the bytes on disk are then provably the ones
@@ -44,12 +38,7 @@ struct BookEntry {
 static DOCS: OnceLock<Mutex<BTreeMap<PathBuf, Entry>>> = OnceLock::new();
 static BOOKS: OnceLock<Mutex<BTreeMap<PathBuf, BookEntry>>> = OnceLock::new();
 
-/// The one lock every writer of a [`note`]d file holds across its write AND [`note`], in that order
-/// (capacity_hubcost.rs `merge_cap_snapshot`/`publish_rulehost_snapshots`, hubcost.rs `publish_book`,
-/// book.rs `publish_batched_with_hook`). Without it two writers can land write A, write B, note B,
-/// note A — A's doc stamped with the stat of B's bytes, served as B's content until the next write
-/// (row 615689b3c6f9). The stat cannot come from the staged temp file instead:
-/// [`StatKey`] carries ctime, which the rename itself moves.
+/// The one lock every writer of a [`note`]d file holds across its write AND [`note`], in that order (capacity_hubcost.rs `merge_cap_snapshot`/`publish_rulehost_snapshots`, hubcost.rs `publish_book`, book.rs `publish_batched_with_hook`).
 static WRITE: Mutex<()> = Mutex::new(());
 
 /// Hold across a noted file's write and its [`note`] / [`note_book`]. A leaf lock: [`note`] and

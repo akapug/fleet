@@ -6,9 +6,6 @@ import (
 	"testing"
 )
 
-// F6: `fab dispatch` is core. Every review-dispatch spelling main serves routes `new` to its owner verb on the fleet
-// socket (owner.run), exactly as main serves it, and none resolves onto the compat transport that answered it as
-// retired. tests/fleetd/test_review_dispatch_served.py drives each verb end to end; this is the client half.
 func TestReviewDispatchSpellingsRouteToTheirOwnerVerb(t *testing.T) {
 	served := map[string]string{
 		"fab dispatch": "fab dispatch", "fab dispatch send": "fab dispatch", "fab dispatch add": "fab dispatch",

@@ -1,12 +1,3 @@
-//! `fleet capabilities [--public] [--json]`: the wired-substrate self-index (gen3 `fleetd/capabilityverb.py` over the catalog
-//! `fleetd/hooks/capability.py` holds, fleet-rebuild d343085b0f, moved there from gen 1's fleet/capability.py).
-//!
-//! The catalog is gen3's eight rows, verbatim. The live/absent dot is gen3's probe (`is_wired`): a CORE row is live unless it
-//! names a product whose entry unit is not installed (gen3 `PRODUCT_UNITS` maps `fab` to the module fleetd/fabric.py,
-//! which neither gen3's tree nor this one ships, so both read it absent); a POWERPACK row is live by its explicit
-//! `FLEET_CAP_<ID>` flag, else its executable on the CALLER's PATH, else its MCP server (no shipped row names one). gen3's
-//! host-authored private powerpacks read an always-empty layer (`_authored_powerpacks`), so none is added here, and
-//! `--public` keeps the public rows, which is every shipped row. READ-ONLY: it starts nothing.
 
 use fleetd_infra::duty::CliAnswer;
 use fleetd_infra::pyjson::{dumps_indented_utf8, PyJson};
@@ -17,10 +8,8 @@ pub const USAGE: &str = "usage: fleet capabilities [--public] [--json]\nThe wire
 /// The caller environment the probe reads: the PATH a powerpack's executable is looked up on, and each powerpack's flag.
 pub const CALLER_ENV: [&str; 2] = ["PATH", "FLEET_CAP_RECALL"];
 
-/// One catalog row: (field, value) in gen3's order; `tier`, `visibility`, and optional `product` / `exe` / `mcp`.
 type Row = &'static [(&'static str, &'static str)];
 
-/// gen3 hooks/capability.py `TOOLS`, verbatim.
 pub const TOOLS: [Row; 8] = [
     &[("id", "chat-deliver"), ("verb", "fleet chat deliver"), ("tool", "fleet chat deliver"),
       ("what", "push a per-toolcall whisper to the fleet — fires on EVERY tool call, fleet-wide (the a2a/whisper/meld primitive)"),
@@ -68,7 +57,6 @@ fn field(row: &[(&'static str, &'static str)], key: &str) -> Option<&'static str
     row.iter().find(|(k, _)| *k == key).map(|(_, v)| *v)
 }
 
-/// gen3 `_flag`: FLEET_CAP_<ID> as 1/true/yes/on or 0/false/no/off/''; anything else defers to the row's own probe.
 fn flag(id: &str, env: &BTreeMap<String, String>) -> Option<bool> {
     let raw = env.get(&format!("FLEET_CAP_{}", id.to_uppercase().replace('-', "_")))?;
     match raw.trim().to_lowercase().as_str() {
@@ -80,7 +68,6 @@ fn flag(id: &str, env: &BTreeMap<String, String>) -> Option<bool> {
 
 const MAX_PATH_ENTRIES: usize = 256;
 
-/// gen3 `_exe_on_path`: an executable file named `name` on the PATH the caller passed; the front's own PATH is not read.
 fn exe_on_path(name: &str, env: &BTreeMap<String, String>) -> bool {
     use std::os::unix::fs::PermissionsExt;
     if name.is_empty() || name == "." || name == ".." || name.contains('/') || name.contains('\0') {
@@ -98,10 +85,8 @@ fn exe_on_path(name: &str, env: &BTreeMap<String, String>) -> bool {
     })
 }
 
-/// gen3 `is_wired`.
 pub fn is_wired(row: &[(&'static str, &'static str)], env: &BTreeMap<String, String>) -> bool {
     if field(row, "tier") == Some("core") {
-        // gen3 `product_installed`: no product's entry unit (fleetd/fabric.py for `fab`) ships, so a row naming one reads absent.
         return field(row, "product").is_none();
     }
     if let Some(f) = field(row, "id").and_then(|id| flag(id, env)) {
@@ -114,7 +99,6 @@ pub fn is_wired(row: &[(&'static str, &'static str)], env: &BTreeMap<String, Str
     false
 }
 
-/// gen3 `rows`: every catalog row with its live dot; `public` keeps the public ones.
 fn rows(public: bool, env: &BTreeMap<String, String>) -> Vec<(Row, bool)> {
     TOOLS.iter().copied()
         .filter(|r| !public || field(r, "visibility") == Some("public"))
@@ -122,7 +106,6 @@ fn rows(public: bool, env: &BTreeMap<String, String>) -> Vec<(Row, bool)> {
         .collect()
 }
 
-/// gen3 `render`: CORE then POWERPACK, each row a dot, its verb and what, then its wired-via.
 fn render(rows: &[(Row, bool)]) -> Vec<String> {
     let mut lines = vec!["fleet capabilities — what fleet gives you (● live · ○ absent)".to_owned(), String::new()];
     for (tier, label) in [("core", "CORE"), ("powerpack", "POWERPACK")] {
@@ -144,7 +127,6 @@ fn render(rows: &[(Row, bool)]) -> Vec<String> {
     lines
 }
 
-/// gen3 `json.dumps(rows, indent=2, ensure_ascii=False, sort_keys=True)`.
 fn as_json(rows: &[(Row, bool)]) -> Vec<String> {
     let docs = rows.iter().map(|(r, live)| {
         let mut pairs: Vec<(String, PyJson)> = r.iter().map(|(k, v)| (k.to_string(), PyJson::Str(v.to_string()))).collect();
@@ -155,7 +137,6 @@ fn as_json(rows: &[(Row, bool)]) -> Vec<String> {
     dumps_indented_utf8(&PyJson::Array(docs), 2).split('\n').map(str::to_owned).collect()
 }
 
-/// `fleet capabilities ...` (gen3 `serve`): `args` are the words after the verb, `env` the caller's environment.
 pub fn serve(args: &[String], env: &BTreeMap<String, String>) -> CliAnswer {
     let (mut public, mut json) = (false, false);
     for word in args {

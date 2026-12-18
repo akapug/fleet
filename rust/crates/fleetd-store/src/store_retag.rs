@@ -1,15 +1,3 @@
-//! `fleet store keywords`'s writes (gen3 fleetd/hooks/store/write.py `retag`, `_retag_update`, `_retag_legacy`;
-//! writecmd.py `keywords`): the legacy `--add/--remove/--set` widen-or-narrow, and the bound `fleet.store.retag/1`
-//! transaction fleetd/calibrate.py writes through. A bound call names the state root, the entry's type and physical path,
-//! and an operation id; `--expect` holds the write to the bytes the caller rehearsed against, the receipt rides in the
-//! entry's own `evidence_log` (its `after_state` the hash of the artifact without that field), `--inspect-operation`
-//! reads the operation's standing, and `--undo-operation` takes it back only while the entry is as the operation left it.
-//!
-//! ONE KEYWORDS WRITER, EDITING THE ARTIFACT IN PLACE. gen3 re-renders the entry through its type's writer; for an entry
-//! gen3's writer wrote, that changes exactly the keyword line (a heuristic's `trigger:` and its body's trigger line),
-//! `last_updated:` (not a lexicon's) and `evidence_log:`, and this module edits exactly those lines under the entry
-//! directory's fence, so every other byte stays the author's. The one divergence: gen3 would also rewrite a hand-authored
-//! entry into its writer's canonical shape; here such an entry keeps its shape and gains only those lines.
 
 use crate::events::receipts;
 use crate::store_cmd_argv::{parse_argv, ParsedArgs};
@@ -23,14 +11,11 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 pub const CONTRACT: &str = "fleet.store.retag/1";
-/// gen3 `write._KEYWORD_TYPES`.
 const KEYWORD_TYPES: [&str; 4] = ["prior", "heuristic", "reference", "lexicon"];
-/// gen3 `writecmd.RETAG_FLAGS`: any one of them takes the contract branch.
 const RETAG_FLAGS: [&str; 7] =
     ["--expect", "--operation", "--undo-operation", "--inspect-operation", "--state-root", "--entry-path", "--json"];
 const RETEST: &str = "  now RETEST: replay the incident's own calls in order (fleet store resolve --act '<command or PreToolUse JSON>') and name how many steps before the deciding act the rule arrives; then fleet store resolve \"<words>\" with a must-MISS control from ordinary traffic";
 
-/// One bound retag/1 request: gen3 `write.retag`'s guarded arguments.
 #[derive(Clone, Debug, Default)]
 pub struct Request {
     pub id: String,
@@ -84,7 +69,6 @@ fn text_of(p: &Path) -> String {
     p.to_string_lossy().into_owned()
 }
 
-/// gen3 `_kw_list`: a keyword CSV as an ordered list, whitespace collapsed, case-insensitive duplicates dropped.
 pub fn kw_list(raw: &str) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     for part in raw.split(',') {
@@ -96,8 +80,6 @@ pub fn kw_list(raw: &str) -> Vec<String> {
     out
 }
 
-/// gen3 `_artifact_state`: the hash of the artifact without its frontmatter's `evidence_log:` line (a receipt cannot hash
-/// itself).
 pub fn artifact_state(text: &str) -> String {
     let mut fences = 0;
     let mut kept = String::new();
@@ -113,7 +95,6 @@ pub fn artifact_state(text: &str) -> String {
     sha256_hex(kept.as_bytes())
 }
 
-/// gen3 `_write_operand`: reconcile a `type:` prefix on the id with `--type`. -> (the id, the type).
 fn write_operand(eid: &str, ctype: Option<&str>) -> Result<(String, Option<String>), String> {
     let ctype = ctype.map(|t| if t == "premise" { "prior" } else { t });
     let typed = eid.trim().split_once(':').and_then(|(_, tail)| parse_typed_id(eid).0.map(|t| (t, tail)));
@@ -199,7 +180,6 @@ impl Doc {
         }
     }
 
-    /// gen3 `_set_entry_keywords` as each type's writer serializes it.
     fn keywords(&mut self, keywords: &str) {
         match self.etype.as_str() {
             "heuristic" => {
@@ -274,7 +254,6 @@ impl Held {
         self.fields.get(key).cloned().unwrap_or_default()
     }
 
-    /// gen3's parsed `keywords`: a heuristic's trigger.
     fn keywords(&self) -> String {
         if self.entry.entry_type == "heuristic" {
             self.fields.get("trigger").or_else(|| self.fields.get("keywords")).cloned().unwrap_or_default()
@@ -299,7 +278,6 @@ fn kind_is(r: &PyJson, kind: &str, op: Option<&str>) -> bool {
     r.get("kind").and_then(PyJson::as_str) == Some(kind) && op.is_none_or(|op| r.get("operation").and_then(PyJson::as_str) == Some(op))
 }
 
-/// gen3 `_retag_update`: the keyword list after the request. Refuses an empty result; equal to `before` writes nothing.
 fn after_of(id: &str, before: &[String], add: Option<&str>, remove: Option<&str>, replace: Option<&str>) -> Result<Vec<String>, String> {
     let after = match replace {
         Some(r) => kw_list(r),
@@ -342,7 +320,6 @@ fn write_update(held: &Held, joined: &str, receipt: Option<PyJson>, ts: &str) ->
     held.publish(&doc.text())
 }
 
-/// A fresh receipt operation (gen3 `uuid.uuid4().hex`).
 fn uuid_hex() -> String {
     let mut b = fleetd_infra::crypto::random_bytes::<16>().unwrap_or([0; 16]);
     b[6] = (b[6] & 0x0f) | 0x40;
@@ -350,7 +327,6 @@ fn uuid_hex() -> String {
     b.iter().map(|x| format!("{x:02x}")).collect()
 }
 
-/// The receipt `_retag_update` appends (gen3's key order).
 fn receipt_of(held: &Held, head: Vec<(&str, PyJson)>, joined: &str, ts: &str) -> PyJson {
     let mut r = PyJson::Object(head.into_iter().map(|(k, v)| (k.to_string(), v)).collect());
     r.set("kind", s("store.retag"));
@@ -364,8 +340,6 @@ fn receipt_of(held: &Held, head: Vec<(&str, PyJson)>, joined: &str, ts: &str) ->
 
 // -- the bound transaction -----------------------------------------------------------------------------------------
 
-/// `fleet store keywords <words>` when they write (gen3 commands.py's dispatch: an id and `--add/--remove/--set` or any
-/// retag/1 flag): (stdout, stderr, rc). None: the words are a read, or do not parse (the caller's parse refuses them).
 pub fn keywords(home: &Path, words: &[&str], project: Option<&str>, actor: &str, now: f64) -> Option<(String, String, u8)> {
     let ns = parse_argv("keywords", words).ok()?;
     if ns.pos.is_empty() {
@@ -377,8 +351,6 @@ pub fn keywords(home: &Path, words: &[&str], project: Option<&str>, actor: &str,
     ["--add", "--remove", "--set"].iter().any(|f| ns.has(f)).then(|| legacy(home, &ns, project, actor, now))
 }
 
-/// `fleet store keywords <id> --type T --state-root R --entry-path P --operation OP --json [...]`: gen3
-/// `writecmd.keywords`' contract branch. -> (stdout, stderr, rc).
 fn command(home: &Path, ns: &ParsedArgs, project: Option<&str>, actor: &str, now: f64) -> (String, String, u8) {
     let r = Request::of(ns, project);
     let full = [&r.ctype, &r.state_root, &r.entry_path, &r.operation].iter().all(|v| truthy(v));
@@ -394,8 +366,6 @@ fn command(home: &Path, ns: &ParsedArgs, project: Option<&str>, actor: &str, now
     (format!("{}\n", pyjson::dumps_spaced(&answer)), String::new(), rc)
 }
 
-/// The contract's envelope for `r` over the store at `home` (gen3 `home.global_dir()`), its keys sorted as gen3's
-/// `json.dumps(..., sort_keys=True)` writes them; rc 1 for a refusal.
 pub fn answer(home: &Path, r: &Request, actor: &str, now: f64) -> (PyJson, u8) {
     match transact(home, r, actor, now) {
         Ok(answer) => (answer, 0),
@@ -416,7 +386,6 @@ pub fn answer(home: &Path, r: &Request, actor: &str, now: f64) -> (PyJson, u8) {
     }
 }
 
-/// gen3 `write.retag`'s guarded path. Ok: the envelope; Err: the refusal's words.
 fn transact(home: &Path, r: &Request, actor: &str, now: f64) -> Result<PyJson, String> {
     let ctype = r.ctype.as_deref().unwrap_or("");
     let op = r.operation.as_deref().unwrap_or("");
@@ -529,7 +498,6 @@ fn transact(home: &Path, r: &Request, actor: &str, now: f64) -> Result<PyJson, S
 // -- the legacy write ----------------------------------------------------------------------------------------------
 
 /// Refuse empty `--add`/`--remove` CSVs and malformed `route:`/`notice:`/`answer:` declaring cells on legacy writes.
-/// `--set` with an empty CSV is left to [`after_of`] so it answers gen3's exact "NO keywords" refusal.
 fn validate_legacy_csv(raw: &str, require_non_empty: bool, check_decl: bool) -> Result<(), String> {
     let parsed = kw_list(raw);
     if require_non_empty && parsed.is_empty() {
@@ -552,9 +520,6 @@ fn validate_legacy_csv(raw: &str, require_non_empty: bool, check_decl: bool) -> 
     Ok(())
 }
 
-/// `fleet store keywords <id> --add/--remove/--set` (gen3 `_retag_legacy` and writecmd `keywords`' report). An
-/// entry already carrying a bound receipt gets one for this write too, under a fresh operation, so an undo of the bound
-/// operation can tell the entry moved on.
 fn legacy(home: &Path, ns: &ParsedArgs, project: Option<&str>, actor: &str, now: f64) -> (String, String, u8) {
     let refuse = |why: String| (String::new(), format!("fleet store keywords: {why}\n"), 1);
     let (add, remove, replace) = (ns.get("--add"), ns.get("--remove"), ns.get("--set"));

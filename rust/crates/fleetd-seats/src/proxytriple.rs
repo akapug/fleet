@@ -1,8 +1,3 @@
-//! A claude-proxy seat's start triple: where claude sends its requests (ANTHROPIC_BASE_URL, the seat's wall-hold front or its
-//! proxy) and the 0600 file its bearer is read from at exec (gen3 harnesses.py `start_for`'s CLAUDE_PROXY branch and
-//! `wallhold_url`). Its own module beside [`crate::proxy`] (gen3 proxy.py: find, start, confirm the proxy), since it ports
-//! the start composer, not the proxy's lifecycle. Every refusal says why, so a seat is never started bare and never on a
-//! front that did not prove its port (12-09: starts with neither came up "Not logged in").
 
 use serde_json::{Map, Value};
 use std::path::Path;
@@ -40,7 +35,6 @@ pub fn start_port(record: &Map<String, Value>) -> Option<i64> {
     port.filter(|p| (1..=65_535).contains(p))
 }
 
-/// `proxy.freeze_on_wall` as gen3 reads it (`home.setting(...) is True`): its catalog default (true) when no value resolves.
 pub(crate) fn freeze_on_wall(setting: crate::proxy::Setting<'_>) -> bool {
     match setting("proxy.freeze_on_wall") { None | Some(Value::Null) => true, Some(v) => v == Value::Bool(true) }
 }
@@ -58,15 +52,12 @@ pub(crate) fn route_url(route: &Path) -> Result<String, String> {
         .ok_or_else(|| format!("its route {} is not ASCII", route.display()))
 }
 
-/// gen3 harnesses.py `FRONT_ROUTE` (`\Ahttp://127\.0\.0\.1:([0-9]{1,5})\Z`): the loopback port a route names.
 pub(crate) fn route_port(url: &str) -> Option<u16> {
     let digits = url.strip_prefix("http://127.0.0.1:")?;
     if digits.is_empty() || digits.len() > 5 || !digits.bytes().all(|b| b.is_ascii_digit()) { return None; }
     digits.parse::<u32>().ok().filter(|p| (1..65_536).contains(p)).map(|p| p as u16)
 }
 
-/// gen3 harnesses.py `wallhold_url`: the front `route` names when it answers NOW, on `proxy.freeze_front_health_path`, as the
-/// `wallhold` front of `port`; else why not. One file read and one probe; it neither starts nor supervises a front.
 fn wallhold_url(route: &str, port: i64, setting: crate::proxy::Setting<'_>, probe: Probe<'_>) -> Result<String, String> {
     let url = route_url(Path::new(route))?;
     let front = route_port(&url).ok_or_else(|| format!("its route names {url:?}, not http://127.0.0.1:<port>"))?;

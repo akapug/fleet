@@ -1,8 +1,4 @@
-//! ops.stats: every call the front answered, by op, by its answer (answered, or refused with its reason), and its wall
-//! time from the request read to the answer written (what the caller waited), as p50/p99/max, and apart from it, as
-//! `settle`, the staged work the front settled after the answer was written (`Duty::settled`). Counted once the answer left. Cheap at rest: no
-//! thread, no timer; a call adds to one row under one lock. Only the route table's ops are rows, so a caller cannot grow
-//! the meter with made-up names. Gen4 fleetd-rs had the op (fleetd-core opmeter.rs); this is the front's own.
+//! ops.stats: every call the front answered, by op, by its answer (answered, or refused with its reason), and its wall time from the request read to the answer written (what the caller waited), as p50/p99/max, and apart from it, as `settle`, the staged work the front settled after the answer was written (`Duty::settled`).
 
 use fleetd_console::{FrontGaugesSnapshot, FrontHealth, UnansweredCall};
 use serde_json::{json, Map, Value};
@@ -63,8 +59,27 @@ impl Clock {
     }
 }
 
+/// Lifetime sums of completed duty bodies, not connections, joined attempts or worker threads.
+#[derive(Default, serde::Serialize)]
+struct BodyIo {
+    measured: u64,
+    unavailable: u64,
+    rchar: u64,
+    wchar: u64,
+}
+
+impl BodyIo {
+    fn add(&mut self, other: &Self) {
+        self.measured += other.measured;
+        self.unavailable += other.unavailable;
+        self.rchar = self.rchar.saturating_add(other.rchar);
+        self.wchar = self.wchar.saturating_add(other.wchar);
+    }
+}
+
 #[derive(Default)]
 struct Row {
+    body_io: BodyIo,
     calls: u64,
     answered: u64,
     /// Calls whose answer never reached the client (it hung up mid-flight): their own counted row,
@@ -83,6 +98,7 @@ struct Row {
 
 impl Row {
     fn add(&mut self, other: &Row) {
+        self.body_io.add(&other.body_io);
         self.calls += other.calls;
         self.answered += other.answered;
         self.abandoned += other.abandoned;
@@ -92,7 +108,7 @@ impl Row {
 
     fn report(&self) -> Map<String, Value> {
         let refused = self.calls - self.answered - self.abandoned;
-        let mut row = json!({"calls": self.calls, "answered": self.answered, "refused": refused});
+        let mut row = json!({"calls": self.calls, "answered": self.answered, "refused": refused, "body_io": self.body_io});
         if self.abandoned > 0 {
             row["abandoned"] = json!(self.abandoned);
         }
@@ -190,6 +206,17 @@ fn hook_unavailable_why(detail: Option<&str>) -> String {
 pub(crate) enum HookAnswer { Answered, HandedBack }
 
 impl Meter {
+    /// Called once on the executing thread before publishing its result. `op` is the routed duty op.
+    pub(crate) fn record_body_io(&self, op: String, io: crate::recorder::CallIo) {
+        let mut rows = self.rows.lock().unwrap_or_else(|e| e.into_inner());
+        let row = rows.entry(op).or_default();
+        if io.filled {
+            row.body_io.add(&BodyIo { measured: 1, unavailable: 0, rchar: io.rchar, wchar: io.wchar });
+        } else {
+            row.body_io.unavailable += 1;
+        }
+    }
+
     /// One call to a table op, answered (`refusal` None) or refused: `took` from its request read to its answer
     /// written, what the caller waited, and `settled`, the staged work the front settled after that, when there was any.
     /// `refusal_detail` is the answer's own detail; the refusal class stays the `refusals` key, while a
@@ -214,12 +241,7 @@ impl Meter {
         if refusal == Some("hook_unavailable") { self.record_unanswered(op, &hook_unavailable_why(refusal_detail)); }
     }
 
-    /// One call to a table op whose client hung up before the answer left: counted as `abandoned`,
-    /// never as answered or refused (the client saw neither). A long-poll wait (`route.waits`:
-    /// `chat.wait`, `chat.rapid_wait`, `replica.since`) is not an unanswered call: a waiter leaving
-    /// before a ring or hold end is the caller retiring its wait, matching gen3 where `/health`
-    /// counted only `hooks-unanswered.jsonl` (which `chat.wait` never writes) and separated client
-    /// cancels (`fleetd/server.py` `Handler.waits`, `fleetd/frontgauges.py`, `fleetd/hookverbs.py`).
+    /// One call to a table op whose client hung up before the answer left: counted as `abandoned`, never as answered or refused (the client saw neither).
     pub fn record_abandoned(&self, op: &str, took: Duration, settled: Option<Duration>) {
         let mut rows = self.rows.lock().unwrap_or_else(|e| e.into_inner());
         let row = rows.entry(op.to_string()).or_default();
@@ -382,6 +404,21 @@ impl FrontHealth for Meter {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn body_io_distinguishes_missing_from_zero_without_counting_answers() {
+        use crate::recorder::CallIo;
+        let m = Meter::default();
+        let snapshot = Some(CallIo { filled: true, ..Default::default() });
+        m.record_body_io("a".into(), CallIo::delta(None, snapshot));
+        m.record_body_io("b".into(), CallIo::delta(snapshot, None));
+        m.record_body_io("b".into(), CallIo::delta(snapshot, snapshot));
+        let report = m.report();
+        assert_eq!(report["ops"]["a"]["body_io"]["measured"], 0);
+        assert_eq!(report["ops"]["b"]["body_io"]["measured"], 1);
+        assert_eq!(report["totals"]["calls"], 0);
+        assert_eq!(report["totals"]["body_io"], json!({"measured": 1, "unavailable": 2, "rchar": 0, "wchar": 0}));
+    }
 
     #[test]
     fn quantiles_come_from_the_buckets() {

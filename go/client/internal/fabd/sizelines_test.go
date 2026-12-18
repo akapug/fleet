@@ -5,7 +5,6 @@ import (
 	"testing"
 )
 
-// SizeLines names the kinds it left out as unmetered (fabd/kinduse.py Book.left_out), as fabd/client.py's size_lines does.
 func TestSizeLinesNamesUnmeteredKindsLeftOut(t *testing.T) {
 	if got := SizeLines(map[string]any{"sizes": []any{}}); got != nil {
 		t.Fatalf("no rows and none left out prints nothing, as before: %q", got)

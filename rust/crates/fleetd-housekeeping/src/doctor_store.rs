@@ -1,9 +1,8 @@
-//! Read-only `fleet store doctor` audit (exact port of Gen3 `store/doctor.rs`):
-//! real statement corpus profile + prompt census profile retrieval-field audit.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -67,12 +66,41 @@ pub struct StoreDoctorReport {
     pub dup_statements: Vec<(String, String)>,
     pub old_sentinel: Vec<String>,
     pub total_defects: usize,
+    /// The store directories walked.
+    #[serde(default)]
+    pub roots_checked: usize,
+    /// Entry files under those directories; `files_scanned + unscanned`.
+    #[serde(default)]
+    pub files_total: usize,
+    #[serde(default)]
+    pub files_scanned: usize,
+    /// Entry files left unread when `store.doctor_deadline_ms` ran out: no verdict covers them.
+    #[serde(default)]
+    pub unscanned: usize,
+    /// A file (or directory) that is there and would not read.
+    #[serde(default)]
+    pub unreadable_files: Vec<String>,
+    /// A file that read but holds no entry frontmatter.
+    #[serde(default)]
+    pub unparseable_files: Vec<String>,
+    /// Live entries the near-duplicate check covered, of `live_entries`.
+    #[serde(default)]
+    pub dup_checked: usize,
+    /// Statement pairs the near-duplicate check compared word by word (the rest share no prefix word).
+    #[serde(default)]
+    pub dup_compared: usize,
+    /// The deadline the audit ran under (`store.doctor_deadline_ms`); 0 when it ran unbounded.
+    #[serde(default)]
+    pub deadline_ms: u64,
+    /// The deadline cut the audit: some files or live entries carry no verdict.
+    #[serde(default)]
+    pub partial: bool,
+    /// A whole audit with no file fault and no defect.
+    #[serde(default)]
+    pub ok: bool,
 }
 
-/// The directories the fleet-global store lens reads (duty 11's own `scoped_roots` walk: culture, adopted, the
-/// `premises`/`heuristics`/... type dirs under `fleet_global`). gen3's doctor read `store.load`'s roots; the port read
-/// `<fleet_global>/store`, which no store has, so `fleet store doctor` and the sensor-bound rules check walked zero
-/// rows and answered clean.
+/// The directories the fleet-global store lens reads (duty 11's own `scoped_roots` walk: culture, adopted, the `premises`/`heuristics`/... type dirs under `fleet_global`).
 pub fn store_dirs(fleet_global: &Path) -> Vec<PathBuf> {
     fleetd_store::store_model::scoped_roots(fleet_global, &BTreeMap::new(), None)
         .iter()
@@ -80,19 +108,59 @@ pub fn store_dirs(fleet_global: &Path) -> Vec<PathBuf> {
         .collect()
 }
 
-/// Load store markdown entries recursively under each of `store_dirs`.
+/// Load store markdown entries recursively under each of `store_dirs`, whole (no deadline).
 pub fn load_store_entries(store_dirs: &[PathBuf]) -> Vec<StoreEntry> {
-    let mut out = Vec::new();
-    for dir in store_dirs {
-        collect_md_entries(dir, &mut out);
-    }
-    out.sort_by(|a, b| a.id.cmp(&b.id).then_with(|| a.path.cmp(&b.path)));
-    out
+    scan_store(store_dirs, None).entries
 }
 
-fn collect_md_entries(dir: &Path, out: &mut Vec<StoreEntry>) {
-    let Ok(rd) = fs::read_dir(dir) else {
-        return;
+/// One read of the store's entry files: the entries parsed, sorted by (id, path), and what the read could not cover.
+struct Scan {
+    entries: Vec<StoreEntry>,
+    files_total: usize,
+    files_scanned: usize,
+    unreadable_files: Vec<String>,
+    unparseable_files: Vec<String>,
+}
+
+/// List every `.md` file under each of `store_dirs` (recursively, sorted by path), then read them in that order until
+/// `deadline` passes. A directory or file that is absent is skipped; one that is there and will not read is named.
+fn scan_store(store_dirs: &[PathBuf], deadline: Option<Instant>) -> Scan {
+    let mut files = Vec::new();
+    let mut unreadable_files = Vec::new();
+    for dir in store_dirs {
+        list_md_files(dir, &mut files, &mut unreadable_files);
+    }
+    files.sort();
+    let mut entries = Vec::new();
+    let mut unparseable_files = Vec::new();
+    let mut files_scanned = 0usize;
+    for path in &files {
+        if deadline.is_some_and(|d| Instant::now() >= d) {
+            break;
+        }
+        files_scanned += 1;
+        match fleetd_infra::fs::read_regular(path).map(String::from_utf8) {
+            Ok(Ok(text)) => match parse_store_entry(path, &text) {
+                Some(parsed) => entries.push(parsed),
+                None => unparseable_files.push(path.display().to_string()),
+            },
+            Ok(Err(_)) => unreadable_files.push(format!("{} (not UTF-8)", path.display())),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => unreadable_files.push(format!("{} ({e})", path.display())),
+        }
+    }
+    entries.sort_by(|a, b| a.id.cmp(&b.id).then_with(|| a.path.cmp(&b.path)));
+    Scan { entries, files_total: files.len(), files_scanned, unreadable_files, unparseable_files }
+}
+
+fn list_md_files(dir: &Path, files: &mut Vec<PathBuf>, unreadable: &mut Vec<String>) {
+    let rd = match fs::read_dir(dir) {
+        Ok(rd) => rd,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return,
+        Err(e) => {
+            unreadable.push(format!("{} ({e})", dir.display()));
+            return;
+        }
     };
     for entry in rd.flatten() {
         let path = entry.path();
@@ -100,15 +168,87 @@ fn collect_md_entries(dir: &Path, out: &mut Vec<StoreEntry>) {
             continue;
         };
         if ft.is_dir() {
-            collect_md_entries(&path, out);
+            list_md_files(&path, files, unreadable);
         } else if ft.is_file() && path.extension().and_then(|s| s.to_str()) == Some("md") {
-            if let Ok(text) = fs::read_to_string(&path) {
-                if let Some(parsed) = parse_store_entry(&path, &text) {
-                    out.push(parsed);
-                }
+            files.push(path);
+        }
+    }
+}
+
+fn near_duplicate(x: &[u32], y: &[u32]) -> bool {
+    let (mut i, mut j, mut inter) = (0, 0, 0usize);
+    while i < x.len() && j < y.len() {
+        match x[i].cmp(&y[j]) {
+            std::cmp::Ordering::Less => i += 1,
+            std::cmp::Ordering::Greater => j += 1,
+            std::cmp::Ordering::Equal => {
+                inter += 1;
+                i += 1;
+                j += 1;
             }
         }
     }
+    let union = x.len() + y.len() - inter;
+    union > 0 && (inter as f64 / union as f64) >= 0.80
+}
+
+/// How many of a set's words (rarest first) must hold a word of any set at Jaccard >= 4/5 with it: |x| - ceil(4|x|/5) + 1.
+fn dup_prefix_len(n: usize) -> usize {
+    if n == 0 {
+        0
+    } else {
+        n - (4 * n).div_ceil(5) + 1
+    }
+}
+
+fn near_duplicates(words: &[BTreeSet<String>], deadline: Option<Instant>) -> (Vec<(usize, usize)>, usize, usize) {
+    let mut df: HashMap<&str, usize> = HashMap::new();
+    for ws in words {
+        for w in ws {
+            *df.entry(w.as_str()).or_insert(0) += 1;
+        }
+    }
+    let mut order: Vec<&str> = df.keys().copied().collect();
+    order.sort_by(|a, b| df[a].cmp(&df[b]).then_with(|| a.cmp(b)));
+    let rank: HashMap<&str, u32> = order.iter().enumerate().map(|(i, w)| (*w, i as u32)).collect();
+    let ranked: Vec<Vec<u32>> = words
+        .iter()
+        .map(|ws| {
+            let mut v: Vec<u32> = ws.iter().map(|w| rank[w.as_str()]).collect();
+            v.sort_unstable();
+            v
+        })
+        .collect();
+    let mut index: HashMap<u32, Vec<usize>> = HashMap::new();
+    let mut seen = vec![usize::MAX; ranked.len()];
+    let mut pairs = Vec::new();
+    let mut compared = 0usize;
+    for (i, x) in ranked.iter().enumerate() {
+        if deadline.is_some_and(|d| Instant::now() >= d) {
+            return (pairs, i, compared);
+        }
+        let prefix = &x[..dup_prefix_len(x.len())];
+        let mut first: Option<usize> = None;
+        for t in prefix {
+            for &j in index.get(t).map_or(&[][..], Vec::as_slice) {
+                if seen[j] == i || first.is_some_and(|f| j >= f) {
+                    continue;
+                }
+                seen[j] = i;
+                compared += 1;
+                if near_duplicate(x, &ranked[j]) {
+                    first = Some(j);
+                }
+            }
+        }
+        if let Some(j) = first {
+            pairs.push((i, j));
+        }
+        for t in prefix {
+            index.entry(*t).or_default().push(i);
+        }
+    }
+    (pairs, ranked.len(), compared)
 }
 
 fn parse_store_entry(path: &Path, text: &str) -> Option<StoreEntry> {
@@ -217,9 +357,6 @@ fn weak_shape(w: &str) -> bool {
     w.chars().count() <= 2 || !w.chars().any(|c| c.is_ascii_alphabetic())
 }
 
-/// `(turns, common words, why unread)`: a census that is not there is (0, {}, None) (gen3 `promptcensus.load`), one
-/// that is there and cannot be read (permission, a link at the path, I/O) is named in the third member, never read as
-/// an empty census (task/13842: `fs::read_to_string` followed links and turned every error into 0 turns).
 fn load_prompt_census(fleet_global: &Path) -> (i64, BTreeSet<String>, Option<String>) {
     let path = fleet_global.join(".state").join("prompt-census.json");
     let raw = match fleetd_infra::fs::read_regular(&path) {
@@ -252,9 +389,9 @@ fn load_prompt_census(fleet_global: &Path) -> (i64, BTreeSet<String>, Option<Str
     (turns, common, None)
 }
 
-/// Audit a store directory + `<fleet_global>/.state/prompt-census.json` (read-only).
-pub fn audit_store(store_dirs: &[PathBuf], fleet_global: &Path) -> StoreDoctorReport {
-    let all = load_store_entries(store_dirs);
+/// Audit the store files `scan` read + `<fleet_global>/.state/prompt-census.json` (read-only), until `deadline`.
+fn audit_scan(store_dirs: &[PathBuf], scan: &Scan, fleet_global: &Path, deadline: Option<Instant>, deadline_ms: u64) -> StoreDoctorReport {
+    let all = &scan.entries;
     let live: Vec<&StoreEntry> = all
         .iter()
         .filter(|e| matches!(e.status.as_str(), "live" | "provisional"))
@@ -302,23 +439,22 @@ pub fn audit_store(store_dirs: &[PathBuf], fleet_global: &Path) -> StoreDoctorRe
         prompt_measured: prompt_turns >= PROMPT_MIN_TURNS,
         prompt_common: prompt_common_set.iter().cloned().collect(),
         prompt_census_unread,
+        roots_checked: store_dirs.len(),
+        files_total: scan.files_total,
+        files_scanned: scan.files_scanned,
+        unscanned: scan.files_total - scan.files_scanned,
+        unreadable_files: scan.unreadable_files.clone(),
+        unparseable_files: scan.unparseable_files.clone(),
+        deadline_ms,
         ..Default::default()
     };
 
     let live_words: Vec<BTreeSet<String>> =
         live.iter().map(|e| statement_words(&e.statement)).collect();
-    for i in 0..live.len() {
-        for j in 0..i {
-            let inter = live_words[i].intersection(&live_words[j]).count();
-            let union = live_words[i].union(&live_words[j]).count();
-            if union > 0 && (inter as f64 / union as f64) >= 0.80 {
-                report
-                    .dup_statements
-                    .push((live[i].id.clone(), live[j].id.clone()));
-                break;
-            }
-        }
-    }
+    let (pairs, dup_checked, dup_compared) = near_duplicates(&live_words, deadline);
+    report.dup_checked = dup_checked;
+    report.dup_compared = dup_compared;
+    report.dup_statements = pairs.into_iter().map(|(i, j)| (live[i].id.clone(), live[j].id.clone())).collect();
 
     for e in &live {
         if ID_TYPES.contains(&e.entry_type.as_str()) && e.id.chars().any(char::is_whitespace) {
@@ -395,19 +531,20 @@ pub fn audit_store(store_dirs: &[PathBuf], fleet_global: &Path) -> StoreDoctorRe
         + report.legacy_routes.len()
         + report.dup_statements.len()
         + report.old_sentinel.len();
+    report.partial = report.unscanned > 0 || report.dup_checked < report.live_entries;
+    report.ok = !report.partial
+        && report.unreadable_files.is_empty()
+        && report.unparseable_files.is_empty()
+        && report.total_defects == 0;
     report
 }
 
-/// gen3 hooks/store/doctor.py `_HEAD`: the row cap every audit listing shares.
 const HEAD: usize = 15;
 
-/// gen3 hooks/store/commands.py `parse_argv("doctor", …)`: `--fix` is the one switch, no word is read and no tail is
-/// taken, so a `--` or any other double-dash word is an unknown flag. -> whether --fix was given, or the refusal.
 fn parse_doctor(args: &[&str]) -> Result<bool, String> {
     let mut fix = false;
     let mut words = args.iter();
     while let Some(tok) = words.next() {
-        // gen3 commands.py lifts `--project NAME` off every store verb before its grammar reads the rest.
         if *tok == "--project" {
             words.next();
             continue;
@@ -429,7 +566,6 @@ fn parse_doctor(args: &[&str]) -> Result<bool, String> {
     Ok(fix)
 }
 
-/// `fleet store doctor [--fix]` as gen3 hooks/store/doctor.py `command` renders the retrieval-field audit.
 pub fn serve_store_doctor(args: &[&str], store_dirs: &[PathBuf], fleet_global: &Path) -> CommandOutput {
     let fix = match parse_doctor(args) {
         Ok(fix) => fix,
@@ -438,18 +574,18 @@ pub fn serve_store_doctor(args: &[&str], store_dirs: &[PathBuf], fleet_global: &
         }
     };
     if fix {
-        // gen3's --fix stages every repair through the entry writers (write.py doctor); those writers are duty 11's and
-        // are not ported, so the repair is refused whole rather than half-done.
         return CommandOutput::err(
             1,
             "fleet store doctor: --fix wrote NOTHING — automatic store repair writers are not in fleet 0.1 yet, so no repair can be staged",
             json!({ "error": "fix_unavailable" }),
         );
     }
-    let report = audit_store(store_dirs, fleet_global);
+    let deadline_ms = fleetd_store::store_verbs::doctor_deadline_ms(fleet_global);
+    let deadline = Instant::now() + Duration::from_millis(deadline_ms);
+    let scan = scan_store(store_dirs, Some(deadline));
+    let report = audit_scan(store_dirs, &scan, fleet_global, Some(deadline), deadline_ms);
     let payload = serde_json::to_value(&report).unwrap_or(Value::Null);
-    let types: BTreeMap<String, String> =
-        load_store_entries(store_dirs).into_iter().map(|e| (e.id, e.entry_type)).collect();
+    let types: BTreeMap<String, String> = scan.entries.into_iter().map(|e| (e.id, e.entry_type)).collect();
     let kind = |id: &str| format!("[{}]", types.get(id).map_or("", String::as_str));
     let cut = |s: &str, n: usize| s.chars().take(n).collect::<String>();
     let floor = (!report.corpus_profile.floor_measured).then(|| {
@@ -470,17 +606,54 @@ pub fn serve_store_doctor(args: &[&str], store_dirs: &[PathBuf], fleet_global: &
         (None, true) => None,
     };
     let mut lines: Vec<String> = Vec::new();
-    if report.total_defects == 0 {
+    if report.partial {
+        lines.push(format!(
+            "fleet store doctor: PARTIAL — stopped at store.doctor_deadline_ms {} ms: read {} of {} entry files in {} store dirs; the near-duplicate check covered {} of {} live entries",
+            report.deadline_ms,
+            report.files_scanned,
+            report.files_total,
+            report.roots_checked,
+            report.dup_checked,
+            report.live_entries
+        ));
+        if report.unscanned > 0 {
+            lines.push(format!(
+                "UNKNOWN: {} of {} entry files left unscanned; no verdict covers them",
+                report.unscanned, report.files_total
+            ));
+        }
+        if report.dup_checked < report.live_entries {
+            lines.push(format!(
+                "UNKNOWN: {} live entries left out of the near-duplicate check",
+                report.live_entries - report.dup_checked
+            ));
+        }
+    }
+    let file_faults = report.unreadable_files.len() + report.unparseable_files.len();
+    if report.total_defects == 0 && file_faults == 0 && !report.partial {
         lines.push("fleet store doctor: no retrieval-field defects found".into());
-        lines.extend(floor.into_iter().chain(census));
-        return CommandOutput::ok(lines.join("\n"), payload);
     }
     lines.extend(floor.into_iter().chain(census));
+    // Exit 3 is UNKNOWN (a cut audit), as `fleet chat verify` answers it; 1 is a store file that would not read.
+    let rc = if report.partial { 3 } else if file_faults > 0 { 1 } else { 0 };
     let more = |lines: &mut Vec<String>, n: usize| {
         if n > HEAD {
             lines.push(format!("  ... and {} more", n - HEAD));
         }
     };
+    for (title, why, paths) in [
+        ("UNREADABLE STORE FILES", "there, but would not read", &report.unreadable_files),
+        ("UNPARSEABLE STORE FILES", "no closed frontmatter, so no entry was read from them", &report.unparseable_files),
+    ] {
+        if !paths.is_empty() {
+            lines.push(format!("{title} ({}) — {why}:", paths.len()));
+            lines.extend(paths.iter().take(HEAD).map(|p| format!("  {p}")));
+            more(&mut lines, paths.len());
+        }
+    }
+    if report.total_defects == 0 {
+        return CommandOutput { rc, stdout: lines.join("\n"), stderr: String::new(), payload };
+    }
     if !report.space_ids.is_empty() {
         lines.push(format!(
             "IDS WITH WHITESPACE ({}) — an id is one kebab token; 0 re-keys to the id shown, leaving a tombstone at the old id that points to it:  (--fix re-keys)",
@@ -570,5 +743,67 @@ pub fn serve_store_doctor(args: &[&str], store_dirs: &[PathBuf], fleet_global: &
         }
         more(&mut lines, report.dup_statements.len());
     }
-    CommandOutput::ok(lines.join("\n"), payload)
+    CommandOutput { rc, stdout: lines.join("\n"), stderr: String::new(), payload }
+}
+
+#[cfg(test)]
+mod near_duplicate_tests {
+    use super::*;
+
+    fn all_pairs(words: &[BTreeSet<String>]) -> Vec<(usize, usize)> {
+        let mut out = Vec::new();
+        for i in 0..words.len() {
+            for j in 0..i {
+                let inter = words[i].intersection(&words[j]).count();
+                let union = words[i].union(&words[j]).count();
+                if union > 0 && (inter as f64 / union as f64) >= 0.80 {
+                    out.push((i, j));
+                    break;
+                }
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn the_prefix_filtered_walk_finds_exactly_the_all_pairs_duplicates() {
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = move |n: u64| {
+            seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+            (seed >> 33) % n
+        };
+        let mut words: Vec<BTreeSet<String>> = Vec::new();
+        for _ in 0..600 {
+            let set: BTreeSet<String> = if !words.is_empty() && next(3) == 0 {
+                // A near copy of an earlier statement: drop or add a few words, sometimes past the bar.
+                let base = words[next(words.len() as u64) as usize].clone();
+                let mut s: BTreeSet<String> = base.into_iter().filter(|_| next(10) != 0).collect();
+                for _ in 0..next(4) {
+                    s.insert(format!("w{}", next(60)));
+                }
+                s
+            } else {
+                (0..next(12)).map(|_| format!("w{}", next(60))).collect()
+            };
+            words.push(set);
+        }
+        let (got, checked, compared) = near_duplicates(&words, None);
+        let want = all_pairs(&words);
+        assert!(want.len() > 50, "the fixture must hold near duplicates, held {}", want.len());
+        assert_eq!(checked, words.len());
+        assert!(compared < words.len() * (words.len() - 1) / 2, "compared {compared}");
+        assert_eq!(got, want);
+    }
+
+    #[test]
+    fn a_passed_deadline_checks_no_statement() {
+        let words: Vec<BTreeSet<String>> = vec![["a".to_string()].into(), ["a".to_string()].into()];
+        let (pairs, checked, compared) = near_duplicates(&words, Some(Instant::now()));
+        assert_eq!((pairs.len(), checked, compared), (0, 0, 0));
+    }
+
+    #[test]
+    fn the_prefix_holds_the_words_a_four_fifths_overlap_must_share() {
+        assert_eq!([0, 1, 2, 4, 5, 10].map(dup_prefix_len), [0, 1, 1, 1, 2, 3]);
+    }
 }

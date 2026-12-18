@@ -1,5 +1,3 @@
-//! `fab release nightly`: Gen5 Duty 7 port of gen3 `fabd/releaserun.py`, `fabd/releaseread.py`,
-//! `fabd/releasepublic.py`, and `fabd/releaseverb.py`.
 
 use crate::argv::NightlyOptions;
 use crate::{door, validate_sha, CommandOutput, ExitCode, ReleaseError, ReleaseSettings};
@@ -21,7 +19,7 @@ use std::time::{Duration, Instant};
 const STATE_SUBDIR: &str = ".state/release-nightly";
 const HISTORY_NAME: &str = "verdicts.jsonl";
 const HISTORY_VERSION: i64 = 3;
-const EVIDENCE_CONTRACT: &str = "fleet-gen3-nightly-v1";
+const EVIDENCE_CONTRACT: &str = "fleet-prior-nightly-v1";
 const VERDICT_EVENT: &str = "release-nightly-verdict";
 const GREEN: &str = "GREEN";
 const RED: &str = "RED";
@@ -34,7 +32,7 @@ const HOST_ENV: &str = "FAB_RELEASE_NIGHTLY_HOST";
 const TARGETS_KEY: &str = "releasenightly.targets";
 const NEEDED_KEY: &str = "releasenightly.nightly_needed";
 const NATIVE_MARK: &str = "routes.json";
-const GEN1_MARKS: [&str; 2] = ["fab/__init__.py", "scripts/release/release.py"];
+const EARLY_MARKS: [&str; 2] = ["fab/__init__.py", "scripts/release/release.py"];
 const BUILD_OUT: &str = ".nightly-fronts";
 const WALLS_NAME: &str = "release-build-walls.json";
 const WALLS_KEPT: usize = 20;
@@ -95,7 +93,6 @@ fn valid_atom(s: &str, lower_only: bool) -> bool {
 fn configured_host() -> Option<String> {
     let mut host = env_var(HOST_ENV).map(|s| s.trim().to_owned()).unwrap_or_default();
     if host.is_empty() {
-        // fail-open-allow: gen3 releaseread.py configured_host returns None when release-nightly.env is absent or unreadable
         if let Ok(bytes) = read_regular(&config_env_path()) {
             for line in String::from_utf8_lossy(&bytes).lines() {
                 if let Some((HOST_ENV, v)) = line.trim().split_once('=') { host = v.trim().to_owned(); }
@@ -185,7 +182,6 @@ fn live_release_dir(estate: &Path, d: &door::DoorSettings) -> Option<PathBuf> {
 
 fn home_repo(estate: &Path, d: &door::DoorSettings) -> Option<PathBuf> {
     let manifest = live_release_dir(estate, d)?.join(&d.manifest_filename);
-    // fail-open-allow: gen3 releaseread.py home_repo falls back to tree/cwd when manifest is absent or unreadable
     let doc: Value = serde_json::from_slice(&read_regular(&manifest).ok()?).ok()?;
     doc.get("home_repo").and_then(Value::as_str).filter(|s| !s.is_empty()).map(PathBuf::from)
 }
@@ -633,7 +629,6 @@ fn append_log(log: &Path, text: &str) {
 }
 
 fn log_slice_from(log: &Path, since: usize) -> String {
-    // fail-open-allow: gen3 releaserun.py _read_from/_tail returns empty string when night log cannot be read
     let Ok(bytes) = read_regular(log) else { return String::new() };
     String::from_utf8_lossy(&bytes[since.min(bytes.len())..]).into_owned()
 }
@@ -681,11 +676,11 @@ fn refresh_release_trunk(root: &Path, ref_name: &str) -> Result<String, String> 
     (rc == Some(0) && is_sha40(sha)).then(|| sha.to_owned()).ok_or_else(|| "selected trunk does not resolve to a full commit SHA".into())
 }
 
-fn gen1_refusal(root: &Path, sha: &str) -> Option<String> {
+fn early_refusal(root: &Path, sha: &str) -> Option<String> {
     let has = |p: &str| git_cmd(root, &["cat-file", "-e", &format!("{sha}:{p}")], 30, &[]).0 == Some(0);
-    let gen1: Vec<&str> = GEN1_MARKS.into_iter().filter(|p| has(p)).collect();
-    if !gen1.is_empty() || !has(NATIVE_MARK) {
-        let why = if !gen1.is_empty() { format!("it carries legacy {}", gen1.join(", ")) } else { format!("no {NATIVE_MARK} at its top") };
+    let early: Vec<&str> = EARLY_MARKS.into_iter().filter(|p| has(p)).collect();
+    if !early.is_empty() || !has(NATIVE_MARK) {
+        let why = if !early.is_empty() { format!("it carries legacy {}", early.join(", ")) } else { format!("no {NATIVE_MARK} at its top") };
         return Some(format!("{} at {} is not a fleet 0.1 tree ({why}), so nothing of it runs; select fleet's checkout: `fab settings revert releasenightly.repo`, or --repo", root.display(), short12(sha)));
     }
     None
@@ -733,7 +728,6 @@ fn fab_node_speed(node: &str) -> Option<f64> {
 }
 
 fn last_build_work(log: &Path) -> Option<f64> {
-    // fail-open-allow: gen3 releaserun.py last_build_work returns None when release-build-walls.json is absent or unreadable
     let rows: Vec<Value> = serde_json::from_slice(&read_regular(&walls_path(log)).ok()?).ok()?;
     let last = rows.last()?.as_object()?;
     let wall = last.get("wall_s").filter(|v| !v.is_boolean()).and_then(Value::as_f64).filter(|&w| w > 0.0)?;
@@ -743,7 +737,6 @@ fn last_build_work(log: &Path) -> Option<f64> {
 
 fn record_build_wall(log: &Path, sha: &str, node: Option<&str>, wall: f64, now_secs: u64) {
     let path = walls_path(log);
-    // fail-open-allow: gen3 releaserun.py record_build_wall starts a fresh list when walls file is absent or unreadable
     let mut rows: Vec<Value> = read_regular(&path).ok().and_then(|b| serde_json::from_slice::<Vec<Value>>(&b).ok())
         .map(|v| v.into_iter().filter(Value::is_object).collect()).unwrap_or_default();
     rows.push(json!({ "sha": sha, "node": node, "wall_s": (wall * 10.0).round() / 10.0, "at": now_secs }));
@@ -804,7 +797,7 @@ fn stage_private_inputs(hub_dir: &str, work: &Path, host_dir: Option<&str>) -> R
     if hub_dir.is_empty() || !base.is_absolute() || base.components().any(|c| matches!(c, Component::ParentDir)) || fs::canonicalize(&base).map_err(|_| "OSError")? != base {
         return Err("ValueError");
     }
-    let own_uid = fs::metadata("/proc/self").map_err(|_| "OSError")?.uid();
+    let own_uid = fleetd_infra::peer::effective_uid();
     let held = HeldDirectory::open(&base).map_err(|_| "OSError")?;
     let mut blobs = Vec::with_capacity(2);
     for name in PRIVATE_FILES {
@@ -1087,7 +1080,7 @@ fn run_one(kw: &TargetKwargs, source: &str, conf: &FabConf, settings: &ReleaseSe
     };
     trunk_sha = Some(sha.clone());
     steps.push(json!({ "step": "trunk", "verdict": GREEN, "reason": format!("trunk {} fetched fresh", short12(&sha)) }));
-    if let Some(refused) = gen1_refusal(&root, &sha) { return finish(UNKNOWN, Some("source"), refused, &mut steps, &trunk_sha, &cand_sha, &host); }
+    if let Some(refused) = early_refusal(&root, &sha) { return finish(UNKNOWN, Some("source"), refused, &mut steps, &trunk_sha, &cand_sha, &host); }
     steps.push(json!({ "step": "source", "verdict": GREEN, "reason": format!("a fleet 0.1 tree at {}", short12(&sha)) }));
     let (judged, history) = match load_keeper(&root) {
         Ok(pair) => pair,
@@ -1227,7 +1220,6 @@ fn target_status(spec: &TargetSpec, conf: &FabConf, settings: &ReleaseSettings, 
     (if count >= want { 0 } else { 1 }, ls, format!("{} of {want}", count.min(want)))
 }
 
-/// Execute `fab release nightly run [...]` (gen3 `fabd/releaseverb.py` + `fabd/releaserun.py`).
 pub fn serve_nightly_run(settings: &ReleaseSettings, opts: &NightlyOptions, now_secs: u64) -> CliAnswer {
     let conf = match FabConf::load(settings) { Ok(c) => c, Err(e) => return CliAnswer::refuse(3, format!("fab release nightly: UNKNOWN \u{2014} {e}")) };
     let specs = match select_targets(opts, &conf, settings) { Ok(s) => s, Err(w) => return CliAnswer::refuse(2, format!("fab release nightly: {w}")) };
@@ -1252,7 +1244,6 @@ pub fn serve_nightly_run(settings: &ReleaseSettings, opts: &NightlyOptions, now_
     CliAnswer { lines, notes, rc: codes.into_iter().max().unwrap_or(3) }
 }
 
-/// Execute `fab release nightly [status] [...]` (gen3 `fabd/releaseread.py`).
 pub fn serve_nightly_status(settings: &ReleaseSettings, opts: &NightlyOptions, now_secs: u64) -> CliAnswer {
     let conf = match FabConf::load(settings) { Ok(c) => c, Err(e) => return CliAnswer::refuse(3, format!("fab release nightly: UNKNOWN \u{2014} {e}")) };
     let specs = match select_targets(opts, &conf, settings) { Ok(s) => s, Err(w) => return CliAnswer::refuse(2, format!("fab release nightly: {w}")) };

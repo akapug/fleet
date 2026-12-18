@@ -1,15 +1,5 @@
 //! The bookkeeping a revert carries so the tree audit judges it green (`checks/run --base <the tip it lands on>`).
 //!
-//! 12-11: the hand revert of 4a1201f40c went red at the door twice, and the trunk keeper's own proven revert of that land
-//! (c1680e4c5d) read the same two findings: the land's recorded admissions taken back (then BUDGET_HISTORY_MUTATED, a
-//! plain revert taking back the DECISIONS.md rows its land appended) and TEST_MISSING (it removes the tests its land
-//! added, and the audit fails a base test gone from the tip unless an admission the tip adds admits it). The admissions
-//! are one file each since 12-11 (`<admissions_dir>/<kind>/<id>.json`, checks/admissions.go), and the audit holds every
-//! admission file the base holds immutable (ADMISSION_CHANGED, *_ADMISSION_DELETED). So a revert keeps each admission
-//! file the tip holds as the tip holds it, the land's admissions staying as history, and adds one test-presence admission
-//! file per test identity it removes, under the tip's own checks/settings.json (`admissions_dir`, `test_presence`). A tip
-//! with no admissions dir carries no bookkeeping: its repository runs no such audit.
-//!
 //! The identities are read as testpresence.go reads them: a Rust test attribute's fn, a Python `def test*`, a Go
 //! `func Test*` in a _test.go file, under `test_presence.scan_prefixes`. A misread leaves the audit's own finding
 //! standing at the door, where the revert is refused and never pushed past a red: a drift here is loud, never silent.

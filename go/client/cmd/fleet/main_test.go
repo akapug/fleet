@@ -132,9 +132,6 @@ func TestHookMissCountedContractUnchanged(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// (1) dial failure: nothing listens on the socket, and the root holds no
-	// store, so no fleetd ever served here. That is a miss, not a restart: the
-	// non-blocking exit 1 with one stderr line (task/10251, task/11908).
 	out1, err1, rc1 := runCLI(t, hookStdin,
 		"hook", "--sock", sockPath, "--timeout", "500")
 	if rc1 != 1 || out1 != "" || !strings.HasPrefix(err1, "fleetc: dial ") {
@@ -169,7 +166,6 @@ func fakeFleetd(t *testing.T, root, mode string) (sockPath string, stop func()) 
 	if err := os.MkdirAll(filepath.Dir(sockPath), 0o700); err != nil {
 		t.Fatal(err)
 	}
-	// A live fleetd publishes its always-hold denials (fleetd/hooks/holds.py); this one holds none (holds_test.go).
 	if err := os.WriteFile(filepath.Join(root, holdsFile), []byte(`{"format":"`+holdsFormat+`","holds":[],"undecided":[]}`), 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -288,13 +284,6 @@ func TestHookOkFalseAndCallFailedCounted(t *testing.T) {
 	}
 }
 
-// THE 11-18 SYMPTOM (release ec9f164a3d9f's restart, 20:03-20:05Z): the front
-// took the dial and said hello, then its hook threads sat behind a warm-up and
-// the call's own deadline ran out. The client printed `fleetc: read: read unix
-// ...: i/o timeout` and exited 1, a hook error on the seat's pane for
-// PreToolUse and PostToolUse alike. A front that does not answer inside the
-// deadline is unread: exit 0, the line says so, and the call goes on; the
-// counter still keeps the transport's own words.
 func TestHookColdFrontIsUnread(t *testing.T) {
 	for _, event := range []string{"PreToolUse", "PostToolUse", "UserPromptSubmit"} {
 		state := t.TempDir()
@@ -348,7 +337,6 @@ func fakeFleetdAuth(t *testing.T, root string) (sockPath string, cap *capturedRe
 	if err := os.MkdirAll(filepath.Dir(sockPath), 0o700); err != nil {
 		t.Fatal(err)
 	}
-	// A live fleetd publishes its always-hold denials (fleetd/hooks/holds.py); this one holds none (holds_test.go).
 	if err := os.WriteFile(filepath.Join(root, holdsFile), []byte(`{"format":"`+holdsFormat+`","holds":[],"undecided":[]}`), 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -543,11 +531,6 @@ func TestHookAnsweredWritesNoCounterRow(t *testing.T) {
 	}
 }
 
-// The hook.policy wire contract (ACT 040d19ce00fb): ok:true may carry the
-// body child's exit and stderr — a gate denial is exit:2 plus stderr on
-// an ANSWER, never a miss — and ok:false may carry detail for the
-// counter row. A client that ignored exit would turn the denial into an
-// allow, so these bytes are pinned exactly.
 func TestHookPolicyExitStderrAreTheAnswer(t *testing.T) {
 	// Deny: action verbatim on stdout, the body's stderr verbatim on
 	// stderr, exit 2 — and NO counter row: ok:true+exit:2 is an ANSWER.
@@ -686,12 +669,6 @@ func TestKeyFileFlagWins(t *testing.T) {
 	}
 }
 
-// The binding check on the SHIPPED artifact (ACT 61ca043030c1): a real
-// `go build` of the client, observed end-to-end. A front that gives no
-// answer inside the deadline reads to the harness as the unread answer
-// (exit 0, one line saying so, one counter row); a root no fleetd served is
-// exit 1 + empty stdout + one stderr line + one counter row — the
-// non-blocking error — and exit 2 remains ONLY on an ok:true gate denial.
 func TestBuiltBinaryHookNoAnswerContract(t *testing.T) {
 	bin := filepath.Join(t.TempDir(), "fleetc")
 	build := exec.Command("go", "build", "-o", bin, ".")
@@ -714,9 +691,6 @@ func TestBuiltBinaryHookNoAnswerContract(t *testing.T) {
 		return out.String(), errb.String(), rc
 	}
 
-	// Dial failure: the state root exists but nothing listens, and it holds no
-	// store, so no fleetd ever served here. The miss is the non-blocking exit 1
-	// with one stderr line, never the restart's quiet exit 0 (task/11908).
 	state := t.TempDir()
 	sockPath := filepath.Join(state, "run", "fleetd.sock")
 	if err := os.MkdirAll(filepath.Dir(sockPath), 0o700); err != nil {
@@ -863,9 +837,8 @@ func TestHookHelloBoundsAHungFleetd(t *testing.T) {
 }
 
 // A settings write waits for its answer past the read deadline: the write is not cancelled when the client stops
-// waiting, so a client that gives up at 2 s reports a write that lands as a failure (11-30: the front took 5.4-7.4 s
-// per settings write in its first minutes after a restart, and `fab settings set` read `i/o timeout` over a write its
-// ledger shows landed). A read keeps the read deadline, and a --timeout the caller names still bounds a write.
+// waiting, so a client that gives up at 2 s reports a write that lands as a failure. A read keeps the read
+// deadline, and a --timeout the caller names still bounds a write.
 func TestSettingsWriteOutwaitsTheReadDeadline(t *testing.T) {
 	state := t.TempDir()
 	seatKey(t, state)

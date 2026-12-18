@@ -1,6 +1,3 @@
-//! The keeper's settings (gen3 fleetd/fab-defaults.json `tasks.trunk_keeper.*`, `push.tests_rust_lease`, `fabd.module_runner`),
-//! each with gen3's catalog default, read from the fab home's host override as the land's own settings are
-//! (`land::lander::over`: a timed write stands until its instant). A value the key's law refuses reads as the default.
 
 use crate::land::lander::{over, override_doc};
 use fleetd_infra::fs::read_regular;
@@ -49,14 +46,11 @@ pub struct Conf {
     pub priority: String,
     /// `push.tests_rust_lease` (true): a job holding a Rust-building module leases a warm target (`--compiler-use rust`).
     pub rust_lease: bool,
-    /// `fabd.module_runner` ([]): an operator's words that run one module; empty asks the tree (land/runner.py words).
     pub module_runner: Vec<String>,
     /// `tasks.trunk_keeper.git_timeout_s` (60): each git read's bound; one past it is Unread, never green.
     pub git_timeout_s: i64,
     /// `tasks.trunk_keeper.revert_push_timeout_s` (1800): total seconds for an automatic revert's normal remote push.
     pub revert_push_timeout_s: i64,
-    /// `tasks.trunk_keeper.body_interpreter` (gen5 key, python3.14; gen3 land/keeper.py job_argv's literal): the
-    /// interpreter the job body (keeper/body.py) runs under on the node, in the judged tree.
     pub body_interpreter: String,
     /// `tasks.trunk_keeper.modules` (["suite"]): selected test modules, or ["suite"] for every tests/**/test*.py.
     pub modules: Vec<String>,
@@ -109,12 +103,7 @@ pub struct Conf {
     pub watchdog_slow_x: f64,
     /// `tasks.trunk_keeper.flake_base_patience_s` (1800): seconds a host-flake base read on the raw host may take before it is cancelled overdue; 0 disables.
     pub flake_base_patience_s: i64,
-    /// `tasks.trunk_keeper.code_signature_hosts` (2, gen3 dcfcb6566d43 CODE_HOSTS): how many distinct hosts one exception
-    /// signature must reach, over a pass's red modules, for a module red by it that no confirm read to stay RED (one code
-    /// break), not be held unread; 0 or 1: off, the per-module confirm alone decides.
     pub code_signature_hosts: i64,
-    /// `tasks.trunk_keeper.flake_window_s` (86400): rolling seconds of the record's host-flake events that count as a
-    /// module's history on another host (gen3 keeper_flakes.raw_host_history, WINDOW).
     pub flake_window_s: f64,
     /// `tasks.trunk_keeper.scratch_gb` (1): scratch GiB for keeper jobs whose modules build no Rust; 0 keeps the suite's ask.
     pub scratch_gb: f64,
@@ -195,14 +184,11 @@ impl Default for Conf {
     }
 }
 
-/// gen3 land/keeper.py PRIORITY_KEEP: the class that sends no `--priority` word.
 pub const PRIORITY_KEEP: &str = "default";
 /// The priority classes the catalog's law admits.
 const PRIORITIES: [&str; 4] = ["p0", "normal", "background", "default"];
 
 impl Conf {
-    /// The three freshness bounds every reader of the keeper's verdict grades it by (land/mainstate.py BOUNDS), as the map
-    /// `mainstate::freshness` takes: the same settings `fab ci trunk` grades by (gen3 fleetd/bones/land.py `bounds_reader`).
     pub fn freshness_bounds(&self) -> Map<String, Value> {
         use super::mainstate::{BROKEN_S, STALE_S, UNJUDGED_MAX};
         [(STALE_S, self.verdict_stale_s), (BROKEN_S, self.verdict_broken_s), (UNJUDGED_MAX, self.unjudged_lands_max)]

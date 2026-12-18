@@ -1,28 +1,9 @@
-//! Duty 5's own ledger tails (ledger/duty5.jsonl rows of kind `kernel-filetail` whose body is duty 5's): gen3's `FileTail`
-//! sources (fleetd/bones/events.py) that the resident mounts over the fleet's append-only records and folds into the
-//! kernel's events, each at its row's own instant, as `fleet q events` lists them. On the event clock each is a job whose
-//! inputs are its files: a write that moves a file's stat key runs it, and it reads only the lines appended past its
-//! cursor (`loops::FileTail`: a rotation or a truncation reads from the first byte again with a `source.gap`, a row the
-//! decoder can prove empty is skipped and counted, a row it cannot read holds the cursor and says why).
-//!
-//!   release                the release door's journal, one `release.flipped` per flip action (gen3 land.py release_decoder,
-//!                          mounted by live.py); `bones.release.flip_actions`.
-//!   seat-lsp               a seat's language-server cap, applied or refused at each launch (gen3 seatlsp.py decoder).
-//!   labels, inject         self-healing's rule labels and the inject ledger with its `.1` (gen3 heal.py sources);
-//!                          `heal.window_days`.
-//!   loop-outcomes, loop-kernel-outcomes, release-journal-hands, canary-decisions
-//!                          the four loop records (gen3 loops.py sources): their events also fold the ratings
-//!                          `fleet q loops` reads (`LoopState`), so a read never re-reads a record whole.
-//!
-//! The labels, inject and loop tails ride `heal.enabled`, as gen3's heal.mount does. `land-cost` (gen3 live.py's
-//! land-cost-bootstrap) reads the measured checkout's land ledger, which only duty 4's resolution names; it is not mounted
-//! here.
 
 use crate::clock::{hold, Body, Ctx, Input, Mount, Outcome};
 use crate::kernel::secs;
 use crate::loops::{
     decode_decisions_line, decode_journal_line, decode_kernel_line, decode_ledger_line, BusEvent, ColdSeeker,
-    DecodeAction, FileTail, LoopState, LoopsSettings, RawEvent, LOOP_LEDGER,
+    CursorMark, DecodeAction, FileTail, LoopState, LoopsSettings, RawEvent, LOOP_LEDGER,
 };
 use crate::{heal, Bones, Mounter};
 use fleetd_infra::tail::{seek_since, stat_key};
@@ -62,32 +43,55 @@ struct Tail {
     fold: Option<(Fold, f64)>,
     heal: Option<(heal::Fold, f64)>,
     max_bytes: u64,
+    /// The cursor `reads[0]` held for the inode it rotated away from, kept until `reads[1]`
+    /// has adopted it — a rotation can land while a run is between the two reads, after which
+    /// `reads[0]`'s identity already names the new file and the old cursor would be lost.
+    donor: Option<CursorMark>,
 }
 
 /// If `reads[0]` rotated and its prior inode now lives at `reads[1]` (e.g. `inject-ledger.jsonl` -> `.1`),
 /// hand off `reads[0]`'s cursor so `reads[1]` resumes at the exact byte offset with zero dropped or duplicated lines.
-fn handoff_rotated(reads: &mut [Read]) {
+/// `donor` is the mark `reads[0]` held for that inode before a poll moved it to a new file; without it a rotation
+/// landing between this run's two reads would reset `reads[1]` to byte 0 and re-emit the whole rotated file.
+fn handoff_rotated(reads: &mut [Read], donor: Option<CursorMark>) {
     if reads.len() < 2 { return; }
-    let Some(old_id) = reads[0].tail.identity else { return };
-    if stat_key(&reads[0].tail.path).ok().flatten().is_some_and(|st| (st.dev, st.ino) == old_id) { return; }
+    let mark = match donor {
+        Some(mark) => mark,
+        None => {
+            let Some(mark) = reads[0].tail.mark() else { return };
+            if stat_key(&reads[0].tail.path).ok().flatten().is_some_and(|st| (st.dev, st.ino) == mark.identity) { return; }
+            mark
+        }
+    };
+    if reads[1].tail.identity == Some(mark.identity) { return; }
     let Ok(Some(rot)) = stat_key(&reads[1].tail.path) else { return };
-    if (rot.dev, rot.ino) == old_id && reads[1].tail.identity != Some(old_id) && rot.size >= reads[0].tail.offset {
-        let (first, rest) = reads.split_at_mut(1);
-        rest[0].tail.adopt_cursor_from(&first[0].tail);
+    if (rot.dev, rot.ino) == mark.identity && rot.size >= mark.offset {
+        reads[1].tail.adopt_mark(&mark);
     }
 }
 
 impl Body for Tail {
     fn run(&mut self, ctx: &mut Ctx) -> Outcome {
         let now = secs(ctx.now);
-        handoff_rotated(&mut self.reads);
         let (mut polled, mut faults, mut budget) = (Vec::new(), Vec::new(), self.max_bytes);
         let mut more_why: Option<String> = None;
         for i in 0..self.reads.len() {
+            if i == 1 {
+                handoff_rotated(&mut self.reads, self.donor);
+                if self.donor.is_some_and(|d| self.reads[1].tail.identity == Some(d.identity)) {
+                    self.donor = None;
+                }
+            }
+            let pre = if i == 0 && self.reads.len() > 1 { self.reads[0].tail.mark() } else { None };
             let (slice, tail_name, tail_why) = {
                 let Read { tail, decode } = &mut self.reads[i];
                 (tail.poll_bounded(now, budget, decode), tail.name.clone(), tail.why.clone())
             };
+            if let (Some(before), Some(after)) = (pre, self.reads[0].tail.identity) {
+                if after != before.identity {
+                    self.donor = Some(before);
+                }
+            }
             let (has_more, remaining, bytes_read) = (slice.has_more(), slice.remaining_bytes, slice.bytes_read);
             polled.extend(slice.events.into_iter().map(|e| (tail_name.clone(), e)));
             if let Some(why) = tail_why { faults.push(format!("{tail_name}: {why}")); }
@@ -143,8 +147,6 @@ fn instant(at: f64) -> SystemTime {
     crate::clock::safe_system_time(at)
 }
 
-/// Python's `"%s" % value` of a JSON value, as gen3 writes a field into a key or `fleet q events` line: None, True,
-/// False, a float's repr.
 pub fn py_str(v: &Value) -> String {
     match v {
         Value::Null => "None".into(),
@@ -172,7 +174,6 @@ fn get(o: &Map<String, Value>, k: &str) -> Value {
     o.get(k).cloned().unwrap_or(Value::Null)
 }
 
-/// gen3 land.py `release_decoder`: one `release.flipped` per row whose action is a flip action, at the row's own time.
 fn release(line: &str, actions: &[String]) -> DecodeAction {
     let Some(o) = row(line) else { return events(Vec::new()) };
     let action = o.get("action").and_then(Value::as_str).filter(|a| actions.iter().any(|x| x == a));
@@ -191,8 +192,6 @@ fn release(line: &str, actions: &[String]) -> DecodeAction {
     }])
 }
 
-/// gen3 seatlsp.py `decoder`: one `seat.lsp_cap` per row, keyed by its own time and seat. A row with no `seat` field
-/// raises KeyError there: the cursor holds on it.
 fn seat_lsp(line: &str) -> DecodeAction {
     let Some(o) = row(line) else { return events(Vec::new()) };
     let Some(at) = o.get("at").filter(|v| v.is_number()).and_then(Value::as_f64) else {
@@ -213,8 +212,6 @@ fn seat_lsp(line: &str) -> DecodeAction {
     }])
 }
 
-/// gen3 heal.py `label_decoder`: a store rule's or a refusal's label inside the window; an undated row is skipped and
-/// counted, a row that does not read is a fault.
 fn label(line: &str, now: f64, window_s: f64) -> DecodeAction {
     let Some(o) = row(line) else { return DecodeAction::Fault("ValueError".into()) };
     let Some(rule) = o.get("rule").and_then(Value::as_str) else { return DecodeAction::Fault("ValueError".into()) };
@@ -241,8 +238,6 @@ fn label(line: &str, now: f64, window_s: f64) -> DecodeAction {
     }])
 }
 
-/// gen3 heal.py `inject_decoder`: a turn's pinned fires, the budget's drops (only where the row measured them) and the
-/// lines the dedup held, inside the window.
 fn inject(line: &str, now: f64, window_s: f64) -> DecodeAction {
     if !["\"pinned\"", "\"suppressed_pinned\"", "\"pinned_over_budget\""].iter().any(|k| line.contains(k)) {
         return events(Vec::new());
@@ -275,8 +270,6 @@ fn inject(line: &str, now: f64, window_s: f64) -> DecodeAction {
     }])
 }
 
-/// gen3 pushes.py `_epoch`: a verdict stamp as epoch seconds — a number (Python's bool is an int), or an ISO-8601 UTC
-/// string; anything else is None (the row is then skipped, never a fault).
 fn epoch(v: Option<&Value>) -> Option<f64> {
     match v {
         Some(Value::Number(n)) => n.as_f64(),
@@ -288,9 +281,6 @@ fn epoch(v: Option<&Value>) -> Option<f64> {
     }
 }
 
-/// gen3 pushes.py `push_decoder`: one `owner.push` per record row (`v` 1 — Python's `1 == True` — an `id`, a `float()`-able
-/// `at`) inside the horizon, at the row's own instant, its data the whole row. A row that does not read is a fault: the
-/// cursor holds on it, as gen3's decoder raising does.
 fn owner_push(line: &str, now: f64, horizon_s: f64) -> DecodeAction {
     if line.trim().is_empty() {
         return events(Vec::new());
@@ -317,8 +307,6 @@ fn owner_push(line: &str, now: f64, horizon_s: f64) -> DecodeAction {
     }])
 }
 
-/// gen3 pushes.py `card_decoder`: one `owner.card` per decision row whose `verdict` object carries a stamp inside the
-/// horizon. A line without `"verdict"` is skipped before it is parsed, as gen3's does.
 fn owner_card(line: &str, now: f64, horizon_s: f64) -> DecodeAction {
     if !line.contains("\"verdict\"") {
         return events(Vec::new());
@@ -487,7 +475,7 @@ fn seek_release_tail(actions: Vec<String>, retain_s: f64) -> ColdSeeker {
 }
 
 fn mount_tail(bones: &Bones, name: &str, doc: &str, reads: Vec<Read>, fold: Option<(Fold, f64)>) -> Result<(), String> {
-    mount_reads(bones, name, doc, Tail { reads, fold, heal: None, max_bytes: 0 })
+    mount_reads(bones, name, doc, Tail { reads, fold, heal: None, max_bytes: 0, donor: None })
 }
 
 fn mount_reads(bones: &Bones, name: &str, doc: &str, mut body: Tail) -> Result<(), String> {
@@ -504,10 +492,7 @@ pub fn mount_custom(bones: &Bones, name: &str, doc: &str, sources: Vec<(String, 
     mount_tail(bones, name, doc, reads, None)
 }
 
-/// Mount duty 5's ledger tails on `bones` over the fleet global dir `global` (its state root): the release journal and
-/// the seat-lsp ledger always; with `fold` (`heal.enabled`), the rule labels and the inject ledger, folding `heal` (the
-/// projection `fleet q heal` reads), and the four loop records, the loop tails folding `fold` too. `fab` is the fab global dir the canary decisions are beneath (none known:
-/// that tail is not mounted, as gen3 mounts it only with a fab home); `machine` the unix user the timers' own flips name.
+/// Mount duty 5's ledger tails on `bones` over the fleet global dir `global` (its state root): the release journal and the seat-lsp ledger always; with `fold` (`heal.enabled`), the rule labels and the inject ledger, folding `heal` (the projection `fleet q heal` reads), and the four loop records, the loop tails folding `fold` too.
 pub fn mount(bones: &Bones, fold: Option<&Fold>, heal: Option<&heal::Fold>, fab: Option<&Path>, machine: Option<&str>, loops: &LoopsSettings) -> Result<(), String> {
     let settings = bones.settings();
     let global = bones.state_root().to_path_buf();
@@ -532,14 +517,14 @@ pub fn mount(bones: &Bones, fold: Option<&Fold>, heal: Option<&heal::Fold>, fab:
         Box::new(move |l, now| label(l, now, window)),
     );
     let heals = || heal.map(|h| (Arc::clone(h), window / 86_400.0));
-    mount_reads(bones, "labels", "calibrate's rule labels, as rule.label", Tail { reads: vec![labels], fold: None, heal: heals(), max_bytes: 0 })?;
+    mount_reads(bones, "labels", "calibrate's rule labels, as rule.label", Tail { reads: vec![labels], fold: None, heal: heals(), max_bytes: 0, donor: None })?;
     let ledger = state.join("inject-ledger.jsonl");
     let rotated = state.join("inject-ledger.jsonl.1");
     let injects = vec![
         read_seeking("inject", ledger, seek_window(window, MONOTONIC_SEEK_SLACK_S, ts_field_iso), Box::new(move |l, now| inject(l, now, window))),
         read_seeking("inject.1", rotated, seek_window(window, MONOTONIC_SEEK_SLACK_S, ts_field_iso), Box::new(move |l, now| inject(l, now, window))),
     ];
-    mount_reads(bones, "inject", "the inject ledger's pinned fires, as rule.pinned", Tail { reads: injects, fold: None, heal: heals(), max_bytes: 0 })?;
+    mount_reads(bones, "inject", "the inject ledger's pinned fires, as rule.pinned", Tail { reads: injects, fold: None, heal: heals(), max_bytes: 0, donor: None })?;
     let horizon = loops.horizon_s();
     let folds = || Some((Arc::clone(fold), horizon));
     let own = read_seeking(
@@ -578,8 +563,6 @@ pub fn mount(bones: &Bones, fold: Option<&Fold>, heal: Option<&heal::Fold>, fab:
     Ok(())
 }
 
-/// gen3 heal.py `land_decoder`: each lands.jsonl row -> one `land.cost` at the row's own `ts`, keyed `landcost/<id|sha>`.
-/// A row that is not a dict, has no string `sha` or no numeric `ts` decodes to nothing; `cost` survives only as a dict.
 fn land_cost(line: &str, _now: f64) -> DecodeAction {
     let Some(o) = row(line) else { return events(Vec::new()) };
     let (Some(sha), Some(at)) = (
@@ -600,21 +583,14 @@ fn land_cost(line: &str, _now: f64) -> DecodeAction {
     events(vec![RawEvent { etype: "land.cost".into(), at, key: format!("landcost/{ident}"), data: Value::Object(data) }])
 }
 
-/// Mount `timer:kernel:tail:land-cost` on `mounter`: gen3 live.py's `Deferred("land-cost-bootstrap")` FileTail and
-/// heal.py sources()'s `land_ledger` arm — the measured checkout's land ledger, folded into `heal` as `land.cost`.
-/// Called by `timer:kernel:deferred:heal` once duty 4 binds the checkout (heal/sources.rs).
 pub fn mount_land_cost(mounter: &Mounter, ledger: &Path, heal_fold: &heal::Fold, window_days: f64, max_bytes: u64) -> Result<(), String> {
     let reads = vec![read("land-cost", ledger.to_path_buf(), Box::new(land_cost))];
     let inputs: Vec<Input> = reads.iter().map(|r| Input::File(r.tail.path.clone())).collect();
-    let body = Tail { reads, fold: None, heal: Some((Arc::clone(heal_fold), window_days)), max_bytes };
+    let body = Tail { reads, fold: None, heal: Some((Arc::clone(heal_fold), window_days)), max_bytes, donor: None };
     let m = Mount { inputs, due_in: None, at_start: true, doc: "the land ledger's cost rows, as land.cost".into(), body: Box::new(body) };
     mounter.mount("timer:kernel:tail:land-cost", m)
 }
 
-/// Mount duty 9's owner-record tails (gen3 fleetd/bones/pushes.py:174-175, `kernel.source(FileTail(...))`): the push
-/// record and the decision cards as `owner.push` and `owner.card` events at each row's own instant, for `fleet q
-/// events`. The `pushes` projection (`land_passes::mount_pushes`) reads the same two files itself; the horizon is
-/// gen3's `_horizon`: the review window (`notify.review_window_h`) plus a day.
 pub fn mount_owner(bones: &Bones, owner_pushes: &Path, owner_decisions: &Path, window_h: f64) -> Result<(), String> {
     let horizon_s = window_h * 3600.0 + 86400.0;
     let pushes = read_seeking(
@@ -659,8 +635,6 @@ mod tests {
         }
     }
 
-    /// gen3 heal.py `land_decoder`: one `land.cost` per lands.jsonl row at its `ts`; a row without a string `sha`
-    /// and numeric `ts` decodes to nothing, and `cost` survives only as a dict.
     #[test]
     fn land_cost_decodes_rows_and_skips_bad_ones() {
         let line = json!({"id": "l1", "sha": "abc123", "ts": 1700000000.5, "by": "seat-a",
@@ -677,7 +651,6 @@ mod tests {
             }
             other => panic!("expected one land.cost: {other:?}"),
         }
-        // No `id`: the key falls back to the sha, as gen3's `row.get("id", row["sha"])`.
         let no_id = json!({"sha": "def456", "ts": 1700000001}).to_string();
         match land_cost(&no_id, 0.0) {
             DecodeAction::Events(evs) => assert_eq!(evs[0].key, "landcost/def456"),
@@ -697,6 +670,79 @@ mod tests {
             DecodeAction::Events(evs) => assert!(evs[0].data["cost"].is_null()),
             other => panic!("expected one land.cost: {other:?}"),
         }
+    }
+
+    /// land flake job_47dd357cbd1a73d1d3c9437d: a rotation landing while a run is between `reads[0]`'s
+    /// and `reads[1]`'s polls used to reset `reads[1]` to byte 0 and re-emit the whole rotated file.
+    /// The donor mark must hand `reads[0]`'s pre-rotation cursor to `reads[1]` so only the unread tail emits.
+    #[test]
+    fn handoff_rotated_resumes_the_rotated_inode_at_the_donor_cursor() {
+        use std::io::Write;
+        use std::sync::atomic::{AtomicU32, Ordering};
+
+        static NEXT: AtomicU32 = AtomicU32::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "g5-tails-handoff-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::SeqCst)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let live = dir.join("inject-ledger.jsonl");
+        let rotated = dir.join("inject-ledger.jsonl.1");
+        let read = |name: &str, path: PathBuf| Read {
+            tail: FileTail::new(name, path),
+            decode: Box::new(|line, _| {
+                DecodeAction::Events(vec![RawEvent { etype: "e".into(), at: 0.0, key: line.to_string(), data: Value::Null }])
+            }),
+        };
+        fn keys(slice: &crate::loops::PollSlice) -> Vec<&str> {
+            slice.events.iter().map(|e| e.key.as_str()).collect()
+        }
+
+        // reads[0] fully drains `live` (inode A); reads[1] fully drains the old `.1` (inode B).
+        std::fs::write(&live, "L0\nL1\nL2\nL3\n").unwrap();
+        std::fs::write(&rotated, "O0\n").unwrap();
+        let mut reads = vec![read("inject", live.clone()), read("inject.1", rotated.clone())];
+        for r in &mut reads {
+            r.tail.poll_bounded(0.0, u64::MAX, &mut r.decode);
+        }
+        assert_eq!(reads[0].tail.offset, 12);
+        assert_eq!(reads[1].tail.offset, 3);
+
+        // The production sequence: append to live, rename live -> .1 (replacing B), place a new live (inode C).
+        {
+            let mut f = std::fs::OpenOptions::new().append(true).open(&live).unwrap();
+            f.write_all(b"L4\nL5\n").unwrap();
+        }
+        std::fs::rename(&live, &rotated).unwrap();
+        std::fs::write(&live, "N0\n").unwrap();
+
+        // Mid-run interleaving: reads[0]'s poll already moved onto inode C, so only the donor
+        // mark still knows where inode A's unread tail begins.
+        let donor = reads[0].tail.mark();
+        let Read { tail, decode } = &mut reads[0];
+        let slice = tail.poll_bounded(0.0, u64::MAX, decode);
+        assert_ne!(tail.identity, donor.map(|d| d.identity));
+        assert!(keys(&slice).contains(&"N0"), "reads[0] emits the new live file's row: {slice:?}");
+        handoff_rotated(&mut reads, donor);
+        assert_eq!(reads[1].tail.identity, donor.map(|d| d.identity));
+        let Read { tail, decode } = &mut reads[1];
+        let slice = tail.poll_bounded(0.0, u64::MAX, decode);
+        assert_eq!(keys(&slice), ["L4", "L5"], "rotated .1 must resume at the donor offset, not re-emit L0-L3");
+
+        // Without the donor the same poll resets reads[1] to byte 0 and re-emits the whole file —
+        // the exact duplication the land gate caught.
+        reads[1].tail.identity = Some((u64::MAX, u64::MAX));
+        let Read { tail, decode } = &mut reads[1];
+        let slice = tail.poll_bounded(0.0, u64::MAX, decode);
+        let emitted: Vec<&str> = slice.events.iter().filter(|e| e.etype == "e").map(|e| e.key.as_str()).collect();
+        assert_eq!(
+            emitted,
+            ["L0", "L1", "L2", "L3", "L4", "L5"],
+            "an unhanded rotation re-reads .1 from byte 0"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 

@@ -1,5 +1,3 @@
-//! Bind a hosted batch to the server's configured selection and pinned host,
-//! or decode the legacy Gen3 envelope. Neither path applies effects.
 
 pub mod selection;
 
@@ -15,17 +13,12 @@ use crate::{
     RuleAnswer, RuleVerdict, SnapshotId, Verdict,
 };
 
-/// Default character cap for composed brief-lines refusals (`judge.refusal_max_chars`, Gen3 `judge.py:165`).
 pub const DEFAULT_REFUSAL_MAX_CHARS: usize = 1600;
-/// Default sweep a brief-lines refusal names beside a missing PRIOR-ART line (`classbrief.prior_art_sweep`, gen5-only).
 pub const DEFAULT_PRIOR_ART_SWEEP: &str = "tools/prior-art <keywords>";
 /// The missing-line checks whose answer the prior-art sweep finds (`rules/class_brief.ts` PRIOR_ART_LINE, HISTORY_LINE).
 const PRIOR_ART_CHECKS: &[&str] = &["prior-art", "prior-art-history"];
-/// Default friction bypass prefix (`friction.bypass_prefix`, Gen3 `friction.py:81`).
 pub const DEFAULT_BYPASS_PREFIX: &str = "bypass:";
 
-/// Gen3 security/mutating guard rungs (`judge.py:335-339`): never opened by `judge.capacity_rungs`;
-/// a raise or `CANT_TELL` becomes an unsettled note rather than a refusal.
 pub const MUTATING_RUNGS: &[&str] = &[
     "force-push",
     "credential-read",
@@ -68,8 +61,6 @@ pub struct ComposeOptions {
     pub bypass_prefix: String,
     /// When false, an allow verdict requires whole-hook coverage proof (`Coverage::WholeHook`).
     pub whole_hook_coverage: bool,
-    /// When true, apply Gen3 `judge.py:405-423` capacity/mutating `CannotDecide` exceptions, and answer a rule's
-    /// `not_moved:` deferral per rule by [`Self::deferral`] (false: the legacy envelope, where it is unresolved).
     pub apply_capacity_mutating_exceptions: bool,
     /// What a rule's deferral means for the call ([`crate::deferral`]).
     pub deferral: crate::deferral::DeferralPolicy,
@@ -96,6 +87,8 @@ impl Default for ComposeOptions {
 }
 
 type Result<T> = std::result::Result<T, EvaluationError>;
+
+pub type RungTiming = (String, f64, u64);
 
 /// The adapter's borrow of one loaded, immutable host snapshot. The
 /// trusted caller supplies the manifest and engine identity independently of
@@ -130,11 +123,7 @@ impl<'a> BoundHostedHost<'a> {
         Ok(())
     }
 
-    /// Resolve and run a hosted batch in the server's configured order. The
-    /// caller owns routing and earlier whole-hook checks (such as Gen3's shell
-    /// command length gate); a checked batch is not a whole-hook judgment.
-    /// Rejects rules that emit effects (use [`Self::run_for_settlement`] when
-    /// the caller settles effects through `EffectExecutor`).
+    /// Resolve and run a hosted batch in the server's configured order.
     pub fn run<'call>(
         &mut self,
         context: &AuthenticatedHook<'call>,
@@ -145,29 +134,22 @@ impl<'a> BoundHostedHost<'a> {
             .map(|(batch, _)| batch)
     }
 
-    /// Resolve and run a hosted batch once, capturing both answers (including
-    /// emitted effects) and per-rung wall timings so the caller can commit
-    /// `Phase::Claim` effects and publish the verdict without re-evaluating rules.
     pub fn run_for_settlement<'call>(
         &self,
         context: &AuthenticatedHook<'call>,
         config: &ServerSelection<'_>,
-    ) -> Result<(CheckedHostedBatch<'call>, Vec<(String, f64)>)> {
+    ) -> Result<(CheckedHostedBatch<'call>, Vec<RungTiming>)> {
         let mut facts = self.host.call_facts(context.call);
         self.run_inner(context, config, true, None, &mut facts)
     }
 
-    /// [`Self::run_for_settlement`] over the call's one fact host `facts` ([`HostedHost::call_facts`]), with `answer`
-    /// seeing each rule's answer as it arrives, before the batch reads it: a deferral the host does natively is answered
-    /// there (`crate::chatdelivery`, gen3 `native_past_deferral`), and the rules after it run as they would after any
-    /// answer.
     pub fn run_for_settlement_answering<'call>(
         &self,
         context: &AuthenticatedHook<'call>,
         config: &ServerSelection<'_>,
         facts: &mut Box<dyn crate::host::FactHost>,
         answer: &mut dyn FnMut(&mut RuleAnswer),
-    ) -> Result<(CheckedHostedBatch<'call>, Vec<(String, f64)>)> {
+    ) -> Result<(CheckedHostedBatch<'call>, Vec<RungTiming>)> {
         self.run_inner(context, config, true, Some(answer), facts)
     }
 
@@ -189,17 +171,13 @@ impl<'a> BoundHostedHost<'a> {
         Ok(())
     }
 
-    /// Run the named settle packs for one call, explicitly and in the order given: the one dispatch a settle-phase rule
-    /// has (gen3 rungs/mod.rs `run_settle_ids`; never a rung of the configured chain). Each must be pinned, of phase
-    /// `settle` and read the call's event; the batch runs every pack, a refusal stopping nothing. The packs read the call's
-    /// one fact host `facts`, the one its chain read, so a Stop builds one fact host, not one per run.
     pub fn run_settle(&self, call: &Call, ids: &[&str], facts: &mut Box<dyn crate::host::FactHost>) -> Result<Vec<RuleAnswer>> {
         self.check_snapshot()?;
         let tool = call.payload().get("tool_name").and_then(serde_json::Value::as_str);
         self.check_descriptors(ids, &["settle"], call.event().as_str(), tool)?;
         let mut rows = Vec::with_capacity(ids.len());
         self.host
-            .run_selected(call, ids, facts, crate::host::Hold::SETTLEMENT, &mut |row, _| {
+            .run_selected(call, ids, facts, crate::host::Hold::SETTLEMENT, &mut |row, _, _| {
                 rows.push(row);
                 true
             })
@@ -218,12 +196,10 @@ impl<'a> BoundHostedHost<'a> {
         allow_effects: bool,
         mut answer: Option<&mut dyn FnMut(&mut RuleAnswer)>,
         facts: &mut Box<dyn crate::host::FactHost>,
-    ) -> Result<(CheckedHostedBatch<'call>, Vec<(String, f64)>)> {
+    ) -> Result<(CheckedHostedBatch<'call>, Vec<RungTiming>)> {
         self.check_snapshot()?;
         let expected_ids = config.resolve(context).map_err(EvaluationError::Selection)?;
         let call = context.call;
-        // The loaded descriptor can disprove availability; it cannot choose or reorder rules.
-        // Gen3 dispatches settle rules separately.
         self.check_descriptors(&expected_ids, &["preflight", "judge"], call.event().as_str(), context.tool)?;
 
         let mut rows = Vec::with_capacity(expected_ids.len());
@@ -234,7 +210,7 @@ impl<'a> BoundHostedHost<'a> {
             .host
             // The sink ends the run on a refusal, a host failure (but for a write: leaves_the_others), and (settling no
             // effects) on any CannotDecide or effect.
-            .run_selected(call, &expected_ids, facts, hold, &mut |mut row, wall| {
+            .run_selected(call, &expected_ids, facts, hold, &mut |mut row, wall, read_bytes| {
                 // A rung's time is its rule's wall where it ran, and what the host's own answer to it took here.
                 let answered = Instant::now();
                 if let Some(answer) = answer.as_mut() {
@@ -259,7 +235,7 @@ impl<'a> BoundHostedHost<'a> {
                 if failure.is_some() {
                     return false;
                 }
-                timings.push((row.id.clone(), elapsed));
+                timings.push((row.id.clone(), elapsed, read_bytes));
                 let stop = matches!(row.verdict, RuleVerdict::Refuse { .. });
                 rows.push(row);
                 !stop
@@ -304,9 +280,7 @@ impl<'call> CheckedHostedBatch<'call> {
     }
 }
 
-/// Supplied by the trusted caller from the request and pinned snapshot, never
-/// derived from the reply. The caller must bind these bytes to this exact call;
-/// the Gen3 envelope carries a revision but no call identity.
+/// Supplied by the trusted caller from the request and pinned snapshot, never derived from the reply.
 pub struct ExpectedBatch<'a> {
     pub revision: u64,
     pub rule_ids: &'a [&'a str],
@@ -318,18 +292,10 @@ pub struct ExpectedBatch<'a> {
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Coverage {
     HostedBatchOnly,
-    /// The caller has proved all required policy work for this call is covered,
-    /// including checks outside the hosted batch, with no outstanding rewrites
-    /// or effects. Matching IDs alone is not that proof. The current Gen5
-    /// scaffold has no production caller.
+    /// The caller has proved all required policy work for this call is covered, including checks outside the hosted batch, with no outstanding rewrites or effects.
     WholeHook,
 }
 
-/// Decode an already-associated Gen3 response. The C ABI envelope carries no
-/// call or loaded-snapshot identity, and this function cannot establish either.
-/// Do not use it to settle a Gen5 `HostedHost`; use [`BoundHostedHost`] for that
-/// host's typed answers. This legacy interface remains for existing fixtures
-/// and transports with their own trusted association.
 pub fn decode_judgment(
     call: &Call,
     expected: ExpectedBatch<'_>,
@@ -436,7 +402,6 @@ pub fn decode_judgment(
             whole_hook_coverage: expected.coverage == Coverage::WholeHook,
             apply_capacity_mutating_exceptions: false,
             deferral: crate::deferral::DeferralPolicy::default(),
-            // The legacy envelope is gen3's own answer, composed as gen3 composed it.
             prior_art_sweep: String::new(),
             pa: crate::pa_hint::PaHints::default(),
         },
@@ -444,8 +409,6 @@ pub fn decode_judgment(
     .map(|(judgment, _)| judgment)
 }
 
-/// Cap a composed refusal to `max_chars` characters, cutting at a line end where one fits
-/// (Gen3 `judge.py:152-162`). Zero disables the cap.
 pub fn cap_refusal(text: &str, max_chars: usize) -> String {
     if max_chars == 0 || text.chars().count() <= max_chars {
         return text.to_owned();
@@ -458,8 +421,6 @@ pub fn cap_refusal(text: &str, max_chars: usize) -> String {
     format!("{trimmed}\n\u{2026}")
 }
 
-/// Build the caller-visible `description` summary for a prefixed shell command
-/// (Gen3 `judge.py:460-473` `_summary`). Zero disables summary generation.
 pub fn command_summary(command: &str, summary_chars: usize) -> String {
     if summary_chars == 0 {
         return String::new();
@@ -480,9 +441,6 @@ pub fn command_summary(command: &str, summary_chars: usize) -> String {
     }
 }
 
-/// The single whole-hook answer composer shared by `ProductionRuleHost` and `decode_judgment`
-/// (Gen3 `judge.py:138-165, 316-330, 346-473`), and the rung the composer's own rewrite of the call counts under, if it
-/// made one ([`crate::pa_hint::GREP_REWRITE_RUNG`]: a heavy `git grep` run as the configured assistant grep), for the friction ledger.
 pub fn compose_answers(
     call: &Call,
     answers: &[RuleAnswer],
@@ -515,7 +473,6 @@ struct Composition {
     also: Vec<String>,
     switches: Vec<String>,
     prefix: String,
-    /// Wrapper prefixes (`prefix_takes_arg`, gen3 `1c6dd7a9c52e`/`8b58848f1882`): composed after same-shell prefixes.
     wrappers: String,
     fields: Object,
     command: Option<String>,
@@ -711,11 +668,6 @@ impl Composition {
         ))
     }
 
-    // Port of Gen3 judge.py:compose — paste lines first so a cap cuts explanations, never a line. One gen5 addition
-    // (owner 12-08 2:18pm PT, Wasted Work Syndrome): a missing PRIOR-ART line is followed, before any explanation, by the
-    // one command that finds its answer, so the cap never cuts it. It lives here, not in rules/class_brief.ts, because
-    // that rule's text is held to gen3's recorded answers case by case (tests/gen3_rule_parity.rs). A missing ANGLES line is
-    // followed the same way by an ANGLES line whose third angle is a pa call (`classbrief.pa_angle`, 12-12).
     fn missing_reason(&self, head: Option<&str>, options: &ComposeOptions) -> String {
         let sweep = options.prior_art_sweep.as_str();
         let n = self.lines.len();
@@ -800,7 +752,7 @@ fn parse_verdict(value: &Value) -> Result<RuleVerdict> {
         .ok_or_else(|| malformed("verdict.kind"))?;
     let (required, optional): (&[&str], &[&str]) = match kind {
         "abstain" => (&["kind"], &[]),
-        "refuse" => (&["kind", "reason"], &["name"]),
+        "refuse" => (&["kind", "reason"], &["name", "cell"]),
         "missing" => (&["kind", "lines", "also", "switches"], &["name"]),
         "note" | "prefix" => (&["kind", "text"], &[]),
         "rewrite" => (
@@ -817,6 +769,7 @@ fn parse_verdict(value: &Value) -> Result<RuleVerdict> {
         "refuse" => Ok(RuleVerdict::Refuse {
             reason: text(&row["reason"], "reason")?.to_owned(),
             name,
+            cell: optional_text(row, "cell")?.filter(|s| !s.is_empty()).map(str::to_owned),
         }),
         "missing" => {
             let mut lines = Vec::new();

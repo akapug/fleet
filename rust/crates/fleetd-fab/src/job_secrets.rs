@@ -1,6 +1,3 @@
-//! Gen5 Duty 3 Slice 3: Ephemeral job-secret transport, sink guards, streaming
-//! redaction, and `0600` atomic lifecycle (`fabd/jobsecrets.py`).
-//!
 //! Security invariant: raw secret values MUST NEVER appear in `Debug`, `Display`,
 //! error strings, or log output. All secret-bearing containers redact explicitly.
 
@@ -16,7 +13,6 @@ use std::io::{self, Read};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
-/// Minimum base64 alignment-core length matched without padding (`jobsecrets.py:111`).
 const CORE_MIN: usize = 8;
 
 /// Placeholder emitted in `Debug`/`Display` for secret-bearing values.
@@ -29,8 +25,6 @@ const RESERVED_ENV_NAMES: &[&str] = &["PATH", "HOME", "BASH_ENV", "ENV", "SHELLO
 // Redacted secret containers & sink-only refusal error
 // ---------------------------------------------------------------------------
 
-/// Sink-only refusal (`jobsecrets.py:25`): carries only a closed reason code,
-/// never a secret value, supplier exception, or filesystem path.
 #[derive(Clone, PartialEq, Eq)]
 pub struct SecretUnsafe {
     pub code: String,
@@ -216,7 +210,6 @@ impl Drop for SecretEnv {
 // Unbound default provider & custody refusal
 // ---------------------------------------------------------------------------
 
-/// Default unbound secret provider (`jobsecrets.py:29-34`): always refuses release.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct UnboundProvider;
 
@@ -226,7 +219,6 @@ impl UnboundProvider {
     }
 }
 
-/// Native custody refusal (`jobsecrets.py:316-323`).
 pub fn require_payload_custody() -> Result<(), SecretUnsafe> {
     Err(SecretUnsafe::new("secret_payload_custody_unproven"))
 }
@@ -262,7 +254,6 @@ pub fn validate_key(key: &str) -> Result<(), SecretUnsafe> {
     Ok(())
 }
 
-/// Validate and sort requested secret environment variable names (`jobsecrets.py:36-44`).
 pub fn validate_names<S: AsRef<str>>(values: &[S]) -> Result<Vec<String>, SecretUnsafe> {
     let mut seen = BTreeSet::new();
     for raw in values {
@@ -370,9 +361,6 @@ pub(crate) fn base64_decode_strict(input: &str) -> Result<Vec<u8>, SecretUnsafe>
     Ok(out)
 }
 
-// ---------------------------------------------------------------------------
-// Binary frame encoding & decoding (`jobsecrets.py:56-97`)
-// ---------------------------------------------------------------------------
 
 /// Encode a `SecretMap` as a 4-byte BE length-prefixed JSON object of base64 strings.
 pub fn encode(
@@ -389,7 +377,6 @@ pub fn encode(
         }
         encoded.insert(name, base64_encode(val.as_bytes()).into_bytes());
     }
-    // The JSON holds the bodies as STRINGS (gen3's shape), read from the zeroable byte vectors.
     let view: BTreeMap<&str, &str> = encoded
         .iter()
         .map(|(name, body)| (*name, std::str::from_utf8(body).unwrap_or_default()))
@@ -648,20 +635,13 @@ impl Drop for PatternSet {
     }
 }
 
-/// Streaming exact-form byte redactor (`jobsecrets.py:160-227`).
-/// Redacts raw, base64, base64url, alignment cores, hex, percent-encoded, and
-/// line-wrapped base64 forms across arbitrary chunk boundaries.
 pub struct Redactor {
     forms: PatternSet,
     encoded: PatternSet,
     pending: Vec<u8>,
-    /// The replacement: gen3 picks one that carries NO live form, so the redaction can never
-    /// itself spell the secret it hides (`jobsecrets.py:177-187`).
     marker: Vec<u8>,
 }
 
-/// `_pick_marker`: the first of gen3's candidates with no live form inside it, else a run of one
-/// printable byte, else empty (nothing is safe, so nothing is written).
 pub fn pick_marker(forms: &[Vec<u8>]) -> Vec<u8> {
     let candidates: [&[u8]; 5] = [b"[secret]", b"[REDACTED]", b"<redacted>", b"{hidden}", b"***"];
     for cand in candidates {
@@ -816,9 +796,6 @@ impl Drop for Redactor {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Staging-tree Scanner (`jobsecrets.py:230-297`)
-// ---------------------------------------------------------------------------
 
 struct ScanContext {
     patterns: PatternSet,
@@ -1013,9 +990,6 @@ pub fn job_no_swap(cgroup: &Path) -> Result<(), SecretUnsafe> {
 // Ephemeral `0600` atomic materialization, symlink-safe load & terminal cleanup
 // ---------------------------------------------------------------------------
 
-/// The job's secret directory, reached hop by hop with no component followed, and HELD open: every
-/// later check and read runs on the held descriptors (gen3 holds one per hop, `jobsecrets.py:373-412`),
-/// so a hop swapped for a symlink after the check cannot redirect them. Ownership is checked at each hop.
 pub struct HeldSecretDir {
     base: HeldDirectory,
     job: HeldDirectory,
@@ -1107,8 +1081,6 @@ pub fn cleanup_at(base_dir: &Path, key: &str, terminal: bool) -> Result<(), Secr
     }
     let job_dir = match ensure_safe_secret_dir(base_dir, key, false) {
         Ok(dir) => dir,
-        // The estate is gone or unsafe: nothing to remove, and the terminal
-        // witness must never raise from the finally path (gen3 013e24e283).
         Err(_) => return Ok(()),
     };
     let values_path = base_dir.join(key).join("values");

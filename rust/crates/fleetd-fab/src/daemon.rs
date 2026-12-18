@@ -1,6 +1,3 @@
-//! Gen3-compatible `fabd` binary lifecycle: CLI parsing (`fleetd_infra::argv`),
-//! production-root refusal, Gen3 `fabd.json` + `defaults.json` settings loading,
-//! `init` domain bootstrap, and `serve` Unix socket + `SIGTERM`/`SIGINT` drain.
 
 use crate::{
     FabConfig, FabService, DEFAULT_CONFIG_FILE_NAME, DEFAULT_LOCK_FILE_NAME,
@@ -21,10 +18,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-/// Relative socket path inside a Gen3 `fabd` state root (`fabd/service.py:25`).
-pub const GEN3_SOCKET_REL: &str = "run/fabd.sock";
-/// Relative bridge socket path inside a Gen3 `fabd` state root (`fabd/server.py`).
-pub const GEN3_BRIDGE_REL: &str = "run/bridge.sock";
+pub const PRIOR_SOCKET_REL: &str = "run/fabd.sock";
+pub const PRIOR_BRIDGE_REL: &str = "run/bridge.sock";
 /// Readiness poll step for the accept thread binding `fabd.sock`, and the cap it waits (`DEFAULT_STARTUP_WAIT_MS`
 /// in the crate root, a named default rather than the 5 s literal that a loaded node outran).
 const BIND_POLL: Duration = Duration::from_millis(5);
@@ -183,7 +178,6 @@ fn resolve_existing_prefix(path: &Path) -> PathBuf {
     }
 }
 
-/// Production estate directories that `fabd` refuses to bind (`fabd/service.py:29`).
 pub fn production_roots() -> Vec<PathBuf> {
     let mut roots = Vec::new();
     if let Ok(home) = std::env::var("HOME") {
@@ -212,8 +206,6 @@ fn installs_own_fabd(root: &Path, real: &Path) -> bool {
     root.file_name().is_some_and(|n| n == ".fab") && (real == root.join("fabd") || real.starts_with(root.join("fabd")))
 }
 
-/// Refuse any binding whose resolved path lies inside a production root (`fabd/service.py:38`), except the fresh
-/// install's own data folder `<home>/.fab/fabd` ([`installs_own_fabd`]).
 pub fn refuse_production_binding(path: &Path, what: &str) -> Result<(), String> {
     let real = resolve_existing_prefix(path);
     for root in production_roots() {
@@ -462,8 +454,6 @@ fn apply_policy_entry(cfg: &mut FabConfig, k: &str, v: &Value) -> Result<(), Str
                     cfg.default_job_timeout_secs = n;
                 }
             }
-            // gen3 fabd/defaults.json: input.max_bytes caps ONE input; input.blob_store_max_bytes the store of them all
-            // (gen5 read the first as the second until 12-12); input.retention_min, 0 for no age limit.
             "input.max_bytes" => {
                 if let Some(n) = value_u64(v).filter(|n| *n > 0) {
                     cfg.input_max_bytes = n;
@@ -654,7 +644,6 @@ fn apply_policy_entry(cfg: &mut FabConfig, k: &str, v: &Value) -> Result<(), Str
                     cfg.room_pull_max = n;
                 }
             }
-            // Gen3 admits 0 (final ack closes at once), and refuses anything else that is not a count of seconds.
             "room.final_ack_window_s" => {
                 if let Some(n) = value_u64(v) {
                     cfg.room_final_ack_window_s = n;
@@ -718,15 +707,8 @@ fn apply_policy_entry(cfg: &mut FabConfig, k: &str, v: &Value) -> Result<(), Str
             "disk.work_path" => { cfg.disk_work_path = v.as_str().ok_or_else(|| format!("policy.{k} must be a string"))?.to_owned(); }
             "disk.work_warn_pct" => { cfg.disk_work_warn_pct = value_u64(v).filter(|n| *n <= 100).ok_or_else(|| format!("policy.{k} must be an integer in 0..=100"))?; }
             "disk.work_refuse_pct" => { cfg.disk_work_refuse_pct = value_u64(v).filter(|n| *n <= 100).ok_or_else(|| format!("policy.{k} must be an integer in 0..=100"))?; }
-            "placement.gate_keeps_width" => { cfg.grant_policy.gate_keeps_width = v.as_bool().ok_or_else(|| format!("policy.{k} must be true or false"))?; }
-            "job.grant_release_reserve" => if let Some(b) = v.as_bool() { cfg.grant_policy.grant_release_reserve = b; }
-            "job.busy_window_s" => if let Some(n) = value_u64(v).filter(|n| *n >= 1) { cfg.grant_policy.busy_window_s = n; }
-            "job.busy_window_fab_s" => if let Some(n) = value_u64(v).filter(|n| *n >= 1) { cfg.grant_policy.busy_window_fab_s = n; }
-            "job.grant_release_interval_s" => if let Some(n) = value_u64(v) { cfg.grant_policy.grant_release_interval_s = n; }
-            "job.grant_release_margin" => if let Some(f) = v.as_f64().filter(|f| f.is_finite() && (1.0..=4.0).contains(f)) { cfg.grant_policy.grant_release_margin = f; }
-            "job.grant_release_floor_cores" => if let Some(n) = value_u32(v).filter(|n| *n >= 1) { cfg.grant_policy.grant_release_floor_cores = n; }
-            "job.grant_release_grow_share" => if let Some(f) = v.as_f64().filter(|f| f.is_finite() && *f > 0.0 && *f <= 4.0) { cfg.grant_policy.grant_release_grow_share = f; }
-            "client.hub_port_place_wait_s" | "hub_port_place_wait_s" => if let Some(n) = value_u64(v) { cfg.grant_policy.hub_port_place_wait_s = n; }
+            // One parser for this file and a live config.set (crate::grant_release::apply_policy_entry), read live by the engine.
+            k if crate::grant_release::live_key(k) => { crate::grant_release::apply_policy_entry(&mut cfg.grant_policy, k, v)?; }
             "client.keep_on_loss" => {
                 cfg.client_keep_on_loss = match v {
                     Value::Bool(b) => *b,
@@ -763,28 +745,19 @@ fn apply_policy_entry(cfg: &mut FabConfig, k: &str, v: &Value) -> Result<(), Str
                 .ok_or_else(|| format!("policy.{k} must be a percent from 0 to 100 (0: the host's I/O stall never counts under scope fab)"))?; }
             "node.watch_calls" | "node_watch_calls" => if let Some(b) = v.as_bool() { cfg.node_watch_calls = b; }
             "node.exit_watch" | "node_exit_watch" => if let Some(b) = v.as_bool() { cfg.node_exit_watch = b; }
-            "placement.learned_claim_fresh_s" => { cfg.grant_policy.learned_claim_fresh_s = v.as_f64().filter(|f| f.is_finite() && *f >= 1.0).ok_or_else(|| "policy.placement.learned_claim_fresh_s must be at least 1".to_owned())?; }
-            // gen3's learned-claim keys, read live by the learned width an elastic seat ask places within (engine
-            // learned_width, 12-15; wave 2 B, 12-14, had retired placement.learned_claims and _margin_cores from admission).
             crate::engine::LEARNED_CLAIMS | crate::engine::LEARNED_CLAIM_MARGIN_CORES | crate::engine::LEARNED_CLAIM_PRIOR_RUNS
             | crate::engine::LEARNED_CLAIM_PRIOR_FRESH_S => {
                 crate::engine::validate_learned_claim_setting(k, v)?;
                 cfg.extra.insert(k.to_owned(), v.clone());
             }
-            // Retired (gen3 policy.py RETIRED, ignored so a site file written before the retirement still starts fabd):
-            // gen3's 11-23 retirements placement.admit_by_measured_idle, placement.measured_idle_hosts and
-            // placement.busy_from_proc_stat; and the fab placement rebuild's wave 2 B (12-14), whose one admission rule
-            // (engine admit_cores) replaced placement.stretch_exact_asks, placement.overcommit_kinds,
-            // placement.grant_lent_load and placement.grant_within_load, and counts an elastic job's least where the learned
-            // claim (placement.learned_claim_max_factor) counted its use. None lands in `extra`.
             "placement.admit_by_measured_idle" | "placement.measured_idle_hosts" | "placement.busy_from_proc_stat"
             | "placement.stretch_exact_asks" | "placement.overcommit_kinds" | "placement.grant_lent_load" | "placement.grant_within_load"
             | "placement.learned_claim_max_factor" => {}
-            // Retired by the fab placement rebuild's wave 2 C+D (12-14, crate::reserves): the gate floor, the p0 hold and its
-            // preempt. Reserves lend and land work takes the land reserve first; none of these lands in `extra`.
+            // Retired by the fab placement rebuild's wave 2 C+D: the gate floor, the p0 hold and its preempt. Reserves lend
+            // and land work takes the land reserve first; none of these lands in `extra`.
             k if crate::reserves::retired(k) => {}
-            // Retired by the fab placement rebuild's wave 2 E+G (12-14, grant_release::retired): one resize round and one pin
-            // patience replaced job.idle_claim_window_s, job.grow_past_placed, placement.exact_p0_yield_after_s and
+            // Retired by the fab placement rebuild's wave 2 E+G: one resize round and one pin patience replaced
+            // job.idle_claim_window_s, job.grow_past_placed, placement.exact_p0_yield_after_s and
             // node.pinned_drain_patience_s; none lands in `extra`.
             k if crate::grant_release::retired(k) => {}
             "node.pinned_drain_max_hold_s" if !v.is_u64() => return Err(format!("policy.{k} must be a nonnegative whole number (0: unlimited)")),
@@ -846,8 +819,6 @@ fn apply_policy_entry(cfg: &mut FabConfig, k: &str, v: &Value) -> Result<(), Str
             }
             "job.disk_full_requeue" | "disk_full_requeue" => { cfg.disk_full_requeue = v.as_bool().ok_or_else(|| format!("policy.{k} must be a boolean"))?; }
             "job.restart_requeue" => { cfg.restart_requeue = v.as_bool().ok_or_else(|| format!("policy.{k} must be true or false"))?; }
-            // node_runner reads these from cfg.extra; judged here as gen3 policy.py judges them (the default's type), so a
-            // typo refuses instead of failing open to the default.
             "job.cpu_burst" => { v.as_bool().ok_or_else(|| format!("policy.{k} must be true or false"))?; cfg.extra.insert(k.to_owned(), v.clone()); }
             "job.weight_by_claim" => { v.as_bool().ok_or_else(|| format!("policy.{k} must be true or false"))?; cfg.extra.insert(k.to_owned(), v.clone()); }
             // JobEngine::unplaceable_cores reads it live (snap.settings, else cfg.extra).
@@ -861,12 +832,10 @@ fn apply_policy_entry(cfg: &mut FabConfig, k: &str, v: &Value) -> Result<(), Str
                 v.as_u64().ok_or_else(|| format!("policy.{k} must be a whole number >= 0"))?;
                 cfg.extra.insert(k.to_owned(), v.clone());
             }
-            // gen3 policy.py: slots and poll at least 1; wait (0: as long as the holders run) and measure (0: no trim) >= 0.
             "job.target_slots_max" | "job.target_slot_poll_ms" => {
                 v.as_u64().filter(|n| *n >= 1).ok_or_else(|| format!("policy.{k} must be a whole number >= 1"))?;
                 cfg.extra.insert(k.to_owned(), v.clone());
             }
-            // gen3 policy: lists of strings (NAME|IDLE_DAYS|GLOB; a never glob), read by node_gc_classes from cfg.extra.
             "node.gc_classes" | "node.gc_never" => {
                 if !v.as_array().is_some_and(|a| a.iter().all(Value::is_string)) { return Err(format!("policy.{k} must be a list of strings")); }
                 cfg.extra.insert(k.to_owned(), v.clone());
@@ -939,8 +908,6 @@ fn apply_policy_entry(cfg: &mut FabConfig, k: &str, v: &Value) -> Result<(), Str
             "read.waits_window_s" => { cfg.read_waits_window_s = value_u64(v).filter(|n| *n >= 1).ok_or_else(|| format!("policy.{k} must be a whole number of seconds >= 1"))?; }
             "read.waits_window_max_s" => { cfg.read_waits_window_max_s = value_u64(v).filter(|n| *n >= 1).ok_or_else(|| format!("policy.{k} must be a whole number of seconds >= 1"))?; }
             "operation.max_argv_items" => { cfg.max_argv_items = value_usize(v).filter(|n| *n >= 1).ok_or_else(|| format!("policy.{k} must be a positive integer"))?; }
-            // task/13608: a first source.put of a repo past 256 MiB was refused for good, known tips being excluded only
-            // after one lands. gen3 sized it by source.max_bundle_bytes; that name is read alike.
             crate::RAW_STREAM_CAP_KEY | "source.max_bundle_bytes" => {
                 cfg.max_raw_stream_bytes = v.as_u64().and_then(|n| usize::try_from(n).ok())
                     .filter(|n| (crate::DEFAULT_MAX_RAW_STREAM_BYTES..=crate::MAX_RAW_STREAM_BYTES_CEILING).contains(n))
@@ -965,9 +932,6 @@ fn apply_policy_entry(cfg: &mut FabConfig, k: &str, v: &Value) -> Result<(), Str
     Ok(())
 }
 
-/// Overlay a JSON object containing Gen3 `fabd/defaults.json` `"service"` keys and/or
-/// flat `FabConfig` keys onto `cfg`. Unknown keys are preserved in `cfg.extra`; invalid
-/// values for recognized reserve/placement keys are rejected without mutating `cfg`.
 pub fn apply_policy_map(cfg: &mut FabConfig, map: &Map<String, Value>) {
     if !map.is_empty() && !map.contains_key("placement.admit_io_pressure_max_pct") && !map.contains_key("admit_io_pressure_max_pct") { cfg.capacity_stall_bar = None; }
     for (k, v) in map {
@@ -998,25 +962,46 @@ pub(crate) fn apply_settings_doc(cfg: &mut FabConfig, doc: &Value) -> Result<(),
     }
     if let Some(service) = obj.get("service").and_then(Value::as_object) {
         apply_policy_map_checked(cfg, service)?;
+        record_taken(cfg, service.iter());
     }
     if let Some(policy) = obj.get("policy").and_then(Value::as_object) {
         apply_policy_map_checked(cfg, policy)?;
+        record_taken(cfg, policy.iter());
     }
     apply_policy_map_checked(cfg, obj)?;
+    // A flat policy key at the top of the file is policy too; the file's own fields (data_dir, domain_name) are not.
+    record_taken(cfg, obj.iter().filter(|(k, v)| k.contains('.') && !v.is_object()));
     Ok(())
 }
 
-/// Load `FabConfig` for `state_root` from `<state_root>/fabd.json` plus optional `--settings`
-/// and `--socket` overrides. Defaults socket path to `<state_root>/run/fabd.sock` (Gen3 layout).
+/// Record in `policy_read` each policy entry that changes what a fresh config runs, with its value: one a parser took.
+/// A retired key, a value a parser refuses without an error (placement.min_idle_pct below 0, say), or one equal to the
+/// built-in default moves nothing, so it is left out and capacity's fabd.policy reads it as its default, which is what
+/// runs. A key no parser names is kept in `extra`, where live readers look too, so it is recorded.
+fn record_taken<'a>(cfg: &mut FabConfig, entries: impl Iterator<Item = (&'a String, &'a Value)>) {
+    let base = FabConfig::default();
+    let base_said = format!("{base:?}");
+    for (k, v) in entries {
+        let mut probe = base.clone();
+        if apply_policy_entry(&mut probe, k, v).is_ok() && format!("{probe:?}") != base_said {
+            cfg.policy_read.insert(k.clone(), v.clone());
+        } else {
+            cfg.policy_read.remove(k);
+        }
+    }
+}
+
+/// Load `FabConfig` for `state_root` from `<state_root>/fabd.json` plus optional `--settings` and `--socket` overrides.
 pub fn load_fab_config(
     state_root: &Path,
     socket_override: Option<&Path>,
     settings_override: Option<&Path>,
 ) -> Result<FabConfig, String> {
     let mut cfg = FabConfig::for_dir(state_root);
+    cfg.settings_overlay = settings_override.map(Path::to_path_buf);
     cfg.socket_path = socket_override
         .map(Path::to_path_buf)
-        .unwrap_or_else(|| state_root.join(GEN3_SOCKET_REL));
+        .unwrap_or_else(|| state_root.join(PRIOR_SOCKET_REL));
     let fabd_json = state_root.join(DEFAULT_CONFIG_FILE_NAME);
     match fleetd_infra::fs::read_regular(&fabd_json) {
         Ok(raw) => {
@@ -1078,7 +1063,7 @@ fn cmd_init(
             "state_root": root.display().to_string(),
             "socket": socket_override
                 .map(|p| p.to_path_buf())
-                .unwrap_or_else(|| root.join(GEN3_SOCKET_REL))
+                .unwrap_or_else(|| root.join(PRIOR_SOCKET_REL))
                 .display()
                 .to_string(),
             "existing": true,
@@ -1086,7 +1071,7 @@ fn cmd_init(
     }
     let sock_path = socket_override
         .map(Path::to_path_buf)
-        .unwrap_or_else(|| root.join(GEN3_SOCKET_REL));
+        .unwrap_or_else(|| root.join(PRIOR_SOCKET_REL));
 
     std::fs::create_dir_all(root).map_err(|e| format!("fabd: mkdir {}: {e}", root.display()))?;
     crate::sqlite_store::SqliteStore::initialize(root, name).map_err(|e| format!("fabd: init: {e}"))?;
@@ -1193,7 +1178,6 @@ struct InventoryNodeSpec {
     disk_free_gb: Option<u64>,
     tmp_tmpfs_mb: Option<u64>,
     reserve_ram_gb: Option<f64>,
-    /// gen3 inventory `reserve.threads`: threads the node keeps for itself, never claimed (gen3 executors.py `_claim_capacity`).
     reserve_threads: Option<u32>,
     hot_dir: Option<String>,
     capabilities: Option<Value>,
@@ -1264,6 +1248,12 @@ fn load_inventory_nodes(
                 continue;
             }
             let caps = row.get("capabilities").and_then(toml::Value::as_table);
+            // It turns a data-removing reclaim on for this node (node_gc::NodeGcPolicy::caps): a typo refuses the load
+            // instead of reading as the policy's word.
+            if caps.and_then(|c| c.get(crate::node_gc::RECLAIM_CAPABILITY)).is_some_and(|v| !v.is_bool()) {
+                return Err(format!("fabd: node inventory {}: node {host}: capabilities.{} must be true or false",
+                    nodes_path.display(), crate::node_gc::RECLAIM_CAPABILITY));
+            }
             let reserve = row.get("reserve").and_then(toml::Value::as_table);
             let threads = caps
                 .and_then(|c| c.get("threads").or_else(|| c.get("cores")))
@@ -1340,8 +1330,6 @@ pub fn ensure_inventory_nodes(
         .cloned()
         .collect();
     let admin = domain_admin_name(svc)?;
-    // gen3's nodes rows carry no cores, speed or RAM (its inventory does, read each time: executors.NodeRunner.inventory()),
-    // so a node they hold reads 0 cores and is never placed: the inventory fills in what its record lacks.
     {
         let store = svc.store();
         let mut guard = store.lock().map_err(|_| "fabd: store lock poisoned".to_owned())?;
@@ -1429,8 +1417,6 @@ fn fill_from_inventory(node: &mut crate::store::NodeRecord, spec: &InventoryNode
             node.extra.entry(key.to_owned()).or_insert(value);
         }
     }
-    // The reserve is the inventory's to say, read each load as gen3 read it each placement: an edit to it (a household
-    // hold, a serving reserve) reaches the live record, and a reserve the inventory drops is gone.
     match spec.reserve_threads {
         Some(t) => { node.extra.insert("reserve_threads".to_owned(), json!(t)); }
         None => { node.extra.remove("reserve_threads"); }
@@ -1438,8 +1424,7 @@ fn fill_from_inventory(node: &mut crate::store::NodeRecord, spec: &InventoryNode
     *node != before
 }
 
-/// The domain admin fabd acts as for its own registrations: one the fab database names (gen3's domain_admins; the live
-/// one's are prn_ ids, 12-07), never a hardcoded "root".
+/// The domain admin fabd acts as for its own registrations: one the fab database names, never a hardcoded "root".
 fn domain_admin_name(svc: &FabService) -> Result<String, String> {
     svc.store().lock().map_err(|_| "fabd: store lock poisoned".to_owned())?
         .snapshot().principals.values().find(|p| p.active && p.domain_admin).map(|p| p.name.clone())
@@ -1487,8 +1472,7 @@ fn cmd_check(
         let raw = fleetd_infra::fs::read_regular(&state_path).map_err(|e| format!("fabd: check: read {}: {e}", state_path.display()))?;
         let _: crate::store::StoreSnapshot = serde_json::from_slice(&raw).map_err(|e| format!("fabd: check: parse {}: {e}", state_path.display()))?;
     }
-    // The domain gen5 serves is gen3's own, in place (sqlite_store.rs): its authority row is read as `open` reads it.
-    let gen3_domain = if sqlite_present {
+    let prior_domain = if sqlite_present {
         let _ = fleetd_infra::fs::open_no_follow(&sqlite_path, std::fs::OpenOptions::new().read(true), true)
             .map_err(|e| format!("fabd: check: open {}: {e}", sqlite_path.display()))?;
         Some(crate::sqlite_store::check_domain(root).map_err(|e| format!("fabd: check: {e}"))?)
@@ -1506,7 +1490,7 @@ fn cmd_check(
         "node_ssh_config": eff_ssh_cfg.map(|p| p.display().to_string()),
         "config_path": config_path.display().to_string(), "lock_path": lock_path.display().to_string(),
         "lock_exists": lock_exists, "lock_held": lock_held, "state_json_present": state_json_present,
-        "sqlite_present": sqlite_present, "admin_token_present": admin_token_present, "gen3_domain": gen3_domain,
+        "sqlite_present": sqlite_present, "admin_token_present": admin_token_present, "prior_domain": prior_domain,
     }))
 }
 
@@ -1525,6 +1509,8 @@ fn cmd_serve(
     let mut signals = ControlSignals::block_before_threads()
         .map_err(|e| format!("fabd: signals: {e}"))?;
     let mut cfg = load_fab_config(root, socket_override, settings_override)?;
+    // config.set's ledger row goes where `fleet settings history` reads fab's (crate::policy_file).
+    cfg.settings_ledger = fleetd_infra::fabhome::fab_home().map(|h| h.join(crate::policy_file::LEDGER_REL));
     cfg.node_ssh_config = node_ssh_config.or_else(|| extract_ssh_config_from_executors(&cfg));
     if cfg.local_executor_host.is_none() {
         let only_local = cfg
@@ -1667,12 +1653,6 @@ fn cmd_serve(
     bridge_joined.map_err(|e| format!("fabd: bridge serve: {e}"))
 }
 
-/// Whether `cfg` makes `"local"` the active default executor (`fabd/service.py:67-87`):
-/// `executors` must contain `"local"`, and either `default_executor` is `"local"`, or
-/// `default_executor` is unset/empty and `"local"` is the sole configured executor.
-/// When `default_executor` names a remote executor (e.g. `"fab-nodes"`) or non-local
-/// executors exist without `"local"` explicitly chosen as default, `ensure_local_node`
-/// must neither register `"local"` nor overwrite a migrated gen3 `local` row's `total_cores = 0`.
 pub(crate) fn default_executor_is_local(cfg: &FabConfig) -> bool {
     let Some(execs) = cfg.extra.get("executors").and_then(Value::as_object) else {
         return false;
@@ -1691,7 +1671,6 @@ pub(crate) fn default_executor_is_local(cfg: &FabConfig) -> bool {
     }
 }
 
-/// Path to this Linux host's kernel boot UUID (`fabd/executors.py` `LocalProcess.boot_id`).
 const KERNEL_BOOT_ID_PATH: &str = "/proc/sys/kernel/random/boot_id";
 
 /// Read this host's current kernel boot UUID (`/proc/sys/kernel/random/boot_id`), trimmed.
@@ -1704,10 +1683,6 @@ pub(crate) fn read_local_boot_id() -> Option<String> {
     (!trimmed.is_empty()).then(|| trimmed.to_owned())
 }
 
-/// Register the default `local` executor node when `fabd.json` makes `local` the active default
-/// executor (`fabd/service.py` default_config) and no `local` node is registered yet, and refresh
-/// `boot_id` from `/proc/sys/kernel/random/boot_id` on any existing `local` node row so
-/// `fab nodes --json` always reports the host's live kernel boot id (`fabd/executors.py`).
 pub fn ensure_local_node(svc: &FabService) -> Result<(), String> {
     let local_boot = read_local_boot_id();
     let cores = default_executor_is_local(svc.config()).then(|| {
@@ -1718,9 +1693,6 @@ pub fn ensure_local_node(svc: &FabService) -> Result<(), String> {
             .max(min_cores)
     });
     {
-        // A local node gen3's rows already hold carries no cores (gen3 keeps none there) and may
-        // carry an empty or pre-reboot boot_id: backfill cores only when `local` is the default
-        // executor, and always refresh boot_id from the host's live kernel boot UUID.
         let store = svc.store();
         let mut guard = store.lock().map_err(|_| "fabd: store lock poisoned".to_owned())?;
         let (mut found_local_host, mut changed) = (false, false);
@@ -1753,8 +1725,6 @@ pub fn ensure_local_node(svc: &FabService) -> Result<(), String> {
     let Some(cores) = cores else {
         return Ok(());
     };
-    // gen3's database names no principal "root" (the live one's domain admins are prn_ ids, 12-07): the node registers as
-    // a domain admin the database has, the domain_admins row gen3's own _admin check reads.
     let admin = domain_admin_name(svc)?;
     let mut req = json!({ "host": "local", "total_cores": cores, "status": "online", "executor": "local" });
     if let Some(boot) = local_boot {

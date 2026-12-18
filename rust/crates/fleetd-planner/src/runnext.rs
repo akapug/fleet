@@ -1,16 +1,8 @@
-//! The task seam `runnext` reads (`fleetd/runnext.py:59-105`): the resident's task fold, bound in, and the
-//! "no ledger bound" / "the fold did not read" answers that are REASONS, never an empty ledger.
-//!
-//! `bind_tasks` is gen3's module-level bind. Here it is a value: a [`TaskSource`] passed to the reader, so a
-//! caller cannot forget it and a test cannot inherit another test's binding.
 
 use serde_json::Map;
 
-/// A bound task source: `read` answers `({id: row}, why)` like gen3's fold, and `native` the already-folded
-/// native record (possibly with its own why).
 pub type FoldAnswer = (Option<Map<String, serde_json::Value>>, Option<String>);
 
-/// The seam the resident binds (`_TASKS`/`_NATIVE_TASKS` in gen3).
 pub trait TaskSource {
     /// The routed legacy task rows, or why they could not be read.
     fn read(&self) -> FoldAnswer;

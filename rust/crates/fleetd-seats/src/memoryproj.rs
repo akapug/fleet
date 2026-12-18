@@ -1,16 +1,6 @@
-//! Duty 2's `seat-memory` projection on duty 5's clock: gen3 `fleetd/bones/seatmem.py` `init`, `apply` and `query` (:358-385).
-//!
 //! The projection folds each `seat.memory` event the memory bound emits and answers `fleet q seat-memory` from the newest
 //! event of each seat. With no event folded and no hold on record it answers rc 0 that zero seats were asked, recycled or
 //! held.
-//!
-//! PAST GEN3 (declared divergence `seat-memory-query-reads-its-record-after-a-restart`, 12-14). gen3 folds only the events
-//! since its kernel started (kernel.py `emit` :357-375), and the bound says a hold once per process and conversation, so
-//! after a restart the query read 0 seats while `<fleet global>/.state/seat-memory.json` held a seat busy for hours (live
-//! 12-14 23:37Z). This projection folds the record's holds at its start, as gen3's kernel lets a projection that projects
-//! a record do (kernel.py `start_fold` :823-853) and gen3's seatmem never did: each asked, held or busy seat no event has
-//! named yet is a row, dated when the record dates it. The memory bound's pass also leaves here the seats it read at or
-//! over their ceiling and why it did not relaunch each ([`SeatMemState::set_now`]), which the query prints after the rows.
 
 #![forbid(unsafe_code)]
 
@@ -24,7 +14,6 @@ use std::sync::{Arc, Mutex};
 
 /// The projection `fleet q seat-memory` reads.
 pub const PROJECTION: &str = "seat-memory";
-/// The event kind gen3's memory bound emits and this projection folds.
 pub const EVENT: &str = "seat.memory";
 /// The duty that owns the projection.
 const DUTY: u8 = 2;
@@ -135,10 +124,25 @@ mod tests {
             q(),
             vec!["seat-memory: 0 seat(s) asked, recycled or held for passing their family's ceiling (seats.memory_ceiling_mb)"]
         );
+        struct FenceBody(std::sync::mpsc::Sender<()>);
+        impl fleetd_bones::clock::Body for FenceBody {
+            fn run(&mut self, _ctx: &mut fleetd_bones::clock::Ctx) -> fleetd_bones::clock::Outcome {
+                let _ = self.0.send(());
+                fleetd_bones::clock::Outcome::Unchanged
+            }
+        }
+        let (ftx, frx) = std::sync::mpsc::channel();
+        bones.project("memoryproj-test-fence", DUTY, fleetd_bones::clock::Mount {
+            inputs: Vec::new(),
+            due_in: None,
+            at_start: false,
+            doc: "test synchronization fence".into(),
+            body: Box::new(FenceBody(ftx)),
+        }).unwrap();
         bones.post(EVENT, "alpha@10", json!({
             "seat": "alpha", "action": "relaunch", "pid": 10, "kb": 1_572_864, "ceiling_kb": 1_048_576, "said": "asked"
         })).unwrap();
-        let began = Instant::now();
+        let deadline = Instant::now() + Duration::from_secs(10);
         loop {
             let lines = q();
             if lines.len() == 2 {
@@ -147,8 +151,10 @@ mod tests {
                 assert!(lines[1].contains("pid 10 at 1536 MB over 1024 MB: asked"), "{lines:?}");
                 break;
             }
-            assert!(began.elapsed() < Duration::from_secs(10), "the seat.memory event never folded: {lines:?}");
-            std::thread::sleep(Duration::from_millis(10));
+            let left = deadline.saturating_duration_since(Instant::now());
+            assert!(!left.is_zero(), "the seat.memory event never folded: {lines:?}");
+            bones.ask("q:memoryproj-test-fence").unwrap();
+            frx.recv_timeout(left).expect("seat.memory fence timed out");
         }
         let _ = std::fs::remove_dir_all(&root);
     }

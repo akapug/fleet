@@ -13,9 +13,6 @@ import (
 	"time"
 )
 
-// chatIntentWindow is how long a logical post keeps its row id for a rerun of the same command. A rerun inside it reuses the id, and
-// both fronts dedupe a seat's own row by id (fleetd/chatread/post.py _commit_append, rust fleetd-chat chain::commit_append), so the
-// row is stored at most once however many times the caller reruns a post that timed out or said NOT STORED after it had stored.
 const chatIntentWindow = 30 * time.Minute
 
 var chatRowID = regexp.MustCompile(`^[0-9a-f]{12}$`)

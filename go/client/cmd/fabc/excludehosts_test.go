@@ -5,8 +5,6 @@ import (
 	"testing"
 )
 
-// fleet/682: the seat's FAB_EXCLUDE_HOSTS must ride a native `fab test`
-// submit as placement.exclude_hosts, read exactly as fabd/client.py reads it.
 func TestExcludeHostsReadsLikeThePythonClient(t *testing.T) {
 	for raw, want := range map[string][]string{
 		"":                            {},

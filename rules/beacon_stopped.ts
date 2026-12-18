@@ -1,26 +1,12 @@
-// fleetd/hooks/rungs/beacon_stopped.py as a hosted rule: a beacon that STOPPED without waking its seat, said to that seat
-// at its next tool boundary, once per record.
-//
-// Ported whole: the line of a stop (`warning`) and `said_line`'s reading of the registry's word
-// (fleetd/chatread/beacons.py `wake_state`). WAKING, a waiter of this session registered, running and able to wake the seat,
-// is silence. REGISTERED, a waiter registered and running and none a proven wake path of this session, is the census's to
-// say: a record the census wrote (`by` "census") binds to the exact waits it judged (pid and start time), and while every
-// waiter registered and running now is one of them the registry's reconcile is said (`reconcile_line`, a text builder,
-// ported here). Any other waiter, a record naming none, or a wait's own exit record is silence. NONE says the stop with its
-// re-arm. UNREAD claims nothing either way, so the record's own word stands as it always did.
-//
-// THE REGISTRY IS THE HOST'S READ. The rule asks three facts and reads no file (asked of the contract's owner,
-// in the porters' room, 2026-11-26; declared here as local types until host.d.ts names them):
-//   beacon.stopped(seat)              the seat's stopped record inside its TTL, as `registry.stopped` answers it, or null
-//   beacon.wake_state(seat, session)  `{state, standing}`: `registry.wake_state(seat, session)`'s word ("waking",
-//                                     "registered", "none" or "unread") and `registry.registered_waits(seat)` as
-//                                     [pid, start time] pairs. A registry that will not list answers "unread" with nothing
-//                                     standing, as Python's `except` does, and is never an error. fleetd adds `arm`, the
-//                                     seat's own beacon in words (its `beacons.arm_recipes` recipe: a Monitor only where the
-//                                     recipe follows, else the one-shot): Python told every seat to run a one-shot, "or
-//                                     Monitor --follow for a burst", which leaves an agy or pi seat deaf (row 6d973f).
-//   seat.chat_session                 the session whose chat cursors belong to the caller, or null (`_seat.chat_session`:
-//                                     RULES.md lists it built, host.d.ts's table and the Rust host do not carry it yet)
+// THE REGISTRY IS THE HOST'S READ. The rule asks three facts and reads no file: beacon.stopped(seat) the seat's
+// stopped record inside its TTL, as `registry.stopped` answers it, or null beacon.wake_state(seat, session)
+// `{state, standing}`: `registry.wake_state(seat, session)`'s word ("waking", "registered", "none" or "unread")
+// and `registry.registered_waits(seat)` as [pid, start time] pairs. A registry that will not list answers "unread"
+// with nothing standing, as Python's `except` does, and is never an error. fleetd adds `arm`, the seat's own
+// beacon in words (its `beacons.arm_recipes` recipe: a Monitor only where the recipe follows, else the one-shot):
+// Python told every seat to run a one-shot, "or Monitor --follow for a burst", which leaves an agy or pi seat deaf
+// (row 6d973f). seat.chat_session the session whose chat cursors belong to the caller, or null
+// (`_seat.chat_session`: RULES.md lists it built, host.d.ts's table and the Rust host do not carry it yet)
 //
 // THE LATCH. Python keeps `_SAID`, one table for the process: a line is said once per (seat, chat session, the record's
 // `at`), 64 marks, the oldest dropped first. A rule's world is dropped after each call, so the latch is the host's
@@ -157,7 +143,6 @@ function saidLine(seat: string, row: Stopped, session: string, ask: BeaconHost):
     standing.push([pair[0], pair[1]]);
   }
   if (wake.state === "waking") return null;
-  // A host that names no arm (gen3's own recorded reads) keeps gen3's words.
   const arm = typeof wake.arm === "string" && wake.arm !== "" ? wake.arm : null;
   if (wake.state === "registered") {
     if (row.by !== "census") return null;

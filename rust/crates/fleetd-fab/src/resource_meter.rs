@@ -1,15 +1,3 @@
-//! fabd's resource meter file: one row per (project, repo, kind, executor, node) with that kind's last runs there, each
-//! the cores it was granted and used, its memory and scratch, and its wall (gen3 fleet-gen3-archive fabd/resourceuse.py
-//! `Book.learn`, `<state root>/resource-use.json`, v 1). Gen3 wrote it at every finished run until the gen5 cutover
-//! (12-10 16:52Z, its mtime 12-10 08:52 PT); gen5 read it only as the scratch seed (engine.rs
-//! `placement.scratch_seed_file`), so fab/bin/node-history's used-of-claimed (`fetch_used`, `meter_rows`:
-//! `rows.*.samples[].{job, used.cores, used.memory_bytes, claimed.cores}`) went blind. This restores the writer, in the
-//! same file and shape: a gen5 run lands in the row gen3's runs of the same kind and node kept, and the seed reader
-//! (compiler_use::gen3_samples) reads both, skipping a gen5 job the store already folds (engine boot_book).
-//!
-//! Bounded as gen3 bounded it: a row keeps its last `placement.meter_runs` (or `placement.learned_claim_runs`, the larger)
-//! runs and the file its `placement.meter_max_rows` rows that learned last; `placement.meter_file` names the file
-//! (relative to the state root, "" writes none).
 
 use crate::store::JobRecord;
 use serde_json::{json, Map, Value};
@@ -18,11 +6,8 @@ use std::sync::Mutex;
 
 /// `placement.meter_file`: the resource meter file under the state root (an absolute path names another; "" writes none).
 pub const METER_FILE: &str = "placement.meter_file";
-/// gen3's own file, where node-history reads it and where gen5's scratch seed reads it.
 pub const DEFAULT_METER_FILE: &str = "resource-use.json";
-/// gen3's executor name for a node job (its rows' fifth-but-one key): a gen5 run of a kind joins gen3's row for it.
 const NODE_EXECUTOR: &str = "fab-nodes";
-/// gen3 `label`: the command's first characters, for a person reading the row.
 const LABEL_CHARS: usize = 120;
 
 /// One finished run as the meter keeps it.
@@ -40,7 +25,6 @@ pub struct MeterRun {
     pub used_cores: Option<f64>,
     pub memory_bytes: Option<u64>, pub scratch_bytes: Option<u64>,
     pub compiler_use: Option<String>, pub scratch_target: Option<String>,
-    /// Its use the meter could not see (a docker launch): kept, and marked as gen3 marked it.
     pub unmetered: bool,
 }
 
@@ -65,8 +49,6 @@ impl MeterRun {
         })
     }
 
-    /// gen3's row key: `json.dumps([project, repo, kind, executor, node])`, Python's separators, so a gen5 run joins the
-    /// row gen3 kept for the same kind and node.
     fn key(&self) -> String {
         let words: Vec<String> = [&self.project, &self.repo, &self.kind, &self.executor, &self.node].iter()
             .map(|w| serde_json::to_string(w).unwrap_or_default()).collect();
@@ -92,9 +74,6 @@ pub fn path_of(data_dir: &Path, setting: Option<&Value>) -> Option<PathBuf> {
     (!name.is_empty()).then(|| data_dir.join(name))
 }
 
-/// Fold one run into the meter document `doc` (gen3 Book.learn): its row is made or found, a job already sampled there is
-/// not sampled twice, the row keeps its last `runs_kept` runs and the document its `max_rows` rows that learned last.
-/// Every other member of the document (gen3's `witness`, `occupancy`, `spans`) stays as it was.
 pub fn fold(doc: &mut Value, run: &MeterRun, runs_kept: usize, max_rows: usize) {
     if doc.get("v").and_then(Value::as_u64) != Some(1) || !doc.get("rows").is_some_and(Value::is_object) {
         *doc = json!({ "v": 1, "rows": {} });
@@ -123,10 +102,7 @@ pub fn fold(doc: &mut Value, run: &MeterRun, runs_kept: usize, max_rows: usize) 
     }
 }
 
-/// Read the meter file at `path`, fold `run` in, and write it back whole (write-then-rename at `mode`). A missing file
-/// starts a new document; one that cannot be read or parsed, or is of another version or shape, is left as it is and the
-/// run is not written (Err, which the caller logs naming the file): it may hold gen3's whole history, which a fresh
-/// document would replace (gen3's Book._load started empty instead).
+/// Read the meter file at `path`, fold `run` in, and write it back whole (write-then-rename at `mode`).
 pub fn learn(path: &Path, run: &MeterRun, runs_kept: usize, max_rows: usize, mode: u32) -> Result<(), String> {
     // Runs end on many attempt threads at once: one read-fold-write at a time, or a fold reads the file another is about to
     // replace and drops that run.
@@ -193,10 +169,10 @@ mod tests {
     }
 
     #[test]
-    fn a_run_joins_gen3s_row_for_its_kind_and_node_once_and_rows_stay_bounded() {
+    fn a_run_joins_priors_row_for_its_kind_and_node_once_and_rows_stay_bounded() {
         let mut doc = json!({ "v": 1, "witness": { "since": 1 }, "rows": {
             r#"["prj_a", "rep_b", "k1", "fab-nodes", "node-a"]"#: { "project": "prj_a", "repo": "rep_b", "kind": "k1",
-                "executor": "fab-nodes", "node": "node-a", "seen": 10, "samples": [{ "job": "gen3_job", "at": 10, "used": { "cores": 1.0 } }] }
+                "executor": "fab-nodes", "node": "node-a", "seen": 10, "samples": [{ "job": "prior_job", "at": 10, "used": { "cores": 1.0 } }] }
         }});
         fold(&mut doc, &run("j1", "node-a", 20.0), 3, 512);
         fold(&mut doc, &run("j1", "node-a", 21.0), 3, 512);

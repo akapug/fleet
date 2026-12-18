@@ -1,8 +1,3 @@
-// Package fabdtest is a minimal fabd for client tests: one connection per
-// call, hello then one op, flat {"ok":...} replies — the wire
-// fabd/server.py speaks (client/PROTOCOL.md). The handler scripts each
-// op's reply; returning nil closes the connection without a reply, which
-// is how a test produces the Unreachable a dead fabd gives.
 package fabdtest
 
 import (

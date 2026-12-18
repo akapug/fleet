@@ -1,5 +1,3 @@
-// fleetd/hooks/rungs/lead_hand.py as a hosted rule: a seat that builds by hand hears it at the act, once per window.
-//
 // Ported by hand, line for line: what a hand act is (`hand_kind`: an edit, a heredoc that writes, `sed -i`, a test run),
 // what scratch is (`scratch`, with Python's `os.path.join` and `normpath`), who hears it (`sidechain`, `seat_of`, `main_turn_only`) and the
 // line. The world is asked as facts: the call's environment (`env`, what `caller.environ` holds), the shell reading
@@ -210,9 +208,6 @@ function test(command: ShellCommand): boolean {
 
 function handKind(facts: Facts, host: Host): string | null {
   if (facts.tool !== null && EDIT_TOOLS.includes(facts.tool)) {
-    // facts.target: tool_input's file_path (a NotebookEdit's notebook_path) when it is a non-empty string. The rule asks
-    // no tool_input at all (gen3's twin asked it on every counted call: ledger/divergences.jsonl
-    // lead-hand-path-from-the-call, a same-outcome row).
     const path = facts.target;
     return path !== null && scratch(host, path, facts.cwd) ? null : "edit";
   }
@@ -239,7 +234,6 @@ function sidechain(host: Host): boolean {
 // door's own exceptions is unread, never 0; any other is a failure, thrown.
 function mainTurnOnly(host: Host, seat: string): boolean {
   const got = host.fact("subagent_cap.qualification", seat);
-  // The snapshot's own deferral is unread, never a measured 0 (fd5eb1d97dca `not_moved`).
   if ("not_moved" in got) return false;
   if ("raised" in got) {
     if (!CAUGHT.includes(got.raised)) throw new Error(got.raised + ": " + got.text);

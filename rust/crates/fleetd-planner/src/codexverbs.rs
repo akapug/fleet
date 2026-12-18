@@ -1,10 +1,3 @@
-//! `fleet codex [list] | pooled | capacity`: the Codex logins this box holds, the proxy's pool and the fleet seat capacity
-//! it gives, read as metadata (gen3 fleetd/quotaverbs.py `codex`, `_print_list`, `_print_pooled`, `_print_capacity`). The
-//! reads are codexpool's and credhomes': the native store's legacy census over `<global>/seats/codex/auth`, the codexhomes
-//! under `quota.codex_homes`, and the inventory's plan policies (`<global>/accounts.json`). No token is printed.
-//!
-//! `pool` and `unpool` are not served on this front: gen3 verifies every configured proxy's policy readback around the
-//! commit, and that proxy door is not bound here, so the verb refuses by name and nothing changes.
 
 use crate::codexstore::Store;
 use crate::credhomes::{self, Paths, PlanDecision};
@@ -19,7 +12,6 @@ pub const USAGE: &str = "usage: fleet codex [list] | pooled | capacity
        fleet codex (unpool | pool) <account> --because TEXT --dry-run
        (pool changes are closed until the standalone proxy enforces native policy)";
 
-/// The reads gen3 serves (quotaverbs.py `CODEX_READS`).
 const READS: [&str; 3] = ["list", "pooled", "capacity"];
 /// The bounds one read of the account inventory and of the chat roster are held to.
 const ACCOUNTS_MAX_BYTES: u64 = 16 << 20;
@@ -52,7 +44,7 @@ verification around a pool change is not bound here; nothing changed"));
     let store = Store::new(call.state_root);
     let mut out = Vec::new();
     let (rc, notes) = match verb {
-        "list" => (list(&p, &store, &mut out), Vec::new()),
+        "list" => (list(&p, &store, &settings, &mut out), Vec::new()),
         "pooled" => pooled(&p, &store, &mut out),
         _ => capacity(call, &p, &store, &settings, &mut out),
     };
@@ -76,7 +68,7 @@ fn plural(n: usize) -> &'static str {
 }
 
 /// quotaverbs.py `_print_list`.
-fn list(p: &Paths, store: &Store, out: &mut Vec<String>) -> i32 {
+fn list(p: &Paths, store: &Store, settings: &Settings, out: &mut Vec<String>) -> i32 {
     let census = store.legacy_census(&p.codex_pool);
     let mut rows = credhomes::codex_list(p, Some(&census));
     if rows.is_empty() {
@@ -96,6 +88,11 @@ fn list(p: &Paths, store: &Store, out: &mut Vec<String>) -> i32 {
         }
         if r.member_unproven {
             flags.push("member?".to_owned());
+        }
+        if let Some(rl) = credhomes::latest_codex_rate_limits(&p.codex_homes.join(&r.name), settings) {
+            if rl.get("primary").and_then(|pr| pr.get("used_percent")).and_then(Value::as_f64).is_some_and(|pct| pct >= 80.0) {
+                flags.push("near-limit".to_owned());
+            }
         }
         flags.push(match (&r.pooled, r.pool_unread) {
             (Some(f), _) => format!("pooled:{f}"),

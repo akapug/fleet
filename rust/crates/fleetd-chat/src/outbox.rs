@@ -1,25 +1,8 @@
-//! A node front's outbox to its rooms' one writer (gen3 fleetd/roomoutbox.py; PLAN.md "A seat on any node runs without the
-//! hub", step 5: "the node fleetd keeps an outbox of signed posts ... and on reconnect the room's writer takes them ... The
-//! rows stay the seat's own signature, never foreign relay rows").
-//!
 //! With a writer named in `<state root>/outbox.json`, every row a seat commits through this front (`chat.post`) is also kept,
 //! as the seat's exact signed commit, in `<state root>/room-outbox/`, and every block it has this front hear (`meld.block`)
 //! as the very request it made. The drain sends each kept entry to the writer's socket as the same op, authenticated by
 //! that seat's own key on this box (`<fleet global>/<seats.key_dir>/<seat>.json`, the enrol door's file), so the writer
 //! checks the seat's own signature and writes the seat's own row; its commit dedupes a resend by row id.
-//!
-//! What a drain does with an entry, oldest row first (gen3 `drain`):
-//!   delivered  the writer answered it (written now, or already there): the entry leaves the outbox
-//!   held       the writer was not reached, or did not take this seat's key: kept; an unreached writer stops the drain, so
-//!              the rest stay in order for the next one
-//!   refused    the writer read it and refused it: moved to `refused/` with the writer's words, never sent again
-//!
-//! `outbox.json` keys, all optional (gen3's, an unknown one refused): writer (the socket; unset keeps and drains nothing),
-//! poll_s (between drains when no post asks for one, 10), timeout_s (one call, 20), and pull, pull_s, pull_page_bytes, the
-//! room downlink's (gen3 fleetd/roomdownlink.py, not built in gen5: py_file:fleetd/roomdownlink.py stays a gap).
-//!
-//! The drain runs on its own thread from the duty's `serving` when `outbox.json` exists at start, at once after a kept post
-//! and every poll_s otherwise (gen3 `Watch`), and says one line to the front's log when what it holds or why changes.
 
 use crate::error::ChatError;
 use crate::store::{now_ts, slug};
@@ -28,6 +11,7 @@ use fleetd_infra::frame::{read_frame, write_frame, MAX_FRAME_BYTES};
 use fleetd_infra::fs::{create_private_dirs, open_no_follow, read_regular, replace_atomic, ReplaceOptions};
 use serde_json::{json, Map, Value};
 use std::fs::{self, OpenOptions};
+#[cfg(target_os = "linux")]
 use std::os::fd::AsRawFd;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
@@ -39,7 +23,6 @@ pub const SETTINGS_FILE: &str = "outbox.json";
 pub const FOLDER: &str = "room-outbox";
 pub const REFUSED: &str = "refused";
 const KNOWN: [&str; 6] = ["writer", "poll_s", "timeout_s", "pull", "pull_s", "pull_page_bytes"];
-/// A block's refusals that are its words' (gen3 agreementops `block_op`), never sent again; any other answer keeps it.
 const BLOCK_REFUSED: [&str; 6] = ["invalid_room", "invalid_author", "block_refused", "invalid_tree", "invalid_target", "invalid_agreement_scope"];
 
 /// `outbox.json`, read again at each use.
@@ -56,7 +39,6 @@ pub type KeyOf = Arc<dyn Fn(&str) -> Option<PathBuf> + Send + Sync>;
 /// One call to the writer: `(writer socket, the seat's key file, request, timeout)` -> its answer, or why it was not reached.
 pub type Call<'a> = dyn Fn(&str, &Path, &Value, Duration) -> Result<Value, String> + 'a;
 
-/// A post kept since the last drain asks for the next one now (gen3 `_KICK`).
 static KICK: (Mutex<u64>, Condvar) = (Mutex::new(0), Condvar::new());
 
 fn kick() {
@@ -84,8 +66,6 @@ pub fn settings(root: &Path) -> Result<Conf, ChatError> {
     })
 }
 
-/// A writer is named: this front's roster holds only its own seats, and the writer judges every other addressee (gen3
-/// post.py `_writer_holds_the_roster`).
 pub fn has_writer(root: &Path) -> bool {
     settings(root).is_ok_and(|c| c.writer.is_some())
 }
@@ -139,7 +119,6 @@ pub fn pending(root: &Path) -> Vec<(PathBuf, Value)> {
         .filter(|n| n.ends_with(".json") && !n.starts_with('.'))
         .filter_map(|n| {
             let path = folder(root).join(n);
-            // fail-open-allow: gen3 roomoutbox.pending leaves an entry that does not parse on disk, unsent
             let doc = serde_json::from_slice::<Value>(&read_regular(&path).ok()?).ok()?;
             Some((path, doc))
         })
@@ -149,8 +128,6 @@ pub fn pending(root: &Path) -> Vec<(PathBuf, Value)> {
     got
 }
 
-/// `seat` -> its key file: `seats.key_dir` (default `keys`) under the fleet global dir, an absolute one as it stands, None
-/// when the setting is empty (gen3 `keys_in`; the rule fleetd-seats own_key_file reads).
 pub fn keys_in(fleet_global: PathBuf, key_dir: Option<Value>) -> KeyOf {
     Arc::new(move |seat: &str| {
         let dir = match &key_dir {
@@ -164,20 +141,24 @@ pub fn keys_in(fleet_global: PathBuf, key_dir: Option<Value>) -> KeyOf {
 }
 
 fn connect(socket: &str) -> std::io::Result<UnixStream> {
-    // A socket path past sun_path's 108 bytes is reached through its directory's fd (gen3 seatclient).
-    if socket.len() < 108 {
+    if socket.len() < fleetd_infra::accept::SUN_PATH_BYTES {
         return UnixStream::connect(socket);
     }
-    let path = Path::new(socket);
-    let (Some(dir), Some(name)) = (path.parent(), path.file_name().and_then(|n| n.to_str())) else {
-        return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "the writer's socket path names no file"));
-    };
-    let held = open_no_follow(dir, OpenOptions::new().read(true), false)?;
-    UnixStream::connect(format!("/proc/self/fd/{}/{name}", held.as_raw_fd()))
+    #[cfg(target_os = "linux")]
+    {
+        let path = Path::new(socket);
+        let (Some(dir), Some(name)) = (path.parent(), path.file_name().and_then(|n| n.to_str())) else {
+            return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "the writer's socket path names no file"));
+        };
+        let held = open_no_follow(dir, OpenOptions::new().read(true), false)?;
+        UnixStream::connect(format!("/proc/self/fd/{}/{name}", held.as_raw_fd()))
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        UnixStream::connect(socket)
+    }
 }
 
-/// One fleetd call as the seat whose key file is `key` (gen3 fleetd/seatclient.py `call`): hello, the seat's proof over
-/// the writer's challenge (fleetd_seats::identity::SeatKey, the proof the front checks), the request, its answer.
 pub fn call(socket: &str, key: &Path, request: &Value, timeout: Duration) -> Result<Value, String> {
     let key = fleetd_seats::identity::SeatKey::load(key).map_err(|e| format!("ValueError: {e}"))?;
     let mut s = connect(socket).map_err(|e| format!("OSError: connect {socket}: {e}"))?;
@@ -198,7 +179,6 @@ pub fn call(socket: &str, key: &Path, request: &Value, timeout: Duration) -> Res
     ask(&Value::Object(req))
 }
 
-/// Send each kept entry to the writer once (gen3 `drain`). -> what it did, per entry.
 pub fn drain(root: &Path, key_of: &KeyOf, call: &Call<'_>) -> Result<Value, ChatError> {
     let conf = settings(root)?;
     let Some(writer) = conf.writer.as_deref() else {
@@ -279,7 +259,6 @@ pub fn drain(root: &Path, key_of: &KeyOf, call: &Call<'_>) -> Result<Value, Chat
     Ok(out)
 }
 
-/// The drain on its own thread: at once after a kept post, else every poll_s (gen3 `Watch`).
 pub struct Watch {
     root: PathBuf,
     key_of: KeyOf,
@@ -331,7 +310,6 @@ fn run(root: &Path, key_of: &KeyOf, stop: &AtomicBool) {
     }
 }
 
-/// One line to the front's log when what the outbox holds, or why, changes; never one a drain (gen3 `Watch._say`).
 fn say(said: &mut Option<String>, got: &Value) {
     let failed = got.get("drained").and_then(Value::as_bool) == Some(false);
     let pending = got.get("pending").and_then(Value::as_u64).unwrap_or(0);

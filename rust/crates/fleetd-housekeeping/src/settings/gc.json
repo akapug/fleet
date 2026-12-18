@@ -1,351 +1,640 @@
 {
- "keys": {
-  "gcloop.enabled": {
-   "type": "bool",
-   "default": true,
-   "node": false,
-   "doc": "Whether fleetd's resident runs the gc loop (fleetd/gcloop.py), the owner that replaced gen 1's hourly fleet-gc.service chain and serves `fleet gc` and `fleet chat retire-rooms`. Off, nothing is mounted and both verbs say so. Read when fleetd starts and at each pass."
-  },
-  "gcloop.pass_every_s": {
-   "type": "int",
-   "default": 3600,
-   "min": 60,
-   "max": 86400,
-   "doc": "Seconds between each gc step's scheduled passes (gen 1's timer: hourly), including the bound cold ledger audit. The resident wakes for the earliest scheduled step due; a partial manual apply stamps only its own steps. A due cleanup step runs its action only when its inputs moved, its next-due time came, or it waited gcloop.max_skip_s; the cold audit always rehashes when due."
-  },
-  "gcloop.first_pass_s": {
-   "type": "int",
-   "default": 300,
-   "min": 1,
-   "max": 86400,
-   "doc": "The floor of the first gc pass after fleetd starts, so a restart does not add the pass to the start's own load. The first pass waits for the earliest scheduled step's own last_pass + gcloop.pass_every_s, never less than this. A partial/manual pass never defers unrelated steps or cold ledger verification; old per-step ran_at/skipped_at stamps retain their cadence."
-  },
-  "gcloop.trim_min_pct": {"type": "number", "default": 5, "min": 0, "max": 100, "doc": "The least share of the proxy-usage ledger, in percent, a retention trim must drop before it rewrites the file (fleetd/gcretain.py _trim_waits). A trim copies the WHOLE ledger and replaces its inode, which costs every byte-cursor reader a catch-up: the hourly pass trimmed 3.4 MB off 1.68 GB every hour, and each trim cost the seat-health fold 35.9 CPU-s and 3.2 GB on the bones clock. At that rate 5% accrues in about a day, so the trim runs about daily. 0 trims every pass as before. The age budget stays a bound through gcloop.trim_max_late_s."},
-  "gcloop.trim_max_late_s": {"type": "int", "default": 172800, "min": 0, "max": 2592000, "doc": "The longest a row may outlive its age budget while the trim waits for gcloop.trim_min_pct (fleetd/gcretain.py _trim_waits): once the ledger's oldest row is this far past the budget it is trimmed whatever share it is, so gcloop.age_budgets['proxy-usage'] days plus this is the ledger's retention bound. Two days: about twice the time 5% takes to accrue at the rate."},
-  "gcloop.max_skip_s": {
-   "type": "int",
-   "default": 21600,
-   "min": 0,
-   "max": 604800,
-   "doc": "The longest a gc step whose inputs read unchanged is skipped before it runs anyway: some verdicts move with the clock alone (a lease's end, a room's idle grace, a cursor's untouched grace). 0 runs every step every pass."
-  },
-  "gcloop.step_cpu_budget_s": {
-   "type": "number",
-   "default": 30.0,
-   "min": 0,
-   "max": 86400,
-   "doc": "CPU seconds one gc loop step may burn before the pass emits one [ALARM] row naming the step, its cpu_s, wall_s, and this budget (fleetd-housekeeping gc_loop.rs). 0 turns the per-step CPU budget alarm off. gen5's own."
-  },
-  "gcloop.receipt_wait_s": {"type": "number", "default": 5.0, "min": 0, "max": 25, "doc": "How long a plain `fleet gc` (no --wait) holds its own request for the pass it just started, before answering a receipt instead: `started pass N`, or `joined pass N already running`, with `fleet gc --pass N` reading the result. A step runs under the resident that owns gc, so the work and its report survive the request; only the wait is bounded. 5 s covers the fast steps (a dry retention pass reads in under a second) and leaves the slow ones (a trash-reap over a large trash, a work-gc apply) to answer a receipt. Kept under Limits.handler_timeout (30 s) so the daemon always answers before the transport aborts; 0 answers the receipt at once."},
-  "gcloop.wait_s": {"type": "number", "default": 25.0, "min": 0, "max": 25, "doc": "How long `fleet gc --wait` follows the pass it started or joined, before answering what it has and naming `fleet gc --pass N` for the rest. The caller's explicit block, so it may be longer than gcloop.receipt_wait_s; it stays under Limits.handler_timeout (30 s) so the daemon answers first and no answer is lost to a transport abort. A pass that outlasts it is not lost: it runs to its end under the resident and its result is readable after."},
-  "gcloop.steps": {
-   "type": "words",
-   "default": [
-    "retention",
-    "work-gc",
-    "work-reap",
-    "worktree-gc",
-    "retire-rooms",
-    "disk",
-    "pack-index",
-    "trash-reap",
-    "memory-gc",
-    "seat-archive",
-    "settings-lapse",
-    "orca-projects"
-   ],
-   "doc": "The gc steps a resident pass runs, in order: retention (gen 1's fleet gc table), work-gc and work-reap (native work operations, named not in 0.1 yet until their owners are bound), worktree-gc (native landed-worktree quarantine within the project registry), retire-rooms, disk (declared class retention, the RAM-scratch disk archive, fleet_estate's renames into disk.trash_path with a moves-ledger row each, the empty-slice reap: fleetd/gcdisk.py, report-only until disk.auto_apply) and pack-index (fleetd/gcpacks.py: a repository with a pack its multi-pack-index does not name gets the index written, so git 2.53 cannot loop on an ambiguous short id; it adds one file and changes no pack), and trash-reap (fleetd/gctrash.py: the one step that DELETES, permanently removing trash entries past trash.retention_days, or oldest-first past trash.min_age_h when the free space on the trash root's filesystem trips trash.alarm_free_pct; report-only until trash.reap_apply), and memory-gc (fleetd/memorygc.py: reports expired repo memory circumstances and MEMORY.md index debt without moving or rewriting anything), and settings-lapse (rust/crates/fleetd-housekeeping/src/settings_lapse.rs: each --until dose whose deadline passed is written out of the fleet and fab host overrides, back to the value it replaced, one lapse row each in the settings-changes ledger, so a reader of the raw file sees what settings get shows), and orca-projects (rust/crates/fleetd-seats/src/hostprojects.rs: each Orca project whose folder is gone, removed through Orca's own remove call when seats.orca_prune_missing_projects is on, named when it is report). Each step stands alone: one that fails is recorded and the next runs."
-  },
-  "gcloop.room": {
-   "type": "text",
-   "default": "fleet",
-   "doc": "The room the gc pass's one FYI summary goes to, sent only when a step moved, parked, retired or failed. A post that fails is noted in `fleet gc --status`, never the pass's failure."
-  },
-  "gcloop.trash_dir": {
-   "type": "text",
-   "default": "~/.trash",
-   "doc": "Where the native gc steps move what they remove, as <trash>/gcloop/<UTC stamp>/<stream>/<name>: never an unlink. Emptying the trash is not gc's job."
-  },
-  "trash.root": {
-   "type": "text",
-   "default": "~/.trash",
-   "doc": "The trash tree the `trash-reap` gc step permanently deletes from (fleetd/gctrash.py): everything it acts on resolves inside this directory's realpath, and nothing outside it is ever removed. A root that is empty, a symlink, a file, `/` or the home directory refuses the whole pass; an unreadable root deletes nothing. Ships as the fleet's own trash, the same directory `fab work gc` (work.gc_trash_dir) and the gc loop (gcloop.trash_dir) move retired things into."
-  },
-  "trash.retention_days": {
-   "type": "number",
-   "default": 3,
-   "min": 0,
-   "max": 3650,
-   "doc": "Days a trash entry is kept before the scheduled `trash-reap` deletes it (fleetd/gctrash.py). Age is the entry's own trash-time stamp where its name carries one (a `work-gc/<stamp>` or `gcloop/<stamp>` pass directory, `YYYYMMDDTHHMMSSZ`), else its mtime; an entry whose age cannot be established is KEPT and named, never guessed old. 0 deletes everything past trash.min_age_h."
-  },
-  "trash.min_age_h": {
-   "type": "number",
-   "default": 24,
-   "min": 0,
-   "max": 87600,
-   "doc": "Hours an entry must have been in the trash before ANY reap may delete it, the floor the alarm path reaps down to (fleetd/gctrash.py). The scheduled path still needs trash.retention_days; this is the younger bound neither path crosses, so a small disk alarm never deletes what a retry or a person could still want."
-  },
-  "trash.alarm_free_pct": {
-   "type": "number",
-   "default": 8.0,
-   "min": 0,
-   "max": 100,
-   "doc": "The disk-free bar on the trash root's filesystem (fleetd/gctrash.py): free space below this percent makes the next `trash-reap` an EARLY ALARM pass, which deletes oldest-first, only past trash.min_age_h, and stops as soon as the projected free space is back over the bar. The gc loop's own pass measures the disk's fill instead (disk.fill.runway_h): this percent stands in only while that fill is unmeasured, or when disk.fill.runway_h is 0. The same 8% the hub layer's own `stack.hub.disk_free_min_pct` reads, so one reading arms both. `fleet gc --step trash-reap --apply --early` runs the alarm pass on demand."
-  },
-  "trash.per_pass": {
-   "type": "int",
-   "default": 128,
-   "min": 1,
-   "max": 100000,
-   "doc": "Most trash entries one `trash-reap` pass deletes (fleetd/gctrash.py), oldest first; the rest are named and wait for the next pass, so one pass on a large trash stays bounded."
-  },
-  "trash.reap_apply": {"type": "bool", "default": false, "doc": "Whether the resident's scheduled gc pass actually deletes from the trash (`trash-reap`, fleetd/gctrash.py). Off, the scheduled pass only reports what it would delete and writes the same would-delete manifest; `fleet gc --step trash-reap --apply` always deletes. Ships off until the lead's dry-run totals are posted in room rebuild, then turned on to arm the scheduled reap.", "off_because": "doc: 'Ships off until the lead's dry-run totals are posted in room rebuild'", "off_class": "deliberate", "flip_row": "task/12364", "until": "2026-12-15", "on_test": "tests/fleetd/test_gcloop.py"},
-  "trash.manifest_dir": {"type": "text", "default": "", "empty_ok": true, "doc": "Where `trash-reap` writes one JSONL manifest per pass (fleetd/gctrash.py), kept: a header row with the pass's mode, settings and free-space reading, one row per deleted or would-delete entry (path, bytes, age, age basis), one row per kept entry with its reason, and a totals row. Empty reads `<fleet global>/.state/trash-reap/`. A manifest that cannot be written deletes nothing.", "not_a_switch": "empty reads <fleet global>/.state/trash-reap/"},
-  "trash.size_audit_every_s": {
-   "type": "int",
-   "default": 604800,
-   "min": 0,
-   "max": 31536000,
-   "doc": "Seconds between rare full-tree trash size audit walks in work-gc and dry trash-reap (fleetd-tasks workgc.rs, fleetd-housekeeping gc_trash.rs and gc_loop.rs). Normal passes read trash entry sizes O(change) from the move-time manifests (collect.json / .trash-size.json) without walking the tree; once this interval elapses since a step's last recorded audit, one pass walks the tree to verify manifest drift. 0 disables periodic audit walks (manifest-only). gen5's own."
-  },
-  "trash.mount_dir": {
-   "type": "text",
-   "default": ".fleet-trash",
-   "empty_ok": true,
-   "doc": "The per-mount trash directory name (fleetd/gcmounts.py): a gc mover (fab work gc, the gc loop's trash, worktree-gc) puts a victim that sits on another mount than its configured trash into <the victim's mount top>/<this name>/<the same layout>, so the move is a rename. A bind mount answers EXDEV even on one filesystem, so without it every lane room was copied onto the root filesystem. The mount comes from /proc/self/mountinfo; an unwritable mount top, a non-directory or foreign-owned entry at that name, or an unreadable mount table keeps the configured trash. `trash-reap` reaps every existing per-mount trash with the configured root's rules. Empty turns per-mount trash off."
-  },
-  "trash.copy_out_fstypes": {
-   "type": "words",
-   "default": [
-    "tmpfs",
-    "ramfs"
-   ],
-   "empty_ok": true,
-   "doc": "Filesystem types whose victims are still copied into the configured trash rather than a per-mount trash (fleetd/gcmounts.py, trash.mount_dir): a memory filesystem's file moved to disk frees its memory, which a rename inside it would not."
-  },
-  "gc.protected_paths": {
-   "type": "words",
-   "default": [
-    "~/.local/share/gt-keeper-hub"
-   ],
-   "doc": "Paths no cleanup may remove: a project's own pin directory beside the fleet's own data (`~` is the fleet home's user). A path is protected when it is one of these, sits under one, or holds one, so a sweep of a shared parent is refused whole rather than emptied around a pin. Read by every cleanup that could reach one: the retention table and its trash (fleetd/gcretain.py), the resident's trash (fleetd/gcloop.py), retire-rooms (fleetd/gcrooms.py), the work port (fabd/workgc.py), the disk step's classes (fleetd/gcdisk.py), the tmp-quota remedy (fleetd/tmpquota.py), the door's release gc (the release door) and the account store's retire (fleetd/accountsstore.py): each says `PROTECTED <path> (gc.protected_paths)` instead of removing it (fleetd/gcprotect.py). The default holds a project's keeper hub, lost at the cut."
-  },
-  "gcloop.repos": {"type": "words", "default": [], "empty_ok": true, "doc": "Optional scope within the strict native project registry for work cleanup. Empty discovers all registered canonical repository paths; an unregistered selection refuses rather than widening authority.", "not_a_switch": "empty discovers every registered repository"},
-  "gcloop.worktree_auto_apply": {"type": "bool", "default": false, "doc": "Allow scheduled native landed-worktree quarantine after the reviewed dry-run cutover. Off reports only. An explicit fleet gc --step worktree-gc --apply still reacquires complete custody and landedness under the claims lock.", "authority": {"write": "seats.manage", "act": "seats.manage", "read": "fleetd/gcloop.py", "steers": "whether scheduled native worktree cleanup may quarantine landed rooms rather than report only, retaining complete custody and landedness checks"}, "off_because": "the reviewed dry-run ran after the worktree-gc LookupError that refused 5 repositories every pass was fixed: estate-wide, with the real seat+pane custody instrument, zero rooms are eligible — every candidate is held by a live pane or seat, so a flip would quarantine nothing and prove nothing on live traffic. Kept off until a real dead-room pass shows the positive path; the dead-room teeth are proved by tests/fleetd/test_gcwork.py", "off_class": "deliberate", "flip_row": "task/13232", "until": "2026-12-15", "on_test": "tests/fleetd/test_authority_keys.py"},
-  "gcloop.retention_auto_apply": {"type": "bool", "default": true, "doc": "Whether the resident's scheduled gc pass applies the retention step (the declared retention table: dead cursors, rotated logs, trimmed ledgers and the rest moved into gcloop.trash_dir). Off, the scheduled pass only reports what it would move; an explicit `fleet gc --step retention --apply` (or `fleet gc --apply`) always applies. On by default, as the step ran before this gate; off is the rollback for a host that wants every move reviewed first.", "authority": {"write": "seats.manage", "act": "seats.manage", "read": "rust/crates/fleetd-housekeeping/src/gc_loop.rs", "steers": "whether the scheduled gc pass moves retention victims into the trash rather than report only; an explicit verb run is unaffected"}},
-  "gcloop.retire_rooms_auto_apply": {"type": "bool", "default": true, "doc": "Whether the resident's scheduled gc pass applies the retire-rooms step (an idle or finished meld room archived to the journal, then its log, siblings, snapshots, acks and cursors moved into gcloop.trash_dir). Off, the scheduled pass only reports which rooms it would retire; an explicit `fleet gc --step retire-rooms --apply` or `fleet chat retire-rooms --apply` always applies. On by default, as the step ran before this gate; off is the rollback for a host that wants every retirement reviewed first.", "authority": {"write": "seats.manage", "act": "seats.manage", "read": "rust/crates/fleetd-housekeeping/src/gc_loop.rs", "steers": "whether the scheduled gc pass retires idle meld rooms into the trash rather than report only; an explicit verb run is unaffected"}},
-  "gcloop.worktree_remote_timeout_s": {"type": "int", "default": 60, "min": 1, "max": 3600, "doc": "Seconds the native worktree cleaner (fleetd/gcwork.py) waits on one talk with the trunk's remote: the ls-remote that reads the trunk tip, and a backup push and its read-back. A remote that does not answer in time keeps every room of that repository.", "authority": {"steers_nothing": "a wait bound on reads and backup pushes the cleaner already makes; it names no remote and grants no act"}},
-  "gcloop.worktree_stale_lease_judged": {"type": "bool", "default": true, "doc": "A room locked `lease:<id>` whose lease no claim row holds any more (its holder ended without the unlock) is judged by every other custody check like an unlocked room, and the quarantine move unlocks it under the claims lock after proving it stale again. Off keeps every locked room, as before 11-16.", "not_a_switch": "on judges a dead lease's room; off keeps every lock"},
-  "gcloop.worktree_backup_remotes": {"type": "words", "default": [], "empty_ok": true, "doc": "Remote URLs the native worktree cleaner may push a room's backup to before it quarantines a room that is dirty or holds commits the trunk does not (fleetd/gcwork.py backup). Only the trunk remote, and only when its URL is listed here: name private remotes only. Empty keeps every dirty or unlanded room, as before 11-16.", "authority": {"write": "seats.manage", "act": "seats.manage", "read": "fleetd/gcwork.py", "steers": "which remote URLs may receive a worktree's backup commit and ref (refs/backup/...) before the room is quarantined"}, "off_because": "which remotes are private enough to take a room's dirt is the operator's naming, set with the worktree_auto_apply cutover; class site: the operator names which remotes are private enough to take a room's dirt (default-off sweep)", "off_class": "site", "flip_row": "task/12364", "until": "2026-12-15", "on_test": "tests/fleetd/test_gcwork.py"},
-  "gcloop.worktree_backup_ref_prefix": {"type": "text", "default": "refs/backup/wt/", "doc": "The ref namespace a room's backup is pushed under on the trunk remote: `<prefix><room>-<sha12>`, unique per content, so no backup ever overwrites a ref. Fetch one back with `git fetch origin <ref>`; its first parent is the room's HEAD.", "authority": {"steers_nothing": "names the refs a backup push writes; which remote may take it is gcloop.worktree_backup_remotes"}},
-  "gcloop.worktree_backup_idle_h": {"type": "number", "default": 24, "min": 1, "max": 8760, "doc": "Hours since a room's newest write (its dirty files, index, HEAD and last HEAD reflog entry) before the native worktree cleaner may back up and quarantine a dirty or unlanded room. A landed clean room needs no idle bound: nothing of it is lost."},
-  "gcloop.worktree_reflog_rows": {
-   "type": "int",
-   "default": 10000,
-   "min": 1,
-   "max": 1000000,
-   "doc": "Complete HEAD and branch reflog rows the native cleaner may judge per worktree. A larger or unreadable biography is kept UNKNOWN; no truncated proof authorizes quarantine."
-  },
-  "gcloop.cache_dir": {
-   "type": "text",
-   "default": "~/.cache/fleet",
-   "doc": "Gen 1's derived cache dir, where the retention table finds the keepalive log, usage history, mints, store caches, gitfacts, config backups and skills trash."
-  },
-  "gcloop.claude_projects_dir": {
-   "type": "text",
-   "default": "~/.claude/projects",
-   "doc": "Where the retention table's drain-archives row reads <dir>/<home slug>/memory/archive/drain-* (report only)."
-  },
-  "memory.default_ttl_h": {"type": "number", "default": 72, "min": 1, "max": 8760, "doc": "Hours a repo memory circumstance lives when its writer names no until (fleetd/memorygc.py, stamped by the memory-stamp rung at the write): until = the write's time + this. Repo memory (<claude home>/projects/<slug>/memory) holds only dated circumstances; the memory-gc step reports them after their until without moving them. Three days: long enough to outlive a fold and a weekend, short enough to flag stale circumstances within the week."},
-  "memory.max_ttl_h": {"type": "number", "default": 720, "min": 1, "max": 87600, "doc": "Hours past which a repo memory circumstance's until is FLAGGED, never refused (the memory-stamp rung at the write, and `fleet memory gc`'s debt): a fact meant to last longer than this is not a circumstance but a base rule, and a permanent one every seat must see at start is a pinned store rule (`fleet store add --pin`). Thirty days, the owner's line."},
-  "memory.refused_types": {"type": "words", "default": ["premise", "feedback", "user"], "doc": "Frontmatter types the memory-stamp rung REFUSES in a repo memory folder, naming `fleet store add`: they are base rules, which live in the fleet store, never in a repo's shared memory. Any other type (the harness's own project and reference notes included) is stamped a circumstance. `fleet memory gc` names a refused-type file already on disk as debt to promote; it never archives it."},
-  "memory.promote_after_renewals": {"type": "int", "default": 2, "min": 1, "max": 100, "doc": "Renewals (a write that moves a circumstance's until later, counted in its `renewed:` field by the memory-stamp rung) after which `fleet memory gc` names the file as one to promote to the store: a circumstance renewed again and again is a lasting fact."},
-  "memory.index_names": {"type": "words", "default": ["*_index.md"], "empty_ok": true, "doc": "Repo memory files that are navigation, not notes (fleetd/memorygc.py is_index): each entry an exact file name or `*<suffix>`. MEMORY.md, the harness's own index, is always one. An index is never stamped, re-typed, refused for a missing check: or reported as an expired, legacy or duplicate note, and an index line linking only indexes is no legacy debt (sub-index writes were refused for a missing check: and two were re-typed circumstances with a three-day until). Owner line: repo memory holds dated circumstances, rules live in the store, and an index is neither.", "not_a_switch": "empty leaves MEMORY.md the only index"},
-  "memory.require_check": {"type": "bool", "default": true, "doc": "Whether the memory-stamp rung refuses a repo memory write with no `check:` frontmatter note. The author's note is not proof: `fleet memory check` reports its presence without running or displaying its contents. Off, a missing check is reported as debt rather than blocking the write.", "not_a_switch": "on refuses a memory with no check; off names it as debt"},
-  "memory.gc.duplicate_similarity": {"type": "number", "default": 0.5, "min": 0.05, "max": 1, "doc": "The share of telling words (Jaccard over name, description and body, common words dropped) at or past which two repo memory files are named as saying the same fact: `fleet memory gc` lists the pair to merge, and the memory-stamp rung tells the writer at the write (two seats wrote the same rollback fact within one minute)."},
-  "memory.gc.cadence_s": {"type": "int", "default": 3600, "min": 60, "max": 604800, "doc": "The memory-gc report's rescan bound when its inputs are unchanged: its due time is the sooner of the nearest kept circumstance's until and now + this. The resident checks that due time on each scheduled gc pass."},
-  "memory.gc.claude_homes": {"type": "words", "default": ["~/.claude"], "empty_ok": true, "doc": "The Claude config homes whose physical <home>/projects/<slug>/memory folders the memory-gc step reports on, beside the fleet's own config home (accounts.fleet_home_path), each folder once by real path. An explicit --dir must name a repo memory folder under one of those homes.", "not_a_switch": "empty reports only on the fleet's own config home"},
-  "gcloop.proc_locks": {
-   "type": "text",
-   "default": "/proc/locks",
-   "doc": "The kernel's lock table the chat-cursor-locks row reads to prove a lock unheld before it nominates it; unreadable nominates nothing."
-  },
-  "gcloop.retired_cursor_s": {
-   "type": "int",
-   "default": 3600,
-   "min": 0,
-   "max": 604800,
-   "doc": "A cursor on a retired room whose log is gone goes once untouched this long (gen 1's chat.RETIRED_CURSOR_S): a pass that listed the room before it left may mint one after."
-  },
-  "gcloop.roomless_cursor_s": {
-   "type": "int",
-   "default": 3600,
-   "min": 0,
-   "max": 604800,
-   "doc": "A seat-level cursor on a room with no log, of a seat the roster no longer holds, goes once untouched this long (gen 1's chat.ROOMLESS_CURSOR_S): a join baselines its rooms before it writes the roster row."
-  },
-  "gcloop.orphan_lock_idle_s": {
-   "type": "int",
-   "default": 86400,
-   "min": 0,
-   "max": 2592000,
-   "doc": "A lock in the chat's state/lock goes as an orphan room's only once nobody has minted it this long (its mtime: a flock never writes the file). An operation's own lock (notice-<id>.lock, post-key-<key>.lock) has no room log either and is minted again on its next use, so a shorter bound than the gc pass moved the same locks every hour (46 to 82 a pass on the hub)."
-  },
-  "gcloop.room_idle_days": {
-   "type": "number",
-   "default": 7,
-   "min": 1,
-   "max": 3650,
-   "doc": "A meld room with no post this many days is retired off the bus by the retire-rooms step (gen 1's chatdebris.IDLE_DAYS)."
-  },
-  "gcloop.finished_meld_idle_days": {
-   "type": "number",
-   "default": 1,
-   "min": 0,
-   "max": 3650,
-   "doc": "A finished meld (every party of its newest round closed with DONE or ABORT) quiet this many days is retired (gen 1's chatdebris.CLOSED_IDLE_DAYS): the grace in which a closer's countersign read still finds the room.",
-   "authority": {
-    "steers_nothing": "how long a meld room sealed DONE or ABORT stays idle before retire-rooms moves it; an age bound on retention, it admits, routes or grants nothing ('meld' matches)"
-   }
-  },
-  "gcloop.size_budgets": {
-   "type": "ranks",
-   "default": {
-    "inject-ledger": 6291456,
-    "events": 6291456,
-    "keepalive-log": 5242880,
-    "native-usage-history": 5242880,
-    "mints": 1048576,
-    "attest-queue": 262144,
-    "coinages": 262144,
-    "prompt-census": 524288
-   },
-   "doc": "Each size-budgeted retention stream's bound in bytes (gen 1's fleet/gc.py POLICIES). Over it, an exhaust stream rotates and a state or source stream reports."
-  },
-  "gcloop.age_budgets": {
-   "type": "ranks",
-   "default": {
-    "rotated-generations": 30,
-    "inject-seen": 7,
-    "reflex-state": 30,
-    "store-cache": 30,
-    "config-backups": 30,
-    "skills-trash": 30,
-    "drain-archives": 90,
-    "proxy-usage": 30
-   },
-   "doc": "Each age-budgeted retention stream's bound in days (gen 1's fleet/gc.py POLICIES): an exhaust item older moves to the trash; an archive or state item older reports. One stream bounds ROWS instead of whole files: `proxy-usage` is the fleet's proxy-usage ledger, append-only and read by byte cursor, so its trim drops the rows older than the bound (the file's own prefix, kept in the trash) once they are gcloop.trim_min_pct of the file or the oldest is gcloop.trim_max_late_s past the bound, and leaves newer rows and the reader's place in it intact (fleetd/gcretain.py _trim). 30 days is the derived-exhaust bound the table already uses, and it sits far outside every reader's window: proxyusage.retain_s (8 days) plus proxyusage.seek_slack_s (1 day)."
-  },
-  "gcloop.count_budgets": {
-   "type": "ranks",
-   "default": {
-    "chat-adoption-remnants": 0,
-    "chat-flat-layout": 0,
-    "chat-flat-state": 0,
-    "chat-cursors": 0,
-    "chat-unpaired-cursors": 0,
-    "chat-steer-latches": 0,
-    "chat-cursor-locks": 0,
-    "chat-room-locks": 0,
-    "chat-meld-state": 0,
-    "gitfacts": 4096,
-    "drift-snapshots": 64
-   },
-   "doc": "Each count-budgeted retention stream's newest-kept count (gen 1's fleet/gc.py POLICIES); 0 keeps none of what the stream's finder names, which for the chat rows is the dead and orphaned files their judges proved."
-  },
-  "disk.auto_apply": {"type": "bool", "default": false, "doc": "Whether the resident's scheduled gc pass applies the disk step (class retention, the RAM-scratch archive, the empty-slice reap). Off, the scheduled pass only reports what it would do; `fleet gc --step disk --apply` always applies. Off by default because the step deletes and moves files on a live machine; turn it on after reading one `fleet gc --step disk` report. Read by fleetd/gcdisk.py (the gc loop's disk step).", "off_because": "doc: 'Off by default because the step deletes and moves files on a live machine '", "off_class": "deliberate", "flip_row": "task/12364", "until": "2026-12-15", "on_test": "tests/door/test_fabd_node.py"},
-  "disk.never": {
-   "type": "words",
-   "default": [
-    "~/.fleet",
-    "~/.fab",
-    "~/.config",
-    "~/.ssh",
-    "~/.local/bin"
-   ],
-   "doc": "Paths no class may act on, as a tree or as a holder of one: fab's own estate, fleet's home, config and keys (gen 1's disk.never). `~` is the fleet home's user. The cold tier and the RAM archive are fenced as well. Read by fleetd/gcdisk.py (the gc loop's disk step)."
-  },
-  "disk.kept_paths": {"type": "words", "default": [], "empty_ok": true, "doc": "Paths kept from every class: toolchains, checkouts and the owner's personal data (gen 1's disk.kept_paths). A tree under one, or holding one, is never acted on. Ships EMPTY: a host declares its own list in its settings override (this repo is public; no path of a stranger's machine is a default). Read by fleetd/gcdisk.py (the gc loop's disk step).", "off_because": "doc: 'Ships EMPTY: a host declares its own list in its settings override'", "off_class": "site", "flip_row": "task/12364", "until": "2026-12-15", "on_test": "tests/fleetd/test_gcdisk.py"},
-  "disk.cold_path": {"type": "text", "default": "", "empty_ok": true, "doc": "The cold tier root idle_unowned trees move to, under disk.cold_subdir. Empty: no cold tier is declared, so idle_unowned reads UNKNOWN and moves nothing. It must be on disk, never RAM. Read by fleetd/gcdisk.py (the gc loop's disk step).", "off_because": "doc: 'Empty: no cold tier is declared, so idle_unowned reads UNKNOWN and moves nothing'; a host's disk", "off_class": "site", "flip_row": "task/12364", "until": "2026-12-15", "on_test": "tests/fleetd/test_gcdisk.py"},
-  "disk.cold_subdir": {
-   "type": "text",
-   "default": "fab-disk",
-   "doc": "The directory under disk.cold_path that moved trees and their manifest.jsonl land in (gen 1's disk.cold_subdir). Read by fleetd/gcdisk.py (the gc loop's disk step)."
-  },
-  "disk.max_moves_per_run": {
-   "type": "int",
-   "default": 4,
-   "min": 0,
-   "max": 1000000000,
-   "doc": "At most this many trees move to the cold tier or the RAM archive in one pass (gen 1's disk.max_moves_per_run). Read by fleetd/gcdisk.py (the gc loop's disk step)."
-  },
-  "disk.class.tool_caches.paths": {"type": "words", "default": [], "empty_ok": true, "doc": "Class tool_caches (regenerable build-tool caches): the cache roots; their direct children idle past idle_days are deleted, the root stays. Globs; `~` is the fleet home's user. Ships EMPTY: a host declares its own list in its settings override (this repo is public; no path of a stranger's machine is a default). Read by fleetd/gcdisk.py (the gc loop's disk step).", "off_because": "doc: 'Ships EMPTY: a host declares its own list in its settings override (this repo is public)'", "off_class": "site", "flip_row": "task/12364", "until": "2026-12-15", "on_test": "tests/fleetd/test_gcdisk.py"},
-  "disk.class.tool_caches.idle_days": {
-   "type": "number",
-   "default": 1,
-   "min": 0,
-   "max": 3650,
-   "doc": "Class tool_caches: days with no write (newest mtime over the tree) before a child of a cache root is deleted. Read by fleetd/gcdisk.py (the gc loop's disk step)."
-  },
-  "disk.class.idle_unowned.paths": {"type": "words", "default": [], "empty_ok": true, "doc": "Class idle_unowned (trees no kept_paths row names): the globs whose matches are trees. Idle past idle_days a tree moves to the cold tier, never deleted. Ships EMPTY: a host declares its own list in its settings override (this repo is public; no path of a stranger's machine is a default). Read by fleetd/gcdisk.py (the gc loop's disk step).", "off_because": "doc: 'Ships EMPTY: a host declares its own list in its settings override (this repo is public)'", "off_class": "site", "flip_row": "task/12364", "until": "2026-12-15", "on_test": "tests/fleetd/test_gcdisk.py"},
-  "disk.class.idle_unowned.idle_days": {
-   "type": "number",
-   "default": 14,
-   "min": 0,
-   "max": 3650,
-   "doc": "Class idle_unowned: days with no write before a tree moves to the cold tier. Read by fleetd/gcdisk.py (the gc loop's disk step)."
-  },
-  "disk.class.ram_scratch.paths": {"type": "words", "default": [], "empty_ok": true, "doc": "Class ram_scratch (aged scratch on RAM): the globs whose matches are trees or files. A match counts only while its mount is tmpfs/ramfs; idle past idle_days it is archived to disk through the scratch eviction pair (fabd/scratch_eviction.py: the archive `fab scratch evicted` lists, FAB_SCRATCH_ARCHIVE or the work filesystem) and freed. Ships EMPTY: a host declares its own list in its settings override (this repo is public; no path of a stranger's machine is a default). Read by fleetd/gcdisk.py (the gc loop's disk step).", "off_because": "doc: a host's RAM scratch globs; this repo names no machine's paths", "off_class": "site", "flip_row": "task/12364", "until": "2026-12-15", "on_test": "tests/fleetd/test_gcdisk.py"},
-  "disk.class.ram_scratch.idle_days": {
-   "type": "number",
-   "default": 2,
-   "min": 0,
-   "max": 3650,
-   "doc": "Class ram_scratch: days with no write before aged RAM scratch is archived to disk and freed. Read by fleetd/gcdisk.py (the gc loop's disk step)."
-  },
-  "disk.class.seat_scratch.paths": {"type": "words", "default": [], "empty_ok": true, "doc": "Class seat_scratch (a seat's or harness's OWN scratch estate: the trees a session leaves under its TMPDIR, e.g. `/work/tmp/claude-*/*/*` and the harness entries under a workspace's `scratch/fab/*/tmpdir`). Each match is one directory named for its owning session (a uuid) or process. Its custody is the OWNING SESSION OR PROCESS, asked BEFORE any mtime: a live process naming it keeps it, a unit no session record names is UNKNOWN and kept, and only a proven-dead owner falls to idle_days. A proven-dead unit is archived to disk through the scratch eviction pair (fabd/scratch_eviction.py: the archive `fab scratch evicted` lists) and only then freed. This is work-reap's dead-session rule (its leg 1) ported as one class. Ships EMPTY: a host declares its own list in its settings override (this repo is public; no path of a stranger's machine is a default). Read by fleetd/gcdisk.py (the gc loop's disk step).", "off_because": "doc: a host's seat scratch globs; this repo names no machine's paths", "off_class": "site", "flip_row": "task/12364", "until": "2026-12-15", "on_test": "tests/fleetd/test_gcdisk.py"},
-  "disk.class.seat_scratch.records": {"type": "words", "default": [], "empty_ok": true, "doc": "Class seat_scratch: the globs naming the harness's OWN session records on this host (`<claude home>/projects/*/*.jsonl`; one per claude home the seats run under). A record's basename is the session uuid it names. This is the class's ONLY identification authority: a unit is a candidate only when a record names it AND no live process names it, and a unit no record names is left (unknown is not dead). Ships EMPTY: a host declares its own list in its settings override (this repo is public; no path of a stranger's machine is a default). Read by fleetd/gcdisk.py (the gc loop's disk step).", "off_because": "doc: a host's session record globs; this repo names no machine's paths", "off_class": "site", "flip_row": "task/12364", "until": "2026-12-15", "on_test": "tests/fleetd/test_gcdisk.py"},
-  "disk.class.seat_scratch.idle_days": {"type": "number", "default": 2, "min": 0, "max": 3650, "doc": "Class seat_scratch: days with no write that a unit must ALSO show before it is archived, beside its owner being proven dead. The write age is a floor on how recently anything touched it, never the verdict: the owner's liveness decides. Read by fleetd/gcdisk.py (the gc loop's disk step)."},
-  "disk.class.job_scratch.records": {"type": "words", "default": [], "empty_ok": true, "doc": "Class job_scratch: the globs naming fab's OWN job-record directories on this host (`home/fab/logs` relative to each node root fabd serves). A record is `<key>.spec`; `<key>.exit` or `<key>.orphaned` is its terminal witness. This is the class's ONLY custody authority: a unit is freed only when a record names it AND every record naming it is terminal, and a unit no record names is left (unknown is not dead). Ships EMPTY: a host declares its own list in its settings override (this repo is public; no path of a stranger's machine is a default). Read by fleetd/gcdisk.py (the gc loop's disk step).", "off_because": "doc: a host's job-record directories; this repo names no machine's paths", "off_class": "site", "flip_row": "task/12364", "until": "2026-12-15", "on_test": "tests/fleetd/test_gcdisk.py"},
-  "disk.class.job_scratch.paths": {"type": "words", "default": [], "empty_ok": true, "doc": "Class job_scratch (the scratch fab's own jobs and seats leave under their routed scratch root): the globs whose matches are trees. A match is archived to disk through the scratch eviction pair (fabd/scratch_eviction.py: the archive `fab scratch evicted` lists) and only then freed, and ONLY when fab's own job records say its owner is gone (disk.class.job_scratch.records). Never the entry's mtime: a directory's mtime is a proxy for dead, and a long job's tmpdir can be older than its owner. Ships EMPTY: a host declares its own list in its settings override (this repo is public; no path of a stranger's machine is a default). Read by fleetd/gcdisk.py (the gc loop's disk step).", "off_because": "doc: a host's scratch roots; this repo names no machine's paths", "off_class": "site", "flip_row": "task/12364", "until": "2026-12-15", "on_test": "tests/fleetd/test_gcdisk.py"},
-  "disk.class.job_scratch.idle_days": {"type": "number", "default": 2, "min": 0, "max": 3650, "doc": "Class job_scratch: days with no write that a unit must ALSO show before it is archived, beside its owner's terminal record. The write age is a floor on how recently anything touched it, never the verdict: the job records decide. Read by fleetd/gcdisk.py (the gc loop's disk step)."},
-  "disk.class.fleet_estate.paths": {"type": "words", "default": [], "empty_ok": true, "doc": "Class fleet_estate (what fleet's own seats and lanes leave on a shared work disk with no owner left: review, session and task directories, cloned lanes, fold and transcript copies, loose top-level files): the globs whose matches are directories or regular files. A match is RENAMED into disk.trash_path, never copied or deleted, and only when it has had no write for disk.class.fleet_estate.idle_days, no process holds it (cwd, root or an open fd) or names it (a path at or under it, or the session uuid in its name, in any argv or environ), no open lane lease names it, no git link ties it to a tree outside it (a registered worktree of another repository is worktree-gc's; a repository whose worktree lives elsewhere stays with it) and it shares the trash's filesystem. Each move is one row in the moves ledger (gc.moves_ledger). disk.never, disk.kept_paths and gc.protected_paths fence it, so a host lists every path another owner holds (the host owner's trash, archives and evicted copies) in disk.kept_paths. Ships EMPTY: a host declares its own list in its settings override (this repo is public; no path of a stranger's machine is a default). Read by fleetd/gcdisk.py (the gc loop's disk step).", "off_because": "doc: a host's own work-disk globs; this repo names no machine's paths", "off_class": "site", "flip_row": "task/12364", "until": "2026-12-15", "on_test": "tests/fleetd/test_gcdisk.py"},
-  "disk.class.fleet_estate.idle_days": {"type": "number", "default": 3, "min": 0, "max": 3650, "doc": "Class fleet_estate: days with no write anywhere inside a match (newest mtime over the tree) before it may be renamed into the trash, beside every owner check (fleetd/gcdisk.py run_estate). The write age is a floor, never the verdict: a live process, an open lease or a registered worktree keeps a match whatever its age."},
-  "disk.class.fleet_estate.max_moves": {"type": "int", "default": 256, "min": 0, "max": 1000000, "doc": "Class fleet_estate: most matches one disk pass renames into the trash (or names, dry), in glob order; the rest wait for the next pass. A rename on one filesystem is cheap; this bounds the walks and the ledger rows one pass writes."},
-  "disk.trash_path": {"type": "text", "default": "", "empty_ok": true, "doc": "The trash class fleet_estate renames into (fleetd/gcdisk.py), as <this>/fleet-disk/<UTC stamp>/<the match's absolute path>. It must be an existing directory, not a link; a match on another filesystem stays (a rename never copies). Empty: no trash is declared, so the class reads UNKNOWN and moves nothing. Who empties it is the host's, never fleet's gc.", "not_a_switch": "empty declares no trash; the class then moves nothing"},
-  "gc.moves_ledger": {"type": "text", "default": "", "empty_ok": true, "doc": "The moves ledger: one JSON row per tree or file fleet's gc moves into a trash, from the disk step's fleet_estate class (fleetd/gcdisk.py) and the door's release gc (the release door _do_gc): {v, at, owner, mover, path, dest, bytes, why}. It is the record of what fleet reclaimed, per owner per day. Empty reads <fleet global>/.state/gc-moves.jsonl. A ledger that cannot be written moves nothing more.", "not_a_switch": "empty reads <fleet global>/.state/gc-moves.jsonl"},
-  "disk.slices.root": {
-   "type": "text",
-   "default": "/sys/fs/cgroup/user.slice/user-{uid}.slice/user@{uid}.service/agents.slice",
-   "doc": "The cgroup directory holding the seat slices; {uid} is the fleet home's user. A root that cannot be listed reads UNKNOWN and reaps nothing. Read by fleetd/gcdisk.py (the gc loop's disk step)."
-  },
-  "disk.slices.prefix": {
-   "type": "text",
-   "default": "agents-pid",
-   "doc": "The name prefix of a pane's slice: `<prefix><pid>.slice`. Only these are reaped, and only when empty, their pid gone and rested disk.slices.idle_s. Read by fleetd/gcdisk.py (the gc loop's disk step)."
-  },
-  "disk.slices.idle_s": {
-   "type": "int",
-   "default": 600,
-   "min": 0,
-   "max": 604800,
-   "doc": "Seconds an empty pane slice must have rested before it is reaped, so a slice created a moment before its process enters it is never taken. Read by fleetd/gcdisk.py (the gc loop's disk step)."
-  },
-  "disk.slices.stop_argv": {
-   "type": "words",
-   "default": [
-    "systemctl",
-    "--user",
-    "stop"
-   ],
-   "doc": "The command prefix that stops slice units; the names are appended in batches of disk.slices.batch, ONE call per batch. Read by fleetd/gcdisk.py (the gc loop's disk step)."
-  },
-  "disk.slices.batch": {
-   "type": "int",
-   "default": 200,
-   "min": 1,
-   "max": 100000,
-   "doc": "How many slice units one stop call names. Read by fleetd/gcdisk.py (the gc loop's disk step)."
+  "keys": {
+    "gcloop.enabled": {
+      "type": "bool",
+      "default": true,
+      "node": false,
+      "doc": "Off, nothing is mounted and both verbs say so. Read when fleetd starts and at each pass."
+    },
+    "gcloop.pass_every_s": {
+      "type": "int",
+      "default": 3600,
+      "min": 60,
+      "max": 86400,
+      "doc": "Seconds between each gc step's scheduled passes, including the bound cold ledger audit. The resident wakes for the earliest scheduled step due; a partial manual apply stamps only its own steps. A due cleanup step runs its action only when its inputs moved, its next-due time came, or it waited gcloop.max_skip_s; the cold audit always rehashes when due."
+    },
+    "gcloop.first_pass_s": {
+      "type": "int",
+      "default": 300,
+      "min": 1,
+      "max": 86400,
+      "doc": "The floor of the first gc pass after fleetd starts, so a restart does not add the pass to the start's own load. The first pass waits for the earliest scheduled step's own last_pass + gcloop.pass_every_s, never less than this. A partial/manual pass never defers unrelated steps or cold ledger verification; old per-step ran_at/skipped_at stamps retain their cadence."
+    },
+    "gcloop.trim_min_pct": {
+      "type": "number",
+      "default": 5,
+      "min": 0,
+      "max": 100,
+      "doc": "The least share of the proxy-usage ledger, in percent, a retention trim must drop before it rewrites the file. A trim copies the WHOLE ledger and replaces its inode, which costs every byte-cursor reader a catch-up: the hourly pass trimmed 3.4 MB off 1.68 GB every hour, and each trim cost the seat-health fold 35.9 CPU-s and 3.2 GB on the bones clock. At that rate 5% accrues in about a day, so the trim runs about daily. 0 trims every pass as before. The age budget stays a bound through gcloop.trim_max_late_s."
+    },
+    "gcloop.trim_max_late_s": {
+      "type": "int",
+      "default": 172800,
+      "min": 0,
+      "max": 2592000,
+      "doc": "The longest a row may outlive its age budget while the trim waits for gcloop.trim_min_pct: once the ledger's oldest row is this far past the budget it is trimmed whatever share it is, so gcloop.age_budgets['proxy-usage'] days plus this is the ledger's retention bound. Two days: about twice the time 5% takes to accrue at the rate."
+    },
+    "gcloop.max_skip_s": {
+      "type": "int",
+      "default": 21600,
+      "min": 0,
+      "max": 604800,
+      "doc": "The longest a gc step whose inputs read unchanged is skipped before it runs anyway: some verdicts move with the clock alone (a lease's end, a room's idle grace, a cursor's untouched grace). 0 runs every step every pass."
+    },
+    "gcloop.step_cpu_budget_s": {
+      "type": "number",
+      "default": 30.0,
+      "min": 0,
+      "max": 86400,
+      "doc": "CPU seconds one gc loop step may burn before the pass emits one [ALARM] row naming the step, its cpu_s, wall_s, and this budget (fleetd-housekeeping gc_loop.rs). 0 turns the per-step CPU budget alarm off."
+    },
+    "gcloop.receipt_wait_s": {
+      "type": "number",
+      "default": 5.0,
+      "min": 0,
+      "max": 25,
+      "doc": "How long a plain `fleet gc` (no --wait) holds its own request for the pass it just started, before answering a receipt instead: `started pass N`, or `joined pass N already running`, with `fleet gc --pass N` reading the result. A step runs under the resident that owns gc, so the work and its report survive the request; only the wait is bounded. 5 s covers the fast steps (a dry retention pass reads in under a second) and leaves the slow ones (a trash-reap over a large trash, a work-gc apply) to answer a receipt. Kept under Limits.handler_timeout (30 s) so the daemon always answers before the transport aborts; 0 answers the receipt at once."
+    },
+    "gcloop.wait_s": {
+      "type": "number",
+      "default": 25.0,
+      "min": 0,
+      "max": 25,
+      "doc": "How long `fleet gc --wait` follows the pass it started or joined, before answering what it has and naming `fleet gc --pass N` for the rest. The caller's explicit block, so it may be longer than gcloop.receipt_wait_s; it stays under Limits.handler_timeout (30 s) so the daemon answers first and no answer is lost to a transport abort. A pass that outlasts it is not lost: it runs to its end under the resident and its result is readable after."
+    },
+    "gcloop.steps": {
+      "type": "words",
+      "default": [
+        "retention",
+        "work-gc",
+        "work-reap",
+        "worktree-gc",
+        "retire-rooms",
+        "disk",
+        "pack-index",
+        "trash-reap",
+        "memory-gc",
+        "seat-archive",
+        "settings-lapse",
+        "orca-projects"
+      ],
+      "doc": "The gc steps a resident pass runs, in order: retention, work-gc and work-reap (native work operations, named not in 0.1 yet until their owners are bound), worktree-gc (native landed-worktree quarantine within the project registry), retire-rooms, disk and pack-index, and trash-reap, and memory-gc, and settings-lapse (rust/crates/fleetd-housekeeping/src/settings_lapse.rs: each --until dose whose deadline passed is written out of the fleet and fab host overrides, back to the value it replaced, one lapse row each in the settings-changes ledger, so a reader of the raw file sees what settings get shows), and orca-projects (rust/crates/fleetd-seats/src/hostprojects.rs: each Orca project whose folder is gone, removed through Orca's own remove call when seats.orca_prune_missing_projects is on, named when it is report). Each step stands alone: one that fails is recorded and the next runs."
+    },
+    "gcloop.room": {
+      "type": "text",
+      "default": "fleet",
+      "doc": "The room the gc pass's one FYI summary goes to, sent only when a step moved, parked, retired or failed. A post that fails is noted in `fleet gc --status`, never the pass's failure."
+    },
+    "gcloop.trash_dir": {
+      "type": "text",
+      "default": "~/.trash",
+      "doc": "Where the native gc steps move what they remove, as <trash>/gcloop/<UTC stamp>/<stream>/<name>: never an unlink. Emptying the trash is not gc's job."
+    },
+    "trash.root": {
+      "type": "text",
+      "default": "~/.trash",
+      "doc": "The trash tree the `trash-reap` gc step permanently deletes from: everything it acts on resolves inside this directory's realpath, and nothing outside it is ever removed. A root that is empty, a symlink, a file, `/` or the home directory refuses the whole pass; an unreadable root deletes nothing. Ships as the fleet's own trash, the same directory `fab work gc` (work.gc_trash_dir) and the gc loop (gcloop.trash_dir) move retired things into."
+    },
+    "trash.retention_days": {
+      "type": "number",
+      "default": 3,
+      "min": 0,
+      "max": 3650,
+      "doc": "Days a trash entry is kept before the scheduled `trash-reap` deletes it. Age is the entry's own trash-time stamp where its name carries one (a `work-gc/<stamp>` or `gcloop/<stamp>` pass directory, `YYYYMMDDTHHMMSSZ`), else its mtime; an entry whose age cannot be established is KEPT and named, never guessed old. 0 deletes everything past trash.min_age_h."
+    },
+    "trash.min_age_h": {
+      "type": "number",
+      "default": 24,
+      "min": 0,
+      "max": 87600,
+      "doc": "Hours an entry must have been in the trash before ANY reap may delete it, the floor the alarm path reaps down to. The scheduled path still needs trash.retention_days; this is the younger bound neither path crosses, so a small disk alarm never deletes what a retry or a person could still want."
+    },
+    "trash.alarm_free_pct": {
+      "type": "number",
+      "default": 8.0,
+      "min": 0,
+      "max": 100,
+      "doc": "The disk-free bar on the trash root's filesystem: free space below this percent makes the next `trash-reap` an EARLY ALARM pass, which deletes oldest-first, only past trash.min_age_h, and stops as soon as the projected free space is back over the bar. The gc loop's own pass measures the disk's fill instead (disk.fill.runway_h): this percent stands in only while that fill is unmeasured, or when disk.fill.runway_h is 0. The same 8% the hub layer's own `stack.hub.disk_free_min_pct` reads, so one reading arms both. `fleet gc --step trash-reap --apply --early` runs the alarm pass on demand."
+    },
+    "trash.per_pass": {
+      "type": "int",
+      "default": 128,
+      "min": 1,
+      "max": 100000,
+      "doc": "Most trash entries one `trash-reap` pass deletes, oldest first; the rest are named and wait for the next pass, so one pass on a large trash stays bounded."
+    },
+    "trash.reap_apply": {
+      "type": "bool",
+      "default": false,
+      "doc": "Arms nothing since 90b5c184b5: every trash deletion is bound to a reviewed dry manifest and its sha256 (`fleet gc --step trash-reap --apply --manifest PATH --manifest-sha256 HEX`), and the resident's scheduled pass only lists what it would delete and writes that dry manifest, whatever this reads. Kept so a settings file that still names it reads; to be retired.",
+      "off_because": "superseded by the reviewed manifest binding (90b5c184b5): it arms nothing on or off",
+      "off_class": "superseded",
+      "flip_row": "task/22364",
+      "until": "2026-12-15",
+      "on_test": "tests/fleetd/test_gcloop.py"
+    },
+    "trash.manifest_dir": {
+      "type": "text",
+      "default": "",
+      "empty_ok": true,
+      "doc": "Where `trash-reap` writes one JSONL manifest per pass, kept: a header row with the pass's mode, settings and free-space reading, one row per deleted or would-delete entry (path, bytes, age, age basis), one row per kept entry with its reason, and a totals row. Empty reads `<fleet global>/.state/trash-reap/`. A manifest that cannot be written deletes nothing.",
+      "not_a_switch": "empty reads <fleet global>/.state/trash-reap/"
+    },
+    "trash.size_audit_every_s": {
+      "type": "int",
+      "default": 604800,
+      "min": 0,
+      "max": 31536000,
+      "doc": "Seconds between rare full-tree trash size audit walks in work-gc and dry trash-reap (fleetd-tasks workgc.rs, fleetd-housekeeping gc_trash.rs and gc_loop.rs). Normal passes read trash entry sizes O(change) from the move-time manifests (collect.json / .trash-size.json) without walking the tree; once this interval elapses since a step's last recorded audit, one pass walks the tree to verify manifest drift. 0 disables periodic audit walks (manifest-only)."
+    },
+    "trash.mount_dir": {
+      "type": "text",
+      "default": ".fleet-trash",
+      "empty_ok": true,
+      "doc": "The per-mount trash directory name: a gc mover (fab work gc, the gc loop's trash, worktree-gc) puts a victim that sits on another mount than its configured trash into <the victim's mount top>/<this name>/<the same layout>, so the move is a rename. A bind mount answers EXDEV even on one filesystem, so without it every lane room was copied onto the root filesystem. The mount comes from /proc/self/mountinfo; an unwritable mount top, a non-directory or foreign-owned entry at that name, or an unreadable mount table keeps the configured trash. `trash-reap` reaps every existing per-mount trash with the configured root's rules. Empty turns per-mount trash off."
+    },
+    "trash.copy_out_fstypes": {
+      "type": "words",
+      "default": [
+        "tmpfs",
+        "ramfs"
+      ],
+      "empty_ok": true,
+      "doc": "Filesystem types whose victims are still copied into the configured trash rather than a per-mount trash: a memory filesystem's file moved to disk frees its memory, which a rename inside it would not."
+    },
+    "gc.protected_paths": {
+      "type": "words",
+      "default": [
+        "~/.local/share/gt-keeper-hub"
+      ],
+      "doc": "Paths no cleanup may remove: a project's own pin directory beside the fleet's own data (`~` is the fleet home's user). A path is protected when it is one of these, sits under one, or holds one, so a sweep of a shared parent is refused whole rather than emptied around a pin. Read by every cleanup that could reach one: the retention table and its trash, the resident's trash, retire-rooms, the work port, the disk step's classes, the tmp-quota remedy, the door's release gc (the release door) and the account store's retire: each says `PROTECTED <path> (gc.protected_paths)` instead of removing it. The default holds a project's keeper hub, lost at the cut."
+    },
+    "gcloop.repos": {
+      "type": "words",
+      "default": [],
+      "empty_ok": true,
+      "doc": "Optional scope within the strict native project registry for work cleanup. Empty discovers all registered canonical repository paths; an unregistered selection refuses rather than widening authority.",
+      "not_a_switch": "empty discovers every registered repository"
+    },
+    "gcloop.worktree_auto_apply": {
+      "type": "bool",
+      "default": false,
+      "doc": "Allow scheduled native landed-worktree quarantine after the reviewed dry-run rollout. Off reports only. An explicit fleet gc --step worktree-gc --apply still reacquires complete custody and landedness under the claims lock.",
+      "authority": {
+        "write": "seats.manage",
+        "act": "seats.manage",
+        "read": "fleetd/gcloop.py",
+        "steers": "whether scheduled native worktree cleanup may quarantine landed rooms rather than report only, retaining complete custody and landedness checks"
+      },
+      "off_because": "the reviewed dry-run ran after the worktree-gc LookupError that refused 5 repositories every pass was fixed: estate-wide, with the real seat+pane custody instrument, zero rooms are eligible — every candidate is held by a live pane or seat, so a flip would quarantine nothing and prove nothing on live traffic. Kept off until a real dead-room pass shows the positive path; the dead-room teeth are proved by the runtime module",
+      "off_class": "deliberate",
+      "flip_row": "task/23232",
+      "until": "2026-12-15",
+      "on_test": "tests/fleetd/test_authority_keys.py"
+    },
+    "gcloop.retention_auto_apply": {
+      "type": "bool",
+      "default": true,
+      "doc": "Whether the resident's scheduled gc pass applies the retention step (the declared retention table: dead cursors, rotated logs, trimmed ledgers and the rest moved into gcloop.trash_dir). Off, the scheduled pass only reports what it would move; an explicit `fleet gc --step retention --apply` (or `fleet gc --apply`) always applies. On by default, as the step ran before this gate; off is the rollback for a host that wants every move reviewed first.",
+      "authority": {
+        "write": "seats.manage",
+        "act": "seats.manage",
+        "read": "rust/crates/fleetd-housekeeping/src/gc_loop.rs",
+        "steers": "whether the scheduled gc pass moves retention victims into the trash rather than report only; an explicit verb run is unaffected"
+      }
+    },
+    "gcloop.retire_rooms_auto_apply": {
+      "type": "bool",
+      "default": true,
+      "doc": "Whether the resident's scheduled gc pass applies the retire-rooms step (an idle or finished meld room archived to the journal, then its log, siblings, snapshots, acks and cursors moved into gcloop.trash_dir). Off, the scheduled pass only reports which rooms it would retire; an explicit `fleet gc --step retire-rooms --apply` or `fleet chat retire-rooms --apply` always applies. On by default, as the step ran before this gate; off is the rollback for a host that wants every retirement reviewed first.",
+      "authority": {
+        "write": "seats.manage",
+        "act": "seats.manage",
+        "read": "rust/crates/fleetd-housekeeping/src/gc_loop.rs",
+        "steers": "whether the scheduled gc pass retires idle meld rooms into the trash rather than report only; an explicit verb run is unaffected"
+      }
+    },
+    "gcloop.worktree_backup_remotes": {
+      "type": "words",
+      "default": [],
+      "empty_ok": true,
+      "doc": "Remote URLs the native worktree cleaner may push a room's backup to before it quarantines a room that is dirty or holds commits the trunk does not. Only the trunk remote, and only when its URL is listed here: name private remotes only.",
+      "authority": {
+        "write": "seats.manage",
+        "act": "seats.manage",
+        "read": "fleetd/gcwork.py",
+        "steers": "which remote URLs may receive a worktree's backup commit and ref (refs/backup/...) before the room is quarantined"
+      },
+      "off_because": "which remotes are private enough to take a room's dirt is the operator's naming, set with the worktree_auto_apply rollout; class site: the operator names which remotes are private enough to take a room's dirt (default-off sweep)",
+      "off_class": "site",
+      "flip_row": "task/22364",
+      "until": "2026-12-15",
+      "on_test": "tests/fleetd/test_gcwork.py"
+    },
+    "gcloop.cache_dir": {
+      "type": "text",
+      "default": "~/.cache/fleet",
+      "doc": ""
+    },
+    "gcloop.claude_projects_dir": {
+      "type": "text",
+      "default": "~/.claude/projects",
+      "doc": "Where the retention table's drain-archives row reads <dir>/<home slug>/memory/archive/drain-* (report only)."
+    },
+    "memory.default_ttl_h": {
+      "type": "number",
+      "default": 72,
+      "min": 1,
+      "max": 8760,
+      "doc": "Hours a repo memory circumstance lives when its writer names no until: until = the write's time + this. Repo memory (<claude home>/projects/<slug>/memory) holds only dated circumstances; the memory-gc step reports them after their until without moving them. Three days: long enough to outlive a fold and a weekend, short enough to flag stale circumstances within the week."
+    },
+    "memory.max_ttl_h": {
+      "type": "number",
+      "default": 720,
+      "min": 1,
+      "max": 87600,
+      "doc": "Hours past which a repo memory circumstance's until is FLAGGED, never refused (the memory-stamp rung at the write, and `fleet memory gc`'s debt): a fact meant to last longer than this is not a circumstance but a base rule, and a permanent one every seat must see at start is a pinned store rule (`fleet store add --pin`). Thirty days, the owner's line."
+    },
+    "memory.refused_types": {
+      "type": "words",
+      "default": [
+        "premise",
+        "feedback",
+        "user"
+      ],
+      "doc": "Frontmatter types the memory-stamp rung REFUSES in a repo memory folder, naming `fleet store add`: they are base rules, which live in the fleet store, never in a repo's shared memory. Any other type (the harness's own project and reference notes included) is stamped a circumstance. `fleet memory gc` names a refused-type file already on disk as debt to promote; it never archives it."
+    },
+    "memory.promote_after_renewals": {
+      "type": "int",
+      "default": 2,
+      "min": 1,
+      "max": 100,
+      "doc": "Renewals (a write that moves a circumstance's until later, counted in its `renewed:` field by the memory-stamp rung) after which `fleet memory gc` names the file as one to promote to the store: a circumstance renewed again and again is a lasting fact."
+    },
+    "memory.index_names": {
+      "type": "words",
+      "default": [
+        "*_index.md"
+      ],
+      "empty_ok": true,
+      "doc": "Repo memory files that are navigation, not notes: each entry an exact file name or `*<suffix>`. MEMORY.md, the harness's own index, is always one. An index is never stamped, re-typed, refused for a missing check: or reported as an expired, legacy or duplicate note, and an index line linking only indexes is no legacy debt (sub-index writes were refused for a missing check: and two were re-typed circumstances with a three-day until). Owner line: repo memory holds dated circumstances, rules live in the store, and an index is neither.",
+      "not_a_switch": "empty leaves MEMORY.md the only index"
+    },
+    "memory.require_check": {
+      "type": "bool",
+      "default": true,
+      "doc": "Whether the memory-stamp rung refuses a repo memory write with no `check:` frontmatter note. The author's note is not proof: `fleet memory check` reports its presence without running or displaying its contents. Off, a missing check is reported as debt rather than blocking the write.",
+      "not_a_switch": "on refuses a memory with no check; off names it as debt"
+    },
+    "memory.gc.duplicate_similarity": {
+      "type": "number",
+      "default": 0.5,
+      "min": 0.05,
+      "max": 1,
+      "doc": "The share of telling words (Jaccard over name, description and body, common words dropped) at or past which two repo memory files are named as saying the same fact: `fleet memory gc` lists the pair to merge, and the memory-stamp rung tells the writer at the write (two seats wrote the same rollback fact within one minute)."
+    },
+    "memory.gc.cadence_s": {
+      "type": "int",
+      "default": 3600,
+      "min": 60,
+      "max": 604800,
+      "doc": "The memory-gc report's rescan bound when its inputs are unchanged: its due time is the sooner of the nearest kept circumstance's until and now + this. The resident checks that due time on each scheduled gc pass."
+    },
+    "memory.gc.claude_homes": {
+      "type": "words",
+      "default": [
+        "~/.claude"
+      ],
+      "empty_ok": true,
+      "doc": "The Claude config homes whose physical <home>/projects/<slug>/memory folders the memory-gc step reports on, beside the fleet's own config home (accounts.fleet_home_path), each folder once by real path. An explicit --dir must name a repo memory folder under one of those homes.",
+      "not_a_switch": "empty reports only on the fleet's own config home"
+    },
+    "gcloop.proc_locks": {
+      "type": "text",
+      "default": "/proc/locks",
+      "doc": "The kernel's lock table the chat-cursor-locks row reads to prove a lock unheld before it nominates it; unreadable nominates nothing."
+    },
+    "gcloop.retired_cursor_s": {
+      "type": "int",
+      "default": 3600,
+      "min": 0,
+      "max": 604800,
+      "doc": "A cursor on a retired room whose log is gone goes once untouched this long: a pass that listed the room before it left may mint one after."
+    },
+    "gcloop.roomless_cursor_s": {
+      "type": "int",
+      "default": 3600,
+      "min": 0,
+      "max": 604800,
+      "doc": "A seat-level cursor on a room with no log, of a seat the roster no longer holds, goes once untouched this long: a join baselines its rooms before it writes the roster row."
+    },
+    "gcloop.orphan_lock_idle_s": {
+      "type": "int",
+      "default": 86400,
+      "min": 0,
+      "max": 2592000,
+      "doc": "A lock in the chat's state/lock goes as an orphan room's only once nobody has minted it this long (its mtime: a flock never writes the file). An operation's own lock (notice-<id>.lock, post-key-<key>.lock) has no room log either and is minted again on its next use, so a shorter bound than the gc pass moved the same locks every hour (46 to 82 a pass on the hub)."
+    },
+    "gcloop.room_idle_days": {
+      "type": "number",
+      "default": 7,
+      "min": 1,
+      "max": 3650,
+      "doc": "A meld room with no post this many days is retired off the bus by the retire-rooms step."
+    },
+    "gcloop.finished_meld_idle_days": {
+      "type": "number",
+      "default": 1,
+      "min": 0,
+      "max": 3650,
+      "doc": "A finished meld (every party of its newest round closed with DONE or ABORT) quiet this many days is retired: the grace in which a closer's countersign read still finds the room.",
+      "authority": {
+        "steers_nothing": "how long a meld room sealed DONE or ABORT stays idle before retire-rooms moves it; an age bound on retention, it admits, routes or grants nothing ('meld' matches)"
+      }
+    },
+    "gcloop.size_budgets": {
+      "type": "ranks",
+      "default": {
+        "inject-ledger": 6291456,
+        "events": 6291456,
+        "keepalive-log": 5242880,
+        "native-usage-history": 5242880,
+        "mints": 1048576,
+        "attest-queue": 262144,
+        "coinages": 262144,
+        "prompt-census": 524288
+      },
+      "doc": "Each size-budgeted retention stream's bound in bytes. Over it, an exhaust stream rotates and a state or source stream reports."
+    },
+    "gcloop.age_budgets": {
+      "type": "ranks",
+      "default": {
+        "rotated-generations": 30,
+        "inject-seen": 7,
+        "reflex-state": 30,
+        "store-cache": 30,
+        "config-backups": 30,
+        "skills-trash": 30,
+        "drain-archives": 90,
+        "proxy-usage": 30
+      },
+      "doc": "Each age-budgeted retention stream's bound in days: an exhaust item older moves to the trash; an archive or state item older reports. One stream bounds ROWS instead of whole files: `proxy-usage` is the fleet's proxy-usage ledger, append-only and read by byte cursor, so its trim drops the rows older than the bound (the file's own prefix, kept in the trash) once they are gcloop.trim_min_pct of the file or the oldest is gcloop.trim_max_late_s past the bound, and leaves newer rows and the reader's place in it intact. 30 days is the derived-exhaust bound the table already uses, and it sits far outside every reader's window: proxyusage.retain_s (8 days) plus proxyusage.seek_slack_s (1 day)."
+    },
+    "gcloop.count_budgets": {
+      "type": "ranks",
+      "default": {
+        "chat-adoption-remnants": 0,
+        "chat-flat-layout": 0,
+        "chat-flat-state": 0,
+        "chat-cursors": 0,
+        "chat-unpaired-cursors": 0,
+        "chat-steer-latches": 0,
+        "chat-cursor-locks": 0,
+        "chat-room-locks": 0,
+        "chat-meld-state": 0,
+        "gitfacts": 4096,
+        "drift-snapshots": 64
+      },
+      "doc": "Each count-budgeted retention stream's newest-kept count; 0 keeps none of what the stream's finder names, which for the chat rows is the dead and orphaned files their judges proved."
+    },
+    "disk.auto_apply": {
+      "type": "bool",
+      "default": false,
+      "doc": "Whether the resident's scheduled gc pass applies the disk step (class retention, the RAM-scratch archive, the empty-slice reap). Off, the scheduled pass only reports what it would do; `fleet gc --step disk --apply` always applies. Off by default because the step deletes and moves files on a live machine; turn it on after reading one `fleet gc --step disk` report. Read by the runtime module (the gc loop's disk step).",
+      "off_because": "doc: 'Off by default because the step deletes and moves files on a live machine '",
+      "off_class": "deliberate",
+      "flip_row": "task/22364",
+      "until": "2026-12-15",
+      "on_test": "tests/door/test_fabd_node.py"
+    },
+    "disk.never": {
+      "type": "words",
+      "default": [
+        "~/.fleet",
+        "~/.fab",
+        "~/.config",
+        "~/.ssh",
+        "~/.local/bin"
+      ],
+      "doc": "Paths no class may act on, as a tree or as a holder of one: fab's own estate, fleet's home, config and keys. `~` is the fleet home's user. The cold tier and the RAM archive are fenced as well. Read by the runtime module (the gc loop's disk step)."
+    },
+    "disk.kept_paths": {
+      "type": "words",
+      "default": [],
+      "empty_ok": true,
+      "doc": "Paths kept from every class: toolchains, checkouts and the owner's personal data. A tree under one, or holding one, is never acted on. Ships EMPTY: a host declares its own list in its settings override (this repo is public; no path of a stranger's machine is a default). Read by the runtime module (the gc loop's disk step).",
+      "off_because": "doc: 'Ships EMPTY: a host declares its own list in its settings override'",
+      "off_class": "site",
+      "flip_row": "task/22364",
+      "until": "2026-12-15",
+      "on_test": "tests/fleetd/test_gcdisk.py"
+    },
+    "disk.cold_path": {
+      "type": "text",
+      "default": "",
+      "empty_ok": true,
+      "doc": "The cold tier root idle_unowned trees move to, under disk.cold_subdir. Empty: no cold tier is declared, so idle_unowned reads UNKNOWN and moves nothing. It must be on disk, never RAM. Read by the runtime module (the gc loop's disk step).",
+      "off_because": "doc: 'Empty: no cold tier is declared, so idle_unowned reads UNKNOWN and moves nothing'; a host's disk",
+      "off_class": "site",
+      "flip_row": "task/22364",
+      "until": "2026-12-15",
+      "on_test": "tests/fleetd/test_gcdisk.py"
+    },
+    "disk.cold_subdir": {
+      "type": "text",
+      "default": "fab-disk",
+      "doc": "The directory under disk.cold_path that moved trees and their manifest.jsonl land in. Read by the runtime module (the gc loop's disk step)."
+    },
+    "disk.max_moves_per_run": {
+      "type": "int",
+      "default": 4,
+      "min": 0,
+      "max": 1000000000,
+      "doc": "At most this many trees move to the cold tier or the RAM archive in one pass. Read by the runtime module (the gc loop's disk step)."
+    },
+    "disk.class.tool_caches.paths": {
+      "type": "words",
+      "default": [],
+      "empty_ok": true,
+      "doc": "Class tool_caches (regenerable build-tool caches): the cache roots; their direct children idle past idle_days are deleted, the root stays. Globs; `~` is the fleet home's user. Ships EMPTY: a host declares its own list in its settings override (this repo is public; no path of a stranger's machine is a default). Read by the runtime module (the gc loop's disk step).",
+      "off_because": "doc: 'Ships EMPTY: a host declares its own list in its settings override (this repo is public)'",
+      "off_class": "site",
+      "flip_row": "task/22364",
+      "until": "2026-12-15",
+      "on_test": "tests/fleetd/test_gcdisk.py"
+    },
+    "disk.class.tool_caches.idle_days": {
+      "type": "number",
+      "default": 1,
+      "min": 0,
+      "max": 3650,
+      "doc": "Class tool_caches: days with no write (newest mtime over the tree) before a child of a cache root is deleted. Read by the runtime module (the gc loop's disk step)."
+    },
+    "disk.class.idle_unowned.paths": {
+      "type": "words",
+      "default": [],
+      "empty_ok": true,
+      "doc": "Class idle_unowned (trees no kept_paths row names): the globs whose matches are trees. Idle past idle_days a tree moves to the cold tier, never deleted. Ships EMPTY: a host declares its own list in its settings override (this repo is public; no path of a stranger's machine is a default). Read by the runtime module (the gc loop's disk step).",
+      "off_because": "doc: 'Ships EMPTY: a host declares its own list in its settings override (this repo is public)'",
+      "off_class": "site",
+      "flip_row": "task/22364",
+      "until": "2026-12-15",
+      "on_test": "tests/fleetd/test_gcdisk.py"
+    },
+    "disk.class.idle_unowned.idle_days": {
+      "type": "number",
+      "default": 14,
+      "min": 0,
+      "max": 3650,
+      "doc": "Class idle_unowned: days with no write before a tree moves to the cold tier. Read by the runtime module (the gc loop's disk step)."
+    },
+    "disk.class.ram_scratch.paths": {
+      "type": "words",
+      "default": [],
+      "empty_ok": true,
+      "doc": "Class ram_scratch (aged scratch on RAM): the globs whose matches are trees or files. A match counts only while its mount is tmpfs/ramfs; idle past idle_days it is archived to disk through the scratch eviction pair and freed. Ships EMPTY: a host declares its own list in its settings override (this repo is public; no path of a stranger's machine is a default). Read by the runtime module (the gc loop's disk step).",
+      "off_because": "doc: a host's RAM scratch globs; this repo names no machine's paths",
+      "off_class": "site",
+      "flip_row": "task/22364",
+      "until": "2026-12-15",
+      "on_test": "tests/fleetd/test_gcdisk.py"
+    },
+    "disk.class.ram_scratch.idle_days": {
+      "type": "number",
+      "default": 2,
+      "min": 0,
+      "max": 3650,
+      "doc": "Class ram_scratch: days with no write before aged RAM scratch is archived to disk and freed. Read by the runtime module (the gc loop's disk step)."
+    },
+    "disk.class.seat_scratch.paths": {
+      "type": "words",
+      "default": [],
+      "empty_ok": true,
+      "doc": "Class seat_scratch (a seat's or harness's OWN scratch estate: the trees a session leaves under its TMPDIR, e.g. `/work/tmp/claude-*/*/*` and the harness entries under a workspace's `scratch/fab/*/tmpdir`). Each match is one directory named for its owning session (a uuid) or process. Its custody is the OWNING SESSION OR PROCESS, asked BEFORE any mtime: a live process naming it keeps it, a unit no session record names is UNKNOWN and kept, and only a proven-dead owner falls to idle_days. A proven-dead unit is archived to disk through the scratch eviction pair and only then freed. This is work-reap's dead-session rule (its leg 1) ported as one class. Ships EMPTY: a host declares its own list in its settings override (this repo is public; no path of a stranger's machine is a default). Read by the runtime module (the gc loop's disk step).",
+      "off_because": "doc: a host's seat scratch globs; this repo names no machine's paths",
+      "off_class": "site",
+      "flip_row": "task/22364",
+      "until": "2026-12-15",
+      "on_test": "tests/fleetd/test_gcdisk.py"
+    },
+    "disk.class.seat_scratch.records": {
+      "type": "words",
+      "default": [],
+      "empty_ok": true,
+      "doc": "Class seat_scratch: the globs naming the harness's OWN session records on this host (`<claude home>/projects/*/*.jsonl`; one per claude home the seats run under). A record's basename is the session uuid it names. This is the class's ONLY identification authority: a unit is a candidate only when a record names it AND no live process names it, and a unit no record names is left (unknown is not dead). Ships EMPTY: a host declares its own list in its settings override (this repo is public; no path of a stranger's machine is a default). Read by the runtime module (the gc loop's disk step).",
+      "off_because": "doc: a host's session record globs; this repo names no machine's paths",
+      "off_class": "site",
+      "flip_row": "task/22364",
+      "until": "2026-12-15",
+      "on_test": "tests/fleetd/test_gcdisk.py"
+    },
+    "disk.class.seat_scratch.idle_days": {
+      "type": "number",
+      "default": 2,
+      "min": 0,
+      "max": 3650,
+      "doc": "Class seat_scratch: days with no write that a unit must ALSO show before it is archived, beside its owner being proven dead. The write age is a floor on how recently anything touched it, never the verdict: the owner's liveness decides. Read by the runtime module (the gc loop's disk step)."
+    },
+    "disk.class.job_scratch.records": {
+      "type": "words",
+      "default": [],
+      "empty_ok": true,
+      "doc": "Class job_scratch: the globs naming fab's OWN job-record directories on this host (`home/fab/logs` relative to each node root fabd serves). A record is `<key>.spec`; `<key>.exit` or `<key>.orphaned` is its terminal witness. This is the class's ONLY custody authority: a unit is freed only when a record names it AND every record naming it is terminal, and a unit no record names is left (unknown is not dead). Ships EMPTY: a host declares its own list in its settings override (this repo is public; no path of a stranger's machine is a default). Read by the runtime module (the gc loop's disk step).",
+      "off_because": "doc: a host's job-record directories; this repo names no machine's paths",
+      "off_class": "site",
+      "flip_row": "task/22364",
+      "until": "2026-12-15",
+      "on_test": "tests/fleetd/test_gcdisk.py"
+    },
+    "disk.class.job_scratch.paths": {
+      "type": "words",
+      "default": [],
+      "empty_ok": true,
+      "doc": "Class job_scratch (the scratch fab's own jobs and seats leave under their routed scratch root): the globs whose matches are trees. A match is archived to disk through the scratch eviction pair and only then freed, and ONLY when fab's own job records say its owner is gone (disk.class.job_scratch.records). Never the entry's mtime: a directory's mtime is a proxy for dead, and a long job's tmpdir can be older than its owner. Ships EMPTY: a host declares its own list in its settings override (this repo is public; no path of a stranger's machine is a default). Read by the runtime module (the gc loop's disk step).",
+      "off_because": "doc: a host's scratch roots; this repo names no machine's paths",
+      "off_class": "site",
+      "flip_row": "task/22364",
+      "until": "2026-12-15",
+      "on_test": "tests/fleetd/test_gcdisk.py"
+    },
+    "disk.class.job_scratch.idle_days": {
+      "type": "number",
+      "default": 2,
+      "min": 0,
+      "max": 3650,
+      "doc": "Class job_scratch: days with no write that a unit must ALSO show before it is archived, beside its owner's terminal record. The write age is a floor on how recently anything touched it, never the verdict: the job records decide. Read by the runtime module (the gc loop's disk step)."
+    },
+    "disk.class.fleet_estate.paths": {
+      "type": "words",
+      "default": [],
+      "empty_ok": true,
+      "doc": "Class fleet_estate (what fleet's own seats and lanes leave on a shared work disk with no owner left: review, session and task directories, cloned lanes, fold and transcript copies, loose top-level files): the globs whose matches are directories or regular files. A match is RENAMED into disk.trash_path, never copied or deleted, and only when it has had no write for disk.class.fleet_estate.idle_days, no process holds it (cwd, root or an open fd) or names it (a path at or under it, or the session uuid in its name, in any argv or environ), no open lane lease names it, no git link ties it to a tree outside it (a registered worktree of another repository is worktree-gc's; a repository whose worktree lives elsewhere stays with it) and it shares the trash's filesystem. Each move is one row in the moves ledger (gc.moves_ledger). disk.never, disk.kept_paths and gc.protected_paths fence it, so a host lists every path another owner holds (the host owner's trash, archives and evicted copies) in disk.kept_paths. Ships EMPTY: a host declares its own list in its settings override (this repo is public; no path of a stranger's machine is a default). Read by the runtime module (the gc loop's disk step).",
+      "off_because": "doc: a host's own work-disk globs; this repo names no machine's paths",
+      "off_class": "site",
+      "flip_row": "task/22364",
+      "until": "2026-12-15",
+      "on_test": "tests/fleetd/test_gcdisk.py"
+    },
+    "disk.class.fleet_estate.idle_days": {
+      "type": "number",
+      "default": 3,
+      "min": 0,
+      "max": 3650,
+      "doc": "Class fleet_estate: days with no write anywhere inside a match (newest mtime over the tree) before it may be renamed into the trash, beside every owner check. The write age is a floor, never the verdict: a live process, an open lease or a registered worktree keeps a match whatever its age."
+    },
+    "disk.class.fleet_estate.max_moves": {
+      "type": "int",
+      "default": 256,
+      "min": 0,
+      "max": 1000000,
+      "doc": "Class fleet_estate: most matches one disk pass renames into the trash (or names, dry), in glob order; the rest wait for the next pass. A rename on one filesystem is cheap; this bounds the walks and the ledger rows one pass writes."
+    },
+    "disk.trash_path": {
+      "type": "text",
+      "default": "",
+      "empty_ok": true,
+      "doc": "The trash class fleet_estate renames into, as <this>/fleet-disk/<UTC stamp>/<the match's absolute path>. It must be an existing directory, not a link; a match on another filesystem stays (a rename never copies). Empty: no trash is declared, so the class reads UNKNOWN and moves nothing. Who empties it is the host's, never fleet's gc.",
+      "not_a_switch": "empty declares no trash; the class then moves nothing"
+    },
+    "gc.moves_ledger": {
+      "type": "text",
+      "default": "",
+      "empty_ok": true,
+      "doc": "The moves ledger: one JSON row per tree or file fleet's gc moves into a trash, from the disk step's fleet_estate class and the door's release gc (the release door _do_gc): {v, at, owner, mover, path, dest, bytes, why}. It is the record of what fleet reclaimed, per owner per day. Empty reads <fleet global>/.state/gc-moves.jsonl. A ledger that cannot be written moves nothing more.",
+      "not_a_switch": "empty reads <fleet global>/.state/gc-moves.jsonl"
+    },
+    "disk.slices.root": {
+      "type": "text",
+      "default": "/sys/fs/cgroup/user.slice/user-{uid}.slice/user@{uid}.service/agents.slice",
+      "doc": "The cgroup directory holding the seat slices; {uid} is the fleet home's user. A root that cannot be listed reads UNKNOWN and reaps nothing. Read by the runtime module (the gc loop's disk step)."
+    },
+    "disk.slices.prefix": {
+      "type": "text",
+      "default": "agents-pid",
+      "doc": "The name prefix of a pane's slice: `<prefix><pid>.slice`. Only these are reaped, and only when empty, their pid gone and rested disk.slices.idle_s. Read by the runtime module (the gc loop's disk step)."
+    },
+    "disk.slices.idle_s": {
+      "type": "int",
+      "default": 600,
+      "min": 0,
+      "max": 604800,
+      "doc": "Seconds an empty pane slice must have rested before it is reaped, so a slice created a moment before its process enters it is never taken. Read by the runtime module (the gc loop's disk step)."
+    },
+    "disk.slices.stop_argv": {
+      "type": "words",
+      "default": [
+        "systemctl",
+        "--user",
+        "stop"
+      ],
+      "doc": "The command prefix that stops slice units; the names are appended in batches of disk.slices.batch, ONE call per batch. Read by the runtime module (the gc loop's disk step)."
+    },
+    "disk.slices.batch": {
+      "type": "int",
+      "default": 200,
+      "min": 1,
+      "max": 100000,
+      "doc": "How many slice units one stop call names. Read by the runtime module (the gc loop's disk step)."
+    }
   }
- }
 }

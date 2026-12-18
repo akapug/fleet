@@ -1,11 +1,3 @@
-//! The pool rooms every capacity reader prints (gen3 fleetd/capacity.py room_to_reset, account_rows, _pool_text,
-//! failover_projection_text and pool_lines; fleetd/poolfold.py text): each pool of the common capacity record as one line,
-//! its head (room, reset, pace), its accounts, its failover order, and the burn-mode sensors its reading alone says.
-//!
-//! A folded pool (the shape the live producer writes) says the fold's own line: its room, each account's share and refill,
-//! its pace per window, its next reset, its dry walk, its held resets and its base load, rendered at the reader's now. Any
-//! other pool says its head over its own fields and one row per account. A detail pool that did not read is counted, not
-//! shown (gen3 `_pools`). Nothing here admits: the modes and the spawn door read `pools::Pool`.
 
 use crate::modes::hours;
 use fleetd_infra::time::{age_dh, age_hm};
@@ -13,7 +5,6 @@ use serde_json::{json, Map, Value};
 
 const HOUR: f64 = 3600.0;
 const DAY_S: f64 = 86400.0;
-/// The producer's measured states (gen3 pacecore AHEAD, BEHIND, ON PACE, SPENT).
 const KNOWN: [&str; 4] = ["AHEAD", "BEHIND", "ON PACE", "SPENT"];
 
 pub fn num(v: &Value) -> Option<f64> {
@@ -53,7 +44,6 @@ pub fn round(x: f64) -> i64 {
     x.round_ties_even() as i64
 }
 
-/// `Tue 04:00Z` (gen3 poolfold._when, `%a %H:%MZ` in UTC).
 pub fn when(at: f64) -> String {
     const DAYS: [&str; 7] = ["Thu", "Fri", "Sat", "Sun", "Mon", "Tue", "Wed"];
     let t = at.floor() as i64;
@@ -68,9 +58,6 @@ fn plural(n: i64) -> &'static str {
 
 // -- the room ---------------------------------------------------------------------------------------------------------------
 
-/// The usage reader's own state, asked once per read (gen3 capacity.py `reader_says`, fleetd/usageread.py `summary`): the
-/// first UNKNOWN Claude pool whose row names it reads the record, and every later pool in the same read reuses the answer,
-/// so a board render adds no read of its own.
 pub struct ReaderSays<'a> {
     ask: Box<dyn Fn() -> String + 'a>,
     said: std::cell::OnceCell<String>,
@@ -86,10 +73,6 @@ impl<'a> ReaderSays<'a> {
     }
 }
 
-/// gen3 `reader_says` as a pool's UNKNOWN reason carries it: the usage reader's own state and why beside a Claude pool
-/// (fleetd/usageread.py `summary`), nothing beside another family's, and the honest refusal where the caller bound no
-/// reader. One builder for both places gen5 renders that reason: the room's `says` and `pools::Pool::says` (the held
-/// mode's text), which gen3 renders once.
 pub fn reader_clause(family: &str, reader: Option<&ReaderSays>) -> String {
     if family != "anthropic" {
         return String::new();
@@ -100,15 +83,11 @@ pub fn reader_clause(family: &str, reader: Option<&ReaderSays>) -> String {
     }
 }
 
-/// One pool of the record as the board prints it (gen3 `room_to_reset`): the display fields of gen3's room.
-/// `expired` names why the record no longer vouches for it (an aged room, never headroom); `reader` is the usage reader's
-/// own state, which only an UNKNOWN Claude pool's row names (`None`: this caller bound no reader, and the row says that).
 pub fn room(p: &Value, now: f64, expired: Option<&str>, reader: Option<&ReaderSays>) -> Map<String, Value> {
     if let Some(why) = expired {
         return unread_room(p, why, now);
     }
     let mut out = base(p, now, reader);
-    // gen3 `meters_of`: a pool whose one account reads more than one window says each, and the one that binds.
     if let Some((binds, said)) = meters_of(p, now) {
         let said = if out.get("fold").is_some_and(Value::is_object) {
             said[said.find("binds: ").unwrap_or(0)..].to_owned()
@@ -137,6 +116,15 @@ pub fn room(p: &Value, now: f64, expired: Option<&str>, reader: Option<&ReaderSa
     if let Some(note) = p.get("same_account_note").filter(|n| n.is_string()) {
         out.insert("same_account_note".into(), note.clone());
     }
+    // The member weight basis (sized(): key -> size, measured vs estimated), which the modes' promised-reset weighting
+    // reads; absent on a pool the producer never sized.
+    if p["unit_basis"].is_object() {
+        out.insert("unit_basis".into(), p["unit_basis"].clone());
+    }
+    // The login -> member-key map promised-reset weighting resolves owner-named accounts through (kernel.rs pool_pace).
+    if p["member_logins"].is_object() {
+        out.insert("member_logins".into(), p["member_logins"].clone());
+    }
     out.insert("account_rows".into(), Value::Array(account_rows(p, now)));
     for k in ["failover_order", "failover_basis"] {
         out.insert(k.into(), p.get(k).cloned().unwrap_or(Value::Null));
@@ -155,7 +143,6 @@ pub fn room(p: &Value, now: f64, expired: Option<&str>, reader: Option<&ReaderSa
     out
 }
 
-/// gen3 `_unread_room` with `_last_reading`: an expired room, aged for display, never admissible.
 fn unread_room(p: &Value, why: &str, now: f64) -> Map<String, Value> {
     let mut out = Map::new();
     for k in ["name", "family", "scope", "pool_id", "homed", "project", "quota_group", "account", "drawn_by", "best_account"] {
@@ -190,7 +177,6 @@ fn unread_room(p: &Value, why: &str, now: f64) -> Map<String, Value> {
     out
 }
 
-/// gen3 `_room_to_reset`: the pool's room, pace, reset and what its line says.
 fn base(p: &Value, now: f64, reader: Option<&ReaderSays>) -> Map<String, Value> {
     let state = p["state"].as_str().unwrap_or_default();
     let known = KNOWN.contains(&state);
@@ -201,6 +187,18 @@ fn base(p: &Value, now: f64, reader: Option<&ReaderSays>) -> Map<String, Value> 
     out.insert("homed".into(), json!(p["homed"] == true));
     out.insert("quota_known".into(), json!(known || p["quota_known"] == true));
     out.insert("takeability_known".into(), json!(known || p["takeability_known"] == true));
+    // The weekly resets the pool's own auto-reset will spend (published only while it is enabled and eligible):
+    // contingent promised room the mode counts without a capacity.promised_resets row. An expired room drops it.
+    out.insert("earned_weekly_resets".into(), p.get("earned_weekly_resets").cloned().unwrap_or(Value::Null));
+    // The resets the pool holds in reserve, per member (kernel.rs limit_resets), which the mode counts at each member's share
+    // while capacity.mode_counts_held_resets (modes.rs declared).
+    if p["limit_resets"].is_object() {
+        out.insert("limit_resets".into(), p["limit_resets"].clone());
+    }
+    // Who holds each (member key -> credits), so the mode sizes each by its holder's share (modes.rs earned_resets).
+    if p["earned_weekly_resets_by_member"].is_object() {
+        out.insert("earned_weekly_resets_by_member".into(), p["earned_weekly_resets_by_member"].clone());
+    }
     out.insert("left_pct".into(), json!(num(&p["remaining_pct"])));
     out.insert("capacity_pct".into(), json!(num(&p["capacity_pct"])));
     out.insert("credit_pct".into(), json!(num(&p["credit_pct"])));
@@ -276,8 +274,6 @@ fn base(p: &Value, now: f64, reader: Option<&ReaderSays>) -> Map<String, Value> 
                 out.insert("takeability_why".into(), json!(missing));
             }
         }
-        // gen3 `reader_says`: the usage reader's own state and why, so an UNKNOWN Claude pool never reads UNKNOWN in
-        // silence (fleetd/usageread.py `summary`; one builder, shared with `pools::Pool::says`).
         says.push_str(&reader_clause(p["family"].as_str().unwrap_or_default(), reader));
         out.insert("says".into(), json!(says));
         return out;
@@ -343,7 +339,6 @@ fn base(p: &Value, now: f64, reader: Option<&ReaderSays>) -> Map<String, Value> 
     out
 }
 
-/// gen3 pacecore.assumed_words: `incl. 2 walled accounts assumed at 100% until its reset (read 22.4h, 9.0h ago)`, or ''.
 pub(crate) fn assumed_words(assumed: &[&Value]) -> String {
     let rows: Vec<&&Value> = assumed.iter().filter(|a| num(&a["age_s"]).is_some()).collect();
     let mut parts = Vec::new();
@@ -360,8 +355,6 @@ pub(crate) fn assumed_words(assumed: &[&Value]) -> String {
     if parts.is_empty() { String::new() } else { format!("incl. {}", parts.join(" and ")) }
 }
 
-/// gen3 `_pace_horizon`: (hours to the earliest upcoming reset of any quota axis, why the pace is unread, the
-/// supply's break-even).
 fn pace_horizon(p: &Value, now: f64) -> (Option<f64>, Option<String>, Option<f64>) {
     let mut resets: Vec<f64> = std::iter::once(num(&p["next_reset_at"]))
         .chain(p["constraints"].as_array().into_iter().flatten().filter(|c| c.is_object()).map(|c| num(&c["next_reset_at"])))
@@ -391,7 +384,6 @@ fn pace_horizon(p: &Value, now: f64) -> (Option<f64>, Option<String>, Option<f64
     (h, why, even)
 }
 
-/// gen3 `missing_inputs`: each unread account with its first reason, then each whose takeability is unread.
 fn missing_inputs(p: &Value) -> String {
     let mut said: Vec<String> = Vec::new();
     let mut parts = Vec::new();
@@ -411,7 +403,6 @@ fn missing_inputs(p: &Value) -> String {
     parts.join("; ")
 }
 
-/// gen3 `meters_of`: (the binding meter, the text) of a pool whose one account reads more than one window.
 fn meters_of(p: &Value, now: f64) -> Option<(String, String)> {
     let rows: Vec<&Value> = p["account_details"].as_array().into_iter().flatten()
         .filter(|a| a["meters"].as_array().is_some_and(|m| m.len() > 1)).collect();
@@ -450,7 +441,6 @@ fn meters_of(p: &Value, now: f64) -> Option<(String, String)> {
     Some((bind.clone(), format!("meters: {}; binds: {bind} ({why})", said.join("; "))))
 }
 
-/// gen3 `account_rows`: one row per account the pool's head counts, joined to its observed details.
 fn account_rows(p: &Value, now: f64) -> Vec<Value> {
     let reset_h = |at: Option<f64>| at.map(|a| ((a - now) / HOUR).max(0.0));
     let mut rows: Vec<Map<String, Value>> = Vec::new();
@@ -497,7 +487,6 @@ fn account_rows(p: &Value, now: f64) -> Vec<Value> {
 
 // -- the pool line ----------------------------------------------------------------------------------------------------------
 
-/// gen3 `_account_text`: one account row; an aged reading says its floor and age, a refilled one that it is unread since.
 fn account_text(a: &Value) -> String {
     let value = |n: Option<f64>, suffix: &str| n.map_or_else(|| "UNKNOWN".into(), |n| format!("{}{suffix}", g(n)));
     let notes: String = ["why", "switch_why"].iter().filter_map(|k| a[*k].as_str().filter(|w| !w.is_empty()))
@@ -521,7 +510,6 @@ fn account_text(a: &Value) -> String {
             num(&a["age_s"]).map_or_else(|| "UNKNOWN".into(), age_hm))
 }
 
-/// gen3 `failover_projection_text`.
 fn failover_projection_text(proj: &Value) -> String {
     if proj["known"] != true {
         return format!("failover order UNKNOWN (no eligible target proven; routing candidate evidence unavailable; projection: {})",
@@ -557,7 +545,6 @@ fn failover_projection_text(proj: &Value) -> String {
     out
 }
 
-/// gen3 `_pool_head` over `_pool_head_room`.
 fn head(r: &Map<String, Value>) -> String {
     let get = |k: &str| r.get(k).cloned().unwrap_or(Value::Null);
     let name = get("name").as_str().filter(|n| !n.is_empty()).or(get("family").as_str()).unwrap_or("pool UNKNOWN").to_owned();
@@ -591,7 +578,6 @@ fn head(r: &Map<String, Value>) -> String {
     format!("{name} {}%{capacity} left{credit}, next reset {}: {says}", round(left), reset.map_or_else(|| "UNKNOWN".into(), hours))
 }
 
-/// gen3 `_pool_text`: the head, the accounts (an unfolded pool's), and the failover order.
 pub fn pool_text(r: &Map<String, Value>) -> String {
     let mut out = head(r);
     let rows: Vec<&Value> = r.get("account_rows").and_then(Value::as_array).into_iter().flatten().collect();
@@ -619,8 +605,6 @@ pub fn pool_text(r: &Map<String, Value>) -> String {
     out
 }
 
-/// gen3 `pool_lines`: one line per shown pool with the sensors its reading alone says, a provider's quota meters
-/// grouped under it, then how many detail pools did not read.
 pub fn pool_lines(pools: &[&crate::pools::Pool], unread: usize, sense: impl Fn(&crate::pools::Pool) -> Vec<(String, String)>)
                   -> Vec<String> {
     let mut out = Vec::new();
@@ -650,10 +634,8 @@ pub fn pool_lines(pools: &[&crate::pools::Pool], unread: usize, sense: impl Fn(&
     out
 }
 
-/// One line per model group read in more than one account (the agy meter's one pool per account, crate::agymeter): the
-/// group as one family, each account's room and reset side by side. Live 12-11 19:34Z the two Gemini Ultra accounts of
-/// Neon printed as two unrelated `gemini models:` lines, acct2's with no room or reset (owner, repeated: Neon has TWO
-/// Gemini Ultra accounts; one reading empty never means Gemini is out).
+/// One line per model group read in more than one account (the agy meter's one pool per account, crate::agymeter):
+/// the group as one family, each account's room and reset side by side.
 fn group_lines(meters: &[&crate::pools::Pool]) -> Vec<String> {
     let mut groups: std::collections::BTreeMap<&str, Vec<&crate::pools::Pool>> = std::collections::BTreeMap::new();
     for p in meters {
@@ -682,9 +664,7 @@ fn group_lines(meters: &[&crate::pools::Pool]) -> Vec<String> {
     }).collect()
 }
 
-// -- the fold's line (gen3 fleetd/poolfold.py, render only) -----------------------------------------------------------------
 
-/// gen3 poolfold `unmoved`: the ledger's counted requests for a window whose pace is a measured 0.00%/h (no measured zero).
 pub(crate) fn unmoved(fig: &Value, word: Option<&str>) -> Option<i64> {
     let word = word?;
     let pace = fig["pace"].as_array()?.iter().find(|p| p["window"] == word)?;
@@ -791,7 +771,6 @@ fn lasts_text(r: &Value, fig: &Value, now: f64) -> String {
     format!("lasts {}{} {said}", if floor { "at most " } else { "" }, age_dh(left / rate * HOUR))
 }
 
-/// gen3 poolfold `_size` and `_drawable`.
 fn size(r: &Value) -> f64 {
     num(&r["size"]).unwrap_or(1.0)
 }
@@ -907,7 +886,6 @@ pub fn floor_of(room: &Map<String, Value>) -> Option<(f64, &str)> {
     Some((pct, room.get("unread_said").and_then(Value::as_str).unwrap_or("UNKNOWN")))
 }
 
-/// gen3 poolfold `text`: THE pool line, rendered at the reader's now.
 pub fn fold_text(fig: &Value, now: f64) -> String {
     if !fig.is_object() {
         return "pool fold UNKNOWN (no fold published)".into();
@@ -921,8 +899,6 @@ pub fn fold_text(fig: &Value, now: f64) -> String {
         Some(pct) => {
             let upper: Vec<&str> = room["upper"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
             let credit = num(&room["credit_pct"]).filter(|c| *c != 0.0).map_or_else(String::new, |c| format!(" + {}% credit", round(c)));
-            // An unread member is never silently left out of the sum (owner 12-11 ~20:03Z: the board said 51% where hey@ and
-            // cto@ held 49% + 64%): the head says the sum is the read members' alone and names each unread one.
             let partial = if unread.is_empty() { String::new() } else {
                 let n = fig["accounts"].as_array().map_or(0, Vec::len);
                 format!(" in the {} of {n} accounts read ({} UNKNOWN, not in the sum)", n.saturating_sub(unread.len()), unread.join(", "))
@@ -1013,7 +989,6 @@ pub fn fold_text(fig: &Value, now: f64) -> String {
     parts.join("; ")
 }
 
-/// gen3 poolfold `historical_text`: an expired fold's last room and each account's last reading, with ages.
 fn historical_text(fig: &Value, now: f64) -> String {
     let room = &fig["room"];
     let mut parts: Vec<String> = num(&room["pct"]).map(|left| format!("recorded {}% left{}", round(left),

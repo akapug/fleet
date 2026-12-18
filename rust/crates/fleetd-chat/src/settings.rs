@@ -1,12 +1,3 @@
-//! Duty 9's settings, read per call as gen3 reads them (fleetd/chatread/_home.py `setting`: "a setting's change needs no
-//! restart"). The catalog is gen3's own chat catalog, fleetd/defaults.d/chat.json, copied whole beside this file
-//! (settings.json), with gen3's meetings catalog (fleetd/defaults.d/meetings.json, meetings.json here) that the meld door
-//! stamps into a seed: every key keeps gen3's type, default and bounds. An override is the state root's flat
-//! `settings.json` (`{key: value}`, the file gen3's fleet product writes and the other duties read). An override of the
-//! wrong type or out of the key's bounds is not applied: the catalog default stands, and `fault` says why.
-//!
-//! A few values gen3 holds as module constants rather than catalog keys get a gen5 key here (DECISIONS.md in the plan home: no
-//! hardcodes), each with gen3's constant as its default and the file:line it comes from (`GEN5_KEYS`).
 
 use serde_json::{json, Map, Value};
 use std::collections::HashMap;
@@ -16,8 +7,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 const CATALOG: &str = include_str!("settings.json");
 const MEETINGS: &str = include_str!("meetings.json");
 
-/// Keys gen3 keeps as constants, not catalog rows: (key, type, default, min, max, where gen3 holds it).
-const GEN5_KEYS: &[(&str, &str, f64, f64, f64, &str)] = &[
+const CURRENT_KEYS: &[(&str, &str, f64, f64, f64, &str)] = &[
     ("chat.rows_page_bytes", "int", 262_144.0, 4096.0, 16_777_216.0, "default page size in bytes for reading room rows"),
     ("chat.rows_page_floor_bytes", "int", 4096.0, 512.0, 16_777_216.0, "minimum page size in bytes for reading room rows"),
     ("chat.rows_rooms_max", "int", 512.0, 1.0, 65_536.0, "maximum number of rooms included in a single rows feed read"),
@@ -36,8 +26,7 @@ const GEN5_KEYS: &[(&str, &str, f64, f64, f64, &str)] = &[
     ("fleetd.max_response_bytes", "int", 16_777_216.0, 512.0, 16_777_216.0, "the front's maximum response size in bytes, which a read fits its lines inside"),
 ];
 
-/// Choices gen3 holds in another product's catalog that duty 9's answers turn on: (key, default, choices, where).
-const GEN5_CHOICES: &[(&str, &str, &[&str], &str)] = &[(
+const CURRENT_CHOICES: &[(&str, &str, &[&str], &str)] = &[(
     "fleetd.identity_enforcement",
     "report",
     &["off", "report", "on"],
@@ -51,11 +40,11 @@ fn catalog() -> &'static Map<String, Value> {
         let mut keys = doc.get("keys").and_then(Value::as_object).cloned().expect("the catalog holds keys");
         let meetings: Value = serde_json::from_str(MEETINGS).expect("meetings settings catalog is valid JSON");
         keys.extend(meetings.get("keys").and_then(Value::as_object).cloned().expect("the meetings catalog holds keys"));
-        for (key, kind, default, min, max, why) in GEN5_KEYS {
+        for (key, kind, default, min, max, why) in CURRENT_KEYS {
             let def = if *kind == "int" { json!(*default as i64) } else { json!(*default) };
             keys.insert((*key).to_string(), json!({"type": kind, "default": def, "min": min, "max": max, "doc": why}));
         }
-        for (key, default, choices, why) in GEN5_CHOICES {
+        for (key, default, choices, why) in CURRENT_CHOICES {
             keys.insert((*key).to_string(), json!({"type": "choice", "default": default, "choices": choices, "doc": why}));
         }
         keys
@@ -90,11 +79,9 @@ impl Settings {
         Self { file: state_root.join("settings.json") }
     }
 
-    /// The settings root's overrides, parsed once per change: kept while the file stands at the settled stamp it was read at
-    /// (crate::statkey), so a lookup costs a stat, not a read of every product's keys (12-06: the chat-wait driver
-    /// re-read a hub's settings file per lookup, hundreds of lookups a pass). A change is read on the next lookup. An absent
-    /// file is a reading kept the same way (12-07: the live front's state root has no settings.json, and the beacon pass
-    /// opened it about 157,000 times a pass to learn so).
+    /// The settings root's overrides, parsed once per change: kept while the file stands at the settled stamp it was
+    /// read at (crate::statkey), so a lookup costs a stat, not a read of every product's keys. A change is read on the
+    /// next lookup. An absent file is a reading kept the same way.
     fn overrides(&self) -> Arc<Map<String, Value>> {
         let held = HELD.get_or_init(|| Mutex::new(HashMap::new()));
         let file = self.file.parent().map(fleetd_infra::fs::effective_settings_root)
@@ -123,7 +110,7 @@ impl Settings {
         map
     }
 
-    /// The effective value of a catalogued key. An uncatalogued key is a code defect and panics, as gen3's fold raises.
+    /// The effective value of a catalogued key.
     pub fn value(&self, key: &str) -> Value {
         let row = catalog().get(key).unwrap_or_else(|| panic!("duty 9 reads {key}, which no catalog defines"));
         let default = row.get("default").cloned().unwrap_or(Value::Null);
@@ -186,7 +173,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn defaults_are_gen3s_and_an_override_in_bounds_wins() {
+    fn defaults_are_priors_and_an_override_in_bounds_wins() {
         let dir = std::env::temp_dir().join(format!("fleetd-chat-settings-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let s = Settings::new(&dir);

@@ -1,12 +1,10 @@
 use super::*;
 use super::relaunch::start_release;
 
-/// gen3 `verbs.py:3330` `fleet seat launch` usage.
 const START_USAGE: &str = "usage: fleet seat start <seat> [--model M] [--cwd DIR] [--room R] [--print] [--dry-run] [-- claude args]";
 const LAUNCH_USAGE: &str = "usage: fleet seat launch <seat> [-i N] [--model M] [--cwd DIR] [--room R] [--print] [--dry-run] [-- claude args]\n  Runs the seat in THIS shell: its process takes the caller's place. `fleet seat resume <seat>` or `fleet seat start <seat>` opens it in a pane of its own.";
-/// What every refused `fleet seat launch` adds (12-08 duty 2 row: a launch was asked for a pane and execs in the caller's shell).
+/// What every refused `fleet seat launch` adds.
 const LAUNCH_PANE_NOTE: &str = "fleet seat launch runs the seat in this shell; `fleet seat resume <seat>` or `fleet seat start <seat>` opens it in a pane";
-/// gen3 verbs.py `launch_spec`'s usage.
 const LAUNCH_SPEC_USAGE: &str = "usage: fleet launch --seat S [--cwd DIR] [--model M] [--room R] [--print] [--dry-run] [--] [claude args]";
 const SPAWN_USAGE: &str = "usage: fleet seat spawn <seat> [--model M] [--cwd DIR] [--room R] [--first-turn TEXT | --no-first-turn] [--print] [--dry-run] [-- claude args]";
 const RESUME_USAGE: &str = "usage: fleet seat resume <seat> [--model M] [--cwd DIR] [--room R] [--first-turn TEXT | --no-first-turn] [--print] [--dry-run] [-- claude args]";
@@ -28,10 +26,6 @@ const PURPOSE_LINES_DEFAULT: [&str; 3] = [
 /// a launch that carries the restart first turn.
 pub(super) enum StartMode { Start, Launch, Spawn, Resume, Relaunch }
 
-/// gen3 `fleetd/seats/ownergrants.py` `card_for`/`with_card`'s read half: the seat's STANDING GRANTS card as the one
-/// renderer (fleetd-store `grants`, gen3 `standinggrants.py` cf5730477f62 — the same bytes the compaction carry and
-/// every other carrier print) computed off the settings map the verb already read. "" when the seat has no pinned
-/// grant or the card does not read: a carrier's own text still goes, and nothing is guessed.
 pub(super) fn standing_card(card: Option<&GrantsCardFn>, global_dir: &Path, settings: &Map<String, Value>, seat: &str) -> String {
     let Some(card) = card.filter(|_| !seat.trim().is_empty()) else {
         return String::new();
@@ -48,13 +42,7 @@ impl crate::recipe::Settings for Map<String, Value> {
     }
 }
 
-/// THE MCP LAUNCH PROJECTION at a start's effect boundary (gen3 verbs.py `_prepare_mcp`, which `_launch` ran for
-/// spawn, resume and relaunch and `fleet launch` ran before its exec; lost in the gen5 port, 12-11: every seat started
-/// with no `--mcp-config`, so a proxy home came up with no MCP server at all). A Claude seat's start takes the servers its
-/// inventory selects (its own `mcp_inventory`, its home's declaration, else its home's own servers over the
-/// `mcp.standard_inventory` floor), its own `agentmint.key_file` as the `mcp.seat_header_server` Authorization (in the
-/// private file, never on argv or env), strict unless `mcp.connector_seats` grants it its account's connectors. Every
-/// refusal before the start; `write = false` (a `--no-install` launch) refuses when there is anything to project.
+/// THE MCP LAUNCH PROJECTION at a start's effect boundary.
 pub(crate) fn project_mcp(duty: &SeatsDuty, seat: &str, record: &Map<String, Value>, start: crate::recipe::Start, write: bool) -> Result<crate::recipe::Start, String> {
     let mut rec = record.clone();
     rec.insert("seat".into(), json!(seat));
@@ -62,9 +50,6 @@ pub(crate) fn project_mcp(duty: &SeatsDuty, seat: &str, record: &Map<String, Val
     if matches!(rec.get("harness").and_then(Value::as_str), None | Some("claude")) {
         rec.insert("harness".into(), json!(crate::recipe::CLAUDE_NATIVE));
     }
-    // The servers a Claude start loads are read from its config home. A seat naming neither a home nor a complete set of
-    // its own runs on its caller's default home, whose layout the inventory reader does not read: its start is left as
-    // it was (gen3 `_mcp_refusal` asked nothing of a seat with no `config_home` either).
     let named = |k: &str| rec.get(k).and_then(Value::as_str).is_some_and(|s| !s.trim().is_empty());
     if !named("config_home") && !named("mcp_inventory") {
         return Ok(start);
@@ -96,14 +81,9 @@ pub(super) fn start_role(duty: &SeatsDuty, seat: &str, record: &Map<String, Valu
     team.members.iter().find(|m| m["seat"] == seat).and_then(|m| m["role"].as_str()).filter(|r| !r.is_empty()).map(str::to_owned)
 }
 
-/// The harness a start just made, proven before the start is published (gen3 verbs.py `_confirm_started`): a Claude seat's
-/// start re-reads the process census every `seats.start_confirm_poll_s` for up to `seats.start_confirm_s` until its one
-/// process in the new pane is found and its birth proven; any other harness, and a seat on another node, is read once.
-/// None when nothing is proven in the window: the start still publishes, with no `session_pid`, for the rebind to finish.
 pub(super) fn confirm_start(duty: &SeatsDuty, seat: &str, record: &Map<String, Value>, launch: &crate::wake::rebind::Launch<'_>) -> Option<crate::wake::rebind::Proven> {
-    // A vendor seat whose launcher keeps its own session (a pi seat) is held to the claude bar (gen3 `census_session`).
     let claude = matches!(record.get("harness").and_then(Value::as_str), None | Some("claude" | crate::recipe::CLAUDE_NATIVE | crate::recipe::CLAUDE_PROXY))
-        || crate::recipe::family_of(record).is_some_and(|f| f.own_session.is_some());
+        || crate::recipe::program_row(record).is_some_and(|f| f.own_session.is_some());
     let local = crate::census::remote_node(&Value::Object(record.clone())).is_none();
     let settings = start_settings_map(&duty.global_dir).unwrap_or_default();
     let number = |k: &str| settings.get(k).and_then(Value::as_f64).filter(|n| n.is_finite() && *n >= 0.0);
@@ -118,7 +98,6 @@ pub(super) fn confirm_start(duty: &SeatsDuty, seat: &str, record: &Map<String, V
     }
 }
 
-/// Where a seat's LSP slice line is read (gen3 slicelimits.py `CGROUP_ROOT`).
 const CGROUP_ROOT: &str = "/sys/fs/cgroup";
 
 fn purpose_line(settings: &Map<String, Value>, record: &Map<String, Value>) -> String {
@@ -148,9 +127,6 @@ fn purpose_line(settings: &Map<String, Value>, record: &Map<String, Value>) -> S
 pub const VENDOR_CLI_DISMISS_KEY_DEFAULT: &[&str] = &["opencode=esc"];
 pub const VENDOR_CLI_DISMISS_SETTLE_S_DEFAULT: f64 = 3.0;
 
-/// gen3 `Family.catalog` at a start: a vendor-cli record with every field its catalog CLI supplies filled in, its slots
-/// rendered from this Home (the seat's folder under its seats root, its `_global`, `~/` its user's), so the launch line a
-/// fresh Home runs is the shipped one (task/13447). Any other harness's record comes back as it is.
 pub(super) fn catalog_record(duty: &SeatsDuty, seat: &str, record: &Map<String, Value>, model: Option<&str>) -> Result<Map<String, Value>, String> {
     if record.get("harness").and_then(Value::as_str) != Some(crate::recipe::VENDOR_CLI) { return Ok(record.clone()); }
     let mut rec = record.clone();
@@ -159,10 +135,6 @@ pub(super) fn catalog_record(duty: &SeatsDuty, seat: &str, record: &Map<String, 
     let seats_root = duty.global_dir.join("seats");
     let home = crate::recipe::CatalogHome { seats_root: &seats_root, global_dir: &duty.global_dir, user_home: fleet_home.parent().unwrap_or(fleet_home) };
     let mut rec = crate::recipe::catalog(&rec, &DutyRecipeSettings { global: &duty.global_dir }, &home, model).map_err(|e| e.to_string())?;
-    // THE LINE RUNS THE RECORDED MODEL (12-10, fleet-rebuild-neon): `fleet seat model` had moved the record's model while
-    // its agent_cmd kept the spawn's `--model`, so a relaunch typed the old model under a label naming the new one. Every
-    // start aims the line at the model it chose (the caller's --model, else the record's) through the one aimer, or refuses
-    // naming the disagreement.
     if let Some(chosen) = rec.get("model").and_then(Value::as_str).filter(|m| !m.is_empty()).map(str::to_owned) {
         match crate::recipe::aim_at_model(&rec, &chosen) {
             Ok(fields) => rec.extend(fields),
@@ -172,8 +144,6 @@ pub(super) fn catalog_record(duty: &SeatsDuty, seat: &str, record: &Map<String, 
     Ok(rec)
 }
 
-/// OpenCode v2's catalog launch line: its own config/data/state/cache homes under the seat's folder, the binary at its
-/// `seats.vendor_cli_bin` word (gen3 d1c5482762; before it, a `$HOME/.local/bin/opencode2` link one hub made by hand).
 const OPENCODE_CMD: &str = r#"opencode=cd {worktree} && OC={seatdir}/opencode && mkdir -p "$OC/config" && export OPENCODE_CONFIG_DIR="$OC/config" XDG_DATA_HOME="$OC/data" XDG_STATE_HOME="$OC/state" XDG_CACHE_HOME="$OC/cache" OPENCODE_DISABLE_AUTOUPDATE=1 && exec {bin} --standalone --auto"#;
 /// OpenCode v2's login check: the seat's model among the installed binary's models, in a probe home under `_global`.
 const OPENCODE_LOGIN_CHECK: &str = r#"opencode=OC={globaldir}/.state/opencode2-probe && XDG_DATA_HOME="$OC/data" XDG_STATE_HOME="$OC/state" XDG_CACHE_HOME="$OC/cache" OPENCODE_CONFIG_DIR="$OC/config" OPENCODE_DISABLE_AUTOUPDATE=1 timeout 90 {bin} models --standalone 2>/dev/null | grep -qxF -- opencode/{model}"#;
@@ -188,7 +158,6 @@ impl crate::recipe::Settings for DutyRecipeSettings<'_> {
         };
         if let Some(v) = map.get(key) { return L::Value(v.clone()); }
         match key {
-            // The catalog launch line, login check and install path (fleetd-store shipped_fleet.json; gen3 d1c5482762).
             "seats.vendor_cli_cmd" => L::Value(json!([
                 "agy=cd {repo} && exec agy --dangerously-skip-permissions --model {model}",
                 "devin=cd {repo} && exec devin --permission-mode dangerous --respect-workspace-trust false --model {model}",
@@ -212,8 +181,6 @@ impl crate::recipe::Settings for DutyRecipeSettings<'_> {
             // refused by site-specific globs; an estate sets `seat.models_by_name` in its own settings.json.
             "seat.models_by_name" => L::Value(json!([])),
             "seat.model_window_suffix" => L::Value(json!("[1m]")),
-            // The pane CPU quota (task/13587, gen3 b7d3ffd50c fleetd/seats/panequota.py) and the cgroup
-            // mount its scope resolves under: the shipped defaults (`fleetd-store shipped_fleet.json`).
             "seats.pane_cpu_quota_pct" => L::Value(json!(["devin=60"])),
             "seat_availability.cgroup_root" => L::Value(json!("/sys/fs/cgroup")),
             _ => L::Absent,
@@ -251,8 +218,6 @@ fn project_key(label: &str, projects: &Map<String, Value>) -> Option<String> {
     (set.len() == 1).then(|| set.iter().next().cloned()).flatten()
 }
 
-/// gen3's `registry.json` under `global`, through the front's file link when `global` is a front's state root
-/// (fleetd_infra::fs::shared_target): the file the link names, else Err naming why it does not resolve.
 pub(super) fn registry_json(global: &Path) -> Result<PathBuf, String> {
     let path = global.join("registry.json");
     fleetd_infra::fs::shared_target(&path).map_err(|e| format!("{} unreadable ({e})", path.display()))
@@ -266,10 +231,6 @@ pub(crate) fn project_key_from_global(global: &Path, label: &str) -> Result<Opti
     match obj.get("projects") { None | Some(Value::Null) => Ok(None), Some(Value::Object(p)) => Ok(project_key(label, p)), Some(_) => Err("registry unread: the registry holds no projects mapping".into()) }
 }
 
-/// The project's pane folder a start carries (gen3 harnesses.py `start_for` tail: `identity.pane_folder(placement_record(record,
-/// home), home)`, :1950-1951). The project is the record's own, else (gen3 `placement_record`) the one its room names when
-/// `seats.pane_project_folders` files any project by folder; a record whose project cannot be read is refused, never filed
-/// by its cwd.
 fn start_folder(global: &Path, seat: &str, record: &Map<String, Value>, settings: &Map<String, Value>) -> Result<Option<String>, String> {
     let key = crate::identity::PANE_PROJECT_FOLDERS;
     let words = setting_words(settings, key);
@@ -288,15 +249,9 @@ fn start_folder(global: &Path, seat: &str, record: &Map<String, Value>, settings
     Ok(project.and_then(|p| crate::identity::pane_folder(&json!({"project": p}), Some(&folders))))
 }
 
-/// `start` as the pane host files it (gen3 verbs.py `_placed`, :3044-3060, asked by `_launch` for EVERY start and relaunch,
-/// :2584): the host's optional placement walk (`PaneHost::place`, Orca's `seats.orca_place_order`) names the folder the pane
-/// is filed under, the project's pane folder (`folder`) its `home` rung, or refuses, before anything is stopped or started.
-/// A replace offers the live pane's own filing (`prior`), and the record's host worktree (`worktree_id`) is offered when it
-/// names one. No answer files the pane under its cwd; filed elsewhere, the pane enters the seat's own folder first (the
-/// host's `start`), so a writer keeps its worktree.
 pub(super) fn placed(host: &dyn crate::host::PaneHost, seat: &str, record: &Map<String, Value>, start: &crate::recipe::Start, replace: bool) -> Result<crate::host::Start, crate::host::HostError> {
     let text = |k: &str| record.get(k).and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty());
-    let line = start.line(None).map_err(|err| crate::host::HostError::unreadable(err.to_string()))?;
+    let line = start.line();
     let mut placed = crate::host::Start { cwd: start.cwd.clone(), place: None, title: start.title.clone(), line, folder: start.folder.clone(), seat: seat.to_owned(), had: None };
     // A list that did not answer is no proof the pane is gone, so a replace refuses on it.
     let prior = match text("handle").filter(|_| replace) {
@@ -406,9 +361,6 @@ fn key_wait(global_dir: &Path, settings: &Map<String, Value>, proc_root: &Path, 
     Ok(Some(format!("Its record puts it on node {node}, so its key is made there: enrol that key's public half with {}", crate::keycheck::half_command(seat))))
 }
 
-/// The fab home a start names beside `fleet_home`: `fleetd_infra::fabhome::composed` (the front's own FAB_HOME when set,
-/// else the `.fab` beside the fleet home, ~/.fab for ~/.fleet), the rule the front composes its own fab product by
-/// (fleetd-store registry_bindings, gen3 `compose.homes`), so a seat's fab reads the ledgers its front reads.
 pub(super) fn fab_home(fleet_home: &Path) -> PathBuf {
     #[cfg(test)]
     if let Some(home) = start_env::fixture_fab_home(fleet_home) { return home; }
@@ -452,9 +404,7 @@ pub(super) fn build_start(duty: &SeatsDuty, seat: &str, record: &Map<String, Val
     let minted = if !req.dry && session.is_none() && mode != StartMode::Resume { mint_session(seat, record)? } else { None };
     let session = minted.clone().or(session);
     // A seat whose launcher resumes its own session file needs no resume words: its recorded line IS the resume.
-    let launcher_owned = !is_claude && crate::recipe::family_of(record).is_some_and(|f| f.own_session.is_some());
-    // A vendor CLI resumes through its family's own flag (gen3 harnesses.py `start_for`: FoldPort.resume_argv with the
-    // session one shell-quoted word); a family that names none has no resume contract fleet may invent (resume.py:305-309).
+    let launcher_owned = !is_claude && crate::recipe::program_row(record).is_some_and(|f| f.own_session.is_some());
     let vendor_resume = match (&session, is_claude) {
         (Some(_), false) if launcher_owned => None,
         (Some(sess), false) => match crate::recipe::resume_port(record).and_then(|p| p.resume_argv) {
@@ -481,8 +431,6 @@ pub(super) fn build_start(duty: &SeatsDuty, seat: &str, record: &Map<String, Val
         start_args::claude_args(start_args::Args { exe, adopted, permission, chosen, name: title.clone(), resume, extra: tail.to_vec() })
     } else if let Some(cmd) = record.get("agent_cmd").and_then(Value::as_str).filter(|s| !s.trim().is_empty()) {
         let line = match &vendor_resume { Some(words) => with_resume(cmd, record.get("cli").and_then(Value::as_str), words), None => cmd.to_owned() };
-        // gen3 harnesses.py `_start_for`: `words = ["/bin/sh", "-c", command]`; the store-home proof
-        // (recipe::local_store_home) reads exactly that shape.
         vec!["/bin/sh".to_owned(), "-c".to_owned(), line]
     } else {
         let cli = record.get("cli").and_then(Value::as_str).unwrap_or("claude");
@@ -490,20 +438,20 @@ pub(super) fn build_start(duty: &SeatsDuty, seat: &str, record: &Map<String, Val
         std::iter::once(cli.to_owned()).chain(resume_words).chain(tail.iter().cloned()).collect()
     };
     if is_claude {
-        // gen3 `_named_model` at the one launch boundary (harnesses.py:1662, run for both claude
-        // branches at :2085/:2133): a record or flag model outside `seat.models_by_name` refuses every
-        // start, naming both models. The words judged are the claude launch line only — the first-turn
-        // prompt appended below is not a launch word (gen3 checks `words`, before `first_turn`).
         let rsettings = DutyRecipeSettings { global: &duty.global_dir };
         crate::recipe::named_model_guard(&rsettings, record, &argv, &[]).map_err(|e| e.to_string())?;
     }
     let (first_turn, ride) = first_turn_of(seat, harness, record, flags, mode, &settings_map, &|s| standing_card(duty.grants_card.as_ref(), &duty.global_dir, &settings_map, s))?;
+    // A reopened session (never a minted one) of a CLI that would leave the turn unsent in its box: typed, not on the argv.
+    let reopened = vendor_resume.is_some() && minted.is_none();
+    let ride = match ride {
+        TurnRide::Argv(_) if reopened && crate::recipe::resume_port(record).is_some_and(|p| p.resume_types_first_turn) => TurnRide::Typed,
+        ride => ride,
+    };
     // A family whose argv carries no first turn has it typed into its new pane (TurnRide::Typed); it never rides argv too.
     let (first_turn, typed_turn) = if ride == TurnRide::Typed { (None, first_turn) } else { (first_turn, None) };
     if let (Some(ft), TurnRide::Argv(tmpl)) = (&first_turn, ride) {
         let words = tmpl.split_whitespace().map(|w| if w == "{prompt}" { ft.clone() } else { w.to_owned() });
-        // THE FIRST TURN RIDES INSIDE A SHELL LINE (gen3 harnesses.py start_for, 2198-2221): each word one shell word, the
-        // prompt never shell-split; appended after `sh -c LINE` it would be the shell's $0 and the CLI would never see it.
         match argv.last_mut().filter(|_| shell_line) {
             Some(line) => for w in words { line.push(' '); line.push_str(&crate::recipe::quote(&w)); },
             None => argv.extend(words),
@@ -511,53 +459,34 @@ pub(super) fn build_start(duty: &SeatsDuty, seat: &str, record: &Map<String, Val
     }
     let (agent_h, backend) = match harness { "claude-proxy" => ("claude", "proxy"), "claude" | "claude-native" => ("claude", "native"), _ => (record.get("cli").and_then(Value::as_str).unwrap_or("vendor-cli"), "vendor-cli") };
     let mut env = BTreeMap::from([("FLEET_CHAT_NAME".into(), seat.to_owned()), ("FLEET_SEAT_HARNESS".into(), harness.to_owned()), ("FLEET_CELL_PROFILE".into(), seat.to_owned()), ("FLEET_STATE_ROOT".into(), duty.state_root.to_string_lossy().into_owned()), ("FLEETD_SOCK".into(), socket_for(&duty.state_root, &settings_map, seat)), ("FLEET_AGENT_HARNESS".into(), agent_h.into()), ("FLEET_MODEL_BACKEND".into(), backend.into())]);
-    // The resident's fleet home (the global dir's parent, the value fleetd-hooks reads as Reading.fleet_home): without it
-    // SessionStart never opens the seat's key and every seat starts "not enrolled" (sessionstart.rs Caller::read ours();
-    // fleet-codex 12-07 c0e4ae17, the hooks half on lane/gen5-codex-sessionstart-enrollment-1207).
-    // And fab's home beside it, named outright by the one rule the front composes its own fab product by
-    // (fleetd_infra::fabhome::composed, through fleetd-store registry_bindings), so a seat's fab reads the ledgers its front
-    // reads whatever fallback the seat's own fab client has (12-09: patched per family by `seat.env` FAB_HOME words, which
-    // every new family missed).
     if let Some(home) = duty.global_dir.parent().filter(|p| !p.as_os_str().is_empty()) {
         env.insert("FLEET_HOME".into(), home.to_string_lossy().into_owned());
         env.insert("FAB_HOME".into(), fab_home(home).to_string_lossy().into_owned());
     }
     if let OwnKey::File(key) = own_key_file(&duty.global_dir, &settings_map, seat)? { env.insert("FLEETD_KEY_FILE".into(), key); }
-    // gen3 _identity's LSP cap (harnesses.py:211, :1426), every harness: fab's seat.lsp_memory_max_mb for the PATH shim, and
-    // the ledger it records the applied value in; a cap above the seat's own ceiling refuses the start by name.
     let fleet_home = duty.global_dir.parent().unwrap_or(&duty.global_dir);
     env.extend(start_env::lsp_env(seat, &duty.global_dir, fab_setting(fleet_home, start_env::LSP_KEY).as_ref(), &duty.proc_root, Path::new(CGROUP_ROOT))?);
-    // gen3 _start_for:2016 (every harness): the family the census labels the process by and the seat.env overlay keys on,
-    // the record's own, else seats.native_family for a native seat.
     let native_family = matches!(harness, "claude" | "claude-native").then(|| settings_map.get("seats.native_family").and_then(Value::as_str)).flatten();
     if let Some(family) = record.get("family").and_then(Value::as_str).or(native_family).filter(|s| !s.is_empty()) { env.insert(crate::recipe::FAMILY_ENV.into(), family.to_owned()); }
     let (mut pre_shed, mut shed_names) = (Vec::<String>::new(), Vec::<String>::new());
     let mut prepend: Vec<(String, String)> = Vec::new();
     let mut proxy: Option<crate::proxytriple::Triple> = None;
-    // gen3 _role (harnesses.py:1355): only a recorded lead is stamped; anyone else's inherited marker is unset.
     match start_env::role(record) { Some(role) => { env.insert(start_env::ROLE_ENV.into(), role.into()); } None => shed_names.push(start_env::ROLE_ENV.into()) }
     if is_claude {
         let mark = inherited.and_then(|m| m.get("FLEET_RESTORE_LAUNCH")).and_then(Value::as_str).filter(|v| v.starts_with('/')).unwrap_or("1");
         env.insert("FLEET_RESTORE_LAUNCH".into(), mark.to_owned());
-        // gen3 `_start_for`: the feedback pair, the config home and (native only) the secure store beside it, so a rehome
-        // moves the login store with the home and an adopted CLAUDE_SECURESTORAGE_CONFIG_DIR can never name an old one.
         env.extend(crate::recipe::FEEDBACK_PAIR.iter().map(|(k, v)| ((*k).to_owned(), (*v).to_owned())));
         if let Some(ch) = record.get("config_home").and_then(Value::as_str).filter(|s| !s.is_empty()) {
             env.insert("CLAUDE_CONFIG_DIR".into(), ch.to_owned());
             if harness != crate::recipe::CLAUDE_PROXY { env.insert(crate::recipe::SECURE_STORE_ENV.into(), ch.to_owned()); }
         }
-        // gen3 _plugin_dirs (harnesses.py:1318, :2030-2039): the folders this tree decides (fleet-carry for a power-compaction
-        // seat, cv's for a precompute.cv_seats one), set where this start reads the launching shell (an in-place launch),
-        // else put AHEAD of the pane shell's own list; a known list left holding only our folders is unset.
         let carries = carries_power_compact(&duty.global_dir, seat);
-        // No peer-env map is UNKNOWN, not a known-empty plugin list. In particular, an in-place launch must not clear
-        // unmanaged shell plugins merely because its front did not supply the shell read (gen3 _plugin_dirs).
         let shell = inherited.filter(|_| req.exec).map(|m| m.get(start_env::PLUGIN_DIRS_ENV).and_then(Value::as_str).unwrap_or("").to_owned());
         let plugins = start_env::plugin_dirs(seat, &duty.global_dir, &settings_map, carries, shell.as_deref());
         // An exec spec cannot carry a prepend. An unread in-place shell keeps its list, and a plugin this start
         // cannot deliver must not activate carry. A pane line can deliver the prepend without reading its shell.
         let can_deliver_plugins = !req.exec || shell.is_some();
-        let carry_planned = start_env::carry_selected(&plugins, &settings_map);
+        let carry_planned = start_env::carry_selected(&plugins, &duty.global_dir, &settings_map);
         match plugins {
             start_env::PluginDirs::Set(dirs) if shell.is_some() => { env.insert(start_env::PLUGIN_DIRS_ENV.into(), dirs); }
             start_env::PluginDirs::Set(dirs) if can_deliver_plugins => prepend.push((start_env::PLUGIN_DIRS_ENV.into(), dirs)),
@@ -565,18 +494,18 @@ pub(super) fn build_start(duty: &SeatsDuty, seat: &str, record: &Map<String, Val
             start_env::PluginDirs::Unset => shed_names.push(start_env::PLUGIN_DIRS_ENV.into()),
             start_env::PluginDirs::Leave => {}
         }
-        // gen3 `_claude_env`: the record's adopted launch words ride over what is computed above (a relaunch that drops
-        // them drops the seat's context size and signing keys); a proxy sheds an adopted compaction percentage, and any
-        // start sheds an adopted window word its config home's settings.json sets (gen5 only: one carrier per window).
         let mut adopted = crate::recipe::adopted_env(record);
         pre_shed.extend(start_env::shed_home_windows(record, &mut adopted));
+        // A CLAUDE_CODE_PLUGIN_DIRS the record saved is not a refused name, so the adopted word replaced the list computed
+        // above and dropped the folders this start decided: the seat then carried FLEET_CARRY_DIR and the function hooks
+        // with no plugin folder loading them. Take it out of the adopted words and MERGE it — the decided folders lead,
+        // the saved ones ride behind. Settled here, before the carry env below reads the list that was delivered.
+        if let Some(saved) = adopted.remove(start_env::PLUGIN_DIRS_ENV) {
+            let merged = start_env::merge_saved_plugin_dirs(&start_env::decided_loads(seat, &duty.global_dir, &settings_map, carries), &saved);
+            env.remove(start_env::PLUGIN_DIRS_ENV);
+            if merged.is_empty() { shed_names.push(start_env::PLUGIN_DIRS_ENV.into()); } else { env.insert(start_env::PLUGIN_DIRS_ENV.into(), merged); }
+        }
         env.extend(adopted);
-        // gen3 _claude_env over workspace.environment: the work-tmp stanza, then the workspace placement when
-        // launch.workspace_enabled, over the launching env with the seat's own on top; a selected path that will not
-        // validate on the declared work filesystem refuses the start (fail-closed, fabd/storage_roots.py). The launching env
-        // is the caller's only where the start execs in it (`fleet launch`); a pane's line runs in a fresh shell, so the
-        // caller's TMPDIR or cache names neither win nor refuse a pane start (gen3 _start_for: `inherited` is `fleet
-        // launch`'s caller).
         let mut base: BTreeMap<String, String> = inherited.filter(|_| req.exec).into_iter().flatten().filter_map(|(k, v)| v.as_str().map(|s| (k.clone(), s.to_owned()))).collect();
         base.extend(env.iter().map(|(k, v)| (k.clone(), v.clone())));
         let (mountinfo, by_uuid) = start_env::real_host(&duty.proc_root);
@@ -598,16 +527,13 @@ pub(super) fn build_start(duty: &SeatsDuty, seat: &str, record: &Map<String, Val
         } else {
             for k in ["DISABLE_TELEMETRY", "CLAUDE_CODE_GB_DISK_CACHE_WHEN_TELEMETRY_OFF"] { if !env.contains_key(k) { pre_shed.push(k.into()); } }
         }
-        // gen3 harnesses.py:2124-2127: a proxy seat's child agents run its family's model, under the overlay (a seat.env word
-        // for one seat still wins) and over an adopted word.
         if let Some(children) = start_env::family_model(record, &settings_map) { env.insert(start_env::SUBAGENT_MODEL_ENV.into(), children); }
-        // gen3 `_overlay`, last: the family's `seat.env` words, then the seat's own, win over an adopted word.
         let family = env.get(crate::recipe::FAMILY_ENV).cloned();
         env.extend(crate::recipe::family_env(&setting_words(&settings_map, crate::recipe::SEAT_ENV_KEY), family.as_deref(), Some(seat)));
         // The pane line applies its managed prepend after env assignments. An exec spec delivers only the final env;
         // an adopted or seat.env list can replace the computed list, even when the caller's list was unreadable.
         let carry_delivered = !req.exec || env.get(start_env::PLUGIN_DIRS_ENV)
-            .is_some_and(|dirs| start_env::carry_in_dirs(dirs, &settings_map));
+            .is_some_and(|dirs| start_env::carry_in_dirs(dirs, &duty.global_dir, &settings_map));
         if carry_planned && carry_delivered {
             for (key, value) in crate::carry::carry_env(&duty.global_dir, &settings_map) {
                 env.entry(key).or_insert(value); // The adopted words and seat.env still win over generated defaults.
@@ -624,10 +550,9 @@ pub(super) fn build_start(duty: &SeatsDuty, seat: &str, record: &Map<String, Val
         }
     }
     if !is_claude {
-        // gen3 harnesses.py:2165: a vendor seat's join reads its model beside the labels.
         if let Some(model) = record.get("model").and_then(Value::as_str).filter(|s| !s.is_empty()) { env.insert(start_env::MODEL_LABEL.into(), model.to_owned()); }
         // The family's own launch env (cursor-agent stays dumpable so the census can read it).
-        if let Some(fam) = crate::recipe::family_of(record) {
+        if let Some(fam) = crate::recipe::program_row(record) {
             for (name, value) in crate::recipe::family_launch_env(fam) {
                 env.insert((*name).to_owned(), (*value).to_owned());
             }
@@ -645,7 +570,6 @@ pub(super) fn build_start(duty: &SeatsDuty, seat: &str, record: &Map<String, Val
     }
     if let Some(room) = flags.get("--room").copied().or_else(|| record.get("room").and_then(Value::as_str)).filter(|s| !s.is_empty()) { env.insert("FLEET_CHAT_ROOM".into(), room.to_owned()); }
     if is_claude {
-        // gen3 harnesses.py _apply_seat_window (both claude branches): an override rides as an immutable inline --settings.
         let cap = settings_map.get(crate::recipe::WINDOW_CAP_KEY).and_then(Value::as_i64).unwrap_or(crate::recipe::DEFAULT_WINDOW_CAP);
         let window = crate::recipe::seat_window_override(&setting_words(&settings_map, crate::recipe::SEAT_WINDOWS_KEY), seat, cap);
         argv = crate::recipe::apply_seat_window(seat, window, &mut env, argv, first_turn.is_some())?;
@@ -675,43 +599,35 @@ pub(super) fn build_start(duty: &SeatsDuty, seat: &str, record: &Map<String, Val
     Ok((crate::recipe::Start { argv, env, cwd: cwd.to_string_lossy().into_owned(), title, unset, folder, prepend, first_turn, typed_turn, session: session.filter(|_| is_claude || launcher_owned || vendor_resume.is_some()), minted, ..Default::default() }, is_claude))
 }
 
-/// The title a seat's pane carries (gen3 `identity.py:228-247` `_with_face`): the seat's name, and its
-/// claimed face beside it when `face.show_pane` is on and `face.pane_title_chars` has room for both.
-/// gen5 read neither key before this: it set every pane's title to the bare seat name, so a seat's face
-/// never reached its own pane, which is the surface the owner reads a team by. A read that fails leaves
-/// the bare name, because a title never fails on a face (gen3's own `except` arm).
 fn pane_title(seat: &str, global_dir: &Path, settings_map: &Map<String, Value>) -> String {
     let settings = crate::identity::MapSettings::from_map(settings_map);
     crate::identity::with_face(seat, seat, global_dir, &settings)
 }
 
-/// What `seat`'s session is called where no start can say it: a copy Claude Code made in the running process, or a fold that
-/// process resumes, which it would title from its first message (fleet's carry text after a compaction, owner 12-16). The name
-/// a start gives ([`start_args::claude_args`]). None for a seat that is no Claude seat, or with `seats.session_rename` off.
-pub(super) fn session_title(duty: &SeatsDuty, seat: &str, record: &Map<String, Value>) -> Result<Option<String>, String> {
+pub(super) fn session_title(global_dir: &Path, seat: &str, record: &Map<String, Value>) -> Result<Option<String>, String> {
     if !claude_harness(record) { return Ok(None); }
-    let settings = start_settings_map(&duty.global_dir)?;
+    let settings = start_settings_map(global_dir)?;
     if settings.get("seats.session_rename").and_then(Value::as_bool) == Some(false) { return Ok(None); }
     let adopted: Vec<String> = record.get("launch_args").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str).map(str::to_owned).collect();
     let own = start_args::named(&adopted).filter(|name| !name.is_empty()).map(str::to_owned);
-    Ok(Some(own.unwrap_or_else(|| pane_title(seat, &duty.global_dir, &settings))))
+    Ok(Some(own.unwrap_or_else(|| pane_title(seat, global_dir, &settings))).filter(|title| !title.chars().any(char::is_control)))
 }
 
-/// How a start's first turn reaches its harness: on its argv by its family's template (gen3 harnesses.py `FirstTurn`), or
-/// typed into its new pane once the process reads between turns, for a family whose CLI takes no first-turn words (pi, a
-/// generic vendor CLI; gen3 0fae076e5e panewake.py `boot`, the vendor boot delivery). `Untaken`: a coordinator-driven
-/// vendor seat (`driver_state`), whose coordinator delivers its own first turn (gen3 state.py `boot_position`).
+/// [`session_title`] by seat name, from the register under `state_root`: for the hook answer that names a session Claude
+/// Code titled itself (fleetd-hooks). None for a name no record holds.
+pub fn session_title_of(global_dir: &Path, state_root: &Path, seat: &str) -> Result<Option<String>, String> {
+    match super::register_at(global_dir, state_root).get_map(seat).map_err(|e| format!("the register did not read: {e}"))? {
+        Some(record) => session_title(global_dir, seat, &record),
+        None => Ok(None),
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum TurnRide { Argv(&'static str), Typed, Untaken }
 
-/// The first turn a start carries and how it rides (gen3 harnesses.py `FirstTurn`, resume.py `default_first_turn`): the
-/// `--first-turn` text, none for `--no-first-turn`, else the spawn or restart line. A launch in the caller's shell carries
-/// none; a relaunch carries the restart line as a resume does (gen3 verbs.py `_relaunch`, 4181). A family with no
-/// first-turn flag takes it typed (12-12 04:18Z, local-ai 57180bf7: a relaunched pi seat sat "Not listening" until a
-/// hand typed its first turn into its pane).
 fn first_turn_of(seat: &str, harness: &str, record: &Map<String, Value>, flags: &BTreeMap<&str, &str>, mode: StartMode, settings_map: &Map<String, Value>, card_for: &dyn Fn(&str) -> String) -> Result<(Option<String>, TurnRide), String> {
     if mode == StartMode::Launch { return Ok((None, TurnRide::Untaken)); }
-    let ride = match crate::recipe::family_of(record).and_then(|f| f.first_turn_argv) {
+    let ride = match crate::recipe::program_row(record).and_then(|f| f.first_turn_argv) {
         Some(tmpl) => TurnRide::Argv(tmpl),
         None if record.get("driver_state").is_some_and(|v| crate::pytext::py_truthy(Some(v))) => TurnRide::Untaken,
         None => TurnRide::Typed,
@@ -725,12 +641,7 @@ fn first_turn_of(seat: &str, harness: &str, record: &Map<String, Value>, flags: 
     let s = settings_map.get(k).and_then(Value::as_str).unwrap_or(d).replace("{seat}", seat)
         .replace("{purpose}", &purpose_line(settings_map, record)).replace("{held}", "?").replace("{width}", "UNKNOWN")
         .split_whitespace().collect::<Vec<_>>().join(" ");
-    // A tree that will start stale says so last, in one plain line (gen3 resume.py
-    // `default_first_turn` over seattree.with_warning; an explicit --first-turn carries none).
     if s.is_empty() { return Ok((None, ride)); }
-    // gen3 resume.py `default_first_turn`: the owner's STANDING GRANTS card follows the seat's own line, a blank line
-    // between (ownergrants.with_card), and the stale-tree warning stays last. An explicit --first-turn never reaches
-    // here, so it carries no card. An unread card is no card: the line still goes.
     let carded = match card_for(seat) {
         card if card.is_empty() => s,
         card => format!("{s}\n\n{card}"),
@@ -738,18 +649,6 @@ fn first_turn_of(seat: &str, harness: &str, record: &Map<String, Value>, flags: 
     Ok((Some(crate::seattree::with_warning(settings_map, record.get("seat").and_then(Value::as_str).unwrap_or(seat), record.get("worktree").and_then(Value::as_str), &carded)), ride))
 }
 
-/// The session a start resumes, picked once for every start verb (gen3 `resume.py` `plan` over `transcripts.py`
-/// `binding`, and `verbs.py` `_start` with `resume=True`). An explicit `--resume` wins. A `resume` (`seat wake` is gen3's MOVED word, 12-10)
-/// otherwise comes back on the session the seat's record names: gen3 binds a seat with no live process to
-/// `record.session`, refuses one that names none ("seat session UNKNOWN") and never starts a fresh conversation in its
-/// place, which is `fleet seat spawn`'s door. `start`, `launch` and `spawn` resume nothing they are not told to. A seat
-/// whose launcher keeps and resumes its own session file (`Family::own_session`, a pi seat) comes back on the session
-/// that file names (gen3 harnesses.py `own_session`, transcripts.py:144-147, start_for:2181-2190): a file that does not
-/// say refuses "seat session UNKNOWN" with its reason, and an explicit --resume of another session refuses.
-/// A vendor line with its family's resume words: right after the program word (the first word after `exec` whose file name is
-/// the seat's CLI), else at the end as gen3's start_for appends them. 12-13 20:33Z: this host's seats.vendor_cli_cmd grok line
-/// ends in its own quoted fresh-start prompt, and `--resume afa89431-…` appended after that positional started
-/// fleet-rebuild-grok on a FRESH conversation; a flag beside the program reads whatever positional the line carries.
 fn with_resume(cmd: &str, cli: Option<&str>, words: &str) -> String {
     // The line's shell words with their byte spans, quotes kept inside a word (`HOME='/a/agy account'` is one word).
     let mut spans: Vec<(usize, usize)> = Vec::new();
@@ -781,7 +680,7 @@ fn with_resume(cmd: &str, cli: Option<&str>, words: &str) -> String {
 /// `{id}` filled by 16 random bytes as hex (32 characters, past the 24 the CLI takes). None for every family that names
 /// no shape, so their launch line is unchanged. An unreadable urandom refuses the start.
 fn mint_session(seat: &str, record: &Map<String, Value>) -> Result<Option<String>, String> {
-    let Some(port) = crate::recipe::family_of(record).and_then(|f| f.port).filter(|p| p.mint_session.is_some()) else { return Ok(None) };
+    let Some(port) = crate::recipe::program_row(record).and_then(|f| f.port).filter(|p| p.mint_session.is_some()) else { return Ok(None) };
     let bytes = fleetd_infra::crypto::random_bytes::<16>()
         .map_err(|e| format!("{seat}: its session id could not be minted (urandom: {e}); no session was started"))?;
     Ok(port.minted(&fleetd_infra::crypto::hex_encode(&bytes)))
@@ -793,7 +692,7 @@ fn resume_session(seat: &str, record: &Map<String, Value>, flags: &BTreeMap<&str
         Some("") => return Err(format!("{seat}: --resume names an empty session; no session was started")),
         named => named,
     };
-    if !is_claude && crate::recipe::family_of(record).is_some_and(|f| f.own_session.is_some()) {
+    if !is_claude && crate::recipe::program_row(record).is_some_and(|f| f.own_session.is_some()) {
         if named.is_none() && mode != StartMode::Resume { return Ok(None); }
         return match (crate::recipe::own_session(record), named) {
             ((_, Some(why)), _) => Err(format!("refusing to {verb} {seat} — seat session UNKNOWN: {seat} resumes the session its launcher keeps, and {why}. No session was started")),
@@ -804,19 +703,12 @@ fn resume_session(seat: &str, record: &Map<String, Value>, flags: &BTreeMap<&str
     if let Some(n) = named { return Ok(Some(n.to_owned())); }
     if mode != StartMode::Resume { return Ok(None); }
     let recorded = record.get("session").and_then(Value::as_str).map(str::trim).unwrap_or("");
-    // gen3 transcripts.py `SESSION`: a claude session id is one word of [A-Za-z0-9_-]; a vendor id is its harness's own.
     if !recorded.is_empty() && (!is_claude || recorded.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))) {
         return Ok(Some(recorded.to_owned()));
     }
     Err(format!("refusing to resume {seat} — seat session UNKNOWN: its record names no session to resume, and a resume never starts a fresh conversation in its place; `fleet seat spawn {seat}` starts a fresh one. No session was started"))
 }
 
-/// One session per start (codex read-after 49a8da72 on 2184e1a9d). gen3 `_claude_args` (harnesses.py:1637) lets a caller's
-/// own `--resume` silently replace the picked session and lays a passthrough `--continue` or `--session-id` beside it, so
-/// the harness gets two contradicting choices; gen3 neither strips nor refuses them. Here passthrough words that name a
-/// session (`--resume`/`-r`/`--resume=`, `--session-id`, `--continue`/`-c`, and for a vendor CLI `--session`) beside a
-/// picked one refuse, naming both, unless they name the same id. The session `claude_args` adds: the picked one, or none
-/// when the passthrough already resumes it.
 fn passthrough_resume(seat: &str, picked: Option<&str>, tail: &[String], vendor: bool) -> Result<Option<String>, String> {
     let Some(picked) = picked else { return Ok(None) };
     let (mut carried, mut i) = (false, 0);
@@ -841,8 +733,6 @@ fn passthrough_resume(seat: &str, picked: Option<&str>, tail: &[String], vendor:
     Ok((!carried).then(|| picked.to_owned()))
 }
 
-/// Wrap a start's argv per `seats.sandbox_mode` (gen3 harnesses.py `_sandbox` over sandbox.py `wrap_start_argv`), on
-/// the host's own filesystem and PATH; an unavailable sandbox is a refused start, "<seat>: <reason>".
 fn sandboxed(duty: &SeatsDuty, seat: &str, record: &Map<String, Value>, cwd: &Path, argv: Vec<String>, env: &BTreeMap<String, String>) -> Result<Vec<String>, String> {
     let text = |k: &str| record.get(k).and_then(Value::as_str).filter(|s| !s.is_empty()).map(str::to_owned);
     let req = crate::recipe::BwrapRequest {
@@ -871,9 +761,6 @@ fn start_cwd(explicit: Option<&str>, record: &Map<String, Value>, call: &Call<'_
         .into_iter().flatten().find(|s| !s.is_empty()).map(PathBuf::from)
 }
 
-/// Why nothing can start in `cwd`: its folder is gone (gen3 resume.py: "recorded worktree is absent; --cwd names an existing
-/// directory"). A pane host opens the pane anyway, its `cd` fails, and the seat's tab stands at a bare shell. A folder that
-/// could not be read is no proof that it is gone, so it starts as before.
 pub(super) fn folder_gone(cwd: &Path) -> Option<String> {
     let why = match std::fs::metadata(cwd) {
         Ok(meta) if meta.is_dir() => return None,
@@ -911,10 +798,7 @@ pub(super) fn seat_recipe(duty: &SeatsDuty, call: &Call<'_>, rest: &[String]) ->
     let pane_host = record.get("pane_host").and_then(Value::as_str).filter(|s| !s.is_empty()).or_else(|| smap.get("seats.pane_host").and_then(Value::as_str).filter(|s| !s.is_empty())).unwrap_or("orca");
     let turn_src = crate::recipe::turn_source(harness);
     if as_json { return CliAnswer::out(0, vec![json!({"seat": seat, "harness": harness, "pane_host": pane_host, "cwd": start.cwd, "title": start.title, "env": start.env, "argv": start.argv, "turn_source": turn_src, "proxy_config": Value::Null}).to_string()]); }
-    let line = match start.line(None) {
-        Ok(line) => line,
-        Err(err) => return CliAnswer::refuse(1, format!("fleet seat recipe: {err}")),
-    };
+    let line = start.line();
     CliAnswer::out(0, vec![format!("{seat}: harness {harness} on {pane_host}; turn from {turn_src}"), format!("  cwd:  {}", start.cwd), format!("  line: {line}")])
 }
 
@@ -943,12 +827,17 @@ pub(super) fn seat_start_verb(duty: &SeatsDuty, call: &Call<'_>, full_words: &[S
         let Some(n) = num.parse::<usize>().ok().filter(|&n| n >= 1) else { return reply(CliAnswer::refuse(2, "fleet seat launch: -i wants a whole number from 1".into())); };
         if n > 1 { seat = format!("{seat}-{n}"); }
     }
-    start_seat(duty, call, full_words, StartSpec { label: &format!("fleet seat {verb}"), verb, seat, flags: &flags, dry, no_install: false, tail, mode })
+    start_seat(duty, call, full_words, StartSpec { label: &format!("fleet seat {verb}"), verb, seat, flags: &flags, dry, no_install: false, allow_standing_rest: false, tail, mode })
 }
 
-/// What a start runs once its words read: the verb's name in its refusals (`label`), the seat and flags, and whether it
-/// only prints (`dry`) or skips the home preparation (`no_install`, gen3 `fleet launch --no-install`).
-struct StartSpec<'a> { label: &'a str, verb: &'a str, seat: String, flags: &'a BTreeMap<&'a str, &'a str>, dry: bool, no_install: bool, tail: &'a [String], mode: StartMode }
+pub(super) fn seat_resume_idle(duty: &SeatsDuty, call: &Call<'_>, seat: &str) -> Value {
+    let full = vec!["seat".to_owned(), "resume".to_owned(), seat.to_owned(), "--no-first-turn".to_owned()];
+    let mut flags = BTreeMap::new();
+    flags.insert("--no-first-turn", "");
+    start_seat(duty, call, &full, StartSpec { label: "fleet seat resume", verb: "resume", seat: seat.to_owned(), flags: &flags, dry: false, no_install: false, allow_standing_rest: true, tail: &[], mode: StartMode::Resume })
+}
+
+struct StartSpec<'a> { label: &'a str, verb: &'a str, seat: String, flags: &'a BTreeMap<&'a str, &'a str>, dry: bool, no_install: bool, allow_standing_rest: bool, tail: &'a [String], mode: StartMode }
 
 /// Whether a start's words write (its record, its home, a pane): unless they ask for help or only print (`--print`,
 /// `--dry-run`) before any `--`. `fleet seat start|launch|spawn|wake|resume|relaunch` and duty 1's `fleet launch`.
@@ -957,12 +846,8 @@ pub fn start_writes<S: AsRef<str>>(rest: &[S]) -> bool {
     !asks_help(head) && !head.iter().any(|w| matches!(w.as_ref(), "--print" | "--dry-run"))
 }
 
-/// The label `fleet launch` refuses under (gen3 verbs.py `launch_spec`).
 const LAUNCH_LABEL: &str = "fleet launch";
 
-/// The seat's guide at launch (crate::guide; gen3 verbs.py `_start` calls seatconfig.render_guide after prepare_home), read
-/// as a start reads its settings; a Claude seat's CLAUDE.md takes the seat rules seed (`seat.rules_*`) in the same render.
-/// -> the file that holds the guide, None for a seat that gets none.
 fn render_guide(duty: &SeatsDuty, seat: &str, record: &Map<String, Value>) -> Result<Option<PathBuf>, String> {
     let mut record = record.clone();
     record.entry("seat".to_owned()).or_insert_with(|| json!(seat));
@@ -1003,7 +888,6 @@ pub(super) struct HomePrep<'a> {
     pub(super) start: &'a crate::recipe::Start,
     /// A `fleet seat start` installs the prompt hook whatever the family; every other start installs its family's.
     pub(super) mode: StartMode,
-    /// gen3 `fleet launch --no-install`: the folder trust, the vendor trust and the skills link only.
     pub(super) no_install: bool,
     /// A start's `--model`, which a vendor seat's opencode config is rendered with.
     pub(super) model: Option<&'a str>,
@@ -1011,25 +895,14 @@ pub(super) struct HomePrep<'a> {
     pub(super) lock_wait: std::time::Duration,
 }
 
-/// Prepare the seat's home for the start `p` describes (gen3 verbs.py `_launch`, the one effect boundary spawn, resume and
-/// every relaunch arm pass, and `fleet launch`): its config home required, the prompt hook installed (fail-closed, gen3
-/// `_ensure_hooks`), the guide rendered (`seatconfig.render_guide`), a Claude seat's helper recipes (crate::roles), the folder trust seeded and read back (`_ensure_hooks`,
-/// `_trust_held`), the hook render, idle compaction (`idlecompact.apply`), code mode, the harness keys and the shed
-/// compaction words retired (`seatconfig.retire_compaction_words`) for a Claude seat; the opencode config, its plugin and the folder trust
-/// (`_vendor_trust`) for a vendor seat; the skills link for both. Err is the refusal, label first: nothing was started.
-/// `start_seat` (start, spawn, resume, launch) and the relaunch, when it fires (duty/relaunch.rs), are its callers.
 pub(super) fn prepare_home(duty: &SeatsDuty, p: HomePrep<'_>) -> Result<(), String> {
     let HomePrep { label, seat, record, cwd, start, mode, no_install, model, lock_wait } = p;
     let is_claude = claude_harness(record);
-    // A Claude seat's record names its own config home, or the start refuses (gen3 seatconfig.prepare_home over
-    // skills_home: "record names no config home", seatconfig.py:160). With none the seat would run on the owner's own
-    // Claude home, and its guide, hooks and skills would have nowhere of its own to land (crate::guide writes
-    // nothing for it): a seat that starts anyway hides the break (meta 27fdd51a).
     if !no_install && matches!(record.get("harness").and_then(Value::as_str), Some(crate::recipe::CLAUDE_NATIVE | crate::recipe::CLAUDE_PROXY))
         && !record.get("config_home").and_then(Value::as_str).is_some_and(|s| !s.trim().is_empty()) {
         return Err(format!("{label}: REFUSED - {seat}: record names no config home, so it would run on the owner's own Claude home; register the seat with a home of its own (`fleet seat add {seat} --config-home DIR`). No session was started"));
     }
-    if !no_install && (mode == StartMode::Start || crate::recipe::family_of(record).is_some_and(|f| f.hooks.is_some())) {
+    if !no_install && (mode == StartMode::Start || crate::recipe::program_row(record).is_some_and(|f| f.hooks.is_some())) {
         let smap_for_hooks = hook_settings(&duty.global_dir);
         if let Err(why) = crate::seathooks::ensure_for_seat(seat, record, &smap_for_hooks) {
             return Err(format!("{label}: REFUSED - {why}; no session was started"));
@@ -1052,8 +925,6 @@ pub(super) fn prepare_home(duty: &SeatsDuty, p: HomePrep<'_>) -> Result<(), Stri
             if let Err(err) = crate::home::render_for_launch(&rec, &duty.global_dir) { return Err(format!("{label}: hook render failed: {err}")); }
             let smap = read_settings_map(&duty.global_dir).unwrap_or_default();
             let roles = if smap.contains_key(crate::home::IDLE_COMPACTION_KEY) { setting_words(&smap, crate::home::IDLE_COMPACTION_KEY) } else { vec!["lead".to_owned()] };
-            // A project's authored lead counts as a lead whatever role its record says (gen3 idlecompact.py `role_of`); a project or
-            // team that does not read names nobody, as there.
             let lead = rec.get("project").and_then(Value::as_str)
                 .and_then(|p| project_key_from_global(&duty.global_dir, p).ok().flatten())
                 .and_then(|key| project_lead(&duty.global_dir, &key).ok().flatten());
@@ -1067,9 +938,6 @@ pub(super) fn prepare_home(duty: &SeatsDuty, p: HomePrep<'_>) -> Result<(), Stri
                     eprintln!("{label}: {seat}'s harness keys were not rendered ({err}); its home's own keys run until the next flip");
                 }
             }
-            // A compaction word this start shed from its process env leaves the home's settings.json too: Claude Code reads
-            // that file beside the env, so a percentage left there still sets the compaction point (crate::home
-            // retire_compaction_words; gen3 verbs.py `_launch` and `fleet launch`, task/3458, task/12807).
             if let Err(err) = crate::home::retire_compaction_words(&rec, &start.env, true) { return Err(format!("{label}: compaction-word retire failed: {err}")); }
         }
     } else {
@@ -1095,7 +963,7 @@ pub(super) fn prepare_home(duty: &SeatsDuty, p: HomePrep<'_>) -> Result<(), Stri
     }
     if let Some(hub) = skills_hub_dir(&duty.global_dir) {
         // The shipped catalog under the host's file: the raw file names no seats.vendor_cli_skills_home here, so a vendor
-        // seat's skills folder never resolved and its link was never made or checked (12-13, family-culture-parity G10).
+        // seat's skills folder never resolved and its link was never made or checked.
         let smap = start_settings_map(&duty.global_dir).unwrap_or_default();
         let fleet_home = duty.global_dir.parent().unwrap_or(&duty.global_dir);
         let user_home = fleet_home.parent().unwrap_or(fleet_home);
@@ -1115,8 +983,7 @@ pub(super) fn prepare_home(duty: &SeatsDuty, p: HomePrep<'_>) -> Result<(), Stri
 }
 
 fn start_seat(duty: &SeatsDuty, call: &Call<'_>, full_words: &[String], spec: StartSpec<'_>) -> Value {
-    let StartSpec { label, verb, seat, flags, dry, no_install, tail, mode } = spec;
-    // `fleet seat launch`'s refusals say where a pane start lives (LAUNCH_PANE_NOTE); `fleet launch` is gen3's own words.
+    let StartSpec { label, verb, seat, flags, dry, no_install, allow_standing_rest, tail, mode } = spec;
     let reply = |mut ans: CliAnswer| {
         if mode == StartMode::Launch && label != LAUNCH_LABEL && ans.rc == 1 { ans.notes.push(LAUNCH_PANE_NOTE.into()); }
         as_help(full_words, ans).to_value()
@@ -1134,9 +1001,9 @@ fn start_seat(duty: &SeatsDuty, call: &Call<'_>, full_words: &[String], spec: St
     }
     let mut no_key = None;
     if mode == StartMode::Spawn && crate::recipe::hookless(record.get("harness").and_then(Value::as_str).unwrap_or(crate::recipe::CLAUDE_NATIVE), Some(&record)) {
-        // A harness that runs no fleet hook is reached only through its pane. With no key of its own every fleet
-        // command in it is refused, and a seat that goes looking for one can read another seat's private key
-        // (12-15): refuse before a home is written or a pane is placed, and name the pass that makes the key.
+        // A harness that runs no fleet hook is reached only through its pane. With no key of its own every fleet command
+        // in it is refused, and a seat that goes looking for one can read another seat's private key: refuse before a home
+        // is written or a pane is placed, and name the pass that makes the key.
         let settings = match start_settings_map(&duty.global_dir) { Ok(s) => s, Err(err) => return reply(CliAnswer::refuse(1, format!("{label}: REFUSED - {err}; no session was started"))) };
         match own_key_file(&duty.global_dir, &settings, &seat) {
             Ok(OwnKey::File(_) | OwnKey::NoDir) => {}
@@ -1162,7 +1029,7 @@ fn start_seat(duty: &SeatsDuty, call: &Call<'_>, full_words: &[String], spec: St
         if let crate::wake::Reader::Read(r) = &rest {
             record = with_closed_session(r, record);
         }
-        if !dry && !matches!(&rest, crate::wake::Reader::Read(r) if r.rest.get(crate::wake::rest::CLOSED).is_some_and(Value::is_object)) {
+        if !dry && !allow_standing_rest && !matches!(&rest, crate::wake::Reader::Read(r) if r.rest.get(crate::wake::rest::CLOSED).is_some_and(Value::is_object)) {
             if let Some(why) = crate::wake::policy::standing_rest(&rest, &seat, record::now_epoch(), false) {
                 return reply(CliAnswer::refuse(1, format!("{label}: REFUSED - {why}; no session was started")));
             }
@@ -1174,9 +1041,6 @@ fn start_seat(duty: &SeatsDuty, call: &Call<'_>, full_words: &[String], spec: St
     if let Some(why) = (!super::observations::is_remote_node(&record)).then(|| folder_gone(&cwd)).flatten() {
         return reply(CliAnswer::refuse(1, format!("{label}: REFUSED - {seat}: {why}; no session was started")));
     }
-    // The start reads a proxy seat's port from its config.yaml, so a config with no readable port (a first start, before it
-    // is rendered) is rendered before the start is built; one that reads is re-rendered only past every refusal below, so a
-    // refused start never rewrites a live proxy's config. A print writes nothing; a proxy run outside fleet is never rendered.
     let renders = !no_install && crate::proxy::renders_config(&record);
     let pre_rendered = !dry && renders && crate::proxytriple::start_port(&record).is_none();
     if pre_rendered {
@@ -1195,10 +1059,7 @@ fn start_seat(duty: &SeatsDuty, call: &Call<'_>, full_words: &[String], spec: St
         }
     }
     if dry {
-        let mut lines = match start.line(None) {
-            Ok(line) => vec![line],
-            Err(err) => return reply(CliAnswer::refuse(1, format!("{label}: {err}"))),
-        };
+        let mut lines = vec![start.line()];
         if mode != StartMode::Launch {
             lines.push(first_turn_plan(&start));
         }
@@ -1206,9 +1067,9 @@ fn start_seat(duty: &SeatsDuty, call: &Call<'_>, full_words: &[String], spec: St
         lines.extend(no_key.map(|why| format!("a real spawn now is refused: {why}")));
         return reply(CliAnswer::out(0, lines));
     }
-    // A start never runs beside the seat's own live process (12-08: `fleet seat launch` started a second neon while the first
-    // ran in another pane). `fleet seat relaunch` replaces a live seat; `fleet seat close` sets it down first.
-    let census = duty.walk_census();
+    // A start never runs beside the seat's own live process. `fleet seat relaunch` replaces a live seat; `fleet seat
+    // close` sets it down first.
+    let census = duty.seat_census(&seat);
     if crate::wake::relaunch::process_gone(&seat, &record, &census, &duty.proc_root) == crate::wake::relaunch::ProcessGone::Live {
         return reply(CliAnswer::refuse(1, format!("{label}: REFUSED - {seat} is already live (its process runs); `fleet seat relaunch {seat}` replaces it, `fleet seat close {seat} --because TEXT` sets it down. No session was started")));
     }
@@ -1217,14 +1078,11 @@ fn start_seat(duty: &SeatsDuty, call: &Call<'_>, full_words: &[String], spec: St
     if renders && !pre_rendered {
         if let Some(ensure) = &duty.proxy_ensure { if let Err(err) = ensure(&record) { return reply(CliAnswer::refuse(1, format!("{label}: REFUSED - proxy config: {err}; no session was started"))); } }
     }
-    // gen3 verbs.py `_start` (start, spawn, wake, resume) asks `_refusal`, whose proxy leg starts a down proxy; `launch` execs
-    // in the caller's own shell and asks none, so it starts no unit here either.
     if mode != StartMode::Launch {
         if let Some(why) = duty.proxy_refusal(&seat, &record) {
             return reply(CliAnswer::refuse(1, format!("fleet seat: refusing to {verb} {seat}: {why}")));
         }
     }
-    // The MCP launch projection, past every refusal and before the exec or the pane (gen3 `_launch` and `fleet launch`).
     let start = match project_mcp(duty, &seat, &record, start, !no_install) {
         Ok(start) => start,
         Err(err) => return reply(CliAnswer::refuse(1, format!("{label}: REFUSED - MCP preparation: {err}; no session was started"))),
@@ -1242,11 +1100,6 @@ fn start_seat(duty: &SeatsDuty, call: &Call<'_>, full_words: &[String], spec: St
         let notes: Vec<String> = duty.start_trust_warning(&seat, &record, &cwd).into_iter().collect();
         return json!({"lines": [], "notes": notes, "rc": 0, "exec": {"argv": start.argv, "env": start.exec_env(inherited_path), "cwd": start.cwd, "unset": start.exec_unset()}});
     }
-    // THE TREE THE SEAT STARTS IN IS NOT LEFT STALE UNNOTICED (gen3 f960b848cd5b: neon started
-    // 10,173 commits behind gen3 origin/main and ported gen5 code from 11-22 files). A tree a move
-    // cannot cost anything is fast-forwarded to its trunk here, on the real start path only; any
-    // other stale tree writes its counted row, and its first turn already carries the warning
-    // (crate::seattree). Never refuses: a stale tree still starts.
     match read_settings_map(&duty.global_dir) {
         Ok(smap) => { let _ = crate::seattree::at_start(&smap, &duty.global_dir, &seat, Path::new(&start.cwd)); }
         Err(why) => { let _ = crate::seattree::at_start_unread(&duty.global_dir, &seat, Path::new(&start.cwd), &why); }
@@ -1263,7 +1116,6 @@ fn start_seat(duty: &SeatsDuty, call: &Call<'_>, full_words: &[String], spec: St
     match host.start(&host_start) {
         Ok(handle) => {
             let landed = host.landed(&handle);
-            // task/13623 (c): refuse a start sitting at Claude Code's folder-trust dialog (leave pane/process up).
             if let Some(pattern) = crate::trustdialog::pattern(&DutyRecipeSettings { global: &duty.global_dir }) {
                 if host.tail(&handle, 200).is_ok_and(|tail| crate::trustdialog::shows_dialog(&tail, &pattern)) {
                     let home = record.get("config_home").and_then(Value::as_str).unwrap_or("(none)");
@@ -1308,13 +1160,6 @@ fn start_seat(duty: &SeatsDuty, call: &Call<'_>, full_words: &[String], spec: St
     }
 }
 
-/// A PANE SEAT'S CPU QUOTA (task/13587, gen3 `panequota.after_start` called after `register.put`):
-/// a family `seats.pane_cpu_quota_pct` names is capped on its pane's own scope as it starts, so no
-/// hand set-property follows a relaunch. After the pane is up, and it never fails the start: a
-/// quota that will not set is a line in the answer, never a failed start. The record passed has
-/// `session_pid`/`session_pid_identity` stripped: at this point they name the PREVIOUS generation
-/// (this front does not confirm the new process — the resident's census does), and the pane row's
-/// leader is the live pid the scope must be proven from.
 pub(super) fn pane_quota_line(duty: &SeatsDuty, record: &Map<String, Value>, seat: &str, handle: &str) -> Option<String> {
     let settings = DutyRecipeSettings { global: &duty.global_dir };
     let mut record = record.clone();
@@ -1352,8 +1197,6 @@ fn with_closed_session(rest: &crate::wake::rest::RestRecord, mut record: Map<Str
 
 
 impl SeatsDuty {
-    /// gen3 start_refusal's proxy leg for `seat` before any start: None to go on, Some(why) to refuse. The settings read
-    /// through the bound fold (duty 11's shipped catalog under the host override), else the raw settings file.
     pub(super) fn proxy_refusal(&self, seat: &str, record: &Map<String, Value>) -> Option<String> {
         let units = self.proxy_units.as_ref()?;
         let raw = if self.fact_settings.is_some() { None } else { read_settings_map(&self.global_dir).ok() };
@@ -1373,11 +1216,6 @@ impl SeatsDuty {
         crate::proxytriple::start_triple(seat, record, &setting, &crate::proxytriple::front_health)
     }
 
-    /// `fleet launch --seat S [--cwd DIR] [--model M] [--room R] [--role X] [--resume ID] [--print] [--dry-run]
-    /// [--no-install] [-- args]` (gen3 fleetd/seats/verbs.py `launch_spec`, its Rust port cli_launch.rs): gen3's argv law
-    /// (fleetd_infra::argv::verb_parse), then the in-place start `fleet seat launch` runs, refusing under `fleet launch`.
-    /// Duty 1 owns the verb (its ledger row names `01-front-router`); the record, the start and the exec spec are built here.
-    /// `--role` and `--from-launcher` are read and change nothing, as in gen3; `--no-install` skips the home preparation.
     pub fn launch(&self, call: &Call<'_>, words: &[String]) -> Result<Value, Refusal> {
         let _ = self.deny_gate()?;
         let usage = || CliAnswer::refuse(2, LAUNCH_SPEC_USAGE.into()).as_help(words).to_value();
@@ -1394,7 +1232,7 @@ impl SeatsDuty {
         let start_flags: BTreeMap<&str, &str> = ["--cwd", "--model", "--room", "--resume"].into_iter()
             .filter_map(|k| flags.get(k).and_then(Option::as_deref).map(|v| (k, v))).collect();
         let dry = flags.contains_key("--print") || flags.contains_key("--dry-run");
-        let spec = StartSpec { label: LAUNCH_LABEL, verb: "launch", seat: seat.clone(), flags: &start_flags, dry, no_install: flags.contains_key("--no-install"), tail, mode: StartMode::Launch };
+        let spec = StartSpec { label: LAUNCH_LABEL, verb: "launch", seat: seat.clone(), flags: &start_flags, dry, no_install: flags.contains_key("--no-install"), allow_standing_rest: false, tail, mode: StartMode::Launch };
         Ok(start_seat(self, call, words, spec))
     }
 
@@ -1412,10 +1250,6 @@ impl SeatsDuty {
         }
     }
 
-    /// What a Claude seat's start in `cwd` says when it will or may stop at Claude Code's folder-trust page (task/13832): the
-    /// words `fleet seat rehome` says for the same reading. Words only: the start goes on, and no trust is written for a
-    /// repository its home never trusted ([`Self::seed_for_start`]). The one reading every start door that says it shares
-    /// (start, spawn, resume, launch, `fleet launch`, and the autoswitch's relaunch).
     pub(super) fn start_trust_warning(&self, seat: &str, record: &Map<String, Value>, cwd: &Path) -> Option<String> {
         if !claude_harness(record) { return None; }
         let (home, minted) = self.seat_start_home(seat).ok().flatten()?;

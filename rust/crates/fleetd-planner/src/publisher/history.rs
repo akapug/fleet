@@ -1,17 +1,8 @@
-//! The producer's incremental reads (gen3 fleetd/pacefacts.py `Window` over fleetd/ledgerfile.py `Fold`, and
-//! fleetd/proxyusage.py `RequestIndex`): each byte of a history is read once, and a production costs what moved since the
-//! last one, never a whole history.
-//!
 //! A `Window` is one append-only history the producer paces from (the Codex budget history, the money history's Devin and
 //! Kimi rows, the pane host's history, the native usage history). Duty 5's clock hands the body the whole lines appended
 //! to it since its last run (`Input::Ledger`, `Ctx::deltas`), and the window keeps the rows newer than `retain_s` before
 //! the newest row it read, each cut to the fields the producer reads, and each account's newest row whatever its age. A
 //! replaced or cut file starts the window over.
-//!
-//! `Requests` is the proxy-usage ledger's request instants by provider (gen3 `RequestIndex`): too large to fold whole (1.8
-//! GB on 12-03) and appended on every request, so it is no clock input (gen3's stamp never watched it). A production asks
-//! it for its pace windows; a cold read, a replaced or shortened ledger or a wider window seeks by bisection to the window's
-//! start less `SEEK_SLACK_S`, and every later read takes only the bytes appended since.
 
 use fleetd_infra::tail::Delta;
 use serde::de::{Deserialize, Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
@@ -23,9 +14,7 @@ use std::io::{BufRead, Read, Seek, SeekFrom};
 use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 
-/// gen3 proxyusage `SEEK_SLACK_S`: how far before a window's start a cold read seeks.
 pub const SEEK_SLACK_S: f64 = 900.0;
-/// gen3 proxyusage `seek_offset_stream`'s grain and `_ts_after`'s probe.
 const SEEK_GRAIN: u64 = 65536;
 const SEEK_PROBE: usize = 64;
 
@@ -34,7 +23,6 @@ pub type Pick = fn(&Value) -> Option<(f64, String)>;
 /// A held row cut to the fields the producer reads.
 pub type Cut = fn(&Value) -> Value;
 
-/// One history's retained rows (gen3 `Window`).
 pub struct Window {
     pick: Pick,
     cut: Cut,
@@ -95,8 +83,6 @@ impl Window {
         }
     }
 
-    /// gen3 `Window.read`'s `stale + kept`: each account's newest row not among the retained ones, then the retained rows
-    /// in file order.
     pub fn rows(&self) -> Vec<Value> {
         let head = self.rows.front().map_or(u64::MAX, |r| r.0);
         let mut stale: Vec<&(u64, Value)> = self.last.values().filter(|(seq, _)| *seq < head).collect();
@@ -110,10 +96,6 @@ impl Window {
     }
 }
 
-/// The native usage history the creds probes append (gen3 fleetd/burnfold.py, `capacity.native_history`): the retained
-/// rows the Claude adapter paces from (a `Window` whose rows name no account, so it keeps none past its span, as burnfold's
-/// `rows` from `head`), and each read home's newest identity (`homes`: realpath -> (instant, the address it answered as,
-/// or None for none or two at one instant)). A row of another provider or naming no account leaves both as they were.
 pub struct Native {
     window: Window,
     homes: BTreeMap<String, (f64, Option<String>)>,
@@ -169,12 +151,10 @@ impl Native {
         }
     }
 
-    /// gen3 burnfold `recent`: the retained rows, in file order.
     pub fn rows(&self) -> Vec<Value> {
         self.window.rows()
     }
 
-    /// gen3 burnfold `home_identities`: {home realpath: the address its newest reading answered as, or None}.
     pub fn homes(&self) -> BTreeMap<String, Option<String>> {
         self.homes.iter().map(|(k, (_, a))| (k.clone(), a.clone())).collect()
     }
@@ -346,17 +326,17 @@ fn maybe_request_line(raw: &[u8]) -> bool {
     false
 }
 
-/// A raw line's `ts` (gen3 `_ts_after`'s probe).
 fn ts_of(raw: &[u8]) -> Option<f64> {
     let row: TsRow = serde_json::from_slice(raw).ok()?;
     row.ts.0
 }
 
-/// The proxy-usage ledger's request instants by provider (gen3 `RequestIndex`).
+type RequestKey = (Option<i64>, u64, u64, u64, i128);
+
 #[derive(Default)]
 pub struct Requests {
-    /// (dev, ino, size, mtime ns) when last read to `size`.
-    key: Option<(u64, u64, u64, i128)>,
+    /// (optional UTC day segment, dev, ino, size, mtime ns) when last read to `size`.
+    key: Option<RequestKey>,
     since: f64,
     /// A torn last line, kept until an append completes it.
     tail: Vec<u8>,
@@ -368,27 +348,23 @@ impl Requests {
         *self = Requests::default();
     }
 
-    fn update(&mut self, path: &Path, since: f64) -> std::io::Result<()> {
-        let mut file = fleetd_infra::fs::open_no_follow(path, std::fs::OpenOptions::new().read(true), true)?;
+    fn read_segment(
+        seg_path: &Path,
+        seg_day: Option<i64>,
+        since: f64,
+        start: u64,
+        mut pending: Vec<u8>,
+        added: &mut BTreeMap<String, Vec<f64>>,
+    ) -> std::io::Result<(RequestKey, Vec<u8>)> {
+        let mut file = fleetd_infra::fs::open_no_follow(seg_path, std::fs::OpenOptions::new().read(true), true)?;
         let meta = file.metadata()?;
         if !meta.is_file() {
             return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "proxy-usage ledger is not a regular file"));
         }
         let mtime_ns = i128::from(meta.mtime()) * 1_000_000_000 + i128::from(meta.mtime_nsec());
-        let key = (meta.dev(), meta.ino(), meta.size(), mtime_ns);
-        let reset = match self.key {
-            None => true,
-            Some(old) => since < self.since || (key.0, key.1) != (old.0, old.1) || key.2 < old.2 || (key.2 == old.2 && key != old),
-        };
-        let (start, mut pending): (u64, Vec<u8>) = if reset {
-            let at = fleetd_infra::tail::seek_since(&mut file, key.2, since - SEEK_SLACK_S, SEEK_GRAIN, SEEK_PROBE, ts_of)?;
-            (at, Vec::new())
-        } else {
-            (self.key.map_or(0, |k| k.2), std::mem::take(&mut self.tail))
-        };
-        let remaining = key.2.saturating_sub(start);
-        let mut added: BTreeMap<String, Vec<f64>> = BTreeMap::new();
-        let tail = if !reset && remaining == 0 {
+        let key = (seg_day, meta.dev(), meta.ino(), meta.size(), mtime_ns);
+        let remaining = key.3.saturating_sub(start);
+        let tail = if remaining == 0 {
             pending
         } else {
             // Streamed a line at a time: a cold read after the seek covers the widest window (a day of a busy ledger).
@@ -421,10 +397,85 @@ impl Requests {
             }
             raw
         };
-        let now_meta = std::fs::symlink_metadata(path)?;
-        if !now_meta.file_type().is_file() || (now_meta.dev(), now_meta.ino()) != (key.0, key.1) || now_meta.size() < key.2 {
+        let now_meta = std::fs::symlink_metadata(seg_path)?;
+        if !now_meta.file_type().is_file() || (now_meta.dev(), now_meta.ino()) != (key.1, key.2) || now_meta.size() < key.3 {
             return Err(std::io::Error::other("proxy-usage ledger changed during read"));
         }
+        Ok((key, tail))
+    }
+
+    fn update(&mut self, path: &Path, since: f64) -> std::io::Result<()> {
+        let segs = fleetd_infra::ledger_resume::segments(path)?;
+        if segs.is_empty() {
+            return Err(std::io::Error::new(std::io::ErrorKind::NotFound, "proxy-usage ledger absent"));
+        }
+        let mut added: BTreeMap<String, Vec<f64>> = BTreeMap::new();
+
+        // Try warm incremental resume on the segment we last read, then advance through any newer daily segments.
+        let mut resumed: Option<(RequestKey, Vec<u8>)> = None;
+        if let Some(old) = self.key {
+            if since >= self.since {
+                if let Some(idx) = segs.iter().position(|s| s.day == old.0) {
+                    let meta = std::fs::symlink_metadata(&segs[idx].path)?;
+                    if !meta.file_type().is_file() {
+                        return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "proxy-usage ledger is not a regular file"));
+                    }
+                    let mtime_ns = i128::from(meta.mtime()) * 1_000_000_000 + i128::from(meta.mtime_nsec());
+                    let cur_key = (segs[idx].day, meta.dev(), meta.ino(), meta.size(), mtime_ns);
+                    let same_append = (cur_key.1, cur_key.2) == (old.1, old.2)
+                        && cur_key.3 >= old.3
+                        && (cur_key.3 > old.3 || cur_key == old);
+                    if same_append {
+                        let (mut key, mut tail) = if cur_key == old && idx + 1 == segs.len() {
+                            (old, std::mem::take(&mut self.tail))
+                        } else {
+                            Self::read_segment(&segs[idx].path, segs[idx].day, since, old.3, std::mem::take(&mut self.tail), &mut added)?
+                        };
+                        for seg in &segs[idx + 1..] {
+                            let (next_key, next_tail) = Self::read_segment(&seg.path, seg.day, since, 0, Vec::new(), &mut added)?;
+                            key = next_key;
+                            tail = next_tail;
+                        }
+                        resumed = Some((key, tail));
+                    }
+                }
+            }
+        }
+
+        let (reset, (key, tail)) = if let Some(got) = resumed {
+            (false, got)
+        } else {
+            let seek_floor = since - SEEK_SLACK_S;
+            let floor_day = fleetd_infra::ledger_resume::utc_day(seek_floor);
+            let mut candidates: Vec<_> = segs.iter().filter(|s| s.day.is_none_or(|d| d >= floor_day)).collect();
+            if candidates.is_empty() {
+                if let Some(last) = segs.last() {
+                    candidates.push(last);
+                }
+            }
+            let mut last_key = None;
+            let mut last_tail = Vec::new();
+            for (i, seg) in candidates.iter().enumerate() {
+                let start = if i == 0 || seg.day.is_none() || seg.day == Some(floor_day) {
+                    let mut file = fleetd_infra::fs::open_no_follow(&seg.path, std::fs::OpenOptions::new().read(true), true)?;
+                    let meta = file.metadata()?;
+                    if !meta.is_file() {
+                        return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "proxy-usage ledger is not a regular file"));
+                    }
+                    fleetd_infra::tail::seek_since(&mut file, meta.size(), seek_floor, SEEK_GRAIN, SEEK_PROBE, ts_of)?
+                } else {
+                    0
+                };
+                let (k, t) = Self::read_segment(&seg.path, seg.day, since, start, Vec::new(), &mut added)?;
+                last_key = Some(k);
+                last_tail = t;
+            }
+            let Some(k) = last_key else {
+                return Err(std::io::Error::new(std::io::ErrorKind::NotFound, "proxy-usage ledger absent"));
+            };
+            (true, (k, last_tail))
+        };
+
         if reset {
             self.by_provider = BTreeMap::new();
         }
@@ -443,8 +494,6 @@ impl Requests {
         Ok(())
     }
 
-    /// gen3 `RequestIndex.windows`: {window seconds: {provider: requests in (now - window, now]}}, or why the ledger did not
-    /// read (UNKNOWN, never 0).
     pub fn windows(&mut self, path: &Path, now: f64, spans: &[u64]) -> Result<BTreeMap<u64, BTreeMap<String, usize>>, String> {
         let Some(widest) = spans.iter().copied().max() else { return Ok(BTreeMap::new()) };
         if let Err(e) = self.update(path, now - widest as f64) {

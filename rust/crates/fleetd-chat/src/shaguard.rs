@@ -1,7 +1,3 @@
-//! A padded short sha is refused at the post, and a 40-hex this checkout can't name is warned about (gen3
-//! fleetd/chatread/parts/shaguard.py `judge`). The resident starts no process: the client measures each 40-hex token in the
-//! caller's checkout (client/cmd/fleet/chatsha.go) and sends what it found as `client.shas`; a client that sends nothing
-//! measures nothing. Warn by default, refuse only what is proven, 40-hex only.
 
 use serde_json::Value;
 

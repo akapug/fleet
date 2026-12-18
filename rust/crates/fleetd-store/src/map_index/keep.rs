@@ -1,4 +1,4 @@
-//! The map index kept across a restart (ANDON 12-02).
+//! The map index kept across a restart.
 //!
 //! `map-warm` re-read every journal, doc, chat room and trunk log after each restart: 68% of a core for minutes on the
 //! live front, the map answering "index building" meanwhile. Each fold's word index is now written to
@@ -264,7 +264,7 @@ fn fingerprint() -> &'static [u8; 32] {
         let long = "x".repeat(WORD_CHARS + 7);
         for text in [
             "Zebrafish_9 ./path/to#frag:key@host+tag-x ÜBER naïve 12 a Ω",
-            "fleet map --regions; task/12030 \u{1F600} e.g. i.e x.y.z",
+            "fleet map --regions; task/22030 \u{1F600} e.g. i.e x.y.z",
             long.as_str(),
         ] {
             e.bytes(&words_blob_str(text));

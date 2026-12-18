@@ -1,18 +1,3 @@
-//! The friction ledger's rows a hook call writes with its answer (gen3 fleetd/hooks/judge.py:497-514 `body`,
-//! fleetd/hooks/friction.py:880-1000 `_record`/`record_gate`, and gen3's native `friction_record` commit op,
-//! rust/crates/fleetd-hooks/src/rungs/mod.rs:2380-2444): one row per outcome in `<global>/.state/friction.jsonl`, appended
-//! in one write before the answer leaves.
-//!
-//! - a gate event's refusal (PreToolUse `argv-guard`, Stop `stop-guard`): `<event>:<tool>:<rung>`, its `tool_use_id`
-//!   and, for a refusal that also composed missing lines, their `checks`; a rung whose harm gen3 names carries it as
-//!   `caught`;
-//! - every rung that could not tell (`<friction.bypass_prefix>cant-tell.<rung>`), on any event;
-//! - an allowed PreToolUse the rules rewrote (`<prefix>rewrite.<rung>`, kind `rewrite`);
-//! - each `friction_record` effect a rule asked for (an unsettled guard's count), which settlement owns.
-//!
-//! What the composer saw is [`Tally`], taken from the rules' answers ([`Tally::of`]); the seat is the caller's declared
-//! name, else the one seat the chat roster binds its session to. Fail-open: a row that cannot be written is lost, never
-//! the answer. FLOOR: gen3's keeper recut of the seat name (`home.keeper_or`) is not applied.
 
 use std::fs::{self, OpenOptions};
 use std::io::{ErrorKind, Read as _, Write as _};
@@ -30,9 +15,6 @@ use crate::effects::ValidatedEffect;
 use crate::host::{Fault, RuleAnswer, RuleVerdict};
 use crate::Event;
 
-/// `friction.CAUGHT`: the harm a refusal by the rung prevented, as gen3's screen (`whyscreen.why_text` at
-/// `friction.why_max_chars`) leaves it; this text is the ledger's own, so the screen's path and credential passes have
-/// nothing to take, and only its character filter and cap apply ([`screened`]).
 const CAUGHT: &[(&str, &str)] = &[(
     "hub-cost",
     "heavy or unbounded work starting on the machine every seat shares: a shape the cost book measured or the start \
@@ -41,7 +23,6 @@ const CAUGHT: &[(&str, &str)] = &[(
      cells and the scan bound",
 )];
 
-/// What one call's rules said that the ledger counts (gen3 judge `Verdict`'s rung, checks, through and rewrites).
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Tally {
     /// The rung that refused, or the missing lines' rung (`brief-lines` for several).
@@ -56,11 +37,12 @@ pub struct Tally {
     pub seat: Option<String>,
     /// `friction.bypass_prefix`.
     pub prefix: String,
+    /// The refusing rule's own name for the table cell that fired (a hub-cost refusal's cost-book or
+    /// start-table key), recorded on the row's `facts.cell` so a census groups refusals by shape.
+    pub cell: Option<String>,
 }
 
 impl Tally {
-    /// gen3 judge.decide's bookkeeping over the rules' answers in order: the first refusal stops it; `capacity` are the
-    /// rungs whose raise is a note, not a cant-tell (`judge.capacity_rungs`), mutating rungs never among them.
     pub fn of(answers: &[RuleAnswer], tool: Option<&str>, capacity: &[String], prefix: &str) -> Tally {
         let mut tally = Tally { prefix: prefix.to_string(), ..Tally::default() };
         let mut missing: Vec<(String, Vec<String>)> = Vec::new();
@@ -76,11 +58,12 @@ impl Tally {
         for answer in answers {
             let id = answer.id.as_str();
             match &answer.verdict {
-                RuleVerdict::Refuse { name, .. } => {
+                RuleVerdict::Refuse { name, cell, .. } => {
                     let rung = name.clone().filter(|n| !n.is_empty()).unwrap_or_else(|| id.to_string());
                     if !missing.is_empty() {
                         tally.checks = std::iter::once(rung.clone()).chain(checks(&missing)).collect();
                     }
+                    tally.cell = cell.clone().filter(|c| !c.is_empty());
                     tally.rung = Some(rung);
                     return tally;
                 }
@@ -125,13 +108,10 @@ impl Tally {
     }
 }
 
-/// `friction._token`: `[A-Za-z0-9][A-Za-z0-9._:-]{0,63}`.
+/// `friction._token`: `[A-Za-z0-9][A-Za-z0-9._:-]{0,63}` — THE definition lives in `fleetd_infra::friction`
+/// (the ledger fold `fleet friction` and the mood ask-row facts share); this re-export keeps every writer's call.
 pub fn token(v: &str) -> bool {
-    let b = v.as_bytes();
-    !b.is_empty()
-        && b.len() <= 64
-        && b[0].is_ascii_alphanumeric()
-        && b.iter().all(|c| c.is_ascii_alphanumeric() || b"._:-".contains(c))
+    fleetd_infra::friction::token(v)
 }
 
 fn tok(v: Option<&str>) -> PyJson {
@@ -196,9 +176,6 @@ fn try_append(global_dir: &Path, row: Row<'_>, at: f64) -> Result<(), String> {
     write_line(global_dir, &doc)
 }
 
-/// One row the git hooks' counter writes (gen3 `_record` as `command_record` and `_leased_skip` call it): the row's
-/// identity, then `rawcwd` (an absolute path), its safe `facts`, the lease's `hit` members and the screened `why`, in
-/// gen3's order.
 pub(crate) struct Counted<'a> {
     pub guard: &'a str,
     pub reason: Option<&'a str>,
@@ -266,10 +243,63 @@ fn row_from_effect<'a>(effect: &'a ValidatedEffect, seat: Option<&'a str>) -> Op
     })
 }
 
-/// Synchronously append one `friction_record` effect, failing closed on any I/O error (gen3 6fb0688a6854).
 pub(crate) fn try_append_effect(global_dir: &Path, effect: &ValidatedEffect, seat: Option<&str>, at: f64) -> Result<(), String> {
     let row = row_from_effect(effect, seat).ok_or("friction_record missing guard")?;
     try_append(global_dir, row, at)
+}
+
+// Only these labels may cross the ledger boundary, in either direction. Six arguments plus
+// a truncation marker fit the ledger's 64-byte token even for the longest labels.
+const PROGRAMS: &[&str] = &[
+    "awk", "bash", "cargo", "cat", "cd", "cp", "curl", "cv", "du", "fab", "find", "fleet", "git", "go", "grep",
+    "head", "jq", "ls", "make", "mv", "node", "npm", "pnpm", "ps", "pytest", "python", "python3", "rg",
+    "rm", "rsync", "rustc", "sed", "sh", "sort", "ssh", "tail", "tar", "wc", "xargs", "other",
+];
+const MAX_ARGS: usize = 6;
+
+/// A refusal is one observation, not one per pipeline stage. Skip a leading directory change;
+/// the first local command is a description of the request, not attribution to a specific stage.
+fn command_shape(text: &str) -> Option<String> {
+    use fleetd_infra::shell::{read_local_routes, ShellReadConfig};
+    if text.len() > 32 * 1024 {
+        return None;
+    }
+    let read = read_local_routes(text, ShellReadConfig::default()).ok()?;
+    let mut commands = read.commands.iter().filter(|c| !c.words.is_empty());
+    let first = commands.next()?;
+    let cmd = if first.program() == "cd" { commands.next().unwrap_or(first) } else { first };
+    let program = PROGRAMS.iter().copied().find(|&p| p == cmd.program()).unwrap_or("other");
+    let mut args = Vec::new();
+    for word in cmd.args().iter().take(MAX_ARGS) {
+        let text = word.text.as_str();
+        args.push(if word.dynamic {
+            "arg"
+        } else if text.starts_with('-') && text.contains('=') {
+            "option"
+        } else if text.starts_with('-') {
+            "flag"
+        } else if word.glob {
+            "glob"
+        } else if text.contains('/') {
+            "path"
+        } else {
+            "arg"
+        });
+    }
+    if cmd.args().len() > MAX_ARGS {
+        args.push("more");
+    } else if args.is_empty() {
+        args.push("none");
+    }
+    Some(format!("{program}:{}", args.join(".")))
+}
+
+/// A token alone is not safe: even a credential could pass that test.
+pub(crate) fn valid_shape(shape: &str) -> bool {
+    let Some((program, args)) = shape.split_once(':') else { return false };
+    PROGRAMS.contains(&program) && (args == "none" || args.split('.').enumerate().all(|(i, arg)| {
+        (i < MAX_ARGS && matches!(arg, "arg" | "flag" | "option" | "glob" | "path")) || (i == MAX_ARGS && arg == "more")
+    }))
 }
 
 /// A row's safe facts (`_record`): token texts, and `repeat` when it is a count of two or more.
@@ -277,7 +307,7 @@ fn safe_facts(facts: Option<&Map<String, Value>>) -> Vec<(String, PyJson)> {
     let mut out = Vec::new();
     for (k, v) in facts.into_iter().flatten() {
         match v {
-            Value::String(s) if token(s) => out.push((k.clone(), PyJson::str(s))),
+            Value::String(s) if k != "shape" && token(s) => out.push((k.clone(), PyJson::str(s))),
             Value::Number(n) if k == "repeat" && n.as_i64().is_some_and(|r| r >= 2) => out.push((k.clone(), PyJson::from(v))),
             _ => {}
         }
@@ -313,8 +343,18 @@ pub fn committed(global_dir: &Path, s: &Settlement, why_max_chars: usize) {
                     facts.push(("checks".to_string(), PyJson::str(&checks)));
                 }
             }
+            if let Some(cell) = t.cell.as_deref().and_then(|c| screened(c, why_max_chars)) {
+                facts.push(("cell".to_string(), PyJson::str(&cell)));
+            }
             if let Some(id) = text("tool_use_id").filter(|v| token(v)) {
                 facts.push(("tool_use_id".to_string(), PyJson::str(id)));
+            }
+            if s.event == Event::PreToolUse && matches!(tool, Some("Bash" | "Monitor")) {
+                if let Some(shape) = s.payload.get("tool_input").and_then(|input| input.get("command"))
+                    .and_then(Value::as_str).and_then(command_shape)
+                {
+                    facts.push(("shape".into(), PyJson::Str(shape)));
+                }
             }
             let caught = CAUGHT.iter().find(|(r, _)| r == rung).and_then(|(_, c)| screened(c, why_max_chars));
             append(global_dir, Row { guard, reason: Some(&reason), session, seat, kind: None, facts, caught }, s.at);
@@ -344,7 +384,6 @@ pub fn committed(global_dir: &Path, s: &Settlement, why_max_chars: usize) {
     }
 }
 
-/// Bounded first-line read that dates the live ledger without reading the whole file (`fe1d7032da59`).
 pub const FIRST_ROW_MAX: usize = 64 * 1024;
 /// Default retention window in days (`friction.retain_days`).
 pub const DEFAULT_RETAIN_DAYS: i64 = 29;
@@ -356,7 +395,6 @@ fn utc_day(epoch: i64) -> String {
     format!("{y:04}-{m:02}-{d:02}")
 }
 
-/// gen3 `calendar.timegm(time.strptime(day, "%Y-%m-%d"))` held to the written `YYYY-MM-DD` (`fleetd_infra::time::parse_date`).
 fn day_epoch(day: &str) -> Option<i64> {
     let (y, m, d) = fleetd_infra::time::parse_date(day)?;
     Some(fleetd_infra::time::days_from_civil(y, m, d) * 86_400)
@@ -372,7 +410,7 @@ fn first_day(dest: &Path) -> Option<String> {
     opts.read(true);
     let file = match open_no_follow(dest, &mut opts, true) {
         Ok(f) => f,
-        Err(_) => return None, // fail-open-allow: gen3 friction._first_day falls back to mtime on unreadable file
+        Err(_) => return None,
     };
     if !file.metadata().is_ok_and(|m| m.is_file()) {
         return None;

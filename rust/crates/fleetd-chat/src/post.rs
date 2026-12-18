@@ -16,16 +16,9 @@ pub struct PostOptions {
     pub origin: Option<String>,
     pub idem_key: Option<String>,
     pub ts_override: Option<String>,
-    /// A machine writer's own operation key (gen3 post.py machine_row `key`): the row's id is [`keyed_id`] of the sender
-    /// and this key, so a retry after a lost answer finds the row its first try wrote and writes nothing.
     pub row_key: Option<String>,
-    /// gen3 post.py machine_row `next`: the one command the inbox names as the reader's next step for the row
-    /// (chatread/inbox.py). Carried as the row's top-level `next` field.
     pub next: Option<String>,
-    /// gen3 post.py machine_row `tagged`: the sealed form a program wrote in the tagged form (tags.rs `sealed_of`);
-    /// the program is its own door, so the field must be the one the text's tags make.
     pub tagged: Option<serde_json::Value>,
-    /// gen3 post.py machine_row `ambient`: the row is a record, never a wake — carried as the row's `ambient` field.
     pub ambient: bool,
 }
 
@@ -59,14 +52,10 @@ pub fn make_row_id(room: &str, ts: &str, from: &str, text: &str) -> String {
     crypto::hex_encode(&crypto::blake3_hash(material.as_bytes()))[..12].to_string()
 }
 
-/// The row id a keyed machine row gets (gen3 post.py:1596-1599 `keyed_id`): the writer's label and its own operation key,
-/// hashed, in the shape of a minted id.
 pub fn keyed_id(who: &str, key: &str) -> String {
     crypto::sha256_hex(format!("machine_row\0{who}\0{key}").as_bytes())[..12].to_string()
 }
 
-/// Compare the payload-bearing fields of a retried keyed row (Gen3 `_KEYED_FIELDS` + `payload_for`).
-/// Retry timestamp, minted ID, and signature envelope are excluded.
 fn keyed_rows_match(prior: &ChatRow, candidate: &ChatRow) -> bool {
     prior.from == candidate.from
         && prior.text == candidate.text
@@ -84,6 +73,8 @@ fn keyed_rows_match(prior: &ChatRow, candidate: &ChatRow) -> bool {
         && prior.vref == candidate.vref
         && prior.origin == candidate.origin
         && prior.foreign == candidate.foreign
+        && prior.extra.get("meld_marker") == candidate.extra.get("meld_marker")
+        && prior.extra.get(crate::tags::FIELD) == candidate.extra.get(crate::tags::FIELD)
         && payload_for(prior) == payload_for(candidate)
 }
 
@@ -101,14 +92,17 @@ fn sync_room_data(path: &std::path::Path) -> Result<()> {
     Ok(())
 }
 
-/// Sign (outside lock), then under exclusive OS room lock: check idempotency (`KeyReused` on
-/// mismatch, fsync + return existing row on match), stamp `ksig.at`, and append durably.
-fn commit_row(
+/// Route (`restroute::stamp`: a row addressed to a resting seat gains its lead, or a DM lane's row is stamped for its
+/// lead's copy), sign (outside lock), then under exclusive OS room lock: check idempotency (`KeyReused` on mismatch,
+/// fsync + return existing row on match), stamp `ksig.at`, append durably, and write the lead's copy of a routed DM.
+pub(crate) fn commit_row(
     store: &ChatStore,
     resolved: &str,
     mut row: ChatRow,
     opts: &PostOptions,
 ) -> Result<ChatRow> {
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0.0, |d| d.as_secs_f64());
+    crate::restroute::stamp(store, resolved, &mut row, now);
     if let Some(ref seed) = opts.sign_seed {
         sign_row(&mut row, seed)?;
     }
@@ -117,8 +111,6 @@ fn commit_row(
     let room_path = store.room_path(resolved);
 
     if opts.row_key.is_some() || opts.idem_key.is_some() {
-        // gen3 post.py:1702-1712: check row_key and idem_key in one incremental span-index pass
-        // instead of re-reading the entire room file (twice when both keys are set).
         let wanted_id = opts.row_key.is_some().then_some(row.id.as_deref()).flatten();
         match crate::span_index::find_prior_for_commit_path(
             &room_path,
@@ -151,6 +143,11 @@ fn commit_row(
 
     store.append_row_locked(resolved, &mut row, opts.idem_key.is_some() || opts.row_key.is_some())?;
     drop(lock);
+    if let Ok(serde_json::Value::Object(stored)) = serde_json::to_value(&row) {
+        if let Some(Err(e)) = crate::restroute::deliver(store, resolved, &stored) {
+            eprintln!("chat: the copy of row {} for its resting addressee's lead was not written: {e}", row.id.as_deref().unwrap_or("?"));
+        }
+    }
     Ok(row)
 }
 
@@ -195,6 +192,51 @@ pub fn post(
         row.extra.insert("ambient".into(), serde_json::Value::Bool(true));
     }
 
+    commit_row(store, &resolved, row, opts)
+}
+
+fn post_with_meld_marker(
+    store: &ChatStore,
+    room: &str,
+    from: &str,
+    text: &str,
+    opts: &PostOptions,
+    meld_marker: Option<&str>,
+) -> Result<ChatRow> {
+    let from = from.trim();
+    if from.is_empty() {
+        return Err(ChatError::InvalidInput("sender `from` cannot be empty".into()));
+    }
+    if text.trim().is_empty() {
+        return Err(ChatError::InvalidInput("message `text` cannot be empty".into()));
+    }
+    let resolved = store.resolve_dm_target(room)?;
+    let ts = opts.ts_override.clone().unwrap_or_else(now_ts);
+    let mut row = ChatRow::new(&ts, from, text);
+    row.id = Some(match &opts.row_key {
+        Some(key) => keyed_id(from, key),
+        None => make_row_id(&resolved, &ts, from, text),
+    });
+    let mentions = extract_mentions(text);
+    if !mentions.is_empty() {
+        row.to = Some(mentions);
+    }
+    row.origin = opts.origin.clone();
+    row.idem_key = opts.idem_key.clone();
+    if let Some(next) = &opts.next {
+        row.extra
+            .insert("next".into(), serde_json::Value::String(next.clone()));
+    }
+    if let Some(tagged) = &opts.tagged {
+        row.extra.insert(crate::tags::FIELD.into(), tagged.clone());
+    }
+    if opts.ambient {
+        row.extra.insert("ambient".into(), serde_json::Value::Bool(true));
+    }
+    if let Some(marker) = meld_marker {
+        row.extra
+            .insert("meld_marker".into(), serde_json::Value::String(marker.to_owned()));
+    }
     commit_row(store, &resolved, row, opts)
 }
 
@@ -286,9 +328,6 @@ pub fn dm(
     Ok((resolved, row))
 }
 
-/// Post a machine subsystem row (`chat.machine_row`), keyed by the writer's operation `key` when it has one (gen3
-/// post.py machine_row `key`: the id is [`keyed_id`], a retry returns the first row).
-/// Refuses to write a `VERIFY`-class subsystem row unsigned.
 pub fn machine_row(
     store: &ChatStore,
     room: &str,
@@ -300,9 +339,6 @@ pub fn machine_row(
     machine_row_next(store, room, subsystem, text, machine_seed, key, None)
 }
 
-/// [`machine_row`] with gen3 post.py machine_row's `tagged` and `ambient`: `tagged` is the sealed form the text's own
-/// tags make (tags.rs `sealed_of`) — a sealed form that is not the one the text opens with writes nothing — and
-/// `ambient` marks the row a record that wakes no wait.
 #[allow(clippy::too_many_arguments)]
 pub fn machine_row_sealed(
     store: &ChatStore,
@@ -327,8 +363,36 @@ pub fn machine_row_sealed(
     post(store, room, subsystem, text, &opts)
 }
 
-/// [`machine_row`] with gen3 post.py machine_row's `next`: the one command the inbox names as the reader's next
-/// step for the row (chatread/inbox.py), carried as the row's top-level `next` field.
+#[allow(clippy::too_many_arguments)]
+pub fn machine_row_meld(
+    store: &ChatStore,
+    room: &str,
+    subsystem: &str,
+    text: &str,
+    machine_seed: Option<&[u8; 32]>,
+    key: Option<&str>,
+    meld_marker: Option<&str>,
+    tagged: Option<serde_json::Value>,
+) -> Result<ChatRow> {
+    if let Some(marker) = meld_marker {
+        if crate::postop::sealed_marker(text).as_deref() != Some(marker) {
+            return Err(ChatError::InvalidInput(
+                "machine_row: a meld marker is the one its row's text ends with".into(),
+            ));
+        }
+    }
+    if let Some(field) = &tagged {
+        if crate::tags::sealed_of(text).as_ref() != Some(field) {
+            return Err(ChatError::InvalidInput(
+                "machine_row: a sealed form is the one its text opens with".into(),
+            ));
+        }
+    }
+    let mut opts = machine_options(subsystem, machine_seed, key, None)?;
+    opts.tagged = tagged;
+    post_with_meld_marker(store, room, subsystem, text, &opts, meld_marker)
+}
+
 pub fn machine_row_next(
     store: &ChatStore,
     room: &str,
@@ -406,8 +470,6 @@ pub fn standup(
     post(store, room, from, &body, opts)
 }
 
-/// Owner click-to-react toggle (gen3 `post.py:owner_react`), written through the single canonical
-/// `ChatStore::append_row_locked` writer.
 pub fn owner_react(
     store: &ChatStore,
     room: &str,
@@ -554,6 +616,53 @@ mod failopen_hardening_tests {
         ));
         assert!(matches!(sync_room_data(&dir), Err(ChatError::Io(_))));
         assert!(sync_room_data(&real).is_ok());
+    }
+
+    #[test]
+    fn machine_row_meld_lands_valid_marker_and_refuses_mismatch() {
+        let scratch = Scratch::new("meld-marker");
+        let store = scratch.store();
+        let seed = crate::machinekey::ensure(&store.global_dir).unwrap();
+        let text = "[MELD e:1795441961] PROBLEM: task/22881 AUTO_TASK task/22881 [HOLD]";
+        let row = machine_row_meld(
+            &store,
+            "meld-12908",
+            "auto-meld",
+            text,
+            Some(&seed),
+            Some("auto-meld/meld-12908/invite/1/0"),
+            Some("HOLD"),
+            None,
+        )
+        .unwrap();
+        assert_eq!(row.extra.get("meld_marker").and_then(|v| v.as_str()), Some("HOLD"));
+        assert_eq!(row.from, "auto-meld");
+        assert!(matches!(
+            machine_row_meld(
+                &store,
+                "meld-12908b",
+                "auto-meld",
+                "[MELD e:1] no marker here",
+                Some(&seed),
+                Some("k1"),
+                Some("HOLD"),
+                None,
+            ),
+            Err(ChatError::InvalidInput(_))
+        ));
+        assert!(matches!(
+            machine_row_meld(
+                &store,
+                "meld-12908c",
+                "auto-meld",
+                "[MELD e:1] ends [HOLD]",
+                Some(&seed),
+                Some("k2"),
+                Some("YIELD"),
+                None,
+            ),
+            Err(ChatError::InvalidInput(_))
+        ));
     }
 }
 

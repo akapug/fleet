@@ -3,7 +3,7 @@
 This folder holds the Go code behind `fleet` and `fab`.
 
 - [client](client) is the command line. `client/cmd/fleet` becomes `fleetc`, the one program behind `fleet` and `fab`. `client/cmd/fabc` talks to the Fab server. [PROTOCOL.md](client/PROTOCOL.md) describes the messages between the command line and the servers.
-- `routes.json` and `routes-client.json`, at the root of the repository, say which command goes to which server.
+- `kept-client/routes.json` and `kept-client/routes-client.json` say which command goes to which server.
 - [fabclient](fabclient) and [cmd/fabclient](cmd/fabclient) are the part that sends Fab jobs.
 - [staging](staging) holds defaults for a test installation.
 

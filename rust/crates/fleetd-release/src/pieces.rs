@@ -1,7 +1,4 @@
 //! `fleet pieces`: uninstall any one piece of fleet, its settings with it, and put it back.
-//! Ports gen3 `fleetd/pieces.py` (759 lines) and `fleetd/piecekeys.py` (57 lines) onto Duty 7,
-//! writing settings through `fleetd_store::SettingsDuty` (`Product::set_key` / `revert_keys`)
-//! and storing estate records under `<global>/pieces/`.
 
 use fleetd_infra::argv::{self, Arity, FlagSpec, Grammar, NextValue, Positionals, Repeat, Terminator, UnknownOption, ValueForm};
 use fleetd_infra::crypto::{hex_encode, random_bytes};
@@ -830,7 +827,7 @@ mod tests {
     }
 
     #[test]
-    fn foundation_piece_refusal_names_gen5_release_door() {
+    fn foundation_piece_refusal_names_current_release_door() {
         let dir = std::env::temp_dir().join(format!("fleetd-pieces-found-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();

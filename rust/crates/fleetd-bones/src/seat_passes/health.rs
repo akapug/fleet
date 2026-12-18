@@ -137,9 +137,6 @@ fn health_rx() -> &'static HealthRegexes {
     })
 }
 
-/// task/13903: the tail's input box bottom edge is chrome, not the pane's state. When the tail ends at it, the row
-/// the loop found decides — never the edge itself — so a working seat whose pane ends `❯` then `────` is no longer
-/// paged frozen, while a pane that is only the edge still reads frozen.
 fn pane_status<'a>(lines: &[&'a str]) -> Option<&'a str> {
     let rx = health_rx();
     let edge_tail = lines.last().map(|l| l.trim().trim_matches('─').is_empty()).unwrap_or(false);
@@ -239,8 +236,7 @@ const KNOWN_ERROR_CLASSES: [&str; 8] = [
     "overloaded_error",
 ];
 
-/// `refusal_code` - the proxy's typed content-refusal code, or None. Only the `code=` token is read, so a ledger's
-/// clipped body still reads (proxygate.py:84-98). The fold engine reads it too (`fleetd-seats` re-exports this one).
+/// `refusal_code` - the proxy's typed content-refusal code, or None.
 pub fn refusal_code(text: &str) -> Option<String> {
     let at = text.find("PROVIDER-REFUSAL")?;
     let mut it = text[at..].split_whitespace();
@@ -258,7 +254,7 @@ pub fn refusal_code(text: &str) -> Option<String> {
     Some(if valid_refusal_code(&code) { code } else { "unknown".to_owned() })
 }
 
-/// `_CODE` - `[a-z0-9][a-z0-9_.-]{0,47}` over a whitespace-free token. proxygate.py:35.
+/// `_CODE` - `[a-z0-9][a-z0-9_.-]{0,47}` over a whitespace-free token.
 fn valid_refusal_code(code: &str) -> bool {
     let b = code.as_bytes();
     if b.is_empty() || b.len() > 48 {
@@ -412,17 +408,13 @@ pub struct FiringSensor {
     pub why: Option<String>,
     pub cause: Option<String>,
     pub remedy: Option<String>,
-    /// Every remedy the run names, in order (gen3 one `ApplyRemedy` decision per name). A content refusal names
-    /// both the fold and the cross-family reroute; `remedy` is gen3's single record word beside it.
     #[serde(default)]
     pub remedies: Vec<String>,
     pub wait_until: Option<f64>,
     pub source_session: Option<String>,
     pub last_ok_size: Option<i64>,
     pub fresh_s: Option<f64>,
-    /// The fold sensor's placement receipt, for the page's way back (gen3 `apply` keeps `receipt`).
     pub receipt: Option<Value>,
-    /// The hang sensor's screen, read once when its episode opened: the page carries it (gen3 209688a8).
     pub screen: Option<String>,
 }
 
@@ -441,8 +433,6 @@ pub struct RestedEntry {
     pub fresh_s: Option<f64>,
 }
 
-/// A seat the account switch left STUCK on a limit dialog (fleetd-planner autoswitch `dialog_stuck`, task/13793): its
-/// kind (`unconfirmed`, `reread-failed`, `second-dialog`), why, since when, and the owed pane binding.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct DialogDebt {
     pub kind: String,
@@ -457,8 +447,7 @@ pub struct DialogDebt {
 /// the switch already told the seat's lead.
 pub const DIALOG_SENSOR: &str = "dialog";
 
-/// The line that says no sensor fires. The replay reference arm (gen3 b719927e) predates the hang sensor and prints "three";
-/// its caller-facing wording is kept exactly though this port also reads hang (job_959d0a0838437d94806f47db).
+/// The line that says no sensor fires.
 pub const NONE_BROKEN: &str = "seat-health: no seat reads broken on any of its three sensors";
 
 /// Projection state for `seat-health` (`seathealth.py`).
@@ -592,7 +581,6 @@ impl SeatHealthState {
                     "  {seat:<20} {sensor:<10} since {}: {}{}",
                     clock_day_hm(r.since),
                     r.reading.as_deref().unwrap_or("?"),
-                    // More than one remedy owed is gen3's several ApplyRemedy decisions: named, never dropped.
                     if r.remedies.len() > 1 { format!(" [owed: {}]", r.remedies.join(", ")) } else { String::new() }
                 ));
             }
@@ -710,8 +698,6 @@ fn turn_error_snippet(reading: &str) -> &str {
     body.split_once("; ").map_or(body, |(head, _)| head)
 }
 
-/// Format the rescuer/lead page message for a broken seat sensor (gen3 `seathealth.page_text`). `screen` is the hang
-/// sensor's screen, read once when its episode opened.
 pub fn seathealth_page_text(
     seat: &str,
     sensor: &str,
@@ -921,10 +907,7 @@ mod tests {
         assert!(!msg.contains("pane will not take a turn"), "write page fell through to pane default: {msg}");
     }
 
-    /// TOOTH (task/13903, local-ai-claude 12-16 01:42Z): a working seat's pane tail is a spinner line, the composer
-    /// `❯`, then the input box's bottom edge — and the box edge is the last non-empty row, so `pane_status` fell
-    /// back to `lines.last()` and the seat paged as frozen with no prompt while it was taking turns. The edge is
-    /// chrome: the row the loop found (the composer) decides.
+    /// TOOTH: a working seat's pane tail is a spinner line, the composer `❯`, then the input box's bottom edge — and the box edge is the last non-empty row, so `pane_status` fell back to `lines.last()` and the seat paged as frozen with no prompt while it was taking turns.
     #[test]
     fn a_pane_ending_at_the_input_box_edge_is_judged_by_the_row_found_not_the_edge() {
         let spinner = "✻ Pondering… (4m 32s · ↓ 114.0k tokens)";

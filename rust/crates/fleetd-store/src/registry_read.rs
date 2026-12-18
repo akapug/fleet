@@ -1,15 +1,3 @@
-//! The canonical project registry's READ path: gen3 `fleetd/registryread.py`'s merge
-//! (`_checked_value`, stamped/legacy authority keys, `_apply_bindings`, `_merge_in_place`)
-//! and `fleetd/registry.py`'s two-source `Registry` (`_checked_registry`, `_load`,
-//! `_snapshot`'s source/location witness recheck, `records`, `authored_records`).
-//!
-//! Documents are `fleetd_infra::pyjson::PyJson`, so an object's key order is the file's,
-//! as gen3's dicts keep it. Sources are `<fleet_global>/registry.json` (the projection)
-//! and `<fab_global>/registry-authored.json` (the authored layer); both reads are the
-//! strict contract `pk.json_from_bytes(strict=True)` + `json.dumps(allow_nan=False)`:
-//! `pyjson::loads_strict` refuses a repeated key and a non-finite constant, exactly the
-//! pair of refusals gen3 ends in `RegistryUnknown`.
-//!
 //! The resident fold's cache is NOT ported: every call re-reads both sources and
 //! re-runs the merge, which is the answer `_snapshot` computes whenever its witnesses
 //! moved. What IS ported is the witness law: every physical location the merge
@@ -26,24 +14,17 @@ use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use fleetd_infra::pyjson::truthy_opt as truthy;
 
-/// `registry.DEFAULT_MAX_SOURCE_BYTES` (registry.py:22).
 const MAX_SOURCE_BYTES: u64 = 4 << 20;
-/// `_STAMP_SEP`, `_LEGACY_STAMP_SEP`, `_STAMP_HEX` (registryread.py:36-37).
 pub(crate) const STAMP_SEP: char = '/';
 pub(crate) const LEGACY_STAMP_SEP: char = '@';
 const STAMP_HEX: usize = 8;
-/// `REG_AUTHORED_FIELDS` (registryread.py:19-22).
 pub(crate) const AUTHORED_FIELDS: &[&str] = &[
     "edges", "notes", "aliases", "external", "retired", "adopt", "gate", "state", "residency",
     "team", "credhome", "successor",
 ];
-/// `REG_NEVER_MIGRATED` (registryread.py:23-24).
 pub(crate) const NEVER_MIGRATED: &[&str] = &["gate", "state", "residency", "team", "credhome"];
-/// `ARCHIVED_AUTHORED_KEY` (registryread.py:27).
 pub(crate) const ARCHIVED_AUTHORED_KEY: &str = "authored_fields";
 
-/// `RegistryUnknown` (registry.py:25): an unavailable authority sample is UNKNOWN,
-/// never an empty registry. The message is gen3's own where one is named.
 #[derive(Debug)]
 pub struct RegistryUnknown(pub String);
 
@@ -55,8 +36,6 @@ impl std::fmt::Display for RegistryUnknown {
 
 impl std::error::Error for RegistryUnknown {}
 
-// ---------------------------------------------------------------- PyJson object helpers
-// gen3's dict verbs the merge is written in, over PyJson's ordered pairs.
 
 type Pairs = Vec<(String, PyJson)>;
 
@@ -119,8 +98,7 @@ fn is_lower_hex(s: &str, len: usize) -> bool {
     s.len() == len && s.bytes().all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))
 }
 
-/// A document value as a route answer carries it. An integer keeps its digits while they fit a JSON number, exactly the
-/// value gen3's `json.dumps` writes back; past that its digits as a float, as gen3's own rule receives an over-wide one.
+/// A document value as a route answer carries it.
 pub fn to_json(v: &PyJson) -> serde_json::Value {
     use serde_json::Value;
     match v {
@@ -147,9 +125,6 @@ pub fn to_json(v: &PyJson) -> serde_json::Value {
 
 // ---------------------------------------------------------------- the population contract
 
-/// `name_is_malformed` (registryread.py:70-86): outside the registry's OWN
-/// project-name contract — not a string, empty, a dot name, or carrying a path
-/// separator. NOT a membership test.
 pub fn name_is_malformed(name: Option<&str>) -> bool {
     name.is_none_or(|n| n.is_empty() || matches!(n, "." | "..") || n.contains(['/', '\\']))
 }
@@ -167,33 +142,25 @@ pub fn key_is_malformed(key: &str) -> bool {
     name_is_malformed(Some(logical_name(key)))
 }
 
-/// `_stamped_head` (registryread.py:177-193): the name half of a stamp-shaped key,
-/// shape only — the tail must be exactly `_STAMP_HEX` lowercase hex digits.
 fn stamped_head(key: &str, sep: char) -> Option<&str> {
     let (head, tail) = key.rsplit_once(sep)?;
     (!head.is_empty() && is_lower_hex(tail, STAMP_HEX)).then_some(head)
 }
 
-/// `_qualified` / `_legacy_qualified` (registryread.py:135-162): `sha1((path or "").encode())[:8]`.
 pub(crate) fn stamped_key(name: &str, sep: char, path: Option<&str>) -> String {
     format!("{name}{sep}{}", &sha1_hex(path.unwrap_or("").as_bytes())[..STAMP_HEX])
 }
 
-/// `_stamp_keys` (registryread.py:165-174).
 fn stamp_keys(name: &str, path: Option<&str>) -> [String; 2] {
     [stamped_key(name, STAMP_SEP, path), stamped_key(name, LEGACY_STAMP_SEP, path)]
 }
 
-/// `_checked_value` (registryread.py:88-127): the population contract on a whole
-/// document, or Err with gen3's own sentence.
 pub(crate) fn checked_value(value: &PyJson) -> Result<(), String> {
     let projects = field_pairs(value, "projects")
         .ok_or_else(|| "registry project population is malformed".to_string())?;
     checked_projects(projects)
 }
 
-/// `_checked_value({"projects": projects})` for a caller holding the population
-/// itself — `checked_projects` (registryread.py:130-133) is that same contract.
 fn checked_projects(projects: &[(String, PyJson)]) -> Result<(), String> {
     for (name, rec) in projects {
         // name_is_malformed(_stamped_head(name) or name): the LOGICAL name a
@@ -229,9 +196,6 @@ fn checked_one(name: &str, rec: &PyJson) -> Result<(), String> {
 
 // ---------------------------------------------------------------- resolution witnesses
 
-/// One consulted path's location signature — `_location_signature`
-/// (registry.py:31-37): (dev, ino, mode, size, mtime_ns, ctime_ns), None when the
-/// path is not there.
 type Sig = (u64, u64, u32, u64, i64, i64);
 
 fn meta_sig(m: std::fs::Metadata) -> Sig {
@@ -242,9 +206,6 @@ fn location_sig(path: &Path) -> Option<Sig> {
     std::fs::metadata(path).ok().map(meta_sig)
 }
 
-/// The dependency table `_RESOLUTIONS` collects during a merge
-/// (registryread.py:38-58): every absolute path `_resolved` was asked about, with
-/// the signature it had THEN, so the caller can prove nothing moved underneath.
 #[derive(Default)]
 pub struct Resolutions {
     deps: BTreeMap<PathBuf, Option<Sig>>,
@@ -257,9 +218,6 @@ impl Resolutions {
     }
 }
 
-/// `_resolved` (registryread.py:44-58): a non-string or non-absolute path
-/// resolves to None WITHOUT a witness; an absolute one is stat'ed into the
-/// dependency table, then strict-resolved.
 fn resolved(path: &str, deps: &mut Resolutions) -> Option<String> {
     let p = Path::new(path);
     if !p.is_absolute() {
@@ -269,8 +227,6 @@ fn resolved(path: &str, deps: &mut Resolutions) -> Option<String> {
     p.canonicalize().ok().map(|c| c.to_string_lossy().into_owned())
 }
 
-/// `same_location` (registryread.py:61-67): equal spellings, else equal strict
-/// resolutions.
 pub(crate) fn same_location(one: Option<&str>, other: Option<&str>, deps: &mut Resolutions) -> bool {
     let (Some(one), Some(other)) = (one, other) else { return false };
     if one.is_empty() || other.is_empty() {
@@ -289,9 +245,6 @@ fn rstrip_sep(s: &str) -> &str {
 
 // ---------------------------------------------------------------- the authored-layer validators
 
-/// `_proven_legacy_stamps` (registryread.py:196-249): the decode table for the
-/// pre-`_STAMP_SEP` grammar, read RAW AND DEFENSIVE — never through the validators
-/// it feeds.
 pub(crate) fn proven_legacy_stamps(auth: &PyJson) -> BTreeMap<String, (String, String)> {
     let mut out = BTreeMap::new();
     let mut offer = |name: &str, path: Option<&str>| {
@@ -318,7 +271,6 @@ pub(crate) fn proven_legacy_stamps(auth: &PyJson) -> BTreeMap<String, (String, S
     out
 }
 
-/// `_same_authority_record` (registryread.py:252-275): content, never spelling.
 fn same_authority_record(first: &PyJson, second: &PyJson, deps: &mut Resolutions) -> bool {
     let (Some(p1), Some(p2)) = (pairs(first), pairs(second)) else { return false };
     if !same_location(field_str(first, "path"), field_str(second, "path"), deps) {
@@ -333,10 +285,6 @@ fn same_authority_record(first: &PyJson, second: &PyJson, deps: &mut Resolutions
     keys.into_iter().all(|field| first.get(field) == second.get(field))
 }
 
-/// `_authority_keys` (registryread.py:278-303): every key (name, path)'s record is
-/// filed under, in write-slot order. `path` is `rec.get("path")` — None is a real
-/// input: the stamp arms compute `_stamp("")` and `same_location` refuses them,
-/// leaving only a path-less plain entry able to match.
 fn authority_keys(
     entries: &PyJson,
     name: &str,
@@ -365,8 +313,6 @@ fn authority_keys(
     found
 }
 
-/// `_authority_key` (registryread.py:306-327): the ONE key, or Err naming both
-/// spellings when they record DIFFERENT declarations.
 fn authority_key(
     entries: &PyJson,
     name: &str,
@@ -393,9 +339,6 @@ fn authority_key(
     Ok(found.into_iter().next())
 }
 
-/// `authority_record` (registryread.py:330-344): (key, entry) for the record
-/// (name, path) owns, or (None, None). `auth.get("projects", {})` — an absent
-/// population is empty, a present non-dict is malformed.
 pub(crate) fn authority_record<'a>(
     auth: &'a PyJson,
     name: &str,
@@ -420,7 +363,6 @@ pub(crate) fn authority_record<'a>(
 
 // ---------------------------------------------------------------- forgotten / bindings / merge
 
-/// `_forgotten` (registryread.py:347-379).
 pub(crate) fn forgotten(auth: &PyJson) -> Result<(), String> {
     let Some(entries) = auth.get("forgotten_projects") else { return Ok(()) };
     let entries = pairs(entries).ok_or_else(|| "forgotten project population is malformed".to_string())?;
@@ -453,7 +395,6 @@ pub(crate) fn forgotten(auth: &PyJson) -> Result<(), String> {
     Ok(())
 }
 
-/// `_binding_record` (registryread.py:426-431).
 fn binding_record(name: &str, path: &str, rec: &PyJson) -> Result<(), String> {
     // os.path.normpath(path) == path: absolute, every segment after the root
     // non-empty and not "."/"..", no doubled separator, no trailing separator
@@ -471,7 +412,6 @@ fn binding_record(name: &str, path: &str, rec: &PyJson) -> Result<(), String> {
     checked_one(name, rec)
 }
 
-/// `_bindings` (registryread.py:382-423).
 pub(crate) fn bindings(auth: &PyJson) -> Result<(), String> {
     let Some(bindings) = auth.get("project_bindings") else { return Ok(()) };
     let bindings = pairs(bindings).ok_or_else(|| "project binding population is malformed".to_string())?;
@@ -527,7 +467,6 @@ pub(crate) fn bindings(auth: &PyJson) -> Result<(), String> {
     Ok(())
 }
 
-/// `_binding_reservations` (registryread.py:434-441).
 fn binding_reservations(bindings_val: &PyJson) -> Result<BTreeMap<String, String>, String> {
     let mut reserved: BTreeMap<String, String> = BTreeMap::new();
     for (name, binding) in pairs(bindings_val).into_iter().flatten() {
@@ -541,8 +480,6 @@ fn binding_reservations(bindings_val: &PyJson) -> Result<BTreeMap<String, String
     Ok(reserved)
 }
 
-/// `_apply_bindings` (registryread.py:444-524): authored authority wins over stale or
-/// missing projections, fail closed.
 pub(crate) fn apply_bindings(
     projects: &mut PyJson,
     auth: &PyJson,
@@ -678,8 +615,6 @@ pub(crate) fn apply_bindings(
     Ok(())
 }
 
-/// `_merge_in_place` (registryread.py:527-570): returns nothing; `reg` and `auth`
-/// are mutated in place exactly as gen3's are (auth gains `projects` when absent).
 pub(crate) fn merge_in_place(
     reg: &mut PyJson,
     auth: &mut PyJson,
@@ -812,8 +747,6 @@ pub(crate) fn merge_in_place(
     Ok(())
 }
 
-/// `merge` (registryread.py:573-581): the canonical strict merged view of a projection and an authored layer, each held to
-/// the population contract first and merged on private copies; neither argument changes.
 pub fn merge(reg: &PyJson, auth: &PyJson) -> Result<PyJson, String> {
     checked_value(reg)?;
     checked_value(auth)?;
@@ -822,16 +755,12 @@ pub fn merge(reg: &PyJson, auth: &PyJson) -> Result<PyJson, String> {
     Ok(reg)
 }
 
-/// `authority_record` (registryread.py:330-344) for a reader outside this crate: the authored entry the record (name, path)
-/// owns, or None; Err when two spellings of it record different declarations or the population is malformed.
 pub fn authored_entry<'a>(auth: &'a PyJson, name: &str, path: Option<&str>) -> Result<Option<&'a PyJson>, String> {
     authority_record(auth, name, path, &mut Resolutions::default()).map(|(_, entry)| entry)
 }
 
 // ---------------------------------------------------------------- the Registry reader
 
-/// `Registry` (registry.py:77-105): two explicit source paths, the strict read and
-/// the witness-checked merge. No cache: each `fold` is a fresh `_snapshot` answer.
 pub struct Registry {
     pub registry_path: PathBuf,
     pub authored_path: PathBuf,
@@ -847,7 +776,6 @@ fn unknown(kind: &str) -> RegistryUnknown {
 }
 
 impl Registry {
-    /// `Registry.__init__` path contract (registry.py:84-88): both paths absolute.
     pub fn new(registry_path: &Path, authored_path: &Path) -> Result<Self, String> {
         if !registry_path.is_absolute() || !authored_path.is_absolute() {
             return Err("registry paths must be explicit and absolute".to_string());
@@ -858,15 +786,12 @@ impl Registry {
         })
     }
 
-    /// `_source_signature` (registry.py:138-144): `_signature` is `os.stat` —
-    /// a source that is not there is UNKNOWN, not an absent layer.
     fn source_sig(&self, path: &Path) -> Result<Sig, RegistryUnknown> {
         std::fs::metadata(path)
             .map(meta_sig)
             .map_err(|e| unknown(py_error_name(&e)))
     }
 
-    /// `_checked_registry` (registry.py:107-133): a bounded strict authority read.
     fn checked_registry(&self, path: &Path) -> Result<PyJson, RegistryUnknown> {
         if !path.is_absolute() {
             return Err(RegistryUnknown("registry binding absent".to_string()));
@@ -891,8 +816,6 @@ impl Registry {
         Ok(value)
     }
 
-    /// `_load(strict=True, persist=False)` (registry.py:251-265): both layers read,
-    /// authored provenance kept before the in-memory merge.
     fn load(&self, deps: &mut Resolutions) -> Result<(Fold, PyJson), RegistryUnknown> {
         // `_checked_registry` errors are already `RegistryUnknown` sentences;
         // `_snapshot`'s except tuple does not re-wrap them.
@@ -904,9 +827,6 @@ impl Registry {
         Ok((Fold { projects }, auth_pre_merge))
     }
 
-    /// `_snapshot` (registry.py:148-180) minus the cache: both sources are
-    /// witnessed before AND after the merge, and every location the merge
-    /// resolved is re-stat'ed. Any movement is UNKNOWN, never a torn view.
     pub fn fold(&self) -> Result<Fold, RegistryUnknown> {
         let sources = [
             self.source_sig(&self.registry_path)?,
@@ -924,8 +844,6 @@ impl Registry {
         Ok(fold)
     }
 
-    /// `authored_records` (registry.py:212-225) over every registered project, sorted by key,
-    /// using pre-merge authored provenance inside a single witness window.
     pub fn authored_snapshot(&self) -> Result<Vec<(String, PyJson, Option<PyJson>)>, RegistryUnknown> {
         let sources = [
             self.source_sig(&self.registry_path)?,
@@ -959,9 +877,6 @@ impl Registry {
         Ok(out)
     }
 
-    /// `records` (registry.py:191-202): caller-owned copies of the requested keys
-    /// IN REQUEST ORDER (the dict comprehension's order); an absent key is
-    /// UNKNOWN, never an empty record.
     pub fn records(
         &self,
         keys: &[String],
@@ -978,8 +893,6 @@ impl Registry {
     }
 }
 
-/// The Python exception class name `_snapshot` would print for an `os.stat`
-/// failure — `type(exc).__name__` in registry.py:174.
 pub fn py_error_name(e: &std::io::Error) -> &'static str {
     match e.kind() {
         std::io::ErrorKind::NotFound => "FileNotFoundError",
@@ -988,9 +901,6 @@ pub fn py_error_name(e: &std::io::Error) -> &'static str {
     }
 }
 
-/// `pk.open_regular` (pk.py:477-503): open for reading, refusing anything but a
-/// regular file before a read can block. O_NONBLOCK is a no-op on a regular file. gen3's open follows a file link, as a
-/// front's state root carries registry.json: the file the link names is opened (fleetd_infra::fs::shared_target).
 fn open_regular(path: &Path) -> Result<File, std::io::Error> {
     let mut options = std::fs::OpenOptions::new();
     options.read(true);
@@ -1007,8 +917,6 @@ fn open_regular(path: &Path) -> Result<File, std::io::Error> {
 
 #[cfg(test)]
 mod front_link_tests {
-    //! gen3's registry.json reaches a front's state root as a file link (gen3 deploy.py `lay_front_state`), and gen3's
-    //! pk.open_regular is a plain open that follows it: the fold reads the registry the link names (neon, 26c618e057a6).
     use super::Registry;
     use std::fs;
 

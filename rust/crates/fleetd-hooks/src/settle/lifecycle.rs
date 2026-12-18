@@ -1,5 +1,3 @@
-//! Lifecycle settlement writers matching gen3's on-disk schemas:
-//! - `SubagentStop`: `deleg/.deleg_stopped.<sha256(sid)>.<sha256(agent)>` & `saecho/.echoed.<sha256(agent)>`
 
 use std::collections::BTreeMap;
 use std::fs::{self, OpenOptions};

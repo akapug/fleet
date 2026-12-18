@@ -1,12 +1,3 @@
-//! A small reader of a Python module's top level — the slice gen3 heal.py reads with `ast`
-//! (`_top_names`, `enclosing`, `imports_of`, `declared_owner`, `declared_subject`). It scans logical lines with a
-//! string/comment state machine rather than parsing: every construct it answers is a module-level statement shape
-//! (a `class`/`def` header, a `NAME = value` assignment, an `import`/`from` line), and a triple-quoted string's
-//! interior is never a statement. String literals are kept verbatim in the logical text (with `;` and newlines
-//! inside them blanked, so a docstring's `import os` or `def f` can never read as a statement) so a module-level
-//! `NAME = "literal"` still answers `declared_owner`/`declared_subject`. Where gen3 parses, a file that does not
-//! scan clean still answers what it can; gen3's `ast.parse` failure reads as "declares nothing", and an
-//! unparseable file here scans to the same empty answer for the literal questions.
 
 use std::collections::BTreeSet;
 
@@ -21,17 +12,13 @@ pub struct PyTop {
     pub names: BTreeSet<String>,
     /// Module-level `NAME = <string literal>` pairs, in source order (declared_owner/declared_subject read these).
     pub strings: Vec<(String, String)>,
-    /// `imports_of`: every dotted name an `import`/`from ... import` names, before the caller's `.py`/`__init__.py`
-    /// expansion (gen3 collects `a.b` then expands each to both paths).
     pub imports: BTreeSet<String>,
     /// Top-level `class`/`def` spans as (def line, name, end line inclusive), for `enclosing`.
     spans: Vec<(usize, String, usize)>,
 }
 
 impl PyTop {
-    /// Scan `source` once. Only column-0 statements answer the module-level questions (`_top_names`, `enclosing`,
-    /// `declared_owner`, `declared_subject`): gen3 reads `tree.body`, so a `def`/`NAME =`/`FLEET_TEST_*` inside a
-    /// function or class body is not a declaration. `imports_of` reads every level, as gen3's `ast.walk` does.
+    /// Scan `source` once.
     pub fn scan(source: &str) -> PyTop {
         let mut top = PyTop::default();
         let logical = logical_lines(source);
@@ -83,7 +70,6 @@ impl PyTop {
         top
     }
 
-    /// gen3 `enclosing`: the top-level class or function whose span holds `line` (1-based), or None.
     pub fn enclosing(&self, line: usize) -> Option<&str> {
         self.spans.iter().find(|(s, _, e)| *s <= line && line <= *e).map(|(_, n, _)| n.as_str())
     }
@@ -96,9 +82,6 @@ enum Str {
     Triple { quote: u8, raw: bool },
 }
 
-/// The source's logical lines as (first line number, text with comments dropped and string interiors kept but
-/// `;`/newlines inside literals blanked, whether the statement starts at column 0 — gen3's `tree.body` level).
-/// Bracket depth and trailing backslash join physical lines; a triple-quoted string joins them too.
 fn logical_lines(source: &str) -> Vec<(usize, String, bool)> {
     let mut out: Vec<(usize, String, bool)> = Vec::new();
     let mut cur = String::new();
@@ -281,8 +264,6 @@ fn eq_positions(seg: &str) -> Vec<usize> {
     eqs
 }
 
-/// Depth-0 `NAME =` targets of one statement segment (gen3 `ast.Assign` targets that are `ast.Name`; an AnnAssign's
-/// `x: int` segment is not a bare name and drops out the same way).
 fn assign_targets(seg: &str) -> Vec<String> {
     let eqs = eq_positions(seg);
     if eqs.is_empty() {
@@ -309,8 +290,6 @@ fn is_name(s: &str) -> bool {
     chars.all(|c| c.is_alphanumeric() || c == '_')
 }
 
-/// The string literal a statement's last `=` segment holds, unescaped; None for non-literals, bytes, f-strings and
-/// concatenations (each is not an `ast.Constant` str in gen3 either).
 fn string_literal(seg: &str) -> Option<String> {
     let eqs = eq_positions(seg);
     let value = seg[eqs.last()? + 1..].trim();
@@ -432,9 +411,6 @@ fn unescape(s: &str) -> String {
     out
 }
 
-/// `import a.b, c` / `from a.b import c, d` -> the dotted names gen3's `imports_of` collects (relative imports and
-/// `import` inside brackets are handled by the logical-line join; a `;`-separated `import` arrives as its own
-/// segment).
 fn import_names(seg: &str) -> Vec<String> {
     let seg = seg.trim();
     if let Some(rest) = seg.strip_prefix("import ") {
@@ -450,7 +426,7 @@ fn import_names(seg: &str) -> Vec<String> {
         let Some((module, names)) = rest.split_once(" import ") else { return Vec::new() };
         let module = module.trim();
         if module.is_empty() || module.starts_with('.') {
-            return Vec::new(); // gen3 `node.level`: relative imports name no repo path
+            return Vec::new();
         }
         let mut out = vec![module.to_string()];
         for part in names.split(',') {

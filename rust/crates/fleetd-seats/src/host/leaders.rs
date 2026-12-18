@@ -1,40 +1,10 @@
-//! Orca's pty leaders: the live pid that leads each pane's pty session (gen3 `fleetd/seats/hosts/orca.py:97-178`:
-//! `DAEMON_LOG`, `ROTATED`, `pty_leaders`, `_born`, `leader_of`). [`super::orca::Orca::list`] fills
-//! [`super::Pane::leader`] from here.
-//!
-//! WHICH LOG, AND HOW IT IS FOUND. Orca's terminal daemon logs to `<seats.orca_user_data>/logs/daemon.log` (a leading
-//! `~/` is the user home). Each pty it spawns is one `session-created` JSON line: `sessionId` is the pty's own id (the
-//! `ptyId` a `terminal list` row carries) and `pid` the process it started there, which leads the pty's session. Measured
-//! by gen3 11-14 on Orca 1.4.258 over 18 live seats: every seat process's session leader is the pid of exactly one such
-//! line. The ptyId survives a GUI restart and an orphan's reattach, where Orca reissues the handle and the tab.
-//!
-//! ROTATION. Orca rotates the log at 5 MiB to `daemon.log.1`, one generation kept (gen3 measured 11-25; the hub's
-//! rotated copy reads 5,242,769 bytes). A pty started before a rotation is named only in the rotated file (gen3 11-25
-//! 18:32Z: a hub started after a rotation left every row with no leader), so both files are read, and the newest line for
-//! a pty wins by its stamp, whichever file holds it. What a file named is kept after it rotates out of both names.
-//!
 //! BOUNDS. Never a whole read of a growing log: each file is followed by a cursor ([`fleetd_infra::tail::Tail`]), so a
 //! look costs a stat and the bytes appended since, at most `seats.orca_daemon_log_read_bytes` per file per look (the
 //! rest is read by the next look), whole lines only: a line still being written is read whole on the next look. A file
 //! replaced (a rotation) or cut short (a truncation) is read again from its start; the stamps keep the newest line.
 //!
-//! A NEW GENERATION IN THE OLD INODE. A cursor keyed by (dev, ino) alone reads a new generation that a filesystem handed
-//! the deleted one's inode, and that already grew past the held offset, from that offset: every line before it is lost
-//! (gen3 997ce11622, 12-02, which kept the reader and reshaped its fixture). So each cursor also keeps the file's whole
-//! first line (at most `seats.orca_daemon_log_read_bytes`, the bound a look reads to), and a file whose first line no
-//! longer matches is a new generation, read from its start. The whole line, never a fixed-width head: Orca's lines carry
-//! their stamp second today, but a fingerprint that depends on where a field sits would miss a new generation the day the
-//! order moves.
-//!
-//! STALENESS. A line names a pid that may since have exited and been reused. A pid leads its pty only while it is the
-//! same process: born (`/proc/<pid>/stat` start time plus `/proc/stat` btime) within `seats.orca_pty_start_slack_s`
-//! of the line's stamp (/proc's boot time is whole seconds; gen3 11-14: every live seat 0.88 s off, a reused pid hours).
-//!
 //! UNREADABLE IS UNKNOWN. A log that will not read adds nothing (the map keeps what earlier looks read), and a pid whose
 //! birth will not read leads nothing: the leader is `None`, never a guess.
-//!
-//! A LOG REACHED THROUGH A SYMLINK is read through it: gen3's `open(path, "rb")` follows the link, and so do both reads
-//! here, the tail's and the head's.
 
 use std::collections::{BTreeMap, HashMap};
 use std::io::{self, BufRead};
@@ -45,14 +15,9 @@ use fleetd_infra::tail::Tail;
 
 use crate::census::{ProcFs, RealProc};
 
-/// Where Orca's daemon logs, under its user-data dir (gen3 `DAEMON_LOG`, `orca.py:103`).
 pub const DAEMON_LOG: [&str; 2] = ["logs", "daemon.log"];
-/// The suffix Orca gives its log when it rotates it (gen3 `ROTATED`, `orca.py:105`).
 pub const ROTATED: &str = ".1";
-/// The event a line must name to be parsed at all (gen3 `_PTY_EVENT`, `orca.py:106`).
 const PTY_EVENT: &[u8] = b"\"session-created\"";
-/// /proc's clock ticks per second (USER_HZ): fixed at 100 by Linux's user ABI, which is what gen3's
-/// `os.sysconf("SC_CLK_TCK")` answers there (`orca.py:169`).
 const USER_HZ: f64 = 100.0;
 
 /// {ptyId: (pid, created epoch s)}.
@@ -146,11 +111,7 @@ impl Cursor {
     }
 }
 
-/// A file's first line, its newline included, read to at most `max` bytes (fewer when the file is shorter or has no
-/// newline that early). A symlink is followed on purpose: the tail read (`Tail::read`) and
-/// gen3's `open(path, "rb")` follow it, so a log reached through a link is still that log; a head that refused the link
-/// failed every look after the first and named nothing from that file. Anything else at the path is opened without
-/// following, as before.
+/// A file's first line, its newline included, read to at most `max` bytes (fewer when the file is shorter or has no newline that early).
 fn head_of(path: &Path, max: u64) -> io::Result<Vec<u8>> {
     use std::io::Read;
     let linked = match std::fs::symlink_metadata(path) {
@@ -162,7 +123,6 @@ fn head_of(path: &Path, max: u64) -> io::Result<Vec<u8>> {
         if !std::fs::metadata(path)?.is_file() {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, format!("{}: not a regular file", path.display())));
         }
-        // fail-open-allow: a symlink is followed on purpose, as the tail read and gen3 follow it; this open's error is carried.
         std::fs::File::open(path)?
     } else {
         fleetd_infra::fs::open_no_follow(path, std::fs::OpenOptions::new().read(true), true)?
@@ -191,11 +151,6 @@ pub const LEADERS_MAX_DEFAULT: usize = 4096;
 /// `seats.orca_leaders_max` as the last look read it, for the census (0 until a look).
 static LEADERS_MAX: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
-/// gen3 `pty_leaders` (`orca.py:111-157`): {ptyId: (pid, created epoch s)} from Orca's daemon log and its rotated copy,
-/// the newest `session-created` line per pty, each file read past its cursor, at most `max_bytes` of it per look. At most
-/// `keep` ptys are held per log (`seats.orca_leaders_max`): past it the ptys created longest ago go first. gen3 kept
-/// every pty a file ever named (12-07 heap census: never pruned); a pty created before thousands of later ones has long
-/// lost its process, and one that has not reads its leader as UNKNOWN, never a guess.
 pub fn pty_leaders(log: &Path, max_bytes: u64, keep: usize) -> Leaders {
     LEADERS_MAX.store(keep, std::sync::atomic::Ordering::Relaxed);
     let one = {
@@ -209,7 +164,6 @@ pub fn pty_leaders(log: &Path, max_bytes: u64, keep: usize) -> Leaders {
     let mut guard = one.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
     let held = &mut *guard;
     for cursor in [&mut held.rotated, &mut held.live] {
-        // An unreadable file adds nothing this look (gen3 `except OSError: continue`); the map keeps what it had.
         let bytes = match cursor.read(max_bytes) {
             Ok(bytes) => bytes,
             Err(_) => continue,
@@ -245,8 +199,6 @@ fn keep_newest(map: &mut Leaders, keep: usize) {
     }
 }
 
-/// One `session-created` line as (ptyId, pid, stamp), or `None` for any other line or a shape that moved (gen3
-/// `orca.py:141-153`: a non-empty string `sessionId`, a positive JSON integer `pid`, a `ts` stamp).
 fn created(line: &[u8]) -> Option<(String, i64, f64)> {
     if !line.windows(PTY_EVENT.len()).any(|w| w == PTY_EVENT) {
         return None;
@@ -262,9 +214,6 @@ fn created(line: &[u8]) -> Option<(String, i64, f64)> {
     Some((pty.to_owned(), pid, at))
 }
 
-/// `2026-11-14T19:58:20.649Z` as gen3 reads it (`orca.py:144-146`): `whole, _, frac = stamp.rstrip("Z").partition(".")`, then
-/// `calendar.timegm(time.strptime(whole, "%Y-%m-%dT%H:%M:%S")) + float("0." + (frac or "0"))`
-/// ([`fleetd_infra::time::strptime_epoch`]), or `None` where that raises. The fraction is ASCII digits only.
 pub fn parse_stamp(stamp: &str) -> Option<f64> {
     let stamp = stamp.strip_suffix('Z').unwrap_or(stamp);
     let (whole, frac) = stamp.split_once('.').unwrap_or((stamp, ""));
@@ -285,9 +234,16 @@ pub(super) fn read_time_at_start(pid: i64, proc_root: &Path) -> bool {
     matches!((born, read), (Some(born), Some(read)) if (read.as_secs_f64() - born).abs() <= 1.0 + 1.0 / USER_HZ)
 }
 
-/// The epoch second `pid` started, from `<proc_root>/<pid>/stat` and pre-read `<proc_root>/stat`'s btime (gen3 `_born`,
-/// `orca.py:160-169`), or `None` when either will not read.
 fn born_with_boot(pid: i64, proc_root: &Path, boot: Option<f64>) -> Option<f64> {
+    #[cfg(target_os = "macos")]
+    if proc_root == Path::new("/proc") {
+        let _ = boot;
+        let pid_u32 = u32::try_from(pid).ok()?;
+        return fleetd_infra::proc::macos_bsdinfo(pid_u32)
+            .ok()
+            .flatten()
+            .map(|info| info.start_epoch_secs());
+    }
     let boot = boot?;
     let pid = i32::try_from(pid).ok()?;
     let raw = match (RealProc { root: proc_root.to_path_buf() }).file(pid, "stat") {
@@ -312,6 +268,9 @@ pub fn boot_time_of(proc_root: &Path) -> Option<f64> {
         if let Some(&b) = REAL_BOOT.get() {
             return Some(b);
         }
+        #[cfg(target_os = "macos")]
+        let b = fleetd_infra::proc::host_boot_epoch()?;
+        #[cfg(not(target_os = "macos"))]
         let b = boot_time(proc_root).ok()?;
         let _ = REAL_BOOT.set(b);
         return Some(b);
@@ -337,9 +296,6 @@ fn boot_time(proc_root: &Path) -> io::Result<f64> {
     Err(io::Error::new(io::ErrorKind::InvalidData, format!("{}: no btime line", path.display())))
 }
 
-/// gen3 `leader_of` (`orca.py:172-178`): the live pid that leads this pty's session, or `None`: the daemon's own record
-/// of the pid it started there, and that pid still the same process (born within `slack_s` of the record), using a
-/// pre-read `boot` timestamp from [`boot_time_of`] so `Orca::list` does not re-read `/proc/stat` once per terminal.
 pub fn leader_of(pty: &str, leaders: &Leaders, slack_s: f64, proc_root: &Path, boot: Option<f64>) -> Option<i64> {
     let (pid, at) = *leaders.get(pty)?;
     let born = born_with_boot(pid, proc_root, boot)?;
@@ -378,8 +334,7 @@ pub(crate) fn census() -> Vec<fleetd_infra::heap::Reading> {
 mod tests {
     use super::*;
 
-    /// 12-07 heap census: the pty map kept every pty a log ever named. Past `seats.orca_leaders_max` the ptys created
-    /// longest ago go first, ties by id, to exactly the bound.
+    /// Past `seats.orca_leaders_max` the ptys created longest ago go first, ties by id, to exactly the bound.
     #[test]
     fn the_pty_map_keeps_the_newest_ptys_to_its_bound() {
         let mut map: Leaders = (0..10).map(|i| (format!("p{i}"), (100 + i as i64, i as f64))).collect();

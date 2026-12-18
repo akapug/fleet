@@ -12,10 +12,10 @@ drain_note.ts
 fable_spawn.ts
 file_write.ts
 force_push.ts
-gen3_fence.ts
 host.d.ts
 hub_cost.ts
 hub_load_guard.ts
+image_read.ts
 interrupt_note.ts
 lead_hand.ts
 max_command_chars.ts
@@ -27,6 +27,8 @@ owner_door.ts
 pane_typing.ts
 pkill_pattern.ts
 plan_pace.ts
+post_guard.ts
+prior_fence.ts
 public_push.ts
 quote_check.ts
 record.ts

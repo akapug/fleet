@@ -1,5 +1,3 @@
-//! Gen5 Duty 11 (`fleetd-store`): typed knowledge store, stat-keyed JIT prompt resolver,
-//! 200-token frontier prose budgeter, 4-layer typed settings engine, and events/replica feed.
 
 // Shipped code forbids unsafe; the unit tests deny it, so the memory teeth's counting allocator (fleetd-infra
 // tests/support/teeth.rs, `#[allow(unsafe_code)]` on its one impl) can be their allocator.
@@ -52,6 +50,8 @@ pub mod store_verbs;
 pub fn heap_census() -> Vec<fleetd_infra::heap::Reading> {
     let mut out = store_jit::census();
     out.extend(settings::products::census());
+    out.extend(settings_ops::census());
+    out.extend(store_model::census());
     out.extend(store_whispers::census());
     out
 }
@@ -62,15 +62,13 @@ pub use map_duty::MapDuty;
 pub use settings::SettingsDuty;
 pub use store_cmd_write::dry_check;
 pub use store_command::ResolveDuty;
+pub use store_scope::scope_table;
 pub mod time;
 
 use crate::settings_catalog::SettingsCatalog;
 use crate::settings_ops::SettingsEngine;
 use std::path::{Path, PathBuf};
 
-/// The registry lens a hook turns a payload's cwd into a project through: gen3 fleetd/hooks/prompt.py:31
-/// (`project = project_for_cwd(cwd)`) scopes the turn's store read by it, never by a project the payload names.
-/// A read caller fails open to no project as gen3's does (registry.py:95-98; `store_scope`'s policy).
 pub struct ProjectLens(store_scope::RegistryLens);
 
 impl ProjectLens {
@@ -79,7 +77,6 @@ impl ProjectLens {
         Self(store_scope::RegistryLens::new(state_root))
     }
 
-    /// The registered project `cwd` is in, or None (unscoped; an unusable cwd reads as gen3's None).
     pub fn project_for_cwd(&self, cwd: &str) -> Option<String> {
         self.0.project_for_cwd(cwd).ok().flatten()
     }

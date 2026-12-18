@@ -1,24 +1,17 @@
-//! A conflict in a file the DESTINATION declares append-only is joined, not handed back to a seat (gen3 land/derivedmerge.py,
-//! c2ec3b06262b and fe2c4d8964d7, itself gen5 scripts/land's append_merge and merge_jsonl; 732d3d932f60's project read).
-//!
 //! The destination's `.gitattributes` declares the files, read at the destination's commit (`git check-attr --source`),
 //! never the lane's, so a lane cannot declare its own conflict away:
 //!   * `land-append`: both sides hold the base's exact bytes as a prefix and end in a newline (pure appends of whole lines):
-//!     base + main's suffix + the lane's suffix. An edit or a delete on either side stays a conflict.
+//!   base + main's suffix + the lane's suffix. An edit or a delete on either side stays a conflict.
 //!   * `merge=jsonl-keyed jsonl-key=FIELD`: one JSON row a line, each named by its FIELD (a non-empty string, once a side).
-//!     A row changed on one side takes that side's bytes, one deleted on one side and untouched on the other stays
-//!     deleted, base order is kept, then main's new rows, then the lane's. A key changed differently on both sides is a
-//!     conflict naming the file and the key.
+//!   A row changed on one side takes that side's bytes, one deleted on one side and untouched on the other stays
+//!   deleted, base order is kept, then main's new rows, then the lane's. A key changed differently on both sides is a
+//!   conflict naming the file and the key.
 //!
 //! FAIL CLOSED, SCOPED TO THE DESTINATION: the join runs only for a repository whose registered projects set
 //! `land.append_join` true (`<fab home>/<project>/settings.json`, PROJECT scope; a host value never opts a repository in).
 //! Every conflicted path must be declared and resolve; one undeclared path, a missing side or a clash leaves the merge a
 //! conflict. Nothing here touches a worktree, index or ref: the resolved tree is built in a scratch index, and the caller
 //! writes `files` into its own merge.
-//!
-//! Also carries gen3 ac626bbea937's `land.main_first` (trunk-first merge commits) and `land.regen_cmd` (regeneration of
-//! `.gitattributes`-marked `land-regen` files inside the merge using pinned `land.gate_tools_sha` tools, with exit 17
-//! refusing the land).
 
 use super::super::door::merge::{MergeOutcome, MergePolicy, MergeRule, Sides};
 use super::super::git::{self, is_oid};
@@ -28,15 +21,11 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-/// gen3 derivedmerge.py KEY: the per-project switch.
 pub const KEY: &str = "land.append_join";
-/// gen3 lander.py MAIN_FIRST_KEY: per-project trunk-first merge shape.
 pub const MAIN_FIRST_KEY: &str = "land.main_first";
-/// gen3 derivedmerge.py KEY_REGEN / KEY_REGEN_INPUT / REGEN_REFUSED.
 pub const REGEN_KEY: &str = "land.regen_cmd";
 pub const REGEN_INPUT_KEY: &str = "land.regen_input";
 pub const REGEN_REFUSED: i32 = 17;
-/// gen3 derivedmerge.py APPEND_ATTR, MERGE_ATTR, KEYED_DRIVER, KEY_ATTR, REGEN_ATTR, PIN_ATTR.
 const APPEND_ATTR: &str = "land-append";
 const MERGE_ATTR: &str = "merge";
 const KEYED_DRIVER: &str = "jsonl-keyed";
@@ -44,7 +33,6 @@ const KEY_ATTR: &str = "jsonl-key";
 const REGEN_ATTR: &str = "land-regen";
 const PIN_ATTR: &str = "land-regen-pin";
 
-/// Per-project regeneration policy (gen3 derivedmerge.py `regen_policy`).
 #[derive(Clone, Debug)]
 pub struct RegenPolicy {
     pub command: String,
@@ -55,7 +43,6 @@ pub struct RegenPolicy {
     pub project: String,
 }
 
-/// Outcome of one regeneration job run (gen3 derivedmerge.py `_fab_regen`).
 #[derive(Clone, Debug)]
 pub struct RegenRun {
     pub rc: Option<i32>,
@@ -73,7 +60,6 @@ pub(super) enum RegenOutcome {
     Unknown(String),
 }
 
-/// gen3 derivedmerge.py's states: only Ok authorizes anything.
 #[derive(Debug)]
 pub enum Joined {
     /// The resolved merge tree, the detail said on compose, and each joined file's bytes (None: the merge was clean).
@@ -88,7 +74,6 @@ pub enum Joined {
     Off,
 }
 
-/// A clash the rule does not join (gen3 derivedmerge.Conflict).
 struct Conflict(String);
 
 struct DoorResolved {
@@ -99,7 +84,6 @@ fn ends_whole(data: &[u8]) -> bool {
     data.is_empty() || data.ends_with(b"\n")
 }
 
-/// gen3 append_join: base + main's suffix + the lane's suffix, when both sides only appended whole lines to `base`.
 fn append_join(base: &[u8], main: &[u8], lane: &[u8]) -> Result<Vec<u8>, Conflict> {
     if !(ends_whole(base) && ends_whole(main) && ends_whole(lane)) {
         return Err(Conflict("a side does not end in a newline, so its appends are not whole lines".into()));
@@ -114,7 +98,6 @@ fn quoted(s: &str) -> String {
     serde_json::to_string(s).unwrap_or_else(|_| format!("{s:?}"))
 }
 
-/// gen3 _rows: [(key, line)] of one side's rows in order; a blank line is skipped.
 fn rows<'a>(data: &'a [u8], key: &str, side: &str) -> Result<Vec<(String, &'a [u8])>, Conflict> {
     let mut out = Vec::new();
     let mut seen = BTreeSet::new();
@@ -135,7 +118,6 @@ fn rows<'a>(data: &'a [u8], key: &str, side: &str) -> Result<Vec<(String, &'a [u
     Ok(out)
 }
 
-/// gen3 keyed_join: the rows merged row by row on `key`: base order, then main's new rows, then the lane's.
 fn keyed_join(base: &[u8], main: &[u8], lane: &[u8], key: &str) -> Result<Vec<u8>, Conflict> {
     let (o, a, b) = (rows(base, key, "base")?, rows(main, key, "main")?, rows(lane, key, "lane")?);
     let (om, am, bm): (BTreeMap<_, _>, BTreeMap<_, _>, BTreeMap<_, _>) =
@@ -184,7 +166,6 @@ fn keyed_join(base: &[u8], main: &[u8], lane: &[u8], key: &str) -> Result<Vec<u8
     Ok(out.iter().flat_map(|line| line.iter().copied().chain(*b"\n")).collect())
 }
 
-/// The join a destination declares for one path (gen3 rule_of + door/merge unification).
 enum Rule {
     Keyed(String),
     Append,
@@ -249,7 +230,6 @@ fn pin_value(data: &[u8], key: &str) -> String {
     String::new()
 }
 
-/// Stand-in for a conflicted `land-regen` file until `regenerate` rewrites it (gen3 derivedmerge.py `placeholder`).
 fn placeholder(base: &[u8], main: &[u8], lane: &[u8], pin: Option<&str>) -> Result<Vec<u8>, Conflict> {
     if let Some(pin) = pin {
         let (b, o, t) = (pin_value(base, pin), pin_value(main, pin), pin_value(lane, pin));
@@ -263,8 +243,6 @@ fn placeholder(base: &[u8], main: &[u8], lane: &[u8], pin: Option<&str>) -> Resu
     Ok(main.to_vec())
 }
 
-/// Generalized per-project setting reader (gen3 `landtrunk.projects_of`): returns `{project: value}` for every
-/// registered project matching `where_`'s repository whose settings file sets `key`.
 pub(super) fn projects_of_any(
     fleet_home: &Path,
     fab_home: &Path,
@@ -295,7 +273,6 @@ pub(super) fn projects_of_any(
     Ok(out)
 }
 
-/// gen3 landtrunk.projects_of for boolean keys (`land.append_join`).
 pub fn projects_of(
     fleet_home: &Path,
     fab_home: &Path,
@@ -309,9 +286,6 @@ pub fn projects_of(
 
 /// A JSON object file, {} when absent; Err when it does not read as one.
 fn read_doc(path: &Path) -> Result<serde_json::Map<String, Value>, String> {
-    // A registry or settings file that does not read turns the join off, and the conflict is refused as git's (gen3
-    // derivedmerge.enabled reads these files raw the same way).
-    // fail-open-allow: fails closed, not open: an unreadable file joins nothing.
     match std::fs::read(path) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Default::default()),
         Err(e) => Err(format!("{}: {e}", path.display())),
@@ -323,15 +297,12 @@ fn read_doc(path: &Path) -> Result<serde_json::Map<String, Value>, String> {
 }
 
 impl Lander {
-    /// gen3 _common_dir: the repository a path belongs to, by its git common dir, else None.
     fn common_dir(&self, path: &Path) -> Option<PathBuf> {
         let ran = git::run(path, &["rev-parse", "--path-format=absolute", "--git-common-dir"], self.settings().git_timeout, &[]);
         let dir = git::py_strip(&ran.out);
         (ran.ok() && !dir.is_empty()).then(|| realpath(Path::new(dir)))
     }
 
-    /// gen3 derivedmerge.enabled: on only when some project of this repository sets the key and every one that names it
-    /// says true; a registry or settings file that does not read is off (fail closed: the conflict is refused as git's).
     fn append_join_on(&self, where_: &Path) -> bool {
         match projects_of(&self.fleet_home, &self.fab_home, where_, KEY, &mut |p| self.common_dir(p)) {
             Ok(named) => !named.is_empty() && named.values().all(|v| v == &Value::Bool(true)),
@@ -423,8 +394,6 @@ impl Lander {
         Ok(DoorResolved { data })
     }
 
-    /// gen3 derivedmerge.join: the merge of `main` (the destination side) and `lane` with every conflict in a declared file
-    /// joined.
     pub(super) fn derived_join(&self, where_: &Path, main: &str, lane: &str) -> Joined {
         if !self.append_join_on(where_) {
             return Joined::Off;
@@ -484,7 +453,7 @@ impl Lander {
             }
         }
         let regen_on = self.regen_policy(where_).ok().flatten().is_some();
-        let door = MergePolicy::default_gen5();
+        let door = MergePolicy::default_current();
         let none = BTreeMap::new();
         let rules: BTreeMap<&str, Option<Rule>> =
             paths.iter().map(|p| (*p, rule_of(p, attrs.get(*p).unwrap_or(&none), regen_on, &door))).collect();
@@ -555,7 +524,6 @@ impl Lander {
         }
     }
 
-    /// gen3 _with_files: `tree` with each index-info entry written in, built in a scratch index.
     fn with_files(&self, where_: &Path, tree: &str, info: &str) -> Result<String, String> {
         let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
         let scratch = std::env::temp_dir().join(format!("fleet-append-join-{}-{nanos}", std::process::id()));
@@ -571,7 +539,6 @@ impl Lander {
         made
     }
 
-    /// gen3 derivedmerge.write: each resolved file written into the worktree merge at `where_`, and staged.
     pub(super) fn write_joined(&self, where_: &Path, files: &[(String, Vec<u8>)]) -> Result<(), String> {
         for (path, data) in files {
             let full = where_.join(path);
@@ -596,20 +563,16 @@ impl Lander {
         Ok((named, first))
     }
 
-    /// gen3 lander.py `main_first`: true when registered project(s) of `where_` set `land.main_first` true.
     pub(super) fn main_first(&self, where_: &Path) -> Result<bool, String> {
         let (_, val) = self.one_project_setting(where_, MAIN_FIRST_KEY)?;
         Ok(val == Some(Value::Bool(true)))
     }
 
-    /// gen3 lander.py `_parents`: commit parents of `rev`.
     pub(super) fn commit_parents(&self, where_: &Path, rev: &str) -> Result<Vec<String>, String> {
         let out = self.git_ok(where_, &["rev-list", "--parents", "-n", "1", rev], &[], None)?;
         Ok(out.split_whitespace().skip(1).map(str::to_owned).collect())
     }
 
-    /// gen3 lander.py `_put_main_first`: rewrite HEAD so parent 1 is `trunk` and parent 2 is the lane side, preserving
-    /// HEAD's tree, message, author and committer.
     pub(super) fn put_main_first(
         &self,
         where_: &Path,
@@ -681,7 +644,6 @@ impl Lander {
         Ok(new_sha)
     }
 
-    /// gen3 derivedmerge.py `regen_policy`: read per-project `land.regen_cmd` and gate tools pin.
     pub(super) fn regen_policy(&self, where_: &Path) -> Result<Option<RegenPolicy>, String> {
         let (named, cmd_val) = self.one_project_setting(where_, REGEN_KEY)?;
         let command = cmd_val.and_then(|v| v.as_str().map(str::to_owned)).unwrap_or_default();
@@ -892,7 +854,6 @@ impl Lander {
         res
     }
 
-    /// gen3 derivedmerge.py `regenerate`: regenerate `land-regen` files over the merge in progress when both sides changed one.
     pub(super) fn regenerate(&self, where_: &Path, main: &str, other: &str) -> RegenOutcome {
         let policy = match self.regen_policy(where_) {
             Ok(Some(p)) => p,
@@ -993,7 +954,6 @@ mod tests {
         assert_eq!(clash.err().map(|c| c.0).as_deref(), Some("key \"a\" changed on both sides"));
     }
 
-    /// gen3 732d3d932f60: a project whose settings do not name the key never asks for the asker's repository or its own.
     #[test]
     fn a_project_read_asks_no_repository_until_a_project_names_the_key() {
         let root = std::env::temp_dir().join(format!("derived-projects-{}", std::process::id()));

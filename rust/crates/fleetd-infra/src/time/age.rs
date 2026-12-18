@@ -1,10 +1,4 @@
 //! Short age and span words: how long ago, or how long until, in the fewest characters that still read at a glance.
-//! Each is one rule that gen3 spelled once (or several modules spelled alike) and gen5 ported apart; the copies' callers
-//! now call these. A rule that differs from all of these by one cut-off, one unit or one suffix is its caller's own
-//! (`fleetd-infra/tests/one_copy.rs` `AGE_WORDS_KEPT` names each, and why).
-//!
-//! Every one reads a negative age as zero and cuts the fraction (gen3's `max(0, int(seconds))`); NaN reads zero, as every
-//! copy's `as` cast did, where gen3's `int()` raises.
 
 /// Whole seconds as an age, from an integer or a float (a float's fraction is cut; NaN is 0).
 pub trait WholeSeconds {
@@ -28,9 +22,6 @@ impl WholeSeconds for f64 {
     }
 }
 
-/// `45s`, `12m`, `3h`, `2d`: the largest whole unit (gen3 `console.py ago_words`, fleetd/console.py:311-318). Moved
-/// here 12-08 from fleetd-console render.rs, which re-exports it; folded onto it: fleetd-bones loops/ratings.rs
-/// `format_span` and stack_pass/mod.rs `span_words`.
 pub fn ago_words<T: WholeSeconds>(seconds: T) -> String {
     let s = seconds.whole_seconds().max(0);
     for (size, unit) in [(86_400, "d"), (3600, "h"), (60, "m")] {
@@ -41,9 +32,6 @@ pub fn ago_words<T: WholeSeconds>(seconds: T) -> String {
     format!("{s}s")
 }
 
-/// `45s`, `12m`, `3h05m`: whole seconds under a minute, whole minutes under an hour, else hours and zero-padded minutes,
-/// however many hours (gen3 `capacity._age`, which `modetell` and `orcaread` also spelled as `_age`). Folded onto it
-/// 12-08: fleetd-planner modetell.rs `age`, orcaread.rs `age_words` and rooms.rs `age`.
 pub fn age_hm(seconds: f64) -> String {
     let s = seconds.max(0.0) as i64;
     if s < 60 {
@@ -55,10 +43,6 @@ pub fn age_hm(seconds: f64) -> String {
     }
 }
 
-/// [`age_hm`] below 48 hours, then days and zero-padded hours, `2d03h` (gen3 `poolfold._age`, `usagestated._age`, the
-/// pace schema's `age_str` and `stated._age`). Folded onto it 12-08: fleetd-planner creds.rs `read_age`, stated.rs `age`,
-/// rooms.rs `fage` and burn/read.rs `poolfold_age` (which read `1.5h` where gen3 poolfold reads `1h30m`), and fleetd-seats
-/// gather.rs `stated_age`.
 pub fn age_dh(seconds: f64) -> String {
     let s = seconds.max(0.0) as i64;
     if s < 48 * 3600 {
@@ -68,8 +52,7 @@ pub fn age_dh(seconds: f64) -> String {
     }
 }
 
-/// `0m`, `12m`, `3h05m`: [`age_hm`] without a seconds word (under a minute reads `0m`). Folded onto it 12-08: fleetd-bones
-/// ops_passes.rs `fmt_age` (an ask's open age) and work_passes.rs `format_age_hm_no_days`.
+/// `0m`, `12m`, `3h05m`: [`age_hm`] without a seconds word (under a minute reads `0m`).
 pub fn age_m_hm(seconds: f64) -> String {
     let s = seconds.max(0.0) as i64;
     if s < 3600 {
@@ -79,8 +62,7 @@ pub fn age_m_hm(seconds: f64) -> String {
     }
 }
 
-/// [`age_m_hm`] below a day, then days and zero-padded hours, `1d03h`. Folded onto it 12-08: fleetd-bones work_passes.rs
-/// `format_age_hm` and fleetd-planner burn/mod.rs `fmt_in`.
+/// [`age_m_hm`] below a day, then days and zero-padded hours, `1d03h`.
 pub fn age_m_dh(seconds: f64) -> String {
     let s = seconds.max(0.0) as i64;
     if s < 86_400 {
@@ -90,9 +72,6 @@ pub fn age_m_dh(seconds: f64) -> String {
     }
 }
 
-/// `45m`, or `5h20m` from two hours (gen3 `pk.span`, fleetd/pk.py). Folded onto it 12-08: fleetd-bones seat_passes/mod.rs
-/// `pk_span` (which read `+inf` as `0m`), fleetd-gates watch/red.rs `span`, fleetd-planner usageread.rs `pk_span` and
-/// fleetd-seats health.rs `span`.
 pub fn pk_span(seconds: f64) -> String {
     let s = seconds.max(0.0) as i64;
     if s < 7200 {
@@ -102,8 +81,6 @@ pub fn pk_span(seconds: f64) -> String {
     }
 }
 
-/// `95s`, `4m`, `3h12m`: whole seconds under two minutes, whole minutes under two hours, else hours and zero-padded
-/// minutes (gen3 `state._age`). Folded onto it 12-08: fleetd-seats gather.rs `age` and fleetd-planner pools.rs `span`.
 pub fn state_age(seconds: f64) -> String {
     let s = seconds.max(0.0) as i64;
     if s < 120 {
@@ -115,8 +92,6 @@ pub fn state_age(seconds: f64) -> String {
     }
 }
 
-/// Hours as `5.0h`, or `2d03h` from 48 hours (gen3 `pk.span_hours`). Folded onto it 12-08: fleetd-planner modes.rs `hours`
-/// and burn/read.rs `fmt_span_hours`, and fleetd-console pages_ops_supply.rs `span_hours` (an unread figure is their `?`).
 pub fn span_hours(hours: f64) -> String {
     if !hours.is_finite() {
         return "0.0h".to_owned();
@@ -133,11 +108,9 @@ pub fn span_hours(hours: f64) -> String {
 mod tests {
     use super::*;
 
-    /// The bytes every folded copy's callers printed (stated.rs's `age_matches_gen3s_units` still pins its own). The `age_hm`,
-    /// `age_dh`, `pk_span` and `state_age` columns are gen3 `capacity._age`, `poolfold._age`, `pk.span` and `state._age` run
-    /// in python3, but for NaN, where gen3's `int()` raises and every Rust copy read 0.
+    /// The bytes every folded copy's callers printed (stated.rs's `age_matches_priors_units` still pins its own).
     #[test]
-    fn age_words_read_as_gen3s() {
+    fn age_words_read_as_priors() {
         type Row = (f64, &'static str, &'static str, &'static str, &'static str, &'static str, &'static str, &'static str);
         let rows: &[Row] = &[
             // seconds, ago_words, age_hm, age_dh, age_m_hm, age_m_dh, pk_span, state_age

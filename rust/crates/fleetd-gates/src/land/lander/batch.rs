@@ -1,28 +1,6 @@
-//! `fleet land batch TIP|PATCH... [--apply] [--json] [--repo DIR]`: several READY tips (a lane, a branch, a sha) or patch
-//! files landed as ONE change (gen3 land/lander.py `land_batch`, land/pushtrain.py `board_batch`, `convoy`, `compose`, `drive`).
-//!
-//! Each member passes the gates its own land would before it rides: it names a commit, repeats no earlier member's tip, and
-//! carries a commit the trunk lacks. Without --apply the members are composed on the trunk tip, one --no-ff merge each in
-//! order, and each is said to ride or not (a member that does not merge with the ones before it does not). With --apply
-//! the members board their destination's line, each under its own attempt (so `fleet land withdraw` takes one out while it
-//! waits), take the station's turn together, compose on the trunk tip read under it, and land that one commit through the
-//! land's own push (one gate, the push's pre-push hook, on the union). A refusal is attributed as gen3's convoy attributes
-//! it: a member the failure names (by full tip, changed path or changed `.py` module) rides alone first, and the
-//! others compose again; a failure naming none splits the batch in halves, each riding again, so a red costs only its own
-//! member. A gate that never reached a node judges nobody. A train the rung's budget cut (refused:budget) is no member's
-//! fault: it leaves its members unjudged and unblamed and ends, the halving it names being the next land's width, never a
-//! second ride in this hold (THE WIDTH IS THE QUEUE, gen3 land/pushtrain.py NO_FAULT and `apart()`). One line
-//! per member; exit 0 when every member is on main (or would ride), else 1.
-//!
-//! Composition writes no worktree: each merge is git's merge tree committed with the merge's own parents and message
-//! (`Lander::merge_commit`), so the commits are the ones gen3's room wrote, and the push runs from the caller's checkout. A
-//! repository whose proof is its trusted gate (land.gate_cmd) proves each member on its own through it before boarding, as
-//! gen3's board_batch produce did, and its composed head again before the push (`prove_alone`, `train_land`). gen3's rung
-//! proofs per member, its receipts, lookahead, budget and the lease, reach.json and conflict-streak steps are not here
-//! (ledger/divergences.jsonl land-gate-once, land-batch-one-train).
 
 use super::{
-    announce_exit, checkout_root, git, land_row, normpath, now, pinned_push, project_root, provenance, random16,
+    announce_exit, checkout_root, git, land_row, normpath, now, pinned_push, project_root, random16,
     realpath, repogate, resolve_push_url, resolve_tip, runs_tests, station_key, trunk_of, width, Answer, End, Lander, Pushing,
     Station, Stop, Ticket, Waiter, RC_OK, RC_REFUSED,
 };
@@ -38,7 +16,6 @@ const SPELLING: &str = "fleet land batch";
 /// so `Lander::batch` never re-classifies raw user strings against `cwd` or re-opens patch paths on disk.
 #[derive(Clone, Debug)]
 pub enum BatchMember {
-    /// A git ref/lane/commit token; never re-classified as a filesystem path.
     Ref(String),
     /// An authorized regular patch file whose bytes were already read under path confinement.
     Patch { token: String, name: String, bytes: Vec<u8> },
@@ -103,7 +80,6 @@ struct Dest {
 }
 
 impl Lander {
-    /// One batch (gen3 land/lander.py `land_batch`): its lines, its --json summary and exit code.
     pub fn batch(&self, req: &Batch<'_>) -> Answer {
         let mut out = Answer::default();
         let where_ = normpath(req.where_);
@@ -266,10 +242,6 @@ impl Lander {
         if every && !members.is_empty() { RC_OK } else { RC_REFUSED }
     }
 
-    /// Each token read as a member (gen3 land_batch's loop): a file is a patch member committed on the trunk tip; anything
-    /// else resolves as a land's lane does. Served requests pass pre-classified `req.checked` so classification and file
-    /// reads happen once before destination work; local CLI (`req.checked == None`) classifies raw `req.tokens` against `req.cwd`.
-    /// A member that names nothing, repeats an earlier tip, or carries no commit the trunk lacks is dropped, naming why.
     fn members(&self, req: &Batch<'_>, dest: &Dest, base: &str) -> Vec<Member> {
         let s = self.settings();
         let mut members: Vec<Member> = Vec::new();
@@ -341,10 +313,6 @@ impl Lander {
         self.patch_member_bytes(dest, base, &name, &bytes, n, seat)
     }
 
-    /// gen3 land/lander.py _batch_patch: the patch bytes committed on `base` in a room of the checkout's peek area, the room
-    /// let go (the commit stays in the shared object store). A `git format-patch` mailbox keeps its own author, date and
-    /// message (`git am`); a plain diff is applied and committed as `land batch: <name>`. Consumes already-read bytes on
-    /// stdin so git never re-opens a user-supplied path. Nothing is written to a branch.
     fn patch_member_bytes(&self, dest: &Dest, base: &str, name: &str, bytes: &[u8], n: usize, seat: Option<&str>) -> Result<String, String> {
         let s = self.settings();
         let real = realpath(&dest.root);
@@ -404,11 +372,6 @@ impl Lander {
         made
     }
 
-    /// gen3 land/pushtrain.py compose: the members merged on `base` in order, one --no-ff merge each, its message naming the
-    /// member and its authors' sessions and models. A member that does not merge leaves its place to the next. With `judge`
-    /// (a train that lands), a member that cannot ride is answered: already under `base` is landed there, held history is
-    /// refused, a conflict with the trunk itself is refused, a conflict with the members before it is dropped. Without (a dry
-    /// run), each is only left out.
     #[allow(clippy::too_many_arguments)]
     fn compose(
         &self,
@@ -445,8 +408,13 @@ impl Lander {
             if !composed.is_empty() {
                 tips.push(head.as_str());
             }
-            let message =
-                format!("Merge {} into land train on {remote}/{branch}\n\n{}", members[i].lane, provenance(&dest.repo, &tips, seat));
+            let message = self.merge_message(
+                &dest.where_,
+                &dest.repo,
+                &format!("Merge {} into land train on {remote}/{branch}", members[i].lane),
+                &tips,
+                seat,
+            );
             match self.merge_commit(&dest.repo, &dest.where_, &head, &tip, &head, &message, seat)? {
                 Ok(merged) => {
                     head = merged;
@@ -464,8 +432,6 @@ impl Lander {
                         members[i].lane,
                         if composed.is_empty() { "the train ahead" } else { "an earlier member" }
                     ));
-                    // Deferred, never answered here: the earlier member it conflicts with may yet leave the train (red,
-                    // withdrawn), and then this one composes again on the trunk (Codex's HOLD on 414112eb, row cbbebe4e).
                     deferred.push(i);
                 }
             }
@@ -473,10 +439,6 @@ impl Lander {
         Ok(Composed { head, members: composed, prefixes, deferred })
     }
 
-    /// gen3 land/pushtrain.py board_batch and convoy: the members board the destination's line, each under its own attempt,
-    /// take its turn together, and land as one train composed on the trunk tip read under the turn. A refusal is attributed
-    /// (`blame`): a named member rides alone and the others compose again; a refusal naming none rides its members as their
-    /// own trains (`drive`). A member withdrawn while it waited rides nothing.
     fn board_batch(&self, dest: &Dest, members: &mut [Member], riders: &[usize], seat: Option<&str>, say: &mut Vec<String>) {
         let station = self.station(&station_key(&dest.where_, &dest.url, &dest.branch));
         let waiters = riders
@@ -525,9 +487,6 @@ impl Lander {
             if pending.is_empty() {
                 break;
             }
-            // A budget-halved width the last driver persisted caps THIS train (DECISIONS 12-05, front's measured gap: gen3's
-            // `apart` pairing carried no width, so a fresh driver composed every queued ticket; tonight 27->39->47). Read from
-            // disk, so it survives into a fresh driver; it stands only while fresh and its base is still on this trunk's path.
             let held = self.held_width(&dest.root, &base, |b, h| dest.repo.is_ancestor(b, h, s.walk_max, s.clock_skew).unwrap_or(false));
             let (riding, held_back): (Vec<usize>, Vec<usize>) = match held.as_ref() {
                 Some(h) if pending.len() > h.width => {
@@ -537,9 +496,6 @@ impl Lander {
                 }
                 _ => (pending.clone(), Vec::new()),
             };
-            // gen3 board_batch's produce: a repository whose proof is its trusted land.gate_cmd proves every member on its own
-            // first (its merge onto the trunk tip, through the pinned gate), and a member its gate refuses is dropped before
-            // the train composes; the composed head is proved again before its push (train_land).
             if let Err(why) = self.prove_alone(dest, &base, members, &riding, seat, say) {
                 unjudged(members, &pending, &why);
                 break;
@@ -571,9 +527,6 @@ impl Lander {
                     for &i in &composed {
                         members[i].landed(&ridden.head);
                     }
-                    // The train this width capped landed green: gen3 d999f995edb7's regrow — a landing at least the held
-                    // width wide grows it by land.run.train_budget_regrow (0 lifts it); a narrower landing proves nothing
-                    // of the cap and leaves it (lander/width.rs release_width).
                     if let Some(h) = held.as_ref() {
                         self.release_width(&dest.root, h, composed.len());
                     }
@@ -591,12 +544,6 @@ impl Lander {
                     break;
                 }
                 Verdict::Budget(why) => {
-                    // Capacity, no member's fault (gen3 land/pushtrain.py NO_FAULT). THE WIDTH IS THE QUEUE's one bound is
-                    // derived: this train's rung outran its budget, so it is halved and the halved width is PERSISTED so the
-                    // NEXT driver composes at it (DECISIONS 12-05, front's measured gap). gen3's `apart()` persisted only a
-                    // pairing, never a width, so a fresh gen3 driver composed every queued ticket (27->39->47); here the width
-                    // lives in train-width.json on disk. This hold ends with every member left unjudged and unblamed (state
-                    // "unjudged", the one verdicted() excludes): it rides no half now, the halving being the next train's cap.
                     let capped = self.hold_width(&dest.root, &base, composed.len());
                     say.push(format!(
                         "{SPELLING}: its rung outran its budget at {} lane(s); it is halved — the next train composes at most {capped}, and the hold ends (no member ridden here, none blamed)",
@@ -675,12 +622,6 @@ impl Lander {
         drop(ride);
     }
 
-    /// gen3 land/pushtrain.py drive and judge, for the members of a refused batch (THE WIDTH IS THE QUEUE): every member
-    /// of `list` rides one train, never a hand-set width. A red train of two or more splits in halves, each riding again. A
-    /// train the rung's budget cut (refused:budget) is no member's fault: it judges no member, leaves it unjudged and
-    /// unblamed, PERSISTS the halved width (lander/width.rs, DECISIONS 12-05) and ends (it rides no half in this hold).
-    /// A refused member is dropped with its stage, words and failing tests. A member that conflicted with an earlier one
-    /// rides after that train is judged, never dropped for the conflict alone.
     fn drive(&self, train: &Train<'_>, members: &mut [Member], list: &[usize], say: &mut Vec<String>) {
         if list.is_empty() {
             return;
@@ -702,8 +643,6 @@ impl Lander {
             return;
         }
         let riding = &riding[..];
-        // The cap in force at this compose, for the train record (gen3 d999f995edb7: drive records the cap on the train
-        // record) and for the regrow a green ride triggers below.
         let held = self.held_width(&dest.root, &base, |b, h| dest.repo.is_ancestor(b, h, s.walk_max, s.clock_skew).unwrap_or(false));
         let Composed { head, members: composed, deferred, .. } = match self.compose(dest, &base, members, riding, train.seat, true, say) {
             Ok(c) => c,
@@ -720,12 +659,6 @@ impl Lander {
         let ridden = judge(&row, &base, &head);
         match ridden.verdict {
             Verdict::Budget(why) => {
-                // Capacity, not a member (gen3 land/pushtrain.py NO_FAULT). gen3's `apart()` persisted only a pairing, so a
-                // fresh driver composed every queued ticket (measured 27->39->47, DECISIONS 12-05); gen5 persists ceil(N/2) on
-                // the station state instead, so the NEXT driver composes at that width. It never rides the halves here
-                // ("splitting would only queue each half for the same nodes in turn"). This train leaves every member
-                // unjudged and unblamed (state "unjudged", the one verdicted() excludes): the halving is the next land's
-                // width, not this hold's second ride.
                 if composed.len() > 1 {
                     let capped = self.hold_width(&dest.root, &base, composed.len());
                     say.push(format!(
@@ -739,7 +672,6 @@ impl Lander {
                 for &i in &composed {
                     members[i].landed(&ridden.head);
                 }
-                // gen3 d999f995edb7's regrow: a landing at least the held width wide grows it; a narrower one leaves it.
                 if let Some(h) = held.as_ref() {
                     self.release_width(&dest.root, h, composed.len());
                 }
@@ -772,16 +704,6 @@ impl Lander {
         }
     }
 
-    /// A refused train whose failure names no member: every prefix of it short of the whole (the head after its first member,
-    /// its first two, ...) is gated at once, each by a dry-run push (`git push --dry-run`: the pre-push hook, the gate, judges
-    /// it and no ref moves; gen3 land/pushtrain.py _prove's own form), at most `land.run.batch_proofs` at a time. The first
-    /// member whose prefix is red (the last, when every shorter prefix is green, as the whole was red) is dropped, the green
-    /// prefix before it lands, and the members after it go back to compose again on the trunk: one red costs the train one
-    /// round of gates, never a gate per member (duty 4 row land-train-red-regate; gen3's attribution-first bisect rides the
-    /// whole train, then splits only the red union). Every verdict is bound to `base`: when the trunk
-    /// is not at `base` before the probes or after them, nothing is attributed and the train composes again (Moved). A prefix
-    /// the gate did not judge (no node, a clock, a git failure with no gate verdict) ends the attribution there: the members
-    /// from it are left unjudged, unblamed.
     #[allow(clippy::too_many_arguments)]
     fn reprove(
         &self,
@@ -918,12 +840,8 @@ impl Lander {
             .collect()
     }
 
-    /// gen3 land/pushtrain.py ride over land/lander.py land: the composed head landed through the land's own path, as a land of
-    /// its own (lane `train/<base>-<pid>`) with its own record. -> the land record's row.
     fn ride(&self, train: &Train<'_>, base: &str, head: &str, members: &[Member], composed: &[usize], say: &mut Vec<String>) -> Map<String, Value> {
         let dest = train.dest;
-        // gen3 d999f995edb7: the record names the width cap in force when it composed (null: the width is the queue).
-        // Read again here so every ride — a batch's, a driven subset's, a green prefix's — names it the same way.
         let s = self.settings();
         let held = self.held_width(&dest.root, base, |b, h| dest.repo.is_ancestor(b, h, s.walk_max, s.clock_skew).unwrap_or(false));
         let lanes: Vec<String> = composed.iter().map(|&i| members[i].lane.clone()).collect();
@@ -945,8 +863,6 @@ impl Lander {
                 "lanes": lanes,
                 "tips": tips,
                 "members": composed.iter().map(|&i| json!({"lane": members[i].lane, "tip": members[i].tip, "attempt": members[i].attempt, "identity": members[i].identity})).collect::<Vec<_>>(),
-                // gen3 d999f995edb7: the record names the cap in force when it composed (null: the width is the
-                // queue). Gen5's name for it is the held width train-width.json persists.
                 "held_width": held.map(|h| h.width as u64),
             }),
         );
@@ -957,12 +873,6 @@ impl Lander {
         row
     }
 
-    /// gen3 land/pushtrain.py board_batch's produce, for a repository whose proof is its trusted gate (land.gate_cmd): each of
-    /// `riding` merged alone onto `base` and that exact binding run through the pinned gate (an exact-binding receipt
-    /// reuses). A member its gate judged red (REPO GATE FAILED) is dropped; a gate that judged nothing, or a solo merge git
-    /// could not write or that conflicts, leaves it unjudged (held, never counted as its red). An unqualified solo tip does
-    /// not compose or ride as another member's ancestor.
-    /// Err: the gate policy does not read, so no member is judged.
     fn prove_alone(&self, dest: &Dest, base: &str, members: &mut [Member], riding: &[usize], seat: Option<&str>, say: &mut Vec<String>) -> Result<(), String> {
         let top = checkout_root(&dest.where_).unwrap_or_else(|| dest.where_.clone());
         let pol = match repogate::policy(&top, &self.fleet_home, &self.fab_home) {
@@ -972,7 +882,13 @@ impl Lander {
         };
         for &i in riding {
             let tip = members[i].tip.clone();
-            let message = format!("Merge {} into {}/{} (its own proof)\n\n{}", members[i].lane, dest.remote, dest.branch, provenance(&dest.repo, &[tip.as_str()], seat));
+            let message = self.merge_message(
+                &dest.where_,
+                &dest.repo,
+                &format!("Merge {} into {}/{} (its own proof)", members[i].lane, dest.remote, dest.branch),
+                &[tip.as_str()],
+                seat,
+            );
             let merged = match self.merge_commit(&dest.repo, &dest.where_, base, &tip, base, &message, seat) {
                 Ok(Ok(merged)) => merged,
                 Ok(Err(files)) => {
@@ -1013,8 +929,6 @@ impl Lander {
         Ok(())
     }
 
-    /// The train's land after its compose (gen3 land/lander.py _land run in the train's room): the held refs asked of the
-    /// composed head, the test rung required, the composition verified, then the push.
     fn train_land(
         &self,
         train: &Train<'_>,
@@ -1069,8 +983,6 @@ impl Lander {
             mine: train.mine,
             seat: train.seat,
             worktree: false,
-            // gen3 74cba97cd872: the train's own push under the station lock carries FAB_PUSH_TRAIN, so its rung jobs ask
-            // push.train_min_core_speed; the prefix proofs above (dry-run pushes) and every lane's proof ask none.
             train: Some(tips),
             repo_gate: repo_gate.as_ref().map(|pol| (pol, top.as_path())),
         };
@@ -1078,10 +990,6 @@ impl Lander {
     }
 }
 
-/// A failed dry-run push's verdict on one prefix: red only for the rung's completed NEW RED (`rung_refusal`, typed as
-/// gen3's producer types it); git refusing a stale base, a rung refusal with no judgment (NOT THE PUSHED TREE, NOTHING
-/// RAN; RED UNANSWERED), or any other failure (a lost transport, a missing hook) judges nothing (Codex's HOLD on
-/// 414112eb, row cbbebe4e, and FIX on 870e61d0, row c2872609: never red on an unknown).
 fn probe_verdict(lines: &[String], code: i32, head: &str, branch: &str) -> Verdict {
     let said = super::rejection(lines);
     if super::ref_told(lines, head, branch) == super::Told::Stale {
@@ -1116,11 +1024,6 @@ struct Judged {
     head: String,
 }
 
-/// A ride's land record read as one typed verdict (Codex's FIX on f272fa87): landed or already is Green; Red only when
-/// the push's own rung judged it red on this attempt's base and head (stage push, the refusal's reason the rung's NEW
-/// RED line); Budget when the rung's typed budget line marked the refusal capacity (refused:budget, no member's fault);
-/// everything else (no node, a clock, a git or transport failure, a rung refusal that judged nothing, a held or lane
-/// refusal, an unknown outcome) is Unjudged.
 fn judge(row: &Map<String, Value>, base: &str, head: &str) -> Judged {
     let outcome = row.get("outcome").and_then(Value::as_str).unwrap_or("");
     let why = row.get("why").and_then(Value::as_str).unwrap_or("no reason");
@@ -1228,7 +1131,6 @@ struct Train<'a> {
     batch: &'a [String],
 }
 
-/// gen3 land/pushtrain.py convicting: the convicting test ids a refused land's constructive refusal names, in order.
 fn convicting(row: &Map<String, Value>) -> Vec<String> {
     row.get("constructive_refusal")
         .and_then(|r| r.get("minimal_witness"))
@@ -1238,7 +1140,6 @@ fn convicting(row: &Map<String, Value>) -> Vec<String> {
         .unwrap_or_default()
 }
 
-/// gen3 land/pushtrain.py failure_text: the refused land's why and each convicting test's first assertion line.
 fn failure_text(row: &Map<String, Value>) -> String {
     let mut lines = vec![row.get("why").and_then(Value::as_str).unwrap_or("").to_owned()];
     if let Some(tests) = row
@@ -1257,7 +1158,6 @@ fn word(c: char) -> bool {
     c.is_alphanumeric() || c == '_'
 }
 
-/// gen3's path test `(?:^|[\s/'"(])PATH(?=$|[\s'":),])` (multiline): `path` named in `text` as a path.
 fn names_path(text: &str, path: &str) -> bool {
     if path.is_empty() {
         return false;
@@ -1269,7 +1169,6 @@ fn names_path(text: &str, path: &str) -> bool {
     })
 }
 
-/// gen3's module test `(?<![\w.])MODULE(?![\w])`.
 fn names_module(text: &str, module: &str) -> bool {
     if module.is_empty() {
         return false;
@@ -1281,7 +1180,6 @@ fn names_module(text: &str, module: &str) -> bool {
     })
 }
 
-/// gen3 land/pushtrain.py DOTTED: every `a.b` key (lower-case dotted words) the text names.
 fn dotted(text: &str) -> Vec<String> {
     let chars: Vec<char> = text.chars().collect();
     let mut out = Vec::new();
@@ -1321,8 +1219,6 @@ fn changed_since(where_: &Path, base: &str, tip: &str, bound: std::time::Duratio
     ran.out.lines().filter(|l| !l.trim().is_empty()).map(str::to_owned).collect()
 }
 
-/// Gen3 d588608ef45b: read only the rung's own NEW RED reason, never `why` or assertion text. A tip is a hint for
-/// `board_batch` to isolate through `drive` after a red verdict, not evidence against (or for) any member.
 fn rung_suspects(members: &[Member], composed: &[usize], row: &Map<String, Value>) -> Option<Vec<usize>> {
     let reason = row.get("constructive_refusal")?.get("reason")?.as_str()?;
     let red = reason.strip_prefix(super::RUNG)?.strip_prefix("REFUSED: NEW RED, failed again alone: ")?;
@@ -1341,8 +1237,6 @@ fn rung_suspects(members: &[Member], composed: &[usize], row: &Map<String, Value
     (!named.is_empty() && named.len() < composed.len()).then_some(named)
 }
 
-/// gen3 land/pushtrain.py suspects: prefer the rung's exact tips, else the members named by a path their diff touches (more
-/// than one narrowed to those whose diff adds a dotted key the words name), or None when it names none or every one.
 fn suspects(where_: &Path, base: &str, members: &[Member], composed: &[usize], row: &Map<String, Value>, bound: std::time::Duration) -> Option<Vec<usize>> {
     if let Some(named) = rung_suspects(members, composed, row) {
         return Some(named);
@@ -1383,9 +1277,6 @@ fn suspects(where_: &Path, base: &str, members: &[Member], composed: &[usize], r
     Some(named.into_iter().map(|(i, _)| i).collect())
 }
 
-/// gen3 land/pushtrain.py blame: [(member, failing)] isolation candidates a refusal names (never guilt), or None when it
-/// names none or every one: `suspects` first, else a member whose changed `.py` module the failure words or a convicting
-/// test id name. `failing`: the convicting ids under that member's modules, else the modules or paths that named it.
 fn blame(
     where_: &Path,
     base: &str,

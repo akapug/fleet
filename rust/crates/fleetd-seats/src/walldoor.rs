@@ -1,26 +1,15 @@
-//! `walldoor` — THE WALL DOOR (gen3 `fleetd/bones/walldoor.py`, 0f15854706 + 37928d63dd; owner 12-05): a seat at a dated
-//! wall is rested until it, its work moved, stopped, and resumed after it.
-//!
-//! A 429 that names a future wait (the proxy key gate's `until <RFC 3339>`, a vendor's `resets at <stamp>`:
-//! [`crate::health::dated_wait`]) is a wall a continue cannot pass, and typing nothing is not enough either: 12-05 a lead
-//! Flash seat sat over three hours at "API error, retrying in 2h" with five frozen builders and injected messages queueing
-//! behind it until the lead rested and stopped it by hand. A provider refusal reroutes the work, it never holds it.
+//! A provider refusal reroutes the work, it never holds it.
 //!
 //! ONE DOOR, four steps, each through a door fleet already has ([`Seams`]):
 //! 1. REST until T (the wall plus `bones.seathealth.dated_wait_grace_s`, the reading's `wait_until`): the record
 //!    `fleet seat rest SEAT --until T` writes ([`crate::wake::rest::mark`]), so nothing wakes it and no work is offered.
 //! 2. REROUTE each in-flight lane the lane ledger holds for it that has not landed: one [ACT] row (branch, tip, worktree)
-//!    to its rescuer and lead.
+//!    to its rescuer and lead. Post its undone tasks to their project rooms without changing ownership.
 //! 3. STOP it, unless it holds a queued land ticket ([`tickets_of`]), which is named instead; an unread census stops
 //!    nothing.
 //! 4. RESUME it at T from the door's own tick: the rest it wrote is ended (never one another hand wrote since: that one
 //!    RELEASES the entry, and a hand that ends this one early releases it at that moment: [`Door::release`]), and a stopped
 //!    seat is resumed with a first line, a running one typed that line.
-//!
-//! WHICH DATE (task/13834, 12-15: a page that rounded a weekly wait to "2 days" rested a seat 15 hours past its pool's
-//! reset). T is the reset the seat's own pool's meter names for the one window the page names, where that reading is fresh,
-//! reads the window spent and is for the login the seat runs on ([`Wall::meter`]); else the page's stated wait. The rest's
-//! reason names the one used and what the other said.
 //!
 //! THE RECORD (`<global>/.state/wall-door.json`) holds one entry per seat, so a restart resumes on time and never rests,
 //! reroutes or stops twice for one wall. An entry's `until` is the wall's identity, the page's stated date, which every
@@ -40,10 +29,8 @@ pub const BY: &str = "seat-health wall door";
 pub const ROLE: &str = "derived";
 pub const ENABLED_KEY: &str = "bones.seathealth.wall_door";
 pub const MIN_KEY: &str = "bones.seathealth.wall_door_min_s";
-/// gen3 `walldoor.mount`: the door's tick looks every `bones.seathealth.look_s` (60 when it does not read).
 pub const LOOK_KEY: &str = "bones.seathealth.look_s";
 
-/// A seat-domain verb's answer (gen3 `Answer`: rc 0, its lines and notes joined).
 #[derive(Debug, Clone, PartialEq)]
 pub struct Said {
     pub ok: bool,
@@ -83,8 +70,6 @@ pub struct Seams<'a> {
     pub tell: &'a dyn Fn(&str, &str, &str),
 }
 
-/// gen3 `seathealth.mount` remedy: the wall a continue episode opens the door for, `Some(wait_until)` when the door is
-/// on and the error dates the wall at least `min_s` ahead; a shorter wall gets one continue after it.
 pub fn opens(enabled: bool, min_s: f64, reading: &ApiReading, now: f64) -> Option<f64> {
     let until = reading.wait_until.filter(|u| u.is_finite())?;
     if !now.is_finite() || !min_s.is_finite() {
@@ -96,6 +81,7 @@ pub fn opens(enabled: bool, min_s: f64, reading: &ApiReading, now: f64) -> Optio
 pub struct Door {
     global_dir: PathBuf,
     path: PathBuf,
+    rows: Option<(crate::healthtick::RowsFn, crate::duty::RoomNotice)>,
 }
 
 /// How long a hand on the door's record waits for another: its tick may be typing a seat's first line under the lock.
@@ -120,9 +106,67 @@ fn let_go(entry: &mut Map<String, Value>, why: &str, now: f64) {
     entry.insert("release_why".into(), json!(why));
 }
 
+/// Only the current holder needs cover. As in IdleIndex, a claim can hold an ownerless row;
+/// unlike a workload count, a handoff to another claimant must not ask for cover again.
+fn needs_cover(row: &Map<String, Value>, seat: &str) -> bool {
+    // The union also projects goals as in_progress. Legacy tasks need not carry a kind.
+    let word = |key: &str| row.get(key).and_then(Value::as_str);
+    if !matches!(word("kind"), None | Some("" | "task"))
+        || matches!(word("state"), Some("done" | "abandoned"))
+        || !matches!(word("status"), Some("open" | "in_progress"))
+    { return false; }
+    let mut mine = row.get("owner").and_then(Value::as_str).is_some_and(|s| s.trim().eq_ignore_ascii_case(seat));
+    for mark in row.get("refs").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str) {
+        if let Some((kind, who)) = mark.split_once(':') {
+            if kind.eq_ignore_ascii_case("claimed") {
+                if !who.eq_ignore_ascii_case(seat) { return false; }
+                mine = true;
+            }
+        }
+    }
+    mine
+}
+
 impl Door {
     pub fn new(global_dir: &Path) -> Door {
-        Door { global_dir: global_dir.to_owned(), path: global_dir.join(".state").join(RECORD) }
+        Door { global_dir: global_dir.to_owned(), path: global_dir.join(".state").join(RECORD), rows: None }
+    }
+
+    /// Bind the seat-health task fold and project-room writer only on the mounted door.
+    pub fn with_rows(mut self, read: crate::healthtick::RowsFn, post: crate::duty::RoomNotice) -> Self {
+        self.rows = Some((read, post));
+        self
+    }
+
+    fn post_rows(&self, seat: &str, stated: f64, until: f64) -> String {
+        let Some((read, post)) = &self.rows else { return "no task reader is bound here".into() };
+        let rows = match read() {
+            Ok(rows) => rows,
+            Err(why) => return format!("the task record did not read ({why})"),
+        };
+        let mut posted = 0;
+        let mut failed = Vec::new();
+        for (id, row) in rows.iter().filter(|(_, row)| needs_cover(row, seat)) {
+            let field = |k: &str| row.get(k).and_then(Value::as_str).filter(|s| !s.is_empty());
+            let Some(room) = field("project") else { failed.push(format!("{id}: no project room")); continue };
+            let priority = field("priority").unwrap_or("UNKNOWN");
+            let revision = if let Some(tip) = field("tip") {
+                format!("last tip {tip}")
+            } else if let Some(sha) = row.get("landed").and_then(|v| v.get("sha")).and_then(Value::as_str).filter(|s| !s.is_empty()) {
+                format!("last tip UNKNOWN, landed {sha}")
+            } else {
+                "last tip UNKNOWN".to_owned()
+            };
+            let text = format!("[ACT] {id} ({priority}, {revision}) needs cover: {seat} is walled until {}. The wall door has not reassigned it.", rest::epoch_ts(until));
+            // The page's stated reset identifies this wall even if a restart changes `since` or the meter.
+            match post(room, &text, &format!("bones/wall-door/{seat}@{stated}/row/{id}")) {
+                Ok(()) => posted += 1,
+                Err(why) => failed.push(format!("{id}: {why}")),
+            }
+        }
+        let mut said = format!("{posted} open task(s) posted for cover");
+        if !failed.is_empty() { said.push_str(&format!("; not posted: {}", failed.join(", "))); }
+        said
     }
 
     /// The record's one writer, on a lock file beside it: the bones' tick and a person's `fleet seat rest SEAT --end`
@@ -146,6 +190,32 @@ impl Door {
         crate::wake::write_atomic_json(&self.path, &Value::Object(held.clone()))
     }
 
+    pub(crate) fn rename_entry(&self, old: &str, new: &str) -> Result<Option<Value>, String> {
+        let mut held = self.held().ok_or("wall-door: its record does not read")?;
+        if held.contains_key(new) { return Err(format!("wall-door: {new} already has an entry")); }
+        let entry = held.remove(old);
+        if entry.as_ref().is_some_and(|v| !v.is_object()) {
+            return Err(format!("wall-door: invalid entry for {old}"));
+        }
+        Ok(entry)
+    }
+
+    /// Keep tick, release and enter outside the entire publication and any compensation, even if
+    /// there was no wall at preview. A changed entry belongs to a later pass, not this rename.
+    pub(crate) fn lock_rename(&self, old: &str, new: &str, expected: &Option<Value>) -> Result<LockGuard, String> {
+        let guard = self.locked()?;
+        if self.rename_entry(old, new)? != *expected { return Err("wall-door changed since preview".into()); }
+        Ok(guard)
+    }
+
+    pub(crate) fn move_entry_locked(&self, old: &str, new: &str, entry: &Value) -> Result<(), String> {
+        let mut held = self.held().ok_or("wall-door: its record does not read")?;
+        if held.contains_key(new) || held.get(old) != Some(entry) { return Err("wall-door changed during rename".into()); }
+        held.remove(old);
+        held.insert(new.to_owned(), entry.clone());
+        self.save(&held)
+    }
+
     /// Steps 1-3: rest, reroute and stop `seat` until `wall` ends, the rest and the resume sharing one instant. -> the
     /// sentence its page carries.
     pub fn enter(&self, seams: &Seams<'_>, seat: &str, wall: &Wall<'_>, now: f64) -> String {
@@ -154,7 +224,7 @@ impl Door {
             return "the wall door received a non-finite timestamp, so nothing was rested".into();
         }
         let key = format!("bones/wall-door/{seat}@{}", since as i64);
-        let (until, source, moved, stopped, stop_said) = {
+        let (until, source, moved, tasks, stopped, stop_said) = {
             let _held_lock = match self.locked() { Ok(guard) => guard, Err(why) => return format!("the wall door: {why}, so nothing was rested") };
             let Some(mut held) = self.held() else {
                 return "the wall door's record does not read, so nothing was rested, rerouted or stopped".into();
@@ -195,6 +265,7 @@ impl Door {
                 ), &format!("{key}/lane/{branch}"));
                 moved.push(line);
             }
+            let tasks = self.post_rows(seat, stated, until);
             let (tickets, tickets_why) = (seams.tickets)(seat);
             let tickets = tickets.unwrap_or_default();
             let (stopped, stop_said) = if let Some(why) = &tickets_why {
@@ -211,7 +282,7 @@ impl Door {
             };
             held.insert(seat.to_owned(), json!({
                 "until": stated, "since": since, "rest_at": record.at, "reading": reading.chars().take(300).collect::<String>(),
-                "rerouted": moved, "lanes_why": lanes_why, "stopped": stopped, "tickets": tickets, "stop": stop_said,
+                "tasks": tasks, "rerouted": moved, "lanes_why": lanes_why, "stopped": stopped, "tickets": tickets, "stop": stop_said,
                 "quiet": quiet, "resume_at": until, "resumed": null, "released": null,
             }));
             if let Err(why) = self.save(&held) {
@@ -219,12 +290,12 @@ impl Door {
                 (seams.tell)(seat, &format!("[ACT] @{seat}: {said}."), &format!("{key}/failed"));
                 return said;
             }
-            (until, source, moved, stopped, stop_said)
+            (until, source, moved, tasks, stopped, stop_said)
         };
         let lanes = if moved.is_empty() { "no in-flight lane to reroute".to_owned() } else { format!("{} in-flight lane(s) posted for reroute", moved.len()) };
         let stop = if stopped { "stopped, so its helpers cannot resume stale work".to_owned() } else { stop_said };
         let said = format!(
-            "@{seat} is at a wall {source} dates: it is RESTING until {} (the wall plus its grace); {lanes}; {stop}; fleet resumes it at {} with a first line naming what moved.",
+            "@{seat} is at a wall {source} dates: it is RESTING until {} (the wall plus its grace); {lanes}; {tasks}; {stop}; fleet resumes it at {} with a first line naming what moved.",
             rest::epoch_ts(until), rest::epoch_ts(until)
         );
         (seams.tell)(seat, &format!("[fleet wall door] {said}"), &key);
@@ -325,9 +396,6 @@ impl Door {
     }
 }
 
-/// gen3 `walldoor.tickets_of(state_dir)`: `tickets(seat)` over every land station under `state_dir` (`<state>/train/
-/// <station>/tickets/<id>.json` with no `verdicts/<id>.json`) whose `seat` is the seat. A station that does not list,
-/// or a ticket that does not read, is a why (an unread census stops nothing).
 pub fn tickets_of(state_dir: PathBuf) -> impl Fn(&str) -> (Option<Vec<String>>, Option<String>) {
     move |seat: &str| {
         let root = state_dir.join("train");
@@ -424,5 +492,97 @@ mod hardening_w3_tests {
         assert!(after["s1"]["released"].is_null(), "Inf clock must not release or resume held seat");
         assert!(after["s1"]["resumed"].is_null(), "Inf clock must not resume held seat");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod row_tests {
+    use super::*;
+    use std::sync::{Arc, Mutex};
+
+    #[test]
+    fn cover_is_for_unfinished_tasks_not_goals_and_never_pings_the_resting_seat() {
+        let dir = std::env::temp_dir().join(format!("wall-legacy-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let rows: crate::healthtick::RowsFn = Arc::new(|| {
+            let planted = [
+                ("goal/1", json!({"kind":"goal", "status":"in_progress", "state":"met"})),
+                ("task/2", json!({"kind":"task", "status":"open", "state":"done"})),
+                ("task/3", json!({"kind":"task", "status":"open", "state":"abandoned"})),
+                ("task/4", json!({"status":"open", "landed":{"sha":"123abc456def"}})),
+                ("task/5", json!({"kind":"task", "status":"in_progress", "tip":"fedcba987654", "landed":{"sha":"123abc456def"}})),
+            ];
+            Ok(Arc::new(planted.into_iter().map(|(id, mut row)| {
+                row["owner"] = json!("builder");
+                row["project"] = json!("alpha");
+                (id.into(), Arc::new(row.as_object().unwrap().clone()))
+            }).collect()))
+        });
+        let posts = Arc::new(Mutex::new(Vec::new()));
+        let sink = Arc::clone(&posts);
+        let room: crate::duty::RoomNotice = Arc::new(move |_, text, _| {
+            sink.lock().unwrap().push(text.to_owned());
+            Ok(())
+        });
+        let seams = Seams {
+            lanes: &|_| (vec![], None), tickets: &|_| (Some(vec![]), None),
+            stop: None, resume: None, waker: None, quiet: None, tell: &|_, _, _| {},
+        };
+        let wall = Wall { until: 5000.0, since: 100.0, reading: "429", meter: &|| Err("no meter".into()) };
+        Door::new(&dir).with_rows(rows, room).enter(&seams, "builder", &wall, 101.0);
+        let sent = posts.lock().unwrap();
+        assert_eq!(sent.len(), 2, "{sent:?}");
+        assert!(sent[0].contains("task/4") && sent[0].contains("landed 123abc456def") && !sent[0].contains("tip 123abc456def"));
+        assert!(sent[1].contains("task/5") && sent[1].contains("last tip fedcba987654"));
+        assert!(sent.iter().all(|text| !text.contains("@builder")));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn only_the_undone_row_is_posted_once_per_wall_even_after_restart() {
+        let dir = std::env::temp_dir().join(format!("wall-rows-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let rows: crate::healthtick::RowsFn = Arc::new(|| {
+            let planted = [
+                ("task/1", json!({"status":"open", "owner":"builder", "project":"alpha", "priority":"P1", "tip":"abcdef123456"})),
+                ("task/2", json!({"status":"closed", "state":"done", "owner":"builder", "project":"alpha"})),
+                ("task/3", json!({"status":"open", "owner":"builder", "refs":["claimed:next"], "project":"alpha"})),
+            ];
+            Ok(Arc::new(planted.into_iter().map(|(id, row)| (id.into(), Arc::new(row.as_object().unwrap().clone()))).collect()))
+        });
+        let posts = Arc::new(Mutex::new(Vec::new()));
+        let sink = Arc::clone(&posts);
+        let room: crate::duty::RoomNotice = Arc::new(move |room, text, key| {
+            sink.lock().unwrap().push((room.to_owned(), text.to_owned(), key.to_owned()));
+            Ok(())
+        });
+        let seams = Seams {
+            lanes: &|_| (vec![], None), tickets: &|_| (Some(vec![]), None),
+            stop: None, resume: None, waker: None, quiet: None, tell: &|_, _, _| {},
+        };
+        let wall = Wall { until: 5000.0, since: 100.0, reading: "429", meter: &|| Err("no meter".into()) };
+        let door = Door::new(&dir).with_rows(rows.clone(), room.clone());
+        let said = door.enter(&seams, "builder", &wall, 101.0);
+        {
+            let sent = posts.lock().unwrap();
+            assert_eq!(sent.len(), 1, "{said}: {sent:?}");
+            assert_eq!(sent[0].0, "alpha");
+            assert!(["task/1", "P1", "abcdef123456"].iter().all(|s| sent[0].1.contains(s)), "{sent:?}");
+        }
+        door.enter(&seams, "builder", &wall, 102.0);
+        let restarted = Door::new(&dir).with_rows(rows, room.clone());
+        restarted.enter(&seams, "builder", &Wall { since: 103.0, ..wall }, 104.0);
+        assert_eq!(posts.lock().unwrap().len(), 1);
+        restarted.enter(&seams, "builder", &Wall { until: 6000.0, ..wall }, 105.0);
+        let sent = posts.lock().unwrap();
+        assert_eq!(sent.len(), 2);
+        assert_ne!(sent[0].2, sent[1].2);
+        drop(sent);
+        let unread: crate::healthtick::RowsFn = Arc::new(|| Err("bad ledger".into()));
+        let broken = Door::new(&dir).with_rows(unread, room);
+        let said = broken.enter(&seams, "builder", &Wall { until: 7000.0, ..wall }, 106.0);
+        assert!(said.contains("bad ledger"), "{said}");
+        assert_eq!(posts.lock().unwrap().len(), 2);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

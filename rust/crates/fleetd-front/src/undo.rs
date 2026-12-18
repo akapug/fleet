@@ -1,22 +1,3 @@
-//! `fleet undo RECEIPT` (duty 1): the owner's one undo door over three receipt books, ported from gen3's Rust arm
-//! (fleet-rebuild a760f49072 rust/crates/fleetd-bin/src/cli_undo.rs) onto gen5's stores: `fleetd/actuator_verbs.py`
-//! `serve("undo")`, `fleetd/custody.py` `undo_claim`, `fleetd/custody_adopt.py` `authorized`/`undo`,
-//! `fleetd/learn_actuator.py` `LearnActuator.undo`, and `fleetd/bones/actuators.py` `ActuatorEngine.undo`.
-//!
-//! - `custody:<id>`: the decision answers of `CustodyStore.undo_claim` over gen5's JSON custody store
-//!   (`<global>/custody.json`, the same schema gen3's sqlite carried, ported member for member by `fleetd_tasks`
-//!   `actuator.rs`): a missing receipt, an owner handoff only its source may cancel, an adoption only its source or
-//!   lead may return, and the replay of an undone receipt. Every undo that MOVES custody defers: the move refreshes the
-//!   live reading and fences on the `nouns` revisions it folds, and this front binds no live custody reader here, so an
-//!   undo without one would restore a lease on stale facts.
-//! - `learn:<n>`: `fleetd_actuators::slice::undo`, the durable owner-actuator receipt (the same store `fleet seat learn
-//!   slice` and the Stop hook's slice write), answered in gen3's statuses.
-//! - anything else: a receipt in `<state_root>/actuators.sqlite` (gen3's `ActuatorEngine`). gen5 ships no actuator engine
-//!   -- nothing writes that store or its `noun_revisions` -- so a present receipt answers a named deferral, and an absent
-//!   one answers gen3's `unknown/receipt_missing`, never a guessed undo.
-//!
-//! The caller must own the receipt (its `agent_id`/source names them) or hold `identity.add`, as gen3's
-//! `undo_authorized` does.
 
 use fleetd_infra::duty::CliAnswer;
 use fleetd_infra::text::repr;
@@ -33,7 +14,6 @@ const ADMIN_CAP: &str = "identity.add";
 const ACTUATORS: &str = "actuators.sqlite";
 const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// gen3 `json_outcome`: the engine's three-field answer, one compact sorted JSON line.
 fn json_outcome(status: &str, reason: &str, receipt_id: Option<&str>, rc: i32) -> CliAnswer {
     let doc = json!({
         "status": status,
@@ -43,7 +23,6 @@ fn json_outcome(status: &str, reason: &str, receipt_id: Option<&str>, rc: i32) -
     CliAnswer::out(rc, vec![fleetd_infra::pyjson::dumps_value(&doc, None, true)])
 }
 
-/// gen3 `custody_answer`: the custody store's answer; UNKNOWN/FAIL/refused fail with rc 1.
 fn custody_answer(state: &str, why: Option<&str>, extra: Vec<(&str, Value)>) -> CliAnswer {
     let mut doc = Map::new();
     doc.insert("state".into(), Value::from(state));
@@ -104,8 +83,6 @@ fn custody_receipt(global: &Path, rid: &str) -> Result<Option<CustodyReceipt>, S
     }
 }
 
-/// Whether the adoption door authorizes `caller` for the receipt's payload (checked before the ownership gate, as
-/// gen3 `check_custody_adopt_auth` does).
 fn custody_adopt_authorized(global: &Path, rid: &str, caller: &str) -> Result<bool, String> {
     Ok(custody_receipt(global, rid)?
         .map(|(_, payload)| is_adopt_authorized(&payload, caller))
@@ -150,8 +127,6 @@ fn undo_custody(global: &Path, rid: &str, caller: &str) -> CliAnswer {
     crate::sessioncat::defer("undo", "cli.run.undo.custody")
 }
 
-/// `learn_actuator.py` `LearnActuator.undo(int(rid))` on `<global>/.state/owner-actuators.sqlite`: gen5's one port of
-/// the store ([`fleetd_actuators::slice::undo`]), answered in gen3's statuses and exit codes.
 fn undo_learn(global: &Path, raw_id: &str) -> CliAnswer {
     let Ok(rid) = raw_id.trim().parse::<i64>() else {
         return CliAnswer::refuse(1, format!("invalid literal for int() with base 10: {}", repr(raw_id)));

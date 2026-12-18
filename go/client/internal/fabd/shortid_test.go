@@ -9,11 +9,6 @@ import (
 	"testing"
 )
 
-// task/49 (retired fabric task/4670): git 2.53.0 never returns from an ambiguous short id peeled to a commit when its
-// candidates sit in two packs outside the multi-pack-index. git() resolves a short id on its own, with no hint, before any
-// peel, so the looping command is never run. client.py's twin and the looping repository are tests/test_short_id_loop.py;
-// here two loose blobs share the short id, which git answers at once whichever way it is asked, so a regression is a
-// wrong message and never a test that hangs.
 
 func shortIDRepo(t *testing.T) (repo, head string) {
 	t.Helper()

@@ -1,0 +1,314 @@
+Non-Linux (macOS) clients have no /proc, so chatFiltered() must not probe /proc/<ppid>/stat
+and return a non-empty cut string that blocks chat read cursor advancement on every piped read
+(task/13991, B3). Split chatFiltered() and procStat() into chatfiltered_linux.go (//go:build linux)
+and chatfiltered_other.go (//go:build !linux, returning ""), matching chatreader_linux.go /
+chatreader_other.go. After 600-hot_memory.patch.
+
+diff --git a/cmd/fleet/main.go b/cmd/fleet/main.go
+--- a/cmd/fleet/main.go
++++ b/cmd/fleet/main.go
+@@ -28,7 +28,6 @@
+ package main
+ 
+ import (
+-	"bytes"
+ 	"crypto/rand"
+ 	"encoding/hex"
+ 	"encoding/json"
+@@ -1371,85 +1370,6 @@ func chatPrint(data chatAnswer) {
+ 	}
+ }
+ 
+-// chatFiltered says why this process's stdout may not reach its reader whole, or "" when nothing filters it: a pipe that
+-// another process of this session holds open (pull_delivery.filtered). A process exiting mid-scan is skipped; a table that
+-// cannot be read says so.
+-func chatFiltered() string {
+-	st, err := os.Stdout.Stat()
+-	if err != nil {
+-		return "its stdout could not be examined (" + err.Error() + ")"
+-	}
+-	if st.Mode()&os.ModeNamedPipe == 0 {
+-		return ""
+-	}
+-	sys, ok := st.Sys().(*syscall.Stat_t)
+-	if !ok {
+-		return "its stdout could not be examined (no inode)"
+-	}
+-	link := fmt.Sprintf("pipe:[%d]", sys.Ino)
+-	mine := map[int]bool{os.Getpid(): true}
+-	for pid := os.Getppid(); pid > 1 && !mine[pid]; {
+-		mine[pid] = true
+-		ppid, _, err := procStat(pid)
+-		if err != nil {
+-			return "its stdout could not be examined (" + err.Error() + ")"
+-		}
+-		pid = ppid
+-	}
+-	_, session, err := procStat(os.Getpid())
+-	if err != nil {
+-		return "its stdout could not be examined (" + err.Error() + ")"
+-	}
+-	names, err := os.ReadDir("/proc")
+-	if err != nil {
+-		return "its stdout could not be examined (" + err.Error() + ")"
+-	}
+-	for _, entry := range names {
+-		pid, err := strconv.Atoi(entry.Name())
+-		if err != nil || mine[pid] {
+-			continue
+-		}
+-		if _, sess, err := procStat(pid); err != nil || sess != session {
+-			continue
+-		}
+-		fds, err := os.ReadDir(fmt.Sprintf("/proc/%d/fd", pid))
+-		if err != nil {
+-			if errors.Is(err, os.ErrNotExist) {
+-				continue
+-			}
+-			return "its stdout could not be examined (" + err.Error() + ")"
+-		}
+-		for _, fd := range fds {
+-			if target, err := os.Readlink(fmt.Sprintf("/proc/%d/fd/%s", pid, fd.Name())); err == nil && target == link {
+-				return fmt.Sprintf("its output is piped to another program (pid %d), which may not show every row", pid)
+-			}
+-		}
+-	}
+-	return ""
+-}
+-
+-// procStat reads (ppid, session) from a stat line; the command name may hold spaces and parentheses, so the fields are
+-// read after its last ')'.
+-func procStat(pid int) (int, int, error) {
+-	raw, err := os.ReadFile(fmt.Sprintf("/proc/%d/stat", pid))
+-	if err != nil {
+-		return 0, 0, err
+-	}
+-	rest := strings.Fields(string(raw[bytes.LastIndexByte(raw, ')')+1:]))
+-	if len(rest) < 4 {
+-		return 0, 0, errors.New("short stat line")
+-	}
+-	ppid, err := strconv.Atoi(rest[1])
+-	if err != nil {
+-		return 0, 0, err
+-	}
+-	session, err := strconv.Atoi(rest[3])
+-	if err != nil {
+-		return 0, 0, err
+-	}
+-	return ppid, session, nil
+-}
+-
+ // parseChatReadArgs accepts flags before or after the seat name (`read --dm X --last 3`), and `--dm X`/`--dm=X` as the seat.
+ func parseChatReadArgs(args []string) (fields map[string]any, sock string, timeoutMs int, keyFile string, deliver bool, errMsg string) {
+ 	fields = map[string]any{"client": chatClientFacts()}
+diff --git a/cmd/fleet/chatfiltered_linux.go b/cmd/fleet/chatfiltered_linux.go
+new file mode 100644
+--- /dev/null
++++ b/cmd/fleet/chatfiltered_linux.go
+@@ -0,0 +1,92 @@
++//go:build linux
++
++package main
++
++import (
++	"bytes"
++	"errors"
++	"fmt"
++	"os"
++	"strconv"
++	"strings"
++	"syscall"
++)
++
++// chatFiltered says why this process's stdout may not reach its reader whole, or "" when nothing filters it: a pipe that
++// another process of this session holds open (pull_delivery.filtered). A process exiting mid-scan is skipped; a table that
++// cannot be read says so.
++func chatFiltered() string {
++	st, err := os.Stdout.Stat()
++	if err != nil {
++		return "its stdout could not be examined (" + err.Error() + ")"
++	}
++	if st.Mode()&os.ModeNamedPipe == 0 {
++		return ""
++	}
++	sys, ok := st.Sys().(*syscall.Stat_t)
++	if !ok {
++		return "its stdout could not be examined (no inode)"
++	}
++	link := fmt.Sprintf("pipe:[%d]", sys.Ino)
++	mine := map[int]bool{os.Getpid(): true}
++	for pid := os.Getppid(); pid > 1 && !mine[pid]; {
++		mine[pid] = true
++		ppid, _, err := procStat(pid)
++		if err != nil {
++			return "its stdout could not be examined (" + err.Error() + ")"
++		}
++		pid = ppid
++	}
++	_, session, err := procStat(os.Getpid())
++	if err != nil {
++		return "its stdout could not be examined (" + err.Error() + ")"
++	}
++	names, err := os.ReadDir("/proc")
++	if err != nil {
++		return "its stdout could not be examined (" + err.Error() + ")"
++	}
++	for _, entry := range names {
++		pid, err := strconv.Atoi(entry.Name())
++		if err != nil || mine[pid] {
++			continue
++		}
++		if _, sess, err := procStat(pid); err != nil || sess != session {
++			continue
++		}
++		fds, err := os.ReadDir(fmt.Sprintf("/proc/%d/fd", pid))
++		if err != nil {
++			if errors.Is(err, os.ErrNotExist) {
++				continue
++			}
++			return "its stdout could not be examined (" + err.Error() + ")"
++		}
++		for _, fd := range fds {
++			if target, err := os.Readlink(fmt.Sprintf("/proc/%d/fd/%s", pid, fd.Name())); err == nil && target == link {
++				return fmt.Sprintf("its output is piped to another program (pid %d), which may not show every row", pid)
++			}
++		}
++	}
++	return ""
++}
++
++// procStat reads (ppid, session) from a stat line; the command name may hold spaces and parentheses, so the fields are
++// read after its last ')'.
++func procStat(pid int) (int, int, error) {
++	raw, err := os.ReadFile(fmt.Sprintf("/proc/%d/stat", pid))
++	if err != nil {
++		return 0, 0, err
++	}
++	rest := strings.Fields(string(raw[bytes.LastIndexByte(raw, ')')+1:]))
++	if len(rest) < 4 {
++		return 0, 0, errors.New("short stat line")
++	}
++	ppid, err := strconv.Atoi(rest[1])
++	if err != nil {
++		return 0, 0, err
++	}
++	session, err := strconv.Atoi(rest[3])
++	if err != nil {
++		return 0, 0, err
++	}
++	return ppid, session, nil
++}
+diff --git a/cmd/fleet/chatfiltered_other.go b/cmd/fleet/chatfiltered_other.go
+new file mode 100644
+--- /dev/null
++++ b/cmd/fleet/chatfiltered_other.go
+@@ -0,0 +1,8 @@
++//go:build !linux
++
++package main
++
++// chatFiltered is Linux-only (/proc/<pid>/stat and /proc/<pid>/fd); non-Linux hosts such as
++// macOS have no /proc, so return "" rather than failing with ENOENT and blocking read cursor
++// advancement on every piped read.
++func chatFiltered() string { return "" }
+diff --git a/cmd/fleet/chatfiltered_other_test.go b/cmd/fleet/chatfiltered_other_test.go
+new file mode 100644
+--- /dev/null
++++ b/cmd/fleet/chatfiltered_other_test.go
+@@ -0,0 +1,11 @@
++//go:build !linux
++
++package main
++
++import "testing"
++
++func TestChatFilteredOtherReturnsEmpty(t *testing.T) {
++	if got := chatFiltered(); got != "" {
++		t.Fatalf("chatFiltered() = %q, want empty string on non-Linux", got)
++	}
++}
+diff --git a/cmd/fleet/gen5_chat_filtered_linux_test.go b/cmd/fleet/gen5_chat_filtered_linux_test.go
+new file mode 100644
+--- /dev/null
++++ b/cmd/fleet/gen5_chat_filtered_linux_test.go
+@@ -0,0 +1,16 @@
++//go:build linux
++
++package main
++
++import (
++	"os"
++	"testing"
++)
++
++// On Linux, the /proc-backed procStat helper remains compiled and functional.
++func TestGen5ChatFilteredLinuxProcStat(t *testing.T) {
++	ppid, sess, err := procStat(os.Getpid())
++	if err != nil || ppid <= 0 || sess <= 0 {
++		t.Fatalf("procStat(self) = (%d, %d, %v), want positive ppid/session and nil err", ppid, sess, err)
++	}
++}
+diff --git a/cmd/fleet/gen5_chat_filtered_test.go b/cmd/fleet/gen5_chat_filtered_test.go
+new file mode 100644
+--- /dev/null
++++ b/cmd/fleet/gen5_chat_filtered_test.go
+@@ -0,0 +1,59 @@
++package main
++
++import (
++	"go/ast"
++	"go/build"
++	"go/parser"
++	"go/token"
++	"strings"
++	"testing"
++)
++
++// On non-Linux (e.g. macOS), /proc does not exist: chatFiltered() must not probe /proc or
++// procStat, which otherwise returns an error cut string on every piped read and prevents
++// delivery.rs from advancing the read cursor (task/13991 B3).
++func TestGen5ChatFilteredNonLinuxDoesNotReadProc(t *testing.T) {
++	ctx := build.Default
++	ctx.GOOS = "darwin"
++	ctx.GOARCH = "arm64"
++	ctx.CgoEnabled = false
++	pkg, err := ctx.ImportDir(".", 0)
++	if err != nil {
++		t.Fatalf("import cmd/fleet for darwin/arm64: %v", err)
++	}
++	fset := token.NewFileSet()
++	var foundFile string
++	var foundDecl *ast.FuncDecl
++	for _, name := range pkg.GoFiles {
++		f, err := parser.ParseFile(fset, name, nil, 0)
++		if err != nil {
++			t.Fatalf("parse %s: %v", name, err)
++		}
++		for _, d := range f.Decls {
++			fn, ok := d.(*ast.FuncDecl)
++			if ok && fn.Recv == nil && fn.Name.Name == "chatFiltered" {
++				if foundDecl != nil {
++					t.Fatalf("duplicate chatFiltered() for darwin: %s and %s", foundFile, name)
++				}
++				foundFile = name
++				foundDecl = fn
++			}
++		}
++	}
++	if foundDecl == nil {
++		t.Fatalf("darwin/arm64 build has no chatFiltered() declaration")
++	}
++	ast.Inspect(foundDecl.Body, func(n ast.Node) bool {
++		switch x := n.(type) {
++		case *ast.Ident:
++			if x.Name == "procStat" {
++				t.Errorf("darwin chatFiltered() in %s references Linux-only procStat", foundFile)
++			}
++		case *ast.BasicLit:
++			if strings.Contains(x.Value, "/proc") {
++				t.Errorf("darwin chatFiltered() in %s references /proc (%s)", foundFile, x.Value)
++			}
++		}
++		return true
++	})
++}

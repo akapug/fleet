@@ -1,8 +1,3 @@
-//! Rule calibration (Duty 6, gen3 `fleetd/calibrate.py`):
-//! labels each rule firing by what the seat did next, proposes/rehearses/applies store and
-//! `door.rules` tweaks with replay verification and undo receipts, writes the morning report,
-//! and records the `fires-v1` fire census across inject-ledger, per-seat fire logs, and
-//! relevance-ledger.
 
 mod fires;
 mod propose;
@@ -92,7 +87,6 @@ pub(crate) fn sha256_hex(text: &str) -> String { fleetd_infra::crypto::sha256_he
 pub(crate) fn epoch_iso(epoch: i64) -> String {
     UtcTimestamp::from_unix_parts(epoch, 0).map(|t| t.format_utc_seconds()).unwrap_or_else(|| "1970-01-01T00:00:00Z".to_string())
 }
-/// gen3 calibrate.py:2037 `pk.strict_ts_epoch(ts)`, in whole seconds.
 pub(crate) fn strict_iso_epoch(ts: &str) -> Option<i64> { fleetd_infra::time::strict_ts_epoch(ts).map(|e| e as i64) }
 pub(crate) fn read_json_or(path: &Path, default: Value) -> Value {
     match read_regular(path) {
@@ -292,7 +286,6 @@ fn parse_cli(args: &[String]) -> Result<CliArgs, (i32, String)> {
     Ok(CliArgs { verb, arg, hours, compare, as_json, state_root, days, dry, out })
 }
 
-/// Entrypoint for `fleetd tick calibrate [ARGS...]` (Duty 6, gen3 `fleetd/calibrate.py`).
 pub fn tick_main<F>(args: &[String], default_global: Option<PathBuf>, out: &mut dyn Write, err: &mut dyn Write, post_room: F) -> i32
 where
     F: Fn(&Path, &str, &str) -> Result<(), String>,

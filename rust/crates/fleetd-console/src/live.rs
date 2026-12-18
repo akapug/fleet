@@ -1,9 +1,3 @@
-//! The console's live reads: the pages gen3 draws from the resident's own ops and products, never from a file the console
-//! invents. Gen3's console reads the task ledger through `console.op("task.list")` (fleetd/console_pages.py:1958 `_tasks`)
-//! and a row through `fab task show ROW --json` (fleetd/ownerforms.py:721 `force_read`), the whisper fire log through
-//! fleetd/hooks/firelog.py (`fleet store whispers` reads the same log, fleetd/hooks/store/whispers.py), and its settings
-//! through the settings product (fleetd/console_pages.py:880 `settings_read`). Here each is a binding the front's
-//! composition gives the console (`Console::with_live`, `DecisionStore::with_ops`): duty 8's and duty 11's own answers.
 
 use crate::backing::{PageData, SourceReport};
 use crate::settings::ConsoleSettings;
@@ -14,11 +8,8 @@ use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-/// One op through the front's own router, in process, as the console (gen3 `console.op`): `(op, request) -> data`, Err
-/// naming why. The front refuses every op that writes (crate docs: the console's pages only read).
 pub type LocalOp = Arc<dyn Fn(&str, Map<String, Value>) -> Result<Value, String> + Send + Sync>;
 
-/// The settings product's read for the Settings page (gen3 `settings_read`): `(product, q, rows cap) -> page data`.
 pub type SettingsRead = Arc<dyn Fn(&str, &str, usize) -> Result<Value, String> + Send + Sync>;
 
 /// Maximum staleness multiple of `ttl` before a held capacity board expires and the foreground
@@ -44,10 +35,24 @@ struct BoardCacheState {
 /// Past `BOARD_STALE_MULTIPLIER * ttl` (or when a background refresh fails), the held entry is
 /// discarded and the foreground draw reads synchronously, surfacing `Err(why)` -> `UNKNOWN` rather
 /// than clinging to an arbitrarily old board.
-#[derive(Clone, Default)]
-pub struct BoardCache(Arc<Mutex<BoardCacheState>>);
+#[derive(Clone)]
+pub struct BoardCache {
+    state: Arc<Mutex<BoardCacheState>>,
+    now: Arc<dyn Fn() -> Instant + Send + Sync>,
+}
+
+impl Default for BoardCache {
+    fn default() -> Self {
+        Self::with_clock(Arc::new(Instant::now))
+    }
+}
 
 impl BoardCache {
+    /// Board cache reading elapsed age from `now` (`Default` uses `Instant::now`).
+    pub fn with_clock(now: Arc<dyn Fn() -> Instant + Send + Sync>) -> Self {
+        Self { state: Arc::new(Mutex::new(BoardCacheState::default())), now }
+    }
+
     pub(crate) fn get_or_refresh(&self, op: &LocalOp, ttl_s: f64) -> Result<BoardRead, String> {
         let Ok(ttl) = Duration::try_from_secs_f64(ttl_s) else {
             return capacity_board_doc(op).map(|doc| BoardRead { doc, held_age: None });
@@ -57,9 +62,9 @@ impl BoardCache {
         }
         let max_age = ttl.saturating_mul(BOARD_STALE_MULTIPLIER);
         let mut need_bg = false;
-        if let Ok(mut guard) = self.0.lock() {
+        if let Ok(mut guard) = self.state.lock() {
             if let Some((at, doc)) = &guard.cached {
-                let age = at.elapsed();
+                let age = (self.now)().saturating_duration_since(*at);
                 if age < max_age {
                     let stale = age >= ttl;
                     let out = doc.clone();
@@ -77,7 +82,7 @@ impl BoardCache {
                                 struct FillGuard(BoardCache);
                                 impl Drop for FillGuard {
                                     fn drop(&mut self) {
-                                        if let Ok(mut g) = (self.0).0.lock() {
+                                        if let Ok(mut g) = self.0.state.lock() {
                                             g.filling = false;
                                         }
                                     }
@@ -85,21 +90,21 @@ impl BoardCache {
                                 let _guard = FillGuard(cache.clone());
                                 match capacity_board_doc(&op) {
                                     Ok(fresh) => {
-                                        if let Ok(mut g) = cache.0.lock() {
-                                            g.cached = Some((Instant::now(), fresh));
+                                        if let Ok(mut g) = cache.state.lock() {
+                                            g.cached = Some(((cache.now)(), fresh));
                                         }
                                     }
                                     Err(_) => {
                                         // Drop the stale board when refresh fails so the next draw
                                         // reads synchronously and surfaces UNKNOWN with the reason.
-                                        if let Ok(mut g) = cache.0.lock() {
+                                        if let Ok(mut g) = cache.state.lock() {
                                             g.cached = None;
                                         }
                                     }
                                 }
                             });
                         if spawned.is_err() {
-                            if let Ok(mut g) = self.0.lock() {
+                            if let Ok(mut g) = self.state.lock() {
                                 g.filling = false;
                             }
                         }
@@ -110,13 +115,13 @@ impl BoardCache {
         }
         match capacity_board_doc(op) {
             Ok(fresh) => {
-                if let Ok(mut guard) = self.0.lock() {
-                    guard.cached = Some((Instant::now(), fresh.clone()));
+                if let Ok(mut guard) = self.state.lock() {
+                    guard.cached = Some(((self.now)(), fresh.clone()));
                 }
                 Ok(BoardRead { doc: fresh, held_age: None })
             }
             Err(why) => {
-                if let Ok(mut guard) = self.0.lock() {
+                if let Ok(mut guard) = self.state.lock() {
                     guard.cached = None;
                 }
                 Err(why)
@@ -125,8 +130,6 @@ impl BoardCache {
     }
 }
 
-/// One of the owner's own seat verbs, run through the front as him (gen3 ownerops.py `_owner_seat_verb`): its exit code and
-/// what it said, or None when it gave no answer within `owner_web.seat_timeout_s`.
 pub type OwnerVerb = Arc<dyn Fn(&[&str]) -> Option<(i64, String)> + Send + Sync>;
 
 /// What the front's composition binds; an unbound one falls back to the backing store in standalone tests.
@@ -185,7 +188,6 @@ fn nonempty_str<'a>(m: &'a Map<String, Value>, k: &str) -> Option<&'a str> {
     m.get(k).and_then(Value::as_str).filter(|s| !s.is_empty())
 }
 
-/// A duty-8 task verb's `{stdout, stderr, exit}` through the op (gen3 `console.op(...)` / ownerforms `_verb_json`).
 pub struct Verb {
     pub stdout: String,
     pub stderr: String,
@@ -201,20 +203,17 @@ pub fn task_verb(op: &LocalOp, name: &str, args: &[&str]) -> Result<Verb, String
     })
 }
 
-/// gen3 ownerforms `_verb_json`: the verb's stdout as JSON, or why not (its stderr's first line, else its exit).
 pub fn verb_json(verb: &Verb) -> Result<Value, String> {
     check_exit(verb.exit, &verb.stderr)?;
     serde_json::from_str(&verb.stdout).map_err(|e| format!("the answer is no JSON: {e}"))
 }
 
-/// gen3 console_pages.py:1906 STAGES.
 const STAGES: &[(&str, &str)] = &[
     ("building", "Being built"),
     ("review", "In review"),
     ("landed", "Landed, waiting for its check"),
     ("todo", "To do"),
 ];
-/// gen3 console_pages.py:1907 WORK_KEYS.
 const WORK_KEYS: &[&str] = &[
     "id", "title", "status", "owner", "project", "priority", "last_updated", "ts", "labels", "continued_as",
 ];
@@ -223,8 +222,6 @@ fn priority_rank(row: &Value) -> u32 {
     str_at(row, "priority").and_then(|p| p.strip_prefix('P')).and_then(|n| n.parse().ok()).unwrap_or(9)
 }
 
-/// gen3 console_pages.py:1982 `_current_ledger`: a native fleet row, `task/<n>` on the fleet project - or on no
-/// project, which is fleet's (the default a fresh task store files under).
 fn current_ledger(row: &Value) -> bool {
     str_at(row, "id").is_some_and(|id| id.starts_with("task/")) && matches!(str_at(row, "project"), None | Some("fleet"))
 }
@@ -237,8 +234,6 @@ fn now_s() -> f64 {
     UtcTimestamp::now().map_or(0.0, UtcTimestamp::as_unix_f64)
 }
 
-/// gen3 console_pages.py:1958 `_tasks`: `fab task list --json --all-projects` through duty 8, kept to the fields a board
-/// draws, with what the list said it left out (`fab task: ...` on stderr).
 pub(crate) fn tasks(op: &LocalOp) -> Result<(Vec<Value>, Vec<String>), String> {
     let verb = task_verb(op, "task.list", &["--json", "--all-projects"])?;
     check_exit(verb.exit, &verb.stderr)?;
@@ -259,8 +254,6 @@ pub(crate) fn tasks(op: &LocalOp) -> Result<(Vec<Value>, Vec<String>), String> {
     Ok((rows, notes))
 }
 
-/// gen3 console_pages.py:2066 `work_read`: the current fleet ledger by stage, its P3 exceptions apart, every other ledger
-/// counted as lineage.
 pub fn work(sources: &LiveSources, settings: &ConsoleSettings, query: &Map<String, Value>) -> PageData {
     let Some(op) = sources.op.as_ref() else { return unbound("task ledger", "duty 8's task.list") };
     let (rows, notes) = match tasks(op) {
@@ -345,8 +338,6 @@ fn flatten_whispers(seat_map: &Map<String, Value>) -> Vec<Value> {
     }).collect()
 }
 
-/// gen3 console_pages.py:765 `whispers_read` over the fire log: `fleet store whispers --hours H [--seat S] --json`
-/// through duty 11's `store.command`, which reads `inject.fire_log_dir` as gen3's firelog.window does.
 pub fn whispers(sources: &LiveSources, settings: &ConsoleSettings, query: &Map<String, Value>) -> PageData {
     let Some(op) = sources.op.as_ref() else { return unbound("whisper fire log", "duty 11's fleet store whispers") };
     let hours = query.get("hours").and_then(Value::as_str).and_then(|h| h.parse::<u64>().ok())
@@ -375,8 +366,6 @@ pub fn whispers(sources: &LiveSources, settings: &ConsoleSettings, query: &Map<S
     ok("whisper fire log", &what, json_map(json!({"hours": hours, "seat": seat, "rows": flatten_whispers(seat_map)})))
 }
 
-/// The words the Capacity page asks duty 10 (gen3 fleet/web_app/views/capacity.mjs read `fleet capacity board`): every
-/// roster seat, the hidden ones too, since gen3's page (fleetd/console_capacity.py:52 `_read`) leaves out only Retired.
 pub const CAPACITY_WORDS: [&str; 4] = ["capacity", "board", "--json", "--all"];
 
 fn capacity_board_doc(op: &LocalOp) -> Result<Value, String> {
@@ -432,11 +421,6 @@ fn summarize_board_lanes(doc: &Value) -> Value {
     })
 }
 
-/// gen3 fleetd/console_capacity.py:44 `_read`: each seat's state, live subagents, cap and room. Here they are one answer of
-/// duty 10's board through the front's router, the rows `fleet capacity board` prints: `live` is duty 2's verdict word,
-/// `running` the seat's fresh free-slots memo, `cap` the spawn door's resolver (`capacity::Inputs::resolve`, gen3
-/// `subagent_cap.limit_and_source`) and the room is AVAILABLE, the measured ceiling less what runs. A column that did not
-/// read carries the board's own reason for that seat, never a bare blank.
 pub fn capacity(sources: &LiveSources) -> PageData {
     const NAME: &str = "capacity board";
     let Some(op) = sources.op.as_ref() else { return unbound(NAME, "duty 10's fleet capacity board") };
@@ -452,7 +436,7 @@ pub fn capacity(sources: &LiveSources) -> PageData {
         .flat_map(|(project, p)| p.get("seats").and_then(Value::as_array).into_iter().flatten().map(move |r| (project, r)))
         .filter(|(_, r)| !str_at(r, "live").is_some_and(|w| w.eq_ignore_ascii_case("retired")))
         .map(|(project, r)| json!({
-            "seat": r["seat"], "project": str_at(r, "project").unwrap_or(project.as_str()), "family": r["family"],
+            "seat": r["seat"], "project": str_at(r, "project").unwrap_or(project.as_str()), "family": r["registered_family"],
             "state": r["live"], "state_why": r["live_why"],
             "running": r["running"], "running_why": r["running_why"],
             "cap": r["cap"], "cap_source": r["cap_source"], "cap_why": r["cap_why"],
@@ -462,7 +446,6 @@ pub fn capacity(sources: &LiveSources) -> PageData {
     ok(NAME, &what, json_map(json!({"count": records.len(), "records": records, "read_at": doc["at"]})))
 }
 
-/// gen3 console_pages.py:880 `settings_read` through the settings product the front binds.
 pub fn settings_page(sources: &LiveSources, settings: &ConsoleSettings, query: &Map<String, Value>) -> PageData {
     let Some(read) = sources.settings.as_ref() else { return unbound("settings product", "duty 11's settings product") };
     let product = if query.get("product").and_then(Value::as_str) == Some("fab") { "fab" } else { "fleet" };
@@ -562,8 +545,6 @@ pub fn signing(mut base: PageData, sources: &LiveSources) -> PageData {
     base
 }
 
-// The planner's BURST_OF group (task/13848). The five-hour view and account rooms are
-// evidence for the same week, not additional budgets. Never match display names or seat suffixes.
 fn gemini_room(p: &Value) -> bool {
     let group = |k| str_at(p, k).is_some_and(|g| g.eq_ignore_ascii_case("gemini models"));
     (p["family"] == "antigravity" && group("quota_group")) || group("burst_of")
@@ -605,7 +586,11 @@ fn weekly_card(read: &BoardRead) -> Option<Value> {
         let seats = board["projects"].as_object().into_iter().flat_map(|ps| ps.values())
             .flat_map(|p| p["seats"].as_array().into_iter().flatten())
             .filter(|s| s["effective_cap_evidence"]["pool_id"] == m["pool"] && !is_inactive_seat(str_at(s, "live")))
-            .filter_map(|s| Some(format!("{} {}", str_at(s, "seat")?, s["effective_cap"].as_i64()?))).collect::<Vec<_>>();
+            .filter_map(|s| {
+                // The trainer on the board row is not the quota pool or the program that drew from it.
+                let family = str_at(s, "registered_family").unwrap_or(fleetd_seats::seatwords::UNKNOWN_WORD);
+                Some(format!("{} {} (family: {family})", str_at(s, "seat")?, s["effective_cap"].as_i64()?))
+            }).collect::<Vec<_>>();
         if !seats.is_empty() { notes.push(format!("lane ceilings: {}", seats.join(", "))); }
     } else {
         notes.push("combined week unread".into());

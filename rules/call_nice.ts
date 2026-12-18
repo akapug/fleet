@@ -1,5 +1,3 @@
-// fleetd/hooks/rungs/call_nice.py as a hosted rule: a heavy command runs niced, every other call stays byte-preserving.
-//
 // Ported by hand, line for line, in the rung's own order of reads: the level first (0 is off and reads nothing else),
 // then the command's own `renice ` lead, then the heavy patterns, and only then the shell reading.
 //

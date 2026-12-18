@@ -1,9 +1,3 @@
-//! The owner's decision cards, as ONE copy every door runs (gen3 fleetd/ownerqueue.py: the `Queue` card arms
-//! `file_decision`, `file_request`, `decide`, `deliver_verdict`, `comment_decision`, `revise_decision`, `withdraw_decision`,
-//! `dismiss_decision`, `answer_request` and `web_queue`, the card grammar `parse_card_body`, and the words each refusal and
-//! DM carries). His web queue (fleetd-console decisions.rs) acts through his door, `By::Owner`; a seat's `fleet decide`
-//! (fleetd-tasks owner/cards.rs) acts as that seat, `By::Seat`. Each door keeps only its own words (an HTTP answer, a CLI
-//! line); which card may change, how, and what its asker is told is decided here.
 
 use crate::post::{dm as chat_dm, PostOptions};
 use crate::rows::read_checked;
@@ -21,7 +15,6 @@ use std::process::Command;
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
-/// gen3 DECISIONS_LEDGER: the card ledger's file name under the fleet's global dir.
 pub const DECISIONS_LEDGER: &str = "owner-decisions.jsonl";
 pub const FILED_BY: &str = "filed_by";
 pub const CLAIM: &str = "owner_push_claim";
@@ -29,12 +22,18 @@ pub const WITHDRAWN: &str = "withdrawn";
 pub const DISMISSED: &str = "dismissed";
 pub const ANSWERED: &str = "answered";
 pub const OWNER: &str = "owner";
-/// gen3 CLOSED_SHOWN: the most recent closed cards his page lists under the open ones.
 pub const CLOSED_SHOWN: usize = 8;
-/// gen3 DECISION_LOSS_WINDOW_S: a delivered card whose DM is gone reads as lost on his page only this long.
 pub const DECISION_LOSS_WINDOW_S: f64 = 48.0 * 3600.0;
-/// gen3 MAX_OPTIONS (`decide.max_options` in gen5's duty-8 settings).
 pub const MAX_OPTIONS: usize = 9;
+/// A ledger read's tries when the causal chain moves under the cold verify: the first read plus two more, each a
+/// `lock_poll` apart — a writer's seal lands well inside that, a chain that keeps moving does not.
+const READ_VERIFY_ATTEMPTS: usize = 3;
+/// Test seam for the read retry: called with the 1-based attempt number before each try, so a test can move the
+/// chain at a deterministic boundary instead of racing a timer. Never set outside `#[cfg(test)]`.
+#[cfg(test)]
+type RetrySeam = std::sync::Mutex<Option<std::sync::Arc<dyn Fn(usize) + Send + Sync>>>;
+#[cfg(test)]
+static READ_RETRY_SEAM: RetrySeam = std::sync::Mutex::new(None);
 pub const OWNER_DOORS: &str = "the owner's doors are the web queue (fleet web, the work tab) and his phone";
 pub const REVISE_DOOR: &str = "the ASKER revises its own card; the owner says \"not yet\" with a comment, and another seat adds to the card with `fleet decide comment <id> <text>`";
 pub const WITHDRAW_DOOR: &str = "the ASKER withdraws its own open card, and another seat adds to a card with `fleet decide comment <id> <text>`";
@@ -43,10 +42,7 @@ pub const ANSWER_DOOR: &str = "the seat a request card names answers it with `fl
 pub const NO_CHAT: &str = "no chat store bound to this queue, so no DM was written";
 /// Fallback refusal if the shipped settings catalog fails to load when judging a typed grant.
 pub const GRANTS_NOT_BUILT: &str = "the shipped settings catalog could not be loaded to judge this typed grant; file the card without the `:: authorize` tail";
-/// What a close records when no project clone is registered to scan for doc lines citing `decide:<id>`
-/// (gen3 `owneraskcites.citing` when `root` is absent).
 pub const CITATIONS_NOT_BUILT: &str = "not scanned: no clone under no project";
-/// gen3 `_REFUSAL_LABEL_HEADS`: an option whose label starts with one of these reads as no, so it may carry no grant.
 const REFUSAL_HEADS: [&str; 19] = [
     "no", "nope", "not", "never", "dont", "don't", "reject", "deny", "refuse", "veto", "block", "decline", "cancel", "defer",
     "later", "wait", "hold", "pass", "skip",
@@ -149,14 +145,12 @@ pub fn filed_by_owner(row: &Row) -> bool {
     s(row, FILED_BY) == OWNER
 }
 
-/// gen3 names `_canonical_recipient` (crate::names): one exact seat token, its @ dropped and casefolded, or the refusal.
 pub fn canonical(v: &str) -> Result<String, String> {
     crate::names::canonical(v).ok_or_else(|| "canonical recipient must be an exact seat token".into())
 }
 
 pub use crate::names::recipient_matches;
 
-/// gen3 `pk.now_ts`.
 pub fn now_ts() -> String {
     iso(now())
 }
@@ -169,14 +163,12 @@ fn iso(epoch: f64) -> String {
     UtcTimestamp::from_unix_parts(epoch.floor() as i64, 0).map_or_else(String::new, UtcTimestamp::format_utc_seconds)
 }
 
-/// gen3 `os.urandom(4).hex()`: a new row id.
 pub fn new_id() -> Result<String, String> {
     fleetd_infra::crypto::random_bytes::<4>()
         .map(|b| fleetd_infra::crypto::hex_encode(&b))
         .map_err(|e| format!("urandom: {e}"))
 }
 
-/// gen3 `unchanged.said`: the one line an act that changes nothing answers.
 fn said(subject: &str, state: &str) -> String {
     format!("{subject}: already {state}: nothing was written and nobody was told")
 }
@@ -187,7 +179,6 @@ fn collapse(text: &str) -> String {
 
 // -- the card's own readings --------------------------------------------------------------------------------------------
 
-/// gen3 `card_rev`: the card's revision; a missing one is 1, and one that is no positive whole number is unreadable.
 pub fn card_rev(row: &Row) -> Option<i64> {
     match row.get("rev") {
         None | Some(Value::Null) => Some(1),
@@ -200,7 +191,6 @@ fn rev_word(rev: Option<i64>) -> String {
     rev.map_or("None".into(), |r| r.to_string())
 }
 
-/// gen3 `claimed`: this tree's live claim on the card's current push.
 pub fn claimed(r: &Row) -> bool {
     let (Some(claim), Some(stamp)) = (r.get(CLAIM).and_then(Value::as_str), r.get("owner_pushed_ts")) else {
         return false;
@@ -212,12 +202,10 @@ pub fn claimed(r: &Row) -> bool {
     parts.len() == 3 && Some(parts[0]) == stamp.as_str() && parts[1] == rev_word(card_rev(r))
 }
 
-/// gen3 `pushed`: did a push of the card's current text leave the machine.
 pub fn pushed(r: &Row) -> bool {
     truthy(r.get("owner_pushed_ts")) && !claimed(r)
 }
 
-/// gen3 `default_options`: a card with no option lines is approve or reject.
 pub fn default_options() -> Vec<Value> {
     vec![
         json!({"key": "approve", "label": "Approve", "consequence": "proceed as proposed", "recommended": false}),
@@ -225,7 +213,6 @@ pub fn default_options() -> Vec<Value> {
     ]
 }
 
-/// gen3 `request_options`: the choices a request card the OWNER files carries, the ones a seat can stand behind.
 pub fn request_options() -> Vec<Value> {
     vec![
         json!({"key": "yes", "label": "Yes", "consequence": "it is done; the comment says how", "recommended": false}),
@@ -259,8 +246,6 @@ fn first_chars(s: &str, n: usize) -> String {
     s.chars().take(n).collect()
 }
 
-/// gen3 `parse_card_body`: the heredoc grammar, a context paragraph and then `* <label> :: <consequence>` lines
-/// (`*!` the recommended one), each option's trailing `:: authorize settings ...` a typed grant.
 pub fn parse_body(body: &str, max_options: usize) -> Result<(String, Vec<Value>), String> {
     let (mut context, mut opts): (Vec<&str>, Vec<Value>) = (Vec::new(), Vec::new());
     for line in splitlines(body) {
@@ -333,7 +318,6 @@ fn split5(text: &str) -> Vec<&str> {
     out
 }
 
-/// gen3 `_authorize_error`: the typed grant an option's tail spells, as data.
 fn parse_grant(spec: &str) -> Result<Value, String> {
     let words = split5(spec);
     if words.len() < 4 || words[0] != "authorize" || words[1] != "settings" || !["set", "revert"].contains(&words[2]) {
@@ -438,7 +422,6 @@ fn catalog_value_error(key: &str, value: &Value, entry: &Row) -> Option<String> 
     }
 }
 
-/// gen3 `_authorize_field_error`: shape, an owner-only settings key, and (for `set`) a schema-valid value.
 fn authorize_field_error(authorize: &Value, catalog: &Row) -> Option<String> {
     let Some(auth) = authorize.as_object() else {
         return Some(format!("authorize is a typed fact dict, not {}", pyrepr(Some(authorize))));
@@ -471,8 +454,6 @@ fn authorize_field_error(authorize: &Value, catalog: &Row) -> Option<String> {
     None
 }
 
-/// gen3 `_options_authorize_error`: a grant on a refusal-labelled option, or one that names no owner-only key
-/// or a value its schema refuses, refuses the card.
 fn grant_error(options: &[Value]) -> Option<String> {
     for o in options.iter().filter_map(Value::as_object) {
         let Some(authorize) = o.get("authorize") else { continue };
@@ -493,7 +474,17 @@ fn grant_error(options: &[Value]) -> Option<String> {
     None
 }
 
-/// gen3 `_pick_option`: the exact key, then the casefolded exact label, never a substring.
+pub const OWN_WORDS: &str = "own-words";
+
+/// What an [`OWN_WORDS`] verdict picks. Read before the card's options, so an option that borrows the word can never
+/// mint its grant from a typed answer.
+fn own_words(comment: &str) -> Result<Row, Refused> {
+    if comment.trim().is_empty() {
+        return Err(Refused::No("an answer in your own words needs the words. Nothing was recorded".into()));
+    }
+    Ok(obj(json!({"key": OWN_WORDS, "label": "Answered in own words", "consequence": "the comment that follows is the answer"})))
+}
+
 pub fn pick(row: &Row, choice: &str) -> Option<Row> {
     let want = choice.trim();
     let opts = options(row);
@@ -563,7 +554,6 @@ fn check_title_context(kind: &str, title: &str, context: &str) -> Result<String,
     Ok(title)
 }
 
-/// gen3 `_closed_refusal`: a card closed by a recorded state, in its own words (gen3's `Withdrawn`/`Dismissed`).
 fn closed_refusal(r: &Row) -> Option<Refused> {
     match s(r, "status") {
         WITHDRAWN => Some(Refused::Withdrawn(withdrawn_text(r))),
@@ -572,7 +562,6 @@ fn closed_refusal(r: &Row) -> Option<Refused> {
     }
 }
 
-/// gen3 `_carries_goal_criteria`.
 fn carries_goal_criteria(r: &Row) -> bool {
     refs_of(r).iter().any(|x| x.starts_with("goal-criteria:"))
 }
@@ -581,7 +570,6 @@ fn refs_of(r: &Row) -> Vec<String> {
     refs_list(r.get("refs"))
 }
 
-/// gen3 `_verdict_author`: who ruled, when it was not the owner.
 fn verdict_author(r: &Row, cards: &Cards) -> Option<String> {
     let v = sub(r, "verdict");
     let by = v.get("by");
@@ -595,7 +583,22 @@ fn decision_dm(mut head: String, id: &str, sub_row: &Row) -> String {
     head + &format!(" — full card: fleet decide show {id}")
 }
 
-/// gen3 `_verdict_text`: the ruling's DM to its asker.
+/// A limited door, not a grant. Check the original typed fields, not the
+/// simplified options shown to the browser. Legacy decisions may have no kind.
+pub const WINDOW_DOOR: &str = "from an approved window";
+pub const WINDOW_REFUSAL: &str = "Press this on your phone or laptop. This window cannot grant authority.";
+
+fn everyday_card(row: &Row) -> bool {
+    let ordinary = |r: &Row| {
+        ["authorize", "grant", "grants", "permission"].iter().all(|k| r.get(*k).is_none_or(Value::is_null))
+            && ["kind", "action_kind", "card_kind", "decision_kind", "action", "grant_kind"].iter().all(|k| {
+                r.get(*k).is_none_or(|v| v.is_null() || matches!(v.as_str(), Some("decision" | "ordinary" | "answer")))
+            })
+    };
+    ordinary(row) && row.get("options").and_then(Value::as_array)
+        .is_some_and(|opts| !opts.is_empty() && opts.iter().all(|o| o.as_object().is_some_and(ordinary)))
+}
+
 fn verdict_text(r: &Row, author: Option<&str>) -> String {
     let v = sub(r, "verdict");
     let id = py(r.get("id"));
@@ -608,15 +611,14 @@ fn verdict_text(r: &Row, author: Option<&str>) -> String {
         py(v.get("label")),
         py(v.get("consequence"))
     );
+    let head = if s(&v, "door") == WINDOW_DOOR { format!("[{WINDOW_DOOR}] {head}") } else { head };
     decision_dm(head, &id, &v)
 }
 
-/// gen3 `_decision_recent`: a card touched within the loss window.
 fn decision_recent(r: &Row, now: f64) -> bool {
     strict_ts_epoch(&closed_ts(r)).is_some_and(|then| now - then <= DECISION_LOSS_WINDOW_S)
 }
 
-/// gen3 `_request_text`: what the seat a request card asks is told.
 fn request_text(r: &Row) -> String {
     let id = py(r.get("id"));
     format!(
@@ -626,7 +628,6 @@ fn request_text(r: &Row) -> String {
     )
 }
 
-/// gen3 `_answer_text`: what the owner is told when the seat answers the card he filed.
 fn answer_text(r: &Row) -> String {
     let a = sub(r, "answer");
     let id = py(r.get("id"));
@@ -640,7 +641,6 @@ fn answer_text(r: &Row) -> String {
     decision_dm(head, &id, &a)
 }
 
-/// gen3 `_dismissed_text`: what the asking seat is told when the owner sets its card aside.
 fn dismissed_text(r: &Row) -> String {
     let d = sub(r, DISMISSED);
     let id = py(r.get("id"));
@@ -651,7 +651,6 @@ fn dismissed_text(r: &Row) -> String {
     )
 }
 
-/// gen3 owneraskcites `CITE` `(?<![\w-])decide:([0-9a-f]{8})(?![\w-])`: the card ids a text cites.
 fn cites(text: &str) -> Vec<String> {
     let edge = |c: Option<char>| c.is_none_or(|c| !(c.is_alphanumeric() || c == '_' || c == '-'));
     text.match_indices("decide:")
@@ -665,7 +664,6 @@ fn cites(text: &str) -> Vec<String> {
         .collect()
 }
 
-/// gen3 owneraskcites `close_tail`: the sentence a close carries about what cites the card.
 pub fn close_tail(row: &Row) -> String {
     let cited = refs_list(row.get("cited_by"));
     let mut tail = if !cited.is_empty() {
@@ -692,9 +690,6 @@ fn refs_list(v: Option<&Value>) -> Vec<String> {
 
 // -- the ports: the ledger fold, the chat, the author ---------------------------------------------------------------------
 
-/// One ledger of the owner's queue, folded last row per id (gen3 `ledgerfile.Fold`). A row whose own id is none is
-/// skipped; on the cards ledger, so is a row whose kind is not a card (gen3 `_latest_card`: a settings act rides the same
-/// ledger and is no card).
 pub struct Book {
     path: PathBuf,
     bounds: Bounds,
@@ -735,35 +730,53 @@ impl Book {
         Ok(self.ledger.as_mut().expect("opened above"))
     }
 
-    /// Catch the fold up (gen3 `Fold.read`); Err is why the ledger is unavailable.
     pub fn read(&mut self) -> Result<(), String> {
         let path = self.path();
         let cards = self.cards;
         let max_bytes = self.web_read_bytes;
-        let tail = self.ledger(max_bytes).and_then(|l| match max_bytes {
-            Some(limit) => l.read_bounded_jsonl(limit),
-            None => l.read(),
-        }).map_err(|f| unreadable(&path, f))?;
-        if tail.reset {
-            self.rows.clear();
-        }
-        for row in tail.rows.into_iter().flatten() {
-            let kind = row.get("kind");
-            if cards && !(matches!(kind, None | Some(Value::Null)) || kind.and_then(Value::as_str) == Some("decision")) {
-                continue;
+        // A writer seals `<ledger>.chain` while this read's cold verify checks it, and the verify's closing compare
+        // then reads a chain that moved under it ("causal chain changed during verification"): the append's race,
+        // not a torn ledger. The read re-proves the whole seal+ledger a bounded few times — `lock_poll` apart, the
+        // cadence the ledger's own waits poll at — before it says "cannot read"; a chain that keeps moving, or is
+        // really torn, still refuses once the bound is spent.
+        let mut fault = Fault::Read(String::new());
+        for attempt in 0..READ_VERIFY_ATTEMPTS {
+            #[cfg(test)]
+            if let Some(hook) = READ_RETRY_SEAM.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+                hook(attempt + 1);
             }
-            let id = match row.get("id") {
-                None | Some(Value::Null) => continue,
-                Some(id) => py(Some(id)),
-            };
-            self.rows.insert(id, row);
+            if attempt > 0 {
+                std::thread::sleep(self.bounds.lock_poll);
+            }
+            let read = self.ledger(max_bytes).and_then(|l| match max_bytes {
+                Some(limit) => l.read_bounded_jsonl(limit),
+                None => l.read(),
+            });
+            match read {
+                Ok(tail) => {
+                    if tail.reset {
+                        self.rows.clear();
+                    }
+                    for row in tail.rows.into_iter().flatten() {
+                        let kind = row.get("kind");
+                        if cards && !(matches!(kind, None | Some(Value::Null)) || kind.and_then(Value::as_str) == Some("decision")) {
+                            continue;
+                        }
+                        let id = match row.get("id") {
+                            None | Some(Value::Null) => continue,
+                            Some(id) => py(Some(id)),
+                        };
+                        self.rows.insert(id, row);
+                    }
+                    return Ok(());
+                }
+                Err(f @ Fault::Read(_)) => fault = f,
+                Err(f) => return Err(unreadable(&path, f)),
+            }
         }
-        Ok(())
+        Err(unreadable(&path, fault))
     }
 
-    /// The writer lock every writer of this ledger takes; None when it can't be had (gen3: "ledger unwritable").
-    /// Takes `<ledger>.lock` BEFORE opening/verifying the ledger (gen3 `ledgerfile.locked` order), so cold
-    /// verification never races an active writer or masks a damaged chain as "ledger unwritable".
     pub fn lock(&mut self) -> Option<LockGuard> {
         if std::fs::symlink_metadata(&self.path).is_ok_and(|m| m.file_type().is_symlink()) {
             return None;
@@ -779,7 +792,6 @@ impl Book {
         written && (self.web_read_bytes.is_some() || self.read().is_ok())
     }
 
-    /// Append under the writer lock (gen3 `ledgerfile.append`, which takes the lock itself).
     pub fn append_locked(&mut self, row: &Row) -> bool {
         match self.lock() {
             Some(_held) => self.append(row),
@@ -796,7 +808,6 @@ fn unreadable(path: &str, fault: Fault) -> String {
     }
 }
 
-/// Where a card's DM goes (gen3 Queue's `dm`/`dm_present` ports): duty 9's chat.
 pub trait Chat: Send + Sync {
     /// Write a DM from `sender` to `to`: its row id, or why not.
     fn dm(&self, to: &str, text: &str, sender: &str) -> Result<String, String>;
@@ -808,7 +819,6 @@ pub trait Chat: Send + Sync {
     fn dispatch_notice(&self, _to: &str, _text: &str, _key: &str) -> Result<(), String> {
         Err(NO_CHAT.into())
     }
-    /// Whether DM `id` is still in `to`'s lane; None when that cannot be read (gen3 `ReadUnavailable`).
     fn dm_present(&self, to: &str, id: &str) -> Option<bool>;
 }
 
@@ -825,7 +835,6 @@ impl Chat for NoChat {
     }
 }
 
-/// The chat store's DM lane (gen3 post.dm and post.machine_dm_present): the one chat the owner's doors bind.
 pub struct StoreChat {
     chat_dir: PathBuf,
     state_root: PathBuf,
@@ -890,8 +899,6 @@ impl Chat for StoreChat {
     }
 }
 
-/// Who acts (gen3 `_author`'s `OwnerDoor`/`Seat`/None): the owner through one of his doors, the seat a key proved, or
-/// nobody proved.
 #[derive(Clone, Copy, Debug)]
 pub enum By<'a> {
     Owner(&'a str),
@@ -906,8 +913,7 @@ impl<'a> By<'a> {
     }
 }
 
-/// Why an arm wrote nothing. `Same` is gen3's `Unchanged` (the line says the card already reads so); `Stale`,
-/// `Withdrawn` and `Dismissed` are gen3's typed refusals a door answers by kind; `No` is every other refusal.
+/// Why an arm wrote nothing.
 #[derive(Debug)]
 pub enum Refused {
     No(String),
@@ -942,11 +948,9 @@ fn author_error(e: &str) -> &str {
 
 // -- the queue --------------------------------------------------------------------------------------------------------
 
-/// The owner's card ledger and what its arms read: gen3 `Queue`'s card half.
 pub struct Cards {
     pub book: Book,
     owner_names: BTreeSet<String>,
-    /// `decide.max_options` (gen3 MAX_OPTIONS).
     pub max_options: usize,
     /// `owner_asks.enabled`: whether a close records what cites the card.
     pub citations: bool,
@@ -972,24 +976,19 @@ impl Cards {
         }
     }
 
-    /// His names (gen3 machine.owner_names), casefolded; an empty list leaves the word owner alone.
     pub fn set_owner_names<I: IntoIterator<Item = String>>(&mut self, names: I) {
         self.owner_names = names.into_iter().map(|n| n.trim().to_lowercase()).filter(|n| !n.is_empty()).collect();
     }
 
-    /// gen3 `is_owner`: the word owner, or one of his names, casefolded.
     pub fn is_owner(&self, name: &str) -> bool {
         let s = name.trim().to_lowercase();
         !s.is_empty() && (s == OWNER || self.owner_names.contains(&s))
     }
 
-    /// gen3 `owner_name`: the name his own rows carry, the same one each time.
     pub fn owner_name(&self) -> String {
         self.owner_names.iter().next().cloned().unwrap_or_else(|| OWNER.to_owned())
     }
 
-    /// gen3 `Queue._author`: (author, his door): the owner through that door, the seat a key proved and never one under
-    /// his name, and never nobody.
     pub fn author(&self, by: By<'_>, act: &str) -> Result<(String, Option<String>), String> {
         match by {
             By::Owner(door) => Ok((OWNER.to_owned(), Some(door.to_owned()))),
@@ -1002,14 +1001,11 @@ impl Cards {
         }
     }
 
-    /// gen3 `board_queue_size`'s card half: the open cards seats filed (a request he filed is no work of his).
     pub fn waiting_on_him(&mut self) -> usize {
         let _ = self.book.read();
         self.book.rows.values().filter(|r| s(r, "status") == "open" && !filed_by_owner(r)).count()
     }
 
-    /// Take the ledger's lock and catch its fold up, then hand `write` the card: gen3's `with ledgerfile.locked(path)`
-    /// prologue, its refusals word for word.
     fn locked<T>(
         &mut self,
         rid: &str,
@@ -1053,8 +1049,6 @@ impl Cards {
         Ok((false, self.author(by, act).map_err(|e| format!("{}. {door_msg}.", author_error(&e)))?.0))
     }
 
-    /// gen3 `Queue.file_decision`: a seat's card for the owner, filed unclaimed (`owner_pushed_ts` and `CLAIM` null);
-    /// the door pushes inline and stamps the reach on delivery, and the retry pass owns any card whose push did not leave.
     pub fn file_decision(
         &mut self,
         title: &str,
@@ -1093,8 +1087,6 @@ impl Cards {
         Ok(row)
     }
 
-    /// gen3 `Queue.file_request`: the OWNER's own request card to a seat, through his door only -> (row, problem). The
-    /// card is his (`asker` is him), `to` is the seat that answers it, and that seat's lane is told.
     #[allow(clippy::too_many_arguments)]
     pub fn file_request(
         &mut self,
@@ -1139,10 +1131,13 @@ impl Cards {
         Ok((row, problem))
     }
 
-    /// gen3 `Queue.decide`: the owner's ruling, through his door only. Not the closer: `deliver` is.
     pub fn decide(&mut self, rid: &str, choice: &str, comment: &str, by: By<'_>, rev: Option<i64>) -> Result<Row, Refused> {
         let (author, door) = self.require_owner_door(by, "cast a verdict", "cast a verdict", &verdict_door())?;
         self.locked(rid, "verdict", |cards, r| {
+            // The writer lock covers classification, revision check and append.
+            if door == WINDOW_DOOR && !everyday_card(&r) {
+                return Err(Refused::No(WINDOW_REFUSAL.to_owned()));
+            }
             if filed_by_owner(&r) {
                 return Err(Refused::No(format!("card {rid} is a request you filed to {}, and its answer is that seat's; edit or withdraw it, and answer a card filed to you. Nothing was recorded", py(or(r.get("to"), Some(&json!("a seat")))))));
             }
@@ -1161,8 +1156,10 @@ impl Cards {
                 let after = if truthy(r.get("answering_comment_ts")) { " (revised after your comment)" } else { "" };
                 return Err(Refused::Stale(format!("card {rid} changed since you read it: you ruled on rev {seen}, and it now reads rev {now_rev}{after}; reload the queue and read rev {now_rev} before you rule. Nothing was recorded"), now_rev));
             }
-            let Some(opt) = pick(&r, choice) else {
-                return Err(Refused::No(no_option(&r, rid, choice)));
+            let opt = if choice.trim() == OWN_WORDS {
+                own_words(comment)?
+            } else {
+                pick(&r, choice).ok_or_else(|| Refused::No(no_option(&r, rid, choice)))?
             };
             let ts = now_ts();
             let mut verdict = obj(json!({
@@ -1183,8 +1180,6 @@ impl Cards {
         })
     }
 
-    /// gen3 `_close_fields` over owneraskcites `close_fields`: what a close records about what cites the card.
-    /// Reads committed project docs under the asker's registered project clones and other cards citing `decide:<id>`.
     fn close_fields(&mut self, rid: &str) -> Row {
         if !self.citations || self.book.read().is_err() {
             return Row::new();
@@ -1216,9 +1211,6 @@ impl Cards {
         out
     }
 
-    /// gen3 `Queue.deliver_verdict`: the ruling's DM to its asker, re-entrant -> (row, unchanged). The ledger is the
-    /// verdict's record, the DM its attention: a `delivered` card whose DM is gone reopens durably before any resend, and one
-    /// whose lane cannot be read is UNKNOWN, never gone (gen3 machine_dm_present raises), so nothing is re-sent.
     pub fn deliver(&mut self, chat: &dyn Chat, rid: &str) -> Result<(Row, bool), Refused> {
         let cited = self.close_fields(rid);
         let owner = self.owner_name();
@@ -1274,8 +1266,6 @@ impl Cards {
         })
     }
 
-    /// gen3 `Queue.comment_decision`: a note that closes nothing (his "not yet", or a seat adding to a card) -> (row,
-    /// problem). Its asker is told, unless it wrote the note, or the card is his own request and he did.
     pub fn comment(&mut self, chat: &dyn Chat, rid: &str, text: &str, by: By<'_>) -> Result<(Row, Option<String>), Refused> {
         let text = text.trim();
         if text.is_empty() {
@@ -1306,8 +1296,6 @@ impl Cards {
         Ok((row, problem))
     }
 
-    /// gen3 `Queue.revise_decision`: the asker's new body on its own open card, as the next rev -- or the OWNER's, through
-    /// his door, on a request he filed (and the seat it asks is told). `refs` None keeps the card's.
     #[allow(clippy::too_many_arguments)]
     pub fn revise(
         &mut self,
@@ -1366,7 +1354,6 @@ impl Cards {
             if Some(&new_title) == r.get("title") && context.trim() == sk(&r, "context").trim() && options == old_options {
                 return Err(same(&format!("card {rid}"), &format!("rev {now_rev} word for word")));
             }
-            // gen3 `_owner_comments_on(r, now_rev)[-1]`: his latest comment, through a door, on the text being replaced.
             let owner_said = objects(&r, "comments").into_iter().rev().find(|c| {
                 truthy(c.get("door"))
                     && cards.is_owner(&py(c.get("by")))
@@ -1404,8 +1391,6 @@ impl Cards {
         Ok((row, problem))
     }
 
-    /// gen3 `Queue.withdraw_decision`: the asker -- or the OWNER, through his door, for a request he filed -- takes an open
-    /// card back, with its reason, recorded. A request he withdraws is told to the seat it asked.
     pub fn withdraw(&mut self, chat: &dyn Chat, rid: &str, because: &str, by: By<'_>) -> Result<(Row, Option<String>), Refused> {
         let (door, author) = self.seat_or_owner(by, "withdraw a decision card", WITHDRAW_DOOR)?;
         let because = collapse(because);
@@ -1468,8 +1453,6 @@ impl Cards {
         Ok((row, problem))
     }
 
-    /// gen3 `Queue.dismiss_decision`: the OWNER sets a seat's open card aside, through his door only, with its reason,
-    /// recorded; the asking seat is told so it stops waiting.
     pub fn dismiss(&mut self, chat: &dyn Chat, rid: &str, because: &str, by: By<'_>) -> Result<(Row, Option<String>), Refused> {
         let (_, door) = self.require_owner_door(by, "dismiss a decision card", &format!("dismiss card {rid}"), &dismiss_door())?;
         let because = collapse(because);
@@ -1512,7 +1495,6 @@ impl Cards {
         Ok((row, problem))
     }
 
-    /// gen3 `Queue.answer_request`: the seat a card the owner filed names answers it, once, while it is open, and he is told.
     pub fn answer(
         &mut self,
         chat: &dyn Chat,
@@ -1572,15 +1554,13 @@ impl Cards {
         Ok((row, problem))
     }
 
-    /// gen3 `Queue.web_queue` (GET /api/decisions): every open card in both directions, with its context and replies.
-    /// `entries` waits on him (a seat's card, whatever its status, a delivered one only while its DM is measured gone within
-    /// the loss window), `requests` is every card he filed, `closed` the latest seat cards closed by a recorded act.
     pub fn web_queue(&mut self, chat: &dyn Chat) -> Value {
         if let Err(why) = self.book.read() {
             return json!({"unavailable": true, "why": why});
         }
         let now = now();
         let (mut rows, mut requests, mut closed): (Vec<(&Row, bool)>, Vec<&Row>, Vec<&Row>) = (Vec::new(), Vec::new(), Vec::new());
+        let mut sent: Vec<&Row> = Vec::new();
         for r in self.book.rows.values() {
             if filed_by_owner(r) {
                 requests.push(r);
@@ -1594,11 +1574,14 @@ impl Cards {
             let lost = delivered && decision_recent(r, now) && chat.dm_present(&sk(r, "asker"), &sk(r, "delivered_ref")) == Some(false);
             if !delivered || lost {
                 rows.push((r, lost));
+            } else if decision_recent(r, now) {
+                sent.push(r);
             }
         }
         rows.sort_by_key(|(r, _)| (sk(r, "ts"), sk(r, "id")));
         requests.sort_by_key(|r| std::cmp::Reverse((sk(r, "ts"), sk(r, "id"))));
         closed.sort_by_key(|r| std::cmp::Reverse((closed_ts(r), sk(r, "id"))));
+        sent.sort_by_key(|r| std::cmp::Reverse((closed_ts(r), sk(r, "id"))));
         let count = |r: &Row, key: &str| match r.get(key) {
             Some(Value::Array(a)) => a.len(),
             _ => 0,
@@ -1608,7 +1591,7 @@ impl Cards {
         let entries: Vec<Value> = rows
             .iter()
             .map(|(r, lost)| {
-                json!({
+                let mut entry = json!({
                     "id": sk(r, "id"), "title": sk(r, "title"), "context": sk(r, "context"),
                     "options": options(r).iter().map(|o| json!({"key": sk(o, "key"), "label": sk(o, "label"),
                         "consequence": sk(o, "consequence"), "recommended": truthy(o.get("recommended"))})).collect::<Vec<_>>(),
@@ -1617,7 +1600,9 @@ impl Cards {
                     "replies": objects(r, "comments").iter().map(|c| json!({"by": sk(c, "by"), "ts": sk(c, "ts"),
                         "text": sk(c, "text"), "rev": c.get("rev").cloned().unwrap_or(Value::Null)})).collect::<Vec<_>>(),
                     "dm_lost": lost, "rev": rev(r), "revised_after_comment": truthy(r.get("answering_comment_ts")),
-                })
+                });
+                if !everyday_card(r) { entry["device_required"] = json!(true); }
+                entry
             })
             .collect();
         let asked: Vec<Value> = requests
@@ -1643,10 +1628,20 @@ impl Cards {
                     "ts": closed_ts(r), "because": because})
             })
             .collect();
+        // His rulings that reached their asker lately: the page says who got them, and no count includes them.
+        let sent: Vec<Value> = sent
+            .iter()
+            .take(CLOSED_SHOWN)
+            .map(|r| {
+                let v = sub(r, "verdict");
+                json!({"id": sk(r, "id"), "title": sk(r, "title"), "asker": sk(r, "asker"), "ts": closed_ts(r),
+                    "choice": sk(&v, "choice"), "label": sk(&v, "label"), "comment": sk(&v, "comment")})
+            })
+            .collect();
         let open = entries.iter().filter(|e| e["status"] == "open").count();
         let undelivered = entries.iter().filter(|e| e["status"] == "decided" || e["dm_lost"] == true).count();
         let asked_n = asked.iter().filter(|e| e["status"] == "open").count();
-        json!({"entries": entries, "requests": asked, "closed": recent,
+        json!({"entries": entries, "requests": asked, "closed": recent, "sent": sent,
             "counts": {"open": open, "undelivered": undelivered, "asked": asked_n}})
     }
 }
@@ -1694,17 +1689,27 @@ fn cite_git(repo: &Path, args: &[&str]) -> Result<(i32, Vec<u8>), String> {
     got.code().map(|c| (c, got.out)).ok_or_else(|| "git timed out".to_owned())
 }
 
-fn cite_project_root(global_dir: &Path, asker: &str) -> Option<PathBuf> {
-    if asker.is_empty() {
-        return None;
-    }
+/// The registered projects (`registry.json`), by name; None when the registry does not read.
+pub fn registered_projects(global_dir: &Path) -> Option<Row> {
     let reg_path = shared_target(&global_dir.join("registry.json")).ok()?;
-    let reg: Value = serde_json::from_slice(&read_regular(&reg_path).ok()?).ok()?;
-    let projects = reg.get("projects").and_then(Value::as_object)?;
-    let name = projects
+    match serde_json::from_slice::<Value>(&read_regular(&reg_path).ok()?).ok()?.get_mut("projects")?.take() {
+        Value::Object(projects) => Some(projects),
+        _ => None,
+    }
+}
+
+/// The registered project a seat's name belongs to: the longest one its name is, or begins with.
+pub fn project_of<'a>(projects: &'a Row, seat: &str) -> Option<&'a str> {
+    projects
         .keys()
-        .filter(|k| asker == k.as_str() || asker.starts_with(&format!("{k}-")))
-        .max_by_key(|k| k.chars().count())?;
+        .filter(|k| seat == k.as_str() || seat.strip_prefix(k.as_str()).is_some_and(|rest| rest.starts_with('-')))
+        .max_by_key(|k| k.chars().count())
+        .map(String::as_str)
+}
+
+fn cite_project_root(global_dir: &Path, asker: &str) -> Option<PathBuf> {
+    let projects = registered_projects(global_dir)?;
+    let name = project_of(&projects, asker)?;
     let path = projects.get(name)?.as_object()?.get("path")?.as_str().filter(|p| !p.is_empty())?;
     Some(expand_tilde(path))
 }
@@ -1768,7 +1773,6 @@ fn cite_clones(root: &Path, limit: usize) -> Vec<PathBuf> {
     out.into_iter().take(limit).map(|(_, p)| p).collect()
 }
 
-/// gen3 `owneraskcites.citing`: committed doc lines citing `decide:<rid>` under the asker's registered project clones.
 fn cite_project_docs(global_dir: &Path, asker: &str, rid: &str) -> (Vec<String>, Option<String>) {
     let Some(root) = cite_project_root(global_dir, asker) else {
         return (Vec::new(), Some(CITATIONS_NOT_BUILT.to_owned()));
@@ -1814,7 +1818,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_body_parses_as_gen3s_grammar() {
+    fn a_body_parses_as_priors_grammar() {
         let (context, opts) = parse_body("Why.\r\n* Yes :: go :: authorize settings revert seat.x\n", 9).unwrap();
         assert_eq!(context, "Why.");
         assert_eq!(opts[0]["consequence"], "go");
@@ -1854,18 +1858,18 @@ mod tests {
         std::fs::create_dir_all(&chat_dir).unwrap();
         let chat = StoreChat::new(&chat_dir, &root);
 
-        let id = chat.dm("fleet-rebuild-neon", "verdict delivered", "owner").unwrap();
+        let id = chat.dm("fleet-main-neon", "verdict delivered", "owner").unwrap();
         assert_eq!(
-            chat.dm_present("fleet-rebuild-neon", &id),
+            chat.dm_present("fleet-main-neon", &id),
             Some(true),
             "StoreChat::dm_present must read dm_room(to), not unhashed dm-{{to}}"
         );
-        assert_eq!(chat.dm_present("fleet-rebuild-neon", "missing-id"), Some(false));
+        assert_eq!(chat.dm_present("fleet-main-neon", "missing-id"), Some(false));
 
         // Delivered card must leave web_queue immediately (not dm_lost) and deliver() must be re-entrant.
         let mut cards = Cards::new(root.join(DECISIONS_LEDGER), Bounds::default());
         let filed = cards
-            .file_decision("Ship cure?", "Need review.", default_options(), "fleet-rebuild-neon", Vec::new(), None)
+            .file_decision("Ship cure?", "Need review.", default_options(), "fleet-main-neon", Vec::new(), None)
             .unwrap();
         let rid = s(&filed, "id").to_owned();
         cards.decide(&rid, "approve", "go", By::Owner("web"), Some(1)).unwrap();
@@ -1931,6 +1935,69 @@ mod tests {
     }
 
     #[test]
+    fn book_read_retries_a_chain_that_stabilizes_inside_the_bound() {
+        let root = temp_dir("read-retry-heals");
+        let ledger_path = root.join(DECISIONS_LEDGER);
+        let mut writer = Cards::new(ledger_path.clone(), Bounds::default());
+        let filed = writer
+            .file_decision("Ship the cure?", "A write seals while a read verifies.", default_options(), "seat-a", Vec::new(), None)
+            .unwrap();
+        let rid = s(&filed, "id").to_owned();
+
+        // The chain moves under the first cold verify, then holds still: the read's bounded retry must see the healed
+        // chain and fold the card, never say "cannot read". The seam heals at the second attempt's boundary — after
+        // the first verify has already failed on the torn chain — so the retry is what is exercised, with no timer.
+        let chain_path = chain::chain_path(&ledger_path);
+        let good = std::fs::read(&chain_path).unwrap();
+        let mut torn = good.clone();
+        let last = torn.len() - 1;
+        torn[last] ^= 0xff;
+        std::fs::write(&chain_path, &torn).unwrap();
+        let heal_path = chain_path.clone();
+        *READ_RETRY_SEAM.lock().unwrap() = Some(std::sync::Arc::new(move |attempt| {
+            if attempt == 2 {
+                // Write in place so the chain keeps its inode and private mode.
+                let mut f = std::fs::OpenOptions::new().write(true).truncate(true).open(&heal_path).unwrap();
+                std::io::Write::write_all(&mut f, &good).unwrap();
+            }
+        }));
+
+        let bounds = Bounds { lock_poll: Duration::from_millis(1), ..Bounds::default() };
+        let mut cards = Cards::new(ledger_path, bounds);
+        cards.book.read().unwrap();
+        *READ_RETRY_SEAM.lock().unwrap() = None;
+        assert!(cards.book.rows.contains_key(&rid), "the healed read must fold the filed card");
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn book_read_still_refuses_a_chain_that_never_settles() {
+        let root = temp_dir("read-retry-torn");
+        let ledger_path = root.join(DECISIONS_LEDGER);
+        let mut writer = Cards::new(ledger_path.clone(), Bounds::default());
+        writer
+            .file_decision("Ship the cure?", "The chain stays torn.", default_options(), "seat-a", Vec::new(), None)
+            .unwrap();
+
+        // A chain that does not verify on ANY try — here torn for good — spends the bound and still refuses, and the
+        // refusal still names the read failure rather than reading as an empty ledger.
+        let chain_path = chain::chain_path(&ledger_path);
+        let mut torn = std::fs::read(&chain_path).unwrap();
+        let last = torn.len() - 1;
+        torn[last] ^= 0xff;
+        std::fs::write(&chain_path, &torn).unwrap();
+
+        let bounds = Bounds { lock_poll: Duration::from_millis(1), ..Bounds::default() };
+        let mut cards = Cards::new(ledger_path.clone(), bounds);
+        let why = cards.book.read().unwrap_err();
+        assert!(why.starts_with(&format!("cannot read {}", ledger_path.display())), "got: {why}");
+        assert!(why.contains("causal chain"), "the refusal still names the moved chain: {why}");
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn typed_grant_validates_against_shipped_catalog_and_mints_on_verdict() {
         let root = temp_dir("typed-grants");
         let mut cards = Cards::new(root.join(DECISIONS_LEDGER), Bounds::default());
@@ -1978,6 +2045,29 @@ mod tests {
         let err = cards.file_decision("Bad", "Ctx.", bad_val, "seat-a", Vec::new(), None).unwrap_err();
         assert!(err.contains("the authorized value cannot ever be written"), "unexpected: {err}");
 
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn own_words_settle_a_card_and_never_mint_its_grant() {
+        let root = temp_dir("own-words");
+        let mut cards = Cards::new(root.join("owner-decisions.jsonl"), Bounds::default());
+        // An option that borrows the word and carries a grant: a typed answer must not pick it.
+        let options = vec![json!({"key": OWN_WORDS, "label": OWN_WORDS, "consequence": "sets it", "recommended": false,
+            "authorize": {"kind": "settings", "action": "revert", "key": "seat.paid_families_allowed"}})];
+        let row = cards.file_decision("Which one?", "Pick.", options, "seat-a", Vec::new(), None).unwrap();
+        let rid = sk(&row, "id");
+        let web = || By::Owner("web");
+        let Err(empty) = cards.decide(&rid, OWN_WORDS, "  ", web(), Some(1)) else { panic!("no words, no verdict") };
+        assert!(empty.text().contains("needs the words"), "{}", empty.text());
+        assert!(matches!(cards.decide(&rid, OWN_WORDS, "keep 3", web(), Some(7)), Err(Refused::Stale(..))), "the same stale check");
+        assert!(cards.decide(&rid, OWN_WORDS, "keep 3", By::Seat("seat-b"), Some(1)).is_err(), "only the owner's doors rule");
+        let ruled = cards.decide(&rid, OWN_WORDS, " keep 3 only? ", web(), Some(1)).unwrap();
+        let verdict = sub(&ruled, "verdict");
+        assert_eq!((s(&ruled, "status"), s(&verdict, "choice"), s(&verdict, "comment")), ("decided", OWN_WORDS, "keep 3 only?"));
+        assert!(verdict.get("authorize").is_none(), "a typed answer grants nothing: {verdict:?}");
+        let told = verdict_text(&ruled, None);
+        assert!(told.contains("Answered in own words") && told.contains("keep 3 only?"), "{told}");
         let _ = std::fs::remove_dir_all(&root);
     }
 

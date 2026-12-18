@@ -1,21 +1,3 @@
-//! Duty 8's resident jobs: the bodies duty 5's clock runs for this duty (ledger/duty5.jsonl rows whose `producer_duty` is
-//! 8), each a port of the gen3 bones module it names, mounted by the front's composition on the readers and writers it
-//! binds (fleetd-front `duties_at`). A reader gen5 has not built is bound as unread, naming the duty that owes it; a job
-//! over an unread input says UNKNOWN and acts on nothing, as gen3 does when its input is unbound.
-//!
-//!   laneend   `timer:kernel:tick:lane-end`, `timer:kernel:sub:lane-end-open-row`, remedy `lane-end-wake`
-//!             (gen3 fleetd/bones/laneend.py `mount`), `fleet q lane-end`.
-//!   helperpool `timer:kernel:tick:helper-pool`, subs `helper-pool-claim|results|done|ttl`, remedy `helper-pool-release`
-//!             (gen3 fleetd/bones/helperpool.py), `fleet q helper-pool`.
-//!   lanefill  `timer:kernel:tick:lane-fill`, `timer:kernel:sub:lane-fill-nudge` (gen3 fleetd/bones/lanefill.py),
-//!             `fleet q lane-fill`.
-//!   laneslots `timer:kernel:tick:lane-slots`, `timer:kernel:sub:lane-slot-empty` (gen3 fleetd/bones/laneslots.py),
-//!             `fleet q lane-slots`.
-//!   placebook `timer:kernel:tail:places` (gen3 fleetd/bones/places.py's FileTail on the door's ledger).
-//!   follows    `timer:kernel:tail:follow` (gen3 fleetd/bones/follows.py's FileTail on the task ledger).
-//!   goalround `timer:pass:follow-round` (gen3 fleetd/follow.py Follow.fire's round leg), each due goal round.
-//!   idleseat  `timer:kernel:tick:idle-seat`, `timer:kernel:sub:idle-seat-wake`, remedy `idle-seat-wake` (gen3
-//!             fleetd/bones/idleseat.py and idleseatread.py), `fleet q idle-seat`.
 
 use serde_json::{Map, Value};
 use std::path::{Path, PathBuf};
@@ -31,18 +13,16 @@ pub mod idleseat;
 pub mod lanecap;
 pub mod laneend;
 pub mod lanefill;
-pub mod laneslots;
 pub mod lanespawn;
 pub mod placebook;
 pub mod pushretry;
+pub mod rowclock;
+pub mod saiddone;
 pub mod stalled_lanes;
 
 /// One keyed DM to a seat (seat, text, key): duty 9's machine post, as the front binds it.
 pub type Tell = fleetd_bones::bnw::Tell;
-/// One push attempt's shape (gen3 `notifier.push`, ownerqueue.py): the door's `PushFn` (owner/mod.rs:38) under a
-/// resident-pass name — the retry pass pushes each owed card through the front's bound notify door.
 pub type PushRetry = Box<dyn Fn(&str, &str, &str, &str, Option<&str>) -> bool + Send + Sync>;
-/// The task rows gen3's `queue_pull.read_tasks` answers (duty 8's union view); Err is UNKNOWN, naming why.
 pub type Rows = fleetd_bones::bnw::Rows;
 
 /// An unsolicited work nag needs a measured, available recipient. Do not use the handoff door's
@@ -77,7 +57,7 @@ pub fn values_arc(root: &Path) -> Arc<Map<String, Value>> {
     let stat = match std::fs::symlink_metadata(&path) {
         Ok(m) if m.is_file() => {
             let stamp: SettingsStamp = (m.dev(), m.ino(), m.len(), m.mtime(), m.mtime_nsec(), m.ctime(), m.ctime_nsec());
-            let now = fleetd_infra::time::UtcTimestamp::now().map_or(0.0, fleetd_infra::time::UtcTimestamp::as_unix_f64);
+            let now = fleetd_infra::time::unix_now_ns().map_or(0.0, |ns| ns as f64 * 1e-9);
             let changed = (m.mtime() as f64 + m.mtime_nsec() as f64 * 1e-9).max(m.ctime() as f64 + m.ctime_nsec() as f64 * 1e-9);
             Some((stamp, now - changed >= 2.0))
         }
@@ -113,16 +93,10 @@ pub fn values_arc(root: &Path) -> Arc<Map<String, Value>> {
     }
 }
 
-/// The state root's flat settings (`<root>/settings.json`, the file `crate::settings` reads), read at each pass as gen3
-/// reads its settings live. An absent file, or a whole file that does not read (unreadable, not JSON, not an object), is
-/// every default, as gen3 reads it and as duty 5's `fleetd_bones::settings::Settings::load` does; a bad value is the
-/// knob reader's to refuse.
 pub fn values(root: &Path) -> Map<String, Value> {
     (*values_arc(root)).clone()
 }
 
-/// gen3 `Kernel.page` with no obligation: `say` as one sealed ask (fleetd/chatread/tags.py `ask`) of `of`, keyed `id`,
-/// naming what it `wants`; the caller posts it through the keyed `Tell` under the same key.
 pub(crate) fn page(of: &str, wants: &str, say: &str, id: &str) -> String {
     fleetd_chat::tags::render("ask", &[("id", id.to_owned()), ("of", of.to_owned()), ("wants", wants.to_owned())], Some(say))
 }
@@ -132,7 +106,7 @@ pub(crate) fn text<'a>(v: &'a Value, key: &str) -> Option<&'a str> {
     v.get(key).and_then(Value::as_str).filter(|s| !s.is_empty())
 }
 
-/// Upper bound on safe epoch seconds (9999-12-31T23:59:59Z): fits `SystemTime` and `UtcTimestamp`.
+/// Upper bound on safe epoch seconds: fits `SystemTime` and `UtcTimestamp`.
 const MAX_EPOCH_SECS: f64 = 253_402_300_799.0;
 /// Upper bound on safe relative durations (100 years): safe to add to `Instant::now()` and `SystemTime::now()`.
 const MAX_DURATION_SECS: f64 = 3_153_600_000.0;

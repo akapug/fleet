@@ -1,0 +1,52 @@
+Show a confirmed tmpfs as in memory in fab nodes, not as an unmeasured drive.
+After the existing node patches; leave the pinned client and JSON mount intact.
+
+diff --git a/cmd/fabc/oldforms.go b/cmd/fabc/oldforms.go
+index 3dd5a10c91..f24bd031f1 100644
+--- a/cmd/fabc/oldforms.go
++++ b/cmd/fabc/oldforms.go
+@@ -210,6 +210,9 @@ func hotWord(row map[string]any) string {
+         return "-"
+     }
+     word := fabd.PyStr(hot["mount"])
++	if row["hot_io_memory"] == true {
++		word = "in memory"
++	}
+     if fabd.Str(hot["state"]) == "misplaced" {
+         word += "!MISPLACED"
+     }
+diff --git a/cmd/fabc/gen5_hot_memory_test.go b/cmd/fabc/gen5_hot_memory_test.go
+new file mode 100644
+--- /dev/null
++++ b/cmd/fabc/gen5_hot_memory_test.go
+@@ -0,0 +1,30 @@
++package main
++
++import "testing"
++
++func TestHotWordMemory(t *testing.T) {
++	for _, tc := range []struct {
++		memory any
++		state  string
++		want   string
++	}{
++		{nil, "ok", "/work"},
++		{false, "ok", "/work"},
++		{"true", "ok", "/work"},
++		{true, "ok", "in memory"},
++		{true, "misplaced", "in memory!MISPLACED"},
++		{false, "misplaced", "/work!MISPLACED"},
++	} {
++		hot := map[string]any{"mount": "/work", "path": "/work/hot", "state": tc.state}
++		row := map[string]any{"hot": hot}
++		if tc.memory != nil {
++			row["hot_io_memory"] = tc.memory
++		}
++		if got := hotWord(row); got != tc.want {
++			t.Errorf("hotWord(%v) = %q, want %q", row, got, tc.want)
++		}
++		if hot["mount"] != "/work" || hot["path"] != "/work/hot" {
++			t.Errorf("hotWord changed JSON fields: %v", hot)
++		}
++	}
++}

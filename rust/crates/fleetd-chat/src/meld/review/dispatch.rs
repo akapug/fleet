@@ -1,4 +1,3 @@
-//! Gen3 compose._review_reader over the owner's already-folded rows. Only this pure selection runs under the book lock.
 use super::{key, BTreeMap, BTreeSet, Value};
 use fleetd_infra::json::truthy;
 

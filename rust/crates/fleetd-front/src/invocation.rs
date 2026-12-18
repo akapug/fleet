@@ -1,7 +1,4 @@
-//! What `fleetd`'s command line asks for, decided before anything opens (12-07 meta row ba6347de: `fleetd --help` fell
-//! through to the serve arm and started a front on the caller's `~/.fleet`, the 12-06 6:02pm class). Every word is read
-//! against one table: the verbs, the version and help words, and the serve's two flags. Anything else is refused (exit 2,
-//! naming it) with nothing opened: no state directory, no socket, no lock.
+//! What `fleetd`'s command line asks for, decided before anything opens.
 
 use std::path::{Path, PathBuf};
 
@@ -19,6 +16,7 @@ pub const VERBS: &[&str] = &[
     "fab-alarm",
     "fab-share-check",
     "interview",
+    "watch",
     "desktop-wake",
     "export",
 ];
@@ -53,6 +51,9 @@ pub const USAGE: &str = "usage: fleetd                          serve the front:
                                        one spot check of every fab node and fabd's queue (fab-share-check timer)
        fleetd interview --global DIR [--questions] [--redo]
                                        the know-your-user interview in the caller's terminal (exec'd by fleet interview)
+       fleetd watch --global DIR [--to SEAT] [--dry-run] -- COMMAND [ARGS...] | --pane HANDLE [--host NAME]
+                                       run COMMAND (or read a pane) in the caller's terminal and tell SEAT in chat
+                                       when it errors, stalls or finishes (exec'd by fleet watch)
        fleetd desktop-wake --here --state-root DIR [--base-dir DIR]
                                        one hub desktop timer-wake & keystroke-echo probe run inside app.slice at Nice=0
        fleetd export approve-spans --sha256 HEX
@@ -173,6 +174,7 @@ mod tests {
         assert_eq!(read(&["fab-share-check", "--json"]), Invocation::Verb("fab-share-check"));
         assert_eq!(read(&["box-weight", "--dry-run"]), Invocation::Verb("box-weight"));
         assert_eq!(read(&["interview", "--global", "/srv/global", "--questions"]), Invocation::Verb("interview"));
+        assert_eq!(read(&["watch", "--global", "/srv/global", "--", "cargo", "--help"]), Invocation::Verb("watch"));
         assert_eq!(read(&["desktop-wake", "--here", "--state-root", "/srv/global"]), Invocation::Verb("desktop-wake"));
         assert_eq!(read(&["export", "approve-spans", "--sha256", &"0".repeat(64)]), Invocation::Verb("export"));
         assert_eq!(read(&["--state-root", "/srv/front", "--socket", "/srv/front/run/fleetd.sock"]), Invocation::Serve(None));

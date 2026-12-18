@@ -2,11 +2,6 @@
 //!
 //! Serves only the Duty 9 routes backed by complete native implementations; all other Duty 9
 //! routes remain `not_implemented` in `ledger/routes-duty1.jsonl` until their native handlers land.
-//!
-//! Who may act as whom is gen3's: a mutating op acts as the CALLER's enrolled identity (gen3 `context["name"]`), and a
-//! request that names another seat refuses `join_refused` with gen3's sentence (fleetd/chatread/parts/join.py:191-193,
-//! 274-276; parts/joinrename.py rename). `chat.pending` is gen3's sender view of its own outbound rows
-//! (pending.rs; ops.py pending_op; client/cmd/fleet/main.go:1642-1644).
 
 
 use crate::error::ChatError;
@@ -24,8 +19,9 @@ use std::sync::{Arc, OnceLock};
 
 /// The Duty 9 ops answered natively by [`ChatDuty`].
 /// `ledger/routes-duty1.jsonl` marks exactly these rows `"serve":"duty"`.
-pub const SERVED_OPS: [&str; 30] = [
+pub const SERVED_OPS: [&str; 32] = [
     "chat.ack",
+    "chat.activity",
     "chat.caught_up",
     "chat.delivered",
     "chat.disown",
@@ -45,6 +41,7 @@ pub const SERVED_OPS: [&str; 30] = [
     "chat.rows",
     "chat.rung",
     "chat.search",
+    "chat.seat_day",
     "chat.transport",
     "chat.verify",
     "chat.wait",
@@ -71,8 +68,6 @@ pub struct ChatDuty {
     pub(crate) retire_rooms: Option<crate::chat_verbs::RetireRoomsFn>,
     /// The room outbox's drain (crate::outbox), started by [`Duty::serving`] when `<root>/outbox.json` exists.
     outbox: OnceLock<crate::outbox::Watch>,
-    /// The pane side the post door types a pane seat's read through ([`ChatDuty::with_pane`], gen3 compose.py
-    /// `posttime.bind_pane_wake(waker)`); None where the front binds none.
     pub(crate) pane: Option<Arc<dyn crate::beaconpass::PaneSide + Send + Sync>>,
 }
 
@@ -121,15 +116,8 @@ impl ChatDuty {
         }
     }
 
-    /// Construct over `chat_dir` (the front's `fleetd.chat_dir` under its state root, as gen3's
-    /// fleetd/chatread/_home.py:144-149 resolves it) and `root`, the front's state root: gen3 binds the chat store's
-    /// "global dir" to the state root (ops.py build: `_home.bind(chat_dir, state_root, lookup)`), so the key ring
-    /// (`<root>/keys`), the machine key, the registry and the settings are read there. Nothing is read or created at
-    /// construction time so Duty 9 never blocks the front's startup.
     pub fn new(chat_dir: &Path, root: &Path) -> Self {
         let publisher = OnceLock::new();
-        // Resume durable pending retractions/agreements in agreement-sent.json on resident startup
-        // without waiting for an incoming meld.block/meld.agreement RPC (gen3 compose.py / Publisher.__init__).
         if root.join(crate::agreement::SENT_FILE).is_file() {
             let _ = publisher.set(crate::agreement::Publisher::new(root));
         }
@@ -234,7 +222,6 @@ impl ChatDuty {
         &self.settings
     }
 
-    /// Whether a wait of `seat` is parked on this resident now (gen3 `native.armed`).
     pub fn parked(&self, seat: &str) -> bool {
         self.wake.parked(seat)
     }
@@ -248,6 +235,15 @@ impl ChatDuty {
     pub fn sweep_reach(&self, now: f64, seams: &dyn crate::deafwake::Seams) -> Result<crate::reach::Swept, String> {
         crate::reach::sweep(&self.store, &self.settings, &self.root, now, seams)
     }
+
+    /// Owed inbox row counts per seat from duty 9's incremental owed index (`None` per seat on read fault).
+    pub fn owed_counts(&self, seats: &[String]) -> std::collections::BTreeMap<String, Option<i64>> {
+        crate::pending::Pending { store: &self.store, settings: &self.settings }.owed_counts(seats)
+    }
+
+    pub fn beacon_reader(&self, reads: Arc<crate::beaconcensus::SeatsReads>) -> crate::board_beacons::BeaconReader {
+        crate::board_beacons::reader(Arc::clone(&self.wake), reads, self.store.clone(), self.store.global_dir.clone(), self.settings.clone())
+    }
 }
 
 /// Request-level write classifier for `chat.pending` (`writes_by_request: true`).
@@ -257,7 +253,6 @@ pub fn chat_pending_writes(request: &Map<String, Value>) -> bool {
 }
 
 /// Request-level write classifier for `chat.post_prepare` (`writes_by_request: true`).
-/// A keyed prepare reserves/checks an operation key, matching Gen3 `writes=lambda r: "key" in r`.
 pub fn chat_post_prepare_writes(request: &Map<String, Value>) -> bool {
     is_present_mutation(request.get("key"))
 }
@@ -277,7 +272,6 @@ impl Duty for ChatDuty {
         9
     }
 
-    /// A node front with a rooms' writer named (`<root>/outbox.json`) starts its outbox drain (gen3 compose.py:1232).
     fn serving(&self) {
         if self.root.join(crate::outbox::SETTINGS_FILE).exists() {
             let key_of = crate::outbox::keys_in(self.store.settings_root().to_path_buf(), self.settings.foreign("seats.key_dir"));
@@ -352,6 +346,8 @@ impl Duty for ChatDuty {
             "chat.wait_carry" => self.op_wait_carry(call),
             "chat.rapid_wait" => self.op_rapid_wait(call),
             "chat.rows" => self.op_rows(call),
+            "chat.activity" => self.op_activity(call),
+            "chat.seat_day" => self.op_seat_day(call),
             "chat.index" => self.op_index(),
             "chat.transport" => self.op_transport(call),
             "chat.meld" => self.op_meld(call),
@@ -375,8 +371,6 @@ impl ChatDuty {
                 Some(census) => census.serve(&words[1..]),
                 None => CliAnswer::refuse(2, "fleet beacons: duty 2's seat reads are not bound to this front's chat duty".to_owned()),
             },
-            // gen3 client/cmd/fleet/route.go:200-202 routes both `fleet chat seats` and the `fleet chat roster`
-            // alias to serveChatSeats, and commandusage.go:113 says "fleet chat roster is the same": one handler.
             (Some("chat"), Some("seats" | "roster")) => {
                 if fleetd_seats::SeatsDuty::requests_review(&words[2..]) {
                     return match seats_side.and_then(|side| side.review_duty()) {
@@ -386,8 +380,6 @@ impl ChatDuty {
                 }
                 crate::chat_read::serve_seats(&self.store, &self.settings, seats_side, &words[2..])
             }
-            // gen3 client/cmd/fleet/route.go:1880 serveChatLogFlush: the verb forwards the raw words to the op's
-            // `chat.log_flush`; duty 9 serves them here on the same flush the resident's timer runs (one cursor).
             (Some("chat"), Some("log-flush")) => crate::rotate_flush::serve_log_flush(&self.store, &words[2..]),
             (Some("chat"), Some("restore-journal")) => {
                 crate::bootsettle::serve_restore_journal(&self.store, &words[2..])
@@ -407,23 +399,38 @@ impl ChatDuty {
         }
     }
 
-    /// gen3 fleetd/chatread/ops.py rooms_answer: rooms only, one line each (with --show-last, the room's last row as a
-    /// read prints it); DM lanes are never listed, a note says so.
     fn op_rooms(&self, call: &Call<'_>) -> Result<Value, Refusal> {
         let me = caller_name(call)?;
         let show_last = crate::render::truthy(call.request.get("show_last"));
         Ok(Value::Object(readop::rooms_answer(&self.reader(&me), show_last, Some(readop::rooms_deadline(call.deadline)))))
     }
 
-    /// gen3 fleetd/chatread/ops.py read_op: the lines a read prints, its notes and exit code, and the receipt per room
-    /// the client hands back through chat.delivered once the lines are written.
     fn op_read(&self, call: &Call<'_>) -> Result<Value, Refusal> {
         let me = caller_name(call)?;
         let any = crate::duty_ops::caller_has_capability(call, "chat.read_any_lane");
         readop::read_op(&self.reader(&me), call.request, any).map(Value::Object)
     }
 
-    /// ops.py verify_op over signing.verify_answer: the room's payload and key-signature tally as gen3 prints it.
+    /// The whole board's activity: every seat's 48-hour bucket grid, read incrementally from the chat store. The
+    /// cache lives beside the store so a page redraws without re-scanning every file.
+    fn op_activity(&self, call: &Call<'_>) -> Result<Value, Refusal> {
+        let _me = caller_name(call)?;
+        let cache = self.store.chat_dir.join("activity-cache.json");
+        crate::activity::refresh(&self.store.chat_dir, &cache)
+            .map_err(|why| Refusal::with("activity_unread", why))
+    }
+
+    /// One seat's last 24 hours: the small reader a page draws for ONE seat, from the cache [`op_activity`] wrote.
+    fn op_seat_day(&self, call: &Call<'_>) -> Result<Value, Refusal> {
+        let _me = caller_name(call)?;
+        let seat = call.request.get("seat").and_then(Value::as_str)
+            .ok_or_else(|| Refusal::new("seat_required"))?;
+        let cache = self.store.chat_dir.join("activity-cache.json");
+        let day = crate::activity::seat_last_24h(&self.store.chat_dir, &cache, seat)
+            .map_err(|why| Refusal::with("seat_day_unread", why))?;
+        serde_json::to_value(&day).map_err(|e| Refusal::with("seat_day_unread", e.to_string()))
+    }
+
     fn op_verify(&self, call: &Call<'_>) -> Result<Value, Refusal> {
         let me = caller_name(call)?;
         let room = match call.request.get("room") {
@@ -434,9 +441,31 @@ impl ChatDuty {
         };
         let any = crate::duty_ops::caller_has_capability(call, "chat.read_any_lane");
         let auth = readop::authorize_room_read(&self.reader(&me), &room, any)?;
-        let t = self.store.verify_room(&auth.target, Some(&auth.path));
+        let window_s = self.settings.number("chat_signing.window_s").clamp(60.0, 604_800.0);
+        let now = fleetd_infra::time::UtcTimestamp::now()
+            .map(fleetd_infra::time::UtcTimestamp::as_unix_f64)
+            .unwrap_or(0.0);
+        let since = (now > window_s).then_some(now - window_s);
+        let posture = self.settings.text("chat_signing.posture");
+        let unsigned_posture = posture.trim() == "unsigned";
+        let t = match (unsigned_posture, since) {
+            (false, _) => self.store.verify_room_with_posture(&auth.target, Some(&auth.path), since, true),
+            (true, Some(_)) => self.store.verify_room_since(&auth.target, Some(&auth.path), since),
+            (true, None) => self.store.verify_room(&auth.target, Some(&auth.path)),
+        };
+        let ring = self.store.load_keyring();
+        let keyed_senders: std::collections::HashSet<String> = ring.values().map(|n| n.trim().to_lowercase()).collect();
         let note = |f: &crate::types::VerifyRowResult, what: String| format!("fleet chat [{room}] row {} ({}) {what}", f.n, f.from);
         let mut notes: Vec<String> = t.findings.iter().filter(|f| f.ksig == crate::store::STATE_BAD_SIG).map(|f| note(f, format!("BAD-SIG: {}", f.ksig_detail.as_deref().unwrap_or("?")))).collect();
+        let mut unsigned_findings = 0usize;
+        if !unsigned_posture {
+            for f in t.findings.iter().filter(|f| f.ksig == crate::store::STATE_UNSIGNED) {
+                if keyed_senders.contains(&f.from.trim().to_lowercase()) {
+                    unsigned_findings += 1;
+                    notes.push(note(f, "UNSIGNED: keyed sender row has no ksig".into()));
+                }
+            }
+        }
         notes.extend(t.findings.iter().filter(|f| f.state == "MISMATCH").map(|f| {
             let stored = f.stored.clone().unwrap_or_else(|| "(no payload \u{2014} STRIPPED from a signed reply)".into());
             let reply = f.reply_to.as_ref().map(|r| format!(" \u{2014} reply_to {r}")).unwrap_or_default();
@@ -447,7 +476,7 @@ impl ChatDuty {
             "  (self-consistency only \u{2014} the node cannot yet disclose a turn's payload, so a signed row's REMOTE binding stays 'turn observed', never re-verified)".into(),
             format!("fleet chat [{room}] key signatures: {} VERIFIED, {} UNSIGNED, {} BAD-SIG (each row's stored bytes under its sender's own profile key)", t.verified, t.unsigned, t.bad_sig),
         ];
-        let rc = if t.mismatch > 0 || t.bad_sig > 0 { crate::RC_FINDING } else if t.fault.is_some() { crate::RC_UNKNOWN } else { crate::RC_CLEAN };
+        let rc = if t.mismatch > 0 || t.bad_sig > 0 || unsigned_findings > 0 { crate::RC_FINDING } else if t.fault.is_some() { crate::RC_UNKNOWN } else { crate::RC_CLEAN };
         if let Some(fault) = &t.fault {
             let head = if rc == crate::RC_UNKNOWN { "UNKNOWN \u{2014} " } else { "" };
             lines.push(format!("fleet chat [{room}] verify: {head}the room read reported {fault}, so a row it could not read is not checked"));
@@ -455,7 +484,6 @@ impl ChatDuty {
         Ok(Value::Object(readop::answer(lines, notes, i64::from(rc))))
     }
 
-    /// gen3 fleetd/chatread/ops.py search_op + search_lane_owed: stream live rooms and answer `{lines, notes, rc}`.
     fn op_search(&self, call: &Call<'_>) -> Result<Value, Refusal> {
         let (me, req) = (caller_name(call)?, call.request);
         let bad = || Refusal::with("invalid_request", "chat.search needs a pattern and string room, seat and since");
@@ -537,8 +565,6 @@ impl ChatDuty {
         to_json(&roster::disown_held(&self.store, &me, write).map_err(refused_as_join)?)
     }
 
-    /// gen3 parts/joinrename.py rename(): a stable operation key is required, the rename relabels only the caller's
-    /// own identity, and the new name is a seat token no other seat holds, checked before anything is written.
     fn op_rename(&self, call: &Call<'_>) -> Result<Value, Refusal> {
         let me = caller_name(call)?;
         let new = req_str(call.request, "new")?.trim();
@@ -565,10 +591,20 @@ impl ChatDuty {
     }
 
     fn op_log_flush(&self, call: &Call<'_>) -> Result<Value, Refusal> {
-        // The op's own grammar: args[0] is a date override, rooms all (the verb's `--room R` filter is
-        // `rotate_flush::serve_log_flush`'s; gen3 keeps the two apart the same way, logflush.py parse_flush_args).
-        let date_override = opt_args_first(call.request)?;
-        to_json(&rotate_flush::log_flush(&self.store, date_override.as_deref(), None).map_err(map_err)?)
+        let words = opt_args(call.request)?;
+        if words.iter().any(|w| w.starts_with('-')) {
+            let ans = rotate_flush::serve_log_flush(&self.store, &words);
+            return Ok(Value::Object(readop::answer(ans.lines, ans.notes, i64::from(ans.rc))));
+        }
+        let date_override = words.first().filter(|w| !w.trim().is_empty()).cloned();
+        let report = rotate_flush::log_flush(&self.store, date_override.as_deref(), None).map_err(map_err)?;
+        let mut out = to_json(&report)?;
+        // The bare verb's answer beside the report's fields: one line, and the refused rooms with their reasons.
+        let ans = rotate_flush::flush_answer(&self.store, &report);
+        if let Some(obj) = out.as_object_mut() {
+            obj.extend(readop::answer(ans.lines, ans.notes, i64::from(ans.rc)));
+        }
+        Ok(out)
     }
 
     fn op_restore_journal(&self) -> Result<Value, Refusal> {
@@ -589,23 +625,12 @@ pub(crate) fn pending_seat_owed(
     readop::authorize_pending_seat(&duty.reader(me), seat, any)
 }
 
-/// Held pilot ops (gen3 `PHASE1_NATIVE_PILOT_OPS`): a route may hold these only for a verified seat.
 const HELD_PILOT_OPS: &[&str] = &["chat.rapid_wait", "chat.rung", "chat.wait"];
 
-/// A held pilot op's caller is not a verified seat (gen3 `NativeOpsGuard::intercept` refusal). Carried verbatim from
-/// gen3, where `op_not_native` is the native front's typed zero-side-effect hand-back. Gen5 asks no second front for
-/// it, but it is still this refusal's word: a seat's own long poll is the only one gen5 serves, so anything else is
-/// not native to this front's chat duty rather than a malformed request. The kept client treats the word as a
-/// deferral (`sock.IsNativeDeferral`), and a gen5 estate beside a gen3 native route must not turn it into a request
-/// fault.
 fn not_a_held_pilot_seat() -> Refusal {
     Refusal::with("op_not_native", "a held pilot op is served only for a verified seat (a non-blank name and seat_id)")
 }
 
-/// The caller's enrolled identity name (gen3 `context["name"]`): every mutating op acts as it, never as a name the
-/// request carries. A held pilot admits only a verified seat (Call::seat: a name beside a seat_id): a name alone is not
-/// a seat, and a seat id alone is not a name (gen3 `0dbe0c73`). Other ops take the name with or without a seat, so a
-/// name with no seat still reaches that op's own refusal (`meld.block` says `not_a_seat`); a seat_id is never a name.
 pub(crate) fn caller_name(call: &Call<'_>) -> Result<String, Refusal> {
     if HELD_PILOT_OPS.contains(&call.op) {
         return call.seat().map(str::to_string).ok_or_else(not_a_held_pilot_seat);
@@ -615,7 +640,6 @@ pub(crate) fn caller_name(call: &Call<'_>) -> Result<String, Refusal> {
         .ok_or_else(|| Refusal::with("invalid_request", "the caller's identity names no seat (no default identity)"))
 }
 
-/// gen3's refusal for a join, disown or rename it will not do (parts/join.py:333-334: `join_refused` with the reason).
 fn join_refused(why: &str) -> Refusal {
     Refusal::with("join_refused", why)
 }
@@ -627,8 +651,7 @@ fn refused_as_join(err: ChatError) -> Refusal {
     }
 }
 
-/// The seat an op acts as: always the caller's enrolled identity (`caller_name`). A request's `seat` never names
-/// whom a mutation acts as (gen3 acts as `context["name"]`: parts/join.py:191-193, ops.py pending_op).
+/// The seat an op acts as: always the caller's enrolled identity (`caller_name`).
 pub(crate) fn resolve_seat(call: &Call<'_>) -> Result<String, Refusal> {
     caller_name(call)
 }
@@ -676,11 +699,9 @@ pub(crate) fn opt_u64(map: &Map<String, Value>, key: &str) -> Result<Option<u64>
     opt_field(map, key, "a non-negative integer", Value::as_u64)
 }
 
-fn opt_args_first(map: &Map<String, Value>) -> Result<Option<String>, Refusal> {
-    let Some(arr) = opt_field(map, "args", "an array", Value::as_array)? else { return Ok(None) };
-    let Some(first) = arr.first() else { return Ok(None) };
-    let s = first.as_str().ok_or_else(|| invalid("args entries must be strings"))?;
-    Ok((!s.trim().is_empty()).then(|| s.to_string()))
+fn opt_args(map: &Map<String, Value>) -> Result<Vec<String>, Refusal> {
+    let Some(arr) = opt_field(map, "args", "an array", Value::as_array)? else { return Ok(Vec::new()) };
+    arr.iter().map(|a| a.as_str().map(str::to_owned).ok_or_else(|| invalid("args entries must be strings"))).collect()
 }
 
 pub(crate) fn map_err(err: ChatError) -> Refusal {
@@ -773,13 +794,7 @@ mod tests {
         );
     }
 
-    /// A held pilot (`chat.wait`) admits a verified seat only. A name with no seat_id, and a seat_id
-    /// with no name, are the class gen3 `0dbe0c73` closed: a named principal is not a seat, and the refusal is
-    /// gen3's `op_not_native` (the native front's typed hand-back, carried so the kept client still reads it as a
-    /// deferral rather than a request fault).
-    /// gen3 chatread/ops.py `_keeper_wait` (tests/fleetd/test_recut.py): a seat has one waiter, its own session's. The old
-    /// session of a seat moved by `fleet seat fold --switch` arms none and is answered with its role; the lead's session,
-    /// on the same key, still waits.
+    /// A held pilot (`chat.wait`) admits a verified seat only.
     #[test]
     fn a_switchs_keeper_session_arms_no_waiter_and_is_told_its_role() {
         let scratch = Scratch::new("keeper-wait");
@@ -905,5 +920,49 @@ mod tests {
         )
         .unwrap();
         assert_eq!(renamed["dry_run"], true);
+    }
+
+    #[test]
+    fn op_verify_honours_chat_signing_posture_and_window_s() {
+        let dir = std::env::temp_dir().join(format!("g5-chat-posture-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let chat_dir = dir.join("chat");
+        std::fs::create_dir_all(&chat_dir).unwrap();
+        let pub_dir = dir.join("keys/public");
+        std::fs::create_dir_all(&pub_dir).unwrap();
+        let seed = [3u8; 32];
+        let pk_hex = fleetd_infra::crypto::hex_encode(&fleetd_infra::crypto::ed25519_public_key(&seed));
+        std::fs::write(pub_dir.join("bob.json"), json!({"name": "bob", "public_key_hex": pk_hex}).to_string()).unwrap();
+        let now_iso = fleetd_infra::time::UtcTimestamp::now().unwrap().format_utc_seconds();
+        std::fs::write(
+            chat_dir.join("ops.jsonl"),
+            format!("{}\n", json!({"id": "u1", "from": "bob", "ts": now_iso, "text": "unsigned row"})),
+        ).unwrap();
+
+        let duty = ChatDuty::new(&chat_dir, &dir);
+        let caller = json!({"principal_id": "p-bob", "name": "bob"});
+
+        // Default posture ("signed"): keyed sender's unsigned row within window is a finding (rc != 0)
+        std::fs::write(dir.join("settings.json"), json!({"chat_signing.posture": "signed", "chat_signing.window_s": 3600}).to_string()).unwrap();
+        let signed_ver = run_call(&duty, "chat.verify", json!({"room": "ops"}), Some(&caller)).unwrap();
+        assert_eq!(signed_ver["rc"], crate::RC_FINDING, "{signed_ver}");
+
+        // Posture "unsigned": keyed sender's unsigned row is the declared state, not a finding
+        std::fs::write(dir.join("settings.json"), json!({"chat_signing.posture": "unsigned", "chat_signing.window_s": 3600}).to_string()).unwrap();
+        let unsigned_ver = run_call(&duty, "chat.verify", json!({"room": "ops"}), Some(&caller)).unwrap();
+        assert_eq!(unsigned_ver["rc"], crate::RC_CLEAN, "{unsigned_ver}");
+
+        // Unsigned row older than chat_signing.window_s is outside the window even under "signed" posture
+        let old_ts = (fleetd_infra::time::UtcTimestamp::now().unwrap().as_unix_f64() - 7200.0).floor() as i64;
+        let old_iso = fleetd_infra::time::UtcTimestamp::from_unix_parts(old_ts, 0).unwrap().format_utc_seconds();
+        std::fs::write(
+            chat_dir.join("ops.jsonl"),
+            format!("{}\n", json!({"id": "u-old", "from": "bob", "ts": old_iso, "text": "old unsigned row"})),
+        ).unwrap();
+        std::fs::write(dir.join("settings.json"), json!({"chat_signing.posture": "signed", "chat_signing.window_s": 120}).to_string()).unwrap();
+        let outside_win = run_call(&duty, "chat.verify", json!({"room": "ops"}), Some(&caller)).unwrap();
+        assert_eq!(outside_win["rc"], crate::RC_CLEAN, "{outside_win}");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

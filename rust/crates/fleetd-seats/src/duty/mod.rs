@@ -3,57 +3,7 @@
 //!
 //! ## Only the verbs whose answer this crate fully determines
 //!
-//! A registered verb that returns a seam refusal, or that answers UNKNOWN for every input because the reader it needs
-//! is not built, is worse than one that is absent: the caller cannot tell "not ready" from "nothing to say". So this
-//! duty claims exactly two verbs, each backed end to end by real code and ported from gen3's own body:
-//!
-//! - **`seat catalog`** (gen3 `fleetd/seats/verbs.py` `catalog`, 1056-1075): the families and harnesses the register
-//!   actually holds, grouped from [`crate::record::Register::names`]/[`Register::get_map`]. No model registry, cost or
-//!   window table — exactly gen3's "basic" catalog.
-//! - **`seat rename <seat> <new> [--apply]`** (gen3 `fleetd/seats/rename.py`): one seat's name moved everywhere
-//!   fleet binds it — chat, record, lineage, key, pane — or nothing moved (see [`crate::rename`]). A bare rename is the
-//!   preview; `--apply` moves. The cross-duty chat step and pane retitle arrive as [`crate::rename::RenameSeams`],
-//!   bound by the front; with a chat seam unbound the rename still moves the record, lineage and key for a seat whose
-//!   enrolled identity needs no relabel, and refuses before any write when one does.
-//! - **`seat face [--rechoose]`** (gen3 `verbs.py` 369-415 over `fleetd/face.py` `claim`/`rechoose`): a calling seat
-//!   claims its one face by its enrolled key, or replants one it planted under the old rule. The whole write contract
-//!   gen3 uses lives in this crate — [`crate::identity::claim`]/[`rechoose`] take the faces lock and write atomically,
-//!   and the record mirror rides [`crate::record::put_map`], which takes the seat's custody fence.
-//! - **`seat add <seat> --harness …`** (gen3 `fleetd/seats/verbs.py` `add`, 1936-2088): a NEW seat's record. This is the
-//!   invariant slice — the verb, its authority, and the record write — not the mint, adoption or MCP-inventory branches
-//!   (those are named back as not built rather than faked). The write itself is the crate's one existing writer,
-//!   [`crate::record::admit_new_seat`] (already refuses an existing record, refuses an off-canon name, and writes
-//!   through `put_map`); this verb adds only the reachable door and gen3's authority check in front of it.
-//!
-//! - **`seat freeze` / `seat thaw`** (gen3 `fleetd/seats/seatwords.py` 140-217 over `freezeverb.py`): the cgroup v2 freezer
-//!   and its record, through [`crate::freezer`], the one writer the wall front uses too.
-//! - **`seat set`** (gen3 `verbs.py` `set_project` and its legs, 1530-1940): one bounded field of a record, read and put
-//!   back whole through [`crate::record::put_map`] inside the seat's custody fence (`seatset.rs`).
-//! - **`seat stop`** (gen3 `verbs.py` `stop`, 3220-3238): the seat's own pane closed and its process waited out through
-//!   relaunch's stop-first ([`crate::relaunchstop::stop_first`]).
-//! - **`handoff write`** (gen3 `sessions/verbs.py` 66-94 over `handoff.py`): the DONE/REMAINING/NEXT journal entry on the
-//!   project's shelf and its experts-registry row (`handoff.rs`).
-//! - **`seat check <seat> [--json]`** (gen3 `doctor.py:1096` `check_verb` -> `console_roster.py` `seat_check`/`row_green`):
-//!   the console roster's one reader, reached through [`SeatCheckFn`] — fleetd-console depends on this crate, so the
-//!   front binds the reader (`bind_seat_check`) once the console exists, the `seat rename` seams' own shape. Unbound,
-//!   the verb refuses naming the missing reader.
-//!
 //! ## Withheld, and why (never faked)
-//!
-//! - **`seat status`** (lane/gen5-d2-seat-pane-1207 merged forward): gen3's basic status over the same one-read views as
-//!   `seat list`; the per-seat request reading (gen3 cli_seat_live.rs `act_reading` over a sidecar's proxy.log) is not
-//!   ported yet, so each row's `requests` is NOT MEASURED with that reason, never a zero.
-//! - **`seat who`** ([`crate::who`]), **`seat boot-brief`** and every gen3 MOVED word (`seat show`, `seat pane`, `seat
-//!   shout`, ...) with gen3's not-a-verb refusal: [`crate::seatwords`].
-//! - **`seat archive`** (gen3 verbs.py `archive` over archive.py `mark_ordered`/`end_ordered`) is served under the archive
-//!   book's own lock ([`crate::record::archive_lock`], the one the console's owner door and the gc seat-archive sweep take)
-//!   with gen3's live rename check; gen3's delivery and roster locks (duty 9's `fleetd.chatread.domain`) are not taken,
-//!   the same contract `seat rest` is served under.
-//! - **`seat names`**: gen3 HEAD uses the `<project>-<family>` canon (`seats/names.py`); the Rust port in
-//!   [`crate::record`] is still the older `<provider>-<account>-<model>` canon, so serving it would print drift.
-//! - **the session / identity verbs**: they need the SQLite identity store (`session.open`, `identity.*`), gated at
-//!   OPEN 16, or the external `cv` session catalog (`sessions`), neither of which this crate reads.
-//! - **`carry`**: [`crate::carry`] is a design comment with no bodies ("BUILT LAST"); nothing here serves it.
 //!
 //! A words call the router does not hand here (anything under `fleet seat` other than these verbs) is answered by
 //! the front as `not_implemented` naming duty 2, because no claimed verb begins it — that is the honest answer for a
@@ -62,12 +12,8 @@
 #[path = "../start/args.rs"]
 pub mod start_args;
 pub mod adopt;
-/// The start env gen3's `_start_for` composed beside the identity words: unset names, role, family model, plugin folders,
-/// LSP cap and workspace placement (gen3 harnesses.py, workspace.py, seatlsp.py, storage_roots.py).
 #[path = "../start/env.rs"]
 pub mod start_env;
-/// `fleet seat model` and its compact-boundary consumer (gen3 fleetd/seats/model.py); a child of this module so it reads
-/// the duty's roots, host and turn readers directly.
 #[path = "../model.rs"]
 pub mod model;
 #[path = "../seatreads.rs"]
@@ -99,8 +45,11 @@ mod rehome;
 mod noderelaunch;
 mod relaunch;
 mod roster;
+mod sessions_resume;
+// `fleet watch`: the verb's exec and `fleetd watch`, the process it execs (main.rs).
+pub mod watch;
 mod seattable;
-mod settings;
+pub(crate) mod settings;
 mod start;
 mod teams;
 mod wall;
@@ -125,7 +74,8 @@ pub use composers::seat_composers_on;
 pub use downup::{seat_down_on, seat_up_on};
 use folding::{handoff_recover, seat_autocompact, seat_fold, seat_fold_undo};
 pub use identity_admin::may_act_on_seat;
-use identity_admin::{add_may_act, may_act, require_manage, seat_identity_status, seat_key, seat_promote};
+use identity_admin::{add_may_act, may_act, seat_identity_status, seat_key, seat_promote};
+pub(crate) use identity_admin::require_manage;
 pub use lifecycle::{rearm_gap_in, RestEndOutcome, RestEnded, ROWS_TO_DEFAULT, ROWS_TO_KEY};
 use lifecycle::{
     BEACONLESS_GRACE_DEFAULT_S, end_seat_pane, live_panes_from_host, seat_archive, seat_close, seat_freeze, seat_rebind, seat_rest, seat_rerender, seat_state, seat_stop, seat_supervise, seat_thaw, skills_verb
@@ -135,7 +85,7 @@ use observations::fact_pane;
 pub use observations::{BeaconFacts, BeaconFactsPass, PANE_LIST_MAX_AGE_KEY, apply_interrupted_tail};
 use observations::{FactPass, SeatView, facts_of_with_proc, launch_tree_root, named_seat_facts, views};
 pub use pane_typing::{
-    AnswerKey, FENCE_DIR, FENCE_SPENT, FenceWindow, FenceWrite, Fenced, PaneBinding, PaneSight, HOLDS_TEXT, TYPE_BUDGET_S, caller_seat, controls, holds_text_fallback, seat_prompt_answer, seat_type_as, seat_type_on, type_as, type_line_for
+    AnswerKey, FENCE_DIR, FENCE_SPENT, FenceWindow, FenceWrite, Fenced, PaneBinding, PaneSight, HOLDS_TEXT, TYPE_BUDGET_S, caller_seat, controls, holds_text_fallback, seat_prompt_answer, seat_type_as, seat_type_in_turn, seat_type_on, type_as, type_in_turn, type_line_for
 };
 pub use pane_typing::FENCE_PRESENT;
 use pane_typing::{DutyHolds, WatchWake, pane_freeze_hold, seat_gate, seat_type, seat_type_line, type_line};
@@ -147,14 +97,14 @@ use relaunch::{
 use roster::{
     ROSTER_QUIET_DEFAULT_S, catalog, live_sets, seat_list, seat_names, seat_sessions, seat_status, seat_where, seats_list_op, shape_of
 };
-pub use settings::{converge_harness_keys, converge_hook_homes, converge_seat_config, pane_census};
+pub use settings::{account_question_off, converge_harness_keys, converge_hook_homes, converge_seat_config, pane_census};
 pub(crate) use settings::{DutyHostSettings, expert_knobs, read_settings_map, shipped_defaults, start_settings_map};
 pub(crate) use settings::hook_settings;
 use settings::{
     FileSettings, fab_setting, fleet_setting, pane_host_setting, positive_int_val, read_setting, read_settings_cached, read_settings_file, seat_env_words, setting_words, setting_words_of, skills_hub_dir
 };
 pub use start::{
-    FIRST_TURN_LINES, RESTART_FIRST_TURN_DEFAULT, SPAWN_FIRST_TURN_DEFAULT, VENDOR_CLI_DISMISS_KEY_DEFAULT, VENDOR_CLI_DISMISS_SETTLE_S_DEFAULT, start_writes
+    FIRST_TURN_LINES, RESTART_FIRST_TURN_DEFAULT, SPAWN_FIRST_TURN_DEFAULT, VENDOR_CLI_DISMISS_KEY_DEFAULT, VENDOR_CLI_DISMISS_SETTLE_S_DEFAULT, session_title_of, start_writes
 };
 pub(crate) use start::{project_key_from_global, project_mcp};
 use start::{
@@ -168,61 +118,39 @@ use wall::forget_gone_seats;
 use windows::seat_window;
 
 /// The `cli.run` verbs this duty answers: the exact ledger verb strings (words after `fleet`) whose rows name duty 2
-/// (`ledger/rows.jsonl`, `gen5_duty: "02-seats-sessions"`). The words router gives a call to the plugged duty whose
+/// (`ledger/rows.jsonl`, `current_duty: "02-seats-sessions"`). The words router gives a call to the plugged duty whose
 /// claimed verb its words begin with, longest first.
-///
-/// `seat` itself is claimed because that is the row gen3 routes (`routes.json` holds `fleet seat` TABLE, which
-/// dispatches `rename` and every other sub-verb); unserved sub-verbs defer via `Err(unserved(other))`.
-///
-/// `seats.list` (gen3 96e3edc7..d1267cbe) is the socket op beside the words path: it answers `seat list` and
-/// `chat seats` from one resident read; [`OPS`] holds it with the identity writes, `team.read` and the claude shim's
-/// keyless `seat.restore` (crate::duty::restorelaunch).
 pub const LIST_OP: &str = "seats.list";
 
-pub const VERBS: [&str; 33] = [
+pub const VERBS: [&str; 35] = [
     "identity free-slots",
     "seat", "seat add", "seat catalog", "seat check", "seat face", "seat list", "seat where", "seat who", "seat state", "seat names",
     "seat recipe", "seat launch", "seat spawn", "seat resume", "seat rest",
-    "seat rebind", "seat supervise", "seat window", "handoff", "handoff recover", "sessions",
+    "seat rebind", "seat supervise", "seat window", "handoff", "handoff recover", "sessions", "sessions resume",
     "seat relaunch", "seat model", "seat set", "seat stop", "handoff write",
-    // The expert library (crate::experts): `fleet expert` and `fleet session experts`, each a row of duty 2's map
-    // (ledger/duty2.jsonl; the generated ledger gave `session experts` to duty 14, gen3 served it in fleetd/sessions).
     "expert", "session experts",
-    // `fleet session` (`session`, `session ls`, `session ask`, cut verbs; gen3 `cli_session.rs` / `sessions/verbs.py`).
     "session", "session ls",
-    // `fleet team set` (gen 1 teams_cli._cmd_set, crate::team::serve): the one team writer's seat door, a row of duty 2's map.
     "team set",
-    // `fleet skills` (gen3 fleetd/seatconfig.py `serve`, e6f74f3ef1): the bare census and `dupes` (crate::home::skills_census),
-    // and `sync [--apply]` linking every Claude and vendor skills home to the hub (crate::home::sync_skills_homes), a row of
-    // duty 2's map (ledger/duty2.jsonl).
     "skills",
+    // `fleet watch`: a row of duty 2's map (ledger/duty2.jsonl); the verb answers an exec of `fleetd watch` in the
+    // caller's terminal.
+    "watch",
 ];
-/// The help words gen3 accepts (`fleetd/helpask.py` HELP): a word before any `--`. A bare `help` is a positional seat
-/// name, not a help ask, exactly as gen3 treats it.
 const HELP: [&str; 2] = ["--help", "-h"];
 
-/// gen3 `fleetd/sessions/handoff.py` USAGE: what bare `fleet handoff` and an unknown subverb print, exit 2.
 const HANDOFF_USAGE: &str = "usage: fleet handoff check [--hook-json] [--session S]\n       fleet handoff write [--project P] [--session S]   (stdin: DONE/REMAINING/NEXT prose)\n       fleet handoff recover <sid> [--seam N]   (default: the newest non-empty pre-compaction span; N is cv's 1-based seam)";
-/// gen3 `verbs.py:1060`.
 const CATALOG_USAGE: &str = "usage: fleet seat catalog [--json]";
 const NAMES_USAGE: &str = "usage: fleet seat names [--check] [--json]";
 pub type CensusFn = std::sync::Arc<dyn Fn(&Path) -> crate::census::Census + Send + Sync>;
 /// One pane list: its rows, and each live pane's lasting key by handle.
 pub(crate) type KeyedPanes = (Vec<crate::wake::rebind::PaneInfo>, BTreeMap<String, String>);
 pub type PanesFn = std::sync::Arc<dyn Fn() -> Result<Vec<crate::wake::rebind::PaneInfo>, String> + Send + Sync>;
-/// The estate's fresh-enrolment policy (`seats.default_grants` through the settings fold), read at each `identity.add`
-/// with no capability list (gen3 `store.default_capabilities`, bound by `capabilitypolicy.bind`). The front binds it:
-/// the settings catalog is duty 11's.
 pub type DefaultGrantsFn = std::sync::Arc<dyn Fn() -> identity::DefaultsRead + Send + Sync>;
-/// The capacity family words `fleet who` folds each live row's `provider` through: `(capacity.provider_families,
-/// seats.native_family)`, read through the settings fold (shipped default, culture, host override) so an unconfigured box
-/// still folds `claude` -> `anthropic` as gen3's `Home.setting` does. The front binds it (the settings catalog is duty
-/// 11's); unbound reads the raw settings.json, where an absent key folds a family to its own word.
 pub type CapacityFoldFn = std::sync::Arc<dyn Fn() -> (Vec<String>, Option<String>) + Send + Sync>;
 
 /// The route ops duty 2 answers: [`LIST_OP`] (`seats.list`, the roster read op), the identity ops on the store
 /// (`seatauth.py` `build` and `Gate.handlers` `identity.stats`) and `team.read`'s staging-gate refusals.
-/// `session.open` stays `not_implemented` (crate::identity::STORE_GATED).
+/// `session.open` is retired and answers `not_implemented` (crate::identity::STORE_GATED).
 pub const OPS: [&str; 10] = [LIST_OP, "identity.add", "identity.grant", "identity.reconcile", "identity.revoke", "identity.stats", "team.read", restorelaunch::OP, scope::ISSUE, scope::RETIRE];
 
 type BoundRecord = (String, Map<String, Value>);
@@ -233,49 +161,28 @@ pub struct SeatReading {
     pub read: Result<(Map<String, Value>, crate::state::Verdict, crate::state::Facts), String>,
 }
 pub type ProxyEnsureFn = std::sync::Arc<dyn Fn(&Map<String, Value>) -> Result<PathBuf, String> + Send + Sync>;
-/// The `systemctl --user set-property --runtime` writer a pane seat's CPU quota goes through
-/// (gen3 `boxweight.set_unit`); a test binds a recorder, production leaves it unbound for
-/// [`crate::panequota::systemctl`].
 pub type QuotaRunFn = std::sync::Arc<dyn Fn(&[String]) -> Result<(), String> + Send + Sync>;
-/// The STANDING GRANTS card renderer (fleetd-store `grants::card`, gen3 standinggrants.py cf5730477f62): global dir,
-/// the settings map the verb read, the seat. The front binds it (`with_grants_card`), as it binds the proxy config's
-/// ensure: fleetd-seats stays light and never depends on fleetd-store (duty2_naming_canon case 14).
 pub type GrantsCardFn = std::sync::Arc<dyn Fn(&Path, &BTreeMap<String, Value>, &str) -> String + Send + Sync>;
-/// `seat learn`'s body over duty 14's owner-actuator store (gen3 `verbs.py` 432 `learn`), bound by the front (the store's
-/// owner, fleetd-actuators, sits above this crate): `(caller's capabilities, words after learn) -> answer`.
 pub type LearnFn = std::sync::Arc<dyn Fn(Option<&std::collections::BTreeSet<String>>, &[String]) -> CliAnswer + Send + Sync>;
 
-/// `fleet seat silent-drop`'s chat alert poster: gen3 `silentdrop._post` over the chat store's `machine_row`; bound by the
-/// front (fleetd-chat sits above this crate) and read here as `DropPoster` from `silentdrop::seat_silent_drop_on`.
 pub use silentdrop::{seat_silent_drop_on, DropPoster};
-/// `fleet seat helper done`'s chat ack seam (gen3 `helpers.py` `done` over `chatread/ack.ack_many`): `(row, seat,
-/// session, note, evidence) -> Ok(()) | Err(why)`. Bound by the front (fleetd-chat sits above this crate); unbound,
-/// `done` without `--open` still records the row as done but does not ack it (it names no delivery).
 pub use helpers::{seat_helper_on, HelperAckFn};
-/// `seat check`'s roster reader (gen3 `doctor.py` `check_reading` -> `console_roster.seat_check`): the console's own
-/// `/roster` read narrowed to one seat, `{"state","seat","row","dots","green","bad"}`. The reader lives in
-/// fleetd-console, which depends on this crate, so the FRONT binds it (`bind_seat_check`) after the console exists —
-/// the same cross-duty seam shape as `seat rename`'s. Unbound, the verb refuses naming the missing reader.
 pub type SeatCheckFn = std::sync::Arc<dyn Fn(&str) -> Value + Send + Sync>;
 /// The late-bound cell a `seat check` reader arrives in: the front binds it after the console is built, and every
 /// sibling shares the one binding.
 type SeatCheckCell = std::sync::Arc<std::sync::OnceLock<SeatCheckFn>>;
 
-/// `seat toggle`'s body over the fleet settings product (gen3 `verbs.py:416 toggle` over `alive_toggles.api`), bound by the
-/// front (the settings writer, fleetd-store, sits above this crate): `(caller's capabilities, caller, words after toggle)`.
+type SeedReadsCell = std::sync::Arc<std::sync::OnceLock<(crate::experts::SeedRowReader, crate::experts::SeedTaskReader)>>;
+
 pub type ToggleFn = std::sync::Arc<dyn Fn(Option<&std::collections::BTreeSet<String>>, &str, &[String]) -> CliAnswer + Send + Sync>;
 
-/// Duty 2 on the front's seam: serves gen3's seat files out of the global dir and the routed state root.
+type PaneOf = Option<std::sync::Arc<dyn Fn(i32) -> Option<String> + Send + Sync>>;
+
 pub struct SeatsDuty {
     global_dir: PathBuf,
     state_root: PathBuf,
-    /// The chat store's dir (`<state root>/<fleetd.chat_dir>`), so the seat register takes each write's custody fence
-    /// (gen3 `register.put`'s fence, `register.py:442`). `None` composes no fence, as a chat-unbound home does.
     chat_dir: Option<PathBuf>,
     /// `seat rename`'s cross-duty seams (chat, pane, naming canon), bound by the FRONT after both duties exist.
-    /// Unbound, `seat rename` refuses before any write when an enrolled identity needs the chat step, exactly as gen3
-    /// refuses a verb process beside a store it cannot rename in (`rename.py:161-167`). A rename of a seat with no key
-    /// file, no keyed roster row and no pane still runs: the record and lineage are this crate's own.
     seams: crate::rename::RenameSeams,
     proc_root: PathBuf,
     census_fn: Option<CensusFn>,
@@ -283,14 +190,10 @@ pub struct SeatsDuty {
     proxy_aside: std::sync::Mutex<crate::home::ProxyFollowLatch>,
     proxy_ensure: Option<ProxyEnsureFn>,
     grants_card: Option<GrantsCardFn>,
-    /// The user manager a claude-proxy seat's proxy is started through before its start (gen3 start_refusal's proxy leg,
-    /// [`crate::proxy::ensure_for_start`]); bound by the front. Unbound, no proxy is probed or started (a test estate).
     proxy_units: Option<std::sync::Arc<dyn crate::proxy::Units + Send + Sync>>,
     /// The PATH a spawn looks its agent program up on, bound by the front to its own. Unbound, no program is looked up (a
     /// test estate, whose machine may hold none of them).
     program_path: Option<std::ffi::OsString>,
-    /// The wall-turn pass's memory across ticks: each vendor seat's told wall and the turns stated walls owe (gen3
-    /// `DevinAutoContinue.notified`/`owed`, held by its mount).
     walls: std::sync::Mutex<(crate::health::WallWatcher, crate::wallturn::Owing)>,
     /// Stat-keyed, register-pruned cache of settled `<records>/<seat>.json` documents for `wall_turns`, avoiding
     /// re-reading and re-parsing every seat record from disk on each 5s tick.
@@ -298,6 +201,7 @@ pub struct SeatsDuty {
     /// Bounded `(pid, starttime, comm) -> Option<FLEET_CHAT_NAME>` cache for [`crate::census::named_processes_cached`],
     /// avoiding re-reading `/proc/<pid>/environ` (~5.8 MB) for every owned process on each `programs()` pass.
     named_env: std::sync::Mutex<crate::census::NamedEnvCache>,
+    pane_of: std::sync::OnceLock<PaneOf>,
     /// Short-TTL bounded cache of read-only `/proc` process census walks shared across standing passes.
     census_cache: Arc<std::sync::Mutex<crate::census_cache::CensusCache>>,
     /// Each pane's tail as last read, and the host's pane list that says which panes wrote since (crate::panetail): the
@@ -314,8 +218,6 @@ pub struct SeatsDuty {
     fact_settings: Option<std::sync::Arc<dyn crate::host::Settings + Send + Sync>>,
     /// What runs a fold job (crate::foldjob::Runner). Unbound, the front's own: `fleetd fold-child` under its memory bound.
     fold_runner: Option<crate::foldjob::Runner>,
-    /// `fleet who`'s capacity family fold (`capacity.provider_families`, `seats.native_family`), bound by the front so an
-    /// unconfigured box folds through the shipped catalog as gen3's `Home.setting` does. Unbound reads raw settings.json.
     capacity_fold: Option<CapacityFoldFn>,
     live_subagents: Option<crate::atrest::LiveSubagents>,
     /// The alive and settle censuses `running_background` asks (crate::foldswitch::Censuses), bound by the front from duty
@@ -329,6 +231,11 @@ pub struct SeatsDuty {
     drop_poster: Option<DropPoster>,
     /// `fleet seat helper done`'s chat ack seam, bound by the front; unbound, `done` records without acking.
     helper_ack: Option<HelperAckFn>,
+    /// `fleet expert build`'s two seed readers, bound by the front (fleetd-chat and fleetd-tasks both sit above this
+    /// crate, so each reader is injected and named nowhere here). Unbound, the flag refuses by name with nothing
+    /// written rather than seeding nothing. Both live in one cell because both are bound at the same point: the
+    /// composition's builder chain, after every seam the builder chain cannot reach on its own.
+    seeds: SeedReadsCell,
     /// A test's `systemctl` recorder for the pane CPU quota (production runs [`crate::panequota::systemctl`]).
     panequota_run: Option<QuotaRunFn>,
     /// `fleet seat check`'s console roster reader, bound by the front once the console exists; unbound, the word refuses.
@@ -347,11 +254,9 @@ pub struct SeatsDuty {
     /// One keyed machine row into a seat's own inbox (the chat door the wall door pages through), bound by the front.
     /// Unbound, a verb that owes a seat a row says the seat was not told.
     seat_tell: Option<fleetd_bones::bnw::Tell>,
-    /// One keyed machine row into a ROOM (task/13889: a lead's failed boot start is said in its project's room, not
-    /// one seat's inbox). Bound by the front from the same bones sender; unbound, no room notice is made.
     pub(crate) room_post: Option<crate::duty::RoomNotice>,
-    /// Host-side T3 waiters, one per seat. `fleet seat supervise --apply` arms them (12-07 herdr lane): T3 ends
-    /// the in-pane waiter with the agent, so the waiter lives on this duty.
+    /// Host-side T3 waiters, one per seat. `fleet seat supervise --apply` arms them: T3 ends the in-pane waiter with
+    /// the agent, so the waiter lives on this duty.
     t3_waiters: std::sync::Mutex<BTreeMap<String, crate::host::t3_waiter::HostWaiterHandle>>,
 }
 
@@ -364,8 +269,6 @@ type MassCrashes = Arc<std::sync::Mutex<Vec<(f64, Vec<String>)>>>;
 type HostFn = std::sync::Arc<dyn Fn(Option<&str>) -> Result<Box<dyn crate::host::PaneHost>, String> + Send + Sync>;
 
 impl SeatsDuty {
-    /// A duty over `global` (gen3 `Home.global_dir`), the routed `state_root` (gen3 `Home.records` is
-    /// `<state_root>/seats`), and the chat store at `chat_dir` (`None` when this front serves no chat store).
     pub fn new(global_dir: &Path, state_root: &Path, chat_dir: Option<PathBuf>) -> SeatsDuty {
         SeatsDuty {
             global_dir: global_dir.to_path_buf(),
@@ -383,6 +286,7 @@ impl SeatsDuty {
             walls: std::sync::Mutex::default(),
             seat_records: std::sync::Mutex::default(),
             named_env: std::sync::Mutex::default(),
+            pane_of: std::sync::OnceLock::default(),
             census_cache: Arc::default(),
             pane_tails: std::sync::Mutex::default(),
             default_grants: None,
@@ -396,6 +300,7 @@ impl SeatsDuty {
             toggle: None,
             drop_poster: None,
             helper_ack: None,
+            seeds: std::sync::Arc::new(std::sync::OnceLock::new()),
             panequota_run: None,
             background_census: None,
             watches: crate::panewake_watches::WatchQueue::new(),
@@ -416,9 +321,6 @@ impl SeatsDuty {
     pub fn with_background_census(mut self, censuses: crate::foldswitch::Censuses) -> Self { self.background_census = Some(censuses); self }
     /// The bound alive and settle censuses, None when unbound.
     pub fn background_census(&self) -> Option<&crate::foldswitch::Censuses> { self.background_census.as_ref() }
-    /// The same estate and bindings for a job that outlives its request (the fold switch's move runs in its fold job,
-    /// gen3 seats/recut.py `_cut` inside `folds.start`): every seam is shared, and the per-tick memories (walls, pane
-    /// tails, the proxy latch) start empty, as no tick runs through it.
     fn sibling(&self) -> SeatsDuty {
         SeatsDuty {
             global_dir: self.global_dir.clone(),
@@ -435,6 +337,7 @@ impl SeatsDuty {
             walls: std::sync::Mutex::default(),
             seat_records: std::sync::Mutex::default(),
             named_env: std::sync::Mutex::default(),
+            pane_of: std::sync::OnceLock::default(),
             census_cache: Arc::clone(&self.census_cache),
             pane_tails: std::sync::Mutex::default(),
             default_grants: self.default_grants.clone(),
@@ -449,6 +352,7 @@ impl SeatsDuty {
             toggle: self.toggle.clone(),
             drop_poster: self.drop_poster.clone(),
             helper_ack: self.helper_ack.clone(),
+            seeds: Arc::clone(&self.seeds),
             background_census: self.background_census.clone(),
             watches: Arc::clone(&self.watches),
             seat_check: Arc::clone(&self.seat_check),
@@ -474,8 +378,6 @@ impl SeatsDuty {
     /// Bind the settings fold the seat facts read (the front binds duty 11's; see [`SeatsDuty::fact_settings`]).
     pub fn with_fact_settings(mut self, settings: std::sync::Arc<dyn crate::host::Settings + Send + Sync>) -> Self { self.fact_settings = Some(settings); self }
 
-    /// One setting through the bound fold ([`Self::with_fact_settings`], duty 11's), None when unbound or unresolved: the
-    /// reader `fleet seat boot-brief` uses (gen3 `home.setting`).
     pub fn fold_setting(&self, key: &str) -> Option<Value> {
         self.fact_settings.as_ref().and_then(|s| s.get(key).ok())
     }
@@ -527,6 +429,11 @@ impl SeatsDuty {
     pub fn with_drop_poster(mut self, poster: DropPoster) -> Self { self.drop_poster = Some(poster); self }
     /// `seat helper done` bound to the chat ack op (the front's composition); unbound, `done` records without acking.
     pub fn with_helper_ack(mut self, ack: HelperAckFn) -> Self { self.helper_ack = Some(ack); self }
+    /// Bind `fleet expert build`'s two seed readers on a duty already composed (the front, once the chat store and the
+    /// task fold both exist). First binding wins; a second is ignored, as the readers are one per front.
+    pub fn bind_seed_readers(&self, rows: crate::experts::SeedRowReader, tasks: crate::experts::SeedTaskReader) {
+        let _ = self.seeds.set((rows, tasks));
+    }
     /// Bind `seat check`'s console roster reader on a duty already composed (the front, once its console exists; a
     /// test binds its canned doc the same way). First binding wins; a second is ignored, as the reader is one per front.
     pub fn bind_seat_check(&self, check: SeatCheckFn) { let _ = self.seat_check.set(check); }
@@ -540,7 +447,6 @@ impl SeatsDuty {
         self
     }
 
-    /// All process comms named by registered seats (gen3 `procs.vendor_comms(register)`).
     pub fn vendor_comms(&self) -> std::collections::BTreeSet<String> {
         let register = self.register();
         let Ok(names) = register.names() else { return std::collections::BTreeSet::new(); };
@@ -625,29 +531,32 @@ impl SeatsDuty {
             vendored,
             state_dir: Some(self.state_root.clone()),
             global_dir: Some(self.global_dir.clone()),
+            pane_of: self.census_pane_of(),
             ..Default::default()
         }
     }
-    /// The walk's bindings (gen3 `procs.vendor_comms(register)`): the comm every registered vendor-cli seat runs, so an
-    /// agy, devin or other vendor process is a harness row named by its own environ. Without them a vendor process is
-    /// "other" and never a row, and every vendor seat read Gone while it ran (12-07: `seat where fleet-rebuild-neon`
-    /// said "not running; state Gone" while its agy, FLEET_CHAT_NAME=fleet-rebuild-neon, posted rows).
+
+    fn census_pane_of(&self) -> PaneOf {
+        self.pane_of
+            .get_or_init(|| crate::host::tmux::census_pane_resolver(&self.global_dir, &self.state_root))
+            .clone()
+    }
     pub fn walk_options(&self) -> crate::census::WalkOptions {
-        crate::census::WalkOptions { vendored: self.vendor_comms(), state_dir: Some(self.state_root.clone()), global_dir: Some(self.global_dir.clone()), ..Default::default() }
+        crate::census::WalkOptions { vendored: self.vendor_comms(), state_dir: Some(self.state_root.clone()), global_dir: Some(self.global_dir.clone()), pane_of: self.census_pane_of(), ..Default::default() }
     }
 
-    /// `fleet who [--json [--census-metadata]]` (gen3 `verbs.py:1173` `census_rows`): the held local census, one walk
-    /// over this duty's process table plus the register's seat names, printed as a fixed-width table or its JSON. Duty 1
-    /// owns the verb (its ledger rows name `01-front-router`), so its `FrontDuty` calls this and returns the answer; the
-    /// census, the register and the settings this reads live here, beside the code that maintains them.
     pub fn who(&self, rest: &[String]) -> CliAnswer {
         crate::who::serve(self, rest)
     }
 
-    /// `fleet fleet [--json]` (gen3 `verbs.py` `composition`): each live top-level agent as seat, session, home and pane, over
-    /// one census walk and the pane host. Duty 1 owns the verb, as `fleet who`, and returns this.
-    pub fn fleet(&self, rest: &[String]) -> CliAnswer {
-        crate::fleet::serve(self, rest)
+    pub fn fleet(&self, call: Option<&Call<'_>>, rest: &[String]) -> CliAnswer {
+        let words: Vec<&str> = rest.iter().map(String::as_str).collect();
+        let mutating = crate::fleet::writes(&words);
+        let ans = crate::fleet::serve_call(self, call, rest);
+        if mutating {
+            self.invalidate_census_cache();
+        }
+        ans
     }
 
     /// The capacity family fold for `fleet who`: the front-bound fold when one is bound (shipped default, culture, host
@@ -675,6 +584,9 @@ impl SeatsDuty {
     /// `<fleet global>` this duty reads (the proxy-usage ledger, the archive tree, the hook records live under it).
     pub(crate) fn global(&self) -> &Path { &self.global_dir }
     pub(crate) fn state_root(&self) -> &Path { &self.state_root }
+    /// The chat store's dir when this front serves one (the seat register's custody fence and the
+    /// lead stand-in walk read it).
+    pub(crate) fn chat_dir(&self) -> Option<&Path> { self.chat_dir.as_deref() }
 
     /// The /proc root the seat sensors read (a test's fake one under `with_runtime`).
     pub(crate) fn proc_root(&self) -> &Path { &self.proc_root }
@@ -805,7 +717,6 @@ impl SeatsDuty {
             Err(err) => Err(format!("the register did not read: {err}")),
         })
     }
-    /// The fleet's global dir (gen3 `Home.global_dir`), where the kernel bodies (`crate::bodies`) keep their records.
     pub fn fleet_global(&self) -> &Path {
         &self.global_dir
     }
@@ -825,8 +736,7 @@ impl SeatsDuty {
         &self.proc_root
     }
 
-    /// One `fleet seat <word> …` call: the word's row of the one table ([`seattable`]) runs it. A word with no row is
-    /// answered as gen3 answers it (moved, or not a seat verb), else deferred by name.
+    /// One `fleet seat <word> …` call: the word's row of the one table ([`seattable`]) runs it.
     fn seat(&self, call: &Call<'_>, words: &[String], which: &str) -> Result<Value, Refusal> {
         let rest = &words[2..];
         let answer = match seattable::find(which).map(|verb| &verb.run) {
@@ -856,7 +766,6 @@ impl SeatsDuty {
         if swapped { Ok(()) } else { Err("its record changed since it was read, or is gone; nothing was written".to_owned()) }
     }
 
-    /// Duty 2's pane-host Claude account select door (`7e45993e`): always sends `movesRunningSessions: true`.
     pub fn host_select_claude(&self, account_id: &str, remote_env: Option<&str>, on_exposure: Option<&mut dyn FnMut(&str)>) -> Result<Value, crate::host::HostError> {
         use crate::host::Settings;
         let hs = DutyHostSettings { global: &self.global_dir, state_root: &self.state_root };
@@ -864,18 +773,15 @@ impl SeatsDuty {
         orca.select_claude_account(account_id, &hs.text("seats.orca_switch_guard").unwrap_or_else(|_| "warn".into()), remote_env, on_exposure)
     }
 
-    /// Duty 2's pane-host Claude account list (gen3 autoswitch.py `host_accounts` over orca.py `accounts`).
     pub fn host_claude_accounts(&self) -> Result<Vec<crate::host::ratelimits::ClaudeAccount>, crate::host::HostError> {
         crate::host::orca::Orca::new(&DutyHostSettings { global: &self.global_dir, state_root: &self.state_root })?.claude_accounts()
     }
 
-    /// Why the pane host's account switch would disturb running panes, or None (gen3 autoswitch.py `switch_ready`).
     pub fn host_switch_exposure(&self) -> Result<Option<String>, crate::host::HostError> {
         let (ready, why) = crate::host::orca::Orca::new(&DutyHostSettings { global: &self.global_dir, state_root: &self.state_root })?.switch_ready();
         Ok((!ready).then_some(why))
     }
 
-    /// The pane host's live rate-limit state (duty 10's longtail usage pass reads it; gen3 `hosts.rate_limits`).
     pub fn rate_limits(&self, timeout: Option<f64>, refresh: bool) -> Result<Value, crate::host::HostError> {
         let hs = DutyHostSettings { global: &self.global_dir, state_root: &self.state_root };
         crate::host::ratelimits::rate_limits(&hs, timeout, refresh)
@@ -889,17 +795,20 @@ impl SeatsDuty {
         orca.runtime_account_list_joined(timeout, refresh)
     }
 
-    /// One `fleet expert` / `fleet session experts` call's context: the fleet global dir, its settings, the caller's cwd.
+    /// One `fleet expert` / `fleet session experts` call's context: the fleet global dir, its settings, the caller's cwd,
+    /// the state root the target seat's record reads from, and the seed readers `expert build` feeds its pack with.
     fn expert_ctx(&self, call: &Call<'_>) -> crate::experts::Ctx<'_> {
         crate::experts::Ctx {
             global: &self.global_dir,
             knobs: expert_knobs(&self.global_dir, &self.state_root),
             cwd: call.request.get("cwd").and_then(Value::as_str).map(str::to_owned),
             now: UtcTimestamp::now().map_or(0.0, UtcTimestamp::as_unix_f64),
+            state_root: Some(&self.state_root),
+            seed_rows: self.seeds.get().map(|(rows, _)| rows),
+            seed_tasks: self.seeds.get().map(|(_, tasks)| tasks),
         }
     }
 
-    /// Each Claude config copy a pane host keeps (duty 10's native usage census reads it; gen3 `hosts.kept_copies`).
     pub fn kept_copies(&self, user_home: &Path) -> Vec<std::path::PathBuf> {
         let hs = DutyHostSettings { global: &self.global_dir, state_root: &self.state_root };
         crate::host::ratelimits::kept_copies(&hs, user_home)
@@ -921,9 +830,6 @@ pub(crate) struct ParkSeams<'a> {
     now: f64,
 }
 
-/// The wall turns' pane waker (gen3 `panewake.resume`): the pane waker's guarded continue over this tree's pane host, the
-/// seat's typed-row ledger at gen3's path (read leniently, written after a send), its holds, and its turn as the state
-/// facts read it (an unread turn answers `busy`, never a typed line).
 #[derive(Clone, Copy)]
 pub(crate) struct DutyWaker<'a> {
     duty: &'a SeatsDuty,
@@ -953,7 +859,7 @@ impl Duty for SeatsDuty {
     /// Duty 2's resident memory: the wall turns' told walls and owed turns, and the proxy-follow latch.
     fn census(&self) -> Vec<fleetd_infra::heap::Reading> {
         use fleetd_infra::heap::Reading;
-        // A wall turn holding its lock is not waited on (12-07: duty 2 cost a census pass 4.5 s).
+        // A wall turn holding its lock is not waited on.
         let mut out = Vec::new();
         out.push(Reading::new("seats.walls", "duty.rs:SeatsDuty::walls", "seat register").read(&self.walls, |r, walls| {
             r.entries(walls.0.notified.len() + walls.1.owed.len())
@@ -1027,18 +933,18 @@ impl Duty for SeatsDuty {
             (Some("handoff"), Some("check")) => Ok(as_help(&words, handoff::check(self, call, &words[2..])).to_value()),
             (Some("handoff"), Some("write")) => Ok(as_help(&words, handoff::write(self, call, &words[2..])).to_value()),
             (Some("handoff"), _) => Ok(as_help(&words, CliAnswer::refuse(2, HANDOFF_USAGE.to_owned())).to_value()),
+            (Some("sessions"), Some("resume")) => Ok(as_help(&words, sessions_resume::resume(self, &words[2..])).to_value()),
             (Some("sessions"), _) => Ok(as_help(&words, seat_sessions(self, &words[1..])).to_value()),
             (Some("expert"), _) => Ok(as_help(&words, crate::experts::serve(&self.expert_ctx(call), &words[1..])).to_value()),
             (Some("team"), Some("set")) => Ok(crate::team::serve(&self.global_dir, &words, call.caller, crate::team::LOCK_WAIT)),
             (Some("skills"), _) => Ok(skills_verb(self, &words[1..]).to_value()),
+            (Some("watch"), _) => Ok(watch::answer(&self.global_dir, call.request, &words[1..])),
             (Some("session"), Some("experts")) => {
                 Ok(as_help(&words, crate::experts::serve_session(&self.expert_ctx(call), &words[2..], &crate::experts::resolve_claude)).to_value())
             }
             (Some("session"), _) => {
                 Ok(as_help(&words, crate::session_cli::serve(&self.global_dir, &self.state_root, &words[1..])).to_value())
             }
-            // `seat wake` and `seat handoff` are gen 1 words gen3 answers by their 0.1 verbs' names (seatwords.py MOVED,
-            // c37f73d3fb): crate::seatwords::moved.
             (Some("seat"), Some(which)) if !HELP.contains(&which) => self.seat(call, &words, which),
             (Some("seat"), _) => Ok(as_help(&words, CliAnswer::refuse(2, seattable::usage())).to_value()),
             _ => Err(Refusal::new("unsupported_operation")),
@@ -1065,7 +971,6 @@ fn seat_writes(request: &Map<String, Value>) -> bool {
         (Some("seat"), Some("drain" | "return")) => nodedoor::writes(&words[2..]),
         (Some("seat"), Some("rename")) => words.iter().any(|w| w == "--apply") && !words.iter().any(|w| w == "--dry-run"),
         (Some("seat"), Some("rerender")) => !asks_help(&words[2..]) && words[2..].iter().any(|w| w == "--apply") && !words[2..].iter().any(|w| w == "--dry-run"),
-        // gen3 role.py: `role` previews until --apply; `grant` applies unless --dry-run.
         (Some("seat"), Some("role")) => !asks_help(&words) && words.iter().any(|w| w == "--apply") && !words.iter().any(|w| w == "--dry-run"),
         (Some("seat"), Some("grant")) => !asks_help(&words) && !words.iter().any(|w| w == "--dry-run"),
         (Some("seat"), Some("rehome")) => !asks_help(&words[2..]) && !words[2..].iter().any(|w| w == "--dry-run"),
@@ -1075,9 +980,9 @@ fn seat_writes(request: &Map<String, Value>) -> bool {
         (Some("expert"), _) => crate::experts::writes(&words[1..]),
         (Some("team"), Some("set")) => !asks_help(&words[2..]) && words[2..].iter().any(|w| w == "--apply"),
         (Some("skills"), Some("sync")) => !asks_help(&words[2..]) && words[2..].iter().any(|w| w == "--apply"),
+        (Some("sessions"), Some("resume")) => !asks_help(&words[1..]) && words.iter().any(|w| w == "--go"),
         (Some("session"), Some("experts")) => crate::experts::session_writes(&words[2..]),
         (Some("session"), _) => crate::session_cli::writes(&words[1..]),
-        // gen3 ops.py writes(): `seat key SEAT KEY` types into a live pane; the one-word read and `--apply` write nothing.
         (Some("seat"), Some("key")) => {
             !asks_help(&words[2..])
                 && !words[2..].iter().any(|w| w == "--apply")
@@ -1168,7 +1073,6 @@ fn precompute_opted_in(seat: &str, family: Option<&str>, proxy: bool, settings: 
         || (proxy && (proxy_seats.iter().any(|x| x == "all" || x == seat) || family.is_some_and(|f| !f.is_empty() && proxy_seats.iter().any(|x| x == f))))
 }
 
-/// gen3 `as_help` (fleetd_infra::duty::CliAnswer::as_help, the router's own).
 pub(crate) fn as_help(words: &[String], answer: CliAnswer) -> CliAnswer { answer.as_help(words) }
 
 enum Scan { Help, Words(Vec<String>, BTreeSet<String>), Unknown(String) }
@@ -1199,7 +1103,6 @@ mod carry_teeth {
         (base, old, new, rec)
     }
 
-    /// Codex 4960f0d256b8: a copy on the new home is no proof it is final when the old home's source is gone.
     #[test]
     fn a_missing_final_source_is_no_carry_even_when_the_new_home_holds_a_copy() {
         let (base, old, new, rec) = estate("nosrc");
@@ -1209,7 +1112,6 @@ mod carry_teeth {
         let _ = std::fs::remove_dir_all(&base);
     }
 
-    /// Codex ce0ec14c844e: a shorter copy that is no prefix of the source is another history, never replaced by length.
     #[test]
     fn diverging_histories_are_refused_and_both_kept() {
         let (base, old, new, rec) = estate("div");
@@ -1237,7 +1139,24 @@ pub(crate) fn register_at(global: &Path, state_root: &Path) -> Register {
 /// The word that runs this server in a message: its own executable's full path, else `fleetd` (the binary is not always
 /// on a seat's PATH, and a refusal naming a command that cannot be found sends the agent looking again).
 pub fn fleetd_word() -> String {
-    std::env::current_exe().map(|p| p.to_string_lossy().into_owned()).unwrap_or_else(|_| "fleetd".to_owned())
+    std::env::current_exe().map(|p| runnable_word(&p.to_string_lossy())).unwrap_or_else(|_| "fleetd".to_owned())
+}
+
+/// The path a person can run: procfs names an executable replaced on disk while it runs as "<path> (deleted)" (a release
+/// or a rebuild swapped the binary under it), and the file now at <path> is the one a printed command should name. A land
+/// gate rebuilt the shared target mid-run and the seat_keys refusal told the reader to run "…/fleetd (deleted) tick …"
+/// (job_eed2ab31547acbf24cd4257c).
+pub fn runnable_word(exe: &str) -> String {
+    exe.strip_suffix(crate::harnessver::DELETED).unwrap_or(exe).to_owned()
+}
+
+#[cfg(test)]
+mod runnable_word_tests {
+    #[test]
+    fn a_replaced_binary_is_named_by_the_path_a_person_can_run() {
+        assert_eq!(super::runnable_word("/rel/bin/fleetd (deleted)"), "/rel/bin/fleetd");
+        assert_eq!(super::runnable_word("/rel/bin/fleetd"), "/rel/bin/fleetd");
+    }
 }
 
 fn resolve_host(duty: &SeatsDuty, name: Option<&str>, verb: &str) -> Result<Box<dyn crate::host::PaneHost>, String> {
@@ -1255,8 +1174,6 @@ fn resolve_host(duty: &SeatsDuty, name: Option<&str>, verb: &str) -> Result<Box<
     }
 }
 
-/// `act` run as the kernel's own call by `by`, holding seats.manage (gen3 `seatwake.kernel_caller`): a resident pass has
-/// no request to answer.
 fn as_kernel<R>(by: &str, act: impl FnOnce(&Call<'_>) -> R) -> R {
     struct Nobody;
     impl fleetd_infra::duty::Roster for Nobody { fn known(&self, _name: &str) -> Option<bool> { None } }
@@ -1278,18 +1195,14 @@ pub enum TypeAs {
     Refused(String),
 }
 
-/// gen3 `refused(text, rc)`: one stderr note per line of the text.
 fn refuse_lines(rc: i32, text: &str) -> CliAnswer {
     CliAnswer { lines: Vec::new(), notes: text.split('\n').map(str::to_owned).collect(), rc }
 }
 
-/// gen3 `verbs.py` `json_answer`: `json.dumps(value, indent=2, sort_keys=True)`, one line per line.
 pub(crate) fn json_answer(value: &Value) -> CliAnswer {
     CliAnswer::out(0, fleetd_infra::pyjson::dumps_value(value, Some(2), true).split('\n').map(str::to_owned).collect())
 }
 
-/// gen3 `parse`'s unknown flag is NotMoved (`<flag> is not served here`), a word for an older release; gen5 has none, so
-/// it refuses with that text, exit 2.
 pub(crate) fn not_served_flag(flag: &str) -> CliAnswer { CliAnswer::refuse(2, format!("{flag} is not served here")) }
 
 fn seat_account_select(duty: &SeatsDuty, call: &Call<'_>, rest: &[String]) -> CliAnswer {
@@ -1323,8 +1236,7 @@ mod wall_memory {
     use crate::wallturn::Owed;
     use std::collections::BTreeSet;
 
-    /// 12-07 heap census: the wall memory held one told wall and one owed turn per seat ever walled. A pass keeps only the
-    /// seats the register names, so the register bounds it.
+    /// A pass keeps only the seats the register names, so the register bounds it.
     #[test]
     fn the_wall_memory_forgets_a_seat_the_register_no_longer_names() {
         let mut walls = <(crate::health::WallWatcher, crate::wallturn::Owing)>::default();
@@ -1391,17 +1303,6 @@ mod vendor_cli_dismiss_defaults {
 
 #[cfg(test)]
 mod relaunch_tests {
-    //! task/13643: `fleet seat relaunch` ends the old process before it starts the new one, and waits out a person's draft.
-    //!
-    //! The gen3 oracle is fleetd/seats/verbs.py `_interrupt_and_start` (:4429-4488, at 44710a080e): the input box is proved
-    //! empty (presence.py `wait_empty`, :196-260) before the Escape and again before the exit, the exit is typed, the
-    //! process is waited on for `seats.relaunch_now_exit_s`, and only then is the seat started. A box still holding a
-    //! person's draft past `seats.relaunch_draft_wait_s` is refused naming it, with nothing typed over it (no Ctrl+U) and
-    //! nothing stopped or started; a process still alive past the exit bound is refused naming its pid, nothing started.
-    //! The `--no-drain` replace closes the old pane first (`_relaunch_run` :4740-4762 -> `_launch` stop-first, :2707),
-    //! and a drain over a live vendor process waits for its turn end (crate::relaunchqueue `turn_end`), typing nothing into
-    //! the turn, then ends it by its family's exit; a pi seat's first turn is typed into its new pane (TurnRide::Typed).
-    //!
     //! Every pane here is the host double below, bound through the duty's private host seam (so the seam is no public item
     //! only a test reaches); no live pane is touched.
 
@@ -1414,8 +1315,34 @@ mod relaunch_tests {
     use std::fs;
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicU64, Ordering};
-    use std::sync::{Arc, Mutex};
+    use std::sync::{mpsc, Arc, Condvar, Mutex};
     use std::time::{Duration, Instant};
+
+    struct FenceBody(mpsc::Sender<()>);
+    impl fleetd_bones::clock::Body for FenceBody {
+        fn run(&mut self, _ctx: &mut fleetd_bones::clock::Ctx) -> fleetd_bones::clock::Outcome {
+            let _ = self.0.send(());
+            fleetd_bones::clock::Outcome::Unchanged
+        }
+    }
+
+    fn mount_fence(bones: &fleetd_bones::Bones, name: &str) -> mpsc::Receiver<()> {
+        let (tx, rx) = mpsc::channel();
+        bones
+            .project(
+                name,
+                2,
+                fleetd_bones::clock::Mount {
+                    inputs: Vec::new(),
+                    due_in: None,
+                    at_start: false,
+                    doc: "test synchronization fence".into(),
+                    body: Box::new(FenceBody(tx)),
+                },
+            )
+            .expect("mount test fence");
+        rx
+    }
 
     static SEQ: AtomicU64 = AtomicU64::new(0);
     const SID: &str = "3fe7bf91-1111-4222-8333-444455556666";
@@ -1438,7 +1365,7 @@ mod relaunch_tests {
         events: Vec<String>,
         /// The pane's input box.
         draft: String,
-        /// The host cannot place a new pane (Orca's `selector_not_found`, 12-09 07:50Z).
+        /// The host cannot place a new pane.
         refuse_place: bool,
         /// Walk the real Orca placement (`host::orca::place`) over the settings of this global dir, else answer none.
         walk: Option<PathBuf>,
@@ -1467,6 +1394,10 @@ mod relaunch_tests {
         arm: Option<Arc<Mutex<Census>>>,
         /// What happens while the host places the new pane: after a relaunch's first checks, before its stop.
         at_place: Option<Box<dyn Fn() + Send>>,
+        /// Optional hook run synchronously when `start` records a new pane.
+        on_start: Option<Box<dyn Fn() + Send>>,
+        /// Number of times `draft` was read on this host.
+        draft_calls: usize,
     }
 
     #[derive(Default)]
@@ -1493,6 +1424,7 @@ mod relaunch_tests {
     #[derive(Clone)]
     struct Double {
         seen: Arc<Mutex<Seen>>,
+        cv: Arc<Condvar>,
         old_proc: PathBuf,
         exits: bool,
         closes: bool,
@@ -1515,6 +1447,8 @@ mod relaunch_tests {
             let mut seen = self.seen.lock().unwrap();
             seen.events.push(format!("start old_alive={alive}"));
             seen.starts.push(start.clone());
+            if let Some(act) = &seen.on_start { act(); }
+            self.cv.notify_all();
             Ok("pane-new".into())
         }
         fn tail(&self, _handle: &str, _lines: usize) -> Result<String, HostError> {
@@ -1548,6 +1482,7 @@ mod relaunch_tests {
             } else {
                 seen.draft.push_str(text);
             }
+            self.cv.notify_all();
             Ok(())
         }
         fn stop(&self, handle: &str) -> Result<(), HostError> {
@@ -1555,6 +1490,7 @@ mod relaunch_tests {
             if self.closes {
                 let _ = fs::remove_dir_all(&self.old_proc);
             }
+            self.cv.notify_all();
             Ok(())
         }
         fn place(&self, start: &Start, prior: Option<&str>, recorded: Option<&str>) -> Result<Option<String>, HostError> {
@@ -1570,7 +1506,9 @@ mod relaunch_tests {
             crate::host::orca::place(&orca, start, prior, recorded)
         }
         fn draft(&self, _handle: &str) -> Option<Draft> {
-            Some(Ok((self.seen.lock().unwrap().draft.clone(), DraftState::String)))
+            let mut seen = self.seen.lock().unwrap();
+            seen.draft_calls += 1;
+            Some(Ok((seen.draft.clone(), DraftState::String)))
         }
     }
 
@@ -1588,7 +1526,7 @@ mod relaunch_tests {
         /// A devin seat `me` whose old process (pid 888, leader 100) runs in `pane-1`, with `draft` in its box.
         fn new(tag: &str, draft: &str, exits: bool, closes: bool, settings: Value) -> Env {
             let n = SEQ.fetch_add(1, Ordering::Relaxed);
-            let root = std::env::temp_dir().join(format!("gen5-d2-relstop-{tag}-{}-{n}", std::process::id()));
+            let root = std::env::temp_dir().join(format!("current-d2-relstop-{tag}-{}-{n}", std::process::id()));
             let _ = fs::remove_dir_all(&root);
             let global = root.join("_global");
             let state_root = global.join("fleetd-front");
@@ -1622,7 +1560,7 @@ mod relaunch_tests {
                 cwd: None, pane: Some("pane-1".into()), leader: Some(LEADER), parent_pid: None, headless: false, child: false,
             });
             census.by_seat.insert("me".into(), vec![OLD_PID]);
-            let host = Double { seen: Arc::new(Mutex::new(Seen { draft: draft.to_owned(), ..Seen::default() })), old_proc, exits, closes };
+            let host = Double { seen: Arc::new(Mutex::new(Seen { draft: draft.to_owned(), ..Seen::default() })), cv: Arc::new(Condvar::new()), old_proc, exits, closes };
             let built = host.clone();
             let census = Arc::new(Mutex::new(census));
             let read = Arc::clone(&census);
@@ -1663,6 +1601,15 @@ mod relaunch_tests {
 
         fn events(&self) -> Vec<String> {
             self.host.seen.lock().unwrap().events.clone()
+        }
+
+        fn wait_seen(&self, timeout: Duration, mut pred: impl FnMut(&Seen) -> bool) -> bool {
+            let (guard, _) = self
+                .host
+                .cv
+                .wait_timeout_while(self.host.seen.lock().unwrap(), timeout, |s| !pred(s))
+                .unwrap();
+            pred(&guard)
         }
 
         /// Any `fleet seat ...` call on this estate, as the lead.
@@ -1706,10 +1653,7 @@ mod relaunch_tests {
         env
     }
 
-    /// THE MCP LAUNCH PROJECTION RIDES EVERY PANE START (gen3 verbs.py `_launch` → `_prepare_mcp`; lost in the gen5 port,
-    /// 12-11: qwen-2's live argv had no `--mcp-config`). A Claude seat that carries no server of its own comes up on the
-    /// declared standard set through `fleet seat resume` and `fleet seat relaunch`, the line the pane host is handed
-    /// ending in the strict flag and the private file, with the seat's own key in that file and nowhere on the line.
+    /// THE MCP LAUNCH PROJECTION RIDES EVERY PANE START.
     #[test]
     fn resume_and_relaunch_of_a_claude_seat_carry_the_standard_mcp_set_and_its_own_key() {
         use std::os::unix::fs::PermissionsExt;
@@ -1755,12 +1699,9 @@ mod relaunch_tests {
             *env.census.lock().unwrap() = Census::default();
             let census_after = census.clone();
             let shared = Arc::clone(&env.census);
-            let seen = Arc::clone(&env.host.seen);
-            std::thread::spawn(move || {
-                let deadline = Instant::now() + Duration::from_secs(10);
-                while seen.lock().unwrap().starts.is_empty() && Instant::now() < deadline { std::thread::sleep(Duration::from_millis(20)); }
-                *shared.lock().unwrap() = census_after;
-            });
+            env.host.seen.lock().unwrap().on_start = Some(Box::new(move || {
+                *shared.lock().unwrap() = census_after.clone();
+            }));
             let (rc, text) = env.words(words);
             assert_eq!(rc, 0, "{words:?}: {text}");
             let rec = env.duty.register().get_map("cl").unwrap().unwrap();
@@ -1780,10 +1721,7 @@ mod relaunch_tests {
         }
     }
 
-    /// EVERY HARNESS'S START PUBLISHES WHO IT IS (12-11, local-ai 57180bf7: after `fleet seat relaunch --now` the pi seat
-    /// fleet-rebuild-qwen read role, session and started_by null in `fleet seat where --json`). A vendor CLI's resume and
-    /// relaunch write the verb and the session it resumed; a pi seat's relaunch writes the session its launcher's own file
-    /// names; a seat whose record names no role takes its project's authored team role.
+    /// EVERY HARNESS'S START PUBLISHES WHO IT IS.
     #[test]
     fn vendor_and_pi_starts_publish_their_session_started_by_and_team_role() {
         let env = Env::new("vendor-publish", "", false, true, json!({"seats.start_confirm_s": 0.2, "seats.start_confirm_poll_s": 0.05}));
@@ -1819,9 +1757,7 @@ mod relaunch_tests {
         }
     }
 
-    /// THE RECORD FOLLOWS THE PROCESS (12-11, meta 8f6bc073: `fleet seat where seat-a` named dead pid 142563, written
-    /// at its start and never again). One live-set pass reads a dead recorded pid's live replacement, by the seat its
-    /// environ names or by its config home and worktree, and a complete census that finds no process clears the pair.
+    /// THE RECORD FOLLOWS THE PROCESS.
     #[test]
     fn a_dead_recorded_pid_reads_the_live_process_after_one_pass_and_a_gone_one_clears() {
         let env = Env::new("refresh-pid", "", false, true, json!({}));
@@ -1894,13 +1830,12 @@ mod relaunch_tests {
         assert_eq!(recipe(&["seat", "recipe", "me", "--json"]), json!("/"));
     }
 
-    /// G4 POWER-CUT DRILL (12-13 02:08Z, a seat SIGKILLed with no warning): `fleet seat supervise --boot --apply` brings
-    /// a seat back from its record with no hand step. The pass resumes a Crashed member through `fleet seat resume` (it
-    /// answered "no pane host bound" before), and a fresh chat beat does not hold it Unknown once the record's own process
-    /// is proven gone (it read "seen in chat 149 s ago, so it is not called dead" and the pass skipped it).
+    /// G4 POWER-CUT DRILL: `fleet seat supervise --boot --apply` brings a seat back from its record with no hand step.
+    /// The pass resumes a Crashed member through `fleet seat resume` (it answered "no pane host bound" before), and a
+    /// fresh chat beat does not hold it Unknown once the record's own process is proven gone (it read "seen in chat 149
+    /// s ago, so it is not called dead" and the pass skipped it).
     #[test]
     fn supervise_boot_apply_resumes_a_power_cut_seat_from_its_record() {
-        // A stat that will not parse proves no death (fleet-codex 26af461e): the beat stands and nothing starts.
         for (tag, beat, unread, manual) in [
             ("boot-cut", false, false, ""), ("boot-cut-beat", true, false, ""), ("boot-cut-unread", true, true, ""),
             ("boot-cut-reused", true, false, ""),
@@ -1967,12 +1902,14 @@ mod relaunch_tests {
                 let duty = Arc::new(std::mem::replace(&mut env.duty, SeatsDuty::new(&global, &global.join("fleetd-front"), None)));
                 let bones = fleetd_bones::Bones::start(&global).unwrap();
                 crate::waketick::mount(&bones, duty).unwrap();
+                let frx = mount_fence(&bones, "boot-manual-fence");
                 let words = ["q".to_owned(), crate::waketick::PROJECTION.to_owned()];
                 let deadline = Instant::now() + Duration::from_secs(10);
                 let text = loop {
                     let text = bones.cli(&words).lines.join("\n");
                     if text.contains("manual boot return") || Instant::now() >= deadline { break text; }
-                    std::thread::sleep(Duration::from_millis(25));
+                    let _ = bones.ask("q:boot-manual-fence");
+                    let _ = frx.recv_timeout(deadline.saturating_duration_since(Instant::now()));
                 };
                 bones.stop();
                 assert!(text.contains("seat cl Planned") && text.contains("fleet seat resume <seat>"), "{tag}: {text}");
@@ -1998,11 +1935,7 @@ mod relaunch_tests {
     }
 
 
-    /// G4 POWER CUT, UNATTENDED (meta 3d6e75a0, 12-13): three seats of three types (claude-native, claude-proxy, devin
-    /// vendor-cli) die with the box, and a fourth was closed before it. On the next boot id the seat waker's once-a-boot
-    /// pass brings back exactly the three, with no hand step, though each was seen in chat moments before the cut: the
-    /// claude seats by their recorded pid gone, the vendor seat (no pid on its record) by its start before this boot.
-    /// The closed one stays down.
+    /// G4 POWER CUT, UNATTENDED: three seats of three types (claude-native, claude-proxy, devin vendor-cli) die with the box, and a fourth was closed before it.
     #[test]
     fn the_boot_tick_brings_back_exactly_the_pre_boot_seats_a_power_cut_killed() {
         let mut env = Env::new("boot-tick", "", false, true, json!({}));
@@ -2081,9 +2014,6 @@ mod relaunch_tests {
         }
     }
 
-    /// THE MASS-CRASH PASS RESUMES A REAL SEAT (neon 87aadd43: the wiring tooth fed only ghost seats, resumed 0): a
-    /// claude seat whose pane host died after this boot's pass ran, its recorded process gone, is started once by the pass
-    /// the seat waker runs over a mass crash (waketick::mass_crash_acts), and a seat the crash did not name is left alone.
     #[test]
     fn the_mass_crash_pass_resumes_a_crashed_fixture_seat() {
         let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs_f64();
@@ -2198,7 +2128,7 @@ mod relaunch_tests {
             let said = loop {
                 let said = bones.cli(&words).lines.join("\n");
                 if said.contains("crashed together; the pass resumed") || said.contains("none resumed") || Instant::now() > deadline { break said; }
-                std::thread::sleep(Duration::from_millis(50));
+                std::thread::park_timeout(Duration::from_millis(20));
             };
             bones.stop();
             let started: Vec<String> = env.host.seen.lock().unwrap().starts.iter().map(|s| s.seat.clone()).collect();
@@ -2207,18 +2137,8 @@ mod relaunch_tests {
         }
     }
 
-    /// GEN5 PARITY CASE for ledger/divergences.jsonl `mass-crash-raises-a-seat-health-row-and-the-waker-resumes`: the case
-    /// fleet-codex ran on gen3 (job_0bc473def938c5f2dbc52794): three seats on a pane host the supervisor does not scope crash
-    /// together after this boot's pass ran, every crash and resume setting at its shipped default (the clocks below are only
-    /// shortened: each tick's look, and the waker's settle). Gen5's real path end to end: seat-health's Tick reads the three
-    /// live, then Crashed; its CrashWatch raises the row and hands the crash to the seat waker, whose look runs the mass-crash
-    /// pass over them. The outcome has gen3's keys, each filled from what gen5 says: `fleet q seat-health` while the row is
-    /// up (its HH:MM normalized), the sensors it reads, the waker's boot reading and what the once-a-boot pass resumed, and,
-    /// where gen3 read its supervisor (gen5 has none: the mass-crash pass is the path that resumes a crash after the boot
-    /// pass), the waker's mass-crash reading and what that pass resumed. Hashed as ledger/check.py --outcome-digest hashes
-    /// (ledger/generate.py outcome_digest: sorted keys, no whitespace, UTF-8); the row's gen5_outcome_digest is this pin.
     #[test]
-    fn the_mass_crash_parity_case_pins_its_gen5_outcome_digest() {
+    fn the_mass_crash_parity_case_pins_its_current_outcome_digest() {
         use std::sync::atomic::AtomicBool;
         let boot = fs::read_to_string("/proc/sys/kernel/random/boot_id").unwrap().trim().to_owned();
         let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs_f64();
@@ -2244,7 +2164,6 @@ mod relaunch_tests {
         let live_dir = global.join(".state").join("resume-live-set");
         fs::create_dir_all(&live_dir).unwrap();
         fs::write(live_dir.join(format!("{boot}.json")), json!({"v": 1, "boot_id": boot, "seats": live_set}).to_string()).unwrap();
-        // This boot's once-a-boot pass already ran (gen3's fixture stamp).
         fs::write(global.join(".state").join(crate::wake::live_set::RECORD), json!({"v": 1, "boot_id": boot, "done_at": "2026-11-10T01:00:00Z"}).to_string()).unwrap();
         // Each seat's harness: live until the host dies, then the one its resume starts, seen by the census from then on.
         let row = move |i: usize, pid: i32, pane: String| Row {
@@ -2279,18 +2198,22 @@ mod relaunch_tests {
         let bones = fleetd_bones::Bones::start(&global).unwrap();
         crate::healthtick::mount(&bones, Arc::clone(&duty), crate::healthtick::Bindings::default()).unwrap();
         crate::waketick::mount(&bones, Arc::clone(&duty)).unwrap();
+        let frx = mount_fence(&bones, "mass-crash-parity-fence");
         let ask = |projection: &str, want: &str| {
             let words: Vec<String> = ["q", projection].iter().map(|w| (*w).to_string()).collect();
             let deadline = Instant::now() + Duration::from_secs(90);
             loop {
                 let said = bones.cli(&words).lines;
                 if said.iter().any(|l| l.contains(want)) || Instant::now() > deadline { break said; }
-                std::thread::sleep(Duration::from_millis(20));
+                std::thread::park_timeout(Duration::from_millis(20));
             }
         };
         let deadline = Instant::now() + Duration::from_secs(10);
-        while bones.job(crate::healthtick::TICK).is_none_or(|j| j.runs < 1) && Instant::now() < deadline {
-            std::thread::sleep(Duration::from_millis(10));
+        while bones.job(crate::healthtick::TICK).is_none_or(|j| j.runs < 1) {
+            let left = deadline.saturating_duration_since(Instant::now());
+            assert!(!left.is_zero(), "seat-health tick never ran");
+            let _ = bones.ask("q:mass-crash-parity-fence");
+            let _ = frx.recv_timeout(left);
         }
         // The pane host dies: every seat's process is gone at once.
         host_died.store(true, Ordering::SeqCst);
@@ -2324,14 +2247,10 @@ mod relaunch_tests {
         assert_eq!(started_sorted, seats.map(str::to_owned).to_vec(), "each crashed seat is started once: {wake:?}");
         assert_eq!(normalized, r#"{"boot_pass":"ran this boot at 2026-11-10T01:00:00Z","boot_resumed":0,"crashed":3,"seat_health":["seat-health: MASS CRASH: 3 seat(s) read Crashed together from HH:MMZ (3 still Crashed; seats.mass_crash_min; the seat waker's pass: fleet q seat-wake)","  crash-a, crash-b, crash-c","seat-health: no seat reads broken on any of its three sensors"],"sensors":["api","pane","fold","hang","write"],"supervise":"3 seat(s) crashed together; the pass resumed 3: crash-a, crash-b, crash-c","supervise_resumed":3}"#, "health {health:?} wake {wake:?}");
         assert_eq!(digest, "6fb625027ec59461a61e24c1cfe673828602b3f1ff3c7e5d69bb76e97cf4659d");
-        assert_ne!(format!("sha256:{digest}"), "sha256:4aee048f0076ed8bacf6f734cf8e90ff74f6428486a2dc780f45bfe6b0f43177", "gen5's outcome is gen3's: no divergence");
+        assert_ne!(format!("sha256:{digest}"), "sha256:4aee048f0076ed8bacf6f734cf8e90ff74f6428486a2dc780f45bfe6b0f43177", "current's outcome is prior's: no divergence");
     }
 
-    /// A STALE CARRIED MEMBER IS NOT WOKEN (meta 1dbe3688, 12-13: the boot's live set held 33 members, 11 of them only
-    /// carried, last live 12-07: a cancelled family's seats and an expert folded into another). A member the set read live
-    /// comes back however long the box was down; a member it only carried, last live past `seats.live_set_carry_s`, reads
-    /// not expected, so it is never Crashed, and both passes (the waker's once-a-boot tick and `fleet seat supervise --boot
-    /// --apply` over every seat) list it as skipped with why, never resumed.
+    /// A STALE CARRIED MEMBER IS NOT WOKEN.
     #[test]
     fn both_boot_passes_skip_a_member_carried_past_the_bound_and_resume_the_live_one() {
         let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs_f64();
@@ -2484,10 +2403,6 @@ mod relaunch_tests {
         }
     }
 
-    /// Owner 12-08 1:56pm PT: "expand and contract fleet size based on available agents with ease at will". `fleet seat
-    /// close` rests the seat with the reason, records its pane and session on that rest and closes its pane through the
-    /// seat's own host; `fleet seat resume` comes back on the recorded session (here the seat record has lost it, so the
-    /// close's record is the only source) and ends the rest.
     #[test]
     fn close_then_resume_round_trips_a_seat_on_its_recorded_session() {
         use crate::wake::{read::rest_record, rest, Reader};
@@ -2499,7 +2414,7 @@ mod relaunch_tests {
             f(doc.as_object_mut().unwrap());
             fs::write(&path, serde_json::to_vec(&doc).unwrap()).unwrap();
         };
-        // 12-08: two seats had no session recorded. The live process names it in <config home>/sessions/<pid>.json.
+        // The live process names it in <config home>/sessions/<pid>.json.
         let cfg = env.root.join("cfg");
         fs::create_dir_all(cfg.join("sessions")).unwrap();
         fs::write(cfg.join(format!("sessions/{OLD_PID}.json")), json!({"pid": OLD_PID, "sessionId": SID}).to_string()).unwrap();
@@ -2533,7 +2448,6 @@ mod relaunch_tests {
         assert!(matches!(rest_record(&global, "me"), Reader::Read(r) if r.ended.is_some()), "the resume ended the close's rest");
     }
 
-    /// A process that outlives its closed pane is refused naming its pid (gen3 `_stop_pane`: "process N of S did not end").
     #[test]
     fn stop_refuses_naming_a_process_that_outlives_its_closed_pane() {
         let env = Env::new("stop-stuck", "", false, false, json!({}));
@@ -2604,6 +2518,87 @@ mod relaunch_tests {
         assert!(text.contains("1 background call(s) keep running") && text.contains(&format!("fleet seat where me` names session {new}")), "{text}");
     }
 
+    #[test]
+    fn a_live_switch_defers_for_positively_live_isolated_worker_and_proceeds_when_ended() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let mut env = Env::new("switch-defer-isolated", "", true, false, json!({}));
+        let global = env.root.join("_global");
+        let home = env.root.join("cfg");
+        let project = home.join("projects").join("-w");
+        let wt = env.root.join("wt-a-iso1");
+        fs::create_dir_all(&project).unwrap();
+        fs::create_dir_all(&wt).unwrap();
+        let wt_str = wt.to_string_lossy().into_owned();
+        let lines = [
+            json!({"type":"user","uuid":"u1","sessionId":SID,"cwd":"/w","version":"2.0","timestamp":"2026-12-06T07:00:00.000Z","origin":{"kind":"human"},"message":{"role":"user","content":"the first ask"}}),
+            json!({"type":"assistant","uuid":"a1","sessionId":SID,"parentUuid":"u1","timestamp":"2026-12-06T07:00:01.000Z","message":{"role":"assistant","content":[{"type":"text","text":"an answer long enough to be kept as an assistant text reply in the fold"}]}}),
+            json!({"type":"assistant","uuid":"a2","sessionId":SID,"parentUuid":"a1","cwd":"/w","timestamp":"2026-12-06T07:00:02.000Z","message":{"role":"assistant","content":[{"type":"tool_use","id":"toolu_iso1","name":"Agent","input":{"description":"isolated worker","isolation":"worktree"}}]}}),
+            json!({"type":"user","uuid":"u2","sessionId":SID,"parentUuid":"a2","cwd":"/w","timestamp":"2026-12-06T07:00:03.000Z","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_iso1","content":"ok"}]},"toolUseResult":{"isAsync":true,"status":"async_launched","agentId":"a-iso1"}}),
+        ];
+        fs::write(project.join(format!("{SID}.jsonl")), lines.iter().map(|l| format!("{l}\n")).collect::<String>()).unwrap();
+        let subagents = project.join(SID).join("subagents");
+        fs::create_dir_all(&subagents).unwrap();
+        let meta_path = subagents.join("agent-a-iso1.meta.json");
+        let meta_body = json!({"agentType":"builder","worktreePath":wt_str,"spawnedWithWorktree":true,"toolUseId":"toolu_iso1"}).to_string();
+        fs::write(&meta_path, &meta_body).unwrap();
+        fs::write(
+            subagents.join("agent-a-iso1.jsonl"),
+            format!("{}\n", json!({"type":"assistant","sessionId":SID,"agentId":"a-iso1","cwd":wt_str,"isSidechain":true,"message":{"stop_reason":"tool_use","content":[{"type":"tool_use"}]}})),
+        ).unwrap();
+        let cv = env.root.join("bin/cv");
+        fs::create_dir_all(cv.parent().unwrap()).unwrap();
+        fs::write(&cv, "#!/bin/sh\n[ \"$1\" = rewind ] || exit 2\nsed -e 's/\"sessionId\":\"[^\"]*\"/\"sessionId\":\"'\"$7\"'\"/g' \"$2\" > \"$9/$7.jsonl\" || exit 1\nprintf '{}\\n'\n").unwrap();
+        fs::set_permissions(&cv, fs::Permissions::from_mode(0o755)).unwrap();
+        let mut settings: Value = serde_json::from_slice(&fs::read(global.join("settings.json")).unwrap()).unwrap();
+        settings["sessions.cv_exe"] = json!(cv.to_string_lossy());
+        settings["fleetd.stat_racy_s"] = json!(0);
+        fs::write(global.join("settings.json"), settings.to_string()).unwrap();
+        let path = global.join("fleetd-front/seats/me.json");
+        let mut seat: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        seat["harness"] = json!("claude-native");
+        seat["cli"] = json!("claude");
+        seat["config_home"] = json!(home.to_string_lossy());
+        fs::write(&path, seat.to_string()).unwrap();
+        let is_live = Arc::new(AtomicBool::new(true));
+        let flag = is_live.clone();
+        env.duty.background_census = Some(crate::foldswitch::Censuses {
+            alive: Arc::new(move |_, _| Some(flag.load(Ordering::SeqCst))),
+            settle: Arc::new(|_, _| Some(Vec::new())),
+            started: Arc::new(|_| None),
+        });
+        env.duty.fold_runner = Some(Arc::new(|job: &Value, _: &crate::foldjob::Limits| crate::foldchild::answer_for(job.clone())));
+
+        // Positively live isolated worker: switch defers without placing a fold, typing /resume, or touching metadata.
+        let (rc, text) = env.seat(&["fold", "me", "--switch"]);
+        assert_eq!(rc, 1, "live switch must defer while isolated worker is live: {text}");
+        assert!(text.contains("deferred") && text.contains("a-iso1") && text.contains(&wt_str), "{text}");
+        assert!(env.events().is_empty(), "deferred switch must type nothing into the pane: {:?}", env.events());
+        assert!(crate::foldswitch::read(&global, "me").is_none(), "deferred switch writes no switch record");
+        let extra_folds: Vec<_> = fs::read_dir(&project).unwrap().filter_map(|e| e.ok()).filter(|e| {
+            let name = e.file_name().to_string_lossy().into_owned();
+            name.ends_with(".jsonl") && name != format!("{SID}.jsonl")
+        }).collect();
+        assert!(extra_folds.is_empty(), "deferred switch must not place any fold file: {extra_folds:?}");
+        assert_eq!(fs::read_to_string(&meta_path).unwrap(), meta_body, "private harness metadata must stay untouched");
+
+        let (rc_json, json_text) = env.seat(&["fold", "me", "--switch", "--json"]);
+        assert_eq!(rc_json, 1, "deferred --json switch must also return rc 1: {json_text}");
+        let doc: Value = serde_json::from_str(json_text.trim()).unwrap_or_else(|e| panic!("expected JSON: {e}: {json_text}"));
+        assert_eq!(doc["mode"].as_str(), Some("defer"), "{doc}");
+        assert_eq!(doc["isolated"][0]["agent_id"].as_str(), Some("a-iso1"), "{doc}");
+
+        // Ended control: once the isolated worker finishes, the switch proceeds cleanly in place.
+        is_live.store(false, Ordering::SeqCst);
+        fs::write(&meta_path, json!({"agentType":"builder","worktreePath":wt_str,"spawnedWithWorktree":true,"toolUseId":"toolu_iso1","finished":true}).to_string()).unwrap();
+        let (rc, text) = env.seat(&["fold", "me", "--switch"]);
+        let ev = env.events();
+        assert_eq!(rc, 0, "once isolated worker ends, switch must succeed: {text} {ev:?}");
+        let record = crate::foldswitch::read(&global, "me").expect("the switch is recorded once unblocked");
+        let new = record["lead_session"].as_str().expect("the fold's session").to_owned();
+        assert!(index(&ev, &format!("send \"/resume {new}\" enter=true")).is_some(), "/resume must be typed once ended: {ev:?}");
+    }
+
     /// `fleet seat fold <seat> --from-session <id>` (crate::foldcarry): the earlier conversation is read through cv in a fold
     /// job and one line naming its carry file is typed into the seat's own pane; nothing is resumed, ended or started.
     #[test]
@@ -2646,20 +2641,14 @@ mod relaunch_tests {
         assert!(!ev.iter().any(|e| e.contains("\\u{15}")), "Ctrl+U is never typed: {ev:?}");
     }
 
-    /// A WRITE ANSWERS BEFORE ITS HANDLER DEADLINE (12-12 18:50Z, meta 9443fef4: `fleet seat relaunch fleet-rebuild-qwen --now`
-    /// answered `handler_deadline`, "its outcome may be unknown", while the seat came back). A `--now` whose old process
-    /// outlives the call's deadline answers before it, naming what it started, the pid it waits on and where its outcome
-    /// goes; the stop and start run on, the seat starts once its old process has ended, and the outcome is in its relaunch
-    /// log. A second relaunch asked while the first runs is refused with nothing typed.
+    /// A WRITE ANSWERS BEFORE ITS HANDLER DEADLINE.
     #[test]
     fn relaunch_now_answers_before_its_deadline_and_starts_the_seat_after() {
         let env = Env::new("bydeadline", "", false, false, json!({"seats.relaunch_now_exit_s": 30}));
-        let old = env.host.old_proc.clone();
-        let ender = std::thread::spawn(move || { std::thread::sleep(Duration::from_millis(1500)); let _ = fs::remove_dir_all(old); });
-        let asked = Instant::now();
+        // Leave `old_proc` alive across the 1s call deadline: returning `rc == 0` with "relaunch started"
+        // while `old_proc` still exists proves the handler answered before its deadline instead of waiting 30s.
         let (rc, text) = env.words_by(&["seat", "relaunch", "me", "--now", "slow stop"], None, Duration::from_secs(1));
-        let took = asked.elapsed();
-        assert!(took < Duration::from_secs(1), "answered past its 1s deadline ({took:?}): {text}");
+        assert!(env.old_alive(), "old process was still alive when the deadline answer returned: {text}");
         assert_eq!(rc, 0, "{text}");
         assert!(text.contains("relaunch started") && text.contains(&format!("pid {OLD_PID}")) && text.contains("me.relaunch.log"), "{text}");
         assert!(!env.events().iter().any(|e| e.starts_with("start")), "a start before the old process ended: {:?}", env.events());
@@ -2668,19 +2657,24 @@ mod relaunch_tests {
         assert_eq!(rc2, 1, "{again}");
         assert!(again.contains("still running") && again.contains("lead at"), "{again}");
         assert_eq!(env.events().len(), typed, "the second relaunch typed into the pane: {:?}", env.events());
-        ender.join().unwrap();
+        let _ = fs::remove_dir_all(&env.host.old_proc);
+        assert!(
+            env.wait_seen(Duration::from_secs(20), |s| s.events.iter().any(|e| e.starts_with("start"))),
+            "relaunch never started after old process ended: {:?}",
+            env.events()
+        );
         let log_path = env.root.join("_global/fleetd-front/seats/me.relaunch.log");
         let until = Instant::now() + Duration::from_secs(20);
-        let mut log = String::new();
+        let mut log = fs::read_to_string(&log_path).unwrap_or_default();
         while Instant::now() < until && !log.contains("relaunched now onto pane-new") {
-            std::thread::sleep(Duration::from_millis(50));
+            std::thread::park_timeout(Duration::from_millis(10));
             log = fs::read_to_string(&log_path).unwrap_or_default();
         }
         assert!(log.contains("still running when its answer was due") && log.contains("relaunched now onto pane-new"), "{log}");
         assert_eq!(env.events().iter().filter(|e| e.starts_with("start")).collect::<Vec<_>>(), ["start old_alive=false"], "{:?}", env.events());
         let until = Instant::now() + Duration::from_secs(5);
         while Instant::now() < until && !log.contains("ended after its request was answered") {
-            std::thread::sleep(Duration::from_millis(50));
+            std::thread::park_timeout(Duration::from_millis(10));
             log = fs::read_to_string(&log_path).unwrap_or_default();
         }
         assert!(log.contains("fleet seat relaunch: ended after its request was answered: rc 0"), "{log}");
@@ -2708,10 +2702,10 @@ mod relaunch_tests {
     #[test]
     fn relaunch_now_with_an_empty_box_relaunches_normally() {
         let env = Env::new("now-empty", "", true, false, json!({"seats.relaunch_draft_wait_s": 120}));
-        let began = Instant::now();
         let (rc, text) = env.relaunch(&["--now"]);
         assert_eq!(rc, 0, "{text} {:?}", env.events());
-        assert!(began.elapsed() < Duration::from_secs(30), "an empty box is not waited on");
+        let draft_reads = env.host.seen.lock().unwrap().draft_calls;
+        assert!(draft_reads <= 4, "an empty box must not poll the draft wait loop (read draft {draft_reads} times)");
         assert!(text.contains("relaunched now"), "{text}");
         assert!(env.events().contains(&"start old_alive=false".to_owned()), "{:?}", env.events());
     }
@@ -2739,9 +2733,9 @@ mod relaunch_tests {
         assert!(stop < start && ev[start] == "start old_alive=false", "{ev:?}");
     }
 
-    /// 12-16: a seat's folder had been removed. The relaunch said it had replaced the seat, and the pane stood at a bare shell:
-    /// its `cd` had failed. A seat whose folder is gone is refused by name before anything stops, in a plan too; a folder
-    /// named with --cwd, or the recorded one made again, starts (a spawn: launch_smoke_tests).
+    /// The relaunch said it had replaced the seat, and the pane stood at a bare shell: its `cd` had failed. A seat
+    /// whose folder is gone is refused by name before anything stops, in a plan too; a folder named with --cwd, or the
+    /// recorded one made again, starts (a spawn: launch_smoke_tests).
     #[test]
     fn a_seat_whose_folder_is_gone_is_not_stopped_and_gets_no_pane() {
         let env = Env::new("folder-gone", "", false, true, json!({}));
@@ -2789,15 +2783,9 @@ mod relaunch_tests {
         env.host.seen.lock().unwrap().starts.iter().map(|s| (s.place.clone(), s.cwd.clone())).collect()
     }
 
-    /// 12-09: fleet-codex (project fleet) and fleet-rebuild-neon (project fleet-rebuild) came back filed by their cwd under
-    /// the gen3 checkout's Orca project, not under ~/.fleet/orca-panes, where `seats.pane_project_folders` files both
-    /// projects (the resident that relaunched them built its start with no folder). A start and a relaunch each ask the
-    /// pane host's placement walk (gen3 verbs.py `_placed`, :3044) with the project's pane folder (gen3 identity.py
-    /// `pane_folder`, :163) and the record's host worktree; the pane is filed under the project folder and enters the
-    /// seat's own folder, so the writer keeps its worktree.
     #[test]
     fn start_and_relaunch_file_a_project_pane_under_its_project_folder() {
-        let env = placing("pane-folder", &["fleet-rebuild=/home/u/.fleet/orca-panes", "fleet=/home/u/.fleet/orca-panes"], "fleet");
+        let env = placing("pane-folder", &["fleet-main=/home/u/.fleet/orca-panes", "fleet=/home/u/.fleet/orca-panes"], "fleet");
         let work = env.root.join("repo").to_string_lossy().into_owned();
         let (rc, text) = env.seat(&["resume", "me", "--no-first-turn"]);
         assert_eq!(rc, 0, "{text} {:?}", env.events());
@@ -2811,9 +2799,6 @@ mod relaunch_tests {
             "each asks the host's walk with its project folder and its recorded host worktree");
     }
 
-    /// A start is filed where the walk proves, never by a folder the walk would refuse: a project that names no pane folder,
-    /// and one whose folder is no checkout and not the host's pane folder (Orca would watch every folder under it, 11-16),
-    /// both go to `seats.orca_pane_folder` by the `folder` rung, never under their cwd or the bare folder (gen3 `place`).
     #[test]
     fn a_start_is_filed_by_the_place_order_not_by_its_cwd_or_an_unproven_folder() {
         for (tag, project) in [("no-word", "proj-a"), ("bare-folder", "proj-b")] {
@@ -2825,8 +2810,6 @@ mod relaunch_tests {
         }
     }
 
-    /// 12-09 07:50Z: a `--now` relaunch whose host cannot place the new pane refuses BEFORE it touches the old one: no
-    /// Escape, no exit, no stop, no start, and the old process still runs (main ended it first, then the create was refused).
     #[test]
     fn relaunch_now_refuses_before_stopping_when_the_host_cannot_place_the_new_pane() {
         let env = Env::new("noplace", "", true, true, json!({}));
@@ -2861,8 +2844,6 @@ mod relaunch_tests {
         }
     }
 
-    /// 12-09: a vendor-CLI seat's relaunch carries the seat's identity as every start does (fleet-rebuild-neon came back
-    /// from `fleet seat relaunch` with an empty env: no name, key, socket or fleet home).
     #[test]
     fn relaunch_of_a_vendor_seat_carries_its_name_key_socket_and_home() {
         let env = Env::new("vendor-env", "", true, true, json!({}));
@@ -2877,9 +2858,6 @@ mod relaunch_tests {
         assert!(env.events().is_empty(), "a dry run types, stops and starts nothing: {:?}", env.events());
     }
 
-    /// Ported from gen3 tests/fleetd/test_first_turn_families.py `test_a_resumed_vendor_start_carries_the_turn_after_its_resume_words`:
-    /// a resumed vendor start carries the first turn after its resume words, inside its shell line (gen3 harnesses.py
-    /// `_start_for`: `command += " " + quoted(tail + prompt)`, then `/bin/sh -c command`), never as the shell's $0.
     #[test]
     fn a_resumed_vendor_relaunch_carries_the_turn_after_its_resume_words_inside_its_shell_line() {
         let env = Env::new("vendor-turn", "", true, true, json!({}));
@@ -2968,8 +2946,6 @@ mod relaunch_tests {
         assert!(text.contains("a turn started"), "{text}");
     }
 
-    /// 12-12 (local-ai 57180bf7): a plain relaunch of a live vendor seat mid-turn types nothing into the turn (no vendor CLI
-    /// is measured to hold a typed exit to its turn end) and starts nothing beside it: it queues to the turn end.
     #[test]
     fn relaunch_drain_over_a_live_process_starts_nothing() {
         let env = Env::new("drain", "", true, true, json!({}));
@@ -3018,22 +2994,21 @@ mod relaunch_tests {
         assert!(crate::relaunchqueue::read(&env.root.join("_global/fleetd-front/seats"), "me").is_none(), "the queue is done");
     }
 
-    /// 12-12 14:13Z (fleet-rebuild-qwen): past `seats.relaunch_drain_s` the vendor drain removed its record while pi pid
-    /// 4017808 ran on, so `fleet seat status` showed no queue and the relaunch read as done. Past the bound the drain stops
-    /// nothing, STAYS QUEUED, and its status names the surviving pid; only a real restart (exit typed, old pid ended, new
-    /// program started) clears it.
     #[test]
     fn a_queued_vendor_drain_past_its_bound_stays_queued_naming_its_surviving_pid_until_a_real_restart() {
         let env = Env::new("drain-bound", "", true, false, json!({"seats.relaunch_drain_s": 0}));
         let (rc, text) = env.relaunch(&[]);
         assert_eq!(rc, 0, "{text}");
-        std::thread::sleep(Duration::from_millis(20));
+        let records = env.root.join("_global/fleetd-front/seats");
+        let mut queued = crate::relaunchqueue::read(&records, "me").expect("queued record written");
+        let queued_at = queued[crate::relaunchqueue::QUEUED_AT].as_f64().unwrap();
+        queued.insert(crate::relaunchqueue::QUEUED_AT.into(), json!(queued_at - 10.0));
+        crate::relaunchqueue::write(&records, "me", &queued).unwrap();
         let said = env.duty.queued_relaunches_as_kernel();
         let pid = format!("pid {OLD_PID} still runs");
         assert!(said.iter().any(|l| l.contains(&pid) && l.contains("stays queued")), "{said:?}");
         assert!(!said.iter().any(|l| l.contains("gave up") || l.contains("fired")), "{said:?}");
         assert!(env.events().is_empty() && env.old_alive(), "nothing typed, stopped or started: {:?}", env.events());
-        let records = env.root.join("_global/fleetd-front/seats");
         let doc = crate::relaunchqueue::read(&records, "me").expect("a drain whose pid survives stays queued");
         let status = crate::relaunchqueue::phrase(&doc);
         assert!(status.contains(&pid) && status.contains(&format!("pid {OLD_PID} runs")), "{status}");
@@ -3047,10 +3022,6 @@ mod relaunch_tests {
         assert!(crate::relaunchqueue::read(&records, "me").is_none(), "a real restart clears the queue");
     }
 
-    /// 12-12 19:50Z (local-ai, fleet-rebuild-qwen): the pi process under a queued vendor drain was ended by hand mid-turn
-    /// and the seat read Crashed. The seat waker's next look starts it (its queued pid ended and no process of the seat
-    /// runs), with no turn end to wait for, typing nothing into the dead pane, and the start clears the queue. A look comes
-    /// every `bones.seat_wake.look_s` (120 s on the hub), so the start waits at most that long.
     #[test]
     fn a_queued_vendor_drain_whose_process_was_ended_by_hand_starts_on_the_next_look() {
         let env = Env::new("drain-killed", "", true, false, json!({}));
@@ -3077,7 +3048,6 @@ mod relaunch_tests {
         let run = env.root.join("pi-run");
         fs::create_dir_all(run.join("session")).unwrap();
         fs::write(run.join("session/session.jsonl"), format!("{}\n", json!({"type": "session", "id": SID}))).unwrap();
-        // As fleet-rebuild-qwen's record reads (12-12): its model's family, no `cli`; the launcher names the pi row.
         seat["family"] = json!("qwen4");
         seat["model"] = json!("qwen4-35b-a3b");
         seat.as_object_mut().unwrap().remove("cli");
@@ -3146,10 +3116,11 @@ mod relaunch_tests {
         env
     }
 
-    /// THE 40 MINUTES (12-16): a pi seat's tab was closed at 12:29am and it read "not called dead" until 1:09am, because the
-    /// waiter its bridge had started detached outlived it and stood as proof of life; then its row said "nothing is saved"
-    /// and named a spawn, while its launcher's session file held the whole conversation. It reads Crashed and saved on the
-    /// first look, still does once the live-set look has cleared its dead pid, and has one row naming the resume.
+    /// THE 40 MINUTES: a pi seat's tab was closed at 12:29am and it read "not called dead" until 1:09am, because the
+    /// waiter its bridge had started detached outlived it and stood as proof of life; then its row said "nothing is
+    /// saved" and named a spawn, while its launcher's session file held the whole conversation. It reads Crashed and
+    /// saved on the first look, still does once the live-set look has cleared its dead pid, and has one row naming the
+    /// resume.
     #[test]
     fn a_pi_seat_whose_program_ended_reads_crashed_and_saved_past_the_waiter_it_left() {
         let env = pi_closed("pi-closed");
@@ -3171,8 +3142,8 @@ mod relaunch_tests {
         assert!(posts[0].ends_with("Relaunch: fleet seat resume me"), "{posts:?}");
     }
 
-    /// What still keeps such a seat from being called dead: a waiter under a program the census has no name for (12-07: a
-    /// live agy read Gone), and a chat beat newer than the look that found its process gone.
+    /// What still keeps such a seat from being called dead: a waiter under a program the census has no name for, and a
+    /// chat beat newer than the look that found its process gone.
     #[test]
     fn a_waiter_under_a_live_program_or_a_later_chat_beat_still_holds_a_seat_off_dead() {
         let env = pi_closed("pi-held");
@@ -3219,9 +3190,7 @@ mod relaunch_tests {
         assert!(env.events().is_empty(), "a plan types nothing: {:?}", env.events());
     }
 
-    /// TOOTH (12-12 04:18Z, local-ai 57180bf7): `fleet seat relaunch --now` on a pi seat ends it by `/quit`, starts it, and
-    /// types its first turn into the new pane once it reads between turns, so the seat comes up Listening with its waiter
-    /// armed, with no hand at its pane.
+    /// TOOTH: `fleet seat relaunch --now` on a pi seat ends it by `/quit`, starts it, and types its first turn into the new pane once it reads between turns, so the seat comes up Listening with its waiter armed, with no hand at its pane.
     #[test]
     fn a_relaunched_pi_seat_gets_its_first_turn_typed_and_ends_listening() {
         let env = pi("pi-listen", json!({"seats.pane_busy_s": 0.05, "beacons.rearm_verify_s": 20}));
@@ -3229,10 +3198,11 @@ mod relaunch_tests {
         let (rc, text) = env.relaunch(&["--now"]);
         assert_eq!(rc, 0, "{text} {:?}", env.events());
         assert!(text.contains("first turn: typed into pane pane-new once it reads between turns"), "{text}");
-        let until = Instant::now() + Duration::from_secs(15);
-        while Instant::now() < until && !env.census.lock().unwrap().waiters.contains_key("me") {
-            std::thread::sleep(Duration::from_millis(50));
-        }
+        assert!(
+            env.wait_seen(Duration::from_secs(15), |s| s.events.iter().any(|e| e.contains("boot-brief --rearm"))),
+            "its first turn was never typed: {:?}",
+            env.events()
+        );
         let ev = env.events();
         let quit = index(&ev, "send \"/quit\" enter=true").unwrap_or_else(|| panic!("pi's exit was not typed: {ev:?}"));
         let start = index(&ev, "start").unwrap_or_else(|| panic!("nothing was started: {ev:?}"));
@@ -3244,14 +3214,10 @@ mod relaunch_tests {
         assert_eq!(verdict.state, crate::state::LISTENING, "{:?}", facts.details);
     }
 
-/// TOOTH (12-12 06:22Z-09:52Z, fleet-rebuild-devin-swe21): a Devin seat resumed in its rehomed worktree, whose session
-    /// recorded the old one, came up at "Resume this session from which directory?" and sat 3h31m until a hand answered
-    /// `3` Enter. A resume and a relaunch now watch the new pane and answer a `seats.blocking_prompts` question once; a
-    /// pane that asks nothing gets nothing.
     #[test]
     fn a_start_answers_its_clis_resume_directory_question_once() {
         let asks = " Resume this session from which directory?\n \u{276d} 1 Session's original directory\n   2 Use current directory once\n   3 Remember current directory\n \u{2191}\u{2193} select \u{b7} \u{21b5} confirm \u{b7} esc cancel\n";
-        let knobs = json!({"seats.pane_busy_s": 0.05, "seats.blocking_prompt_watch_s": 1,
+        let knobs = json!({"seats.pane_busy_s": 0.05, "seats.blocking_prompt_watch_s": 0.2,
                            "seats.blocking_prompts": ["Resume this session from which directory? => 3 enter"]});
         for (words, screen, answered) in [
             (&["resume", "me", "--no-first-turn"][..], asks, true),
@@ -3266,20 +3232,32 @@ mod relaunch_tests {
             assert_eq!(rc, 0, "{words:?}: {text}");
             assert!(text.contains("CLI prompts: pane pane-new is watched"), "{words:?}: {text}");
             let answer = "send \"3\\r\" enter=false";
+            let log_path = env.root.join("_global/fleetd-front/seats/me.relaunch.log");
+            if answered {
+                assert!(
+                    env.wait_seen(Duration::from_secs(5), |s| s.events.iter().any(|e| e == answer)),
+                    "{words:?}: answer was never typed: {:?}",
+                    env.events()
+                );
+            }
+            let want_log = if answered { "answered `3 enter`" } else { "no known CLI prompt showed" };
             let until = Instant::now() + Duration::from_secs(5);
-            while Instant::now() < until && !env.events().iter().any(|e| e == answer) { std::thread::sleep(Duration::from_millis(20)); }
-            std::thread::sleep(Duration::from_millis(if answered { 200 } else { 1200 }));
+            let mut log = fs::read_to_string(&log_path).unwrap_or_default();
+            while Instant::now() < until && !log.contains(want_log) {
+                std::thread::park_timeout(Duration::from_millis(10));
+                log = fs::read_to_string(&log_path).unwrap_or_default();
+            }
             let sent = env.events().iter().filter(|e| *e == answer).count();
             assert_eq!(sent, usize::from(answered), "{words:?}: {:?}", env.events());
             if answered {
                 assert_eq!(env.host.seen.lock().unwrap().sent_to.last().map(String::as_str), Some("pane-new"), "answered in the new pane");
-                let log = fs::read_to_string(env.root.join("_global/fleetd-front/seats/me.relaunch.log")).unwrap_or_default();
                 assert!(log.contains("answered `3 enter`"), "{words:?}: its outcome is logged: {log}");
+            } else {
+                assert!(log.contains("no known CLI prompt showed"), "{words:?}: prompt watch must finish cleanly: {log}");
             }
         }
     }
 
-    // ---- the queued turn-end relaunch (crate::relaunchqueue; owner 12-01 and 12-09) ----
 
     const DIALOG: &str = "Exit and stop tasks";
 
@@ -3287,7 +3265,6 @@ mod relaunch_tests {
         format!("{rec}\n")
     }
 
-    /// An assistant tool_use and the user record carrying its toolUseResult (gen3 `launch`, as tests/duty2_fold_switch.rs).
     fn launched(tool_id: &str, name: &str, given: Value, result: Value) -> String {
         tline(json!({"type": "assistant", "message": {"content": [{"type": "tool_use", "id": tool_id, "name": name, "input": given}]}}))
             + &tline(json!({"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": tool_id, "content": "ok"}]}, "toolUseResult": result}))
@@ -3311,7 +3288,7 @@ mod relaunch_tests {
     impl Env {
         /// `me` as a claude seat whose session transcript holds `transcript`, its turn running (its exit does not end it).
         fn claude(tag: &str, transcript: &str) -> Env {
-            let env = Env::new(tag, "", false, false, json!({"seats.box_grace_s": 0, "seats.box_cap_s": 0, "seats.relaunch_now_dialog": DIALOG}));
+            let env = Env::new(tag, "", false, false, json!({"seats.relaunch_now_dialog": DIALOG}));
             let cfg = env.root.join("cfg");
             fs::create_dir_all(cfg.join("projects/p")).unwrap();
             let path = env.root.join("_global/fleetd-front/seats/me.json");
@@ -3345,11 +3322,6 @@ mod relaunch_tests {
         }
     }
 
-    /// Divergence relaunch-prepares-the-home-before-it-stops-the-old-process (ledger/divergences.jsonl; gen3 probe
-    /// docs/gen3-runs/relaunch-prepares-the-home-before-it-stops-the-old-process.py): a `--now` relaunch of a running claude
-    /// seat whose home refuses its prompt-hook install refuses before anything is typed or stopped, so the old process runs
-    /// on. gen3's `--now` arm typed Escape and /exit, waited for the process to end, and only then met the refusal in
-    /// `_launch`, leaving the seat down. The outcome below is the divergence row's gen5_outcome_digest input.
     #[test]
     fn a_now_relaunch_whose_home_refuses_its_hook_install_stops_nothing() {
         let env = Env::new("now-hooks-refuse", "", true, true, json!({}));
@@ -3377,9 +3349,9 @@ mod relaunch_tests {
         assert!(text.contains("no session was started"), "{text}");
     }
 
-    /// RED ON MAIN (12-09 18:43Z, `fleet seat relaunch local-ai-claude`: "this front carries no drain queue"): a plain
-    /// relaunch of a running claude seat types its exit, with no Escape, and queues; it stays queued and visible while the
-    /// turn runs, confirms the exit dialog the ended turn shows, and starts the seat again once its process is gone.
+    /// RED ON MAIN: a plain relaunch of a running claude seat types its exit, with no Escape, and queues; it stays
+    /// queued and visible while the turn runs, confirms the exit dialog the ended turn shows, and starts the seat again
+    /// once its process is gone.
     #[test]
     fn a_plain_relaunch_of_a_running_claude_seat_queues_its_exit_and_fires_at_the_turn_end() {
         let env = Env::claude("queue", &quiet_session());
@@ -3481,8 +3453,8 @@ mod relaunch_tests {
         assert!(!env.events().iter().any(|e| e.starts_with("start")), "{:?}", env.events());
     }
 
-    /// RED ON MAIN (12-09 19:41Z: ten seats rebound by hand after relaunches): a relaunch's record names the pane its start
-    /// made, by `--now` and by the queued fire alike, so `seat where` names the new handle, never the closed one.
+    /// RED ON MAIN: a relaunch's record names the pane its start made, by `--now` and by the queued fire alike, so
+    /// `seat where` names the new handle, never the closed one.
     #[test]
     fn a_relaunch_binds_the_record_to_the_new_pane() {
         let handle_of = |env: &Env| {
@@ -3503,8 +3475,8 @@ mod relaunch_tests {
         assert_eq!(handle_of(&env), "pane-new", "the queued fire binds the new pane");
     }
 
-    /// RED ON MAIN (12-09 20:16Z, a lead seat paged DEAF mid-turn): a seat whose record names a process that is gone,
-    /// while the census proves its program running and its own hooks saw a call a minute ago, reads mid-turn, not between.
+    /// RED ON MAIN: a seat whose record names a process that is gone, while the census proves its program running and
+    /// its own hooks saw a call a minute ago, reads mid-turn, not between.
     #[test]
     fn a_stale_recorded_pid_does_not_close_a_live_seats_turn() {
         let env = Env::claude("stale-pid", &quiet_session());
@@ -3524,9 +3496,6 @@ mod relaunch_tests {
         assert!(seen.contains(&"program=running"), "the census proves it running: {seen:?}");
         assert!(seen.contains(&"turn=mid"), "a gone recorded pid must not close a live seat's turn: {seen:?}");
     }
-    /// neon 6c6b1500 P1 (switch_resume): once `/resume <new>` is typed the seat moves at its turn end, so a first turn the
-    /// pane then refuses must still write the switch record and must never say "Nothing else changed", which invites a
-    /// second `/resume`.
     #[test]
     fn a_typed_resume_whose_first_turn_is_refused_records_the_switch_and_says_do_not_resume_again() {
         let env = Env::claude("resume-first-refused", &quiet_session());
@@ -3541,9 +3510,9 @@ mod relaunch_tests {
         assert_eq!(doc.get("lead_session").and_then(Value::as_str), Some("new-sid"));
     }
 
-    /// RED ON MAIN (12-09 22:58Z, a worker seat): a wake into a pane Orca calls `terminal_handle_stale` rebinds the seat
-    /// once (`fleet seat rebind --apply`'s path) and types the line once more into the pane its process holds: one typed
-    /// line, no refusal for the lead.
+    /// RED ON MAIN: a wake into a pane Orca calls `terminal_handle_stale` rebinds the seat once (`fleet seat rebind
+    /// --apply`'s path) and types the line once more into the pane its process holds: one typed line, no refusal for
+    /// the lead.
     #[test]
     fn a_stale_handle_is_rebound_once_and_the_wake_goes_in() {
         let env = Env::claude("stale-wake", &quiet_session());
@@ -3563,9 +3532,9 @@ mod relaunch_tests {
         assert!(env.host.seen.lock().unwrap().sent_to.is_empty());
     }
 
-    /// THE DOOR (12-15 05:19Z, 05:27Z, 05:32Z, 05:37Z: beacon lines typed into panes at the account question). `fleet seat
-    /// type` and every resident pass behind it type nothing while the question shows and answer HELD, the answer a pass
-    /// spends nothing on, so the line goes in once the question is gone. `fleet seat key` is a person's own answer, and works.
+    /// THE DOOR. `fleet seat type` and every resident pass behind it type nothing while the question shows and answer
+    /// HELD, the answer a pass spends nothing on, so the line goes in once the question is gone. `fleet seat key` is a
+    /// person's own answer, and works.
     #[test]
     fn a_line_for_a_seat_at_its_clis_question_is_held_and_goes_in_once_it_is_answered() {
         let mut env = Env::claude("asking", &quiet_session());
@@ -3586,10 +3555,6 @@ mod relaunch_tests {
         assert!(env.events().last().is_some_and(|e| e.contains("re-arm your wait") && e.ends_with("enter=true")), "{:?}", env.events());
     }
 
-    /// RED ON MAIN (b8b260148): when `rebind_seat` returns `RebindOutcome::Adopted` for a seatless process whose pane is
-    /// not in `panes`, it preserves the record's existing stale `handle` (`wake.rs` `rebind_seat`). `seat_type_as` must
-    /// not retry `once()` against that unchanged stale handle; it retries only when the handle actually moved to another
-    /// non-empty pane.
     #[test]
     fn a_stale_handle_adopted_without_moving_panes_is_not_retried() {
         let env = Env::claude("stale-adopted-same", &quiet_session());
@@ -3638,7 +3603,6 @@ mod relaunch_tests {
         assert_eq!(serde_json::from_str::<Value>(&text).unwrap()["handle"], json!("pane-2"));
     }
 
-    /// P1-1 (5f2acf13b): persistent `"Exit and stop tasks"` scrollback on a 2nd tick must not resend Enter (`\r`).
     #[test]
     fn queued_dialog_confirms_exit_dialog_only_once_when_scrollback_persists() {
         let env = Env::claude("dialog-once", &quiet_session());
@@ -3653,8 +3617,6 @@ mod relaunch_tests {
         assert_eq!(env.events().iter().filter(|e| *e == "send \"\\r\" enter=false").count(), 1, "Enter must not be resent: {:?}", env.events());
     }
 
-    /// P1-2 (5f2acf13b): a start's publication (`rebind::record_start`) with an unchanged `handle` must still clear stale `session_pid` and
-    /// `session_pid_identity` instead of early-returning `Current`.
     #[test]
     fn rebind_started_with_unchanged_handle_clears_stale_session_pid() {
         use crate::wake::rebind::{record_start, Launch};
@@ -3679,8 +3641,6 @@ mod relaunch_tests {
         assert!(err.contains("changed"), "{err}");
     }
 
-    /// P1-3 (5f2acf13b): a `.relaunch.queued` record whose `pids` is empty is invalid and must be removed on tick
-    /// instead of spinning forever in `queued_dialog`.
     #[test]
     fn queued_relaunch_with_empty_pids_is_removed_instead_of_spinning() {
         let env = Env::claude("empty-pids", &quiet_session());
@@ -3698,7 +3658,6 @@ mod relaunch_tests {
         assert!(env.tick().is_empty(), "subsequent ticks stay quiet once removed");
     }
 
-    // ---- what a relaunch proves before it ends anything (12-15, the 130-route comparison with gen3 b0f0e5a8) ----
 
     const OTHER: &str = "0b0b0b0b-2222-4333-8444-555566667777";
 
@@ -3710,8 +3669,6 @@ mod relaunch_tests {
     }
 
     /// TOOTH: `--expect-pid` names the one process the ask is about (the memory bound and the stale-binary pass send it).
-    /// gen5 parsed the word and read it nowhere, so a relaunch asked about a process that had ended stopped whatever the seat
-    /// ran by then. Every way to a relaunch holds it before a key is typed, a pane closed or an exit queued.
     #[test]
     fn expect_pid_that_is_not_the_seats_live_process_stops_nothing() {
         for (kind, words) in [("claude", &["--now", "why"][..]), ("claude", &["--no-drain"]), ("claude", &[]), ("claude", &["--force"]),
@@ -3727,10 +3684,8 @@ mod relaunch_tests {
         }
     }
 
-    /// Divergence relaunch-holds-expect-pid-on-every-path (ledger/divergences.jsonl; gen3 probe docs/gen3-runs/): gen3's
-    /// `--now` returned before it read the word. The outcome below is the row's gen5_outcome_digest input.
     #[test]
-    fn a_now_relaunch_holds_expect_pid_where_gen3_dropped_it() {
+    fn a_now_relaunch_holds_expect_pid_where_prior_dropped_it() {
         let mut outcome = Map::new();
         for (case, value) in [("another_pid", "2147480000"), ("not_a_pid", "abc")] {
             let env = Env::new("expect-digest", "", true, true, json!({}));
@@ -3789,8 +3744,6 @@ mod relaunch_tests {
         assert!(env.events().iter().any(|e| e.starts_with("start")), "{:?}", env.events());
     }
 
-    /// TOOTH (gen3 verbs.py _relaunch, the vendor twin of the claude refusal): a seat on a conversation its start would not
-    /// resume is not relaunched onto a fresh one.
     #[test]
     fn a_vendor_seat_whose_start_would_drop_its_session_is_refused() {
         let env = Env::new("no-resume", "", true, true, json!({}));
@@ -3807,8 +3760,6 @@ mod relaunch_tests {
         assert!(env.events().is_empty() && !env.queued(), "{:?}", env.events());
     }
 
-    /// TOOTH (gen3 verbs.py _relaunch `--session`): the session must be one this seat can resume: an id, with a transcript under
-    /// its home, under the size at which Claude Code refuses every turn.
     #[test]
     fn a_session_with_no_transcript_is_refused_before_anything_is_stopped() {
         let env = Env::claude("session-none", &quiet_session());
@@ -3832,9 +3783,6 @@ mod relaunch_tests {
         assert!(env.events().is_empty() && !env.queued(), "{:?}", env.events());
     }
 
-    /// TOOTH (gen3 verbs.py _relaunch, `_live_session`): a claude seat whose record names no session comes back on the one its
-    /// live process holds, at once and through the queue, which fires after that process has ended; with neither it refuses,
-    /// since it would come back on a fresh conversation and call it a relaunch.
     #[test]
     fn a_claude_seat_with_no_recorded_session_resumes_its_live_one_or_is_refused() {
         let unnamed = |tag: &str| {
@@ -3871,7 +3819,6 @@ mod relaunch_tests {
         assert!(line.contains(SID), "the fire resumes the session its process held: {line}");
     }
 
-    /// TOOTH: `--dry-run --json` is one document with gen3's keys; its env is names, never a value.
     #[test]
     fn a_json_plan_is_json() {
         let env = Env::claude("plan-json", &quiet_session());
@@ -3950,6 +3897,24 @@ mod relaunch_tests {
         assert_eq!(lines.len(), 2, "{lines:?}");
         assert!(lines[1].contains(&format!("--session {id}")), "the second start resumes {id}: {}", lines[1]);
         assert_eq!(recorded_session(&env, "oc").as_deref(), Some(id.as_str()), "the record keeps the one id");
+    }
+
+    /// TOOTH: a resumed opencode seat's first turn stood unsent in its input box, so it never armed and nothing woke
+    /// it. A fresh start still carries the turn on its line; a resume leaves it off and types it.
+    #[test]
+    fn opencode_a_resumed_seats_first_turn_is_typed_and_never_left_in_its_box() {
+        let env = Env::new("oc-turn", "", false, true, json!({}));
+        *env.census.lock().unwrap() = Census::default();
+        opencode_seat(&env, "oc", None);
+        let (rc, text) = env.seat(&["spawn", "oc", "--first-turn", "say hello"]);
+        assert_eq!(rc, 0, "{text}");
+        let id = recorded_session(&env, "oc").expect("the first start recorded its minted session");
+        let (rc, text) = env.seat(&["resume", "oc"]);
+        assert_eq!(rc, 0, "{text}");
+        assert!(text.contains("first turn: typed into pane pane-new once it reads between turns"), "{text}");
+        let lines = start_lines(&env);
+        assert!(lines[0].contains("--prompt") && lines[0].contains("say hello"), "a fresh start carries its turn: {}", lines[0]);
+        assert!(lines[1].contains(&format!("--session {id}")) && !lines[1].contains("--prompt"), "a resume leaves it off its line: {}", lines[1]);
     }
 
     /// The mint is row data: only the opencode row names a shape. A family that names none renders its line byte for
@@ -4049,7 +4014,7 @@ mod relaunch_tests {
         for (name, target) in [("cwd", "/"), ("exe", words[0]), ("fd/0", stdin)] { std::os::unix::fs::symlink(target, dir.join(name)).unwrap(); }
     }
 
-    /// RED ON MAIN (12-15): the record's cli says opencode, and the program it starts runs as `opencode2` with a headless
+    /// RED ON MAIN: the record's cli says opencode, and the program it starts runs as `opencode2` with a headless
     /// `opencode serve` under it. A relaunch read the seat gone and started a second one beside it.
     #[test]
     fn a_relaunch_ends_a_live_cli_that_runs_under_its_familys_other_name() {
@@ -4064,8 +4029,43 @@ mod relaunch_tests {
         assert_eq!((rc, env.events()), (0, vec!["stop pane-1".to_owned(), "start old_alive=false".to_owned()]), "{text}");
     }
 
-    /// 12-15: the queue told a seat whose family names no exit text to use `--now`, and `--now` then refused it. Every
-    /// answer names the form that works for the family, and a family with an exit text is still told `--now`.
+    /// The lineage of a rename: `old` a former name of `seat` (crate::rename writes it at `<global>/.state/actors.json`).
+    fn renamed_from(env: &Env, seat: &str, old: &str) {
+        let doc = json!({"by_name": {seat: "a1", old: "a1"}, "actors": {"a1": {"actor_id": "a1", "canonical_name": seat, "aliases": [old]}}});
+        fs::write(crate::record::lineage_path(&env.root.join("_global")), doc.to_string()).unwrap();
+    }
+
+    /// RED ON MAIN: a seat renamed while it ran keeps the name its start froze in its environ, so the walk files its
+    /// live process under the former name. `--now` read the seat by its new name alone, said "its process had already
+    /// ended", and started a second CLI beside the live one. The seat's former names are its own: that process is ended
+    /// first.
+    #[test]
+    fn a_relaunch_ends_the_live_process_a_seat_runs_under_its_former_name() {
+        let env = opencode_on_a_real_walk("oc-renamed");
+        process(&env, OLD_PID, 1, OLD_PID, &["/opt/bin/opencode", "--standalone"], "/dev/pts/9");
+        fs::write(env.duty.proc_root().join(OLD_PID.to_string()).join("environ"), "FLEET_CHAT_NAME=oc-before\0").unwrap();
+        renamed_from(&env, "oc", "oc-before");
+        let census = env.duty.walk_census();
+        assert_eq!(census.by_seat.get("oc-before"), Some(&vec![OLD_PID]), "the walk files it under the name its start froze: {:?}", census.rows);
+        let (rc, text) = env.words(&["seat", "relaunch", "oc", "--no-drain", "--no-first-turn"]);
+        assert_eq!((rc, env.events()), (0, vec!["stop pane-1".to_owned(), "start old_alive=false".to_owned()]), "{text}");
+    }
+
+    /// The falsifier: a former name that a seat record still holds is that seat's own, so its process is never ended for
+    /// another seat's relaunch.
+    #[test]
+    fn a_relaunch_never_ends_a_process_another_seat_runs_under_its_own_name() {
+        let env = opencode_on_a_real_walk("oc-other-seat");
+        opencode_seat(&env, "oc-before", None);
+        process(&env, OLD_PID, 1, OLD_PID, &["/opt/bin/opencode", "--standalone"], "/dev/pts/9");
+        fs::write(env.duty.proc_root().join(OLD_PID.to_string()).join("environ"), "FLEET_CHAT_NAME=oc-before\0").unwrap();
+        renamed_from(&env, "oc", "oc-before");
+        let _ = env.words(&["seat", "relaunch", "oc", "--no-drain", "--no-first-turn"]);
+        assert!(env.events().iter().all(|e| !e.starts_with("stop")), "{:?}", env.events());
+        assert!(env.old_alive(), "the other seat's process runs on");
+    }
+
+    /// Every answer names the form that works for the family, and a family with an exit text is still told `--now`.
     #[test]
     fn every_answer_names_the_relaunch_its_family_takes() {
         let env = opencode_on_a_real_walk("oc-advice");
@@ -4077,7 +4077,11 @@ mod relaunch_tests {
         let works = "fleet seat relaunch oc --no-drain";
         let (rc, queued) = env.words(&["seat", "relaunch", "oc", "--no-first-turn"]);
         assert!(rc == 0 && queued.contains("queued") && queued.contains(works) && !queued.contains("--now"), "{queued}");
-        std::thread::sleep(Duration::from_millis(20));
+        let records = env.root.join("_global/fleetd-front/seats");
+        let mut qdoc = crate::relaunchqueue::read(&records, "oc").expect("queued record written");
+        let queued_at = qdoc[crate::relaunchqueue::QUEUED_AT].as_f64().unwrap();
+        qdoc.insert(crate::relaunchqueue::QUEUED_AT.into(), json!(queued_at - 10.0));
+        crate::relaunchqueue::write(&records, "oc", &qdoc).unwrap();
         let overdue = env.duty.queued_relaunches_as_kernel().join("\n");
         assert!(overdue.contains("stays queued") && overdue.contains(works) && !overdue.contains("--now"), "{overdue}");
         let (rc, refused) = env.words(&["seat", "relaunch", "oc", "--now", "why"]);
@@ -4238,6 +4242,35 @@ mod relaunch_tests {
         }
     }
 
+    #[test]
+    fn a_relaunch_writes_the_launch_time_and_never_leaves_a_stale_one() {
+        let env = Env::claude("relaunch-stamp", &quiet_session());
+        // The seat's old process has ended, as it has after every relaunch this row saw: nothing to stop, so the relaunch
+        // reaches its publication instead of refusing at the exit bound.
+        fs::remove_dir_all(&env.host.old_proc).unwrap();
+        *env.census.lock().unwrap() = Census::default();
+        let before = crate::record::now_epoch() - 3600.0;
+        let old_ts = crate::record::epoch_ts(before).expect("an epoch in range spells a timestamp");
+        env.duty.register().update_map("me", |rec| {
+            rec.insert("started_at".into(), json!(before));
+            rec.insert("ts".into(), json!(old_ts));
+            rec.insert("started_by".into(), json!("resume"));
+            true
+        }).unwrap();
+        let (rc, text) = env.relaunch(&["--no-drain"]);
+        assert_eq!(rc, 0, "{text}");
+        let rec = env.duty.register().get_map("me").unwrap().unwrap();
+        let started = rec.get("started_at").and_then(Value::as_f64).expect("the relaunch writes its launch time");
+        assert!(started > before + 60.0, "the relaunch left the launch time stale ({started} vs {before}): {rec:?}");
+        let stamped = rec.get("ts").and_then(Value::as_str).and_then(crate::fold::parse_iso8601);
+        let stamp = stamped.unwrap_or_else(|| panic!("the relaunch left no readable launch timestamp: {rec:?}"));
+        assert!(stamp > before + 60.0, "the record still reads its launch time from the old ts: {stamp}");
+        // The two spellings name ONE instant: a reader that prefers `started_at` and one that prefers `ts` cannot
+        // disagree about when this seat launched.
+        assert!((stamp - started).abs() < 1.0, "ts and started_at must name one instant: {stamp} vs {started}");
+        assert_eq!(rec.get("started_by").and_then(Value::as_str), Some("relaunch"), "{rec:?}");
+    }
+
 }
 
 
@@ -4254,11 +4287,11 @@ mod park_seams_tests {
     use std::sync::Arc;
 
     static SEQ: AtomicU64 = AtomicU64::new(0);
-    const RESET: f64 = 1_764_777_600.0; // 2025-12-03T16:00:00Z
+    const RESET: f64 = 1_764_777_600.0;
 
     fn scratch(tag: &str) -> (PathBuf, PathBuf, PathBuf, PathBuf) {
         let n = SEQ.fetch_add(1, Ordering::Relaxed);
-        let root = std::env::temp_dir().join(format!("gen5-d2-parkseams-{tag}-{}-{n}", std::process::id()));
+        let root = std::env::temp_dir().join(format!("current-d2-parkseams-{tag}-{}-{n}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
         let global = root.join("_global");
         let state_root = global.join("fleetd-front");
@@ -4383,9 +4416,6 @@ mod park_seams_tests {
 
 #[cfg(test)]
 mod authored_teams_tests {
-    //! gen3's `registry.json` reaches a front's global dir as a file link (gen3 deploy.py `lay_front_state`). The authored
-    //! teams read the registry the link names; one that is present and does not read (a link loop) is an error the
-    //! enrolment refuses on, never an empty roster.
     use super::authored_teams;
     use std::fs;
     use std::os::unix::fs::symlink;
@@ -4402,10 +4432,10 @@ mod authored_teams_tests {
     fn a_fronts_registry_link_reads_its_teams_and_a_loop_is_never_an_empty_roster() {
         let b = base("link");
         let (global, fab) = (b.join("global"), b.join("fab"));
-        fs::write(b.join("gen3-registry.json"), br#"{"version": 1, "projects": {"alpha": {"name": "alpha", "path": "/x/alpha"}}}"#).unwrap();
+        fs::write(b.join("prior-registry.json"), br#"{"version": 1, "projects": {"alpha": {"name": "alpha", "path": "/x/alpha"}}}"#).unwrap();
         fs::write(fab.join("registry-authored.json"),
             br#"{"version": 1, "projects": {"alpha": {"path": "/x/alpha", "team": {"v": 1, "members": [{"seat": "lead-1", "family": "claude", "role": "lead"}]}}}}"#).unwrap();
-        symlink(b.join("gen3-registry.json"), global.join("registry.json")).unwrap();
+        symlink(b.join("prior-registry.json"), global.join("registry.json")).unwrap();
         let got = format!("{:?}", authored_teams(&global, &fab));
         assert!(got.contains("lead-1"), "the linked registry's authored team reads: {got}");
 
@@ -4579,10 +4609,9 @@ mod settings_cache_rchar_tests {
             (DutyHostSettings { global: &root, state_root: &root }).get("seats.pane_tail_lines").unwrap(),
             json!(99)
         );
-        assert_eq!(
-            (DutyRecipeSettings { global: &root }).setting("seats.vendor_cli_model"),
-            crate::recipe::Lookup::Value(json!(["agy=gemini-next"]))
-        );
+        // The new word, merged by word over the shipped list: the other CLIs keep theirs.
+        assert_eq!(crate::recipe::keyed(&DutyRecipeSettings { global: &root }, "seats.vendor_cli_model", "agy").unwrap().as_deref(), Some("gemini-next"));
+        assert!(crate::recipe::keyed(&DutyRecipeSettings { global: &root }, "seats.vendor_cli_model", "grok").unwrap().is_some());
     }
 }
 
@@ -4610,9 +4639,8 @@ mod duty_host_settings_tests {
         }
     }
 
-    /// 12-08: duty 2's settings answered `seats.orca_user_data` with "", so the Orca adapter a duty builds read its
-    /// runtime metadata at `/orca-runtime.json` and its daemon log at `logs/daemon.log` (cwd-relative). Both resolve
-    /// under the configured user-data dir, and with none configured under the shipped one, never at the root.
+    /// Both resolve under the configured user-data dir, and with none configured under the shipped one, never at the
+    /// root.
     #[test]
     fn duty_orca_runtime_and_daemon_log_resolve_under_the_orca_user_data_dir() {
         let configured = Home::new(json!({}));
@@ -4634,10 +4662,7 @@ mod duty_host_settings_tests {
         }
     }
 
-    /// Every `seats.*` key the shipped catalog carries reads, through duty 2's own adapter on a home that sets none,
-    /// exactly the catalog's shipped default (fleetd-store `shipped_fleet.json`, read here from disk): no second hand-kept
-    /// default table (12-08 it answered seats.orca_user_data and seats.orca_pane_folder with "", seats.orca_place_order
-    /// with gen3's [tab, worktree, folder], seats.tmux_session_prefix with fleet-, seats.host_timeout_s with 10).
+    /// Every `seats.*` key the shipped catalog carries reads, through duty 2's own adapter on a home that sets none, exactly the catalog's shipped default (fleetd-store `shipped_fleet.json`, read here from disk): no second hand-kept default table.
     #[test]
     fn duty_host_settings_read_every_seats_key_as_the_shipped_catalog_ships_it() {
         let home = Home::new(json!({}));
@@ -4661,14 +4686,6 @@ mod duty_host_settings_tests {
 mod relaunch_leader_tests {
     use super::*;
 
-    /// The live shape of 12-08 9:55am PT: `fleet seat relaunch fleet-rebuild-grok --now` refused "its pane term_a6175300-...
-    /// names no leader process" while Orca's daemon log named the pane's pty led by the seat's own pid (3983304, born
-    /// 0.98 s before its `session-created` stamp). The hub's settings.json names only `seats.orca_exe`, so the adapter
-    /// duty 2 builds took `seats.orca_user_data` from its own default table (""), read `logs/daemon.log` against the
-    /// front's cwd, and every Orca pane led nothing. Here: the same settings, a parked orphan row like the live one, and a
-    /// daemon log under `$HOME/.config/orca` naming this process, so the relaunch finds its pane by leader; a pane led by
-    /// a process that is not the seat's still refuses. `HOME` is the child's own (this test re-runs itself), so no other
-    /// test's home moves.
     #[test]
     fn relaunch_finds_a_live_parked_orca_panes_leader_through_duty_settings() {
         const CHILD: &str = "FLEETD_SEATS_RELAUNCH_LEADER_CHILD";
@@ -4704,7 +4721,7 @@ mod relaunch_leader_tests {
         let (y, m, d) = fleetd_infra::time::civil_from_days(days);
         let stamp = format!("{y:04}-{m:02}-{d:02}T{:02}:{:02}:{:02}.{ms:03}Z", rem / 3600, rem % 3600 / 60, rem % 60);
         std::fs::write(logs.join("daemon.log"), format!("{}\n", json!({"src": "daemon", "ts": stamp, "pid": pid, "event": "session-created", "sessionId": pty}))).unwrap();
-        // The live grok row (orca-ide terminal show, 12-08 18:53Z): orphaned, yet connected and still naming its tab.
+        // The live grok row: orphaned, yet connected and still naming its tab.
         let row = json!({"handle": "term_live", "ptyId": pty, "orphaned": true, "recordedPaneKey": "3126ac87:b0f76176",
             "worktreePath": "/home/u/.fleet/orca-panes", "tabId": "3126ac87", "title": "s", "connected": true, "writable": true,
             "lastOutputAt": 1796755975789u64, "executionHostId": "local", "agentIdentity": "grok", "paneRuntimeId": -1});
@@ -4767,10 +4784,6 @@ mod fact_pane_tests {
         crate::host::Pane { handle: handle.into(), alive, ..Default::default() }
     }
 
-    /// fleet-codex 520d6d31 arm 2 (gen3 state.py 807-823): a coordinator-run seat whose recorded handle is a dead pane is
-    /// read through the pane its coordinator names now, as the walk binds it; this pass sampled only the recorded handle,
-    /// so the seat's turn and line were read from no pane. A live recorded pane stays bound, and a list that does not read
-    /// leaves the recorded handle.
     #[test]
     fn a_stale_recorded_handle_is_rebound_through_the_current_coordinator() {
         let dir = std::env::temp_dir().join(format!("fact-pane-{}", std::process::id()));
@@ -4792,10 +4805,10 @@ mod fact_pane_tests {
 
 #[cfg(test)]
 mod orca_screen_cache_on_the_duty_path {
-    /// Duty 2's own settings (DutyHostSettings) left `seats.pane_tail_ttl_s` unset, so every adapter a tick built read its
-    /// TTL as 0 and every look read its pane anew (12-08: 1.4 Orca CLI boots a second from the live front). Four hang-sensor
-    /// looks at one pane, each through a new adapter as `host_for` builds it, start ONE `terminal read`. The list reads and
-    /// names no lastOutputAt for the pane: that is the look the screen cache answers (a list that does not read reads now).
+    /// Duty 2's own settings (DutyHostSettings) left `seats.pane_tail_ttl_s` unset, so every adapter a tick built read
+    /// its TTL as 0 and every look read its pane anew. Four hang-sensor looks at one pane, each through a new adapter
+    /// as `host_for` builds it, start ONE `terminal read`. The list reads and names no lastOutputAt for the pane: that
+    /// is the look the screen cache answers (a list that does not read reads now).
     #[test]
     fn four_looks_through_four_adapters_read_the_pane_once() {
         use std::os::unix::fs::PermissionsExt;
@@ -4867,7 +4880,6 @@ mod orca_screen_cache_on_the_duty_path {
         wrote(crate::record::now_epoch() - 100.0, "screen-1");
         assert_eq!(look(&duty), (Some("screen-1".to_owned()), None));
         assert_eq!(reads(), 1);
-        std::thread::sleep(std::time::Duration::from_millis(20));
         // The pane writes after that read, well inside seats.pane_tail_ttl_s (60 s).
         wrote(crate::record::now_epoch(), "screen-2");
         assert_eq!(look(&duty), (Some("screen-2".to_owned()), None), "a pane that wrote was answered with its screen from before");

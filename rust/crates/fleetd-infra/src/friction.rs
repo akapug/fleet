@@ -1,0 +1,102 @@
+
+use std::path::{Path, PathBuf};
+
+use serde_json::Value;
+
+use crate::time::civil_from_days;
+
+pub const NON_REFUSAL_KINDS: [&str; 7] = ["outcome", "rewrite", "slowed", "declared-unfit", "break", "notice", "fix"];
+pub const DECLARED: &str = "declared-unfit";
+
+/// Upper bound on `friction.retain_days` scanned per census so a malformed setting cannot trigger billions of `stat()` calls.
+pub const MAX_RETAIN_DAYS: i64 = 3650;
+
+pub fn token(v: &str) -> bool {
+    let b = v.as_bytes();
+    !b.is_empty()
+        && b.len() <= 64
+        && b[0].is_ascii_alphanumeric()
+        && b.iter().all(|c| c.is_ascii_alphanumeric() || b"._:-".contains(c))
+}
+
+/// A row field read as a token (`token_of` in the census): the string when it is one, else empty.
+pub fn token_of(v: Option<&Value>) -> String {
+    match v.and_then(Value::as_str).filter(|s| token(s)) {
+        Some(s) => s.to_owned(),
+        None => String::new(),
+    }
+}
+
+pub fn excluded(row: &Value, prefixes: &[String]) -> bool {
+    row.get("project")
+        .and_then(Value::as_str)
+        .is_some_and(|n| prefixes.iter().any(|p| n.starts_with(p.as_str())))
+}
+
+pub fn category(row: &Value, prefix: &str) -> Option<&'static str> {
+    let kind = row.get("kind").and_then(Value::as_str);
+    if kind == Some(DECLARED) {
+        return Some("declared");
+    }
+    if kind == Some("rewrite") {
+        return Some("rewrite");
+    }
+    if kind.is_some_and(|k| NON_REFUSAL_KINDS.contains(&k)) {
+        return None;
+    }
+    let reason = row.get("reason").and_then(Value::as_str).filter(|r| token(r));
+    match reason.and_then(|r| r.strip_prefix(prefix)).filter(|_| !prefix.is_empty()) {
+        Some(t) if t.starts_with("cant-tell.") => Some("cant_tell"),
+        Some(t) if t.starts_with("rewrite.") => Some("rewrite"),
+        Some(t) if is_env_token(t) => Some("bypass"),
+        Some(_) => Some("other_pass"),
+        None => Some("refusal"),
+    }
+}
+
+fn is_env_token(text: &str) -> bool {
+    text.starts_with(|c: char| c.is_ascii_uppercase())
+        && text.chars().all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_')
+}
+
+pub fn label(row: &Value) -> String {
+    let field = |key: &str| row.get(key).and_then(Value::as_str).filter(|s| token(s));
+    match (field("seat"), field("caller")) {
+        (Some(seat), _) => seat.to_owned(),
+        (None, Some(caller)) => format!("(unit {caller})"),
+        (None, None) => "(no seat)".to_owned(),
+    }
+}
+
+pub fn read_generations(base: &Path, days: i64, now: f64, retain_days: i64) -> Vec<PathBuf> {
+    generations(base, Some(days), now, retain_days)
+}
+
+/// No window (outcome) includes the whole retention and the pre-day file regardless of mtime.
+pub fn generations(base: &Path, days: Option<i64>, now: f64, retain_days: i64) -> Vec<PathBuf> {
+    let retain = retain_days.clamp(0, MAX_RETAIN_DAYS);
+    let today = (now / 86_400.0).floor() as i64;
+    let oldest = today.saturating_sub(retain);
+    let start = days.map_or(oldest, |n| (((now - n as f64 * 86_400.0) / 86_400.0).floor() as i64).clamp(oldest, today));
+    let generation = |at: i64| {
+        let (y, m, d) = civil_from_days(at);
+        PathBuf::from(format!("{}.{:04}-{:02}-{:02}", base.display(), y, m, d))
+    };
+    let legacy = PathBuf::from(format!("{}.1", base.display()));
+    let legacy_day = legacy
+        .metadata()
+        .and_then(|m| m.modified())
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| (d.as_secs() as i64).div_euclid(86_400));
+    let mut out = Vec::new();
+    if legacy_day.is_some_and(|day| days.is_none() || day >= start) {
+        out.push(legacy);
+    }
+    if !generation(start).exists() {
+        out.extend((oldest..start).rev().map(generation).find(|name| name.exists()));
+    }
+    out.extend((start..=today).map(generation).filter(|name| name.exists()));
+    out.push(base.to_path_buf());
+    out
+}

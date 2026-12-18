@@ -1,6 +1,3 @@
-//! Gen3 `fleetd/settingswords.py` + `capword.rs` (hotfix `93d1cc8709af`, `b75ebab2971e`):
-//! word-grammar validation for `words` settings (`capword`, `family_lanes`, `plan_lanes`)
-//! with the 4300-digit CPython `int()` bound.
 
 
 use super::val::{self, Value};
@@ -9,7 +6,7 @@ use super::val::{self, Value};
 pub const INT_STR_DIGITS: usize = 4300;
 
 /// Grammar names a catalog entry's `word_grammar` may carry.
-pub(crate) const GRAMMARS: [&str; 3] = ["capword", "family_lanes", "plan_lanes"];
+pub(crate) const GRAMMARS: [&str; 4] = ["capword", "family_lanes", "plan_lanes", "outward_allowed"];
 
 const WORD_UNTIL: [&str; 2] = ["valid_until", "until"];
 
@@ -93,6 +90,7 @@ fn form(grammar: &str) -> &'static str {
     match grammar {
         "capword" => "<seat-or-family>=<N>[:valid_until=YYYY-MM-DD][:premise=<store-id>]",
         "family_lanes" => "<family>=<N>[:split=<seat>/<w>+<seat>/<w>...][:basis=<slug>][:floor=<N>][:ceiling=<N>][:override=<who>][:valid_until=YYYY-MM-DD][:premise=<store-id>]",
+        "outward_allowed" => "<owner>/<repo> | push:<owner>/<repo>[@<RFC3339>] | release:<owner>/<repo>#<tag>:commit=<40-hex>:sums=<64-hex>@<RFC3339> | public:<owner>/<repo>@<RFC3339>",
         _ => "<family>=<N>[:basis=<slug>]",
     }
 }
@@ -159,10 +157,164 @@ fn plan_lanes_why(word: &str) -> Option<String> {
     }
 }
 
+fn repo_part_ok(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 100
+        && s.chars()
+            .all(|c| c.is_alphanumeric() || matches!(c, '_' | '.' | '-'))
+}
+
+fn repo_slug_ok(s: &str) -> bool {
+    s.split_once('/')
+        .is_some_and(|(o, r)| !r.contains('/') && repo_part_ok(o) && repo_part_ok(r))
+}
+
+fn tag_ok(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 128
+        && !s.starts_with('-')
+        && !s.contains("..")
+        && s.chars().all(|c| {
+            !c.is_whitespace() && !c.is_control() && !matches!(c, '#' | '@' | ':' | '\\')
+        })
+}
+
+fn lower_hex_len(s: &str, len: usize) -> bool {
+    s.len() == len && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+fn rfc3339_with_offset_ok(val: &str) -> bool {
+    fleetd_infra::time::UtcTimestamp::parse_rfc3339(val).is_some()
+}
+
+fn outward_allowed_why(word: &str) -> Option<String> {
+    let Some((act, rest)) = word.split_once(':') else {
+        if word.contains('#') || word.contains('@') || !repo_slug_ok(word) {
+            return Some(format!(
+                "the legacy entry {} is not one bare owner/repo slug",
+                r(word)
+            ));
+        }
+        return None;
+    };
+    match act {
+        "push" => {
+            if rest.contains('#') {
+                return Some(format!("push entry {} takes no #tag", r(word)));
+            }
+            match rest.split_once('@') {
+                None => {
+                    if !repo_slug_ok(rest) {
+                        return Some(format!("the repository {} is not one owner/repo slug", r(rest)));
+                    }
+                    None
+                }
+                Some((slug, end)) => {
+                    if !repo_slug_ok(slug) {
+                        return Some(format!("the repository {} is not one owner/repo slug", r(slug)));
+                    }
+                    if !rfc3339_with_offset_ok(end) {
+                        return Some(format!(
+                            "the end {} is not an RFC3339 timestamp with offset (e.g. 2026-12-30T13:00:00Z)",
+                            r(end)
+                        ));
+                    }
+                    None
+                }
+            }
+        }
+        "public" => {
+            if rest.contains('#') {
+                return Some(format!("public entry {} takes no #tag", r(word)));
+            }
+            let Some((slug, end)) = rest.split_once('@') else {
+                return Some(format!(
+                    "public entry {} is missing its mandatory @RFC3339 end with offset",
+                    r(word)
+                ));
+            };
+            if !repo_slug_ok(slug) {
+                return Some(format!("the repository {} is not one owner/repo slug", r(slug)));
+            }
+            if !rfc3339_with_offset_ok(end) {
+                return Some(format!(
+                    "the end {} is not an RFC3339 timestamp with offset (e.g. 2026-12-30T13:00:00Z)",
+                    r(end)
+                ));
+            }
+            None
+        }
+        "release" => {
+            let Some((body, end)) = rest.split_once('@') else {
+                return Some(format!(
+                    "release entry {} is missing its mandatory @RFC3339 end with offset",
+                    r(word)
+                ));
+            };
+            let Some((slug, after_hash)) = body.split_once('#') else {
+                return Some(format!(
+                    "release entry {} is missing its mandatory #TAG",
+                    r(word)
+                ));
+            };
+            if !repo_slug_ok(slug) {
+                return Some(format!("the repository {} is not one owner/repo slug", r(slug)));
+            }
+            let parts: Vec<&str> = after_hash.split(':').collect();
+            if parts.len() != 3 {
+                return Some(format!(
+                    "release entry {} must carry #TAG:commit=<40-hex>:sums=<64-hex>@<RFC3339>",
+                    r(word)
+                ));
+            }
+            let (tag, commit_clause, sums_clause) = (parts[0], parts[1], parts[2]);
+            if !tag_ok(tag) {
+                return Some(format!("the release tag {} is invalid", r(tag)));
+            }
+            let Some(commit) = commit_clause.strip_prefix("commit=") else {
+                return Some(format!(
+                    "release entry {} is missing mandatory :commit=<40-hex>",
+                    r(word)
+                ));
+            };
+            if !lower_hex_len(commit, 40) {
+                return Some(format!(
+                    "the release commit {} is not 40 lowercase hex chars",
+                    r(commit)
+                ));
+            }
+            let Some(sums) = sums_clause.strip_prefix("sums=") else {
+                return Some(format!(
+                    "release entry {} is missing mandatory :sums=<64-hex>",
+                    r(word)
+                ));
+            };
+            if !lower_hex_len(sums, 64) {
+                return Some(format!(
+                    "the release sums {} is not 64 lowercase hex chars",
+                    r(sums)
+                ));
+            }
+            if !rfc3339_with_offset_ok(end) {
+                return Some(format!(
+                    "the end {} is not an RFC3339 timestamp with offset (e.g. 2026-12-30T13:00:00Z)",
+                    r(end)
+                ));
+            }
+            None
+        }
+        _ => Some(format!(
+            "the outward act {} is none of push, release, public",
+            r(act)
+        )),
+    }
+}
+
 pub fn word_error(grammar: &str, word: &str) -> Option<String> {
     match grammar {
         "capword" => capword_why(word),
         "family_lanes" => family_lanes_why(word),
+        "outward_allowed" => outward_allowed_why(word),
         _ => plan_lanes_why(word),
     }
 }

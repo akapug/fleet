@@ -1,8 +1,3 @@
-//! Live `desktop_wake` probe on duty 5's clock: ports gen3's `staging/desktop_wake.py` steady timer-wake
-//! latency and Orca runtime keystroke-echo probes into Rust, scheduled by `bones.desktop_wake.every_s` and
-//! writing `steady_<mmdd>_<hhmm>Z` and `echo_<mmdd>_<hhmm>Z` runs atomically into `bones.goal.stall_receipt_file`
-//! (read by `fleet q stack` `stack_pass/stall.rs` and gen3 `goal.py::stall()`).
-//!
 //! Never blocks `bones-clock` or `bones-look`: each due tick dispatches one bounded worker thread (at most one
 //! in flight at a time, cancelled promptly on drop) and returns immediately. Missing or unreachable Orca runtime
 //! is recorded honestly as `status: "unmeasured"`, `verdict: "UNKNOWN"` with the exact reason — never faked.
@@ -49,7 +44,6 @@ const BUCKETS_MS: [(&str, f64); 5] = [
     ("100.0", 100.0),
 ];
 
-// Gen3 `staging/watch.json` `desktop_stall` bars, carried verbatim in `bars` and used for run verdicts.
 const WAKE_P99_BAR_MS: f64 = 2.0;
 const WAKE_MAX_BAR_MS: f64 = 16.7;
 const APP_PSI_PCT_BAR: f64 = 5.0;
@@ -360,7 +354,6 @@ fn psi_shape(reads: &[PsiSnapshot]) -> Value {
     Value::Object(out)
 }
 
-// -- Timer-wake measurement (gen3 `sample_wakes`, `wake_shape`, `judge`) ---------------------------------------------
 
 fn next_target_ns(mut target: u128, woke: u128, period: u128) -> u128 {
     target = target.saturating_add(period);
@@ -730,13 +723,11 @@ fn run_echo_trips(
     handle: &str,
     s: &DesktopWakeSettings,
     stop: &AtomicBool,
+    created: Instant,
 ) -> Result<EchoOutcome, String> {
     let timeout = safe_duration_secs(s.echo_timeout_s).max(Duration::from_millis(50));
     let gap = safe_duration_secs(s.echo_gap_ms / 1000.0);
-    // The pane's start has its own bounded wait (gen3 settle_s + grace_s), never the per-key bar: a pane host slow to
-    // spawn the pane (the release follow's daemon-reloads, echo_1214_1810Z) is not a slow key.
     let ready_wait = safe_duration_secs(s.echo_ready_s);
-    let created = Instant::now();
     let ready_deadline = created + ready_wait;
     let mut cursor: Option<u64> = None;
     let mut ready = false;
@@ -926,6 +917,7 @@ fn measure_echo(
         let timeout = safe_duration_secs(s.echo_timeout_s).max(Duration::from_millis(50));
         resolve_configured_path(&s.orca_runtime_file, state_root, None).and_then(|meta_path| {
             let mut client = OrcaRuntimeClient::connect(&meta_path, timeout)?;
+            let created_at = Instant::now();
             let created = client.call(
                 "terminal.create",
                 json!({
@@ -942,7 +934,7 @@ fn measure_echo(
                 .filter(|h| !h.is_empty())
                 .ok_or_else(|| "terminal.create returned no handle".to_owned())?
                 .to_owned();
-            let outcome = run_echo_trips(&mut client, &handle, s, stop);
+            let outcome = run_echo_trips(&mut client, &handle, s, stop, created_at);
             let _ = client.call("terminal.close", json!({"terminal": handle}), timeout);
             outcome
         })
@@ -1151,8 +1143,6 @@ pub fn run_probe_once(
 
 // -- Transient app.slice placement launcher & child CLI (`fleetd desktop-wake`) -------------------------------------
 
-/// Gen3-parity transient user service launcher (`staging/desktop_wake.py` `placed_argv`):
-/// runs `<exe> desktop-wake --here ...` in `app.slice` at `Nice=0` via `systemd-run --user`.
 #[derive(Clone, Debug)]
 pub struct PlacedLauncher {
     /// Path or program name of `systemd-run` (default: `"systemd-run"`).

@@ -4,18 +4,9 @@
 //!
 //!  (a) the word names a seat that is Gone (no record), Archived or renamed: it binds no live seat;
 //!  (b) its `--because` rests on a seat that is Gone, Archived or renamed, on a user unit that is not running, or on a
-//!      mechanism (`seats.exemption_mechanisms`: an operator agent, a dispatcher) no running unit or recorded seat carries;
+//!   mechanism (`seats.exemption_mechanisms`: an operator agent, a dispatcher) no running unit or recorded seat carries;
 //!  (c) it has no end (no `--until`, no `:valid_until=`) and is older than `seats.exemption_review_days`, or no ledger row
-//!      says who wrote it or why.
-//!
-//! 12-12 (meta 42539251): a lead seat's stop guard was off for inbox and beacon by 11-17 words set while an operator
-//! agent polled the lead's rows every 30 s. No operator ran after gen5, so the lead could end turns deaf for weeks and
-//! nothing read the words against their reason.
-//!
-//! The same class with the opposite sign is here too: a seat word that carries an end (`<seat>=6:valid_until=<date>`, a
-//! key's `--until` dose over seat words) shows as "lapsed" for `seats.expired_word_lookback_days` after its end passed,
-//! and as "expiring" for `seats.expiring_word_notice_h` before it, with its ledger row (meta e947c9cd: the paid Devin
-//! seat's cap of 6 lapsed 12-10 and held it to 1 lane for 2 days unseen).
+//!   says who wrote it or why.
 //!
 //! The seat doctor (duty 13, `fleet seat doctor`, `fleet doctor`) and the capacity board's seat lines (duty 10) read this
 //! one review; it writes nothing.
@@ -317,10 +308,7 @@ fn words_of(v: &Value) -> BTreeSet<String> {
     v.as_array().into_iter().flatten().filter_map(Value::as_str).map(str::to_owned).collect()
 }
 
-/// The ledger row that introduced each (key, word) still standing, read a line at a time: a row's `change` [old, new]
-/// introduces every word of new not in old and retires every word of old not in new; a refused row changes nothing.
-/// Rows in gen3's shape (`action`, `by`, `because`, a float `until`) and gen5's (`op`, `who`, `why`, an ISO `until`)
-/// both read. An absent ledger is no rows.
+/// The ledger row that introduced each (key, word) still standing, read a line at a time: a row's `change` [old, new] introduces every word of new not in old and retires every word of old not in new; a refused row changes nothing.
 fn setters(ledger: &Path, keys: &BTreeSet<String>) -> Result<BTreeMap<(String, String), SetBy>, String> {
     let mut opts = std::fs::OpenOptions::new();
     opts.read(true);

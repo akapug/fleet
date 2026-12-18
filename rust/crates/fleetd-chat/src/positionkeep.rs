@@ -1,16 +1,3 @@
-//! `fleetd/chatread/positionkeep.py`: the durable copy of every seat's read positions, acks and redaction ledgers, kept
-//! beside the roster's under `<state root>/<chat.durable_dir>/.positions.json` and put back at boot.
-//!
-//! The rooms live in RAM, and so do their `state/cursor`, `state/ack` and `state/redacted` families: the journal carries
-//! the rows, never who read or acked them. A reboot then left every seat with no position and every ask unacked (gen 3,
-//! 11-11: positions minted at zero, two doorbells near 500 rows). The resident keeps the copy ([`Keeper::keep`], a stat
-//! per file and a read per changed file, one write when anything changed), and the front's start puts back each file a
-//! wipe took ([`put_back`]) before the journal restore runs.
-//!
-//! Lifted from gen 3's Rust port (fleet-rebuild rust/crates/fleetd-chat/src/positionkeep.rs) and adapted: serde_json for
-//! gen 3's json module, fleetd-infra's no-follow read, and the families a setting (`chat.positions_keep_families`). The
-//! roster's put-back (gen 3 fleetd/chatread/roster.py `put_back`) sits here beside it: the two copies share one folder
-//! and one boot moment, and roster.rs keeps only the publisher that writes the copy.
 
 use crate::store::ChatStore;
 use fleetd_infra::wait::{Signal, Waiter};
@@ -26,7 +13,6 @@ use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-/// The copy's file name beside the roster's `.roster.json` (gen 3 `positionkeep.NAME`); a protocol name, not a tunable.
 pub const NAME: &str = ".positions.json";
 pub const VERSION: i64 = 1;
 const ADOPTED_STAMP: &str = ".adopted";
@@ -43,11 +29,10 @@ const STAMPS_MIN_REC_LEN: usize = 44;
 const DELTA_NAME: &str = ".positions.delta.jsonl";
 /// Below this base `.positions.json` size, direct snapshot writes are already tiny and no delta sidecar is needed.
 const DELTA_MIN_BASE_BYTES: u64 = 32 * 1024;
-/// Compact `.positions.delta.jsonl` back into `.positions.json` once the delta journal reaches this byte size.
-const DELTA_COMPACT_BYTES: u64 = 1024 * 1024;
-/// Compact `.positions.delta.jsonl` back into `.positions.json` after this many delta passes (10 * 180s = 30 min).
-const DELTA_COMPACT_PASSES: usize = 10;
-/// The setting naming the RAM state families whose files are kept (gen 3 `FAMILIES`: cursor, ack, redacted).
+/// Compact `.positions.delta.jsonl` back into `.positions.json` once the delta journal reaches this byte size (8 MiB).
+const DELTA_COMPACT_BYTES: u64 = 8 * 1024 * 1024;
+/// Compact `.positions.delta.jsonl` back into `.positions.json` after this many delta passes (120 * 180s = 6 h).
+const DELTA_COMPACT_PASSES: usize = 120;
 pub const FAMILIES_KEY: &str = "chat.positions_keep_families";
 
 /// Files at or above this size keep a 64-byte head + 64-byte tail witness so same-inode append growth
@@ -1167,10 +1152,6 @@ pub fn put_back(store: &ChatStore) -> io::Result<BTreeMap<String, usize>> {
     Ok(out)
 }
 
-/// gen 3 roster.py `put_back`: at boot, before any seat is judged, a roster the RAM rooms lost comes back from its durable
-/// copy (`<state root>/<chat.durable_dir>/.roster.json`, which `roster::publish` keeps) -> the number of seat rows put
-/// back, else 0. A roster still in the rooms is the live one and is left alone; a copy that does not read as a roster is an
-/// error, never published as an empty roster. Under the roster lock, the publish's own.
 pub fn put_back_roster(store: &ChatStore) -> io::Result<usize> {
     let dir = store.settings().text("chat.durable_dir");
     if dir.is_empty() {
@@ -1873,5 +1854,67 @@ mod tests {
         let back = put_back(&store).unwrap();
         assert_eq!(back.get("cursor"), Some(&500));
         assert_eq!(fs::read_to_string(cur_dir.join("room-0000.cursor.seat-00")).unwrap(), updated);
+    }
+
+    #[test]
+    fn steady_state_multi_hour_delta_passes_avoid_frequent_full_compactions() {
+        let s = Scratch::new("delta-multi-hour");
+        let chat = s.0.join("chat");
+        let store = ChatStore::new(&chat, &s.0);
+        let cur_dir = chat.join("state/cursor");
+        let ack_dir = chat.join("state/ack");
+        fs::create_dir_all(&cur_dir).unwrap();
+        fs::create_dir_all(&ack_dir).unwrap();
+
+        let pad = "m".repeat(180);
+        for i in 0..800usize {
+            let body = format!("{}\n", serde_json::json!({"v": 2, "off": i, "pad": pad}));
+            fs::write(cur_dir.join(format!("room-{i:04}.cursor.seat-{:02}", i % 16)), body).unwrap();
+        }
+        let ack_line = format!("{}\n", serde_json::json!({"row": "r-0001", "seat": "s1", "state": "done", "pad": "a".repeat(64)}));
+        fs::write(ack_dir.join("ops.jsonl"), ack_line.repeat(512)).unwrap();
+
+        let mut keeper = Keeper::new();
+        assert_eq!(keeper.keep(&store).unwrap(), 801);
+        let durable = durable_path(&store).unwrap();
+        let base_ino = fs::symlink_metadata(&durable).unwrap().ino();
+        let base_size = fs::symlink_metadata(&durable).unwrap().size();
+        assert!(base_size > 200 * 1024, "base must exceed 200 KiB: {base_size}");
+
+        // 25 passes * ~150 changed cursors (~55 KiB/pass => ~1.35 MiB total delta):
+        // must stay incremental in .positions.delta.jsonl without triggering premature full compaction at 10 passes / 1 MiB.
+        let mut keep_wchar = 0u64;
+        for step in 1..=25usize {
+            for j in 0..150usize {
+                let idx = (step * 7 + j) % 800;
+                let body = format!("{}\n", serde_json::json!({"v": 2, "off": 100_000 + step * 1000 + j, "pad": pad}));
+                fs::write(cur_dir.join(format!("room-{idx:04}.cursor.seat-{:02}", idx % 16)), body).unwrap();
+            }
+            let kw0 = thread_write_chars();
+            assert_eq!(keeper.keep(&store).unwrap(), 150);
+            keep_wchar = keep_wchar.saturating_add(thread_write_chars().saturating_sub(kw0));
+            assert_eq!(
+                fs::symlink_metadata(&durable).unwrap().ino(),
+                base_ino,
+                "pass {step} must stay incremental without rewriting base .positions.json"
+            );
+        }
+
+        let delta = delta_path(&durable);
+        let delta_size = fs::symlink_metadata(&delta).unwrap().size();
+        assert!(delta_size > 1024 * 1024, "fixture must exceed legacy 1 MiB cap: {delta_size}");
+        println!(
+            "positionkeep delta proof: base={base_size} B, 25_passes_delta={delta_size} B, keep_wchar={keep_wchar} B ({:.2}% of 25 full rewrites)",
+            (keep_wchar as f64) * 100.0 / ((base_size * 25) as f64)
+        );
+
+        // Verify exact reboot restore across all 25 delta passes.
+        let last_idx = 25 * 7;
+        let last_name = format!("room-{last_idx:04}.cursor.seat-{:02}", last_idx % 16);
+        let expected_last = fs::read_to_string(cur_dir.join(&last_name)).unwrap();
+        fs::remove_dir_all(&chat).unwrap();
+        let back = put_back(&store).unwrap();
+        assert_eq!(back.get("cursor"), Some(&800));
+        assert_eq!(fs::read_to_string(cur_dir.join(&last_name)).unwrap(), expected_last);
     }
 }

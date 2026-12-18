@@ -1,5 +1,3 @@
-//! The keeper's reads of the tree it judges, at one sha (gen3 land/runner.py words, land/pushhook/pushtests.py quiet_of,
-//! land/keeper.py rust_building and rust_reaching): one `git grep` or `cat-file --batch` a question, kept for the sha.
 
 use crate::land::git;
 use fleetd_infra::regex::Regex;
@@ -8,29 +6,19 @@ use std::path::PathBuf;
 use std::sync::OnceLock;
 use std::time::Duration;
 
-/// gen3 land/runner.py GUARDED_FILE: the file whose presence says the tree ships its guarded runner.
 pub const GUARDED_FILE: &str = "tests/__main__.py";
-/// gen3 land/keeper.py TESTS: the root the keeper reads modules under.
 pub const TESTS: &str = "tests";
-/// gen3 land/pushhook/pushtests.py QUIET_NAME.
 pub const QUIET_NAME: &str = "FLEET_TEST_QUIET";
-/// gen3 land/checks/cargodomain.py RUST_BUILD_IMPORT: how a test module imports tests/rustbuild.py.
 const RUST_BUILD_IMPORT: &str = r"(?m)^[ \t]*(?:from[ \t]+tests[ \t]+import[ \t][^\n#]*\brustbuild\b|from[ \t]+tests\.rustbuild[ \t]+import\b|import[ \t]+tests\.rustbuild\b)";
 
 /// What a part's request reads of the tree at the judged sha. An Err is Unread: the request is not made on a guess.
 pub trait TreeRead {
-    /// gen3 land/runner.py words: an operator's words as written, else the tree's guarded runner when it ships one,
-    /// else plain unittest (a tree that does not read answers plain unittest, never a refusal).
     fn runner(&self, configured: &[String]) -> Vec<String>;
-    /// gen3 quiet_of: the `modules` whose source declares FLEET_TEST_QUIET at top level.
     fn quiet(&self, modules: &[String]) -> Result<BTreeSet<String>, String>;
-    /// gen3 rust_building: the `modules` that import tests/rustbuild.py themselves.
     fn rust_building(&self, modules: &[String]) -> Result<BTreeSet<String>, String>;
-    /// gen3 rust_reaching: rust_building's, and every module under the tests root importing one of them, transitively.
     fn rust_reaching(&self, modules: &[String]) -> Result<BTreeSet<String>, String>;
 }
 
-/// gen3 land/checks/select.py module_name: the dotted module of a repo-relative .py path, or None.
 pub fn module_name(path: &str) -> Option<String> {
     let stem = path.strip_suffix(".py")?;
     let mut parts: Vec<&str> = stem.split('/').collect();
@@ -49,8 +37,6 @@ fn escape(s: &str) -> String {
     s.chars().flat_map(|c| if c.is_ascii_alphanumeric() || c == '_' { vec![c] } else { vec!['\\', c] }).collect()
 }
 
-/// gen3 pushtests.declares_quiet: an assignment to FLEET_TEST_QUIET at the module's top level (a line at column 0,
-/// alone or in a chained assignment). Python's ast also skips such a line inside a top-level string, which this does not.
 pub fn declares_quiet(text: &str) -> bool {
     if !text.contains(QUIET_NAME) {
         return false;
@@ -59,7 +45,6 @@ pub fn declares_quiet(text: &str) -> bool {
     re.is_match(text)
 }
 
-/// gen3 imports_module: whether one source line of `path` imports `module` (dotted).
 pub fn imports_module(text: &str, path: &str, module: &str) -> bool {
     let (pkg, leaf) = module.rsplit_once('.').unwrap_or(("", module));
     let (pkg_e, leaf_e, module_e) = (escape(pkg), escape(leaf), escape(module));
@@ -89,7 +74,6 @@ impl GitTree {
         GitTree { top: top.into(), sha: sha.to_owned(), bound, building: OnceLock::new(), reach: OnceLock::new() }
     }
 
-    /// gen3 _grep_at: [(path, line text)] of one `git grep` of the tests root at the sha.
     fn grep(&self, words: &str, fixed: bool, what: &str) -> Result<Vec<(String, String)>, String> {
         let ran = git::run(&self.top, &["grep", "-n", "-I", if fixed { "-F" } else { "-E" }, "-e", words, &self.sha, "--", TESTS], self.bound, &[]);
         if ran.code != 0 && ran.code != 1 {

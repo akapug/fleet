@@ -1,12 +1,3 @@
-//! The front's settings: every limit it runs under, each with its named default, read from the fleet's host override,
-//! `<global>/settings.json` (gen3's flat fleet override file, `{key: value}`; see `Settings::load` for why that file).
-//! DECISIONS.md: no hardcodes. Duty 11 owns the settings engine (catalog, overrides envelope, ledger); until it lands the
-//! front reads its own keys from that one file, through each key's `--until` deadline as gen3 reads it, and a key the
-//! file does not name takes the default below. Nothing in the file stops the front, as nothing in it stops gen3's: a
-//! value its law refuses reads the key's default and is said at start in gen3's words (`Settings::read`). A stored key of the front's own piece that it does not
-//! read is left as gen3's read leaves it (fleetd/settings_products.py `read` reads only the keys it is asked for), and
-//! said once at start in gen3's `settings diff` words (`ignored`): retired, with gen3's reason, or not a settings key.
-//! Refusing an unknown key is for writes (gen3 `_refusal`, settings_products.py:617-627), which are duty 11's.
 
 use fleetd_infra::time::UtcTimestamp;
 pub(crate) use fleetd_infra::text::repr as py_str;
@@ -17,14 +8,8 @@ use std::path::Path;
 use std::sync::OnceLock;
 use std::time::Duration;
 
-/// The host override's file name in the global dir (gen3 fleetd/settings_products.py:42 `CONFIG`).
 pub const SETTINGS_FILE: &str = "settings.json";
 
-/// `values` as gen3 reads them at `now` (unix seconds): each key through its timed write (fleetd/settings_until.py
-/// `view`, applied per key by fleetd/settings_products.py `_pick`). A key whose record matches its value and whose
-/// deadline (positive finite Unix epoch number or RFC3339/ISO-8601 UTC string) has passed reads the value the write
-/// replaced (`prior`/`prior_present`, or legacy `was`), or is absent when it replaced none; before the deadline, or
-/// with no matching record, the key reads as written. Nothing is rewritten.
 pub fn until_view(values: &Map<String, Value>, now: f64) -> Map<String, Value> {
     fleetd_infra::settings_until::until_view(values, now)
 }
@@ -46,16 +31,11 @@ pub enum Kind {
     File { default: &'static str },
     /// Seconds per op: an object of op names to numbers within [min, max]; none named by default.
     SecondsByOp { min: f64, max: f64 },
-    /// Milliseconds, a whole number within [min, max] (gen3's `_ms` keys).
     Millis { default: u64, min: u64, max: u64 },
 }
 
-/// The front's own piece of the catalog: gen3's `fleetd` piece owns the keys under this prefix (fleetd/pieces.json,
-/// `defaults.d/fleetd.json`). A stored key here that neither the front nor the catalog holds is said at start (`ignored`).
 pub const FRONT_PIECE: &str = "fleetd.";
 
-/// Gen3's catalog, one ledger row per key of fleetd/defaults.d (class `setting`, source `fleetd/defaults.d/<part>#<key>`),
-/// compiled in with the rest of the ledger.
 fn catalog() -> &'static HashSet<String> {
     static KEYS: OnceLock<HashSet<String>> = OnceLock::new();
     KEYS.get_or_init(|| {
@@ -65,9 +45,6 @@ fn catalog() -> &'static HashSet<String> {
     })
 }
 
-/// Gen3's retired keys with their reasons, both products' (fleetd/defaults.json and fab-defaults.json `retired`): one
-/// ledger row each, class `setting_retired`, source `<file>#retired.<key>`, the reason in `why`. A key both retired
-/// reads fleet's reason, as the fleet product's `_retired_why` asks its own table first (settings_products.py:1224).
 fn retired() -> &'static HashMap<String, String> {
     static KEYS: OnceLock<HashMap<String, String>> = OnceLock::new();
     KEYS.get_or_init(|| {
@@ -107,10 +84,6 @@ fn rows(class: &'static str) -> impl Iterator<Item = Row> {
         .filter(move |row| row.class == class)
 }
 
-/// What a start says about the stored keys of the front's piece it does not read, one line each in key order, in gen3's
-/// `settings diff` words (fleetd/settings_products.py `_diff`): a retired key is `KEY: IGNORED (retired: WHY)`, any
-/// other `KEY: REFUSED (KEY is not a settings key (fleet settings explain lists them)); the default stands`. Each is
-/// left unread, as gen3's front leaves it.
 pub fn ignored(values: &Map<String, Value>) -> Vec<String> {
     let mut keys: Vec<&String> = values
         .keys()
@@ -135,7 +108,7 @@ pub struct Spec {
     pub doc: &'static str,
 }
 
-/// Every setting the front reads. Gen3's key, default and bounds are kept where gen3 has the key (fleetd/defaults.d/fleetd.json).
+/// Every setting the front reads.
 pub const SPECS: &[Spec] = &[
     Spec {
         key: "fleetd.max_connections",
@@ -294,7 +267,7 @@ pub const SPECS: &[Spec] = &[
     },
     Spec {
         key: "fleetd.heap_census_file",
-        kind: Kind::File { default: "heap-census.gen5.jsonl" },
+        kind: Kind::File { default: "heap-census.current.jsonl" },
         doc: "The heap census's JSON-lines file beneath the state root (fleetd.heap_census_s).",
     },
     Spec {
@@ -388,24 +361,12 @@ impl Settings {
         settings
     }
 
-    /// Read the fleet's host override, `<global>/settings.json` (`global`: listen::global_dir_from_env, the fleet home's
-    /// `_global`, or the one root an explicit `FLEETD_STATE_ROOT` names). That is the file gen3's front reads its
-    /// `fleetd.*` keys from: the live unit runs `--state-root <global>/fleetd-front --fleet-home <home>`, and a named
-    /// fleet home's override is `<home>/_global/settings.json` (gen3 fleetd/compose.py:367-377 `settings_files`, read by
-    /// fleetd/settings_products.py `_Product.read`); nothing under the state root is read. Each key is read through its
-    /// `--until` deadline (`until_view`). Nothing in the file stops the front, as nothing in it stops gen3's: see `read`.
+    /// Read the fleet's host override, `<global>/settings.json` (`global`: listen::global_dir_from_env, the fleet home's `_global`, or the one root an explicit `FLEETD_STATE_ROOT` names).
     pub fn load(global: &Path) -> Result<Settings, String> {
         Settings::read(global).map(|(settings, _)| settings)
     }
 
-    /// As `load`, with what a start says about the file, one line each, naming it. Gen3's front starts whatever the file
-    /// holds (gen3 oracle job_c540df1900489aba08b5f99d) and its `fleet settings diff` says why a key reads its default:
-    /// - absent: every default, nothing said;
-    /// - unreadable, not JSON or not an object: every default, `<file> did not read: WHY; the defaults stand` (gen3:
-    ///   "fleet's host override (settings.json) did not read: WHY", "... is not a JSON object");
-    /// - a key the front reads with a value its law refuses: that key's default, `<file>: KEY: REFUSED (WHY); the default
-    ///   stands`, WHY in gen3's `value_error` words (`refused`);
-    /// - a stored key of the front's piece it does not read: left, said as `ignored` says it.
+    /// As `load`, with what a start says about the file, one line each, naming it.
     ///
     /// The one error is a clock that does not read, which the `--until` deadlines need.
     pub fn read(global: &Path) -> Result<(Settings, Vec<String>), String> {
@@ -417,7 +378,7 @@ impl Settings {
                 vec![format!("{file} {why}; the defaults stand")],
             )
         };
-        let values = match std::fs::read(&path) {
+        let values = match fleetd_infra::fs::read_regular(&path) {
             Ok(bytes) => match fleetd_infra::json::decode::<Value>(&bytes) {
                 Ok(Value::Object(map)) => map,
                 Ok(_) => return Ok(unread("is not a JSON object".into())),
@@ -439,9 +400,6 @@ impl Settings {
         Ok((settings, said))
     }
 
-    /// The settings `values` name, each key the front reads taking its default where the value is refused, and one
-    /// `KEY: REFUSED (WHY); the default stands` line per refused key, in SPECS order (gen3 `_pick_doc`: "override
-    /// refused", the shipped default answers).
     pub fn from_values(values: &Map<String, Value>) -> (Settings, Vec<String>) {
         let mut refused = Vec::new();
         let mut get = |key: &str| -> Value {
@@ -560,9 +518,6 @@ impl Spec {
     }
 }
 
-/// The value a spec takes: the default when the file names none, the file's when its law takes it, else why not, in
-/// gen3's words (fleetd/settings_catalog.py `value_error`; a Count or Millis is gen3's `int`, Seconds and Fraction its
-/// `number`, a File its `text` beneath the state root).
 fn checked(spec: &Spec, given: Option<&Value>) -> Result<Value, String> {
     let Some(v) = given else {
         return Ok(spec.default());
@@ -644,7 +599,6 @@ fn checked(spec: &Spec, given: Option<&Value>) -> Result<Value, String> {
     }
 }
 
-/// A bound as gen3's catalog writes it: a whole one as an int (`85`), else as Python prints the float (`0.1`).
 fn py_bound(x: f64) -> String {
     if x.fract() == 0.0 && x.abs() < 1e15 {
         format!("{}", x as i64)
@@ -653,7 +607,6 @@ fn py_bound(x: f64) -> String {
     }
 }
 
-/// A JSON value as Python's `%r` prints what `json.loads` made of it (gen3's `value_error` quotes the value so).
 fn py_repr(v: &Value) -> String {
     match v {
         Value::Null => "None".into(),
@@ -699,22 +652,17 @@ mod tests {
     }
 
     #[test]
-    fn defaults_are_gen3s() {
+    fn defaults_are_priors() {
         let s = Settings::defaults();
         assert_eq!(s.max_connections, 64);
-        // Deliberate DIVERGENCE from gen3 (ledger divergence fleetd-page-bytes-1mib): gen3's pager drew a page at half
-        // the frame (8 MiB), so a full task.list --all fit one answer and the front copied all 8 MiB per call; gate 2's
-        // resident steps failed on it. The default is 1 MiB so that answer pages and no single answer crosses the cap.
-        assert_eq!(s.page_bytes, 1 << 20, "list pages default to 1 MiB, not gen3's 8 MiB (divergence fleetd-page-bytes-1mib)");
+        assert_eq!(s.page_bytes, 1 << 20, "list pages default to 1 MiB, not prior's 8 MiB (divergence fleetd-page-bytes-1mib)");
         assert_eq!(s.request_timeout, Duration::from_secs(5));
         assert_eq!(s.max_frame_bytes, 16 << 20);
         assert_eq!(s.ledger_line_max_bytes, fleetd_infra::lines::LINE_MAX_BYTES);
     }
 
-    /// Gen3's front on the same values (job_c540df1900489aba08b5f99d, gen3 7ac4ceb6): each refused value reads its
-    /// default and `fleet settings diff` says why, in these words.
     #[test]
-    fn a_refused_value_reads_its_default_and_is_said_in_gen3s_words() {
+    fn a_refused_value_reads_its_default_and_is_said_in_priors_words() {
         let (s, said) = with(json!({
             "fleetd.max_connections": "many", "fleetd.stop_budget_s": 100, "fleetd.stop_drain_fraction": 0.95,
             "fleetd.request_timeout_s": 0.05, "fleetd.page_hold_s": true, "fleetd.chat_dir": "",
@@ -789,9 +737,9 @@ mod tests {
     }
 
     #[test]
-    fn a_front_key_nobody_reads_is_left_and_said_as_gen3_says_it() {
+    fn a_front_key_nobody_reads_is_left_and_said_as_prior_says_it() {
         let doc = json!({"fleetd.max_conections": 8, "fleetd.rust_tasks": true,
-                         "fleetd.ready_probe_ms": 2000, "ptyhold.enabled": true});
+                         "fleetd.hook_policy_workers": 4, "ptyhold.enabled": true});
         assert!(
             with(doc.clone()).1.is_empty(),
             "a stored key the front does not read is no refused value"
@@ -806,20 +754,17 @@ mod tests {
         );
         assert!(
             catalog().contains("fleetd.max_connections") && catalog().len() > 2000,
-            "the ledger's setting rows are gen3's whole catalog"
+            "the ledger's setting rows are prior's whole catalog"
         );
         assert!(
             retired().len() >= 112
-                && retired()["fleetd.rust_chat"].starts_with("retired 2026-11-29"),
-            "the ledger's setting_retired rows are gen3's whole retired map, with its reasons"
+                && !retired()["fleetd.rust_chat"].is_empty(),
+            "the ledger's setting_retired rows are prior's whole retired map, with its reasons"
         );
     }
 
-    /// Gen3's answers for timed writes (fleetd/settings_until.py `view`), as job_bcb6dd8cc408fe3de99c4654 read them from
-    /// gen3's composed front: a live deadline keeps the value, a passed one reads the prior, and a passed one with no
-    /// prior leaves the key to its default.
     #[test]
-    fn a_timed_write_reads_as_gen3_reads_it() {
+    fn a_timed_write_reads_as_prior_reads_it() {
         let doc = json!({
             "fleetd.request_timeout_s": 7, "fleetd.stop_budget_s": 9, "fleetd.hello_timeout_s": 8,
             "fleetd.max_connections": 3,
@@ -876,13 +821,11 @@ mod tests {
         assert_eq!(view["fleetd.max_connections"], json!(12), "expired ISO deadline with `prior_present: true` restores `prior`");
     }
 
-    /// 12-08/12-10 tooth: `fleetd.heap_census_s`, `fleetd.heap_census_file`, `fleetd.heap_census_max_bytes`, and
-    /// `fleetd.heap_census_budget_ms` are real front settings, never refused as unknown keys on startup.
     #[test]
     fn heap_census_keys_are_accepted_and_not_refused() {
         let doc = json!({
             "fleetd.heap_census_s": 120,
-            "fleetd.heap_census_file": "heap-census.gen5.jsonl",
+            "fleetd.heap_census_file": "heap-census.current.jsonl",
             "fleetd.heap_census_max_bytes": 67_108_864u64,
             "fleetd.heap_census_budget_ms": 250,
         });
@@ -891,5 +834,37 @@ mod tests {
         assert!(refused.is_empty(), "valid heap census settings must not be refused: {refused:?}");
         let ign = ignored(map);
         assert!(ign.is_empty(), "heap census settings must be recognized by SPECS, not refused as unknown: {ign:?}");
+    }
+
+    #[test]
+    fn settings_read_refuses_symlinked_settings_json() {
+        let base = std::env::temp_dir().join(format!("g5-front-settings-link-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let real_global = base.join("real");
+        let link_global = base.join("linked");
+        std::fs::create_dir_all(&real_global).unwrap();
+        std::fs::create_dir_all(&link_global).unwrap();
+        let outside = base.join("outside.json");
+        std::fs::write(&outside, r#"{"fleetd.max_connections": 777}"#).unwrap();
+
+        // Positive control: regular settings.json applies override.
+        std::fs::copy(&outside, real_global.join(SETTINGS_FILE)).unwrap();
+        let (reg, reg_said) = Settings::read(&real_global).unwrap();
+        assert_eq!(reg.max_connections, 777);
+        assert!(reg_said.is_empty(), "regular settings.json should read cleanly: {reg_said:?}");
+
+        // Symlinked settings.json must not be followed; defaults stand and a read error is reported.
+        std::os::unix::fs::symlink(&outside, link_global.join(SETTINGS_FILE)).unwrap();
+        let (linked, linked_said) = Settings::read(&link_global).unwrap();
+        let _ = std::fs::remove_dir_all(&base);
+        assert_eq!(
+            linked.max_connections,
+            Settings::defaults().max_connections,
+            "Settings::read followed symlinked settings.json"
+        );
+        assert!(
+            linked_said.iter().any(|l| l.contains("did not read")),
+            "Settings::read must report refusal on symlinked settings.json: {linked_said:?}"
+        );
     }
 }

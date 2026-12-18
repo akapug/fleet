@@ -1,17 +1,14 @@
-//! Gen3 node_maintenance.book_end_notices: the booking end is the durable unit of delivery.
 use super::{now_ms, FabConfig, FabError, FabStore, JobEngine};
 use crate::store::{BookingEndRecord, BookingState, StoreSnapshot};
 use std::collections::{BTreeMap, BTreeSet};
 use serde_json::{json, Value};
 use super::unplaced::provider;
+use crate::placement_health::{booking_key, BOOKED_BY_KEY, IDLE_WARNED_KEY};
 use std::sync::{atomic::{AtomicBool, Ordering}, Arc, Mutex};
 use std::time::Duration;
 
-// The snapshot's booking_ends is append-only. Keep the two auxiliary Gen3 columns
-// beside it in snapshot extras, never inside the holder's original book document.
 pub(crate) fn attempt_key(index: usize) -> String { format!("booking_notice:{index}") }
 
-// Only sites with a delivery route default to planned-end notices. An explicit Gen3 opt-out still wins.
 pub(super) fn planned(config: &FabConfig) -> bool {
     config.extra.get("node.book_end_notice_planned").and_then(Value::as_bool).unwrap_or_else(|| {
         ["node.book_end_notice_argv", "node.reboot_page_argv"].iter()
@@ -73,12 +70,12 @@ impl Policy {
             // The actual ACTIVE deadline includes any delay waiting to drain. advance_bookings handles the end.
             let until = b.expires_ms / 1000;
             if b.state == BookingState::Active && until > now && until - now <= self.warning {
-                add(&b.host, &b.owner, format!("booking {}", b.gen3_id()), until);
+                add(&b.host, &b.owner, format!("booking {}", b.prior_id()), until);
             }
         }
         for h in snap.node_holds.values() {
             // A shared hold lasts to the last holder's deadline, not necessarily this holder's.
-            if let Some(meta) = h.extra.get("gen3_reason").and_then(Value::as_str).and_then(crate::node_lifecycle::parse_maint_metadata) {
+            if let Some(meta) = h.extra.get("prior_reason").and_then(Value::as_str).and_then(crate::node_lifecycle::parse_maint_metadata) {
                 for (id, member) in meta.holders {
                     let who = if member.name.is_empty() { &id } else { &member.name };
                     if let Ok(until) = u64::try_from(member.until) { add(&h.host, who, "maintenance hold".into(), until); }
@@ -88,6 +85,15 @@ impl Policy {
             }
         }
         due
+    }
+
+    /// Each recipient hears it on its own route; delivered when any of them was, else every route's reason.
+    fn deliver_each(&self, to: &[String], text: &str) -> Result<(), String> {
+        let (mut any, mut why) = (false, Vec::new());
+        for who in to {
+            match self.deliver(who, text) { Ok(()) => any = true, Err(e) => why.push(format!("{who}: {e}")) }
+        }
+        if any { Ok(()) } else { Err(why.join("; ")) }
     }
 
     fn deliver(&self, holder: &str, text: &str) -> Result<(), String> {
@@ -106,6 +112,50 @@ impl Policy {
 fn said(t: u64) -> String {
     let day = ["Thu", "Fri", "Sat", "Sun", "Mon", "Tue", "Wed"][(t / 86400 % 7) as usize];
     format!("{day} {:02}:{:02}Z", t / 3600 % 24, t / 60 % 60)
+}
+
+/// A hold_without_work warning not yet delivered: the booking it rides and the names it goes to.
+struct Warning { host: String, book_id: String, to: Vec<String>, text: String }
+
+fn idle_warnings(snap: &StoreSnapshot, policy: &Policy, now: u64) -> Vec<Warning> {
+    if policy.dm.is_empty() && policy.page.is_empty() { return Vec::new(); }
+    snap.bookings.values().filter(|b| !b.extra.contains_key("started")).filter_map(|b| {
+        let w = b.extra.get(IDLE_WARNED_KEY)?;
+        let tried = w.get("notice_at").and_then(Value::as_u64);
+        if w.get("notice").and_then(Value::as_str) != Some("pending") || tried.is_some_and(|at| now.saturating_sub(at) < policy.retry) { return None; }
+        let names = |v: Option<&Value>| v.and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_str)
+            .map(|n| crate::sqlite_store::holder_name(n, &snap.principals)).collect::<Vec<_>>()).unwrap_or_default();
+        let to = names(w.get("to"));
+        let holder = crate::sqlite_store::holder_name(&b.owner, &snap.principals);
+        let by = b.extra.get(BOOKED_BY_KEY).and_then(Value::as_str).map(|n| crate::sqlite_store::holder_name(n, &snap.principals))
+            .filter(|n| *n != holder).map(|n| format!(", booked by {n}")).unwrap_or_default();
+        let release = w.get("release_at").and_then(Value::as_u64).unwrap_or(now);
+        let book_id = booking_key(b);
+        let text = format!("fab booking {book_id} of {} (holder {holder}{by}) shows no work on {}: fab releases it at its first placement-health sweep from {}. Work outside fab keeps it: fab book {} started",
+            b.host, b.host, said(release), b.host);
+        (!to.is_empty()).then(|| Warning { host: b.host.clone(), book_id, to, text })
+    }).collect()
+}
+
+fn deliver_warning(store: &Mutex<Box<dyn FabStore>>, policy: &Policy, w: &Warning) -> Result<(), FabError> {
+    let now = now_ms() / 1000;
+    let sent = policy.deliver_each(&w.to, &w.text);
+    let mut guard = store.lock().map_err(|_| FabError::internal("booking notice store lock poisoned"))?;
+    let Some(mark) = guard.snapshot_mut().bookings.get_mut(&w.host).filter(|b| booking_key(b) == w.book_id)
+        .and_then(|b| b.extra.get_mut(IDLE_WARNED_KEY)).and_then(Value::as_object_mut) else { return Ok(()) };
+    let at = mark.get("at").and_then(Value::as_u64).unwrap_or(now);
+    let (state, note) = match sent {
+        Ok(()) => ("sent", None),
+        Err(err) if now.saturating_sub(at) >= policy.give_up => {
+            eprintln!("fabd: hold_without_work warning UNDELIVERED ({err}): {}", w.text);
+            ("undelivered", Some(err.chars().take(200).collect::<String>()))
+        }
+        Err(err) => ("pending", Some(format!("tried: {}", err.chars().take(190).collect::<String>()))),
+    };
+    mark.insert("notice".to_owned(), json!(state));
+    mark.insert("notice_at".to_owned(), json!(now));
+    mark.insert("notice_note".to_owned(), json!(note));
+    guard.commit()
 }
 
 fn notice_text(row: &BookingEndRecord) -> String {
@@ -143,11 +193,11 @@ impl JobEngine {
         let busy = Busy(Arc::clone(&self.booking_notice_busy));
         let policy = Policy::from_config(&self.config);
         let now = now_ms() / 1000;
-        let (due, mut windows) = {
+        let (due, mut windows, warnings) = {
             let Ok(store) = self.lock_store() else { return };
             let snap = store.snapshot();
             let ends: Vec<_> = (0..snap.booking_ends.len()).filter(|&i| policy.due(snap, i, now)).collect();
-            (ends, policy.expiries(snap, now))
+            (ends, policy.expiries(snap, now), idle_warnings(snap, &policy, now))
         };
         let attempts = Arc::clone(&self.expiry_notices);
         {
@@ -155,11 +205,15 @@ impl JobEngine {
             sent.retain(|key, _| windows.contains(key));
             windows.retain(|key| sent.get(key).is_none_or(|retry| retry.is_some_and(|at| at <= now)));
         }
-        if due.is_empty() && windows.is_empty() { return; }
+        if due.is_empty() && windows.is_empty() && warnings.is_empty() { return; }
         let store = Arc::clone(&self.store);
         let draining = Arc::clone(&self.draining);
         let started = std::thread::Builder::new().name("fabd-book-end".into()).spawn(move || {
             let _busy = busy;
+            for w in &warnings {
+                if draining.load(Ordering::Acquire) { return; }
+                if let Err(err) = deliver_warning(&store, &policy, w) { eprintln!("fabd: cannot record hold_without_work warning: {err}"); }
+            }
             for key in windows {
                 if draining.load(Ordering::Acquire) { return; }
                 // A previous provider may have blocked across a renewal, release or deadline.
@@ -189,24 +243,33 @@ impl JobEngine {
     }
 }
 
+/// A booking end goes to its holder; one placement_health released also goes to the caller who made it, when another.
+fn end_recipients(row: &BookingEndRecord, principals: &BTreeMap<String, crate::store::Principal>) -> Vec<String> {
+    let mut to = vec![row.holder.clone()];
+    if row.rule == "hold_without_work" {
+        if let Some(by) = row.book.get(BOOKED_BY_KEY).and_then(Value::as_str).map(|n| crate::sqlite_store::holder_name(n, principals)).filter(|n| *n != row.holder) {
+            to.push(by);
+        }
+    }
+    to
+}
+
 fn deliver_one(store: &Mutex<Box<dyn FabStore>>, policy: &Policy, i: usize) -> Result<(), FabError> {
     let lock = || store.lock().map_err(|_| FabError::internal("booking notice store lock poisoned"));
     let now = now_ms() / 1000;
-    let (row, tried) = {
+    let (row, tried, principals) = {
         let guard = lock()?;
         let snap = guard.snapshot();
         if !policy.due(snap, i, now) { return Ok(()); }
         let mut row = snap.booking_ends[i].clone();
         row.holder = crate::sqlite_store::holder_name(&row.holder, &snap.principals);
         row.by = crate::sqlite_store::holder_name(&row.by, &snap.principals);
-        (row, snap.extra.contains_key(&attempt_key(i)))
+        (row, snap.extra.contains_key(&attempt_key(i)), snap.principals.clone())
     };
     let text = notice_text(&row);
-    // An end nobody tried within the give-up age is history, not news: gen5 wrote these rows before it had this
-    // deliverer, and its first start must not post days of them. One already tried keeps gen3's last try.
     let sent = if !tried && policy.give_up > 0 && now.saturating_sub(row.ended_at) >= policy.give_up {
         Err("never tried within node.book_end_notice_give_up_s".to_owned())
-    } else { policy.deliver(&row.holder, &text) };
+    } else { policy.deliver_each(&end_recipients(&row, &principals), &text) };
     let (state, note) = match sent {
         Ok(()) => ("sent", None),
         Err(err) if now.saturating_sub(row.ended_at) >= policy.give_up => {

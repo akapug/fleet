@@ -1,8 +1,3 @@
-//! The converge meld (gen3 fleetd/chatread/parts/converge.py): a seed stamped `converge=on` (the default) or
-//! `converge=blind:Ns`, whose rows carry typed CONTEST lines and, in a blind one, sealed takes until one REVEAL.
-//!
-//! Provenance: gen4's rust/crates/fleetd-chat/src/converge.rs at gen3 dd698074 (ledger gen4_rs row: keep_whole), on
-//! serde_json. The reveal timer (`look`), the reveal's ROUND PACK (roundpack.py) and the metrics are not ported here.
 
 use super::meeting;
 use serde_json::{Map, Value};

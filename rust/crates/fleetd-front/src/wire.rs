@@ -1,6 +1,4 @@
 //! The frame (client/PROTOCOL.md "Framing"): a big-endian u32 length, then that many bytes of one UTF-8 JSON object.
-//! A connection carries a hello, its ack, one request and one answer, in that order; bytes past a frame before the next
-//! phase is armed are pipelining and end the connection, as gen3's server ends it (fleetd/server.py `_Connection`).
 
 use serde::de::{self, Deserialize, Deserializer, MapAccess, SeqAccess, Visitor};
 use serde_json::{Map, Value};
@@ -114,13 +112,14 @@ fn read_by(stream: &mut UnixStream, buf: &mut [u8], until: Option<Instant>) -> R
     Ok(())
 }
 
-/// Whether the caller already sent more: bytes waiting (pipelining) or an EOF (a caller that left, whose answer
-/// nobody would read; gen3 cancels it the same way). A byte read here is never given back: either one ends the call.
-fn pending(stream: &mut UnixStream) -> Result<bool, FrameError> {
-    stream.set_nonblocking(true).map_err(FrameError::Io)?;
+fn pending_on<R: Read>(stream: &mut R) -> Result<bool, FrameError> {
     let mut one = [0u8; 1];
-    let seen = stream.read(&mut one);
-    stream.set_nonblocking(false).map_err(FrameError::Io)?;
+    let seen = loop {
+        match stream.read(&mut one) {
+            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+            other => break other,
+        }
+    };
     match seen {
         Ok(0) => Err(FrameError::Closed),
         Ok(_) => Ok(true),
@@ -132,12 +131,18 @@ fn pending(stream: &mut UnixStream) -> Result<bool, FrameError> {
     }
 }
 
+fn pending(stream: &mut UnixStream) -> Result<bool, FrameError> {
+    stream.set_nonblocking(true).map_err(FrameError::Io)?;
+    let seen = pending_on(stream);
+    stream.set_nonblocking(false).map_err(FrameError::Io)?;
+    seen
+}
+
 /// An answer too big for the bound: its size, so the refusal can say it.
 #[derive(Debug)]
 pub struct TooLarge(pub usize);
 
-/// Encode an answer, or say how big it was when it passes `max`. Data a duty wrote as JSON text
-/// (`fleetd_infra::duty::raw_data`) goes out as that text, byte for byte, as gen3 writes its `{"ok": true, "data": ...}`.
+/// Encode an answer, or say how big it was when it passes `max`.
 pub fn encode(answer: &Value, max: usize) -> Result<Vec<u8>, TooLarge> {
     let raw = (answer.get("ok") == Some(&Value::Bool(true)))
         .then(|| answer.get("data").and_then(fleetd_infra::duty::raw_text))
@@ -164,9 +169,6 @@ pub fn write_frame(stream: &mut UnixStream, body: &[u8], patience: Duration) -> 
     stream.flush()
 }
 
-/// A JSON value whose every object has distinct keys: gen3 refuses a duplicate (fleetd/server.py `_object`), and
-/// serde_json's map keeps the last one silently, so this decodes through a visitor that refuses it. Numbers stay
-/// finite: serde_json has no NaN or Infinity token to read.
 pub struct Strict(pub Value);
 
 impl<'de> Deserialize<'de> for Strict {
@@ -281,5 +283,34 @@ mod hardening_tests {
             .expect("Duration::MAX patience must not panic");
         assert_eq!(got.get("a"), Some(&Value::from(1)));
         drop(tx);
+    }
+
+    struct EintrOncePending {
+        interrupted: bool,
+        after: Option<u8>,
+    }
+
+    impl Read for EintrOncePending {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            if !self.interrupted {
+                self.interrupted = true;
+                return Err(std::io::Error::from(ErrorKind::Interrupted));
+            }
+            match self.after.take() {
+                Some(b) => {
+                    buf[0] = b;
+                    Ok(1)
+                }
+                None => Err(std::io::Error::from(ErrorKind::WouldBlock)),
+            }
+        }
+    }
+
+    #[test]
+    fn pending_retries_eintr_before_wouldblock_and_byte() {
+        let mut quiet = EintrOncePending { interrupted: false, after: None };
+        assert!(!pending_on(&mut quiet).expect("pending must retry EINTR before WouldBlock"));
+        let mut ready = EintrOncePending { interrupted: false, after: Some(b'x') };
+        assert!(pending_on(&mut ready).expect("pending must retry EINTR before data"));
     }
 }

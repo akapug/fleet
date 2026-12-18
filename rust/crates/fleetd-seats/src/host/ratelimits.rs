@@ -1,6 +1,3 @@
-//! The pane host's live rate-limit state and the Claude logins it keeps (gen3 fleetd/seats/hosts/__init__.py
-//! `rate_limits`/`kept_copies` over orca.py `rate_limits`, `account_login`, `kept_copies`).
-//!
 //! `rate_limits` asks every registered adapter that supplies the slot ([`PaneHost::rate_limits`]), in adapter order, and
 //! answers the first reading; a host that keeps no rate-limit state (headless, tmux) is skipped, and none reporting is a
 //! refusal, never an empty reading. Each Claude account row of the answer gains `login` ([`account_login`]): what its
@@ -79,9 +76,7 @@ pub(crate) fn census() -> Vec<fleetd_infra::heap::Reading> {
     }
 }
 
-/// The identity file a pane host writes into an account home (gen3 orca.py `ACCOUNT_JSON`), read before `.claude.json`.
 pub const ACCOUNT_JSON: &str = "oauth-account.json";
-/// A Claude config's own file, whose `oauthAccount` block names its login (gen3 credhomes `CLAUDE_JSON`).
 pub const CLAUDE_JSON: &str = ".claude.json";
 /// The Claude login file beside an account home's identity file; only its plan word and expiry field are read.
 pub const LOGIN_JSON: &str = ".credentials.json";
@@ -130,9 +125,6 @@ pub fn with_logins(mut reply: Value) -> Value {
     reply
 }
 
-/// One Claude account a pane host manages, as its `account list` names it (gen3 orca.py `Orca.accounts`). `email` is the
-/// address the account home's OWN files name, the host's label only when the home names none (11-21: the host listed a
-/// profile as cto@ whose login had become another account's); `home` is the config dir the host names for it.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ClaudeAccount {
     pub id: String,
@@ -151,13 +143,11 @@ pub fn claude_accounts(reply: &Value) -> Vec<ClaudeAccount> {
     }).collect()
 }
 
-/// JSON from one plain regular file, never through a symlink, or None (gen3 credhomes `read_plain`).
 fn read_plain(path: &Path) -> Option<Value> {
     let (bytes, _) = fleetd_infra::fs::read_no_follow(path, FILE_MAX_BYTES, false).ok()?;
     serde_json::from_slice(&bytes).ok()
 }
 
-/// A normalized login address, or None for anything that is not one (gen3 credhomes `clean_email`).
 pub fn clean_email(value: &Value) -> Option<String> {
     let email = value.as_str()?.trim().to_lowercase();
     let (local, domain) = email.split_once('@')?;
@@ -209,8 +199,7 @@ fn read_identity_file(path: &Path, nested: bool) -> IdentityValue {
     result
 }
 
-/// (address, identity block) a config dir's own identity file names: the host's `oauth-account.json` first (the document
-/// itself), then `.claude.json` (its `oauthAccount`). gen3 usageread `_identity`.
+/// (address, identity block) a config dir's own identity file names: the host's `oauth-account.json` first (the document itself), then `.claude.json` (its `oauthAccount`).
 pub fn identity(config: &Path) -> Option<(String, Map<String, Value>)> {
     for (name, nested) in [(ACCOUNT_JSON, false), (CLAUDE_JSON, true)] {
         if let Some(found) = read_identity_file(&config.join(name), nested) {
@@ -227,10 +216,6 @@ pub fn expiry_epoch_s(seconds: f64) -> Option<f64> {
     (946_684_800.0..4_102_444_800.0).contains(&seconds).then_some(seconds)
 }
 
-/// {email, plan, tokenPlan, stale, expires_at} for one Claude account home, or None when it names no login (gen3 orca.py
-/// `account_login`). `stale` is true when the identity file's plan and the login file's plan disagree: the identity file
-/// is rewritten some time AFTER a new login, so such a home names no account yet. `expires_at` is the `expiresAt` FIELD
-/// alone (epoch milliseconds over 1000); the token's value is never read out of the document.
 pub fn account_login(config: &Path) -> Option<Value> {
     let (email, block) = identity(config)?;
     let kind = block.get("organizationType").and_then(Value::as_str).unwrap_or_default().to_lowercase();

@@ -1,20 +1,20 @@
 //! Shared primitives for Fleet's Rust crates. Protocol and policy stay with callers.
 //!
 //! Unsafe code is denied everywhere here. The exceptions are OS interfaces std does not wrap, such as `account`'s
-//! passwd lookup, peer's SO_PEERCRED, `signals`' sigmask and sigwait, `wait`'s inotify, pidfd, eventfd and poll, and
-//! `netlink`'s netlink socket (rtnetlink and the process events connector).
+//! passwd lookup, peer's SO_PEERCRED / getpeereid + LOCAL_PEERPID, `signals`' sigmask and sigwait, `wait`'s inotify,
+//! pidfd, eventfd and poll, and `netlink`'s netlink socket (rtnetlink and the process events connector).
 //! Each is allowed alone, on its own function or statement, and says why it is sound.
 
 #![deny(unsafe_code)]
 
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 pub mod accept;
 pub mod alloc;
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 pub mod account;
 pub mod argv;
 pub mod attribution;
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 pub mod checkpoint;
 pub mod child;
 pub mod claimsbook;
@@ -23,22 +23,22 @@ pub mod crypto;
 pub mod duty;
 pub mod fabhome;
 /// A stat-keyed cache of whole and tail file reads: an unchanged file's second read moves 0 bytes.
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 pub mod filecache;
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 pub mod frame;
+pub mod friction;
 pub mod fs;
 pub mod glob;
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 pub mod heap;
 pub mod http;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub mod isolation;
 pub mod json;
-/// gen3 fleetd/ledgerfile.py: one append-only, chain-sealed JSONL ledger (moved from fleetd-tasks, which re-exports it).
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 pub mod ledger;
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 pub mod ledger_resume;
 pub mod lines;
 #[cfg(test)]
@@ -48,53 +48,61 @@ mod teeth;
 #[path = "../tests/support/file_open.rs"]
 #[doc(hidden)]
 pub mod test_file_open;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub mod managed_process;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub mod netlink;
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
+pub mod notary_chain;
+#[cfg(unix)]
 pub mod notary_receipt;
 pub mod ownerwords;
 pub mod panetyped;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub mod proc;
 pub mod proc_events;
 pub mod pyjson;
 pub mod regex;
 pub mod revlist_cache;
 pub mod routeread;
+pub mod scoped_env;
 pub mod seat_exemption;
 pub mod seat_name;
 pub mod session_gate;
+pub mod settings_keyed;
 pub mod settings_until;
 pub mod shell;
 pub mod slhdsa;
 pub mod text;
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 pub mod signals;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub mod sockdiag;
 pub mod stalled_lanes;
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 pub mod tail;
 pub mod time;
 pub mod transcript;
 pub mod unit_census;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub mod wait;
 
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 pub mod peer {
     //! Kernel transport provenance, separate from signed seat authentication.
-    //! Gen3 reference at b0f0e5a84707: `rust/crates/fleetd-core/src/auth.rs`
-    //! and `fleetd/server.py`.
 
     use std::io;
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     use std::mem::size_of;
-    use std::os::fd::{AsFd, AsRawFd, BorrowedFd};
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    use std::os::fd::AsRawFd;
+    use std::os::fd::{AsFd, BorrowedFd};
     use std::os::unix::net::UnixStream;
 
+    #[cfg(target_os = "linux")]
     const UCRED_LEN: libc::socklen_t = size_of::<libc::ucred>() as libc::socklen_t;
+    #[cfg(target_os = "macos")]
+    const PEERPID_LEN: libc::socklen_t = size_of::<libc::pid_t>() as libc::socklen_t;
 
     /// Credentials captured by the kernel when this connection was established.
     #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -128,12 +136,14 @@ pub mod peer {
         unsafe { libc::geteuid() }
     }
 
-    /// Read SO_PEERCRED on a connected Unix stream. An error or incomplete
-    /// record yields no credentials; callers must not substitute an identity.
+    /// Read kernel peer credentials on a connected Unix stream (`SO_PEERCRED` on Linux,
+    /// `getpeereid` + `LOCAL_PEERPID` on macOS). An error or incomplete record yields no
+    /// credentials; callers must not substitute an identity.
     pub fn peer_credentials(stream: &UnixStream) -> io::Result<PeerCredentials> {
         read_peer_credentials(stream.as_fd())
     }
 
+    #[cfg(target_os = "linux")]
     #[allow(unsafe_code)]
     fn read_peer_credentials(fd: BorrowedFd<'_>) -> io::Result<PeerCredentials> {
         let mut cred = libc::ucred {
@@ -159,6 +169,7 @@ pub mod peer {
         checked_credentials(cred, len)
     }
 
+    #[cfg(target_os = "linux")]
     fn checked_credentials(cred: libc::ucred, len: libc::socklen_t) -> io::Result<PeerCredentials> {
         if len != UCRED_LEN {
             return Err(io::Error::new(
@@ -172,6 +183,65 @@ pub mod peer {
         })
     }
 
+    #[cfg(target_os = "macos")]
+    #[allow(unsafe_code)]
+    fn read_peer_credentials(fd: BorrowedFd<'_>) -> io::Result<PeerCredentials> {
+        let mut uid: libc::uid_t = 0;
+        let mut gid: libc::gid_t = 0;
+        // SAFETY: the borrow keeps the descriptor open, and both output pointers refer to live
+        // writable locals for the duration of the call.
+        let rc = unsafe { libc::getpeereid(fd.as_raw_fd(), &mut uid, &mut gid) };
+        if rc != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let mut pid: libc::pid_t = 0;
+        let mut len = PEERPID_LEN;
+        // SAFETY: the borrow keeps the descriptor open. Both pointers are valid for the duration
+        // of the call, and len is the exact size of pid.
+        let rc = unsafe {
+            libc::getsockopt(
+                fd.as_raw_fd(),
+                libc::SOL_LOCAL,
+                libc::LOCAL_PEERPID,
+                (&mut pid as *mut libc::pid_t).cast(),
+                &mut len,
+            )
+        };
+        if rc != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        checked_macos_credentials(pid, uid, len)
+    }
+
+    #[cfg(target_os = "macos")]
+    fn checked_macos_credentials(
+        pid: libc::pid_t,
+        uid: libc::uid_t,
+        len: libc::socklen_t,
+    ) -> io::Result<PeerCredentials> {
+        if len != PEERPID_LEN {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "unexpected LOCAL_PEERPID record size",
+            ));
+        }
+        if pid <= 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "unexpected LOCAL_PEERPID value",
+            ));
+        }
+        Ok(PeerCredentials { pid, uid })
+    }
+
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    fn read_peer_credentials(_fd: BorrowedFd<'_>) -> io::Result<PeerCredentials> {
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "peer credentials unsupported on this unix target",
+        ))
+    }
+
     #[cfg(test)]
     mod tests {
         use super::*;
@@ -179,25 +249,30 @@ pub mod peer {
         #[test]
         fn connected_stream_reports_kernel_pid_and_effective_uid() {
             let (left, right) = UnixStream::pair().unwrap();
-            let status = std::fs::read_to_string("/proc/self/status").unwrap();
-            let effective_uid: libc::uid_t = status
-                .lines()
-                .find_map(|line| line.strip_prefix("Uid:"))
-                .unwrap()
-                .split_whitespace()
-                .nth(1)
-                .unwrap()
-                .parse()
-                .unwrap();
+            let expected_uid = effective_uid();
+            #[cfg(target_os = "linux")]
+            {
+                let status = std::fs::read_to_string("/proc/self/status").unwrap();
+                let proc_uid: libc::uid_t = status
+                    .lines()
+                    .find_map(|line| line.strip_prefix("Uid:"))
+                    .unwrap()
+                    .split_whitespace()
+                    .nth(1)
+                    .unwrap()
+                    .parse()
+                    .unwrap();
+                assert_eq!(expected_uid, proc_uid);
+            }
             for stream in [&left, &right] {
                 let credentials = peer_credentials(stream).unwrap();
                 assert_eq!(credentials.pid(), std::process::id() as libc::pid_t);
-                assert_eq!(credentials.uid(), effective_uid);
+                assert_eq!(credentials.uid(), expected_uid);
                 assert!(credentials.is_same_user());
             }
             let different_user = PeerCredentials {
                 pid: 0,
-                uid: effective_uid.wrapping_add(1),
+                uid: expected_uid.wrapping_add(1),
             };
             assert!(!different_user.is_same_user());
         }
@@ -209,6 +284,7 @@ pub mod peer {
             assert_eq!(error.raw_os_error(), Some(libc::ENOTSOCK));
         }
 
+        #[cfg(target_os = "linux")]
         #[test]
         fn rejects_short_or_wrong_sized_kernel_record() {
             for len in [0, UCRED_LEN - 1, UCRED_LEN + 1] {
@@ -222,6 +298,28 @@ pub mod peer {
                     io::ErrorKind::InvalidData
                 );
             }
+        }
+
+        #[cfg(target_os = "macos")]
+        #[test]
+        fn rejects_short_wrong_sized_or_non_positive_peer_pid() {
+            for len in [0, PEERPID_LEN - 1, PEERPID_LEN + 1] {
+                assert_eq!(
+                    checked_macos_credentials(1, 501, len).unwrap_err().kind(),
+                    io::ErrorKind::InvalidData
+                );
+            }
+            for pid in [0, -1] {
+                assert_eq!(
+                    checked_macos_credentials(pid, 501, PEERPID_LEN)
+                        .unwrap_err()
+                        .kind(),
+                    io::ErrorKind::InvalidData
+                );
+            }
+            let ok = checked_macos_credentials(42, 501, PEERPID_LEN).unwrap();
+            assert_eq!(ok.pid(), 42);
+            assert_eq!(ok.uid(), 501);
         }
     }
 }

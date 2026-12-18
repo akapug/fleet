@@ -1,15 +1,6 @@
-//! Duty 2: seats, identity, sessions/fold — the gen5 `fleetd-seats` crate.
-//!
-//! The cut, the per-module budgets and the behaviour checks are in `duties/02-seats/MAP.md`
-//! (`lane/duty2-seats-map`, section 4); the ground rules are `PLAN.md` and `DECISIONS.md`.
-//! The crate budget is `checks/budgets.json` (duty 2, 25,000 normalized lines).
-//!
 //! One crate, one owner. Each module below owns one duty and nothing beside it; a later lane lands a
 //! module on top of this spine without reshaping it. The shared vocabulary every module uses —
 //! [`Error`], [`Fact`] / [`Facts`], [`SeatRecord`] — lives here so the modules agree on one shape.
-//!
-//! `state` is implemented in this slice. Every other module is declared with its behaviour and its
-//! budget and marked `slice 2`: its lane builds it, this spine does not stub it with fake success.
 
 #![forbid(unsafe_code)]
 
@@ -75,6 +66,7 @@ pub mod rehome;
 pub mod rename;
 pub mod seatevents;
 pub mod seatmem;
+pub mod seatwords;
 pub mod seathooks;
 pub mod reservepark;
 pub mod restlive;
@@ -82,6 +74,7 @@ pub mod seatvalue;
 pub mod seed;
 pub mod session_cli;
 pub mod sessions;
+pub mod sessions_catalog;
 pub mod mcp;
 pub mod mcpuse;
 pub mod memoryproj;
@@ -104,8 +97,8 @@ pub mod wallfront;
 pub mod wallpark;
 pub mod wallparksrc;
 pub mod wallturn;
-pub mod seatwords;
 pub mod fleet;
+pub mod fleetdrain;
 pub mod who;
 pub mod working;
 
@@ -175,12 +168,6 @@ impl fmt::Display for Error {
 impl std::error::Error for Error {}
 
 /// One measured fact: read to a value, or not read at all.
-///
-/// `Unknown` is the whole point: an instrument that did not answer says so, and the rule treats it
-/// as unresolved — never as a `false` or an empty string. `Word` carries a measured word (`"running"`,
-/// `"mid"`, `"kept"`, …); `Bool` a measured boolean. The state rule reads truthiness and identity
-/// off these exactly as gen3's `state.py` reads its Python values (where `"Unknown"` is a truthy
-/// string), so the port matches behaviour, not intent.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Fact {
     /// No instrument read this fact.
@@ -203,11 +190,6 @@ impl Fact {
     }
 
     /// Python truthiness of the fact's value, as `state.py` reads it.
-    ///
-    /// `Unknown` stands for the string `"Unknown"`, which is non-empty and therefore truthy. This is
-    /// deliberate: gen3's rule tests `if facts.frozen:` / `if facts.coordinator:` *before* it tests
-    /// each fact for `UNKNOWN`, so an unread freeze or coordinator reads as held (Frozen / Unattended).
-    /// The port keeps that behaviour; a reader that "fixed" it would drift from the judge.
     pub fn truthy(&self) -> bool {
         match self {
             Fact::Unknown => true,
@@ -258,12 +240,6 @@ impl From<String> for Fact {
 
 /// A seat record: the typed core of `<state>/seats/<seat>.json`, plus every field this crate does not
 /// model carried through unchanged.
-///
-/// UNKNOWN FIELDS ROUND-TRIP. gen5 reads and rewrites gen3's records at cutover, and a field the
-/// struct does not name (a `boot_id`, an `onboarding_proof`, a field a later gen3 wrote) must survive
-/// the read/write unchanged — dropping it is data loss, and dropping an `attest_*` field breaks a
-/// signed chain (DECISIONS.md "Unknown fields round-trip"). `rest` is that flattened remainder; the
-/// proof is `tests/roundtrip_unknown.rs`, not this comment.
 #[derive(Debug, Clone, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct SeatRecord {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -312,8 +288,6 @@ pub struct SeatRecord {
 }
 
 impl SeatRecord {
-    /// Read a record from its on-disk bytes at the real gen3 shape, unknown fields into [`rest`].
-    ///
     /// Uses `fleetd-infra`'s typed JSON (the base crate owns JSON); a decode failure is
     /// [`Error::Unreadable`], never an empty record — an unreadable record is not an absent one.
     ///
@@ -337,7 +311,6 @@ mod tests {
 
     #[test]
     fn unknown_is_truthy_like_the_python_sentinel() {
-        // gen3 tests `if facts.frozen:` before `== UNKNOWN`, so an unread fact reads as held.
         assert!(Fact::Unknown.truthy());
         assert!(!Fact::Bool(false).truthy());
         assert!(Fact::Bool(true).truthy());

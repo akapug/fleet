@@ -1,6 +1,3 @@
-//! Carry recovery reports and primary failures across resource handoffs (`fabd/failures.py`).
-//!
-//! Gen3 source: `fabd/failures.py` at `4eb323f0e9` (100 lines).
 
 use std::fmt;
 

@@ -1,10 +1,4 @@
-//! `fleetd fab-alarm --kind queue [--settings PATH] [--dry-run]`: the fab queue alarm, a one-shot site reader over the
-//! fab client's `capacity --json`, `status --json --limit 0` and `job get`, paging a chat room through `fleet chat
-//! post`. It ports `fab/bin/fab-queue-alarm-native.py` (the fab-queue-alarm-native timer, every 2 min)
-//! whole (task/13713): the same settings file, the same state file, the same pages, keys, CLEARED lines, UNKNOWN streaks
-//! and exit codes, so the timer's ExecStart moves from `python3 -I .../fab-queue-alarm-native.py` to this verb with no
-//! page repeated or lost at the switch. tests/fab_alarm_parity.rs holds every pass of
-//! tests/fixtures/fab_alarm/scenarios.json to the Python's own output (tests/fixtures/fab_alarm/oracle.py).
+//! `fleetd fab-alarm --kind queue [--settings PATH] [--dry-run]`: the fab queue alarm, a one-shot site reader over the fab client's `capacity --json`, `status --json --limit 0` and `job get`, paging a chat room through `fleet chat post`.
 //!
 //! The judgement the Python asked of `fleetd fab-eval stack` (the queue age and its reading) is the same function here,
 //! called in process (crate::fab_eval::eval_stack). The overflow kind is not ported: no unit runs it, and the routing page
@@ -15,23 +9,29 @@
 #[path = "fab_alarm_defaults.rs"]
 mod defaults;
 
-use defaults::{FAB_CLIENT_ENV, FLEET_CLI_ENV, GEN5_RELEASE_ENV, NODE_ASLEEP_DEFAULT, PUSH_KEY_FILE_ENV};
+use defaults::{FAB_CLIENT_ENV, FLEET_CLI_ENV, CURRENT_RELEASE_ENV, NODE_ASLEEP_DEFAULT, PUSH_KEY_FILE_ENV};
 use fleetd_infra::pyjson::{dumps_value, float_repr};
 use serde_json::{json, Map, Value};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 pub const USAGE: &str = "usage: fleetd fab-alarm --kind queue [--settings PATH] [--dry-run]
   One pass of the fab queue alarm (fab-queue-alarm-native timer): reads the fab client, pages the settings' room
   through fleet chat post, keeps its receipts in the settings' state_file. --dry-run reads only: no state, no post.
-  exit 0 clear, 1 alarm, 2 UNKNOWN or undelivered";
+  exit 0 clear (or some nodes' probes UNKNOWN, named in the answer), 1 alarm, 2 UNKNOWN or undelivered";
 
 /// The page heading and the stderr name the Python used: a reader that greps either keeps reading them.
 const HEAD: &str = "FAB ALARM (native site reader):";
 const NAME: &str = "fab-queue-alarm-native";
 
 const GATE_PREFIX: &str = "gate-blocked:";
+/// A land ticket waiting past land.ticket_age_page_s: `ticket-age:<ticket id>`, paged once per stretch.
+const TICKET_AGE_PREFIX: &str = "ticket-age:";
+/// The land queue or the ticket-age bar did not read: the leg's posted pages are retained, never cleared.
+const TICKET_AGE_UNREAD: &str = "ticket-age-unread";
+/// The fab setting the ticket-age leg pages past (the shipped fab catalog holds its default and its doc).
+const TICKET_AGE_SETTING: &str = "land.ticket_age_page_s";
 const FAST_IDLE_PREFIX: &str = "fast-idle:";
 const UNPARSED_KEY: &str = "unparsed-refusal";
 const FINAL_STATES: [&str; 3] = ["SUCCEEDED", "FAILED", "CANCELLED"];
@@ -61,19 +61,35 @@ fn defaults() -> Vec<(&'static str, Value)> {
 // ---------------------------------------------------------------------------------------------------------------
 // Python's readings of values.
 
-/// An UNKNOWN pass: its words and the cause its streak is keyed by.
+/// An UNKNOWN pass: its words, the cause its streak is keyed by, and the nodes it is about. A node-probe UNKNOWN's
+/// hold is counted per node (`nodes`), never by its cause: one node's stale probe then every node's for one pass is
+/// not every node held two passes. Any other UNKNOWN's hold is its cause's.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Unknown {
     pub msg: String,
     pub cause: String,
+    /// Some judged nodes' probes are unreadable and the rest answered: the pass ran, and its answer names those nodes
+    /// UNKNOWN (paged once a node holds unknown_passes consecutive unread probe rounds, whatever each round's reason).
+    /// Every judged node at once is no reading at all.
+    pub partial: bool,
+    /// The judged nodes whose probes are unread, in node order; empty for an UNKNOWN that is not one node's probe.
+    pub nodes: Vec<String>,
 }
 
 fn unk(msg: impl Into<String>) -> Unknown {
-    Unknown { msg: msg.into(), cause: "unread".into() }
+    unk_c(msg, "unread")
 }
 
 fn unk_c(msg: impl Into<String>, cause: &str) -> Unknown {
-    Unknown { msg: msg.into(), cause: cause.into() }
+    Unknown { msg: msg.into(), cause: cause.into(), partial: false, nodes: Vec::new() }
+}
+
+/// Nodes' probes the reader cannot read as current, while other judged nodes answer. A malformed probe is fabd's
+/// wire shape, never one busy node, so it stays a failed pass held by its cause.
+fn node_unread(e: Unknown, judged: usize, unread: Vec<String>) -> Unknown {
+    let malformed = e.cause == "probe-malformed";
+    let partial = unread.len() < judged && !malformed;
+    Unknown { partial, nodes: if malformed { Vec::new() } else { unread }, ..e }
 }
 
 type Res<T> = Result<T, Unknown>;
@@ -503,6 +519,11 @@ pub trait Host {
     fn which(&self, name: &str) -> Option<String> {
         which(name)
     }
+    /// The land queue dir the ticket-age leg reads (its tickets/ and logs/), as this host's environment names it; None
+    /// when it names none, and then the leg is not run.
+    fn land_queue_dir(&self) -> Option<PathBuf> {
+        fleetd_gates::watch::queue_metrics::resolve_queue_dir_in(&|k| self.env(k))
+    }
 }
 
 /// shutil.which: a name with a slash is itself when executable, else the first executable on PATH.
@@ -579,7 +600,7 @@ pub fn settings(doc: Option<&Value>) -> Result<Settings, String> {
 // domain-admin scope there. Read only when the settings name no fab_argv.
 
 const FABD_KEYS: [&str; 5] = ["fabd_node.front_host", "fabd_node.host", "fabd_node.root", "fabd_node.admin_token", "fabd_node.ssh"];
-const GEN5_RELEASE_DEFAULT: &str = "~/.fleet/_global/artifacts/fleet/gen5/live";
+const CURRENT_RELEASE_DEFAULT: &str = "~/.fleet/_global/artifacts/fleet/runtime/live";
 
 /// homeroots.fleet_cli(): resolve the CLI override or find `fleet` on PATH.
 pub(crate) fn fleet_cli(host: &dyn Host) -> Result<String, String> {
@@ -589,13 +610,12 @@ pub(crate) fn fleet_cli(host: &dyn Host) -> Result<String, String> {
     })
 }
 
-/// homeroots.root("arc"): ARC_HOME, else ~/.arc once established, else ~/.helm.
 fn arc_root(host: &dyn Host) -> PathBuf {
     if let Some(over) = host.env("ARC_HOME") {
         return expanduser(&over);
     }
     let own = expanduser("~/.arc");
-    if own.join(".root-established").is_file() { own } else { expanduser("~/.helm") }
+    if own.join(".root-established").is_file() { own } else { expanduser("~/.fleet") }
 }
 
 /// homeroots.push_key(service): the key file a sessionless call signs with, or None.
@@ -726,8 +746,26 @@ fn read_text(path: &Path) -> std::io::Result<String> {
     String::from_utf8(fleetd_infra::fs::read_regular(path)?).map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
 }
 
+#[cfg(target_os = "linux")]
 fn hostname() -> String {
     read_text(Path::new("/proc/sys/kernel/hostname")).unwrap_or_default().trim().split('.').next().unwrap_or("").to_owned()
+}
+
+#[cfg(not(target_os = "linux"))]
+fn hostname() -> String {
+    let raw = std::env::var("HOSTNAME")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| {
+            std::process::Command::new("hostname")
+                .output()
+                .or_else(|_| std::process::Command::new("/bin/hostname").output())
+                .ok()
+                .filter(|o| o.status.success())
+                .and_then(|o| String::from_utf8(o.stdout).ok())
+        })
+        .unwrap_or_default();
+    raw.trim().split('.').next().unwrap_or("").to_owned()
 }
 
 /// homeroots.fabd_admin_argv(homeroots.fabd(seat)): the fab client in fabd's domain-admin scope, where fabd runs.
@@ -739,8 +777,6 @@ fn fabd_admin_argv(host: &mut dyn Host, seat: &str) -> Result<Vec<String>, Strin
     let front = conf.get("fabd_node.front_host").cloned().unwrap_or(Value::Null);
     let fhost = if truthy(Some(&front)) { front.clone() } else { conf.get("fabd_node.host").cloned().unwrap_or(Value::Null) };
     let raw = conf.get("fabd_node.root").cloned().unwrap_or(Value::Null);
-    // The root as fabd_node.rs renders the unit's --state-root: the shipped `{global}/fabd` resolves under this host's
-    // fleet-global directory (expand_fleet_path), never read as the literal (eb99dcc2).
     let global = crate::listen::global_dir_with(|k| host.env(k).map(PathBuf::from)).ok();
     let root = match (raw.as_str(), global) {
         (Some(r), Some(g)) => Value::String(fleetd_fab::fabd_node::expand_fleet_path(r, &g)),
@@ -762,7 +798,7 @@ fn fabd_admin_argv(host: &mut dyn Host, seat: &str) -> Result<Vec<String>, Strin
     let token = s_of(conf.get("fabd_node.admin_token")).unwrap_or("");
     let token = if token.starts_with('/') { token.to_owned() } else { Path::new(r).join(token).to_string_lossy().into_owned() };
     let client = host.env(FAB_CLIENT_ENV).unwrap_or_else(|| {
-        format!("{}/entry-points/fab", host.env(GEN5_RELEASE_ENV).unwrap_or_else(|| GEN5_RELEASE_DEFAULT.into()).trim_end_matches('/'))
+        format!("{}/entry-points/fab", host.env(CURRENT_RELEASE_ENV).unwrap_or_else(|| CURRENT_RELEASE_DEFAULT.into()).trim_end_matches('/'))
     });
     let env = [
         format!("FABD_SOCKET={}", Path::new(r).join("state").join("run").join("fabd.sock").display()),
@@ -814,9 +850,10 @@ impl Fab {
         if rc != 0 || out.len() as f64 > s.num("max_read_bytes") {
             return Err(unk_c(format!("{verb}: exit {rc} or oversized answer"), "fab-read"));
         }
-        let doc: Value = serde_json::from_str(&out).map_err(|_| unk_c(format!("{verb}: invalid JSON"), "fab-read"))?;
+        // An answer that came but does not read is fabd's wire shape, never a restart: its own cause, not held.
+        let doc: Value = serde_json::from_str(&out).map_err(|_| unk_c(format!("{verb}: invalid JSON"), "fab-malformed"))?;
         if !doc.is_object() {
-            return Err(unk_c(format!("{verb}: not an object"), "fab-read"));
+            return Err(unk_c(format!("{verb}: not an object"), "fab-malformed"));
         }
         Ok(doc)
     }
@@ -897,10 +934,9 @@ fn probe_unread(nodes: &[&Value], now: f64, s: &Settings) -> Res<()> {
     let mut failed = Vec::new();
     let mut causes = BTreeSet::new();
     for n in nodes {
-        if !probe_shaped(n) {
-            continue;
-        }
         if let Err(e) = probe_judgement(n, now, s) {
+            // A stale sibling must not downgrade a broken wire shape to a partial reading, in either node order.
+            if e.cause == "probe-malformed" { return Err(e); }
             causes.insert(e.cause.clone());
             let why = if truthy(get(n, "probe_error")) {
                 py_opt(get(n, "probe_error"))
@@ -918,7 +954,9 @@ fn probe_unread(nodes: &[&Value], now: f64, s: &Settings) -> Res<()> {
     let hosts: Vec<&str> = failed.iter().map(|f| f.split(' ').next().unwrap_or("")).collect();
     let every = if failed.len() == nodes.len() { " every judged node at once (a shared probe round);" } else { "" };
     let cause = if causes.len() == 1 { causes.into_iter().next().unwrap_or_default() } else { "probe-mixed".into() };
-    Err(unk_c(format!("{}: UNKNOWN or stale node probe;{every} {}", hosts.join(", "), failed.join("; ")), &cause))
+    let unread = hosts.iter().map(|h| (*h).to_owned()).collect();
+    Err(node_unread(unk_c(format!("{}: UNKNOWN or stale node probe;{every} {}", hosts.join(", "), failed.join("; ")), &cause),
+        nodes.len(), unread))
 }
 
 fn off(n: &Value) -> bool {
@@ -1004,7 +1042,8 @@ fn census(capacity: &Value, status: &Value, now: f64, s: &Settings, tolerate_chu
     let judged: Vec<&Value> = nodes.iter().copied().filter(|n| !off(n) && !is_down(&host_of(n))).collect();
     probe_unread(&judged, now, s)?;
     for n in &judged {
-        probe_judgement(n, now, s)?;
+        // probe_unread passed: at most this one judged node is unreadable.
+        probe_judgement(n, now, s).map_err(|e| node_unread(e, judged.len(), vec![host_of(n)]))?;
         let h = host_of(n);
         if !status_hosts.contains(&h) {
             return Err(unk(format!("{h}: no status row")));
@@ -1022,8 +1061,6 @@ fn census(capacity: &Value, status: &Value, now: f64, s: &Settings, tolerate_chu
             return Err(unk(format!("{h}: missing running job grant")));
         }
         let free = sub(n, "free");
-        // free.slots is gone from capacity.read (fleet-gen5 c8534239f5, 12-11): admission never read it, so a node's room
-        // is its free cores alone (e372da499b).
         for v in [free.and_then(|f| get(f, "cores")), running.and_then(|r| get(r, "jobs"))] {
             if !number(v).is_some_and(|x| x >= 0.0) {
                 return Err(unk(format!("{h}: missing capacity counts")));
@@ -1351,10 +1388,6 @@ fn reason_pin_wait(reason: Option<&Value>) -> Option<PinWait> {
     kept.map(|k| (host.to_owned(), k.to_owned(), "owner not on this fabd release's wire".to_owned()))
 }
 
-/// pin_line, naming what holds the node by the hold's kind (capacity's §holds§ on that node), never the holder's seat:
-/// a bare seat name in a page addresses that seat and wakes it for nothing (row c8a388a6). The Python named fabd's
-/// queue.blocker owner here ("held by local-ai-claude"), the one deliberate departure from its words.
-/// Per idle node: its host and each queued job it could run, with the refusal, its kind and the job's line.
 type Found<'a> = Vec<(String, Vec<(&'a Value, Refusal, &'static str, String)>)>;
 /// A held job: its wait, its line, the cores it needs at least and at most, and the nodes that hold it.
 type Held<'a> = (f64, String, Option<f64>, Option<f64>, Vec<&'a Value>);
@@ -1536,7 +1569,6 @@ fn queue_alarms(capacity: &Value, jobs: &[Value], s: &Settings, now: f64, get_jo
         lines.extend(late.iter().map(|l| (*l).clone()));
         put(&mut alarms, "pinned-wait".into(), lines.join("\n  "));
     }
-    // The queue age is gen 5's own judgement (crate::fab_eval's stack door, the one the Python called as a child).
     let mut req = Map::new();
     req.insert("capacity".into(), cap.clone());
     req.insert("now".into(), json!(now));
@@ -1641,8 +1673,9 @@ fn strings(v: impl IntoIterator<Item = String>) -> Value {
     Value::Array(v.into_iter().map(Value::String).collect())
 }
 
-/// pass_once (the queue kind): -> (the kind's new state, the alarms, UNKNOWN).
-fn pass_once(s: &Settings, old: &Value, host: &mut dyn Host) -> (Map<String, Value>, Alarms, bool) {
+/// pass_once (the queue kind): -> (the kind's new state, the alarms, UNKNOWN, that UNKNOWN is the pass's answer: only
+/// some nodes' probes, or a read not made held under unknown_passes).
+fn pass_once(s: &Settings, old: &Value, host: &mut dyn Host) -> (Map<String, Value>, Alarms, bool, bool) {
     let mut state = old.as_object().cloned().unwrap_or_default();
     for k in ["retained", "churn", "pin_waiting", "down"] {
         set(&mut state, k, json!([]));
@@ -1650,8 +1683,10 @@ fn pass_once(s: &Settings, old: &Value, host: &mut dyn Host) -> (Map<String, Val
     let mut pin_waiting: Vec<String> = Vec::new();
     let mut fab = Fab { argv: None };
     let mut names = seat_names(&[], s);
+    let mut fabd: Option<Value> = None;
     let result = (|| -> Res<Alarms> {
         let cap = fab.read(s, host, &["capacity", "--json"])?;
+        fabd = get(&cap, "fabd").filter(|f| f.is_object()).cloned();
         let status = fab.read(s, host, &["status", "--json", "--limit", "0"])?;
         names = seat_names(&[&cap, &status], s);
         let now = host.now();
@@ -1684,24 +1719,319 @@ fn pass_once(s: &Settings, old: &Value, host: &mut dyn Host) -> (Map<String, Val
     })();
     set(&mut state, "pin_waiting", strings(pin_waiting.iter().map(|l| deaddress(l, &names))));
     let result = result.map(|alarms| alarms.into_iter().map(|(k, t)| (k, deaddress(&t, &names))).collect::<Alarms>());
+    let hold = (s.num("unknown_passes") as i64).max(1);
+    let since_restart = fabd_restart(&mut state, fabd, hold);
+    let old_nodes = state.remove("unknown_nodes");
+    // A read that could not be made (fabd's gateway refused or timed out, as on every release's planned restart)
+    // reads nothing: its streak runs across both such causes, and each node probe's count is kept, not reset.
+    let unmade = |cause: &str| UNMADE.contains(&cause);
+    // Whether this pass's fab read was made at all, kept beside the streak over the passes before this one (the last 2
+    // * hold - 2): one made pass ends the streak, and a read that fails every other pass never held it, and stayed
+    // exit 0 with no page for good. An unmade pass is blind when unmade passes fill `hold` of those and this one.
+    let unmade_now = matches!(&result, Err(e) if e.nodes.is_empty() && unmade(&e.cause));
+    let keep = (2 * hold - 2).max(0) as usize;
+    let mut recent: Vec<u8> = state.get("unmade_recent").and_then(Value::as_array)
+        .map(|a| a.iter().take(keep).map(|v| u8::from(v.as_i64() == Some(1))).collect()).unwrap_or_default();
+    let filled = recent.iter().map(|&u| usize::from(u)).sum::<usize>() + usize::from(unmade_now);
+    let looked = recent.len() + 1;
+    recent.push(u8::from(unmade_now));
+    if recent.len() > keep {
+        recent.drain(..recent.len() - keep);
+    }
+    set(&mut state, "unmade_recent", json!(recent));
+    // The window still holds an unmade pass: the unknown alarm's page stays inside its repeat bound across a made pass.
+    set(&mut state, "unknown_held", json!(recent.contains(&1)));
     match result {
         Ok(alarms) => {
             set(&mut state, "unknown", json!(false));
             set(&mut state, "unknown_passes", json!(0));
             state.remove("unknown_cause");
-            (state, alarms, false)
+            state.remove("unknown_pages");
+            (state, alarms, false, false)
         }
         Err(e) => {
-            let same = s_of(state.get("unknown_cause")) == Some(e.cause.as_str());
-            let passes = if same { state.get("unknown_passes").and_then(Value::as_i64).unwrap_or(0) + 1 } else { 1 };
+            let (passes, held) = if e.nodes.is_empty() {
+                let same = s_of(state.get("unknown_cause")).is_some_and(|prev| prev == e.cause
+                    || (prev.starts_with("probe-") && e.cause.starts_with("probe-")) || (unmade(prev) && unmade(&e.cause)));
+                if unmade(&e.cause) {
+                    if let Some(nodes) = old_nodes.clone() {
+                        set(&mut state, "unknown_nodes", nodes);
+                    }
+                }
+                let passes = if same { state.get("unknown_passes").and_then(Value::as_i64).unwrap_or(0).saturating_add(1) } else { 1 };
+                (passes, format!("held {passes} consecutive {}", passes_word(passes)))
+            } else {
+                let held = node_holds(&e.nodes, old_nodes.as_ref(), since_restart, hold);
+                set(&mut state, "unknown_nodes", Value::Object(held.iter().map(|(h, n, _)| (h.clone(), json!(n))).collect()));
+                let passes = held.iter().filter(|(_, _, warming)| !warming).map(|(_, n, _)| *n).max().unwrap_or(0);
+                (passes, held_words(&held, since_restart))
+            };
             set(&mut state, "unknown", json!(true));
             set(&mut state, "unknown_passes", json!(passes));
             set(&mut state, "unknown_cause", json!(e.cause));
-            let text = deaddress(&format!("UNKNOWN: {}; held {passes} consecutive pass{}; prior alarms retained, not cleared", e.msg,
-                if passes == 1 { "" } else { "es" }), &names);
-            (state, vec![("unknown".to_owned(), text)], true)
+            // Blind by the window, not only by the streak: the page goes out though the streak is short.
+            let blind = unmade_now && filled as i64 >= hold;
+            set(&mut state, "unknown_pages", json!(blind));
+            // A pure streak keeps its words; a spell a made pass broke says how many of the last passes were unmade.
+            let said = if unmade_now && (filled as i64) > passes {
+                format!("unmade in {filled} of the last {looked} {}", passes_word(looked as i64))
+            } else {
+                held
+            };
+            let text = deaddress(&format!("UNKNOWN: {}; {said}; prior alarms retained, not cleared", e.msg), &names);
+            // The pass's answer, not its failure: some nodes' probes unread, or a read not made held under the bound.
+            let answered = e.partial || (unmade(&e.cause) && !blind);
+            (state, vec![("unknown".to_owned(), text)], true, answered)
         }
     }
+}
+
+/// The causes of a fab read that could not be made at all (no answer, a refusal, a timeout, no way to reach fabd), as
+/// distinct from an answer that does not read: the alarm is blind, not failed, until they hold unknown_passes passes.
+const UNMADE: [&str; 2] = ["fab-read", "fabd-reach"];
+
+// ---------------------------------------------------------------------------------------------------------------
+// The land queue's ticket age: a land ticket waiting past land.ticket_age_page_s pages its seat.
+
+/// land.ticket_age_page_s from the fab settings product of the fab home the host's environment names (its override,
+/// else the shipped catalog's default); None when neither holds a positive whole number of seconds.
+fn ticket_age_page_s(host: &dyn Host) -> Option<f64> {
+    use fleetd_store::settings::{catalog::Catalog, products::Product, val};
+    let cat = std::sync::Arc::new(Catalog::shipped_fab());
+    let set = fleetd_infra::fabhome::fab_home_in(&|k| host.env(k))
+        .and_then(|home| Product::fab(&home, None, std::sync::Arc::clone(&cat)).lookup(TICKET_AGE_SETTING, None))
+        .map(|(v, _)| v)
+        .or_else(|| cat.default_of(TICKET_AGE_SETTING).cloned());
+    set.and_then(|v| val::as_i64(&v)).filter(|n| *n > 0).map(|n| n as f64)
+}
+
+/// The most of an `ahead.<pid>.ids` file read: one line of ticket ids, a train's worth.
+const AHEAD_IDS_MAX_BYTES: u64 = 65536;
+
+/// At most this many driver logs are read back from the newest for one pass (each a bounded tail read).
+const DRIVER_LOGS_MAX: usize = 8;
+
+/// The driver logs a ticket enqueued at `since_ns` can be named in: every `driver.pinned.<main>.<ns>.log` under `logs`
+/// (never a `.log.run`), newest first by the ns stamp its name ends with (the driver's start), down to and including the
+/// first that started at or before `since_ns` (the driver running when the ticket was enqueued), at most DRIVER_LOGS_MAX.
+fn driver_logs_since(logs: &Path, since_ns: u128) -> Vec<(u128, PathBuf)> {
+    let Ok(dir) = std::fs::read_dir(logs) else { return Vec::new() };
+    let mut all: Vec<(u128, String)> = dir.filter_map(Result::ok).filter_map(|e| {
+        let name = e.file_name().into_string().ok()?;
+        let stamp = name.strip_prefix("driver.pinned.")?.strip_suffix(".log")?.rsplit('.').next()?.parse::<u128>().ok()?;
+        Some((stamp, name))
+    }).collect();
+    all.sort_by(|a, b| b.cmp(a));
+    let mut out = Vec::new();
+    for (stamp, name) in all.into_iter().take(DRIVER_LOGS_MAX) {
+        out.push((stamp, logs.join(name)));
+        if stamp <= since_ns {
+            break;
+        }
+    }
+    out
+}
+
+/// The live driver holding `ticket`, as scripts/land marks it: in a gate, `inflight/<pid>/train.<t>` or `pregate.<t>`
+/// (its ticket_inflight_other), else composed into the gate ahead, a ticket id on the one line of `ahead.<pid>.ids`; each
+/// under a driver pid that is alive. (what holds it, pid), the train first; None when no live driver holds it.
+fn driver_holding(queue: &Path, ticket: &str) -> Option<(&'static str, u32)> {
+    let mut held = None;
+    for ent in std::fs::read_dir(queue.join("inflight")).into_iter().flatten().filter_map(Result::ok) {
+        let Some(pid) = ent.file_name().to_str().and_then(|p| p.parse::<u32>().ok()).filter(|p| *p > 0) else { continue };
+        for (kind, file) in [("train", "train"), ("pre-gate", "pregate")] {
+            if ent.path().join(format!("{file}.{ticket}")).exists() && fleetd_infra::proc::pid_alive(pid) {
+                if kind == "train" {
+                    return Some((kind, pid));
+                }
+                held = held.or(Some((kind, pid)));
+            }
+        }
+    }
+    if held.is_some() {
+        return held;
+    }
+    for ent in std::fs::read_dir(queue).ok()?.filter_map(Result::ok) {
+        let name = ent.file_name().into_string().unwrap_or_default();
+        let Some(pid) = name.strip_prefix("ahead.").and_then(|r| r.strip_suffix(".ids")).and_then(|p| p.parse::<u32>().ok()).filter(|p| *p > 0) else {
+            continue;
+        };
+        let ids = fleetd_infra::fs::read_no_follow(&ent.path(), AHEAD_IDS_MAX_BYTES, false).map(|(b, _)| String::from_utf8_lossy(&b).into_owned()).unwrap_or_default();
+        if ids.lines().next().unwrap_or("").split_whitespace().any(|id| id == ticket) && fleetd_infra::proc::pid_alive(pid) {
+            return Some(("the gate ahead of driver", pid));
+        }
+    }
+    None
+}
+
+fn m_s(secs: f64) -> String {
+    let w = secs.max(0.0) as i64;
+    format!("{}m{:02}s", w / 60, w % 60)
+}
+
+/// Each of `ids`' last `land: <id>` line in the log's last `budget` bytes (one bounded tail read; a driver log runs to
+/// gigabytes). The id ends at the first blank, so one id never matches a longer one.
+fn last_driver_lines(log: &Path, ids: &BTreeSet<&str>, budget: u64) -> BTreeMap<String, String> {
+    let mut found = BTreeMap::new();
+    let Ok((buf, cut)) = fleetd_infra::fs::read_no_follow(log, budget, true) else { return found };
+    let text = String::from_utf8_lossy(&buf);
+    // A tail that starts inside the file starts inside a line: that first piece is no whole line.
+    let whole = if cut { text.split_once('\n').map_or("", |(_, rest)| rest) } else { &text };
+    for line in whole.lines().rev() {
+        let Some(rest) = line.trim_start().strip_prefix("land: ") else { continue };
+        let id = rest.split(char::is_whitespace).next().unwrap_or("");
+        if ids.contains(id) && !found.contains_key(id) {
+            found.insert(id.to_owned(), line.trim().to_owned());
+            if found.len() == ids.len() {
+                break;
+            }
+        }
+    }
+    found
+}
+
+/// The ticket-age leg: every land ticket still waiting (a ticket file, no result) past land.ticket_age_page_s, aged by
+/// the pass's clock from the ticket's enqueued_ns. Its pass: its alarms, the seat each ticket's page wakes (by alarm
+/// key), and Err when it read neither the queue nor its bar (its posted pages are then retained, as an UNKNOWN pass
+/// retains every page).
+fn ticket_leg(s: &Settings, host: &mut dyn Host, now: f64) -> Result<(Alarms, BTreeMap<String, String>), Alarms> {
+    let (mut alarms, mut seats) = (Vec::new(), BTreeMap::new());
+    let Some(queue) = host.land_queue_dir() else { return Ok((alarms, seats)) };
+    let unread = |why: String| {
+        vec![(TICKET_AGE_UNREAD.to_owned(), format!("land ticket ages UNKNOWN: {why}; prior ticket pages retained, not cleared"))]
+    };
+    let Some(bar) = ticket_age_page_s(host) else {
+        return Err(unread(format!("{TICKET_AGE_SETTING} has no positive value")));
+    };
+    let tickets = fleetd_gates::land::door::shadow::pending_tickets(&queue).map_err(unread)?;
+    let aged: Vec<(f64, _)> = tickets.into_iter().map(|t| (now - t.enqueued_ns as f64 / 1e9, t)).filter(|(age, _)| *age >= bar).collect();
+    if aged.is_empty() {
+        return Ok((alarms, seats));
+    }
+    let ids: BTreeSet<&str> = aged.iter().map(|(_, t)| t.ticket_id.as_str()).collect();
+    let logs = queue.join("logs");
+    let budget = s.num("max_read_bytes") as u64;
+    // Every driver log since the oldest aged ticket was enqueued, newest first: a driver restart starts a new log, and
+    // the log before it still holds the line of a ticket enqueued under the old driver.
+    let oldest = aged.iter().map(|(_, t)| t.enqueued_ns).min().unwrap_or(0);
+    let read = driver_logs_since(&logs, oldest);
+    let mut lines: BTreeMap<String, (u128, String)> = BTreeMap::new();
+    for (stamp, log) in &read {
+        for (id, line) in last_driver_lines(log, &ids, budget) {
+            lines.entry(id).or_insert((*stamp, line));
+        }
+    }
+    let newest = read.first().map(|(stamp, log)| (*stamp, log.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()));
+    let seat_shaped = |n: &&str| n.len() >= 3 && n.chars().all(|c| c.is_alphanumeric() || "-_.".contains(c));
+    for (age, t) in &aged {
+        // The driver restarted after this ticket was enqueued: its newest log began since.
+        let restarted = newest.as_ref().filter(|(stamp, _)| *stamp > t.enqueued_ns).map(|(stamp, _)| m_s(now - *stamp as f64 / 1e9));
+        let mut said = match (lines.get(&t.ticket_id), &newest, &restarted) {
+            (Some((stamp, line)), Some((top, _)), Some(ago)) if stamp < top => {
+                format!("last driver line, before the driver restarted {ago} ago: {}", cut(line, 400))
+            }
+            (Some((_, line)), _, _) => format!("last driver line: {}", cut(line, 400)),
+            (None, Some(_), Some(ago)) => format!("the driver restarted {ago} ago and no line of its {} log(s) since this ticket was \
+                enqueued names it (last {budget} bytes of each): it has not reached this ticket yet", read.len()),
+            (None, Some((_, name)), None) => format!("no driver line names it in the last {budget} bytes of {name}"),
+            (None, None, _) => format!("no driver log under {}", logs.display()),
+        };
+        // A live driver holding it is no neglect, whatever its logs say.
+        if let Some((kind, pid)) = driver_holding(&queue, &t.ticket_id) {
+            said = match lines.get(&t.ticket_id) {
+                Some((_, line)) => format!("in {kind} {pid}, a live driver; last driver line: {}", cut(line, 400)),
+                None => format!("in {kind} {pid}, a live driver"),
+            };
+        }
+        let key = format!("{TICKET_AGE_PREFIX}{}", t.ticket_id);
+        put(&mut alarms, key.clone(), format!("land ticket {} ({}, tip {}) has waited {}, past {TICKET_AGE_SETTING} {}; {said}",
+            t.ticket_id, t.lane.as_deref().unwrap_or("no lane"), cut(&t.tip, 12), m_s(*age), g(bar)));
+        if let Some(seat) = t.seat.as_deref().filter(seat_shaped) {
+            seats.insert(key, seat.to_owned());
+        }
+    }
+    Ok((alarms, seats))
+}
+
+/// pass_once's alarms with the ticket-age leg's after them, every seat a ticket names said as its holder in the text
+/// (the page's @mention wakes it), and the seats by key. A leg that did not read retains its posted pages in `result`.
+fn with_tickets(s: &Settings, host: &mut dyn Host, now: f64, mut alarms: Alarms, result: &mut Map<String, Value>) -> (Alarms, BTreeMap<String, String>) {
+    let (found, seats, read) = match ticket_leg(s, host, now) {
+        Ok((found, seats)) => (found, seats, true),
+        Err(unread) => (unread, BTreeMap::new(), false),
+    };
+    let mut names = seat_names(&[], s);
+    names.extend(seats.values().cloned());
+    for (k, t) in found {
+        put(&mut alarms, k, deaddress(&t, &names));
+    }
+    if !read {
+        let posted: Vec<String> = result.get("posted").and_then(Value::as_object)
+            .map(|m| m.keys().filter(|k| k.starts_with(TICKET_AGE_PREFIX)).cloned().collect()).unwrap_or_default();
+        let mut retained: BTreeSet<String> = result.get("retained").and_then(Value::as_array).into_iter().flatten()
+            .filter_map(|v| v.as_str().map(str::to_owned)).collect();
+        retained.extend(posted);
+        set(result, "retained", strings(retained));
+    }
+    (alarms, seats)
+}
+
+fn passes_word(n: i64) -> &'static str {
+    if n == 1 { "pass" } else { "passes" }
+}
+
+/// fabd_restart: passes since fabd's identity (capacity's `fabd`: its release commit and policy digest) last changed,
+/// 0 when it changed this pass, capped at the hold; None when no change has been seen. capacity carries no fabd start
+/// time, so a restart on the same release and policy is not seen here. A pass that read no identity keeps the old one.
+fn fabd_restart(state: &mut Map<String, Value>, fabd: Option<Value>, hold: i64) -> Option<i64> {
+    let old = state.get("fabd").cloned().unwrap_or(Value::Null);
+    let (was, since) = (get(&old, "identity").cloned(), get(&old, "since_change").and_then(Value::as_i64));
+    let since = match (&fabd, &was) {
+        (Some(now), Some(was)) if now != was => Some(0),
+        (_, Some(_)) => since.map(|p| (p + 1).min(hold)),
+        (_, None) => None,
+    };
+    match fabd.or(was) {
+        Some(identity) => set(state, "fabd", json!({"identity": identity, "since_change": since})),
+        None => {
+            state.remove("fabd");
+        }
+    }
+    since
+}
+
+/// node_holds: each unread node's consecutive UNKNOWN passes (the last pass's count + 1, or 1), and whether it is warming:
+/// its streak began as fabd's identity changed or after it, within the hold. A warming node is named, never held.
+fn node_holds(nodes: &[String], old: Option<&Value>, since_restart: Option<i64>, hold: i64) -> Vec<(String, i64, bool)> {
+    nodes.iter().map(|h| {
+        let n = old.and_then(|o| get(o, h)).and_then(Value::as_i64).filter(|n| *n > 0).unwrap_or(0) + 1;
+        let warming = since_restart.is_some_and(|p| p < hold && n <= p + 1);
+        (h.clone(), n, warming)
+    }).collect()
+}
+
+/// held_words: "held N consecutive passes" when every node shares one count and none is warming (the cause's words), else
+/// each count's nodes, largest first, then the warming ones.
+fn held_words(held: &[(String, i64, bool)], since_restart: Option<i64>) -> String {
+    let first = held.first().map(|(_, n, _)| *n).unwrap_or(0);
+    if held.iter().all(|(_, n, w)| !w && *n == first) {
+        return format!("held {first} consecutive {}", passes_word(first));
+    }
+    let mut counts: Vec<(bool, i64)> = held.iter().map(|(_, n, w)| (*w, *n)).collect::<BTreeSet<_>>().into_iter().collect();
+    counts.sort_by(|a, b| a.0.cmp(&b.0).then(b.1.cmp(&a.1)));
+    let ago = match since_restart.unwrap_or(0) {
+        0 => "this pass".to_owned(),
+        p => format!("{p} {} ago", passes_word(p)),
+    };
+    let parts: Vec<String> = counts.iter().map(|(w, n)| {
+        let hosts: Vec<&str> = held.iter().filter(|(_, c, hw)| c == n && hw == w).map(|(h, _, _)| h.as_str()).collect();
+        if *w {
+            format!("{} {n} {}, warming (fabd's release or policy changed {ago})", hosts.join(", "), passes_word(*n))
+        } else {
+            format!("{} {n} consecutive {}", hosts.join(", "), passes_word(*n))
+        }
+    }).collect();
+    format!("held per node: {}", parts.join("; "))
 }
 
 /// load_state: the receipts file, refused whole when any part is malformed (no alarm is cleared on it).
@@ -1737,12 +2067,19 @@ fn load_state(path: &Path) -> Result<Value, String> {
     Ok(doc)
 }
 
-/// destination: a gate's page and clear go to the gate seats in the gate room, the rest to the owner.
-fn destination(key: &str, s: &Settings) -> (String, Vec<String>) {
-    if key.starts_with(GATE_PREFIX) {
+/// destination: a gate's page and clear go to the gate seats in the gate room, and so does a land ticket's, its own seat
+/// (`ticket_seats`, by alarm key) woken first; the rest go to the owner.
+fn destination(key: &str, s: &Settings, ticket_seats: &BTreeMap<String, String>) -> (String, Vec<String>) {
+    if key.starts_with(GATE_PREFIX) || key.starts_with(TICKET_AGE_PREFIX) || key == TICKET_AGE_UNREAD {
         let room = if s.text("gate_room").is_empty() { s.text("room") } else { s.text("gate_room") };
-        let seats = s.words("gate_seats");
-        return (room, if seats.is_empty() { vec![s.text("owner")] } else { seats });
+        let gate = s.words("gate_seats");
+        let mut seats: Vec<String> = ticket_seats.get(key).cloned().into_iter().collect();
+        for seat in if gate.is_empty() { vec![s.text("owner")] } else { gate } {
+            if !seats.contains(&seat) {
+                seats.push(seat);
+            }
+        }
+        return (room, seats);
     }
     (s.text("room"), vec![s.text("owner")])
 }
@@ -1831,34 +2168,35 @@ fn run_pass(settings_path: Option<&str>, dry_run: bool, host: &mut dyn Host) -> 
     let path = expanduser(&s.text("state_file"));
     if dry_run {
         let state = load_state(&path)?;
-        let _ = host.now();
+        let now = host.now();
         let old = get(&state, "queue").cloned().unwrap_or(json!({}));
-        let (result, alarms, unknown) = pass_once(&s, &old, host);
+        let (mut result, alarms, unknown, answered) = pass_once(&s, &old, host);
+        let (alarms, _) = with_tickets(&s, host, now, alarms, &mut result);
         let field = |k: &str| result.get(k).cloned().unwrap_or(json!([]));
         let out = json!({"kind": "queue", "unknown": unknown, "alarms": alarm_map(&alarms), "dry_run": true,
             "retained": field("retained"), "churn": field("churn"), "pin_waiting": field("pin_waiting"), "down": field("down")});
         let retained = result.get("retained").and_then(Value::as_array).is_some_and(|a| !a.is_empty());
-        return Ok((if unknown { 2 } else { i32::from(!alarms.is_empty() || retained) }, line(&out)));
+        return Ok((exit_code(&alarms, unknown && !answered, retained), line(&out)));
     }
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).map_err(|e| os_words(&e, parent))?;
     }
     let lock_path = with_suffix_added(&path, ".lock");
-    // The Python's fcntl.flock(LOCK_EX) on <state>.lock, through fleetd-infra's flock door (one inode for both while
-    // the two run side by side at cutover); it waits up to ten minutes where the Python waited for good.
     let lock = fleetd_infra::fs::LockGuard::exclusive_until(&lock_path, std::time::Instant::now() + Duration::from_secs(600),
         Duration::from_millis(100)).map_err(|e| os_words(&e, &lock_path))?;
     let mut state = load_state(&path)?;
     let now = host.now();
     let old = get(&state, "queue").cloned().unwrap_or(json!({}));
-    let (mut result, alarms, unknown) = pass_once(&s, &old, host);
+    let (mut result, alarms, unknown, answered) = pass_once(&s, &old, host);
+    let (alarms, ticket_seats) = with_tickets(&s, host, now, alarms, &mut result);
     let mut posted: Map<String, Value> = get(&old, "posted").and_then(Value::as_object).cloned().unwrap_or_default();
     let mut due: Vec<(&String, &String)> = Vec::new();
     for (key, text) in &alarms {
-        if key == "unknown" && result.get("unknown_passes").and_then(Value::as_f64).unwrap_or(0.0) < s.num("unknown_passes") {
+        if key == "unknown" && !result.get("unknown_pages").and_then(Value::as_bool).unwrap_or(false)
+            && result.get("unknown_passes").and_then(Value::as_f64).unwrap_or(0.0) < s.num("unknown_passes") {
             continue;
         }
-        if key.starts_with(GATE_PREFIX) {
+        if key.starts_with(GATE_PREFIX) || key.starts_with(TICKET_AGE_PREFIX) {
             if !posted.contains_key(key) {
                 due.push((key, text));
             }
@@ -1873,6 +2211,10 @@ fn run_pass(settings_path: Option<&str>, dry_run: bool, host: &mut dyn Host) -> 
         .filter_map(|v| v.as_str().map(str::to_owned)).collect();
     let cleared: Vec<String> = if unknown {
         Vec::new()
+    } else if result.get("unknown_held").and_then(Value::as_bool).unwrap_or(false) {
+        // A made pass between unmade ones: the page already sent covers the spell, so the alarm is not cleared from the
+        // posted ones (cleared, it would page again on the next unmade pass: once every other pass).
+        posted.keys().filter(|k| *k != "unknown" && !alarms.iter().any(|(a, _)| a == *k) && !retained.contains(*k)).cloned().collect()
     } else {
         posted.keys().filter(|k| !alarms.iter().any(|(a, _)| a == *k) && !retained.contains(*k)).cloned().collect()
     };
@@ -1888,10 +2230,10 @@ fn run_pass(settings_path: Option<&str>, dry_run: bool, host: &mut dyn Host) -> 
     };
     let mut slots = Vec::new();
     for (key, _) in &due {
-        slots.push((group(destination(key, &s)), Some(*key), None));
+        slots.push((group(destination(key, &s, &ticket_seats)), Some(*key), None));
     }
     for key in &cleared {
-        slots.push((group(destination(key, &s)), None, Some(key.clone())));
+        slots.push((group(destination(key, &s, &ticket_seats)), None, Some(key.clone())));
     }
     for (i, k, c) in slots {
         if let Some(k) = k {
@@ -1933,8 +2275,20 @@ fn run_pass(settings_path: Option<&str>, dry_run: bool, host: &mut dyn Host) -> 
     let out = json!({"kind": "queue", "unknown": unknown, "alarms": alarm_map(&alarms), "delivery_failed": delivery_failed,
         "posted": strings(sent), "cleared": strings(cleared_sent), "retained": strings(retained.iter().cloned()),
         "churn": field("churn"), "pin_waiting": field("pin_waiting"), "down": field("down")});
-    let code = if unknown || delivery_failed { 2 } else { i32::from(!alarms.is_empty() || !retained.is_empty()) };
-    Ok((code, line(&out)))
+    Ok((exit_code(&alarms, (unknown && !answered) || delivery_failed, !retained.is_empty()), line(&out)))
+}
+
+/// The pass's exit: 2 when it failed (no reading, or a page undelivered), else 1 for a measured alarm or a retained
+/// one, else 0. Some nodes' probes UNKNOWN is the pass's answer, not its failure: the `unknown` alarm names them
+/// and pages once a node holds unknown_passes consecutive unread probe rounds, even when the reason changes, so the
+/// unit stays green while one busy node misses a probe round. A fab read that could not be made is held the same
+/// way: 0 under unknown_passes consecutive passes, then the page and 2.
+fn exit_code(alarms: &Alarms, failed: bool, retained: bool) -> i32 {
+    if failed {
+        2
+    } else {
+        i32::from(alarms.iter().any(|(k, _)| k != "unknown") || retained)
+    }
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -2126,8 +2480,6 @@ mod tests {
         }
     }
 
-    /// The shipped fabd_node.root `{global}/fabd` reaches fabd's socket where the unit's --state-root runs it
-    /// (fabd_node.rs expand_fleet_path), never as a refusal of the literal (eb99dcc2 on 5df20379b1).
     #[test]
     fn the_default_fabd_root_reaches_fabd_where_the_unit_runs_it() {
         let settings = BTreeMap::from([
@@ -2141,8 +2493,8 @@ mod tests {
         assert!(argv.contains(&want), "{argv:?}");
         assert!(argv.contains(&"FABD_TOKEN_FILE=/home/x/.fleet/_global/fabd/state/credentials/domain-admin.token".to_owned()), "{argv:?}");
 
-        assert!(argv.last().unwrap().ends_with("/artifacts/fleet/gen5/live/entry-points/fab"));
-        host.1.insert(GEN5_RELEASE_ENV, "/opt/release/");
+        assert!(argv.last().unwrap().ends_with("/artifacts/fleet/runtime/live/entry-points/fab"));
+        host.1.insert(CURRENT_RELEASE_ENV, "/opt/release/");
         assert_eq!(fabd_admin_argv(&mut host, "").unwrap().last().unwrap(), "/opt/release/entry-points/fab");
         host.1.insert(FAB_CLIENT_ENV, "/opt/bin/fab");
         assert_eq!(fabd_admin_argv(&mut host, "").unwrap().last().unwrap(), "/opt/bin/fab");

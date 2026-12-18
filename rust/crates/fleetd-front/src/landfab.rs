@@ -1,14 +1,7 @@
-//! Duty 4's door to duty 3's job records (DECISIONS 12-04, duty 4 records, call A (3)): the land service reads a lane's
-//! receipts and a landed move's gate CPU from fab's own records of its jobs, never from a line the lane wrote. The front
-//! links both duties, so it is the one place that joins them, as it joins the conflict door (crate::landtell).
-//!
-//! gen3 read them through `fab job list` and `fab job get` from the push hook (land/pushhook/pushtests.py `lane_receipts`,
-//! `receipt_cover`) and fleetd/landmeter.py `rung_cpu_of`. Here the records are read in place: fabd's state root
-//! (`land.fabd_state_root`, else the front's FABD_STATE_ROOT) holds gen3's fab database, which gen3's fabd and gen5's
-//! (`fleetd_fab::sqlite_store`) both write, and fleetd-fab's own reader (`sqlite_store::read_jobs`) reads it on a read-only
-//! connection, so no process is spawned and no socket is dialed per land.
+//! The front links both duties, so it is the one place that joins them, as it joins the conflict door
+//! (crate::landtell).
 
-use fleetd_fab::sqlite_store::{read_jobs, GEN3_DB_FILE_NAME};
+use fleetd_fab::sqlite_store::{read_jobs, FABD_DB_FILE_NAME};
 use fleetd_fab::store::{JobRecord, JobState};
 use fleetd_gates::land::lander::Settings;
 use fleetd_gates::land::ports::LaneReceipts;
@@ -391,8 +384,8 @@ fn parse_proof_job(
     attempt_report: Option<&[u8]>,
 ) -> Option<ProofJob> {
     let spec: Value = serde_json::from_slice(spec_bytes).ok()?;
-    let gen5 = spec.get("gen5");
-    let extra = gen5.and_then(|g| g.get("extra"));
+    let current = spec.get("current");
+    let extra = current.and_then(|g| g.get("extra"));
     let is_test = kind == TEST_KIND || extra.and_then(|e| e.get("kind")).and_then(Value::as_str) == Some(TEST_KIND);
     if !is_test {
         return None;
@@ -413,24 +406,24 @@ fn parse_proof_job(
         .map(str::to_owned);
     let argv: Vec<String> = spec
         .get("argv")
-        .or_else(|| gen5.and_then(|g| g.get("command")))
+        .or_else(|| current.and_then(|g| g.get("command")))
         .and_then(Value::as_array)
         .map(|arr| arr.iter().filter_map(Value::as_str).map(str::to_owned).collect())
         .unwrap_or_default();
     let rung = is_rung_job(&argv, serves_head.as_deref());
 
     let att: Option<Value> = attempt_report.and_then(|b| serde_json::from_slice(b).ok());
-    let att_gen5 = att.as_ref().and_then(|a| a.get("gen5"));
+    let att_current = att.as_ref().and_then(|a| a.get("current"));
     let att_contention = att.as_ref().and_then(|a| a.get("contention"));
 
-    let created = ms_to_s(gen5.and_then(|g| g.get("created_ms")))
+    let created = ms_to_s(current.and_then(|g| g.get("created_ms")))
         .or_else(|| created_at.filter(|&t| t > 0).map(|t| t as f64));
-    let finished = ms_to_s(gen5.and_then(|g| g.get("finished_ms")))
+    let finished = ms_to_s(current.and_then(|g| g.get("finished_ms")))
         .or_else(|| finished_at.filter(|&t| t > 0).map(|t| t as f64))
-        .or_else(|| ms_to_s(att_gen5.and_then(|g| g.get("finished_ms"))));
+        .or_else(|| ms_to_s(att_current.and_then(|g| g.get("finished_ms"))));
     let started = pos_f64(att_contention.and_then(|c| c.get("payload_started_at")))
-        .or_else(|| ms_to_s(att_gen5.and_then(|g| g.get("running_ms"))))
-        .or_else(|| ms_to_s(att_gen5.and_then(|g| g.get("started_ms"))))
+        .or_else(|| ms_to_s(att_current.and_then(|g| g.get("running_ms"))))
+        .or_else(|| ms_to_s(att_current.and_then(|g| g.get("started_ms"))))
         .or_else(|| pos_f64(att_contention.and_then(|c| c.get("started_at"))))
         .or_else(|| pos_f64(att.as_ref().and_then(|a| a.get("started_at"))))
         .or_else(|| {
@@ -442,7 +435,7 @@ fn parse_proof_job(
         });
     let cpu_s = nonneg_f64(extra.and_then(|e| e.get("cpu_s")))
         .or_else(|| nonneg_f64(att.as_ref().and_then(|a| a.get("cpu_s"))))
-        .or_else(|| nonneg_f64(att_gen5.and_then(|g| g.pointer("/extra/cpu_s"))));
+        .or_else(|| nonneg_f64(att_current.and_then(|g| g.pointer("/extra/cpu_s"))));
     let observed_finish = extra.and_then(|e| e.get("fin_src")).and_then(Value::as_str) == Some("observed");
 
     Some(ProofJob { job_id, tip, serves_head, rung, created, started, finished, observed_finish, cpu_s })
@@ -452,7 +445,7 @@ impl FabProofReader {
     fn read_since(&self, since_s: f64) -> Result<Vec<ProofJob>, String> {
         let mut cache = self.cache.lock().unwrap_or_else(|p| p.into_inner());
         let (state_root, max_bytes) = resolve_fabd_state_root(&self.fab_home, &self.global, &mut cache);
-        let db_path = state_root.join(GEN3_DB_FILE_NAME);
+        let db_path = state_root.join(FABD_DB_FILE_NAME);
         let meta = std::fs::symlink_metadata(&db_path)
             .map_err(|e| format!("the fab job database {} does not read ({e})", db_path.display()))?;
         if !meta.file_type().is_file() {
@@ -731,14 +724,7 @@ impl FabJobs {
     }
 }
 
-/// The land-door `receipts` arm (`fleetd land-door receipts --tree <merge-tree-sha> --base <main-sha>`, dispatched
-/// from crate::main beside the door verb): prints the id of the one green land-gate job that may be reused for the
-/// candidate's merge tree onto main, or nothing (empty output, exit 0) — the producer-side peer of the door's own
-/// reuse check. gen3's prior art is land/pushhook/pushtests.py `lane_receipts`/`receipt_cover` (gen3 archive
-/// :2721/:2766, discovery call site ~:6172); gen3 stopped when the gen5 door port left this file's FabJobs reader
-/// unwired (no CLI verb), so the verb is wired here to the same reader (`FabJobs::jobs` above, lander::Settings),
-/// never to a new Bash twin. Anything unreadable (no fabd root, no database, a bad row) prints nothing: the producer
-/// then gates the tip itself, which is the safe direction.
+/// The land-door `receipts` arm (`fleetd land-door receipts --tree <merge-tree-sha> --base <main-sha>`, dispatched from crate::main beside the door verb): prints the id of the one green land-gate job that may be reused for the candidate's merge tree onto main, or nothing (empty output, exit 0) — the producer-side peer of the door's own reuse check.
 pub fn receipts_cmd(fab_home: &Path, tree: &str, base: &str) -> i32 {
     let Some((settings, mut jobs)) = FabJobs { fab_home: fab_home.to_path_buf() }.jobs() else { return 0 };
     if !settings.lane_receipts {
@@ -974,7 +960,7 @@ mod hardening_tests {
             extra.insert("cpu_s".into(), json!(cpu));
             let mut job = sample_job(vec!["gate".into()], extra);
             job.job_id = id.into();
-            let spec = serde_json::to_vec(&json!({"gen5": job})).unwrap();
+            let spec = serde_json::to_vec(&json!({"current": job})).unwrap();
             conn.execute(
                 "INSERT INTO jobs VALUES ('proj', ?1, 'repo', 'SUCCEEDED', 1, 'LAND', 1000, 0, 1000, 'node1', ?1)",
                 rusqlite::params![id],
@@ -997,7 +983,7 @@ mod hardening_tests {
     }
 
     #[test]
-    fn proof_jobs_reads_gen5_and_gen3_jobs_with_attempts_and_incremental_cursor() {
+    fn proof_jobs_reads_current_and_prior_jobs_with_attempts_and_incremental_cursor() {
         let dir = std::env::temp_dir().join(format!(
             "proof-jobs-landfab-{}-{}",
             std::process::id(),
@@ -1011,7 +997,6 @@ mod hardening_tests {
         std::fs::create_dir_all(fab_home.join("_global")).unwrap();
         std::fs::create_dir_all(&global).unwrap();
         std::fs::create_dir_all(&state).unwrap();
-        // No land.fabd_state_root: resolves via <fabd_node.root>/state as live fleet-fleetd-gen5 does.
         std::fs::write(
             global.join("settings.json"),
             serde_json::to_vec(&json!({"fabd_node.root": fabd_root.to_str().unwrap()})).unwrap(),
@@ -1030,15 +1015,14 @@ mod hardening_tests {
         )
         .unwrap();
 
-        // 1. Gen5 land-gate job: has running_ms/finished_ms, NO cpu_s.
         let gate_spec = serde_json::to_vec(&json!({
             "argv": ["bash", "-c", "exec bash scripts/land-gate --base \"$1\"", "land-gate", "0000"],
             "tip": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-            "gen5": {"created_ms": 1_000_000, "finished_ms": 1_120_000, "extra": {"kind": "TEST"}}
+            "current": {"created_ms": 1_000_000, "finished_ms": 1_120_000, "extra": {"kind": "TEST"}}
         }))
         .unwrap();
         let gate_att = serde_json::to_vec(&json!({
-            "gen5": {"started_ms": 1_010_000, "running_ms": 1_015_000, "finished_ms": 1_120_000}
+            "current": {"started_ms": 1_010_000, "running_ms": 1_015_000, "finished_ms": 1_120_000}
         }))
         .unwrap();
         conn.execute("INSERT INTO jobs VALUES ('p', 'j_gate', 'r', 'SUCCEEDED', 1, 'TEST', 1000, 0, 120000, 'n1', 'o1')", []).unwrap();
@@ -1046,27 +1030,26 @@ mod hardening_tests {
         conn.execute("INSERT INTO job_results VALUES ('p', 'j_gate', 0, '', NULL, 1120)", []).unwrap();
         conn.execute("INSERT INTO attempts VALUES ('p', 'j_gate', 'ek1', 'a1', 1, 'n1', 1, 0, 'FINISHED', ?1)", rusqlite::params![gate_att]).unwrap();
 
-        // 2. Gen3 serves.land.head rung job with payload_started_at and cpu_s.
-        let gen3_spec = serde_json::to_vec(&json!({
+        let prior_spec = serde_json::to_vec(&json!({
             "argv": ["bash", "-c", "echo PUSH-START m 0"],
             "serves": {"land": {"head": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}},
-            "gen5": {"created_ms": 2_000_000, "finished_ms": 2_180_000, "extra": {"kind": "TEST", "cpu_s": 55.5}}
+            "current": {"created_ms": 2_000_000, "finished_ms": 2_180_000, "extra": {"kind": "TEST", "cpu_s": 55.5}}
         }))
         .unwrap();
-        let gen3_att = serde_json::to_vec(&json!({
+        let prior_att = serde_json::to_vec(&json!({
             "contention": {"payload_started_at": 2030.0}
         }))
         .unwrap();
-        conn.execute("INSERT INTO jobs VALUES ('p', 'j_gen3', 'r', 'SUCCEEDED', 1, 'TEST', 1000, 0, 180000, 'n1', 'o2')", []).unwrap();
-        conn.execute("INSERT INTO job_specs VALUES ('p', 'j_gen3', ?1, 2000)", rusqlite::params![gen3_spec]).unwrap();
-        conn.execute("INSERT INTO job_results VALUES ('p', 'j_gen3', 0, '', NULL, 2180)", []).unwrap();
-        conn.execute("INSERT INTO attempts VALUES ('p', 'j_gen3', 'ek2', 'a2', 1, 'n1', 1, 0, 'FINISHED', ?1)", rusqlite::params![gen3_att]).unwrap();
+        conn.execute("INSERT INTO jobs VALUES ('p', 'j_prior', 'r', 'SUCCEEDED', 1, 'TEST', 1000, 0, 180000, 'n1', 'o2')", []).unwrap();
+        conn.execute("INSERT INTO job_specs VALUES ('p', 'j_prior', ?1, 2000)", rusqlite::params![prior_spec]).unwrap();
+        conn.execute("INSERT INTO job_results VALUES ('p', 'j_prior', 0, '', NULL, 2180)", []).unwrap();
+        conn.execute("INSERT INTO attempts VALUES ('p', 'j_prior', 'ek2', 'a2', 1, 'n1', 1, 0, 'FINISHED', ?1)", rusqlite::params![prior_att]).unwrap();
 
         // 3. Lane own-test job still RUNNING during pass 1.
         let own_spec = serde_json::to_vec(&json!({
             "argv": ["bash", "-lc", "cargo test -p fleetd-gates"],
             "tip": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-            "gen5": {"created_ms": 3_000_000, "extra": {"kind": "TEST"}}
+            "current": {"created_ms": 3_000_000, "extra": {"kind": "TEST"}}
         }))
         .unwrap();
         conn.execute("INSERT INTO jobs VALUES ('p', 'j_own', 'r', 'RUNNING', 1, 'TEST', 1000, 0, 60000, 'n1', 'o3')", []).unwrap();
@@ -1083,7 +1066,7 @@ mod hardening_tests {
         assert_eq!(g.started, Some(1015.0));
         assert_eq!(g.finished, Some(1120.0));
         assert_eq!(g.cpu_s, None, "missing producer cpu_s must stay None, never 0");
-        let r3 = pass1.iter().find(|j| j.job_id == "j_gen3").unwrap();
+        let r3 = pass1.iter().find(|j| j.job_id == "j_prior").unwrap();
         assert!(r3.rung);
         assert_eq!(r3.serves_head.as_deref(), Some("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"));
         assert_eq!(r3.started, Some(2030.0));
@@ -1146,12 +1129,12 @@ mod hardening_tests {
                 "argv": ["bash", "-lc", "cargo test"],
                 "tip": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
                 "pad": big_pad,
-                "gen5": {"created_ms": 2_000_000 + i * 1000, "extra": {"kind": "TEST"}}
+                "current": {"created_ms": 2_000_000 + i * 1000, "extra": {"kind": "TEST"}}
             }))
             .unwrap();
             let att = serde_json::to_vec(&json!({
                 "pad": att_pad,
-                "gen5": {"started_ms": 2_001_000 + i * 1000}
+                "current": {"started_ms": 2_001_000 + i * 1000}
             }))
             .unwrap();
             conn.execute(
@@ -1174,7 +1157,7 @@ mod hardening_tests {
         let done_spec = serde_json::to_vec(&json!({
             "argv": ["bash", "-c", "exec bash scripts/land-gate --base 0000"],
             "tip": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
-            "gen5": {"created_ms": 1_500_000, "finished_ms": 1_550_000, "extra": {"kind": "TEST"}}
+            "current": {"created_ms": 1_500_000, "finished_ms": 1_550_000, "extra": {"kind": "TEST"}}
         }))
         .unwrap();
         conn.execute("INSERT INTO jobs VALUES ('p', 'j_done', 'r', 'SUCCEEDED', 1, 'TEST', 1000, 0, 50000, 'n1', 'od')", []).unwrap();
@@ -1205,7 +1188,7 @@ mod hardening_tests {
 
         // 2. DB+WAL moved (1 unrelated row inserted while all 40 TEST jobs stay RUNNING):
         //    must NOT re-read the 40 * 40 KB = 1.6 MiB spec+attempt blobs!
-        let other_spec = serde_json::to_vec(&json!({"argv": ["echo", "hi"], "gen5": {"created_ms": 2_100_000}})).unwrap();
+        let other_spec = serde_json::to_vec(&json!({"argv": ["echo", "hi"], "current": {"created_ms": 2_100_000}})).unwrap();
         conn.execute("INSERT INTO jobs VALUES ('p', 'j_other', 'r', 'SUCCEEDED', 1, 'BUILD', 1000, 0, 1000, 'n1', 'oo')", []).unwrap();
         conn.execute("INSERT INTO job_specs VALUES ('p', 'j_other', ?1, 2100)", rusqlite::params![other_spec]).unwrap();
         let t1 = std::time::Instant::now();
@@ -1284,7 +1267,7 @@ mod hardening_tests {
         let old_spec = serde_json::to_vec(&json!({
             "argv": ["bash", "-lc", "cargo test"],
             "tip": "0000000000000000000000000000000000000001",
-            "gen5": {"created_ms": 500_000, "finished_ms": 520_000, "extra": {"kind": "TEST"}}
+            "current": {"created_ms": 500_000, "finished_ms": 520_000, "extra": {"kind": "TEST"}}
         }))
         .unwrap();
         conn.execute("INSERT INTO jobs VALUES ('p', 'j_old_test', 'r', 'SUCCEEDED', 1, 'TEST', 1000, 0, 20000, 'n1', 'o_old')", []).unwrap();
@@ -1298,12 +1281,12 @@ mod hardening_tests {
             let spec = serde_json::to_vec(&json!({
                 "argv": ["cargo", "build"],
                 "pad": big_non_test_spec,
-                "gen5": {"created_ms": 2_000_000 + i * 1000, "finished_ms": 2_010_000 + i * 1000, "extra": {"kind": kind}}
+                "current": {"created_ms": 2_000_000 + i * 1000, "finished_ms": 2_010_000 + i * 1000, "extra": {"kind": kind}}
             }))
             .unwrap();
             let att = serde_json::to_vec(&json!({
                 "pad": big_non_test_att,
-                "gen5": {"started_ms": 2_001_000 + i * 1000}
+                "current": {"started_ms": 2_001_000 + i * 1000}
             }))
             .unwrap();
             conn.execute(
@@ -1341,12 +1324,12 @@ mod hardening_tests {
                 "argv": argv,
                 "tip": format!("{i:040x}"),
                 "pad": test_spec_pad,
-                "gen5": {"created_ms": 2_200_000 + i * 1000, "finished_ms": 2_250_000 + i * 1000, "extra": {"kind": "TEST", "cpu_s": 12.5}}
+                "current": {"created_ms": 2_200_000 + i * 1000, "finished_ms": 2_250_000 + i * 1000, "extra": {"kind": "TEST", "cpu_s": 12.5}}
             }))
             .unwrap();
             let att = serde_json::to_vec(&json!({
                 "pad": test_att_pad,
-                "gen5": {"running_ms": 2_205_000 + i * 1000, "finished_ms": 2_250_000 + i * 1000}
+                "current": {"running_ms": 2_205_000 + i * 1000, "finished_ms": 2_250_000 + i * 1000}
             }))
             .unwrap();
             conn.execute(
@@ -1378,12 +1361,12 @@ mod hardening_tests {
                 "argv": ["bash", "-lc", "cargo test"],
                 "tip": "ffffffffffffffffffffffffffffffffffffffff",
                 "pad": test_spec_pad,
-                "gen5": {"created_ms": 2_400_000 + i * 1000, "extra": {"kind": "TEST"}}
+                "current": {"created_ms": 2_400_000 + i * 1000, "extra": {"kind": "TEST"}}
             }))
             .unwrap();
             let att = serde_json::to_vec(&json!({
                 "pad": test_att_pad,
-                "gen5": {"running_ms": 2_405_000 + i * 1000}
+                "current": {"running_ms": 2_405_000 + i * 1000}
             }))
             .unwrap();
             conn.execute(
@@ -1451,11 +1434,11 @@ mod hardening_tests {
         let new_gate_spec = serde_json::to_vec(&json!({
             "argv": ["bash", "-c", "exec bash scripts/land-gate --base 0000", "land-gate", "0000"],
             "tip": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
-            "gen5": {"created_ms": 2_500_000, "finished_ms": 2_560_000, "extra": {"kind": "TEST", "cpu_s": 42.0}}
+            "current": {"created_ms": 2_500_000, "finished_ms": 2_560_000, "extra": {"kind": "TEST", "cpu_s": 42.0}}
         }))
         .unwrap();
         let new_gate_att = serde_json::to_vec(&json!({
-            "gen5": {"running_ms": 2_510_000, "finished_ms": 2_560_000}
+            "current": {"running_ms": 2_510_000, "finished_ms": 2_560_000}
         }))
         .unwrap();
         conn.execute("INSERT INTO jobs VALUES ('p', 'j_new_gate', 'r', 'SUCCEEDED', 1, 'TEST', 1000, 0, 60000, 'n1', 'o_new_gate')", []).unwrap();
@@ -1514,7 +1497,7 @@ mod hardening_tests {
         let rot_spec = serde_json::to_vec(&json!({
             "argv": ["bash", "-lc", "cargo test"],
             "tip": "1111111111111111111111111111111111111111",
-            "gen5": {"created_ms": 3_000_000, "finished_ms": 3_010_000, "extra": {"kind": "TEST"}}
+            "current": {"created_ms": 3_000_000, "finished_ms": 3_010_000, "extra": {"kind": "TEST"}}
         }))
         .unwrap();
         rconn.execute("INSERT INTO jobs VALUES ('p', 'j_rotated', 'r', 'SUCCEEDED', 1, 'TEST', 1000, 0, 10000, 'n1', 'o_rot')", []).unwrap();
@@ -1535,7 +1518,7 @@ mod hardening_tests {
         let repl_spec = serde_json::to_vec(&json!({
             "argv": ["bash", "-lc", "cargo test"],
             "tip": "2222222222222222222222222222222222222222",
-            "gen5": {"created_ms": 3_100_000, "finished_ms": 3_110_000, "extra": {"kind": "TEST"}}
+            "current": {"created_ms": 3_100_000, "finished_ms": 3_110_000, "extra": {"kind": "TEST"}}
         }))
         .unwrap();
         iconn.execute("DELETE FROM job_results", []).unwrap();

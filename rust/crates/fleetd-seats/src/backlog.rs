@@ -1,21 +1,8 @@
-//! `backlog` — the beacon's consumption census (gen3 `fleetd/seats/backlog.py` at 64d98515f670).
-//!
 //! Not the unanswered-ask ledger: a read can consume a row without answering it. The delivery and wake cursors decide
 //! what can still wake a seat. One resident census keeps, per (seat, session), each room's memo (generation, position,
 //! candidates); a read parses only appended bytes, bounded per room and per pass, and rotates the room first offered bytes
 //! so a hot room cannot starve a later one. The memo is never an authority: a scope, session or file change discards it,
 //! and unreadable evidence never proves an empty room. Nothing here writes a cursor or a persisted memo.
-//!
-//! THE SPLIT (gen5): the census's own state is this duty's (the memo, the seat's shared judgment [`Judged`] and its trim,
-//! one interned [`Cand`] a row, the pass budget and its rotation, the other-session clearing and the evidence). Every
-//! read of a room, a cursor, an ack or a scope is the chat duty's, so it comes through [`Rooms`], which the chat side
-//! implements over its store (fleetd-chat depends on this crate, never the reverse). Gen3's journal and ack caches
-//! (`_journals`, `_acks`) are caches of those reads and live with them.
-//!
-//! WHAT THE CENSUS KEEPS FOLLOWS ITS MEMOS, NOT ITS PASSES (gen3 64d98515f670, 12-04): a seat that reads between passes
-//! moves its cursor past the memo, so the memo's next read opens a span at the cursor and the bytes below it are never
-//! judged again. [`Backlog::read`] trims the seat's judgment of each room below the lowest `through` among the memos of
-//! the sessions it just read ([`Judged::trim`]); a room some session holds no current memo for is left whole.
 
 use crate::pytext::truthy;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -23,11 +10,8 @@ use std::sync::{Arc, Mutex, Weak};
 
 use serde_json::{json, Map, Value};
 
-/// Bytes one room may give one pass (gen3 `ROOM_BYTES`).
 pub const ROOM_BYTES: &str = "beacons.census_room_bytes";
-/// Bytes one seat's pass may read across its rooms (gen3 `PASS_BYTES`).
 pub const PASS_BYTES: &str = "beacons.census_pass_bytes";
-/// Session caches (and seat judgments) kept before the oldest is dropped (gen3 `SESSIONS_KEPT`).
 pub const SESSIONS_KEPT: &str = "beacons.census_sessions_kept";
 
 /// A parsed chat row.
@@ -42,8 +26,6 @@ pub struct RoomStat {
     pub ctime_ns: i64,
 }
 
-/// The delivery and wake cursor images of one (room, seat, session) and the room journal's epoch, read as one pair
-/// (gen3 `_pair`). Two reads that differ in any part mean a cursor moved during the census.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Pair {
     pub cur: Option<Value>,
@@ -62,8 +44,6 @@ pub struct Window {
     pub truncated: bool,
 }
 
-/// The rooms a seat's backlog can be in and how they were chosen (gen3 `Backlog._rooms`): `unfolded` rooms the owed
-/// index has not folded are UNKNOWN by count, never read and never empty.
 #[derive(Debug, Clone)]
 pub struct Choice {
     pub rooms: Vec<String>,
@@ -74,40 +54,29 @@ pub struct Choice {
 
 /// The chat duty's reads the census stands on. An `Err` is UNKNOWN, carried as the room's bounded reason.
 pub trait Rooms {
-    /// The seat's beacon scope (gen3 `address.seat_scope`).
     type Scope;
     /// The scope's fingerprint: a memo or a judgment made under another scope is discarded.
     fn fingerprint(&self, scope: &Self::Scope) -> String;
     /// An integer setting (`beacons.census_*`).
     fn setting(&self, key: &str) -> i64;
-    /// The rooms to read for this seat (gen3 `_rooms`); `Err` is an unreadable room namespace.
     fn rooms(&self, seat: &str, scope: &Self::Scope) -> Result<Choice, String>;
     /// The room file's stat; `Ok(None)` when it is gone.
     fn stat(&self, room: &str) -> Result<Option<RoomStat>, String>;
     /// Both cursor images and the journal epoch; `Err` for a fault, a prepared journal or a move during the read.
     fn pair(&self, room: &str, seat: &str, session: &str) -> Result<Pair, String>;
-    /// Complete rows from `pos` of the generation `at` names, at most `cap` bytes (gen3 `delivery.window`).
     fn window(&self, room: &str, at: &RoomStat, pos: u64, cap: u64) -> Option<Window>;
-    /// Whether the row reaches the seat at all (gen3 `deliverable(..., ambient=False, beacon=True)`).
     fn deliverable(&self, row: &Row, seat: &str, room: &str, scope: &Self::Scope) -> bool;
-    /// The row ids an ack row in the room acks for this (seat, session) (gen3 `delivery._acks`).
     fn acks(&self, row: &Row, seat: &str, session: &str) -> Vec<String>;
-    /// The ids the room's ack state records for this (seat, session), with the state's stamp (gen3 `_recorded`).
     fn recorded(&self, room: &str, seat: &str, session: &str) -> Result<(BTreeSet<String>, Value), String>;
     /// The ack state's stamp alone, for the race recheck.
     fn ack_stamp(&self, room: &str) -> Result<Value, String>;
-    /// For each admitted candidate span, whether the wake cursor still owes it (gen3 `delivery.reaching(admitted=True)`).
     #[allow(clippy::too_many_arguments)]
     fn reaching(&self, at: &RoomStat, wake: Option<&Value>, seat: &str, room: &str, scope: &Self::Scope, fresh: bool, spans: &[(u64, u64)]) -> Vec<bool>;
-    /// `(anchored, key)`: the row a cursor names its offset as standing after (gen3 `cursor.cursor_row`).
     fn cursor_row(&self, cur: &Value) -> (bool, Option<String>);
-    /// A row's replay key (gen3 `transport.row_key`).
     fn row_key(&self, row: &Row) -> String;
-    /// The clocked pass yields to hook bodies between rooms (gen3 `loopfirst.give_way`); a bare read never waits.
     fn give_way(&self) {}
 }
 
-/// What the census reads of an owed row, kept in its memo in place of the row (gen3 `owed_row`, task/12905).
 #[derive(Debug, Clone, PartialEq)]
 pub struct Owed {
     pub id: Value,
@@ -124,8 +93,6 @@ impl Owed {
     }
 }
 
-/// One owed row of one room copy at [at, end), interned: every session memo holding the row holds this one object, and
-/// it goes with the last memo that drops it (gen3 `Cand`).
 #[derive(Debug)]
 pub struct Cand {
     pub row: Owed,
@@ -133,8 +100,6 @@ pub struct Cand {
     pub end: u64,
 }
 
-/// Which rows of one room generation reach one seat under one scope: the byte spans already judged and the starts of the
-/// rows in them that reach it, shared by the seat's sessions (gen3 `Judged`).
 #[derive(Debug, Clone)]
 pub struct Judged {
     id: (u64, u64),
@@ -210,7 +175,6 @@ struct SessionCache {
     next: Option<String>,
 }
 
-/// Why a seat's census reads as it does: gen3 `read`'s evidence dict.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Evidence {
     pub oldest: Option<(String, String)>,
@@ -218,6 +182,8 @@ pub struct Evidence {
     pub oldest_row: Option<Value>,
     pub newest_row: Option<Value>,
     pub owed_at: Vec<f64>,
+    /// The rows `owed_at` dates, in its order: room, id, from, ts.
+    pub owed_rows: Vec<Value>,
     pub scanned: Vec<String>,
     pub seen: Vec<(String, String)>,
     pub bounded: BTreeMap<String, (String, String)>,
@@ -226,7 +192,6 @@ pub struct Evidence {
     pub unfolded: (usize, bool),
 }
 
-/// One census read: the oldest owed row's age, why it is UNKNOWN when it is, and the evidence (gen3 `(waited, why, evidence)`).
 #[derive(Debug, Clone, PartialEq)]
 pub struct Reading {
     pub waited: Option<f64>,
@@ -245,7 +210,6 @@ pub struct Kept {
     pub owed: BTreeMap<String, usize>,
 }
 
-/// A map that drops its least recently put entry past a bound (gen3's dict pop-and-reinsert, oldest evicted first).
 struct Lru<K, V> {
     seq: u64,
     map: HashMap<K, (u64, V)>,
@@ -295,7 +259,6 @@ struct Inner {
     judged_n: u64,
 }
 
-/// The resident census (gen3 `Backlog`): one per process, shared by the verb and the clocked pass.
 pub struct Backlog<R: Rooms> {
     rooms: R,
     own_senders: BTreeSet<String>,
@@ -305,7 +268,7 @@ pub struct Backlog<R: Rooms> {
 type Found = (Vec<Arc<Cand>>, &'static str, Option<String>, Option<Memo>);
 
 impl<R: Rooms> Backlog<R> {
-    /// `own_senders`: the census's own alarm rows, never part of the backlog they name (11-11).
+    /// `own_senders`: the census's own alarm rows, never part of the backlog they name.
     pub fn new(rooms: R, own_senders: &[&str]) -> Self {
         Backlog { rooms, own_senders: own_senders.iter().map(|s| (*s).to_owned()).collect(), inner: Mutex::new(Inner::default()) }
     }
@@ -315,7 +278,6 @@ impl<R: Rooms> Backlog<R> {
         &self.rooms
     }
 
-    /// What the census holds now (the 64d98515f670 tooth's reading).
     pub fn kept(&self) -> Kept {
         let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let mut kept = Kept { bytes_read: inner.bytes_read, judged: inner.judged_n, cands: inner.interned.values().filter(|w| w.strong_count() > 0).count(), spans: BTreeMap::new(), owed: BTreeMap::new() };
@@ -329,7 +291,7 @@ impl<R: Rooms> Backlog<R> {
     }
 
     /// One census read of `seat` under `session` and each of `also`, the seat's other sessions known to be its own: a
-    /// row one of them consumed reached the seat and is no longer owed (11-11).
+    /// row one of them consumed reached the seat and is no longer owed.
     pub fn read(&self, seat: &str, session: Option<&str>, scope: &R::Scope, now: f64, also: &[&str]) -> Reading {
         let mut ev = Evidence { estate: ("unknown".into(), Some("no census ran".into())), unfolded: (0, true), ..Evidence::default() };
         let Some(session) = session.filter(|s| !s.is_empty()) else {
@@ -341,9 +303,6 @@ impl<R: Rooms> Backlog<R> {
             Err(_) => return Reading { waited: None, why: Some("room namespace unreadable".into()), evidence: ev },
         };
         ev.basis = Some(choice.basis.clone());
-        // ONE VISIT A ROOM A PASS: the memo is keyed on the room's name and a visit takes it, so a name listed twice read
-        // its second copy cold from the cursor every pass and counted each owed row there twice (12-12: five rooms of
-        // fleet-rebuild-neon's, 41 rows).
         let mut listed = BTreeSet::new();
         let rooms: Vec<String> = choice.rooms.iter().filter(|r| listed.insert(r.as_str())).cloned().collect();
         let mut hits = self.pass(&mut inner, seat, session, scope, &rooms, &mut ev);
@@ -374,15 +333,15 @@ impl<R: Rooms> Backlog<R> {
                 why = Some("addressed row timestamp unreadable".into());
                 continue;
             };
-            ev.owed_at.push(at);
             let (id, from, ts) = (id_str(&c.row.id), or_q(&c.row.from), or_q(&c.row.ts));
+            ev.owed_at.push(at);
+            ev.owed_rows.push(json!({"room": room, "id": id, "from": from, "ts": ts}));
             if oldest.is_none_or(|o| at < o) {
                 oldest = Some(at);
                 ev.oldest = Some((room.clone(), id.clone()));
                 ev.oldest_at = Some(at);
                 ev.oldest_row = Some(json!({"room": room, "id": id, "from": from, "ts": ts}));
             }
-            // The attended pane wake names THIS row's read: a newer room or meld row is what a mid-turn seat still owes.
             if newest.is_none_or(|n| at >= n) {
                 newest = Some(at);
                 ev.newest_row = Some(json!({"room": room, "id": id, "from": from, "ts": ts, "dm": c.row.dm, "meld": c.row.meld}));
@@ -406,10 +365,9 @@ impl<R: Rooms> Backlog<R> {
     }
 
     fn kept_bound(&self) -> usize {
-        usize::try_from(self.rooms.setting(SESSIONS_KEPT)).unwrap_or(1).max(1)
+        usize::try_from(self.rooms.setting(SESSIONS_KEPT)).unwrap_or(512).max(1)
     }
 
-    /// One session's read of every room: [(room, cand)] it still owes, with `ev` filled in (gen3 `_pass`).
     fn pass(&self, inner: &mut Inner, seat: &str, session: &str, scope: &R::Scope, rooms: &[String], ev: &mut Evidence) -> Vec<(String, Arc<Cand>)> {
         let fp = self.rooms.fingerprint(scope);
         let key = (seat.to_lowercase(), session.to_owned());
@@ -457,7 +415,6 @@ impl<R: Rooms> Backlog<R> {
         hits
     }
 
-    /// One room for one session (gen3 `_room`): its owed candidates, the outcome word, its reason and the memo to keep.
     #[allow(clippy::too_many_arguments)]
     fn room(&self, room: &str, seat: &str, session: &str, scope: &R::Scope, prior: Option<Memo>, budget: &mut i64,
             verdicts: Option<&mut HashMap<String, Judged>>, work: &mut Work<'_>) -> Found {
@@ -605,7 +562,6 @@ impl<R: Rooms> Backlog<R> {
         verdict
     }
 
-    /// (start, replay key): where this session's delivery cursor stands in this generation (gen3 `consumed`).
     fn consumed(&self, cur: Option<&Value>, st: &RoomStat) -> (u64, Option<String>) {
         let Some(cur) = cur else { return (0, None) };
         let same = at_file(cur, st) && off(cur) <= st.size;
@@ -627,7 +583,6 @@ struct Work<'a> {
     judged_n: &'a mut u64,
 }
 
-/// The one Cand for the row at [at, end) of this room copy: the interned one when it is the same row (gen3 `_cand`).
 fn intern(work: &mut Work<'_>, st: &RoomStat, row: &Row, at: u64, end: u64) -> Arc<Cand> {
     let (key, slim) = ((st.dev, st.ino, at), Owed::of(row));
     if let Some(cand) = work.interned.get(&key).and_then(Weak::upgrade).filter(|c| c.end == end && c.row == slim) {
@@ -638,7 +593,6 @@ fn intern(work: &mut Work<'_>, st: &RoomStat, row: &Row, at: u64, end: u64) -> A
     cand
 }
 
-/// Bound the seat's shared judgment by the memos of the sessions just read (gen3 `_trim`, 64d98515f670).
 fn trim(inner: &mut Inner, seat: &str, sessions: &[&str]) {
     let seat_key = seat.to_lowercase();
     let Inner { seats, judged, .. } = inner;
@@ -652,7 +606,6 @@ fn trim(inner: &mut Inner, seat: &str, sessions: &[&str]) {
     }
 }
 
-/// gen3 `current`: a memo of this generation, not past its end, whose end has not been rewritten in place.
 fn current(id: (u64, u64), through: u64, ct: i64, st: &RoomStat) -> bool {
     id == (st.dev, st.ino) && through <= st.size && !(through == st.size && ct != st.ctime_ns)
 }
@@ -665,7 +618,6 @@ fn off(cur: &Value) -> u64 {
     cur.get("off").and_then(Value::as_u64).unwrap_or(0)
 }
 
-/// gen3 `cursor._replaced_in_place`: the cursor's file at exactly its offset is a different file (a reused inode).
 fn replaced_in_place(st: &RoomStat, cur: &Value) -> bool {
     match (cur.get("ct").and_then(Value::as_i64), cur.get("off").and_then(Value::as_u64)) {
         (Some(ct), Some(o)) => at_file(cur, st) && st.size == o && st.ctime_ns != ct,

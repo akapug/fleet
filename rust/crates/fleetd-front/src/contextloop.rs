@@ -1,27 +1,9 @@
-//! `fleet loop [SEAT] [--session ID] [--W N] [--F N] [--G N] [--M N] [--D N] [--json]` (duty 1): fleetd/contextloop.py, one
-//! seat's context loop read from its own Claude transcript. Ported from gen3's Rust arm (fleet-rebuild a760f49072
-//! rust/crates/fleetd-bin/src/cli_loop.rs) onto gen5's seams: settings through duty 11's fold, the roster through duty 9's
-//! checked read, the held folds in the front's own [`LoopEstate`].
-//!
 //! The model is Python's, ported line for line: the streamed fold of the transcript (`_consume`, resumed from the last
 //! complete line and kept per transcript, `loop.cache_max` at once), what the fold says (`series`, `floor`, `floors`,
 //! `summary_size`, `window_estimate`), the replay (`knobs`, `prep`, `simulate`, `actual`, `best`) and which
 //! transcript is a seat's (the chat roster's session and cwd, the config homes `seatconfig.claude_homes` names and every
 //! minted seat's projects root). The JSON answer is built in Python's own key order and written by `json.dumps`'s rules
 //! ([`pyjson::dumps_default`]), so the bytes are the ones the Python front prints.
-//!
-//! Exact or refused, never guessed: a record Python's fold would crash on (a non-object record, a non-string id or
-//! name), a timestamp spelling `datetime.fromisoformat` reads that this port does not, a knob `float()` reads that this
-//! port does not, a setting outside its catalog law, and a transcript line in an encoding other than UTF-8 each answered
-//! `op_not_native` in gen3, which retried them on its Python verb. Gen5 ships no Python, so each is refused here by name
-//! (exit 2, `not served natively`), never answered with a guess.
-//!
-//! Python's `str` is held as UTF-16 code units ([`Py`]), as gen3's port held it, so code point counts and a lone
-//! surrogate's arithmetic stay Python's; the transcript line is parsed by gen5's `fleetd_infra::pyjson` and carried over.
-//! Divergence: gen5's parser holds a `str` as UTF-8, so a line with a JSON-escaped lone surrogate does not parse here and
-//! is skipped, where gen3 deferred it. The fold runs on its own thread and a read that
-//! outlasts `loop.read_wall_s` answers `folding` (exit 3) with the read going on behind it, as Python's
-//! `Folds.read_within` does.
 
 use std::collections::{HashMap, VecDeque};
 use std::fs::{self, File};
@@ -91,7 +73,6 @@ const BUDGETS: &[(&str, i64, &str, &str, i64, i64)] = &[
     ("inject.jit_cap", 8, "matched entries per turn", "entries", 1, 32),
     ("inject.turn_entry_budget", 8, "entries per turn over every firing lane", "entries", 1, 64),
 ];
-/// The fixed caps `budgets()` lists after the settings (fleetd/hooks/inject/_common.py LINE_CAP, STEER_CAP, WHO_CAP).
 const CAPS: &[(i64, &str)] = &[(400, "one entry's line"), (280, "one reflex steer"), (350, "the operator digest")];
 
 
@@ -878,7 +859,6 @@ fn fold_read(slot: &Slot, path: &Path, home: &[u16]) -> Result<(), FoldErr> {
         if meta.is_dir() {
             return Err(FoldErr::Os);
         }
-        // fail-open-allow: gen3 contextloop.py: a transcript that does not open is the fold OSError, carried as FoldErr::Os
         let mut file = File::open(path).map_err(|_| FoldErr::Os)?;
         file.seek(SeekFrom::Start(fold.offset)).map_err(|_| FoldErr::Os)?;
         let mut reader = BufReader::with_capacity(1 << 20, file);
@@ -1325,7 +1305,6 @@ fn exact_index(fleet_home: &str) -> Result<Exact, Defer> {
     if best.1.is_empty() {
         return Ok(Exact::default());
     }
-    // fail-open-allow: gen3 contextloop.py: an unreadable export holds no exact parts
     let Ok(bytes) = fs::read(&best.1) else { return Ok(Exact::default()) };
     let Ok(text) = String::from_utf8(bytes) else { return Ok(Exact::default()) };
     let doc = match pyjson::loads(&text) {
@@ -2123,8 +2102,7 @@ fn refuse(why: String) -> Answer {
     Answer { lines: Vec::new(), notes: vec![why], rc: 2 }
 }
 
-/// `fleet loop ARGS` (ops.py `loop_verb` -> contextloop.py `serve`): `args` the words after the verb. A case gen3's port
-/// handed back to its Python verb is refused by name (the module doc).
+/// `fleet loop ARGS` (ops.py `loop_verb` -> contextloop.py `serve`): `args` the words after the verb.
 pub fn answer(mount: &LoopEstate, args: &[String]) -> Answer {
     if asks_help(args) {
         return Answer { lines: USAGE.split('\n').map(String::from).collect(), notes: Vec::new(), rc: 0 };
@@ -2174,8 +2152,6 @@ fn serve(mount: &LoopEstate, args: &[String]) -> Result<Answer, Defer> {
     }
     let wall_s = number_setting(mount, "loop.read_wall_s", 1.0, 25.0)?;
     let fleet_global = &mount.fleet_global;
-    // The fleet home is the global dir's parent, as every gen5 reader takes it (crate::indexcap, crate::claudewrites):
-    // gen3 required the dir be named `_global`, but a gen5 front run under FLEETD_STATE_ROOT names one root for both.
     let fleet_home = utf8(fleet_global.parent().ok_or("cli.run.loop.fleet_home")?)?;
     let lm = mount.arm_mount(|_| LoopMount::new());
     let seat_s = seat.as_deref().filter(|s| !s.is_empty());
@@ -2210,8 +2186,6 @@ fn serve(mount: &LoopEstate, args: &[String]) -> Result<Answer, Defer> {
 
 // ---------------------------------------------------------------------------------------------------- Python's values
 
-/// One JSON value as Python holds it, a `str` as its UTF-16 code units (gen3 `fleetd_core::pyjson::Py`): the fold counts
-/// code points and slices by them as Python does.
 #[derive(Clone, Debug, PartialEq)]
 enum Py {
     Null,
@@ -2223,7 +2197,6 @@ enum Py {
     Dict(Vec<(Vec<u16>, Py)>),
 }
 
-/// `json.loads` and `json.dumps` over [`Py`], through gen5's Python-faithful parser and writer.
 mod pyjson {
     use super::Py;
     use fleetd_infra::pyjson::{self as infra, PyJson};

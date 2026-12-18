@@ -5,8 +5,6 @@ import (
 	"testing"
 )
 
-// supersedeKey spells fabd/client.py supersede_key's key byte for byte, so either client's run of one question supersedes
-// the other's and no other question's (tests/fabd/test_supersede.py ClientKey pins the same two values).
 func TestSupersedeKeyIsTheWholeQuestionSpelledAsThePythonClientSpellsIt(t *testing.T) {
 	repo := makeGitRepo(t)
 	if key := supersedeKey(repo, []string{"true"}, "", ""); key != "" {

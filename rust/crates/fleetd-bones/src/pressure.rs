@@ -1,25 +1,3 @@
-//! The host's pinned cores and agents.slice's memory, recorded at rest by duty 5's clock: gen3 fleetd/bones/pressure.py
-//! (8262f656f1, 368 lines), moved here line for line. It replaced gen 1's minute `fleet-pressure-watch` timer.
-//!
-//!   tick `pressure-cores`   every `pressurewatch.cores_sample_s`: one /proc/stat read stepped through gen 1's
-//!                           `cores_step` on gen 1's record (`<fleet global>/.state/pressure-watch-cores.json`) under gen 1's
-//!                           lock, taken without waiting. The capacity reader reads that record as the hub's busy share.
-//!                           The clock never opens or closes an emergency.
-//!   tick `pressure-memory`  every `bones.pressure.memory_sample_s`: agents.slice's memory.current, every counter of its
-//!                           memory.events and the `bones.pressure.memory_top` biggest processes by RSS in the slice, one
-//!                           row appended to `<fleet global>/.state/memory-ring.jsonl`, trimmed only past its cap.
-//!
-//! gen3's third arm (`pressure-stall`) started the retired `fleet-pressure-watch.service` and was removed with no
-//! successor (gen3 c51563298d); machine pressure is judged by the stack board's hub layer (stack_pass/hub.rs).
-//!
-//! gen3's known defects, each a case of blackbox/05-bones-timers/pressure/cases.json or a test in tests/pressure.rs:
-//!   642e1c61dd a torn record read as {} erased an open emergency: a record that does not read is UNKNOWN, nothing is
-//!              written back. The record is kept as the object it read, so a key this port does not name (gen 1's
-//!              `late`, an `episode`) is written back as it was.
-//!   e67273fcd6 the ring was read and rewritten whole every tick (330 MB/h): a tick appends its one row.
-//!   f7e9fb0396 a short write is completed, a failed one rolled back; the trim is one suffix copy.
-//!   7a00e882a9 / 7917a32d86 / 168536a586 a torn ring tail is cut back to its last complete row, the scan proving each
-//!              window it reads; a tail it cannot prove is refused, never cut.
 
 use crate::clock::{Body, Ctx, Mount, Outcome};
 use crate::settings::{file_values, value};
@@ -28,6 +6,7 @@ use crate::Bones;
 use fleetd_infra::fs::{create_private_dirs, open_no_follow, read_no_follow, replace_atomic, LockGuard, ReplaceOptions};
 use fleetd_infra::pyjson::dumps_value;
 use serde_json::{json, Map, Value};
+use std::collections::VecDeque;
 use std::fs::OpenOptions;
 use std::io::{self, Read, Write};
 use std::os::unix::fs::{FileExt, MetadataExt, OpenOptionsExt};
@@ -37,18 +16,14 @@ use std::time::{Duration, UNIX_EPOCH};
 
 pub const CORES_TICK: &str = "timer:kernel:tick:pressure-cores";
 pub const MEMORY_TICK: &str = "timer:kernel:tick:pressure-memory";
-/// Gen 1's MAX_GAP_S: past three minutes between two reads nothing proves a run held.
 pub const MAX_GAP_S: f64 = 180.0;
 pub const CORES_STATE: &str = "pressure-watch-cores.json";
 /// The memory ring: one JSONL row per sample, appended each tick and trimmed only past `bones.pressure.memory_ring_max_bytes`.
 pub const MEMORY_RING: &str = "memory-ring.jsonl";
-/// gen3 slicelimits.py `MEMORY_EVENTS`: every memory.events counter a row carries (an absent one is null, never 0).
 pub const MEMORY_EVENTS: [&str; 7] = ["low", "high", "max", "oom", "oom_kill", "oom_group_kill", "sock_throttled"];
-/// gen3 slicelimits.py `UNIT`.
 const UNIT: &str = "agents.slice";
 /// How far back a torn ring tail is scanned for its last newline before the whole file is given up as unusable.
 const TAIL_SCAN: u64 = 1 << 16;
-/// gen3 ledgerfile.py `LOCK_SUFFIX`; gen 1's record lock uses the same suffix.
 const LOCK: &str = ".lock";
 const STATE_MAX: u64 = 4 << 20;
 const PROCS_MAX: u64 = 16 << 20;
@@ -58,12 +33,10 @@ fn safe_duration_secs(secs: f64) -> Duration {
     fleetd_infra::time::safe_duration_secs(secs)
 }
 
-/// gen3 `_num`: a JSON number, never a bool.
 fn num(v: Option<&Value>) -> Option<f64> {
     v.filter(|v| v.is_number()).and_then(Value::as_f64)
 }
 
-/// The cores arm's knobs (gen3 `Pressure.knobs`).
 #[derive(Clone, Debug)]
 pub struct Knobs {
     pub enabled: bool,
@@ -205,8 +178,6 @@ fn parse_statm_rss(bytes: &[u8]) -> Option<u64> {
     std::str::from_utf8(rss).ok()?.parse::<u64>().ok()
 }
 
-/// (busy, total) jiffies since boot from /proc/stat's `cpu` line, or None (gen 1's host_cpu).
-/// Reads only the first line so multi-core hosts whose whole `/proc/stat` exceeds 4 KiB still read.
 pub fn host_cpu(proc: &Path) -> Option<(u64, u64)> {
     let mut buf = [0u8; 256];
     let n = read_proc_line(&proc.join("stat"), &mut buf)?;
@@ -224,7 +195,6 @@ pub fn host_cpu(proc: &Path) -> Option<(u64, u64)> {
     Some((total.saturating_sub(vals[3]).saturating_sub(vals[4]), total))
 }
 
-/// gen3 `busy_pct`: the busy share between two (busy, total) readings, or None.
 pub fn busy_pct(a: (f64, f64), b: Option<(u64, u64)>) -> Option<f64> {
     let (b0, b1) = b.map(|(x, y)| (x as f64, y as f64))?;
     if b1 <= a.1 || b0 < a.0 {
@@ -233,15 +203,12 @@ pub fn busy_pct(a: (f64, f64), b: Option<(u64, u64)>) -> Option<f64> {
     Some((100.0 * (b0 - a.0) / (b1 - a.1)).min(100.0))
 }
 
-/// gen3 `_last_counters`: the last reading's (at, busy, total) and its `at` as written, when all three are numbers.
 fn last_counters(state: &Map<String, Value>) -> Option<(Value, f64, f64, f64)> {
     let last = state.get("last")?.as_object()?;
     let (at, busy, total) = (num(last.get("at"))?, num(last.get("busy"))?, num(last.get("total"))?);
     Some((last["at"].clone(), at, busy, total))
 }
 
-/// Gen 1's `cores_step`, moved unchanged: move the hot run and the clear run by one sample -> "fire", "clear" or None.
-/// `state` is the record as it read, so every key this step does not name is kept.
 pub fn cores_step(state: &mut Map<String, Value>, counters: Option<(u64, u64)>, now: f64, k: &Knobs) -> Option<&'static str> {
     let last = last_counters(state);
     let gap = last.as_ref().map(|l| now - l.1);
@@ -291,7 +258,6 @@ pub fn cores_step(state: &mut Map<String, Value>, counters: Option<(u64, u64)>, 
     since("run_since", state).filter(|r| now - r >= k.sustain_s).map(|_| "fire")
 }
 
-/// gen3 `_load`: gen 1's record, {} when it is not there, None when it is there and does not read as an object.
 fn load(path: &Path) -> Option<Map<String, Value>> {
     match read_no_follow(path, STATE_MAX, false) {
         Err(e) if e.kind() == io::ErrorKind::NotFound => Some(Map::new()),
@@ -303,7 +269,6 @@ fn load(path: &Path) -> Option<Map<String, Value>> {
     }
 }
 
-/// The page size /proc's statm counts in, from this process's auxiliary vector (AT_PAGESZ, gen3 `os.sysconf("SC_PAGE_SIZE")`).
 fn page_size(proc: &Path) -> Option<u64> {
     const AT_PAGESZ: u64 = 6;
     let (raw, _) = read_no_follow(&proc.join("self").join("auxv"), 1 << 16, false).ok()?;
@@ -314,7 +279,6 @@ fn page_size(proc: &Path) -> Option<u64> {
     })
 }
 
-/// The at-rest owner of the cores arm and the memory ring (gen3 `Pressure`). `fleet` overrides agents.slice's dir.
 pub struct Pressure {
     pub state_dir: PathBuf,
     pub roots: Roots,
@@ -322,13 +286,11 @@ pub struct Pressure {
     /// The ring's row count, known only from a trim's one read.
     ring_rows: Option<u64>,
     page: Option<u64>,
-    /// What each arm last did (gen3 `report`): `cores` and `memory`, each a reading or the words for why not.
     pub report: Map<String, Value>,
 }
 
 impl Pressure {
     pub fn new(state_root: &Path, roots: Roots, fleet: Option<PathBuf>) -> Pressure {
-        // The page size is this process's own (gen3 `os.sysconf`), whatever proc tree the readings come from.
         let page = page_size(Path::new("/proc"));
         Pressure { state_dir: state_root.join(".state"), roots, fleet, ring_rows: None, page, report: Map::new() }
     }
@@ -368,7 +330,6 @@ impl Pressure {
         self.state_dir.join(MEMORY_RING)
     }
 
-    /// gen3 slicelimits.py `fleet_slice`: agents.slice, found from this process's own unified cgroup line.
     fn fleet_slice(&self) -> Result<PathBuf, String> {
         if let Some(fleet) = &self.fleet {
             return Ok(fleet.clone());
@@ -459,8 +420,6 @@ impl Pressure {
                 _ => None,
             })
             .collect();
-        // gen3 slicelimits.py `memory_events`: a file that does not read is {} (no counters at all); one that reads names
-        // all seven, an absent counter null.
         let events: Map<String, Value> = match events {
             None => Map::new(),
             Some(_) => MEMORY_EVENTS.iter().map(|k| ((*k).to_owned(), got.get(*k).cloned().unwrap_or(Value::Null))).collect(),
@@ -533,26 +492,50 @@ impl Pressure {
         Ok((file.metadata()?.len(), repaired))
     }
 
-    /// The ring's one whole-file read: drop the rows older than `memory_ring_h` hours, then the oldest until the file is at or
-    /// under `low` bytes, and write the rest back in one rename. -> (rows kept, bytes written), or None when it would not read.
+    /// Stream the ring line by line: drop rows older than `memory_ring_h` hours, then drop the oldest until the kept
+    /// window is at or under `low` bytes, and write the rest back in one rename. -> (rows kept, bytes written), or None
+    /// when the ring cannot be opened as a regular file.
     fn trim_ring(path: &Path, now: f64, low: u64, s: &PressureSettings) -> io::Result<Option<(u64, u64)>> {
         let cut = now - s.memory_ring_h * 3600.0;
-        let ring_max = s.memory_ring_max_bytes.saturating_mul(2).clamp(1 << 20, 128 << 20);
-        let Ok((raw, _)) = read_no_follow(path, ring_max, false) else { return Ok(None) };
-        let lines: Vec<String> = String::from_utf8_lossy(&raw)
-            .split_inclusive('\n')
-            .filter_map(|line| fleetd_infra::json::decode::<Value>(line.trim_end_matches('\n').as_bytes()).ok())
-            .filter(|row| row.is_object() && num(row.get("at")).is_some_and(|at| at >= cut))
-            .map(|row| dumps_value(&row, None, true) + "\n")
-            .collect();
-        let mut total: u64 = lines.iter().map(|l| l.len() as u64).sum();
-        let mut first = 0;
-        while first < lines.len() && total > low {
-            total -= lines[first].len() as u64;
-            first += 1;
+        let file = match open_no_follow(path, OpenOptions::new().read(true), true) {
+            Ok(f) => f,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e),
+        };
+        let Ok(meta) = file.metadata() else { return Ok(None) };
+        if !meta.is_file() {
+            return Ok(None);
         }
-        let kept = &lines[first..];
-        replace_atomic(path, kept.concat().as_bytes(), ReplaceOptions { mode: 0o644 }).map_err(|e| io::Error::other(e.to_string()))?;
+        let mut kept: VecDeque<String> = VecDeque::new();
+        let mut total: u64 = 0;
+        let read = fleetd_infra::lines::Lines::new(&file, 0).for_each(|line| {
+            if line.over_long {
+                return;
+            }
+            let raw = line.bytes().strip_suffix(b"\r").unwrap_or(line.bytes());
+            let Ok(row) = fleetd_infra::json::decode::<Value>(raw) else { return };
+            if !(row.is_object() && num(row.get("at")).is_some_and(|at| at >= cut)) {
+                return;
+            }
+            let encoded = dumps_value(&row, None, true) + "\n";
+            total = total.saturating_add(encoded.len() as u64);
+            kept.push_back(encoded);
+            while total > low {
+                let Some(dropped) = kept.pop_front() else { break };
+                total = total.saturating_sub(dropped.len() as u64);
+            }
+        });
+        if meta.len() >= fleetd_infra::fs::COLD_FADVISE_BYTES {
+            fleetd_infra::fs::fadvise_dontneed(&file);
+        }
+        if read.is_err() {
+            return Ok(None);
+        }
+        let mut body = Vec::with_capacity(usize::try_from(total).unwrap_or(0));
+        for line in &kept {
+            body.extend_from_slice(line.as_bytes());
+        }
+        replace_atomic(path, &body, ReplaceOptions { mode: 0o644 }).map_err(|e| io::Error::other(e.to_string()))?;
         Ok(Some((kept.len() as u64, total)))
     }
 
@@ -688,7 +671,6 @@ impl Body for Tick {
     }
 }
 
-/// Mount both ticks over the live /proc and cgroup tree, first due at their sample periods: gen3 `pressure.mount`.
 pub fn mount(bones: &Bones, roots: Roots) -> Result<Held, String> {
     mount_with(bones, Pressure::new(bones.state_root(), roots, None))
 }
@@ -799,5 +781,35 @@ mod hardening_w2_tests {
         let _ = std::fs::remove_dir_all(&dir);
         assert_eq!(saved["pct"], json!(25.0));
         assert_eq!(saved["pct_at"], json!(1_700_000_005.0));
+    }
+
+    #[test]
+    fn trim_ring_streams_and_trims_ring_over_ring_max() {
+        use std::io::{Seek as _, SeekFrom, Write as _};
+        let dir = std::env::temp_dir().join(format!("g5-pressure-ring-overcap-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("memory-ring.jsonl");
+        let s = PressureSettings {
+            enabled: true,
+            cores: Knobs { enabled: false, busy: 80.0, sustain_s: 60.0, clear: 50.0, clear_s: 60.0 },
+            cores_sample_s: 5.0,
+            memory_sample_s: 10.0,
+            memory_top: 5,
+            memory_ring_h: 24.0,
+            memory_ring_max_bytes: 1 << 20,
+            memory_ring_trim_to_pct: 50,
+        };
+        let mut f = std::fs::File::create(&path).unwrap();
+        f.set_len((2 << 20) + 1).unwrap();
+        f.seek(SeekFrom::End(0)).unwrap();
+        writeln!(f, "\n{}", json!({"at": 1_700_000_000, "rss_mb": 128})).unwrap();
+        drop(f);
+        let got = Pressure::trim_ring(&path, 1_700_000_005.0, 512 << 10, &s).unwrap();
+        let trimmed_len = std::fs::metadata(&path).unwrap().len();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(got.is_some(), "trim_ring over 2*memory_ring_max_bytes must stream and trim, never return Ok(None)");
+        assert_eq!(got.unwrap().0, 1);
+        assert!(trimmed_len < 1024, "ring was not trimmed: {trimmed_len}");
     }
 }

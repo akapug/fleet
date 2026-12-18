@@ -1,4 +1,3 @@
-//! Startup brief budget (gen3 `fleetd/brief_budget.py`, bbc03dc84192 + a74e0b8495db).
 
 use fleetd_store::settings::catalog::Catalog;
 use fleetd_store::settings::val::to_serde;

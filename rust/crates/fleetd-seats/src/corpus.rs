@@ -1,11 +1,6 @@
-//! The corpus backup's pass (gen3 fleetd/corpus.py at a8e73dcfbc, the fleet-corpus-backup timer's program; duty 2 owns
-//! sessions and their transcripts): the daily copy of every transcript on the estate into the training-corpus archive.
-//!
 //! ```text
 //! corpus backup [--dry] [--dest DIR] [--state-root DIR]
 //! ```
-//!
-//! The laws are gen3's (and gen 1's before it), each kept here:
 //!
 //! * COPY-ONLY. A source is opened read-only and never renamed, rewritten or removed. A changed transcript lands in
 //!   today's dated dir, or a "<date>.<n>" revision dir when that path is taken: never over another file.
@@ -18,10 +13,6 @@
 //!   the row's ts) is archived where it went and is never copied again.
 //! * RETENTION FIRST: every Claude config dir the census finds has its cleanupPeriodDays raised to
 //!   corpus.claude_cleanup_days, so Claude Code's own cleanup never deletes a transcript before it is copied.
-//!
-//! The scan never follows a directory link below a root (gen3 fleet/679: a pnpm link graph under the work-tmp estate
-//! kept the 00:08 run walking until systemd killed it) and keeps a cursor per directory (inode, mtime, the names under
-//! it), so an unmoved directory costs one lstat and no listing. A name starting with a dot below a root is never matched.
 
 use fleetd_infra::fs::{open_no_follow, read_no_follow, statvfs, LockGuard};
 use fleetd_infra::text::repr as py_repr;
@@ -45,12 +36,10 @@ const CURSOR_SCHEMA: i64 = 1;
 /// is not trusted next run (git's racy-index rule).
 const RACY_NS: i128 = 2_000_000_000;
 const RETENTION_KEY: &str = "cleanupPeriodDays";
-/// The older spelling of an env knob read beside FLEET_<name> (gen3 fleetd/hooks/home.py LEGACY_ENV_PREFIX).
 const LEGACY_ENV_PREFIX: &str = "MELD_";
 const VERB: &str = "fleet corpus backup";
 pub const USAGE: &str = "usage: fleet corpus backup [--dry] [--dest DIR] [--state-root DIR]";
 
-/// The corpus.* settings the pass reads (gen3 fleetd/defaults.d/sessions.json), and ram.work_tmp.
 #[derive(Clone, Debug)]
 pub struct Settings {
     /// corpus.compare_buffer_bytes: bytes read at a time from each file.
@@ -65,7 +54,6 @@ pub struct Settings {
     pub work_tmp: Option<String>,
 }
 
-/// The pass's view of the process environment (gen3 passes os.environ, a test a dict).
 pub type Environ<'a> = &'a dyn Fn(&str) -> Option<String>;
 
 /// One transcript the scan found.
@@ -78,7 +66,6 @@ struct Row {
     mtns: i128,
 }
 
-/// What the scan cost (gen3 new_cost and the copy's read_bytes).
 #[derive(Clone, Debug, Default)]
 struct Cost {
     roots: u64,
@@ -178,7 +165,6 @@ fn is_dir(p: &str) -> bool {
     Path::new(p).is_dir()
 }
 
-/// gen3 work_tmp_roots: every root a claude-<uid> harness estate can sit under, operator pins first.
 fn work_tmp_roots(environ: Environ, st: &Settings) -> Vec<String> {
     let gettempdir = std::env::temp_dir().to_string_lossy().into_owned();
     let mut out: Vec<String> = Vec::new();
@@ -215,8 +201,6 @@ fn newest_recipes(global_dir: &str) -> Vec<(String, Map<String, Value>)> {
     Vec::new()
 }
 
-/// gen3 workread_live.labeled_config_dirs (skillsync.config_dirs' census with gen 1's labels): each credhome by name,
-/// default-claude, then seat:<family> and seat:<family>/<instance> under the fleet home's seats.
 fn labeled_config_dirs(user_home: &str, fleet_home: &str, out: &mut Vec<(String, String)>, seen: &mut HashSet<String>) {
     let entries = |path: &str| -> Vec<String> {
         let mut names: Vec<String> = fs::read_dir(path)
@@ -298,7 +282,6 @@ impl Match {
         match self {
             Match::Transcript => name.ends_with(".jsonl"),
             Match::Rollout => name.starts_with("rollout-") && name.ends_with(".jsonl"),
-            // gen 1's tmp patterns **/projects/**/*.jsonl and **/subagents/**/*.jsonl.
             Match::UnderTranscriptDir => {
                 name.ends_with(".jsonl") && reldir.iter().any(|p| p == "projects" || p == "subagents")
             }
@@ -327,8 +310,6 @@ fn label_word(label: &str) -> String {
     out.trim_matches('-').to_string()
 }
 
-/// [(label, [(root, sub)], match)] in gen 1's order, roots expanded and sorted per glob, so the first root that reaches a
-/// transcript names its archive path. A config dir whose projects/ a fixed claude root already reaches is left out.
 fn source_specs(user_home: &str, global_dir: &str, environ: Environ, st: &Settings, tmp_roots: Option<&[String]>) -> Vec<Spec> {
     let expand = |patterns: Vec<String>| -> Vec<(String, String)> {
         patterns.iter().flat_map(|p| glob_sorted(p)).map(|r| (r, String::new())).collect()
@@ -508,7 +489,6 @@ fn scan(specs: &[Spec], cursor: Option<&Value>, cost: &mut Cost, known: &Map<Str
 // -- the archive's state ---------------------------------------------------------------------------------------------
 
 fn read_json(path: &Path) -> Option<Value> {
-    // fail-open-allow: gen3 pk.read_json answers None for a state file that does not read; each caller says what None is.
     let bytes = read_no_follow(path, u64::MAX, false).ok()?.0;
     serde_json::from_slice(&bytes).ok()
 }
@@ -663,7 +643,6 @@ fn read_up_to(f: &mut File, buf: &mut [u8]) -> io::Result<usize> {
 
 /// sha256 of old when its bytes are an exact prefix of new's, else None. An unreadable file is an error.
 fn prefix_sha(old: &Path, new: &Path, buf: usize) -> io::Result<Option<String>> {
-    // fail-open-allow: gen3 _prefix_sha opens both archived snapshots by name; its OSError is carried out to the caller.
     let mut a = File::open(old)?;
     // fail-open-allow: as above, the newer snapshot.
     let mut b = File::open(new)?;
@@ -776,7 +755,6 @@ fn copy_one(row: &Row, dest: &str, date: &str, man: &mut Map<String, Value>, ref
     let buf = st.compare_buffer_bytes.max(1);
     let mut owned = false;
     let result = (|| -> io::Result<(Landed, u64, String, String)> {
-        // fail-open-allow: gen3 _copy_one opens a transcript as the file it names (a linked transcript is read through); its error is the row's ERR line.
         let mut src = File::open(&row.p)?;
         let mut out = open_no_follow(&tmp, OpenOptions::new().write(true).create_new(true).mode(0o666), false)?;
         owned = true;
@@ -852,7 +830,6 @@ fn days(v: &fleetd_infra::pyjson::PyJson) -> Option<f64> {
     }
 }
 
-/// Python's str() of a held JSON value, as gen3's detail lines print it.
 fn py_str(v: Option<&fleetd_infra::pyjson::PyJson>) -> String {
     use fleetd_infra::pyjson::PyJson;
     match v {
@@ -868,7 +845,6 @@ fn py_str(v: Option<&fleetd_infra::pyjson::PyJson>) -> String {
 /// (state, held) for one config dir, read only: ok, low, absent, invalid or unreadable.
 fn retention_reading(config_dir: &str, want: i64) -> (&'static str, String) {
     use fleetd_infra::pyjson::PyJson;
-    // fail-open-allow: gen3 retention_reading opens settings.json through a link as Claude Code does; each error is a reading.
     let raw = match File::open(Path::new(config_dir).join("settings.json")).and_then(|mut f| {
         let mut b = Vec::new();
         f.read_to_end(&mut b).map(|_| b)

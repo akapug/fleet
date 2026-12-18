@@ -1,8 +1,3 @@
-//! The owner door's two HTML pages, ported verbatim from gen3
-//! fleetd/ownerweb.py PAGE and fleetd/ownerforms.py PAGE (gen3 HEAD
-//! f324c03c261a6275b75706b3b64cad3f4edc519f). `%%` was Python's escaped
-//! percent and is already a single `%` here; each `@@SLOTn@@` marks one
-//! `%s` the Python `%` operator filled (console URL, stickers, emoji list).
 
 pub(crate) const DOOR_PAGE: &str = r##"<!doctype html><meta charset=utf-8><title>Decisions</title>
 <style>body{font:16px system-ui;max-width:46em;margin:1em auto;padding:0 1em}section{border:1px solid #8884;border-radius:8px;padding:1em;margin:1em 0}
@@ -48,11 +43,11 @@ A day ends the word after that day.</p>
 <button id=dset>Declare</button> <a id=dback>Back to quota</a></section>
 <h1>Decisions</h1><button id=signout>Sign out of this browser</button><p id=posture></p><p id=said></p><div id=cards></div>
 <script>
-const CONSOLE=@@SLOT0@@, STICKERS=@@SLOT1@@, EMOJIS=@@SLOT2@@;
+const CONSOLE=@@SLOT0@@, STICKERS=@@SLOT1@@, EMOJIS=@@SLOT2@@, PAGE=@@SLOT3@@;
 const json=async r=>{let t="";try{t=await r.text()}catch(e){return{error:String(e&&e.message||e||"Read failed")}}let d;try{d=t?JSON.parse(t):null}catch(_){const b=t.trim();return{error:"HTTP "+r.status+(b&&b[0]!=="<"&&b.length<=200?": "+b:(r.statusText?" "+r.statusText:""))}}if(!r.ok)return d&&typeof d==="object"&&!Array.isArray(d)&&d.error?d:{error:"HTTP "+r.status+(r.statusText?" "+r.statusText:"")};return d==null?{error:"HTTP "+r.status+": empty response"}:d};
 const get=p=>fetch(p,{credentials:"same-origin"}).then(json,e=>({error:String(e&&e.message||e||"Request failed")}));
-const post=(p,b)=>fetch(p,{method:"POST",credentials:"same-origin",headers:{"Content-Type":"application/json"},body:JSON.stringify(b)}).then(json,e=>({error:String(e&&e.message||e||"Request failed")}));
-signout.onclick=()=>post("/api/owner/signout",{}).then(a=>{if(a.ok)location.reload();else{said.textContent=a.error||"Sign out failed.";said.className="bad"}});
+const post=(p,b)=>fetch(p,{method:"POST",credentials:"same-origin",headers:{"Content-Type":"application/json",...(PAGE?{"X-Fleet-Page":PAGE}:{})},body:JSON.stringify(b)}).then(json,e=>({error:String(e&&e.message||e||"Request failed")}));
+signout.onclick=()=>post("/api/owner/signout",{}).then(a=>{if(a.ok){if(PAGE)location.replace("/");else location.reload()}else{said.textContent=a.error||"Sign out failed.";said.className="bad"}});
 const el=(t,txt,cls)=>{const e=document.createElement(t);if(txt)e.textContent=txt;if(cls)e.className=cls;return e};
 function done(a){said.textContent=a.error||a.said||(a.delivered===false?"Recorded, not delivered: "+a.delivery_error:"Recorded.");said.className=a.error?"bad":"";draw()}
 async function draw(){
@@ -68,7 +63,8 @@ async function draw(){
  for(const c of entries){const s=el("section");s.append(el("h2",c.title),el("pre",c.context),el("p","asked by "+c.asker+", rev "+c.rev+(c.revised_after_comment?", revised after your comment":""),"why"));
   if(c.replies.length){s.append(el("h3","Replies"));for(const r of c.replies){const a=el("article");a.append(el("p",r.by+" · "+r.ts+(r.rev?" · rev "+r.rev:""),"why"),el("pre",r.text));s.append(a)}}
   if(c.status==="open"){for(const o of c.options){const k=el("button",(o.recommended?"★ ":"")+o.label);k.title=o.consequence;k.onclick=()=>post("/api/decisions/verdict",{id:c.id,choice:o.key,rev:c.rev}).then(done);s.append(k,el("div",o.consequence,"why"))}
-   const t=el("textarea");t.rows=2;t.placeholder="Not yet, tell me more";const n=el("button","Comment");n.onclick=()=>post("/api/decisions/comment",{id:c.id,text:t.value}).then(done);s.append(t,n)}
+   const t=el("textarea");t.rows=2;t.placeholder="Not yet, tell me more";const n=el("button","Comment");n.onclick=()=>post("/api/decisions/comment",{id:c.id,text:t.value}).then(done);
+   const w=el("button","Send as my answer");w.onclick=()=>post("/api/decisions/verdict",{id:c.id,choice:"own-words",comment:t.value,rev:c.rev}).then(done);s.append(t,w,n)}
   else{s.append(el("p","Your answer: "+(c.verdict?c.verdict.label:"")));const d=el("button","Send it again");d.onclick=()=>post("/api/decisions/deliver",{id:c.id}).then(done);s.append(d)}
   cards.append(s)}
 }

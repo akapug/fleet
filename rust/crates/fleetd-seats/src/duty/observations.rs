@@ -6,12 +6,7 @@ const PANE_LIST_MAX_AGE_S: f64 = 5.0;
 
 pub(super) struct SeatView { pub(super) seat: String, pub(super) record: Map<String, Value>, pub(super) state: &'static str, pub(super) reason: String }
 
-/// Every seat's view: its record and the ONE verdict `fleet seat state` reads (`Facts::classify` over
-/// [`facts_of_with_proc`]), through [`SeatsDuty::seat_reads`]: one register read and one /proc census for all of them.
-/// gen3 verbs.py:849-856 `_list_row` read `self.seats.verdict(seat)`, the same verdict `state` and `where` read; gen5's
-/// list read the program alone, so a live seat whose last turn died on an API error read Working while `seat state` said
-/// Not listening (12-09, a project's codex seat, 3 h: its project's team-deaf beacon reads the list and stayed silent). One
-/// seat's unreadable record reads UNKNOWN naming that read, never failing or deferring the whole roster (gen3 ba75d5f5aba2).
+/// Every seat's view: its record and the ONE verdict `fleet seat state` reads (`Facts::classify` over [`facts_of_with_proc`]), through [`SeatsDuty::seat_reads`]: one register read and one /proc census for all of them.
 pub(super) fn views(duty: &SeatsDuty) -> Result<Vec<SeatView>, String> {
     Ok(duty.seat_reads()?.into_iter().map(|SeatReading { seat, read }| match read {
         Ok((record, verdict, _)) => SeatView { seat, record, state: verdict.state, reason: verdict.reason },
@@ -50,7 +45,6 @@ pub(super) fn is_remote_node(record: &Map<String, Value>) -> bool {
         .is_some_and(|node| !node.is_empty() && node != "hub" && node != "local")
 }
 
-/// Apply the classify-only `interrupted` detail from a FRESH pane tail (gen3 8163df591252) without mutating `facts.turn`.
 pub fn apply_interrupted_tail(global_dir: &Path, record: &Map<String, Value>, facts: &mut crate::state::Facts, fresh_tail: Option<&str>) {
     if fresh_tail.is_none() || is_remote_node(record) { return; }
     let Some(harness) = record.get("harness").and_then(Value::as_str).filter(|s| !s.is_empty()) else { return; };
@@ -97,19 +91,8 @@ fn pane_list_max_age_s(global: &Path) -> f64 {
     }
 }
 
-/// The setting that names where each seat's launch script lives, as globs relative to the fleet global dir
-/// (gen3 `scripts/seat_launchers.py` `Estate.launchers`, seat_launchers.py:112-118: it globs
-/// `seats.launcher_globs` under the fleet global dir for every seat's launch script, and
-/// `scripts/release_census.py` `launcher_breaks`, :219, reads each for a launcher naming a release by
-/// absolute path).
 const LAUNCHER_GLOBS: &str = "seats.launcher_globs";
 
-/// The old seat tree's directory under the fleet global dir that [`LAUNCHER_GLOBS`] names: the literal
-/// directories each glob names before its first wildcard component — where the seats' launch scripts live,
-/// and so the tree [`SeatsDuty::register`] walks for them (gen3 globs the same patterns under `global_dir`,
-/// a seat being its launcher's directory's name). Unset, unreadable, or naming no relative directory reads
-/// as the catalog's shipped default `seats`, as gen3's setting reader falls back to the shipped default
-/// (seat_launchers.py `setting_reader`, :79-91).
 pub(super) fn launch_tree_root(global: &Path) -> PathBuf {
     use crate::recipe::Settings;
     let setting = DutyRecipeSettings { global }.setting(LAUNCHER_GLOBS);
@@ -132,8 +115,6 @@ pub(super) fn launch_tree_root(global: &Path) -> PathBuf {
 
 fn program_fact(seat: &str, bound: &str, record: &Map<String, Value>, census: &crate::census::Census, src: Sources<'_>, pass: &mut FactPass<'_>, now: f64) -> (crate::Fact, Option<String>) {
     let Sources { chat_dir, proc_root, .. } = src;
-    // The seat's own evidence answers first; an incomplete census blocks only an absence (gen3 `state._program`,
-    // crate::lifecycle::program). 12-11 19:37Z: one non-dumpable cursor-agent made every seat's program Unknown here.
     if let Some(n) = census.by_seat.get(bound).map(Vec::len).filter(|n| *n > 0) {
         return (crate::Fact::word(crate::state::RUNNING), Some(format!("{n} process(es) run under its name")));
     }
@@ -156,15 +137,7 @@ fn census_gap(census: &crate::census::Census) -> String {
     }
 }
 
-/// The program fact of a name no register records (`programs`), judged on the canonical census first: a harness main
-/// under its name is RUNNING. A process that only carries its name in its own environ (a vendor comm no record registers,
-/// or an orphaned tool) proves no harness main, so it is UNKNOWN: it keeps the name a possible spender without making it
-/// a confirmed-running recipient (fleet-codex 12-09, row 488e9544: healthtick and the page route trust RUNNING). Else the
-/// name is judged as the empty record and as a vendor-cli record with no session (an unnamed vendor main may be it), and
-/// the more cautious answer stands. THE EXCLUSION UNIVERSE is the one every gen5 seat is judged in: a process names a seat
-/// by its own name, or is a harness row of a registered kind. An unnamed process whose comm no record registers is no row
-/// and holds no seat, recorded or not (a recorded vendor seat's absence rule reads only its own comm), and an unnamed
-/// Claude main holds no recorded Claude seat (`program_fact`), so neither holds a record-less name.
+/// The program fact of a name no register records (`programs`), judged on the canonical census first: a harness main under its name is RUNNING.
 fn unrecorded_program(seat: &str, named: &Result<BTreeMap<String, Vec<i32>>, String>, census: &crate::census::Census, src: Sources<'_>, pass: &mut FactPass<'_>, now: f64) -> (crate::Fact, Option<String>) {
     let said = |why: Option<String>| Some(format!("no seat record; {}", why.unwrap_or_else(|| "no process carries its name and no unnamed harness may be it".into())));
     let (prog, why) = program_fact(seat, seat, &Map::new(), census, src, pass, now);
@@ -185,16 +158,12 @@ fn unrecorded_program(seat: &str, named: &Result<BTreeMap<String, Vec<i32>>, Str
     (crate::Fact::word(crate::state::NOT_RUNNING), said(None))
 }
 
-/// What contradicts "this seat's program is dead" (12-07: `seat where fleet-rebuild-neon` read Gone while neon posted
-/// rows with its beacon armed): a waiter of the seat running, a wait it ended inside `seats.rearm_listening_s`, or its
-/// chat presence beat inside `chat.roster_quiet_s`. A registry or beat that would not read is itself named: no absence
-/// is claimed from a source that did not answer.
+/// What contradicts "this seat's program is dead": a waiter of the seat running, a wait it ended inside `seats.rearm_listening_s`, or its chat presence beat inside `chat.roster_quiet_s`.
 ///
-/// WHAT A DEAD SEAT LEAVES BEHIND IS NO SIGN OF LIFE (12-16: a pi seat's tab was closed at 12:29am, the waiter its bridge
-/// had started detached ran on until a row ended it at 1:06am, and the seat read Unknown the whole time). Once the
-/// record's own process is proven gone (`ended`), a waiter whose parents are only shells and the service manager
-/// ([`orphaned`]) is what that process left, and a chat beat counts only when it is newer than the look that found the
-/// process gone. A waiter below any other program still speaks for the seat, as does a wait ended a moment ago.
+/// WHAT A DEAD SEAT LEAVES BEHIND IS NO SIGN OF LIFE. Once the record's own process is proven gone (`ended`), a
+/// waiter whose parents are only shells and the service manager ([`orphaned`]) is what that process left, and a
+/// chat beat counts only when it is newer than the look that found the process gone. A waiter below any other
+/// program still speaks for the seat, as does a wait ended a moment ago.
 #[allow(clippy::too_many_arguments)] // the seat's names, the sources its evidence is read from, its ended process and the clock
 fn seen_live(seat: &str, bound: &str, census: &crate::census::Census, chat_dir: Option<&Path>, proc_root: &Path, ended: Option<&Ended>, pass: &mut FactPass<'_>, now: f64) -> Option<String> {
     let names = if bound == seat { &[seat][..] } else { &[seat, bound][..] };
@@ -244,11 +213,10 @@ fn unproven_waiter(census: &crate::census::Census, seat: &str, bound: &str) -> O
 /// The words [`seen_live`] names a chat presence beat with, the one evidence [`recorded_process_gone`] may overrule.
 const CHAT_SEEN: &str = "it was seen in chat";
 
-/// THE BOOT PASS JUDGES THE SEAT'S OWN PROCESS, NOT A CHAT BEAT (G4 power-cut drill 12-13 02:08Z: one worker seat, SIGKILLed,
-/// read Unknown "seen in chat 149 s ago", so `fleet seat supervise --boot --apply` resumed nothing; after a power cut every
-/// seat reads so for chat.roster_quiet_s). Some(why) only when `program_why` is that chat-beat evidence (so the census was
-/// complete and no waiter or recent wait of the seat was found) AND the record's own process is proven gone: started
-/// before this boot, or its pid no longer carries the recorded birth identity. A record with no pid proves nothing.
+/// THE BOOT PASS JUDGES THE SEAT'S OWN PROCESS, NOT A CHAT BEAT. Some(why) only when `program_why` is that
+/// chat-beat evidence (so the census was complete and no waiter or recent wait of the seat was found) AND the
+/// record's own process is proven gone: started before this boot, or its pid no longer carries the recorded birth
+/// identity. A record with no pid proves nothing.
 pub(super) fn recorded_process_gone(duty: &SeatsDuty, seat: &str, program_why: &str) -> Option<String> {
     if !program_why.contains(CHAT_SEEN) { return None; }
     let rec = duty.register().get_map(seat).ok().flatten()?;
@@ -381,21 +349,6 @@ const FLEET_COMMS: [&str; 2] = ["fleet", "fleetc"];
 /// The tail lines the trust-dialog check reads (`trustdialog::shows_dialog` looks at the bottom screen window of them).
 const DIALOG_TAIL_LINES: usize = 80;
 
-/// A hookless seat (a vendor CLI no hook reports) whose process the census does not name is RUNNING while its record's
-/// pane is live and its host names an agent running in it (orca's `agentIdentity`), never by the pane's frame alone
-/// (gen3 state.py:947). 12-07: an OpenCode free-tier seat (ocgo)'s open, walled OpenCode pane read Gone, and `fleet chat post` told
-/// its sender "RECIPIENT DOWN", who spawned a second pane.
-///
-/// THE PANE ANSWERS AN UNKNOWN TOO, as gen3 asks it before it weighs an absence (crate::lifecycle::program). 12-15: such a
-/// seat read Working until it posted, then Unknown for chat.roster_quiet_s: its own chat beat ([`seen_live`]) made its
-/// absence Unknown, and this reader answered only NotRunning. No agent named, no such pane, or a list that does not read
-/// leaves the fact as it stands, and so does a recorded process proven gone ([`recorded_gone`]) - on an Unknown as on a
-/// NotRunning: the host may still name the agent of a dead CLI, and the boot passes resume on that proof
-/// (`SeatsDuty::boot_eval`). One thing overrules a gone proof: a live process in the pane ([`live_in_pane`]), because
-/// the record may hold the old pid after a person restarted the CLI in the same pane, and reading it gone would start a
-/// second agent beside the live one (12-07); a start from before this boot is overruled the same way, since after a
-/// restart every record's start is. With no such process to contradict (its record binds no pid, no pre-boot start), a
-/// live pane naming its agent is still running.
 fn hookless_pane_program(panes: &DutyPanes<'_>, cache: &crate::gather::LiveCache, record: &Map<String, Value>, seat: &str, census: &crate::census::Census, proc_root: &Path, facts: &mut crate::state::Facts) {
     let unknown = facts.program == crate::Fact::Unknown;
     if !unknown && facts.program != crate::Fact::word(crate::state::NOT_RUNNING) { return; }
@@ -583,10 +536,6 @@ impl<'a> FactPass<'a> {
     }
 }
 
-/// The pane duty 2's facts pass reads a seat's turn and line from, through the walk's one binder (gen3 state.py 807-823,
-/// crate::gather::bind_pane): a dead or missing recorded handle is rebound through its coordinator's pane or the pane its
-/// live process holds, never sampled dead (fleet-codex 520d6d31: this pass read only the recorded handle). A list that does
-/// not read leaves the pane to its own read, so the record's handle binds it.
 pub(super) fn fact_pane(seat: &str, bound: &str, record: &Map<String, Value>, rows: Result<Vec<crate::host::Pane>, String>, census: &crate::census::Census, settings: &dyn crate::host::Settings) -> Option<crate::host::Pane> {
     let handle = record.get("handle").and_then(Value::as_str).filter(|h| !h.is_empty());
     match rows {
@@ -599,11 +548,7 @@ pub(super) fn fact_pane(seat: &str, bound: &str, record: &Map<String, Value>, ro
     }
 }
 
-/// One named seat's facts, for the verbs that answer about that seat (`fleet seat state`, `where`, `availability`):
-/// [`facts_of_with_proc`], plus whether a hookless seat's input box reads ([`unread_box`]). ONLY THIS PATH reads the box: it is
-/// one more pane-host call a seat, so the every-seat walks (`seat_reads` behind `seat list`, `verdicts`, `records_and_verdicts`,
-/// the console's crate::gather) and the resident passes (`verdict_with`) never make it, as gen3 kept it out of its front's
-/// live facts: they read the same state word with the ordinary reason.
+/// One named seat's facts, for the verbs that answer about that seat (`fleet seat state`, `where`, `availability`): [`facts_of_with_proc`], plus whether a hookless seat's input box reads ([`unread_box`]).
 pub(super) fn named_seat_facts(duty: &SeatsDuty, seat: &str, bound: &str, record: &Map<String, Value>) -> crate::state::Facts {
     let mut pass = FactPass::new(&duty.global_dir, &duty.state_root);
     let (mut facts, pane) = facts_and_pane(seat, bound, record, &duty.walk_census_cached(), duty.sources(), &mut pass);
@@ -613,10 +558,6 @@ pub(super) fn named_seat_facts(duty: &SeatsDuty, seat: &str, bound: &str, record
     facts
 }
 
-/// Why the typer cannot read the input box of a hookless seat that only a pane line could wake now (running, between turns,
-/// no waiter), else None (gen3 0bc7bfc1da82 `_unreachable`). The read is the typer's own ([`crate::host::PaneHost::draft`], the
-/// agent judged as [`crate::host::Gated`] judges it), so the two never disagree. No claim: a box that holds text (it reads), an
-/// agent typed into without a box read, and a host that fails the read (it proves nothing about the box).
 fn unread_box(duty: &SeatsDuty, record: &Map<String, Value>, pane: &crate::host::Pane, facts: &crate::state::Facts) -> Option<&'static str> {
     use crate::state::{LISTENER_NONE, RUNNING, TURN_BETWEEN};
     let is = |fact: &crate::Fact, word: &str| fact.as_word() == Some(word);
@@ -684,16 +625,12 @@ fn facts_and_pane(seat: &str, bound: &str, record: &Map<String, Value>, census: 
                     facts.details.insert("listener".into(), "no live waiter of this seat".to_owned());
                 }
             },
-            // An unlistable registry is UNKNOWN, never an absence (gen3 `_listener`'s `blind`).
             Err(_e) => {
                 facts.details.insert("listener".into(), "the beacon registry could not be listed, so no absence is claimed".to_owned());
             }
         }
     }
     let session = record.get("session").and_then(Value::as_str).or(live_sess);
-    // saved / settings: gen3 `_saved` (state.py:1531-1563) through the one port the console's walk reads (crate::facts),
-    // so a stopped proxy seat's kept launch recipe is read, never "no launch recipe reader ... is wired" (12-07: 14 of the
-    // board's Unknown seats).
     match crate::SeatRecord::from_bytes(&serde_json::to_vec(record).unwrap_or_default()) {
         Ok(typed) => {
             let inputs = crate::facts::Inputs { seat: bound, record: crate::facts::RecordInput::Read(&typed), row_session: live_sess };
@@ -702,8 +639,6 @@ fn facts_and_pane(seat: &str, bound: &str, record: &Map<String, Value>, census: 
                 match why { Some(why) => { facts.details.insert(key.into(), why); } None => { facts.details.remove(key); } }
             }
             (facts.saved, facts.settings) = (saved, kept);
-            // hookless (gen3 state.py:1804, `harnesses.hookless`): a vendor CLI no fleet hook wakes is a known state
-            // between turns, never BROKEN for the waiter it cannot have.
             let (hookless, why) = crate::facts::hookless(Some(&typed));
             facts.hookless = hookless;
             if let Some(why) = why { facts.details.insert("hookless".into(), why); }
@@ -755,12 +690,6 @@ fn facts_and_pane(seat: &str, bound: &str, record: &Map<String, Value>, census: 
         .then(|| record.get("handle").and_then(Value::as_str).filter(|h| !h.is_empty()))
         .flatten()
         .and_then(|h| pass.host("headless")?.tail(h, 80).ok());
-    // task/13623 follow-on: a pane showing Claude Code's folder-trust dialog in its bottom screen window is REFUSING
-    // (`CUT_OFF`). Only a running local seat's line is read (classify returns before `line` when program is not running,
-    // and a remote node seat's pane belongs to its node). Reuse `fresh_tail` for headless panes to avoid duplicate log I/O.
-    // Any other host's pane is read through the duty's pane-tail memory (12-07, hot12: one uncached `orca terminal read`
-    // per seat per state read took the seat-wake, idle-seat, goal-rearm and seat-events ticks from ~1 s to ~60 s): a pane
-    // that did not write is answered from its last read.
     let at_dialog = running && !remote && crate::trustdialog::pattern(&DutyRecipeSettings { global: global_dir }).is_some_and(|pattern| {
         let host = record.get("pane_host").and_then(Value::as_str).unwrap_or("orca");
         if host == "headless" {
@@ -770,10 +699,6 @@ fn facts_and_pane(seat: &str, bound: &str, record: &Map<String, Value>, census: 
             .and_then(|h| crate::gather::Panes::tail(&quiet, Some(host), h, DIALOG_TAIL_LINES, false).ok())
             .is_some_and(|t| crate::trustdialog::shows_dialog(&t, &pattern))
     });
-    // The seat's own hook record (turn, answered) and its line, through the readers the console's walk reads
-    // (crate::gather::LiveReads: gen3 `hook_turn`, `hook_answered`, `_line`). 12-07, hot20: this pass named both the line
-    // and the answered instrument unwired, so every running seat read "could not resolve line" (42 of 44 on the capacity
-    // board's live column, `fleet seat state`, the seat-wake and idle-seat ticks).
     let file_settings = FileSettings { map: &settings_map, state_root };
     let settings: &dyn crate::host::Settings = match fact_settings { Some(s) => s, None => &file_settings };
     let hook_session = live_sess.or(session);
@@ -791,24 +716,17 @@ fn facts_and_pane(seat: &str, bound: &str, record: &Map<String, Value>, census: 
         let rows = cache.pane_list(host, || crate::gather::Panes::panes(&quiet, host));
         fact_pane(seat, bound, record, rows, census, settings)
     };
-    // Every seat's turn through the walk's one port (gen3 `_turn`): a vendor CLI's is its pane's output or its
-    // coordinator's row, never "no hook session" (12-08: a Devin seat and an OpenCode free-tier seat, both running,
-    // read Unknown on the capacity board).
     let alive = crate::gather::turn_alive(&crate::lifecycle::RealStat::at(proc_root), Some(record), &facts.program);
     facts.turn = put(&mut facts, "turn", reads.turn(Some(record), pane.as_ref(), hook_session, alive));
     if at_dialog {
         facts.line = crate::Fact::word(crate::state::LINE_REFUSING);
         facts.details.insert("line".into(), crate::trustdialog::TRUST_DIALOG_REASON.to_owned());
     } else if running {
-        // A call its own hooks saw within seats.hook_recent_s covers an unread line (classify, gen3 state.py:150), so its
-        // pane is not read for a wall: a working seat's pane writes on every look and would cost a host call each pass.
         let covered = (facts.answered == crate::Fact::Bool(true)).then(|| facts.details.get("answered").cloned().unwrap_or_default());
         let panes = quiet.with_covered(covered);
         let reads = crate::gather::LiveReads { global_dir, proc_root, settings, panes: &panes, now, cache, chat };
         let (word, why) = reads.line(bound, Some(record), pane.as_ref(), hook_session);
         facts.line = put(&mut facts, "line", (word, why));
-        // A headless pane's tail read above with no dialog on it is clear when no line instrument answered (the gen5 read
-        // `fleet seat state` made of such a pane before the line readers were shared).
         if facts.line == crate::Fact::Unknown && fresh_tail.is_some() {
             facts.line = crate::Fact::word(crate::state::LINE_CLEAR);
             facts.details.remove("line");
@@ -817,7 +735,6 @@ fn facts_and_pane(seat: &str, bound: &str, record: &Map<String, Value>, census: 
         facts.details.insert("line".into(), "its program is not running, so its line is not read".into());
     }
     apply_interrupted_tail(global_dir, record, &mut facts, fresh_tail.as_deref());
-    // gen3 state.py:1791: only a running program between turns with no waiter is BROKEN.
     if running && facts.listener == crate::Fact::word(LISTENER_NONE)
         && facts.turn == crate::Fact::word(crate::state::TURN_BETWEEN) {
         if let Ok(map) = &settings_map {
@@ -1053,8 +970,6 @@ fn verdict_only_with_proc(
     };
     facts.answered = put(&mut facts, "answered", reads.answered(hook_session));
     let pane = if remote || !running { None } else {
-        // One host list per pass through the walk's cache, as the full classify's pane does (:599): a host whose list
-        // failed is not asked again for each of its seats (fleet-codex 9893896b, batch 16 idle-assigned job_d92d9496).
         let host = record.get("pane_host").and_then(Value::as_str);
         fact_pane(seat, bound, record, cache.pane_list(host, || crate::gather::Panes::panes(&quiet, host)), census, settings)
     };
@@ -1084,8 +999,6 @@ fn verdict_only_with_proc(
 pub type SeatRecordVerdict = (Map<String, Value>, Result<String, String>);
 
 impl SeatsDuty {
-    /// gen3 `Seats.pane(seat, record)` over this duty's pane reader and `census`: the seat's bound pane, or why its host did
-    /// not answer ([`crate::gather::Gatherer::pane_of`], the binding `seat state` and `seat where` read).
     pub(crate) fn pane_of(&self, seat: &str, record: Option<&Map<String, Value>>, census: &crate::census::Census) -> (Option<crate::host::Pane>, Option<String>) {
         struct NoChat;
         impl crate::gather::ChatReads for NoChat {
@@ -1115,8 +1028,6 @@ impl SeatsDuty {
         Sources { global_dir: &self.global_dir, chat_dir: self.chat_dir.as_deref(), state_root: &self.state_root, proc_root: &self.proc_root, fact_settings: self.fact_settings.as_deref(), live: None, pane_tails: &self.pane_tails }
     }
 
-    /// A seat's pane tail, the last `lines` of the pane its record binds on its host (gen3 live.py `pane`), or why not.
-    /// The host is asked only when the pane wrote since its tail was last read, or when `fresh` (crate::panetail).
     pub(crate) fn pane_tail(&self, record: &Map<String, Value>, lines: usize, now: f64, fresh: bool) -> (Option<String>, Option<String>) {
         let Some(handle) = record.get("handle").and_then(Value::as_str).filter(|h| !h.is_empty()) else {
             return (None, Some("no pane binds this seat".to_owned()));
@@ -1134,10 +1045,9 @@ impl SeatsDuty {
         pane_list_max_age_s(&self.global_dir)
     }
 
-    /// Each named seat's verdict over one census walk. No seat named walks nothing: the walk reads every process on the node,
-    /// which is the node's size, not a seat's, and with no seat to read its answer is dropped (12-10: two front starts in one
-    /// gate read 67 and 168 KiB on bones-clock, the seat-wake and idle-seat walks over a node 76 processes busier).
-    /// The walk may be up to `CENSUS_CACHE_TTL` old: a page or a list reads this. A caller that ACTS on the word reads
+    /// Each named seat's verdict over one census walk. No seat named walks nothing: the walk reads every process on the
+    /// node, which is the node's size, not a seat's, and with no seat to read its answer is dropped. The walk may be up
+    /// to `CENSUS_CACHE_TTL` old: a page or a list reads this. A caller that ACTS on the word reads
     /// [`SeatsDuty::verdicts_now`].
     pub fn verdicts(&self, seats: &[String]) -> std::collections::BTreeMap<String, Result<String, String>> {
         self.verdicts_over(seats, || self.walk_census_cached())
@@ -1200,8 +1110,6 @@ impl SeatsDuty {
             .collect())
     }
 
-    /// Every registered seat with its record and the one verdict over ONE census walk (gen3 `Seats.walk`: what every seat's
-    /// facts share is read once a pass, never once a seat). A seat whose record or facts do not read carries why.
     pub fn seat_reads(&self) -> Result<Vec<SeatReading>, String> {
         let register = self.register();
         let names = register.names().map_err(|e| format!("the register did not read: {e}"))?;
@@ -1242,9 +1150,9 @@ impl SeatsDuty {
     /// Each seat's program fact. A name no register records has no harness, comm, session or home to judge it by, so it
     /// is held to every absence rule a recorded seat could face (`unrecorded_program`): it proves itself running by a
     /// process carrying its name, and it reads gone only when nothing carries its name, no unnamed harness main of any
-    /// recorded kind may be it, and nothing of it was seen live. THE CLASS (12-09 14:48Z): two record-less names in the
-    /// capacity roster (a legacy register file, a month-old slots memo) answered "no seat record", so nothing proved them
-    /// gone, and a spent agy account no live seat drew (acct2, 0% left) bound the antigravity family EMPTY while its one
+    /// recorded kind may be it, and nothing of it was seen live. THE CLASS: two record-less names in the capacity
+    /// roster (a legacy register file, a month-old slots memo) answered "no seat record", so nothing proved them gone,
+    /// and a spent agy account no live seat drew (acct2, 0% left) bound the antigravity family EMPTY while its one
     /// working seat drew acct1 at 94%.
     pub fn programs(&self, seats: &[String]) -> std::collections::BTreeMap<String, Result<String, String>> {
         let walk_opts = self.walk_options();
@@ -1335,6 +1243,20 @@ impl SeatsDuty {
             }
         }
         Ok(None)
+    }
+
+    /// The process census as `seat` reads it: the walk, with the processes a former name of the seat still names filed
+    /// under it ([`crate::census::Census::adopt_former_names`]). Every read that decides whether the seat's own process
+    /// runs, and which process a stop ends, reads this one. A former name a seat record still holds is that seat's own,
+    /// never adopted.
+    pub(crate) fn seat_census(&self, seat: &str) -> crate::census::Census {
+        let mut census = self.walk_census();
+        let register = self.register();
+        let former: Vec<String> = record::former_names(&self.global_dir, seat, &self.roster_view()).into_iter()
+            .filter(|old| matches!(register.get_map(old), Ok(None)))
+            .collect();
+        census.adopt_former_names(seat, &former);
+        census
     }
 
     pub(super) fn resolve_record_with_lineage(
@@ -1498,25 +1420,15 @@ impl SeatsDuty {
     }
 
     pub(crate) fn session_turn(&self, session: &str, now: f64, record: &Map<String, Value>) -> (Option<&'static str>, String) {
-        let idle_owing_s = read_setting(&self.global_dir, "seats.idle_owing_s").and_then(|v| v.as_f64()).filter(|s| s.is_finite()).unwrap_or(300.0);
-        let hook_recent_s = read_setting(&self.global_dir, "seats.hook_recent_s").and_then(|v| v.as_f64()).filter(|s| s.is_finite()).unwrap_or(900.0);
+        let idle_owing_s = read_setting(&self.global_dir, "seats.idle_owing_s").and_then(|v| v.as_f64()).filter(|s| s.is_finite()).unwrap_or(600.0);
+        let hook_recent_s = read_setting(&self.global_dir, "seats.hook_recent_s").and_then(|v| v.as_f64()).filter(|s| s.is_finite()).unwrap_or(300.0);
         let tail_bytes = read_setting(&self.global_dir, "seats.transcript_tail_bytes").and_then(|v| v.as_u64()).unwrap_or(64 * 1024);
         let working_write_s = read_setting(&self.global_dir, crate::working::WORKING_WRITE_S).and_then(|v| v.as_f64()).filter(|s| s.is_finite())
             .unwrap_or(crate::working::WORKING_WRITE_DEFAULT_S);
         crate::gather::session_hook_turn(&self.global_dir, session, now, record, idle_owing_s, hook_recent_s, tail_bytes, working_write_s)
     }
 
-    /// Every registered seat's process fields read again from `census` ([`crate::wake::rebind::refresh_process`]), on the
-    /// seat waker's live-set pass, and THE PANE FOLLOWS THE PROCESS too: a seat whose recorded pane the host no longer
-    /// lists alive (orphaned and disconnected, or gone) is rebound ([`crate::wake::rebind::rebind_seat`], `fleet seat
-    /// rebind --apply`'s own path) to the one live pane its process runs in. 12-12 fleet-rebuild-neon: its record named Orca
-    /// terminal term_91d153d7 (orphaned, connected false) while the seat ran, so its pane reads stood on a dead screen.
-    /// A seat whose process runs in no live pane, or in two, is left as it stands. A seat in `held` (a mass crash the seat
-    /// waker has not yet passed over names it) with no live main process keeps its record's dead pid: that pid proven gone
-    /// is what its pass reads it Crashed by over a fresh chat beat (neon HOLD 13-12 #2). The same pane list keeps each
-    /// record's `pane_key` at the place its live pane has now ([`crate::wake::rebind::note_pane_key`]), and closes the old dead
-    /// tabs of a seat that runs in another one ([`Self::close_dead_tabs`]).
-    /// -> a one-line reading of what moved.
+    /// Every registered seat's process fields read again from `census` ([`crate::wake::rebind::refresh_process`]), on the seat waker's live-set pass, and THE PANE FOLLOWS THE PROCESS too: a seat whose recorded pane the host no longer lists alive (orphaned and disconnected, or gone) is rebound ([`crate::wake::rebind::rebind_seat`], `fleet seat rebind --apply`'s own path) to the one live pane its process runs in.
     pub fn refresh_processes(&self, census: &crate::census::Census, held: &BTreeSet<String>) -> String {
         use crate::wake::rebind::{note_pane_key, refresh_process, RebindOutcome, Refreshed};
         let register = self.register();
@@ -1583,10 +1495,6 @@ impl SeatsDuty {
             if failed > 0 { format!(", {failed} unread") } else { String::new() })
     }
 
-    /// The single live agy process of `seat` and the (store root, conversation) its presence lock names (gen3 agyswitch
-    /// `live_account` over hooks/subagents.py `agy_session`): its census rows by its own environ, its record's pane or
-    /// its recorded pid. `Ok(None)` only when a complete census proves it absent; an unread census, two candidates, or a
-    /// process whose locks name no single top-level conversation is Err, never a guess.
     pub fn agy_live(&self, seat: &str, record: &Map<String, Value>) -> Result<Option<(String, String)>, String> {
         let census = self.walk_census();
         let text = |k: &str| record.get(k).and_then(Value::as_str).filter(|s| !s.is_empty());
@@ -1608,7 +1516,7 @@ impl SeatsDuty {
     /// dated after it in its own transcript. None when nothing reads after `since`.
     pub fn seat_progress(&self, seat: &str, record: &Map<String, Value>, since: f64) -> Option<(f64, String)> {
         let mtime = |p: &Path| p.metadata().ok()?.modified().ok()?.duration_since(std::time::UNIX_EPOCH).ok().map(|d| d.as_secs_f64());
-        if crate::recipe::family_of(record).and_then(|f| f.cli) == Some("agy") || record.get("cli").and_then(Value::as_str) == Some("agy") {
+        if crate::recipe::program_row(record).and_then(|f| f.cli) == Some("agy") || record.get("cli").and_then(Value::as_str) == Some("agy") {
             let (root, id) = self.agy_live(seat, record).ok()??;
             let root = Path::new(&root);
             let written = [root.join("brain").join(&id).join(".system_generated/logs/transcript.jsonl"), root.join("conversations").join(format!("{id}.db")), root.join("conversations").join(format!("{id}.db-wal"))]
@@ -1649,7 +1557,7 @@ mod beacon_facts_parity_tests {
 
     #[test]
     fn beacon_facts_with_and_mid_turn_with_match_verdict_with() {
-        let root = std::env::temp_dir().join(format!("gen5-beacon-facts-parity-{}", std::process::id()));
+        let root = std::env::temp_dir().join(format!("current-beacon-facts-parity-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         let global = root.join("_global");
         let proc_dir = root.join("proc");
@@ -1681,7 +1589,7 @@ mod beacon_facts_parity_tests {
 
     #[test]
     fn beacon_facts_with_reads_clock_per_seat_not_pass_start_clock() {
-        let root = std::env::temp_dir().join(format!("gen5-beacon-facts-clock-{}", std::process::id()));
+        let root = std::env::temp_dir().join(format!("current-beacon-facts-clock-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         let global = root.join("_global");
         let proc_dir = root.join("proc");
@@ -1705,10 +1613,15 @@ mod beacon_facts_parity_tests {
         // Advance wall clock past pass creation, then write a turn-ended-at timestamp strictly AFTER t_pass
         // and BEFORE the per-seat read clock. A stale pass-start clock ignores turn-ended-at > t_pass (Unknown);
         // a per-seat clock observes it and classifies TURN_BETWEEN ("IDLE").
-        std::thread::sleep(std::time::Duration::from_millis(120));
+        let mut t_now = UtcTimestamp::now().unwrap().as_unix_f64();
+        while t_now <= t_pass {
+            std::thread::yield_now();
+            t_now = UtcTimestamp::now().unwrap().as_unix_f64();
+        }
+        let turn_ended_at = t_pass + (t_now - t_pass) * 0.5;
         let counters = crate::gather::counters_path(&global, session);
         std::fs::create_dir_all(counters.parent().unwrap()).unwrap();
-        std::fs::write(&counters, json!({"turn-ended-at": t_pass + 0.05}).to_string()).unwrap();
+        std::fs::write(&counters, json!({"turn-ended-at": turn_ended_at}).to_string()).unwrap();
 
         let fast = duty.beacon_facts_with("clock-seat", &census, &proc_dir, &mut pass).unwrap();
         assert_eq!(

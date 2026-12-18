@@ -31,7 +31,7 @@ type diskCushionPolicy struct {
 }
 
 func readDiskCushion() (diskCushionPolicy, error) {
-	home, err := routeFabHome()
+	home, err := FabHome()
 	if err != nil {
 		return diskCushionPolicy{}, err
 	}
@@ -134,8 +134,6 @@ var logDiskOverride = func(line string) {
 	}
 }
 
-// CheckSubmitDisk guards a new job before any onboarding, snapshot, staging or shipping.
-// Unreadable settings or volumes warn and fail open, as in Gen3. It reports its own refusal.
 func CheckSubmitDisk(clientRoot string) int {
 	override := os.Getenv(cushionOverride)
 	if override != "" && override != "off" {

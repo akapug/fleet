@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File, OpenOptions};
-use std::io::{Read, Seek, SeekFrom, Write};
+use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -37,7 +37,6 @@ pub const CHAT_TAG: &str = "chat:b2b:";
 pub const REPLY_TAG: &str = "chat:reply:b2b:";
 pub const VERDICT_TAG: &str = "chat:verdict:b2b:";
 pub const REACT_TAG: &str = "chat:react:b2b:";
-/// ASCII RS (`\x1e`): field separator matching Gen3 `fleetd/chatread/read.py::FIELD_SEP`.
 pub const FIELD_SEP: &str = "\x1e";
 
 pub const MACHINE_KEY_CURRENT: &str = "current";
@@ -51,7 +50,6 @@ pub enum SenderClass {
     Status,
 }
 
-/// All 67 Gen3 machine subsystem senders (`chatread/machine.py` SENDERS).
 pub const SUBSYSTEMS: &[(&str, SenderClass)] = &[
     // VERIFY (10): a seat acts on these rows; never written unsigned.
     ("auto-land", SenderClass::Verify),
@@ -64,7 +62,6 @@ pub const SUBSYSTEMS: &[(&str, SenderClass)] = &[
     ("dispatches", SenderClass::Verify),
     ("room-relay", SenderClass::Verify),
     ("ask-close", SenderClass::Verify),
-    // STATUS (62: gen3's 60 + gen5 front-internal `autoswitch` and `calibrate`, divergence d9-front-status-senders-autoswitch-calibrate).
     ("decisions", SenderClass::Status),
     ("autocompact", SenderClass::Status),
     ("autoswitch", SenderClass::Status),
@@ -145,10 +142,6 @@ pub fn is_verify_sender(name: &str) -> bool {
     sender_class(name) == Some(SenderClass::Verify)
 }
 
-// ---------------------------------------------------------------------------
-// RFC 7693 BLAKE2b framing checksum & chain digest helper (unkeyed, 1..=64 bytes)
-// Matches Gen3 `hashlib.blake2b(data, digest_size=n)` until `blake2` is vendored.
-// ---------------------------------------------------------------------------
 
 // ---------------------------------------------------------------------------
 // Time, slug, sanitization, and canonical JSON
@@ -178,8 +171,6 @@ pub fn today_utc_date() -> String {
 
 static LAST_COMMIT_STAMP: AtomicU64 = AtomicU64::new(0);
 
-/// Strictly increasing server commit timestamp in nanoseconds since Unix epoch,
-/// stamped into `ksig.at` under the room lock after signing (matching Gen3 `post.commit_stamp`).
 pub fn commit_stamp() -> u64 {
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -200,9 +191,6 @@ pub fn commit_stamp() -> u64 {
     }
 }
 
-/// Canonical room/file slug matching Gen3 `fleetd/pk.py::slug(s, cap=60)`:
-/// replace each char outside `[A-Za-z0-9_-]` with `-`, strip leading/trailing `-`,
-/// lowercase, cap at 60 chars, default `"default"`.
 pub fn slug(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len().min(60));
     for ch in raw.chars() {
@@ -221,8 +209,6 @@ pub fn slug(raw: &str) -> String {
     }
 }
 
-/// Exact-token seat key matching Gen3 `fleetd/chatread/names.py::_seat_key`:
-/// always `<slug(seat)>-<blake2b(casefold(seat), 4 bytes -> 8 hex)>`.
 pub fn seat_key(seat: &str) -> String {
     let hash = blake2b_hex(seat.to_lowercase().as_bytes(), 4);
     format!("{}-{hash}", slug(seat))
@@ -297,20 +283,15 @@ pub fn sign_row(row: &mut ChatRow, seed: &[u8; 32]) -> Result<()> {
     Ok(())
 }
 
-/// Injective field encoding matching Gen3 `fleetd/chatread/read.py::_reply_field`:
-/// escape `\` first, then literal RS (`\x1e`) as `\x1e`.
 fn reply_field(s: &str) -> String {
     s.replace('\\', "\\\\").replace(FIELD_SEP, "\\x1e")
 }
 
-/// NFC-normalized 32-byte BLAKE2b hex digest matching Gen3 `fleetd/chatread/signing.py::_b2b`.
 fn b2b_nfc(s: &str) -> String {
     let normalized = fleetd_infra::text::normalize_nfc(s);
     blake2b_hex(normalized.as_bytes(), 32)
 }
 
-/// Compute chain payload digest for a row (`chat:b2b:`, `chat:reply:b2b:`, `chat:verdict:b2b:`, `chat:react:b2b:`)
-/// matching Gen3 `fleetd/chatread/signing.py::payload_for` byte-for-byte.
 pub fn payload_for(row: &ChatRow) -> String {
     if let Some(react) = row.react.as_deref().filter(|s| !s.is_empty()) {
         let verb = if row.un.unwrap_or(false) {
@@ -455,7 +436,6 @@ impl ChatStore {
         self.state_path(ACK_FAMILY, &format!("{}.jsonl", slug(room)))
     }
 
-    /// A seat's delivery cursor: gen3 `cursor._cursor_path`'s name, through the one cursor module that owns it.
     pub fn cursor_path(&self, room: &str, seat: &str) -> PathBuf {
         crate::cursor::cursor_path(self, room, seat, None, false)
     }
@@ -474,14 +454,11 @@ impl ChatStore {
         crate::settings::Settings::new(self.settings_root())
     }
 
-    /// Acquire the exclusive room lock, waiting at most `chat.shared_lock_wait_s` (gen3's own patience for a lock it
-    /// shares with the old release's writers).
     pub fn room_lock(&self, room: &str) -> Result<RoomLockGuard> {
         let wait = fleetd_infra::time::safe_duration_secs(self.settings().number("chat.shared_lock_wait_s"));
         self.room_lock_until(room, Instant::now() + wait)
     }
 
-    /// Hold the lock file `<state>/lock/<name>` (gen3 paths.lock_path), waiting at most `chat.shared_lock_wait_s`.
     pub fn named_lock(&self, name: &str) -> Result<RoomLockGuard> {
         let path = self.state_path(LOCK_FAMILY, name);
         if let Some(parent) = path.parent() {
@@ -519,16 +496,8 @@ impl ChatStore {
         self.global_dir.join("keys")
     }
 
-    /// THE FLEET GLOBAL DIR (`<fleet home>/_global`): where gen3 keeps `<global>/.state/...` (the owner's record, the recut
-    /// records, the break-glass and beacon ledgers) and the release estate. It is the settings root the front binds; `global_dir`
-    /// is the front's state root, `<global>/fleetd-front` under the routed default, and holds none of these (12-11, row
-    /// a682e70b9587: ack read the owner's record under `fleetd-front/.state`). Unbound, the two coincide.
     pub fn fleet_global(&self) -> &Path { self.settings_root() }
 
-    /// The estate's chat journal, `<fleet _global>/journal` (gen3 compose.py `Flusher(fleet_global/journal)`): the rooms'
-    /// one durable copy, shared with gen3's writer and its `.chat-flush.json` marks. It sits under the settings root, which
-    /// the front binds to the estate's `_global` dir; the front's state root (`global_dir`, `_global/fleetd-front`) is not
-    /// it (12-08: the front flushed into `fleetd-front/journal`, which no restore or reader looks at).
     pub fn journal_dir(&self) -> PathBuf {
         self.fleet_global().join("journal")
     }
@@ -549,6 +518,15 @@ impl ChatStore {
         }
         ensure_dir_following_dangling_link(&self.chat_dir)?;
         atomic_write(&self.dm_redirect_path(&old_slug), new_slug.as_bytes())
+    }
+
+    /// Remove `room`'s own `.dm-redirect`, so the room is terminal again; `Ok(false)` when it had none.
+    pub fn remove_dm_redirect(&self, room: &str) -> Result<bool> {
+        match fs::remove_file(self.dm_redirect_path(room)) {
+            Ok(()) => Ok(true),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            Err(e) => Err(e.into()),
+        }
     }
 
     /// Read a single `.dm-redirect.<slug>` hop. Returns `Ok(None)` on proven absence.
@@ -596,11 +574,7 @@ impl ChatStore {
         Err(ChatError::RedirectDepth(target))
     }
 
-    /// Refuse a new row whose stored line (`line`, its newline included) passes the room line bound every room reader holds a
-    /// line to (`fleetd_infra::lines::LINE_MAX_BYTES`), before the room changes: both room writers (this store's append and
-    /// postop's signed append) call it on the final encoded row, so the poster hears the refusal and no row is half
-    /// accepted. The stored line can pass the bound under a request the front's frame bound admits: a row stores its text's
-    /// @mentions again as `to` (codex d15e138f / 57d83a7f).
+    /// Refuse a new row whose stored line (`line`, its newline included) passes the room line bound every room reader holds a line to (`fleetd_infra::lines::LINE_MAX_BYTES`), before the room changes: both room writers (this store's append and postop's signed append) call it on the final encoded row, so the poster hears the refusal and no row is half accepted.
     pub fn check_row_line(line: &[u8]) -> std::result::Result<(), String> {
         let bound = fleetd_infra::lines::LINE_MAX_BYTES;
         let stored = line.strip_suffix(b"\n").unwrap_or(line).len();
@@ -620,8 +594,14 @@ impl ChatStore {
         row: &mut ChatRow,
         sync: bool,
     ) -> Result<PathBuf> {
+        let shown = if row.text.as_deref().is_some_and(|s| s.contains('@')) || row.extra.contains_key("dm") || row.rfrom.is_some() {
+            serde_json::to_value(&*row)?.as_object().and_then(|m| crate::delivery::shown_answers(self, m))
+        } else { None };
         if let Some(ref mut ks) = row.ksig {
             ks.at = Some(commit_stamp());
+            if let Some(ids) = &shown { ks.extra.insert("shown_answers".into(), ids.clone()); }
+        } else if let Some(ids) = &shown {
+            row.extra.insert("shown_answers".into(), ids.clone());
         }
         let mut line = serde_json::to_vec(row)?;
         line.push(b'\n');
@@ -658,6 +638,7 @@ impl ChatStore {
         if sync {
             file.sync_data()?;
         }
+        crate::delivery::retire_whole(self, &row.from, shown.as_ref());
         Ok(path)
     }
 
@@ -716,9 +697,6 @@ impl ChatStore {
         Ok(path)
     }
 
-    /// Where a seat's own key file lives: `seats.key_dir` as gen3 reads it (`keys_in`, outbox.rs), the default `keys`
-    /// under the fleet global dir; empty reads none. gen3's deploy links that directory as `<state root>/keys`; a fresh
-    /// install has no link, so the ring reads it directly.
     fn own_seat_keys_dir(&self) -> Option<PathBuf> {
         let dir = match self.settings().lookup("seats.key_dir") {
             Some(Value::String(s)) if s.is_empty() => return None,
@@ -729,13 +707,7 @@ impl ChatStore {
         Some(base)
     }
 
-    /// Load keyring: `keys/public/*.json` overlaid by `keys/*.json` (dotfile-safe, symlink-safe), then the estate's own
-    /// key files where a fresh install keeps them: a seat's key under `seats.key_dir` (when not the same directory as
-    /// `keys/`), and the front's administrator key `<state root>/admin-key.json` (keys.rs, never in a keys dir). A fresh
-    /// install has no gen3 deploy link `<state root>/keys`; without these its own seats' and administrator's rows read
-    /// `BAD-SIG: ... no local profile's` (meta 22:41Z, fresh-install hole 1). Signatures are still verified over the
-    /// row bytes; only the holder lookup is widened, and a wrong signature or a foreign name still reads BAD-SIG.
-    /// Returns `{public_key_hex -> name}`, cached by per-file stat stamp so unchanged key files are not re-read.
+    /// Load keyring: `keys/public/*.json` overlaid by `keys/*.json` (dotfile-safe, symlink-safe), then the estate's own key files where a fresh install keeps them: a seat's key under `seats.key_dir` (when not the same directory as `keys/`), and the front's administrator key `<state root>/admin-key.json` (keys.rs, never in a keys dir).
     pub fn load_keyring(&self) -> BTreeMap<String, String> {
         use std::os::unix::fs::MetadataExt;
         let cache = KEYRING_CACHE.get_or_init(Default::default);
@@ -774,6 +746,16 @@ impl ChatStore {
                 current.insert((3, "admin.json".to_string()), stamp_of(&st));
             }
         }
+        let (unit_dir, unit_map) = (self.fleet_global().join("unit-keys"), self.fleet_global().join("unit-identities.json"));
+        let units = fs::read_dir(&unit_dir).into_iter().flatten().filter_map(|e| e.ok().and_then(|d| d.file_name().into_string().ok()));
+        for fname in units.filter(|n| n.ends_with(".json") && !n.starts_with('.')) {
+            if let Some(st) = fs::symlink_metadata(unit_dir.join(&fname)).ok().filter(|st| st.file_type().is_file()) {
+                current.insert((4, fname), stamp_of(&st));
+            }
+        }
+        if let Ok(st) = fs::symlink_metadata(&unit_map) {
+            current.insert((5, String::new()), stamp_of(&st));   // a service enrolled under another name reads as that name at once
+        }
         let prev = match cache.lock().unwrap_or_else(|e| e.into_inner()).get_mut(&keys_dir) {
             Some((f, r)) if f.len() == current.len() && f.iter().all(|(k, (st, _))| current.get(k) == Some(st)) => {
                 return r.clone();
@@ -781,14 +763,26 @@ impl ChatStore {
             Some((f, _)) => f.clone(),
             None => BTreeMap::new(),
         };
+        // A map that is not read, or only in part, names nobody: its services' rows read BAD-SIG.
+        let named: Value = fleetd_infra::fs::read_no_follow(&unit_map, 4 << 20, false).ok().filter(|(_, cut)| !cut).and_then(|(b, _)| serde_json::from_slice(&b).ok()).unwrap_or_default();
         let (mut new_files, mut ring) = (BTreeMap::new(), BTreeMap::new());
         for (key, stamp) in current {
             let parsed = match prev.get(&key) {
                 Some((old, pkh)) if *old == stamp => pkh.clone(),
-                _ => read_key_pkh(&if key.0 == 3 { admin_key.clone() } else { dirs[key.0 as usize].join(&key.1) }),
+                _ => match key.0 {
+                    3 => read_key_pkh(&admin_key),
+                    4 => read_key_pkh(&unit_dir.join(&key.1)),
+                    5 => None,
+                    idx => read_key_pkh(&dirs[idx as usize].join(&key.1)),
+                },
             };
-            if let Some(pkh) = &parsed {
-                ring.insert(pkh.clone(), key.1[..key.1.len() - 5].to_string());
+            let stem = key.1.strip_suffix(".json").unwrap_or_default();
+            let holder = if key.0 == 4 {
+                let unit = &named["units"][stem];
+                unit["key"].as_str().filter(|at| Path::new(at) == unit_dir.join(&key.1)).and_then(|_| unit["name"].as_str())
+            } else { Some(stem) };
+            if let (Some(pkh), Some(holder)) = (&parsed, holder) {
+                ring.insert(pkh.clone(), holder.to_owned());
             }
             new_files.insert(key, (stamp, parsed));
         }
@@ -799,7 +793,6 @@ impl ChatStore {
         ring
     }
 
-    /// Map of `{public_key_hex -> state}` from the resident's key ledger (crate::machinekey, gen3 `states`).
     pub fn load_machine_key_states(&self) -> Result<BTreeMap<String, String>> {
         crate::machinekey::states(&self.global_dir)
     }
@@ -876,7 +869,10 @@ impl ChatStore {
                 Some("the row does not canonicalize".into()),
             );
         };
-        if !crypto::ed25519_verify(&pk, &body, &sig) {
+        let memo_cap = crate::settings::Settings::new(self.settings_root())
+            .int("chat_signing.verify_memo")
+            .clamp(0, 1_048_576) as usize;
+        if !verify_ed25519_memo(&pk, &body, &sig, memo_cap) {
             return (
                 STATE_BAD_SIG.into(),
                 Some(format!(
@@ -942,11 +938,29 @@ impl ChatStore {
         }
     }
 
-    /// Verify all rows in a room, returning Gen3-compatible exit codes:
-    /// `0` clean, `1` finding (`BAD-SIG` or `MISMATCH`), `3` unknown (unreadable/torn/bad keys).
-    /// When `pinned_path` is `Some(path)`, `room` is already the authorized canonical target and
-    /// `path` is read directly without re-resolving `.dm-redirect`.
     pub fn verify_room(&self, room: &str, pinned_path: Option<&Path>) -> VerifySummary {
+        self.verify_room_since(room, pinned_path, None)
+    }
+
+    /// Like [`Self::verify_room`], optionally restricting `BAD-SIG` findings to rows whose
+    /// timestamp is at or after `since_ts` (epoch seconds). Chain `MISMATCH` findings and rows
+    /// with unparseable timestamps are always counted (fail-closed).
+    pub fn verify_room_since(
+        &self,
+        room: &str,
+        pinned_path: Option<&Path>,
+        since_ts: Option<f64>,
+    ) -> VerifySummary {
+        self.verify_room_with_posture(room, pinned_path, since_ts, false)
+    }
+
+    pub(crate) fn verify_room_with_posture(
+        &self,
+        room: &str,
+        pinned_path: Option<&Path>,
+        since_ts: Option<f64>,
+        flag_unsigned_keyed: bool,
+    ) -> VerifySummary {
         let (resolved, owned_path) = match pinned_path {
             Some(p) => (room.to_string(), p.to_path_buf()),
             None => match self.resolve_dm_target(room) {
@@ -994,6 +1008,18 @@ impl ChatStore {
             }
         };
         let aliases = crate::roster::load_alias_map(self);
+        let keyed_senders: std::collections::HashSet<String> = if flag_unsigned_keyed {
+            let mut s: std::collections::HashSet<String> =
+                ring.values().map(|n| n.trim().to_lowercase()).collect();
+            for holder in ring.values() {
+                if let Some(set) = aliases.get(&holder.trim().to_lowercase()) {
+                    s.extend(set.iter().cloned());
+                }
+            }
+            s
+        } else {
+            std::collections::HashSet::new()
+        };
 
         let mut opts = OpenOptions::new();
         opts.read(true);
@@ -1083,29 +1109,44 @@ impl ChatStore {
             };
 
             summary.rows += 1;
+            let within_window = match since_ts {
+                None => true,
+                Some(cutoff) => {
+                    let row_ts = fleetd_infra::time::UtcTimestamp::parse_iso_utc(row.ts.trim())
+                        .map(fleetd_infra::time::UtcTimestamp::as_unix_f64)
+                        .or_else(|| row.ts.trim().parse::<f64>().ok().filter(|x| x.is_finite()))
+                        .or_else(|| row.ksig.as_ref().and_then(|k| k.at).map(|ns| (ns as f64) / 1e9));
+                    row_ts.is_none_or(|t| t >= cutoff)
+                }
+            };
             let (ksig_state, ksig_detail) =
                 self.verify_row_value(&val, &ring, &machine_states, &aliases);
+            let bad_sig_in_window = ksig_state == STATE_BAD_SIG && within_window;
             match ksig_state.as_str() {
                 STATE_VERIFIED => summary.verified += 1,
                 STATE_UNSIGNED => summary.unsigned += 1,
-                _ => summary.bad_sig += 1,
+                _ if within_window => summary.bad_sig += 1,
+                _ => {}
             }
 
-            let want = payload_for(&row);
             let stored = row.payload.clone();
             let redacted =
                 (row.redacted.is_some() || row.redacted_quote.unwrap_or(false)) && stored.is_none();
+            let mut want = String::new();
             let chain_state = if row.chain.is_none() || redacted {
                 "unsigned"
             } else if row.is_verdict() && row.is_reply() {
+                want = payload_for(&row);
                 "MISMATCH"
             } else if let Some(ref s) = stored {
+                want = payload_for(&row);
                 if s == &want {
                     "ok"
                 } else {
                     "MISMATCH"
                 }
             } else if row.is_reply() || row.is_verdict() {
+                want = payload_for(&row);
                 "MISMATCH"
             } else {
                 "legacy"
@@ -1117,7 +1158,16 @@ impl ChatStore {
                 _ => summary.chain_unsigned += 1,
             }
 
-            if ksig_state == STATE_BAD_SIG || chain_state == "MISMATCH" {
+            let unsigned_keyed_in_window = flag_unsigned_keyed
+                && ksig_state == STATE_UNSIGNED
+                && row.redacted.is_none()
+                && !row.redacted_quote.unwrap_or(false)
+                && within_window
+                && keyed_senders.contains(&row.from.trim().to_lowercase());
+            if bad_sig_in_window || unsigned_keyed_in_window || chain_state == "MISMATCH" {
+                if want.is_empty() {
+                    want = payload_for(&row);
+                }
                 summary.findings.push(VerifyRowResult {
                     n: summary.rows,
                     from: dsan(&row.from),
@@ -1139,6 +1189,453 @@ impl ChatStore {
             RC_CLEAN
         };
         summary
+    }
+
+    /// Incrementally verify a room file against a preloaded [`VerifyContext`] and per-room
+    /// [`RoomVerifyCursor`].
+    ///
+    /// - Unchanged `(dev, ino, len, mtime, ctime)` with matching `ctx.fingerprint`: performs
+    ///   **0 bytes read, 0 JSON parses, and 0 Ed25519 verifications**, only pruning aged-out
+    ///   `bad_sigs` older than `since_ts`.
+    /// - Append-only growth (`dev/ino` match, `len > cursor.offset`, matching suffix proof of up to
+    ///   `proof_bytes` immediately before `cursor.offset`): seeks straight to `cursor.offset` and
+    ///   verifies only newly appended lines.
+    /// - Truncation, rotation (`dev/ino` change), in-place rewrite, suffix-proof mismatch, or
+    ///   keyring fingerprint change: resets the cursor and streams from byte 0, skipping Ed25519
+    ///   on rows strictly older than `since_ts` while still checking every row's chain payload
+    ///   `MISMATCH` and failing closed on unparseable timestamps.
+    /// - Bounded by `max_bytes` (`incidents.cursor_bytes`) per pass: stops cleanly at a line
+    ///   boundary so the caller sees `!cursor.caught_up()` (UNKNOWN backlog, never a premature
+    ///   GREEN) until EOF is reached.
+    pub fn verify_room_incremental(
+        &self,
+        room: &str,
+        ctx: &VerifyContext,
+        since_ts: Option<f64>,
+        proof_bytes: usize,
+        max_bytes: u64,
+        cursor: &mut RoomVerifyCursor,
+    ) -> IncrementalRoomVerdict {
+        let resolved = match self.resolve_dm_target(room) {
+            Ok(r) => r,
+            Err(e) => {
+                return IncrementalRoomVerdict {
+                    bad_sig: 0,
+                    mismatch: 0,
+                    fault: Some(e.to_string()),
+                };
+            }
+        };
+        let path = self.room_path(&resolved);
+        let md = match fs::symlink_metadata(&path) {
+            Ok(m) if m.file_type().is_file() => m,
+            Ok(_) => {
+                return IncrementalRoomVerdict {
+                    bad_sig: 0,
+                    mismatch: 0,
+                    fault: Some("unreadable".into()),
+                };
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                *cursor = RoomVerifyCursor::default();
+                return IncrementalRoomVerdict::default();
+            }
+            Err(_) => {
+                return IncrementalRoomVerdict {
+                    bad_sig: 0,
+                    mismatch: 0,
+                    fault: Some("unreadable".into()),
+                };
+            }
+        };
+
+        let stat = FileStatStamp::from_metadata(&md);
+        if cursor.initialized
+            && cursor.stat == stat
+            && cursor.offset == stat.len
+            && cursor.ctx_fingerprint == ctx.fingerprint
+        {
+            cursor.prune_bad_sigs(since_ts);
+            return cursor.verdict();
+        }
+
+        let mut opts = OpenOptions::new();
+        opts.read(true);
+        let mut file = match fleetd_infra::fs::open_no_follow(&path, &mut opts, true) {
+            Ok(f) => f,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                *cursor = RoomVerifyCursor::default();
+                return IncrementalRoomVerdict::default();
+            }
+            Err(_) => {
+                return IncrementalRoomVerdict {
+                    bad_sig: 0,
+                    mismatch: 0,
+                    fault: Some("unreadable".into()),
+                };
+            }
+        };
+        let fmd = match file.metadata() {
+            Ok(m) if m.is_file() => m,
+            _ => {
+                return IncrementalRoomVerdict {
+                    bad_sig: 0,
+                    mismatch: 0,
+                    fault: Some("unreadable".into()),
+                };
+            }
+        };
+        let fstat = FileStatStamp::from_metadata(&fmd);
+
+        // Append-only fast path requires same (dev, ino), strict growth (`len > offset`),
+        // unchanged keyring fingerprint, no prior fault, and exact suffix-proof match.
+        let mut can_append = cursor.initialized
+            && cursor.stat.dev == fstat.dev
+            && cursor.stat.ino == fstat.ino
+            && fstat.len > cursor.offset
+            && cursor.ctx_fingerprint == ctx.fingerprint
+            && cursor.fault.is_none();
+
+        if can_append && cursor.offset > 0 {
+            let plen = cursor.proof_tail.len() as u64;
+            if plen == 0 || cursor.offset < plen {
+                can_append = false;
+            } else {
+                let mut check_buf = vec![0u8; cursor.proof_tail.len()];
+                let ok = file
+                    .seek(SeekFrom::Start(cursor.offset - plen))
+                    .and_then(|_| file.read_exact(&mut check_buf))
+                    .is_ok();
+                if !ok || check_buf != cursor.proof_tail {
+                    can_append = false;
+                }
+            }
+        }
+
+        if !can_append {
+            cursor.reset();
+        }
+
+        if file.seek(SeekFrom::Start(cursor.offset)).is_err() {
+            return IncrementalRoomVerdict {
+                bad_sig: 0,
+                mismatch: 0,
+                fault: Some("unreadable".into()),
+            };
+        }
+
+        let budget = max_bytes.max(1);
+        let mut new_offset = cursor.offset;
+        let mut consumed_any = false;
+        let mut reader = BufReader::with_capacity(64 * 1024, (&mut file).take(budget));
+        let mut line_buf: Vec<u8> = Vec::with_capacity(2048);
+
+        loop {
+            line_buf.clear();
+            let n = match reader.read_until(b'\n', &mut line_buf) {
+                Ok(0) => break,
+                Ok(n) => n,
+                Err(_) => {
+                    cursor.fault = Some("unreadable".into());
+                    break;
+                }
+            };
+            let ends_nl = line_buf.last() == Some(&b'\n');
+            let hit_budget = !ends_nl && (new_offset + n as u64) < fstat.len;
+            if hit_budget {
+                if !consumed_any {
+                    cursor.fault = Some(format!("oversized chat row exceeds cursor_bytes ({budget})"));
+                }
+                break;
+            }
+            let trimmed = if ends_nl { &line_buf[..n - 1] } else { &line_buf[..n] };
+            if trimmed.iter().all(|b| b.is_ascii_whitespace()) {
+                new_offset += n as u64;
+                consumed_any = true;
+                continue;
+            }
+            let text = match std::str::from_utf8(trimmed) {
+                Ok(s) => s,
+                Err(_) => {
+                    if ends_nl {
+                        cursor.fault = Some("undecodable".into());
+                        new_offset += n as u64;
+                        consumed_any = true;
+                    } else {
+                        cursor.fault = Some("undecodable".into());
+                        break;
+                    }
+                    continue;
+                }
+            };
+            let row: ChatRow = match serde_json::from_str(text) {
+                Ok(r) => r,
+                Err(_) => {
+                    if cursor.fault.is_none() {
+                        cursor.fault = Some("torn-rows".into());
+                    }
+                    if ends_nl {
+                        new_offset += n as u64;
+                        consumed_any = true;
+                        continue;
+                    }
+                    // Leave cursor before an incomplete trailing fragment so a later append re-reads it.
+                    break;
+                }
+            };
+            new_offset += n as u64;
+            consumed_any = true;
+
+            let row_ts = parse_row_ts(&row);
+            let within_window = since_ts.is_none_or(|cutoff| row_ts.is_none_or(|t| t >= cutoff));
+
+            if within_window && row.ksig.is_some() {
+                if let Ok(val) = serde_json::from_str::<Value>(text) {
+                    let (ksig_state, _) =
+                        self.verify_row_value(&val, &ctx.ring, &ctx.machine_states, &ctx.aliases);
+                    if ksig_state == STATE_BAD_SIG {
+                        cursor.push_bad_sig(row_ts, dsan(&row.from));
+                    }
+                } else {
+                    cursor.push_bad_sig(row_ts, dsan(&row.from));
+                }
+            }
+
+            let redacted = (row.redacted.is_some() || row.redacted_quote.unwrap_or(false))
+                && row.payload.is_none();
+            if row.chain.is_some() && !redacted {
+                let is_mismatch = if row.is_verdict() && row.is_reply() {
+                    true
+                } else if let Some(ref s) = row.payload {
+                    s != &payload_for(&row)
+                } else {
+                    row.is_reply() || row.is_verdict()
+                };
+                if is_mismatch {
+                    cursor.push_mismatch(dsan(&row.from));
+                }
+            }
+        }
+        drop(reader);
+
+        let want_proof = proof_bytes.clamp(1, 4096).min(new_offset as usize);
+        let mut proof_tail = vec![0u8; want_proof];
+        if want_proof > 0 {
+            let start = new_offset - want_proof as u64;
+            if file.seek(SeekFrom::Start(start)).is_err() || file.read_exact(&mut proof_tail).is_err() {
+                proof_tail.clear();
+            }
+        }
+
+        cursor.stat = fstat;
+        cursor.offset = new_offset;
+        cursor.proof_tail = proof_tail;
+        cursor.ctx_fingerprint = ctx.fingerprint;
+        cursor.initialized = true;
+        cursor.prune_bad_sigs(since_ts);
+        cursor.verdict()
+    }
+}
+
+fn verify_ed25519_memo(pk: &[u8; 32], body: &[u8], sig: &[u8; 64], cap: usize) -> bool {
+    use std::collections::HashMap;
+    use std::sync::{Mutex, OnceLock};
+    type MemoKey = ([u8; 32], [u8; 64], [u8; 32]);
+    static MEMO: OnceLock<Mutex<HashMap<MemoKey, bool>>> = OnceLock::new();
+    if cap == 0 {
+        return crypto::ed25519_verify(pk, body, sig);
+    }
+    let key = (*pk, *sig, crypto::sha256(&[body]));
+    let lock = MEMO.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Ok(guard) = lock.lock() {
+        if let Some(&cached) = guard.get(&key) {
+            return cached;
+        }
+    }
+    let verified = crypto::ed25519_verify(pk, body, sig);
+    if let Ok(mut guard) = lock.lock() {
+        if guard.len() >= cap {
+            guard.clear();
+        }
+        guard.insert(key, verified);
+    }
+    verified
+}
+
+fn parse_row_ts(row: &ChatRow) -> Option<f64> {
+    fleetd_infra::time::UtcTimestamp::parse_iso_utc(row.ts.trim())
+        .map(fleetd_infra::time::UtcTimestamp::as_unix_f64)
+        .or_else(|| row.ts.trim().parse::<f64>().ok().filter(|x| x.is_finite()))
+        .or_else(|| row.ksig.as_ref().and_then(|k| k.at).map(|ns| (ns as f64) / 1e9))
+}
+
+/// Preloaded keyring, machine key states, and alias map shared across all rooms in one pass.
+#[derive(Debug, Clone)]
+pub struct VerifyContext {
+    pub ring: BTreeMap<String, String>,
+    pub machine_states: BTreeMap<String, String>,
+    pub aliases: std::sync::Arc<BTreeMap<String, BTreeSet<String>>>,
+    pub fingerprint: [u8; 32],
+}
+
+impl VerifyContext {
+    pub fn load(store: &ChatStore) -> Result<Self> {
+        let ring = store.load_keyring();
+        let machine_states = store.load_machine_key_states()?;
+        let aliases = crate::roster::load_alias_map(store);
+        let mut h = crypto::Sha256Running::new();
+        h.update(b"ring\0");
+        for (k, v) in &ring {
+            h.update(k.as_bytes());
+            h.update(b"=");
+            h.update(v.as_bytes());
+            h.update(b"\n");
+        }
+        h.update(b"machine\0");
+        for (k, v) in &machine_states {
+            h.update(k.as_bytes());
+            h.update(b"=");
+            h.update(v.as_bytes());
+            h.update(b"\n");
+        }
+        h.update(b"aliases\0");
+        for (k, vs) in aliases.iter() {
+            h.update(k.as_bytes());
+            h.update(b":");
+            for v in vs {
+                h.update(v.as_bytes());
+                h.update(b",");
+            }
+            h.update(b"\n");
+        }
+        let hex = h.hexdigest();
+        let mut fingerprint = [0u8; 32];
+        if let Some(bytes) = crypto::hex_decode_lower(&hex) {
+            if bytes.len() == 32 {
+                fingerprint.copy_from_slice(&bytes);
+            }
+        }
+        Ok(Self {
+            ring,
+            machine_states,
+            aliases,
+            fingerprint,
+        })
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct FileStatStamp {
+    dev: u64,
+    ino: u64,
+    len: u64,
+    mtime_sec: i64,
+    mtime_nsec: i64,
+    ctime_sec: i64,
+    ctime_nsec: i64,
+}
+
+impl FileStatStamp {
+    #[cfg(unix)]
+    fn from_metadata(md: &fs::Metadata) -> Self {
+        use std::os::unix::fs::MetadataExt;
+        Self {
+            dev: md.dev(),
+            ino: md.ino(),
+            len: md.len(),
+            mtime_sec: md.mtime(),
+            mtime_nsec: md.mtime_nsec(),
+            ctime_sec: md.ctime(),
+            ctime_nsec: md.ctime_nsec(),
+        }
+    }
+
+    #[cfg(not(unix))]
+    fn from_metadata(md: &fs::Metadata) -> Self {
+        let mtime = md
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .map_or((0, 0), |d| (d.as_secs() as i64, d.subsec_nanos() as i64));
+        Self {
+            dev: 0,
+            ino: 0,
+            len: md.len(),
+            mtime_sec: mtime.0,
+            mtime_nsec: mtime.1,
+            ctime_sec: mtime.0,
+            ctime_nsec: mtime.1,
+        }
+    }
+}
+
+/// Summary verdict from [`ChatStore::verify_room_incremental`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct IncrementalRoomVerdict {
+    pub bad_sig: usize,
+    pub mismatch: usize,
+    pub fault: Option<String>,
+}
+
+const MAX_TRACKED_FINDINGS_PER_ROOM: usize = 512;
+
+/// Per-room incremental verification cursor (kept in memory by `IncidentEngine`; never serialized).
+#[derive(Debug, Clone, Default)]
+pub struct RoomVerifyCursor {
+    initialized: bool,
+    stat: FileStatStamp,
+    offset: u64,
+    proof_tail: Vec<u8>,
+    ctx_fingerprint: [u8; 32],
+    bad_sigs: Vec<(Option<f64>, String)>,
+    mismatches: Vec<String>,
+    mismatch_overflow: usize,
+    fault: Option<String>,
+}
+
+impl RoomVerifyCursor {
+    fn reset(&mut self) {
+        self.initialized = false;
+        self.offset = 0;
+        self.proof_tail.clear();
+        self.bad_sigs.clear();
+        self.mismatches.clear();
+        self.mismatch_overflow = 0;
+        self.fault = None;
+    }
+
+    fn push_bad_sig(&mut self, ts: Option<f64>, from: String) {
+        if self.bad_sigs.len() >= MAX_TRACKED_FINDINGS_PER_ROOM {
+            self.bad_sigs.remove(0);
+        }
+        self.bad_sigs.push((ts, from));
+    }
+
+    fn push_mismatch(&mut self, from: String) {
+        if self.mismatches.len() >= MAX_TRACKED_FINDINGS_PER_ROOM {
+            self.mismatch_overflow = self.mismatch_overflow.saturating_add(1);
+        } else {
+            self.mismatches.push(from);
+        }
+    }
+
+    fn prune_bad_sigs(&mut self, since_ts: Option<f64>) {
+        if let Some(cutoff) = since_ts {
+            self.bad_sigs.retain(|(ts, _)| ts.is_none_or(|t| t >= cutoff));
+        }
+    }
+
+    fn verdict(&self) -> IncrementalRoomVerdict {
+        IncrementalRoomVerdict {
+            bad_sig: self.bad_sigs.len(),
+            mismatch: self.mismatches.len().saturating_add(self.mismatch_overflow),
+            fault: self.fault.clone(),
+        }
+    }
+
+    /// True once the cursor has consumed the room file through its last measured EOF byte.
+    pub fn caught_up(&self) -> bool {
+        self.initialized && self.offset >= self.stat.len
     }
 }
 
@@ -1228,5 +1725,35 @@ mod fail_open_wave7_tests {
         assert!(r_redir.is_err(), "read_dm_redirect must refuse symlink: {r_redir:?}");
         assert!(ring.is_empty(), "load_keyring must refuse symlinked key: {ring:?}");
         assert_eq!(summary.exit_code, RC_UNKNOWN, "verify_room must refuse symlinked room: {summary:?}");
+    }
+
+    #[test]
+    fn verify_row_value_honours_chat_signing_verify_memo_cap_zero_and_positive() {
+        let dir = std::env::temp_dir().join(format!("g5-chat-vmemo-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let store = ChatStore::new(dir.join("chat"), &dir);
+        let seed = [7u8; 32];
+        let pk_hex = crypto::hex_encode(&crypto::ed25519_public_key(&seed));
+        let mut row = ChatRow::new("2026-12-17T00:00:00Z", "alice", "hello");
+        sign_row(&mut row, &seed).unwrap();
+        let val = serde_json::to_value(&row).unwrap();
+        let mut ring = BTreeMap::new();
+        ring.insert(pk_hex, "alice".to_string());
+        let machine_states = BTreeMap::new();
+        let aliases = BTreeMap::new();
+
+        // cap = 0 remembers nothing and still verifies
+        fs::write(dir.join("settings.json"), r#"{"chat_signing.verify_memo": 0}"#).unwrap();
+        let (st0, _) = store.verify_row_value(&val, &ring, &machine_states, &aliases);
+        assert_eq!(st0, STATE_VERIFIED);
+
+        // positive cap caches and verifies identically
+        fs::write(dir.join("settings.json"), r#"{"chat_signing.verify_memo": 64}"#).unwrap();
+        let (st1, _) = store.verify_row_value(&val, &ring, &machine_states, &aliases);
+        let (st2, _) = store.verify_row_value(&val, &ring, &machine_states, &aliases);
+        assert_eq!(st1, STATE_VERIFIED);
+        assert_eq!(st2, STATE_VERIFIED);
+        let _ = fs::remove_dir_all(&dir);
     }
 }

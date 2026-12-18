@@ -7,7 +7,6 @@ import (
 	"testing"
 )
 
-// The padded-sha check runs here, in the caller's checkout, and fleetd runs no git for it (task/12265 follow-on).
 func TestTheCheckoutMeasuresTheShasACallSends(t *testing.T) {
 	tree := t.TempDir()
 	git := func(args ...string) string {

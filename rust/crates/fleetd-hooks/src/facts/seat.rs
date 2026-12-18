@@ -57,11 +57,6 @@ pub(crate) fn resolved_seat(ctx: &LiveFactContext) -> Option<String> {
     seat_of(ctx.scalars.seat.as_deref(), &ctx.environ, ctx.session_id(), &ctx.state_root, &ctx.chat_dir(), &ctx.global_dir)
 }
 
-/// `seat.of` (gen3 `rungs::seat_of_checked`): the seat the call names (its authenticated context), else the one the chat
-/// roster binds to its session (`seatwho.seat_for_session`: a current binding wins over one of the seat's past sessions,
-/// ties by name), else the environment's, else the one its session record binds; then the keeper step (gen3
-/// `home.keeper_or`, rungs/_seat.py `of`): the old session of a seat moved by `fleet seat fold --switch` is
-/// `<seat>.keeper`, which has no inbox, no waiter and no stop hold (fleetd_seats::foldswitch::as_keeper).
 pub(crate) fn seat_of(named: Option<&str>, environ: &std::collections::BTreeMap<String, String>, session: Option<&str>,
                       state_root: &std::path::Path, chat_dir: &std::path::Path, global_dir: &std::path::Path) -> Option<String> {
     let seat = seat_named(named, environ, session, state_root, chat_dir)?;
@@ -89,8 +84,6 @@ pub(crate) fn roster_seat(chat_dir: &std::path::Path, session: &str) -> Option<S
     fleetd_chat::roster::seat_for_session(chat_dir, session)
 }
 
-/// `chat_delivery.rest_sig`: the seat's rest record's lstat sig with full-ns epochs (gen3 `hold.path`, the seat domain's
-/// one rest path, `fleetd_seats::lifecycle::rest_path`), None when there is none; Err when it cannot be read.
 pub(crate) fn rest_sig(global_dir: &std::path::Path, seat: &str) -> Result<Option<String>, ()> {
     if !fleetd_infra::seat_name::valid_name(seat) {
         return Ok(None);
@@ -106,9 +99,6 @@ pub(crate) fn rest_sig(global_dir: &std::path::Path, seat: &str) -> Result<Optio
     }
 }
 
-/// gen3 `hold.held` (Rust: `stopguard.rs` `delivery_held`): the seat's rest stands. A record that is ended, or whose
-/// `until` has passed, holds nothing (the seat-rest directory keeps every ended record); one that will not read holds, as
-/// UNREADABLE OWNER INTENT HOLDS WAKERS. [`rest_sig`] only says whether the record changed; this says whether it rests.
 pub(crate) fn rest_held(global_dir: &std::path::Path, seat: &str, now: f64) -> bool {
     match fleetd_seats::lifecycle::read_rest(global_dir, seat) {
         fleetd_seats::lifecycle::RestReading::Unreadable(_) => true,
@@ -140,7 +130,6 @@ fn read_sessionstart_answer(ctx: &LiveFactContext, _: &Value) -> Result<Value, S
 
 fn read_seat_of(ctx: &LiveFactContext, _: &Value) -> Result<Value, String> { Ok(json!({ "seat": resolved_seat(ctx) })) }
 
-/// The caller's declared seat name (gen3 `home.chat_name`): FLEET_CHAT_NAME, else MELD_CHAT_NAME, when it is a seat name.
 pub(crate) fn chat_name(environ: &std::collections::BTreeMap<String, String>) -> Option<String> {
     environ.get("FLEET_CHAT_NAME").or_else(|| environ.get("MELD_CHAT_NAME")).and_then(|v| valid_chat_name(v))
 }
@@ -331,12 +320,11 @@ fn read_seat_record_cached(path: &Path) -> Result<Option<Arc<Value>>, ()> {
     Ok(Some(arc))
 }
 
-/// `seat.record`: the seat register's record (`<front state root>/seats/<seat>.json`), with `family_word` beside its own fields:
-/// the canonical model-family word the seat-naming canon resolves for it (`fleetd_seats::record::family_word` over the
-/// `seats.name_families` setting: model, upstream model, family, provider, harness). A native Claude seat's record names
-/// no family (12-12: cred-steward-seat-next, fleet-seats-expert carry `family: null`, `model: claude-opus-5-5`), and a qwen
-/// seat's says `qwen4` where the owner says qwen; both read their family through this word. None resolves: no
-/// `family_word`, never a guess.
+/// `seat.record`: the seat register's record (`<front state root>/seats/<seat>.json`), with `family_word` beside
+/// its own fields: the canonical model-family word the seat-naming canon resolves for it
+/// (`fleetd_seats::record::family_word` over the `seats.name_families` setting: model, upstream model, family,
+/// provider, harness). A native Claude seat's record names no family, and a qwen seat's says `qwen4` where the
+/// owner says qwen; both read their family through this word. None resolves: no `family_word`, never a guess.
 fn read_seat_record(ctx: &LiveFactContext, args: &Value) -> Result<Value, String> {
     let seat = req_seat("seat.record", args)?;
     if !fleetd_infra::seat_name::valid_name(seat) {
@@ -371,12 +359,7 @@ fn read_seat_names(ctx: &LiveFactContext, _: &Value) -> Result<Value, String> {
     Ok(Value::Array(out.into_iter().map(Value::String).collect()))
 }
 
-/// `prompt.provenance`: whose this UserPromptSubmit prompt is, by what the hook can know when it runs. `"owner"`: its own
-/// transcript record is written, holds these words, and is the owner's (`owner_provenance::hook_prompt`, the reader the
-/// owner-ask and posture lanes share). `"typed"`: typed at the pane (gen3 moments' TYPED: no machine stamp, no machine
-/// frame; `prompt_lanes::classify_prompt_arrival`) with its record not yet written, which is the usual case at hook time
-/// (the harness writes the record after UserPromptSubmit; 12-08 measured). `"relayed"`: anything else, a framed or
-/// stamped arrival or a written record that proves another writer (fleet typed it).
+/// `prompt.provenance`: whose this UserPromptSubmit prompt is, by what the hook can know when it runs.
 fn read_prompt_provenance(ctx: &LiveFactContext, _: &Value) -> Result<Value, String> {
     use crate::settle::owner_provenance::{hook_prompt, HookPrompt};
     let prompt = ctx.payload.get("prompt").and_then(Value::as_str).unwrap_or("");
@@ -407,7 +390,7 @@ fn read_spawn_roles(ctx: &LiveFactContext, _: &Value) -> Result<Value, String> {
     Ok(read_json_opt(&ctx.global_dir.join(".state/culture/roles.json")).ok().flatten().filter(Value::is_array).unwrap_or_else(|| json!([])))
 }
 
-const LIVE_SETTINGS_CACHE_MAX: usize = 16;
+const LIVE_SETTINGS_CACHE_MAX: usize = 128;
 type LiveSettingsStamp = (u64, u64, u64, i64, i64, i64, i64);
 type LiveSettingsEntry = (PathBuf, LiveSettingsStamp, Arc<Value>);
 
@@ -483,9 +466,6 @@ pub(crate) fn live_setting(ctx: &LiveFactContext, key: &str) -> Option<Value> {
     ctx.settings.get(key).cloned()
 }
 
-/// The settings a card rendered now reads: the call's loaded settings under the fleet global's `settings.json` as it
-/// stands at this start, because the standing-grants card is what the owner has pinned *now*, never at load time (gen3's
-/// render reads `settings.get`, live). A read that fails keeps the loaded value.
 fn live_carry_settings(ctx: &LiveFactContext) -> std::collections::BTreeMap<String, Value> {
     let mut settings = (*ctx.settings).clone();
     if let Some(doc) = live_settings_doc(&ctx.global_dir) {
@@ -498,24 +478,16 @@ fn live_carry_settings(ctx: &LiveFactContext) -> std::collections::BTreeMap<Stri
     settings
 }
 
-/// gen3 `workingset`: the PreCompact handoff notice's file under the session dir, its head, how long it describes this
-/// compaction, its line cut and how many of its lines ride (`NAG_FILE`, `NAG_HEAD`, `NAG_FRESH_S`, `LINE_CHARS`, `CAPS["nag"]`).
 const NAG_FILE: &str = "precompact-nag.txt";
 const NAG_HEAD: &str = "The PreCompact handoff check said:";
 const NAG_FRESH_S: f64 = 3600.0;
 const NAG_LINE_CHARS: usize = 220;
 const NAG_LINES: usize = 4;
-/// A start that is no power-compaction fold carries no composed block (gen3's `compaction.block`: goal, working set,
-/// promises, rules); gen3's Rust carry said so in these words when no composer answered (r1_facts.rs NO_FRONT_CARRY_HEAD).
 pub const UNCOMPOSED_CARRY_HEAD: &str = "[fleet carry] The after-compaction carry (goal, working set, promises, rules) is composed only \
      for a power-compaction fold, and this start is none; the lines below are all it carries.";
 
-/// gen3 `workingset.take_nag(sid, consume=False)` + `nag_text`: the pending handoff notice under the session dir, fresh
-/// for an hour, as the carry shows it, with the (dev, ino, size, mtime_ns) stamp `consume_nag` removes it by. None when
-/// the file is absent, unreadable, stale or blank.
 fn pending_nag(ctx: &LiveFactContext, sid: &str) -> Option<(String, Value)> {
     let path = crate::settle::session_dir(&ctx.global_dir, sid).join(NAG_FILE);
-    // fail-open-allow: gen3 workingset.take_nag answers [] on any OSError; no notice is the absent file's meaning
     let (raw, meta) = fleetd_infra::fs::capture_no_follow(&path).ok()?;
     let mtime_ns = meta.mtime().saturating_mul(1_000_000_000).saturating_add(meta.mtime_nsec());
     if ctx.now_epoch - (mtime_ns as f64 / 1e9) >= NAG_FRESH_S { return None; }
@@ -527,27 +499,57 @@ fn pending_nag(ctx: &LiveFactContext, sid: &str) -> Option<(String, Value)> {
     Some((std::iter::once(NAG_HEAD.to_string()).chain(lines).collect::<Vec<_>>().join("\n"), stamp))
 }
 
-/// `compaction.carry` (gen3 `compaction.for_hook`, its Rust twin r1_facts.rs `read_compaction_carry`): a power-compact
-/// seat's SessionStart(compact) carries its fold; every other compact or resume start carries the recovery pointer (with
-/// `inject.enabled` off, only while it fits `min(200, inject.max_bytes)` bytes; on, under the uncomposed head and after
-/// the pending handoff notice), the standing-grants card, and on a compact the delegated results. Nothing here reads a
-/// per-session carry document: no gen5 or gen3 code ever wrote one (prebug-cascade-1209 row 5).
+/// The seat's own typed lines carried over a compaction for a CLI whose store fleet cannot read (OpenCode): the plugin
+/// sends the session's `type: "user"` texts from before the fold in `typed_messages`, newest first. Fleet has no
+/// provenance stamp for those, so the block's head says so, and a line fleet itself typed into the pane (panetyped.jsonl,
+/// relaytexts, the resume-turn digests, an upkeep opener) or a machine envelope stays out. The room is
+/// `compaction.block_chars`, the one budget of the block a seat gets after a compaction.
+fn typed_pane_block(ctx: &LiveFactContext, room: usize) -> String {
+    let Some(items) = ctx.payload.get("typed_messages").and_then(Value::as_array) else { return String::new() };
+    let head = "TYPED IN THIS PANE, not by fleet; the writer is not proven (the seat's own user lines before the compaction, newest first):";
+    let block_chars = ctx.settings.get("compaction.block_chars").or_else(|| crate::facts::catalog_default("compaction.block_chars")).and_then(Value::as_i64).filter(|n| *n >= 0).unwrap_or(14_000) as usize;
+    let prompts_max = ctx.settings.get("carry.prompts_max").or_else(|| crate::facts::catalog_default("carry.prompts_max")).and_then(Value::as_i64).unwrap_or(4).clamp(0, 20) as usize;
+    // The typed block takes at most compaction.block_chars and only what the answer's room leaves after the carry it
+    // rides beside (the uncomposed head, recovery pointer, standing grants card, delegated results): the carry never falls off.
+    let session = ctx.session_id();
+    let ledgers = crate::settle::owner_provenance::Ledgers::new(&ctx.global_dir, ctx.settings.as_ref());
+    let overflow = |n: usize| format!("  ({n} older line(s) not shown: compaction.block_chars)");
+    // block_chars counts characters, the room is bytes; the overflow line's own bytes are set aside from the start.
+    let (mut kept, mut omitted, mut chars, mut bytes) = (Vec::new(), 0usize, head.chars().count(), head.len() + overflow(items.len()).len() + 1);
+    for item in items {
+        // Fleet's send record is matched by a message's time and whole text. A line that names no readable time, or that the
+        // plugin cut, is UNKNOWN and stays out.
+        let Some(at) = item.get("at").and_then(Value::as_str).filter(|t| UtcTimestamp::parse_iso_utc(t).is_some()) else { continue };
+        if item.get("cut").and_then(Value::as_bool) == Some(true) { continue; }
+        let text = item.get("text").and_then(Value::as_str).unwrap_or("");
+        let text = text.trim_matches(|c: char| c.is_whitespace() || ('\u{1c}'..='\u{1f}').contains(&c));
+        if text.is_empty() { continue; }
+        // The openers and upkeep wires are fleet's second look; the send ledgers are the first. A ledger that does not read
+        // or holds an unreadable send in the line's window is UNKNOWN, and the line stays out.
+        if crate::settle::owner_provenance::opens_a_machine_envelope(text) || crate::settle::owner_provenance::poster_mark(text) || ledgers.fleet_typed_words(text, Some(at), session) != Some(false) {
+            continue;
+        }
+        let line = format!("  - {text}");
+        let (c, b) = (line.chars().count() + 1, line.len() + 1);
+        if kept.len() >= prompts_max || chars + c > block_chars || bytes + b > room { omitted += 1; continue; }
+        (chars, bytes) = (chars + c, bytes + b);
+        kept.push(line);
+    }
+    if kept.is_empty() { return String::new(); }
+    let mut out = vec![head.to_string()];
+    out.extend(kept);
+    if omitted > 0 { out.push(overflow(omitted)); }
+    out.join("\n")
+}
+
 fn read_compaction_carry(ctx: &LiveFactContext, _: &Value) -> Result<Value, String> {
-    // gen3 for_hook: a carry is composed only for a session whose transcript is a .jsonl.
     let carried = ctx.session_id().filter(|s| !s.is_empty()).filter(|_| {
         ctx.payload.get("transcript_path").and_then(Value::as_str).is_some_and(|t| t.ends_with(".jsonl"))
     });
-    // gen3 for_hook's carry arm: a power-compact seat's SessionStart(compact) carries its fold (crate::powercompact), only
-    // while the hook injects at all (`inject.enabled`).
     let inject_on = ctx.settings.get("inject.enabled").and_then(Value::as_bool).unwrap_or(false);
     let session = ctx.session_id().unwrap_or("");
     let caller_seat = crate::powercompact::caller_seat(ctx.bound.as_ref(), session, || resolved_seat(ctx));
     let (chat_dir, fab_home) = (ctx.chat_dir(), ctx.fab_home());
-    // The STANDING GRANTS card (gen3 cf5730477f62, fleetd_store::grants) rides the carry into the seat's user
-    // channel on every compaction, independent of power-compact and of `inject.enabled`: a standing grant is the owner's
-    // own words, not a fold artifact, and the harness ranks hook text under its own "commit or push only when the user
-    // asks" where this typed text binds. Rendered fresh each start from the setting and the owner-words record as they
-    // stand; "" when the seat has none, so the carry is unchanged for every seat the owner has not granted.
     let card = match &caller_seat {
         crate::powercompact::CallerSeat::Seat(seat) => {
             fleetd_store::grants::card(&ctx.global_dir, &live_carry_settings(ctx), seat.as_deref())
@@ -566,9 +568,6 @@ fn read_compaction_carry(ctx: &LiveFactContext, _: &Value) -> Result<Value, Stri
     } else {
         0
     };
-    // gen3 f3ad2b5c3eac: the start's rules restore is rebuilt THERE from the host's pinned lane (the same lane the
-    // PreCompact arm's rebuild reads); a lane this host cannot read is a `not_moved:` deferral of the whole fact, and
-    // the bound state root is where the fold fallback's rules file is rewritten once the answer has left.
     let fold = if inject_on {
         crate::powercompact::fold_carry(
             &ctx.global_dir,
@@ -589,7 +588,7 @@ fn read_compaction_carry(ctx: &LiveFactContext, _: &Value) -> Result<Value, Stri
     if let Some(fold) = fold {
         if let Some(staged) = ctx.staged.as_ref() {
             if let Ok(mut staged) = staged.lock() {
-                staged.extend(fold.consume.into_iter().chain(fold.score).chain(fold.rules_file));
+                staged.extend(fold.consume.into_iter().chain(fold.score).chain(fold.incident).chain(fold.rules_file));
             }
         }
         return Ok(json!({"text": fold.text, "digest": sha256_hex(fold.text.as_bytes())}));
@@ -606,9 +605,6 @@ fn read_compaction_carry(ctx: &LiveFactContext, _: &Value) -> Result<Value, Stri
             [Some(UNCOMPOSED_CARRY_HEAD.to_string()), nag, Some(crate::powercompact::recovery_line(sid))].into_iter().flatten().collect::<Vec<_>>().join("\n")
         }
     };
-    // The whole answer stays inside the seat's inline cap, as fold_carry holds a power seat's (c915dc4b0): the start line
-    // beside this note, the pointer (with its head and notice) and the card take their room first, DELEGATED RESULTS
-    // yield what is left.
     let folded = [plain.as_str(), card.as_str()].into_iter().filter(|p| !p.is_empty()).collect::<Vec<_>>().join("\n\n");
     let delegated = if inject_on && compact {
         let knobs = crate::powercompact::Knobs::new(&ctx.global_dir, &ctx.settings);
@@ -627,7 +623,15 @@ fn read_compaction_carry(ctx: &LiveFactContext, _: &Value) -> Result<Value, Stri
     } else {
         None
     };
-    let text = [Some(folded), delegated].into_iter().flatten().filter(|p| !p.is_empty()).collect::<Vec<_>>().join("\n\n");
+    let seat_inline = match &caller_seat {
+        crate::powercompact::CallerSeat::Seat(s) => s.as_deref(),
+        crate::powercompact::CallerSeat::Mismatch { seat } => Some(seat.as_str()),
+    };
+    let inline_cap = crate::powercompact::Knobs::new(&ctx.global_dir, &ctx.settings).inline_max_bytes(seat_inline);
+    let taken = folded.len() + delegated.as_ref().map(|d| d.len() + 2).unwrap_or(0) + beside;
+    let typed_room = if inline_cap == 0 { usize::MAX } else { inline_cap.saturating_sub(taken + 2) };
+    let typed = typed_pane_block(ctx, typed_room);
+    let text = [Some(typed), Some(folded), delegated].into_iter().flatten().filter(|p| !p.is_empty()).collect::<Vec<_>>().join("\n\n");
     let digest = if text.is_empty() { Value::Null } else { Value::String(sha256_hex(text.as_bytes())) };
     let mut out = Map::from_iter([("text".into(), Value::String(text)), ("digest".into(), digest)]);
     if let Some(stamp) = nag_consume { out.insert("nag_consume".into(), stamp); }
@@ -665,16 +669,11 @@ fn read_refocus_turn(ctx: &LiveFactContext, _: &Value) -> Result<Value, String> 
     let turns = match read_json_opt(&cpath) { Ok(Some(d)) => d.get("counters").and_then(|c| c.get("refocus.turns")).and_then(Value::as_i64).unwrap_or(0), Ok(None) => 0, Err(_) => return Err("not_moved:refocus.counter".into()) };
     let due = turns + 1 >= every;
     let write = json!({ "session": sid, "expect": turns, "value": if due { 0 } else { turns + 1 } });
-    // gen3 refocus_turn: a prompt short of the due count says nothing.
     if !due { return Ok(json!({ "line": "", "turn_count": turns, "goal_digest": null, "write": write })); }
     let transcript = ctx.payload.get("transcript_path").and_then(Value::as_str).filter(|s| !s.is_empty());
-    let scan = live_setting(ctx, "carry.scan_bytes").and_then(|v| v.as_i64()).unwrap_or(2_097_152).max(0) as u64;
-    let cap = live_setting(ctx, "compaction.owner_last_chars").and_then(|v| v.as_i64()).unwrap_or(600).max(0) as usize;
-    // gen3 5268199cce74: the goal resolves natively, the harness `/goal` by its warm cursor, else the task ledger's
-    // goal row, and the line ends with `refocus.question` (the frame question); the cursor rides the answer for the
-    // `keep_goal_cursor` effect. A ledger that cannot prove its answer says no line (gen3 goal_of's UNKNOWN).
+    let scan = live_setting(ctx, "carry.scan_bytes").and_then(|v| v.as_i64()).unwrap_or(41_943_040).max(0) as u64;
+    let cap = live_setting(ctx, "compaction.owner_last_chars").and_then(|v| v.as_i64()).unwrap_or(2000).max(0) as usize;
     let resolved = super::refocus_goal::resolve_goal(ctx, sid, transcript, scan, cap);
-    // 12-12: the due line also names what the seat started or sent that waits on it (facts/owed_by.rs), goal or no goal.
     let owed = resolved_seat(ctx).and_then(|s| {
         let max = live_setting(ctx, "refocus.owed_line_chars").and_then(|v| v.as_i64()).unwrap_or(700).max(0) as usize;
         super::owed_by::owed_by(&ctx.global_dir, &ctx.chat_dir(), &ctx.settings, &ctx.environ, &s, ctx.now_epoch).line(max)
@@ -689,6 +688,9 @@ fn read_refocus_turn(ctx: &LiveFactContext, _: &Value) -> Result<Value, String> 
     ]);
     if let Some((session, cursor)) = resolved.cursor {
         out.insert("cursor".into(), json!({ "session": session, "cursor": cursor }));
+        if serde_json::to_vec(&out).map_or(true, |b| b.len() > ctx.caps.cap_for("refocus.turn")) {
+            out.remove("cursor");
+        }
     }
     Ok(Value::Object(out))
 }
@@ -697,10 +699,6 @@ fn read_ownerask_prompt_lines(ctx: &LiveFactContext, _: &Value) -> Result<Value,
     crate::settle::ownerask::prompt_lines(ctx)
 }
 
-/// `interrupts.take`'s read (gen3 interrupts.py `peek`): the notes fleet left the seat in
-/// `<global>/.state/interrupt-notes/<seat>.json`, each rendered with gen3's `text` by duty 2's own reader
-/// ([`fleetd_seats::notes::peek`]), and the ids the rule's `consume_note` claim names. A file that will not read is
-/// `{"unreadable"}`, never "no notes".
 fn read_interrupts_take(ctx: &LiveFactContext, args: &Value) -> Result<Value, String> {
     let seat = req_seat("interrupts.take", args)?;
     match fleetd_seats::notes::peek(&ctx.global_dir, seat) {
@@ -713,9 +711,6 @@ fn read_interrupts_take(ctx: &LiveFactContext, args: &Value) -> Result<Value, St
     }
 }
 
-/// `beacon.stopped` (gen3 `registry.stopped`): the seat's STOPPED record inside its TTL, from the registry the waiter's exit
-/// and the census write (`<global>/.state/beacons/<key>.stopped.json`). Until 12-07 this read `.state/beacon/`, a folder
-/// nothing writes, so beacon-stopped never spoke.
 fn read_beacon_stopped(ctx: &LiveFactContext, args: &Value) -> Result<Value, String> {
     let seat = req_seat("beacon.stopped", args)?;
     let val = fleetd_chat::beacons::stopped(&ctx.global_dir, seat, ctx.now_epoch).unwrap_or(Value::Null);
@@ -806,10 +801,6 @@ fn beacon_stopped_already_latched(ctx: &LiveFactContext, seat: &str, session: &s
     })
 }
 
-/// `beacon.wake_state(seat, session)` (gen3 `registry.wake_state`): "waking" when a live waiter of the seat reaches it
-/// (`census::seat_waiter`), else "registered" when registry waits of the seat are running but none reaches it, else
-/// "none"; `standing` the running registered waits as [pid, start] pairs. Where the seat may be told to re-arm, `arm` is its
-/// own beacon in words (fleetd-seats `Arm::said` over its register record; the `*` one-shot when no record names a harness).
 fn read_beacon_wake_state(ctx: &LiveFactContext, args: &Value) -> Result<Value, String> {
     let proc = fleetd_seats::census::RealProc::default();
     Ok(beacon_wake_state_with(ctx, args, &proc, &proc.root))
@@ -873,9 +864,6 @@ fn read_clock_owner_tomorrow(ctx: &LiveFactContext, _: &Value) -> Result<Value, 
     Ok(Value::String(format!("{ty:04}-{tm:02}-{td:02}")))
 }
 
-/// `owedasks.due` (gen3 owed_asks.py:68 -> fleetd/chatread/owedasks.py:436 `due(seat, scan_first=False, report=said)`): the
-/// seat's due rows from its ledger in the call's chat store, and whether a scan is owed; a ledger `due` would raise on is
-/// the raise, which the rule says as the chat source's UNKNOWN line (`obligations.aggregate`).
 fn read_owedasks_due(ctx: &LiveFactContext, args: &Value) -> Result<Value, String> {
     use fleetd_chat::{deliverable, delivery, owedasks, store::ChatStore};
     let seat = req_seat("owedasks.due", args)?;
@@ -894,9 +882,6 @@ fn read_owedasks_due(ctx: &LiveFactContext, args: &Value) -> Result<Value, Strin
     }
 }
 
-/// `owedasks.reviews` / `owedasks.invites`: the empty Snapshot every gen3 resident binds (fleetd/obligations.py
-/// `resident_sources` through fleetd/compose.py; meeting invites ride `owedasks.due`, and review rows were retired by the
-/// 2026-11-15 R1 ruling; gen3 owed_facts.rs `read_empty_source`).
 fn read_owed_source(_: &LiveFactContext, args: &Value) -> Result<Value, String> {
     req_seat("owedasks", args)?;
     Ok(json!({ "debts": [], "why": null, "ended": [] }))
@@ -974,9 +959,6 @@ mod rest_record_tests {
         dir
     }
 
-    /// The prompt hold reads the record `fleet seat rest` writes (fleetd-seats duty.rs `seat_rest` ->
-    /// wake::rest::mark): one rest path for both, never two literals (gen5 read `.state/hold/` while every
-    /// writer wrote `.state/seat-rest/`, so a resting seat's hooks never held its prompts).
     #[test]
     fn a_rest_fleet_seat_rest_writes_is_the_one_the_hooks_rest_reader_sees() {
         let global = scratch("seen");
@@ -1175,10 +1157,7 @@ mod rest_record_tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// saecho.pending answers from what the sweep reads: the same approved transcript (a regular-file alias resolves as
-    /// the sweep resolves it) and the sweep's own cursor in the chat dir it is handed; a FIFO or a directory reads zero
-    /// without blocking. Codex read-after on eb9631111c: a pending zero for an alias the sweep accepts skipped the sweep
-    /// (rules/chat_delivery.ts:294).
+    /// saecho.pending answers from what the sweep reads: the same approved transcript (a regular-file alias resolves as the sweep resolves it) and the sweep's own cursor in the chat dir it is handed; a FIFO or a directory reads zero without blocking.
     #[test]
     fn saecho_pending_reads_the_sweeps_transcript_and_cursor() {
         let dir = scratch("saecho-shared");
@@ -1234,11 +1213,9 @@ mod rest_record_tests {
 
 #[cfg(test)]
 mod keeper_step {
-    /// gen3 tests/fleetd/test_recut.py `test_the_hook_derivation_folds_the_keeper_step_in`: the old session of a seat moved
-    /// by `fleet seat fold --switch` derives as `<seat>.keeper`; the new one, and any call naming no session, as the seat.
     #[test]
     fn the_hook_derivation_folds_the_keeper_step_in() {
-        let root = std::env::temp_dir().join(format!("gen5-hooks-keeper-step-{}", std::process::id()));
+        let root = std::env::temp_dir().join(format!("current-hooks-keeper-step-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(root.join(".state/recuts")).unwrap();
         let doc = serde_json::json!({"seat": "me", "keeper_session": "old", "lead_session": "new", "ended": null});
@@ -1259,7 +1236,7 @@ mod keeper_step {
     #[test]
     fn seat_record_cache_cuts_rchar_and_invalidates_on_change() {
         let _serial = SEAT_RECORD_CACHE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let root = std::env::temp_dir().join(format!("gen5-hooks-seat-record-cache-{}", std::process::id()));
+        let root = std::env::temp_dir().join(format!("current-hooks-seat-record-cache-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(root.join("seats")).unwrap();
         let rec_path = root.join("seats/bench-seat.json");
@@ -1327,7 +1304,7 @@ mod keeper_step {
     #[test]
     fn seat_record_cache_bounds_total_bytes_and_skips_oversized_values() {
         let _serial = SEAT_RECORD_CACHE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let root = std::env::temp_dir().join(format!("gen5-hooks-seat-record-bytes-{}", std::process::id()));
+        let root = std::env::temp_dir().join(format!("current-hooks-seat-record-bytes-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&root).unwrap();
 

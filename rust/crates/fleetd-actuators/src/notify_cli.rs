@@ -1,20 +1,3 @@
-//! `fleet notify` served through `cli.run`: gen3's grammar and text answers, ported from fleetd/notifypush.py
-//! (`fleet notify push`) and fleetd/ownernotify.py (the Notifier and its `owner-pushes.jsonl` record), with gen3's
-//! cli.run handler (fleetd/seats/ops.py `notify_verb`) as the wiring.
-//!
-//! WHERE EACH VALUE COMES FROM (gen3, ground truth; routes.json domain `notify`):
-//! - `fleet notify push` reads the ntfy leg (`FLEET_NTFY_TOPIC`/`MELD_NTFY_TOPIC`) from the caller's environment when
-//!   it sets any of that leg's names, else the resident's (notifypush.py `transport_env`). A topic stored in the
-//!   tool-secrets vault under `ntfy-topic` wins the ntfy leg when the caller holds `tool_secrets.use`; the read is
-//!   bounded by `notify.vault_timeout_s`, and one process-wide admission slot means a second read while one runs falls
-//!   back to the environment at once (the VAULT_READ_BUSY fallback).
-//! - No setting and no credentials file holds a topic in gen3; the settings read here are
-//!   `notify.*`, `alive.notifications` and `tool_secrets.vault`/`backend`/`age_path`/`age_identity_path`.
-//!
-//! THE TRANSPORT. gen3 POSTs with urllib (`TIMEOUT_S = 6`). Here one bounded `curl` child per request
-//! (fleetd_infra::child::bounded) reads its URL, headers and body from a config on stdin (`-K -`), so no topic, token
-//! or body rides argv. The child runs in the resident's environment ([`Host::env`]), PATH included.
-//!
 //! THE GRANT. `notify push` needs `events.append` (notifypush.py `GRANT`), checked after the grammar and before any
 //! read or effect.
 use crate::Duty14Context;
@@ -34,8 +17,6 @@ use std::time::{Duration, Instant};
 // The host: the resident's environment
 // ---------------------------------------------------------------------------------------------------------------------
 
-/// What the resident brings to a call: its own environment (gen3's `os.environ`, the resident leg of `notify push`, and
-/// the environment the transport child runs in).
 pub struct Host {
     pub env: BTreeMap<String, String>,
 }
@@ -70,9 +51,6 @@ fn chars_prefix(s: &str, n: usize) -> String {
     s.chars().take(n).collect()
 }
 
-// ---------------------------------------------------------------------------------------------------------------------
-// Settings (the fleet's settings under ctx.global; an unread key reads as gen3's default)
-// ---------------------------------------------------------------------------------------------------------------------
 
 const PHONE_KINDS_KEY: &str = "notify.phone_kinds";
 const PHONE_KINDS_DEFAULT: [&str; 8] =
@@ -191,7 +169,6 @@ fn curl_quote(out: &mut Vec<u8>, bytes: &[u8]) {
     out.push(b'"');
 }
 
-/// A failed request in gen3's words: `"<ErrorClass>: <text>"`.
 struct PostError(String);
 
 fn valid_http_url(url: &str) -> bool {
@@ -294,9 +271,6 @@ fn header_value(value: &str) -> Result<Vec<u8>, String> {
 }
 
 
-// ---------------------------------------------------------------------------------------------------------------------
-// The owner's Notifier (fleetd/ownernotify.py)
-// ---------------------------------------------------------------------------------------------------------------------
 
 const NTFY_BASE: &str = "https://ntfy.sh/";
 pub const TOPIC_ENVS: [&str; 2] = ["FLEET_NTFY_TOPIC", "MELD_NTFY_TOPIC"];
@@ -308,7 +282,6 @@ const DIGEST: &str = "digest";
 const MAX_EVENT_BYTES: usize = 64 * 1024;
 const LOCK_WAIT: Duration = Duration::from_secs(30);
 
-/// One `owner-pushes.jsonl` row, in gen3's key order (ownernotify.py `deliver`).
 #[derive(Serialize, Clone)]
 struct PushRow {
     v: u8,
@@ -362,7 +335,6 @@ fn record(global: &Path, row: &PushRow) -> bool {
         options.append(true).create(true).mode(0o600);
         let mut file = fleetd_infra::fs::open_no_follow(&path, &mut options, false)?;
         let meta = file.metadata()?;
-        // gen3 ledgerfile: a regular file, one link, this user's.
         if !meta.is_file() || meta.nlink() != 1 || meta.uid() != fleetd_infra::peer::effective_uid() {
             return Ok(false);
         }
@@ -535,21 +507,21 @@ impl Notifier<'_> {
     }
 }
 
-/// A resident subsystem's push to the owner (gen3 ownernotify.py `Notifier.push`, as fleetd/bones/live.py `push` makes it):
-/// the record row first, then each leg the resident's own environment configures. True when a transport (or, for a kind
-/// `notify.phone_kinds` does not name, the digest) took it. `reference` is the row or object it is about (gen3 `ref`).
+fn resident_host_for(global: &Path) -> Host {
+    let mut host = Host::resident();
+    fleetd_infra::scoped_env::apply(global, &mut host.env);
+    host
+}
+
 pub fn owner_push(global: &Path, body: &str, title: &str, kind: &str, source: &str, reference: Option<&str>) -> bool {
     let settings = Settings::read(global);
-    let host = Host::resident();
+    let host = resident_host_for(global);
     let notifier = Notifier { settings: &settings, env: host.env.clone(), host: &host, global, now: None };
     notifier.deliver(body, title, None, kind, source, reference).iter().any(|(_, ok, _)| *ok)
 }
 
-/// What a decision-card filer is told when no push can leave (gen3 ownernotify.py `Notifier.unreachable_note`):
-/// `None` when `alive.notifications` is on and the ntfy push transport is configured; otherwise the exact
-/// gen3 reason (`alive.notifications` switched off, opted out via `notify.opt_out_word`, or no push channel configured).
 pub fn owner_unreachable_note(global: &Path) -> Option<String> {
-    owner_unreachable_note_with(global, &Host::resident())
+    owner_unreachable_note_with(global, &resident_host_for(global))
 }
 
 /// [`owner_unreachable_note`] over an explicit host environment.
@@ -559,9 +531,6 @@ pub fn owner_unreachable_note_with(global: &Path, host: &Host) -> Option<String>
     notifier.unreachable_note()
 }
 
-// ---------------------------------------------------------------------------------------------------------------------
-// `fleet notify push` (fleetd/notifypush.py)
-// ---------------------------------------------------------------------------------------------------------------------
 
 const GRANT: &str = "events.append";
 const SECRETS_USE: &str = "tool_secrets.use";
@@ -689,7 +658,6 @@ impl Drop for VaultSlot {
     }
 }
 
-/// What one vault read answered: the topic, nothing stored, or gen3's sanitized refusal reason.
 enum Read {
     Topic(String),
     Missing,
@@ -733,7 +701,6 @@ fn vault_topic(settings: &Settings, caps: Option<&BTreeSet<String>>, ctx: &Duty1
 }
 
 /// notifypush.py `transport_env`: ntfy's names from the caller when it sets any, else the resident's.
-/// The loop over legs went with the telegram leg (7ae93bd9a6); ntfy is the only one left.
 fn transport_env(
     caller: &BTreeMap<String, String>,
     resident: &BTreeMap<String, String>,
@@ -786,7 +753,6 @@ pub fn push_with_outcome(args: &[&str], ctx: &Duty14Context, host: &Host) -> (Cl
     (answer, outcome)
 }
 
-/// gen3 ops.py `notify_verb` over notifypush.py `serve`.
 fn notify_verb(args: &[&str], ctx: &Duty14Context, host: &Host) -> CliAnswer {
     push_with_outcome(args, ctx, host).0
 }

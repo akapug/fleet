@@ -16,7 +16,7 @@ also reports `"diagnostic"`, the last line its output printed: an import error o
 leaves no assertion text to read, and the keeper keeps that line in its verdict so the operator sees why, not only that. An
 assertion failure reports none (its own output already says what it compared). A red module whose tracebacks end in
 exception lines reports them as `"signatures"` (`signatures`: assertions left out), so the keeper reads one code break on
-modules of several hosts as one (gen3 dcfcb6566d43, tasks.trunk_keeper.code_signature_hosts). A red test whose failure message names the failing tests inside it (`inner-test: NAME` lines: a Rust target names its
+modules of several hosts as one (prior dcfcb6566d43, tasks.trunk_keeper.code_signature_hosts). A red test whose failure message names the failing tests inside it (`inner-test: NAME` lines: a Rust target names its
 libtest tests, tests/parity/test_rust_workspace.py) reports them as `"inner": {ID: [NAME]}` (and its confirm's as
 `"confirm_inner"`), so the keeper's record and its host-flake row name the inner test, not only the target. A red whose
 record names no failing test is a broken instrument, never a silent red: a red test whose message says it can name none
@@ -79,18 +79,10 @@ SKIPPED = re.compile(r"^test-outcome: skip (\S[^\r\n]*?)\s*$", re.M)
 ACCOUNTED = re.compile(r"^test-outcomes-complete: \d+\s*$", re.M)
 PASSED = re.compile(r"^test-outcome: ok (\S+)\s*$", re.M)
 TIMEOUT_RC = -9
-#: faulthandler's header when the runner's one-test bound fires (tests/__main__.py `BoundResult`, `dump_traceback_later(...,
-#: exit=True)`): the module died at its watchdog, not at an assertion.
 WATCHDOG = re.compile(r"^Timeout \(\d+:\d{2}:\d{2}(?:\.\d+)?\)!\s*$", re.M)
-#: unittest's stand-in test for a module it could not import, `unittest.loader._FailedTest.<name>`: the same literal as
-#: land/keeper.py FAILED_LOAD, which this file cannot import (it is shipped as the job's own text, stdlib only). A test
-#: holds the two equal, so the pair cannot drift.
 FAILED_LOAD = "unittest.loader._FailedTest."
 #: How much of a non-assertion failure's own last line the row keeps: enough for an exception line, never a whole traceback.
 DIAGNOSTIC_CHARS = 300
-#: A red test's own failure message names each failing test inside it on a line of its own (a Rust target names its libtest
-#: tests: tests/parity/test_rust_workspace.py INNER, the same literal, held equal by a test since this file is stdlib only),
-#: or says it can name none (UNNAMED, the same file's).
 INNER = "inner-test: "
 UNNAMED = "inner-test-unnamed: "
 #: How many inner names one red keeps, and how long each may be.
@@ -161,9 +153,6 @@ def diagnostic(text):
     return lines[-1][:DIAGNOSTIC_CHARS] if lines else None
 
 
-#: The exception line a traceback ends with (`AttributeError: module 'x' has no attribute 'y'`): the signature the keeper
-#: groups a pass's reds by (gen3 dcfcb6566d43). An assertion's is left out: its message is the test's own comparison, and
-#: two unrelated tests can print the same one (`False is not true`).
 RAISED = re.compile(r"^((?:[A-Za-z_]\w*\.)*[A-Za-z_]\w*(?:Error|Exception|Exit|Fault)): (\S.*)$")
 #: A per-run address or scratch path inside a message, so one break reads as one signature on every host and run.
 VARYING = (re.compile(r"0x[0-9a-fA-F]+"), re.compile(r"/(?:tmp|var/tmp|run/user/\d+)/[^\s'\":]+"))
@@ -239,10 +228,7 @@ def is_quiet(module):
         isinstance(t, ast.Name) and t.id == "FLEET_TEST_QUIET" for t in node.targets) for node in tree.body)
 
 
-#: The tree's runner flag (tests/__main__.py BUILD_ONLY): the module's fixtures run, each build is made and kept, no test runs.
 BUILD_ONLY = "--build-only"
-#: The tree's own census of what builds Rust (land/checks/cargodomain.py rust_builders, the runner's `phases` reads it too),
-#: loaded from the tree's file, stdlib only, so nothing of the tree's tests package loads into this body and no process runs.
 CENSUS = os.path.join("land", "checks", "cargodomain.py")
 
 
@@ -292,8 +278,6 @@ def prebuilds(runner, modules):
     return [m for m in modules if m in building]
 
 
-#: The thread counts fabd/nodejob.py runtime_threads hands a job, each sized to its whole grant (FAB_JOBS): the variables a
-#: module's own runner, cargo, make and the other runtimes size their pools from.
 THREAD_VARS = ("FAB_JOBS", "FAB_THREADS", "CARGO_BUILD_JOBS", "RUST_TEST_THREADS", "NEXTEST_TEST_THREADS", "PYTHON_CPU_COUNT",
                "GOMAXPROCS", "OMP_NUM_THREADS", "CMAKE_BUILD_PARALLEL_LEVEL")
 #: How many modules run at once now (main sets it per phase): each one's processes get the grant over this.
@@ -326,8 +310,6 @@ def prebuild(module, runner, timeout):
     except subprocess.TimeoutExpired:
         rc, text = TIMEOUT_RC, ""
     said = "".join(line + "\n" for line in text.splitlines() if line.startswith("rustbuild: "))
-    # A build-only run that made no build (tests/rustbuild.py says each one it keeps) left the module's build to its own
-    # run, inside its clock: its build is called from setUp or a test, never from a class or module fixture.
     unmade = "" if said or rc else (" made no build: %s builds outside a class or module fixture, inside its own clock"
                                     % module)
     with LOCK:
@@ -396,9 +378,6 @@ def children_cpu():
 
 
 def run(module, runner, timeout, mark, names=None):
-    # The job's resize door ($FAB_RESIZE, fabd nodejob.resize_door) is this body's, never a module's: 11-19 a module ran
-    # pushtests' script under a local fab stub, the script took the inherited door for its own and released the keeper's
-    # job to one core for the rest of its pass (job_8d6b9d702882831f3ec1d7bc).
     env = shared({k: v for k, v in os.environ.items() if k != "FAB_RESIZE"})
     env["FLEET_TEST_OUTCOMES"] = "1"
     start = time.monotonic()
@@ -449,8 +428,6 @@ def module_results(function, modules, workers):
             yield module, future.result()
 
 
-#: The push-tests rung's lister of the pieces one slow name runs as (land/pushhook/shardlist.py), read in the job's
-#: checkout: the tree this body judges. One that will not answer in this time leaves the module whole.
 LISTER = os.path.join("land", "pushhook", "shardlist.py")
 LISTER_TIMEOUT_S = 120
 
@@ -521,25 +498,14 @@ def gathered(module, pieces, rows):
 
 def judge(conf):
     global AT_ONCE
-    # The body's own clock from here to the end of its first runs (the parallel batch and the quiet phase), confirms
-    # excluded: `run_wall`, the reading the keeper divides a part's expected wall by to learn each node's keeper speed
-    # (land/parts.py node_throughput), never fabd's wall, which also holds the queue and a move.
     started = time.monotonic()
     runner, timeout, modules = list(conf["runner"]), int(conf["timeout_s"]), list(conf["modules"])
     parallel = int(conf.get("parallel") or 0) or (len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else (os.cpu_count() or 1))
-    # Never more modules at once than the job's grant: fabd may start it on fewer cores than it asked, and FAB_JOBS is
-    # that grant (11-11: 12 modules on a 2-core grant ran 73 min where 12 cores took 9). Outside fab there is none.
-    # A keeper that sized its ask to what its modules use (`"cores"`, land/keeper.py use_ask) planned `parallel` modules on
-    # that many cores: a grant of the whole ask runs them all, an elastic start on fewer runs that share of them (12-03: a
-    # part of 4 subprocess-bound pieces used 1.3 of the 4 cores it held). Without `"cores"` one module a core, as before.
     planned = int(conf.get("cores") or 0)
     granted = os.environ.get("FAB_JOBS", "")
     if granted.isdigit() and int(granted) >= 1:
         parallel = min(parallel, -(-parallel * int(granted) // planned) if planned > 0 else int(granted))
     named = {m: named_here(m, ids) for m, ids in (conf.get("tests") or {}).items() if m in modules}
-    # A module the caller splits (its walls saw it take longer than the module budget in one process, task/13011) runs as
-    # the pieces the rung's lister names, each in a process of its own in the job's own scheduler, beside the other
-    # modules and under the same cap: a module whose tests are named runs those whole.
     slated = set(conf.get("split") or ())
     deeper = sorted(slated.difference(modules))
     split = {module: pieces for module in modules if module in slated and named.get(module) is None
@@ -561,7 +527,7 @@ def judge(conf):
     out, rows = {}, {}
     quiet = {m for m in modules if is_quiet(m)}
     # Every Rust build first, nothing beside it and no module's clock running (prebuilds): a cold build is the build's
-    # seconds, never a module's (12-03: a 793.9 s release build inside a 900 s module bound read as a red on one node).
+    # seconds, never a module's.
     built = prebuilds(runner, [m for m in modules if named.get(m) != []])
     prebuild_wall = 0.0
     if built:
@@ -572,9 +538,6 @@ def judge(conf):
             pass
         prebuild_wall = round(time.monotonic() - began, 2)
         started += prebuild_wall
-    # The whole modules, then every split module's pieces: one scheduler and one cap for all of them.
-    # Modules marked FLEET_TEST_QUIET are held out of the parallel batch and run after it, one at a time,
-    # matching tests/__main__.py's quiet phase on every node.
     parallel_units = ([m for m in modules if m in whole and m not in quiet]
                       + [piece for m in modules if m in split and m not in quiet for piece in split[m]])
     quiet_units = ([m for m in modules if m in whole and m in quiet]
@@ -652,7 +615,7 @@ def judge(conf):
 
 
 def paired(conf):
-    """Gen3 keeper_run.paired: an alone part reads one module at both revisions in one grant."""
+    """Prior keeper_run.paired: an alone part reads one module at both revisions in one grant."""
     import importlib
     import tempfile
     here, sha = os.getcwd(), conf["pair"]

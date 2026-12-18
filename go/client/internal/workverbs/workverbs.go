@@ -6,12 +6,6 @@ package workverbs
 //   - HelpPage is what `fab work --help` and `fab work VERB --help` answer (cmd/fabc/reads.go readUsage("work")):
 //     the verbs fleetd serves, on one usage line, then how the read reaches them.
 //
-// They were two hand-typed literals in those two files, and each had drifted from the parser that owns the verbs: the
-// usage page named `--generation` on release and `--force --reason` on stash (fabd/workverb.py accepts both) while the
-// index did not, and the index told a caller `install-guard [--apply]` while the routed installer
-// (scripts/install_commithooks.py) also takes `--profile` and `--registered`. A caller who scans one page for a flag
-// is told by it that a flag the other page names does not exist.
-//
 // The surface is one table now, and a verb's flags are one list of it: both pages print every flag the verb takes.
 // What still differs between the pages is presentation and is kept as data: each page spells a positional in its own
 // case (`<lane>` on the index, LANE on the usage line), carries its own prose, and places a row's flags on its own
@@ -113,8 +107,6 @@ var verbs = []Verb{
 	{
 		Name:  "install-guard",
 		Index: "install-guard",
-		// The routed installer's own flags (scripts/install_commithooks.py), which the page guards hold this row to;
-		// --repo is the page header's.
 		Flags: []string{"[--apply]", "[--profile leak|rail]", "[--registered]", "[--restore]"},
 		Gloss: []string{"the repository's commit and push guards"},
 	},

@@ -1,12 +1,3 @@
-//! `fleet notary SHA [--repo CHECKOUT] [--json]`: read an existing land rung's NOTARY receipt; write and sign nothing (gen3
-//! fleetd/notary.py over land/pushhook/verdictstore.py's names). A receipt records what an executor observed pass through
-//! it, not that the work is right. The store is the push rung's: `<git common dir>/fleet-push-verdicts/<sha>.json`, its MAC
-//! keyed by the host's `<fab home>/_global/push-verdict.key` (0600, the reader's own uid, at least 32 bytes).
-//!
-//! States, as gen3's `read`: `absent` (no record), `unaltered` (the MAC and the tree hold), `altered` (a present but bad,
-//! untyped or wrongly anchored record, a symlink or a directory where the record should be), `unreadable` (an I/O failure,
-//! or no key to check it with). One departure, named: gen3's `--json` over an `unreadable` record with no key passed the
-//! parsed record to `json.loads` and raised; here its values are printed.
 
 use fleetd_infra::duty::CliAnswer;
 use fleetd_infra::pyjson::{self, PyJson};
@@ -16,7 +7,6 @@ pub use fleetd_infra::notary_receipt::{is_sha, line, read, Read};
 
 pub const USAGE: &str = "usage: fleet notary SHA [--repo CHECKOUT] [--json]";
 
-/// gen3 `serve(args, cwd)`: the words after `notary`, the caller's working directory, and the fab home the key lives under.
 pub fn serve(args: &[String], cwd: Option<&str>, fab_home: &Path) -> CliAnswer {
     let refuse = |why: String| CliAnswer::refuse(2, format!("notary: {why}\n{USAGE}"));
     let (mut sha, mut repo, mut as_json, mut extra) = (None, None, false, Vec::new());
@@ -70,7 +60,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn sha_is_gen3s_pattern() {
+    fn sha_is_priors_pattern() {
         assert!(is_sha(&"a".repeat(40)) && is_sha(&"0".repeat(64)));
         for bad in ["", &"A".repeat(40), &"a".repeat(41), &"g".repeat(40)] {
             assert!(!is_sha(bad), "{bad}");

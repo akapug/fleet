@@ -1,15 +1,9 @@
-//! `fleet elder <sha> [--repo PATH] [--apply] [--json]`: the session that authored a commit, from the elder note fleet's
-//! post-commit writer leaves under `work.commit_notes_ref`, and with --apply that session rewound to the commit as a NEW
-//! session (`cv rewind`). Ported from gen3 fleetd/history.py (read at gen3 7f732aa2; moved there from fleet/elder.py). The
-//! note is a pointer, never a copy: no transcript store, no provider or session launcher is called.
+//! `fleet elder <sha> [--repo PATH] [--apply] [--json]`: the session that authored a commit, from the elder note fleet's post-commit writer leaves under `work.commit_notes_ref`, and with --apply that session rewound to the commit as a NEW session (`cv rewind`).
 //!
 //! Roots are settings, and an unbound ask refuses before Git, a transcript stat or cv: `history.repo_roots` (empty: the
 //! registered projects), `history.transcript_roots` (empty: the Claude config homes `door.hook_homes` names). A repository is
 //! read only as a standalone clone whose metadata carries no link, common dir, object alternate or config include out of
 //! its fence; a read never fetches (a partial clone's missing object stays a failed read). --apply needs `history.rewind`.
-//!
-//! What changed from gen3 (ledger/divergences.jsonl): the metadata fence is walked once per call, where gen3 walked it
-//! twice (once to resolve the commit, once to read its note). The registered projects are duty 11's registry lens.
 
 use fleetd_infra::duty::{Call, CliAnswer, Duty, Refusal, Writes, WORDS_OP};
 use fleetd_infra::child::{capped, Bounded};
@@ -62,7 +56,6 @@ fn resolve_within_fs(path: &Path) -> Option<PathBuf> {
     None
 }
 
-/// `path`, resolved, when it is absolute and inside one of `roots` (gen3 history.bound).
 fn bound(path: Option<&str>, roots: &[PathBuf], label: &str) -> Result<PathBuf, Refused> {
     let path = path.filter(|p| Path::new(p).is_absolute())
         .ok_or_else(|| no("unbound", format!("{label} needs an explicit absolute path")))?;
@@ -146,7 +139,6 @@ impl Elder {
         self.setting(key).as_array().map(|a| a.iter().filter_map(Value::as_str).map(str::to_owned).collect()).unwrap_or_default()
     }
 
-    /// A standalone repository inside the bound roots whose metadata the fence admits (gen3 History.git's checks), once.
     fn fenced(&self, repo: &str) -> Result<PathBuf, Refused> {
         let roots = match self.words("history.repo_roots") {
             r if r.is_empty() => self.registry.project_paths(),
@@ -165,7 +157,6 @@ impl Elder {
             for entry in listing {
                 let entry = entry.map_err(|e| no("unbound", format!("history Git metadata does not read: {e}")))?;
                 let kind = entry.file_type().map_err(|e| no("unbound", format!("history Git metadata does not read: {e}")))?;
-                // gen3 judged these by entry.is_dir(), which follows a link: a shared hook folder linked in is skipped.
                 let named = matches!(entry.file_name().to_str(), Some("hooks" | "logs"));
                 if top == meta && named && (kind.is_dir() || kind.is_symlink() && entry.path().is_dir()) {
                     continue;
@@ -217,7 +208,6 @@ impl Elder {
         })
     }
 
-    /// The note fleet's post-commit writer left on `sha` (gen3 elder_note, its commit read inside the same fence).
     fn note(&self, sha: &str, repo: &str) -> Result<Map<String, Value>, Refused> {
         if !(7..=40).contains(&sha.len()) || !sha.bytes().all(|b| b.is_ascii_hexdigit()) {
             return Err(no("revision", "history needs a commit hex id (7 to 40 digits)"));
@@ -247,8 +237,6 @@ impl Elder {
         }
     }
 
-    /// gen3 History.elder_open: the dry answer names the cv call; --apply runs it under the explicit homes `history.cv_env`
-    /// names, and a copy cv may already have made is never retried blind.
     pub fn open(&self, sha: &str, repo: &str, apply: bool) -> Result<Value, Refused> {
         let note = self.note(sha, repo)?;
         let text = |k: &str| note.get(k).and_then(Value::as_str).filter(|s| !s.is_empty());
@@ -342,8 +330,6 @@ impl Elder {
         Ok(Value::Object(out))
     }
 
-    /// gen3 History.elder: the verb's words to its answer. No --repo is the caller's own cwd; a relative --repo reads
-    /// against it.
     pub fn answer(&self, args: &[String], cwd: Option<&str>, can_rewind: bool) -> CliAnswer {
         let (parsed, as_json) = parse(args, cwd);
         let got = match parsed {
@@ -379,7 +365,6 @@ struct Parsed<'a> {
 
 /// The write classifier and the door agree on which words are flags, including flags consumed as `--repo`'s value.
 fn parse<'a>(args: &'a [String], cwd: Option<&'a str>) -> (Option<Parsed<'a>>, bool) {
-    // Gen3's shared parser stops at the first bad flag; for that refusal, --json is read off the whole argv.
     let bad_flag = || (None, args.iter().any(|a| a == "--json"));
     let (mut words, mut repo, mut apply, mut as_json) = (Vec::new(), None, false, false);
     let mut it = args.iter().map(String::as_str);
@@ -412,7 +397,6 @@ fn short(v: &Value, n: usize) -> String {
     v.as_str().unwrap_or_default().chars().take(n).collect()
 }
 
-/// gen3 verbs.json_answer: indent 2, sorted keys, one line per printed line.
 fn json_lines(v: &Value) -> Vec<String> {
     fleetd_infra::pyjson::dumps_value(v, Some(2), true).split('\n').map(str::to_owned).collect()
 }

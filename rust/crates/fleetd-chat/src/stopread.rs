@@ -1,14 +1,3 @@
-//! gen3 `fleetd/hooks/stopclean.py`'s inbox reads, as duty 9 serves them to the Stop guard: the rows that hold this Stop
-//! (`_pending`, `_room_rows`, `_order`, `_holds`) and the told latch (`_told`, `latch_path`). Read-only: nothing here
-//! moves a cursor or writes a latch. The Stop-reads ledger (duty 6) records what one Stop read from here, once its
-//! answer has left.
-//!
-//! FLOORS (each reads no less than gen3's guard would, and holds no row gen3's would not):
-//!  - No owed index runs in gen5 (`owedindex.rooms_for`): every listed room and the seat's DM lane is a candidate, and a
-//!    room whose session cursor stands at its end is passed without a read. The index's mark only narrowed the window: a
-//!    DM lane with no cursor reads from its start, not from the first row filed for the seat.
-//!  - Settled per-room `_SEEN` memo: once a room log, its delivery/wake cursors, ack ledger, settings, and roster are
-//!    all settled past `statkey::RACY_NS`, repeat Stops reuse its holding rows until any input stat changes.
 
 use crate::boundary;
 use crate::cursor;
@@ -37,8 +26,7 @@ const LATCH_MAX_BYTES: u64 = 1 << 20;
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Pending {
     pub rows: Vec<(String, Row)>,
-    /// What this read could not read (a rooms listing, a room, a cursor, the roster), each named. gen3's `_pending` let
-    /// such a room hold nothing; the Stop guard reads a non-empty list as UNREAD, never as an empty inbox (12-07).
+    /// What this read could not read (a rooms listing, a room, a cursor, the roster), each named.
     pub unread: Vec<String>,
 }
 
@@ -55,8 +43,7 @@ pub fn latch_path(store: &ChatStore, room: &str, seat: &str, session: Option<&st
 /// `_told(latch)`: the ids the told-rows latch holds, or None (no latch, unreadable, or not a list of ids).
 pub fn told(store: &ChatStore, primary: &str, seat: &str, session: Option<&str>) -> Option<Vec<Value>> {
     let path = latch_path(store, primary, seat, session, INBOX_LATCH);
-    // A latch over the bound is an Err (no tail read), so a read that answers is whole. Until 12-07 this read the
-    // `cut` flag as "whole" and so never answered: every Stop-read row logged `told` null.
+    // A latch over the bound is an Err (no tail read), so a read that answers is whole.
     let (bytes, _cut) = fleetd_infra::fs::read_no_follow(&path, LATCH_MAX_BYTES, false).ok()?;
     let doc: Value = serde_json::from_slice(&bytes).ok()?;
     doc.get("ids").and_then(Value::as_array).cloned()
@@ -247,12 +234,9 @@ fn holds(law: &needs_act::Law<'_>, row: &Row, names: &[String], done: &BTreeMap<
     if !law.needs_act(&bare, names) {
         return false;
     }
-    if law.owner_rail(row) {
+    if law.owner_message(row) {
         return true;
     }
-    // Urgency never widens who a row is for (gen3 stopclean.py 74181c2874, 12-05; gen3 stopguard.rs 647e9d994f, 12-01): this
-    // port carried the urgent exemption those deleted, so a pool pass to @ocgo-example-nu-ds41f whose body said "FAILed" held
-    // fleet-seats-expert's Stop as "Unread for you" while ack refused it as another seat's (12-12, row 104d850f).
     let recips = pending::recipients(row, keys, false);
     !recips.is_empty() && !pending::foreign(&recips, names)
 }
@@ -266,11 +250,17 @@ pub fn pending(store: &ChatStore, seat: &str, session: Option<&str>, primary: &s
     let settings = store.settings();
     let law = needs_act::Law::of(&settings);
     let sc = delivery::seat_scope(store, seat);
-    let names = deliverable::seat_names(seat, &sc);
+    let now = crate::readop::now_epoch();
+    let mut names = deliverable::seat_names(seat, &sc);
+    for alias in crate::roster::seat_all_aliases(store, seat, now) {
+        if !alias.is_empty() && !names.iter().any(|n| n.eq_ignore_ascii_case(&alias)) {
+            names.push(alias);
+        }
+    }
     if names.iter().all(|n| n.trim().is_empty()) {
         return Pending::default();
     }
-    let canon = canonical(seat).unwrap_or_else(|| seat.to_string());
+    let canon_names: BTreeSet<String> = names.iter().filter_map(|n| canonical(n)).collect();
     let mut unread = Vec::new();
     let mut rooms: BTreeSet<String> = match crate::readop::rooms(store, false) {
         Ok(rooms) => rooms.into_iter().collect(),
@@ -289,7 +279,19 @@ pub fn pending(store: &ChatStore, seat: &str, session: Option<&str>, primary: &s
     if failed {
         unread.push("the roster".to_string());
     }
-    let keys: BTreeMap<String, String> = roster.keys().filter_map(|k| canonical(k).map(|c| (c, k.clone()))).collect();
+    let mut keys: BTreeMap<String, String> = roster.keys().filter_map(|k| canonical(k).map(|c| (c, k.clone()))).collect();
+    for k in roster.keys() {
+        for old in crate::roster::alias_names(k, &roster, now) {
+            if let Some(c) = canonical(&old) {
+                keys.entry(c).or_insert(old);
+            }
+        }
+    }
+    for n in &names {
+        if let Some(c) = canonical(n) {
+            keys.entry(c).or_insert_with(|| n.clone());
+        }
+    }
     let settings_root = fleetd_infra::fs::effective_settings_root(store.settings_root());
     let settings_stamp = statkey::settled_opt(&settings_root.join("settings.json"));
     let roster_stamp = statkey::settled_opt(&store.chat_dir.join(".roster.json"));
@@ -321,7 +323,7 @@ pub fn pending(store: &ChatStore, seat: &str, session: Option<&str>, primary: &s
             let mut done: BTreeMap<String, String> = BTreeMap::new();
             if fault.is_none() {
                 for act in acts.iter().chain(rows.iter().filter(|r| crate::render::truthy(r.get("ack")))) {
-                    if canonical(act.get("from").and_then(Value::as_str).unwrap_or("")).as_deref() == Some(canon.as_str()) {
+                    if canonical(act.get("from").and_then(Value::as_str).unwrap_or("")).is_some_and(|c| canon_names.contains(&c)) {
                         let state = act.get("ackstate").and_then(Value::as_str).unwrap_or("done").to_string();
                         for id in ack_ids(act) {
                             done.insert(id, state.clone());

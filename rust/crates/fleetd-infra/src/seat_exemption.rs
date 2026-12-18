@@ -2,10 +2,6 @@
 //! exempts one seat from something every other seat gets. The grammar is here, below every crate that reads or writes
 //! one: the settings writer notes an off-word written with no end (fleetd-store), and the seat doctor and the capacity
 //! board review each against the ledger row that wrote it (fleetd-seats `exemptions`).
-//!
-//! 12-12 (meta 42539251): `stop_guard.inbox_seats cred-steward-seat-next=off` and `stop_guard.beacon_seats cred-steward-seat=off,
-//! cred-steward-seat-next=off` were written 11-17 because an operator agent polled the lead's rows every 30 s. No operator ran
-//! after the gen5 cutover, so the lead could end turns deaf for weeks, and no reader ever held the words to their reason.
 
 /// The setting that bounds how long an off-word written with no `--until` stands before the review reads it RED.
 pub const REVIEW_DAYS_KEY: &str = "seats.exemption_review_days";
@@ -16,9 +12,7 @@ pub const DEFAULT_REVIEW_DAYS: f64 = 14.0;
 /// RED when no running user unit and no recorded seat carries that name.
 pub const MECHANISMS_KEY: &str = "seats.exemption_mechanisms";
 pub const DEFAULT_MECHANISMS: [&str; 2] = ["operator", "dispatcher"];
-/// How far back a seat word's passed end still shows on seat health ("lapsed"), and how far ahead a coming one shows
-/// ("expiring"): the opposite sign of the same class (meta e947c9cd: the paid Devin seat's `=6:valid_until=2026-12-10`
-/// cap lapsed and silently held it to 1 lane for 2 days).
+/// How far back a seat word's passed end still shows on seat health ("lapsed"), and how far ahead a coming one shows ("expiring"): the opposite sign of the same class.
 pub const LOOKBACK_DAYS_KEY: &str = "seats.expired_word_lookback_days";
 pub const DEFAULT_LOOKBACK_DAYS: f64 = 7.0;
 pub const NOTICE_H_KEY: &str = "seats.expiring_word_notice_h";

@@ -1,24 +1,3 @@
-//! `fab gate`, run by gen5's front (the land duty's `gate` verb, cli.run): a project's declared gate command as one fabd
-//! job whose own process on the node, the release's `bin/fab-gate-mint` shipped as the job's input, mints the receipt; then
-//! the receipt fetched, checked and appended to the shared ledger `<fab home>/_global/gate-receipts.jsonl` under its own lock
-//! and FLCHAIN2 seal, and read back by its id. Port of gen3 `fabd/gate.py` (cmd_run, run_whole, submit, finish, check,
-//! append, publish, record_job, cmd_join, cmd_import_path, cmd_reconcile), which shipped `fabd/gatereceipt.py` to the node
-//! as `python3 -c` text: nothing here sends an interpreter its program as an argument, and nothing reads gen3's tree.
-//!
-//! What the front changes about gen3's shape, each on purpose:
-//! - The work runs in the front, not in the caller's process: the caller's client asks once and asks again with the same
-//!   attempt while the front runs it (the land's pattern, go/kept-client/030-gate.patch), so a client killed under a running
-//!   gate loses nothing: gen3's client_lost hand-off and refollow (gate.py:913-958) have no work left to do here.
-//! - The job ships the checkout's committed HEAD (`--ref HEAD --tree TREE`), never an uncommitted snapshot: a receipt binds a
-//!   commit's tree, and a checkout with tracked changes is refused before anything is sent (gen3 warned and gated a snapshot
-//!   no commit holds, which no land could ever use).
-//! - A `shards` count (gen3's fan-out), `--join-shards` and `fab gate audits` refuse by name: no authored gate declares one
-//!   (12-11: akapug-emdash, ax-sandbox-helm, dregg, example-gamma, example-project, nlhr), and the audits runner is gen3's Python. A
-//!   `shards` LIST names shards whose receipts stand by their inputs (gate_shards.rs): the run asks only the owed ones,
-//!   and refuses, sending nothing and reporting no green, when no shard is owed (the land judges them).
-//! - The declared baseline is appended to the argv as its sha (gen3 `pin`), and reaches the node as the snapshot's own
-//!   history; gen3's extra `--ref +SHA:REF` has no flag in gen5's fab client.
-//!
 //! `fab gate list` and `fab gate show` stay the compiled client's (gateread.go): they never reach this module.
 
 use crate::gate::{self, ImportRefusal, ReceiptBinding, SuiteCommand, TreeState, Want};
@@ -42,7 +21,6 @@ pub const RECEIPTS: &str = "gate-receipts.jsonl";
 pub const COMMAND_OUTPUT: &str = "gate-command-output.txt";
 pub const HOME_PROFILE: &str = "home-profile.json";
 pub const LEGS_DIR: &str = "legs";
-/// The receipt minter a release ships beside its fleetd (builder row c3e9f0f8, rust/crates/fleetd-gates/src/bin).
 pub const MINTER: &str = "fab-gate-mint";
 /// This host's record of the gate jobs it dispatched (for --join and reconcile).
 const JOBS: &str = "gate-jobs.jsonl";
@@ -66,7 +44,6 @@ of its committed HEAD; the node's fab-gate-mint writes the receipt, and fleetd i
 A gate's --cores MIN:MAX is a seat's ask: fabd shrinks it toward its use between bursts. --strict WHY declares MIN a need
 (never shrunk under) and makes a --host pin and a --min-core-speed floor hard; it needs no --host.";
 
-/// gen 1 `fab gate` words with no measured call, and what serves each (gate.py CUT, CONSOLIDATED).
 const CUT: [(&str, &str); 15] = [
     ("equiv", "the trunk keeper's own rerun of each red module alone (`fab ci trunk`)"),
     ("fab", "`fab gate --join JOB` and `fab gate --import JOB`, on fabd's job ids"),
@@ -113,7 +90,6 @@ impl GateTools {
     }
 }
 
-/// The gate.* settings a run reads, at the fab home's host override (gen3 setting(key)); each default is the shipped one.
 #[derive(Clone, Debug, PartialEq)]
 pub struct GateSettings {
     pub tail_bytes: i64,
@@ -150,7 +126,6 @@ impl Default for GateSettings {
             stall_cpu_s: 1.0,
             requires: Vec::new(),
             lock_wait_s: 60,
-            // Off until another family agrees the shard law (codex rows c7be3879, 28555f56).
             shard_reuse: false,
             shard_reuse_depth: 200,
         }
@@ -203,7 +178,6 @@ struct Said {
 }
 
 impl Said {
-    /// gen3 `say`: one `fab-gate: ` line on stderr.
     fn say(&mut self, line: impl AsRef<str>) {
         self.notes.push(format!("fab-gate: {}", line.as_ref()));
     }
@@ -245,7 +219,6 @@ pub fn answer(ctx: &Ctx<'_>, args: &[String]) -> CliAnswer {
     }
 }
 
-/// gen3 `_take`: remove and return one flag's value (or presence), never past `--`.
 fn take(args: &mut Vec<String>, name: &str, valued: bool) -> Result<Option<String>, String> {
     for i in 0..args.len() {
         if args[i] == "--" {
@@ -302,7 +275,6 @@ fn committed(top: &Path) -> (Option<String>, Option<String>, Vec<String>) {
     (text(&head), text(&tree), changed)
 }
 
-/// The mint's spec, exactly gen3 gate.py `_submit_once`'s keys (sort_keys, compact).
 pub fn mint_spec(plan: &gate::Plan, suite_command: &Value, label: Option<&str>, s: &GateSettings) -> Value {
     json!({
         "argv": plan.argv, "protocol": plan.protocol.as_str(), "suite_command": suite_command, "label": label, "out": OUT,
@@ -324,8 +296,6 @@ pub struct RunOpts {
     pub no_supersede: bool,
 }
 
-/// The fab client's argv for the gate job (gen3 `_submit_once`): a BUILD of the committed head and tree, isolated home,
-/// detached, the minter as the job's input and the four artifacts it writes; the job's command is `sh -c LAUNCH`.
 #[allow(clippy::too_many_arguments)]
 pub fn submit_argv(top: &Path, head: &str, tree: &str, plan: &gate::Plan, spec: &Value, opts: &RunOpts, s: &GateSettings, minter: &Path, supersede: Option<&str>) -> Vec<String> {
     let mut a: Vec<String> = ["build", "--repo"].map(str::to_owned).to_vec();
@@ -371,9 +341,7 @@ fn fab(ctx: &Ctx<'_>, args: &[String], dir: &Path, bound: Duration) -> (i32, Str
     (code, String::from_utf8_lossy(&out).into_owned(), err)
 }
 
-/// The fab client's last JSON object on stdout. `fab build --json` prints one line, but `fab job wait` and `fab job get` print
-/// the job pretty, one key per line (12-11: every live --join of a gen5 gate job read the closing `}` alone, called a FAILED
-/// job "not finished" and imported no receipt): the object read from the last line that opens one at column 0 to the end.
+/// The fab client's last JSON object on stdout.
 fn last_json(out: &str) -> Option<Map<String, Value>> {
     let lines: Vec<&str> = out.lines().collect();
     (0..lines.len()).rev().filter(|&i| lines[i].starts_with('{')).find_map(|i| {
@@ -423,10 +391,6 @@ fn cmd_run(ctx: &Ctx<'_>, mut args: Vec<String>) -> CliAnswer {
     if opts.strict.as_deref() == Some("") {
         return CliAnswer::refuse(2, "fab gate: --strict was given an EMPTY value; say WHY the gate's placement and its least cores are a need".into());
     }
-    // gen3 gate.py (and 89109b3238's port) refused --strict without --host: strict then only made a pin or exclusion hard.
-    // Since 12-11 (e36e494589) a strict ask also keeps its least cores through the grant round, a need with no pin in it, so
-    // a gate submitted --cores 10:16 --strict WHY on any node holds 10 between its legs' bursts (12-11 example-org clockdag gate
-    // job_3445ef0b, a seat's 10:16 and so shrinkable to its use, held 2 of gate-host-b's cores and could not take 10 back).
     if !args.is_empty() {
         return CliAnswer::refuse(2, format!("fab gate: unknown argument(s) {} (`fab gate --help`)", args.join(" ")));
     }
@@ -481,8 +445,6 @@ fn cmd_run(ctx: &Ctx<'_>, mut args: Vec<String>) -> CliAnswer {
     let since = ledger_size(ctx.fab_home);
     let mut spec = mint_spec(&plan, &suite_command, opts.label.as_deref(), &s);
     if !plan.named_shards.is_empty() {
-        // The declaration always travels for whole-receipt validation. Only gate.shard_reuse requests runtime keys or
-        // selects the owed shards (gen3 push.tests_reuse's shape for the declared gate; gate_shards.rs).
         let mut shards = json!({"declared": gate_shards::declaration_json(&plan.named_shards)});
         if s.shard_reuse {
             shards["reuse"] = json!(true);
@@ -499,7 +461,6 @@ fn cmd_run(ctx: &Ctx<'_>, mut args: Vec<String>) -> CliAnswer {
             };
             match gate_shards::standings(&ask) {
                 Ok(standing) => {
-                    // A live shard is never reused: `fab gate` always runs it (gen3 pushtests.py :1935-1938).
                     let stands = |x: &gate_shards::NamedShard| !x.live && matches!(standing.get(&x.name), Some(gate_shards::Standing::Green(_)));
                     let owed: Vec<String> = plan.named_shards.iter().filter(|x| !stands(x)).map(|x| x.name.clone()).collect();
                     let stood: Vec<String> = plan
@@ -512,7 +473,6 @@ fn cmd_run(ctx: &Ctx<'_>, mut args: Vec<String>) -> CliAnswer {
                         })
                         .collect();
                     if owed.is_empty() {
-                        // Never a green without a job (codex read of e28f4b9481): the gate is the land's to judge.
                         said.say(format!(
                             "REFUSED: no shard of tree {tree} is owed (each stands green at its inputs: {}); `fleet land` judges these receipts itself; nothing was sent",
                             stood.join(" ")
@@ -580,8 +540,6 @@ fn plan_json(plan: &gate::Plan) -> Value {
     doc
 }
 
-/// One supersede key per branch and gate (gen3 `client.supersede_key(top, ["gate", label or project, "whole"])`): a newer
-/// `fab gate` on the same branch cancels this branch's older queued one. None on a detached head.
 fn supersede_key(top: &Path, name: &str) -> Option<String> {
     let ran = git::run(top, &["symbolic-ref", "--short", "-q", "HEAD"], GIT_BOUND, &[]);
     let branch = git::py_strip(&ran.out);
@@ -653,7 +611,6 @@ fn find_since(path: &Path, id: &str, since: u64) -> Result<Option<Vec<u8>>, Stri
 /// One gate job's rows in this host's gate-jobs record, folded (later keys win).
 type JobRows = Vec<(String, Map<String, Value>)>;
 
-/// gen3 `job_rows`: this host's gate-jobs record folded by job.
 fn job_rows(fab_home: &Path) -> Result<JobRows, String> {
     let mut rows: JobRows = Vec::new();
     let path = jobs_path(fab_home);
@@ -677,7 +634,6 @@ fn is_job(word: &str) -> bool {
     word.strip_prefix("job_").is_some_and(|h| h.len() == 24 && h.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)))
 }
 
-/// gen3 `finish`: follow `job` to its end (when `follow`), fetch its artifacts beside `cwd` and import the receipt.
 fn finish(ctx: &Ctx<'_>, said: &mut Said, job: &str, want: Option<&Value>, cwd: &Path, follow: bool, as_json: bool) -> i32 {
     let s = GateSettings::read(ctx.fab_home, now());
     if follow {
@@ -768,7 +724,6 @@ fn terminal(done: Option<&Map<String, Value>>) -> bool {
     matches!(d.get("state").and_then(Value::as_str), Some("SUCCEEDED" | "FAILED" | "CANCELLED"))
 }
 
-/// gen3 `read_artifact`: the one gate row a fetched gate-receipts.jsonl holds, its id recomputed, with its exact bytes.
 pub fn read_artifact(path: &Path) -> Result<(Value, Vec<u8>), String> {
     let raw = read_regular(path).map_err(|e| format!("the artifact {} does not read ({e})", path.display()))?;
     let lines: Vec<&[u8]> = raw.split(|b| *b == b'\n').filter(|l| !l.iter().all(u8::is_ascii_whitespace)).collect();
@@ -800,7 +755,6 @@ fn suite_of(v: Option<&Value>) -> SuiteCommand {
     }
 }
 
-/// gen3 `check` through gen5's `gate::import_check`, each refusal in gen3's words.
 fn check(row: &Value, want: Option<&Value>, profile: &Value, job: Option<(&str, &[String])>) -> Option<String> {
     let text = |v: Option<&Value>| v.map(Value::to_string).unwrap_or_else(|| "null".into());
     let binding = ReceiptBinding {
@@ -816,7 +770,6 @@ fn check(row: &Value, want: Option<&Value>, profile: &Value, job: Option<(&str, 
     let named = profile.get("job").and_then(Value::as_str).map(str::to_owned);
     let home = gate::HomeProfile {
         profile: profile.get("profile").and_then(Value::as_str).unwrap_or_default().to_owned(),
-        // An attempt fabd ran for this job is this job (gen5's FAB_ID is the attempt id).
         job: match (&named, job) {
             (Some(n), Some((id, attempts))) if attempts.iter().any(|a| a == n) => Some(id.to_owned()),
             _ => named.clone(),
@@ -845,7 +798,6 @@ fn check(row: &Value, want: Option<&Value>, profile: &Value, job: Option<(&str, 
     }
 }
 
-/// gen3 `import_artifacts` + `publish`: (row, footer state, rc).
 fn import_artifacts(fab_home: &Path, s: &GateSettings, where_: &Path, want: Option<&Value>, job: Option<(&str, &[String])>, since: u64) -> (Option<Value>, String, i32) {
     let (row, line) = match read_artifact(&where_.join(OUT).join(RECEIPTS)) {
         Ok(r) => r,
@@ -879,7 +831,6 @@ fn import_artifacts(fab_home: &Path, s: &GateSettings, where_: &Path, want: Opti
     }
 }
 
-/// gen3 `evidence` (gen 1 `evidence_line`): the binding token first, the rest for a human.
 pub fn evidence(row: &Value) -> String {
     let get = |k: &str| row.get(k);
     let ident = get("interpreter").and_then(Value::as_object);

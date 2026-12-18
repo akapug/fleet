@@ -1,17 +1,6 @@
 //! The ONE OWNER of fold jobs: every fold runs in a child process outside the request, its record under
 //! `<fleet global>/.state/folds/jobs/fold-<stamp>-<hex>.json`, its answer waited for inside `compaction.fold_receipt_wait_s`
 //! and otherwise read by `fleet seat fold status <seat|job>`.
-//!
-//! Lifted from gen3, by behaviour: `fleetd/seats/foldjob.py` (`Jobs.start` one running job per seat, `Jobs._write`,
-//! `Jobs.read`, `Jobs.running`/`_owned`, `run_child`, `wait_receipt`, `receipt_lines`, KEEP_RECORDS) and gen3
-//! `rust/crates/fleetd-bin/src/cli_fold.rs` (`read_job`, `serve_status`). gen3 5915cee801 (11-20): "every fold runs as
-//! a job outside the request, reads its source once"; gen5 regressed both (the dry run folded in the front's own
-//! process, reading a transcript three times and cloning its records), and 12-08 22:08Z a 1.7 GB transcript's dry run
-//! took the front's unit to its 16 GiB MemoryMax: the kernel OOM-killed it.
-//!
-//! What gen5 adds over gen3: THE MEMORY BOUND. The child bounds its own data to `compaction.fold_child_memory_bytes`
-//! (`crate::foldprocess::child_main`), so a fold that needs more fails inside its own process with a named answer; and the
-//! front refuses, before any child starts, a source whose fold would need more than that ([`Limits::admit`]).
 
 use fleetd_infra::duty::CliAnswer;
 use serde_json::{json, Map, Value};
@@ -23,20 +12,12 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 pub const MEMORY_KEY: &str = "compaction.fold_child_memory_bytes";
 /// Measured bytes of a fold's working set per byte of its source.
 pub const RATIO_KEY: &str = "compaction.fold_working_set_ratio";
-/// gen3's: seconds a fold child may run before it is ended.
 pub const TIMEOUT_KEY: &str = "compaction.fold_child_timeout_s";
-/// gen3's: seconds the verb waits for its job before answering a receipt.
 pub const RECEIPT_KEY: &str = "compaction.fold_receipt_wait_s";
-/// gen3's (`foldjob.py` `keep_s`): seconds a finished fold's work dir under `<fleet global>/.state/folds/<session>/`
-/// (the fold before placement, a `.refused` fold, a `--from` check's prepared file) is kept after nothing in it changed.
 pub const KEEP_KEY: &str = "compaction.fold_files_keep_s";
-/// gen3 `keep_s`'s fallback: two days without a settings reader.
 const KEEP_S_DEFAULT: f64 = 172800.0;
-/// gen3 foldjob.py LEGACY_COPY: what the retired copy step left in a work dir.
 const LEGACY_COPY: &str = "source-copy.jsonl";
-/// gen3 foldjob.py KEEP_RECORDS: finished records kept; the oldest go first.
 const KEEP_RECORDS: usize = 64;
-/// gen3 cli_fold.rs MAX_JOB_BYTES: a record larger than this is not read.
 const MAX_JOB_BYTES: u64 = 4 * 1024 * 1024;
 
 /// A fold job's bounds, all settings (the shipped catalog's defaults, a home's override).
@@ -112,16 +93,11 @@ pub type Runner = Arc<dyn Fn(&Value, &Limits) -> Value + Send + Sync>;
 /// The front's runner: `<exe> fold-child --memory-bytes N`, where `exe` is the running `fleetd` unless one is named.
 pub fn child_runner(exe: Option<PathBuf>) -> Runner {
     Arc::new(move |job: &Value, limits: &Limits| {
-        let exe = exe.clone().or_else(|| std::fs::read_link("/proc/self/exe").ok());
+        let exe = exe.clone().or_else(|| std::env::current_exe().ok());
         run_child(exe.as_deref(), job, limits)
     })
 }
 
-/// gen3 `run_child`, through the shared bounded runner (fleetd_infra::child::bounded: spawned without forking the front,
-/// a process group of its own, its pipes drained on threads, its whole group killed at the deadline; the child arms its
-/// own PR_SET_PDEATHSIG against the pid named in FLEETD_FOLD_PARENT, so it never outlives the front): the
-/// job on its stdin, its last stdout line its answer. A child past its time, one that ran out of its memory bound, one
-/// that exited non-zero or answered no JSON is `{why, unfinished}`, naming which.
 pub fn run_child(exe: Option<&Path>, job: &Value, limits: &Limits) -> Value {
     use std::os::unix::process::ExitStatusExt;
     let unfinished = |why: String| json!({"why": why, "unfinished": true});
@@ -173,7 +149,6 @@ pub struct Jobs {
 /// Why a job did not start.
 #[derive(Debug)]
 pub enum NotStarted {
-    /// gen3 `start`'s busy answer: the seat's running job's record.
     Busy(Map<String, Value>),
     /// The fold children running now hold the memory budget (`compaction.fold_child_memory_bytes` is what ALL of them
     /// may hold together: they share the front's unit and its MemoryMax): their records.
@@ -189,13 +164,11 @@ pub struct Started {
 }
 
 impl Started {
-    /// gen3 `wait_receipt`: the job's answer if it ends inside `wait`.
     pub fn wait(&self, wait: Duration) -> Option<CliAnswer> {
         self.rx.recv_timeout(wait).ok()
     }
 }
 
-/// One admission at a time in this process: check-then-publish of a seat's running job (gen3 `_admission`).
 static ADMISSION: Mutex<()> = Mutex::new(());
 
 impl Jobs {
@@ -242,7 +215,6 @@ impl Jobs {
         out
     }
 
-    /// gen3 `read(key)`: the record a receipt named, else the newest job of the seat called `key`.
     pub fn read(&self, key: &str) -> Option<Map<String, Value>> {
         self.read_id(key).or_else(|| self.records().into_iter().rev().find(|d| text(d, "seat") == key))
     }
@@ -258,8 +230,6 @@ impl Jobs {
             .map_err(|e| e.to_string())
     }
 
-    /// Hand `work` to its own thread under a new record and answer at once (gen3 `start`). A seat with a fold job running
-    /// (its owner alive) gets that job's record back instead, and nothing starts.
     pub fn start(
         &self,
         seat: &str,
@@ -304,7 +274,6 @@ impl Jobs {
             done.insert("state".into(), json!("done"));
             done.insert("ended_at".into(), json!(now_s()));
             done.insert("result".into(), answer.to_value());
-            // An unwritten record costs the reader, never the waiter (gen3 `_run`).
             let _ = jobs.write(&done);
             let _ = tx.send(answer);
         });
@@ -317,8 +286,6 @@ impl Jobs {
         Ok(Started { doc, rx })
     }
 
-    /// gen3 `tidy`: finished records past KEEP_RECORDS go, oldest first; a running one is never touched. And gen3
-    /// `tidy`'s other half: the work dirs [`sweep_work_dirs`].
     fn tidy(&self) {
         let finished: Vec<String> =
             self.records().into_iter().filter(|d| text(d, "state") != "running").map(|d| text(&d, "id")).collect();
@@ -330,8 +297,6 @@ impl Jobs {
         self.sweep_work_dirs();
     }
 
-    /// gen3 `keep_s`: `compaction.fold_files_keep_s`, or two days when it does not read (gen3 falls back on
-    /// KeyError/TypeError/ValueError).
     fn keep_s(&self) -> f64 {
         crate::duty::read_settings_map(&self.global)
             .ok()
@@ -340,15 +305,6 @@ impl Jobs {
             .unwrap_or(KEEP_S_DEFAULT)
     }
 
-    /// gen3 `tidy`'s work-dir half: every dir under `<state>/folds/<session>/` whose newest change (the dir itself or any
-    /// entry in it) is older than [`KEEP_KEY`] goes whole; inside a kept one the retired copy step's `source-copy.jsonl`
-    /// and a killed writer's `*.tmp` go; a work or session dir left empty goes too.
-    ///
-    /// A RUNNING JOB'S WORK DIR IS NEVER TOUCHED (gen3 `foldjob.py:314,317-318`: "A running job's work dir is never
-    /// touched", its `busy` set built from `self.live` and `self.running()`'s `work_dir`). gen5 records that same field
-    /// (`duty.rs:4376` puts `work_dir` in the job doc), so the busy set is read the way gen3 reads it — from every
-    /// running record whose owner still holds the job ([`running_and_owned`]). Without it a fold that has been quiet
-    /// past the keep (a longer `keep_s`, a child computing before its first write) would be deleted under itself.
     fn sweep_work_dirs(&self) {
         let Some(folds) = self.dir.parent() else { return };
         let (keep, now) = (self.keep_s(), now_s());
@@ -394,8 +350,6 @@ impl Jobs {
         }
     }
 
-    /// `fleet seat fold status <seat|job> [--json]`: gen3 cli_fold.rs `serve_status`. A record left running by an owner that
-    /// is gone reads LOST (gen3's sweep writes "lost"; this reads it so without a write).
     pub fn status(&self, key: &str, as_json: bool) -> CliAnswer {
         let Some(mut doc) = self.read(key) else {
             return CliAnswer::refuse(1, format!("fleet seat fold status: no fold job for {key} on this resident"));
@@ -432,7 +386,6 @@ impl Jobs {
     }
 }
 
-/// gen3 `receipt_lines`.
 pub fn receipt_lines(doc: &Map<String, Value>, verb: &str) -> Vec<String> {
     let fold = doc.get("new_session").and_then(Value::as_str).map(|s| format!(", fold {s}")).unwrap_or_default();
     let id = text(doc, "id");
@@ -442,7 +395,6 @@ pub fn receipt_lines(doc: &Map<String, Value>, verb: &str) -> Vec<String> {
     ]
 }
 
-/// gen3 `_owned`: a record left running whose owner (pid and start time) is alive.
 fn running_and_owned(doc: &Map<String, Value>) -> bool {
     if text(doc, "state") != "running" {
         return false;
@@ -460,7 +412,6 @@ fn text(doc: &Map<String, Value>, key: &str) -> String {
     doc.get(key).and_then(Value::as_str).unwrap_or_default().to_owned()
 }
 
-/// gen3 `tidy`'s `newest`: the newest mtime among a path itself and every entry directly in it, as seconds since the epoch.
 fn newest_mtime(path: &Path) -> Option<f64> {
     let secs = |t: SystemTime| t.duration_since(UNIX_EPOCH).map(|d| d.as_secs_f64()).ok();
     let mut newest = secs(std::fs::symlink_metadata(path).ok()?.modified().ok()?)?;
@@ -480,7 +431,6 @@ fn now_s() -> f64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs_f64()).unwrap_or(0.0)
 }
 
-/// gen3 `time.strftime("%Y%m%dT%H%M%SZ", gmtime)`.
 fn stamp(secs: f64) -> String {
     let s = secs as i64;
     let (days, rem) = (s.div_euclid(86_400), s.rem_euclid(86_400));
@@ -510,10 +460,6 @@ mod hardening_tests {
         MapSettings(m)
     }
 
-    /// A RUNNING JOB'S WORK DIR IS NEVER TOUCHED (gen3 `foldjob.py:314,317-318`). The sweep reads its busy set from every
-    /// running record whose owner still holds the job — the same `work_dir` field gen3 reads, which `duty.rs:4376` writes.
-    /// Without it a fold quiet past the keep (a small `keep_s`, or a child computing before its first write) is deleted
-    /// under itself. The control beside it: the same quiet age with NO running record IS swept.
     #[test]
     fn tidy_never_sweeps_a_running_jobs_work_dir() {
         let nanos = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_nanos());
@@ -546,7 +492,7 @@ mod hardening_tests {
 
         jobs.tidy();
 
-        assert!(running.exists(), "a running job's work dir is never touched, whatever its quiet time (gen3 foldjob.py:314)");
+        assert!(running.exists(), "a running job's work dir is never touched, whatever its quiet time (prior foldjob.py:314)");
         assert!(!idle.exists(), "control: the same quiet age with no running record IS swept, so the busy set held the other");
         let _ = std::fs::remove_dir_all(&root);
     }

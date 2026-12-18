@@ -11,11 +11,6 @@ import (
 	"github.com/akapug/fleet/client/internal/fabdtest"
 )
 
-// The live-population replay (staging/live_replay.py, 12-02) read 89 failing call shapes through fabd/routewrap.py, weight
-// 556 of a day's calls: every unbound fab status, tail, job, nodes, test and book a seat ran cold started Python before its
-// client. Each call here binds nothing, from a project's checkout or outside one, with no warm memo anywhere; the hop in
-// the release is a tripwire, so a call it would have served fails loudly. Each must reach this release's compiled client
-// bound to the root fabd/routewrap.py would have bound it to, with the runner dialect where the hop set it.
 func TestAColdUnboundFabCallBindsWithNoPython(t *testing.T) {
 	client := buildClient(t)
 	table := testTable("new")

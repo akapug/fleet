@@ -47,8 +47,8 @@ crews. There is no single "the team" - there is a tree of teams.
   adapter (below). The parent dispatches one task in and accepts one normalized
   DONE / blocked / findings result out through the adapter; it does not reach inside the
   sub-team's private id space.
-- The same skin can run at every level; different skins can nest (a Starfleet fleet
-  whose Engineering officer is itself an opencode crew). The coordination is identical;
+- The same skin can run at every level; different skins can nest (a newsroom
+  whose technology desk is itself a team). The coordination is identical;
   only the roster names change per level.
 - **Cross-family falls out of nesting.** A leaf crew may be single-family; the parent
   is usually a different family, so the parent's acceptance of a sub-team's DONE is a

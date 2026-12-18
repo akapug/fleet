@@ -13,9 +13,7 @@ import (
 	"github.com/akapug/fleet/client/internal/fabdtest"
 )
 
-// TestRunTestSignalCancelsItsJobAndPrintsItsLog is the 11-08 incident: the push rung's budget TERMed `fab test` and the job
-// ran on (job_9f4255e45ec06dc1f3ab8133, 1,318 CPU-s on a node) while the rung read no module, because the client died before
-// the job's log printed. A signalled client asks fabd to cancel the job it holds, follows it to its end and prints its log.
+// A signalled client asks fabd to cancel the job it holds, follows it to its end and prints its log.
 func TestRunTestSignalCancelsItsJobAndPrintsItsLog(t *testing.T) {
 	runTestSignalCancellation(t, true)
 }
@@ -117,10 +115,6 @@ func TestClientLossKeepsCanonicalJobWithoutCancelRPC(t *testing.T) {
 	}
 }
 
-// TestRunTestCarrierRefRidesBesideTheSnapshot is the 11-08 keeper incident's second half: gen 2's trunk keeper hands every
-// routed run `--ref +ENGINE:refs/fab/source-ENGINE`, the old runner's carrier, and this client read it as the commit to
-// test ("git rev-parse failed: Needed a single revision"), so every keeper run read 0 of 367 modules. The carrier now ships
-// its commit and asks the job's room to hold it as that ref, and the tip stays the checkout's own.
 func TestRunTestCarrierRefRidesBesideTheSnapshot(t *testing.T) {
 	repo := makeGitRepo(t)
 	head := gitOut(t, repo, "rev-parse", "HEAD")
@@ -173,8 +167,6 @@ func gitOut(t *testing.T, dir string, args ...string) string {
 	return strings.TrimSpace(string(out))
 }
 
-// A following client marks its submit attached, so fabd reaps the job once that client is gone client.lost_grace_s; a
-// --detach submit is durable on purpose and never carries it (fabd/client.py sends the same pair).
 func TestFollowingSubmitIsAttachedAndDetachedIsNot(t *testing.T) {
 	for _, detach := range []bool{false, true} {
 		repo := makeGitRepo(t)

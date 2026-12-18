@@ -1,4 +1,3 @@
-//! Gen5 Duty 9 (`fleetd-chat`): chat bus, Ed25519 signed rows, melds, acks, roster, and disk-journal durability.
 
 // Shipped code forbids unsafe; the unit tests deny it, so the memory teeth's counting allocator (fleetd-infra
 // tests/support/teeth.rs, `#[allow(unsafe_code)]` on its one impl) can be their allocator.
@@ -11,10 +10,12 @@ pub const DUTY: &str = "chat + melds";
 pub mod ackbreakglass;
 pub mod ackop;
 mod ackop_cache;
+pub mod activity;
 pub mod address;
 pub mod backlog_rooms;
 pub mod attendance;
 pub mod beaconcensus;
+pub mod board_beacons;
 pub mod bootsettle;
 pub mod beaconpass;
 pub mod agreement;
@@ -23,6 +24,8 @@ pub mod beacons;
 pub mod boundary;
 pub mod chat_read;
 pub mod chat_verbs;
+mod citations;
+mod citenote;
 pub mod cursor;
 pub mod deafwake;
 pub mod deliverable;
@@ -38,6 +41,7 @@ pub mod holdguard;
 pub mod inbox;
 pub mod locate;
 pub mod look;
+mod lineremap;
 pub mod machinekey;
 pub mod meld;
 pub mod names;
@@ -50,6 +54,7 @@ mod owedindex;
 mod outboundguard;
 pub mod outbox;
 pub mod ownerread;
+pub mod ownerrelay;
 pub mod pending;
 pub mod positionkeep;
 pub mod post;
@@ -59,6 +64,7 @@ pub mod read;
 pub mod readop;
 pub mod redact;
 pub mod relay;
+mod restroute;
 mod relay_wire;
 mod ringkeep;
 pub mod rename_seam;

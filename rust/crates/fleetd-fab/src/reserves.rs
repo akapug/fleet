@@ -1,34 +1,4 @@
-//! Reserves lend, land work calls first (fab placement rebuild wave 2 C and D, journal
-//! 2026-12-14-fab-placement-rebuild-design.md). Owner 12-13 23:55Z: "consider the other uses for any box and how they
-//! affect reserved resources, and how to never waste idle resources even though some uses have priority and unexpected
-//! scheduling and needs".
-//!
 //! A reserve is a priority claim of some of a node's cores for its owner's use:
-//!
-//!   land     `fab.land_reserve`'s cores, for land and p0 work (`JobEngine::takes_land_reserve`);
-//!   booking  a core booking's cores (`fab book HOST --cores N`, a research hold among them), for its owner;
-//!   game     every thread of a node under a game-mode hold (the site's game-mode script sets it with `fab maint`; the game record's reason_prefixes name its tag),
-//!            for the player;
-//!   project  a project's floor on a node (a project record of `placement.reserves`: {project, host, cores}; gen5's GTP reserve, its
-//!            rows set in the site policy), for every job of that project (no client writes a job's CI role yet, so a floor
-//!            names no roles: the game-mode read 3a17c977, P1);
-//!   threads  the inventory's `reserve.threads` (12 on one hub-class node): a disk-load guard, held only while the node's I/O stall
-//!            reads past `placement.admit_io_pressure_max_pct` (or is unread); while it reads calm it is no CPU hold,
-//!            for any job, at most `the threads record's lend_share (placement.reserves)` of it (it takes nothing back: the stall gate refuses new
-//!            starts while the disk stalls).
-//!
-//! Its idle part (its cores less what its owner uses now) is lent, at most `its record's lend_share` of the reserve, to
-//! work that can give it back: the part of an elastic grant above its least (it shrinks), and a job's least only when fab
-//! may stop and requeue it (no pin, a core range, under `placement.gate_preempt_max` bumps). Lower priority alone never
-//! makes a job restartable. No new borrower takes a reserve whose owner waits. When the owner wakes (a land job short of
-//! cores there, the booking owner's or the player's load rising, the disk stalling), `JobEngine::reserve_yield_round`
-//! takes the lent cores back: it shrinks borrowers toward their least first, then stops the ones whose least was lent.
-//! A stopped borrower keeps its claim until its attempt has ended (the stop confirmed), and only then goes back to the
-//! queue with no attempt charged; a stop that fabd could not send is sent again, and once
-//! `its record's yield_s` passes it is also sent to the node's persisted attempt. A stop is never sent when it could
-//! not make the owner fit, and never to work older than `placement.preempt_max_age_s`. A drain (`fab node
-//! drain|maintain`) still fences its node whole; a plain `fab maint` hold that is no game hold fences every job but its
-//! holder's own, as before C and D (`crate::node_drain::fences`, gen3 parity): to keep every job off, drain the node.
 //!
 //! Land priority: land and p0 work take the land reserve, the yield round reclaims it for them first, and one speed floor
 //! holds land work: the job's own `--min-core-speed`, else `placement.land.min_core_speed`. A land gate (land work that
@@ -53,10 +23,12 @@ pub const LEND_KEY: &str = "placement.reserves_lend";
 pub const LAND_FLOOR_KEY: &str = "placement.land.min_core_speed";
 /// How long a land floor holds before slower nodes may take the job.
 pub const LAND_PATIENCE_KEY: &str = "placement.land.floor_patience_s";
-/// 0.5: gen3's GATE_FLOOR and scripts/land's retired LAND_GATE_MIN_CORE_SPEED default. 0.35 (the resident's 12-10 drop-in,
-/// zz-p0-floor-035.conf) let a train gate onto a 0.35 node, where its wall-budget tests went red (batch 21, 12-14).
+/// The land reserve serves work at a reserve priority (fab.reserve_priorities, p0: the land queue's train gate, a
+/// p0 release build) first: while one waits short on a node, land work below that priority (the queue's pre-gates
+/// and preflights) starts on none of the reserve's cores there, and the yield round sends young such work back to
+/// the queue until it fits. false: every land job owns it alike.
+pub const LAND_FIRST_KEY: &str = "placement.land.reserve_first";
 pub const DEFAULT_LAND_FLOOR_MILLI: u32 = 500;
-/// gen3 `node.floor_patience_s` as shipped (300).
 pub const DEFAULT_LAND_PATIENCE_S: u64 = 300;
 /// A borrower's record on its job: `{host, cores, least, kinds: {kind: cores}}`.
 pub const BORROW_KEY: &str = "reserve_borrow";
@@ -86,14 +58,6 @@ impl Kind {
 ///
 ///   {"owner": "land"|"booking"|"game"|"threads"|"project", "lend_share": 0..1, "yield_s": n,
 ///    "preempt_age_cap_s": n | null, "project": P, "host": H, "cores": n}
-///
-/// `lend_share` caps the share of the reserve lent; `yield_s` bounds how long a stop may stay unconfirmed before it is sent
-/// again; `preempt_age_cap_s` spares a borrower older than it (absent: placement.preempt_max_age_s; null: no borrower is
-/// spared and the owner takes back as much as its borrowers can give, as a game and a booking do). A record with
-/// `project` is a project's floor of `cores` on `host` for that project's jobs, lending by its own share or else the
-/// "project" record's; it holds only what its owner does not use there. A field a record leaves out keeps the shipped
-/// record's (the game-mode read 3a17c977, P3). The land reserve's cores stay `fab.land_reserve`'s,
-/// a booking's its own, a game's every thread of its node, the guard's the inventory's reserve.threads.
 pub const TABLE_KEY: &str = "placement.reserves";
 
 /// One record of the table (`project` set: a project floor).
@@ -179,6 +143,8 @@ pub struct Policy {
     game_prefixes: Vec<String>,
     pub land_floor_milli: u32,
     pub land_patience_s: u64,
+    /// LAND_FIRST_KEY (default true).
+    pub land_first: bool,
 }
 
 fn idx(k: Kind) -> usize { Kind::ALL.iter().position(|x| *x == k).unwrap_or(0) }
@@ -191,11 +157,10 @@ impl Policy {
             share: [1.0; 5], yield_s: [60; 5], age_cap_s: [None; 5], floors: Vec::new(), game_prefixes: Vec::new(),
             land_floor_milli: get(LAND_FLOOR_KEY).and_then(Value::as_f64).map_or(DEFAULT_LAND_FLOOR_MILLI, |f| (f * 1000.0).round() as u32),
             land_patience_s: get(LAND_PATIENCE_KEY).and_then(Value::as_u64).unwrap_or(DEFAULT_LAND_PATIENCE_S),
+            land_first: get(LAND_FIRST_KEY).and_then(Value::as_bool).unwrap_or(true),
         };
         let shipped = parse_table(&shipped_table()).unwrap_or_default();
         let live = get(TABLE_KEY).and_then(|v| parse_table(v).ok()).unwrap_or_default();
-        // The shipped record first; a live record overrides only the fields it names (a partial record never restores a
-        // default the shipped record overrode, the game-mode read 3a17c977 P3).
         for k in Kind::ALL {
             for r in [shipped.iter(), live.iter()].into_iter().flatten().filter(|r| r.owner == k && r.floor.is_none()) {
                 if let Some(s) = r.lend_share { p.share[idx(k)] = s; }
@@ -242,6 +207,7 @@ pub fn validate(key: &str, v: &Value) -> Option<Result<(), String>> {
     if key == LEND_KEY { return Some(ok(v.is_boolean(), "true or false")); }
     if key == LAND_FLOOR_KEY { return Some(ok(v.as_f64().is_some_and(|f| f.is_finite() && f > 0.0 && f <= 100.0), "a core speed above 0")); }
     if key == LAND_PATIENCE_KEY { return Some(ok(v.is_u64(), "a whole number of seconds")); }
+    if key == LAND_FIRST_KEY { return Some(ok(v.is_boolean(), "true or false")); }
     None
 }
 
@@ -259,14 +225,10 @@ pub fn lendable(reserved: u32, owner_use: f64, share: f64) -> u32 {
     (idle.min(cap) + 1e-9).floor() as u32
 }
 
-/// A game-mode hold: `kind` "game", or a reason starting one of `prefixes` (the game record's `reason_prefixes`, set in
-/// the site policy to the tag the site's game-mode script writes: plain, the inner reason of a `fab maint` record, or a
-/// gen3 reason). Never a drain, a power transition, another operator's maintenance, or a reason merely containing the
-/// word (the game-mode read 87bfae81, F1: "endgame bisect" lent half its node).
 pub fn is_game_hold(hold: &NodeHold, prefixes: &[String]) -> bool {
     if crate::node_drain::gen_of(hold).is_some() || hold.reason.starts_with(crate::node_lifecycle::POWER_HOLD_PREFIX) { return false; }
     let game = |s: &str| prefixes.iter().any(|p| !p.is_empty() && s.trim_start().starts_with(p.as_str()));
-    if hold.extra.get("kind").and_then(Value::as_str) == Some("game") || hold.extra.get("gen3_reason").and_then(Value::as_str).is_some_and(game) { return true; }
+    if hold.extra.get("kind").and_then(Value::as_str) == Some("game") || hold.extra.get("prior_reason").and_then(Value::as_str).is_some_and(game) { return true; }
     match crate::node_lifecycle::parse_maint_metadata(&hold.reason) {
         Some(m) => m.drain.is_none() && game(&m.reason),
         None => !hold.reason.starts_with(crate::node_lifecycle::MAINT_HOLD_PREFIX) && game(&hold.reason),

@@ -1,13 +1,3 @@
-//! `identity.add` (`seatauth.py:685-751`), the enrolment duty 2's handler serves.
-//!
-//! The request validation is gen3's, in gen3's order, and each refusal is gen3's word: `kind` is `seat` or `human`
-//! (`invalid_kind`); `name` is a label (`invalid_name`); `public_key` is 64 lowercase hex naming an on-curve,
-//! non-small-order Ed25519 key (`invalid_key`); `role` may only be declared for a seat, and only a catalog role
-//! (`invalid_role`); an omitted capability list (left out, never an explicit null, which refuses `invalid_capabilities`)
-//! takes the estate's fresh-enrolment policy, and one that cannot be proved
-//! refuses `INVALID_CONFIGURATION` (never enrols with none); a caller may only give capabilities it holds
-//! (`capability_not_held`), except an opt-in secret, which needs `tool_secrets.grant`.
-//!
 //! WHO MAY ADD WHOM. The operation's own authorization is the store's: the caller must hold `identity.add`, live, in its
 //! project and repository (`write::authorize` inside the transaction). A seat enrolled with no capability list records
 //! the `seat` role (`enrolled_role`, `:700`), and recording a role is delegation: the caller must hold every capability
@@ -30,7 +20,6 @@ use super::open::Opened;
 use super::write::{self, Context, Enrolment, Receipt};
 use super::StoreError;
 
-/// gen3's ctx namespace for an enrolment (`seatauth.NAMESPACE`).
 pub const NAMESPACE: &str = "fleetd.identity/1";
 /// The verb an enrolment records, and the capability its caller must hold.
 pub const VERB: &str = "identity.add";
@@ -50,8 +39,6 @@ pub struct AddRequest {
     pub key: String,
     /// The declared role, seat-only.
     pub role: Option<String>,
-    /// The role the enrolment records: the declared one, or `seat` for a seat enrolled with no capability list
-    /// (`enrolled_role`, `seatauth.py:700`).
     pub enrolled_role: Option<String>,
 }
 
@@ -65,7 +52,6 @@ pub enum Added {
 }
 
 impl Added {
-    /// The handler's answer data (`seatauth.py:746-751`): the enrolment's ids, or `{name, unchanged}`.
     pub fn data(self, name: &str) -> Value {
         match self {
             Added::Committed(receipt) => receipt.result,
@@ -74,9 +60,6 @@ impl Added {
     }
 }
 
-/// Validate an `add` request against the caller (`build.add`, `seatauth.py:686-718`) and the estate's fresh-enrolment
-/// policy (`default_grants`: `None` when the policy could not prove one, and an omitted list then refuses
-/// `INVALID_CONFIGURATION` exactly as gen3's `default_now` does).
 pub fn validate_add(
     request: &Map<String, Value>,
     caller: &Context,
@@ -106,10 +89,6 @@ pub fn validate_add(
         Some(Value::String(role)) if kind == "seat" && role_capabilities(role).is_ok() => Some(role.clone()),
         Some(_) => return refuse(code::INVALID_ROLE, "only a seat may declare a catalog role"),
     };
-    // An explicit null is not an omission. gen3 read both as None (seatauth.py:814), so a client whose list went missing
-    // (12-14: `fleet unit enrol` sent a Go nil slice as null) enrolled a unit with every seat default grant. Only a request
-    // that leaves the field out takes the fresh-enrolment policy; no in-tree caller sends null (ledger/divergences.jsonl
-    // identity-add-explicit-null-capabilities-refused).
     if matches!(request.get("capabilities"), Some(Value::Null)) {
         return refuse(
             code::INVALID_CAPABILITIES,
@@ -172,7 +151,6 @@ pub fn validate_add(
             format!("the caller does not hold {first}, so it cannot give it"),
         ));
     }
-    // gen3 replaces a key that is not a non-empty string with a fresh one (`:687-688`).
     let key = match request.get("key") {
         Some(Value::String(named)) if !named.is_empty() => named.clone(),
         _ => format!("add:{}", model::fresh_id()?),
@@ -188,7 +166,6 @@ pub fn validate_add(
     })
 }
 
-/// Run `identity.add`: validate, then one transaction (`seatauth.py:720-751`).
 pub fn add<D: Driver>(
     store: &mut Opened<D>,
     caller: &Context,
@@ -251,8 +228,6 @@ pub fn add<D: Driver>(
     }
 }
 
-/// Whether this exact identity already holds (`seatauth.py:731-736`): same key, same live label, same declared role
-/// (or none asked), and exactly the grants asked for.
 fn already_holds(tx: &mut dyn Tx, caller: &Context, add: &AddRequest) -> Result<bool, StoreError> {
     let project = Sql::Text(caller.project_id.clone());
     let held = tx.query_one(
@@ -284,7 +259,6 @@ fn already_holds(tx: &mut dyn Tx, caller: &Context, add: &AddRequest) -> Result<
     Ok(have == want)
 }
 
-/// 64 lowercase hex characters (`HEX64`, `seatauth.py:59`). Shared with [`super::reconcile`] and [`super::bootstrap`].
 pub(super) fn is_lower_hex64(value: &str) -> bool {
     value.len() == 64 && value.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }

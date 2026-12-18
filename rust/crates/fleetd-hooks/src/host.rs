@@ -1,23 +1,12 @@
 //! The hosted rule host's seam.
 //!
-//! Gen5 keeps gen3's hook rules as TypeScript (`rules/`; PLAN.md "Kept as-is"). This crate is the
-//! ENGINE that embeds a JS runtime and the RULE HOST that loads a pinned rule set once and runs it
-//! per call. It is not the hooks kernel (`lane/codex-duty06-kernel`) and not the verdict adapter
-//! (`lane/codex-duty06-hosted`): this module exports the one boundary between them.
-//!
-//! Gen3 shape, ported: `rust/crates/fleetd-rulehost/src/host.rs` (`Engine`, `Compiled`,
-//! `Descriptor`, `Answer`, `Worker::run_each`'s one-answer-per-rule sink) and `verdict.rs`
-//! (`Verdict`'s seven kinds, `Fault`). A rule file is one module exporting `descriptor` and
-//! `judge` (`fleetd/hooks/rules/host.d.ts`); nothing here invents a second rule format.
-//!
 //! The bound adapter supplies an explicit hosted batch in server policy order and checks each
 //! [`RuleAnswer`]. The host owns loading (once into a snapshot) and batch execution. [`HostedChain`]
 //! exposes the snapshot's phase-ordered convenience path, not the server's decision chain.
 //!
-//! TWO ANSWERS NEVER SHARE A SHAPE. "No rule matched this call" is `Ok(RunReport { ran: 0, .. })`;
-//! "the engine could not run" is `Err(HostError)`. A failed engine never returns a verdict-shaped
-//! success, because every caller that reads a shaped-like-success answer with no verdict in it will
-//! treat the hook as an allow (duty 14's defect class, 12-03).
+//! TWO ANSWERS NEVER SHARE A SHAPE. "No rule matched this call" is `Ok(RunReport { ran: 0,.. })`; "the engine could
+//! not run" is `Err(HostError)`. A failed engine never returns a verdict-shaped success, because every caller that
+//! reads a shaped-like-success answer with no verdict in it will treat the hook as an allow.
 
 use std::collections::BTreeSet;
 use std::sync::Arc;
@@ -31,8 +20,6 @@ use crate::Call;
 pub type Json = serde_json::Value;
 pub type Object = serde_json::Map<String, Json>;
 
-/// One line a brief owes (`judge.Line`, `fleetd/hooks/judge.py:111`): the check's friction-ledger
-/// name, the paste line, and one short clause read beside it.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Line {
     pub check: String,
@@ -48,8 +35,7 @@ pub struct Effect {
     pub args: Json,
 }
 
-/// Why a call has no answer from a rule. `Rule` is the script's own "I cannot tell"; every other
-/// class is the host's. Names match gen3 `verdict.rs` `Fault::name`.
+/// Why a call has no answer from a rule.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Fault {
     Rule,
@@ -86,8 +72,7 @@ impl Fault {
         }
     }
 
-    /// A bound or the engine itself failed: the call has NO answer and the caller gets `Err`, never
-    /// a verdict. Mirrors gen3 `Fault::is_bound` plus `Engine`/`UnknownRule`.
+    /// A bound or the engine itself failed: the call has NO answer and the caller gets `Err`, never a verdict.
     pub fn is_host_failure(self) -> bool {
         matches!(
             self,
@@ -101,16 +86,17 @@ impl Fault {
     }
 }
 
-/// One rule's typed answer: the seven kinds of gen3 `verdict::Verdict`, member for member, so a
-/// rule has one meaning whichever engine runs it. Anything else is `CannotDecide`, never an allow.
 #[derive(Clone, Debug, PartialEq)]
 pub enum RuleVerdict {
     /// The rule did not decide this call: not its business.
     Abstain,
-    /// `judge.Refuse`: the call is refused with `reason`; `name` overrides the ledger name.
+    /// `judge.Refuse`: the call is refused with `reason`; `name` overrides the ledger name. `cell` is the
+    /// rule's own name for the table cell that fired (a hub-cost refusal's cost-book or start-table key), which
+    /// the friction row's `facts.cell` records so a census can group refusals by shape.
     Refuse {
         reason: String,
         name: Option<String>,
+        cell: Option<String>,
     },
     /// `judge.Missing`: the call is refused for lines its brief lacks; the adapter composes every
     /// rule's missing lines into one refusal.
@@ -155,9 +141,7 @@ impl RuleVerdict {
     }
 }
 
-/// One rule's whole answer: its id, its verdict, and the effects it carries (none on a
-/// `CannotDecide`). The row the adapter's composition reads; its field names are gen3's
-/// `Answer { id, verdict, effects }`.
+/// One rule's whole answer: its id, its verdict, and the effects it carries (none on a `CannotDecide`).
 #[derive(Clone, Debug, PartialEq)]
 pub struct RuleAnswer {
     pub id: String,
@@ -256,9 +240,7 @@ impl std::fmt::Display for HostError {
 
 impl std::error::Error for HostError {}
 
-/// What a rule file says about itself: its id, the events it reads, its phase and cost, the facts
-/// and effects it declares. Read once at load; a wrong descriptor is not accepted (gen3
-/// `Descriptor::from_json`, host.rs:154).
+/// What a rule file says about itself: its id, the events it reads, its phase and cost, the facts and effects it declares.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Descriptor {
     pub id: String,
@@ -508,33 +490,34 @@ impl Hold {
     }
 }
 
-/// What a JS engine must provide to the host. `compile` reads one rule file into the engine's own
-/// form and its descriptor; `run` executes one compiled rule for one call. The QuickJS embed
-/// (`rquickjs-sys`, gen3 `quickjs.rs`) is the shipping engine and lands in the next slice; the host
-/// is written and tested against this trait, so an engine that fails is an `Err` at the seam.
+/// What a JS engine must provide to the host.
 pub trait Engine: Send + Sync {
     fn name(&self) -> &'static str;
     /// The rule file extension this engine reads, without the dot (e.g. `js`).
     fn extension(&self) -> &'static str;
     fn compile(&self, file: &str, source: &str) -> Result<Compiled, String>;
     fn run(&self, rule: &Compiled, call: &Call, facts: &mut dyn FactHost) -> ScriptOutcome;
-    /// Run one call's chain `rules` in order over the call's fact host `facts`, handing each outcome to `sink` as it
-    /// lands; `sink` returning false ends the chain before the next rule. `hold` names every outcome `sink` may end on:
-    /// an engine that runs the chain apart from its caller waits for the caller's word only after those. This default
-    /// runs each rule here, on the caller's thread. Each outcome comes with the wall its rule took where it ran.
-    fn run_chain(&self, rules: &[&Compiled], call: &Call, facts: &mut Box<dyn FactHost>, _hold: Hold, sink: &mut dyn FnMut(ScriptOutcome, std::time::Duration) -> bool) {
+    /// Run one call's chain `rules` in order over the call's fact host `facts`, handing each outcome to `sink` as it lands; `sink` returning false ends the chain before the next rule.
+    fn run_chain(&self, rules: &[&Compiled], call: &Call, facts: &mut Box<dyn FactHost>, _hold: Hold, sink: &mut dyn FnMut(ScriptOutcome, std::time::Duration, u64) -> bool) {
         for rule in rules {
             let began = std::time::Instant::now();
+            let bytes_before = fleetd_infra::proc::thread_read_bytes();
             let outcome = self.run(rule, call, facts.as_mut());
-            if !sink(outcome, began.elapsed()) {
+            let read_bytes = bytes_before
+                .and_then(|before| fleetd_infra::proc::thread_read_bytes().map(|after| after.saturating_sub(before)))
+                .unwrap_or(0);
+            if !sink(outcome, began.elapsed(), read_bytes) {
                 return;
             }
         }
     }
-    /// The fact host for one whole hook call, made ONCE per call by whoever runs its chain and handed to every rule's
-    /// `run`, so the chain reads one memoized snapshot (gen3 `CallFacts`): never one per rule (12-06, a fact host built
-    /// and every fact re-read for each of a call's rules). None: the caller's own.
     fn call_facts(&self, _call: &Call) -> Option<Box<dyn FactHost>> {
+        None
+    }
+    /// Serialized bytes of the fact answers the `run` on THIS thread just handed the script, where the engine
+    /// measures them (quickjs sums each answer's JSON length at the fact bridge); None: unmeasured. Read on the
+    /// worker thread right after `run` returns — never on the caller, whose thread local is not the rule's.
+    fn fact_answer_bytes(&self) -> Option<u64> {
         None
     }
     /// What the engine has made while serving (runtimes, worlds, module instances): `hook.stats` `rulehost_made`.
@@ -559,10 +542,6 @@ struct Rule {
 
 /// The shipping host: loads a pinned rule set once into a snapshot and runs it per call. The verdict
 /// adapter holds one and drives it through [`HostedChain`].
-///
-/// The rule files are read once, at `load`; a call walks no directory and parses no file. The whole
-/// set is accepted or the load is refused, so a half-loaded host never serves a call (gen3
-/// `Host::load`, host.rs:368). Reload is a later slice; when it lands it owes a new [`SnapshotId`].
 pub struct HostedHost {
     engine: Arc<dyn Engine>,
     rules: Vec<Rule>,
@@ -612,8 +591,10 @@ impl HostedHost {
             let path = dir.join(format!("{}.{}", pin.id.replace('-', "_"), extension));
             let path_text = path.display().to_string();
             // ONE read. `source` is the only byte string this rule's digest and its compile both see.
-            let source = match std::fs::read_to_string(&path) {
-                Ok(text) => text,
+            let bytes = match fleetd_infra::fs::shared_target(&path)
+                .and_then(|target| fleetd_infra::fs::read_regular(&target))
+            {
+                Ok(bytes) => bytes,
                 Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
                     return Err(HostError::NotFound {
                         rule: pin.id.clone(),
@@ -628,6 +609,11 @@ impl HostedHost {
                     })
                 }
             };
+            let source = String::from_utf8(bytes).map_err(|err| HostError::Unreadable {
+                rule: pin.id.clone(),
+                path: path_text.clone(),
+                why: err.to_string(),
+            })?;
             // The digest is over these exact bytes, taken before the engine ever decodes them.
             let actual = content_digest(source.as_bytes());
             if actual != pin.digest {
@@ -710,8 +696,6 @@ impl HostedHost {
 }
 
 impl HostedChain for HostedHost {
-    /// The ids whose descriptor reads this call, preflights before judge, each phase in the pinned
-    /// order (Gen3 `Snapshot::chain`, host.rs:252). This is not the bound adapter's policy order.
     fn chain(&self, call: &Call) -> Vec<String> {
         let event = call.event().as_str();
         let tool = call
@@ -735,22 +719,19 @@ impl HostedChain for HostedHost {
         sink: &mut dyn FnMut(RuleAnswer) -> bool,
     ) -> Result<RunReport, HostError> {
         let mut facts = self.call_facts(call);
-        self.run_selected(call, self.chain(call), &mut facts, Hold::EVERY, &mut |answer, _| sink(answer))
+        self.run_selected(call, self.chain(call), &mut facts, Hold::EVERY, &mut |answer, _, _| sink(answer))
     }
 }
 
 impl HostedHost {
-    /// The bound adapter has already selected and checked these IDs. Do not
-    /// recompute a phase-ordered snapshot chain from the call here. `facts` is the call's one fact host
-    /// ([`Self::call_facts`]), whatever else of the call reads it. `sink` sees each answer with the wall its rule took
-    /// where it ran; `hold` names every answer it may end the run on ([`Engine::run_chain`]).
+    /// The bound adapter has already selected and checked these IDs.
     pub(crate) fn run_selected(
         &self,
         call: &Call,
         ids: impl IntoIterator<Item = impl AsRef<str>>,
         facts: &mut Box<dyn FactHost>,
         hold: Hold,
-        sink: &mut dyn FnMut(RuleAnswer, std::time::Duration) -> bool,
+        sink: &mut dyn FnMut(RuleAnswer, std::time::Duration, u64) -> bool,
     ) -> Result<RunReport, HostError> {
         let mut rules = Vec::new();
         for id in ids {
@@ -770,7 +751,7 @@ impl HostedHost {
         let mut failed = None;
         // One chain, one job: the engine answers each rule in order and waits for this sink's word only after an
         // answer `hold` names.
-        self.engine.run_chain(&compiled, call, facts, hold, &mut |outcome, wall| {
+        self.engine.run_chain(&compiled, call, facts, hold, &mut |outcome, wall, read_bytes| {
             let Some(rule) = rules.get(ran) else { return false };
             let (verdict, effects) = match outcome {
                 ScriptOutcome::Verdict { verdict, effects } => (verdict, effects),
@@ -789,7 +770,6 @@ impl HostedHost {
                     return false;
                 }
             };
-            // A CannotDecide never carries an effect (gen3: none on a cannot_decide).
             let effects = if matches!(verdict, RuleVerdict::CannotDecide { .. }) {
                 Vec::new()
             } else {
@@ -801,7 +781,7 @@ impl HostedHost {
                 verdict,
                 effects,
             };
-            if !sink(answer, wall) {
+            if !sink(answer, wall, read_bytes) {
                 stopped = Some(rule.id.clone());
                 return false;
             }
@@ -815,10 +795,6 @@ impl HostedHost {
 }
 
 /// The snapshot's phase-ordered convenience path, not configured policy dispatch.
-///
-/// One [`RuleAnswer`] is pushed per rule; returning `false` from the sink stops the
-/// chain before the rest run (Gen3 `Worker::run_each`, host.rs:298). `Err` means no
-/// authoritative answer exists for the batch.
 pub trait HostedChain {
     /// The ids that read this call, in the pinned order, preflights before judge.
     fn chain(&self, call: &Call) -> Vec<String>;

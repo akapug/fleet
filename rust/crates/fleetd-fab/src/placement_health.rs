@@ -1,5 +1,3 @@
-//! Duty 3 (`fleetd-fab`) Placement-Health Sensor (`c6df905c69d0`).
-//!
 //! Replaces the manual hourly fab-health loop with six settings-driven checks:
 //! `idle_fast_beside_busy_slow`, `threads_over`, `runaway`, `duplicate`, `stuck`,
 //! and `hold_without_work`. Each newly-latched finding emits one fab event
@@ -9,7 +7,7 @@
 use crate::engine::JobEngine;
 use crate::event_ledger::{append_checked, AppendOptions};
 use crate::node_lifecycle::{MAINT_HOLD_PREFIX, POWER_HOLD_PREFIX};
-use crate::store::{AttemptRecord, BookingState, JobRecord, JobState, NodeHold, NodeRecord, NodeStatus, StoreSnapshot};
+use crate::store::{AttemptRecord, BookingState, JobRecord, JobState, NodeBooking, NodeHold, NodeRecord, NodeStatus, StoreSnapshot};
 use crate::FabError;
 use fleetd_infra::crypto::{hex_encode, random_bytes, sha256_hex};
 use serde::{Deserialize, Serialize};
@@ -22,6 +20,13 @@ pub const DEFAULT_EVENTS_FILE_NAME: &str = "events.jsonl";
 pub const DEFAULT_OWNER_ROWS_FILE_NAME: &str = "owner_rows.jsonl";
 
 const STUCK_UNKNOWN_REASON: &str = "stuck_no_live_process";
+/// `placement_health.hold_without_work_warn_s`'s shipped default: a booking warned at grace is released no sooner than this.
+pub const DEFAULT_HOLD_WITHOUT_WORK_WARN_S: u64 = 900;
+/// The booking's warning record (`extra`): when hold_without_work warned it, when it may release it, whom it told, and
+/// the notice's delivery state (`pending` until engine::booking_notice delivers it).
+pub const IDLE_WARNED_KEY: &str = "idle_warned";
+/// Who made a booking (`extra`): the caller of `fab book ... set`, which differs from the holder under `--holder`.
+pub const BOOKED_BY_KEY: &str = "booked_by";
 const P90_QUANTILE: f64 = 0.9;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -31,7 +36,7 @@ pub struct PlacementHealthConfig {
     pub idle_fast_speed_ratio: f64, pub idle_fast_max_load_pct: f64, pub idle_fast_duration_s: u64,
     pub threads_over_pct: f64, pub runaway_p90_mult: f64, pub runaway_min_samples: usize,
     pub duplicate_enabled: bool, pub stuck_enabled: bool,
-    pub hold_without_work_enabled: bool, pub hold_without_work_grace_s: u64,
+    pub hold_without_work_enabled: bool, pub hold_without_work_grace_s: u64, pub hold_without_work_warn_s: u64,
 }
 
 impl Default for PlacementHealthConfig {
@@ -42,6 +47,7 @@ impl Default for PlacementHealthConfig {
             threads_over_pct: 100.0, runaway_p90_mult: 2.0, runaway_min_samples: 3,
             duplicate_enabled: true, stuck_enabled: true,
             hold_without_work_enabled: true, hold_without_work_grace_s: 300,
+            hold_without_work_warn_s: DEFAULT_HOLD_WITHOUT_WORK_WARN_S,
         }
     }
 }
@@ -78,6 +84,7 @@ pub fn apply_policy_entry(cfg: &mut PlacementHealthConfig, k: &str, v: &Value) -
         "placement_health.stuck_enabled" => cfg.stuck_enabled = parse_bool(k, v)?,
         "placement_health.hold_without_work_enabled" => cfg.hold_without_work_enabled = parse_bool(k, v)?,
         "placement_health.hold_without_work_grace_s" => cfg.hold_without_work_grace_s = parse_u64_bound(k, v, 0, 86_400)?,
+        "placement_health.hold_without_work_warn_s" => cfg.hold_without_work_warn_s = parse_u64_bound(k, v, 0, 86_400)?,
         _ => return Ok(false),
     }
     Ok(true)
@@ -118,6 +125,7 @@ pub struct PlacementHealthReport {
 
 enum CureAction {
     None, ReplaceQueued, ReleaseBooking(String), ReleaseGameHold(String),
+    WarnBooking { host: String, book_id: String, warning: Value },
     MarkStuckUnknown { job_id: String, attempt_id: Option<String> },
 }
 
@@ -372,27 +380,66 @@ fn check_stuck(snap: &StoreSnapshot, cfg: &PlacementHealthConfig, engine: &JobEn
     }
 }
 
-fn check_hold_without_work(snap: &StoreSnapshot, cfg: &PlacementHealthConfig, now_ms: u64, out: &mut Vec<Candidate>) {
+/// The booking a warning was written for: its id, or for a record made without one, when it was made.
+pub fn booking_key(b: &NodeBooking) -> String {
+    b.book_id().map_or_else(|| format!("at{}", b.created_ms), str::to_owned)
+}
+
+/// Who hears about a booking's warning and release: its holder and, when another caller made it (`--holder`), its maker.
+pub fn booking_recipients(holder: &str, extra: &BTreeMap<String, Value>) -> Vec<String> {
+    let mut to = vec![holder.to_owned()];
+    if let Some(by) = extra.get(BOOKED_BY_KEY).and_then(Value::as_str).filter(|b| !b.is_empty() && *b != holder) { to.push(by.to_owned()); }
+    to
+}
+
+/// A booking that shows no work past grace is warned once, addressed to its holder and its maker, and released only at a
+/// sweep `hold_without_work_warn_s` after the warning (0: released at grace, unwarned). A booking that shows work again loses
+/// its warning (`rearm`), so a later idle spell is warned afresh. A started booking is never checked.
+fn check_hold_without_work(snap: &StoreSnapshot, cfg: &PlacementHealthConfig, now_ms: u64, out: &mut Vec<Candidate>, rearm: &mut Vec<String>) {
     if !cfg.hold_without_work_enabled { return; }
     let grace_ms = cfg.hold_without_work_grace_s.saturating_mul(1000);
-    let mut check = |host: &str, owner: &str, reason: &str, purpose: Option<&str>, extra: &BTreeMap<String, Value>, since_ms: u64, kind: (&str, &str, &str, &str), cure: CureAction| {
-        let age_ms = now_ms.saturating_sub(since_ms);
-        if age_ms < grace_ms || hold_has_backing(snap, cfg, host, owner, purpose, extra) { return; }
-        let (cause_tag, label, hold_type, owner_key) = kind;
-        out.push(Candidate::with_cause(
-            "hold_without_work", format!("placement_health:hold_without_work:{cause_tag}:{host}"), host.to_owned(),
-            format!("{label} on {host} by {owner} ('{reason}') has no backing work after {}s", age_ms / 1000),
-            json!({ "host": host, "hold_type": hold_type, owner_key: owner, "reason": reason, "age_s": age_ms / 1000 }), cure,
-        ));
-    };
+    let warn_ms = cfg.hold_without_work_warn_s.saturating_mul(1000);
     for (host, b) in &snap.bookings {
-        if b.state == BookingState::Active && b.is_live_at(now_ms) && !b.is_yielded() && !b.extra.contains_key("started") {
-            check(host, &b.owner, &b.reason, Some(booking_purpose(&b.reason, &b.extra)), &b.extra, b.active_since_ms.unwrap_or(b.created_ms), ("booking", "booking", "booking", "owner"), CureAction::ReleaseBooking(host.clone()));
+        if b.state != BookingState::Active || !b.is_live_at(now_ms) || b.is_yielded() || b.extra.contains_key("started") { continue; }
+        let age_ms = now_ms.saturating_sub(b.active_since_ms.unwrap_or(b.created_ms));
+        let warned_s = b.extra.get(IDLE_WARNED_KEY).and_then(|w| w.get("at")).and_then(Value::as_u64);
+        if age_ms < grace_ms { continue; }
+        if hold_has_backing(snap, cfg, host, &b.owner, Some(booking_purpose(&b.reason, &b.extra)), &b.extra) {
+            if warned_s.is_some() { rearm.push(host.clone()); }
+            continue;
+        }
+        let book_id = booking_key(b);
+        let mut details = json!({ "host": host, "hold_type": "booking", "owner": b.owner, "reason": b.reason, "age_s": age_ms / 1000, "book_id": book_id });
+        let release = warn_ms == 0 || warned_s.is_some_and(|at| now_ms >= at.saturating_mul(1000).saturating_add(warn_ms));
+        if release {
+            out.push(Candidate::with_cause(
+                "hold_without_work", format!("placement_health:hold_without_work:booking:{host}"), host.clone(),
+                format!("booking on {host} by {} ('{}') has no backing work after {}s", b.owner, b.reason, age_ms / 1000),
+                details, CureAction::ReleaseBooking(host.clone()),
+            ));
+        } else if warned_s.is_none() {
+            let (at_s, release_s) = (now_ms / 1000, now_ms.saturating_add(warn_ms) / 1000);
+            let to = booking_recipients(&b.owner, &b.extra);
+            let warning = json!({ "at": at_s, "release_at": release_s, "to": to, "notice": "pending" });
+            if let Some(m) = details.as_object_mut() { m.insert("warning".to_owned(), warning.clone()); }
+            out.push(Candidate::with_cause(
+                "hold_without_work", format!("placement_health:hold_without_work:booking_warn:{host}"), host.clone(),
+                format!("booking {book_id} on {host} by {} ('{}') has no backing work after {}s: warned {}; released at the first sweep from {release_s} unless marked started (fab book {host} started)",
+                    b.owner, b.reason, age_ms / 1000, to.join(", ")),
+                details, CureAction::WarnBooking { host: host.clone(), book_id, warning },
+            ));
         }
     }
     for (host, h) in &snap.node_holds {
-        if h.expires_ms.is_none_or(|e| e > now_ms) && is_game_mode_hold(h) {
-            check(host, &h.holder, &h.reason, None, &h.extra, h.created_ms, ("game_hold", "game-mode hold", "game_mode", "holder"), CureAction::ReleaseGameHold(host.clone()));
+        if h.expires_ms.is_none_or(|e| e > now_ms) && is_game_mode_hold(h) && now_ms.saturating_sub(h.created_ms) >= grace_ms
+            && !hold_has_backing(snap, cfg, host, &h.holder, None, &h.extra) {
+            let age_ms = now_ms.saturating_sub(h.created_ms);
+            out.push(Candidate::with_cause(
+                "hold_without_work", format!("placement_health:hold_without_work:game_hold:{host}"), host.clone(),
+                format!("game-mode hold on {host} by {} ('{}') has no backing work after {}s", h.holder, h.reason, age_ms / 1000),
+                json!({ "host": host, "hold_type": "game_mode", "holder": h.holder, "reason": h.reason, "age_s": age_ms / 1000 }),
+                CureAction::ReleaseGameHold(host.clone()),
+            ));
         }
     }
 }
@@ -417,6 +464,15 @@ fn execute_cure(engine: &JobEngine, action: &CureAction, now_ms: u64, details: &
                 return (true, Some("released_booking".to_owned()));
             }
             (false, None)
+        }
+        CureAction::WarnBooking { host, book_id, warning } => {
+            // The warning rides the booking: engine::booking_notice delivers it, never under this sweep's store lock.
+            let warned = commit_store_cure(engine, |s| {
+                let Some(b) = s.bookings.get_mut(host).filter(|b| booking_key(b) == *book_id && !b.extra.contains_key(IDLE_WARNED_KEY)) else { return false; };
+                b.extra.insert(IDLE_WARNED_KEY.to_owned(), warning.clone());
+                true
+            });
+            if warned { engine.ring_dispatch(); (false, Some("warned_booking".to_owned())) } else { (false, None) }
         }
         CureAction::ReleaseGameHold(host) => {
             if commit_store_cure(engine, |s| s.node_holds.get(host).is_some_and(is_game_mode_hold) && s.node_holds.remove(host).is_some()) {
@@ -467,7 +523,7 @@ pub(crate) fn run_sweep(engine: &JobEngine, now_ms: u64) -> Result<PlacementHeal
     if !cfg.enabled {
         return Ok(PlacementHealthReport { enabled: false, checked_at_ms: now_ms, findings: Vec::new(), active_latches: Vec::new(), events_emitted: 0, owner_rows_emitted: 0, cures_applied: 0 });
     }
-    let mut candidates = Vec::new();
+    let (mut candidates, mut rearm) = (Vec::new(), Vec::new());
     let (newly_latched, active_latches) = {
         let mut st = lock_or(engine.placement_health_state(), "placement_health")?;
         check_idle_fast(&snap, &cfg, engine, &mut st, now_ms, &mut candidates);
@@ -475,12 +531,17 @@ pub(crate) fn run_sweep(engine: &JobEngine, now_ms: u64) -> Result<PlacementHeal
         check_runaway(&snap, &cfg, now_ms, &mut candidates);
         check_duplicate(&snap, &cfg, &mut candidates);
         check_stuck(&snap, &cfg, engine, &in_flight, &mut candidates);
-        check_hold_without_work(&snap, &cfg, now_ms, &mut candidates);
+        check_hold_without_work(&snap, &cfg, now_ms, &mut candidates, &mut rearm);
         let current_causes: BTreeSet<String> = candidates.iter().map(|c| c.cause.clone()).collect();
         st.active_latches.retain(|c| current_causes.contains(c));
         let fresh: Vec<Candidate> = candidates.into_iter().filter(|c| st.active_latches.insert(c.cause.clone())).collect();
         (fresh, st.active_latches.iter().cloned().collect::<Vec<_>>())
     };
+    if cfg.cure_enabled {
+        for host in &rearm {
+            commit_store_cure(engine, |s| s.bookings.get_mut(host).is_some_and(|b| b.extra.remove(IDLE_WARNED_KEY).is_some()));
+        }
+    }
     let data_dir = &engine.config_ref().data_dir;
     let mut findings = Vec::with_capacity(newly_latched.len());
     let (mut events_emitted, mut owner_rows_emitted, mut cures_applied) = (0usize, 0usize, 0usize);

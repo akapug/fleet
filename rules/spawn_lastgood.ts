@@ -1,12 +1,3 @@
-// fleetd/hooks/rungs/spawn_lastgood.py as a hosted rule: a build or fix brief that names repository paths gets ONE note
-// naming the last commits on each (a revert marked), and the spawn goes on.
-//
-// Ported line for line: the change-brief test (`change_brief`), the name sweep (`candidates`) and the text (`note_text`).
-// The world read is one fact, `git.path_log` (rust/crates/fleetd-rulehost/src/path_log.rs, fleetd/whatchanged.py
-// `path_log` on the Python side): the commits on the first names the caller's worktree has (or had), inside a hard
-// budget. Its null (past the budget, a git failure) and its [] (no repository, no name resolved) both say nothing:
-// this rule never refuses and never waits.
-//
 // Python's semantics travel with it: every pattern is ASCII and runs on ASCII-lowered text where Python's does, so no
 // Unicode case folding parts the two; `[^\n]{0,40}` counts code points (the `u` flag), as Python's `re` does.
 import type { Facts, Host, Json, RungDescriptor, Verdict } from "../host.d.ts";

@@ -1,17 +1,12 @@
-//! One Rust census that follows `tests.*` helpers transitively, warm Rust target leasing,
-//! and build-only helper prebuild hooks (gen3 `d951e8de44a3`: `land/checks/cargodomain.py`,
-//! `land/pushhook/pushtests.py`, `land/keeper.py`, `tests/__main__.py`).
 
 use fleetd_infra::regex::Regex;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
-/// Module-level build-only hook attribute name (`tests/__main__.py` `PREBUILD_HOOK`).
 pub const PREBUILD_HOOK: &str = "FLEET_TEST_PREBUILD";
 
 const RUST_BUILD_IMPORT: &str = r"(?m)^[ \t]*(?:from[ \t]+tests[ \t]+import[ \t][^\n#]*\brustbuild\b|from[ \t]+tests\.rustbuild[ \t]+import\b|import[ \t]+tests\.rustbuild\b)";
 const TESTS_IMPORT: &str = r"(?m)^[ \t]*(?:from[ \t]+(tests(?:\.\w+)*)[ \t]+import[ \t]+([^\n#(]*)|import[ \t]+(tests(?:\.\w+)+))";
 
-/// Whether `text` directly imports `tests/rustbuild.py` (gen3 `cargodomain.builds_rust`).
 pub fn builds_rust(text: &str) -> bool {
     text.contains("rustbuild")
         && Regex::new(RUST_BUILD_IMPORT)
@@ -19,7 +14,6 @@ pub fn builds_rust(text: &str) -> bool {
             .is_match(text)
 }
 
-/// The `tests.*` modules `text` may import, in source order (gen3 `cargodomain.tests_imports`).
 pub fn tests_imports(text: &str) -> Vec<String> {
     let re = Regex::new(TESTS_IMPORT).expect("fixed regex");
     let mut out = Vec::new();
@@ -46,8 +40,6 @@ struct ModuleFacts {
     imports: Vec<String>,
 }
 
-/// gen3 `cargodomain.rust_builders`: the subset of `modules` that build Rust through `tests/rustbuild.py`,
-/// directly or through any chain of imported `tests.*` helpers, terminating cleanly on cycles.
 pub fn rust_builders<F>(modules: &[String], mut source: F) -> Vec<String>
 where
     F: FnMut(&str) -> Option<String>,
@@ -110,7 +102,6 @@ where
     out
 }
 
-/// Warm Rust lease arguments shared by the push rung and trunk keeper (`d951e8de44a3`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RustLeaseRequest {
     pub leased_modules: Vec<String>,
@@ -160,7 +151,6 @@ pub enum HookOutcome {
     Failed(String),
 }
 
-/// Outcome of `tests/__main__.py` `helper_prebuilds` across loaded `tests.*` modules.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PrebuildRunReport {
     pub ok: bool,
@@ -168,9 +158,6 @@ pub struct PrebuildRunReport {
     pub errors: Vec<String>,
 }
 
-/// gen3 `tests/__main__.py` `helper_prebuilds`: invoke each loaded `tests.*` module's
-/// `FLEET_TEST_PREBUILD` hook once in sorted order; `HookOutcome::Skipped` (`unittest.SkipTest`)
-/// is not a failure, whereas `HookOutcome::Failed` marks the run failed naming `module.FLEET_TEST_PREBUILD`.
 pub fn run_build_only_helpers<F>(
     loaded_modules: &[String],
     mut run_hook: F,

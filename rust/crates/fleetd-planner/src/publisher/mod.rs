@@ -1,22 +1,3 @@
-//! The common capacity record's producer (gen3 fleetd/paceloop.py `Owner` over pacefacts.py, pacecore.py and poolfold.py):
-//! each family's facts adapted to account records (`adapters`), each pool paced by the kernel (`kernel`) and folded
-//! (`fold`), published once to `planner.pace_record` (gen3 `<state>/even-pace.json`), the one record every capacity reader
-//! of this crate judges (`crate::pools::read_pools`, the resident's round, `fleet creds`). It reads only what the posting
-//! pass and the usage readers already made durable, never a vendor; it appends no ledger and posts nothing.
-//!
-//! ONE BODY ON DUTY 5'S CLOCK (`timer:pass:pace`, mounted by `crate::Planner::bodies`). Gen3's Owner re-read its inputs on a
-//! poll timer and stat-stamped them to see a change; here the clock wakes the body on the change itself: each record the
-//! production reads is a `File` input, each history it paces from a `Ledger` input whose appended lines the body folds
-//! into its held windows (`history::Window`), so a production costs what moved since the last one. The proxy-usage ledger
-//! is read past a cursor at production (`history::Requests`), never watched (gen3's stamp never watched it either). A
-//! production is due (gen3 `Owner._due`) with no record held, at the held record's `valid_until` plus
-//! `evenpace.refresh_slack_s`, once it no longer vouches (`fresh_until`), and when an input moved and the held record is
-//! `paceloop.min_gap_s` old; a move inside the gap stays due for its deadline. At rest it makes no wakeup.
-//!
-//! Gen3 mounts its Owner only while `paceloop.enabled` is on; so does this body (it reads the switch each run, so turning it
-//! off stops the writes with no restart). Every write holds the writers' lock beside the record (`lock_path`), so two
-//! producers over one root never interleave a write. A restart reads the last production through the record.
-//!
 //! The Claude family (`claude`) is read from the native usage history the body folds (`history::Native`), the home census,
 //! the pane host's live readings and the switch's saved evidence; `~` in its path settings is the fleet user's home
 //! (`user_home`). Not read here yet (docs/divergences-pending.md `capacity:publisher-unported-facts`): Devin's paid meters
@@ -48,8 +29,6 @@ const CACHE_VERSION: u64 = 5;
 const CODEX_POLICY: &str = "eligibility-policy.json";
 const CODEX_STATE: &str = "state.json";
 const SPLIT_AUTHORITY_WHY: &str = "no single shared family spend authority; isolated pools remain per-seat";
-/// Why the Claude pool reads UNKNOWN in gen5: its facts are gen3's native usage history fold and home census (duty 2's
-/// The settings a record's configuration stamp hashes (gen3 `STAMP_KEYS`): a changed stamp drops one production's prior.
 const STAMP_KEYS: [&str; 38] = [
     "evenpace.anthropic_window_h", "poolfold.dry_window", "evenpace.band", "evenpace.carry_pct", "evenpace.codex_window_h",
     "evenpace.devin_window_h", "evenpace.drain_order", "evenpace.drain_pin", "evenpace.homed_view", "evenpace.horizon_max_h",
@@ -80,12 +59,10 @@ pub fn round(x: f64, digits: i32) -> f64 {
     if r.is_finite() { r } else { x }
 }
 
-/// gen3 `pk.parse_ts_epoch` over a JSON text (`crate::stated::parse_ts_epoch`).
 pub fn ts_epoch(v: &Value) -> Option<f64> {
     crate::stated::parse_ts_epoch(v.as_str()?)
 }
 
-/// gen3 `pk.epoch_ts`: `2026-12-04T05:00:00Z`, floored to the second.
 pub fn epoch_ts(t: f64) -> String {
     fleetd_infra::time::UtcTimestamp::from_unix_parts(t.floor() as i64, 0).map(|t| t.format_utc_seconds()).unwrap_or_default()
 }
@@ -95,13 +72,10 @@ pub fn day(t: f64) -> String {
     epoch_ts(t)[..10].to_owned()
 }
 
-/// gen3 accountsread `measured_key`: an opaque, id-shaped handle for one measured account name.
 pub fn measured_key(name: &str) -> String {
     format!("m-{}", &sha256_hex(name.trim().to_lowercase().as_bytes())[..16])
 }
 
-/// gen3 credhomes `pool_member_key`: (key, proven) of one pooled row: a personal plan is its account, a team seat its
-/// account and user, else its file.
 pub fn pool_member_key(row: &Value) -> (Option<String>, bool) {
     let digest = |raw: String| hex_encode(&sha256(&[raw.as_bytes()]))[..16].to_owned();
     let (account, user) = (row["account_id"].as_str().filter(|a| !a.is_empty()), row["user_id"].as_str().filter(|u| !u.is_empty()));
@@ -120,9 +94,6 @@ pub fn pool_member_key(row: &Value) -> (Option<String>, bool) {
     }
 }
 
-/// gen3 `bind_plan` over accountsread `effective_plan`: the row bound to its member's plan policy. Gen5 reads no authored
-/// plan policy (`policy` refuses an inventory that declares one), so a readable inventory names the baseline
-/// and an unreadable one the UNKNOWN policy.
 pub fn bind_plan(row: &Value, member: Value, proven: bool, policies: &Result<(), String>, _now: f64, baseline: Value) -> Value {
     let mut out = obj(row);
     let effective = match policies {
@@ -141,13 +112,10 @@ pub fn bind_plan(row: &Value, member: Value, proven: bool, policies: &Result<(),
     out
 }
 
-// -- the record's authority and its UNKNOWN rows (gen3 burnread) -----------------------------------------------------------
 
-/// gen3 pacecore NO_ACCOUNT: the census word of an adapter that read and found no account, so published no pool.
 pub const NO_ACCOUNT: &str =
     "no live seat declares an account of this family (the reader ran and named none): a retired source, no pool";
 
-/// gen3 burnread `unknown_pool`: the row an adapter that read no meter publishes, naming why.
 pub fn unknown_pool(family: &str, why: &Value, ts: &Value) -> Value {
     let word = if family == "anthropic" { "claude" } else { family };
     let name = format!("{word} pool");
@@ -157,8 +125,6 @@ pub fn unknown_pool(family: &str, why: &Value, ts: &Value) -> Value {
            "measured_keys": [], "order": [], "credits_unread": []})
 }
 
-/// gen3 burnread `capacity_pool_policy`: the pool selector's provenance a record is folded under. A plan inventory gen5
-/// cannot derive the plan revision of is UNKNOWN authority, never the base policy.
 pub(crate) fn policy(root: &Path, s: &Settings) -> Result<Value, String> {
     let base = json!({"v": 1, "account_classes": s.get("capacity_pool.account_classes"),
                       "wall_min_hours": s.get("capacity_pool.wall_min_hours")});
@@ -178,7 +144,6 @@ pub(crate) fn policy(root: &Path, s: &Settings) -> Result<Value, String> {
     Ok(base)
 }
 
-/// gen3 burnread `_span`: `1h30min`, `15min`, `2d` as seconds; None unless the whole text is spans.
 fn span_s(text: &str) -> Option<f64> {
     const UNITS: [(&str, f64); 9] = [("y", 31_557_600.0), ("month", 2_629_800.0), ("w", 604_800.0), ("d", 86_400.0),
         ("h", 3600.0), ("min", 60.0), ("ms", 1e-3), ("s", 1.0), ("us", 1e-6)];
@@ -195,8 +160,6 @@ fn span_s(text: &str) -> Option<f64> {
     total
 }
 
-/// gen3 burnread `max_age_s`: two missed installed posting periods plus the margin, past which a record is no reading. The
-/// period is the `timerhealth.cadence` word naming `burn.pass_unit`, else `proxywatch.interval_s` (gen3 `pass_period_s`).
 pub fn max_age_s(s: &Settings) -> f64 {
     let unit = s.text("burn.pass_unit");
     let worded = s.words("timerhealth.cadence").iter().find_map(|w| {
@@ -220,7 +183,6 @@ pub(crate) fn same_json(a: &Value, b: &Value) -> bool {
 
 // -- the settings one production reads ------------------------------------------------------------------------------------
 
-/// The settings one production reads, each once (gen3 `pacecore.Cfg` with the fold's and the adapters').
 pub struct Cfg {
     pub settings: Settings,
     pub band: f64,
@@ -335,7 +297,6 @@ impl Cfg {
 
 // -- the facts ------------------------------------------------------------------------------------------------------------
 
-/// The Codex leg of the facts (gen3 `Facts.codex`): the runway reading and budget rows under their bounds, the history's week.
 pub struct CodexFacts {
     pub reading: Value,
     pub rows: Vec<Value>,
@@ -344,7 +305,6 @@ pub struct CodexFacts {
     pub error: Option<String>,
 }
 
-/// What one production read (gen3 `Facts.acquire`), and each member's paced series its adapter left for the fold.
 pub struct Facts {
     pub policies: Result<(), String>,
     pub policy: Value,
@@ -356,9 +316,7 @@ pub struct Facts {
     pub series: BTreeMap<String, Vec<Point>>,
     /// The stated readings (crate::stated's ledger) a pool fold joins.
     pub stated: Vec<crate::stated::Reading>,
-    /// The catalogue's Devin money meters (gen3 `meters.declared("devin", reader="money", source=DEVIN_READER)`).
     pub devin_meters: Vec<crate::meters::MeterRow>,
-    /// The Claude family's facts (gen3 `Facts.claude`).
     pub claude: Option<claude::ClaudeFacts>,
     /// The agy account meter's record (crate::agymeter): each agy account's own weekly reading, so every account of the
     /// antigravity family is published, not only the one the pane host is logged into.
@@ -409,8 +367,6 @@ impl Reader<'_> {
 /// The withdrawn (account, user) pairs, the policy's revision and when it was updated.
 type Withdrawn = (Vec<(String, String)>, u64, f64);
 
-/// Gen3 codexstore's `read_policy`: the policy is authoritative if present. An absent policy is initial only when
-/// the native store is absent or its known envelope shows no pool decisions. Never reconstruct policy from state.
 fn codex_policy(r: &Reader) -> Result<Withdrawn, String> {
     let dir = match HeldDirectory::open(&r.root.join("codex")) {
         Ok(dir) => dir,
@@ -437,7 +393,6 @@ fn codex_policy(r: &Reader) -> Result<Withdrawn, String> {
         return Ok((vec![], 0, 0.0));
     };
 
-    // Gen3's validate_eligibility_policy: known version, exact field sets, and unique unpadded identities.
     let shape = "invalid Codex eligibility policy shape";
     if doc.as_object().is_none_or(|obj| obj.len() != 4) || doc["v"].as_u64() != Some(1) {
         return Err(shape.into());
@@ -477,7 +432,6 @@ fn withheld(policy: &[(String, String)], row: &Value) -> bool {
     !users.is_empty() && (user.is_empty() || users.contains(&user))
 }
 
-/// The histories the producer paces from, held between runs and fed the lines the clock hands it (gen3 `Facts`'s windows).
 pub struct Histories {
     /// `.state/codex-budget-history.jsonl`: the Codex posting pass's account windows.
     pub codex: history::Window,
@@ -485,7 +439,6 @@ pub struct Histories {
     pub money: history::Window,
     /// `.state/<orcaread.history_name>`: the pane host's history rows.
     pub longtail: history::Window,
-    /// `capacity.native_history`: the creds probes' native usage rows (gen3 burnfold).
     pub native: history::Native,
     /// The proxy-usage ledger's request instants.
     pub requests: history::Requests,
@@ -493,7 +446,6 @@ pub struct Histories {
     pub(crate) identities: std::sync::Mutex<claude::IdentityCache>,
 }
 
-/// gen3 `burnfold._slim` with `plan_epoch` (`_devin_cut`): the fields of a reader's row the adapters read.
 fn slim(row: &Value) -> Value {
     let mut out = Map::new();
     for k in ["account", "provider", "status", "probed_at", "tier", "answers_as", "email", "plan_epoch"] {
@@ -516,36 +468,29 @@ fn slim(row: &Value) -> Value {
     Value::Object(out)
 }
 
-/// gen3 `_devin_pick`, `_kimi_pick`: a Devin or Kimi reader's row with an account, at its probe.
 fn money_pick(row: &Value) -> Option<(f64, String)> {
     let provider = row["provider"].as_str()?;
     ([adapters::DEVIN_READER, adapters::KIMI_READER].contains(&provider) && truthy(&row["account"]))
         .then(|| Some((ts_epoch(&row["probed_at"])?, format!("{provider}:{}", text(&row["account"]))))).flatten()
 }
 
-/// gen3 `_longtail_pick`: a pane host history row of a paced provider, at its observation.
 fn longtail_pick(row: &Value) -> Option<(f64, String)> {
     (row["v"] == 1 && row["provider"] == "antigravity" && truthy(&row["account"]))
         .then(|| Some((ts_epoch(&row["probed_at"])?, text(&row["account"])))).flatten()
 }
 
-/// gen3 `_longtail_cut`.
 fn longtail_cut(row: &Value) -> Value {
     Value::Object(["provider", "account", "probed_at", "status", "gauges"].iter().filter_map(|k| Some((k.to_string(), row.get(*k)?.clone()))).collect())
 }
 
-/// gen3 burnfold `_apply`'s gate: an `anthropic` row naming an account, at its probe (no account: the native window keeps
-/// rows by their time alone).
 fn native_pick(row: &Value) -> Option<(f64, String)> {
     (row["provider"] == "anthropic" && truthy(&row["account"])).then(|| ts_epoch(&row["probed_at"]).map(|t| (t, String::new()))).flatten()
 }
 
-/// gen3 `_codex_pick`: a version-1 Codex history line, at its `ts` (no account: every line is kept by its time).
 fn codex_pick(row: &Value) -> Option<(f64, String)> {
     (row["v"] == 1).then(|| n(&row["ts"]).map(|t| (t, String::new()))).flatten()
 }
 
-/// gen3 `_codex_cut`: a line's instant and each account's member, epoch and windows.
 fn codex_cut(row: &Value) -> Value {
     let accounts: Vec<Value> = row["accounts"].as_array().into_iter().flatten().map(|a| match a.as_object() {
         Some(a) => {
@@ -620,8 +565,6 @@ impl Histories {
 }
 
 impl Facts {
-    /// gen3 `Facts.acquire`: each family's facts as the posting pass and the usage readers left them, the histories from the
-    /// windows the body holds; a family whose facts did not read is absent, so its adapter reads it UNKNOWN.
     pub fn acquire(root: &Path, user: &Path, s: &Settings, cfg: &Cfg, now: f64, held: &Histories) -> Facts {
         let r = Reader { root, state: root.join(".state"), max: s.number("planner.pace_record_max_bytes").unwrap_or_default() as u64 };
         let (policies, policy) = match policy(root, s) {
@@ -643,7 +586,6 @@ impl Facts {
         facts
     }
 
-    /// gen3 `Facts.codex`: the runway reading and the budget rows under their bounds, and the history's week.
     fn codex_facts(&self, r: &Reader, cfg: &Cfg, now: f64, history: &history::Window) -> Option<CodexFacts> {
         let reading = r.doc("codex-runway.json").ok()??;
         let ts = n(&reading["ts"])?;
@@ -678,18 +620,11 @@ impl Facts {
 
 // -- the production -------------------------------------------------------------------------------------------------------
 
-/// gen3 `configuration`: an opaque stamp of the settings the record was produced under, never account data: sha256 of
-/// Python's `json.dumps(..., sort_keys=True)` (its spaced separators and float repr), so gen5 and gen3 stamp one settings
-/// state alike and a record either wrote is the other's prior.
 pub fn configuration(s: &Settings) -> String {
     let doc: Map<String, Value> = STAMP_KEYS.iter().map(|k| (k.to_string(), s.get(k))).collect();
     sha256_hex(fleetd_infra::pyjson::dumps_value(&Value::Object(doc), None, true).as_bytes())
 }
 
-/// One production's read of the proxy-usage ledger (gen3 `produce`'s `read_requests`): every pool has the same request
-/// windows, so the first pool that asks reads once (its failure included) and every other shares it; a production no
-/// pool asks reads nothing.
-/// {window span: {pool label: requests}}.
 type Counts = BTreeMap<u64, BTreeMap<String, usize>>;
 
 struct RequestCounts<'a> {
@@ -708,8 +643,6 @@ impl RequestCounts<'_> {
     }
 }
 
-/// gen3 `_ledger_requests`: {window word: {requests, why}} the proxy-usage ledger counted for `family` in each pace window,
-/// joined through `capacity.provider_families` as the census joins it (every provider whose family word is this pool's).
 fn ledger_requests(counts: &mut RequestCounts, s: &Settings, family: &str, windows: &[(String, u64)], now: f64) -> Value {
     if windows.is_empty() {
         return Value::Null;
@@ -728,8 +661,6 @@ fn ledger_requests(counts: &mut RequestCounts, s: &Settings, family: &str, windo
     }
 }
 
-/// gen3 usagestated `stated_points` over `matches`: the stated readings of `member`'s window of `hours` in `family`, oldest
-/// first. A stated account names the member by its key, its label, the label's last word, or its address's measured key.
 fn stated_points<'a>(rows: &'a [crate::stated::Reading], family: &str, member: &Value, hours: f64) -> Vec<&'a crate::stated::Reading> {
     let (key, label) = (text(&member["key"]), text(&member["label"]));
     let word = crate::stated::family_word(family);
@@ -743,7 +674,6 @@ fn stated_points<'a>(rows: &'a [crate::stated::Reading], family: &str, member: &
     out
 }
 
-/// gen3 `fold_pool`: THE pool fold attached to a published pool, its dry-window pace published as the pool's burn.
 #[allow(clippy::too_many_arguments)]
 fn fold_pool(counts: &mut RequestCounts, cfg: &Cfg, family: &str, p: &mut Value, members: &[Value], facts: &Facts, prior: Option<&Value>, now: f64) {
     let hours = n(&p["window_h"]).unwrap_or_else(|| cfg.window_h(family));
@@ -785,7 +715,6 @@ fn fold_pool(counts: &mut RequestCounts, cfg: &Cfg, family: &str, p: &mut Value,
     }).collect();
     let keys: Vec<&str> = accounts.iter().map(|a| a.key.as_str()).collect();
     let live: Vec<&Value> = ours.iter().filter(|m| m["current"] == true && keys.contains(&m["key"].as_str().unwrap_or_default())).collect();
-    // gen3 `_base`: Claude's own rule first (`claude::base`), then the one member the adapter marked current.
     let claude_base = (family == "anthropic").then(|| facts.claude.as_ref().and_then(|c| claude::base(c, &keys))).flatten();
     let base = claude_base.or_else(|| (live.len() == 1).then(|| json!({"key": live[0]["key"], "at": n(&live[0]["observed_at"]), "source": "the pane host's active account"})));
     let prior_base = prior.map(|x| x["fold"]["base"].clone()).unwrap_or(Value::Null);
@@ -802,7 +731,6 @@ fn fold_pool(counts: &mut RequestCounts, cfg: &Cfg, family: &str, p: &mut Value,
     p["fold"] = fig;
 }
 
-/// THE common producer (gen3 `produce`): every family's facts adapted on one clock, each pool paced and folded, one record.
 pub fn produce(root: &Path, user: &Path, s: &Settings, now: f64, prior: Option<&Value>, held: &mut Histories) -> Value {
     let cfg = Cfg::of(s);
     let mut facts = Facts::acquire(root, user, s, &cfg, now, held);
@@ -888,8 +816,6 @@ fn prior_from_doc(doc: Value, s: &Settings, now: f64) -> Option<Value> {
     (doc["v"] == CACHE_VERSION && fresh && doc["config"] == configuration(s).as_str()).then_some(doc)
 }
 
-/// The prior a production holds its hysteresis against (gen3 `Owner.prior`): the record on disk when it is this shape,
-/// produced under the same settings, and fresh.
 fn prior(path: &Path, s: &Settings, now: f64) -> Option<Value> {
     let max = s.number("planner.pace_record_max_bytes").unwrap_or_default() as u64;
     let (bytes, _) = fleetd_infra::fs::read_no_follow(path, max, false).ok()?;
@@ -909,7 +835,6 @@ pub fn user_home() -> PathBuf {
     std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default()
 }
 
-/// `publish` with `~` read as `user_home` (gen3 `Owner(home, user_home=...)`), the harness's seam.
 pub fn publish_from(root: &Path, user: &Path, now: f64) -> Result<Value, String> {
     let s = Settings::load(root).map_err(|why| format!("settings unread ({why})"))?;
     let mut histories = Histories::new(&s);
@@ -923,9 +848,6 @@ pub fn publish_from(root: &Path, user: &Path, now: f64) -> Result<Value, String>
     write(root, user, &s, &path, now, &mut histories)
 }
 
-/// The writers' lock beside the record (`<record>.lock`): every gen5 write holds it, and the producer on the clock reads its
-/// switch only once it holds it, so taking the lock after turning `paceloop.enabled` off drains the standing producer
-/// (`flock <record>.lock true`).
 pub fn lock_path(record: &Path) -> PathBuf {
     let mut name = record.file_name().unwrap_or_default().to_os_string();
     name.push(".lock");
@@ -965,17 +887,11 @@ fn write_with_prior(root: &Path, user: &Path, s: &Settings, path: &Path, now: f6
     Ok(record)
 }
 
-// -- the producer on the one clock (gen3 `paceloop.Owner`) ----------------------------------------------------------------
 
-/// The ledger job the producer rides (ledger/duty5.jsonl, gen3 fleetd/paceloop.py:219).
 pub const PASS_ID: &str = "timer:pass:pace";
 pub const PASS_DOC: &str = "the common capacity record's producer (planner.pace_record): every family's facts paced into one record, \
                             on its inputs' change and its own transitions";
 
-/// The records one production reads, beneath `root` (gen3 `WATCHED` and its stamp: the switch's state file, the prior Claude
-/// reading and the owner's horizon among them; plus the Codex policy, its initial-state check, the account inventory and the stated readings' ledger,
-/// a few rows a person typed): a change to any makes a production due. The settings file is one: a changed switch, window
-/// or bound is read at once.
 fn records(root: &Path, s: &Settings) -> Vec<PathBuf> {
     let (state, codex) = (root.join(".state"), root.join("codex"));
     let mut out: Vec<PathBuf> = ["codex-runway.json".to_owned(), "codex-pool-budget.json".into(), s.text("orcaread.record_name"),
@@ -1012,7 +928,6 @@ fn read_held_doc(path: &Path, s: &Settings) -> Option<(Value, HeldMeta)> {
     Some((doc, meta))
 }
 
-/// The producer's body (gen3 `Owner.fire` over `_due`), holding the histories it paces from between runs.
 pub struct Pass {
     root: PathBuf,
     /// The fleet user's home, where `~` in a path setting points.
@@ -1040,7 +955,6 @@ impl Pass {
         out
     }
 
-    /// gen3 `mount`'s first arm: `paceloop.first_s` after the start.
     pub fn first(root: &Path) -> Duration {
         let s = Settings::load(root).unwrap_or_else(|_| Settings::empty());
         safe_secs(s.number("paceloop.first_s").unwrap_or_default(), 0.0, 86_400.0, 0.0)
@@ -1072,7 +986,6 @@ impl Pass {
         self.histories.get_or_insert_with(|| Histories::new(&s)).feed(&self.root, &s, &self.user, &ctx.deltas);
         self.moved |= ctx.trigger.starts_with("file:") || ctx.trigger.starts_with("ledger:");
         if s.get("paceloop.enabled") == false {
-            // gen3 mounts no Owner while its switch is off; the settings are an input, so turning it on runs this again.
             return self.hold_off(ctx, "paceloop.enabled is off: the producer writes nothing".into());
         }
         if ctx.more_due() {

@@ -1,13 +1,5 @@
-//! THE BOARD'S VERSION-LAG SENSOR: how far a seat's harness runs behind the newest installed release ([`harness_badge`],
-//! over crate::harnessver's readings), and which Orca release the pane host runs, process by process, against the newest
-//! one running or released ([`read_orca`], [`judge_orca`]), under one [`LagBound`]: the board's reading of a harness or
-//! host binary left behind (brief harness-version-lag-1214; owner 12-13 16:00: "lets make sure our orca version
-//! doesnt get stuck again, we are starting to use orca in more complex ways").
-//!
-//! THE CLASS. An Orca upgrade starts a new GUI and a new daemon, and the old daemon keeps the panes it hosts: measured
-//! 12-13, three Orca generations ran at once, and on 12-14 a 1.4.258 daemon still hosted a pane under a 1.4.309 GUI while
-//! 1.4.310 was released. Nothing read it. This module reads it, and only reads: it never updates, relaunches, signals or
-//! talks to an Orca process (an agent never relaunches the Orca GUI; store orca-update-leaves-the-app-down-relaunch-it).
+//! THE CLASS. Nothing read it. This module reads it, and only reads: it never updates, relaunches, signals or talks
+//! to an Orca process (an agent never relaunches the Orca GUI; store orca-update-leaves-the-app-down-relaunch-it).
 //!
 //! WHAT IS READ, each from the process's own files, never from a path's name (the hub's `orca-1.4.308/` AppImage was
 //! updated in place and runs 1.4.309):
@@ -70,10 +62,10 @@ pub fn lag_words(behind_by: Option<u64>, behind_s: Option<f64>) -> String {
     }
 }
 
-/// THE BOARD'S HARNESS BADGE (12-14, brief harness-version-lag-1214): one seat's last reading (`readings`) as a
-/// green/yellow/red badge and the words that say what to do. Green: it runs the newest installed release. Yellow: no
-/// reading yet, an UNKNOWN reading, or behind within `bound` (the stale-binary bound asks it to relaunch at its idle).
-/// Red: behind past `bound`, so the ask did not move it and a person should.
+/// THE BOARD'S HARNESS BADGE: one seat's last reading (`readings`) as a green/yellow/red badge and the words that
+/// say what to do. Green: it runs the newest installed release. Yellow: no reading yet, an UNKNOWN reading, or
+/// behind within `bound` (the stale-binary bound asks it to relaunch at its idle). Red: behind past `bound`, so the
+/// ask did not move it and a person should.
 pub fn harness_badge(seat: &str, reading: Option<&Value>, now: f64, bound: LagBound) -> (&'static str, String) {
     let Some(reading) = reading.filter(|r| r.is_object()) else {
         return ("yellow", format!("no harness reading: the seat-harness pass ({}) has not read it, or {} leaves its family out", harnessver::LOOK_KEY, harnessver::FAMILIES_KEY));
@@ -104,6 +96,9 @@ pub const RUNTIME_KEY: &str = "bones.desktop_wake.orca_runtime_file";
 
 /// The script every Orca daemon runs (`resources/app.asar.unpacked/out/main/daemon-entry.js`).
 pub const DAEMON_ENTRY: &str = "daemon-entry.js";
+/// Maximum drift (ms) between a daemon's recorded `startedAtMs` (`daemon-vNN.pid`) and the kernel's
+/// `btime + start_ticks / CLK_TCK` before Orca refuses to hand that daemon over on an upgrade.
+pub const START_DRIFT_LIMIT_MS: u64 = 1500;
 /// The GUI's packed app, beside its exe.
 pub const ASAR: &str = "resources/app.asar";
 /// The most bytes of an asar header read to find `package.json` (the hub's 1.4.309 header is 2.0 MB).
@@ -170,8 +165,16 @@ fn read_asar_version(asar: &Path) -> Option<String> {
     doc.get("version")?.as_str().map(str::to_owned).filter(|v| semver(v).is_some())
 }
 
-/// A process's start, seconds since the epoch: `/proc/stat` btime plus `/proc/<pid>/stat` field 22 over the clock ticks.
+/// A process's start, seconds since the epoch: `/proc/stat` btime plus `/proc/<pid>/stat` field 22 over the clock ticks
+/// (or `PROC_PIDTBSDINFO` on macOS).
 fn started(proc_root: &Path, pid: u32) -> Option<f64> {
+    #[cfg(target_os = "macos")]
+    if proc_root == Path::new("/proc") {
+        return fleetd_infra::proc::macos_bsdinfo(pid)
+            .ok()
+            .flatten()
+            .map(|info| info.start_epoch_secs());
+    }
     let btime = crate::gather::Boot::read(proc_root).epoch.ok().filter(|b| *b > 0.0)?;
     let stat = small(&proc_root.join(pid.to_string()).join("stat"), STAT_MAX).ok()?;
     let after = stat.rsplit_once(')')?.1;
@@ -249,11 +252,298 @@ fn daemons(look: &OrcaLook) -> Result<Vec<Value>, String> {
         let version = flag(&words, "--app-version").filter(|v| semver(v).is_some());
         let why = version.is_none().then(|| format!("pid {pid} declares no --app-version: UNKNOWN, never behind"));
         let exe = std::fs::read_link(look.proc_root.join(pid.to_string()).join("exe")).ok().map(|p| p.to_string_lossy().into_owned());
-        let mut got = part("daemon", pid, version, exe, why, started(look.proc_root, pid));
+        let nonce = flag(&words, "--launch-nonce").or_else(|| {
+            let cg = small(&look.proc_root.join(pid.to_string()).join("cgroup"), STAT_MAX).ok()?;
+            extract_scope_nonce(&cg, "orca-daemon-")
+        });
+        let pid_record = flag(&words, "--pid-record");
+        let proc_start = started(look.proc_root, pid);
+        let mut got = part("daemon", pid, version, exe, why, proc_start);
         got["socket"] = json!(&socket);
+        if let Some(n) = nonce {
+            got["nonce"] = json!(n);
+        }
+        if let Some(rec_path) = pid_record {
+            got["pid_record"] = json!(&rec_path);
+            if let (Some(k_start_s), Some(recorded_ms)) = (proc_start, read_pid_record_started_ms(Path::new(&rec_path))) {
+                let kernel_ms = k_start_s * 1000.0;
+                let drift_ms = (recorded_ms - kernel_ms).abs().round() as u64;
+                got["started_at_ms"] = json!(recorded_ms);
+                got["kernel_start_ms"] = json!(kernel_ms);
+                got["start_drift_ms"] = json!(drift_ms);
+                got["start_drift_stuck"] = json!(drift_ms > START_DRIFT_LIMIT_MS);
+            }
+        }
         by_socket.insert(socket, got);
     }
     Ok(by_socket.into_values().collect())
+}
+
+fn read_pid_record_started_ms(path: &Path) -> Option<f64> {
+    let raw = small(path, RECORD_MAX).ok()?;
+    let doc: Value = serde_json::from_str(&raw).ok()?;
+    doc.get("startedAtMs").and_then(Value::as_f64).filter(|v| v.is_finite())
+}
+
+fn extract_scope_nonce(cgroup: &str, prefix: &str) -> Option<String> {
+    let idx = cgroup.find(prefix)?;
+    let rest = &cgroup[idx + prefix.len()..];
+    let raw = rest.split(['.', '/', '\n']).next()?.trim();
+    (!raw.is_empty()).then(|| raw.replace('_', "-"))
+}
+
+fn extract_seat_daemon_nonce(cgroup: &str) -> Option<String> {
+    for prefix in ["orca_pty_orca_daemon_", "orca_provider_orca_daemon_", "orca_ptys_orca_daemon_"] {
+        if let Some(idx) = cgroup.find(prefix) {
+            let rest = &cgroup[idx + prefix.len()..];
+            let seg = rest.split(['.', '/', '\n']).next().unwrap_or("");
+            // Strip trailing `_<pane_index>` (or `_<pid>_<idx>`) while keeping 5-part UUID (`8_4_4_4_12`) or short hex.
+            let parts: Vec<&str> = seg.split('_').filter(|p| !p.is_empty()).collect();
+            if parts.len() >= 5 && parts[0].len() == 8 && parts[1].len() == 4 && parts[2].len() == 4 && parts[3].len() == 4 && parts[4].len() == 12 {
+                return Some(parts[..5].join("-"));
+            }
+            if let Some(first) = parts.first() {
+                return Some((*first).to_owned());
+            }
+        }
+    }
+    None
+}
+
+fn extract_seat_host_nonce(cgroup: &str) -> Option<String> {
+    let prefix = "orca_ptys_orca_terminal_host_";
+    let idx = cgroup.find(prefix)?;
+    let rest = &cgroup[idx + prefix.len()..];
+    let seg = rest.split(['.', '/', '\n']).next()?.trim();
+    (!seg.is_empty()).then(|| seg.replace('_', "-"))
+}
+
+fn ppid_of(proc_root: &Path, pid: u32) -> Option<u32> {
+    let stat = small(&proc_root.join(pid.to_string()).join("stat"), STAT_MAX).ok()?;
+    let after = stat.rsplit_once(')')?.1;
+    after.split_whitespace().nth(1)?.parse().ok()
+}
+
+#[derive(Clone, Debug)]
+struct TerminalHostProc {
+    pid: u32,
+    exe: Option<String>,
+    nonce: Option<String>,
+    started: Option<f64>,
+}
+
+fn terminal_hosts(look: &OrcaLook) -> Vec<TerminalHostProc> {
+    let Ok(entries) = std::fs::read_dir(look.proc_root) else { return Vec::new() };
+    let mut pids: Vec<u32> = entries.flatten().filter_map(|e| e.file_name().to_str()?.parse().ok()).collect();
+    pids.sort_unstable();
+    let mut out = Vec::new();
+    for pid in pids {
+        let comm = small(&look.proc_root.join(pid.to_string()).join("comm"), STAT_MAX).unwrap_or_default();
+        if !comm.trim().to_ascii_lowercase().starts_with("orca-terminal-h") || !owned_by(look.proc_root, pid, look.uid) {
+            continue;
+        }
+        let exe = std::fs::read_link(look.proc_root.join(pid.to_string()).join("exe")).ok().map(|p| p.to_string_lossy().into_owned());
+        let nonce = small(&look.proc_root.join(pid.to_string()).join("cgroup"), STAT_MAX)
+            .ok()
+            .and_then(|cg| extract_scope_nonce(&cg, "orca-terminal-host-"));
+        out.push(TerminalHostProc { pid, exe, nonce, started: started(look.proc_root, pid) });
+    }
+    out
+}
+
+fn cmp_daemon_newest(a: &Value, b: &Value) -> std::cmp::Ordering {
+    let va = a.get("version").and_then(Value::as_str).and_then(semver);
+    let vb = b.get("version").and_then(Value::as_str).and_then(semver);
+    va.cmp(&vb).then_with(|| {
+        let sa = a.get("started").and_then(Value::as_f64).unwrap_or(0.0);
+        let sb = b.get("started").and_then(Value::as_f64).unwrap_or(0.0);
+        sa.total_cmp(&sb)
+    })
+}
+
+/// Detect seats still running on an older Orca daemon or older `orca-terminal-host` binary path,
+/// naming each seat, its old daemon/host, `since` timestamp, age, and whether it is overdue past `overdue_days`.
+pub fn read_old_daemon_seats(look: &OrcaLook, seats: &[(String, u32)], now: f64, overdue_days: u64) -> Value {
+    let orca = read_orca(look);
+    let parts = orca.get("parts").and_then(Value::as_array).cloned().unwrap_or_default();
+    let daemon_list: Vec<Value> = parts.iter().filter(|p| p.get("role").and_then(Value::as_str) == Some("daemon")).cloned().collect();
+    let gui_part = parts.iter().find(|p| p.get("role").and_then(Value::as_str) == Some("gui")).cloned();
+    let hosts = terminal_hosts(look);
+
+    let newest_daemon = daemon_list.iter().max_by(|a, b| cmp_daemon_newest(a, b)).cloned();
+    let newest_host = hosts.iter().max_by(|a, b| {
+        a.started.unwrap_or(0.0).total_cmp(&b.started.unwrap_or(0.0)).then_with(|| a.pid.cmp(&b.pid))
+    }).cloned();
+
+    // Current version/start bar across running daemons and GUI.
+    let (current_version, current_started) = {
+        let mut best_v = newest_daemon.as_ref().and_then(|d| d.get("version").and_then(Value::as_str)).map(str::to_owned);
+        let mut best_s = newest_daemon.as_ref().and_then(|d| d.get("started").and_then(Value::as_f64));
+        if let Some(g) = &gui_part {
+            if let Some(gv) = g.get("version").and_then(Value::as_str) {
+                let gv_key = semver(gv);
+                let bv_key = best_v.as_deref().and_then(semver);
+                if gv_key > bv_key {
+                    best_v = Some(gv.to_owned());
+                    best_s = g.get("started").and_then(Value::as_f64).or(best_s);
+                }
+            }
+        }
+        (best_v, best_s)
+    };
+    let current_exe = newest_daemon
+        .as_ref()
+        .and_then(|d| d.get("exe").and_then(Value::as_str))
+        .or_else(|| newest_host.as_ref().and_then(|h| h.exe.as_deref()))
+        .map(str::to_owned);
+
+    let mut rows = Vec::new();
+    let overdue_s = overdue_days as f64 * 86_400.0;
+    for (seat, seat_pid) in seats {
+        if *seat_pid == 0 {
+            continue;
+        }
+        let cg = small(&look.proc_root.join(seat_pid.to_string()).join("cgroup"), STAT_MAX).unwrap_or_default();
+        let cg_dnonce = extract_seat_daemon_nonce(&cg);
+        let cg_hnonce = extract_seat_host_nonce(&cg);
+
+        // Collect ancestor PIDs (bounded) for PPID fallback when cgroups lack Orca nonce names.
+        let mut ancestors = Vec::new();
+        let mut cur = *seat_pid;
+        for _ in 0..16 {
+            let Some(p) = ppid_of(look.proc_root, cur) else { break };
+            if p <= 1 || p == cur || ancestors.contains(&p) {
+                break;
+            }
+            ancestors.push(p);
+            cur = p;
+        }
+
+        let matched_daemon = daemon_list.iter().find(|d| {
+            let dpid = d.get("pid").and_then(Value::as_u64).and_then(|p| u32::try_from(p).ok());
+            let dnonce = d.get("nonce").and_then(Value::as_str);
+            cg_dnonce.as_deref().is_some_and(|n| dnonce == Some(n))
+                || dpid.is_some_and(|p| ancestors.contains(&p))
+        });
+        let matched_host = hosts.iter().find(|h| {
+            cg_hnonce.as_deref().is_some_and(|n| h.nonce.as_deref() == Some(n))
+                || ancestors.contains(&h.pid)
+        });
+
+        let daemon_old = match (matched_daemon, &current_version, &newest_daemon) {
+            (Some(d), Some(cv), _) if d.get("version").and_then(Value::as_str).is_some_and(|dv| semver(dv) < semver(cv)) => true,
+            (Some(d), _, Some(nd)) if d.get("pid") != nd.get("pid") && d.get("exe").and_then(Value::as_str) != nd.get("exe").and_then(Value::as_str) => true,
+            _ => false,
+        };
+        let host_old = matches!((matched_host, &newest_host), (Some(h), Some(nh)) if h.pid != nh.pid && h.exe != nh.exe);
+        if !daemon_old && !host_old {
+            continue;
+        }
+
+        let since = current_started
+            .or_else(|| newest_host.as_ref().and_then(|h| h.started))
+            .or_else(|| matched_daemon.and_then(|d| d.get("started").and_then(Value::as_f64)))
+            .or_else(|| matched_host.and_then(|h| h.started))
+            .or_else(|| started(look.proc_root, *seat_pid))
+            .unwrap_or(now);
+        let age_s = (now - since).max(0.0);
+        let overdue = age_s >= overdue_s;
+        let since_iso = fleetd_infra::time::epoch_ts(since.round() as i64);
+
+        rows.push(json!({
+            "seat": seat,
+            "pid": seat_pid,
+            "daemon_pid": matched_daemon.and_then(|d| d.get("pid").and_then(Value::as_u64)),
+            "daemon_version": matched_daemon.and_then(|d| d.get("version").and_then(Value::as_str)),
+            "daemon_exe": matched_daemon.and_then(|d| d.get("exe").and_then(Value::as_str)),
+            "host_pid": matched_host.map(|h| h.pid),
+            "host_exe": matched_host.and_then(|h| h.exe.as_deref()),
+            "current_version": current_version,
+            "current_exe": current_exe,
+            "since": since,
+            "since_iso": since_iso,
+            "age_s": age_s,
+            "overdue": overdue,
+        }));
+    }
+
+    rows.sort_by(|a, b| {
+        a.get("seat").and_then(Value::as_str).cmp(&b.get("seat").and_then(Value::as_str))
+    });
+
+    // Daemons whose recorded `startedAtMs` (`daemon-vNN.pid`) drifts > 1,500 ms from kernel `btime + start_ticks`
+    // cannot be handed over by a newer Orca and stay stuck from their first minute.
+    let mut drifted_daemons: Vec<Value> = daemon_list
+        .iter()
+        .filter(|d| d.get("start_drift_stuck").and_then(Value::as_bool) == Some(true))
+        .map(|d| {
+            json!({
+                "pid": d.get("pid").and_then(Value::as_u64),
+                "version": d.get("version").and_then(Value::as_str),
+                "exe": d.get("exe").and_then(Value::as_str),
+                "pid_record": d.get("pid_record").and_then(Value::as_str),
+                "started_at_ms": d.get("started_at_ms").and_then(Value::as_f64),
+                "kernel_start_ms": d.get("kernel_start_ms").and_then(Value::as_f64),
+                "drift_ms": d.get("start_drift_ms").and_then(Value::as_u64),
+                "limit_ms": START_DRIFT_LIMIT_MS,
+            })
+        })
+        .collect();
+    drifted_daemons.sort_by_key(|d| d.get("pid").and_then(Value::as_u64).unwrap_or(0));
+
+    let count = rows.len();
+    let overdue_count = rows.iter().filter(|r| r.get("overdue").and_then(Value::as_bool) == Some(true)).count();
+    let drifted_count = drifted_daemons.len();
+    let status = if overdue_count > 0 {
+        "overdue"
+    } else if drifted_count > 0 {
+        "drifted"
+    } else if count > 0 {
+        "stale"
+    } else {
+        "ok"
+    };
+    let seat_line = if count == 0 {
+        "0 seats on an old Orca daemon".to_owned()
+    } else {
+        let summary: Vec<String> = rows.iter().map(|r| {
+            let seat = r.get("seat").and_then(Value::as_str).unwrap_or("?");
+            let dver = r.get("daemon_version").and_then(Value::as_str).unwrap_or("unknown");
+            let dpid = r.get("daemon_pid").and_then(Value::as_u64).or_else(|| r.get("host_pid").and_then(Value::as_u64)).unwrap_or(0);
+            let dexe = r.get("daemon_exe").and_then(Value::as_str).or_else(|| r.get("host_exe").and_then(Value::as_str)).unwrap_or("unknown");
+            let since_iso = r.get("since_iso").and_then(Value::as_str).unwrap_or("unknown");
+            let hours = r.get("age_s").and_then(Value::as_f64).unwrap_or(0.0) / 3600.0;
+            let tag = if r.get("overdue").and_then(Value::as_bool) == Some(true) { ", OVERDUE" } else { "" };
+            format!("{seat} (daemon {dver} pid {dpid} {dexe}, since {since_iso}, {hours:.1}h{tag})")
+        }).collect();
+        let noun = if count == 1 { "seat" } else { "seats" };
+        format!("{count} {noun} on an old Orca daemon: {}", summary.join("; "))
+    };
+    let line = if drifted_count == 0 {
+        seat_line
+    } else {
+        let ds: Vec<String> = drifted_daemons.iter().map(|d| {
+            let ver = d.get("version").and_then(Value::as_str).unwrap_or("unknown");
+            let pid = d.get("pid").and_then(Value::as_u64).unwrap_or(0);
+            let drift = d.get("drift_ms").and_then(Value::as_u64).unwrap_or(0);
+            format!("daemon {ver} pid {pid} drifted {drift} ms (limit {START_DRIFT_LIMIT_MS} ms)")
+        }).collect();
+        let noun = if drifted_count == 1 { "daemon" } else { "daemons" };
+        format!("{seat_line}; {drifted_count} {noun} cannot hand over (startedAtMs drift > {START_DRIFT_LIMIT_MS} ms): {}", ds.join("; "))
+    };
+
+    json!({
+        "status": status,
+        "count": count,
+        "overdue_count": overdue_count,
+        "overdue_days": overdue_days,
+        "drifted_count": drifted_count,
+        "current_version": current_version,
+        "current_exe": current_exe,
+        "line": line,
+        "seats": rows,
+        "drifted_daemons": drifted_daemons,
+    })
 }
 
 /// One look at Orca: `{"parts": [...], "bar", "bar_from", "since", "notes": [...]}`.

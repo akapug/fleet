@@ -2,12 +2,6 @@
 //! reader and writer. The prompt-time writer (fleetd-hooks `settle::ownerwords`), the hook readers (`facts::ownerwords`,
 //! `settle::directives`, `settle::ownerask`) and duty 9's `fleet chat ack <owner-directive|rel-id> done|reopen|slug`
 //! (fleetd-chat `ackop`) all call [`record_path`], so a directive the writer records is one the ack can close.
-//!
-//! `global` is THE FLEET GLOBAL DIR (`<fleet home>/_global`, gen3 `ownerwords.record_path()`'s `{global}`), never a
-//! front's state root: under the routed default duty 9's `ChatStore::global_dir` is `<global>/fleetd-front`, and the
-//! ack resolved there (12-11, row a682e70b9587: "the owner's record .../_global/fleetd-front/.state/owner-words.jsonl
-//! does not read") while the writer kept `<global>/.state/owner-words.jsonl`. A chat caller passes
-//! `ChatStore::settings_root()`, the estate dir the front binds (as `ChatStore::journal_dir` does).
 
 use std::path::{Path, PathBuf};
 
@@ -36,24 +30,18 @@ fn beside(record: &Path, suffix: &str) -> PathBuf {
     PathBuf::from(format!("{}.{suffix}.jsonl", s.strip_suffix(".jsonl").unwrap_or(&s)))
 }
 
-/// gen3 `directives.acts_path(record)`: owner-words.jsonl -> owner-words.directives.jsonl, beside it (binds, relays,
-/// closes, reopens and slugs).
 pub fn acts_path(record: &Path) -> PathBuf {
     beside(record, "directives")
 }
 
-/// gen3 `ownerwords.withdrawn_path(record)`: owner-words.jsonl -> owner-words.withdrawn.jsonl, beside it.
 pub fn withdrawn_path(record: &Path) -> PathBuf {
     beside(record, "withdrawn")
 }
 
-/// The one owner prompt behind a record row: its session, its stamp and its words. Claude Code writes a typed prompt into
-/// the transcript again under a new uuid (same `promptId`, same timestamp) after a compaction, so a row's id names a
-/// transcript record, not a prompt: 241 of the 7776 prompts in the 12-12 record were held twice, each once with its seat
-/// (the prompt-time writer) and once without (the backfill reading the re-written copy), e.g. 5a8f337a-7c8a and
-/// a59193fa-1405. Two rows with one key are one directive: the backfill mints no second row for a key the record holds,
-/// and the directive reader counts a close of either as a close of both. `None` when the row names no session or stamp,
-/// where no two rows can be proven one prompt.
+/// The one owner prompt behind a record row: its session, its stamp and its words. Two rows with one key are one
+/// directive: the backfill mints no second row for a key the record holds, and the directive reader counts a close
+/// of either as a close of both. `None` when the row names no session or stamp, where no two rows can be proven one
+/// prompt.
 pub fn twin_key(session: Option<&str>, at: &str, words: &str) -> Option<String> {
     let session = session.filter(|s| !s.is_empty())?;
     (!at.is_empty()).then(|| format!("{session}\u{0}{at}\u{0}{words}"))

@@ -1,16 +1,4 @@
 //! Bounded background probes for `NodeRecord` and the `JobEngine` quarantine map.
-//!
-//! `LocalHostProber` reads the scheduler's own /proc and cgroup sensors; it never
-//! uses those readings for a remote node. A configured remote probe (the node runner's
-//! ssh PROBE_SH: boot id, /proc/loadavg, then tagged lines) stamps the node's observed row,
-//! as gen3's read_nodes did: UP with its boot id, load, MemAvailable, CPU PSI and the I/O and
-//! memory stall PSI (gen3 `_stall_psi`, under `placement.stall_psi_scope`), or NO_ANSWER /
-//! UNREACHABLE with the reason, plus installed Rust target evidence. The stall PSI feeds the
-//! stall bar (`placement.admit_io_pressure_max_pct`) as a local reading does. It never stamps
-//! `measured_at_ms` and never changes quarantine: placement's measured idle gate reads only a
-//! measured idle, which the remote probe does not take. 12-09 20:04Z: without the remote probe,
-//! every remote node of the hub cutover read "fabd: no completed node probe" 40 s after serve,
-//! and the cutover rolled back; 12-11 03:45Z: without its stall PSI, one node took jobs at io full 89.5 %.
 
 use crate::engine::JobEngine;
 use crate::node_runner::{NodeRunner, RUST_TARGET_SH, SshOutput};
@@ -150,12 +138,14 @@ pub fn read_io_pressure_full_pct(proc_root: &Path) -> Option<f64> { read_psi_ful
 pub fn read_memory_pressure_full_pct(proc_root: &Path) -> Option<f64> { read_psi_full_avg60(&proc_root.join("pressure").join("memory")) }
 
 /// How the probe reads a node's stall: placement.stall_psi_scope ("fab", or empty: fab's own slices; "node": node-wide)
-/// and, under fab, placement.host_io_pressure_max_pct, the higher bar past which the host's own I/O stall counts.
+/// and, under fab, placement.host_io_pressure_max_pct: 0 (shipped) lets a readable fab slice decide; above 0, the bar
+/// past which the host's own I/O stall counts over it.
 #[derive(Clone, Debug, PartialEq)]
 pub struct StallScope { pub scope: String, pub host_io_bar: f64 }
 
-/// The shipped placement.host_io_pressure_max_pct.
-pub const DEFAULT_HOST_IO_BAR: f64 = 25.0;
+/// The shipped placement.host_io_pressure_max_pct: off. PSI names no device, so a host-wide stall past a bar fenced
+/// fab work off disks it never touches.
+pub const DEFAULT_HOST_IO_BAR: f64 = 0.0;
 
 impl StallScope {
     pub fn of(cfg: &FabConfig) -> Self {
@@ -187,14 +177,14 @@ pub fn read_stall_psi(paths: &SensorPaths, stall: impl Into<StallScope>) -> (Opt
     (host.0, host.1, Some("node".to_owned()))
 }
 
-/// Under scope fab, fab's own figure (`own`, without an attempt stalling alone), unless the host's own I/O full avg60 is
-/// past placement.host_io_pressure_max_pct: then the node reads stalled at the host's figure (source "host"). Live 12-14:
-/// the staging host's fab slice read I/O 4.1 % while its host read 24-30 % hosting the staging resident, and fabd placed five ordinary
-/// TESTs there; host-wide at the slice bar (scope node, 15:30Z) benched the fastest node, whose writeback read 12-17 % beside one fab
-/// job, and the queue went 7 -> 21 in 6 min. So the host counts only past its own, higher bar.
+/// Under scope fab, fab's own figure (`own`, without an attempt stalling alone), unless the host's own I/O full
+/// avg60 is past placement.host_io_pressure_max_pct: then the node reads stalled at the host's figure (source
+/// "host").
 fn scoped_stall(stall: &StallScope, own: (Option<f64>, Option<f64>), host: (Option<f64>, Option<f64>)) -> (Option<f64>, Option<f64>, Option<String>) {
     match host.0.filter(|h| stall.host_io_bar > 0.0 && h.is_finite() && *h > stall.host_io_bar && own.0.is_none_or(|o| *h > o)) {
         Some(h) => (Some(h), own.1, Some("host".to_owned())),
+        // Without slice I/O, use node I/O even with the override off; keep slice memory.
+        None if own.0.is_none() && host.0.is_some() => (host.0, own.1, Some("node".to_owned())),
         None => (own.0, own.1, Some("fab".to_owned())),
     }
 }
@@ -212,13 +202,11 @@ fn read_attempt_psi(dir: &Path, file: &str) -> Vec<f64> {
     out
 }
 
-/// The stall a new job would feel in fab's slice, judged without the attempts stalling alone (wave 3, the fastest node 12-14 13:01Z:
-/// one attempt at 53 % memory full stall raised its slice to 38 %, past placement.admit_io_pressure_max_pct 10, and fenced
-/// the whole node for 46 min while the host had 77 GB free). An attempt whose own full avg60 reads at or past its slice's
-/// is the stall (its own business: the yield round's, or its limits'); when at least one sibling reads under it, the node
-/// is judged by its calmest view that still sees real pressure: the busiest calm sibling, or the host-wide figure if
-/// higher, never more than the slice read. With no attempt figures, none stalling, or every attempt stalling (a disk
-/// collapse), the slice's figure stands as before.
+/// The stall a new job would feel in fab's slice, judged without the attempts stalling alone. An attempt whose own
+/// full avg60 reads at or past its slice's is the stall (its own business: the yield round's, or its limits'); when
+/// at least one sibling reads under it, the node is judged by its calmest view that still sees real pressure: the
+/// busiest calm sibling, or the host-wide figure if higher, never more than the slice read. With no attempt
+/// figures, none stalling, or every attempt stalling (a disk collapse), the slice's figure stands as before.
 pub fn exclude_self_stall(slice: Option<f64>, attempts: &[f64], host: Option<f64>) -> Option<f64> {
     let s = slice?;
     let (stalling, calm): (Vec<f64>, Vec<f64>) = attempts.iter().copied().filter(|a| a.is_finite()).partition(|a| *a >= s);
@@ -458,9 +446,6 @@ pub enum ProbeOutcome {
     Skipped,
 }
 
-/// What a remote node's probe answered: its boot id, /proc/loadavg, optional MemAvailable (gen3 executors.py
-/// `_read_node`'s first lines) less what memory nodes without CPUs hold of it (node_runner `mem_avail_sh`), CPU PSI some avg10, and the I/O and memory full avg60 stall PSI with whose they are
-/// (`remote_stall_psi`). An unread figure is `None`.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct RemoteAnswer {
     pub boot_id: String,
@@ -473,6 +458,8 @@ pub struct RemoteAnswer {
     pub slot_now_bytes: BTreeMap<String, u64>,
     /// `hot_io`: cumulative writes and busy time on the hot filesystem's block device.
     pub hot_io: Option<crate::write_rate::DeviceSample>,
+    /// Explicit tmpfs observation, not inferred from a missing block sample.
+    pub hot_io_memory: bool,
     /// `cpu_idle_pct`: the node's idle percent over the probe's one-second /proc/stat window, `None` unread.
     pub cpu_idle_pct: Option<f64>,
     pub at_ms: u64,
@@ -487,10 +474,6 @@ pub struct RemoteAnswer {
     pub browsers: Option<Vec<String>>,
 }
 
-/// gen3 executors.py `_compute_usage` over the probe's `compute` lines: `{user, docker, total}`, each `{cpu_usec,
-/// memory_bytes}`. A tree read `-`, or a label missing or repeated, is unknown (null), never 0; `total` is the sum only
-/// when both trees read. These are cumulative counters, read as accounting (node-history differences two passes into
-/// the cores fab's jobs used), never as a core claim. `None` when the answer has no `compute` line at all.
 pub fn compute_usage(lines: &[&str]) -> Option<Value> {
     let rows: Vec<Vec<&str>> = lines.iter().map(|l| l.split_whitespace().collect::<Vec<_>>()).filter(|w| w.first() == Some(&"compute")).collect();
     if rows.is_empty() { return None; }
@@ -523,7 +506,6 @@ fn slot_now_lines(lines: &[&str]) -> BTreeMap<String, u64> {
     out
 }
 
-/// The words after `tag` on the one line that carries it; a duplicated tag is unknown (gen3 `_pressure`).
 fn tagged<'a>(lines: &[&'a str], tag: &str) -> Option<Vec<&'a str>> {
     let mut rows = lines.iter().filter_map(|l| l.strip_prefix(tag).and_then(|rest| rest.strip_prefix(' ')));
     let row = rows.next()?;
@@ -569,8 +551,6 @@ fn tagged_pct(lines: &[&str], tag: &str) -> Option<f64> {
     match tagged(lines, tag)?.as_slice() { [w] => psi_pct(w), _ => None }
 }
 
-/// The highest of a fab_*_psi line's per-slice figures (gen3 `_own_pressure`): "-" is a slice unread, a line with
-/// none read or one malformed is unknown.
 fn own_pct(lines: &[&str], tag: &str) -> Option<f64> {
     let read: Vec<&str> = tagged(lines, tag)?.into_iter().filter(|w| *w != "-").collect();
     if read.is_empty() { return None; }
@@ -584,9 +564,6 @@ fn attempt_pcts(lines: &[&str], tag: &str) -> Vec<f64> {
     words.into_iter().filter(|w| *w != "-").map(psi_pct).collect::<Option<Vec<f64>>>().unwrap_or_default()
 }
 
-/// gen3 `_stall_psi` over a remote answer's lines, the rule `read_stall_psi` keeps locally: scope "fab" (any but
-/// "node") reads the stall fab's own slices feel when either figure is read, without the attempts stalling alone
-/// (exclude_self_stall over the fab_att_* lines); otherwise node-wide /proc/pressure. A probe that read neither says no source.
 pub fn remote_stall_psi(lines: &[&str], stall: impl Into<StallScope>) -> (Option<f64>, Option<f64>, Option<String>) {
     let stall = stall.into();
     let (io, mem) = (tagged_pct(lines, "io_psi_full_avg60"), tagged_pct(lines, "mem_psi_full_avg60"));
@@ -602,8 +579,6 @@ pub fn remote_stall_psi(lines: &[&str], stall: impl Into<StallScope>) -> (Option
     (io, mem, source)
 }
 
-/// Gen3 `BROWSERS_SH` (`fabd/executors.py:1430-1439`) folder-name rule: `<engine>-<build>` using lowercase ASCII,
-/// digits, `_`, `-`, starting with an alphanumeric (satisfying `requirements::literal`) and containing `-<digit>`.
 fn valid_browser_build_name(name: &str) -> bool {
     !name.is_empty()
         && name.len() <= 128
@@ -612,8 +587,6 @@ fn valid_browser_build_name(name: &str) -> bool {
         && name.as_bytes().windows(2).any(|w| w[0] == b'-' && w[1].is_ascii_digit())
 }
 
-/// Parse the remote probe's `browsers` line (`gen3 executors.py:5874-5877`): `["-"]` or empty list -> `Some(vec![])`,
-/// absent or duplicated -> `None`, else sorted deduplicated `<engine>-<build>` names.
 fn parse_browsers(lines: &[&str]) -> Option<Vec<String>> {
     let mut rows = lines.iter().filter(|l| **l == "browsers" || l.starts_with("browsers "));
     let row = *rows.next()?;
@@ -677,6 +650,8 @@ pub fn remote_outcome(reply: Option<&Result<SshOutput, FabError>>, elapsed_ms: u
             let (io_pressure_full_pct, memory_pressure_full_pct, stall_source) = remote_stall_psi(&tags, &stall);
             ProbeOutcome::Answered(RemoteAnswer {
                 boot_id: boot.to_owned(), load_1m, mem_avail_bytes, hot_disk_bytes, slot_now_bytes: slot_now_lines(&tags), hot_io: hot_io(&tags, boot),
+                hot_io_memory: matches!(tagged(&tags, "hot_io_memory").as_deref(), Some(["1"]))
+                    && !tags.iter().any(|line| line.starts_with("hot_io ")),
                 cpu_idle_pct: tagged_pct(&tags, "cpu_idle_pct"), at_ms: now_ms(),
                 cpu_pressure_some_pct: tagged_pct(&tags, "cpu_psi_some_avg10"),
                 io_pressure_full_pct, memory_pressure_full_pct, stall_source,
@@ -807,7 +782,6 @@ pub(crate) const COMPUTE_USAGE_KEY: &str = "compute_usage";
 pub(crate) const DISK_UNREAD_KEY: &str = "disk_unread";
 /// A node record's leased warm slots as its last answered probe read them, beside the hot disk it read (`SlotNow`).
 pub(crate) const SLOT_NOW_KEY: &str = "slot_now";
-/// A node record's Playwright browser builds as its last probe read them (`node.browsers_dir`, gen3 `BROWSERS_SH`).
 pub(crate) const BROWSERS_KEY: &str = "browsers";
 
 /// Each running attempt's leased warm slot as one probe answer read it (`slot_now_kb`), in the same script and after
@@ -833,8 +807,6 @@ pub(crate) fn boot_id_of(node: &NodeRecord) -> Option<String> {
     node.extra.get("boot_id").and_then(Value::as_str).filter(|s| !s.is_empty()).map(str::to_owned)
 }
 
-/// gen3 engine.py _bind_node: an answer from another boot rebinds the node to it and raises the fence; the first boot
-/// binds at fence 1. An answer that names no boot changes nothing.
 fn bind_boot(node: &mut NodeRecord, boot: &str) {
     let bound = boot_id_of(node);
     if boot.is_empty() || bound.as_deref() == Some(boot) { return; }
@@ -845,6 +817,11 @@ fn bind_boot(node: &mut NodeRecord, boot: &str) {
 }
 
 pub fn apply_probe_outcome(node: &mut NodeRecord, outcome: &ProbeOutcome) {
+    if matches!(outcome, ProbeOutcome::Answered(a) if a.hot_io_memory && a.hot_io.is_none()) {
+        node.extra.insert("hot_io_memory".into(), json!(true));
+    } else if !matches!(outcome, ProbeOutcome::Skipped) {
+        node.extra.remove("hot_io_memory");
+    }
     match outcome {
         ProbeOutcome::Skipped => {}
         ProbeOutcome::Measured(reading) => {
@@ -910,8 +887,6 @@ pub fn apply_probe_outcome(node: &mut NodeRecord, outcome: &ProbeOutcome) {
             node.io_pressure_full_pct = answer.io_pressure_full_pct;
             node.memory_pressure_full_pct = answer.memory_pressure_full_pct;
             node.stall_source = answer.stall_source.clone();
-            // fab's own CPU and memory counters as this answer read them (gen3 COMPUTE_SH), with the answer's sampled_at;
-            // node.list adds the builders' boot id and moment. An answer without them leaves none, never the last one.
             match &answer.compute_usage {
                 Some(cu) => { node.extra.insert(COMPUTE_USAGE_KEY.to_owned(), cu.clone()); }
                 None => { node.extra.remove(COMPUTE_USAGE_KEY); }
@@ -948,6 +923,13 @@ pub fn apply_probe_outcome(node: &mut NodeRecord, outcome: &ProbeOutcome) {
     }
 }
 
+/// The node's last probe failed outright (UNREACHABLE: ssh refused or found no route, or the probe exited nonzero). A
+/// probe that only ran out of time (NO_ANSWER) is no such evidence: a busy node or a sweep's shared deadline reads so
+/// too. A node never probed, or whose probe was skipped, says nothing.
+pub fn unreachable(node: &NodeRecord) -> bool {
+    node.extra.get("probe_state").and_then(Value::as_str) == Some("UNREACHABLE")
+}
+
 /// A probe that did not answer leaves no stall reading: a stale calm figure would let placement refuse a stalled
 /// node "while another reads calm" when that other node is down.
 fn forget_stall(node: &mut NodeRecord) {
@@ -960,7 +942,6 @@ fn forget_stall(node: &mut NodeRecord) {
 // Bounded background probe runner (outside plan_placement / dispatch tick)
 // ---------------------------------------------------------------------------
 
-/// Default max concurrent probe workers per runner (`cfb3363593f3`: `max_workers=32`).
 pub const DEFAULT_PROBE_POOL_WORKERS: usize = 32;
 
 type ProbeTask = Box<dyn FnOnce() + Send + 'static>;
@@ -973,8 +954,6 @@ struct PoolInner {
     max_workers: usize,
 }
 
-/// Bounded reusable worker pool shared per runner (`cfb3363593f3`), lazily spawning up to
-/// `max_workers` threads on submit and retiring cleanly on shutdown without per-placement churn.
 pub struct ProbePool {
     inner: Arc<(Mutex<PoolInner>, Condvar)>,
     handles: Mutex<Vec<JoinHandle<()>>>,
@@ -1729,7 +1708,7 @@ mod remote_probe_tests {
     }
 
     #[test]
-    fn remote_stall_psi_reads_fab_slices_first_then_node_wide_as_gen3_did() {
+    fn remote_stall_psi_reads_fab_slices_first_then_node_wide_as_prior_did() {
         let lines = |s: &'static str| s.lines().collect::<Vec<&str>>();
         let both = lines("io_psi_full_avg60 1.00\nmem_psi_full_avg60 2.00\nfab_io_psi_full_avg60 93.79 0.00\nfab_mem_psi_full_avg60 0.00 -\n");
         assert_eq!(remote_stall_psi(&both, "fab"), (Some(93.79), Some(0.0), Some("fab".to_owned())), "the highest fab slice; '-' unread");
@@ -1843,9 +1822,11 @@ mod remote_probe_tests {
         fs::write(nested.join("io.pressure"), psi("84.00", "83.79")).unwrap();
         let nested_out = run("fab-build-heavy.slice");
         let tags: Vec<&str> = nested_out.lines().skip(2).collect();
-        let gen3 = StallScope { scope: "fab".into(), host_io_bar: 0.0 };
-        assert_eq!(remote_stall_psi(&tags, &gen3), (Some(83.79), None, Some("fab".to_owned())));
-        assert_eq!(remote_stall_psi(&tags, "fab"), (Some(89.5), None, Some("host".to_owned())), "the host's 89.5 is past its bar 25 and above the slice");
+        let prior = StallScope { scope: "fab".into(), host_io_bar: 0.0 };
+        assert_eq!(remote_stall_psi(&tags, &prior), (Some(83.79), None, Some("fab".to_owned())));
+        assert_eq!(remote_stall_psi(&tags, "fab"), (Some(83.79), None, Some("fab".to_owned())), "the shipped host bar is off: the slice decides");
+        let bar25 = StallScope { scope: "fab".into(), host_io_bar: 25.0 };
+        assert_eq!(remote_stall_psi(&tags, &bar25), (Some(89.5), None, Some("host".to_owned())), "the host's 89.5 is past a bar of 25 and above the slice");
         let invalid = run("../fab.slice");
         let tags: Vec<&str> = invalid.lines().skip(2).collect();
         assert_eq!(remote_stall_psi(&tags, "fab"), (Some(89.5), Some(0.0), Some("node".to_owned())));
@@ -1859,10 +1840,11 @@ mod remote_probe_tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
-    /// Wave 3 (the fastest node 12-14 13:01Z): one attempt at 53 % memory full stall, with no cgroup limit, raised fab's slice to 38 %,
-    /// past placement.admit_io_pressure_max_pct 10, and fenced the whole node for 46 min while the host had 77 GB free. PROBE_SH
-    /// now reads each fab-att scope's own figure beside its slice's, and the slice is judged without the attempt stalling
-    /// alone: calm siblings and a calm host admit; real host-wide pressure, or every attempt stalling, still refuses.
+    /// Wave 3: one attempt at 53 % memory full stall, with no cgroup limit, raised fab's slice to 38 %, past
+    /// placement.admit_io_pressure_max_pct 10, and fenced the whole node for 46 min while the host had 77 GB free.
+    /// PROBE_SH now reads each fab-att scope's own figure beside its slice's, and the slice is judged without the
+    /// attempt stalling alone: calm siblings and a calm host admit; real host-wide pressure, or every attempt stalling,
+    /// still refuses.
     #[test]
     fn an_attempt_stalling_alone_does_not_fence_its_node() {
         let dir = std::env::temp_dir().join(format!("fleetd-probe-att-{}-{}", std::process::id(), now_ms()));
@@ -1918,23 +1900,75 @@ mod remote_probe_tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
-    /// Live 12-14: the staging host's fab slice read I/O full 4.13 % while its host read 23.9-30 % (the staging resident, outside fab's
-    /// slices), so fabd read it calm and placed five ordinary TESTs there; scope node at the slice bar (15:30Z) benched the fastest node,
-    /// whose host read 12-17 % from writeback beside one fab job. Under the default scope fab the host's I/O counts only past
-    /// placement.host_io_pressure_max_pct (25).
+    /// So the host's I/O counted only past placement.host_io_pressure_max_pct (25).
     #[test]
     fn a_host_io_stall_past_its_own_bar_counts_and_one_under_it_does_not() {
         let lines = |s: &'static str| s.lines().collect::<Vec<&str>>();
-        assert_eq!((crate::FabConfig::default().stall_psi_scope.as_str(), crate::FabConfig::default().host_io_pressure_max_pct), ("fab", 25.0));
+        assert_eq!((crate::FabConfig::default().stall_psi_scope.as_str(), crate::FabConfig::default().host_io_pressure_max_pct), ("fab", 0.0));
+        let bar25 = StallScope { scope: "fab".into(), host_io_bar: 25.0 };
         let stalled = lines("io_psi_full_avg60 27.00\nmem_psi_full_avg60 0.00\nfab_io_psi_full_avg60 3.00\nfab_mem_psi_full_avg60 0.00\n");
-        assert_eq!(remote_stall_psi(&stalled, "fab"), (Some(27.0), Some(0.0), Some("host".to_owned())), "host 27 past its bar 25: stalled");
+        assert_eq!(remote_stall_psi(&stalled, &bar25), (Some(27.0), Some(0.0), Some("host".to_owned())), "host 27 past a bar of 25: stalled");
         let busy = lines("io_psi_full_avg60 15.00\nmem_psi_full_avg60 0.00\nfab_io_psi_full_avg60 3.00\nfab_mem_psi_full_avg60 0.00\n");
-        assert_eq!(remote_stall_psi(&busy, "fab"), (Some(3.0), Some(0.0), Some("fab".to_owned())), "host 15 under its bar: the slice's calm 3");
-        assert_eq!(remote_stall_psi(&stalled, &StallScope { scope: "fab".into(), host_io_bar: 0.0 }).0, Some(3.0), "bar 0: off, gen3's reading");
+        assert_eq!(remote_stall_psi(&busy, &bar25), (Some(3.0), Some(0.0), Some("fab".to_owned())), "host 15 under its bar: the slice's calm 3");
+        assert_eq!(remote_stall_psi(&stalled, "fab"), (Some(3.0), Some(0.0), Some("fab".to_owned())), "the shipped bar 0: off, prior's reading");
         assert_eq!(remote_stall_psi(&busy, "node"), (Some(15.0), Some(0.0), Some("node".to_owned())), "scope node reads the host at the slice bar");
         // An attempt stalling alone is still excluded; the host bar never touches memory.
         let alone = lines("io_psi_full_avg60 0.40\nmem_psi_full_avg60 0.40\nfab_io_psi_full_avg60 0.00\nfab_mem_psi_full_avg60 38.00\nfab_att_mem_psi_full_avg60 53.00 0.00\n");
         assert_eq!(remote_stall_psi(&alone, "fab").1, Some(0.4));
+    }
+
+    #[test]
+    fn a_readable_fab_slice_decides_the_stall_not_a_host_stalled_on_a_disk_fab_never_touches() {
+        let dir = std::env::temp_dir().join(format!("fleetd-probe-coldisk-{}-{}", std::process::id(), now_ms()));
+        let (pp, cg) = (dir.join("pressure"), dir.join("cg"));
+        let uid = String::from_utf8(std::process::Command::new("id").arg("-u").output().unwrap().stdout).unwrap();
+        let slice = cg.join(format!("user.slice/user-{0}.slice/user@{0}.service/fab.slice", uid.trim()));
+        fs::create_dir_all(&pp).unwrap();
+        fs::create_dir_all(&slice).unwrap();
+        let psi = |some: &str, full: &str| format!("some avg10={some} avg60={some} avg300=0.00 total=1\nfull avg10={full} avg60={full} avg300=0.00 total=1\n");
+        fs::write(pp.join("cpu"), psi("1.00", "0.00")).unwrap();
+        fs::write(pp.join("io"), psi("88.00", "64.00")).unwrap();
+        fs::write(pp.join("memory"), psi("0.00", "0.00")).unwrap();
+        fs::write(cg.join("cgroup.controllers"), "cpu memory pids\n").unwrap();
+        fs::write(slice.join("memory.pressure"), psi("0.00", "0.00")).unwrap();
+        let run = || {
+            let out = std::process::Command::new("bash").arg("-uc").arg(format!("CS=fab.slice\n{}", crate::node_runner::PROBE_SH))
+                .env("FABD_PRESSURE_ROOT", &pp).env("FABD_CGROUP_ROOT", &cg).env("FABD_PROBE_CPU_WINDOW_S", "0").output().unwrap();
+            assert!(out.status.success(), "{out:?}");
+            String::from_utf8(out.stdout).unwrap()
+        };
+        let shipped = StallScope::of(&crate::FabConfig::default());
+        // (a) the host at 64 from a disk fab never touches, fab's slice calm at 2.49: the slice's figure.
+        fs::write(slice.join("io.pressure"), psi("2.62", "2.49")).unwrap();
+        let out = run();
+        let tags: Vec<&str> = out.lines().skip(2).collect();
+        assert!(tags.contains(&"io_psi_full_avg60 64.00"), "{out}");
+        assert_eq!(remote_stall_psi(&tags, &shipped), (Some(2.49), Some(0.0), Some("fab".to_owned())), "{out}");
+        // (b) fab's own slice stalled at 47: still stalled, by its own figure.
+        fs::write(slice.join("io.pressure"), psi("48.00", "47.00")).unwrap();
+        let out = run();
+        let tags: Vec<&str> = out.lines().skip(2).collect();
+        assert_eq!(remote_stall_psi(&tags, &shipped), (Some(47.0), Some(0.0), Some("fab".to_owned())), "{out}");
+        // (c) slice memory alone cannot stand in for missing slice I/O.
+        fs::remove_file(slice.join("io.pressure")).unwrap();
+        fs::write(slice.join("memory.pressure"), psi("3.00", "3.00")).unwrap();
+        let out = run();
+        let tags: Vec<&str> = out.lines().skip(2).collect();
+        assert!(tags.contains(&"fab_io_psi_full_avg60 -"), "{out}");
+        let paths = SensorPaths { proc_root: dir.clone(), local_cgroup_root: Some(slice.clone()), ..SensorPaths::default() };
+        let fallback = (Some(64.0), Some(3.0), Some("node".to_owned()));
+        assert_eq!(remote_stall_psi(&tags, &shipped), fallback, "{out}");
+        assert_eq!(read_stall_psi(&paths, &shipped), fallback);
+        assert_eq!(remote_stall_psi(&tags, "node"), (Some(64.0), Some(0.0), Some("node".to_owned())));
+        let bar25 = StallScope { scope: "fab".into(), host_io_bar: 25.0 };
+        assert_eq!(remote_stall_psi(&tags, &bar25), (Some(64.0), Some(3.0), Some("host".to_owned())));
+        // (d) no slice figure readable (no cgroup v2 tree): node-wide, as before.
+        fs::remove_file(cg.join("cgroup.controllers")).unwrap();
+        let out = run();
+        let tags: Vec<&str> = out.lines().skip(2).collect();
+        assert!(tags.contains(&"fab_io_psi_full_avg60 -"), "{out}");
+        assert_eq!(remote_stall_psi(&tags, &shipped), (Some(64.0), Some(0.0), Some("node".to_owned())), "{out}");
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -1948,11 +1982,6 @@ mod remote_probe_tests {
         assert_eq!(exclude_self_stall(None, &[53.0, 0.0], Some(0.4)), None);
     }
 
-    /// 12-13 (fab placement audit 2b): gen5's probe read no CPU counter, so node.list's compute_usage.total.cpu_usec was
-    /// null on every node and node-history's used-of-claimed went dark at cutover. PROBE_SH run by bash over a fixture
-    /// tree reads gen3 COMPUTE_SH's two trees (the login's fab.slice and the system docker slice), the answer sums them,
-    /// and the node record carries the figure node.list serves; a tree that is not there reads 0, no cgroup v2 tree reads
-    /// unknown, and an answer that does not reach the node drops the last figure.
     #[test]
     fn probe_sh_reads_fabs_own_cpu_counters_into_compute_usage() {
         let dir = std::env::temp_dir().join(format!("fleetd-probe-cu-{}-{}", std::process::id(), now_ms()));
@@ -2003,9 +2032,6 @@ mod remote_probe_tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
-    /// 12-13 (lead's rule on codex's read of b4fcdec5c7): the probe reads each running attempt's leased warm slot after
-    /// the free space, in one script, and the answer keeps them together (SlotNow): a free figure any other path writes
-    /// since leaves the slot reading standing beside nothing, and an answer that read no disk drops it.
     #[test]
     fn a_probe_reads_each_leased_slot_after_the_free_space_and_keeps_them_together() {
         let dir = std::env::temp_dir().join(format!("fleetd-probe-slots-{}-{}", std::process::id(), now_ms()));
@@ -2095,8 +2121,6 @@ mod remote_probe_tests {
         assert!(remote_target_inventory(&mem_only).default_targets.is_null());
     }
 
-    /// 12-12: no remote node had a measured idle (gen5's PROBE_SH read no CPU window), so claims stopped at capacity on
-    /// every one. The probe's own window is now the node's measured idle; an unread window is no reading, never the last.
     #[test]
     fn a_probes_cpu_window_is_the_remote_nodes_measured_idle_and_an_unread_one_clears_it() {
         assert!(crate::node_runner::PROBE_SH.contains("cpu_idle_pct"));
@@ -2117,9 +2141,6 @@ mod remote_probe_tests {
         assert!(!node.extra.contains_key(IDLE_WINDOW_KEY));
     }
 
-    /// 2026-12-15 09:40Z: a box that slept and woke still carried the boot id gen3's last write left, so a job placed on it
-    /// recorded a boot that was over, and its own same-generation check failed. gen3 engine.py _bind_node: an answer from a
-    /// new boot rebinds the node and raises its fence; the same boot, or an answer that names none, changes neither.
     #[test]
     fn an_answer_from_a_new_boot_rebinds_the_node_and_raises_its_fence() {
         let mut node: NodeRecord = serde_json::from_value(json!({
@@ -2135,16 +2156,14 @@ mod remote_probe_tests {
         apply_probe_outcome(&mut node, &answer("boot-after-the-wake"));
         apply_probe_outcome(&mut node, &answer(""));
         assert_eq!(bound(&node), (json!("boot-after-the-wake"), json!(4)));
-        // A node no one has bound yet takes its first boot at gen3's first fence.
         node.extra.remove("boot_id");
         node.extra.remove("fence");
         apply_probe_outcome(&mut node, &answer("boot-first"));
         assert_eq!(bound(&node), (json!("boot-first"), json!(1)));
     }
 
-    /// 12-12 05:03Z: the inventory says disk_free_gb 609 while /scratch has 86 G free. The probe's measured hot disk
-    /// is what placement reads; an answer that read none marks the disk unread (placement refuses it), and the parse
-    /// takes `hot_disk_kb SIZE AVAIL` only whole.
+    /// The probe's measured hot disk is what placement reads; an answer that read none marks the disk unread (placement
+    /// refuses it), and the parse takes `hot_disk_kb SIZE AVAIL` only whole.
     #[test]
     fn a_probes_measured_hot_disk_replaces_the_inventory_figure_and_an_unread_one_fails_closed() {
         assert!(crate::node_runner::PROBE_SH.contains("hot_disk_kb"));
@@ -2166,8 +2185,25 @@ mod remote_probe_tests {
         assert_eq!(node.extra.get(DISK_UNREAD_KEY), Some(&json!(true)), "an unread disk is unknown, never the last or static figure");
     }
 
-    /// 12-15: a box with 183 GB of RAM and a 246 GB memory node that has no CPUs (Optane) probed as 344 GB free, 246 of it
-    /// on that node. fab's jobs may use only nodes with CPUs there, so PROBE_SH run over its tree answers what those hold.
+    #[test]
+    fn hot_io_memory_is_a_positive_observation_not_an_absent_disk_sample() {
+        let mut node: NodeRecord = serde_json::from_value(json!({
+            "host": "build-b", "total_cores": 32, "status": "online", "labels": {},
+            "last_seen_ms": 1000, "disk_total_bytes": 0, "disk_used_bytes": 0, "gc_runs": 0
+        })).unwrap();
+        let probe = |tags: &str| remote_outcome(Some(&Ok(ssh_ok(&format!("boot-x\n1.0 1.0 1.0 1/1 1\n{tags}\n")))), 1, 1000, "fab");
+        let memory = probe("hot_io_memory 1");
+        for other in [probe(""), probe("hot_io_memory 0"), probe("hot_io_memory 1 extra"),
+                      probe("hot_io_memory 1\nhot_io_memory 1"), probe("hot_io_memory 1\nhot_io 8:0 1230 0 0 0 -"),
+                      ProbeOutcome::TimedOut { elapsed_ms: 1001, timeout_ms: 1000 }] {
+            apply_probe_outcome(&mut node, &memory);
+            assert_eq!(serde_json::to_value(&node).unwrap()["hot_io_memory"], true);
+            apply_probe_outcome(&mut node, &other);
+            assert!(!node.extra.contains_key("hot_io_memory"), "stale memory label after {other:?}");
+        }
+    }
+
+    /// fab's jobs may use only nodes with CPUs there, so PROBE_SH run over its tree answers what those hold.
     #[test]
     fn a_cpuless_memory_nodes_free_memory_is_not_memory_a_job_may_use() {
         let root = std::env::temp_dir().join(format!("fleetd-probe-mem-nodes-{}-{}", std::process::id(), now_ms()));

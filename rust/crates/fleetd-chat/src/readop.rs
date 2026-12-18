@@ -1,7 +1,5 @@
-//! `chat.read` and `chat.rooms`, answered as gen3 answers them: the lines `fleet chat read` prints, its notes for
-//! stderr and its exit code (fleetd/chatread/ops.py _read_answer, read_row, rooms_answer, _fit; read.py Whole.window;
-//! delivery.py receipt, remember). An empty, absent or unreadable room is a sentence, not an error.
 
+use crate::citenote::CitationNotes;
 use crate::names::recipient_matches;
 use crate::render::{
     ack_runs, cut_line, empty_room_line, field, fmt, is_row_id, run_line, whole, Budget, Index, Line, Prefix, Row,
@@ -12,11 +10,21 @@ use crate::settings::Settings;
 use crate::store::{dm_room, seat_key, slug, ChatStore, DM_PREFIX};
 use fleetd_infra::duty::Refusal;
 use serde_json::{json, Map, Value};
+
+fn append_citation_note(line: &mut Line, run: &[(usize, &Row)], cites: &mut CitationNotes) {
+    for (_, m) in run {
+        let note = cites.note(m);
+        if !note.is_empty() {
+            line.text.push_str(&note);
+            break;
+        }
+    }
+}
+
 use std::collections::HashMap;
 use std::path::Path;
 use std::time::Instant;
 
-/// Default per-call deadline for `chat.rooms` (gen3 `chat_rooms.rs::DEFAULT_DEADLINE_MS`).
 const DEFAULT_ROOMS_DEADLINE_MS: u64 = 1500;
 
 /// ops.py DM_DEFAULT_LAST and ROOM_DEFAULT_LAST.
@@ -29,9 +37,7 @@ const FRAME_MARGIN: usize = 1 << 12;
 pub struct Reader<'a> {
     pub store: &'a ChatStore,
     pub settings: &'a Settings,
-    /// The caller's enrolled seat name (gen3 `context["name"]`).
     pub seat: &'a str,
-    /// The state root the chat store's keys and registry live under (gen3 `_home.global_dir()`).
     pub root: &'a Path,
 }
 
@@ -210,15 +216,11 @@ fn a_room_type_error_is_not_an_empty_entry_and_keeps_readable_siblings() {
     assert_eq!(names, ["main"]);
 }
 
-/// Gen3 `chat_rooms.rs::rooms_deadline`: `FLEETD_CHAT_ROOMS_DEADLINE_MS` (default 1500 ms),
-/// capped by the RPC's own deadline.
 pub(crate) fn rooms_deadline(rpc_deadline: Instant) -> Instant {
     let ms = std::env::var("FLEETD_CHAT_ROOMS_DEADLINE_MS").ok().and_then(|s| s.parse::<u64>().ok()).unwrap_or(DEFAULT_ROOMS_DEADLINE_MS);
     (Instant::now() + fleetd_infra::time::safe_duration_secs(ms as f64 / 1000.0)).min(rpc_deadline)
 }
 
-/// ops.py rooms_answer / gen3 `rooms.rs::rooms_answer_with_deadline`: `fleet chat rooms`, rooms
-/// only on stdout; bounds room scanning by `deadline` and returns a warming note (`rc = 1`) on expiry.
 pub fn rooms_answer(r: &Reader, show_last: bool, deadline: Option<Instant>) -> Map<String, Value> {
     let names = match rooms(r.store, false) {
         Ok(n) => n,
@@ -253,7 +255,6 @@ pub fn rooms_answer(r: &Reader, show_last: bool, deadline: Option<Instant>) -> M
     answer(lines, notes, 0)
 }
 
-/// Python's exception class name for an OSError, as gen3's sentences print `type(exc).__name__`.
 pub fn py_exc_name(e: &std::io::Error) -> &'static str {
     use std::io::ErrorKind::*;
     match e.kind() {
@@ -378,7 +379,6 @@ fn minted_projects(root: &Path) -> std::sync::Arc<std::collections::HashMap<Stri
     }
 
     let mut out = HashMap::new();
-    // fail-open-allow: registry.json is an optional symlinked project map (gen3 parts/home.py _minted returns {} when absent or unreadable)
     let parsed = std::fs::read(&reg_path)
         .ok()
         .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok());
@@ -451,9 +451,6 @@ fn git_root(cwd: &str) -> Result<Option<std::path::PathBuf>, String> {
     Ok(None)
 }
 
-/// `read_regular` through a final link a shared checkout may carry (a `.git` pointer or its admin `gitdir` laid as a
-/// file link, as gen3's front-state links are): the link's regular target is read, and a link to no regular file is
-/// the same error `read_regular` gives.
 fn read_shared_file(path: &Path) -> std::io::Result<Vec<u8>> {
     fleetd_infra::fs::read_regular(&fleetd_infra::fs::shared_target(path)?)
 }
@@ -648,8 +645,6 @@ pub(crate) fn is_dm_sender(aliases: &std::collections::BTreeSet<String>, row: &R
     aliases.iter().any(|a| recipient_matches(from, a))
 }
 
-/// Whether `row`'s `to` names a seat whose historical alias set is `aliases` (task/13910).
-///
 /// A DM row's `to` is the recipient list the writer stamped (post.rs `dm` puts the recipient there even
 /// when the text only `@`-mentions them). A bones seat-health page is delivered to the project LEAD's lane
 /// (fleetd-seats `healthtick.rs` `deliver_key` pages the rescuer/lead, not the broken seat), so the row
@@ -849,6 +844,9 @@ pub fn read_op(
         data["lines"].as_array().map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect()).unwrap_or_default();
     let budget = r.settings.usize("fleetd.max_response_bytes").saturating_sub(FRAME_MARGIN);
     let (kept, omitted) = fit(lines, budget);
+    // A frame cut can remove bodies from any of the per-room receipts. The
+    // client cannot reconstruct those boundaries; never claim the original page.
+    if omitted > 0 { data.insert("receipts".into(), json!([])); }
     data.insert("lines".into(), json!(kept));
     data.insert("omitted".into(), json!(omitted));
     Ok(data)
@@ -874,8 +872,7 @@ pub fn fit(lines: Vec<String>, budget: usize) -> (Vec<String>, usize) {
     (lines[keep..].to_vec(), keep)
 }
 
-/// ops.py _read_answer: the read leg, past its argv. Every sentence is the one gen3 prints,
-/// enforcing canonical-room DM authorization at the actual read boundary.
+/// ops.py _read_answer: the read leg, past its argv.
 pub fn read_answer(
     r: &Reader,
     req: &Map<String, Value>,
@@ -1182,6 +1179,8 @@ pub fn read_answer(
     let full = flag(req, "full");
     let mut stop = total;
     let runs = ack_runs(&selected);
+    let cwd = std::env::current_dir().ok();
+    let mut cites = CitationNotes::new(cwd.as_deref());
     let render = |run: &[(usize, &Row)]| {
         let rendered = run_line(run, &prefix, Some(&idx), &v);
         cut_line(run, &prefix, Some(&idx), rendered, full, r.settings, &v)
@@ -1189,7 +1188,8 @@ pub fn read_answer(
     if tail_fit {
         let mut kept = Vec::new();
         for run in runs.iter().rev() {
-            let line = render(run);
+            let mut line = render(run);
+            append_citation_note(&mut line, run, &mut cites);
             if !page.admit(&line.text) {
                 break;
             }
@@ -1206,7 +1206,8 @@ pub fn read_answer(
         }
     } else {
         for run in &runs {
-            let line = render(run);
+            let mut line = render(run);
+            append_citation_note(&mut line, run, &mut cites);
             if !page.admit(&line.text) {
                 stop = run[0].0;
                 break;
@@ -1229,8 +1230,17 @@ pub fn read_answer(
         let shown: std::collections::BTreeMap<String, Line> =
             printed.iter().filter_map(|(_, m, line)| line.clone().map(|l| (field(m, "id", ""), l))).collect();
         let view = crate::pending::Pending { store: r.store, settings: r.settings };
-        let lines = view.inbox(r.seat, session, &shown, full, asked, &spell);
-        let receipts = json!([{"room": room, "receipt": receipt(&printed)}]);
+        let (lines, mut whole) = view.inbox_shown(r.seat, &shown, full, asked, &spell);
+        // Keep the cursor receipt separate from what the inbox actually displayed.
+        let mut lane = receipt(&printed);
+        lane["inbox"] = json!(true);
+        let mut receipts = vec![json!({"room":room, "receipt":lane, "whole_ids":whole.remove(&room).unwrap_or_default()})];
+        receipts.extend(whole.into_iter().map(|(room, ids)| {
+            let mut receipt = crate::delivery::exact_receipt(true);
+            receipt.insert("inbox".into(), json!(true));
+            json!({"room":room, "receipt":receipt, "whole_ids":ids})
+        }));
+        let receipts = Value::Array(receipts);
         return Ok(with(
             answer(lines, notes, 0),
             &[("total", json!(total)), ("fault", json!(fault)), ("room", json!(room)), ("receipts", receipts)],
@@ -1273,8 +1283,6 @@ pub fn read_answer(
     ))
 }
 
-/// The delivery cursor's read through the one cursor module (gen3 `_cursor_checked`): the row, proven
-/// absence, or the fault. An unreadable cursor is UNKNOWN with its reason, never read as "no cursor".
 fn cursor_checked(r: &Reader, room: &str, session: Option<&str>) -> (Option<Map<String, Value>>, Option<crate::cursor::Fault>) {
     let (row, fault) = crate::cursor::checked(r.store, room, r.seat, session, false);
     (row.and_then(|v| v.as_object().cloned()), fault)

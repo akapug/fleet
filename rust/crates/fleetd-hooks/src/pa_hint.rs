@@ -1,27 +1,10 @@
-//! The assistant tool's `pa` call a hook's answer names (store premise fix-and-build-briefs, cred-steward-seat-next DM
-//! eee543553983, 12-12): fleet seats rarely reached for the configured pa call at the moment it would help, because no
-//! refusal ever named it. Two answers name it now, each from a setting a team can change:
+//! The assistant tool's `pa` call a hook's answer names: fleet seats rarely reached for the configured pa call at the moment it would help, because no refusal ever named it.
 //!
 //! - a refusal of a hub-heavy call (`judge.pa_equivalent_rules`: hub-cost, hub-load-guard) names the pa call that does
 //!   the same job off the hub, picked by the call's program from `judge.pa_equivalents` (`SHAPE=TEXT` rows; the longest
 //!   shape that opens a command wins, and a built-in tool's row is its tool name);
 //! - a brief-lines refusal that lacks ANGLES names `classbrief.pa_angle`, an ANGLES line whose third angle is a pa call
 //!   (`angles.named` counts `pa: <call> <target>` as the angle `pa`).
-//!
-//! Both are gen5-only text appended by the composer (`hosted.rs`), never by the rules, whose texts are held to gen3's
-//! recorded answers (`tests/gen3_rule_parity.rs`).
-//!
-//! A hint leaves the habit standing: the seat reads the line and retypes `git grep` (meta DM fa071bb6, 12-14: about 29k
-//! grep / git grep / rg calls a day). So a heavy `git grep` the hub-cost rule admits (it wraps the call in its measuring
-//! trap) can run through the configured assistant grep with the same words instead
-//! ([`PaHints::grep_rewrite`], `hub_cost.rewrite_grep_to_pa`, `assistant.command`): the configured tool answers git
-//! grep's own argv shape in one process and prints exactly what `git grep` prints, and leaves any
-//! shape it does not read to `git grep` itself. The rewrite is taken only
-//! where that holds without guessing: the configured binary resolves on the caller's PATH (spelled by its whole path, so the shell
-//! runs the binary checked here), the words are git grep's shape (a short
-//! flag or a `--` (else the assistant grep reads them as its own search form) and every option is one it parses.
-//! A refusal stays a refusal: the rules after a refusing rule never ran, so no rewrite may stand in for their answers,
-//! and the grep and rg walks the hub refuses (a root outside any checkout) are not git grep's output to begin with.
 
 use serde_json::{Map, Value};
 

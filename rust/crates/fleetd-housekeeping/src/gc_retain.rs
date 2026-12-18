@@ -1,12 +1,4 @@
-//! The retention table: one row per derived stream, each with a budget, a class and a finder; the resident gc loop's
-//! `retention` step. Port of gen3 fleetd/gcretain.py (POLICIES, scan, still_victim, reap, the measures and the chat
-//! finders) with fleetd/gcmounts.py's per-mount trash, which `Trash` uses.
-//!
-//! THE LAWS ARE GEN 1'S, as gen3 keeps them. Only class `exhaust` is ever touched; `state`, `source` and `archive`
-//! rows report. A row whose finder cannot prove what it needs (liveness, the roster, /proc/locks) is an ERR row and
-//! touches nothing. An owner-bound row claims each victim's inode at the scan and re-proves it under the owner's lock
-//! before it moves it; a lock that is its own victim is opened without creating it and probed non-blocking, so a lock
-//! anybody holds is SKIPPED. A removal is a move into the trash, never an unlink.
+//! The retention table: one row per derived stream, each with a budget, a class and a finder; the resident gc loop's `retention` step.
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -29,21 +21,15 @@ pub const TOPOLOGY_LOCK: &str = ".cursor-topology.lock";
 pub const RENAME_JOURNAL: &str = ".seat-rename.json";
 pub const RETIRED_INDEX: &str = "retired-rooms.json";
 pub const SEAT_ROOM: &str = "seat:";
-/// gen3 proxyusage.LEDGER: the proxy-usage ledger under the fleet global dir.
 pub const PROXY_LEDGER: &str = "proxy-usage.jsonl";
-/// The reader's own name for the trim receipt (gen3 proxyusage.TRIM_RECEIPT).
 pub const TRIM_RECEIPT: &str = ".trim.json";
 pub const TRIM_GRAIN: u64 = 65536;
-/// gen3 ledgerfile.CHAIN_SUFFIX: the append chain beside a ledger.
 pub const CHAIN_SUFFIX: &str = ".chain";
-/// gen3 gcmounts.REGISTRY: the file under a configured trash naming each per-mount trash its movers made.
 pub const MOUNT_REGISTRY: &str = ".fleet-mount-trashes";
 
 /// A finder that could not prove what it needs; its row is an ERR row and nothing in it is touched.
 pub type Unprovable = String;
 
-/// gen3 gcloop.liveness_reader's census: the live sessions, their first 8, the live waiters' (seat key, sid8) pairs and
-/// seatless sid8s.
 #[derive(Clone, Debug, Default)]
 pub struct Live {
     pub full: BTreeSet<String>,
@@ -55,7 +41,6 @@ pub struct Live {
 pub type LivenessFn = dyn Fn() -> Result<Live, Unprovable> + Send + Sync;
 pub type RosterFn = dyn Fn() -> (Map<String, Value>, bool) + Send + Sync;
 
-/// What one scan reads (gen3 gcretain.Ctx), each read once per scan.
 pub struct Ctx<'a> {
     pub settings: &'a Settings,
     pub global_dir: PathBuf,
@@ -110,7 +95,6 @@ impl<'a> Ctx<'a> {
         self.cursors.borrow().clone().unwrap_or_default()
     }
 
-    /// gen3 Ctx.expand: `{global}`, `{fab_global}`, `{home}` and a leading `~`.
     pub fn expand(&self, raw: &str) -> PathBuf {
         let s = raw.replace("{global}", &self.global_dir.to_string_lossy())
             .replace("{fab_global}", &self.fab_global.to_string_lossy())
@@ -191,7 +175,6 @@ impl<'a> Ctx<'a> {
     }
 }
 
-/// gen3 chatread/names.py `_seat_key`, through duty 9's own.
 pub fn seat_key(seat: &str) -> String {
     fleetd_chat::store::seat_key(seat)
 }
@@ -208,7 +191,6 @@ pub fn room_key_path(chat_dir: &Path, key: &str) -> PathBuf {
     }
 }
 
-/// gen3 pk.read_json lenient: the document, or None when it does not read.
 pub fn read_json(path: &Path) -> Option<Value> {
     let f = open_regular(path).ok()?;
     serde_json::from_reader(BufReader::new(f)).ok()
@@ -226,7 +208,6 @@ pub fn listing(dir: &Path) -> Vec<String> {
     fs::read_dir(dir).map(|rd| rd.flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect()).unwrap_or_default()
 }
 
-/// gen3 _kids: the sorted children whose name `keep` takes.
 fn kids(dir: &Path, keep: impl Fn(&str) -> bool) -> Vec<PathBuf> {
     let mut names = listing(dir);
     names.sort();
@@ -237,7 +218,6 @@ fn one(path: PathBuf) -> Vec<PathBuf> {
     if path.exists() { vec![path] } else { Vec::new() }
 }
 
-/// One parsed cursor name (gen3 gcretain.Cursor).
 #[derive(Clone, Debug)]
 pub struct Cursor {
     pub room: String,
@@ -248,7 +228,6 @@ pub struct Cursor {
     pub path: PathBuf,
 }
 
-/// gen3 parse_cursor_name: a cursor's parts from its name in `dir`, or None.
 pub fn parse_cursor_name(dir: &Path, name: &str) -> Option<Cursor> {
     if name.ends_with(".lock") {
         return None;
@@ -278,7 +257,8 @@ pub fn parse_cursor_path(path: &Path) -> Option<Cursor> {
 
 /// {(dev, ino)} of every inode any process holds a lock on, or None when the table cannot be read.
 pub fn held_inodes(path: &Path) -> Option<BTreeSet<(u64, u64)>> {
-    let text = fs::read_to_string(path).ok()?;
+    let bytes = fleetd_infra::fs::read_regular(path).ok()?;
+    let text = String::from_utf8(bytes).ok()?;
     let mut held = BTreeSet::new();
     for line in text.lines() {
         for tok in line.split_whitespace() {
@@ -314,7 +294,6 @@ fn regular(path: &Path) -> bool {
     fs::symlink_metadata(path).map(|m| m.file_type().is_file()).unwrap_or(false)
 }
 
-/// gen3 _slug: [^A-Za-z0-9_-] to "-", stripped of "-", lowercased, at most 60 characters, or "default".
 pub fn slug(s: &str) -> String {
     let out: String = s.chars().map(|c| if c.is_ascii_alphanumeric() || c == '_' || c == '-' { c } else { '-' }).collect();
     let out: String = out.trim_matches('-').to_lowercase().chars().take(60).collect();
@@ -323,7 +302,6 @@ pub fn slug(s: &str) -> String {
 
 // -- the chat finders ------------------------------------------------------------------------------------------------
 
-/// One cursor's verdict (gen1 `_cursor_judge`): true when it is dead.
 fn cursor_dead(ctx: &Ctx, cur: &Cursor, live: &BTreeSet<String>, seats: &RefCell<Option<Option<BTreeSet<String>>>>) -> bool {
     let room = &cur.room;
     if ctx.room_absent(room) && ctx.retired().contains_key(room)
@@ -413,7 +391,6 @@ pub fn sessions_of(row: &Map<String, Value>) -> Vec<String> {
     out
 }
 
-/// gen3 latch_key: blake2b(value, 8 bytes) hex.
 pub fn latch_key(value: &str) -> String {
     fleetd_infra::crypto::blake2b_hex(value.as_bytes(), 8)
 }
@@ -485,7 +462,6 @@ fn sibling_locks(ctx: &Ctx) -> Result<Vec<PathBuf>, Unprovable> {
     Ok(out)
 }
 
-/// The room key a moved lock or a cursor journal serves, or None (gen1 `_room_state_key`).
 pub fn room_state_key(family: &str, name: &str) -> Option<String> {
     if family == "cursor" {
         let inner = name.strip_prefix(TXN_PREFIX)?.strip_suffix(".json")?;
@@ -523,7 +499,7 @@ pub fn orphan_lock_aged(ctx: &Ctx, path: &Path) -> bool {
     untouched(path, ctx.now, ctx.number("gcloop.orphan_lock_idle_s"))
 }
 
-/// Is this room lock or journal one of a gone room that no cursor names? (gen3 orphan_verdict)
+/// Is this room lock or journal one of a gone room that no cursor names?
 fn orphan_verdict(ctx: &Ctx, path: &Path, family: Option<&str>, named: &dyn Fn() -> BTreeSet<String>,
                   seats: &RefCell<Option<Option<BTreeSet<String>>>>, held: &RefCell<Option<BTreeSet<String>>>) -> bool {
     let fam = family.map(str::to_string).unwrap_or_else(|| {
@@ -686,7 +662,6 @@ pub fn born(path: &Path) -> f64 {
     }
 }
 
-/// gen3 human: B, KB, MB, GB.
 pub fn human(n: u64) -> String {
     let mut x = n as f64;
     for unit in ["B", "KB", "MB", "GB"] {
@@ -716,7 +691,6 @@ fn budget(ctx: &Ctx, policy: &Policy) -> Result<(&'static str, i64), String> {
     }
 }
 
-/// -> (budget words, used words, victims, bytes): gen1's three measures.
 fn measure(ctx: &Ctx, policy: &Policy, found: &[PathBuf]) -> Result<(String, String, Vec<PathBuf>, u64), String> {
     let (axis, value) = budget(ctx, policy)?;
     if axis == "size" {
@@ -767,7 +741,6 @@ fn row_ts(raw: &[u8]) -> Option<f64> {
     if ts.is_boolean() { None } else { ts.as_f64() }
 }
 
-/// gen3 proxyusage._ts_after: the ts of the first whole row at or after `offset`, or None.
 fn ts_after(f: &mut BufReader<File>, mut offset: u64) -> Option<f64> {
     f.seek(SeekFrom::Start(offset)).ok()?;
     if offset > 0 {
@@ -787,7 +760,6 @@ fn ts_after(f: &mut BufReader<File>, mut offset: u64) -> Option<f64> {
     None
 }
 
-/// gen3 proxyusage.seek_offset_stream: the bisection to within TRIM_GRAIN of the first row at or after `since`.
 fn seek_offset_stream(f: &mut BufReader<File>, size: u64, since: f64) -> u64 {
     let (mut lo, mut hi) = (0u64, size);
     while hi - lo > TRIM_GRAIN {
@@ -1045,8 +1017,73 @@ pub fn trim_proxy_usage_hooked(settings: &Settings, global: &Path, now: f64, app
             return out;
         }
     };
-    if fs::symlink_metadata(&path).is_err() {
+    let segs = match fleetd_infra::ledger_resume::segments(&path) {
+        Ok(s) => s,
+        Err(e) => {
+            out.error = Some(e.to_string());
+            out.lines.push(format!("proxy-usage trim: {e}"));
+            return out;
+        }
+    };
+    if segs.is_empty() {
         out.lines.push("proxy-usage trim: no ledger; nothing to trim".into());
+        return out;
+    }
+    let since = now - days as f64 * DAY;
+    let daily_segs: Vec<_> = segs.iter().filter_map(|s| s.day.map(|d| (d, s.path.as_path()))).collect();
+    if !daily_segs.is_empty() {
+        let fence_list = fences(settings);
+        let mut expired: Vec<(String, PathBuf)> = Vec::new();
+        for (day, seg_path) in &daily_segs {
+            if ((*day + 1) as f64) * DAY <= since {
+                expired.push((fleetd_infra::ledger_resume::format_utc_day(*day), seg_path.to_path_buf()));
+            }
+        }
+        // Once daily files exist, never rewrite the frozen legacy `proxy-usage.jsonl` (eliminating the 2.2 GB
+        // copy and inode-replacement catch-up storms): unlink it in O(1) once all its rows have aged past `since`.
+        if segs.iter().any(|s| s.day.is_none()) {
+            if let Some(said) = protected_refusal(&path, &fence_list) {
+                out.error = Some(said.clone());
+                out.lines.push(format!("proxy-usage trim: {said}"));
+                return out;
+            }
+            if let Ok(md) = fs::symlink_metadata(&path) {
+                if md.file_type().is_file() {
+                    if let Ok(cut) = trim_cutoff(&path, since) {
+                        if cut >= md.len() {
+                            expired.push(("legacy".into(), path.clone()));
+                        }
+                    }
+                }
+            }
+        }
+        if expired.is_empty() {
+            out.lines.push(skipped(&path, &format!("no daily file older than {days}d")));
+            return out;
+        }
+        for (label, target) in expired {
+            if let Some(said) = protected_refusal(&target, &fence_list) {
+                out.error = Some(said.clone());
+                out.lines.push(format!("proxy-usage trim: {said}"));
+                continue;
+            }
+            let sz = size_of(&target);
+            if !apply {
+                out.lines.push(format!("would unlink {} ({}, {label} older than {days}d)", target.display(), human(sz)));
+                out.acts.push(("unlink".into(), target.to_string_lossy().into_owned()));
+                continue;
+            }
+            match fs::remove_file(&target) {
+                Ok(()) => {
+                    out.lines.push(format!("unlinked {} ({}, {label} older than {days}d)", target.display(), human(sz)));
+                    out.acts.push(("unlink".into(), target.to_string_lossy().into_owned()));
+                }
+                Err(e) => {
+                    out.error = Some(e.to_string());
+                    out.lines.push(format!("proxy-usage trim FAILED: {}: {e}", target.display()));
+                }
+            }
+        }
         return out;
     }
     if let Some(said) = protected_refusal(&path, &fences(settings)) {
@@ -1054,7 +1091,6 @@ pub fn trim_proxy_usage_hooked(settings: &Settings, global: &Path, now: f64, app
         out.lines.push(format!("proxy-usage trim: {said}"));
         return out;
     }
-    let since = now - days as f64 * DAY;
     let cut = match trim_cutoff(&path, since) {
         Ok(c) => c,
         Err(e) => { out.error = Some(e.clone()); out.lines.push(format!("proxy-usage trim: {e}")); return out; }
@@ -1241,14 +1277,12 @@ pub fn trim_proxy_usage_tick(global: &Path, state_root: &Path, now: f64, apply: 
 type Finder = fn(&Ctx) -> Result<Vec<PathBuf>, Unprovable>;
 type LockOf = fn(&Ctx, &Path) -> PathBuf;
 
-/// One stream of the retention table (gen3 POLICIES rows).
 pub struct Policy {
     pub stream: &'static str,
     pub cls: &'static str,
     pub act: &'static str,
     pub axis: &'static str,
     pub find: Finder,
-    /// The re-proof built once per row at its first victim (gen3 `arm`), or a plain one (`still`).
     pub reproof: Option<Reproof>,
     pub lock: Option<LockOf>,
     pub immutable: bool,
@@ -1316,7 +1350,6 @@ const fn row(stream: &'static str, cls: &'static str, act: &'static str, axis: &
     Policy { stream, cls, act, axis, find, reproof: None, lock: None, immutable: false, note: None }
 }
 
-/// gen3 gcretain.POLICIES, in its order.
 pub fn policies() -> Vec<Policy> {
     let note = |mut p: Policy, n: &'static str| { p.note = Some(n); p };
     vec![
@@ -1394,7 +1427,6 @@ fn reapable(r: &Row) -> bool {
     r.over && r.policy.cls == "exhaust" && r.error.is_none()
 }
 
-/// The protected fences this scan refuses (gen3 gcprotect.fences(setting)).
 pub fn fences(settings: &Settings) -> Vec<PathBuf> {
     crate::prune::fences(Some(settings.words("gc.protected_paths").as_slice()))
 }
@@ -1489,7 +1521,6 @@ impl Still<'_, '_> {
     }
 }
 
-/// Re-prove the exact inode, the owner's verdict and the budget (gen1 `_still_victim`).
 fn still_victim(ctx: &Ctx, row: &Row, still: &Option<Still>, path: &Path) -> bool {
     let Some(claim) = row.claims.get(path) else { return false };
     let Ok(current) = identity(path) else { return false };
@@ -1507,9 +1538,6 @@ fn still_victim(ctx: &Ctx, row: &Row, still: &Option<Still>, path: &Path) -> boo
     measure(ctx, row.policy, &found).map(|m| m.2.iter().any(|v| v == path)).unwrap_or(false)
 }
 
-/// Every removal of one pass, moved under <trash dir>/<kind>/<stamp>/<stream>/ (gen3 gcretain.Trash), with gcmounts'
-/// per-mount trash when `trash.mount_dir` names one. Records move-time `(bytes, nodes)` into `<stamp>/.trash-size.json`
-/// so dry trash-reap passes stay O(change).
 pub struct Trash {
     pub base: PathBuf,
     pub rel: PathBuf,
@@ -1731,7 +1759,8 @@ fn unescape(field: &str) -> String {
 
 /// [(mount point, fstype)] of this process's mount table, or None when it cannot be read.
 pub fn mounts() -> Option<Vec<(String, String)>> {
-    let text = fs::read_to_string("/proc/self/mountinfo").ok()?;
+    let bytes = fleetd_infra::fs::read_regular(Path::new("/proc/self/mountinfo")).ok()?;
+    let text = String::from_utf8(bytes).ok()?;
     let mut out = Vec::new();
     for line in text.lines() {
         let parts: Vec<&str> = line.split(' ').collect();
@@ -1904,7 +1933,6 @@ fn reap(ctx: &Ctx, row: &Row, trash: &mut Trash, stamp: &str) -> (Vec<String>, u
     (lines, items, reaped, acts)
 }
 
-/// One retention pass's answer (gen3 gcretain.run).
 #[derive(Default, Debug)]
 pub struct RunOut {
     pub lines: Vec<String>,
@@ -1970,8 +1998,8 @@ pub fn run(ctx: &Ctx, trash: &mut Trash, apply: bool) -> RunOut {
         lines.push(format!("  in budget: {} ({}/{} streams)", fine.join(", "), fine.len(), rows.len()));
     }
     // The proxy-usage ledger is trimmed by the release-gc timer, not this retention step. It is named apart as
-    // timer-managed, never counted among the measured retention streams this step did not judge (codex 17:10Z).
-    if fs::symlink_metadata(ctx.global_dir.join(PROXY_LEDGER)).is_ok() {
+    // timer-managed, never counted among the measured retention streams this step did not judge.
+    if fleetd_infra::ledger_resume::has_ledger(&ctx.global_dir.join(PROXY_LEDGER)) {
         lines.push("  timer-managed: proxy-usage (trimmed by the release-gc timer: `fleetd tick release door gc --scheduled`; not measured by this step)".to_owned());
     }
     if apply {

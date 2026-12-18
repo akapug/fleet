@@ -1,9 +1,3 @@
-//! Gen5 Duty 5 (`fleetd-bones`) Slice C2 — Family lanes, width, lane capacity, lane-end, lane-fill & lane-slots passes.
-//!
-//! Ported from Gen3 `fleetd/bones/{familylanes,width,widthread,widthresource,lanecap,laneend,laneendread,lanefill,laneslots}.py`.
-//! All thresholds and windows are carried in typed config structs with named defaults (DECISIONS.md in the plan home: no hardcodes).
-//! File locks and atomic writes use `fleetd_infra::fs`; UTC timestamps use `fleetd_infra::time::UtcTimestamp`;
-//! digests use `fleetd_infra::crypto::sha256_hex`.
 
 #![forbid(unsafe_code)]
 
@@ -907,7 +901,7 @@ impl LaneFillState {
 // 6. Lane Slots (`laneslots.py`)
 // ============================================================================
 
-pub const NOT_ON_DUTY: [&str; 8] = [
+const NOT_ON_DUTY: [&str; 8] = [
     "asleep", "crashed", "down", "gone", "parked", "paused", "resting", "retired",
 ];
 

@@ -1,5 +1,3 @@
-//! Exact port of Gen3 `fleet tmp-quota run|check` (`rust/crates/fleetd-bin/src/cli_tmp_quota.rs`
-//! and `fleetd/defaults.d/incidents.json:208-315`) with `#![forbid(unsafe_code)]` and zero `libc`.
 
 use crate::prune::{expand_tilde, fences as protected_fences, is_protected};
 use crate::settings::Settings;
@@ -9,14 +7,14 @@ use fleetd_infra::crypto::random_bytes;
 use fleetd_infra::time::UtcTimestamp;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
+use std::cell::RefCell;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
 
-/// Exact Gen3 usage string for `fleet tmp-quota`.
 pub const TMP_QUOTA_USAGE: &str = "usage: fleet tmp-quota run|check  (run: probe, remedy, page once per episode; check: probe only; exit 1 while RED)";
 
 /// State filename under `<fleet_global>`.
@@ -26,7 +24,6 @@ const GIB: f64 = 1_073_741_824.0;
 const MIB: f64 = 1_048_576.0;
 const EXDEV_ERRNO: i32 = 18;
 
-/// All Gen3 `tmp_quota.*` + `gc.protected_paths` settings.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TmpQuotaConfig {
     pub paths: Vec<String>,
@@ -49,6 +46,9 @@ pub struct TmpQuotaConfig {
     /// `stack.hub.disk_free_min_pct`: hub disk check bar named in the exempted detail line.
     #[serde(default)]
     pub disk_free_min_pct: f64,
+    /// Optional directory containing `df` / `quota` binaries for in-process callers (never read from settings.json).
+    #[serde(skip)]
+    pub bin_dir: Option<PathBuf>,
 }
 
 impl Default for TmpQuotaConfig {
@@ -58,7 +58,6 @@ impl Default for TmpQuotaConfig {
 }
 
 impl TmpQuotaConfig {
-    /// gen3's `tmp_quota.*` reads (catalog incidents.json:208-315) and `gc.protected_paths` (gc.json).
     pub fn from_settings(s: &Settings) -> Self {
         Self {
             paths: s.words("tmp_quota.paths"),
@@ -76,6 +75,7 @@ impl TmpQuotaConfig {
             read_timeout_s: s.number("tmp_quota.read_timeout_s"),
             disk_paths: s.words("stack.hub.disk_paths"),
             disk_free_min_pct: s.number("stack.hub.disk_free_min_pct"),
+            bin_dir: None,
         }
     }
 
@@ -105,9 +105,9 @@ pub struct Reading {
     pub paths: Vec<(String, PathRow)>,
 }
 
-/// Current process UID without `libc` (reads `/proc/self` metadata).
+/// Current process effective UID.
 pub fn current_uid() -> u32 {
-    fs::metadata("/proc/self").map(|m| m.uid()).unwrap_or(0)
+    fleetd_infra::peer::effective_uid()
 }
 
 use crate::py_os_error as os_error;
@@ -141,9 +141,32 @@ fn parse_df_pct_from_counts(used: f64, avail_or_total: f64, is_avail: bool) -> f
     }
 }
 
+thread_local! {
+    static BIN_DIR: RefCell<Option<PathBuf>> = const { RefCell::new(None) };
+}
+
+/// Run `f` with this thread's `df` / `quota` children resolved from `dir` (when `Some`), restoring
+/// the prior binding on return or panic. Sibling threads keep using `PATH` untouched.
+pub(crate) fn with_bin_dir<T>(dir: Option<&Path>, f: impl FnOnce() -> T) -> T {
+    let Some(dir) = dir else { return f() };
+    struct Restore(Option<PathBuf>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            BIN_DIR.with(|slot| *slot.borrow_mut() = self.0.take());
+        }
+    }
+    let prev = BIN_DIR.with(|slot| slot.borrow_mut().replace(dir.to_path_buf()));
+    let _guard = Restore(prev);
+    f()
+}
+
 /// One df or quota child, killed with its group at `timeout`; a miss is an error naming the bound, never a partial read.
 fn read_child(program: &str, args: &[&str], path: &str, timeout: Duration) -> Result<child::Bounded, String> {
-    let got = child::bounded(Command::new(program).args(args), None, timeout).map_err(|e| os_error(&e, Some(path)))?;
+    let mut cmd = BIN_DIR.with(|slot| match slot.borrow().as_deref() {
+        Some(dir) => Command::new(dir.join(program)),
+        None => Command::new(program),
+    });
+    let got = child::bounded(cmd.args(args), None, timeout).map_err(|e| os_error(&e, Some(path)))?;
     if !got.finished() {
         return Err(format!(
             "{program} did not answer for '{path}' within {:.1}s (tmp_quota.read_timeout_s)",
@@ -164,7 +187,7 @@ pub fn fs_reading_within(path: &str, timeout: Duration) -> Result<(f64, f64), St
     if let Err(e) = fs::metadata(path) {
         return Err(os_error(&e, Some(path)));
     }
-    let out_b = read_child("df", &["-P", "-B1", path], path, timeout)?;
+    let out_b = read_child("df", &["-P", "-B1", "--", path], path, timeout)?;
     if !out_b.ok() {
         let stderr = String::from_utf8_lossy(&out_b.err).trim().to_string();
         return Err(if stderr.is_empty() {
@@ -190,7 +213,7 @@ pub fn fs_reading_within(path: &str, timeout: Duration) -> Result<(f64, f64), St
         .map_err(|_| format!("df blocks avail parse failed for '{path}'"))?;
     let blocks_pct = parse_df_pct_from_counts(used_b, avail_b, true);
 
-    let out_i = read_child("df", &["-P", "-i", path], path, timeout)?;
+    let out_i = read_child("df", &["-P", "-i", "--", path], path, timeout)?;
     let inodes_pct = if out_i.ok() {
         let text_i = String::from_utf8_lossy(&out_i.out);
         if let Some(line_i) = text_i.lines().nth(1) {
@@ -215,7 +238,20 @@ pub fn fs_reading_within(path: &str, timeout: Duration) -> Result<(f64, f64), St
 /// returning `None` if no user quota is active or `quota` is not installed.
 /// Read filesystem quota with the quota child killed at `timeout`; a miss reads as no quota.
 pub fn quota_reading_within(path: &str, uid: u32, timeout: Duration) -> Option<(f64, u64, u64)> {
-    let out = read_child("quota", &["-u", &uid.to_string(), "-p", "-w", "-f", path], path, timeout).ok()?;
+    quota_reading_within_bin(path, uid, timeout, None)
+}
+
+/// [`quota_reading_within`] with an optional explicit directory holding the `quota` binary.
+pub fn quota_reading_within_bin(
+    path: &str,
+    uid: u32,
+    timeout: Duration,
+    bin_dir: Option<&Path>,
+) -> Option<(f64, u64, u64)> {
+    let out = with_bin_dir(bin_dir, || {
+        read_child("quota", &["-u", &uid.to_string(), "-p", "-w", "-f", path], path, timeout)
+    })
+    .ok()?;
     if !out.ok() {
         return None;
     }
@@ -262,12 +298,11 @@ pub fn write_probe(path: &str, size: usize) -> Option<String> {
     let mut made = None;
     for _ in 0..100 {
         let name = join_str(path, &probe_name());
-        match OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&name)
-        {
+        match fleetd_infra::fs::open_no_follow(
+            Path::new(&name),
+            OpenOptions::new().write(true).create_new(true).mode(0o600),
+            false,
+        ) {
             Ok(fh) => {
                 made = Some((fh, name));
                 break;
@@ -295,9 +330,6 @@ pub fn device(path: &str) -> Result<u64, String> {
         .map_err(|e| os_error(&e, Some(path)))
 }
 
-/// The `stack.hub.disk_paths` entry whose filesystem `path` sits on, or `None`:
-/// such a path's blocks are owned by the hub disk check (`stack.hub.disk_free_min_pct`),
-/// never this pass's (gen3 `fleetd/tmpquota.py` `disk_owner`).
 pub fn disk_owner(
     conf: &TmpQuotaConfig,
     path: &str,
@@ -444,7 +476,9 @@ pub fn probe_with(
 /// Probe every path in `conf.paths` using live OS readers.
 pub fn probe(conf: &TmpQuotaConfig, uid: u32) -> Reading {
     let t = conf.read_timeout();
-    probe_with(conf, uid, &|p| fs_reading_within(p, t), &|p, u| quota_reading_within(p, u, t), &write_probe)
+    with_bin_dir(conf.bin_dir.as_deref(), || {
+        probe_with(conf, uid, &|p| fs_reading_within(p, t), &|p, u| quota_reading_within(p, u, t), &write_probe)
+    })
 }
 
 fn reading_json(r: &Reading) -> Value {
@@ -638,8 +672,12 @@ fn copy_tree(src: &Path, dst: &Path) -> std::io::Result<()> {
         let times = fs::FileTimes::new()
             .set_accessed(st.accessed()?)
             .set_modified(st.modified()?);
-        if let Ok(f) = fs::File::open(dst) {
-            let _ = f.set_times(times);
+        match fleetd_infra::fs::open_no_follow(dst, OpenOptions::new().read(true), true) {
+            Ok(f) => {
+                let _ = f.set_times(times);
+            }
+            Err(e) if fleetd_infra::fs::is_symlink_error(&e) => return Err(e),
+            Err(_) => {}
         }
     }
     Ok(())
@@ -762,9 +800,7 @@ pub fn remedy_with_held(
 // Episode & page-once state (`<fleet_global>/tmp-quota.json`)
 // ---------------------------------------------------------------------------
 
-/// The episode record: missing (`NotFound`) is an empty map; a record that cannot be read (permission, I/O, a link
-/// at the path) is Err naming why. An unreadable episode is never read as "no episode": that would forget an open,
-/// already-paged episode and page the owner again, or write a fresh record over a file that may hold one (task/13842).
+/// The episode record: missing (`NotFound`) is an empty map; a record that cannot be read (permission, I/O, a link at the path) is Err naming why.
 fn read_record(path: &Path) -> Result<Map<String, Value>, String> {
     let bytes = match fleetd_infra::fs::read_regular(path) {
         Ok(b) => b,
@@ -894,10 +930,6 @@ pub fn run_pass(
     )
 }
 
-/// Serve `fleet tmp-quota run|check` with exact Gen3 argv law:
-/// - `["--help"]` / `["-h"]` -> rc `0`
-/// - anything other than `["run"]` or `["check"]` -> rc `2`
-/// - `RED` -> rc `1`, else rc `0`.
 pub fn serve_tmp_quota(
     args: &[&str],
     conf: &TmpQuotaConfig,
@@ -918,7 +950,6 @@ pub fn serve_tmp_quota(
     let apply = args[0] == "run";
     let (rc, lines) = run_pass(conf, fleet_global, now, apply, current_uid(), pager);
     let text = lines.join("\n");
-    // Gen3 cli_tmp_quota.rs:96 puts pass output on stdout (`lines`) with empty `notes` even on RED (rc 1).
     CommandOutput {
         rc,
         stdout: text,
@@ -931,8 +962,6 @@ pub fn serve_tmp_quota(
 mod tests {
     use super::*;
 
-    /// task/13842 (3): an episode record that cannot be read is named and left untouched, never read as "no episode"
-    /// (which would page the owner a second time and overwrite the record); an absent one is still an empty record.
     #[test]
     fn an_unreadable_tmp_quota_record_is_named_and_never_written_over() {
         use std::os::unix::fs::PermissionsExt;

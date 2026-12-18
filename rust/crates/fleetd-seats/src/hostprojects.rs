@@ -1,11 +1,5 @@
 //! `hostprojects` — the projects a pane host keeps whose folder is gone, counted and removed through the host's own call.
 //!
-//! WHY. Orca keeps a project (a repo or folder in its sidebar) after its folder is deleted, and nothing removed one: a
-//! lane room or seat worktree that work-gc collected left its project behind. By 12-13 five such projects sat in Orca, one
-//! scanning 2140 phantom workspaces; meta removed them by hand over the renderer (owner 12-13: "make sure all of this is
-//! removed by agent-hand"). gen3 and gen5 never had a reader or a remover for Orca projects (`git grep removeForHost`:
-//! none in either); `PaneHost::worktree_inventory` reads panes, never projects.
-//!
 //! WHAT IT DOES. [`sweep`] reads the host's projects ([`PaneHost::projects`]), names each whose folder this box proves
 //! absent ([`folder_gone`]), and, asked to, removes each one by the host's own remove call
 //! ([`PaneHost::remove_project`]: Orca's runtime `repo.rm`, the function its Remove button reaches). It never removes a

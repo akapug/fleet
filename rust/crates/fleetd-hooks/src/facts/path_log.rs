@@ -1,7 +1,4 @@
-//! `git.path_log`: the last commits on each repository path a spawn brief names (`rules/spawn_lastgood.ts`), read inside a
-//! hard wall budget. Ported from gen3 rust/crates/fleetd-rulehost/src/path_log.rs (7f29dda974f3, f55bed70ef81; gen3's
-//! Python twin fleetd/whatchanged.py `path_log`), held to gen3's answers by the spawn-lastgood parity part
-//! (blackbox/06-hooks-rulehost/gen3-rule-parity) and tests/gen3_hotfix_7f29dda974f3.rs.
+//! `git.path_log`: the last commits on each repository path a spawn brief names (`rules/spawn_lastgood.ts`), read inside a hard wall budget.
 //!
 //! `{at, paths, limit, commits, budget_ms}` -> `[{path, commits: [{sha, ago, subject}]}]` | null.
 //!

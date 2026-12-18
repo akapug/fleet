@@ -1,8 +1,3 @@
-//! Duty 4's `lands` q projection (gen3 fleetd/bones/land.py `lands_query`): the trunk moves folded with their commits,
-//! the land-call and commit-to-main meters, the landphases read of the bounded run-record tail, and the in-flight scan.
-//!
-//! The fold lives in the shared keeper `Land`: the source owns the one reflog cursor, and this projection only reads it.
-//! That is the same ground truth as gen3's single kernel fold, without a second reflog reader.
 
 use fleetd_bones::clock::{hold, Body, Ctx, Input, Mount, Outcome};
 use fleetd_bones::kernel::secs;
@@ -19,13 +14,11 @@ use std::time::{Duration, SystemTime};
 
 use super::{Conf, Held, TrunkRead};
 
-/// One finished Fab TEST job read for `fleet q lands` phase attribution (gen3 fleetd/landmeter.py `_jobs` + `attribute`).
 #[derive(Clone, Debug, PartialEq)]
 pub struct ProofJob {
     pub job_id: String,
     /// Commit SHA the job tested (`tip`).
     pub tip: Option<String>,
-    /// `serves.land.head` when the job explicitly names the pushed land head it serves (gen3 F8d).
     pub serves_head: Option<String>,
     /// True when the job is a pre-push rung / land-gate job (`is_rung_job`).
     pub rung: bool,
@@ -62,7 +55,6 @@ pub enum MeterProof<'a> {
     Published(&'a Result<Vec<ProofJob>, String>),
 }
 
-/// gen3 landmeter.is_rung_job + gen5 land-gate/land-preflight jobs: distinguishes pre-push gate/rung jobs from a lane's own tests.
 pub fn is_rung_job(argv: &[String], serves_head: Option<&str>) -> bool {
     if serves_head.is_some_and(|h| !h.trim().is_empty()) {
         return true;
@@ -107,7 +99,6 @@ pub(crate) fn valid_model(s: &str) -> bool {
     provider_ok && model_ok
 }
 
-/// gen3 commithooks.known_committed: the known identities of one trailer bag, with UNKNOWN for malformed evidence.
 fn known_committed(field: &str, valid: fn(&str) -> bool) -> (Option<String>, Vec<String>) {
     let mut unknown = false;
     let mut values = BTreeSet::new();
@@ -136,7 +127,6 @@ fn known_committed(field: &str, valid: fn(&str) -> bool) -> (Option<String>, Vec
 
 type TipIdentities = (Option<String>, Vec<String>, Option<String>, Vec<String>);
 
-/// gen3 commithooks._recorded_tips: the opted-out exact-SHA session/model records under the repository's common gitdir.
 fn recorded_tips(repo: &Path, shas: &[String]) -> BTreeMap<String, TipIdentities> {
     let mut out = BTreeMap::new();
     let wanted: BTreeSet<&str> = shas.iter().map(String::as_str).filter(|s| s.len() == 40 && s.bytes().all(|b| b.is_ascii_hexdigit())).collect();
@@ -234,14 +224,12 @@ fn finish_move(commits: Vec<CommitParts>, forward: bool) -> MoveCommits {
     }
 }
 
-/// Read one move's commits: gen3 `_trunk_entry_commits`, one bounded `git log` for exactly this move.
 pub fn move_commits(repo: &Path, old: &str, new: &str, timeout_s: u64) -> MoveCommits {
     let commits = raw_parts(repo, old, new, timeout_s);
     let forward = forward_of(old, new, &commits);
     finish_move(commits, forward)
 }
 
-/// gen3 `_trunk_chain_commits`: partition one topo-ordered span log by the earliest chained move that reaches each commit.
 fn chain_commits(repo: &Path, chain: &[(String, String)], timeout_s: u64) -> Option<BTreeMap<(String, String), MoveCommits>> {
     if chain.len() < 2 {
         return None;
@@ -285,7 +273,6 @@ fn chain_commits(repo: &Path, chain: &[(String, String)], timeout_s: u64) -> Opt
     Some(found)
 }
 
-/// gen3 TrunkTail `_events`: one git call per contiguous chained run when the span proves forward, falling back move by move.
 pub fn moves_commits(repo: &Path, moves: &[(String, String)], timeout_s: u64) -> Vec<MoveCommits> {
     let mut found: BTreeMap<(String, String), MoveCommits> = BTreeMap::new();
     let mut chain: Vec<(String, String)> = Vec::new();
@@ -328,7 +315,7 @@ struct CommitParts {
     models: Vec<String>,
 }
 
-/// The projection body. Its event input folds release flips into the same state as gen3's `release_decoder` did.
+/// The projection body.
 pub struct LandsProjection {
     land: Held,
     conf: Conf,
@@ -360,8 +347,6 @@ impl Body for LandsProjection {
         if changed { Outcome::Changed } else { Outcome::Unchanged }
     }
 
-    /// `--project P|--all` is another project's lands, read from fab's job records (gen3 land.py:1054, projectlands); its
-    /// refusals are gen3's rc 1. Every other call reads this checkout's trunk.
     fn answer(&self, args: &[String]) -> Option<Result<Vec<String>, String>> {
         if super::projectlands::asks(args) && !asks_help(args) {
             let registry = super::projectlands::registry_path(&self.fleet_home);
@@ -527,8 +512,6 @@ fn obj<'a>(v: &'a Value, key: &str) -> Option<&'a Map<String, Value>> {
     v.get(key).and_then(Value::as_object)
 }
 
-/// Read the bounded run-record tail, whole lines, sorted by ts, as gen3 `read_runs` does. The bool says the read began
-/// inside the record (so the first kept row may be an edge-truncated window's first land).
 fn read_runs(path: &Path, tail_bytes: u64) -> Result<(Vec<Value>, bool), String> {
     // Stat-keyed tail (filecache): `fleet q lands` on an unchanged record moves 0 read bytes; a
     // landed row's append re-reads only the bounded window, never the whole ledger.
@@ -610,12 +593,7 @@ fn is_hex40(s: &str) -> bool {
     s.len() == 40 && s.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
-/// One row of the gen5 land driver's record (`release.gen5_follow.land_runs`, scripts/land record_land_run) as a run row
-/// with `gen5_driver: true`: its land call at `ts` (its end less `wall_s`, the ticket clock from its waiter's start; a row
-/// written before that clock, its end less `door_wait_s`), `landed` for `pushed` with the moved main as `pushed`, and
-/// the ticket clock's `wall_s`, `phases` (the gen3 row's train_* split, land_passes.rs `call_phases`) and gate job ids
-/// carried as written. A row with no clock keeps them absent, so its phases read UNKNOWN, never 0.
-pub fn gen5_driver_row(row: &Value) -> Option<Value> {
+pub fn current_driver_row(row: &Value) -> Option<Value> {
     let obj = row.as_object()?;
     // A backfill may know the exact pushed commit but no longer have its branch. Keep its
     // clock for SHA matching, without grouping unrelated unknowns under a synthetic lane.
@@ -658,14 +636,11 @@ pub fn gen5_driver_row(row: &Value) -> Option<Value> {
             out.insert(key.into(), Value::String(job.to_owned()));
         }
     }
-    out.insert("gen5_driver".into(), Value::Bool(true));
+    out.insert("current_driver".into(), Value::Bool(true));
     Some(Value::Object(out))
 }
 
-/// Read the gen5 land driver's record (`release.gen5_follow.land_runs`), each row as `gen5_driver_row` gives it.
-fn read_gen5_driver_runs(path: &Path, tail_bytes: u64) -> Result<(Vec<Value>, bool), String> {
-    // Stat-keyed tail (filecache): same hold-by-stamp cure as `read_runs` — the gen5 driver's 2 MB
-    // record answered 0 read bytes per query while it stands.
+fn read_current_driver_runs(path: &Path, tail_bytes: u64) -> Result<(Vec<Value>, bool), String> {
     let (buf, start) = fleetd_infra::filecache::read_tail(path, tail_bytes)
         .map_err(|e| if e.kind() == std::io::ErrorKind::NotFound { "the run record does not read".to_string() } else { format!("the run record could not be read ({e})") })?;
     let truncated = start > 0;
@@ -677,14 +652,12 @@ fn read_gen5_driver_runs(path: &Path, tail_bytes: u64) -> Result<(Vec<Value>, bo
             text.clear();
         }
     }
-    let mut rows: Vec<Value> = text.lines().filter_map(|line| serde_json::from_str::<Value>(line).ok()).filter_map(|row| gen5_driver_row(&row)).collect();
+    let mut rows: Vec<Value> = text.lines().filter_map(|line| serde_json::from_str::<Value>(line).ok()).filter_map(|row| current_driver_row(&row)).collect();
     rows.sort_by_key(|r| r.get("ts").and_then(Value::as_f64).map(f64::to_bits));
     Ok((rows, truncated))
 }
 
-/// The gen5 land driver's record (`release.gen5_follow.land_runs`) when `release.gen5_follow.repo` names this same project
-/// and it is not the measured checkout's own `land_runs` (matching `meter.rs`'s gen5 record scoping); else None.
-pub fn gen5_runs_path(land_runs: &Path, repo: &Path, fleet_home: &Path, fab_home: &Path) -> Option<PathBuf> {
+pub fn current_runs_path(land_runs: &Path, repo: &Path, fleet_home: &Path, fab_home: &Path) -> Option<PathBuf> {
     let global = fleet_home.join("_global");
     let fleet = fleetd_store::settings::products::Product::fleet(
         &global,
@@ -698,18 +671,17 @@ pub fn gen5_runs_path(land_runs: &Path, repo: &Path, fleet_home: &Path, fab_home
             .filter(|s| !s.trim().is_empty())
             .map(|s| expand_path(&s, &global))
     };
-    let (followed, gen5_path) = (lookup_path("release.gen5_follow.repo")?, lookup_path("release.gen5_follow.land_runs")?);
-    (gen5_path != land_runs
+    let (followed, current_path) = (lookup_path("release.follow.repo")?, lookup_path("release.follow.land_runs")?);
+    (current_path != land_runs
         && crate::land::lander::project_identity(&crate::land::lander::project_root(&followed))
             == crate::land::lander::project_identity(&crate::land::lander::project_root(repo)))
-    .then_some(gen5_path)
+    .then_some(current_path)
 }
 
-/// Read the measured checkout's `land_runs.jsonl` plus the gen5 land driver's record (`gen5_runs_path`).
 fn read_all_runs(land_runs: &Path, tail_bytes: u64, repo: &Path, fleet_home: &Path, fab_home: &Path) -> Result<(Vec<Value>, bool), String> {
     let primary = read_runs(land_runs, tail_bytes);
-    let gen5_extra = gen5_runs_path(land_runs, repo, fleet_home, fab_home).and_then(|p| read_gen5_driver_runs(&p, tail_bytes).ok());
-    match (primary, gen5_extra) {
+    let current_extra = current_runs_path(land_runs, repo, fleet_home, fab_home).and_then(|p| read_current_driver_runs(&p, tail_bytes).ok());
+    match (primary, current_extra) {
         (Ok((mut rows, trunc)), Some((extra, extra_trunc))) => {
             rows.extend(extra);
             rows.sort_by_key(|r| r.get("ts").and_then(Value::as_f64).map(f64::to_bits));
@@ -721,7 +693,6 @@ fn read_all_runs(land_runs: &Path, tail_bytes: u64, repo: &Path, fleet_home: &Pa
     }
 }
 
-/// gen3 landphases.py `_union_s`: seconds covered by the union of `(a, b)` intervals (overlaps counted once).
 fn union_s(intervals: &[(f64, f64)]) -> f64 {
     let mut sorted: Vec<(f64, f64)> = intervals
         .iter()
@@ -751,7 +722,6 @@ fn sha12(s: &str) -> Option<&str> {
     Some(&trimmed[..end])
 }
 
-/// gen3 landmeter.py `attribute()`: attribute finished proof jobs to lands by `serves.land.head` (F8d) or by pre-land commit `tip`.
 fn attribute_jobs<'a>(rows: &[LandRow], jobs: &'a [ProofJob]) -> BTreeMap<String, Vec<&'a ProofJob>> {
     let mut owner: BTreeMap<String, &str> = BTreeMap::new();
     let mut landed_at: BTreeMap<String, f64> = BTreeMap::new();
@@ -786,7 +756,6 @@ fn attribute_jobs<'a>(rows: &[LandRow], jobs: &'a [ProofJob]) -> BTreeMap<String
     proof
 }
 
-/// gen3 landphases.py `build_job_parts`: clipped union of attributed Fab job `[created, finished]` intervals inside `[start, end]`.
 fn build_job_parts(start: Option<f64>, end: Option<f64>, jobs: &[&ProofJob], job_fault: Option<&str>) -> (Option<f64>, Option<f64>, Option<String>) {
     let (Some(start), Some(end)) = (start.filter(|x| x.is_finite()), end.filter(|x| x.is_finite())) else {
         return (None, None, Some("BUILD endpoints are UNKNOWN or reversed".into()));
@@ -822,7 +791,6 @@ fn build_job_parts(start: Option<f64>, end: Option<f64>, jobs: &[&ProofJob], job
     (Some(fab_in), Some((build - fab_in).max(0.0)), None)
 }
 
-/// gen3 landphases.py `_job_seconds`: sum of `(finished - created)` over jobs that carry both.
 fn own_tests_seconds(own: &[&ProofJob]) -> Option<f64> {
     let mut total = 0.0;
     let mut any = false;
@@ -837,7 +805,6 @@ fn own_tests_seconds(own: &[&ProofJob]) -> Option<f64> {
     any.then_some(total)
 }
 
-/// gen3 landphases.py `_rung_spans`: `(node_wait, rung_run)` over a land's rung jobs using interval unions.
 fn rung_spans(rung: &[&ProofJob]) -> (Option<f64>, Option<f64>) {
     let mut run = Vec::new();
     let mut queued = Vec::new();
@@ -863,7 +830,6 @@ fn rung_spans(rung: &[&ProofJob]) -> (Option<f64>, Option<f64>) {
     (node_wait, rung_run)
 }
 
-/// gen3 landphases.py `_job_cpu`: sum of finite non-negative `cpu_s` over rung jobs; None when none carried a CPU reading.
 fn job_cpu(rung: &[&ProofJob]) -> Option<f64> {
     let mut total = 0.0;
     let mut any = false;
@@ -876,12 +842,10 @@ fn job_cpu(rung: &[&ProofJob]) -> Option<f64> {
     any.then_some(total)
 }
 
-fn is_gen5_driver_row(run: &Value) -> bool {
-    run.get("gen5_driver").and_then(Value::as_bool) == Some(true)
+fn is_current_driver_row(run: &Value) -> bool {
+    run.get("current_driver").and_then(Value::as_bool) == Some(true)
 }
 
-/// gen3 landphases.py `land_phases`: combines run-record phases with the land meter's published Fab proof jobs,
-/// keeping missing producer evidence distinct from an unmounted meter and never fabricating zeros.
 fn land_phases(rows: &[LandRow], runs: &[Value], truncated: bool, meter: MeterProof<'_>) -> PhaseValues {
     let refs: Vec<&Value> = runs.iter().collect();
     let mut by_lane: BTreeMap<String, Vec<&Value>> = BTreeMap::new();
@@ -955,7 +919,7 @@ fn land_phases(rows: &[LandRow], runs: &[Value], truncated: bool, meter: MeterPr
             whys.entry("rest_of_build").or_insert_with(|| why);
         }
 
-        let is_driver = run.is_some_and(is_gen5_driver_row);
+        let is_driver = run.is_some_and(is_current_driver_row);
         if let (Some(lane), Some(run)) = (lane.as_deref(), run) {
             if !is_driver {
                 let run_ts = ts_of(run);
@@ -963,7 +927,7 @@ fn land_phases(rows: &[LandRow], runs: &[Value], truncated: bool, meter: MeterPr
                     .get(lane)
                     .into_iter()
                     .flatten()
-                    .filter(|r| !is_gen5_driver_row(r) && outcome(r).starts_with("refused") && ts_of(r) <= run_ts)
+                    .filter(|r| !is_current_driver_row(r) && outcome(r).starts_with("refused") && ts_of(r) <= run_ts)
                     .map(|r| fnum(r.get("wall_s")).unwrap_or(0.0))
                     .fold(0.0, |acc, x| acc + x);
                 v.insert("refusals", Some(refused));
@@ -1074,7 +1038,6 @@ fn land_phases(rows: &[LandRow], runs: &[Value], truncated: bool, meter: MeterPr
 }
 
 fn module_tokens(script: &str) -> Vec<String> {
-    // gen3's `\b(?:tests|fleetd|fabd|land|client|scripts|tools|staging)\.[A-Za-z_][\w.]*`.
     const ROOTS: [&str; 8] = ["tests", "fleetd", "fabd", "land", "client", "scripts", "tools", "staging"];
     let b = script.as_bytes();
     let word = |c: u8| c.is_ascii_alphanumeric() || c == b'_';
@@ -1109,7 +1072,6 @@ fn module_tokens(script: &str) -> Vec<String> {
     out
 }
 
-/// gen3 landphases.py `summarize`: medians and p90 over the lands that answered, UNKNOWN with its reason when none did.
 fn summarize_phases(got: PhaseValues, top_modules: usize) -> Vec<String> {
     let lands_n = got.values.len();
     let mut bits = Vec::new();
@@ -1179,7 +1141,6 @@ pub(crate) fn model_id(s: &str) -> bool {
         && core.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b':' | b'/' | b'@' | b'+' | b'-'))
 }
 
-/// gen3 session_models: session -> the one model the seat register names for it; conflicting records name none.
 pub fn session_models(records: &Path) -> BTreeMap<String, String> {
     let mut found: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     let Ok(entries) = fs::read_dir(records) else { return BTreeMap::new() };
@@ -1198,13 +1159,12 @@ pub fn session_models(records: &Path) -> BTreeMap<String, String> {
         let model_key = if record.get("harness").and_then(Value::as_str) == Some("claude-proxy") { "upstream_model" } else { "model" };
         let Some(model) = record.get(model_key).and_then(Value::as_str).filter(|m| model_id(m)) else { continue };
         let provider = record.get("provider").and_then(Value::as_str).filter(|p| valid_name(p));
-        let shown = provider.map_or_else(|| model.to_string(), |p| format!("{p}/{model}"));
+        let shown = provider.map_or_else(|| model.to_string(), |p| crate::commitguard::provenance::format_fleet_model(p, model));
         found.entry(session.to_string()).or_default().insert(shown);
     }
     found.into_iter().filter_map(|(s, ms)| (ms.len() == 1).then(|| (s, ms.into_iter().next().unwrap()))).collect()
 }
 
-/// gen3 `_commit_models`: one commit's own model evidence, else its sessions' seat-register models.
 pub fn commit_models_exact(c: &LandCommit, known: &BTreeMap<String, String>) -> (BTreeSet<String>, Option<&'static str>) {
     let mut own: Vec<&str> = c.models.iter().map(String::as_str).collect();
     if let Some(m) = &c.model {
@@ -1233,7 +1193,6 @@ pub fn commit_models_exact(c: &LandCommit, known: &BTreeMap<String, String>) -> 
     (models, missing.then_some("no session record"))
 }
 
-/// gen3 `shown_attribution`: the land's one session, or every session, with each unknown named by its missing record.
 pub fn shown_attribution(r: &LandRow, known: &BTreeMap<String, String>) -> String {
     let mut models = BTreeSet::new();
     let mut whys = BTreeSet::new();
@@ -1291,7 +1250,6 @@ fn read_json(path: &Path) -> Option<Value> {
     serde_json::from_slice(&fleetd_infra::fs::read_no_follow(path, 65_536, false).ok()?.0).ok()
 }
 
-/// gen3 inflight.pid_start: field 22 of /proc/PID/stat, in kernel ticks.
 fn pid_start(pid: u32) -> Option<f64> {
     let bytes = fleetd_infra::fs::read_no_follow(Path::new(&format!("/proc/{pid}/stat")), 16_384, false).ok()?.0;
     let text = String::from_utf8_lossy(&bytes).into_owned();
@@ -1379,7 +1337,6 @@ fn realpath(path: &Path) -> PathBuf {
     path.canonicalize().unwrap_or_else(|_| path.to_path_buf())
 }
 
-/// gen3 lander_worktree: the land's worktree when this argv is the applying lander itself, never its wrappers.
 fn lander_worktree(argv: &[String], cwd: &Path) -> Option<PathBuf> {
     let at = argv.iter().position(|a| Path::new(a).file_name().and_then(|x| x.to_str()) == Some("lander.py"))?;
     let rest = &argv[at + 1..];
@@ -1460,8 +1417,6 @@ fn in_flight(repo: &Path, dir: &Path, _now: f64) -> Vec<Flight> {
     rows
 }
 
-/// The measured checkout's in-flight markers for `fleet q waits` (gen3 `inflight_reader(scan=False)`).
-/// A missing checkout is unread; a checkout with no marker directory has no recorded flights.
 pub fn wait_markers(land: &Held, now: f64) -> Result<Vec<Value>, String> {
     let where_ = hold(land).where_.clone()
         .ok_or("the measured checkout is not found, so no land marker is read")?;
@@ -1527,7 +1482,6 @@ fn driving_line(d: &Value, pids: &[u32]) -> String {
     )
 }
 
-/// gen3 inflight.lines: lanes, never processes; wait is what is not yet on a node, run the rung's RUNNING time.
 fn inflight_lines(rows: &[Flight]) -> Vec<String> {
     let unmarked = rows.iter().any(|r| r.state == "unmarked");
     let mut out = vec![format!(
@@ -1856,8 +1810,6 @@ fn query_lands(read: LandsRead<'_>, args: &[String], now: f64) -> Vec<String> {
         match read_all_runs(&w.land_runs, conf.phases_run_tail_bytes, &w.repo, fleet_home, fab_home) {
             Ok((runs, truncated)) => {
                 out.extend(phases_lines(&rows.iter().copied().cloned().collect::<Vec<_>>(), &runs, truncated, meter, conf.phases_top_modules));
-                // gen3 landphases.py's land-call split: where each landed land call's wall went (the gen5 driver's
-                // ticket clock, scripts/land stamp), UNKNOWN with why when no landed row carries one.
                 out.push(fleetd_bones::land_passes::call_phases_line(&fleetd_bones::land_passes::call_phases(&runs, start, None)));
             }
             Err(why) => {
@@ -1981,8 +1933,6 @@ mod tests {
         assert_eq!(sessions, vec!["good", "UNKNOWN"]);
     }
 
-    /// `fleet q lands --project P` answers P's lands, never this checkout's trunk read (gen3 land.py:1054 delegated to
-    /// projectlands; gen5 main read the trunk and printed "lands over 24h: ..." for any --project). Red on 0a3303e38d.
     #[test]
     fn project_flag_reads_that_project_not_the_measured_trunk() {
         let scratch = Scratch::new();
@@ -2009,7 +1959,7 @@ mod tests {
     }
 
     #[test]
-    fn is_rung_job_recognizes_gen3_and_gen5_gate_shapes() {
+    fn is_rung_job_recognizes_prior_and_current_gate_shapes() {
         let s = |xs: &[&str]| xs.iter().map(|x| (*x).to_owned()).collect::<Vec<_>>();
         assert!(is_rung_job(&s(&["cargo", "test"]), Some("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")));
         assert!(is_rung_job(&s(&["bash", "-c", "echo PUSH-START m 0"]), None));
@@ -2120,7 +2070,7 @@ mod tests {
             latency_s: Some(1000.0),
             call_at: None,
             call_s: None,
-            lane: Some("lane/gen5".into()),
+            lane: Some("lane/current".into()),
             session: None,
             sessions: Vec::new(),
             model: None,
@@ -2134,12 +2084,10 @@ mod tests {
                 models: Vec::new(),
             }],
         };
-        // Gen5 driver row: has call ts and pushed sha, no wall_s / phases / rung_cpu_s.
         let runs = vec![serde_json::json!({
-            "kind": "land", "outcome": "landed", "lane": "lane/gen5", "pushed": tip, "head": tip,
-            "ts": 1600.0, "gen5_driver": true
+            "kind": "land", "outcome": "landed", "lane": "lane/current", "pushed": tip, "head": tip,
+            "ts": 1600.0, "current_driver": true
         })];
-        // Live gen5 fabd jobs carry created/started/finished, but NO cpu_s.
         let jobs = Ok(vec![
             ProofJob {
                 job_id: "j_own".into(), tip: Some(tip.clone()), serves_head: None, rung: false,
@@ -2178,7 +2126,7 @@ mod tests {
     }
 
     #[test]
-    fn gen3_aaa8f18df546_named_land_marker_prints_first_on_q_lands_row() {
+    fn prior_aaa8f18df546_named_land_marker_prints_first_on_q_lands_row() {
         let dir = std::env::temp_dir().join(format!("fleet-inflight-first-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();

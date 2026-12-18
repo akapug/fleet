@@ -1,35 +1,11 @@
-//! The plan-pace reading: each shared key's fair share per seat, and each model family's calls, 429s and token axes against
-//! that family's own per-minute limits, read from the collector's usage rows (gen3 fleetd/hooks/planpace.py; its rung is the
-//! kept TS rule rules/plan_pace.ts, which reads the facts this module answers).
-//!
-//! THE CLASS (gen3 11-23 09:45-09:50 PT): seven seats of four projects drew one Morph key whose vendor limit counts every
-//! token, cached input included (10M a minute). One seat carried 4-9.7M of it, and a seat that sent 1-2M went API-broken on
-//! "Limit: 10000000 tokens/minute". While the key reads at least `planpace.headroom_cut_share` of its limit, the limit is
-//! max-min split across the seats with demand (a refused seat wants an equal split), and a seat drawing more than its share
-//! is PACED: its shell calls run `sleep N` first, N = (rate/share - 1) x its mean request latency, at most
-//! `planpace.fair_delay_max_s`. A seat at or under its share is never delayed; an UNKNOWN reading paces nobody.
-//!
 //! WHERE THE NUMBERS COME FROM. The collector's sanitized rows (`planpace.usage_dir`, one file per Pacific day), read from a
 //! cursor per day file the resident holds (a file first seen is read from its last `planpace.first_read_bytes`, then only
 //! what was appended); the limits record (`planpace.limits_file`, `limits.per_minute`: the key's all-model limit and each
 //! family's uncached-input and output limits); the seat register's records (`planpace.key_fields` name the key a seat draws
 //! on); the controller's kept targets (`planpace.state_file`). No vendor is called.
 //!
-//! HELD, NOT SNAPSHOTTED (gen3 12-03: 246 plan-pace hand-backs after one front start, its snapshot published only when
-//! something read). The reading is computed in the resident's round (round 0 before the front's first call), again when the
-//! usage folder, the limits record or the targets file moves (no sooner than `planpace.refresh_s` after the last), and at
-//! the next instant a row leaves the window or a family's newest row turns stale. At rest it makes no wakeup.
-//!
 //! UNKNOWN, never 0: an unreadable shelf or register, a family whose newest row is older than `planpace.max_age_s`, no whole
 //! minute, a missing provider limit, fewer than `planpace.error_min_calls` calls.
-//!
-//! THE FAMILY CENSUS AND ITS TARGET (gen3 `_judge`, `Lanes`, `step`). A family's builders are the sum of its seats' fresh
-//! free-slots memos (`.state/stopguard-slots-<seat>.json`, the census the capacity reading reads; seatlive.rs writes
-//! them from each seat's own hook events, as gen3's seatlive does; a seat with none reads missing, never zero); its deaths are the builder transcripts under the memo's session whose last record is the
-//! harness's API error naming a `planpace.death_marks` text. A seat with no fresh memo is missing from the census unless
-//! duty 2's process census proves it gone (`Census::stopped`): then it is a known zero. A family with no seat counted reads
-//! UNKNOWN builders and keeps no target; one counted starts its target at builders + `planpace.target_step_up` and steps it
-//! on each complete measured decision (token headroom first, 429s cut only under pressure), kept in `planpace.state_file`.
 
 use crate::settings::Settings;
 use fleetd_infra::time::UtcTimestamp;
@@ -48,10 +24,8 @@ const AXES: [(&str, &str, &str); 2] = [
 /// The key's all-model total per minute, cached input included: the one input of the fair share, never a target input.
 const KEY_AXIS: &str = "all_total";
 const KEY_LIMIT_FIELD: &str = "total_tokens_all_models_including_cached";
-/// Why a family's builders read UNKNOWN: no seat of it has a fresh free-slots memo or a proven stop (gen3's words).
 const NO_SEAT_CENSUS: &str = "fresh seatlive census UNKNOWN";
 
-/// The plan-pace settings, read once per round (gen3 `planpace._number`: `float(setting)`, the default where it does not read).
 #[derive(Clone, Debug)]
 pub struct Knobs {
     pub window_s: f64,
@@ -64,15 +38,11 @@ pub struct Knobs {
     pub cut_share: f64,
     pub share_hold: f64,
     pub min_calls: f64,
-    /// The target controller (gen3 `step`): the share under which a completed minute raises, the cadence, the raise, the
-    /// cut and the ceiling.
     pub raise_share: f64,
     pub step_s: f64,
     pub step_up: i64,
     pub target_cut: f64,
     pub target_max: i64,
-    /// The death scan (gen3 `Lanes`): how old a builder transcript is still read, the API-error texts that make its end a
-    /// rate-limit death, and how much of its tail is read.
     pub death_scan_age_s: f64,
     pub death_marks: Vec<String>,
     pub tail_bytes: u64,
@@ -165,7 +135,6 @@ impl Row {
     }
 }
 
-/// The rows of the collector's day files inside the window, read from a cursor per file (gen3 `Shelf`).
 #[derive(Default)]
 struct Shelf {
     cursors: BTreeMap<PathBuf, (u64, u64)>,
@@ -298,8 +267,6 @@ fn py_str(v: &Value) -> String {
     }
 }
 
-/// The limit a vendor 429 names (`Limit: <count> <words>/minute` -> `<words>/minute`), `overloaded` for the upstream's own
-/// capacity, else `unnamed` (gen3 `_named`).
 fn named(body: &str) -> String {
     let lower = body.to_ascii_lowercase();
     let b = lower.as_bytes();
@@ -342,8 +309,6 @@ fn named(body: &str) -> String {
     if lower.contains("overload") { "overloaded" } else { "unnamed" }.to_owned()
 }
 
-/// Whether a 429's body is the upstream's own capacity, not a limit our traffic passed (gen3 proxy429.limit_kind OVERLOAD:
-/// the word "overloaded", unless the body names a per-model minute limit).
 fn overload(body: &str) -> bool {
     let lower = body.to_ascii_lowercase();
     let model_limit = ["uncached input tokens/minute", "output tokens/minute"].iter().any(|w| lower.contains(w))
@@ -370,8 +335,6 @@ fn positive(v: Option<&Value>) -> Option<f64> {
     v.filter(|v| v.is_number()).and_then(Value::as_f64).filter(|n| *n > 0.0)
 }
 
-/// The limits record, or a provider card (gen3 capacity `card_families`): None when no file is there; one that is there
-/// and does not read is an error, said, never no limits.
 fn read_card(path: &Path, max_bytes: u64) -> Result<Option<Limits>, String> {
     let bytes = match fleetd_infra::fs::read_no_follow(path, max_bytes, false) {
         Ok((bytes, _)) => bytes,
@@ -396,13 +359,10 @@ fn read_card(path: &Path, max_bytes: u64) -> Result<Option<Limits>, String> {
 /// A card's per-minute families: each family's name and the model it names, if any.
 pub(crate) type Families = Vec<(String, Option<String>)>;
 
-/// A provider card's per-minute families (gen3 capacity `card_families`): None when no card file is there.
 pub(crate) fn card_families(path: &Path, max_bytes: u64) -> Result<Option<Families>, String> {
     Ok(read_card(path, max_bytes)?.map(|card| card.known))
 }
 
-/// A provider card's per-minute families and each family's (uncached input, output) limits per minute (gen3 capboard
-/// `_axes` through planpace `_limits`): None when no card file is there.
 pub(crate) type AxisLimits = BTreeMap<String, (Option<f64>, Option<f64>)>;
 
 pub(crate) fn card_axes(path: &Path, max_bytes: u64) -> Result<Option<(Families, AxisLimits)>, String> {
@@ -414,9 +374,9 @@ pub(crate) fn card_axes(path: &Path, max_bytes: u64) -> Result<Option<(Families,
     }))
 }
 
-/// The family a row's model belongs to: the record's family naming that model, else the family whose name is in the
-/// model's (`flash` in `morph-dsv41flash-1017`), else the model itself.
-pub(crate) fn family_of(model: &str, known: &[(String, Option<String>)]) -> String {
+/// The MODEL FAMILY a usage row belongs to: the provider card's family naming that model, else the family whose name
+/// is in the model's (`flash` in `morph-dsv41flash-1017`), else the model itself.
+pub(crate) fn model_family(model: &str, known: &[(String, Option<String>)]) -> String {
     if let Some((name, _)) = known.iter().find(|(_, m)| m.as_deref() == Some(model)) {
         return name.clone();
     }
@@ -457,8 +417,6 @@ fn num(x: f64) -> Value {
     json!(x)
 }
 
-/// The larger of a family's axes' peak whole minute over its own limit (gen3 planpace `peak_share`), or None when the
-/// reading is not fresh, has no whole minute, or neither axis has both a limit and a measured minute: UNKNOWN, never 0.
 fn peak_share(tokens: &Value) -> Option<f64> {
     if !truthy(tokens.get("fresh")) || !truthy(tokens.get("minutes")) {
         return None;
@@ -475,11 +433,6 @@ fn peak_share(tokens: &Value) -> Option<f64> {
         .reduce(f64::max)
 }
 
-/// `{seat: peak share}` for every seat whose key and family the controller measured in its window (gen3 planpace
-/// `seat_shares`): the family's [`peak_share`] on the seat's own key. A seat whose reading is UNKNOWN is absent, never 0,
-/// so the lane-capacity row can tell "no reading" from "no lanes spent". Fed by the same held reading the hold and the
-/// target use; a reading past `refresh_s` is still gen3's to return (it returns one up to `reader_stale_s` and starts a
-/// refresh), so only an unread or errored one gives nothing.
 pub fn seat_shares(held: &Value, now: f64, k: &Knobs) -> BTreeMap<String, f64> {
     if truthy(held.get("error")) {
         return BTreeMap::new();
@@ -518,8 +471,6 @@ fn key_minutes(rows: &[&Row], first: i64, last: i64, limit: Option<f64>) -> Opti
                 "limit": limit}))
 }
 
-/// The key's fair share per seat over its newest `planpace.fair_minutes` whole minutes ending at `last` (gen3 `fair_pace`),
-/// or None when it cannot be read (no limit, no row, a row whose all-model total is missing).
 fn fair_pace(rows: &[&Row], last: i64, limit: Option<f64>, k: &Knobs) -> Option<Value> {
     let minutes = k.fair_minutes;
     let first = last - minutes + 1;
@@ -640,8 +591,6 @@ impl Targets {
         Ok(&self.doc)
     }
 
-    /// Keep `doc` (gen3 `Targets.save`): written whole through the base crate's atomic replace. A file that cannot be
-    /// written leaves the targets standing in memory until the next restart, as gen3's does.
     fn save(&mut self, path: &Path, doc: Map<String, Value>) {
         let mut bytes = Value::Object(doc.clone()).to_string().into_bytes();
         bytes.push(b'\n');
@@ -663,9 +612,6 @@ impl Targets {
     }
 }
 
-/// The seats' free-slots memos as the family census reads them, one seat's file at a time (gen3 `capacity.slots_memo`), and
-/// the seats duty 2's process census proves gone. A memo that does not read is that seat's alone: it is missing from the
-/// census, never the key's other seats.
 pub struct Census {
     /// Where the memos are (`planner.slots_dir`), and the bound each read is held to (`planner.slots_memo_max_bytes`).
     pub dir: PathBuf,
@@ -679,16 +625,12 @@ pub struct SeatMemo {
     pub transcript: Option<String>,
 }
 
-/// gen3 seatlive `memo_path`: the seat casefolded, letters, digits, - and _ only, under the memos' prefix.
 pub fn memo_path(dir: &Path, seat: &str) -> PathBuf {
     let safe: String = seat.to_lowercase().chars().filter(|c| c.is_alphanumeric() || matches!(c, '-' | '_')).collect();
     dir.join(format!("{}{}.json", crate::reading::MEMO_PREFIX, if safe.is_empty() { "seat" } else { &safe }))
 }
 
 impl Census {
-    /// `seat`'s fresh memo, or None (gen3 `capacity.slots_memo_state` "fresh"): the file there reads as a JSON object
-    /// naming this seat, version 1 with a time, `0 <= now - at < stopguard.slots_memo_s`. A link is followed and only a
-    /// regular file read, as gen3's `pk.read_json`; any file that does not read so is no fresh memo.
     pub fn fresh(&self, seat: &str, now: f64, k: &Knobs) -> Option<SeatMemo> {
         let path = std::fs::canonicalize(memo_path(&self.dir, seat)).ok()?;
         let (bytes, _) = fleetd_infra::fs::read_no_follow(&path, self.max_bytes, false).ok()?;
@@ -711,16 +653,12 @@ impl Census {
     }
 }
 
-/// The deaths scan's cache (gen3 `Lanes.seen`): per builder transcript, its (mtime ns, size) and the death it read.
 #[derive(Default)]
 struct Lanes {
     seen: std::collections::HashMap<PathBuf, (i128, u64, Option<f64>)>,
 }
 
 impl Lanes {
-    /// (the seat's builders, [each 429 death's instant in its memo's session]) (gen3 `Lanes.read`): the memo's count is the
-    /// liveness; only the deaths read transcript tails. A count that is no whole number, or a session folder or tail that
-    /// does not read, is UNKNOWN (None), never a zero.
     fn read(&mut self, running: Option<i64>, transcript: Option<&str>, now: f64, k: &Knobs) -> (Option<i64>, Vec<f64>) {
         let Some(running) = running.filter(|n| *n >= 0) else { return (None, Vec::new()) };
         let Some(transcript) = transcript.filter(|t| !t.is_empty()) else { return (Some(running), Vec::new()) };
@@ -763,7 +701,6 @@ impl Lanes {
                 let died = match self.seen.get(&path) {
                     Some(held) if (held.0, held.1) == stamp => held.2,
                     _ => {
-                        // gen3's `subagents.tail` opens the path, following a link: so does this, then reads the regular file.
                         let read = std::fs::canonicalize(&path).and_then(|real| fleetd_infra::fs::read_no_follow(&real, k.tail_bytes, true));
                         let Ok((bytes, cut)) = read else {
                             return (None, Vec::new());
@@ -783,9 +720,6 @@ impl Lanes {
     }
 }
 
-/// When this builder died on a rate-limit error, or None (gen3 `_death`): its last assistant or user record is the
-/// harness's API error record whose text carries a `planpace.death_marks` text. A builder's own words quoting the text
-/// are no API error record, so no death.
 fn death(lines: &[&str], marks: &[String]) -> Option<f64> {
     let last = lines
         .iter()
@@ -817,8 +751,6 @@ pub struct Pace {
     lanes: Lanes,
 }
 
-/// One round's plan-pace reading: gen3's held reading (`{at, error, keys, provider}`, each key `{key, seats, families,
-/// newest, seat_family, key_total, fair}`), and when a round must run again with no input moving.
 #[derive(Clone, Debug)]
 pub struct Reading {
     pub held: Value,
@@ -827,7 +759,6 @@ pub struct Reading {
 }
 
 impl Reading {
-    /// A reading that did not read at `at`: gen3's held shape, its error said, no key judged.
     pub fn unread(at: f64, why: String) -> Reading {
         Reading { held: json!({"at": at, "error": why, "keys": {}, "provider": null}), records: BTreeMap::new(), next_expiry: None }
     }
@@ -923,7 +854,7 @@ fn judge(shelf: &Shelf, label: &str, seats: &BTreeMap<String, Value>, limits: &L
         let model = record.get("upstream_model").and_then(Value::as_str).filter(|m| !m.is_empty()).map(str::to_owned).or_else(|| {
             shelf.rows.iter().filter(|r| &r.seat == seat).max_by(|a, b| a.at.total_cmp(&b.at)).map(|r| r.model.clone())
         });
-        let family = model.filter(|m| !m.is_empty()).map(|m| family_of(&m, &limits.known));
+        let family = model.filter(|m| !m.is_empty()).map(|m| model_family(&m, &limits.known));
         seat_family.insert(seat.clone(), json!(family));
     }
     struct Fam<'a> {
@@ -936,7 +867,7 @@ fn judge(shelf: &Shelf, label: &str, seats: &BTreeMap<String, Value>, limits: &L
     let blank = || Fam { calls: 0, errors: 0, named: Map::new(), rows: Vec::new(), error_minutes: BTreeSet::new() };
     let mut by_family: BTreeMap<String, Fam> = BTreeMap::new();
     for r in &rows {
-        let e = by_family.entry(family_of(&r.model, &limits.known)).or_insert_with(blank);
+        let e = by_family.entry(model_family(&r.model, &limits.known)).or_insert_with(blank);
         e.calls += 1;
         e.rows.push(r);
         if r.refused {
@@ -959,7 +890,7 @@ fn judge(shelf: &Shelf, label: &str, seats: &BTreeMap<String, Value>, limits: &L
             .rows
             .iter()
             .filter(ours)
-            .filter(|r| &family_of(&r.model, &limits.known) == family)
+            .filter(|r| &model_family(&r.model, &limits.known) == family)
             .map(|r| r.at)
             .fold(None, |m: Option<f64>, v| Some(m.map_or(v, |m| m.max(v))));
         let tokens = json!({
@@ -1042,7 +973,6 @@ fn f(v: &Value) -> f64 {
     v.as_f64().unwrap_or(0.0)
 }
 
-/// Enough calls to judge, and a 429 share over the hold or a death (gen3 `error_pressure`'s first half).
 fn significant(judged: &Value, k: &Knobs) -> bool {
     let calls = f(&judged["calls"]);
     let share = if calls != 0.0 { f(&judged["errors"]) / calls } else { 0.0 };
@@ -1064,16 +994,12 @@ pub fn error_pressure(judged: &Value, tokens: &Value, k: &Knobs) -> bool {
     significant(judged, k) && pressure_at(tokens, k.cut_share)
 }
 
-/// Both provider axes carry a positive limit and a measured minute, and the family's newest row is fresh (gen3
-/// `measured_tokens`).
 fn measured_tokens(tokens: &Value) -> bool {
     truthy(tokens.get("fresh"))
         && truthy(tokens.get("minutes"))
         && AXES.iter().all(|(a, _, _)| truthy(tokens["axes"][a].get("limit")) && !tokens["axes"][a]["max"].is_null())
 }
 
-/// (the new state, why it moved or None) for one family's target (gen3 `step`), driven by token headroom first: a raise
-/// does not wait for the family to reach its old target, and 429s cannot cut or hold without pressure.
 fn step(state: Value, judged: &Value, builders: Option<i64>, now: f64, tokens: &Value, completed: Option<i64>, k: &Knobs)
         -> (Value, Option<String>) {
     let with = |mut s: Value, fields: Value| {
@@ -1146,8 +1072,6 @@ fn step(state: Value, judged: &Value, builders: Option<i64>, now: f64, tokens: &
     (moved, Some(why))
 }
 
-/// The asking seat's fair-share entry while it is PACED, else null; a held reading older than `planpace.max_age_s` paces
-/// nobody (gen3 `pace`).
 pub fn pace(held: &Value, seat: &str, now: f64, k: &Knobs) -> Value {
     let Some(at) = held["at"].as_f64() else { return Value::Null };
     if truthy(held.get("error")) || now - at > k.max_age_s {
@@ -1169,9 +1093,6 @@ pub fn pace(held: &Value, seat: &str, now: f64, k: &Knobs) -> Value {
     Value::Null
 }
 
-/// `reading(seat)`: `{seat, key, family, window_s, families, tokens, covered, why, hold, at_target, ...}` for the asking
-/// seat's key (gen3 `_reading_held`). `why` is set for an UNKNOWN reading; `covered` is false for a seat the collector
-/// never named whose record is not the limits record's provider.
 pub fn reading(r: &Reading, seat: &str, now: f64, k: &Knobs) -> Value {
     let window = k.window_s;
     let mut out = json!({"at": now, "seat": seat, "key": null, "family": null, "window_s": window, "families": {},
@@ -1276,7 +1197,6 @@ fn label(axis: &str) -> &'static str {
     AXES.iter().find(|(a, _, _)| *a == axis).map_or("token", |(_, _, l)| l)
 }
 
-/// The token axes' clause (gen3 `_tokens`).
 pub fn tokens(reading: &Value) -> String {
     reading["tokens"]["axes"]
         .as_object()
@@ -1291,8 +1211,6 @@ pub fn tokens(reading: &Value) -> String {
         .collect()
 }
 
-/// The one sentence a held spawn reads, or null when nothing holds (gen3 `line`).
-/// The key's all-model line (gen3 `key_text`): its median and peak whole minute against the key's limit, or why not.
 fn key_text(total: &Value) -> String {
     if !truthy(Some(total)) || total["max"].is_null() {
         return "key all-model tokens/min (cached included): UNKNOWN (no row in the window carries the collector's in_total)".into();
@@ -1306,16 +1224,12 @@ fn key_text(total: &Value) -> String {
              target input, the fair-share pace's only input", f(&total["median"]) / 1e6, f(&total["max"]) / 1e6, f(&total["minutes"]) as i64)
 }
 
-/// `HH:MM` of `at` in the host's zone (gen3 `time.strftime("%H:%M", time.localtime(at))`).
 fn local_hhmm(at: f64) -> String {
     let t = at.floor() as i64;
     let local = (t + fleetd_infra::time::Zone::local().offset_at(t)).rem_euclid(86_400);
     format!("{:02}:{:02}", local / 3600, local % 3600 / 60)
 }
 
-/// `fleet q planpace` (gen3 `readout`): each key's seats, its all-model line and fair share, then each model family against
-/// its own uncached-input and output limits, its builders, target, 429 share and deaths. `--seat S` reads S's key only.
-/// There is deliberately no pooled token measurement across families.
 pub fn readout(held: &Value, args: &[String], now: f64, k: &Knobs) -> Vec<String> {
     let window = k.window_s;
     if truthy(held.get("error")) {
@@ -1441,8 +1355,6 @@ pub fn line(reading: &Value, k: &Knobs) -> Value {
 mod tests {
     use super::*;
 
-    /// The limits record and the kept targets: absent reads none; there and unreadable is the reading's error, said, never
-    /// no limits or the targets held before (the fail-open sweep of neon's read of 05ae3cd2).
     #[test]
     fn a_limits_record_or_kept_targets_that_do_not_read_are_the_readings_error() {
         let base = std::env::var_os("FRONT_TEST_TMP").map_or_else(std::env::temp_dir, PathBuf::from);

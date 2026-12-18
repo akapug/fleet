@@ -1,5 +1,3 @@
-//! Proposals, replay rehearsal, canonical conditional apply/undo (`retag/1` + in-process
-//! `door.rules` toggle), and store snapshot reader (gen3 `fleetd/calibrate.py:998-1862`).
 
 use super::scan::is_secretish;
 use super::{append_jsonl, has_val, jbool, jstr, read_json_or, sha256_hex, write_json_atomic, Cfg, BLOCK, LABELS, STEER, WHISPER};
@@ -740,7 +738,7 @@ fn toggle_door(old: &[String], action: &str, ident: &str) -> Vec<String> {
 fn cas_set_door<F>(cfg: &Cfg, product: &Product, because: &str, compute: F) -> i64
 where F: Fn(&[String]) -> Vec<String> {
     for _ in 0..4 {
-        let ver = product.version();
+        let Ok(ver) = product.version() else { return 1; };
         let next = compute(&door_read(cfg).0);
         // A calibrate toggle's end is its undo record, so its generated reason is not held to settings.temporary_words.
         let opts = SetOpts { because, expected_version: Some(ver), ends_elsewhere: true, ..Default::default() };

@@ -1,6 +1,3 @@
-//! Typed settings for the console and owner door, matching Gen3 `fleetd/defaults.d/console.json`
-//! and `fleetd/defaults.d/owner.json` (`owner_web.*`). Every limit, timeout, interval, budget,
-//! path template and policy knob lives here rather than as a bare literal in callers.
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
@@ -32,11 +29,10 @@ pub const DEFAULT_WRITE_ROUTES: &[&str] = &[
 /// Default chat reactions (`fleetd/defaults.d/console.json` `console.chat_reacts`).
 pub const DEFAULT_CHAT_REACTS: &[&str] = &["👍", "🎉", "🔥", "❤️", "👀"];
 
-/// Default gauge pages (`fleetd/defaults.d/console.json` `console.gauge_pages`, less vetoed `cutover`).
 pub const DEFAULT_GAUGE_PAGES: &[&str] = &["home", "chat", "health"];
 
 /// Default console residents (`console.residents`). The unit that serves the owner's console.
-pub const DEFAULT_RESIDENTS: &[&str] = &["fleet-fleetd-gen5"];
+pub const DEFAULT_RESIDENTS: &[&str] = &["fleet-fleetd-current"];
 
 /// Default skill homes (`fleetd/defaults.d/console.json` `console.skill_homes`).
 pub const DEFAULT_SKILL_HOMES: &[&str] = &["~/.claude/skills", "~/.claude-homes/*/skills"];
@@ -70,7 +66,6 @@ pub const DEFAULT_READONLY_LEDGERS: &[&str] = &[];
 /// Default owner mood stickers used by the owner door.
 pub const DEFAULT_MOOD_STICKERS: &[&str] = &["star", "rocket", "bullseye", "fire", "heart"];
 
-/// Default cache prefixes kept in `reread` from first fill (`fleetd/console.py:83`).
 pub const DEFAULT_MEMO_KEPT_PREFIXES: &[&str] = &["chat:"];
 
 /// Per-page weight and speed budgets (`fleetd/defaults.d/console.json` `console.page_budget_*`).
@@ -134,11 +129,11 @@ impl Default for PageBudgets {
     fn default() -> Self {
         Self {
             bytes: btree(&[
-                ("*", 65_536), ("chat", 98_304), ("utilization", 131_072), ("features", 131_072),
+                ("*", 65_536), ("chat", 98_304), ("seats", 81_920), ("utilization", 131_072), ("features", 131_072),
                 ("whispers", 524_288), ("sensors", 98_304), ("roster", 262_144),
             ]),
             script_bytes: btree(&[
-                ("*", 3_072), ("home", 12_288), ("chat", 10_240), ("on-you", 8_192), ("models", 9_216),
+                ("*", 3_072), ("home", 12_288), ("chat", 12_288), ("on-you", 8_192), ("models", 9_216),
                 ("sensors", 4_608), ("signing", 4_096), ("experts", 6_144), ("actuators", 6_144),
             ]),
             linked: btree(&[("*", 0)]),
@@ -175,9 +170,12 @@ settings_struct! {
         tailnet_bind: String = String::new(),
         tailnet_peers: BTreeSet<IpAddr> = BTreeSet::new(),
         tailnet_retry_s: u64 = 30,
+        window_ttl_s: u64 = 43_200,
+        window_request_s: u64 = 120,
         write_routes: BTreeSet<String> = owned(DEFAULT_WRITE_ROUTES),
         chat_reacts: Vec<String> = owned(DEFAULT_CHAT_REACTS),
         notice: String = String::new(),
+        timezone: String = String::new(),
         old_url: String = "http://127.0.0.1:7433/".into(),
         residents: Vec<String> = owned(DEFAULT_RESIDENTS),
         user_mode: String = "vibecoder".into(),
@@ -213,7 +211,7 @@ settings_struct! {
         table_stack_px: usize = 760,
         compact_fact_chars: usize = 160,
         room_slug_max_chars: usize = 128,
-        default_chat_room: String = "fleet-rebuild".into(),
+        default_chat_room: String = "fleet-main".into(),
         chat_rooms_shown: usize = 30,
         chat_rows_shown: usize = 40,
         chat_presence_s: u64 = 900,
@@ -282,6 +280,12 @@ settings_struct! {
         max_json_document_bytes: usize = 1_048_576,
         /// `console.decisions_read_bytes`: the owner-decision and owner-ask ledgers read whole up to this, else UNKNOWN.
         decisions_read_bytes: usize = 4_194_304,
+        /// `console.owner_ask_label`: the label that marks a task row as one of the owner's asks, read from the records.
+        /// The code holds no owner's name: this installation sets it to its own label in its config.
+        owner_ask_label: String = "owner-ask".into(),
+        /// `clock.zone`: the owner's clock, an IANA zone name (zoneinfo). Owner-facing times render in it, so the owner
+        /// never does UTC math. The same key the morning report, the burn reset clock and the intent log read.
+        clock_zone: String = "America/Los_Angeles".into(),
         max_log_read_bytes: usize = 262_144,
         max_log_rows: usize = 200,
         max_directory_records: usize = 500,
@@ -301,7 +305,6 @@ fn expanded(template: &str) -> String {
     crate::listen::expand_name(template, &crate::listen::machine_short_hostname())
 }
 
-/// The one canonical name of a loopback surface: `host_name` when set, else the gen3 loopback literal.
 fn canonical_of(host_name: &str, loopback: &str) -> String {
     if host_name.is_empty() {
         loopback.trim().trim_start_matches('[').trim_end_matches(']').to_ascii_lowercase()
@@ -406,8 +409,6 @@ fn ov_ranks_f64(map: &Map<String, Value>, key: &str, dst: &mut BTreeMap<String, 
 }
 
 impl ConsoleSettings {
-    /// The name every browser lands on and every printed link names: `host_name`, or gen3's loopback address when
-    /// `console.host_name` is empty (the rollback).
     pub fn canonical_name(&self) -> String {
         canonical_of(&self.host_name, &self.canonical_host)
     }
@@ -429,8 +430,6 @@ impl ConsoleSettings {
         Ok(())
     }
 
-    /// Clear each name `validate_names` would refuse and say why, so a bad `console.host_name` leaves the console on
-    /// gen3's loopback address and a bad `console.lan_name` serves nothing on the LAN, rather than no console at all.
     pub fn refuse_bad_names(&mut self) -> Vec<String> {
         let mut refused = Vec::new();
         if !self.host_name.is_empty() {
@@ -474,10 +473,8 @@ impl ConsoleSettings {
     pub fn read_timeout(&self) -> Duration { fleetd_infra::time::safe_duration_secs(self.read_timeout_s.max(0.1)) }
     pub fn max_streams(&self) -> usize { self.max_connections.saturating_sub(self.stream_page_slots).max(1) }
 
-    /// TTL in seconds for a page key, sourced from its Gen3 `console.*_ttl_s` setting.
     pub fn page_ttl_s(&self, key: &str) -> f64 {
         match key {
-            // gen3 home_read holds its heavy tiles under console.refresh_s; its fresh ones are read per draw (home_work.rs).
             "home" => self.refresh_s as f64,
             "chat" => self.chat_ttl_s,
             "seats" | "team" | "roster" | "capacity" => self.seats_ttl_s,
@@ -500,7 +497,6 @@ impl ConsoleSettings {
         }
     }
 
-    /// Effective cache TTL: gauge draws read through `console.gauge_refresh_after_s` when longer (gen3 f2bd2a7c38bc).
     pub fn effective_ttl_s(&self, key: &str, gauge: bool) -> f64 {
         let ttl = self.page_ttl_s(key);
         if gauge && ttl > 0.0 && self.gauge_refresh_after_s > 0.0 { ttl.max(self.gauge_refresh_after_s) } else { ttl }
@@ -589,6 +585,13 @@ impl ConsoleSettings {
         ov_f64_between(map, "console.models_ttl_s", 0.0, 3_600.0, &mut self.models_ttl_s);
         ov_text(map, "console.morning_trend_file", &mut self.morning_trend_file);
         ov_text(map, "console.notice", &mut self.notice);
+        if let Some(v) = nonempty_str(map, "console.timezone").or_else(|| nonempty_str(map, "fabd_node.reboot_window_tz")) {
+            self.timezone = v.to_owned();
+        }
+        ov_text(map, "console.owner_ask_label", &mut self.owner_ask_label);
+        // `clock.zone` is the owner's clock for every owner-facing time (the morning report, the burn clock, the intent
+        // log all read it). The console reads the same key so its times are in the owner's zone, not UTC.
+        if let Some(v) = nonempty_str(map, "clock.zone") { self.clock_zone = v.to_owned(); }
         ov_text(map, "console.old_url", &mut self.old_url);
         ov_u64_between(map, "console.old_verb_timeout_s", 1, 600, &mut self.old_verb_timeout_s);
         ov_u64_between(map, "console.old_verb_ttl_s", 0, 86_400, &mut self.old_verb_ttl_s);
@@ -624,6 +627,8 @@ impl ConsoleSettings {
         ov_usize_between(map, "console.slice_turns_shown", 1, 500, &mut self.slice_turns_shown);
         ov_usize_between(map, "console.storage_max_bytes", 1_024, 16_777_216, &mut self.storage_max_bytes);
         ov_usize_between(map, "console.table_stack_px", 320, 2_000, &mut self.table_stack_px);
+        ov_u64_between(map, "console.window_ttl_s", 1, 86_400, &mut self.window_ttl_s);
+        ov_u64_between(map, "console.window_request_s", 1, 600, &mut self.window_request_s);
         ov_u64_between(map, "console.tailnet_retry_s", 1, 3_600, &mut self.tailnet_retry_s);
         ov_f64_between(map, "console.timers_ttl_s", 5.0, 3_600.0, &mut self.timers_ttl_s);
         ov_usize_between(map, "console.tray_max", 1, 64, &mut self.tray_max);
@@ -721,17 +726,14 @@ settings_struct! {
         port: u16 = 0,
         max_sessions: usize = 256,
         session_ttl_s: u64 = 86_400,
+        device_ttl_s: u64 = 7_776_000,
         handoff_ttl_s: u64 = 3_600,
         exchange_ttl_s: u64 = 300,
         verb_timeout_s: u64 = 60,
         read_timeout_s: u64 = 10,
         seat_timeout_s: u64 = 120,
-        // Gen3's asyncio readuntil head bound is its 2**16 stream limit.
         max_header_bytes: usize = 65_536,
         max_body_bytes: usize = 65_536,
-        /// The console listener's port, so the door pages can link back and `/auth`
-        /// can land where gen3's `OwnerWeb.console.port` lands. `0` means no console
-        /// is bound: the door's own "/" is the landing, as gen3 answers without one.
         console_port: u16 = 0,
         receipt_lock_wait_ms: u64 = 5_000,
         receipt_lock_poll_ms: u64 = 10,
@@ -745,7 +747,6 @@ settings_struct! {
 }
 
 impl OwnerDoorSettings {
-    /// The door's one canonical name: `host_name`, or gen3's loopback literal for its bound family when empty.
     pub fn canonical_name(&self) -> String {
         let bound = self.bind_host.trim();
         let loopback = if matches!(bound, "::1" | "[::1]" | "::") { "::1" } else { "127.0.0.1" };
@@ -769,6 +770,7 @@ impl OwnerDoorSettings {
         if let Some(v) = map.get("owner_web.session_ttl_s").and_then(Value::as_u64).filter(|&n| n > 0) {
             self.session_ttl_s = v;
         }
+        ov_u64_between(map, "owner_web.device_ttl_s", 30, 7_776_000, &mut self.device_ttl_s);
         ov_usize_min(map, "owner_web.max_sessions", 1, &mut self.max_sessions);
     }
 }

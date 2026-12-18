@@ -1,5 +1,3 @@
-// fleetd/bones/saiddone.py at_stop + judge, with fleetd/hooks/promises.py, as a hosted rule: said versus done.
-//
 // At a Stop that lets the turn end, the turn just ended is read from the transcript's tail (the host assembles it:
 // saiddone.turn), every promise of its final reply is judged against the turn's own acts, and the seat's still-open
 // promises against this turn's acts. The rule writes nothing: it returns ONE saiddone_record effect, the rows to append
@@ -469,7 +467,6 @@ function findall(re: RegExp, s: string): RegExpExecArray[] {
   return Array.from(s.matchAll(re));
 }
 
-// -- fleetd/hooks/promises.py ------------------------------------------------------------------------------------------
 
 const SPLIT = pyRe(String.raw`(?<=[.!?])\s+|\n`);
 const WORD = pyRe(String.raw`[a-z0-9][a-z0-9'-]*[a-z0-9]|[a-z0-9]`, "g");
@@ -927,7 +924,6 @@ function turnOf(raw: Json): Turn | null {
   };
 }
 
-// -- fleetd/bones/saiddone.py ------------------------------------------------------------------------------------------
 
 const TRAILING = new RegExp("[" + PY_S + "]+$", "u");
 

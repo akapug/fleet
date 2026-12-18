@@ -1,5 +1,3 @@
-// fleetd/hooks/rungs/record.py as a hosted rule: every tool call, recorded once the answer has left.
-//
 // The rung decides nothing: it abstains, and its whole work is three writes after the answer, each a `record_event`
 // effect in the rung's order: the call's record (`record.record`), whether it followed a note the turn fired
 // (`firelog.followed`), and the fab binding sensor's sight of it (`fabbind.observe`). The executor hands each the call's

@@ -6,14 +6,16 @@ license.workspace = true
 description = "Duty 8: tasks, custody, lanes, owner asks."
 autotests = false
 
+[features]
+# The custody read counter (`custody::store_reads`) is test-only: unit tests read it through cfg(test). Nothing enables
+# this feature, so no production build carries the counter (an integration binary that ever needs it would ask for it).
+test-support = []
+
 [dependencies]
 fleetd-infra = { path = "../fleetd-infra" }
 # Duty 2's process census: whether an Agent/Workflow room's parent session is live (the lane board's harness read).
 fleetd-seats = { path = "../fleetd-seats" }
-# Duty 9's chat roster (`fleet lanes` groups lanes by rostered seat, as gen3's Live.roster reads <chat>/.roster.json), and
-# its writer: `fleet stale sweep` posts its digests as keyed machine rows (fleetd_chat::post::machine_row).
 fleetd-chat = { path = "../fleetd-chat" }
-# Duty 11's registry lens: which registered project a path is in (gen3 registryread.project_for_cwd).
 fleetd-store = { path = "../fleetd-store" }
 # Duty 5's clock: duty 8's resident jobs (`resident`) are bodies mounted on it, as duty 10's planner mounts its own.
 fleetd-bones = { path = "../fleetd-bones" }
@@ -22,8 +24,6 @@ serde_json = "=1.0.154"
 
 [dev-dependencies]
 fleetd-infra = { path = "../fleetd-infra", features = ["test-support"] }
-# Black-box tests serve the real front in-process and drive gen3's Go client at it (tests/common). A dev-dependency
-# cycle (the front links this crate) is one Cargo allows: integration tests link the same library the front does.
 fleetd-front = { path = "../fleetd-front" }
 # Duty 10's census, which the lane census takes its running verdicts from (lane_census::seat_rows' `running`), as the front
 # binds it: the unit and black-box teeth read through the same census the lane-end tick does.

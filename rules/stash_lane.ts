@@ -1,6 +1,3 @@
-// fleetd/hooks/rungs/stash_lane.py as a hosted rule: a bare `git stash pop`/`apply` in a lane worktree takes whatever is
-// on top of the shared stash stack — another lane's work — and pops it into the wrong worktree as a conflict.
-//
 // Ported by hand, line for line. The rung's decision is pure given three reads of the world, each asked as a fact:
 //   `git.calls`     the call's `git stash` commands, as `_git.git` finds them (the verb, its words, `-h`/`--help`);
 //   `git.worktree`  `stash_lane._worktree(at)`: is `at` a linked worktree, and its HEAD's branch (`_git.head`);

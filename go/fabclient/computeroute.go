@@ -1,8 +1,5 @@
 package fabclient
 
-// Gen5 port of gen3 front routing for `fab` (client/cmd/fleet/computeroute.go, computeclient.go,
-// client/internal/fabsettings, and the home/registry resolution of client/internal/envhome).
-//
 // An unbound fab call (no FABD_CLIENT_ROOT, FABD_SOCKET or --client-root) resolves its client root
 // in-process with zero Python hops:
 //   - dispatch verbs (test, build, job, run, jest, js, vitest) and host-first forms (`NODE test ...`,
@@ -46,7 +43,6 @@ import (
 	"time"
 )
 
-// Routed verb categories, matching gen3 computeroute.go / routewrap.py.
 var (
 	RouteDispatchVerbs = []string{"test", "build", "job", "run", "jest", "js", "vitest"}
 	RouteJobReads      = []string{"status", "tail", "kill", "artifacts", "log", "logs"}
@@ -109,8 +105,6 @@ func jsonNumPtr(s string) *json.Number {
 	return &n
 }
 
-// shippedRouteLaws mirrors rust/crates/fleetd-store/src/settings/shipped_fab.json so gen5's standalone
-// fabclient needs no gen3 release tree on disk while honoring a release catalog when one is supplied.
 var shippedRouteLaws = map[string]*routeSettingLaw{
 	routeKey:        {Type: "choice", Scope: "project", Default: "test", Choices: []string{"test", "land"}},
 	clientRootKey:   {Type: "text", Scope: "project", Default: "", EmptyOK: true},
@@ -452,10 +446,6 @@ func routeFleetHome() (string, error) {
 	return resolveHomeDir(".fleet", "fleet", "FLEET_HOME", "MELD_HOME")
 }
 
-func routeFabHome() (string, error) {
-	return resolveHomeDir(".fab", "fab", "FAB_HOME", "FLEET_HOME", "MELD_HOME")
-}
-
 func routeRegistryPath() (string, error) {
 	home, err := routeFleetHome()
 	if err != nil {
@@ -476,8 +466,6 @@ type RouteState struct {
 	deferSubmitOnboard bool
 }
 
-// NewRouteState constructs a RouteState for the current environment. release may be empty in gen5's
-// standalone fabclient (embedded catalog laws stand), or name a release tree carrying fleetd/fab-defaults.json.
 func NewRouteState(release string) (*RouteState, error) {
 	tree := ""
 	if release != "" {
@@ -487,7 +475,7 @@ func NewRouteState(release string) (*RouteState, error) {
 		}
 		tree = resolved
 	}
-	fab, err := routeFabHome()
+	fab, err := FabHome()
 	if err != nil {
 		return nil, err
 	}
@@ -1151,14 +1139,14 @@ func (s *RouteState) ModuleRunner(line []string, project string) ([]string, stri
 	for _, w := range list {
 		word, _ := w.(string)
 		if !runnerWord.MatchString(word) {
-			return nil, fmt.Sprintf("%s for %s holds %q, which gen 1's module step cannot carry unquoted; set words of %s only",
+			return nil, fmt.Sprintf("%s for %s holds %q, which early's module step cannot carry unquoted; set words of %s only",
 				moduleRunnerKey, project, word, runnerWord.String()), nil
 		}
 		words = append(words, word)
 	}
 	found := len(engineStep.FindAllStringIndex(command[2], -1))
 	if found != 1 || strings.Count(command[2], engineModuleRun) != 1 {
-		return nil, fmt.Sprintf("%s is set for %s, and this gen 1 module job's engine step is not the one shape the hop swaps "+
+		return nil, fmt.Sprintf("%s is set for %s, and this early module job's engine step is not the one shape the hop swaps "+
 			"(%d found), so its engine's verdict would stand for the project's tests. Nothing ran. Roll back: drop %s from "+
 			"<fab home>/%s/settings.json", moduleRunnerKey, project, found, moduleRunnerKey, project), nil
 	}
@@ -1167,7 +1155,7 @@ func (s *RouteState) ModuleRunner(line []string, project string) ([]string, stri
 		m := engineStep.FindStringSubmatch(hit)
 		return "timeout " + m[1] + " " + m[2] + " " + runner + ` "$1"` + m[3]
 	})
-	fmt.Fprintf(s.stderr(), "fab: %s for %s: each module runs under `%s`, not gen 1's engine (its LANDFAST-ENGINE line names "+
+	fmt.Fprintf(s.stderr(), "fab: %s for %s: each module runs under `%s`, not early's engine (its LANDFAST-ENGINE line names "+
 		"what was shipped and checked, not what ran)\n", moduleRunnerKey, project, runner)
 	return append(append(append([]string(nil), line[:cut+1]...), "bash", "-c"), script), "", nil
 }
@@ -1298,8 +1286,6 @@ const (
 	probeRefused
 	probeSilent
 	probeAbsent
-	// probeNotFound: fabd answered NOT_FOUND, it holds no such job under that binding (gen5 reads a job past its load
-	// window from the store, so this is the store's answer, not a refusal).
 	probeNotFound
 )
 
@@ -1590,8 +1576,6 @@ func sweepVariants(variants []JobRootBinding, job string, timeout time.Duration,
 	return found.Load(), silent.Load()
 }
 
-// probeJobRoot asks one binding for job. Only Gen5's exact wrong-scope answer to a bound ask is evidence
-// for sweeping more bindings; transport and other server refusals do not establish that the job exists.
 func probeJobRoot(b JobRootBinding, job string, timeout time.Duration) int {
 	if !HoldsClient(b.Root) {
 		return probeAbsent
@@ -1621,7 +1605,6 @@ func probeJobRoot(b JobRootBinding, job string, timeout time.Duration) int {
 
 // --------------------------------------------------------------------------------------- unified routing decision API
 
-// RouteOptions configures ResolveCall. All fields are optional in standalone gen5 mode.
 type RouteOptions struct {
 	ReleaseTree string
 	LookupEnv   func(string) string
@@ -1780,7 +1763,6 @@ func checkRouteStart(args []string, lookup func(string) string) *RouteDecision {
 	return nil
 }
 
-// ResolveNative ports gen3 computeNative for an unbound compute/read call.
 func (s *RouteState) ResolveNative(args []string, lookup func(string) string) *RouteDecision {
 	if stop := checkRouteStart(args, lookup); stop != nil {
 		return stop
@@ -1801,10 +1783,9 @@ func (s *RouteState) resolveJobRead(args []string) *RouteDecision {
 	if args[0] == "status" && !NamesAJob(args) {
 		return s.resolveNodeRead(args)
 	}
-	return routeRefusal(2, "fab %s: name a fabd job (job_ and 24 hex); a gen 1 runner's job is not read in fleet 0.1", args[0])
+	return routeRefusal(2, "fab %s: name a fabd job (job_ and 24 hex); a early runner's job is not read in fleet 0.1", args[0])
 }
 
-// ResolveServe ports gen3 computeServe (routewrap --serve): job reads, node reads, host-first rewrites, dispatch.
 func (s *RouteState) ResolveServe(args []string, lookup func(string) string) *RouteDecision {
 	if stop := checkRouteStart(args, lookup); stop != nil {
 		return stop
@@ -1824,7 +1805,6 @@ func (s *RouteState) ResolveServe(args []string, lookup func(string) string) *Ro
 	return s.resolveDispatch(line)
 }
 
-// ResolveBind ports gen3 computeBind (routewrap --bind) for workflow and identity verbs (whoami, book, land, pr, agreement).
 func (s *RouteState) ResolveBind(args []string, lookup func(string) string) *RouteDecision {
 	if stop := checkRouteStart(args, lookup); stop != nil {
 		return stop
@@ -1867,9 +1847,6 @@ func (s *RouteState) ResolveBind(args []string, lookup func(string) string) *Rou
 	return s.clientDecision(args, root, bound, false)
 }
 
-// ResolveCall is the unified front-routing entry point for gen5's fabclient CLI.
-// Bound calls (--client-root, FABD_CLIENT_ROOT, FABD_SOCKET) and help asks pass straight through
-// without scanning registry or settings; unbound calls resolve via computeroute rules.
 func ResolveCall(args []string, opts RouteOptions) *RouteDecision {
 	if len(args) == 0 || routeAsksHelp(args[1:]) {
 		return &RouteDecision{Line: args, Env: map[string]string{}}

@@ -1,15 +1,3 @@
-//! The resident gc loop's owner and its verb: `fleet gc` (gen3 fleetd/gcloop.py Owner, serve, _outcomes, _status). A verb
-//! hands one pass to the owner's own thread and answers a receipt at once, or the pass's outcomes when it ends within
-//! `gcloop.receipt_wait_s` (`--wait`: `gcloop.wait_s`). Each step is a gen3 body: retention (gc_retain.rs), retire-rooms
-//! (gc_rooms.rs), trash-reap (gc_trash.rs), disk (gc_disk.rs), pack-index (gc_packs.rs), memory-gc (memory_gc.rs). One
-//! step's failure never stops a pass.
-//!
-//! COST FOLLOWS WORK, NOT THE CLOCK (gen3 gcloop.py). Before a scheduled step runs, its witness is read (gc_witness.rs): a
-//! digest of what its verdicts read. A step whose witness matches its last run's, whose only failures, if any, were its
-//! items' (a stream, a room, a repository: the record's `failed` rows, said once) and whose own next-due time has not come
-//! is skipped, for at most `gcloop.max_skip_s`. The work-gc walk keeps a repository-by-repository cursor in this state
-//! file, so a pass a restart cut resumes after the last repository it finished. A verb's pass never skips.
-//!
 //! A pass that applies saves the per-step record to `<global>/.state/gcloop.json` and
 //! posts one FYI row when a step acted or failed.
 
@@ -32,7 +20,6 @@ pub const STALE_ALARM_TITLE: &str = "resident gc loop stale";
 /// This owner's name in the pieces off document.
 pub const PIECE: &str = "gc";
 
-/// gen3 gcloop.ALL_STEPS, in its order.
 pub const ALL_STEPS: [&str; 13] = ["retention", "work-gc", "work-reap", "worktree-gc", "retire-rooms", "disk", "pack-index",
                                    "trash-reap", "ledger-verify", "memory-gc", crate::seat_archive::STEP, crate::settings_lapse::STEP,
                                    ORCA_PROJECTS];
@@ -50,7 +37,6 @@ pub const TRASH_SIZE_AUDIT_EVERY_KEY: &str = "trash.size_audit_every_s";
 pub const STEP_CPU_BUDGET_KEY: &str = "gcloop.step_cpu_budget_s";
 /// Seconds between cold from-byte-0 ledger-verify proofs while scheduled passes extend the proven seal in memory (0 = always cold).
 pub const LEDGER_FULL_VERIFY_S_KEY: &str = "gcloop.ledger_full_verify_s";
-/// The steps whose error makes the verb exit 1 (gen3 _outcomes).
 pub const NONZERO_ERR_STEPS: [&str; 5] = ["work-gc", "work-reap", "retire-rooms", "worktree-gc", "ledger-verify"];
 
 pub const GC_USAGE: &str = concat!(
@@ -59,11 +45,14 @@ pub const GC_USAGE: &str = concat!(
     "       fleet gc --pass ID [--json]\n",
     "       fleet gc --step STEP [--apply | --dry] [--json] [--wait]      (STEP: retention, work-gc, work-reap, worktree-gc, retire-rooms, disk, pack-index, trash-reap, ledger-verify, memory-gc, seat-archive, settings-lapse, orca-projects)\n",
     "       fleet gc --step trash-reap [--apply | --dry] [--early] [--json] [--wait]\n",
+    "       fleet gc --step trash-reap --manifest PATH --manifest-sha256 HEX --only LIST [--json]   (deletes nothing)\n",
     "       fleet chat retire-rooms [--apply] [--idle-days N]   (the retire-rooms step)\n",
     "  The resident runs every step each gcloop.pass_every_s, skipping one whose inputs did not move; bare and --dry\n",
     "  print the retention table's verdicts and touch nothing; --apply runs the retention step now. work-gc is\n",
     "  `fab work gc` in process (work-reap is the same pass); worktree-gc's rooms are work-gc's; trash-reap\n",
     "  permanently deletes trash entries past trash.retention_days, and --early runs its oldest-first alarm path now.\n",
+    "  --only LIST (a file, one entry path a line) writes those rows of a finished dry pass as a manifest of their own and\n",
+    "  prints its path and sha256: what a reviewer agrees to and --apply --manifest takes, when only part of a pass may go.\n",
     "  memory-gc is report-only and refuses --apply. seat-archive archives stopped seats idle past\n",
     "  seats.archive_sweep.idle_days (a scheduled pass only reports while seats.archive_sweep.report_only is on).\n",
     "  settings-lapse writes each --until dose whose deadline passed out of the fleet and fab overrides, back to the\n",
@@ -85,8 +74,8 @@ pub const NOT_MOUNTED: &str = "fleet gc: the resident gc loop is not mounted her
 // ---------------------------------------------------------------------------
 
 fn read_saved_state(path: &Path) -> Option<Map<String, Value>> {
-    let text = std::fs::read_to_string(path).ok()?;
-    let Value::Object(doc) = serde_json::from_str::<Value>(&text).ok()? else { return None };
+    let bytes = fleetd_infra::fs::read_regular(path).ok()?;
+    let Value::Object(doc) = serde_json::from_slice::<Value>(&bytes).ok()? else { return None };
     doc.get("steps")?.as_object()?;
     Some(doc)
 }
@@ -357,7 +346,6 @@ fn count_lines(counts: &Map<String, Value>) -> Vec<String> {
 // the owner
 // ---------------------------------------------------------------------------
 
-/// One step's outcome (gen3 run_step's dict). `acts` and `would` are the step's own rows.
 #[derive(Debug, Clone, Default)]
 pub struct StepOutcome {
     pub step: String,
@@ -394,7 +382,6 @@ impl StepOutcome {
         }
     }
 
-    /// The outcome as gen3's `--json` prints it (every field but its lines).
     pub fn json(&self) -> Value {
         let mut m = Map::new();
         m.insert("step".into(), json!(self.step));
@@ -422,7 +409,8 @@ impl StepOutcome {
 
 /// This thread's CPU seconds (Python's time.thread_time), from /proc/thread-self/stat.
 fn thread_time() -> f64 {
-    let Ok(text) = std::fs::read_to_string("/proc/thread-self/stat") else { return 0.0 };
+    let Ok(bytes) = fleetd_infra::fs::read_regular(Path::new("/proc/thread-self/stat")) else { return 0.0 };
+    let Ok(text) = String::from_utf8(bytes) else { return 0.0 };
     let tail = text.rsplit_once(')').map(|(_, t)| t).unwrap_or("");
     let f: Vec<&str> = tail.split_whitespace().collect();
     let tick = |i: usize| f.get(i).and_then(|x| x.parse::<f64>().ok()).unwrap_or(0.0);
@@ -437,7 +425,6 @@ fn pair(a: &str, b: &str) -> Value {
     json!([a, b])
 }
 
-/// Posts one row from the gc sender into a room (gen3 compose.py: `machine_row(text, "worktree-gc", room=room)`).
 pub type Poster = Arc<dyn Fn(&str, &str) -> Result<(), String> + Send + Sync>;
 
 /// One ledger's in-memory proven causal-chain seal and the time of its last full cold proof from byte 0.
@@ -467,8 +454,6 @@ pub struct GcHome {
 }
 
 impl GcHome {
-    /// The owner over the front's own homes, bound to duty 9's roster and the live `/proc` + waiter + seat-roster
-    /// session liveness census (gen3 `gcloop.liveness_reader`).
     pub fn under(global: &Path, chat_dir: &Path, chat_root: &Path) -> GcHome {
         let (fleet_global, fleet_home, fab_global) = crate::estate_roots(global);
         let store = fleetd_chat::ChatStore::new(chat_dir, chat_root);
@@ -491,22 +476,17 @@ impl GcHome {
         Settings::load(&self.global)
     }
 
-    /// The panes a removal pass keeps rooms for, on the host in effect: the resident's own environment may name it or turn it
-    /// off, as gen3's resident read its own.
     fn panes(&self) -> Result<fleetd_seats::host::PaneCensus, String> {
         let word = std::env::var(fleetd_seats::host::METAHARNESS_ENV).unwrap_or_default();
         fleetd_seats::duty::pane_census(&self.global, &self.chat_root, &word)
     }
 
-    /// Whether the resident GC owner is mounted here (gen3 compose.py mount_loops):
-    /// `gcloop.enabled` is on and `<fab_global>/tasks.jsonl` is a file.
     pub fn is_mounted(&self, settings: &Settings) -> bool {
         settings.bool("gcloop.enabled")
             && !self.fab_global.as_os_str().is_empty()
             && self.fab_global.join("tasks.jsonl").is_file()
     }
 
-    /// gen3 Owner.scheduled_steps: configured `gcloop.steps` plus `ledger-verify`.
     pub fn scheduled_steps(&self, settings: &Settings) -> Vec<String> {
         let mut steps: Vec<String> = settings
             .words("gcloop.steps")
@@ -519,7 +499,6 @@ impl GcHome {
         steps
     }
 
-    /// Seconds until `step` is next due (gen3 Owner._step_delay).
     pub fn step_delay(state: &Map<String, Value>, step: &str, now: f64, period: f64) -> f64 {
         let kept = state.get("steps").and_then(Value::as_object).and_then(|m| m.get(step)).and_then(Value::as_object);
         let stamp = kept.and_then(|k| {
@@ -537,7 +516,6 @@ impl GcHome {
         (period.max(1.0) - (now - stamp)).max(0.0)
     }
 
-    /// Earliest scheduled step's due delay (gen3 Owner.next_delay).
     pub fn next_delay(&self, settings: &Settings, now: f64) -> f64 {
         let period = settings.int("gcloop.pass_every_s").max(1) as f64;
         let steps = self.scheduled_steps(settings);
@@ -548,8 +526,6 @@ impl GcHome {
         steps.iter().map(|s| Self::step_delay(&state, s, now, period)).fold(f64::INFINITY, f64::min).min(period)
     }
 
-    /// First scheduled pass delay after startup (gen3 Owner.first_delay): preserves persisted per-step
-    /// cadence across restarts while flooring at `gcloop.first_pass_s`.
     pub fn first_delay(&self, settings: &Settings, now: f64) -> f64 {
         let floor = settings.int("gcloop.first_pass_s").max(1) as f64;
         floor.max(self.next_delay(settings, now)).max(1.0)
@@ -694,10 +670,9 @@ impl GcHome {
         }
     }
 
-    /// gen3 pieces.off_state for the gc piece: why it is off, else None.
     fn piece_off(&self) -> Option<String> {
         let path = self.global.join("pieces").join("off.json");
-        let raw = match std::fs::read(&path) {
+        let raw = match fleetd_infra::fs::read_regular(&path) {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return None,
             Err(e) => return Some(format!("the pieces off document is unreadable ({}); nothing moves", crate::py_exc_name(&e))),
             Ok(b) => b,
@@ -714,11 +689,6 @@ impl GcHome {
         Ctx::new(settings, &self.global, &self.chat_dir, &self.fab_global, liveness, roster, now, crate::gc_retain::expand_user("~"))
     }
 
-    /// gen3 compose.py verify_ledgers: verify the task ledger and the Follow ledger through the one chain verifier,
-    /// the Follow ledger under the lock its writers take; one owner's failure never hides the other's result.
-    /// Scheduled passes (`!explicit`) extend the in-memory proven seal over newly appended bytes while inside
-    /// `gcloop.ledger_full_verify_s`, and run a full cold proof from byte 0 when that clock elapses, when the setting
-    /// is 0, when `explicit` is true, or whenever the seal cannot extend cleanly.
     fn ledger_verify(&self, settings: &Settings, now: f64, force_full: bool) -> (Vec<String>, Vec<String>) {
         let (mut lines, mut errors) = (Vec::new(), Vec::new());
         let full_verify_s = settings.int(LEDGER_FULL_VERIFY_S_KEY).max(0) as f64;
@@ -737,8 +707,6 @@ impl GcHome {
         (lines, errors)
     }
 
-    /// One step's outcome (gen3 Owner.run_step) over `ctx`, the reads its witness took; never fails. `walk` is the room walk
-    /// a cut left and where this one is kept.
     #[allow(clippy::too_many_arguments)]
     pub fn run_step(&self, ctx: &Ctx, step: &str, apply: bool, idle_days: Option<f64>, explicit: bool, reap: &crate::gc_trash::Opts,
                    walk: Option<crate::gc_work::Walk>) -> StepOutcome {
@@ -927,8 +895,6 @@ impl GcHome {
             "worktree-gc" | "work-gc" | "work-reap" => match crate::gc_work::repos(settings, &self.global, &self.fab_global) {
                 Err(e) => out.error = Some(e),
                 Ok(repos) => {
-                    // A scheduled pass collects only when gcloop.worktree_auto_apply is on (gen3's key for scheduled
-                    // landed-worktree collection, whose rooms are work-gc's); an explicit --apply always collects.
                     let live = apply && (explicit || settings.bool(WORKTREE_AUTO_APPLY));
                     let mut got = match step {
                         "worktree-gc" => crate::gc_work::worktree_gc(&repos),
@@ -1017,9 +983,6 @@ impl GcHome {
         apply && (explicit || settings.bool(gate))
     }
 
-    /// Why a scheduled pass skips a step (gen3 Owner._skip): its inputs read as they did at its last run, that run failed
-    /// at nothing but items, its own next-due time has not come, and it ran less than `gcloop.max_skip_s` ago. An unknown
-    /// witness, or a walk a cut left, runs it.
     fn skip(settings: &Settings, kept: &Map<String, Value>, seen: Option<&str>, now: f64) -> Option<String> {
         let is = |key: &str| kept.get(key).and_then(Value::as_bool) == Some(true);
         let at = |key: &str| kept.get(key).and_then(valid_stamp);
@@ -1032,7 +995,6 @@ impl GcHome {
         Some(format!("inputs unchanged since {said}"))
     }
 
-    /// gen3 Owner._pass with `force`: every step runs (a verb's pass never skips on its witness).
     pub fn run_pass(&self, steps: &[String], apply: bool, post: bool, idle_days: Option<f64>, reap: &crate::gc_trash::Opts) -> Vec<StepOutcome> {
         self.run_pass_with(steps, apply, post, true, idle_days, reap)
     }
@@ -1165,7 +1127,6 @@ impl GcHome {
             }
             outcomes.push(got);
             if apply && state_err.is_none() {
-                // gen3 hotfix (gcloop _checkpoint): a finished step's record is on disk before the next step starts.
                 self.save_state(&state, &mut outcomes);
             }
         }
@@ -1200,9 +1161,7 @@ impl GcHome {
         outcomes
     }
 
-    /// Write the pass's state through the one atomic write. It runs after each applying step and at the pass's end, so a
-    /// resident stopped mid-pass keeps every step that finished (gen3 12-05: a 78-min pass under 30-46-min front lives never
-    /// finished, and each start ran it again from its first step). A failed write is an outcome row, never a raise.
+    /// Write the pass's state through the one atomic write.
     fn save_state(&self, state: &Map<String, Value>, outcomes: &mut Vec<StepOutcome>) {
         let text = fleetd_infra::pyjson::dumps_value(&Value::Object(state.clone()), Some(1), true);
         let saved = std::fs::create_dir_all(self.global.join(".state")).and_then(|_| atomic_write_bytes(&self.state_path(), text.as_bytes()));
@@ -1361,7 +1320,6 @@ fn verify_ledger(
     }
 }
 
-/// gen3 gcloop._git: `git -C repo args`, bounded at 60 s; a non-zero exit raises with git's stderr.
 pub fn run_git(repo: &Path, args: &[&str]) -> Result<String, String> {
     let mut cmd = std::process::Command::new("git");
     cmd.arg("-C").arg(repo).args(args);
@@ -1386,8 +1344,7 @@ pub struct PassResult {
     pub error: Option<String>,
 }
 
-/// What one pass was asked to do. A request joins a running pass only when it asks for exactly this; any other is
-/// refused busy, so a scoped dry request never answers with another request's report (task/13612, codex 2ec56321).
+/// What one pass was asked to do.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Request {
     pub steps: Vec<String>,
@@ -1685,8 +1642,6 @@ impl GcCli {
         out
     }
 
-    /// `fleet gc` (gen3 gcloop.py `serve`). The resident mount gates scheduled and applying work. An
-    /// explicitly dry, registered-root trash preview uses the same pass owner without enabling the scheduler.
     pub fn serve(&self, raw_args: &[&str], mounted: bool) -> CommandOutput {
         if asks_help(raw_args) {
             return CommandOutput::ok(GC_USAGE, json!({ "usage": GC_USAGE }));
@@ -1778,6 +1733,14 @@ impl GcCli {
             digest = Some(hex.to_string());
             args.drain(i..i + 2);
         }
+        let mut only: Option<PathBuf> = None;
+        if let Some(i) = args.iter().position(|a| *a == "--only") {
+            let Some(path) = args.get(i + 1).filter(|p| !p.is_empty() && !p.starts_with("--")) else {
+                return usage();
+            };
+            only = Some(PathBuf::from(path));
+            args.drain(i..i + 2);
+        }
         let bad = args.iter().any(|a| !matches!(*a, "--dry" | "--apply" | "--early" | "--wait"));
         let (has_dry, has_apply, has_early, has_wait) = (args.contains(&"--dry"), args.contains(&"--apply"), args.contains(&"--early"), args.contains(&"--wait"));
         let reaps = step == Some("trash-reap");
@@ -1800,6 +1763,11 @@ impl GcCli {
         if manifest.is_some() && !roots.is_empty() {
             let said = "fleet gc --step trash-reap: --manifest binds the one root its dry pass ran; --root is not taken with it; nothing ran".to_string();
             return CommandOutput::err(2, said.clone(), json!({ "error": "manifest_with_root", "said": said }));
+        }
+        if let Some(list) = &only {
+            if !reaps || has_apply || has_early || has_wait { return usage(); }
+            let (Some(source), Some(hex)) = (&manifest, &digest) else { return usage() };
+            return self.serve_subset(source, hex, list, as_json);
         }
         // A reviewed dry manifest is read once, here: its bytes must hash to the reviewed digest before anything else, and
         // the pass runs on those parsed bytes.
@@ -1860,8 +1828,6 @@ impl GcCli {
         CommandOutput::ok(format!("{head}\n{said}"), receipt_json(state, &pass))
     }
 
-    /// `fleet chat retire-rooms [--apply | --dry] [--idle-days N] [--json] [--wait]`
-    /// (gen3 `cli_chat_write.rs::retirement`, which dispatches to `gc --step retire-rooms ARGS`).
     pub fn serve_retire_rooms(&self, raw_args: &[&str], mounted: bool) -> CommandOutput {
         if asks_help(raw_args) {
             return CommandOutput::ok(GC_USAGE, json!({ "usage": GC_USAGE }));
@@ -1877,6 +1843,32 @@ impl GcCli {
         forwarded.push("retire-rooms");
         forwarded.extend_from_slice(raw_args);
         self.serve(&forwarded, mounted)
+    }
+
+    /// `--only`: part of a finished dry pass as a manifest of its own (crate::gc_trash::write_subset). No pass runs.
+    fn serve_subset(&self, source: &Path, sha256: &str, list: &Path, as_json: bool) -> CommandOutput {
+        let refused = |code: &str, why: String| {
+            let said = format!("fleet gc --step trash-reap --only: REFUSED {why}; nothing written");
+            CommandOutput::err(2, said.clone(), json!({ "error": code, "said": said }))
+        };
+        let only = match fleetd_infra::fs::read_no_follow(list, crate::gc_trash::MANIFEST_MAX_BYTES, false) {
+            Ok((bytes, _)) => match String::from_utf8(bytes) {
+                Ok(text) => text,
+                Err(_) => return refused("subset_refused", format!("the list {} is not UTF-8", list.display())),
+            },
+            Err(e) => return refused("subset_refused", format!("the list {} cannot be read ({e})", list.display())),
+        };
+        let now = fleetd_infra::time::UtcTimestamp::now().map_or(0.0, fleetd_infra::time::UtcTimestamp::as_unix_f64);
+        match crate::gc_trash::write_subset(&self.home.settings(), &self.home.global, now, source, sha256, &only) {
+            Err(e) => refused(e.code, e.said),
+            Ok(s) => {
+                let doc = json!({"manifest": s.path.to_string_lossy(), "sha256": s.sha256, "entries": s.entries, "bytes": s.bytes,
+                                 "subset_of": source.to_string_lossy(), "source_sha256": sha256});
+                let said = format!("trash-reap: wrote {} entries ({}) of {} to {}\n  sha256 {}\n  nothing deleted; once it is reviewed: fleet gc --step trash-reap --apply --manifest {} --manifest-sha256 {} --wait",
+                                   s.entries, crate::gc_trash::human(s.bytes), source.display(), s.path.display(), s.sha256, s.path.display(), s.sha256);
+                CommandOutput::ok(if as_json { serde_json::to_string(&doc).unwrap_or_default() } else { said }, doc)
+            }
+        }
     }
 
     fn serve_pass_result(&self, ident: i64, as_json: bool, mounted: bool) -> CommandOutput {
@@ -1903,19 +1895,15 @@ impl GcCli {
 
 use fleetd_infra::argv::asks_help;
 
-/// gen3 gcloop.SESSION_VARS: session variables read from a live waiter's launch-time environ.
 const SESSION_VARS: [&str; 3] = ["CLAUDE_CODE_SESSION_ID", "CLAUDE_CODE_CHILD_SESSION", "CLAUDE_CODE_BRIDGE_SESSION_ID"];
 
-/// gen3 gcloop.liveness_reader + seat_sessions + programs_gone: live sessions from the `/proc` harness census,
-/// live waiters' session vars, and every rostered seat not proven `NOT_RUNNING`. Fails closed on an incomplete
-/// `/proc` census or an unreadable roster.
 pub fn liveness_reader(proc_root: PathBuf, global: PathBuf, chat_dir: PathBuf, chat_root: PathBuf, roster: Arc<RosterFn>) -> Arc<LivenessFn> {
     Arc::new(move || read_liveness(&proc_root, &global, &chat_dir, &chat_root, &*roster))
 }
 
 fn read_liveness(proc_root: &Path, global: &Path, chat_dir: &Path, chat_root: &Path, roster: &RosterFn) -> Result<Live, String> {
     use fleetd_seats::census::{walk, Kind, ProcFs, RealProc, Source, WalkOptions};
-    use fleetd_seats::sessions::{codex_session, gen3_session_action, harness_session, SessionConfig};
+    use fleetd_seats::sessions::{codex_session, prior_session_action, harness_session, SessionConfig};
     let proc_fs = RealProc { root: proc_root.to_path_buf() };
     let opts = WalkOptions { state_dir: Some(chat_root.to_path_buf()), ..Default::default() };
     let mut census = walk(&proc_fs, &opts);
@@ -1932,9 +1920,9 @@ fn read_liveness(proc_root: &Path, global: &Path, chat_dir: &Path, chat_root: &P
     for row in &census.rows {
         let sid = row.session.clone().or_else(|| match row.kind {
             Kind::Anthropic => row.home.as_deref()
-                .and_then(|h| gen3_session_action(&harness_session(Path::new(h), row.pid as u32, &row.starttime.to_string(), &sess_cfg)).map(str::to_owned))
+                .and_then(|h| prior_session_action(&harness_session(Path::new(h), row.pid as u32, &row.starttime.to_string(), &sess_cfg)).map(str::to_owned))
                 .or_else(|| resume_sid_from_proc(&proc_fs, row.pid)),
-            Kind::Codex => gen3_session_action(&codex_session(row.pid as u32, &sess_cfg)).map(str::to_owned),
+            Kind::Codex => prior_session_action(&codex_session(row.pid as u32, &sess_cfg)).map(str::to_owned),
             _ => None,
         });
         if let Some(s) = sid.filter(|s| !s.is_empty()) { full.insert(s); }
@@ -2020,7 +2008,7 @@ mod tests {
 
     impl TmpHome {
         fn new(tag: &str) -> Self {
-            let p = std::env::temp_dir().join(format!("gen5-gcloop-hardening-{tag}-{}", std::process::id()));
+            let p = std::env::temp_dir().join(format!("current-gcloop-hardening-{tag}-{}", std::process::id()));
             let _ = std::fs::remove_dir_all(&p);
             std::fs::create_dir_all(&p).unwrap();
             Self(std::fs::canonicalize(&p).unwrap())
@@ -2110,7 +2098,6 @@ mod tests {
         // Mount the task fold so is_mounted() is true.
         std::fs::write(fab_global.join("tasks.jsonl"), "").unwrap();
 
-        // Flag validation parity with gen3 cli_chat_write.rs.
         let bad_idle = duty.serve_retire_rooms(&["--idle-days", "0"]);
         assert_eq!(bad_idle.rc, 2);
         assert!(bad_idle.stderr.contains("at least 1"));
@@ -2139,7 +2126,7 @@ mod tests {
 
     #[test]
     fn audit18_gcloop_corrupt_state_and_alarm_not_wiped() {
-        let dir = std::env::temp_dir().join(format!("gen5-audit18-gcloop-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("current-audit18-gcloop-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let global = dir.join("global");
         let chat_dir = dir.join("chat");

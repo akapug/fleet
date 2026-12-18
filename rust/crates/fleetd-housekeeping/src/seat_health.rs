@@ -1,7 +1,3 @@
-//! The seat doctor's live seat-health api check (Gen3 `fleetd/seats/doctor.py` over `seathealthread.py`, hotfix
-//! `b28fb91e2066`). The reading itself is duty 2's (`fleetd_seats::health_read`: the proxy-usage ledger fold and
-//! errored-turn arm bound to each seat's standing archive record and hook record); this module turns it into a doctor
-//! `Check` without collapsing `Reading::Unknown` into `OK` and without writing checkpoints from a read-only doctor call.
 
 use crate::doctor::{Check, FAULT, OK};
 use fleetd_infra::ledger_resume::{self, checkpoint_path};
@@ -260,5 +256,31 @@ mod tests {
             fold.remedy.contains("fleet seat fold neon-worker"),
             "expected fold remedy: {fold:?}"
         );
+    }
+
+    #[test]
+    fn seat_api_check_reads_daily_rotated_proxy_usage_files() {
+        let s = Scratch::new("daily");
+        let t = |iso: &str| fleetd_infra::time::UtcTimestamp::parse_rfc3339(iso).unwrap().as_unix_f64();
+        let now = t("2026-12-16T00:05:00Z");
+        let seat = "neon-worker";
+
+        fs::write(
+            s.root.join("proxy-usage-2026-12-15.jsonl"),
+            format!("{}\n", fail_row(t("2026-12-15T23:59:00Z"), seat, "sess-main", 413, "request_too_large")),
+        )
+        .expect("write day 15");
+        fs::write(
+            s.root.join("proxy-usage-2026-12-16.jsonl"),
+            format!(
+                "{}\n{}\n",
+                fail_row(t("2026-12-16T00:01:00Z"), seat, "sess-main", 413, "request_too_large"),
+                fail_row(t("2026-12-16T00:03:00Z"), seat, "sess-main", 413, "request_too_large"),
+            ),
+        )
+        .expect("write day 16");
+
+        let got = seat_api_check(&s.root, seat, &seat_record(Some("sess-main")), now);
+        assert_eq!(got.verdict, FAULT, "3-row 413 streak across UTC midnight day files must fire FAULT: {got:?}");
     }
 }

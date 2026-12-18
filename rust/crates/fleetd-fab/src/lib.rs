@@ -1,6 +1,3 @@
-//! Gen5 Duty 3 (`fleetd-fab`): core daemon, durable epoch-fenced store,
-//! capability policy, `u32` BE wire protocol, job engine, storage/worktree/relay,
-//! and RPC server with the Duty 4 `LandBridge` seam.
 
 #![forbid(unsafe_code)]
 
@@ -27,7 +24,7 @@ pub mod queue_waits;
 pub mod resource_meter;
 mod requirements;
 pub mod node_drain; pub mod node_lifecycle; pub mod node_power; pub mod node_runner; pub mod mirror; pub mod placement_health; pub mod policy; pub mod probe;
-pub mod relay; pub mod route_read; pub mod scoreboard; pub mod scoreboard_follow; pub mod server; pub mod sources; pub mod sqlite_store;
+pub mod policy_file; pub mod relay; pub mod route_read; pub mod scoreboard; pub mod scoreboard_follow; pub mod server; pub mod sources; pub mod sqlite_store;
 pub mod steps; pub mod storage; pub mod store; pub mod test_options; pub mod wire; pub mod worktree;
 
 use crate::engine::{Executor, JobEngine, LocalProcessExecutor};
@@ -66,11 +63,7 @@ pub const DEFAULT_IDEMPOTENCY_KEY_MIN_LEN: usize = 8; pub const DEFAULT_IDEMPOTE
 pub const DEFAULT_LAND_RESERVE_CORES: u32 = 2; pub const BYTES_PER_GIB: u64 = 1024 * 1024 * 1024;
 pub const LAND_RESERVE_WILDCARD_HOST: &str = "*"; pub const DEFAULT_LAND_DISK_RESERVE_GB: u64 = 48;
 pub const DEFAULT_NODE_MIN_FREE_GB: u64 = 25;
-/// gen3 fabd/defaults.json `node.scheduler_reserve_threads` (gen3 0d0031cd17): threads the scheduler's own host keeps
-/// from jobs. gen5 shipped 0 until 12-09, so a hub that names node.scheduler_host but no reserve lent its last threads.
 pub const DEFAULT_SCHEDULER_RESERVE_THREADS: u32 = 2;
-/// gen3 fabd/defaults.json `node.floor_patience_s`: how long a soft speed floor holds before it relaxes. gen5 shipped
-/// 600 until 12-09.
 pub const DEFAULT_NODE_FLOOR_PATIENCE_S: u64 = 300; pub(crate) const DEFAULT_GC_KEEP_DAYS: u64 = 7; pub const DEFAULT_RESERVE_PRIORITIES: &[&str] = &["p0"];
 pub const DEFAULT_CLIENT_KEEP_ON_LOSS: bool = true; pub const DEFAULT_CLIENT_KEPT_WALL_MS: u64 = 86_400_000;
 pub const DEFAULT_CLIENT_LOST_GRACE_S: u64 = 1800; pub const DEFAULT_CLIENT_KEEP_KINDS: &[&str] = &["land", "keeper", "gate-authority"];
@@ -82,45 +75,26 @@ pub const DEFAULT_JOB_WAIT_POLL_MS: u64 = 20; pub const DEFAULT_JOB_WAIT_DEFAULT
 pub const DEFAULT_BOOKING_TTL_SECS: u64 = 3600;
 /// Maximum time a booking may wait in DRAINING before ending (`node.book_drain_max_hours`, 12 h).
 pub const DEFAULT_BOOKING_DRAIN_MAX_SECS: u64 = 12 * 3600; pub const DEFAULT_STATE_LEASE_TTL_SECS: u64 = 300;
-/// gen3 fabd/defaults.json input.blob_store_max_bytes: the hub's input blobs together (64 GiB; 12-12 the hub's / had 213.9 GB
-/// free, 145.2 GB once full, under no fab reserve on that disk). input.max_bytes: the most one input holds. input.retention_min:
-/// minutes a blob no submit named stays.
 pub const DEFAULT_INPUT_BLOB_STORE_MAX_BYTES: u64 = 64 * 1024 * 1024 * 1024; pub const DEFAULT_INPUT_MAX_BYTES: u64 = 4 * 1024 * 1024 * 1024;
 pub const DEFAULT_INPUT_RETENTION_MIN: u64 = 10080;
-/// input.store_min_free_gb (GiB): the inputs' disk keeps this free, never more than 3% of it (SourceStore::keep_disk_floor);
-/// an upload evicts unheld inputs to keep it, else refuses. 55 is about 3% of the hub's / (1822.9 GB usable, the share
-/// disk.work_refuse_pct 97 keeps on /work); a full 64 GiB store left 145.2 GB (135 GiB) free there on 12-12.
+/// input.store_min_free_gb (GiB): the inputs' disk keeps this free, never more than 3% of it
+/// (SourceStore::keep_disk_floor); an upload evicts unheld inputs to keep it, else refuses.
 pub const DEFAULT_INPUT_STORE_MIN_FREE_GB: u64 = 55;
 pub const DEFAULT_SCRATCH_MAX_BYTES: u64 = 8 * 1024 * 1024 * 1024;
 pub const DEFAULT_DRAIN_POLL_MS: u64 = 25; pub const DEFAULT_DRAIN_WAIT_S: u64 = 30;
-/// Calls admitted at once (gen3 fabd/defaults.json:7 `stream.max_connections`).
 pub const DEFAULT_MAX_CONNECTIONS: usize = 128; pub const DEFAULT_MAX_CONNECTIONS_PER_PRINCIPAL: usize = 64;
 pub const WAIT_MUX_OP: &str = "job.wait.mux"; pub const WAIT_MUX_FEATURE: &str = "job-wait-mux/1";
 pub const WAIT_MUX_FOLLOW_FEATURE: &str = "job-wait-mux-follow/1";
-/// `job.wait`s parked at once (gen3 fleetd/server.py:215 `Limits.max_waits`; gen3 fabd had no wait pool, its
-/// waits stood in `stream.max_connections`). A full pool is refused as gen3 fabd refused a full stream.
 pub const DEFAULT_MAX_WAITS: usize = 64; pub const DEFAULT_CONN_STACK_BYTES: usize = 2 << 20;
-/// The share of `drain_wait_s` a stop gives calls in flight: all of it (gen3 fabd/server.py:339 `wait_calls`
-/// waits the whole `service.drain_s`).
 pub const DEFAULT_STOP_DRAIN_FRACTION: f64 = 1.0;
-/// A connection's read and write timeout (gen3 fabd/server.py:466 `conn.settimeout(120)`).
 pub const DEFAULT_CONN_IO_TIMEOUT_MS: u64 = 120_000;
-/// How long the accept thread waits on a full dial's hello before answering it BACKPRESSURE
-/// (gen3 fabd/server.py:384 `_refuse_full`: `conn.settimeout(1)`).
 pub const DEFAULT_FULL_REFUSAL_TIMEOUT_MS: u64 = 1_000;
-/// The longest one `job.wait` parks (gen3 fabd/defaults.json:23 `wait.max_ms`, server.py:2169).
 pub const DEFAULT_JOB_WAIT_MAX_MS: u64 = 30_000;
-/// The longest a queued job waits for a dispatch round when nothing rings it (gen3 fabd/defaults.json:65
-/// `dispatch.inventory_poll_s`: 15).
 pub const DEFAULT_DISPATCH_POLL_MS: u64 = 15_000; pub const DEFAULT_PACK_THREADS: u32 = 1;
 pub const DEFAULT_OBJECT_HAVES_MAX: usize = 0; pub const DEFAULT_LOG_PAGE_BYTES: usize = 1024 * 1024;
 pub const DEFAULT_MAX_RAW_STREAM_BYTES: usize = 256 * 1024 * 1024; pub const DEFAULT_STATE_FILE_MODE: u32 = 0o600;
-/// The policy key that sizes every raw upload stream (source.put's git bundle, input.put/blobs/manifest), from
-/// DEFAULT_MAX_RAW_STREAM_BYTES up to MAX_RAW_STREAM_BYTES_CEILING. gen3 read the same lever as
-/// `source.max_bundle_bytes` (fabd/defaults.json, server.py op_source_put); daemon.rs reads that name alike.
+/// The policy key that sizes every raw upload stream (source.put's git bundle, input.put/blobs/manifest), from DEFAULT_MAX_RAW_STREAM_BYTES up to MAX_RAW_STREAM_BYTES_CEILING.
 pub const RAW_STREAM_CAP_KEY: &str = "wire.max_raw_stream_bytes";
-/// gen3's shipped `source.max_bundle_bytes` (4 GiB). The wire holds a whole raw stream in memory before dispatch, so a
-/// site raises the cap at most this far.
 pub const MAX_RAW_STREAM_BYTES_CEILING: usize = 4 * 1024 * 1024 * 1024;
 pub const DEFAULT_LOCK_WAIT_MS: u64 = 5_000; pub const DEFAULT_LOCK_POLL_MS: u64 = 10; pub const DEFAULT_EXECUTOR_POLL_MS: u64 = 10;
 /// Standard Linux/systemd equal-user CPU weight (100 = same share as any other local user).
@@ -134,7 +108,6 @@ pub const DEFAULT_PROBE_TIMEOUT_MS: u64 = 5_000; pub const DEFAULT_PROBE_INTERVA
 /// Three probe bounds: the first sweep starts at serve and ends within one probe timeout.
 pub const DEFAULT_FIRST_PROBE_DEADLINE_MS: u64 = 15_000;
 pub const DEFAULT_WALL_RATIO_MAX_SAMPLES: usize = 512;
-/// Gen3 `fabd/defaults.json` `room.*`: what one fleet's relay (`fabd/roomrelay.py`) admits and drains.
 pub const DEFAULT_ROOM_POST_MAX_BYTES: u64 = 4096; pub const DEFAULT_ROOM_SENDER_POSTS_PER_MIN: u64 = 30;
 pub const DEFAULT_ROOM_POSTS_PER_MIN: u64 = 60; pub const DEFAULT_ROOM_BACKLOG_MAX: u64 = 200;
 pub const DEFAULT_ROOM_PULL_MAX: u64 = 50; pub const DEFAULT_ROOM_FINAL_ACK_WINDOW_S: u64 = 300;
@@ -143,22 +116,13 @@ pub const DEFAULT_CONFIG_FILE_NAME: &str = "fabd.json";
 pub const DEFAULT_SOCKET_FILE_NAME: &str = "fabd.sock"; pub const DEFAULT_CLAIMS_FILE_NAME: &str = ".claims.json";
 pub const DEFAULT_DISK_WORK_PATH: &str = "/work"; pub const DEFAULT_DISK_WORK_WARN_PCT: u64 = 90; pub const DEFAULT_DISK_WORK_REFUSE_PCT: u64 = 97;
 pub const DEFAULT_RANK_TIE_MARGIN: f64 = 0.2;
-/// gen3 fabd/defaults.json `placement.measured_speed_min_wall_s`: a command whose wall at core speed 1.0 is under this is
-/// left out of a node's measured speed (its wall is the launch, not the cores).
 pub const DEFAULT_MEASURED_SPEED_MIN_WALL_S: u64 = 30;
-/// gen3 fabd/defaults.json `placement.measured_speed_half_life_s`: a node's measured-speed comparison weighs 0.5 per this
-/// many seconds since its newest run of that work (measured_speed); 0 turns the measured speed off.
 pub const DEFAULT_MEASURED_SPEED_HALF_LIFE_S: u64 = 10_800;
-/// gen3 fabd/executors.py MEASURED_SPEED_PRIOR: a node's declared speed is worth this many comparisons that agree with it.
 pub const DEFAULT_MEASURED_SPEED_PRIOR: f64 = 2.0;
-/// gen3 fabd/executors.py MEASURED_SPEED_BOUNDS: the least and most a measured factor moves a node's declared speed.
 pub const DEFAULT_MEASURED_SPEED_FACTOR_MIN: f64 = 1.0 / 32.0;
 pub const DEFAULT_MEASURED_SPEED_FACTOR_MAX: f64 = 4.0;
-/// gen3 fabd/defaults.json `placement.finish_runs_kept`: the newest walls of one work on one node its median reads.
 pub const DEFAULT_FINISH_RUNS_KEPT: usize = 12;
-/// gen3 fabd/defaults.json `placement.finish_runs_min`: the runs a work needs before its walls are an estimate.
 pub const DEFAULT_FINISH_RUNS_MIN: usize = 2;
-/// gen3 fabd/defaults.json `placement.finish_wait_max_s`: the longest a job holds for a faster node that is full now.
 pub const DEFAULT_FINISH_WAIT_MAX_S: u64 = 120;
 /// `placement.gate_min_cores`: scripts/land's LAND_GATE_CORES 12:12 least, the cores a land gate starts on.
 pub const DEFAULT_GATE_MIN_CORES: u32 = 12;
@@ -179,9 +143,8 @@ impl FamilyLean {
     }
 }
 
-/// The seeded leans (journal 2026-12-14-fab-placement-rebuild-design.md wave 2 A, from the 12-13 placement audit's family
-/// table): a cargo build fills cores; python, the checks runner, cargo check, clippy and go test run on a core's speed.
-/// Learned walls override a seed once a kind, or else its family, has placement.finish_runs_min runs.
+/// The seeded leans: a cargo build fills cores; python, the checks runner, cargo check, clippy and go test run on a
+/// core's speed. Learned walls override a seed once a kind, or else its family, has placement.finish_runs_min runs.
 pub const DEFAULT_FAMILY_PREFER: &[(&str, FamilyLean)] = &[
     ("cargo build", FamilyLean::Wide), ("python3", FamilyLean::Fast), ("python3.14", FamilyLean::Fast),
     ("checks/run", FamilyLean::Fast), ("cargo check", FamilyLean::Fast), ("cargo clippy", FamilyLean::Fast),
@@ -193,9 +156,15 @@ pub const DEFAULT_JOB_SILENCE_DECLARED_MAX_S: u64 = 86_400;
 pub const DEFAULT_JOB_SILENT_SNAPSHOT_BYTES: usize = 65_536;
 pub const SILENT_REASON_PREFIX: &str = "SILENT";
 pub const SNAPSHOT_ARTIFACT: &str = ".fab-silent/process-snapshot.txt";
-/// Gen3 `artifact.error_exit` (`fabd/defaults.json:201`, `fabd/nodejob.py:4183`): exit code assigned when a
-/// zero-exit payload fails required artifact collection (nonzero payload exits are preserved unchanged).
 pub const DEFAULT_ARTIFACT_ERROR_EXIT: i32 = 97;
+
+/// A service setting as fab reads it: a live config.set's value, else the one fabd's policy file gave at start
+/// (`extra`), so a value config.set wrote through to the file (policy_file) reads the same after a restart. A
+/// reader with a literal default and no file fallback read the live settings alone, and a restart dropped the
+/// tweak.
+pub(crate) fn live_setting<'a>(settings: &'a BTreeMap<String, Value>, config: &'a FabConfig, key: &str) -> Option<&'a Value> {
+    settings.get(key).or_else(|| config.extra.get(key))
+}
 
 pub(crate) fn parse_artifact_error_exit(v: &Value) -> Option<i32> {
     v.as_i64()
@@ -210,14 +179,9 @@ pub(crate) fn effective_artifact_error_exit(setting: Option<&Value>, fallback: O
         .unwrap_or(DEFAULT_ARTIFACT_ERROR_EXIT)
 }
 pub const DEFAULT_BOOK_MAX_HOURS: u64 = 72;
-/// `fab status --waits` (gen3 fabd/defaults.json `read.waits_window_s`, fabd/queuewaits.py): the window a waits read covers
-/// when it names none, and the longest one it may name (`read.waits_window_max_s`).
 pub const DEFAULT_READ_WAITS_WINDOW_S: u64 = 3600; pub const DEFAULT_READ_WAITS_WINDOW_MAX_S: u64 = 86_400;
 pub const DEFAULT_BOOK_ENDED_LIST_HOURS: u64 = 72;
-/// How long `fabd serve` waits for the accept thread to bind `fabd.sock` before it prints its banner. gen3 binds
-/// synchronously and needs no wait; gen5 binds on a thread and polls, so the ceiling is a named default (no
-/// hardcodes, DECISIONS 12-03) and the value a test that watches for readiness derives from — the `BIND_WAIT`
-/// literal it replaces was 5 s, short enough that a loaded node outran it before the accept thread came up.
+/// How long `fabd serve` waits for the accept thread to bind `fabd.sock` before it prints its banner.
 pub const DEFAULT_STARTUP_WAIT_MS: u64 = 20_000;
 pub const DEFAULT_CHILD_ENV_ALLOWLIST: &[&str] = &["PATH", "HOME", "LANG", "LC_ALL", "TERM", "TZ", "TMPDIR"];
 
@@ -260,24 +224,16 @@ pub fn is_reserve_job(land_priority: bool, priority: &str, reserve_priorities: &
     !trimmed.is_empty() && reserve_priorities.iter().any(|p| p.trim().eq_ignore_ascii_case(trimmed))
 }
 
-/// gen3 fabd/defaults.json dispatch.priority_order: the priority classes a job may name, highest first. A job's class
-/// ranks it inside its dispatch tier (gen3 engine.py:507 priority_rank); a name outside it is refused at submit.
 pub const PRIORITY_ORDER: &[&str] = &["p0", "normal", "background"];
-/// gen3 dispatch.research_priority: the class `--research` (priority "research") names, admitted only while no higher
-/// class was left behind (engine.research_deferrals, hl/157).
 pub const RESEARCH_PRIORITY: &str = "background";
-/// gen3 policy.py STRICT_REASON_MAX: the longest reason a `--strict WHY` or `--exact WHY` may record.
 pub const STRICT_REASON_MAX: usize = 200;
 
-/// gen3 fabd/testoptions.py priority(): the class a submitted priority names ("research" is RESEARCH_PRIORITY; none or
-/// blank is DEFAULT_JOB_PRIORITY), or gen3's INVALID text when it names no class in PRIORITY_ORDER.
 pub fn priority_class(named: &str) -> Result<String, String> {
     let named = named.trim();
     let class = match named { "" => DEFAULT_JOB_PRIORITY, "research" => RESEARCH_PRIORITY, other => other };
     if PRIORITY_ORDER.contains(&class) { Ok(class.to_owned()) } else { Err(format!("priority must name one of {}", PRIORITY_ORDER.join(", "))) }
 }
 
-/// A job's rank in PRIORITY_ORDER (gen3 priority_rank); a stored name outside it ranks last.
 pub fn priority_rank(priority: &str) -> usize {
     let p = priority.trim();
     let p = if p.is_empty() { DEFAULT_JOB_PRIORITY } else if p == "research" { RESEARCH_PRIORITY } else { p };
@@ -291,7 +247,6 @@ pub fn now_ms() -> u64 {
         .unwrap_or(0)
 }
 
-/// RFC 4648 standard base64 encoder (used by `job.log` for Gen3 `fabc` compatibility).
 pub fn base64_encode(input: &[u8]) -> String {
     const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
@@ -347,17 +302,11 @@ pub struct FabConfig {
     /// placement.gate_min_cores: the most of a running land gate's grant its node guarantees (JobEngine::guaranteed_of),
     /// and the idle-resize floor for a non-strict p0 job, up to its ask (JobEngine::p0_idle_floor).
     pub gate_min_cores: u32,
-    /// Rank by expected finish (wave 2 A, JobEngine::finish_rank): placement.rank_by_finish_all (false: only a release
-    /// follow build ranks by finish, as before), placement.finish_wait_max_s (gen3's bounded hold for a faster node that
-    /// is full now; 0 never holds), placement.finish_runs_min (the runs of a kind, else of its family, on a node or anywhere,
-    /// before they override its lean) and placement.family.<family>.prefer (wide|fast|any, seeded by DEFAULT_FAMILY_PREFER).
     pub rank_by_finish_all: bool, pub finish_wait_max_s: u64, pub finish_runs_min: usize,
-    /// placement.pack_first (wave 3, owner 12-14 12:19Z): inside placement.rank_tie_margin the better waterfall class
-    /// (inventory spill_lpc, 0 first) and then the busier node by measured use take the job, so the best box fills before work
-    /// spills down the waterfall and an idle box stays idle (autosleep); false breaks near-ties by declared capacity, as before.
     pub pack_first: bool,
-    /// placement.pack_sleepable_last (12-15): inside that band, after the class and before the busier node, an always-on node
-    /// takes the job before one autosleep can turn off (node_power::can_autosleep), so the node that can sleep drains and does.
+    /// placement.pack_sleepable_last: inside that band, after the class and before the busier node, an always-on node
+    /// takes the job before one autosleep can turn off (node_power::can_autosleep), so the node that can sleep drains
+    /// and does.
     pub pack_sleepable_last: bool,
     pub family_prefer: BTreeMap<String, FamilyLean>,
     pub measured_gate_enabled: bool, pub reading_max_age_ms: u64,
@@ -377,9 +326,8 @@ pub struct FabConfig {
     pub target_slot_max_gb: u64,
     pub dispatch_class_first: Vec<String>, pub push_proof_key_prefix: String,
     pub admit_io_pressure_max_pct: f64, pub stall_psi_scope: String,
-    /// `placement.host_io_pressure_max_pct` (default 25; 0 turns it off): under stall_psi_scope fab, a node whose host-wide
-    /// I/O full avg60 is past this bar reads stalled at that figure though fab's own slices read calm (probe::StallScope).
-    /// It sits above the slice bar: a busy fast box's writeback (the fastest node 12-14, 12-17 % with one fab job) still places.
+    /// `placement.host_io_pressure_max_pct`: set above 0, under stall_psi_scope fab, a node whose host-wide I/O full
+    /// avg60 is past this bar reads stalled at that figure though fab's own slices read calm (probe::StallScope).
     pub host_io_pressure_max_pct: f64,
     pub job_tmp_min_mb: u64, pub disk_full_requeue: bool,
     /// `job.restart_requeue` (default true): at open, a RUNNING job this fabd's last process ran, whose node no longer runs
@@ -388,6 +336,11 @@ pub struct FabConfig {
     pub restart_requeue: bool,
     pub node_exit_watch: bool, pub node_watch_calls: bool,
     #[serde(skip)] pub node_ssh_config: Option<PathBuf>,
+    /// The fab settings ledger a service-wide config.set writes its row to (policy_file); `fabd serve` sets it under the
+    /// fab home. None: no row.
+    #[serde(skip)] pub settings_ledger: Option<PathBuf>,
+    /// fabd's `--settings` file, read over fabd.json at each start: config.set refuses a key it names (policy_file).
+    #[serde(skip)] pub settings_overlay: Option<PathBuf>,
     pub reboot_refuse_transient_listeners: bool,
     pub reboot_drop_ok: Vec<String>, pub reboot_listeners_back_s: u64,
     pub wait_mux_max_jobs: usize, pub max_connections_per_principal: usize,
@@ -400,19 +353,20 @@ pub struct FabConfig {
     pub client_keep_on_loss: bool, pub client_kept_wall_ms: u64,
     pub client_lost_grace_s: u64, pub client_keep_kinds: Vec<String>,
     pub placement_health: placement_health::PlacementHealthConfig,
-    /// gen3's node power policy (node.autosleep_*, node.autowake_*, node.wake_*, ssh.timeout_s): node_power reads it.
     pub node_lifecycle: node_lifecycle::NodeLifecyclePolicy,
     pub gate_calm: gate_calm::GateCalmConfig,
     pub disk_work_path: String, pub disk_work_warn_pct: u64, pub disk_work_refuse_pct: u64,
     pub rank_tie_margin: f64,
     pub measured_speed_min_wall_s: u64,
-    /// gen3's measured-speed estimator (measured_speed::SpeedPolicy): placement.measured_speed_half_life_s,
-    /// placement.measured_speed_prior, placement.measured_speed_factor_min and _max, placement.finish_runs_kept.
     pub measured_speed_half_life_s: u64, pub measured_speed_prior: f64,
     pub measured_speed_factor_min: f64, pub measured_speed_factor_max: f64, pub finish_runs_kept: usize,
     pub job_silence_s: u64, pub job_silence_busy_cpu_s: u64, pub job_silence_declared_max_s: u64, pub job_silent_snapshot_bytes: usize,
     pub book_max_hours: u64, pub book_ended_list_hours: u64,
     pub read_waits_window_s: u64, pub read_waits_window_max_s: u64,
+    /// The policy keys this fabd's config file (and --settings) named, each as it was accepted: capacity's
+    /// `fabd.policy` shows them, with any live config.set over them, so a reader sees the value fabd runs rather than
+    /// the one a file or a ledger says was written. Kept out of the serialized config, so the policy digest is unchanged.
+    #[serde(skip)] pub policy_read: BTreeMap<String, Value>,
     #[serde(flatten, default)] pub extra: BTreeMap<String, Value>,
 }
 
@@ -469,7 +423,7 @@ impl Default for FabConfig {
             admit_io_pressure_max_pct: 5.0, stall_psi_scope: "fab".to_owned(), host_io_pressure_max_pct: crate::probe::DEFAULT_HOST_IO_BAR,
             job_tmp_min_mb: node_runner::DEFAULT_JOB_TMP_MIN_MB, disk_full_requeue: true, restart_requeue: true,
             node_exit_watch: true, node_watch_calls: node_runner::NODE_WATCH_CALLS_DEFAULT_OFF.default,
-            node_ssh_config: None,
+            node_ssh_config: None, settings_ledger: None, settings_overlay: None,
             reboot_refuse_transient_listeners: true,
             reboot_drop_ok: Vec::new(), reboot_listeners_back_s: 600,
             wait_mux_max_jobs: 0, max_connections_per_principal: DEFAULT_MAX_CONNECTIONS_PER_PRINCIPAL,
@@ -495,7 +449,7 @@ impl Default for FabConfig {
             job_silence_declared_max_s: DEFAULT_JOB_SILENCE_DECLARED_MAX_S, job_silent_snapshot_bytes: DEFAULT_JOB_SILENT_SNAPSHOT_BYTES,
             book_max_hours: DEFAULT_BOOK_MAX_HOURS, book_ended_list_hours: DEFAULT_BOOK_ENDED_LIST_HOURS,
             read_waits_window_s: DEFAULT_READ_WAITS_WINDOW_S, read_waits_window_max_s: DEFAULT_READ_WAITS_WINDOW_MAX_S,
-            extra: BTreeMap::new(),
+            policy_read: BTreeMap::new(), extra: BTreeMap::new(),
         }
     }
 }
@@ -579,13 +533,9 @@ pub enum ErrorCode {
     Unauthorized, Forbidden, NotFound, Conflict, PayloadConflict, Draining, WriterFenced, Locked,
     QueueBlocked, ExecutorRefused, PlacementUnsatisfiable, PlacementUnknown, ForkRefused, LeaseExpired, Expired,
     Unavailable, Backpressure, TooLarge, DataHostUnavailable, DataHostTimeout, Internal,
-    /// gen3 node_lifecycle `Refusal("POWER_UNSAFE", ...)`: a planned sleep, down or up that is not safe to run now.
     PowerUnsafe,
-    /// gen3 `job.artifacts` refusals: no artifacts held on node/hub, job still running, or node unreachable.
     NoArtifacts, NotFinished, ExecutorUnreachable,
-    /// gen3 fabd/statehome.py `home()`: a `state` name the setting policy.state.homes does not give the job's project.
     StateUnconfigured,
-    /// gen3 Engine.raise_wall distinguishes a fixed or out-of-range wall from an ending job.
     WallRefused, NotLive,
     CancelReasonRequired,
 }
@@ -763,8 +713,6 @@ pub struct FabService {
 }
 
 impl FabService {
-    /// The executor (gen5's local process executor, and neon's remote NodeRunnerExecutor beside it when `node_runner` names
-    /// an ssh command, B6) and the production Duty 4 `GateLandBridge`, for the store the service runs on.
     fn default_parts(config: &FabConfig, snapshot: &crate::store::StoreSnapshot) -> Result<(Arc<dyn Executor>, Arc<GateLandBridge>), FabError> {
         let art_err_exit = effective_artifact_error_exit(
             snapshot.settings.get("artifact.error_exit"),
@@ -798,16 +746,12 @@ impl FabService {
         Ok((executor, land_bridge))
     }
 
-    /// The daemon's service: gen3's fab database under `config.data_dir`, opened in place (`SqliteStore`), with the
-    /// `LocalProcessExecutor` and the production Duty 4 `GateLandBridge`. A state root with no gen3 database refuses.
     pub fn open(mut config: FabConfig) -> Result<Self, FabError> {
         let store = SqliteStore::open(&config)?;
         config.domain_id = store.snapshot().domain_id.clone();
         Self::with_store(config, Box::new(store))
     }
 
-    /// A service on `store`, with the `LocalProcessExecutor` and the production Duty 4 `GateLandBridge` (`open` hands
-    /// it gen3's database; the tests hand it their JSON snapshot store, tests/common/file_store.rs).
     pub fn with_store(config: FabConfig, store: Box<dyn FabStore>) -> Result<Self, FabError> {
         let (executor, land_bridge) = Self::default_parts(&config, store.snapshot())?;
         Self::with_components(config, store, executor, land_bridge)
@@ -851,7 +795,6 @@ impl FabService {
         if config.effective_scheduler_role() != SchedulerRole::Worker {
             // Before the first round and before any request: no attempt of this process exists yet.
             engine.recover_orphans()?;
-            // A queued job gen3 admitted kept its bare ask: its need is the book's, as a submit's is.
             engine.rebook_queued()?;
         }
         let (dispatch, watchdog) = if config.effective_scheduler_role() != SchedulerRole::Worker {
@@ -1038,6 +981,12 @@ impl FabService {
     /// new dials to answer `DRAINING` with remaining `wait_s` while in-flight calls drain, then
     /// stop the accept loop and unlink the socket it created.
     pub fn begin_drain(&self) {
+        if let Some(acc) = self.bridge_acceptor.lock().ok().and_then(|g| g.clone()) {
+            acc.mark_draining();
+        }
+        if let Some(acc) = self.acceptor.lock().ok().and_then(|g| g.clone()) {
+            acc.mark_draining();
+        }
         self.draining.store(true, Ordering::SeqCst);
         if let Some(owner) = &self.node_power {
             owner.stop();
@@ -1235,7 +1184,6 @@ impl FabService {
             if !visible { return Err(FabError::forbidden("DENIED")); }
             project.to_owned()
         };
-        // 302c356e231b: upgraded mux stream leaves stream.max_connections_per_principal; member waits charge (principal, job).
         drop(principal_guard.borrow_mut().take());
         if let Some(s) = slot { if !s.park() { return Err(stream_full()); } }
         wire::write_frame(stream, &json!({"ok": true, "max_jobs": width}), max_frame)?;
@@ -1472,7 +1420,6 @@ impl FabService {
                 }
                 let _ = svc.serve_stream_with_slot(&mut stream, Some(&slot));
             },
-            // gen3 fabd/server.py:382 _refuse_full: read the hello, answer BACKPRESSURE, close.
             move |mut stream| {
                 if stream.set_read_timeout(full_io).is_err()
                     || stream.set_write_timeout(full_io).is_err()
@@ -1484,7 +1431,6 @@ impl FabService {
                         wire::write_frame(&mut stream, &stream_full().to_wire_json(), max_frame);
                 }
             },
-            // gen3 fabd/server.py:330, :475: keep accepting while draining and answer DRAINING with remaining wait_s.
             move |mut stream, peer, remaining| {
                 if stream.set_read_timeout(full_io).is_err()
                     || stream.set_write_timeout(full_io).is_err()
@@ -1522,6 +1468,7 @@ impl Drop for FabService {
         self.probe_runner.stop();
         self.node_runner.stop_placement_probes();
         self.node_runner.close_watches();
+        self.engine.mark_draining();
         self.engine.stop_dispatch();
         if let Some(owner) = &self.node_power {
             owner.stop();
@@ -1535,23 +1482,20 @@ impl Drop for FabService {
         if let Some(watch) = self.watchdog.get_mut().ok().and_then(Option::take) {
             let _ = watch.join();
         }
+        // Last, because every attempt worker holds its own store Arc: joining them is what lets the store close (and
+        // fabd.lock release) with the service instead of after Drop returns, when a reopen would find it still held.
+        self.engine.join_attempts();
     }
 }
 
-/// A full fabd, as gen3 fabd answers it (fabd/server.py:388) and gen3's client follows through it
-/// (client/internal/fabd/fabd.go `connectionsFull`): the call pool past `max_connections`, or a
-/// `job.wait` past `max_waits` (gen3 counted a wait in `stream.max_connections`).
 fn stream_full() -> FabError {
     FabError::new(ErrorCode::Backpressure, "stream.max_connections")
 }
 
-/// Remaining drain duration rounded up to whole seconds for gen3 `DRAINING` `wait_s`
-/// (`fabd/server.py:363`, `client/internal/fabd/fabd.go:265`).
 fn drain_wait_s(remaining: Duration) -> u64 {
     (remaining.as_millis().saturating_add(999) / 1000) as u64
 }
 
-/// Hello refusal while draining (`fabd/server.py:475`): nothing was asked, so every op redials.
 fn draining_hello_refusal(wait_s: u64) -> FabError {
     FabError::with_details(
         ErrorCode::Draining,

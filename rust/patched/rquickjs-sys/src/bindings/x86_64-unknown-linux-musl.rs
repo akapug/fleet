@@ -1330,6 +1330,14 @@ unsafe extern "C" {
         filename: *const ::core::ffi::c_char,
     ) -> JSValue;
 }
+extern "C" {
+    pub fn JS_ParseJSONFrozen(
+        ctx: *mut JSContext,
+        buf: *const ::core::ffi::c_char,
+        buf_len: size_t,
+        filename: *const ::core::ffi::c_char,
+    ) -> JSValue;
+}
 unsafe extern "C" {
     pub fn JS_JSONStringify(
         ctx: *mut JSContext,

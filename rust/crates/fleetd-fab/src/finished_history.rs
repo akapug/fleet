@@ -1,6 +1,3 @@
-//! Transactional, repo-keyed finished-job status history SQL & normalization (`fabd/finished.py`).
-//!
-//! Gen3 source: `fabd/finished.py` at `4eb323f0e9` (119 lines).
 
 use crate::store::{classify_failure, FailureClass, FAILURE_CLASS_KEY};
 use serde_json::Value;
@@ -100,7 +97,7 @@ pub fn rows_query_sql(where_clause: &str) -> String {
     let row_json = format!(
         "json_object({cols},'fleet',pf.fleet,'name',pf.name,'failure_class',\
          CASE WHEN t.state='FAILED' AND json_valid(CAST(s.spec AS TEXT)) \
-         THEN json_extract(CAST(s.spec AS TEXT),'$.gen5.failure_class') END)"
+         THEN json_extract(CAST(s.spec AS TEXT),'$.current.failure_class') END)"
     );
     format!(
         "SELECT json_group_array({row_json}) FROM (\
@@ -129,9 +126,6 @@ fn blank_fields_to_null(rows: &mut [Value]) {
 }
 fn str_field<'a>(row: &'a Value, key: &str) -> &'a str { row.get(key).and_then(Value::as_str).unwrap_or("") }
 
-/// gen3 sorts census rows by `repr((executor_id, node, word))`: `None` renders as
-/// `None`, which sorts AFTER every quoted string, and strings compare by value.
-/// Element-wise with null-last per field reproduces that order for ledger values.
 fn cmp_nullable_str(a: &Value, b: &Value, key: &str) -> Ordering {
     match (a.get(key).and_then(Value::as_str), b.get(key).and_then(Value::as_str)) {
         (None, None) => Ordering::Equal, (None, Some(_)) => Ordering::Greater,

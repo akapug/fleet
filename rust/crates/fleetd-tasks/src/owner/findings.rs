@@ -1,4 +1,3 @@
-//! Gen3 reviewrows._finding_home and follow.file_findings: a FIX belongs to an existing story or stays on the dispatch.
 
 use crate::record::{closed, s, Expect};
 use crate::settings::Settings;
@@ -14,7 +13,6 @@ impl fleetd_infra::duty::Roster for CheckedOwner<'_> {
     fn known(&self, name: &str) -> Option<bool> { Some(name == self.0) }
 }
 
-/// Gen3 tasktrunk.literal_task: task/N or task-N, or the sole 5-6 digit number leading the last segment.
 fn cited(lane: &str) -> Option<String> {
     let word = |c: char| c.is_alphanumeric() || c == '_';
     let lower = lane.to_ascii_lowercase();
@@ -33,7 +31,6 @@ fn cited(lane: &str) -> Option<String> {
     (ids.len() == 1).then(|| format!("task/{}", ids.first().unwrap()))
 }
 
-/// Gen3 reviewrows._lane_task, without a git spawn. An unreadable config cannot prove a lane binding.
 fn inferred(row: &Value, st: &Settings, fab: &Path) -> Option<String> {
     let repo = ["repo_root", "repo_id"].into_iter().find_map(|k| row[k].as_str().filter(|r| !r.is_empty()))?;
     let repo = Path::new(repo);

@@ -1,34 +1,4 @@
-//! Duty 4's land meter: `fleet land meter [--json] [--days N] [--repo DIR]` and the pass the land service runs after
-//! each applied land settles (gen3 fleetd/landmeter.py; DECISIONS 12-04, duty 4 records, design call A).
-//!
-//! What it reads, each its one writer's: the land record (`<fab home>/<project>/.state/landfast/land_runs.jsonl`, the
-//! land service's alone) and the trunk's first-parent history read through the repository's long-lived git helpers. A
-//! landed `land` row is one move of main landing one lane, a train's row names its lanes (`train.lanes`), each row's
-//! `pushed` is its move and `rung_cpu_s` that move's gate cost; a first-parent commit no landed row names (and no landed
-//! row's `base`..`pushed` range holds) is a move of its own and lands one lane. Every per-land figure divides by LANDED LANES,
-//! never by moves of main (gen3 landed_lanes, task/13453: 12-03, 24 h held 150 moves and 205 landed lanes, so rung minutes
-//! per move read a day of bigger trains as a 37% regression;
-//! blackbox/04-gates-land-judge/gap-land-meter-per-landed-lane.json).
-//!
-//! What it keeps: `land-meter.json` beside the record, the band rows it filed per stage (the last
-//! `land.meter.band_rows_kept`, gen3 BAND_ROWS_KEPT), its episode latches and the trunk cursor its close-from-trunk step
-//! reads past (`trunk_cites`), nothing else; whether a row is open is read
-//! through duty 8's task door each pass (`land::ports::TaskDoor`), never kept. A new episode of a stage whose filed row
-//! is still open adds a line to that row and files nothing (gen3 456ff08bc642, task/13455;
-//! blackbox/04-gates-land-judge/gap-land-meter-one-open-row-per-stage.json).
-//!
-//! THE BAND (gen3 Meter.band, owner directive 933341): each stage's last 24 h against the median of its own last
-//! `land.meter.history_days` daily values. Each stage names the record it reads in its band's `reads`, and in its `why`
-//! whenever it reads UNKNOWN (`STAGES`, `stage_reads`):
-//! - push-tests rung minutes and rung CPU-seconds per landed lane read the land service's own record (gen3 reuse's rung_s
-//!   and lane_shares of each move's rung_cpu_s);
-//! - commit-to-main p50 reads the gen5 land driver's record (`release.gen5_follow.land_runs`, scripts/land, the setting the
-//!   release follower reads): each pushed row is one landed lane, from its first authored commit to its `ts` (gen3 first_at);
-//! - release lag reads the gen5 release follower's own reading (`<release.gen5_follow.estate_root>/follow-state.json`
-//!   `lag`), one sample per reading kept in the meter's state (gen3 _band_record's lag ring), averaged per window;
-//! - rung node wait reads the same record's pushed rows' gate jobs (scripts/land's ticket clock: preflight_job,
-//!   pregate_job, train_job) against the clock pass's Fab job read (fabd's created and started per job);
-//! - the trunk keeper's pass wall has no gen5 writer, and reads UNKNOWN naming the missing one, never a 0.
+//! Duty 4's land meter: `fleet land meter [--json] [--days N] [--repo DIR]` and the pass the land service runs after each applied land settles.
 
 use super::super::git::{self, is_oid};
 use super::super::ports::Filing;
@@ -51,9 +21,7 @@ const CITES_KEY: &str = "trunk_cites";
 /// Explicit `fleet land meter` CLI calls still sweep on demand.
 const DEAD_SEAT_SWEEP_CLOCK_INTERVAL_S: f64 = 1800.0;
 
-/// Every whole `task/N` token in a commit message, each once, in the order written. The token rule is duty 8's own commit
-/// proof (fleetd-tasks commitproof.rs `message_cites`, gen3 `_commit_message_cites`): split on anything but an
-/// alphanumeric, `/`, `_` or `-`, so task/135 is never read out of task/1355 and the proof that runs on the write agrees.
+/// Every whole `task/N` token in a commit message, each once, in the order written.
 pub(crate) fn task_tokens(message: &str) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     for tok in message.split(|c: char| !(c.is_alphanumeric() || c == '/' || c == '_' || c == '-')) {
@@ -66,14 +34,6 @@ pub(crate) fn task_tokens(message: &str) -> Vec<String> {
 }
 
 impl Lander {
-    /// CLOSE FROM TRUNK (owner 12-12 05:35Z, ledger proposal point 3): a commit that reaches the trunk with a message naming
-    /// `task/N` records `observed` on row N through duty 8's door, citing the commit, so the row's own proof door checks the
-    /// commit is on the trunk and names it. The row stays open: one commit naming a row is evidence, not the row's done
-    /// (12-12, task/13507 was reopened after a citation close). This pass is the clock's `pass:landmeter` and every
-    /// `fleet land meter`: no timer of its own. Its cursor is the trunk head it last read (`trunk_cites.cursor` in
-    /// `land-meter.json`); the first pass only sets it, so no history is replayed, and a cursor the trunk no longer holds
-    /// restarts at the head. A row the door reads closed, or cannot read, is passed by; a refusal is said in the report and
-    /// never retried (one observation per commit, never a rescan).
     fn trunk_cites(
         &self,
         where_: &Path,
@@ -181,7 +141,7 @@ impl Lander {
     ///
     /// A pass with no task door, or a door serving no sweep, says so and reports nothing. A pass that moved rows says
     /// what it moved; a pass that moved none reads `{"swept": true}` and is silent (the meter's report is read every
-    /// day). The key is `swept`, not the keeper `ran` span's name: gen3_hotfix_05c5688a945c's tooth bans any
+    /// day). The key is `swept`, not the keeper `ran` span's name: prior_hotfix_05c5688a945c's tooth bans any
     /// non-comment `"ran"` line in this crate until the span is ported for real, and this report is unrelated to it.
     /// A fault (the record did not read, a write refused) is `why`, which the pass reports as errors.dead_seat_sweep.
     fn dead_seat_sweep(&self, at: f64, clock_pass: bool) -> Map<String, Value> {
@@ -221,7 +181,6 @@ impl Lander {
     }
 }
 
-/// One land in flight judged for lateness when `land.ready_cost.show` is off (gen3 landmeter.py `late`).
 #[derive(Clone, Debug, PartialEq)]
 pub struct LateFlight {
     pub lane: String,
@@ -229,40 +188,26 @@ pub struct LateFlight {
     pub expected_s: f64,
 }
 
-/// gen3 landmeter.py STATE_NAME, STATE_VERSION.
 pub(crate) const STATE_NAME: &str = "land-meter.json";
-/// The last pass's published report, beside the state (gen3 Meter.published, held in the resident's memory; here a file,
-/// because the passes and their readers are separate processes): `{"v": 1, "at": <the pass>, "report": <its report>}`.
 pub const REPORT_NAME: &str = "land-meter-report.json";
 const STATE_VERSION: i64 = 1;
 const DAY: f64 = 86400.0;
-/// gen3 landmeter.py USAGE, for the arguments this meter takes.
 pub(crate) const USAGE: &str = "usage: fleet land meter [--json] [--days N] [--repo DIR]\n  The land outcomes from the records that already exist: moves of main and landed lanes, push-tests rung minutes and rung CPU-seconds per landed lane, over 24 h and --days (default land.meter.retain_days), and each stage against its own band (land.meter.history_*). An outcome its records cannot give reads UNKNOWN with why.";
-/// The rung-minutes stage (gen3 BAND_STAGES rung_min_per_land) and the rung-CPU stage (rung_cpu_s).
 const RUNG_MIN: &str = "rung_min_per_land";
 const RUNG_CPU: &str = "rung_cpu_s";
-/// The commit-to-main stage (gen3 land_p50_min) and the release-lag stage (gen3 release_lag_min).
 const LAND_P50: &str = "land_p50_min";
 const RELEASE_LAG: &str = "release_lag_min";
-/// The meter's own state key for the release-lag samples ([at, minutes], gen3 state["band"]["lag"]).
 const LAG_KEY: &str = "release_lag";
-/// The follower's state file in its estate (fleetd-release gen5follow.rs `follow-state.json`).
+/// The follower's state file in its estate (fleetd-release release_follower.rs `follow-state.json`).
 const FOLLOW_STATE: &str = "follow-state.json";
-/// The two stages no gen5 writer keeps a record for: what each needs and which writer does not keep it.
-/// The node-wait stage: each pushed gen5 row's gate jobs (scripts/land's ticket clock names them), their wait for a node.
 const NODE_WAIT: &str = "node_wait_s";
 const KEEPER_WALL_UNREAD: &str = "the trunk keeper's pass wall (a pass's start to its \
      publication): fleetd-gates keeper appends its verdict rows (<fab home>/<project>/.state/\
      trunk-keeper.verdicts.jsonl) with no pass_wall and an `at` equal to `published_at`, so no pass start is kept to measure from";
-/// gen3 landmeter.py BAND_STAGES (key, label, unit), and for each stage no gen5 record gives, why. What each read stage
-/// reads is `stage_reads`.
 const STAGES: [(&str, &str, &str, Option<&str>); 6] = [
-    // The gen5 land driver's record (release.gen5_follow.land_runs): a pushed row's lane, first authored commit to `ts`.
     (LAND_P50, "commit-to-main p50", "min", None),
     // The land service's record (landfast/land_runs.jsonl): push and requalify seconds over landed lanes.
     (RUNG_MIN, "push-tests rung minutes per landed lane", "min", None),
-    // The gen5 land driver's record (release.gen5_follow.land_runs): each pushed row's named gate jobs (preflight_job,
-    // pregate_job, train_job), each job's created to started as fabd keeps it (the clock pass's Fab job read).
     (NODE_WAIT, "rung node wait p50", "s", None),
     // The land service's record (landfast/land_runs.jsonl): each landed row's rung_cpu_s, shared by its lanes.
     (RUNG_CPU, "rung CPU-seconds per landed lane", "s", None),
@@ -271,36 +216,22 @@ const STAGES: [(&str, &str, &str, Option<&str>); 6] = [
     ("keeper_wall_min", "trunk keeper pass wall", "min", Some(KEEPER_WALL_UNREAD)),
 ];
 
-/// The meter's settings (gen3 fleetd/defaults.d/landmeter.json keys and defaults; gen5's own keys are named here).
 #[derive(Clone, Debug)]
 pub(crate) struct MeterSettings {
-    /// `land.meter.retain_days` (gen3, 7): the longest window and the oldest record day the band reads.
     pub retain_days: i64,
-    /// `land.meter.history_days` (gen3, 7): the daily values a stage's band is the median of.
     pub history_days: i64,
-    /// `land.meter.history_rise_pct` (gen3, 50): how far over its median a stage reads regressed.
     pub history_rise_pct: f64,
-    /// `land.meter.history_min_days` (gen3, 3): days of history under which the band reads UNKNOWN.
     pub history_min_days: usize,
-    /// `land.meter.history_min_samples` (gen3, 3): samples under which a window's value reads UNKNOWN.
     pub history_min_samples: usize,
-    /// `land.meter.auto_revert_keys` (gen3, []): settings an episode may revert as a timed dose.
     pub auto_revert_keys: Vec<String>,
-    /// `land.meter.fix_due_h` (gen3, 4), `land.meter.fix_priority` (gen3, P1), `land.meter.fix_project` (gen3, fleet): what
-    /// an episode's row asks.
     pub fix_due_h: i64,
     pub fix_priority: String,
     pub fix_project: String,
-    /// `land.meter.seat` (gen3, ""): the seat an episode's row is owned by (gen3 `_page_seat`); empty names no owner.
     pub seat: String,
-    /// `land.late.heal_recheck_s` (gen3, 600): how long a refused filing or close is retried before the latch moves on.
     pub heal_recheck_s: f64,
-    /// `land.meter.band_rows_kept` (gen5, 8: gen3 landmeter.py BAND_ROWS_KEPT): the rows remembered per stage.
     pub band_rows_kept: usize,
-    /// `land.target.slack_x` (gen3, 1.5): multiple of expected time past which a land in flight posts late when ready_cost is off.
+    pub trunk_graphs_kept: usize,
     pub slack_x: f64,
-    /// `land.target.p50_min` (gen3, 5) and `land.red_minutes_cap_per_day` (gen3, 30): the report's targets (gen3 report
-    /// `targets`, landmeter.py:1339), which its readers draw against.
     pub target_p50_min: i64,
     pub red_min_per_day: i64,
 }
@@ -320,6 +251,7 @@ impl Default for MeterSettings {
             seat: String::new(),
             heal_recheck_s: 600.0,
             band_rows_kept: 8,
+            trunk_graphs_kept: TRUNK_GRAPHS_KEPT,
             slack_x: 1.5,
             target_p50_min: 5,
             red_min_per_day: 30,
@@ -332,7 +264,6 @@ impl MeterSettings {
     /// (the land settings' own read, lander.rs Settings::load).
     pub(crate) fn read(fab_home: &Path, at: f64) -> MeterSettings {
         let mut s = MeterSettings::default();
-        // fail-open-allow: gen3 land/pushhook/settings.py get, as lander.rs Settings::load reads it: an override that is absent or does not read is every default, and a default is a named setting value, never a missing one
         let doc = super::cached_override_doc(fab_home).unwrap_or_default();
         let int = |key: &str, min: i64, max: i64| over(&doc, key, at).and_then(Value::as_i64).filter(|n| (min..=max).contains(n));
         let text = |key: &str| over(&doc, key, at).and_then(Value::as_str).filter(|t| !t.trim().is_empty()).map(str::to_owned);
@@ -374,6 +305,9 @@ impl MeterSettings {
         if let Some(n) = int("land.meter.band_rows_kept", 1, 1000) {
             s.band_rows_kept = n as usize;
         }
+        if let Some(n) = int("land.meter.trunk_graphs_kept", 1, 64) {
+            s.trunk_graphs_kept = n as usize;
+        }
         if let Some(x) = over(&doc, "land.target.slack_x", at).and_then(Value::as_f64).filter(|x| (1.0..=100.0).contains(x)) {
             s.slack_x = x;
         }
@@ -402,9 +336,6 @@ struct Push {
     rung_s: f64,
 }
 
-/// One train row of the land record, as the width replay reads it (gen3 landmeter.py train_widths over the station
-/// ledger's train records): the driver's name, the width its first (only) ride composed, and its outcome with a
-/// budget-ended refusal read as `refused:budget` (gen3 pushtrain.BUDGET).
 #[derive(Clone, Debug)]
 struct TrainSeen {
     driver: String,
@@ -435,10 +366,7 @@ struct Landed {
 /// One followed record: its cursor, the parsed rows read so far, and the file's stat key when last read.
 type Followed<T> = (Tail, Vec<T>, StatKey);
 
-/// Each land record's applied land rows, read once and followed by offset (`fleetd_infra::tail::Tail`): a pass reads only
-/// the rows appended since the one before; a record replaced, cut short, or rewritten in place at the same length is read
-/// afresh (12-12 22:35Z on the hub: the clock's pass:landmeter read the 84 MB ~/.fab/fleet-rebuild record whole every
-/// pass, 826 MB in 10 passes; 12-13 census: a same-length in-place rewrite left the tail's cursor on the stale rows).
+/// Each land record's applied land rows, read once and followed by offset (`fleetd_infra::tail::Tail`): a pass reads only the rows appended since the one before; a record replaced, cut short, or rewritten in place at the same length is read afresh.
 static FOLLOWED: Mutex<BTreeMap<PathBuf, Followed<LandRow>>> = Mutex::new(BTreeMap::new());
 /// Records followed at once; past it the oldest-named is dropped and read afresh when next asked.
 const FOLLOWED_MAX: usize = 64;
@@ -469,8 +397,8 @@ struct ReuseRow {
 
 static FOLLOWED_REUSE: Mutex<BTreeMap<PathBuf, Followed<ReuseRow>>> = Mutex::new(BTreeMap::new());
 
-/// Parsed pushed rows of `release.gen5_follow.land_runs`, followed by offset and stat key.
-static FOLLOWED_GEN5_RUNS: Mutex<BTreeMap<PathBuf, Followed<PushedRow>>> = Mutex::new(BTreeMap::new());
+/// Parsed pushed rows of `release.follow.land_runs`, followed by offset and stat key.
+static FOLLOWED_CURRENT_RUNS: Mutex<BTreeMap<PathBuf, Followed<PushedRow>>> = Mutex::new(BTreeMap::new());
 
 /// Memoized `commit_to_main` output keyed by `(repo_dir, trunk_head_oid, runs_path, runs_stat_key, oldest_sec)`
 /// so passes where neither the trunk ref nor `land_runs.jsonl` moved run 0 `git log` subprocesses.
@@ -478,12 +406,20 @@ type CommitToMainKey = (PathBuf, String, PathBuf, (u64, u64, u64, i128, i128), i
 type CommitToMainVal = (Vec<(f64, f64)>, usize);
 static COMMIT_TO_MAIN_CACHE: Mutex<BTreeMap<CommitToMainKey, CommitToMainVal>> = Mutex::new(BTreeMap::new());
 const COMMIT_TO_MAIN_CACHE_MAX: usize = 32;
-/// Immutable per-land `first_at` epoch keyed by `(base, main, tip)` so advancing `origin/main` by 1 land only
-/// walks the new commits (`prev_head..head_oid`) instead of running a 7-day 8,000+ commit `git log`.
+/// Immutable per-land `first_at` epoch keyed by `(base, main, tip)`: a row read once is never walked again.
 type CommitToMainRowKey = (String, String, String);
 static COMMIT_TO_MAIN_ROWS: Mutex<BTreeMap<CommitToMainRowKey, Option<f64>>> = Mutex::new(BTreeMap::new());
 const COMMIT_TO_MAIN_ROWS_MAX: usize = 4_096;
-static COMMIT_TO_MAIN_HEAD: Mutex<BTreeMap<PathBuf, String>> = Mutex::new(BTreeMap::new());
+/// The trunk history each checkout's last pass read (`TrunkGraph`, kept by checkout): a pass at the head it was
+/// read to runs no `git log`, and a pass after main moved reads only the commits the new head brought (`<trunk>
+/// ^<last head> ^<floor>`), never the whole window again. A pass takes its checkout's graph out and runs git with
+/// this lock released.
+static TRUNK_GRAPHS: Mutex<TrunkGraphs> = Mutex::new(TrunkGraphs::new());
+/// `land.meter.trunk_graphs_kept`'s default: checkouts whose trunk graph is kept at once (one measured checkout per
+/// project); past it the least recently stored graph goes.
+const TRUNK_GRAPHS_KEPT: usize = 4;
+/// Commits a kept trunk graph may hold; a longer window is read whole each pass and not kept.
+const TRUNK_GRAPH_NODES_MAX: usize = 200_000;
 
 pub(crate) fn census() -> Vec<fleetd_infra::heap::Reading> {
     use fleetd_infra::heap::{peek, Reading};
@@ -505,9 +441,9 @@ pub(crate) fn census() -> Vec<fleetd_infra::heap::Reading> {
         Ok(m) => r.entries(m.len()),
         Err(why) => r.skipped(why),
     });
-    let r = Reading::new("gates.meter.followed_gen5_runs", "land/lander/meter.rs:FOLLOWED_GEN5_RUNS", "FOLLOWED_MAX")
+    let r = Reading::new("gates.meter.followed_current_runs", "land/lander/meter.rs:FOLLOWED_CURRENT_RUNS", "FOLLOWED_MAX")
         .bound(FOLLOWED_MAX);
-    out.push(match peek(&FOLLOWED_GEN5_RUNS) {
+    out.push(match peek(&FOLLOWED_CURRENT_RUNS) {
         Ok(m) => r.entries(m.len()),
         Err(why) => r.skipped(why),
     });
@@ -523,11 +459,10 @@ pub(crate) fn census() -> Vec<fleetd_infra::heap::Reading> {
         Ok(m) => r.entries(m.len()),
         Err(why) => r.skipped(why),
     });
-    let r = Reading::new("gates.meter.commit_to_main_head", "land/lander/meter.rs:COMMIT_TO_MAIN_HEAD", "COMMIT_TO_MAIN_CACHE_MAX")
-        .bound(COMMIT_TO_MAIN_CACHE_MAX);
-    out.push(match peek(&COMMIT_TO_MAIN_HEAD) {
-        Ok(m) => r.entries(m.len()),
-        Err(why) => r.skipped(why),
+    let r = Reading::new("gates.meter.trunk_graphs", "land/lander/meter.rs:TRUNK_GRAPHS", "land.meter.trunk_graphs_kept");
+    out.push(match peek(&TRUNK_GRAPHS) {
+        Ok(m) => r.bound(m.cap).entries(m.kept.len()),
+        Err(why) => r.bound(TRUNK_GRAPHS_KEPT).skipped(why),
     });
     out
 }
@@ -617,8 +552,6 @@ fn land_row(line: &str) -> Option<LandRow> {
     })
 }
 
-/// What one pass read: the moves and pushes, why the trunk did not read and why the land record did not, if either; the
-/// gen5 stages' samples and why each did not read; and what each stage reads (`stage_reads`).
 #[derive(Default)]
 struct Records {
     moves: Vec<Move>,
@@ -627,23 +560,18 @@ struct Records {
     trains: Vec<TrainSeen>,
     trunk_fault: Option<String>,
     record_fault: Option<String>,
-    /// LAND_P50's samples: (landed at, minutes from the lane's first authored commit), from the gen5 land record.
     commit_to_main: Vec<(f64, f64)>,
-    /// Why the gen5 land record gave LAND_P50 no sample, when it did not read.
     commit_fault: Option<String>,
     /// RELEASE_LAG's samples: (the follower's reading time, minutes), as the meter's state keeps them.
     lag: Vec<(f64, f64)>,
     /// Why this pass took no release-lag sample.
     lag_fault: Option<String>,
-    /// NODE_WAIT's samples: (landed at, seconds its named gate jobs waited for a node), from the gen5 land record.
     node_wait: Vec<(f64, f64)>,
-    /// Why the gen5 land record gave NODE_WAIT no sample, when it did not.
     node_wait_fault: Option<String>,
     /// What each read stage reads, said in its band.
     reads: BTreeMap<&'static str, String>,
 }
 
-/// gen3 landmeter.py median: the mean of the two middle values of an even count; None for none.
 fn median(xs: &[f64]) -> Option<f64> {
     let mut xs: Vec<f64> = xs.iter().copied().filter(|x| x.is_finite()).collect();
     if xs.is_empty() {
@@ -654,7 +582,6 @@ fn median(xs: &[f64]) -> Option<f64> {
     Some(if xs.len() % 2 == 1 { xs[mid] } else { (xs[mid - 1] + xs[mid]) / 2.0 })
 }
 
-/// gen3 landmeter.py _pct: the q-quantile by nearest rank; None for none.
 fn pct(xs: &[f64], q: f64) -> Option<f64> {
     let mut xs: Vec<f64> = xs.iter().copied().filter(|x| x.is_finite()).collect();
     if xs.is_empty() {
@@ -662,17 +589,14 @@ fn pct(xs: &[f64], q: f64) -> Option<f64> {
     }
     xs.sort_by(|a, b| a.total_cmp(b));
     let rank = q * (xs.len() - 1) as f64;
-    // Gen3's p50 rounds ties to even (two jobs: the shorter one). Keep the existing CPU p90 ranking.
     let i = if q == 0.5 { rank.round_ties_even() } else { rank.round() };
     Some(xs[(i as usize).min(xs.len() - 1)])
 }
 
-/// gen3 landmeter.py day_of: the UTC day number of a moment.
 fn day_of(at: f64) -> i64 {
     (at / DAY).floor() as i64
 }
 
-/// gen3 fleetd/pk.py clock_day_hm: `MM-DD HH:MMZ` of a UTC moment.
 fn clock_day_hm(at: f64) -> String {
     let secs = at.floor() as i64;
     let (_, m, d) = fleetd_infra::time::civil_from_days(secs.div_euclid(86400));
@@ -680,7 +604,6 @@ fn clock_day_hm(at: f64) -> String {
     format!("{m:02}-{d:02} {:02}:{:02}Z", rest / 3600, rest % 3600 / 60)
 }
 
-/// gen3 landmeter.py _v: a band value with its unit, `?` for none, one decimal under 10.
 fn value_said(value: Option<f64>, unit: &str) -> String {
     match value {
         None => "?".into(),
@@ -689,7 +612,6 @@ fn value_said(value: Option<f64>, unit: &str) -> String {
     }
 }
 
-/// gen3 landmeter.py band_words: one phrase for a band reading.
 fn band_words(got: &Map<String, Value>) -> String {
     let unit = got.get("unit").and_then(Value::as_str).unwrap_or("");
     let num = |k: &str| got.get(k).and_then(Value::as_f64);
@@ -703,7 +625,6 @@ fn band_words(got: &Map<String, Value>) -> String {
     )
 }
 
-/// The lanes a landed row landed: a train's named lanes, else its one lane (gen3 landed_lanes: at least 1).
 fn row_lanes(row: &Map<String, Value>) -> Vec<String> {
     let train = row.get("train").and_then(Value::as_object);
     if train.and_then(|t| t.get("role")).and_then(Value::as_str) == Some("train") {
@@ -838,10 +759,6 @@ impl Lander {
         (dir.join(REPORT_NAME), published(&dir))
     }
 
-    /// The meter's pass at `at` over the project of `where_` (gen3 Meter.refresh then heal's band half): read the records,
-    /// step each band episode through duty 8's task door, keep the state, and return the report. Run by duty 5's clock
-    /// (`pass:landmeter`, fleetd-gates watch.rs: at start, on each land the run record takes, every `land.meter.every_s`)
-    /// and on each `fleet land meter`; idempotent per episode (a latch posted is never stepped again). A failure to read or keep is in the report, never the caller's failure.
     pub(crate) fn meter_pass(&self, where_: &Path, at: f64, days: Option<i64>) -> Map<String, Value> {
         self.meter_pass_inner(where_, at, days, false, None)
     }
@@ -865,7 +782,7 @@ impl Lander {
         let (mut state, state_fault) = load_state(&state_path);
         let before = state.clone();
         // Resolve trunk declaration and head OID ONCE via the persistent Repo helper (zero redundant .git/config or
-        // `git rev-parse` subprocess spawns across unnamed_moves, gen5_records, commit_to_main, and trunk_cites).
+        // `git rev-parse` subprocess spawns across unnamed_moves, follower_records, commit_to_main, and trunk_cites).
         let trunk_resolved: Option<(String, String, String)> = trunk_of(where_).ok().and_then(|(remote, branch)| {
             let repo_dir = checkout_root(where_).unwrap_or_else(|| where_.to_owned());
             let reference = format!("refs/remotes/{remote}/{branch}");
@@ -875,7 +792,7 @@ impl Lander {
         let resolved_ref = trunk_resolved.as_ref().map(|(r, b, h)| (r.as_str(), b.as_str(), h.as_str()));
         let mut records = self.meter_records(where_, &dir.join(LEDGER), oldest);
         let lag_keep = (today - conf.history_days).min(day_of(at - conf.retain_days as f64 * DAY)) as f64 * DAY;
-        self.gen5_records(&mut records, &mut state, where_, &dir, (oldest, lag_keep), (resolved_ref, jobs));
+        self.follower_records(&mut records, &mut state, where_, &dir, (oldest, lag_keep, conf.trunk_graphs_kept), (resolved_ref, jobs));
         let band = band(&records, &conf, at);
         let mut steps = Vec::new();
         for (stage, got) in &band {
@@ -957,7 +874,6 @@ impl Lander {
                     spec,
                 ));
             }
-            // Lazy trunk read: spends 0 git if land state didn't read or 0 ready tips exist (gen3 e222e0319175).
             let mut trunk_head: Option<Option<String>> = None;
             let mut on_main = |tip: &str| -> bool {
                 let head = trunk_head.get_or_insert_with(|| {
@@ -985,16 +901,11 @@ impl Lander {
         out.insert("trunk_obs_daily".into(), Value::Object(obs_daily));
         out.insert("reuse".into(), Value::Object(reuse));
         out.insert("cpu_per_land".into(), json!({"top": top}));
-        // gen3 landmeter.py train_widths (d999f995edb7): the newest train rows replayed through the same cap rule the
-        // driver holds (lander/width.rs budget_caps), the cap in force when each composed beside its outcome, BREACHED
-        // when one composed wider — the growth 12-05's 27->39 showed no line.
         let s = self.settings();
         out.insert(
             "train_width".into(),
             Value::Object(train_widths(&records, s.train_budget_width_floor, s.train_budget_regrow)),
         );
-        // gen3 Meter.publish (landmeter.py:845): the pass's own span is handed to every reader, who reads it and never
-        // rebuilds it; another span is an explicit walk, never published (landmeter.py:4365).
         if days == conf.retain_days {
             if let Err(why) = publish(&dir, &out, at) {
                 if let Some(errors) = out.get_mut("errors").and_then(Value::as_object_mut) {
@@ -1005,9 +916,6 @@ impl Lander {
         out
     }
 
-    /// Late-land rows for flights exceeding `land.target.slack_x * expected_s` (gen3 landmeter.py `late`).
-    /// When `land.ready_cost.show` is on (default), ready cost replaces the late-land row and 0 rows are emitted;
-    /// off restores the late-land row.
     pub fn meter_late(&self, _where_: &Path, at: f64, flying: &[LateFlight]) -> Vec<String> {
         let (show_ready, _, _) = readycost::read_config(&self.fleet_home, &self.fab_home, at);
         if show_ready {
@@ -1029,17 +937,12 @@ impl Lander {
             .collect()
     }
 
-    /// The gen5 stages' records into `records` (and what every read stage reads): the land driver's record for LAND_P50 and
-    /// the release follower's reading for RELEASE_LAG, both where the fleet catalog's `release.gen5_follow.*` keys put them
-    /// (the follower's own read, fleetd-front tick.rs release_follow_gen5), and only for the project the follower follows
-    /// (`release.gen5_follow.repo`): those records name no repository, so another project's meter reads none of them.
-    /// The release-lag reading is kept once per reading in `state` from `lag_keep` on (gen3 _band_record's ring).
-    fn gen5_follow_paths(&self) -> (PathBuf, PathBuf, PathBuf) {
+    fn current_follow_paths(&self) -> (PathBuf, PathBuf, PathBuf) {
         let global = self.fleet_home.join("_global");
         let g_stat = super::stat_no_follow(&global.join("settings.json")).ok().flatten();
         let f_stat = super::stat_no_follow(&self.fab_home.join("_global").join("settings.json")).ok().flatten();
         {
-            let guard = self.gen5_follow.lock().unwrap_or_else(|p| p.into_inner());
+            let guard = self.current_follow.lock().unwrap_or_else(|p| p.into_inner());
             if let Some((gs, fs, runs, follow, followed)) = guard.as_ref() {
                 if *gs == g_stat && *fs == f_stat {
                     return (runs.clone(), follow.clone(), followed.clone());
@@ -1049,10 +952,10 @@ impl Lander {
         use fleetd_store::settings::{catalog::Catalog, products::Product};
         let fleet = Product::fleet(&global, Some(&self.fab_home), Catalog::shipped_fleet());
         let path = |key: &str| expand(&fleet.lookup(key, None).and_then(|(v, _)| v.as_str().map(str::to_owned)).unwrap_or_default(), &global);
-        let runs = path("release.gen5_follow.land_runs");
-        let follow = path("release.gen5_follow.estate_root").join(FOLLOW_STATE);
-        let followed = path("release.gen5_follow.repo");
-        *self.gen5_follow.lock().unwrap_or_else(|p| p.into_inner()) =
+        let runs = path("release.follow.land_runs");
+        let follow = path("release.follow.estate_root").join(FOLLOW_STATE);
+        let followed = path("release.follow.repo");
+        *self.current_follow.lock().unwrap_or_else(|p| p.into_inner()) =
             Some((g_stat, f_stat, runs.clone(), follow.clone(), followed.clone()));
         (runs, follow, followed)
     }
@@ -1060,16 +963,16 @@ impl Lander {
     // The record's own inputs, each one a distinct source the meter must name in `reads`; grouping them would hide
     // which source a reading came from. Same shape as the rest of this module's readers.
     #[allow(clippy::too_many_arguments)]
-    fn gen5_records(
+    fn follower_records(
         &self,
         records: &mut Records,
         state: &mut Map<String, Value>,
         where_: &Path,
         dir: &Path,
-        (oldest, lag_keep): (f64, f64),
+        (oldest, lag_keep, trunk_graphs_kept): (f64, f64, usize),
         (resolved_head, jobs): (TrunkHead<'_>, Option<&[ProofJob]>),
     ) {
-        let (runs, follow, followed) = self.gen5_follow_paths();
+        let (runs, follow, followed) = self.current_follow_paths();
         let ledger = dir.join(LEDGER);
         let trunk = match resolved_head {
             Some((r, b, _)) => format!("refs/remotes/{r}/{b}"),
@@ -1077,7 +980,7 @@ impl Lander {
         };
         records.reads.insert(
             LAND_P50,
-            format!("the land driver's record {} (release.gen5_follow.land_runs): each pushed row's lane, its first authored commit to its ts, over {trunk}", runs.display()),
+            format!("the land driver's record {} (release.follow.land_runs): each pushed row's lane, its first authored commit to its ts, over {trunk}", runs.display()),
         );
         records.reads.insert(
             RUNG_MIN,
@@ -1098,7 +1001,7 @@ impl Lander {
         let root = project_root(where_);
         if super::project_identity(&project_root(&followed)) != super::project_identity(&root) {
             let why = format!(
-                "the land and release records follow release.gen5_follow.repo {}, another project than this meter's {}",
+                "the land and release records follow release.follow.repo {}, another project than this meter's {}",
                 followed.display(),
                 root.display()
             );
@@ -1107,7 +1010,7 @@ impl Lander {
             records.lag_fault = Some(why);
             return;
         }
-        match commit_to_main(where_, &runs, oldest, resolved_head) {
+        match commit_to_main(where_, &runs, oldest, resolved_head, trunk_graphs_kept) {
             Ok((samples, unread)) => {
                 if samples.is_empty() && unread > 0 {
                     records.commit_fault = Some(format!("{trunk} holds the commits of none of {unread} pushed row(s) of {}", runs.display()));
@@ -1116,7 +1019,7 @@ impl Lander {
             }
             Err(why) => records.commit_fault = Some(why),
         }
-        match (jobs, gen5_pushed_rows(&runs, oldest)) {
+        match (jobs, current_pushed_rows(&runs, oldest)) {
             (_, Err(why)) => records.node_wait_fault = Some(why),
             (None, Ok(_)) => records.node_wait_fault = Some("no Fab job reader is bound to this pass (the clock's pass:landmeter reads fabd's job record)".into()),
             (Some(jobs), Ok((rows, _))) => (records.node_wait, records.node_wait_fault) = node_wait_samples(&rows, jobs),
@@ -1142,8 +1045,6 @@ impl Lander {
             }
         };
         for row in rows {
-            // gen3 landmeter.py train_widths reads the newest TRAIN_LOOKBACK train records whatever the window: every
-            // train row is kept (the replay bounds itself to the lookback), a member's own land row is no train.
             if let Some(t) = &row.train {
                 trains.push(t.clone());
             }
@@ -1235,9 +1136,6 @@ impl Lander {
         Ok(out)
     }
 
-    /// One pass of a stage's band episode (gen3 heal's band half, _band_step, _band_file, _band_close) -> what it did, if
-    /// anything. A stage over its band opens an episode (its latch) and files, once: a stage whose filed row still reads open
-    /// gets a line on that row instead. A stage back inside its band closes the episode's row; an UNKNOWN stage holds it.
     fn band_step(&self, state: &mut Map<String, Value>, stage: &str, got: &Map<String, Value>, conf: &MeterSettings, at: f64) -> Option<String> {
         let regressed = got.get("regressed").and_then(Value::as_bool);
         let latches = state.entry("latches").or_insert_with(|| json!({}));
@@ -1249,8 +1147,6 @@ impl Lander {
                 let band: Map<String, Value> =
                     ["base", "limit", "current", "days"].iter().filter_map(|k| got.get(*k).map(|v| ((*k).to_owned(), v.clone()))).collect();
                 latch.insert("band".into(), Value::Object(band));
-                // gen3 _band_step's first sight: a lone allowlisted settings write is dosed back before a row is filed.
-                // The land service has no settings door, so a configured allowlist doses nothing and says so.
                 if !conf.auto_revert_keys.is_empty() {
                     latch.insert("dose_fault".into(), json!("no settings door is bound to the land service; nothing was reverted"));
                 }
@@ -1259,8 +1155,6 @@ impl Lander {
                 Some(said)
             }
             (Some(true), Some(Value::Object(mut latch))) if !latch.contains_key("posted") => {
-                // THE CURE THAT MISSED (gen3 eccac68243d2 / fleetd/framecard.py): if a timed revert dose did not
-                // bring the stage back inside its band, attach CURE: + FRAME: before filing the episode's row.
                 if let Some(dose) = latch.get("dose").and_then(Value::as_object) {
                     let store = dose.get("store").and_then(Value::as_str).unwrap_or("fleet");
                     let key = dose.get("key").and_then(Value::as_str).unwrap_or("?");
@@ -1339,11 +1233,6 @@ impl Lander {
         }
     }
 
-    /// gen3 _band_file: the episode's row, once. ONE OPEN ROW PER STAGE (12-03, task/13455, 13457, 13458: three rows for one
-    /// rung-CPU regression in 30 min): the newest row this meter filed for the stage that duty 8 reads open or active takes
-    /// a line and no row is filed; else one row, its cause `land-meter-band/<stage>/<episode start>` (a retry files nothing
-    /// new), kept among the stage's band rows. A filing the door refuses is retried until `land.late.heal_recheck_s` has
-    /// passed; with no door bound the episode says so and files nothing.
     fn band_file(&self, state: &mut Map<String, Value>, stage: &str, got: &Map<String, Value>, latch: &mut Map<String, Value>, conf: &MeterSettings, at: f64) -> String {
         let since = latch.get("since").and_then(Value::as_f64).unwrap_or(at);
         let mut words = got.clone();
@@ -1367,7 +1256,6 @@ impl Lander {
                 return format!("{stage}: {reading}; a new episode on the open {open}{}", said.map(|w| format!(" (its line was refused: {w})")).unwrap_or_default());
             }
         }
-        // gen3 _band_file's request, built once and kept on the latch, so a retry sends the same words under the same event id.
         let frame_lines: Vec<String> = latch
             .get("frame")
             .and_then(Value::as_array)
@@ -1473,8 +1361,6 @@ fn band_rows(state: &Map<String, Value>, stage: &str) -> Vec<String> {
         .unwrap_or_default()
 }
 
-/// The meter's own state, or a fresh one and why the kept one did not read (gen3 Meter._load: a state that does not read
-/// is started over, never the pass's failure). A latch of a version this meter does not know is dropped with it.
 fn load_state(path: &Path) -> (Map<String, Value>, Option<String>) {
     let fresh = || {
         let mut m = Map::new();
@@ -1490,7 +1376,6 @@ fn load_state(path: &Path) -> (Map<String, Value>, Option<String>) {
             Ok(Value::Object(mut m)) if fleetd_infra::json::py_eq_int(m.get("v"), STATE_VERSION) => {
                 m.entry("band_rows").or_insert_with(|| json!({}));
                 m.entry("latches").or_insert_with(|| json!({}));
-                // Only what the meter owns is kept (DECISIONS 12-04 call A (2)).
                 m.retain(|k, _| matches!(k.as_str(), "v" | "band_rows" | "latches" | CITES_KEY | LAG_KEY | "trunk_obs_daily"));
                 (m, None)
             }
@@ -1499,8 +1384,6 @@ fn load_state(path: &Path) -> (Map<String, Value>, Option<String>) {
     }
 }
 
-/// Publish one pass's report beside the meter's state (gen3 Meter.publish): replaced whole, so a reader reads the last pass
-/// or the one before it, never half of one.
 fn publish(dir: &Path, report: &Map<String, Value>, at: f64) -> Result<(), String> {
     let path = dir.join(REPORT_NAME);
     let doc = json!({"v": STATE_VERSION, "at": at, "report": report});
@@ -1509,8 +1392,6 @@ fn publish(dir: &Path, report: &Map<String, Value>, at: f64) -> Result<(), Strin
         .map_err(|e| format!("{}: {e}", path.display()))
 }
 
-/// The last published report in a project's land state dir (gen3 Meter.latest: a reader's read, no walk): None before the
-/// first pass published one; Err names a file that is there and does not read as one.
 pub fn published(dir: &Path) -> Result<Option<Map<String, Value>>, String> {
     let path = dir.join(REPORT_NAME);
     let bytes = match fleetd_infra::fs::read_regular(&path) {
@@ -1524,8 +1405,6 @@ pub fn published(dir: &Path) -> Result<Option<Map<String, Value>>, String> {
     }
 }
 
-/// gen3 landmeter.py lane_shares: one sample per landed lane, each move's rung CPU-seconds shared evenly by the lanes it
-/// landed; a move whose CPU did not read gives none.
 fn lane_shares(moves: &[&Move]) -> Vec<f64> {
     moves
         .iter()
@@ -1534,8 +1413,6 @@ fn lane_shares(moves: &[&Move]) -> Vec<f64> {
         .collect()
 }
 
-/// gen3 `expand` (fleetd-front tick.rs's, the follower's read of these keys): `{global}` the global dir, `{fleet}` its
-/// parent, `~` the home.
 fn expand(raw: &str, global: &Path) -> PathBuf {
     let fleet = global.parent().unwrap_or(global);
     let text = raw.replace("{global}", &global.to_string_lossy()).replace("{fleet}", &fleet.to_string_lossy());
@@ -1545,7 +1422,6 @@ fn expand(raw: &str, global: &Path) -> PathBuf {
     }
 }
 
-/// One pushed row of the gen5 land record (scripts/land): when it landed, the lane's tip, main before it and main after it.
 #[derive(Clone, Debug)]
 struct PushedRow {
     at: f64,
@@ -1581,16 +1457,16 @@ fn pushed_row(line: &str) -> Option<PushedRow> {
     }
 }
 
-fn gen5_pushed_rows(runs: &Path, oldest: f64) -> Result<(Vec<PushedRow>, StatKey), String> {
+fn current_pushed_rows(runs: &Path, oldest: f64) -> Result<(Vec<PushedRow>, StatKey), String> {
     let now = match fleetd_infra::tail::stat_key(runs) {
         Ok(Some(k)) => k,
         Ok(None) => {
-            FOLLOWED_GEN5_RUNS.lock().unwrap_or_else(|p| p.into_inner()).remove(runs);
+            FOLLOWED_CURRENT_RUNS.lock().unwrap_or_else(|p| p.into_inner()).remove(runs);
             return Err(format!("{} does not exist: no land driver run has written it", runs.display()));
         }
         Err(e) => return Err(format!("{}: {e}", runs.display())),
     };
-    let mut followed = FOLLOWED_GEN5_RUNS.lock().unwrap_or_else(|p| p.into_inner());
+    let mut followed = FOLLOWED_CURRENT_RUNS.lock().unwrap_or_else(|p| p.into_inner());
     if !followed.contains_key(runs) {
         while followed.len() >= FOLLOWED_MAX {
             let Some(first) = followed.keys().next().cloned() else { break };
@@ -1626,18 +1502,13 @@ fn gen5_pushed_rows(runs: &Path, oldest: f64) -> Result<(Vec<PushedRow>, StatKey
     Ok((rows, now))
 }
 
-/// The pushes that reached `repo`'s trunk since `since`, newest first, as gen3 land/landrow.py wrote one `lands.jsonl` row
-/// for each: `{sha, ts, by}`, the trunk it left, when, and the seat that queued it (null when no record names one). gen5
-/// writes no `lands.jsonl`: both its land records hold the pushes, the land service's `landed` rows and, when
-/// `release.gen5_follow.repo` names this project, the land driver's `pushed` rows; a push both hold, or a train's tickets
-/// share, is one. Err, naming the file, when a record this project's lands go to does not answer: never no lands.
 pub fn trunk_lands(repo: &Path, fleet_home: &Path, fab_home: &Path, since: f64) -> Result<Vec<Value>, String> {
     let root = project_root(repo);
     let ledger = super::state_dir_path(fab_home, fleet_home, &root).join(LEDGER);
     let mut lands: HashMap<String, (f64, Option<String>)> = HashMap::new();
-    let driver = crate::watch::lands::gen5_runs_path(&ledger, &root, fleet_home, fab_home);
+    let driver = crate::watch::lands::current_runs_path(&ledger, &root, fleet_home, fab_home);
     if let Some(runs) = &driver {
-        for row in gen5_pushed_rows(runs, since)?.0 {
+        for row in current_pushed_rows(runs, since)?.0 {
             let land = lands.entry(row.main).or_insert((row.at, None));
             land.0 = land.0.min(row.at);
             land.1 = land.1.take().or(row.seat);
@@ -1686,20 +1557,176 @@ fn node_wait_samples(rows: &[PushedRow], jobs: &[ProofJob]) -> (Vec<(f64, f64)>,
     (out, why)
 }
 
-/// LAND_P50's samples (gen3 stage_reading land_p50_min over each land's `first_at`, landmeter.py:742): each `pushed` row of
-/// the gen5 land record at `runs` (scripts/land: `ts`, the lane's `tip`, main before it `base`, main after it `detail`)
-/// since `oldest` is one landed lane, its minutes from the oldest author time among the commits its tip brought to main
-/// to its `ts`. One `git log` of the trunk from the oldest row's base reads every commit those lands brought; a commit
-/// arrived with the first first-parent move of main that reaches it, so a lane's own commits are those its tip reaches that
-/// arrived after its `base` and by its `detail` (main merged into the lane arrived earlier and is not its own).
-/// -> (samples, pushed rows whose commits the trunk does not hold), or why the record or the trunk did not read.
+/// The trunk's history over `floor..head` as one topo-order `git log --format='%H %at %P'` reads it, kept so the next pass
+/// extends it: each commit's author time and parents, the first-parent chain of moves of main (oldest first), each move's
+/// place on it, and each commit's arrival (the first move that reaches it). A commit arrived with the first move of main
+/// that reaches it, so the graph a pass extends is the graph a cold read of the same window builds.
+#[derive(Clone, Debug, Default)]
+struct TrunkGraph {
+    floor: String,
+    head: String,
+    index: HashMap<String, usize>,
+    nodes: Vec<(i64, Vec<String>)>,
+    chain: Vec<usize>,
+    position: HashMap<usize, usize>,
+    arrival: Vec<usize>,
+}
+
+const UNSEEN: usize = usize::MAX;
+
+/// The trunk graphs kept by checkout, each with the store it was last kept at, and the cap the last store applied.
+#[derive(Debug)]
+struct TrunkGraphs {
+    kept: BTreeMap<PathBuf, (u64, TrunkGraph)>,
+    stores: u64,
+    cap: usize,
+}
+
+impl TrunkGraphs {
+    const fn new() -> TrunkGraphs {
+        TrunkGraphs { kept: BTreeMap::new(), stores: 0, cap: TRUNK_GRAPHS_KEPT }
+    }
+
+    /// Take `dir`'s graph out, so its pass runs git without the lock and no other pass reads the graph it is extending.
+    fn take(&mut self, dir: &Path) -> Option<TrunkGraph> {
+        self.kept.remove(dir).map(|(_, g)| g)
+    }
+
+    /// Keep `graph` as `dir`'s, unless another pass kept one meanwhile that holds this graph's head (read to it or past it),
+    /// which stays; past `cap` checkouts the least recently kept graph goes, never every one. -> the graphs it let go, for
+    /// the caller to drop once the lock is released.
+    fn keep(&mut self, dir: PathBuf, graph: TrunkGraph, cap: usize) -> Vec<TrunkGraph> {
+        self.stores += 1;
+        self.cap = cap;
+        let stamp = self.stores;
+        if let Some((at, there)) = self.kept.get_mut(&dir) {
+            if there.index.contains_key(&graph.head) {
+                *at = stamp;
+                return vec![graph];
+            }
+        }
+        let mut gone: Vec<TrunkGraph> = self.kept.remove(&dir).map(|(_, g)| g).into_iter().collect();
+        while self.kept.len() >= self.cap {
+            let Some(oldest) = self.kept.iter().min_by_key(|(_, (at, _))| *at).map(|(d, _)| d.clone()) else { break };
+            gone.extend(self.kept.remove(&oldest).map(|(_, g)| g));
+        }
+        self.kept.insert(dir, (stamp, graph));
+        gone
+    }
+}
+/// How long one trunk log may run: a cold read of the whole window (about 10,000 commits on a busy trunk) takes well under
+/// a second, so a log still running at this bound is a stuck git, and the stage reads UNKNOWN naming it.
+const TRUNK_LOG_WAIT: Duration = Duration::from_secs(60);
+
+impl TrunkGraph {
+    /// A cold read of `floor..reference`, whose head `head` names when the log holds no commit.
+    fn read(dir: &Path, floor: &str, reference: &str, head: &str) -> Result<TrunkGraph, String> {
+        let range = format!("{floor}..{reference}");
+        let ran = git::run(dir, &["log", "--topo-order", "--format=%H %at %P", &range], TRUNK_LOG_WAIT, &[]);
+        if !ran.ok() {
+            return Err(format!("git log {range}: {}", ran.said(300)));
+        }
+        let mut g = TrunkGraph { floor: floor.to_owned(), head: head.to_owned(), ..TrunkGraph::default() };
+        if let (Some(tip), Some(oid)) = g.take(&ran.out) {
+            g.head = oid;
+            let moves = g.first_parents(tip, 0);
+            g.arrive(moves);
+        }
+        Ok(g)
+    }
+
+    /// Extend by the log of the commits a new head brought (`<trunk> ^<head> ^<floor>`): -> false, the graph unusable, when
+    /// the log is empty or the new head's first-parent chain does not come down onto the last head.
+    fn extend(&mut self, log: &str) -> bool {
+        let old = self.nodes.len();
+        let Some(&last) = self.index.get(&self.head) else { return false };
+        let (Some(tip), Some(oid)) = self.take(log) else { return false };
+        let moves = self.first_parents(tip, old);
+        let below = moves.first().and_then(|&m| self.nodes[m].1.first()).and_then(|p| self.index.get(p)).copied();
+        if below != Some(last) {
+            return false;
+        }
+        self.head = oid;
+        self.arrive(moves);
+        true
+    }
+
+    /// One log's commits, each once: -> the first one's index and oid (a one-tip topo-order log's first line is its tip).
+    fn take(&mut self, log: &str) -> (Option<usize>, Option<String>) {
+        let (mut tip, mut tip_oid) = (None, None);
+        for line in log.lines() {
+            let mut words = line.split(' ');
+            let (Some(oid), Some(Ok(t))) = (words.next(), words.next().map(str::parse::<i64>)) else { continue };
+            if is_oid(oid) && !self.index.contains_key(oid) {
+                if tip.is_none() {
+                    (tip, tip_oid) = (Some(self.nodes.len()), Some(oid.to_owned()));
+                }
+                self.index.insert(oid.to_owned(), self.nodes.len());
+                self.nodes.push((t, words.filter(|p| is_oid(p)).map(str::to_owned).collect()));
+                self.arrival.push(UNSEEN);
+            }
+        }
+        (tip, tip_oid)
+    }
+
+    /// The first-parent chain down from `tip` over commits at index `from` or later, oldest first.
+    fn first_parents(&self, tip: usize, from: usize) -> Vec<usize> {
+        let mut moves = Vec::new();
+        let mut step = Some(tip);
+        while let Some(i) = step.filter(|&i| i >= from) {
+            moves.push(i);
+            step = self.nodes[i].1.first().and_then(|p| self.index.get(p)).copied();
+        }
+        moves.reverse();
+        moves
+    }
+
+    /// Append `moves` (oldest first) to the chain, each commit arriving with the first of them that reaches it.
+    fn arrive(&mut self, moves: Vec<usize>) {
+        for m in moves {
+            let k = self.chain.len();
+            self.position.insert(m, k);
+            self.chain.push(m);
+            let mut stack = vec![m];
+            while let Some(n) = stack.pop() {
+                if self.arrival[n] != UNSEEN {
+                    continue;
+                }
+                self.arrival[n] = k;
+                stack.extend(self.nodes[n].1.iter().filter_map(|p| self.index.get(p).copied()).filter(|&j| self.arrival[j] == UNSEEN));
+            }
+        }
+    }
+
+    /// A pushed row's first authored time: the oldest author time among the commits its tip reaches that arrived after its
+    /// `base` and by its `main` (main merged into the lane arrived earlier and is not its own); None while the trunk holds
+    /// no such move.
+    fn first_at(&self, row: &PushedRow) -> Option<f64> {
+        let on_main = |oid: &str| self.index.get(oid).and_then(|i| self.position.get(i)).copied();
+        // The floor sits before the first move the graph holds.
+        let base = if row.base == self.floor { Some(-1) } else { on_main(&row.base).map(|k| k as i64) };
+        let (Some(base), Some(main), Some(&tip)) = (base, on_main(&row.main), self.index.get(row.tip.as_str())) else { return None };
+        let (mut first_at, mut seen, mut stack) = (None::<i64>, HashSet::new(), vec![tip]);
+        while let Some(n) = stack.pop() {
+            let k = self.arrival[n];
+            if !seen.insert(n) || k == UNSEEN || k as i64 <= base || k > main {
+                continue;
+            }
+            first_at = Some(first_at.map_or(self.nodes[n].0, |f| f.min(self.nodes[n].0)));
+            stack.extend(self.nodes[n].1.iter().filter_map(|p| self.index.get(p).copied()));
+        }
+        first_at.map(|t| t as f64)
+    }
+}
+
 fn commit_to_main(
     where_: &Path,
     runs: &Path,
     oldest: f64,
     resolved_head: Option<(&str, &str, &str)>,
+    trunk_graphs_kept: usize,
 ) -> Result<(Vec<(f64, f64)>, usize), String> {
-    let (rows, runs_key) = gen5_pushed_rows(runs, oldest)?;
+    let (rows, runs_key) = current_pushed_rows(runs, oldest)?;
     let Some(first) = rows.iter().min_by(|a, b| a.at.total_cmp(&b.at)) else { return Ok((Vec::new(), 0)) };
     let dir = checkout_root(where_).unwrap_or_else(|| where_.to_owned());
     let (reference, head_oid, head_ok) = match resolved_head {
@@ -1728,169 +1755,61 @@ fn commit_to_main(
         }
     }
 
-    // Incremental fast path when `origin/main` advanced cleanly from `prev_head` and all older rows already have
-    // cached immutable `(base, main, tip) -> first_at` entries: walk ONLY `prev_head..{reference}` (~2-10 commits)
-    // instead of the full 7-day `first.base..{reference}` (~8,000+ commits, ~1 MiB).
-    let prev_head = head_ok
-        .then(|| COMMIT_TO_MAIN_HEAD.lock().unwrap_or_else(|p| p.into_inner()).get(&dir).cloned())
-        .flatten();
-    let mut cached_hits = Vec::new();
+    // What a pushed row reads is fixed once read (`COMMIT_TO_MAIN_ROWS`, by `(base, main, tip)`); a row whose move the trunk
+    // does not hold reads nothing and is asked again next pass, against the trunk history the checkout's last pass kept
+    // (`TRUNK_GRAPHS`, taken out so git runs with the lock released). At the same head that history is complete, so no `git log` runs: the driver's record also changes for
+    // queued and refused rows, and for pushed rows the measured clone has not fetched yet. After main moved along its first
+    // parents, only the commits the new head brought are read; a floor that moved, a rewound head or one whose first-parent
+    // chain misses the last head reads the window whole, as a cold pass does.
+    let row_key = |row: &PushedRow| (row.base.clone(), row.main.clone(), row.tip.clone());
+    let mut firsts: Vec<Option<f64>> = vec![None; rows.len()];
     let mut uncached_rows = Vec::new();
-    if prev_head.is_some() {
+    {
         let row_cache = COMMIT_TO_MAIN_ROWS.lock().unwrap_or_else(|p| p.into_inner());
         for (idx, row) in rows.iter().enumerate() {
-            let rk = (row.base.clone(), row.main.clone(), row.tip.clone());
-            if let Some(&hit) = row_cache.get(&rk) {
-                cached_hits.push((idx, hit));
-            } else {
-                uncached_rows.push((idx, row));
+            match row_cache.get(&row_key(row)) {
+                Some(&hit) => firsts[idx] = hit,
+                None => uncached_rows.push((idx, row)),
             }
         }
     }
-    let incremental_base = prev_head.as_deref().filter(|prev| {
-        !cached_hits.is_empty()
-            && !uncached_rows.is_empty()
-            && uncached_rows
-                .iter()
-                .min_by(|a, b| a.1.at.total_cmp(&b.1.at))
-                .is_some_and(|(_, r)| r.base == *prev)
-    });
-
-    let compute_log = |floor_base: &str, targets: &[&PushedRow]| -> Result<Vec<Option<f64>>, String> {
-        let range = format!("{floor_base}..{reference}");
-        let ran = git::run(&dir, &["log", "--topo-order", "--format=%H %at %P", &range], Duration::from_secs(60), &[]);
-        if !ran.ok() {
-            return Err(format!("git log {range}: {}", ran.said(300)));
-        }
-        // Each commit: its author time and parents, by index; the first line of a one-tip topo-order log is the tip.
-        let mut index: HashMap<&str, usize> = HashMap::new();
-        let mut nodes: Vec<(i64, Vec<&str>)> = Vec::new();
-        for line in ran.out.lines() {
-            let mut words = line.split(' ');
-            let (Some(oid), Some(Ok(t))) = (words.next(), words.next().map(str::parse::<i64>)) else { continue };
-            if is_oid(oid) {
-                index.insert(oid, nodes.len());
-                nodes.push((t, words.filter(|p| is_oid(p)).collect()));
+    if !uncached_rows.is_empty() {
+        let kept = TRUNK_GRAPHS.lock().unwrap_or_else(|p| p.into_inner()).take(&dir).filter(|g| head_ok && g.floor == first.base);
+        let graph = match kept {
+            Some(g) if g.head == head_oid => g,
+            Some(mut g) => {
+                let (past, floor) = (format!("^{}", g.head), format!("^{}", g.floor));
+                let ran = git::run(&dir, &["log", "--topo-order", "--format=%H %at %P", &reference, &past, &floor], TRUNK_LOG_WAIT, &[]);
+                if ran.ok() && g.extend(&ran.out) && g.head == head_oid {
+                    g
+                } else {
+                    TrunkGraph::read(&dir, &first.base, &reference, &head_oid)?
+                }
             }
-        }
-        let mut chain = Vec::new();
-        let mut step = (!nodes.is_empty()).then_some(0usize);
-        while let Some(i) = step {
-            chain.push(i);
-            step = nodes[i].1.first().and_then(|p| index.get(p)).copied();
-        }
-        chain.reverse();
-        const UNSEEN: usize = usize::MAX;
-        let mut arrival = vec![UNSEEN; nodes.len()];
-        let mut position: HashMap<usize, usize> = HashMap::new();
-        for (k, &m) in chain.iter().enumerate() {
-            position.insert(m, k);
-            let mut stack = vec![m];
-            while let Some(n) = stack.pop() {
-                if arrival[n] != UNSEEN {
-                    continue;
-                }
-                arrival[n] = k;
-                stack.extend(nodes[n].1.iter().filter_map(|p| index.get(p).copied()).filter(|&j| arrival[j] == UNSEEN));
-            }
-        }
-        let on_main = |oid: &str| index.get(oid).and_then(|i| position.get(i)).copied();
-        let mut out = Vec::with_capacity(targets.len());
-        for row in targets {
-            // The floor base sits before the first move in `range`.
-            let base = if row.base == floor_base { Some(-1) } else { on_main(&row.base).map(|k| k as i64) };
-            let (Some(base), Some(main), Some(&tip)) = (base, on_main(&row.main), index.get(row.tip.as_str())) else {
-                out.push(None);
-                continue;
-            };
-            let (mut first_at, mut seen, mut stack) = (None::<i64>, HashSet::new(), vec![tip]);
-            while let Some(n) = stack.pop() {
-                let k = arrival[n];
-                if !seen.insert(n) || k == UNSEEN || k as i64 <= base || k > main {
-                    continue;
-                }
-                first_at = Some(first_at.map_or(nodes[n].0, |f| f.min(nodes[n].0)));
-                stack.extend(nodes[n].1.iter().filter_map(|p| index.get(p).copied()));
-            }
-            out.push(first_at.map(|t| t as f64));
-        }
-        Ok(out)
-    };
-
-    let (samples, unread) = if let Some(inc_base) = incremental_base {
-        let targets: Vec<&PushedRow> = uncached_rows.iter().map(|(_, r)| *r).collect();
-        match compute_log(inc_base, &targets) {
-            Ok(fresh) if fresh.iter().any(Option::is_some) => {
-                let mut by_idx: Vec<Option<f64>> = vec![None; rows.len()];
-                for (idx, hit) in cached_hits {
-                    by_idx[idx] = hit;
-                }
-                {
-                    let mut row_cache = COMMIT_TO_MAIN_ROWS.lock().unwrap_or_else(|p| p.into_inner());
-                    for ((idx, row), val) in uncached_rows.into_iter().zip(fresh) {
-                        by_idx[idx] = val;
-                        if val.is_some() {
-                            if row_cache.len() >= COMMIT_TO_MAIN_ROWS_MAX {
-                                row_cache.clear();
-                            }
-                            row_cache.insert((row.base.clone(), row.main.clone(), row.tip.clone()), val);
-                        }
-                    }
-                }
-                let (mut samples, mut unread) = (Vec::new(), 0usize);
-                for (row, first_at) in rows.iter().zip(by_idx) {
-                    match first_at {
-                        Some(t) => samples.push((row.at, ((row.at - t) / 60.0).max(0.0))),
-                        None => unread += 1,
-                    }
-                }
-                (samples, unread)
-            }
-            _ => {
-                let all_refs: Vec<&PushedRow> = rows.iter().collect();
-                let res = compute_log(&first.base, &all_refs)?;
-                let mut row_cache = COMMIT_TO_MAIN_ROWS.lock().unwrap_or_else(|p| p.into_inner());
-                let (mut samples, mut unread) = (Vec::new(), 0usize);
-                for (row, first_at) in rows.iter().zip(res) {
-                    if first_at.is_some() {
-                        if row_cache.len() >= COMMIT_TO_MAIN_ROWS_MAX {
-                            row_cache.clear();
-                        }
-                        row_cache.insert((row.base.clone(), row.main.clone(), row.tip.clone()), first_at);
-                    }
-                    match first_at {
-                        Some(t) => samples.push((row.at, ((row.at - t) / 60.0).max(0.0))),
-                        None => unread += 1,
-                    }
-                }
-                (samples, unread)
-            }
-        }
-    } else {
-        let all_refs: Vec<&PushedRow> = rows.iter().collect();
-        let res = compute_log(&first.base, &all_refs)?;
+            None => TrunkGraph::read(&dir, &first.base, &reference, &head_oid)?,
+        };
         let mut row_cache = COMMIT_TO_MAIN_ROWS.lock().unwrap_or_else(|p| p.into_inner());
-        let (mut samples, mut unread) = (Vec::new(), 0usize);
-        for (row, first_at) in rows.iter().zip(res) {
+        for (idx, row) in &uncached_rows {
+            let first_at = graph.first_at(row);
+            firsts[*idx] = first_at;
             if first_at.is_some() {
                 if row_cache.len() >= COMMIT_TO_MAIN_ROWS_MAX {
                     row_cache.clear();
                 }
-                row_cache.insert((row.base.clone(), row.main.clone(), row.tip.clone()), first_at);
-            }
-            match first_at {
-                Some(t) => samples.push((row.at, ((row.at - t) / 60.0).max(0.0))),
-                None => unread += 1,
+                row_cache.insert(row_key(row), first_at);
             }
         }
-        (samples, unread)
-    };
-    if head_ok {
-        let mut heads = COMMIT_TO_MAIN_HEAD.lock().unwrap_or_else(|p| p.into_inner());
-        if heads.len() >= COMMIT_TO_MAIN_CACHE_MAX && !heads.contains_key(&dir) {
-            heads.clear();
+        if head_ok && graph.nodes.len() <= TRUNK_GRAPH_NODES_MAX {
+            let gone = TRUNK_GRAPHS.lock().unwrap_or_else(|p| p.into_inner()).keep(dir.clone(), graph, trunk_graphs_kept);
+            drop(gone);
         }
-        heads.insert(dir, head_oid);
+    }
+    let (mut samples, mut unread) = (Vec::new(), 0usize);
+    for (row, first_at) in rows.iter().zip(firsts) {
+        match first_at {
+            Some(t) => samples.push((row.at, ((row.at - t) / 60.0).max(0.0))),
+            None => unread += 1,
+        }
     }
     if let Some(ck) = cache_key {
         let mut cache = COMMIT_TO_MAIN_CACHE.lock().unwrap_or_else(|p| p.into_inner());
@@ -1902,9 +1821,6 @@ fn commit_to_main(
     Ok((samples, unread))
 }
 
-/// RELEASE_LAG's sample this pass (gen3 _band_record's lag ring): the release follower's last reading (`follow`'s `lag`,
-/// fleetd-release gen5follow.rs release_lag: `age_s`, how long the oldest main commit the live release does not hold has
-/// waited, at its `at`), kept in `state` once per reading, the ring cut to `keep`. -> why no sample was taken.
 fn sample_release_lag(state: &mut Map<String, Value>, follow: &Path, keep: f64) -> Option<String> {
     let mut ring: Vec<Value> = state.get(LAG_KEY).and_then(Value::as_array).cloned().unwrap_or_default();
     ring.retain(|s| s.get(0).and_then(Value::as_f64).is_some_and(|at| at >= keep) && s.get(1).and_then(Value::as_f64).is_some());
@@ -1946,8 +1862,6 @@ fn lag_ring(state: &Map<String, Value>) -> Vec<(f64, f64)> {
         .unwrap_or_default()
 }
 
-/// gen3 stage_reading for the stages the records give: (value, samples) over [start, end); value None under `min` samples.
-/// LAND_P50 is the median of its samples, RELEASE_LAG their mean (gen3: the mean of the lag the passes sampled).
 fn stage_reading(records: &Records, stage: &str, start: f64, end: f64, min: usize) -> (Option<f64>, usize) {
     let within = |xs: &[(f64, f64)]| -> Vec<f64> { xs.iter().filter(|(at, _)| start <= *at && *at < end).map(|(_, v)| *v).collect() };
     match stage {
@@ -2019,9 +1933,6 @@ fn window(records: &Records, start: f64, end: f64) -> Map<String, Value> {
     w
 }
 
-/// gen3 Meter.band: each stage's current 24 h reading against its own band, the median of its daily values over the last
-/// `land.meter.history_days` whole UTC days the retained records cover, times (1 + rise/100). `regressed` is None (UNKNOWN,
-/// with `why`) under the history or sample floors, or over a band of 0.
 fn band(records: &Records, conf: &MeterSettings, at: f64) -> BTreeMap<String, Map<String, Value>> {
     let today = day_of(at);
     let first = (day_of(at - conf.retain_days as f64 * DAY) + 1).max(today - conf.history_days);
@@ -2086,10 +1997,6 @@ fn band(records: &Records, conf: &MeterSettings, at: f64) -> BTreeMap<String, Ma
     out
 }
 
-/// gen3 landmeter.py train_widths (d999f995edb7): the newest `last` (6) land trains of the record, each driver's width,
-/// its outcome and the width cap in force when it composed (replayed from the record's own train rows through
-/// lander/width.rs `budget_caps`, gen3 pushtrain.width_caps over the station ledger), with `breach` when it composed
-/// wider than that cap; and the cap in force now. {"unknown": true, "why"} when the land record did not read.
 fn train_widths(records: &Records, floor: u64, regrow: u64) -> Map<String, Value> {
     if let Some(fault) = &records.record_fault {
         let mut out = Map::new();
@@ -2097,7 +2004,6 @@ fn train_widths(records: &Records, floor: u64, regrow: u64) -> Map<String, Value
         out.insert("why".into(), json!(fault));
         return out;
     }
-    // gen3 station.trains(TRAIN_LOOKBACK): the newest lookback train rows, oldest first for the replay.
     let start = records.trains.len().saturating_sub(super::width::TRAIN_LOOKBACK);
     let seen = &records.trains[start..];
     let rides: Vec<(usize, &str)> = seen.iter().map(|t| (t.width, t.outcome.as_str())).collect();
@@ -2124,8 +2030,6 @@ fn train_widths(records: &Records, floor: u64, regrow: u64) -> Map<String, Value
     out
 }
 
-/// gen3 landmeter.py train_width_line: `train width:` each recent driver's width, its outcome and the cap in force when
-/// it composed; BREACHED when one composed wider than its cap.
 fn train_width_line(tw: &Map<String, Value>) -> String {
     if tw.get("unknown").and_then(Value::as_bool) == Some(true) {
         return format!("train width: UNKNOWN ({})", tw.get("why").and_then(Value::as_str).unwrap_or(""));
@@ -2175,8 +2079,6 @@ fn train_width_line(tw: &Map<String, Value>) -> String {
     )
 }
 
-/// The report as lines (gen3 landmeter.py lines, for what this meter reads).
-/// A kept report's lines, for a reader outside this module (`fleet q landmeter`): the same lines `fleet land meter` prints.
 pub fn lines(report: &Value) -> Vec<String> {
     report.as_object().map(report_lines).unwrap_or_default()
 }
@@ -2260,7 +2162,6 @@ fn report_lines(rep: &Map<String, Value>) -> Vec<String> {
     out
 }
 
-/// gen3 landmeter.py + fleetd-landmeter render.rs (a290fa67cc8d): format one top-module entry.
 fn render_top_module(it: &Value) -> String {
     let mut said = Vec::new();
     if let Some(runs) = it.get("runs").and_then(Value::as_u64) {
@@ -2288,8 +2189,6 @@ fn render_top_module(it: &Value) -> String {
     format!("{} {:.0}m ({})", it.get("module").and_then(Value::as_str).unwrap_or("?"), total / 60.0, said.join("; "))
 }
 
-/// gen3 landmeter.py `build_seconds` (a290fa67cc8d): `{module: cargo_s}` of `rustbuild:` lines strictly BEFORE the first
-/// `PUSH-LOOP ` line. Returns None when no `PUSH-LOOP ` line exists (a tail cut past the prelude). Reused builds do not match.
 fn build_seconds(text: &str) -> Option<BTreeMap<String, f64>> {
     let mut found_loop = false;
     let mut out = BTreeMap::new();
@@ -2312,7 +2211,6 @@ fn build_seconds(text: &str) -> Option<BTreeMap<String, f64>> {
     (found_loop && !out.is_empty()).then_some(out)
 }
 
-/// gen3 landmeter.py `module_seconds`: `(seconds, runs)` per module from `PUSH-END <rc> <secs> <module>` lines.
 fn module_seconds(text: &str) -> BTreeMap<String, (f64, u64)> {
     let mut out = BTreeMap::new();
     for line in text.lines() {
@@ -2331,7 +2229,6 @@ fn module_seconds(text: &str) -> BTreeMap<String, (f64, u64)> {
     out
 }
 
-/// Top modules by summed wall + prelude cargo builds over `[start, end)` (gen3 a290fa67cc8d).
 fn top_modules(logs: &[(f64, String)], start: f64, end: f64) -> Vec<Value> {
     let mut mods: BTreeMap<String, (f64, f64, u64)> = BTreeMap::new();
     for (at, log) in logs {
@@ -2440,10 +2337,6 @@ fn reuse_rows<'a>(followed: &'a mut BTreeMap<PathBuf, Followed<ReuseRow>>, path:
     Ok(followed.get(path).map_or(&[], |(_, rows, _)| rows.as_slice()))
 }
 
-/// gen3 landmeter.py `reuse` + `rerun_faults`: read `<common_gitdir(train_root)>/fleet-push-reuse.jsonl`
-/// (one push counter per project, whichever clone ran), incrementally by offset (`FOLLOWED_REUSE`), measure cone reuse
-/// per landed lane (d588608ef45b), and forgive up to `main_debt` of `untested` reruns on clean merges (28a982626d39,
-/// 39ab07292fee).
 fn reuse_summary(where_: &Path, fleet_home: &Path, start: f64, end: f64, landed: Option<u64>) -> (Map<String, Value>, Option<String>) {
     let mut out = Map::new();
     out.insert("pushes".into(), json!(0));
@@ -2611,7 +2504,7 @@ mod tests {
     }
 
     #[test]
-    fn median_and_clock_read_as_gen3_reads_them() {
+    fn median_and_clock_read_as_prior_reads_them() {
         assert_eq!(median(&[100.0, 100.0, 100.0, 60.0]), Some(100.0));
         assert_eq!(median(&[300.0, 60.0]), Some(180.0));
         assert_eq!(median(&[]), None);
@@ -2772,5 +2665,222 @@ mod tests {
         assert_eq!(third["main_debt"], json!(5));
         assert!(b3.saturating_sub(b2) < 64 * 1024, "append pass must read O(change): delta={}", b3.saturating_sub(b2));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// TOOTH: a pass after main moved reads only the commits the new head brought, and the graph it extends reads every
+    /// row as a cold read of the same window reads it; a head whose first-parent chain misses the last head is no
+    /// extension.
+    #[test]
+    fn a_trunk_graph_extended_by_the_new_commits_reads_every_row_as_a_cold_read() {
+        let dir = std::env::temp_dir().join(format!("g5meter-trunk-graph-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let sh = |line: &str| -> String {
+            let ran = std::process::Command::new("sh")
+                .arg("-c")
+                .arg(line)
+                .current_dir(&dir)
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("GIT_AUTHOR_NAME", "staging")
+                .env("GIT_AUTHOR_EMAIL", "staging@example.invalid")
+                .env("GIT_COMMITTER_NAME", "staging")
+                .env("GIT_COMMITTER_EMAIL", "staging@example.invalid")
+                .output()
+                .unwrap();
+            assert!(ran.status.success(), "{line}: {}", String::from_utf8_lossy(&ran.stderr));
+            String::from_utf8_lossy(&ran.stdout).trim().to_owned()
+        };
+        // commit(time, parents...) -> oid, each over the empty tree, `time` seconds past EPOCH (git reads no tiny epoch).
+        const EPOCH: i64 = 1_700_000_000;
+        sh("git init -q -b main .");
+        let tree = sh("git hash-object -t tree -w --stdin </dev/null");
+        let commit = |at: i64, parents: &[&str]| -> String {
+            let ps: String = parents.iter().map(|p| format!(" -p {p}")).collect();
+            let at = at + EPOCH;
+            sh(&format!("GIT_AUTHOR_DATE='{at} +0000' GIT_COMMITTER_DATE='{at} +0000' git commit-tree {tree}{ps} -m c{at}"))
+        };
+        let floor = commit(1_000, &[]);
+        let m1 = commit(1_100, &[&floor]);
+        // Lane a: two commits off m1, merged as move m2 (lane tip a2, base m1).
+        let a1 = commit(1_150, &[&m1]);
+        let a2 = commit(1_160, &[&a1]);
+        let m2 = commit(1_200, &[&m1, &a2]);
+        // Lane b merged main (m2) into itself before it landed as move m3: its own commit is b1 alone.
+        let b1 = commit(1_170, &[&m1]);
+        let b2 = commit(1_250, &[&b1, &m2]);
+        let m3 = commit(1_300, &[&m2, &b2]);
+        // After the first read: lane c lands as m4, then m5 a plain move; one row whose move the trunk never holds.
+        let c1 = commit(1_320, &[&m3]);
+        let m4 = commit(1_400, &[&m3, &c1]);
+        let m5 = commit(1_500, &[&m4]);
+        let gone = commit(1_550, &[&m5]);
+        let row = |base: &str, tip: &str, main: &str| PushedRow { at: 2_000.0, tip: tip.into(), base: base.into(), main: main.into(), jobs: Vec::new(), seat: None };
+        let rows = [row(&floor, &m1, &m1), row(&m1, &a2, &m2), row(&m2, &b2, &m3), row(&m3, &c1, &m4), row(&m4, &m5, &m5), row(&m1, &gone, &gone)];
+        sh(&format!("git update-ref refs/heads/main {m3}"));
+        let mut kept = TrunkGraph::read(&dir, &floor, "refs/heads/main", &m3).unwrap();
+        assert_eq!(kept.head, m3);
+        assert_eq!(kept.first_at(&rows[1]), Some((EPOCH + 1_150) as f64), "lane a's oldest own commit");
+        assert_eq!(kept.first_at(&rows[2]), Some((EPOCH + 1_170) as f64), "lane b's own commit, not main merged into it");
+        assert_eq!(kept.first_at(&rows[3]), None, "m4 is not on the trunk yet");
+
+        sh(&format!("git update-ref refs/heads/main {m5}"));
+        let log = sh(&format!("git log --topo-order --format='%H %at %P' refs/heads/main ^{m3} ^{floor}"));
+        assert_eq!(log.lines().count(), 3, "the new head brought c1, m4 and m5 alone: {log}");
+        assert!(kept.extend(&log), "m5's first parents come down onto m3");
+        let cold = TrunkGraph::read(&dir, &floor, "refs/heads/main", &m5).unwrap();
+        assert_eq!(kept.head, cold.head);
+        assert_eq!(kept.nodes.len(), cold.nodes.len());
+        assert_eq!(kept.chain.len(), cold.chain.len());
+        for r in &rows {
+            assert_eq!(kept.first_at(r), cold.first_at(r), "row {}..{} reads as a cold read does", &r.base[..8], &r.main[..8]);
+        }
+        assert_eq!(kept.first_at(&rows[3]), Some((EPOCH + 1_320) as f64));
+        assert_eq!(kept.first_at(&rows[5]), None, "a move the trunk never holds reads nothing");
+
+        // A head whose first parent is a side line and the last head only its second parent: read whole, never extended.
+        let side = commit(1_600, &[&m4]);
+        let swap = commit(1_700, &[&side, &m5]);
+        sh(&format!("git update-ref refs/heads/main {swap}"));
+        let log = sh(&format!("git log --topo-order --format='%H %at %P' refs/heads/main ^{m5} ^{floor}"));
+        assert!(!kept.clone().extend(&log), "m5 is not on swap's first-parent chain");
+        assert!(!kept.extend(""), "an empty log extends nothing");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// TOOTH: the kept trunk graphs sat behind one lock held across the trunk's `git log` (up to TRUNK_LOG_WAIT), so one checkout's slow or stuck log held every other checkout's land-meter pass.
+    #[test]
+    fn one_checkouts_stuck_trunk_log_never_holds_another_checkouts_pass() {
+        use std::io::Read;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::{mpsc, Arc};
+        let root = std::env::temp_dir().join(format!("g5meter-trunk-lock-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let sh = |dir: &Path, line: &str| -> String {
+            let ran = std::process::Command::new("sh")
+                .arg("-c")
+                .arg(line)
+                .current_dir(dir)
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("GIT_AUTHOR_NAME", "staging")
+                .env("GIT_AUTHOR_EMAIL", "staging@example.invalid")
+                .env("GIT_COMMITTER_NAME", "staging")
+                .env("GIT_COMMITTER_EMAIL", "staging@example.invalid")
+                .output()
+                .unwrap();
+            assert!(ran.status.success(), "{line}: {}", String::from_utf8_lossy(&ran.stderr));
+            String::from_utf8_lossy(&ran.stdout).trim().to_owned()
+        };
+        // A checkout whose trunk holds one move over its floor, and the land driver's record of that move's land.
+        let checkout = |name: &str, at: i64| -> (PathBuf, PathBuf, String) {
+            let dir = root.join(name);
+            std::fs::create_dir_all(&dir).unwrap();
+            sh(&dir, "git init -q -b main .");
+            let tree = sh(&dir, "git hash-object -t tree -w --stdin </dev/null");
+            let commit = |t: i64, parent: &str, msg: &str| {
+                let p = if parent.is_empty() { String::new() } else { format!(" -p {parent}") };
+                sh(&dir, &format!("GIT_AUTHOR_DATE='{t} +0000' GIT_COMMITTER_DATE='{t} +0000' git commit-tree {tree}{p} -m {msg}"))
+            };
+            let floor = commit(at, "", &format!("floor-{name}"));
+            let head = commit(at + 60, &floor, &format!("move-{name}"));
+            sh(&dir, &format!("git update-ref refs/remotes/origin/main {head}"));
+            let landed = at + 120;
+            let (y, mo, d) = fleetd_infra::time::civil_from_days(landed.div_euclid(86400));
+            let s = landed.rem_euclid(86400);
+            let ts = format!("{y:04}-{mo:02}-{d:02}T{:02}:{:02}:{:02}Z", s / 3600, s % 3600 / 60, s % 60);
+            let runs = dir.join("land_runs.jsonl");
+            let row = json!({"ts": ts, "outcome": "pushed", "lane": format!("lane/{name}"), "tip": head, "base": floor, "detail": head});
+            std::fs::write(&runs, format!("{row}\n")).unwrap();
+            (dir, runs, head)
+        };
+        let (stuck_dir, stuck_runs, stuck_head) = checkout("stuck", 1_700_000_000);
+        let (free_dir, free_runs, free_head) = checkout("free", 1_700_100_000);
+        // The stuck checkout's git: it writes to `started`, waits until `gate` is closed by its writer, then runs git.
+        let (started, gate, bin) = (root.join("started.fifo"), root.join("gate.fifo"), root.join("bin"));
+        sh(&root, "mkfifo started.fifo gate.fifo && mkdir bin");
+        let path = std::env::var("PATH").unwrap_or_default();
+        let script = format!(
+            "#!/bin/sh\necho started > '{}'\ncat '{}' >/dev/null\nPATH='{path}' exec git \"$@\"\n",
+            started.display(),
+            gate.display()
+        );
+        std::fs::write(bin.join("git"), script).unwrap();
+        sh(&root, "chmod 755 bin/git");
+        let env: Arc<[(String, String)]> = vec![("PATH".to_owned(), format!("{}:{path}", bin.display()))].into();
+        let stuck_done = Arc::new(AtomicBool::new(false));
+        let stuck = {
+            let done = Arc::clone(&stuck_done);
+            std::thread::spawn(move || {
+                let got = git::with_env(&env, || commit_to_main(&stuck_dir, &stuck_runs, 0.0, Some(("origin", "main", &stuck_head)), 4));
+                done.store(true, Ordering::SeqCst);
+                got
+            })
+        };
+        // Wait (bounded) until the stuck checkout's git has started.
+        let (said, heard) = mpsc::channel();
+        std::thread::spawn(move || {
+            let mut word = String::new();
+            let _ = said.send(std::fs::File::open(&started).and_then(|mut f| f.read_to_string(&mut word)).map(|_| word));
+        });
+        assert_eq!(heard.recv_timeout(Duration::from_secs(20)).ok().and_then(Result::ok).as_deref(), Some("started\n"), "the stuck git started");
+        let (tx, rx) = mpsc::channel();
+        let free = std::thread::spawn(move || {
+            let _ = tx.send(commit_to_main(&free_dir, &free_runs, 0.0, Some(("origin", "main", &free_head)), 4));
+        });
+        let free_got = rx.recv_timeout(Duration::from_secs(20));
+        let stuck_was_running = !stuck_done.load(Ordering::SeqCst);
+        // Let the stuck git go: open its gate and close it.
+        drop(std::fs::OpenOptions::new().write(true).open(&gate).unwrap());
+        let stuck_got = stuck.join().unwrap();
+        free.join().unwrap();
+        let _ = std::fs::remove_dir_all(&root);
+        assert!(stuck_was_running, "the stuck checkout's git ran until its gate was let go");
+        let free_got = free_got.expect("the free checkout's pass ended while the other checkout's log was stuck");
+        assert_eq!(free_got.map(|(s, unread)| (s.len(), unread)), Ok((1, 0)), "the free checkout reads its land");
+        assert_eq!(stuck_got.map(|(s, unread)| (s.len(), unread)), Ok((1, 0)), "let go, the stuck checkout reads its land");
+    }
+
+    /// TOOTH: a fifth checkout's graph cleared all four kept ones, so with five checkouts every pass of each read its whole window.
+    #[test]
+    fn past_the_cap_only_the_least_recently_kept_trunk_graph_goes() {
+        let graph = |head: &str, holds: &[&str]| {
+            let mut g = TrunkGraph { head: head.to_owned(), ..TrunkGraph::default() };
+            for (i, oid) in holds.iter().chain([&head]).enumerate() {
+                g.index.insert((*oid).to_owned(), i);
+            }
+            g
+        };
+        let dirs: Vec<PathBuf> = (0..5).map(|i| PathBuf::from(format!("/checkout-{i}"))).collect();
+        let mut kept = TrunkGraphs::new();
+        for (i, d) in dirs[..4].iter().enumerate() {
+            assert!(kept.keep(d.clone(), graph(&format!("h{i}"), &[]), 4).is_empty());
+        }
+        // checkout-0's next pass took its graph out and kept it read further: it is now the most recently kept.
+        let out = kept.take(&dirs[0]).unwrap();
+        assert!(kept.keep(dirs[0].clone(), graph("h0b", &[&out.head]), 4).is_empty());
+        let gone = kept.keep(dirs[4].clone(), graph("h4", &[]), 4);
+        assert_eq!(gone.iter().map(|g| g.head.as_str()).collect::<Vec<_>>(), ["h1"], "only the least recently kept graph goes");
+        let held = |k: &TrunkGraphs| k.kept.iter().map(|(d, (_, g))| (d.clone(), g.head.clone())).collect::<Vec<_>>();
+        assert_eq!(
+            held(&kept),
+            [(dirs[0].clone(), "h0b".into()), (dirs[2].clone(), "h2".into()), (dirs[3].clone(), "h3".into()), (dirs[4].clone(), "h4".into())]
+        );
+        // A graph the kept one does not hold replaces it. Then two passes over checkout-2 overlap: the one that read
+        // further keeps its graph first, and the one that read less, keeping after it, leaves it in place.
+        let back = kept.keep(dirs[2].clone(), graph("h2-older", &[]), 4);
+        assert_eq!(back.iter().map(|g| g.head.as_str()).collect::<Vec<_>>(), ["h2"], "h2 does not hold h2-older: it is let go");
+        let newer = graph("h2-newer", &["h2-older"]);
+        assert!(kept.keep(dirs[2].clone(), newer, 4).iter().any(|g| g.head == "h2-older"));
+        let stale = kept.keep(dirs[2].clone(), graph("h2-older", &[]), 4);
+        assert_eq!(stale.iter().map(|g| g.head.as_str()).collect::<Vec<_>>(), ["h2-older"], "the older read is let go");
+        assert_eq!(kept.kept[&dirs[2]].1.head, "h2-newer", "the graph that holds its head stays");
+        // A lowered cap (land.meter.trunk_graphs_kept) lets the least recently kept go until the cap holds.
+        let gone = kept.keep(dirs[1].clone(), graph("h1b", &[]), 2);
+        let mut heads: Vec<&str> = gone.iter().map(|g| g.head.as_str()).collect();
+        heads.sort_unstable();
+        assert_eq!(heads, ["h0b", "h3", "h4"]);
+        assert_eq!(held(&kept), [(dirs[1].clone(), "h1b".into()), (dirs[2].clone(), "h2-newer".into())]);
+        assert_eq!(kept.cap, 2);
     }
 }

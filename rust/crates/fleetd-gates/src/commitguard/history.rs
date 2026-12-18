@@ -1,16 +1,3 @@
-//! THE SHARED-HISTORY PUSH RUNG (gen3 land/pushhook/scanners/hostpath_guard.py `--shared-history`, `judge_push`): a push that
-//! would publish history its destination does not share is refused. The destination is read live (`git ls-remote --symref`
-//! through a one-call alias pinned to the exact URL git named), and only once the push is PROVEN to go where the query went:
-//! the git push above this hook (read from /proc) carries no receive-pack or URL override, and the repository's remote config
-//! carries no pushurl, pushInsteadOf or insteadOf that could move it. Then:
-//! - a destination with no branch yet passes only when it is PRIVATE, or not a GitHub remote at all;
-//! - a push bearing Fleet-* commit-message lines may go only to a proven local or live-private destination (gen3 `publictrailers.py`);
-//! - every pushed commit must share history with the destination's default branch and carry no new root commit, unless a merge
-//!   joins a new root to it, the root is declared in `fab.sharedHistory.acceptRoots`, and the destination is PRIVATE;
-//! - a default-branch tip this repository does not hold is fetched (objects only, bounded by `--catch-up-timeout`, baked from
-//!   `shared_history.catch_up_timeout_s`) before judging; a destination that cannot be read passes only a push it already holds.
-//!
-//! There is no skip word (gen3 had none). Exit 0, 1 refused, 2 UNKNOWN (unreadable input, a git read that failed or timed out).
 
 use std::io::{Read, Write};
 use std::path::Path;
@@ -46,7 +33,6 @@ fn not_proven(cause: &str) -> String {
     format!("{NOT_PROVEN_HEAD}{cause})")
 }
 
-/// gen3 `_BLIND`: why the destination is unread, for the causes that leave this hook blind.
 fn blind(why: &str) -> Option<&'static str> {
     if why == NO_URL {
         Some("git did not pass this push's URL")
@@ -69,7 +55,6 @@ fn short(s: &str) -> &str {
     &s[..s.len().min(12)]
 }
 
-/// One git call: Err on a missed deadline (gen3's TimeoutExpired reads as "git <verb> timed out").
 fn git(repo: &Repo, args: &[&str], feed: Option<&str>, timeout: Duration, env: &[(String, String)], drop: &[&str]) -> Result<(i32, String, String), String> {
     let mut cmd = Command::new("git");
     cmd.args(args).current_dir(&repo.root);
@@ -92,7 +77,6 @@ fn g(repo: &Repo, args: &[&str], feed: Option<&str>) -> Result<(i32, String, Str
 
 type Config = Vec<(String, String)>;
 
-/// gen3 `_remote_config`: every `remote.*` and `url.*` key, or None when it did not read.
 fn remote_config(repo: &Repo) -> Option<Config> {
     let (rc, out, _) = git(repo, &["config", "-z", "--get-regexp", r"^(remote|url)\."], None, Duration::from_secs(60), &[], &["GIT_CONFIG"]).ok()?;
     if rc != 0 && rc != 1 {
@@ -109,7 +93,6 @@ fn named(config: Option<&Config>, name: &str) -> bool {
     config.is_some_and(|c| !name.is_empty() && !name.contains([':', '@']) && c.iter().any(|(k, _)| *k == key))
 }
 
-/// gen3 `_remote_label`.
 fn remote_label(config: Option<&Config>, name: &str) -> String {
     if named(config, name) { format!("'{name}'") } else { "a URL remote".into() }
 }
@@ -118,8 +101,6 @@ fn read_proc(path: &str) -> Option<Vec<u8>> {
     fleetd_infra::fs::read_no_follow(Path::new(path), 1 << 20, false).ok().map(|r| r.0)
 }
 
-/// gen3 `_push_argv`: the argv of the git push (or `git hook run pre-push`) this hook runs under, walking up from the
-/// parent process at most 16 steps; None when it cannot be read.
 pub fn push_argv() -> Option<Vec<String>> {
     let mut pid = std::os::unix::process::parent_id();
     for _ in 0..ARGV_DEPTH {
@@ -157,7 +138,6 @@ fn subcommand(argv: &[String]) -> Option<usize> {
     None
 }
 
-/// gen3 `_hook_run`: `git [opts] hook run ... pre-push ...`.
 fn hook_run(argv: &[String]) -> bool {
     if argv.first().map(|a| a.rsplit('/').next().unwrap_or("")) != Some("git") {
         return false;
@@ -166,15 +146,13 @@ fn hook_run(argv: &[String]) -> bool {
     argv[i] == "hook" && argv.get(i + 1).is_some_and(|w| w == "run") && argv.get(i + 2..).is_some_and(|r| r.iter().any(|w| w == "pre-push"))
 }
 
-/// gen3 `_OVERRIDE_RE`.
 fn overrides(key: &str) -> bool {
     let k = key.to_ascii_lowercase();
     let ends = |prefix: &str, vars: &[&str]| k.strip_prefix(prefix).is_some_and(|rest| vars.iter().any(|v| rest.strip_suffix(v).is_some_and(|mid| mid.len() > 1 && mid.ends_with('.'))));
     ends("remote.", &["receivepack", "pushurl", "url", "vcs"]) || ends("url.", &["pushinsteadof", "insteadof"])
 }
 
-/// gen3 `_argv_moves_the_push`.
-fn argv_moves_the_push(argv: &[String]) -> Option<&'static str> {
+pub(super) fn argv_moves_the_push(argv: &[String]) -> Option<&'static str> {
     for (i, arg) in argv.iter().enumerate() {
         let name = arg.split('=').next().unwrap_or("");
         if name.starts_with("--") && name.len() > 2 && (("--receive-pack".starts_with(name) && name.len() >= 5) || "--exec".starts_with(name)) {
@@ -194,7 +172,6 @@ fn argv_moves_the_push(argv: &[String]) -> Option<&'static str> {
     None
 }
 
-/// gen3 `_pin`: the insteadOf rows that only alias this push's own URL to its remote name.
 fn pin(config: &Config, name: &str, url: &str) -> Vec<(String, String)> {
     let own = format!("remote.{name}.");
     if name.is_empty() || name == url || config.iter().any(|(k, _)| k.starts_with(&own)) {
@@ -204,7 +181,6 @@ fn pin(config: &Config, name: &str, url: &str) -> Vec<(String, String)> {
     config.iter().filter(|(k, v)| keys.contains(k) && v == name).cloned().collect()
 }
 
-/// gen3 `_seat_boundary`: a `DISABLED-<marker>:` URL is a seat that does not push.
 fn seat_boundary(url: &str) -> Option<String> {
     let b = url.as_bytes();
     if b.len() < 10 || !b[..9].eq_ignore_ascii_case(b"disabled-") || !b[9].is_ascii_alphanumeric() {
@@ -215,7 +191,6 @@ fn seat_boundary(url: &str) -> Option<String> {
     (run <= 79 && b.get(end) == Some(&b':') && !url[end + 1..].starts_with("//")).then(|| format!("{SEAT_NO_PUSH_PREFIX} {}", &url[..end]))
 }
 
-/// gen3 `_unproven`.
 fn unproven(config: &Config, name: &str, url: &str, argv: Option<&[String]>) -> Option<String> {
     if let Some(moved) = argv.and_then(argv_moves_the_push) {
         return Some(moved.into());
@@ -261,7 +236,6 @@ fn unproven(config: &Config, name: &str, url: &str, argv: Option<&[String]>) -> 
     None
 }
 
-/// gen3 `_proof_failure`.
 fn proof_failure(repo: &Repo, config: Option<&Config>, name: &str, url: Option<&str>, argv: Option<&[String]>) -> Option<String> {
     let Some(url) = url else { return Some(NO_URL.into()) };
     let mut cause = match config {
@@ -274,7 +248,6 @@ fn proof_failure(repo: &Repo, config: Option<&Config>, name: &str, url: Option<&
     cause.map(|c| not_proven(&c))
 }
 
-/// gen3 `_pinned`: a fresh alias for `url` and the environment that pins it, so the query reads exactly that URL.
 fn pinned(repo: &Repo, url: &str) -> Result<(String, Vec<(String, String)>), String> {
     let count = repo.env.iter().rev().find(|(k, _)| k == "GIT_CONFIG_COUNT").map(|(_, v)| v.clone())
         .or_else(|| std::env::var("GIT_CONFIG_COUNT").ok()).unwrap_or_default();
@@ -315,7 +288,6 @@ fn branch_name(r: &str) -> Option<String> {
     ok.then(|| rest.to_owned())
 }
 
-/// gen3 `_destination`.
 fn destination(repo: &Repo, name: &str, url: Option<&str>, config: Option<&Config>, argv: Option<&[String]>) -> Destination {
     let d = |state, advertised, why: Option<String>| Destination { state, branch: None, tip: None, advertised, why };
     if let Some(why) = proof_failure(repo, config, name, url, argv) {
@@ -374,7 +346,6 @@ fn batch_check(repo: &Repo, feed: &str) -> Result<String, String> {
     Ok(out)
 }
 
-/// gen3 `_held_commits`: the advertised shas that are commits here.
 fn held_commits(repo: &Repo, shas: &[String]) -> Result<Vec<String>, String> {
     let mut want: Vec<&String> = Vec::new();
     for s in shas {
@@ -396,14 +367,12 @@ fn held_commits(repo: &Repo, shas: &[String]) -> Result<Vec<String>, String> {
     Ok(have)
 }
 
-/// gen3 `_commit_of`.
 fn commit_of(repo: &Repo, rev: &str) -> Result<Option<String>, String> {
     let out = batch_check(repo, &format!("{rev}^{{commit}}\n"))?;
     let f: Vec<&str> = out.lines().next().unwrap_or("").split_whitespace().collect();
     Ok((f.len() == 2 && f[1] == "commit" && is_sha(f[0])).then(|| f[0].to_owned()))
 }
 
-/// gen3 `_shares`.
 fn shares(repo: &Repo, commit: &str, base: &str) -> Result<bool, String> {
     match g(repo, &["merge-base", commit, base], None)?.0 {
         0 => Ok(true),
@@ -427,7 +396,6 @@ fn outgoing_commits(repo: &Repo, tips: &[String], held: &[String]) -> Result<Vec
     Ok(out.lines().map(str::to_owned).collect())
 }
 
-/// gen3 `_unshared`: how many commits the tips carry that the held ones do not.
 fn unshared(repo: &Repo, tips: &[String], held: &[String]) -> Result<usize, String> {
     Ok(outgoing_commits(repo, tips, held)?.len())
 }
@@ -496,8 +464,6 @@ fn trailer_refusal(label: &str, evidence: Result<Option<String>, String>, visibi
     Some(format!("{TRAILERS} REFUSED: outgoing commit {} carries a Fleet-* line; {label} {why}", short(&sha)))
 }
 
-/// Gen3's pre-push public-trailers rider, with the same destination proof and outgoing range as the history decision.
-/// Neither a tracking ref nor a commit-time allowlist is evidence of current visibility.
 fn guard_trailers(repo: &Repo, url: Option<&str>, label: &str, tips: &[String], held: &[String], mut verdict: (bool, Vec<String>)) -> (bool, Vec<String>) {
     if verdict.0 || tips.is_empty() {
         return verdict;
@@ -505,14 +471,13 @@ fn guard_trailers(repo: &Repo, url: Option<&str>, label: &str, tips: &[String], 
     if url.and_then(|u| super::provenance::local_path(u, &repo.root)).and_then(|p| std::fs::canonicalize(p).ok()).is_some_and(|p| p.is_dir()) {
         return verdict;
     }
-    if let Some(line) = trailer_refusal(label, outgoing_fleet_line(repo, tips, held), || hostpath::visibility(url).0) {
+    if let Some(line) = trailer_refusal(label, outgoing_fleet_line(repo, tips, held), || hostpath::visibility_in(repo, url).0) {
         verdict.0 = true;
         verdict.1.push(line);
     }
     verdict
 }
 
-/// gen3 `_new_roots`.
 fn new_roots(repo: &Repo, tips: &[String], held: &[String]) -> Result<Vec<String>, String> {
     let (rc, out, _) = g(repo, &["rev-list", "--max-parents=0", "--stdin"], Some(&walk_feed(tips, held)))?;
     if rc != 0 {
@@ -527,7 +492,6 @@ fn new_roots(repo: &Repo, tips: &[String], held: &[String]) -> Result<Vec<String
     Ok(roots)
 }
 
-/// gen3 `_catch_up`: fetch the destination's default-branch tip (objects only); None when it arrived, else why not.
 fn catch_up(repo: &Repo, url: &str, tip: &str, timeout: u64) -> Result<Option<String>, String> {
     if timeout == 0 {
         return Ok(Some("the catch-up fetch is off (shared_history.catch_up_timeout_s)".into()));
@@ -554,12 +518,12 @@ fn catch_up(repo: &Repo, url: &str, tip: &str, timeout: u64) -> Result<Option<St
     Ok(None)
 }
 
-/// gen3 `_destination_visibility` without the visibility cache (a cache could only turn UNKNOWN into PUBLIC, which refuses
-/// alike, or say an advisory PRIVATE, which gen3 does not trust either).
-fn destination_visibility(url: Option<&str>) -> (&'static str, String, String) {
-    let (state, why) = hostpath::visibility(url);
+fn destination_visibility(repo: &Repo, url: Option<&str>) -> (&'static str, String, String) {
+    let (state, why) = hostpath::visibility_in(repo, url);
     let source = if state != "UNKNOWN" {
         "source LIVE"
+    } else if why == hostpath::SSH_UNPROVEN {
+        "source NONE; destination identity unproven"
     } else if url.and_then(hostpath::github_slug).is_some() {
         "source LIVE failed; cache unavailable"
     } else {
@@ -573,9 +537,8 @@ fn publishes(repo: &Repo, offenders: &[String], evidence: &[String], label: &str
         offenders.iter().map(|t| short(t)).collect::<Vec<_>>().join(", ")))
 }
 
-/// gen3 `_judge_empty`: a destination with no branch yet.
 fn judge_empty(repo: &Repo, url: Option<&str>, label: &str, tips: &[String], bare: &[String]) -> Result<(bool, Vec<String>), String> {
-    let (visibility, unknown, evidence) = destination_visibility(url);
+    let (visibility, unknown, evidence) = destination_visibility(repo, url);
     let provenance = format!("{TAG} {label}: {evidence}");
     let new = format!("{TAG} {label} has no branch yet (a brand-new repository), ");
     if visibility == "PRIVATE" {
@@ -597,7 +560,6 @@ fn judge_empty(repo: &Repo, url: Option<&str>, label: &str, tips: &[String], bar
     Ok((true, lines))
 }
 
-/// gen3 `_declared_roots`.
 fn declared_roots(repo: &Repo) -> Result<Vec<String>, String> {
     let (rc, out, _) = g(repo, &["config", "--local", "--get-all", ACCEPT_ROOTS_KEY], None)?;
     if rc == 1 {
@@ -609,7 +571,6 @@ fn declared_roots(repo: &Repo) -> Result<Vec<String>, String> {
     Ok(out.lines().map(str::trim).filter(|v| is_sha(v)).map(str::to_owned).collect())
 }
 
-/// gen3 `_declared_door`: (admitted, lines, the roots no declaration names).
 fn declared_door(repo: &Repo, url: Option<&str>, label: &str, roots: &[String]) -> Result<(bool, Vec<String>, Vec<String>), String> {
     let declared = declared_roots(repo)?;
     let missing: Vec<String> = roots.iter().filter(|r| !declared.contains(r)).cloned().collect();
@@ -619,7 +580,7 @@ fn declared_door(repo: &Repo, url: Option<&str>, label: &str, roots: &[String]) 
     let Some(url) = url.filter(|u| !u.is_empty()) else {
         return Ok((false, vec![format!("{TAG}   every new root is declared, but no destination URL was given to measure")], Vec::new()));
     };
-    let (visibility, unknown, evidence) = destination_visibility(Some(url));
+    let (visibility, unknown, evidence) = destination_visibility(repo, Some(url));
     if visibility != "PRIVATE" {
         let extra = if unknown.is_empty() { String::new() } else { format!(" ({unknown})") };
         return Ok((false, vec![format!("{TAG}   every new root is declared, but {label} is not measured private: {evidence}{extra}")], Vec::new()));
@@ -628,7 +589,6 @@ fn declared_door(repo: &Repo, url: Option<&str>, label: &str, roots: &[String]) 
         roots.len(), roots.iter().map(|r| short(r)).collect::<Vec<_>>().join(", "))], Vec::new()))
 }
 
-/// gen3 `_judge_default`: the push against the destination's default branch, whose tip this repository holds.
 #[allow(clippy::too_many_arguments)]
 fn judge_default(repo: &Repo, label: &str, branch: Option<&str>, tip: &str, tips: &[String], held: &[String], mut out: Vec<String>, url: Option<&str>) -> Result<(bool, Vec<String>), String> {
     let default = format!("the default branch {} of {label}", branch.unwrap_or("HEAD"));
@@ -682,7 +642,6 @@ fn judge_default(repo: &Repo, label: &str, branch: Option<&str>, tip: &str, tips
     Ok((true, out))
 }
 
-/// gen3 `_judge_push`: (refused, the lines to print), or the scan failure.
 pub fn judge_push(repo: &Repo, name: &str, url: Option<&str>, pushes: &[String], catch_up_s: u64, argv: Option<&[String]>) -> Result<(bool, Vec<String>), String> {
     let repo = &repo.original_objects();
     let (mut out, mut tips, mut bare) = (Vec::new(), Vec::<String>::new(), Vec::<String>::new());

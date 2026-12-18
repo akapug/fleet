@@ -1,9 +1,3 @@
-//! A seat CLI's memory, bounded, on the kernel's clock (gen3 fleetd/bones/seatmem.py, mounted at :401 as
-//! `Tick("seat-memory", bones.seat_memory.look_s)`, and the `seat-memory` projection).
-//!
-//! THE CLASS (11-27, row 73ed29402165). The Antigravity CLI (`agy`) grows with uptime: at 11:03Z the hub had 36 of 40 GB of
-//! swap in use. A relaunch onto the same conversation frees all of it, so the bound is a relaunch, never a kill.
-//!
 //! THE RULE, one pass every `bones.seat_memory.look_s`, for each registered seat whose family has a word in
 //! `seats.memory_ceiling_mb`: its own window's VmRSS + VmSwap (`memory`), the ONE conversation its process holds
 //! (`session`), its hook record IDLE or ERRORED for `bones.seat_memory.idle_s` (`idle`), and nothing its process still
@@ -15,15 +9,6 @@
 //! `bones.seat_memory.busy_page_s` pages the integrator seat (`seats.integrator_seat`, else
 //! `tasks.trunk_keeper.escalation_seat`) once. Every ask, refusal, recycle and hold is a `seat.memory` event; the record
 //! `<fleet global>/.state/seat-memory.json` keeps the asks, the unchanged counts and the busy holds across restarts.
-//!
-//! WHAT GEN5 READS (`Live`): the process census's rows under the seat and its own window (`lifecycle::own_window`), each
-//! pid's `/proc` status and starttime, the conversation an agy process holds open (its `presence/<id>.lock`) or the
-//! hook-filed session of any other harness, the hook-record turn reader (gen3 `state.session_turn`, `last_turn`;
-//! [`crate::atrest::session_turn`] and [`crate::gather::last_edge`]), and what the process still holds (`Live::work`):
-//! its open calls ([`crate::gather::open_calls`], gen3 `proctree.open_calls`) and the live subagents of the agy
-//! conversation it holds (duty 10's census bound as [`crate::atrest::LiveSubagents`], gen3 `hooks/subagents.live`). Each
-//! unread answer is UNKNOWN, which gen3's own rule turns into a wait or a busy hold, never an act; the pass's `last` says
-//! which, and a page that did not deliver is named there too.
 
 use crate::bodies::{num, on, read_record, text, words, write_record, Emitted, Pass, Seams, Tick};
 use crate::health_read::SeatPassCache;
@@ -45,16 +30,13 @@ pub const BUSY_PAGE_KEY: &str = "bones.seat_memory.busy_page_s";
 /// How many look intervals after its birth a replacement's first reading is still what the relaunch left.
 pub const FRESH_LOOKS: f64 = 2.0;
 
-/// What a pass reads of the machine, one seat at a time (gen3 `Watch`'s injected readers).
 pub trait Readers: Send {
     fn enter_pass(&self) -> Option<crate::bodies::PassGuard<'_>> { None }
     /// Stat-cached seat record read (default delegates directly to `register.get_map`).
     fn seat_record(&self, register: &crate::record::Register, seat: &str) -> Result<Option<Arc<Map<String, Value>>>, crate::Error> {
         Ok(register.get_map(seat)?.map(Arc::new))
     }
-    /// The family row's name (gen3 `harnesses.family_of(record).name`).
     fn family(&self, record: &Map<String, Value>) -> Option<String>;
-    /// The pids of the seat's own window (gen3 `proctree.own_window` over `procs.for_seat`).
     fn mains(&self, seat: &str) -> Vec<i64>;
     /// Same as `mains`, reusing the already-read seat record instead of re-reading it from disk.
     fn mains_for(&self, seat: &str, _record: &Map<String, Value>) -> Vec<i64> {
@@ -69,7 +51,6 @@ pub trait Readers: Send {
     /// Drop stale cache entries for seats no longer in the register and clear pass-local census.
     fn finish_pass(&self, _active_seats: &BTreeSet<String>) {}
     fn memory_kb(&self, pid: i64) -> Option<i64>;
-    /// The conversations those processes provably hold (gen3 `harnesses.live_sessions`).
     fn sessions(&self, record: &Map<String, Value>, pids: &[i64]) -> BTreeSet<String>;
     /// The process's identity: its starttime in clock ticks.
     fn starttime(&self, pid: i64) -> Option<u64>;
@@ -134,10 +115,6 @@ impl<R: Readers> Watch<R> {
         Ok(((out.pop().unwrap_or_default(), unchanged, busy), true))
     }
 
-    /// Page the hold once (gen3 `_paged` :185-195 bound by `mount` :388-400): Ok(true) when the row is written, or when
-    /// the key already holds one (gen3's `Reused`, kernel.py :396-399: the text carries the live size, so a retry's words
-    /// differ from the row a pass before wrote); Ok(false) when no seat or no delivery is bound; Err(why) when it did not
-    /// deliver, which the pass names and the next pass tries again. The key names the hold, the seat and its conversation.
     fn paged(&self, kind: &str, seat: &str, session: &str, said: &str) -> Result<bool, String> {
         let s = &self.seams.setting;
         let to = [text(s, "seats.integrator_seat"), text(s, "tasks.trunk_keeper.escalation_seat")].into_iter().find(|t| !t.is_empty());
@@ -393,7 +370,6 @@ impl<R: Readers> Pass for Watch<R> {
     }
 }
 
-/// The machine as gen5 reads it (module doc, WHAT GEN5 READS).
 pub struct Live {
     pub duty: Arc<SeatsDuty>,
     census: crate::bodies::PassCensus,
@@ -415,14 +391,8 @@ impl Live {
         self.duty.proc_dir().to_path_buf()
     }
 
-    /// gen3 seatmem.py `Watch._subagents` (:166-183): the live subagents of the agy conversation `session` that `pid`
-    /// holds open (its `<root>/presence/<id>.lock`, gen3 vendorctx.py `AGY_PRESENCE` :48 read by `held_paths` :182-202),
-    /// counted by duty 10's census over that conversation's transcript (gen3 hooks/subagents.py `live` :1271, bound as
-    /// [`crate::atrest::LiveSubagents`] under `seats.turn_count_budget_s`). 0 where the process holds no agy conversation of
-    /// this session or its transcript is no file: a Claude or Devin seat's children are the turn reader's own proof.
     fn subagents(&self, pid: i64, session: &str) -> Result<u64, String> {
         let fds = self.proc().join(pid.to_string()).join("fd");
-        // fail-open-allow: gen3 held_paths skips a pid whose fds do not list, so its count is 0, as gen3's
         let mut roots: Vec<PathBuf> = std::fs::read_dir(&fds).into_iter().flatten().flatten()
             .filter_map(|e| std::fs::read_link(e.path()).ok())
             .filter_map(|target| {
@@ -456,7 +426,7 @@ impl Readers for Live {
     }
 
     fn family(&self, record: &Map<String, Value>) -> Option<String> {
-        crate::recipe::family_of(record).map(|f| f.name.to_owned())
+        crate::recipe::program_row(record).map(|f| f.name.to_owned())
     }
 
     fn mains(&self, seat: &str) -> Vec<i64> {
@@ -485,7 +455,7 @@ impl Readers for Live {
     }
 
     fn sessions(&self, record: &Map<String, Value>, pids: &[i64]) -> BTreeSet<String> {
-        let agy = crate::recipe::family_of(record).map(|f| f.name) == Some("agy");
+        let agy = crate::recipe::program_row(record).map(|f| f.name) == Some("agy");
         if agy {
             return pids.iter().filter_map(|p| i32::try_from(*p).ok())
                 .flat_map(|p| crate::wake::relaunch::agy_all_held_sessions(&self.proc(), p)).collect();
@@ -508,20 +478,15 @@ impl Readers for Live {
     }
 
     fn turn(&self, session: &str, now: f64, record: &Map<String, Value>) -> (Option<String>, String) {
-        // gen3 `state.session_turn` (the reader a door that stops the process asks): the hook turn plus the live
-        // subagent census (`crate::atrest::session_turn`).
         let (state, why) = crate::atrest::session_turn(&self.duty, session, now, record);
         (state.map(str::to_owned), why)
     }
 
     fn last_edge(&self, session: &str, now: f64) -> (Option<f64>, String) {
-        // gen3 `state.last_turn`: the newest edge (call, turn start, turn end) of the seat's own hook record.
         crate::gather::last_edge(self.duty.global(), session, now)
     }
 
     fn work(&self, _seat: &str, pid: i64, session: &str) -> Result<Vec<String>, String> {
-        // gen3 seatmem.py `Watch._work` (:151-164): the process's own open calls, then the live subagents of the agy
-        // conversation it holds; either unread is unproven, never empty.
         let calls = crate::gather::open_calls(&self.proc(), pid).ok_or("its process tree did not list")?;
         let mut what: Vec<String> = calls.into_iter().map(|(call, line)| format!("tool call pid {call} ({line})")).collect();
         let count = self.subagents(pid, session)?;
@@ -575,8 +540,6 @@ pub fn mount_of<R: Readers + 'static>(watch: Watch<R>, state: Arc<Mutex<SeatMemS
     }
 }
 
-/// Mount the memory bound's Tick over `watch` and `fleet q seat-memory` (crate::memoryproj) over one state: gen3
-/// seatmem.py `mount` (:388-404), which registers both, plus the projection's start fold of the bound's record.
 pub fn mount_watch<R: Readers + 'static>(bones: &Bones, watch: Watch<R>) -> Result<(), String> {
     let state = Arc::new(Mutex::new(SeatMemState::default()));
     let record = watch.path();
@@ -584,7 +547,6 @@ pub fn mount_watch<R: Readers + 'static>(bones: &Bones, watch: Watch<R>) -> Resu
     crate::memoryproj::mount(bones, state, record)
 }
 
-/// Mount the memory bound and its projection over the machine as gen5 reads it ([`Live`]).
 pub fn mount(bones: &Bones, duty: Arc<SeatsDuty>, seams: Seams) -> Result<(), String> {
     let readers = Live::new(Arc::clone(&duty));
     mount_watch(bones, Watch { duty, seams, readers, why: None, last: Map::new() })
@@ -594,9 +556,6 @@ pub fn mount(bones: &Bones, duty: Arc<SeatsDuty>, seams: Seams) -> Result<(), St
 mod turn_reader_tests {
     use super::*;
 
-    /// gen3 `state.session_turn` / `state.last_turn` are read, not stubbed: a seat's own hook record (a turn ended 10s
-    /// ago after a call) reads IDLE for `turn` and dates its newest edge for `last_edge`; a record that does not read is
-    /// UNKNOWN (None with a why), never "no turn ever".
     #[test]
     fn seatmem_turn_and_last_edge_read_the_seat_hook_record() {
         let dir = std::env::temp_dir().join(format!("g5-seatmem-turn-{}", std::process::id()));

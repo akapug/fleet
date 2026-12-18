@@ -1,5 +1,3 @@
-//! Gen3 land/keeper.py carried_by and land/checks/learn.py's v1 store. Carrier evidence
-//! explains a merge; it never chooses the first red state or the seat to notify.
 
 use super::state::{mainline, read_json_object, write_json_atomic};
 use super::tree::{imports_module, module_name, TESTS};
@@ -177,7 +175,6 @@ impl<'a> Selection<'a> {
             }
         }
         self.doc["aged_through"] = json!(self.tip);
-        // Gen3 learn.fit: evict expired, then oldest, before an atomic whole-store replacement.
         let cap = self.conf["learned_edges_max"].as_u64().unwrap_or(200) as usize;
         let bytes = self.conf["learned_edges_bytes"].as_u64().unwrap_or(65536) as usize;
         let mut rows = Vec::new();

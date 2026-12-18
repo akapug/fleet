@@ -1,9 +1,3 @@
-//! Whether a seat can take one particular review (gen3 fleetd/seats/review_reason.py `project`, over the availability
-//! snapshot fleetd/compose.py `_availability` builds), read by the meld invite and `chat seats --for`. The availability evidence is the
-//! seat domain's (fleetd-seats: `facts::read` assembled into `state::Facts`, judged by `classify`): a seat the rule reads as
-//! retired, archived, paused, unattended, frozen, cut off, not listening or not running is unreachable, a listening one reachable,
-//! and any other verdict (Unknown included) leaves reachability unknown, which never refuses an invite.
-//!
 //! The roster takes open reviews, contributor chains and owed work from the task duty's borrowed dispatch fold.
 //! Only a successful read proving no matching review allows the meld or bare-tip fallback.
 

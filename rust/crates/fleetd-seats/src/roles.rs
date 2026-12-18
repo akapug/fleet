@@ -1,8 +1,3 @@
-//! A seat home's subagent role recipes, rendered from the selected culture's role catalog (gen3 fleetd/seatconfig.py
-//! `recipe`, `recipe_dir`, `plan_roles`, `apply_roles` 456-550; fleetd/culture.py `expand`, `render_roles`,
-//! `snippet_faults`, `overlong` 147-400 and 797; fleetd/hooks/spawn_budget.py `role_settings`, `role_errors`,
-//! `role_fence` 150-260; run by scripts/seat_config.py after every release selection).
-//!
 //! THE CATALOG is the culture's `agents.json` (its manifest's `carries.roles`, else `agents.json` in a culture with no
 //! manifest): {role: {name, former_names, description, prompt, model, tools, delegates, disallowed_tools}} plus one
 //! `snippets` object of shared text a role includes as `{{name}}`. A role's text has its snippets filled when the catalog is
@@ -10,21 +5,10 @@
 //! The per-role model, tools and delegation come from the overlay `<global>/seat-catalog.json` `subagent_roles` over the
 //! catalog's own; an overlay that does not pass its law leaves the catalog's values standing, and the pass says why.
 //!
-//! THE GUARD refuses the whole render, naming the role, before any home is written: a role over
-//! `culture.agent_description_chars` or `culture.agent_prompt_chars` (characters of the catalog's text with its snippets
-//! filled, the measure those settings name and gen3's catalog test took), and the snippet law (gen3
-//! `snippet_faults`): every role a snippet names includes its text, no role teaches the snippet's `teaches` pattern outside
-//! it, no role holds one of its `forbid` patterns. Gen3 ran those checks in its tests only; the render is where a culture
-//! change reaches a seat, so the render refuses what they refuse. NOT PORTED: gen3 `culture.ungranted_tools`
-//! (bae1c46254, a prompt naming a tool its `tools:` line does not grant), which needs the harness tool table.
-//!
 //! THE FILES are fleet's only when marked: one `<role>.md` per role whose header carries [`MARKER`]. An existing file
 //! fleet did not write (no marker, and not byte for byte what fleet would write) refuses the home, as does a link where a
 //! recipe goes. `agents` may be a link only into the user's own `~/.claude/agents`. A role's former names are removed.
 //! Writes go through the config writer (CAS on the read revision, a backup of what they replace).
-//!
-//! WHY (12-14, meta 167bfa23): gen5 rendered no role file. The installed ~/.claude/agents/*.md stood on gen3's 12-07
-//! render, so no culture change since reached any seat's subagents.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -33,26 +17,19 @@ use fleetd_infra::fs::configwrite;
 use fleetd_infra::regex::Regex;
 use serde_json::{Map, Value};
 
-/// The header line that marks a recipe as fleet's (gen3 seatconfig.py `MARKER`).
 pub const MARKER: &str = "# fleet-managed native agent recipe";
-/// The tools that reach another agent (gen3 spawn_budget.DELEGATION_TOOLS): a role that does not delegate is fenced off them.
 pub const DELEGATION_TOOLS: [&str; 3] = ["Agent", "Task", "Workflow"];
-/// The overlay file under the fleet global dir, and its role section (gen3 spawn_budget `OVERLAY_CONFIG`, `ROLE_SECTION`).
 pub const OVERLAY_CONFIG: &str = "seat-catalog.json";
 pub const ROLE_SECTION: &str = "subagent_roles";
-/// The role budgets (gen3 culture.py `DESCRIPTION_CHARS`, `PROMPT_CHARS`).
 pub const DESCRIPTION_CHARS_KEY: &str = "culture.agent_description_chars";
 pub const PROMPT_CHARS_KEY: &str = "culture.agent_prompt_chars";
-/// The catalog's shared text (gen3 culture.py `SNIPPETS`).
 pub const SNIPPETS: &str = "snippets";
-/// The settings slots: (slot, settings key) (gen3 culture.py `SLOTS`).
 pub const SLOT_KEYS: [(&str, &str); 4] = [
     ("commit_author", "culture.commit_author"),
     ("tool_feedback", "culture.tool_feedback_seat"),
     ("lane_brief", "culture.lane_brief"),
     ("tool_guide", "culture.tool_guide"),
 ];
-/// The part a culture with no manifest keeps its roles in (gen3 culturepaths `LAYOUT["roles"]`).
 const ROLES_PART: &str = "agents.json";
 const BACKGROUND_STARTERS: [&str; 1] = ["Bash"];
 const BACKGROUND_DOORS: [&str; 2] = ["TaskStop", "TaskOutput"];
@@ -78,7 +55,6 @@ pub struct Values {
     pub delegates: bool,
 }
 
-/// A culture's role catalog, its snippets filled (gen3 culture.py `_catalog`).
 #[derive(Debug, Clone, Default)]
 pub struct Catalog {
     pub roles: BTreeMap<String, Role>,
@@ -100,8 +76,6 @@ fn strings(v: Option<&Value>) -> Option<Vec<String>> {
     v?.as_array().map(|a| a.iter().filter_map(Value::as_str).map(str::to_owned).collect())
 }
 
-/// `{{name}}` spans in `text` (gen3 culture.py `SLOT`, `\{\{([a-z_]+)\}\}`), each replaced by `fill(name)`, or kept when it
-/// answers None; Err from `fill` stops the fill.
 fn fill_slots(text: &str, mut fill: impl FnMut(&str) -> Result<Option<String>, String>) -> Result<String, String> {
     let mut out = String::with_capacity(text.len());
     let mut rest = text;
@@ -160,8 +134,6 @@ pub fn fill_text(culture: &Path, slots: &BTreeMap<String, String>, text: &str) -
     fill_values(&fill_snippets(text, &snippets)?, slots)
 }
 
-/// A catalog document's roles with their snippets filled (gen3 culture.py `expand`); a missing name or a shape a role
-/// cannot have refuses by name.
 pub fn parse(doc: &Value) -> Result<Catalog, String> {
     let Some(obj) = doc.as_object() else { return Err("agents.json is not an object".into()) };
     let snippets = match obj.get(SNIPPETS) {
@@ -193,8 +165,6 @@ pub fn parse(doc: &Value) -> Result<Catalog, String> {
     Ok(Catalog { roles, snippets })
 }
 
-/// The selected culture's catalog: None when the culture carries no roles; an absent catalog file is an empty catalog
-/// (gen3 `_catalog`: FileNotFoundError reads {}).
 pub fn load(culture: &Path) -> Result<Option<Catalog>, String> {
     let Some(path) = catalog_path(culture)? else { return Ok(None) };
     match fleetd_infra::fs::read_regular(&path) {
@@ -207,8 +177,6 @@ pub fn load(culture: &Path) -> Result<Option<Catalog>, String> {
     }
 }
 
-/// {slot: text} under this fleet's settings (gen3 culture.py `slot_values`): an empty word, or one holding a newline or a
-/// backtick, reads as the slot's neutral text. `tool_guide` is a fleet's own lines, taken whole and ended with a newline.
 pub fn slot_values(settings: &Map<String, Value>) -> BTreeMap<String, String> {
     SLOT_KEYS.iter().map(|(slot, key)| {
         let v = settings.get(*key).and_then(Value::as_str).unwrap_or("").trim();
@@ -236,7 +204,6 @@ fn fill_values(text: &str, slots: &BTreeMap<String, String>) -> Result<String, S
         .ok_or_else(|| format!("the culture names an unknown slot {{{{{n}}}}} (rust/crates/fleetd-seats/src/roles.rs SLOT_KEYS)")))
 }
 
-/// Every role with its slots filled (gen3 culture.py `render_roles`); an unknown slot refuses, naming the role.
 pub fn render_roles(catalog: &Catalog, slots: &BTreeMap<String, String>) -> Result<BTreeMap<String, Role>, String> {
     catalog.roles.iter().map(|(key, role)| {
         let mut r = role.clone();
@@ -291,8 +258,6 @@ fn squash(text: &str) -> String {
     text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-/// [fault] for the rendered roles against the catalog's snippets (gen3 culture.py `snippet_faults`, with `fill` the slot
-/// fill a rendered recipe took).
 pub fn snippet_faults(prompts: &BTreeMap<String, String>, shared: &Map<String, Value>, slots: &BTreeMap<String, String>) -> Vec<String> {
     let mut out = Vec::new();
     for (name, row) in shared {
@@ -352,8 +317,6 @@ pub fn snippet_faults(prompts: &BTreeMap<String, String>, shared: &Map<String, V
     out
 }
 
-/// [fault] for every role field over its budget, in characters of the catalog's text with its snippets filled (gen3
-/// culture.py `overlong` over `roles()`).
 pub fn overlong(roles: &BTreeMap<String, Role>, description_chars: u64, prompt_chars: u64) -> Vec<String> {
     let mut out = Vec::new();
     for (key, role) in roles {
@@ -383,7 +346,6 @@ fn role_of<'r>(roles: &'r BTreeMap<String, Role>, name: &str) -> Option<(&'r Str
     roles.iter().find(|(_, r)| r.name == name || r.former_names.iter().any(|f| f == name))
 }
 
-/// [reason] an overlay `subagent_roles` section breaks (gen3 spawn_budget `role_errors`): one refuses the whole overlay.
 pub fn role_errors(roles: &BTreeMap<String, Role>, fields: &Value) -> Vec<String> {
     let Some(fields) = fields.as_object() else { return vec![format!("{ROLE_SECTION} is not an object")] };
     let mut out = Vec::new();
@@ -426,8 +388,6 @@ pub fn role_errors(roles: &BTreeMap<String, Role>, fields: &Value) -> Vec<String
     out
 }
 
-/// ({role: values}, why) from the overlay document over the catalog's own (gen3 spawn_budget `role_settings`): the catalog's
-/// values stand whenever the overlay cannot answer, and `why` says which.
 pub fn role_values(roles: &BTreeMap<String, Role>, overlay: Result<Option<Value>, String>) -> (BTreeMap<String, Values>, String) {
     let mut values: BTreeMap<String, Values> = roles.iter()
         .map(|(k, r)| (k.clone(), Values { model: r.model.clone(), tools: r.tools.clone(), delegates: r.delegates }))
@@ -461,8 +421,6 @@ pub fn read_overlay(global: &Path) -> Result<Option<Value>, String> {
     }
 }
 
-/// The tools the role is fenced off (gen3 spawn_budget `role_fence`): the delegation doors while it does not delegate, then
-/// its own declared deny.
 pub fn role_fence(role: &Role, values: &Values) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     let doors = if values.delegates { &[][..] } else { &DELEGATION_TOOLS[..] };
@@ -476,7 +434,6 @@ fn quote(s: &str) -> String {
     serde_json::to_string(s).unwrap_or_else(|_| "\"\"".into())
 }
 
-/// One role's native agent definition (gen3 seatconfig.py `recipe`).
 pub fn recipe(role: &Role, values: &Values) -> String {
     let mut lines = vec!["---".to_owned(), format!("name: {}", role.name), format!("description: {}", quote(&role.description))];
     if let Some(model) = values.model.as_deref().filter(|m| !m.is_empty()) {
@@ -502,8 +459,6 @@ pub fn recipe(role: &Role, values: &Values) -> String {
     format!("{}\n---\n{}\n", lines.join("\n"), role.prompt)
 }
 
-/// The real directory a home's recipes go into (gen3 seatconfig.py `recipe_dir`): `<cdir>/agents`, or, when that is a link,
-/// only the user's own real `~/.claude/agents`.
 pub fn recipe_dir(cdir: &Path, user_home: &Path) -> Result<PathBuf, String> {
     let agents = cdir.join("agents");
     let is_link = std::fs::symlink_metadata(&agents).is_ok_and(|m| m.file_type().is_symlink());
@@ -535,8 +490,6 @@ fn marked(previous: &str) -> bool {
     lines.first() == Some(&"---") && lines.contains(&MARKER)
 }
 
-/// What the render would write into one home (gen3 seatconfig.py `plan_roles`), or why the home is refused: a link where a
-/// recipe goes, or a recipe fleet did not write.
 pub fn plan(cdir: &Path, roles: &BTreeMap<String, Role>, values: &BTreeMap<String, Values>, user_home: &Path) -> Result<Plan, String> {
     let dir = recipe_dir(cdir, user_home)?;
     let mut changes = Vec::new();
@@ -567,7 +520,6 @@ pub fn plan(cdir: &Path, roles: &BTreeMap<String, Role>, values: &BTreeMap<Strin
     Ok((dir, changes))
 }
 
-/// Write one home's plan (gen3 seatconfig.py `apply_roles`): each recipe through the config writer, a former name removed.
 pub fn apply(dir: &Path, changes: &[(String, Option<String>)], backups: &Path) -> Result<(), String> {
     std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     for (leaf, body) in changes {

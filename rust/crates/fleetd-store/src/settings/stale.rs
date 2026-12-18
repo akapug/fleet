@@ -60,7 +60,8 @@ impl Product {
                 let Ok(row) = val::loads_strict(line.trim()) else { continue };
                 let field = |k: &str| row.get(k).and_then(Value::as_str);
                 let key = field("key").unwrap_or("");
-                if key.is_empty() || field("phase") == Some("refused") {
+                // A readback row (scripts/land dial_trials) measures a change; it never wrote the key, so it is no reason.
+                if key.is_empty() || field("phase") == Some("refused") || field("op") == Some("readback") {
                     continue;
                 }
                 let ts = field("ts").unwrap_or("");

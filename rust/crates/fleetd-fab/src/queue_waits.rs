@@ -1,6 +1,3 @@
-//! Queue waits (gen3 fabd/queuewaits.py, fleet-rebuild 4ad08f1e57 + 57955ca293): each job's lifecycle epochs over a
-//! submit-time window, and its wait by priority (`status.read` with `waits: true`, `fab status --waits`).
-//!
 //! fabd already stamps every point a job passes; this reads them back for a window, across every submitter the caller
 //! may read:
 //!
@@ -9,16 +6,12 @@
 //!   started_at    that attempt's `running_ms` (RUNNING_MS_KEY): the engine's first sight of it running
 //!   finished_at   the job record's `finished_ms`
 //!   wait_s        started_at - submitted_at (admitted_at where it has not started): what the client's
-//!                 "node admission acquired" line waited for
-//!
-//! A job submitted in the window that has neither started nor ended counts as unstarted with its age so far, never as a
-//! zero wait, so a stalled queue cannot read fast. Epochs are seconds, as gen3 answers them.
+//!   "node admission acquired" line waited for
 
 use crate::store::{AttemptRecord, JobRecord, StoreSnapshot};
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, BTreeSet};
 
-/// The states a job ends in (gen3 schema.TERMINAL): an unstarted job in one of them waited for nothing.
 const TERMINAL: [&str; 3] = ["SUCCEEDED", "FAILED", "CANCELLED"];
 /// The attempt extra the engine stamps when it first sees the attempt running (`JobEngine::register_launch`).
 pub const RUNNING_MS_KEY: &str = "running_ms";
@@ -28,7 +21,6 @@ fn epoch_s(ms: u64) -> Option<f64> {
     (ms > 0).then(|| ms as f64 / MS_PER_S)
 }
 
-/// Seconds to the millisecond, as gen3 rounds a wait (`round(..., 3)`).
 fn round_ms(s: f64) -> f64 {
     (s * MS_PER_S).round() / MS_PER_S
 }

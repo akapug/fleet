@@ -1,5 +1,3 @@
-//! Transcript scanning, window labelling, cursor resume, and `relabel`
-//! (gen3 `fleetd/calibrate.py:189-996`).
 
 use super::propose::StoreSnap;
 use super::{

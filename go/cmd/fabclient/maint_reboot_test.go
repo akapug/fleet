@@ -6,7 +6,7 @@ import (
 	"sync"
 	"testing"
 
-	"github.com/akapug/fleet-gen5/go/fabclient"
+	"github.com/akapug/fleet/go/fabclient"
 )
 
 func TestMaintRebootWireVerbs(t *testing.T) {
@@ -28,7 +28,6 @@ func TestMaintRebootWireVerbs(t *testing.T) {
 				return map[string]any{"ok": true, "nodes": []any{}}, true
 			}
 			if req["action"] == "request" && fabclient.Str(req["reason"]) == "" {
-				// Gen5 fabd top-level line reply shape.
 				return map[string]any{
 					"ok":               true,
 					"host":             req["node"],
@@ -37,7 +36,6 @@ func TestMaintRebootWireVerbs(t *testing.T) {
 					"line":             "reboot phase=rebooting",
 				}, true
 			}
-			// Gen3 fabd nodes array reply shape.
 			return map[string]any{
 				"ok": true,
 				"nodes": []any{
@@ -80,7 +78,6 @@ func TestMaintRebootWireVerbs(t *testing.T) {
 		t.Fatalf("maint reboot request: code=%d stdout=%q stderr=%q", code, stdout, stderr)
 	}
 
-	// 4. `HOST --when-idle --ack-drop U1 --ack-drop=U2` handles gen5 top-level `line` reply shape.
 	code, stdout, stderr = captureRun([]string{
 		"maint", "reboot", "fixture", "--when-idle", "--ack-drop", "kv-c0.service", "--ack-drop=bed-*", "--client-root", rootDir,
 	})
@@ -143,11 +140,11 @@ func TestMaintRebootWireVerbs(t *testing.T) {
 func TestMaintRebootRefusalShapes(t *testing.T) {
 	rootDir := t.TempDir()
 	startFakeServer(t, rootDir, "demo", "repo", func(_ net.Conn, req map[string]any) (map[string]any, bool) {
-		if req["node"] == "gen5-refused" {
+		if req["node"] == "current-refused" {
 			return map[string]any{
 				"ok":      false,
 				"refused": true,
-				"reason":  "gen5-refused: reboot refused (node.reboot_refuse_transient_listeners)",
+				"reason":  "current-refused: reboot refused (node.reboot_refuse_transient_listeners)",
 			}, true
 		}
 		return map[string]any{
@@ -157,14 +154,14 @@ func TestMaintRebootRefusalShapes(t *testing.T) {
 		}, true
 	})
 
-	code, _, stderr := captureRun([]string{"maint", "reboot", "gen5-refused", "--when-idle", "--client-root", rootDir})
+	code, _, stderr := captureRun([]string{"maint", "reboot", "current-refused", "--when-idle", "--client-root", rootDir})
 	if code != fabclient.ExitRefused || !strings.Contains(stderr, "reboot refused (node.reboot_refuse_transient_listeners)") || strings.Contains(stderr, "None:") {
-		t.Fatalf("gen5 refusal: code=%d stderr=%q", code, stderr)
+		t.Fatalf("current refusal: code=%d stderr=%q", code, stderr)
 	}
 
-	code, _, stderr = captureRun([]string{"maint", "reboot", "gen3-refused", "--when-idle", "--client-root", rootDir})
+	code, _, stderr = captureRun([]string{"maint", "reboot", "prior-refused", "--when-idle", "--client-root", rootDir})
 	if code != fabclient.ExitRefused || !strings.Contains(stderr, "FORBIDDEN: operator required") {
-		t.Fatalf("gen3 refusal: code=%d stderr=%q", code, stderr)
+		t.Fatalf("prior refusal: code=%d stderr=%q", code, stderr)
 	}
 }
 
@@ -232,16 +229,15 @@ func TestMaintFullFlagAndSubverbParity(t *testing.T) {
 		mu.Unlock()
 		switch req["op"] {
 		case "admin.node.hold":
-			if fabclient.Str(req["if_reason_prefix"]) == "gen5-conflict:" {
-				// Gen5 server.rs FabError::with_details(ErrorCode::Conflict, ..., {"error_kind": "HOLD_NOT_YOURS"}) shape.
+			if fabclient.Str(req["if_reason_prefix"]) == "current-conflict:" {
 				return map[string]any{
 					"ok":      false,
 					"error":   "CONFLICT",
-					"detail":  "n002 hold is owned by another holder (reason does not match 'gen5-conflict:')",
+					"detail":  "n002 hold is owned by another holder (reason does not match 'current-conflict:')",
 					"details": map[string]any{"error_kind": "HOLD_NOT_YOURS", "host": "n002", "node": "n002"},
 				}, true
 			}
-			if fabclient.Str(req["if_reason_prefix"]) == "gen3-conflict:" {
+			if fabclient.Str(req["if_reason_prefix"]) == "prior-conflict:" {
 				return map[string]any{
 					"ok":     false,
 					"error":  "HOLD_NOT_YOURS",
@@ -254,7 +250,6 @@ func TestMaintFullFlagAndSubverbParity(t *testing.T) {
 		}
 	})
 
-	// 1. Every gen3 refusal exits nonzero with expected exit code and sends ZERO writes to fabd.
 	refusals := []struct {
 		argv []string
 		want int
@@ -335,8 +330,7 @@ func TestMaintFullFlagAndSubverbParity(t *testing.T) {
 		t.Fatalf("maint set wire reqs = %#v", gotReqs)
 	}
 
-	// 4. Both gen5 CONFLICT(details.error_kind=HOLD_NOT_YOURS) and gen3 HOLD_NOT_YOURS exit 3 with "unchanged".
-	for _, pfx := range []string{"gen5-conflict:", "gen3-conflict:"} {
+	for _, pfx := range []string{"current-conflict:", "prior-conflict:"} {
 		code, _, stderr = captureRun([]string{"maint", "n002", "clear", "--if-reason-prefix", pfx, "--client-root", rootDir})
 		if code != 3 || !strings.Contains(stderr, "unchanged") {
 			t.Fatalf("HOLD_NOT_YOURS (%s): code=%d want 3; stderr=%q", pfx, code, stderr)

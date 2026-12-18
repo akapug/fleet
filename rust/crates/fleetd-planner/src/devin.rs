@@ -1,18 +1,3 @@
-//! A Devin seat's running subagents, read from the Devin CLI's own session store (gen3 fleetd/devinsessions.py, its read
-//! half: `running`; `store_of` and the session pick are duty 2's, fleetd_seats::devinstore): the memo writer counts a Devin seat's lanes here, since it keeps no Claude-shaped
-//! subagent transcripts for the census to walk (seatlive.rs).
-//!
-//! The store is `<data home>/devin/cli/sessions.db`, the data home the seat's launch line names (`XDG_DATA_HOME`) or the
-//! `devin-cli` folder its record's `config_home` sits in. A subagent of the seat's newest session in its own worktree is
-//! running until its parent's thread records its end (a background subagent's completion notice, a foreground one's tool
-//! result), or its own thread ends on a finished assistant turn; a head last touched before the seat's live process
-//! started died with an earlier run. Every read uses a bounded process-wide read-only connection cache keyed by normalized
-//! path and validated per call against `(dev, ino)` from `symlink_metadata` (failing closed on symlinks or rotation) plus
-//! `PRAGMA data_version` so unchanged recounts skip SQL table scans. An absent or unreadable store is None and a why,
-//! never 0. The end scan is incremental per store and session, as gen3's `_SCANS` memo keeps it (`ended`), and persists
-//! its watermark atomically (`0600`) under the planner's state dir so restarts skip already-scanned nodes.
-//!
-//! Gen3's file is duty 2's (ledger py_file:fleetd/devinsessions.py); its fold writer stays there.
 
 use rusqlite::types::Value as Sql;
 use rusqlite::{Connection, OpenFlags};
@@ -62,7 +47,6 @@ fn message(con: &Connection, session: &Sql, node: i64) -> rusqlite::Result<Optio
     })
 }
 
-/// The subagent a parent-thread message records ending (gen3 `_ENDED`, anchored at the message's start).
 fn ended_agent(content: &str) -> Option<String> {
     let s = content.trim_start();
     let word = |t: &str| t.chars().take_while(|c| c.is_alphanumeric() || *c == '_' || *c == '-').collect::<String>();
@@ -77,8 +61,6 @@ fn ended_agent(content: &str) -> Option<String> {
     (!w.is_empty() && (rest.starts_with(" completed") || rest.starts_with(" failed"))).then_some(w)
 }
 
-/// What one store's session's end scan has read (gen3 `_SCANS`): the store file's (dev, inode), the nodes it covers
-/// (low, high], each ended agent's newest end node, and when it was last asked.
 struct Scan {
     ino: (u64, u64),
     low: i64,
@@ -98,7 +80,6 @@ impl ScanStore {
     }
 }
 
-/// Every store's sessions' scans, the process's own (gen3 `_SCANS`, SCAN_TTL_S, SCAN_CAP).
 static SCANS: Mutex<ScanStore> = Mutex::new(ScanStore::new());
 const SCAN_TTL: Duration = Duration::from_secs(3600);
 const SCAN_CAP: usize = 64;
@@ -236,7 +217,6 @@ fn ensure_scans_loaded(state_dir: &Path) {
     prune_scans(&mut store.entries, now);
 }
 
-/// Merge into `ended` the ends the session's nodes in (low, high] record (gen3 `_scan`).
 fn scan(con: &Connection, session: &Sql, low: i64, high: i64, ended: &mut BTreeMap<String, i64>) -> rusqlite::Result<()> {
     let mut st = con.prepare_cached(
         "select node_id, chat_message from message_nodes where session_id = ? and node_id > ? and node_id <= ? and instr(chat_message, 'agent_id=') > 0",
@@ -255,11 +235,6 @@ fn scan(con: &Connection, session: &Sql, low: i64, high: i64, ended: &mut BTreeM
     Ok(())
 }
 
-/// {agent: its newest end node} over the session's nodes past `floor` (gen3 `_ended`). Incremental: the CLI allocates node
-/// ids in order and writes an end once, so the memo keeps what it read and a read scans only the nodes past its newest, and
-/// the gap under its lowest floor when a head below every earlier floor appears. Another inode, or a newest node id that
-/// went backwards, scans afresh. When `state_dir` is given, watermarks load once and persist atomically (`0600`) only on
-/// change. Without `identity` it is the full scan.
 fn ended(
     con: &Connection,
     session: &Sql,
@@ -316,8 +291,6 @@ fn ended(
     Ok(answer)
 }
 
-/// The running subagents of `session` (gen3 `_live` over `_ended`'s scan), newest head first. `identity`, the store `con`
-/// reads, lets the end scan be incremental (`ended`).
 fn live(
     con: &Connection,
     session: &Sql,
@@ -379,9 +352,6 @@ fn read_running(
     Ok((Some(live(con, &session, since, identity, state_dir)?), name, None))
 }
 
-/// (running subagent ids, session, why) of the seat's newest session in `directory` (gen3 `running`); (None, _, why) when
-/// unread. `since`, the live process's start, binds the read to that run. `state_dir`, when given, persists incremental
-/// end-scan watermarks atomically (`0600`) across restarts.
 pub(crate) fn running(path: &Path, directory: Option<&str>, since: Option<f64>, state_dir: Option<&Path>) -> Running {
     let shown = path.to_string_lossy();
     let norm = PathBuf::from(abspath(&shown));
@@ -497,11 +467,9 @@ mod tests {
         store.loaded_dirs.remove(&dir_key);
     }
 
-    /// 12-12 22:08Z / 12-14 Gate 2 on the hub: planner-seatlive reopened a 10 GB Devin sessions.db cold every recount
-    /// and lost in-memory `SCANS` on restart (568 MB cold + 114 MB periodic bursts). Proves:
-    /// 1. Repeated unchanged recounts use the cached connection + `PRAGMA data_version` fast-path (tiny `rchar`, 0 writes).
-    /// 2. Simulated cold restart reloads the persisted `0600` watermark (`10x-100x` less `rchar` than cold scan, 0 writes).
-    /// 3. External commits (end message, new session) invalidate `data_version` immediately.
+    /// Proves: 1. Repeated unchanged recounts use the cached connection + `PRAGMA data_version` fast-path (tiny
+    /// `rchar`, 0 writes). 2. Simulated cold restart reloads the persisted `0600` watermark (`10x-100x` less `rchar`
+    /// than cold scan, 0 writes). 3. External commits (end message, new session) invalidate `data_version` immediately.
     /// 4. DB replacement (new inode), DB corruption/symlink, and watermark corruption/symlink fail closed safely.
     #[test]
     fn a_second_read_of_an_unchanged_store_scans_no_message_again() {

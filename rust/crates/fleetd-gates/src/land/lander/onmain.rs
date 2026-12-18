@@ -1,11 +1,3 @@
-//! `fleet land on-main TIP --commit SHA --files A,B [--because TEXT] [--withdraw]` (gen3 land/conflict_delivery.py on_main):
-//! one latch row stating, with evidence, that a delivered conflict's lane content is on main by another path, or withdrawing
-//! an earlier statement. It lands nothing and sends nothing: the row is the evidence, read by duty 5's conflict source as a
-//! discharge only when it checks out. A statement that names no commit or no file is refused before it is written.
-//!
-//! THE ROW KEEPS ITS OWN PROOF (gen3 R25): the commit's ancestry is proved here against the trunk the land and the keeper
-//! judge against (revert.rs trunk_ref, fetched first), and `proved {commit, ref, tip, at}` goes into the row, the commit
-//! as its full object ID. A commit the trunk does not carry is refused before anything is written.
 
 use super::conflict::{append_locked, latch_lock, rows_of};
 use super::revert::{fetch, split_ref, trunk_ref};
@@ -22,7 +14,6 @@ pub struct OnMain<'a> {
     pub because: Option<&'a str>,
     pub withdraw: bool,
     pub json: bool,
-    /// The proved caller (gen3 read FLEET_CHAT_NAME): the statement's `by`.
     pub seat: Option<&'a str>,
 }
 
@@ -31,8 +22,6 @@ const RC_FAILED: i32 = 1;
 fn short(s: &str) -> String { s.chars().take(12).collect() }
 
 impl Lander {
-    /// gen3 conflict_delivery.on_main: its lines, its --json row, and 0 when the row was written, 1 when nothing could be,
-    /// 2 for an incomplete statement.
     pub fn on_main_statement(&self, req: &OnMain<'_>) -> Answer {
         let mut out = Answer::default();
         let (rc, row) = self.state_on_main(req, &mut out.notes);
@@ -114,8 +103,6 @@ impl Lander {
         (RC_OK, out)
     }
 
-    /// gen3 _prove_on_trunk: `{commit, ref, tip, at}` for the trunk that carries `commit` (its full object ID), the trunk
-    /// ref fetched first, or why the checkout cannot prove it.
     fn prove_on_trunk(&self, root: &Path, commit: &str) -> Result<Value, String> {
         let s = self.settings();
         let reference = trunk_ref(root, s.git_timeout).map_err(|e| format!("the trunk this checkout lands to does not read ({e})"))?;
@@ -140,8 +127,6 @@ impl Lander {
     }
 }
 
-/// gen3 _delivery_custody: (identity, lane) of the DELIVERY row for `tip`, so the statement is kept under the ref the duty
-/// is held under. No delivery row, or rows under two refs, is refused: it would discharge nothing, or the wrong duty.
 fn delivery_custody(latch: &Path, tip: &str) -> Result<(String, String), String> {
     let rows = rows_of(latch).map_err(|why| format!("the delivery latch does not read ({why})"))?;
     let mut found = std::collections::BTreeMap::new();

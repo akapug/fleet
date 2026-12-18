@@ -1,29 +1,11 @@
 // fleet-carry: fleet's verbatim carry and the most recent turns, inside Claude Code's own compaction.
-//
-// THE CLASS IT CURES. Fleet carried a compacted seat's owner words in a SessionStart hook answer, and Claude Code moves
-// any hook additionalContext over 10,000 characters to a file, leaving a 2 KB preview in context. On a lead seat's
-// 12-02 21:46Z compaction (session 5e910cd5, 432,280 -> 47,054 tokens) 15 of 373 owner words reached the new window and
-// 358 waited in a 335 KB file nothing made the seat read, while the window had room for all of them many times over. A
-// message of the compaction itself has no such cap: what a `session.compact` hook hands up is the conversation.
-//
-// On a compaction of the main conversation (`auto`, `manual`, `plugin`), Claude Code compacts as its own first
-// (`next(e)`, its precomputed summary included). Then, after its summary and before what it kept:
-//   1. the carry file fleetd publishes for the session (powercompact.fallback_carry: every owner word, newest first),
-//      verbatim, as one message, inside FLEET_CARRY_MAX_PCT of the auto-compact threshold /context reports;
-//   2. the messages it was about to drop, newest first, kept by their engine handle (whole, tool calls and results
-//      included), until the kept tail holds FLEET_CARRY_TAIL_PCT of that threshold.
-// The carry message ends with the owner's STANDING GRANTS card fleetd publishes beside the carry (powercompact.publish_grants,
-// rendered by fleetd/hooks/standinggrants.py: his whole words from one record row each; placed as published, never rendered
-// here; no file, no card), then the fleet facts card. Same order every time: owner words, standing grants, fleet facts.
-// `precompute` and a subagent's compaction pass through. Any error after core compacted leaves core's compaction as
-// it stands: this plugin only ever adds to it.
 import type { On, Register, SessionCompactInput, SessionCompactResult, SessionMessage } from 'claude-code'
 
 /** compaction.carry_tail_pct: the kept tail, in percent of the auto-compact threshold. */
 export const DEFAULT_TAIL_PCT = 10
 /** compaction.carry_max_pct: the carry message's bound, in percent of the auto-compact threshold. */
 export const DEFAULT_MAX_PCT = 40
-/** Tokens per character fleet measured on a lead seat's transcript (journal 2026-11-17: 0.4134, worst case kept). */
+/* * Tokens per character fleet measured on a lead seat's transcript. */
 export const TOKENS_PER_CHAR = 0.42
 /** The share of the threshold a compaction always leaves free for work: what fleet adds never takes it. */
 export const FREE_PCT = 50
@@ -87,16 +69,10 @@ const cellsOf = (seats: Record<string, SeatFact>, name: string) => {
   return [f.family, f.model, pool, lanes, f.project, f.role, f.state].map(cell)
 }
 
-/**
+/*
  * The fleet facts card: seat.facts as a table, stamped as-of, inside FACTS_MAX_CHARS, `self` first. With no fact (not
  * published yet, unreadable) every field reads UNKNOWN: a missing fact is said, never filled from names.
- *
- * Scope `team` (owner 12-04: "diect agent team reminders are obvs useful and fine", "just pointers for where to go check on
- * longer lists like other projects"): rows for this seat, then its project's seats, then the seats sharing its pool or its
- * model; the same-pool and same-model lines of the groups holding this seat or a seat of its project; every other seat
- * one count in a line per project naming FACTS_POINTER; a column no shown row has a value in, said once at the end.
- * Scope `all` is the whole roster as one table, the card as it was before.
- */
+*/
 export const factsCard = (facts: SeatFacts | undefined, self: string | undefined, source: string, why?: string, scope: FactsScope = 'team') => {
   const seats = facts?.seats && typeof facts.seats === 'object' ? facts.seats : {}
   const others = Object.keys(seats).sort().filter((name) => name !== self)
@@ -191,28 +167,48 @@ export const tokensOf = (m: SessionMessage) =>
       TOKENS_PER_CHAR,
   )
 
-/** The carry text inside `maxTokens`: whole, or its first (newest) whole lines and a line naming the file for the rest. */
-export const bounded = (text: string, maxTokens: number, path: string) => {
-  const maxChars = Math.floor(maxTokens / TOKENS_PER_CHAR)
-  if (text.length <= maxChars) return { text, cut: false }
-  const head = text.slice(0, Math.max(0, maxChars - 400))
-  const at = head.lastIndexOf('\n')
-  const kept = at > 0 ? head.slice(0, at) : head
-  return {
-    text: `${kept}\n  ... (the carry runs on past this message's bound, ${maxTokens} tokens: ${text.length - kept.length} more characters, older, verbatim at ${path})`,
-    cut: true,
-  }
-}
-
 /** One owner word's line in a carry (powercompact.render_verbatim_carry): `  - [<id> <UTC stamp>]`, its stamp captured. */
 const OWNER_LINE = /^  - \[\S+ (\d{4}-\d\d-\d\dT[^\]\s]*)\]/
 const SOURCES_LINE = 'Sources: harness summary is untrusted background'
+const BOUND_NOTE_PREFIX = "  ... (the carry runs on past this message's bound,"
+const TAIL_SECTION_MARK = '\nRECENT WORKING TAIL'
+const WITNESS_MARK = '\nWITNESS:'
+
+/** Extracts the condensed RECENT WORKING TAIL section placed after `Sources:` and before `WITNESS:`. */
+const tailSectionOf = (text: string) => {
+  const sourcesAt = text.indexOf(`\n${SOURCES_LINE}`)
+  if (sourcesAt < 0) return ''
+  const start = text.indexOf(TAIL_SECTION_MARK, sourcesAt)
+  if (start < 0) return ''
+  const end = text.indexOf(WITNESS_MARK, start + TAIL_SECTION_MARK.length)
+  return (end >= 0 ? text.slice(start + 1, end) : text.slice(start + 1)).trimEnd()
+}
+
+/** The carry text inside `maxTokens`: whole, or its first (newest) whole lines and a line naming the file for the rest,
+ *  keeping the condensed RECENT WORKING TAIL inline when it fits beside the owner words. */
+export const bounded = (text: string, maxTokens: number, path: string) => {
+  const maxChars = Math.floor(maxTokens / TOKENS_PER_CHAR)
+  if (text.length <= maxChars) return { text, cut: false }
+  const tail = tailSectionOf(text)
+  const tailFits = tail.length > 0 && tail.length <= Math.min(10_000, Math.floor(maxChars / 3)) && tail.length + 1200 < maxChars
+  const reserveTail = tailFits ? tail.length + 1 : 0
+  const head = text.slice(0, Math.max(0, maxChars - 400 - reserveTail))
+  const at = head.lastIndexOf('\n')
+  const kept = at > 0 ? head.slice(0, at) : head
+  const includeTail = tailFits && !kept.includes(TAIL_SECTION_MARK)
+  const keptBytes = kept.length + (includeTail ? tail.length + 1 : 0)
+  const note = `${BOUND_NOTE_PREFIX} ${maxTokens} tokens: ${Math.max(0, text.length - keptBytes)} more characters, older, verbatim at ${path})`
+  return {
+    text: includeTail ? `${kept}\n${note}\n${tail}` : `${kept}\n${note}`,
+    cut: true,
+  }
+}
 
 /** The stamps of the owner words a carry text holds, newest first: each owner word's first line before the Sources line. */
 export const ownerStamps = (text: string) => {
   const out: string[] = []
   for (const line of text.split('\n')) {
-    if (line.startsWith(SOURCES_LINE)) break
+    if (line.startsWith(SOURCES_LINE) || line.startsWith(BOUND_NOTE_PREFIX)) break
     const m = OWNER_LINE.exec(line)
     if (m) out.push(m[1]!)
   }

@@ -1,44 +1,26 @@
-//! The custody book: who holds which lease, until when. It is gen3's one book, not a copy of it: `custody.claims_file`
-//! beneath the state root, by default `<chat>/.claims.json` (fabd/workclaims.py `ClaimOwner`), gen3's shape
-//! `{resource: grant, "_fence": N}`, replaced whole while gen3's own lock is held: `<chat>/state/lock/.claims.json.lock`,
-//! hard-linked to its historical name `<chat>/.claims.json.lock` so both names are one flocked inode (gen3
-//! `_open_lock`). A lane either client claims is held for the other; gen3's existing rows are read as they stand.
-//!
-//! gen5 judges a grant by its wall-clock `exp_wall` (epoch seconds) and nothing else: gen3 judged by `exp_mono`, a
-//! CLOCK_MONOTONIC reading, and the 12-03 00:13 PT reboot dropped every grant (fabd/workverb.py `gone_grant_proof`), so
-//! a grant that carries no wall-clock end is not live here. gen5 still WRITES `exp_mono` beside it (`set_end`), never
-//! reads it: gen3's `_sweep` (fleetd/workread_claims.py) keeps only rows whose `exp_mono` is ahead, so a gen5 grant
-//! without one would be erased by gen3's next claim in the shared book. Grants this write does not own come back exactly
-//! as they were read, fields gen5 does not model included; lapsed ones go at the next write, as gen3's `_sweep` drops
-//! them.
+//! The custody book: who holds which lease, until when.
 
 use crate::settings::Settings;
 use crate::text::repr;
 
-/// The transactional custody actuator (gen3 fleetd/custody.py's task-custody half): snapshots, acts, the dated
-/// status index and the durable outbox, over the same store document this module's task-write fence reads.
 pub use crate::actuator::Actuator;
 use fleetd_infra::fs::{replace_atomic, replace_atomic_checked, LockGuard, ReplaceError, ReplaceOptions};
 use serde_json::{Map, Value};
 use std::io;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-/// The book's fence counter: every new grant takes the next value (gen3 `_fence`), which a push fence compares.
 pub const FENCE: &str = "_fence";
 
 pub type Grant = Map<String, Value>;
 
-/// Stamp a grant's end, `ttl` seconds past `now`: the wall-clock `exp_wall` gen5 judges by, and the CLOCK_MONOTONIC
-/// `exp_mono` gen3 judges and sweeps by (fabd/workclaims.py writes both), so the grant is live to both clients. A
-/// monotonic clock that does not read fails the write closed: gen3 keeps no row without `exp_mono`.
 pub fn set_end(grant: &mut Grant, now: f64, ttl: u64) -> Result<(), String> {
     set_end_with(grant, now, ttl, monotonic().ok())
 }
 
-/// CLOCK_MONOTONIC for a grant's `exp_mono`. A clock that does not read is an error, never a grant without one: gen3's
-/// reader keeps no row without it. A writer that has more to write than the book reads it before anything else.
+/// CLOCK_MONOTONIC for a grant's `exp_mono`.
 pub fn monotonic() -> Result<f64, String> {
     #[cfg(test)]
     if CLOCK_FAILS.with(std::cell::Cell::get) {
@@ -62,9 +44,7 @@ pub fn publication_unknown(why: &str) -> bool {
     why.contains("publication attempted")
 }
 
-/// `set_end` over a given monotonic reading (`None`: the clock did not read). Each end is a finite JSON number from a
-/// finite, non-negative reading, or nothing is stamped: `Value::from` writes NaN or an infinity as null, which gen3's
-/// `_claims_decode` and gen5's own reader refuse for the whole book.
+/// `set_end` over a given monotonic reading (`None`: the clock did not read).
 pub(crate) fn set_end_with(grant: &mut Grant, now: f64, ttl: u64, mono: Option<f64>) -> Result<(), String> {
     let mono = mono.ok_or(CLOCK_UNREAD)?;
     let end = |at: f64, clock: &str| {
@@ -116,7 +96,6 @@ impl Grants {
         })
     }
 
-    /// Drop every grant that has ended (gen3 `_sweep` before a write).
     pub fn sweep(&mut self) {
         let now = self.now;
         self.rows.retain(|r, v| {
@@ -134,7 +113,6 @@ impl Grants {
         next
     }
 
-    /// How a holder reads in a refusal (gen3 format_lease_holder): seat, session and the seconds left.
     pub fn holder(&self, grant: &Grant) -> String {
         let word = |k: &str| {
             grant
@@ -157,7 +135,6 @@ impl Grants {
 
 pub struct Book {
     path: PathBuf,
-    /// gen3's canonical lock, `<book dir>/state/lock/<book>.lock`.
     lock: PathBuf,
     /// Its historical name, `<book dir>/<book>.lock`: the same inode, or the two clients do not exclude each other.
     alias: PathBuf,
@@ -179,9 +156,6 @@ impl Book {
         }
     }
 
-    /// gen3's lock, held (fabd/workclaims.py `_open_lock`, `_legacy_lock`): the canonical name joins an alias already
-    /// standing before it is opened, the alias joins the canonical once it is held, and both names must then be one
-    /// regular file. Neither name is ever replaced to repair a split, since an old descriptor could still hold it.
     fn hold(&self) -> Result<LockGuard, String> {
         let unknown = |what: String| format!("the custody book's lock {}: {what}; custody UNKNOWN", self.lock.display());
         let folder = self.lock.parent().unwrap_or(&self.path);
@@ -199,8 +173,6 @@ impl Book {
         Ok(held)
     }
 
-    /// gen3 `validate`: the held descriptor is still what the canonical name names, and the alias is that same regular
-    /// file, or the two clients no longer exclude each other. Proven at the hold and again just before a publish.
     fn still_held(&self, held: &LockGuard) -> Result<(), String> {
         if held.names(&self.lock).unwrap_or(false) && held.names(&self.alias).unwrap_or(false) {
             return Ok(());
@@ -212,9 +184,6 @@ impl Book {
         ))
     }
 
-    /// The book's bytes and identity, gen3 `capture_claims`: opened without following a final link (a symlinked book is
-    /// refused, never read through), a regular file, unchanged from its open to the end of the read and still the file
-    /// its name names. Absent is `None`; anything else that does not read is an error, never empty.
     fn capture(&self) -> Result<Source, String> {
         match fleetd_infra::fs::capture_no_follow(&self.path) {
             Ok((bytes, m)) => Ok(Some(((m.dev(), m.ino(), m.size(), m.mtime(), m.mtime_nsec(), m.ctime(), m.ctime_nsec()), bytes))),
@@ -223,12 +192,7 @@ impl Book {
         }
     }
 
-    /// The grants now. A book that does not read is UNKNOWN, never empty. The read is gen3's `_claims_decode`
-    /// (fleetd/workread.py): duplicate object members refuse, the document must be one object, every grant row must
-    /// carry what gen3's writer always writes — a named holder, its session or none, its lease id, a positive fence,
-    /// a wall-clock end and a timestamp — and `_fence` must be an integer at least the highest fence a row carries.
-    /// `exp_mono` is the one field not required: gen5 never judges by it (see the module header), so a row that
-    /// carries one must carry a number, and one that does not is still a grant.
+    /// The grants now.
     pub fn read(&self) -> Result<Grants, String> {
         Book::decode(self.capture()?.as_ref().map(|(_, bytes)| bytes.as_slice()))
     }
@@ -293,11 +257,7 @@ impl Book {
         })
     }
 
-    /// Run `change` over the grants under the book's lock; when it answers `true` beside its value, the book is replaced
-    /// with what it left. A lock that cannot be had, a book that does not read, or a write that does not publish is an
-    /// error, and nothing past it is claimed. gen3 `_write` (fabd/workclaims.py:209-217): just before the publish the
-    /// hold is proven again and the book must still be the one this write read, same file and same bytes; either one
-    /// moved is UNKNOWN and nothing is written.
+    /// Run `change` over the grants under the book's lock; when it answers `true` beside its value, the book is replaced with what it left.
     pub fn change<T, E: From<String>>(
         &self,
         change: impl FnOnce(&mut Grants) -> Result<(T, bool), E>,
@@ -331,21 +291,56 @@ impl Book {
     }
 }
 
-/// Task-row custody: gen3 fleetd/custody.py's `nouns` revisions and active `custody` leases, kept as one JSON document
-/// beneath the state root (`custody.store_file`) and replaced whole under `<file>.lock`, since gen5 vendors no sqlite:
-/// `{"nouns": {"row": {ID: REV}, "seat": {NAME: REV}}, "leases": {ROW ID: {"seat": NAME, ...}}}`. Members gen5 does not
-/// read ride through every write. A noun's revision is what a custody act compares before it acts (gen3's CAS), so a task
-/// write moves its row's revision and its lease holder's, and a reading taken before the write no longer acts.
-///
-/// Nothing in gen5 adds a noun or a lease yet: the custody reader that projects them and the acts that take a lease are
-/// T2's (docs/duty8-tasks.md), so an absent store holds none and a write moves nothing. The override door's fences
-/// (crate::actuator's `overrides` table, gen3 fleetd/override.py) ARE read here: `task_write` refuses a fenced
-/// seat's write on the row, as gen3's does.
+type StoreStamp = (u64, u64, u64, i64, i64, i64, i64);
+
+fn stamp_of(meta: &std::fs::Metadata) -> StoreStamp {
+    (
+        meta.dev(),
+        meta.ino(),
+        meta.size(),
+        meta.mtime(),
+        meta.mtime_nsec(),
+        meta.ctime(),
+        meta.ctime_nsec(),
+    )
+}
+
+fn regular_stamp(path: &Path) -> Option<StoreStamp> {
+    std::fs::symlink_metadata(path)
+        .ok()
+        .filter(std::fs::Metadata::is_file)
+        .map(|m| stamp_of(&m))
+}
+
+fn empty_store_doc() -> Value {
+    let mut doc = Map::new();
+    doc.insert("nouns".into(), Value::Object(Map::new()));
+    doc.insert("leases".into(), Value::Object(Map::new()));
+    Value::Object(doc)
+}
+
+/// Project a validated store document into its compact metadata summary by omitting the large
+/// `bodies` table (~19 MiB on the hub), which read-only custody queries never inspect.
+fn strip_bodies(doc: &Value) -> Arc<Value> {
+    let mut out = Map::new();
+    if let Some(map) = doc.as_object() {
+        for (k, v) in map {
+            if k != "bodies" {
+                out.insert(k.clone(), v.clone());
+            }
+        }
+    }
+    Arc::new(Value::Object(out))
+}
+
 pub struct Store {
     path: PathBuf,
     lock: PathBuf,
     wait: Duration,
     poll: Duration,
+    /// Stat-keyed metadata summary (omits `bodies`) so repeated read-only custody queries on an
+    /// unchanged store avoid re-reading and strict-parsing the entire multi-MiB document.
+    summary: Mutex<Option<(StoreStamp, Arc<Value>)>>,
 }
 
 impl Store {
@@ -355,12 +350,19 @@ impl Store {
             lock: root.join(format!("{}.lock", settings.custody_store_file)),
             wait: settings.ledger.lock_wait,
             poll: settings.ledger.lock_poll,
+            summary: Mutex::new(None),
         }
     }
 
-    /// gen3 `Custody.task_write`: `write` runs under the store's lock (custody, then the record: gen3's lock order). A
-    /// claim is refused while another seat holds the row's lease. When `write` answers that it wrote, the row's revision
-    /// and its lease holder's move; a refusal, or an ask that already held, moves neither.
+    fn clear_summary(&self) {
+        *self.summary.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+
+    fn cache_after_write(&self, doc: &Value) {
+        let next = regular_stamp(&self.path).map(|stamp| (stamp, strip_bodies(doc)));
+        *self.summary.lock().unwrap_or_else(|e| e.into_inner()) = next;
+    }
+
     pub fn task_write<T>(
         &self,
         row_id: &str,
@@ -388,8 +390,6 @@ impl Store {
         if crate::actuator::prepared_on(&doc, row_id)?.is_some() {
             return Err(format!("{row_id}: UNKNOWN: a prepared force needs recovery before another write"));
         }
-        // gen3 task_write's first fence: a seat an override force-moved off the row writes nothing more on it until
-        // the row moves again or the override is undone (fleetd/override.py, custody.py `_fence_of`).
         check_fence(&doc, row_id, seat)?;
         let holder = doc["leases"].get(row_id).and_then(|l| l["seat"].as_str()).map(str::to_owned);
         if let Some(holder) = holder.as_deref().filter(|h| verb == "claim" && *h != seat) {
@@ -409,23 +409,71 @@ impl Store {
         if moved {
             let mut bytes = fleetd_infra::json::encode(&doc).map_err(|e| e.to_string())?;
             bytes.push(b'\n');
-            replace_atomic(&self.path, &bytes, ReplaceOptions { mode: 0o600 }).map_err(|e| {
-                format!("{} was written, but its custody revision did not move ({e}); a custody reading taken before it may still act", repr(row_id))
-            })?;
+            if let Err(e) = replace_atomic(&self.path, &bytes, ReplaceOptions { mode: 0o600 }) {
+                self.clear_summary();
+                return Err(format!(
+                    "{} was written, but its custody revision did not move ({e}); a custody reading taken before it may still act",
+                    repr(row_id)
+                ));
+            }
+            self.cache_after_write(&doc);
         }
         Ok(value)
     }
 
-    /// The store document as one unlocked read sees it — no lock, no write; for fingerprints, digests and lease
-    /// lookups that must never wait on or mutate the book.
+    /// The store document as one unlocked read sees it — no lock, no write; for callers that need `bodies`. Inside a
+    /// pass ([`pass_scope`]) this is the pass's one document, refreshed by every change the pass makes under the lock.
     pub(crate) fn doc(&self) -> Result<Value, String> {
-        self.read()
+        if let Some(Some(hit)) = in_pass(&self.path, |p| p.doc.clone()) {
+            return Ok(hit);
+        }
+        let got = self.read();
+        if let Ok(doc) = &got {
+            in_pass(&self.path, |p| p.doc = Some(doc.clone()));
+        }
+        got
     }
 
-    /// Run `change` over the whole store document under the store's lock; when it answers `true` beside its value,
-    /// the document is replaced with what it left. This is the custody actuator's transaction (gen3 custody.py's
-    /// `with self.db:` blocks): every act, refresh and outbox step is one `change`, so a refusal anywhere rolls the
-    /// whole fold back and a committed act is durable before its answer returns.
+    /// The store's file, for the pass scope keyed on it.
+    pub(crate) fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// Unlocked stat-keyed metadata summary of the store document (omits `bodies`, ~99% of the hub
+    /// file): serves fingerprints, pending-effect scans, digests, lease lookups, and propose-mode
+    /// replays with zero disk reads when the regular file's identity has not moved, while failing
+    /// closed on symlinks, unreadable files, or corrupt JSON.
+    pub(crate) fn doc_summary(&self) -> Result<Arc<Value>, String> {
+        match std::fs::symlink_metadata(&self.path) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                self.clear_summary();
+                Ok(Arc::new(empty_store_doc()))
+            }
+            Ok(meta) if meta.is_file() => {
+                let stamp = stamp_of(&meta);
+                {
+                    let held = self.summary.lock().unwrap_or_else(|e| e.into_inner());
+                    if let Some((cached, doc)) = held.as_ref() {
+                        if *cached == stamp {
+                            return Ok(Arc::clone(doc));
+                        }
+                    }
+                }
+                let doc = self.read()?;
+                let summary = strip_bodies(&doc);
+                let next = (regular_stamp(&self.path) == Some(stamp))
+                    .then(|| (stamp, Arc::clone(&summary)));
+                *self.summary.lock().unwrap_or_else(|e| e.into_inner()) = next;
+                Ok(summary)
+            }
+            _ => {
+                self.clear_summary();
+                self.read().map(|doc| strip_bodies(&doc))
+            }
+        }
+    }
+
+    /// Run `change` over the whole store document under the store's lock; when it answers `true` beside its value, the document is replaced with what it left.
     pub(crate) fn change<T, E: From<String>>(
         &self,
         change: impl FnOnce(&mut Value) -> Result<(T, bool), E>,
@@ -433,20 +481,37 @@ impl Store {
         let _held = LockGuard::exclusive_until(&self.lock, lock_deadline(self.wait), self.poll)
             .map_err(|e| format!("the custody store's lock was not had ({e}); nothing was written"))?;
         let mut doc = self.read().map_err(|e| format!("{e}; nothing was written"))?;
-        let (value, write) = change(&mut doc)?;
+        let (value, write) = match change(&mut doc) {
+            Ok(got) => got,
+            Err(e) => {
+                in_pass(&self.path, |p| p.doc = None);
+                return Err(e);
+            }
+        };
         if write {
             let mut bytes = fleetd_infra::json::encode(&doc).map_err(|e| e.to_string())?;
             bytes.push(b'\n');
-            replace_atomic(&self.path, &bytes, ReplaceOptions { mode: 0o600 }).map_err(|e| {
-                format!("{} was written inside the act, but its publication failed ({e})", self.path.display())
-            })?;
+            if let Err(e) = replace_atomic(&self.path, &bytes, ReplaceOptions { mode: 0o600 }) {
+                in_pass(&self.path, |p| p.doc = None);
+                self.clear_summary();
+                return Err(E::from(format!(
+                    "{} was written inside the act, but its publication failed ({e})",
+                    self.path.display()
+                )));
+            }
+            self.cache_after_write(&doc);
         }
+        // The pass's next read answers what this change left under the lock: the published document, or the one it
+        // read when it answered that nothing needed writing.
+        in_pass(&self.path, |p| p.doc = Some(doc));
         Ok(value)
     }
 
     /// The store as one object with its two tables. An absent store is an empty one; one that does not read, or whose
     /// revisions are not counts or whose leases name no seat, is UNKNOWN.
     fn read(&self) -> Result<Value, String> {
+        #[cfg(any(test, feature = "test-support"))]
+        STORE_READS.with(|n| n.set(n.get() + 1));
         let unread = |why: &str| format!("the custody store {} is unreadable: {why}", self.path.display());
         let mut doc = match read_no_follow(&self.path) {
             Ok(bytes) => match fleetd_infra::json::decode_strict(&bytes).map_err(|e| unread(&e.to_string()))? {
@@ -469,6 +534,75 @@ impl Store {
         }
         Ok(Value::Object(doc))
     }
+}
+
+/// What one pass keeps: the store document as the pass last saw it (under its lock whenever it changed), and the
+/// live settings it loaded, so a pass takes each once and the next pass sees whatever changed.
+#[derive(Default)]
+pub(crate) struct Pass {
+    pub(crate) doc: Option<Value>,
+    pub(crate) settings: Option<Settings>,
+}
+
+thread_local! {
+    /// The open pass, keyed by its store's path: one thread runs one pass at a time, and a scope nested on the same
+    /// store joins the outer one rather than taking the document again.
+    static PASS: std::cell::RefCell<Option<(PathBuf, Pass)>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Run `f` as one pass over `store`: every read of that store inside takes the document once (each change refreshes
+/// it under the lock), and a settings load through [`Pass::settings`] is taken once. A pass nested on the same store
+/// joins the outer one.
+pub(crate) fn pass_scope<T>(store: &Path, f: impl FnOnce() -> T) -> T {
+    if in_pass(store, |_| ()).is_some() {
+        return f();
+    }
+    PASS.with(|p| *p.borrow_mut() = Some((store.to_path_buf(), Pass::default())));
+    struct Leave;
+    impl Drop for Leave {
+        fn drop(&mut self) {
+            PASS.with(|p| *p.borrow_mut() = None);
+        }
+    }
+    let _leave = Leave;
+    f()
+}
+
+/// `f` over the open pass when it is `store`'s.
+pub(crate) fn in_pass<T>(store: &Path, f: impl FnOnce(&mut Pass) -> T) -> Option<T> {
+    PASS.with(|p| match p.borrow_mut().as_mut() {
+        Some((path, pass)) if path.as_path() == store => Some(f(pass)),
+        _ => None,
+    })
+}
+
+impl Pass {
+    /// The live settings, loaded once per pass.
+    pub(crate) fn settings(&mut self, root: &Path) -> Result<Settings, String> {
+        match &self.settings {
+            Some(s) => Ok(s.clone()),
+            None => {
+                let s = Settings::load(root)?;
+                self.settings = Some(s.clone());
+                Ok(s)
+            }
+        }
+    }
+}
+
+#[cfg(any(test, feature = "test-support"))]
+thread_local! {
+    /// How many times this thread took the custody store document. A thread-local, not a static: the crate's tests
+    /// run many to a process, each on its own thread, so a count read here is only ever the caller's own reads.
+    static STORE_READS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// How many times this thread has read the custody store document, for a test's read-count tooth. Compiled only for
+/// test builds, and crate-private on purpose: the teeth that read it are the crate's own unit tests (`cfg(test)`), so
+/// no integration binary may import it and no `pub` root has to reach it.
+#[cfg(any(test, feature = "test-support"))]
+pub(crate) fn store_reads() -> u64 {
+    STORE_READS.with(std::cell::Cell::get)
 }
 
 pub(crate) fn check_fence(doc: &Value, row_id: &str, seat: &str) -> Result<(), String> {
@@ -498,7 +632,6 @@ pub(crate) fn read_no_follow(path: &Path) -> std::io::Result<Vec<u8>> {
     fleetd_infra::fs::read_no_follow(path, MAX_READ_BYTES, false).map(|(bytes, _)| bytes)
 }
 
-/// gen3 `Custody._bump`: a held noun's revision moves by one; a noun the store does not hold has none to move.
 fn bump(doc: &mut Value, kind: &str, id: &str) -> bool {
     match doc["nouns"].get_mut(kind).and_then(|revs| revs.get_mut(id)) {
         Some(rev) => {
@@ -515,7 +648,7 @@ mod tests {
 
     fn scratch(tag: &str) -> PathBuf {
         let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
-        let dir = std::env::temp_dir().join(format!("gen5-custody-{tag}-{}-{nanos}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("current-custody-{tag}-{}-{nanos}", std::process::id()));
         std::fs::create_dir_all(dir.join("chat")).unwrap();
         dir
     }
@@ -539,8 +672,6 @@ mod tests {
         Ok(((), true))
     }
 
-    /// gen3 `_write` publishes only over the book it read (fabd/workclaims.py:209-217): a book replaced (a new inode) or
-    /// rewritten in place between the read and the publish is left as the other writer left it, and the write is UNKNOWN.
     #[test]
     fn a_book_changed_between_read_and_publish_is_never_overwritten() {
         for replaced in [true, false] {
@@ -564,8 +695,6 @@ mod tests {
         }
     }
 
-    /// gen3 re-proves its hold before it publishes (`validate`): a lock pair split after the hold is no exclusion, so the
-    /// write is refused.
     #[test]
     fn a_lock_pair_split_before_publish_is_never_written_through() {
         let root = scratch("split");
@@ -582,9 +711,6 @@ mod tests {
         assert_eq!(std::fs::read(&path).unwrap(), SEEDED);
     }
 
-    /// Both lock names moved together onto one fresh inode after the hold: they agree with each other but not with the
-    /// held descriptor, so the hold is gone and the write is refused (gen3 `validate`/`_legacy_lock` bind both names to
-    /// the held fd, fabd/workclaims.py:139-150). An lstat of one name against the other would pass this swap.
     #[test]
     fn both_lock_names_swapped_to_a_fresh_inode_refuse_the_write() {
         let root = scratch("swapboth");
@@ -603,8 +729,6 @@ mod tests {
         assert_eq!(std::fs::read(&path).unwrap(), SEEDED);
     }
 
-    /// gen3's reader keeps no grant without `exp_mono` (fleetd/workread_claims.py `_sweep`), so a monotonic clock that
-    /// does not read fails the write closed: nothing is written, not a row without it.
     #[test]
     fn a_clock_that_does_not_read_writes_nothing() {
         let root = scratch("clock");
@@ -616,9 +740,6 @@ mod tests {
         assert_eq!(std::fs::read(&path).unwrap(), SEEDED);
     }
 
-    /// A clock reading that is no finite, non-negative count of seconds (NaN, an infinity, a negative) is refused before
-    /// it becomes an end: `Value::from` would write it as JSON null, which gen3's `_claims_decode` and gen5's own reader
-    /// refuse for the WHOLE book. RED before: the write published a null `exp_mono`.
     #[test]
     fn a_clock_reading_that_is_not_finite_seconds_writes_nothing() {
         for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, -1.0] {
@@ -826,5 +947,47 @@ mod hardening_w3_tests {
         let res = read_no_follow(&big);
         let _ = std::fs::remove_dir_all(&dir);
         assert!(res.is_err(), "read_no_follow must cap file size");
+    }
+
+    /// A write inside a pass refreshes the summary cache (`cache_after_write`) rather than invalidating it: the
+    /// next summary read answers what the write left, with no second disk read of the store. RED when the write
+    /// only clears the summary: the read after it takes the document again.
+    #[test]
+    fn a_write_inside_a_pass_refreshes_the_summary_without_a_reread() {
+        let root = std::env::temp_dir().join(format!(
+            "g5-custody-write-summary-{}-{}",
+            std::process::id(),
+            crate::clock::now()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let store = Store::open(&root, &Settings::from_values(&Map::new()).unwrap());
+        store
+            .change::<_, String>(|doc| {
+                doc["receipts"] = serde_json::json!({"r": {"state": "proposed"}});
+                Ok(((), true))
+            })
+            .unwrap();
+        assert_eq!(store.doc_summary().unwrap()["receipts"]["r"]["state"], "proposed");
+        pass_scope(store.path(), || {
+            store
+                .change::<_, String>(|doc| {
+                    doc["receipts"]["r"]["state"] = Value::from("acted");
+                    Ok(((), true))
+                })
+                .unwrap();
+            let before = store_reads();
+            let summary = store.doc_summary().unwrap();
+            let reads = store_reads() - before;
+            assert_eq!(
+                summary["receipts"]["r"]["state"], "acted",
+                "the summary must reflect the write, not the pre-write document"
+            );
+            assert_eq!(
+                reads, 0,
+                "the summary read after an in-pass write took the store {reads} more times; the write refreshes \
+                 the cached summary instead of invalidating it into a re-read"
+            );
+        });
+        std::fs::remove_dir_all(root).unwrap();
     }
 }

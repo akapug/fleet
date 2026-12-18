@@ -1,6 +1,3 @@
-//! The retained `routes.json` timer writer's pure planning step (Gen3 `scripts/deploy.py`
-//! `_plan_timer_units` / `_timer_unit_texts`). The caller owns settings reads, artifact
-//! and scheduler compatibility proofs, and all installation and retirement effects.
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
@@ -8,9 +5,25 @@ use std::path::{Path, PathBuf};
 use serde::Serialize;
 use serde_json::{Map, Value};
 
-use crate::{gen5follow::LIVE_LINK, units, ReleaseError};
+use crate::{release_follower::LIVE_LINK, units, ReleaseError};
 
 const SCHEDULER_ARGV: &str = "fabd_node.argv";
+const SCHEDULER_EVERY: &str = "fabd_node.every";
+const EXPORT_FOLLOW_ARGV: &str = "exportfollow.argv";
+const EXPORT_FOLLOW_EVERY: &str = "exportfollow.every";
+const CALIBRATE_ENABLED: &str = "calibrate.enabled";
+
+/// Canonical built-in timer setting keys (matches `go/kept-client/routes.json` `timers`).
+/// When a timer row omits `argv`, `at`/`every`, or `timeout_s`, its canonical setting key is used.
+fn canonical_timer_keys(id: &str) -> Option<(&'static str, Cadence<'static>, &'static str)> {
+    match id {
+        "burndown" => Some(("burndown.argv", Cadence::Daily("burndown.at"), "burndown.timeout_s")),
+        "calibrate" => Some(("calibrate.argv", Cadence::Interval("calibrate.every"), "calibrate.timeout_s")),
+        "console_follow" => Some(("consolefollow.argv", Cadence::Interval("consolefollow.every"), "consolefollow.timeout_s")),
+        "corpus" => Some(("corpus.argv", Cadence::Daily("corpus.at"), "corpus.timeout_s")),
+        _ => None,
+    }
+}
 
 /// `release` always names the selected immutable artifact, even when the units run through
 /// a literal `live` link. Use `Pinned` with the validated estate scope for staging/bed;
@@ -94,6 +107,9 @@ pub fn render_route_units(
         }
         let scheduler_row =
             row.argv == SCHEDULER_ARGV || id == "fabd_node" || row.unit == "fleet-fabd-node";
+        let export_follow_row = row.argv == EXPORT_FOLLOW_ARGV
+            || id == "export_follow"
+            || row.unit == "fab-export-follow";
         let mut settings = |key: &str| lookup(release, key);
         let setting = |value: Option<Value>, key: &str| {
             value.ok_or_else(|| row.bad(format!("missing setting {key}")))
@@ -168,6 +184,16 @@ pub fn render_route_units(
         if scheduler_row && argv[0] != format!("{run_root}/bin/fleetd") {
             return Err(row.bad("scheduler ExecStart must use the chosen artifact's native fleetd"));
         }
+        if export_follow_row
+            && (argv[0] != format!("{run_root}/bin/fleetd")
+                || argv
+                    .get(1..5)
+                    .is_none_or(|s| !s.iter().map(String::as_str).eq(["tick", "release", "export", "follow"])))
+        {
+            return Err(row.bad(
+                "export_follow ExecStart must run native fleetd tick release export follow",
+            ));
+        }
         if (live.is_none() || explicit_pin)
             && argv
                 .iter()
@@ -201,10 +227,17 @@ pub fn render_route_units(
             extra.push_str(&format!("Environment=FLEETD_SCHEDULED={stem}\n"));
         }
         let service_text = format!(
-            "# fleet-gen5 route unit: {service}\n[Unit]\nDescription={stem} for release pair {run_root}\n\n[Service]\nType=oneshot\nWorkingDirectory={run_root}\n{extra}Environment=PYTHONDONTWRITEBYTECODE=1\nNice=19\nIOSchedulingClass=idle\nCPUQuota=50%\nSlice={slice}\nMemoryMax={memory}G\nMemorySwapMax=0\nTimeoutStartSec={timeout}\nExecStart={}\n",
+            "# fleet route unit: {service}\n[Unit]\nDescription={stem} for release pair {run_root}\n\n[Service]\nType=oneshot\nWorkingDirectory={run_root}\n{extra}Environment=PYTHONDONTWRITEBYTECODE=1\nNice=19\nIOSchedulingClass=idle\nCPUQuota=50%\nSlice={slice}\nMemoryMax={memory}G\nMemorySwapMax=0\nTimeoutStartSec={timeout}\nExecStart={}\n",
             argv.join(" "),
         );
-        let cadence = setting(settings(row.cadence.key())?, row.cadence.key())?;
+        let cadence_key = if scheduler_row && row.cadence.key().is_empty() {
+            SCHEDULER_EVERY
+        } else if export_follow_row && row.cadence.key().is_empty() {
+            EXPORT_FOLLOW_EVERY
+        } else {
+            row.cadence.key()
+        };
+        let cadence = setting(settings(cadence_key)?, cadence_key)?;
         let cadence = cadence
             .as_str()
             .ok_or_else(|| row.bad("cadence is not text"))?;
@@ -243,7 +276,7 @@ pub fn render_route_units(
                 )))
             }
         };
-        let timer_text = format!("# fleet-gen5 route unit: {timer}\n[Unit]\nDescription={stem} {description}\n\n[Timer]\n{trigger}\nUnit={service}\n\n[Install]\nWantedBy=timers.target\n");
+        let timer_text = format!("# fleet route unit: {timer}\n[Unit]\nDescription={stem} {description}\n\n[Timer]\n{trigger}\nUnit={service}\n\n[Install]\nWantedBy=timers.target\n");
         if let Some(watch) = row.watch {
             let watch_value = setting(settings(watch)?, watch)?;
             let paths = watch_value
@@ -267,12 +300,17 @@ pub fn render_route_units(
                 changes.push_str(&format!("PathChanged={}\n", path_text(&path, watch)?));
             }
             let name = units::scoped_unit_name(scope.as_deref(), &format!("{}.path", row.unit))?;
-            let body = format!("# fleet-gen5 route unit: {name}\n[Unit]\nDescription={stem} on a change of a watched path\n\n[Path]\n{changes}Unit={service}\n\n[Install]\nWantedBy=paths.target\n");
+            let body = format!("# fleet route unit: {name}\n[Unit]\nDescription={stem} on a change of a watched path\n\n[Path]\n{changes}Unit={service}\n\n[Install]\nWantedBy=paths.target\n");
             files.push(RouteUnitFile {
                 name,
                 kind: RouteUnitKind::Path,
                 body,
             });
+        }
+        let resident_owns_calibrate = (id == "calibrate" || row.unit == "fleet-calibrate")
+            && matches!(settings(CALIBRATE_ENABLED)?, Some(Value::Bool(true)));
+        if resident_owns_calibrate {
+            continue;
         }
         files.push(RouteUnitFile {
             name: service,
@@ -350,11 +388,20 @@ impl<'a> TimerRow<'a> {
                 "unit must name an unscoped fleet-/fab- timer, not a front",
             ));
         }
+        let defaults = canonical_timer_keys(id);
         let boot = opt("boot")?;
         let spread = opt("spread")?;
         let cadence = match (opt("at")?, opt("every")?) {
             (Some(k), None) if boot.is_none() && spread.is_none() => Cadence::Daily(k),
             (None, Some(k)) => Cadence::Interval(k),
+            (None, None) if boot.is_none() && spread.is_none() => match defaults {
+                Some((_, c, _)) => c,
+                None => {
+                    return Err(bad(
+                        "exactly one of at/every is required; boot/spread are interval-only",
+                    ))
+                }
+            },
             _ => {
                 return Err(bad(
                     "exactly one of at/every is required; boot/spread are interval-only",
@@ -384,8 +431,18 @@ impl<'a> TimerRow<'a> {
         Ok(Self {
             id,
             unit,
-            argv: required("argv")?,
-            timeout: required("timeout_s")?,
+            argv: match opt("argv")? {
+                Some(k) => k,
+                None => defaults
+                    .map(|(a, _, _)| a)
+                    .ok_or_else(|| invalid(format!("timer {id}: missing argv")))?,
+            },
+            timeout: match opt("timeout_s")? {
+                Some(k) => k,
+                None => defaults
+                    .map(|(_, _, t)| t)
+                    .ok_or_else(|| invalid(format!("timer {id}: missing timeout_s")))?,
+            },
             cadence,
             boot,
             spread,
@@ -624,7 +681,7 @@ mod tests {
             )),
             "{body}"
         );
-        assert!(body.starts_with(&format!("# fleet-gen5 route unit: fleet-fabd-node.service\n[Unit]\nDescription=fleet-fabd-node for release pair {ESTATE}/live\n")));
+        assert!(body.starts_with(&format!("# fleet route unit: fleet-fabd-node.service\n[Unit]\nDescription=fleet-fabd-node for release pair {ESTATE}/live\n")));
         assert!(body.contains(&format!("\nWorkingDirectory={ESTATE}/live\n")));
         assert!(!body.contains(RELEASE));
         let staged = render(&routes, stage(), &settings).unwrap();
@@ -792,12 +849,13 @@ mod tests {
                 .find_map(|p| p["keys"].get(key)?.get("default").cloned()))
         })
         .unwrap();
+        // calibrate.enabled defaults true, so the resident clock owns fleet-calibrate (1 fewer service/timer bundle).
         assert_eq!(
             plan.files
                 .iter()
                 .filter(|f| f.kind == RouteUnitKind::Service)
                 .count(),
-            routes["timers"].as_object().unwrap().len()
+            routes["timers"].as_object().unwrap().len() - 1
         );
         assert!(text(&plan, "fleet-autoswitch.path")
             .contains("\nPathChanged=/private/user/.config/orca/claude-profiles/selected-host\n"));
@@ -807,6 +865,126 @@ mod tests {
             text(&plan, "fab-ci-trunk-incremental.service").contains(&format!(
                 "\nExecStart={ESTATE}/live/bin/fleetd tick ci_trunk --incremental --home-repo\n"
             ))
+        );
+        // calibrate.enabled defaults true: fleet-calibrate bundle is yielded to the resident clock.
+        assert!(!plan.files.iter().any(|f| f.name == "fleet-calibrate.service"));
+        assert!(!plan.files.iter().any(|f| f.name == "fleet-calibrate.timer"));
+    }
+
+    #[test]
+    fn canonical_timers_resolve_default_settings_and_calibrate_enabled_gates_timer() {
+        let routes = json!({
+            "timers": {
+                "burndown": { "unit": "fleet-burndown" },
+                "calibrate": { "unit": "fleet-calibrate" },
+                "console_follow": { "unit": "fab-console-follow" },
+                "corpus": { "unit": "fleet-corpus-backup" }
+            }
+        });
+        let settings = |cal_enabled: bool| {
+            json!({
+                "burndown.argv": ["{release}/bin/fleetd", "tick", "burndown", "run"],
+                "burndown.at": "23:45",
+                "burndown.timeout_s": 500,
+                "calibrate.argv": ["{release}/bin/fleetd", "tick", "calibrate", "run"],
+                "calibrate.every": "2h",
+                "calibrate.timeout_s": 1200,
+                "calibrate.enabled": cal_enabled,
+                "consolefollow.argv": ["{release}/bin/fleetd", "tick", "console_follow", "run"],
+                "consolefollow.every": "90s",
+                "consolefollow.timeout_s": 1800,
+                "corpus.argv": ["{release}/bin/fleetd", "tick", "corpus", "backup"],
+                "corpus.at": "01:15",
+                "corpus.timeout_s": 2400
+            })
+        };
+        let off_map = settings(false);
+        let plan_off = render_route_units(&routes, live(RELEASE), Path::new(HOME), |_, k| {
+            Ok(off_map.get(k).cloned())
+        }).unwrap();
+        assert!(text(&plan_off, "fleet-burndown.timer").contains("OnCalendar=*-*-* 23:45:00"));
+        assert!(text(&plan_off, "fleet-burndown.service").contains("TimeoutStartSec=500"));
+        assert!(text(&plan_off, "fleet-calibrate.timer").contains("OnUnitActiveSec=2h"));
+        assert!(text(&plan_off, "fleet-calibrate.service").contains("TimeoutStartSec=1200"));
+        assert!(text(&plan_off, "fab-console-follow.timer").contains("OnUnitActiveSec=90s"));
+        assert!(text(&plan_off, "fleet-corpus-backup.timer").contains("OnCalendar=*-*-* 01:15:00"));
+        assert!(text(&plan_off, "fleet-corpus-backup.service").contains("TimeoutStartSec=2400"));
+
+        let on_map = settings(true);
+        let plan_on = render_route_units(&routes, live(RELEASE), Path::new(HOME), |_, k| {
+            Ok(on_map.get(k).cloned())
+        }).unwrap();
+        assert!(!plan_on.files.iter().any(|f| f.name == "fleet-calibrate.service"));
+        assert!(!plan_on.files.iter().any(|f| f.name == "fleet-calibrate.timer"));
+    }
+
+    #[test]
+    fn fabd_node_and_export_follow_settings_drive_rendered_units() {
+        let routes = json!({
+            "timers": {
+                "fabd_node": {
+                    "unit": "fleet-fabd-node",
+                    "argv": SCHEDULER_ARGV,
+                    "every": SCHEDULER_EVERY,
+                    "timeout_s": "fabd_node.timeout_s"
+                },
+                "export_follow": {
+                    "unit": "fab-export-follow",
+                    "argv": EXPORT_FOLLOW_ARGV,
+                    "every": EXPORT_FOLLOW_EVERY,
+                    "timeout_s": "exportfollow.timeout_s"
+                }
+            }
+        });
+        let plan = render(
+            &routes,
+            live(RELEASE),
+            &json!({
+                "fabd_node.argv": ["{release}/bin/fleetd", "tick", "fabd_node", "follow", "--fleet-home", "{fleet_home}"],
+                "fabd_node.every": "7min",
+                "fabd_node.timeout_s": 600,
+                "exportfollow.argv": ["{release}/bin/fleetd", "tick", "release", "export", "follow", "run", "--timer", "--force"],
+                "exportfollow.every": "450s",
+                "exportfollow.timeout_s": 1800
+            }),
+        )
+        .unwrap();
+        assert!(text(&plan, "fleet-fabd-node.timer").contains("\nOnUnitActiveSec=7min\n"));
+        assert!(text(&plan, "fab-export-follow.timer").contains("\nOnUnitActiveSec=450s\n"));
+        assert!(text(&plan, "fab-export-follow.service").contains(&format!(
+            "\nExecStart={ESTATE}/live/bin/fleetd tick release export follow run --timer --force\n"
+        )));
+    }
+
+    #[test]
+    fn mirror_refresh_settings_drive_rendered_unit_files() {
+        let all_routes: Value =
+            serde_json::from_str(include_str!("../../../../go/kept-client/routes.json")).unwrap();
+        let routes = json!({ "timers": { "mirror_refresh": all_routes["timers"]["mirror_refresh"] } });
+        let custom = json!({
+            "mirror_refresh.argv": ["{release}/entry-points/fab", "mirror", "ensure", "--all", "--quiet"],
+            "mirror_refresh.every": "15min",
+            "mirror_refresh.boot": "90s",
+            "mirror_refresh.timeout_s": 420
+        });
+        let plan = render(&routes, live(RELEASE), &custom).unwrap();
+        let svc = text(&plan, "fab-mirror-refresh.service");
+        let tmr = text(&plan, "fab-mirror-refresh.timer");
+        assert!(
+            svc.contains(&format!("\nExecStart={ESTATE}/live/entry-points/fab mirror ensure --all --quiet\n")),
+            "mirror_refresh.argv must control ExecStart: {svc}"
+        );
+        assert!(
+            svc.contains("\nTimeoutStartSec=420\n"),
+            "mirror_refresh.timeout_s must control TimeoutStartSec: {svc}"
+        );
+        assert!(
+            tmr.contains("\nOnUnitActiveSec=15min\n"),
+            "mirror_refresh.every must control OnUnitActiveSec: {tmr}"
+        );
+        assert!(
+            tmr.contains("\nOnBootSec=90s\n"),
+            "mirror_refresh.boot must control OnBootSec: {tmr}"
         );
     }
 }

@@ -2,10 +2,6 @@ package main
 
 import "testing"
 
-// mirrorName is fabd/mirror.py mirror_name, which the readers' resolve keeps: the expected hashes are sha256sum's of
-// each URL, the names Python's re.sub/re.split arms give (a trailing slash and .git dropped, the last / or : part kept,
-// unsafe runes dashed, an empty part "repo"). tests/fabd/test_mirror_native.py reads a mirror this writer made through
-// fab mirror status.
 func TestMirrorNameIsPythonsMirrorName(t *testing.T) {
 	for url, want := range map[string]string{
 		"https://github.com/a/b.git/": "b-84d3a9d597",
@@ -33,7 +29,6 @@ func TestMirrorShellQuoteIsShlexQuote(t *testing.T) {
 	}
 }
 
-// Only ensure is served here; every other fab mirror word and fab src stay fabd/mirror.py's (execPython).
 func TestMirrorTakeIsPythonsTake(t *testing.T) {
 	value, rest, why := mirrorTake([]string{"--all", "--repo", "r", "x"}, "--repo")
 	if value == nil || *value != "r" || len(rest) != 2 || rest[0] != "--all" || rest[1] != "x" || why != "" {

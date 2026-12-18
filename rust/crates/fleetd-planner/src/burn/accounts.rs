@@ -1,13 +1,9 @@
-//! The per-account blocks under each family's flag (gen3 fleetd/burnverbs.py `account_blocks`, `anthropic_lines`,
-//! `codex_lines`; burnread.py `render`): the native accounts from the resident's fold of the native usage history
-//! (`NativeFold`), the homes each login is held in, and the codex accounts from the posting pass's runway record.
 
 use super::*;
 use std::os::unix::fs::MetadataExt;
 
 pub(super) const ACCOUNT_WINDOWS: [&str; 2] = ["5h", "7d"];
 
-/// Port of `burnread.py account_key(label)`: `'acct:' + sha256(label.strip().casefold())[:6]`.
 pub(super) fn account_key(label: &str) -> Option<String> {
     let norm = label.trim().to_lowercase();
     if norm.is_empty() {
@@ -18,7 +14,6 @@ pub(super) fn account_key(label: &str) -> Option<String> {
     Some(format!("acct:{prefix}"))
 }
 
-/// Port of `re.sub(r"acct:[0-9a-f]{6}", lambda m: names.get(m.group(0), m.group(0)), cause)`.
 pub(super) fn substitute_acct_keys(cause: &str, names: &BTreeMap<String, String>) -> String {
     if names.is_empty() || !cause.contains("acct:") {
         return cause.to_string();
@@ -202,7 +197,6 @@ pub(super) fn anthropic_account_block(
     now: f64,
     names: &mut BTreeMap<String, String>,
 ) -> Option<Vec<String>> {
-    // gen3 burnfold.read: a history that does not read is no rows (its why is the fold's, unsaid on this surface as gen3's).
     let empty = NativeState::default();
     let state = fold.unwrap_or(&empty);
     let best_by_acct = state.best.clone();

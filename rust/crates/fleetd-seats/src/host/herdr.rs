@@ -1,5 +1,3 @@
-//! The `herdr` pane-host adapter (`lane/gen5-d2-panehost-herdr-1207`, trial `3b44236449`).
-//!
 //! Maps fleet's pane verbs (`list`, `start`, `send`, `tail`, `stop`, `title`, `replace`,
 //! `worktree_inventory`) onto herdr 0.9.5 (`pane list`, `workspace create`, `pane send-text` +
 //! `pane send-keys Enter`, `pane read`, `pane close`, `pane rename`, `pane process-info`).
@@ -303,19 +301,35 @@ fn process_is_shell(process: &Value) -> bool {
 }
 
 /// Herdr named a `shell_pid` and no foreground list. `/proc/<pid>/comm` and the process group
-/// (field after `comm` in `/proc/<pid>/stat`) are the same facts Orca binds a pane by.
+/// (field after `comm` in `/proc/<pid>/stat`, or `PROC_PIDTBSDINFO` on macOS) are the same facts Orca binds a pane by.
 fn foreground_from_proc(pane_id: &str, shell_pid: u64) -> Result<Foreground, HostError> {
-    // fail-open-allow: an unreadable /proc comm refuses the pane; herdr named no foreground
-    let comm = std::fs::read_to_string(format!("/proc/{shell_pid}/comm")).map_err(|_| {
-        HostError::refused(format!(
-            "herdr: pane {pane_id} process-info has shell_pid {shell_pid} but no foreground list, and /proc/{shell_pid}/comm cannot be read"
-        ))
-    })?;
-    let pgrp = pgrp_of(shell_pid).ok_or_else(|| {
-        HostError::refused(format!(
-            "herdr: pane {pane_id} process-info has shell_pid {shell_pid} but /proc/{shell_pid}/stat has no process group"
-        ))
-    })?;
+    #[cfg(target_os = "macos")]
+    let (comm, pgrp) = {
+        let info = u32::try_from(shell_pid)
+            .ok()
+            .and_then(|pid| fleetd_infra::proc::macos_bsdinfo(pid).ok().flatten())
+            .ok_or_else(|| {
+                HostError::refused(format!(
+                    "herdr: pane {pane_id} process-info has shell_pid {shell_pid} but no foreground list, and PROC_PIDTBSDINFO cannot be read"
+                ))
+            })?;
+        (info.comm, u64::from(info.pgid))
+    };
+    #[cfg(not(target_os = "macos"))]
+    let (comm, pgrp) = {
+        // fail-open-allow: an unreadable /proc comm refuses the pane; herdr named no foreground
+        let comm = std::fs::read_to_string(format!("/proc/{shell_pid}/comm")).map_err(|_| {
+            HostError::refused(format!(
+                "herdr: pane {pane_id} process-info has shell_pid {shell_pid} but no foreground list, and /proc/{shell_pid}/comm cannot be read"
+            ))
+        })?;
+        let pgrp = pgrp_of(shell_pid).ok_or_else(|| {
+            HostError::refused(format!(
+                "herdr: pane {pane_id} process-info has shell_pid {shell_pid} but /proc/{shell_pid}/stat has no process group"
+            ))
+        })?;
+        (comm, pgrp)
+    };
     if basename_shell(comm.trim()) && pgrp == shell_pid {
         Ok(Foreground {
             idle_shell: true,
@@ -329,6 +343,7 @@ fn foreground_from_proc(pane_id: &str, shell_pid: u64) -> Result<Foreground, Hos
     }
 }
 
+#[cfg(not(target_os = "macos"))]
 fn pgrp_of(pid: u64) -> Option<u64> {
     // fail-open-allow: an unreadable /proc stat is no process group, and the caller refuses the pane
     let raw = std::fs::read(format!("/proc/{pid}/stat")).ok()?;

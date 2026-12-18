@@ -24,7 +24,6 @@ use crate::apart::{
 use crate::door_store::{DoorStoreConfig, DoorStoreWarmService};
 use crate::duty::POLICY_WORKERS_KEY;
 use fleetd_store::settings_ops::{ResolvedSetting, SettingLayer};
-use fleetd_store::store_model::StoreEntry;
 use crate::effects::sinks::FleetEffectSink;
 use crate::effects::{batch_of, EffectExecutor, EffectsConfig, Phase, Ran, ValidatedEffect};
 use crate::facts::{FactCaps, Scalars};
@@ -94,8 +93,6 @@ pub struct ChainConfig {
     pub tasks: Arc<OnceLock<Arc<fleetd_tasks::Tasks>>>,
     pub global_dir: PathBuf,
     pub rules_dir: Option<PathBuf>,
-    /// The store's state root: gen3's `_global`, holding `premises/`, `heuristics/`, `registry.json` and
-    /// `<fleet home>/<project>/` beside it. Read only through fleetd-store's scoped snapshot (one corpus, one fence).
     pub store_dir: Option<PathBuf>,
     pub release_root: Option<PathBuf>,
     pub config_state: ConfigState,
@@ -114,6 +111,7 @@ pub struct ChainConfig {
     pub settings: BTreeMap<String, Value>,
     pub environ: BTreeMap<String, String>,
     pub subagent_guidance: Option<String>,
+    pub subagent_helper_lines: Vec<String>,
     pub subagent_spawn_steers: Vec<String>,
     /// The chat duty's tool-boundary delivery, which answers `chat_delivery.ts`'s deferrals ([`crate::chatdelivery`]);
     /// none: they stay deferrals.
@@ -127,14 +125,11 @@ pub struct ChainConfig {
     pub afterfx_sync_hook: Option<crate::settle::afterfx::SyncHook>,
     /// Only `from_parts` fixtures share their Apart clock with the duty and chain. `open` always uses real time.
     pub fixture_clock: Option<Arc<dyn crate::apart::CpuClock>>,
+    /// Optional git binary override for in-process callers (`None` runs `git` on PATH).
+    pub git_bin: Option<PathBuf>,
 }
 
-/// The rulehost lane pool's size, from the resolved settings layers. gen5's own [`POOL_SIZE_KEY`] sizes it when a
-/// layer above the catalog's default supplies it (native precedence); otherwise gen3's [`crate::duty::POLICY_WORKERS_KEY`]
-/// sizes it when a layer above the catalog default supplies it — gen3 sized its hook pool with exactly that key
-/// (policy.py:175), and a legacy override that never reached the pool would leave the stock [`DEFAULT_POOL_SIZE`]
-/// lanes running while the duty shed past a smaller workers bound (codex HOLD a0276e22 on 2a443e33ad). Otherwise the
-/// stock pool.
+/// The rulehost lane pool's size, from the resolved settings layers.
 ///
 /// The layers matter because a value-only read cannot tell an override from the catalog's default: the engine answers
 /// an unset key with its catalog default as a present `Default` layer, so reading the value alone would size the pool
@@ -186,12 +181,14 @@ impl ChainConfig {
             settings,
             environ: BTreeMap::new(),
             subagent_guidance: Some(crate::inject::subagent_guidance()),
+            subagent_helper_lines: crate::inject::subagent_helper_lines(),
             subagent_spawn_steers: Vec::new(),
             chat: None,
             session_start: None,
             external_facts: Vec::new(),
             afterfx_sync_hook: None,
             fixture_clock: None,
+            git_bin: None,
         }
     }
 
@@ -291,6 +288,7 @@ impl ChainConfig {
 pub struct RungTiming {
     pub id: String,
     pub wall_ms: f64,
+    pub read_bytes: u64,
 }
 
 /// A call whose deadline came before its answer could be committed: no claim is committed and the call answers
@@ -388,10 +386,6 @@ impl ProductionRuleHost {
         );
         let executor = EffectExecutor::open(journal_path, sink, config.effects_config.clone());
 
-        // NO RULES LOADED IS UNKNOWN, NEVER AN EMPTY CHAIN (DECISIONS 3:11am PT; docs/duty6-hooks.md "Empty responses
-        // ... never supply that coverage"). A front with no rules directory, or one holding no rule, has no
-        // configured chain to judge by: the selection is Absent and every call answers hook_unavailable (counted
-        // unread by the kept client), never a whole-hook Allow.
         let settings = live_settings.current();
         let lane = Arc::new(PinnedSource::new(
             config.pinned_entries.clone(),
@@ -546,6 +540,13 @@ impl ProductionRuleHost {
         self.live_settings.current()
     }
 
+    /// `InjectConfig::pinned_once_per_context` under the live settings, so `fleet settings set` flips it without a
+    /// restart: the prompt chain and the agy wake both ask here before holding back a pinned lane already heard.
+    pub(crate) fn pinned_once_per_context(&self) -> bool {
+        let live = self.live_settings.current();
+        self.config.inject_config.clone().with_settings(&|key| live.get(key).cloned()).pinned_once_per_context
+    }
+
     pub fn executor(&self) -> &EffectExecutor {
         &self.executor
     }
@@ -579,8 +580,8 @@ impl ProductionRuleHost {
     }
 
     /// At start, settle the claim intents a dead process left (each committed, aborted or left for its call's retry).
-    /// Nothing else in the journal runs: an after-effect is applied only for an answer this process saw leave, so a
-    /// row an older binary staged for an answer that may never have left is never replayed (codex 12-04 00:55Z).
+    /// Nothing else in the journal runs: an after-effect is applied only for an answer this process saw leave, so a row
+    /// an older binary staged for an answer that may never have left is never replayed.
     pub fn resolve_open_claims(&self) -> Result<(), String> {
         if self.executor.path().exists() {
             self.executor.resolve()?;
@@ -630,10 +631,6 @@ impl ProductionRuleHost {
         let scalars = Scalars::of_call(call);
         let normalized_tool = normalized_tool_for(event, call.payload());
 
-        // 1. PreToolUse gates that run before the hosted batch: the shell length gate (`judge.max_command_chars`), then
-        //    the nested-spawn refusal the always-hold document publishes for a dead front (crate::holds, gen3
-        //    pretool.body's `nested` ahead of `judge.body`), then a vendor's write whose arguments did not read
-        //    (crate::adapters).
         if event == Event::PreToolUse {
             let max_chars = self.config.effective_max_command_chars();
             let gate = check_max_command_chars(&scalars, max_chars).map(|r| ("max-command-chars", r)).or_else(|| {
@@ -651,6 +648,7 @@ impl ProductionRuleHost {
                     rung_timings: vec![RungTiming {
                         id: rung.to_string(),
                         wall_ms: 0.0,
+                        read_bytes: 0,
                     }],
                     friction: crate::settle::friction::Tally {
                         seat: self.friction_seat(call),
@@ -661,8 +659,6 @@ impl ProductionRuleHost {
             }
         }
 
-        // 1.5. A resting seat's own scheduled prompt is refused before the hosted batch and before any model call (gen3
-        //      fleetd/hooks/prompt_hold.py, db4ca11da303): positive proof only, the harness's fire record for this text.
         if event == Event::UserPromptSubmit {
             let environ = call.peer_environ().unwrap_or(&self.config.environ);
             let payload = call.payload();
@@ -676,7 +672,7 @@ impl ProductionRuleHost {
                     call_id: call_id.to_string(),
                     effects_committed: 0,
                     after: Vec::new(),
-                    rung_timings: vec![RungTiming { id: "prompt-hold".to_string(), wall_ms: 0.0 }],
+                    rung_timings: vec![RungTiming { id: "prompt-hold".to_string(), wall_ms: 0.0, read_bytes: 0 }],
                     friction: crate::settle::friction::Tally {
                         seat: self.friction_seat(call),
                         ..crate::settle::friction::Tally::refused("prompt-hold", &self.config.effective_bypass_prefix())
@@ -686,7 +682,6 @@ impl ProductionRuleHost {
             }
         }
 
-        // 1.6. UserPromptSubmit refused-join identity fence (gen3 inject/_cli.py `_identity_fence` / policy.rs:1109).
         let mut fence_note: Option<String> = None;
         if event == Event::UserPromptSubmit {
             let (note, block) = self.check_identity_fence(call);
@@ -696,7 +691,7 @@ impl ProductionRuleHost {
                     call_id: call_id.to_string(),
                     effects_committed: 0,
                     after: Vec::new(),
-                    rung_timings: vec![RungTiming { id: "identity-fence".to_string(), wall_ms: 0.0 }],
+                    rung_timings: vec![RungTiming { id: "identity-fence".to_string(), wall_ms: 0.0, read_bytes: 0 }],
                     friction: crate::settle::friction::Tally {
                         seat: self.friction_seat(call),
                         ..crate::settle::friction::Tally::refused("identity-fence", &self.config.effective_bypass_prefix())
@@ -759,8 +754,7 @@ impl ProductionRuleHost {
         };
         let timed = deadline.map(|d| call.clone().with_deadline(Some(d)));
         let timed_call = timed.as_ref().unwrap_or(call);
-        // The call's one fact host, built on the chain's first run and read by its settle packs too (12-06: a Stop built
-        // one for its chain and another for said-done).
+        // The call's one fact host, built on the chain's first run and read by its settle packs too.
         let mut facts = None;
         let (answers, mut rung_timings) = match self.run_hosted_batch(timed_call, normalized_tool, mode, &mut native, &mut facts) {
             Ok(pair) => pair,
@@ -824,7 +818,7 @@ impl ProductionRuleHost {
         // rule refused before it.
         for d in &deferred {
             if !d.refuses {
-                rung_timings.push(RungTiming { id: format!("(advisory-skip)/{}/{}", d.rule, d.cause), wall_ms: 0.0 });
+                rung_timings.push(RungTiming { id: format!("(advisory-skip)/{}/{}", d.rule, d.cause), wall_ms: 0.0, read_bytes: 0 });
             }
         }
         // A listed collective protection that could not decide (`hooks.refuse_on_cannot_decide`) refused the call: it is
@@ -842,13 +836,9 @@ impl ProductionRuleHost {
         if friction.writes() || after.iter().any(|e| crate::settle::friction::owns(e) || crate::settle::intent::owns(e)) {
             friction.seat = self.friction_seat(call);
         }
-        // 4.2. Reasoned Fable pass (gen3 6fb0688a6854): commit the friction row synchronously under lock before
-        //      allowing the spawn, failing closed on write error or if a concurrent spawn took the last slot.
         if matches!(judgment.verdict, Verdict::Allow { .. }) {
             self.commit_fable_reasoned_pass(call, &mut judgment, &mut after, friction.seat.as_deref(), deadline);
         }
-        // 4.3. Write any `hubcost_trap` wrapper script before returning `updatedInput.command` so the harness
-        //      never races `bash <script> ...` against post-send settlement (gen3 policy.rs:2725-2736).
         if matches!(judgment.verdict, Verdict::Allow { .. }) {
             for effect in after.iter().filter(|e| e.op == "hubcost_trap") {
                 crate::effects::sinks::write_hubcost_trap(effect, self.config.effects_config.script_mode)
@@ -866,10 +856,6 @@ impl ProductionRuleHost {
         match event {
             Event::UserPromptSubmit => {
                 let prompt = call.payload().get("prompt").and_then(Value::as_str).unwrap_or("");
-                // A background result gets no dynamic prose (gen3 whisper::is_bg_result), but a claimed interrupt note
-                // (rest, freeze, escape: fleetd-seats notes.rs) is said exactly once: its consume_note already rides this
-                // answer, so clearing its line would eat it unsaid (main 0d465c559f: a rest reads on the next prompt,
-                // a harness task check-in included).
                 if crate::settle::prompt::bg_result(prompt) {
                     if matches!(judgment.verdict, Verdict::Allow { .. }) && !after.iter().any(|e| e.op == "consume_note") {
                         judgment.notes.clear();
@@ -879,16 +865,30 @@ impl ProductionRuleHost {
                 }
                 // The lanes' sample rides the answer to its settlement, which writes the prompt's ledgers.
                 let rendered = self.enrich_user_prompt_submit(call, &mut judgment)?;
+                self.mood_ask_short(&mut judgment, rendered.seat.as_deref());
+                if let Some(past) = rendered.posture_over_budget {
+                    after.extend(crate::hooktext::over_budget_effect(
+                        "away",
+                        past,
+                        crate::hooktext::POSTURE_LINE_KEY,
+                    ));
+                }
                 after.extend(rendered.effect());
+                // `end_of_turn.hints`: the Stop's one line rides this prompt as a note, spent by its settlement.
+                if matches!(judgment.verdict, Verdict::Allow { .. }) {
+                    crate::settle::endturn::deliver(
+                        &self.config.global_dir,
+                        &self.config.settings,
+                        call.payload(),
+                        &mut judgment.notes,
+                        &mut after,
+                    );
+                }
             }
             Event::SubagentStart => {
                 self.enrich_subagent_start(call, &mut judgment)?;
             }
             Event::PreCompact | Event::PostCompact => {
-                // gen3 compactend.run: the resume record and, for a power-compact seat, the summarizer's steering hint and
-                // the manifest its settlement writes (crate::powercompact).
-                // One proved binding for the capture and the fold alike: a caller whose key proves another session
-                // captures nothing (crate::powercompact::caller_seat).
                 let environ = call.peer_environ().unwrap_or(&self.config.environ);
                 let session = call.payload().get("session_id").and_then(Value::as_str).unwrap_or("");
                 if let crate::powercompact::CallerSeat::Seat(seat) =
@@ -902,10 +902,6 @@ impl ProductionRuleHost {
                         seat.as_deref(),
                         event == Event::PostCompact,
                     );
-                    // gen3 7f8a0dd6fa2a: a native precompact publishes its rules restore before it answers, so a
-                    // start that gets no answer prints it at once rather than whatever the last publish left. The
-                    // settle's publish stays as the queued writer, generation-ordered so an older one cannot land
-                    // over this; a bound root that cannot take the file leaves the settle's retry, never the answer.
                     if let Some(effect) = capture.as_mut() {
                         let (power, folded) = {
                             let cap = effect.args.get("capture").and_then(Value::as_object);
@@ -916,12 +912,6 @@ impl ProductionRuleHost {
                         };
                         if power {
                             if let Some(root) = self.config.fallback_root.get() {
-                                // gen3 f07eab246ed8: the project's rules restore is read BEFORE the pointer is
-                                // written, so a start that gets no answer prints fresh rules, never a stale file.
-                                // A lane this host cannot read takes gen3's no-front arm (gen5 has no Python front,
-                                // crate::deferral): the pointer carries the recovery line alone. The restore and its
-                                // generation ride the capture to the settle's queued publish, which writes the same
-                                // file generation-ordered behind this one.
                                 let generation = crate::powercompact::fallback::rules_generation();
                                 let rules = self.lane.rules_restore(call.payload()).unwrap_or_default();
                                 if let Some(cap) = effect.args.get_mut("capture").and_then(Value::as_object_mut) {
@@ -939,11 +929,6 @@ impl ProductionRuleHost {
                     }
                     judgment.notes.extend(hint);
                     after.extend(capture);
-                    // gen3 compactend.py:210-221: a `fleet seat model` switch deferred to this boundary is applied now, when a
-                    // shrink costs no unprecomputed compaction (fleetd_seats::duty::model::apply_pending). It runs off the
-                    // answer path on its own thread: the switch waits for the seat's turn end and reads Claude Code's
-                    // confirmation dialog, which the harness cannot draw while it waits on this hook. So its line is not
-                    // printed into this answer as gen3's was; a switch that cannot be typed stays pending for the next one.
                     let sidechain = call.payload().get("agent_id").and_then(Value::as_str).is_some_and(|a| !a.trim().is_empty());
                     if let (Event::PostCompact, Some(seat), Some(root), false) =
                         (event, seat.clone(), self.config.fallback_root.get().cloned(), sidechain)
@@ -976,13 +961,63 @@ impl ProductionRuleHost {
                     }
                 }
             }
+            // THE DELEGATE MARK (crate::chatdelivery::mark_delegate): a delegate's chat read, ack, search or wait marks the
+            // session it runs as, written here so the mark is on disk before an admitted PreToolUse answer leaves.
+            Event::PreToolUse | Event::PostToolUse => {
+                if event == Event::PreToolUse && matches!(judgment.verdict, Verdict::Allow { .. }) && !judgment.notes.is_empty() {
+                    let acts: Vec<String> = self.config.settings.get(SEND_ACTS).and_then(Value::as_array)
+                        .map(|a| a.iter().filter_map(Value::as_str).map(str::to_owned).collect()).unwrap_or_default();
+                    if let Some(line) = scalars.command.as_deref().and_then(|c| send_line(&acts, c)) {
+                        judgment.notes.push(line);
+                    }
+                }
+                if event == Event::PostToolUse || matches!(judgment.verdict, Verdict::Allow { .. }) {
+                    crate::chatdelivery::mark_delegate(&self.call_chat_dir(environ), &self.config.global_dir, payload, environ);
+                }
+                // `edit_check.*`: an edit tool's call records (session, path) for the off-clock checker. The
+                // observation is here, not in settlement, because the check must run under the caller's
+                // environment — which only the chain holds.
+                if event == Event::PostToolUse && matches!(judgment.verdict, Verdict::Allow { .. }) {
+                    crate::editcheck::observe(&self.config.global_dir, &self.config.settings, environ, call.payload());
+                }
+            }
+            Event::Stop => {
+                if matches!(judgment.verdict, Verdict::Allow { .. }) {
+                    let seat = self.call_seat(call);
+                    let now = UtcTimestamp::now().map_or(0, |t| t.unix_parts().0);
+                    if let Some(reason) = crate::away_ending::stop_ending(
+                        &self.config.global_dir,
+                        &self.config.settings,
+                        environ,
+                        call.payload(),
+                        seat.as_deref(),
+                        now,
+                    ) {
+                        judgment.verdict = Verdict::Refuse { reason };
+                    }
+                }
+            }
             Event::SessionStart
-            | Event::PreToolUse
-            | Event::Stop
-            | Event::PostToolUse
             | Event::PostToolUseFailure
             | Event::SessionEnd
             | Event::StopFailure => {}
+        }
+
+        // `edit_check.*` findings ride the soonest answer that can carry notes — the context events whose render
+        // puts judgment.notes into additionalContext. A Stop's answer renders none, so a turn-end finding surfaces
+        // on the next prompt's first context event instead of being spent unseen.
+        if matches!(judgment.verdict, Verdict::Allow { .. })
+            && matches!(
+                event,
+                Event::PreToolUse
+                    | Event::PostToolUse
+                    | Event::PostToolUseFailure
+                    | Event::SubagentStart
+                    | Event::SessionStart
+                    | Event::UserPromptSubmit
+            )
+        {
+            crate::editcheck::deliver(&self.config.global_dir, call.payload(), &mut judgment.notes, &mut after);
         }
 
         Ok(Ok(EvaluatedCall {
@@ -996,11 +1031,7 @@ impl ProductionRuleHost {
         }))
     }
 
-    /// The call's settle packs ([`SETTLE_PACKS`]) run through the bound host with the call's own facts (the caller's
-    /// environment names the seat, the payload its main-chain transcript). As gen3's `saiddone::stop_effects`: an
-    /// abstaining pack hands on its declared effects; one that could not decide, answered otherwise or did not run leaves
-    /// one breadcrumb (`swallow_log`) and nothing else, and the call is answered as if it had not run. The packs read the
-    /// call's fact host `facts`, built from `facts_call` here only when the chain built none.
+    /// The call's settle packs ([`SETTLE_PACKS`]) run through the bound host with the call's own facts (the caller's environment names the seat, the payload its main-chain transcript).
     fn settle_packs(&self, call: &Call, facts: &mut Option<Box<dyn FactHost>>) -> Vec<ValidatedEffect> {
         let (Some(hosted), Some(manifest)) = (self.hosted.as_ref(), self.manifest.as_ref()) else {
             return Vec::new();
@@ -1056,8 +1087,6 @@ impl ProductionRuleHost {
         self.call_seat(call).filter(|n| crate::settle::friction::token(n))
     }
 
-    /// An unsigned caller's seat, as gen3 compactend reads it (`rungs._seat.of`): the chat roster's binding of its session,
-    /// the environment's declaration, or its session record. A signed caller's is its proved binding, never this.
     fn compact_seat(&self, call: &Call, environ: &BTreeMap<String, String>) -> Option<String> {
         let session = call.payload().get("session_id").and_then(Value::as_str).filter(|s| !s.is_empty());
         let chat_dir = crate::facts::call_chat_dir(
@@ -1145,7 +1174,7 @@ impl ProductionRuleHost {
                 let answers = checked.answers().to_vec();
                 let timings = raw_timings
                     .into_iter()
-                    .map(|(id, wall_ms)| RungTiming { id, wall_ms })
+                    .map(|(id, wall_ms, read_bytes)| RungTiming { id, wall_ms, read_bytes })
                     .collect();
                 Ok((answers, timings))
             }
@@ -1225,6 +1254,22 @@ impl ProductionRuleHost {
         if blocks { (None, Some(refused)) } else { (Some(format!("{FENCE_HEAD} {refused}")), None) }
     }
 
+    fn mood_ask_short(&self, judgment: &mut Judgment, seat: Option<&str>) {
+        let Some(seat) = seat else { return };
+        let Some(list) = self.config.settings.get("mood.ask_short_seats").and_then(Value::as_array) else { return };
+        let name = seat.to_lowercase();
+        let on = list.iter().filter_map(Value::as_str).any(|w| !w.is_empty() && name.contains(&w.to_lowercase()));
+        if !on {
+            return;
+        }
+        for note in judgment.notes.iter_mut() {
+            let Some(rest) = note.strip_prefix("MOOD: last check-in: ") else { continue };
+            // Keep the `said` clause (through its first ". "), replace the long tail with the short form.
+            let said = rest.split_once(". ").map(|(head, _)| head).unwrap_or(rest);
+            *note = format!("MOOD: last check-in: {said}. `fleet seat mood set <word> --rating 1-5` — try happy, ok or stuck.");
+        }
+    }
+
     fn enrich_user_prompt_submit(
         &self,
         call: &Call,
@@ -1285,6 +1330,7 @@ impl ProductionRuleHost {
                     posture_budget,
                 );
                 rendered.posture_ending = ending.memo;
+                rendered.posture_over_budget = ending.over_budget;
                 if let Some(lane) = ending.block {
                     rendered.posture = lane.len();
                     judgment.notes.push(lane);
@@ -1296,93 +1342,179 @@ impl ProductionRuleHost {
         let reflex_budget = self.config.setting_usize("inject.reflex_budget", 840);
         let posture_budget = self.config.setting_usize("inject.posture_budget", 640);
         let state_budget = self.config.setting_usize("inject.state_budget", 400);
-        let pinned_cfg = self.effective_pinned_config();
+        let mut pinned_cfg = self.effective_pinned_config();
         let jit_budget = self.config.setting_usize("inject.jit_budget", 3200);
         let inject_cfg = &self.config.inject_config;
+        let environ = call.peer_environ().unwrap_or(&self.config.environ);
+        let session = call.payload().get("session_id").and_then(Value::as_str);
+        let session_str = session.unwrap_or("");
+        let home = self.config.environ.get("HOME").map(String::as_str);
+        let seen_dir = crate::settle::inject_seen_dir(&self.config.global_dir, &self.config.settings, home);
+        let lean = crate::inject_format::lean_keeps(&self.config.settings, environ, home);
+        let keep = |kind: &str| lean.as_ref().is_none_or(|k| k.contains(kind));
+        let prompt_budget_raw = crate::inject_format::prompt_budget(&self.config.settings);
+        let prompt_budget = if prompt_budget_raw > 0
+            && !(pinned_cfg.pinned_budget > crate::pinned::DEFAULT_PINNED_BUDGET && prompt_budget_raw == 2400)
+        {
+            prompt_budget_raw
+        } else {
+            0
+        };
 
-        // 1. Whole-or-nothing pinned lane delivery (including uncharged omitted-rules alarm).
         let mut pinned_block: Option<(String, String)> = None;
-        if let Some(lane) = self.lane.build_pinned_lane(project.as_deref()) {
-            let admitted = pinned_admission(&lane, &[], &pinned_cfg)
-                .map_err(|e| EvaluationError::Failed(format!("pinned admission: {e}")))?;
-            rendered.fired.extend(
-                admitted
+        let mut pinned_in_context = false;
+        if keep("store") {
+            if let Some(mut lane) = self.lane.build_pinned_lane(project.as_deref()) {
+                if prompt_budget > 0 {
+                    crate::pinned::order_by_prompt(&mut lane.always, prompt);
+                    pinned_cfg.pinned_budget = crate::inject_format::prompt_pinned_budget(
+                        &self.config.settings,
+                        prompt_budget,
+                        pinned_cfg.pinned_budget,
+                    );
+                }
+                let mut admitted = pinned_admission(&lane, &[], &pinned_cfg)
+                    .map_err(|e| EvaluationError::Failed(format!("pinned admission: {e}")))?;
+                if prompt_budget > 0 {
+                    admitted.by_prompt = true;
+                }
+                let delivered_ids: Vec<String> = admitted
                     .plan
                     .iter()
                     .filter(|item| {
                         item.delivered && matches!(item.kind, PlanKind::Entry | PlanKind::GateEarned | PlanKind::Gate)
                     })
-                    .filter_map(|item| item.typed_id.clone()),
-            );
-            let lines = render_pinned(&admitted, &pinned_cfg);
-            if !lines.is_empty() {
-                let text = lines.join("\n");
-                let digest = fleetd_infra::crypto::sha256_hex(text.as_bytes())[..16].to_string();
-                pinned_block = Some((text, digest));
-            }
-        }
-
-        // 2. JIT lane: fleetd-store's scoped snapshot (one corpus, the ownership/scope fence, gen3's resolve_prompt
-        //    ranking), then the per-turn budget + loud-drop marker. A row another project owns neither ranks nor lands.
-        let mut jit_block: Option<String> = None;
-        if !prompt.trim().is_empty() {
-            if let (Some(store_dir), Some(now)) = (self.config.store_dir.as_deref(), UtcTimestamp::now()) {
-                let hits = fleetd_store::store_jit::resolve_prompt_scored_at(
-                    store_dir,
-                    prompt,
-                    project.as_deref(),
-                    now.as_unix_f64(),
-                    fleetd_store::store_jit::resolve_prompt_cap(store_dir),
-                );
-                if !hits.is_empty() {
-                    let mut text_by_id: BTreeMap<String, String> = BTreeMap::new();
-                    let jit_items: Vec<RankedItem> = hits
-                        .iter()
-                        .map(|(entry, _)| {
-                            let text = entry_text(entry);
-                            let bytes = text.len();
-                            text_by_id.insert(entry.id.clone(), text);
-                            RankedItem {
-                                lane: BudgetLane::Jit,
-                                id: entry.id.clone(),
-                                typed_id: format!("{}:{}", entry.entry_type, entry.id),
-                                bytes,
-                            }
-                        })
-                        .collect();
-                    let composed = compose_turn_budget(
-                        &[],
-                        &jit_items,
-                        &BTreeSet::new(),
-                        inject_cfg,
-                    );
-                    rendered.fired.extend(composed.kept.iter().map(|i| i.typed_id.clone()));
-                    rendered.withheld_budget.extend(
-                        composed
-                            .cut
-                            .iter()
-                            .filter(|c| c.why != "duplicate")
-                            .map(|c| match c.lane {
-                                BudgetLane::Reflex => crate::settle::firelog::reflex_id(&c.id),
-                                BudgetLane::Jit => c.typed_id.clone(),
-                            }),
-                    );
-                    let mut jit_lines: Vec<String> = composed
-                        .kept
-                        .into_iter()
-                        .filter_map(|i| text_by_id.remove(&i.id))
-                        .collect();
-                    if let Some(marker) = budget_marker(&composed.cut, inject_cfg) {
-                        jit_lines.push(marker);
+                    .filter_map(|item| item.typed_id.clone())
+                    .collect();
+                let lines = render_pinned(&admitted, &pinned_cfg);
+                if !lines.is_empty() {
+                    let text = lines.join("\n");
+                    let digest = crate::settle::prompt::pinned_digest(&text);
+                    let already_heard = self.pinned_once_per_context()
+                        && session
+                        .filter(|s| !s.is_empty())
+                        .is_some_and(|sid| {
+                            matches!(
+                                crate::settle::prompt::heard_pinned(&seen_dir, sid),
+                                Ok(Some(ref prior)) if prior == &digest
+                            )
+                        });
+                    if already_heard {
+                        pinned_in_context = true;
+                        rendered.in_context = rendered.in_context.saturating_add(delivered_ids.len());
+                    } else {
+                        rendered.fired.extend(delivered_ids);
+                        pinned_block = Some((text, digest));
                     }
-                    jit_block = crate::prompt_lanes::join_within_budget(&jit_lines, jit_budget);
                 }
             }
         }
 
-        // Shared inject.max_bytes cap over pinned + JIT (gen3 37f01cec984a / 09118b40d33c / c0b7983045b6):
-        // protected pinned entries are never truncated, and withholding clears pinned_block so neither
-        // seen-state nor ledger claims delivery.
+        let mut jit_block: Option<String> = None;
+        if keep("store") && !prompt.trim().is_empty() {
+            if let (Some(store_dir), Some(now)) = (self.config.store_dir.as_deref(), UtcTimestamp::now()) {
+                let store_wall = crate::heldwall::step_wall(
+                    &self.config.settings,
+                    crate::heldwall::STORE_WALL_KEY,
+                    500,
+                    call.deadline(),
+                );
+                let store_dir_owned = store_dir.to_path_buf();
+                let prompt_owned = prompt.to_string();
+                let proj_owned = project.clone();
+                let now_f64 = now.as_unix_f64();
+                let (_, fresh_hits) = crate::heldwall::store_step().run(session_str, store_wall, move || {
+                    fleetd_store::store_jit::resolve_prompt_scored_at(
+                        &store_dir_owned,
+                        &prompt_owned,
+                        proj_owned.as_deref(),
+                        now_f64,
+                        fleetd_store::store_jit::resolve_prompt_cap(&store_dir_owned),
+                    )
+                });
+                let mut hits = crate::heldwall::store_step().take_carried(session_str).unwrap_or_default();
+                let carried_ids: BTreeSet<(String, String)> = hits
+                    .iter()
+                    .map(|(e, _)| (e.entry_type.clone(), e.id.clone()))
+                    .collect();
+                if let Some(fresh) = fresh_hits {
+                    for pair in fresh {
+                        if !carried_ids.contains(&(pair.0.entry_type.clone(), pair.0.id.clone())) {
+                            hits.push(pair);
+                        }
+                    }
+                }
+                if !hits.is_empty() {
+                    let prior_jit = session
+                        .map(|sid| crate::settle::prompt::seen_jit(&seen_dir, sid))
+                        .unwrap_or_default();
+                    let mut text_by_id: BTreeMap<String, String> = BTreeMap::new();
+                    let mut meta_by_id: BTreeMap<String, (String, f64, String)> = BTreeMap::new();
+                    let mut jit_items: Vec<RankedItem> = Vec::new();
+                    for (entry, score) in &hits {
+                        let typed_id = format!("{}:{}", entry.entry_type, entry.id);
+                        let fp = crate::inject_format::entry_content_fp(entry);
+                        let prior = prior_jit.get(&typed_id);
+                        let prior_score = prior.map(|(s, _)| *s);
+                        let prior_fp = prior.and_then(|(_, f)| f.as_deref());
+                        if crate::inject_format::is_cooled(&self.config.settings, prior_score, prior_fp, *score, &fp) {
+                            rendered.withheld_cooled.push(typed_id);
+                            continue;
+                        }
+                        let already_in_context = prior_score.is_some()
+                            && prior_fp.is_some_and(|f| f == fp.as_str());
+                        let text = crate::inject_format::render_jit_entry(
+                            entry,
+                            &self.config.settings,
+                            already_in_context,
+                        );
+                        let bytes = text.len();
+                        text_by_id.insert(entry.id.clone(), text);
+                        meta_by_id.insert(entry.id.clone(), (typed_id.clone(), *score, fp));
+                        jit_items.push(RankedItem {
+                            lane: BudgetLane::Jit,
+                            id: entry.id.clone(),
+                            typed_id,
+                            bytes,
+                        });
+                    }
+                    if !jit_items.is_empty() {
+                        let composed = compose_turn_budget(
+                            &[],
+                            &jit_items,
+                            &BTreeSet::new(),
+                            inject_cfg,
+                        );
+                        for item in &composed.kept {
+                            rendered.fired.push(item.typed_id.clone());
+                            if let Some(meta) = meta_by_id.remove(&item.id) {
+                                rendered.jit_delivered.push(meta);
+                            }
+                        }
+                        rendered.withheld_budget.extend(
+                            composed
+                                .cut
+                                .iter()
+                                .filter(|c| c.why != "duplicate")
+                                .map(|c| match c.lane {
+                                    BudgetLane::Reflex => crate::settle::firelog::reflex_id(&c.id),
+                                    BudgetLane::Jit => c.typed_id.clone(),
+                                }),
+                        );
+                        let mut jit_lines: Vec<String> = composed
+                            .kept
+                            .into_iter()
+                            .filter_map(|i| text_by_id.remove(&i.id))
+                            .collect();
+                        if let Some(marker) = budget_marker(&composed.cut, inject_cfg) {
+                            jit_lines.push(marker);
+                        }
+                        jit_block = crate::prompt_lanes::join_within_budget(&jit_lines, jit_budget);
+                    }
+                }
+            }
+        }
+
         if inject_enabled {
             if let Some((ref p, _)) = pinned_block {
                 if p.len() >= max_bytes {
@@ -1396,74 +1528,177 @@ impl ProductionRuleHost {
             }
         }
 
-        // 3. Reflex, owner posture, and bones state pulse lanes (`gap-prompt-lanes-every-harness`).
+        // 3. Reflex, owner posture (plus ghost-tip pilot), and bones state pulse lanes (`gap-prompt-lanes-every-harness`).
         let arrival_kind = crate::prompt_lanes::classify_prompt_arrival(call.payload(), prompt);
-        let reflex_block = crate::prompt_lanes::reflex_lane_for_arrival(
-            &self.config.global_dir,
-            project.as_deref(),
-            prompt,
-            Some(arrival_kind),
-            reflex_budget,
-        );
-        let chat_dir = call
-            .peer_environ()
-            .and_then(|e| e.get("FLEET_CHAT_DIR"))
+        let mut reflex_block = if keep("reflex") {
+            crate::prompt_lanes::reflex_lane_for_arrival(
+                &self.config.global_dir,
+                project.as_deref(),
+                prompt,
+                Some(arrival_kind),
+                reflex_budget,
+            )
+        } else {
+            None
+        };
+        let chat_dir = environ
+            .get("FLEET_CHAT_DIR")
             .filter(|s| !s.is_empty())
             .map(PathBuf::from)
             .or_else(|| self.config.chat.as_ref().map(|s| s.0.chat_dir().to_path_buf()));
-        let posture_block = crate::prompt_lanes::posture_lane(
-            &self.config.global_dir,
-            chat_dir.as_deref(),
-            posture_budget,
-        );
-        // The posture line once per change: this prompt's own record says whether he wrote it, and the session's seen
-        // file says what its context last heard; the memo rides the answer to the settlement that writes that file.
-        let session = call.payload().get("session_id").and_then(Value::as_str);
-        let ending = crate::prompt_lanes::ending_lane(
-            &self.config.global_dir,
-            &self.config.settings,
-            call.peer_environ().unwrap_or(&self.config.environ),
-            rendered.seat.as_deref(),
-            session,
-            || {
-                use crate::settle::owner_provenance::{hook_prompt, HookPrompt};
-                match hook_prompt(call.payload(), prompt, &self.config.global_dir, &self.config.settings) {
-                    HookPrompt::Owner => crate::prompt_lanes::Arrival::Present,
-                    HookPrompt::Unwritten => crate::prompt_lanes::Arrival::Pending,
-                    HookPrompt::Other => crate::prompt_lanes::Arrival::Passive,
+        let posture_block = if keep("posture") {
+            let notice_block = crate::prompt_lanes::posture_lane(
+                &self.config.global_dir,
+                chat_dir.as_deref(),
+                posture_budget,
+            );
+            let mut resolved_arrival: Option<crate::prompt_lanes::Arrival> = None;
+            let ending = crate::prompt_lanes::ending_lane(
+                &self.config.global_dir,
+                &self.config.settings,
+                environ,
+                rendered.seat.as_deref(),
+                session,
+                || {
+                    use crate::settle::owner_provenance::{hook_prompt, HookPrompt};
+                    let a = match hook_prompt(call.payload(), prompt, &self.config.global_dir, &self.config.settings) {
+                        HookPrompt::Owner => crate::prompt_lanes::Arrival::Present,
+                        HookPrompt::Unwritten => crate::prompt_lanes::Arrival::Pending,
+                        HookPrompt::Other => crate::prompt_lanes::Arrival::Passive,
+                    };
+                    resolved_arrival = Some(a);
+                    a
+                },
+                || crate::settle::prompt::heard_ending(&seen_dir, session_str),
+                notice_block.as_ref().map_or(posture_budget, |p| posture_budget.saturating_sub(p.len() + 1)),
+            );
+            rendered.posture_ending = ending.memo;
+            rendered.posture_over_budget = ending.over_budget;
+            let mut parts: Vec<String> = Vec::new();
+            if let Some(p) = notice_block { parts.push(p); }
+            if let Some(e) = ending.block { parts.push(e); }
+            if crate::ghosttip::enabled(&self.config.settings, rendered.seat.as_deref()) {
+                let passive = resolved_arrival.unwrap_or_else(|| {
+                    use crate::settle::owner_provenance::{hook_prompt, HookPrompt};
+                    match hook_prompt(call.payload(), prompt, &self.config.global_dir, &self.config.settings) {
+                        HookPrompt::Owner => crate::prompt_lanes::Arrival::Present,
+                        HookPrompt::Unwritten => crate::prompt_lanes::Arrival::Pending,
+                        HookPrompt::Other => crate::prompt_lanes::Arrival::Passive,
+                    }
+                }) == crate::prompt_lanes::Arrival::Passive;
+                let flag_dir = chat_dir.clone().unwrap_or_else(|| self.config.global_dir.join("chat"));
+                let away_now = matches!(
+                    fleetd_chat::owneraway::read(&flag_dir),
+                    fleetd_chat::owneraway::Flag::Away { .. }
+                );
+                let now_f64 = UtcTimestamp::now().map(UtcTimestamp::as_unix_f64).unwrap_or(0.0);
+                let (tip_line, tip_after) = crate::ghosttip::turn_line(
+                    &self.config.global_dir,
+                    &self.config.state_root,
+                    home,
+                    &self.config.settings,
+                    rendered.seat.as_deref(),
+                    session,
+                    call.payload(),
+                    passive,
+                    away_now,
+                    now_f64,
+                    None,
+                );
+                rendered.ghost_tip = tip_after;
+                if let Some(line) = tip_line {
+                    parts.push(line);
                 }
-            },
-            || {
-                let home = self.config.environ.get("HOME").map(String::as_str);
-                let seen_dir = crate::settle::inject_seen_dir(&self.config.global_dir, &self.config.settings, home);
-                crate::settle::prompt::heard_ending(&seen_dir, session.unwrap_or_default())
-            },
-            // Both posture blocks share a budget, including the newline between them.
-            posture_block.as_ref().map_or(posture_budget, |p| posture_budget.saturating_sub(p.len() + 1)),
-        );
-        rendered.posture_ending = ending.memo;
-        let ending_block = ending.block;
-        let posture_block = match (posture_block, ending_block) {
-            (Some(p), Some(e)) => Some(format!("{p}\n{e}")),
-            (p, e) => p.or(e),
+            }
+            crate::prompt_lanes::join_within_budget(&parts, posture_budget)
+        } else {
+            None
         };
         let lanes_active = inject_enabled
             || pinned_block.is_some()
+            || pinned_in_context
             || reflex_block.is_some()
             || posture_block.is_some()
             || jit_block.is_some();
-        // What the prompting seat started or sent that waits on it counts into the state line's obligations (facts/owed_by.rs).
-        let owed = match (rendered.seat.as_deref(), state_budget > 0) {
-            (Some(seat), true) => {
-                let environ = call.peer_environ().unwrap_or(&self.config.environ);
-                let chat_dir = self.call_chat_dir(environ);
-                let now = UtcTimestamp::now().map(UtcTimestamp::as_unix_f64).unwrap_or(0.0);
-                crate::facts::owed_by::count_for_state(&self.config.global_dir, &chat_dir, &self.config.settings, environ, seat, now)
-            }
-            _ => 0,
+        let mut state_block = if keep("state") && state_budget > 0 {
+            let state_wall = crate::heldwall::step_wall(
+                &self.config.settings,
+                crate::heldwall::STATE_WALL_KEY,
+                250,
+                call.deadline(),
+            );
+            let global_owned = self.config.global_dir.clone();
+            let chat_owned = self.call_chat_dir(environ);
+            let settings_owned = self.config.settings.clone();
+            let environ_owned = environ.clone();
+            let seat_owned = rendered.seat.clone();
+            let transcript_owned = call.payload().get("transcript_path").and_then(Value::as_str).map(str::to_string);
+            let now_f64 = UtcTimestamp::now().map(UtcTimestamp::as_unix_f64).unwrap_or(0.0);
+            let (answered, got) = crate::heldwall::state_step().run(session_str, state_wall, move || {
+                let owed = match seat_owned.as_deref() {
+                    Some(seat) => crate::facts::owed_by::count_for_state(
+                        &global_owned,
+                        &chat_owned,
+                        &settings_owned,
+                        &environ_owned,
+                        seat,
+                        now_f64,
+                    ),
+                    None => 0,
+                };
+                let fill = crate::prompt_lanes::fill_clause(
+                    &global_owned,
+                    &settings_owned,
+                    seat_owned.as_deref(),
+                    transcript_owned.as_deref(),
+                );
+                crate::prompt_lanes::state_lane_with_fill(
+                    &global_owned,
+                    state_budget,
+                    lanes_active,
+                    owed,
+                    fill.as_deref(),
+                )
+            });
+            let carried = crate::heldwall::state_step().take_carried(session_str).flatten();
+            if answered { got.flatten() } else { carried }
+        } else {
+            None
         };
-        let state_block =
-            crate::prompt_lanes::state_lane(&self.config.global_dir, state_budget, lanes_active, owed);
+
+        // Bound non-pinned arrival lanes (`jit`, `reflex`, `state`) by `inject.prompt_budget - pinned_bytes`
+        // and the seat's own `inject.window_cap_ladder` tier when resolved (posture stays outside prompt_budget).
+        let pinned_bytes = pinned_block.as_ref().map_or(0, |(p, _)| p.len());
+        let seat_win = crate::inject_format::seat_window_tokens(
+            &self.config.global_dir,
+            &self.config.settings,
+            environ,
+            rendered.seat.as_deref(),
+        );
+        let mut arrival_limit: Option<usize> = seat_win.map(|w| {
+            crate::inject_format::window_cap(&self.config.settings, Some(w), usize::MAX)
+        });
+        if prompt_budget > 0 {
+            let rem = prompt_budget.saturating_sub(pinned_bytes);
+            arrival_limit = Some(arrival_limit.map_or(rem, |c| c.min(rem)));
+        }
+        if let Some(limit) = arrival_limit {
+            let mut used = 0usize;
+            for slot in [&mut state_block, &mut reflex_block, &mut jit_block] {
+                if let Some(text) = slot.as_ref() {
+                    let room = limit.saturating_sub(used);
+                    if text.len() <= room {
+                        used += text.len();
+                    } else if room == 0 {
+                        *slot = None;
+                    } else {
+                        let cut = crate::prompt_lanes::join_within_budget(std::slice::from_ref(text), room);
+                        used += cut.as_ref().map_or(0, String::len);
+                        *slot = cut;
+                    }
+                }
+            }
+        }
 
         if let Some((lane, digest)) = pinned_block {
             rendered.pinned = lane.len();
@@ -1489,9 +1724,6 @@ impl ProductionRuleHost {
         Ok(rendered)
     }
 
-    /// Gate per-turn prompt enrichment (AGENTS.md + gen3 `prompt.py`, `promptshape.py`, `moments.py`, `seat_identity.py`):
-    /// local `<32B` seats, subagent/sidechain stamps, background results, and non-peer machine envelopes get zero prose;
-    /// peer chat wakes and subagent handbacks receive dynamic prose only when `inject.enabled` is true.
     fn is_sub32b_or_stamped_machine(&self, call: &Call) -> bool {
         let model = call
             .harness_words()
@@ -1532,21 +1764,18 @@ impl ProductionRuleHost {
         true
     }
 
-    /// Resolve a seat's declared project from its register record when a prompt carries no cwd
-    /// (gen3 1d9c736fd9df). Only named resident state folders are consulted; an unread record or
-    /// invalid seat name is `None`, never a guess.
     fn seat_project(&self, seat: &str) -> Option<String> {
         let mut roots: Vec<PathBuf> = Vec::with_capacity(3);
         if let Some(fb) = self.config.fallback_root.get() {
             roots.push(fb.clone());
         }
-        let gen5_state = self.config.global_dir.join("fleetd-front");
-        if !roots.iter().any(|r| r == &gen5_state) {
-            roots.push(gen5_state);
+        let current_state = self.config.global_dir.join("fleetd-front");
+        if !roots.iter().any(|r| r == &current_state) {
+            roots.push(current_state);
         }
-        let gen3_state = self.config.global_dir.join("fleetd");
-        if !roots.iter().any(|r| r == &gen3_state) {
-            roots.push(gen3_state);
+        let prior_state = self.config.global_dir.join("fleetd");
+        if !roots.iter().any(|r| r == &prior_state) {
+            roots.push(prior_state);
         }
         let refs: Vec<&std::path::Path> = roots.iter().map(PathBuf::as_path).collect();
         crate::pinnedlane::seat_project_in(&refs, seat)
@@ -1569,11 +1798,6 @@ impl ProductionRuleHost {
         pinned_cfg
     }
 
-    /// The project the fleet's own checkout resolves to (gen3 16d735e536 `saguide.own_projects`): `land.meter.repo`, else
-    /// `keeper_lag.repo`, else the running release's `home_repo`, through the registry's own match law. The floor
-    /// (`InjectConfig::own_projects`, "dev") names the hub's dev tree, while the fleet's own checkout registers as its own
-    /// project (`fleet-gen5`), so a reviewer spawned there missed the fence. None on any trouble: the fence stays at its
-    /// floor and never widens to another project's.
     fn own_checkout_project(&self, settings: &BTreeMap<String, Value>) -> Option<String> {
         let named = ["land.meter.repo", "keeper_lag.repo"]
             .into_iter()
@@ -1599,6 +1823,7 @@ impl ProductionRuleHost {
             return Ok(());
         }
         let mut inject_cfg = self.config.inject_config.clone().with_settings(&|key| settings.get(key).cloned());
+        inject_cfg.subagent_helper_lines = self.config.subagent_helper_lines.clone();
         inject_cfg.pinned = self.effective_pinned_config();
         if let Some(own) = self.own_checkout_project(&settings) {
             if !inject_cfg.own_projects.contains(&own) {
@@ -1645,8 +1870,6 @@ impl ProductionRuleHost {
         Ok(())
     }
 
-    /// Render the whole pinned lane for an `agy:PreInvocation` wake (gen3 51f01fb836a8), using the same admission
-    /// and renderer as `enrich_user_prompt_submit`.
     pub(crate) fn render_agy_wake_pinned(&self, cwd: Option<&str>) -> Result<Option<WakePinned>, String> {
         let project = cwd.and_then(|c| self.lane.project_for_cwd(c));
         let Some(lane) = self.lane.build_pinned_lane(project.as_deref()) else {
@@ -1663,8 +1886,6 @@ impl ProductionRuleHost {
         Ok(Some((lines.join("\n"), admitted, candidates, project)))
     }
 
-    /// Synchronously verify and commit any `fable-spawn` `friction_record` effect under a file lock before the spawn
-    /// is allowed (gen3 6fb0688a6854 unwritten-pass refusal + atomic concurrent slot claim).
     fn commit_fable_reasoned_pass(
         &self,
         call: &Call,
@@ -1700,15 +1921,6 @@ impl ProductionRuleHost {
         if crate::settle::friction::try_append_effect(&self.config.global_dir, &effect, seat, now).is_err() {
             fail(unwritten());
         }
-    }
-}
-
-/// The line a JIT hit delivers: its gloss, else its statement.
-fn entry_text(entry: &StoreEntry) -> String {
-    if entry.gloss.trim().is_empty() {
-        entry.statement.clone()
-    } else {
-        entry.gloss.clone()
     }
 }
 
@@ -1762,7 +1974,10 @@ fn load_rules_dir(
             .and_then(|s| s.to_str())
             .ok_or_else(|| format!("invalid rule filename: {}", path.display()))?;
         let id = stem.replace('_', "-");
-        let bytes = fs::read(&path).map_err(|e| format!("read rule {}: {e}", path.display()))?;
+        let target = fleetd_infra::fs::shared_target(&path)
+            .map_err(|e| format!("read rule {}: {e}", path.display()))?;
+        let bytes = fleetd_infra::fs::read_regular(&target)
+            .map_err(|e| format!("read rule {}: {e}", path.display()))?;
         pinned_rules.push(PinnedRule {
             id,
             digest: content_digest(&bytes),
@@ -1785,6 +2000,7 @@ fn load_rules_dir(
         lane: Some(Arc::clone(lane)),
         fallback_root: Arc::clone(&config.fallback_root),
         tasks: Arc::clone(&config.tasks),
+        git_bin: config.git_bin.clone(),
     };
     let provider = Arc::new(move |call: &Call| -> Box<dyn FactHost> { Box::new(base.host_for(call)) });
 
@@ -1801,12 +2017,24 @@ fn load_rules_dir(
     Ok(Some((hosted, manifest, tracker)))
 }
 
-/// A background result reads no rung's note (step 5 clears them, d08b876792), so no rung that said one marks it said: mood-ask's
-/// `mood_ask_mark`, refocus's and quote-check's `mark_scope_note`, beacon-stopped's `set_state` stay unwritten and the seat's
-/// next prompt that can carry the note says it. Trimmed before the batch is committed, so every effect keeps its batch index.
-/// 12-12: 17 of 49 mood asks were marked on a `<task-notification>` the seat never read, so it went unasked another 8 hours
-/// (gen3 said rung notes on every prompt, policy.rs `parts.extend(verdict.notes)`). A claimed interrupt note keeps every note
-/// (step 5), so then nothing is unsaid.
+const SEND_ACTS: &str = "hooks.send_acts";
+
+pub(crate) fn send_line(acts: &[String], command: &str) -> Option<String> {
+    let words: Vec<&str> = command
+        .split(|c: char| c.is_whitespace() || matches!(c, ';' | '&' | '|' | '(' | ')' | '`'))
+        .filter(|w| !w.is_empty())
+        .map(|w| w.rsplit('/').next().unwrap_or(w))
+        .collect();
+    let act = acts.iter().find(|act| {
+        let want: Vec<&str> = act.split_whitespace().collect();
+        !want.is_empty() && words.windows(want.len()).any(|w| w == want.as_slice())
+    })?;
+    Some(format!(
+        "[fleet sent] the note above stopped nothing: this `{act}` row IS SENT as written (unless fleet's own answer to it refuses it). Do not send it again. If the note shows it wrong, send ONE new row that says what it corrects."
+    ))
+}
+
+/// `mood_ask_mark`, refocus's and quote-check's `mark_scope_note`, beacon-stopped's `set_state` stay unwritten and the seat's next prompt that can carry the note says it.
 fn unsaid_on_background(call: &Call, answers: &mut [RuleAnswer]) {
     let prompt = call.payload().get("prompt").and_then(Value::as_str).unwrap_or("");
     if !crate::settle::prompt::bg_result(prompt) || answers.iter().any(|a| a.effects.iter().any(|e| e.op == "consume_note")) {
@@ -1817,17 +2045,17 @@ fn unsaid_on_background(call: &Call, answers: &mut [RuleAnswer]) {
     }
 }
 
-/// The Stop reads the guard's outcome adds (gen3 stopguard.rs `eval_hosted_stop_rule`): a Stop it let end read its phase
-/// (null: no drain); one it refused records whether each held check's short form was taught, and `reply` when the
-/// reply resolve held (its latch effect is emitted exactly then).
 fn stop_outcome_reads(rec: &crate::settle::stopreads::ReadsRec, answers: &[RuleAnswer]) {
     let Some(answer) = answers.iter().find(|a| a.id == "stop-clean") else { return };
     match &answer.verdict {
         RuleVerdict::Abstain | RuleVerdict::Note { .. } => rec.raw("phase", Value::Null),
-        RuleVerdict::Refuse { .. } => {
+        RuleVerdict::Refuse { reason, .. } => {
             for kind in ["inbox", "beacon"] {
                 if rec.held(kind) {
-                    rec.flag(&format!("taught.{kind}"), false);
+                    rec.flag(
+                        &format!("taught.{kind}"),
+                        reason.contains(&format!("fleet store get hook:{kind}")),
+                    );
                 }
             }
             if answer.effects.iter().any(|e| e.op == "stopreply_latch") {
@@ -1881,22 +2109,10 @@ fn parse_descriptor_on(desc: &Descriptor) -> Vec<OwnedOn> {
     out
 }
 
-/// The settle packs a call dispatches explicitly once its answer lets it end, never rungs of the chain: (rule, event, where
-/// its fault is filed, the one effect op it hands on). gen3 policy.rs:2312-2320 runs said-done for a Stop that lets the turn
-/// end (`saiddone::stop_effects`).
+/// The settle packs a call dispatches explicitly once its answer lets it end, never rungs of the chain: (rule, event, where its fault is filed, the one effect op it hands on).
 const SETTLE_PACKS: &[(&str, Event, &str, &str)] =
     &[("said-done", Event::Stop, crate::settle::saiddone::WHERE, crate::settle::saiddone::RECORD)];
 
-/// The chain a call runs when the configuration names none: the resolved `judge.rungs` (gen3 rungs/mod.rs `decide_chain`
-/// over `rung_names`: the catalog's 32, a culture's `adds` after them, an override's whole list), in its order, each name
-/// a loaded rung (judge.py: a name with no rung passes through). The loaded rules are what is available, never what is
-/// enrolled: before 12-04 every loaded rule ran, so a front with `mood_ask.ts` on disk asked for a mood gen3's plain list
-/// never runs (fleet-codex's installed replay job_7c265719b2046146dbde3ecc: 198 bytes said where gen3 said nothing).
-/// Three rungs run beside the list, never through it: `speaker-line` first (gen3 policy.rs:1265 runs it on every prompt
-/// apart from `decide`, its line ahead of the rungs' notes), `width-note` after the list (gen3 `_whisper._state_line`'s
-/// width clauses over duty 10's `width.notes` fact, silent when unwired or no clause), and `state-claim` last (gap row
-/// blackbox/06-hooks-rulehost/gap-state-claim-check.json, a gen5 rung gen3's list cannot name; `state_claim.enabled` is
-/// its switch), then `hub-load-guard`, `spawn-wip` and `gen3-fence` (gen5-only rules, each off by its own settings). A settle pack (said_done.ts) has no selection descriptor, so it is never a rung here.
 fn resolved_chain(settings: &BTreeMap<String, Value>, descriptors: &[OwnedSelectionDescriptor]) -> Vec<String> {
     let listed = settings
         .get(JUDGE_RUNGS_KEY)
@@ -1924,21 +2140,17 @@ pub fn is_listed_rung(id: &str) -> bool {
         && !SETTLE_PACKS.iter().any(|(rule, ..)| *rule == id)
 }
 
-/// The setting naming the chain's rungs, in order (gen3 fleetd/defaults.d/hooks.json).
 pub const JUDGE_RUNGS_KEY: &str = "judge.rungs";
-const AFTER_THE_LIST: [&str; 5] = [WIDTH_NOTE, STATE_CLAIM, HUB_LOAD_GUARD, SPAWN_WIP, GEN3_FENCE];
+const AFTER_THE_LIST: [&str; 7] = [WIDTH_NOTE, STATE_CLAIM, HUB_LOAD_GUARD, SPAWN_WIP, PRIOR_FENCE, IMAGE_READ, POST_GUARD];
 const SPEAKER_LINE: &str = "speaker-line";
 const WIDTH_NOTE: &str = "width-note";
 const STATE_CLAIM: &str = "state-claim";
 const HUB_LOAD_GUARD: &str = "hub-load-guard";
-/// Work-in-progress admission at the spawn door (rules/spawn_wip.ts, owner 12-09): gen5-only, so beside the list.
 const SPAWN_WIP: &str = "spawn-wip";
-/// gen3's release door fenced from gen5 (rules/gen3_fence.ts, meld row 0c633c01): gen5-only, so beside the list.
-const GEN3_FENCE: &str = "gen3-fence";
+const PRIOR_FENCE: &str = "prior-fence";
+const IMAGE_READ: &str = "image-read";
+const POST_GUARD: &str = "post-guard";
 
-// ---------------------------------------------------------------------------
-// Whole-hook composition (mirroring `hosted.rs` & Gen3 `rungs/mod.rs`)
-// ---------------------------------------------------------------------------
 
 fn normalized_tool_for(event: Event, payload: &Object) -> Option<&str> {
     let explicit = payload
@@ -1977,7 +2189,8 @@ fn check_max_command_chars(scalars: &Scalars, limit: usize) -> Option<String> {
 
 /// Helper to load `PinnedEntry` rows from a JSON file if present (used by tests & config loaders).
 pub fn load_pinned_entries_from_file(path: &Path) -> Result<Vec<PinnedEntry>, String> {
-    let bytes = fs::read(path).map_err(|e| format!("read pinned file {}: {e}", path.display()))?;
+    let bytes = fleetd_infra::fs::read_regular(path)
+        .map_err(|e| format!("read pinned file {}: {e}", path.display()))?;
     json::decode::<Vec<PinnedEntry>>(&bytes)
         .map_err(|e| format!("decode pinned file {}: {e}", path.display()))
 }
@@ -1993,5 +2206,37 @@ impl ProductionRuleHost {
         let mut out = self.door_store.census();
         out.push(self.lane.census());
         out
+    }
+}
+
+#[cfg(test)]
+mod failopen_wave4_tests {
+    use super::*;
+    use std::os::unix::fs::symlink;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static SEQ: AtomicU64 = AtomicU64::new(1);
+
+    fn scratch_dir(label: &str) -> PathBuf {
+        let n = SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("failopen-w4-chains-{label}-{}-{n}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn load_pinned_entries_refuses_symlink() {
+        let dir = scratch_dir("pinned-sym");
+        let decoy = dir.join("decoy.json");
+        fs::write(&decoy, serde_json::to_vec(&serde_json::json!([])).unwrap()).unwrap();
+        let link = dir.join("pinned.json");
+        symlink(&decoy, &link).unwrap();
+
+        assert!(
+            load_pinned_entries_from_file(&link).is_err(),
+            "load_pinned_entries_from_file must refuse symlinked pinned file"
+        );
+        let _ = fs::remove_dir_all(&dir);
     }
 }

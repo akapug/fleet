@@ -88,7 +88,6 @@ export interface ShellCommand {
   readonly piped_from: number | null;
 }
 
-/** The host's one reading of the call's command text (fleetd/hooks/shellread.py `read`, the Rust port's answer). */
 export interface ShellRead {
   readonly commands: readonly ShellCommand[];
   /** [program, text] of each body in a language the reader leaves alone. */
@@ -101,10 +100,6 @@ export interface ShellRead {
   readonly assigned: readonly ShellReadWord[];
   /** How many `while` and `until` loops it read. */
   readonly loops: number;
-  /** Each `for`, `while` and `until` loop it read: `commands[first..end]` run once per time round (a `while`'s condition
-   *  with its body, a `for`'s body past `do`, and the substitutions inside them); `items` is a `for`'s list past `in`,
-   *  null for a `while`/`until` or a `for` that names no list. An `xargs` that starts its command once per input item
-   *  (-I, -n 1, -L 1) is a loop of kind `xargs` over that one command. gen5-only (hub_cost.loop_burst). */
   readonly loop_bodies: readonly { readonly kind: "for" | "while" | "until" | "xargs"; readonly items: readonly ShellReadWord[] | null; readonly first: number; readonly end: number }[];
   /** The reader flattened control flow around a cd, so no command's cwd can grant project-scoped authority. */
   readonly cwd_unsettled: boolean;
@@ -128,9 +123,7 @@ export interface PathStat {
  * written to the call's fact log. A rule may ask only the facts its descriptor lists: any other ask throws, and the
  * rule's answer is `cannot_decide` whatever it then returns.
  */
-/**
- * EVERY FACT A RULE MAY ASK FOR, AND WHAT IT ANSWERS (11-25, contract extension 2).
- *
+/*
  * This was three hardcoded overloads, so a rung whose read was not `setting`, `path.stat` or
  * `shell.parse` could not be hosted at all — the type checker refused the call and no amount of
  * declaring the fact helped. That closed the door on most of the 46 rungs, whose reads are git, pane
@@ -140,7 +133,7 @@ export interface PathStat {
  * without a reader is a type-check pass and a runtime refusal, which is the right way round: the rule
  * compiles, the host decides. Adding a name is additive — the unknown-name refusal below still bites,
  * so a typo is still a compile error rather than a silent `undefined`.
- */
+*/
 /** One path `git.path_log` read: the path under the worktree top, and its commits newest first. */
 export interface PathLogRow {
   readonly path: string;
@@ -162,6 +155,11 @@ export interface FactTable {
   "path.read": {
     args: [path: string | { readonly path: string; readonly lossy: boolean }];
     answer: { readonly text: string; readonly bytes?: number } | { readonly error: string };
+  };
+  /** Stream lowercase hex SHA-256 of one regular file (up to 2 GiB), or `{error}` when unreadable/non-regular/too_large. */
+  "path.sha256": {
+    args: [path: string];
+    answer: { readonly sha256: string } | { readonly error: string };
   };
   /** `len(os.listdir(path))`, or null when listdir raises. */
   "path.entries": { args: [path: string]; answer: number | null };
@@ -221,8 +219,6 @@ export interface FactTable {
   /** `_git.remote_slugs(at)`: `{remote name: "owner/repo"}` from the `remote "<name>"` sections of the config governing
    * `at` whose `url` a GitHub slug parses; null when there is no git directory there or the config will not read. */
   "git.remote_slugs": { args: [dir: string]; answer: RemoteSlugs | null };
-  /** Where a push from `dir` goes, read from every config file git reads and never from git (gen5-only: to
-   *  `git.remote_slugs` an unknown remote and one that lives elsewhere look the same). */
   "git.push_to": { args: [GitPushAsk]; answer: GitPushTo };
   /** `public_push._public_known(environ)`: `judge.public_repos` merged with the fab keeper's visibility cache at
    * `<fab home>/_global/.state/<judge.visibility_cache>`, whose fab home is the one the CALLER's environment resolves
@@ -283,8 +279,6 @@ export interface FactTable {
    * push url, and the commits of its live refs this clone holds. `ok` false when any of that did not read cleanly; when only
    * the live refs did not answer, `commits` are the target's tracking refs, if its one fetch url is that push url. */
   "git.published_tips": { args: [{ readonly at: string; readonly target: string | null; readonly seconds: number }]; answer: PublishedTips };
-  /** seat_attribution `_other_remote_tips`: the live branch and tag commits of every other configured remote this clone
-   * holds, sorted; [] when none read. */
   "git.other_remote_tips": {
     args: [{ readonly at: string; readonly target: string | null; readonly destination: string | null; readonly seconds: number }];
     answer: readonly string[];
@@ -361,12 +355,6 @@ export interface FactTable {
    *  ids rendered, so a later effect binds/teaches against what was actually read. `teach` is present (true) when the
    *  long header is owed (`hooktext.teach`), `bind` when Python binds the seat's session; the reader writes neither. */
   "directives.prompt_lines": { args: []; answer: { readonly text: string; readonly ids: readonly string[]; readonly teach?: boolean; readonly bind?: boolean } };
-  /** `compaction.refocus_turn(payload)`: the refocus line when due (`""` otherwise), the exact prior `turn_count`,
-   *  and `goal_digest` (`null` when none). `write` is the pending counter update when this prompt is counted
-   *  (`expect` is the count just read, `value` is what gets stored, `0` when due). `cursor` is the updated warm
-   *  `refocus_goal.json` cursor when due. Resolves both harness `/goal` and task-ledger fallback natively
-   *  (gen3 5268199cce74); the line ends with `refocus.question`, and it never answers `due` (an unreadable ledger is
-   *  no line). */
   "refocus.turn": {
     args: [];
     answer: {
@@ -395,12 +383,15 @@ export interface FactTable {
    *  task reads every row. A `last_say` of more than 256 characters comes with each run of blanks as one space, ending
    *  after its first 256 non-blank characters: stop-quiet reads it collapsed and cut to 80, alike for the whole line. */
   "lane.rows": { args: []; answer: readonly LaneRow[] | null };
-  /** One lane's dirty count and `git status` lines, read now (`LaneLedger.dirty_of`). */
-  "lane.dirty": { args: [agent: string]; answer: { readonly dirty: number; readonly dirty_files: readonly string[] | null } };
+  /** One lane's dirty count and `git status` lines, read now (`LaneLedger.dirty_of`). Pass `{ agent, fresh_clean: true }` to never trust a cached clean snapshot. */
+  "lane.dirty": { args: [agent: string | { readonly agent: string; readonly fresh_clean?: boolean }]; answer: { readonly dirty: number; readonly dirty_files: readonly string[] | null } };
   /** Stop-hook context and chat/beacon/held/arm checks supplied by the host for hosted Stop rules. */
   "stop.context": { args: []; answer: StopContext };
   "chat.inbox": { args: []; answer: StopCheck<EffectTable["inbox_latch"]> };
   "chat.beacon": { args: []; answer: StopCheck<EffectTable["beacon_latch"]> };
+  /** A seat's open mood ask (asked, unanswered past the `mood.ask_every_s` grace) holds its Stop once per ask epoch;
+   *  the latch carries the epoch it held for so a re-stop passes (fleetd-hooks lane_stop.rs `read_stop_mood`). */
+  "stop.mood": { args: []; answer: StopCheck<EffectTable["mood_latch"]> };
   "stop.held": { args: []; answer: StopCheck };
   "stop.away": { args: []; answer: StopCheck };
   "stop.reply": { args: []; answer: StopCheck };
@@ -410,15 +401,11 @@ export interface FactTable {
   "stop.reply_data": { args: []; answer: StopReplyData };
   "stop.sensor": { args: []; answer: StopCheck };
   "stop.paused": { args: []; answer: StopCheck };
-  /**
+  /*
    * `transcript_read._inside(word, cwd, roots)`: is this word a path inside one of the call's transcript homes? The host
    * does the filesystem part (`_roots()` globs `door.hook_homes` and each codex home, and `os.path.realpath` resolves
    * both sides); the rule owns everything else. `cwd` is the command's own directory, or null.
-   *
-   * NOT a fact the host answers yet: it is a STUB (RULES.md, "Stubs until a fact exists"), answered from the case in
-   * tests/parity/rulehost_fixtures.py. The facts lane gives it a Rust reader (`home.paths`, `config.homes` and the glob
-   * are what it needs) before the rule is routed live.
-   */
+  */
   "transcript.inside": { args: [text: string, cwd: string | null]; answer: boolean };
   "transcript.model": {
     args: [{ readonly path: string; readonly scan_bytes: number }];
@@ -461,7 +448,6 @@ export interface FactTable {
     args: [{ readonly read: string; readonly subject: string; readonly object: string | null; readonly paths?: readonly string[] }];
     answer: StateRead;
   };
-  /** `angles.named(text)`: the angles one ANGLES answer names, in `angles.ANGLES` order (fleetd/hooks/angles.py). */
   "angles.named": { args: [text: string]; answer: readonly string[] };
   /** Bounded builder-brief advice for declared comma-separated crates; never an admission result. */
   "lane.prior_art": { args: [crates: string]; answer: string };
@@ -472,8 +458,6 @@ export interface FactTable {
    * record's own fields, `family_word`: the canonical model-family word the seat-naming canon resolves for it
    * (`seats.name_families`), absent when none resolves. */
   "seat.record": { args: [seat: string]; answer: Json };
-  /** `seatwho.seat_record(seat)` as `fleetd/capacity.py` published it beside the seat's capacity reading, under the same
-   * freshness (rust/crates/fleetd-rulehost/src/capacity_note_facts.rs); a publication without it does not read. */
   "capacity.seat_record": { args: [seat: string]; answer: Json };
   /** The role names a seat may be addressed by: the selected culture's role catalog (`spawn_budget.ROLES`), in the
    * catalog's order, [] when it carries none. `{not_moved}` for a culture installed in the fleet home, which the host does
@@ -557,8 +541,6 @@ export interface FactTable {
    * `family_lanes` and `seats_room.seats` rows of `name`, `project`, `family`, `family_word`, `room`, `live`.
    * The full board exceeds the fact's 64 KiB cap; `capacity.line` uses the rendered wall instead of the pools. */
   "capacity.read": { args: [seat: string]; answer: Json };
-  /** `width.notes(seat)`: the seat's own width clauses for this turn (fleetd/bones/width.py `notes`), its reading posted as a
-   *  `seat.width` event (duty 10, rust/crates/fleetd-planner/src/width.rs). */
   "width.notes": { args: [seat: string]; answer: readonly string[] };
   /** `capacity.line(reading, spawning=True)`: the one capacity-and-pace line. */
   "capacity.line": { args: [reading: Json]; answer: string };
@@ -585,10 +567,6 @@ export interface FactTable {
   "clock.owner_tomorrow": { args: []; answer: string };
   /** The call's `time.time()`, in epoch seconds. */
   "clock.time": { args: []; answer: number };
-  /** said-done's turn (`fleetd/hooks/promises.py` `turn`, structure only): the transcript tail's newest Claude Code turn as
-   * `{prompt_id, prompt, parts, results}`, each tool_use part's `input` as ordered `[key, value]` pairs; an agy transcript
-   * as `{agy: rows}`, its records from the newest USER_INPUT on; null when no turn opens in the tail
-   * (rust/crates/fleetd-hooks/src/facts/saiddone.rs). Only what said-done judges a promise against, unless `whole`. */
   "saiddone.turn": { args: [{ readonly path: string; readonly scan_bytes: number; readonly whole?: boolean }]; answer: Json };
   /** `<fleet global>/.state/said-done/<seat>.json` as `pk.read_json(path, default={}) or {}` reads it. */
   "saiddone.state": { args: [seat: string]; answer: Json };
@@ -642,20 +620,16 @@ export interface FactTable {
   /** The complete transcript lines past the subagent echo's cursor (`saecho._sweep`) that may hold an owner text, or the
    *  reader's deferral when the cursor cannot be read. */
   "saecho.pending": { args: [chat_dir: string]; answer: { readonly lines: number } | { readonly not_moved: string } };
-  /**
-   * The hub-cost guard's resident state (`fleetd/hooks/hubcost.py`), which a rule cannot read for itself: the cost
-   * book, the call's trap plan. Each reader IS the Python function named beside it, which
-   * `fleetd/hooks/rules/ts/hub_cost.ts` also names beside the line it replaces.
-   *
+  /*
    * EVERY READER HERE IS A PURE READ. The guard's writes — the trap script, the pending row, the settle — are EFFECTS,
    * not reads (meld-1795669827, `rules/ts/hub_cost.ts` NOT HOSTABLE header). A rule can be deferred or retried, so work
    * performed while it evaluates happens before the verdict is known: a deferral leaves it done and a retry does it
    * twice. So no reader writes; `hubcost.trap` answers the call's trap PLAN (the prefix to run, and the script's text and
    * path) and writes nothing, and the three effect arms stay unported until the verdict `effects` contract lands.
-   *
+ *
    * NONE of these has a Rust reader yet: every one is a STUB-BACKED fact (GATE 6b). This rule may land on the fixture,
    * but its event must not be flipped live until each reads from Rust.
-   */
+  */
   /** `hubcost.on_the_hub(call.environ)`: whether this box is the hub the guard judges a call on, or `not_moved`
    * when `hub_compute.scope` or the node registry is absent/ambiguous. */
   "hubcost.env": { args: []; answer: { readonly on_the_hub: boolean } | { readonly not_moved: string } };
@@ -675,7 +649,6 @@ export interface FactTable {
           readonly reason: string | null;
           readonly scan_max_entries: Json;
           readonly glob_max_entries: Json;
-          /** Scans it could not bound, each [branch, reason]: noted and counted, never refused (owner 12-02). */
           readonly unsettled?: readonly (readonly [string, string])[];
         }
       | { readonly not_moved: string }
@@ -717,14 +690,7 @@ export interface FactTable {
   /** MainPID of each named systemd user unit (`{ [unit]: MainPID }`, positive integer PIDs only; inactive/unknown
    *  omitted). Asked lazily by `hub_cost` ONLY when a local command parses a ptrace/attach target PID. */
   "hubcost.unit_main_pids": { args: [units: readonly string[]]; answer: { readonly [unit: string]: number } };
-  /** The fleet release daemons among `pids` (`{ [pid]: unit }`): a pid whose `/proc/<pid>/exe` runs from the gen5
-   *  estate's releases dir (`release.gen5_follow.estate_root`) or is `fabd`, inside a systemd `.service`. Two /proc
-   *  reads per pid, no process. Asked lazily by `hub_cost` with the attach targets, before `hubcost.unit_main_pids`. */
   "hubcost.release_daemons": { args: [pids: readonly number[]]; answer: { readonly [pid: string]: string } };
-  /** Commands Python `-c`/heredoc bodies spawn (Gen3 e6b798a1af4c's `py_spawns.rs`, run natively on the
-   *  call's cached `shell.parse` read by `fleetd-infra::shell::py_spawns`): `commands` are `shell.read`-shaped
-   *  spawn commands and `deferred` lists the `shell.parse.scripts` indices whose bodies need the rule's own
-   *  parser. The bare array and `not_moved` answers are Gen3's fact contract, kept for parity replays. */
   "hubcost.script_spawns": {
     args: [];
     answer:
@@ -769,7 +735,6 @@ export interface OwedRaised {
   readonly text: string;
 }
 
-/** One conversation's entry as `fleetd/hooks/rungs/chat_delivery.py` `publish` writes it (that module's head). */
 export interface ChatDeliveryEntry {
   readonly v: number;
   readonly harness: string;
@@ -811,8 +776,6 @@ export interface OwedSnapshot {
   readonly ended: readonly (readonly [kind: string, id: string])[];
 }
 
-/** Typed per-session state record for `owed-asks`' ration (`fleetd/hooks/rungs/owed_asks.py` `_TOLD`):
- *  seat -> source -> times its UNKNOWN line was told this session. */
 export interface OwedToldState {
   readonly told: { readonly [seat: string]: { readonly [source: string]: number } };
 }
@@ -847,7 +810,6 @@ export type DoorSensorAdmit =
   | { readonly status: "ok"; readonly reading: string | null; readonly row: Json | null }
   | { readonly status: "not_moved"; readonly reason: string };
 
-/** Typed per-session state record for `angle-wait` (`fleetd/hooks/rungs/angle_wait.py` `_Session`). */
 export interface AngleWaitState {
   readonly seen: { readonly [angle: string]: number };
   readonly asked: { readonly [seat: string]: number };
@@ -857,7 +819,6 @@ export interface AngleWaitState {
   readonly started: { readonly [tool_use_id: string]: number };
 }
 
-/** One land in flight as `lane.land` answers it (the fields `stop_midland` reads of `land/inflight.py`'s record). */
 /** One lane `lanes.unlanded` names: not merged into its base. */
 export interface UnlandedLane {
   readonly lane: string;
@@ -982,7 +943,6 @@ export type StackRead = { readonly lowest: Json } | { readonly raised: string };
 /** What `subagent_cap.qualification` answers: the cap and its evidence, or the type and text of what it raised. */
 export type Qualification = { readonly cap: number | null; readonly evidence: Json } | { readonly raised: string; readonly text: string };
 
-/** One row of the lane ledger, the fields a rule reads of it (fleetd/hooks/laneledger.py). */
 export interface LaneRow {
   readonly agent: string;
   readonly label: Json;
@@ -1070,8 +1030,6 @@ export interface GitCall {
   readonly help: boolean;
   /** The words of a `git push`, or of the push in a `git subtree push`. */
   readonly push: { readonly flags: readonly string[]; readonly positional: readonly ShellWord[] } | null;
-  /** What its own `NAME=value` words and an `env` wrapper set; null for a value the shell has yet to settle. gen3's
-   *  recorded answers hold no such key. */
   readonly env?: { readonly [name: string]: string | null };
 }
 
@@ -1134,17 +1092,24 @@ export interface GitStashTop {
   readonly proven: boolean;
 }
 
+/** Newest verified owner decision-ledger ruling on `judge.outward_allowed` (`owner-decisions.jsonl`). */
+export type OutwardRuling =
+  | { readonly status: "none" }
+  | { readonly status: "unread"; readonly why: string }
+  | { readonly status: "reverted"; readonly card: string; readonly ts: string }
+  | { readonly status: "set"; readonly card: string; readonly ts: string; readonly words: readonly string[] };
+
 /** What `public.known` answers: the slugs the public-push rung treats as public (the setting's merged with the fab
  * keeper's visibility cache, as `_public_known` returns them). */
 export interface PublicKnown {
   readonly known: readonly string[];
   /** Listed, but without a current private answer. Unlike an unlisted slug, this cannot use the origin fallback. */
   readonly unknown?: readonly string[];
-  /** Why the visibility file, which is there, gave no list (it will not read, or holds another shape), so `known` is not
-   *  the whole of it; null when it read or there is none. gen3's recorded answers hold no such key. */
   readonly unread?: string | null;
-  /** The slugs the visibility file says are not public; gen3's recorded answers hold no such key. */
   readonly private?: readonly string[];
+  readonly outward_until?: string | null;
+  readonly outward_expired?: { readonly until: string; readonly words: readonly string[] } | null;
+  readonly outward_ruling?: OutwardRuling;
 }
 
 /** What `git.remote_slugs` answers: one `owner/repo` for each remote whose url a GitHub slug parses. */
@@ -1177,8 +1142,6 @@ export interface GitPushTo {
   readonly untold: string | null;
 }
 
-/** One row of the claims ledger `.claims.json` (`fabd/workclaims.py`, `fleetd/workread._claims_decode`): the holder, its
- * session and lease, the fence generation, and the monotone/wall expiries the row reads live until. */
 export interface ClaimRow {
   readonly holder: string;
   readonly session?: string | null;
@@ -1200,10 +1163,35 @@ export interface ClaimsState {
 /** The names in the table, as a union, so a rule can be held to the declared set. */
 export type FactName = keyof FactTable;
 
+export type CompactShellWord = string | readonly [string, number];
+
+export interface CompactShellCommandObj {
+  readonly w: readonly CompactShellWord[];
+  readonly p?: string;
+  readonly o?: string;
+  readonly c?: string | null;
+  readonly cs?: readonly (string | null)[] | null;
+  readonly no?: CompactShellWord;
+  readonly s?: readonly [string, boolean];
+}
+
+export type CompactShellCommand = readonly CompactShellWord[] | CompactShellCommandObj;
+
+export interface CompactScriptShellRead {
+  readonly compact: true;
+  readonly base_cwd: string | null;
+  readonly unread: string | null;
+  readonly cwd_unsettled: boolean;
+  readonly commands: readonly CompactShellCommand[];
+}
+
 export interface Host {
   /** A nested script's commands without the duplicate argv tail or top-level binding and script tables. */
   fact(name: "shell.read", args: FactTable["shell.read"]["args"][0] & { readonly projection: "commands" }):
     Pick<ShellRead, "unread" | "cwd_unsettled"> & { readonly commands: readonly Omit<ShellCommand, "args">[] };
+  /** Compact nested-script projection for script inspection (plain literal words as strings, default fields omitted). */
+  fact(name: "shell.read", args: FactTable["shell.read"]["args"][0] & { readonly projection: "script" }):
+    CompactScriptShellRead;
   /** Ask for a declared fact. An undeclared name is a TYPE ERROR, not a runtime surprise. */
   fact<N extends FactName>(name: N, ...args: FactTable[N]["args"]): FactTable[N]["answer"];
 }
@@ -1215,10 +1203,9 @@ export interface MissingLine {
   readonly why?: string;
 }
 
-/**
- * What one rule answers: the Python judge's own result set (`fleetd/hooks/judge.py`), member for member.
- *
- *   refuse         `Refuse(why, name)`
+/*
+ *   refuse         `Refuse(why, name, cell)`: `cell` names the table cell that fired (a hub-cost refusal's
+ *                  cost-book or start-table key); the host records it on the friction row's `facts.cell`
  *   missing        `Missing(lines, also, switches, name)`: lines the brief lacks; the owner composes the refusal
  *   note           `Note(text)`
  *   prefix         `Prefix(text)`: runs ahead of the command, in the same shell
@@ -1227,9 +1214,9 @@ export interface MissingLine {
  *   cannot_decide  `CANT_TELL`
  *
  * Every kind but `cannot_decide` may carry `effects` (`EffectTable`): what the rung writes, in its order.
- */
+*/
 export type Verdict =
-  | { readonly kind: "refuse"; readonly reason: string; readonly name?: string; readonly effects?: readonly Effect[] }
+  | { readonly kind: "refuse"; readonly reason: string; readonly name?: string; readonly cell?: string; readonly effects?: readonly Effect[] }
   | {
       readonly kind: "missing";
       readonly lines: readonly MissingLine[];
@@ -1298,6 +1285,7 @@ export interface EffectTable {
   mood_ask_mark: { readonly state_dir: string; readonly seat: string; readonly now: Json };
   stoppaused_latch: { readonly path: string; readonly mark: string };
   beacon_latch: { readonly path: string; readonly state: string; readonly epoch: string };
+  mood_latch: { readonly path: string; readonly epoch: string };
   inbox_latch: { readonly path: string; readonly ids: readonly string[]; readonly seat: string; readonly session: string | null; readonly whole: Json };
   held_latch: { readonly path: string; readonly kept: readonly string[] };
   sensorgate_log: { readonly row: Json };
@@ -1306,9 +1294,6 @@ export interface EffectTable {
   /** SessionStart's join (`crate::sessionstart`): the enrolled seat joined through the front's seam, once the answer has
    * left; `request` is the ask the fact planned it with (`{runtime, room, room_source, cwd}`). */
   sessionstart_join: { readonly seat: string; readonly session: string; readonly request: Json };
-  /** SessionStart's context boundary (gen3 `sessionstart.boundary`): the start edge in counters.json, and for a source
-   * that does not keep its context the inject seen-state with its epoch marker, the taught texts and the steer latches.
-   * `resume` is opaque native custody evidence for the PreCompact record, or null. */
   sessionstart_boundary: { readonly session: string; readonly source: string | null; readonly pane: string | null; readonly epoch: Json; readonly resume: Json };
   keep_goal_cursor: { readonly session: string; readonly cursor: Json };
   consume_nag: { readonly session: string; readonly dev: number; readonly ino: number; readonly size: number; readonly mtime_ns: number };

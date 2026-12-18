@@ -1,5 +1,3 @@
-//! Gen5 Duty 7 (`fleetd-release`): release door, systemd units, follow/handover,
-//! post-flip canary, certified export, `fleet pieces` DAG, and `move_seat`.
 
 // Shipped code forbids unsafe; the unit tests deny it, so the memory teeth's counting allocator (fleetd-infra
 // tests/support/teeth.rs, `#[allow(unsafe_code)]` on its one impl) can be their allocator.
@@ -17,10 +15,10 @@ pub mod duty;
 pub mod export;
 pub mod export_pieces;
 pub mod follow;
-pub mod gen5follow;
-mod gen5follow_build;
-pub mod gen5land;
-pub mod gen5watch;
+pub mod release_follower;
+mod release_follower_build;
+pub mod release_follow_repin;
+pub mod release_follow_watch;
 mod gc_holds;
 pub mod pieces;
 pub mod nightly;
@@ -190,6 +188,8 @@ pub struct ReleaseSettings {
     pub estate_root: PathBuf,
     #[serde(default)]
     pub global_root: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fab_home: Option<PathBuf>,
     pub sha_hex_len: usize,
     pub door: door::DoorSettings,
     pub units: units::UnitsSettings,
@@ -217,6 +217,7 @@ impl Default for ReleaseSettings {
         Self {
             estate_root: PathBuf::from(Self::DEFAULT_ESTATE_ROOT),
             global_root: None,
+            fab_home: None,
             sha_hex_len: Self::DEFAULT_SHA_HEX_LEN,
             door: door::DoorSettings::default(),
             units: units::UnitsSettings::default(),
@@ -262,7 +263,6 @@ impl CommandOutput {
     }
 }
 
-/// The release door subcommands (porting `scripts/deploy.py` and `scripts/move_seat.py` behaviour).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum DoorCommand {
     Mint {
@@ -306,8 +306,6 @@ pub enum DoorCommand {
     Unpin {
         sha: String,
     },
-    /// Point `<estate>/front-seats/<seat>` at the gen5 `live` link or one gen5 release (gen3 `move_seat.py`).
-    /// An exact release sha only (gen5's, else this estate's own).
     SeatPin {
         seat: String,
         target: String,
@@ -556,8 +554,6 @@ static PEAK: teeth::PeakCounting = teeth::PeakCounting;
 
 #[cfg(test)]
 mod ledger_stream_tooth {
-    //! The 12-07 memory tooth: this reader over a 64 MiB ledger whose answer is small holds at most a quarter of the file
-    //! at once (the thread's heap high water, crate::teeth::PeakCounting); read whole, it held the file and more.
     use super::*;
     use crate::teeth::{peak, tooth_ledger, TOOTH_PEAK_MAX};
 

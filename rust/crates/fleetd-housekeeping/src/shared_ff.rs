@@ -1,5 +1,3 @@
-//! Gen5 Duty 13 port of Gen3 `fleetd/sharedff.py` stale `index.lock` healing (`5f82b2f1fa65`).
-//!
 //! `lock_holder` checks `/proc/<pid>/fd` links to prove whether any process holds an `index.lock`
 //! open before stale-lock recovery moves it aside into `.git/fleet-stale-locks/`.
 //!
@@ -19,8 +17,6 @@ pub const STALE_LOCK_KEY: &str = "shared_ff.stale_lock_s";
 pub const ASIDE_DIR: &str = "fleet-stale-locks";
 pub const RECORD_NAME: &str = "fleet-shared-ff.UNKNOWN.json";
 
-/// Why a process may hold the file at `path` open, else `None` (exact port of gen3 `sharedff.py:lock_holder`).
-///
 /// A lock's writer creates it, so it runs as the file's owner:
 /// - A process of that uid whose `fd` dir is also owned by that uid and cannot be listed may be
 ///   the holder, keeping the lock where it is.

@@ -1,17 +1,3 @@
-//! LAUNCH SMOKE OVER THE ESTATE LAYOUT (Fix-Class launch-path-untested-in-estate-layout, meta c2a0019e). On 12-14 tip
-//! 4173c0e82f shipped two launch-breakers no tooth saw, only a review did (5492f612a7): the seat guide opened the
-//! symlinked `~/.fleet/fleet-claude-home` as a parent with O_NOFOLLOW (ENOTDIR on 16 Claude-native seats), and the shipped
-//! `culture/plain` (no culture.json, no seat-guides/) refused every launch. Each had a narrow tooth; nothing started a seat
-//! of every family that renders config at launch in a home laid out like the hub's. This does, through the real door
-//! (`fleet seat start`, the start_seat path that resume, relaunch and the wall's wake share), with a pane host that only
-//! records the one start it is asked for.
-//!
-//! The fixture mirrors the hub as read on 12-14 (stat/readlink, read-only): `<fleet_home>/fleet-claude-home` is a symlink
-//! to `~/.config/orca/claude-profiles/<id>/home`, whose `CLAUDE.md` is a regular file and whose `skills` links
-//! `~/.claude/skills` (itself a link to `_global/skills-hub`); the codex proxy home `_global/seats/codex/claude` is a real
-//! folder whose `skills` links the hub; `vendor-devin-a` and `vendor-agy-a` are vendor-cli records with no `cli`
-//! field (`family` vendor-devin-a / gemini-agy, the CLI only in `agent_cmd`); the live culture is `arc` (seat-guides
-//! codex.md and devin.md only) and the core ships `plain` (rules.md only).
 
 use super::*;
 use crate::host::{Draft, HostError, Pane, PaneHost, Start};
@@ -71,7 +57,7 @@ fn stub_agent(path: &Path) {
 impl Estate {
     fn new(culture: &str) -> Self {
         static SEQ: AtomicU64 = AtomicU64::new(0);
-        let raw = std::env::temp_dir().join(format!("gen5-launch-smoke-{culture}-{}-{}", std::process::id(), SEQ.fetch_add(1, Ordering::Relaxed)));
+        let raw = std::env::temp_dir().join(format!("current-launch-smoke-{culture}-{}-{}", std::process::id(), SEQ.fetch_add(1, Ordering::Relaxed)));
         fs::DirBuilder::new().mode(0o700).create(&raw).unwrap();
         let user = fs::canonicalize(&raw).unwrap();
         let claude = user.join("claude");
@@ -241,12 +227,6 @@ fn seed_fills_an_existing_empty_lite_file_without_imports() {
     assert_eq!(fs::read_to_string(path).unwrap(), "header\nfeedback\n");
 }
 
-/// THE SEAT RULES SEED AT LAUNCH (gen2 fleet/seat_launch_assets.py `_seed_seat_rules` and `RULES_HEADER` :3640, setting
-/// `seat.rules_imports`; gen3's `plan_guide` rendered only the guide block and gen5 ported only that). Meta 12-14 08:51Z,
-/// gate 10: a proxy seat's home had no CLAUDE.md, so the seat loaded neither the owner's rules nor the feedback line until a
-/// hand copy. A launch into an empty home writes the seed (header, feedback line, each import) in its CLAUDE.md; a
-/// second launch writes nothing; a home with the seat's own lines keeps them and gains only what it lacks; a family the
-/// skip list names gets no import; and the owner's own `~/.claude`, the file the import points at, is never seeded.
 #[test]
 fn a_launch_seeds_the_seat_rules_file_once_and_keeps_the_seats_lines() {
     const IMPORT: &str = "@~/.claude/CLAUDE.md";
@@ -292,8 +272,6 @@ fn a_launch_seeds_the_seat_rules_file_once_and_keeps_the_seats_lines() {
     assert_eq!((md(&fresh), md(&kept)), (fresh_md, kept_md), "a second launch changes no byte");
     assert_eq!((stamp(&fresh), stamp(&kept)), before, "a second launch writes nothing");
 
-    // A family the skip list names (a small local model's window, gen2's lite profile) gets the header and the feedback line
-    // and no import.
     let s = Estate::new("arc");
     fs::write(s.global.join("settings.json"), json!({"fleet.culture": "arc", "seats.start_confirm_s": 0, "ram.work_tmp": "",
         "seat.rules_imports_skip_families": ["claude"]}).to_string()).unwrap();
@@ -308,10 +286,7 @@ fn a_launch_seeds_the_seat_rules_file_once_and_keeps_the_seats_lines() {
     assert_eq!(md(&skip), format!("{header}\n{feedback}\n"), "a skipped family is seeded without the import");
 }
 
-/// A START SAYS WHEN IT WILL STOP AT THE TRUST PAGE (task/13832; 12-15: a seat stopped at Claude Code's folder-trust page
-/// with no warning, the cursor on "No, exit"). `start` and `resume`, and their --dry-run, print the words `fleet seat rehome`
-/// says for the same reading (`home::start_trust`) when the home does not trust the folder. The start still happens and no
-/// trust is written; a folder the home trusts, and a vendor CLI's start, print nothing of it.
+/// A START SAYS WHEN IT WILL STOP AT THE TRUST PAGE.
 #[test]
 fn a_start_says_when_it_will_stop_at_the_folder_trust_page() {
     const SEAT: &str = "fleet-seats-expert";
@@ -613,18 +588,14 @@ fn spawn_with_executable_argv0_prints_then_reaches_the_pane_host() {
     assert!(e.profile.join("settings.json").is_file(), "a real spawn prepares the fixture home");
 }
 
-/// A HOOKLESS SEAT SPAWNED WITH NO KEY OF ITS OWN HAS NO WAY IN (a custody rule, read first): a harness that runs no
-/// fleet hook is reached only through its pane, and with no key of its own every fleet command in it is refused; a seat
-/// that goes looking for one can read another seat's private key (12-15). Spawn refuses before a home is written or a
-/// pane is placed, and names the seat_keys pass that makes the key (and when) - never a gen3 door gen5 does not carry.
-/// A seat with its own key spawns as today, and an empty `seats.key_dir` ("start seats with no key") is not an absent key.
+/// A HOOKLESS SEAT SPAWNED WITH NO KEY OF ITS OWN HAS NO WAY IN (a custody rule, read first): a harness that runs no fleet hook is reached only through its pane, and with no key of its own every fleet command in it is refused; a seat that goes looking for one can read another seat's private key.
 #[test]
 fn spawn_of_a_hookless_seat_with_no_key_refuses_before_launching_or_writing() {
     let e = Estate::new("arc");
     let before = tree(&e.user);
     let (rc, text) = e.words(&["seat", "spawn", "vendor-devin-a", "--no-first-turn"]);
     assert_eq!(rc, 1, "a hookless seat with no key of its own must be refused: {text}");
-    assert!(!text.contains("scripts/"), "the refusal names no dead gen3 door: {text}");
+    assert!(!text.contains("scripts/"), "the refusal names no dead prior door: {text}");
     let word = crate::duty::fleetd_word();
     assert!(text.contains(&format!("`{word} tick seat_keys --enrol-missing --apply`")),
         "the refusal names the pass that makes the key: {text}");
@@ -698,9 +669,6 @@ fn a_key_path_that_cannot_be_read_is_an_error_never_absent() {
     assert!(e.host.starts.lock().unwrap().is_empty(), "no pane was started: {text}");
 }
 
-/// AN AGY START TRUSTS ITS OWN WORKTREE, IN THE HOME ITS LAUNCH LINE NAMES (gen3 seathooks.py `for_vendor` :1102 called
-/// `ensure_agy_workspace` at every start's hooks half; the port c6c7c07c8f carried the function and no caller). 12-15: a seat
-/// started on a home that had not seen its worktree stopped at agy's "Do you trust the contents of this project?".
 #[test]
 fn an_agy_start_trusts_its_worktree_in_the_home_its_launch_line_names_and_only_there() {
     let rel = ".gemini/antigravity-cli/settings.json";

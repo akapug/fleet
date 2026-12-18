@@ -1,7 +1,3 @@
-//! Gen5 Duty 3 Slice 5: Node lifecycle (`node_lifecycle.py`), maintenance holds &
-//! co-holders (`node_maintenance.py`), power custody (`nodepower.py`), and outside
-//! demand tracking (`want.py`).
-//!
 //! All file state reads use `fleetd_infra::fs::read_regular` (no-follow, regular-file
 //! only, fail-closed on symlinks/FIFOs/corrupt data), all durable writes use
 //! `fleetd_infra::fs::replace_atomic`, and all state mutations coordinate through
@@ -54,9 +50,6 @@ fn unread_custody(detail: impl fmt::Display) -> WantError {
     WantError::UnreadCustody(format!("demand custody UNREAD (the reader FAILED, not a real hold): {detail}"))
 }
 
-// ===========================================================================
-// 1. Want Demand Tracking (fabd/want.py)
-// ===========================================================================
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum WantError { BadWant(String), UnreadCustody(String), Io(String) }
@@ -78,7 +71,6 @@ pub struct WantRecordResult { pub first: i64, pub waiting_s: i64 }
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct WantLiveResult { pub demands: Vec<WantEntry>, pub lapsed: Vec<String> }
 
-/// Exact byte-for-byte equivalent of gen3 `tr -c 'a-zA-Z0-9._-' '-'` on ASCII labels.
 pub fn sanitize_want_label(label: &str) -> String {
     label.chars().map(|c| if c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-') { c } else { '-' }).collect()
 }
@@ -258,9 +250,6 @@ pub fn wanted_cores_for_host(demand_dir: &Path, host: &str, now_s: i64, ttl_s: i
     Ok(live_wants(demand_dir, now_s, ttl_s, false)?.demands.into_iter().find(|e| e.label == target).map_or(0, |e| e.cores))
 }
 
-// ===========================================================================
-// 2. Power Custody (fabd/nodepower.py)
-// ===========================================================================
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -305,11 +294,7 @@ pub struct PowerBinding {
     pub custody: Option<Vec<String>>,
     #[serde(default)]
     pub ready: Option<Vec<String>>,
-    /// `power.wake`: the site's argv that powers the node on (the node is its last argument; exit 0 = the request was
-    /// taken). gen3 built this call itself from the inventory's BMC address and `node.bmc_pass_dir` (ipmitool one-time
-    /// boot device, then `chassis power on`, falling back to a WoL packet: fabd/executors.py `wake`/`boot_device`);
-    /// gen5 runs whatever the site names here, so a netboot box boots from the hub's PXE server through its own script
-    /// (docs/divergences-pending.md fab:wake-is-a-site-argv). A node without it is never woken by fabd.
+    /// `power.wake`: the site's argv that powers the node on (the node is its last argument; exit 0 = the request was taken).
     #[serde(default)]
     pub wake: Option<Vec<String>>,
     /// Optional site notification argv. Append `mark NODE` after intentional, confirmed OFF,
@@ -346,10 +331,6 @@ pub trait PowerTransport {
 const POWER_PROVIDER_MAX_BYTES: usize = 4 << 20;
 
 /// Real process provider runner with clean `PATH` + `LANG=C` environment and null stdin.
-///
-/// gen3 `Power.read` runs the provider under `timeout=ssh.timeout_s`: a provider that has
-/// not answered by then is UNKNOWN (refused), never waited on without end while a
-/// transition's admission hold stands.
 fn nonempty_argv(argv: Option<&[String]>) -> Option<&[String]> { argv.filter(|a| !a.is_empty() && a.iter().all(|w| !w.is_empty())) }
 
 pub fn run_provider_process(argv: &[String], node: &str, timeout_s: u64) -> Result<ProviderOutput, PowerUnsafe> {
@@ -436,9 +417,6 @@ impl<'a, T: PowerTransport> PowerCustody<'a, T> {
     }
 }
 
-// ===========================================================================
-// 3. Maintenance Holds & Co-Holders (fabd/node_maintenance.py)
-// ===========================================================================
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ExecutionCustody {
@@ -479,9 +457,6 @@ pub struct MaintMetadata {
     pub reason: String, pub holders: BTreeMap<String, MaintHolder>, pub asks: BTreeMap<String, MaintAsk>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub started: Option<i64>,
-    /// The `fab node drain|maintain` generation that set this hold (crate::node_drain), kept in the persisted record so
-    /// a fabd restart reloads a drain as a drain: 12-12 20:13Z dogfood, the hold row kept only gen3's reason and until,
-    /// and the drain came back as a plain hold (its holder's jobs placing again, its return NOT_A_DRAIN).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub drain: Option<MaintDrain>,
 }
@@ -554,8 +529,6 @@ pub fn is_partial_booking(row: &NodeHoldRow) -> bool { booked_cores(row).is_some
 pub fn hold_started<F: Fn(&ExecutionCustody) -> bool>(row: &NodeHoldRow, has_live_execution: F) -> bool {
     if row.reason.starts_with(POWER_HOLD_PREFIX) { return true; }
     if let Some(book_raw) = row.book.as_deref() {
-        // gen3: `bool(json.loads(book).get("started", 0))`; a book that is not a JSON
-        // object raises there and reads as started. Python truthiness, not a narrower cast.
         return match serde_json::from_str::<Value>(book_raw) {
             Ok(Value::Object(map)) => map.get("started").is_some_and(fleetd_infra::json::truthy),
             _ => true,
@@ -868,14 +841,37 @@ impl HoldStore {
     }
 }
 
-/// Where a `node-power:` transition hold lives. The daemon keeps it in the engine store's `node_holds`, the table
-/// dispatch reads, so the hold fences admission (gen3 `node_lifecycle.admission_held`, read inside the dispatch
-/// transaction): `crate::node_power::StoreHolds`. `HoldStore` is the standalone file store the library tests drive.
+/// A manual sleep may borrow a generation-bound drain. Keep the complete record in the
+/// persisted reason: the database does not retain arbitrary hold extras across restart.
+/// The generation must not appear as a top-level drain key while power owns the fence:
+/// that would admit a return canary during poweroff.
+pub(crate) fn carry_drain(token: &str, prior: &impl Serialize) -> Result<String, PowerUnsafe> {
+    let mut doc = power_doc(token);
+    if doc["mode"] != "sleep" {
+        return Err(held_refusal());
+    }
+    doc["prior_drain"] = serde_json::to_value(prior).map_err(|e| PowerUnsafe::new(e.to_string()))?;
+    Ok(format!("{POWER_HOLD_PREFIX}{doc}"))
+}
+
+fn power_doc(token: &str) -> Value {
+    token.strip_prefix(POWER_HOLD_PREFIX).and_then(|s| serde_json::from_str(s).ok()).unwrap_or(Value::Null)
+}
+
+pub(crate) fn prior_drain<T: serde::de::DeserializeOwned>(token: &str) -> Result<Option<T>, PowerUnsafe> {
+    power_doc(token).get("prior_drain").map(|v| serde_json::from_value(v.clone())
+        .map_err(|e| PowerUnsafe::new(format!("cannot restore drain: {e}")))).transpose()
+}
+
+pub(crate) fn held_refusal() -> PowerUnsafe {
+    PowerUnsafe::new("node is held; verify readiness with node.up before another transition")
+}
+
+/// Where a `node-power:` transition hold lives.
 pub trait PowerHolds {
-    /// A hold or booking in force on the node (gen3 `runner.holds()`): such a node is never put to sleep or woken.
     fn is_admission_held(&self, executor_id: &str, node_id: &str, now_s: i64) -> Result<bool, FabError>;
-    /// Take the node's transition hold unless something already holds it.
-    fn acquire_power_hold(&self, executor_id: &str, node_id: &str, token: &str, now_s: i64) -> Result<(), PowerUnsafe>;
+    /// Return the exact token installed, including any drain borrowed for manual sleep.
+    fn acquire_power_hold(&self, executor_id: &str, node_id: &str, token: &str, now_s: i64) -> Result<String, PowerUnsafe>;
     /// The node's hold is still exactly `token`.
     fn verify_power_hold(&self, executor_id: &str, node_id: &str, token: &str) -> Result<(), PowerUnsafe>;
     /// Release ONLY the hold matching `token`; false when another holds the node.
@@ -888,15 +884,18 @@ impl PowerHolds for HoldStore {
     fn is_admission_held(&self, executor_id: &str, node_id: &str, now_s: i64) -> Result<bool, FabError> { HoldStore::is_admission_held(self, executor_id, node_id, now_s) }
     fn hold_reason(&self, executor_id: &str, node_id: &str) -> Result<Option<String>, FabError> { Ok(self.get_hold(executor_id, node_id)?.map(|row| row.reason)) }
 
-    /// Atomically acquire a power transition hold if the node is not currently held.
-    fn acquire_power_hold(&self, executor_id: &str, node_id: &str, token: &str, now_s: i64) -> Result<(), PowerUnsafe> {
+    fn acquire_power_hold(&self, executor_id: &str, node_id: &str, token: &str, now_s: i64) -> Result<String, PowerUnsafe> {
         self.with_power_state(|state| {
             let key = hold_key(executor_id, node_id);
-            if state.holds.get(&key).is_some_and(|existing| existing.until > now_s) {
-                return Err(PowerUnsafe::new("node is held; verify readiness with node.up before another transition"));
-            }
-            state.holds.insert(key, unbooked_hold_row(executor_id, node_id, UNTIL_UP, token.to_owned()));
-            Ok(((), true))
+            let token = if let Some(row) = state.holds.get(&key).filter(|r| r.until > now_s) {
+                let drain = active_maint_doc(row, now_s).and_then(|m| m.drain).ok_or_else(held_refusal)?;
+                if row.book.is_some() || drain.gen.is_empty() || !matches!(drain.kind.as_str(), "drain" | "maintain") {
+                    return Err(held_refusal());
+                }
+                carry_drain(token, row)?
+            } else { token.to_owned() };
+            state.holds.insert(key, unbooked_hold_row(executor_id, node_id, UNTIL_UP, token.clone()));
+            Ok((token, true))
         })
     }
 
@@ -913,15 +912,16 @@ impl PowerHolds for HoldStore {
         self.with_power_state(|state| {
             let key = hold_key(executor_id, node_id);
             if !state.holds.get(&key).is_some_and(|r| r.reason == token) { return Ok((false, false)); }
-            state.holds.remove(&key);
+            if let Some(row) = prior_drain(token)? {
+                state.holds.insert(key, row);
+            } else {
+                state.holds.remove(&key);
+            }
             Ok((true, true))
         })
     }
 }
 
-// ===========================================================================
-// 4. Node Lifecycle State Machine & Autosleep (fabd/node_lifecycle.py)
-// ===========================================================================
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct NodeProbeSample { pub boot_id: String, pub online_cpus: u32, pub load: f64 }
@@ -943,7 +943,7 @@ pub fn validate_quiet(probe: &NodeProbeSample, autosleep_load_max: f64) -> Resul
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
-pub enum NodeLifecycleMode { Sleep, Down }
+pub enum NodeLifecycleMode { Sleep, AutoSleep, Down }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct NodeInventoryEntry {
@@ -957,7 +957,6 @@ pub struct NodeInventoryEntry {
     pub autowake_after_s: Option<f64>,
 }
 
-/// gen3's node power policy (fabd/defaults.json `service`), read from fabd.json's policy by `apply_policy_entry`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct NodeLifecyclePolicy {
     pub autosleep_enabled: bool, pub autosleep_principal: String, pub autosleep_load_max: f64,
@@ -977,9 +976,6 @@ impl Default for NodeLifecyclePolicy {
     }
 }
 
-/// One fabd.json policy entry onto `policy`: Ok(true) when the key is one of these, Ok(false) when it is not, Err when
-/// its value is not what gen3's policy admits (fabd/policy.py: a positive number of seconds, a boolean, a principal
-/// name, a list of distinct host names).
 pub fn apply_policy_entry(policy: &mut NodeLifecyclePolicy, key: &str, v: &Value) -> Result<bool, String> {
     let positive = |v: &Value| v.as_f64().filter(|f| f.is_finite() && *f > 0.0).ok_or_else(|| format!("policy.{key} must be a number above 0"));
     let whole = |v: &Value| v.as_u64().filter(|n| *n >= 1).ok_or_else(|| format!("policy.{key} must be a whole number 1 or more"));
@@ -1018,14 +1014,16 @@ fn maint_op_result(node_id: &str, token: String, already_holder: bool, until: i6
     MaintOpResult { ok: true, node: node_id.to_owned(), held: true, token: Some(token), already_holder: Some(already_holder), until: Some(until), authority: None, holders }
 }
 
-/// gen3's `Refusal("POWER_UNSAFE", str(exc))`: the code on the wire, the reason as its detail.
 pub fn power_unsafe(e: impl fmt::Display) -> FabError { FabError::new(crate::ErrorCode::PowerUnsafe, e.to_string()) }
 
 /// Verify no nonterminal jobs or outside `fab want` demands need `node`.
-fn check_work_waiting(executor_id: &str, node: &str, jobs: &[WorkCensusJob], demand_dir: &Path, now_s: i64, demand_ttl_s: i64) -> Result<(), PowerUnsafe> {
+fn check_work_waiting(executor_id: &str, node: &str, jobs: &[WorkCensusJob], demand_dir: &Path, now_s: i64, demand_ttl_s: i64, drained: bool) -> Result<(), PowerUnsafe> {
     for job in jobs.iter().filter(|j| !j.state.is_terminal()) {
         if !job.has_spec { return Err(PowerUnsafe::new("job specification custody UNKNOWN")); }
         let owner = job.executor_id.as_deref().ok_or_else(|| PowerUnsafe::new("job executor custody UNKNOWN"))?;
+        // A queued candidate cannot start through a drain. Never discount an assignment,
+        // an unknown job, an outside demand or work on a normally sleepable node.
+        if drained && job.state == JobState::Accepted && job.selected_node_id.is_none() { continue; }
         if owner == executor_id && (job.selected_node_id.as_deref() == Some(node) || job.candidate_nodes.iter().any(|c| c == node)) {
             return Err(PowerUnsafe::new(format!("work needs this node: {} ({:?})", job.job_id, job.state)));
         }
@@ -1096,9 +1094,9 @@ impl<'a> NodeLifecycleController<'a> {
         PowerCustody::new(host.power_binding(), Some(principal), self.policy.ssh_timeout_s, host)
     }
 
-    fn verify_quiet_on<H: LifecycleHost>(&self, host: &H, power: &PowerCustody<'_, H>, node: &str, now_s: i64, not_on_msg: &str) -> Result<(), PowerUnsafe> {
+    fn verify_quiet_on<H: LifecycleHost>(&self, host: &H, power: &PowerCustody<'_, H>, node: &str, now_s: i64, not_on_msg: &str, drained: bool) -> Result<(), PowerUnsafe> {
         let jobs = host.work_census()?;
-        check_work_waiting(&self.executor_id, node, &jobs, &self.demand_dir, now_s, self.policy.demand_ttl_s)?;
+        check_work_waiting(&self.executor_id, node, &jobs, &self.demand_dir, now_s, self.policy.demand_ttl_s, drained)?;
         validate_quiet(&host.probe_node(node).map_err(|e| PowerUnsafe::new(e.to_string()))?, self.policy.autosleep_load_max)?;
         power.unfinished(node)?;
         power.custody(node)?;
@@ -1119,24 +1117,26 @@ impl<'a> NodeLifecycleController<'a> {
     pub fn transition<H: LifecycleHost>(&self, host: &H, principal: Option<&str>, node: &str, mode: NodeLifecycleMode, no_poweroff: bool, now_s: i64) -> Result<PowerTransitionOutcome, FabError> {
         let (inv, p) = self.check_power_arg(host, principal, node)?;
         if no_poweroff && mode != NodeLifecycleMode::Down { return Err(power_unsafe("no_poweroff is a boolean for planned down only")); }
-        if mode == NodeLifecycleMode::Sleep && !inv.autowake { return Err(power_unsafe("sleep requires native autowake; use planned down")); }
-        let mode_str = match mode { NodeLifecycleMode::Sleep => "sleep", NodeLifecycleMode::Down => "down" };
+        let sleeping = mode != NodeLifecycleMode::Down;
+        if sleeping && !inv.autowake { return Err(power_unsafe("sleep requires native autowake; use planned down")); }
+        let mode_str = match mode { NodeLifecycleMode::Sleep => "sleep", NodeLifecycleMode::AutoSleep => "autosleep", NodeLifecycleMode::Down => "down" };
         let token = format!("{POWER_HOLD_PREFIX}{}", serde_json::to_string(&json!({ "mode": mode_str, "owner": p, "transition": new_typed_id("power") })).expect("power token JSON is infallible"));
-        self.holds.acquire_power_hold(&self.executor_id, node, &token, now_s).map_err(power_unsafe)?;
+        let token = self.holds.acquire_power_hold(&self.executor_id, node, &token, now_s).map_err(power_unsafe)?;
+        let drained = power_doc(&token).get("prior_drain").is_some();
         let mut effect_started = false;
         let run_result: Result<PowerTransitionOutcome, FabError> = (|| {
             if !host.is_operator(p) { return Err(FabError::forbidden("operator authority revoked")); }
             self.holds.verify_power_hold(&self.executor_id, node, &token).map_err(power_unsafe)?;
             let power = self.power_custody(host, p);
-            self.verify_quiet_on(host, &power, node, now_s, "node is not affirmatively ON").map_err(power_unsafe)?;
+            self.verify_quiet_on(host, &power, node, now_s, "node is not affirmatively ON", drained).map_err(power_unsafe)?;
             effect_started = !no_poweroff;
             let state = if !effect_started { PowerState::On } else { power.off(node).map_err(power_unsafe)? };
-            if mode == NodeLifecycleMode::Sleep && state == PowerState::Off {
+            if sleeping && state == PowerState::Off {
                 self.holds.release_power_hold_exact(&self.executor_id, node, &token).map_err(power_unsafe)?;
             }
-            Ok(PowerTransitionOutcome { ok: true, node: node.to_owned(), state, held: mode != NodeLifecycleMode::Sleep || state != PowerState::Off })
+            Ok(PowerTransitionOutcome { ok: true, node: node.to_owned(), state, held: drained || !sleeping || state != PowerState::Off })
         })();
-        if run_result.is_err() && mode == NodeLifecycleMode::Sleep && !effect_started {
+        if run_result.is_err() && sleeping && !effect_started {
             let _ = self.holds.release_power_hold_exact(&self.executor_id, node, &token);
         }
         run_result
@@ -1162,7 +1162,7 @@ impl<'a> NodeLifecycleController<'a> {
         if power.state(node).map_err(power_unsafe)? != PowerState::On { return Err(power_unsafe("node readiness UNKNOWN")); }
         power.ready(node).map_err(power_unsafe)?;
         self.holds.release_power_hold_exact(&self.executor_id, node, &reason).map_err(power_unsafe)?;
-        Ok(PowerTransitionOutcome { ok: true, node: node.to_owned(), state: PowerState::On, held: false })
+        Ok(PowerTransitionOutcome { ok: true, node: node.to_owned(), state: PowerState::On, held: power_doc(&reason).get("prior_drain").is_some() })
     }
 
     /// Run one autosleep monitor round. Returns `(ran, emitted_reports)`.
@@ -1175,7 +1175,7 @@ impl<'a> NodeLifecycleController<'a> {
                 power.bound(&node)?;
                 if !idle_s.is_finite() || idle_s <= 0.0 { return Err(PowerUnsafe::new("idle duration policy UNKNOWN")); }
                 if self.holds.is_admission_held(&self.executor_id, &node, epoch).map_err(|e| PowerUnsafe::new(e.message))? { return Err(PowerUnsafe::new("held")); }
-                self.verify_quiet_on(host, &power, &node, epoch, "not ON")
+                self.verify_quiet_on(host, &power, &node, epoch, "not ON", false)
             })();
             let state = awake_states.entry(node.clone()).or_default();
             if let Err(exc) = check {
@@ -1186,18 +1186,14 @@ impl<'a> NodeLifecycleController<'a> {
             let since = *state.power_idle_since.get_or_insert(epoch);
             if (epoch - since) as f64 >= idle_s {
                 state.power_idle_since = None;
-                if self.node_sleep(host, Some(principal), &node, epoch)?.state == PowerState::Off { state.asleep_since = Some(epoch); }
+                if self.transition(host, Some(principal), &node, NodeLifecycleMode::AutoSleep, false, epoch)?.state == PowerState::Off { state.asleep_since = Some(epoch); }
             }
         }
         Ok((true, reports))
     }
 }
 
-// ===========================================================================
-// 5. Autowake (fabd/executors.py NodeRunner._want_awake, wake, _wait_up)
-// ===========================================================================
 
-/// gen3 `BOOT_SH`: a node answers once ssh reads its boot id.
 pub const BOOT_SH: &str = "cat /proc/sys/kernel/random/boot_id\n";
 
 /// What the autowake judgment reads of one node the waiting work could use.
@@ -1207,22 +1203,13 @@ pub struct WakeCandidate {
     pub threads: Option<u32>, pub autowake_after_s: Option<f64>,
 }
 
-/// gen3's `wake_wanted` (since when each demand has waited for a wake) and `wake_sent` (when each node was last sent
-/// one), the state behind "one wake, not a wake storm".
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct WakeLedger { pub wanted: BTreeMap<String, i64>, pub sent: BTreeMap<String, i64> }
 
 impl WakeLedger {
-    /// Forget the demand of every key no longer waiting (gen3 `unplace` drops a placed or ended job's entry).
     pub fn keep_only(&mut self, waiting: &BTreeSet<String>) { self.wanted.retain(|k, _| waiting.contains(k)); }
 }
 
-/// gen3 `NodeRunner._want_awake`, asked only for work no awake node took: the node to wake for demand `key` (a job,
-/// or a `fab want`) of `cores`, or None. `node.autowake_order` hosts come first, the rest in the order given. A held,
-/// awake or non-autowake node is passed over, as is one with fewer threads than the work. The demand must have waited
-/// its node's `autowake_after_s` (`waited_s` when the caller knows it, else since this ledger first saw `key`). A node
-/// sent a wake within `node.autowake_retry_s` answers None, never the next node in order: the earlier eligible node is
-/// already waking, and a failed wake is sent again only once that window has passed.
 pub fn want_awake(
     ledger: &mut WakeLedger, policy: &NodeLifecyclePolicy, candidates: &[WakeCandidate],
     key: &str, cores: u32, moment: i64, waited_s: Option<i64>,
@@ -1241,15 +1228,11 @@ pub fn want_awake(
     None
 }
 
-/// The executor's `power.wake` argv for `node` (gen3 `NodeRunner.wake` before it asks anything): Err says what is
-/// missing, gen3's `Unplaceable` (a node outside `power.nodes`, or no `power.wake` to run).
 pub fn wake_argv<'b>(binding: Option<&'b PowerBinding>, node: &str) -> Result<&'b [String], String> {
     let binding = binding.filter(|b| b.nodes.iter().any(|n| n == node)).ok_or_else(|| format!("{node} is not in the executor's power.nodes"))?;
     nonempty_argv(binding.wake.as_deref()).ok_or_else(|| format!("{node}: the executor names no power.wake"))
 }
 
-/// gen3 `NodeRunner._wait_up`: ask ssh for the node's boot id every `node.wake_poll_s` for up to `node.wake_wait_s`.
-/// Ok once it answers; Err says why not. `sleep` waits between asks and answers false to stop waiting.
 pub fn wait_up<T: PowerTransport + ?Sized>(
     node: &str, policy: &NodeLifecyclePolicy, transport: &T,
     sleep: &mut dyn FnMut(Duration) -> bool, say: &mut dyn FnMut(String), why: &str,
@@ -1265,10 +1248,6 @@ pub fn wait_up<T: PowerTransport + ?Sized>(
     Err(format!("{why} ({}s)", policy.wake_wait_s))
 }
 
-/// gen3 `NodeRunner.wake` + `_wait_up`: send the node's power-on request, then wait for ssh to read its boot id. The
-/// request is the executor's `power.wake` argv with the node last, run like every power provider (clean env,
-/// `ssh.timeout_s`); a node outside `power.nodes` or with no `power.wake` is not woken. Never a power cycle: a cycle is
-/// gen3's reboot recovery, not a wake. Ok once the node answers; Err says why not, for the caller to report.
 pub fn wake_node<T: PowerTransport + ?Sized>(
     binding: Option<&PowerBinding>, node: &str, policy: &NodeLifecyclePolicy, transport: &T,
     sleep: &mut dyn FnMut(Duration) -> bool, say: &mut dyn FnMut(String),

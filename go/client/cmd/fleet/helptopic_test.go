@@ -8,8 +8,8 @@ import (
 	"testing"
 )
 
-// `fleet help TOPIC` answers from fleet 0.1's own catalog on the shipped table, which since the cut (11-11) names no old release:
-// none runs the verb it names, and each prints what a seat reads there.
+// `fleet help TOPIC` answers from fleet 0.1's own catalog on the shipped table, which since the cut names no old
+// release: none runs the verb it names, and each prints what a seat reads there.
 func TestHelpTopicsAnswerHereAndNeverReachTheOldRelease(t *testing.T) {
 	raw, err := os.ReadFile(filepath.Join("..", "..", "..", routesFile))
 	if err != nil {

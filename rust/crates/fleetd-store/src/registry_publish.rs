@@ -1,7 +1,3 @@
-//! `fleetd tick registry_publish` (gen3 `fleetd/registrytick.py` + `fleetd/projectverbs.py` `publish`):
-//! rebuilds `<fleet_home>/_global/registry.json` and every per-project mirror `<fleet_home>/<name>/registry.json`
-//! from the strict merge of the projection and `<fab_home>/_global/registry-authored.json` under the shared
-//! non-blocking registry flock (`<fleet_home>/_global/.state/registry.lock`), without ever writing the authored layer.
 
 pub mod visibility;
 
@@ -35,7 +31,6 @@ fn val_err(e: impl std::fmt::Display) -> String {
     format!("ValueError: {e}")
 }
 
-/// `fleetd/registrytick.py run [--state-root DIR] [--json]` -> `(rc, stdout, stderr)`.
 pub fn tick_main(
     args: &[String],
     default_global: Option<PathBuf>,
@@ -141,7 +136,6 @@ fn ensure_dir_0700(dir: &Path) -> Result<(), String> {
 
 fn publish(projection: &Path, authored: &Path) -> Report {
     let err_report = |error: String| Report { error: Some(error), ..Default::default() };
-    // A front's state root carries gen3's registry.json as a link: its lock, layers and mirrors are the file it names.
     let projection = &match fleetd_infra::fs::shared_target(projection) {
         Ok(p) => p,
         Err(e) => return err_report(py_err(e)),

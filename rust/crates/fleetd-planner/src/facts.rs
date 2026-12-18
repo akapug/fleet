@@ -1,10 +1,4 @@
-//! The facts the kept TS rules read about capacity (rules/subagent_cap.ts, lead_hand.ts, plan_pace.ts): each door fact is
-//! a rendering of the one resolver's door (`capacity::Inputs::door`), and each `planpace.*` fact is the plan-pace reading
-//! (`pace`) or a text over it; all are served from the resident's held reading (`resident::Resident::fact`). Shapes are gen3's (rust/crates/fleetd-rulehost/src/subagent_cap_facts.rs over
-//! fleetd/hooks/rungs/subagent_cap.py):
-//! - `subagent_cap.qualification`: `{cap, evidence: {qualified, qualification: {basis, why, ...}, ...}}`, or `{raised, text}`;
-//! - `subagent_cap.limit`: `{limit, source}` (`limit` null for uncapped), or `{raised, text}`;
-//! - `familylanes.share`: `[lanes, source]`, or null.
+//! The facts the kept TS rules read about capacity (rules/subagent_cap.ts, lead_hand.ts, plan_pace.ts): each door fact is a rendering of the one resolver's door (`capacity::Inputs::door`), and each `planpace.*` fact is the plan-pace reading (`pace`) or a text over it; all are served from the resident's held reading (`resident::Resident::fact`).
 //!
 //! Each object answer also carries `age_s`: how long ago the held reading was taken.
 
@@ -28,14 +22,10 @@ pub const NAMES: [&str; 13] = [
     SEAT_RECORD,
 ];
 
-/// gen3 `capacity.read(seat, payload)`, `capacity.line(reading, spawning=True)` and the seat's register record
-/// (`reading::read`, `reading::line`): the spawn door's capacity reading, read by rules/capacity_note.ts.
 pub const READ: &str = "capacity.read";
 pub const CAPACITY_LINE: &str = "capacity.line";
 pub const SEAT_RECORD: &str = "capacity.seat_record";
 
-/// Project only the hosted answer (gen3 a6877aecf2). Pools and full seat rows can exceed the host's 64 KiB cap.
-/// Gen5 derives the wall from `own`; keep the resulting text, not the pools that explain it.
 pub(crate) fn capacity_note_read(mut reading: Value) -> Value {
     let wall = crate::reading::wall(&reading);
     let Some(fields) = reading.as_object_mut() else { return reading };
@@ -52,12 +42,8 @@ pub(crate) fn capacity_note_read(mut reading: Value) -> Value {
     reading
 }
 
-/// gen3 `planpace.pace(seat)`: the seat's fair-share entry while it is paced, else null.
 pub const PACE: &str = "planpace.pace";
-/// gen3 `planpace.reading(seat)`: the reading of the seat's key and family.
 pub const READING: &str = "planpace.reading";
-/// gen3 `planpace.line(reading)`, `summary(reading)`, `_tokens(reading)` and `error_pressure(own, tokens)`: texts and a
-/// judgement over a reading the rule passes back.
 pub const LINE: &str = "planpace.line";
 pub const SUMMARY: &str = "planpace.summary";
 pub const TOKENS: &str = "planpace.tokens";

@@ -1,5 +1,3 @@
-//! Bones loops, pulse, latch, events and live wiring (Gen3 `fleetd/bones/{loops,pulse,latch,events,live}.py`).
-//!
 //! - `events`: typed live event bus (`EventBus`), cadence ticks (`CadenceTick`), edge debounce (`EdgeLatch`),
 //!   and stat-keyed `FileTail` with rotation/truncation `source.gap`, `SkipLine` accounting, and fault retry.
 //! - `ratings`: self-healing loop outcome decoders, deduplication, horizon pruning, hand-remedy ownership join,
@@ -19,12 +17,10 @@ use serde_json::{json, Value};
 use std::collections::{BTreeMap, VecDeque};
 use std::io::{BufRead, BufReader, Seek, SeekFrom};
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-// -- Event types & live bus (fleetd/bones/events.py) ----------------------------------------------------------------
 
-/// Every event type admitted by the bones event bus (Gen3 `events.py` `TYPES`).
 pub const KNOWN_EVENT_TYPES: &[&str] = &[
     "actuator.acted", "actuator.overridden", "actuator.demoted", "actuator.anomaly", "override.forced", "actuator.sensor_health",
     "actuator.gate_reopened", "hook.tail", "land.pushed", "land.called", "keeper.record", "keeper.episode", "keeper.judged",
@@ -55,7 +51,6 @@ pub struct RawEvent {
     pub data: Value,
 }
 
-/// One numbered event in the live event bus (Gen3 `events.Event`).
 #[derive(Clone, Debug, PartialEq)]
 pub struct BusEvent {
     pub seq: u64,
@@ -66,7 +61,6 @@ pub struct BusEvent {
     pub source: String,
 }
 
-/// Read state of a `FileTail` source (Gen3 `events.FileTail.read_state`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ReadState {
     Never,
@@ -110,8 +104,17 @@ impl PollSlice {
 /// returns a line-boundary byte offset to start reading from on a cold start or reset (clamped to `size`).
 pub type ColdSeeker = Box<dyn Fn(&mut std::fs::File, u64, f64) -> std::io::Result<u64> + Send>;
 
-/// Append-only text ledger reader past a byte offset with rotation/truncation gap detection, `SkipLine`
-/// accounting, and unconsumed-row fault retry (Gen3 `events.FileTail`).
+/// A [`FileTail`]'s resume point at the one inode it last read (identity, byte offset, line and
+/// decode gap), captured before a poll so a rotation that lands while a multi-read tail is between
+/// its reads can still hand the exact position to the read the inode rotated into.
+#[derive(Clone, Copy)]
+pub struct CursorMark {
+    pub(crate) identity: (u64, u64),
+    pub(crate) offset: u64,
+    pub(crate) line: u64,
+    pub(crate) decode_gap: Option<((u64, u64), u64)>,
+}
+
 pub struct FileTail {
     pub name: String,
     pub path: PathBuf,
@@ -157,10 +160,21 @@ impl FileTail {
         if self.identity != Some((st.dev, st.ino)) || st.size < self.offset { st.size } else { st.size - self.offset }
     }
 
-    /// Adopt another tail's cursor after its file rotated into this tail's path (same dev+ino).
-    pub fn adopt_cursor_from(&mut self, prior: &FileTail) {
-        (self.identity, self.offset, self.line, self.decode_gap, self.why) =
-            (prior.identity, prior.offset, prior.line, prior.decode_gap, None);
+    /// This tail's resume point at its current inode, when it has read one.
+    pub fn mark(&self) -> Option<CursorMark> {
+        self.identity.map(|identity| CursorMark {
+            identity,
+            offset: self.offset,
+            line: self.line,
+            decode_gap: self.decode_gap,
+        })
+    }
+
+    /// Adopt `mark` as this tail's cursor: the inode it names now lives at this tail's path.
+    pub fn adopt_mark(&mut self, mark: &CursorMark) {
+        (self.identity, self.offset, self.line, self.decode_gap) =
+            (Some(mark.identity), mark.offset, mark.line, mark.decode_gap);
+        self.why = None;
     }
 
     pub fn poll<F: FnMut(&str, f64) -> DecodeAction>(&mut self, now: f64, decode_line: F) -> Vec<RawEvent> {
@@ -338,7 +352,6 @@ impl FileTail {
     }
 }
 
-/// Configurable cadence timer source (Gen3 `events.Tick`).
 #[derive(Clone, Debug)]
 pub struct CadenceTick {
     pub name: String,
@@ -461,7 +474,6 @@ impl EventBus {
     }
 }
 
-// -- Latch (fleetd/bones/latch.py) ----------------------------------------------------------------------------------
 
 pub const LATCH_ENDED: &[&str] = &["IDLE", "ERRORED"];
 
@@ -483,7 +495,6 @@ pub struct LatchEntry {
     pub turn: Option<LatchTurn>,
 }
 
-/// Projection `latch`: latched seats and their turn (Gen3 `latch.init`/`apply`/`ready`/`query`).
 #[derive(Clone, Debug, Default)]
 pub struct LatchState {
     pub seats: BTreeMap<String, LatchEntry>,
@@ -598,7 +609,6 @@ pub struct SeatRegister {
 type LatchMark = (Option<String>, Option<u32>, Option<String>);
 type LatchSeen = (LatchMark, Option<String>);
 
-/// Poller for `seat.latched`, `seat.unlatched`, and `seat.turn` events (Gen3 `latch.LatchRecord`).
 #[derive(Clone, Debug)]
 pub struct LatchPoller {
     pub every_s: f64,
@@ -710,7 +720,6 @@ impl LatchPoller {
     }
 }
 
-// -- Pulse (fleetd/bones/pulse.py) ----------------------------------------------------------------------------------
 
 pub fn pulse_age(seconds: f64) -> String {
     let s = seconds.max(0.0) as u64;
@@ -731,6 +740,7 @@ pub struct PulseInput {
     pub seat_obligations: usize,
     /// The BNW watch's clause (bnw.rs `Watch::phrase`): the marked rows past their window or missed unread, else None.
     pub bnw_clause: Option<String>,
+    pub mood_clause: Option<String>,
     pub unearned_checks: usize,
     pub promises_clause: Option<String>,
     pub goal_clause: Option<String>,
@@ -745,8 +755,8 @@ pub fn pulse_line(input: &PulseInput, seat: Option<&str>) -> String {
     let mut parts: Vec<String> = clauses.into_iter().flatten().cloned().collect();
     let yours = seat.map(|_| format!(", {} yours", input.seat_obligations)).unwrap_or_default();
     parts.push(format!("obligations: {} open{yours}", input.open_obligations));
-    // gen3 pulse.line: the bnw duty rides right behind the obligations it opens.
     parts.extend(input.bnw_clause.clone());
+    parts.extend(input.mood_clause.clone());
     if input.unearned_checks > 0 {
         parts.push(format!("unearned checks: {} open (fleet q heal)", input.unearned_checks));
     }
@@ -762,16 +772,16 @@ pub fn pulse_line(input: &PulseInput, seat: Option<&str>) -> String {
 /// A clause the pulse reads at its query instant (epoch seconds): None while its number is level or zero.
 pub type Clause = Arc<dyn Fn(f64) -> Option<String> + Send + Sync>;
 
+/// A seat-scoped clause the pulse reads for `(seat, now)`: None when disabled, non-lead, or unchanged.
+pub type SeatClause = Arc<dyn Fn(Option<&str>, f64) -> Option<String> + Send + Sync>;
+
 /// How often the `pulse` projection refreshes `<state_root>/.state/pulse.json` for prompt-time `[fleet state]`.
 const PULSE_PUBLISH_INTERVAL: Duration = Duration::from_secs(30);
 
-/// `fleet q pulse [--seat S]` (gen3 pulse.mount): a view with no fold of its own, read at the query over the kernel's open
-/// obligations and the clauses the front mounted. A clause whose projection gen5 has not built is absent, as gen3's line
-/// omits a projection its kernel does not hold. Also publishes `<state_root>/.state/pulse.json` on start and on its
-/// cadence when the rendered line changes so `fleetd-hooks::prompt_lanes::state_lane` renders live bones state.
 struct Pulse {
     kernel: Arc<Kernel>,
     bnw: Option<Clause>,
+    mood: Arc<Mutex<Option<SeatClause>>>,
     pulse_path: PathBuf,
     last_line: Option<String>,
 }
@@ -779,11 +789,20 @@ struct Pulse {
 impl Pulse {
     fn render(&self, seat: Option<&str>) -> String {
         // Each clause is read before the obligations: the bnw watch takes its own lock and then the kernel's.
-        let bnw_clause = self.bnw.as_ref().and_then(|said| said(secs(now_system_time())));
+        let now = secs(now_system_time());
+        let bnw_clause = self.bnw.as_ref().and_then(|said| said(now));
+        let mood_cb = hold(&self.mood).clone();
+        let mood_clause = mood_cb.and_then(|said| said(seat, now));
         let held = hold(&self.kernel.held);
         let open: Vec<_> = held.values().filter(|h| h.state == State::Open).collect();
         let seat_obligations = seat.map_or(0, |s| open.iter().filter(|h| h.owner == s).count());
-        let input = PulseInput { open_obligations: open.len(), seat_obligations, bnw_clause, ..PulseInput::default() };
+        let input = PulseInput {
+            open_obligations: open.len(),
+            seat_obligations,
+            bnw_clause,
+            mood_clause,
+            ..PulseInput::default()
+        };
         pulse_line(&input, seat)
     }
 }
@@ -825,6 +844,7 @@ pub fn mount_pulse(bones: &Bones, bnw: Option<Clause>) -> Result<(), String> {
     let body = Box::new(Pulse {
         kernel: Arc::clone(&bones.kernel),
         bnw,
+        mood: bones.pulse_mood_cell(),
         pulse_path,
         last_line: None,
     });

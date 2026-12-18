@@ -1,12 +1,5 @@
 package fabclient
 
-// The attached client's own hub-port carrier (gen3 fabd/hubports.py, a760f49072; a Rust port of it, 7d44ca40b2 on
-// lane/gen5-duty3-hubports-neon, was never merged and had no Rust client to call it). A --hub-port job reaches the
-// listener its client serves on the client's 127.0.0.1:P through one confirmed SSH reverse forward to the node the
-// job is placed on: the client proves the listener before anything is sent, job.preview picks the node, the remote
-// proof reads the node's kernel TCP tables and refuses any listener on P that is not loopback-only, the submit pins the
-// job to that node, and the forward lives exactly as long as this attached client follows the job. One carrier for
-// all ports, no shared SSH master, no detached mode, never a job launcher: only this process's own ssh child is stopped.
 
 import (
 	"bufio"
@@ -20,6 +13,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 )
@@ -35,11 +29,35 @@ const (
 
 	// hubPortReady is the remote proof's one line once every forwarded port is proven loopback-only.
 	hubPortReady = "FAB-PORTS-READY"
+
+	// sshStderrTail is how much of ssh's own stderr a refusal quotes: its last 2 KiB.
+	sshStderrTail = 2048
 )
 
-// hubPortProof is the remote proof (gen3 hubports.py listeners + proof_script): python3 -I on the node, no installed
-// runner. It reads <proc_net>/tcp (and tcp6 when present), refuses any LISTEN socket on a forwarded port that is not
-// loopback, refuses a port with no listener, prints the ready line, then holds until the client closes its stdin.
+// tailWriter keeps the last sshStderrTail bytes of ssh's stderr, which never reaches the caller's terminal.
+type tailWriter struct {
+	sync.Mutex
+	b []byte
+}
+
+func (t *tailWriter) Write(p []byte) (int, error) {
+	t.Lock()
+	defer t.Unlock()
+	t.b = append(t.b, p...)
+	t.b = t.b[max(0, len(t.b)-sshStderrTail):]
+	return len(p), nil
+}
+
+// said is the tail on one line, " (ssh: ...)", or "" when ssh said nothing.
+func (t *tailWriter) said() string {
+	t.Lock()
+	defer t.Unlock()
+	if s := strings.Join(strings.Fields(string(t.b)), " "); s != "" {
+		return " (ssh: " + s + ")"
+	}
+	return ""
+}
+
 const hubPortProof = `import ipaddress,os,sys
 def listeners(root, ports):
     found = {port: [] for port in ports}
@@ -178,7 +196,8 @@ func (c *Carrier) SSHArgv(host string) ([]string, error) {
 }
 
 // Start opens the forward to host and waits, up to dispatch.hub_port_wait_s, for the node's proof that every port
-// listens on loopback only. Any other answer, or none, closes the carrier and refuses: nothing was submitted.
+// listens on loopback only. Any other answer, or none, closes the carrier and refuses, naming host and the tail of
+// ssh's stderr: nothing was submitted.
 func (c *Carrier) Start(host string) error {
 	c.Close()
 	argv, err := c.SSHArgv(host)
@@ -187,6 +206,8 @@ func (c *Carrier) Start(host string) error {
 	}
 	cmd := exec.Command(argv[0], argv[1:]...)
 	cmd.WaitDelay = time.Second // a stray holder of ssh's pipes never keeps Wait, and so Close, from returning
+	sshErr := new(tailWriter)
+	cmd.Stderr = sshErr
 	stdin, err := cmd.StdinPipe()
 	var stdout io.ReadCloser
 	if err == nil {
@@ -196,7 +217,7 @@ func (c *Carrier) Start(host string) error {
 		err = cmd.Start()
 	}
 	if err != nil {
-		return fmt.Errorf("hub-port carrier not confirmed: %v; nothing was submitted", err)
+		return fmt.Errorf("hub-port carrier to %s not confirmed: %v; nothing was submitted", host, err)
 	}
 	c.cmd, c.stdin, c.done = cmd, stdin, make(chan struct{})
 	answered := make(chan string, 1)
@@ -212,14 +233,14 @@ func (c *Carrier) Start(host string) error {
 		if answer == hubPortReady && c.Alive() {
 			return nil
 		}
-		c.Close()
+		c.Close() // waits for ssh's end, so its stderr is all in sshErr
 		if answer == "" {
 			answer = "SSH ended"
 		}
-		return fmt.Errorf("hub-port carrier not confirmed: %s; nothing was submitted", answer)
+		return fmt.Errorf("hub-port carrier to %s not confirmed: %s%s; nothing was submitted", host, answer, sshErr.said())
 	case <-time.After(c.policy.Wait):
 		c.Close()
-		return errors.New("hub-port carrier confirmation UNKNOWN: deadline exceeded; nothing was submitted")
+		return fmt.Errorf("hub-port carrier to %s confirmation UNKNOWN: deadline exceeded%s; nothing was submitted", host, sshErr.said())
 	}
 }
 

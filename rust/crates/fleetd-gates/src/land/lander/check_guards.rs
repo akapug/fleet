@@ -1,7 +1,3 @@
-//! Ported `fleet land check` guards (gen3 `land/landcheck.py`, `land/scalebar.py`,
-//! `land/pushhook/leasefence.py`, `land/revert_memory.py`, `land/lander.py` `qualify_evidence`,
-//! `land/pushhook/landmerge.py` `losses_for_tip`, `land/pushhook/pushtests.py`
-//! `declared_gate` / `catalog_preflight` / selection, and read-only pre-push export scan).
 
 use super::super::git::{self, is_oid, short, Repo};
 use super::super::pushhook::export::{self, ExportLists};
@@ -75,13 +71,8 @@ fn is_oid_or_sha256(s: &str) -> bool {
     is_hex(s, 40) || is_hex(s, 64)
 }
 
-fn env_nonempty(name: &str) -> Option<String> {
-    std::env::var(name).ok().filter(|v| !v.is_empty())
-}
-
 // --------------------------------------------------------------------------- 1. scale-bar pins
 
-/// gen3 `land/scalebar.py unpinned` + `land/lander.py pin_stale`.
 pub(super) fn check_pin_stale(top: &Path, changed: &HashSet<String>) -> Result<(), Stop> {
     let raw = read_regular(&top.join(SCALE_BAR)).map_err(|e| Stop::new("pin", format!("{SCALE_BAR} did not read: {e}")))?;
     let doc: Value = fleetd_infra::json::decode(&raw).map_err(|e| Stop::new("pin", format!("{SCALE_BAR} is not valid JSON: {e}")))?;
@@ -115,8 +106,6 @@ pub(super) fn check_pin_stale(top: &Path, changed: &HashSet<String>) -> Result<(
 
 // --------------------------------------------------------------------------- 2. lease fence
 
-/// (holder, session) of the live grant on lane `bare` in the custody `book`, the one `fab work claim` writes (gen3
-/// leasefence.py `live_claim`); Ok(None) when no live grant names it, Err when the book does not read.
 fn live_claim_holder(where_: &Path, bare: &str, book: Result<std::path::PathBuf, String>) -> Result<Option<(String, Option<String>)>, String> {
     let unread = |why: String| format!("the claims ledger did not read ({why})");
     let raw = match read_regular(&book.map_err(unread)?) {
@@ -131,7 +120,6 @@ fn live_claim_holder(where_: &Path, bare: &str, book: Result<std::path::PathBuf,
     Ok(word("holder").map(|holder| (holder, word("session"))))
 }
 
-/// gen3 `land/pushhook/leasefence.py foreign_paths` + `land/lander.py _lease_check`.
 pub(super) fn check_lease(where_: &Path, top: &Path, lane: &str, mb: &str, tip: &str, book: Result<std::path::PathBuf, String>, timeout: Duration) -> LeaseOutcome {
     let Some(common) = common_gitdir(top) else { return LeaseOutcome::Unknown("UNKNOWN, no common git dir".into()) };
     let bare = lane.strip_prefix("refs/heads/").unwrap_or(lane);
@@ -172,7 +160,6 @@ pub(super) fn check_lease(where_: &Path, top: &Path, lane: &str, mb: &str, tip: 
 
 // --------------------------------------------------------------------------- 3 & 4. revert memory
 
-/// gen3 `land/revert_memory.py load`: damaged or symlinked storage refuses, never amnesia.
 pub(super) fn load_revert_memory(path: &Path) -> Result<Vec<RevertRow>, String> {
     if path.symlink_metadata().is_ok_and(|m| m.file_type().is_symlink()) {
         return Err("revert memory must be a regular file".into());
@@ -206,7 +193,6 @@ pub(super) fn load_revert_memory(path: &Path) -> Result<Vec<RevertRow>, String> 
     Ok(out)
 }
 
-/// gen3 `land/lander.py _check_reverted_tree` + `land/revert_memory.py tree_tests`.
 pub(super) fn check_reverted_tree(repo: &Repo, mem_path: &Path, expected_tree: &str) -> Result<(), Stop> {
     let rows = load_revert_memory(mem_path).map_err(|why| Stop::new("revert-memory", why))?;
     let mut matched: BTreeSet<String> = BTreeSet::new();
@@ -234,7 +220,6 @@ fn stable_patch_id(where_: &Path, a: &str, b: &str, timeout: Duration) -> Option
     (is_oid_or_sha256(id) && !id.bytes().all(|c| c == b'0')).then(|| id.to_owned())
 }
 
-/// gen3 `land/revert_memory.py required_tests`.
 pub(super) fn check_convicting_tests(where_: &Path, mem_path: &Path, base: &str, head: &str, timeout: Duration) -> Result<Vec<String>, Stop> {
     let rows = load_revert_memory(mem_path).map_err(|why| Stop::new("revert-memory", why))?;
     if rows.is_empty() { return Ok(Vec::new()); }
@@ -319,13 +304,12 @@ fn verify_detached_ed25519(env: &Map<String, Value>, pub_hex: &str, key_id: &str
     ed25519_verify(&pub_b.try_into().unwrap(), &msg, &sig_b.try_into().unwrap())
 }
 
-/// gen3 `land/lander.py qualify_evidence`.
-pub(super) fn check_receipts(where_: &Path, base: &str, head: &str, merge_tree: &str, timeout: Duration) -> Result<(), Stop> {
-    let (j_file, j_pub, j_kid) = (env_nonempty("FLEET_JUDGE_RECEIPT_FILE"), env_nonempty("FLEET_JUDGE_PUBLIC_KEY"), env_nonempty("FLEET_JUDGE_KEY_ID"));
+pub(super) fn check_receipts(lander: &Lander, where_: &Path, base: &str, head: &str, merge_tree: &str, timeout: Duration) -> Result<(), Stop> {
+    let (j_file, j_pub, j_kid) = (lander.env_nonempty("FLEET_JUDGE_RECEIPT_FILE"), lander.env_nonempty("FLEET_JUDGE_PUBLIC_KEY"), lander.env_nonempty("FLEET_JUDGE_KEY_ID"));
     if j_file.is_some() || j_pub.is_some() || j_kid.is_some() {
         let Some(path) = j_file else { return Err(Stop::new("receipt", "Judge receipt is missing")) };
         let env = read_envelope_file(&path)?;
-        let (Some(pub_hex), Some(kid), Some(repo_id), req_checks) = (j_pub, j_kid, env_nonempty("FLEET_JUDGE_REPO_ID"), env_nonempty("FLEET_JUDGE_REQUIRED_CHECKS").unwrap_or_default()) else {
+        let (Some(pub_hex), Some(kid), Some(repo_id), req_checks) = (j_pub, j_kid, lander.env_nonempty("FLEET_JUDGE_REPO_ID"), lander.env_nonempty("FLEET_JUDGE_REQUIRED_CHECKS").unwrap_or_default()) else {
             return Err(Stop::new("receipt", "Judge receipt is invalid"));
         };
         let req: Vec<&str> = req_checks.split_whitespace().collect();
@@ -355,7 +339,7 @@ pub(super) fn check_receipts(where_: &Path, base: &str, head: &str, merge_tree: 
         }
         if p.get("repo_tree_oid").and_then(Value::as_str) != Some(merge_tree) { return Err(Stop::new("receipt", "Judge receipt names another candidate")); }
     }
-    let (r_file, r_pub, r_kid, b_file) = (env_nonempty("FLEET_REVIEW_RECEIPT_FILE"), env_nonempty("FLEET_REVIEW_PUBLIC_KEY"), env_nonempty("FLEET_REVIEW_KEY_ID"), env_nonempty("FLEET_REVIEW_BUNDLE_FILE"));
+    let (r_file, r_pub, r_kid, b_file) = (lander.env_nonempty("FLEET_REVIEW_RECEIPT_FILE"), lander.env_nonempty("FLEET_REVIEW_PUBLIC_KEY"), lander.env_nonempty("FLEET_REVIEW_KEY_ID"), lander.env_nonempty("FLEET_REVIEW_BUNDLE_FILE"));
     if r_file.is_some() || r_pub.is_some() || r_kid.is_some() || b_file.is_some() {
         let Some(path) = r_file else { return Err(Stop::new("receipt", "configured reviewer requires an independent review")) };
         let env = read_envelope_file(&path)?;
@@ -402,8 +386,6 @@ fn diff_name_status(where_: &Path, a: &str, b: &str, timeout: Duration) -> Resul
     Ok(parts.as_chunks::<2>().0.iter().map(|[st, p]| ((*st).to_owned(), (*p).to_owned())).collect())
 }
 
-/// gen3 landmerge.py `_tree_reverts`: the first line is the whole refusal (what the friction ledger keeps), then the paths
-/// the lane never touched and the restore that puts the trunk's version back on exactly those.
 fn reverts(paths: &[String], when: &str, trunk: &str) -> String {
     let shown: Vec<&str> = paths.iter().take(6).map(String::as_str).collect();
     let mut said = format!("your tree reverts {} path(s) that main changed {when}\n{} of them the lane never touched; `git checkout {} -- {}` puts main's version back on exactly these:",
@@ -417,7 +399,6 @@ fn reverts(paths: &[String], when: &str, trunk: &str) -> String {
     said
 }
 
-/// gen3 landmerge.py `_octopus_refusal`: which commit, and its rewrite as two-parent merges.
 fn octopus(sha: &str, parents: &[&str]) -> String {
     let steps: Vec<String> = std::iter::once(format!("git checkout --detach {}", short(parents[0])))
         .chain(parents[1..].iter().map(|p| format!("git merge --no-ff {}", short(p)))).collect();
@@ -429,10 +410,6 @@ fn push_land_err(detail: String) -> Stop {
     Stop::new("push-land", format!("[fab push-land] REFUSED: {detail}"))
 }
 
-/// gen3 `landcheck.py _push_land` (`heldrefs.held` + `landmerge.losses_for_tip`). The first-parent range walk is bounded
-/// (gen3 a5968d898259): ONE listing asks for at most `range_merges_max + 1` merges (`land/pushhook/mod.rs range_merges`),
-/// and a range past the bound is UNKNOWN, naming the bound and — in a shallow checkout — the cut and its remedy,
-/// before any merge of it is walked.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn check_push_land(
     lander: &Lander, repo: &Repo, where_: &Path, head: &str, base: &str, remote: &str, walk_max: usize, range_merges_max: usize, clock_skew: i64, timeout: Duration,
@@ -441,15 +418,11 @@ pub(super) fn check_push_land(
     push_land_losses(repo, where_, head, base, walk_max, range_merges_max, clock_skew, timeout)
 }
 
-/// gen3 `landmerge.losses_for_tip`: the trunk work a push of `head` over the trunk `base` drops, asked after the held
-/// history (`Lander::held`). The one answer `fleet land check` and the rail pre-push's push-land rung
-/// (`Lander::push_land_verdict`) both read.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn push_land_losses(
     repo: &Repo, where_: &Path, head: &str, base: &str, walk_max: usize, range_merges_max: usize, clock_skew: i64, timeout: Duration,
 ) -> Result<(), Stop> {
     if base.is_empty() || base.bytes().all(|b| b == b'0') { return Ok(()); }
-    // gen3 landmerge.py verdict: a pushed tip with more than two parents is refused before anything else is measured.
     let tip = git::run(where_, &["rev-list", "--parents", "-n", "1", head], timeout, &[]);
     if !tip.ok() { return Err(push_land_err(format!("{}'s tree and parents cannot be read: {}\n{UNREAD_OUT}", short(head), tip.said(300)))); }
     let tip_parents: Vec<&str> = tip.out.split_whitespace().skip(1).collect();
@@ -458,9 +431,6 @@ pub(super) fn push_land_losses(
         "whether the pushed tip {} builds on the trunk {} cannot be read ({e}), so which sides this push replaces is UNMEASURED\n{UNREAD_OUT}", short(head), short(base)
     )))?;
     if !builds {
-        // gen3 landmerge.py revert_losses over the sides (trunk, tip) (_sides: a tip that does not build on the trunk has no
-        // lane side but itself): every path the push changes or deletes against the trunk that the tip never touched since
-        // its fork point is trunk work it reverts, a changed-but-kept file as much as a deleted one.
         let mbs = repo.merge_bases(base, head, walk_max).map_err(|e| push_land_err(format!(
             "the merge-base of the trunk side {} and the lane {} cannot be read, so which trunk work this land never saw is UNMEASURED: {e}\n{UNREAD_OUT}", short(base), short(head))))?;
         let Some(fork) = mbs.first().map(String::as_str) else {
@@ -496,8 +466,6 @@ pub(super) fn push_land_losses(
         let (m, p1, p2) = (cols[0], cols[1], cols[2]);
         let on_trunk = |c: &str| repo.is_ancestor(c, base, walk_max, clock_skew).map_err(|e| push_land_err(format!("whether {} is on trunk {} did not read: {e}\n{UNREAD_OUT}", short(c), short(base))));
         if cols.len() > 3 {
-            // gen3 _range_merges + verdict: the newest merge beneath a non-merge tip is the land merge and an octopus there is
-            // refused; any other octopus on the line is a lane's own compose unless one of its parents holds the trunk.
             let whole = at == 0 && tip_parents.len() < 2;
             let mut holds = false;
             for p in &cols[1..] {
@@ -542,7 +510,6 @@ pub(super) fn push_land_losses(
 
 // --------------------------------------------------------------------------- 7. declared gate
 
-/// gen3 `land/pushhook/pushtests.py declared_gate`.
 pub(super) fn check_declared_gate(repo: &Repo, head: &str, timeout: Duration) -> Result<Option<String>, Stop> {
     let refused = |why: String| Stop::new("push-tests", format!("{} REFUSED: {why}", pushtests::TEST_RUNG));
     let unknown = |why: String| refused(crate::gate_reuse::unknown(head, &why));
@@ -587,7 +554,6 @@ fn validate_catalog_blob(path: &str, bytes: &[u8]) -> Result<(), String> {
     Ok(())
 }
 
-/// gen3 `land/pushhook/pushtests.py catalog_preflight`.
 pub(super) fn check_catalog_preflight(repo: &Repo, where_: &Path, base: &str, head: &str, fab_home: &Path, timeout: Duration) -> PreflightOutcome {
     if override_doc(fab_home).get(PREFLIGHT_KEY).and_then(Value::as_bool) == Some(false) {
         return PreflightOutcome::NotRun(format!("{PREFLIGHT_KEY} is off, so the push does not ask it either"));
@@ -616,7 +582,6 @@ pub(super) fn check_catalog_preflight(repo: &Repo, where_: &Path, base: &str, he
 
 // --------------------------------------------------------------------------- 9. selection
 
-/// gen3 `land/pushhook/pushtests.py` selection (`mandatory` + `select.pick`) + gen5 Rust crate selection.
 pub(super) fn check_selection(top: &Path, base: &str, head: &str, fleet_home: &Path, fab_home: &Path, timeout: Duration) -> Result<SelectedOutcome, Stop> {
     let changed = diff_name_only(top, base, head, timeout).map_err(|e| Stop::new("push-tests", format!("[fab push-tests] REFUSED: selection failed: {e}")))?;
     let (mut modules, mut touched, mut guards) = (BTreeSet::new(), BTreeSet::new(), BTreeSet::new());

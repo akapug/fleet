@@ -1,6 +1,3 @@
-// fleetd/hooks/rungs/transcript_read.py as a hosted rule: a hand read or grep of a transcript home is answered with the
-// `cv` verb that does the job, once per context, never a refusal (task/12863, `act.transcript-read`).
-//
 // Ported by hand, branch for branch: the cheap two-`in` gate over the command text and the call's cwd, the skip of the
 // right tools (`fleet`/`fab` and `cv` itself), the first local command that names a transcript home, and the reader
 // with no path of its own that reads the directory it runs in.

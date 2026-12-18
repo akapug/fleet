@@ -1,14 +1,14 @@
-//! Gen5 Duty 5 (`fleetd-bones`) Slice C2 — Seat health, wake, memory, capacity, value, idle, rest & wall-park passes.
-//!
-//! Ported from Gen3 `fleetd/bones/{seathealth,seathealthread,seatwake,seatmem,seatcapacity,seatvalue,idleseat,idleseatread,restlive,reservepark,wallpark}.py`.
-//! All thresholds and windows are carried in typed config structs with named defaults (DECISIONS.md in the plan home: no hardcodes).
 
 #![forbid(unsafe_code)]
 
 pub mod health;
+pub mod hookless;
 pub mod lifecycle;
 
 pub use health::*;
+pub use hookless::{
+    dispatch_rows, row_stale_factor, stale_dispatch_queue, DispatchPartition, ROW_STALE_FACTOR,
+};
 pub use lifecycle::*;
 
 use fleetd_infra::fs::{replace_atomic, LockGuard, ReplaceOptions};
@@ -22,7 +22,6 @@ use std::time::{Duration, Instant};
 // Shared time, formatting, and atomic state helpers
 // ============================================================================
 
-/// Format unix epoch seconds as `HH:MMZ`, matching Gen3 `pk.clock_hm`.
 pub fn clock_hm(at: f64) -> String {
     if !at.is_finite() || at < 0.0 {
         return "?".to_string();
@@ -31,7 +30,6 @@ pub fn clock_hm(at: f64) -> String {
         .map_or_else(|| "?".to_string(), |ts| format!("{}Z", &ts.format_utc_seconds()[11..16]))
 }
 
-/// Format unix epoch seconds as `MM-DD HH:MMZ`, matching Gen3 `pk.clock_day_hm`.
 pub fn clock_day_hm(at: f64) -> String {
     if !at.is_finite() || at < 0.0 {
         return "?".to_string();

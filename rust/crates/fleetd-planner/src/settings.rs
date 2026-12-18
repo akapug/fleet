@@ -1,10 +1,4 @@
 //! The settings this duty reads, and the one write it makes (`subagent_cap.by_family` through `fleet capacity set`).
-//!
-//! Duty 11 owns the settings engine (catalog, overrides, ledger, grants). Until it serves, this module reads gen3's flat
-//! override file `<state root>/settings.json` (`{key: value}`, the file gen3's settings product writes) over the named
-//! defaults below, and writes one key the way gen3's product does: under `settings.json.lock` (flock, shared with gen3's
-//! writer), rereading inside the lock, every other key carried through unchanged, a durable replace, and one intent row
-//! appended to `settings-changes.jsonl` in gen3's row shape. Duty 11 replaces this file behind the same functions.
 
 use fleetd_infra::fs::{replace_atomic, LockGuard, ReplaceOptions};
 use fleetd_store::settings::{timed, val};
@@ -13,21 +7,15 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
-/// Gen3's override file and its ledger: names gen3's own writer uses (fleetd/settings_products.py), so both writers contend
-/// on one lock and append one ledger.
 pub const OVERRIDES: &str = "settings.json";
 pub const LEDGER: &str = "settings-changes.jsonl";
-/// The bound one read of the override file is held to. It cannot be a key of that file (a bound read from what it bounds
-/// is no bound), so it is the one literal here: 16 MiB, past gen3's live overrides (~0.3 MB on 12-03) by fifty times.
+/// The bound one read of the override file is held to.
 pub const OVERRIDES_MAX_BYTES: u64 = 16 << 20;
 
-/// Every key this duty reads, its default, and why. A key absent from the override file reads its default here; gen3's
-/// catalog (fleetd/defaults.d/*.json) holds the same defaults.
+/// Every key this duty reads, its default, and why.
 pub const DEFAULTS: &[(&str, &str)] = &[
-    // The subagent cap words and the family lane budgets (gen3 defaults.d/subagent-cap.json; ["none"] is the empty list).
     ("subagent_cap.by_family", r#"["none"]"#),
     ("subagent_cap.family_lanes", r#"["none"]"#),
-    // The family budget's derivation and its rest (gen3 defaults.d/subagent-cap.json, bones.json; fleetd/familylanes.py).
     ("subagent_cap.family_lanes_derive_s", "3600"),
     ("subagent_cap.family_lanes_unread_retries", "3"),
     ("subagent_cap.family_lanes_floor", "1"),
@@ -35,30 +23,24 @@ pub const DEFAULTS: &[(&str, &str)] = &[
     ("subagent_cap.family_lanes_max_read_age_s", "7200"),
     ("subagent_cap.family_lanes_per_lane_max_age_s", "86400"),
     ("subagent_cap.family_plan_lanes", "[]"),
-    // Divide a family budget among the seats spending it (gen3 familylanes.py ACTIVE_KEY, shipped on).
     ("subagent_cap.family_lanes_active_share", "true"),
-    // The lead's hourly row (gen3 defaults.d/queue.json; fleetd/queue_pull.py mount_lead_tick, runnext.py lead_sender).
     ("runnext.tick_s", "3600"),
     ("runnext.tick_first_s", "600"),
     ("runnext.tick_top", "3"),
+    ("runnext.tick_pairs", "5"),
+    ("runnext.pair_skip_seats", "[]"),
+    ("tasks.priorities", r#"["P0","P1","P2","P3"]"#),
+    ("runnext.task_statuses", r#"["open"]"#),
     ("runnext.tick_seat", r#""""#),
     ("runnext.plan_project", r#""""#),
-    // `fleet plan` (gen3 defaults.d/queue.json, alive.json; fleetd/queue_pull.py plan, feedback_read; fleetd/reliability.py):
-    // how long an answer is held, the feedback control, and the reliability window and low line it prints.
     ("plan.hold_s", "15"),
     ("alive.feedback", "true"),
     ("plan.reliability_window_s", "3600"),
     ("plan.reliability_low", "0.75"),
     ("bones.family_rest.enabled", "true"),
     ("bones.family_rest.look_s", "120"),
-    // The default lane cap of a seat no budget names (owner 11-27 16:41Z: one lane).
     ("subagent_cap.default", "1"),
-    // The width a seat's own -1 word declares (gen3 defaults.d/subagent-cap.json).
     ("subagent_cap.declared_uncapped_width", "12"),
-    // The live census (gen3 defaults.d/subagent-cap.json, hooks.json; fleetd/hooks/subagents.py): how old a child's transcript
-    // may be and still be counted, how much of its tail is read, how far back the parent is searched for a stop envelope and
-    // how many records naming it, which envelope statuses are stops, the harness's interrupt and waiting words, the walk's
-    // wall budget, and how many transcripts a live shell's owner search reads.
     ("subagent_cap.live_max_age_s", "14400"),
     ("subagent_cap.tail_bytes", "65536"),
     ("subagent_cap.notify_window_bytes", "67108864"),
@@ -68,7 +50,39 @@ pub const DEFAULTS: &[(&str, &str)] = &[
     ("subagent_cap.waiting_marker", r#""background work of its own still running""#),
     ("subagent_cap.count_budget_s", "0.7"),
     ("lane_ledger.shell_search_max", "400"),
-    // Whether a proved family share bounds every limit (gen3 defaults.d/mood.json; shipped off there).
+    ("proxydrift.enabled", "true"),
+    ("proxydrift.every_s", "300"),
+    ("proxydrift.bucket_s", "300"),
+    ("proxydrift.window_s", "3600"),
+    ("proxydrift.baseline_s", "86400"),
+    ("proxydrift.min_calls", "200"),
+    ("proxydrift.rate429_floor_pct", "5.0"),
+    ("proxydrift.rate429_factor", "2.0"),
+    ("proxydrift.err_share_ceiling", "15.0"),
+    ("proxydrift.cache_drop_points", "2.0"),
+    ("proxydrift.overload_patterns", r#"["overload","temporarily unavailable"]"#),
+    ("proxydrift.overload_window_s", "900"),
+    ("proxydrift.overload_floor_pct", "10.0"),
+    ("proxydrift.overload_ceiling_pct", "25.0"),
+    ("proxydrift.hang_ms", "120000"),
+    ("proxydrift.hang_statuses", r#"["499","408","504"]"#),
+    ("proxydrift.hang_window_s", "900"),
+    ("proxydrift.hang_floor_pct", "3.0"),
+    ("proxydrift.hang_ceiling_pct", "10.0"),
+    ("proxydrift.ttft_ms", "20000"),
+    ("proxydrift.ttft_floor_pct", "5.0"),
+    ("proxydrift.ttft_ceiling_pct", "25.0"),
+    ("proxydrift.short_min_calls", "20"),
+    ("proxydrift.short_min_hits", "5"),
+    ("proxydrift.short_factor", "3.0"),
+    ("proxydrift.short_clear_ratio", "0.5"),
+    ("proxydrift.collector_dir", r#""{global}/eval""#),
+    ("proxydrift.collector_lag_s", "900"),
+    ("proxydrift.collector_providers", "[]"),
+    ("proxydrift.collector_unit", r#""""#),
+    ("proxydrift.remedy_enabled", "true"),
+    ("proxydrift.room", r#""seats""#),
+    ("proxywatch.outbox_enabled", "true"),
     ("capacity.one_ceiling", "false"),
     ("subagent_cap.ceiling", "[]"),
     (
@@ -79,13 +93,8 @@ pub const DEFAULTS: &[(&str, &str)] = &[
         "capacity.rules",
         r#"["name=codex-credit-floor:target=codex:source=codex-pool:metric=bonus_credits:op=lte:value=20900:cap=1:restore=default","name=native-5h-ceiling:target=native-seats:source=native:metric=window_5h_pct:op=gte:value=80:cap=0:restore=default:account=own"]"#,
     ),
-    // The family a native Claude seat's record leaves out (gen3 seats.native_family).
     ("seats.native_family", r#""claude""#),
     ("seats.native_harness", r#""claude-native""#),
-    // The proxy-dead wall (gen3 defaults.d/seats.json, fleetd/bones/proxywall.py): whether the seat-health pass states a
-    // WALL on a seat whose proxy answered none of its requests for the window while it kept sending — one programmatic
-    // row on the usage-stated ledger, by proxywall, account proxy-dead; false is the rollback (nothing written or lifted).
-    // Off on a node: the hub's resident owns the stated ledger.
     ("seats.proxy_dead_wall", "true"),
     // Seconds of a seat's own proxy-usage rows the wall judges (clipped to the api fold's window), and how far ahead its
     // stated wall resets — or the proxy's Retry-After when later.
@@ -95,21 +104,12 @@ pub const DEFAULTS: &[(&str, &str)] = &[
     // The fewest rate-limit, overload or held answers that wall a window holding a request the provider held open with no
     // token (proxywall THE HOLD): the request minimum above does not apply to a hold.
     ("seats.proxy_hold_min", "2"),
-    // The owner's clock (gen3 defaults.d/quota.json) and where its zone rules are read.
     ("clock.zone", r#""America/Los_Angeles""#),
     ("clock.zoneinfo_dir", r#""/usr/share/zoneinfo""#),
-    // Where this duty finds gen3's records, beneath the state root (gen3: <fleet global>/seats/<seat>.json, seat-catalog.json,
-    // .state/even-pace.json).
     ("planner.seats_dir", r#""seats""#),
-    // Duty 2's gen5 seat records, read over the gen3 register above (a seat in both reads its gen5 record; a seat only
-    // here is still on the board). gen3's dir is a subset: on 12-07 28 live seats written only by gen5 (fleet-front-expert,
-    // cred-steward-seat-next, the fleet-rebuild-* seats) were absent from the board and the door (meta 120a326d). Empty reads none.
-    ("planner.gen5_seats_dir", r#""fleetd-front/seats""#),
+    ("planner.current_seats_dir", r#""fleetd-front/seats""#),
     ("planner.catalog_file", r#""seat-catalog.json""#),
     ("planner.pace_record", r#"".state/even-pace.json""#),
-    // The capacity reading's other gen3 records beneath the state root: the seats' free-slots memos' folder (gen3
-    // seatlive, `stopguard-slots-<seat>.json`) and the burn modes' ledger (gen3 capacity MODES_LEDGER), with the bounds each
-    // read is held to (the record, one memo, the ledger's tail gen3 `_last_rows` reads).
     ("planner.slots_dir", r#"".state""#),
     // Each seat's tool mix on the board (fleetd_seats::toolmix, written by the hooks' record settle): its folder beneath
     // the state root, the window the board sums and one row's span.
@@ -118,10 +118,6 @@ pub const DEFAULTS: &[(&str, &str)] = &[
     ("seat_tools.bucket_s", "3600"),
     ("planner.modes_ledger", r#"".state/capacity-modes.jsonl""#),
     ("planner.pace_record_max_bytes", "16777216"),
-    // The common capacity record's producer (gen3 defaults.d/quota.json, mood.json, bones.json; crate::publisher): how its
-    // record is judged (the pool authority over the account inventory, the posting period and margin of its age bound), the
-    // resident clock and its switch (gen3 paceloop), the kernel's band, windows, sizes, overrides, drain, reset reading,
-    // solver, reserve and horizon, the fold's pace windows and freshness, and the adapters' bounds and the pane host's record.
     ("planner.accounts_file", r#""accounts.json""#),
     ("paceloop.enabled", "true"),
     ("paceloop.first_s", "30"),
@@ -151,63 +147,42 @@ pub const DEFAULTS: &[(&str, &str)] = &[
     ("poolfold.fresh_s", "1200"),
     ("capacity.runway_min_refill_pct", "5"),
     ("pacefold.retain_s", "691200"),
-    // Read by no gen5 code yet, and hashed into the record's configuration stamp (gen3 pacefacts.STAMP_KEYS), so a record
-    // gen3 wrote under the same settings carries its prior across the cutover.
     ("evenpace.homed_view", "true"),
     ("switchrule.idle_fresh_s", "28800"),
-    // The Claude adapter's reads (gen3 defaults.d/quota.json, seats.json, plan-pace.json): the claude and codex homes the census
-    // reads, the pane host's account store, whose probe names the default home's account, how far a dormant account's last
-    // reading may precede its token's lapse, and the weekly spend's window.
     ("claudepace.default_identity_source", r#""probe""#),
     ("seats.orca_user_data", r#""~/.config/orca""#),
     ("seats.orca_exe", r#""orca""#),
     ("usageread.dormant_gap_s", "1200"),
     ("claudepace.burn_window_s", "21600"),
     ("planner.slots_memo_max_bytes", "65536"),
-    // Seconds past the resident's last round before a moved free-slots memo is read: memos are restamped on every seat's
-    // hook events, so a round per write held planner-resident at 32-82% of a core (12-07, meta b70cab24). A memo is fresh
-    // for stopguard.slots_memo_s; 0 reads each write at once (the rollback).
     ("planner.memo_round_floor_s", "10"),
+    // The modes ledger is read whole (reading.rs ledger); a row that does not read makes the holds UNKNOWN while it sits
+    // in the ledger's last this many bytes, after which the rows past it have outlived it.
     ("planner.modes_tail_bytes", "65536"),
-    // The free-slots memos (gen3 defaults.d/stop-clean.json, mood.json): how long one is fresh, and how many are read.
     ("stopguard.slots_memo_s", "300"),
-    // Seconds after an admitted spawn call before the memo writer recounts that session's delayed child birth (gen3
-    // defaults.d/stop-clean.json, seatlive.py).
     ("stopguard.spawn_recount_s", "2"),
-    // Seconds before the memo writer retries a seat's count that did not read (an Antigravity session, a walk past its
-    // budget), when no event that can move the count comes: on 12-07 such a seat recounted on every hook event (meta
-    // b70cab24). 0 retries on every event (the rollback).
     ("stopguard.unread_recount_s", "30"),
-    // The measured mood the memo writer keeps per seat (gen3 defaults.d/mood.json; fleetd/hooks/seatlive.py `measure`).
     ("mood.measured_window_s", "3600"),
     ("mood.measured_points", r#"["refusal=6", "repeat=10", "cap=50"]"#),
     ("mood.measured_grind_at", "25"),
     ("mood.measured_stuck_at", "60"),
     ("mood.measured_loop", r#"["at=4", "gap_s=120"]"#),
-    // Seconds one pass over the process table's task-output holders answers every live-subagent count (the spawn door's
-    // and the memo writer's): a pass reads every process's fd 1 and 2, 18-32 ms on the hub (12-07, meta b70cab24). A
-    // shell born inside the window is counted at the next pass. 0 walks /proc at every count (the rollback).
     ("subagent_cap.shell_snapshot_s", "2"),
-    // The most rows the live-shell owner memo and the transcripts' start indexes each hold (gen3 defaults.d/subagent-cap.json).
     ("subagent_cap.shell_memo_max", "4096"),
-    // The bound one read of the chat roster is held to, where the memo writer reads a seat's project (gen3 seatwho.roster).
     ("planner.roster_max_bytes", "16777216"),
     ("capacity.slots_memo_max", "512"),
-    // The burn modes (gen3 defaults.d/mood.json, quota.json, queue.json; fleetd/capacity.py MODE_DEFAULTS).
     (
         "capacity.mode_table",
         r#"["burn:when=override:pace=until:says=spend the pool to empty by the override's end, reserve included","runahead:when=override:reserve=0:share=1.5:lead_model=fable:says=spend reset-backed surplus that would expire, above even pace, leads on the premium tier, until the override ends or its catch-up is recorded met (family=auto)","coast:when=lands_near_zero<=5:reserve=0:lead_model=opus:says=even pace to the reset, leads back on the base tier","sip:when=dry_before_reset|at_reserve|floor<=10|overspend:share=0.8:says=rebuild room: run under break-even","middle:when=always:quiet:says=spend to the reserve by the reset"]"#,
     ),
     ("capacity.mode_words", r#"["none"]"#),
     ("capacity.hard_reserve", r#"["zai=15"]"#),
-    // apicredit.rs: the dollar-balance ceilings (owner 12-12 18:32Z) and the days of allowance one bank holds.
     ("capacity.api_credit_budgets", r#"[]"#),
     ("capacity.api_credit_bank_days", "7"),
+    ("capacity.api_credit_drain_days", "3"),
     ("capacity.hard_reserve_margin_pct", "5"),
     ("capacity.bind_only_spent_pools", "true"),
-    // gen3 ead82e900f8e: an idle seat proves it does not draw a pool whose own meter measured no spend over this long.
     ("capacity.unspent_still_window_s", "7200"),
-    // gen3 79c6fb287a20: a seat is told the mode and lanes of the pool it draws; off, every seat reads its family's one line.
     ("capacity.mode_per_pool", "true"),
     ("capacity.pool_accounts", "[]"),
     ("capacity.mode.overspend_share", "1.25"),
@@ -217,37 +192,28 @@ pub const DEFAULTS: &[(&str, &str)] = &[
     ("capacity.mode.floor_hold_s", "3600"),
     ("capacity.mode.min_hold_s", "1800"),
     ("capacity.mode.min_hold_escape_pct", "10"),
-    // The lane plan's pass (gen3 lane_plan.pass_s, 0 is off but the mode notices still go out hourly) and how long an
-    // unchanged mode word is held untold after it was last said (gen3 capacity.mode.notice_quiet_s). A WALLED
-    // told while the pool read 0% stays untold, flap and all, while the pool still reads 0% (modetell).
+    // How long the reading must say a new mode, at every pass, before the mode moves (modes.rs judge), and the most lanes a
+    // family's count moves in that time, up or down (modes.rs step_lanes). A wall, an empty pool and a reserve move at
+    // once; a room that jumps past capacity.mode.min_hold_escape_pct moves both at once and says why. An hour, and two
+    // lanes: a two-hour burn that swings either side of break-even moves the mode at most once an hour, and a family's
+    // lanes ramp 10 -> 0 over five hours, never in one pass.
+    ("capacity.mode_min_dwell_s", "3600"),
+    ("capacity.lane_step_max", "2"),
     ("lane_plan.pass_s", "600"),
     ("capacity.mode.notice_quiet_s", "3600"),
-    // The promises the modes count until the readings show them applied, and how far a reading may move from what its
-    // previous reading and pace predict before it is a band event (gen3 defaults.d/mood.json:26,39).
     ("capacity.promised_resets", r#"["none"]"#),
     ("capacity.mode.band_tol_pct", "5"),
-    // The board's load verdict thresholds, the task statuses a seat holds and the priorities it lists, and the title width
-    // of a priority row (gen3 defaults.d/mood.json:284-315,453-466; queue.json:91).
     ("capacity.seat_own_rows", "1"),
     ("capacity.overload_margin", "1"),
     ("capacity.idle_lanes_min", "1"),
     ("capacity.needs_work_min", "1"),
-    // A lead's child-lane floor while its family's mode admits lanes, bounded by its authorized cap (gen3 capacity.py:523,
-    // `seat_caps`; crate::ceilings).
     ("capacity.lead_lane_floor", "2"),
+    ("lane_plan.seat_floor_lanes", "1"),
     ("capacity.held_statuses", r#"["open", "in_progress"]"#),
-    // `fleet capacity longtail`: the families it leaves out (the native claude credential and the codex pool, whose
-    // capacity the pools already show) and the presence floor, `family=N` words (gen3 defaults.d/mood.json, capboard.py
-    // `longtail`/`presence_floors`). The floor ships empty: the lead sets it once the count it judges reads.
     ("capacity.baseload_families", r#"["anthropic", "codex"]"#),
     ("capacity.presence_floor", r#"["none"]"#),
-    // The width sensor (gen3 defaults.d/mood.json:307-368,650; bones.json:368-370; fleetd/bones/width.py, widthread.py,
-    // widthresource.py, idleseat.py): the obligation waits, the binding resources and their evidence ages and bound, the
-    // ready and lead-queue statuses, and the idle-seat pass that reads every seat's width.
     ("capacity.under_width_obligation_s", "1800"),
     ("capacity.owing_resurface_s", "300"),
-    // Seconds before a row a seat still owes is told again; 0 tells each (seat, row) once (12-07 meld R13, 12-09 hl/67: gen3's
-    // episode-keyed post re-told one unchanged row at every memo lapse, every 10-25 minutes, after the seat had answered).
     ("capacity.owing_retell_s", "0"),
     ("capacity.width_resources", r#"["*=credit", "local-ai-claude=gpu:*"]"#),
     ("capacity.width_hardware_snapshot", r#""~/.local/state/box-booking/plan.json""#),
@@ -258,15 +224,8 @@ pub const DEFAULTS: &[(&str, &str)] = &[
     // A row is held, so neither a ready row of the idle-credit nag nor owed by the lane deficit (width.rs `Holds`), when its
     // placement record (`placed.state`, the placement door's `fab task place --hold`) reads one of these states.
     ("capacity.width_hold_states", r#"["held"]"#),
-    // The row fields that name a parent: a row an OPEN row names through one of them is an umbrella, whose children carry
-    // the work, so it is never ready work nor owed (gen3 verbs open_children reads the same two links).
     ("capacity.width_umbrella_links", r#"["parent", "continues"]"#),
-    // A row with a live stand-down (gen3 taskrows.standdown_blocks_offer) is held from the lane deficit and the idle-credit
-    // nag as the work-offer rung holds it from an idle seat; false reads stand-downs nowhere here (12-09: hl/67, stood
-    // down by the owner's pause since 10-28, was asked for four times in two hours).
     ("capacity.width_hold_standdown", "true"),
-    // gen3 defaults.d (fab catalog) tasks.standdown.principal_lift_max_h: the most a stand-down whose until has passed
-    // stays parked while its reason re-test is owed.
     ("tasks.standdown.principal_lift_max_h", "72"),
     ("capacity.lead_queue_statuses", r#"["open"]"#),
     ("bones.idleseat.enabled", "true"),
@@ -274,18 +233,18 @@ pub const DEFAULTS: &[(&str, &str)] = &[
     ("capacity.priority_ranks", r#"["P0", "P1"]"#),
     ("burst.title_chars", "64"),
     ("evenpace.reserve_pct", "25"),
+    ("capacity.mode.short_wall_h", "1.5"),
+    // The owner's held weekly resets (capacity.banked_resets, or the provider's own count) count in the burn modes at
+    // the holding member's share, as a promised reset does; off, they stay the reserve's note alone, as the board kept
+    // them since f88bc43717. Read by modes.rs declared().
+    ("capacity.mode_counts_held_resets", "true"),
     ("lane_plan.min_window_h", "0.5"),
     ("lane_plan.burn_per_lane", r#"["none"]"#),
     ("lane_plan.default_burn_pct_per_lane_h", "0.4"),
-    // The provider meter catalogue: empty reads the one shipped with gen5 (gen3 `meters.CATALOG` is its package file,
-    // meters::SHIPPED_CATALOG); a path overrides it beneath the state root. The key-429 pass's record
-    // (`keyspend.record_path`) beneath the state root. The pass cadence (gen3 defaults.d/bones.json) controls probe time
-    // and staleness.
     ("planner.meters_catalog", r#""""#),
     ("planner.meters_catalog_max_bytes", "1048576"),
     ("planner.keyspend_record", r#"".state/keyspend.json""#),
     ("bones.key429.sample_s", "60"),
-    // The key 429 alarm (gen3 defaults.d/bones.json, incidents.json, proxy-address.json, seats.json; key429/).
     ("bones.key429.enabled", "true"),
     ("bones.key429.window_min", "10"),
     ("bones.key429.share", "0.01"),
@@ -307,41 +266,27 @@ pub const DEFAULTS: &[(&str, &str)] = &[
     ("proxyaddr.units", r#"["fleet-proxy-%s.service"]"#),
     ("seats.node_census_ssh", r#""ssh""#),
     ("seats.vendor_reset_zone", r#"["zai=Asia/Shanghai", "opencode=local"]"#),
-    // The readers' own records and the bounds their readings are judged by (gen3 defaults.d/quota.json, fleetd/meters.py
-    // `_BOUNDS`): the money snapshot the moneyread pass writes, the vendor probe's record and its name, and each reader's
-    // max age and probe period. The money snapshot has no gen3 setting (gen3 derives `<global>/.state/money-readers.json`).
     ("planner.money_record", r#"".state/money-readers.json""#),
     ("moneyread.enabled", "true"),
     ("moneyread.first_s", "45"),
     ("moneyread.interval_s", "1800"),
     ("vendorread.max_age_s", "2400"),
     ("vendorread.poll_s", "600"),
+    ("golimits.poll_s", "21600"),
     ("vendorread.record_name", r#""vendor-usage.json""#),
-    // Whether the vendor meter states the OpenCode Go walls it reads on the usage-stated ledger (gen3 defaults.d/quota.json,
-    // 757223d19590; off is the rollback: the meter still reads, nothing is stated).
     ("vendorread.state_walls", "true"),
-    // Whether fleetd holds the vendor meter's pass (gen3 defaults.d/quota.json:924).
     ("vendorread.enabled", "true"),
-    // The vendor meter's probe (gen3 defaults.d/quota.json): its first tick after start and the bound on one vendor request.
-    // gen3's vendorread.antigravity_quota is retired: no antigravity login is ever asked (owner policy 2026-12-02).
     ("vendorread.first_s", "90"),
     ("vendorread.timeout_s", "20"),
     // How long the vendor pass's one worker (its probe, off duty 5's clock) may run before a look at it answers Failed
     // naming it; no second worker starts either way. One poll: a probe still running when its next poll comes due is late.
     ("vendorread.inflight_cap_s", "600"),
     ("orcaread.max_age_s", "1200"),
-    // The capacity probe (gen3 defaults.d: capacity.probe_interval_s, capacity.native_history, capacity.native_fresh_s,
-    // capacity.rule_word_days, home.intent_log_file): its interval, the native usage history it reads and how fresh a row
-    // must be, how many owner days a probe word stands, and the fleet intent log each ruling it moves is written to.
     ("capacity.probe_interval_s", "300"),
     ("capacity.native_history", r#""~/.cache/fleet/native-usage-history.jsonl""#),
     ("capacity.native_fresh_s", "4200"),
     ("capacity.rule_word_days", "1"),
     ("home.intent_log_file", r#""intent-log.txt""#),
-    // The burn-to-reset mode (burnreset.rs, task/13677; owner 12-07 1:10am PT): its login words (none: off), the 5h percent
-    // that stops new agents (owner 1:27am PT: 80) and the one that counts as the wall a seat stops at, the full week, how far
-    // under it a noticed week must read to be the owner's reset, the pace slack, the raise step and the hub calm it waits
-    // for (load5 under 16 for 10 min, the lead's rule after the 12-07 00:20 hub pin), its state file and bounds.
     ("capacity.burn_to_reset.logins", "[]"),
     ("capacity.burn_to_reset.stop_5h_pct", "80"),
     ("capacity.burn_to_reset.wall_5h_pct", "100"),
@@ -354,14 +299,10 @@ pub const DEFAULTS: &[(&str, &str)] = &[
     ("capacity.burn_to_reset.loadavg_file", r#""/proc/loadavg""#),
     ("capacity.burn_to_reset.state_file", r#"".state/burn-to-reset.json""#),
     ("capacity.burn_to_reset.state_max_bytes", "1048576"),
-    // The cap word expiry notice (capexpiry.rs; row c5da727b item f, 12-07: four codex words ended on 12-05 untold): how
-    // long before a word's owner-zone day ends its owners are told, and the record of what was told and its bound.
     ("capacity.expiry_notice_lead_s", "86400"),
     ("capacity.expiry_notice_state_file", r#"".state/cap-expiry-notice.json""#),
     ("capacity.expiry_notice_state_max_bytes", "1048576"),
     ("usageread.interval_s", "600"),
-    // The longtail usage pass (orcaread.rs; gen3 defaults.d/quota.json): whether fleetd holds it, its first run and poll,
-    // the host read's bound, the refresh spacing it doubles between, and its record and paced history under .state.
     ("orcaread.enabled", "true"),
     ("orcaread.first_s", "60"),
     ("orcaread.poll_s", "300"),
@@ -370,9 +311,6 @@ pub const DEFAULTS: &[(&str, &str)] = &[
     ("orcaread.refresh_max_s", "3600"),
     ("orcaread.record_name", r#""longtail-usage.json""#),
     ("orcaread.history_name", r#""longtail-usage-history.jsonl""#),
-    // The native usage pass (usageread.rs; gen3 defaults.d/quota.json, mood.json): whether fleetd holds it, its first run
-    // and poll, the accounts a tick reads, the cooldown a rate-limited account waits, the pace windows, the banked-reset
-    // field words, the keepalive's client and spacing, the native history, and the claude homes it walks.
     ("usageread.enabled", "true"),
     ("usageread.first_s", "45"),
     ("usageread.poll_s", "60"),
@@ -385,34 +323,24 @@ pub const DEFAULTS: &[(&str, &str)] = &[
     ("usageread.keepalive_client", r#""claude""#),
     ("usageread.keepalive_min_s", "1800"),
     ("usageread.keepalive_timeout_s", "90"),
-    // The stale-read alarm (usageread.rs reads_item; gen3 defaults.d/quota.json, bones.json): the oldest a held account's
-    // last good reading may be, and the stack wake that pages it: the minutes after onset, and the seat it goes to (the
-    // lead seat, else the integrator, else the trunk keeper's escalation seat).
     ("usageread.stale_alarm_s", "2700"),
-    // Off: an account no seat runs on reads unused and never breaks the alarm (12-12 02:57Z); on: every held account pages.
+    // Off: an account no seat runs on reads unused and never breaks the alarm; on: every held account pages.
     ("usageread.alarm_unused_accounts", "false"),
     // Days past its last good reading after which a held account no seat runs on reads unused, never the red STALE.
     ("accounts.unused_retired_days", "14"),
     ("stack.wake_min", "10.0"),
     ("stack.lead_seat", r#""""#),
     ("tasks.trunk_keeper.escalation_seat", r#""""#),
-    // The longtail pools (orcaread.rs pools; gen3 defaults.d/quota.json): the provider pairs read as one pool, the
-    // providers another producer publishes, and the ones whose plan or credential ended.
     ("orcaread.merged_families", r#"["grok=cursor"]"#),
     ("orcaread.skip_providers", r#"["claude", "codex"]"#),
     ("orcaread.retired_providers", r#"["muse", "minimax", "zcode", "kimi"]"#),
     ("evenpace.reset_drop_pct", "2"),
     ("capacity.native_history", r#""~/.cache/fleet/native-usage-history.jsonl""#),
     ("quota.claude_homes", r#""~/.claude-homes""#),
-    // The native usage reader's record: beside gen3's capacity.native_history, under the fleet user's home.
     (
         "planner.usage_record",
         r#""~/.cache/fleet/usage-reader.json""#,
     ),
-    // The plan-pace reading (gen3 fleetd/defaults.d/plan-pace.json; pace.rs): its window, freshness, the resident's refresh
-    // floor, the shelf's first read and the agents it skips, the fair-share span and delay bound, the pressure and hold
-    // shares, the fewest calls judged, the key fields, and where the limits record, the collector's rows and the kept
-    // targets are ({global} is the state root).
     ("planpace.error_window_s", "600"),
     ("planpace.max_age_s", "300"),
     ("planpace.refresh_s", "15"),
@@ -423,8 +351,6 @@ pub const DEFAULTS: &[(&str, &str)] = &[
     ("planpace.headroom_cut_share", "0.85"),
     ("planpace.error_share_hold", "0.03"),
     ("planpace.error_min_calls", "50"),
-    // The target controller and the death scan (gen3 plan-pace.json): the raise share, cadence, step, cut and ceiling, and
-    // how old a builder transcript is still read and the API-error texts that make its end a rate-limit death.
     ("planpace.headroom_raise_share", "0.7"),
     ("planpace.target_step_s", "60"),
     ("planpace.target_step_up", "2"),
@@ -440,30 +366,23 @@ pub const DEFAULTS: &[(&str, &str)] = &[
     ("planpace.record_max_bytes", "1048576"),
     // Bytes one read of the resident's inotify queue takes (fleetd_infra::wait::Waiter; at least one record with a name).
     ("planner.watch_buffer_bytes", "65536"),
-    // How long a settings write waits for gen3's writer to let go of the lock, and how often it retries.
     ("planner.settings_lock_wait_s", "5.0"),
     ("planner.settings_lock_poll_s", "0.02"),
-    // STATED usage readings (gen3 usagestated.py, defaults.d/quota.json and mood.json): the used percent at or past which a
-    // stated reading walls its account's seats, how many hours such a wall holds with no confirming refusal, and the reset
-    // jitter within which a re-pasted countdown counts as the same reading.
     ("usagestated.wall_pct", "100"),
     ("usagestated.wall_ttl_h", "12"),
-    // A stated pool stands in for a meter only while its newest reading is younger than this (gen3 12-06 13:03:55Z: a
-    // 9-day-old row stood in for zai's failed meter and lifted its hard reserve).
     ("usagestated.stand_in_max_age_s", "43200"),
-    // The live meter that covers a stated family a person typed under another word (owner-paste rows typed `gemini` for
-    // the Neon pane's Antigravity quota, 12-08): such rows never stand as a second pool beside the meter's own.
+    // The live meter that covers a stated family a person typed under another word: such rows never stand as a second
+    // pool beside the meter's own.
     ("usagestated.meter_families", r#"["gemini=antigravity"]"#),
     // The board folds a pool that does not read and whose newest reading is older than this (or whose every seat is
     // retired) into one line, its UNKNOWN mode with it (board.rs fold_unread); 0 folds none.
     ("capacity.board.fold_unread_s", "86400"),
     ("evenpace.reset_tolerance_s", "300"),
-    // How long a stated write waits for gen3's ledger writer to let go of its flock, and how often it retries (gen3
-    // ledgerfile.DEFAULT_LOCK_WAIT_S is 30 s; the poll is the 5 ms gen3's pk.flock_ex steps by).
     ("usagestated.lock_wait_s", "30.0"),
     ("usagestated.lock_poll_s", "0.005"),
-    // The account switch (gen3 fleetd/defaults.d/autoswitch.json, quota.json switchrule.*, capacity.observed_readings,
-    // seats.json; the agy keys from gen3 e608c99a76, after the pin): autoswitch/mod.rs, autoswitch/agy.rs.
+    ("accounts.store", "true"),
+    ("accounts.store_root", r#""{global}/accounts/claude""#),
+    ("accounts.retire_suffix", r#"".retired-%Y-%m-%d""#),
     ("accounts.fleet_home_path", r#""{fleet}/fleet-claude-home""#),
     ("accounts.fleet_home_history_file", r#""fleet-home-targets.json""#),
     ("accounts.fleet_home_history_max", r#"8"#),
@@ -484,7 +403,7 @@ pub const DEFAULTS: &[(&str, &str)] = &[
     ("autoswitch.kick_settle_s", r#"15"#),
     ("autoswitch.resume_lookback_s", r#"21600"#),
     ("autoswitch.agy_enabled", r#"true"#),
-    ("autoswitch.agy_seats", r#"["fleet-rebuild-neon"]"#),
+    ("autoswitch.agy_seats", r#"["fleet-main-neon"]"#),
     ("autoswitch.agy_accounts", r#"["acct1=","acct2=HOME=~/.fleet/agy-homes/acct2 XDG_CONFIG_HOME=~/.fleet/agy-homes/acct2/.config AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1"]"#),
     ("autoswitch.agy_orca_accounts", r#"[]"#),
     ("autoswitch.agy_source", r#""auto""#),
@@ -501,16 +420,6 @@ pub const DEFAULTS: &[(&str, &str)] = &[
     ("autoswitch.agy_usage_timeout_s", r#"60"#),
     ("capacity.agy_lanes_per_100pct", r#"10"#),
     ("capacity.agy_lanes_max", r#"20"#),
-    // The agy account meter (agymeter.rs; gen3 agyswitch save_usage, capacity _agy_account_rooms): the record's name under
-    // <state root>/.state (gen3 USAGE_RECORD), how long it stands as each account's reading (gen3 defaults.d/autoswitch.json
-    // autoswitch.agy_usage_max_age_s, four passes), the pass's first run after mount and its period (gen3's was the
-    // switch's autoswitch.every, 300s), and the vendor CLI it runs (gen3 took the managed seat's own binary; PATH-resolved).
-    // The main-seat pace (modes.rs MainPace, autoswitch/agy.rs `pace`; owner 12-10, row af9993d1): the shortest fold pace
-    // window of at least this long is the seat's burn; past this many times the pace that reaches the next refill of any
-    // account, the one working seat on a SIP pool rests the overspend's payback, within these bounds; the switch; and the
-    // owner's per-seat burst words (`seat=burst:until=YYYYMMDDTHHMMZ[:because=WORDS]`).
-    // Whether a roster seat bound to no account stays a possible spender of an account-bound pool (gen3 c91801772739,
-    // fd94411182c0: on) or reads UNKNOWN, never its spender (row af9993d1, 12-10: off, the default).
     ("capacity.unbound_seat_draws", "false"),
     ("pace.main_window_s", "7200"),
     ("pace.main_over_ratio", "1.25"),
@@ -551,10 +460,6 @@ pub const DEFAULTS: &[(&str, &str)] = &[
     ("capacity.observed_readings", r#"[]"#),
     ("seats.integrator_seat", r#""""#),
     ("seats.orca_switch_guard", r#""warn""#),
-    // gen3 literals made settings (autoswitch.py and cli_autoswitch.rs): the bound of the state file's and a home's
-    // .claude.json/.credentials.json reads (MAX_CLAUDE_JSON_BYTES), the access token's lapse margin (live margin_s), the
-    // refusal and resume transcript tails (REFUSAL_TAIL_BYTES, RESUME_TAIL_BYTES), the limit dialog's settle and its rows from
-    // the screen's end (DIALOG_SETTLE_S, DIALOG_LAST_ROWS), and the owner's own Claude home routing never targets.
     ("autoswitch.state_max_bytes", "16777216"),
     ("autoswitch.claude_json_max_bytes", "16777216"),
     ("autoswitch.token_margin_s", "60"),
@@ -562,8 +467,6 @@ pub const DEFAULTS: &[(&str, &str)] = &[
     ("autoswitch.resume_tail_bytes", "8388608"),
     ("autoswitch.dialog_settle_s", "1.0"),
     ("autoswitch.dialog_last_rows", "6"),
-    // gen3 clear_dialogs answered every post-switch limit dialog with no switch: true restores it (task/13793). Off, no
-    // pane is read or written and the dialogs read as unbound, as before the fenced write was bound.
     ("autoswitch.dialog_auto_send", "true"),
     // Claude Code's account question after a switch (2.1.347: "This session belongs to another account"). Copying shares
     // the seat's conversation with the account the fleet home now burns, so answering it is the owner's choice: true chooses
@@ -575,11 +478,6 @@ pub const DEFAULTS: &[(&str, &str)] = &[
     // message, which can come hours after the switch was recorded. 0 looks only until the switch is recorded.
     ("autoswitch.account_question_look_s", "86400"),
     ("autoswitch.owner_home", r#""~/.claude""#),
-    // The one price function's weights and model prices (gen3 defaults.d/quota.json:223-226, read by fleetd/tokencost.py
-    // `ratios` and `model_price`): what one cached read, 5-minute and 1-hour cache write weigh against one uncached input
-    // token (Anthropic's published multipliers, the fallback for a model without its vendor's own cache columns), and
-    // `<model>:<input>/<output>[/<cache read>[/<5m write>[/<1h write>]]]` dollars per million tokens (the sourced list prices of
-    // tokencost::model_prices; a word's own cache prices weigh its cache tokens in place of the ratios).
     ("tokencost.cache_read_ratio", "0.1"),
     ("tokencost.cache_write_5m_ratio", "1.25"),
     ("tokencost.cache_write_1h_ratio", "2.0"),
@@ -587,12 +485,7 @@ pub const DEFAULTS: &[(&str, &str)] = &[
         "tokencost.model_prices",
         r#"["claude-opus-5-5:4/20", "claude-fable-5-2:8/40", "claude-sonnet-5-5:2/10", "claude-haiku-5-5:0.1/0.5", "claude-haiku-4-5-20251001:1/5", "deepseek-v4.1-flash:0.3/1.2", "glm-5.3:1.4/4.4", "gpt-6.1-sol:2/10", "gpt-6.2-sol:2/10", "gpt-6-luna:0.1/0.5", "gpt-6.2-astra:8/40", "gpt-image-2:8/30"]"#,
     ),
-    // Seconds past which the token-cost record reads UNKNOWN with its age instead of its numbers (gen3 defaults.d/quota.json, 4d260de0).
     ("tokencost.record_max_age_s", "172800"),
-    // `fleet q code-mode` (codemode.rs, gen3 defaults.d/door.json): the listed seats and the Claude config homes their
-    // transcripts are under, each arm's window and the lookback read for the split, the slack read before the window so a
-    // mode row's time can come from the row before it (gen3 HOUR), the seek's bisection grain and probe (gen3 agentcost.seek's
-    // 1 MiB and 64 lines), the read chunk (gen3 agentcost.CHUNK) and how long an unread transcript's cursor is kept.
     ("seatconfig.code_mode_seats", "[]"),
     ("seatconfig.claude_homes", r#"["~/.claude", "~/.claude-homes/*", "~/.config/orca/claude-profiles/*/home", "{fleet_home}/fleet-claude-home"]"#),
     ("codemode.hours", "24.0"),
@@ -607,7 +500,8 @@ pub const DEFAULTS: &[(&str, &str)] = &[
     ("agentcost.retain_h", "48"),
     ("agentcost.window_h", "24"),
     ("agentcost.checkpoint_every_s", "600"),
-    // `fleet q context-cost` (gen3 defaults.d/quota.json:216-222).
+    ("agentcost.cache_lifetime_s", "3600"),
+    ("agentcost.read_wall_s", "20"),
     ("contextcost.window_h", "24"),
     ("contextcost.retain_h", "48"),
     ("contextcost.refresh_s", "60"),
@@ -618,19 +512,15 @@ pub const DEFAULTS: &[(&str, &str)] = &[
     ("keyspend.cutoff_rows", r#""skip""#),
     ("seats.facts_publish_s", "300"),
     ("seats.facts_cold_fold_mb_s", "8"),
-    // The seat.facts model fallback's transcript tail (gen3 defaults.d/seats.json; cli_autocompact SeatModels).
     ("seats.transcript_tail_bytes", "262144"),
-    // The board's minutes axes window (gen3 defaults.d/quota.json; cli_capacity_board.rs read_proxy_usage_minutes).
     ("proxyusage.axes_retain_s", "7200"),
     ("proxyusage.axes_slack_s", "1800"),
     ("proxyusage.bucket_s", "60"),
     ("proxyusage.retain_s", "691200"),
-    // `fleet burn` (gen3 defaults.d: quota.json, proxywatch.json, evenpace.json, timerhealth.json, seats.json; burn.rs).
     ("burn.pass_unit", r#""fleet-proxywatch""#),
     ("timerhealth.cadence", r#"["none"]"#),
     ("proxywatch.interval_s", "900"),
     ("proxywatch.cache_fresh_margin_s", "600"),
-    // Resident proxywatch posting pass (gen3 defaults.d/quota.json; proxywatch.rs).
     ("proxywatch.pass_enabled", "true"),
     ("proxywatch.first_delay_s", "30"),
     ("proxywatch.dark_every_s", "60"),
@@ -640,8 +530,12 @@ pub const DEFAULTS: &[(&str, &str)] = &[
     ("proxywatch.canary_workers", "16"),
     ("proxywatch.canary_models", "[]"),
     ("proxywatch.canary_skip_families", r#"["cursor","openrouter"]"#),
+    // A codex proxy's quota cooldown on an account the vendor's reading says is allowed again (proxyquota.rs).
+    ("proxywatch.quota_clear_enabled", "true"),
+    ("proxywatch.quota_clear_proxies", r#"["*"]"#),
+    ("proxyusage.secret_file", r#""mgmt.token""#),
+    ("proxyusage.timeout_s", "2"),
     ("codexpace.bonus_tokens_per_credit", "0"),
-    // The Codex budget, history, runway and per-seat burn pass (gen3 defaults.d/quota.json; codexbudget.rs).
     ("codexbudget.usage_url", r#""https://chatgpt.com/backend-api/wham/usage""#),
     ("codexbudget.probe_timeout_s", "15"),
     ("codexbudget.soft_ceiling_pct", "90"),
@@ -668,16 +562,17 @@ pub const DEFAULTS: &[(&str, &str)] = &[
     ("capacity_pool.account_classes", r#"["pro","team"]"#),
     ("capacity_pool.wall_min_hours", "168"),
     ("burnflags.walled_until_max_s", "21600"),
+    ("burnflags.change_dwell_s", "1200"),
+    ("burnflags.elapsed_lead_pct", "25"),
     ("proxy.freeze_on_wall", "true"),
     // The bound one read of a burn record is held to, and how long `fleet burn certify` waits for its store's lock.
     ("burn.record_max_bytes", "16777216"),
     ("burn.certify_lock_wait_s", "5"),
     ("proxyusage.seek_slack_s", "86400"),
-    // Credential-home roots, codex seat-capacity baselines, and statkey's racy-clean window (gen3 defaults.d/quota.json
-    // and defaults.d/fleetd.json; fleetd/credhomes.py).
     ("quota.codex_homes", r#""~/.codex-homes""#),
     ("codexhomes.baseline_pro_seats", "3"),
     ("codexhomes.baseline_other_seats", "1"),
+    ("codexhomes.tail_bytes", "65536"),
     ("fleetd.stat_racy_s", "2"),
 ];
 
@@ -705,7 +600,7 @@ impl Settings {
         let stat = match std::fs::symlink_metadata(&path) {
             Ok(m) if m.is_file() => {
                 let stamp = (m.dev(), m.ino(), m.size(), m.mtime(), m.mtime_nsec(), m.ctime(), m.ctime_nsec());
-                let now = fleetd_infra::time::UtcTimestamp::now().map_or(0.0, fleetd_infra::time::UtcTimestamp::as_unix_f64);
+                let now = fleetd_infra::time::unix_now_ns().map_or(0.0, |ns| ns as f64 * 1e-9);
                 let changed = (m.mtime() as f64 + m.mtime_nsec() as f64 * 1e-9).max(m.ctime() as f64 + m.ctime_nsec() as f64 * 1e-9);
                 Some((stamp, now - changed >= 2.0))
             }
@@ -798,9 +693,6 @@ impl Settings {
     }
 }
 
-/// Write `key` = `value` (a words list; empty writes the `none` sentinel) under the overrides' lock, with gen3's intent
-/// row. `before` is what the caller judged against: a write whose standing value moved meanwhile is refused, never merged
-/// over.
 pub fn write_words(
     root: &Path,
     key: &str,
@@ -867,7 +759,6 @@ pub fn write_words(
     f.write_all(&line)
         .and_then(|()| f.sync_all())
         .map_err(|e| format!("the settings ledger did not take the row: {e}"))?;
-    // The file keeps the mode it had (gen3's writer leaves it group-readable); a new one is the owner's alone.
     let mode = std::fs::metadata(root.join(OVERRIDES))
         .map(|m| std::os::unix::fs::PermissionsExt::mode(&m.permissions()) & 0o777)
         .unwrap_or(0o600);
@@ -968,7 +859,7 @@ fn planner_defaults_have_catalog_entries() {
         "keyspend.cutoff_rows",
         "planner.accounts_file",
         "planner.catalog_file",
-        "planner.gen5_seats_dir",
+        "planner.current_seats_dir",
         "planner.keyspend_record",
         "planner.meters_catalog",
         "planner.meters_catalog_max_bytes",
@@ -1004,8 +895,6 @@ fn planner_defaults_have_catalog_entries() {
 
 #[cfg(test)]
 mod ledger_stream_tooth {
-    //! The 12-07 memory tooth: this reader over a 64 MiB ledger whose answer is small holds at most a quarter of the file
-    //! at once (the thread's heap high water, crate::teeth::PeakCounting); read whole, it held the file and more.
     use super::*;
     use crate::teeth::{peak, tooth_ledger, TOOTH_PEAK_MAX};
 

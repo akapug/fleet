@@ -13,9 +13,6 @@ import (
 	"github.com/akapug/fleet/client/internal/proto"
 )
 
-// dedupeFront is a fake fleetd that keeps the rows it commits and dedupes a seat's own row by id, as both fronts do
-// (fleetd/chatread/post.py _commit_append; fleetd-chat chain::commit_append). While lie is set, a commit that stores its row
-// answers work_saturated anyway: the 12-02 20:23Z shape, a post that said NOT STORED after it had stored.
 type dedupeFront struct {
 	mu   sync.Mutex
 	rows []string // the ids committed, in order, once each
@@ -90,8 +87,7 @@ func (f *dedupeFront) answer(request map[string]any) map[string]any {
 	return map[string]any{"ok": false, "error": "unknown_op"}
 }
 
-// 12-02 20:23Z: under saturation a post said NOT STORED (or timed out) after it had stored, the caller reran it, and each rerun
-// minted a fresh row id, so one WITHDRAWN row was stored 4x. A rerun of the same post keeps its row id, so it is stored once.
+// A rerun of the same post keeps its row id, so it is stored once.
 func TestARerunOfAPostThatSaidNotStoredStoresItOnce(t *testing.T) {
 	t.Setenv("XDG_RUNTIME_DIR", t.TempDir())
 	front := &dedupeFront{lie: true}

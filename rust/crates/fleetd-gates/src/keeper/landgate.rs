@@ -1,28 +1,9 @@
-//! The gen5 suite: scripts/land's own gate, never a second suite definition here.
-//!
-//! gen3's keeper judged a tree's Python test modules (`tests/**/test*.py`, run by body.py). A gen5 tree is a Rust and Go
-//! workspace with none: its whole suite is the land gate, `scripts/land-gate` on fab building the tree's own go/client
-//! (gen3's client vendored at its pin), the very run every gen5 land's `check: suite` step gates (scripts/land points 2 and 3b). A tree
-//! that holds `scripts/land` and `scripts/land-gate` and no Python test module is judged by one part, [`MODULE`], whose
-//! job is `scripts/land --baseline SHA` in the keeper's checkout: main's own gate at SHA, with scripts/land's gate
-//! command, input, fab placement, infrastructure retries and red verification, its verdict cached in the land queue's
-//! baseline store, so the land's next red on that main subtracts against the run the keeper judged and no gate runs twice.
-//!
 //! Its answer, on stdout:
 //!   `land-baseline: SHA green|red job JOB|cached`, then scripts/land's itemize lines (`I NAME` a named failure,
 //!   `U WHAT` one the land-gate protocol could not name), or
 //!   `land-baseline: SHA none WHY` (no verdict: the module is unread, never green).
 //! A named failure is the red id `land-gate.NAME` (so [`super::pass::module_of`] maps it to the one module); an unnamed
 //! one is the module itself red, its diagnostic the `U` lines, as body.py reads a crash.
-//!
-//! A red is one run's word on a loaded node, and the answer may be that run's, cached by the land queue (12-12: main
-//! 5c5527b1dc read red on duty01_heap_census in job_c91df52111d57bc9cc3c00d3 on gate-host-b beside two other gates, passed in
-//! job_f7f41c40e93c071ae8bbbde7 on gate-host-c, yet the keeper published it "confirmed alone", routed it and staged a revert;
-//! a forced pass re-read the same cached run). So every named Cargo red is confirmed by a fresh run of that test alone,
-//! [`confirm_argv`] (`scripts/land --confirm SHA`): red when it fails again, flaky when it passes alone, and unread when
-//! nothing reads it. A red part that names no failure (a crash, a part cut off or cancelled, an infrastructure fault)
-//! is the module unread, never red. A clippy, check, Go or doc red no alone run can read stays red on first sight
-//! ([`JudgeSeen::first_sight`]), and the verdict says so. Each run's job is asked of fab for its node and isolation.
 
 use super::conf::Conf;
 use super::pass::{JobOutput, JobRunner, JudgeSeen};
@@ -32,7 +13,6 @@ use std::collections::BTreeMap;
 use std::path::Path;
 use std::time::Duration;
 
-/// The one module of a gen5 suite.
 pub(crate) const MODULE: &str = "land-gate";
 /// The files that make a tree's suite scripts/land's gate.
 const GATE_FILES: [&str; 2] = ["scripts/land", "scripts/land-gate"];
@@ -59,7 +39,6 @@ pub(crate) fn holds(top: &Path, sha: &str, bound: Duration) -> Result<bool, Stri
     Ok(GATE_FILES.iter().all(|f| listed.contains(f)))
 }
 
-/// Whether a pass's groups are the gen5 suite (its one module, whatever subset a pass filtered them to).
 pub(crate) fn is_suite(groups: &[(Vec<String>, Vec<String>)]) -> bool {
     let mut mods = groups.iter().flat_map(|(_, ms)| ms.iter());
     mods.next().is_some_and(|m| m == MODULE) && mods.all(|m| m == MODULE)
@@ -99,8 +78,6 @@ fn door_argv(top: &Path, sha: &str, wall: Duration, door: &str) -> Vec<String> {
     ]
 }
 
-/// Seconds the job keeps free at the end of its wall, for scripts/land's own steps around its gates (the gen3-client
-/// export, the worktree, the red's verification).
 pub(crate) const WALL_MARGIN_S: u64 = 300;
 /// Gate attempts per answer: the first and one infrastructure retry.
 const ATTEMPTS: u64 = 2;
@@ -278,18 +255,11 @@ fn hold_unread(seen: &mut JudgeSeen, why: String) {
     seen.diagnostics.insert(module, bounded(&why));
 }
 
-/// gen5's judge: one `scripts/land --baseline` job at `sha`, read into the pass's evidence, and for a red that names Cargo
-/// tests, one fresh `scripts/land --confirm` job that runs them alone ([`confirm`]).
 pub(crate) fn judge(top: &Path, sha: &str, conf: &Conf, runner: &dyn JobRunner) -> JudgeSeen {
-    // scripts/land bounds each gate attempt itself (LAND_TIMEOUT_S, LAND_GATE_INFRA_RETRIES); this is the keeper's own
-    // ceiling on the whole answer, the wall a gen3 part had.
     let wall = Duration::from_secs((conf.part_wall_s + conf.queue_allowance_s).max(60) as u64);
     let ans = runner.run_job(&argv(top, sha, wall), wall);
     let mut seen = JudgeSeen::default();
     let cached = answered_cached(&ans.text, sha);
-    // A verdict stands only on the answer's own exit 0 (scripts/land --baseline exits 0 for green and red, 2 for none): a
-    // green line from a run that then failed, or was cut off at the wall, is no verdict (the 4-blockers lane's
-    // authoritative-terminal-state rule, lane/gen5-keeper-4blockers-1207 baa2b7d4bd, for this path).
     let reading = match read(&ans.text, sha) {
         Some(Reading::Green { .. } | Reading::Red { .. }) if ans.code != 0 => {
             Some(Reading::NoVerdict { why: format!("its answer came with exit {}, not 0", ans.code) })

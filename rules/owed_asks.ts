@@ -1,6 +1,3 @@
-// fleetd/hooks/rungs/owed_asks.py + fleetd/obligations.py (`aggregate`, `Projection`, `is_unknown`) +
-// `_rationed` as a hosted rule: one OWED note from the chat ledger, the review source and the invite source.
-//
 // The three sources are facts: `owedasks.due` is the chat ledger's own read (its (id, line) rows and whether it was
 // stale), `owedasks.reviews`/`owedasks.invites` are the construction-bound providers' Snapshots — null is UNBOUND,
 // said UNKNOWN, never empty. The per-session UNKNOWN ration (`owed_asks._TOLD`) is host-owned per-session state:

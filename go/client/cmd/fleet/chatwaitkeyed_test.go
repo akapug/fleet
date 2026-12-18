@@ -1,10 +1,10 @@
 package main
 
-// `fleet chat wait --down --seat S --waiter PID:START` keys the stop to one waiter, the one a census record judged (fleet-codex
-// on the 11-26 beacon fixes: a stop record's seat-wide advice, read after the seat armed again, took the fresh waiter down).
-// The client refuses the flag without --down, and a text that is not a process id and its start time, before any call is made;
-// with it, the request names the waiter as chat.wait_down's `waiter`, and fleetd compares it under the lock a wait registers
-// under and retires only the parked wait of that exact incarnation. The seat-wide `--down` alone stays what a hand asks.
+// `fleet chat wait --down --seat S --waiter PID:START` keys the stop to one waiter, the one a census record
+// judged. The client refuses the flag without --down, and a text that is not a process id and its start time,
+// before any call is made; with it, the request names the waiter as chat.wait_down's `waiter`, and fleetd compares
+// it under the lock a wait registers under and retires only the parked wait of that exact incarnation. The
+// seat-wide `--down` alone stays what a hand asks.
 
 import (
 	"strings"

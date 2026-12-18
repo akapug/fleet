@@ -1,6 +1,3 @@
-//! Task-side `Follow.stamp` and after-land `go_live` / `landed` stamping (gen3 `fleetd/follow.py:Follow.stamp`
-//! and `land/landed.py`: `row_for`, `stamp`, `write`, `room_of`).
-//!
 //! A row that declares `go_live` receives a `landed` record keyed by its landed SHA — in the native follow
 //! record (`Record::publish` under the custody fence) or in the legacy routed ledger it lives in
 //! (`Tasks::legacy_amend` under that ledger's lock), following the exact `legacy::pick` tie-break so a land
@@ -53,8 +50,6 @@ fn slug(raw: &str) -> String {
     if trimmed.is_empty() { "local" } else { trimmed }.to_owned()
 }
 
-/// Task room name for an addressed go-live notice (gen3 `land/landed.py:room_of`): `<slug(project or "local")>-<N>`,
-/// or `None` for `goal/*` or non-numeric tails.
 pub fn room_of(row: &Row, tid: &str) -> Option<String> {
     let (prefix, tail) = tid.split_once('/')?;
     if prefix == "goal" || tail.is_empty() || !tail.bytes().all(|b| b.is_ascii_digit()) {
@@ -70,9 +65,6 @@ fn same_landed_sha(was: Option<&Value>, value: &Value) -> bool {
         .is_some_and(|sha| !sha.is_empty() && w.get("sha").and_then(Value::as_str) == Some(sha))
 }
 
-/// Append `id`'s native follow record with one field set to `value` under the caller's held lock
-/// (gen3 `fleetd/follow.py:Follow.stamp`).
-///
 /// Idempotent: a field already equal to `value`, or a `landed` record with the same non-empty `sha`,
 /// writes zero bytes and returns `(existing_row, false)`.
 pub fn record_stamp(
@@ -101,16 +93,11 @@ pub fn record_stamp(
 }
 
 impl Tasks {
-    /// Public write door for stamping a single field onto a native follow record under its lock and custody fence
-    /// (gen3 `Follow.stamp`).
     pub fn stamp(&self, id: &str, field: &str, value: Value, by: &str) -> Result<(Row, bool), String> {
         let at = now();
         self.with_record(|r| r.locked(|r| record_stamp(r, id, field, value, by, at)))
     }
 
-    /// Resolve `id` across the native follow record and routed legacy task union (`legacy::pick`), check whether
-    /// it declares a `go_live` step, and if so stamp `rec` as its `landed` fact in the record where it lives
-    /// (gen3 `land/landed.py`: `row_for` + `go_live` gate + `stamp`/`write`).
     pub fn stamp_landed(&self, id: &str, mut rec: Value, by: &str) -> Result<LandStampOutcome, String> {
         let native = self.with_record(|r| {
             r.refresh()?;

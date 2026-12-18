@@ -1,5 +1,3 @@
-//! The read-only projection of Gen3's store/acts.py and rungs/door_notes.py
-//! (d19e14457094a). Route detection takes data only; it has no tool dispatcher.
 
 use crate::settings_catalog::SettingsCatalog;
 use crate::settings_ops::{SettingsEngine, SettingsError};
@@ -100,9 +98,6 @@ pub(crate) fn stands(
     Ok(Some(detected))
 }
 
-/// gen3 `miss.py:290 act_cell(tool)`: the route cell a transcript reader stands in, proven by the
-/// door's own detection, else the act.cmd grammar's first two words. Only a Bash call with a
-/// non-empty command names a cell; anything else is None (never a guessed cell).
 pub(crate) fn act_cell(
     tool: &str,
     input: &Value,
@@ -116,8 +111,6 @@ pub(crate) fn act_cell(
     if command.trim().is_empty() {
         return None;
     }
-    // gen3 reads `_shell_routes(call, frozenset())`: fleet cells come back unfiltered (act.cmd.* is
-    // the one family a declared set gates), so an empty cell set yields every act.fleet route.
     if let Ok(Some(detected)) = stands(Some("Bash"), input, "", &BTreeSet::new(), settings, now) {
         if let Some((route, _)) = detected.iter().find(|(r, _)| r.starts_with("act.fleet.")) {
             return Some(route.clone());
@@ -132,8 +125,6 @@ pub(crate) fn act_cell(
     let depth = settings.get(SHELL_DEPTH, None, now).ok().and_then(|r| r.value.as_u64()).unwrap_or(4) as usize;
     let values = parse_option_values(&options);
     let read = read_local_shell(command, depth)?;
-    // gen3 `call.local()` keeps the commands that run here, at the top level or in a `sh -c`
-    // (a remote shell's text is never a reader's own act).
     for c in read.commands.iter().filter(|c| c.host.is_none() && matches!(c.origin, "top" | "shell-c")) {
         let argv: Vec<&str> = c.words.iter().filter(|w| !w.dynamic).map(|w| w.text.as_str()).collect();
         let i = skip_runners(&argv, &runners, &values);
@@ -181,7 +172,6 @@ fn has_read_only(args: &[&str], read_only: &Value) -> bool {
     args.iter().take_while(|&&w| w != "--").any(|w| words(read_only).any(|f| f == *w))
 }
 
-/// gen3's second-word test at miss.py:329: `re.fullmatch(r"[a-z][a-z0-9_-]*", word)`.
 fn cmd_word(word: &str) -> bool {
     let mut chars = word.bytes();
     chars.next().is_some_and(|b| b.is_ascii_lowercase())
@@ -439,8 +429,6 @@ fn shell_routes(
                 .map(|w| if w.dynamic { "" } else { w.text.as_str() })
                 .collect();
             let start = past_options(&argv, 0, &values);
-            // An expansion where the verb must be is unread, never "no fleet
-            // verb runs" (gen3 _verb_routes reads `$VERB` as no route).
             if words.get(start).is_some_and(|w| w.dynamic) {
                 return None;
             }
@@ -553,8 +541,6 @@ fn brief_routes(
     kinds: &Value,
     cones: &Value,
 ) -> Vec<Route> {
-    // Gen3 falls through to the brief reader for non-edit, non-shell tools;
-    // only SendMessage uses its message instead of the spawn-shaped input.
     let (description, prompt, mut detected) = if tool == "SendMessage" {
         ("", message, Vec::new())
     } else {

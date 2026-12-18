@@ -1,17 +1,4 @@
-//! Placement pass-overs (fab placement rebuild wave 0, 12-13): every refusal a placement pass made, as (job, rule key,
-//! host, cores short), so per-rule waiting time can be counted. Before, fabd kept only each queued job's latest refusal
-//! (`last_reason`, gen3 `job_queue.last_reason`), overwritten every pass, so which rule held work, on which node and
-//! for how long was invisible once a job moved (the 12-13 placement audit could count rules only from the queue alarm's
-//! oldest-job sample: 541 of 4,297 passes). gen3's `fab-avoidable-wait` (050b1b73fd, retired 8347a1547f 12-09)
-//! read the same question from outside.
-//!
-//! A pass that refuses a job again for the same rule on the same host within `placement.pass_over_gap_s` extends that
-//! row (`last_ms`, `passes`), so a row is one stretch of waiting and its minutes are `last_ms - first_ms`; a longer
-//! gap opens a new row. The table keeps at most `placement.pass_over_rows_max` rows (oldest first out) and none whose
-//! last pass is older than `placement.pass_over_keep_s`. It lives in fabd's memory: a restart starts it empty. Read it
-//! with `status.read` `{"pass_overs": true}` (read-only). A job that waited `placement.pass_over_note_s` keeps its own
-//! rows on its record when it starts (`WAITED_ON_KEY`): each release restarts fabd, so the table alone forgot the waits
-//! of the busy hour before it (12-15, 10:30pm to 11:23pm PT: two restarts, no cause left to read).
+//! Placement pass-overs: every refusal a placement pass made, as (job, rule key, host, cores short), so per-rule waiting time can be counted.
 
 use serde::Serialize;
 use serde_json::{json, Value};

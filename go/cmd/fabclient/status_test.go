@@ -7,11 +7,9 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/akapug/fleet-gen5/go/fabclient"
+	"github.com/akapug/fleet/go/fabclient"
 )
 
-// fab status --waits (gen3 client/cmd/fabc/read_test.go TestStatusWaitsAsksTheWindowAndPrintsTheSummary): the client asks
-// status.read with waits, the window in seconds and the until epoch, and prints the summary by priority and each row.
 func TestStatusWaitsAsksTheWindowAndPrintsTheSummary(t *testing.T) {
 	rootDir := filepath.Join(t.TempDir(), "client-root")
 	var asked map[string]any
@@ -75,8 +73,8 @@ func TestStatusWaitsAsksTheWindowAndPrintsTheSummary(t *testing.T) {
 	}
 }
 
-// fab status --pass-overs: fabd's placement pass-over table, summed by rule and node with the longest wait first, or one
-// job's own stretches. fabd kept the table since 12-13 and no command printed it.
+// fab status --pass-overs: fabd's placement pass-over table, summed by rule and node with the longest wait first,
+// or one job's own stretches.
 func TestStatusPassOversNamesTheRuleAndNodeJobsWaitedOn(t *testing.T) {
 	rootDir := filepath.Join(t.TempDir(), "client-root")
 	var asked map[string]any
@@ -129,8 +127,6 @@ func TestStatusWaitsRefusesBadFlagsBeforeCallingFabd(t *testing.T) {
 	}
 }
 
-// Read-after 85c32c8b P2-8 (d393f007 #4): a --window-min that rounds to no whole second, or past what an int64 of seconds
-// holds, refuses in the client with the flag's own words, never as a zero or wrapped window_s sent to fabd.
 func TestStatusWaitsWindowMinRoundsToAWholeSecondInRange(t *testing.T) {
 	for _, v := range []string{"0.001", "1e308", "1.6e17"} {
 		code, _, errout := captureRun([]string{"status", "--waits", "--window-min", v})

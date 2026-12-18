@@ -51,6 +51,64 @@ pub(super) const INTERPRETERS: &[&str] = &[
     "node",
 ];
 const SSH_VALUED: &str = "bcDEeFIiJLlmOopQRSWw";
+/// Programs whose standard input is data, never code: file and stream transformers whose literal words pick files, options or sets — none executes a word, and none prints its arguments to standard output, so nothing piped through them becomes commands.
+const DATA_PROGRAMS: &[&str] = &[
+    "base32", "base64", "b2sum", "bunzip2", "bzcat", "bzip2", "cat", "cksum", "colrm", "column",
+    "comm", "cmp", "cut", "dd", "diff", "egrep", "expand", "fgrep", "fmt", "fold", "grep",
+    "gunzip", "gzip", "hexdump", "iconv", "join", "lz4", "md5sum", "nl", "numfmt", "od",
+    "patch", "paste", "pr", "rev", "rg", "sha1sum", "sha224sum", "sha256sum", "sha384sum",
+    "sha512sum", "sort", "sponge", "strings", "sum", "tac", "tail", "tee", "tr", "unexpand",
+    "uniq", "unxz", "wc", "xxd", "xz", "xzcat", "zcat", "zstd",
+];
+/// The redirect operators a rule reads a command's target as a write for (`file_write`'s
+/// `WRITE_OPS`, `actions`' write targets): a here-document body behind one is the file's
+/// content, which rules judge, so the body never narrows.
+const WRITE_REDIRECT_OPS: &[&str] = &[">", ">>", ">|", "<>", ">&"];
+/// The absolute directories a [`DATA_PROGRAMS`] name may be invoked by and still count as the
+/// known program: `cat` bare (PATH-resolved) or `/bin/cat`, never `./cat`, `/tmp/cat` or
+/// `/opt/cat` — a path the reader cannot vouch for is unknown, not data.
+const SYSTEM_BIN_PREFIXES: &[&str] = &[
+    "/bin/", "/sbin/", "/usr/bin/", "/usr/sbin/", "/usr/local/bin/", "/usr/local/sbin/",
+];
+/// The first-line bound of a narrowed data here-document in `shell.parse`'s JSON: a single-line 100 KB body would otherwise go over whole.
+const NARROWED_FIRST_LINE: usize = 200;
+
+/// `shell_parse.data_literal_bytes`' shipped default: the byte size past which `shell.parse`'s JSON
+/// hands a data here-document over as its length and first line. Under it every
+/// answer is whole, so ordinary heredocs read exactly as before.
+pub const DATA_LITERAL_BYTES_DEFAULT: usize = 32 << 10;
+
+/// `text` whole under `cap` bytes, else `"<N bytes> first line"` — the shape `shell.parse`'s JSON gives a
+/// here-document body past `shell_parse.data_literal_bytes`.
+fn narrowed_literal(text: &str, cap: usize) -> String {
+    if text.len() <= cap {
+        return text.to_string();
+    }
+    let first: String = text
+        .split('\n')
+        .next()
+        .unwrap_or("")
+        .chars()
+        .take(NARROWED_FIRST_LINE)
+        .collect();
+    format!("<{} bytes> {}", text.len(), first)
+}
+
+/// Whether command `from`'s standard output can reach a pipeline consumer that is not a [`DATA_PROGRAMS`] member —
+/// walking `consumer_of` (a producer's index to the command reading its pipe) to the pipeline's end. Consumer
+/// indices only grow along the walk, so it ends. True keeps a here-document body whole: `cat <<'EOF' | bash` hands
+/// the body to bash as code though cat is a data program, and `cat <<'EOF' | grep x | bash` reaches it through
+/// grep.
+fn output_reaches_nondata(consumer_of: &[Option<usize>], commands: &[Command], from: usize) -> bool {
+    let mut at = from;
+    while let Some(next) = consumer_of.get(at).copied().flatten() {
+        if !commands[next].data_program() {
+            return true;
+        }
+        at = next;
+    }
+    false
+}
 
 pub(super) struct Wrapper {
     pub value: &'static [&'static str],
@@ -167,9 +225,7 @@ pub(super) fn shell_valued_count(t: &str) -> usize {
     }
 }
 
-/// Whether a shell run with these arguments reads its standard input as its script: no `-c`, and either
-/// `-s` set or no script operand. gen3's reading (every argument an option) is kept as a floor. A dynamic
-/// word may be anything, so it reads as one that does (fail closed).
+/// Whether a shell run with these arguments reads its standard input as its script: no `-c`, and either `-s` set or no script operand.
 pub(super) fn shell_reads_stdin(args: &[Word]) -> bool {
     if args.iter().all(|w| w.text.starts_with('-')) {
         return true;
@@ -725,14 +781,53 @@ impl Command {
         self.words.get(1..).unwrap_or(&[])
     }
 
+    /// Whether the command's program is POSITIVELY known to treat its standard input as data: a non-dynamic first word
+    /// that is a bare [`DATA_PROGRAMS`] name or that name under a [`SYSTEM_BIN_PREFIXES`] directory. `program()`'s
+    /// empty name — no words, or a dynamic first word like `$SHELL` or `$(which bash)` — is unknown, not data, and
+    /// anything not listed stays whole: a shell, an interpreter, `ssh`, `eval`, a program that reads commands from
+    /// stdin, a wrapper that runs its arguments, or a name this list does not know. Gates only the here-document body
+    /// narrowing — words never narrow regardless.
+    fn data_program(&self) -> bool {
+        let Some(w) = self.words.first() else { return false };
+        if w.dynamic {
+            return false;
+        }
+        let name = basename(&w.text);
+        DATA_PROGRAMS.contains(&name)
+            && (w.text == name
+                || SYSTEM_BIN_PREFIXES
+                    .iter()
+                    .any(|prefix| w.text.strip_prefix(prefix) == Some(name)))
+    }
+
+    /// Whether this command's quoted here-document body may narrow: only a bare stdin-to-stdout transform — no
+    /// arguments (the act-text rungs match a command's argv before reading its `stdin_body`, and argv carries the
+    /// arguments) and no write redirect (`file_write` reads the body as the file's content for its staging-dump and
+    /// instruction-bloat checks).
+    fn stdin_narrowable(&self) -> bool {
+        self.data_program()
+            && self.args().is_empty()
+            && !self
+                .redirects
+                .iter()
+                .any(|(op, _)| WRITE_REDIRECT_OPS.contains(&op.as_str()))
+    }
+
     pub fn to_json(&self) -> Value {
         self.command_json(true)
     }
 
     fn command_json(&self, include_args: bool) -> Value {
-        let words = |ws: &[Word]| Value::Array(ws.iter().map(Word::to_json).collect());
-        let pair =
-            |(a, w): &(String, Word)| Value::Array(vec![Value::String(a.clone()), w.to_json()]);
+        self.command_json_data(include_args, None)
+    }
+
+    /// [`Command::command_json`], with `stdin_data` the byte size past which a quoted here-document body goes over as its length and first line ([`narrowed_literal`]) where the body cannot reach a non-data consumer downstream.
+    fn command_json_data(&self, include_args: bool, stdin_data: Option<usize>) -> Value {
+        let stdin_data = stdin_data.filter(|_| self.stdin_narrowable());
+        let words = |ws: &[Word]| Value::Array(ws.iter().map(|w| w.to_json()).collect());
+        let pair = |(a, w): &(String, Word)| {
+            Value::Array(vec![Value::String(a.clone()), w.to_json()])
+        };
         let text = |t: &Option<String>| {
             t.as_deref()
                 .map_or(Value::Null, |s| Value::String(s.to_string()))
@@ -745,6 +840,8 @@ impl Command {
         if include_args {
             map.insert("args".into(), words(self.args()));
         }
+        // Assignments bind a name other commands may expand (`eval "$X"`, `bash -c "$X"`,
+        // `ssh host "$X"`): the projection cannot see the consumer, so they go over whole.
         let mut assigns = Map::new();
         for (name, w) in self.assigns.iter() {
             assigns.insert(name.clone(), w.to_json());
@@ -768,7 +865,16 @@ impl Command {
         map.insert(
             "stdin_body".into(),
             self.stdin_body.as_ref().map_or(Value::Null, |(body, lit)| {
-                Value::Array(vec![Value::String(body.clone()), Value::Bool(*lit)])
+                // Only a quoted delimiter (`lit`) makes the body pure data: an unquoted one still expands `$(...)`, backticks and
+                // `${...}` inside it — text that RUNS — so it stays whole like a dynamic word. And only where its output cannot
+                // reach a non-data consumer downstream: the caller passes `stdin_data` as None for `cat <<'EOF' | bash`, whose
+                // body is code at bash though cat is a data program — and `stdin_narrowable` keeps it whole where a write
+                // redirect, an argument list or an argv match can reach it as judged content.
+                let body = match (stdin_data, lit) {
+                    (Some(cap), true) => narrowed_literal(body, cap),
+                    _ => body.clone(),
+                };
+                Value::Array(vec![Value::String(body), Value::Bool(*lit)])
             }),
         );
         map.insert(
@@ -807,6 +913,9 @@ pub struct LoopBody {
 }
 
 impl LoopBody {
+    /// [`LoopBody`]'s JSON with `items` words whole: a `for` list's items are bound to a name the loop's commands may
+    /// expand (`eval "$x"`), a consumer the projection cannot see, so they are shared bindings like `assigns` and never
+    /// narrow.
     pub fn to_json(&self) -> Value {
         let mut map = Map::new();
         map.insert("kind".into(), Value::String(self.kind.to_string()));
@@ -814,7 +923,9 @@ impl LoopBody {
             "items".into(),
             self.items
                 .as_ref()
-                .map_or(Value::Null, |items| Value::Array(items.iter().map(Word::to_json).collect())),
+                .map_or(Value::Null, |items| {
+                    Value::Array(items.iter().map(Word::to_json).collect())
+                }),
         );
         map.insert("first".into(), Value::Number(self.first.into()));
         map.insert("end".into(), Value::Number(self.end.into()));
@@ -852,16 +963,141 @@ impl Read {
     }
 
     pub fn to_json_within(&self, max_bytes: usize) -> Result<Value, OverCap> {
-        self.read_json(max_bytes, false)
+        self.read_json(max_bytes, false, None)
     }
 
     /// Nested script readers need all commands and the two uncertainty signals, not the
     /// top-level script and binding tables. Send argv once: args is exactly words[1..].
     pub fn commands_json_within(&self, max_bytes: usize) -> Result<Value, OverCap> {
-        self.read_json(max_bytes, true)
+        self.read_json(max_bytes, true, None)
     }
 
-    fn read_json(&self, max_bytes: usize, commands_only: bool) -> Result<Value, OverCap> {
+    /// Compact nested-script projection for `hub-cost`: represents plain literal words as bare
+    /// strings, packs word flags (`dynamic=1 | glob=2 | split=4`) only when non-zero, omits
+    /// fields matching defaults against `base_cwd`, and drops fields unused by script inspection
+    /// (`redirects`, `wrapped`, `host`, `piped_from`, `literal_prefix`, non-`NODE_OPTIONS`
+    /// assigns). Cuts a ~27 KiB script answer by ~10x in JSON bytes and QuickJS heap objects.
+    pub fn script_commands_json_within(
+        &self,
+        max_bytes: usize,
+        base_cwd: Option<&str>,
+    ) -> Result<Value, OverCap> {
+        fn compact_word(w: &Word) -> Value {
+            let flags =
+                u8::from(w.dynamic) | (u8::from(w.glob) << 1) | (u8::from(w.split) << 2);
+            if flags == 0 {
+                Value::String(w.text.clone())
+            } else {
+                Value::Array(vec![
+                    Value::String(w.text.clone()),
+                    Value::Number(flags.into()),
+                ])
+            }
+        }
+        let mut used = 64usize
+            .saturating_add(base_cwd.map_or(4, |s| s.len().saturating_add(2)))
+            .saturating_add(self.unread.as_deref().map_or(4, |s| s.len().saturating_add(2)));
+        if used > max_bytes {
+            return Err(OverCap {
+                cap: max_bytes,
+                counted: used,
+            });
+        }
+        let mut commands = Vec::with_capacity(self.commands.len());
+        for command in &self.commands {
+            let prog = command.program();
+            let default_prog = command
+                .words
+                .first()
+                .is_some_and(|w| !w.dynamic && !w.glob && !w.split && w.text == prog);
+            let default_origin = command.origin == "local";
+            let default_cwd = command.cwd.as_deref() == base_cwd;
+            let default_cwds = match (&command.cwd, &command.cwds) {
+                (Some(c), Some(list)) => {
+                    list.len() == 1 && list[0].as_deref() == Some(c.as_str())
+                }
+                (None, Some(list)) => list.is_empty(),
+                (None, None) => true,
+                _ => false,
+            };
+            let node_opts = command.assigns.get("NODE_OPTIONS");
+            let words = Value::Array(command.words.iter().map(compact_word).collect());
+            let entry = if default_prog
+                && default_origin
+                && default_cwd
+                && default_cwds
+                && node_opts.is_none()
+                && command.stdin_body.is_none()
+            {
+                words
+            } else {
+                let mut map = Map::new();
+                map.insert("w".into(), words);
+                if !default_prog {
+                    map.insert("p".into(), Value::String(prog.to_string()));
+                }
+                if !default_origin {
+                    map.insert("o".into(), Value::String(command.origin.to_string()));
+                }
+                if !default_cwd {
+                    map.insert(
+                        "c".into(),
+                        command
+                            .cwd
+                            .as_deref()
+                            .map_or(Value::Null, |s| Value::String(s.to_string())),
+                    );
+                }
+                if !default_cwds {
+                    map.insert(
+                        "cs".into(),
+                        command.cwds.as_ref().map_or(Value::Null, |cwds| {
+                            Value::Array(
+                                cwds.iter()
+                                    .map(|c| {
+                                        c.as_deref().map_or(Value::Null, |s| {
+                                            Value::String(s.to_string())
+                                        })
+                                    })
+                                    .collect(),
+                            )
+                        }),
+                    );
+                }
+                if let Some(w) = node_opts {
+                    map.insert("no".into(), compact_word(w));
+                }
+                if let Some((body, lit)) = &command.stdin_body {
+                    map.insert(
+                        "s".into(),
+                        Value::Array(vec![Value::String(body.clone()), Value::Bool(*lit)]),
+                    );
+                }
+                Value::Object(map)
+            };
+            let len = entry.to_string().len().saturating_add(1);
+            if used.saturating_add(len) > max_bytes {
+                return Err(OverCap {
+                    cap: max_bytes,
+                    counted: used.saturating_add(len),
+                });
+            }
+            used = used.saturating_add(len);
+            commands.push(entry);
+        }
+        let mut map = Map::new();
+        map.insert("compact".into(), Value::Bool(true));
+        map.insert(
+            "base_cwd".into(),
+            base_cwd.map_or(Value::Null, |s| Value::String(s.to_string())),
+        );
+        map.insert("commands".into(), Value::Array(commands));
+        map.insert("unread".into(), Value::from(self.unread.as_deref()));
+        map.insert("cwd_unsettled".into(), Value::Bool(self.cwd_unsettled));
+        Ok(Value::Object(map))
+    }
+
+    fn read_json(&self, max_bytes: usize, commands_only: bool, data: Option<usize>) -> Result<Value, OverCap> {
         struct JsonByteLen(usize);
         impl std::io::Write for JsonByteLen {
             fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
@@ -889,9 +1125,20 @@ impl Read {
             used = used.saturating_add(len);
             Ok(())
         };
+        // producer index -> the command reading its pipe, so a here-document body can be kept
+        // whole where its output reaches a consumer that is not a data program (`cat <<'EOF' | bash`).
+        let mut consumer_of: Vec<Option<usize>> = vec![None; self.commands.len()];
+        for (at, command) in self.commands.iter().enumerate() {
+            if let Some(from) = command.piped_from {
+                if let Some(slot) = consumer_of.get_mut(from) {
+                    *slot = Some(at);
+                }
+            }
+        }
         let mut commands = Vec::with_capacity(self.commands.len());
-        for command in &self.commands {
-            let value = command.command_json(!commands_only);
+        for (at, command) in self.commands.iter().enumerate() {
+            let stdin_data = data.filter(|_| !output_reaches_nondata(&consumer_of, &self.commands, at));
+            let value = command.command_json_data(!commands_only, stdin_data);
             count(&value)?;
             commands.push(value);
         }
@@ -911,6 +1158,8 @@ impl Read {
             count(&value)?;
             scripts.push(value);
         }
+        // `assigned` words bind names the loop and later commands may expand: shared bindings, whole like `assigns` and
+        // loop items.
         let mut assigned = Vec::with_capacity(self.assigned.len());
         for word in &self.assigned {
             let value = word.to_json();
@@ -930,11 +1179,30 @@ impl Read {
         Ok(Value::Object(map))
     }
 
-    /// Like [`Read::to_json_within`], plus the gen5-only `loop_bodies` field consumed by hosted rules (`shell.parse`).
-    /// Kept separate from `to_json_within` so Gen3 shellread JSON parity remains byte/field exact.
     pub fn to_json_with_loops_within(&self, max_bytes: usize) -> Result<Value, OverCap> {
         let mut val = self.to_json_within(max_bytes)?;
-        let mut used = serde_json::to_vec(&val).map(|b| b.len()).unwrap_or(0);
+        let bodies = self.loops_json(&val, max_bytes)?;
+        if let Value::Object(ref mut map) = val {
+            map.insert("loop_bodies".into(), Value::Array(bodies));
+        }
+        Ok(val)
+    }
+
+    /// [`Read::to_json_with_loops_within`] for `shell.parse`: past `data_bytes` the quoted here-document body of a bare stdin-to-stdout transform — a [`Command::data_program`] with no arguments and no write redirect, where the body cannot reach a non-data consumer downstream — goes over as its length and first line ([`narrowed_literal`]); the 205 KB answers a rule read cost more CPU than the rules' own.
+    pub fn to_json_with_loops_data_within(&self, max_bytes: usize, data_bytes: usize) -> Result<Value, OverCap> {
+        // A reading the parser could not finish cannot prove where a literal flows: nothing narrows.
+        let data = self.unread.is_none().then_some(data_bytes);
+        let mut val = self.read_json(max_bytes, false, data)?;
+        let bodies = self.loops_json(&val, max_bytes)?;
+        if let Value::Object(ref mut map) = val {
+            map.insert("loop_bodies".into(), Value::Array(bodies));
+        }
+        Ok(val)
+    }
+
+    /// The `loop_bodies` values that fit `max_bytes` beside `val`, or the [`OverCap`] the first one past it gives.
+    fn loops_json(&self, val: &Value, max_bytes: usize) -> Result<Vec<Value>, OverCap> {
+        let mut used = serde_json::to_vec(val).map(|b| b.len()).unwrap_or(0);
         let mut loop_bodies = Vec::with_capacity(self.loop_bodies.len());
         for body in &self.loop_bodies {
             let item = body.to_json();
@@ -948,10 +1216,7 @@ impl Read {
             used = used.saturating_add(len);
             loop_bodies.push(item);
         }
-        if let Value::Object(ref mut map) = val {
-            map.insert("loop_bodies".into(), Value::Array(loop_bodies));
-        }
-        Ok(val)
+        Ok(loop_bodies)
     }
 }
 

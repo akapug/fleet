@@ -1,6 +1,3 @@
-//! Codex weekly reset credits: the pure decision policy and the vendor wire (port of gen3
-//! `fleetd/codexresetcore.py`, task/13938).
-//!
 //! One vendor caller for the automatic pass and the owner door's button: `decide` is a pure function
 //! of the budget reading, the credit balance and the attempt history; `consume` never retries and an
 //! unresolved outcome keeps its idempotency key (`open_key`) so the next pass asks with the same key.
@@ -8,6 +5,7 @@
 use serde_json::{json, Map, Value};
 use std::fs::OpenOptions;
 use std::io::Write;
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 
 pub const LIST_PATH: &str = "/rate-limit-reset-credits";
@@ -296,7 +294,7 @@ pub fn attempt_row(members: &[String], key: &str, outcome: &str, source: &str, r
     Some(row)
 }
 
-/// Should fleet spend a credit on this account right now, and why? Pure (`gen3 codexresetcore.decide`).
+/// Should fleet spend a credit on this account right now, and why?
 #[allow(clippy::too_many_arguments)]
 pub fn decide(
     reading: Option<&Value>,
@@ -553,10 +551,15 @@ pub fn curl_send(url: &str, token: &str, account_id: Option<&str>, body: Option<
 
 /// Append one attempt ledger row (`<root>/.state/codex-reset-attempts.jsonl` under `root`), creating dirs.
 pub fn append_attempt(state_dir: &Path, row: &Value) -> Result<(), String> {
-    if let Some(parent) = state_dir.parent() {
-        let _ = std::fs::create_dir_all(parent);
+    if let Some(parent) = state_dir.parent().filter(|p| !p.as_os_str().is_empty()) {
+        crate::fs::create_private_dirs(parent).map_err(|e| e.to_string())?;
     }
-    let mut f = OpenOptions::new().create(true).append(true).open(state_dir).map_err(|e| e.to_string())?;
+    let mut opts = OpenOptions::new();
+    opts.create(true).append(true).mode(0o600);
+    let mut f = crate::fs::open_no_follow(state_dir, &mut opts, true).map_err(|e| e.to_string())?;
+    if !f.metadata().map_err(|e| e.to_string())?.is_file() {
+        return Err("attempt ledger is not a regular file".into());
+    }
     let mut line = serde_json::to_vec(row).map_err(|e| e.to_string())?;
     line.push(b'\n');
     f.write_all(&line).map_err(|e| e.to_string())
@@ -678,5 +681,82 @@ mod tests {
         assert_eq!((c.status, c.available, c.spendable), ("listed", Some(3), Some(2)));
         let unauth = |_u: &str, _t: &str, _a: Option<&str>, _b: Option<&[u8]>| Ok((401u16, b"".to_vec()));
         assert_eq!(list_credits(&unauth, Some("https://x.invalid"), "tok-12345678", None, 5.0).status, "unauthorized");
+    }
+
+    #[test]
+    fn append_attempt_refuses_symlinks_non_regular_files_and_sets_private_modes() {
+        use crate::crypto::{hex_encode, random_bytes};
+        use std::os::unix::fs::{symlink, PermissionsExt};
+        use std::path::PathBuf;
+        use std::process::Command;
+        use std::sync::mpsc;
+        use std::thread;
+        use std::time::Duration;
+
+        struct Scratch(PathBuf);
+        impl Scratch {
+            fn new() -> Self {
+                let suffix = hex_encode(&random_bytes::<16>().unwrap());
+                let dir = std::env::temp_dir().join(format!("fleet-infra-codexreset-{suffix}"));
+                std::fs::create_dir(&dir).unwrap();
+                Self(dir)
+            }
+        }
+        impl Drop for Scratch {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+
+        let scratch = Scratch::new();
+        let row = json!({"id": "k1", "outcome": OUTCOME_PENDING});
+
+        // Existing symlink must be refused (ELOOP) and target left untouched.
+        let target = scratch.0.join("target.jsonl");
+        let link = scratch.0.join("link.jsonl");
+        std::fs::write(&target, b"untouched\n").unwrap();
+        symlink(&target, &link).unwrap();
+        assert!(append_attempt(&link, &row).is_err(), "append_attempt must refuse symlink");
+        assert_eq!(std::fs::read(&target).unwrap(), b"untouched\n");
+
+        // Dangling symlink must be refused and must not create its target.
+        let absent = scratch.0.join("absent.jsonl");
+        let dangling = scratch.0.join("dangling.jsonl");
+        symlink(&absent, &dangling).unwrap();
+        assert!(append_attempt(&dangling, &row).is_err(), "append_attempt must refuse dangling symlink");
+        assert!(!absent.exists(), "dangling symlink target must not be created");
+
+        // Non-regular files (FIFO without blocking, /dev/null, directory) must be refused.
+        let fifo = scratch.0.join("fifo");
+        assert!(Command::new("mkfifo").arg(&fifo).status().unwrap().success());
+        let (tx, rx) = mpsc::channel();
+        let fifo_arg = fifo.clone();
+        let row_arg = row.clone();
+        let handle = thread::spawn(move || {
+            let _ = tx.send(append_attempt(&fifo_arg, &row_arg));
+        });
+        let got = rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("append_attempt must not block on a FIFO");
+        let _ = handle.join();
+        assert!(got.is_err(), "append_attempt must refuse FIFO");
+        assert!(append_attempt(Path::new("/dev/null"), &row).is_err(), "append_attempt must refuse /dev/null");
+        assert!(append_attempt(&scratch.0, &row).is_err(), "append_attempt must refuse directory");
+
+        // Regular file in a newly created parent directory gets private modes (0o700 dir, 0o600 file).
+        let nested_dir = scratch.0.join("private_state");
+        let ledger = nested_dir.join(LEDGER_NAME);
+        append_attempt(&ledger, &row).unwrap();
+        assert_eq!(
+            std::fs::metadata(&nested_dir).unwrap().permissions().mode() & 0o077,
+            0,
+            "parent dir must be private (0o700)"
+        );
+        assert_eq!(
+            std::fs::metadata(&ledger).unwrap().permissions().mode() & 0o077,
+            0,
+            "attempt ledger must be private (0o600)"
+        );
+        assert_eq!(read_attempts(&ledger), Some(vec![row]));
     }
 }

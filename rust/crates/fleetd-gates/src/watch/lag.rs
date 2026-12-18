@@ -1,20 +1,3 @@
-//! The trunk keeper's lag (gen3 fleetd/bones/lag.py at a8e73dcfbc): past `keeper_lag.max_minutes` with main carrying a land
-//! the keeper has not judged, the keeper's unit is started, and if the lag still holds the owner is pushed once.
-//!
-//!   tick `trunk-fetch`     every `bones.keeper_lag.fetch_every_s`: fetches the trunk ref, so a dead keeper (which fetches
-//!                          nothing) never reads as no lag; the move lands in the reflog the source reads.
-//!   job `ci_trunk_attribution`  every `keeper_lag.attribute_every` (its ledger/duty5.jsonl registration, gen3's
-//!                          fab-ci-trunk-attribution.timer, stopped 12-09 18:38): starts the keeper's attribution unit, the one pass that converges
-//!                          OPEN red episodes (keeper/converge.rs: the revert past a fix window), retries undelivered rows and
-//!                          pages. The verdict pass wakes it once on a new red (keeper/wake.rs); without this clock no second
-//!                          pass came, and on 12-11 the 4a1201f40c episode sat OPEN past its 09:07 window with no revert.
-//!   sub `keeper-lag`       once per oldest unjudged land, `keeper_lag.max_minutes` after main took it: starts the keeper's
-//!                          unit and opens `keeper-lag/<sha>`, discharged when the keeper judges past that land; on breach
-//!                          (`bones.keeper_lag.page_after_min`) remedy `owner-push` starts the unit again and pushes the owner.
-//!   sub `keeper-on-land`   (`bones.keeper_lag.start_on_land`) once per (main's newest move, judged tip) while the keeper has
-//!                          not judged main's tip: starts the keeper's unit at once; a busy unit is asked again every
-//!                          `bones.keeper_lag.on_land_retry_s`, and the land also starts the rejudge unit once.
-//!
 //! `bones.keeper_lag.enabled` switches off everything here that acts (off on a node).
 
 use super::{Binds, Conf, Held, Lag, SOURCE};
@@ -27,14 +10,11 @@ use std::sync::Arc;
 use std::time::Duration;
 
 pub const FETCH: &str = "timer:kernel:tick:trunk-fetch";
-/// The registration gen3's fab-ci-trunk-attribution.timer holds in ledger/duty5.jsonl; its body is the clock's start.
 pub const ATTRIBUTE: &str = "timer:ci_trunk_attribution";
 pub const KEEPER_LAG: &str = "timer:kernel:sub:keeper-lag";
 pub const KEEPER_ON_LAND: &str = "timer:kernel:sub:keeper-on-land";
-/// gen3 BUSY: the words the keeper's wake answers when its unit is already doing a pass.
 pub const BUSY: &str = "started nothing";
 
-/// The keeper's unit started, or why not (gen3 live.py `wake`/`wake_incremental`).
 pub fn wake(binds: &Binds, conf: &Conf, unit: &str, what: &str) -> String {
     if !conf.wake_enabled {
         return format!("{what} is not started here (bones.keeper.wake_enabled is off)");
@@ -114,8 +94,6 @@ impl Body for LagSub {
                 return Outcome::Unchanged;
             }
             let Some((since, key, _)) = l.lag.behind() else {
-                // gen3 kernel._evaluate clears the key when the predicate names none, so the same land pages again
-                // if it is unjudged again after the keeper catches up.
                 self.key = None;
                 return Outcome::Unchanged;
             };
@@ -197,7 +175,6 @@ impl Body for OnLand {
         if let Some(a) = again {
             ctx.wake_in(crate::safe_duration_secs((a - now).max(0.0) + 0.001));
         }
-        // Same as keeper-lag: a predicate that names no key forgets the last one (gen3 kernel._evaluate).
         let Some(key) = key else {
             self.key = None;
             return Outcome::Unchanged;
@@ -226,7 +203,6 @@ impl Body for OnLand {
     }
 }
 
-/// gen3 `owner_push`.
 fn owner_push(binds: &Binds, conf: &Conf, b: &Breach) -> Answer {
     if !conf.lag_enabled {
         return Answer::Done("nothing started and the owner not pushed: bones.keeper_lag.enabled is off here".into());

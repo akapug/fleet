@@ -1,5 +1,3 @@
-//! Seeded gen3 land custody ops (`land.admit`, `land.admission-check`, `land.prepare`, `land.settle`),
-//! matching `fleetd/landops.py`, `land/custody.py` and `land/landrow.py`.
 
 use fleetd_infra::crypto::{ed25519_verify, hex_decode_lower, hex_encode, random_bytes, sha256_hex};
 use fleetd_infra::duty::{Refusal, Roster};
@@ -261,7 +259,7 @@ fn admission_target(root: PathBuf, ticket: &Map<String, Value>) -> Result<PathBu
         let first = super::git::run(&root, &["remote", "get-url", "--push", "--", remote], GIT_TIMEOUT, &[]);
         need(first.ok() && first.out.trim_end_matches('\n') == url, "land ticket remote has no single configured push destination")?;
     }
-    let declared = ["fab.trunkref", "fab.trunkremote", "helm.trunkref", "helm.trunkremote"].iter()
+    let declared = ["fab.trunkref", "fab.trunkremote", "fleet.trunkref", "fleet.trunkremote"].iter()
         .any(|k| { let r = super::git::run(&root, &["config", "--local", "--get-all", k], GIT_TIMEOUT, &[]); r.ok() && !r.out.trim().is_empty() });
     let expected_branch = if declared {
         let (exp_remote, exp_branch) = super::lander::trunk_of(&root).map_err(|_| state("land ticket remote does not match the canonical trunk remote"))?;
@@ -390,9 +388,7 @@ fn authority(row: &Value, roster: &dyn Roster) -> Result<(), Refusal> {
     roster.authorize(row, CAPABILITY).map_err(unproved)
 }
 
-/// The identity `actor` names, as the live roster holds its key NOW: the same principal, project, repo, session,
-/// incarnation, seat and name, with explicit authority. An actor kept in a record grants nothing by itself (gen3 landops
-/// `_require_admission_actor` and `_signer`).
+/// The identity `actor` names, as the live roster holds its key NOW: the same principal, project, repo, session, incarnation, seat and name, with explicit authority.
 fn live_actor(actor: &Value, domain_id: &str, roster: &dyn Roster) -> Result<Value, Refusal> {
     if ["seat_id", "name"].iter().any(|k| actor[*k].as_str().is_none_or(str::is_empty)) { return Err(auth_denied()); }
     let live = roster.identity_by_key(actor["public_key_hex"].as_str().unwrap_or(""))?.ok_or_else(auth_denied)?;
@@ -507,11 +503,6 @@ fn unsynced(e: std::io::Error) -> Refusal {
     Refusal::with("land_custody_unsynced", format!("OSError: {e}; the land row was written but the disk did not confirm it, so it may or may not last. Settle the same signed intent again: it confirms that row and never writes a second one"))
 }
 
-/// `recheck` answers the signer's live row; a new row is written while the identity store is held on that signer's
-/// authority, so no revoke commits between the last look and the write (gen3 settled inside one store transaction).
-/// That hold stops every identity read in the process, so only the one bounded line is written inside it: the ledger is
-/// opened before, and `sync` (the disk's confirmation) runs after. A row found from an earlier try is synced again
-/// before it is answered, because that try may be the one whose sync failed.
 #[allow(clippy::too_many_arguments)]
 fn append_land_row(
     ledger_path: &Path,
@@ -659,7 +650,7 @@ mod hardening_w4_tests {
     #[test]
     fn is_name_rejects_dot_traversal_and_leading_dash() {
         assert!(is_name("origin", 128));
-        assert!(is_name("fleet-rebuild-neon", 128));
+        assert!(is_name("fleet-main-neon", 128));
         assert!(is_name("my.remote_1", 128));
         for bad in [".", "..", "-v", "--all", "--upload-pack"] {
             assert!(!is_name(bad, 128), "is_name must reject {bad:?}");

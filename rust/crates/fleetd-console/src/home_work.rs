@@ -1,10 +1,3 @@
-//! The Home and Work pages (gen3 fleetd/console_pages.py home_read 2893 and home_draw 3191, work_read 2066 over _tasks 1958).
-//!
-//! Neither page has a file of its own to read: gen3 reads the task list through the task handler, and Home reads what the
-//! other pages read. Work reads duty 8's task record through the reader the front binds ([TaskRows], Console::with_tasks);
-//! Home reads the release this front runs, the owner's queues, the rooms, the seat roster and the task record, each through
-//! the reader its own page uses. A reader that is not bound, or does not read, is said on its tile, never an empty fleet.
-//! Home is held behind the page under `console.refresh_s` except the tiles it reads on every draw (`fresh_tiles`).
 
 use crate::backing::{read_json_document, BackingStore, PageData, ReadError, SourceReport};
 use crate::chat::ChatPage;
@@ -16,15 +9,10 @@ use serde_json::{json, Map, Value};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-/// Duty 8's open task rows (gen3 "fab task list --json --all-projects"), or why they did not read.
 pub type TaskRows = Arc<dyn Fn() -> Result<Vec<Value>, String> + Send + Sync>;
 
-/// gen3 _tasks: "no task ledger is bound to this fleetd".
 pub const TASKS_NOT_BOUND: &str = "no task ledger is bound to this console";
-/// gen3 WORK_KEYS, the fields a board draws (no comments), and a lineage row's own verdict and successor where it carries
-/// them (gen3 reads those from docs/retired-ledgers, which a gen5 release does not carry).
 const WORK_KEYS: &[&str] = &["id", "title", "owner", "priority", "ts", "labels", "continued_as", "verdict", "successor"];
-/// gen3 SEATS_DOWN_SHOWN / SEATS_RESTING / SEATS_NOT_READ / SEATS_PROVEN_DOWN.
 const SEATS_DOWN_SHOWN: &[&str] = &["Cut off", "Crashed", "Gone", "Paused", "Unattended"];
 const SEATS_PROVEN_DOWN: &[&str] = &["Cut off", "Crashed"];
 const SEATS_RESTING: &[&str] = &["Paused"];
@@ -39,8 +27,6 @@ fn str_of<'a>(row: &'a Value, key: &str) -> &'a str {
     row.get(key).and_then(Value::as_str).unwrap_or("")
 }
 
-/// One task row as the Work board draws it (gen3 _tasks): its project (the record's project, else what it is about), its
-/// state as status, and its last move as last_updated.
 fn work_row(row: &Value) -> Value {
     let mut out = Map::new();
     for key in WORK_KEYS {
@@ -68,7 +54,6 @@ fn ledger_of(row: &Value) -> String {
     if project.is_empty() { "fleet".to_owned() } else { project.to_owned() }
 }
 
-/// gen3 _current_ledger: a native fleet row, task/<n> on the fleet project.
 fn current_ledger(row: &Value) -> bool {
     str_of(row, "id").starts_with("task/") && ledger_of(row) == "fleet"
 }
@@ -79,8 +64,6 @@ pub(crate) fn own_projects_only(rows: &[Value]) -> bool {
     !rows.iter().any(current_ledger)
 }
 
-/// gen3 _gate_open: the open rows of console.ledger_projects, a read-only ledger counting only rows not continued. The
-/// retired-ledger verdict book is not in a gen5 release, so it reads as gen3's empty book (no docs/retired-ledgers).
 pub(crate) fn gate_open(rows: &[Value], settings: &ConsoleSettings) -> u64 {
     if own_projects_only(rows) && !rows.iter().any(|r| settings.ledger_projects.iter().any(|p| ledger_of(r) == p.as_str())) {
         return rows.len() as u64;
@@ -108,7 +91,6 @@ fn task_report(ok: bool, why: Option<&str>) -> SourceReport {
     if ok { SourceReport::ready("task record", path, true, 0) } else { SourceReport::unknown("task record", path, true, why.unwrap_or("")) }
 }
 
-/// The Work page (gen3 work_read): the open rows, the gate number and when they were read.
 pub(crate) fn read_work(tasks: Option<&TaskRows>, settings: &ConsoleSettings) -> PageData {
     match task_rows(tasks) {
         Ok(rows) => {
@@ -168,7 +150,6 @@ fn seats_fact(seats: &PageData) -> (Value, Value, Value) {
     (Value::Object(counts), Value::Array(down), Value::Array(not_read))
 }
 
-/// gen3 home_read's mood: the rollup over the roster's seats (roster.rs `mood_rollup`), its count per level, stale and no reading.
 fn mood_fact(seats: &PageData, store: &BackingStore) -> Value {
     let Some(rows) = seats.facts.get("records").and_then(Value::as_array).filter(|_| seats.state == "ok") else {
         return unknown_fact("the seat roster could not be read; each seat's face and dots on the Agent roster");
@@ -177,23 +158,13 @@ fn mood_fact(seats: &PageData, store: &BackingStore) -> Value {
     json!({"state": "ok", "counts": roll["counts"], "seats": roll["seats"].as_array().map_or(0, Vec::len), "stale": roll["stale"], "no_reading": roll["no_reading"]})
 }
 
-/// gen3 _mood_counts: the fleet's count per level in one line, happiest first ("😄 4 🙂 20 😐 2 🙁 3 😣 0").
 fn mood_counts(counts: &Value) -> String {
     fleetd_seats::mood::LEVELS.iter().map(|(lvl, _, face)| format!("{face} {}", n(&counts[lvl.to_string()]))).collect::<Vec<_>>().join(" ")
 }
 
-fn on_you_fact(decisions: Option<&DecisionStore>, settings: &ConsoleSettings) -> Value {
+fn on_you_fact(decisions: Option<&DecisionStore>) -> Value {
     let Some(store) = decisions else { return json!({"state": "unknown", "why": "the owner's queues are not bound to this console"}) };
-    let data = store.read_on_you(settings);
-    let open = data.facts.get("decisions").and_then(|d| d.get("counts")).and_then(|c| c.get("open")).and_then(Value::as_u64);
-    let asks = data.facts.get("asks").and_then(Value::as_array).map(Vec::len);
-    match (open, asks) {
-        (Some(d), Some(a)) => json!({"state": "ok", "decisions": d, "asks": a}),
-        _ => {
-            let why = [data.facts.get("decisions_why"), data.facts.get("asks_why")].into_iter().flatten().filter_map(Value::as_str).collect::<Vec<_>>().join("; ");
-            json!({"state": "unknown", "why": if why.is_empty() { "the queues could not be read".to_owned() } else { why }})
-        }
-    }
+    store.read_on_you_tile()
 }
 
 fn chat_fact(chat: Option<&ChatPage>, settings: &ConsoleSettings) -> Value {
@@ -284,16 +255,20 @@ fn read_extra_tiles(store: &BackingStore, settings: &ConsoleSettings, live: &Liv
     }));
 }
 
-/// Home (gen3 home_read): one fact per tile, each read through its own page's reader.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn read_home(
     store: &BackingStore, settings: &ConsoleSettings, chat: Option<&ChatPage>, decisions: Option<&DecisionStore>,
-    seat_walk: Option<&dyn crate::seat_walk::SeatWalk>, tasks: Option<&TaskRows>, live: &LiveSources,
+    seat_walk: Option<&dyn crate::seat_walk::SeatWalk>,
+    child_census: Option<&dyn crate::seat_walk::ChildCensus>,
+    roster_sources: Option<&crate::seat_walk::RosterSources>,
+    tasks: Option<&TaskRows>, live: &LiveSources,
+    cache: Option<&Arc<crate::cache::PageCache>>,
+    refill: Option<&crate::http::SeatsRefill<'_>>,
 ) -> PageData {
     let mut facts = Map::new();
     facts.insert("release".into(), release_fact());
     fresh_tiles(store, settings, chat, decisions, &mut facts);
-    let seat_data = store.read_seats_stated(seat_walk);
+    let seat_data = crate::http::held_seats(cache, settings, store, seat_walk, child_census, roster_sources, refill);
     let (seats, down, not_read) = seats_fact(&seat_data);
     facts.insert("seats".into(), seats);
     facts.insert("mood".into(), mood_fact(&seat_data, store));
@@ -322,13 +297,8 @@ pub(crate) fn read_home(
 }
 
 /// Home's tiles read on every draw, its held answer or not: the owner's queues, the room census and the next-reboot plan.
-/// Each is a small read whose change he acts on at once (a decision answered, a room posted to, a plan saved, a ledger that
-/// stopped parsing). The rest of Home (seats, work, projects, lands, map, supply, mood, settings, nodes) is held behind the
-/// page under `console.refresh_s` and refilled off the request (settings.rs page_ttl_s), as gen3 home_read holds each heavy
-/// tile through console.cached (task/12672, lane home-page-p95): one draw re-reading every page's source was 110-600 ms a
-/// draw on the gen5 staging hold and 170-230 ms on the live hub, the one console page at the 250 ms bar.
 fn fresh_tiles(store: &BackingStore, settings: &ConsoleSettings, chat: Option<&ChatPage>, decisions: Option<&DecisionStore>, facts: &mut Map<String, Value>) {
-    facts.insert("on_you".into(), on_you_fact(decisions, settings));
+    facts.insert("on_you".into(), on_you_fact(decisions));
     facts.insert("chat".into(), chat_fact(chat, settings));
     facts.insert("reboot".into(), reboot_fact(store));
 }
@@ -373,18 +343,17 @@ fn opt_tile(href: &str, label: &str, fact: &Value, draw: impl FnOnce(&Value) -> 
 
 fn n(v: &Value) -> u64 { v.as_u64().unwrap_or(0) }
 
-/// gen3 home_draw: the tiles, then the cards under them (seats down, seats not read), then the tiles not read here yet.
 pub(crate) fn draw_home(data: &PageData, door: Option<&str>) -> String {
     let f = &data.facts;
     let mut tiles = String::new();
-    tiles.push_str(&opt_tile("/on-you", "On you", &f["on_you"], |o| { let (d, a) = (n(&o["decisions"]), n(&o["asks"])); let pl = |n: u64| if n == 1 { "" } else { "s" }; ((d + a).to_string(), format!("{d} decision{}, {a} ask{} waiting on you", pl(d), pl(a)), d + a > 0) }));
+    tiles.push_str(&opt_tile("/on-you", "On you", &f["on_you"], |o| { let (d, a) = (n(&o["decisions"]), n(&o["asks"])); let pl = |n: u64| if n == 1 { "" } else { "s" }; let vague = match n(&o["vague_asks"]) { 0 => String::new(), v => format!("; {v} other ask{}", pl(v)) }; ((d + a).to_string(), format!("{d} decision{}, {a} thing{} to do{vague}", pl(d), pl(a)), d + a > 0) }));
     tiles.push_str(&opt_tile("/work", "Work", &f["work"], |w| (n(&w["gate"]).to_string(), format!("{} on the current fleet ledger", n(&w["current"])), false)));
     let chat = &f["chat"];
     tiles.push_str(&if chat["state"] == "ok" {
-        let newest = chat["newest"].as_object().map_or_else(|| "no rows".to_owned(), |r| {
+        let newest = chat["newest"].as_object().map_or_else(|| "no messages yet".to_owned(), |r| {
             format!("newest {}, {} ago", r.get("room").and_then(Value::as_str).unwrap_or(""), ago_words(r.get("age_s").and_then(Value::as_u64).unwrap_or(0)))
         });
-        let mut t = tile("/chat", "Chat", &n(&chat["rooms"]).to_string(), &format!("rooms, {} rows, {newest}", n(&chat["rows"])), false);
+        let mut t = tile("/chat", "Chat", &n(&chat["rooms"]).to_string(), &format!("rooms, {newest}"), false);
         if n(&chat["not_indexed"]) > 0 {
             t.push_str(&tile("/health", "Rooms not indexed", &n(&chat["not_indexed"]).to_string(), "the index is still catching up", true));
         }
@@ -444,7 +413,7 @@ pub(crate) fn draw_home(data: &PageData, door: Option<&str>) -> String {
             let rest = if resting > 0 { format!("; {resting} resting beside them") } else { String::new() };
             cards.push_str(&format!(r#"<h2>Seats down <small>{} crashed, cut off or gone{rest}; each opens your door on it</small></h2><div class="nodes">{each}</div>"#, down.len() - resting));
             if door.is_none() {
-                cards.push_str(r#"<p class="notice warn">Your door is not running in this fleetd, so nothing here can bring a seat back.</p>"#);
+                cards.push_str(&format!(r#"<p class="notice">{}</p>"#, crate::pages_b2::READS_ONLY));
             }
         }
     }
@@ -462,7 +431,7 @@ pub(crate) fn draw_home(data: &PageData, door: Option<&str>) -> String {
         let items: String = notes_list.iter().filter_map(Value::as_str).map(|s| format!("<li>{}</li>", esc(s))).collect();
         format!(r#"<details><summary>Fleet notes ({})</summary><ul>{items}</ul></details>"#, notes_list.len())
     };
-    format!(r#"<h1>Home <small>the fleet console: real numbers, or it says what it could not read</small></h1>{map_form}<div class="home-grid-tools" data-home-tools hidden><button type="button" data-customize aria-pressed="false" aria-controls="home-tiles">Customize tiles</button><details><summary>Hidden tiles (<span data-hidden-count>0</span>)</summary><div data-hidden-tiles></div></details><button type="button" data-reset-tiles>Reset layout</button><span role="status" aria-live="polite">Drag a Move handle, or use its arrow keys. Saved in this browser only.</span></div><div class="tiles" id="home-tiles" data-home-grid>{tiles}</div>{notes_html}{cards}"#)
+    format!(r#"<h1>Home <small>what your agents are doing right now</small></h1>{map_form}<div class="home-grid-tools" data-home-tools hidden><button type="button" data-customize aria-pressed="false" aria-controls="home-tiles">Customize tiles</button><details><summary>Hidden tiles (<span data-hidden-count>0</span>)</summary><div data-hidden-tiles></div></details><button type="button" data-reset-tiles>Reset layout</button><span role="status" aria-live="polite">Drag a Move handle, or use its arrow keys. Saved in this browser only.</span></div><div class="tiles" id="home-tiles" data-home-grid>{tiles}</div>{notes_html}{cards}"#)
 }
 
 #[cfg(test)]
@@ -486,5 +455,73 @@ mod ledger_tests {
         };
         assert_eq!(gate_open(&rows(&[("task/1", "demo"), ("fabric/2", "fabric")]), &with_fabric), 1);
         assert_eq!(gate_open(&[], &settings), 0);
+    }
+
+    #[test]
+    fn read_home_reuses_held_seats_cache_and_skips_fresh_walk() {
+        use crate::backing::ReadLimits;
+        use crate::cache::PageCache;
+        use crate::seat_walk::{SeatWalk, WalkResult};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        struct CountingWalk(AtomicUsize);
+        impl SeatWalk for CountingWalk {
+            fn states(&self, records: &[(String, Map<String, Value>)]) -> Vec<(String, String)> {
+                records.iter().map(|_| ("Working".into(), "live in fixture".into())).collect()
+            }
+            fn walk(&self, records: &[(String, Map<String, Value>)]) -> WalkResult {
+                self.0.fetch_add(1, Ordering::SeqCst);
+                WalkResult { states: self.states(records), panes: None, census: None, waiters: None, culture: None }
+            }
+        }
+
+        let uniq = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let root = std::env::temp_dir().join(format!("g5-home-held-seats-{}-{uniq}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("seats")).unwrap();
+        std::fs::write(
+            root.join("seats/alpha-neon.json"),
+            json!({"seat": "alpha-neon", "family": "gemini", "harness": "agy"}).to_string(),
+        )
+        .unwrap();
+
+        let settings = ConsoleSettings::default();
+        let store = BackingStore::new(root.clone(), ReadLimits::from_settings(&settings));
+        let cache = Arc::new(PageCache::from_settings(&settings));
+        let live = LiveSources::default();
+        let walk = CountingWalk(AtomicUsize::new(0));
+
+        // 1. Cold read_home walks once and populates the "seats" cache key via held_seats.
+        let cold = read_home(&store, &settings, None, None, Some(&walk), None, None, None, &live, Some(&cache), None);
+        assert_eq!(cold.facts["seats"]["state"], "ok");
+        assert_eq!(cold.facts["seats"]["working"], 1);
+        assert_eq!(walk.0.load(Ordering::SeqCst), 1, "cold read_home should walk seats once");
+        assert!(cache.get("seats", settings.seats_ttl_s).is_some(), "cold read_home should populate the held seats cache");
+
+        // 2. Second read_home (e.g. stale-home refill inside console.seats_ttl_s) reuses held_seats with 0 walks.
+        let warm = read_home(&store, &settings, None, None, Some(&walk), None, None, None, &live, Some(&cache), None);
+        assert_eq!(warm.facts["seats"]["state"], "ok");
+        assert_eq!(warm.facts["seats"]["working"], 1);
+        assert_eq!(walk.0.load(Ordering::SeqCst), 1, "warm read_home inside seats_ttl_s must reuse held_seats and not re-walk");
+
+        // 3. Pre-warmed held_seats entry from another page is served by read_home with 0 walks.
+        let prewarmed_cache = Arc::new(PageCache::from_settings(&settings));
+        let prewarmed_walk = CountingWalk(AtomicUsize::new(0));
+        let seeded = crate::http::held_seats(Some(&prewarmed_cache), &settings, &store, Some(&prewarmed_walk), None, None, None);
+        assert_eq!(seeded.state, "ok");
+        assert_eq!(prewarmed_walk.0.load(Ordering::SeqCst), 1);
+
+        let from_held = read_home(
+            &store, &settings, None, None, Some(&prewarmed_walk), None, None, None, &live, Some(&prewarmed_cache), None,
+        );
+        assert_eq!(from_held.facts["seats"]["working"], 1);
+        assert_eq!(
+            prewarmed_walk.0.load(Ordering::SeqCst),
+            1,
+            "read_home must hit an already-warm held_seats entry without walking again"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

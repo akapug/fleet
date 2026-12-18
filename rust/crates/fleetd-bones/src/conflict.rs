@@ -1,32 +1,3 @@
-//! A conflict DM that nobody answers becomes an obligation on the lane's author, settled by a land or a newer tip
-//! (gen3 fleetd/bones/conflict.py, 681 lines; docs/bones.md). THE HOLE (fleet/656's second half): the land's delivery
-//! latch keeps one row per lane tip plus a close row when the lane lands, and nothing read it back.
-//!
-//!   deferred `conflict-latch`        the latch the land already writes (`land/lander/conflict.rs` LATCH), found on the
-//!                                    clock's first pass through `resolve` (gen3 `Deferred`): the measured checkout's
-//!                                    `.state/landfast/conflict-delivery`, tailed past a byte cursor. Unbound, the job
-//!                                    retries on its declared inputs and `bones.deferred_retry_s`.
-//!   projection `conflict`            each delivery: its lane, tip, recipient, and whether it is still open [--all].
-//!   sub `conflict-unanswered`        each delivery opens `resolve-conflict/<short-tip>@<recipient>` (or the full custody
-//!                                    key `.../<canonical-ref>` when the short key is claimed) on its recipient, due
-//!                                    `bones.conflict.unanswered_min` later; discharged by an owner fact only.
-//!   remedy `conflict-digest`         a RECORD, not a second message: `unanswered conflict in <lane> stands on the
-//!                                    digest; the land delivered it once` (idempotent).
-//!
-//! Discharge grounds, gen3's order (`_settled`): the exact tip in an arrival map whose source ref IS the canonical land
-//! trunk (`_arrived_on_trunk`, kept `arrived` first then the live lands window), the lane's close row at or after the
-//! delivery, git ancestry (`landed`: the delivered tip, a land-train merge's member tip, then the lane's branch as it
-//! stands — `git merge-base --is-ancestor`), a newer delivery on the same ref, and a seat's `on_main` statement whose
-//! evidence still checks out (later than the delivery, not withdrawn, names a file, its commit proved on the trunk, or
-//! the row's own `proved` receipt bound to this trunk). Missing history never clears a duty.
-//!
-//! gen5 seams where gen3 reached through the kernel: `resolve` finds the latch, checkout and canonical trunk once (the
-//! front's measured-repo port); `git` is one bounded `git` call seam (fleetd-gates' `land::git::run`); `arrived` is the
-//! lands projection's live window, read from duty 4's mounted lands fold; the kept `arrived` map (fed by `land.pushed`
-//! folds) still carries what the land source emitted as events. Obligation inputs are gen3's `marks`: the latch job,
-//! this sub (which re-derives the git-marks signature and answers Changed when it moves) and `land.pushed`, plus the
-//! precise git paths each delivery's settle reads.
-//!
 //! A revisable discharge whose ground goes reopens in the withdrawal's own words through the kernel's `Went` channel
 //! (`revisable: Some(went)`); the refused on-main reason also prints under `fleet q conflict`.
 
@@ -45,15 +16,11 @@ pub const LATCH_JOB: &str = "timer:kernel:deferred:conflict-latch";
 pub const SUB: &str = "timer:kernel:sub:conflict-unanswered";
 pub const REMEDY: &str = "conflict-digest";
 const SOURCE: &str = "conflict-delivery";
-/// gen3 conflict.py's git calls all pass timeout=10.
 const GIT_BOUND: Duration = Duration::from_secs(10);
 const MAX_FOLD_ENTRIES: usize = 512;
 const MAX_CACHE_ENTRIES: usize = 512;
 const MAX_COMMON_DIRS: usize = 64;
 
-/// What `resolve` answers once it finds the land's delivery latch (gen3 live.py `where`): the latch file, the measured
-/// checkout git reads run in, and the canonical trunk ref when `resolve` names it (a test seam; the mount derives it
-/// through `canonical_trunk` otherwise — here the front derives it, gen3 `_canonical_trunk`).
 #[derive(Clone, Debug)]
 pub struct Where {
     pub latch: PathBuf,
@@ -61,17 +28,14 @@ pub struct Where {
     pub trunk: Option<String>,
 }
 
-/// gen3 mount's `resolve` keyword: the latch, repo and trunk, found on the first pass; Err is retried.
 pub type Resolve = Arc<dyn Fn() -> Result<Where, String> + Send + Sync>;
 
-/// One bounded git call in `dir`: (exit code, stdout). gen3 `land/reads.py git` through the lander's own seam.
+/// One bounded git call in `dir`: (exit code, stdout).
 pub type Git = Arc<dyn Fn(&Path, &[&str], Duration) -> (i32, String) + Send + Sync>;
 
-/// The lands projection's live window: (arrived map, the ref it was read from). gen3 `kernel.projections["lands"]`,
-/// read in gen5 from duty 4's mounted lands fold.
+/// The lands projection's live window: (arrived map, the ref it was read from).
 pub type Arrived = Arc<dyn Fn() -> (BTreeMap<String, f64>, Option<String>) + Send + Sync>;
 
-/// The projection's fold: every conflict.* and land.pushed event applied, plus the fold count gen3's `marks` reads.
 #[derive(Default)]
 struct Fold {
     order: Vec<(String, String)>,
@@ -103,8 +67,6 @@ fn trim_oldest<K: Ord + Clone, V>(map: &mut BTreeMap<K, V>, cap: usize, keep: im
     for (_, k) in victims.into_iter().take(map.len() - cap) { map.remove(&k); }
 }
 
-/// Everything the three jobs and each obligation's discharge share (gen3 mount's `found`, `proved`, `git_memo`,
-/// `common_dirs`, `_MEMBERS`).
 struct Core {
     resolve: Resolve,
     git: Git,
@@ -112,13 +74,10 @@ struct Core {
     fold: Mutex<Fold>,
     /// The bound `Where` (the seam caches its own success; this keeps the first answer for git marks).
     bound: Mutex<Option<Where>>,
-    /// sha -> (member spelling, member tip) for a land-train merge, or None; a failed read is not kept (gen3 _MEMBERS).
     members: Mutex<HashMap<String, Option<(String, String)>>>,
-    /// (lane, tip, trunk) -> the proof `landed` made, kept for the resident's life (gen3 `proved`).
     proved: Mutex<HashMap<(String, String, String), String>>,
     /// The git marks' stat signature -> their value: `_git_marks` forks git only when the signature moved.
     git_memo: Mutex<(Option<Vec<Option<Lstat>>>, Marks)>,
-    /// repo -> its common gitdir, cached only when readable (gen3 `common_dirs`).
     common_dirs: Mutex<HashMap<PathBuf, Option<PathBuf>>>,
 }
 
@@ -153,7 +112,6 @@ fn normpath(p: &Path) -> PathBuf {
     out
 }
 
-/// gen3 `_common_gitdir`: the checkout's COMMON git dir, read without a fork.
 fn common_gitdir(repo: &Path) -> Option<PathBuf> {
     let dotgit = repo.join(".git");
     let gitdir = if dotgit.is_dir() {
@@ -187,7 +145,6 @@ fn common_gitdir(repo: &Path) -> Option<PathBuf> {
     }
 }
 
-/// gen3 `land/pushtrain.py train_member` over the subject's first line: `Merge <lane> into land train on <remote>/<branch>`.
 fn train_member(subject: &str) -> Option<String> {
     let line = subject.lines().next().unwrap_or("");
     let rest = line.strip_prefix("Merge ")?;
@@ -196,7 +153,6 @@ fn train_member(subject: &str) -> Option<String> {
     (clean(lane) && clean(tail)).then(|| lane.to_owned())
 }
 
-/// gen3 land/reads.py resolve_candidates' guard: a token that is no option and carries no control or whitespace.
 fn token_ok(token: &str) -> bool {
     let clean = token.trim();
     !clean.is_empty()
@@ -204,13 +160,11 @@ fn token_ok(token: &str) -> bool {
         && !clean.chars().any(|c| c.is_whitespace() || (c as u32) < 32)
 }
 
-/// `[0-9a-f]{40}|[0-9a-f]{64}` fullmatch (gen3 resolve_candidates).
 fn is_oid(s: &str) -> bool {
     (s.len() == 40 || s.len() == 64) && s.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
 }
 
 impl Core {
-    /// The bound Where: the seam's answer, kept at the first success (gen3 `found`).
     fn where_(&self) -> Option<Where> {
         if let Some(w) = hold(&self.bound).clone() {
             return Some(w);
@@ -228,7 +182,6 @@ impl Core {
         (self.git)(dir, args, GIT_BOUND)
     }
 
-    /// gen3 `_train_member`: (member spelling, member tip) when `lane` is a `commit:` custody key on a land-train merge.
     fn train_member(&self, repo: &Path, lane: &str) -> Option<(String, String)> {
         let lane = lane.to_string();
         let sha = lane.strip_prefix("commit:")?.to_owned();
@@ -250,14 +203,12 @@ impl Core {
         got
     }
 
-    /// gen3 `_ancestor`.
     fn ancestor(&self, repo: &Path, commit: &str, trunk: &str) -> bool {
         token_ok(commit)
             && token_ok(trunk)
             && self.git(repo, &["merge-base", "--is-ancestor", commit, trunk]).0 == 0
     }
 
-    /// gen3 `land/reads.py resolve_candidates` over the lander's order.
     fn candidates(&self, repo: &Path, token: &str) -> Vec<(String, String)> {
         if !token_ok(token) {
             return Vec::new();
@@ -276,7 +227,6 @@ impl Core {
         out
     }
 
-    /// gen3 `_landed_ref`: the commit-ish `lane`'s branch landed under, or None.
     fn landed_ref(&self, repo: &Path, lane: &str) -> Option<String> {
         let lane = lane.to_string();
         if lane.starts_with("refs/") {
@@ -309,7 +259,6 @@ impl Core {
         None
     }
 
-    /// gen3 `_landed_sha`: the commit `ref` names, or None.
     fn landed_sha(&self, repo: &Path, refr: &str) -> Option<String> {
         if !token_ok(refr) {
             return None;
@@ -319,7 +268,6 @@ impl Core {
         (rc == 0 && !tip.is_empty()).then(|| tip.to_owned())
     }
 
-    /// gen3 `_git_marks`: the trunk sha and each lane's resolved sha (forks git; run only on a signature move).
     fn git_marks(&self, repo: &Path, trunk: &str, lanes: &BTreeSet<String>) -> Marks {
         if repo.as_os_str().is_empty() || trunk.is_empty() {
             return Marks::Unbound;
@@ -332,7 +280,6 @@ impl Core {
         Marks::Value { trunk: self.landed_sha(repo, trunk), rows }
     }
 
-    /// gen3 `common_dir`: the readable common gitdir, cached only when it reads.
     fn common_dir(&self, repo: &Path) -> Option<PathBuf> {
         {
             let dirs = hold(&self.common_dirs);
@@ -347,7 +294,6 @@ impl Core {
         common
     }
 
-    /// gen3 `_git_signature`: a stat signature of everything `_git_marks`/`landed` reads (lstat only, no fork).
     fn git_signature(&self, common: &Path, trunk: &Option<String>, lanes: &BTreeSet<String>) -> Vec<Option<Lstat>> {
         let mut rels: Vec<String> = vec!["packed-refs".into(), "objects".into(), "objects/pack".into()];
         if let Some(t) = trunk.as_deref().filter(|t| !t.is_empty()) {
@@ -365,7 +311,6 @@ impl Core {
         rels.iter().map(|r| lstat_sig(&common.join(r))).collect()
     }
 
-    /// gen3 `git_marks` mount fn: the marks, recomputed only when the signature moved. Unbound reads as a constant.
     fn marks(&self, repo: &Path, trunk: &Option<String>, lanes: &BTreeSet<String>) -> Marks {
         if repo.as_os_str().is_empty() || trunk.as_deref().is_none_or(|t| t.is_empty()) {
             return Marks::Unbound;
@@ -382,7 +327,6 @@ impl Core {
         memo.1.clone()
     }
 
-    /// gen3 `landed`: {(lane, tip): proof-or-absent} — git ancestry for each pair, proofs kept for the resident's life.
     fn landed(&self, pairs: &BTreeSet<(String, String)>) -> BTreeMap<(String, String), String> {
         let mut out = BTreeMap::new();
         let Some(w) = self.where_() else { return out };
@@ -403,7 +347,6 @@ impl Core {
         out
     }
 
-    /// gen3 `_landed`: why one delivery's work is on `trunk` by git ancestry, or None.
     fn landed_why(&self, repo: &Path, trunk: &str, lane: &str, tip: &str) -> Option<String> {
         if let Some((member, member_tip)) = self.train_member(repo, lane) {
             if self.ancestor(repo, &member_tip, trunk) {
@@ -425,7 +368,6 @@ fn safe_rel_path(name: &str) -> bool {
         && name.split('/').all(|p| p != "..")
 }
 
-/// gen3 `_candidate_rels`: the common-dir-relative paths `name` could resolve to.
 fn candidate_rels(name: &str) -> Vec<String> {
     if !safe_rel_path(name) {
         return Vec::new();
@@ -441,7 +383,6 @@ fn candidate_rels(name: &str) -> Vec<String> {
     rels
 }
 
-/// gen3 `_lane_rels`: the paths whose stat can move one delivery lane's landed answer.
 fn lane_rels(lane: &str, members: &Mutex<HashMap<String, Option<(String, String)>>>) -> Vec<String> {
     if lane.starts_with("refs/") {
         return if safe_rel_path(lane) { vec![lane.to_owned()] } else { Vec::new() };
@@ -461,15 +402,11 @@ fn lane_rels(lane: &str, members: &Mutex<HashMap<String, Option<(String, String)
     candidate_rels(lane)
 }
 
-// -- the latch decoder (gen3 decoder) -----------------------------------------------------------------------------------------
 
 fn py_str(v: &Value) -> String {
     crate::tails::py_str(v)
 }
 
-/// Python truthiness of a JSON value (gen3 `or`/`not`/`if` on latch fields).
-/// `list(row.get("files") or ())`: falsy -> [], an array itself, a string's characters, an object's keys; a scalar
-/// raises TypeError in gen3 (a decoder fault here).
 fn py_list(v: Option<&Value>) -> Result<Value, ()> {
     if !truthy(v) {
         return Ok(json!([]));
@@ -482,8 +419,6 @@ fn py_list(v: Option<&Value>) -> Result<Value, ()> {
     }
 }
 
-/// `list(said.get("files") or ())` as strings for the `", ".join` (gen3 keeps raw items; a non-string would raise
-/// there — strings are the only ones that read here).
 fn files_of(v: Option<&Value>) -> Vec<String> {
     v.and_then(Value::as_array)
         .into_iter()
@@ -497,7 +432,6 @@ fn is_nonempty_str(v: Option<&Value>) -> bool {
     v.and_then(Value::as_str).is_some_and(|s| !s.is_empty())
 }
 
-/// gen3 `_delivery`, `_close`, `_on_main`, `_withdrawn`.
 fn kind(row: &Map<String, Value>) -> &'static str {
     let get = |k: &str| row.get(k);
     if is_nonempty_str(get("tip")) && is_nonempty_str(get("recipient")) {
@@ -517,7 +451,6 @@ fn kind(row: &Map<String, Value>) -> &'static str {
     ""
 }
 
-/// gen3 `decoder(setting)`: one latch line -> its events (at most one), or none for a row that is neither.
 fn decode(line: &str, now: f64) -> DecodeAction {
     let Ok(Value::Object(row)) = fleetd_infra::json::decode::<Value>(line.as_bytes()) else {
         return DecodeAction::Events(Vec::new());
@@ -577,20 +510,15 @@ fn decode(line: &str, now: f64) -> DecodeAction {
     }
 }
 
-// -- the projection fold (gen3 init/apply) -------------------------------------------------------------------------------------
 
 fn field<'a>(data: &'a Value, k: &str) -> &'a str {
     data.get(k).and_then(Value::as_str).unwrap_or("?")
 }
 
-/// gen3 `d.get("at") or fallback`: the row's `at` when truthy (nonzero), else the fallback — `0` for a delivery's own
-/// stamps, `ev.at` for a close.
 fn at_or(data: &Value, fallback: f64) -> f64 {
     data.get("at").and_then(Value::as_f64).filter(|a| *a != 0.0).unwrap_or(fallback)
 }
 
-/// gen3 `apply`: one event into the fold. `land.pushed` keeps what it rested on (R25): the kept `arrived` map, gated by
-/// the ref it was read from, never trimmed.
 fn apply(fold: &mut Fold, etype: &str, data: &Value, ev_at: f64) {
     fold.folded += 1;
     let lane = field(data, "lane").to_owned();
@@ -684,16 +612,13 @@ fn prune_fold(fold: &mut Fold) {
     trim_oldest(&mut fold.withdrawn, MAX_FOLD_ENTRIES, |k| fold.deliveries.contains_key(k), at_of_row);
 }
 
-// -- settle (gen3 _arrived_on_trunk, _on_main_holds, _settled) --------------------------------------------------------------
 
-/// gen3 `_arrived_on_trunk`: True when `commit` is in an arrival map whose SOURCE REF is the canonical land trunk.
 fn arrived_on_trunk(fold: &Fold, arrived: &BTreeMap<String, f64>, arrived_ref: &Option<String>, trunk: &Option<String>, commit: &str) -> bool {
     let Some(t) = trunk.as_deref().filter(|t| !t.is_empty()) else { return false };
     (arrived_ref.as_deref() == Some(t) && arrived.contains_key(commit))
         || (fold.arrived_ref.as_deref() == Some(t) && fold.arrived.contains_key(commit))
 }
 
-/// gen3 `_on_main_holds`: (why it settles, None) or (None, why it was refused). A statement is evidence, not a claim.
 fn on_main_holds(fold: &Fold, lane: &str, tip: &str, delivered_at: f64, arrived: &BTreeMap<String, f64>, arrived_ref: &Option<String>, trunk: &Option<String>) -> (Option<String>, Option<String>) {
     let Some(said) = fold.on_main.get(&(lane.to_owned(), tip.to_owned())) else { return (None, None); };
     let said_at = said.get("at").and_then(Value::as_f64).unwrap_or(0.0);
@@ -735,7 +660,6 @@ fn on_main_holds(fold: &Fold, lane: &str, tip: &str, delivered_at: f64, arrived:
     (None, Some(format!("the commit it names ({} ) is not one the trunk source proved main took — a commit main took before this resident's window reads the same, and missing history is not a close; state it again with `fleet land on-main` so the row carries its own proof", short12(commit))))
 }
 
-/// gen3 `_settled`: only owner facts settle a duty. `lane_landed` is the mount's `landed` answer for this one delivery.
 #[allow(clippy::too_many_arguments)]
 fn settled(fold: &Fold, lane: &str, tip: &str, delivered_at: f64, arrived: &BTreeMap<String, f64>, arrived_ref: &Option<String>, trunk: &Option<String>, lane_landed: Option<&str>) -> Option<String> {
     if arrived_on_trunk(fold, arrived, arrived_ref, trunk, tip) {
@@ -751,10 +675,7 @@ fn settled(fold: &Fold, lane: &str, tip: &str, delivered_at: f64, arrived: &BTre
     on_main_holds(fold, lane, tip, delivered_at, arrived, arrived_ref, trunk).0
 }
 
-// -- deliveries and the open set (gen3 deliveries, open_deliveries, obligation_id) --------------------------------------------
 
-/// gen3 `deliveries`: stable kernel keys in latch order — the published short key for its first exact custody record,
-/// the full custody key `resolve-conflict/<tip>@<recipient>/<canonical-ref>` for a different identity with that display.
 fn deliveries(fold: &Fold) -> Vec<(String, (String, String), &Value)> {
     let mut claimed: HashSet<String> = HashSet::new();
     let mut out = Vec::new();
@@ -774,12 +695,10 @@ fn deliveries(fold: &Fold) -> Vec<(String, (String, String), &Value)> {
     out
 }
 
-/// gen3 `row.get("at") or 0`.
 fn at_of_row(row: &Value) -> f64 {
     row.get("at").and_then(Value::as_f64).unwrap_or(0.0)
 }
 
-// -- git watch inputs (gen3 Obligation.marks as clock inputs) -----------------------------------------------------------------
 
 /// The paths one obligation's discharge reads, as File inputs under the common gitdir (plus objects dirs as Dir inputs).
 fn git_inputs(core: &Core, lane: &str) -> Vec<Input> {
@@ -817,9 +736,6 @@ fn instant(at: f64) -> SystemTime {
 
 // -- the bodies ---------------------------------------------------------------------------------------------------------------
 
-/// The deferred latch source (gen3 `Deferred("conflict-latch", ...)`): resolve once, then tail the latch. While unbound it
-/// retries on its declared inputs and `retry`; once bound it gains `Input::File(latch)` on the clock and polls the whole
-/// file, as gen3's Deferred polls its children in the same pass.
 struct Latch {
     core: Arc<Core>,
     shared: Arc<Shared>,
@@ -880,29 +796,20 @@ impl Body for Latch {
     }
 }
 
-/// The subscription (gen3 `kernel.subscribe("conflict-unanswered", "conflict", due, obligate)`): each run re-derives the
-/// deliveries and opens each one's obligation (the kernel dedupes by id, as gen3's obligate does). Its outcome is Changed
-/// when the fold count, the git marks or the live arrivals moved — the mark obligations read through `Input::Job(SUB)`.
 struct Sub {
     core: Arc<Core>,
     opener: Opener,
     shared: Arc<Shared>,
-    /// `bones.conflict.unanswered_min` as a duration (gen3 `delivered_at + min * 60`).
     window: Duration,
     inputs_asked: bool,
-    /// The last (fold count, git marks, arrivals) signature: Changed when it moves, which re-settles every obligation
-    /// through `Input::Job(SUB)` (gen3 `Obligation.marks`).
     last_sig: Option<(u64, Marks, u64)>,
 }
 
 impl Sub {
-    /// gen3 `settle_marks` as a signature: the conflict fold count, the lands fold (through the arrived seam, hashed),
-    /// the trunk, and `git_marks`.
     fn signature(&self, fold_count: u64, lanes: &BTreeSet<String>) -> (u64, Marks, u64) {
         let (repo, trunk) = self.core.where_().map(|w| (w.repo, w.trunk)).unwrap_or_default();
         let marks = self.core.marks(&repo, &trunk, lanes);
         let (arrived, arrived_ref) = (self.core.arrived)();
-        // A cheap stable hash of the live window (gen3 read the lands projection's fold count; the seam hands the map).
         let mut h: u64 = 0xcbf29ce484222325;
         for (k, v) in arrived.iter() {
             for b in k.bytes().chain(v.to_bits().to_le_bytes()) {
@@ -956,8 +863,6 @@ impl Body for Sub {
             let recipient = row.get("recipient").and_then(Value::as_str).unwrap_or_default().to_owned();
             let files = row.get("files").cloned().unwrap_or_else(|| json!([]));
             let deadline = instant(delivered_at + self.window.as_secs_f64());
-            // gen3 `closed`: the settle answer for this one delivery. `landed` forks git, so it runs before the fold
-            // lock is taken (gen3 asked it under the kernel lock; the fold here is shared with the latch's apply).
             let discharge_core = Arc::clone(&core);
             let (dlane, dtip) = (lane.clone(), tip.clone());
             let discharge: crate::kernel::Discharge = Box::new(move |_| {
@@ -994,8 +899,6 @@ impl Body for Sub {
     }
 }
 
-/// The `conflict` projection's read (`fleet q conflict [--all]`): gen3 `query` over the fold, the live arrivals, the
-/// canonical trunk and `landed` for every delivery.
 struct Projection {
     core: Arc<Core>,
 }
@@ -1042,10 +945,6 @@ impl Body for Projection {
     }
 }
 
-/// Mount the trio plus the projection on `bones` (gen3 `mount`): the deferred latch source, the `conflict` projection,
-/// the `conflict-unanswered` subscription and the `conflict-digest` remedy. `resolve` finds the latch, checkout and
-/// trunk; `git` is the bounded git seam; `arrived` the lands window; `retry` the unbound re-ask (gen3 retried each
-/// pass); `window` the `bones.conflict.unanswered_min` deadline; `unbound` the inputs resolution reads while unbound.
 #[allow(clippy::too_many_arguments)]
 pub fn mount(
     bones: &Bones,
@@ -1067,7 +966,6 @@ pub fn mount(
         git_memo: Mutex::new((None, Marks::Unbound)),
         common_dirs: Mutex::new(HashMap::new()),
     });
-    // The breach is a record, not a second message (gen3 digest).
     bones.remedy(REMEDY, true, Box::new(|b: &Breach| {
         let lane = b.args.get("lane").map_or_else(|| "None".into(), py_str);
         Answer::Done(format!("unanswered conflict in {lane} stands on the digest; the land delivered it once"))

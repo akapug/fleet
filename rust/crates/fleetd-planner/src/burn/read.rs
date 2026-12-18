@@ -1,6 +1,3 @@
-//! The common capacity record's pools as `fleet burn` reads them (gen3 fleetd/burnread.py `cached`, `_valid_pool`,
-//! `_expired`, `line`, `burn_head`, `family_pool`; fleetd/poolfold.py `text`): each row validated against its own
-//! record, a row past its own transition UNKNOWN alone, a malformed row its own UNKNOWN, and THE POOL LINE.
 
 use super::*;
 
@@ -118,7 +115,6 @@ pub(super) fn valid_bank(b: &Py) -> bool {
         .all(|k| py_num(proof.get(k)).is_some())
 }
 
-/// Port of `burnread.py _valid_pool(p, ts, states)`.
 pub(super) fn valid_pool(p: &Py, ts: f64, states: &[&str]) -> bool {
     let Py::Object(_) = p else { return false };
     let Some(state) = py_str(p.get("state")) else { return false };
@@ -507,7 +503,6 @@ pub(super) fn aged_reading(used_pct: Option<f64>, reset_at: Option<f64>, observe
     ])
 }
 
-/// Port of `burnread.py _expired(p, now, grace_s)`.
 pub(super) fn expired_pool(p: &Py, now: f64, grace_s: f64) -> Py {
     let mut ends: Vec<(f64, &str, f64)> = Vec::new();
     for k in TRANSITION_KEYS {
@@ -724,8 +719,6 @@ pub(super) fn poolfold_text(fig: &Py, now: f64) -> String {
     }
     if let Some(nxt @ Py::Object(_)) = fig.get("next_reset") {
         if let Some(at) = py_num(nxt.get("at")) {
-            // gen3 poolfold.py:632-634: each account the reset refills, by label and the share it refills (the fold writes
-            // `refills`, never a `label` of its own: reading one printed "? refill" on every pool, 12-10).
             let refills: Vec<String> = match nxt.get("refills") {
                 Some(Py::Array(rows)) => rows.iter().map(|x| format!("{} {}{}%",
                     py_str(x.get("label")).unwrap_or_else(|| "None".to_string()),
@@ -746,7 +739,6 @@ pub(super) fn poolfold_text(fig: &Py, now: f64) -> String {
     parts.join("; ")
 }
 
-/// Full port of `burnread.py line(p, now)`.
 pub(super) fn pool_line(p: &Py, now: f64) -> String {
     let name = py_str(p.get("name")).unwrap_or_else(|| "?".to_string());
     let accounts = py_num(p.get("accounts")).unwrap_or(0.0) as i64;
@@ -955,8 +947,6 @@ pub(super) fn pool_line(p: &Py, now: f64) -> String {
 
 pub(super) type PoolReading = (Option<Py>, Option<String>);
 
-/// Full port of `burnread.py cached(r, now)`: admission policy, policy-mismatch rejection,
-/// `_valid_pool`/`_malformed`, duplicate-identity check, families census, `_expired` grace.
 pub(super) fn pools_doc(state_dir: &Path, cfg: &BurnCfg, now: f64) -> PoolReading {
     let path = state_dir.join(&cfg.snapshot_name);
     let Some(mut doc) = read_state_json(state_dir, &cfg.snapshot_name) else {
@@ -1180,10 +1170,8 @@ pub(super) fn family_pools((doc, why): &PoolReading, now: f64) -> Py {
 mod poolfold_age_tests {
     use super::*;
 
-    /// gen3 `poolfold._age` (fleetd/poolfold.py, `%dh%02dm` below 48 hours since a09d9a80ce) words a fold's age and each
-    /// account's read age: `1h30m`, never `1.5h`; from 48 hours `2d07h`.
     #[test]
-    fn historical_text_words_ages_as_gen3_poolfold() {
+    fn historical_text_words_ages_as_prior_poolfold() {
         let now = 1_800_000_000.0;
         let fig = Py::obj([
             ("at", Py::Float(now - 5400.0)),

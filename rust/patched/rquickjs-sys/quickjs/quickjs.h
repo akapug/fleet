@@ -1065,6 +1065,8 @@ JS_EXTERN void *JS_GetAnyOpaque(JSValueConst obj, JSClassID *class_id);
 /* 'buf' must be zero terminated i.e. buf[buf_len] = '\0'. */
 JS_EXTERN JSValue JS_ParseJSON(JSContext *ctx, const char *buf, size_t buf_len,
                                const char *filename);
+JS_EXTERN JSValue JS_ParseJSONFrozen(JSContext *ctx, const char *buf, size_t buf_len,
+                                     const char *filename);
 JS_EXTERN JSValue JS_JSONStringify(JSContext *ctx, JSValueConst obj,
                                    JSValueConst replacer, JSValueConst space0);
 

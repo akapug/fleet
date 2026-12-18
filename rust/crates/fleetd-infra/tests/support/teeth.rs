@@ -1,6 +1,6 @@
-//! The memory teeth's shared support (12-07 ledger-stream lane): a counting allocator and a 64 MiB ledger writer.
-//! Test code only: each crate's unit tests include this file (`#[cfg(test)] #[path = ...] mod teeth;`) and install
-//! [`PeakCounting`] as their binary's allocator, so nothing of it is in a shipped crate.
+//! The memory teeth's shared support: a counting allocator and a 64 MiB ledger writer. Test code only: each crate's
+//! unit tests include this file (`#[cfg(test)] #[path =...] mod teeth;`) and install [`PeakCounting`] as their
+//! binary's allocator, so nothing of it is in a shipped crate.
 #![allow(dead_code)]
 
 /// A counting allocator for memory teeth: System's allocations, with each thread's live bytes and their high water
@@ -76,8 +76,7 @@ pub fn retained<T>(f: impl FnOnce() -> T) -> (T, usize, usize) {
     (out, high.saturating_sub(start).max(0) as usize, end.saturating_sub(start).max(0) as usize)
 }
 
-/// A memory tooth's ledger: at least this many bytes (12-07's ledgers ran 20 MB to 2 GB; 64 MiB is past the glibc
-/// mapping sizes the whole reads were seen at).
+/// A memory tooth's ledger: at least this many bytes.
 pub const TOOTH_BYTES: u64 = 64 << 20;
 
 /// The most a streaming reader of a [`TOOTH_BYTES`] ledger whose answer is small may hold at once: a quarter of the file,

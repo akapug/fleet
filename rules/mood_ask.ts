@@ -1,6 +1,3 @@
-// fleetd/hooks/rungs/mood_ask.py as a hosted rule: a seat that has not checked in for `mood.ask_every_s`, and was not
-// asked inside the same span, hears one line beside its next prompt asking how the work is going.
-//
 // The decision is the rung's own, in its order: a subagent's prompt is never asked (`actors.sidechain_agent`), the
 // `mood` control (`alive_toggles.on`, its key `alive.mood`), the cadence, the seat, then `due`: the seat's latest
 // check-in (`mood.latest`, whose choice between the seat's own file and a newer lane row is made here, from the two

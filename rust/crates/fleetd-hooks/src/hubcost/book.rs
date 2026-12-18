@@ -1,14 +1,3 @@
-//! The learned hub-cost book (`gen3 fleetd/hooks/hubcost.py`, `rust/crates/fleetd-hooks/src/hubcost.rs`,
-//! hotfixes `0729de1bf45f` and `43c1fa846d3f`).
-//!
-//! Loads the v2 snapshot (`<root>/.state/hub-cost.book.json`), tails both the legacy ledger
-//! (`hub-cost.jsonl`) and the native ledger (`hub-cost-native.jsonl`), credits cells with gen3's
-//! exact fade/blame-sparing/running-rate math, compacts past `hub_cost.ledger_max_bytes` into the
-//! v2 snapshot in short lock holds of at most [`PUBLISH_BATCH`] (50) shapes (`0729de1bf45f`,
-//! `43c1fa846d3f`), and publishes the v1 snapshot (`{"v":1,"published_at","ttl_s","rows","programs"}`)
-//! by swapping dirty sets and unioning the roll outside the book lock before reading/formatting at
-//! most [`PUBLISH_BATCH`] shapes per hold.
-//!
 //! Lock order (strict, never reversed): `publish_state` or `ledger_lock` BEFORE `book`.
 //! Zero fsyncs: snapshots and published books write via `fleetd_infra::fs::replace_unsynced`, and
 //! native ledger rows append without sync.
@@ -20,8 +9,9 @@ use std::io::{self, BufWriter, Read, Seek, SeekFrom, Write};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, RwLock};
+use std::time::{Duration, Instant};
 
-use fleetd_infra::fs::{open_no_follow, read_regular, ReplaceOptions, StagedReplace};
+use fleetd_infra::fs::{open_no_follow, read_regular, replace_atomic, LockGuard, ReplaceOptions, StagedReplace};
 use fleetd_infra::heap::HeapSize;
 use fleetd_infra::pyjson::float_repr;
 use serde::ser::{SerializeMap, SerializeSeq, Serializer as _};
@@ -30,10 +20,11 @@ use serde_json::{json, Map, Number, Value};
 
 /// Separator between member shapes of a pipeline's composite key.
 pub const PIPE: &str = " | ";
-/// Legacy Python-owned ledger (`hubcost.LEDGER`), native Rust ledger, and v2 book snapshot.
+/// Legacy Python-owned ledger (`hubcost.LEDGER`), native Rust ledger, v2 book snapshot, and one-time seed.
 pub const LEDGER: &str = "hub-cost.jsonl";
 pub const NATIVE_LEDGER: &str = "hub-cost-native.jsonl";
 pub const SNAPSHOT: &str = "hub-cost.book.json";
+pub const SEED: &str = "hub-cost.seed.jsonl";
 /// The snapshot's key for per-family cells, which no shape text can be (`hubcost.PROGRAMS`).
 pub const PROGRAMS: &str = "\0programs";
 /// The prefix of a shape's node cells (`hubcost.NODE`).
@@ -55,10 +46,127 @@ pub const E_R: usize = 11;
 pub const WIDTH: usize = 12;
 pub type Cell = [f64; WIDTH];
 
-/// Shapes copied, trimmed or formatted per hold of the book lock (`gen3 0729de1bf45f`: 50, not 200).
 pub const PUBLISH_BATCH: usize = 50;
 
-/// Compute a shape's family, matching `fleetd/hooks/hubcost.py::family`.
+/// The native ledger's writer lock wait (gate-2 memory): `hub-cost-native.jsonl.lock`, the same `LockGuard` convention
+/// the said-done ledger takes, taken by every [`append_native_row`] and by the compaction-time trim, so a rewrite
+/// never races an append.
+const NATIVE_LOCK_WAIT: Duration = Duration::from_secs(5);
+const NATIVE_LOCK_STEP: Duration = Duration::from_millis(5);
+
+/// Minimum base `hub-cost-book.json` size before using the append-only delta sidecar.
+const BOOK_DELTA_MIN_BASE_BYTES: u64 = 16 * 1024;
+/// Compact `hub-cost-book.delta.jsonl` back into `hub-cost-book.json` once the sidecar reaches 2 MiB.
+const BOOK_DELTA_COMPACT_BYTES: u64 = 2 * 1024 * 1024;
+/// Compact `hub-cost-book.delta.jsonl` back into `hub-cost-book.json` after 24 half-TTL checkpoints (24 * 150s = 1h).
+const BOOK_DELTA_COMPACT_LINES: usize = 24;
+/// Compact `hub-cost-book.delta.jsonl` back into `hub-cost-book.json` after 1 hour since the base snapshot.
+const BOOK_DELTA_COMPACT_AGE_S: f64 = 3600.0;
+
+pub(crate) fn book_delta_path(path: &Path) -> PathBuf {
+    let name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("hub-cost-book.json");
+    let delta_name = match name.strip_suffix(".json") {
+        Some(stem) => format!("{stem}.delta.jsonl"),
+        None => format!("{name}.delta.jsonl"),
+    };
+    path.with_file_name(delta_name)
+}
+
+#[derive(Serialize)]
+struct BookDeltaLine<'a> {
+    v: i64,
+    base_ino: u64,
+    base_size: u64,
+    base_at: f64,
+    published_at: f64,
+    ttl_s: f64,
+    rows: &'a Map<String, Value>,
+    programs: &'a Map<String, Value>,
+}
+
+/// Replay matching append-only delta lines from `delta_path` onto a decoded v1 published book `doc`.
+/// Lines whose `(v, base_ino, base_size, base_at)` do not match the base snapshot, or a torn trailing
+/// line without a terminating newline, stop replay safely without failing the read.
+pub(crate) fn replay_book_delta(
+    doc: &mut Value,
+    base_sig: fleetd_infra::tail::StatKey,
+    delta_path: &Path,
+) {
+    let Ok(buf) = read_regular(delta_path) else {
+        return;
+    };
+    if buf.is_empty() {
+        return;
+    }
+    let Some(base_at) = doc.get("published_at").and_then(Value::as_f64) else {
+        return;
+    };
+    for line in buf.split_inclusive(|&b| b == b'\n') {
+        if !line.ends_with(b"\n") {
+            break;
+        }
+        let Ok(Value::Object(mut delta)) = serde_json::from_slice::<Value>(line) else {
+            break;
+        };
+        if delta.get("v").and_then(Value::as_i64) != Some(crate::hubcost::BOOK_VERSION) {
+            break;
+        }
+        if delta.get("base_ino").and_then(Value::as_u64) != Some(base_sig.ino)
+            || delta.get("base_size").and_then(Value::as_u64) != Some(base_sig.size)
+        {
+            break;
+        }
+        let Some(delta_base_at) = delta.get("base_at").and_then(Value::as_f64) else {
+            break;
+        };
+        if (delta_base_at - base_at).abs() > 1e-3 {
+            break;
+        }
+        let Some(obj) = doc.as_object_mut() else {
+            break;
+        };
+        if let Some(pub_at) = delta.get("published_at").and_then(Value::as_f64).filter(|v| v.is_finite()) {
+            obj.insert("published_at".to_owned(), finite_json(pub_at));
+        }
+        if let Some(ttl_s) = delta.get("ttl_s").and_then(Value::as_f64).filter(|v| v.is_finite() && *v > 0.0) {
+            obj.insert("ttl_s".to_owned(), finite_json(ttl_s));
+        }
+        if let Some(Value::Object(delta_rows)) = delta.remove("rows") {
+            let rows_entry = obj.entry("rows".to_owned()).or_insert_with(|| Value::Object(Map::new()));
+            if !rows_entry.is_object() {
+                *rows_entry = Value::Object(Map::new());
+            }
+            if let Some(rows_map) = rows_entry.as_object_mut() {
+                for (k, v) in delta_rows {
+                    if v.is_null() {
+                        rows_map.remove(&k);
+                    } else if v.is_object() {
+                        rows_map.insert(k, v);
+                    }
+                }
+            }
+        }
+        if let Some(Value::Object(delta_progs)) = delta.remove("programs") {
+            let progs_entry = obj.entry("programs".to_owned()).or_insert_with(|| Value::Object(Map::new()));
+            if !progs_entry.is_object() {
+                *progs_entry = Value::Object(Map::new());
+            }
+            if let Some(progs_map) = progs_entry.as_object_mut() {
+                for (k, v) in delta_progs {
+                    if v.is_null() {
+                        progs_map.remove(&k);
+                    } else if v.is_array() {
+                        progs_map.insert(k, v);
+                    }
+                }
+            }
+        }
+    }
+}
+
 pub fn family(shape: &str) -> String {
     if shape.contains(PIPE) {
         return shape.to_string();
@@ -87,6 +195,11 @@ pub struct BookConf {
     pub cost_fade: f64,
     pub ledger_max_bytes: u64,
     pub book_max_shapes: usize,
+    pub fab_cost_journal: String,
+    pub hub_core_speed: f64,
+    pub launchers: Vec<String>,
+    pub shape_words: usize,
+    pub tree_bucket_doublings: u32,
 }
 
 impl Default for BookConf {
@@ -96,7 +209,7 @@ impl Default for BookConf {
 }
 
 impl BookConf {
-    /// Read fold thresholds and compaction limits from effective settings + shipped catalog defaults.
+    /// Read fold thresholds, node-cost scaling, grammar, and compaction limits from effective settings + shipped catalog defaults.
     pub fn from_settings(settings: &BTreeMap<String, Value>) -> Self {
         let num = |key: &str, fallback: f64| {
             crate::hubcost::setting(settings, key)
@@ -110,6 +223,23 @@ impl BookConf {
                 .unwrap_or(fallback)
         };
         let runs = |key: &str, fallback: i64| 1.0 - 1.0 / int(key, fallback).max(1) as f64;
+        let fab_cost_journal = crate::hubcost::setting(settings, "hub_cost.fab_cost_journal")
+            .and_then(Value::as_str)
+            .map(|s| s.trim().to_owned())
+            .unwrap_or_default();
+        let hub_core_speed = num("hub_cost.hub_core_speed", 0.45).clamp(0.01, 100.0);
+        let launchers = crate::hubcost::setting(settings, "hub_cost.launchers")
+            .and_then(Value::as_array)
+            .map(|arr| arr.iter().filter_map(Value::as_str).map(str::to_owned).collect())
+            .unwrap_or_else(|| {
+                [
+                    "npx", "bunx", "pnpm exec", "pnpm dlx", "npm exec", "yarn exec", "yarn dlx",
+                    "uv run", "poetry run", "pipx run",
+                ]
+                .into_iter()
+                .map(str::to_owned)
+                .collect()
+            });
         Self {
             heavy_cpu_s: num("hub_cost.heavy_cpu_s", 60.0),
             background_wall_s: num("hub_cost.background_wall_s", 30.0),
@@ -120,8 +250,322 @@ impl BookConf {
             cost_fade: runs("hub_cost.cost_memory_runs", 4),
             ledger_max_bytes: int("hub_cost.ledger_max_bytes", 4 << 20).max(0) as u64,
             book_max_shapes: int("hub_cost.book_max_shapes", 50_000).max(0) as usize,
+            fab_cost_journal,
+            hub_core_speed,
+            launchers,
+            shape_words: int("hub_cost.shape_words", 1).clamp(0, 4) as usize,
+            tree_bucket_doublings: int("hub_cost.tree_bucket_doublings", 1).clamp(1, 8) as u32,
         }
     }
+}
+
+pub fn node_cpu(event: &Value, conf: &BookConf) -> Option<f64> {
+    let cpu = event.get("cpu_s").and_then(Value::as_f64).filter(|v| v.is_finite())?;
+    let speed = event
+        .get("core_speed")
+        .and_then(Value::as_f64)
+        .filter(|v| v.is_finite() && *v > 0.0)
+        .unwrap_or(1.0);
+    Some(cpu * speed / conf.hub_core_speed.max(1e-6))
+}
+
+const FREE_BUILTINS: &[&str] = &[
+    "cd", "pushd", "popd", "dirs", "echo", "printf", "export", "set", "unset", "declare", "typeset",
+    "local", "readonly", "read", "test", "[", "[[", "true", "false", ":", "shift", "return", "exit",
+    "wait", "type", "hash", "alias", "unalias", "umask", "ulimit", "let", "getopts", "shopt", "jobs",
+    "times", "break", "continue", "disown", "help", "history", "mapfile", "readarray", "caller",
+];
+
+const SHELL_NAMES: &[&str] = &["bash", "sh", "zsh", "dash", "ksh"];
+const SHAPE_EXTRA: usize = 3;
+
+fn is_bare_word(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    let Some(&first) = bytes.first() else { return false };
+    first.is_ascii_alphabetic()
+        && bytes[1..].iter().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b':' | b'+' | b'-'))
+}
+
+fn is_ascii_digits(text: &str) -> bool {
+    !text.is_empty() && text.bytes().all(|b| b.is_ascii_digit())
+}
+
+fn is_python_prog(text: &str) -> bool {
+    let Some(rest) = text.strip_prefix("python") else { return false };
+    if rest.is_empty() {
+        return true;
+    }
+    let Some(tail) = rest.strip_prefix('2').or_else(|| rest.strip_prefix('3')) else {
+        return false;
+    };
+    if tail.is_empty() {
+        return true;
+    }
+    tail.strip_prefix('.').is_some_and(is_ascii_digits)
+}
+
+fn magnitude(digits: &str) -> usize {
+    let trimmed = digits.trim_start_matches('0');
+    if trimmed.is_empty() { 1 } else { trimmed.len() }
+}
+
+fn shape_word(text: &str) -> String {
+    if is_bare_word(text) {
+        return text.to_owned();
+    }
+    if text.chars().any(crate::shellread::is_py_space) {
+        return format!("#{:06x}", crate::hubcost::adopt::crc32_utf8(text) & 0x00FF_FFFF);
+    }
+    if is_ascii_digits(text) {
+        return format!("~{}", magnitude(text));
+    }
+    if text.contains('/') {
+        let tail = text.trim_end_matches('/').rsplit('/').next().unwrap_or("");
+        return if tail.is_empty() { "_".to_owned() } else { tail.to_owned() };
+    }
+    if text.contains('.') {
+        let stripped: String = text.chars().filter(|&c| c != '.').collect();
+        if !is_ascii_digits(&stripped) {
+            return text.to_owned();
+        }
+    }
+    "_".to_owned()
+}
+
+fn cost_token(text: &str) -> Option<String> {
+    if let Some((k, v)) = text.split_once('=') {
+        let kb = k.as_bytes();
+        if !kb.is_empty()
+            && (kb[0].is_ascii_alphabetic() || kb[0] == b'_')
+            && kb[1..].iter().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+            && is_ascii_digits(v)
+        {
+            return Some(format!("{k}=~{}", magnitude(v)));
+        }
+    }
+    if let Some(v) = text.strip_prefix("-j").or_else(|| text.strip_prefix("--jobs=")) {
+        if is_ascii_digits(v) {
+            return Some(format!("-j~{}", magnitude(v)));
+        }
+    }
+    None
+}
+
+fn ls_mode(words: &[crate::shellread::Word]) -> &'static str {
+    const VALUES: &[&str] = &[
+        "-I", "--ignore", "--hide", "--quoting-style", "--sort", "--format", "--time",
+        "--time-style", "--width", "--tabsize", "-w", "-T",
+    ];
+    let mut mode = "@directory";
+    let mut i = 0;
+    while i < words.len() {
+        let w = &words[i];
+        let text = w.text.as_str();
+        if w.dynamic || w.split || w.glob {
+            return "@unknown";
+        }
+        if text == "--" {
+            break;
+        }
+        if VALUES.contains(&text) {
+            i += 2;
+            continue;
+        }
+        if text.starts_with("--") {
+            if text.len() > 3 && "--recursive".starts_with(text) {
+                mode = "@recursive";
+            }
+        } else if let Some(rest) = text.strip_prefix('-') {
+            let chars: Vec<char> = rest.chars().collect();
+            for (idx, &ch) in chars.iter().enumerate() {
+                if matches!(ch, 'I' | 'w' | 'T') {
+                    if idx + 1 == chars.len() {
+                        i += 1;
+                    }
+                    break;
+                }
+                if ch == 'R' {
+                    mode = "@recursive";
+                }
+            }
+        }
+        i += 1;
+    }
+    mode
+}
+
+fn shape_command(cmd: &crate::shellread::Command, conf: &BookConf) -> Option<String> {
+    let words = &cmd.words;
+    if words.is_empty() || words[0].dynamic || FREE_BUILTINS.contains(&cmd.program()) {
+        return None;
+    }
+    let mut spelled = cmd.program().to_owned();
+    let mut at = 0usize;
+    for _ in 0..3 {
+        let nxt = words
+            .get(at + 1)
+            .filter(|w| !w.dynamic)
+            .map(|w| w.text.as_str())
+            .unwrap_or("");
+        let mut j = if conf.launchers.iter().any(|l| l == &spelled) {
+            at + 1
+        } else if !nxt.is_empty() {
+            let pair = format!("{spelled} {nxt}");
+            if conf.launchers.iter().any(|l| l == &pair) {
+                at + 2
+            } else {
+                break;
+            }
+        } else {
+            break;
+        };
+        while j < words.len() && words[j].text.starts_with('-') && !words[j].dynamic {
+            j += 1;
+        }
+        if j >= words.len() || words[j].dynamic {
+            return None;
+        }
+        spelled = words[j].text.rsplit('/').next().unwrap_or(&words[j].text).to_owned();
+        at = j;
+    }
+    if SHELL_NAMES.contains(&spelled.as_str())
+        && words
+            .get(at + 1..words.len().min(at + 4))
+            .unwrap_or(&[])
+            .iter()
+            .any(|w| w.text.starts_with('-') && !w.text.starts_with("--") && w.text[1..].contains('c'))
+    {
+        return None;
+    }
+    let python = is_python_prog(&spelled);
+    if python {
+        spelled = "python".to_owned();
+    }
+    let mut parts = if spelled == "ls" {
+        vec![spelled, ls_mode(&words[at + 1..]).to_owned()]
+    } else {
+        vec![spelled]
+    };
+    let want = conf.shape_words;
+    let mut kept = 0usize;
+    let mut extra = 0usize;
+    let mut i = at + 1;
+    while i < words.len() && (kept < want || extra < SHAPE_EXTRA) {
+        let w = &words[i];
+        let t = w.text.as_str();
+        if w.dynamic {
+            if python && kept == 0 && parts.len() == 1 {
+                let tail = t.trim_end_matches('/').rsplit('/').next().unwrap_or("");
+                if !tail.is_empty() && !tail.contains('$') && !tail.contains('`') {
+                    parts.push(shape_word(tail));
+                }
+            }
+            break;
+        }
+        if let Some(tok) = cost_token(t) {
+            if extra < SHAPE_EXTRA {
+                parts.push(tok);
+                extra += 1;
+            }
+            i += 1;
+        } else if kept >= want {
+            i += 1;
+        } else if python && t == "-m" && i + 1 < words.len() && parts.len() == 1 {
+            parts.push(format!("-m {}", words[i + 1].text));
+            i += 2;
+        } else if python && t == "-c" && i + 1 < words.len() && parts.len() == 1 {
+            let mut body = words[i + 1].text.clone();
+            body.push(' ');
+            parts.push(shape_word(&body));
+            kept += 1;
+            i += 2;
+        } else if t.starts_with('-') || t.contains('=') {
+            i += 1;
+        } else if is_ascii_digits(t) {
+            if extra < SHAPE_EXTRA {
+                parts.push(shape_word(t));
+                extra += 1;
+            }
+            i += 1;
+        } else {
+            parts.push(shape_word(t));
+            kept += 1;
+            i += 1;
+        }
+    }
+    if kept < want {
+        if let Some((body, _)) = &cmd.stdin_body {
+            let mut with_space = body.clone();
+            with_space.push(' ');
+            parts.push(format!("<<{}", shape_word(&with_space)));
+        }
+    }
+    Some(parts.join(" "))
+}
+
+fn shlex_quote(arg: &str) -> String {
+    if arg.is_empty() {
+        return "''".to_owned();
+    }
+    if arg.bytes().all(|b| {
+        b.is_ascii_alphanumeric() || matches!(b, b'_' | b'@' | b'%' | b'+' | b'=' | b':' | b',' | b'.' | b'/' | b'-')
+    }) {
+        return arg.to_owned();
+    }
+    format!("'{}'", arg.replace('\'', "'\"'\"'"))
+}
+
+fn tree_bucket(files: u64, doublings: u32) -> String {
+    let bits = u64::BITS - files.leading_zeros();
+    (bits / doublings.max(1)).to_string()
+}
+
+pub fn node_keys(event: &Value, conf: &BookConf) -> Vec<Key> {
+    let Some(argv) = event.get("argv").and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    if argv.is_empty() {
+        return Vec::new();
+    }
+    let Some(words) = argv.iter().map(Value::as_str).collect::<Option<Vec<&str>>>() else {
+        return Vec::new();
+    };
+    let text = words.into_iter().map(shlex_quote).collect::<Vec<_>>().join(" ");
+    let files = event
+        .get("files")
+        .and_then(|v| {
+            v.as_u64()
+                .or_else(|| v.as_i64().and_then(|n| u64::try_from(n).ok()))
+                .or_else(|| v.as_f64().filter(|f| f.is_finite() && *f >= 0.0).map(|f| f as u64))
+        })
+        .unwrap_or(0);
+    let bucket = tree_bucket(files, conf.tree_bucket_doublings);
+    let repo = event
+        .get("tree_id")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let Ok(parsed) = crate::shellread::read_with_config(
+        &text,
+        None,
+        &BTreeMap::new(),
+        crate::shellread::ShellReadConfig::default(),
+    ) else {
+        return Vec::new();
+    };
+    let mut out: Vec<Key> = Vec::new();
+    for cmd in &parsed.commands {
+        if cmd.origin == "remote" {
+            continue;
+        }
+        if let Some(spelled) = shape_command(cmd, conf) {
+            let key = Key { text: spelled, bucket: bucket.clone(), repo: repo.clone() };
+            if !out.contains(&key) {
+                out.push(key);
+            }
+        }
+    }
+    out
 }
 
 /// Whether a call's CPU measurement counts as heavy (`hubcost._cpu_heavy`).
@@ -399,7 +843,6 @@ pub struct Key {
 }
 
 impl Key {
-    /// Parse `[shape, bucket]` or `[shape, bucket, repo]`, matching gen3 `_key`.
     pub fn parse(raw: &Value) -> Option<Self> {
         let arr = raw.as_array()?;
         if arr.len() < 2 {
@@ -506,10 +949,13 @@ fn number(v: Option<&Value>) -> Result<Option<f64>, ()> {
     }
 }
 
-/// Whether `<root>/.state` holds a book snapshot or either cost ledger.
+/// Whether `<root>/.state` holds a book snapshot, cost ledger, or one-time seed.
 pub fn has_backing_files(root: &Path) -> bool {
     let dir = root.join(".state");
-    dir.join(SNAPSHOT).is_file() || dir.join(LEDGER).is_file() || dir.join(NATIVE_LEDGER).is_file()
+    dir.join(SNAPSHOT).is_file()
+        || dir.join(LEDGER).is_file()
+        || dir.join(NATIVE_LEDGER).is_file()
+        || dir.join(SEED).is_file()
 }
 
 /// Build the published JSON object for one shape (`{ bucket: [12 rounded floats] }`), or `None` if quiet.
@@ -526,7 +972,6 @@ pub fn publish_entry_json(shape: &Shape) -> Option<Value> {
 
 type KeySet = HashSet<Arc<str>>;
 
-/// In-memory learned hub-cost book (`gen3 Book`).
 pub struct Book {
     root: PathBuf,
     pub shapes: HashMap<Arc<str>, Shape>,
@@ -658,9 +1103,53 @@ impl Book {
         }
         book.tail_native(conf);
         book.pending = book.pending.saturating_add(book.native.offset.saturating_sub(native_base));
+        if !book.seeded {
+            book.seed(conf);
+        }
         book.changed = true;
         book.notable = false;
         book
+    }
+
+    pub fn seed(&mut self, conf: &BookConf) -> bool {
+        if self.seeded {
+            return false;
+        }
+        let dir = self.state_dir();
+        let path = dir.join(SEED);
+        let Ok(data) = read_regular(&path) else {
+            return false;
+        };
+        for raw in data.split(|&b| b == b'\n').filter(|l| !l.is_empty()) {
+            let Ok(event @ Value::Object(_)) = serde_json::from_slice::<Value>(raw) else {
+                continue;
+            };
+            let keys = node_keys(&event, conf);
+            let Some(cpu) = node_cpu(&event, conf) else { continue };
+            if keys.is_empty() {
+                continue;
+            }
+            let t = event.get("t").and_then(Value::as_f64).filter(|v| v.is_finite()).unwrap_or(0.0);
+            self.fold(keys, Some(cpu), None, t, conf, true, None);
+        }
+        self.seeded = true;
+        self.has_data = true;
+        let now = fleetd_infra::time::UtcTimestamp::now()
+            .map(fleetd_infra::time::UtcTimestamp::as_unix_f64)
+            .unwrap_or(0.0);
+        if fs::create_dir_all(&dir).is_ok() {
+            let _ = write_snapshot_v2(
+                &dir.join(SNAPSHOT),
+                now,
+                self.ledger.ino,
+                &self.cursor,
+                self.seeded,
+                self.native,
+                &self.shapes,
+                &self.programs,
+            );
+        }
+        true
     }
 
     fn load_snapshot(&mut self, path: &Path) -> Option<Value> {
@@ -771,7 +1260,6 @@ impl Book {
         }
     }
 
-    /// Credit one class (CPU or wall) across `keys`, matching gen3 `hubcost._credit`.
     #[allow(clippy::too_many_arguments)]
     pub fn credit(
         &mut self,
@@ -932,15 +1420,13 @@ impl Book {
     /// Fold one JSONL ledger line (`control`: true for `hub-cost.jsonl`, false for `hub-cost-native.jsonl`).
     pub fn fold_line(&mut self, line: &[u8], control: bool, conf: &BookConf) {
         let Ok(Value::Object(row)) = serde_json::from_slice::<Value>(line) else { return };
-        if control {
-            if let Some(cursor) = row.get("o") {
-                self.cursor = cursor.clone();
-                return;
-            }
-            if row.contains_key("seeded") {
-                self.seeded = true;
-                return;
-            }
+        if let Some(cursor) = row.get("o") {
+            self.cursor = cursor.clone();
+            return;
+        }
+        if control && row.contains_key("seeded") {
+            self.seeded = true;
+            return;
         }
         let Some(raw) = row.get("k").and_then(Value::as_array) else { return };
         let Some(keys) = raw.iter().map(Key::parse).collect::<Option<Vec<Key>>>() else { return };
@@ -1033,6 +1519,148 @@ impl Book {
     pub fn fold_due(&self, conf: &BookConf) -> bool {
         conf.ledger_max_bytes > 0 && self.pending > conf.ledger_max_bytes
     }
+
+    /// Tail `conf.fab_cost_journal` past `self.cursor` (`[ino, offset]`, following `.1` rotation),
+    /// fold events with `node = true` via [`node_keys`] and [`node_cpu`], and advance `self.cursor`.
+    pub fn feed_fab_cost(&mut self, conf: &BookConf) -> usize {
+        let Some(batch) = read_fab_cost_batch(&self.cursor, conf) else {
+            return 0;
+        };
+        let count = batch.raw_lines;
+        let next_cursor = json!([batch.ino, batch.offset]);
+        if append_native_fab_batch(&self.root, &batch.events, &next_cursor).is_ok() {
+            let before = self.native.offset;
+            let native_ino = self.native.ino;
+            self.tail_native(conf);
+            if self.native.ino == native_ino {
+                self.pending = self.pending.saturating_add(self.native.offset.saturating_sub(before));
+            } else {
+                self.pending = self.pending.saturating_add(self.native.offset);
+            }
+            self.cursor = next_cursor;
+            self.has_data = true;
+        } else {
+            for (keys, cpu, t) in batch.events {
+                self.fold(keys, Some(cpu), None, t, conf, true, None);
+            }
+            self.cursor = next_cursor;
+            self.has_data = true;
+        }
+        count
+    }
+}
+
+struct FabCostBatch {
+    raw_lines: usize,
+    ino: u64,
+    offset: u64,
+    events: Vec<(Vec<Key>, f64, f64)>,
+}
+
+fn parse_cursor(v: &Value) -> (Option<u64>, u64) {
+    let Some(arr) = v.as_array() else { return (None, 0) };
+    let ino = arr.first().and_then(Value::as_u64);
+    let offset = arr.get(1).and_then(Value::as_u64).unwrap_or(0);
+    (ino, offset)
+}
+
+fn read_fab_cost_batch(cursor: &Value, conf: &BookConf) -> Option<FabCostBatch> {
+    let journal = conf.fab_cost_journal.trim();
+    if journal.is_empty() {
+        return None;
+    }
+    let path = Path::new(journal);
+    let meta = fs::symlink_metadata(path).ok()?;
+    if !meta.file_type().is_file() {
+        return None;
+    }
+    let (cur_ino, mut cur_off) = parse_cursor(cursor);
+    if cur_ino == Some(meta.ino()) && cur_off == meta.len() {
+        return None;
+    }
+    let mut raw_lines: Vec<Vec<u8>> = Vec::new();
+    if cur_ino.is_some() && cur_ino != Some(meta.ino()) {
+        let rotated = PathBuf::from(format!("{journal}.1"));
+        if fs::symlink_metadata(&rotated)
+            .is_ok_and(|m| m.file_type().is_file() && Some(m.ino()) == cur_ino)
+        {
+            if let Ok((_, data)) = read_from(&rotated, cur_off) {
+                let (lines, _) = whole_lines(&data);
+                raw_lines.extend(lines.map(|l| l.to_vec()));
+            }
+        }
+        cur_off = 0;
+    }
+    if cur_ino.is_none() || meta.len() < cur_off {
+        cur_off = 0;
+    }
+    let (read_ino, data) = read_from(path, cur_off).ok()?;
+    let (lines, consumed) = whole_lines(&data);
+    raw_lines.extend(lines.map(|l| l.to_vec()));
+    let new_offset = cur_off.saturating_add(consumed);
+    let now = fleetd_infra::time::UtcTimestamp::now()
+        .map(fleetd_infra::time::UtcTimestamp::as_unix_f64)
+        .unwrap_or(0.0);
+    let mut events = Vec::new();
+    for raw in &raw_lines {
+        let Ok(event @ Value::Object(_)) = serde_json::from_slice::<Value>(raw) else {
+            continue;
+        };
+        let keys = node_keys(&event, conf);
+        let Some(cpu) = node_cpu(&event, conf) else { continue };
+        if keys.is_empty() {
+            continue;
+        }
+        let t = event.get("t").and_then(Value::as_f64).filter(|v| v.is_finite()).unwrap_or(now);
+        events.push((keys, cpu, t));
+    }
+    Some(FabCostBatch {
+        raw_lines: raw_lines.len(),
+        ino: read_ino,
+        offset: new_offset,
+        events,
+    })
+}
+
+fn append_native_fab_batch(
+    state_root: &Path,
+    events: &[(Vec<Key>, f64, f64)],
+    cursor: &Value,
+) -> io::Result<()> {
+    if state_root.as_os_str().is_empty() {
+        return Err(io::Error::new(io::ErrorKind::NotFound, "empty state_root"));
+    }
+    let mut bytes = Vec::new();
+    for (keys, cpu, t) in events {
+        let raw_keys: Vec<Value> = keys
+            .iter()
+            .map(|k| match k.repo() {
+                Some(r) => json!([k.text, k.bucket, r]),
+                None => json!([k.text, k.bucket]),
+            })
+            .collect();
+        let row = json!({
+            "k": raw_keys,
+            "c": finite_json(*cpu),
+            "w": Value::Null,
+            "t": finite_json(py_round(*t, 1)),
+            "n": 1,
+        });
+        serde_json::to_writer(&mut bytes, &row).map_err(json_io)?;
+        bytes.push(b'\n');
+    }
+    let cur_row = json!({ "o": cursor });
+    serde_json::to_writer(&mut bytes, &cur_row).map_err(json_io)?;
+    bytes.push(b'\n');
+    let dir = state_root.join(".state");
+    fs::create_dir_all(&dir)?;
+    let path = dir.join(NATIVE_LEDGER);
+    let mut file = open_no_follow(
+        &path,
+        OpenOptions::new().create(true).append(true).mode(0o644),
+        false,
+    )?;
+    file.write_all(&bytes)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1110,9 +1738,35 @@ struct PublishState {
     initialized: bool,
     last_disk_path: Option<PathBuf>,
     last_disk_at: Option<f64>,
+    base_disk_at: Option<f64>,
+    base_pub_at: Option<f64>,
+    base_size: u64,
     last_disk_sig: Option<fleetd_infra::tail::StatKey>,
     last_rows: usize,
     last_programs: usize,
+    delta_bytes: u64,
+    delta_lines: usize,
+}
+
+impl PublishState {
+    fn tick_fresh_stamp(&self, path: &Path, ttl_s: f64, now: f64) -> Option<fleetd_infra::tail::StatKey> {
+        if self.initialized
+            && self.last_disk_path.as_deref() == Some(path)
+            && self.last_disk_at.is_some_and(|t| now >= t && now - t < (ttl_s * 0.5).max(1.0))
+        {
+            self.last_disk_sig
+        } else {
+            None
+        }
+    }
+
+    fn fresh_stamp(&self, path: &Path, ttl_s: f64, now: f64) -> Option<fleetd_infra::tail::StatKey> {
+        if self.delta_lines == 0 {
+            self.tick_fresh_stamp(path, ttl_s, now)
+        } else {
+            None
+        }
+    }
 }
 
 struct FoldingGuard<'a> {
@@ -1129,8 +1783,6 @@ impl Drop for FoldingGuard<'_> {
     }
 }
 
-/// Concurrent learned hub-cost book enforcing `43c1fa846d3f` + `0729de1bf45f` short lock holds.
-///
 /// Strict lock order: `publish_state` or `ledger_lock` BEFORE `book`, never reversed; `book` is
 /// never held while acquiring `crate::published::write_guard()`.
 pub struct SharedBook {
@@ -1168,6 +1820,44 @@ impl SharedBook {
         self.book.write().unwrap_or_else(|e| e.into_inner()).tail(conf);
     }
 
+    /// Tail `conf.fab_cost_journal` past `self.cursor` (`[ino, offset]`, following `.1` rotation),
+    /// folding new fab node events with `node = true` (`node_cpu` + `node_keys`) and advancing `self.cursor`.
+    /// Performs file I/O and JSON parsing outside the book lock (`ledger_lock` -> `book` lock order).
+    pub fn feed_fab_cost(&self, conf: &BookConf) -> usize {
+        if conf.fab_cost_journal.trim().is_empty() {
+            return 0;
+        }
+        let _ledger_guard = self.ledger_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let (cursor, root) = {
+            let b = self.book.read().unwrap_or_else(|e| e.into_inner());
+            (b.cursor.clone(), b.root.clone())
+        };
+        let Some(batch) = read_fab_cost_batch(&cursor, conf) else {
+            return 0;
+        };
+        let count = batch.raw_lines;
+        let next_cursor = json!([batch.ino, batch.offset]);
+        let persisted = append_native_fab_batch(&root, &batch.events, &next_cursor).is_ok();
+        let mut b = self.book.write().unwrap_or_else(|e| e.into_inner());
+        if persisted {
+            let before = b.native.offset;
+            let native_ino = b.native.ino;
+            b.tail_native(conf);
+            if b.native.ino == native_ino {
+                b.pending = b.pending.saturating_add(b.native.offset.saturating_sub(before));
+            } else {
+                b.pending = b.pending.saturating_add(b.native.offset);
+            }
+        } else {
+            for (keys, cpu, t) in batch.events {
+                b.fold(keys, Some(cpu), None, t, conf, true, None);
+            }
+        }
+        b.cursor = next_cursor;
+        b.has_data = true;
+        count
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn fold(
         &self,
@@ -1185,8 +1875,6 @@ impl SharedBook {
             .fold(keys, cpu, wall, now, conf, node, rate);
     }
 
-    /// Compact the book into `hub-cost.book.json` in short lock holds of at most [`PUBLISH_BATCH`]
-    /// shapes (`gen3 43c1fa846d3f` + `0729de1bf45f`).
     pub fn compact_batched(&self, conf: &BookConf, now: f64) -> io::Result<FoldStats> {
         self.compact_batched_with_hook(conf, now, |_| {})
     }
@@ -1311,11 +1999,14 @@ impl SharedBook {
             max_shapes_per_hold = max_shapes_per_hold.max(chunk.len());
         }
 
-        // Final hold: tail legacy ledger before rotation, disarm folding, re-copy mid-fold credits, capture meta.
+        // Final hold: tail both ledgers before rotation (the native tail is what the snapshot's `native_offset`
+        // covers, so the compaction-time trim below drops every folded row), disarm folding, re-copy mid-fold
+        // credits, capture meta.
         hook(CompactHook::BeforeFinalHold);
         let (root, cursor, seeded, native, taken_pending) = {
             let mut b = self.book.write().unwrap_or_else(|e| e.into_inner());
             b.tail_ledger(conf);
+            b.tail_native(conf);
             let (again_shapes, again_fams) = b.folding.take().unwrap_or_default();
             guard.armed = false;
             for text in &again_shapes {
@@ -1360,6 +2051,9 @@ impl SharedBook {
                 Err(e) => return Err(e),
             }
         }
+        // Gate-2 memory: the snapshot just written covers `native.offset`, so the append-only native ledger keeps only its
+        // unfolded suffix — the folded prefix is what made it grow without bound.
+        trim_native_ledger(&dir.join(NATIVE_LEDGER), native)?;
         {
             let mut b = self.book.write().unwrap_or_else(|e| e.into_inner());
             b.pending = b.pending.saturating_sub(taken_pending);
@@ -1375,9 +2069,148 @@ impl SharedBook {
         })
     }
 
-    /// Publish the v1 book snapshot to `path` in short lock holds of at most [`PUBLISH_BATCH`]
-    /// shapes (`gen3 43c1fa846d3f` + `0729de1bf45f`), streaming directly to a staged file with zero
-    /// full-book `serde_json::Value` copy and zero disk write on quiet ticks within half-TTL.
+    fn refresh_if_unchanged(&self, path: &Path, sig: fleetd_infra::tail::StatKey, pub_at: f64) -> bool {
+        let _write = crate::published::write_guard();
+        if fleetd_infra::tail::stat_key(path).ok().flatten() != Some(sig) {
+            return false;
+        }
+        crate::published::refresh_book_at(path, sig, pub_at, Arc::clone(&self.book));
+        true
+    }
+
+    /// Append one compact delta line to `hub-cost-book.delta.jsonl` carrying only shapes/programs
+    /// dirtied since the last base/delta checkpoint plus a fresh `published_at`. Returns `Ok(false)`
+    /// whenever a full compaction rewrite of `path` is required (first publish, small base, external
+    /// modification, or delta size/line/age threshold reached).
+    fn try_append_book_delta(&self, path: &Path, ttl_s: f64, now: f64) -> io::Result<bool> {
+        let mut state = self.publish_state.lock().unwrap_or_else(|e| e.into_inner());
+        if !state.initialized
+            || state.last_disk_path.as_deref() != Some(path)
+            || state.base_size < BOOK_DELTA_MIN_BASE_BYTES
+            || state.delta_lines >= BOOK_DELTA_COMPACT_LINES
+        {
+            return Ok(false);
+        }
+        if !state
+            .base_disk_at
+            .is_some_and(|t| now >= t && now - t < BOOK_DELTA_COMPACT_AGE_S)
+        {
+            return Ok(false);
+        }
+        let Some(base_sig) = state.last_disk_sig else {
+            return Ok(false);
+        };
+        let Some(base_pub_at) = state.base_pub_at else {
+            return Ok(false);
+        };
+        if fleetd_infra::tail::stat_key(path).ok().flatten() != Some(base_sig) {
+            return Ok(false);
+        }
+
+        // Short Hold 1: swap dirty sets (strict lock order: publish_state -> book).
+        let (dirty_shapes, dirty_fams) = {
+            let mut b = self.book.write().unwrap_or_else(|e| e.into_inner());
+            b.notable = false;
+            b.changed = false;
+            let s: Vec<Arc<str>> = b.dirty_shapes.drain().collect();
+            let f: Vec<Arc<str>> = b.dirty_fams.drain().collect();
+            (s, f)
+        };
+
+        // Format only the dirty shapes/families in short PUBLISH_BATCH holds.
+        let mut rows_map = Map::new();
+        for chunk in dirty_shapes.chunks(PUBLISH_BATCH) {
+            let b = self.book.read().unwrap_or_else(|e| e.into_inner());
+            for key in chunk {
+                let val = b.shapes.get(key).and_then(publish_entry_json).unwrap_or(Value::Null);
+                rows_map.insert(key.to_string(), val);
+            }
+        }
+        let mut progs_map = Map::new();
+        for chunk in dirty_fams.chunks(PUBLISH_BATCH) {
+            let b = self.book.read().unwrap_or_else(|e| e.into_inner());
+            for fam in chunk {
+                let val = b
+                    .programs
+                    .get(fam)
+                    .copied()
+                    .filter(cell_notable)
+                    .map_or(Value::Null, |c| cell_json(&c, Some(4)));
+                progs_map.insert(fam.to_string(), val);
+            }
+        }
+
+        let pub_at = clean_finite(py_round(now, 3));
+        let line = BookDeltaLine {
+            v: crate::hubcost::BOOK_VERSION,
+            base_ino: base_sig.ino,
+            base_size: base_sig.size,
+            base_at: base_pub_at,
+            published_at: pub_at,
+            ttl_s: clean_finite(ttl_s),
+            rows: &rows_map,
+            programs: &progs_map,
+        };
+        let mut buf: Vec<u8> = Vec::with_capacity(256);
+        serde_json::to_writer(&mut buf, &line).map_err(json_io)?;
+        buf.push(b'\n');
+
+        let line_bytes = buf.len() as u64;
+        if state.delta_bytes.saturating_add(line_bytes) >= BOOK_DELTA_COMPACT_BYTES
+            || line_bytes.saturating_mul(2) >= state.base_size
+        {
+            return Ok(false);
+        }
+
+        let delta = book_delta_path(path);
+        let _write = crate::published::write_guard();
+        if fleetd_infra::tail::stat_key(path).ok().flatten() != Some(base_sig) {
+            return Ok(false);
+        }
+        if state.delta_lines == 0 {
+            fleetd_infra::fs::replace_unsynced(&delta, &buf, ReplaceOptions { mode: 0o644 })
+                .map_err(|e| io::Error::other(e.to_string()))?;
+            state.delta_bytes = line_bytes;
+            state.delta_lines = 1;
+        } else {
+            let Ok(mut f) = open_no_follow(&delta, OpenOptions::new().write(true).append(true), false) else {
+                return Ok(false);
+            };
+            let Ok(dmeta) = f.metadata() else {
+                return Ok(false);
+            };
+            if !dmeta.is_file() || dmeta.len() != state.delta_bytes {
+                return Ok(false);
+            }
+            f.write_all(&buf)?;
+            state.delta_bytes = state.delta_bytes.saturating_add(line_bytes);
+            state.delta_lines += 1;
+        }
+        crate::published::refresh_book_at(path, base_sig, pub_at, Arc::clone(&self.book));
+        state.last_disk_at = Some(now);
+        Ok(true)
+    }
+
+    /// The resident has just tailed the append ledgers. Its readers share this book, and restart
+    /// replays those ledgers, not the v1 export. Refresh the live view each tick; at half-TTL append
+    /// only dirty entries and a fresh `published_at` to `hub-cost-book.delta.jsonl` so disk-only
+    /// readers stay fresh without rewriting the multi-megabyte base book; compact back to a full
+    /// export only past the hourly/2 MiB bound or immediately on a missing or replaced base file.
+    pub(crate) fn publish_tick(&self, path: &Path, ttl_s: f64, now: f64) -> io::Result<()> {
+        {
+            let state = self.publish_state.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(sig) = state.tick_fresh_stamp(path, ttl_s, now) {
+                if self.refresh_if_unchanged(path, sig, clean_finite(py_round(now, 3))) {
+                    return Ok(());
+                }
+            }
+        }
+        if self.try_append_book_delta(path, ttl_s, now)? {
+            return Ok(());
+        }
+        self.publish_batched(path, ttl_s, now, true).map(|_| ())
+    }
+
     pub fn publish_batched(&self, path: &Path, ttl_s: f64, now: f64, full: bool) -> io::Result<PublishStats> {
         self.publish_batched_with_hook(path, ttl_s, now, full, |_| {})
     }
@@ -1396,18 +2229,7 @@ impl SharedBook {
     {
         let mut state = self.publish_state.lock().unwrap_or_else(|e| e.into_inner());
         let pub_at = clean_finite(py_round(now, 3));
-        let on_disk_sig = if !full
-            && state.initialized
-            && state.last_disk_path.as_deref() == Some(path)
-            && state.last_disk_at.is_some_and(|t| now >= t && now - t < (ttl_s * 0.5).max(1.0))
-        {
-            fleetd_infra::tail::stat_key(path)
-                .ok()
-                .flatten()
-                .filter(|s| state.last_disk_sig == Some(*s))
-        } else {
-            None
-        };
+        let on_disk_sig = if full { None } else { state.fresh_stamp(path, ttl_s, now) };
 
         let mut lock_holds = 0usize;
 
@@ -1434,18 +2256,14 @@ impl SharedBook {
         // Quiet tick fast path: book has no dirty entries and the file on disk still matches our
         // fresh write within half-TTL — refresh in-process `published_at` without rewriting disk.
         if let Some(sig) = disk_fresh_sig {
-            {
-                let _write = crate::published::write_guard();
-                if fleetd_infra::tail::stat_key(path).ok().flatten() == Some(sig) {
-                    crate::published::refresh_book_at(path, sig, pub_at, Arc::clone(&self.book));
-                    return Ok(PublishStats {
-                        rows: state.last_rows,
-                        programs: state.last_programs,
-                        lock_holds,
-                        max_shapes_per_hold: 0,
-                        bytes: 0,
-                    });
-                }
+            if self.refresh_if_unchanged(path, sig, pub_at) {
+                return Ok(PublishStats {
+                    rows: state.last_rows,
+                    programs: state.last_programs,
+                    lock_holds,
+                    max_shapes_per_hold: 0,
+                    bytes: 0,
+                });
             }
             let b = self.book.read().unwrap_or_else(|e| e.into_inner());
             shape_keys = b.shapes.keys().cloned().collect();
@@ -1496,19 +2314,23 @@ impl SharedBook {
             ..
         } = stream_state.into_inner();
 
-        // Commit and stamp under the one publish lock (`crate::published::write_guard`): `book` is
-        // not held here, keeping the strict lock order intact (row 615689b3c6f9).
         let sig = {
             let _write = crate::published::write_guard();
             staged.commit_unsynced()?;
+            let _ = fs::remove_file(book_delta_path(path));
             crate::published::note_book(path, pub_at, Arc::clone(&self.book))
         };
         state.initialized = true;
         state.last_disk_path = Some(path.to_path_buf());
         state.last_disk_at = Some(now);
+        state.base_disk_at = Some(now);
+        state.base_pub_at = Some(pub_at);
+        state.base_size = bytes as u64;
         state.last_disk_sig = sig;
         state.last_rows = row_count;
         state.last_programs = prog_count;
+        state.delta_bytes = 0;
+        state.delta_lines = 0;
         Ok(PublishStats {
             rows: row_count,
             programs: prog_count,
@@ -1519,7 +2341,27 @@ impl SharedBook {
     }
 }
 
-/// Append one compact JSONL measurement row to `<state_root>/.state/hub-cost-native.jsonl` without fsync.
+/// Gate-2 memory: after compaction the native ledger keeps only its unfolded suffix — the bytes past the snapshot's
+/// `native_offset`, every one a row the book has not folded. The folded prefix is dropped by rewriting the suffix
+/// whole under `hub-cost-native.jsonl.lock` (the lock [`append_native_row`] takes), so no append lands mid-rewrite;
+/// the new inode makes the next `tail_native` re-read the kept rows from 0 — exactly the unfolded set, so nothing
+/// folded counts twice and nothing unfolded is lost. A file whose inode moved since the fold (rotated or replaced)
+/// is left alone: its offset means nothing.
+fn trim_native_ledger(path: &Path, native: Tail) -> io::Result<()> {
+    if native.offset == 0 {
+        return Ok(());
+    }
+    let lock = path.with_file_name(format!("{}.lock", NATIVE_LEDGER));
+    let _held = LockGuard::exclusive_until(&lock, Instant::now() + NATIVE_LOCK_WAIT, NATIVE_LOCK_STEP)?;
+    let Ok((ino, suffix)) = read_from(path, native.offset) else { return Ok(()) };
+    if native.ino != Some(ino) {
+        return Ok(());
+    }
+    replace_atomic(path, &suffix, ReplaceOptions { mode: 0o644 }).map_err(|e| io::Error::other(e.to_string()))
+}
+
+/// Append one compact JSONL measurement row to `<state_root>/.state/hub-cost-native.jsonl` without fsync, under the
+/// ledger's `.lock` so a compaction-time trim never rewrites the file mid-append.
 /// Returns `Ok(false)` when `keys` normalizes to empty or neither CPU nor wall is finite.
 pub(crate) fn append_native_row(
     state_root: &Path,
@@ -1565,6 +2407,8 @@ pub(crate) fn append_native_row(
     let dir = state_root.join(".state");
     fs::create_dir_all(&dir)?;
     let path = dir.join(NATIVE_LEDGER);
+    let lock = path.with_file_name(format!("{}.lock", NATIVE_LEDGER));
+    let _held = LockGuard::exclusive_until(&lock, Instant::now() + NATIVE_LOCK_WAIT, NATIVE_LOCK_STEP)?;
     let mut file = open_no_follow(
         &path,
         OpenOptions::new().create(true).append(true).mode(0o644),

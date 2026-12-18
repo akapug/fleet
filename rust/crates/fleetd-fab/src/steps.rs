@@ -1,8 +1,3 @@
-//! Duty 3 Slice 1: Step Identity, Audit Compilation, Results & Reuse Engine.
-//!
-//! Ports gen3 `fabd/stepidentity.py`, `fabd/stepaudit.py`, `fabd/stepresults.py`,
-//! and `fabd/stepreuse.py` with a fail-closed, `fleetd_infra::fs`-backed durable
-//! store and scope-qualified graduation state machine.
 
 use crate::{ErrorCode, FabError, DEFAULT_LOCK_POLL_MS, DEFAULT_LOCK_WAIT_MS, DEFAULT_STATE_FILE_MODE};
 use fleetd_infra::crypto::{sha256, sha256_hex};
@@ -713,7 +708,6 @@ impl StepReuseStore {
         Ok(self.load_state()?.scopes.get(&scope_map_key(project, repository, scope)).cloned())
     }
 
-    /// Record one trial for `(project, repository, scope, job)` following gen3 `stepreuse.fold` rules.
     #[allow(clippy::too_many_arguments)]
     pub fn fold(&self, project: &str, repository: &str, scope: &str, label: &str, job: &str, expected: &[String], verdicts: &BTreeMap<String, ObservationClass>, fuse: bool, at: u64) -> Result<FoldOutcome, StepError> {
         self.mutate_state(|state| {
@@ -870,7 +864,6 @@ impl StepReuseStore {
         })
     }
 
-    /// Evidence readout for `step.reuse` (`fleet q gate-reuse` shape from gen3 `stepreuse.evidence`).
     pub fn evidence(&self, project: &str, repos: &[String], since: u64, bar: u64, limit: usize) -> Result<Value, StepError> {
         let state = self.load_state()?;
         let repo_set: BTreeSet<&str> = repos.iter().map(String::as_str).collect();

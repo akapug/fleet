@@ -1,34 +1,3 @@
-//! The native usage reader (gen3 fleetd/usageread.py): each Claude account this host holds, read from the longtail usage
-//! record the pane host's rate-limit state writes (orcaread.rs), on duty 5's clock as `timer:pass:usage`.
-//!
-//! WHAT THIS PORT OWNS. The writer of the reader's record (`planner.usage_record`, the file creds.rs, meters.rs and the
-//! switch read; gen3 `usage-reader.json` beside `capacity.native_history`) and of the native usage history rows
-//! (`capacity.native_history`): ONE pass, at most `usageread.max_per_tick` accounts a tick, oldest attempt first, only when
-//! `usageread.interval_s` is due. The accounts are what this host holds: each claude home under `quota.claude_homes`, the
-//! default ~/.claude, and each copy a pane host keeps (duty 2's `kept_copies`, bound by the front as [`KeptCopies`]),
-//! grouped by the address their own identity file names. Copies supply identity ONLY: no credential file is opened; usage
-//! and its observation instant come from the pane host's record. No vendor request is made here.
-//!
-//! THE KEEPALIVE (gen3 `_keepalive` over flagsrefresh.headless_home): an idle pooled account whose own home says its
-//! access token is past, or within `usageread.keepalive_min_s` of, expiry gets one headless `<client> -p ok --model haiku`
-//! started IN that home, at most once per `keepalive_min_s`: a scratch config under `<root>/.state` holding only the
-//! home's identity block and user id, the login read in place through CLAUDE_SECURESTORAGE_CONFIG_DIR. The client
-//! refreshes its own token from its own refresh token; this code reads the expiresAt FIELD and the identity block only,
-//! never a token value, and copies no credential. [`Run`] is the one external call (the front binds [`run_bounded`]).
-//!
-//! THE STALE-READ ALARM (gen3 `stale_accounts`, `reads_clock`, and the stack wake that pages it): once any held account's
-//! last good reading is older than `usageread.stale_alarm_s` for a reason that is not idleness or a weekly wall, the item
-//! reads broken, and `stack.wake_min` after its onset ONE keyed page goes to the stack's wake seat; never a second while it
-//! stays broken (the episode is kept in `<root>/.state/usage-reads-alarm.json`, so a restart pages no one twice), and a
-//! recovery discharges it. The bones stack itself is not ported, so the item and its episode live in that file.
-//! An account no seat runs on (duty 2's census rows, the same parse as `fleet creds`' seats column) and outside the pool
-//! (no homed pool, not a switch pool account: [`pool_accounts`]) reads UNUSED, never STALE: it stays in the reading and
-//! never breaks the layer (12-12 02:57Z and 11:53Z: an account outside the pool, rate-limited for 24 days with no seat on
-//! it, paged the lead that the hub was broken). A pool account with no seat still pages: the switch's failover reads it.
-//! An unread census leaves every account judged as before; a proxy seat's login-less Claude row (its token provider
-//! another one) is not unread. An unused account whose keepalive did not run is listed once in the owner's digest
-//! through duty 14's push (`notice`), never paged.
-//!
 //! INCREMENTAL PACE FOLD: the pace series folds `capacity.native_history` incrementally by byte offset inside `Pass`
 //! (`HistoryFold`), seeding at most `HISTORY_TAIL_BYTES` once on cold start (or rotation/truncation/window widening)
 //! and reading only newly appended bytes thereafter, retaining points inside the widest configured pace window plus
@@ -65,7 +34,6 @@ pub enum Ended {
     TimedOut,
 }
 
-/// The keepalive's one external call (gen3 `Owner.run`, subprocess.run): Err when the client did not start.
 pub type Run = Arc<dyn Fn(&Start) -> Result<Ended, String> + Send + Sync>;
 
 /// Duty 2's live census rows ({seat: [process row]}), bound by the front; None when this pass's census did not read
@@ -100,7 +68,6 @@ pub fn history_path(s: &Settings, user_home: &Path) -> PathBuf {
     expand(user_home, &s.text("capacity.native_history"))
 }
 
-/// gen1's providers._tier: the human plan tier an oauthAccount block names (gen3 credhomes `plan_tier`).
 pub fn plan_tier(oa: &Map<String, Value>) -> Option<&'static str> {
     let text = |k: &str| oa.get(k).and_then(Value::as_str).unwrap_or_default().to_owned();
     let org = text("organizationType");
@@ -134,7 +101,6 @@ fn dev_ino(p: &Path) -> Option<(u64, u64)> {
     std::fs::metadata(p).ok().map(|m| (m.dev(), m.ino()))
 }
 
-/// {address: held} for every Claude login this host holds a copy of (gen3 `accounts` over credhomes `native_identities`).
 pub fn accounts(s: &Settings, user_home: &Path, kept: &[PathBuf]) -> BTreeMap<String, Held> {
     let mut seen_ino = std::collections::BTreeSet::new();
     let mut homes = Vec::new();
@@ -171,7 +137,6 @@ pub fn accounts(s: &Settings, user_home: &Path, kept: &[PathBuf]) -> BTreeMap<St
     out
 }
 
-/// A host reading refused for one account (gen3 `Refused`).
 #[derive(Clone, Debug, Default)]
 pub struct Refused {
     pub why: String,
@@ -180,7 +145,6 @@ pub struct Refused {
     pub expires_at: Option<f64>,
 }
 
-/// The pane host's reading of the account a copy names, adapted to the usage answer's shape (gen3 `fetch`).
 pub fn fetch(readings: &Map<String, Value>, email: Option<&str>) -> Result<Value, Refused> {
     let refused = |why: String| Refused { why, ..Refused::default() };
     let Some(email) = email else { return Err(refused(format!("account identity unavailable; {}", orcaread::REFRESH))) };
@@ -200,7 +164,6 @@ pub fn fetch(readings: &Map<String, Value>, email: Option<&str>) -> Result<Value
               "active": got.get("active") == Some(&json!(true)), "expires_at": num(got.get("expires_at"))}))
 }
 
-// -- the answer's shape (gen3 _gauge, gauges, read_state, primary, banked: pure) ---------------------------------------------
 fn epoch_of_str(text: &str) -> Option<f64> {
     if text.is_ascii() && text.len() >= 19 {
         return fleetd_infra::time::UtcTimestamp::parse_iso_utc(&text[..19]).map(|t| t.as_unix_f64().floor());
@@ -222,7 +185,6 @@ fn gauge(label: &str, kind: &str, percent: Option<&Value>, reset: Option<f64>) -
            "remaining": null})
 }
 
-/// Every window the usage answer carries, in gen1's labels (5h, 7d, 7d-<model>, overage).
 pub fn gauges(data: &Value) -> Vec<Value> {
     let mut out = Vec::new();
     let mut shares: BTreeMap<i64, (Option<f64>, Option<f64>)> = BTreeMap::new();
@@ -283,7 +245,6 @@ fn util(g: &Value) -> Option<f64> {
     num(g.get("utilization"))
 }
 
-/// gen1's _read_state: blocked when a measured plan gauge is full, allowed when one is measured, else unread.
 pub fn read_state(gs: &[Value]) -> String {
     let measured: Vec<f64> = gs.iter().filter(|g| g["kind"] != json!("overage")).filter_map(util).collect();
     if measured.iter().any(|u| *u >= 0.999) {
@@ -339,7 +300,6 @@ fn count(value: &Value) -> (Option<i64>, Option<f64>, bool) {
     (None, None, false)
 }
 
-/// The banked limit resets the answer carries, the Fable-scoped ones apart (gen3 `banked`).
 pub fn banked(data: &Value, words: &[String], skip: &[String]) -> Value {
     let mut out = json!({"count": null, "expires_at": null, "fable_count": null, "fable_expires_at": null, "field": null,
                          "why": "the usage answer carries no banked-reset field"});
@@ -381,7 +341,6 @@ pub fn banked(data: &Value, words: &[String], skip: &[String]) -> Value {
     out
 }
 
-// -- the pace (gen3 poolfold.windows_s, window_pace) -------------------------------------------------------------------------
 /// [(word, seconds)] of window words (`1h`, `24h`, `2d`); a word that does not read is skipped.
 pub fn windows_s(words: &[String]) -> Vec<(String, f64)> {
     words.iter().filter_map(|w| {
@@ -405,7 +364,6 @@ fn round_to(x: f64, places: i32) -> f64 {
     format!("{x:.*}", places as usize).parse().unwrap_or(x)
 }
 
-/// THE rate primitive: one meter's spend over the named window [now - window, now] (gen3 poolfold `window_pace`).
 pub fn window_pace(series: &[(f64, f64, Option<f64>)], now: f64, word: &str, window_s: f64, tol_s: f64, drop_pct: f64) -> Value {
     let mut pts = series.to_vec();
     pts.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.total_cmp(&b.1)));
@@ -829,20 +787,15 @@ impl HistoryFold {
     }
 }
 
-// -- the pass (gen3 Owner.tick/_read/_keepalive on duty 5's clock) -----------------------------------------------------------
-/// The one writer of the reader's record and history rows (gen3 `Owner`).
 pub struct Pass {
     root: PathBuf,
-    /// The fleet user's home (gen3 `os.path.expanduser("~")`); None when the process names none, and then a tick says so.
     user_home: Option<PathBuf>,
     kept: KeptCopies,
-    /// Each account's last word on whether the pane host draws it (memory only, as gen3's).
     actives: BTreeMap<String, Option<bool>>,
     /// The epoch each account's last keepalive was due, seeded from stored `keepalive_at` across restarts.
     keepalives: BTreeMap<String, f64>,
     /// Incremental fold of `capacity.native_history` for [`Self::pace`].
     history_fold: HistoryFold,
-    /// Which accounts a seat runs on, for the stale-read alarm; None (unbound) judges every held account as gen3 did.
     seat_rows: Option<SeatRows>,
     /// Duty 14's owner push, for an unused account's missed keepalive (held for the digest); None posts nothing.
     push: Option<crate::Push>,
@@ -1029,13 +982,6 @@ impl Pass {
         Value::Object(out)
     }
 
-    /// Renew a pooled account's access token in place, at most once per `usageread.keepalive_min_s` (gen3 `_keepalive`,
-    /// `wants_keepalive`), whether its host reading still SUCCEEDS (renew before the lapse) or already ERRORS (after it).
-    /// Only an account DUE one gains its `host` record and `keepalive_*` fields, so the record's shape is otherwise the
-    /// ported one. The organization refusal is an owner decision, never renewed; an empty `usageread.keepalive_client`
-    /// turns it off. The home is the one whose own login states the expiry the host read, never merely the first copy: a
-    /// copy whose identity names the account can hold another login's token, and renewing a second copy casually can
-    /// rotate the refresh token the live base load draws on.
     #[allow(clippy::too_many_arguments)]
     fn keepalive(&mut self, s: &Settings, email: &str, entry: &mut Value, why: Option<&str>, expires_at: f64, homes: &[PathBuf], now: f64) {
         let min_s = s.number("usageread.keepalive_min_s").unwrap_or(1800.0);
@@ -1053,8 +999,7 @@ impl Pass {
         self.keepalives.insert(email.to_owned(), now);
         let timeout = s.number("usageread.keepalive_timeout_s").unwrap_or(90.0).floor();
         // The same instant at the millisecond the login file states, never bit-equal seconds: `expiresAt` ms / 1000 drifts
-        // an ulp from a seconds value the host carried (12-08: 1796660630.1393585 read back as ...583, so the pass said "no
-        // home holds the login" and started nothing, about one tick in forty; job_651ecc229cdf6e2da40e7402).
+        // an ulp from a seconds value the host carried.
         let home = homes.iter().find(|d| {
             let at = fleetd_seats::host::ratelimits::account_login(d).and_then(|l| num(l.get("expires_at")));
             at.is_some_and(|at| (at - expires_at).abs() < 0.0005)
@@ -1073,9 +1018,6 @@ impl Pass {
         entry["keepalive_ran"] = json!(ran);
     }
 
-    /// One headless `<client> -p ok --model haiku` in `home`, over a scratch config holding only its identity (gen3
-    /// `_keepalive` over flagsrefresh `headless_home`). THE EXIT CODE DECIDES: a failed start leaves the token lapsed, and
-    /// reporting it as a success would silence the one signal that says the account is about to go dark.
     fn start(&self, client: &str, home: &Path, timeout: f64) -> Result<(), String> {
         let program = which(client).ok_or_else(|| format!("no `{client}` on PATH"))?;
         let scratch = Scratch::seeded(&self.root.join(".state"), home)?;
@@ -1097,8 +1039,6 @@ impl Pass {
         }
     }
 
-    /// The stale-read alarm after a tick: the item, and the stack wake's one page per episode (gen3 `reads_clock` and
-    /// bones/stack.py `stack-wake`): due `stack.wake_min` after the onset, keyed by it, discharged by a recovery.
     fn watch(&self, s: &Settings, rec: &Value, now: f64) -> Result<(), String> {
         let seated = if needs_seated(s, rec, &self.actives, now) {
             self.seat_rows.as_ref().and_then(|rows| rows()).and_then(|rows| seated_accounts(&rows))
@@ -1142,11 +1082,10 @@ impl Pass {
         orcaread::write_record(&path, &json!({"v": ALARM_V, "at": now, "item": item, "episode": episode, "digested": digested}))
     }
 
-    /// The owner's digest for an UNUSED account whose keepalive did not run (12-13 15:43Z: an account outside the pool with
-    /// no seat, unread 620 h, whose keepalive answered "Run claude auth login"): renewing that login is the owner's call,
-    /// so it is listed once, as a `notice` (a kind `notify.phone_kinds` holds for the digest, `fleet q pushes`), and never
-    /// pages. `was` is {address: the last good reading the account was listed at}; one read since, or no longer held,
-    /// is forgotten, so its next miss is listed again. A push not taken is tried on the next tick.
+    /// The owner's digest for an UNUSED account whose keepalive did not run: renewing that login is the owner's call,
+    /// so it is listed once, as a `notice` (a kind `notify.phone_kinds` holds for the digest, `fleet q pushes`), and
+    /// never pages. `was` is {address: the last good reading the account was listed at}; one read since, or no longer
+    /// held, is forgotten, so its next miss is listed again. A push not taken is tried on the next tick.
     fn digest_unused(&self, s: &Settings, rec: &Value, in_use: Option<&BTreeSet<String>>, mut was: Map<String, Value>,
                      now: f64) -> Map<String, Value> {
         let accounts = rec["accounts"].as_object();
@@ -1173,9 +1112,7 @@ const ALARM_V: u64 = 1;
 /// The push kind an unused account's missed keepalive is listed under: not in `notify.phone_kinds`, so held for the digest.
 const DIGEST_KIND: &str = "notice";
 const DIGEST_SOURCE: &str = "usageread";
-/// The host variables a keepalive start never inherits beside the harness's own (gen3 flagsrefresh `headless_home`).
 const HOST_ENV_DROPPED: [&str; 3] = ["DO_NOT_TRACK", "FLEET_CHAT_NAME", "FLEET_RESTORE_LAUNCH"];
-/// The keys of a Claude config a keepalive's scratch config is seeded with: identity only (gen3 flagsrefresh SEED_KEYS).
 const SEED_KEYS: [&str; 2] = ["oauthAccount", "userID"];
 /// The bound one Claude config is read under: it grows with its project history.
 const CONFIG_MAX_BYTES: u64 = 64 << 20;
@@ -1201,7 +1138,6 @@ fn which(client: &str) -> Option<PathBuf> {
     std::env::split_paths(&std::env::var_os("PATH")?).map(|d| d.join(client)).find(|p| runnable(p))
 }
 
-/// A keepalive's scratch config dir (gen3 flagsrefresh `headless_home`), removed when dropped.
 struct Scratch(PathBuf);
 
 impl Scratch {
@@ -1247,14 +1183,11 @@ pub fn run_bounded(start: &Start) -> Result<Ended, String> {
     }
 }
 
-/// Who the stack's wake goes to: `stack.lead_seat`, else the integrator, else the trunk keeper's escalation seat (gen3
-/// bones/stack.py `_wake_seat`); None when none is named.
 fn wake_seat(s: &Settings) -> Option<String> {
     ["stack.lead_seat", "seats.integrator_seat", "tasks.trunk_keeper.escalation_seat"].iter()
         .map(|k| s.text(k).trim().to_owned()).find(|seat| !seat.is_empty())
 }
 
-// -- the stale-read alarm (gen3 stale_accounts, host_words, reads_clock) ---------------------------------------------------
 pub const FRESH: &str = "fresh";
 pub const IDLE: &str = "idle";
 pub const WALLED: &str = "walled";
@@ -1264,13 +1197,10 @@ pub const UNUSED: &str = "unused";
 pub const HOST_ENV: &str = "pane host";
 
 
-/// What a stale account's line adds when its last keepalive did not run: "; its keepalive did not run: <why>", else "".
-/// 12-09: after the 06:02Z boot the front ran on systemd's default PATH, every lapsed pool account's keepalive answered
-/// "no `claude` on PATH", and the alarm still read "the reader runs one keepalive in the account's own home" (the host's
-/// word), so the pool sat UNKNOWN with the one cause that mattered held only in the record's `keepalive_why`.
-/// A keepalive older than the account's last good reading is history, not the cause: a read keeps the old entry's
-/// `keepalive_*` fields (only `host` is dropped), so an account read fine after a failed keepalive would otherwise blame
-/// that miss for a later, unrelated stale read.
+/// What a stale account's line adds when its last keepalive did not run: "; its keepalive did not run: <why>", else
+/// "". A keepalive older than the account's last good reading is history, not the cause: a read keeps the old
+/// entry's `keepalive_*` fields (only `host` is dropped), so an account read fine after a failed keepalive would
+/// otherwise blame that miss for a later, unrelated stale read.
 fn keepalive_missed(entry: &Value) -> String {
     let after_last_read = match (num(entry.get("keepalive_at")), num(entry.get("ok_at"))) {
         (Some(at), Some(ok)) => at > ok,
@@ -1285,13 +1215,8 @@ fn keepalive_missed(entry: &Value) -> String {
 
 // -- what the reader says (the planner's UNKNOWN reason, and `fleet creds`) ----------------------------------------------
 
-/// The record's file name, as gen3 `usageread.RECORD_NAME` (the planner's UNKNOWN clause names it when the reader has not
-/// run; a deployment that renames `planner.usage_record` reads its own name from the path).
 pub const RECORD_NAME: &str = "usage-reader.json";
 
-/// The reader's record, or why it did not read: `None` where the reader has not run (gen3 `load_record`'s None, which the
-/// clause names with [`RECORD_NAME`]); a record that is there but unreadable or of another shape says so, never "has not
-/// run" (the same words `creds::read_accounts` answers with). The same fail-closed read: no symlink followed, whole file.
 fn load_record(path: &Path) -> Result<Option<Value>, String> {
     let bytes = match fleetd_infra::fs::read_regular(path) {
         Ok(bytes) => bytes,
@@ -1306,9 +1231,6 @@ fn load_record(path: &Path) -> Result<Option<Value>, String> {
     Ok(Some(doc))
 }
 
-/// One clause: the reader's own state as the planner prints it beside an UNKNOWN Claude pool, never silent (gen3
-/// fleetd/usageread.py `summary`): whether it is on, whether it has run, a census that did not read, no login on this
-/// host, the age of its last good reading and each failure's reason with its count. Pure: one small file, no subprocess.
 pub fn summary(path: &Path, now: f64, enabled: bool) -> String {
     if !enabled {
         return "usage reader off (usageread.enabled)".into();
@@ -1346,24 +1268,19 @@ pub fn summary(path: &Path, now: f64, enabled: bool) -> String {
     out
 }
 
-/// The planner's call (gen3 fleetd/capacity.py `reader_says`): [`summary`] of the record `planner.usage_record` names,
-/// with `usageread.enabled` as its switch. It cannot fail: a record that does not read is its own sentence.
 pub fn reader_says(s: &Settings, now: f64) -> String {
     summary(&crate::meters::expand(&s.text("planner.usage_record")), now, s.flag("usageread.enabled"))
 }
 
-/// [{label, state, age_s, says}] for each account the host holds a copy of (gen3 `stale_accounts`), from the reader's
-/// record and `actives` ({address: whether the pane host's proven reading names it active, None unread}). Pure.
-///
 ///   fresh   read within `bound_s`
 ///   idle    the pane host's proven reading says its usage updates only when Claude runs in its pane and names it not
-///           active: nothing draws it, so nothing fresh exists to read
+///   active: nothing draws it, so nothing fresh exists to read
 ///   walled  last read at its weekly wall with that reset still ahead: 100% until then, whatever its age
 ///   stale   anything else past `bound_s`: a refused, rate-limited, unproven or never-made read. THIS is the alarm.
 ///   unused  what would be stale, on an account `seated` (the casefolded addresses in use: a seat runs on it, or
-///           [`pool_accounts`] names it, as [`reads_item`] passes them) does not name: nothing draws it, so its unread
-///           reading starves no seat. `seated` None (the census unread, or
-///           `usageread.alarm_unused_accounts` on) reads no account unused: an unread mapping never silences a stale one.
+///   [`pool_accounts`] names it, as [`reads_item`] passes them) does not name: nothing draws it, so its unread
+///   reading starves no seat. `seated` None (the census unread, or
+///   `usageread.alarm_unused_accounts` on) reads no account unused: an unread mapping never silences a stale one.
 pub fn stale_accounts(rec: Option<&Value>, now: f64, bound_s: f64, actives: &BTreeMap<String, Option<bool>>,
                       seated: Option<&BTreeSet<String>>, retire: Option<(&BTreeSet<String>, f64)>) -> Vec<Value> {
     judged(rec, now, bound_s, actives, seated, retire).into_iter().map(|(_, row)| row).collect()
@@ -1413,8 +1330,6 @@ fn judged(rec: Option<&Value>, now: f64, bound_s: f64, actives: &BTreeMap<String
     out
 }
 
-/// [`<masked> rate-limited` | `<masked> waits on its pane`]: the pane host's own word for each held account whose last
-/// read it refused, sorted; None before a first tick (gen3 `host_words`). Pure.
 pub fn host_words(rec: Option<&Value>) -> Option<Vec<String>> {
     let rec = rec?;
     Some(rec["accounts"].as_object().into_iter().flatten().filter(|(_, e)| e.is_object() && truthy(e.get("copies"))).filter_map(|(email, e)| {
@@ -1437,11 +1352,7 @@ pub fn seated_accounts(rows: &BTreeMap<String, Vec<Value>>) -> Option<BTreeSet<S
     (!rows.is_empty() && unnamed == 0).then(|| seats.into_keys().collect())
 }
 
-/// The held accounts the fleet uses with no seat on them (meta e34ec049, 12-12: "the creds staleness bar counts only
-/// accounts in use"): each one `capacity.homed_pools` homes to a project, and each
-/// switch pool account, its plan starting with `switchrule.pool_plan` and `switchrule.excluded_homes` not naming it (the
-/// two settings publisher/claude.rs `rec["pool"]` reads). An unread plan counts as the pool's: UNKNOWN keeps the alarm.
-/// Casefolded; every membership is the owner's settings, so no address is written here. Pure.
+/// The held accounts the fleet uses with no seat on them: each one `capacity.homed_pools` homes to a project, and each switch pool account, its plan starting with `switchrule.pool_plan` and `switchrule.excluded_homes` not naming it (the two settings publisher/claude.rs `rec["pool"]` reads).
 pub fn pool_accounts(s: &Settings, rec: Option<&Value>) -> BTreeSet<String> {
     let homed = crate::publisher::Cfg::of(s).homed_pools;
     let excluded: BTreeSet<String> = s.words("switchrule.excluded_homes").iter().map(|e| e.trim().to_lowercase()).collect();
@@ -1460,17 +1371,12 @@ pub(crate) fn judged_in_use(s: &Settings, rec: Option<&Value>, actives: &BTreeMa
                             seated: Option<&BTreeSet<String>>, now: f64) -> Vec<(String, Value)> {
     let bound = s.number("usageread.stale_alarm_s").unwrap_or(2700.0);
     let retired_s = s.number("accounts.unused_retired_days").unwrap_or(14.0).max(0.0) * 86_400.0;
-    // The retirement is part of the unused verdict: with `usageread.alarm_unused_accounts` on every held account pages, as gen3 did.
     let retire = if s.flag("usageread.alarm_unused_accounts") { None } else { seated.map(|seats| (seats, retired_s)) };
     let seats = in_use(s, rec, seated);
     let rows = stale_accounts(rec, now, bound, actives, seats.as_ref(), retire);
     held_entries(rec).into_iter().map(|(email, _)| email.clone()).zip(rows).collect()
 }
 
-/// THE STALE-READ ALARM as a stack hub item (gen3 `Owner.reads_clock`): broken once any held account in use (a seat runs
-/// on it, or [`pool_accounts`] names it) has a last good reading older than `usageread.stale_alarm_s` for a reason that is not idleness, naming each; ok otherwise.
-/// An unused account (neither names it) is named and never breaks it, unless `usageread.alarm_unused_accounts`
-/// is on; `seated` None judges every held account. Pure.
 pub fn reads_item(s: &Settings, rec: Option<&Value>, actives: &BTreeMap<String, Option<bool>>, seated: Option<&BTreeSet<String>>,
                   now: f64) -> Value {
     let bound = s.number("usageread.stale_alarm_s").unwrap_or(2700.0);
@@ -1484,8 +1390,6 @@ pub fn reads_item(s: &Settings, rec: Option<&Value>, actives: &BTreeMap<String, 
 /// The casefolded accounts in use (a seat runs on one, or [`pool_accounts`] names it), or None: the census unread, or
 /// `usageread.alarm_unused_accounts` on, judges every held account.
 fn in_use(s: &Settings, rec: Option<&Value>, seated: Option<&BTreeSet<String>>) -> Option<BTreeSet<String>> {
-    // This union of seats and pool accounts is why a 0-seat pool account read as seated and paged forever (task/13578):
-    // the retirement verdict must never take it for the seat set; `judged`'s `retire` binding reads `seated` alone.
     seated.filter(|_| !s.flag("usageread.alarm_unused_accounts")).map(|on| on | &pool_accounts(s, rec))
 }
 
@@ -1551,7 +1455,7 @@ mod audit18_fail_open_state_tests {
 
     #[test]
     fn audit18_usageread_tick_refuses_corrupt_record_overwrite() {
-        let dir = std::env::temp_dir().join(format!("gen5-audit18-usageread-rec-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("current-audit18-usageread-rec-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let s = Settings::empty();
         let path = record_path(&s, &dir);
@@ -1576,7 +1480,7 @@ mod audit18_fail_open_state_tests {
 
     #[test]
     fn audit18_usageread_watch_refuses_corrupt_alarm_overwrite() {
-        let dir = std::env::temp_dir().join(format!("gen5-audit18-usageread-alarm-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("current-audit18-usageread-alarm-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join(".state")).unwrap();
         let alarm_path = dir.join(".state").join(ALARM_NAME);
@@ -1598,13 +1502,11 @@ mod audit18_fail_open_state_tests {
     }
 }
 
-/// divergence duty10-usage-summary-unreadable-record-wording: a record that is there but of another version reads as such,
-/// never as a reader that has not run (gen3 load_record's None: "usage reader has not run (no usage-reader.json)").
 #[cfg(test)]
 mod summary_words {
     #[test]
     fn a_record_of_another_version_is_not_a_reader_that_never_ran() {
-        let dir = std::env::temp_dir().join(format!("gen5-usage-summary-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("current-usage-summary-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join(super::RECORD_NAME);
         std::fs::write(&path, serde_json::to_string(&serde_json::json!({"v": 2, "accounts": {}})).unwrap()).unwrap();

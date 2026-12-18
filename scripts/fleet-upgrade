@@ -18,10 +18,25 @@ refuse() { printf 'fleet-upgrade: %s; nothing was changed\n' "$1" >&2; exit 1; }
 [ "$#" -le 1 ] || { printf 'usage: fleet-upgrade [TAG]\n' >&2; exit 2; }
 tag=${1:-}
 case $tag in -*|*[!0-9A-Za-z._-]*) printf 'usage: fleet-upgrade [TAG]\n' >&2; exit 2 ;; esac
-for tool in curl grep sed sha256sum ssh-keygen; do
+for tool in curl grep sed ssh-keygen; do
     command -v "$tool" >/dev/null 2>&1 || refuse "$tool is missing"
 done
-signers=$(dirname -- "$(readlink -f -- "$0")")/../release-signers
+if command -v sha256sum >/dev/null 2>&1; then
+    sha256_cmd='sha256sum'
+elif command -v shasum >/dev/null 2>&1; then
+    sha256_cmd='shasum'
+else
+    refuse "sha256sum (or shasum) is missing"
+fi
+self=$0
+while [ -L "$self" ]; do
+    link=$(readlink "$self")
+    case "$link" in
+        /*) self=$link ;;
+        *) self="$(dirname -- "$self")/$link" ;;
+    esac
+done
+signers="$(CDPATH='' cd -- "$(dirname -- "$self")/.." && pwd -P)/release-signers"
 [ -r "$signers" ] || refuse "this release has no release-signers file"
 page=${FLEET_RELEASE_URL:-$installed_page}
 if [ -n "$tag" ]; then from=$page/$tag
@@ -32,13 +47,26 @@ else
     esac
 fi
 
-got=$(mktemp -d)
+got=$(mktemp -d "${TMPDIR:-/tmp}/fleet-upgrade.XXXXXX")
 trap 'rm -rf -- "$got"' EXIT
 trap 'exit 1' HUP INT TERM
-file=fleet-linux-x86_64.tar.gz
+case "$(uname -s) $(uname -m)" in
+    'Linux x86_64') file=fleet-linux-x86_64.tar.gz ;;
+    'Linux aarch64'|'Linux arm64') file=fleet-linux-aarch64.tar.gz ;;
+    'Darwin arm64') file=fleet-darwin-arm64.tar.gz ;;
+    'Darwin x86_64') file=fleet-darwin-x86_64.tar.gz ;;
+    *) refuse "this release is built for Linux (x86-64, aarch64) and macOS (arm64, x86-64), not $(uname -s) $(uname -m)" ;;
+esac
 fetch() { curl -fsSL --retry 3 -o "$got/$1" "$from/$1" || refuse "$from/$1 could not be fetched"; }
+sha256_of() {
+    if [ "$sha256_cmd" = 'sha256sum' ]; then
+        sha256sum <"$1" | sed 's/ .*//'
+    else
+        shasum -a 256 <"$1" | sed 's/ .*//'
+    fi
+}
 check() {
-    [ "$(sed -n "s/^\([0-9a-f]\{64\}\)  $1\$/\1/p" "$got/SHA256SUMS")" = "$(sha256sum <"$got/$1" | sed 's/ .*//')" ] ||
+    [ "$(sed -n "s/^\([0-9a-f]\{64\}\)  $1\$/\1/p" "$got/SHA256SUMS")" = "$(sha256_of "$got/$1")" ] ||
         refuse "$1 is not the file SHA256SUMS names"
 }
 

@@ -7,13 +7,9 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/akapug/fleet-gen5/go/fabclient"
+	"github.com/akapug/fleet/go/fabclient"
 )
 
-// servesWords builds the `serves` object a job.submit carries (gen3 client/cmd/fabc/serves.go):
-// explicit `--serves NAME=VALUE` words come first (folding land_base/land_head into serves.land),
-// then defaults from FLEET_CHAT_NAME, CLAUDE_CODE_SESSION_ID, and the checkout's non-shared branch.
-// Returns nil when nothing is known.
 func servesWords(words []string, repoDir string) (map[string]any, error) {
 	out := map[string]any{}
 	land := map[string]any{}

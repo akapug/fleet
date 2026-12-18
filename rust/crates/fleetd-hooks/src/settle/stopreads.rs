@@ -1,7 +1,3 @@
-//! The Stop reads ledger (gen3 `fleetd/hooks/stopreads.py`, its native half in `rust/crates/fleetd-hooks/src/settle.rs`
-//! `native_line`/`ledger_append` and `stopguard.rs` `ReadsRec`): what one live Stop read, kept so a replay judges the
-//! Stop on those facts and not on the state a later pack holds.
-//!
 //! A Stop answered while `stop_guard.reads_ledger` is on carries a [`ReadsRec`] on its call ([`crate::Call`]): the
 //! fact readers `stop_clean` asks tap into it as they answer (`crate::facts::lane_stop`), the chain taps the rule's
 //! outcome (`phase`, `taught.<kind>`, `reply`), and the record rides the answer's settlement. Once the answer has
@@ -137,9 +133,6 @@ impl ReadsRec {
         self.with(|h| (h.facts.clone(), h.cut))
     }
 
-    /// The record's durable half for the after-work journal (gen3 2faa84a0f7dc): the kept facts and
-    /// the cut flag [`line`] reads. The live taps (`holding`) are call-time state a replay never
-    /// needs — the ledger line is already fixed.
     pub(crate) fn wire(&self) -> (BTreeMap<String, Value>, bool) {
         self.snapshot()
     }
@@ -181,8 +174,6 @@ fn tag(text: &str) -> String {
     head
 }
 
-/// `stopreads.end`'s line for a Stop whose answer left: the bytes (newline included), or None where gen3's `except`
-/// drops it (a session word over its bound).
 pub fn line(payload: &Map<String, Value>, said: &str, aside: &str, code: i64, at: f64, rec: &ReadsRec) -> Option<String> {
     let session = match payload.get("session_id") {
         None | Some(Value::Null) => PyJson::Null,
@@ -210,7 +201,6 @@ pub fn line(payload: &Map<String, Value>, said: &str, aside: &str, code: i64, at
 }
 
 /// `stopreads._append`: one line onto the ledger; past [`CAP_MB`] the ledger turns over to its one older generation.
-/// A cap that does not read loses the line, as gen3's `except` does.
 fn append(global_dir: &std::path::Path, settings: &BTreeMap<String, Value>, data: &str) -> Option<()> {
     let cap = (settings.get(CAP_MB).and_then(Value::as_i64)?.max(0) as u64).saturating_mul(MIB);
     let dir = global_dir.join(".state").join(DIR);

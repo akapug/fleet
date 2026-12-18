@@ -1,8 +1,3 @@
-//! How a read prints a row: gen3's grammar of `fleet chat read`, function by function (fleetd/chatread/read.py
-//! _fmt, _fmt_acks, ack_ids, ack_runs, run_line, read_prefix, index_rows, quote_of, _day_stamp, display_note,
-//! foreign_note, _transport_tag, empty_room_line, _live_room_state, _dm_lane_hint) and its budget
-//! (fleetd/chatread/budget.py Budget, clip, cut_tail, cut_line). Rows are rendered as gen3 holds them: JSON objects,
-//! so a field this crate's row type does not model still prints as gen3 prints it.
 
 use crate::settings::Settings;
 use crate::store::{dm_room, slug, today_utc_date, ChatStore, DM_PREFIX};
@@ -28,7 +23,6 @@ pub const HEAD_BYTES: usize = 2 * 1024;
 const MONTHS: [&str; 13] = ["???", "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
 
 /// Python truthiness of a row field.
-/// Python's `str(v)` of a JSON value, as gen3's `%s` prints it.
 pub fn py_str(v: &Value) -> String {
     match v {
         Value::Null => "None".into(),
@@ -66,7 +60,6 @@ pub fn field(row: &Row, key: &str, default: &str) -> String {
     }
 }
 
-// launder (gen3 pk.launder) and its format-character class live in fleetd_infra::text, below this crate and the store.
 pub use fleetd_infra::text::{is_format, launder};
 
 /// redact.py _dsan over `str(value or default)`: a string is laundered, anything else prints as Python prints it.
@@ -294,7 +287,8 @@ impl<'r> Index<'r> {
         (hits.len() == 1).then(|| hits[0])
     }
 
-    fn quote_of(&self, m: &Row) -> Option<(String, String)> {
+    /// Who a reply answers and the start of what they said; `None` for a row that answers none.
+    pub fn quote_of(&self, m: &Row) -> Option<(String, String)> {
         if !is_reply(m) {
             return None;
         }
@@ -736,12 +730,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn launder_drops_what_gen3_drops_and_keeps_tabs() {
+    fn launder_drops_what_prior_drops_and_keeps_tabs() {
         assert_eq!(launder("a\u{1b}[31mb\u{202e}c\nd\te\u{2028}"), "a[31mbcd\te");
     }
 
     #[test]
-    fn day_stamp_matches_gen3_for_another_day_and_garbage() {
+    fn day_stamp_matches_prior_for_another_day_and_garbage() {
         assert_eq!(day_stamp("2026-01-02T03:04:05Z"), "Jan 02 03:04Z");
         assert_eq!(day_stamp("short"), "--:--");
         assert_eq!(day_stamp("2026-13-02T03:04:05Z"), "??? 02 03:04Z");

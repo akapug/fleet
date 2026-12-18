@@ -119,7 +119,7 @@ pub fn enter_write_many(state_root: &Path, session_ids: &[String]) -> SessionWri
 }
 
 /// The session gates: one weak entry per (root, session) entered, the dead pruned at each new entry.
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 pub fn heap_census() -> Vec<crate::heap::Reading> {
     vec![crate::heap::Reading::new("infra.session_gates", "session_gate.rs:TABLE", "live sessions (dead pruned on entry)").read(table(), |r, map| r.of(map.len(), map))]
 }

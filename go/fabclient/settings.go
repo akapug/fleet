@@ -10,9 +10,6 @@ import (
 
 const maxDurationSeconds = int64(math.MaxInt64 / time.Second)
 
-// client-settings.json is fabd/defaults.json's client.* settings this client reads, value for value
-// (tests/fabd/test_ssh_master.py fails when they differ): go:embed reads only inside the client module.
-//
 //go:embed client-settings.json
 var shippedRaw []byte
 
@@ -122,10 +119,6 @@ func KeepOnLoss(b *Binding) bool {
 	return doorSetting(gw, "keep_on_loss") != 0
 }
 
-// ChunkTimeout computes the byte-scaled deadline for one input chunk upload
-// (gen3 3517c212d4 DataHost._deadline): node.data_host_timeout_s plus sentBytes at
-// node.data_host_send_bytes_per_s plus readBytes (the completing chunk's full-object
-// verify read) at node.data_host_read_bytes_per_s.
 func ChunkTimeout(b *Binding, sentBytes, readBytes int64) time.Duration {
 	var gw *Door
 	if b != nil {

@@ -2,11 +2,6 @@
 //! conflict tells the lane's author through [`fleetd_gates::land::lander::Tell`], land/lander/conflict.rs) and duty 5's
 //! BNW watch (a marked row past its window wakes its holder, fleetd_bones::bnw) each write into the recipient's DM lane.
 //! The front owns every duty, so it is the one place that joins them.
-//!
-//! gen3's lander shelled `fleet dm` from the seat's own process, signed with that seat's key, and gen3's bones posted
-//! through the resident's deliver. These services run here and hold no seat key, so each DM is a keyed machine row from
-//! a subsystem sender (fleetd_chat::store::SUBSYSTEMS), signed by the front's machine key so the reader can check it; its
-//! key is the delivery's, so a retry writes nothing new.
 
 use fleetd_chat::store::{dm_room, ChatStore};
 use fleetd_gates::land::lander::Tell;
@@ -18,12 +13,9 @@ use std::sync::Arc;
 const LAND: &str = "auto-land";
 /// The machine sender the bones kernel's wakes are written from (STATUS).
 const BONES: &str = "bones";
-/// The machine sender duty 10's account switch writes from (STATUS; gen3 autoswitch.py `post.machine_row(..., "autoswitch")`).
 const AUTOSWITCH: &str = "autoswitch";
-/// The machine sender duty 6's friction autopilot writes room notices from (STATUS; gen3 seatevents room).
 const SEAT_EVENTS: &str = "seat-events";
 
-/// The machine sender the silent-drop pass posts its alert rows from (STATUS; gen3 silentdrop.py `_post`).
 pub(crate) const SILENT_DROP: &str = "silent-drop";
 
 /// Duty 10's account switch rows: (room, text, dm, key). A named `dm` writes into that seat's DM lane, else into `room`.
@@ -62,8 +54,6 @@ pub fn bones(chat_dir: &Path, state_root: &Path) -> fleetd_bones::bnw::Tell {
     Arc::new(move |to: &str, text: &str, key: &str| door.post(to, text, Some(key)))
 }
 
-/// The same bones door into a ROOM (task/13889: a lead's failed boot start is said in its project's room, not one
-/// seat's inbox). Keyed, so a retried notice never doubles.
 pub fn bones_room(chat_dir: &Path, state_root: &Path) -> fleetd_seats::duty::RoomNotice {
     let door = MachineTell { store: ChatStore::new(chat_dir, state_root), sender: BONES };
     Arc::new(move |room: &str, text: &str, key: &str| door.post_room(room, text, Some(key)))
@@ -111,10 +101,6 @@ impl RoomPost for MachineTell {
 
 #[cfg(test)]
 mod tests {
-    /// The seat-memory page's door (gen3 seatmem.py `mount` :388-400 over kernel.py `deliver` :377-399), driven against a
-    /// scratch chat store: a keyed row is written once; the same key with the same words answers the row on disk; the same
-    /// key with other words (the page's text carries the seat's live size) is refused with the reused label a caller reads as
-    /// gen3's `Reused` (fleetd_bones::bnw::REUSED), never as an undelivered page.
     #[test]
     fn a_key_already_written_with_other_words_errs_with_the_reused_label() {
         let root = std::env::temp_dir().join(format!("g5-landtell-reused-{}", std::process::id()));
@@ -131,8 +117,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
-    /// task/13889: the bones room door writes into the ROOM it is given (a project's room), not into a
-    /// like-named seat's inbox, and the same key with the same words answers the row on disk.
     #[test]
     fn the_bones_room_door_posts_into_the_room_it_is_given() {
         use fleetd_chat::store::{dm_room, ChatStore};
@@ -143,12 +127,12 @@ mod tests {
         std::fs::create_dir_all(&state).unwrap();
         let post = super::bones_room(&chat, &state);
         let key = "boot/lead-failed/boot-one/proj-lead";
-        assert_eq!(post("fleet-rebuild", "[fleet boot] @proj-lead: could not start", key), Ok(()));
-        assert_eq!(post("fleet-rebuild", "[fleet boot] @proj-lead: could not start", key), Ok(()), "the same key and words answer the row on disk");
+        assert_eq!(post("fleet-main", "[fleet boot] @proj-lead: could not start", key), Ok(()));
+        assert_eq!(post("fleet-main", "[fleet boot] @proj-lead: could not start", key), Ok(()), "the same key and words answer the row on disk");
         let store = ChatStore::new(&chat, &state);
-        let room = std::fs::read_to_string(store.room_path("fleet-rebuild")).unwrap_or_default();
+        let room = std::fs::read_to_string(store.room_path("fleet-main")).unwrap_or_default();
         assert!(room.contains("could not start"), "the row is in the project room: {room:?}");
-        let inbox = std::fs::read_to_string(store.room_path(&dm_room("fleet-rebuild"))).unwrap_or_default();
+        let inbox = std::fs::read_to_string(store.room_path(&dm_room("fleet-main"))).unwrap_or_default();
         assert!(inbox.is_empty(), "nothing was written into a like-named seat's inbox: {inbox:?}");
         let _ = std::fs::remove_dir_all(&root);
     }

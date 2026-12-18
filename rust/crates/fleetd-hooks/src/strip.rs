@@ -3,8 +3,6 @@
 //! numbers and no build step can change what a rule does. No crate and no node: one pass of a tokenizer and a small
 //! type grammar.
 //!
-//! Ported from Gen3 `rust/crates/fleetd-rulehost/src/strip.rs`.
-//!
 //! Stripped: `import type ...;`, `export type ...;` and `export type {...}`, `type X = ...;`, `interface X {...}`, a `:`
 //! annotation of a `const`/`let`/`var` binding, of a parameter (with its `?`) and of a function's or method's return,
 //! the `<...>` type parameters of a `function`, `x as T`, `x satisfies T`, a postfix non-null `!`, and a `catch`

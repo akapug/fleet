@@ -28,7 +28,6 @@ struct CatalogCushion {
     settings: CushionSettings,
     disks: BTreeMap<String, DiskRole>,
 }
-/// gen3 fabd/diskdefaults.json settings.cushion_warn_pct and cushion_refuse_pct.
 const CUSHION_WARN_PCT: u64 = 90;
 const CUSHION_REFUSE_PCT: u64 = 97;
 #[derive(Deserialize)]
@@ -37,7 +36,6 @@ struct CushionSettings { cushion_warn_pct: Option<u64>, cushion_refuse_pct: Opti
 struct DiskRole { path: String }
 
 impl CatalogCushion {
-    // Gen3 diskdefaults.json and resolve_tiers: root and ~/fab; no cold tier unless configured.
     fn shipped() -> Self {
         Self {
             schema: "fab-disk-policy/2".into(), node: None,
@@ -97,9 +95,6 @@ impl StorageManager {
 
     pub fn work_warn_latched(&self) -> bool { self.work_warn_latched.lock().map(|g| *g).unwrap_or(false) }
 
-    /// Gen3 nodedisk.cushion: read the door's current policy, not the client settings or the
-    /// placement floor. Only measured volumes participate. 100 is off; a key the file lacks is
-    /// the shipped default (nodedisk.cushion_setting: a disk.json rendered before the key existed).
     fn check_catalog_cushion(&self, probe: impl Fn(&Path) -> Option<(u64, u64)>) -> Result<(), FabError> {
         let mut volumes = BTreeMap::new();
         let policy = CatalogCushion::read(&self.fab_home).unwrap_or_else(CatalogCushion::shipped);

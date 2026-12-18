@@ -6,7 +6,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/akapug/fleet-gen5/go/fabclient"
+	"github.com/akapug/fleet/go/fabclient"
 )
 
 func TestCapacityJSONPassesLandPlacementAndEndedFailuresWhenPresent(t *testing.T) {

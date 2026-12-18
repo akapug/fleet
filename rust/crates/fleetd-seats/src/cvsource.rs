@@ -1,20 +1,8 @@
-//! The cv source and its `sessions` projection: each lane's last activity in any harness (gen3 `fleetd/bones/sessions.py`).
-//!
-//! cv is an input here, never the obligation or subscription layer (owner and Ember, 11-08). `cv ls --json` lists the
-//! sessions every harness keeps, newest first, with each one's cwd and last update; a pass folds only a session whose
-//! update moved since the last pass (gen3 `CvSessions.poll`, emitting `session.seen`), and the projection answers each
-//! worktree lane's last activity (gen3 `query`). A call costs about 1 s wall and 1.5 CPU-s (11-08, the hub), so the source
-//! runs on its own cadence, `bones.cv.every_s`, never on every clock turn.
-//!
-//! ONE UNFROZEN READ A PASS (gen3 12-03): the read lists the live sessions too and keeps cv's catalog current, so no
-//! `--frozen` read runs before it. The read goes through [`crate::sessions::cv_run`], the one cv runner, bounded by
-//! `bones.read_timeout_s` and with TMPDIR set to `sessions.cv_tmpdir` when that is a directory here.
 
 use fleetd_infra::time::UtcTimestamp;
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 
-/// The newest observation of one session, as the projection folds it (gen3 `apply`).
 #[derive(Clone, Debug, PartialEq)]
 pub struct Seen {
     pub id: String,
@@ -27,13 +15,11 @@ pub struct Seen {
 }
 
 impl Seen {
-    /// The event's data, as gen3's `session.seen` carries it.
     pub fn data(&self) -> Value {
         json!({"id": self.id, "harness": self.harness, "cwd": self.cwd, "title": self.title, "updated": self.updated,
                "messages": self.messages, "lane": self.lane})
     }
 
-    /// The event key gen3 writes: `<id>@<updated as whole seconds>`.
     pub fn key(&self) -> String {
         format!("{}@{}", self.id, self.updated as i64)
     }
@@ -44,25 +30,19 @@ impl Seen {
 pub struct CvSessions {
     seen: BTreeMap<String, f64>,
     sessions: BTreeMap<String, Seen>,
-    /// Why the last read did not answer, until one does (gen3 `Source.why`).
     pub why: Option<String>,
 }
 
-/// A cv row's `updated_at` as epoch seconds (gen3 `pk.cv_stamp_epoch`): the ledger shapes, then cv's own ISO form with a
-/// fraction and a numeric offset. A value neither reads is None, never a slice of itself.
 pub fn stamp_epoch(value: &Value) -> Option<f64> {
     value.as_str().and_then(UtcTimestamp::parse_iso_utc).map(UtcTimestamp::as_unix_f64)
 }
 
-/// The worktree lane a cwd is in: `wt/<name>` for a `-wt-<name>` path (gen3 `WORKTREE`), else None.
 pub fn lane_of(cwd: &str) -> Option<String> {
     let at = cwd.find("-wt-")?;
     let name: String = cwd[at + 4..].chars().take_while(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-')).collect();
     (!name.is_empty() && !matches!(name.as_str(), "." | "..")).then(|| format!("wt/{name}"))
 }
 
-/// The seat a cwd belongs to: `<checkout>/seats/<seat>` (gen3 `SEAT_DIR`), read from the whole path, so a lane worktree
-/// under a seat dir is that seat's.
 pub fn seat_of(cwd: &str) -> Option<String> {
     let mut rest = cwd;
     loop {
@@ -79,9 +59,6 @@ pub fn seat_of(cwd: &str) -> Option<String> {
 }
 
 impl CvSessions {
-    /// Fold one read's rows (gen3 `CvSessions.poll` then `apply`): each session's newest observation is selected before
-    /// any watermark moves, so a row cv lists twice (one id under two roots) never rewinds one or emits an older row;
-    /// only a session whose update moved past its watermark is returned. A read that did not answer keeps everything.
     pub fn pass(&mut self, read: Result<Vec<Value>, String>) -> Vec<Seen> {
         let rows = match read {
             Ok(rows) => rows,
@@ -126,8 +103,6 @@ impl CvSessions {
         out
     }
 
-    /// `fleet q sessions [--quiet MIN] [--cwd TEXT] [--all]` (gen3 `query`): each lane's last activity, newest first, at
-    /// most 60 lines.
     pub fn query(&self, args: &[String], now: f64) -> Vec<String> {
         let after = |flag: &str| args.iter().position(|a| a == flag).and_then(|i| args.get(i + 1));
         let quiet = after("--quiet").and_then(|v| v.parse::<f64>().ok());
@@ -162,7 +137,7 @@ mod tests {
 
     #[test]
     fn lanes_and_seats_read_from_the_whole_cwd() {
-        assert_eq!(lane_of("/work/x/fleet-rebuild-wt-lane.a_1/src"), Some("wt/lane.a_1".into()));
+        assert_eq!(lane_of("/work/x/fleet-main-wt-lane.a_1/src"), Some("wt/lane.a_1".into()));
         assert_eq!(lane_of("/home/x/repo"), None);
         assert_eq!(seat_of("/home/x/repo/seats/alpha"), Some("alpha".into()));
         assert_eq!(seat_of("seats/alpha/wt-x"), Some("alpha".into()));

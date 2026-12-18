@@ -1,7 +1,3 @@
-//! The commit -> session link, native (gen1 fab/commit_note.py, which gen1's post-commit v1 ran from its `.fab-scanners/`
-//! snapshot, and gen3 land/pushhook/scanners/commit_note.py, byte for byte the same; task/6607 part 4): one git note per
-//! commit naming the agent session that made it.
-//!
 //! The note lives under the notes ref the install baked from `work.commit_notes_ref` (default `elder`, git's
 //! refs/notes/elder), so the session behind any commit is found from the commit id with git alone
 //! (`git notes --ref=elder show <sha>`; `fleet elder`, fleetd-actuators elder.rs, reads it back), and the author's context as
@@ -12,16 +8,6 @@
 //! each clone to its own ref refs/notes/<carry>/<clone id>. The fetch runs from the origin's side because the guard's
 //! pre-push refuses a notes push. An origin that holds no ref yet is left alone: a notes ref would be the only ref it
 //! advertises, and the shared-history rung then reads no default branch and refuses the first push.
-//!
-//! The note is one JSON line, keys sorted (gen1's `json.dumps(row, sort_keys=True)`): v 1; session (the harness session id in
-//! the committing process's environment); harness (claude, codex, muse); transcript and offset (its size in bytes when the
-//! commit ran), when one is found; cut (the uuid of the last message record inside those bytes) and model (of the last
-//! assistant turn inside them), when read; subagent (the sub-agent transcript's name when one of the session's sub-agents
-//! wrote after the parent did) and writers (how many of the session's transcripts were written in the last 60 s: above 1,
-//! the subagent pick is a guess), for claude; seat (`$FAB_CHAT_NAME`, else `$FLEET_CHAT_NAME`); at (UTC, to the second).
-//!
-//! No session in the environment means a person committed: no note. post-commit cannot undo a commit, so this verb never
-//! refuses: every failure is silent and exits 0. Only a malformed call is a usage error (2), as gen1's argparse.
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -32,11 +18,7 @@ use fleetd_infra::pyjson::PyJson;
 use serde_json::Value;
 
 use super::git::Repo;
-
-/// gen1 SESSION_ENV: the first one set names the session and its harness.
-const SESSION_ENV: [(&str, &str); 5] = [("CLAUDE_CODE_SESSION_ID", "claude"), ("CLAUDE_SESSION_ID", "claude"),
-    ("CODEX_SESSION_ID", "codex"), ("CODEX_THREAD_ID", "codex"), ("MUSE_SESSION_ID", "muse")];
-/// gen1's defaults: a transcript written this recently is a writer; the tail read for the cut; `git notes` attempts.
+use super::provenance::SESSION_ENV;
 const RECENT_S: f64 = 60.0;
 const CHUNK: u64 = 1 << 20;
 const ATTEMPTS: u32 = 3;
@@ -114,7 +96,6 @@ fn sorted_dir(dir: &Path) -> Vec<PathBuf> {
     rows
 }
 
-/// gen1 `claude_transcripts`: the session's own transcript and its sub-agents', for the first config dir that holds it.
 fn claude_transcripts(sid: &str, repo: &Repo) -> (Option<PathBuf>, Vec<PathBuf>) {
     let mut roots: Vec<PathBuf> = Vec::new();
     for root in [repo.var("CLAUDE_CONFIG_DIR").map(PathBuf::from), repo.var("HOME").map(|h| Path::new(&h).join(".claude"))].into_iter().flatten() {
@@ -133,7 +114,6 @@ fn claude_transcripts(sid: &str, repo: &Repo) -> (Option<PathBuf>, Vec<PathBuf>)
     (None, Vec::new())
 }
 
-/// gen1 `codex_transcript`: the newest `<codex home>/sessions/*/*/*/rollout-*<sid>.jsonl`.
 fn codex_transcript(sid: &str, repo: &Repo) -> Option<PathBuf> {
     let root = repo.var("CODEX_HOME").map(PathBuf::from).or_else(|| repo.var("HOME").map(|h| Path::new(&h).join(".codex")))?;
     let tail = format!("{sid}.jsonl");
@@ -149,7 +129,6 @@ fn codex_transcript(sid: &str, repo: &Repo) -> Option<PathBuf> {
     newest(&found)
 }
 
-/// gen1 `tail`: the complete JSON records in the last `CHUNK` bytes before `size`.
 fn tail(path: &Path, size: u64) -> Vec<Value> {
     use std::io::{Read, Seek, SeekFrom};
     let start = size.saturating_sub(CHUNK);
@@ -163,7 +142,6 @@ fn tail(path: &Path, size: u64) -> Vec<Value> {
     lines.filter_map(|l| serde_json::from_slice(l).ok()).collect()
 }
 
-/// gen1 `last_cut`: the last message record's uuid and the last turn's model, reading back from the end.
 fn last_cut(records: &[Value]) -> (Option<String>, Option<String>) {
     let (mut cut, mut model) = (None, None);
     let text = |v: Option<&Value>| v.and_then(Value::as_str).filter(|s| !s.is_empty()).map(str::to_owned);
@@ -187,7 +165,6 @@ fn last_cut(records: &[Value]) -> (Option<String>, Option<String>) {
     (cut, model)
 }
 
-/// gen1 `note`: the note's row, keys sorted, or None when no session committed.
 pub fn note(repo: &Repo, now: f64) -> Option<PyJson> {
     let (sid, harness) = SESSION_ENV.iter().find_map(|(k, h)| repo.var(k).map(|v| (v, *h)))?;
     let mut row: Vec<(&str, PyJson)> = vec![("v", PyJson::int(1)), ("session", PyJson::str(&sid)), ("harness", PyJson::str(harness))];
@@ -206,7 +183,7 @@ pub fn note(repo: &Repo, now: f64) -> Option<PyJson> {
             row.push(("writers", PyJson::int(writers as i64)));
         }
         path
-    } else if safe {
+    } else if harness == "codex" && safe {
         codex_transcript(&sid, repo)
     } else {
         None
@@ -234,8 +211,6 @@ pub fn note(repo: &Repo, now: f64) -> Option<PyJson> {
     Some(PyJson::Object(row.into_iter().map(|(k, v)| (k.to_owned(), v)).collect()))
 }
 
-/// gen1 `write`: `git notes add -f`, retried: sibling worktrees share the notes ref and a concurrent writer holds its lock
-/// for milliseconds.
 fn write(repo: &Repo, reference: &str, sha: &str, body: &str) -> bool {
     for i in 0..ATTEMPTS {
         if repo.git(&["notes", "--ref", reference, "add", "-f", "-m", body, sha]).ok() {
@@ -246,8 +221,6 @@ fn write(repo: &Repo, reference: &str, sha: &str, body: &str) -> bool {
     false
 }
 
-/// gen1 `carry`: have a local origin fetch this clone's notes; false when nothing did. A hook's GIT_* environment names THIS
-/// repository, so the origin's git runs without it; the fetch leaves the origin's FETCH_HEAD alone and starts no maintenance.
 fn carry(repo: &Repo, reference: &str, prefix: &str) -> bool {
     let origin = repo.git(&["config", "--get", "remote.origin.url"]).text().trim().to_owned();
     let origin = Path::new(&origin);

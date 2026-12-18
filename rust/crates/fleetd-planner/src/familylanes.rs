@@ -1,31 +1,3 @@
-//! A family's lane budget follows its pool's pace, and when the pace is tight its lanes go first to the seat holding the
-//! fleet's top problem (gen3 fleetd/familylanes.py derive, apply_derived, prioritize, rest_plan; fleetd/bones/familylanes.py
-//! Rest, top_holder). The door's share (capacity.rs `Inputs::share`) reads the same family record this module builds.
-//!
-//! THE DERIVATION (owner 11-24, gen3 `derive_pass` on the lane plan's tick): every `subagent_cap.family_lanes_derive_s` each
-//! active budget's N is derived from the lane-plan pass's own mode rows (`window_lanes`: allowed pace over pace per lane,
-//! never a second estimator), clamped to floor..ceiling (the word's clauses, else the settings), and written to
-//! `<state root>/.state/family-lanes-derived.json` (gen3's file and shape). WALLED, RESERVED and a zero pace are 0. A pool
-//! that does not read keeps the last lanes as UNKNOWN; an UNKNOWN that is a meter not read YET reruns on the next pass up
-//! to `subagent_cap.family_lanes_unread_retries` times. A vendor plan constant (`subagent_cap.family_plan_lanes`) caps a
-//! derived count and stands alone when nothing measured. `override=<who>` keeps the typed N.
-//!
-//! WHO (owner 11-25, gen3 `prioritize`): when the derived count is below the split weights' sum, or the pool burns over its
-//! sustainable pace, the split seat holding the top-ranked open row (`top`, recorded by the derivation) takes its lanes
-//! first; a seat left with none is owed a REST. A rest is written only on a pace measured this pass and only on an idle seat
-//! (incident 11-27 13:55Z); the `family-rest` job (`Rest`, `bones.family_rest.look_s`) plans it (`rest_plan`) and keeps its
-//! record `<state root>/.state/family-rest.json`, so a restart rests nothing twice and never ends a stranger's rest.
-//!
-//! THE PER-MINUTE KEY (gen3 `minute_lanes`, `_key_lanes`, `binding`): a family whose split seats spend a per-minute key
-//! (Morph) divides the key's documented per-minute limits by its measured tokens per spender, read from the resident's
-//! plan-pace reading (`minute_reader` over pace.rs `reading`); a family on a key and a window pool carries the smaller.
-//!
-//! THE SPENDING SEATS (gen3 `_idle`, `spending`, `among`; `subagent_cap.family_lanes_active_share`): a split seat read idle
-//! weighs 0 until it spends, so the budget concentrates on the seats spending it; an unread seat keeps its weight and a
-//! family with no seat read active keeps its whole split. The reader (`Activity`) is duty 2's process census (no live
-//! process is idle); gen3's proxy request count (fleetd/proxy429.py `reading`) has no gen5 port, so no seat reads ACTIVE
-//! yet and the split stays whole until that reader lands.
-//!
 //! Not here yet: the rest door itself: duty 2 withholds `mark_ordered`/`end_ordered` until duty 9's roster seam
 //! (fleetd-seats duty.rs), so an unbound door rests nobody and the job says so.
 
@@ -42,7 +14,6 @@ use std::time::Duration;
 
 pub const PASS_ID: &str = "timer:kernel:tick:family-rest";
 pub const PASS_DOC: &str = "the family rest: a pace-tight family's lanes go to its top problem's seat first, and every other split seat left with no lane rests until the meter shows room";
-/// gen3 DERIVED, RECORD, REST_BY, REST_ROLE, HARD_STOPS, PLAN_KEY.
 pub const DERIVED: &str = "family-lanes-derived.json";
 pub const RECORD: &str = fleetd_bones::lane_passes::FAMILY_REST_RECORD;
 pub const REST_BY: &str = "family-lanes";
@@ -54,25 +25,17 @@ const PLAN_KEY: &str = "subagent_cap.family_plan_lanes";
 pub type Top = Arc<dyn Fn(&[String]) -> Value + Send + Sync>;
 /// `minute(seats, now)` -> the plan-pace reading of the split seats' per-minute key, or None when none draws on one.
 pub type Minute = Arc<dyn Fn(&[String], f64) -> Option<Value> + Send + Sync>;
-/// gen3 `activity_of` over many seats: {seat: its verdict}. Named through `proxy429::SeatActivity`, one shape not two.
 pub type Activity = Arc<dyn Fn(&[String], f64) -> crate::proxy429::SeatActivity + Send + Sync>;
-/// gen3 ACTIVE_KEY.
 pub const ACTIVE_KEY: &str = "subagent_cap.family_lanes_active_share";
 
-/// The seat doors the rest needs (duty 2), bound by the front (fleetd-front `FamilyRestDoor`, gen3 bones/live.py's
-/// `seat_domain` and `relaunch`). Every arm is the seat domain's own; there is no stand-in that refuses them.
 pub trait RestDoor: Send + Sync {
-    /// Write the seat's rest (by REST_BY, role `derived`, gen3 REST_ROLE) and bring it to rest without the interrupt.
     fn rest(&self, seat: &str, because: &str) -> Result<(), String>;
     /// End the rest this job wrote.
     fn end(&self, seat: &str, because: &str) -> Result<(), String>;
-    /// None for a seat read between turns, else why it is not (gen3 atrest.turn).
     fn busy(&self, seat: &str) -> Option<String>;
-    /// Wake a seat whose rest ended (gen3 `fleet seat relaunch <seat>` as the kernel).
     fn relaunch(&self, seat: &str) -> Result<(), String>;
 }
 
-/// Who gets the lanes (gen3 rec["priority"]).
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Priority {
     pub mode: &'static str,
@@ -87,7 +50,6 @@ pub struct Priority {
     pub lanes: Option<u64>,
 }
 
-/// One family budget as the door enforces it (gen3 `budgets()`'s rec after `apply_derived`).
 #[derive(Clone, Debug)]
 pub struct Fam {
     pub family: String,
@@ -125,13 +87,10 @@ impl Fam {
         fam
     }
 
-    /// gen3 `spending`: each split seat's weight, 0 for a seat read idle.
     pub fn spending(&self) -> Vec<(String, u64)> {
         self.weights.iter().map(|(s, w)| (s.clone(), if self.idle.contains_key(s) { 0 } else { *w })).collect()
     }
 
-    /// gen3 `_idle`: the weighted seats `read` says idle, kept only when one weighted seat reads active; the share
-    /// follows (`spending`).
     pub(crate) fn read_idle(&mut self, read: &BTreeMap<String, (Option<bool>, String)>) {
         let weighted = || self.weights.iter().filter(|(_, w)| *w > 0).filter_map(|(s, _)| read.get(s).map(|r| (s, r)));
         self.idle = if weighted().any(|(_, r)| r.0 == Some(true)) {
@@ -144,7 +103,6 @@ impl Fam {
         }
     }
 
-    /// gen3 `among`: which seats the share was divided among, and the idle ones with why.
     pub fn among(&self) -> String {
         let on: Vec<String> = self.spending().into_iter().filter(|(_, w)| *w > 0).map(|(s, _)| s).collect();
         let mut said = format!("among {}", if on.is_empty() { "no seat".to_owned() } else { on.join(", ") });
@@ -165,7 +123,6 @@ fn text(v: &Value) -> Option<String> {
     v.as_str().map(str::to_owned)
 }
 
-/// gen3 `priority_split`: `top` first, up to its own weight, then the rest of `n` by weight among the others.
 pub fn priority_split(n: u64, weights: &[(String, u64)], top: &str) -> BTreeMap<String, u64> {
     let w_top = weights.iter().find(|(s, _)| s == top).map_or(0, |(_, w)| *w);
     let first = n.min(w_top);
@@ -175,7 +132,6 @@ pub fn priority_split(n: u64, weights: &[(String, u64)], top: &str) -> BTreeMap<
     weights.iter().map(|(s, _)| (s.clone(), out.get(s).copied().unwrap_or(0))).collect()
 }
 
-/// gen3 `apply_derived`: the enforced budget from the derivation's `entry`, then who gets it.
 pub fn apply_derived(fam: &mut Fam, entry: Option<&Map<String, Value>>) {
     fam.word_budget = fam.budget;
     fam.derived = entry.cloned();
@@ -198,7 +154,6 @@ pub fn apply_derived(fam: &mut Fam, entry: Option<&Map<String, Value>>) {
     prioritize(fam);
 }
 
-/// gen3 `prioritize`: set `priority` and, in priority mode, the shares the door enforces. Pure.
 pub fn prioritize(fam: &mut Fam) {
     let entry = fam.derived.clone().unwrap_or_default();
     let top = entry.get("top").and_then(Value::as_object).cloned().unwrap_or_default();
@@ -265,7 +220,6 @@ pub fn prioritize(fam: &mut Fam) {
     fam.priority = got;
 }
 
-/// gen3 `rest_because`: the measured pace, the lanes it leaves, and the top problem they go to.
 pub fn rest_because(fam: &Fam) -> String {
     let entry = fam.derived.clone().unwrap_or_default();
     let read = entry.get("pace_read").and_then(Value::as_object).cloned().unwrap_or_default();
@@ -286,16 +240,13 @@ pub fn rest_because(fam: &Fam) -> String {
 pub struct Held {
     pub by: Option<String>,
     pub because: Option<String>,
-    /// Ended, or past its `until` (gen3 rest.over).
     pub over: bool,
 }
 
-/// gen3 `rest_ours`: a rest this job wrote, and no one else's.
 pub fn rest_ours(h: &Held) -> bool {
     h.by.as_deref() == Some(REST_BY) && h.because.as_deref().unwrap_or("").starts_with("family lanes ")
 }
 
-/// One step of the family rest (gen3 rest_plan's actions).
 #[derive(Clone, Debug, PartialEq)]
 pub enum Step {
     Rest,
@@ -305,9 +256,6 @@ pub enum Step {
     Forget,
 }
 
-/// gen3 `rest_plan`: what the family rest does this pass. Pure. `current(seat)` -> the seat's rest (Err: unread, so
-/// untouched); `busy(seat)` -> None for a seat read idle. A family whose pace reads UNKNOWN now HOLDS: no rest written,
-/// none ended; one measured with no pool pace rests nobody; a seat another hand rests is never touched.
 pub fn rest_plan(fams: &BTreeMap<String, Fam>, rested: &BTreeMap<String, Value>,
                  current: &dyn Fn(&str) -> Result<Option<Held>, String>, busy: &dyn Fn(&str) -> Option<String>)
                  -> Vec<(Step, String, String, String)> {
@@ -354,7 +302,6 @@ pub fn rest_plan(fams: &BTreeMap<String, Fam>, rested: &BTreeMap<String, Value>,
     steps
 }
 
-/// gen3 `plan_lanes`: (N, basis) of `family`'s vendor plan constant (`<family>=<N>[:basis=<slug>]`), or None.
 pub fn plan_lanes(family: &str, s: &Settings) -> Option<(u64, String)> {
     for word in s.words(PLAN_KEY) {
         let Some((fam, rest)) = word.split_once('=') else { continue };
@@ -379,8 +326,6 @@ fn floor_ceiling(fam: &Fam, s: &Settings) -> (i64, i64) {
      fam.ceiling.map_or_else(|| num(s, "subagent_cap.family_lanes_ceiling", 15.0) as i64, |c| c as i64))
 }
 
-/// `12m ago`, whole minutes however many, or `an earlier pass` when either stamp is unread (gen3 familylanes `_ago`). The
-/// family board's `kept` line calls it too.
 pub(crate) fn ago(then: Option<f64>, now: Option<f64>) -> String {
     match (then, now) {
         (Some(t), Some(n)) => format!("{}m ago", ((n - t) / 60.0).max(0.0) as i64),
@@ -388,9 +333,6 @@ pub(crate) fn ago(then: Option<f64>, now: Option<f64>) -> String {
     }
 }
 
-/// gen3 `pool_row`: the mode row of the pool this family spends: its own family word's, else the one shared pool every
-/// split seat's family spends (by its family word, or a row whose members name the seat or its family).
-/// `by_name` false (a family on a per-minute key) needs a row whose members name the seat: Morph's `kimi` is not Kimi Code's.
 pub fn pool_row<'a>(fam: &Fam, rows: &'a BTreeMap<String, Mode>, seat_family: &dyn Fn(&str) -> Option<String>, s: &Settings,
                     by_name: bool) -> Result<(String, &'a Mode), String> {
     let shared: BTreeMap<&String, &Mode> = rows.iter().filter(|(f, _)| !f.contains('@')).collect();
@@ -425,7 +367,6 @@ pub fn pool_row<'a>(fam: &Fam, rows: &'a BTreeMap<String, Mode>, seat_family: &d
     }
 }
 
-/// gen3 `_pool_lanes`: `entry` with the lanes the window pool's mode row allows, or its UNKNOWN.
 fn pool_lanes(fam: &Fam, mut entry: Map<String, Value>, pool: &str, row: &Mode, now: f64, s: &Settings) -> Map<String, Value> {
     let mode = if row.mode.is_empty() { "UNKNOWN".to_owned() } else { row.mode.to_uppercase() };
     let age = row.read_at.map(|r| (now - r).max(0.0) as i64);
@@ -491,13 +432,10 @@ fn pool_lanes(fam: &Fam, mut entry: Map<String, Value>, pool: &str, row: &Mode, 
     entry
 }
 
-/// gen3 `_count`: a finite, non-negative number (never a bool), what a token count, limit or census may be.
 fn count(v: &Value) -> Option<f64> {
     v.as_f64().filter(|f| !v.is_boolean() && f.is_finite() && *f >= 0.0)
 }
 
-/// gen3 capacity `budget_lanes`: the lanes a key carries over its measured tokens per spender (each seat's main session and
-/// each running lane is one spender; the binding axis is the one whose peak minute used the most of its limit).
 pub(crate) fn budget_lanes(shares: &[f64], counts: &[i64], fill: f64, model: &str) -> Result<i64, String> {
     if shares.len() != 2 {
         return Err(format!("key {model} states no limit on one of its axes"));
@@ -510,8 +448,6 @@ pub(crate) fn budget_lanes(shares: &[f64], counts: &[i64], fill: f64, model: &st
     Ok(((spenders as f64 * fill / share) as i64 - counts.len() as i64).max(0))
 }
 
-/// gen3 `minute_lanes`: {lanes, at, at_limit, basis} the per-minute key carries for this family's child lanes, or {lanes:
-/// null, why}. `reading` is pace.rs `reading` for a split seat on the key. Pure.
 pub fn minute_lanes(reading: &Value, seats: &[String], fill: f64) -> Value {
     let missing = |why: String| json!({"lanes": null, "why": format!("missing: {why}")});
     if !reading.is_object() {
@@ -563,9 +499,6 @@ pub fn minute_lanes(reading: &Value, seats: &[String], fill: f64) -> Value {
                             reading["key"].as_str().unwrap_or_default(), said.join(", "), 100.0 * fill)})
 }
 
-/// gen3 `activity_of` over the seats duty 2's process census proved gone this round (the resident's `Room::gone`, no second
-/// census): a seat with no live process is idle. Gen3's other half, the proxy's request count (fleetd/proxy429.py `reading`),
-/// reads through `proxy429` for every other seat, so a spending seat is counted only when its proxy saw traffic.
 pub fn gone_activity(
     gone: std::collections::BTreeSet<String>,
     proxy: crate::proxy429::ProxyReader,
@@ -588,8 +521,6 @@ pub fn gone_activity(
     })
 }
 
-/// gen3 `minute_reader`: the plan-pace reading of the first split seat on a per-minute key, else the reading of a seat whose
-/// record names the limits record's provider (a Morph seat with no usage yet: its reading says what is missing), else None.
 pub fn minute_reader(held: &crate::resident::Held, seats: &[String], now: f64) -> Option<Value> {
     let provider = held.pace.held["provider"].as_str();
     let mut missing = None;
@@ -607,7 +538,6 @@ pub fn minute_reader(held: &crate::resident::Held, seats: &[String], now: f64) -
     missing
 }
 
-/// gen3 `_key_lanes`: `entry` with the lanes the split seats' per-minute key carries, or its UNKNOWN naming why.
 fn key_lanes(fam: &Fam, mut entry: Map<String, Value>, keyed: &Value, now: f64, s: &Settings) -> Map<String, Value> {
     entry.insert("provider".into(), keyed["provider"].clone());
     entry.insert("pool".into(), json!("per-minute key"));
@@ -634,8 +564,6 @@ fn key_lanes(fam: &Fam, mut entry: Map<String, Value>, keyed: &Value, now: f64, 
     entry
 }
 
-/// gen3 `binding`: a family on a per-minute key and a window pool carries the smaller derived count, naming the other's;
-/// one derived is that one with the other's UNKNOWN said beside it; neither is the key's UNKNOWN with the pool's reason.
 fn binding(by_key: Option<Map<String, Value>>, by_pool: Option<Map<String, Value>>) -> Map<String, Value> {
     let (mut key, pool) = match (by_key, by_pool) {
         (Some(k), Some(p)) => (k, p),
@@ -668,10 +596,8 @@ fn binding(by_key: Option<Map<String, Value>>, by_pool: Option<Map<String, Value
     }
 }
 
-/// The per-minute key reader `derive` consults for a family's key lanes (gen3 `minute_reader`).
 pub type MinuteReader<'a> = &'a dyn Fn(&[String]) -> Option<Value>;
 
-/// gen3 `derive`: {family: entry} for each active budget, the lanes its pool's pace sustains. Pure given its readers.
 pub fn derive(fams: &BTreeMap<String, Fam>, rows: &BTreeMap<String, Mode>, seat_family: &dyn Fn(&str) -> Option<String>,
               prev: &Map<String, Value>, now: f64, s: &Settings, minute: Option<MinuteReader<'_>>)
               -> BTreeMap<String, Map<String, Value>> {
@@ -726,14 +652,11 @@ pub fn derived_path(root: &Path) -> PathBuf {
     root.join(".state").join(DERIVED)
 }
 
-/// gen3 `derivation_on`: `subagent_cap.family_lanes_derive_s` > 0.
 pub fn derivation_on(s: &Settings) -> bool {
     num(s, "subagent_cap.family_lanes_derive_s", 3600.0) > 0.0
 }
 
-/// gen3 `derived_record`: the record, {} when there is none or it does not read (the typed words stand).
 pub fn derived_record(root: &Path) -> Map<String, Value> {
-    // fail-open-allow: gen3 derived_record reads a missing or unreadable record as no derivation (the typed words stand).
     fleetd_infra::fs::read_regular(&derived_path(root)).ok().and_then(|raw| fleetd_infra::json::decode(&raw).ok()).unwrap_or_default()
 }
 
@@ -758,8 +681,6 @@ pub fn fams(inputs: &Inputs, derived: &Map<String, Value>) -> BTreeMap<String, F
     out
 }
 
-/// gen3 `derive_pass`: when due (hourly, or a `retry` UNKNOWN under its try limit), derive every standing budget from the
-/// lane plan's `rows` and write the record. -> the record written, Ok(None) when not due or off.
 pub fn derive_pass(root: &Path, inputs: &Inputs, rows: &BTreeMap<String, Mode>, top: Option<&Top>, minute: Option<&Minute>, now: f64,
                    s: &Settings) -> Result<Option<Value>, String> {
     if !derivation_on(s) {
@@ -815,8 +736,6 @@ fn safe_duration(secs: f64, min: f64, max: f64, fallback: f64) -> Duration {
     fleetd_infra::time::safe_duration_secs(clamped)
 }
 
-/// gen3 bones/familylanes.py `Rest`: each pass, the budgets as the door reads them, the plan, and each step through the
-/// rest door; its record names each seat it rested and the family.
 pub struct Rest {
     root: PathBuf,
     door: Arc<dyn RestDoor>,
@@ -856,7 +775,6 @@ impl Rest {
         let mut done = 0;
         for (step, seat, family, why) in &steps {
             match step {
-                // A deferral is the plan working (gen3 keeps it in `why`), never a failed pass.
                 Step::Defer => {}
                 Step::Forget => {
                     rested.remove(seat);

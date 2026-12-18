@@ -1,7 +1,3 @@
-//! The declared gate's land authority (gen3 fabd/gatereuse.py `qualifying_receipt`, with the fabd/gateread.py readers it
-//! calls: `declaration`, `pin`, `suite_command`, `clean_state`, `toplevel`; fabd/gatereceipt.py `receipt_id`; and
-//! land/pushhook/pushtests.py `declared_gate`).
-//!
 //! A tree whose `gate.json` declares its own gate command proves a land by one completed, clean, unchanged, green
 //! whole-command receipt for that exact tree, written by `fab gate` for THIS checkout's project and THIS declared command.
 //! The canonical imported ledger (`<fab home>/_global/gate-receipts.jsonl`) is the authority, as it is for `fab gate
@@ -9,13 +5,6 @@
 //! who wrote a row: a row whose id does not recompute is no receipt. Another project, another command, another baseline,
 //! or a dirty or moved run never qualifies. A tree-index hit (`gate_ledger::tree_named`, the lander's pre-rung check) or
 //! a gate lookup is not this authority.
-//!
-//! The declaration is read from the pushed tree's own blob (a bounded regular `gate.json` entry), never from a worktree file,
-//! so the command the rung classified is the command the receipt must bind. The registry is fleetd-store's canonical strict
-//! merge of `<fleet home>/_global/registry.json` and `<fab home>/_global/registry-authored.json`; the project is the one
-//! fleetd-infra routeread's identity match names, and an ambiguous or unmatched identity is no project (gen3 falls back to
-//! the enclosing registered path; a land authority does not guess). The authored `gate` block is the one
-//! fleetd-store's `authored_entry` (gen3 `authority_record`) resolves, with its ambiguity refusal.
 
 use crate::gate::{self, DeclMap, DeclValue, PlanSource, TreeState};
 use crate::land::git;
@@ -27,26 +16,18 @@ use serde_json::{json, Map, Value};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-/// gen3 gateread DECLARED: the declaration a repository ships at its root.
 pub(crate) const DECLARED: &str = "gate.json";
-/// gen3 gateread AUTHORED: the authored registry layer beside fab's ledger.
 const AUTHORED: &str = "registry-authored.json";
-/// gen3 pushtests PLAIN_PROTOCOL: a plain unittest command stands for the modules the rung selects itself.
 const PLAIN_PROTOCOL: &str = "unittest";
 
 fn ran_text(r: &git::Ran) -> &str {
     git::py_strip(&r.out)
 }
 
-/// gen3 pushtests.py `declared_gate`'s UNKNOWN sentence for the declaration at `rev`.
 pub(crate) fn unknown(rev: &str, why: &str) -> String {
     format!("which gate this tree declares is UNKNOWN ({DECLARED} at {}: {why})", git::short(rev))
 }
 
-/// gen3 pushtests.py `declared_gate`'s reading of a tree's `gate.json` bytes `raw` (the tree `rev`): the declared command as
-/// its argv; `Ok(None)` for no `command`, or a plain `<python> -m unittest` / the tree's own guarded `<python> -m tests` under
-/// protocol unittest (the modules the rung selects stand for it); `Err` (the UNKNOWN sentence) for bytes that do not read
-/// as a declaration. The one copy: the rung, the lander's receipt-before-rung check and `fleet land check` all read here.
 pub(crate) fn declared_command(raw: &[u8], rev: &str) -> Result<Option<Vec<String>>, String> {
     let doc = match serde_json::from_slice::<Value>(raw) {
         Ok(Value::Object(doc)) => doc,
@@ -72,8 +53,6 @@ pub(crate) fn declared_command(raw: &[u8], rev: &str) -> Result<Option<Vec<Strin
     Ok(Some(command))
 }
 
-/// Whether the tree `rev` holds a `gate.json` at its root (gen3 `declared_gate`'s ls-tree), the cheap question a push asks
-/// before any policy or declaration read.
 pub(crate) fn holds_declaration(root: &Path, rev: &str, bound: Duration) -> Result<bool, String> {
     let listed = git::run(root, &["ls-tree", "--full-tree", "--name-only", rev, "--", DECLARED], bound, &PINNED_GIT);
     if !listed.ok() {
@@ -82,8 +61,6 @@ pub(crate) fn holds_declaration(root: &Path, rev: &str, bound: Duration) -> Resu
     Ok(!ran_text(&listed).is_empty())
 }
 
-/// gen3 pushtests.py `declared_gate` over the tree `rev` in the checkout `root`: [`declared_command`] of its `gate.json`,
-/// `Ok(None)` when the tree holds none.
 pub(crate) fn declared_gate(root: &Path, rev: &str, bound: Duration) -> Result<Option<Vec<String>>, String> {
     match declared_bytes(root, rev, bound)? {
         Some(raw) => declared_command(&raw, rev),
@@ -135,7 +112,6 @@ const SLICE_VERSION: i64 = 10;
 const PROJECT_AUDIT_VERSION: i64 = 11;
 const UNION_VERSION: i64 = 12;
 const SHARD_VERSION: i64 = 13;
-/// gen3 gatereceipt FIELDS: the version each field joined the identity.
 const FIELDS: [(&str, i64); 6] = [
     ("post_run_bracket", 2),
     ("failure_identities", 2),
@@ -145,7 +121,6 @@ const FIELDS: [(&str, i64); 6] = [
     ("sharded_authority", 9),
 ];
 
-/// gen3 gatereceipt `_has`.
 fn has(v: i64, field: &str) -> bool {
     let excluded = field == "sharded_authority"
         && matches!(v, SLICE_VERSION | PROJECT_AUDIT_VERSION | UNION_VERSION | SHARD_VERSION);
@@ -162,7 +137,6 @@ fn py_number(n: &serde_json::Number) -> String {
     }
 }
 
-/// gen3 gatereceipt `_dump`: sorted, compact, UTF-8.
 fn dump(v: Option<&Value>) -> Value {
     Value::String(dumps_value_compact_utf8(v.unwrap_or(&Value::Null), true))
 }
@@ -179,15 +153,8 @@ fn py_str(v: &Value) -> Option<String> {
     })
 }
 
-/// The `fab gate` ledger row's count of tests its declared command ran (gen3 fabd/gatereceipt.py `mint`'s `ran`), the
-/// member [`receipt_id`] hashes. The receipt grammar names it here, beside the identity that binds it, and the mint
-/// (gate_mint.rs) writes it by this name: it is the whole gate's count, never a keeper module row's ran span.
 pub(crate) const RAN_FIELD: &str = "ran";
 
-/// gen3 fabd/gatereceipt.py `receipt_id` (gen 1's `_receipt_id`): the row's 16-hex content identity, or `None` for a row
-/// this grammar cannot judge (the cached kind, a version that is not an integer, a half-written post-run bracket, a field
-/// of a shape whose Python spelling is not reproduced here). A plain sha256 with no secret: it proves the row unaltered
-/// since it was written, never who wrote it.
 pub(crate) fn receipt_id(row: &Value) -> Option<String> {
     let row = row.as_object()?;
     let v = match row.get("v") {
@@ -262,7 +229,6 @@ pub(crate) fn receipt_id(row: &Value) -> Option<String> {
         parts.extend([tag("quarantine-v1"), dump(row.get("quarantine"))]);
     }
     if row.contains_key(crate::gate_shards::FIELD) {
-        // gen5's named-shard block (gate_shards.rs): what each shard's key was and how its legs exited, inside the id.
         parts.extend([tag("gate-shards-v1"), dump(row.get(crate::gate_shards::FIELD))]);
     }
     if has(v, "failure_record") {
@@ -301,7 +267,6 @@ pub(crate) fn receipt_id(row: &Value) -> Option<String> {
 
 // ------------------------------------------------------------------------------------------------ the declaration
 
-/// The declared command a receipt must bind: gen3 gateread `suite_command` over the pinned plan, and its named shards.
 struct Wanted {
     suite_command: Value,
     argv: Value,
@@ -312,8 +277,6 @@ fn realpath(p: &Path) -> PathBuf {
     std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf())
 }
 
-/// One registry layer, read as gen3's strict contract reads it (`pk.json_from_bytes(strict=True)`): absent is the empty
-/// population, anything present that does not read strictly is UNKNOWN, never empty.
 fn read_layer(path: &Path) -> Result<PyJson, String> {
     match read_regular(path) {
         Ok(raw) => std::str::from_utf8(&raw)
@@ -336,14 +299,11 @@ fn decl_value(v: &Value) -> DeclValue {
     }
 }
 
-/// gen3 gateread `validate`'s refusal sentence for each refusal gen5's pure `gate::validate` names.
 fn validate(project: &str, declared: &Value, source: PlanSource) -> Result<gate::Plan, String> {
     let refused = |why: String| format!("project {project} {why}");
     let Some(obj) = declared.as_object() else {
         return Err(refused(format!("declares `gate` as {declared}, which is not an object")));
     };
-    // The list form of `shards` names the shards whose receipts stand for a tree by their inputs (gate_shards.rs); the word
-    // forms are gen3's fan-out, which gate::validate reads.
     let named = match obj.get("shards") {
         Some(list @ Value::Array(_)) => crate::gate_shards::parse(list).map_err(|why| refused(format!("declares `gate.shards` as named shards that do not read: {why}")))?,
         _ => Vec::new(),
@@ -367,20 +327,12 @@ fn validate(project: &str, declared: &Value, source: PlanSource) -> Result<gate:
     Ok(plan)
 }
 
-/// gen3 gateread `declaration` then `pin`: the one declared gate command for the checkout `top`, its baseline resolved in
-/// the clean checkout, as the receipt it ran under binds it.
 fn wanted(top: &Path, tree: &str, fleet_home: &Path, fab_home: &Path, state: &TreeState, bound: Duration) -> Result<Wanted, String> {
     let (plan, suite_command) = declaration(top, tree, fleet_home, fab_home, state, bound)?;
     Ok(Wanted { suite_command, argv: json!(plan.argv), plan })
 }
 
-/// The pinned plan and the `suite_command` block a receipt of it binds (gen3 gateread `declaration`, `pin`,
-/// `suite_command`): the one reading the land's authority and `fab gate`'s run (gate_run.rs) share.
 pub(crate) fn declaration(top: &Path, tree: &str, fleet_home: &Path, fab_home: &Path, state: &TreeState, bound: Duration) -> Result<(gate::Plan, Value), String> {
-    // gen3 gateread declaration: the canonical strict merge of the projection and the authored layer (fleetd-store's port of
-    // registryread.merge), the checkout's project by identity alone (routeread; an ambiguous or unmatched identity is no
-    // project, and no enclosing-path guess stands in for it), and its authored entry by the one resolver every reader asks
-    // (registryread.authority_record, fleetd-store authored_entry).
     let unread = |e: String| {
         format!(
             "the project registry could not be read ({e}), so fab cannot tell which command {} declares; an unreadable registry is not an unregistered repo",
@@ -447,7 +399,6 @@ pub(crate) fn declaration(top: &Path, tree: &str, fleet_home: &Path, fab_home: &
     Ok((plan, suite_command))
 }
 
-/// gen3 gatereceipt `tree_state`: (head, tree, dirty) of the checkout; dirty when git cannot say.
 fn clean_state(top: &Path, bound: Duration) -> TreeState {
     let head = git::run(top, &["rev-parse", "--verify", "HEAD^{commit}"], bound, &PINNED_GIT);
     let tree = git::run(top, &["rev-parse", "HEAD^{tree}"], bound, &PINNED_GIT);
@@ -466,11 +417,6 @@ fn is_sha(s: &str) -> bool {
     gate::is_full_commit_sha(s)
 }
 
-/// gen3 fabd/gatereuse.py `qualifying_receipt`: the receipt row that proves the pushed `head` (whose tree is `tree`) in the
-/// clean checkout `top`, or the one-line reason none does. Data failures refuse; nothing here passes on a read it could
-/// not make. A tree whose declaration names shards (gate_shards.rs) and has no such whole receipt stands on its shards'
-/// receipts instead, under gate.shard_reuse: every declared shard green at this tree's inputs, or the land refuses naming
-/// each shard that is not.
 pub(crate) fn qualifying_receipt(top: &Path, head: &str, tree: &str, fleet_home: &Path, fab_home: &Path, bound: Duration) -> Result<Qualified, String> {
     let oneline = |why: String| why.split_whitespace().collect::<Vec<_>>().join(" ");
     let refused = |why: String| Err(oneline(why));
@@ -583,15 +529,12 @@ fn whole_receipt(rows: Vec<Value>, tree: &str, want: &Wanted) -> Result<Value, S
         return Err(format!("receipt {rid} ran only shards {}, not the whole gate", only.join(", ")));
     }
     let rc = row.get("rc");
-    // gen3 `type(rc) is not int or rc != 0`: a float or a bool zero is no green exit.
     let green = matches!(rc, Some(Value::Number(n)) if !n.is_f64() && n.as_i64() == Some(0))
         && row.get("status").and_then(Value::as_str) == Some("OK");
     if !green {
         let said = rc.map(|v| py_str(v).unwrap_or_else(|| v.to_string())).unwrap_or_else(|| "None".into());
         return Err(format!("receipt {rid} is red (rc {said})"));
     }
-    // A whole receipt's OK stands only if its own named-leg results agree: every declared leg ran and exited 0, and no leg
-    // ran that the declaration does not name (codex read of e28f4b9481, finding 2).
     if let Some(why) = crate::gate_shards::contradiction(&row, &want.plan.named_shards).filter(|_| !want.plan.named_shards.is_empty()) {
         return Err(format!("receipt {rid} is OK but {why}"));
     }
@@ -612,11 +555,8 @@ mod tests {
         assert_eq!(dump(Some(&json!({"b": [1, "é\n"], "a": null}))), json!("{\"a\":null,\"b\":[1,\"é\\n\"]}"));
     }
 
-    /// Ids gen3's own fabd/gatereceipt.py receipt_id computed for these rows (python3 -I over d343085b0f's file): the plain
-    /// v4 grammar with a suite command, v2's failure identities with a string argv and non-ASCII text, and the structured
-    /// v12 union payload.
     #[test]
-    fn receipt_ids_are_gen3s() {
+    fn receipt_ids_are_priors() {
         let (h, t) = ("066137e334414910f20fc095979dfd39006c30e6", "2acc6e2db189190aed083cc1336dee8cd08fc9f5");
         let v4 = json!({"v": 4, "event": "gate", "ts": 1764000100.25, "head": h, "tree": t, "dirty": false,
             "head_after": h, "tree_after": t, "dirty_after": false,

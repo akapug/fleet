@@ -1,41 +1,22 @@
 //! Lex already-split arguments using a verb's own grammar. No shell splitting,
 //! global flags, inherited help, value conversion, or command execution.
-//!
-//! Gen3 `b0f0e5a84707` did not have one grammar. `client/cmd/fleet/landcustody.go:59`
-//! uses Go FlagSet (single/double-dash, split/equals values, stop at a positional,
-//! then rejects remaining args). `client/cmd/fleet/fabroute.go:138` only projects
-//! the first `--repo` before `--`; a trailing bare `--repo` falls back to `.`.
-//! `client/cmd/fabc/gateread.go:794` removes flags in caller-selected order, not
-//! argv order. Neither that removal order nor the router's fallback is implied
-//! by this walker. In particular, it never searches for flags inside known
-//! values. Contextual cases such as chat read's optional DM seat
-//! (`client/cmd/fleet/main.go:1467`) need a separate caller decision.
 
 pub mod flag;
 
 pub use flag::{close_match, guard_tail, suggest, unknown_flag};
 
-/// gen3 `helpask.asks_help` (fleetd/helpask.py): a help word (`--help`, `-h`) before any `--` asks for usage, wherever
-/// it stands. The one reading every verb and the words router share.
 pub fn asks_help<S: AsRef<str>>(words: &[S]) -> bool {
     words.iter().map(AsRef::as_ref).take_while(|w| *w != "--").any(|w| w == "--help" || w == "-h")
 }
 
-/// Why gen3's verb parse (fleetd/seats/verbs.py `parse`) stopped. `Usage` is its error (a help word, a valued flag with no
-/// value or given twice), which the verb answers with its usage, and cli.run turns into help when a help word asked;
-/// `NotServed` is its NotMoved, an unknown `--flag` (`<flag> is not served here`).
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum VerbStop {
     Usage(String),
     NotServed(String),
 }
 
-/// The flags gen3's verb parse saw: each with its value, `None` for a switch.
 pub type VerbFlags = std::collections::BTreeMap<String, Option<String>>;
 
-/// A verb's words as gen3's `parse(args, valued, flags)` reads them: the positionals in order, and each flag seen, with its
-/// value (`None` for a switch). A help word stops the parse before anything acts; a valued flag wants one value, once; any
-/// other `--word` stops it as not served, unless a help word follows it.
 pub fn verb_parse<S: AsRef<str>>(
     args: &[S],
     valued: &[&str],
@@ -344,10 +325,8 @@ pub fn parse(grammar: Grammar<'_>, argv: &[impl AsRef<str>]) -> Result<Parsed, E
 mod tests {
     use super::*;
 
-    /// gen3 verbs.py `parse`: help stops first, a valued flag wants one value once, an unknown `--word` is not served
-    /// unless help follows it, `--` is such a word, and positionals keep their order.
     #[test]
-    fn verb_parse_is_gen3_parse() {
+    fn verb_parse_is_prior_parse() {
         let p = |s: &str| verb_parse(&s.split_whitespace().collect::<Vec<_>>(), &["--seat", "--cwd"], &["--print"]);
         let (words, flags) = p("a --seat s b --print").unwrap();
         assert_eq!(words, ["a", "b"]);

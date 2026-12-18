@@ -1,14 +1,5 @@
 //! Duty 1's `fleet modules` and `fleet tools`: the last two pre-0.1 routed CLI verbs.
 //!
-//! - `fleet modules` (gen3 `fleetd/modulesfold.py`, `fleetd/seats/ops.py:944-954`, `cli_pieces.rs:43-114`):
-//!   folded into `fleet pieces`. Help prints its usage (rc 0); read spellings (bare, `view`, `pieces`)
-//!   delegate to duty 7's `fleet pieces list` with gen3's head note prepended to `notes`; every other
-//!   gen 1 spelling refuses (rc 2) naming its replacement or proposed cut.
-//! - `fleet tools [--json]` (gen3 `fleetd/toolkit.py`, `fleetd/seats/ops.py:674-679`, `cli_release.rs:470-750`):
-//!   joins this release's `FEATURES.md` and `routes.json` at read time. Enforces `guard_tail` (`--json`
-//!   switch and `-h`/`--help`), returns rc 3 (UNKNOWN, empty `lines`) whenever a release file is absent,
-//!   unreadable, or malformed, and never falls back to an empty kit.
-//!
 //! Both verbs are strictly read-only (`never_writes`).
 
 use fleetd_infra::argv::{asks_help, guard_tail};
@@ -44,8 +35,6 @@ fn modules_mr_cut(what: &str) -> String {
     )
 }
 
-/// gen3 `fleetd/modulesfold.py` `answer(args)`: `Ok(note)` answers as `fleet pieces list` under `note`;
-/// `Err(text)` refuses with rc 2.
 pub fn modules_answer(args: &[String]) -> Result<&'static str, String> {
     let words: Vec<&str> = args.iter().map(String::as_str).filter(|a| !a.starts_with('-')).collect();
     let sub = words.first().copied().unwrap_or("view");
@@ -259,8 +248,6 @@ fn route_one(verb: &str, routes: &BTreeMap<String, String>, aliases: &BTreeMap<S
     }
 }
 
-/// gen3 `toolkit.py` `route_of(verb, routes, aliases)`: summarizes a verb group's spellings after
-/// each spelling's conditional one-hop alias.
 pub fn route_of(verb: &str, routes: &BTreeMap<String, String>, aliases: &BTreeMap<String, Vec<String>>) -> String {
     let aliases: BTreeMap<String, Vec<String>> =
         aliases.iter().filter(|(k, _)| k.contains(' ')).map(|(k, v)| (k.clone(), v.clone())).collect();
@@ -595,7 +582,7 @@ mod tests {
     }
 
     #[test]
-    fn modules_fold_matches_gen3_spellings() {
+    fn modules_fold_matches_prior_spellings() {
         for args in [&[][..], &["view"], &["pieces"], &["pieces", "--json"]] {
             assert!(modules_answer(&w(args)).is_ok(), "{args:?}");
         }
@@ -623,7 +610,7 @@ mod tests {
     }
 
     #[test]
-    fn toolkit_verbs_and_routes_match_gen3() {
+    fn toolkit_verbs_and_routes_match_prior() {
         assert_eq!(
             verbs_in("`fleet chat meld` and `fab task show --json`, `fleetd x`, `lab`"),
             vec!["fleet chat meld", "fab task show"]

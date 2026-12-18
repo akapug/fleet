@@ -1,6 +1,4 @@
-//! A resting seat refuses its own in-session schedule before any model call (gen3 fleetd/hooks/prompt_hold.py, f4da83fd9b,
-//! and db4ca11da303: fleetd-rs answered UserPromptSubmit natively and never ran the hold, so a hard-reserve rest's own
-//! 6-hourly `/loop` ran at 14:30Z and 20:30Z on 12-05).
+//! A resting seat refuses its own in-session schedule before any model call.
 //!
 //! THE PROOF IS POSITIVE, NEVER "not the owner's". The harness writes a prompt's own record AFTER UserPromptSubmit, so no
 //! test of the prompt record can tell the owner's words from a cron's. This reads the one record the harness writes BEFORE
@@ -9,9 +7,6 @@
 //! its prompt is this hook's own text, and only when it is fresh: a scheduler older than the window is absent, and absence
 //! refuses nothing. FAIL OPEN: a seat this call cannot name, an unread transcript or any fault refuses nothing; an
 //! unreadable rest record holds as if the seat rests (unreadable owner intent holds wakers).
-//!
-//! Not carried here: gen3's second branch, a seat whose provider is cooling down (the posting pass's proxywatch record);
-//! gen5's hook duty reads no proxywatch state yet.
 
 // The rest record is wake::rest, the one model of the file (main, rescue-1210 a d2-rest-readers).
 use fleetd_seats::lifecycle::{epoch_ts, rest_path};
@@ -19,12 +14,9 @@ use fleetd_seats::wake::rest::{invalid, kind_words, over, RestRecord};
 use serde_json::{Map, Value};
 use std::path::Path;
 
-/// How old a fire record may be and still be this prompt's (gen3 FIRE_MAX_AGE_S: the harness writes the prompt record
-/// 0-1 s after the fire, p99 1 s over 72 live pairs).
 const FIRE_MAX_AGE_S: f64 = 300.0;
 /// The harness truncates a fire record's `prompt` to this many characters, so a delivered text may OPEN with it.
 const FIRE_PROMPT_CHARS: usize = 200;
-/// The transcript tail read (gen3 `punt.prompt_tail_bytes` default).
 const TAIL_BYTES: u64 = 8 << 20;
 /// The harness-generated openings of a `/loop` wake's delivered text.
 const LOOP_HEADS: &[&str] = &["# Autonomous loop tick", "# Autonomous loop check"];
@@ -53,7 +45,6 @@ fn rest(global_dir: &Path, seat: &str, now: f64) -> Result<Option<RestRecord>, S
 
 /// The transcript's last `limit` bytes and whether it was cut (via the shared incremental tail cache).
 fn tail(path: &Path, limit: u64) -> Option<crate::transcript_tail::TailRead> {
-    // fail-open-allow: positive proof only (gen3 prompt_hold._newest_fire answers None on OSError): a transcript that does not read proves no fire, so nothing is refused
     crate::transcript_tail::read_tail_default(path, limit).ok()
 }
 
@@ -175,7 +166,6 @@ fn ts(epoch: Option<f64>) -> String { epoch.and_then(epoch_ts).unwrap_or_else(||
 
 fn cut(text: &str, n: usize) -> String { text.chars().take(n).collect() }
 
-/// The one line a held prompt is refused with (gen3 `_rest_line`).
 fn rest_line(seat: &str, rec: &Result<Option<RestRecord>, String>) -> Option<String> {
     match rec {
         Ok(None) => None,

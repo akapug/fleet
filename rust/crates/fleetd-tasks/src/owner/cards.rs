@@ -1,8 +1,3 @@
-//! `fleet decide`: decision cards from a seat's door (gen3 fleetd/ownerqueue.py `cmd_decide`). What a card is, which
-//! seat may change it and how, and what its asker is told, is the one copy every door runs (fleetd-chat owner_cards, gen3's
-//! `Queue` card arms): this file is the verb's words alone, its arguments and its lines. A card's asker is its verdict's
-//! return address; only the asker revises or withdraws it, only the seat a request card names answers it, and no seat ever
-//! casts the owner's verdict. `decided` doesn't close a card: only the DM back to the asker does.
 
 use super::{now_ts, pop_valued, say_line, sorted_rows, tail, Chat, OwnerNotifier, Queues, DECIDE_USAGE, INBOX_POINTER, NO_PUSH};
 use crate::ledger::Row;
@@ -63,9 +58,6 @@ pub(crate) fn command(
                 return fail(say, 2, "no seat identity in this process — pass --asker <your seat> so the verdict has a return address");
             };
             let source = source.filter(|s| !s.is_empty()).or_else(|| seat.map(str::to_owned));
-            // gen3 file_decision (:624-657): the row is filed unclaimed (`_claim` fields stay null); the push is the
-            // notifier's own act, and the retry pass (gen3 `Batch.flush`, ownerqueue.py:1333 — duty 8's resident pass,
-            // resident/pushretry.rs `timer:pass:owner-push-retry`) owns the claim for a card whose push did not leave.
             match q.cards.file_decision(&title, &context, options, &asker, refs, source) {
                 Err(why) => fail(say, 1, &why),
                 Ok(row) => {
@@ -76,7 +68,6 @@ pub(crate) fn command(
                         labels(&row),
                         s(&row, "asker")
                     ));
-                    // gen3 cmd_decide file arm (:1628-1630): push the ONE card through the bound notifier.
                     notify_owner(q, notifier, &row, &mut say);
                     say
                 }
@@ -126,7 +117,6 @@ pub(crate) fn command(
             if rest.len() < 2 {
                 return say.fail(2, DECIDE_USAGE);
             }
-            // A seat or nobody: the one decide refuses, and its sentence names his doors (gen3 Queue.decide through a Seat).
             card_done(say, q.cards.decide(&rest[0], &rest[1], &comment, by, None), |say, row| {
                 say.out(&format!("card {} decided: {}", s(&row, "id"), py(sub(&row, "verdict").get("label"))));
             })
@@ -197,9 +187,6 @@ pub(crate) fn command(
                 Ok(parsed) => parsed,
                 Err(why) => return fail(say, 2, &why),
             };
-            // gen3 revise_decision (:980-1016): the revision is recorded unclaimed; cmd_decide's revise arm (:1724+)
-            // prints the revised line, then pushes the revised card through the bound notifier. The retry pass owns
-            // the claim for a card whose push did not leave.
             card_done(say, q.cards.revise(chat, &rid, &context, options, &tail(&rest), rev, by, None), move |say, (row, _)| {
                 say.out(&format!(
                     "decision {} revised to rev {}: {} ({}){}",
@@ -209,7 +196,6 @@ pub(crate) fn command(
                     labels(&row),
                     fmt_answering(row.get("answering_comment_ts"))
                 ));
-                // gen3 cmd_decide revise arm (:1724+): push the revised card through the bound notifier.
                 notify_owner(q, notifier, &row, say);
             })
         }
@@ -248,9 +234,6 @@ pub(crate) fn command(
     }
 }
 
-/// gen3 `ownerqueue.batch_body` (single card): the phone-readable headline for a filed or revised decision card.
-/// The retry pass (resident/pushretry.rs) pushes each owed card through this same arm — gen3's flush pushed the
-/// backlog as ONE batch; gen5 has no consolidation, so it is one push per card.
 pub(crate) fn card_push_body(row: &Row) -> String {
     let mut lines = vec![py(row.get("title"))];
     if let Some(rev) = card_rev(row).filter(|&r| r > 1) {
@@ -272,8 +255,6 @@ pub(crate) fn card_push_body(row: &Row) -> String {
     lines.join("\n")
 }
 
-/// Notify the owner about a newly filed or revised card via Duty 14's bound notifier, or emit gen3's exact
-/// `unreachable_note` on stderr when no push can leave. Stamps `owner_pushed_ts` when delivery succeeds.
 fn notify_owner(q: &mut Queues, notifier: Option<&dyn OwnerNotifier>, row: &Row, say: &mut Say) {
     let Some(notifier) = notifier else {
         say.err(&format!("fleet decide: {NO_PUSH}"));
@@ -328,7 +309,6 @@ fn labels(row: &Row) -> String {
         .join("/")
 }
 
-/// gen3 `print_card`: one card's line.
 fn print_card(say: &mut Say, r: &Row) {
     let v = sub(r, "verdict");
     let rev = card_rev(r);
@@ -407,7 +387,6 @@ fn fmt_comment(row: &Row) -> String {
     if truthy(row.get("comment")) { format!(" — {}", py(row.get("comment"))) } else { String::new() }
 }
 
-/// gen3 `_show`: one card whole, with its history.
 fn show(say: &mut Say, r: &Row, chat: &dyn Chat) {
     print_card(say, r);
     say.out(&indented(r.get("context"), "  "));

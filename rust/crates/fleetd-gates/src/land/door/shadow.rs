@@ -24,7 +24,7 @@ use serde_json::{json, Value};
 
 use super::driver::{wait_with_stdin, TreeEntry as DriverTreeEntry};
 use super::journal::parse_jsonl;
-use super::merge::{validate_gen3_commit_pin, MergePolicy, MergeRule};
+use super::merge::{validate_prior_commit_pin, MergePolicy, MergeRule};
 use super::plan::{
     plan_delta, DoorSettings, PlannedSelectionStatus, SelectionClosure, TreeEntry as PlanTreeEntry,
 };
@@ -54,7 +54,7 @@ struct ShadowArgs {
     journal: Option<PathBuf>,
     settings_path: Option<PathBuf>,
     gate_env_digest: String,
-    gen3_commit_pin: Option<String>,
+    prior_commit_pin: Option<String>,
     selections: Vec<(String, Vec<String>)>,
     toolchain_paths: Vec<String>,
     modeled_paths: BTreeSet<String>,
@@ -75,6 +75,8 @@ struct QueueTicket {
     tip: String,
     is_p0: bool,
     seat: Option<String>,
+    /// The lane the ticket's tip was queued from (scripts/land writes `lane <branch>`), when it names one.
+    lane: Option<String>,
     dest: Option<String>,
     enqueued_ns: u128,
     pregate: Option<PregateStamp>,
@@ -160,7 +162,7 @@ fn parse_args(args: &[String]) -> Result<ShadowArgs, (i32, String)> {
         journal: None,
         settings_path: None,
         gate_env_digest: "shadow".to_owned(),
-        gen3_commit_pin: None,
+        prior_commit_pin: None,
         selections: Vec::new(),
         toolchain_paths: Vec::new(),
         modeled_paths: BTreeSet::new(),
@@ -188,7 +190,7 @@ fn parse_args(args: &[String]) -> Result<ShadowArgs, (i32, String)> {
             "--journal" => cfg.journal = Some(PathBuf::from(next_val(args, &mut i, "--journal")?)),
             "--settings" => cfg.settings_path = Some(PathBuf::from(next_val(args, &mut i, "--settings")?)),
             "--gate-env-digest" => cfg.gate_env_digest = next_val(args, &mut i, "--gate-env-digest")?.to_owned(),
-            "--gen3-commit-pin" => cfg.gen3_commit_pin = Some(next_val(args, &mut i, "--gen3-commit-pin")?.to_owned()),
+            "--prior-commit-pin" => cfg.prior_commit_pin = Some(next_val(args, &mut i, "--prior-commit-pin")?.to_owned()),
             "--selection" => {
                 let spec = next_val(args, &mut i, "--selection")?;
                 let (id, csv) = spec.split_once(':').ok_or_else(|| {
@@ -435,7 +437,7 @@ fn is_safe_tip(s: &str) -> bool {
 }
 
 fn parse_ticket_content(ticket_id: String, content: &str, mtime_ns: u128) -> Option<QueueTicket> {
-    let (mut tip, mut is_p0, mut seat, mut dest) = (String::new(), false, None, None);
+    let (mut tip, mut is_p0, mut seat, mut lane, mut dest) = (String::new(), false, None, None, None);
     let (mut enqueued_ns, mut pregate) = (mtime_ns, None);
     for line in content.lines().map(str::trim).filter(|l| !l.is_empty()) {
         let Some((key, val)) = split_kv(line) else { continue };
@@ -443,13 +445,14 @@ fn parse_ticket_content(ticket_id: String, content: &str, mtime_ns: u128) -> Opt
             "tip" if is_safe_tip(val) => tip = val.to_owned(),
             "priority" => is_p0 = val.eq_ignore_ascii_case("p0"),
             "seat" if !val.is_empty() => seat = Some(val.to_owned()),
+            "lane" if !val.is_empty() => lane = Some(val.to_owned()),
             "dest" if !val.is_empty() => dest = Some(val.to_owned()),
             "enqueued_ns" => if let Ok(n) = val.parse::<u128>() { enqueued_ns = n; },
             "pregate" => if let Some(s) = parse_pregate_value(val) { pregate = Some(s); },
             _ => {}
         }
     }
-    (!tip.is_empty()).then_some(QueueTicket { ticket_id, tip, is_p0, seat, dest, enqueued_ns, pregate })
+    (!tip.is_empty()).then_some(QueueTicket { ticket_id, tip, is_p0, seat, lane, dest, enqueued_ns, pregate })
 }
 
 fn check_tickets_dir(tickets_dir: &Path) -> Result<bool, String> {
@@ -465,7 +468,10 @@ fn read_one_ticket_file(tickets_dir: &Path, ticket_id: &str) -> Result<Option<Qu
     if !is_safe_ticket_id(ticket_id) {
         return Err(format!("invalid ticket id {ticket_id:?}"));
     }
-    let path = tickets_dir.join(ticket_id);
+    read_ticket_path(tickets_dir.join(ticket_id), ticket_id)
+}
+
+fn read_ticket_path(path: PathBuf, ticket_id: &str) -> Result<Option<QueueTicket>, String> {
     let meta = match std::fs::symlink_metadata(&path) {
         Ok(m) => m,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
@@ -503,7 +509,38 @@ fn read_explicit_ticket_ids(queue_dir: &Path, ordered_ids: &[String]) -> Result<
     Ok((tickets, missing))
 }
 
+/// One ticket waiting in the land queue (in `tickets/`, no `results/` row yet), as a reader outside the door needs it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PendingTicket {
+    pub ticket_id: String,
+    pub tip: String,
+    pub seat: Option<String>,
+    pub lane: Option<String>,
+    pub enqueued_ns: u128,
+}
+
+/// The queue's waiting tickets, read by the door's own ticket reader ([`read_queue_tickets`], every destination): the
+/// refocus owed line (fleetd-hooks facts/owed_by.rs) reads a red lane requeued after its red as owing nothing.
+pub fn pending_tickets(queue_dir: &Path) -> Result<Vec<PendingTicket>, String> {
+    Ok(read_queue_tickets(queue_dir, None)?
+        .into_iter()
+        .map(|t| PendingTicket { ticket_id: t.ticket_id, tip: t.tip, seat: t.seat, lane: t.lane, enqueued_ns: t.enqueued_ns })
+        .collect())
+}
+
 fn read_queue_tickets(queue_dir: &Path, dest_filter: Option<&str>) -> Result<Vec<QueueTicket>, String> {
+    queue_entries(queue_dir, dest_filter, false)
+}
+
+/// Only withdrawal needs to see an unpublished `.id`: it can name it, but the door cannot yet withdraw it.
+/// Keep the dot until the caller distinguishes those two cases. Never offer a dot file to the train.
+pub(in crate::land) fn withdrawal_matches(queue_dir: &Path, tip: &str) -> Result<Vec<String>, String> {
+    Ok(queue_entries(queue_dir, None, true)?.into_iter()
+        .filter(|t| crate::land::git::is_oid(&t.tip) && t.tip.starts_with(tip))
+        .map(|t| t.ticket_id).collect())
+}
+
+fn queue_entries(queue_dir: &Path, dest_filter: Option<&str>, include_preflight: bool) -> Result<Vec<QueueTicket>, String> {
     let (tickets_dir, results_dir) = (queue_dir.join("tickets"), queue_dir.join("results"));
     if !check_tickets_dir(&tickets_dir)? {
         return Ok(Vec::new());
@@ -512,13 +549,30 @@ fn read_queue_tickets(queue_dir: &Path, dest_filter: Option<&str>) -> Result<Vec
     for ent in std::fs::read_dir(&tickets_dir).map_err(|e| format!("failed reading {}: {e}", tickets_dir.display()))? {
         let ent = ent.map_err(|e| format!("failed reading dir entry in {}: {e}", tickets_dir.display()))?;
         let name = ent.file_name().to_string_lossy().into_owned();
-        if !name.starts_with('.') { names.push(name); }
+        if include_preflight || !name.starts_with('.') { names.push(name); }
     }
     names.sort();
     let mut tickets = Vec::new();
-    for ticket_id in names {
-        if std::fs::symlink_metadata(results_dir.join(&ticket_id)).is_ok() { continue; }
-        let Some(ticket) = read_one_ticket_file(&tickets_dir, &ticket_id)? else { continue };
+    for name in names {
+        // Preflight and published tickets share one result key. Only the ticket file can have a dot.
+        let (ticket_id, preflight) = match name.strip_prefix('.') {
+            Some(id) => (id.to_owned(), Some(name)),
+            None => (name, None),
+        };
+        // scripts/land valid_ticket_id, including for the command shown for a preflight ticket.
+        if include_preflight && (!ticket_id.as_bytes().first().is_some_and(u8::is_ascii_alphanumeric)
+            || !ticket_id.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))) { continue; }
+        match std::fs::symlink_metadata(results_dir.join(&ticket_id)) {
+            Ok(_) => continue,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(format!("failed inspecting result for {ticket_id}: {e}")),
+        }
+        let ticket = if let Some(hidden) = preflight {
+            read_ticket_path(tickets_dir.join(&hidden), &hidden)?
+        } else {
+            read_one_ticket_file(&tickets_dir, &ticket_id)?
+        };
+        let Some(ticket) = ticket else { continue };
         if dest_filter.is_none_or(|want| ticket.dest.as_deref() == Some(want)) {
             tickets.push(ticket);
         }
@@ -535,12 +589,13 @@ fn parse_snapshot_ticket(idx: usize, item: &Value) -> Result<QueueTicket, String
         .ok_or_else(|| format!("snapshot tickets[{idx}] invalid or missing tip"))?.to_owned();
     let is_p0 = m.get("priority").and_then(Value::as_str).is_some_and(|p| p.eq_ignore_ascii_case("p0"));
     let seat = m.get("seat").and_then(Value::as_str).map(str::to_owned);
+    let lane = m.get("lane").and_then(Value::as_str).map(str::to_owned);
     let dest = m.get("dest").and_then(Value::as_str).map(str::to_owned);
     let enqueued_ns = m.get("enqueued_ns")
         .and_then(|v| v.as_u64().map(u128::from).or_else(|| v.as_str().and_then(|s| s.parse::<u128>().ok())))
         .unwrap_or(0);
     let pregate = m.get("pregate").and_then(Value::as_str).and_then(parse_pregate_value);
-    Ok(QueueTicket { ticket_id: tid, tip, is_p0, seat, dest, enqueued_ns, pregate })
+    Ok(QueueTicket { ticket_id: tid, tip, is_p0, seat, lane, dest, enqueued_ns, pregate })
 }
 
 fn load_tickets_for_run(cfg: &ShadowArgs) -> Result<SnapshotLoad, String> {
@@ -695,7 +750,7 @@ fn classify_path(path: &str, policy: &MergePolicy, attrs: &BTreeMap<String, Path
         MergeRule::AppendOnly => "door:append_only",
         MergeRule::KeyedJsonl { .. } => "door:keyed_jsonl",
         MergeRule::KeyedJson { .. } => "door:keyed_json",
-        MergeRule::ManifestGen3Pin { .. } => "door:manifest_gen3_pin",
+        MergeRule::ManifestGen3Pin { .. } => "door:manifest_prior_pin",
         MergeRule::DutyBudgets { .. } => "door:duty_budgets",
         MergeRule::ModDeclUnion => "door:mod_decl_union",
     });
@@ -791,12 +846,12 @@ fn diff_tree_paths(git: &ScratchGitEnv, base_tree: &str, composed_tree: &str) ->
     Ok(paths)
 }
 
-fn resolve_gen3_pin(git: &ScratchGitEnv, composed_tree: &str, base_sha: &str, explicit: Option<&str>) -> String {
+fn resolve_prior_pin(git: &ScratchGitEnv, composed_tree: &str, base_sha: &str, explicit: Option<&str>) -> String {
     if let Some(pin) = explicit { return pin.to_owned(); }
     let spec = format!("{composed_tree}:ledger/manifest.json");
     if let Ok(out) = git.run_git(&["show", &spec], None) {
         if out.code == 0 {
-            if let Ok(pin) = validate_gen3_commit_pin(&String::from_utf8_lossy(&out.stdout)) {
+            if let Ok(pin) = validate_prior_commit_pin(&String::from_utf8_lossy(&out.stdout)) {
                 return pin;
             }
         }
@@ -921,17 +976,17 @@ fn hash_selection_digest(
     selection: &[DriverTreeEntry],
     toolchain: &[DriverTreeEntry],
     gate_env_digest: &str,
-    gen3_commit_pin: &str,
+    prior_commit_pin: &str,
 ) -> Result<String, String> {
-    if !is_sha1_40(gen3_commit_pin) {
-        return Err(format!("gen3_commit_pin must be a 40-char lowercase hex SHA-1, got {gen3_commit_pin:?}"));
+    if !is_sha1_40(prior_commit_pin) {
+        return Err(format!("prior_commit_pin must be a 40-char lowercase hex SHA-1, got {prior_commit_pin:?}"));
     }
     if !is_git_oid(tree_oid) {
         return Err(format!("tree_oid must be a full git OID, got {tree_oid:?}"));
     }
     let mut payload = Vec::with_capacity(512);
     push_len_prefixed(&mut payload, DIGEST_DOMAIN);
-    push_len_prefixed(&mut payload, gen3_commit_pin);
+    push_len_prefixed(&mut payload, prior_commit_pin);
     push_len_prefixed(&mut payload, gate_env_digest);
     push_driver_entries(&mut payload, "selection", selection);
     push_driver_entries(&mut payload, "toolchain", toolchain);
@@ -962,7 +1017,7 @@ fn compute_shadow_plan_delta(
         None => (DoorState::new(settings), false),
     };
     let changed_paths = diff_tree_paths(git, base_tree, composed_tree)?;
-    let gen3_pin = resolve_gen3_pin(git, composed_tree, base_sha, cfg.gen3_commit_pin.as_deref());
+    let prior_pin = resolve_prior_pin(git, composed_tree, base_sha, cfg.prior_commit_pin.as_deref());
     let default_sel = vec![("train-gate".to_owned(), vec![".".to_owned()])];
     let using_default = cfg.selections.is_empty();
     let specs = if using_default { &default_sel } else { &cfg.selections };
@@ -978,14 +1033,14 @@ fn compute_shadow_plan_delta(
     for (sel_id, sel_paths) in specs {
         let sel_refs: Vec<&str> = sel_paths.iter().map(String::as_str).collect();
         let sel_raw = inspect_tree_entries_in(git, composed_tree, &sel_refs)?;
-        let drv = hash_selection_digest(composed_tree, &sel_raw, &tc_raw, &cfg.gate_env_digest, &gen3_pin)?;
+        let drv = hash_selection_digest(composed_tree, &sel_raw, &tc_raw, &cfg.gate_env_digest, &prior_pin)?;
         driver_digests.insert(sel_id.clone(), drv);
         closures.push(SelectionClosure {
             selection_id: sel_id.clone(),
             entries: convert_plan_entries(&sel_raw)?,
             toolchain_inputs: tc_entries.clone(),
             gate_env_digest: cfg.gate_env_digest.clone(),
-            pinned_gen3_commit: Some(gen3_pin.clone()),
+            pinned_prior_commit: Some(prior_pin.clone()),
         });
     }
     let delta = plan_delta(&closures, &changed_paths, &modeled_paths, &state.kept_verdicts)
@@ -1063,7 +1118,7 @@ pub fn cli_run(args: &[String], stdout: &mut dyn Write) -> Result<i32, (i32, Str
     let mut attr_cache = BTreeMap::new();
     batch_check_attrs(&git, &base_sha, &stage1_paths, &mut attr_cache).map_err(runtime_err)?;
 
-    let policy = MergePolicy::default_gen5();
+    let policy = MergePolicy::default_current();
     let (mut early_conflicts, mut auto_resolvable_only, mut stage2_eligible) = (Vec::new(), Vec::new(), Vec::new());
     let mut auto_resolvable_excluded_ids: Vec<String> = Vec::new();
     let mut all_divergent: BTreeMap<String, Value> = BTreeMap::new();
@@ -1479,7 +1534,7 @@ mod tests {
             "shadow-train", "--repo", work.to_str().unwrap(),
             "--queue-dir", queue.to_str().unwrap(), "--base", &base_sha, "--train-max", "6",
             "--journal", journal.to_str().unwrap(),
-            "--gate-env-digest", "env-shadow-v1", "--gen3-commit-pin", &base_sha,
+            "--gate-env-digest", "env-shadow-v1", "--prior-commit-pin", &base_sha,
         ]);
         assert_eq!(code_j1, 0, "stderr={err_j1}");
         assert!(!journal.exists(), "shadow-train must never create a missing --journal file");
@@ -1503,7 +1558,7 @@ mod tests {
             "shadow-train", "--repo", work.to_str().unwrap(),
             "--queue-dir", queue.to_str().unwrap(), "--base", &base_sha, "--train-max", "6",
             "--journal", journal.to_str().unwrap(),
-            "--gate-env-digest", "env-shadow-v1", "--gen3-commit-pin", &base_sha,
+            "--gate-env-digest", "env-shadow-v1", "--prior-commit-pin", &base_sha,
         ]);
         assert_eq!(code_j2, 0, "stderr={err_j2}");
         assert_eq!(fs::read(&journal).expect("read journal after"), journal_bytes_before);
@@ -1598,7 +1653,7 @@ mod tests {
             "shadow-train", "--repo", work.to_str().unwrap(),
             "--queue-dir", queue.to_str().unwrap(), "--base", &base_sha,
             "--journal", missing_journal.to_str().unwrap(),
-            "--gate-env-digest", "env-ro-v1", "--gen3-commit-pin", &base_sha,
+            "--gate-env-digest", "env-ro-v1", "--prior-commit-pin", &base_sha,
         ]);
         assert_eq!(code, 0, "stderr={stderr} stdout={stdout}");
         assert!(!missing_journal.exists(), "missing --journal must not be created");
@@ -1607,7 +1662,7 @@ mod tests {
             "shadow-train", "--repo", work.to_str().unwrap(),
             "--queue-dir", queue.to_str().unwrap(), "--base", &base_sha,
             "--journal", existing_journal.to_str().unwrap(),
-            "--gate-env-digest", "env-ro-v1", "--gen3-commit-pin", &base_sha,
+            "--gate-env-digest", "env-ro-v1", "--prior-commit-pin", &base_sha,
         ]);
         assert_eq!(code2, 0, "stderr={stderr2} stdout={stdout2}");
 
@@ -1674,9 +1729,6 @@ mod tests {
         let tmp = TempDir::new("classify");
         let (_bare, work, init_sha) = init_bare_and_work(&tmp.path);
 
-        // Tip A conflicts ONLY on auto-resolvable paths (.gitattributes + door/merge.rs):
-        // DECISIONS.md (land-append), ledger/duty4.jsonl (jsonl-keyed), ledger/rows.jsonl (land-regen),
-        // checks/budgets.json (door:duty_budgets), shipped_fleet.json (door:keyed_json), crate suite.rs (door:mod_decl_union).
         let tip_auto = make_branch_commit(
             &work,
             &init_sha,
@@ -1759,7 +1811,6 @@ mod tests {
         assert_eq!(div_by_path["ledger/rows.jsonl"]["kind"], "attr_regen_only");
         assert_eq!(div_by_path["tests/suite.rs"]["kind"], "unsupported_hotspot");
         assert_eq!(div_by_path["early_conflict.txt"]["kind"], "unsupported_conflict");
-        // A land-append log has no door rule since DECISIONS.md left the repo (12-11): the shell alone joins it.
         assert_eq!(div_by_path["DECISIONS.md"]["kind"], "attr_only");
         assert!(!div_by_path.contains_key("ledger/duty4.jsonl"));
     }
@@ -1916,7 +1967,7 @@ mod tests {
             journal.to_str().unwrap(),
             "--gate-env-digest",
             "env-zero-v1",
-            "--gen3-commit-pin",
+            "--prior-commit-pin",
             &base_sha,
         ]);
         assert_eq!(code, 0, "stderr={stderr} stdout={stdout}");

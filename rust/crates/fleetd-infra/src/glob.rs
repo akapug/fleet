@@ -1,7 +1,3 @@
-//! Repository path globs, one semantics for every reader that names tracked files by pattern (moved from fleetd-fab's
-//! steps.rs, gen3 fabd/stepidentity.py's `_matches`, so the declared gate's shard cones in fleetd-gates read paths the
-//! same way fab's step identities do): `*`, `?` and `[...]` match within one path component, as Python's
-//! `fnmatch.fnmatchcase` does for a name, and a whole `**` component matches zero or more components.
 
 /// POSIX component glob: `*` never crosses `/`; `**` matches zero or more components.
 pub fn glob_matches(path: &str, pattern: &str) -> bool {

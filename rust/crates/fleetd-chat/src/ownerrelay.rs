@@ -1,0 +1,321 @@
+//! Refusals: an unknown or ambiguous id, recursive `rel-...` ids, a withdrawn row (or a withdrawal sidecar that does
+//! not read), an empty row text, and a sender that does not own the row's seat (the row's own `seat`, else the seat its
+//! session is bound to in the directives file; no seat is never guessed). A replay on the same `(source_id, recipient)`
+//! writes nothing and answers `replayed`.
+
+use crate::ackop_cache::load_directive_acts;
+use crate::render::py_repr;
+use fleetd_infra::fs::{open_no_follow, read_regular, LockGuard};
+use fleetd_infra::time::UtcTimestamp;
+use serde_json::{json, Map, Value};
+use std::collections::BTreeSet;
+use std::fs::{self, OpenOptions};
+use std::os::unix::fs::OpenOptionsExt;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+pub fn relay_id(source_id: &str, recipient: &str) -> String {
+    let digest = fleetd_infra::crypto::sha256_hex(format!("{source_id}\u{0}{recipient}").as_bytes());
+    format!("rel-{}", &digest[..12])
+}
+
+struct OwnerRow {
+    id: String,
+    seat: Option<String>,
+    session: Option<String>,
+    text: String,
+}
+
+fn read_record(record: &Path) -> Result<Vec<OwnerRow>, String> {
+    let bytes = match read_regular(record) {
+        Ok(b) => b,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Err(format!("the owner's record {} is missing", record.display()));
+        }
+        Err(e) => return Err(format!("the owner's record {} does not read: {e}", record.display())),
+    };
+    let mut rows = Vec::new();
+    for line in bytes.split(|b| *b == b'\n').filter(|l| !l.is_empty()) {
+        let Ok(Value::Object(m)) = fleetd_infra::json::decode::<Value>(line) else { continue };
+        let Some(id) = m.get("id").and_then(Value::as_str).filter(|s| !s.is_empty()) else { continue };
+        rows.push(OwnerRow {
+            id: id.to_string(),
+            seat: m.get("seat").and_then(Value::as_str).filter(|s| !s.is_empty()).map(str::to_owned),
+            session: m.get("session").and_then(Value::as_str).filter(|s| !s.is_empty()).map(str::to_owned),
+            text: m.get("text").and_then(Value::as_str).unwrap_or("").to_string(),
+        });
+    }
+    Ok(rows)
+}
+
+/// The ids standing withdrawn: `withdraw` adds, `restore` removes. A sidecar that exists but does not read or parse
+/// fails closed (which rows stand is UNKNOWN, so no relay is recorded).
+fn withdrawn_ids(record: &Path) -> Result<BTreeSet<String>, String> {
+    let path = fleetd_infra::ownerwords::withdrawn_path(record);
+    let bytes = match read_regular(&path) {
+        Ok(b) => b,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(BTreeSet::new()),
+        Err(e) => return Err(format!("the withdrawal sidecar {} does not read: {e}", path.display())),
+    };
+    let mut out = BTreeSet::new();
+    for line in bytes.split(|b| *b == b'\n').filter(|l| !l.is_empty()) {
+        let Ok(Value::Object(m)) = fleetd_infra::json::decode::<Value>(line) else {
+            return Err(format!("the withdrawal sidecar {} is corrupt", path.display()));
+        };
+        let Some(id) = m.get("id").and_then(Value::as_str).filter(|s| !s.is_empty()) else {
+            return Err(format!("the withdrawal sidecar {} has a row with no id", path.display()));
+        };
+        match m.get("act").and_then(Value::as_str) {
+            Some("withdraw") => {
+                out.insert(id.to_string());
+            }
+            Some("restore") => {
+                out.remove(id);
+            }
+            _ => {}
+        }
+    }
+    Ok(out)
+}
+
+fn lock_path_for(path: &Path) -> PathBuf {
+    let mut os = path.as_os_str().to_os_string();
+    os.push(".lock");
+    PathBuf::from(os)
+}
+
+/// Resolve `word` (a whole owner record id, or a prefix naming exactly one row) to an authenticated, non-withdrawn
+/// owner record row `(full_id, text)`; with `sender`, refuses a row whose seat is not the sender's.
+pub fn resolve_owner_source(record: &Path, word: &str, sender: Option<&str>) -> Result<(String, String), String> {
+    let raw = word.trim();
+    if raw.is_empty() {
+        return Err("relay requires an owner record id".to_string());
+    }
+    if raw.starts_with("rel-") {
+        return Err("recursive relay of a relayed reminder is forbidden".to_string());
+    }
+    let rows = read_record(record)?;
+    let hits: BTreeSet<String> = rows.iter().filter(|r| r.id.starts_with(raw)).map(|r| r.id.clone()).collect();
+    let ident = match hits.len() {
+        1 => hits.into_iter().next().unwrap_or_default(),
+        n => return Err(format!("{n} rows of the record have an id starting {raw}; name one row")),
+    };
+    if withdrawn_ids(record)?.contains(&ident) {
+        return Err(format!("owner record {ident} is withdrawn"));
+    }
+    let row = rows.iter().find(|r| r.id == ident).ok_or_else(|| format!("owner record {ident} is missing or empty"))?;
+    if row.text.trim().is_empty() {
+        return Err(format!("owner record {ident} is missing or empty"));
+    }
+    if let Some(sender) = sender {
+        let acts_path = fleetd_infra::ownerwords::acts_path(record);
+        let acts = load_directive_acts(&acts_path).map_err(|e| format!("the directives file {} does not read: {e}", acts_path.display()))?;
+        let owner_seat = row
+            .seat
+            .clone()
+            .or_else(|| row.session.as_ref().and_then(|s| acts.sessions.get(s).cloned()));
+        if owner_seat.as_deref() != Some(sender) {
+            return Err(format!(
+                "sender {} is not authorized to relay owner record {ident} (owned by {})",
+                py_repr(&json!(sender)),
+                owner_seat.as_deref().map_or("None".to_string(), |s| py_repr(&json!(s)))
+            ));
+        }
+    }
+    Ok((ident, row.text.clone()))
+}
+
+fn append_line(path: &Path, row: &Value) -> Result<(), String> {
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        fs::create_dir_all(parent).map_err(|e| format!("create directives dir {}: {e}", parent.display()))?;
+    }
+    let mut bytes = serde_json::to_vec(row).map_err(|e| format!("encode relay row: {e}"))?;
+    bytes.push(b'\n');
+    let mut opts = OpenOptions::new();
+    opts.create(true).append(true).mode(0o600);
+    let mut file = open_no_follow(path, &mut opts, false).map_err(|e| format!("open directives {}: {e}", path.display()))?;
+    use std::io::Write as _;
+    file.write_all(&bytes).map_err(|e| format!("append directives {}: {e}", path.display()))
+}
+
+pub fn relay(record: &Path, source_id: &str, recipient: &str, by: &str, relay_row_id: &str) -> Result<Value, String> {
+    let recip = recipient.trim();
+    let sender = by.trim();
+    let row_ref = relay_row_id.trim();
+    if recip.is_empty() || sender.is_empty() || row_ref.is_empty() {
+        return Err("relay requires recipient, authenticated sender, and relay_row_id".to_string());
+    }
+    let (ident, _text) = resolve_owner_source(record, source_id, Some(sender))?;
+    let acts_path = fleetd_infra::ownerwords::acts_path(record);
+    let rid = relay_id(&ident, recip);
+    let held = load_directive_acts(&acts_path).map_err(|e| format!("the directives file {} does not read: {e}", acts_path.display()))?;
+    if held.relays.contains_key(&rid) {
+        return Ok(json!({"status": "replayed", "id": rid}));
+    }
+    let lock = lock_path_for(&acts_path);
+    let _guard = LockGuard::exclusive_until(&lock, Instant::now() + Duration::from_secs(2), Duration::from_millis(5))
+        .map_err(|e| format!("lock directives {}: {e}", lock.display()))?;
+    // Re-read under the lock: a concurrent writer may have recorded this relay.
+    let held = load_directive_acts(&acts_path).map_err(|e| format!("the directives file {} does not read: {e}", acts_path.display()))?;
+    if held.relays.contains_key(&rid) {
+        return Ok(json!({"status": "replayed", "id": rid}));
+    }
+    let at = UtcTimestamp::now()
+        .map(|ts| ts.format_utc_seconds())
+        .unwrap_or_else(|| "1970-01-01T00:00:00Z".to_string());
+    let mut doc = Map::new();
+    doc.insert("act".into(), json!("relay"));
+    doc.insert("id".into(), json!(rid));
+    doc.insert("source_id".into(), json!(ident));
+    doc.insert("recipient".into(), json!(recip));
+    doc.insert("by".into(), json!(sender));
+    doc.insert("relay_row_id".into(), json!(row_ref));
+    doc.insert("at".into(), json!(at));
+    append_line(&acts_path, &Value::Object(doc))?;
+    Ok(json!({"status": "recorded", "id": rid}))
+}
+
+pub fn relay_from_committed_row(record: &Path, row: &Map<String, Value>) -> Vec<Result<Value, String>> {
+    let Some(source_id) = row.get("relay_owner").and_then(Value::as_str).filter(|s| !s.trim().is_empty()) else {
+        return Vec::new();
+    };
+    let sender = row.get("from").and_then(Value::as_str).unwrap_or("").trim();
+    let row_ref = row.get("id").and_then(Value::as_str).unwrap_or("").trim();
+    if sender.is_empty() || row_ref.is_empty() {
+        return Vec::new();
+    }
+    let mut recipients: Vec<String> = Vec::new();
+    let mut add = |name: &str| {
+        let name = name.trim();
+        if !name.is_empty() && !recipients.iter().any(|r| r == name) {
+            recipients.push(name.to_string());
+        }
+    };
+    if let Some(dm) = row.get("dm").and_then(Value::as_str).filter(|s| crate::render::truthy(Some(&json!(s)))) {
+        add(dm);
+    } else if let Some(caps) = row.get("addressees").and_then(Value::as_array) {
+        for cap in caps {
+            if let Some(name) = cap.get("canonical").and_then(Value::as_str) {
+                add(name);
+            }
+        }
+    }
+    recipients.into_iter().map(|recip| relay(record, source_id, &recip, sender, row_ref)).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    fn dir(tag: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!(
+            "g5-ownerrelay-{tag}-{}-{}",
+            std::process::id(),
+            fleetd_infra::crypto::hex_encode(&fleetd_infra::crypto::random_bytes::<4>().unwrap())
+        ));
+        let _ = fs::remove_dir_all(&d);
+        fs::create_dir_all(d.join(".state")).unwrap();
+        d
+    }
+
+    fn seed_record(d: &Path) -> PathBuf {
+        let record = d.join(".state").join("owner-words.jsonl");
+        let lines = [
+            json!({"id": "aaaa1111-0000-4000-8000-000000000001", "seat": "seat-a", "session": "s-1", "text": "keep the heron ledger whole"}),
+            json!({"id": "aaaa2222-0000-4000-8000-000000000002", "seat": "seat-b", "session": "s-2", "text": "ship on friday"}),
+            json!({"id": "bbbb3333-0000-4000-8000-000000000003", "session": "s-bound", "text": "never restart a seat by hand"}),
+            json!({"id": "cccc4444-0000-4000-8000-000000000004", "seat": "seat-a", "text": "   "}),
+        ];
+        let body: String = lines.iter().map(|l| l.to_string() + "\n").collect();
+        fs::write(&record, body).unwrap();
+        record
+    }
+
+    fn act_lines(record: &Path) -> Vec<Value> {
+        let acts = fleetd_infra::ownerwords::acts_path(record);
+        match fs::read_to_string(&acts) {
+            Ok(s) => s.lines().filter(|l| !l.is_empty()).map(|l| serde_json::from_str::<Value>(l).unwrap()).collect(),
+            Err(_) => Vec::new(),
+        }
+    }
+
+    #[test]
+    fn a_relay_of_an_owner_record_row_writes_one_act_line_and_a_replay_writes_none() {
+        let d = dir("relay");
+        let record = seed_record(&d);
+        let first = relay(&record, "aaaa1111", "seat-c", "seat-a", "0123456789ab").expect("relay recorded");
+        assert_eq!(first["status"], json!("recorded"));
+        let rid = relay_id("aaaa1111-0000-4000-8000-000000000001", "seat-c");
+        assert_eq!(first["id"], json!(rid));
+        let lines = act_lines(&record);
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert_eq!(lines[0]["act"], json!("relay"));
+        assert_eq!(lines[0]["id"], json!(rid));
+        assert_eq!(lines[0]["source_id"], json!("aaaa1111-0000-4000-8000-000000000001"));
+        assert_eq!(lines[0]["recipient"], json!("seat-c"));
+        assert_eq!(lines[0]["by"], json!("seat-a"));
+        assert_eq!(lines[0]["relay_row_id"], json!("0123456789ab"));
+        let again = relay(&record, "aaaa1111", "seat-c", "seat-a", "0123456789ab").expect("replay answers");
+        assert_eq!(again["status"], json!("replayed"));
+        assert_eq!(act_lines(&record).len(), 1, "a replay writes no second row");
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_relay_refuses_unknown_ambiguous_recursive_withdrawn_unowned_and_empty_rows() {
+        let d = dir("refuse");
+        let record = seed_record(&d);
+        let err = |word: &str, sender: &str| relay(&record, word, "seat-c", sender, "0123456789ab").unwrap_err();
+        assert!(err("dddd9999", "seat-a").contains("0 rows of the record have an id starting"), "{}", err("dddd9999", "seat-a"));
+        assert!(err("aaaa", "seat-a").contains("2 rows of the record have an id starting"), "{}", err("aaaa", "seat-a"));
+        assert!(err("rel-abc123", "seat-a").contains("recursive relay"), "{}", err("rel-abc123", "seat-a"));
+        assert!(err("aaaa2222", "seat-a").contains("not authorized to relay owner record"), "{}", err("aaaa2222", "seat-a"));
+        assert!(err("cccc4444", "seat-a").contains("missing or empty"), "{}", err("cccc4444", "seat-a"));
+        assert!(act_lines(&record).is_empty(), "a refused relay writes nothing");
+
+        // Withdrawn: the sidecar stands until restored.
+        let withdrawn = fleetd_infra::ownerwords::withdrawn_path(&record);
+        fs::write(&withdrawn, format!("{}\n", json!({"id": "aaaa1111-0000-4000-8000-000000000001", "act": "withdraw", "by": "owner", "at": "2026-12-17T00:00:00Z"}))).unwrap();
+        assert!(err("aaaa1111", "seat-a").contains("is withdrawn"), "{}", err("aaaa1111", "seat-a"));
+        fs::write(&withdrawn, format!("{}\n{}\n", json!({"id": "aaaa1111-0000-4000-8000-000000000001", "act": "withdraw"}), json!({"id": "aaaa1111-0000-4000-8000-000000000001", "act": "restore"}))).unwrap();
+        assert_eq!(relay(&record, "aaaa1111", "seat-c", "seat-a", "0123456789ab").unwrap()["status"], json!("recorded"));
+        // A corrupt sidecar fails closed.
+        fs::write(&withdrawn, "{not json\n").unwrap();
+        assert!(err("aaaa2222", "seat-b").contains("withdrawal sidecar"), "{}", err("aaaa2222", "seat-b"));
+        assert_eq!(act_lines(&record).len(), 1, "no relay lands under a corrupt sidecar");
+        fs::remove_file(&withdrawn).unwrap();
+
+        // A row with no seat of its own is owned by the seat its session is bound to in the directives file.
+        let acts = fleetd_infra::ownerwords::acts_path(&record);
+        let mut f = OpenOptions::new().append(true).open(&acts).unwrap();
+        use std::io::Write as _;
+        writeln!(f, "{}", json!({"act": "bind", "at": "2026-12-17T00:00:00Z", "seat": "seat-b", "session": "s-bound"})).unwrap();
+        drop(f);
+        assert_eq!(relay(&record, "bbbb3333", "seat-c", "seat-b", "0123456789ab").unwrap()["status"], json!("recorded"));
+        assert!(err("bbbb3333", "seat-a").contains("not authorized"), "{}", err("bbbb3333", "seat-a"));
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn relay_from_committed_row_relays_to_dm_or_each_addressee_once() {
+        let d = dir("row");
+        let record = seed_record(&d);
+        let dm_row = serde_json::json!({"id": "0123456789ab", "from": "seat-a", "dm": "seat-c", "relay_owner": "aaaa1111"}).as_object().unwrap().clone();
+        let dm = relay_from_committed_row(&record, &dm_row);
+        assert_eq!(dm.len(), 1, "{dm:?}");
+        assert_eq!(dm[0].as_ref().unwrap()["status"], json!("recorded"));
+        let again = relay_from_committed_row(&record, &dm_row);
+        assert_eq!(again[0].as_ref().unwrap()["status"], json!("replayed"));
+        let room_row = serde_json::json!({"id": "0123456789ac", "from": "seat-a",
+            "addressees": [{"canonical": "seat-c"}, {"canonical": "seat-d"}, {"canonical": "seat-c"}],
+            "relay_owner": "aaaa1111"}).as_object().unwrap().clone();
+        let room = relay_from_committed_row(&record, &room_row);
+        assert_eq!(room.len(), 2, "each addressee once: {room:?}");
+        assert!(room.iter().all(|r| r.is_ok()), "{room:?}");
+        assert_eq!(room[0].as_ref().unwrap()["status"], json!("replayed"), "seat-c was relayed by the dm row: {room:?}");
+        assert_eq!(room[1].as_ref().unwrap()["status"], json!("recorded"), "{room:?}");
+        assert_eq!(act_lines(&record).len(), 2, "seat-c replayed, seat-d recorded");
+        let _ = fs::remove_dir_all(&d);
+    }
+}

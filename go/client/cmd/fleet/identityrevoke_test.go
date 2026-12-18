@@ -1,8 +1,5 @@
 package main
 
-// `fleetc identity-revoke` is one-way: a revoked key never comes back (fleetd/seatauth.py revoke). A builder ran it as a
-// probe on 11-13 believing a dry-run existed, and it revoked a live seat's identity (task/12079). The verb now refuses a
-// bare call and takes --dry-run, which names the identity and key it would end and writes nothing.
 
 import (
 	"os"

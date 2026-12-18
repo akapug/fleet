@@ -1,6 +1,3 @@
-//! The read door: `fleet q` (gen3 kernel.py `q`/`_q`/`serve`), `fleet jobs` (gen3 fleetd/jobsread.py) and `fleet heal`.
-//! Readers never take a lock the clock holds across a job: they read the book, and a projection waits only for a run of
-//! its own job in flight, at most `bones.q_wait_s` (past it rc 4 and nothing read, as gen3's lock wait answers).
 
 use crate::clock::{hold, Cost, Outcome, Shared};
 use crate::kernel::{clock_hm, secs, Held, Kernel, State};
@@ -103,8 +100,6 @@ pub fn cli(
     }
 }
 
-/// `fleet heal judge LOOP EPISODE false|right --why TEXT` (gen3 `fleetd/seats/ops.py` `heal_verb` +
-/// `fleetd/bones/loops.py` `serve_judge`): writes one `judged` row to `<global>/.state/loop-outcomes.jsonl`.
 fn heal_verb(loops: &Loops, args: &[String], words: &[String], by: Option<&str>) -> CliAnswer {
     let (lines, rc) = crate::loops::serve_judge(
         loops.global(),
@@ -145,8 +140,6 @@ fn q(
     }
 }
 
-/// `fleet q loops [--episodes]`: the ratings the loop tails folded, never under the clock book's lock; gen3's refusal while
-/// self-healing is not mounted.
 fn loops_section(
     shared: &Shared,
     regs: &[Registration],
@@ -174,9 +167,6 @@ fn loops_lines(shared: &Shared, regs: &[Registration], loops: &Loops, args: &[St
     loops.query(&values, Some(&ticks), regs, args, secs(SystemTime::now()))
 }
 
-/// `fleet q heal [--all] [--top N]` (gen3 heal.py `query`): the projection the heal tails folded, the kernel's open heal
-/// obligations, the not-measurable record gen3 keeps, then the loops' own readout; gen3's refusal while self-healing is not
-/// mounted, and its exception line (rc 1) for a `--top` that is not a number.
 fn heal_section(
     shared: &Shared,
     kernel: &Kernel,
@@ -327,8 +317,6 @@ fn subscriptions(shared: &Shared) -> Vec<String> {
         let reads: Vec<&String> = j
             .inputs
             .iter()
-            // A ledger subscription reads whatever it is mounted on: gen3's retro-complete-open read its tail's projection,
-            // gen5's reads the ledger file itself.
             .filter(|i| i.starts_with("job:") || i.starts_with("event:") || j.kind == "kernel-subscription")
             .collect();
         if j.mounted && !reads.is_empty() {
@@ -349,7 +337,6 @@ fn subscriptions(shared: &Shared) -> Vec<String> {
     out
 }
 
-/// gen3 kernel.py `Obligation.line`: one obligation as `fleet q obligations` and `fleet q heal` print it.
 fn obligation_line(id: &str, h: &Held, now: SystemTime) -> String {
     let when = match (h.state, h.deadline.duration_since(now)) {
         (State::Open, Ok(left)) => format!("due in {}m", left.as_secs() / 60),
@@ -566,10 +553,6 @@ fn clock(shared: &Shared, args: &[String]) -> Vec<String> {
                 millis
             ));
         }
-        // ACT (a) (meta 9ceb9f9b): the pass counter only sees the clock thread, and the burst rate lives in threads
-        // it never counted and in the children the front reaps. Two lines off the same clock: the live threads ranked
-        // by name (a /proc/self/task scan at query time, each thread's cumulative rchar summed by comm), and the
-        // reaped children by program (the parent's own rchar delta across each reap, so "about").
         let mut threads: BTreeMap<String, u64> = BTreeMap::new();
         if let Ok(tasks) = std::fs::read_dir("/proc/self/task") {
             for task in tasks.flatten() {
@@ -604,18 +587,18 @@ fn clock(shared: &Shared, args: &[String]) -> Vec<String> {
             out.push("passes: reaped children by program: none yet".into());
         } else {
             let mut kids = kids;
-            kids.sort_by_key(|(_, _, reaps, read)| std::cmp::Reverse((read.unwrap_or(0), *reaps)));
-            // Every child row, not five (meta 2:10am / codex 63cd109f): ssh and orca must not vanish in the difference.
+            kids.sort_by_key(|(_, _, reaps, read, _)| std::cmp::Reverse((*read, *reaps)));
             let rows = kids.iter()
-                .map(|(prog, sub, reaps, read)| {
+                .map(|(prog, sub, reaps, read, write)| {
                     let name = if sub.is_empty() { prog.clone() } else { format!("{prog}:{sub}") };
-                    match read {
-                        Some(read) => format!("{name} x{reaps} ~{}", bytes(Some(*read))),
-                        None => format!("{name} x{reaps}"),
-                    }
+                    let amount = |n: Option<u64>| match n {
+                        Some(_) => format!("~{}", bytes(n)),
+                        None => bytes(None),
+                    };
+                    format!("{name} x{reaps} {} write {}", amount(*read), amount(*write))
                 })
                 .collect::<Vec<_>>().join(", ");
-            out.push(format!("passes: reaped children by program (reaps; bytes about, the parent's io delta across each reap; a git caller names its subcommand): {rows}"));
+            out.push(format!("passes: reaped children by program (reaps; approximate read/write bytes from child rchar/wchar before reap; a git caller names its subcommand): {rows}"));
         }
     }
     out
@@ -643,7 +626,6 @@ fn schedule(shared: &Shared, r: &Registration) -> String {
     }
 }
 
-/// gen3 `loaded_units`: one `systemctl --user list-units` read, bounded; each unit's state, or why none was read.
 fn loaded_units(timeout: Duration) -> Result<BTreeMap<String, String>, String> {
     let mut cmd = std::process::Command::new("systemctl");
     cmd.args(["--user", "list-units", "--type=timer,service", "--all", "--plain", "--no-legend", "--no-pager"]);
@@ -673,21 +655,65 @@ fn loaded_units(timeout: Duration) -> Result<BTreeMap<String, String>, String> {
     Ok(units)
 }
 
-/// Each mounted remedy's state as `fleet jobs` says it: its newest breach that ran it, or never run.
-fn remedies(kernel: &Kernel) -> BTreeMap<String, String> {
+/// Each mounted remedy's state as `fleet jobs` says it: its newest breach that ran it (merging durable
+/// `bones-outcomes.jsonl` outcomes across handovers with live in-memory `kernel.held`), or never run.
+fn remedies(kernel: &Kernel) -> BTreeMap<String, (f64, String)> {
+    let mut newest: BTreeMap<String, (f64, String, Option<String>)> = kernel.latest_remedy_outcomes();
     let held = hold(&kernel.held);
-    let mut out = BTreeMap::new();
-    let mut newest: BTreeMap<&str, (SystemTime, &str, &crate::kernel::Held)> = BTreeMap::new();
     for (id, h) in held.iter().filter(|(_, h)| h.state == State::Breached) {
-        let at = h.closed_at.unwrap_or(SystemTime::UNIX_EPOCH);
+        let at = secs(h.closed_at.unwrap_or(SystemTime::UNIX_EPOCH));
         if newest.get(h.remedy.as_str()).is_none_or(|n| at >= n.0) {
-            newest.insert(h.remedy.as_str(), (at, id.as_str(), h));
+            newest.insert(h.remedy.clone(), (at, id.clone(), h.result.clone()));
         }
     }
-    for (name, (at, id, h)) in newest {
-        out.insert(name.to_string(), format!("last {} {id} -> {}", clock_hm(Some(secs(at))), h.result.as_deref().unwrap_or("?")));
+    let mut out = BTreeMap::new();
+    for (name, (at, id, result)) in newest {
+        let text = format!("last {} {id} -> {}", clock_hm(Some(at)), result.as_deref().unwrap_or("?"));
+        out.insert(name, (at, text));
     }
     out
+}
+
+/// Enabling boolean setting key for known watches/passes/subs/remedies, with its shipped default.
+fn watch_enabled_setting(job_name: &str) -> Option<(&'static str, bool)> {
+    match job_name {
+        "pass:incidents" => Some(("incidents.enabled", true)),
+        "pass:gc" => Some(("gcloop.enabled", true)),
+        "pass:tierguard" => Some(("tierguard.enabled", true)),
+        "kernel:tick:leftovers" => Some(("bones.leftovers.enabled", true)),
+        "kernel:tick:proxyfork" => Some(("bones.proxyfork.enabled", true)),
+        "kernel:tail:said-done" | "kernel:sub:said-done-due" => Some(("saiddone.enabled", true)),
+        "kernel:tick:lane-slots" | "kernel:sub:lane-slot-empty" => Some(("bones.laneslots.enabled", true)),
+        "kernel:sub:outbound-watch" | "kernel:remedy:outbound-dm" => Some(("bones.outbound.enabled", true)),
+        "kernel:tick:seat-health" | "kernel:sub:seat-health-page" => Some(("bones.seathealth.enabled", true)),
+        "kernel:tick:idle-seat" | "kernel:sub:idle-seat-wake" => Some(("bones.idleseat.enabled", true)),
+        "kernel:tick:sensors" | "kernel:sub:sensor-disagree" => Some(("sensors.enabled", true)),
+        "kernel:tick:helper-pool" | "kernel:remedy:helper-pool-release" => Some(("helperpool.enabled", true)),
+        "kernel:sub:unearned" | "kernel:sub:drift-bar" => Some(("heal.enabled", true)),
+        "kernel:tick:desktop-wake" => Some(("bones.desktop_wake.enabled", true)),
+        "kernel:tick:stalled-lanes" => Some(("bones.stalled_lanes.enabled", false)),
+        "kernel:sub:keeper-lag" => Some(("bones.keeper_lag.enabled", true)),
+        "kernel:tick:pressure-memory" => Some(("bones.pressure.enabled", true)),
+        "kernel:tick:obligation-digest" => Some(("actuators.recovery.enabled", true)),
+        "release_follow" => Some(("release.follow.enabled", true)),
+        "export_follow" => Some(("export.follow_enabled", false)),
+        _ => None,
+    }
+}
+
+fn setting_disables_interval(shared: &Shared, key: Option<&str>) -> bool {
+    let Some(k) = key.filter(|s| !s.is_empty() && !s.starts_with('(') && !s.starts_with("LITERAL")) else {
+        return false;
+    };
+    let Some(v) = shared.settings.values.get(k) else {
+        return false;
+    };
+    match v {
+        Value::Bool(false) => true,
+        Value::Number(n) => n.as_f64().is_some_and(|x| x <= 0.0),
+        Value::String(s) => matches!(s.trim().to_ascii_lowercase().as_str(), "" | "0" | "off" | "never" | "false" | "disabled"),
+        _ => false,
+    }
 }
 
 fn jobs(shared: &Shared, kernel: &Kernel, regs: &[Registration], args: &[String]) -> CliAnswer {
@@ -716,16 +742,22 @@ fn jobs(shared: &Shared, kernel: &Kernel, regs: &[Registration], args: &[String]
     for r in regs {
         let j = book.jobs.get(&r.id);
         let duty = r.duty().map_or("unowned".into(), |d| format!("duty {d}"));
-        let (schedule, state) = if r.is_unit_timer() {
+        let setting_key = r.schedule_setting.as_ref().or(r.interval_setting.as_ref());
+        let (schedule, state, mounted, runs, inputs_count, mounted_at_s, due_at_s, period_s, last_at_s) = if r.is_unit_timer() {
             let unit = r.unit.clone().unwrap_or_default();
             let state = match &units {
                 Ok(u) => u.get(&unit).cloned().unwrap_or_else(|| "not-loaded".into()),
                 Err(_) => "unknown".into(),
             };
-            (schedule(shared, r), state)
+            let is_loaded = state != "not-loaded" && state != "unknown";
+            (schedule(shared, r), state, is_loaded, 0u64, 0usize, None, None, None, None)
         } else if let Some(name) = r.id.strip_prefix("timer:kernel:remedy:").filter(|n| kernel.has_remedy(n)) {
             // A remedy is mounted on the kernel, never as a clock job: it runs when an obligation naming it breaches.
-            ("on breach".to_string(), ran.get(name).cloned().unwrap_or_else(|| "never run".into()))
+            let (st, runs, last_at) = match ran.get(name) {
+                Some((at, text)) => (text.clone(), 1u64, Some(*at)),
+                None => ("never run".into(), 0u64, None),
+            };
+            ("on breach".to_string(), st, true, runs, 0usize, None, None, None, last_at)
         } else {
             let mounted = j.is_some_and(|j| j.mounted);
             let schedule = match j {
@@ -741,10 +773,50 @@ fn jobs(shared: &Shared, kernel: &Kernel, regs: &[Registration], args: &[String]
                 Some(j) if !j.mounted => j.unbuilt().text(),
                 _ => "never run".into(),
             };
-            (schedule, state)
+            (
+                schedule,
+                state,
+                mounted,
+                j.map_or(0, |j| j.runs),
+                j.map_or(0, |j| j.inputs.len()),
+                j.and_then(|j| j.mounted_at.map(secs)),
+                j.and_then(|j| j.due.map(secs)),
+                j.and_then(|j| j.period.map(|d| d.as_secs_f64())),
+                j.and_then(|j| j.last.as_ref().map(|r| secs(r.at))),
+            )
         };
-        let command = r.gen3_source.as_deref().or(r.unit.as_deref()).unwrap_or("");
-        rows.push(json!({"job": r.name(), "kind": r.kind, "unit": r.unit, "schedule": schedule, "setting": r.schedule_setting.as_ref().or(r.interval_setting.as_ref()), "body": duty, "state": state, "command": command}));
+        let now_s = secs(SystemTime::now());
+        let (enabled_setting, enabled) = match watch_enabled_setting(r.name()) {
+            Some((k, default_on)) => {
+                let on = fleetd_infra::settings_until::over(&shared.settings.values, k, now_s)
+                    .and_then(Value::as_bool)
+                    .unwrap_or(default_on);
+                (Some(k), Some(on))
+            }
+            None => (None, None),
+        };
+        let interval_disabled = setting_disables_interval(shared, setting_key.map(String::as_str));
+        let command = r.prior_source.as_deref().or(r.unit.as_deref()).unwrap_or("");
+        rows.push(json!({
+            "job": r.name(),
+            "kind": r.kind,
+            "unit": r.unit,
+            "schedule": schedule,
+            "setting": setting_key,
+            "body": duty,
+            "state": state,
+            "command": command,
+            "mounted": mounted,
+            "runs": runs,
+            "inputs_count": inputs_count,
+            "mounted_at_s": mounted_at_s,
+            "due_at_s": due_at_s,
+            "period_s": period_s,
+            "last_at_s": last_at_s,
+            "enabled_setting": enabled_setting,
+            "enabled": enabled,
+            "interval_disabled": interval_disabled,
+        }));
     }
     let err = units.as_ref().err().cloned();
     if rest.iter().any(|a| a == "--json") {
@@ -782,7 +854,6 @@ fn jobs(shared: &Shared, kernel: &Kernel, regs: &[Registration], args: &[String]
     }
 }
 
-/// Lexical absolute path without following symlinks (gen3 `os.path.abspath`).
 fn abs_no_follow(path: &Path) -> PathBuf {
     let joined = if path.is_absolute() {
         path.to_path_buf()
@@ -835,8 +906,6 @@ fn walk_unclassified(root: &Path, known: &BTreeSet<PathBuf>) -> Vec<String> {
             };
             let path = entry.path();
             if ft.is_symlink() {
-                // Gen3 `planningverbs.py:68`: prune symlinked directories, never descend;
-                // a symlink to a non-directory stays in the file listing unless known.
                 if std::fs::metadata(&path).is_ok_and(|m| m.is_dir()) {
                     continue;
                 }
@@ -857,8 +926,6 @@ fn walk_unclassified(root: &Path, known: &BTreeSet<PathBuf>) -> Vec<String> {
     found
 }
 
-/// `fab projections` inventory (gen3 `fleetd/planningverbs.py:43-73`): every mounted projection,
-/// every registered kernel input source, and unclassified files under the composed globals.
 pub(crate) fn projections_inventory(shared: &Shared, fleet_global: &Path, fab_global: &Path) -> Value {
     let (rows, known) = {
         let book = hold(&shared.book);

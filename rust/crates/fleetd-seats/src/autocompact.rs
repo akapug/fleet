@@ -1,19 +1,3 @@
-//! `fleet seat autocompact --dry-run [--seat S] [--threshold N] [--once] [--quiet] [--json]` (duty 2): the read-only context
-//! gauge, ported from gen3's `fleetd/seats/autocompact.py` `Autocompact.serve`/`read`/`window` over `transcripts.py`
-//! `Transcripts.binding`/`read` (its Rust arm: fleet-rebuild a760f49072 `rust/crates/fleetd-bin/src/cli_autocompact.rs`).
-//!
-//! The gauge reads through the actuator's own readers, so `--dry-run` reports exactly what the fold would compute (gen3
-//! litany #28): the transcript tail's context through [`foldresume::context_reading`], the window through
-//! [`foldresume::context_window`] (the live process's resolved window, the record's for this session,
-//! `seat.model_windows`, `seatconfig.auto_compact_window`). The live process's window reader, [`process_window`], is the
-//! one the fold's window rule asks too (`FoldVerbs::process_window`). A gauge is not a second compaction writer: nothing
-//! is typed, written or pruned, and a non-`--dry-run` call is refused naming where a seat's compaction point is set (its
-//! family's `seat.env` word `CLAUDE_CODE_AUTO_COMPACT_WINDOW`). The threshold it prints against is
-//! `seats.compact_threshold_pct`.
-//!
-//! Divergence from gen3, named: gen3's Rust arm deferred a remote-node seat and a cv-ported vendor seat to its Python verb.
-//! Gen5 ships no Python, so the row answers what Python's `Transcripts.read` answers for a node (`the node's transcript
-//! content is not bound here`) and, for a ported family, names the adapter gen5 does not carry; neither is guessed.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::os::unix::fs::MetadataExt;
@@ -56,8 +40,6 @@ fn percent(raw: &str) -> Option<f64> {
     raw.trim().parse::<f64>().ok().filter(|v| v.is_finite() && *v > 0.0)
 }
 
-/// autocompact.py `serve`'s argv law: gen3's verb parse, no positionals, a valid `--seat`, `--dry-run` required, and a
-/// `--threshold` that reads as a positive finite percent. A refusal is the answer.
 pub fn ask(rest: &[String]) -> Result<Ask, CliAnswer> {
     let flags = match fleetd_infra::argv::verb_parse(rest, &["--seat", "--threshold"], &["--once", "--dry-run", "--quiet", "--json"]) {
         Ok((words, flags)) if words.is_empty() => flags,
@@ -288,10 +270,9 @@ fn window_words(env: &BTreeMap<String, String>) -> BTreeMap<String, String> {
 }
 
 /// The window words the harness RESOLVED, read off its newest live direct child that carries one, else none
-/// (autocompact.py `_child_window_env`). A child's environ is the harness's own environment at that child's spawn, after
-/// every settings `env` entry was laid over the launch words, so it is the window the harness runs at (11-24: a lead
-/// launched with 400000 whose home renders 1000000 carried 1000000 in every later child). A child whose starttime moved
-/// while it was read is skipped.
+/// (autocompact.py `_child_window_env`). A child's environ is the harness's own environment at that child's spawn,
+/// after every settings `env` entry was laid over the launch words, so it is the window the harness runs at. A
+/// child whose starttime moved while it was read is skipped.
 fn child_window_env(proc: &RealProc, pid: i32) -> BTreeMap<String, String> {
     let Ok(tasks) = std::fs::read_dir(proc.root.join(pid.to_string()).join("task")) else { return BTreeMap::new() };
     let mut kids = BTreeSet::new();

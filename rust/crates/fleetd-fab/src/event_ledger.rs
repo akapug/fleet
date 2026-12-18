@@ -1,8 +1,3 @@
-//! Safe JSONL event ledger mutation contract (`fabd/eventledger.py`).
-//!
-//! Gen3 source: `fabd/eventledger.py` at `4eb323f0e9` (394 lines).
-//! Retains sibling `LockGuard`, planted-symlink refusal below `fab_home`'s parent, private 0600
-//! regular files, fsynced append + new-file parent-dir fsync, and torn-tail/short-write recovery.
 
 use std::fs::{self, File, OpenOptions};
 use std::io::Write;
@@ -41,8 +36,6 @@ fn lex_abs(path: &Path) -> PathBuf {
 
 fn is_proper_under(path: &Path, root: &Path) -> bool { path != root && path.starts_with(root) }
 
-/// Boundary above which platform symlinks (e.g. `/var -> /private/var`) are trusted and at/below
-/// which any symlink is a planted link (`fabd/eventledger.py:_trusted_root`).
 pub fn trusted_root(path: &Path, fab_home: Option<&Path>) -> Option<PathBuf> {
     let root = lex_abs(fab_home?).parent()?.to_path_buf();
     let abs = lex_abs(path);
@@ -169,8 +162,6 @@ pub fn append_unlocked_checked(path: &Path, row: &Value, opts: AppendOptions, fa
 fn append_checked_inner(path: &Path, row: &Value, opts: AppendOptions, fab_home: Option<&Path>) -> Result<(), String> {
     let abs = prepare_ledger(path, true, fab_home)?;
     let lock_path = PathBuf::from(format!("{}.lock", abs.display()));
-    // gen3 `locked()` polls flock for up to DEFAULT_LOCK_WAIT_S (30 s) before yielding False;
-    // a single try would refuse every append that merely overlaps a peer's write.
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs_f64(DEFAULT_LOCK_WAIT_S); // duration-secs-f64-allow: compile-time constant DEFAULT_LOCK_WAIT_S
     let _guard = LockGuard::exclusive_until(&lock_path, deadline, std::time::Duration::from_millis(10))
         .map_err(|e| format!("lock busy or unavailable: {e}"))?;

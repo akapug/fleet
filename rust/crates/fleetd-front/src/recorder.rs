@@ -1,29 +1,3 @@
-//! The front recorder (gen3 fleetd/frontrecord.py): every call the served front answers, written off the path as one JSON
-//! line of the hour's corpus, and the canary receipt the replay's per-estate counter reads (go/replay counter.go).
-//!
-//! WHERE (gen3 compose.py from_settings, product_homes): the hour files are `<fleet global>/.state/frontrecord/<YYYYMMDDTHH>.jsonl`,
-//! each opened with a header line ({"header": {v, home, anchor, state_root, started, first_seq}}); the receipt is
-//! `<fleet global>/artifacts/fleet/gen5-record/canary.json`. The fleet global is the routed estate's `<home>/_global`; a
-//! front on an explicit root that names no estate keeps both under its own global dir.
-//!
-//! WHAT A RECORD HOLDS (gen3's metadata-only default): seq, at, op, the caller's principal and seat ids, each request
-//! member's name and encoded size, write/waits/deferred/joined (a try that joined an attempt already in the memo), a
-//! `cli.run` call's ledger verb (its first word, only when a CLI ledger row holds the words), the answer's size, sha256,
-//! normalized sha256 and ok. A member's
-//! value or the decoded answer only for the pairs `fleetd.front_record_allow` names; a signature never. A call whose op,
-//! verb, member names or string values look like a credential is written as op and the reason only. A full queue drops
-//! the call, counts it, and the writer puts a gap line ({"seq", "at", "gap": n, "why"}) where it was.
-//!
-//! TOUCHED (gen3 behaviour not yet ported, named, never faked): gen3 names each file a call wrote with its digest, from
-//! its write helpers and an audit hook. Gen5's duties report no writes to a per-call capture yet, so every record says
-//! `"touched": null` with `touched_why`: unmeasured, never "touched nothing" (an empty list would replay as identical).
-//!
-//! NEVER IN THE WAY: `offer` runs after the answer left (one lock, two bounds, a push); hashing, redaction and the disk are the
-//! writer thread's. THE CANARY: every SETTINGS_S the writer reads its settings again and, while on, rewrites the receipt
-//! from enabled, observed evidence only (gen3 `_canary`): enabled seconds, calls written, errors on the call's path, carried
-//! across restarts; an error starts the window again. The cap is `fleetd.front_record_canary_bytes` until
-//! `fleetd.front_record_full_day` is on, then `fleetd.front_record_day_bytes`; past it the oldest hour goes first, and an hour
-//! that alone passes it stops being written until the next. A cap of 0 records nothing (the rollback).
 
 use crate::settings::{until_view, SETTINGS_FILE};
 use fleetd_infra::crypto::sha256_hex;
@@ -48,10 +22,8 @@ pub const FULL_DAY_KEY: &str = "fleetd.front_record_full_day";
 pub const CANARY_CALLS_KEY: &str = "fleetd.front_record_canary_min_calls";
 pub const ALLOW_KEY: &str = "fleetd.front_record_allow";
 pub const PACK_KEY: &str = "fleetd.front_record_pack";
-/// The receipt under the fleet global dir (gen3 CANARY_RECEIPT), and the clean run it needs.
-pub const CANARY_RECEIPT: &str = "artifacts/fleet/gen5-record/canary.json";
+pub const CANARY_RECEIPT: &str = "artifacts/fleet/runtime-record/canary.json";
 pub const CANARY_S: f64 = 24.0 * 3600.0;
-/// Gen3's floor when the setting reads nothing (CANARY_CALLS).
 const CANARY_CALLS: u64 = 10000;
 /// The receipt's shape; one of another version is not read as evidence.
 pub const CANARY_VERSION: u64 = 2;
@@ -64,18 +36,14 @@ pub const QUEUE_BYTES: usize = 64 << 20;
 pub const SETTINGS_S: Duration = Duration::from_secs(5);
 /// The journal's folder under the fleet global dir.
 pub const FOLDER: &str = ".state/frontrecord";
-/// The mark in the record folder naming the canary window this recorder began (`canary`), and who wrote it. In the record
-/// folder, not beside the receipt: the receipt's own folder holds what gen3's holds. It is outside the day cap, which budgets
-/// the hour journals and their pack sidecars only (divergence frontrecord-cap-holds-hour-files-and-sidecars).
+/// The mark in the record folder naming the canary window this recorder began (`canary`), and who wrote it.
 const PRODUCER_MARK: &str = "canary-producer.json";
-const PRODUCER: &str = "gen5 fleetd-front";
+const PRODUCER: &str = "current fleetd-front";
 /// What a record says of the files its call wrote (the declared divergence above).
 const TOUCHED_WHY: &str = "fleet duties do not report per-call file writes: the files this call wrote are unmeasured";
-/// What an hour's pack index says (gen3 _pack): off by default; gen5 has no state packer to run when it is on.
 const PACK_OFF: &str = "fleetd.front_record_pack is off: the pack copies the store and the chat rooms whole, and waits on an allowlist of its own";
 const PACK_NONE: &str = "fleetd-front does not ship a state packer in fleet 0.1";
 
-/// Ops recorded as op and reason only (gen3 REDACT_OPS).
 const REDACT_OPS: [(&str, &str); 11] = [
     (fleetd_seats::identity::store::SCOPE_ISSUE, "enrolls a scope's keys"),
     (fleetd_seats::identity::store::SCOPE_RETIRE, "retires a scope's keys"),
@@ -89,9 +57,7 @@ const REDACT_OPS: [(&str, &str); 11] = [
     ("meld.signer", "reads the agreement signer"),
     ("meld.agreement", "signs with the agreement key"),
 ];
-/// A request member never written: the replay signs again with fixture keys (gen3 STRIP).
 const STRIP: &str = "sig";
-/// Members whose value is the server's own moment or process: compared as their name (gen3 NORMAL_KEYS).
 const NORMAL_KEYS: [&str; 9] = ["ts", "at", "sig", "sign_hex", "server_time_ms", "instance_id", "pid", "age_s", "pane"];
 const VERB_MEMBERS: [&str; 3] = ["verb", "words", "args"];
 const VERB_WORDS: usize = 3;
@@ -105,7 +71,6 @@ struct Patterns {
     clock: Regex,
 }
 
-/// Gen3's fixed patterns (none uses lookaround; SECRET_NAME's `auth(?!or(?!iz)|ent)` is `auth_hit`).
 fn patterns() -> &'static Patterns {
     static P: OnceLock<Patterns> = OnceLock::new();
     P.get_or_init(|| {
@@ -137,7 +102,6 @@ fn secret_name(name: &str) -> bool {
     patterns().name.is_match(name) || auth_hit(name)
 }
 
-/// Every (member name, string value) under a decoded JSON value (gen3 _members); returns true if nesting exceeded 64.
 fn members<'a>(value: &'a Value, depth: usize, out: &mut Vec<(&'a str, Option<&'a str>)>) -> bool {
     if depth > 64 {
         return true;
@@ -165,7 +129,6 @@ fn members<'a>(value: &'a Value, depth: usize, out: &mut Vec<(&'a str, Option<&'
     false
 }
 
-/// Why this call is recorded as its op only, or None (gen3 `redaction`).
 pub fn redaction(op: Option<&str>, fields: &Map<String, Value>, answer: &Value) -> Option<String> {
     let p = patterns();
     let Some(op) = op else {
@@ -198,11 +161,6 @@ pub fn redaction(op: Option<&str>, fields: &Map<String, Value>, answer: &Value) 
         }
     }
     let request = Value::Object(fields.clone());
-    // `chat.wait`'s `token` member is the wake plane's cursor (gen3 chatread/wake.py `Plane.token`,
-    // "instance:gen"), never a credential: gen3's SECRET_NAME matched it and every chat.wait record of the
-    // 03Z hour was op-and-reason only, invisible to handler-deadline accounting
-    // (lane/gen5-d19-abandoned-withdraw-1205). The exemption is the op's own member name; the value-shape
-    // check below still runs, so a real key-shaped value under it still redacts.
     let wait_cursor = op == "chat.wait";
     for (side, doc) in [("request", &request), ("answer", answer)] {
         let mut found = Vec::new();
@@ -221,8 +179,6 @@ pub fn redaction(op: Option<&str>, fields: &Map<String, Value>, answer: &Value) 
     None
 }
 
-/// A decoded JSON value as a replay compares it (gen3 `normalize`): NORMAL_KEYS' values as their names, the clock in
-/// strings as <time> and <clock>, the fleet home's own path as <home>.
 pub fn normalize(value: &Value, home: &str) -> Value {
     match value {
         Value::Object(map) => Value::Object(
@@ -253,19 +209,16 @@ fn normalize_str(s: &str, home: &str) -> String {
     out
 }
 
-/// Gen3 `_canonical`: sorted keys, no spaces, UTF-8.
 fn canonical(value: &Value) -> Vec<u8> {
     serde_json::to_vec(value).unwrap_or_default()
 }
 
-/// The call's UTC hour, as an hour file is named (gen3 `hour_of`).
 pub fn hour_of(epoch: f64) -> String {
     let secs = epoch.floor() as i64;
     let (y, m, d) = civil_from_days(secs.div_euclid(86400));
     format!("{y:04}{m:02}{d:02}T{:02}", secs.rem_euclid(86400) / 3600)
 }
 
-/// An hour file's name: `\A\d{8}T\d{2}\.jsonl\Z` (gen3 HOUR).
 fn is_hour(name: &str) -> bool {
     let b = name.as_bytes();
     b.len() == 17
@@ -275,7 +228,6 @@ fn is_hour(name: &str) -> bool {
         && &b[11..] == b".jsonl"
 }
 
-/// The folder touched paths are named from (gen3 `anchor`): the home, or the state root when the home sits inside it.
 fn anchor(home: &str, state_root: &str) -> String {
     if home != state_root && home.starts_with(&format!("{state_root}/")) {
         state_root.to_owned()
@@ -293,7 +245,6 @@ fn round_to(x: f64, places: i32) -> f64 {
     (x * scale).round() / scale
 }
 
-/// Gen3's catalog entry for a key (fleetd/defaults.d), as gen5's shipped copy holds it.
 fn catalog_entry(key: &str) -> Option<&'static Value> {
     static CATALOG: OnceLock<Value> = OnceLock::new();
     CATALOG
@@ -330,10 +281,7 @@ struct Knobs {
 }
 
 impl Knobs {
-    /// The recorder's settings, failing CLOSED: an override file that exists and does not read as a JSON object, or a
-    /// recorder key whose override the catalog's law refuses, is a cap of 0, so nothing is recorded until they read again.
-    /// No file at all is the shipped defaults. (Gen3 falls back to the shipped default, recording on, in both cases:
-    /// fleetd/settings_products.py _pick_doc; divergence frontrecord-unread-settings-record-nothing.)
+    /// The recorder's settings, failing CLOSED: an override file that exists and does not read as a JSON object, or a recorder key whose override the catalog's law refuses, is a cap of 0, so nothing is recorded until they read again.
     fn read(file: &Path) -> Knobs {
         let off = Knobs { cap: 0, allow: HashSet::new(), min_calls: CANARY_CALLS, pack: false };
         let stored = match read_regular(file) {
@@ -367,7 +315,6 @@ pub struct Paths {
 }
 
 impl Paths {
-    /// The served front's: under the routed estate's `<home>/_global` (gen3 from_settings), else under `global`.
     pub fn for_front(global: &Path, state_root: &Path) -> Paths {
         let (fleet_global, home) = match crate::listen::home_from_global(global) {
             Some(home) => (home.join("_global"), home.to_path_buf()),
@@ -383,48 +330,55 @@ impl Paths {
     }
 }
 
-/// What a thread read while serving one call (task/13906, gate 2's red leg).
-///
-/// `rchar` counts bytes the CALLING THREAD got back from read(2), page-cache hits included; `syscalls` is its
-/// syscr + syscw. Both are deltas around the handler, so a warm process does not report the whole file again.
+/// `rchar` counts bytes the CALLING THREAD got back from read(2), page-cache hits included; `wchar` counts
+/// bytes written. `syscalls` is syscr + syscw.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct CallIo {
     pub rchar: u64,
+    pub wchar: u64,
     pub syscalls: u64,
     /// Whether both snapshots existed. A zero delta is a real reading; an absent snapshot is not, and the writer
     /// leaves the fields out rather than writing a zero that would mean "read nothing" when it means "unmeasured".
     pub filled: bool,
 }
 
-/// One reading of the calling thread's own counters (`/proc/thread-self/io`: rchar, syscr, syscw).
-///
-/// Per THREAD, not per process. `/proc/<pid>/io` and `/proc/self/io` BOTH sum every thread in the process — `self`
-/// resolves to the thread GROUP, not the calling thread — which with ~200 request threads born and dying a minute
-/// would give every record everybody's reads, the very thing this counter exists to avoid. `/proc/thread-self/io`
-/// is the CALLING THREAD's own numbers (task/13906, meta's correction; the tooth in tests/io_per_call.rs proves it:
-/// a second thread reading 5 MB during the call leaves this counter untouched, and the wrong path would show ~5 MB).
-/// A thread that cannot read it (a non-Linux host, a hardened /proc) gets `None` and the record simply carries no
-/// counter — the measurement is absent, never wrong.
+/// One reading of the calling thread's own counters (`/proc/thread-self/io`: rchar, wchar, syscr, syscw).
 pub fn call_io_snapshot() -> Option<CallIo> {
+    thread_io().map(|(io, _)| io)
+}
+
+/// The kernel charges the snapshot read itself after formatting its counters. Start the body
+/// past those bytes so even a duty doing no I/O measures zero. Leave the journal's baseline alone.
+pub(crate) fn body_io_start() -> Option<CallIo> {
+    let (mut io, bytes) = thread_io()?;
+    io.rchar = io.rchar.checked_add(bytes)?;
+    Some(io)
+}
+
+fn thread_io() -> Option<(CallIo, u64)> {
     // fail-open-allow: a counter that does not read is left out of the record, never a zero; /proc/thread-self is a link, which the checked reader does not follow
     let text = std::fs::read_to_string("/proc/thread-self/io").ok()?;
     let mut rchar = None;
+    let mut wchar = None;
     let mut reads = None;
     let mut writes = None;
     for line in text.lines() {
         let (key, value) = line.split_once(':')?;
         match key.trim() {
             "rchar" => rchar = value.trim().parse::<u64>().ok(),
+            "wchar" => wchar = value.trim().parse::<u64>().ok(),
             "syscr" => reads = value.trim().parse::<u64>().ok(),
             "syscw" => writes = value.trim().parse::<u64>().ok(),
             _ => {}
         }
     }
-    Some(CallIo {
+    let io = CallIo {
         rchar: rchar?,
-        syscalls: reads? + writes?,
+        wchar: wchar?,
+        syscalls: reads?.saturating_add(writes?),
         filled: true,
-    })
+    };
+    Some((io, text.len() as u64))
 }
 
 /// `after` minus `before`, never below zero: the counters are monotonic, but a thread that died and had its tid
@@ -435,6 +389,7 @@ impl CallIo {
         match (before, after) {
             (Some(a), Some(b)) => CallIo {
                 rchar: b.rchar.saturating_sub(a.rchar),
+                wchar: b.wchar.saturating_sub(a.wchar),
                 syscalls: b.syscalls.saturating_sub(a.syscalls),
                 filled: true,
             },
@@ -455,13 +410,11 @@ pub struct Offer {
     pub request_bytes: usize,
     pub write: bool,
     pub waits: bool,
-    /// The call staged work its answer's delivery settles (gen3 a hook's `_after`).
     pub deferred: bool,
     /// The try joined an attempt already running or finished in the front's attempts memo (never started a second run).
     pub joined: bool,
     /// The routed CLI verb (`words[0]`) for a `cli.run` call whose verb matched a registered duty.
     pub verb: Option<String>,
-    /// What the handler read while serving this call (task/13906). Absent fields are unmeasured, never zero.
     pub io: Option<CallIo>,
 }
 
@@ -656,15 +609,12 @@ impl Writer {
     }
 
     fn run(mut self) {
-        // Nothing is created here: the folder is made by the first line written (`rotate`), so a recorder that is off
-        // leaves no output (gen3 made the folder at the writer's start; divergence frontrecord-off-creates-nothing).
         self.scan();
         let period = self.shared.period;
         let mut read_at = Instant::now();
         loop {
             let (batch, gap) = {
                 let mut q = self.shared.queue.lock().unwrap_or_else(|e| e.into_inner());
-                // Gen3's wait: a full SETTINGS_S each time, so a tick is at least SETTINGS_S after the last.
                 while q.items.is_empty() && !q.closed && read_at.elapsed() < period {
                     q = self.shared.ready.wait_timeout(q, period).unwrap_or_else(|e| e.into_inner()).0;
                 }
@@ -700,9 +650,6 @@ impl Writer {
         if self.knobs.cap > 0 {
             self.canary(now);
         } else {
-            // Off ends the enabled interval: the next on-tick starts a new one, so time off is never counted as enabled
-            // (gen3 keeps its last tick across off and counts up to two SETTINGS_S of it; divergence
-            // frontrecord-canary-off-time-not-enabled).
             self.canary_last = None;
         }
     }
@@ -711,7 +658,6 @@ impl Writer {
         self.knobs.allow.contains(&format!("{op}:{member}")) || (member != "answer" && self.knobs.allow.contains(&format!("{op}:*")))
     }
 
-    /// One call's record, its members in gen3's order (gen3 `_record`).
     fn record(&self, offer: Offer) -> Vec<(&'static str, PyJson)> {
         let answer: Option<Value> = serde_json::from_slice(&offer.body).ok();
         let op = offer.op.as_deref();
@@ -757,9 +703,6 @@ impl Writer {
             doc.push(("joined", PyJson::Bool(true)));
         }
         doc.push(("answer_bytes", PyJson::int(offer.body.len() as i64)));
-        // Gate 2's per-call reads (task/13906): what the handler's own thread read, and how many syscalls it made.
-        // Left out entirely when unmeasured, so a record without them is "this front could not tell us", never
-        // "this call read nothing".
         if let Some(io) = offer.io.as_ref().filter(|io| io.filled) {
             doc.push(("read_bytes", PyJson::int(io.rchar as i64)));
             doc.push(("syscalls", PyJson::int(io.syscalls as i64)));
@@ -775,7 +718,6 @@ impl Writer {
         doc
     }
 
-    /// Append one line under the next seq (gen3 `_write`): rotated at the hour, held under the cap.
     fn write(&mut self, at: f64, doc: Vec<(&'static str, PyJson)>) {
         let hour = hour_of(at);
         // Off first, then the hour: a recorder that is off opens no hour file and writes no header or pack index.
@@ -887,7 +829,6 @@ impl Writer {
         }
     }
 
-    /// The header line and pack index a new hour opens with (gen3 `_rotate`, `_pack`).
     fn opening(&self, hour: &str) -> (String, String) {
         let paths = &self.shared.paths;
         let header = PyJson::obj([(
@@ -947,13 +888,6 @@ impl Writer {
         self.seq = names.iter().rev().find_map(|name| last_seq(&self.shared.paths.folder.join(name))).unwrap_or(0);
     }
 
-    /// Rewrite the receipt from enabled, observed evidence only (gen3 `_canary`, review hold dbcb662d9c5e).
-    ///
-    /// Three ways gen5's receipt is stricter than gen3's, so a pass is evidence of this recorder alone (divergence
-    /// frontrecord-canary-gen5-evidence-only): `calls` counts call records, never gap lines; a dropped call (each gap's
-    /// count) and a writer failure are errors on the call's path beside gen3's offer and read-back errors; and a receipt
-    /// carries its history on only when this recorder began its window (the producer mark in the record folder names the
-    /// window_start it began), so a receipt another producer wrote (gen3's front on the same home) starts a new window.
     fn canary(&mut self, now: f64) {
         let Some(receipt) = self.shared.paths.receipt.clone() else {
             return;
@@ -1023,7 +957,6 @@ impl Writer {
     }
 }
 
-/// The seq of the last whole record line of an hour file, read from its last 64 KiB (gen3 `_last_seq`).
 fn last_seq(path: &Path) -> Option<u64> {
     let (tail, _) = read_no_follow(path, 1 << 16, true).ok()?;
     tail.split(|b| *b == b'\n')
@@ -1105,7 +1038,6 @@ mod tests {
 
     #[test]
     fn settings_that_do_not_read_record_nothing_and_create_nothing() {
-        // Gen5 fails closed where gen3 falls back to the shipped default (divergence frontrecord-unread-settings-record-nothing).
         for (tag, text) in [("unparsed", "{not json".to_owned()), ("refused", serde_json::json!({DAY_BYTES_KEY: "lots"}).to_string())] {
             let rig = rig(tag, Value::Null);
             fs::write(rig.dir.join(SETTINGS_FILE), &text).unwrap();
@@ -1273,7 +1205,7 @@ mod tests {
 
     #[test]
     fn a_partial_row_still_counts_against_the_cap() {
-        const CHILD: &str = "GEN5_RECORDER_PARTIAL_ROW_CHILD";
+        const CHILD: &str = "CURRENT_RECORDER_PARTIAL_ROW_CHILD";
         if std::env::var_os(CHILD).is_none() {
             // Limit only the child, not the parallel test harness; surface EFBIG instead of SIGXFSZ.
             // Pipe its report so the limit applies to the journal, not an inherited Fab log file.
@@ -1382,7 +1314,6 @@ mod tests {
         assert_eq!(Knobs::read(&rig.paths().settings).cap, 4096);
         fs::write(rig.dir.join(SETTINGS_FILE), full_day().to_string()).unwrap();
         assert_eq!(Knobs::read(&rig.paths().settings).cap, 1 << 20);
-        // Gen3's shipped defaults: the canary's 8 MiB until the full day is on.
         fs::write(rig.dir.join(SETTINGS_FILE), "{}").unwrap();
         assert_eq!(Knobs::read(&rig.paths().settings).cap, 8388608);
     }
@@ -1447,7 +1378,6 @@ mod tests {
         assert_eq!(rec.counts().get("hours_deleted"), Some(&1));
         let total: u64 = fs::read_dir(rig.dir.join("rec")).unwrap().filter_map(|e| e.ok()).filter(|e| e.file_name().to_string_lossy().ends_with(".jsonl")).map(|e| e.metadata().unwrap().len()).sum();
         assert!(total <= 1000000, "{total}");
-        // An old hour whose last 64 KiB hold no record carries no seq on (gen3 _last_seq reads that tail only).
         assert_eq!(rig.lines().iter().filter_map(|l| l["seq"].as_u64()).max(), Some(400));
     }
 
@@ -1474,9 +1404,6 @@ mod tests {
         assert!(redaction(Some("chat.rows"), &with("room", Value::from("r")), &answer).is_none());
     }
 
-    /// `chat.wait`'s `token` member is the wake plane's cursor (gen3 chatread/wake.py `Plane.token`, "instance:gen"),
-    /// never a credential: on gen3 SECRET_NAME matched it and every one of the 03Z hour's 700 chat.wait records was
-    /// recorded as op-and-reason only, invisible to handler-deadline accounting (lane/gen5-d19-abandoned-withdraw-1205).
     #[test]
     fn a_chat_wait_token_is_not_a_credential() {
         let empty = Map::new();

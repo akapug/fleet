@@ -1,36 +1,3 @@
-//! Duty 2's seat-health Tick, its projection and its page, on duty 5's clock: gen3 `fleetd/bones/seathealth.py` `mount`,
-//! the `seat-health` projection `fleet q seat-health` reads, the Tick that feeds it `seat.health` readings, and the
-//! `seat-health-page` subscription and remedy that page a broken seat's rescuer or lead once per episode.
-//!
-//! THE TICK (`timer:kernel:tick:seat-health`) runs at start and then every `bones.seathealth.look_s`. Each pass reads
-//! every registered seat and emits one `seat.health` event per sensor that READ, firing or not; a sensor that did not
-//! read emits nothing (gen3: "unread: no evidence either way, and no event to fold"). Each event is folded into
-//! `SeatHealthState` (fleetd-bones `seat_passes::health`, gen3 `seathealth.apply`) and carries `fresh_s` = `look_s * 3`.
-//! `bones.seathealth.enabled` false reads nothing and the projection stays as it was.
-//!
-//! THE SENSORS (gen3 `seathealthread.Reader.__call__`, 209688a8, and gen5's write). A seat HELD ON PURPOSE (`health_read::seat_hold`:
-//! rested, set aside, wanted down, walled, frozen) reads none firing and its pane says whether a live CLI sits under the
-//! hold. Else: api, the seat's trailing run of failed upstream requests on its own session plus its harness's API-error
-//! turn ending, healed by a chat post after an overload run (`Bindings::posted`); pane, an error screen or a stuck pane
-//! while rows are owed (`health::pane_reading` over `Bindings::pane` and the task fold `Bindings::tasks`); fold, the
-//! placed fold's receipt and its first requests (`health::fold_reading`); hang, the seat CLI's main thread spinning a core
-//! without a voluntary sleep (`health_read::HangWatch`); write (gen5, 12-14, meta f3fa1df3), the seat CLI's disk write
-//! rate (`write_bytes`) between two looks at or over `seats.write_mbps_max` (`health_read::WriteWatch`). The proxy-dead
-//! wall (`seats.proxy_dead_wall`, on) is NOT one of these and is not read here: it is its own `timer:pass:proxy-dead-wall` body in `fleetd_planner::proxywall`, which
-//! states its wall row in the stated ledger instead of paging. NOT PORTED: the hold's coordinator-exit arm, and the api
-//! fold remedy, which names what fleet did not do in the page.
-//!
-//! THE CONTINUE REMEDY (gen3 `seathealth.mount` `page` + `resume_after_wall`, `bones.seathealth.continue_remedy`): an
-//! api episode whose reading's remedy is `continue` (a turn that ended on a transient API error, read by
-//! `health::turn_reading` once `bones.seathealth.errored_min` has passed) is typed ONE continue line through the pane
-//! waker's guarded continue (`Bindings::waker`, unbound: duty 2's own `SeatsDuty::resume_wall_turn` over
-//! `wake::panewake::continue_pane`: an ended turn, an empty box, once per key `seat-health-continue/<seat>@<since>`),
-//! at most `bones.seathealth.continues_per_hour` a seat, and the rescuer or lead is told what it did. A wall dated at
-//! least `bones.seathealth.wall_door_min_s` ahead is the wall door's (`walldoor`); a shorter one waits for its reset
-//! (the obligation retries at it, then a fresh read decides), and one past `bones.seathealth.continue_wait_max_s` is
-//! paged. 12-14 01:06Z: this arm was a stub that paged "no pane waker is bound here", and fleet-rebuild-qwen-2 sat 9+
-//! min on "API Error: Connection lost mid-response" until a person typed.
-//!
 //! THE PAGE (`timer:kernel:sub:seat-health-page` after each pass, remedy `seat-health-page`): every fresh firing row opens
 //! ONE obligation `seat-health/<seat>/<sensor>@<since micros>`, due at its own `since`, discharged when the sensor stops
 //! firing, its episode changes or its reading goes stale. Its breach pages the eligible rescuer (`seats.rescuer` through
@@ -60,7 +27,6 @@ pub const SUB: &str = "timer:kernel:sub:seat-health-page";
 pub const REMEDY: &str = "seat-health-page";
 /// The projection `fleet q seat-health` reads.
 pub const PROJECTION: &str = "seat-health";
-/// The page obligations' id prefix (gen3 `seathealth.PREFIX`).
 pub const PREFIX: &str = "seat-health/";
 /// The duty that owns these bodies.
 const DUTY: u8 = 2;
@@ -71,23 +37,16 @@ const DOC: &str = "each seat's four health sensors and the instant each firing e
 pub type PaneFn = Arc<dyn Fn(&str, &Map<String, Value>, bool) -> (Option<String>, Option<String>) + Send + Sync>;
 /// The task fold's rows by id (the pane sensor's owed rows), or why it did not read.
 pub type RowsFn = Arc<dyn Fn() -> Result<Arc<BTreeMap<String, Arc<Map<String, Value>>>>, String> + Send + Sync>;
-/// The epoch of a seat's newest chat row at or after a floor, or None (gen3 live.py `posted`).
 pub type PostedFn = Arc<dyn Fn(&str, f64) -> Option<f64> + Send + Sync>;
-/// A seat's lead candidates `(name, role)` in paging order (gen3 `ops.lead_candidates`).
 pub type LeadsFn = Arc<dyn Fn(&str, &Map<String, Value>) -> Vec<(String, String)> + Send + Sync>;
-/// Why a candidate may not be paged, or None when it is eligible (gen3 live.py `blocked`).
 pub type BlockedFn = Arc<dyn Fn(&str) -> Option<String> + Send + Sync>;
 /// One process census pass (the fold and hang sensors' own-window reads).
 pub type CensusFn = Arc<dyn Fn() -> crate::census::Census + Send + Sync>;
 /// Every seat the account switch left stuck on limit-dialog debt, `{seat: {kind, why, at, debt}}`, read from the state
 /// the switch writes (fleetd-planner `autoswitch::dialog_debt`, bound by the front); `Err` is UNKNOWN.
 pub type DialogDebtFn = Arc<dyn Fn() -> Result<BTreeMap<String, Value>, String> + Send + Sync>;
-/// The pane waker's guarded continue `(seat, line, key, now)` -> `(status, detail)`, `Ok(None)` when it found no record
-/// or pane (gen3 `seathealth.bind_waker`: `panewake.resume`).
 pub type WakeFn = Arc<dyn Fn(&str, &str, &str, f64) -> Result<Option<(String, String)>, String> + Send + Sync>;
 
-/// What the composition binds (gen3 live.py `mount`'s arguments). `mount` fills `pane`, `census`, `proc`, `blocked` and
-/// `waker` from duty 2 itself when unbound; `tasks`, `posted`, `leads` and `tell` are other duties' and read as gen3's unbound.
 #[derive(Clone, Default)]
 pub struct Bindings {
     pub pane: Option<PaneFn>,
@@ -174,8 +133,6 @@ impl Settings {
             },
             pane_tail_lines: num("seats.pane_tail_lines", 40.0) as usize,
             fold_window_s: num("bones.seathealth.fold_window_s", 1800.0),
-            // gen3 `self.setting("compaction.fold_bound_tokens")` reads the shipped default 650000
-            // (defaults.d/compaction.json), which is `fold::BOUND_DEFAULT` — not a private 400000.
             fold_bound_tokens: num("compaction.fold_bound_tokens", crate::fold::BOUND_DEFAULT as f64) as i64,
             freeze_dir: text("proxy.freeze_record_dir", "freeze"),
             hang: HangSettings {
@@ -206,7 +163,6 @@ fn epoch(at: SystemTime) -> f64 {
     at.duration_since(UNIX_EPOCH).map_or(0.0, |d| d.as_secs_f64())
 }
 
-/// One `seat.health` event's data: the reading's fields gen3's Tick carries, absent ones null.
 fn event(seat: &str, sensor: &str, firing: bool, reading: Option<&str>, why: Option<&str>, since: Option<f64>, fresh_s: f64) -> Map<String, Value> {
     let Value::Object(m) = json!({"seat": seat, "sensor": sensor, "firing": firing, "reading": reading, "why": why,
         "since": since, "fresh_s": fresh_s}) else { unreachable!("a json object") };
@@ -558,15 +514,6 @@ struct Pass {
     unread: BTreeSet<String>,
 }
 
-/// THE MASS CRASH (12-13, meta 35d3e8f6): at 15:52:50Z Orca's terminal host died (20 sessions host_lost in 30 ms), 13 seats
-/// crashed, and `fleet q seat-health` said nothing, since each of its four sensors reads one seat's own failure and a dead
-/// seat reads none of them. This watch reads the crash ACROSS seats: each pass's Crashed set (every unheld seat with no live
-/// main process, judged by the boot pass's own verdict), the pass each seat was first read Crashed, and ONE row when at
-/// least `seats.mass_crash_min` seats were first read Crashed within `seats.mass_crash_window_s` of the newest. A seat
-/// already Crashed at the watch's first pass has no onset (a restarted fleetd is no crash), and one read Crashed again after
-/// it came back has a new one. The row stays up while any of its seats still reads Crashed; its rise is emitted once as
-/// `seat.mass_crash`, which the seat waker (crate::waketick) hears and resumes from, and a seat first read Crashed while it
-/// is up joins it, emitted as a wave of its own.
 #[derive(Debug)]
 struct CrashEpisode {
     since: f64,
@@ -586,10 +533,7 @@ pub struct CrashWatch {
 }
 
 impl CrashWatch {
-    /// Fold one pass's Crashed set; -> `(since, seats)` on the pass the row rises, else None. A seat the pass could not
-    /// judge (`unread`) keeps the onset it had and gains none (neon 87aadd43 #3: one unread pass must not forget the seats
-    /// already dead, or the next read stamps them crashed now and raises a false mass crash).
-    /// A pass whose census did not read complete (`complete` false) judged nothing: the watch keeps what it had.
+    /// Fold one pass's Crashed set; -> `(since, seats)` on the pass the row rises, else None.
     pub fn observe(&mut self, crashed: &BTreeSet<String>, unread: &BTreeSet<String>, complete: bool, now: f64, min: usize, window_s: f64) -> Option<(f64, BTreeSet<String>)> {
         if !complete { return None; }
         let seeded = self.seeded;
@@ -651,9 +595,8 @@ impl CrashWatch {
         self.whys.extend(crashed.iter().filter(|(seat, _)| self.onset.contains_key(*seat)).map(|(seat, why)| (seat.clone(), why.clone())));
     }
 
-    /// EACH CRASHED SEAT BY NAME (12-15: one seat read Crashed on `fleet seat state`, under `seats.mass_crash_min`, while
-    /// `fleet q seat-health` said no seat reads broken): the seats the mass-crash row does not already name, one line each,
-    /// shaped as a firing sensor's.
+    /// EACH CRASHED SEAT BY NAME: the seats the mass-crash row does not already name, one line each, shaped as a firing
+    /// sensor's.
     pub fn named(&self) -> Vec<String> {
         let rows: Vec<String> = self.onset.iter().filter(|(seat, _)| self.episode.as_ref().is_none_or(|ep| !ep.seats.contains(*seat))).map(|(seat, at)| {
             let since = at.map_or_else(|| "before this resident's first look".to_owned(), clock_day_hm);
@@ -685,7 +628,6 @@ struct Tick {
     pane: PaneWatch,
     hang: HangWatch,
     write: WriteWatch,
-    /// {seat: (at, live)}: a held seat's last live-CLI look, kept `pane_every_s` (gen3 `_look` with `live`).
     rested_look: BTreeMap<String, (f64, Option<bool>)>,
     /// Stat-keyed bounded cache of per-seat records, rest/archive/counters/fold files.
     read_cache: HealthReadCache,
@@ -694,9 +636,6 @@ struct Tick {
     crash: Arc<Mutex<CrashWatch>>,
 }
 
-/// One seat's api reading (gen3 `Reader.api_reading`): the Tick reads with `refresh_fold = false` (its pass refreshed
-/// `fold` once) and its stat-keyed `HealthReadCache`, while `Pager::continue_once` refreshes uncached before typing so
-/// a healed or changed episode never fires stale.
 #[allow(clippy::too_many_arguments)]
 fn read_seat_api(
     duty: &SeatsDuty,
@@ -765,7 +704,6 @@ impl Tick {
         bind_pane.map_or((None, Some("no pane host is bound here".to_owned())), |f| f(seat, record, fresh))
     }
 
-    /// The api sensor's event for one seat, or None when it did not read (gen3 `seathealth.mount` `tick`).
     fn api(&mut self, seat: &str, record: &Map<String, Value>, now: f64, archive_absent: bool) -> Option<Map<String, Value>> {
         let (r, _) = read_seat_api(
             &self.duty,
@@ -792,7 +730,6 @@ impl Tick {
         Some(m)
     }
 
-    /// The pane sensor (gen3 `Reader.pane_reading`): the owed rows come from one index a pass.
     fn pane(&mut self, seat: &str, record: &Map<String, Value>, now: f64, pass: &mut Pass) -> Option<Map<String, Value>> {
         let project = record.get("project").and_then(Value::as_str);
         let bind_pane = self.bind.pane.as_ref();
@@ -820,8 +757,6 @@ impl Tick {
                 Err(why) => (None, Some(why.clone())),
             }
         };
-        // A shown `seats.blocking_prompts` answer goes back through the one gated typer, at most once per dialog
-        // appearance and never inside `seats.blocking_prompt_repeat_s` of the last try (gen5-first).
         let duty = Arc::clone(&self.duty);
         let mut answer = |seat: &str, prompt: &crate::cliprompt::Prompt| crate::duty::seat_prompt_answer(&duty, seat, prompt);
         let r = pane_reading(pane_watch, seat, now, pane_settings, &mut look, &mut owed, Some(&mut answer));
@@ -849,7 +784,6 @@ impl Tick {
         })
     }
 
-    /// The fold sensor (gen3 `Reader.fold_reading`): the placement receipt, then whether the seat runs on it.
     fn fold(&mut self, seat: &str, record: &Map<String, Value>, now: f64, pass: &mut Pass) -> Option<Map<String, Value>> {
         let session = record.get("session").and_then(Value::as_str).filter(|s| !s.is_empty());
         let got = session.map_or(Ok(None), |s| self.read_cache.fold_receipt_cached(self.duty.global(), seat, s));
@@ -890,7 +824,6 @@ impl Tick {
         Some(m)
     }
 
-    /// The hang sensor (gen3 `Reader.hang_reading`), over the seat's own CLI window in the census.
     fn hang(&mut self, seat: &str, record: &Map<String, Value>, now: f64, pass: &mut Pass) -> Option<Map<String, Value>> {
         let cli = if !self.settings.hang.enabled {
             None
@@ -906,7 +839,6 @@ impl Tick {
         let bind_pane = self.bind.pane.as_ref();
         let pane_cache = &mut self.pane_cache;
         let prefetched = &pass.prefetched_panes;
-        // The screen is read ONCE, when an episode opens (gen3 `Reader._screen`), never on a pass that does not page.
         let mut screen = || match Self::look_pane(pane_cache, bind_pane, prefetched, seat, record, now, false) {
             (Some(t), _) if !t.is_empty() => t.chars().rev().take(SCREEN_CHARS).collect::<Vec<_>>().into_iter().rev().collect(),
             (_, why) => format!("(its pane did not read: {})", why.as_deref().unwrap_or("empty")),
@@ -918,8 +850,6 @@ impl Tick {
         Some(m)
     }
 
-    /// A seat held on purpose (gen3 `Reader._rested_reading`): none of its four fires, the hold is named, and its pane
-    /// says whether a live CLI sits under the hold (a hold that may be stale: said, never paged).
     fn rested(&mut self, seat: &str, why: &str, record: &Map<String, Value>, now: f64, pass: &Pass) -> Vec<Map<String, Value>> {
         self.pane.stuck.remove(seat);
         self.pane.look.remove(seat);
@@ -1139,7 +1069,6 @@ impl Body for Tick {
                 events.push(m);
             }
         }
-        // A census that did not read complete judges nothing: the watch keeps what it had (neon 87aadd43 #3).
         let complete = pass.census.as_ref().is_none_or(crate::census::Census::complete);
         let rose = {
             let mut watch = hold(&self.crash);
@@ -1164,7 +1093,6 @@ impl Body for Tick {
     }
 }
 
-/// The projection: `fleet q seat-health` over the Tick's fold (gen3 `seathealth.query`).
 struct Projection {
     state: Arc<Mutex<SeatHealthState>>,
     crash: Arc<Mutex<CrashWatch>>,
@@ -1200,8 +1128,6 @@ struct Due {
     wait_until: Option<f64>,
 }
 
-/// The subscription (gen3 `seathealth.mount` `due` and `fire`): after each pass, every fresh firing row whose episode
-/// has begun opens its page obligation, once per id; the kernel holds it until it is discharged or paged.
 struct Page {
     state: Arc<Mutex<SeatHealthState>>,
     opener: Opener,
@@ -1263,17 +1189,14 @@ impl Body for Page {
     }
 }
 
-/// gen3 `seathealth.undo_words` with no `fleet seat fold undo` in this release.
 const NO_UNDO: &str = "no `fleet seat fold undo` is bound in this release";
 
-/// The remedy (gen3 `seathealth.mount` `page` and `route`): one row to the eligible rescuer, else the first eligible lead.
 struct Pager {
     state: Arc<Mutex<SeatHealthState>>,
     fold: Arc<Mutex<ApiFold>>,
     duty: Arc<SeatsDuty>,
     settings: Settings,
     bind: Bindings,
-    /// {seat: the instants a continue was typed into it}: `bones.seathealth.continues_per_hour` bounds them (gen3 `spend`).
     continued: BTreeMap<String, Vec<f64>>,
     /// Dedup keys already posted for a mid-length walled notice (`bones/seat-health-walled/<seat>/api@<since>`).
     walled_told: BTreeSet<String>,
@@ -1286,14 +1209,12 @@ enum Continued {
     Not(String),
 }
 
-/// gen3 `seathealth.continue_line`: the one line the continue remedy types into a seat whose turn died on an API error.
 fn continue_line(reading: &str) -> String {
     let said: String = reading.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(200).collect();
     format!("[fleet seat-health] your last turn ended on an API error and nothing ran after it ({said}). Please continue the work you were doing, and re-arm your beacon if it is down.")
 }
 
 impl Pager {
-    /// The eligible recipients with their roles, and the named candidates passed over (gen3 `route`).
     fn route(&self, seat: &str) -> (Vec<(String, String)>, Vec<String>) {
         let (mut chosen, mut missed) = (Vec::new(), Vec::new());
         let mut choose = |name: String, role: String, missed: &mut Vec<String>| {
@@ -1352,11 +1273,6 @@ impl Pager {
         crate::walldoor::opens(true, self.settings.wall_door_min_s, &reading, now).is_some()
     }
 
-    /// gen3 `seathealth.mount` `page`'s continue arm with `still`, `spend` and `resume_after_wall`: re-read the seat's
-    /// hold, record and api episode fresh right before typing (never authorizing a continue from a stale projection row
-    /// when a retry wakes before the next Tick), verify its cause and source_session still match, yield to the wall door
-    /// when the wall door owns the ending, notify once on a wait longer than `seat.transient_error_resume_after_s`, cap
-    /// at `bones.seathealth.continues_per_hour`, and type one line under the episode's key.
     fn continue_once(&mut self, seat: &str, since: i64, held: &FiringSensor, a: &Value) -> Continued {
         let now = epoch(SystemTime::now());
         if now - held.at >= self.settings.fresh_s() {
@@ -1365,7 +1281,6 @@ impl Pager {
         if (held.since * 1e6).round() as i64 != since {
             return Continued::Answer(Answer::Done(format!("not continued: {seat}'s api episode ended and a new one began")));
         }
-        // gen3 `still(k, a)`: a fresh read of record, holds, counters and api ledger authorizes the continue.
         let record = match self.duty.register().get_map(seat) {
             Ok(Some(record)) => record,
             Ok(None) => return Continued::Answer(Answer::Done(format!("not continued: {seat} has no seat record"))),
@@ -1568,8 +1483,8 @@ pub fn mount(bones: &Bones, duty: Arc<SeatsDuty>, mut bind: Bindings) -> Result<
     })
 }
 
-/// THE MASS-CRASH ROW (12-13 host loss): K seats first read Crashed inside the window raise it once; K-1 do not; seats
-/// already Crashed when the watch began never count; it falls when its seats come back and rises again on a new crash.
+/// THE MASS-CRASH ROW: K seats first read Crashed inside the window raise it once; K-1 do not; seats already
+/// Crashed when the watch began never count; it falls when its seats come back and rises again on a new crash.
 #[cfg(test)]
 mod crash_watch_tests {
     use super::*;
@@ -1726,9 +1641,24 @@ mod healthtick_zero_clone_tests {
             blocked: Some(Arc::new(|_| None)),
             ..Bindings::default()
         }).unwrap();
+        struct FenceBody(std::sync::mpsc::Sender<()>);
+        impl Body for FenceBody {
+            fn run(&mut self, _ctx: &mut Ctx) -> Outcome {
+                let _ = self.0.send(());
+                Outcome::Unchanged
+            }
+        }
+        let (ftx, frx) = std::sync::mpsc::channel();
+        bones.project("healthtick-zero-clone-fence", DUTY, Mount {
+            inputs: Vec::new(), due_in: None, at_start: false,
+            doc: "test synchronization fence".into(), body: Box::new(FenceBody(ftx)),
+        }).unwrap();
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-        while bones.job(TICK).is_none_or(|j| j.runs < 1) && std::time::Instant::now() < deadline {
-            std::thread::sleep(std::time::Duration::from_millis(10));
+        while bones.job(TICK).is_none_or(|j| j.runs < 1) {
+            let left = deadline.saturating_duration_since(std::time::Instant::now());
+            assert!(!left.is_zero(), "seat-health tick never ran");
+            bones.ask("q:healthtick-zero-clone-fence").unwrap();
+            frx.recv_timeout(left).expect("seat-health fence timed out");
         }
         let out = bones.cli(&["q".to_owned(), PROJECTION.to_owned()]).lines.join("\n");
         assert!(out.contains("owed-seat"), "owed-seat must fire on error screen: {out}");
@@ -1756,9 +1686,24 @@ mod hardening_w2_tests {
         let bones = Bones::start(&root).unwrap();
         let duty = Arc::new(SeatsDuty::new(&root, &root, None));
         mount(&bones, duty, Bindings::default()).unwrap();
+        struct FenceBody(std::sync::mpsc::Sender<()>);
+        impl Body for FenceBody {
+            fn run(&mut self, _ctx: &mut Ctx) -> Outcome {
+                let _ = self.0.send(());
+                Outcome::Unchanged
+            }
+        }
+        let (ftx, frx) = std::sync::mpsc::channel();
+        bones.project("healthtick-w2-fence", DUTY, Mount {
+            inputs: Vec::new(), due_in: None, at_start: false,
+            doc: "test synchronization fence".into(), body: Box::new(FenceBody(ftx)),
+        }).unwrap();
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-        while bones.job(TICK).is_none_or(|j| j.runs < 1) && std::time::Instant::now() < deadline {
-            std::thread::sleep(std::time::Duration::from_millis(10));
+        while bones.job(TICK).is_none_or(|j| j.runs < 1) {
+            let left = deadline.saturating_duration_since(std::time::Instant::now());
+            assert!(!left.is_zero(), "seat-health tick never ran");
+            bones.ask("q:healthtick-w2-fence").unwrap();
+            frx.recv_timeout(left).expect("seat-health fence timed out");
         }
         let last = bones.job(TICK).and_then(|j| j.last).expect("tick ran");
         bones.stop();

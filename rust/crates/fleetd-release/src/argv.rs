@@ -1,15 +1,5 @@
 //! `fab release` argv grammar and parser built exclusively on `fleetd_infra::argv`.
 //!
-//! Covers all Gen3 `fab release` subcommands and flags (`fabd/releaseverb.py`,
-//! `fabd/releasefollow.py`, `fabd/exportfollow.py`, `fabd/releasetimer.py`,
-//! and `scripts/deploy.py`):
-//! - `fab release follow [status | run [--timer] [--front-down SHA] | --break-glass SHA ...]`
-//! - `fab release nightly [status | run | --install-timer]` with
-//!   `--target`, `--repo`, `--trunk`, `--public`, `--gh-repo`, `--hub-dir`, `--timer`, `--host`
-//! - `fab release export follow [status | run [--timer]]`
-//! - `fab release door <subcommand> [...]` with `--channel`, `--expected-front`, `--dry-run`,
-//!   `--reason`, `--rehearsal`, `--release`, `--clear`, `--force`, `--scheduled`, `--target` (`seat-pin`)
-//!
 //! Unknown options, missing option values, and unexpected positionals fail with
 //! `ReleaseError::Usage` (exit code 2).
 
@@ -198,7 +188,7 @@ pub enum ParsedReleaseCommand {
     DoorSeatPin { seat: String, target: String, reason: Option<String>, actor: Option<String>, dry_run: bool },
     DoorSeatUnpin { seat: String, actor: Option<String>, dry_run: bool },
     DoorStartRehearsal { channel: Channel, sha: String },
-    DoorGc { channel: Channel, dry_run: bool, force: bool, scheduled: bool, #[serde(default)] apply: bool, #[serde(default)] gen5: GcGen5 },
+    DoorGc { channel: Channel, dry_run: bool, force: bool, scheduled: bool, #[serde(default)] apply: bool, #[serde(default)] current: GcCurrent },
     DoorDrainCalls,
     DoorRestartResidents { units: Vec<String>, live_jobs: Option<usize>, batch_size: Option<usize> },
     DoorHandRollback { channel: Channel, target_sha: String, actor: String, reason: String },
@@ -218,12 +208,9 @@ pub enum ParsedReleaseCommand {
     DoorHooks,
 }
 
-/// Whether `door gc` also collects the Gen5 follower's estate (`door::run_gen5_gc`): with no `--channel` the pass
-/// covers the production channel and then the Gen5 estate, so the one scheduled timer (`door.gc_argv`) covers both
-/// folders; `--channel gen5` collects only the Gen5 estate; an explicit `production` or `staging` only that channel.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum GcGen5 {
+pub enum GcCurrent {
     #[default]
     Skip,
     Also,
@@ -356,7 +343,6 @@ fn parse_nightly(args: &[String]) -> Result<ParsedReleaseCommand, ReleaseError> 
         gh_repo: flag_value(&parsed, "--gh-repo"),
         hub_dir: flag_value(&parsed, "--hub-dir"),
         timer: has_flag(&parsed, "--timer"),
-        // The internal handler supports dry runs; Gen3 nightly argv does not.
         dry_run: false,
     };
 
@@ -482,12 +468,12 @@ fn parse_door(args: &[String]) -> Result<ParsedReleaseCommand, ReleaseError> {
         ));
     };
     let explicit_channel = flag_value(&parsed, "--channel");
-    let gc_gen5 = match (sub, explicit_channel.as_deref()) {
-        ("gc", Some("gen5")) => GcGen5::Only,
-        ("gc", None) => GcGen5::Also,
-        _ => GcGen5::Skip,
+    let gc_current = match (sub, explicit_channel.as_deref()) {
+        ("gc", Some("current")) => GcCurrent::Only,
+        ("gc", None) => GcCurrent::Also,
+        _ => GcCurrent::Skip,
     };
-    let channel = parse_channel(explicit_channel.as_deref().filter(|_| gc_gen5 != GcGen5::Only))?;
+    let channel = parse_channel(explicit_channel.as_deref().filter(|_| gc_current != GcCurrent::Only))?;
 
     match sub {
         "status" if rest.is_empty() => Ok(ParsedReleaseCommand::DoorStatus { channel: explicit_channel.as_deref().map(|_| channel) }),
@@ -624,7 +610,7 @@ fn parse_door(args: &[String]) -> Result<ParsedReleaseCommand, ReleaseError> {
                 force: has_flag(&parsed, "--force"),
                 scheduled: has_flag(&parsed, "--scheduled"),
                 apply,
-                gen5: gc_gen5,
+                current: gc_current,
             })
         }
         "drain-calls" if rest.is_empty() => Ok(ParsedReleaseCommand::DoorDrainCalls),

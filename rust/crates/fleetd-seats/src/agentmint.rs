@@ -1,15 +1,6 @@
 //! A fleet seat as its own agent on the agent service (the agent service): one agent and one key per seat, so no two seats post as one
 //! name, and the seat's face is that agent's face.
 //!
-//! Port of the agent service's scripts/mint-seat-agents.mjs (6f2730d6e6; scope fix bb98801cf5), which ran by hand
-//! only (six seats were keyed with it, 10-27 to 11-14) and which no seat add called. Its owner-agent path:
-//!   1. JSON-RPC `me` with the owner's agent key (`agentmint.owner_key_file`) must report that key's agent owned
-//!      by `agentmint.owner`;
-//!   2. JSON-RPC `agents.add_sibling` registers `agent:<slug>` external in the owner's personal Space and mints its
-//!      key (no wider than the calling key) in one call; it refuses an id that already exists;
-//!   3. the key goes to `<global>/seats/<seat>/<agentmint.key_file>` (the file a launch projects, crate::projection) through a
-//!      temp file mode 600 renamed into place, right after the call that minted it (the server shows a key once).
-//!
 //! The key is never printed, logged or recorded: the bearer rides curl's config on stdin, never argv, and every text a
 //! reply or curl gives back has its `mcps_` tokens cut before it reaches an answer.
 //!
@@ -127,8 +118,8 @@ pub fn cli_preference(knobs: &Knobs, record: &Map<String, Value>) -> Result<Stri
     let harness = record.get("harness").and_then(Value::as_str).unwrap_or("");
     let mut names: Vec<String> = Vec::new();
     if harness == crate::recipe::VENDOR_CLI { names.extend(crate::vendor_trust::vendor_cli(record)); }
-    // family_of serves any record that names a cli as a vendor-cli one; a harness no row has is not that.
-    names.extend(crate::recipe::family_of(record).filter(|f| f.harness == harness).map(|f| f.name.to_owned()));
+    // program_row serves any record that names a cli as a vendor-cli one; a harness no row has is not that.
+    names.extend(crate::recipe::program_row(record).filter(|f| f.harness == harness).map(|f| f.name.to_owned()));
     if !harness.is_empty() { names.push(harness.to_owned()); }
     names.dedup();
     let word = |name: &String| knobs.cli_preference.iter().filter_map(|w| w.split_once('=')).find(|(n, word)| n == name && !word.is_empty());

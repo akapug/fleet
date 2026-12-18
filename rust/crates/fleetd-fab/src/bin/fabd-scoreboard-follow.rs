@@ -1,5 +1,3 @@
-//! `fabd-scoreboard-follow`: the release follower's post-flip scoreboard trigger and its detached worker (gen3
-//! `python3 -m fabd.scoreboardfollow`, `fabd/scoreboardfollow.py` `main`).
 
 #![forbid(unsafe_code)]
 

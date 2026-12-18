@@ -1,7 +1,7 @@
-//! END TO END over duty 2's wall pass (`SeatsDuty::wall_turns`): a Devin pane at its wall PARKS the seat on the reset
-//! (`wall_park` phase parked, `reset_at` the reset), an ordinary typed wake is held meanwhile (the beacons' reach and chat's
-//! typed wake see a walled seat, not an idle one), and at the reset the wall-wake types its continue line ONCE. Fixtures:
-//! the two Devin panes 12-13 21:27Z (tests/devin_wall_read.rs).
+//! END TO END over duty 2's wall pass (`SeatsDuty::wall_turns`): a Devin pane at its wall PARKS the seat on the
+//! reset (`wall_park` phase parked, `reset_at` the reset), an ordinary typed wake is held meanwhile (the beacons'
+//! reach and chat's typed wake see a walled seat, not an idle one), and at the reset the wall-wake types its
+//! continue line ONCE.
 
 use super::*;
 use crate::host::{Draft, DraftState, HostError, Pane, PaneHost, Start};
@@ -16,8 +16,19 @@ use std::sync::atomic::{AtomicU64, Ordering};
 const SEAT: &str = "devin-fixture";
 const SWE21: &str = include_str!("../../tests/fixtures/devin-wall-swe21.txt");
 const DSFLASH: &str = include_str!("../../tests/fixtures/devin-wall-dsflash.txt");
+const NARROW_DEVIN_1217: &str = "\
+ ▲ Something went wrong
+   Reached free model rate limit. Upgrade to Max for higher limits, or switch to a
+   different model. Your limit will reset in 40 minutes (at 12:01 UTC). Send a message to
+   retry
+ ● ~/dev/seat
+─────────────────────────────────────────────── Rearm fleet seat, check messages, hand … ─
+❭ Ask Devin to build features, fix bugs, or work on your code
+──────────────────────────────────────────────────────────────────────────────────────────
+SWE-2 Flash Medium · bypass · 48 subagents ↓                        ctrl+o to expand edits
+";
 const DEVIN_WORD: &str = "devin=(?i:reached free model rate limit|reached request rate limit|your (?:daily|weekly|monthly) usage quota has been exhausted)";
-const T0: f64 = 1_797_197_040.0; // 2026-12-13T21:24:00Z, when the swe21 pane drew its newest banner
+const T0: f64 = 1_797_197_040.0;
 
 /// The swe21 pane redrawn NOW: the park's guard and every typer's gate read the seat's line on the real clock (as they
 /// must live), so the card's 22:01 UTC clock is moved to the minute 37 minutes ahead of this run. -> (pane, now, reset).
@@ -27,7 +38,7 @@ fn swe21_now() -> (String, f64, f64) {
     let clock = crate::health::clock_hm(reset).trim_end_matches('Z').to_owned();
     (SWE21.replace("22:01 UTC", &format!("{clock} UTC")), now, reset)
 }
-const DAILY_0800: f64 = 1_797_235_200.0; // 2026-12-14T08:00:00Z
+const DAILY_0800: f64 = 1_797_235_200.0;
 
 struct TypingHost { sends: RefCell<Vec<String>> }
 impl PaneHost for TypingHost {
@@ -57,7 +68,7 @@ impl World {
     /// and `money` (when given) the money readers' snapshot.
     fn new(pane: &str, money: Option<Value>) -> Self {
         static SEQ: AtomicU64 = AtomicU64::new(0);
-        let root = std::env::temp_dir().join(format!("gen5-devin-wall-{}-{}", std::process::id(), SEQ.fetch_add(1, Ordering::Relaxed)));
+        let root = std::env::temp_dir().join(format!("current-devin-wall-{}-{}", std::process::id(), SEQ.fetch_add(1, Ordering::Relaxed)));
         let _ = fs::remove_dir_all(&root);
         let global = root.join("_global");
         let state = global.join("front");
@@ -134,9 +145,6 @@ fn money(families: &[&str], reset: f64) -> Value {
         {"label": "7d", "reset_at": 1_797_753_600.0, "seconds": 604_800, "source": "measured", "used_percent": 50.0}]}]})
 }
 
-/// (3a) The free rate-limit wall parks the seat until its UTC clock, holds every other typed line (the beacons' reach),
-/// and at the clock the wall-wake types exactly ONE line (neon 2d49321f point 4: each hold is read at the instant it
-/// claims, never through a clock the fixture does not set).
 #[test]
 fn a_devin_rate_limit_wall_parks_until_its_utc_clock_and_wakes_once() {
     let (pane, now, reset) = swe21_now();
@@ -183,8 +191,7 @@ fn a_devin_seat_whose_record_names_its_session_is_still_woken_off_its_screen() {
     assert_eq!(host.sends.borrow().len(), 1, "exactly one line after the reset");
 }
 
-/// Meta's ruling on neon's HOLD point 1: a Claude seat showing its own limit dialog is never held by the read wall (the
-/// autoswitch dismisses that dialog and types its resume through this same gate; 12-13 morning, 6 h lost to this class).
+/// Meta's ruling on neon's HOLD point 1: a Claude seat showing its own limit dialog is never held by the read wall.
 #[test]
 fn a_claude_seat_at_its_limit_dialog_is_never_held_by_the_read_wall() {
     let world = World::new("You've hit your 5-hour limit · resets 1:10am (America/Los_Angeles)\n", None);
@@ -208,6 +215,34 @@ fn a_claude_seat_at_its_limit_dialog_is_never_held_by_the_read_wall() {
     }
 }
 
+/// AN OVERRIDE OF ONE CLI'S WORD KEEPS EVERY OTHER'S: the settings file held the opencode word of
+/// `seats.vendor_cli_limit_regex` alone, `fleet settings get` merged it over the shipped list by word, and duty 2's
+/// own read took it as the whole list. No agy, grok or devin wall was seen: the account switch said "no quota
+/// banner" over a pane full of them, and the typing gate held nothing, while `fleet seat state` (the front's fold)
+/// read the seat Cut off.
+#[test]
+fn an_override_of_one_clis_wall_word_keeps_every_other_clis() {
+    let world = World::new(DSFLASH, None);
+    let global = &world.duty.global_dir;
+    fs::write(global.join("settings.json"), json!({"seats.vendor_cli_limit_regex": ["opencode=out of free words"], "seats.vendor_cli_login_check": ["grok="]}).to_string()).unwrap();
+    let words = |key: &str| crate::recipe::word_list(&DutyRecipeSettings { global }, key).unwrap();
+    let limits = words("seats.vendor_cli_limit_regex");
+    assert!(limits.contains(&"opencode=out of free words".to_owned()), "the host's own word stands: {limits:?}");
+    assert_eq!(limits.iter().filter(|w| w.starts_with("opencode=")).count(), 1, "{limits:?}");
+    for cli in ["agy=", "grok=", "devin="] {
+        assert!(limits.iter().any(|w| w.starts_with(cli)), "{cli} keeps its shipped wall word: {limits:?}");
+    }
+    // A word set empty is taken off the list, as `fleet settings get` reads it; the others stand.
+    let logins = words("seats.vendor_cli_login_check");
+    assert!(!logins.iter().any(|w| w.starts_with("grok=")) && logins.iter().any(|w| w.starts_with("agy=")), "{logins:?}");
+    // The same answer through the duty's other readers, and the file as written for the one that rewrites it.
+    assert_eq!(read_settings_map(global).unwrap()["seats.vendor_cli_limit_regex"].as_array().unwrap().len(), limits.len());
+    assert_eq!(read_settings_file(global).unwrap()["seats.vendor_cli_limit_regex"], json!(["opencode=out of free words"]));
+    let seen = crate::health::pane_line_state(json!({"harness": "vendor-cli", "family": "gemini-agy", "agent_cmd": "agy --model gemini-x"}).as_object().unwrap(),
+        &DutyRecipeSettings { global }, "⚠ Individual quota reached. Resets in 70h17m5s.\n", T0);
+    assert_eq!(seen.0, crate::state::LINE_REFUSING, "{seen:?}");
+}
+
 /// (3b) The timeless daily quota wall parks on the meter's reset, and only on it.
 #[test]
 fn a_devin_quota_wall_parks_on_the_meter_reset_and_never_on_a_guess() {
@@ -228,4 +263,70 @@ fn a_devin_quota_wall_parks_on_the_meter_reset_and_never_on_a_guess() {
         assert!(!lines.iter().any(|l| l.contains("owes its turn")), "{lines:?}");
         assert_eq!(blind.park(), Value::Null, "{lines:?}");
     }
+}
+
+#[test]
+fn wall_park_posts_one_fyi_notice_to_project_room_per_episode() {
+    let (wide, wide_now, wide_reset) = swe21_now();
+    let narrow_now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs_f64();
+    let narrow_reset = ((narrow_now + 40.0 * 60.0) / 60.0).floor() * 60.0;
+    let narrow_clock = crate::health::clock_hm(narrow_reset).trim_end_matches('Z').to_owned();
+    let narrow = NARROW_DEVIN_1217.replace("12:01 UTC", &format!("{narrow_clock} UTC"));
+    for (tag, pane, now, reset) in [
+        ("wide-1213", wide.as_str(), wide_now, wide_reset),
+        ("narrow-1217", narrow.as_str(), narrow_now, narrow_reset),
+    ] {
+        let mut world = World::new(pane, None);
+        let posted: Arc<std::sync::Mutex<Vec<(String, String, String)>>> = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sink = Arc::clone(&posted);
+        world.duty.room_post = Some(Arc::new(move |room: &str, text: &str, key: &str| {
+            sink.lock().unwrap().push((room.to_owned(), text.to_owned(), key.to_owned()));
+            Ok(())
+        }));
+        world.duty.register().update_map(SEAT, |r| { r.insert("project".into(), json!("fleet-main")); true }).unwrap();
+
+        // Tick 1: seat parks and posts ONE [FYI] row to its project room.
+        let lines = world.pass(now);
+        let park = world.park();
+        assert_eq!(park["phase"], json!("parked"), "{tag}: {lines:?} {park} {}", world.facts());
+        let ep_id = park["id"].as_str().expect("episode id").to_owned();
+        let rows = posted.lock().unwrap().clone();
+        assert_eq!(rows.len(), 1, "{tag}: expected exactly one project-room notice on park: {rows:?} {lines:?}");
+        assert_eq!(rows[0].0, "fleet-main", "{tag}: must post to the seat's project room: {rows:?}");
+        assert!(rows[0].1.starts_with("[FYI] "), "{tag}: must be an [FYI] row: {rows:?}");
+        assert!(rows[0].1.contains(SEAT), "{tag}: must name the seat: {rows:?}");
+        let reset_hm = crate::health::clock_hm(reset);
+        assert!(rows[0].1.contains(&reset_hm), "{tag}: must name the reset {reset_hm}: {rows:?}");
+        assert!(rows[0].2.contains(SEAT) && rows[0].2.contains(&ep_id), "{tag}: key must scope to seat + episode: {rows:?}");
+
+        // Tick 2 on the same wall: zero additional posts.
+        let _ = world.pass(now + 10.0);
+        assert_eq!(posted.lock().unwrap().len(), 1, "{tag}: same episode must not spam on later ticks");
+
+        // Simulated daemon restart (fresh SeatsDuty with empty WallWatcher over same state_root): still zero extra posts.
+        let census = world.duty.walk_census();
+        let panes = world.duty.read_panes().unwrap();
+        let sink2 = Arc::clone(&posted);
+        let restarted = SeatsDuty::new(&world.duty.global_dir, &world.duty.state_root, world.duty.chat_dir.clone())
+            .with_runtime(world.duty.proc_root.clone(), Arc::new(move |_| census.clone()), Arc::new(move || Ok(panes.clone())))
+            .with_room_post(Arc::new(move |room: &str, text: &str, key: &str| {
+                sink2.lock().unwrap().push((room.to_owned(), text.to_owned(), key.to_owned()));
+                Ok(())
+            }));
+        let free = || Some(false);
+        let _ = restarted.wall_turns(now + 20.0, None, Some(&free));
+        assert_eq!(posted.lock().unwrap().len(), 1, "{tag}: restart over already-parked episode must not re-post");
+    }
+
+    // Control: a seat with no project field still parks cleanly and posts nothing.
+    let mut no_proj = World::new(&narrow, None);
+    let np_posted: Arc<std::sync::Mutex<Vec<(String, String, String)>>> = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let np_sink = Arc::clone(&np_posted);
+    no_proj.duty.room_post = Some(Arc::new(move |room: &str, text: &str, key: &str| {
+        np_sink.lock().unwrap().push((room.to_owned(), text.to_owned(), key.to_owned()));
+        Ok(())
+    }));
+    let _ = no_proj.pass(narrow_now);
+    assert_eq!(no_proj.park()["phase"], json!("parked"));
+    assert!(np_posted.lock().unwrap().is_empty(), "no project room -> no room post");
 }

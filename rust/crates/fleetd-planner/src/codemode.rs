@@ -1,27 +1,4 @@
-//! `fleet q code-mode`: whether a seat's Claude session really runs in Code Mode, read from the session's own records,
-//! and its requests and dollars per turn around its first Code Mode request. Ported from gen3 fleetd/codemode.py (read at
-//! gen3 7f732aa2), with the transcript reads it borrowed: fleetd/agentcost.py `epoch`, `request_of`, `seek`, `roots` and
-//! fleetd/costplan.py `claude_paths`, `request_usd`.
-//!
-//! THE CLASS IT CURES (gen3 11-21): the leads were listed in seatconfig.code_mode_seats and none ran in Code Mode. Claude
-//! Code keeps a RESUMED session in the mode it ran in, so the env word is no evidence: only the session's rows are. A request
-//! is a Code Mode request when any record of its message id holds a REPL or Eval tool_use; a `{"type":"repl-mode"}` row
-//! marks the mode, and the resume notice (OFF_NOTE) pins a session off. A fold's notice ("This session is a fold of <id>")
-//! names its source, whose records the fold collapsed. The source chain is read too: real usage takes precedence over a
-//! fold's estimate, even where Gen3's discovery order let the estimate win. The first repl-mode row, else the first Code
-//! Mode request, splits the seat's records into
-//! BEFORE and AFTER arms; a turn ends at a request whose stop_reason is not tool_use. Only type, time, message id, model,
-//! usage, stop_reason and tool_use names are read, never text; nothing is written.
-//!
-//! What changed from gen3 (ledger/divergences.jsonl, owner_ack open):
-//! - O(change): each transcript keeps a cursor (its identity and head bytes, the offset read to, its per-message fold); a
-//!   call checks the head and reads appended bytes; a new identity, shrink past the cursor or changed head restarts the
-//!   read. Gen3 re-read the whole window twice (fold notices, then requests). In-window notices establish lineage;
-//!   sibling precedence still uses notice time and fold id.
-//! - A request that stopped for tools but kept no tool_use block (a fold collapsed it) has UNREAD calls: calls per request
-//!   counts only requests whose calls were read, and the line names the unread ones (gen3 counted them as 0).
-//! - A seat's sessions are its record's own and the census's live ones (gen3 also took the agent-cost fold's held map,
-//!   which comes with agentcost's port). gen3's session-scoped read for the fold proof (seats/fold.py) is duty 2's.
+//! `fleet q code-mode`: whether a seat's Claude session really runs in Code Mode, read from the session's own records, and its requests and dollars per turn around its first Code Mode request.
 
 use crate::settings::Settings;
 use crate::tokencost;
@@ -101,7 +78,6 @@ impl Knobs {
     }
 }
 
-/// An ISO-8601 stamp -> UTC epoch seconds (gen3 agentcost.epoch).
 fn epoch(stamp: &str) -> Option<f64> {
     UtcTimestamp::parse_iso_utc(stamp).map(UtcTimestamp::as_unix_f64)
 }
@@ -110,7 +86,6 @@ pub(crate) fn find(hay: &[u8], needle: &[u8]) -> Option<usize> {
     hay.windows(needle.len()).position(|w| w == needle)
 }
 
-/// The `"timestamp": "..."` of a raw line without parsing it (gen3 agentcost._TS: 10 to 40 characters).
 fn stamp_of(raw: &[u8]) -> Option<f64> {
     let rest = &raw[find(raw, b"\"timestamp\":")? + 12..];
     let rest = &rest[rest.iter().position(|b| !b.is_ascii_whitespace())?..];
@@ -119,8 +94,6 @@ fn stamp_of(raw: &[u8]) -> Option<f64> {
     (10..=40).contains(&end).then(|| std::str::from_utf8(&body[..end]).ok().and_then(epoch)).flatten()
 }
 
-/// (message id, request) of one transcript record, or None: gen3 agentcost.request_of (an assistant record with a usage,
-/// an id, a time and a model that is not Claude Code's own <synthetic>).
 pub(crate) fn request_of(rec: &Value) -> Option<(String, Request)> {
     if rec.get("type")?.as_str()? != "assistant" {
         return None;
@@ -140,8 +113,6 @@ pub(crate) fn request_of(rec: &Value) -> Option<(String, Request)> {
     Some((mid.to_owned(), req))
 }
 
-/// The byte offset of a line boundary at or before the first line stamped at or after `since`: the base tail's bisection
-/// on the transcript's own stamps (gen3 agentcost.seek).
 pub(crate) fn seek(file: &mut std::fs::File, size: u64, since: f64, k: &Knobs) -> std::io::Result<u64> {
     fleetd_infra::tail::seek_since(file, size, since, k.grain, k.probe_lines, stamp_of)
 }
@@ -179,7 +150,6 @@ impl Cursor {
         // A gone, symlinked, or non-regular transcript reads as no records, and its cursor starts over when it is back.
         let mut opts = std::fs::OpenOptions::new();
         opts.read(true);
-        // fail-open-allow: gen3 agentcost/codemode skip a transcript that will not open (OSError: continue)
         let Ok(mut file) = fleetd_infra::fs::open_no_follow(path, &mut opts, true) else {
             *self = Cursor { used: now, ..Cursor::default() };
             return;
@@ -341,8 +311,6 @@ struct Merged<'a> {
     repl: bool,
 }
 
-/// Usage precedence does not move an ID's first encounter (path order, then byte offset), the Gen3 timestamp tie.
-/// REPL and call ids join across paths.
 fn gather(paths: &[PathBuf], cursors: &HashMap<PathBuf, Cursor>, from: f64, t0: f64, t1: f64) -> (Vec<Request>, Vec<Mark>) {
     let ranks = usage_rank(paths, cursors, from);
     let mut merged: HashMap<&str, Merged<'_>> = HashMap::new();
@@ -405,7 +373,6 @@ pub struct Arm {
     pub unpriced: Vec<String>,
 }
 
-/// A request's dollars through THE price function, or None when its model has no price (gen3 costplan.request_usd).
 pub type Price<'a> = &'a dyn Fn(&Request) -> Option<f64>;
 
 pub fn arm(groups: &[&[Request]], t0: f64, t1: f64, price: Price<'_>) -> Arm {
@@ -470,7 +437,6 @@ pub fn reading(reqs: &[Request], marks: &[Mark], now: f64, hours: f64, price: Pr
 
 fn when(at: f64) -> String {
     let t = UtcTimestamp::from_unix_parts(at.floor() as i64, 0).map(|t| t.format_utc_seconds()).unwrap_or_default();
-    // "YYYY-MM-DDTHH:MM:SSZ" -> "MM-DD HH:MMZ", gen3's strftime("%m-%d %H:%MZ").
     t.get(5..16).map_or(t.clone(), |s| format!("{}Z", s.replacen('T', " ", 1)))
 }
 
@@ -548,8 +514,6 @@ impl CodeMode {
         CodeMode { root: root.to_path_buf(), seats, cursors: Mutex::new(HashMap::new()), ticks: AtomicU64::new(0) }
     }
 
-    /// The main transcripts of the named sessions (ids or prefixes) under each Claude config home's `projects` (gen3
-    /// costplan.claude_paths, agentcost.roots): one listing per project folder, none of a transcript's bytes.
     fn claude_paths(&self, s: &Settings, sessions: &BTreeSet<String>) -> Vec<PathBuf> {
         let fleet_home = self.root.parent().unwrap_or(&self.root);
         let mut roots: Vec<PathBuf> = Vec::new();
@@ -674,8 +638,6 @@ impl CodeMode {
     }
 }
 
-/// Every seat code mode covers: the listed names plus each seat whose record names a home a listed seat's record names
-/// (gen3 seatconfig.code_mode_members / code_mode_homes); a proxy seat home under `<fleet home>/_global/seats` is no such home.
 fn members(listed: &BTreeSet<String>, known: &BTreeMap<String, (BTreeSet<String>, Option<String>)>, fleet_home: &Path)
            -> BTreeSet<String> {
     let real = |h: &Path| std::fs::canonicalize(h).ok();

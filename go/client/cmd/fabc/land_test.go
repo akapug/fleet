@@ -220,8 +220,6 @@ func TestRunLandLogEmptyLedgerSaysSo(t *testing.T) {
 	}
 }
 
-// Naive r9 task 8: a ledger row printed its raw epoch (`1794017915 LANDED a5727494fac0 LANDED`). It reads in local time now,
-// and a detail that only repeats the outcome is left off.
 func TestLandLogRowsReadInLocalTime(t *testing.T) {
 	at := int64(1794017915)
 	if got, want := landLogTime(float64(at)), time.Unix(at, 0).Local().Format("2006-01-02 15:04:05 MST"); got != want {

@@ -11,11 +11,10 @@ import (
 	"time"
 )
 
-// 12-14 19:48:50Z: a release flip restarted the door's fabd, and for the ~6 s between the old fabd's exit (its gateway
-// sshd dies with it) and the new one's gateway sshd, every address of the door refused the connection. A client that
-// dialed in that window never saw the stopping fabd's DRAINING refusal, so throughDrain's redial never armed: ocgo's
-// `fab test` was refused outright ("no address of the gateway answered on port 8724 ... connection refused"). Nothing was
-// sent on such a dial, so it is dialed again until a fabd answers, up to client.door_restart_wait_s.
+// A client that dialed in that window never saw the stopping fabd's DRAINING refusal, so throughDrain's redial
+// never armed: ocgo's `fab test` was refused outright ("no address of the gateway answered on port 8724...
+// connection refused"). Nothing was sent on such a dial, so it is dialed again until a fabd answers, up to
+// client.door_restart_wait_s.
 
 // hideSocket moves a unix socket's path away, as a door between two fabds: a dial reads ENOENT until restore puts it back.
 func hideSocket(t *testing.T, sock string) (restore func()) {

@@ -1,14 +1,8 @@
-//! The words a task op carries, read as gen3 reads them: the help ask (fleetd/helpask.py), the unknown-flag guard derived
-//! from the verb's usage (fleetd/ownerops.py unknown_flag over fleetd/argv.py), `fab task`'s flag taker
-//! (fleetd/follow.py `_take`) and the argparse shape of the custody-fenced verbs (fleetd/taskverbs.py `parsed`).
-//! The flag check itself is the base crate's (fleetd_infra::argv::unknown_flag); this reader names `fab task`'s flags.
 
 use serde_json::{Map, Value};
 
-/// gen3 fleetd/follow.py TASK_USAGE, word for word (the client keeps its own copy equal to it).
 pub const TASK_USAGE: &str = "usage: fab task show ID [--json] [--ledger native|union] | list [--all] [--all-projects] [--owner SEAT | --mine] [--json] [--evidence] | history ID | priorities [--all] [--json] | handoff ID SEAT [--because TEXT] | claim ID [--because TEXT] [--force --reason TEXT [--apply]] | add TITLE... --act TEXT (--due WHEN | --recheck DUR) [--owner SEAT|UNOWNED] [--priority P0-P3] [--title TEXT] [--criterion TEXT]... [--ref REF]... [--affects SEAT]... [--go-live-down TEXT] | comment ID TEXT... | close ID [--open-children-stay] REASON... | observed ID --evidence TEXT [--close] | update ID (--priority P0-P3 | --project NAME --because TEXT | --due WHEN --because TEXT | --recheck DUR --because TEXT | --add-label LABEL... | --remove-label LABEL...)\n       `observed` RECORDS what was seen and leaves the row OPEN; `close`, or `observed --close`, ENDS it.\n       --affects SEAT STOPS that seat: its process rests until the row's go-live step is recorded. It needs --go-live-down TEXT (what that step does that needs the seat down) and an author who is the owner, the seat itself or its lead, and never names a lead. A row that only concerns a seat mentions it in chat instead.\n       A close or observation that cites a commit is accepted when every sha it names is a commit on the trunk, and, when the row names a path, the commit touches it; a citation that does not verify is refused with the reason.\n       Clock updates require the row owner, project lead or configured integrator; each extension is at most task.due_move_max_h hours.\n       report --producer --cause REF --event-id ID --priority P0-P3 --project NAME [--note TEXT] [--ref REF] [--kind KIND] [--owner SEAT] [--act TEXT (--due WHEN | --recheck DUR)] -- TITLE...\n       place ID (--on SEAT | --move-to SEAT | --hold WHY) --role ROLE --brief REV [--why TEXT] | place ID --release WHY\n       A report creating new work requires --act and a due/recheck clock; counting an open cause keeps its act, owner and clock.\nReads need 3's goal and task record, the same one `fab goal` and `fleet step` write; ID is task/N, goal/N, a project's id (fleet/446), or N or #N, which names only your own project's record and refuses otherwise. A task enters the record with `fab task add TITLE --act TEXT --due WHEN` (which mints the next task/N) or `fleet step task/N --act TEXT --due WHEN` on an id you hold; handoff names its new owner seat. `handoff ID [ID...] SEAT` hands every named row to that seat under one ledger read, and sends one notice per previous holder, naming every row it gave up. `fab task claim ID` is the one door a seat takes a row through: it writes `claimed:<seat>` and refuses a row another seat already holds, naming the holder.";
 
-/// The flags TASK_USAGE names alone, and those it names with a value after them (gen3 ownerops `_USAGE_FLAG`).
 const SWITCHES: [&str; 11] = [
     "--all",
     "--all-projects",
@@ -56,8 +50,6 @@ const VALUED: [&str; 29] = [
 
 pub use fleetd_infra::argv::asks_help;
 
-/// The flags one verb reads (gen3 ownerops `unknown_flag`, derived from the verb's usage): alone, with a value after
-/// them, and those that take every word after them (gen3 REST_FLAGS).
 pub struct FlagSpec {
     pub switches: &'static [&'static str],
     pub valued: &'static [&'static str],
@@ -70,11 +62,6 @@ const TASK_SPEC: FlagSpec = FlagSpec {
     rest: &[],
 };
 
-/// Per-subverb flag pools for `fab task` (gen3 ownerops `UNSAID_FLAGS`' shape: what the verb reads beyond what TASK_USAGE
-/// says). Each pool is the subverb's OWN flags — the clauses of TASK_USAGE it may use, plus the ones its own parser reads
-/// (fenced's Opt tables for claim/comment/close/observed, leg_flags for show/list/add/priorities/history, update.rs's
-/// OPTS, report.rs's OPTS, places.rs's names, handoff.rs's one flag). `unknown_flag` narrows the hint and the
-/// no-near fallback to these; an unnamed subverb falls back to TASK_SPEC (the whole pool, the old behaviour).
 pub const SUBVERB_FLAGS: &[(&str, FlagSpec)] = &[
     ("show", FlagSpec { switches: &["--json"], valued: &["--ledger", "--project"], rest: &[] }),
     ("list", FlagSpec { switches: &["--all", "--all-projects", "--mine", "--json", "--evidence"], valued: &["--owner", "--project"], rest: &[] }),
@@ -104,29 +91,7 @@ pub const SUBVERB_FLAGS: &[(&str, FlagSpec)] = &[
     }),
 ];
 
-/// The refusal of the first flag `fab task <subverb>` does not read, before anything runs; None when every flag
-/// either the subverb reads or another leg reads. gen3 has two tiers and gen5 keeps both (fleetd/argv.py:26-56,
-/// fleetd/follow.py:4508-4517):
-///
-/// 1. gen3's guard walks the WHOLE `fab task` pool — TASK_USAGE is "THE GUARD'S REGISTRY, AND IT IS PER VERB, NOT
-///    PER SUBVERB" (follow.py:4508-4513) — so a flag named on another leg PASSES the guard and the leg that does not
-///    read it refuses it: "fab task priorities: --evidence is not read by this verb" + the usage text. gen5 keeps that
-///    split: a flag TASK_USAGE names passes here, and the leg (cmd_task's leg_flags, handoff's foreign check, fenced's
-///    parser) refuses it with those words before it acts.
-/// 2. A flag TASK_USAGE names nowhere would exit 0 having ignored it — the silent-ignore defect the guard exists to
-///    stop — so the guard refuses it, and the hint and the no-near fallback print the subverb's OWN flags, never the
-///    whole pool: a hint that names a flag the verb refuses sends the agent in a circle (`fab task close task/N
-///    --sha X` once answered "did you mean: --why", and --why is then refused as unknown too, because close's own
-///    parser reads only --open-children-stay and --repo) — meta 12-15 04:08Z, chat 5b4d31b3f056.
-///
-/// The walk is gen3's (fleetd/argv.py:26-56): a valued flag takes the next word as its value, a bare `--` stops the
-/// walk, and the `=` form of a flag the verb reads is refused with its named form. A flag the subverb's own table
-/// holds but TASK_USAGE does not (standdown's --until) passes too: verbs.rs:210 lets standdown past the guard, so
-/// this walk is the only place it could be refused.
-///
-/// NNUTS: the mechanism that did this job before is gen3 ownerops.py:60-71 `unknown_flag(verb, args)` (whole-TASK_USAGE
-/// pool for `fab task`, ownerops.py:614; per-verb pools for the owner verbs). Tier 2's narrowing is the improvement
-/// meta asked for on top of the restoration; `TASK_SPEC` stays the fallback for a subverb the table does not know.
+/// The refusal of the first flag `fab task <subverb>` does not read, before anything runs; None when every flag either the subverb reads or another leg reads.
 pub fn unknown_flag(args: &[String]) -> Option<String> {
     let sub = args.first().map(String::as_str);
     let spec = sub
@@ -136,10 +101,6 @@ pub fn unknown_flag(args: &[String]) -> Option<String> {
         Some(sub) => format!("fab task {sub}"),
         None => "fab task".to_owned(),
     };
-    // gen3 fleetd/argv.py:26-56: args[0] is the subverb, the walk reads the rest; a valued flag takes the next word
-    // as its value, a bare `--` stops the walk, and the `=` form of a flag the verb reads is refused with its named
-    // form. A flag in the pool OR the subverb's own table passes: the pool flags are refused by the leg that does not
-    // read them ("is not read by this verb"), the table's by the parser arm that reads them.
     let mut i = 1;
     while i < args.len() {
         let word = args[i].as_str();
@@ -154,7 +115,6 @@ pub fn unknown_flag(args: &[String]) -> Option<String> {
             let in_pool = SWITCHES.contains(&name.as_str()) || VALUED.contains(&name.as_str());
             let in_spec =
                 spec.switches.contains(&name.as_str()) || spec.valued.contains(&name.as_str());
-            // gen3 argv.py:38-41: the `=` form of a flag the verb reads is refused, "write it `X VALUE`".
             if eq && (in_pool || in_spec) {
                 return Some(format!(
                     "unknown flag {word} for '{prog}'; write it `{name} VALUE`: {prog} reads no `=` form"
@@ -175,7 +135,6 @@ pub fn unknown_flag(args: &[String]) -> Option<String> {
                 };
                 return Some(format!("unknown flag {word} for '{prog}'; {said}"));
             }
-            // gen3 argv.py:28-30: a valued flag takes the next word as its value, so the walk steps over it.
             if VALUED.contains(&name.as_str()) || spec.valued.contains(&name.as_str()) {
                 i += 2;
                 continue;
@@ -183,14 +142,9 @@ pub fn unknown_flag(args: &[String]) -> Option<String> {
         }
         i += 1;
     }
-    // Every flag is named in TASK_USAGE or the subverb's own table: the leg refuses the foreign ones
-    // (gen3 follow.py:4508-4517).
     None
 }
 
-/// gen3 ownerops `unknown_flag` over argv `unknown_flag` and `unknown_flag_refusal` (fleetd_infra::argv): the refusal of the
-/// first long flag, before a bare `--` or a rest flag, that `verb`'s subverb does not read. `text_at` names, per subverb,
-/// how many positionals come before its text: there a flag-shaped word is text unless it nearly spells a real flag.
 pub fn guard(
     verb: &str,
     args: &[String],
@@ -214,7 +168,6 @@ pub fn guard(
     fleetd_infra::argv::unknown_flag(&prog, rest, &switches, spec.valued, text_at(sub.unwrap_or("")), spec.rest)
 }
 
-/// gen3 fleetd/argv.py suggest: the nearest known word as a hint (difflib's default cutoff, 0.6), or "".
 pub(crate) fn suggest(word: &str, known: &[&str]) -> String {
     fleetd_infra::argv::suggest(word, known)
 }
@@ -229,7 +182,6 @@ pub enum Arity {
     Many,
 }
 
-/// gen3 TASK_FLAGS.
 pub const TASK_FLAGS: [Flag; 21] = [
     Flag("--json", "json", Arity::Switch),
     Flag("--all", "all", Arity::Switch),
@@ -254,7 +206,6 @@ pub const TASK_FLAGS: [Flag; 21] = [
     Flag("--evidence", "evidence", Arity::Switch),
 ];
 
-/// gen3 `_take`: the flags' fields and the words left. A valued flag at the end is "wants a value".
 pub fn take(args: &[String], flags: &[Flag]) -> Result<(Map<String, Value>, Vec<String>), String> {
     let (mut fields, mut words) = (Map::new(), Vec::new());
     let mut i = 0;
@@ -292,8 +243,6 @@ pub struct Parsed {
     pub text: Vec<String>,
 }
 
-/// gen3 taskverbs `parsed`'s argparse: `id`, then `text` (nargs +) when `text` is asked, with `opts` anywhere.
-/// The error words are argparse's own.
 pub fn parse(args: &[String], opts: &[Opt], text: bool) -> Result<Parsed, String> {
     parse_with(args, opts, text, &|_, _| None)
 }
@@ -340,8 +289,6 @@ pub fn parse_with_appends(
     finish_parse(got, id, words, &missing, &unknown)
 }
 
-/// gen3 taskverbs `parsed`'s report arm: `opts` (the dests in `appends` gathered into a list, argparse's
-/// `action="append"`), then `title` (nargs +), added last, so argparse names it last among the missing.
 pub fn parse_titled(args: &[String], opts: &[Opt], appends: &[&str]) -> Result<Parsed, String> {
     let (got, positional, unknown) = scan(args, opts, appends, &|_, _| None)?;
     let mut missing: Vec<&str> = opts.iter().filter(|o| o.3 && !got.contains_key(o.1)).map(|o| o.0).collect();
@@ -445,7 +392,7 @@ mod tests {
     }
 
     #[test]
-    fn the_guard_reads_the_usage_as_gen3_does() {
+    fn the_guard_reads_the_usage_as_prior_does() {
         assert_eq!(
             unknown_flag(&w(&["add", "x", "--act", "--frob"])),
             None,
@@ -498,14 +445,7 @@ mod tests {
         );
     }
 
-    /// The parity teeth meta asked for (12-16, the priorities regression): SUBVERB_FLAGS must hold every flag
-    /// the parser arms accept. Each expectation is copied from the arm that parses the subverb — leg_flags
-    /// (verbs.rs) for the read verbs, the fenced Opt match (verbs.rs) for the write verbs, update.rs OPTS,
-    /// report.rs OPTS, places.rs `names`, handoff.rs's because-only rule — so the table is written against
-    /// the same source of truth the parser is. A flag a parser accepts that the table does not hold makes the
-    /// guard refuse a call gen3 answers, which is exactly what `priorities --mine` did (e8860f634a).
-    /// The `==` comparison fails both ways: an accepted flag the table drops AND a held flag the parser
-    /// dropped (the table would then hint a flag the verb refuses).
+    /// The parity teeth meta asked for: SUBVERB_FLAGS must hold every flag the parser arms accept.
     fn table_parity(sub: &str, switches: &[&str], valued: &[&str]) {
         let spec = SUBVERB_FLAGS
             .iter()
@@ -555,10 +495,10 @@ mod tests {
         ); // places.rs `names`
     }
 
-    /// The regression itself, from the other side: every flag the parser arms accept must pass the guard,
-    /// a foreign leg flag must pass the guard and be refused by the leg ("is not read by this verb"),
-    /// and a flag no arm holds must still be refused. The guard runs before the parser, so a table gap turns
-    /// an accepted call into exit 2 — `fab task priorities --mine` did exactly that (meta 12-16 05:10Z).
+    /// The regression itself, from the other side: every flag the parser arms accept must pass the guard, a foreign leg
+    /// flag must pass the guard and be refused by the leg ("is not read by this verb"), and a flag no arm holds must
+    /// still be refused. The guard runs before the parser, so a table gap turns an accepted call into exit 2 — `fab
+    /// task priorities --mine` did exactly that.
     #[test]
     fn the_guard_answers_every_flag_the_arms_accept() {
         let accepted: &[(&str, &[&str])] = &[
@@ -601,19 +541,14 @@ mod tests {
                 );
             }
         }
-        // A flag no arm holds still refuses, in the verb's own words (the narrowed pool: meta 12-15 04:08Z).
+        // A flag no arm holds still refuses, in the verb's own words.
         assert!(unknown_flag(&w(&["priorities", "--minee"]))
             .unwrap()
             .starts_with("unknown flag --minee for 'fab task priorities'; did you mean: --mine"));
     }
 
-    /// gen3 ownerops.py:614 guards over the WHOLE TASK_USAGE pool before cmd_task, so a flag another leg reads
-    /// passes the guard and the leg refuses it: "fab task priorities: --evidence is not read by this verb\n{TASK_USAGE}"
-    /// (follow.py:4514-4517). A guard that refused it first with its own words would answer the red fixture's one
-    /// remaining call differently from gen3 (the priorities parity test, blackbox 08).
     #[test]
     fn a_foreign_leg_flag_passes_the_guard_and_the_leg_names_it() {
-        // priorities reads no --evidence (leg_flags, verbs.rs); list does. gen3 answers the same call the same way.
         assert_eq!(unknown_flag(&w(&["priorities", "--evidence"])), None);
         assert_eq!(unknown_flag(&w(&["show", "task/1", "--because", "x"])), None);
         assert_eq!(unknown_flag(&w(&["show", "task/1", "--mine"])), None);

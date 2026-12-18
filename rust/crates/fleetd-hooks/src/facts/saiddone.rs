@@ -1,23 +1,3 @@
-//! said-done's world-state reads (rules/said_done.ts, gen3 rust/crates/fleetd-rulehost/src/saiddone_facts.rs at 53b388d0,
-//! the hosted fleetd/bones/saiddone.py `at_stop`).
-//!
-//! - `saiddone.turn` ({path, scan_bytes, whole?}) is the turn that just ended, read from the transcript's tail (gen3
-//!   `r1_facts::tail_lines`, then fleetd/hooks/promises.py `turn`), or null when no turn opens in it. A Claude Code
-//!   transcript's turn is the main chain's: a sidechain record, a meta record or a tool result never opens it, and a
-//!   sidechain record adds nothing to it. It is answered as structure only (which record opens the turn, which blocks are
-//!   the assistant's, each tool result's text): `{prompt_id, prompt, parts, results}`. Keep every tool call, its
-//!   consumed `[key, value]` pairs in transcript order, and the text after the last call (`said_done.ts` `acts` and
-//!   `finalOf`). An agy transcript (`promises._agy`) is answered as `{agy: rows}`: its records from the newest USER_INPUT on
-//!   (every record when it holds none).
-//!   It carries only what said_done.ts judges a promise against ([`Acts`]): no input of a call that is no act, a tool's
-//!   long text cut to its head and the words past it that can name a task or a seat ([`act_text`]), of a result only the
-//!   words that can name a task, and an agy transcript from the record that opens its turn. `whole` keeps every record and
-//!   result as hub_load_guard.ts reads them.
-//! - `saiddone.state` (seat) is `<global>/.state/said-done/<seat>.json` as `pk.read_json(path, default={}) or {}` reads
-//!   it: the document, or {} when it is absent, unreadable or not JSON.
-//!
-//! Both read through fleetd-infra's no-follow open (checks/failopen.go): a link or a FIFO in place of the file reads as
-//! nothing there, as an unreadable file does in gen3.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -90,8 +70,6 @@ pub(crate) fn read_state_doc(global_dir: &Path, seat: &str) -> Option<Value> {
     fleetd_infra::json::decode::<Value>(&bytes).ok()
 }
 
-/// gen3 `r1_facts::tail_lines`: borrowed line slices from the tail buffer, dropping the first line when cut mid-file
-/// and any trailing partial line with no newline.
 fn tail_slices(raw: &[u8], cut: bool) -> Vec<&[u8]> {
     let body = if cut {
         let Some(nl) = raw.iter().position(|&b| b == b'\n') else { return Vec::new() };

@@ -1,10 +1,5 @@
 // Work-in-progress and new-work evidence at the spawn door, ADVISORY by default (`spawn.wip_mode`: advise | refuse).
 //
-// Gen5-only (rules/gen5-only.txt). The owner, 12-09 19:10Z: "well that's an obvious failure mode to design around, huh?";
-// 12-08: "flag partly-completed work for completion before we accidentally write duplicate versinos"; 12-09 19:28Z: "a new thing is only allowed to be created if 1) its predecessor attempts(s) ahve been exhaustively searched for and evaluated, and 2) cleared with me".
-// The fleet started work faster than it landed it (1,429 lanes created 12-06 to 12-09 against about 88 lands a day; 1,076
-// lanes older than 12 h not on main by ancestry, 12-09 19:20Z), and nothing at the spawn door read that.
-//
 // A build or fix spawn (`classbrief.agent_types`) gets ONE note (advise) or, under `spawn.wip_mode = refuse`, a refusal:
 // 1. new work: a brief with no PRIOR-ART line shows no predecessor search; PRIOR-ART none-found owes the owner's clearance
 //    (`OWNER-CLEARED-NEW: <chat row or word id>`); a PRIOR-ART line naming a predecessor owes where it stopped

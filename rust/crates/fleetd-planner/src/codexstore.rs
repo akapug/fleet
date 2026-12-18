@@ -1,8 +1,3 @@
-//! The native Codex store's read side: gen3 fleetd/codexstore.py `legacy_census` over the proxy's pool dir, with the
-//! eligibility policy that withholds a member (`<global>/codex/{state.json,eligibility-policy.json}`). Each file is read
-//! only when it is a private regular file reached through no link; a store or policy that does not read makes the census
-//! UNKNOWN, never an empty pool. Nothing here writes: pool changes and the reset attempts' writer are gen3's
-//! codexpool/codexstore, not served on this front.
 
 use crate::credhomes::{self, PoolCensus, PoolKind};
 use fleetd_infra::fs::HeldDirectory;
@@ -92,7 +87,6 @@ impl CodexIdentity {
     }
 }
 
-/// Canonical conflict-rejecting Codex identity resolver (matches gen3 `codexstore.py` & Go proxy).
 fn resolve_codex_identity(auth: &Value) -> CodexIdentity {
     let Some(auth_obj) = auth.as_object() else {
         return CodexIdentity { account_id: None, user_id: None, conflict: false };
@@ -427,7 +421,6 @@ impl Store {
         Ok(())
     }
 
-    /// gen3 codexstore.py `legacy_census`: the pool dir's files, a member the policy withdraws held back.
     pub fn legacy_census(&self, pool_dir: &Path) -> PoolCensus {
         let policy = match self.read_policy().and_then(|doc| policy_map(&doc)) {
             Ok(p) => p,

@@ -1,52 +1,6 @@
-//! `fleetd commit-guard install --repo DIR [--apply] [--profile leak|rail]`: write the native leak guard into one repository's
-//! hooks (gen3 scripts/install_commithooks.py `GuardInstaller.install_guard`, the leak profile), or convert a rail repository's
-//! gen3 rail chain to the native rail guard (`--profile rail`, below). The kept client's
-//! `fab work install-guard --apply` runs this, then reads the chain back (verifyGuardChain): this verb's exit code is never
-//! the verdict.
-//!
-//! THE VENUE. The hooks git runs (`git rev-parse --git-path hooks`) when they are the repository's own `<common dir>/hooks`; when
-//! `core.hooksPath` names the gen5 land door's directory (scripts/land-door-hook, which chains every door to
-//! `<common dir>/hooks`), that chained directory. Any other `core.hooksPath` (a tracked hooks source, a shared directory) is
-//! refused by name: gen3's chained `fab-hooks` venue and its legacy mirror have no port. A linked worktree never writes the
-//! shared venue: it is refused, naming the primary checkout that owns it.
-//!
 //! A RAIL IS NEVER DOWNGRADED. A rail declaration (`fab.guard.profile=rail`) or an installed rail (installed_profile: a
 //! managed reference-transaction or post-checkout, a managed commit-msg that is not a leak one, a managed pre-commit that is
 //! not a leak profile's, a scanner shelf carrying a rail scanner) refuses the install; its original owner cures it.
-//!
-//! WHAT IT WRITES. Each door's sealed hook (hooks.rs). A door that already holds a hook no installer manages keeps it as
-//! `<door>.fab-user`, which the guard runs first (gen3's companion); a managed hook of any generation is replaced. A frozen hooks
-//! directory gets its write bit for the write and its mode back. Then `fab.guard.profile=leak` in the repository's config.
-//!
-//! WHAT IT BAKES. `identity_guard.allowed_identities` read for the repository's PROJECT (fab's project layer, then the host's
-//! override, then the shipped default; the project is the fleet registry's for this checkout), seeded from git's own
-//! author identity when it is empty (gen3: an empty list arms this installation with the installer's identity and writes
-//! no setting); `secret_guard.patterns` (refused when it does not compile) and `secret_guard.admit_file`; the estate's live
-//! `bin/fleetd` and `entry-points/fleet`.
-//!
-//! THE RAIL PROFILE (`--profile rail`) is the one conversion of a rail: a repository that declares the rail
-//! (`fab.guard.profile=rail`) or carries one gets gen3's rail pre-commit (v21), pre-merge-commit (v9) and pre-push (v19)
-//! replaced by native hooks (hooks.rs `render_rail`) that run the same refusing rungs, in gen3's order, through the live
-//! fleetd (the pre-push's trunk rungs: rail_push.rs). It is proven
-//! rung by rung before anything is written: every refusing rung gen3's door runs (its canonical set, `RAIL_RUNGS`, and every
-//! rung the installed door itself names) must have a native check, or the install is refused naming the rung. The rungs
-//! whose gen3 scanner judges only an enrolled repository (retired-word, hardcode, the private-name land-gated mode) are
-//! checked against this repository too: where gen3's would have judged, the install is refused. Each replaced gen3 door's
-//! bytes are kept beside it as `<door>.gen3-preimage` (git runs no name with a dot): `cp <door>.gen3-preimage <door>` is
-//! its rollback. The leak profile's refusal of a rail stays exactly as it was. Gen1's known rail message hooks convert
-//! with preimages kept; a hand-written hook is kept as `<door>.fab-user`. Gen3's leak commit-msg (provenance stamp)
-//! and post-commit (note and opted-out identity record) convert only on reviewed SHA-256 digests of the exact bytes.
-//! The native rail message hooks preserve that behavior (`hooks.rs` `rail_commit_msg`, `rail_post_commit`).
-//!
-//! THE RESTORE. gen3's pre-push (v18 and on) ran the trunk rungs, push-tests among them, in a leak repository too; gen3's own
-//! native leak conversion (11-14) replaced it with a leak pre-push that runs none and kept the old bytes beside it as
-//! `pre-push.v18`. Such a repository's pushes have run no push tests since, and `fleet land` refuses it. The rail profile
-//! restores it: a leak chain (declared or installed) whose kept `pre-push.v18` matches its reviewed digest in
-//! rail-reviewed-predecessors.json (key `pre-push.v18`; exact bytes, never a banner) and runs the push-tests rung converts to
-//! the native rail, every rung the kept hook ran proven native as for any rail predecessor. The sealed native leak doors it
-//! replaces are kept as `<door>.leak-preimage`, and the rollback names the declaration to put back. The plan and the publish
-//! run under the installer lock (`native-guard.lock`) through the one rail transaction, and just before it publishes the
-//! restore rechecks that the kept `pre-push.v18` is still the snapshot it approved, bytes, mode and pinned digest.
 //!
 //! PUSH-TESTS IS NEVER DROPPED SILENTLY. In any profile, a chain whose pre-push runs the push-tests rung is never replaced by
 //! one that does not: the rail profile requires the rung of every pre-push it writes (RAIL_RUNGS), and the leak profile, whose
@@ -66,11 +20,10 @@ use super::git::Repo;
 use super::hooks;
 
 const USAGE: &str = "usage: fleetd commit-guard install [--repo DIR]... [--registered] [--repos-from FILE] [--list | --apply] [--profile leak|rail] [--downgrade-push-tests]";
-/// gen3 `_selection`: an environment that redirects git makes the venue UNKNOWN.
 const SELECTORS: [&str; 12] = ["GIT_DIR", "GIT_COMMON_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY",
     "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_CONFIG", "GIT_CONFIG_PARAMETERS", "GIT_CONFIG_COUNT", "GIT_CONFIG_GLOBAL",
     "GIT_CONFIG_SYSTEM", "GIT_NAMESPACE"];
-const LAND_DOOR_HEADER: &str = "# scripts/land-door-hook: the client half of fleet-gen5's land door.";
+const LAND_DOOR_HEADER: &str = "# scripts/land-door-hook: the client half of fleet's land door.";
 
 /// The settings the render bakes, read once.
 pub struct Baked {
@@ -99,6 +52,17 @@ fn json_of(v: &fleetd_infra::pyjson::PyJson) -> serde_json::Value {
 fn product(global: &Path, fab_home: &Path, top: &Path) -> Result<(Product, Option<String>), String> {
     let project = fleetd_infra::routeread::project_of(top, &global.join("registry.json"))?;
     Ok((Product::fab(fab_home, Some(global), Catalog::shipped_fab()), project))
+}
+
+fn hardcode_repo_rung_file(global: &Path, fab_home: &Path, top: &Path) -> Result<String, String> {
+    let (fab, project) = product(global, fab_home, top)?;
+    let val = fab
+        .lookup("hardcode.repo_rung_file", project.as_deref())
+        .map(|(v, _)| json_of(&v))
+        .ok_or_else(|| "settings authority UNKNOWN for hardcode.repo_rung_file".to_owned())?;
+    val.as_str()
+        .map(|s| s.trim().to_owned())
+        .ok_or_else(|| "hardcode.repo_rung_file UNKNOWN".to_owned())
 }
 
 /// Read what the render bakes.
@@ -176,10 +140,9 @@ fn canon(p: &Path) -> PathBuf {
     std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf())
 }
 
-/// The declared guard profile (`fab.guard.profile` / `helm.guard.profile`), refusing a rail or a conflicting one.
 fn checked_profile(repo: &Repo) -> Result<(), String> {
     let mut seen = Vec::new();
-    for key in ["fab.guard.profile", "helm.guard.profile"] {
+    for key in ["fab.guard.profile", "fleet.guard.profile"] {
         let o = repo.git(&["config", "--get", key]);
         if o.rc == Some(1) && o.out.is_empty() {
             continue;
@@ -201,23 +164,15 @@ fn checked_profile(repo: &Repo) -> Result<(), String> {
     Ok(())
 }
 
-/// gen3 install_commithooks.py GuardInstaller.RAIL: the doors only a rail profile manages (and gen3's own leak commit-msg).
 const RAIL: [&str; 3] = ["reference-transaction", "post-checkout", "commit-msg"];
-/// gen3's leak commit-msg (leakhooks.py COMMIT_MESSAGE_HOOK under scannercheck.MARK): a leak door, never a rail.
-const GEN3_LEAK_MESSAGE: &str = "# fab work managed hook: commit-msg leak-profile v1";
-const GEN3_MARK: &str = "# native leak guard v1";
-/// gen3 scannercheck.REQUIRED: the leak profile's scanner shelf. Any other `.py` on a `.fab-scanners` shelf is a rail's.
+const PRIOR_LEAK_MESSAGE: &str = "# fab work managed hook: commit-msg leak-profile v1";
+const PRIOR_MARK: &str = "# native leak guard v1";
 const LEAK_SCANNERS: [&str; 22] = ["nevertrack.py", "publish_law.py", "catalog_names.py", "fleetroots.py", "fleetlegacy.py",
     "conflict_marker.py", "secret_guard.py", "private_names.py", "identity_guard.py", "seamdeclare.py", "seamceil.py",
     "change_notes.py", "hostpath_guard.py", "commit_note.py", "hardcode.py", "settings_catalog.py", "retired_word.py", "argv.py",
     "devtool_guard.py", "runner_manifest.py", "retired_word.ratchet_file.json", "help_companion.py"];
 const RAIL_REFUSED: &str = "rail protection cannot be replaced or downgraded by leak birth/conversion; original rail owner cures it";
 
-/// gen3 GuardInstaller.installed_profile: the guard profile the hooks directory already carries, read from the hooks
-/// themselves (a declaration can be missing or stale). "rail" when any managed RAIL door other than a leak commit-msg is
-/// there, a managed pre-commit is not a leak profile's, or the scanner shelf holds a scanner the leak profile does not
-/// ship; "leak" when only leak doors are managed; None when no managed hook is there. An unreadable hook or shelf is
-/// UNKNOWN, refused.
 pub fn installed_profile(hooks_dir: &Path) -> Result<Option<&'static str>, String> {
     let (mut found, mut unread) = (false, None);
     for name in RAIL.iter().chain(hooks::DOORS.iter()) {
@@ -234,7 +189,7 @@ pub fn installed_profile(hooks_dir: &Path) -> Result<Option<&'static str>, Strin
         }
         let head: Vec<&str> = text.lines().take(8).collect();
         let native_message = *name == "commit-msg"
-            && ((head.contains(&GEN3_LEAK_MESSAGE) && head.contains(&GEN3_MARK))
+            && ((head.contains(&PRIOR_LEAK_MESSAGE) && head.contains(&PRIOR_MARK))
                 || (head.contains(&hooks::MARK) && head.iter().any(|l| l.starts_with(&format!("{} commit-msg leak-profile ", hooks::MANAGED)))));
         if (RAIL.contains(name) && !native_message) || (*name == "pre-commit" && !text.contains("leak-profile")) {
             return Ok(Some("rail"));
@@ -285,8 +240,6 @@ fn plan(hooks_dir: &Path, rendered: &[(&'static str, String)]) -> Result<Plan, S
     Ok(out)
 }
 
-/// The registered checkouts (gen3 `--registered`): every non-retired project path in the fleet registry
-/// (`<global>/registry.json`) and fab's authored registry (`<fab home>/_global/registry-authored.json`), sorted, each once.
 pub fn registered(global: &Path, fab_home: &Path) -> Result<Vec<PathBuf>, String> {
     let mut out = std::collections::BTreeSet::new();
     for file in [global.join("registry.json"), fab_home.join("_global").join("registry-authored.json")] {
@@ -306,8 +259,7 @@ pub fn registered(global: &Path, fab_home: &Path) -> Result<Vec<PathBuf>, String
     Ok(out.into_iter().collect())
 }
 
-/// The verb. `estate` is the gen5 estate root (`release.gen5_follow.estate_root`), `global` the fleet's `_global`. Each
-/// repository is planned (and with `--apply` written) on its own; a sweep's refusal names its repository and the pass goes on.
+/// The verb.
 pub fn main(args: &[String], estate: &Path, global: &Path, out: &mut dyn Write, err: &mut dyn Write) -> i32 {
     let (mut repos, mut apply, mut profile, mut all, mut from, mut list) = (Vec::new(), false, None, false, None, false);
     let mut downgrade = false;
@@ -432,7 +384,6 @@ pub fn install(root: &Path, estate: &Path, global: &Path, fab_home: &Path, apply
     // Held across the plan, the publish, the downgrade log and the config commit: one installer at a time plans and writes a venue.
     let _lock = installer_lock(&repo, apply, "guard")?;
     checked_profile(&repo)?;
-    // An installed rail is never downgraded, whatever the declarations say (gen3 install_guard reads the hooks too).
     if installed_profile(&hooks_dir)? == Some("rail") {
         return Err(RAIL_REFUSED.into());
     }
@@ -509,10 +460,6 @@ pub fn install(root: &Path, estate: &Path, global: &Path, fab_home: &Path, apply
 
 // ------------------------------------------------------------------------------------------------------------ the rail profile
 
-/// gen3's rail chain, door by door: every rung that REFUSES there (gen3 rail pre-commit v21, pre-merge-commit v9, pre-push
-/// v19, gen1 rail commit-msg v4 and gen3's commit-msg provenance stamp, whose unreadable policy refuses; seam-land, deleted
-/// by gen3 itself on 11-16 (task/12352), runs nothing). The WARN-only rungs never refused a commit, and post-commit refuses
-/// nothing.
 pub const RAIL_RUNGS: [(&str, &[&str]); 5] = [
     ("pre-commit", &["lane-discipline", "identity", "in-flight-gate", "retired-word", "extraction-carry", "conflict-marker", "private-name",
         "secret", "seam-declare", "runner-manifest", "change-note", "help-companion", "hardcode", "never-track"]),
@@ -521,17 +468,13 @@ pub const RAIL_RUNGS: [(&str, &[&str]); 5] = [
     ("pre-push", &["shared-history", "push-land", "lease-fence", "push-tests", "hostpath"]),
     ("post-commit", &[]),
 ];
-/// The refusing rungs a native rail door runs (`fleetd commit-guard <rung>`; extraction-carry is `verify-carry`; lease-fence
-/// runs the rungs gen3 rode on it, lane-base and authorship, and shared-history the public-trailers one).
 pub const RAIL_NATIVE: [&str; 21] = ["trailer", "commit-message", "lane-discipline", "identity", "in-flight-gate", "retired-word", "extraction-carry", "conflict-marker",
     "private-name", "secret", "seam-declare", "runner-manifest", "change-note", "help-companion", "hardcode", "never-track", "shared-history",
     "push-land", "lease-fence", "push-tests", "hostpath"];
-/// The gen3 rungs that run nothing (gen3 land/pushhook/cli.py DELETED).
-const GEN3_DELETED: [&str; 3] = ["trunk-door", "seam-ratchet", "seam-land"];
-const PREIMAGE: &str = "gen3-preimage";
+const PRIOR_DELETED: [&str; 3] = ["trunk-door", "seam-ratchet", "seam-land"];
+const PREIMAGE: &str = "prior-preimage";
 /// A restored leak chain's native door, kept beside its rail successor.
 const LEAK_PREIMAGE: &str = "leak-preimage";
-/// gen3's pre-push v18, as gen3's native leak conversion (11-14) kept it beside the leak pre-push that replaced it.
 const KEPT_PRE_PUSH: &str = "pre-push.v18";
 
 /// Operator evidence beside the hooks, outside the tracked tree. Never generated by this installer.
@@ -540,20 +483,16 @@ const RAIL_PREDECESSORS: &str = "rail-reviewed-predecessors.json";
 #[derive(serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RailPredecessors {
-    /// A restored leak chain has no gen3 pre-commit or pre-merge-commit to pin; any gen3 one converts only on its digest.
     #[serde(rename = "pre-commit", default)]
     pre_commit: Option<String>,
     #[serde(rename = "pre-merge-commit", default)]
     pre_merge_commit: Option<String>,
-    /// A rail without a gen3 pre-push has none to pin; one with it converts only on its reviewed digest.
     #[serde(rename = "pre-push", default)]
     pre_push: Option<String>,
-    /// A message door that is neither gen1's known one nor hand-written converts only on its reviewed digest.
     #[serde(rename = "commit-msg", default)]
     commit_msg: Option<String>,
     #[serde(rename = "post-commit", default)]
     post_commit: Option<String>,
-    /// The gen3 pre-push a leak chain kept (KEPT_PRE_PUSH): the one predecessor a restore converts from.
     #[serde(rename = "pre-push.v18", default)]
     kept_pre_push: Option<String>,
 }
@@ -590,14 +529,10 @@ fn rail_predecessors(evidence: Option<&super::rail_transaction::Snapshot>) -> Re
     }
 }
 
-/// Whether an installer-managed pre-push runs the push-tests rung: gen3's names it (`fab_rung=push-tests`, `fab_run_rung
-/// push-tests`), a native rail one calls it.
 fn runs_push_tests(text: &str) -> bool {
     hooks::managed(text) && (hook_rungs(text).contains("push-tests") || rendered_rungs(text).contains("push-tests"))
 }
 
-/// The gen3 pre-push a leak chain kept, when it is the reviewed predecessor a restore converts from: None when none is kept;
-/// refused when one is kept whose exact bytes are not the reviewed digest, or which runs no push-tests rung.
 fn restorable(hooks_dir: &Path, pins: Option<&RailPredecessors>) -> Result<Option<(String, super::rail_transaction::Snapshot)>, String> {
     let path = hooks_dir.join(KEPT_PRE_PUSH);
     let Some(approved) = super::rail_transaction::snapshot(&path).map_err(|e| format!("read {KEPT_PRE_PUSH}: {e}"))? else { return Ok(None) };
@@ -619,9 +554,6 @@ fn native_leak_door(door: &str, body: &str) -> bool {
     hooks::sealed(body) && head.contains(&hooks::MARK) && head.contains(&format!("{} {door} leak-profile native v1", hooks::MANAGED).as_str())
 }
 
-/// The message doors this profile converts without a reviewed digest: Gen1's known rail doors, a sealed native rail
-/// render, or a hand-written hook kept as a `.fab-user` companion. Gen3's leak doors still require exact reviewed pins
-/// even though the native rail replacements now preserve their provenance behavior.
 fn known_message_door(door: &str, body: &str) -> bool {
     let (line, scanner) = match door {
         "commit-msg" => ("commit-msg v4", ".fab-scanners/trailer_rung.py"),
@@ -629,12 +561,10 @@ fn known_message_door(door: &str, body: &str) -> bool {
         _ => return false,
     };
     let head: Vec<&str> = body.lines().take(8).collect();
-    let gen1 = head.contains(&format!("{} {line}", hooks::MANAGED).as_str()) && body.contains(scanner);
-    gen1 || !hooks::managed(body) || (hooks::sealed(body) && head.contains(&hooks::RAIL_MARK))
+    let early = head.contains(&format!("{} {line}", hooks::MANAGED).as_str()) && body.contains(scanner);
+    early || !hooks::managed(body) || (hooks::sealed(body) && head.contains(&hooks::RAIL_MARK))
 }
 
-/// The rungs a gen3 hook names: `fab_rung=<rung>`, `fab_scanner_missing <rung>` and `fab_run_rung <rung>` (a shell
-/// variable is the helper's own parameter, not a rung).
 pub fn hook_rungs(text: &str) -> std::collections::BTreeSet<String> {
     let mut out = std::collections::BTreeSet::new();
     for line in text.lines() {
@@ -656,7 +586,7 @@ fn required_rungs(door: &str, installed: Option<&str>) -> std::collections::BTre
     if let Some(text) = installed.filter(|t| hooks::managed(t)) {
         want.extend(hook_rungs(text));
     }
-    want.retain(|r| !GEN3_DELETED.contains(&r.as_str()));
+    want.retain(|r| !PRIOR_DELETED.contains(&r.as_str()));
     want
 }
 
@@ -689,7 +619,7 @@ fn rendered_rungs(text: &str) -> std::collections::BTreeSet<&str> {
 /// The declared guard profile, or None; conflicting or unreadable declarations refuse.
 fn declared(repo: &Repo) -> Result<Option<String>, String> {
     let mut seen = Vec::new();
-    for key in ["fab.guard.profile", "helm.guard.profile"] {
+    for key in ["fab.guard.profile", "fleet.guard.profile"] {
         let o = repo.git(&["config", "--get", key]);
         if o.rc == Some(1) && o.out.is_empty() {
             continue;
@@ -713,8 +643,6 @@ fn baked_value(text: &str, key: &str) -> Option<String> {
     text.lines().find_map(|l| l.strip_prefix(&format!("{key}="))).map(|v| v.trim().trim_matches('\'').trim_matches('"').to_owned()).filter(|v| !v.is_empty())
 }
 
-/// The private-name audience: the repository's declaration (`fab.audience`, else the legacy `helm.audience`), else the one
-/// its installed rail pre-commit was rendered with (gen3 resolved it from the remotes' visibility at install).
 fn audience(repo: &Repo, pre_commit: Option<&str>) -> Result<String, String> {
     use super::rail_private_name::{AUDIENCES, AUDIENCE_KEY, LEGACY_AUDIENCE_KEY};
     for key in [AUDIENCE_KEY, LEGACY_AUDIENCE_KEY] {
@@ -729,7 +657,6 @@ fn audience(repo: &Repo, pre_commit: Option<&str>) -> Result<String, String> {
         "the private-name audience is UNKNOWN: no fab.audience declaration and no installed rail pre-commit names one; declare it (git config fab.audience LOCAL|TEAM|WORLD)".into())
 }
 
-/// Installed Gen3 commit and merge doors must prove their retired-word binding is inactive; pre-push never reads it.
 fn retired_word_shelf(hooks_dir: &Path, current: &[Option<String>]) -> Result<String, String> {
     use super::rail_scope::{validated_inactive_binding, DEFAULT_LEDGER};
     let shelf = hooks_dir.join(".fab-scanners");
@@ -778,7 +705,6 @@ pub fn install_rail_paused(root: &Path, estate: &Path, global: &Path, fab_home: 
     let pin_path = hooks_dir.join(RAIL_PREDECESSORS);
     let evidence = snapshot(&pin_path).map_err(|e| format!("read {RAIL_PREDECESSORS}: {e}"))?;
     let pins = rail_predecessors(evidence.as_ref())?;
-    // THE RESTORE: a leak chain is converted only on the reviewed gen3 pre-push it kept, which ran the push-tests rung.
     let (kept, approved) = match if declared.as_deref() == Some("rail") || installed == Some("rail") { None } else { restorable(&hooks_dir, pins.as_ref())? } {
         Some((text, snap)) => (Some(text), Some(snap)),
         None => (None, None),
@@ -789,13 +715,12 @@ pub fn install_rail_paused(root: &Path, estate: &Path, global: &Path, fab_home: 
     if kept.is_none() && declared.as_deref() != Some("rail") && installed != Some("rail") {
         return Err("no rail here: the rail profile converts a declared or installed rail; to birth one, declare it first (git config fab.guard.profile rail)".into());
     }
-    if kept.is_some() && repo.git(&["config", "--get", "helm.guard.profile"]).ok() {
-        return Err("the legacy helm.guard.profile declaration would contradict the restored rail; remove it first (git config --unset helm.guard.profile)".into());
+    if kept.is_some() && repo.git(&["config", "--get", "fleet.guard.profile"]).ok() {
+        return Err("the legacy fleet.guard.profile declaration would contradict the restored rail; remove it first (git config --unset fleet.guard.profile)".into());
     }
     let restoring = kept.is_some();
     let accepted = |door: &str, body: &str| pins.as_ref().is_some_and(|p| p.matches(door, body)) || known_message_door(door, body)
         || (restoring && native_leak_door(door, body));
-    // The rungs each door must keep: its own predecessor's and, on a restore, the kept gen3 pre-push's.
     let lineage = |door: &str, current: Option<&str>| {
         let mut want = required_rungs(door, current);
         if door == "pre-push" {
@@ -834,6 +759,15 @@ pub fn install_rail_paused(root: &Path, estate: &Path, global: &Path, fab_home: 
     if let Some(found) = super::rail_scope::carried(&repo, &super::rail_scope::REGISTRIES)?.first() {
         return Err(format!("this tree ships a settings registry ({found}), where the hardcode rung refuses, and it has no native check"));
     }
+    let repo_rung_file = hardcode_repo_rung_file(global, fab_home, &top)?;
+    if !repo_rung_file.is_empty() {
+        let carried_rung = super::rail_scope::carried(&repo, &[repo_rung_file.as_str()])?;
+        if !carried_rung.is_empty() || std::fs::symlink_metadata(top.join(&repo_rung_file)).is_ok() {
+            return Err(format!(
+                "this repository declares its own hardcode rung ({repo_rung_file}, from hardcode.repo_rung_file), which has no native check"
+            ));
+        }
+    }
     let admit_id_len = pre_commit.and_then(|t| baked_value(t, "private_name_id_len")).and_then(|v| v.parse().ok())
         .unwrap_or(super::rail_private_name::ADMIT_ID_LEN);
     let live = estate.join("live");
@@ -867,8 +801,6 @@ pub fn install_rail_paused(root: &Path, estate: &Path, global: &Path, fab_home: 
         }
     }
     let mut steps = plan(&hooks_dir, &rendered)?;
-    // Each gen3 door replaced keeps its bytes beside it, and on a restore each native leak door: the preimage a rollback
-    // copies back.
     let mut rollback = Vec::new();
     for (door, text) in hooks::RAIL_DOORS.iter().zip(&current) {
         let Some(old) = text.as_deref() else { continue };

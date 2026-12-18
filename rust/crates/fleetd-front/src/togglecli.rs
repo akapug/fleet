@@ -1,16 +1,8 @@
-//! `fleet seat toggle [NAME [on|off]] [--json] [--because TEXT]` (gen3 `fleetd/seats/verbs.py:416 toggle` over
-//! `fleetd/alive_toggles.py` `api`/`inspect`): the alive switches, read and written through the one fleet settings product
-//! (`fleetd-store::settings::products_write::set_key`), so every write takes its catalog check, file lock and
-//! `settings-changes.jsonl` ledger line. Bound into duty 2 by the front (`with_toggle`); the seats crate cannot reach the
-//! settings writer on its own.
-//!
-//! `hook.<rung>` toggles are membership of `judge.rungs`, inserted before the first of the catalog default's later rungs
-//! (gen3's ordering rule) and removed by exact name.
 
 use fleetd_infra::argv::asks_help;
 use fleetd_infra::duty::{Call, CliAnswer, Duty, Refusal, Writes, WORDS_OP};
 use fleetd_store::settings::products_write::{SetOpts, WriteResult};
-use fleetd_store::settings::{catalog::Catalog, products::Product, val};
+use fleetd_store::settings::{catalog::Catalog, products::Product, rungs::rungs_after, val};
 use serde_json::{json, Map, Value};
 use std::collections::BTreeSet;
 use std::path::Path;
@@ -44,7 +36,6 @@ const REGISTRY: [Spec; 14] = [
 
 fn spec(name: &str) -> Option<&'static Spec> { REGISTRY.iter().find(|s| s.name == name) }
 
-/// gen3 `alive_toggles.enabled`: the switch's own value, and for `actuators.*` the global `actuators.enabled` too.
 fn enabled(product: &Product, name: &str) -> Result<bool, String> {
     if let Some(member) = hook_member(name) {
         let value = read(product, "judge.rungs")?;
@@ -59,8 +50,7 @@ fn enabled(product: &Product, name: &str) -> Result<bool, String> {
     Ok(true)
 }
 
-/// The switch's value as the settings product folds it (override, else the catalog default). A read that fails is Err,
-/// never the default: an unreadable settings file must not read as the owner's approval (gen3 `_read_shared`'s fault).
+/// The switch's value as the settings product folds it (override, else the catalog default).
 fn read(product: &Product, key: &str) -> Result<Value, String> {
     settings_fault(product)?;
     let (doc, fault) = fleetd_store::settings::products::read_file_shared(&product.own_path);
@@ -127,20 +117,6 @@ fn inspect(product: &Product, name: Option<&str>) -> Value {
     Value::Object(out)
 }
 
-/// `judge.rungs` with `member` added (before the first rung the catalog default puts later, gen3's order rule) or removed.
-fn rungs_after(current: &Value, member: &str, on: bool, default: &[String]) -> Result<Value, String> {
-    let words: Vec<String> = current.as_array().ok_or("hook list is not a list of rung names")?
-        .iter().filter_map(|v| v.as_str().map(str::to_owned)).collect();
-    if current.as_array().is_some_and(|a| a.len() != words.len()) { return Err("hook list is not a list of rung names".into()); }
-    if !on { return Ok(json!(words.into_iter().filter(|w| w != member).collect::<Vec<_>>())); }
-    if words.contains(&member.to_owned()) { return Ok(json!(words)); }
-    let mut words = words;
-    let later: Vec<&str> = match default.iter().position(|d| d == member) { Some(i) => default[i + 1..].iter().map(String::as_str).collect(), None => Vec::new() };
-    let at = words.iter().position(|w| later.contains(&w.as_str())).unwrap_or(words.len());
-    words.insert(at, member.to_owned());
-    Ok(json!(words))
-}
-
 fn json_line(v: &Value) -> CliAnswer {
     CliAnswer::out(0, vec![serde_json::to_string(v).unwrap_or_default()])
 }
@@ -197,16 +173,21 @@ fn serve(product: &Product, caps: Option<&BTreeSet<String>>, who: &str, name: Op
         return CliAnswer::out(1, vec![refusal.to_string()]);
     }
     // Do not overwrite an intervening edit to the shared list computed below.
-    let expected_version = member.map(|_| product.version());
+    let expected_version = match member {
+        Some(_) => match product.version() {
+            Ok(v) => Some(v),
+            Err(why) => return CliAnswer::refuse(2, format!("{why}; nothing was written")),
+        },
+        None => None,
+    };
     let (key, value) = match (s, member) {
         (Some(s), _) => {
             let v = match s.on_str { Some(on) => json!(if action == "on" { on } else { "off" }), None => json!(action == "on") };
             (s.key, v)
         }
         (None, Some(member)) => {
-            let default: Vec<String> = defaults.iter().filter_map(|v| v.as_str().map(str::to_owned)).collect();
             let current = match read(product, "judge.rungs") { Ok(v) => v, Err(why) => return CliAnswer::refuse(2, why) };
-            match rungs_after(&current, member, action == "on", &default) {
+            match rungs_after(&product.cat, &current, member, action == "on") {
                 Ok(v) => ("judge.rungs", v),
                 Err(why) => return CliAnswer::refuse(2, why),
             }
@@ -275,7 +256,6 @@ impl Duty for Switches {
                     _ => return Ok(CliAnswer::refuse(2, TOGGLE_USAGE.into()).to_value()),
                 };
                 let mut answer = serve(product, caps.as_ref(), call.caller_text("name").unwrap_or(""), name, action, None);
-                // Gen3's actuator verb reports a refused mutation on stderr; seat toggle has its own envelope.
                 if answer.rc != 0 && !answer.lines.is_empty() { answer.notes.append(&mut answer.lines); }
                 answer
             }

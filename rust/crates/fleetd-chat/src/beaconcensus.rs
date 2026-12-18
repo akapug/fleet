@@ -1,4 +1,4 @@
-//! The seat-reachability census: `fleet beacons` (gen3 `fleetd/seats/beacons.py` `Beacons`, at origin/main of 12-05).
+//! The seat-reachability census: `fleet beacons`.
 //!
 //! One process census, one roster snapshot and one registry snapshot for the fleet. For each seat in alarm scope (`roll`)
 //! it judges every registered or census-found waiter (LIVE, GHOST, UNKNOWN, a terminal end), reads the seat's owed backlog
@@ -6,18 +6,8 @@
 //! verdict on the beacon ladder (covered, WAKING, BUSY, DEAF, DEAF-IN-EFFECT, RESTING, VACANT, UNPROVEN, MISROUTED). A
 //! bare read signals nothing and writes nothing.
 //!
-//! WHERE IT LIVES. gen3 keeps it under `fleetd/seats`, but its rows, registry, roster and backlog reads are the chat duty's
-//! and its CLI row (`fleet beacons`) names duty 9 (`ledger/rows.jsonl`). fleetd-chat depends on fleetd-seats, so the
-//! census sits here and asks duty 2 for the seat-side facts through [`SeatSide`], which the front binds
-//! ([`SeatsReads`] over [`fleetd_seats::SeatsDuty`]). The verdict ladder itself is duty 2's (`fleetd_seats::wake::beacon`).
-//!
 //! THE ATTENDED PASS (`--post`, and fleetd's clock over it with its re-arm nag) is [`crate::beaconpass`]'s, and the roster
 //! attendance it writes is [`crate::attendance`]'s; this module is the read.
-//!
-//! WHAT IS NOT PORTED HERE, NAMED. Readings gen5 does not make yet arrive UNKNOWN, never as a verdict: a seat's
-//! last proven turn and its hook turn record (`state.last_turn`, `state._hook_edges`), and a pane seat's process start. The
-//! owed index's waiter epoch IS read: the resident wait plane stamps each arm's wall clock ([`crate::wait::WakePlane::waiter_epoch`]),
-//! and a live native wait joins the registry rows' `armed` stamps as a `fresh_evidence` candidate (gen3 `beacons.py:669-679`).
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -37,10 +27,8 @@ use crate::store::{slug, ChatStore};
 use crate::wait::WakePlane;
 use fleetd_infra::json::truthy_opt as truthy;
 
-/// The label the edge row is posted under (gen3 `SENDER`); the backlog never counts its own rows as owed.
 pub const SENDER: &str = "beacons";
 
-/// gen3 `USAGE`.
 pub const USAGE: &str = "usage: fleet beacons [--seat S] [--json] [--post]\n  The seat-reachability census: each rostered seat's wake path (covered, WAKING, BUSY, DEAF, DEAF-IN-EFFECT,\n  RESTING, VACANT, MISROUTED, UNPROVEN). The bare read signals nothing and writes nothing; --json is a rendering\n  (fleet-wide it counts each seat's census evidence; with --seat S it prints that seat's whole).\n  --post writes each verdict onto its roster row and posts each seat's reachability edge to #seats once; by hand\n  it never types into a pane. fleetd's own pass runs it every beacons.pass_every_s and also types each live seat\n  with no beacon its re-arm, at a turn end and at most once per beacons.rearm_verify_s (rearm_pass).\n  The summary also reads CARDINALITY: a seat over beacons.surplus_factor x the fleet median beacon count is named\n  with its count and the baseline; an unreadable census reads UNKNOWN, never an all-clear.\n  Exit under --post: 0 clean, 1 the census ran and found faults, 2 the pass itself failed.";
 
 /// Rooms of a seat's bounded census each row of a fleet-wide `--json` names; the rest are counted by reason.
@@ -53,7 +41,6 @@ pub const PANE_SKEW_S: f64 = 15.0;
 // the seat side: what duty 2 answers
 // ---------------------------------------------------------------------------------------------------------------------
 
-/// One main harness process of a seat (gen3 census `by_seat` row).
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Main {
     pub pid: u64,
@@ -63,7 +50,6 @@ pub struct Main {
     pub headless: bool,
 }
 
-/// A waiter's ancestry as the census pass read it (gen3 `procs.waiter_lineage`): its start time and the main above it.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Lineage {
     pub starttime: u64,
@@ -84,7 +70,6 @@ pub struct Procs {
     pub complete: bool,
 }
 
-/// What the state rule measured of a seat (gen3 `seats.verdict(seat).facts`).
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct SeatFacts {
     /// `Some(true)` running, `Some(false)` measured gone, `None` unread.
@@ -95,8 +80,6 @@ pub struct SeatFacts {
     pub turn_failure: Option<String>,
 }
 
-/// A live pid's proof (gen3 `waiters.prove` plus `waiters.wakes`): the seat it waits for, its start time, and what its
-/// output reaches: a reader, proven no reader, or UNKNOWN with the reason a sink read would not answer.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Proof {
     pub seat: String,
@@ -104,7 +87,7 @@ pub struct Proof {
     pub sink: fleetd_seats::census::Sink,
 }
 
-/// The seat-side reads the census stands on. Each answers UNKNOWN where gen5 does not read it yet, never a guess.
+/// The seat-side reads the census stands on.
 pub trait SeatSide: Send + Sync {
     /// The same resident owns the register snapshot and the `seats.list` review door.
     fn review_duty(&self) -> Option<&fleetd_seats::SeatsDuty> { None }
@@ -124,12 +107,9 @@ pub trait SeatSide: Send + Sync {
         None
     }
     fn prove(&self, pid: u64) -> Option<Proof>;
-    /// `prove` with the seat's live/recorded process PIDs so a waiter on the seat's own pty
-    /// (`/dev/pts/*` owned by the seat's session; task/13593) reads covered while a foreign pty reads DEAF.
     fn prove_for_seat(&self, pid: u64, _seat_pids: &[i32]) -> Option<Proof> {
         self.prove(pid)
     }
-    /// gen3 `registry.alive`: the row's own process runs, in the incarnation it names.
     fn alive(&self, row: &Value) -> bool;
     /// The rest word on the ladder (`wake::policy::census_rest_word`): ("", "") none, RESTING or UNPROVEN.
     fn rest(&self, seat: &str, now: f64) -> (&'static str, String);
@@ -141,30 +121,20 @@ pub trait SeatSide: Send + Sync {
     fn turn_opened(&self, session: &str, now: f64) -> Result<Option<f64>, String>;
     /// When the seat's live process started (`hookless._process_start`), `Err` with why when unread.
     fn process_start(&self, seat: &str, record: &Map<String, Value>) -> Result<f64, String>;
-    /// The live run's session as a Devin-shaped seat's own store names it (gen3 beacons `live_session`'s Devin branch:
-    /// `devinsessions.running` scoped to the seat's worktree and to sessions active since `since`, its process start).
-    /// None for a seat with no such store: its live session is the one the process census binds to its main.
     fn store_session(&self, _record: &Map<String, Value>, _since: f64) -> Option<Result<String, String>> { None }
     /// Recorded seat whose program is gone (`Crashed`/`Gone`) -> `(state, saved, record)` for `chat.post`.
     fn down_verdict(&self, _seat: &str) -> Option<(String, Option<bool>, Map<String, Value>)> { None }
-    /// Live seat verdict `(state, reason)` for `fleet chat seats` (gen3 `cli_chat_read.rs` / `listed_verdict`).
     fn seat_verdict(&self, _seat: &str) -> Result<(String, String), String> {
         Ok(("Unknown".into(), "seat verdict unbound".into()))
     }
-    /// Claim holder liveness (`"live"`, `"stale"`, `"unknown"`) for `fleet chat claims` (gen3 `5c9aeff10c`:
-    /// read from seat census + verdict, never an argv name walk).
     fn holder_liveness(&self, _holder: &str, _session: Option<&str>) -> String {
         "unknown".into()
     }
-    /// A project's authored lead (gen3 `ops.project_lead`): Ok(None) when it names none, Err when the authority is unread.
     fn project_lead(&self, _project: &str) -> Result<Option<String>, String> {
         Ok(None)
     }
 }
 
-// ---------------------------------------------------------------------------------------------------------------------
-// pure pieces (gen3 module functions)
-// ---------------------------------------------------------------------------------------------------------------------
 
 fn num(v: Option<&Value>) -> Option<f64> { v.and_then(Value::as_f64).filter(|f| f.is_finite()) }
 fn str_of<'a>(row: &'a Value, key: &str) -> Option<&'a str> { row.get(key).and_then(Value::as_str) }
@@ -174,13 +144,11 @@ fn arr_of<'a>(row: &'a Value, key: &str) -> &'a [Value] { row.get(key).and_then(
 fn len_of(row: &Value, key: &str) -> usize { arr_of(row, key).len() }
 fn s(n: usize) -> &'static str { if n == 1 { "" } else { "s" } }
 
-/// gen3 `_age`.
 pub fn age(seconds: f64) -> String {
     let secs = seconds.max(0.0) as i64;
     if secs < 120 { format!("{secs}s") } else if secs < 7200 { format!("{}m", secs / 60) } else { format!("{:.1}h", seconds.max(0.0) / 3600.0) }
 }
 
-/// gen3 `remedy`: the DEAF remedy, in the words the stop guard and `fleet chat wait --help` use.
 pub fn remedy(seat: &str) -> String { remedy_with(seat, &[], &[]) }
 
 fn remedy_with(seat: &str, names: &[&str], recipes: &[String]) -> String {
@@ -237,7 +205,6 @@ pub(crate) fn arm_recipes(settings: &Settings) -> Vec<String> {
     }
 }
 
-/// gen3 `named_row`: the row an undrained age is measured on, as a reader finds it.
 pub fn named_row(row: Option<&Value>) -> String {
     let Some(row) = row.filter(|r| truthy(r.get("id"))) else { return "a row addressed to it".to_owned() };
     let shown = |k: &str| match row.get(k) {
@@ -248,21 +215,21 @@ pub fn named_row(row: Option<&Value>) -> String {
     format!("row {} in #{} from {} at {}, addressed to it,", shown("id"), shown("room"), shown("from"), shown("ts"))
 }
 
-/// gen3 `fresh_evidence`: is any unconsumed addressed row evidence of deafness NOW, or is the backlog ledger hygiene?
+/// Why one owed row is evidence of deafness NOW, or None when it is ledger hygiene.
+fn fresh_row(at: f64, last_turn: Option<f64>, armed: Option<f64>) -> Option<&'static str> {
+    if last_turn.is_some_and(|t| at > t) { return Some("a row arrived after the seat's last proven turn"); }
+    armed.is_some_and(|a| at >= a).then_some("a row was delivered since the seat's current beacon was armed")
+}
+
 pub fn fresh_evidence(owed_at: &[f64], grace: Option<f64>, last_turn: Option<f64>, armed: Option<f64>) -> (bool, Option<&'static str>) {
     if owed_at.is_empty() || grace.is_none() { return (false, None); }
-    for at in owed_at {
-        if last_turn.is_some_and(|t| *at > t) { return (true, Some("a row arrived after the seat's last proven turn")); }
-        if armed.is_some_and(|a| *at >= a) { return (true, Some("a row was delivered since the seat's current beacon was armed")); }
-    }
-    (false, None)
+    owed_at.iter().find_map(|at| fresh_row(*at, last_turn, armed)).map_or((false, None), |why| (true, Some(why)))
 }
 
 fn empty_cardinality(verdict: &str, why: &str) -> Value {
     json!({"verdict": verdict, "baseline": null, "limit": null, "over": [], "why": why})
 }
 
-/// gen3 `cardinality`: the fleet-median beacon reading over `{seat: live count}`. An empty census is UNKNOWN.
 pub fn cardinality(counts: &BTreeMap<String, i64>, factor: f64) -> Value {
     if counts.is_empty() { return empty_cardinality("UNKNOWN", "the beacon census did not read"); }
     let mut values: Vec<i64> = counts.values().copied().collect();
@@ -275,7 +242,6 @@ pub fn cardinality(counts: &BTreeMap<String, i64>, factor: f64) -> Value {
            "over": over.iter().map(|(k, c)| json!([k, c])).collect::<Vec<_>>(), "why": null})
 }
 
-/// gen3 `reading`: the census's cardinality verdict over its own rows. A one-seat read is n/a; an incomplete walk UNKNOWN.
 pub fn reading(rows: &[Value], complete: bool, selected: bool, factor: f64) -> Value {
     if selected { return empty_cardinality("n/a", "a one-seat read has no fleet baseline"); }
     if !complete { return empty_cardinality("UNKNOWN", "the process census is incomplete, so every count is a floor"); }
@@ -285,7 +251,6 @@ pub fn reading(rows: &[Value], complete: bool, selected: bool, factor: f64) -> V
 
 fn g(x: f64) -> String { if x.fract() == 0.0 && x.abs() < 1e15 { format!("{}", x as i64) } else { format!("{x}") } }
 
-/// gen3 `cardinality_line`.
 pub fn cardinality_line(seat: &str, count: i64, baseline: f64, limit: f64) -> String {
     format!("BEACON CARDINALITY SEAT {seat} — {count} live beacons against a fleet baseline of {} (over the {} threshold beacons.surplus_factor sets). A persistent Monitor re-arms itself and a wake is proof it is working, so a seat that re-arms on wake builds one beacon per wake; `fleet beacons --seat {seat}` names its live set.", g(baseline), g(limit))
 }
@@ -310,7 +275,6 @@ fn rows_of<'a>(rep: &'a Map<String, Value>, key: &str) -> &'a [Value] {
 
 fn field<'a>(row: &'a Value, key: &str) -> &'a str { str_of(row, key).unwrap_or("") }
 
-/// gen3 `summary`: the one count line, counted per verdict, never by subtraction.
 pub fn summary(rep: &Map<String, Value>) -> String {
     let tail = rows_of(rep, "unrolled");
     let total = rows_of(rep, "seats").len() + tail.len();
@@ -337,7 +301,6 @@ fn push_remedy(out: &mut Vec<String>, rep: &Map<String, Value>, recipes: &[Strin
     }
 }
 
-/// gen3 `detail_lines`: one sentence per seat that is not plainly covered.
 pub fn detail_lines(rep: &Map<String, Value>) -> Vec<String> { detail_lines_with(rep, &[], None) }
 
 fn detail_lines_with(rep: &Map<String, Value>, recipes: &[String], seats: Option<&dyn SeatSide>) -> Vec<String> {
@@ -375,7 +338,6 @@ fn detail_lines_with(rep: &Map<String, Value>, recipes: &[String], seats: Option
     out
 }
 
-/// gen3 `Beacons.render`: the screen.
 pub fn render(rep: &Map<String, Value>) -> Vec<String> { render_with(rep, &[], None) }
 
 pub(crate) fn render_with(rep: &Map<String, Value>, recipes: &[String], seats: Option<&dyn SeatSide>) -> Vec<String> {
@@ -399,7 +361,6 @@ pub(crate) fn render_with(rep: &Map<String, Value>, recipes: &[String], seats: O
     lines
 }
 
-/// gen3 `compact`: the fleet-wide `--json` rendering, each row's census evidence as counts.
 pub fn compact(rep: &Map<String, Value>) -> Map<String, Value> {
     let row_of = |row: &Value| -> Value {
         let Some(ev) = row.get("undrained_evidence").and_then(Value::as_object) else { return row.clone() };
@@ -426,8 +387,6 @@ pub fn compact(rep: &Map<String, Value>) -> Map<String, Value> {
     out
 }
 
-/// gen3 `roll`: alarm scope, not roster scope — a beat, own-right attendance, a registered wake, a running main or a
-/// census waiter. -> (names, {seat: last seen}, {casefolded standing}).
 pub fn roll(rows: &Map<String, Value>, last_seen: impl Fn(&str, &Value) -> Option<f64>, registered: &BTreeSet<String>, procs: &Procs,
             quiet_s: f64, attend_grace_s: f64, now: f64) -> (Vec<String>, BTreeMap<String, Option<f64>>, BTreeSet<String>) {
     let (mut names, mut seen, mut standing) = (BTreeMap::<String, String>::new(), BTreeMap::new(), BTreeSet::new());
@@ -459,8 +418,6 @@ pub fn roll(rows: &Map<String, Value>, last_seen: impl Fn(&str, &Value) -> Optio
     (out, seen, standing)
 }
 
-/// gen3 `pane_reach`: (verdict, why, unread) for a seat only its pane wakes. `typed` is the pane waker's ledger of typed
-/// rows (`panewake.typed_rows_checked`), `since` its live run's start, `bound` `beacons.pane_answer_s`.
 #[allow(clippy::too_many_arguments)]
 pub fn pane_reach(typed: Result<Map<String, Value>, String>, agent: Option<bool>, now: f64, bound: f64, session: Option<&str>,
                   since: Option<f64>, session_why: Option<&str>, opened: impl FnOnce(&str) -> Result<Option<f64>, String>,
@@ -513,12 +470,6 @@ pub fn pane_reach(typed: Result<Map<String, Value>, String>, agent: Option<bool>
             )
         }
     };
-    // Only a wake that would otherwise read UNPROVEN or DEAF asks the rooms: a seat's own room row naming the wake
-    // (reply_to, an ack, or a sealed verdict tag's `re=`), read through the incremental owed index, clears the ask
-    // (task/13914: a seat was raised PANE REACH UNREAD for wake b19f1649c528 it had answered 32 minutes before). A
-    // room answer never turns a seat whose pane instrument PROVED DEAF (hook record read, no turn opened after the
-    // wake) into covered; it only answers UNPROVEN (codex HOLD on 69, 04:23Z). A covered session never reads a room
-    // (the front's read rate is a P1).
     if answered(&wake) {
         if word == "DEAF" {
             return (word, why, None);
@@ -528,18 +479,18 @@ pub fn pane_reach(typed: Result<Map<String, Value>, String>, agent: Option<bool>
     (word, why, owed)
 }
 
-/// The census evidence as gen3's `Backlog.read` dict carries it.
 pub fn evidence_json(e: &Evidence) -> Value {
     json!({
         "oldest": e.oldest.as_ref().map(|(r, i)| json!([r, i])), "oldest_at": e.oldest_at,
         "oldest_row": e.oldest_row, "newest_row": e.newest_row, "owed_at": e.owed_at, "scanned": e.scanned,
+        // In step with `owed_at`: who sent each owed row (deafwake.rs names a held seat's senders to its lead).
+        "owed_from": e.owed_rows.iter().map(|r| r.get("from").cloned().unwrap_or(Value::Null)).collect::<Vec<_>>(),
         "seen": e.seen.iter().map(|(r, i)| json!([r, i])).collect::<Vec<_>>(),
         "bounded": e.bounded.iter().map(|(room, (o, d))| (room.clone(), json!([o, d]))).collect::<Map<_, _>>(),
         "estate": [e.estate.0, e.estate.1], "basis": e.basis, "unfolded": {"rooms": e.unfolded.0, "complete": e.unfolded.1},
     })
 }
 
-/// gen3 `_descends`: the census read this waiter incarnation's ancestry, and it reaches one of the seat's current mains.
 fn descends(lineage: Option<&Lineage>, starttime: u64, incarnations: &BTreeSet<(u64, u64)>) -> bool {
     lineage.is_some_and(|l| l.starttime == starttime && l.main > 0 && incarnations.contains(&(l.main, l.main_starttime)))
 }
@@ -560,8 +511,6 @@ fn classify_beacon(dst: &mut Vec<Value>, beacons: &mut Vec<Value>, row: &Value, 
 // the census
 // ---------------------------------------------------------------------------------------------------------------------
 
-/// The census over one chat store: one [`Backlog`] for the whole duty (gen3 `verbs.beacon_backlog`, so a verb's read and
-/// a pass's share one warm cache).
 pub struct Beacons {
     pub(crate) store: ChatStore,
     pub(crate) settings: Settings,
@@ -569,7 +518,6 @@ pub struct Beacons {
     backlog: Backlog<ChatRooms>,
     pub(crate) proc_root: PathBuf,
     pub(crate) plane: Option<Arc<WakePlane>>,
-    /// What the attended pass's pane waker holds between passes (gen3 `_panewake_seen` and the waker's cooldowns).
     pub(crate) pane: Mutex<crate::beaconpass::PaneHeld>,
 }
 
@@ -588,11 +536,8 @@ impl Beacons {
         (self.store, self.settings) = (store, settings);
     }
 
-    /// The resident's own wait plane: a seat with a wait parked here has a live wake path (gen3 `owedindex.live_waiter`).
     pub fn with_plane(mut self, plane: Arc<WakePlane>) -> Self { self.plane = Some(plane); self }
 
-    /// gen3 `Beacons.snapshot`: {seat key: rows}, newest first, and why the read is partial. Only the rows a reader needs
-    /// (`registry.select`), and with `selected` only those seats'.
     pub fn snapshot(&self, selected: Option<&[String]>, now: f64) -> (BTreeMap<String, Vec<Value>>, Option<String>) {
         let where_ = registry::registry_dir(&self.store.global_dir);
         let keys: Option<BTreeSet<String>> = selected.map(|s| s.iter().map(|x| registry::registry_key(x)).collect());
@@ -618,13 +563,11 @@ impl Beacons {
         (rows, blind)
     }
 
-    /// gen3 `Beacons.census`: the whole reading now, `selected` naming one or more seats (else the alarm scope).
     pub fn census(&self, selected: Option<&[String]>) -> Map<String, Value> {
         let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs_f64()).unwrap_or(0.0);
         self.census_at(selected, now)
     }
 
-    /// The census as of `now` (gen3 `census` reads `time.time()` once at its start; a replay names its own).
     pub fn census_at(&self, selected: Option<&[String]>, now: f64) -> Map<String, Value> {
         self.census_parted(selected, now, &mut crate::beaconpass::Parts::default())
     }
@@ -680,7 +623,6 @@ impl Beacons {
         result
     }
 
-    /// One seat's census row (gen3 `census`'s loop body).
     #[allow(clippy::too_many_arguments)]
     fn seat_row(&self, seat: &str, registered: &BTreeMap<String, Vec<Value>>, known: &Map<String, Value>, procs: &Procs,
                 reg_why: Option<&str>, seen: &BTreeMap<String, Option<f64>>, standing: &BTreeSet<String>, grace: f64, now: f64,
@@ -691,8 +633,6 @@ impl Beacons {
             .flat_map(|(_, rs)| rs.iter()).filter(|m| !m.child && !m.headless).collect();
         let sessions: BTreeSet<Option<&str>> = mains.iter().map(|m| m.session.as_deref()).collect();
         let roster_row = crate::roster::seat_row(seat, known).cloned().unwrap_or_default();
-        // A WAITER IS BOUND IN THE ID SPACE ITS ROW WAS WRITTEN IN (gen3 11-18): the main's own session, else the
-        // record's or the roster row's.
         let session: Option<String> = if mains.is_empty() {
             text(record.get("session")).or_else(|| text(roster_row.get("session"))).map(str::to_owned)
         } else if sessions.len() == 1 {
@@ -706,8 +646,7 @@ impl Beacons {
         let (mut beacons, mut live, mut unknown, mut expired, mut nonwaking, mut ghosts, mut terminal) =
             (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
         // A seat whose own beacon is a one-shot (its harness takes a turn when a background task ENDS: agy, pi) is not
-        // covered by a live `--follow` wait, which never ends (12-15: an agy and a pi seat armed one from Claude-shaped
-        // words and took no turn on rows addressed to them). Such a wait is a beacon that cannot wake it.
+        // covered by a live `--follow` wait, which never ends. Such a wait is a beacon that cannot wake it.
         let one_shot = seat_arm(&self.settings, &record, seat).filter(|arm| !arm.warm).map(|arm| arm.command);
         let follow_why = one_shot.as_deref().map(|cmd| follow_not_this_seats_beacon(seat, cmd));
         let mut follow_held = false;
@@ -775,15 +714,8 @@ impl Beacons {
                 terminal.push(item);
             }
         }
-        // The resident's own wait plane names no pid, so it covers the seat only when no listed waiter already does, and
-        // only while its scans can read every room they look at: a wait parked over a room its scan cannot read past is
-        // parked, not a wake path, and reads `nonwaking` (12-09: fleet-rebuild-neon's wait sat parked here, this census said
-        // `covered`, and two rows addressed to it never rang).
-        // Every wait of a seat, a proven pid waiter's included, is parked on this plane, so a blind room blinds them all.
         let blind = self.plane.as_ref().filter(|p| p.parked(seat)).map(|p| p.blind(seat)).unwrap_or_default();
         let blind_why = format!("its wait is parked on fleetd, and the scan cannot read past its position in {}: a row addressed to it there never rings", blind.join(", "));
-        // `native` names a live wait armed through this resident (gen3 `owedindex.live_waiter`), which also carries the
-        // seat's waiter-epoch candidate below even when a registry row already covers it.
         let native = self.plane.as_ref().is_some_and(|p| p.parked(seat));
         if live.is_empty() && native {
             let item = json!({"pid": null, "seat": seat, "state": "LIVE", "source": "fleetd", "origin": null});
@@ -809,12 +741,6 @@ impl Beacons {
         let read = parts.time("census.backlog", || self.backlog.read(seat, asked.as_deref(), &scope, now, &also_refs));
         let evidence = evidence_json(&read.evidence);
         let origins: Vec<Value> = live.iter().map(|b| b.get("origin").cloned().unwrap_or(Value::Null)).collect();
-        // EVIDENCE FROM NOW (11-15): an unconsumed backlog is a present-tense alarm only when a row is newer than the
-        // seat's last proven turn or arrived since its current beacon was armed.
-        // The candidates gen3 `beacons.py:669-676` reduces: every live registry row's `armed`, plus -- when the seat has a
-        // live wait the resident armed itself (`native`, gen3 `owedindex.live_waiter`) -- that wait's own arm epoch
-        // (`index.waiter_epoch`). The resident's epoch is a wall-clock stamp on the owed row's own `ts` basis, so it can
-        // sit beside the registry arms; the plane's `arm_seq` counter never can, and stays the identity token only.
         let mut arm_candidates: Vec<f64> = live.iter().filter_map(|b| num(b.get("armed"))).collect();
         if native {
             if let Some(at) = self.plane.as_ref().and_then(|p| p.waiter_epoch(seat)) {
@@ -825,13 +751,18 @@ impl Beacons {
         let turn_at = self.seats.last_turn(asked.as_deref(), now);
         let owed_at = &read.evidence.owed_at;
         let (fresh, _) = fresh_evidence(owed_at, Some(grace), turn_at, armed);
-        let waited = if read.why.is_none() { read.waited } else { None };
+        let mut alarm: Vec<(f64, &Value)> = owed_at.iter().copied().zip(&read.evidence.owed_rows)
+            .filter(|(at, _)| fresh_row(*at, turn_at, armed).is_some()).collect();
+        alarm.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let pair = |row: &Value| json!([row["room"], row["id"]]);
+        let age_of = alarm.first().map(|(at, _)| (now - at).max(0.0)).or(read.waited);
+        let waited = if read.why.is_none() { age_of } else { None };
         let inputs = beacon::Inputs {
             live: !live.is_empty(), unknown: unknown.len(), blind: !procs.complete, agent,
             agent_why: if agent == Some(true) { "a seat is home" } else { "no live agent of this seat" }.to_owned(),
             expired: !expired.is_empty(), sidechain: !live.is_empty() && origins.iter().all(|o| o.as_str() == Some("subagent")),
             busy: facts.busy.then(|| "its current turn is open".to_owned()), waited: waited.map(|w| w as i64),
-            grace: Some(grace as i64), oldest: Some(named_row(read.evidence.oldest_row.as_ref())),
+            grace: Some(grace as i64), oldest: Some(named_row(alarm.first().map(|(_, row)| *row).or(read.evidence.oldest_row.as_ref()))),
             nonwaking: !nonwaking.is_empty(), expired_why: registry::terminal_reason(&expired), terminal_why: registry::terminal_reason(&terminal),
         };
         let (mut word, mut why) = beacon::verdict(&inputs, fresh);
@@ -840,12 +771,11 @@ impl Beacons {
                 why = format!("its live --follow wait cannot wake it: {follow_why}");
             }
         }
-        // A SEAT ONLY ITS PANE WAKES is judged by its pane, never by a wait (ruling 11-25).
+        // A SEAT ONLY ITS PANE WAKES is judged by its pane, never by a wait.
         let pane = agent.is_some() && self.seats.hookless(&record);
         let mut pane_unread = Value::Null;
         if pane && procs.complete {
             let census_session = if mains.is_empty() { None } else { session.as_deref() };
-            // gen3 `live_session`: the session of the seat's ONE live process, and when that process started.
             let (psession, since, pwhy) = match self.seats.process_start(seat, &record) {
                 Err(why) => (None, None, Some(why)),
                 Ok(since) => match (self.seats.store_session(&record, since), census_session) {
@@ -867,6 +797,10 @@ impl Beacons {
         }
         let (rest_word, rest_why) = self.seats.rest(seat, now);
         if !rest_word.is_empty() { (word, why) = (rest_word.to_owned(), rest_why); }
+        // A seat marked down takes no wake on purpose, as one at rest does: no alarm asks it to re-arm.
+        else if let Some(down) = fleetd_seats::wake::rest::down_of(&record) {
+            (word, why) = ("RESTING".to_owned(), fleetd_seats::wake::rest::describe_down(&down));
+        }
         if let (Some(reg_why), true, false) = (reg_why, live.is_empty(), pane) {
             (word, why) = ("UNPROVEN".to_owned(), reg_why.to_owned());
         }
@@ -882,7 +816,8 @@ impl Beacons {
             "seat": seat, "verdict": word, "why": why, "agent": agent, "live": live, "beacons": beacons,
             "seen": seen.get(seat).copied().flatten(), "standing": standing.contains(&folded),
             "unknown": unknown, "ghosts": ghosts, "nonwaking": nonwaking, "expired": expired, "terminal": terminal,
-            "duplicates": live.len().saturating_sub(1), "waited": read.waited, "undrained_unreadable": read.why,
+            "duplicates": live.len().saturating_sub(1), "waited": age_of, "undrained_unreadable": read.why,
+            "undrained_row": alarm.first().map(|(_, row)| pair(row)), "undrained_fresh_rows": alarm.iter().map(|(_, row)| pair(row)).collect::<Vec<_>>(),
             "undrained_evidence": evidence, "undrained_fresh": fresh, "undrained_hygiene": owed && !fresh,
             "owners": origins, "unattributed": origins.iter().filter(|o| !matches!(o.as_str(), Some("main" | "subagent"))).count(),
             "unlistable": !procs.complete, "pause": null, "rearm": null, "pane_woken": pane, "pane_unread": pane_unread,
@@ -890,7 +825,6 @@ impl Beacons {
         observe(row, roster_row.get("attendance"))
     }
 
-    /// gen3 `panewake.typed_rows_checked`: {row id: stamp} this seat's pane was typed for; an absent ledger is a reading.
     fn typed_rows(&self, seat: &str) -> Result<Map<String, Value>, String> {
         let path = self.store.chat_dir.join("state").join("panewake").join(format!("{}.json", slug(seat)));
         let bytes = match fleetd_infra::fs::read_regular(&path) {
@@ -902,7 +836,6 @@ impl Beacons {
             .ok_or_else(|| format!("its pane-wake ledger {} holds no rows map", path.display()))
     }
 
-    /// gen3 `Beacons.serve`: `fleet beacons [--seat S] [--json] [--post]`.
     pub fn serve(&self, args: &[String]) -> CliAnswer {
         let (mut seat, mut as_json, mut post, mut it) = (None, false, false, args.iter());
         let usage = || CliAnswer::refuse(2, USAGE.to_owned());
@@ -967,6 +900,12 @@ impl SeatsReads {
 
     fn lock_held(&self) -> MutexGuard<'_, Option<HeldCensus>> {
         self.held.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// A seat's register record (`register.get`), empty when it has none: the front's beacon-reader binding reads the
+    /// record's harness to judge [`Readings::pane_wakes`] (`SeatSide::hookless`), without a second register read.
+    pub fn seat_record(&self, seat: &str) -> Map<String, Value> {
+        self.record(seat)
     }
 
     fn register(&self) -> fleetd_seats::record::Register {
@@ -1152,18 +1091,13 @@ impl SeatSide for SeatsReads {
         record.get("harness").and_then(Value::as_str).is_some_and(|h| fleetd_seats::recipe::hookless(h, Some(record)))
     }
 
-    /// gen5 reads no turn counter for a seat yet (duty 2's facts say so), so no turn proves a row old.
     fn last_turn(&self, _session: Option<&str>, _now: f64) -> Option<f64> { None }
-    /// gen3 `state._hook_edges(...)[1]`: the turn the live run's own hook record last opened.
     fn turn_opened(&self, session: &str, now: f64) -> Result<Option<f64>, String> {
         fleetd_seats::gather::hook_edges(&self.global_dir, session, now)
             .map(|(_, opened, _)| opened)
             .ok_or_else(|| format!("no hook record of its live session {session} reads"))
     }
 
-    /// gen3 `hookless._process_start`: when the seat's ONE live process started, the census's main as the resident binds it,
-    /// else its record's `session_pid` while `session_pid_identity` still names that same process. Several mains are no proof
-    /// of which one is the seat (fleet-codex, meld-1795643122).
     fn process_start(&self, seat: &str, record: &Map<String, Value>) -> Result<f64, String> {
         use fleetd_seats::census::ProcFs;
         let census = self.cached_census_for(seat).unwrap_or_else(|| self.seat_census(seat));
@@ -1236,7 +1170,7 @@ mod arm_recipes_tests {
 
     #[test]
     fn arm_recipes_setting_is_read_and_applied_in_remedy_lines() {
-        let dir = std::env::temp_dir().join(format!("gen5-arm-recipes-{}-{}", std::process::id(), ARM_SEQ.fetch_add(1, Ordering::Relaxed)));
+        let dir = std::env::temp_dir().join(format!("current-arm-recipes-{}-{}", std::process::id(), ARM_SEQ.fetch_add(1, Ordering::Relaxed)));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(
@@ -1258,7 +1192,7 @@ mod arm_recipes_tests {
 
     #[test]
     fn live_census_render_emits_warm_monitor_remedy_for_deaf_and_misrouted_claude_seats_under_shipped_defaults() {
-        let root = std::env::temp_dir().join(format!("gen5-arm-e2e-{}-{}", std::process::id(), ARM_SEQ.fetch_add(1, Ordering::Relaxed)));
+        let root = std::env::temp_dir().join(format!("current-arm-e2e-{}-{}", std::process::id(), ARM_SEQ.fetch_add(1, Ordering::Relaxed)));
         let _ = std::fs::remove_dir_all(&root);
         let global = root.join("_global");
         let chat = global.join("chat");
@@ -1478,8 +1412,8 @@ mod down_verdict_reuse_tests {
             "down_verdict must reuse self.held without re-walking /proc; got {reused:?}"
         );
 
-        // A process that starts after the held walk (12-09: a seat relaunched inside the hold) is no DOWN: the claim is
-        // confirmed on a census walked now. Before the cure this read the held census, which never saw the pid.
+        // A process that starts after the held walk is no DOWN: the claim is confirmed on a census walked now. Before the
+        // cure this read the held census, which never saw the pid.
         let Value::Object(mut late_rec) = json!({
             "seat": "late-seat",
             "harness": "claude",
@@ -1516,7 +1450,7 @@ mod down_verdict_reuse_tests {
     #[test]
     fn census_parted_catches_up_owed_index_once_across_all_seats() {
         let root = std::env::temp_dir().join(format!(
-            "gen5-beacon-owed-once-{}-{}",
+            "current-beacon-owed-once-{}-{}",
             std::process::id(),
             SEQ.fetch_add(1, Ordering::Relaxed)
         ));

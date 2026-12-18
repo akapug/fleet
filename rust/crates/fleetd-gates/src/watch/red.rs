@@ -1,15 +1,10 @@
-//! Main red -> an obligation on its owner -> the keeper's revert (gen3 fleetd/bones/land.py `mount` at a8e73dcfbc).
-//!
 //!   sub `red-episode`    each OPEN keeper episode opens `fix-red/<culprit>@<routed_at>` on the episode's seat, due at its fix
-//!                        window's end plus `bones.red.keeper_grace_min`, discharged when the keeper closes it; on breach
-//!                        remedy `keeper` wakes the keeper's attribution unit (the pass whose converge reverts; the verdict
-//!                        unit has no converge) and pages the escalation seat, once.
+//!   window's end plus `bones.red.keeper_grace_min`, discharged when the keeper closes it; on breach
+//!   remedy `keeper` wakes the keeper's attribution unit (the pass whose converge reverts; the verdict
+//!   unit has no converge) and pages the escalation seat, once.
 //!   sub `main-red`       main red for `bones.red.after_min` with no OPEN episode: an episode the keeper closed is named in one
-//!                        keyed post; none opens `attribute-red/<tip>` on the escalation seat (remedy `page`) and posts it.
+//!   keyed post; none opens `attribute-red/<tip>` on the escalation seat (remedy `page`) and posts it.
 //!   sub `main-unknown`   main's own verdict UNKNOWN for `bones.unknown.after_min`: one keyed page per UNKNOWN run.
-//!
-//! Each fires once per new key of the fold (gen3 kernel `_evaluate`: a key equal to the last one fired fires nothing), and
-//! is re-read at the instant its key comes due.
 
 use super::{deliver, escalation, open_episodes, run_episodes, Binds, Conf, Held, Land, OPEN, SOURCE};
 use crate::keeper::mainstate::{self, Lands};
@@ -33,7 +28,6 @@ fn s(e: &Map<String, Value>, k: &str) -> String {
     e.get(k).and_then(Value::as_str).unwrap_or_default().to_string()
 }
 
-/// gen3 `current_green`: the newest verdict when it is green and the one owner grades it fresh, else None.
 pub fn current_green(land: &Land, fab_home: &Path, now: f64) -> Option<String> {
     let row = main_green(&land.main)?;
     let bounds = crate::keeper::conf::Conf::read(fab_home).freshness_bounds();
@@ -52,8 +46,7 @@ struct Sub {
     binds: Binds,
     opener: Opener,
     key: Option<String>,
-    /// The main timeline `main-red` last evaluated. An episode-only fold leaves it unchanged, so that
-    /// subscription does not take a new phase key (gen3 subscribes it to `main` alone).
+    /// The main timeline `main-red` last evaluated.
     main_stamp: Option<String>,
     which: Which,
 }
@@ -74,7 +67,6 @@ enum Which {
 }
 
 impl Sub {
-    /// (key, when to look again) of this sub's predicate (gen3 `open_ids`, `red_for`, `unknown_for`).
     fn due(&self, l: &Land, now: f64) -> (Option<String>, Option<f64>) {
         match self.which {
             Which::Episode => {
@@ -109,7 +101,6 @@ impl Sub {
         }
     }
 
-    /// gen3 `obligate_open`.
     fn obligate_open(&self, l: &Land, now: f64) -> Result<(), String> {
         let seat = escalation(&self.binds.fab_home);
         let mut failed = Vec::new();
@@ -141,7 +132,6 @@ impl Sub {
         if failed.is_empty() { Ok(()) } else { Err(failed.join("; ")) }
     }
 
-    /// gen3 `fire` of `main-red`.
     fn red(&self, l: &Land, key: &str, now: f64) -> Result<(), String> {
         let tip = key.split('/').next().unwrap_or_default().to_string();
         let Some((since, _)) = main_red_run(&l.main) else { return Ok(()) };
@@ -184,7 +174,6 @@ impl Sub {
         deliver(&self.binds.tell, seat.as_deref(), &text, &format!("bones/main-red/{tip}"))
     }
 
-    /// gen3 `unknown_fire`.
     fn unknown(&self, l: &Land, key: &str, now: f64) -> Result<(), String> {
         let Some((since, tip, why)) = main_unknown_run(&l.main) else { return Ok(()) };
         let seat = escalation(&self.binds.fab_home);
@@ -195,7 +184,6 @@ impl Sub {
     }
 }
 
-/// gen3 `closed`: the keeper's words for an episode it closed, or None while it is OPEN.
 fn closed(l: &Land, id: &str) -> Option<String> {
     let cur = l.episodes.get(id)?;
     let clip = |k: &str, n: usize| s(cur, k).chars().take(n).collect::<String>();
@@ -210,7 +198,6 @@ fn closed(l: &Land, id: &str) -> Option<String> {
     }
 }
 
-/// gen3 `discharged` of `attribute-red`: a current green, or the keeper attributing the run.
 fn attributed(l: &Land, fab_home: &Path, now: f64) -> Option<String> {
     if let Some(tip) = current_green(l, fab_home, now) {
         return Some(format!("main green at {}", short(&tip)));
@@ -229,13 +216,9 @@ impl Body for Sub {
         if let Some(w) = wake {
             ctx.wake_in(crate::safe_duration_secs((w - now).max(0.0) + 0.001));
         }
-        // gen3 land.py:1690-1691: main-red is on the `main` projection. A close with no new verdict folds
-        // `episodes` and does not re-evaluate, so the phase key must not move on an episode-only source run.
         if self.which == Which::Red && self.key.is_some() && self.main_stamp.as_deref() == Some(stamp.as_str()) {
             return Outcome::Unchanged;
         }
-        // gen3 kernel._evaluate: a predicate that names no key forgets the last one, so the same key fires
-        // again after the condition goes false (a green, then red at the same tip).
         let Some(key) = key else {
             self.key = None;
             if self.which == Which::Red {
@@ -258,7 +241,6 @@ impl Body for Sub {
     }
 }
 
-/// gen3 `page`: the escalation seat told an `attribute-red` obligation breached.
 fn page(tell: &super::Tell, b: &Breach) -> Answer {
     let seat = b.args.get("seat").and_then(Value::as_str);
     let text = format!("[ACT] @{} {} breached ({}): main is still not green.", seat.unwrap_or("None"), b.id, b.why);
@@ -268,9 +250,6 @@ fn page(tell: &super::Tell, b: &Breach) -> Answer {
     })
 }
 
-/// gen3 `keeper`: wake the keeper's converge pass and page the escalation seat once. gen3 woke keeper_lag.unit, the
-/// verdict pass, which converges nothing: on 12-11 this breach (09:27:38) started fab-ci-trunk.service, it read "nothing
-/// owed" and the 4a1201f40c episode stayed OPEN. The attribution unit is the pass that converges.
 fn keeper(binds: &Binds, conf: &Conf, b: &Breach) -> Answer {
     let woke = super::lag::wake(binds, conf, &conf.attribution_unit, "the keeper's attribution unit");
     let (seat, owner) = (b.args.get("seat").and_then(Value::as_str), b.args.get("owner").and_then(Value::as_str));
@@ -432,8 +411,6 @@ mod hardening_tests {
         assert_eq!(outcome, Outcome::Unchanged);
     }
 
-    /// 12-11 09:27:38: the fix-red breach of the 4a1201f40c episode woke fab-ci-trunk.service, the verdict pass, which
-    /// converges nothing; it read "nothing owed" and the episode stayed OPEN. The remedy wakes the pass that converges.
     #[test]
     fn the_fix_red_breach_wakes_the_attribution_unit_whose_converge_reverts() {
         let asked = Arc::new(Mutex::new(Vec::<String>::new()));

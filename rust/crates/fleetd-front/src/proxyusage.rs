@@ -1,17 +1,17 @@
-//! Duty 1 sidecar proxy-usage meter and minutes fold (gen3 `fleetd/proxyusagepass.py`, `fleetd/proxyusage.py`,
-//! `cli_capacity_board.rs`, hotfix `040cc561421c` / task/13431).
 
 use fleetd_infra::crypto::sha256_hex;
-use fleetd_infra::fs::{open_no_follow, read_no_follow, LockGuard};
+use fleetd_planner::proxymgmt::{self, parse_top_scalar, valid_secret_filename};
+use fleetd_infra::fs::{open_no_follow, read_no_follow, replace_atomic, LockGuard, ReplaceOptions};
+use fleetd_infra::ledger_resume::{daily_path_for_day, latest_daily_day, utc_day};
 use fleetd_infra::time::UtcTimestamp;
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, HashMap};
 use std::fs::{self, OpenOptions};
-use std::io::{Read, Write};
-use std::net::{SocketAddr, TcpStream};
+use std::io::Write;
+use std::net::TcpStream;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, Weak};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -22,7 +22,6 @@ const LEDGER: &str = "proxy-usage.jsonl";
 const PENDING: &str = "proxy-usage.pending.jsonl";
 const GATE_HEADER: &str = "X-Fleet-Keygate";
 const FILE_READ_MAX: u64 = 4 * 1024 * 1024;
-const HTTP_MAX_BYTES: usize = 16 * 1024 * 1024;
 const SEAT_CACHE_MAX: usize = 512;
 const CONFIG_CACHE_MAX: usize = 128;
 const AUTH_CACHE_MAX: usize = 512;
@@ -48,6 +47,18 @@ struct SeatSnap {
     proxy_dir: Option<String>,
     harness: Option<String>,
     family: Option<String>,
+}
+
+/// Is this seat ARCHIVED right now — a standing record in the seat-archive book, not ended?
+fn seat_archived(global: &Path, seat: &str) -> Result<bool, String> {
+    let (rec, err) = match fleetd_seats::record::archive_live(global, seat) {
+        Ok(pair) => pair,
+        Err(e) => return Err(e.to_string()),
+    };
+    match err {
+        Some(why) => Err(why.to_string()),
+        None => Ok(rec.is_some()),
+    }
 }
 
 #[derive(Clone)]
@@ -117,6 +128,29 @@ pub(crate) fn proxy_usage_cache_census() -> ProxyUsageCacheCensus {
     }
 }
 
+/// The meter the front runs now, held weakly: `ProxyUsageMeter` is moved into its ticker thread's `Arc` and no
+/// `FrontCaches` handle reaches it, so the census reads `seen` through this (the same reach-across-the-file shape as the
+/// process-wide `METER_CACHE` above). Overwritten on each start, so the row names the front that runs, not the first.
+static PROXY_USAGE_METER: Mutex<Option<Weak<ProxyUsageMeter>>> = Mutex::new(None);
+
+/// Publish the meter this front will run, so the heap census can read its resident caches.
+pub(crate) fn publish_proxy_usage_meter(meter: &Arc<ProxyUsageMeter>) {
+    *PROXY_USAGE_METER.lock().unwrap_or_else(|e| e.into_inner()) = Some(Arc::downgrade(meter));
+}
+
+pub(crate) fn proxy_usage_seen_census() -> (usize, u64) {
+    let Some(meter) = PROXY_USAGE_METER
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .and_then(|w| w.upgrade())
+    else {
+        return (0, 0);
+    };
+    let Ok(held) = fleetd_infra::heap::peek(&meter.seen) else { return (0, 0); };
+    (held.len(), fleetd_infra::heap::bytes_of(&*held))
+}
+
 const KEEP: &[&str] = &[
     "timestamp", "latency_ms", "source", "auth_index", "failed", "generate", "provider",
     "executor_type", "model", "alias", "endpoint", "auth_type", "request_id",
@@ -173,18 +207,6 @@ fn now_epoch_f64() -> f64 {
     UtcTimestamp::now().map(UtcTimestamp::as_unix_f64).unwrap_or_else(|| {
         SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs_f64()).unwrap_or(0.0)
     })
-}
-
-fn parse_top_scalar(text: &str, key: &str) -> Result<String, String> {
-    let prefix = format!("{key}:");
-    let found: Vec<&str> = text.lines().filter_map(|l| l.strip_prefix(&prefix)).collect();
-    if found.len() != 1 { return Err(format!("config names {key} {} times", found.len())); }
-    let raw = found[0].trim();
-    if let Some(q) = raw.chars().next().filter(|&c| c == '\'' || c == '"') {
-        return raw[1..].find(q).map(|e| raw[1..1 + e].to_owned()).ok_or_else(|| format!("config {key}: unterminated quote"));
-    }
-    let val = raw.split(" #").next().unwrap_or(raw).trim();
-    if val.is_empty() { Err(format!("config {key}: empty value")) } else { Ok(val.to_owned()) }
 }
 
 fn read_config_snap(config_path: &Path) -> ConfigSnap {
@@ -362,53 +384,15 @@ pub fn request_event(family: &str, seat: &str, pid: Option<u32>, port: Option<u1
     Some(Value::Object(row))
 }
 
-fn decode_chunked(body: &[u8]) -> Result<Vec<u8>, String> {
-    let (mut out, mut pos) = (Vec::new(), 0);
-    loop {
-        let rel = body[pos..].windows(2).position(|w| w == b"\r\n").ok_or("malformed chunked response")?;
-        let sz = usize::from_str_radix(std::str::from_utf8(&body[pos..pos + rel]).map_err(|_| "bad chunk")?.split(';').next().unwrap_or("").trim(), 16).map_err(|_| "bad chunk size")?;
-        pos = pos.checked_add(rel).and_then(|n| n.checked_add(2)).ok_or("chunk offset overflow")?;
-        if sz == 0 { break; }
-        let data_end = pos.checked_add(sz).ok_or("chunk size overflow")?;
-        let next = data_end.checked_add(2).ok_or("chunk size overflow")?;
-        if next > body.len() || &body[data_end..next] != b"\r\n" { return Err("truncated chunk".into()); }
-        if out.len().checked_add(sz).is_none_or(|n| n > HTTP_MAX_BYTES) { return Err("chunked response too large".into()); }
-        out.extend_from_slice(&body[pos..data_end]);
-        pos = next;
-    }
-    Ok(out)
-}
-
-fn valid_secret_filename(name: &str) -> bool {
-    !name.is_empty() && name != "." && name != ".." && !name.contains(['/', '\\', '\0'])
-}
-
+/// The usage queue's page of records: one GET through the planner's shared management client.
 fn http_pop(port: u16, path: &str, count: usize, secret: &str, timeout: Duration) -> Result<Vec<Value>, String> {
     if !path.starts_with('/') || path.bytes().any(|b| b <= 0x20 || b == 0x7f) {
         return Err("invalid management path".into());
     }
-    if secret.bytes().any(|b| b == b'\r' || b == b'\n' || b == 0) {
-        return Err("invalid management secret".into());
-    }
-    let addr: SocketAddr = ([127, 0, 0, 1], port).into();
-    let mut stream = TcpStream::connect_timeout(&addr, timeout).map_err(|e| format!("management call failed: {e}"))?;
-    let _ = stream.set_read_timeout(Some(timeout));
-    let _ = stream.set_write_timeout(Some(timeout));
-    let req = format!("GET {path}?count={count} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nX-Management-Key: {secret}\r\nConnection: close\r\n\r\n");
-    stream.write_all(req.as_bytes()).map_err(|e| format!("management call failed: {e}"))?;
-    let mut raw = Vec::new();
-    stream.take((HTTP_MAX_BYTES as u64).saturating_add(1)).read_to_end(&mut raw).map_err(|e| format!("management call failed: {e}"))?;
-    if raw.len() > HTTP_MAX_BYTES {
-        return Err("management response too large".into());
-    }
-    let sep = raw.windows(4).position(|w| w == b"\r\n\r\n").ok_or("management response missing headers")?;
-    let head = String::from_utf8_lossy(&raw[..sep]);
-    let code: u16 = head.lines().next().and_then(|l| l.split_whitespace().nth(1)).and_then(|c| c.parse().ok()).unwrap_or(0);
+    let (code, body) = proxymgmt::call(port, "GET", &format!("{path}?count={count}"), secret, None, timeout)?;
     if code == 404 { return Err("management routes not enabled (HTTP 404)".into()); }
     if code == 401 { return Err("management key refused (HTTP 401)".into()); }
     if code != 200 { return Err(format!("HTTP {code}")); }
-    let chunked = head.lines().any(|l| l.to_ascii_lowercase().starts_with("transfer-encoding:") && l.to_ascii_lowercase().contains("chunked"));
-    let body = if chunked { decode_chunked(&raw[sep + 4..])? } else { raw[sep + 4..].to_vec() };
     let parsed: Value = fleetd_infra::json::decode(&body).map_err(|_| "management response is not JSON".to_owned())?;
     parsed.as_array().cloned().ok_or_else(|| "management response is not a list".to_owned())
 }
@@ -493,7 +477,16 @@ fn sidecars(global: &Path, state_root: &Path) -> Vec<(String, String, PathBuf)> 
     out
 }
 
-pub(crate) struct ProxyUsageMeter { global: PathBuf, state_root: PathBuf }
+pub(crate) struct ProxyUsageMeter {
+    global: PathBuf,
+    state_root: PathBuf,
+    /// The last answer each seat gave, so an UNREADABLE row is written only when that answer CHANGES
+    /// (a resident alarm: `residentpasses.rs` answers `Outcome::Changed` only on `activity != self.seen`).
+    /// Keyed by seat name; the value is the seat's status plus the reason behind it.
+    seen: Mutex<HashMap<String, (String, Option<String>)>>,
+    /// How many seats the last pass skipped (archived, or no proxy running and no change). Reported on the pass line.
+    skipped: Mutex<usize>,
+}
 
 /// Append rows to the pending spool under its own short lock; true when every line was written.
 fn append_pending(path: &Path, lock: &Path, lines: &[Vec<u8>]) -> bool {
@@ -522,29 +515,57 @@ fn replace_pending(path: &Path, lock: &Path, lines: &[Vec<u8>]) -> bool {
     fleetd_infra::fs::replace_atomic(path, &text, fleetd_infra::fs::ReplaceOptions { mode: 0o600 }).is_ok()
 }
 
-/// Append one read marker row to the ledger (best effort; no lock: an open-failure path only).
-fn write_marker(ledger_path: &Path, marker: &Value) -> bool {
-    let Ok(mut fh) = open_no_follow(ledger_path, OpenOptions::new().create(true).append(true), false) else { return false };
-    if let Ok(mut b) = fleetd_infra::json::encode(marker) { b.push(b'\n'); let _ = fh.write_all(&b); }
-    let _ = fh.flush();
-    true
-}
-
 fn read_pending(path: &Path) -> Vec<Vec<u8>> {
     let Ok((raw, _)) = read_no_follow(path, u64::MAX, false) else { return Vec::new() };
     raw.split(|b| *b == b'\n').filter(|l| !l.is_empty()).map(|l| l.to_vec()).collect()
 }
 
+/// Extract a JSON line's UTC day from its `ts` field, falling back to `fallback_day`.
+fn line_utc_day(raw: &[u8], fallback_day: i64) -> i64 {
+    fleetd_infra::json::decode::<Value>(raw)
+        .ok()
+        .and_then(|v| v.get("ts").and_then(Value::as_f64))
+        .filter(|t| t.is_finite())
+        .map_or(fallback_day, utc_day)
+}
+
+/// Touch `<global>/.state/proxy-usage.stamp` so inotify watchers (e.g. `timer:pass:proxy-dead-wall`)
+/// wake on daily-rotated appends without watching every file in `<global>`.
+fn touch_daily_stamp(global: &Path, ts: f64) {
+    let stamp = global.join(".state/proxy-usage.stamp");
+    if let Some(parent) = stamp.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    let body = format!("{ts:.6}\n");
+    let _ = replace_atomic(&stamp, body.as_bytes(), ReplaceOptions { mode: 0o644 });
+}
+
 impl ProxyUsageMeter {
-    pub(crate) fn new(global: PathBuf, state_root: PathBuf) -> Self { Self { global, state_root } }
+    pub(crate) fn new(global: PathBuf, state_root: PathBuf) -> Self {
+        Self { global, state_root, seen: Mutex::new(HashMap::new()), skipped: Mutex::new(0) }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn skipped_last_pass(&self) -> usize {
+        *self.skipped.lock().unwrap_or_else(|e| e.into_inner())
+    }
 
     pub(crate) fn run_pass(&self, now: f64) -> usize {
         let t0 = Instant::now();
         let s = load_settings(&self.global);
-        let (ledger_path, lock_path) = (self.global.join(LEDGER), self.global.join(format!("{LEDGER}.lock")));
+        let (base_ledger, lock_path) = (self.global.join(LEDGER), self.global.join(format!("{LEDGER}.lock")));
         let timeout = fleetd_infra::time::safe_duration_secs(s.timeout_s);
         let mut total_persisted = 0usize;
+        let mut wrote_any = false;
+        let mut skipped = 0usize;
         for (family, seat, dir) in sidecars(&self.global, &self.state_root) {
+            // An archived seat has no proxy to pop: skipping it is the whole answer.
+            // A record that will not read is UNKNOWN, never "not archived": the seat is read as it always was,
+            // and its own answer says what is wrong (the meter's existing UNREADABLE arm).
+            if matches!(seat_archived(&self.global, &seat), Ok(true)) {
+                skipped += 1;
+                continue;
+            }
             let cfg_path = dir.join("config.yaml");
             let cfg = read_config_snap(&cfg_path);
             let (accounts, faults) = pool_accounts(&cfg);
@@ -569,8 +590,8 @@ impl ProxyUsageMeter {
                     }
                 },
             };
-            // Each seat's rows carry the clock its drain ended at, never pass start across serial drains (040cc561421c).
             let seat_ts = now + t0.elapsed().as_secs_f64();
+            let seat_day = utc_day(seat_ts);
             let (mut events, mut unresolved) = (Vec::new(), 0usize);
             for rec in &records {
                 if let Some(ev) = request_event(&family, &seat, None, port, rec, seat_ts, &accounts) {
@@ -583,6 +604,23 @@ impl ProxyUsageMeter {
             }
             let unattr = events.iter().filter(|e| e.get("attribution_complete") != Some(&Value::Bool(true))).count();
             let pool = json!({"admitted": accounts.len(), "faults": faults, "unresolved": unresolved});
+            let answer = (status.to_owned(), reason.clone());
+            let changed = {
+                let mut seen = self.seen.lock().unwrap_or_else(|e| e.into_inner());
+                match seen.get(&seat) {
+                    Some(last) if *last == answer => false,
+                    _ => { seen.insert(seat.clone(), answer); true }
+                }
+            };
+            // A seat whose proxy does not run answers UNREADABLE with nothing to pop and no record to lose, and the
+            // answer it gives is the same on every pass: the gate above holds the row back, and counts the seat. Its
+            // answer is recorded even then, so when the proxy comes back the seat answers READ — a change — and draws
+            // its row again. (A separate liveness probe was tried here and dropped: a listening socket completes a
+            // connect from its backlog before any accept, so it disagreed with the answer it was meant to explain.)
+            if status == "UNREADABLE" && !changed {
+                skipped += 1;
+                continue;
+            }
             let pending_path = self.global.join(PENDING);
             let pending_lock = self.global.join(format!("{PENDING}.lock"));
             let ev_lines: Vec<Vec<u8>> = events.iter().filter_map(|ev| fleetd_infra::json::encode(ev).ok()).collect();
@@ -598,48 +636,85 @@ impl ProxyUsageMeter {
                     let spooled_n = spooled.len();
                     let mut lines = spooled;
                     lines.extend(ev_lines.iter().cloned());
-                    let opened = open_no_follow(&ledger_path, OpenOptions::new().create(true).append(true), false);
+                    // Never write backwards into an older day once a newer UTC day file already exists on disk,
+                    // so readers whose cursor already advanced onto the newer day never miss a late-drained row.
+                    let mut newest_day = latest_daily_day(&base_ledger);
+                    let mut open_day: Option<(i64, fs::File)> = None;
                     let mut persisted = 0usize;
                     let mut open_err: Option<String> = None;
-                    if let Ok(mut fh) = opened {
-                        for line in &lines {
-                            let mut b = line.clone();
-                            b.push(b'\n');
-                            if fh.write_all(&b).is_ok() { persisted += 1; } else { break; }
-                        }
-                        if persisted < lines.len() {
-                            open_err = Some(format!("ledger refused {} of {} row(s)", lines.len() - persisted, lines.len()));
-                        }
-                        let refused = lines.len() - persisted;
-                        let mut parked = 0usize;
-                        if refused > 0 {
-                            if replace_pending(&pending_path, &pending_lock, &lines[persisted..]) { parked = refused; }
-                        } else if spooled_n > 0 {
-                            let _ = replace_pending(&pending_path, &pending_lock, &[]);
-                        }
-                        let mine = persisted.saturating_sub(spooled_n).min(events.len());
-                        if mine < events.len() || spooled_n > 0 {
-                            if mine < events.len() { status = "FAILED-PERSIST"; }
-                            if let Some(e) = &open_err {
-                                reason = Some(format!("{e} of its seat's read; parked {} in {} for the next pass{}", parked, PENDING,
-                                    if parked == 0 && refused > 0 { "; NOT parked: rows lost" } else { "" }));
+                    for (idx, line) in lines.iter().enumerate() {
+                        let raw_day = if idx < spooled_n { line_utc_day(line, seat_day) } else { seat_day };
+                        let target_day = newest_day.map_or(raw_day, |n| n.max(raw_day));
+                        newest_day = Some(target_day);
+                        let need_open = open_day.as_ref().is_none_or(|(d, _)| *d != target_day);
+                        if need_open {
+                            if let Some((_, mut prev)) = open_day.take() {
+                                let _ = prev.flush();
+                            }
+                            let day_path = daily_path_for_day(&base_ledger, target_day);
+                            match open_no_follow(&day_path, OpenOptions::new().create(true).append(true), false) {
+                                Ok(fh) => open_day = Some((target_day, fh)),
+                                Err(e) => {
+                                    open_err = Some(format!("ledger open failed ({e})"));
+                                    break;
+                                }
                             }
                         }
-                        let m = marker(status, &reason, mine, parked);
-                        if let Ok(mut b) = fleetd_infra::json::encode(&m) { b.push(b'\n'); let _ = fh.write_all(&b); }
-                        let _ = fh.flush();
-                        total_persisted += mine;
-                    } else {
-                        let e = opened.err().map(|e| e.to_string()).unwrap_or_default();
-                        // Ledger could not be opened: keep the spool intact at its head and park this pass's rows after it.
-                        let mut all = read_pending(&pending_path);
-                        all.extend(ev_lines.iter().cloned());
-                        let parked = if replace_pending(&pending_path, &pending_lock, &all) { events.len() } else { 0 };
-                        let why = Some(format!("ledger open failed ({e}); parked {} record(s) in {}{}", events.len(), PENDING,
-                            if parked == 0 && !events.is_empty() { "; NOT parked: rows lost" } else { "" }));
-                        let m = marker("FAILED-PERSIST", &why, 0, parked);
-                        let _ = write_marker(&ledger_path, &m);
+                        if let Some((_, ref mut fh)) = open_day {
+                            let mut b = line.clone();
+                            b.push(b'\n');
+                            if fh.write_all(&b).is_ok() {
+                                persisted += 1;
+                                wrote_any = true;
+                            } else {
+                                open_err = Some(format!("ledger refused {} of {} row(s)", lines.len() - persisted, lines.len()));
+                                break;
+                            }
+                        }
                     }
+                    let refused = lines.len() - persisted;
+                    let mut parked = 0usize;
+                    if refused > 0 {
+                        if replace_pending(&pending_path, &pending_lock, &lines[persisted..]) { parked = refused; }
+                    } else if spooled_n > 0 {
+                        let _ = replace_pending(&pending_path, &pending_lock, &[]);
+                    }
+                    let mine = persisted.saturating_sub(spooled_n).min(events.len());
+                    if mine < events.len() || (spooled_n > 0 && open_err.is_some()) {
+                        if mine < events.len() { status = "FAILED-PERSIST"; }
+                        if let Some(e) = &open_err {
+                            reason = Some(format!("{e} of its seat's read; parked {} in {} for the next pass{}", parked, PENDING,
+                                if parked == 0 && refused > 0 { "; NOT parked: rows lost" } else { "" }));
+                        }
+                    }
+                    let marker_day = newest_day.map_or(seat_day, |n| n.max(seat_day));
+                    let m = marker(status, &reason, mine, parked);
+                    if let Ok(mut b) = fleetd_infra::json::encode(&m) {
+                        b.push(b'\n');
+                        let wrote_marker = match open_day.as_mut() {
+                            Some((d, fh)) if *d == marker_day => fh.write_all(&b).is_ok(),
+                            _ => {
+                                if let Some((_, mut prev)) = open_day.take() {
+                                    let _ = prev.flush();
+                                }
+                                let mp = daily_path_for_day(&base_ledger, marker_day);
+                                open_no_follow(&mp, OpenOptions::new().create(true).append(true), false)
+                                    .ok()
+                                    .is_some_and(|mut fh| {
+                                        let ok = fh.write_all(&b).is_ok();
+                                        let _ = fh.flush();
+                                        ok
+                                    })
+                            }
+                        };
+                        if wrote_marker {
+                            wrote_any = true;
+                        }
+                    }
+                    if let Some((_, mut fh)) = open_day.take() {
+                        let _ = fh.flush();
+                    }
+                    total_persisted += mine;
                 }
                 Err(e) => {
                     // Lock refused (a trim or another writer held it past the wait): park the popped rows and a read
@@ -655,6 +730,13 @@ impl ProxyUsageMeter {
                     }
                 }
             }
+        }
+        if wrote_any {
+            touch_daily_stamp(&self.global, now + t0.elapsed().as_secs_f64());
+        }
+        *self.skipped.lock().unwrap_or_else(|e| e.into_inner()) = skipped;
+        if skipped > 0 {
+            eprintln!("proxy-usage: pass persisted {total_persisted} row(s), skipped {skipped} seat(s) (archived, or no proxy running and no change)");
         }
         total_persisted
     }
@@ -694,10 +776,11 @@ impl ProxyUsageTicker {
     }
 }
 
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::io::{BufWriter, Seek, SeekFrom};
+    use std::io::{BufWriter, Read};
     use std::net::TcpListener;
     use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -739,7 +822,7 @@ mod tests {
     #[test]
     fn proxy_usage_ticker_does_not_reread_ledger_via_dead_fold() {
         let root = std::env::temp_dir().join(format!(
-            "gen5-proxyusage-ticker-no-dead-fold-{}",
+            "current-proxyusage-ticker-no-dead-fold-{}",
             std::process::id()
         ));
         let _ = fs::remove_dir_all(&root);
@@ -772,7 +855,6 @@ mod tests {
 
         // Mock sidecar returning 1 record on tick 1 and 1 record on tick 2.
         let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
-        listener.set_nonblocking(true).unwrap();
         let port = listener.local_addr().unwrap().port();
         let stop_srv = Arc::new(AtomicBool::new(false));
         let stop_srv2 = Arc::clone(&stop_srv);
@@ -792,10 +874,17 @@ mod tests {
             while !stop_srv2.load(Ordering::Relaxed) {
                 match listener.accept() {
                     Ok((mut s, _)) => {
-                        let _ = s.set_nonblocking(false);
+                        if stop_srv2.load(Ordering::Relaxed) {
+                            break;
+                        }
                         let _ = s.set_read_timeout(Some(Duration::from_secs(2)));
                         let mut buf = [0u8; 2048];
-                        let _ = s.read(&mut buf);
+                        let _ = loop {
+                            match s.read(&mut buf) {
+                                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                                other => break other,
+                            }
+                        };
                         let mut q = pages2.lock().unwrap();
                         let page = if q.is_empty() { Vec::new() } else { q.remove(0) };
                         let body = serde_json::to_string(&page).unwrap();
@@ -805,7 +894,7 @@ mod tests {
                         );
                         let _ = s.write_all(resp.as_bytes());
                     }
-                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => thread::sleep(Duration::from_millis(10)),
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
                     Err(_) => break,
                 }
             }
@@ -827,14 +916,12 @@ mod tests {
         let meter = Arc::new(ProxyUsageMeter::new(root.clone(), root.clone()));
         let ticker = ProxyUsageTicker::start(meter, root.clone());
 
-        // Wait until tick 2 has drained: proves tick 1 completed its entire loop body (including any post-drain fold).
+        // Wait until tick 2 has drained into today's UTC day file: proves tick 1 completed its entire loop body.
+        let today_ledger = daily_path_for_day(&ledger, utc_day(now_epoch_f64()));
         let deadline = Instant::now() + Duration::from_secs(12);
         let mut saw_tick2 = false;
         while Instant::now() < deadline {
-            if let Ok(mut f) = fs::File::open(&ledger) {
-                let _ = f.seek(SeekFrom::Start(initial_len));
-                let mut tail = String::new();
-                let _ = f.read_to_string(&mut tail);
+            if let Ok(tail) = fs::read_to_string(&today_ledger) {
                 if tail.contains("req-tick-2") {
                     saw_tick2 = true;
                     break;
@@ -845,6 +932,7 @@ mod tests {
         let rchar = thread_rchar("fleetd-proxy-us");
         ticker.stop();
         stop_srv.store(true, Ordering::Relaxed);
+        let _ = std::net::TcpStream::connect(("127.0.0.1", port));
         let _ = srv.join();
         let _ = fs::remove_dir_all(&root);
 
@@ -857,7 +945,7 @@ mod tests {
     }
 
     /// A record a refused lock or ledger write could not append is parked in proxy-usage.pending.jsonl and drained by
-    /// the next pass under the ledger lock: the writer never drops rows it popped (12-15 trim move).
+    /// the next pass under the ledger lock: the writer never drops rows it popped.
     #[test]
     fn a_refused_ledger_lock_parks_rows_in_pending_and_the_next_pass_drains_them() {
         let root = std::env::temp_dir().join(format!("g5proxyusage-park-{}-{}", std::process::id(), SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos()));
@@ -878,20 +966,26 @@ mod tests {
         let stop = Arc::new(AtomicBool::new(false));
         let (p2, s2) = (Arc::clone(&pages), Arc::clone(&stop));
         let srv = thread::spawn(move || {
-            listener.set_nonblocking(true).unwrap();
             while !s2.load(Ordering::Relaxed) {
                 match listener.accept() {
                     Ok((mut s, _)) => {
-                        let _ = s.set_nonblocking(false);
+                        if s2.load(Ordering::Relaxed) {
+                            break;
+                        }
                         let _ = s.set_read_timeout(Some(Duration::from_secs(2)));
                         let mut buf = [0u8; 2048];
-                        let _ = s.read(&mut buf);
+                        let _ = loop {
+                            match s.read(&mut buf) {
+                                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                                other => break other,
+                            }
+                        };
                         let mut q = p2.lock().unwrap();
                         let page = if q.is_empty() { Vec::new() } else { q.remove(0) };
                         let body = serde_json::to_string(&page).unwrap();
                         let _ = s.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).as_bytes());
                     }
-                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => thread::sleep(Duration::from_millis(5)),
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
                     Err(_) => break,
                 }
             }
@@ -901,27 +995,32 @@ mod tests {
         fs::write(root.join("seats/alpha.json"), serde_json::to_vec(&json!({"seat": "alpha", "family": "codex", "harness": "claude-proxy", "directory": seat_dir.to_str().unwrap()})).unwrap()).unwrap();
         let ledger = root.join(LEDGER);
         // Hold the ledger lock past the writer's 5 s wait (from another thread: flock is per open file description).
-        let held = Arc::new(AtomicBool::new(true));
+        let (locked_tx, locked_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
         let lock_path = root.join(format!("{LEDGER}.lock"));
-        let (h2, stop2) = (Arc::clone(&held), Arc::clone(&stop));
         let holder = thread::spawn(move || {
             let g = LockGuard::exclusive_until(&lock_path, Instant::now() + Duration::from_secs(5), Duration::from_millis(5)).unwrap();
-            while h2.load(Ordering::Relaxed) && !stop2.load(Ordering::Relaxed) { thread::sleep(Duration::from_millis(10)); }
+            let _ = locked_tx.send(());
+            let _ = release_rx.recv();
             drop(g);
         });
+        locked_rx.recv_timeout(Duration::from_secs(5)).expect("holder acquired ledger lock");
         let meter = ProxyUsageMeter::new(root.clone(), root.clone());
-        let _ = meter.run_pass(now_epoch_f64());
+        let pass_ts = now_epoch_f64();
+        let today_ledger = daily_path_for_day(&ledger, utc_day(pass_ts));
+        let _ = meter.run_pass(pass_ts);
         let pending = root.join(PENDING);
         let parked = read_pending(&pending);
         assert_eq!(parked.len(), 2, "the popped request row and its read marker are parked, not dropped: {parked:?}");
-        assert!(!fs::read_to_string(&ledger).unwrap_or_default().contains("req-park-1"), "ledger untouched while its lock was held");
-        held.store(false, Ordering::Relaxed);
+        assert!(!fs::read_to_string(&today_ledger).unwrap_or_default().contains("req-park-1"), "ledger untouched while its lock was held");
+        drop(release_tx);
         let _ = holder.join();
-        let _ = meter.run_pass(now_epoch_f64());
-        let body = fs::read_to_string(&ledger).unwrap();
+        let _ = meter.run_pass(pass_ts + 1.0);
+        let body = fs::read_to_string(&today_ledger).unwrap();
         assert!(body.contains("req-park-1"), "next pass drained the parked row into the ledger: {body}");
         assert!(read_pending(&pending).is_empty(), "pending drained empty: {:?}", read_pending(&pending));
         stop.store(true, Ordering::Relaxed);
+        let _ = std::net::TcpStream::connect(("127.0.0.1", port));
         let _ = srv.join();
         let _ = fs::remove_dir_all(&root);
     }
@@ -929,7 +1028,7 @@ mod tests {
     #[test]
     fn audit7_decode_chunked_rejects_overflow_without_panic() {
         let res = std::panic::catch_unwind(|| {
-            decode_chunked(b"ffffffffffffffff\r\nabcd\r\n0\r\n\r\n")
+            proxymgmt::decode_chunked(b"ffffffffffffffff\r\nabcd\r\n0\r\n\r\n")
         });
         assert!(
             matches!(res, Ok(Err(_))),
@@ -1109,6 +1208,247 @@ mod tests {
         assert!(c.configs >= 1 && c.configs_bound == CONFIG_CACHE_MAX);
         assert!(c.auth_files >= 20 && c.auth_bound == AUTH_CACHE_MAX);
 
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn meter_appends_to_utc_day_files_and_rotates_at_utc_midnight() {
+        let root = std::env::temp_dir().join(format!(
+            "g5proxyusage-daily-rotate-{}-{}",
+            std::process::id(),
+            SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        let seat_dir = root.join("seats/alpha");
+        let auth_dir = seat_dir.join("auth");
+        fs::create_dir_all(&auth_dir).unwrap();
+        fs::write(auth_dir.join("acct.json"), r#"{"type":"codex","email":"a@example.invalid"}"#).unwrap();
+        let abs = fs::canonicalize(auth_dir.join("acct.json")).unwrap();
+        let auth_idx = sha256_hex(format!("codex:{}", abs.display()).as_bytes())[..16].to_owned();
+
+        let t1 = UtcTimestamp::parse_rfc3339("2026-12-15T23:55:00Z").unwrap().as_unix_f64();
+        let t2 = UtcTimestamp::parse_rfc3339("2026-12-16T00:05:00Z").unwrap().as_unix_f64();
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let pages = Arc::new(Mutex::new(vec![
+            vec![json!({
+                "request_id": "req-day1", "timestamp": "2026-12-15T23:54:50Z",
+                "source": "a@example.invalid", "auth_index": auth_idx, "model": "m",
+                "provider": "codex", "failed": false
+            })],
+            vec![json!({
+                "request_id": "req-day2", "timestamp": "2026-12-16T00:04:50Z",
+                "source": "a@example.invalid", "auth_index": auth_idx, "model": "m",
+                "provider": "codex", "failed": false
+            })],
+        ]));
+        let stop = Arc::new(AtomicBool::new(false));
+        let (p2, s2) = (Arc::clone(&pages), Arc::clone(&stop));
+        let srv = thread::spawn(move || {
+            while !s2.load(Ordering::Relaxed) {
+                match listener.accept() {
+                    Ok((mut s, _)) => {
+                        if s2.load(Ordering::Relaxed) {
+                            break;
+                        }
+                        let _ = s.set_read_timeout(Some(Duration::from_secs(2)));
+                        let mut buf = [0u8; 2048];
+                        let _ = s.read(&mut buf);
+                        let mut q = p2.lock().unwrap();
+                        let page = if q.is_empty() { Vec::new() } else { q.remove(0) };
+                        let body = serde_json::to_string(&page).unwrap();
+                        let _ = s.write_all(format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        ).as_bytes());
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+        fs::write(seat_dir.join("config.yaml"), format!("port: {port}\nauth-dir: {}\n", auth_dir.display())).unwrap();
+        fs::write(seat_dir.join("mgmt.token"), "sec\n").unwrap();
+        fs::write(
+            root.join("seats/alpha.json"),
+            serde_json::to_vec(&json!({
+                "seat": "alpha", "family": "codex", "harness": "claude-proxy",
+                "directory": seat_dir.to_str().unwrap()
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let meter = ProxyUsageMeter::new(root.clone(), root.clone());
+        assert_eq!(meter.run_pass(t1), 1);
+        assert_eq!(meter.run_pass(t2), 1);
+        stop.store(true, Ordering::Relaxed);
+        let _ = std::net::TcpStream::connect(("127.0.0.1", port));
+        let _ = srv.join();
+
+        let day15 = root.join("proxy-usage-2026-12-15.jsonl");
+        let day16 = root.join("proxy-usage-2026-12-16.jsonl");
+        let legacy = root.join(LEDGER);
+        assert!(!legacy.exists(), "writer must not create monolithic proxy-usage.jsonl once rotating daily");
+        let body15 = fs::read_to_string(&day15).expect("day 15 UTC file must exist");
+        let body16 = fs::read_to_string(&day16).expect("day 16 UTC file must exist");
+        assert!(body15.contains("req-day1") && !body15.contains("req-day2"), "day 15 body: {body15}");
+        assert!(body16.contains("req-day2") && !body16.contains("req-day1"), "day 16 body: {body16}");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// Ground truth this tooth stands on: a 40 MiB tail holds ~60,895 `read` rows against ~11,972 `request` rows, and
+    /// the same ~84 seat names each pass — 55,937 UNREADABLE against 4,958 READ. Most of those seats are archived (63
+    /// records in the live `.state/seat-archive` book) or have no proxy running, yet every 60 s pass wrote a
+    /// could-not-read row for each. A resident alarm answers `Outcome::Changed` only when what it saw differs from what
+    /// it last saw (`residentpasses.rs` `ProxyAddrPass`: `if activity != self.seen`); this is the same shape on the
+    /// meter.
+    #[test]
+    fn the_meter_skips_archived_and_down_seats_and_says_unreadable_only_on_a_change() {
+        let root = std::env::temp_dir().join(format!(
+            "g5proxyusage-skip-{}-{}",
+            std::process::id(),
+            SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join("seats")).unwrap();
+        fs::write(root.join(crate::settings::SETTINGS_FILE), r#"{"proxyusage.meter_every_s": 1}"#).unwrap();
+
+        // A seat whose sidecar answers: `config.yaml` + `mgmt.token` + a `claude-proxy` record. When `serve`, a mock
+        // management sidecar really listens on its port and answers one empty page, so the seat answers READ; its
+        // stop flag lets the test end that. `serve == false` is a seat whose proxy does not run — nothing listens.
+        let mut stops: HashMap<String, Arc<AtomicBool>> = HashMap::new();
+        let mut ports: HashMap<String, u16> = HashMap::new();
+        // The seat record is written by the crate's OWN sanctioned writer (`fleetd_seats::record::put_map`),
+        // never a raw `fs::write` on a seat path: the sole-writer tripwire
+        // (`fleetd-seats/tests/record_teeth.rs::no_second_source_writes_the_seat_record_path`) fails a second
+        // source that writes `<...>/seats/<seat>.json` itself. `Register::new(records, seats_root)` with both
+        // roots under `root` writes exactly the `<root>/seats/<seat>.json` path `sidecars` reads.
+        let register = fleetd_seats::record::Register::new(root.join("seats"), root.join("seats"));
+        let mut seat = |name: &str, serve: bool| -> PathBuf {
+            let dir = root.join("seats").join(name);
+            let auth_dir = dir.join("auth");
+            fs::create_dir_all(&auth_dir).unwrap();
+            fs::write(auth_dir.join("acct.json"), r#"{"type":"codex","email":"a@example.invalid"}"#).unwrap();
+            let port = if serve {
+                // The sidecar's wait IS its listener: a blocking `accept` parks the thread until the meter's call
+                // arrives, and the kernel completes the handshake, so the call is answered at once. Nothing polls
+                // and nothing sleeps (checks/wallclock: TEST_SLEEP). Ending it is a connection to the same
+                // listener, which wakes the parked `accept` and turns the stop flag's check.
+                let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+                let bound = listener.local_addr().unwrap().port();
+                let stop = Arc::new(AtomicBool::new(false));
+                stops.insert(name.to_owned(), Arc::clone(&stop));
+                ports.insert(name.to_owned(), bound);
+                let (srv, s2) = (Arc::new(listener), Arc::clone(&stop));
+                thread::spawn(move || {
+                    while !s2.load(Ordering::Relaxed) {
+                        let Ok((mut stream, _)) = srv.accept() else { break };
+                        // Read the request before answering: closing on an unread request resets the peer.
+                        let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                        let mut buf = [0u8; 2048];
+                        let _ = stream.read(&mut buf);
+                        let body = "[]";
+                        let resp = format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+                        let _ = stream.write_all(resp.as_bytes());
+                        let _ = stream.flush();
+                    }
+                });
+                bound
+            } else {
+                // A port nothing listens on: this seat's proxy does not run.
+                1
+            };
+            fs::write(dir.join("config.yaml"), format!("port: {port}\nauth-dir: {}\n", auth_dir.display())).unwrap();
+            fs::write(dir.join("mgmt.token"), "sec\n").unwrap();
+            // The record goes through the sanctioned writer, never a raw `fs::write` on the seat path (see the
+            // `register` comment above): `put_map` writes the same `<root>/seats/<seat>.json` the meter reads.
+            let mut rec = json!({
+                "seat": name, "family": "codex", "harness": "claude-proxy", "directory": dir.to_str().unwrap()
+            })
+            .as_object()
+            .cloned()
+            .unwrap();
+            fleetd_seats::record::put_map(&register, name, &mut rec).unwrap();
+            dir
+        };
+        // alpha, bravo, charlie and delta all answer (READ); archived is a real archived seat whose proxy is down.
+        seat("alpha", true);
+        seat("bravo", true);
+        seat("charlie", true);
+        seat("delta", true);
+
+        // The archived seat: a real archive record in the seat-archive book, standing (not ended).
+        seat("archived", false);
+        let archive = fleetd_seats::record::archive_mark(
+            &root, "archived", "the seat is archived for this tooth", "a test", "test", now_epoch_f64(),
+        ).unwrap();
+        assert!(archive.get("ended").is_none_or(Value::is_null), "the fixture's archive must be standing");
+
+        let meter = ProxyUsageMeter::new(root.clone(), root.clone());
+        let rows = || -> Vec<Value> {
+            let mut out = Vec::new();
+            let mut entries: Vec<String> = fs::read_dir(&root).map(|d| d.filter_map(|e| e.ok())
+                .map(|e| e.file_name().to_string_lossy().into_owned()).collect()).unwrap_or_default();
+            entries.sort();
+            for name in entries {
+                if !name.starts_with("proxy-usage") || !name.ends_with(".jsonl") { continue; }
+                let text = fs::read_to_string(root.join(&name)).unwrap_or_default();
+                out.extend(text.lines().filter_map(|l| serde_json::from_str::<Value>(l).ok()));
+            }
+            out
+        };
+        let unreadable = |rows: &[Value], seat: &str| -> Vec<Value> {
+            rows.iter()
+                .filter(|r| r["kind"] == Value::String("read".into()) && r["seat"] == Value::String(seat.into())
+                    && r["status"] == Value::String("UNREADABLE".into()))
+                .cloned().collect()
+        };
+
+        // ---- pass 1: the archived seat is SKIPPED — a seat with no proxy running draws no could-not-read row,
+        // even the first time the meter sees it.
+        let _ = meter.run_pass(now_epoch_f64());
+        let first = rows();
+        assert!(unreadable(&first, "archived").is_empty(),
+            "an archived seat must not draw a could-not-read row: {:?}", unreadable(&first, "archived"));
+        // READ and request rows stay as they are: the seats that answer still draw their read marker.
+        for up in ["alpha", "bravo", "charlie", "delta"] {
+            assert!(first.iter().any(|r| r["kind"] == Value::String("read".into()) && r["seat"] == Value::String(up.into())
+                    && r["status"] == Value::String("READ".into())),
+                "a seat that answers must still draw its READ marker: {first:?}");
+        }
+
+        // ---- pass 2: bravo's proxy stops. Its answer CHANGED (READ -> UNREADABLE), so it draws one row, and only one;
+        // charlie keeps answering the same, so it draws nothing new.
+        // Stopping is a connection to the parked listener, so the sidecar thread wakes and exits; the flag alone
+        // would leave it parked in `accept` and the port would keep answering.
+        stops.get("bravo").unwrap().store(true, Ordering::Relaxed);
+        let _ = TcpStream::connect(("127.0.0.1", ports.get("bravo").copied().unwrap()));
+        let _ = meter.run_pass(now_epoch_f64());
+        let second = rows();
+        assert!(unreadable(&second, "archived").is_empty(),
+            "an archived seat must stay skipped on every pass: {:?}", unreadable(&second, "archived"));
+        let bravo_rows = unreadable(&second, "bravo");
+        assert_eq!(bravo_rows.len(), 1,
+            "a seat whose answer changed draws exactly one UNREADABLE row, not one per pass: {bravo_rows:?}");
+        assert!(unreadable(&second, "charlie").is_empty(),
+            "a seat whose answer did not change draws no new row: {:?}", unreadable(&second, "charlie"));
+
+        // ---- pass 3: nothing changed anywhere. bravo's answer holds, so the alarm is quiet: no new row.
+        let _ = meter.run_pass(now_epoch_f64());
+        let third = rows();
+        for seat in ["bravo", "charlie"] {
+            let n = unreadable(&third, seat).len();
+            assert!(n <= 1, "a seat whose answer did not change draws no new row: {seat} has {n}: {:?}", unreadable(&third, seat));
+        }
+        // The skipped seats are counted on the pass line (the resident's stderr journal), never written as rows.
+        // The count is the archived seat plus the seats whose answer held.
+        assert_eq!(meter.skipped_last_pass(), 2,
+            "the pass must count the skipped seats (archived, and bravo whose answer holds): {}", meter.skipped_last_pass());
+        for (name, stop) in &stops {
+            stop.store(true, Ordering::Relaxed);
+            // Wake each parked sidecar so its thread ends and the test leaves nothing listening.
+            if let Some(port) = ports.get(name) { let _ = TcpStream::connect(("127.0.0.1", *port)); }
+        }
         let _ = fs::remove_dir_all(&root);
     }
 }

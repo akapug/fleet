@@ -1,5 +1,3 @@
-//! The standing room (gen3 parts/meld.py `_fold` … `_leave`): one open room per working pair, never sealed, where say never
-//! blocks and recv returns at once. Its membership is the room's own control rows (standing.rs `fold`).
 
 use super::*;
 use crate::meld::standing::{self, Standing, StandingRow, CARRY_SUFFIX, PREFIX};
@@ -203,5 +201,165 @@ impl Door<'_> {
     pub(super) fn leave(&self, room: &str) -> R<Answer> {
         self.member(room, true, None)?;
         Ok(Answer { posts: vec![self.seal(room, &format!("[STANDING-LEFT] seat={}", self.seat), None)?], lines: vec![t("left", &[kv("room", room)])], ..Answer::default() })
+    }
+}
+
+impl Poster<'_> {
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn asked_seat(
+        &self,
+        seat: &str,
+        text: &str,
+        to: Option<&str>,
+        chosen_room: bool,
+        rows: &Map<String, Value>,
+        failed: bool,
+        now: f64,
+    ) -> Option<String> {
+        let told = crate::address::declared_fyi(text) || self.report_lead(text).is_some();
+        if !self.is_party()
+            || !self.settings.flag("meld.ask_opens_room")
+            || (told && (to.is_some() || !self.settings.flag("chat.pair_room_addressed")))
+        {
+            return None;
+        }
+        let people = self.owner_names();
+        if crate::store::is_machine(seat) || people.contains(&cf(seat)) {
+            return None;
+        }
+        let target: String = match to {
+            Some(t) => t.trim_start_matches('@').to_owned(),
+            None => {
+                if chosen_room
+                    || crate::address::broadcast(text, self.settings.flag("wake.broadcast_lead_only"), false)
+                {
+                    return None;
+                }
+                let caps = Poster::addressee_caps(self.store, text, &[], rows, failed);
+                if caps.len() != 1 {
+                    return None;
+                }
+                let cap = &caps[0];
+                if !cap.get("error").is_none_or(Value::is_null)
+                    || !cap.get("subaddress").is_none_or(Value::is_null)
+                    || cap.get("membership").and_then(Value::as_str) != Some("JOINED")
+                {
+                    return None;
+                }
+                cap.get("canonical").and_then(Value::as_str)?.to_owned()
+            }
+        };
+        if failed {
+            return None;
+        }
+        let keys = crate::roster::canonical_keys(&target, rows);
+        if keys.len() != 1 {
+            return None;
+        }
+        let peer = &keys[0];
+        if crate::names::recipient_matches(peer, seat)
+            || crate::store::is_machine(peer)
+            || people.contains(&cf(peer))
+        {
+            return None;
+        }
+        if self.held_line(peer, now).is_some() {
+            return None;
+        }
+        // An automatic room needs a live waiter now (COVERED); re-arming/busy/deaf/pane seats keep a plain row.
+        self.peer_covered(peer, now).then(|| peer.clone())
+    }
+
+    pub(crate) fn move_into_room(
+        &self,
+        seat: &str,
+        peer: &str,
+        text: &str,
+        client: Option<&Value>,
+        rows: &Map<String, Value>,
+        failed: bool,
+    ) -> Option<(String, String, Vec<Value>, String)> {
+        let told = crate::address::declared_fyi(text) || self.report_lead(text).is_some();
+        let room = standing::room_for(seat, peer);
+        let room_obj = Room::read(self.store, &room).ok()?;
+        let carry = read_json_value(&self.store.chat_dir.join(format!("{}{CARRY_SUFFIX}", slug(&room))));
+        let parsed = standing_rows(&room_obj.rows);
+        let head = parsed.first().map(|r| standing::tkey(r.id.as_deref(), r.ts.as_deref(), &r.from, &r.text));
+        let got = standing::fold(&parsed, carry.as_ref().and_then(Value::as_array).map(Vec::as_slice), head.as_deref());
+        let pair = !got.pair.is_empty() && got.pair.iter().any(|p| has(&got.members, p));
+        let people: Vec<String> = got.members.iter().chain(&got.guests).cloned().collect();
+        if (!pair && (!got.members.is_empty() || other_pair(&got, seat, peer)))
+            || (pair && !(has(&people, seat) && has(&people, peer)))
+        {
+            return None;
+        }
+        if told && !pair {
+            return None;
+        }
+        let others: Vec<String> = if pair {
+            people.into_iter().filter(|x| cf(x) != cf(seat)).collect()
+        } else {
+            vec![peer.to_owned()]
+        };
+        let mut before: Vec<Value> = Vec::new();
+        if !pair {
+            let opened = self.seal(&room, &open_text(seat, peer, None), client, None).ok()?;
+            before.push(Value::Object(opened));
+        }
+        if !told && !self.peer_grounded(peer, &room, rows, failed) {
+            before.push(self.standing_pointer(peer, &room, client).ok()?);
+        }
+        let key = if told {
+            "moved_told"
+        } else if crate::address::declared_act(text) {
+            "moved_act"
+        } else {
+            "moved"
+        };
+        let said = t(key, &[kv("peer", safe(peer)), kv("room", &room)]);
+        let unmentioned: Vec<String> = others
+            .into_iter()
+            .filter(|n| !crate::address::mentions(text, n))
+            .collect();
+        Some((room, standing_row(&unmentioned, text), before, said))
+    }
+
+    fn peer_grounded(&self, peer: &str, room: &str, rows: &Map<String, Value>, failed: bool) -> bool {
+        if failed {
+            return false;
+        }
+        let session = rows
+            .iter()
+            .find(|(k, _)| cf(k) == cf(peer))
+            .and_then(|(_, v)| v.get("session"))
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty());
+        let (cur, fault) = crate::cursor::checked(self.store, room, peer, session, false);
+        if fault.is_some() {
+            return false;
+        }
+        if cur.is_some() {
+            return true;
+        }
+        session.is_some() && crate::wake::carried_position(self.store, room, peer, session).is_some()
+    }
+
+    fn standing_pointer(&self, peer: &str, room: &str, client: Option<&Value>) -> R<Value> {
+        let dm = crate::store::dm_room(peer);
+        let text = t("pointer", &[kv("peer", safe(peer)), kv("room", room)]);
+        let mut sealed = self.seal(&dm, &text, client, None)?;
+        let Some(row) = sealed.get_mut("row").and_then(Value::as_object_mut) else {
+            return Err(Refused { text: "fleet chat: pointer row malformed".into(), rc: 2 });
+        };
+        row.insert("dm".into(), json!(peer));
+        row.insert("dm_display".into(), json!(peer));
+        row.remove("addressees");
+        let sign = crate::store::canonical_row_bytes(&Value::Object(row.clone()))
+            .map_err(|e| Refused { text: format!("chat.post: {e}"), rc: 2 })?;
+        let mut out = Map::new();
+        out.insert("row".into(), Value::Object(row.clone()));
+        out.insert("room".into(), json!(dm));
+        out.insert("sign_hex".into(), json!(fleetd_infra::crypto::hex_encode(&sign)));
+        Ok(Value::Object(out))
     }
 }

@@ -1,10 +1,4 @@
-//! The pool-seat rehome law (meta row 89ac837f, 12-11 04:05Z): a pool seat lives on the fleet home, and `fleet seat
-//! rehome` moves it anywhere else only under a pin with an end and a reason.
-//!
-//! THE INCIDENT (12-10 10:56Z): two pool seats were rehomed by hand onto an Orca profile's config dir. Nothing said how
-//! long they were to stay, so they sat off the fleet home, and autoswitch, which moves an off-home seat back only at its
-//! wall or by reset order, kept being refused while they had background work. gen3's rehome (`fleetd/seats/verbs.py:1417`)
-//! and gen5's port took any absolute directory.
+//! The pool-seat rehome law: a pool seat lives on the fleet home, and `fleet seat rehome` moves it anywhere else only under a pin with an end and a reason.
 //!
 //! WHO IS A POOL SEAT: every seat that is not project-homed. A seat is project-homed when its record's `project` is a
 //! `project=` word of `capacity.homed_pools`, or when the account its current home is on is one of the owner's
@@ -30,6 +24,15 @@ pub fn homed_projects(pools: Option<&Value>) -> Vec<String> {
         .filter(|p| !p.is_empty()).collect()
 }
 
+/// The accounts `capacity.homed_pools` homes to a project (`POOL=FAMILY:ACCOUNT[+ACCOUNT]:project=NAME`), lowercased.
+pub fn homed_accounts(pools: Option<&Value>) -> Vec<String> {
+    words(pools).iter().filter_map(|w| w.split_once('=')).filter_map(|(_, spec)| {
+        let mut parts = spec.split(':').skip(1);
+        let accounts = parts.next()?;
+        parts.any(|p| p.trim().starts_with("project=")).then(|| accounts.to_owned())
+    }).flat_map(|a| a.split('+').map(|x| x.trim().to_lowercase()).collect::<Vec<_>>()).filter(|a| !a.is_empty()).collect()
+}
+
 /// A words setting's entries, trimmed, empties dropped.
 pub fn words(v: Option<&Value>) -> Vec<String> {
     v.and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str).map(str::trim).filter(|w| !w.is_empty()).map(str::to_owned).collect()
@@ -41,6 +44,13 @@ pub fn account_of(home: &Path) -> Option<String> {
     let bytes = crate::wake::read::read_regular(&home.join(".claude.json")).ok().flatten()?;
     let doc: Value = fleetd_infra::json::decode(&bytes).ok()?;
     doc.get("oauthAccount")?.get("emailAddress")?.as_str().map(str::trim).filter(|s| !s.is_empty()).map(str::to_lowercase)
+}
+
+/// The plan a Claude config dir's login is on (`.credentials.json` `subscriptionType`), lowercased; None when it does not read.
+pub fn plan_of(home: &Path) -> Option<String> {
+    let bytes = crate::wake::read::read_regular(&home.join(".credentials.json")).ok().flatten()?;
+    let doc: Value = fleetd_infra::json::decode(&bytes).ok()?;
+    doc.get("claudeAiOauth")?.get("subscriptionType")?.as_str().map(str::trim).filter(|s| !s.is_empty()).map(str::to_lowercase)
 }
 
 /// Why `record` is a project-homed seat, or None for a pool seat.

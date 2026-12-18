@@ -1,33 +1,6 @@
-//! The resident hub-cost watch (gen3 `fleetd/hooks/hubcost.py` `watch_pending`, `tick`, `_stop`, `stop_note`,
-//! `_reclaim`, `_watch`), the slice gen5 can enforce today.
-//!
-//! WHAT IS PORTED. A pending call (`hubcost_pend`'s `<state_root>/.state/hubcost/pending/<id>.json`, written when an
-//! allowed PreToolUse:Bash/Monitor answer leaves — gen3's `<id>.k` plus `watch_pending` registration, which gen5 does
-//! unconditionally at the answer, hotfix 22f48ad2b9c8) whose trap half (`<state_root>/.state/hub-cost/<id>`, the same
-//! `c`/`s`/`u`/times format gen3's `read_trap` parses) names a `fleet-call-` scope is read each pass: the scope's
-//! `cpu.stat` `usage_usec` minus the trap's start gives the call's CPU seconds. While the call is still inside
-//! `hub_cost.background_wall_s` of its pend (`hub_cost.watch_s`-paced passes bound the overshoot), `hub_cost.cap` on and
-//! CPU at `hub_cost.heavy_cpu_s` stops it exactly as gen3's `_stop`: the `.stop` note first (the wrapper's EXIT trap
-//! cats it to the seat), SIGTERM to every pid in the scope's `cgroup.procs`, then `cgroup.kill` after
-//! `hub_cost.stop_grace_s`. A call that is only Fab transport (`hub_cost.transport_shapes`, the anti-recursion
-//! exception) is noted, never stopped — gen3's `host_note`. A `.stop` file or an ended trap with an empty scope
-//! reclaims the call's files, gen3's `_forget`; files no live scope can still read are reclaimed past
-//! `hub_cost.call_file_age_s`, gen3's `_reclaim`.
-//!
-//! WHAT IS OWED (named, not faked). The long-call judgment — `hub_cost.rate_cores` over `hub_cost.rate_window_s`,
-//! `_rate`'s sample deque, the quiet-spin `_stuck` I/O proof, `_seats`' per-seat sum and `_window_cpu` — so a call past
-//! `background_wall_s` is only ever reclaimed here, never rate-stopped; `_host_of`'s full transport proof
-//! (shellread + the shape grammar + `_proven_light` over the learned book) — the transport check here is the single
-//! simple `fab <shape>` command only, everything else stops as gen3's empty book would; the stop note's placement
-//! advice (`node_needs`/`whole_spelling`/`no_node_form`, the rung's fab spelling) — the note carries gen3's measured
-//! sentence without the `how` clause. Stopped heavy short calls and un-stopped finished traps are credited into
-//! `<state_root>/.state/hub-cost-native.jsonl` via [`super::book::append_native_row`] for the learned book.
-//!
-//! The driver is one `hub-cost-watch` thread per [`crate::facts::capacity_hubcost::SnapshotClock`] (one per opened
-//! HooksDuty, the resident's look clock), sleeping `hub_cost.watch_s` between passes — gen3's `_watch` loop minus its
-//! wake event and `maintain` (the book fold/publish/sweep stays the snapshot clock's and `warm`'s).
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::hash::Hash;
 use std::fs::{self, OpenOptions};
 use std::io::{Read as _, Write as _};
 use std::os::unix::fs::MetadataExt;
@@ -48,7 +21,78 @@ const MAX_PEND_BYTES: u64 = 64 * 1024;
 const MAX_CGROUP_STAT_BYTES: u64 = 64 * 1024;
 const MAX_CGROUP_PROCS_BYTES: u64 = 256 * 1024;
 const MAX_STOP_GRACE_S: f64 = 3600.0;
-const WATCH_CACHE_MAX: usize = 4096;
+const DEFAULT_PENDING_MAX: usize = 4096;
+const MIN_PENDING_MAX: usize = 16;
+
+/// Default `/proc` root for quiet-spin I/O reads; tests pass a fake root via [`pass_with_state`].
+pub const PROC_ROOT: &str = "/proc";
+
+struct BoundedMap<K, V> {
+    map: HashMap<K, (u64, V)>,
+    order: VecDeque<(u64, K)>,
+    seq: u64,
+}
+
+impl<K, V> Default for BoundedMap<K, V> {
+    fn default() -> Self {
+        Self { map: HashMap::new(), order: VecDeque::new(), seq: 0 }
+    }
+}
+
+impl<K: Eq + Hash + Clone, V> BoundedMap<K, V> {
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.map.len()
+    }
+
+    fn get(&self, key: &K) -> Option<&V> {
+        self.map.get(key).map(|(_, v)| v)
+    }
+
+    fn get_mut(&mut self, key: &K) -> Option<&mut V> {
+        self.map.get_mut(key).map(|(_, v)| v)
+    }
+
+    fn insert(&mut self, key: K, val: V, max_entries: usize) {
+        self.seq = self.seq.wrapping_add(1);
+        let s = self.seq;
+        self.map.insert(key.clone(), (s, val));
+        self.order.push_back((s, key));
+        self.trim(max_entries);
+    }
+
+    fn trim(&mut self, max_entries: usize) {
+        while self.map.len() > max_entries {
+            let Some((s, k)) = self.order.pop_front() else {
+                self.map.clear();
+                break;
+            };
+            if self.map.get(&k).is_some_and(|(cur, _)| *cur == s) {
+                self.map.remove(&k);
+            }
+        }
+        let compact_bar = max_entries.saturating_mul(4).max(64);
+        if self.order.len() > compact_bar {
+            let map = &self.map;
+            self.order.retain(|(s, k)| map.get(k).is_some_and(|(cur, _)| *cur == *s));
+        }
+    }
+
+    fn remove(&mut self, key: &K) {
+        self.map.remove(key);
+    }
+
+    fn retain(&mut self, mut keep: impl FnMut(&K) -> bool) {
+        self.map.retain(|k, _| keep(k));
+        let map = &self.map;
+        self.order.retain(|(s, k)| map.get(k).is_some_and(|(cur, _)| *cur == *s));
+    }
+
+    fn clear(&mut self) {
+        self.map.clear();
+        self.order.clear();
+    }
+}
 
 type FileStamp = (u64, u64, u64, i64, i64, i64, i64);
 
@@ -87,19 +131,59 @@ fn parse_pending_row(row: &Value) -> CachedPending {
     CachedPending { command, recorded_at, keys }
 }
 
-/// Thread-local bounded stat-keyed cache owned by the `hub-cost-watch` loop:
+#[derive(Clone, Debug)]
+struct QuietAnchor {
+    t: f64,
+    used: i64,
+    io: Option<(Vec<i64>, u64)>,
+}
+
+#[derive(Clone, Debug)]
+struct OpenCall {
+    born: f64,
+    age_known: bool,
+    samples: VecDeque<(f64, i64)>,
+    quiet: Option<QuietAnchor>,
+}
+
+impl OpenCall {
+    fn new(now: f64, recorded_at: Option<f64>, wall: Option<f64>) -> Self {
+        let age = recorded_at
+            .filter(|t| t.is_finite())
+            .map(|stamp| now - stamp)
+            .unwrap_or(-1.0);
+        let age_known = age >= 0.0;
+        let back = age.max(wall.filter(|w| w.is_finite()).unwrap_or(0.0)).max(0.0);
+        Self {
+            born: now - back,
+            age_known,
+            samples: VecDeque::new(),
+            quiet: None,
+        }
+    }
+}
+
+/// Thread-local bounded stat-keyed cache and per-call sample history owned by the `hub-cost-watch` loop:
 /// pending `.json` rows are immutable once written and trap files only change when the shell exits,
-/// so caching by `(dev, ino, size, mtime, ctime)` avoids re-reading hundreds of unchanged files every `hub_cost.watch_s`.
+/// so caching by `(dev, ino, size, mtime, ctime)` avoids re-reading hundreds of unchanged files every `hub_cost.watch_s`,
+/// while `open` holds each live call's rate-window samples and quiet-spin I/O anchor. Bounded to `hub_cost.pending_max`.
 #[derive(Default)]
-pub(crate) struct WatchCache {
-    pending: HashMap<PathBuf, (FileStamp, Option<CachedPending>)>,
-    traps: HashMap<PathBuf, (FileStamp, Option<TrapSaid>)>,
+pub struct WatchCache {
+    pending: BoundedMap<PathBuf, (FileStamp, Option<CachedPending>)>,
+    traps: BoundedMap<PathBuf, (FileStamp, Option<TrapSaid>)>,
+    open: BoundedMap<String, OpenCall>,
 }
 
 impl WatchCache {
-    fn read_pending(&mut self, path: &Path) -> Option<CachedPending> {
+    fn trim(&mut self, max_entries: usize) {
+        self.pending.trim(max_entries);
+        self.traps.trim(max_entries);
+        self.open.trim(max_entries);
+    }
+
+    fn read_pending(&mut self, path: &Path, max_entries: usize) -> Option<CachedPending> {
         let stamp = file_stamp(path)?;
-        if let Some((cached_stamp, cached)) = self.pending.get(path) {
+        if let Some((cached_stamp, cached)) = self.pending.get(&path.to_path_buf()) {
             if *cached_stamp == stamp {
                 return cached.clone();
             }
@@ -109,42 +193,41 @@ impl WatchCache {
             .and_then(|(b, _)| serde_json::from_slice::<Value>(&b).ok())
             .map(|row| parse_pending_row(&row));
         if file_stamp(path) == Some(stamp) {
-            if self.pending.len() >= WATCH_CACHE_MAX && !self.pending.contains_key(path) {
-                self.pending.clear();
-            }
-            self.pending.insert(path.to_path_buf(), (stamp, parsed.clone()));
+            self.pending.insert(path.to_path_buf(), (stamp, parsed.clone()), max_entries);
         }
         parsed
     }
 
-    fn read_trap(&mut self, path: &Path) -> Option<TrapSaid> {
+    fn read_trap(&mut self, path: &Path, max_entries: usize) -> Option<TrapSaid> {
+        let key = path.to_path_buf();
         let Some(stamp) = file_stamp(path) else {
-            self.traps.remove(path);
+            self.traps.remove(&key);
             return None;
         };
-        if let Some((cached_stamp, cached)) = self.traps.get(path) {
+        if let Some((cached_stamp, cached)) = self.traps.get(&key) {
             if *cached_stamp == stamp {
                 return cached.clone();
             }
         }
         let parsed = read_trap(path);
         if file_stamp(path) == Some(stamp) {
-            if self.traps.len() >= WATCH_CACHE_MAX && !self.traps.contains_key(path) {
-                self.traps.clear();
-            }
-            self.traps.insert(path.to_path_buf(), (stamp, parsed.clone()));
+            self.traps.insert(key, (stamp, parsed.clone()), max_entries);
         }
         parsed
     }
 
-    fn retain_active(&mut self, live_pending: &HashSet<PathBuf>, live_traps: &HashSet<PathBuf>) {
-        self.pending.retain(|p, _| live_pending.contains(p));
-        self.traps.retain(|p, _| live_traps.contains(p));
+    fn retain_active(
+        &mut self,
+        live_pending: &HashSet<PathBuf>,
+        live_traps: &HashSet<PathBuf>,
+        live_open: &HashSet<String>,
+    ) {
+        self.pending.retain(|p| live_pending.contains(p));
+        self.traps.retain(|p| live_traps.contains(p));
+        self.open.retain(|id| live_open.contains(id));
     }
 }
 
-/// gen3 `hubcost.CGROUP`: where the call scopes' cgroups are read (module data in gen3 so a test points it at a fake
-/// tree; here it is [`pass`]'s `cgroup_root` argument, [`spawn`] passes this).
 pub const CGROUP_ROOT: &str = "/sys/fs/cgroup";
 
 fn num(settings: &BTreeMap<String, Value>, key: &str, default: f64) -> f64 {
@@ -153,6 +236,17 @@ fn num(settings: &BTreeMap<String, Value>, key: &str, default: f64) -> f64 {
 
 fn flag(settings: &BTreeMap<String, Value>, key: &str, default: bool) -> bool {
     setting(settings, key).and_then(Value::as_bool).unwrap_or(default)
+}
+
+fn int_min(settings: &BTreeMap<String, Value>, key: &str, default: usize, min: usize) -> usize {
+    setting(settings, key)
+        .and_then(|v| {
+            v.as_u64()
+                .or_else(|| v.as_i64().and_then(|n| u64::try_from(n).ok()))
+                .or_else(|| v.as_f64().filter(|f| f.is_finite() && *f >= 0.0).map(|f| f as u64))
+        })
+        .map(|n| (n as usize).max(min))
+        .unwrap_or(default)
 }
 
 /// What one [`pass`] did.
@@ -166,7 +260,6 @@ pub struct WatchReport {
     pub reclaimed: usize,
 }
 
-/// gen3 `_SAFE_PATH` minus the separators a tool_use_id may never carry (`watch_pending` refuses `/` and `..`).
 fn safe_id(id: &str) -> bool {
     !id.is_empty()
         && id != "."
@@ -174,8 +267,6 @@ fn safe_id(id: &str) -> bool {
         && id.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'+' | b'-'))
 }
 
-/// gen3 `read_trap`: `{cgroup, start, end, cpu, wall, done}` from a trap file's text — CPU from the scope's usage
-/// delta when both ends were read, else from `times`; `done` says the shell's exit wrote its part.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct TrapSaid {
     pub(crate) cgroup: Option<String>,
@@ -186,7 +277,6 @@ pub(crate) struct TrapSaid {
     pub(crate) done: bool,
 }
 
-/// gen3 `_seconds`: one `times` token, `NmNs` (minutes digits, seconds a float), else None.
 fn seconds_token(tok: &str) -> Option<f64> {
     let body = tok.strip_suffix('s')?;
     let (minutes, seconds) = body.split_once('m')?;
@@ -207,7 +297,6 @@ fn digits_u64(text: &str) -> Option<i64> {
 }
 
 pub(crate) fn read_trap(path: &Path) -> Option<TrapSaid> {
-    // fail-open-allow: gen3 `_read` answers None for an unreadable trap half; the call is simply not judged this pass
     let file = open_no_follow(path, OpenOptions::new().read(true), true).ok()?;
     if !file.metadata().ok()?.is_file() {
         return None;
@@ -290,10 +379,8 @@ fn bounded_grace(grace_s: f64) -> Duration {
     fleetd_infra::time::safe_duration_secs(secs)
 }
 
-/// gen3 `_usage`: the scope's CPU microseconds so far, or None when it is gone or unreadable.
 fn usage(cgroup_root: &Path, cgroup: &str) -> Option<i64> {
     let dir = cgroup_dir(cgroup_root, cgroup)?;
-    // fail-open-allow: gen3 `_usage` answers None for a gone or unreadable cpu.stat; the call waits for the next pass
     let (bytes, _) = read_no_follow(&dir.join("cpu.stat"), MAX_CGROUP_STAT_BYTES, false).ok()?;
     let text = String::from_utf8_lossy(&bytes);
     text.lines()
@@ -301,10 +388,8 @@ fn usage(cgroup_root: &Path, cgroup: &str) -> Option<i64> {
         .and_then(|v| v.trim().parse().ok())
 }
 
-/// gen3 `_members`: the scope's pids from `cgroup.procs`, empty when it is gone or unreadable.
 fn members(cgroup_root: &Path, cgroup: &str) -> Vec<i64> {
     let Some(dir) = cgroup_dir(cgroup_root, cgroup) else { return Vec::new() };
-    // fail-open-allow: gen3 `_members` answers [] for a gone or unreadable cgroup.procs
     read_no_follow(&dir.join("cgroup.procs"), MAX_CGROUP_PROCS_BYTES, false)
         .map(|(bytes, _)| {
             String::from_utf8_lossy(&bytes)
@@ -321,7 +406,6 @@ pub(crate) fn cgroup_has_members(cgroup_root: &Path, cgroup: &str) -> bool {
     !members(cgroup_root, cgroup).is_empty()
 }
 
-/// gen3 `_forget`: remove a call's trap halves, its `.stop` note and its wrapper script.
 fn forget(state_root: &Path, id: &str) {
     let traps = state_root.join(".state/hub-cost");
     for path in [
@@ -334,8 +418,6 @@ fn forget(state_root: &Path, id: &str) {
     }
 }
 
-/// gen3 `_age`: seconds since anything of this call's was written — its newest trap half or `.stop`, 0 when it has
-/// none left (the pending row's own mtime stands in for a call no trap half ever named).
 pub(crate) fn call_age(state_root: &Path, id: &str, pend: &Path, now: f64) -> f64 {
     age(state_root, id, pend, now)
 }
@@ -360,23 +442,185 @@ fn age(state_root: &Path, id: &str, pend: &Path, now: f64) -> f64 {
     }
 }
 
-/// Remove the pending row and the call's trap files once nothing can still read them (gen3 `_reclaim`'s removal half;
-/// the scope-alive and age gates are the caller's).
 fn reclaim(state_root: &Path, id: &str, pend: &Path) {
     let _ = fs::remove_file(pend);
     forget(state_root, id);
 }
 
-/// gen3 `stop_note`'s measured sentence for a call stopped on its own CPU bound (`why`/`rate` are the owed
-/// long-call paths; `how`, the rung's placement advice, is owed — see the module head).
 fn stop_note(cpu: f64, heavy_cpu_s: f64) -> String {
     format!(
-        "[fleet] stopped: this call spent {:.0} s of CPU on the machine every seat shares, over hub_cost.heavy_cpu_s ({heavy_cpu_s:.0}).\n",
-        cpu
+        "[fleet] stopped: this call spent {cpu:.0} s of CPU on the machine every seat shares, over hub_cost.heavy_cpu_s ({heavy_cpu_s:.0}).\n"
     )
 }
 
-/// gen3 `host_note`: a host-bound call's cost, and why it was not stopped.
+fn rate_stop_note(rate: f64, rate_window_s: f64, rate_cores: f64) -> String {
+    format!(
+        "[fleet] stopped: this call averaged {rate:.2} CPU cores over an observed window of at least {rate_window_s:.0} s, over hub_cost.rate_cores ({rate_cores:.2}).\n"
+    )
+}
+
+fn stuck_stop_note(cores: f64, span: f64, head: &str, cpu: f64, runaway_cores: f64, runaway_quiet_s: f64) -> String {
+    format!(
+        "[fleet] stopped as stuck: this call ran {cores:.2} CPU cores for {span:.0} s while nothing in it read or wrote a byte ({head}, {cpu:.0} CPU s), at least hub_cost.runaway_cores ({runaway_cores:.2}) for hub_cost.runaway_quiet_s ({runaway_quiet_s:.0}): spinning, not working.\n"
+    )
+}
+
+fn seat_stop_note(
+    total_cores: f64,
+    rate_window_s: f64,
+    seat_rate_cores: f64,
+    call_cores: f64,
+    head: &str,
+    cpu: f64,
+) -> String {
+    format!(
+        "[fleet] stopped: this seat's calls together averaged {total_cores:.2} CPU cores over the last {rate_window_s:.0} s, over hub_cost.seat_rate_cores ({seat_rate_cores:.2}); this call was its heaviest at {call_cores:.2} ({head}, {cpu:.0} CPU s).\n"
+    )
+}
+
+fn call_head(command: &str, pids: &[i64]) -> String {
+    let first = command.trim().split('\n').next().unwrap_or("");
+    let shown = if first.is_empty() {
+        "?".to_string()
+    } else if first.chars().count() <= 80 {
+        first.to_string()
+    } else {
+        let cut: String = first.chars().take(77).collect();
+        format!("{cut}...")
+    };
+    let pid_text = if pids.is_empty() {
+        "?".to_string()
+    } else {
+        let parts: Vec<String> = pids.iter().take(6).map(i64::to_string).collect();
+        let more = if pids.len() > 6 { " ..." } else { "" };
+        format!("{}{more}", parts.join(", "))
+    };
+    format!("pid {pid_text}: `{shown}`")
+}
+
+/// Parent slice of a cgroup path, matching Python `os.path.dirname(cgroup)`.
+fn parent_slice(cgroup: &str) -> &str {
+    let trimmed = cgroup.trim_end_matches('/');
+    match trimmed.rfind('/') {
+        Some(0) => "/",
+        Some(idx) => &trimmed[..idx],
+        None => "",
+    }
+}
+
+fn update_rate(open: &mut OpenCall, used: i64, now: f64, rate_window_s: f64, watch_s: f64) -> (f64, Option<f64>) {
+    if let Some(&(last_t, last_used)) = open.samples.back() {
+        if now < last_t || used < last_used || (now - last_t) > rate_window_s.max(watch_s) {
+            open.samples.clear();
+        }
+    }
+    if open.samples.back().is_none_or(|&(last_t, _)| now - last_t >= watch_s) {
+        open.samples.push_back((now, used));
+    }
+    let cutoff = now - rate_window_s;
+    while open.samples.len() > 1 && open.samples[1].0 <= cutoff {
+        open.samples.pop_front();
+    }
+    let elapsed = (now - open.born).max(0.0);
+    let Some(&(first_t, first_used)) = open.samples.front() else {
+        return (elapsed, None);
+    };
+    let span = now - first_t;
+    let rate = if span >= rate_window_s && span > 0.0 {
+        Some((used.saturating_sub(first_used).max(0) as f64) / 1e6 / span)
+    } else {
+        None
+    };
+    (elapsed, rate)
+}
+
+fn window_cpu(open: &OpenCall, start: i64, used: i64, now: f64, rate_window_s: f64) -> f64 {
+    let Some(&(first_t, first_used)) = open.samples.front() else {
+        return 0.0;
+    };
+    let spent = if open.age_known && open.born >= now - rate_window_s {
+        used.saturating_sub(start).max(0)
+    } else {
+        used.saturating_sub(first_used).max(0)
+    };
+    let denom = rate_window_s.max(now - first_t);
+    if denom <= 0.0 {
+        return 0.0;
+    }
+    ((spent as f64) / 1e6 / denom).max(0.0)
+}
+
+fn proc_io_bytes(proc_root: &Path, pids: &[i64]) -> Option<(Vec<i64>, u64)> {
+    if pids.is_empty() {
+        return None;
+    }
+    let mut total = 0u64;
+    for &pid in pids {
+        if pid <= 0 {
+            return None;
+        }
+        let path = proc_root.join(pid.to_string()).join("io");
+        let (bytes, _) = read_no_follow(&path, MAX_CGROUP_STAT_BYTES, false).ok()?;
+        let text = String::from_utf8_lossy(&bytes);
+        for line in text.lines() {
+            if let Some(rest) = line.strip_prefix("rchar:").or_else(|| line.strip_prefix("wchar:")) {
+                let n: u64 = rest.split_whitespace().next()?.parse().ok()?;
+                total = total.saturating_add(n);
+            }
+        }
+    }
+    let mut sorted = pids.to_vec();
+    sorted.sort_unstable();
+    Some((sorted, total))
+}
+
+fn check_stuck(
+    open: &mut OpenCall,
+    used: i64,
+    pids: &[i64],
+    now: f64,
+    proc_root: &Path,
+    runaway_cores: f64,
+    runaway_quiet_s: f64,
+) -> Option<(f64, f64)> {
+    if runaway_cores <= 0.0 || runaway_quiet_s <= 0.0 {
+        return None;
+    }
+    let io = proc_io_bytes(proc_root, pids);
+    let reset = match (&io, &open.quiet) {
+        (Some(cur_io), Some(q)) => q.io.as_ref() != Some(cur_io) || used < q.used || now < q.t,
+        _ => true,
+    };
+    if reset {
+        open.quiet = Some(QuietAnchor { t: now, used, io });
+        return None;
+    }
+    let q = open.quiet.as_ref()?;
+    let span = now - q.t;
+    if span < runaway_quiet_s || span <= 0.0 {
+        return None;
+    }
+    let cores = (used.saturating_sub(q.used).max(0) as f64) / 1e6 / span;
+    if cores >= runaway_cores {
+        return Some((cores, span));
+    }
+    open.quiet = Some(QuietAnchor { t: now, used, io });
+    None
+}
+
+struct LiveSeatCall {
+    id: String,
+    cgroup: String,
+    command: String,
+    keys: Vec<Value>,
+    pids: Vec<i64>,
+    cpu: f64,
+    elapsed: f64,
+    last_rate: Option<f64>,
+    cores: f64,
+    stop_path: PathBuf,
+}
+
 fn host_note(cpu: f64, heavy_cpu_s: f64) -> String {
     format!(
         "[fleet] this call spent {:.0} s of CPU on the machine every seat shares, over hub_cost.heavy_cpu_s ({heavy_cpu_s:.0}), and was not stopped: it runs `fab` transport (hub_cost.transport_shapes); recursively sending that client through Fab would not move its payload.\n",
@@ -384,10 +628,7 @@ fn host_note(cpu: f64, heavy_cpu_s: f64) -> String {
     )
 }
 
-/// The anti-recursion exception's enforceable slice: the whole command is ONE simple `fab <transport shape>` invocation
-/// — no shell metacharacter, no quote the word-split would misread, first word `fab` (any path), and its verb chain opens
-/// one of `hub_cost.transport_shapes`. Everything else is not proven transport here and stops as gen3's empty book
-/// would (gen3 `_host_of` needs `_proven_light` cells the book does not have yet).
+/// The anti-recursion exception's enforceable slice: the whole command is ONE simple `fab <transport shape>` invocation — no shell metacharacter, no quote the word-split would misread, first word `fab` (any path), and its verb chain opens one of `hub_cost.transport_shapes`.
 fn is_fab_transport(command: &str, settings: &BTreeMap<String, Value>) -> bool {
     let text = command.trim();
     if text.is_empty()
@@ -410,10 +651,6 @@ fn is_fab_transport(command: &str, settings: &BTreeMap<String, Value>) -> bool {
     })
 }
 
-/// gen3 `_stop`'s kill half: SIGTERM to everything in the scope now, `cgroup.kill` after `hub_cost.stop_grace_s` if
-/// anything remains (gen3's daemon `pk.timer`; this thread is the same lifetime — it dies with the resident). The
-/// crate denies `unsafe`, so the signal goes through `kill -TERM` — one process for the whole member list, errors
-/// (already gone, not ours) ignored exactly as gen3's `except OSError: pass`.
 fn arm_stop(cgroup_root: &Path, cgroup: String, grace_s: f64) {
     if cgroup_dir(cgroup_root, &cgroup).is_none() {
         return;
@@ -440,15 +677,13 @@ fn arm_stop(cgroup_root: &Path, cgroup: String, grace_s: f64) {
         .ok();
 }
 
-/// One watch pass over `<state_root>/.state/hubcost/pending` (gen3 `tick`'s enforceable slice plus `_reclaim`).
-/// `now` is epoch seconds; `cgroup_root` is gen3's `CGROUP` (a fake tree in tests).
 pub fn pass(
     state_root: &Path,
     settings: &BTreeMap<String, Value>,
     now: f64,
     cgroup_root: &Path,
 ) -> WatchReport {
-    pass_with_cache(state_root, settings, now, cgroup_root, None)
+    pass_with_state(state_root, settings, now, cgroup_root, Path::new(PROC_ROOT), None)
 }
 
 pub(crate) fn pass_with_cache(
@@ -456,25 +691,66 @@ pub(crate) fn pass_with_cache(
     settings: &BTreeMap<String, Value>,
     now: f64,
     cgroup_root: &Path,
+    cache: Option<&mut WatchCache>,
+) -> WatchReport {
+    pass_with_state(state_root, settings, now, cgroup_root, Path::new(PROC_ROOT), cache)
+}
+
+/// One watch pass with explicit `cgroup_root`, `proc_root`, and persistent [`WatchCache`] (for multi-tick
+/// rate-window, quiet-spin, per-seat rate, and `hub_cost.pending_max` tests).
+pub fn pass_with_state(
+    state_root: &Path,
+    settings: &BTreeMap<String, Value>,
+    now: f64,
+    cgroup_root: &Path,
+    proc_root: &Path,
     mut cache: Option<&mut WatchCache>,
 ) -> WatchReport {
     let mut report = WatchReport::default();
+    let pending_max = int_min(settings, "hub_cost.pending_max", DEFAULT_PENDING_MAX, MIN_PENDING_MAX);
+    if let Some(c) = cache.as_deref_mut() {
+        c.trim(pending_max);
+    }
     let pending_dir = state_root.join(".state/hubcost/pending");
-    let Ok(files) = regular_files(&pending_dir) else {
+    let Ok(mut files) = regular_files(&pending_dir) else {
         if let Some(c) = cache {
             c.pending.clear();
             c.traps.clear();
+            c.open.clear();
         }
         return report;
     };
+    if files.len() > pending_max {
+        // Bound pending-file tracking to `hub_cost.pending_max`, dropping the oldest past the cap.
+        let mut dated: Vec<((i64, i64), PathBuf)> = files
+            .into_iter()
+            .map(|p| {
+                let m = fs::symlink_metadata(&p)
+                    .ok()
+                    .map_or((0, 0), |st| (st.mtime(), st.mtime_nsec()));
+                (m, p)
+            })
+            .collect();
+        dated.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+        let skip = dated.len() - pending_max;
+        files = dated.into_iter().skip(skip).map(|(_, p)| p).collect();
+    }
     let traps = state_root.join(".state/hub-cost");
     let cap = flag(settings, "hub_cost.cap", true);
     let heavy_cpu_s = num(settings, "hub_cost.heavy_cpu_s", 60.0);
     let background_wall_s = num(settings, "hub_cost.background_wall_s", 30.0);
+    let rate_cores = num(settings, "hub_cost.rate_cores", 1.0).clamp(0.01, 1024.0);
+    let rate_window_s = num(settings, "hub_cost.rate_window_s", 300.0).clamp(1.0, 86400.0);
+    let seat_rate_cores = num(settings, "hub_cost.seat_rate_cores", 4.0).clamp(0.0, 1024.0);
+    let runaway_cores = num(settings, "hub_cost.runaway_cores", 0.8).clamp(0.0, 1024.0);
+    let runaway_quiet_s = num(settings, "hub_cost.runaway_quiet_s", 180.0).clamp(0.0, 86400.0);
+    let watch_s = num(settings, "hub_cost.watch_s", 2.0).clamp(0.1, 3600.0);
     let stop_grace_s = num(settings, "hub_cost.stop_grace_s", 3.0);
     let call_file_age_s = num(settings, "hub_cost.call_file_age_s", 172800.0);
     let mut seen_pending: HashSet<PathBuf> = HashSet::new();
     let mut seen_traps: HashSet<PathBuf> = HashSet::new();
+    let mut seen_open: HashSet<String> = HashSet::new();
+    let mut live_for_seats: Vec<LiveSeatCall> = Vec::new();
     for pend in files {
         let Some(name) = pend.file_name().and_then(|n| n.to_str()) else { continue };
         let Some(id) = name.strip_suffix(".json") else { continue };
@@ -487,9 +763,8 @@ pub(crate) fn pass_with_cache(
             seen_pending.insert(pend.clone());
             seen_traps.insert(trap_path.clone());
         }
-        // fail-open-allow: gen3 reads an unreadable held row as absent; the call is skipped, never stopped blind
         let Some(parsed_pend) = (match cache.as_deref_mut() {
-            Some(c) => c.read_pending(&pend),
+            Some(c) => c.read_pending(&pend, pending_max),
             None => read_no_follow(&pend, MAX_PEND_BYTES, false)
                 .ok()
                 .and_then(|(b, _)| serde_json::from_slice::<Value>(&b).ok())
@@ -500,14 +775,17 @@ pub(crate) fn pass_with_cache(
         let command = parsed_pend.command.as_str();
         let recorded_at = parsed_pend.recorded_at;
         let said = match cache.as_deref_mut() {
-            Some(c) => c.read_trap(&trap_path),
+            Some(c) => c.read_trap(&trap_path, pending_max),
             None => read_trap(&trap_path),
         };
         let stop_path = traps.join(format!("{id}.stop"));
         let scope = said.as_ref().and_then(|s| s.cgroup.clone());
-        let live = scope.as_deref().is_some_and(|c| c.contains("fleet-call-") && !members(cgroup_root, c).is_empty());
-        // A stopped or noted call, or an ended shell whose scope still runs, keeps its files until the scope is empty
-        // (gen3's `_OPEN` retention); an ended call with an empty scope is credited (when un-stopped) and reclaimed at once.
+        let pids = scope
+            .as_deref()
+            .filter(|c| c.contains("fleet-call-"))
+            .map(|c| members(cgroup_root, c))
+            .unwrap_or_default();
+        let live = !pids.is_empty();
         let stopped_already = stop_path.exists();
         if stopped_already || said.as_ref().is_some_and(|s| s.done) {
             if !live {
@@ -522,17 +800,18 @@ pub(crate) fn pass_with_cache(
                 if let Some(c) = cache.as_deref_mut() {
                     c.pending.remove(&pend);
                     c.traps.remove(&trap_path);
+                    c.open.remove(&id.to_string());
                 }
                 report.reclaimed += 1;
             }
             continue;
         }
-        // gen3 `_reclaim`: files no live scope can still read go once they are `hub_cost.call_file_age_s` old.
         if !live && age(state_root, id, &pend, now) >= call_file_age_s {
             reclaim(state_root, id, &pend);
             if let Some(c) = cache.as_deref_mut() {
                 c.pending.remove(&pend);
                 c.traps.remove(&trap_path);
+                c.open.remove(&id.to_string());
             }
             report.reclaimed += 1;
             continue;
@@ -542,31 +821,129 @@ pub(crate) fn pass_with_cache(
             continue;
         }
         let Some(used) = usage(cgroup_root, &cgroup) else { continue };
-        let cpu = used.saturating_sub(start) as f64 / 1e6;
-        // Only the short-call bound is ported: gen3's `short` is `age_known && elapsed < background_wall_s`, its
-        // elapsed born at the pend. Past the wall the rate-window judgment is owed, so nothing is enforced there.
-        let Some(pended) = recorded_at else { continue };
-        let elapsed = now - pended;
-        if !(cap && elapsed >= 0.0 && elapsed < background_wall_s && cpu >= heavy_cpu_s) {
+        let cpu = (used.saturating_sub(start).max(0) as f64) / 1e6;
+        let id_string = id.to_string();
+        let wall = said.as_ref().and_then(|s| s.wall);
+        let mut ephemeral_open;
+        let open = match cache.as_deref_mut() {
+            Some(c) => {
+                seen_open.insert(id_string.clone());
+                if c.open.get(&id_string).is_none() {
+                    c.open.insert(id_string.clone(), OpenCall::new(now, recorded_at, wall), pending_max);
+                }
+                c.open.get_mut(&id_string).expect("just inserted")
+            }
+            None => {
+                ephemeral_open = OpenCall::new(now, recorded_at, wall);
+                &mut ephemeral_open
+            }
+        };
+        let (elapsed, rate) = update_rate(open, used, now, rate_window_s, watch_s);
+        let short = open.age_known && elapsed < background_wall_s;
+        let mut over = if short { cpu >= heavy_cpu_s } else { rate.is_some_and(|r| r >= rate_cores) };
+        let last_rate = if short { None } else { rate };
+        let transport = is_fab_transport(command, settings);
+        let mut stuck_info: Option<(f64, f64)> = None;
+        if !over && !transport {
+            if let Some((cores, span)) = check_stuck(open, used, &pids, now, proc_root, runaway_cores, runaway_quiet_s) {
+                over = true;
+                stuck_info = Some((cores, span));
+            }
+        }
+        if !over {
+            if live {
+                let cores = window_cpu(open, start, used, now, rate_window_s);
+                live_for_seats.push(LiveSeatCall {
+                    id: id_string,
+                    cgroup,
+                    command: parsed_pend.command,
+                    keys: parsed_pend.keys,
+                    pids,
+                    cpu,
+                    elapsed,
+                    last_rate,
+                    cores,
+                    stop_path,
+                });
+            }
             continue;
         }
-        if is_fab_transport(command, settings) {
+        if !cap {
+            continue;
+        }
+        if transport {
             if !stop_path.exists() {
                 let _ = write_no_follow(&stop_path, &host_note(cpu, heavy_cpu_s));
             }
             continue;
         }
-        if write_no_follow(&stop_path, &stop_note(cpu, heavy_cpu_s)).is_err() {
+        let note = if let Some((cores, span)) = stuck_info {
+            let head = call_head(command, &pids);
+            stuck_stop_note(cores, span, &head, cpu, runaway_cores, runaway_quiet_s)
+        } else if let Some(r) = last_rate {
+            rate_stop_note(r, rate_window_s, rate_cores)
+        } else {
+            stop_note(cpu, heavy_cpu_s)
+        };
+        if write_no_follow(&stop_path, &note).is_err() {
             continue;
         }
         if !parsed_pend.keys.is_empty() {
-            let _ = super::book::append_native_row(state_root, &parsed_pend.keys, Some(cpu), Some(elapsed), None, now);
+            let _ = super::book::append_native_row(
+                state_root,
+                &parsed_pend.keys,
+                Some(cpu),
+                Some(elapsed),
+                last_rate,
+                now,
+            );
         }
         arm_stop(cgroup_root, cgroup, stop_grace_s);
         report.stopped += 1;
     }
+    if cap && seat_rate_cores > 0.0 && !live_for_seats.is_empty() {
+        let mut by_slice: BTreeMap<String, Vec<LiveSeatCall>> = BTreeMap::new();
+        for call in live_for_seats {
+            by_slice.entry(parent_slice(&call.cgroup).to_owned()).or_default().push(call);
+        }
+        for mut rows in by_slice.into_values() {
+            let total: f64 = rows.iter().map(|r| r.cores).sum();
+            if total < seat_rate_cores {
+                continue;
+            }
+            rows.sort_by(|a, b| b.cores.total_cmp(&a.cores).then_with(|| a.id.cmp(&b.id)));
+            let mut rest = total;
+            for call in rows {
+                if rest < seat_rate_cores || call.cores <= 0.0 {
+                    break;
+                }
+                if is_fab_transport(&call.command, settings) {
+                    continue;
+                }
+                let head = call_head(&call.command, &call.pids);
+                let note = seat_stop_note(total, rate_window_s, seat_rate_cores, call.cores, &head, call.cpu);
+                if write_no_follow(&call.stop_path, &note).is_err() {
+                    continue;
+                }
+                if !call.keys.is_empty() {
+                    let _ = super::book::append_native_row(
+                        state_root,
+                        &call.keys,
+                        Some(call.cpu),
+                        Some(call.elapsed),
+                        call.last_rate,
+                        now,
+                    );
+                }
+                arm_stop(cgroup_root, call.cgroup, stop_grace_s);
+                report.stopped += 1;
+                rest -= call.cores;
+            }
+        }
+    }
     if let Some(c) = cache {
-        c.retain_active(&seen_pending, &seen_traps);
+        c.retain_active(&seen_pending, &seen_traps, &seen_open);
+        c.trim(pending_max);
     }
     report
 }
@@ -603,8 +980,6 @@ impl Drop for Handle {
     }
 }
 
-/// Spawn the resident's `hub-cost-watch` thread for `state_root` (gen3 `_watch`): a `hub_cost.watch_s` pass loop,
-/// serving the state root it started under until the handle stops it.
 pub fn spawn(state_root: PathBuf, settings: BTreeMap<String, Value>) -> Handle {
     spawn_tracked(state_root, settings, None)
 }
@@ -629,8 +1004,6 @@ pub(crate) fn spawn_tracked(
             while !flag.load(Ordering::Relaxed) {
                 let now = UtcTimestamp::now().map(UtcTimestamp::as_unix_f64).unwrap_or(0.0);
                 let _ = pass_with_cache(&root, &settings, now, &cgroup_root, Some(&mut cache));
-                // gen3 `sweep(now)` -> `_prune_scripts`: the wrapper retention runs on the resident clock every
-                // `hub_cost.sweep_s` (not only once at start), a bounded batch per pass (hubcost::prune_scripts).
                 if now - last_prune >= sweep_s {
                     last_prune = now;
                     let _ = super::prune_scripts_with_settings(&root, &settings, now);
@@ -789,6 +1162,51 @@ mod hardening_tests {
         let rep = pass_with_cache(&root, &settings, now + 12.0, &cgroup_root, Some(&mut cache));
         assert_eq!(rep.reclaimed, 1, "updated trap file must invalidate cache and reclaim");
         assert!(!pending_dir.join("call-0000.json").exists());
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn watch_cache_trims_pending_traps_and_open_maps_to_pending_max() {
+        let root = tmpdir("pending-max-cache");
+        let pending_dir = root.join(".state/hubcost/pending");
+        let traps_dir = root.join(".state/hub-cost");
+        let cgroup_root = root.join("cgroup");
+        fs::create_dir_all(&pending_dir).unwrap();
+        fs::create_dir_all(&traps_dir).unwrap();
+        fs::create_dir_all(&cgroup_root).unwrap();
+
+        let now = 1_797_200_100.0;
+        for i in 0..24usize {
+            let id = format!("call-{i:02}");
+            let scope = format!("/user.slice/agents-cap.slice/fleet-call-{i:02}.scope");
+            fs::write(
+                pending_dir.join(format!("{id}.json")),
+                serde_json::json!({"command": "python3 job.py", "recorded_at": "2026-12-13T18:00:00Z"}).to_string(),
+            )
+            .unwrap();
+            fs::write(traps_dir.join(&id), format!("c {scope}\ns 0\n")).unwrap();
+            let sdir = cgroup_root.join(scope.trim_start_matches('/'));
+            fs::create_dir_all(&sdir).unwrap();
+            fs::write(sdir.join("cpu.stat"), "usage_usec 1000000\n").unwrap();
+            fs::write(sdir.join("cgroup.procs"), format!("{}\n", 4_100_000 + i)).unwrap();
+        }
+
+        let mut settings = BTreeMap::from([("hub_cost.pending_max".into(), serde_json::json!(16))]);
+        let mut cache = WatchCache::default();
+        let rep = pass_with_state(&root, &settings, now, &cgroup_root, &root.join("proc"), Some(&mut cache));
+        assert_eq!(rep.examined, 16);
+        assert!(cache.pending.len() <= 16 && cache.traps.len() <= 16 && cache.open.len() <= 16);
+
+        settings.insert("hub_cost.pending_max".into(), serde_json::json!(20));
+        let rep2 = pass_with_state(&root, &settings, now + 2.0, &cgroup_root, &root.join("proc"), Some(&mut cache));
+        assert_eq!(rep2.examined, 20);
+        assert!(cache.pending.len() <= 20 && cache.pending.len() > 16);
+
+        settings.insert("hub_cost.pending_max".into(), serde_json::json!(16));
+        let rep3 = pass_with_state(&root, &settings, now + 4.0, &cgroup_root, &root.join("proc"), Some(&mut cache));
+        assert_eq!(rep3.examined, 16);
+        assert!(cache.pending.len() <= 16 && cache.traps.len() <= 16 && cache.open.len() <= 16);
 
         let _ = fs::remove_dir_all(&root);
     }

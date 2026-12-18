@@ -1,10 +1,3 @@
-//! Each upstream key's 429 rate over a sliding window, from every source on this host that sees the key's traffic (gen3
-//! fleetd/key429.py), and its alarm on duty 5's clock (gen3 fleetd/bones/key429.py, `alarm`).
-//!
-//! THE DEFECT (11-23). Morph disabled the owner's Ultra key after a week of 15,423 upstream 429s in 52% of all minutes that
-//! paged nobody. The owner's condition for resuming: "a live alarm that pages a named seat when any vendor key's upstream
-//! 429 rate passes 1% of requests over 10 minutes ... it applies to every metered key, not only Morph".
-//!
 //! THE KEY, NEVER THE SEAT. One key is spent by several seats on several proxies and by harnesses that call the vendor
 //! directly, so the rate is summed over every source that spends it. A key is named only by its sha256's first eight hex
 //! (`cred:`); an OAuth proxy's logins by each login file's name. A source holding several credentials is one group named by
@@ -20,12 +13,6 @@
 //! 429s over its provider's share line (`line`); fewer 429s is BELOW COUNT, not judged; a window over the line only on the
 //! provider's overload, each sent after its Retry-After, is OVERLOAD. A source that did not read is UNKNOWN with its reason
 //! and is never summed as 0.
-//!
-//! COST: one reader pass per source per tick, each INCREMENTAL. gen3 bisected each log to its window every pass; here each
-//! proxy log, pi ledger and transcript is a fold held by the resident's `Reader`, read from where the last pass stopped
-//! (O(change)), its first read from the window's start (the bisection) or the tail. The proxies' unit journals are one
-//! journalctl call a pass from a cursor (`JournalFollower`); a node is asked once per `bones.key429.node_every` passes, in
-//! one ssh call. `rates` with a fresh reader is the stateless reading gen3's tests drive; `replay` reads whole files.
 
 pub(crate) mod alarm;
 pub(crate) mod proxylog;
@@ -60,9 +47,7 @@ pub(crate) const MEMO: &str = "key429.json";
 /// A pi harness's own ledger and models, in the seat's folder.
 pub(crate) const PI_LEDGER: &str = "pi/pi-local-ledger.jsonl";
 pub(crate) const PI_MODELS: &str = "pi/models.json";
-/// The harness whose seats always run a proxy (gen3 proxy429 `PROXY_HARNESS`).
 pub(crate) const PROXY_HARNESS: &str = "claude-proxy";
-/// How far back a seat's cursor may widen a node's read (gen3 `CURSOR_LAG_S`): a day keeps a night's outage.
 pub(crate) const CURSOR_LAG_S: f64 = 86_400.0;
 /// The slack a cursor reads back past itself: the cursor is the hub's clock, a file's mtime the node's.
 pub(crate) const CURSOR_SKEW_S: f64 = 120.0;
@@ -74,7 +59,6 @@ pub(crate) fn cred(secret: &str) -> String {
 }
 
 // -- the sources ----------------------------------------------------------------------------------------------------------
-/// One file (or one seat's transcripts) that records one key's upstream traffic (gen3 `sources`' rows).
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub(crate) struct Source {
     pub kind: String,
@@ -113,7 +97,6 @@ fn text(rec: &Value, key: &str) -> Option<String> {
     rec.get(key).and_then(Value::as_str).filter(|s| !s.is_empty()).map(str::to_owned)
 }
 
-/// [(seat, record)] over every record directory, the first's first: one seat once (gen3 `_records`).
 pub(crate) fn records(dirs: &[PathBuf]) -> Vec<(String, Value)> {
     let (mut out, mut seen) = (Vec::new(), BTreeSet::new());
     for d in dirs {
@@ -137,9 +120,6 @@ pub(crate) fn records(dirs: &[PathBuf]) -> Vec<(String, Value)> {
     out
 }
 
-/// The seat's own folder: its record's `directory`, else `<seats_root>/<seat>` (gen3 proxyusagepass `seat_folder`). None
-/// when the record names no directory and `seat` is no seat name (`..`, a `/`): that name names no folder under the
-/// root, so it is never joined (fleetd_seats::record::seat_dir).
 pub(crate) fn seat_folder(rec: &Value, seat: &str, seats_root: &Path) -> Option<PathBuf> {
     match text(rec, "directory") {
         Some(d) => Some(expand(&d)),
@@ -147,9 +127,6 @@ pub(crate) fn seat_folder(rec: &Value, seat: &str, seats_root: &Path) -> Option<
     }
 }
 
-/// The proxy directory a seat record's sidecar serves, or None: the folder (`proxy_dir`, else its own) holds a config.yaml,
-/// and the record says the seat needs that proxy (harness claude-proxy, or a `proxy_dir`) or the proxy answers on its port
-/// now (gen3 proxyusagepass `sidecar_directory`, the meter's one rule).
 pub(crate) fn sidecar_directory(rec: &Value, seat: &str, seats_root: &Path) -> Option<PathBuf> {
     let dir = match text(rec, "proxy_dir") {
         Some(d) => expand(&d),
@@ -162,8 +139,6 @@ pub(crate) fn sidecar_directory(rec: &Value, seat: &str, seats_root: &Path) -> O
     (needs || proxylog::answers(&dir)).then_some(dir)
 }
 
-/// Whether a client's base URL is the proxy `dir` serves: a loopback host on the port its config names (gen3 proxyusagepass
-/// `through_sidecar`).
 pub(crate) fn through_sidecar(base_url: Option<&str>, dir: Option<&Path>) -> bool {
     let (Some(url), Some(dir)) = (base_url, dir) else { return false };
     let url = url.trim();
@@ -183,7 +158,6 @@ pub(crate) fn through_sidecar(base_url: Option<&str>, dir: Option<&Path>) -> boo
     ["127.0.0.1", "localhost", "::1"].contains(&host.as_str()) && proxylog::port(dir) == Some(port)
 }
 
-/// The provider a pi harness sends with: the first in its models.json naming an `apiKey` (gen3 `_pi_provider`).
 fn pi_provider(models: &Path) -> Result<Value, String> {
     let doc = fleetd_infra::fs::read_no_follow(models, 1 << 20, true)
         .map_err(|e| format!("pi models {} did not read ({})", models.display(), io_kind(&e)))
@@ -193,7 +167,6 @@ fn pi_provider(models: &Path) -> Result<Value, String> {
         .ok_or_else(|| format!("pi models {} names no apiKey", models.display()))
 }
 
-/// POSIX shell words (gen3 `shlex.split`); None when a quote is left open.
 fn shell_words(cmd: &str) -> Option<Vec<String>> {
     let (mut out, mut cur, mut any) = (Vec::new(), String::new(), false);
     let mut chars = cmd.chars();
@@ -219,7 +192,6 @@ fn shell_words(cmd: &str) -> Option<Vec<String>> {
     Some(out)
 }
 
-/// The variable a `${NAME}` or `$NAME` api key names (gen3 `_ENV_REF`).
 fn env_ref(key: &str) -> Option<&str> {
     let body = key.strip_prefix('$')?;
     let name = match body.strip_prefix('{') { Some(b) => b.strip_suffix('}')?, None => body };
@@ -228,8 +200,6 @@ fn env_ref(key: &str) -> Option<&str> {
     ok.then_some(name)
 }
 
-/// The key a pi harness sends, from its models.json (`apiKey`, or the `NAME_FILE=` path the seat's launch command gives for
-/// a `${NAME}` there), hashed where it is read (gen3 `_pi_key`).
 fn pi_key(models: &Path, agent_cmd: Option<&str>, provider: &Value) -> Result<String, String> {
     let key = provider["apiKey"].as_str().unwrap_or("").trim().to_owned();
     let Some(name) = env_ref(&key) else {
@@ -277,9 +247,6 @@ fn push_new(field: &mut Vec<String>, value: Option<String>) {
     }
 }
 
-/// Every file on this host that records one key's upstream traffic, and every seat whose traffic none of them sees (gen3
-/// `sources`). `dirs` are the seat-record directories, `seats_root` the tree whose `<seat>/` folder is a seat's when its record
-/// names none. One file is one source however many seats ride it.
 pub(crate) fn sources(dirs: &[PathBuf], seats_root: &Path, log_name: &str, providers: Option<&Path>) -> Found {
     let mut by_path: BTreeMap<String, Source> = BTreeMap::new();
     let (mut unseen, mut transcripts) = (Vec::new(), Vec::new());
@@ -360,7 +327,6 @@ pub(crate) fn sources(dirs: &[PathBuf], seats_root: &Path, log_name: &str, provi
 }
 
 // -- one source's minutes ---------------------------------------------------------------------------------------------------
-/// One thing a proxy log minute saw: the key gate's key-wide hold, or one upstream 429 (gen3 cell `events`).
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum Event {
     /// (cred prefix, set epoch, until epoch).
@@ -369,8 +335,6 @@ pub(crate) enum Event {
     Upstream429(Option<f64>, f64, &'static str, Option<String>),
 }
 
-/// A minute's cell (gen3 `[attempts, upstream 429s, unsure, held, overload 429s, per-model 429s, events]`); a pi ledger's or a
-/// transcript's carries no kinds and no events.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct Cell {
     pub attempts: u64,
@@ -385,7 +349,6 @@ pub(crate) struct Cell {
 /// {epoch minute: cell}.
 pub(crate) type Minutes = BTreeMap<i64, Cell>;
 
-/// Count one proxy log line into `out` when its minute falls in [lo, hi]; -> its minute, in range or not (gen3 `_bucket`).
 pub(crate) fn bucket(out: &mut Minutes, line: &str, lo: i64, hi: i64) -> Option<i64> {
     let stamp = stamp(line)?;
     let m = minute(stamp)?;
@@ -442,9 +405,7 @@ fn whole_lines(bytes: &[u8], skip: bool) -> (&[u8], usize) {
     (&body[..last], n)
 }
 
-/// A proxy log read from its window's first minute (the bisection inside its last `tail_bytes`): (minutes from `lo` to `hi`,
-/// the offset past its last whole line). Err when it does not read or the tail does not reach back to `since` (gen3
-/// `proxy_minutes`' read).
+/// A proxy log read from its window's first minute (the bisection inside its last `tail_bytes`): (minutes from `lo` to `hi`, the offset past its last whole line).
 fn proxy_window(path: &Path, size: u64, since: f64, hi: i64, tail_bytes: Option<u64>) -> Result<(Minutes, u64), String> {
     let lo = (since / 60.0).floor() as i64;
     let start = tail_bytes.map_or(0, |t| size.saturating_sub(t));
@@ -468,8 +429,6 @@ fn proxy_window(path: &Path, size: u64, since: f64, hi: i64, tail_bytes: Option<
     Ok((out, at + (skipped + body.len()) as u64))
 }
 
-/// ({minute: cell}, why) from one proxy log between `since` and `until`, read at once (gen3 `proxy_minutes`): {} when the file
-/// was last written before the window, Err when it does not read or a bounded tail misses the window's start.
 #[allow(dead_code)]
 pub(crate) fn proxy_minutes(path: &Path, since: f64, until: f64, tail_bytes: Option<u64>) -> Result<Minutes, String> {
     let (size, mtime) = stat(path)?;
@@ -495,8 +454,7 @@ fn pi_row(raw: &[u8]) -> (Option<(f64, bool)>, Option<f64>) {
     (Some((t, err.trim_start().starts_with("429"))), Some(t))
 }
 
-/// A pi ledger read from its tail: (responses, offset past its last whole line). Err when it does not read or the tail
-/// begins after `since` (gen3 `pi_minutes`' read).
+/// A pi ledger read from its tail: (responses, offset past its last whole line).
 fn pi_tail(path: &Path, size: u64, since: f64, tail_bytes: Option<u64>) -> Result<(Vec<(f64, bool)>, u64), String> {
     let start = tail_bytes.map_or(0, |t| size.saturating_sub(t));
     let bytes = read_range(path, start, size)?;
@@ -528,8 +486,6 @@ fn pi_cut(rows: &[(f64, bool)], since: f64, until: f64) -> Minutes {
     out
 }
 
-/// ({minute: cell}, why) from one pi ledger read at once: one attempt per `response` event, a 429 when its `error` begins
-/// with 429 (gen3 `pi_minutes`).
 #[allow(dead_code)]
 pub(crate) fn pi_minutes(path: &Path, since: f64, until: f64, tail_bytes: Option<u64>) -> Result<Minutes, String> {
     let (size, mtime) = stat(path)?;
@@ -539,7 +495,6 @@ pub(crate) fn pi_minutes(path: &Path, since: f64, until: f64, tail_bytes: Option
     pi_tail(path, size, since, tail_bytes).map(|(rows, _)| pi_cut(&rows, since, until))
 }
 
-/// Two readings of one seat's or proxy's minutes: the larger count each minute, never their sum (gen3 `_merge`).
 pub(crate) fn merge(a: &Minutes, b: &Minutes) -> Minutes {
     let mut out = a.clone();
     for (m, c) in b {
@@ -550,7 +505,6 @@ pub(crate) fn merge(a: &Minutes, b: &Minutes) -> Minutes {
     out
 }
 
-/// A transcript seat's minutes as cells (gen3 `_transcript_minutes`), cut to [lo, hi].
 fn transcript_cells(minutes: &Minutes4, lo: i64, hi: i64) -> Minutes {
     minutes.range(lo..=hi).map(|(m, c)| (*m, Cell { attempts: c[0], n429: c[1], unsure: c[2], held: c[3], ..Cell::default() })).collect()
 }
@@ -561,8 +515,6 @@ pub(crate) trait Journal {
     fn read(&mut self, dirs: &[PathBuf], since: f64, until: f64) -> Result<BTreeMap<PathBuf, Minutes>, String>;
 }
 
-/// Each proxy's unit journal lines in [since, until], bucketed as a proxy log is: one systemctl and one journalctl call
-/// (gen3 `journal_minutes`), stateless.
 #[allow(dead_code)]
 pub(crate) fn journal_minutes(run: &Run, templates: &[String], dirs: &[PathBuf], since: f64, until: f64) -> Result<BTreeMap<PathBuf, Minutes>, String> {
     let units = Units::new(run.clone(), proxylog::unit_patterns(templates), false).of(dirs, until)?;
@@ -578,9 +530,6 @@ pub(crate) fn journal_minutes(run: &Run, templates: &[String], dirs: &[PathBuf],
     }).collect())
 }
 
-/// `journal_minutes` read incrementally: each unit's minutes and the journal cursor of the last entry read, held across
-/// passes (gen3 `JournalFollower`). A changed unit set, a refused cursor or a failed call starts it over with a whole-window
-/// read; a failure is an Err, never an empty answer.
 pub(crate) struct JournalFollower {
     run: Run,
     units: Units,
@@ -651,7 +600,6 @@ impl Journal for JournalFollower {
     }
 }
 
-/// The stateless journal reader (gen3 `journal_minutes` as `rates`' `journal` argument).
 #[allow(dead_code)]
 pub(crate) struct JournalOnce {
     pub run: Run,
@@ -665,7 +613,6 @@ impl Journal for JournalOnce {
 }
 
 // -- the reading: one row per key -----------------------------------------------------------------------------------------
-/// One key's window (gen3 `rates`' row): what its sources that read saw, and the judgment the alarm writes onto it.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub(crate) struct Row {
@@ -702,7 +649,6 @@ pub(crate) struct Row {
     pub verdict: Option<String>,
 }
 
-/// A transcript seat's held ending and the cursor it was read to (gen3 `held_endings`' rows, the memo's `endings`).
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub(crate) struct Held {
@@ -712,7 +658,6 @@ pub(crate) struct Held {
     pub cred: Option<String>,
 }
 
-/// One ending a transcript seat sits at, with its seat, key, provider and family (gen3 `Rows.endings`).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub(crate) struct SeatEnding {
     pub seat: String,
@@ -724,17 +669,14 @@ pub(crate) struct SeatEnding {
     pub family: Option<String>,
 }
 
-/// `rates`' answer (gen3 `Rows`): the rows, the seats and key cards no source read this pass, the endings, and the cursor.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct Rows {
     pub rows: Vec<Row>,
     pub unseen: Vec<Unseen>,
     pub endings: Vec<SeatEnding>,
-    /// The transcript seats' ending cursor for the memo; None for a reading that holds none (gen3 ¤Rows.held = None¤).
     pub held: Option<BTreeMap<String, Held>>,
 }
 
-/// The read of each transcript seat: (answer, why, read_until) (gen3 `_read_transcripts`' rows).
 pub(crate) type SeatReads = BTreeMap<String, (Option<SeatAnswer>, Option<String>, Option<f64>)>;
 
 /// The resident's held reading: every source's fold, kept across passes so each reads only what changed.
@@ -743,13 +685,9 @@ pub(crate) struct Reader {
     logs: BTreeMap<String, (u64, Minutes)>,
     pis: BTreeMap<String, (u64, Vec<(f64, bool)>)>,
     folds: Folds,
-    /// How long a node's answer is held before it is asked again (gen3 `node_cache` `every_s`); 0 asks every pass.
     pub node_every_s: f64,
 }
 
-/// Each transcript seat's ending as the last answer that read it left it, advanced from `held` by this pass's `answers`
-/// (gen3 `held_endings`): only a CLEAN read names one, only a clean read that saw a main-chain record clears one, a read
-/// with a reason moves the cursor but not `clean_at`, a seat nothing answered for keeps what it held.
 pub(crate) fn held_endings(held: Option<&BTreeMap<String, Held>>, answers: &SeatReads) -> BTreeMap<String, Held> {
     let mut out = BTreeMap::new();
     for (seat, (got, why, until)) in answers {
@@ -782,8 +720,6 @@ pub(crate) fn held_endings(held: Option<&BTreeMap<String, Held>>, answers: &Seat
     out
 }
 
-/// The upstream 429s sent inside an active key-wide Retry-After (gen3 `_early`): the attempt began after a hold was set
-/// and was answered before it ran out. Stamps are whole seconds.
 fn early<'a>(events: &'a [Event], creds: &[String]) -> Vec<&'a Event> {
     let holds: Vec<(f64, f64)> = events.iter().filter_map(|e| match e {
         Event::Hold(p, set, until) if creds.is_empty() || creds.iter().any(|c| c.starts_with(p.as_str())) => Some((*set, *until)),
@@ -795,7 +731,6 @@ fn early<'a>(events: &'a [Event], creds: &[String]) -> Vec<&'a Event> {
     }).collect()
 }
 
-/// The row's 429s by kind, the ones sent inside an active Retry-After, and the overloaded models and span (gen3 `_kinds`).
 fn kinds(row: &mut Row, events: &[Event], creds: &[String]) {
     let Some(n429) = row.n429 else { return };
     let (over, model) = (row.n429_overload.unwrap_or(0), row.n429_model.unwrap_or(0));
@@ -821,7 +756,6 @@ fn kinds(row: &mut Row, events: &[Event], creds: &[String]) {
     row.overload_last = last;
 }
 
-/// One row per key over the last `window_min` minutes, from a fresh reader (gen3 `rates`, stateless).
 #[allow(dead_code)]
 pub(crate) fn rates(found: &Found, now: f64, window_min: i64, tail_bytes: u64, journal: Option<&mut dyn Journal>,
              nodes: Option<&mut dyn Nodes>, held: Option<&BTreeMap<String, Held>>) -> Rows {
@@ -897,8 +831,6 @@ impl Reader {
         Ok(pi_cut(rows, since, until))
     }
 
-    /// Every transcript source's answer: the hub's read in place, each node's in one call from the oldest of its seats'
-    /// cursors, a node's answer reused for `node_every_s` (gen3 `_read_transcripts`, `_cursor_since`, `node_cache`).
     pub(crate) fn transcripts(&mut self, found: &Found, since: f64, now: f64, tail_bytes: u64, mut nodes: Option<&mut dyn Nodes>,
                        cursors: &BTreeMap<String, f64>) -> SeatReads {
         let mut by_node: BTreeMap<Option<String>, Vec<&Source>> = BTreeMap::new();
@@ -954,8 +886,6 @@ impl Reader {
         out
     }
 
-    /// One row per key over the last `window_min` minutes (gen3 `rates`), each source read from where this reader left it.
-    /// `attempts`/`n429`/`unsure` sum only the sources that read; a key none of whose sources read has them None.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn rates(&mut self, found: &Found, now: f64, window_min: i64, tail_bytes: u64, journal: Option<&mut dyn Journal>,
                  nodes: Option<&mut dyn Nodes>, held: Option<&BTreeMap<String, Held>>) -> Rows {
@@ -1095,14 +1025,10 @@ impl Reader {
 }
 
 // -- the judgment ---------------------------------------------------------------------------------------------------------
-/// The 429s the line judges: every upstream 429 but the provider's overload, plus any overload sent inside an active
-/// Retry-After (gen3 `judged_429`).
 pub(crate) fn judged_429(row: &Row) -> u64 {
     (row.n429.unwrap_or(0) + row.early_overload.unwrap_or(0)).saturating_sub(row.n429_overload.unwrap_or(0))
 }
 
-/// 'R rate limit, M per-model limit, O provider overload; E sent before an active Retry-After', or '' for a row read
-/// before 429s had kinds (gen3 `split_text`).
 pub(crate) fn split_text(row: &Row) -> String {
     let Some(rate) = row.n429_rate else { return String::new() };
     let early = row.early.unwrap_or(0);
@@ -1110,7 +1036,6 @@ pub(crate) fn split_text(row: &Row) -> String {
             row.n429_model.unwrap_or(0), row.n429_overload.unwrap_or(0), if early == 0 { "none".to_owned() } else { early.to_string() })
 }
 
-/// A setting's number, a bool never one (gen3 `isinstance(got, (int, float)) and not isinstance(got, bool)`).
 fn number(v: Option<Value>) -> Option<f64> {
     match v? {
         Value::Number(n) => n.as_f64(),
@@ -1118,8 +1043,6 @@ fn number(v: Option<Value>) -> Option<f64> {
     }
 }
 
-/// (share, provider): the line this key is judged against, `bones.key429.share.<provider>` for the strictest catalogued
-/// provider named by the row's families or their dash-separated words, else (`bones.key429.share`, None) (gen3 `line`).
 pub(crate) fn line(row: &Row, setting: &dyn Fn(&str) -> Option<Value>, default: f64) -> (f64, Option<String>) {
     let mut names: Vec<String> = row.families.iter().filter(|f| !f.is_empty()).cloned().collect();
     let words: Vec<String> = names.iter().flat_map(|f| f.split('-').filter(|w| !w.is_empty()).map(str::to_owned).collect::<Vec<_>>()).collect();
@@ -1142,8 +1065,6 @@ pub(crate) fn line(row: &Row, setting: &dyn Fn(&str) -> Option<Value>, default: 
     }
 }
 
-/// BREACH, UNDER, BELOW_COUNT, FEW or UNKNOWN for a key's window, or OVERLOAD when it breaches only on the provider's
-/// overload sent after its Retry-After (gen3 `verdict`). `bound`: the failures no record gives a status count as 429s.
 pub(crate) fn verdict(row: &Row, share: f64, floor: u64, min_429: u64, bound: bool) -> &'static str {
     let Some(attempts) = row.attempts else { return UNKNOWN };
     if attempts < floor || attempts == 0 {
@@ -1161,7 +1082,6 @@ pub(crate) fn verdict(row: &Row, share: f64, floor: u64, min_429: u64, bound: bo
     if n < min_429 { BELOW_COUNT } else { UNDER }
 }
 
-/// The project that sent the most of this key's attempts in the window, or None (gen3 `heaviest_project`).
 pub(crate) fn heaviest_project(row: &Row) -> Option<String> {
     let mut got: Vec<(f64, &String)> = row.by_project.iter().filter(|(p, _)| *p != "(no project)").map(|(p, n)| (*n, p)).collect();
     got.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| b.1.cmp(a.1)));
@@ -1169,7 +1089,6 @@ pub(crate) fn heaviest_project(row: &Row) -> Option<String> {
 }
 
 // -- the replay -------------------------------------------------------------------------------------------------------------
-/// One key's replay (gen3 `replay`'s value).
 #[allow(dead_code)]
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct Replay {
@@ -1185,8 +1104,6 @@ pub(crate) struct Replay {
 type ReplayAcc = (BTreeMap<i64, (u64, u64)>, Vec<String>);
 type ReplayEpisode = (f64, f64, f64);
 
-/// Each minute's trailing window over [start, end) judged as the resident would, from whole files: a proof run, never the
-/// resident's clock (gen3 `replay`).
 #[allow(dead_code, clippy::too_many_arguments)]
 pub(crate) fn replay(found: &Found, start: f64, end: f64, window_min: i64, share: f64, floor: u64, only: Option<&BTreeSet<String>>, min_429: u64)
     -> BTreeMap<String, Replay> {
@@ -1257,7 +1174,6 @@ pub(crate) fn memo_path(root: &Path) -> PathBuf {
     root.join(".state").join(MEMO)
 }
 
-/// The resident's last pass, or why it did not read (gen3 `read_memo`).
 pub(crate) fn read_memo(root: &Path) -> Result<Map<String, Value>, String> {
     let path = memo_path(root);
     match fleetd_infra::fs::read_no_follow(&path, 16 << 20, false) {
@@ -1271,8 +1187,6 @@ pub(crate) fn read_memo(root: &Path) -> Result<Map<String, Value>, String> {
     }
 }
 
-/// A seat's ending as the last pass held it: (Some ending, None) / (None, why) / (None, None) for no ending (gen3
-/// `seat_ending`). Its read must be cleaner than `max_age_s` old.
 #[allow(dead_code)]
 pub(crate) fn seat_ending(memo: &Map<String, Value>, seat: &str, now: f64, max_age_s: f64) -> (Option<Value>, Option<String>) {
     let held = memo.get("endings").and_then(|e| e.get(seat)).cloned().unwrap_or(Value::Null);
@@ -1294,7 +1208,6 @@ fn py_num(x: f64) -> String {
     if x.fract() == 0.0 && x.abs() < 1e16 { format!("{x:.1}") } else { format!("{x}") }
 }
 
-/// A share as the board prints it (gen3 `_pct`).
 #[allow(dead_code)]
 pub(crate) fn pct(x: Option<f64>) -> String {
     match x {
@@ -1304,7 +1217,6 @@ pub(crate) fn pct(x: Option<f64>) -> String {
     }
 }
 
-/// `%m-%d %H:%MZ` of an epoch (gen3 `_hhmm`), `?` for none.
 #[allow(dead_code)]
 pub(crate) fn hhmm(t: Option<f64>) -> String {
     match t.filter(|t| *t != 0.0) {
@@ -1318,8 +1230,6 @@ pub(crate) fn hhmm(t: Option<f64>) -> String {
     }
 }
 
-/// One key's board line: its window's upstream 429s of its attempts, the line it is judged against, and its alarm (gen3
-/// `key_line`).
 #[allow(dead_code)]
 pub(crate) fn key_line(row: &Row, alarm: Option<&Value>) -> String {
     let who = format!("{} {}", row.kind, if row.families.is_empty() { row.seats.join(",") } else { row.families.join(",") });
@@ -1370,7 +1280,6 @@ pub(crate) fn key_line(row: &Row, alarm: Option<&Value>) -> String {
     format!("    cred:{} ({who}): {state}", row.cred)
 }
 
-/// The board's block: one line per key from the resident's last pass, and the seats no source sees (gen3 `lines`).
 #[allow(dead_code)]
 pub(crate) fn lines(memo: Result<&Map<String, Value>, &str>, now: f64, stale_s: f64) -> Vec<String> {
     let memo = match memo {

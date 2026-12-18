@@ -1,28 +1,9 @@
-//! A project's authored team and its lead: the one reader every duty asks "who leads project P" through (gen3
-//! fleetd/projectstate.py `team` and `lead_of` over `registry.authored_records`, and fleetd/seats/ops.py `project_lead`).
-//! Duty 2's `team.read` op, `duty::project_lead`, `duty::authored_teams`, and duty 8's lane order
-//! (`fleetd-tasks` `lanes.rs`) read the team here; none keeps a copy.
-//!
-//! THREE ANSWERS, KEPT APART. `Ok(Some(seat))`: the one seat the authored team names lead. `Ok(None)`: no lead is
-//! authored (no authored entry at the project's location, no team, or a team naming zero or several leads). `Err(why)`:
-//! the authority does not read (the registry, the authored file, the team policy, or a malformed team). An `Err` grants
-//! nothing, never "no lead there" (fleet-codex 7060a216).
-//!
 //! WHERE IT READS. The registry (`<global>/registry.json`, resolved through the front's file link via
 //! `fleetd_infra::fs::shared_target`, its `projects`) names each project's path; the authored file
 //! (`<global>/registry-authored.json`, else fab's `.fab/_global/registry-authored.json` beside a hub's `_global`) holds
 //! each project's team under its key, or under `<key>/<sha1(path)[..8]>` for a re-registered path. An authored entry
 //! counts only at the project's current location. The policy (`project_state.share_min`, `share_max`, `team_roles`) is
 //! the caller's settings read (`Policy::of`).
-//!
-//! THE ONE WRITER. [`write_team`] (gen 1 `fleet/teams.py` `write`, the body of gen 1's `fleet team set`) authors a team
-//! into the same file this reader reads ([`authored_path`]), under the registry lock every registry writer takes
-//! (`<registry dir>/.state/registry.lock`), compare-and-set on the version the writer was looking at, in `pk.write_json`'s
-//! bytes (every other member of the file kept as it was). It refuses what this reader would refuse (it checks the written
-//! team through [`team_in_doc`] before it publishes), and a team that names other than one lead unless the write opts in.
-//! Its two doors: the owner's console (`/api/owner/projects/team`) and the seat verb `fleet team set` ([`serve`]), which
-//! only the project's current lead or a seat holding `seats.manage` may run. The registry projection never holds a team:
-//! the hourly publish rebuilds it from the two layers, and no reader takes a team from it.
 
 use serde_json::{Map, Value};
 use std::collections::BTreeSet;
@@ -33,7 +14,6 @@ const MAX_BYTES: usize = 4 << 20;
 /// `project_state.team_roles`'s default.
 const ROLES_DEFAULT: [&str; 4] = ["lead", "builder", "reviewer", "checker"];
 
-/// What an authored team must satisfy (gen3 `projectstate.team`'s `minimum`, `maximum` and `roles`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Policy {
     pub share_min: i64,
@@ -64,8 +44,6 @@ impl Policy {
     }
 }
 
-/// One validated authored team (gen3 `projectstate.team`): its version, members, shares (sorted by family) and the
-/// authored team object itself (`by`, `ts`, `reason` ride on it).
 #[derive(Clone, Debug, PartialEq)]
 pub struct Team {
     pub v: i64,
@@ -75,7 +53,6 @@ pub struct Team {
 }
 
 impl Team {
-    /// gen3 `lead_of`'s one-lead law: the one member whose role is lead, else None.
     pub fn lead(&self) -> Option<String> {
         let leads: Vec<&str> = self.members.iter().filter(|m| m["role"] == "lead").filter_map(|m| m["seat"].as_str()).collect();
         (leads.len() == 1).then(|| leads[0].to_owned())
@@ -135,7 +112,6 @@ pub(crate) fn dir_location(path: &str) -> Option<(String, u64, u64)> {
     meta.is_dir().then(|| (resolved.to_string_lossy().into_owned(), meta.dev(), meta.ino()))
 }
 
-/// gen3 `_reg_same_location`: the same path text, or two absolute paths resolving to one place.
 fn same_location(one: Option<&str>, other: &str) -> bool {
     let Some(one) = one.filter(|s| !s.is_empty()) else { return false };
     if one.trim_end_matches('/') == other.trim_end_matches('/') {
@@ -145,13 +121,10 @@ fn same_location(one: Option<&str>, other: &str) -> bool {
     matches!((canon(one), canon(other)), (Some(a), Some(b)) if a == b)
 }
 
-/// gen3 `_reg_authority_record`: the authored entry standing at `rec_path` for `key` (its own key, or the path-stamped
-/// one); Ok(None) when none stands there, Err when two stand there and disagree.
 fn authored_entry<'a>(projects: &'a Map<String, Value>, key: &str, rec_path: &str) -> Result<Option<&'a Map<String, Value>>, String> {
     Ok(standing(projects, key, rec_path)?.first().map(|(_, e)| *e))
 }
 
-/// The path-stamped authored key for `key` at `rec_path` (gen3 `_reg_stamped_key` with `_STAMP_SEP`).
 fn stamped(key: &str, rec_path: &str) -> String {
     format!("{key}/{}", &fleetd_infra::crypto::sha1_hex(rec_path.as_bytes())[..8])
 }
@@ -217,9 +190,6 @@ pub(crate) fn team_in_doc(doc: &Map<String, Value>, key: &str, rec_path: &str, p
     Ok(Some(Team { v, members, shares: shares.into_iter().collect(), said: team.clone() }))
 }
 
-/// gen3 `projectstate.team` over `authored_records`: the validated team `key`'s authored entry at `rec_path` holds;
-/// Ok(None) when no entry stands there or it authors no team; Err when the authority does not read or the team is
-/// malformed (a member without seat, family or a policy role, a seat named twice, a share outside the policy).
 pub fn team_at(global: &Path, key: &str, rec_path: &str, policy: &Policy) -> Result<Option<Team>, String> {
     let Some(doc) = authored_doc(global)? else { return Ok(None) };
     team_in_doc(&doc, key, rec_path, policy)
@@ -239,7 +209,6 @@ pub fn team_of(global: &Path, key: &str, policy: &Policy) -> Result<Option<Team>
     team_at(global, key, rec_path, policy)
 }
 
-/// gen3 `seats.ops.project_lead`: project `key`'s authored lead; Err when it is not registered or does not read.
 pub fn lead(global: &Path, key: &str, policy: &Policy) -> Result<Option<String>, String> {
     Ok(team_of(global, key, policy)?.and_then(|t| Team::lead(&t)))
 }
@@ -251,14 +220,11 @@ pub fn home_policy(global: &Path) -> Result<Policy, String> {
 }
 
 
-// ---------------------------------------------------------------- the one writer (gen 1 fleet/teams.py write, edit)
 
 /// What a team write answers instead of writing. None of them writes anything.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum WriteRefusal {
-    /// A team, reason, author or project the writer refuses (gen 1 code "invalid").
     Invalid(String),
-    /// The team moved since the caller read it (gen 1 code "stale"); `now` is the version that stands.
     Stale { now: i64, said: String },
     /// Another registry writer held the lock past the wait.
     Busy(String),
@@ -274,9 +240,6 @@ impl std::fmt::Display for WriteRefusal {
     }
 }
 
-/// One team write: gen 1 `teams.write(project, team, expected_v, by, reason, apply)`. `members` is the whole team as it
-/// will stand (`{seat, family, role}` each); the shares the team holds are kept. `expect` is the version the writer was
-/// looking at (0 when no team is authored). `no_lead` lets the team name nobody lead; several leads are always refused.
 pub struct TeamWrite<'a> {
     pub key: &'a str,
     pub expect: i64,
@@ -284,7 +247,6 @@ pub struct TeamWrite<'a> {
     pub by: &'a str,
     pub reason: &'a str,
     pub no_lead: bool,
-    /// false: check and plan only, take no lock, write nothing (gen 1's dry run).
     pub apply: bool,
     pub lock_wait: std::time::Duration,
 }
@@ -298,8 +260,6 @@ pub struct Written {
     pub path: std::path::PathBuf,
 }
 
-/// The registry lock every registry writer takes (gen3 `projectmove.registry_lock`): `.state/registry.lock` beside the
-/// registry the front's file link resolves to, waited for up to `wait`.
 fn registry_lock(global: &Path, wait: std::time::Duration) -> Result<fleetd_infra::fs::LockGuard, WriteRefusal> {
     let link = global.join("registry.json");
     let reg = fleetd_infra::fs::shared_target(&link).map_err(|e| WriteRefusal::Unread(format!("{} does not read ({e})", link.display())))?;
@@ -315,19 +275,12 @@ fn registry_lock(global: &Path, wait: std::time::Duration) -> Result<fleetd_infr
     })
 }
 
-/// A member in the authored file's own order (`seat`, `family`, `role`; gen 1 `validate` keeps those three).
 fn member_py(m: &Value) -> fleetd_infra::pyjson::PyJson {
     use fleetd_infra::pyjson::PyJson;
     let word = |k: &str| m.get(k).and_then(Value::as_str).map_or(PyJson::Null, PyJson::str);
     PyJson::obj([("seat", word("seat")), ("family", word("family")), ("role", word("role"))])
 }
 
-/// gen 1 `teams.write`: author `w.key`'s team into [`authored_path`] under the registry lock, compare-and-set on
-/// `w.expect`. The written team is `{members, shares, v, by, ts, reason}` at every authored entry standing at the
-/// project's location (a new entry takes the project's key, or its path-stamped key when the plain one is another
-/// location's), and every other byte of the file keeps its place. Refused before anything is written: no reason or author,
-/// several leads (or none without `no_lead`), an unknown project, a version that moved, and any team this file's reader
-/// would refuse (a member without seat, family or a policy role, a seat named twice).
 pub fn write_team(global: &Path, w: &TeamWrite<'_>, policy: &Policy) -> Result<Written, WriteRefusal> {
     use fleetd_infra::pyjson::{self, PyJson};
     use WriteRefusal::{Invalid, Stale, Unread};
@@ -378,7 +331,6 @@ pub fn write_team(global: &Path, w: &TeamWrite<'_>, policy: &Policy) -> Result<W
         Some(_) => return Err(Unread(format!("{shown}'s projects are not a mapping"))),
     };
     let hits = standing(sprojects, w.key, rec_path).map_err(Unread)?;
-    // A team this reader refuses is replaced by the write (gen 1 `replaced_malformed`), at the version it carries.
     let was = team_in_doc(&sdoc, w.key, rec_path, policy).ok().flatten();
     let raw_v = hits.first().and_then(|(_, e)| e.get("team")).and_then(|t| t.get("v")).and_then(Value::as_i64).filter(|v| *v >= 1).unwrap_or(0);
     let now_v = was.as_ref().map_or(raw_v, |t| t.v);
@@ -440,8 +392,6 @@ pub fn write_team(global: &Path, w: &TeamWrite<'_>, policy: &Policy) -> Result<W
     Ok(Written { was, team: written, path })
 }
 
-/// gen 1 `teams.edit`: `members` with the verb's edits, in gen 1's order: removals, additions (`SEAT:ROLE:FAMILY`; a
-/// member's family is never guessed), then role changes (`SEAT:ROLE`). Seats compare case-insensitively.
 pub fn edit(members: &[Value], add: &[String], remove: &[String], roles: &[String]) -> Result<Vec<Value>, String> {
     fn at(out: &[Value], seat: &str) -> Option<usize> {
         out.iter().position(|m| m["seat"].as_str().is_some_and(|s| s.eq_ignore_ascii_case(seat)))
@@ -475,7 +425,6 @@ pub fn edit(members: &[Value], add: &[String], remove: &[String], roles: &[Strin
     Ok(out)
 }
 
-/// gen 1 `teams.diff`'s member lines: who left, who joined and whose role moved.
 pub fn diff(before: &[Value], after: &[Value]) -> Vec<String> {
     fn seat(m: &Value) -> String {
         m["seat"].as_str().unwrap_or("").to_owned()
@@ -499,19 +448,13 @@ pub fn diff(before: &[Value], after: &[Value]) -> Vec<String> {
     out
 }
 
-/// `fleet team set`'s usage (gen 1 `teams_cli.USAGE`'s set arm, without the shares gen 5 does not edit yet).
 pub const SET_USAGE: &str = "usage: fleet team set PROJECT --expect V [--add SEAT:ROLE:FAMILY]... [--remove SEAT]... [--role SEAT:ROLE]... [--no-lead] --reason TEXT [--apply]\n  --expect is the version you read (fleet team PROJECT; 0 when none is authored). Leaving off --apply is a preview that writes nothing.\n  Only the project's lead, the owner's door, or a seat holding seats.manage may change a team.";
 
-/// How long a seat's write waits for the registry lock: gen3 `lay.lock_wait`'s shipped 10 s (`projects.lock_wait_s`).
 pub const LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// The capability that writes any project's team from a seat (the registry grant): the integrator's `seats.manage`.
 pub const TEAM_GRANT: &str = "seats.manage";
 
-/// `fleet team set` (gen 1 `teams_cli._cmd_set`) for `caller`: `words` are the verb's (`team set ...`). Answers the
-/// front's `{lines, notes, rc}`. Gen 5's gate, which gen 1 did not have (its Q3 recorded `by` and refused nobody): the
-/// caller is the project's current lead or holds [`TEAM_GRANT`]; the owner's door writes through [`write_team`] as the
-/// owner. `lock_wait` is how long the write waits for the registry lock.
 pub fn serve(global: &Path, words: &[String], caller: Option<&Value>, lock_wait: std::time::Duration) -> Value {
     let answer = |rc: i32, lines: Vec<String>, notes: Vec<String>| serde_json::json!({"lines": lines, "notes": notes, "rc": rc});
     let refuse = |rc: i32, note: String| answer(rc, Vec::new(), vec![note]);

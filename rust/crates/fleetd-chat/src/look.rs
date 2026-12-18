@@ -1,18 +1,3 @@
-//! The beacon's look: one pass of a seat's doorbell over the rows a `chat.wait` found (gen3 `fleetd/chatread/wake.py`
-//! `look` :1441-1522, with `wall_reset_at` :1408, `_rest_aside` :1525 and `turn_running` :1535).
-//!
-//! The scan (`wait.rs` `scan_unread_for_wait`) says WHICH rows are unread; the look says WHETHER they ring now. Every row
-//! the scan found is recorded into the seat's doorbell state (`doorbell::record`), then, in gen3's order:
-//! - a seat inside a live wall episode bound to this session holds every row until its reset (`wall_reset_at`);
-//! - a RESTING seat sets aside every row its rest does not admit (`doorbell::rest_aside`), so only the owner's rows ring;
-//! - a seat whose own turn is running is left to its tool-boundary hook (`turn_running`), and rung only when the hook
-//!   misses a row past `beacon_doorbell.busy_hook_s` (`doorbell::due`'s `hook-missed`);
-//! - otherwise `doorbell::due` decides (owner, DM, pointed and catch-up rows at once; the rest debounced under
-//!   `beacon_doorbell.debounce_s` and `beacon_doorbell.rings_per_h`), and `doorbell::next_check` says when to look again.
-//!
-//! A held look answers no ring: the wait parks until its `recheck` (or a write) and looks again. The wire answer keeps
-//! gen3's `hold` shape (`{ring, line, token, instance_id}`): gen3 returns the recheck and the held count to `hold`'s loop,
-//! never to the client (wake.py:1514-1522, 1638-1666), and so does this.
 
 use crate::doorbell::{self, Aside, WakeEvent};
 use crate::error::Result;
@@ -21,7 +6,6 @@ use crate::store::{seat_key, ChatStore};
 use serde_json::Value;
 use std::collections::BTreeSet;
 
-/// One row a wait's scan found, as the doorbell records it (gen3 `room_pass`'s event: room, rows, end position, start).
 #[derive(Debug, Clone)]
 pub struct Found {
     pub room: String,
@@ -40,7 +24,6 @@ impl Found {
     }
 }
 
-/// What one look decided: gen3 `look`'s `(ring, line, recheck, more)` with `plane.look_held` (wake.py:1514-1522).
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Look {
     /// Why the doorbell rings now (`doorbell::due`), or `None`: the wait holds.
@@ -58,10 +41,6 @@ pub struct Look {
     pub aside: BTreeSet<String>,
 }
 
-/// gen3 wake.py:1408 `wall_reset_at`: the reset of a validated live wall episode belonging to this session, else `None`.
-/// A native episode is bound to its session; a vendor-cli binding names none, so its episode holds whatever session the
-/// look names (wake.py:1419-1423). The record is `<global>/seats/<seat>.json` (wake.py:1414, `machine_root` of the bound
-/// global dir, which is this store's `global_dir`). Anything unread or invalid holds nothing (wake.py:1425).
 pub fn wall_reset_at(store: &ChatStore, seat: &str, session: Option<&str>, now: f64) -> Option<f64> {
     use fleetd_seats::lifecycle::{episode, park_binding, PARK_FIELD, PARK_TERMINAL};
     if !fleetd_seats::record::valid_name(seat) {
@@ -92,8 +71,6 @@ pub fn rest_record(store: &ChatStore, settings: &crate::settings::Settings, seat
     fleetd_seats::wake::read::rest_record_in(&rest_dir_at(store.settings_root(), setting.as_ref().and_then(Value::as_str)), seat)
 }
 
-/// gen3 parts/pause.py:51 `rest_of` (`_rest_at` :32): `(holds, its end)` for `seat`'s rest record ([`rest_record`]).
-/// An unreadable or invalid record holds as a rest with no end; an absent or ended one holds nothing.
 pub fn rest_of(store: &ChatStore, seat: &str, now: f64) -> (bool, Option<f64>) {
     use fleetd_seats::wake::{rest, Reader};
     match rest_record(store, &store.settings(), seat) {
@@ -104,13 +81,6 @@ pub fn rest_of(store: &ChatStore, seat: &str, now: f64) -> (bool, Option<f64>) {
     }
 }
 
-/// THE RESTING SEAT'S WAITER DOES NOT RE-ARM (owner 12-08: seat-a, fleet-codex, avocado-finance and builders-service
-/// rested at 22:05Z and still worked hours later; each re-armed `fleet chat wait` beside a rest that held its rows, and its
-/// harness's check-ins on that waiter task woke it). `Some(the refusal)` when `seat` rests past this wait's hold: an
-/// open-ended rest, one whose `until` lies beyond `hold_s`, or a rest record that will not read (it holds as a rest with no
-/// end, as every waker reads it). A rest that ends inside the hold arms as gen3's look does (hotfix 293f7f75fa: the wait
-/// holds the rest's rows and rings them at its end), since that wait is how the seat comes back. The rest's own rows reach
-/// its lead (`seats.rest_rows_to`); a waiter armed before the rest keeps holding what it holds.
 pub fn rest_refusal(store: &ChatStore, seat: &str, now: f64, hold_s: f64) -> Option<String> {
     use fleetd_seats::wake::{rest, Reader};
     let held = match rest_record(store, &store.settings(), seat) {
@@ -122,8 +92,6 @@ pub fn rest_refusal(store: &ChatStore, seat: &str, now: f64, hold_s: f64) -> Opt
     Some(format!("fleet chat wait for {seat}: {seat} is {held}, so its waiter does not re-arm and nothing was armed. Finish the step in hand, checkpoint, and end your turn; the rest's end (`fleet seat rest {seat} --end`) brings the seat back."))
 }
 
-/// gen3 wake.py:1525 `_rest_aside`: the entries a rest holds, taken out of `st`, and the rest's end. Nothing is taken
-/// when `seat` is not resting.
 fn rest_aside(store: &ChatStore, seat: &str, st: &mut doorbell::DoorbellState, now: f64) -> (Aside, Option<f64>) {
     match rest_of(store, seat, now) {
         (false, _) => (Aside::default(), None),
@@ -131,9 +99,6 @@ fn rest_aside(store: &ChatStore, seat: &str, st: &mut doorbell::DoorbellState, n
     }
 }
 
-/// gen3 wake.py:1535 `turn_running`: is this session's own turn running, so its tool-boundary hook is the one that hands it
-/// a new row? A call or a turn start after its last turn end, within `beacon_doorbell.busy_hook_s`, read from the seat's
-/// own hook record (`seats.state._hook_edges`). Anything unreadable, absent or older reads not running.
 pub fn turn_running(store: &ChatStore, session: Option<&str>, now: f64) -> bool {
     session
         .filter(|s| !s.is_empty())
@@ -156,8 +121,6 @@ fn open_doorbell(store: &ChatStore, seat: &str) -> Result<(crate::store::RoomLoc
     Ok((lock, st))
 }
 
-/// One look for one seat over the rows a wait found (gen3 wake.py:1441 `look`, from its `on_event` record :1454 to its
-/// recheck :1519). `catch_up` is the wait's first look (no token this plane minted) over a complete scan.
 pub fn look(
     store: &ChatStore,
     seat: &str,
@@ -179,7 +142,6 @@ pub fn look(
             stale = true;
         }
     }
-    // wake.py:1483-1488: a walled seat's look answers no ring and looks again at the reset; what it recorded stands.
     if let Some(reset) = wall_reset_at(store, seat, session, now) {
         if stale {
             keep(store, seat, &st);
@@ -187,7 +149,6 @@ pub fn look(
         let held = st.owed.len() + st.unrung.len();
         return Ok(Look { recheck: Some(reset), held, wall: Some(reset), ..Look::default() });
     }
-    // wake.py:1489-1492: a RESTING seat rings only what its rest admits; the rest stays held, unrung, until it ends.
     let (aside, rest_until) = rest_aside(store, seat, &mut st, now);
     let held = st.owed.len() + st.unrung.len();
     let moved = doorbell::forget_read(store, &settings, &mut st, seat, session, now);
@@ -196,7 +157,6 @@ pub fn look(
         st.last = Some(now);
         stale = true;
     }
-    // wake.py:1500-1511: a running turn's hook hands it the row; the doorbell rings only for a row the hook missed.
     let busy = turn_running(store, session, now);
     let why = doorbell::due(&settings, &st, now, catch_up, busy);
     let offer = why.map(|w| doorbell::offer(store, &settings, &mut st, seat, w, session).0);
@@ -217,8 +177,6 @@ pub fn look(
     Ok(Look { why, offer, recheck, held: whole.owed.len() + whole.unrung.len(), wall: None, aside: aside_keys })
 }
 
-/// `chat.rung`'s doorbell half (gen3 wake.py:1554 `rung`): the client printed the ring, so the offered rows move to owed
-/// once, and a repeat finds nothing to move.
 pub fn rung(store: &ChatStore, seat: &str, offer: &str, now: f64) -> Result<bool> {
     let settings = store.settings();
     let (_lock, mut st) = open_doorbell(store, seat)?;
@@ -229,10 +187,10 @@ pub fn rung(store: &ChatStore, seat: &str, offer: &str, now: f64) -> Result<bool
     Ok(moved)
 }
 
-/// Save the doorbell, and a save that fails degrades the look, never the wait: the look still answers from what it holds
-/// and the failure goes to the front's log (12-07: one failed save turned every `chat.wait` of a seat into exit 2, so no
-/// seat could be woken). Nothing is lost by going on unsaved: the wake cursor moves only at `chat.rung`, so a held row
-/// the scan found is found again, and a rung offer that was never saved moves nothing.
+/// Save the doorbell, and a save that fails degrades the look, never the wait: the look still answers from what it
+/// holds and the failure goes to the front's log. Nothing is lost by going on unsaved: the wake cursor moves only
+/// at `chat.rung`, so a held row the scan found is found again, and a rung offer that was never saved moves
+/// nothing.
 fn keep(store: &ChatStore, seat: &str, st: &doorbell::DoorbellState) {
     if let Err(e) = doorbell::save(store, seat, st) {
         eprintln!("fleetd: chat.wait: degraded: the doorbell of {seat} was not saved ({e}); the wait goes on from memory");

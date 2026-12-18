@@ -1,26 +1,3 @@
-//! The board's git answers, kept in the resident until the kernel says something they read changed (gen3
-//! fleetd/workread_kept.py GitWatch, the cure for its measured failure: `fab work list` ran one `git status` per room and
-//! about 36 repository reads on every call, 639 git processes and 15 s of CPU over 467 rooms, past the front's 2 s
-//! deadline). An answer is held with the directories (or the single entries) it rests on, each watched through one inotify
-//! descriptor (`fleetd_infra::wait::Waiter`); every read first applies what the kernel queued, without waiting, then
-//! serves from memory what no event since has touched. A call with nothing moved starts no process.
-//!
-//! What an answer rests on is named by its caller (`Dep`): a repository read rests on the common dir's watched part (its
-//! top, refs/, logs/, info/, worktrees/ and each worktrees/<id>/; never objects/, whose writes change no answer of a read
-//! whose refs are unchanged); a room's status rests on the room's own tree (every directory of it), its gitdir, the common
-//! config, packed-refs and info/, and the one loose ref its HEAD names, so a commit in one room re-runs no other room's
-//! status. A read that cannot watch all its dependencies, or names none, reads live. A path is watched at the inode it
-//! names when an answer is read: a directory renamed and made again is armed at its new inode, and a hit checks the
-//! inode of each directory whose parent is not watched whole for that answer. A packed ref whose loose directory is
-//! gone rests on the nearest directory that exists, where its first loose write appears. No answer is served past
-//! `work.git_kept_s`, and the kept bytes stop at `work.git_kept_bytes`, oldest first. An expired, evicted or replaced
-//! answer releases its claims (gen3 GitWatch `_unplace`), and a read refused part-way gives back its partial claims.
-//! `work.git_watch_max` counts the waiter's live watches, not claims on watches the kernel already removed. A capacity
-//! refusal is walked again only with more free slots or after `work.git_kept_s`; other remembered refusals wait for
-//! that bound (gen3 `_failed`). The read runs live meanwhile. A queue that overflowed drops
-//! every answer and every watch; each path is armed again at its next read. A miss whose question the repository's own
-//! files answer (crate::gitfiles: the worktree list, the local config, a ref, a refname's form, the remotes, a ref's short
-//! name) starts no process at all.
 
 use crate::git::{Git, How, Ran};
 use fleetd_infra::wait::{Signal, Waiter};
@@ -45,7 +22,6 @@ impl Dep {
     }
 }
 
-/// The bounds a kept answer lives under (gen3 keys and defaults, fleetd/fab-defaults.json).
 #[derive(Clone, Copy, Debug)]
 pub struct Bounds {
     /// `work.git_watch_max`: the most directories watched at once.
@@ -408,11 +384,8 @@ pub fn repo_deps(common: &Path, limit: usize) -> Option<Vec<Dep>> {
     (out.len() <= limit).then_some(out)
 }
 
-/// The dependencies of one room's status: its own tree and what its HEAD rests on (`head_deps`). Gen3 narrowed the config
-/// to its sections other than branch and remote, so a claim re-ran no status; here any config write re-runs them, a
-/// superset of what a status reads. None for a room with submodules.
+/// The dependencies of one room's status: its own tree and what its HEAD rests on (`head_deps`).
 pub fn room_deps(common: &Path, gitdir: &Path, room: &Path, limit: usize) -> Option<Vec<Dep>> {
-    // A submodule's files live in a gitdir nothing here watches: such a room reads live (gen3 GitWatch).
     if room.join(".gitmodules").exists() {
         return None;
     }
@@ -489,8 +462,7 @@ fn tree(top: &Path, out: &mut Vec<Dep>, limit: usize) -> Option<()> {
 
 #[cfg(test)]
 mod tests {
-    //! The kept answers' invalidation, against real git and the kernel's events: each case is one way an answer could
-    //! outlive what it read (the 12-03 cross-family read of tip c8906f33).
+    //! The kept answers' invalidation, against real git and the kernel's events: each case is one way an answer could outlive what it read.
     use super::*;
     use std::process::Command;
 
@@ -583,8 +555,6 @@ mod tests {
 
     #[test]
     fn a_read_refused_part_way_gives_back_its_watches_so_a_smaller_read_still_keeps() {
-        // 12-08 live: the front held exactly work.git_watch_max (262,144) watches; a room too big for what was left armed
-        // what it could and kept it, so no later room fitted and every board re-ran every room.
         let t = scratch("partway");
         let (big, small) = (t.join("big"), t.join("small"));
         room(&big, 20, false);
@@ -598,8 +568,7 @@ mod tests {
 
     #[test]
     fn a_read_past_the_budget_is_not_walked_again_until_the_kept_bound() {
-        // Each board walked every directory of every room the budget refused (471 MB of directory reads and ~27 s of
-        // the body's own CPU per live board, 12-08), only to be refused again.
+        // Each board walked every directory of every room the budget refused, only to be refused again.
         let t = scratch("rewalk");
         let big = t.join("big");
         room(&big, 20, false);

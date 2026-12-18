@@ -1,29 +1,6 @@
-//! The after-work journal (gen3 2faa84a0f7dc, `recordfx` + `after::WHOLE`, ported to gen5's native
-//! settle): a natively answered call's whole [`Settlement`] is journaled with the answer — on disk
-//! before the answer leaves — keyed by [`super::settle_key`], and applied once. A crash between the
-//! journal and the apply replays the row at the next drain; a retried call finds its key already
-//! terminal and settles nothing twice; a failed apply is marked `fail` and tried again by the next
-//! drain up to `fleetd.after_native_attempts`, then `conflict` and never again.
-//!
-//! THE ROWS. One JSON object per line in `<state>/.state/rulehost/after-effects.jsonl` (gen3
-//! `recordfx::journal_path`'s shape):
-//!   `{"op":"pending","k":key,"t":token,"s":wire,"at":epoch}` — journaled at stage, before publish;
-//!   `{"op":"done"|"drop"|"conflict","k":key,"t":token,"why":..,"at":epoch}` — terminal;
-//!   `{"op":"fail","k":key,"t":token,"n":attempt,"why":..,"at":epoch}` — a failed apply, retried.
-//! A key is terminal once any `done`/`drop`/`conflict` row names it; later rows for it are ignored
-//! (a retried call journals another `pending`, which the terminal row already answers). `drop` is
-//! gen5's boundary kept for the KNOWN-undelivered answer (codex 12-04 00:55Z): only a crash's
-//! unknown delivery replays.
-//!
 //! WHAT THE WIRE CARRIES. Everything [`Settlement`] needs to re-run once, minus what cannot cross a
 //! restart: `friction` (already committed with the answer) and `reads`' live taps (the ledger line
 //! needs only the kept facts and the cut flag, [`super::stopreads::ReadsRec::wire`]).
-//!
-//! BOUNDS. The journal is this engine's alone: [`compact`] rewrites it past
-//! `fleetd.effects_journal_retention_s` (floor [`RETRY_HORIZON_S`], gen3's window a retry of the
-//! call can still find its key in), keeping every open row and the terminal rows still inside the
-//! window. Every write is fail-open: a journal that cannot be written loses durability, never the
-//! answer — the in-memory staging still settles the call once, as before the port.
 
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -41,12 +18,10 @@ use super::{Settlement, EVENTS};
 use crate::effects::ValidatedEffect;
 use crate::Event;
 
-/// `fleetd.after_native_attempts`: failed applies of one journaled settlement before it is given up
-/// (`conflict`). gen3 recordfx.rs `ATTEMPTS_KEY`/`ATTEMPTS_DEFAULT`.
+/// `fleetd.after_native_attempts`: failed applies of one journaled settlement before it is given up (`conflict`).
 pub const ATTEMPTS_KEY: &str = "fleetd.after_native_attempts";
 const ATTEMPTS_DEFAULT: u64 = 5;
-/// `fleetd.after_native_whole`: the rollback switch — false stages and settles exactly as before the
-/// port (in-memory only, no journal, no replay). gen3 recordfx.rs `WHOLE_KEY`, on by default.
+/// `fleetd.after_native_whole`: the rollback switch — false stages and settles exactly as before the port (in-memory only, no journal, no replay).
 pub const WHOLE_KEY: &str = "fleetd.after_native_whole";
 /// `hooks.afterfx_compact_min_bytes`: minimum journal size and newly appended byte delta before
 /// routine compaction runs (default [`COMPACT_MIN_BYTES`] = 256 KiB).
@@ -66,12 +41,7 @@ pub const RETRY_BASE_BACKOFF_KEY: &str = "hooks.afterfx_retry_base_backoff_s";
 /// `hooks.afterfx_retry_max_backoff_s`: maximum exponential backoff in seconds between background
 /// retry scans for persistent failing rows (default [`RETRY_MAX_BACKOFF`] = 60 s).
 pub const RETRY_MAX_BACKOFF_KEY: &str = "hooks.afterfx_retry_max_backoff_s";
-/// The least retention honoured whatever `fleetd.effects_journal_retention_s` says: past every retry
-/// a call can still make of its own id (gen3 recordfx.rs `RETRY_HORIZON_S`).
 pub const RETRY_HORIZON_S: f64 = 600.0;
-/// Default for [`COMPACT_MIN_BYTES_KEY`]: a journal smaller than this is never compacted, and
-/// routine growth compaction waits until at least this many new bytes have accumulated since the
-/// last compaction (gen3 `COMPACT_MIN_BYTES`).
 pub const COMPACT_MIN_BYTES: u64 = 256 * 1024;
 /// Default for [`COMPACT_MIN_INTERVAL_KEY`]: minimum interval between routine growth-triggered
 /// compactions so steady append churn does not repeatedly rewrite retained terminal rows.
@@ -198,7 +168,6 @@ impl RetryBackoffPolicy {
     }
 }
 
-/// `<state>/.state/rulehost/after-effects.jsonl` under `state_root` (gen3 `recordfx::journal_path`).
 pub fn path(state_root: &Path) -> PathBuf {
     state_root.join(".state").join("rulehost").join("after-effects.jsonl")
 }
@@ -208,7 +177,6 @@ pub fn owns(settings: &BTreeMap<String, Value>) -> bool {
     settings.get(WHOLE_KEY).and_then(Value::as_bool).unwrap_or(true)
 }
 
-/// The apply cap ([`ATTEMPTS_KEY`], default [`ATTEMPTS_DEFAULT`], never under 1 — gen3's read).
 pub fn attempts_cap(settings: &BTreeMap<String, Value>) -> u64 {
     settings
         .get(ATTEMPTS_KEY)
@@ -217,8 +185,6 @@ pub fn attempts_cap(settings: &BTreeMap<String, Value>) -> u64 {
         .unwrap_or(ATTEMPTS_DEFAULT)
 }
 
-/// The retention a finished key stays journaled: `fleetd.effects_journal_retention_s`, never under
-/// [`RETRY_HORIZON_S`] (gen3 recordfx.rs `RETENTION_KEY`/`RETRY_HORIZON_S` read at each drain).
 pub fn retention_s(settings: &BTreeMap<String, Value>) -> f64 {
     settings
         .get(crate::effects::RETENTION_KEY)
@@ -567,8 +533,6 @@ pub fn mark_queued(
     append_row_queued_bytes(&path(state_root), &row, syncer)
 }
 
-/// Mark a failed apply `fail` at attempt `n`, repeating the settlement so the next drain's retry
-/// needs no earlier row (gen3: each journaled writer's batch answer rides its entries).
 pub fn fail(state_root: &Path, key: &str, token: &str, n: u64, why: &str, s: &Settlement) -> bool {
     let row = serde_json::json!({
         "op": "fail", "k": key, "t": token, "n": n, "why": why, "s": to_wire(s), "at": now(),
@@ -614,11 +578,8 @@ pub struct Scan {
     pub open: Vec<String>,
 }
 
-/// Fold the journal. `done`/`conflict` are final: every later row for the key is ignored (a retried
-/// call journals another `pending`, which the terminal row already answers). `drop` is weak: it
-/// settles only the delivery that failed, so a redelivered answer's `pending`/`fail` rows still
-/// count and a later `done`/`conflict` upgrades it — the codex 12-04 boundary kept for the
-/// KNOWN-undelivered answer alone.
+/// Fold the journal. `done`/`conflict` are final: every later row for the key is ignored (a retried call journals
+/// another `pending`, which the terminal row already answers).
 pub fn scan(state_root: &Path) -> Scan {
     let mut keys: BTreeMap<String, KeyState> = BTreeMap::new();
     let mut open: Vec<String> = Vec::new();
@@ -860,9 +821,6 @@ pub fn compact_with_stats(state_root: &Path, retain_s: f64, now: f64) -> Option<
     })
 }
 
-/// Rewrite the journal keeping, per key, its latest row when the key is still open or its terminal
-/// row is inside the retention window — the claims journal's compaction shape (gen3
-/// `Executor::compact`): in-flight intents and a bounded retry window, never history.
 pub fn compact(state_root: &Path, retain_s: f64, now: f64) -> bool {
     compact_with_stats(state_root, retain_s, now).is_some()
 }

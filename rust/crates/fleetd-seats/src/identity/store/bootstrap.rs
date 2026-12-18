@@ -1,17 +1,3 @@
-//! The store's two writes that run outside the operation log, before the front serves: the first administrator on a
-//! cold root (`Store.bootstrap`, `storage.py:757-805`; `Store.is_bootstrapped`, `:807-820`), and the import of
-//! gen3's identities export into a store that does not hold them yet ([`adopt`]).
-//!
-//! gen3 decides cold or warm by the store (`compose.py` `_identity`: `store.is_bootstrapped()`), never by a file: a
-//! cold root mints the admin key and bootstraps ONE human principal holding every capability, bound to that key under
-//! the label `admin`, in one transaction.
-//!
-//! [`adopt`] has no gen3 counterpart: gen3's store is the source and its export (`fleetd/rustkeys.py` `rows`) the copy a
-//! Rust front proved callers against. Gen5's front proves callers against this store, so an estate seeded from gen3
-//! (staging's `--seed gen5=gen3`, a cutover from a live gen3 home) brings gen3's standing identities in through the
-//! export: each row's own ids, its project and team, its session and incarnation, its key under its label and its
-//! grants, written once. A key the store already names, revoked or not, is never written again (one key names one
-//! identity, and a revoked key never comes back: `seatauth._enrol`'s `KEY_TAKEN`).
 
 use serde_json::Value;
 
@@ -21,7 +7,6 @@ use super::model;
 use super::open::Opened;
 use super::StoreError;
 
-/// Whether the store holds any session (`Store.is_bootstrapped`, `storage.py:807-820`): a warm root.
 pub fn is_bootstrapped<D: Driver>(store: &mut Opened<D>) -> Result<bool, StoreError> {
     Ok(store.driver.query_one("SELECT 1 FROM sessions LIMIT 1", &[])?.is_some())
 }
@@ -35,10 +20,7 @@ pub fn holds_key<D: Driver>(store: &mut Opened<D>, public_key_hex: &str) -> Resu
     Ok(found.is_some())
 }
 
-/// The first administrator (`Store.bootstrap` with `identity=(public, label)` and no project: a new team, project and
-/// repository, one seatless principal with an ACTIVE session, `capabilities` granted in that repository, and the key
-/// bound under `label`). The caller decides the root is cold, as gen3's compose does (`_identity`); gen3 refuses
-/// only once the store serves (`BOOTSTRAP_CLOSED`), which a front never asks after its start.
+/// The first administrator (`Store.bootstrap` with `identity=(public, label)` and no project: a new team, project and repository, one seatless principal with an ACTIVE session, `capabilities` granted in that repository, and the key bound under `label`).
 pub fn bootstrap<D: Driver>(
     store: &mut Opened<D>,
     capabilities: &[&str],
@@ -92,9 +74,6 @@ pub struct Adopted {
     pub refused: Vec<String>,
 }
 
-/// Write each export row the store does not hold yet, one transaction a row (`fleetd/rustkeys.py` FIELDS: the context
-/// gen3 proved for the key). A row that cannot be written (no key or principal, a label a live key in its project
-/// already reads, ids that clash with rows the store holds) is refused whole and named, never half written.
 pub fn adopt<D: Driver>(store: &mut Opened<D>, rows: &[Value]) -> Result<Adopted, StoreError> {
     let mut out = Adopted::default();
     for row in rows {
@@ -126,7 +105,6 @@ fn adopt_row(tx: &mut dyn Tx, row: &Value, ids: &[String]) -> Result<(), StoreEr
     let (repo, seat, incarnation) = (field("repo_id"), field("seat_id"), field("incarnation_id"));
     let text = |v: &str| Sql::Text(v.to_owned());
     let opt = |v: &Option<String>| v.clone().map_or(Sql::Null, Sql::Text);
-    // A row from before projects (gen3's bare list, a hand-written fixture) names none: it keeps one of its own.
     let project = field("project_id").unwrap_or_else(|| format!("project-of-{principal}"));
     // Scope-issued projects are never fed by a seed, even while active. On retirement, absent or
     // revoked keys cannot be replaced by a second credential producer after a restart.

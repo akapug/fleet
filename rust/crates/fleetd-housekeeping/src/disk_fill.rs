@@ -1,12 +1,5 @@
 //! What fills a disk, measured, so the trash reap's alarm bar is the room the disk's own fill needs, not a percent.
 //!
-//! THE CLASS (owner 12-08 20:54Z: "30% free on /work is fine, but why cant we shoot for a non-arbitary number that includes
-//! an understanding of what actually fills the drive?"). gen3's trash reap (fleetd/gctrash.py) armed its alarm on one
-//! percent, `trash.alarm_free_pct`, the same on a 1.8 TB disk that fills 40 GB a day and on one that never moves.
-//! gen3's fab node gc already sized its floor by what fills its disk (fabd d712cfa6ab: placement floor plus the bytes the
-//! running jobs still claim); this is the same rule for the hub's own disks, where no claim ledger exists, so the fill
-//! is read off the filesystem itself.
-//!
 //! THE READING. Each trash-reap pass the gc loop runs appends one sample (when, available bytes, size) of the filesystem
 //! holding each trash root to `disk-fill.json` in the trash reap's record dir (`trash.manifest_dir`, beside its pass
 //! manifests; default `<global>/.state/trash-reap/`), keyed by the root, keeping the samples inside
@@ -132,7 +125,7 @@ mod tests {
 
     impl Scratch {
         fn new(tag: &str) -> Scratch {
-            let p = std::env::temp_dir().join(format!("gen5-diskfill-unit-{tag}-{}", std::process::id()));
+            let p = std::env::temp_dir().join(format!("current-diskfill-unit-{tag}-{}", std::process::id()));
             let _ = fs::remove_dir_all(&p);
             fs::create_dir_all(&p).unwrap();
             Scratch(p)

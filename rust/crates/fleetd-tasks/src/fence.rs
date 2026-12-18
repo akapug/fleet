@@ -1,17 +1,3 @@
-//! gen3's follow fence (fleetd/follow.py a8e73dcfbc, \`Follow.custody_path\` :702): \`<ledger>.custody.json\` beside the task
-//! record, the cursor every append moves and every read proves. It names the record's file identity, the byte offset the
-//! last fenced append ended at and the sha256 of every byte before it; an append first writes a \`pending\` intent holding
-//! the line it is about to add (\`_append_rows_unlocked\` :1121-1162), then the \`committed\` cursor past it. A reader that
-//! finds the record longer than the fence, replaced, rewritten or mid-intent refuses every call (\`_state_locked\` :975-1017)
-//! until an operator restores the bytes and reconciles the cursor.
-//!
-//! The file contract is gen3's byte for byte, because the two releases share it across a cutover and its rollback: the
-//! same name, the same fields in the same order, \`json.dumps(doc, ensure_ascii=False)\` and a newline, replaced atomically,
-//! private (0600), the file and its directory synced. The cursor token a refusal names is gen3's \`_custody_token\`: the
-//! sha256 of \`json.dumps(doc, sort_keys=True, ensure_ascii=False)\` over the doc as read, unknown fields included.
-//!
-//! This is not \`custody.json\` (crate::actuator, \`custody.store_file\`): that is gen3's custody.sqlite lease store ported to
-//! a file, a different contract gen3 keeps beside this one.
 
 use fleetd_infra::crypto::{sha256_hex, Sha256Running};
 use fleetd_infra::fs::{open_no_follow, replace_atomic, ReplaceOptions};
@@ -23,10 +9,8 @@ use std::io::Read;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
-/// gen3 ledgerfile.MAX_EVENT_BYTES: a pending line is at most one event, the fence file at most three.
 pub const MAX_EVENT_BYTES: u64 = 64 * 1024;
 
-/// gen3 foldcheckpoint.identity: [st_dev, st_ino, st_size, st_mtime_ns, st_ctime_ns].
 pub fn identity(m: &Metadata) -> [i64; 5] {
     [
         m.dev() as i64,
@@ -37,7 +21,6 @@ pub fn identity(m: &Metadata) -> [i64; 5] {
     ]
 }
 
-/// gen3 foldcheckpoint.cursor with its sha256: the ledger as folded to \`offset\`.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Point {
     pub path: String,
@@ -47,7 +30,6 @@ pub struct Point {
 }
 
 impl Point {
-    /// Its keys in gen3's order (\`cursor\` builds path, identity, offset, then sha256).
     fn py(&self) -> PyJson {
         PyJson::obj([
             ("path", PyJson::str(&self.path)),
@@ -57,7 +39,6 @@ impl Point {
         ])
     }
 
-    /// gen3 \`_custody_read\`'s check of one point (follow.py:858-865), or why it is no cursor.
     fn read(doc: &Value, name: &str, ledger: &str) -> Result<Point, String> {
         let p = doc.get(name).ok_or_else(|| format!("'{name}'"))?;
         let unknown = || "unknown retained cursor".to_string();
@@ -89,7 +70,6 @@ pub struct Doc {
 }
 
 impl Doc {
-    /// gen3 \`_custody_token\`: sha256 of \`json.dumps(doc, sort_keys=True, ensure_ascii=False)\`.
     pub fn token(&self) -> String {
         sha256_hex(dumps_spaced_utf8(&sorted(&self.raw)).as_bytes())
     }
@@ -108,7 +88,6 @@ fn sorted(v: &Value) -> PyJson {
     }
 }
 
-/// gen3's pending intent (follow.py:1150): v, state, before, after, line.
 pub fn pending(before: &Point, after: &Point, line: &str) -> PyJson {
     PyJson::obj([
         ("v", PyJson::int(1)),
@@ -119,12 +98,10 @@ pub fn pending(before: &Point, after: &Point, line: &str) -> PyJson {
     ])
 }
 
-/// gen3's committed cursor (follow.py:1159): v, state, after.
 pub fn committed(after: &Point) -> PyJson {
     PyJson::obj([("v", PyJson::int(1)), ("state", PyJson::str("committed")), ("after", after.py())])
 }
 
-/// The fence beside one ledger, read by file identity as gen3 keeps it (\`custody_seen\`, \`custody_key\`, \`custody\`).
 pub struct Fence {
     path: PathBuf,
     ledger: String,
@@ -145,7 +122,6 @@ impl Fence {
         &self.ledger
     }
 
-    /// gen3 \`_custody_read\` (follow.py:834-876): the fence, None when there is none and never was, or the refusal.
     pub fn read(&mut self) -> Result<Option<Doc>, String> {
         let key = match std::fs::symlink_metadata(&self.path) {
             Ok(m) => identity(&m),
@@ -187,7 +163,6 @@ impl Fence {
         self.judge(&raw).map_err(|why| format!("native custody cursor UNKNOWN: {why}"))
     }
 
-    /// The doc's checks (follow.py:852-868).
     fn judge(&self, raw: &[u8]) -> Result<Doc, String> {
         let doc: Value = serde_json::from_slice(raw).map_err(|e| e.to_string())?;
         let state = doc.get("state").and_then(Value::as_str);
@@ -215,8 +190,6 @@ impl Fence {
         Ok(Doc { pending, after, raw: doc })
     }
 
-    /// gen3 \`_custody_save\` (follow.py:878-889): refused through a link; replaced atomically, private, the file and its
-    /// directory synced; then read back.
     pub fn save(&mut self, doc: &PyJson) -> Result<Doc, String> {
         if std::fs::symlink_metadata(&self.path).is_ok_and(|m| m.file_type().is_symlink()) {
             return Err("native custody cursor is linked".into());
@@ -241,11 +214,8 @@ pub fn past(before: &Point, digest: &Sha256Running, line: &[u8]) -> Point {
 mod tests {
     use super::*;
 
-    /// gen3's bytes and token for one pending intent, computed by gen3's own spelling:
-    /// python3 -c 'json.dumps(p, ensure_ascii=False)' and hashlib.sha256(json.dumps(p, sort_keys=True,
-    /// ensure_ascii=False).encode()).hexdigest() over this doc (a line with a non-ASCII letter, quotes and a backslash).
     #[test]
-    fn the_file_and_its_token_are_gen3s_bytes() {
+    fn the_file_and_its_token_are_priors_bytes() {
         let before = Point {
             path: "/s/_global/follow.jsonl".into(),
             identity: [2049, 131, 10, 1700000000000000000, 1700000000000000001],

@@ -1,0 +1,381 @@
+A full fabd is no answer to a follow on the wait mux (the kept client's half of go/fabclient's same change): fabd
+refuses the job.wait.mux opener BACKPRESSURE stream.max_connections when its wait pool is full (AdmissionSlot.park) and a
+member wait stream.max_connections_per_principal at the principal's count, and 470's followAnswered returned either as
+fabd's answer, though connectionsFull says a follow retries these safe reads within its patience, as it already did a full
+hello. 12-18 00:30Z, after a fabd restart: three follows printed "fab: REFUSED BACKPRESSURE: stream.max_connections" and
+exited while their jobs ran on to SUCCEEDED. Submits stay answers. KEPT_CLIENT_TEST runs the guard (TestWaitMux*).
+The same widening for the 0 s drop: a channel on a standing shared master that ends before fabd's hello, ssh silent at rc
+255 (the door's sshd refusing a session on a master at MaxSessions 64, "no more sessions" in its sshd.log at 01:19Z),
+sent nothing: a SafeReads op asks again on a connection of its own, leaving the master to its other channels, and a write
+stays one call whose error says nothing was sent (TestSharedChannelEndedBeforeHello).
+It takes over 680-follow_full_wait_mux's opener branch (negotiateWait returned a full opener bare): followAnswered is the
+one place a full refusal, from the opener or a member wait, reads as no answer; 680's test still guards the opener
+(its comment still calls a full member wait an answer: that file's name trips product-names in a new patch, so it is left).
+Last (after 680): its diff is cut over the whole overlay, so it sits after every patch.
+
+diff --git a/internal/fabd/fabd.go b/internal/fabd/fabd.go
+index ac21095..d5a2df0 100644
+--- a/internal/fabd/fabd.go
++++ b/internal/fabd/fabd.go
+@@ -91,6 +91,11 @@ type Unreachable struct {
+ 	Draining  bool
+ 	DrainWait time.Duration
+ 	Closed    bool
++	// SharedEnd marks a channel on a standing shared master that ended before fabd's hello, ssh saying nothing: the
++	// door's sshd refused the session (a master at its MaxSessions, sshd.log "no more sessions") or the master's
++	// connection dropped. It is Unsent too. A read asks again on a connection of its own (onUsableMaster); a write stays
++	// one call and says nothing was sent.
++	SharedEnd bool
+ }
+ 
+ func (e *Unreachable) Error() string { return e.Msg }
+@@ -299,7 +304,7 @@ func dialContext(ctx context.Context, b *Binding, request proto.Request, streamP
+ 		timeout = callTimeout
+ 	}
+ 	once := func() (map[string]any, error) {
+-		return routeCall(b, func(one *Binding) (map[string]any, error) {
++		return routeCall(b, request.Op, func(one *Binding) (map[string]any, error) {
+ 			c, err := openCall(ctx, one, request.Op, timeout)
+ 			if err != nil {
+ 				return nil, err
+@@ -424,20 +429,49 @@ func (e *silentMaster) Error() string {
+ 
+ // routeCall shares host selection and stale-master recovery between ordinary
+ // calls and wait-stream negotiation. Only a missed hello can drop a master.
+-func routeCall[T any](b *Binding, once func(*Binding) (T, error)) (T, error) {
++func routeCall[T any](b *Binding, op string, once func(*Binding) (T, error)) (T, error) {
+ 	if b.Gateway != nil && len(b.Gateway.Hosts) > 1 {
+ 		return callHosts(b, func(one *Binding) (T, error) {
+-			return onUsableMaster(one, once)
++			return onUsableMaster(one, op, once)
+ 		})
+ 	}
+-	return onUsableMaster(b, once)
++	return onUsableMaster(b, op, once)
+ }
+ 
+-func onUsableMaster[T any](b *Binding, once func(*Binding) (T, error)) (T, error) {
++// SafeReads are the ops that change nothing at fabd, so asking again is always safe: a read whose channel on a shared
++// master ended before fabd's hello (SharedEnd) asks again at once on a connection of its own. 12-18 01:19Z: with fabd
++// steady, a full master's channels ended at 0 s ("no more sessions" at the door's sshd, MaxSessions 64) and failed
++// node.sleep, admin.node.hold and a job list that a retry seconds later served. Writes stay one call.
++var SafeReads = map[string]bool{
++	"job.get": true, "job.list": true, "job.wait": true, waitMuxOp: true, "job.log": true, "job.top": true,
++	"capacity.read": true, "status.read": true, "node.list": true, "node.holds": true, "project.list": true, "whoami": true,
++}
++
++// sharedEnd marks a no-answer on a channel of a standing shared master (standing) that ended before fabd's hello.
++func sharedEnd(standing bool, err error) error {
++	var un *Unreachable
++	if standing && errors.As(err, &un) && !un.Closed {
++		un.SharedEnd = true
++		un.Msg += "; it ended before fabd's hello, so nothing was sent (a door sshd at MaxSessions refuses a shared connection's new channel so)"
++	}
++	return err
++}
++
++func onUsableMaster[T any](b *Binding, op string, once func(*Binding) (T, error)) (T, error) {
+ 	reply, err := once(b)
+ 	var silent *silentMaster
+ 	if !errors.As(err, &silent) {
+-		return reply, err
++		var un *Unreachable
++		if !errors.As(err, &un) || !un.SharedEnd || !SafeReads[op] {
++			return reply, err
++		}
++		// The master still carries its other channels: leave it standing and read on a connection of this call's own.
++		errLine("%s; %s is a read, so it asks again on a connection of its own", un.Msg, op)
++		door := *b.Gateway
++		door.NoMux = true
++		fresh := *b
++		fresh.Gateway = &door
++		return once(&fresh)
+ 	}
+ 	dropMaster(silent.path)
+ 	door := *b.Gateway
+@@ -540,7 +574,7 @@ func openCall(ctx context.Context, b *Binding, op string, timeout time.Duration)
+ 		if silent(err) {
+ 			return nil, &silentMaster{path: shared, after: int64(answerIn / time.Second)}
+ 		}
+-		return nil, closedDoor(gw, unsent(callFailure(gw, op, err)))
++		return nil, sharedEnd(answerIn > 0, closedDoor(gw, unsent(callFailure(gw, op, err))))
+ 	}
+ 	ack, err := readDoc(greet)
+ 	if err != nil {
+@@ -550,7 +584,7 @@ func openCall(ctx context.Context, b *Binding, op string, timeout time.Duration)
+ 		if silent(err) {
+ 			return nil, &silentMaster{path: shared, after: int64(answerIn / time.Second)}
+ 		}
+-		return nil, closedDoor(gw, unsent(callFailure(gw, op, err)))
++		return nil, sharedEnd(answerIn > 0, closedDoor(gw, unsent(callFailure(gw, op, err))))
+ 	}
+ 	if !replyOK(ack) {
+ 		refused := refusedFrom(ack)
+@@ -781,7 +815,10 @@ func followAnswered(ctx context.Context, b *Binding, request proto.Request, once
+ 		}
+ 		var answer waitMuxAnswer
+ 		if errors.As(err, &answer) {
+-			return nil, answer.Refused
++			if connectionsFull(answer.Refused) == nil {
++				return nil, answer.Refused // a stream's refusal is fabd's answer, never a no-answer to dial through
++			}
++			err = answer.Refused // fabd full at the opener or a member wait: admitted nothing, so no answer, as below
+ 		}
+ 		var un *Unreachable
+ 		if full := connectionsFull(err); full != nil {
+diff --git a/internal/fabd/follower_gateway_test.go b/internal/fabd/follower_gateway_test.go
+index 710a52f..82737b0 100644
+--- a/internal/fabd/follower_gateway_test.go
++++ b/internal/fabd/follower_gateway_test.go
+@@ -8,6 +8,8 @@ import (
+ 	"net"
+ 	"os"
+ 	"path/filepath"
++	"strconv"
++	"strings"
+ 	"sync"
+ 	"sync/atomic"
+ 	"testing"
+@@ -346,7 +348,8 @@ func TestWaitMuxLateMemberCancelAndReconnect(t *testing.T) {
+ 				return
+ 			}
+ 			if doc, ok := read("wait", later, 22); ok {
+-				proto.WriteFrame(conn, map[string]any{"ok": false, "id": doc["id"], "error": "BACKPRESSURE", "detail": "stream.max_connections"})
++				// A correlated refusal is fabd's answer; a full one is no answer (TestWaitMuxFollowRidesThroughAFullFabd).
++				proto.WriteFrame(conn, map[string]any{"ok": false, "id": doc["id"], "error": "DENIED", "detail": "job is not visible"})
+ 			}
+ 		default:
+ 			t.Errorf("unexpected session %d", session)
+@@ -390,7 +393,7 @@ func TestWaitMuxLateMemberCancelAndReconnect(t *testing.T) {
+ 	check(21)
+ 	_, err := CallFollowingContext(ctx, b, fixtureWait(later, 22))
+ 	var refused *Refused
+-	if !errors.As(err, &refused) || refused.Code != "BACKPRESSURE" || refused.Detail != "stream.max_connections" || NumInt(refused.Reply["id"]) != 2 {
++	if !errors.As(err, &refused) || refused.Code != "DENIED" || refused.Detail != "job is not visible" || NumInt(refused.Reply["id"]) != 2 {
+ 		t.Fatalf("expected exact correlated refusal, not another negotiation: %v", err)
+ 	}
+ 	if got := bridges.Load(); got != 2 {
+@@ -539,3 +542,171 @@ func fixtureWait(job string, seen int64) proto.Request {
+ 		"project": "proj", "job": job, "seen_revision": seen, "timeout_ms": waitTimeoutMS,
+ 	}}
+ }
++
++// TestWaitMuxFollowRidesThroughAFullFabd: a follow's job.wait on the wait mux reads fabd refusing it as full
++// (connectionsFull) as no answer, as CallFollowing's legacy read does, and asks again within client.follow_patience_s,
++// whether the refusal answers the hello or a member wait (the per-principal count); the job.wait.mux opener's (fabd's
++// wait pool full: AdmissionSlot.park) is TestWaitMuxFullRefusalIsNoAnswer's. 12-18 00:30Z: after a fabd restart, three
++// follows printed "fab: REFUSED BACKPRESSURE: stream.max_connections" and exited while their jobs ran on to SUCCEEDED;
++// one was a land driver gate (exit 2, six tips split).
++func TestWaitMuxFollowRidesThroughAFullFabd(t *testing.T) {
++	full := map[string]any{"ok": false, "error": "BACKPRESSURE", "detail": "stream.max_connections"}
++	principalFull := map[string]any{"ok": false, "error": "BACKPRESSURE",
++		"detail": "stream.max_connections_per_principal: principal=fab held=64 limit=64 job=job_aaaaaaaaaaaaaaaaaaaaaaaa"}
++	answerWait := func(t *testing.T, conn net.Conn, reply func(id any) map[string]any) bool {
++		var doc map[string]any
++		if err := proto.ReadFrame(conn, &doc); err != nil || doc["op"] != "wait" || NumInt(doc["seen_revision"]) != 10 {
++			t.Errorf("expected the member wait, got %v (%v)", doc, err)
++			return false
++		}
++		return proto.WriteFrame(conn, reply(doc["id"])) == nil
++	}
++	answer := func(id any) map[string]any {
++		return okReply(map[string]any{"id": id, "job": map[string]any{"revision": 11}})
++	}
++	for _, tc := range []struct {
++		name    string
++		bridges int32
++		serve   func(t *testing.T, conn net.Conn, session int32)
++	}{
++		{"hello", 3, func(t *testing.T, conn net.Conn, session int32) {
++			if session <= 2 {
++				followerHello(t, conn, full)
++				return
++			}
++			if openFollowerFixture(t, conn) {
++				answerWait(t, conn, answer)
++			}
++		}},
++		{"member", 1, func(t *testing.T, conn net.Conn, session int32) {
++			if !openFollowerFixture(t, conn) {
++				return
++			}
++			for _, refusal := range []map[string]any{full, principalFull} {
++				if !answerWait(t, conn, func(id any) map[string]any { return mergeID(refusal, id) }) {
++					return
++				}
++			}
++			answerWait(t, conn, answer)
++			var more map[string]any
++			proto.ReadFrame(conn, &more) // hold the stream until the client closes it
++		}},
++	} {
++		t.Run(tc.name, func(t *testing.T) {
++			b := newFakeDoor(t, nil).binding
++			if err := b.EnableWaitMux("proj"); err != nil {
++				t.Fatal(err)
++			}
++			deadline := time.Now().Add(8 * time.Second)
++			var bridges, sessions atomic.Int32
++			stop := serveFollowerPeer(t, deadline, &bridges, func(conn net.Conn, done <-chan struct{}) {
++				tc.serve(t, conn, sessions.Add(1))
++			})
++			t.Cleanup(stop)
++			t.Cleanup(b.CloseWaitMux)
++			ctx, cancel := context.WithDeadline(context.Background(), deadline)
++			defer cancel()
++			doc, err := CallFollowingContext(ctx, b, fixtureWait("job_aaaaaaaaaaaaaaaaaaaaaaaa", 10))
++			job, _ := doc["job"].(map[string]any)
++			if err != nil || NumInt(job["revision"]) != 11 {
++				t.Fatalf("a full fabd is no answer to a follow: want the answer after two full refusals, got %v (%v)", doc, err)
++			}
++			if got := bridges.Load(); got != tc.bridges {
++				t.Fatalf("expected %d door bridges, got %d", tc.bridges, got)
++			}
++		})
++	}
++}
++
++// TestWaitMuxScopeLeavesAFullSubmitAnAnswer: the scope's follow retry is for reads; a submit on the same scoped binding
++// that fabd refuses as full comes back as that refusal from one call (CallRetrying's own bounded backoff is the submit's).
++func TestWaitMuxScopeLeavesAFullSubmitAnAnswer(t *testing.T) {
++	b := newFakeDoor(t, nil).binding
++	if err := b.EnableWaitMux("proj"); err != nil {
++		t.Fatal(err)
++	}
++	deadline := time.Now().Add(6 * time.Second)
++	var bridges atomic.Int32
++	stop := serveFollowerPeer(t, deadline, &bridges, func(conn net.Conn, done <-chan struct{}) {
++		followerHello(t, conn, map[string]any{"ok": false, "error": "BACKPRESSURE", "detail": "stream.max_connections"})
++	})
++	t.Cleanup(stop)
++	t.Cleanup(b.CloseWaitMux)
++	_, err := callAnswered(b, proto.Request{Op: "job.submit", Fields: map[string]any{"project": "proj"}}, "")
++	if full := connectionsFull(err); full == nil {
++		t.Fatalf("a full submit must stay fabd's answer, got %v", err)
++	}
++	if got := bridges.Load(); got != 1 {
++		t.Fatalf("a refused submit is one call, got %d door bridges", got)
++	}
++}
++
++func mergeID(doc map[string]any, id any) map[string]any {
++	out := map[string]any{"id": id}
++	for k, v := range doc {
++		out[k] = v
++	}
++	return out
++}
++
++// fakeSharedRefused: FAKE_SSH_REFUSE_SHARED names a file holding how many more channels on a standing master the door
++// refuses, as an sshd at MaxSessions does ("no more sessions"); each refusal takes one.
++func fakeSharedRefused() bool {
++	path := os.Getenv("FAKE_SSH_REFUSE_SHARED")
++	if path == "" {
++		return false
++	}
++	data, err := os.ReadFile(path)
++	left, _ := strconv.Atoi(strings.TrimSpace(string(data)))
++	if err != nil || left <= 0 {
++		return false
++	}
++	return os.WriteFile(path, []byte(strconv.Itoa(left-1)), 0o600) == nil
++}
++
++// TestSharedChannelEndedBeforeHello: a channel on a standing shared master that ends before fabd's hello, ssh saying
++// nothing, sent nothing. A read asks again at once on a connection of its own, leaving the master to its other channels;
++// a write stays one call, and its error says nothing was sent. 12-18 01:19Z: with fabd steady, the door's sshd refused
++// new channels on full masters ("no more sessions", MaxSessions 64), and node.sleep, admin.node.hold and a job list
++// failed "ended (rc 255) 0s into the call on a shared connection" where a retry seconds later worked.
++func TestSharedChannelEndedBeforeHello(t *testing.T) {
++	door := newFakeDoor(t, nil)
++	b := door.binding
++	var bridges atomic.Int32
++	stop := serveFollowerPeer(t, time.Now().Add(8*time.Second), &bridges, func(conn net.Conn, done <-chan struct{}) {
++		if !followerHello(t, conn, okReply(nil)) {
++			return
++		}
++		var request map[string]any
++		if proto.ReadFrame(conn, &request) == nil {
++			proto.WriteFrame(conn, okReply(map[string]any{"said": request["op"]}))
++		}
++	})
++	t.Cleanup(stop)
++	if _, err := Call(b, proto.Request{Op: "ping"}, "", 5*time.Second); err != nil {
++		t.Fatalf("warm the shared master: %v", err)
++	}
++	refuse := filepath.Join(t.TempDir(), "refuse")
++	t.Setenv("FAKE_SSH_REFUSE_SHARED", refuse)
++	if err := os.WriteFile(refuse, []byte("1"), 0o600); err != nil {
++		t.Fatal(err)
++	}
++	reply, err := Call(b, proto.Request{Op: "job.list", Fields: map[string]any{"project": "proj"}}, "", 5*time.Second)
++	if err != nil || reply["said"] != "job.list" {
++		t.Fatalf("a read whose shared channel ended before hello must ask again on its own connection: %v (%v)", reply, err)
++	}
++	if err := os.WriteFile(refuse, []byte("1"), 0o600); err != nil {
++		t.Fatal(err)
++	}
++	_, err = Call(b, proto.Request{Op: "admin.node.hold", Fields: map[string]any{"node": "n1"}}, "", 5*time.Second)
++	var un *Unreachable
++	if !errors.As(err, &un) || !un.Unsent || !un.SharedEnd || !strings.Contains(un.Msg, "nothing was sent") {
++		t.Fatalf("a write whose shared channel ended before hello is one call that says nothing was sent, got %v", err)
++	}
++	if got := bridges.Load(); got != 2 {
++		t.Fatalf("want the warm ping and the read's own connection at fabd, got %d", got)
++	}
++	if own := door.lines(t, "dial"); len(own) != 4 {
++		t.Fatalf("want 4 ssh starts (warm, refused read, its own connection, refused write), got %d: %v", len(own), own)
++	}
++}
+diff --git a/internal/fabd/gateway_test.go b/internal/fabd/gateway_test.go
+index e737183..f2bb0bf 100644
+--- a/internal/fabd/gateway_test.go
++++ b/internal/fabd/gateway_test.go
+@@ -94,6 +94,9 @@ func fakeSSH(args []string) int {
+ 				time.Sleep(time.Hour) // the master's peer is gone: nothing ever answers
+ 				return 255
+ 			}
++			if fakeSharedRefused() {
++				return 255 // a channel the door's sshd refused on a full master: ssh exits 255 at once and says nothing
++			}
+ 		} else if err := os.WriteFile(path, []byte("live "+route), 0o600); err != nil {
+ 			fmt.Fprintln(os.Stderr, "fake ssh:", err)
+ 			return 255
+diff --git a/internal/fabd/waitmux.go b/internal/fabd/waitmux.go
+index 91a9587..e74d170 100644
+--- a/internal/fabd/waitmux.go
++++ b/internal/fabd/waitmux.go
+@@ -28,6 +28,10 @@ const waitMuxOp = "job.wait.mux"
+ 
+ // A post-hello wire refusal is an answer, not connection admission. In
+ // particular it cannot trigger another negotiation that might select legacy.
++// The one exception is fabd refusing the read as full (connectionsFull: its
++// wait pool at the opener, the principal's count at a member wait), which
++// admitted nothing: followAnswered reads it as no answer within
++// client.follow_patience_s, as it does a full hello, and asks again.
+ type waitMuxAnswer struct{ *Refused }
+ 
+ // EnableWaitMux opts a gateway Binding into one read-only wait stream for
+@@ -182,7 +186,7 @@ func (m *waitMuxBinding) acquire(ctx context.Context) (*waitMuxStream, *callConn
+ 		}
+ 	}
+ 	negotiated, err := throughDrain(ctx, m.binding.Gateway, waitMuxOp, func() (*waitNegotiation, error) {
+-		return routeCall(&m.binding, func(one *Binding) (*waitNegotiation, error) {
++		return routeCall(&m.binding, waitMuxOp, func(one *Binding) (*waitNegotiation, error) {
+ 			return negotiateWait(ctx, one, m.need)
+ 		})
+ 	})
+@@ -248,12 +252,7 @@ func negotiateWait(ctx context.Context, b *Binding, need string) (*waitNegotiati
+ 	var unchanged *Unchanged
+ 	switch {
+ 	case errors.As(err, &refused):
+-		if connectionsFull(refused) != nil {
+-			// fabd's wait pool is full (it could not park this stream's connection): connection admission, as a full
+-			// hello is, so a follow asks again within its patience (followAnswered). Nothing was waited on yet.
+-			return nil, refused
+-		}
+-		return nil, waitMuxAnswer{refused}
++		return nil, waitMuxAnswer{refused} // a full one (fabd's wait pool) is no answer yet: followAnswered asks again
+ 	case errors.As(err, &unchanged):
+ 		return nil, waitMuxProtocol("unexpected unchanged opener reply")
+ 	case err != nil:

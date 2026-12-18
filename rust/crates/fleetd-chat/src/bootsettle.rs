@@ -1,9 +1,3 @@
-//! After-boot digest of asks a restored seat may never have been handed (gen3 fleetd/chatread/bootsettle.py
-//! `unread_asks` + the digest cap). A reboot wipes every seat's read position; restore puts rows back above one
-//! marker per room, and a seat that comes back mints its position at the room's start. Nothing survives to say a row
-//! was delivered, so the rows above the marker that ask the seat an ACT are re-told ONCE, in ONE digest row per seat,
-//! keyed so a second pass writes none — never one wake each (gen3: 338 positions in 30 rooms handed weeks-old rows).
-//!
 //! This module is the SELECTION half: given each room's rows above its marker, the seats, and the seat's own last row,
 //! it returns the asks per seat, and [`digest_line`] names at most `chat.boot_digest_rows` of them, newest first, the
 //! rest counted. The window is `chat.boot_digest_window_s` before a room's newest row; a row at or before the seat's
@@ -40,7 +34,6 @@ impl DigestSettings {
     }
 }
 
-/// One ask a seat may not have been handed: gen3's `(ts, room, id, from)`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Ask {
     pub ts: String,
@@ -52,11 +45,6 @@ pub struct Ask {
 /// One restored room and its rows above the marker, each with its epoch (`None` for an unparseable ts).
 pub type RoomRows = Vec<(String, Vec<(Option<i64>, Row)>)>;
 
-/// gen3 `bootsettle.unread_asks` selection: `{seat: [asks]}` newest first (by parsed epoch, descending).
-///
-/// `rooms` is each restored room and its rows ABOVE the marker with their epoch (`None` for an unparseable ts).
-/// `last_row_ts` is, per seat, the newest row it posted above any marker (its own hooks ran on that row and after).
-/// `acked` gives the ids a seat has acked in a room (gen3 `delivery.recorded`).
 pub fn unread_asks(
     settings: &Settings,
     rooms: &RoomRows,
@@ -95,7 +83,6 @@ pub fn unread_asks(
                 if acked.contains(id) {
                     continue;
                 }
-                // gen3 pops `restored` before the test: the digest is about a restored row, so it is judged as live.
                 let mut live = row.clone();
                 live.remove("restored");
                 if deliverable(settings, &live, seat, room, scope, false, true)
@@ -129,8 +116,7 @@ pub fn unread_asks(
         .collect()
 }
 
-/// The digest row's naming: at most `cap` asks, newest first, the rest counted as `and N more`. `cap` is
-/// `chat.boot_digest_rows` (gen3 `cap = int(setting(ROWS_KEY))`, bootsettle.py:418).
+/// The digest row's naming: at most `cap` asks, newest first, the rest counted as `and N more`.
 pub fn digest_line(asks: &[Ask], cap: i64) -> String {
     let cap = cap.max(0) as usize;
     let named: Vec<String> =
@@ -272,8 +258,6 @@ fn discover_seats(
     seats
 }
 
-/// gen3 `bootsettle.unread_asks` lines 202-212: each seat's newest posted row timestamp above any
-/// room's restore marker (matching canonical name and live rename aliases).
 fn last_post_ts(
     rooms: &RoomRows,
     seats: &[String],
@@ -308,10 +292,6 @@ fn last_post_ts(
     last
 }
 
-/// `fleet chat restore-journal --positions`: after a reboot, one line per seat that may hold asks it was never
-/// handed (gen3 `fleet chat restore-journal --positions`, bootsettle.settle). This serves the DIGEST half; the
-/// position moving and `--apply` are gen3's other half and are not here, so only `--positions` is accepted.
-///
 /// The production caller the reach check needs: front -> duty 9 `chat restore-journal` -> this.
 pub fn serve_restore_journal(store: &ChatStore, args: &[String]) -> CliAnswer {
     const USAGE: &str = "usage: fleet chat restore-journal --positions  (dry run: one line per seat with asks a \
@@ -349,7 +329,6 @@ reboot may have hidden; moving positions and --apply are not served here yet)";
 
     let d = DigestSettings::of(store);
     let settings = store.settings();
-    // gen3 bootsettle.py:398 (`paths.rooms("room")`): DM lanes are never put back from the journal and hold no marker.
     let rooms = match crate::readop::rooms(store, false) {
         Ok(r) => r,
         Err(e) => {

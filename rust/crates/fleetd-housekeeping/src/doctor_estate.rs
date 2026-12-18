@@ -1,5 +1,3 @@
-//! Read-only estate half of `fleet doctor` (exact port of Gen3 `doctor_estate.rs`):
-//! all 13 estate checks, zero `'checked'` stubs.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File, OpenOptions};
@@ -19,26 +17,19 @@ const MIB: u64 = 1 << 20;
 /// which the seat-exemption review (`fleetd_seats::exemptions`) reads too.
 pub use fleetd_infra::unit_census::{user_units, Units, LIVE_UNIT};
 
-/// What the estate checks read (gen3 doctor.py `Inputs` and `Estate`'s bindings), each bound to the reader gen3 uses.
 #[derive(Debug, Clone)]
 pub struct EstateContext {
-    /// The fleet's global dir (gen3 `home.global_dir`): the registry, the artifacts root, the pause registry.
     pub fleet_global: PathBuf,
-    /// The front's state root (gen3 `home.state_root`): the unanswered-hook log and the relevance ledgers.
     pub estate_dir: PathBuf,
-    /// The release tree this fleetd runs from (gen3 `TREE`): the shipped launcher shim and the release folder name.
     pub release_root: Option<PathBuf>,
     pub bin_dir: Option<PathBuf>,
-    /// Duty 9's chat dir: the RAM roster `<chat>/.roster.json` (gen3 chatread/roster.py `roster_path`).
     pub chat_dir: Option<PathBuf>,
-    /// `<state root>/<chat.durable_dir>` (gen3 roster.py `durable_path`).
     pub durable_dir: PathBuf,
     pub artifacts_dir: Option<PathBuf>,
     pub mounts_path: PathBuf,
     /// Duty 5's `fleet q sources` lines, when the kernel is bound in this process.
     pub sources_lines: Option<Vec<String>>,
     pub units: Units,
-    /// `<global>/.state/<pause.registry_file>` (gen3 pauseops.py `path`).
     pub pause_registry: PathBuf,
     pub unanswered_window_s: f64,
     pub unanswered_tail_bytes: u64,
@@ -47,8 +38,6 @@ pub struct EstateContext {
 }
 
 impl EstateContext {
-    /// The estate as this front reads it: the settings name the durable roster dir, the artifact root and the pause file;
-    /// the unit census is one `systemctl --user list-units` (gen3 `user_units`); the release tree is the running binary's.
     pub fn new(fleet_global: &Path, state_root: &Path, chat_dir: &Path, settings: &crate::settings::Settings) -> Self {
         let bin_dir = std::env::var_os("HOME")
             .filter(|v| !v.is_empty())
@@ -74,15 +63,12 @@ impl EstateContext {
     }
 }
 
-/// The release tree this fleetd runs from: the folder holding the running binary's `bin/` (gen3 `TREE`, the code root).
-fn release_tree() -> Option<PathBuf> {
+pub(crate) fn release_tree() -> Option<PathBuf> {
     let exe = std::env::current_exe().ok()?;
     let dir = exe.parent()?;
     Some(if dir.file_name().is_some_and(|n| n == "bin") { dir.parent()?.to_path_buf() } else { dir.to_path_buf() })
 }
 
-/// gen3 pauseops.py `read` reduced to what the estate asks: the open pause keys (due still ahead), or None when the
-/// registry is there and does not read. An absent registry is a home that never paused anything.
 fn paused(path: &Path, now_s: f64) -> Option<BTreeSet<String>> {
     let raw = match open_regular(path).and_then(|f| read_bounded(f, 4 * MIB)) {
         Ok(raw) => raw,
@@ -115,13 +101,11 @@ fn paused(path: &Path, now_s: f64) -> Option<BTreeSet<String>> {
     Some(open.into_iter().filter(|(_, due)| *due > now_s).map(|(k, _)| k).collect())
 }
 
-/// gen3 pauseops.py `_key`: `fab-autoland` and `fab-autoland.timer` name one item.
 fn pause_key(item: &str) -> String {
     let item = item.trim();
     item.strip_suffix(".timer").unwrap_or(item).to_string()
 }
 
-/// A JSON document under the release tree (gen3 `Estate._json`), or {} when there is none to read.
 fn release_json(release: Option<&Path>, parts: &[&str]) -> Map<String, Value> {
     let Some(mut path) = release.map(Path::to_path_buf) else { return Map::new() };
     for p in parts {
@@ -186,7 +170,6 @@ fn json_rows(raw: &[u8]) -> Vec<Map<String, Value>> {
         .collect()
 }
 
-/// Run all 13 estate checks in Gen3 `doctor_estate.rs` order.
 pub fn check_estate(ctx: &EstateContext, now_s: f64) -> Vec<Check> {
     let mut out = vec![
         check_launcher(ctx.release_root.as_deref(), ctx.bin_dir.as_deref()),
@@ -233,12 +216,16 @@ fn check_launcher(release: Option<&Path>, bin: Option<&Path>) -> Check {
     };
     let installed = bin.join("claude");
     let shown = installed.display();
-    // An absent launcher is the fault whatever the release ships: gen3 reads its shim first only because its tree always
-    // carries one, and this release ships none (duty 2 owns the shim), so absence is read before the comparison.
     let got = match open_regular(&installed).and_then(|f| read_bounded(f, MIB)) {
         Ok(bytes) => bytes,
         Err(e) if e.kind() == ErrorKind::NotFound => {
-            return Check::new(NAME, FAULT, format!("{shown} is not installed"), REMEDY, None);
+            let has_shim = release.is_some_and(|r| open_regular(&r.join("fleetd/seats/claude_shim.sh")).is_ok());
+            let detail = if has_shim {
+                format!("{shown} is not installed: the release door's host-file install puts it there (`fab release door status`)")
+            } else {
+                format!("{shown} is not installed (no managed claude shim is bundled in this release)")
+            };
+            return Check::unknown(NAME, detail);
         }
         Err(e) => return Check::unknown(NAME, format!("{shown} does not read ({})", io_class(&e))),
     };
@@ -258,7 +245,6 @@ fn check_launcher(release: Option<&Path>, bin: Option<&Path>) -> Check {
     }
 }
 
-/// gen3 `Estate.timers`: every timer the release's routes.json renders is active, or paused on purpose.
 fn check_timers(ctx: &EstateContext, now_s: f64) -> Check {
     const NAME: &str = "rendered timers";
     let units = match &ctx.units {
@@ -291,14 +277,13 @@ fn check_timers(ctx: &EstateContext, now_s: f64) -> Check {
     )
 }
 
-/// gen3 `Estate.dropped`: no unit the duty table retires (owner DROPPED) is running.
-fn check_dropped(ctx: &EstateContext) -> Check {
+pub(crate) fn check_dropped_units(units: &Units, release_root: Option<&Path>) -> Check {
     const NAME: &str = "dropped units";
-    let units = match &ctx.units {
+    let units = match units {
         Ok(units) => units,
         Err(why) => return Check::unknown(NAME, why.clone()),
     };
-    let rows = release_json(ctx.release_root.as_deref(), &["scripts", "unit_duties.json"])
+    let rows = release_json(release_root, &["scripts", "unit_duties.json"])
         .get("units")
         .and_then(Value::as_object)
         .cloned()
@@ -327,7 +312,10 @@ fn check_dropped(ctx: &EstateContext) -> Check {
     )
 }
 
-/// gen3 `Estate.failed`: no user unit failed, unless paused on purpose.
+fn check_dropped(ctx: &EstateContext) -> Check {
+    check_dropped_units(&ctx.units, ctx.release_root.as_deref())
+}
+
 fn check_failed(ctx: &EstateContext, now_s: f64) -> Check {
     const NAME: &str = "failed units";
     let units = match &ctx.units {
@@ -358,7 +346,6 @@ fn check_failed(ctx: &EstateContext, now_s: f64) -> Check {
     )
 }
 
-/// gen3 `Estate.front`'s service half: the fleetd service routes.json names is active.
 fn check_front_service(ctx: &EstateContext) -> Check {
     const NAME: &str = "front service";
     let units = match &ctx.units {
@@ -399,10 +386,10 @@ pub fn ptrace_protected_units(fleet_global: &Path) -> Vec<String> {
         .unwrap_or_default()
 }
 
-/// A protected unit name nothing runs under is stale: the guard's name half protects nothing there (12-12: the gen3
-/// front and rs unit names had MainPID 0 after the gen5 cutover while the live front went unnamed, and a gdb attach
-/// stopped it). The guard still protects a renamed release daemon by what it runs (hubcost.release_daemons); this says
-/// which names to replace.
+/// A protected unit name nothing runs under is stale: the guard's name half protects nothing there.
+///
+/// Stale reads UNKNOWN only where NOTHING has been made yet: on a fresh install the release door has rendered none
+/// of this estate's units, so no name here RUNS and the list is not made rather than broken.
 pub fn check_ptrace_names(names: &[String], units: &Units) -> Check {
     const NAME: &str = "ptrace guard names";
     let units = match units {
@@ -420,6 +407,18 @@ pub fn check_ptrace_names(names: &[String], units: &Units) -> Check {
         })
         .map(String::as_str)
         .collect();
+    let running = names.len() - stale.len();
+    if running == 0 {
+        // Nothing this guard names RUNS on this host: no unit of this estate has been rendered yet, so the list is
+        // not made rather than broken. UNKNOWN naming what fills it, never FAULT. A name that IS loaded and does not
+        // run stays stale here as it always was.
+        return Check::unknown(
+            NAME,
+            format!(
+                "no unit this host has loaded is named by {PTRACE_UNITS_KEY}: the release door renders them, or `fleet settings set {PTRACE_UNITS_KEY} <the live core units>` names what runs here"
+            ),
+        );
+    }
     if stale.is_empty() {
         return Check::say(NAME, OK, format!("all {} running", names.len()));
     }
@@ -432,12 +431,30 @@ pub fn check_ptrace_names(names: &[String], units: &Units) -> Check {
     )
 }
 
+/// Duty 5 (`fleetd-bones/src/clock.rs::watch`) arms an inotify watch on the nearest existing ancestor when an
+/// optional directory or file does not exist yet and writes `waiting for <path> (watching <ancestor>)`. That watch is
+/// live — `clock::retry` upgrades it to `reading` the moment `<path>` appears — so it is healthy on a fresh install.
+/// Any error, unwatched input, or a `waiting for` line without an armed proper ancestor stays a fault.
+fn is_armed_wait(why: &str) -> bool {
+    let Some(rest) = why.strip_prefix("waiting for ") else {
+        return false;
+    };
+    let Some((target, parent)) = rest.rsplit_once(" (watching ") else {
+        return false;
+    };
+    let Some(parent) = parent.strip_suffix(')') else {
+        return false;
+    };
+    if target.trim().is_empty() || parent.trim().is_empty() {
+        return false;
+    }
+    let target_path = Path::new(target);
+    let parent_path = Path::new(parent);
+    target_path != parent_path && target_path.starts_with(parent_path)
+}
+
 fn check_sources(lines: Option<&[String]>) -> Check {
     const NAME: &str = "resident sources";
-    // The census is duty 5's (`fleet q sources`, ledger row invocation:q:fleet q sources). gen3's resident always reads
-    // its own sources, so an empty census is duty 5's book not yet mounting them, never "0 reading, ok": that would be
-    // a clean verdict over nothing read. Unread or empty reads UNKNOWN naming the duty; a census with sources keeps
-    // gen3's words exactly.
     const UNREAD: &str = "duty 5's source census (`fleet q sources`, ledger row invocation:q:fleet q sources)";
     let Some(lines) = lines else {
         return Check::unknown(NAME, format!("{UNREAD} is not bound in this process"));
@@ -447,6 +464,8 @@ fn check_sources(lines: Option<&[String]>) -> Check {
     if lines.is_empty() {
         return Check::unknown(NAME, format!("{UNREAD} names no source: nothing here proves one is reading"));
     }
+    let mut reading = 0usize;
+    let mut waiting = 0usize;
     let mut stopped = Vec::new();
     for line in lines {
         let Some((name, detail)) = line.split_once(": ") else {
@@ -456,13 +475,22 @@ fn check_sources(lines: Option<&[String]>) -> Check {
             .rsplit_once("  (")
             .filter(|(_, cost)| cost.ends_with(')') && (cost.contains(" signals, read by ") || cost.contains(" polls, last ")))
             .map_or(detail, |(why, _)| why);
-        if why != "reading" {
+        if why == "reading" {
+            reading += 1;
+        } else if is_armed_wait(why) {
+            waiting += 1;
+        } else {
             let clipped: String = why.chars().take(80).collect();
             stopped.push(format!("{name}: {clipped}"));
         }
     }
     if stopped.is_empty() {
-        Check::say(NAME, OK, format!("{} reading", lines.len()))
+        let detail = if waiting == 0 {
+            format!("{reading} reading")
+        } else {
+            format!("{reading} reading, {waiting} waiting")
+        };
+        Check::say(NAME, OK, detail)
     } else {
         Check::new(
             NAME,
@@ -484,7 +512,6 @@ fn check_project_registry(fleet_global: &Path) -> Check {
     let path = fleet_global.join("registry.json");
     let raw = match open_regular(&path).and_then(|f| read_bounded(f, 4 * MIB)) {
         Ok(b) => b,
-        // gen3 reads the registry through the work source, whose absent file is no rows: "0 rows", not an unread registry.
         Err(e) if e.kind() == ErrorKind::NotFound => b"{}".to_vec(),
         Err(e) => {
             return Check::unknown(
@@ -580,7 +607,6 @@ fn check_roster(
         ));
         return;
     };
-    // Duty 9's roster read (gen3 chatread/roster.py `roster_checked`): an absent file is a proven empty roster.
     let ram = chat.join(".roster.json");
     let durable = durable_dir.join(".roster.json");
     let store = fleetd_chat::ChatStore::new(chat, state_root);
@@ -604,12 +630,13 @@ fn check_roster(
 
     let shown = durable.display();
     if !durable.exists() {
-        out.push(Check::new(
+        // An ABSENT durable copy is not a lost one: on a fresh install no roster has been written yet, so nothing has
+        // had a chance to keep it (roster::publish writes both copies on every write). Its own remedy says so — the
+        // next roster write keeps it — which is why it reads UNKNOWN, never FAULT. A durable copy that IS there and
+        // is missing a row the RAM roster holds stays the fault it always was.
+        out.push(Check::unknown(
             DURABLE,
-            FAULT,
-            format!("{shown} is missing: a reboot leaves no seat row"),
-            KEEP,
-            None,
+            format!("{shown} does not exist: no roster has been written here yet, so the next one keeps it"),
         ));
         return;
     }
@@ -1147,12 +1174,12 @@ mod tests {
     fn a_protected_unit_name_nothing_runs_under_is_reported_stale() {
         let mut units = BTreeMap::new();
         let live = |a: &str, s: &str| ("loaded".to_string(), a.to_string(), s.to_string());
-        units.insert("fleet-fleetd-gen5.service".to_string(), live("active", "running"));
-        units.insert("fleet-gen5-release-follow.service".to_string(), live("activating", "start"));
+        units.insert("fleet-fleetd-current.service".to_string(), live("active", "running"));
+        units.insert("fleet-release-follow.service".to_string(), live("activating", "start"));
         units.insert("legacy-worker.service".to_string(), live("inactive", "dead"));
         let units: Units = Ok(units);
         let names: Vec<String> =
-            ["fleet-fleetd-gen5", "fleet-gen5-release-follow.service", "legacy-worker.service", "legacy-resident.service"]
+            ["fleet-fleetd-current", "fleet-release-follow.service", "legacy-worker.service", "legacy-resident.service"]
                 .iter()
                 .map(|s| s.to_string())
                 .collect();
@@ -1162,6 +1189,20 @@ mod tests {
         assert_eq!(check_ptrace_names(&names[..2], &units).verdict, OK);
         assert_eq!(check_ptrace_names(&[], &units).verdict, OK);
         assert_eq!(check_ptrace_names(&names, &Err("no manager".into())).verdict, UNKNOWN);
+        // A fresh install: no unit of this estate is loaded at all, so the shipped names are not made rather than
+        // broken. UNKNOWN naming what fills the list, never FAULT.
+        let empty: Units = Ok(BTreeMap::new());
+        let fresh = check_ptrace_names(&names, &empty);
+        assert_eq!(fresh.verdict, UNKNOWN);
+        assert!(fresh.detail.contains("no unit this host has loaded is named by"), "{}", fresh.detail);
+        // One protected unit loaded and running, the rest not made: the estate HAS made units, so an absent name
+        // there is stale exactly as it always was.
+        let mut one = BTreeMap::new();
+        one.insert("fleet-fleetd-current.service".to_string(), live("active", "running"));
+        let one: Units = Ok(one);
+        let mixed = check_ptrace_names(&names, &one);
+        assert_eq!(mixed.verdict, FAULT);
+        assert_eq!(mixed.detail, "3 of 4 stale (not running): fleet-release-follow.service, legacy-worker.service, legacy-resident.service");
     }
 
     #[test]

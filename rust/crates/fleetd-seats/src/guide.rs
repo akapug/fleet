@@ -1,42 +1,23 @@
-//! A seat's family guide, rendered at every launch, and at every green release flip (duty/lifecycle.rs `guides_sync_in`), into the always-on rules file its CLI reads (gen3 fleetd/seatconfig.py
-//! `seat_guide`, `with_guide`, `plan_guide`, `apply_guide`, `render_guide`, `_render_vendor_guide`, lines 300-450 at
-//! a760f49072; called from fleetd/seats/verbs.py `_start` and `fleet launch` after `prepare_home`).
-//!
 //! THE GUIDE is the culture's `seat-guides/<family>.md` (the culture's `carries.seat_guides`), else its
 //! `seat-guides/default.md`, with the shared text its `{{name}}` slots name filled as a role's prompt is (crate::roles
 //! `fill_text`), placed between two markers. Text outside the markers is the user's and is kept byte for byte; the last
 //! block keeps its place and older managed blocks are removed. Neither file means no guide, and an existing block is taken away.
 //!
-//! WHERE IT GOES is the file the seat's own program reads at every start:
-//! - a Claude seat: [`CLAUDE_GUIDE`], a file of fleet's own in its config home's `rules/`, every `.md` of which Claude Code
-//!   (2.1.348) loads beside `CLAUDE.md`. `CLAUDE.md` itself is another program's to write: Orca writes an account profile's
-//!   over with one import line at every Claude start, and the guide that stood in it was gone. A render takes the block an
-//!   older fleet left there out. A home whose `rules` is a link (Orca links it to the user's) keeps its guide in `CLAUDE.md`,
-//!   since every session of his reads what is behind the link;
-//! - Devin: `<config_home>/devin/AGENTS.md` (the dir its `XDG_CONFIG_HOME` names, where `devin rules show AGENTS` lists it
-//!   always-on, measured 11-23);
-//! - pi: the `CLAUDE.md` of the `--config-dir` its launch line names, which its seat extension loads (pi's own context files
-//!   are off in a seat, so an AGENTS.md in its agent dir is never read);
-//! - any other vendor CLI: the file [`VENDOR_GUIDE_KEY`] names for it. One file may serve every seat of a CLI on the host.
-//!   agy skips a rules file with no front matter, so fleet writes it ([`FRONT_MATTER`]); OpenCode reads the file because its
-//!   `opencode.json` lists it (crate::vendor_trust `ensure_opencode_config`): an `AGENTS.md` there would stand in for the
-//!   owner's own rules, which OpenCode reads only when that file is absent.
+//! WHERE IT GOES is the file the seat's own program reads at every start: - a Claude seat: [`CLAUDE_GUIDE`], a file
+//! of fleet's own in its config home's `rules/`, every `.md` of which Claude Code (2.1.348) loads beside
+//! `CLAUDE.md`. `CLAUDE.md` itself is another program's to write: Orca writes an account profile's over with one
+//! import line at every Claude start, and the guide that stood in it was gone. A render takes the block an older
+//! fleet left there out. A home whose `rules` is a link (Orca links it to the user's) keeps its guide in
+//! `CLAUDE.md`, since every session of his reads what is behind the link; - Devin: `<config_home>/devin/AGENTS.md`;
+//! - pi: the `CLAUDE.md` of the `--config-dir` its launch line names, which its seat extension loads (pi's own
+//! context files are off in a seat, so an AGENTS.md in its agent dir is never read); - any other vendor CLI: the
+//! file [`VENDOR_GUIDE_KEY`] names for it. One file may serve every seat of a CLI on the host. agy skips a rules
+//! file with no front matter, so fleet writes it ([`FRONT_MATTER`]); OpenCode reads the file because its
+//! `opencode.json` lists it (crate::vendor_trust `ensure_opencode_config`): an `AGENTS.md` there would stand in for
+//! the owner's own rules, which OpenCode reads only when that file is absent.
 //!
 //! A CLI with no word, a family the record does not bind and a Devin seat with no config home get nothing written, and no
 //! guide ever goes in the owner's own rules file, whichever seat's home it is in.
-//!
-//! WHY (12-13, family-culture-parity G5): gen5 shipped no port of this render, so every guide stood at the last gen3 launch:
-//! the Devin seats' AGENTS.md (11-29, 12-03) still told them to land "by plain git per AGENTS.md", and the codex homes'
-//! blocks lacked the assistant-tool prebug line the culture added after the cutover.
-//!
-//! THE SEAT RULES SEED goes in a Claude seat's `CLAUDE.md` at a start (gen2 fleet/seat_launch_assets.py `_seed_seat_rules`,
-//! `RULES_HEADER` :3640, setting `seat.rules_imports`): a config home's `CLAUDE.md` that is absent, or that lacks one of
-//! `seat.rules_imports`, gets the lines it lacks of the seed (`seat.rules_header` on a new file only, then
-//! `seat.rules_feedback` and each import) ahead of any guide block, so a proxy seat loads the owner's rules and says where
-//! fleet feedback goes. A file that carries every import is not touched by it; the seat's own lines are kept; a family
-//! `seat.rules_imports_skip_families` names (gen2's lite profile, task/11204) gets no import; and the owner's own rules
-//! file, the one an import points at, is never seeded. Gen3's `plan_guide` minted no import (divergence
-//! `seat-rules-seed-at-launch`); 12-14 a seat home with no CLAUDE.md loaded neither until a hand copy (Meta 08:51Z gate 10).
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -44,22 +25,14 @@ use std::path::{Path, PathBuf};
 use fleetd_infra::fs::configwrite;
 use serde_json::{Map, Value};
 
-/// The begin marker a rendered file carries: it names where guides come from, not which culture (gen3 `GUIDE_BEGIN`).
 pub const GUIDE_BEGIN: &str =
     "<!-- fleet seat guide: begin. fleet replaces everything down to the end marker from culture/fleet/seat-guides/ -->";
-/// The end marker (gen3 `GUIDE_END`).
 pub const GUIDE_END: &str = "<!-- fleet seat guide: end -->";
-/// The culture part that holds the guides when its `culture.json` names none (gen3 culturepaths `LAYOUT`).
 const GUIDES_PART: &str = "seat-guides";
 
-/// The seed's settings (gen2 `RULES_HEADER`, `seat_catalog.FEEDBACK_RULE`, `seat.rules_imports`, the lite profile's
-/// `exclude_rules`), each read from the start's settings map (shipped default under the host's words).
 pub const RULES_HEADER_KEY: &str = "seat.rules_header";
-/// The line that says where fleet feedback goes (gen2 `seat_catalog.FEEDBACK_RULE`).
 pub const RULES_FEEDBACK_KEY: &str = "seat.rules_feedback";
-/// The import lines every seat's rules file carries (gen2 `seat.rules_imports`).
 pub const RULES_IMPORTS_KEY: &str = "seat.rules_imports";
-/// The families whose seats get no import (gen2's lite `exclude_rules`): a small window the owner's rules would fill.
 pub const RULES_SKIP_KEY: &str = "seat.rules_imports_skip_families";
 /// The file each vendor CLI's guide goes in, one `<cli>=<file>` word each: `~` is the home the seat's line launches in and
 /// `{seatdir}` the seat's folder under the fleet's seats root.
@@ -68,8 +41,8 @@ pub const VENDOR_GUIDE_KEY: &str = "seats.vendor_cli_guide_file";
 pub const CLAUDE_GUIDE: &str = "rules/fleet-seat-guide.md";
 /// The guide of a family with no file of its own.
 const DEFAULT_GUIDE: &str = "default";
-/// The front matter a CLI needs at the top of a rules file to read it, by CLI. agy 1.5.32 skips a file in its rules folder that
-/// has none, and says nothing (measured 12-16).
+/// The front matter a CLI needs at the top of a rules file to read it, by CLI. agy 1.5.32 skips a file in its rules
+/// folder that has none, and says nothing.
 const FRONT_MATTER: [(&str, &str); 1] = [("agy", "---\ntrigger: always_on\ndescription: How a fleet seat works with its teammates, and its tools\n---\n")];
 
 /// The seat rules seed: the header a new file starts with, the standing lines (the feedback line) and the imports.
@@ -130,11 +103,6 @@ pub(crate) fn real_place(path: &Path) -> PathBuf {
     path.ancestors().skip(1).find_map(|up| Some(std::fs::canonicalize(up).ok()?.join(path.strip_prefix(up).ok()?))).unwrap_or_else(|| path.to_path_buf())
 }
 
-/// `text` with the seed's missing lines in it (gen2 `_seed_seat_rules`). `absent`: the file does not exist. A file that
-/// exists and carries every import is returned as it is. Otherwise each standing line and import the file lacks (a whole
-/// line, trailing blanks aside) is written, after the header when the file is new or holds nothing of the seat's own (empty,
-/// or fleet's guide alone), ahead of the first
-/// guide block (after the last line of the seat's own text above it), else at the end. Every other byte stays.
 pub fn with_seed(text: &str, absent: bool, seed: &Seed) -> String {
     // Only permanent lines satisfy the seed. This same write may remove or replace the old guide.
     let blocks = guide_blocks(text).unwrap_or_default();
@@ -170,7 +138,6 @@ struct Mark { start: usize, end: usize, whole: String, name: String, ends: bool 
 
 fn word_char(c: char) -> bool { c.is_alphanumeric() || c == '_' }
 
-/// The marker at `at` (a line start), as gen3's `(?m)^<!-- (\w+) seat guide: (begin\.[^\n]*?|end) -->` reads it.
 fn mark_at(text: &str, at: usize) -> Option<Mark> {
     let rest = text[at..].strip_prefix("<!-- ")?;
     let name_len: usize = rest.chars().take_while(|c| word_char(*c)).map(char::len_utf8).sum();
@@ -190,8 +157,6 @@ fn mark_at(text: &str, at: usize) -> Option<Mark> {
     Some(Mark { start: at, end, whole: text[at..end].to_owned(), name: name.to_owned(), ends })
 }
 
-/// The managed blocks' byte spans, or why the markers are left alone (gen3 `_guide_blocks`): a marker with other text on
-/// its line, or begin and end markers that do not pair up, is never guessed at.
 fn guide_blocks(text: &str) -> Result<Vec<(usize, usize)>, String> {
     let starts = std::iter::once(0).chain(text.match_indices('\n').map(|(i, _)| i + 1)).filter(|i| *i < text.len());
     let marks: Vec<Mark> = starts.filter_map(|at| mark_at(text, at)).collect();
@@ -207,8 +172,6 @@ fn guide_blocks(text: &str) -> Result<Vec<(usize, usize)>, String> {
     Ok(pairs.iter().map(|(b, e)| (b.start, e.end)).collect())
 }
 
-/// `text` with the guide's block in it (gen3 `with_guide`): the last block is replaced where it stands, older blocks are
-/// removed, a file with none gets the block appended after one blank line, and no guide removes every block.
 pub fn with_guide(text: &str, guide: Option<&str>) -> Result<String, String> {
     let blocks = guide_blocks(text)?;
     let block = guide.filter(|g| !g.is_empty()).map(|g| format!("{GUIDE_BEGIN}\n{g}\n{GUIDE_END}")).unwrap_or_default();
@@ -235,9 +198,6 @@ fn valid_family(family: &str) -> bool {
         && family.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
 }
 
-/// The folder the selected culture keeps its seat guides in (`carries.seat_guides`, else `seat-guides` when present on a
-/// manifest-less culture): None when no culture folder resolves (a failed read, which licenses no removal), Some(None)
-/// when the culture carries no guides (gen3 `culturepaths.py:115`).
 pub fn guides_dir(culture: Option<&Path>) -> Option<Option<PathBuf>> {
     let dir = culture?;
     let part = match fleetd_infra::fs::read_regular(&dir.join("culture.json")) {
@@ -258,7 +218,6 @@ pub fn guides_dir(culture: Option<&Path>) -> Option<Option<PathBuf>> {
     Some(Some(dir.join(part)))
 }
 
-/// The name and text of the guide a family gets (gen3 `seat_guide`): its own file's, else the culture's default, else None.
 fn seat_guide(guides: Option<&Path>, family: &str) -> Result<Option<(String, String)>, String> {
     if !valid_family(family) { return Err("invalid seat guide family".into()); }
     let Some(dir) = guides else { return Ok(None) };
@@ -270,12 +229,6 @@ fn seat_guide(guides: Option<&Path>, family: &str) -> Result<Option<(String, Str
     Ok(None)
 }
 
-/// Render one file's seed and guide block (gen3 `plan_guide` + `apply_guide`, gen2 `_seed_seat_rules`): -> the path when it
-/// was written, None when it already held both. `guide` None leaves the block as it stands; Some(None) removes it, before the
-/// seed goes in. The
-/// config writer refuses links, nonregular files and a file that changed under the read. `backups` None is a dry run: the
-/// path that would be written, or the refusal, and no byte written. `front` heads a file that holds a guide and starts with no
-/// front matter of its own.
 fn render_file(path: &Path, guide: Option<Option<&str>>, seed: Option<&Seed>, front: &str, backups: Option<&Path>) -> Result<Option<PathBuf>, String> {
     let got = configwrite::read(path).map_err(|e| format!("seat guide: {e}"))?;
     let normalized = got.content.replace("\r\n", "\n").replace('\r', "\n");
@@ -344,8 +297,6 @@ impl Reads {
         Ok(Reads::read(&crate::duty::start_settings_map(global)?, global, None))
     }
 
-    /// The file `record`'s guide goes in, a Claude home's estate link followed once (`door.hook_homes`, gen3
-    /// `seatconfig.py:141` `seat_config_dir`) so the writer opens its real parent; None for a seat that gets nothing written.
     pub fn target(&self, record: &Map<String, Value>) -> Result<Option<Target>, String> {
         let Some(mut target) = self.place(record) else { return Ok(None) };
         if text(record, "harness") != Some(crate::recipe::VENDOR_CLI) {
@@ -378,10 +329,8 @@ impl Reads {
         if let Some(dir) = crate::recipe::pi_config_dir(record).map(PathBuf::from) {
             return Some(Target { path: dir.join("CLAUDE.md"), family: Some(text(record, "family").unwrap_or("pi").to_owned()), home: dir, front: "" });
         }
-        // gen3 seathooks.vendor_cli -> procs.vendor_comm (via recipe::family_of): a live vendor-CLI seat's record carries its own
-        // family id with no `cli` field and names the vendor's command in `agent_cmd`.
         let cli = text(record, "cli")
-            .or_else(|| crate::recipe::family_of(record).and_then(|f| f.cli))
+            .or_else(|| crate::recipe::program_row(record).and_then(|f| f.cli))
             .or_else(|| text(record, "family"))?;
         let (path, home) = if cli == "devin" {
             let home = PathBuf::from(text(record, "config_home")?);
@@ -433,10 +382,6 @@ impl Reads {
         crate::roles::fill_text(culture, &self.slots, &said).map(|t| Some(Some(t))).map_err(|e| format!("seat guide {name}.md: {e}"))
     }
 
-    /// Render `record`'s guide into its program's file (gen3 verbs.py `_start`, after admission and before the pane): the first
-    /// path written, None when every file already held its text or the seat gets none. A Claude seat's `CLAUDE.md` is written
-    /// after it: the guide block goes when the guide is in a file of its own, and `seeded` puts in the seed ([`Seed::for_file`],
-    /// [`with_seed`]), family or not. `backups` None is a dry run: the path a render would write, nothing touched.
     pub fn render(&self, record: &Map<String, Value>, seeded: bool, backups: Option<&Path>) -> Result<Option<PathBuf>, String> {
         let is_claude = matches!(text(record, "harness"), Some(crate::recipe::CLAUDE_NATIVE | crate::recipe::CLAUDE_PROXY));
         let Some(target) = self.target(record)? else { return Ok(None) };
@@ -487,7 +432,7 @@ impl Reads {
             Ok(Some(_)) => Some(format!("{} does not hold the selected culture's guide", path.display())),
             Ok(None) => {
                 if !path.is_file() || text(record, "harness") != Some(crate::recipe::VENDOR_CLI) || !path.starts_with(&self.seats_dir) { return None; }
-                if text(record, "cli").or_else(|| crate::recipe::family_of(record).and_then(|f| f.cli)) != Some("opencode") { return None; }
+                if text(record, "cli").or_else(|| crate::recipe::program_row(record).and_then(|f| f.cli)) != Some("opencode") { return None; }
                 let config = path.with_file_name("opencode.json");
                 let doc: Option<Value> = fleetd_infra::fs::read_regular(&config).ok().and_then(|bytes| fleetd_infra::json::decode(&bytes).ok());
                 let listed = doc.as_ref().and_then(|d| d.get("instructions")).and_then(Value::as_array)

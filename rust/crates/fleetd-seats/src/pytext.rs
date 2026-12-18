@@ -1,5 +1,3 @@
-//! Python's spellings that gen3 printed, one copy for the crate: JSON truthiness and `str`, a string's `repr`, the
-//! whitespace collapse and the UTC stamp. Every module that renders a gen3 line asks here.
 
 use serde_json::Value;
 
@@ -31,7 +29,6 @@ pub fn one_line(text: &str) -> String {
     text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-/// `time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(epoch))` (`pk.py:98-100`): UTC, whole seconds, kept in fleetd-infra time.rs.
 pub use fleetd_infra::time::epoch_ts_f64 as epoch_ts;
 
 /// `os.path.normpath` of a `/`-rooted spelling, on the text alone (no disk read, no link resolved): `.`, empty and

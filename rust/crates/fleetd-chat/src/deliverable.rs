@@ -1,17 +1,13 @@
-//! Does this row reach this seat, in this room? gen3 `fleetd/chatread/deliverable.py`: the beacon-scope law.
-//!
-//! The one answer every delivery surface asks (`delivery::reaching`, the hook's event, the stop's pending view, a meld read's
-//! shown-again pass), so none can call a row owed that another calls delivered. The tiers run in gen3's order; the comments on
-//! each arm name the measured incident it encodes.
+//! Does this row reach this seat, in this room?
 
 use crate::address::broadcast;
 use crate::names::names_match;
-use crate::needs_act::{self, owner_rail, RING};
+use crate::needs_act::{self, owner_message, RING};
 use crate::render::{py_str, truthy, Row};
 use crate::settings::Settings;
 use crate::store::{dm_room, is_machine, slug};
 
-/// A pair's standing room is a conversation: every row one of the pair posts there is addressed to the other (11-08).
+/// A pair's standing room is a conversation: every row one of the pair posts there is addressed to the other.
 pub const PAIR_ROOM: &str = "chat.pair_room_addressed";
 /// A meld's "still working" turn: the `[HOLD]` marker `say --marker HOLD` appends, or the `HOLDING:` line it says.
 fn holding(body: &str) -> bool {
@@ -163,20 +159,20 @@ pub fn hold_row(settings: &Settings, m: &Row, names: &[String]) -> bool {
     let body = &text[room_address(text)..];
     if let Some(sealed) = needs_act::sealed_form(settings, m, names) {
         return m.get("meld_marker").and_then(|v| v.as_str()) == Some("HOLD")
-            && !owner_rail(m, settings)
+            && !owner_message(m, settings)
             && sealed != RING;
     }
     if m.get("meld_marker").and_then(|v| v.as_str()) != Some("HOLD") && !holding(body) {
         return false;
     }
-    if owner_rail(m, settings)
+    if owner_message(m, settings)
         || crate::address::declared_act(body)
         || needs_act::mentions_any(body, names)
     {
         return false;
     }
     if body.contains('?') {
-        return false; // a typed question is an ask, whatever marker the row carries (the 11-08 guard)
+        return false; // a typed question is an ask, whatever marker the row carries
     }
     !needs_act::urgent_over_fyi(settings, m)
 }
@@ -206,7 +202,7 @@ pub fn pair_fyi(settings: &Settings, m: &Row, names: &[String]) -> bool {
             return false;
         }
     }
-    if owner_rail(m, settings) || truthy(m.get("dm")) || truthy(m.get("react")) {
+    if owner_message(m, settings) || truthy(m.get("dm")) || truthy(m.get("react")) {
         return false;
     }
     if let Some(sealed) = needs_act::sealed_form(settings, m, names) {
@@ -258,8 +254,8 @@ pub fn deliverable(
     beacon: bool,
 ) -> bool {
     if truthy(m.get("restored")) {
-        // A journal-restored row is HISTORY, never a wake: it would mint a fresh obligation, pierce mute as a mention and wake an
-        // armed beacon (measured twice 2026-08-03).
+        // A journal-restored row is HISTORY, never a wake: it would mint a fresh obligation, pierce mute as a mention and
+        // wake an armed beacon.
         return false;
     }
     if truthy(m.get("ambient")) || truthy(m.get("ack")) {
@@ -306,7 +302,7 @@ pub fn deliverable(
     }
     let rfrom = py_str(m.get("rfrom").unwrap_or(&serde_json::Value::Null));
     if !rfrom.is_empty() && names_match(&rfrom, names.iter()) {
-        // A REPLY to this seat's row is a direct address of its author (owner 2026-07-22: "I'm tired of typing agent names").
+        // A REPLY to this seat's row is a direct address of its author.
         return true;
     }
     if beacon && scope.mute.iter().any(|m| m == &slug(room)) {
@@ -321,15 +317,15 @@ pub fn deliverable(
         && !is_machine(&frm)
         && !(beacon && needs_act::addressed_elsewhere(settings, m, &names))
     {
-        // The home-room full-surface tier is AMBIENT-scope only; the idle beacon drops it (owner 2026-07-29: "i dont think they
-        // shold wake on every post in #fleet chat"). A SUBSYSTEM's plain row is pulled, never pushed.
+        // The home-room full-surface tier is AMBIENT-scope only; the idle beacon drops it. A SUBSYSTEM's plain row is
+        // pulled, never pushed.
         return true;
     }
     if home != Some(room)
         && broadcast(
             text,
             settings.flag("wake.broadcast_lead_only"),
-            owner_rail(m, settings),
+            owner_message(m, settings),
         )
     {
         if scope.project_only {
@@ -344,12 +340,12 @@ pub fn deliverable(
             return false;
         }
     }
-    // @all broadcasts still wake in {home, main} and, while wake.broadcast_any_room holds, in every room. Owner-rail posts do
-    // NOT auto-wake (owner steer 2026-07-21).
+    // @all broadcasts still wake in {home, main} and, while wake.broadcast_any_room holds, in every room. Owner-rail
+    // posts do NOT auto-wake.
     broadcast(
         text,
         settings.flag("wake.broadcast_lead_only"),
-        owner_rail(m, settings),
+        owner_message(m, settings),
     )
 }
 
@@ -508,8 +504,6 @@ mod tests {
         assert!(!deliverable(
             &s, &to_b, "seat-c", "other", &sc, false, false
         ));
-        // Only a `{dm}` row reaches its own lane: a plain row there is foreign-room chatter (gen3 run 2026-12-03:
-        // `deliverable({"from":"seat-a","text":"hi"}, "seat-b", dm_room("seat-b"))` is False; the dm-tagged one is True).
         let plain = row(json!({"from": "seat-a", "text": "hi"}));
         let lane = dm_room("seat-b");
         assert!(!deliverable(&s, &plain, "seat-b", &lane, &sc, false, false));

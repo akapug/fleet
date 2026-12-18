@@ -1,15 +1,4 @@
-//! `fleet proc env <pid> --keys A,B[,C]` (duty 1): print allowlisted environment values of a process, never the whole
-//! map. Ported from gen3's Rust arm (fleet-rebuild a760f49072 rust/crates/fleetd-bin/src/cli_proc.rs) onto gen5's
-//! seams: the allowlist is duty 11's settings fold, the argv parse is `fleetd_infra::argv::verb_parse`.
-//!
-//! gen3 `fleetd/seats/verbs.py` `proc` and `proc_env`:
-//! - bare `fleet proc`, help words, or any sub-verb other than `env` answer the usage refusal (exit 2; lifted to stdout
-//!   exit 0 by the front's `as_help` when help was asked);
-//! - `--keys=A,B` is expanded to `["--keys", "A,B"]` before the parse;
-//! - the allowlist is `seats.env_value_keys`, with zero hardcoded defaults; any non-allowlisted or empty key list
-//!   refuses (exit 2);
-//! - `/proc/<pid>/environ` is read with a bounded cap (1 MiB); unreadable/empty refuses exit 1; any multi-line value
-//!   refuses exit 2; absent keys are noted on stderr; exit 0 if at least one key printed, else exit 1.
+//! `fleet proc env <pid> --keys A,B[,C]` (duty 1): print allowlisted environment values of a process, never the whole map.
 
 use crate::server::FleetSettings;
 use fleetd_infra::argv::{asks_help, verb_parse, VerbStop};
@@ -19,7 +8,6 @@ use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
-/// `fleetd/seats/verbs.py` `proc` / `proc_env` usage string.
 pub const USAGE: &str = "usage: fleet proc env <pid> --keys A,B[,C] - print allowlisted environment values of a process, never the whole map";
 
 /// Hard read cap for `/proc/<pid>/environ` (1 MiB).
@@ -46,6 +34,12 @@ fn read_allowlist(settings: &FleetSettings) -> Result<BTreeSet<String>, &'static
 fn read_environ_from(proc_root: &Path, pid: i32) -> Option<BTreeMap<String, String>> {
     if pid <= 0 {
         return None;
+    }
+    #[cfg(target_os = "macos")]
+    if proc_root == Path::new("/proc") {
+        let pid_u32 = u32::try_from(pid).ok()?;
+        let raw = fleetd_infra::proc::macos_procargs2(pid_u32).ok()?.environ_bytes();
+        return parse_environ(&raw);
     }
     let path = proc_root.join(pid.to_string()).join("environ");
     // The base crate's no-follow, regular-file door: anything it refuses (a pid gone, another uid's process, a

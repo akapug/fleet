@@ -1,20 +1,8 @@
-//! Duty 4's budget-halving width, made DURABLE (DECISIONS 12-05, front's measured gap): after a train is refused for
-//! budget, the width the next driver composes at is persisted here, keyed to the destination and the refusal, with its own
-//! expiry. gen3 land/pushtrain.py `apart()` persists only a SPLIT/PART PAIRING (`together()` drops at most one part of one
-//! pair), never a width, so its docstring's "the next driver carries half of it" is not what the code does: tonight an
-//! unpersisted halving measured widths 27, then 39, then 47, each new driver composing every queued ticket. This record is
-//! a real cap on how many members ride, not a pairing, and it lives on disk (`state_dir`) so a FRESH driver reads it.
+//! Duty 4's budget-halving width, made DURABLE: after a train is refused for budget, the width the next driver composes at is persisted here, keyed to the destination and the refusal, with its own expiry.
 //!
 //! The file is `<fab home>/<project>/.state/landfast/train-width.json`, this service its one writer (under the land record's
 //! `.lock` flock), shaped `{"v":1,"base":"<trunk tip the refusal was composed on>","width":N,"at":<seconds>}`. It is read at
 //! the top of a batch's compose.
-//!
-//! gen3 d999f995edb7 (12-05) gave the same bound two settings and a regrow, which this record honours the same way
-//! (fleetd/fab-defaults.json `land.run.train_budget_width_floor`, `land.run.train_budget_regrow`): a refused:budget
-//! train's halved width never goes under the floor, and a train that LANDS at least the held width wide grows it by the
-//! regrow (0 lifts it — THE WIDTH IS THE QUEUE again); a narrower landing proves nothing of the cap and leaves it. The
-//! record still expires under `land.run.budget_width_hold_s` (gen5's own bound, no gen3 peer) and is replaced by the next
-//! budget refusal.
 
 use super::super::git::short;
 use super::{now, Lander};
@@ -22,14 +10,11 @@ use crate::land::lander::state_dir_path;
 use serde_json::{json, Map, Value};
 use std::path::{Path, PathBuf};
 
-/// gen3 has no such file (its halving is the `apart` pairing); gen5's, versioned and named here.
 pub(crate) const WIDTH_NAME: &str = "train-width.json";
 const WIDTH_VERSION: i64 = 1;
 
-/// gen3 land/pushtrain.py TRAIN_LOOKBACK: how many of the newest ledger records the meter's width replay reads.
 pub(crate) const TRAIN_LOOKBACK: usize = 200;
 
-/// gen3 land/pushtrain.py BUDGET: the ledger outcome a rung-budget-ended train ride settles as (capacity, no member judged).
 pub(crate) const BUDGET: &str = "refused:budget";
 
 /// The width one destination's next train composes at, and the trunk base it was measured on.
@@ -85,8 +70,6 @@ fn put_width(dir: &Path, base: &str, width: usize, at: f64) -> Result<usize, Str
     Ok(width)
 }
 
-/// Persist the halved width for `base` under `dir` (`ceil(n/2)` of the refused train, never under `floor`, gen3
-/// d999f995edb7's `land.run.train_budget_width_floor`), replacing any prior record; -> the width written.
 pub(crate) fn write_width(dir: &Path, base: &str, n: usize, floor: u64, at: f64) -> Result<usize, String> {
     put_width(dir, base, n.div_ceil(2).max(floor.max(1) as usize), at)
 }
@@ -136,9 +119,6 @@ impl Lander {
         }
     }
 
-    /// A train lands green: gen3 d999f995edb7's regrow. A landing at least the held width wide grows the held width by
-    /// `land.run.train_budget_regrow` (0 lifts it — THE WIDTH IS THE QUEUE again); a narrower landing proves nothing of
-    /// the cap and leaves it. `at` restarts so the hold bounds the grown width's own life.
     pub(crate) fn release_width(&self, root: &Path, held: &HeldWidth, composed: usize) {
         if composed < held.width {
             return;
@@ -155,12 +135,6 @@ impl Lander {
     }
 }
 
-/// gen3 land/pushtrain.py width_caps replayed over `(width, outcome)` rides, oldest first -> (the cap in force before
-/// each ride, the cap in force now). None is no cap: every waiting ticket rides. A `refused:budget` ride caps the next
-/// train at ceil(n/2) of its n lanes, never under `floor` (`land.run.train_budget_width_floor`); a ride that LANDED at
-/// least the cap wide grows it by `regrow` (`land.run.train_budget_regrow`; 0 lifts it). Every other outcome — a
-/// member's red, an unjudged ride — sets no width: the bisect, not the width, finds the red. The land meter's `train
-/// width:` line reads this replay over the land record's own train rows (fleetd/landmeter.py train_widths).
 pub(crate) fn budget_caps(rides: &[(usize, &str)], floor: u64, regrow: u64) -> (Vec<Option<u64>>, Option<u64>) {
     let mut cap: Option<u64> = None;
     let mut out = Vec::with_capacity(rides.len());
@@ -195,7 +169,6 @@ mod tests {
         assert_eq!(got.width, 3, "ceil(5/2) = 3");
         assert_eq!(got.base, "abc123");
         assert_eq!(got.at, 1000.0);
-        // gen3 d999f995edb7's floor: a halving never goes under land.run.train_budget_width_floor.
         write_width(&d, "abc123", 4, 3, 1000.0).unwrap();
         assert_eq!(read_width(&d).unwrap().width, 3, "ceil(4/2) = 2 floored to 3");
         clear_width(&d);
@@ -203,11 +176,8 @@ mod tests {
         let _ = std::fs::remove_dir_all(&d);
     }
 
-    /// gen3 tests/test_land_train_budget_halve.py's tonight's-ledger tooth, replayed over (width, outcome) rides:
-    /// refused:budget halves the next train's width (never under the floor), a landing at least the cap wide grows it
-    /// by the regrow, and every other outcome leaves it.
     #[test]
-    fn budget_caps_replays_the_ledger_as_gen3s_width_caps_does() {
+    fn budget_caps_replays_the_ledger_as_priors_width_caps_does() {
         use super::BUDGET;
         let rides: Vec<(usize, &str)> = vec![
             (27, "refused:push"),

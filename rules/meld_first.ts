@@ -1,5 +1,3 @@
-// fleetd/hooks/rungs/meld_first.py as a hosted rule: a peer ask made as a row or a nudge gets the store's rule said at the ask.
-//
 // Ported by hand, line for line, in the rung's own order: help words first, then the pane-send spellings, then the
 // `fab dispatch send --kind review` route, then `fleet dm` / `chat dm` / `chat post`. The world's two reads are facts:
 // `hosts.sends()` is every pane host's `SENDS` table and `store.gloss(routes)` is the best-ranked store gloss for the
@@ -10,17 +8,6 @@
 // NOT EXPRESSED: nothing. This rung's work is the note it says; it writes no state. Its Python `reads=` hook (the routes
 // a call stands in, for the store door) is a registration, not a decision: a rule's descriptor names the facts it asks,
 // and a live door that wants the route set reads it from the same `_ask` this rule computes.
-//
-// WHICH CALLS ARE PANE SENDS: `hosts.typed_sends` (ported from pane_typing.ts, which ports it whole): every spelling the
-// host itself reads as a send, from `pane.tables` (each host's SENDS and GRAMMAR), its route named by the spelling it
-// resolves to. A rule reads no module, so the port is one text kept byte-equal in every rule that reads it: the
-// `shared:pane-grammar` block (with pane_typing.ts and door_notes.ts) and the `shared:meld-route` block (with
-// door_notes.ts, whose unread routes are this rule's `reads=`).
-//
-// READERS (Gate 6b met): `pane.tables` is `door_store::read_pane_tables`, held equal to Python `fleetd.seats.hosts` by
-// tests/parity/test_rulehost_binding.py; `hosts.sends` was its predecessor here, read by
-// tests/parity/test_rulehost_binding.py; `store.gloss` is `door_store::read_store_gloss` over the snapshot Python's
-// `door_notes.publish_gloss_snapshot` publishes, cannot_decide (`not_moved:store.gloss_cold`) until one is warm.
 import type { Facts, Host, PaneGrammar, RungDescriptor, ShellCommand, ShellWord, Verdict } from "../host.d.ts";
 
 export const descriptor: RungDescriptor = {
@@ -32,9 +19,6 @@ export const descriptor: RungDescriptor = {
 };
 
 const ABSTAIN: Verdict = { kind: "abstain" };
-// BEGIN shared:meld-route. One text in meld_first.ts and door_notes.ts, held byte-equal by
-// tests/parity/test_door_notes_review.py: the host loads no module (RULES.md), so an edit here lands in every copy.
-/** fleetd/hooks/rungs/meld_first.py ROUTES. */
 const DM = "act.fleet.dm";
 const CHAT_DM = "act.fleet.chat.dm";
 const CHAT_POST = "act.fleet.chat.post";
@@ -144,8 +128,6 @@ function lstripPy(text: string): string {
 }
 // END shared:meld-route
 
-// BEGIN shared:pane-grammar. One text in pane_typing.ts, meld_first.ts and door_notes.ts, held byte-equal by
-// tests/parity/test_door_notes_review.py: the host loads no module (RULES.md), so an edit here lands in every copy.
 /** `hosts._spelled`: the spelling `words` start with, or null. */
 function spelled(words: readonly ShellWord[], spellings: readonly (readonly string[])[]): readonly string[] | null {
   return spellings.find((s) => words.length >= s.length && s.every((part, idx) => words[idx].text === part)) ?? null;

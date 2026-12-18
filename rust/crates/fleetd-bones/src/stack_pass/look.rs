@@ -1,16 +1,4 @@
-//! The stack look: the hub layer's per-look readings of the residents and the pane slices, and the pane-weigh remedy
-//! that acts on them. Gen3 fleetd/bones/stack.py's `stack-hub` Tick read both every `stack.look_s` (residents.py
-//! `sample_residents`, stack.py `sample_pane_slices` over boxweight.py `pane_slices` and `pane_line`); the remedy is
-//! stack.py `_mount_weigh` with PANE_WEIGH and boxweight.py `set_unit` (gen3 b7427c4a1cf0, 2b303514a63e, eab40443b498).
-//!
-//! The look is the registration `timer:kernel:tick:stack-hub`: it runs at its mount, then at the deadline
-//! `stack.look_s` names (a reading with no change signal, docs/duty5-bones.md rule 3), and its result is changed
-//! only when what it read moved. Every file is read through duty 0's no-follow reader; a file that does not read is
-//! UNKNOWN (None, `PropValue::Unread`), never 0. Every bound is read from the live settings at each look and at each
-//! remedy run (settings.rs), never at start. A slice the look reads off its line opens `pane-weigh/<slice>/<onset>`,
-//! due at once and settled by the next look that reads it on its line or gone; the remedy writes only the properties that
-//! read off, through the runner the composition binds. Only a front running from an installed release binds the
-//! systemctl runner (gen3 live.py binds `weigh_run` in the live mount only), so a test front reads and sets nothing.
+//! The stack look: the hub layer's per-look readings of the residents and the pane slices, and the pane-weigh remedy that acts on them.
 
 use super::births::{self, Births, BirthsSettings, SeatOf, Storm};
 use super::hub::{
@@ -42,19 +30,12 @@ use std::time::{Duration, Instant, SystemTime};
 
 /// The ledger registration the look is mounted on (ledger/duty5.jsonl, interval `stack.look_s`).
 pub const LOOK: &str = "timer:kernel:tick:stack-hub";
-/// The remedy that sets a pane slice's line (gen3 stack.py PANE_WEIGH).
 pub const REMEDY: &str = "pane-weigh";
-/// The remedy that sets a tool call scope's line (gen3 stack.py TOOL_WEIGH, 21c0fa5171).
 pub const TOOL_REMEDY: &str = "tool-weigh";
-/// How deep under agents.slice a tool scope sits (gen3 boxweight.py TOOL_DEPTH).
 const TOOL_DEPTH: usize = 3;
-/// The remedy the seat bar's ask and stop obligations run (gen3 stack.py's "stack-wake").
 const WAKE_REMEDY: &str = "stack-wake";
-/// gen3 residents.py `_text`: one procfs or cgroup file read is bounded at 64 KiB.
 const READ_MAX: u64 = 1 << 16;
-/// gen3 stack.py `weigh`: a pass with under 50 ms of its budget left writes nothing more.
 const PASS_FLOOR: Duration = Duration::from_millis(50);
-/// gen3 boxweight.py `set_unit`: a refusal names at most 200 characters of what systemctl said.
 const SAID_MAX: usize = 200;
 
 pub(super) fn safe_duration_secs(secs: f64) -> Duration {
@@ -90,7 +71,6 @@ impl Roots {
     }
 }
 
-/// The look's settings, read from the live settings at each look (settings.rs specs, gen3's keys and defaults).
 #[derive(Clone, Debug)]
 pub struct LookSettings {
     pub look_s: f64,
@@ -100,11 +80,9 @@ pub struct LookSettings {
     pub residents: ResidentSettings,
     pub pane_slices: Vec<String>,
     pub weight: u64,
-    /// gen3 boxweight.py `pane_high`: `box_weight.pane_memory_high_gb` GiB as bytes, None at 0 (no line is set).
     pub pane_high: Option<u64>,
     pub pane_watch: bool,
     pub pane_pass_s: f64,
-    /// gen3 boxweight.py tool scope settings (`21c0fa5171`): globs, MemoryHigh MiB, IOWeight, watch switch, pass budget.
     pub tool_scopes: Vec<String>,
     pub tool_memory_high_mb: u64,
     pub tool_io_weight: u64,
@@ -116,8 +94,6 @@ pub struct LookSettings {
     pub cost: CostSettings,
     /// The task births bars (births.rs).
     pub births: BirthsSettings,
-    // The outside-in front health reads (gen3 acceptq.py/deadlines.py, hotfix 6b1d8bf74fa0): the hub layer's
-    // `accept queue <socket>` and `handler deadlines` rows.
     pub accept_sockets: Vec<String>,
     pub accept_queue_floor: f64,
     pub accept_trend_s: f64,
@@ -131,11 +107,9 @@ pub struct LookSettings {
     pub hook_recent_window_s: f64,
     pub hook_recent_min_calls: u64,
     pub stall: super::stall::StallSettings,
-    /// Discard/fstrim guard settings (gen3 `discards.py`; `work_passes/checks.rs`).
     pub discard_guard_enabled: bool,
     pub discard: crate::work_passes::checks::DiscardConfig,
     pub discard_probe_timeout_s: u64,
-    /// ANDON's bars (gen3 stack.andon.*; health_passes::andon), judged on each look and printed on `fleet q stack`.
     pub andon: AndonConfig,
     /// Trigger names skipped by the dead-trigger guard (`hub.dead_trigger_ignore`).
     pub dead_trigger_ignore: Vec<String>,
@@ -214,7 +188,6 @@ impl LookSettings {
                 enabled: get("stack.andon.enabled")?.as_bool().unwrap_or_default(),
                 readings: get("stack.andon.readings")?.as_u64().unwrap_or_default() as usize,
                 lift_s: num("stack.andon.lift_s")?,
-                // ANDON judges on the hub look's own cadence (gen3 andon.py reads stack.look_s).
                 look_s: num("stack.look_s")?,
                 rooms: words("stack.andon.rooms")?.unwrap_or_default(),
                 exempt_seats: words("stack.andon.exempt_seats")?.unwrap_or_default(),
@@ -236,8 +209,6 @@ impl LookSettings {
         LookSettings::read(&file_values(state_root))
     }
 
-    /// gen3 boxweight.py `pane_slices`' rules: (glob, weight) of each entry that names a slice directly under the user manager;
-    /// an entry with no number takes `box_weight.weight`, one with a bad number or a weight outside 1..10000 is skipped.
     fn pane_rules(&self) -> Vec<(&str, u64)> {
         self.pane_slices
             .iter()
@@ -290,8 +261,6 @@ pub(super) fn text(path: &Path) -> Option<String> {
     read(path).ok()
 }
 
-/// The user manager's cgroup directory from this process's own unified line (gen3 slicelimits.py `fleet_slice`'s parent):
-/// the path up to agents.slice, else through the first `user@<uid>.service`. None: no such line or no manager on it.
 pub fn user_manager(roots: &Roots) -> Option<PathBuf> {
     let raw = text(&roots.proc.join("self").join("cgroup"))?;
     let unified: Vec<&str> = raw.lines().filter_map(|l| l.strip_prefix("0::")).collect();
@@ -327,7 +296,6 @@ fn pids(unit: &Path) -> Option<Vec<u32>> {
     Some(got)
 }
 
-/// (rchar, wchar) of one process from ONE read of its io file, each None where it does not read (gen3 residents.py `_io`).
 fn io_counters(proc: &Path, pid: u32) -> (Option<u64>, Option<u64>) {
     let raw = text(&proc.join(pid.to_string()).join("io")).unwrap_or_default();
     let field = |key: &str| {
@@ -340,7 +308,6 @@ fn io_counters(proc: &Path, pid: u32) -> (Option<u64>, Option<u64>) {
     (field("rchar"), field("wchar"))
 }
 
-/// A `Key: N kB` line of /proc/<pid>/<leaf> (gen3 residents.py `_kb`).
 fn kb(proc: &Path, pid: u32, leaf: &str, key: &str) -> Option<u64> {
     let raw = text(&proc.join(pid.to_string()).join(leaf))?;
     let line = raw
@@ -352,13 +319,11 @@ fn kb(proc: &Path, pid: u32, leaf: &str, key: &str) -> Option<u64> {
     }
 }
 
-/// Start ticks of one process from `/proc/<pid>/stat` field 22 (gen3 residents.py `_start_ticks`).
 fn start_ticks_of(proc: &Path, pid: u32) -> Option<u64> {
     let raw = text(&proc.join(pid.to_string()).join("stat"))?;
     raw.rsplit_once(')')?.1.split_whitespace().nth(19)?.parse().ok()
 }
 
-/// Host uptime in seconds from `/proc/uptime` read once per look (gen3 dc326d1ec627).
 pub(crate) fn sample_uptime(proc: &Path) -> Option<f64> {
     text(&proc.join("uptime"))?
         .split_whitespace()
@@ -368,7 +333,6 @@ pub(crate) fn sample_uptime(proc: &Path) -> Option<f64> {
         .filter(|v| v.is_finite() && *v >= 0.0)
 }
 
-/// PID plus start ticks: a reused numeric PID is a different population (gen3 residents.py `_identities`).
 fn identities(proc: &Path, pids: &[u32]) -> Option<Vec<(u32, u64)>> {
     pids.iter()
         .map(|&pid| Some((pid, start_ticks_of(proc, pid)?)))
@@ -379,9 +343,6 @@ fn sum(parts: &[Option<u64>], stable: bool) -> Option<u64> {
     stable.then(|| parts.iter().copied().sum::<Option<u64>>()).flatten()
 }
 
-/// Each resident unit's direct processes: identity, rchar, wchar, and per-process RSS/IO read between two reads of each
-/// process's own start ticks (gen3 residents.py `sample_residents`, bb7f085da633). None: the resident slice does not
-/// list. A short-lived helper churning in the unit never drops or resets another stable process's memory or IO entry.
 pub fn sample_residents(
     manager: &Path,
     proc: &Path,
@@ -460,8 +421,6 @@ pub fn sample_residents(
     Some(out)
 }
 
-/// Read `cpu.idle` and `cpu.weight` of the fleet service slice (`stack.hub.resident_slice`) under `manager`,
-/// via the no-follow `text` reader (gen3 stack.py `fleet service slice class`). Unreadable files stay `None` with `why`.
 pub fn sample_service_slice(manager: Option<&Path>, look: &LookSettings) -> ServiceSliceReading {
     let slice = look.resident_slice.clone();
     if !is_safe_rel_path(&slice) {
@@ -492,8 +451,6 @@ pub fn sample_service_slice(manager: Option<&Path>, look: &LookSettings) -> Serv
     ServiceSliceReading { slice, cpu_idle, cpu_weight, why }
 }
 
-/// One slice's cpu.weight, io weight and memory.high as read now (gen3 boxweight.py `pane_line`): an io.weight that is not
-/// there is `Absent` (no io controller delegated: nothing to judge); anything else that does not read is `Unread`.
 pub fn pane_line(path: &Path) -> (PropValue, PropValue, PropValue) {
     let cpu = text(&path.join("cpu.weight"))
         .and_then(|t| t.trim().parse().ok())
@@ -517,8 +474,6 @@ pub fn pane_line(path: &Path) -> (PropValue, PropValue, PropValue) {
     (cpu, io, high)
 }
 
-/// Every slice directly under the user manager that a `box_weight.pane_slices` glob names, the first matching entry's
-/// weight, and its line as read (gen3 stack.py `sample_pane_slices`). Empty: no such slice, or the manager does not list.
 pub fn sample_pane_slices(manager: &Path, look: &LookSettings) -> Vec<PaneSliceReading> {
     let rules = look.pane_rules();
     let Ok(dir) = std::fs::read_dir(manager) else {
@@ -555,8 +510,6 @@ fn judged(s: &PaneSliceReading) -> Vec<JudgedProp> {
     )
 }
 
-/// One tool call scope's memory.high and io weight as read now (gen3 boxweight.py `tool_line`): an absent `io.weight` is
-/// `Absent` (no io controller delegated); anything else that does not read is `Unread`.
 pub fn tool_line(path: &Path) -> (PropValue, PropValue) {
     let high = match text(&path.join("memory.high")).as_deref().map(str::trim) {
         Some("max") => PropValue::Max,
@@ -577,8 +530,6 @@ pub fn tool_line(path: &Path) -> (PropValue, PropValue) {
     (high, io)
 }
 
-/// Every tool call scope under `<manager>/agents.slice` up to `TOOL_DEPTH` slices deep that a `box_weight.tool_scopes`
-/// glob names, with its memory.high and io.weight as read (gen3 boxweight.py `tool_scopes`, stack.py `sample_tool_scopes`).
 pub fn sample_tool_scopes(manager: &Path, look: &LookSettings) -> Vec<ToolScopeReading> {
     if look.tool_scopes.is_empty() {
         return Vec::new();
@@ -590,7 +541,6 @@ pub fn sample_tool_scopes(manager: &Path, look: &LookSettings) -> Vec<ToolScopeR
             continue;
         };
         for entry in entries.flatten() {
-            // file_type() does not follow symlinks (gen3 `is_dir(follow_symlinks=False)`).
             if !entry.file_type().is_ok_and(|t| t.is_dir()) {
                 continue;
             }
@@ -617,8 +567,6 @@ pub fn sample_tool_scopes(manager: &Path, look: &LookSettings) -> Vec<ToolScopeR
 
 // -- The held reading -------------------------------------------------------------------------------------------------
 
-/// One seat-bar run's acted-on marks (gen3 `holder.seat_births[unit]`): the run's `since` and whether its ask and stop
-/// obligations already opened.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct SeatMark {
     pub since: f64,
@@ -635,7 +583,6 @@ pub struct Hub {
     pub residents: ResidentState,
     pub manager: Option<PathBuf>,
     pub panes: Vec<PaneSliceReading>,
-    /// The tool call scopes and their lines as the latest look read them (gen3 `holder.tool_scopes`, 21c0fa5171).
     pub tools: Vec<ToolScopeReading>,
     /// The machine's reading: load, pressure, memory, disk, the hook p99 (hub.rs).
     pub reading: HubReading,
@@ -656,21 +603,14 @@ pub struct Hub {
     pub error: Option<String>,
     /// The bones clock's own cost over `bones.cost.window_s` as the latest look read it (hub.rs `clock_cost`).
     pub clock: Option<CostWindow>,
-    /// Why the stack wake's onsets did not read or persist (wake.rs), named on `fleet q stack` as gen3's query does.
     pub wake_error: Option<String>,
     /// The latest look's task births: the counter ring, its rates and the slice a look over the bar took (births.rs).
     pub births: Option<Births>,
-    /// The births storm the look holds (gen3 stack.py `_storm`, run by the hub look itself so a storm no later pass sees
-    /// is still held): its onset, last look and whether its one page went. The wake keeps it in the onset file.
     pub storm: Option<Storm>,
-    /// What the look read at the held storm's first look: its onset, the births item and the slice that look took. The
-    /// page carries these, whether or not the storm still blows when it is sent (gen3 `_storm` obligates with them).
+    /// What the look read at the held storm's first look: its onset, the births item and the slice that look took.
     pub storm_read: Option<(i64, StackItem, Option<births::Slice>)>,
-    /// The seat bar's acted-on runs (gen3 stack.py `holder.seat_births`): {seat cgroup: its run's since and which
-    /// steps already opened}. In memory only, as gen3's holder is.
     pub seat_births: BTreeMap<String, SeatMark>,
     last: Option<BTreeMap<String, ResidentUnitSample>>,
-    /// Each off slice's onset: one episode keeps one obligation (gen3 `weigh_onsets`).
     onsets: BTreeMap<String, i64>,
     /// One look's remedy writes share `box_weight.pane_pass_s`: (the look, when its budget ends).
     pass: Option<(f64, Instant)>,
@@ -680,8 +620,6 @@ pub struct Hub {
     tool_pass: Option<(f64, Instant)>,
     /// Live reader for the front's oldest running write attempt, bound once the front starts.
     attempt_reader: Option<super::deadlines::AttemptRead>,
-    /// The outside-in front reads (gen3 acceptq.py `accept_ring`/`accept` and deadlines.py
-    /// `deadline_calls`/`deadline_cursor`/`deadline_start` held in the hub reading).
     pub accept: super::acceptq::AcceptState,
     pub deadlines: super::deadlines::DeadlineState,
     /// The layers above the hub as the layers look last read them (layers.rs, on `timer:kernel:tick:stack-fab`).
@@ -692,13 +630,11 @@ pub struct Hub {
     pub store_opening: Option<super::StoreOpening>,
     /// Sole native front's hook tail summary (`hook_bar`, hook_bar.rs).
     pub hook_tail: Option<super::NativeFronts>,
-    /// The ANDON judge the look feeds each run and `fleet q stack` prints (health_passes::andon; gen3 andon.py).
     pub andon: Option<AndonHeld>,
 }
 
 pub type Held = Arc<Mutex<Hub>>;
 
-/// The ANDON judge the look feeds each run and `fleet q stack` prints (health_passes::andon; gen3 andon.py).
 pub type AndonHeld = Arc<Mutex<Andon>>;
 
 /// Bind the live front's oldest-running-attempt reader so each hub look judges `running attempts`
@@ -708,8 +644,6 @@ pub fn bind_attempt_reader(hub: &Held, reader: super::deadlines::AttemptRead) {
 }
 
 impl Hub {
-    /// The hub items the look feeds, as of `now` (gen3 stack.py `hub_items`, residents.py `items` and stack.py
-    /// `pane_slice_items`). A look older than four `stack.look_s` is no reading: the hub reading is broken.
     pub fn items(&self, now: f64) -> Vec<StackItem> {
         let (Some(at), Some(look)) = (self.at, &self.settings) else {
             return vec![StackItem::new(
@@ -764,7 +698,6 @@ impl Hub {
             ));
             items.extend(self.residents.items(&look.residents));
             if let Some(b) = &self.births {
-                // Births over their bar read against the hub gauges beside them (gen3 32983a417bb1's effect gate).
                 let born = births::items(&look.births, b, &items);
                 items.extend(born);
             }
@@ -828,8 +761,7 @@ impl Hub {
             .map(|s| boxweight_line_state(&judged(s)))
     }
 
-    /// The slices to open an obligation for: each off one with its onset, while the watch is on. An onset lasts while its
-    /// slice is held and not OK (gen3 stack.py `_mount_weigh` predicate).
+    /// The slices to open an obligation for: each off one with its onset, while the watch is on.
     fn offs(&mut self, now: i64, watch: bool) -> Vec<(PaneSliceReading, i64)> {
         let held: BTreeMap<String, PropJudge> = self
             .panes
@@ -914,7 +846,6 @@ pub struct Sample {
     pub(crate) stall: super::stall::StallReading,
 }
 
-/// One look over `roots` under `look`, the hook calls from `hook` (gen3 stack.py `hub_tick`'s reads).
 pub fn sample(roots: &Roots, look: &LookSettings, hook: Option<&HookCalls>) -> Sample {
     sample_in(roots, look, hook, None, None, None)
 }
@@ -957,10 +888,6 @@ pub type StoreOpeningRead = Arc<dyn Fn() -> Option<super::StoreOpening> + Send +
 /// Callback returning the sole native front's hook tail reading for `hook steady-state p99`.
 pub type HookTailRead = Arc<dyn Fn() -> super::NativeFronts + Send + Sync>;
 
-/// gen3 stack.py's `dict(steady, recent=recent_hook(setting, reading))` over this front's one hook ring
-/// (health_passes::andon::HookReading): the since-start steady p99 the look already judged (`sample_hub`) against
-/// `stack.hub.hook_p99_ms`, and the calls of the last `stack.andon.lift_s` for the lift, under the same start grace.
-/// With no hook host bound both stay unmeasured (state None), so ANDON reads UNKNOWN, never ok.
 pub fn andon_reading(reading: &HubReading, hook: Option<&HookCalls>, bars: &Bars, lift_s: f64) -> HookReading {
     let mut out = HookReading { bar_ms: Some(bars.hook_p99_ms), ..HookReading::default() };
     if let Some(p99_ms) = reading.hook_p99_ms {
@@ -976,7 +903,6 @@ pub fn andon_reading(reading: &HubReading, hook: Option<&HookCalls>, bars: &Bars
             .collect::<Vec<f64>>()
     });
     out.recent = Some(match walls {
-        // No hook host bound: no short window at all, so ANDON's long-bar fallback judges (gen3 window_s None).
         None => RecentHookReading::default(),
         Some(walls) => {
             let recent_p99 = p99(&walls);
@@ -1002,11 +928,6 @@ pub fn live_dead_triggers() -> DeadTriggersRead {
     Arc::new(|ignore: &[String], timeout: Duration| crate::dead_trigger::read_live(ignore, timeout))
 }
 
-/// The outside-in front reads the look adds each look (gen3 stack.py `accept_read` and `deadline_folder` live bindings):
-/// the front's state root (serve-phase.json and `run/` under it), the front recorder's folder, the listener table
-/// source (the kernel's sock_diag dump live; a test's table in a tooth), and the dead-trigger guard reader (live
-/// resident only; fixture in a tooth; None in pure/staged looks), plus optional store opening, hook tail,
-/// and path roots for receipt resolution. None bound: no accept, deadline, store, or hook-steady rows.
 pub struct FrontRead {
     pub root: PathBuf,
     pub deadline_folder: Option<PathBuf>,
@@ -1031,18 +952,12 @@ struct Look {
     cost: Option<CostRead>,
     /// Mounted periodic passes off the bones clock book (`Bones::timed_passes`).
     passes: Option<TimedPassesRead>,
-    /// Names the seat a seat cgroup is (gen3 stack.mount's `seat_of`); None: every run reads UNKNOWN and nobody is
-    /// asked (the hub item still names it).
     seat_of: Option<SeatOf>,
-    /// The births attribution slice (gen3 stack.mount's `births_slice`); None: `births::attribute` over `roots.proc`.
     births_slice: Option<births::SliceFn>,
-    /// Opens births obligations whether or not the pane-weigh runner is bound (gen3 `kernel.obligate`).
     opener: Opener,
     pending_rises: PendingRises,
-    /// Bound only with a runner: without one no obligation opens (gen3 mounts the subscription with `weigh_run` only).
     open: Option<Opener>,
     front: Option<FrontRead>,
-    /// ANDON, observed on each look and printed by `fleet q stack` (gen3 stack.py's `andon`).
     andon: AndonHeld,
 }
 
@@ -1065,6 +980,7 @@ impl Body for Look {
         let release_root = self.front.as_ref().and_then(|f| f.release_root.as_deref());
         let global_dir = self.front.as_ref().and_then(|f| f.global_dir.as_deref());
         let mut got = sample_in(&self.roots, &look, self.hook.as_ref(), release_root, global_dir, Some(&self.state_root));
+        got.reading.disk_runways = global_dir.and_then(|g| super::runway::read(g, &look.bars.disk_paths, at));
         if let Some(read) = self.front.as_ref().and_then(|f| f.dead_triggers.as_ref()) {
             got.reading.dead_triggers = Some(read(&look.dead_trigger_ignore, look.units_read_timeout));
         }
@@ -1093,8 +1009,6 @@ impl Body for Look {
             .map(|r| SkillsSnapshot { at, reading: r() });
         let timed_passes = self.passes.as_ref().map(|read| read());
         let clock = self.cost.as_ref().and_then(|read| read(at, look.cost.window_s));
-        // A look over the births bar takes its slice here, up to `stack.hub.births_slice_s` on this job's thread, as
-        // gen3's hub look did; the hub is not held meanwhile.
         let before = hold(&self.hub).births.clone();
         let mut born = match &self.births_slice {
             Some(slice) => {
@@ -1107,9 +1021,6 @@ impl Body for Look {
         let watch = look.pane_watch;
         let tool_watch = look.tool_watch;
         let tool_want = look.tool_want();
-        // The outside-in front reads (gen3 stack.py hub_tick): the accept queue from the kernel's sock_diag dump, never
-        // the front, and the handler deadlines from the front recorder's hour files. Both run only where a front root is
-        // bound; a test that binds none reads no rows.
         let mut front_reads = None;
         if let Some(front) = &self.front {
             let reader: &dyn Fn() -> io::Result<super::acceptq::ListenerTable> = match front.listeners.as_deref() {
@@ -1118,8 +1029,6 @@ impl Body for Look {
             };
             let sample = super::acceptq::sample(&look, &front.root, reader);
             let phase_pid = sample.as_ref().and_then(|s| s.phase.as_ref()).map(|p| p.pid);
-            // The owner candidates of this look (gen3 acceptq._candidates): each resident unit's processes the same look
-            // read (the pid half of its stable identity), then the pid serve-phase.json names.
             let mut candidates: Vec<(Option<String>, u32)> = Vec::new();
             if let Some(res) = &got.residents {
                 for (unit, s) in res {
@@ -1139,9 +1048,6 @@ impl Body for Look {
         }
         let attempt_reader = hold(&self.hub).attempt_reader.clone();
         let attempt_sample = attempt_reader.as_ref().map(|r| r.read());
-        // ANDON judges this look's hook bar (gen3 stack.py `hub_tick`'s `andon.observe`): the steady p99 the look read
-        // and the last stack.andon.lift_s of calls. Observed before publishing `hub` so `fleet q stack` reads matching
-        // state without nesting the two locks.
         {
             let mut andon = hold(&self.andon);
             andon.cfg = look.andon.clone();
@@ -1213,9 +1119,6 @@ impl Body for Look {
             }
             hub.storm = Some(storm);
         }
-        // The seat bar (gen3 stack.py `_seat_births`): a seat cgroup at or over its bar for the window gets ONE direct
-        // ask naming its spawner; past the stop line, with the stop on, ONE stop of the spawner's tree. A run no seat
-        // owns (UNKNOWN) asks nobody: the hub item names it and the hub's own bar and storm page as before.
         let seat_obs = seat_births(&mut hub, &born, &births_s);
         self.pending_rises.remember(&born.rise_pages);
         hub.births = Some(born);
@@ -1275,8 +1178,6 @@ fn slice_gone(path: &Path) -> Result<bool, String> {
     }
 }
 
-/// `pane-weigh/<slice>/<onset>`, due at once: discharged ONLY by a look that reads the slice on its line or its directory
-/// confirmed gone, never by a look that did not read it (gen3 stack.py `settled`).
 fn obligation(
     hub: &Held,
     manager: &Path,
@@ -1311,8 +1212,6 @@ fn obligation(
     }
 }
 
-/// `tool-weigh/<scope>/<onset>`, due at once: discharged ONLY by a look that reads the scope on its line or its
-/// directory confirmed gone (gen3 stack.py `TOOL_WEIGH` / `settled`, 21c0fa5171).
 fn tool_obligation(
     hub: &Held,
     scope: &ToolScopeReading,
@@ -1348,11 +1247,6 @@ fn tool_obligation(
     }
 }
 
-/// The seat bar's obligations for this look (gen3 stack.py `_seat_births`): each run no seat owns is skipped (UNKNOWN
-/// asks nobody); a named seat's run opens `stack/seat-births/ask/<unit>/<since>` once it has held
-/// `stack.hub.births_seat_window_s`, and `stack/seat-births/stop/<unit>/<since>` once it has held
-/// `stack.hub.births_seat_stop_s` with `stack.hub.births_seat_stop` on — each once per run, due at once, discharged by
-/// its remedy alone (gen3's `lambda k, now: None`).
 pub fn seat_births(hub: &mut Hub, born: &Births, s: &BirthsSettings) -> Vec<Obligation> {
     let runs = &born.seats;
     hub.seat_births.retain(|unit, _| runs.contains_key(unit));
@@ -1512,7 +1406,6 @@ mod rise_tests {
 /// The one runtime writer: an argv and the longest it may take; Err says why it was not set.
 pub type Run = Arc<dyn Fn(&[String], Duration) -> Result<(), String> + Send + Sync>;
 
-/// gen3 boxweight.py `set_unit`: `systemctl --user set-property --runtime <unit> <Property=value>...`.
 pub fn set_property_argv(unit: &str, assignments: &[String]) -> Vec<String> {
     ["systemctl", "--user", "set-property", "--runtime", unit]
         .iter()
@@ -1539,9 +1432,6 @@ pub fn systemctl() -> Run {
     })
 }
 
-/// The pane-weigh remedy over the look's held reading, writing through `run` (gen3 stack.py `_mount_weigh` `weigh`): it
-/// rechecks its own slice and sets only the properties that read off; a set that did not happen, or a slice still off
-/// after it, answers Retry, so the onset's one obligation is tried again every look.
 pub fn pane_weigh(state_root: PathBuf, hub: Held, run: Run) -> crate::kernel::RemedyFn {
     Box::new(move |b: &Breach| {
         let look = match LookSettings::load(&state_root) {
@@ -1633,9 +1523,6 @@ pub fn pane_weigh(state_root: PathBuf, hub: Held, run: Run) -> crate::kernel::Re
     })
 }
 
-/// The tool-weigh remedy over the look's held reading, writing through `run` (gen3 stack.py `_mount_weigh` `TOOL_WEIGH`,
-/// 21c0fa5171): it rechecks its own scope and sets only the properties that read off; a set that did not happen, or a
-/// scope still off after it, answers Retry, so the onset's one obligation is tried again every look.
 pub fn tool_weigh(state_root: PathBuf, hub: Held, run: Run) -> crate::kernel::RemedyFn {
     Box::new(move |b: &Breach| {
         let look = match LookSettings::load(&state_root) {
@@ -1740,9 +1627,6 @@ pub fn tool_weigh(state_root: PathBuf, hub: Held, run: Run) -> crate::kernel::Re
     })
 }
 
-/// Mount the look on `bones`, reading `roots` and the hook host's ring `hook`; with `run`, the pane-weigh remedy that
-/// writes through it; with `front`, the outside-in front reads (gen3 stack.py's `accept_read`/`deadline_folder`
-/// bindings); and `fleet q stack` over its held reading (view.rs). The handle is the held reading.
 pub fn mount(
     bones: &Bones,
     roots: Roots,
@@ -1765,8 +1649,6 @@ pub fn mount_with(
     mount_seat(bones, roots, run, hook, cost, None, None, front)
 }
 
-/// The same with the seat bar's seat resolver bound (gen3 stack.mount's `seat_of`): who a seat cgroup is, or None —
-/// every run then reads UNKNOWN and nobody is asked.
 #[allow(clippy::too_many_arguments, reason = "the look's bindings, each its own door the composition binds or leaves None")]
 pub fn mount_seat(
     bones: &Bones,

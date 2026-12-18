@@ -35,8 +35,6 @@ pub(super) static TABLE: [(&str, &[SeatVerb]); 6] = [
         verb("state", "<seat> [--json]", Answer(|d, _, r| Ok(seat_state(d, r)))),
         verb("who", "<seat> [--json]", Answer(|d, c, r| Ok(crate::who::seat_serve(d, c, r)))),
         verb("availability", "<seat> [--json]", Answer(|d, _, r| Ok(seatreads::availability(d, r)))),
-        // The console roster's one reader (gen3 doctor.py `check_verb` -> console_roster `seat_check`), bound by the front
-        // once the console exists; unbound it refuses naming the missing reader, never route_no_answer.
         verb("check", "<seat> [--json]", Answer(|d, _, r| Ok(seatreads::check(d, r)))),
         verb("doctor", "[<seat>...] [--json]", Elsewhere),
         verb("board", "[--json]", Answer(|d, _, r| Ok(roster::seat_board(d, r)))),
@@ -90,7 +88,6 @@ pub(super) static TABLE: [(&str, &[SeatVerb]); 6] = [
         verb("resume", "<seat>", Start(StartMode::Resume)),
         verb("relaunch", "<seat> [--now [WHY]] [--dry-run]", Answer(|d, c, r| Ok(seat_relaunch(d, c, r)))),
         verb("stop", "<seat> [--reason R] [--dry-run]", Answer(|d, c, r| Ok(seat_stop(d, c, r)))),
-        // gen3 `verbs.py:3242 down` / `:3291 up` pass `hosts`/proxy; the `_on` forms take a test's fake seams.
         verb("down", "<seat> [--reason R] [--print]", Answer(|d, c, r| Ok(downup::seat_down(d, c, r)))),
         verb("up", "<seat> [--print]", Answer(|d, c, r| Ok(downup::seat_up(d, c, r)))),
         verb("close", "<seat> --because TEXT [--force]", Answer(|d, c, r| Ok(seat_close(d, c, r)))),
@@ -98,8 +95,6 @@ pub(super) static TABLE: [(&str, &[SeatVerb]); 6] = [
         verb("thaw", "<seat>", Answer(|d, c, r| Ok(seat_thaw(d, c, r)))),
         verb("park", "<seat>", Answer(|d, c, r| Ok(d.seat_park(c, "park", r)))),
         verb("unpark", "<seat> --episode ID", Answer(|d, c, r| Ok(d.seat_park(c, "unpark", r)))),
-        // gen3 grammar (fleetd/seats/fold.py:31,60): `seat fold --dry-run` MAKES AND CHECKS a fold and places nothing; the
-        // carried seed (`seed_carried`, fold.py:346) rides the notice of the fold it writes.
         verb("fold", "<seat>|status <seat>|undo <seat> [--dry-run] [--json]", Answer(|d, c, r| Ok(match r.split_first() {
             Some((undo, rest)) if undo == "undo" => seat_fold_undo(d, c, rest),
             _ => seat_fold(d, c, r),
@@ -124,7 +119,6 @@ fn held(call: &Call<'_>) -> Option<std::collections::BTreeSet<String>> {
     identity::capability_set(identity::Subject::Context(call.caller.unwrap_or(&Value::Null)))
 }
 
-/// gen3 `fleetd/seats/seatwords.py` `USAGE`: what a bare `fleet seat` (or `fleet seat --help`) prints.
 pub(super) fn usage() -> String {
     const WIDTH: usize = 120;
     let mut out = String::from("usage: fleet seat <verb> [args]");

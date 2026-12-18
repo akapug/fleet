@@ -1,18 +1,6 @@
 //! The front's systemd watchdog (`fleetd.watchdog_s`): a front that hangs while its process lives is ended and started
 //! again by its service manager, as a crash already is (the unit's Restart=on-failure).
 //!
-//! Gen3's incident watch probed the front from outside and restarted it; gen5 never mounted that watch (fleet incidents
-//! status: "did not mount"), and its unit had WatchdogSec unset, so a front that stopped serving but stayed alive held the
-//! socket unanswered until a person restarted it. Here the front arms the manager's watchdog itself (sd_notify
-//! `WATCHDOG_USEC=`, which the manager takes over the unit's own WatchdogSec) and sends `WATCHDOG=1` from the accept
-//! loop's turns (fleetd_infra::accept::Acceptor::on_turn), never from a timer thread: a timer would keep pinging while the
-//! loop is wedged. A turn proves serving only while calls are answered, so a turn whose call pool is saturated sends no
-//! keepalive until a call runs to its end in the pool (Acceptor::finished; a parked wait's end, a timeout of a chat.wait
-//! beside the stuck pool, is not one): gen3's watch restarted a resident that did not answer a hello, and one whose every
-//! connection thread is stuck turns its loop on dials it cannot answer. Past the timeout with no keepalive the
-//! manager ends the front (WatchdogSignal, then SIGKILL) and restarts it; a busy front turns its loop on every dial it
-//! takes and answers calls, so busy is never silent.
-//!
 //! The front arms the watchdog only once its loop turns, so a release that predates this code never runs under it: a unit
 //! file needs no edit, and a rollback to such a release leaves no watchdog it does not answer. A reload disarms it
 //! (`WATCHDOG_USEC=0`) before the next front is named the unit's main process (handover.rs), and the next front arms it
@@ -194,10 +182,6 @@ mod tests {
         assert_eq!(take(&said), ["WATCHDOG=1"], "room in the pool is serving");
     }
 
-    /// gen3 df389563f1: one unanswered read restarts nothing, a run of them does, and an answer starts the run over. The
-    /// manager's rule (systemd WatchdogSec) plays here over the words the front sends: it ends the front once the timeout
-    /// passes since the newest keepalive. One silent stretch shorter than the timeout ends in a keepalive at the loop's next
-    /// turn, so the time counts from zero again; only a silence as long as the timeout itself restarts.
     #[test]
     fn one_missed_keepalive_restarts_nothing_and_the_next_answer_starts_the_timeout_over() {
         let timeout = Duration::from_secs(20);

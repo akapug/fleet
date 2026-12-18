@@ -13,7 +13,6 @@ fn inherited_window(smap: &Map<String, Value>, record: &Map<String, Value>, seat
     (positive_int_val(smap.get("seatconfig.auto_compact_window")).or(Some(1_000_000)), "seatconfig.auto_compact_window")
 }
 
-/// `fleet seat window <seat> [<tokens>|default] [--json]` (gen3 `cli_window.rs` / `window.py`, hotfix `9e5adc01890b`).
 pub(super) fn seat_window(duty: &SeatsDuty, call: &Call<'_>, rest: &[String]) -> CliAnswer {
     use crate::recipe::{DEFAULT_WINDOW_CAP, MIN_WINDOW_TOKENS, SEAT_WINDOWS_KEY, WINDOW_CAP_KEY};
     let (words, flags) = match parse(rest, &["--json"]) {

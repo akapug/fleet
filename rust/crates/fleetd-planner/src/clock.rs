@@ -1,6 +1,3 @@
-//! The owner's clock: now, and where an owner-zone calendar day ends (a cap word's `valid_until=YYYY-MM-DD` stands through
-//! that whole day in the owner's zone, gen3 fleetd/capwordvalues.py `word_day`). The zone and the calendar are
-//! fleetd_infra::time's (DECISIONS.md: time and time zones come only from there); this is the planner's reading of them.
 
 use fleetd_infra::time::{self, UtcTimestamp, Zone};
 use std::path::Path;
@@ -15,7 +12,6 @@ pub struct Clock {
 }
 
 impl Clock {
-    /// `zone` read from `<dir>/<zone>`; one that does not load is UTC with a note, as gen3's `owner_zone` reads it.
     pub fn new(now: f64, zoneinfo_dir: &Path, zone: &str) -> Clock {
         match Zone::load(zoneinfo_dir, zone) {
             Ok(z) => Clock {
@@ -72,7 +68,6 @@ pub fn utc_date_after(t: f64, days: i64) -> String {
         .map_or_else(String::new, UtcTimestamp::format_utc_date)
 }
 
-/// `2026-12-03T09:56:20Z`: the ledger's stamp (gen3 rows carry this form).
 pub fn utc_stamp(t: f64) -> String {
     UtcTimestamp::from_unix_parts(t.floor() as i64, 0)
         .map_or_else(String::new, UtcTimestamp::format_utc_seconds)

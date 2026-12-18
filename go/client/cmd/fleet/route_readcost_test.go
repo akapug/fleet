@@ -32,9 +32,6 @@ func TestAChatCallReadsItsRouteCatalogOnce(t *testing.T) {
 	}
 }
 
-// TestAChatCallReadsTheProjectionNeverTheWholeTable is the cost's own guard: a call dispatches by
-// routes-client.json and must not open routes.json at all, because that file is the prose and the dead
-// tables (task/11906: 167,715 of chat pending's 172,929 bytes were this one read).
 func TestAChatCallReadsTheProjectionNeverTheWholeTable(t *testing.T) {
 	tracer, err := exec.LookPath("strace")
 	if err != nil {

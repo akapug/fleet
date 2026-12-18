@@ -53,8 +53,7 @@ impl Duty for Seam {
     fn warm(&self) -> bool { self.chat.warm() }
     fn settled(&self, token: &str, delivered: bool) { self.chat.settled(token, delivered); }
     /// Duty 9's own readings (the rooms held parsed, the row-index parses, the wait plane, the publisher, the beacons).
-    /// 12-07: the seam took the trait's empty default, so the front's census never named duty 9's held rooms.
-    #[cfg(target_os = "linux")]
+    #[cfg(unix)]
     fn census(&self) -> Vec<fleetd_infra::heap::Reading> { self.chat.census() }
 
     fn call(&self, call: &Call<'_>) -> Result<Value, Refusal> {
@@ -79,7 +78,6 @@ fn receipt_global(global: &Path, named_home: Option<&Path>) -> Option<PathBuf> {
     if !fleet_home.is_absolute() || fleet_home.components().any(|c| c == Component::ParentDir) {
         return None;
     }
-    // Gen3 hooks/home.py user_home(): the parent of the *bound fleet home*, not process HOME.
     Some(fleet_home.parent()?.join(".fab/_global"))
 }
 
@@ -125,9 +123,6 @@ impl Seam {
         Context { name: seat.name.clone(), provenance: seat.provenance.clone(), domain_id }
     }
 
-    /// gen3 `seatauth.bind_identity` in the front's own identity store (its state root, the opening this process holds,
-    /// `shared::at`, the store that proves its callers): the identity's first native bind, once. A store that will not open
-    /// or will not take the record refuses the join, as gen3's raise does.
     fn bind(&self, seat: &EnrolledSeat) -> Result<(), String> {
         let key = seat.provenance.get("public_key_hex").and_then(Value::as_str).unwrap_or_default();
         let store = fleetd_seats::identity::store::shared::at(&self.state_root).map_err(|e| format!("identity bind: {}", e.text()))?;
@@ -186,8 +181,6 @@ impl SessionStartSeam for Seam {
         fleetd_chat::roster::register_record(self.store(), seat).map(|record| fleetd_seats::recipe::arm_names(&record)).unwrap_or_default()
     }
 
-    /// gen3 sessionstart.covering: a wait parked on this resident, else the oldest live registered waiting row of this
-    /// session, not an `--any` watch, whose output wakes its reader.
     fn covering(&self, seat: &str, session: &str) -> Option<String> {
         if self.chat.parked(seat) {
             return Some("a wait parked on fleetd".into());

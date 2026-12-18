@@ -1,21 +1,8 @@
-//! `identity.promote`: widen an enrolled seat's grants to a declared role's capabilities or to named
-//! catalog capabilities (gen3 `fleetd/seatauth.py` `promote`, `_promotion_plan`, `promotion_unchanged`).
-//!
 //! `fleet seat role <seat> <role> [--apply]` gives every capability of a declared role; `fleet seat grant
 //! <seat> <cap>[,<cap>]` gives the named catalog capabilities at once. `settings.scoped_set` and
 //! `autoswitch.run` are reserved for the dedicated [`super::grant`] writer, never promotion. Each call is ONE
 //! journaled operation under [`NAMESPACE`], as an `identity.add` act, through [`super::write::apply_operation`].
 //! `dry_run` reads the same plan under the same grants and writes nothing.
-//!
-//! The caller must hold `identity.add` (the store authorizes the operation's own verb) AND the policy
-//! capability `seats.promote_by` names ([`crate::identity::PROMOTE_BY`], read per call by the front and passed
-//! as `by`). A `by` that is not a catalog capability is `INVALID_CONFIGURATION` and grants nothing, exactly as
-//! gen3's `promotion_policy` refuses a broken setting.
-//!
-//! The recorded enrollment role (`identity_roles`) is immutable intent (schema.sql) and is NOT rewritten: a
-//! promotion is the journaled operation plus the grants it adds. A promotion whose plan adds nothing is the
-//! one no-op answer ([`Promoted::Unchanged`]): nothing is written and the operation row rolls back, as gen3's
-//! `Unchanged` raised inside the mutate does.
 
 use serde_json::{Map, Value};
 
@@ -28,15 +15,10 @@ use super::open::Opened;
 use super::write::{self, Context, Receipt};
 use super::StoreError;
 
-/// gen3's ctx namespace for a promotion (`seatauth.PROMOTE_NAMESPACE`, `seatauth.py:511`).
 pub const NAMESPACE: &str = "fleetd.identity.promote/1";
-/// The verb a promotion records: it is an `identity.add` act (`seatauth.py:583`).
 pub const VERB: &str = "identity.add";
 
-/// The sentinel an already-holding promotion aborts its mutation with; [`promote`] turns it into
-/// [`Promoted::Unchanged`]. It is a private code no other path produces, and the transaction rolls back
-/// before the caller sees it, so no operations row and no receipt survive (gen3's `Unchanged` raised
-/// inside `mutate`).
+/// The sentinel an already-holding promotion aborts its mutation with; [`promote`] turns it into [`Promoted::Unchanged`].
 const ALREADY_HOLDING: &str = "identity-promote-unchanged";
 
 /// The answer of an `identity.promote`: a committed receipt, the dry-run plan, or the no-op `Unchanged` line.
@@ -44,13 +26,11 @@ const ALREADY_HOLDING: &str = "identity-promote-unchanged";
 pub enum Promoted {
     /// The receipt of the operation that promoted (or a replay of it).
     Committed(Box<Receipt>),
-    /// The dry-run plan: what the promotion would add, with nothing written (`seatauth.py:569-577`).
     Preview(Value),
     /// The identity already holds everything asked for; nothing was written.
     Unchanged(String),
 }
 
-/// A validated `promote` request (`seatauth.promote`'s arguments, in gen3's order).
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct PromotionRequest {
     name: String,
@@ -64,7 +44,6 @@ struct PromotionRequest {
     what: String,
 }
 
-/// Validate the request shape and its capability words (`seatauth.py:563-583`), refusing each with gen3's word.
 fn validate_request(request: &Map<String, Value>) -> Result<PromotionRequest, StoreError> {
     let name = request.get("name").and_then(Value::as_str).unwrap_or("");
     if !valid_label(name) {
@@ -149,7 +128,6 @@ pub(crate) fn promotable_capabilities() -> impl Iterator<Item = &'static str> {
     CAPABILITIES.iter().copied().filter(|cap| !dedicated_grant_only(cap))
 }
 
-/// gen3's `invalid_capabilities` sentence, listing the catalog capabilities promotion accepts.
 fn invalid_capabilities() -> StoreError {
     let allowed: Vec<&str> = promotable_capabilities().collect();
     StoreError::new(
@@ -158,7 +136,6 @@ fn invalid_capabilities() -> StoreError {
     )
 }
 
-/// What validate learned, for the mutate to consume (gen3's `_promotion_plan` result).
 struct PromotionPlan {
     enrolled_role: Option<String>,
     principal_id: String,
@@ -166,10 +143,6 @@ struct PromotionPlan {
     added: Vec<String>,
 }
 
-/// gen3's `_promotion_plan` (`seatauth.py:530-550`), read in the caller's transaction.
-///
-/// The recorded enrollment role (`identity_roles`) is immutable intent and is not rewritten. The target must be
-/// a live SEAT key in the caller's project/repository, else `AUTH_DENIED` with gen3's wording.
 fn promotion_plan(
     tx: &mut dyn Tx,
     caller: &Context,
@@ -177,7 +150,6 @@ fn promotion_plan(
     wanted: &[String],
     by: &str,
 ) -> Result<PromotionPlan, StoreError> {
-    // gen3 `store.require(conn, context, by)`.
     write::authorize(tx, caller, by)?;
     let project = caller.project_id.clone();
     let repo = caller.repo_id.clone();
@@ -223,7 +195,6 @@ fn promotion_plan(
     Ok(PromotionPlan { enrolled_role, principal_id: principal_id.to_owned(), held: held.into_iter().collect(), added })
 }
 
-/// gen3's `AUTH_DENIED` wording for a name that is not an enrolled seat key here.
 fn not_an_enrolled_seat(name: &str) -> StoreError {
     StoreError::new(
         code::AUTH_DENIED,
@@ -231,7 +202,6 @@ fn not_an_enrolled_seat(name: &str) -> StoreError {
     )
 }
 
-/// Run `identity.promote`: validate, then a dry-run read or one journaled operation (`seatauth.py:552-617`).
 pub fn promote<D: Driver>(
     store: &mut Opened<D>,
     caller: &Context,
@@ -262,8 +232,6 @@ pub fn promote<D: Driver>(
     );
     payload.insert("by".to_owned(), Value::String(ask.by.clone()));
 
-    // State computed in `validate` and consumed by `mutate`, exactly as gen3 closes over `plan`
-    // (`seatauth.py:579-591`). The two callbacks are taken at once, so the plan rides a `RefCell`.
     let plan = std::cell::RefCell::new(None::<PromotionPlan>);
     let mut validate = |tx: &mut dyn Tx| -> Result<(), StoreError> {
         *plan.borrow_mut() = Some(promotion_plan(tx, caller, &ask.name, &ask.wanted, &ask.by)?);
@@ -300,7 +268,6 @@ pub fn promote<D: Driver>(
     }
 }
 
-/// The dry-run plan as gen3 answers it (`seatauth.py:569-577`): the plan with `principal_id` removed.
 fn preview_doc(ask: &PromotionRequest, plan: &PromotionPlan) -> Value {
     serde_json::json!({
         "name": ask.name,
@@ -312,7 +279,6 @@ fn preview_doc(ask: &PromotionRequest, plan: &PromotionPlan) -> Value {
     })
 }
 
-/// gen3 `promotion_unchanged(name, what)` / `unchanged.said`: the one no-op line, word for word.
 pub fn unchanged_line(name: &str, what: &str) -> String {
     format!("identity {name}: already holding {what}: nothing was written and nobody was told")
 }

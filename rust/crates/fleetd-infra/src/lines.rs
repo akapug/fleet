@@ -1,9 +1,4 @@
-//! An append-only ledger read line by line through one bounded buffer, never whole (12-07: the gen5 front's cold-start and
-//! fold readers read whole ledgers into one buffer and split it, so a 20 MB chat room, the 1.3 GB chat journal or the
-//! 5.5 MB owner-words record each cost a buffer the file's size, glibc mapped them at 32-512 MiB and the arenas kept the
-//! high water of the rows parsed beside them). A reader here holds one buffered window ([`BUF_BYTES`]) and the line it is
-//! on, never more than the line bound; it can start at any offset (a cursor, or a tail of the file) and says where each
-//! line starts so a resumed fold can keep its cursor.
+//! An append-only ledger read line by line through one bounded buffer, never whole.
 //!
 //! The bound is `fleetd.ledger_line_max_bytes` (default [`LINE_MAX_BYTES`]): a line longer than it is consumed through its
 //! newline but not held, and yielded as over long with no bytes, so a caller counts it as the torn or unreadable row it
@@ -22,13 +17,39 @@ pub const BUF_BYTES: usize = 64 << 10;
 
 static LINE_MAX: AtomicUsize = AtomicUsize::new(LINE_MAX_BYTES);
 
+#[cfg(any(test, feature = "test-support"))]
+thread_local! {
+    static THREAD_LINE_MAX: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+}
+
 /// Set the process's line bound (`fleetd.ledger_line_max_bytes`, read by the front at start); 0 is taken as 1.
 pub fn set_line_max(bytes: usize) {
-    LINE_MAX.store(bytes.max(1), Ordering::Relaxed);
+    let bound = bytes.max(1);
+    #[cfg(any(test, feature = "test-support"))]
+    {
+        let scoped = THREAD_LINE_MAX.with(|slot| {
+            if slot.get().is_some() {
+                slot.set(Some(bound));
+                true
+            } else {
+                false
+            }
+        });
+        if scoped {
+            return;
+        }
+    }
+    LINE_MAX.store(bound, Ordering::Relaxed);
 }
 
 /// The process's line bound: [`LINE_MAX_BYTES`] until the front sets its setting.
 pub fn line_max() -> usize {
+    #[cfg(any(test, feature = "test-support"))]
+    {
+        if let Some(bound) = THREAD_LINE_MAX.with(std::cell::Cell::get) {
+            return bound;
+        }
+    }
     LINE_MAX.load(Ordering::Relaxed)
 }
 
@@ -210,6 +231,15 @@ impl<R: Read> Iterator for TextLines<R> {
         got
     }
 }
+
+#[cfg(any(test, feature = "test-support"))]
+#[path = "../tests/support/test_lines.rs"]
+#[doc(hidden)]
+mod test_lines;
+
+#[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
+pub use test_lines::{scope_thread_line_max, LineMaxGuard};
 
 #[cfg(test)]
 mod tests {

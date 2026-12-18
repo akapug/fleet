@@ -1,11 +1,6 @@
-//! The words of a row: gen3's one-field normalisation (fleetd/follow.py `_text`) and the readings a close is judged by
-//! (fleetd/taskverbs.py: a bare verdict, a checkable token, a cited land, a named fold, a cited commit). Gen3 reads these
-//! with regular expressions; no regex crate is vendored, so each is a small scanner, its pattern quoted above it.
 
-/// One field's characters on the record (gen3 TEXT_MAX): a row stays well inside the ledger's line cap.
 pub const TEXT_MAX: usize = 600;
 
-/// Whitespace collapsed to single spaces, cut at TEXT_MAX characters (gen3 `_text`).
 pub fn field(value: &str) -> String {
     cut(&collapse(value), TEXT_MAX)
 }
@@ -30,13 +25,10 @@ pub fn strerror(e: &std::io::Error) -> String {
     s
 }
 
-/// Python's `repr(s)` and `ascii(s)` of a str (fleetd-infra text.rs, the one copy every gen3 `%r` port shares).
 pub use fleetd_infra::text::{ascii, repr};
 
-/// gen3 pk.launder: controls, format characters and line/paragraph separators gone; a tab kept.
 pub fn scrub(s: &str) -> String { s.chars().filter(|c| *c == '\t' || !crate::notes::refused(*c)).collect() }
 
-/// gen3 workread._clip: at most `cap` UTF-8 bytes on a character boundary, an ellipsis marking a cut.
 pub fn clip(s: &str, cap: usize) -> String {
     if s.len() <= cap { return s.to_owned(); }
     let mut end = cap;
@@ -66,7 +58,6 @@ const FILE_EXTS: [&str; 17] = [
     "lock", "cfg", "ini", "go",
 ];
 
-/// gen3 SPECIFIC: a path, a file, a command or flag, a count, an id, a quoted string or a sha.
 pub fn specific(reason: &str) -> bool {
     // a path: (?:^|[\s(])(?:/|~/|\./)[\w./-]+  and  a flag: \s--[\w-]
     for (i, c) in reason.char_indices() {
@@ -112,14 +103,12 @@ pub fn specific(reason: &str) -> bool {
     })
 }
 
-/// gen3 VERDICT_WORDS: the words a close that only says "finished" is made of.
 const VERDICT_WORDS: &str = "done fixed ok okay complete completed finished resolved closed handled addressed sorted verified tested \
 checked works working good great perfect fine yes n/a na none nothing no not needed required necessary further action todo to \
 do anymore any more left remaining remains everything all set this that it is was has been now already just simply basically \
 really very quite totally fully completely 100 percent thanks thank you the and or but with for in on at by as per above below \
 so we i have had did does see comment comments note notes";
 
-/// gen3 bare_verdict without the row: a short run of verdict and filler words, with no checkable token.
 pub fn bare_verdict(reason: &str) -> bool {
     if specific(reason) { return false; }
     let lower = reason.to_lowercase();
@@ -130,7 +119,6 @@ pub fn bare_verdict(reason: &str) -> bool {
     !words.is_empty() && words.len() <= 6 && words.iter().all(|w| VERDICT_WORDS.split_whitespace().any(|v| v == *w))
 }
 
-/// gen3 LAND_CITED: `(?<!not )(?<!never )\blanded\b|\bLAND\s+\d+\b`, case-insensitive.
 pub fn land_cited(text: &str) -> bool {
     let lower = text.to_lowercase();
     runs(&lower).into_iter().any(|(at, run)| {
@@ -143,8 +131,6 @@ pub fn land_cited(text: &str) -> bool {
     })
 }
 
-/// gen3 fold_named: the id a close folds the row into ("superseded by", "duplicate of", "dup of", "folded into",
-/// "merged into" an id), unless a negation stands within the 24 characters before the phrase.
 pub fn fold_named(reason: &str) -> Option<String> {
     let lower = reason.to_lowercase();
     for phrase in ["superseded by", "duplicate of", "dup of", "folded into", "merged into"] {
@@ -173,8 +159,6 @@ pub fn fold_named(reason: &str) -> Option<String> {
     None
 }
 
-/// gen3 commitproof COMMIT_WORDS: the words that turn a hex run they name into a commit citation (`sha-`, `commit:`,
-/// `landed `...), the singular and an `s` both read.
 const COMMIT_WORDS: [&str; 11] = [
     "sha", "commit", "tip", "landed", "land", "merged", "pushed", "built", "gated", "fixed in", "fix",
 ];
@@ -192,12 +176,6 @@ fn commit_word_tail(head: &str) -> Option<usize> {
         .max()
 }
 
-/// gen3 commitproof.CHAT_CITED, the part that matters for the commit door: a typed chat receipt — `chat:hex`, `msg:hex`,
-/// `chat_id:hex`, `chat-id:hex`, `chat:room/hex`, or `#room hex` (8 to 64 hex digits) — is a CHAT receipt, never a commit
-/// sha. gen3 strips every such span before it reads commit tokens, so a close citing a chat receipt is not misparsed as a
-/// commit proof (and never misrefused by name). Each match is replaced by one space; every byte outside a match is kept
-/// as `note` had it, so the result is a plain ASCII-space substitution. All patterns here are ASCII, so the walk is over
-/// `note`'s own bytes (a non-ASCII byte never matches an ASCII pattern).
 fn strip_chat_citations(note: &str) -> String {
     let bytes = note.as_bytes();
     let (mut out, mut i) = (String::with_capacity(note.len()), 0);
@@ -233,8 +211,6 @@ fn end_hex_receipt(bytes: &[u8], at: usize) -> Option<usize> {
     (8..=64).contains(&run).then_some(at + run)
 }
 
-/// gen3 CHAT_CITED first arm at `at`: `(chat|msg|chat_id|chat-id)(:|/|_id:)(?:[\w.-]+/)?[0-9a-fA-F]{8,64}`; the end byte
-/// past the hex, or None. Alternation is tried longest-word-first so `chat_id` wins over `chat`.
 fn end_chat_word(bytes: &[u8], at: usize) -> Option<usize> {
     for word in ["chat_id", "chat-id", "chat", "msg"] {
         if !ascii_starts(bytes, at, word) { continue; }
@@ -249,7 +225,6 @@ fn end_chat_word(bytes: &[u8], at: usize) -> Option<usize> {
     None
 }
 
-/// gen3 CHAT_CITED second arm at `at`: `#[A-Za-z][\w.-]*[ \t]+[0-9a-fA-F]{8,64}`; the end byte past the hex, or None.
 fn end_chat_hash(bytes: &[u8], at: usize) -> Option<usize> {
     if bytes.get(at) != Some(&b'#') || !bytes.get(at + 1).is_some_and(u8::is_ascii_alphabetic) {
         return None;
@@ -260,33 +235,86 @@ fn end_chat_hash(bytes: &[u8], at: usize) -> Option<usize> {
     (k > j).then(|| end_hex_receipt(bytes, k)).flatten()
 }
 
-/// gen3 commitproof.cited: every commit-shaped token in `note`, in the order written, each once. Two shapes, exactly as
-/// gen3 reads them: COMMIT_NAMED (a commit word, a separator, then 7 to 64 hex digits, even all-digit) and COMMIT_CITED
-/// (7 to 64 hex digits standing alone `(?<![\w:-])`, not all-digit). The character before a bare token excludes a word
-/// character, `:` and `-`, so `decide:deadbeef`, `sha-abc1234` and `x3fbd936e` are not read as bare shas.
+/// End byte past a driver transcript filename at `at` — `driver.` then a body of filename-safe words (`[A-Za-z0-9._-]`) then `.log` — or None.
+fn end_driver_log(bytes: &[u8], at: usize) -> Option<usize> {
+    if !ascii_starts(bytes, at, "driver.") {
+        return None;
+    }
+    let body = at + "driver.".len();
+    let mut k = body;
+    while k < bytes.len() && (bytes[k].is_ascii_alphanumeric() || matches!(bytes[k], b'_' | b'.' | b'-')) {
+        if k > body && ascii_starts(bytes, k, ".log") {
+            // A filename ends at `.log`; the byte after it (a word char, `.` or `-`) would make it a longer name.
+            let end = k + ".log".len();
+            return match bytes.get(end) {
+                None => Some(end),
+                Some(&b) if b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-') => None,
+                _ => Some(end),
+            };
+        }
+        k += 1;
+    }
+    None
+}
+
+/// Each driver transcript filename in `note` replaced by one space, every byte outside a match kept as `note` had it —
+/// the same substitution `strip_chat_citations` makes, so a log reference never leaves a commit-shaped token behind.
+fn strip_driver_logs(note: &str) -> String {
+    let bytes = note.as_bytes();
+    let (mut out, mut i) = (String::with_capacity(note.len()), 0);
+    while i < bytes.len() {
+        if let Some(end) = end_driver_log(bytes, i) {
+            out.push(' ');
+            i = end;
+            continue;
+        }
+        let ch_len = note[i..].chars().next().map_or(1, char::len_utf8);
+        out.push_str(&note[i..i + ch_len]);
+        i += ch_len;
+    }
+    out
+}
+
+/// The commit-shape checks both arms share: a run of 7 to 64 hex digits, not followed by `-` (a trailing `-` makes it a
+/// longer word, e.g. `sha-abc1234`).
+fn sha_run_ok(lower: &str, at: usize, run: &str) -> bool {
+    (7..=64).contains(&run.len())
+        && run.bytes().all(|b| b.is_ascii_hexdigit())
+        && !lower[at + run.len()..].starts_with('-')
+}
+
+fn bare_sha_at(lower: &str, at: usize, run: &str) -> bool {
+    sha_run_ok(lower, at, run)
+        && !run.bytes().all(|b| b.is_ascii_digit())
+        && !lower[..at].ends_with([':', '-'])
+        && lower[..at].chars().next_back().is_none_or(|c| !is_word(c))
+}
+
 pub fn cited(note: &str) -> Vec<String> {
-    let lower = strip_chat_citations(note).to_lowercase();
+    let lower = strip_chat_citations(&strip_driver_logs(note)).to_lowercase();
     let mut out: Vec<String> = Vec::new();
     for (at, run) in runs(&lower) {
-        if !(7..=64).contains(&run.len()) || !run.bytes().all(|b| b.is_ascii_hexdigit()) || lower[at + run.len()..].starts_with('-') {
+        if !sha_run_ok(&lower, at, run) {
             continue;
         }
         // COMMIT_NAMED: the separator run `[-:=/_\s]+` then the digits, the whole preceded by a non-word `(?<![\w])`.
         let head = lower[..at].trim_end_matches(|c: char| c.is_whitespace() || "-:=/_".contains(c));
         let named = head.len() < at
             && commit_word_tail(head).is_some_and(|n| head[..head.len() - n].chars().next_back().is_none_or(|c| !is_word(c)));
-        // COMMIT_CITED: standing alone, not all-digit. `(?<![\w:-])` is the character before, a word char, `:` or `-`.
-        let bare = !run.bytes().all(|b| b.is_ascii_digit())
-            && !lower[..at].ends_with([':', '-'])
-            && lower[..at].chars().next_back().is_none_or(|c| !is_word(c));
-        if (named || bare) && !out.iter().any(|t| t == run) {
+        // COMMIT_CITED: standing alone, not all-digit (bare_sha_at).
+        if (named || bare_sha_at(&lower, at, run)) && !out.iter().any(|t| t == run) {
             out.push(run.to_owned());
         }
     }
     out
 }
 
-/// gen3 commitproof.commit_cited: the question "does `note` cite a commit at all" — whether `cited` finds one.
+/// Whether `note` cites a BARE commit-shaped sha — the shape a chat message id is mistaken for: a 7-to-64 hex run standing alone, not all digits, after the driver-log and typed-chat strips.
+pub fn cites_bare_sha(note: &str) -> bool {
+    let lower = strip_chat_citations(&strip_driver_logs(note)).to_lowercase();
+    runs(&lower).into_iter().any(|(at, run)| bare_sha_at(&lower, at, run))
+}
+
 pub fn commit_cited(note: &str) -> bool { !cited(note).is_empty() }
 
 #[cfg(test)]
@@ -314,7 +342,7 @@ mod tests {
     }
 
     #[test]
-    fn verdicts_lands_folds_and_commits_read_as_gen3_reads_them() {
+    fn verdicts_lands_folds_and_commits_read_as_prior_reads_them() {
         assert!(bare_verdict("done"));
         assert!(bare_verdict("Fixed, works now."));
         assert!(!bare_verdict("the alarm no longer fires"));
@@ -332,7 +360,6 @@ mod tests {
 
     #[test]
     fn a_chat_receipt_is_never_read_as_a_commit_citation() {
-        // gen3 CHAT_CITED strips these before reading commits: a close citing a chat receipt is not misrefused by name.
         assert_eq!(cited("chat:room/abcdef12"), Vec::<String>::new());
         assert_eq!(cited("msg:deadbeef"), Vec::<String>::new());
         assert_eq!(cited("chat_id:cafebabe"), Vec::<String>::new());
@@ -342,8 +369,34 @@ mod tests {
         assert_eq!(cited("chat:room/abcdef12 landed 3fbd936e2f"), vec!["3fbd936e2f".to_owned()]);
         // A bare sha is still a commit; the strip only removes a typed chat receipt.
         assert!(commit_cited("landed 3fbd936e2f"));
-        // A word that merely ends in `chat` is not a receipt: `batch:abcdef12` names no `chat` prefix at a boundary gen3
-        // strips, and the run is not a bare sha either (preceded by `:`) — so nothing reads.
         assert_eq!(cited("batch:abcdef12"), Vec::<String>::new());
+    }
+
+    #[test]
+    fn a_driver_log_filename_is_never_read_as_a_commit_citation() {
+        for blob_only in [
+            "driver.pinned.0123456789ab.1734456789.log",
+            "see driver.pinned.0123456789ab.1734456789.log",
+            "driver.recovery.991.log",
+            "driver.12-3-4.991.log",
+            "driver.pinned.put-back.1734456789.log",
+        ] {
+            assert_eq!(cited(blob_only), Vec::<String>::new(), "{blob_only}");
+            assert!(!commit_cited(blob_only), "{blob_only}");
+            // A blob-only filename is never proof: the door is not even invoked.
+            assert!(!cites_bare_sha(blob_only), "{blob_only}");
+        }
+        // A driver log beside a real commit still reads the commit and only the commit.
+        assert_eq!(
+            cited("landed 3fbd936e2f see driver.pinned.0123456789ab.1734456789.log"),
+            vec!["3fbd936e2f".to_owned()]
+        );
+        assert!(commit_cited("cure abc1234def, driver.pinned.0123456789ab.1734456789.log"));
+        // The strip is the filename, not a bare hex that merely sits beside one: a bare sha still reads.
+        assert!(cites_bare_sha("agreed 9544ecae7b5f"));
+        // A typed chat receipt beside a driver log reads neither as a commit.
+        assert_eq!(cited("chat:room/abcdef12 driver.pinned.0123456789ab.1734456789.log"), Vec::<String>::new());
+        // A word that merely starts with `driver` but is not a `.log` filename is left alone.
+        assert!(commit_cited("drivers 3fbd936e2f"));
     }
 }

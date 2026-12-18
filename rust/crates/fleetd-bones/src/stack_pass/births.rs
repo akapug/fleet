@@ -1,62 +1,3 @@
-//! The hub's task births per second, barred in the stack's hub layer with the cgroups they came from (gen3
-//! fleetd/bones/births.py at a8e73dcfbc: hotfix 101e0cb2e15f and its Codex FIX 673018347891; docs/duty5-bones.md).
-//!
-//! Owner, 12-03 8:22pm PT: "set a standard for births". That evening births ran 126-324/s and nothing flagged it: the hub
-//! had a reading and no bar, and a rate with no bar cannot page.
-//!
-//!   task births   /proc/stat `processes` (every fork and clone since boot, threads included) per look, as a per-look
-//!                 rate; the median of those rates over `stack.hub.births_window_s` against `stack.hub.births_per_s_bar`.
-//!                 At or over it the item reads broken; with under half a window of looks it reads unmeasured, never ok;
-//!                 a counter that does not read is unmeasured with why, never 0 (gen3 returned no item for that case).
-//!   storm         every look's rate at or over `stack.hub.births_storm_per_s` for at least `stack.hub.births_storm_s`
-//!                 running, no two looks further apart than `stack.hub.births_gap_s` (one long gap is one average, never
-//!                 a sustained run). A storm reads broken whatever the median says, and is held ONCE from its onset
-//!                 (`hold`, gen3 stack.py `_storm`): a run resuming within `stack.hub.births_storm_s` of its last look is
-//!                 the same storm, and the stack wake pages it at its onset with the item's reading and bar.
-//!
-//! FROM WHAT, FROM THE KERNEL'S FORK STREAM (gen3 76fc9ae2e988). A look over the bar takes its attribution the same look
-//! (`look`) over a `stack.hub.births_slice_s` slice: the process events connector (fleetd-infra proc_events.rs) hands
-//! the slice one FORK per task created, threads included, with its parent, one EXEC per exec (its new name is read then)
-//! and one EXIT per task gone. So every birth has a parent even when the child is gone in a millisecond: a thread's
-//! spawner is its own process, a process's its parent. A spawner born in the slice itself (a `bash -c` per call, a
-//! short-lived `git` with threads) rolls up into the first ancestor that was not, the process that keeps spawning; that
-//! root's cgroup, argv, start time and reaped children's CPU (cutime+cstime) are read from /proc once, at its first fork,
-//! while it is alive, and its reaped CPU again at the slice's end. The reading names the top `stack.hub.births_top`
-//! spawners and cgroups as shares of /proc/stat `processes` over the same slice, and the spawners whose reaped children
-//! spent the most CPU (the short-lived cores rise.rs pages on). A birth whose every ancestor was gone before it could be
-//! read is unowned, never dropped. The slice stops at `stack.hub.births_slice_cpu_ms` of its own thread CPU and says so.
-//! An overrun or missing/regressed terminal birth counter leaves attribution unread, independently of the host rate.
-//! A CPU-budget cut retains observed counts, but no aggregate reaped CPU is measured on a cut or without all roots' CPU
-//! endpoints from the same task generations.
-//! No process is started and /proc is never listed. Why not the sampler alone (gen3 12-05): a storm at 818/s read 70 of
-//! 592 births by /proc and called 400 exited; a 500-child fixture named its parent for 25 of 500.
-//!
-//! THE FALLBACK. Where the connector does not open (a kernel before 6.6 without CAP_NET_ADMIN, a sandbox refusing
-//! AF_NETLINK) the slice says why and reads the old way: /proc/sys/kernel/ns_last_pid every `stack.hub.births_poll_ms`
-//! (PIDs are handed out in order, threads from the same allocator) and, for each id handed out since, /proc/<id>/stat (an
-//! id whose task started before the slice was occupied and skipped, no birth) and /proc/<id>/cgroup; a task gone before it
-//! is read counts as exited. A /proc that is not the host's (a fixture) reads that way too. A listener or a /proc whose
-//! forks stand still while the counter moves is a pid namespace not the host's, and says it cannot see, never a share.
-//! Measured on the gen3 hub 12-05: a 2 s stream slice over ~370 births/s cost 40 ms CPU; 12-03 the sampler cost 25 ms a
-//! 1 s slice at ~130 births/s.
-//!
-//! The slice sleeps through its ticks on the caller's thread (gen3's hub look did the same); its wall is
-//! `stack.hub.births_slice_s`, taken on a look over the bar and on the first look of each minute while the rise is on
-//! (rise.rs: the minute's short-lived cores and its parents).
-//!
-//! THE SEAT BAR (gen3 hotfix bcf19ae19142, 12-04). The same slice, on the same look, also judges each SEAT cgroup
-//! (`seat_unit`: agents-<seat>.slice, agents-lsp-<seat>.slice, or a pane host's per-pty orca_pty_*.scope) against
-//! `stack.hub.births_seat_bar_per_s`: the fork stream, folded by the root spawner's cgroup, names the process that
-//! spawned most of the cgroup's births with its argv, and that one's top child kind (its exec name, `thread <comm>`, or
-//! `fork (no exec)`); the sampler reads /proc/<id>/status (Tgid, PPid, Name) and /proc/<id>/cmdline per task instead. `seat_runs`
-//! folds a seat cgroup's looks at or over the bar into a run (no two looks further apart than `stack.hub.births_gap_s`).
-//! At `stack.hub.births_seat_window_s` the stack asks THAT seat directly (look.rs opens `stack/seat-births/ask/...`,
-//! wake.rs pages `ask_text`), once per run; past `stack.hub.births_seat_stop_s`, with `stack.hub.births_seat_stop` on,
-//! `stop_tree` SIGSTOPs the spawner and its descendants and the seat is told the exact `kill -CONT`. `seat_of` names a
-//! seat only when exactly one seat name folds to the unit's stem, or the pane map names the pane scope; anything else
-//! reads UNKNOWN and DMs nobody. The stop re-reads the spawner first: a pid whose start time moved (reused), that left
-//! the cgroup, or whose comm or argv matches a `stack.hub.births_seat_spare` glob is never stopped. Only the live
-//! resident binds a signaller (`live_kill`).
 
 use super::rise::{MinuteSample, Rise, RisePage, RiseSettings};
 use super::{fmt_g, LayerState, StackItem};
@@ -70,33 +11,20 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-/// The hub layer item (gen3 `births.NAME`).
 pub const NAME: &str = "task births";
-/// The hub items whose bars say whether births over their own bar did harm (gen3 32983a417bb1 `births.EFFECTS`): over
-/// the births bar the item breaks only with one of these past its bar, or unread.
 pub const EFFECTS: [&str; 2] = ["load5 per core", "cpu pressure avg60"];
 /// Slices that hold unrelated scopes and services side by side: a scope under one of these keeps its own name.
 const SHARED: [&str; 6] = ["app.slice", "background.slice", "session.slice", "system.slice", "user.slice", "init.scope"];
-/// A pane host's slice holds one scope per pane, each its own seat or the owner's shell: a scope under it keeps its
-/// own name (gen3 `_SHARED_PREFIX`).
 const SHARED_PREFIX: [&str; 1] = ["orca_ptys_"];
-/// A pane host's per-pty scope (fleetd/seats/freezeverb.py), which a seat's processes sit in when the host started it.
 pub const PANE_SCOPE: &str = "orca_pty_";
-/// How many argv samples one spawner's child kind keeps reading for: the first that reads is the one named (gen3
-/// `_ARGV_MAX`; an argv line is cut at this many characters).
 const ARGV_MAX: usize = 200;
-/// procfs gives a task's start time in USER_HZ ticks, 100 for every userspace reader (Linux's ABI; gen3
-/// `os.sysconf("SC_CLK_TCK")`).
 const USER_HZ: f64 = 100.0;
-/// After a wrap at pid_max the kernel hands ids out again from above 300 (its RESERVED_PIDS; gen3 `_ids`).
 const RESERVED_PIDS: u64 = 300;
-/// The kernel's ceiling, read when pid_max does not (gen3 `_pid_max`).
 const PID_MAX: u64 = 4_194_304;
 /// One /proc/stat read is bounded at 1 MiB (its intr line grows with the interrupts); a task's own file at 4 KiB.
 const STAT_MAX: u64 = 1 << 20;
 const TASK_MAX: u64 = 4096;
 
-/// The births keys, read from the live settings at each look (settings.rs specs: gen3's keys, defaults and bounds).
 #[derive(Clone, Debug, PartialEq)]
 pub struct BirthsSettings {
     pub look_s: f64,
@@ -126,30 +54,20 @@ pub struct BirthsSettings {
     pub rise: RiseSettings,
 }
 
-/// The signaller the seat bar's stop uses (gen3 `kill`, `os.kill`): only the live resident binds one
-/// (`live_kill`); a built or test kernel stops nothing and says so.
 pub type Kill = Arc<dyn Fn(u32, i32) -> Result<(), String> + Send + Sync>;
 
-/// Names the seat a seat cgroup is, or None (UNKNOWN — never a guess); gen3 `births.resolver`'s `seat_of`.
 pub type SeatOf = Arc<dyn Fn(&str) -> Option<String> + Send + Sync>;
 
-/// The seat's own live main-process pids (gen3 `_seat_mains`, `seatwho.seat_pids`): a spawner or descendant that is
-/// one is never stopped — stopping it would stop the reader of its own SIGCONT. Bound by the live resident's seat
-/// census; unbound, nothing is spared by it (the spare globs still hold).
 pub type Mains = Arc<dyn Fn(&str) -> std::collections::BTreeSet<u64> + Send + Sync>;
 
-/// The seat bar's stop arm as the wake binds it (gen3 stack.py `_mount_wake`'s `kill` and `births.stop_tree`'s
-/// `mains`): only the live resident fills them, so a built or test kernel reads and asks but stops nothing.
 #[derive(Clone, Default)]
 pub struct SeatBar {
     pub kill: Option<Kill>,
     pub mains: Option<Mains>,
 }
 
-/// SIGSTOP, the stop's one signal (gen3 `signal.SIGSTOP`).
 pub const SIGSTOP: i32 = 19;
 
-/// The live signaller (gen3 live.py binds `os.kill` only in the live mount): duty 0's kill(2).
 pub fn live_kill() -> Kill {
     Arc::new(|pid, sig| {
         fleetd_infra::isolation::signal_pid(pid, sig).map_err(|e| format!("kill({pid}, {sig}): {e}"))
@@ -197,7 +115,6 @@ impl BirthsSettings {
 
 }
 
-/// The per-look rates of the ring, folded (gen3 `rates`).
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Rates {
     /// The median of the rates of the looks that started inside the window.
@@ -222,8 +139,6 @@ pub struct Births {
     pub rates: Option<Rates>,
     pub why: Option<String>,
     pub from: Option<Slice>,
-    /// The seat bar's runs (gen3 `reading["births_seats"]`): {seat cgroup: its spawner row + the run}, folded by
-    /// `seat_runs` each look.
     pub seats: BTreeMap<String, SeatRun>,
     /// The minute buckets of the rise (rise.rs), carried look to look.
     pub rise: Rise,
@@ -231,7 +146,6 @@ pub struct Births {
     pub rise_pages: Vec<RisePage>,
 }
 
-/// What one seat cgroup's slice read of who spawned its births (gen3 `_spawner`'s row).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct SeatUnit {
     /// Births read in the cgroup this slice.
@@ -248,7 +162,6 @@ pub struct SeatUnit {
     pub kid_argv: Option<String>,
 }
 
-/// A seat cgroup's run at or over the seat bar (gen3 `seat_runs`' row + run fields).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct SeatRun {
     pub unit: String,
@@ -265,7 +178,6 @@ pub struct SeatRun {
     pub read: SeatUnit,
 }
 
-/// One attribution slice (gen3 `attribute`'s dict).
 #[derive(Clone, Debug, PartialEq)]
 #[allow(clippy::large_enum_variant)] // at most one a look, moved once into the reading: boxing buys nothing and costs every match
 pub enum Slice {
@@ -291,13 +203,9 @@ pub struct SliceRead {
     pub cut: bool,
     pub budget_ms: f64,
     pub top: Vec<(String, u64)>,
-    /// The child kind the top cgroup forked most this slice, by the task's comm (gen3 d93c491d4895 `_top_kid`).
     pub top_kid: Option<TopKid>,
     pub cpu_ms: f64,
-    /// Per seat cgroup, who spawned its births (gen3 `attribute`'s "units"); empty when no seat unit read.
     pub units: BTreeMap<String, SeatUnit>,
-    /// The stream's top `stack.hub.births_top` root spawners by births (gen3 76fc9ae2e988 "spawners"); empty from the
-    /// sampler.
     pub spawners: Vec<Spawner>,
     /// The stream's top root spawners by their reaped children's CPU over the slice; empty from the sampler.
     pub reapers: Vec<Spawner>,
@@ -351,8 +259,6 @@ pub struct TopKid {
     pub sample_argv: Option<String>,
 }
 
-/// The slice's clocks (gen3 passes `sleep`, `clock` and `cpu`): the poll's sleep, a wall clock in seconds, and the
-/// calling thread's CPU in seconds (None: it does not read).
 pub trait SliceClock {
     fn sleep(&mut self, d: Duration);
     fn wall(&mut self) -> f64;
@@ -409,8 +315,6 @@ fn slice_births(proc: &Path, first: u64) -> Result<u64, String> {
         .ok_or_else(|| format!("{}/stat processes went backward during the slice ({first} to {last})", proc.display()))
 }
 
-/// Fold this look's counter into the ring (gen3 `derive`). A counter that went back (a reboot, a fixture), a look not
-/// after the last, or a counter that did not read starts the ring again.
 pub fn derive(at: f64, got: Result<u64, String>, before: Option<&Births>, s: &BirthsSettings) -> Births {
     let mut ring = before.map(|b| b.ring.clone()).unwrap_or_default();
     match &got {
@@ -431,15 +335,12 @@ pub fn derive(at: f64, got: Result<u64, String>, before: Option<&Births>, s: &Bi
         rates,
         why: got.err(),
         from: None,
-        // gen3 keeps births_seats on the reading until seat_runs folds this look's; carried until then.
         seats: before.map(|b| b.seats.clone()).unwrap_or_default(),
         rise: before.map(|b| b.rise.clone()).unwrap_or_default(),
         rise_pages: Vec::new(),
     }
 }
 
-/// The per-look rates of the ring: the median over the window, the last look's, and how long every look has been at
-/// or over the storm bar (gen3 `rates`).
 pub fn rates(ring: &[(f64, u64)], s: &BirthsSettings) -> Rates {
     let Some(&(now, _)) = ring.last().filter(|_| ring.len() >= 2) else {
         return Rates::default();
@@ -474,31 +375,23 @@ pub fn rates(ring: &[(f64, u64)], s: &BirthsSettings) -> Rates {
     }
 }
 
-/// (the storm's first look, this look) when this look reads a storm (gen3 `storm`).
 pub fn storm(b: &Births, s: &BirthsSettings) -> Option<(f64, f64)> {
     let r = b.rates.as_ref()?;
     (r.storm_s > 0.0 && r.storm_s >= s.storm_s).then_some((b.at - r.storm_s, b.at))
 }
 
-/// True when this look must say where its births came from: the median or the last look at or over the bar, or the
-/// last look at or over the seat bar (one seat cannot pass it while the whole hub is under it; gen3 bcf19ae19142).
 pub fn wanted(b: &Births, s: &BirthsSettings) -> bool {
     let Some(r) = &b.rates else { return false };
     [r.median, r.last].into_iter().flatten().any(|v| v >= s.per_s_bar)
         || (s.seat_bar_per_s > 0.0 && r.last.is_some_and(|v| v >= s.seat_bar_per_s))
 }
 
-/// The attribution slice a look takes (gen3 stack.mount's `births_slice`): the default is `attribute` over `proc`;
-/// a test binds a canned reading. Only called on a look `wanted` says must attribute.
 pub type SliceFn = Arc<dyn Fn(&BirthsSettings, &Path) -> Slice + Send + Sync>;
 
-/// One look of the live hub: the counter under `proc`, folded into `before`'s ring, and on a look over the bar the
-/// slice, taken the same look (gen3 stack.py hub_tick: "a look over the births bar says where they came from").
 pub fn look(proc: &Path, at: f64, before: Option<&Births>, s: &BirthsSettings) -> Births {
     look_with(proc, at, before, s, &|s, proc| attribute(s, proc, &mut RealClock::new()))
 }
 
-/// The same over a slice reader of the caller's (gen3 `(births_slice or births.attribute)(setting, proc)`).
 pub fn look_with(
     proc: &Path,
     at: f64,
@@ -602,16 +495,13 @@ fn cgroup(proc: &Path, pid: u64) -> Option<String> {
     Some(owner(line))
 }
 
-// -- the seat bar (gen3 bcf19ae19142) ------------------------------------------------------------------------------------
 
-/// Whether the seat bar judges this unit: an agents-*.slice or a pane host's per-pty scope. A service, the desktop or a
-/// session is never a seat's, and is never asked or stopped (gen3 `seat_unit`).
+/// Whether the seat bar judges this unit: an agents-*.slice or a pane host's per-pty scope.
 fn seat_unit(unit: &str) -> bool {
     (unit.starts_with("agents-") && unit.ends_with(".slice"))
         || (unit.starts_with(PANE_SCOPE) && unit.ends_with(".scope"))
 }
 
-/// (Name, Tgid, PPid) from /proc/<id>/status, or None when it is gone (gen3 `_status`).
 fn status(proc: &Path, pid: u64) -> Option<(String, u64, u64)> {
     let raw = read(&proc.join(pid.to_string()).join("status"), 1024)?;
     let mut got = std::collections::BTreeMap::new();
@@ -628,8 +518,6 @@ fn status(proc: &Path, pid: u64) -> Option<(String, u64, u64)> {
     Some((name, tgid, ppid))
 }
 
-/// A process's argv as one line (cut at ARGV_MAX), or None when it is gone or has none (a kernel thread) — gen3
-/// `argv`.
 fn seat_argv(proc: &Path, pid: u64) -> Option<String> {
     let raw = read(&proc.join(pid.to_string()).join("cmdline"), ARGV_MAX as u64 + 1)?;
     let line = raw
@@ -648,19 +536,14 @@ fn seat_argv(proc: &Path, pid: u64) -> Option<String> {
     })
 }
 
-/// One spawner's count and its child kinds (gen3 `_spawned`'s row): kind -> (count, one argv).
 #[derive(Default)]
 struct SpawnRow {
     n: u64,
     kids: BTreeMap<String, (u64, Option<String>)>,
 }
 
-/// One seat cgroup's births read in a slice: spawner -> its row, and each process birth's parent (pid -> ppid), the
-/// map `seat_spawner` rolls a short-lived spawner up through (gen3 `_spawned`'s unit {"by", "born"}).
 type SeatBirths = (BTreeMap<u64, SpawnRow>, BTreeMap<u64, u64>);
 
-/// Count one birth read in a seat cgroup under the process that spawned it: a thread's own process, else its parent
-/// (gen3 `_spawned`).
 fn count_spawned(proc: &Path, pid: u64, by: &mut BTreeMap<u64, SpawnRow>, born: &mut BTreeMap<u64, u64>) {
     let Some((comm, tgid, ppid)) = status(proc, pid) else { return };
     let (spawner, kind) = if tgid != pid { (tgid, format!("thread {comm}")) } else { (ppid, comm) };
@@ -676,9 +559,6 @@ fn count_spawned(proc: &Path, pid: u64, by: &mut BTreeMap<u64, SpawnRow>, born: 
     }
 }
 
-/// The seat cgroup's reading: its top spawner with its argv and start time (the stop re-reads both), and that one's top
-/// child kind with its count and one argv (gen3 `_spawner`).
-/// The first ancestor of `pid` that was not itself born in the slice: the process that keeps spawning (gen3 `_root`).
 fn root(pid: u64, born: &BTreeMap<u64, u64>) -> u64 {
     let mut seen = std::collections::BTreeSet::new();
     let mut pid = pid;
@@ -692,9 +572,6 @@ fn root(pid: u64, born: &BTreeMap<u64, u64>) -> u64 {
 }
 
 fn seat_spawner(proc: &Path, by: BTreeMap<u64, SpawnRow>, born: &BTreeMap<u64, u64>, n: u64) -> SeatUnit {
-    // Roll a spawner that was itself born in the slice (a short-lived git/fab/gh whose threads are births too, or a
-    // bash -c per call) up into the process that spawned it, so a storm of short-lived children names their long-lived
-    // parent, not one of them (gen3 hotfix 20ff9a6563da).
     let mut rolled: BTreeMap<u64, SpawnRow> = BTreeMap::new();
     for (spawner, row) in by {
         let into = rolled.entry(root(spawner, born)).or_default();
@@ -708,12 +585,10 @@ fn seat_spawner(proc: &Path, by: BTreeMap<u64, SpawnRow>, born: &BTreeMap<u64, u
         }
     }
     let by = rolled;
-    // max n, then the smallest pid (gen3 `max(by.items(), key=(n, -pid))`).
     let (spawner, row) = by
         .into_iter()
         .max_by(|a, b| a.1.n.cmp(&b.1.n).then_with(|| b.0.cmp(&a.0)))
         .expect("a non-empty seat unit");
-    // max count, then the largest kind name (gen3 `max(kids, key=(n, kind))`).
     let (kind, (kid_n, kid_argv)) = row
         .kids
         .into_iter()
@@ -731,9 +606,6 @@ fn seat_spawner(proc: &Path, by: BTreeMap<u64, SpawnRow>, born: &BTreeMap<u64, u
     }
 }
 
-/// A seat cgroup's births per second in one slice (gen3 `unit_rate`). From the stream: its births, scaled up only for
-/// the forks a CPU-budget cut left unread. From the sampler: those read, scaled up for ids a cut left unopened, a lower
-/// bound (a task gone before it was read is counted as exited, no one's).
 pub fn unit_rate(got: &SliceRead, unit: &str) -> f64 {
     let Some(row) = got.units.get(unit) else { return 0.0 };
     if got.span_s <= 0.0 {
@@ -750,17 +622,18 @@ pub fn unit_rate(got: &SliceRead, unit: &str) -> f64 {
     row.n as f64 * scale / got.span_s
 }
 
-/// A seat family as its slice name spells it: `fleet-rebuild-morph-ultra-ds41f` -> `fleet_rebuild_morph_ultra_ds41f`
-/// (gen3 seatlines.py `fold`).
 pub fn fold(name: &str) -> String {
     name.chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '_' }).collect()
 }
 
-/// The seat a unit is, or None (UNKNOWN), never a guess: agents-<fold>.slice or agents-lsp-<fold>.slice whose fold
-/// names exactly one of `names`; a pane scope that `panes` ({scope: seat}) names (gen3 `seat_of`).
-pub fn seat_of(unit: &str, names: &std::collections::BTreeSet<String>, panes: Option<&BTreeMap<String, String>>) -> Option<String> {
+pub fn seat_of(
+    unit: &str,
+    names: &std::collections::BTreeSet<String>,
+    panes: Option<&PaneCensus>,
+    global: Option<&Path>,
+) -> Option<String> {
     if unit.starts_with(PANE_SCOPE) {
-        return panes.and_then(|p| p.get(unit)).cloned();
+        return pane_seat(unit, panes, global);
     }
     if !(unit.starts_with("agents-") && unit.ends_with(".slice")) {
         return None;
@@ -777,10 +650,54 @@ pub fn seat_of(unit: &str, names: &std::collections::BTreeSet<String>, panes: Op
     }
 }
 
-/// Fold this look's seat cgroups at or over `stack.hub.births_seat_bar_per_s` into `b.seats` (gen3 `seat_runs`):
-/// {unit: the slice's spawner row + {since, seen, rate, seat}}. A look that took no slice, or a unit under the bar,
-/// ends its run; a look further than `stack.hub.births_gap_s` from the run's last one starts it again. `seat_of` names
-/// the seat when a run starts (None: every unit reads UNKNOWN).
+/// Where the front records the seats a place belongs to (go/client/cmd/fleet/seatplace.go `seatPlaces`): a seat's own
+/// shell, proving with its own key, writes one empty file `<global>/.state/seat-places/<place>/<seat>`, its place being
+/// its cgroup leaf, so a pane scope's place is the scope itself.
+pub const SEAT_PLACES: &str = ".state/seat-places";
+
+/// A pane scope's seats as duty 2's census sees them: {scope: every seat whose live processes sit in it}.
+pub type PaneCensus = BTreeMap<String, std::collections::BTreeSet<String>>;
+
+/// The seat a pane scope is, or None (UNKNOWN), the one resolver every pane-scope owner reading goes through. The
+/// census first: the one seat whose live processes sit in the scope; two seats there name neither. A scope the
+/// census sees nobody in is the one seat its place records (`place_seat`).
+pub fn pane_seat(unit: &str, census: Option<&PaneCensus>, global: Option<&Path>) -> Option<String> {
+    if let Some(seats) = census.and_then(|c| c.get(unit)).filter(|s| !s.is_empty()) {
+        let mut it = seats.iter();
+        return match (it.next(), it.next()) {
+            (Some(one), None) => Some(one.clone()),
+            _ => None,
+        };
+    }
+    place_seat(global?, unit)
+}
+
+/// The one seat `<global>/.state/seat-places/<place>` records that still has its own key file (`<global>/keys/<seat>.json`),
+/// or None: the rule of seatplace.go `placeSeats`/`placeKey`. A place two such seats recorded names neither; a seat whose
+/// key is gone no longer counts. One directory read, the place's own; the list of places is never walked.
+pub fn place_seat(global: &Path, place: &str) -> Option<String> {
+    if place.is_empty() || place.contains('/') || place == "." || place == ".." {
+        return None;
+    }
+    let entries = std::fs::read_dir(global.join(SEAT_PLACES).join(place)).ok()?;
+    let mut seats = entries
+        .flatten()
+        .filter(|e| e.file_type().is_ok_and(|t| t.is_file()))
+        .filter_map(|e| e.file_name().into_string().ok())
+        .filter(|seat| own_key(global, seat));
+    match (seats.next(), seats.next()) {
+        (Some(one), None) => Some(one),
+        _ => None,
+    }
+}
+
+/// seatplace.go `ownKey`: a seat name (`[A-Za-z0-9._-]{1,64}`) whose `<global>/keys/<seat>.json` is a regular file.
+fn own_key(global: &Path, seat: &str) -> bool {
+    let named = (1..=64).contains(&seat.len())
+        && seat.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'));
+    named && std::fs::metadata(global.join("keys").join(format!("{seat}.json"))).is_ok_and(|m| m.is_file())
+}
+
 pub fn seat_runs(b: &mut Births, before: Option<&Births>, s: &BirthsSettings, seat_of: Option<&SeatOf>) {
     let at = b.at;
     let prior = before.map(|p| p.seats.clone()).unwrap_or_default();
@@ -816,8 +733,6 @@ pub fn seat_runs(b: &mut Births, before: Option<&Births>, s: &BirthsSettings, se
     b.seats = out;
 }
 
-/// "; seat bar: morph-x (agents-morph_x.slice) 160/s for 60s" for each run held the seat window, else "" (gen3
-/// `seat_line`).
 fn seat_line(s: &BirthsSettings, b: &Births) -> String {
     let mut out = String::new();
     for r in b.seats.values().filter(|r| r.seen - r.since >= s.seat_window_s) {
@@ -832,8 +747,6 @@ fn seat_line(s: &BirthsSettings, b: &Births) -> String {
     out
 }
 
-/// The direct ask a seat over its bar gets: what spawns, what it spawns, the cure, and what comes next (gen3
-/// `ask_text`).
 pub fn ask_text(s: &BirthsSettings, run: &SeatRun, stop_on: bool) -> String {
     let nxt = if stop_on {
         format!(
@@ -862,10 +775,7 @@ pub fn ask_text(s: &BirthsSettings, run: &SeatRun, stop_on: bool) -> String {
     )
 }
 
-/// The stack.hub.births_seat_spare glob a process matches by what it runs: its comm, its argv[0]'s base name, or the
-/// module of a `-m <module>` (`python3.14 -m fleetd`), or the base name of its first non-flag argument (an
-/// interpreter's script: `python3.14 -I .../bin/fabd`). Never a later argument: `git show sha:fleetd/x.py` is a git,
-/// not fleetd (gen3 `_spared`).
+/// The stack.hub.births_seat_spare glob a process matches by what it runs: its comm, its argv[0]'s base name, or the module of a `-m <module>` (`python3.14 -m fleetd`), or the base name of its first non-flag argument (an interpreter's script: `python3.14 -I.../bin/fabd`).
 pub fn spared(s: &BirthsSettings, comm: Option<&str>, line: Option<&str>) -> Option<String> {
     let words: Vec<&str> = line.unwrap_or("").split_whitespace().collect();
     fn base(w: &str) -> &str {
@@ -877,14 +787,12 @@ pub fn spared(s: &BirthsSettings, comm: Option<&str>, line: Option<&str>) -> Opt
     s.seat_spare.iter().find(|glob| names.iter().any(|what| !what.is_empty() && fnmatch_case(glob, what))).cloned()
 }
 
-/// A process's comm from /proc/<id>/stat (between the parens), or None when it is gone (gen3 `_comm`).
 fn comm(proc: &Path, pid: u64) -> Option<String> {
     let raw = read(&proc.join(pid.to_string()).join("stat"), TASK_MAX)?;
     let inner = raw.split_once('(')?.1.rsplit_once(')')?.0;
     Some(inner.to_owned())
 }
 
-/// The live children of every thread of one process (/proc/<id>/task/<tid>/children) (gen3 `_children`).
 fn children(proc: &Path, pid: u64) -> Vec<u64> {
     let mut out = Vec::new();
     let Ok(tids) = std::fs::read_dir(proc.join(pid.to_string()).join("task")) else { return out };
@@ -896,10 +804,7 @@ fn children(proc: &Path, pid: u64) -> Vec<u64> {
     out
 }
 
-/// SIGSTOP a seat's spawner and its descendants: (stopped pids, None), or ([], why not). The spawner is re-read
-/// first: its start time must be the slice's (no reused pid), it must still sit in the run's cgroup, it must not be the
-/// seat's own main process (`mains`), and neither it nor this process may be spared; a descendant that is spared, has
-/// left the cgroup or is a seat main is skipped (gen3 `stop_tree`).
+/// SIGSTOP a seat's spawner and its descendants: (stopped pids, None), or ([], why not).
 pub fn stop_tree(
     s: &BirthsSettings,
     run: &SeatRun,
@@ -964,7 +869,6 @@ pub fn stop_tree(
     (stopped, None)
 }
 
-/// What the seat is told at the stop: the exact SIGCONT, or why nothing was stopped (gen3 `stop_text`).
 pub fn stop_text(s: &BirthsSettings, run: &SeatRun, stopped: &[u64], why: Option<&str>) -> String {
     let head = format!(
         "@{} births bar: {} ran {:.0}/s for {}s, past the {}s stop line.",
@@ -999,11 +903,9 @@ impl ForkEvents for fleetd_infra::proc_events::ForkStream {
     }
 }
 
-/// How long the stream slice sleeps between two drains: the kernel queues the events meanwhile, so one wakeup reads a
-/// batch (gen3 `_TICK_S`, 12-05 on the hub: a receive per event cost ~70 us of thread CPU a birth, a drain every 20 ms a
-/// few).
+/// How long the stream slice sleeps between two drains: the kernel queues the events meanwhile, so one wakeup reads a batch.
 const STREAM_TICK: Duration = Duration::from_millis(20);
-/// The receive queue the stream asks for (gen3 `_RCVBUF`): an overrun past it says so as lost.
+#[cfg(target_os = "linux")]
 const STREAM_RCVBUF: usize = 4 << 20;
 
 /// Whether `proc` is this host's own /proc: only there do the stream's pids name the tasks a /proc read finds.
@@ -1011,8 +913,6 @@ fn host_proc(proc: &Path) -> bool {
     std::fs::canonicalize(proc).is_ok_and(|p| p == Path::new("/proc"))
 }
 
-/// One attribution slice (gen3 `attribute`): over the host's /proc, the kernel's fork stream, and the ns_last_pid
-/// sampler only when the stream does not open (it says why); over any other /proc (a fixture), the sampler.
 pub fn attribute(s: &BirthsSettings, proc: &Path, clock: &mut dyn SliceClock) -> Slice {
     if s.slice_s <= 0.0 {
         return Slice::Unread { why: "stack.hub.births_slice_s is 0: no slice taken".into(), cpu_ms: None };
@@ -1070,7 +970,6 @@ struct Who {
     reaped: Option<u64>,
 }
 
-/// One slice of the fork stream `events` (gen3 76fc9ae2e988 `attribute`), its spawners' /proc read under `proc`.
 pub fn attribute_stream(s: &BirthsSettings, proc: &Path, clock: &mut dyn SliceClock, events: &mut dyn ForkEvents) -> Slice {
     let unread = |why: String, cpu_ms: Option<f64>| Slice::Unread { why, cpu_ms };
     if s.slice_s <= 0.0 {
@@ -1238,8 +1137,8 @@ pub fn attribute_stream(s: &BirthsSettings, proc: &Path, clock: &mut dyn SliceCl
         });
     }
     if forks > 0 && owned == 0 && who.values().all(|w| w.unit.is_none()) {
-        // Not one spawner it heard reads under this /proc: its pids are not this /proc's (a sandbox whose pid namespace
-        // is not the connector's, measured on a fab node 12-12). A share of nothing is no reading.
+        // Not one spawner it heard reads under this /proc: its pids are not this /proc's. A share of nothing is no
+        // reading.
         let why = format!(
             "the kernel's fork stream delivered {forks} forks and not one spawner read under {}: its pids are not this /proc's",
             proc.display()
@@ -1317,8 +1216,6 @@ pub fn attribute_stream(s: &BirthsSettings, proc: &Path, clock: &mut dyn SliceCl
     })
 }
 
-/// One ns_last_pid slice (gen3 `attribute` before 76fc9ae2e988): the fallback where the fork stream does not open
-/// (`fallback` says why), and the reader of a /proc that is not the host's.
 fn sample_ids(s: &BirthsSettings, proc: &Path, clock: &mut dyn SliceClock, fallback: Option<String>) -> Slice {
     let unread = |why: String, cpu_ms: Option<f64>| Slice::Unread { why, cpu_ms };
     if s.slice_s <= 0.0 {
@@ -1344,7 +1241,6 @@ fn sample_ids(s: &BirthsSettings, proc: &Path, clock: &mut dyn SliceClock, fallb
     let pid_max = number(&proc.join("sys/kernel/pid_max")).unwrap_or(PID_MAX);
     let mut counts: BTreeMap<String, u64> = BTreeMap::new();
     let mut kids: BTreeMap<(String, String), (u64, Option<String>)> = BTreeMap::new();
-    // Per seat cgroup, the births read under the process that spawned them (gen3 `_spawned`): unit -> (spawner -> row, born).
     let mut spawned: BTreeMap<String, SeatBirths> = BTreeMap::new();
     let (mut read_n, mut exited, mut skipped, mut unread_n, mut cut, mut handed) = (0, 0, 0, 0, false, 0);
     loop {
@@ -1400,7 +1296,6 @@ fn sample_ids(s: &BirthsSettings, proc: &Path, clock: &mut dyn SliceClock, fallb
         );
         return unread(why, Some(spent(clock, cpu0)));
     }
-    // Per seat cgroup, its top spawner with argv and start time, and that one's top child kind (gen3 `_spawner`).
     let units: BTreeMap<String, SeatUnit> = spawned
         .into_iter()
         .filter(|(_, (by, _))| !by.is_empty())
@@ -1459,7 +1354,6 @@ pub fn from_what(got: Option<&Slice>) -> String {
         return format!("from what: no birth in a {:.1}s slice", r.span_s);
     }
     let whole = r.births.max(forks) as f64;
-    // The top cgroup names the child kind it forked most (gen3 d93c491d4895): " (top child `git` x4: `git cat-file`)".
     let child = r.top_kid.as_ref().map_or_else(String::new, |k| {
         let argv = k.sample_argv.as_deref().filter(|a| *a != k.kind).map_or_else(String::new, |a| format!(": `{a}`"));
         format!(" (top child `{}` x{}{argv})", k.kind, k.count)
@@ -1473,7 +1367,6 @@ pub fn from_what(got: Option<&Slice>) -> String {
     let named = if named.is_empty() { "none named".into() } else { named.join(", ") };
     let (lead, tail) = match &r.source {
         Source::Stream { forks, lost } => {
-            // The spawner that kept spawning leads (gen3 76fc9ae2e988): "pid 4242 `python3 -I -` in agents-x.slice 61%".
             let lead = r.spawners.first().map_or_else(String::new, |s| {
                 format!("{} {:.0}%; by cgroup: ", s.label(), 100.0 * s.n as f64 / whole)
             });
@@ -1511,8 +1404,6 @@ pub fn from_what(got: Option<&Slice>) -> String {
     format!("{lead}{named} ({tail}; {:.0} ms CPU)", r.cpu_ms)
 }
 
-/// Over the births bar, the effect gauges' word (gen3 32983a417bb1 `_effect`): Broken naming each past its bar, else
-/// Unmeasured naming each unread, else Ok with their readings.
 fn effect_gate(effects: &[StackItem]) -> (LayerState, String) {
     let (mut past, mut unread, mut ok) = (Vec::new(), Vec::new(), Vec::new());
     for name in EFFECTS {
@@ -1531,9 +1422,6 @@ fn effect_gate(effects: &[StackItem]) -> (LayerState, String) {
     }
 }
 
-/// The hub layer's `task births` item (gen3 `items`, with 32983a417bb1's effect gate): `effects` are the hub items
-/// this look read beside it. Births over the bar are a cause, not a breach: the item breaks only when an effect gauge is
-/// past its own bar or unread. A storm breaks whatever the effects read.
 pub fn items(s: &BirthsSettings, b: &Births, effects: &[StackItem]) -> Vec<StackItem> {
     let bar = format!("< {}/s (storm >= {}/s for {}s)", fmt_g(s.per_s_bar), fmt_g(s.storm_per_s), fmt_g(s.storm_s));
     let item = |state, reading: String| vec![StackItem::new(NAME, state, reading, bar.clone())];
@@ -1576,8 +1464,6 @@ pub fn items(s: &BirthsSettings, b: &Births, effects: &[StackItem]) -> Vec<Stack
     item(LayerState::Ok, format!("{head} (last look {:.0}/s){seats}", r.last.unwrap_or_default()))
 }
 
-/// The births storm the hub look holds (gen3 stack.py `holder.storm`, kept in the stack onset file): its onset (whole
-/// seconds, the page's key), its last look, and whether its one page went.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Storm {
     pub at: i64,
@@ -1586,9 +1472,6 @@ pub struct Storm {
     pub paged: bool,
 }
 
-/// This look's storm folded into the one held (gen3 stack.py `_storm`): None when this look reads none, so the held one
-/// stands; else the held storm carried on (its onset and `paged` kept) when the run resumed within
-/// `stack.hub.births_storm_s` of its last look, or a new storm owed its page.
 pub fn hold(held: Option<&Storm>, b: &Births, s: &BirthsSettings) -> Option<Storm> {
     let (start, at) = storm(b, s)?;
     Some(match held {

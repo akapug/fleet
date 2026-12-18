@@ -15,7 +15,7 @@ import (
 	"sync"
 	"testing"
 
-	"github.com/akapug/fleet-gen5/go/fabclient"
+	"github.com/akapug/fleet/go/fabclient"
 )
 
 func buildArtifactsTar(t *testing.T, files map[string]string, failed map[string]string) []byte {
@@ -520,10 +520,13 @@ func TestWave2MaintCLI(t *testing.T) {
 				"ok":      true,
 				"read_at": moment,
 				"holds": []any{
-					// gen3 shape (node + until)
 					map[string]any{"node": "n002", "until": until, "reason": "game-mode: gaming"},
-					// gen5 NodeHold shape (host + expires_ms)
 					map[string]any{"host": "n003", "expires_ms": until * 1000, "reason": "kernel upgrade"},
+					map[string]any{"node": "drain", "until": nil, "reason": "repair"},
+					map[string]any{"node": "marker", "until": 253_402_300_799},
+					map[string]any{"host": "legacy", "expires_ms": nil},
+					map[string]any{"node": "missing"},
+					map[string]any{"node": "bad", "until": "oops"},
 				},
 			}, true
 		case "admin.node.hold":
@@ -540,16 +543,19 @@ func TestWave2MaintCLI(t *testing.T) {
 
 	maintLineRe := regexp.MustCompile(`^MAINT (\S+)\s+expires in \S+\s+reason: (.*)$`)
 
-	// 1. Bare `fab maint` listing matches the maint_reasons regex for both gen3 and gen5 hold shapes.
 	code, stdout, stderr := captureRun([]string{"maint", "--client-root", rootDir})
 	if code != 0 || stderr != "" {
 		t.Fatalf("maint list: code=%d stdout=%q stderr=%q", code, stdout, stderr)
 	}
 	lines := strings.Split(strings.TrimSpace(stdout), "\n")
-	if len(lines) != 2 {
-		t.Fatalf("maint list lines = %d (%q), want 2", len(lines), stdout)
+	want := []string{"2h15m", "2h15m", "indefinite", "indefinite", "indefinite", "unknown", "unknown"}
+	if len(lines) != len(want) {
+		t.Fatalf("maint list lines = %d (%q), want %d", len(lines), stdout, len(want))
 	}
-	for _, l := range lines {
+	for i, l := range lines {
+		if !strings.Contains(l, "expires in "+want[i]+"  reason:") {
+			t.Errorf("maint line %q: want expiry %s", l, want[i])
+		}
 		if !maintLineRe.MatchString(l) {
 			t.Fatalf("maint line %q did not match maint_reasons regex", l)
 		}
@@ -885,6 +891,33 @@ func TestWave2ComputeRouteMaintGCBookKill(t *testing.T) {
 		code, stdout, stderr := captureRouted(args)
 		if code != 0 || !strings.Contains(stdout, "usage:") || stderr != "" {
 			t.Fatalf("help %v: code=%d stdout=%q stderr=%q", args, code, stdout, stderr)
+		}
+	}
+}
+
+func TestHotWordMemory(t *testing.T) {
+	for _, tc := range []struct {
+		memory any
+		state  string
+		want   string
+	}{
+		{nil, "ok", "/work"},
+		{false, "ok", "/work"},
+		{"true", "ok", "/work"},
+		{true, "ok", "in memory"},
+		{true, "misplaced", "in memory!MISPLACED"},
+		{false, "misplaced", "/work!MISPLACED"},
+	} {
+		hot := map[string]any{"mount": "/work", "path": "/work/hot", "state": tc.state}
+		row := map[string]any{"hot": hot}
+		if tc.memory != nil {
+			row["hot_io_memory"] = tc.memory
+		}
+		if got := hotWord(row); got != tc.want {
+			t.Errorf("hotWord(%v) = %q, want %q", row, got, tc.want)
+		}
+		if hot["mount"] != "/work" || hot["path"] != "/work/hot" {
+			t.Errorf("hotWord changed JSON fields: %v", hot)
 		}
 	}
 }

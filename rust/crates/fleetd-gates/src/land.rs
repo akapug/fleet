@@ -1,6 +1,4 @@
-//! Duty 4's land: the queue of one destination (this file: pure transitions; the caller resolves the tip, checks
-//! admission and observes the owner), and the resident land service that drives it (`lander`, served to the front as
-//! `LandDuty`, git through `git`'s long-lived helpers). One duty, one crate: DECISIONS.md "One module owns a duty".
+//! Duty 4's land: the queue of one destination (this file: pure transitions; the caller resolves the tip, checks admission and observes the owner), and the resident land service that drives it (`lander`, served to the front as `LandDuty`, git through `git`'s long-lived helpers).
 
 use std::str::FromStr;
 
@@ -16,6 +14,7 @@ pub mod pushhook;
 pub mod pushtests;
 mod restore;
 pub mod rung;
+pub mod traintickets;
 pub use duty::LandDuty;
 pub use restore::{Checkpoint, CheckpointSlot, RestoreError, RestoreLimits};
 

@@ -1,17 +1,8 @@
-// fleetd/hooks/rungs/force_push.py as a hosted rule: the trunk, a push that rewrites or deletes it. A forced push whose
-// target the rule cannot read is unsettled: a note and a friction_record effect, never a refusal (owner 12-02).
-//
 // Ported by hand, line for line. The Python rung reads the call's shell twice: the commands of its forge CLIs, and its
 // git pushes through the rung's git helper (_git.git, _git.wants_help, _git.push_words, _git.head). The helper's reads
 // are the host's `git.calls` and `git.head` facts (rust/crates/fleetd-rulehost/RULES.md): the rule asks them and never
 // re-implements them. The forge commands come from `shell.parse`, asked only where a forge CLI is configured; Python
 // takes the reading for its own reasons even where none is.
-//
-// Python's `re` and a JS RegExp disagree where a guard is probed, so the one pattern here is written as Python's means it:
-//   \b         a boundary on [\p{L}\p{N}_], Python's Unicode \w (JS \b and \w are ASCII-only, also under /u)
-//   re.escape  the characters Python's re.escape escapes, which are the ones a pattern means specially
-// The pattern is built at run time from the trunk names, as Python builds it, so tests.parity.regex_parity reads none
-// of it: tests/parity/test_rulehost_binding.py holds it on the inputs where the two disagree.
 //
 // A setting or a fact that is not the shape the Python rung reads throws: the host answers cannot_decide, and the
 // judge lets the call go on with its unsettled note and row, as it does for every rung that cannot settle.

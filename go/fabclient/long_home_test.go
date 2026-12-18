@@ -10,7 +10,6 @@ import (
 	"time"
 )
 
-// A home with a long path puts fabd's socket past the 107 bytes a Unix socket address holds (task/13918).
 func TestLongHomeSocketIsDialed(t *testing.T) {
 	dir := filepath.Join(t.TempDir(), strings.Repeat("long-home-", 14))
 	if err := os.Mkdir(dir, 0o700); err != nil {

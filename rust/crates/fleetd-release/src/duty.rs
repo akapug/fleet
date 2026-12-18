@@ -3,16 +3,6 @@
 //! Duty 7 owns release door, systemd units, follow/handover, canary, export, and
 //! `fleet pieces`. It has no daemon ops in `ledger/routes-duty1.jsonl`.
 //!
-//! `fab release ...` rides `cli.run` as the words `release ...` (gen3's client
-//! strips the product word), and `ledger/rows.jsonl` gives those four rows
-//! (`invocation:routes:fab release`, `release nightly run`, `release nightly
-//! status`, `release nightly --install-timer`) to duty 7, so `verbs()` claims
-//! `release` and `fleetd-front`'s words router hands it here. `ReleaseDuty::call`
-//! then serves the whole grammar through `serve_release_argv` with a fail-closed
-//! read/write classifier (`release_writes`): follow (status, run, break-glass),
-//! nightly (status, run, --install-timer), export follow, and the door
-//! subcommands.
-//!
 //! NOT registered, because its ledger row gives another duty, so claiming it
 //! would refuse the front's start (`fleetd_front::duty::register`):
 //! - `work release`: duty 8's map row (`ledger/duty8.jsonl`) gives it duty 8; the
@@ -100,6 +90,7 @@ impl ReleaseDuty {
             .map(|d| d.as_secs_f64())
             .unwrap_or(0.0);
         settings.units = settings.units.with_fleet_settings(&fleet_settings_path, now);
+        settings.door = settings.door.with_fleet_settings(&fleet_settings_path, now);
         settings.door.fleet_settings_path = fleet_settings_path.display().to_string();
         settings.global_root = Some(global.to_path_buf());
         Self::with_settings(settings)
@@ -250,13 +241,21 @@ pub fn serve_release_argv_as(settings: &ReleaseSettings, words: &[String], now_s
     let global = settings.global_root.as_deref().unwrap_or(&settings.estate_root);
     match parsed {
         ParsedReleaseCommand::ExportFollowStatus => {
-            crate::export::follow::export_follow_status(global, &settings.estate_root, &settings.door, as_json, now_secs)
+            crate::export::follow::export_follow_status(global, &settings.estate_root, &settings.door, settings.fab_home.as_deref(), as_json, now_secs)
         }
         ParsedReleaseCommand::ExportFollowRun { timer, dry_run, force, public_cut, public_repo } => {
             if settings.global_root.is_none() && timer && !dry_run && !force && !as_json {
-                export_follow_run(global, now_secs)
+                export_follow_run(global, settings.fab_home.as_deref(), now_secs)
             } else {
-                let opts = crate::export::follow::ExportFollowRunOpts { timer, dry_run, force, public_cut, public_repo, as_json };
+                let opts = crate::export::follow::ExportFollowRunOpts {
+                    timer,
+                    dry_run,
+                    force,
+                    public_cut,
+                    public_repo,
+                    as_json,
+                    fab_home: settings.fab_home.clone(),
+                };
                 crate::export::follow::run_export_follow_pass(global, &settings.estate_root, &settings.door, &opts, now_secs)
             }
         }
@@ -356,11 +355,7 @@ fn serve_export_tree(
     }
 }
 
-/// `fab release export <tip> --check --onto <main>` (12-14, meta b8f6d160): the one check a builder and the batch
-/// (scripts/land-gate --export) both run. It judges the merge of the tip onto main against main: the export's refusal
-/// count may not grow, and the merge may add no private name to any tracked file (export::land, the tests and fixtures
-/// the export omits included). It was two checks: a builder's export check of the tip alone passed two tips (12-14) that
-/// the batch's check of the merge failed with 4 and 7 names. One JSON line, never a name; rc 0 green, 1 red, 2 unmeasured.
+/// `fab release export <tip> --check --onto <main>`: the one check a builder and the batch (scripts/land-gate --export) both run.
 fn serve_export_onto(
     global: &Path,
     tip: String,
@@ -493,16 +488,17 @@ fn export_onto_inner(repo: &Path, tip: &str, onto: &str, names: &Path, needles: 
     }))
 }
 
-/// `fab export follow run [--timer]` (gen3 fabd/exportfollow.py `run` and `cmd_follow`), the fleet-export-follow
-/// timer's pass: follows confirmed production deploys (or `bones.goal.candidate`) and exports a scrubbed,
-/// parentless certified tree into the local bare repo named by `bones.goal.export_repo`.
-pub fn export_follow_run(global: &Path, now_secs: u64) -> CliAnswer {
+pub fn export_follow_run(global: &Path, fab_home: Option<&Path>, now_secs: u64) -> CliAnswer {
     let estate = estate_root_for_global(global);
     let door = crate::door::DoorSettings {
         fleet_settings_path: fleet_global_for(global).join("settings.json").display().to_string(),
         ..Default::default()
     };
-    let opts = crate::export::follow::ExportFollowRunOpts { timer: true, ..Default::default() };
+    let opts = crate::export::follow::ExportFollowRunOpts {
+        timer: true,
+        fab_home: fab_home.map(Path::to_path_buf),
+        ..Default::default()
+    };
     crate::export::follow::run_export_follow_pass(global, &estate, &door, &opts, now_secs)
 }
 
@@ -636,7 +632,7 @@ fn execute_parsed_release(
             force,
             scheduled,
             apply,
-            gen5,
+            current,
         } => {
             if dry_run && apply {
                 return Err(ReleaseError::Usage("--dry-run and --apply disagree".to_owned()));
@@ -656,7 +652,7 @@ fn execute_parsed_release(
             } else {
                 (GcMode::HubTrash, false)
             };
-            let mut out = if gen5 == crate::argv::GcGen5::Only {
+            let mut out = if current == crate::argv::GcCurrent::Only {
                 CommandOutput::ok(String::new(), None)
             } else {
                 dispatch(
@@ -669,23 +665,22 @@ fn execute_parsed_release(
                     now_secs,
                 )?
             };
-            // The Gen5 follower's estate is a second folder of releases; one pass collects both, so the one timer covers it.
-            if gen5 != crate::argv::GcGen5::Skip {
-                let line = match crate::door::gen5_estate_root(&settings.door) {
-                    None if gen5 == crate::argv::GcGen5::Only => {
-                        return Err(ReleaseError::Usage("no release follower estate here (release.gen5_follow.estate_root has no live link)".to_owned()))
+            if current != crate::argv::GcCurrent::Skip {
+                let line = match crate::door::current_estate_root(&settings.door) {
+                    None if current == crate::argv::GcCurrent::Only => {
+                        return Err(ReleaseError::Usage("no release follower estate here (release.follow.estate_root has no live link)".to_owned()))
                     }
                     None => String::new(),
                     Some(root) => {
                         let snapshot = scan(&root.join(&settings.door.releases_dir), &root);
-                        match crate::door::run_gen5_gc(&root, estate, mode, &snapshot, &settings.door, now_secs)? {
-                            crate::door::Gen5Gc::Busy(why) => format!("follower gc skipped: {why}"),
-                            crate::door::Gen5Gc::Ran(report) => {
+                        match crate::door::run_current_gc(&root, estate, mode, &snapshot, &settings.door, now_secs)? {
+                            crate::door::CurrentGc::Busy(why) => format!("follower gc skipped: {why}"),
+                            crate::door::CurrentGc::Ran(report) => {
                                 let line = format!("follower gc {}", report.summary());
                                 let value = serde_json::to_value(&report)?;
                                 out.payload = Some(match out.payload.take() {
                                     Some(Value::Object(mut prod)) => {
-                                        prod.insert("gen5".to_owned(), value);
+                                        prod.insert("current".to_owned(), value);
                                         Value::Object(prod)
                                     }
                                     _ => value,

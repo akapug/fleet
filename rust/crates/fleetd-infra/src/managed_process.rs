@@ -1,20 +1,13 @@
-//! Owned Linux command sessions, not a sandbox or an arbitrary process API.
-//!
-//! Requires pidfd process-group signaling (Linux 6.9+ or a backport). No
-//! numerical PID/PGID is accepted or signaled. A successful wait means the
-//! direct child was reaped and the original group no longer exists. Descendants
-//! that leave that group (for example through `setsid` or `setpgid`) are
-//! outside the contract; use this with trusted commands that keep their
-//! workers in the initial group. A deadline first sends SIGTERM to the owned
-//! group and waits a bounded grace for the leader before SIGKILL, matching
-//! gen3's managed runners. The caller must not
-//! install a competing child reaper or change SIGCHLD's waitability policy.
+//! Owned Unix command sessions (Linux pidfd + macOS `setsid`/`WNOWAIT`/`libproc`), not a sandbox or an arbitrary process API.
 
 use crate::time::Deadline;
 use std::ffi::OsString;
 use std::io;
 use std::mem::{size_of, zeroed};
+#[cfg(target_os = "linux")]
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd, RawFd};
+#[cfg(target_os = "macos")]
+use std::os::fd::{AsFd, AsRawFd, BorrowedFd, RawFd};
 use std::os::unix::net::UnixStream;
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::Path;
@@ -48,7 +41,12 @@ pub enum Outcome {
 /// waiting for group disappearance or reporting cleanup success.
 #[must_use = "wait for verified process cleanup"]
 pub struct ManagedProcess {
+    #[cfg(target_os = "linux")]
     pidfd: Option<OwnedFd>,
+    #[cfg(target_os = "macos")]
+    pid: libc::pid_t,
+    #[cfg(target_os = "macos")]
+    leader_exited: bool,
     status: Option<ExitStatus>,
     timed_out: bool,
     complete: bool,
@@ -60,9 +58,17 @@ impl ManagedProcess {
     /// or caller-specified pre-exec hook is inserted. Launch reports exec and
     /// setup errors but is not bounded by the subsequent wait deadlines.
     pub fn spawn(program: &Path, args: &[OsString]) -> io::Result<Self> {
-        Self::spawn_with_group_probe(program, args, |fd| group_signal(fd, 0))
+        #[cfg(target_os = "linux")]
+        {
+            Self::spawn_with_group_probe(program, args, |fd| group_signal(fd, 0))
+        }
+        #[cfg(target_os = "macos")]
+        {
+            Self::spawn_macos(program, args)
+        }
     }
 
+    #[cfg(target_os = "linux")]
     fn spawn_with_group_probe(
         program: &Path,
         args: &[OsString],
@@ -134,6 +140,71 @@ impl ManagedProcess {
         })
     }
 
+    #[cfg(target_os = "macos")]
+    fn spawn_macos(program: &Path, args: &[OsString]) -> io::Result<Self> {
+        if !program.is_absolute() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "managed program must be absolute",
+            ));
+        }
+        require_waitable_children()?;
+        let (parent, child) = UnixStream::pair()?;
+        if parent.as_raw_fd() <= 2 || child.as_raw_fd() <= 2 {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "managed launch requires open standard descriptors",
+            ));
+        }
+        for end in [&parent, &child] {
+            end.set_read_timeout(Some(HANDOFF_LIMIT))?;
+            end.set_write_timeout(Some(HANDOFF_LIMIT))?;
+            set_nosigpipe(end.as_fd())?;
+        }
+        let parent_raw = parent.as_raw_fd();
+        let pid = thread::scope(|scope| {
+            let launch = thread::Builder::new().spawn_scoped(scope, move || {
+                let mut command = Command::new(program);
+                command.args(args).stdin(Stdio::null());
+                install_session_hook_macos(&mut command, child, parent_raw);
+                command.spawn()
+            })?;
+            let custody = receive_ready(&parent).and_then(|()| send_ack_macos(parent.as_fd()));
+            if custody.is_err() {
+                let _ = parent.shutdown(std::net::Shutdown::Both);
+            }
+            match (
+                launch.join().expect("managed launch thread panicked"),
+                custody,
+            ) {
+                (Ok(proc_child), Ok(())) => {
+                    let raw = libc::pid_t::try_from(proc_child.id()).map_err(|_| {
+                        io::Error::new(io::ErrorKind::InvalidData, "managed child pid out of range")
+                    })?;
+                    if raw <= 1 {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "managed child pid must be greater than 1",
+                        ));
+                    }
+                    Ok(raw)
+                }
+                (Err(error), _) => Err(error),
+                (Ok(mut proc_child), Err(error)) => {
+                    proc_child.wait()?;
+                    Err(error)
+                }
+            }
+        })?;
+        Ok(Self {
+            pid,
+            leader_exited: false,
+            status: None,
+            timed_out: false,
+            complete: false,
+        })
+    }
+
     /// Observe exit until `run_until`, then finish reaping and verifying group
     /// disappearance by `clean_until`. Each poll observes exit before expiry;
     /// once timeout is chosen it is sticky even if the child exits on its own.
@@ -150,6 +221,18 @@ impl ManagedProcess {
                 "cleanup deadline precedes run deadline",
             ));
         }
+        #[cfg(target_os = "linux")]
+        {
+            self.wait_linux(run_until, clean_until)
+        }
+        #[cfg(target_os = "macos")]
+        {
+            self.wait_macos(run_until, clean_until)
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn wait_linux(&mut self, run_until: Deadline, clean_until: Deadline) -> io::Result<Outcome> {
         let fd = self
             .pidfd
             .as_ref()
@@ -167,11 +250,6 @@ impl ManagedProcess {
             }
         }
         if !self.complete {
-            // Gen3's managed runners give the owned group a bounded SIGTERM
-            // window before SIGKILL (scripts/builders_runner.py:129-138;
-            // land/pushhook/pushtests.py:4280-4291). The window bounds the
-            // leader's exit; surviving group members still get SIGKILL before
-            // the cleanup proof below.
             if self.timed_out && group_signal(fd, libc::SIGTERM)? {
                 let now = Instant::now();
                 let term_deadline = Deadline::from_start(now, term_grace(now, clean_until))
@@ -212,8 +290,98 @@ impl ManagedProcess {
             Outcome::Exited(status)
         })
     }
+
+    #[cfg(target_os = "macos")]
+    fn wait_macos(&mut self, run_until: Deadline, clean_until: Deadline) -> io::Result<Outcome> {
+        while !self.leader_exited && self.status.is_none() && !self.timed_out {
+            self.leader_exited = peek_leader_exited(self.pid)?;
+            if self.leader_exited {
+                break;
+            }
+            if run_until.is_expired() {
+                self.timed_out = true;
+            } else {
+                thread::sleep(POLL.min(run_until.remaining()));
+            }
+        }
+        if !self.complete {
+            if self.timed_out && group_signal_pgid(self.pid, libc::SIGTERM)? {
+                let now = Instant::now();
+                let term_deadline = Deadline::from_start(now, term_grace(now, clean_until))
+                    .expect("the TERM deadline is bounded by the cleanup deadline");
+                while !self.leader_exited && !term_deadline.is_expired() {
+                    self.leader_exited = peek_leader_exited(self.pid)?;
+                    if self.leader_exited {
+                        break;
+                    }
+                    thread::sleep(
+                        POLL.min(term_deadline.remaining())
+                            .min(clean_until.remaining()),
+                    );
+                }
+            }
+            // The leader stays unreaped until every other group member disappears, keeping its PID/PGID pinned.
+            group_signal_pgid(self.pid, libc::SIGKILL)?;
+            loop {
+                if !self.leader_exited && self.status.is_none() {
+                    self.leader_exited = peek_leader_exited(self.pid)?;
+                }
+                if self.leader_exited {
+                    if !other_group_members_exist(self.pid)? {
+                        if self.status.is_none() {
+                            self.status = reap_pid(self.pid, libc::WNOHANG)?;
+                        }
+                        if self.status.is_some() {
+                            self.complete = true;
+                            break;
+                        }
+                    } else {
+                        let _ = group_signal_pgid(self.pid, libc::SIGKILL);
+                    }
+                }
+                if clean_until.is_expired() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        "owned process group cleanup not verified",
+                    ));
+                }
+                thread::sleep(POLL.min(clean_until.remaining()));
+            }
+        }
+        let status = self.status.expect("completion includes direct child reap");
+        Ok(if self.timed_out {
+            Outcome::TimedOut(status)
+        } else {
+            Outcome::Exited(status)
+        })
+    }
+
+    #[cfg(test)]
+    fn group_alive(&self) -> io::Result<bool> {
+        #[cfg(target_os = "linux")]
+        {
+            group_signal(self.pidfd.as_ref().unwrap().as_fd(), 0)
+        }
+        #[cfg(target_os = "macos")]
+        {
+            group_signal_pgid(self.pid, 0)
+        }
+    }
+
+    #[cfg(test)]
+    fn try_reap_again(&self) -> io::Result<Option<ExitStatus>> {
+        #[cfg(target_os = "linux")]
+        {
+            wait_status(self.pidfd.as_ref().unwrap().as_fd(), libc::WNOHANG)
+        }
+        #[cfg(target_os = "macos")]
+        {
+            reap_pid(self.pid, libc::WNOHANG)
+        }
+    }
 }
 
+#[cfg(target_os = "linux")]
 impl Drop for ManagedProcess {
     fn drop(&mut self) {
         if self.complete {
@@ -230,6 +398,24 @@ impl Drop for ManagedProcess {
             let _ = thread::Builder::new().spawn(move || {
                 let _ = wait_status(fd.as_fd(), 0);
             });
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+impl Drop for ManagedProcess {
+    fn drop(&mut self) {
+        if self.complete {
+            return;
+        }
+        if self.status.is_none() {
+            let pid = self.pid;
+            let dispatched = group_signal_pgid(pid, libc::SIGKILL).is_ok();
+            if matches!(reap_pid(pid, libc::WNOHANG), Ok(None)) && dispatched {
+                let _ = thread::Builder::new().spawn(move || {
+                    let _ = reap_pid(pid, 0);
+                });
+            }
         }
     }
 }
@@ -254,6 +440,7 @@ pub fn require_waitable_children() -> io::Result<()> {
     Ok(())
 }
 
+#[cfg(target_os = "linux")]
 #[allow(unsafe_code)]
 fn install_session_hook(command: &mut Command, child: UnixStream, parent: RawFd) {
     // SAFETY: this post-fork hook uses only async-signal-safe operations on
@@ -309,6 +496,7 @@ fn restore_control_signals() -> io::Result<()> {
     Ok(())
 }
 
+#[cfg(target_os = "linux")]
 fn check_group_probe(probe: io::Result<bool>) -> io::Result<()> {
     match probe {
         Ok(true) => Ok(()),
@@ -326,6 +514,7 @@ fn check_group_probe(probe: io::Result<bool>) -> io::Result<()> {
 // Kernel pid identity from the newly made session leader; PIDFD_SIGNAL_PROCESS_GROUP
 // addresses that identity as PGID even after the leader is reaped. A held fd
 // cannot retarget if its numerical PID is later reassigned.
+#[cfg(target_os = "linux")]
 #[allow(unsafe_code)]
 fn group_signal(fd: BorrowedFd<'_>, sig: libc::c_int) -> io::Result<bool> {
     // SAFETY: borrowed pidfd stays open, and a null siginfo is the kernel's
@@ -345,6 +534,7 @@ fn group_signal(fd: BorrowedFd<'_>, sig: libc::c_int) -> io::Result<bool> {
     }
 }
 
+#[cfg(target_os = "linux")]
 #[allow(unsafe_code)]
 fn wait_status(fd: BorrowedFd<'_>, options: libc::c_int) -> io::Result<Option<ExitStatus>> {
     // SAFETY: pidfd is live and info is writable; examine the SIGCHLD fields
@@ -375,11 +565,14 @@ fn wait_status(fd: BorrowedFd<'_>, options: libc::c_int) -> io::Result<Option<Ex
 
 // These helpers transfer exactly one CLOEXEC descriptor over a private socket.
 // Only the fixed post-fork hook can send it; the workload has not exec'd yet.
+#[cfg(target_os = "linux")]
 const FD_SIZE: libc::c_uint = size_of::<RawFd>() as libc::c_uint;
 // SAFETY: CMSG_SPACE is pure alignment arithmetic with this constant input.
+#[cfg(target_os = "linux")]
 #[allow(unsafe_code)]
 const CONTROL_WORDS: usize = unsafe { libc::CMSG_SPACE(FD_SIZE) as usize } / size_of::<usize>();
 
+#[cfg(target_os = "linux")]
 #[allow(unsafe_code)]
 fn send_pidfd(sock: BorrowedFd<'_>, fd: BorrowedFd<'_>) -> io::Result<()> {
     let mut byte = READY;
@@ -410,6 +603,7 @@ fn send_pidfd(sock: BorrowedFd<'_>, fd: BorrowedFd<'_>) -> io::Result<()> {
     Ok(())
 }
 
+#[cfg(target_os = "linux")]
 #[allow(unsafe_code)]
 fn receive_pidfd(sock: &UnixStream) -> io::Result<OwnedFd> {
     let mut byte = 0u8;
@@ -451,6 +645,7 @@ fn receive_pidfd(sock: &UnixStream) -> io::Result<OwnedFd> {
     }
 }
 
+#[cfg(target_os = "linux")]
 #[allow(unsafe_code)]
 fn send_ack(sock: BorrowedFd<'_>) -> io::Result<()> {
     // SAFETY: the one-byte buffer and borrowed socket stay live for send.
@@ -466,6 +661,196 @@ fn send_ack(sock: BorrowedFd<'_>) -> io::Result<()> {
         return Err(io::ErrorKind::WriteZero.into());
     }
     Ok(())
+}
+
+#[cfg(target_os = "macos")]
+#[allow(unsafe_code)]
+fn set_nosigpipe(sock: BorrowedFd<'_>) -> io::Result<()> {
+    let one: libc::c_int = 1;
+    // SAFETY: borrowed socket stays open and `one` is a live c_int sized by socklen_t.
+    if unsafe {
+        libc::setsockopt(
+            sock.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_NOSIGPIPE,
+            (&one as *const libc::c_int).cast(),
+            size_of::<libc::c_int>() as libc::socklen_t,
+        )
+    } != 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+#[allow(unsafe_code)]
+fn install_session_hook_macos(command: &mut Command, child: UnixStream, parent: RawFd) {
+    // SAFETY: this post-fork hook uses only async-signal-safe operations on
+    // private inherited descriptors and stack scalars. No allocator, lock, formatting or unwinding.
+    unsafe {
+        command.pre_exec(move || {
+            libc::close(parent); // child's copy, not the parent's descriptor
+            if libc::setsid() == -1 {
+                return Err(io::Error::last_os_error());
+            }
+            restore_control_signals()?;
+            if retry_syscall(|| {
+                libc::send(child.as_raw_fd(), (&READY as *const u8).cast(), 1, 0)
+            })? != 1
+            {
+                return Err(io::Error::from_raw_os_error(libc::EIO));
+            }
+            let mut ack = 0u8;
+            let n = retry_syscall(|| {
+                libc::recv(child.as_raw_fd(), (&mut ack as *mut u8).cast(), 1, 0)
+            })?;
+            if n != 1 || ack != READY {
+                return Err(io::Error::from_raw_os_error(libc::ECONNABORTED));
+            }
+            Ok(())
+        });
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[allow(unsafe_code)]
+fn receive_ready(sock: &UnixStream) -> io::Result<()> {
+    let mut byte = 0u8;
+    // SAFETY: one-byte local buffer and socket remain live for the duration of recv.
+    let n = retry_syscall(|| unsafe {
+        libc::recv(sock.as_raw_fd(), (&mut byte as *mut u8).cast(), 1, 0)
+    })?;
+    if n != 1 || byte != READY {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "managed launch did not complete session setup",
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+#[allow(unsafe_code)]
+fn send_ack_macos(sock: BorrowedFd<'_>) -> io::Result<()> {
+    // SAFETY: one-byte buffer and borrowed socket (with SO_NOSIGPIPE) remain live for send.
+    if retry_syscall(|| unsafe {
+        libc::send(sock.as_raw_fd(), (&READY as *const u8).cast(), 1, 0)
+    })? != 1
+    {
+        return Err(io::ErrorKind::WriteZero.into());
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+#[allow(unsafe_code)]
+fn group_signal_pgid(pgid: libc::pid_t, sig: libc::c_int) -> io::Result<bool> {
+    if pgid <= 1 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "managed process group id must be greater than 1",
+        ));
+    }
+    // SAFETY: pgid > 1 is our owned session leader's process group, pinned while the leader is unreaped.
+    match retry_syscall(|| unsafe { libc::killpg(pgid, sig) as libc::ssize_t }) {
+        Ok(_) => Ok(true),
+        Err(e) if e.raw_os_error() == Some(libc::ESRCH) => Ok(false),
+        Err(e) => Err(e),
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[allow(unsafe_code)]
+fn peek_leader_exited(pid: libc::pid_t) -> io::Result<bool> {
+    // SAFETY: info is zero-initialized writable storage; waitid with WNOWAIT observes exit
+    // without reaping our direct child, keeping its PID/PGID pinned against kernel reuse.
+    unsafe {
+        let mut info: libc::siginfo_t = zeroed();
+        retry_syscall(|| {
+            libc::waitid(
+                libc::P_PID,
+                pid as libc::id_t,
+                &mut info,
+                libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
+            ) as libc::ssize_t
+        })?;
+        Ok(info.si_pid != 0)
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[allow(unsafe_code)]
+fn reap_pid(pid: libc::pid_t, options: libc::c_int) -> io::Result<Option<ExitStatus>> {
+    let mut raw_status: libc::c_int = 0;
+    // SAFETY: raw_status is writable storage; waitpid targets only our owned direct child pid.
+    let rc = retry_syscall(|| unsafe {
+        libc::waitpid(pid, &mut raw_status, options) as libc::ssize_t
+    })?;
+    if rc == 0 {
+        return Ok(None);
+    }
+    Ok(Some(ExitStatus::from_raw(raw_status)))
+}
+
+#[cfg(target_os = "macos")]
+#[allow(unsafe_code)]
+fn other_group_members_exist(pgid: libc::pid_t) -> io::Result<bool> {
+    // SAFETY: proc_listpgrppids(pgid, NULL, 0) queries the member count; clearing errno prevents stale reads.
+    let cap = unsafe {
+        let err_ptr = libc::__error();
+        *err_ptr = 0;
+        let rc = libc::proc_listpgrppids(pgid, ptr::null_mut(), 0);
+        if rc < 0 {
+            let errno = *err_ptr;
+            if errno == 0 || errno == libc::ESRCH {
+                return Ok(false);
+            }
+            return Err(io::Error::from_raw_os_error(errno));
+        }
+        rc
+    };
+    if cap == 0 {
+        return Ok(false);
+    }
+    let mut cap_usize = (cap as usize).saturating_add(16);
+    for attempt in 0..4 {
+        let Some(byte_len) = cap_usize
+            .checked_mul(size_of::<libc::pid_t>())
+            .and_then(|n| libc::c_int::try_from(n).ok())
+        else {
+            return Ok(true);
+        };
+        let mut buf: Vec<libc::pid_t> = vec![0; cap_usize];
+        // SAFETY: buf holds cap_usize writable pid_t elements, exactly byte_len bytes.
+        let n = unsafe {
+            let err_ptr = libc::__error();
+            *err_ptr = 0;
+            let rc = libc::proc_listpgrppids(pgid, buf.as_mut_ptr().cast(), byte_len);
+            if rc < 0 {
+                let errno = *err_ptr;
+                if errno == 0 || errno == libc::ESRCH {
+                    return Ok(false);
+                }
+                return Err(io::Error::from_raw_os_error(errno));
+            }
+            rc
+        };
+        let count = (n as usize).min(buf.len());
+        if buf[..count].iter().any(|&p| p > 0 && p != pgid) {
+            return Ok(true);
+        }
+        if count == buf.len() && attempt < 3 {
+            cap_usize = cap_usize.saturating_mul(2);
+            continue;
+        }
+        if count == buf.len() {
+            // Buffer remained saturated without seeing every member: fail closed.
+            return Ok(true);
+        }
+        return Ok(false);
+    }
+    Ok(true)
 }
 
 fn retry_syscall(mut call: impl FnMut() -> libc::ssize_t) -> io::Result<libc::ssize_t> {

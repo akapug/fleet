@@ -1,0 +1,327 @@
+
+use crate::backing::read_cached_tail_bytes;
+use crate::seat_card::{badge, read_file_bounded, read_json_doc, regular_file_present, str_opt};
+use serde_json::{json, Map, Value};
+use std::collections::{HashMap, HashSet};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::time::UNIX_EPOCH;
+
+const CARRY_WINDOW_S: f64 = 24.0 * 3600.0;
+const CARRY_SCORES_TAIL_BYTES: usize = 4 << 20;
+
+#[derive(Clone, Debug)]
+struct CarryScore {
+    scored_at: f64,
+    status: String,
+    reason: String,
+    owner_kept: u64,
+    owner_total: u64,
+    owner_drop: bool,
+    safety_bad: bool,
+}
+
+/// Shared read-only snapshot of `_global/.state/powercompact` and `scores.jsonl`, loaded ONCE per
+/// `read_seats_with_walk` pass so 43+ agents never re-parse `optin-seats.json` or `scores.jsonl`.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct CarrySnapshot {
+    pub(crate) pc_dir: PathBuf,
+    pub(crate) store_present: bool,
+    pub(crate) optin: Option<Result<HashSet<String>, String>>,
+    scores_by_seat: HashMap<String, CarryScore>,
+    scores_by_session: HashMap<String, CarryScore>,
+    pub(crate) now: f64,
+}
+
+impl CarrySnapshot {
+    pub(crate) fn load(state_root: &Path, global_dir: &Path, max_bytes: usize, now: f64) -> Self {
+        let pc_dir = global_dir.join(".state/powercompact");
+        let store_present = fs::symlink_metadata(&pc_dir).is_ok_and(|m| m.is_dir());
+        let optin_path = pc_dir.join("optin-seats.json");
+        let optin = match read_file_bounded(&optin_path, max_bytes) {
+            Ok(Some(bytes)) => Some(match serde_json::from_slice::<Value>(&bytes) {
+                Ok(Value::Object(map)) => Ok(map.keys().cloned().collect()),
+                Ok(Value::Array(arr)) => Ok(arr.into_iter().filter_map(|v| v.as_str().map(str::to_owned)).collect()),
+                Ok(_) => Err(format!("{} is not a JSON object or array", optin_path.display())),
+                Err(e) => Err(format!("{} invalid JSON: {e}", optin_path.display())),
+            }),
+            Ok(None) => None,
+            Err(why) => Some(Err(why)),
+        };
+
+        let mut scores_by_seat: HashMap<String, CarryScore> = HashMap::new();
+        let mut scores_by_session: HashMap<String, CarryScore> = HashMap::new();
+        let since = now - CARRY_WINDOW_S;
+        let candidates = [
+            state_root.join(".state/powercompact/scores.jsonl"),
+            global_dir.join("fleetd-front/.state/powercompact/scores.jsonl"),
+            pc_dir.join("scores.jsonl"),
+        ];
+        for path in candidates {
+            let Ok((raw, start)) = read_cached_tail_bytes(&path, CARRY_SCORES_TAIL_BYTES) else { continue };
+            let slice: &[u8] = if start > 0 {
+                match raw.iter().position(|&b| b == b'\n') {
+                    Some(nl) => &raw[nl + 1..],
+                    None => &[],
+                }
+            } else {
+                &raw
+            };
+            for line in slice.split(|&b| b == b'\n') {
+                if line.is_empty() { continue; }
+                let Ok(Value::Object(obj)) = serde_json::from_slice::<Value>(line) else { continue };
+                let Some(scored_at) = obj.get("scored_at").and_then(Value::as_f64).filter(|t| t.is_finite() && *t >= since) else { continue };
+                let fid = obj.get("fidelity").and_then(Value::as_object);
+                let owner_kept = fid.and_then(|f| f.get("owner_words_kept")).and_then(Value::as_u64).unwrap_or(0);
+                let owner_total = fid.and_then(|f| f.get("owner_words_total")).and_then(Value::as_u64).unwrap_or(0);
+                let safety = obj.get("safety").and_then(Value::as_object);
+                let over_budget = safety.and_then(|s| s.get("over_budget")).and_then(Value::as_bool).unwrap_or(false);
+                let witness_ok = safety.and_then(|s| s.get("witness_verified")).and_then(Value::as_bool).unwrap_or(true);
+                let score = CarryScore {
+                    scored_at,
+                    status: obj.get("status").and_then(Value::as_str).unwrap_or("").to_owned(),
+                    reason: obj.get("reason").and_then(Value::as_str).unwrap_or("").to_owned(),
+                    owner_kept,
+                    owner_total,
+                    owner_drop: owner_kept < owner_total,
+                    safety_bad: over_budget || !witness_ok,
+                };
+                if let Some(seat) = str_opt(&obj, "seat") {
+                    if scores_by_seat.get(seat).is_none_or(|prev| score.scored_at > prev.scored_at) {
+                        scores_by_seat.insert(seat.to_owned(), score.clone());
+                    }
+                }
+                if let Some(sid) = str_opt(&obj, "session_id") {
+                    if scores_by_session.get(sid).is_none_or(|prev| score.scored_at > prev.scored_at) {
+                        scores_by_session.insert(sid.to_owned(), score);
+                    }
+                }
+            }
+            if !scores_by_seat.is_empty() || !scores_by_session.is_empty() {
+                break;
+            }
+        }
+
+        Self { pc_dir, store_present, optin, scores_by_seat, scores_by_session, now }
+    }
+}
+
+fn badge_aged(color: &str, detail: impl Into<String>, age_s: Option<u64>) -> Value {
+    match age_s {
+        Some(a) => json!({"color": color, "detail": detail.into(), "age_s": a}),
+        None => badge(color, detail),
+    }
+}
+
+fn carry_safe_session(sid: &str) -> bool {
+    (1..=128).contains(&sid.len())
+        && sid != "."
+        && sid != ".."
+        && sid.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+}
+
+fn file_age_s(path: &Path, now: f64) -> Option<u64> {
+    let mt = fs::symlink_metadata(path).ok()?.modified().ok()?;
+    let at = mt.duration_since(UNIX_EPOCH).ok()?.as_secs_f64();
+    (now.is_finite() && at.is_finite()).then(|| (now - at).max(0.0) as u64)
+}
+
+fn harness_expects_powercompact(rec: &Map<String, Value>) -> bool {
+    let harness = str_opt(rec, "harness").or_else(|| str_opt(rec, "program")).unwrap_or("");
+    matches!(harness, "claude-native" | "claude-proxy")
+        || (harness.is_empty() && str_opt(rec, "cli") == Some("claude"))
+}
+
+fn state_is_down_intent(state: &str) -> bool {
+    ["asleep", "paused", "unattended", "parked", "saved only", "retired", "archived", "gone"]
+        .iter()
+        .any(|s| state.trim().eq_ignore_ascii_case(s))
+}
+
+fn state_is_left_out(state: &str) -> bool {
+    ["retired", "archived", "gone"]
+        .iter()
+        .any(|s| state.trim().eq_ignore_ascii_case(s))
+}
+
+/// Real Memory carry verdict:
+/// - red: last compaction missed (or owner words dropped / unsafe), corrupt/symlinked carry file,
+///   or a Claude harness seat not opted in to power-compaction;
+/// - yellow (amber): degraded (one path only — hook delivered while carry plugin missed), or
+///   opted in with no carry file written for this live session yet;
+/// - green: last compaction delivered, or opted in with a live carry file for this session;
+/// - unknown (faint): harness has no power-compaction mechanism, or powercompact store not read.
+pub(crate) fn eval_carry(
+    seat: &str,
+    rec: &Map<String, Value>,
+    state: &str,
+    snap: &CarrySnapshot,
+    max_bytes: usize,
+) -> Value {
+    let sid = str_opt(rec, "session").filter(|s| carry_safe_session(s));
+    let optin_state = match &snap.optin {
+        Some(Ok(set)) => Ok(Some(set.contains(seat))),
+        Some(Err(why)) => Err(why.clone()),
+        None => Ok(None),
+    };
+    if let Err(why) = optin_state {
+        return badge("red", format!("memory carry opt-in unreadable: {why}"));
+    }
+    let optin = optin_state.unwrap_or(None);
+
+    let mut plugin_miss: Option<(String, Option<u64>)> = None;
+    let mut carry_file_age: Option<u64> = None;
+    let mut consumed_age: Option<u64> = None;
+    if let Some(sid) = sid {
+        let plugin_path = snap.pc_dir.join(format!("{sid}.carry.plugin.json"));
+        match read_json_doc(&plugin_path, max_bytes) {
+            Ok(Some(doc)) => {
+                let miss = str_opt(&doc, "miss").unwrap_or("");
+                let at_s = doc.get("at").and_then(Value::as_f64).map(|ms| if ms >= 1e12 { ms / 1000.0 } else { ms });
+                let age = at_s.map(|t| (snap.now - t).max(0.0) as u64);
+                let fresh = age.is_none_or(|a| (a as f64) <= CARRY_WINDOW_S);
+                if fresh && !miss.is_empty() {
+                    plugin_miss = Some((miss.chars().take(120).collect(), age));
+                }
+            }
+            Ok(None) => {}
+            Err(why) => return badge("red", format!("memory carry plugin unreadable: {why}")),
+        }
+        let full_path = snap.pc_dir.join(format!("{sid}.fallback.carry.full.txt"));
+        match regular_file_present(&full_path) {
+            Ok(true) => {
+                if fs::symlink_metadata(&full_path).is_ok_and(|m| m.len() > 0) {
+                    carry_file_age = file_age_s(&full_path, snap.now);
+                }
+            }
+            Ok(false) => {}
+            Err(why) => return badge("red", format!("memory carry file unreadable: {why}")),
+        }
+        let manifest_path = snap.pc_dir.join(format!("{sid}.manifest.json"));
+        match read_json_doc(&manifest_path, max_bytes) {
+            Ok(Some(_)) => {
+                if carry_file_age.is_none() {
+                    carry_file_age = file_age_s(&manifest_path, snap.now);
+                }
+            }
+            Ok(None) => {}
+            Err(why) => return badge("red", format!("memory carry manifest unreadable: {why}")),
+        }
+        let consumed_path = snap.pc_dir.join(format!("{sid}.consumed.json"));
+        match read_json_doc(&consumed_path, max_bytes) {
+            Ok(Some(doc)) => {
+                if doc.get("seen").and_then(Value::as_array).is_some_and(|a| !a.is_empty()) {
+                    consumed_age = file_age_s(&consumed_path, snap.now);
+                }
+            }
+            Ok(None) => {}
+            Err(why) => return badge("red", format!("memory carry consumed unreadable: {why}")),
+        }
+    }
+
+    let score = snap
+        .scores_by_seat
+        .get(seat)
+        .or_else(|| sid.and_then(|s| snap.scores_by_session.get(s)));
+    if let Some(sc) = score {
+        let age = Some((snap.now - sc.scored_at).max(0.0) as u64);
+        let status_ok = matches!(sc.status.as_str(), "ok" | "stale");
+        if !status_ok || sc.owner_drop || sc.safety_bad {
+            return badge_aged(
+                "red",
+                format!(
+                    "last compaction missed: score {} ({}), owner words {}/{}",
+                    if sc.status.is_empty() { "unknown" } else { &sc.status },
+                    if sc.reason.is_empty() { "dropped" } else { &sc.reason },
+                    sc.owner_kept,
+                    sc.owner_total,
+                ),
+                age,
+            );
+        }
+        if let Some((miss, _)) = plugin_miss {
+            return badge_aged(
+                "yellow",
+                format!(
+                    "one path only: hook delivered ({}/{} owner words), plugin missed ({miss})",
+                    sc.owner_kept, sc.owner_total,
+                ),
+                age,
+            );
+        }
+        return badge_aged(
+            "green",
+            format!(
+                "last compaction delivered ({}, owner words {}/{})",
+                sc.status, sc.owner_kept, sc.owner_total,
+            ),
+            age,
+        );
+    }
+
+    if let Some((miss, age)) = plugin_miss {
+        return badge_aged("yellow", format!("carry plugin missed ({miss})"), age);
+    }
+
+    if let Some(is_opted_in) = optin {
+        if is_opted_in {
+            if let Some(age) = carry_file_age {
+                return badge_aged("green", "opted in; carry file ready for this session", Some(age));
+            }
+            if let Some(age) = consumed_age {
+                return badge_aged("green", "opted in; session carry consumed", Some(age));
+            }
+            if state_is_down_intent(state) {
+                return badge("unknown", "opted in; no active session carry file");
+            }
+            return badge("yellow", "opted in; no carry file written for this session yet");
+        }
+        if harness_expects_powercompact(rec) && !state_is_left_out(state) {
+            if state_is_down_intent(state) {
+                return badge("yellow", "asleep; not opted in to memory carry (missing from optin-seats.json)");
+            }
+            return badge("red", "not opted in to memory carry (missing from optin-seats.json)");
+        }
+        return badge("unknown", "harness has no memory carry mechanism");
+    }
+
+    if let Some(age) = carry_file_age {
+        return badge_aged("green", "carry file ready for this session", Some(age));
+    }
+    if let Some(age) = consumed_age {
+        return badge_aged("green", "session carry consumed", Some(age));
+    }
+
+    match rec.get("carry") {
+        Some(Value::Bool(true)) => return badge("green", "memory carry enabled"),
+        Some(Value::Bool(false)) => return badge("red", "memory carry disabled"),
+        Some(Value::Object(m)) if !m.is_empty() => return badge("green", "memory carry present"),
+        Some(Value::String(s)) => {
+            let low = s.trim().to_ascii_lowercase();
+            if low.is_empty() || matches!(low.as_str(), "missing" | "missed" | "broken" | "error") {
+                return badge("red", format!("memory carry {low}"));
+            }
+            if low == "degraded" {
+                return badge("yellow", "memory carry degraded");
+            }
+            return badge("green", s.trim());
+        }
+        _ => {}
+    }
+
+    if snap.store_present {
+        if harness_expects_powercompact(rec) && !state_is_left_out(state) {
+            if state_is_down_intent(state) {
+                badge("yellow", "asleep; not opted in to memory carry (optin-seats.json absent)")
+            } else {
+                badge("red", "not opted in to memory carry (optin-seats.json absent)")
+            }
+        } else {
+            badge("unknown", "harness has no memory carry mechanism")
+        }
+    } else if !harness_expects_powercompact(rec) && str_opt(rec, "harness").is_some() {
+        badge("unknown", "harness has no memory carry mechanism")
+    } else {
+        badge("unknown", "not read: power-compact store absent")
+    }
+}

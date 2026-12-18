@@ -1,12 +1,7 @@
-//! Host-flake and contention observations in the keeper's existing record; no land attribution or automatic
-//! reversion (gen3 `land/keeper_flakes.py`, ported with gen3 4e405cd69925: a red in a part that is green alone
-//! files one thread per colliding module pair, never one per test per commit).
-//!
-//! TWO KINDS OF FLAKE, FILED APART (12-05, fleet-front-expert from ds41f's count): of 261 open loose threads on
-//! flakes (rust/crates/fleetd-bones/src/threads.rs reads this record), 238 read "red, then green alone": a module
-//! red in its part's run beside other modules and green when its job ran it again alone, filed once per test per
-//! commit, so one contention event became dozens of threads and the 3 tests red alone at two or more commits
-//! drowned. Now:
+//! TWO KINDS OF FLAKE, FILED APART: of 261 open loose threads on flakes (rust/crates/fleetd-bones/src/threads.rs
+//! reads this record), 238 read "red, then green alone": a module red in its part's run beside other modules and
+//! green when its job ran it again alone, filed once per test per commit, so one contention event became dozens of
+//! threads and the 3 tests red alone at two or more commits drowned. Now:
 //!
 //! - a CONTENTION event (red in the part, green alone: the judge's `flaky` minus host flakes) is kept here, keyed
 //!   by the colliding modules ([`part_contention`]), never by test or commit; the loose-threads computer files one
@@ -23,7 +18,6 @@ use std::collections::{BTreeMap, BTreeSet};
 /// A contention thread's key prefix: the loose-threads computer's (rust/crates/fleetd-bones/src/threads.rs CONTENTION).
 pub const CONTENTION: &str = "contention:";
 
-/// A module row's `ran` span as gen3 `part_contention` reads it: a two-element list of numbers, or none.
 fn ran(rows: &Map<String, Value>, module: &str) -> Option<(f64, f64)> {
     let span = rows.get(module)?.get("ran")?.as_array()?;
     if span.len() != 2 {
@@ -43,9 +37,8 @@ fn ran(rows: &Map<String, Value>, module: &str) -> Option<(f64, f64)> {
 ///
 /// The key names the colliding modules: every module red in this part, plus the one module that ran beside all of
 /// them when exactly one did (a pair named by the record); when the record cannot name it (several ran beside, or a
-/// body that reports no `ran`), the key is the red module(s) alone, so the event still files under one thread across
-/// tests and commits. 12-05: tests.parity.test_cli_run_native_watch_ops alone held 37 threads, one per commit it
-/// went red in a part.
+/// body that reports no `ran`), the key is the red module(s) alone, so the event still files under one thread
+/// across tests and commits.
 pub fn part_contention(flaky: &BTreeMap<String, Vec<String>>, rows: &Map<String, Value>, node: &str) -> Vec<Value> {
     let mut beside: BTreeMap<String, Vec<String>> = BTreeMap::new();
     for module in flaky.keys() {
@@ -89,7 +82,6 @@ pub fn part_contention(flaky: &BTreeMap<String, Vec<String>>, rows: &Map<String,
         .collect()
 }
 
-/// `true` when two JSON values are equal the way gen3's `old.get(k) == event[k]` compares them.
 fn same(a: Value, b: Value) -> bool {
     a == b
 }

@@ -1,4 +1,3 @@
-//! Per-namespace replay-only receipt retirement (`Store.retire`, gen3 hotfix 4f60adbbaa69).
 
 use std::collections::BTreeMap;
 
@@ -13,7 +12,6 @@ use super::StoreError;
 /// The most operations one retirement transaction removes (`RETIRE_BATCH`).
 pub const RETIRE_BATCH: usize = 256;
 
-/// Land replay-only receipt namespaces and the setting that bounds each (`fleetd/landops.py RETENTION`).
 pub const LAND_RETENTION: &[(&str, &str)] = &[
     ("fleet.land-settlement/1", "fleetd.store_keep_land_settlements"),
     ("fleet.land-admission/1", "fleetd.store_keep_land_admissions"),

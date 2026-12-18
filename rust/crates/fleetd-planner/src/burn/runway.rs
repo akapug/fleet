@@ -1,6 +1,3 @@
-//! `fleet burn horizon` and `fleet burn runway` (gen3 fleetd/burnverbs.py `_horizon`, `_runway`, `codex_reading`,
-//! `codex_render`): the owner's Claude pool horizon (`pace-horizon.json`) and the codex pool's per-account pace
-//! (`codex-runway.json`, `codex-pool-budget.json`).
 
 use super::*;
 

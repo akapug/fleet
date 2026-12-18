@@ -1,6 +1,3 @@
-// fleetd/hooks/rungs/skill_cue.py as a hosted rule: a failing command is /fix's moment and a push that landed on main is
-// /dogfood's, said once per context through the door's latch.
-//
 // Ported by hand, line for line: the gates, `_landed` (the advance line, the push words), `rows()`, the steer key and
 // the line (`skillfront.pointer`, `door_notes.fit` and `pk.slug` are pure text, ported here). The world is asked as facts:
 // the push's git commands (`git.calls`, `_git.git_call` of each local git command), the project a directory belongs to
@@ -10,9 +7,8 @@
 // has left, as every other door line spends it).
 //
 // WHERE IT DEFERS. The host answers `caller.cwd` from the caller it read (rust/crates/fleetd-rulehost/src/
-// skill_cue_facts.rs); a host that names no caller (the C ABI, a batch call with no `_cwd`) answers
-// `{not_moved: "skill-cue.caller_cwd"}`, and the call goes to Python whole. Until 12-02 every host did, at every cue
-// moment of a registered project (57 hand-backs in 25 minutes live).
+// skill_cue_facts.rs); a host that names no caller (the C ABI, a batch call with no `_cwd`) answers `{not_moved:
+// "skill-cue.caller_cwd"}`, and the call goes to Python whole.
 import type { Effect, Facts, Host, Json, RungDescriptor, Verdict } from "../host.d.ts";
 
 export const descriptor: RungDescriptor = {

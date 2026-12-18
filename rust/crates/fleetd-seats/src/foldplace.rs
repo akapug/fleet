@@ -1,14 +1,9 @@
-//! Placing a fold beside its source, and proving what was placed. gen3, ported: fleetd/sessionfold.py:4712-4731 (`place`,
-//! `rollback_line`), fleetd/seats/foldjob.py:571-676 (`_child`'s place branch), fleetd/seats/
-//! fold_import.py:45-69 and :428-443 (`_read`, `verify_placed`), fleetd/seats/fold.py:761-790 (`_record_generated`).
+//! Placing a fold beside its source, and proving what was placed.
 //!
 //! The child half ([`Place`]) runs in `fleetd fold-child` under the fold's memory bound: it writes the fold to the job's
 //! work dir, has cv place it as a NEW session in the source's project folder, and re-reads what cv wrote. The front half
 //! ([`certify`]) trusts none of that: it re-reads the placed file, re-checks both stamps, and only then records the way back
 //! (foldresume::record_way_back) that `fleet seat fold undo` reads.
-//!
-//! Every placement is gen3's busy catch-up (sessionfold.py:4568-4709 `sealed_tail`, `finish_snapshot`): the seat may go on
-//! writing while its fold is built, and what it appended is proved and carried in whole.
 
 use crate::foldprocess::Made;
 use crate::foldresume::{self as fr, Stamp};
@@ -17,12 +12,112 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::io::{BufRead, BufReader};
 use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
-/// gen3 `place(timeout=300)`.
+static STAGE_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// Disposable dot-hidden staging directory inside the target project folder; always cleaned up on drop.
+struct StageDir(PathBuf);
+
+impl StageDir {
+    fn create_in(project_dir: &Path, new_id: &str) -> Result<Self, String> {
+        let seq = STAGE_SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = project_dir.join(format!(".fold-stage-{new_id}-{}-{seq}", std::process::id()));
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&dir)
+            .map_err(|e| format!("create fold staging dir {}: {e}", dir.display()))?;
+        Ok(Self(dir))
+    }
+}
+
+impl Drop for StageDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn valid_session_id_arg(new_id: &str) -> bool {
+    !new_id.is_empty()
+        && !matches!(new_id, "." | "..")
+        && !new_id.starts_with('-')
+        && !new_id.bytes().any(|b| b == b'/' || b == b'\\' || b == 0 || b.is_ascii_control())
+}
+
+fn sync_file(path: &Path) -> Result<(), String> {
+    let fh = fleetd_infra::fs::open_no_follow(path, std::fs::OpenOptions::new().read(true), false)
+        .map_err(|e| format!("sync {}: {e}", path.display()))?;
+    fh.sync_all().map_err(|e| format!("sync {}: {e}", path.display()))
+}
+
+/// Validate a staged `cv rewind` provenance sidecar before publication: must be a regular local JSON
+/// object naming matching `new_id`, matching `source.session_id` (when present), and a readable line
+/// count equal to `expected_lines`.
+fn verify_staged_sidecar(path: &Path, new_id: &str, source_id: &str, expected_lines: usize) -> Result<(), String> {
+    let bytes = fleetd_infra::fs::read_regular(path)
+        .map_err(|e| format!("staged provenance sidecar {} is unreadable: {e}", path.display()))?;
+    let doc: Value = serde_json::from_slice(&bytes)
+        .map_err(|e| format!("staged provenance sidecar {} has malformed JSON: {e}", path.display()))?;
+    let obj = doc.as_object().ok_or_else(|| "staged provenance sidecar is not a JSON object".to_owned())?;
+    if let Some(id) = obj.get("new_id") {
+        if id.as_str() != Some(new_id) {
+            return Err(format!("staged provenance sidecar new_id does not match {new_id}"));
+        }
+    }
+    if let Some(src) = doc.pointer("/source/session_id") {
+        if src.as_str() != Some(source_id) {
+            return Err(format!("staged provenance sidecar source.session_id does not match {source_id}"));
+        }
+    }
+    let lines = ["lines_written", "end_line"].iter().find_map(|k| obj.get(*k).and_then(Value::as_i64));
+    if lines != Some(expected_lines as i64) {
+        return Err(format!(
+            "staged provenance sidecar line count {:?} does not match prepared fold ({expected_lines})",
+            lines
+        ));
+    }
+    Ok(())
+}
+
+/// Crash-safe, collision-free, ancestry-first two-file publication on the same filesystem:
+/// 1. `fsync` staged sidecar (if present), atomically `hard_link` it into `final_sidecar`, `fsync` parent dir.
+/// 2. `fsync` staged transcript, atomically `hard_link` it into `final_jsonl` (rolling back `final_sidecar` on
+///    failure), `fsync` parent dir.
+///
+/// Because `.rewind.json` becomes durable before `.jsonl` is linked, a crash never strands a discoverable
+/// `.jsonl` without its provenance sidecar, and `hard_link` atomically refuses destination collisions.
+fn publish_staged(
+    staged_jsonl: &Path,
+    staged_sidecar: Option<&Path>,
+    final_jsonl: &Path,
+    final_sidecar: &Path,
+    place_dir: &Path,
+) -> Result<(), String> {
+    let mut linked_sidecar = false;
+    if let Some(side) = staged_sidecar {
+        sync_file(side)?;
+        std::fs::hard_link(side, final_sidecar)
+            .map_err(|e| format!("publish provenance sidecar {}: {e}", final_sidecar.display()))?;
+        linked_sidecar = true;
+        fleetd_infra::fs::sync_dir(place_dir)
+            .map_err(|e| format!("sync {}: {e}", place_dir.display()))?;
+    }
+    sync_file(staged_jsonl)?;
+    if let Err(e) = std::fs::hard_link(staged_jsonl, final_jsonl) {
+        if linked_sidecar {
+            let _ = std::fs::remove_file(final_sidecar);
+            let _ = fleetd_infra::fs::sync_dir(place_dir);
+        }
+        return Err(format!("publish placed fold {}: {e}", final_jsonl.display()));
+    }
+    fleetd_infra::fs::sync_dir(place_dir)
+        .map_err(|e| format!("sync {}: {e}", place_dir.display()))?;
+    Ok(())
+}
+
 const CV_TIMEOUT: Duration = Duration::from_secs(300);
 
-/// gen3 `statkey.identity` as the job carries it: `[dev, ino, size, mtime_ns, ctime_ns]`.
 pub fn stamp_list(s: &Stamp) -> Value {
     json!([s.dev, s.ino, s.size, s.mtime_ns, s.ctime_ns])
 }
@@ -32,22 +127,15 @@ fn stamp_of(v: &Value) -> Option<Stamp> {
     Some(Stamp { dev: a[0].as_u64()?, ino: a[1].as_u64()?, size: a[2].as_u64()?, mtime_ns: a[3].as_i64()?, ctime_ns: a[4].as_i64()? })
 }
 
-/// gen3 sessionfold.SID: a lowercase uuid.
 fn is_sid(s: &str) -> bool {
     let parts: Vec<&str> = s.split('-').collect();
     parts.iter().map(|p| p.len()).eq([8, 4, 4, 4, 12]) && parts.iter().all(|p| p.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)))
 }
 
-/// gen3 `rollback_line`: how to take a placed fold back out of the store.
 pub fn rollback_line(placed: &str) -> String {
     format!("mv {placed} {}.rewind.json /work/.trash/", placed.strip_suffix(".jsonl").unwrap_or(placed))
 }
 
-/// The child's half of a placing job (gen3 foldjob.spec's `work_dir`, `place_dir`, `knobs.cv_exe`, `source_stamp` and
-/// `handoff_cap`, with `busy_snapshot`): every placement is gen3's same-child catch-up, the path its native folds take
-/// (fold.py:925-928). The job binds the source's identity and the size it had when the verb ran; the child folds what it
-/// reads as a draft, then reads what the seat appended meanwhile, proves it continues the draft's chain, and places the
-/// whole of it. A seat folding itself is busy by definition: its own call is the transcript's last record.
 pub struct Place {
     work_dir: PathBuf,
     place_dir: PathBuf,
@@ -75,7 +163,6 @@ impl Place {
         Ok(Some(Place { work_dir: text("work_dir")?.into(), place_dir: text("place_dir")?.into(), cv_exe, bound, cap }))
     }
 
-    /// Why the source is no longer the bound file, or is shorter than it was (foldjob.py:611-612, :627-628).
     pub fn replaced(&self, path: &str) -> Option<String> {
         match fr::transcript_stamp(path, None) {
             Ok(now) if (now.dev, now.ino) == (self.bound.0, self.bound.1) && now.size >= self.bound.2 => None,
@@ -83,8 +170,6 @@ impl Place {
         }
     }
 
-    /// Catch up, write, place and re-read the fold the child made: `{"report": …}`, or `{"why": "REFUSED - …"}`
-    /// (foldjob.py:671-672).
     pub fn place_made(&self, path: &str, new_id: &str, made: Made) -> Value {
         match self.place(path, new_id, made) {
             Ok(report) => json!({"report": report}),
@@ -102,20 +187,41 @@ impl Place {
         if (final_stamp.dev, final_stamp.ino) != (self.bound.0, self.bound.1) || final_stamp.size < seal.size {
             return Err("the bound source was replaced or truncated during fold catch-up".to_owned());
         }
-        // The work file is never named by the new id: cv takes a transcript path's stem as its source id and refuses a
-        // rewind whose --to equals it (sessionfold.py:4913-4914).
         let out = self.work_dir.join(format!("handoff-{new_id}.jsonl"));
         write_fold(&out, &caught.records)?;
         if self.cv_exe.is_empty() {
             return Err(format!("no cv binary to place the fold with (sessions.cv_exe); {}", crate::sessions::CV_CLAUSE));
         }
+        if !valid_session_id_arg(new_id) {
+            return Err(format!("cv rewind: invalid session id {new_id:?}"));
+        }
+        let final_jsonl = self.place_dir.join(format!("{new_id}.jsonl"));
+        let final_sidecar = self.place_dir.join(format!("{new_id}.rewind.json"));
+        if std::fs::symlink_metadata(&final_jsonl).is_ok() || std::fs::symlink_metadata(&final_sidecar).is_ok() {
+            return Err(format!("refusing to overwrite existing fold destination for session {new_id}"));
+        }
         if fr::transcript_stamp(path, None).ok() != Some(final_stamp) {
             return Err("the source moved before placing the busy fold".to_owned());
         }
-        let placed = place(&self.cv_exe, &out, new_id, &self.place_dir)?;
+        let stage = StageDir::create_in(&self.place_dir, new_id)?;
+        let staged_jsonl_str = place(&self.cv_exe, &out, new_id, &stage.0)?;
+        let staged_jsonl = PathBuf::from(&staged_jsonl_str);
+        verify_placed(&staged_jsonl_str, new_id, caught.size.harness_size, &out)?;
+        let staged_sidecar_path = stage.0.join(format!("{new_id}.rewind.json"));
+        let staged_sidecar = if std::fs::symlink_metadata(&staged_sidecar_path).is_ok() {
+            verify_staged_sidecar(&staged_sidecar_path, new_id, &made.source, caught.records.len())?;
+            Some(staged_sidecar_path)
+        } else {
+            None
+        };
+        if fr::transcript_stamp(path, None).ok() != Some(final_stamp) {
+            return Err("the source moved before placing the busy fold".to_owned());
+        }
+        publish_staged(&staged_jsonl, staged_sidecar.as_deref(), &final_jsonl, &final_sidecar, &self.place_dir)?;
+        drop(stage);
+        let placed = final_jsonl.to_string_lossy().into_owned();
         let rollback = rollback_line(&placed);
         let destination = fr::transcript_stamp(&placed, None).map_err(|e| format!("{}; remove it: {rollback}", fr::words(&e)))?;
-        verify_placed(&placed, new_id, caught.size.harness_size, &out).map_err(|why| format!("{why}; remove it: {rollback}"))?;
         if fr::transcript_stamp(&placed, None).ok() != Some(destination) {
             return Err(format!("the destination changed after placement; remove it: {rollback}"));
         }
@@ -135,8 +241,6 @@ impl Place {
     }
 }
 
-/// gen3 `sealed_tail` (sessionfold.py:4568-4609): prove the folded prefix by its digest, read the complete records the seat
-/// appended after it (at most `cap` bytes), and the file's exact stamp at that read.
 fn sealed_tail(path: &Path, seal: &crate::foldprocess::Stamp, cap: u64) -> Result<(Vec<Value>, Stamp), String> {
     use std::io::Read;
     let file = fleetd_infra::fs::open_no_follow(path, std::fs::OpenOptions::new().read(true), true)
@@ -204,8 +308,6 @@ fn blocks(d: &Value, kind: &str, block: &str, key: &str) -> BTreeSet<String> {
         .collect()
 }
 
-/// gen3 `_unfire_carried` (sessionfold.py:3196-3222): a CronDelete or a one-shot's fire in the tail spends the task the
-/// draft's carry attachment still lists.
 fn unfire_carried(records: &mut [Value], tail: &[Value]) {
     let (mut deleted, mut fired) = (BTreeSet::new(), BTreeSet::new());
     for d in tail {
@@ -247,11 +349,6 @@ fn unfire_carried(records: &mut [Value], tail: &[Value]) {
     }
 }
 
-/// gen3 `finish_snapshot` (sessionfold.py:4612-4709), for gen5's legacy fold (no REPL block and no mode row to carry):
-/// join the proved tail to the draft, before its notice. Every appended record must continue the draft's chain from the
-/// source's last record, bind each tool call and result exactly once, and belong to the source session; the result is
-/// paired (an open call stays open: the seat's own call is still running), stamped with the draft's size plus the tail's
-/// price, proved by its own shape, and bounded.
 fn finish_snapshot(made: &Made, tail: Vec<Value>) -> Result<Caught, String> {
     let (prefix, note) = match made.records.split_last() {
         Some((note, prefix)) if note.get("uuid").is_some() && note.pointer("/message/content").and_then(Value::as_str).is_some_and(|c| c.starts_with("[fleet fold ")) => {
@@ -290,7 +387,12 @@ fn finish_snapshot(made: &Made, tail: Vec<Value>) -> Result<Caught, String> {
         if let Some(uid) = uid {
             // Parallel tools can write results pointing at their call rather than at a sibling result.
             let tool_parent = !got.is_empty() && got.iter().all(|t| call_of.get(t).cloned().flatten().as_deref() == linked);
-            let same_session = d.get("sessionId").and_then(Value::as_str).unwrap_or(source) == source;
+            let field_matches = |key: &str| match d.get(key) {
+                None | Some(Value::Null) => true,
+                Some(Value::String(s)) => s == source,
+                Some(_) => false,
+            };
+            let same_session = field_matches("sessionId") && field_matches("session_id");
             if uid.is_empty() || seen.contains(uid) || !(linked == parent.as_deref() || tool_parent)
                 || crate::pytext::py_truthy(d.get("isSidechain")) || !same_session
             {
@@ -338,7 +440,6 @@ fn finish_snapshot(made: &Made, tail: Vec<Value>) -> Result<Caught, String> {
     Ok(Caught { records, size, estimate, tail: tail.len() })
 }
 
-/// The fold as JSONL, written whole and private (gen3 `pk.atomic_write(out_path, text, mode=0o600)`), its folder made 0700.
 pub(crate) fn write_fold(out: &Path, records: &[Value]) -> Result<(), String> {
     let dir = out.parent().ok_or("the fold's work file has no folder")?;
     std::fs::DirBuilder::new().recursive(true).mode(0o700).create(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
@@ -347,14 +448,8 @@ pub(crate) fn write_fold(out: &Path, records: &[Value]) -> Result<(), String> {
         .map_err(|e| format!("{}: {e}", out.display()))
 }
 
-/// gen3 `place`: `cv rewind <fold> --full --thinking native --to <new> --out <project_dir> --json` writes the fold as a NEW
-/// session beside the source (and its `.rewind.json` provenance); nothing here writes in the session store. The placed path.
 pub fn place(cv_exe: &str, fold: &Path, new_id: &str, project_dir: &Path) -> Result<String, String> {
-    let valid_id = !new_id.is_empty()
-        && !matches!(new_id, "." | "..")
-        && !new_id.starts_with('-')
-        && !new_id.bytes().any(|b| b == b'/' || b == b'\\' || b == 0 || b.is_ascii_control());
-    if !valid_id {
+    if !valid_session_id_arg(new_id) {
         return Err(format!("cv rewind: invalid session id {new_id:?}"));
     }
     let fold_str = fold.to_string_lossy();
@@ -382,10 +477,8 @@ pub fn place(cv_exe: &str, fold: &Path, new_id: &str, project_dir: &Path) -> Res
     Ok(placed.to_string_lossy().into_owned())
 }
 
-/// gen3 fold_import `_read`: every row of a regular local file, each a JSON object, the file unchanged while it was read.
 fn read_rows(path: &Path, label: &str) -> Result<Vec<(i64, Value)>, String> {
     let unreadable = || format!("{label} is not a readable regular local file");
-    // gen3 `os.open(path, O_RDONLY | O_NONBLOCK | O_NOFOLLOW)` and `S_ISREG(fstat)`.
     let file = fleetd_infra::fs::open_no_follow(path, std::fs::OpenOptions::new().read(true), true).map_err(|_| unreadable())?;
     let meta = file.metadata().map_err(|_| unreadable())?;
     if !meta.file_type().is_file() {
@@ -414,7 +507,6 @@ fn read_rows(path: &Path, label: &str) -> Result<Vec<(i64, Value)>, String> {
     Ok(rows)
 }
 
-/// gen3 `_restamp`: the only change cv may make, its top-level session id.
 fn restamp(d: &Value, new_id: &str) -> Value {
     let mut d = d.clone();
     if let Some(o) = d.as_object_mut() {
@@ -426,8 +518,6 @@ fn restamp(d: &Value, new_id: &str) -> Value {
     d
 }
 
-/// gen3 `verify_placed`: re-read both files; only cv's top-level session id restamp may differ, and the placed fold reads
-/// the size that was checked.
 pub fn verify_placed(placed: &str, new_id: &str, checked_size: i64, prepared: &Path) -> Result<(), String> {
     let placed_rows = read_rows(Path::new(placed), "placed fold")?;
     let prepared_rows = read_rows(prepared, "prepared fold")?;
@@ -450,10 +540,6 @@ pub fn verify_placed(placed: &str, new_id: &str, checked_size: i64, prepared: &P
     Ok(())
 }
 
-/// The front's half (gen3 fold.py:761-790 `_record_generated` with `catch_up`): the child's final stamp must be the bound
-/// file at least as long as it was; then prove the report binds this seat's source and project, re-read the placed fold
-/// against the one that was checked, re-check both stamps, and record the way back. Answers why not, and records nothing
-/// then.
 pub fn certify(global: &Path, seat: &str, target: &fr::Target, bound: &Stamp, report: &Value) -> Result<(), String> {
     let incomplete = || "the placed fold does not prove a complete copy of the source".to_owned();
     let stamp = &report.get("source_stamp").and_then(stamp_of).ok_or_else(incomplete)?;
@@ -542,5 +628,29 @@ mod hardening_w2_tests {
             "message": {"role": "user", "content": "hello world"}
         })];
         let _ = finish_snapshot(&made, tail);
+    }
+
+    #[test]
+    fn publish_staged_rolls_back_sidecar_when_jsonl_link_collides() {
+        let dir = std::env::temp_dir().join(format!("g5-13199-publish-rollback-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let stage = dir.join(".stage");
+        std::fs::create_dir_all(&stage).unwrap();
+        let staged_jsonl = stage.join("new.jsonl");
+        let staged_sidecar = stage.join("new.rewind.json");
+        std::fs::write(&staged_jsonl, "{}\n").unwrap();
+        std::fs::write(&staged_sidecar, "{\"lines_written\":1}\n").unwrap();
+        let final_jsonl = dir.join("new.jsonl");
+        let final_sidecar = dir.join("new.rewind.json");
+        // Pre-populate final_jsonl to trigger collision AFTER final_sidecar has been linked first.
+        std::fs::write(&final_jsonl, "{\"existing\":true}\n").unwrap();
+
+        let err = publish_staged(&staged_jsonl, Some(&staged_sidecar), &final_jsonl, &final_sidecar, &dir)
+            .expect_err("jsonl collision must fail");
+        assert!(err.contains("publish placed fold"), "{err}");
+        assert!(!final_sidecar.exists(), "sidecar must be rolled back on jsonl link failure");
+        assert_eq!(std::fs::read_to_string(&final_jsonl).unwrap(), "{\"existing\":true}\n");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

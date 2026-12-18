@@ -1,6 +1,3 @@
-//! Duty 11 resident job bodies mounted on Duty 5's event-driven clock:
-//! - `kernel:tail:settings-duty-<product>` (gen3 `fleetd/bones/live.py:890`, `fleetd/settingsduty.py:410` `decoder`)
-//! - `pass:registry-names` (gen3 `fleetd/registrypublish.py:158` `Publisher`)
 
 use crate::registry_read::Registry;
 use crate::settings::products::CHANGES;
@@ -14,17 +11,14 @@ use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
-/// Event type emitted for each duty-carrying `settings-changes.jsonl` row (gen3 `settingsduty.EVENT`).
 pub const SETTINGS_DUTY_EVENT: &str = "settings.duty";
 
 /// Job doc for `timer:kernel:tail:settings-duty-<product>`.
 pub const SETTINGS_DUTY_DOC: &str =
     "duty-holding settings writes (admitted and refused), as settings.duty";
 
-/// Published file name beside the resident socket (gen3 `registrypublish.FILE`).
 pub const REGISTRY_NAMES_FILE: &str = "registry-names.json";
 
-/// Envelope format version (gen3 `registrypublish.FORMAT`).
 pub const REGISTRY_NAMES_FORMAT: &str = "fleet-registry-names/1";
 
 /// Job doc for `timer:pass:registry-names`.
@@ -40,8 +34,6 @@ pub struct SettingsDutyEvent {
     pub data: Value,
 }
 
-/// The `(product, settings-changes.jsonl)` files to tail (gen3 `live.py:894`):
-/// always `fleet` under `global`, plus `fab` under `fab_global` when distinct.
 pub fn settings_duty_sources(global: &Path, fab_global: Option<&Path>) -> Vec<(&'static str, PathBuf)> {
     let mut out = vec![("fleet", global.join(CHANGES))];
     if let Some(fab) = fab_global.filter(|fg| *fg != global) {
@@ -61,9 +53,6 @@ fn py_str(v: &Value) -> String {
     }
 }
 
-/// Gen3 `settingsduty.decoder(product)`: one `settings.duty` event per ledger row carrying a
-/// `duty` dict with a numeric `at`, keyed by `duty/<product>/<key>/<at>`. Plain, malformed, or
-/// incomplete rows return `None` without faulting the tail cursor.
 pub fn decode_settings_duty_line(product: &str, line: &str) -> Option<SettingsDutyEvent> {
     if !line.contains("\"duty\"") {
         return None;
@@ -112,9 +101,6 @@ pub enum PublishOutcome {
     Unchanged(u64),
 }
 
-/// Resident `pass:registry-names` body (gen3 `fleetd/registrypublish.py`): folds the canonical
-/// two-source registry (`registry.json` + `registry-authored.json`) and publishes the answer
-/// atomically to `<run_dir>/registry-names.json` whenever the payload changes.
 pub struct RegistryNamesPass {
     registry: Option<Registry>,
     inputs: Vec<PathBuf>,
@@ -275,7 +261,7 @@ mod tests {
     }
 
     #[test]
-    fn settings_duty_decoder_matches_gen3_contract() {
+    fn settings_duty_decoder_matches_prior_contract() {
         // Plain row without "duty" -> None.
         let plain = String::from_utf8(encode(&json!({"key": "a", "change": [1, 2]})).unwrap()).unwrap();
         assert!(decode_settings_duty_line("fleet", &plain).is_none());
@@ -362,7 +348,6 @@ mod tests {
         let root = temp_dir("reg");
         let run = root.join("run");
 
-        // Unconfigured (relative paths -> None registry) publishes the exact gen3 sentence.
         let unconf = RegistryNamesPass::new(Path::new("rel"), None, &run);
         assert_eq!(unconf.tick().unwrap(), PublishOutcome::Changed(1));
         let doc: Value = decode(&fs::read(run.join(REGISTRY_NAMES_FILE)).unwrap()).unwrap();
@@ -404,7 +389,6 @@ mod tests {
         fs::write(&path, encode(&json!({"format": "other/9", "generation": 99})).unwrap()).unwrap();
         assert_eq!(pass.tick().unwrap(), PublishOutcome::Changed(1));
 
-        // Write failure (run_dir is a file) returns gen3 error message.
         let bad_run = root.join("not-a-dir");
         fs::write(&bad_run, b"x").unwrap();
         let bad_pass = RegistryNamesPass::new(&root, None, &bad_run);

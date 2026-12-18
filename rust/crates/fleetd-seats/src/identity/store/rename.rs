@@ -1,22 +1,3 @@
-//! `identity.rename`: relabel ONE enrolled identity in the store (`seatauth.rename_identity`, gen3
-//! `seatauth.py:461-479` at b32d936506ad), the store half of `fleet seat rename`'s chat step.
-//!
-//! The identity's principal, seat and session roots stay; only `identity_keys.label` moves. gen3's chat rename
-//! journals its by-name projections first and calls this, so "the committed label alone decides crash recovery
-//! direction": a rename that stopped after this step is finished by re-running the verb, which reads the label and
-//! says `chat: already renamed`.
-//!
-//! Two checks gen3 makes are here, both before any row moves: a live label in the same project that already reads
-//! the new name is `NAME_TAKEN`, and the row updated must be exactly the caller's own key/principal/project/repo/seat
-//! (the UPDATE's whole WHERE). After the commit the store's own read must show the new label, else
-//! `STALE_RENAME_KEY` — a rename that did not reach the read every caller is proved against is a failure, never a
-//! success.
-//!
-//! THIS IS THE STORE'S OWN WRITE, NOT CHAT'S. It writes `identity_keys` inside the writer's one transaction, under
-//! the same authorizer narrowing as every other identity verb (`write_scope` already lists `identity.rename`). What
-//! gen3's chat rename does BESIDES the label — the roster row, `.dm-redirect`, `renames.jsonl`, the chat files keyed
-//! by the name — is duty 9's (`fleetd-chat`'s `roster::rename` and `chat.rename`); the composing verb calls both
-//! through its seams.
 
 use serde_json::{json, Map, Value};
 
@@ -27,7 +8,6 @@ use super::open::Opened;
 use super::write::{self, Context};
 use super::StoreError;
 
-/// gen3's namespace for a relabel (`seatauth.NAMESPACE`, shared with `identity.add`).
 pub const NAMESPACE: &str = "fleetd.identity/1";
 
 /// The verb.
@@ -44,8 +24,6 @@ pub struct Renamed {
     pub session_id: String,
 }
 
-/// Relabel the identity `context.public_key_hex` proves (`seatauth.rename_identity`, `seatauth.py:461-479`).
-///
 /// `key` is the operation's idempotency key: a retry with the same key and `new` answers the first receipt, and a
 /// different `new` under the same key is `PAYLOAD_CONFLICT` from the writer.
 pub fn rename<D: Driver>(
@@ -109,8 +87,6 @@ pub fn rename<D: Driver>(
         None,
         &mut mutate,
     )?;
-    // The committed label alone decides direction: the store's own read must already answer the new name
-    // (`seatauth.py:477-478`).
     let read = store.identities()?;
     let current = read.iter().find(|row| {
         row.first().and_then(Sql::as_text).map(|k| k.eq_ignore_ascii_case(public)) == Some(true)
@@ -129,9 +105,6 @@ pub fn rename<D: Driver>(
     })
 }
 
-/// Who is enrolled under a key, and every live identity in the project, read for the rename's plan before any
-/// write (`Store.identities()`, `storage.py:822-871`, narrowed to the three fields a rename judges by).
-///
 /// An identity store that is not there is `Ok(None)`: a front with no store has nobody enrolled, and the plan then
 /// says so rather than reading it as an error. One that exists but will not open is `Err`: an unread store is
 /// UNKNOWN, never "nobody".

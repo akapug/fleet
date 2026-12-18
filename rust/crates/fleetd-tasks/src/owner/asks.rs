@@ -1,5 +1,3 @@
-//! `fleet asks`: the owner's debt, one row per human-only input a seat needs of him (gen3 fleetd/ownerqueue.py
-//! `Queue.add`, `_update` and `cmd_asks`). `done` doesn't close an ask: only the report that told him does.
 
 use super::{
     new_id, now_ts, pop_valued, py, s, say_line, sorted_rows, tail, truthy, Halt, Queues,
@@ -9,9 +7,8 @@ use crate::ledger::Row;
 use crate::verbs::Say;
 use serde_json::{json, Value};
 
-/// gen3 ASK_HOLD_KINDS.
 const HOLD_KINDS: [&str; 2] = ["owner-input", "usage-reset"];
-/// gen3 `_PROSE_LEAD`: a word before a command word that makes it a noun ("the git credentials").
+const PLAIN: [(&str, &str); 3] = [("--do", "do"), ("--where", "where"), ("--takes", "takes")];
 const PROSE_LEAD: [&str; 50] = [
     "a", "an", "the", "this", "that", "these", "those", "your", "our", "its", "his", "her",
     "their", "of", "in", "on", "for", "to", "with", "about", "which", "what", "whose", "some",
@@ -19,7 +16,6 @@ const PROSE_LEAD: [&str; 50] = [
     "being", "can", "could", "will", "would", "shall", "should", "may", "might", "must", "has",
     "have", "had",
 ];
-/// gen3 `_PUNCT`: what is stripped off a word's edges before it is read.
 const PUNCT: &[char] = &['\'', '"', '`', '.', ',', ';', ':', '(', ')', '[', ']', '<', '>'];
 
 pub(crate) fn command(
@@ -37,6 +33,10 @@ pub(crate) fn command(
         "add" => {
             let source = pop_valued(&mut rest, "--source");
             let needs = pop_valued(&mut rest, "--needs");
+            let plain = PLAIN.map(|(flag, field)| (field, pop_valued(&mut rest, flag).map(|v| v.trim().to_owned()).unwrap_or_default()));
+            if plain.iter().any(|(_, v)| !v.is_empty()) && plain.iter().any(|(_, v)| v.is_empty()) {
+                return say.fail(2, "fleet asks: --do, --where and --takes go together: the one thing to do, where, and how long it takes.");
+            }
             let mut hold = Some("owner-input".to_owned());
             if rest.iter().any(|w| w == "--kind") {
                 hold = pop_valued(&mut rest, "--kind");
@@ -54,8 +54,13 @@ pub(crate) fn command(
                 return say.fail(2, "fleet asks: REFUSED — the owner does not run commands; an agent with the right path does it (a stuck shared checkout is task/5977), or ask the owner for a DECISION in words. This ledger keeps decisions, credentials, money and hardware.");
             }
             let source = source.filter(|s| !s.is_empty()).or_else(|| seat.map(str::to_owned));
-            match add(q, &text, source, &needs, hold.as_deref()) {
-                Ok(row) => say.out(&format!("ask {} open: {}", s(&row, "id"), s(&row, "ask"))),
+            match add(q, &text, source, &needs, hold.as_deref(), &plain) {
+                Ok(row) => {
+                    say.out(&format!("ask {} open: {}", s(&row, "id"), s(&row, "ask")));
+                    if plain[0].1.is_empty() {
+                        say.err("the owner's page folds this ask away: file it with --do \"<the one thing to do>\" --where \"<place>\" --takes \"<how long>\" and it is drawn as a card");
+                    }
+                }
                 Err(Add::Unwritable) => {
                     return say.fail(1, &format!("fleet asks: ledger unwritable ({}) — ask NOT recorded", q.asks.path()));
                 }
@@ -136,14 +141,13 @@ enum Add {
     Refused(String),
 }
 
-/// gen3 `Queue.add`: a new open ask. The clarity die (duty 14) is not bound, and gen3's rule for a check that cannot
-/// run is that it never blocks the write.
 fn add(
     q: &mut Queues,
     ask: &str,
     source: Option<String>,
     needs: &str,
     hold: Option<&str>,
+    plain: &[(&str, String)],
 ) -> Result<Row, Add> {
     let ask = ask.trim();
     if ask.is_empty() {
@@ -163,16 +167,18 @@ fn add(
         "needs": if needs.is_empty() { Value::Null } else { Value::from(needs) }, "hold_kind": hold, "status": "open",
         "done_ref": null, "report_ref": null, "last_updated": ts,
     });
-    let Value::Object(row) = row else {
+    let Value::Object(mut row) = row else {
         unreachable!("a json object")
     };
+    for (field, words) in plain.iter().filter(|(_, words)| !words.is_empty()) {
+        row.insert((*field).into(), Value::from(words.as_str()));
+    }
     if !q.asks.append_locked(&row) {
         return Err(Add::Unwritable);
     }
     Ok(row)
 }
 
-/// gen3 `Queue._update`: one ask moved to `status` with `field` set, under the ledger's lock.
 fn update(q: &mut Queues, rid: &str, status: &str, field: &str, value: &str) -> Result<Row, Halt> {
     let path = q.asks.path();
     let unwritable = || Halt::No(format!("ledger unwritable ({path}) — update NOT recorded"));
@@ -199,7 +205,6 @@ fn update(q: &mut Queues, rid: &str, status: &str, field: &str, value: &str) -> 
     Ok(row)
 }
 
-/// gen3 `needs_runs_a_command`: does an ask's --needs read as a command line the owner would have to run?
 fn runs_a_command(needs: &str, command_words: &[String], command_verbs: &[String]) -> bool {
     if run_mark(needs) || code_span(needs) {
         return true;
@@ -217,7 +222,6 @@ fn runs_a_command(needs: &str, command_words: &[String], command_verbs: &[String
     words.iter().any(|w| pathish(w)) && words.iter().any(|w| command_verbs.iter().any(|v| *v == bare(w)))
 }
 
-/// gen3 `_RUN_MARK` `(?<!\w)!\s*\S`: a bang that no word runs into, before something.
 fn run_mark(text: &str) -> bool {
     let chars: Vec<char> = text.chars().collect();
     chars.iter().enumerate().any(|(i, c)| {
@@ -227,7 +231,6 @@ fn run_mark(text: &str) -> bool {
     })
 }
 
-/// gen3 `_CODE_SPAN`: a backtick span on one line with something in it.
 fn code_span(text: &str) -> bool {
     let ticks: Vec<usize> = text.match_indices('`').map(|(i, _)| i).collect();
     ticks.windows(2).any(|w| {
@@ -236,7 +239,6 @@ fn code_span(text: &str) -> bool {
     })
 }
 
-/// gen3 `_pathish`.
 fn pathish(word: &str) -> bool {
     word.contains('/')
         && (word.starts_with('/')

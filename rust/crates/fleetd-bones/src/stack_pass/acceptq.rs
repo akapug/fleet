@@ -1,24 +1,18 @@
 //! The front's accept queue, read from the kernel and never from the front: the hub layer's `accept queue <socket>` rows.
-//! Gen3 fleetd/bones/acceptq.py (gen3 6b1d8bf74fa0 + f7651acad181).
-//!
-//! 12-05 from 5:33pm PT the Python front sat at serve-phase.json phase "ready" for about 14 minutes while it accepted
-//! nothing on fleetd.sock: `ss -lx` read 1,272 then 1,424 connections waiting unaccepted, climbing about 90 every 30 s,
-//! and chat was down fleet-wide. Every sensor that judged the front asked the front, so none read red. The class: a
-//! sensor that trusts the subject's own word.
 //!
 //! This reads each listener's accept queue the way `ss -lx` does, over the kernel's sock_diag netlink
 //! (fleetd_infra::sockdiag::unix_listeners: UNIX_DIAG_RQLEN). One netlink dump a look; no process, no socket file opened,
 //! nothing sent to the front. `/proc/net/unix` names listeners but carries no queue depth, which is why this is netlink.
 //!
 //!   listeners   `stack.hub.accept_sockets`: socket names under the front's run directory (`<state root>/run`). A name
-//!               that is a symlink is read as the listener it points at, and the row is named by the listener's own file
-//!               name; two names on one listener are one row.
+//!   that is a symlink is read as the listener it points at, and the row is named by the listener's own file
+//!   name; two names on one listener are one row.
 //!   judge       ok while the queue is at or under `stack.hub.accept_queue_floor`. Above it, the read at least
-//!               `stack.hub.accept_trend_s` earlier decides: above the floor then too and not fallen since reads BROKEN;
-//!               fallen (draining) reads ok; no such read yet, or the earlier read under the floor, reads unmeasured.
+//!   `stack.hub.accept_trend_s` earlier decides: above the floor then too and not fallen since reads BROKEN;
+//!   fallen (draining) reads ok; no such read yet, or the earlier read under the floor, reads unmeasured.
 //!   start       the owner of the listener (the resident unit process holding its socket inode in /proc/<pid>/fd, read
-//!               only when the queue is above the floor) younger than `stack.hub.accept_start_grace_s`, or, when the
-//!               owner is the process serve-phase.json names, a phase other than "ready": unmeasured, never broken.
+//!   only when the queue is above the floor) younger than `stack.hub.accept_start_grace_s`, or, when the
+//!   owner is the process serve-phase.json names, a phase other than "ready": unmeasured, never broken.
 //!
 //! A broken row is a broken hub item, so it reaches the stack's lead the way every hub row does.
 
@@ -33,7 +27,6 @@ pub const NAME: &str = "accept queue";
 /// Read rows a reading carries back: the judge needs one read at least `accept_trend_s` old; this only bounds the ring.
 const RING_MAX: usize = 16;
 
-/// The serve-phase.json record the look reads (gen3 acceptq.py `_phase`): the fields the judge needs, by name.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Phase {
     pub pid: u32,
@@ -49,19 +42,16 @@ pub struct Owner {
     pub age_s: Option<f64>,
 }
 
-/// One named listener's row (gen3 acceptq.py `sample`'s socket entry).
 #[derive(Clone, Debug, PartialEq)]
 pub struct SocketSample {
     pub path: PathBuf,
     pub inode: Option<u64>,
     pub queue: Option<u64>,
-    /// The backlog the listener was opened with (`max` in gen3's row).
     pub max: Option<u64>,
     pub why: Option<String>,
     pub owner: Option<Owner>,
 }
 
-/// One look's accept reading (gen3 acceptq.py `sample`'s return).
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct AcceptReading {
     /// Row name (the listener's own file name) to its sample.
@@ -70,7 +60,6 @@ pub struct AcceptReading {
     pub why: Option<String>,
 }
 
-/// What the look carries between looks (gen3 acceptq.py `derive`'s `accept_ring` and the held `accept` reading).
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct AcceptState {
     pub last: Option<AcceptReading>,
@@ -78,7 +67,6 @@ pub struct AcceptState {
     pub ring: Vec<(f64, BTreeMap<String, u64>)>,
 }
 
-/// {path: (inode, accept queue, backlog)} of every listening unix socket, one sock_diag dump (gen3 `listeners`).
 pub type ListenerTable = BTreeMap<String, (u64, u64, u64)>;
 
 /// The live reader: the kernel's sock_diag dump (fleetd_infra::sockdiag).
@@ -86,7 +74,6 @@ pub fn unix_listeners() -> io::Result<ListenerTable> {
     fleetd_infra::sockdiag::unix_listeners()
 }
 
-/// The front state root's serve-phase.json as the judge reads it, or None (gen3 `_phase`).
 pub fn phase(root: &Path) -> Option<Phase> {
     let raw = super::look::read(&root.join("serve-phase.json")).ok()?;
     let doc: serde_json::Value = serde_json::from_str(&raw).ok()?;
@@ -116,9 +103,6 @@ fn realpath(path: &Path) -> PathBuf {
     out
 }
 
-/// One look's sample for the front state root `root` (gen3 `sample`): the named sockets under `<root>/run`, the phase,
-/// or None when no root is bound or no socket is named. `read` is the listener table source (the kernel's dump live; a
-/// test's table in a tooth).
 pub fn sample(
     look: &LookSettings,
     root: &Path,
@@ -184,18 +168,14 @@ pub fn sample(
     Some(out)
 }
 
-/// Seconds since `pid` started, from /proc/<pid>/stat field 22 and /proc/uptime (gen3 `_start_age`), or None.
 fn start_age(proc: &Path, pid: u32) -> Option<f64> {
     let raw = super::look::text(&proc.join(pid.to_string()).join("stat"))?;
     let after = raw.rsplit_once(')')?.1;
     let ticks: u64 = after.split_whitespace().nth(19)?.parse().ok()?;
     let up: f64 = super::look::text(&proc.join("uptime"))?.split_whitespace().next()?.parse().ok()?;
-    // SC_CLK_TCK is 100 on every fleet host (gen3 os.sysconf answers the same; fleetd-seats health_read.rs CLK_TCK).
     Some((up - ticks as f64 / 100.0).max(0.0))
 }
 
-/// Whether `pid` holds socket `inode` in /proc/<pid>/fd (gen3 `_holds`): the fd walk runs only for a queue above the
-/// floor, never every look.
 fn holds(proc: &Path, pid: u32, inode: u64) -> bool {
     let want = format!("socket:[{inode}]");
     let fds = match std::fs::read_dir(proc.join(pid.to_string()).join("fd")) {
@@ -210,9 +190,6 @@ fn holds(proc: &Path, pid: u32, inode: u64) -> bool {
     })
 }
 
-/// (unit, pid, start age s) of the first candidate process holding socket `inode`, or None (gen3 `owner`).
-/// `candidates` is [(unit or None, pid)]: the resident units' processes the same look read, then the pid
-/// serve-phase.json names.
 pub fn owner(inode: u64, candidates: &[(Option<String>, u32)], proc: &Path) -> Option<Owner> {
     for (unit, pid) in candidates {
         if *pid != 0 && holds(proc, *pid, inode) {
@@ -226,9 +203,6 @@ pub fn owner(inode: u64, candidates: &[(Option<String>, u32)], proc: &Path) -> O
     None
 }
 
-/// Carry the ring of queue reads and name each above-floor listener's owner (gen3 `derive`). `sample` is this look's
-/// `sample` (None: no front root is bound here); `candidates` the resident pids and the phase pid of this look;
-/// `at` this look's epoch seconds.
 pub fn derive(
     state: &mut AcceptState,
     sample: Option<AcceptReading>,
@@ -258,7 +232,6 @@ pub fn derive(
     state.last = Some(got);
 }
 
-/// (state, reading words) for one listener's socket row (gen3 `judge`).
 fn judge(
     look: &LookSettings,
     name: &str,
@@ -283,7 +256,6 @@ fn judge(
         Some(p) => format!("{} pid {}", unit.as_deref().unwrap_or("owner unit unread"), p),
         None => "owner unread".to_owned(),
     };
-    // The phase record counts only when it names the process holding the socket (gen3 `ours`).
     let ours = match (phase, pid) {
         (Some(p), Some(owner_pid)) if p.pid == owner_pid => Some(p),
         _ => None,
@@ -370,8 +342,6 @@ fn judge(
     )
 }
 
-/// One hub item per named listener, [] when no accept reading is held here (gen3 `items`). `at` is the look's epoch
-/// the ring and the judge are read against.
 pub fn items(state: &AcceptState, look: &LookSettings, at: f64) -> Vec<StackItem> {
     let Some(got) = &state.last else { return Vec::new() };
     let bar = format!(

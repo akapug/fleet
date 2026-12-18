@@ -1,15 +1,10 @@
 //! `fleet prune` (consolidated into `cv prune`) and `gc.protected_paths` bidirectional fence.
-//!
-//! Gen3 references: `fleetd/prunefold.py` and `fleetd/gcprotect.py`.
 
 use crate::CommandOutput;
 use fleetd_infra::argv::asks_help;
 use serde_json::json;
 use std::path::{Component, Path, PathBuf};
 
-// ---------------------------------------------------------------------------
-// `fleet prune` (`fleetd/prunefold.py`)
-// ---------------------------------------------------------------------------
 
 /// Replacement command for the retired `fleet prune` verb.
 pub const PRUNE_REPLACEMENT: &str = "cv prune";
@@ -17,7 +12,6 @@ pub const PRUNE_REPLACEMENT: &str = "cv prune";
 /// One-line usage header printed for `--help` / `-h`.
 pub const PRUNE_USAGE: &str = "usage: fleet prune    (consolidated; `cv prune <ID>` derives a smaller copy of a session)";
 
-/// Exact consolidation message naming `cv prune` and the flags gen 1's presets expanded to.
 pub const PRUNE_TEXT: &str = "fleet prune is consolidated into cv prune, the same verb, with cv's own flags and output: `cv prune <ID>` (--preset lean expands to --drop-thinking, window20k to --window 20000, and --tokens N to --window N), a dry run is cv's --dry-run and the report its --json. Nothing is pruned here and no transcript is read.";
 
 /// Serve `fleet prune`:
@@ -33,9 +27,6 @@ pub fn serve_prune(args: &[&str]) -> CommandOutput {
     CommandOutput::err(2, PRUNE_TEXT, json!({"rc": 2, "replacement": PRUNE_REPLACEMENT, "status": "consolidated"}))
 }
 
-// ---------------------------------------------------------------------------
-// `gc.protected_paths` (`fleetd/gcprotect.py`)
-// ---------------------------------------------------------------------------
 
 /// Settings key for protected paths that no cleanup may remove.
 pub const PROTECTED_PATHS_KEY: &str = "gc.protected_paths";
@@ -90,7 +81,6 @@ pub fn is_protected(path: &Path, fences_list: &[PathBuf]) -> bool {
     fences_list.iter().any(|f| overlaps(&real, f) || overlaps(&lex, f))
 }
 
-/// The exact Gen3 refusal line (`PROTECTED <path> (gc.protected_paths)`), or `None` when allowed.
 pub fn refusal(path: &Path, configured: Option<&[String]>) -> Option<String> {
     is_protected(path, &fences(configured)).then(|| format!("PROTECTED {} ({PROTECTED_PATHS_KEY})", path.display()))
 }

@@ -1,6 +1,3 @@
-//! gen3 fleetd/bones/heal.py `Presence` (the `heal-presence` source) and `Deferred` (the `heal` deferred source that
-//! resolves the measured checkout on the first pass and mounts the three checkout-bound heal jobs).
-//!
 //! `Presence` answers where an item stands in the code that runs, at one commit: present, gone, or a refusal measured
 //! from its source's last change. Its git runs in the `heal-presence` job, outside the lock `look`/`owner` readers
 //! take; the answers are published under it in one assignment. Unbound (no git, no ref) or unreadable, every item reads
@@ -18,10 +15,8 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
-/// gen3 `PENDING`: bound, not read yet — the item waits a pass, never opened and never discharged on a guess.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Look {
-    /// Present (gen3's None answer).
     Present,
     Pending,
     /// `{"gone": why}` / `{"absent": why}`: not in the code that runs.
@@ -30,7 +25,6 @@ pub enum Look {
     Since { since: f64, files: Vec<String> },
 }
 
-/// gen3 `presence.owner(item)`: the declared owner seat, PENDING, or no declaration (the caller falls back).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum OwnerAnswer {
     Pending,
@@ -39,7 +33,6 @@ pub enum OwnerAnswer {
     NoSeat,
 }
 
-/// One item's published answer (gen3's `held[2][item]` dict, as data).
 #[derive(Clone, Debug)]
 enum Answer {
     Present,
@@ -62,7 +55,6 @@ struct Inner {
     why: Option<String>,
 }
 
-/// gen3 `Presence`: shared between the `heal-presence` job (which polls) and the heal projection (which looks).
 pub struct Presence {
     inner: Mutex<Inner>,
 }
@@ -92,7 +84,6 @@ impl Presence {
         })
     }
 
-    /// gen3 `bind`: the git runner, the commit whose code runs, and the pathspecs a refusal's text is searched in.
     pub fn bind(&self, git: GitRun, git_ref: &str, paths: Vec<String>) {
         let mut inner = hold(&self.inner);
         inner.git = Some(git);
@@ -109,12 +100,10 @@ impl Presence {
         inner.git.is_some() && !inner.git_ref.is_empty()
     }
 
-    /// The published commit's generation: a re-read moves it, and the subscriptions' keys carry it (gen3's memo key).
     pub fn generation(&self) -> u64 {
         hold(&self.inner).generation
     }
 
-    /// gen3 `look(item, last_fire)`.
     pub fn look(&self, item: &str, last_fire: Option<f64>) -> Look {
         let (out, wake) = {
             let mut inner = hold(&self.inner);
@@ -142,7 +131,6 @@ impl Presence {
         out
     }
 
-    /// gen3 `owner(item)`: the seat a test's own `FLEET_TEST_OWNER` declares; PENDING while its file is unread.
     pub fn owner(&self, item: &str) -> OwnerAnswer {
         let (out, wake) = {
             let mut inner = hold(&self.inner);
@@ -164,7 +152,6 @@ impl Presence {
         out
     }
 
-    /// gen3 `show(path)`: the file's text at the published commit (one `git show`).
     #[allow(dead_code)]
     pub fn show(&self, path: &str) -> Option<String> {
         let (git, sha) = {
@@ -179,11 +166,8 @@ impl Presence {
     }
 }
 
-/// gen3 `_look`'s answer triple: the look, the owner declaration it read (applied at publish), and the grep count's
-/// side channel lives in the caller. Runs with NO lock held (gen3's poll does its git outside the kernel's).
 type Looked = Result<(Answer, Option<(String, Option<String>)>), String>;
 
-/// gen3 `_look(item, sha)` -> the answer and the owner declaration it read (applied at publish).
 fn look_item(git: &GitRun, paths: &[String], item: &str, sha: &str, greps: &mut u64) -> Looked {
     *greps += 1;
     let short: String = sha.chars().take(10).collect();
@@ -207,17 +191,12 @@ fn look_item(git: &GitRun, paths: &[String], item: &str, sha: &str, greps: &mut 
     let owner = declared_owner(Some(&source));
     let owner_update = Some((item.to_string(), owner));
     if !name.is_empty() && !PyTop::scan(&source).names.contains(name) {
-        // gen3 `_top_names` reads None on an unparseable file and skips the check (present); pytop's tolerant scan
-        // answers the names it can, so a file it cannot read at all scans empty and reads gone — the one divergence,
-        // and only for a file that is not parseable Python at the running commit.
         return Ok((Answer::Gone(format!("{path} defines no {name} at {short}")), owner_update));
     }
     Ok((Answer::Present, owner_update))
 }
 
-/// The `guard:` arm of gen3 `_look`: grep the running commit's guard paths for the refusal's opening words.
 fn look_guard(git: &GitRun, paths: &[String], item: &str, sha: &str, short: &str) -> Looked {
-    // gen3 `item.split(":", 2)[-1]`: everything after the second colon when there are two, else after the first.
     let slug = {
         let mut parts = item.splitn(3, ':');
         parts.next();
@@ -241,7 +220,6 @@ fn look_guard(git: &GitRun, paths: &[String], item: &str, sha: &str, short: &str
     };
     let mut files: Vec<String> = Vec::new();
     for line in out.lines() {
-        // gen3 `(line.split(":", 2) + ["", ""])[:3]`: sha, path, text — text keeps its own colons.
         let mut parts = line.splitn(3, ':');
         let _sha = parts.next().unwrap_or("");
         let path = parts.next().unwrap_or("");
@@ -256,7 +234,6 @@ fn look_guard(git: &GitRun, paths: &[String], item: &str, sha: &str, short: &str
             None,
         ));
     }
-    // `git log -1 --format=%ct sha -- <every file that holds it>` (gen3 passes all of `files`, not the shown four).
     let mut largs: Vec<String> = vec!["log".into(), "-1".into(), "--format=%ct".into(), sha.to_string(), "--".into()];
     largs.extend(files.iter().cloned());
     let lrefs: Vec<&str> = largs.iter().map(String::as_str).collect();
@@ -269,7 +246,6 @@ fn look_guard(git: &GitRun, paths: &[String], item: &str, sha: &str, short: &str
     Ok((Answer::Since { since, files: shown }, None))
 }
 
-/// The `heal-presence` job: gen3 `Presence.poll`, its git outside the lock, its answers published under it.
 pub struct PresenceJob {
     presence: Arc<Presence>,
 }
@@ -296,7 +272,6 @@ impl Body for PresenceJob {
                 inner.wanted.clone(),
             )
         };
-        // Stage 2 (no lock): the ref read and the per-item greps/shows, as gen3's poll.
         let sha = match git_out(&git, &["rev-parse", "--verify", "-q", &format!("{git_ref}^{{commit}}")]) {
             Ok(s) => s.trim().to_string(),
             Err(e) => {
@@ -328,7 +303,6 @@ impl Body for PresenceJob {
         if same && todo.is_empty() {
             return Outcome::Unchanged;
         }
-        // gen3 `_look` per todo item; a git fault drops the item so the SAME commit tries it again next pass.
         let mut greps = 0u64;
         let mut fresh: Vec<(String, Answer)> = Vec::new();
         let mut owner_updates: Vec<(String, Option<String>)> = Vec::new();
@@ -344,7 +318,6 @@ impl Body for PresenceJob {
                 Err(_) => failed.push(item.clone()),
             }
         }
-        // Stage 3 (under the lock): publish in one assignment, exactly as gen3's `_publish`.
         let mut inner = hold(&self.presence.inner);
         if !Presence::bound(&inner) {
             return Outcome::Unchanged;
@@ -372,14 +345,11 @@ impl Body for PresenceJob {
         inner.why = None;
         let generation = inner.generation;
         drop(inner);
-        // gen3 marks the unearned/drift-bar/unmeasured-record subscriptions dirty; the event wakes the same readers.
         ctx.emit("heal.presence", &format!("presence/{sha}"), json!({"sha": sha, "generation": generation}));
         Outcome::Changed
     }
 }
 
-/// gen3 `Deferred("heal", ...)`: resolve the measured checkout on a pass, then mount the three checkout-bound jobs —
-/// the land-cost tail, the presence source and the keeper-logs source — and retire.
 pub struct DeferredHeal {
     mounter: Mounter,
     measured: Arc<Mutex<Option<Measured>>>,
@@ -420,12 +390,10 @@ impl Body for DeferredHeal {
             Ok(c) => c,
             Err(_) => return Outcome::Unchanged,
         };
-        // The projection's judge and the subscriptions read presence through the fold's state (gen3's `presence` arg).
         hold(&self.fold).presence = Some(Arc::clone(&self.presence));
         // Presence binds the checkout's git at the commit whose code runs, over heal.guard_source_paths.
         self.presence.bind(checkout.git.clone(), &checkout.present_ref, self.s.guard_source_paths.clone());
         let s = &self.s;
-        // land-cost: the land ledger's tail folding `land.cost` into heal (gen3 sources()'s FileTail arm).
         if let Err(e) = tails::mount_land_cost(&self.mounter, &checkout.land_ledger, &self.fold, s.window_days, self.max_bytes) {
             return Outcome::Failed(format!("land-cost: {e}"));
         }
@@ -467,8 +435,6 @@ impl Body for DeferredHeal {
     }
 }
 
-/// Mount `timer:kernel:deferred:heal` on `bones`: gen3's `Deferred` source — it resolves the measured checkout once
-/// duty 4 binds it, mounts the checkout-bound heal jobs, and retires.
 pub fn mount_deferred(bones: &Bones, presence: Arc<Presence>, fold: &Fold, s: &HealSettings) -> Result<(), String> {
     let body = Box::new(DeferredHeal::new(
         bones.mounter(),
@@ -508,8 +474,6 @@ mod tests {
         })
     }
 
-    /// gen3 `Presence`: unbound reads present; bound and unpublished reads PENDING and notes the item wanted; one poll
-    /// publishes the answers, `owner` answers the declared seat, and a same-sha pass with nothing new is unchanged.
     #[test]
     fn presence_pending_then_published() {
         let p = Presence::new();

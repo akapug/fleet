@@ -1,14 +1,3 @@
-// fleetd/hooks/rungs/plan_pace.py as a hosted rule: a new builder held while its family is at its computed lane ceiling
-// or its 429s coincide with token-limit pressure, and a paced seat's shell call run `sleep N` first.
-//
-// Ported by hand, line for line: the rung's branches (`plan_pace`, `_shell`, `_spawn`), its texts and its formatting,
-// with Python's `%.Nf` (round half to even on the double's exact value, where `toFixed` rounds half up), `%d` and `%s`.
-// `planpace._number` is a setting read through `settings.or_default` and `float()`, ported here. Every other helper is a
-// fact: the seat (`seat.of`), the pace (`planpace.pace`), the S5 bound
-// (`proxy.qualified_width_bound`), the seat's qualification (`subagent_cap.qualification`), the reading and the planpace
-// texts over it (`planpace.reading`, `planpace.line`, `planpace.summary`, `planpace.tokens`, `planpace.error_pressure`).
-// `planpace.pace_line` is the rule's own text, not a fact: `delay_s` depends on the call's input (the timeout clamp),
-// so the hosted rule computes it and picks the delay prefix itself (fleet-front-expert's ruling, chat 120fbbfa).
 import type { Facts, Host, Json, RungDescriptor, Verdict } from "../host.d.ts";
 
 export const descriptor: RungDescriptor = {

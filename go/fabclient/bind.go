@@ -54,8 +54,6 @@ func bind(root string, getenv func(string) string) (*Binding, error) {
 	repo := firstNonEmpty(getenv("FABD_REPO"), Str(conf["repo"]))
 
 	if gw, ok := conf["gateway"].(map[string]any); ok && len(gw) > 0 && socketPath == "" {
-		// A door that names fabd's place (client-init ROOT --fabd-place) holds no address: resolve host and port from
-		// the fleet settings at each bind, so a fabd that moves takes the door with it (fabd/transport.py place_door).
 		if marked, _ := gw["fabd_place"].(bool); marked {
 			resolved, err := placeDoor(gw, filepath.Join(root, "fabd-client.json"), nil)
 			if err != nil {

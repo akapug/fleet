@@ -1,17 +1,5 @@
 //! The seat-key check's O(change) stamp: a pass whose inputs have not moved asks no seat.
 //!
-//! gen3 `scripts/move_seat.py enrol_missing` (hotfix `ff92fb46fc`, 12-06). `fleet-seat-keys.timer` ran the pass every
-//! 15 min on the hub; each one read "136 catalog seats, 136 held, 0 enrolled, 0 refused" and cost **41-63 CPU-s and a
-//! 326 MB peak** (systemd accounting, 12-06 4:44-5:31am PT) — one `ensure_enrolled` per held seat (settings reads, a
-//! key check, a `session.whoami`) to learn that nothing had moved.
-//!
-//! A pass now stamps what it READ — the release, the front's socket, the catalog's names, `seats.key_dir`, and a stat
-//! of each catalog seat's key file and kept public half — after a clean `--apply` pass. A later `--apply` pass whose
-//! stamp matches, and is younger than `seats.enrol_full_pass_s` (gen3 default 21600 s), prints "unchanged since" and
-//! returns before any per-seat work.
-//!
-//! THREE RULES THAT KEEP THE SKIP HONEST, all gen3's:
-//!
 //! * **A refusal records no stamp.** A pass that could not enrol someone has not proved the estate clean, so the next
 //!   pass must run whole.
 //! * **A preview never skips.** `--apply` is absent, so the pass is answering a question, not maintaining state.
@@ -24,11 +12,9 @@
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 
-/// `seats.enrol_full_pass_s`'s shipped default (gen3 `fleetd/defaults.d/seats.json` at `ff92fb46fc`).
 pub const ENROL_FULL_PASS_DEFAULT_S: f64 = 21_600.0;
 /// The setting's own name, read through the caller's fold.
 pub const ENROL_FULL_PASS_SETTING: &str = "seats.enrol_full_pass_s";
-/// Where the stamp lives under `<fleet home>/_global/artifacts` (gen3 `<artifacts>/seat-keys-pass.json`).
 pub const STAMP_NAME: &str = "seat-keys-pass.json";
 /// Upper bound on a stamp record file read, preventing unbounded allocation on corrupt files.
 const STAMP_MAX_BYTES: u64 = 64 * 1024;
@@ -37,7 +23,6 @@ const STAMP_MAX_BYTES: u64 = 64 * 1024;
 /// move the stamp; a field the pass does not read would only cause spurious full passes, never a wrong skip.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Inputs {
-    /// The serving release's commit (gen3 the estate's `sha`), or "" when none is selected.
     pub release: String,
     /// The front socket's identity: its path and inode, so a restarted front on the same path still counts as a change.
     pub socket: String,
@@ -49,8 +34,6 @@ pub struct Inputs {
     pub files: Vec<String>,
 }
 
-/// The seconds `seats.enrol_full_pass_s` names, or gen3's default when the fold gives none or a non-number. A negative
-/// value is clamped to 0, which runs every pass whole — the rollback.
 pub fn full_pass_seconds(setting: &dyn Fn(&str) -> Value) -> f64 {
     setting(ENROL_FULL_PASS_SETTING).as_f64().filter(|s| s.is_finite()).unwrap_or(ENROL_FULL_PASS_DEFAULT_S).max(0.0)
 }
@@ -75,10 +58,6 @@ pub fn stamp(inputs: &Inputs) -> String {
     fleetd_infra::crypto::sha256_hex(stamp_text(inputs).as_bytes())
 }
 
-/// A stat of one path, as a stamp field: the kind, the inode, the size and the modification time in nanoseconds (gen3
-/// `_stat_mark`: inode, size, mtime_ns), or `absent`. The inode sees a key replaced by a rename onto it at the same size
-/// within the same second. Deliberately NOT the content — a key file is a secret, and its content's hash in a
-/// world-readable artifact would be a leak.
 pub fn stat_field(path: &Path) -> String {
     match std::fs::symlink_metadata(path) {
         Ok(m) => {
@@ -117,8 +96,7 @@ pub struct StampRecord {
 }
 
 impl StampRecord {
-    /// Read the record at `path`, or None when it is absent, oversized, or unreadable. An unreadable record is no answer,
-    /// so the caller runs the pass whole — the same arm gen3's `except` takes.
+    /// Read the record at `path`, or None when it is absent, oversized, or unreadable.
     pub fn read(path: &Path) -> Option<StampRecord> {
         let (raw, cut) = fleetd_infra::fs::read_no_follow(path, STAMP_MAX_BYTES, false).ok()?;
         if cut { return None; }

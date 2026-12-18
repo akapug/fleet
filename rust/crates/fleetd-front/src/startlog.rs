@@ -1,7 +1,4 @@
-//! The start's own record: one stderr line per startup stage (`fleetd: start: <stage> ...`), each with the stage's
-//! wall and CPU seconds, the bytes the process read in it and its RSS at the stage's end, so a start that is slow on a
-//! real estate names the stage that holds it (12-06: gen5 bound no socket for 75 s on the hub estate and said nothing).
-//! The figures are the process's own (`/proc/self`): a stage's CPU is every thread's, the clock's included.
+//! The start's own record: one stderr line per startup stage (`fleetd: start: <stage>...`), each with the stage's wall and CPU seconds, the bytes the process read in it and its RSS at the stage's end, so a start that is slow on a real estate names the stage that holds it.
 
 use std::sync::Mutex;
 use std::time::Instant;

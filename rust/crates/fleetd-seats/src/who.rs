@@ -1,25 +1,6 @@
-//! `fleet who` — the held local census, as one printed listing or its JSON. Gen3 `fleetd/seats/verbs.py`
-//! `census_rows` (1173-1205) over `procs.census_metadata` (547-553), ported against gen5's [`Census`].
-//!
-//! Owns: the [`ROW_FIELDS`] projection (`fleet who --json` prints these, gen3 verbs.py:31), the [`NODE_FIELDS`]
-//! metadata-only projection (`--census-metadata`), the fixed-width text table and its `known with no process seen` line
-//! ([`WHO_SEATS_SHOWN`] seats at most), the incomplete-scan note (a floor is never the fleet), and `unseen_seats`. It
-//! reads only a [`Census`], the register's seat names, and (for the account cell) a home's `.claude.json`; it asks no
-//! process for a credential.
+//! `fleet who` — the held local census, as one printed listing or its JSON.
 //!
 //! ## What this module does NOT cover (named, so a caller is not lied to)
-//!
-//! - **which registered seats the census cannot see**: gen3 asks `self.register.names()`, and the register is the
-//!   caller's; [`report`] takes that name slice rather than reading it.
-//! - **a Codex or vendor row's `session_candidates`**: empty here as in gen3 `_row` (procs.py:887-897); Codex's rollout
-//!   session is the `sessions` module's word, and a vendor family's own-session word needs its record.
-//! - **the account for a provider that names no home**: `account_of` answers `None` when `home` is absent.
-//!
-//! Read here, not on every census walk (gen3 read them in `_row` behind its walk memo, procs.py:887-916): a Claude row's
-//! `session_candidates` (its project folder's newest transcripts), its `account` (a home's `.claude.json`, read once
-//! per home per answer and bounded, as gen3's Rust lift bounded it), and a Codex row's config provider
-//! (`config.toml`'s `model_provider`, tokensource.py:62-99). The walks the seat facts and the health tick run list no
-//! project folder and open no credential home.
 
 use crate::census::{claude_sessions, Census, Kind, ProcFs, Row, Source, SourceState, NODE_FIELDS};
 use crate::duty::{as_help, asks_help, json_answer, not_served_flag};
@@ -30,11 +11,6 @@ use std::collections::BTreeMap;
 /// The usage line and the two flags `fleet who` takes; `--census-metadata` is valid only beside `--json`.
 const USAGE: &str = "usage: fleet who [--json [--census-metadata]]";
 
-/// Parse `fleet who`'s words as gen3's `parse(args, flags=("--json", "--census-metadata"))` reads them (verbs.py:129-151,
-/// 1173-1175): `Ok((json, metadata))`, or the answer the call gets. A help word stops the parse with the usage (the
-/// caller turns it into usage on stdout, exit 0, as gen3's cli.run `as_help` does); an unknown `--flag` is gen3's
-/// NotMoved, `<flag> is not served here`, exit 2; a positional (a single-dash word too) and `--census-metadata` without
-/// `--json` are the usage refusal, exit 2.
 fn flags(rest: &[String]) -> Result<(bool, bool), CliAnswer> {
     let usage = || CliAnswer::refuse(2, USAGE.to_owned());
     let (mut json_mode, mut metadata, mut positional) = (false, false, false);
@@ -72,27 +48,19 @@ pub(crate) fn serve(duty: &crate::duty::SeatsDuty, rest: &[String]) -> CliAnswer
     report(&census, &seats, &identity, json_mode, metadata)
 }
 
-/// A process's environment, re-read for the one fold that needs more of it than the walk kept: a Codex row whose seat
-/// names no family, which reads `OPENAI_BASE_URL`'s presence (tokensource.py:93). None is gen3's unreadable environ.
 fn environ(proc_root: &std::path::Path, pid: i32) -> Option<BTreeMap<String, String>> {
     let raw = crate::census::RealProc { root: proc_root.to_path_buf() }.file(pid, "environ").ok()?;
     (!raw.is_empty()).then(|| crate::wake::waiters::env_of(&raw))
 }
 
-/// The records and family words each row's `provider` folds from: the register's records and the two settings words gen3
-/// reads (`capacity.provider_families`, `seats.native_family`), the native family defaulting to `claude` as the catalog
-/// ships it. The family words come through the duty's settings fold (shipped default included), never a raw read alone.
 pub(crate) fn identity(duty: &crate::duty::SeatsDuty) -> Identity {
     let (provider_families, native_family) = duty.capacity_fold();
     let native_family = native_family.or_else(|| Some("claude".to_owned()));
     Identity { records: duty.records().unwrap_or_default(), provider_families, native_family, proc_root: Some(duty.proc_root().to_path_buf()) }
 }
 
-/// How many seats `fleet who` names that it sees no process for; the rest are counted (gen3 verbs.py:30).
 pub(crate) const WHO_SEATS_SHOWN: usize = 12;
 
-/// The fields `fleet who --json` prints per row, in gen3's order (verbs.py:31-32). Each is real on a [`Row`], or folded
-/// from one by [`provider`]/[`account_of`]; a field the census did not read is `null`, never fabricated.
 pub(crate) const ROW_FIELDS: [&str; 16] = [
     "pid", "ppid", "child", "provider", "home", "attribution", "account", "cwd", "session", "session_candidates",
     "session_shared", "seat", "cli", "headless", "starttime", "session_via",
@@ -106,24 +74,15 @@ pub(crate) struct Identity {
     pub records: std::collections::BTreeMap<String, Map<String, Value>>,
     /// `capacity.provider_families` words (`anthropic=claude`, ...); empty reads a family as its own word.
     pub provider_families: Vec<String>,
-    /// `seats.native_family` (a `claude-native` record with none spends this); `None` is gen3's absent.
     pub native_family: Option<String>,
     /// The process table a Codex row's environment is re-read from (the duty's `/proc`); None reads no environment, so a
     /// Codex row whose seat names no family is `UNKNOWN`.
     pub proc_root: Option<std::path::PathBuf>,
 }
 
-/// The harness word a native Claude seat's record carries (tokensource.py:11 `NATIVE_HARNESS`).
 const NATIVE_HARNESS: &str = "claude-native";
-/// Nothing named reads the word, and it is printed, never a blank (tokensource.py:9).
 const TOKEN_UNKNOWN: &str = "UNKNOWN";
 
-/// One row's token `provider`: whose tokens it spends, from its seat's token source, never its binary (procs.py:906-916
-/// `_source`, tokensource.py:46-55 `provider_of` and 102-114 `codex_provider_of`). An environment the walk could not read is
-/// `UNKNOWN`. A Claude process folds its record's family, else the box's native family for a `claude-native` record, else
-/// its launch's `FLEET_MODEL_FAMILY`, through `capacity.provider_families`; a Codex process the same without the native
-/// family, and when nothing is named, the provider its `config.toml` points at. A family the map does not name is its
-/// own word; nothing named is `UNKNOWN`, never a guess. A vendor process keeps its own word.
 pub(crate) fn provider(row: &Row, identity: &Identity) -> String {
     if !matches!(row.kind, Kind::Anthropic | Kind::Codex) {
         return row.kind.as_word().unwrap_or(TOKEN_UNKNOWN).to_owned();
@@ -155,16 +114,10 @@ pub(crate) fn provider(row: &Row, identity: &Identity) -> String {
     provider_word(Some(&family), &identity.provider_families)
 }
 
-/// Codex's own provider id when its config names none, and the environment name that moves that provider's endpoint
-/// elsewhere; only the key's presence is read (tokensource.py:58-63).
 const CODEX_DEFAULT_PROVIDER: &str = "openai";
 const CODEX_BASE_URL_ENV: &str = "OPENAI_BASE_URL";
 const CODEX_CONFIG_MAX_BYTES: u64 = 1 << 20;
 
-/// tokensource.py:66-99 `codex_provider_id`: the provider id a Codex home's `config.toml` points at (its active
-/// profile's `model_provider`, else the root's, else Codex's default), or `UNKNOWN`: no environment or home, a config that
-/// will not read or parse or is past 1 MiB, a provider that is not a plain word, or the default provider with its endpoint
-/// moved by the launch. A missing config is Codex's default. Nothing of the file is returned or printed.
 fn codex_provider_id(home: Option<&str>, env: Option<&BTreeMap<String, String>>) -> String {
     let (Some(home), Some(env)) = (home.filter(|h| !h.is_empty()), env) else {
         return TOKEN_UNKNOWN.to_owned();
@@ -192,8 +145,6 @@ fn codex_provider_id(home: Option<&str>, env: Option<&BTreeMap<String, String>>)
     provider
 }
 
-/// tokensource.py:31-33 `family_word`: the family a provider's pool is named for (`anthropic` -> `claude`), else the
-/// provider's own word; the LAST pair naming the provider wins, as a dict built from the words does.
 fn family_word(provider: &str, words: &[String]) -> String {
     words
         .iter()
@@ -203,8 +154,6 @@ fn family_word(provider: &str, words: &[String]) -> String {
         .unwrap_or_else(|| provider.to_owned())
 }
 
-/// tokensource.py:33-43 `_provider_word`: the FIRST pair naming `family` wins (`codex=codex` before `openai=codex`), a
-/// family the map does not name stays itself, and no family (or one that is not a plain word) reads `UNKNOWN`.
 fn provider_word(family: Option<&str>, words: &[String]) -> String {
     let Some(family) = family.filter(|f| valid_family_word(f)) else {
         return TOKEN_UNKNOWN.to_owned();
@@ -220,7 +169,6 @@ fn provider_word(family: Option<&str>, words: &[String]) -> String {
     inverse.get(family).map(|p| (*p).to_owned()).unwrap_or_else(|| family.to_owned())
 }
 
-/// tokensource.py:13-15 `valid_family`: a plain lowercase word, `[a-z][a-z0-9_-]{0,31}`.
 fn valid_family_word(word: &str) -> bool {
     let mut chars = word.chars();
     matches!(chars.next(), Some(c) if c.is_ascii_lowercase())
@@ -228,7 +176,6 @@ fn valid_family_word(word: &str) -> bool {
         && word.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_' || c == '-')
 }
 
-/// A Claude config is a whole harness config (gen3 measured 19.4 MB, procs.py:193-194): past this it names the directory.
 const CLAUDE_JSON_MAX_BYTES: u64 = 32 << 20;
 const ACCOUNT_CACHE_CAP: usize = 64;
 const ACCOUNT_RACY_NS: i64 = 2_000_000_000;
@@ -242,7 +189,15 @@ struct AccountStat {
     ctime_ns: i64,
 }
 
-type AccountCacheMap = std::collections::HashMap<std::path::PathBuf, (AccountStat, Option<String>)>;
+#[derive(Clone, PartialEq, Eq)]
+enum AccountRead {
+    Email(String),
+    NoLogin,
+    Unread,
+    Corrupt,
+}
+
+type AccountCacheMap = std::collections::HashMap<std::path::PathBuf, (AccountStat, AccountRead)>;
 static ACCOUNT_CACHE: std::sync::OnceLock<std::sync::Mutex<AccountCacheMap>> = std::sync::OnceLock::new();
 
 pub(crate) fn census() -> Vec<fleetd_infra::heap::Reading> {
@@ -271,12 +226,6 @@ fn account_stat(path: &std::path::Path) -> Option<(AccountStat, bool)> {
     Some((AccountStat { dev: meta.dev(), ino: meta.ino(), size: meta.size(), mtime_ns, ctime_ns }, settled))
 }
 
-/// A home's name, as the old account table has it (procs.py:189-208 `account_of`), by the process's HARNESS word (gen3
-/// `_row` passes its `provider` kind, procs.py:902, never the folded token provider, so a proxy seat on Claude Code still
-/// names its home's login): a Codex home is its directory's name, a Claude home is whoever its `.claude.json` says
-/// (`oauthAccount.emailAddress`), else `unidentified#<dir>`, and a vendor names none. gen3 follows a symlinked config
-/// here (its "older way", procs.py:199-205) so this reads through one; a document that will not read names the directory,
-/// never a blank.
 pub(crate) fn account_of(kind: &str, home: Option<&str>) -> Option<String> {
     let home = home.filter(|h| !h.is_empty())?;
     if kind == "codex" {
@@ -286,7 +235,11 @@ pub(crate) fn account_of(kind: &str, home: Option<&str>) -> Option<String> {
         return None;
     }
     let path = std::path::Path::new(home).join(".claude.json");
-    let email = match fleetd_infra::fs::shared_target(&path) {
+    let read = match fleetd_infra::fs::shared_target(&path) {
+        // A config path that would not resolve (a chain through a missing directory, a loop) is unread, never the
+        // login-less marker; only an absent name (shared_target's Ok) may reach the cache and the read below.
+        Err(_) => AccountRead::Unread,
+        Ok(_target) if std::fs::symlink_metadata(&path).is_err() => AccountRead::NoLogin,
         Ok(target) => {
             let stat = account_stat(&target);
             if let Some((ref key, true)) = stat {
@@ -295,51 +248,59 @@ pub(crate) fn account_of(kind: &str, home: Option<&str>) -> Option<String> {
                         if held == key {
                             let hit = cached.clone();
                             drop(guard);
-                            return Some(hit.unwrap_or_else(|| {
-                                let dir = std::path::Path::new(home).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-                                format!("unidentified#{dir}")
-                            }));
+                            return Some(account_mark(home, &hit));
                         }
                     }
                 }
             }
-            let read_res = fleetd_infra::fs::read_no_follow(&target, CLAUDE_JSON_MAX_BYTES, false);
-            let parsed = match read_res {
+            let outcome = match fleetd_infra::fs::read_no_follow(&target, CLAUDE_JSON_MAX_BYTES, false) {
                 Ok((bytes, _)) => {
-                    let email = serde_json::from_slice::<Value>(&bytes)
-                        .ok()
-                        .and_then(|doc| doc.get("oauthAccount").cloned())
-                        .and_then(|oa| oa.get("emailAddress").and_then(Value::as_str).map(str::to_owned))
-                        .filter(|e| !e.is_empty());
+                    let outcome = match serde_json::from_slice::<Value>(&bytes) {
+                        Ok(doc) => {
+                            let email = doc.get("oauthAccount").cloned()
+                                .and_then(|oa| oa.get("emailAddress").and_then(Value::as_str).map(str::to_owned))
+                                .filter(|e| !e.is_empty());
+                            match email {
+                                Some(email) => AccountRead::Email(email),
+                                None => AccountRead::NoLogin,
+                            }
+                        }
+                        Err(_) => AccountRead::Corrupt,
+                    };
                     if let Some((key, true)) = stat {
                         if let Ok(mut guard) = ACCOUNT_CACHE.get_or_init(Default::default).lock() {
                             if guard.len() >= ACCOUNT_CACHE_CAP && !guard.contains_key(&target) {
                                 guard.clear();
                             }
-                            guard.insert(target, (key, email.clone()));
+                            guard.insert(target, (key, outcome.clone()));
                         }
                     }
-                    email
+                    outcome
                 }
-                Err(_) => None,
+                // A config that would not read: re-read on the next answer, never cached (the old code cached nothing
+                // on a failed read either).
+                Err(_) => AccountRead::Unread,
             };
-            parsed
+            outcome
         }
-        Err(_) => None,
     };
-    Some(email.unwrap_or_else(|| {
-        let dir = std::path::Path::new(home)
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_default();
-        format!("unidentified#{dir}")
-    }))
+    Some(account_mark(home, &read))
 }
 
-/// One row as the [`ROW_FIELDS`] JSON projection, over the folded `provider` and `account`. Every value is real. The
-/// field list is the one const: the loop emits exactly `ROW_FIELDS`, so a field added there (or to `row_field`) is the
-/// only place it lives. (serde_json's `Map` is a `BTreeMap` without `preserve_order`, so the JSON keys sort; the const
-/// still fixes the set, as gen3 verbs.py:31's `ROW_FIELDS` does.)
+fn account_mark(home: &str, read: &AccountRead) -> String {
+    let dir = std::path::Path::new(home)
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    match read {
+        AccountRead::Email(email) => email.clone(),
+        AccountRead::NoLogin => format!("unidentified#{dir}"),
+        AccountRead::Unread => format!("unread#{dir}"),
+        AccountRead::Corrupt => format!("corrupt#{dir}"),
+    }
+}
+
+/// One row as the [`ROW_FIELDS`] JSON projection, over the folded `provider` and `account`.
 pub(crate) fn row_view(row: &Row, provider: &str, account: Option<&str>, candidates: &[String]) -> Value {
     let mut out = Map::new();
     for field in ROW_FIELDS {
@@ -348,8 +309,6 @@ pub(crate) fn row_view(row: &Row, provider: &str, account: Option<&str>, candida
     Value::Object(out)
 }
 
-/// One [`ROW_FIELDS`] member of a row (gen3 verbs.py `_row`, procs.py:887-897): the walk's own fields, the folded
-/// `provider`, and the `account` cell this module read.
 fn row_field(row: &Row, provider: &str, account: Option<&str>, candidates: &[String], field: &str) -> Value {
     match field {
         "pid" => json!(row.pid),
@@ -372,8 +331,6 @@ fn row_field(row: &Row, provider: &str, account: Option<&str>, candidates: &[Str
     }
 }
 
-/// The scan status every answer carries (procs.py:548-552): complete, whether the listing failed, and the pids left
-/// unclassified. `complete` is [`Census::complete`], the one predicate a "whole" seat set may trust.
 pub(crate) fn scan(census: &Census) -> Value {
     json!({
         "complete": census.complete(),
@@ -386,7 +343,6 @@ fn listing_failed(census: &Census) -> bool {
     matches!(census.sources.get(&Source::ProcListing), Some(SourceState::Unreadable(_)))
 }
 
-/// The note a scan that did not complete earns (verbs.py:1189-1192): a floor, never the fleet.
 pub(crate) fn incomplete_note(census: &Census) -> Option<String> {
     if census.complete() {
         return None;
@@ -403,7 +359,6 @@ pub(crate) fn incomplete_note(census: &Census) -> Option<String> {
     Some(format!("fleet who: SCAN INCOMPLETE - {why}: this listing is a FLOOR, not the fleet."))
 }
 
-/// The `known with no process seen on this host` line, or none when every registered seat is seen (verbs.py:1183-1187).
 fn unseen_line(unseen: &[String]) -> Option<String> {
     if unseen.is_empty() {
         return None;
@@ -444,13 +399,10 @@ pub(crate) fn report(census: &Census, seats: &[String], identity: &Identity, jso
                 Value::Object(clean)
             })
             .collect();
-        // gen3 `json_answer`: `json.dumps(indent=2, sort_keys=True)` (verbs.py:125-126).
         let mut answer = json_answer(&json!({"rows": rows, "scan": scan(census)}));
         answer.notes = notes;
         return answer;
     }
-    // Fold each row once, so the text and JSON answers never disagree about a value. A home's login is read once per
-    // answer however many rows share the home (gen3 parsed it once per version of the file, procs.py:192-194).
     let mut accounts: BTreeMap<(&str, Option<&str>), Option<String>> = BTreeMap::new();
     let folded: Vec<(&Row, String, Option<String>, Vec<String>)> = census
         .rows
@@ -468,7 +420,6 @@ pub(crate) fn report(census: &Census, seats: &[String], identity: &Identity, jso
             .iter()
             .map(|(row, provider, account, candidates)| row_view(row, provider, account.as_deref(), candidates))
             .collect();
-        // gen3 `json.dumps(..., indent=2)` (verbs.py:1194-1195), one answer line per printed line.
         let doc = json!({"rows": rows, "scan": scan(census), "unseen_seats": unseen});
         let lines = fleetd_infra::pyjson::dumps_value(&doc, Some(2), false).split('\n').map(str::to_owned).collect();
         return CliAnswer { lines, notes, rc: 0 };
@@ -509,8 +460,6 @@ pub(crate) fn report(census: &Census, seats: &[String], identity: &Identity, jso
     CliAnswer { lines, notes, rc: 0 }
 }
 
-/// A Claude row's session candidates, its project folder's newest transcripts (procs.py:887-890), read when the row has
-/// a home and a cwd; none for Codex or a vendor row, as gen3's `_row` leaves them.
 fn candidates(row: &Row) -> Vec<String> {
     match (&row.kind, &row.home, &row.cwd) {
         (Kind::Anthropic, Some(home), Some(cwd)) => claude_sessions(home, cwd),
@@ -518,7 +467,6 @@ fn candidates(row: &Row) -> Vec<String> {
     }
 }
 
-/// The session cell: the row's own session, else the first two candidates with a `?`, else `-` (verbs.py:1200).
 fn session_cell(row: &Row, candidates: &[String]) -> String {
     match &row.session {
         Some(session) if !session.is_empty() => session.clone(),
@@ -527,7 +475,6 @@ fn session_cell(row: &Row, candidates: &[String]) -> String {
     }
 }
 
-/// The `[child]`/`[SHARED]`/`[ENVIRON-UNREADABLE]` marks a text row carries (verbs.py:1203).
 fn marks(row: &Row) -> String {
     let mut marks = String::new();
     if row.child {
@@ -542,12 +489,10 @@ fn marks(row: &Row) -> String {
     marks
 }
 
-/// Cut a cell to `max` chars, char-boundary safe (gen3's `[:28]` etc.).
 fn truncate(text: &str, max: usize) -> String {
     text.chars().take(max).collect()
 }
 
-/// One [`NODE_FIELDS`] member of a row, for the metadata projection (procs.py:547-553, whose row is the walk's own JSON).
 fn node_field(row: &Row, field: &str) -> Value {
     match field {
         "seat" => json!(row.seat),
@@ -564,12 +509,8 @@ fn node_field(row: &Row, field: &str) -> Value {
 
 const SEAT_USAGE: &str = "usage: fleet seat who <seat> [--json]";
 
-/// The caller-environment names `fleet seat who` asks the front for: the two `procs.resolve_home("anthropic", env)`
-/// reads the caller's own config home from (`census::resolve_home`), and no other (gen3 ops.py `peer_facts`).
 pub(crate) const SEAT_WHO_ENV: [&str; 2] = ["CLAUDE_CONFIG_DIR", "HOME"];
 
-/// `fleet seat who <seat> [--json]` (gen3 verbs.py:934-941): the native target line, or its document; exit 0 only for a
-/// same-home target, the one a native DM reaches.
 pub(crate) fn seat_serve(duty: &crate::duty::SeatsDuty, call: &Call<'_>, rest: &[String]) -> CliAnswer {
     let json_mode = rest.iter().any(|w| w == "--json");
     let words: Vec<&String> = rest.iter().filter(|w| *w != "--json").collect();
@@ -586,9 +527,6 @@ pub(crate) fn seat_serve(duty: &crate::duty::SeatsDuty, call: &Call<'_>, rest: &
     CliAnswer::out(rc, vec![if json_mode { Value::Object(doc).to_string() } else { target_line(&doc) }])
 }
 
-/// gen3 verbs.py:943-976 `_native_target`: the seat's pane and first live process, and the session record that process
-/// filed. One divergence, named: a census that did not complete never says `not-live` (no process is unproven), it says
-/// UNKNOWN, as gen3's own status rows do (verbs.py `_status_rows`).
 fn native_target(duty: &crate::duty::SeatsDuty, seat: &str, sender: Option<&str>) -> Map<String, Value> {
     let record = duty.register().get_map(seat).ok().flatten();
     let census = duty.walk_census_cached();
@@ -658,7 +596,6 @@ fn realpath(path: &std::path::Path) -> std::path::PathBuf {
     }
 }
 
-/// gen3 verbs.py:4931-4939 `_target_line`. A value is printed as Python's `%s` prints it.
 fn target_line(doc: &Map<String, Value>) -> String {
     let text = |key: &str| match doc.get(key) {
         None | Some(Value::Null) => "None".to_owned(),
@@ -691,7 +628,6 @@ mod tests {
     fn a_provider_word_folds_family_through_the_map_first_pair_wins() {
         let words = ["codex=codex".to_owned(), "openai=codex".to_owned()];
         assert_eq!(provider_word(Some("codex"), &words), "codex");
-        // A family the map does not name is its own word (tokensource.py:42).
         assert_eq!(provider_word(Some("ds4pro"), &words), "ds4pro");
         // Nothing named is UNKNOWN, never a guess.
         assert_eq!(provider_word(None, &words), "UNKNOWN");
@@ -745,7 +681,7 @@ mod hardening_w3_tests {
         assert_eq!(prov, TOKEN_UNKNOWN);
         let h2 = home_s.clone();
         let acct = run_no_hang(claude, move || account_of("anthropic", Some(&h2)));
-        assert!(acct.as_deref().is_some_and(|s| s.starts_with("unidentified#")));
+        assert!(acct.as_deref().is_some_and(|s| s.starts_with("unread#")), "FIFO .claude.json must be unread#: {acct:?}");
         let link_home = dir.join("link-home");
         std::fs::create_dir_all(&link_home).unwrap();
         let real_json = dir.join("real.json");

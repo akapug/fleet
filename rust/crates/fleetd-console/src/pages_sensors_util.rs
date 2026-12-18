@@ -1,6 +1,3 @@
-//! Gen3-fidelity HTML renderers for `/sensors` (`fleetd/console_sensors.py:1216-1384` +
-//! `fleetd/console_sensors.js`) and `/utilization` (`fleetd/console_utilization.py:93-204` +
-//! `fleetd/lanecap.py:546-652`), plus the `"read X ago"` age stamp in `<h1>` (`fleetd/console.py:311-318`).
 
 use crate::backing::PageData;
 use crate::pages_b2::{arr_field, bopt, fopt, now_epoch, qenc, qopt, qv, sopt, sv, unknown_panel, uopt, val_str};
@@ -63,7 +60,6 @@ const LIMITS: &[&str] = &[
     "Empty by construction: a seat on another node, or on a harness whose transcript is not Claude Code's, reads empty in the fed sections.",
 ];
 
-/// Render `/sensors` and `/sensors/<seat>` with gen3's per-seat feed rack and live push script.
 pub(crate) fn draw_sensors(data: &PageData, query: &Map<String, Value>) -> String {
     let arg_seat = qopt(&data.facts, "seat");
     let query_seat = qopt(query, "seat");
@@ -167,9 +163,9 @@ pub(crate) fn draw_sensors(data: &PageData, query: &Map<String, Value>) -> Strin
     );
     out.push_str(&fbar);
 
-    let has_gen3 = doc.get("hooks").is_some() || doc.get("records").is_some() || doc.get("readings").is_some();
-    if has_gen3 {
-        draw_sensors_gen3(&mut out, doc, now, only, show_quiet);
+    let has_prior = doc.get("hooks").is_some() || doc.get("records").is_some() || doc.get("readings").is_some();
+    if has_prior {
+        draw_sensors_prior(&mut out, doc, now, only, show_quiet);
     } else {
         draw_sensors_flat(&mut out, doc, seat, now, only);
     }
@@ -183,7 +179,7 @@ pub(crate) fn draw_sensors(data: &PageData, query: &Map<String, Value>) -> Strin
     out
 }
 
-fn draw_sensors_gen3(out: &mut String, doc: &Value, now: f64, only: &str, show_quiet: bool) {
+fn draw_sensors_prior(out: &mut String, doc: &Value, now: f64, only: &str, show_quiet: bool) {
     let b = doc.get("binding");
     let feed = doc.get("feed");
     let feedline = meta_pairs(&[
@@ -554,18 +550,16 @@ fn sensors_limits() -> String {
     format!(r#"<details class="limits"><summary>Known limits ({})</summary><ul>{items}</ul></details>"#, LIMITS.len())
 }
 
-// --- Utilization (gen3 console_utilization.py:93-204 + lanecap.py:546-652) ---
 
-struct SeatObs { seat: String, project: String, family: String, running: f64, available: f64, turns: f64, peak: f64 }
+struct SeatObs { seat: String, project: String, family: String, running: f64, available: f64, peak: f64 }
 struct SampleSnap { at: f64, seats: Vec<SeatObs>, unknown: Vec<(String, String)>, modes: BTreeMap<String, String> }
 #[derive(Clone)]
-struct BucketPt { t: f64, running: f64, available: f64, unknown: f64, turns: f64, subs: f64, mode: Option<String> }
+struct BucketPt { t: f64, running: f64, available: f64, unknown: f64, mode: Option<String> }
 #[derive(Clone, Default)]
-struct BucketAcc { r: f64, a: f64, u: f64, t: f64, n: usize, mode: Option<String> }
+struct BucketAcc { r: f64, a: f64, u: f64, n: usize, mode: Option<String> }
 struct FamSeries { fam: String, pts: Vec<Option<BucketPt>>, mr: f64, ma: f64, pct: Option<f64>, mode: Option<String> }
 struct SeatSummary { seat: String, proj: String, fam: String, mr: f64, ma: f64, pct: Option<f64>, peak: f64 }
 
-/// Render `/utilization` with gen3 window MEAN aggregation, SVG charts, and window/family/project pickers.
 pub(crate) fn draw_utilization(data: &PageData, query: &Map<String, Value>) -> String {
     if data.state == "unknown" {
         return unknown_panel("utilization", "Utilization", data);
@@ -598,11 +592,11 @@ pub(crate) fn draw_utilization(data: &PageData, query: &Map<String, Value>) -> S
 
     for s in &in_win {
         let bi = (((s.at - start) / step).max(0.0) as usize).min(BUCKETS - 1);
-        let mut per_fam: BTreeMap<&str, (f64, f64, f64, f64)> = BTreeMap::new();
+        let mut per_fam: BTreeMap<&str, (f64, f64, f64)> = BTreeMap::new();
         for x in &s.seats {
             if fam_filter.is_some_and(|f| f != x.family) || proj_filter.is_some_and(|p| p != x.project) { continue; }
             let e = per_fam.entry(&x.family).or_default();
-            e.0 += x.running; e.1 += x.available; e.3 += x.turns;
+            e.0 += x.running; e.1 += x.available;
             let ps = proj_sum.entry(x.project.clone()).or_default();
             ps.0 += x.running; ps.1 += x.available;
             let ss = seat_sum.entry(x.seat.clone()).or_insert_with(|| (x.project.clone(), x.family.clone(), 0.0, 0.0, 0, 0.0));
@@ -612,10 +606,10 @@ pub(crate) fn draw_utilization(data: &PageData, query: &Map<String, Value>) -> S
             if fam_filter.is_some_and(|ff| ff != f) || proj_filter.is_some_and(|pp| pp != p) { continue; }
             per_fam.entry(f).or_default().2 += 1.0;
         }
-        for (fam, (r, a, u, t)) in per_fam {
+        for (fam, (r, a, u)) in per_fam {
             let slots = fam_buckets.entry(fam.to_owned()).or_insert_with(|| vec![BucketAcc::default(); BUCKETS]);
             let b = &mut slots[bi];
-            b.r += r; b.a += a; b.u += u; b.t += t; b.n += 1;
+            b.r += r; b.a += a; b.u += u; b.n += 1;
             let mode = s.modes.get(fam).or_else(|| (fam == "anthropic").then(|| s.modes.get("claude")).flatten());
             if let Some(m) = mode { b.mode = Some(m.clone()); }
         }
@@ -628,10 +622,10 @@ pub(crate) fn draw_utilization(data: &PageData, query: &Map<String, Value>) -> S
         for (i, b) in slots.into_iter().enumerate() {
             if b.n == 0 { pts.push(None); continue; }
             let nf = b.n as f64;
-            let (mr, ma, mu, mt) = (b.r / nf, b.a / nf, b.u / nf, b.t / nf);
+            let (mr, ma, mu) = (b.r / nf, b.a / nf, b.u / nf);
             sum_r += mr; sum_a += ma; seen += 1;
             if b.mode.is_some() { last_mode = b.mode.clone(); }
-            pts.push(Some(BucketPt { t: start + (i as f64 + 0.5) * step, running: mr, available: ma, unknown: mu, turns: mt, subs: (mr - mt).max(0.0), mode: b.mode }));
+            pts.push(Some(BucketPt { t: start + (i as f64 + 0.5) * step, running: mr, available: ma, unknown: mu, mode: b.mode }));
         }
         if seen > 0 {
             let pct = (sum_a > 0.0).then_some(100.0 * sum_r / sum_a);
@@ -682,13 +676,34 @@ pub(crate) fn draw_utilization(data: &PageData, query: &Map<String, Value>) -> S
     if families.is_empty() {
         out.push_str("<p>No lane sample in this window yet: the bones clock writes one a minute (bones.lanecap.sample_s).</p>");
     }
+    let mut idle_families: Vec<&FamSeries> = Vec::new();
     for f in &families {
+        if fam_filter.is_none() && f.ma <= 0.0 && f.mr <= 0.0 {
+            idle_families.push(f);
+            continue;
+        }
         let mode_s = f.mode.as_deref().map_or_else(String::new, |m| format!(" &middot; mode {}", esc(m)));
         let _ = write!(
             out,
             "<h2>{} <small>mean {} of {} lanes running ({}){mode_s}</small></h2>{}",
             esc(&f.fam), fmt_num(f.mr), fmt_num(f.ma), fmt_pct(f.pct), util_chart(&f.pts, hours)
         );
+    }
+    if !idle_families.is_empty() {
+        let _ = write!(
+            out,
+            r#"<details><summary>{} idle families (0 of 0 lanes)</summary><table><tr><th>family</th><th>lanes</th><th>mode</th></tr>"#,
+            idle_families.len()
+        );
+        for f in &idle_families {
+            let mode_s = f.mode.as_deref().unwrap_or("-");
+            let _ = write!(
+                out,
+                r#"<tr><td><a href="{}">{}</a></td><td>0 of 0</td><td>{}</td></tr>"#,
+                util_link(win_word, Some(&f.fam), proj_filter), esc(&f.fam), esc(mode_s)
+            );
+        }
+        out.push_str("</table></details>");
     }
     if !projects_util.is_empty() {
         out.push_str(r#"<h2>Projects <small>mean lanes running of available in the window, and utilization</small></h2><table><tr><th>project</th><th>running</th><th>available</th><th>utilization</th></tr>"#);
@@ -737,10 +752,9 @@ fn parse_utilization_rows(raw: &[Value]) -> (Vec<SampleSnap>, f64, Option<u64>) 
                 let Some(a) = e.as_array() else { continue };
                 if a.len() < 5 { continue; }
                 let (running, available) = (a[3].as_f64().unwrap_or(0.0), a[4].as_f64().unwrap_or(0.0));
-                let turns = if a.get(5).and_then(Value::as_str).is_some_and(|s| s.starts_with("turn 1")) { 1.0 } else { 0.0 };
                 seats.push(SeatObs {
                     seat: val_str(&a[0]), project: val_str(&a[1]), family: val_str(&a[2]),
-                    running, available, turns, peak: running,
+                    running, available, peak: running,
                 });
             }
             let unknown = row.get("unknown").and_then(Value::as_array).map(|a| {
@@ -777,7 +791,7 @@ fn parse_utilization_rows(raw: &[Value]) -> (Vec<SampleSnap>, f64, Option<u64>) 
         let project = row.get("project").map(val_str).filter(|s| !s.is_empty()).unwrap_or_else(|| "unassigned".into());
         let family = row.get("family").map(val_str).filter(|s| !s.is_empty()).unwrap_or_else(|| "-".into());
         let peak = row.get("peak").and_then(Value::as_f64).unwrap_or(running);
-        let obs = SeatObs { seat, project: project.clone(), family: family.clone(), running, available, turns: 0.0, peak };
+        let obs = SeatObs { seat, project: project.clone(), family: family.clone(), running, available, peak };
         let key = if row.get("at").is_some() { (at * 10.0).round() as i64 } else { -1 - idx as i64 };
         let snap = if let Some(&pos) = flat_idx.get(&key) {
             &mut snaps[pos]
@@ -798,10 +812,17 @@ fn parse_utilization_rows(raw: &[Value]) -> (Vec<SampleSnap>, f64, Option<u64>) 
     (snaps, now, newest_age)
 }
 
+fn fmt_svg(v: f64) -> String {
+    let r = (v * 10.0).round() / 10.0;
+    let r = if r == 0.0 { 0.0 } else { r };
+    format!("{r:.1}").trim_end_matches('0').trim_end_matches('.').to_owned()
+}
+
 fn util_chart(points: &[Option<BucketPt>], hours: u64) -> String {
     let (width, height) = (600.0_f64, 110.0_f64);
     let top = points.iter().flatten().map(|p| p.available + p.unknown).fold(1.0_f64, f64::max);
     let bw = width / points.len().max(1) as f64;
+    let bw_s = fmt_svg(bw);
     let y = |v: f64| height - v * (height - 6.0) / top;
 
     let (mut avail_runs, mut run_runs) = (Vec::<Vec<(f64, f64)>>::new(), Vec::<Vec<(f64, f64)>>::new());
@@ -817,18 +838,19 @@ fn util_chart(points: &[Option<BucketPt>], hours: u64) -> String {
         };
         cur_a.push((x, y(p.available)));
         cur_r.push((x, y(p.running)));
+        let bx = fmt_svg(i as f64 * bw);
         if p.unknown > 0.0 {
             let (yt, yb) = (y(p.available + p.unknown), y(p.available));
-            let _ = write!(unk, r#"<rect class="unk" x="{:.1}" y="{:.1}" width="{:.1}" height="{:.1}"/>"#, i as f64 * bw, yt, bw, (yb - yt).max(0.0));
+            let _ = write!(unk, r#"<rect class="unk" x="{bx}" y="{}" width="{bw_s}" height="{}"/>"#, fmt_svg(yt), fmt_svg((yb - yt).max(0.0)));
         }
         let shade = if matches!(p.mode.as_deref(), Some("WALLED" | "UNKNOWN")) { r#" class="walled""# } else { "" };
         let pct = if p.available > 0.0 { format!("{}%", (100.0 * p.running / p.available).round() as i64) } else { "-".into() };
-        let unk_s = if p.unknown > 0.0 { format!("; {} unknown (stale seat)", fmt_num(p.unknown)) } else { String::new() };
-        let mode_s = p.mode.as_deref().map_or_else(String::new, |m| format!("; mode {}", esc(m)));
+        let unk_s = if p.unknown > 0.0 { format!("; {} stale", fmt_num(p.unknown)) } else { String::new() };
+        let mode_s = p.mode.as_deref().map_or_else(String::new, |m| format!(" {m}"));
         let _ = write!(
             cells,
-            r#"<rect{shade} x="{:.1}" y="0" width="{:.1}" height="110"><title>{}: running {} of {} lanes ({pct}): own turns {} + subagents {}{unk_s}{mode_s}</title></rect>"#,
-            i as f64 * bw, bw, fmt_utc_mdhm(p.t), fmt_num(p.running), fmt_num(p.available), fmt_num(p.turns), fmt_num(p.subs)
+            r#"<rect{shade} x="{bx}" y="0" width="{bw_s}" height="110"><title>{} {}/{} ({pct}){unk_s}{mode_s}</title></rect>"#,
+            fmt_utc_mdhm(p.t), fmt_num(p.running), fmt_num(p.available)
         );
     }
     if !cur_a.is_empty() { avail_runs.push(cur_a); }
@@ -836,17 +858,18 @@ fn util_chart(points: &[Option<BucketPt>], hours: u64) -> String {
 
     let mut area = String::new();
     for r in avail_runs {
-        let pts_s = r.iter().map(|(px, py)| format!("{px:.1},{py:.1}")).collect::<Vec<_>>().join(" ");
-        let _ = write!(area, r#"<polygon class="avail" points="{:.1},110 {pts_s} {:.1},110"/>"#, r[0].0, r[r.len() - 1].0);
+        let pts_s = r.iter().map(|(px, py)| format!("{},{}", fmt_svg(*px), fmt_svg(*py))).collect::<Vec<_>>().join(" ");
+        let _ = write!(area, r#"<polygon class="avail" points="{},110 {pts_s} {},110"/>"#, fmt_svg(r[0].0), fmt_svg(r[r.len() - 1].0));
     }
     let mut line = String::new();
     for r in run_runs {
         if r.len() > 1 {
-            let pts_s = r.iter().map(|(px, py)| format!("{px:.1},{py:.1}")).collect::<Vec<_>>().join(" ");
+            let pts_s = r.iter().map(|(px, py)| format!("{},{}", fmt_svg(*px), fmt_svg(*py))).collect::<Vec<_>>().join(" ");
             let _ = write!(line, r#"<polyline class="run" points="{pts_s}"/>"#);
         } else if r.len() == 1 {
             let (px, py) = r[0];
-            let _ = write!(line, r#"<polyline class="run" points="{:.1},{py:.1} {:.1},{py:.1}"/>"#, (px - bw * 0.4).max(0.0), (px + bw * 0.4).min(width));
+            let py_s = fmt_svg(py);
+            let _ = write!(line, r#"<polyline class="run" points="{},{py_s} {},{py_s}"/>"#, fmt_svg((px - bw * 0.4).max(0.0)), fmt_svg((px + bw * 0.4).min(width)));
         }
     }
     format!(
@@ -916,4 +939,33 @@ fn fmt_pct(pct: Option<f64>) -> String {
 fn fmt_utc_mdhm(epoch: f64) -> String {
     let (_, mo, d, h, m) = utc_ymdhm(epoch.max(0.0) as i64);
     format!("{mo:02}-{d:02} {h:02}:{m:02}Z")
+}
+
+#[cfg(test)]
+mod chart_size_tests {
+    use super::*;
+
+    fn one_family(n: usize) -> Vec<Option<BucketPt>> {
+        (0..n).map(|i| Some(BucketPt {
+            t: 1_797_000_000.0 + i as f64 * 60.0, running: 3.0, available: 10.0, unknown: 2.0,
+            mode: Some("SIP".into()),
+        })).collect()
+    }
+
+    /// The /utilization page was 144,483 bytes against a 131,072 bar. Most of it was the chart's per-sample hover text:
+    /// one title per sample, the whole line spelled out, ~1,276 of them across 10 families at ~88 bytes each. So a
+    /// title keeps only what a hover needs (time, running of available, the share, unknowns and mode; own turns +
+    /// subagents is their sum and is dropped) and every sample still has its cell.
+    #[test]
+    fn a_sample_title_stays_short_and_every_sample_keeps_its_cell() {
+        let pts = one_family(61);
+        let html = util_chart(&pts, 1);
+        assert_eq!(html.matches(r#"y="0" width="#).count(), 61, "every sample still has its cell");
+        let titles: Vec<&str> = html.split("<title>").skip(1).map(|t| &t[..t.find("</title>").unwrap_or(0)]).collect();
+        assert_eq!(titles.len(), 61);
+        let longest = titles.iter().map(|t| t.len()).max().unwrap_or(0);
+        assert!(longest <= 48, "the longest title is {longest} bytes: {}", titles.iter().max_by_key(|t| t.len()).unwrap_or(&""));
+        let title_bytes: usize = titles.iter().map(|t| t.len()).sum();
+        assert!(title_bytes <= 45 * 61, "title text is {title_bytes} bytes for 61 samples (was ~88 each)");
+    }
 }

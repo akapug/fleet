@@ -1,11 +1,3 @@
-//! The owner's posture and who he is: `fleet away`, `fleet away status|off`, `fleet back` and `fleet whoami [note ...]`
-//! on `owner.run` (gen3 fleetd/ownerposture.py, with the readers it shares with the hooks: fleetd/hooks/away.py and
-//! fleetd/hooks/ownernotice.py). The files are gen3's: the away flag `<chat dir>/owner-away`, published complete or not at
-//! all by a hard link (create-only, so a second away names the standing declarer and rewrites nothing), his notice
-//! `<chat dir>/owner-notice` (read here, written only by his own web door: duty 12), and his profile and dated notes under
-//! `<state root>/know-your-user`. Anyone may lift the flag; who declared it is recorded, never gated. `fleet back` says the
-//! morning report: the task record's history over the away stretch (gen3 follow.report) and whether seats stayed quiet
-//! (gen3 follow.quiet_line, counted in every transcript root).
 
 use super::{pyrepr, repr, Halt};
 use crate::clock;
@@ -21,7 +13,6 @@ use std::io::{self, BufRead, Read, Seek, SeekFrom};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt};
 use std::path::{Path, PathBuf};
 
-/// gen3 ownerposture.USAGE, NOTE_USAGE and CENSUS_MOVED, word for word.
 pub(crate) const AWAY_USAGE: &str = "usage: fleet away [off|status]   (or: fleet back)";
 pub(crate) const BACK_USAGE: &str = "usage: fleet back";
 pub(crate) const WHOAMI_USAGE: &str =
@@ -29,10 +20,8 @@ pub(crate) const WHOAMI_USAGE: &str =
 const NOTE_USAGE: &str =
     "usage: fleet whoami note <text...> [--topic T] [--supersedes <note-name>]";
 pub(crate) const CENSUS_MOVED: &str = "fleet away census: retired; its census is the morning report's quiet line, printed by `fleet back` on your return and any time by `fab goal report --since 12h`";
-/// How many names a quiet line lists (gen3 follow.quiet_line's top 5, first 5 unknown, first 3 unread): its spelling.
 const LOUD_NAMED: usize = 5;
 const UNREAD_NAMED: usize = 3;
-/// gen3 follow.quiet_line: a session is named by the first 8 characters of its transcript's file name.
 const SESSION_CHARS: usize = 8;
 
 /// One posture verb: `verb` is `fleet away`, `fleet back` or `fleet whoami`, already past its help and flag gates.
@@ -60,7 +49,6 @@ pub(crate) fn command(t: &Tasks, verb: &str, args: &[String], seat: Option<&str>
         _ => match p.whoami(&mut say, args) {
             Ok(code) => say.code = code,
             Err(Halt::Same(line)) => {
-                // gen3 ownerops.run: a repeat of what holds answers its one line, whatever was said before it.
                 say = Say::default();
                 say.out(&line);
             }
@@ -75,7 +63,6 @@ struct Posture<'a> {
     st: &'a Settings,
 }
 
-/// What the notice reads (gen3 ownernotice.read_notice).
 enum Notice {
     Set {
         text: String,
@@ -101,7 +88,6 @@ impl Posture<'_> {
         self.chat().join(&self.st.notice_file)
     }
 
-    /// gen3 cmd_away.
     fn away(&self, say: &mut Say, args: &[String], seat: Option<&str>, t: &Tasks) -> i32 {
         if args.first().is_some_and(|a| a == "census") {
             say.err(CENSUS_MOVED);
@@ -122,7 +108,6 @@ impl Posture<'_> {
             return 0;
         }
         if !args.is_empty() {
-            // gen3 away_since: os.stat, so the flag's own mtime.
             let since = fs::metadata(self.marker()).ok().map(|m| mtime(&m));
             let lifted = match owneraway::lift(&self.chat()) {
                 Ok(lifted) => lifted,
@@ -169,7 +154,6 @@ impl Posture<'_> {
         }
     }
 
-    /// gen3 declare, through the one writer: Ok(None) published, Ok(Some(standing declarer)) already, Err refused.
     fn declare(&self, seat: Option<&str>) -> Result<Option<Option<String>>, String> {
         let (who, prov) = match seat {
             Some(name) => (name, "key"),
@@ -181,7 +165,6 @@ impl Posture<'_> {
         })
     }
 
-    /// gen3 ownernotice.read_notice: never follows a link, never trusts a notice longer than the setting allows.
     fn read_notice(&self) -> Notice {
         let path = self.notice_path();
         let file = match open_unfollowed(&path) {
@@ -241,19 +224,16 @@ impl Posture<'_> {
         }
     }
 
-    /// gen3 away.is_owner_rail: one of his console's rails, or the prompt door a seat's pane minted for him.
     fn owner_rail(&self, door: &str) -> bool {
         owneraway::is_owner_rail(door, &self.st.prompt_door_prefix)
     }
 
-    /// The seat a prompt door names (gen3 ownernotice.door_label), or None for any other door.
     fn prompt_seat<'d>(&self, door: &'d str) -> Option<&'d str> {
         let prefix = self.st.prompt_door_prefix.as_str();
         door.strip_prefix(prefix)
             .filter(|s| !prefix.is_empty() && !s.is_empty())
     }
 
-    /// gen3 status_lines over ownernotice.snapshot.
     fn status_lines(&self) -> [String; 2] {
         let first = match owneraway::read(&self.chat()) {
             owneraway::Flag::Away { by, via, since } => {
@@ -298,13 +278,11 @@ impl Posture<'_> {
         [first, second]
     }
 
-    /// gen3 OwnerOps.morning: the goal history over the away stretch and whether seats stayed quiet.
     fn morning(&self, t: &Tasks, since: f64) -> Vec<String> {
         report_lines(t, self.st, since)
             .unwrap_or_else(|why| vec![format!("goals and tasks: UNKNOWN — {why}")])
     }
 
-    /// gen3 Follow.quiet_roots: follow.quiet_roots when set, else each config home's `projects` that door.hook_homes names.
     fn quiet_roots(&self) -> Result<Vec<PathBuf>, &'static str> {
         let bound: Vec<PathBuf> = self
             .st
@@ -319,7 +297,6 @@ impl Posture<'_> {
         if self.st.hook_homes.is_empty() {
             return Err("no transcript root is bound (follow.quiet_roots) and door.hook_homes names no config home");
         }
-        // gen3 history.config_homes over the fleet home, the directory above the state root (follow.py:3384).
         let fleet_home = self.root.parent().unwrap_or(self.root);
         let mut out: Vec<PathBuf> = Vec::new();
         for home in fleetd_seats::home::config_homes(&self.st.hook_homes, fleet_home) {
@@ -335,7 +312,6 @@ impl Posture<'_> {
         Ok(out)
     }
 
-    /// gen3 Follow.quiet_line: narration counted in every session of the window; "yes" only when every one was read.
     fn quiet_line(&self, since: f64, until: f64) -> String {
         let roots = match self.quiet_roots() {
             Ok(roots) => roots,
@@ -446,8 +422,6 @@ impl Posture<'_> {
         format!("seats quiet while you were away: yes — no narration in {sessions} session{}{roots_said}", plural(sessions))
     }
 
-    /// gen3 _narration: assistant text blocks in the window that are no compliant away ending. None when the file can't
-    /// be read or its window is over away.census_max_scan_bytes.
     fn narration(&self, path: &Path, since: f64, until: f64) -> Option<usize> {
         let mut file = open_unfollowed(path).ok()?;
         let size = file.metadata().ok()?.len();
@@ -507,7 +481,6 @@ impl Posture<'_> {
         Some(n)
     }
 
-    /// gen3 _window_start: an offset at or before the first record stamped at or after `since`, by bisection.
     fn window_start(&self, file: &mut fs::File, size: u64, since: f64) -> io::Result<u64> {
         let (mut lo, mut hi) = (0u64, size);
         while hi - lo > self.st.quiet_probe_bytes {
@@ -539,7 +512,6 @@ impl Posture<'_> {
         Ok(lo)
     }
 
-    /// gen3 cmd_whoami over WhoAmI.
     fn whoami(&self, say: &mut Say, args: &[String]) -> Result<i32, Halt> {
         if args.first().is_some_and(|a| a == "note") {
             let mut rest = args[1..].to_vec();
@@ -624,7 +596,6 @@ impl Posture<'_> {
         self.store().join("notes")
     }
 
-    /// gen3 WhoAmI.profile: a lenient read; every field normalized, a field it does not name left on disk.
     fn profile(&self) -> Profile {
         let doc: Map<String, Value> = fleetd_infra::fs::read_no_follow(&self.store().join("profile.json"), 4 << 20, false)
             .ok()
@@ -663,7 +634,6 @@ impl Posture<'_> {
         }
     }
 
-    /// gen3 WhoAmI.add_note: a dated markdown note, never a second copy of an active one.
     fn add_note(&self, text: &str, topic: &str, supersedes: &str) -> Result<String, Halt> {
         if let Some(same) = self
             .notes()
@@ -716,7 +686,6 @@ impl Posture<'_> {
         Ok(name)
     }
 
-    /// gen3 WhoAmI.notes: active notes, newest first; a note another names in its supersedes is hidden and stays on disk.
     fn notes(&self) -> Vec<Note> {
         let Ok(listing) = fs::read_dir(self.notes_dir()) else {
             return Vec::new();
@@ -822,8 +791,6 @@ struct Note {
     mtime_ns: i128,
 }
 
-/// The morning report from `since` to now (gen3 follow.report plus follow.quiet_line): what `fleet back` and `fab goal
-/// report` say. Err is a record that did not read.
 pub(crate) fn report_lines(t: &Tasks, st: &Settings, since: f64) -> Result<Vec<String>, String> {
     let until = clock::now();
     let mut lines = t.with_record(|r| {
@@ -834,8 +801,6 @@ pub(crate) fn report_lines(t: &Tasks, st: &Settings, since: f64) -> Result<Vec<S
     Ok(lines)
 }
 
-/// gen3 Follow.report: the goal-history lines since `since`, read from the record's own history. Err: a history row
-/// did not read back (`Record::history_between`), so the report would be short.
 fn report(r: &Record, st: &Settings, since: f64, until: f64) -> Result<Vec<String>, String> {
     let mut counts: std::collections::BTreeMap<String, usize> = Default::default();
     let mut lines = Vec::new();
@@ -968,7 +933,6 @@ pub(crate) fn pct_g(x: f64) -> String {
     }
 }
 
-/// Open `path` for reading, never through a link (gen3's O_NOFOLLOW) and never blocking on a FIFO.
 fn open_unfollowed(path: &Path) -> io::Result<fs::File> {
     let file = fleetd_infra::fs::open_no_follow(path, fs::OpenOptions::new().read(true), true)?;
     if !file.metadata()?.is_file() {
@@ -977,7 +941,6 @@ fn open_unfollowed(path: &Path) -> io::Result<fs::File> {
     Ok(file)
 }
 
-/// gen3 _transcripts: session transcripts one or two levels under a root, never through a link. A listing error is Err.
 fn transcripts(root: &Path) -> io::Result<Vec<PathBuf>> {
     let mut out = Vec::new();
     for entry in fs::read_dir(root)? {
@@ -999,7 +962,6 @@ fn transcripts(root: &Path) -> io::Result<Vec<PathBuf>> {
     Ok(out)
 }
 
-/// gen3 _record_epoch: a transcript record's own stamp (fromisoformat; a stamp with no zone is UTC).
 fn record_epoch(ts: Option<&Value>) -> Option<f64> {
     let at = fleetd_infra::time::UtcTimestamp::parse_iso_utc(ts?.as_str()?)?;
     let (secs, nanos) = at.unix_parts();
@@ -1010,7 +972,6 @@ fn contains(hay: &[u8], needle: &[u8]) -> bool {
     hay.windows(needle.len()).any(|w| w == needle)
 }
 
-/// gen3 _take_flag: the word after the first `flag`, both taken out; "" when it is absent or ends the words.
 fn take_flag(args: &mut Vec<String>, flag: &str) -> String {
     let Some(i) = args.iter().position(|a| a == flag) else {
         return String::new();
@@ -1020,14 +981,12 @@ fn take_flag(args: &mut Vec<String>, flag: &str) -> String {
     value
 }
 
-/// gen3 _bare: a note's name, its directory and `.md` dropped.
 fn bare(name: &str) -> String {
     let n = name.trim();
     let n = n.rsplit('/').next().unwrap_or(n);
     n.strip_suffix(".md").unwrap_or(n).to_owned()
 }
 
-/// gen3 pk.slug: every character but [A-Za-z0-9_-] as a dash, dashes trimmed, lowercased, 60 at most, else "default".
 fn slug(s: &str) -> String {
     let mapped: String = s
         .chars()

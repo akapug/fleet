@@ -1,0 +1,173 @@
+{
+  "schema": "exitwalk-triggers/1",
+  "about": "Per-rule minimal trigger table: the payload and host facts that drive one rule to one refusal. Facts are keyed as the walker's fake host keys them: 'setting:<key>', 'env:<name>', 'payload:<key>', or the bare fact name ('lane.rows'). Facts the host would compute (shell.parse, git.calls) are the trigger author's own fabrication and only as faithful as the input is simple; a rule whose refusal needs a computed fact this table cannot fabricate honestly stays UNTRIGGERABLE in this slice and is listed, not failed.",
+  "rules": {
+    "stop_quiet": {
+      "event": "PreToolUse",
+      "tool": "TaskStop",
+      "tool_input": {
+        "task_id": "exitwalk-lane"
+      },
+      "facts": {
+        "setting:lane_ledger.stop_quiet": true,
+        "setting:lane_ledger.stop_quiet_min": 10,
+        "payload:session_id": "sess-exitwalk",
+        "payload:agent_id": "agent-exitwalk",
+        "lane.rows": [
+          {
+            "agent": "exitwalk-lane",
+            "label": "exitwalk lane",
+            "worktree": "/tmp/exitwalk",
+            "branch": "lane/exitwalk",
+            "running": true,
+            "exists": true,
+            "ahead": 0,
+            "last_say": "still working on the fix",
+            "last_say_age_s": 30,
+            "last_say_read": true
+          }
+        ],
+        "lane.dirty": {
+          "dirty": 2,
+          "dirty_files": [
+            " M src/exitwalk.rs",
+            "?? notes.md"
+          ]
+        },
+        "state.session": {
+          "version": 1,
+          "now": 1800000000,
+          "state": {
+            "warned": []
+          }
+        }
+      }
+    },
+    "stop_midland": {
+      "event": "PreToolUse",
+      "tool": "TaskStop",
+      "tool_input": {
+        "task_id": "exitwalk-lane"
+      },
+      "facts": {
+        "setting:lane_ledger.stop_midland": true,
+        "lane.rows": [
+          {
+            "agent": "exitwalk-lane",
+            "label": "exitwalk lane",
+            "worktree": "/tmp/exitwalk",
+            "branch": "lane/exitwalk",
+            "running": true,
+            "exists": true,
+            "ahead": 1
+          }
+        ],
+        "lane.land": {
+          "lane": "lane/exitwalk",
+          "state": "queued",
+          "where": "hub",
+          "age_s": 120
+        }
+      }
+    },
+    "sidechain_beacon": {
+      "event": "PreToolUse",
+      "tool": "Bash",
+      "tool_input": {
+        "command": "fleet chat wait --follow seat-x",
+        "description": "probe"
+      },
+      "cwd": "/tmp/exitwalk",
+      "facts": {
+        "payload:agent_id": "agent-1",
+        "seat.chat_name": "exitwalk-seat"
+      }
+    },
+    "actions": {
+      "event": "PreToolUse",
+      "tool": "Bash",
+      "tool_input": {
+        "command": "gh workflow run ci.yml",
+        "description": "probe"
+      },
+      "cwd": "/tmp/exitwalk",
+      "facts": {
+        "setting:judge.actions_override": [
+          "OWNER_OK=1"
+        ],
+        "setting:judge.forge_clis": [
+          "gh"
+        ],
+        "setting:argv_guard.actions_workflow_runs": [],
+        "registry.project": null
+      }
+    },
+    "fixture_dead_exit": {
+      "event": "PreToolUse",
+      "tool": "Bash",
+      "tool_input": {
+        "command": "echo probe",
+        "description": "probe"
+      },
+      "facts": {}
+    },
+    "max_command_chars": {
+      "event": "PreToolUse",
+      "tool": "Bash",
+      "tool_input": {
+        "command": "echo this command is far too long for the cap",
+        "description": "probe"
+      },
+      "facts": {
+        "setting:judge.max_command_chars": 10
+      }
+    },
+    "owner_door": {
+      "event": "PreToolUse",
+      "tool": "Bash",
+      "tool_input": {
+        "command": "curl -d probe http://127.0.0.1:8080/owner/write",
+        "description": "probe"
+      },
+      "cwd": "/tmp/exitwalk",
+      "facts": {
+        "setting:judge.owner_write_paths": [
+          "/owner/write"
+        ],
+        "setting:judge.owner_queue_paths": []
+      }
+    },
+    "stash_lane": {
+      "event": "PreToolUse",
+      "tool": "Bash",
+      "tool_input": {
+        "command": "git stash pop",
+        "description": "probe"
+      },
+      "cwd": "/tmp/exitwalk-wt",
+      "facts": {
+        "git.calls": [
+          {
+            "at": "/tmp/exitwalk-wt",
+            "verb": "stash",
+            "rest": [
+              {
+                "text": "pop",
+                "dynamic": false
+              }
+            ],
+            "help": false
+          }
+        ],
+        "git.worktree": {
+          "linked": true,
+          "branch": "lane/exitwalk"
+        },
+        "git.stash_top": {
+          "subject": "WIP on lane/someone-else: their work",
+          "proven": true
+        }
+      }
+    }
+  }
+}

@@ -51029,7 +51029,7 @@ static void json_free_parse_record(JSContext *ctx, JSONParseRecord *pr)
 }
 
 /* 'pr' can be NULL */
-static JSValue json_parse_value(JSParseState *s, JSONParseRecord *pr)
+static JSValue json_parse_value(JSParseState *s, JSONParseRecord *pr, int freeze)
 {
     JSContext *ctx = s->ctx;
     JSValue val = JS_NULL;
@@ -51085,14 +51085,14 @@ static JSValue json_parse_value(JSParseState *s, JSONParseRecord *pr)
                     } else {
                         pr1 = NULL;
                     }
-                    prop_val = json_parse_value(s, pr1);
+                    prop_val = json_parse_value(s, pr1, freeze);
                     if (JS_IsException(prop_val)) {
                     fail1:
                         JS_FreeAtom(ctx, prop_name);
                         goto fail;
                     }
                     ret = JS_DefinePropertyValue(ctx, val, prop_name,
-                                                 prop_val, JS_PROP_C_W_E);
+                                                 prop_val, freeze ? JS_PROP_ENUMERABLE : JS_PROP_C_W_E);
                     JS_FreeAtom(ctx, prop_name);
                     if (ret < 0)
                         goto fail;
@@ -51108,6 +51108,8 @@ static JSValue json_parse_value(JSParseState *s, JSONParseRecord *pr)
                 }
             }
             if (json_next_token(s))
+                goto fail;
+            if (freeze && JS_PreventExtensions(ctx, val) < 0)
                 goto fail;
         }
         break;
@@ -51138,7 +51140,7 @@ static JSValue json_parse_value(JSParseState *s, JSONParseRecord *pr)
                     } else {
                         pr1 = NULL;
                     }
-                    el = json_parse_value(s, pr1);
+                    el = json_parse_value(s, pr1, freeze);
                     if (JS_IsException(el))
                         goto fail;
                     ret = JS_DefinePropertyValueUint32(ctx, val, idx, el, JS_PROP_C_W_E);
@@ -51155,6 +51157,8 @@ static JSValue json_parse_value(JSParseState *s, JSONParseRecord *pr)
                 }
             }
             if (json_next_token(s))
+                goto fail;
+            if (freeze && JS_FreezeObject(ctx, val) < 0)
                 goto fail;
         }
         break;
@@ -51218,7 +51222,7 @@ static JSValue json_parse_value(JSParseState *s, JSONParseRecord *pr)
 }
 
 static JSValue JS_ParseJSON_internal(JSContext *ctx, const char *buf, size_t buf_len,
-                                     const char *filename, JSONParseRecord *pr)
+                                     const char *filename, JSONParseRecord *pr, int freeze)
 {
     JSParseState s1, *s = &s1;
     JSValue val = JS_UNDEFINED;
@@ -51226,7 +51230,7 @@ static JSValue JS_ParseJSON_internal(JSContext *ctx, const char *buf, size_t buf
     js_parse_init(ctx, s, buf, buf_len, filename, 1);
     if (json_next_token(s))
         goto fail;
-    val = json_parse_value(s, pr);
+    val = json_parse_value(s, pr, freeze);
     if (JS_IsException(val))
         goto fail;
     if (s->token.val != TOK_EOF) {
@@ -51245,7 +51249,14 @@ static JSValue JS_ParseJSON_internal(JSContext *ctx, const char *buf, size_t buf
 /* 'buf' must be zero terminated i.e. buf[buf_len] = '\0'. */
 JSValue JS_ParseJSON(JSContext *ctx, const char *buf, size_t buf_len, const char *filename)
 {
-    return JS_ParseJSON_internal(ctx, buf, buf_len, filename, NULL);
+    return JS_ParseJSON_internal(ctx, buf, buf_len, filename, NULL, 0);
+}
+
+/* Parse JSON with every resulting object and array frozen in-place in C.
+   'buf' must be zero terminated i.e. buf[buf_len] = '\0'. */
+JSValue JS_ParseJSONFrozen(JSContext *ctx, const char *buf, size_t buf_len, const char *filename)
+{
+    return JS_ParseJSON_internal(ctx, buf, buf_len, filename, NULL, 1);
 }
 
 /* if pr != NULL, then pr->value = holder by construction */
@@ -51380,7 +51391,7 @@ static JSValue js_json_parse(JSContext *ctx, JSValueConst this_val,
         if (!pr1)
             goto fail1;
 
-        obj = JS_ParseJSON_internal(ctx, str, len, "<input>", pr1);
+        obj = JS_ParseJSON_internal(ctx, str, len, "<input>", pr1, 0);
         if (JS_IsException(obj))
             goto fail1;
 
@@ -51397,7 +51408,7 @@ static JSValue js_json_parse(JSContext *ctx, JSValueConst this_val,
         json_free_parse_record(ctx, pr);
         JS_FreeValue(ctx, root);
     } else {
-        obj = JS_ParseJSON_internal(ctx, str, len, "<input>", NULL);
+        obj = JS_ParseJSON_internal(ctx, str, len, "<input>", NULL, 0);
     }
     JS_FreeCString(ctx, str);
     return obj;

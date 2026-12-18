@@ -9,8 +9,6 @@ import (
 	"testing"
 )
 
-// The gen3 oracle is tests/fabd/test_patch_snapshot.py (release d343085b0f08), class Patched: fab test --patch FILE runs a
-// commit plus a patch as one commit the client makes, in a temporary index, stamped from REF.
 
 func patchGit(t *testing.T, repo string, args ...string) string {
 	t.Helper()

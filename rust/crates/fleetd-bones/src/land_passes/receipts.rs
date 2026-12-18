@@ -1,4 +1,3 @@
-//! Slice C3 land passes (part 2): durable candidate-keyed receipts & equivalence carry (`fleetd/bones/receipts.py`).
 
 use super::{is_sha40, is_sha64};
 use fleetd_infra::crypto::sha256_hex;
@@ -80,9 +79,6 @@ pub fn equivalence_digest(
     payload_sha256(&core)
 }
 
-/// Exact `{pathspec: sha256_hex}` for declared `paths` at `candidate_sha` in `repo` (gen3
-/// `fleetd/bones/receipts.py` `hash_repo_inputs`), via `git ls-tree -r --full-tree`. Fails closed
-/// (`None`) on any invalid SHA, invalid path, unmatched pathspec, or git failure.
 pub fn hash_repo_inputs(
     repo: &str,
     candidate_sha: &str,

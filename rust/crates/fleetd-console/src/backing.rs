@@ -1,9 +1,4 @@
 //! Bounded typed readers over the files neighbouring duties own.
-//!
-//! The console never owns these facts and never invents an empty answer for an unreadable
-//! source (`DECISIONS.md` (plan home) 3:11am PT: readers never collapse). Every reader enforces byte/row
-//! bounds sourced from `ConsoleSettings`, reports what it read, and preserves unknown fields
-//! through `#[serde(default, flatten)] pub extra: Map<String, Value>`.
 
 use crate::registry::{Page, SourceKind};
 use crate::settings::ConsoleSettings;
@@ -32,11 +27,17 @@ pub struct ReadLimits {
     pub max_directory_records: usize,
     pub events_tail_bytes: usize,
     pub signing_rows_shown: usize,
+    pub signing_seats_ttl_ms: u64,
     pub morning_trend_file: String,
 }
 
 impl ReadLimits {
     pub fn from_settings(settings: &ConsoleSettings) -> Self {
+        let ttl_ms = if settings.signing_seats_ttl_s.is_finite() && settings.signing_seats_ttl_s > 0.0 {
+            (settings.signing_seats_ttl_s * 1000.0).min(u64::MAX as f64).round() as u64
+        } else {
+            0
+        };
         Self {
             max_json_document_bytes: settings.max_json_document_bytes,
             max_log_read_bytes: settings.max_log_read_bytes,
@@ -45,8 +46,33 @@ impl ReadLimits {
             max_directory_records: settings.max_directory_records,
             events_tail_bytes: settings.events_tail_bytes,
             signing_rows_shown: settings.signing_rows_shown,
+            signing_seats_ttl_ms: ttl_ms,
             morning_trend_file: settings.morning_trend_file.clone(),
         }
+    }
+}
+
+/// Seat notary reader callback bound from `fleetd-front` (`NotaryDuty`), returning `/signing`'s `seats` document.
+pub type SigningSeats = Arc<dyn Fn() -> Value + Send + Sync>;
+
+/// Single seat-notary entry reader callback bound from `fleetd-front` (`NotaryDuty`), serving `/signing?entry=SEAT:SEQ`.
+pub type SigningEntry = Arc<dyn Fn(&str, u64) -> Value + Send + Sync>;
+
+#[derive(Clone)]
+struct SigningSeatsReader(SigningSeats);
+
+impl std::fmt::Debug for SigningSeatsReader {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("SigningSeatsReader(..)")
+    }
+}
+
+#[derive(Clone)]
+struct SigningEntryReader(SigningEntry);
+
+impl std::fmt::Debug for SigningEntryReader {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("SigningEntryReader(..)")
     }
 }
 
@@ -67,6 +93,9 @@ pub struct BackingStore {
     follow: Arc<Mutex<crate::estate_readers::FollowCache>>,
     follow_fill: Arc<Mutex<()>>,
     follow_rows: Option<FollowRowsReader>,
+    signing_seats: Option<SigningSeatsReader>,
+    signing_entry: Option<SigningEntryReader>,
+    signing_seats_cache: Arc<Mutex<Option<(std::time::Instant, Value)>>>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, Eq, PartialEq)]
@@ -145,11 +174,8 @@ impl PageData {
     }
 }
 
-/// Where duty 14's slice record lives (gen3 learn_actuator.py:287), as a page names its source.
 const SLICE_STORE: &str = "<global>/.state/owner-actuators.sqlite";
 
-/// The Slice page's data from duty 14's record (gen3 learn_actuator.py `slice_view`): UNKNOWN with its why when the record
-/// has no lines (gen3 console_pages.py:1411 `slice_draw`'s first branch), else the record, its own state under `record`.
 pub fn slice_page(record: Value) -> PageData {
     let mut facts = match record {
         Value::Object(map) => map,
@@ -192,6 +218,9 @@ impl BackingStore {
             follow: Arc::new(Mutex::new(Default::default())),
             follow_fill: Arc::new(Mutex::new(())),
             follow_rows: None,
+            signing_seats: None,
+            signing_entry: None,
+            signing_seats_cache: Arc::new(Mutex::new(None)),
         }
     }
 
@@ -203,6 +232,48 @@ impl BackingStore {
     pub fn with_follow_rows(mut self, rows: crate::home_work::TaskRows) -> Self {
         self.follow_rows = Some(FollowRowsReader(rows));
         self
+    }
+
+    /// Bind a seat notary reader (`fleetd-front`'s `NotaryDuty`) so `/signing`, `/seats`, `/health`, and `/sensors`
+    /// serve live seat notary status and cards.
+    pub fn with_signing_seats(mut self, reader: SigningSeats) -> Self {
+        self.signing_seats = Some(SigningSeatsReader(reader));
+        self
+    }
+
+    /// Bind a single seat-notary entry reader (`fleetd-front`'s `NotaryDuty`) so `/signing?entry=SEAT:SEQ`
+    /// serves the requested signed entry directly.
+    pub fn with_signing_entry(mut self, reader: SigningEntry) -> Self {
+        self.signing_entry = Some(SigningEntryReader(reader));
+        self
+    }
+
+    pub(crate) fn read_signing_seats_if_bound(&self) -> Option<Value> {
+        self.signing_seats.as_ref().map(|_| self.read_signing_seats())
+    }
+
+    pub(crate) fn read_signing_entry_if_bound(&self, seat: &str, seq: u64) -> Option<Value> {
+        self.signing_entry.as_ref().map(|r| (r.0)(seat, seq))
+    }
+
+    fn read_signing_seats(&self) -> Value {
+        let Some(reader) = &self.signing_seats else {
+            return signing_seats_divergence();
+        };
+        let ttl_ms = self.limits.signing_seats_ttl_ms;
+        if ttl_ms > 0 {
+            let max_age = std::time::Duration::from_millis(ttl_ms);
+            if let Some((at, doc)) = self.signing_seats_cache.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+                if at.elapsed() < max_age {
+                    return doc.clone();
+                }
+            }
+        }
+        let doc = (reader.0)();
+        if ttl_ms > 0 {
+            *self.signing_seats_cache.lock().unwrap_or_else(|e| e.into_inner()) = Some((std::time::Instant::now(), doc.clone()));
+        }
+        doc
     }
 
     pub fn root(&self) -> &Path {
@@ -264,11 +335,17 @@ impl BackingStore {
                 "read through the console's bound readers (home_work), never a file of its own",
             )),
             SourceKind::DecisionQueue => self.read_decisions(),
-            SourceKind::Gen5 => PageData::unknown(SourceReport::unknown(
+            SourceKind::Current => PageData::unknown(SourceReport::unknown(
                 page.key,
                 &self.root,
                 true,
-                "read through the console's Gen5Board (crate::gen5_board), never a file of its own",
+                "read through the console's ConsoleBoard (crate::console_board), never a file of its own",
+            )),
+            SourceKind::Activity => PageData::unknown(SourceReport::unknown(
+                page.key,
+                &self.root,
+                true,
+                "read through the console's ConsoleBoard reading plus the journal's activity.json (crate::activity_page), never a file of its own",
             )),
             // The chat page reads duty 9's store through chat::ChatPage, bound by the composition; a console without it
             // says so rather than reading a room file of its own.
@@ -280,7 +357,7 @@ impl BackingStore {
             )),
             SourceKind::SeatRecords | SourceKind::RosterRecords => self.read_seats(),
             // Duty 10's board, read through the front's op (crate::live::capacity); the seat records carry no running, cap or
-            // room, and reading them drew every row "?" (12-15 walk).
+            // room, and reading them drew every row "?".
             SourceKind::Capacity => PageData::unknown(SourceReport::unknown(
                 "capacity board",
                 Path::new("<in-process>"),
@@ -317,7 +394,14 @@ impl BackingStore {
             SourceKind::Fire => self.read_document_page("fire record", self.run("fire-record.json")),
             SourceKind::Configs => self.read_document_page("configs", self.global("configs.json")),
             SourceKind::AgentMap => self.read_document_page("agent map", self.global("agentmap.json")),
-            SourceKind::Sensors => self.read_sensors(arg),
+            SourceKind::Sensors => {
+                let seat_arg = if !arg.trim().is_empty() {
+                    arg
+                } else {
+                    query.get("seat").and_then(Value::as_str).unwrap_or("")
+                };
+                self.read_sensors(seat_arg)
+            }
             SourceKind::Loop => crate::estate_readers::read_loop(
                 self,
                 self.global("loop-state.json"),
@@ -336,12 +420,11 @@ impl BackingStore {
             SourceKind::Utilization => self.read_jsonl_page("utilization ledger", self.global("utilization.jsonl")),
             SourceKind::Trace => self.read_jsonl_page("trace index", self.global("trace-index.jsonl")),
             SourceKind::Landed => self.read_jsonl_page("land ledger", self.global("lands.jsonl")),
-            SourceKind::Signing => self.read_signing(),
+            SourceKind::Signing => self.read_signing_with_query(query),
             SourceKind::Pulse => self.read_jsonl_page("pulse", self.global("pulse.jsonl")),
         }
     }
 
-    /// Fresh, uncached receipts tail for `/signing?part=receipts` (`fleetd/console_signing.py:27-31`).
     pub fn read_signing_receipts(&self) -> PageData {
         let path = self.global(".state/events.jsonl");
         let fallback = self.global("events.jsonl");
@@ -373,8 +456,6 @@ impl BackingStore {
         }
     }
 
-    /// Check whether `seat` exists (and is open) for `/sensors/<seat>?stream=1` and compute its live change token
-    /// from gen3's real sources (seat record, transcript, fire log, friction ledger — never invented `sensors.json`).
     pub fn sensors_generation(&self, seat: &str) -> Option<u64> {
         let global = self.global_dir();
         crate::sensors::generation(&self.root, &global, &self.limits, seat)
@@ -479,6 +560,26 @@ impl BackingStore {
         self.read_seats_with_walk(walk).0
     }
 
+    /// Read seats still running on an older Orca daemon/terminal-host for the `/health` page.
+    pub fn read_old_orca_daemons(&self, walk: &dyn crate::seat_walk::SeatWalk) -> Option<Value> {
+        let path = self.root.join("seats");
+        let Ok((named, _)) = read_json_dir_named::<Map<String, Value>>(
+            &path,
+            self.limits.max_directory_records,
+            self.limits.max_json_document_bytes,
+        ) else {
+            return None;
+        };
+        let records: Vec<(String, Map<String, Value>)> = named
+            .into_iter()
+            .map(|(stem, map)| {
+                let seat = map.get("seat").and_then(Value::as_str).filter(|s| !s.is_empty()).unwrap_or(&stem).to_owned();
+                (seat, map)
+            })
+            .collect();
+        walk.old_orca_daemon_seats(&records, fleetd_seats::record::now_epoch())
+    }
+
     /// Same as [`Self::read_seats_stated`], also returning the walk's process census when walked so `/team` and `/roster`
     /// reuse the exact same walk without walking `/proc` twice.
     pub(crate) fn read_seats_with_walk(
@@ -528,6 +629,9 @@ impl BackingStore {
                     };
                     (culture, snap)
                 });
+                let shared_carry = books.as_ref().map(|(global, _, now)| {
+                    crate::seat_card::CarrySnapshot::load(&self.root, global, self.limits.max_json_document_bytes, *now)
+                });
                 let mut rows = Vec::with_capacity(named.len());
                 for (i, (seat, map)) in named.iter().enumerate() {
                     let mut row = match serde_json::from_value::<SeatRecord>(Value::Object(map.clone())) {
@@ -539,13 +643,16 @@ impl BackingStore {
                     };
                     if let Some(obj) = row.as_object_mut() {
                         obj.insert("seat".into(), Value::String(seat.clone()));
+                        obj.extend(fleetd_seats::seatwords::five_words(seat, map));
                         if !show_claimed_faces { obj.remove("face"); }
+                        let mut walked_state: Option<String> = None;
                         if let Some((state, reason)) = walked.as_ref().and_then(|w| w.states.get(i)) {
                             let ended = books.as_ref().and_then(|(global, _, now)| crate::seat_card::archive_if_ended(global, seat, map, state, *now));
                             let (state, reason) = match ended {
                                 Some(because) => ("Archived".to_owned(), because),
                                 None => (state.clone(), reason.clone()),
                             };
+                            walked_state = Some(state.clone());
                             obj.insert("state".into(), Value::String(state));
                             obj.insert("reason".into(), Value::String(reason));
                         }
@@ -570,7 +677,15 @@ impl BackingStore {
                                 None => (crate::seat_culture::Culture::default(), None),
                             };
                             let live = crate::seat_culture::Live { waiter, culture, max_bytes: self.limits.max_json_document_bytes };
-                            let mut traits = crate::seat_card::traits_cached((seat, &stems[i], map), (&self.root, global), faces, &live, hub_snap);
+                            let mut traits = crate::seat_card::traits_cached(
+                                (seat, &stems[i], map),
+                                (&self.root, global),
+                                faces,
+                                &live,
+                                hub_snap,
+                                shared_carry.as_ref(),
+                                walked_state.as_deref(),
+                            );
                             if let (Some((v, now)), Some(badges)) = (&versions, traits.as_object_mut()) {
                                 badges.insert("harness".into(), crate::seat_card::eval_harness(seat, v, *now));
                             }
@@ -631,7 +746,28 @@ impl BackingStore {
 
     fn read_sensors(&self, arg: &str) -> PageData {
         let global = self.global_dir();
-        crate::sensors::read_page(&self.root, &global, &self.limits, arg)
+        let signing_seats = self.read_signing_seats_if_bound();
+        crate::sensors::read_page(&self.root, &global, &self.limits, arg, signing_seats.as_ref())
+    }
+
+    pub(crate) fn read_signing_with_query(&self, query: &Map<String, Value>) -> PageData {
+        let mut data = self.read_signing();
+        if let Some(raw) = query.get("entry").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) {
+            if let Some((seat, seq_str)) = raw.rsplit_once(':') {
+                let valid_seat = !seat.is_empty()
+                    && seat.len() <= 81
+                    && seat.as_bytes()[0].is_ascii_alphanumeric()
+                    && seat.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'));
+                if valid_seat {
+                    if let Ok(seq) = seq_str.parse::<u64>() {
+                        if let Some(rec) = self.read_signing_entry_if_bound(seat, seq) {
+                            data.facts.insert("record".into(), rec);
+                        }
+                    }
+                }
+            }
+        }
+        data
     }
 
     pub(crate) fn read_signing(&self) -> PageData {
@@ -654,7 +790,25 @@ impl BackingStore {
                 data.facts.insert("parts".into(), serde_json::json!(["receipts"]));
                 let lands = crate::estate_readers::signing_lands(self);
                 data.facts.insert("lands".into(), lands);
-                data.facts.insert("seats".into(), signing_seats_divergence());
+                let seats = self.read_signing_seats();
+                if self.signing_seats.is_some() {
+                    let seats_state = seats.get("state").and_then(Value::as_str).unwrap_or("unknown");
+                    if seats_state == "ok" {
+                        data.sources.push(SourceReport::ready("seat notary", &self.global("seats"), true, 0));
+                        data.facts.insert(
+                            "chain".into(),
+                            serde_json::json!({"state": "UNKNOWN", "why": why.to_string(), "path": chain_path.display().to_string()}),
+                        );
+                        if let Some(now) = UtcTimestamp::now() {
+                            data.facts.insert("read_at".into(), serde_json::json!(now.as_unix_f64()));
+                        }
+                        data.state = "ok".into();
+                    } else {
+                        let why_s = seats.get("why").and_then(Value::as_str).unwrap_or("seat notary unread");
+                        data.sources.push(SourceReport::unknown("seat notary", &self.global("seats"), true, why_s));
+                    }
+                }
+                data.facts.insert("seats".into(), seats);
                 return data;
             }
         };
@@ -686,7 +840,21 @@ impl BackingStore {
             )
         });
         facts.insert("lands".into(), lands);
-        facts.insert("seats".into(), signing_seats_divergence());
+        let seats = self.read_signing_seats();
+        if self.signing_seats.is_some() {
+            let seats_state = seats.get("state").and_then(Value::as_str).unwrap_or("unknown");
+            reports.push(if seats_state == "ok" {
+                SourceReport::ready("seat notary", &self.global("seats"), true, 0)
+            } else {
+                SourceReport::unknown(
+                    "seat notary",
+                    &self.global("seats"),
+                    true,
+                    seats.get("why").and_then(Value::as_str).unwrap_or("seat notary unread"),
+                )
+            });
+        }
+        facts.insert("seats".into(), seats);
         let Some(chain) = chain_doc else {
             return PageData::ready(reports, facts);
         };
@@ -819,7 +987,11 @@ pub(crate) fn open_read(path: &Path) -> std::io::Result<File> {
 /// `roster`, `seat_card`, and `owner_reads`). Registered once in `fleetd_infra::heap::register`.
 const FILE_CACHE_MAX_ENTRIES: usize = 1024;
 const FILE_CACHE_MAX_BYTES: usize = 16 << 20;
-const FILE_CACHE_MAX_ITEM_BYTES: usize = 2 << 20;
+/// One entry may fill a quarter of the cache. It was a flat 2 MiB: the owner's record reader
+/// (`decisions.rs::read_owner_words`, `console.decisions_read_bytes` 4 MiB shipped) reads a 4 MiB tail of a 6.9 MB
+/// `owner-words.jsonl` on every `/on-you` and `/home` draw, and the 2 MiB ceiling silently dropped the insert so
+/// every draw re-read the 4 MiB from disk.
+const FILE_CACHE_MAX_ITEM_BYTES: usize = FILE_CACHE_MAX_BYTES / 4;
 const FILE_CACHE_RACY_NS: i64 = 2_000_000_000;
 
 type FileStamp = (u64, u64, u64, i64, i64);
@@ -1214,8 +1386,6 @@ fn read_bounded_file(file: File, max_bytes: usize) -> Result<Vec<u8>, ReadError>
     Ok(bytes)
 }
 
-/// Whole-chain verifier matching gen3 `fleetd/hooks/premise/_verify.py:verify_chain`:
-/// confirms predecessor linkage and recomputes every record's blake2b-256 `rec_hash`.
 fn verify_premise_chain(records: &[Map<String, Value>]) -> (bool, String) {
     let mut prev = "";
     for (i, rec) in records.iter().enumerate() {
@@ -1247,12 +1417,32 @@ fn verify_premise_chain(records: &[Map<String, Value>]) -> (bool, String) {
     (true, format!("chain verified ({} record{suffix})", records.len()))
 }
 
-/// The `/signing` seats section is a decided divergence: gen3 read each seat proxy's `notary:` block and
-/// ran `fleet notary status`/`digest` (console_signing.py `seat_logs_read`, which falls back to
-/// `{"state": "no reader"}` when its reader module is absent). Gen5 keeps that machinery in fleetd-front
-/// (src/notary/mod.rs `serve`, the `status`/`digest` verbs), and fleetd-front uses fleetd-console —
-/// the dependency runs front → console, so the console cannot reach it. The page's own `no reader`
-/// state (pages_tail_gen3.rs `draw_signing_agents`) renders it honestly.
+pub(crate) fn notary_summary_line(row: &Value) -> String {
+    let status = row.get("status").unwrap_or(&Value::Null);
+    if let Some(line) = status.get("line").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) {
+        return line.to_owned();
+    }
+    let seat = status
+        .get("seat")
+        .and_then(Value::as_str)
+        .or_else(|| row.get("seat").and_then(Value::as_str))
+        .unwrap_or("seat");
+    let count = status
+        .get("entries")
+        .and_then(Value::as_u64)
+        .map_or_else(|| "entry count unknown".to_owned(), |n| format!("{n} entries recorded"));
+    let head = status
+        .get("witnessed_seq")
+        .and_then(Value::as_u64)
+        .map_or_else(|| "no witnessed head".to_owned(), |s| format!("last witnessed head: entry {s}"));
+    let check = status
+        .get("check")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("unchecked");
+    format!("{seat} notary: {count}; {head}; check: {check}")
+}
+
 fn signing_seats_divergence() -> Value {
     serde_json::json!({
         "state": "no reader",
@@ -1260,9 +1450,6 @@ fn signing_seats_divergence() -> Value {
     })
 }
 
-/// Build the gen3 `Chain.read` payload (`fleetd/console_signing.py:436-484`) alongside
-/// the legacy tail rows. Returns `None` for the `chain` object when the file carries a
-/// pre-built `signing_snapshot` fixture so snapshot tests keep their embedded fields.
 fn build_signing_chain_doc(path: &Path, raw: &[u8], shown: usize) -> (Vec<Value>, Option<Value>) {
     let partial = !raw.is_empty() && !raw.ends_with(b"\n");
     let complete = if partial {
@@ -1538,6 +1725,57 @@ mod p3_read_rate_tests {
             fleetd_infra::heap::registered().iter().any(|r| r.owner == "console.backing.file_cache"),
             "console.backing.file_cache must be registered in fleetd_infra::heap::registered()"
         );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// Gate 2 resident read rate, console `/on-you` and `/`: `read_owner_words` reads the owner's record through
+    /// `read_cached_tail_bytes` with the live `console.decisions_read_bytes` (4 MiB shipped), and the 6.9 MB
+    /// `owner-words.jsonl` makes that a 4 MiB tail. The file cache's per-item ceiling was 2 MiB, so the insert was
+    /// silently dropped and the whole 4 MiB tail was re-read on EVERY console draw that touched `/on-you` or `/home`
+    /// (measured 4.19 MB a draw by syscall sampling). A settled tail of 4 MiB must be held like any other stat-keyed
+    /// entry: the second read reads a stamp, not the file (a few KB of racy probe, never the 4 MiB).
+    #[test]
+    fn a_settled_tail_past_two_mib_is_held_by_the_file_cache_not_reread_every_draw() {
+        let nanos = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let root = std::env::temp_dir().join(format!("g5-console-bigtail-{}-{nanos}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let path = root.join("owner-words.jsonl");
+        // A 5 MiB JSONL record file: the tail of 4 MiB is past the old 2 MiB per-item ceiling.
+        let pad = "w".repeat(400);
+        let mut buf = String::new();
+        while buf.len() < (5 << 20) {
+            let row = serde_json::json!({"at": "2026-12-17T00:00:00Z", "text": pad});
+            buf.push_str(&row.to_string());
+            buf.push('\n');
+        }
+        fs::write(&path, buf.as_bytes()).unwrap();
+
+        let settled = fleetd_infra::time::advance_test_clock(Duration::from_secs(3));
+        let cap = 4 << 20;
+        let (first, start0) = read_cached_tail_bytes(&path, cap).unwrap();
+        assert_eq!(first.len(), cap);
+        assert_eq!(start0 as usize, buf.len() - cap);
+
+        let b0 = thread_rchar();
+        let (second, start1) = read_cached_tail_bytes(&path, cap).unwrap();
+        let warm = thread_rchar().saturating_sub(b0);
+        drop(settled);
+        assert_eq!(second, first, "the cached tail is the same bytes");
+        assert_eq!(start1, start0);
+        assert!(
+            warm < 64_000,
+            "a settled 4 MiB tail must be served from the stat-keyed cache; the second read cost {warm} B"
+        );
+
+        // Control: a same-length rewrite in place is never served stale.
+        let edited = buf.replacen("\"w\":\"w", "\"w\":\"W", 1);
+        let old = buf.len();
+        fs::write(&path, edited.as_bytes()).unwrap();
+        let (third, _) = read_cached_tail_bytes(&path, cap).unwrap();
+        assert_eq!(third.len(), cap);
+        assert_eq!(&third[..], &edited.as_bytes()[old - cap..], "an in-place edit is read again");
 
         let _ = fs::remove_dir_all(&root);
     }

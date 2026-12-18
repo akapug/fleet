@@ -1,11 +1,8 @@
 use super::*;
 
-/// gen3 `verbs.py` `fleet seat list` usage (the words this slice takes; `--review` is retired in 0.1 and
-/// `--missing-paths` is its own audit, so neither is claimed here yet).
 const LIST_USAGE: &str = "usage: fleet seat list [--json]";
 const CHAT_SEATS_USAGE: &str = "usage: fleet chat seats [--all] [--room R] [--json]";
 
-/// gen3 `verbs.py:601` `fleet seat where` usage.
 const WHERE_USAGE: &str = "usage: fleet seat where <seat> [--json]";
 
 /// `chat.roster_quiet_s`'s shipped default (settings/shipped_fleet.json): a seat whose chat presence beat is younger is
@@ -59,7 +56,7 @@ pub(super) fn live_sets(global_dir: &Path) -> Option<LiveSetNames> {
     records.sort();
     records.reverse();
     // fail-open-allow: inherited read of the kernel boot label; an unread label does not authorize or perform a write.
-    let boot = std::fs::read_to_string("/proc/sys/kernel/random/boot_id").map(|id| id.trim().to_owned()).unwrap_or_default();
+    let boot = fleetd_infra::proc::host_boot_id().unwrap_or_default();
     let boot_name = (!boot.is_empty()).then(|| format!("{boot}.json"));
     let before = records.iter().map(|(_, n)| n).find(|n| n.trim_end_matches(".json") != boot).cloned();
     let bound = crate::wake::live_set::carry_bound(read_setting(global_dir, crate::wake::live_set::CARRY_KEY).as_ref());
@@ -112,7 +109,6 @@ impl SeatsDuty {
     }
 }
 
-/// `seats.list` socket op (gen3 96e3edc7..d1267cbe): serves `seat list` and `chat seats` from one resident read.
 pub(super) fn seats_list_op(duty: &SeatsDuty, call: &Call<'_>) -> Result<Value, Refusal> {
     let request = call.request;
     let Some(words) = fleetd_infra::duty::words(request) else {
@@ -133,13 +129,8 @@ pub(super) fn seats_list_op(duty: &SeatsDuty, call: &Call<'_>) -> Result<Value, 
     }
 }
 
-/// gen3 `verbs.py:1010` `status`'s usage.
 const STATUS_USAGE: &str = "usage: fleet seat status [<seat>] [--json]";
 
-/// `fleet seat status [<seat>] [--json]` (gen3 `verbs.py:960-1034` `_status_rows` + `status`, basic): the register crossed
-/// with the live verdict, the rest and what the seat asked for since it, one row per seat, from the same one-read views
-/// `seat list` answers from. The request reading (gen3 `activity.reading` over each sidecar's proxy.log) has no gen5 reader
-/// yet, so each row's `requests` is gen3's own named UNMEASURED with that reason, never a count.
 pub(super) fn seat_status(duty: &SeatsDuty, rest: &[String]) -> CliAnswer {
     let (words, flags) = match parse(rest, &["--json"]) {
         Scan::Words(words, flags) if words.len() <= 1 => (words, flags),
@@ -209,14 +200,8 @@ pub(super) fn seat_status(duty: &SeatsDuty, rest: &[String]) -> CliAnswer {
     CliAnswer::out(0, lines)
 }
 
-/// gen3 `verbs.py:1036` `board`'s usage.
 const BOARD_USAGE: &str = "usage: fleet seat board [--json]";
 
-/// `fleet seat board [--json]` (gen3 fleetd/seats/verbs.py:1032-1058 `board`, 799b0c45aa, basic): seats counted and listed
-/// by their live state, from the one-read views `seat list` and `seat status` answer from. gen3's board also read each
-/// seat's MCP line (verbs.py:2449 `_mcp_line`, the silently-poorer-seat warning), which has no gen5 reader yet: the board
-/// says so once, and each JSON row's `mcp` is null, never an empty server set. WHY (12-13): the verb went unanswered
-/// (fleetd-front hooks-unanswered.jsonl, route_no_answer from fleet-rebuild-qwen-2 at 23:01Z), its row naming duty 8.
 pub(super) fn seat_board(duty: &SeatsDuty, rest: &[String]) -> CliAnswer {
     let flags = match parse(rest, &["--json"]) {
         Scan::Words(words, flags) if words.is_empty() => flags,
@@ -241,7 +226,10 @@ pub(super) fn seat_board(duty: &SeatsDuty, rest: &[String]) -> CliAnswer {
     CliAnswer::out(0, lines)
 }
 
-/// `fleet seat list [--json]` (gen3 `verbs.py:861-893`, the plain form): every seat's harness, state and reason.
+/// A seat of no recorded family answers `unknown` here and on the Seats page alike, never a family cut out of its
+/// name. What its true family IS is the register's to know: `fleet seat set <seat> --family WORD` is the verb that
+/// records it (seats.manage; the word grammar is `family_word`), and nothing here reads a family out of a name to
+/// spare anyone the write.
 pub(super) fn seat_list(duty: &SeatsDuty, rest: &[String]) -> CliAnswer {
     let (words, flags) = match parse(rest, &["--json"]) {
         Scan::Help => return CliAnswer::refuse(2, LIST_USAGE.into()),
@@ -256,15 +244,36 @@ pub(super) fn seat_list(duty: &SeatsDuty, rest: &[String]) -> CliAnswer {
         Err(err) => return CliAnswer::refuse(1, format!("fleet seat list: {err}")),
     };
     if flags.contains("--json") {
-        let rows: Vec<Value> = views.iter().map(|v| json!({"seat": v.seat, "harness": v.record.get("harness"), "pane_host": v.record.get("pane_host"), "family": v.record.get("family"), "state": v.state, "reason": v.reason, "handle": v.record.get("handle"), "role": v.record.get("role"), "worktree": v.record.get("worktree")})).collect();
+        let rows: Vec<Value> = views.iter().map(|v| {
+            let mut row = crate::seatwords::five_words(&v.seat, &v.record);
+            for key in ["harness", "pane_host", "handle", "role", "worktree"] {
+                row.insert(key.into(), v.record.get(key).cloned().unwrap_or(Value::Null));
+            }
+            row.insert("state".into(), json!(v.state));
+            row.insert("reason".into(), json!(v.reason));
+            Value::Object(row)
+        }).collect();
         return CliAnswer::out(0, vec![json!({"seats": rows}).to_string()]);
     }
     if views.is_empty() { return CliAnswer::out(0, vec!["fleet seat: no seats yet".into()]); }
-    let wide = views.iter().map(|v| v.seat.chars().count()).max().unwrap_or(0);
-    CliAnswer::out(0, views.iter().map(|v| format!("{:<wide$}  {:<13} {:<13} {}", v.seat, v.record.get("harness").and_then(Value::as_str).unwrap_or("-"), v.state, v.reason, wide = wide)).collect())
+    let wide = views.iter().map(|v| v.seat.chars().count()).max().unwrap_or(0).max(4);
+    let head = format!("{:<wide$}  {:<13} {:<13} {:<12} {:<18} {:<10}", "SEAT", "FAMILY", "MODEL", "PROGRAM", "WINDOW", "STATE", wide = wide);
+    let mut lines = vec![head];
+    for v in &views {
+        let w = crate::seatwords::five_words(&v.seat, &v.record);
+        lines.push(format!("{:<wide$}  {:<13} {:<13} {:<12} {:<18} {:<10} {}",
+            v.seat,
+            w["family"].as_str().unwrap_or("-"),
+            w["model"].as_str().unwrap_or("-"),
+            w["program"].as_str().unwrap_or("-"),
+            w["window"].as_str().unwrap_or("-"),
+            v.state,
+            v.reason,
+            wide = wide));
+    }
+    CliAnswer::out(0, lines)
 }
 
-/// Bare `fleet chat seats [--all] [--room R] [--json]` over `seats.list` (gen3 1db519f5, ba75d5f5).
 fn chat_seats(duty: &SeatsDuty, rest: &[String]) -> CliAnswer {
     if asks_help(rest) {
         return CliAnswer::refuse(2, CHAT_SEATS_USAGE.into());
@@ -341,8 +350,6 @@ fn chat_seats(duty: &SeatsDuty, rest: &[String]) -> CliAnswer {
     CliAnswer::out(0, lines)
 }
 
-/// `fleet seat where <seat> [--json]` (gen3 `verbs.py:599-660`, the record arm): the seat's record, its liveness and
-/// its state. A seat with no record is refused by name, as gen3 refuses it, rather than invented from a process.
 pub(super) fn seat_where(duty: &SeatsDuty, rest: &[String]) -> CliAnswer {
     let register = duty.register();
     let (words, flags) = match parse(rest, &["--json", "--owner"]) {
@@ -379,8 +386,6 @@ pub(super) fn seat_where(duty: &SeatsDuty, rest: &[String]) -> CliAnswer {
         }
         Err(err) => return CliAnswer::refuse(1, format!("fleet seat where: the register did not read: {err}")),
     };
-    // The one verdict `seat state` reads (gen3 verbs.py:626 `self.seats.verdict(seat)`; `seat list` reads its state word);
-    // `alive` is the program fact under it.
     let facts = named_seat_facts(duty, asked, &bound, &record);
     let alive = match facts.program.as_word() { Some(crate::state::RUNNING) => Some(true), Some(crate::state::NOT_RUNNING) => Some(false), _ => None };
     let crate::state::Verdict { state, reason, .. } = facts.classify();
@@ -389,7 +394,6 @@ pub(super) fn seat_where(duty: &SeatsDuty, rest: &[String]) -> CliAnswer {
         doc.insert("alive".into(), alive.map(Value::Bool).unwrap_or(Value::Null));
         doc.insert("state".into(), Value::from(state));
         doc.insert("state_reason".into(), Value::from(reason));
-        // The session's newest assistant model, else the record's (gen3 `seat_facts_publish` `model_of`; f359df1fc715).
         let settings_map = read_settings_map(&duty.global_dir).unwrap_or_default();
         let tail = settings_map.get("seats.transcript_tail_bytes").and_then(Value::as_u64).filter(|&n| n > 0).unwrap_or(65_536);
         doc.insert("session_model".into(), crate::facts::session_model(&record, tail).map(Value::String).unwrap_or(Value::Null));
@@ -408,8 +412,6 @@ pub(super) fn seat_where(duty: &SeatsDuty, rest: &[String]) -> CliAnswer {
     CliAnswer::out(0, vec![line])
 }
 
-/// `fleet seat catalog [--json]` (gen3 `verbs.py:1056-1075`): the families and harnesses the register actually holds,
-/// grouped by `family or harness or "unknown"`. A complete, pure read of the register.
 pub(super) fn catalog(register: &Register, rest: &[String]) -> CliAnswer {
     let (words, flags) = match parse(rest, &["--json"]) {
         Scan::Help => return CliAnswer::refuse(2, CATALOG_USAGE.into()),
@@ -443,8 +445,6 @@ pub(super) fn catalog(register: &Register, rest: &[String]) -> CliAnswer {
     CliAnswer::out(0, lines)
 }
 
-/// `fleet seat names [--check] [--json]` (gen3 `verbs.py` / `cli_seat.rs` `names`): every seat beside its
-/// canonical `<project>-<family>` name, read from its record (no account table).
 pub(super) fn seat_names(global_dir: &Path, register: &Register, rest: &[String]) -> CliAnswer {
     let (words, flags) = match parse(rest, &["--check", "--json"]) {
         Scan::Help => return CliAnswer::refuse(2, NAMES_USAGE.into()),

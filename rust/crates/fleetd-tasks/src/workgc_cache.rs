@@ -438,7 +438,8 @@ struct DirtyWitness {
 struct WorkGcCache {
     seq: u64,
     approx_bytes: usize,
-    dirty_disk: bool,
+    dirty_seq: u64,
+    saved_by_root: HashMap<PathBuf, u64>,
     loaded_paths: HashSet<PathBuf>,
     is_commit: HashMap<(PathBuf, String), CommitEntry>,
     on_trunk: HashMap<(PathBuf, String, String), (u64, bool)>,
@@ -514,6 +515,10 @@ impl WorkGcCache {
         self.seq
     }
 
+    fn mark_dirty(&mut self) {
+        self.dirty_seq = self.dirty_seq.wrapping_add(1).max(1);
+    }
+
     fn total_entries(&self) -> usize {
         self.is_commit.len()
             + self.on_trunk.len()
@@ -545,7 +550,7 @@ impl WorkGcCache {
         self.branches_held.retain(|_, (s, _)| *s > cutoff);
         self.dirty.retain(|_, e| e.seq > cutoff);
         self.recompute_bytes();
-        self.dirty_disk = true;
+        self.mark_dirty();
     }
 
     fn recompute_bytes(&mut self) {
@@ -723,10 +728,10 @@ impl WorkGcCache {
             });
         }
         self.recompute_bytes();
-        let was_dirty = self.dirty_disk;
+        let prev_dirty = self.dirty_seq;
         self.enforce_budget(kept_bytes);
-        if !was_dirty {
-            self.dirty_disk = false;
+        if prev_dirty == 0 {
+            self.dirty_seq = 0;
         }
     }
 }
@@ -775,13 +780,18 @@ pub(super) fn save_disk_cache(state_root: &Path, kept_bytes: usize) {
     if kept_bytes == 0 {
         return;
     }
+    let canon_root = fs::canonicalize(state_root).unwrap_or_else(|_| state_root.to_path_buf());
     let snapshot = {
         let mut cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
-        if !cache.dirty_disk {
+        if cache.dirty_seq == 0 || cache.saved_by_root.get(&canon_root) == Some(&cache.dirty_seq) {
             return;
         }
         cache.enforce_budget(kept_bytes);
-        cache.dirty_disk = false;
+        if cache.saved_by_root.len() >= 64 {
+            cache.saved_by_root.clear();
+        }
+        let seq = cache.dirty_seq;
+        cache.saved_by_root.insert(canon_root, seq);
         cache.to_disk()
     };
     let state_dir = cache_state_dir(state_root);
@@ -806,9 +816,18 @@ pub(super) fn lock_cache_for_test() -> std::sync::MutexGuard<'static, ()> {
 }
 
 #[cfg(test)]
-pub(super) fn clear_memory_cache_for_test() {
+pub(super) fn evict_root_for_test(root: &Path) {
+    let canon = fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+    let matches = |p: &Path| p.starts_with(root) || p.starts_with(&canon);
     let mut cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
-    *cache = WorkGcCache::default();
+    cache.loaded_paths.retain(|p| !matches(p));
+    cache.saved_by_root.retain(|p, _| !matches(p));
+    cache.is_commit.retain(|(p, _), _| !matches(p));
+    cache.on_trunk.retain(|(p, _, _), _| !matches(p));
+    cache.remotes_held.retain(|(p, _, _), _| !matches(p));
+    cache.branches_held.retain(|(p, _, _), _| !matches(p));
+    cache.dirty.retain(|p, _| !matches(p));
+    cache.recompute_bytes();
 }
 
 pub(super) fn cached_is_commit(
@@ -828,7 +847,7 @@ pub(super) fn cached_is_commit(
     };
     if entry.objects_fp != fp {
         cache.is_commit.remove(&key);
-        cache.dirty_disk = true;
+        cache.mark_dirty();
         return false;
     }
     let is_loose = entry.is_loose;
@@ -836,7 +855,7 @@ pub(super) fn cached_is_commit(
         let loose = common.join("objects").join(&oid[..2]).join(&oid[2..]);
         if !fs::symlink_metadata(&loose).is_ok_and(|m| m.is_file()) {
             cache.is_commit.remove(&key);
-            cache.dirty_disk = true;
+            cache.mark_dirty();
             return false;
         }
     }
@@ -870,7 +889,7 @@ pub(super) fn record_is_commits(
         if cache.is_commit.insert(key, CommitEntry { seq, objects_fp: fp, is_loose }).is_none() {
             cache.approx_bytes += added;
         }
-        cache.dirty_disk = true;
+        cache.mark_dirty();
     }
     cache.enforce_budget(kept_bytes);
 }
@@ -914,7 +933,7 @@ pub(super) fn record_on_trunk(
         if cache.on_trunk.insert(key, (seq, *val)).is_none() {
             cache.approx_bytes += added;
         }
-        cache.dirty_disk = true;
+        cache.mark_dirty();
     }
     cache.enforce_budget(kept_bytes);
 }
@@ -957,7 +976,7 @@ pub(super) fn record_remotes_held(
         if cache.remotes_held.insert(key, (seq, *val)).is_none() {
             cache.approx_bytes += added;
         }
-        cache.dirty_disk = true;
+        cache.mark_dirty();
     }
     cache.enforce_budget(kept_bytes);
 }
@@ -1000,7 +1019,7 @@ pub(super) fn record_branches_held(
         if cache.branches_held.insert(key, (seq, *val)).is_none() {
             cache.approx_bytes += added;
         }
-        cache.dirty_disk = true;
+        cache.mark_dirty();
     }
     cache.enforce_budget(kept_bytes);
 }
@@ -1149,7 +1168,7 @@ pub(super) fn is_dirty_cached(
     } else {
         if let Some(old) = cache.dirty.remove(&key) {
             cache.approx_bytes = cache.approx_bytes.saturating_sub(old.approx_bytes);
-            cache.dirty_disk = true;
+            cache.mark_dirty();
         }
         false
     }
@@ -1160,7 +1179,7 @@ pub(super) fn evict_dirty(room: &Path) {
     let mut cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(old) = cache.dirty.remove(&key) {
         cache.approx_bytes = cache.approx_bytes.saturating_sub(old.approx_bytes);
-        cache.dirty_disk = true;
+        cache.mark_dirty();
     }
 }
 
@@ -1271,7 +1290,7 @@ pub(super) fn record_dirty(
         cache.approx_bytes = cache.approx_bytes.saturating_sub(old.approx_bytes);
     }
     cache.approx_bytes += added;
-    cache.dirty_disk = true;
+    cache.mark_dirty();
     cache.enforce_budget(kept_bytes);
 }
 
@@ -1298,7 +1317,7 @@ mod tests {
 
     fn scratch(tag: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!(
-            "gen5-workgc-cache-unit-{tag}-{}-{}",
+            "current-workgc-cache-unit-{tag}-{}-{}",
             std::process::id(),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -1351,7 +1370,6 @@ mod tests {
             assert!(is_dirty_cached(wt, admin, &common, kept), "precondition: {} cached", wt.display());
         }
 
-        // Rewrite packed-refs without packing lane/loose (e.g. git tag + git pack-refs).
         git(&repo, &["tag", "v-bump"]);
         git(&repo, &["pack-refs"]);
         assert!(common.join("refs/heads/lane/loose").is_file(), "lane/loose must remain a loose ref");

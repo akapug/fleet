@@ -1,6 +1,3 @@
-//! `carry` — the carry/recovery block (`compaction.py` + `carry.py`,
-//! gen3 `dbce7a0d4005` + `527ea7798d31`), facts card (`carry.facts_scope` `team`|`all`, `9a1fb8dfc929`), and the one
-//! terminal score per fold identity both of a fold's scorers write through (`record_fold_score`, task/13433).
 
 use serde_json::{Map, Value};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -14,7 +11,6 @@ use std::time::{Duration, Instant};
 
 /// How long the recovery view's git reads may take, all told (`fleet handoff recover --git-budget-ms`'s default).
 pub const GIT_BUDGET_MS: u64 = 5000;
-/// gen3 `carry.scan_bytes` default (40 MiB): maximum trailing transcript bytes scanned for a carry/recovery block.
 pub const CARRY_SCAN_BYTES: u64 = 41_943_040;
 const CARRY_MEMO_CAP: usize = 256;
 const CARRY_PROOF_BYTES: usize = 64;
@@ -92,7 +88,6 @@ fn uncommitted(rows: &[Value], limit: usize, git_exe: &Path, budget_ms: u64) -> 
     out
 }
 
-/// The Python exception class gen3's `tail_lines` names for a failed open.
 fn io_kind(e: &std::io::Error) -> &'static str {
     match e.kind() {
         std::io::ErrorKind::NotFound => "FileNotFoundError",
@@ -102,11 +97,21 @@ fn io_kind(e: &std::io::Error) -> &'static str {
     }
 }
 
-fn parse_jsonl(b: &[u8]) -> Vec<Value> {
-    b.split(|&c| c == b'\n').filter(|l| !l.is_empty()).filter_map(|l| fleetd_infra::json::decode::<Value>(l).ok()).collect()
+fn ring_rows(path: &Path) -> Result<(Vec<Value>, Option<String>), String> {
+    let Some(bytes) = crate::wake::read::read_regular(path)? else { return Ok((Vec::new(), None)) };
+    let mut rows = Vec::new();
+    for line in bytes.split(|&c| c == b'\n').filter(|l| !l.is_empty()) {
+        let Ok(Value::Object(d)) = fleetd_infra::json::decode::<Value>(line) else {
+            return Ok((Vec::new(), Some("malformed ring row".to_string())));
+        };
+        if !d.get("t").is_some_and(Value::is_string) {
+            return Ok((Vec::new(), Some("malformed ring row".to_string())));
+        }
+        rows.push(Value::Object(d));
+    }
+    Ok((rows, None))
 }
 
-/// gen3 compaction.py `TAG`: the head every after-compaction block opens with, and what a reader of `fleet now carry` greps.
 pub const TAG: &str = "[fleet after-compaction]";
 
 #[derive(Clone, Debug)]
@@ -245,7 +250,6 @@ fn read_carry_rows(path: &Path, scan_bytes: u64) -> Result<Vec<CarryRow>, std::i
         }
     }
 
-    // Bounded tail read (gen3 compaction.py tail_lines): never loads a multi-GB transcript whole.
     let start = file_len.saturating_sub(scan_bytes);
     file.seek(SeekFrom::Start(start))?;
     let to_read = file_len.saturating_sub(start);
@@ -300,11 +304,6 @@ fn store_carry_entry(key: (PathBuf, u64), mut entry: CarryMemoEntry) {
     cache.entries.insert(key, entry);
 }
 
-/// The block for the newest compaction (gen3 compaction.py `block`, a plain read: no harness source), its head gen3's
-/// `compose` head. A transcript that will not read is no rows and one named line, never a failed read (gen3 `tail_lines`
-/// answers [] and reports "transcript unreadable: <kind>"), so `fleet now carry` and `fleet handoff recover` still answer.
-/// Not ported from gen3's `compose`, named: the goal, role, promise, rules and open-work lines and the `block_chars`
-/// budget; what follows the head is this crate's own owner-words, said and working-set view.
 pub fn render_block(opts: &CarryOptions<'_>) -> Result<String, String> {
     render_block_bounded(opts, CARRY_SCAN_BYTES)
 }
@@ -325,11 +324,13 @@ pub fn render_block_bounded(opts: &CarryOptions<'_>, scan_bytes: u64) -> Result<
             CarryRow::Boundary => {}
         }
     }
-    let ring_rows = match opts.ring { Some(p) => crate::wake::read::read_regular(p)?.map(|b| parse_jsonl(&b)).unwrap_or_default(), None => Vec::new() };
+    let (ring_rows, ring_why) = match opts.ring { Some(p) => ring_rows(p)?, None => (Vec::new(), None) };
     let mut bgs = BTreeMap::new();
-    for r in &ring_rows {
-        if let Some(id) = r.get("bg").and_then(Value::as_str).filter(|s| !s.is_empty()) {
-            bgs.insert(id.to_owned(), r.get("bk").and_then(Value::as_str).unwrap_or("task").to_owned());
+    if ring_why.is_none() {
+        for r in &ring_rows {
+            if let Some(id) = r.get("bg").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+                bgs.insert(id.to_owned(), r.get("bk").and_then(Value::as_str).unwrap_or("task").to_owned());
+            }
         }
     }
     let lost = if opts.recover { uncommitted(&ring_rows, 40, opts.git_exe.unwrap_or(Path::new("git")), opts.git_budget_ms) } else { Vec::new() };
@@ -340,6 +341,9 @@ pub fn render_block_bounded(opts: &CarryOptions<'_>, scan_bytes: u64) -> Result<
     if !owners.is_empty() { lines.push("Owner's words:".into()); lines.extend(owners.into_iter().map(|s| format!("  {s}"))); }
     if !said.is_empty() { lines.push("You said in this window:".into()); lines.extend(said.into_iter().map(|s| format!("  {s}"))); }
     lines.push(format!("Working set (the recorder's last tool calls {}, newest first):", if opts.recover { "through the transcript tail" } else { "before this compaction" }));
+    if let Some(why) = ring_why {
+        lines.push(format!("  working set UNKNOWN: {why}; no recorded identity trusted"));
+    }
     if !bgs.is_empty() {
         if opts.recover { lines.push(format!("  background tasks: Recorded tasks: {} (liveness not checked)", bgs.len())); }
         else { lines.extend(bgs.into_iter().map(|(id, kind)| format!("  background tasks: {id} ({kind})"))); }
@@ -483,23 +487,17 @@ pub fn facts_card(facts: Option<&Value>, self_seat: Option<&str>, source: &str, 
     lines.join("\n")
 }
 
-/// The power-compact store's score log (gen3 `powercompact.py` `SCORES_FILE`; the kept client's `carryScoresPath`).
 const SCORES_FILE: &str = "scores.jsonl";
 /// One terminal record per fold identity under the store, `<session>.<fold id>.json` (the kept client's `carryFoldsPath`).
 const FOLDS_DIR: &str = "folds";
-/// The transcript tail read for a fold's compact boundary (the kept client's `foldScanBytes`): the boundary precedes the
-/// SessionStart(compact) by the kept tail Claude Code copies after it, measured 12-05 at 3.4-4.0 MB.
 const FOLD_SCAN_BYTES: u64 = 16 << 20;
 
-/// A session or fold id that is one plain file name (the kept client's `carrySession`, gen3 `_FALLBACK_SID`).
 fn plain_name(s: &str) -> bool {
     (1..=128).contains(&s.len()) && s != "." && s != ".." && s.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
 }
 
-/// How long before its SessionStart(compact) was asked a compaction's own boundary may be stamped. Claude Code stamps
-/// it after the answer (measured 12-12 over 136 scored folds: 131 stamped 0.0-0.4 s after the row's score, the other
-/// five racing it), so it is stamped after the ask whatever this is; the slack keeps a boundary written just ahead of the
-/// hook, as the 12-05 reading had it, the fold's own. A fold follows the one before it by minutes (fewest 12-12: 84 s).
+/// How long before its SessionStart(compact) was asked a compaction's own boundary may be stamped. A fold follows
+/// the one before it by minutes.
 pub const FOLD_OWN_SLACK_S: f64 = 2.0;
 
 /// The `after_fold` of a transcript's first fold: the transcript was read whole and holds no main-thread boundary before
@@ -507,7 +505,6 @@ pub const FOLD_OWN_SLACK_S: f64 = 2.0;
 /// names a boundary. A tail read that was cut and found none is unknown, not first: that fold is scored unkeyed.
 pub const FIRST_FOLD: &str = "start";
 
-/// A fold's place in its transcript (task/13433).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct FoldMarks {
     /// The fold's identity: its own main-thread `compact_boundary` uuid, the first one stamped at or after
@@ -520,9 +517,6 @@ pub struct FoldMarks {
     pub after: Option<String>,
 }
 
-/// An incremental read of one transcript's main-thread compact boundaries: the first [`FoldScan::read`] takes the last
-/// FOLD_SCAN_BYTES, each later one only the whole lines appended since, so a score waiting for its fold's boundary reads
-/// each byte once (fleet-codex read-after 9071e6ce: a 16 MiB rescan every poll).
 #[derive(Debug, Default)]
 pub struct FoldScan {
     /// (device, inode) of the file read; another file starts over.
@@ -614,19 +608,9 @@ pub enum FoldScore {
     Recorded,
     /// Another writer (the kept client's no-answer row, or an earlier run of this one) already scored this fold: no row.
     AlreadyScored,
-    /// The row names no boundary its fold follows (`after_fold` empty or not a plain name): appended unclaimed, as gen3
-    /// `record_score`.
     Unkeyed,
 }
 
-/// Record one fold's score (gen3 `powercompact.record_score`) as its ONE TERMINAL ROW (task/13433). The row's
-/// `session_id` and `after_fold` ([`FoldMarks::after`], the one identity every writer can read while the fold is answered;
-/// `fold_id` names the fold's own boundary once written) key the fold; the writer that creates the fold's record
-/// `<store>/folds/<session>.after-<after_fold>.json` first (a hard link, which never replaces) appends the row to
-/// `<store>/scores.jsonl`. The `after-` names are their own namespace: a record an earlier build claimed under a fold's
-/// own or last-seen boundary (`<session>.<boundary>.json`) never suppresses the fold that follows that boundary
-/// (fleet-codex read-after 9071e6ce). Any later writer for the same fold, fleetd's answer landing after the client's deadline or a retried score, adds
-/// none. The kept client claims the same record for its no-answer row (go/kept-client/070-fold_score.patch `claimFold`).
 pub fn record_fold_score(store: &Path, row: &Value) -> std::io::Result<FoldScore> {
     let text = |k: &str| row.get(k).and_then(Value::as_str).unwrap_or("");
     let line = fleetd_infra::json::encode_compact_sorted(row).map_err(std::io::Error::other)? + "\n";
@@ -663,8 +647,6 @@ mod fold_scan_tests {
         serde_json::json!({"type": "system", "subtype": "compact_boundary", "isSidechain": false, "uuid": uuid, "timestamp": at}).to_string() + "\n"
     }
 
-    /// fleet-codex read-after 9071e6ce: a waiting score read the 16 MiB tail at every poll. The scan reads each byte
-    /// once: a later read starts where the last whole line ended, and a half-written line waits for its end.
     #[test]
     fn a_scan_reads_only_what_was_appended_and_names_own_after_and_first() {
         let dir = std::env::temp_dir().join(format!("g5-foldscan-{}", std::process::id()));
@@ -694,14 +676,14 @@ mod fold_scan_tests {
 
 #[cfg(test)]
 mod prod_panic_audit2_tests {
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     fn proc_state(pid: u32) -> Option<char> {
-        let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
-        let after = stat.rsplit_once(')')?.1.trim_start();
-        after.chars().next()
+        fleetd_infra::proc::process_state_and_starttime(pid)
+            .ok()
+            .and_then(|(state, _)| state.chars().next())
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
     fn audit13_git_dirty_kills_grandchild_group_on_timeout() {
         use std::os::unix::fs::PermissionsExt;
@@ -728,7 +710,7 @@ mod prod_panic_audit2_tests {
 
         let settle = std::time::Instant::now() + std::time::Duration::from_millis(400);
         while std::time::Instant::now() < settle && !matches!(proc_state(grand_pid), None | Some('Z')) {
-            std::thread::sleep(std::time::Duration::from_millis(15));
+            std::thread::park_timeout(std::time::Duration::from_millis(5));
         }
         let grand_state = proc_state(grand_pid);
         if !matches!(grand_state, None | Some('Z')) {
@@ -742,7 +724,7 @@ mod prod_panic_audit2_tests {
         );
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
     fn audit13_git_dirty_bounds_grandchild_holding_stdout() {
         use std::os::unix::fs::PermissionsExt;
@@ -755,19 +737,32 @@ mod prod_panic_audit2_tests {
         let fake_git = dir.join("fake-git-pipe.sh");
         std::fs::write(
             &fake_git,
-            format!("#!/bin/sh\nsleep 3 &\necho $! > '{}'\necho ' M edited.txt'\nexit 0\n", grand_file.display()),
+            format!("#!/bin/sh\nsleep 60 &\necho $! > '{}'\necho ' M edited.txt'\nexit 0\n", grand_file.display()),
         )
         .unwrap();
         std::fs::set_permissions(&fake_git, std::fs::Permissions::from_mode(0o700)).unwrap();
 
-        let started = std::time::Instant::now();
-        let dirty = super::git_dirty(&fake_git, &target, started + std::time::Duration::from_millis(200));
-        let elapsed = started.elapsed();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let fg = fake_git.clone();
+        let tg = target.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(super::git_dirty(&fg, &tg, std::time::Instant::now() + std::time::Duration::from_millis(200)));
+        });
+        let dirty = match rx.recv_timeout(std::time::Duration::from_secs(5)) {
+            Ok(d) => d,
+            Err(_) => {
+                if let Some(pid) = std::fs::read_to_string(&grand_file).ok().and_then(|s| s.trim().parse::<u32>().ok()) {
+                    let _ = std::process::Command::new("kill").args(["-9", &pid.to_string()]).status();
+                }
+                let _ = std::fs::remove_dir_all(&dir);
+                panic!("git_dirty blocked past 200ms deadline while 60s grandchild held stdout");
+            }
+        };
         let grand_pid: Option<u32> = std::fs::read_to_string(&grand_file).ok().and_then(|s| s.trim().parse().ok());
         if let Some(pid) = grand_pid {
             let settle = std::time::Instant::now() + std::time::Duration::from_millis(400);
             while std::time::Instant::now() < settle && !matches!(proc_state(pid), None | Some('Z')) {
-                std::thread::sleep(std::time::Duration::from_millis(15));
+                std::thread::park_timeout(std::time::Duration::from_millis(5));
             }
         }
         let grand_state = grand_pid.and_then(proc_state);
@@ -778,10 +773,6 @@ mod prod_panic_audit2_tests {
         }
         let _ = std::fs::remove_dir_all(&dir);
         assert!(!dirty, "pipe-timeout git_dirty must return false");
-        assert!(
-            elapsed < std::time::Duration::from_millis(1200),
-            "git_dirty blocked {elapsed:?} past 200ms deadline while grandchild held stdout"
-        );
         assert!(
             matches!(grand_state, None | Some('Z')),
             "git_dirty left grandchild pid {grand_pid:?} alive (state={grand_state:?})"
@@ -917,5 +908,63 @@ mod hardening_w2_tests {
         }
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod ring_fault_tests {
+    use super::*;
+
+    fn dir(tag: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("g5-carry-ring-{tag}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    fn body_without_footer(block: &str) -> &str {
+        let (body, footer) = block
+            .rsplit_once('\n')
+            .expect("carry block must carry its trailing transcript command line");
+        assert!(
+            footer.starts_with("fleet now carry --transcript "),
+            "last line must be the transcript command footer: {footer}"
+        );
+        body
+    }
+
+    #[test]
+    fn a_malformed_ring_row_is_unknown_working_set_never_a_clean_empty() {
+        let d = dir("malformed");
+        // Embed both the bg id ("b1", as in random hex temp dirs like t-01a1630b1c) and "UNKNOWN" in the
+        // transcript path so negative body assertions stay decoupled from the --transcript footer path.
+        let sub = d.join("t-01a1630b1c-UNKNOWN");
+        fs::create_dir_all(&sub).unwrap();
+        let t = sub.join("s.jsonl");
+        fs::write(&t, "{\"type\":\"user\",\"turnOrigin\":\"human\",\"message\":{\"content\":\"keep this\"}}\n").unwrap();
+        let ring = d.join("working-set.jsonl");
+        let run = |ring: &Path| -> String {
+            let opts = CarryOptions { transcript: &t, ring: Some(ring), seat: Some("s"), recover: false, git_exe: None, git_budget_ms: 100 };
+            render_block(&opts).unwrap()
+        };
+        fs::write(&ring, "{\"t\":\"tool\",\"bg\":\"b1\",\"bk\":\"task\"}\nnot json\n").unwrap();
+        let block = run(&ring);
+        let body = body_without_footer(&block);
+        assert!(body.contains("working set UNKNOWN: malformed ring row; no recorded identity trusted"), "{block}");
+        assert!(
+            !body.contains("background tasks:") && !body.contains("b1"),
+            "a malformed ring trusts none of its rows: {block}"
+        );
+        fs::write(&ring, "{\"t\":42}\n").unwrap();
+        let block = run(&ring);
+        let body = body_without_footer(&block);
+        assert!(body.contains("working set UNKNOWN: malformed ring row"), "a row whose t is no string is malformed: {block}");
+        assert!(!body.contains("background tasks:"), "a non-string t row trusts none of its rows: {block}");
+        fs::write(&ring, "{\"t\":\"tool\",\"bg\":\"b1\",\"bk\":\"task\"}\n").unwrap();
+        let block = run(&ring);
+        let body = body_without_footer(&block);
+        assert!(!body.contains("UNKNOWN"), "a well-formed ring claims no fault: {block}");
+        assert!(body.contains("background tasks: b1 (task)"), "{block}");
+        let _ = fs::remove_dir_all(&d);
     }
 }

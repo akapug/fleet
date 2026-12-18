@@ -1,14 +1,3 @@
-//! Duty 4's git, as the resident land service asks it (DECISIONS 12-03 12:35pm PT: one resident land service, no process
-//! tree per land; Working rules: git through a library or one long-lived helper, never a fork per question).
-//!
-//! gen5 carries no git library, so each repository the service touches gets two long-lived helpers, started on its first
-//! question and kept until the service lets the repository go: `git cat-file --batch-command` answers every revision and
-//! object read (a revision's object id, a commit's tree, parents and committer time; ancestry is walked over those parents
-//! in this process), and `git merge-tree --write-tree --stdin -z --no-messages` answers every prospective merge. What
-//! crosses a boundary runs once, as one bounded call (`run`): the caller's worktree status, the merge written into the
-//! caller's lane, the fetch of a moved trunk, and the push to the destination, which carries the repository's pre-push
-//! hook (the gate). gen3's lander forked git for each question (rev-parse, merge-base, rev-list, merge-tree, config, ...),
-//! about 40 processes for one dry run (DECISIONS 12-03 SPAWN COST IS A GATE: 314 processes in 6 s during push rungs).
 
 use std::cell::RefCell;
 use std::collections::{BinaryHeap, HashSet};
@@ -47,8 +36,6 @@ pub(crate) fn with_env<T>(env: &Arc<[(String, String)]>, f: impl FnOnce() -> T) 
     f()
 }
 
-/// The repository selection a call must not inherit from the resident's environment (gen3 land/reads.py SELECTION_ENV):
-/// every call names its repository by its working directory.
 pub(crate) const SELECTION_ENV: [&str; 8] = [
     "GIT_DIR",
     "GIT_WORK_TREE",
@@ -95,14 +82,11 @@ impl Ran {
         self.code == 0
     }
 
-    /// gen3 land/reads.py said: every stderr line, else stdout's, each stripped and joined by " | ", else that it printed
-    /// nothing; cut at `limit` characters.
     pub fn said(&self, limit: usize) -> String {
         said(self.code, &self.out, &self.err, limit)
     }
 }
 
-/// gen3 land/reads.py said over one call's code and output.
 pub fn said(code: i32, out: &str, err: &str, limit: usize) -> String {
     let lines = |text: &str| -> Vec<String> {
         text.lines().map(py_strip).filter(|l| !l.is_empty()).map(str::to_owned).collect()
@@ -122,7 +106,6 @@ pub fn said(code: i32, out: &str, err: &str, limit: usize) -> String {
     }
 }
 
-/// Python's str.strip(): whitespace only, so a NUL is kept as gen3 keeps it.
 pub fn py_strip(s: &str) -> &str {
     s.trim_matches(|c: char| c.is_whitespace() || ('\u{1c}'..='\u{1f}').contains(&c))
 }
@@ -146,9 +129,6 @@ pub fn run_bytes(dir: &Path, args: &[&str], bound: Duration, env: &[(&str, &str)
     bounded(cmd, "git", bound, input)
 }
 
-/// One child the land runs and reads whole (git, or the fab client of a land's own job), ended at `bound`: (exit code,
-/// stdout, stderr); -1 when `what` did not run or ran past its bound, which stderr then says (gen3's subprocess.run with
-/// timeout=).
 pub fn bounded(mut cmd: Command, what: &str, bound: Duration, input: Option<&[u8]>) -> (i32, Vec<u8>, String) {
     match fleetd_infra::child::bounded(&mut cmd, input, bound) {
         Err(e) => (-1, Vec::new(), format!("{what} did not run: {e}")),
@@ -181,12 +161,6 @@ pub struct Pushed {
     pub expired: Option<Expired>,
 }
 
-/// The push, with gen3's two clocks (land/lander.py _push, fleet/687): until a line for which `running` holds (the hook's
-/// gate job has a node), only the `queue` allowance runs, never tighter than `wall`; from that line, the push's own
-/// `wall`. A rung job fabd re-places mid-run (a `PUSH-REPLACED` line, gen3 pushtests.REPLACED, once the wall started) gets
-/// a fresh wall from its new RUNNING line (gen3 8bbbad8e4c6b). The push runs in its own process group, which an expired
-/// clock kills whole, hook and gate client included.
-/// `env` adds variables for the push alone: the land's mark its hook reads (gen3 FAB_PUSH_IS_LAND) and the seat it names.
 pub fn push(
     dir: &Path,
     args: &[&str],
@@ -205,8 +179,6 @@ pub fn push(
         Err(e) => return failed(format!("git push did not run: {e}")),
     };
     let mut cmd = command(dir, args);
-    // gen3 land/lander.py _push pops the train hold's stamp before it may set its own (8bbbad8e4c6b): an inherited
-    // FAB_PUSH_HOLD_END_NS never reaches the hook; `env` re-adds it only when this push carries one.
     cmd.env_remove(super::pushtests::HOLD_END_ENV).envs(env.iter().copied()).stdin(Stdio::null()).stdout(writer).stderr(second).process_group(0);
     let spawned = cmd.spawn();
     // The command holds this process's copies of the pipe's write end: drop them, so the stream ends when git's do.
@@ -234,8 +206,6 @@ pub fn push(
     });
     let mut deadline = Instant::now() + queue.max(wall);
     let mut placed = false;
-    // gen3 8bbbad8e4c6b: a rung job fabd re-places mid-run (a PUSH-REPLACED line once the wall started) restarts the
-    // push's own wall at its new RUNNING line, so a job re-placed late is not cut at the first RUNNING's deadline.
     let mut replaced = false;
     let mut lines = Vec::new();
     let clock = |placed: bool| if placed { Expired::Wall } else { Expired::Queue };
@@ -594,12 +564,10 @@ impl Repo {
     }
 }
 
-/// A commit id cut to the twelve characters gen3 prints.
 pub fn short(oid: &str) -> &str {
     &oid[..oid.char_indices().nth(12).map_or(oid.len(), |(i, _)| i)]
 }
 
-/// gen3 `land/pushhook/git.py::shallow_cut`: None for a full checkout, else count & first commit in `.git/shallow`.
 pub fn shallow_cut(dir: &Path, bound: Duration) -> Option<String> {
     let check = run(dir, &["rev-parse", "--is-shallow-repository"], bound, &[]);
     if !check.ok() || py_strip(&check.out) != "true" {

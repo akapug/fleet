@@ -1,7 +1,3 @@
-//! The one JSON POST door over plain http/1.0, shared by the notary's LAN embedder and the pre-read council:
-//! a single request, never a redirect followed (gen3 preread.post's `_NoRedirect`: a 3xx is an answer this door
-//! refuses, so a bearer header can never be re-sent to a host the config did not name). Only `http://` URLs are
-//! read — a credentialed call never leaves for https by accident of scheme.
 
 use crate::time::Deadline;
 use std::io::{self, ErrorKind, Read, Write};
@@ -137,13 +133,22 @@ fn socket_error(e: io::Error) -> io::Error {
 mod tests {
     use super::*;
 
+    fn read_retrying(stream: &mut std::net::TcpStream, buf: &mut [u8]) -> io::Result<usize> {
+        loop {
+            match stream.read(buf) {
+                Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                other => return other,
+            }
+        }
+    }
+
     fn closing_reply(reply: &'static [u8]) -> io::Result<Vec<u8>> {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
         let server = std::thread::spawn(move || {
             let (mut stream, _) = listener.accept().unwrap();
             stream.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
-            assert!(stream.read(&mut [0; 1024]).unwrap() > 0);
+            assert!(read_retrying(&mut stream, &mut [0; 1024]).unwrap() > 0);
             stream.write_all(reply).unwrap();
         });
         let result = post(&format!("http://{addr}/"), "{}", &[], Duration::from_secs(1));
@@ -179,7 +184,7 @@ mod tests {
         let server = std::thread::spawn(move || {
             let (mut stream, _) = listener.accept().unwrap();
             stream.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
-            assert!(stream.read(&mut [0; 1024]).unwrap() > 0);
+            assert!(read_retrying(&mut stream, &mut [0; 1024]).unwrap() > 0);
             stream.write_all(b"HTTP/1.0 200 OK\r\nContent-Length: 2\r\n\r").unwrap();
             stream.write_all(b"\n{}").unwrap();
             wait.recv_timeout(Duration::from_secs(3)).unwrap();
@@ -198,7 +203,7 @@ mod tests {
             let (mut stream, _) = listener.accept().unwrap();
             stream.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
             let mut buf = [0; 1024];
-            assert!(stream.read(&mut buf).unwrap() > 0);
+            assert!(read_retrying(&mut stream, &mut buf).unwrap() > 0);
             stream.write_all(b"HTTP/1.0 200 OK\r\nContent-Length: 12\r\n\r\n").unwrap();
             for byte in b"{          }" {
                 std::thread::sleep(Duration::from_millis(50));

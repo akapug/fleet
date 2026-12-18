@@ -1,14 +1,3 @@
-//! `fleet claude-changes [--json|--page]` (duty 1): `fleetd/claudewrites.py` (`serve`, `rows`, `render`, `scan`,
-//! `undeclared`, and `--page`), ported from gen3's Rust arm (fleet-rebuild a760f49072
-//! rust/crates/fleetd-bin/src/cli_claude_changes.rs, task/13229) onto gen5's seams: settings through duty 11's fold, Claude's
-//! JSON through `fleetd_infra::pyjson`, the shipped page compiled in from this tree's docs/ (it was the release root's file
-//! in gen3), so the page and the verb ship as one artifact.
-//!
-//! The writer rows are gen3's: they name gen3's Python writer sites, which is what a home on this machine holds today. The
-//! writer census scans `<release root>/fleetd/` for Python writers as gen3's did; a release with no such tree (gen5 ships no
-//! Python) or a front that knows no release root is said under `coverage.skipped` and the INCOMPLETE line, never read as
-//! a clean census.
-//!
 //! What it ports natively:
 //! - help (`-h`, `--help`, including alongside `--json` or `--page`) as `USAGE`;
 //! - `argv.guard_tail`'s refusals of unknown flags (with near-miss suggestion) and unexpected positionals;
@@ -57,7 +46,6 @@ const CLAUDE_HOMES: &[&str] = &[
     "claude-profiles",
     "fleet-claude-home",
 ];
-/// The process's own streams, whose `.write(...)` the census does not count (fleetd/claudewrites.py `_STREAMS`).
 const STREAMS: &[&str] = &["sys.stderr.", "sys.stdout."];
 
 const WRITE_CALL_NAMES: &[&str] = &[
@@ -310,7 +298,6 @@ const CLAUDE_SETTINGS_FILE: &str = "settings.json";
 const FAB_SETTINGS_FILE: &str = "settings.json";
 
 fn settings_doc(cdir: &str) -> Option<Py> {
-    // fail-open-allow: gen3 claudewrites.py: an unreadable settings.json is the row UNKNOWN, never a refusal
     let text = fs::read_to_string(Path::new(cdir).join(CLAUDE_SETTINGS_FILE)).ok()?;
     let doc = pyjson::loads(if text.is_empty() { "{}" } else { &text })?;
     matches!(doc, Py::Object(_)).then_some(doc)
@@ -400,6 +387,21 @@ fn read_subagent_cache_ttl(cdir: &str, ctx: &Ctx<'_>) -> (String, String) {
     (shown, if matched { "observed match" } else { "observed different" }.into())
 }
 
+fn read_account_question(cdir: &str, ctx: &Ctx<'_>) -> (String, String) {
+    let Some(doc) = settings_doc(cdir) else { return ("UNKNOWN".into(), "UNKNOWN".into()) };
+    let held = match doc.get("env") {
+        Some(env @ Py::Object(_)) => env.get(fleetd_seats::harnesskeys::ACCOUNT_DIALOG_OFF).filter(|v| !matches!(v, Py::Null)),
+        _ => None,
+    };
+    let shown = held.map_or_else(|| "absent".to_string(), |v| if v.as_str() == Some("1") { "on".into() } else { scalar_text(v) });
+    let matched = match fleetd_seats::duty::account_question_off(ctx.fleet_global, ctx.state_root, Path::new(cdir)) {
+        Err(_) => return (shown, "UNKNOWN".into()),
+        Ok(None) => return (shown, "nothing to check".into()),
+        Ok(Some(off)) => if off { held.and_then(Py::as_str) == Some("1") } else { held.is_none() },
+    };
+    (shown, if matched { "observed match" } else { "observed different" }.into())
+}
+
 fn read_code_mode(cdir: &str, ctx: &Ctx<'_>) -> (String, String) {
     let Some(doc) = settings_doc(cdir) else { return ("UNKNOWN".into(), "UNKNOWN".into()) };
     let held = match doc.get("env") {
@@ -425,7 +427,6 @@ fn read_code_mode(cdir: &str, ctx: &Ctx<'_>) -> (String, String) {
         let seats_dir = ctx.state_root.join("seats");
         for seat in seats {
             let p = seats_dir.join(format!("{seat}.json"));
-            // fail-open-allow: gen3 claudewrites.py: a seat record that does not read names no home
             let Ok(text) = fs::read_to_string(&p) else { continue };
             let Some(rec) = pyjson::loads(&text) else { continue };
             let Some(ch) = rec.get("config_home").and_then(Py::as_str).filter(|s| !s.is_empty()) else { continue };
@@ -478,7 +479,6 @@ fn resolve_skills_hub(ctx: &Ctx<'_>) -> Option<PathBuf> {
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from(&ctx.user_home).join(".fab"));
     let authored = fab_dir.join("_global").join(FAB_SETTINGS_FILE);
-    // fail-open-allow: gen3 claudewrites.py: an unreadable fab settings file leaves the skills hub unresolved (comparison unknown)
     let text = fs::read_to_string(&authored).ok()?;
     let doc = pyjson::loads(&text)?;
     let canonical = doc.get("host")?.get("skills_canonical")?.as_str()?;
@@ -489,7 +489,6 @@ fn resolve_skills_hub(ctx: &Ctx<'_>) -> Option<PathBuf> {
 }
 
 fn skill_description(path: &Path) -> Option<String> {
-    // fail-open-allow: gen3 claudewrites.py: an unreadable SKILL.md has no description
     let text = fs::read_to_string(path).ok()?;
     let text = text.strip_prefix('\u{feff}').unwrap_or(&text);
     let rest = text.strip_prefix("---")?.trim_start_matches([' ', '\t']);
@@ -607,7 +606,6 @@ fn read_retention(cdir: &str, ctx: &Ctx<'_>) -> (String, String) {
 
 fn known_fleet_events(release_root: &Path) -> HashSet<String> {
     let mut out = HashSet::new();
-    // fail-open-allow: gen3 claudewrites.py: an unreadable routes.json names no fleet event
     let Ok(text) = fs::read_to_string(release_root.join("routes.json")) else { return out };
     let Some(doc) = pyjson::loads(&text) else { return out };
     if let Some(Py::Object(hooks)) = doc.get("hooks") {
@@ -736,7 +734,6 @@ fn read_skills_link(cdir: &str, ctx: &Ctx<'_>) -> (String, String) {
 }
 
 fn read_guide(cdir: &str, _ctx: &Ctx<'_>) -> (String, String) {
-    // fail-open-allow: gen3 claudewrites.py: an unreadable file reads as one with no guide
     let holds = |rel: &str| fs::read_to_string(Path::new(cdir).join(rel)).is_ok_and(|text| text.contains(GUIDE_BEGIN_PREFIX));
     if holds(CLAUDE_GUIDE) {
         ("fleet's own file".into(), "observed match".into())
@@ -760,7 +757,6 @@ fn read_agents(cdir: &str, _ctx: &Ctx<'_>) -> (String, String) {
     names.sort();
     let mut fleet = 0usize;
     for name in &names {
-        // fail-open-allow: gen3 claudewrites.py: an unreadable recipe is not counted fleet-managed
         if let Ok(text) = fs::read_to_string(where_dir.join(name)) {
             let head: String = text.chars().take(4096).collect();
             if head.contains(ROLE_MARKER) {
@@ -801,7 +797,6 @@ fn read_flags(ctx: &Ctx<'_>) -> (String, String) {
     }
     let mut on = 0usize;
     for real in &covered {
-        // fail-open-allow: gen3 claudewrites.py: an unreadable .claude.json is not counted
         let Ok(text) = fs::read_to_string(Path::new(real).join(".claude.json")) else { continue };
         let Some(doc) = pyjson::loads(if text.is_empty() { "{}" } else { &text }) else { continue };
         if let Some(features @ Py::Object(_)) = doc.get("cachedGrowthBookFeatures") {
@@ -844,12 +839,10 @@ fn read_permission(ctx: &Ctx<'_>) -> (String, String) {
 fn read_shim(ctx: &Ctx<'_>) -> (String, String) {
     let installed = PathBuf::from(&ctx.user_home).join(".local/bin/claude");
     let source = ctx.release_root.join("fleetd/seats/claude_shim.sh");
-    // fail-open-allow: gen3 claudewrites.py: no readable installed claude is not installed
     let Ok(got) = fs::read(&installed) else {
         return ("not installed".into(), "observed different".into());
     };
     let inst_str = installed.to_string_lossy().into_owned();
-    // fail-open-allow: gen3 claudewrites.py: an unreadable shim source makes the comparison UNKNOWN
     let Ok(want) = fs::read(&source) else {
         return (inst_str, "UNKNOWN".into());
     };
@@ -907,6 +900,15 @@ const WRITERS: &[WriterDef] = &[
         setting: Some("seatconfig.subagent_prompt_cache_ttl"),
         why: "Subagent requests get the one-hour prompt cache a subscription's main conversation has, so a subagent waiting past five minutes does not rewrite its whole context.",
         reader: ReaderKind::PerHome(read_subagent_cache_ttl),
+    },
+    WriterDef {
+        site: "seat-config:account-question",
+        key: "CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG",
+        file: "settings.json env",
+        homes: Some("seatconfig.claude_homes"),
+        setting: Some("autoswitch.account_copy_auto_send"),
+        why: "On a shared account's home a seat goes on after an account switch without Claude Code's question; a project's own account keeps it.",
+        reader: ReaderKind::PerHome(read_account_question),
     },
     WriterDef {
         site: "seat-config:code-mode",
@@ -1296,7 +1298,6 @@ fn scan_fleetd(root: &Path) -> (Vec<String>, Vec<(String, String)>) {
         files.sort_by(|a, b| a.0.cmp(&b.0));
         for (_, path) in files {
             let rel = path.strip_prefix(root).unwrap_or(&path).to_string_lossy().into_owned();
-            // fail-open-allow: gen3 claudewrites.py scan: an unreadable module is listed under coverage.skipped
             let raw = match fs::read(&path) {
                 Ok(b) => b,
                 Err(e) => {
@@ -1440,9 +1441,6 @@ fn render_json(rows: &[ChangeRow], undeclared: &[String], skipped: &[(String, St
     vec![pyjson::dumps_indented_utf8(&doc, 1)]
 }
 
-/// `claudewrites.serve`: argv law, `--page` (it wins over `--json`, as gen3's does), bare, and `--json`. `global` is the
-/// fleet's `_global` dir, `release_root` the release the front runs from (None: the writer census and the release-held
-/// readers say they could not look).
 pub fn serve(global: &Path, state_root: &Path, release_root: Option<&Path>, args: &[String]) -> Answer {
     if let Some((rc, said)) = fleetd_infra::argv::guard_tail("fleet claude-changes", args, &["--json", "--page"], &[], USAGE) {
         let said: Vec<String> = said.split('\n').map(String::from).collect();

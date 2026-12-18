@@ -1,5 +1,3 @@
-// fleetd/hooks/rungs/drain_note.py as a hosted rule: a note at the TaskStop of a working builder with uncommitted work.
-//
 // Ported by hand, line for line: the setting, the task id of the stop, the ledger row it names, the dirty read, and
 // `note_text` with `laneledger._short`. The ledger is the world: `lane.rows` is `laneledger.current().rows(payload)`
 // (null when no ledger is bound) and `lane.dirty` is its `dirty_of(row)`. The rule never refuses.

@@ -1,8 +1,3 @@
-//! Duty 14's served `secrets` and `notify` words: the `cli.run` door onto [`crate::secrets_cli`] and
-//! [`crate::notify_cli`] (gen3 fleetd/seats/ops.py `secrets_verb` :1203, `notify_verb` :608). The
-//! front composes it (fleetd-front `duties_at`); its verbs come from duty 14's map rows in `ledger/duty14.jsonl`. A verb's
-//! capability gates are the verb's own, checked before any effect; this door adds the one gen3 adds: an unauthenticated
-//! call is refused.
 use crate::{notify_cli, secrets_cli, Duty14Context};
 use fleetd_infra::duty::{Call, Duty, Refusal, WORDS_OP, Writes};
 use serde_json::{Map, Value};
@@ -11,8 +6,6 @@ use std::path::{Path, PathBuf};
 /// The words this duty answers.
 pub const VERBS: [&str; 2] = ["secrets", "notify"];
 
-/// gen3's write classifier for these verbs (fleetd/seats/ops.py:40-58 `WRITES`, `APPLIED`): the read-only door refuses
-/// these, and the front serialises them as writes.
 const WRITES: [(&str, &str); 7] = [
     ("notify", "push"),
     ("secrets", "put"),
@@ -23,12 +16,9 @@ const WRITES: [(&str, &str); 7] = [
     ("secrets", "admin-grant"),
 ];
 
-/// The words that read the caller's environment: gen3 hands `ctx.peer_env` to `notify` (ops.py:617,
-/// notifypush.py:147-156 `transport_env`); `secrets_verb` (ops.py:1203) reads none.
 const CALLER_ENV_VERBS: [&str; 1] = ["notify"];
 
 /// The caller-environment names duty 14 reads, and no other: what the front may hand it from the peer.
-/// - the ntfy topic: gen3 fleetd/ownernotify.py:29 `TOPIC_ENVS`, which notifypush.py:61 `TOPIC_NAMES` reuses.
 ///
 /// The same names as notify_cli's `TOPIC_ENVS` (held by a test).
 pub const CALLER_ENV: [&str; 2] = [
@@ -56,8 +46,6 @@ impl SecretsNotify {
     }
 }
 
-/// Whether a `cli.run` request is one of gen3's writing spellings (gen3 fleetd/seats/ops.py `writes`: help and
-/// `--dry-run` before `--` never write).
 fn words_write(request: &Map<String, Value>) -> bool {
     let words = fleetd_infra::duty::words(request).unwrap_or_default();
     let (Some(verb), Some(child)) = (words.first(), words.get(1)) else {
@@ -104,8 +92,6 @@ impl Duty for SecretsNotify {
             .with_caller(call.caller.cloned())
             .with_stdin(call.stdin().unwrap_or(""));
         ctx.cwd = call.request.get("cwd").and_then(Value::as_str).map(PathBuf::from);
-        // The caller's environment, when the front read it from the peer (gen3 `ctx.peer_env`); never a client field
-        // the front did not set (cli.run's route names no `env`). The front keeps only [`CALLER_ENV`].
         let env = call.request.get("env").and_then(Value::as_object);
         if let Some(env) = env {
             ctx.env = env

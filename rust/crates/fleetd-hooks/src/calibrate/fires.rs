@@ -1,6 +1,3 @@
-//! Fire census (`fires-v1`, gen3 `fleetd/calibrate.py:1969-2594`):
-//! joins inject-ledger, per-seat whisper fire logs, and relevance-ledger into unsealed
-//! interval records with explicit coverage and gap accounting.
 
 use super::{append_jsonl, epoch_iso, jbool, jstr, ju64, now_epoch_f64, sha256_hex, strict_iso_epoch, Cfg};
 use fleetd_infra::fs::open_no_follow;
@@ -37,11 +34,11 @@ struct ScoreLedger { turns: HashMap<String, Vec<(i64, Value)>>, state: String, m
 pub(crate) struct FireSources { ledger: FireLedger, logs: FireLogs, scores: ScoreLedger }
 struct JoinedLogs { matched: HashMap<usize, String>, lost: HashMap<String, Vec<i64>>, ambiguous: HashMap<String, Vec<i64>> }
 
-/// Each whole line of one ledger generation, through one bounded window (`fleetd_infra::lines`), never the file in one
-/// buffer (12-07: the inject ledger and its `.1`, 9 MB, were each read whole and copied line by line): `each(index, line)`
-/// in file order, a line past the bound as [`OVER_LONG`] so every reader counts it malformed. -> whether a partial last
-/// line was left (a whole read's non-empty tail) and the generation's state; `each` is handed its mtime + 1. A read that fails midway is
-/// "unreadable", as a whole read's was, after the lines before the fault were handed over.
+/// Each whole line of one ledger generation, through one bounded window (`fleetd_infra::lines`), never the file in
+/// one buffer: `each(index, line)` in file order, a line past the bound as [`OVER_LONG`] so every reader counts it
+/// malformed. -> whether a partial last line was left (a whole read's non-empty tail) and the generation's state;
+/// `each` is handed its mtime + 1. A read that fails midway is "unreadable", as a whole read's was, after the lines
+/// before the fault were handed over.
 fn gen_each(path: &Path, mut each: impl FnMut(usize, &[u8], Option<i64>)) -> (bool, &'static str) {
     let mut opts = OpenOptions::new();
     opts.read(true);
@@ -90,7 +87,7 @@ fn ledger_row(raw: &[u8]) -> Option<(Value, String, Option<String>)> {
         if mo.len() != 2 || mo.get("protocol").and_then(Value::as_i64) != Some(1) { return None; }
         let att = mo.get("attempt").and_then(Value::as_str)?;
         if !is_lower_hex(att) { return None; }
-        writer = match att.len() { 16 => Some(FLEETD_WRITER), 32 => Some("gen1"), _ => return None };
+        writer = match att.len() { 16 => Some(FLEETD_WRITER), 32 => Some("early"), _ => return None };
         attempt = Some(att.to_string());
     }
     if obj.get("writer").and_then(Value::as_str) == Some(FLEETD_WRITER) { writer = Some(FLEETD_WRITER); }
@@ -161,8 +158,8 @@ fn pending_attempts(cfg: &Cfg, path: &Path, committed: &HashSet<String>) -> Vec<
 fn read_fire_ledger(cfg: &Cfg, path: &Path) -> FireLedger {
     let (mut rows, mut seen, mut states, mut duplicates) = (Vec::new(), HashMap::<String, (String, Value)>::new(), Vec::new(), 0usize);
     let (mut malformed, mut conflicts, mut conflicting) = (Vec::new(), Vec::new(), Vec::new());
-    let gen1 = PathBuf::from(format!("{}.1", path.display()));
-    for gen in [&gen1, path] {
+    let early = PathBuf::from(format!("{}.1", path.display()));
+    for gen in [&early, path] {
         let (tail, state) = gen_each(gen, |index, raw, mtime| {
             if index < 2 && raw.starts_with(LEDGER_HEAD) { return; }
             let Some((row, writer, attempt)) = ledger_row(raw) else { malformed.push((None, mtime)); return; };
@@ -259,8 +256,8 @@ fn score_ok(row: &Value) -> bool {
 
 fn read_scores(path: &Path) -> ScoreLedger {
     let (mut turns, mut states, mut malformed, mut oldest) = (HashMap::<String, Vec<(i64, Value)>>::new(), Vec::new(), Vec::new(), None::<i64>);
-    let gen1 = PathBuf::from(format!("{}.1", path.display()));
-    for gen in [&gen1, path] {
+    let early = PathBuf::from(format!("{}.1", path.display()));
+    for gen in [&early, path] {
         let (tail, state) = gen_each(gen, |_, raw, mtime| {
             if raw.iter().all(u8::is_ascii_whitespace) { return; }
             let parsed: Option<Value> = std::str::from_utf8(raw).ok().and_then(|s| serde_json::from_str(s).ok());
@@ -721,8 +718,6 @@ pub(crate) fn fires_cli(cfg: &Cfg, hours: Option<f64>, compare: Option<&(String,
 
 #[cfg(test)]
 mod ledger_stream_tooth {
-    //! The 12-07 memory tooth: this reader over a 64 MiB ledger whose answer is small holds at most a quarter of the file
-    //! at once (the thread's heap high water, crate::teeth::PeakCounting); read whole, it held the file and more.
     use super::*;
     use crate::teeth::{peak, tooth_ledger, TOOTH_PEAK_MAX};
 

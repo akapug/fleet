@@ -1,6 +1,3 @@
-//! What the receipts say of each red the module job showed (gen3 pushtests.py `judge`, at gen5's test-id grain: libtest
-//! names, the audit's checks, or a unit red as itself). The keeper's red list, inferred answers, pending flakes and the
-//! item rule are gen3's too and not ported here (pushtests.rs names them).
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -14,7 +11,6 @@ pub struct Receipt {
 }
 
 impl Receipt {
-    /// gen3 _reds: the test ids an executed receipt holds red.
     pub fn reds(&self) -> &BTreeSet<String> {
         &self.failed
     }
@@ -30,7 +26,6 @@ pub struct Answer {
 
 pub type Answers = BTreeMap<String, Answer>;
 
-/// gen3 judge's answer.
 #[derive(Debug, Default)]
 pub struct Verdict {
     /// {test: unit}: green alone on the tip with a test passed.
@@ -64,12 +59,6 @@ pub fn of_unit(test: &str, unit: &str) -> bool {
     test == unit || test.strip_prefix(unit).is_some_and(|rest| rest.starts_with("::"))
 }
 
-/// gen3 judge over gen5's receipts. A red unit whose target neither the tip nor main's tip holds (`absent` and
-/// `absent_tip`: a repository with no checks/run) is UNPROVEN before any answer is read. A red unit is a flake when an
-/// alone run on the tip executed with no red and at least one test passed; otherwise each test red alone on the tip is
-/// CAUSED when main's tip ran it green, has no such test, or lacks the unit's target (`absent`: new on the tip, or
-/// deleted from it while main's tip holds it reads through main's own run), and INHERITED when it is red there too. A
-/// unit with no answer is `unread`; an answer that did not execute is `unanswered`.
 pub fn judge(rows: &BTreeMap<String, Receipt>, answers: &Answers, absent: &BTreeSet<String>, absent_tip: &BTreeSet<String>) -> Verdict {
     let mut out = Verdict::default();
     for (unit, row) in rows {
@@ -139,7 +128,6 @@ mod tests {
         Receipt { executed: true, passed, skipped: 0, failed: ids.iter().map(|s| (*s).to_owned()).collect() }
     }
 
-    /// gen3 judge: CAUSED when main ran it green or lacks it, INHERITED when red there too, a flake when it passed alone.
     #[test]
     fn a_red_is_caused_only_when_mains_tip_runs_it_green_or_lacks_it() {
         let rows: BTreeMap<String, Receipt> =

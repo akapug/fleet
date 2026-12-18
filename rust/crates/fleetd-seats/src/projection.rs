@@ -14,11 +14,8 @@ use crate::recipe::{Settings, Start, CLAUDE_NATIVE, CLAUDE_PROXY};
 use serde_json::{Map, Value};
 use std::path::{Path, PathBuf};
 
-/// The private folder under the fleet global dir each seat's projection is published in, `<this>/<seat>/` (gen3
-/// `mcp.py` `Projection.prepare`); the sandbox binds the same folder read-only (`recipe::try_build_bwrap_argv`).
 pub const LAUNCHES_DIR: &str = ".state/mcp-launches";
 
-/// Per-seat claude.ai connector grants, `<seat>=<account email>` words (gen3 `mcp.py` `CONNECTOR_KEY`).
 pub const CONNECTOR_KEY: &str = "mcp.connector_seats";
 
 /// What the projection decided: the start it hands back, and the derivation a surface may print.
@@ -43,11 +40,6 @@ fn setting_words(settings: &dyn Settings, key: &str) -> Vec<String> {
     }
 }
 
-/// `read_key(path, limit)` (`mcp.py:68-84`): the seat's header key. A MISSING file is `Ok(None)` (the shared
-/// fallback is then allowed); an invalid or unreadable key REFUSES, because "I could not read it" is not "there
-/// is none". The file is opened like gen3's `regular(private=True)`: no component followed, a regular file, and
-/// owned by this user with no group/other bit. The bytes are UTF-8, stripped, and must be ONE header value (no
-/// whitespace or control byte, only printable ASCII) — a key with a newline would otherwise splice a header.
 pub fn read_key(path: &Path, limit: u64) -> Result<Option<Vec<u8>>, String> {
     use std::io::Read;
     use std::os::unix::ffi::OsStrExt;
@@ -59,8 +51,6 @@ pub fn read_key(path: &Path, limit: u64) -> Result<Option<Vec<u8>>, String> {
     };
     let held = match fleetd_infra::fs::HeldDirectory::open(parent) {
         Ok(held) => held,
-        // A component that is simply not there is gen3's `FileNotFoundError`: known absence, so the shared header
-        // may stand in. Anything else (a link, a non-directory, no permission) is a refusal.
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(_) => return Err("MCP seat key could not be read safely".to_owned()),
     };
@@ -89,11 +79,6 @@ pub fn read_key(path: &Path, limit: u64) -> Result<Option<Vec<u8>>, String> {
     Ok(Some(key.as_bytes().to_vec()))
 }
 
-/// `connectors(record, home, limit)` (gen3 `mcp.py:152-182`): whether this start lets Claude Code load the account's
-/// claude.ai connectors, and the line saying so. A strict launch loads no claude.ai connector at all, so a seat granted
-/// one in `mcp.connector_seats` starts without `--strict-mcp-config`, and then only while its config home is logged into
-/// the granted account: the connector's name is the same on every account, so a grant by name alone would hand the seat
-/// whichever mailbox the baseload holds. A seat with no grant gets `(false, None)` and starts strict.
 pub fn connectors(record: &Map<String, Value>, settings: &dyn Settings, limit: u64) -> Result<(bool, Option<String>), String> {
     let seat = record.get("seat").and_then(Value::as_str).unwrap_or_default();
     let mut wanted: Option<String> = None;
@@ -140,8 +125,6 @@ pub fn prepare(
     }
     let limit = settings.setting("mcp.document_bytes").value().and_then(Value::as_i64).unwrap_or(1 << 20) as u64;
     let seat = record.get("seat").and_then(Value::as_str).unwrap_or_default();
-    // gen3 `valid_name(seat) and seat not in ('.', '..')` (mcp.py:440): `record::valid_name` refuses both dot names
-    // itself and bars a `/`; the length bound matters because `seat` names the published directory under the state root.
     if !crate::fold::valid_name(seat) {
         return Err("MCP seat identity is invalid".to_owned());
     }
@@ -152,8 +135,6 @@ pub fn prepare(
         let Some((owner, server)) = item.split_once('=') else {
             return Err("MCP keep override must be seat=server".to_owned());
         };
-        // gen3 `valid_name(owner) and NAME.fullmatch(server)` (mcp.py:445-448): the OWNER is a seat name too. A
-        // word for another seat is validated, not skipped — a malformed word is a malformed setting.
         if !crate::fold::valid_name(owner) || !mcp::valid_server(server) {
             return Err("MCP keep override must be seat=server".to_owned());
         }
@@ -161,19 +142,11 @@ pub fn prepare(
             keep.push(server.to_owned());
         }
     }
-    // BEFORE the nothing-to-project return (gen3 mcp.py:451-452 vs 457): a word naming a server this seat does not
-    // have is a refusal even on a seat that carries nothing, while an empty-but-well-formed list is not. Checking it
-    // only after the return would let `me=absent` pass silently on an empty inventory.
     for name in &keep {
         if !servers.contains_key(name) {
             return Err("MCP keep override names an unavailable server".to_owned());
         }
     }
-    // Nothing to project (gen3 mcp.py:457 `if not servers and not had_raw and (load or said is None)`). The
-    // standard setting itself is not part of the condition: a standard that reads empty (or a restriction that
-    // emptied it) leaves `servers` empty with `had_raw` false, so the start is unchanged. A granted seat OFF its
-    // account still projects (strict and empty), or its unflagged start would load whichever account's connectors the
-    // baseload holds.
     if servers.is_empty() && !had_raw && (load || connector_line.is_none()) {
         return Ok(Projected { start, said: Vec::new(), config: None });
     }
@@ -197,7 +170,6 @@ pub fn prepare(
         servers.len(),
         evidence.status
     )];
-    // The seat header target, when it is selected (or when no target is configured) (`mcp.py:472-489`).
     let header = setting_text(settings, "mcp.seat_header_server");
     if !header.is_empty() && !mcp::valid_server(&header) {
         return Err("MCP seat header target is not a server name".to_owned());
@@ -250,8 +222,6 @@ pub fn prepare(
     }
     said.push(format!("mcp auth: {auth}"));
     said.extend(connector_line.clone());
-    // The private state folder, then the names-only derivation and the selected set (gen3 mcp.py:490-495). Nothing
-    // here carries a definition or a key but `servers.json` itself, which is 0600 in a 0700 folder.
     let directory = global.join(LAUNCHES_DIR).join(seat);
     crate::home::create_private_dir(&directory).map_err(|err| format!("MCP state folder: {err}"))?;
     let omitted: Vec<&String> = servers.keys().filter(|name| !included.contains(*name)).collect();
@@ -266,11 +236,6 @@ pub fn prepare(
     });
     publish(&directory, "derivation.json", &derivation)?;
     let path = publish(&directory, "servers.json", &serde_json::json!({"mcpServers": selected}))?;
-    // APPENDED as harness arguments, never inserted at argv[0] (gen3 mcp.py:497 `argv=(*start.argv, *strict,
-    // '--mcp-config', str(...))`): argv[0] is the harness PROGRAM, so an insert would hand the shell
-    // `--strict-mcp-config claude ...` and nothing would start. `--mcp-config` takes every word after it, so it
-    // goes LAST. A granted seat on its account drops only the strict word: the harness then loads its claude.ai
-    // connectors beside this file's servers.
     let mut projected = start;
     if !load {
         projected.argv.push("--strict-mcp-config".to_owned());
@@ -286,9 +251,6 @@ pub fn publish(directory: &Path, name: &str, value: &Value) -> Result<PathBuf, S
     let mut body = serde_json::to_vec(value).map_err(|_| "MCP config does not encode".to_owned())?;
     body.push(b'\n');
     let path = directory.join(name);
-    // gen3's `publish` (mcp.py:413-424): mkstemp (0600 at creation), fsync, `os.replace`, then the parent sync.
-    // `replace_atomic` writes a fresh inode mode 0600 AT OPEN, fsyncs it, renames and fsyncs the parent; a
-    // write-then-rename by hand would leave the temp at the umask's mode and un-fsynced.
     fleetd_infra::fs::replace_atomic(&path, &body, fleetd_infra::fs::ReplaceOptions { mode: 0o600 })
         .map_err(|err| format!("MCP config could not be published: {err}"))?;
     Ok(path)

@@ -1,5 +1,3 @@
-// Ported from gen3 client/internal/fabd/follower_gateway_test.go (c4edbf8d8f, 0709e5f81b, 302c356e23) as
-// go/kept-client/470-follow_wait_mux.patch carries it for the kept client, plus the restart spread of 6c482ae1cb.
 package fabclient
 
 import (
@@ -12,6 +10,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -347,7 +346,8 @@ func TestWaitMuxLateMemberCancelAndReconnect(t *testing.T) {
 				return
 			}
 			if doc, ok := read("wait", later, 22); ok {
-				WriteFrame(conn, map[string]any{"ok": false, "id": doc["id"], "error": "BACKPRESSURE", "detail": "stream.max_connections"})
+				// A correlated refusal is fabd's answer; a full one is no answer (TestWaitMuxFollowRidesThroughAFullFabd).
+				WriteFrame(conn, map[string]any{"ok": false, "id": doc["id"], "error": "DENIED", "detail": "job is not visible"})
 			}
 		default:
 			t.Errorf("unexpected session %d", session)
@@ -391,7 +391,7 @@ func TestWaitMuxLateMemberCancelAndReconnect(t *testing.T) {
 	check(21)
 	_, err := CallFollowingContext(ctx, b, fixtureWait(later, 22))
 	var refused *Refused
-	if !errors.As(err, &refused) || refused.Code != "BACKPRESSURE" || refused.Detail != "stream.max_connections" || NumInt(refused.Reply["id"]) != 2 {
+	if !errors.As(err, &refused) || refused.Code != "DENIED" || refused.Detail != "job is not visible" || NumInt(refused.Reply["id"]) != 2 {
 		t.Fatalf("expected exact correlated refusal, not another negotiation: %v", err)
 	}
 	if got := bridges.Load(); got != 2 {
@@ -456,11 +456,10 @@ func TestWaitMuxLegacyCancelClosesOnlyThatRead(t *testing.T) {
 	}
 }
 
-// TestFollowRidesOneGatewayChannel is the per-call cost of a follow: every job.wait of one job's revisions rides one
-// gateway channel, so N revisions start one ssh client and one forced door bridge, never one per revision. The peer
-// serves both forms (legacy job.wait, one per channel, and the job.wait.mux stream), so a follow that dials per wait
-// still finishes and the count alone says which it did. 12-03: a judging pass's waiting clients started 186 door
-// bridges in 30 s on the hub, one per revision.
+// TestFollowRidesOneGatewayChannel is the per-call cost of a follow: every job.wait of one job's revisions rides
+// one gateway channel, so N revisions start one ssh client and one forced door bridge, never one per revision. The
+// peer serves both forms (legacy job.wait, one per channel, and the job.wait.mux stream), so a follow that dials
+// per wait still finishes and the count alone says which it did.
 func TestFollowRidesOneGatewayChannel(t *testing.T) {
 	t.Run("follow-feature", func(t *testing.T) { followChannels(t, []string{"job-wait-mux/1", WaitMuxFollowFeature}, 1) })
 	// A fabd that offers only the push rung's stream still charges its connection to the principal: a stream per
@@ -538,10 +537,6 @@ func fixtureWait(job string, seen int64) Request {
 	}}
 }
 
-// TestFollowersReconnectSpreadAfterFabdRestart is a fabd restart under many followers: it cuts every follower's stream
-// at once, and each draws its next read over client.follow_reconnect_window_ms (a lead follow, LAND or p0 work, over
-// client.follow_reconnect_lead_ms) instead of dialing back together, then rides one new stream to the job's end. 12-05
-// 13:29 PT: ~200 ssh/sshd births and 69 door bridges in 5 s on the hub after one restart (gen3 6c482ae1cb).
 func TestFollowersReconnectSpreadAfterFabdRestart(t *testing.T) {
 	const followers, terminalAt = 6, 4
 	const windowMS, leadMS = 600, 100
@@ -714,9 +709,6 @@ func jobDoc(state string, fields map[string]any) map[string]any {
 	return doc
 }
 
-// FakeSSH is ssh as the client drives it (gen3 client/internal/fabd/gateway_test.go): ControlMaster=auto on a path with
-// no master makes one there; every run is a line in FAKE_SSH_LOG; the channel relays to the fabd at FAKE_FABD, standing
-// in for the door's forced bridge. TestMain (real_fabd_test.go, the external test package) runs it when FABC_FAKE_SSH is set.
 func FakeSSH(args []string) int {
 	opts := map[string]string{}
 	exit := false
@@ -754,6 +746,8 @@ func FakeSSH(args []string) int {
 				fmt.Fprintln(os.Stderr, "fake ssh:", err)
 				return 255
 			}
+		} else if fakeSharedRefused() {
+			return 255 // a channel the door's sshd refused on a full master: ssh exits 255 at once and says nothing
 		}
 	}
 	conn, err := net.Dial("unix", os.Getenv("FAKE_FABD"))
@@ -828,4 +822,169 @@ func (d *fakeDoor) lines(t *testing.T, word string) []string {
 		}
 	}
 	return out
+}
+
+// TestWaitMuxFollowRidesThroughAFullFabd: a follow's job.wait on the wait mux reads fabd refusing it as full
+// (connectionsFull) as no answer, as CallFollowing's legacy read does, and asks again within
+// client.follow_patience_s, whether the refusal answers the hello or a member wait (the per-principal count); the
+// job.wait.mux opener's (fabd's wait pool full: AdmissionSlot.park) is TestWaitMuxFullRefusalIsNoAnswer's.
+func TestWaitMuxFollowRidesThroughAFullFabd(t *testing.T) {
+	full := map[string]any{"ok": false, "error": "BACKPRESSURE", "detail": "stream.max_connections"}
+	principalFull := map[string]any{"ok": false, "error": "BACKPRESSURE",
+		"detail": "stream.max_connections_per_principal: principal=fab held=64 limit=64 job=job_aaaaaaaaaaaaaaaaaaaaaaaa"}
+	answerWait := func(t *testing.T, conn net.Conn, reply func(id any) map[string]any) bool {
+		var doc map[string]any
+		if err := ReadFrame(conn, &doc); err != nil || doc["op"] != "wait" || NumInt(doc["seen_revision"]) != 10 {
+			t.Errorf("expected the member wait, got %v (%v)", doc, err)
+			return false
+		}
+		return WriteFrame(conn, reply(doc["id"])) == nil
+	}
+	answer := func(id any) map[string]any {
+		return okReply(map[string]any{"id": id, "job": map[string]any{"revision": 11}})
+	}
+	for _, tc := range []struct {
+		name    string
+		bridges int32
+		serve   func(t *testing.T, conn net.Conn, session int32)
+	}{
+		{"hello", 3, func(t *testing.T, conn net.Conn, session int32) {
+			if session <= 2 {
+				followerHello(t, conn, full)
+				return
+			}
+			if openFollowerFixture(t, conn) {
+				answerWait(t, conn, answer)
+			}
+		}},
+		{"member", 1, func(t *testing.T, conn net.Conn, session int32) {
+			if !openFollowerFixture(t, conn) {
+				return
+			}
+			for _, refusal := range []map[string]any{full, principalFull} {
+				if !answerWait(t, conn, func(id any) map[string]any { return mergeID(refusal, id) }) {
+					return
+				}
+			}
+			answerWait(t, conn, answer)
+			var more map[string]any
+			ReadFrame(conn, &more) // hold the stream until the client closes it
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			b := newFakeDoor(t, nil).binding
+			t.Cleanup(SetReconnectDraw(func(time.Duration) time.Duration { return time.Millisecond }))
+			if err := b.EnableWaitMux("proj"); err != nil {
+				t.Fatal(err)
+			}
+			deadline := time.Now().Add(8 * time.Second)
+			var bridges, sessions atomic.Int32
+			stop := serveFollowerPeer(t, deadline, &bridges, func(conn net.Conn, done <-chan struct{}) {
+				tc.serve(t, conn, sessions.Add(1))
+			})
+			t.Cleanup(stop)
+			t.Cleanup(b.CloseWaitMux)
+			ctx, cancel := context.WithDeadline(context.Background(), deadline)
+			defer cancel()
+			doc, err := CallFollowingContext(ctx, b, fixtureWait("job_aaaaaaaaaaaaaaaaaaaaaaaa", 10))
+			job, _ := doc["job"].(map[string]any)
+			if err != nil || NumInt(job["revision"]) != 11 {
+				t.Fatalf("a full fabd is no answer to a follow: want the answer after two full refusals, got %v (%v)", doc, err)
+			}
+			if got := bridges.Load(); got != tc.bridges {
+				t.Fatalf("expected %d door bridges, got %d", tc.bridges, got)
+			}
+		})
+	}
+}
+
+// TestWaitMuxScopeLeavesAFullSubmitAnAnswer: the scope's follow retry is for reads; a submit on the same scoped binding
+// that fabd refuses as full comes back as that refusal from one call (CallRetrying's own bounded backoff is the submit's).
+func TestWaitMuxScopeLeavesAFullSubmitAnAnswer(t *testing.T) {
+	b := newFakeDoor(t, nil).binding
+	if err := b.EnableWaitMux("proj"); err != nil {
+		t.Fatal(err)
+	}
+	deadline := time.Now().Add(6 * time.Second)
+	var bridges atomic.Int32
+	stop := serveFollowerPeer(t, deadline, &bridges, func(conn net.Conn, done <-chan struct{}) {
+		followerHello(t, conn, map[string]any{"ok": false, "error": "BACKPRESSURE", "detail": "stream.max_connections"})
+	})
+	t.Cleanup(stop)
+	t.Cleanup(b.CloseWaitMux)
+	_, err := callAnswered(b, Request{Op: "job.submit", Fields: map[string]any{"project": "proj"}}, "")
+	if full := connectionsFull(err); full == nil {
+		t.Fatalf("a full submit must stay fabd's answer, got %v", err)
+	}
+	if got := bridges.Load(); got != 1 {
+		t.Fatalf("a refused submit is one call, got %d door bridges", got)
+	}
+}
+
+func mergeID(doc map[string]any, id any) map[string]any {
+	out := map[string]any{"id": id}
+	for k, v := range doc {
+		out[k] = v
+	}
+	return out
+}
+
+// fakeSharedRefused: FAKE_SSH_REFUSE_SHARED names a file holding how many more channels on a standing master the door
+// refuses, as an sshd at MaxSessions does ("no more sessions"); each refusal takes one.
+func fakeSharedRefused() bool {
+	path := os.Getenv("FAKE_SSH_REFUSE_SHARED")
+	if path == "" {
+		return false
+	}
+	data, err := os.ReadFile(path)
+	left, _ := strconv.Atoi(strings.TrimSpace(string(data)))
+	if err != nil || left <= 0 {
+		return false
+	}
+	return os.WriteFile(path, []byte(strconv.Itoa(left-1)), 0o600) == nil
+}
+
+// TestSharedChannelEndedBeforeHello: a channel on a standing shared master that ends before fabd's hello, ssh
+// saying nothing, sent nothing. A read asks again at once on a connection of its own, leaving the master to its
+// other channels; a write stays one call, and its error says nothing was sent.
+func TestSharedChannelEndedBeforeHello(t *testing.T) {
+	door := newFakeDoor(t, nil)
+	b := door.binding
+	var bridges atomic.Int32
+	stop := serveFollowerPeer(t, time.Now().Add(8*time.Second), &bridges, func(conn net.Conn, done <-chan struct{}) {
+		if !followerHello(t, conn, okReply(nil)) {
+			return
+		}
+		var request map[string]any
+		if ReadFrame(conn, &request) == nil {
+			WriteFrame(conn, okReply(map[string]any{"said": request["op"]}))
+		}
+	})
+	t.Cleanup(stop)
+	if _, err := Call(b, Request{Op: "ping"}, "", 5*time.Second); err != nil {
+		t.Fatalf("warm the shared master: %v", err)
+	}
+	refuse := filepath.Join(t.TempDir(), "refuse")
+	t.Setenv("FAKE_SSH_REFUSE_SHARED", refuse)
+	if err := os.WriteFile(refuse, []byte("1"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	reply, err := Call(b, Request{Op: "job.list", Fields: map[string]any{"project": "proj"}}, "", 5*time.Second)
+	if err != nil || reply["said"] != "job.list" {
+		t.Fatalf("a read whose shared channel ended before hello must ask again on its own connection: %v (%v)", reply, err)
+	}
+	if err := os.WriteFile(refuse, []byte("1"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	_, err = Call(b, Request{Op: "admin.node.hold", Fields: map[string]any{"node": "n1"}}, "", 5*time.Second)
+	var un *Unreachable
+	if !errors.As(err, &un) || !un.Unsent || !un.SharedEnd || !strings.Contains(un.Msg, "nothing was sent") {
+		t.Fatalf("a write whose shared channel ended before hello is one call that says nothing was sent, got %v", err)
+	}
+	if got := bridges.Load(); got != 2 {
+		t.Fatalf("want the warm ping and the read's own connection at fabd, got %d", got)
+	}
+	if own := door.lines(t, "dial"); len(own) != 4 {
+		t.Fatalf("want 4 ssh starts (warm, refused read, its own connection, refused write), got %d: %v", len(own), own)
+	}
 }

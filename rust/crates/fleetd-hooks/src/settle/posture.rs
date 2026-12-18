@@ -1,19 +1,5 @@
 //! The posture files' ONE writer, in Rust: `owner-away` (the away flag) and `owner-notice` (the
 //! standing notice), beside the presence-latch spelling the `turn_door` settle advances.
-//!
-//! THE GEN3 PORT (cbdf06f02805's `settle_posture.rs`, itself the hooks-side home of
-//! `ownerposture`/`ownernotice`/`away`'s writers). The away flag is published create-only by hard
-//! link and the notice by atomic rename, both staged through a held file descriptor (mkstemp's
-//! contract: the name can never be re-followed). The flag body is `declared by <who> (<prov>)\n`;
-//! the notice body is `json.dumps(rec, ensure_ascii=False) + "\n"` in Python's DEFAULT separators
-//! (`, `/`: `), NOT the indent=2 spelling the ledger writers use. A reader on the Python side
-//! (`ownernotice.read_notice` -> `_typed`) parses these bytes and refuses what it cannot type, so
-//! a byte off here is a notice the console calls UNKNOWN while the turn believes it wrote it.
-//!
-//! SETTINGS arrive as the call's effective map (`record::Env::settings`), with
-//! [`crate::facts::catalog_default`] standing in for a key the map does not carry — the gen3
-//! `crate::settings::get(state_root, key)` read, resolved once by the composition instead of per
-//! call.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File, OpenOptions};
@@ -34,17 +20,10 @@ pub(crate) const LIFT_VERB: &str = "/back";
 const PRESENT: &str = "present";
 const PRESENCE_OWED: &str = "owed";
 
-/// gen3 `ownerposture.declare`/`lift`/`write_notice`'s shared outcome shape `(word, detail)`:
-/// `word` is `"away"|"already"|"back"|"refused"` for the flag; `detail` is the standing
-/// declarer or the refusal's why. `None` alone is Python's `None` return.
 pub(crate) type Outcome = Option<(String, Option<String>)>;
 
 // ------------------------------------------------------------------ paths -----
 
-/// `away._presence_path`'s store: gen3 `home.chat_dir_resolved` — `FLEET_CHAT_DIR`/`MELD_CHAT_DIR`
-/// when set, else the caller's bound chat dir, else `<state_root>/chat`. The production path passes
-/// the call's already-resolved store (`crate::facts::call_chat_dir`); this is the module's own
-/// spelling for tests and any caller that binds one.
 #[allow(dead_code)] // the parity tooth resolves the store through this
 pub(crate) fn chat_dir(global_dir: &Path, bound: Option<&Path>, env: &BTreeMap<String, String>) -> PathBuf {
     if let Some(named) = env
@@ -79,8 +58,6 @@ pub(crate) fn notice_path(chat_dir: &Path) -> Result<PathBuf, String> {
 
 // ------------------------------------------------------------- settings -----
 
-/// `settings.get(key)` with the catalog default standing in, the gen5 spelling of gen3's
-/// `crate::settings::get(state_root, key)` (which already folded the shipped default in).
 fn setting<'a>(settings: &'a Settings, key: &str) -> Option<&'a Value> {
     settings.get(key).or_else(|| crate::facts::catalog_default(key))
 }
@@ -154,10 +131,10 @@ pub(crate) fn owner_name(settings: &Settings) -> String {
 }
 
 /// `getpass.getuser()`: LOGNAME, USER, LNAME, USERNAME, then `pwd.getpwuid(os.getuid())[0]`
-/// (the `/etc/passwd` name for this uid). The passwd rung is NOT optional: with the shipped
-/// `chat.owner_names=[]` the owner name is the login, and a host whose env carries no USER/LOGNAME
-/// (a bare systemd unit, a cron) would otherwise name the declarer "owner" where Python names it
-/// by login — a live byte split in the away marker.
+/// (via `getpwuid_r` so Linux NSS and macOS Open Directory both resolve). The passwd rung is NOT
+/// optional: with the shipped `chat.owner_names=[]` the owner name is the login, and a host whose
+/// env carries no USER/LOGNAME (a bare systemd unit, a cron) would otherwise name the declarer
+/// "owner" where Python names it by login — a live byte split in the away marker.
 pub(crate) fn getuser() -> Option<String> {
     for var in ["LOGNAME", "USER", "LNAME", "USERNAME"] {
         if let Ok(v) = std::env::var(var) {
@@ -166,29 +143,11 @@ pub(crate) fn getuser() -> Option<String> {
             }
         }
     }
-    let uid = proc_uid()?;
-    let text = String::from_utf8(fleetd_infra::fs::read_regular(Path::new("/etc/passwd")).ok()?).ok()?;
-    for line in text.lines() {
-        let mut fields = line.split(':');
-        let name = fields.next().unwrap_or("");
-        let _pass = fields.next();
-        let u = fields.next().unwrap_or("");
-        if u.parse::<u32>().ok() == Some(uid) && !name.is_empty() {
-            return Some(name.to_string());
-        }
-    }
-    None
-}
-
-/// The real uid from `/proc/self/status`'s `Uid:` line (first field), no libc/passwd dependency.
-fn proc_uid() -> Option<u32> {
-    let text = String::from_utf8(fleetd_infra::fs::read_regular(Path::new("/proc/self/status")).ok()?).ok()?;
-    for line in text.lines() {
-        if let Some(rest) = line.strip_prefix("Uid:") {
-            return rest.split_whitespace().next()?.parse().ok();
-        }
-    }
-    None
+    let uid = fleetd_infra::fs::current_uid();
+    fleetd_infra::account::login(uid)
+        .ok()
+        .flatten()
+        .filter(|name| !name.is_empty())
 }
 
 // ---------------------------------------------------------------- rails -----
@@ -260,7 +219,6 @@ pub(crate) fn write_notice(
     let path = d.join(path.file_name().unwrap_or_default());
     let rec = notice_record(&text, &owner_name(settings), door);
     let body = notice_bytes(&rec);
-    // Staged 0600 beside it and renamed over it (gen3 mkstemp + os.replace): the infra's one atomic replace.
     if let Err(e) = fleetd_infra::fs::replace_atomic(&path, body.as_bytes(), fleetd_infra::fs::ReplaceOptions { mode: 0o600 }) {
         return (None, Some(format!("could not write the notice at {}: {e}", path.display())));
     }
@@ -336,7 +294,6 @@ pub(crate) fn read_notice(path: &Path, settings: &Settings) -> Value {
         );
         return Value::Object(out);
     };
-    // `JsonValue::parse` refuses a duplicate field at any depth; `decode_strict` is its gen5 twin.
     let Ok(v) = fleetd_infra::json::decode_strict(text.as_bytes()) else {
         out.insert("state".into(), Value::String("unknown".into()));
         out.insert(
@@ -394,8 +351,6 @@ pub(crate) fn private_parent(d: &Path) -> Result<PathBuf, String> {
 
 // --------------------------------------------------------------- files -----
 
-/// `os.open(path, O_RDONLY|O_NOFOLLOW|O_CLOEXEC)`, opened non-blocking and kept only when it is a regular file: a FIFO
-/// or device named like the notice never parks a hook (neon 4df1d0e6 P1); it reads as the error it is.
 pub(crate) fn open_nofollow_plain(path: &Path) -> std::io::Result<File> {
     let mut options = OpenOptions::new();
     options.read(true);
@@ -462,12 +417,7 @@ fn now_ts() -> String {
 
 // ---------------------------------------------------- presence latch ------
 
-/// `away._presence_empty()`: the latch's zero state, in Python's fixed key order —
-/// `_presence_empty()` builds `{"v":1,"count":0,"owed":false,"owner":null,"owner_cut":null,
-/// "done":null,"door":null}` and `dict.update` never reorders a key that already exists, so every
-/// `_presence_stop` / `_turn_door` write keeps this order however many keys it updates.
-/// [`PyJson::Object`] keeps the pairs' order, which is what makes the dump byte-exact; a sorted
-/// map here was a live byte split gen3 cured in this same hotfix.
+/// `away._presence_empty()`: the latch's zero state, in Python's fixed key order — `_presence_empty()` builds `{"v":1,"count":0,"owed":false,"owner":null,"owner_cut":null, "done":null,"door":null}` and `dict.update` never reorders a key that already exists, so every `_presence_stop` / `_turn_door` write keeps this order however many keys it updates.
 pub(crate) fn presence_empty() -> PyJson {
     PyJson::obj([
         ("v", PyJson::int(1)),
@@ -484,7 +434,6 @@ pub(crate) fn presence_empty() -> PyJson {
 /// records. Missing -> zero; malformed -> UNKNOWN (None), never a fresh writable state that could
 /// forget a completion and count a retry twice. Byte-for-byte the Python validity rules.
 pub(crate) fn presence_state(path: &Path) -> Option<PyJson> {
-    // Never through a link and never a FIFO (neon 4df1d0e6 P1): a latch that is not a regular file is UNKNOWN.
     let raw = match fleetd_infra::fs::read_regular(path) {
         Ok(b) => b,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Some(presence_empty()),
@@ -497,7 +446,6 @@ pub(crate) fn presence_state(path: &Path) -> Option<PyJson> {
         state.set("owed", PyJson::Bool(raw == PRESENCE_OWED));
         return Some(state);
     }
-    // `JsonValue::parse` refuses a duplicate field at any depth; `loads_strict` is its gen5 twin.
     let value = pyjson::loads_strict(raw)?;
     match &value {
         PyJson::Int(d) if py_int_nonneg(d) => {
@@ -553,7 +501,6 @@ pub(crate) fn presence_state(path: &Path) -> Option<PyJson> {
     }
 }
 
-/// A `PyJson::Int`'s digits name a non-negative int, as gen3's `JsonValue::Int(n) if *n >= 0`.
 fn py_int_nonneg(digits: &str) -> bool {
     digits.parse::<i64>().is_ok_and(|n| n >= 0)
 }
@@ -568,18 +515,11 @@ pub(crate) fn write_presence(path: &Path, state: &PyJson) -> Result<String, Stri
             fs::create_dir_all(parent).map_err(|e| e.to_string())?;
         }
     }
-    // Staged 0600 and renamed into place by the infra's one atomic replace: never through a link at a temp's name,
-    // whatever the umask (neon 4df1d0e6 P1).
     fleetd_infra::fs::replace_atomic(path, body.as_bytes(), fleetd_infra::fs::ReplaceOptions { mode: 0o600 }).map_err(|e| e.to_string())?;
     Ok(body)
 }
 
-/// The latch as Python writes it: `_presence_empty()` fixes the key order `v, count, owed, owner,
-/// owner_cut, done, door`, and `dict.update` never reorders a key that already exists, so every
-/// `_presence_stop` / `_turn_door` write keeps that order however many keys it updates. `PyJson`'s
-/// object keeps pair order, but `presence_state`'s merge appends unknown keys in FILE order where
-/// gen3's sorted `JsonMap` printed them sorted — this re-spelling makes the dump byte-exact
-/// (gen3's `presence_py`/`json_to_py`: canonical keys first, the rest sorted, nested objects sorted).
+/// The latch as Python writes it: `_presence_empty()` fixes the key order `v, count, owed, owner, owner_cut, done, door`, and `dict.update` never reorders a key that already exists, so every `_presence_stop` / `_turn_door` write keeps that order however many keys it updates.
 fn presence_py(state: &PyJson) -> PyJson {
     const ORDER: [&str; 7] = ["v", "count", "owed", "owner", "owner_cut", "done", "door"];
     let PyJson::Object(pairs) = state else { return state.clone() };
@@ -597,8 +537,6 @@ fn presence_py(state: &PyJson) -> PyJson {
     PyJson::Object(out)
 }
 
-/// gen3 `json_to_py`: a nested object's keys sorted (its `JsonMap` was a `BTreeMap`), arrays in
-/// order, scalars as they stand.
 fn py_sorted(v: &PyJson) -> PyJson {
     match v {
         PyJson::Object(pairs) => {
@@ -608,5 +546,21 @@ fn py_sorted(v: &PyJson) -> PyJson {
         }
         PyJson::Array(items) => PyJson::Array(items.iter().map(py_sorted).collect()),
         other => other.clone(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn getuser_and_account_login_resolve_without_proc() {
+        let user = getuser().expect("getuser must resolve a login");
+        assert!(!user.is_empty());
+        let uid = fleetd_infra::fs::current_uid();
+        let login = fleetd_infra::account::login(uid)
+            .expect("getpwuid_r must not fail for current uid")
+            .expect("current uid must have a login");
+        assert!(!login.is_empty());
     }
 }

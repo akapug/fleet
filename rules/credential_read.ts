@@ -1,6 +1,3 @@
-// fleetd/hooks/rungs/credential_read.py as a hosted rule: a command that would print a credentials file, a file tool
-// that would read one, or a network program handed one. Can't tell refuses.
-//
 // Ported by hand, branch for branch, in the rung's own order of reads: the file-tool arm first (it never touches the
 // shell), then the secrets-send arm (its setting, the shell reading, then two more settings), then the printing verbs.
 // The rung's two entry points share ONE path list, and so does this rule: `credentialRows` is the single reader of
@@ -18,12 +15,6 @@
 //
 // NOT EXPRESSED: nothing. Every effect this rung has is a refusal; it makes no `caller.after`, keeps no latch and
 // writes no record.
-//
-// A LIMIT, not an effect: `judge.secret_value_patterns` holds PATTERNS and Python compiles each with `re`. A rule can
-// only compile them as JS RegExp, so a setting written in Python-only syntax (`\A`, `(?P<n>...)`) is one this rule
-// cannot read: it throws and the call refuses. The shipped defaults use syntax both engines share, and
-// `python3.14 -m tests.parity.regex_parity --rung fleetd/hooks/rungs/credential_read.py --setting
-// judge.secret_value_patterns` holds them to it.
 import type { Facts, Host, Json, RungDescriptor, ShellCommand, ShellReadWord, Verdict } from "../host.d.ts";
 
 export const descriptor: RungDescriptor = {
@@ -101,8 +92,6 @@ const RECURSIVE_BUNDLE = /(?:^-[A-Za-z]*[rR][A-Za-z]*$)/u;
 /** `shellread._ANY_EXPANSION`: an expansion the reader left as typed. No class here diverges. */
 const ANY_EXPANSION = /\$[A-Za-z_{(@*#?!$0-9-]|`/;
 
-/** `clean = re.sub(r"[\"'\\]", "", text)` in `_credential_mentioned`: quote noise gone. Named `CLEAN` so the
- *  regex-parity check (tests/parity/regex_parity.py: Python name -> JS name without its leading underscore) finds it. */
 const CLEAN = /["'\\]/g;
 
 const UNSURE =

@@ -1,8 +1,4 @@
 //! The `FabStore` trait and its domain records.
-//!
-//! The daemon's store is `sqlite_store::SqliteStore`, gen3's own database opened in place (`FabService::open`). The
-//! tests' JSON snapshot store, `FileStore`, lives in tests/common/file_store.rs: it starts a blank domain wherever it
-//! finds none, so no production root opens it.
 
 use crate::{base64_encode, now_ms, FabError, DEFAULT_SCHEMA_VERSION};
 use fleetd_infra::crypto::{hex_decode_lower, sha256_hex};
@@ -106,21 +102,13 @@ pub struct JobRecord {
 
 fn default_job_priority() -> String { crate::DEFAULT_JOB_PRIORITY.to_owned() }
 
-/// `JobRecord.extra` key: the highest attempt number the job ever issued. `attempt_count` is the retry budget, and a
-/// refund (a restart or a drain withdrawing an attempt before it launched) gives one back; a number is never given back,
-/// so no two attempts of a job share one, and gen3's attempts.fence (the number, engine.py _attempt_is_current) names
-/// only the newest.
+/// `JobRecord.extra` key: the highest attempt number the job ever issued.
 pub const ATTEMPT_SEQ_KEY: &str = "attempt_seq";
 
-/// `AttemptRecord.extra` key: the job got this attempt's try back (a drain or a restart withdrew it). Its attempts row
-/// stays, and says so (executor_report.refunded): the newest row holds gen3's MAX(fence), the barrier that keeps an older
-/// attempt from reading as current (engine.py:3300 _attempt_is_current), so it is never deleted; a reopen counts no try
-/// for it. gen3's own dispatch.max_tries reads COUNT(*) of every row (engine.py:3365), so a rollback counts it.
+/// `AttemptRecord.extra` key: the job got this attempt's try back (a drain or a restart withdrew it).
 pub const ATTEMPT_REFUNDED_KEY: &str = "refunded";
 
 /// `JobRecord.extra` / `AttemptRecord.extra` key recording why a terminal `FAILED` job failed (`"infra"` vs `"test"`).
-/// Absent for non-`FAILED` jobs (live, `SUCCEEDED`, `CANCELLED`). Persisted in `job_specs.spec["gen5"]` with zero
-/// schema-16 table changes so gen3 rollback stays intact.
 pub const FAILURE_CLASS_KEY: &str = "failure_class";
 
 /// Classification of why a terminal `FAILED` job failed (`"infra"` vs `"test"`).
@@ -314,10 +302,7 @@ pub struct NodeRecord {
 }
 
 impl NodeRecord {
-    /// Set the node's status and the readings `report` carries (load, speed, idle, pressure, wall ratio, disk and
-    /// memory), as a probe would record them; a reading it does not carry keeps its value. This is the status write
-    /// gen5's `node.up`/`node.down`/`node.sleep`/`node.wake` once were. Those ops are gen3's power verbs now
-    /// (node_power), so this has no op of its own: it is the door a fixture writes a node's readings through.
+    /// Set the node's status and the readings `report` carries (load, speed, idle, pressure, wall ratio, disk and memory), as a probe would record them; a reading it does not carry keeps its value.
     pub fn apply_report(&mut self, status: NodeStatus, report: &Value) {
         let first = |keys: &[&str]| keys.iter().find_map(|k| report.get(*k));
         let f64_of = |keys: &[&str]| first(keys).and_then(Value::as_f64);
@@ -374,15 +359,13 @@ pub struct WallSample {
     pub host: String, pub project: String, pub repo: String, pub actual_ms: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")] pub expected_ms: Option<u64>,
     pub finished_ms: u64,
-    /// The job's kind identity (`kind_id`, gen3 kinduse kind_of): only the same work run on another node is a comparison.
     #[serde(default, skip_serializing_if = "Option::is_none")] pub kind: Option<String>,
-    /// The job's program family (kind_identity::family_of) and the cores it ran on: what a family's expected finish on a
-    /// node is learned from (JobEngine::finish_rank). None on a wall recorded before 12-14.
+    /// The job's program family (kind_identity::family_of) and the cores it ran on: what a family's expected finish on
+    /// a node is learned from (JobEngine::finish_rank).
     #[serde(default, skip_serializing_if = "Option::is_none")] pub family: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")] pub cores: Option<u32>,
     /// The cores it used over its wall (its command's CPU-seconds / wall seconds): what a kind's learned width is read
-    /// from (JobEngine::learned_width, placement.learned_claims). None when its CPU was not read or its run was unmetered
-    /// (a docker launch), and on a wall recorded before 12-15: unknown, never 0.
+    /// from (JobEngine::learned_width, placement.learned_claims).
     #[serde(default, skip_serializing_if = "Option::is_none")] pub used_cores: Option<f64>,
 }
 
@@ -415,11 +398,8 @@ pub struct BookingEndRecord {
 }
 
 impl NodeBooking {
-    /// Whether this booking still holds its node at `now` (either actively draining within its
-    /// drain cap, or active before its TTL elapses).
-    /// gen3's id for this booking ("b<at>-<six>", server.py op_node_book): the one it was given, else one derived from
-    /// the booking itself, so every read and write of it names one id.
-    pub fn gen3_id(&self) -> String {
+    /// Whether this booking still holds its node at `now` (either actively draining within its drain cap, or active before its TTL elapses).
+    pub fn prior_id(&self) -> String {
         if let Some(id) = self.book_id() { return id.to_owned(); }
         let at = self.created_ms / 1000;
         format!("b{at}-{}", &sha256_hex(format!("{}\0{}\0{at}", self.host, self.owner).as_bytes())[..6])
@@ -436,15 +416,11 @@ impl NodeBooking {
     pub fn booked_cores(&self) -> Option<u64> { self.extra.get("cores").and_then(Value::as_u64).filter(|c| *c > 0) }
     /// A memory booking's GiB (`fab book HOST --mem-gb N`): placement judges the node's memory less these.
     pub fn booked_mem_gb(&self) -> Option<u64> { self.extra.get("mem_gb").and_then(Value::as_u64).filter(|m| *m > 0) }
-    /// A booking of the whole node (neither cores nor memory named, `fab book HOST --whole WHY`): fab places nothing
-    /// there while it is live and not yielded. A core or memory booking leaves the node placeable (gen3
-    /// node_maintenance.partial_booking).
+    /// A booking of the whole node (neither cores nor memory named, `fab book HOST --whole WHY`): fab places nothing there while it is live and not yielded.
     pub fn is_whole(&self) -> bool { self.booked_cores().is_none() && self.booked_mem_gb().is_none() }
     pub fn book_id(&self) -> Option<&str> { self.extra.get("id").and_then(Value::as_str) }
 }
 
-/// One fleet's grant of one of its rooms to one principal of another fleet (`fabd/roomrelay.py` `room.share`).
-/// `consumer` is the principal that drains this fleet's outbox for the grant, always a principal of `dest_fleet`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RoomGrant {
     pub grant_id: String, pub dest_fleet: String, pub project: String, pub room: String,
@@ -465,8 +441,6 @@ pub struct RoomDelivery {
     #[serde(flatten, default)] pub extra: BTreeMap<String, Value>,
 }
 
-/// A keyed relay write (`room.share`, `room.post`): one operation key admits one execution, and the same key with
-/// other words is `PAYLOAD_CONFLICT` (`fabd/roomrelay.py` `_existing_op`).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RoomOp {
     pub project: String, pub principal: String, pub verb: String, pub key: String,
@@ -492,7 +466,7 @@ pub struct Receipt {
     pub response: Value, pub created_ms: u64, #[serde(flatten, default)] pub extra: BTreeMap<String, Value>,
 }
 
-/// The keyed writes whose receipt outlives the process (sqlite_store's gen5_receipts): their whole effect is rows the
+/// The keyed writes whose receipt outlives the process (sqlite_store's current_receipts): their whole effect is rows the
 /// store keeps, and it stands until another write changes it, so the answer given before a restart is still true after
 /// it. Every other keyed write runs again after a restart: its effect went with the process (a live setting, a registered
 /// node, the admission switch, a room row, the land bridge's records), ends by itself (a booking, a hold, a lease), or is
@@ -632,10 +606,6 @@ pub trait FabStore: Send {
     fn snapshot_mut(&mut self) -> &mut StoreSnapshot;
     fn commit(&mut self) -> Result<(), FabError>;
 
-    /// A job the snapshot does not hold, read from the store's own rows: a store may load only a bounded window of
-    /// finished jobs (`store.finished_jobs_load_bytes`), while gen3 answered a read of any job it kept. A snapshot that
-    /// holds just that job and its attempts, or None when the store has no such job. A store holding every job in
-    /// memory has none beyond it.
     fn job_beyond_snapshot(&self, _job_id: &str) -> Result<Option<StoreSnapshot>, FabError> {
         Ok(None)
     }
@@ -684,8 +654,6 @@ pub trait FabStore: Send {
         self.snapshot().grants.iter().any(|g| {
             !g.revoked && g.principal == principal && g.capability == capability
                 && g.project.as_deref().is_none_or(|gp| project == Some(gp))
-                // Match Gen3 fabd/server.py: a repo verb needs a grant on that repo;
-                // project-wide grants (g.repo == None) never confer repo rights.
                 && g.repo.as_deref() == repo
         })
     }

@@ -1,14 +1,5 @@
-//! The money readers fleetd owns: `devin-user-status` and `kimi-code-usage`, refreshed on duty 5's clock
-//! (`timer:pass:moneyread`, gen3 `fleetd/moneyread.py`).
-//!
-//! Probes every live Devin credential a seat's `auth/` dir holds (`GetUserStatus`, protobuf, read-only) and every live
-//! Kimi coding key in a seat's `config.yaml` (`GET /usages`, skipping `desired-down.json` seats), scans declared-free
-//! Devin seat logs (`proxy.log` and native CLI `.log`/`.log.gz`) for `free-limit`, writes `<planner.money_record>`
-//! atomically preserving carried readers verbatim, and appends one gen1/gen3 row per account to `money-history.jsonl`.
-//! `Pass::run` dispatches on a background worker thread so vendor HTTP (`curl -q --noproxy '*' --config -`, request on
-//! stdin, redirects refused) never blocks duty 5's clock thread.
 
-use crate::capacity::{read_register, read_register_with_gen5, Seat};
+use crate::capacity::{read_register, read_register_with_current, Seat};
 use crate::orcaread::{append_lines, write_record};
 use crate::settings::Settings;
 use crate::vendorread::provider_blocks;
@@ -76,7 +67,6 @@ pub struct DevinStatus {
     pub weekly: Option<(f64, f64)>,
 }
 
-// -- protobuf wire codec (gen3 _pb_varint .. devin_status) -----------------------------------------------------------
 
 enum PbVal {
     Varint(u64),
@@ -196,7 +186,6 @@ pub fn devin_status(body: &[u8]) -> Result<DevinStatus, String> {
     Ok(DevinStatus { plan, daily: quota(14, 17), weekly: quota(15, 18) })
 }
 
-// -- Devin free-limit refusal log scanner (gen3 _log_tail .. _devin_free_window) --------------------------------------
 
 fn parse_digits(bytes: &[u8]) -> Option<i64> {
     if bytes.is_empty() { return None; }
@@ -374,7 +363,6 @@ fn devin_free_window(sources: &[FreeSource], now: f64) -> Value {
     window
 }
 
-// -- credential discovery & free-model split (gen3 _devin_seats .. kimi_accounts) -------------------------------------
 
 fn account_digest(identity: &str) -> String {
     sha256_hex(identity.as_bytes())[..8].to_owned()
@@ -553,7 +541,6 @@ fn kimi_accounts(seats_root: &Path, register: &BTreeMap<String, Seat>) -> BTreeM
     out
 }
 
-// -- Kimi usage reply parser (gen3 _kimi_int .. kimi_usage) -----------------------------------------------------------
 
 fn kimi_int(v: Option<&Value>) -> Option<i64> {
     match v? {
@@ -699,7 +686,6 @@ pub fn curl_send(req: &HttpRequest) -> Result<Vec<u8>, String> {
     }
 }
 
-// -- probing, snapshot merge & history append (gen3 collect, refresh, _history_row) -----------------------------------
 
 struct ProbeResult {
     status: String,
@@ -785,7 +771,7 @@ fn read_snapshot_carried(path: &Path) -> Vec<Value> {
 }
 
 fn load_register(root: &Path, s: &Settings, seats_root: &Path) -> BTreeMap<String, Seat> {
-    let mut reg = read_register_with_gen5(root, s).unwrap_or_default();
+    let mut reg = read_register_with_current(root, s).unwrap_or_default();
     if seats_root != s.path(root, "planner.seats_dir") {
         if let Ok(extra) = read_register(seats_root, s) { reg.extend(extra); }
     }
@@ -836,8 +822,6 @@ fn collect(root: &Path, s: &Settings, seats_root: &Path, now: f64, send: &SendFn
     records
 }
 
-/// One pass: probes owned readers via `send`, merges into `<root>/<planner.money_record>` preserving carried readers,
-/// and appends one row per probed account to `<root>/money-history.jsonl` (gen3 `moneyread.refresh`).
 pub fn refresh(root: &Path, now: Option<f64>, seats_root: Option<&Path>, send: &SendFn) -> Result<RefreshSummary, String> {
     let s = Settings::load(root)?;
     let now = now.unwrap_or_else(|| UtcTimestamp::now().map_or(0.0, UtcTimestamp::as_unix_f64));

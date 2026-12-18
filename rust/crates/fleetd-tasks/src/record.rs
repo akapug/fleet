@@ -1,9 +1,3 @@
-//! The task record: gen3's follow.jsonl (fleetd/follow.py), one append-only file in which every write appends the whole
-//! record, so the last row per id is the record and every row is its history. Rows are kept as their own JSON objects,
-//! so a field this crate does not model rides through every rewrite unchanged (DECISIONS.md: unknown fields round-trip).
-//! The bytes are the ledger's (`ledger`: gen3's writer lock and causal chain); the fold is this module's, and is kept, so
-//! each call folds only the rows appended since the last one. Every append moves gen3's follow fence and every read
-//! proves it (`fence`: `<ledger>.custody.json`), so the record gen5 leaves is one gen3 reads after a rollback.
 
 use crate::fence::{self, Doc, Fence, Point};
 pub use crate::ledger::Row;
@@ -61,10 +55,7 @@ struct Fold {
     history: HashMap<String, VecDeque<HistorySlot>>,
     /// The ids any row of which carried the door's claim record (`placed`): the rows the placement book follows.
     placed: HashSet<String>,
-    /// Each row's claim clock (gen3 taskrows.claim_epoch folded over the record): the `at` of the row that put it in
-    /// progress under its owner, kept until a later such row moves it.
     claimed_at: HashMap<String, f64>,
-    /// gen3 `_fold`'s `reports`: each producer report's replay key, to the id it named and the request it carried.
     reports: HashMap<String, (String, String)>,
     /// Ids whose history index lost slots to the record history bounds: their history can never be answered
     /// whole again, so `history`/`history_between` refuse them by name rather than serve a short one.
@@ -84,25 +75,27 @@ pub struct Record {
     pub settings: Settings,
     root: PathBuf,
     ledger: Ledger,
-    /// gen3's follow fence beside the ledger (crate::fence).
     fence: Fence,
     /// Identity (dev, ino, size, mtime_ns, ctime_ns) the last successful proved() accepted.
-    /// None on a cold open, so the first read rehashes, as gen3's proved_key does.
     proved_id: Option<[i64; 5]>,
     fold: Fold,
     /// Moves on every read that folded a row or started over: what a view derived from the record is kept against.
     generation: u64,
+    /// Last checkpointed ledger offset (0 on a cold open without checkpoint); compared against
+    /// `follow.fold_checkpoint_tail_bytes` on each tail fold.
+    checkpoint_offset: u64,
+    /// True once the folded tail past `checkpoint_offset` reaches `follow.fold_checkpoint_tail_bytes`.
+    #[allow(dead_code)]
+    checkpoint_due: bool,
 }
 
 impl Record {
-    /// The record under `root`: folded, and its chain verified cold, as gen3 opens it. A chain that does not verify is
-    /// an UNKNOWN record, never an empty one.
     pub fn open(root: &Path, settings: Settings) -> Result<Record, String> {
         let path = root.join(&settings.ledger_file);
         let ledger = Ledger::open(path.clone(), settings.ledger).map_err(|f| said(&path, f))?;
         let mut record = Record {
             root: root.to_path_buf(), fence: Fence::of(&path)?, proved_id: None, ledger, settings,
-            fold: Fold::default(), generation: 0,
+            fold: Fold::default(), generation: 0, checkpoint_offset: 0, checkpoint_due: false,
         };
         record.refresh()?;
         Ok(record)
@@ -110,26 +103,32 @@ impl Record {
 
     pub fn path(&self) -> &Path { self.ledger.path() }
 
-    /// Run on under the settings that read now, as gen3's Follow reads each setting at its use (`self.setting(key)`): an
-    /// edit to settings.json reaches the next write and verb, never only the next restart. The ledger file stays the one
-    /// the record was opened on, as gen3's `Follow.path` is fixed at construction.
     pub fn reread(&mut self, mut settings: Settings) {
         settings.ledger_file = std::mem::take(&mut self.settings.ledger_file);
         self.ledger.set_bounds(settings.ledger);
         self.settings = settings;
         self.bound_history();
+        self.checkpoint_due = self.should_checkpoint(self.checkpoint_offset);
     }
 
     /// The record's generation: equal across two reads only when nothing was folded between them.
     pub fn generation(&self) -> u64 { self.generation }
+
+    pub(crate) fn should_checkpoint(&self, checkpoint_offset: u64) -> bool {
+        let current = self.ledger.offset();
+        if current <= checkpoint_offset {
+            return false;
+        }
+        let tail = self.settings.follow_fold_checkpoint_tail_bytes;
+        tail == 0 || current - checkpoint_offset >= tail
+    }
 
     /// The state root the record lives beneath.
     pub fn root(&self) -> &Path { &self.root }
 
     fn fault(&self, f: Fault) -> String { said(self.ledger.path(), f) }
 
-    /// Fold what was appended since the last read. A replaced or shortened file is folded again from its start. gen3
-    /// `_state_locked` (fleetd/follow.py:975-1017): a record its fence does not cover is refused whole, never folded.
+    /// Fold what was appended since the last read.
     pub fn refresh(&mut self) -> Result<(), String> {
         let custody = self.fence.read()?;
         let key = custody.as_ref().map(|doc| self.covered(doc)).transpose()?;
@@ -143,8 +142,6 @@ impl Record {
         }
     }
 
-    /// gen3 `_state_locked` before its fold: a pending intent, a record longer or shorter than the fence, or another file
-    /// than the one it fenced refuses, naming the cursor an operator reconciles. -> the record's (dev, ino, size).
     fn covered(&self, doc: &Doc) -> Result<(u64, u64, u64), String> {
         if doc.pending.is_some() {
             return Err(format!("native custody pending; an admitted seats.manage operator must run fab goal reconcile --cursor {}", doc.token()));
@@ -158,15 +155,7 @@ impl Record {
         Ok(key)
     }
 
-    /// gen3 `_state_locked` after its fold: the same file and fence as before it, and the fold ends where the fence does,
-    /// on the bytes it hashed, with no row unread.
     fn proved(&mut self, doc: &Doc, key: (u64, u64, u64)) -> Result<(), String> {
-        // follow.py:1043-1053. The fold's in-memory digest covers the bytes it read. A same-inode,
-        // same-length rewrite never reaches read(), so a warm reader proves the record again when the 5-tuple moves:
-        // through the causal chain when every byte past the cold-verified prefix is a sealed append (gen3
-        // `ledgerfile.sealed`, here `Ledger::witness`, which hashes only the appended segments), and by rehashing the
-        // whole fenced prefix only when the chain does not witness them. Rehashing on every move read the hub's 223 MB
-        // follow.jsonl once per refresh per open record after every task write (12-07).
         let id = meta_id(self.ledger.path());
         if id != self.proved_id && !self.ledger.witness().unwrap_or(false) && prefix_sha(self.ledger.path(), doc.after.offset)? != doc.after.sha256 {
             return Err(reconcile_err("native task source lost retained events: the ledger was rewritten (its prefix reads other bytes)", doc));
@@ -191,15 +180,14 @@ impl Record {
                 None => self.fold.unread += 1,
             }
         }
+        self.checkpoint_due = self.should_checkpoint(self.checkpoint_offset);
         Ok(())
     }
 
-    /// gen3 `_fold`: a row that is no task or goal record by its own id is counted unread, never folded.
     fn fold_row(&mut self, row: Row, offset: u64, size: usize) {
         let Some(id) = row.get("id").and_then(Value::as_str).map(str::to_owned) else { self.fold.unread += 1; return };
         if !["task", "goal"].contains(&s(&row, "kind")) || !STATES.contains(&s(&row, "state")) { self.fold.unread += 1; return }
         if matches!(s(&row, "ev"), "report-add" | "report-count") {
-            // gen3 _fold: a report row with no key, or a request that is no sha256 hex, is unread, never folded.
             let event = row.get("report_event");
             let key = event.and_then(|e| e.get("key")).and_then(Value::as_str);
             let request = event.and_then(|e| e.get("request")).and_then(Value::as_str)
@@ -275,15 +263,10 @@ impl Record {
     pub fn ids(&self) -> impl Iterator<Item = &String> { self.fold.records.keys() }
     pub fn records(&self) -> impl Iterator<Item = &Row> { self.fold.records.values() }
 
-    /// Complete lines the fold could not place as records (gen3 `FollowFold::unread`): a torn tail or a row that is
-    /// no task record by its own id. A reader that must not guess reads this as UNKNOWN, never as an empty ledger.
     pub fn unread(&self) -> u64 { self.fold.unread }
 
-    /// The ids the placement door ever wrote a claim record on, each read at its record now (gen3 bones/places.py
-    /// folds a row once any row of it carried `placed`).
     pub fn ever_placed(&self) -> impl Iterator<Item = &String> { self.fold.placed.iter() }
 
-    /// The instant the row was last claimed into progress (gen3 TaskRows.claim_times), or None when no row put it there.
     pub fn claimed_at(&self, id: &str) -> Option<f64> { self.fold.claimed_at.get(id).copied() }
 
     /// The report a replay key names: (the id it named, the request it carried).
@@ -291,10 +274,6 @@ impl Record {
         self.fold.reports.get(key).map(|(id, request)| (id.as_str(), request.as_str()))
     }
 
-    /// The rows `slots` index for `id`, read back from the ledger by byte offset (`ledger::rows_at`, the one id-checked
-    /// reader of a line a fold left on disk), each as gen3's history row. A slot that does not read as a whole line
-    /// naming `id` (the file was replaced, rewritten or cut under the fold) is an error: a history is never answered
-    /// short or wrong in silence.
     fn read_slots(&self, id: &str, slots: &[HistorySlot]) -> Result<Vec<Row>, String> {
         let spans: Vec<(u64, u32)> = slots.iter().map(|slot| (slot.offset, slot.len)).collect();
         let rows = crate::ledger::rows_at(self.ledger.path(), &spans, id)
@@ -338,7 +317,6 @@ impl Record {
                 .sum::<usize>()
     }
 
-    /// Every record, oldest first (gen3 Follow.items): open ones, or every one with `include_closed`.
     pub fn items(&self, include_closed: bool) -> Vec<&Row> { self.items_where(|r| include_closed || !closed(r)) }
 
     /// The records `keep` passes, in `items`' order: the filter runs before the sort, so a reader that wants a few rows
@@ -349,15 +327,11 @@ impl Record {
         out
     }
 
-    /// Run `write` under the record's writer lock, with the fold caught up first. Gen3: a lock that can't be had is
-    /// "unwritable", and nothing proceeds. Reports any single hold stretch past `fleetd.identity_scope_hold_budget_ms`
-    /// on stderr (gen3 55d7c3c40b9d `seatauth._said_hold`), once the lock is released.
+    /// Run `write` under the record's writer lock, with the fold caught up first.
     pub fn locked<T>(&mut self, write: impl FnOnce(&mut Record) -> Result<T, String>) -> Result<T, String> {
         self.locked_to(&mut std::io::stderr(), write)
     }
 
-    /// [`Record::locked`], its hold warning written to `sink` after the lock is released: a slow sink holds no writer, and
-    /// one that will not take the line never changes the answer (gen3 02c39651182b).
     pub fn locked_to<T>(&mut self, sink: &mut impl Write, write: impl FnOnce(&mut Record) -> Result<T, String>) -> Result<T, String> {
         let held = self.writer_guard()?;
         let (began, budget_ms) = (std::time::Instant::now(), self.settings.identity_scope_hold_budget_ms);
@@ -380,8 +354,6 @@ impl Record {
         self.ledger.lock().map_err(|f| self.fault(f))
     }
 
-    /// Append one whole row under the held lock (gen3 `_publish_unlocked`): admitted against the record it expects,
-    /// within the line cap, written, synced, sealed and folded.
     pub fn publish(&mut self, mut row: Row, expect: Expect) -> Result<Row, String> {
         let id = s(&row, "id").to_owned();
         let current = self.fold.records.get(&id);
@@ -410,8 +382,6 @@ impl Record {
         }
         let line = self.ledger.line(&row).map_err(|f| self.fault(f))?;
         if self.fence.read()?.is_none() && self.ledger.offset() > 0 {
-            // gen3 `_append_rows_unlocked`: an existing record no fence ever covered stays compatible and takes the row
-            // unfenced (gen3 refuses only a criteria capture there, which gen5's record does not write).
             self.ledger.append_line(&line).map_err(|f| self.fault(f))?;
         } else {
             self.fenced(&line)?;
@@ -420,9 +390,6 @@ impl Record {
         Ok(row)
     }
 
-    /// gen3 `_append_rows_unlocked` (fleetd/follow.py:1135-1162): the pending intent naming the line, the append, then the
-    /// committed cursor past it. A failure between the two leaves the intent pending, which every read then refuses until
-    /// an operator reconciles it, as gen3's does.
     fn fenced(&mut self, line: &[u8]) -> Result<(), String> {
         let path = self.ledger.path().to_path_buf();
         let file = open_no_follow(&path, OpenOptions::new().read(true).write(true).create(true).mode(0o600), true)
@@ -454,7 +421,6 @@ fn meta_key(path: &Path) -> Option<(u64, u64, u64)> { std::fs::symlink_metadata(
 fn meta_id(path: &Path) -> Option<[i64; 5]> { std::fs::symlink_metadata(path).map(|m| fence::identity(&m)).ok() }
 fn reconcile_err(msg: &str, doc: &Doc) -> String { format!("{msg}; restore exact retained bytes, then reconcile --cursor {}", doc.token()) }
 
-/// Project one ledger row into gen3's 7-field history entry (`at`, `ev`, `state`, `by`, `note`, `round`, `was`).
 fn history_row(row: &Row) -> Row {
     let mut entry: Row = ["at", "ev", "state", "by", "note"].into_iter()
         .map(|k| (k.into(), row.get(k).cloned().unwrap_or(Value::Null)))
@@ -464,8 +430,6 @@ fn history_row(row: &Row) -> Row {
     entry
 }
 
-/// gen3 follow.py LEDGER_STATUS with task_row's ended words (follow.py:1319): the ledger status a native record state
-/// reads as, or None for a state no row status names. The one table every reader of a record's status word goes through.
 fn ledger_status(state: &str) -> Option<&'static str> {
     Some(match state {
         "open" | "orphaned" => "open",
@@ -481,27 +445,19 @@ pub fn status(row: &Row) -> &'static str {
     match ledger_status(s(row, "state")) { Some(open @ ("open" | "in_progress")) => open, _ => "closed" }
 }
 
-/// gen3 capboard open_status's word: the row's ledger `status` where it carries one, else its native `state` in the
-/// status word it means; None for a row with neither. A native record carries `state` and no `status`, so a reader of
-/// raw records that reads `status` alone counts none of them (gen3 capboard.py open_status, 12-01).
 pub fn status_word(row: &Row) -> Option<&str> {
     row.get("status").and_then(Value::as_str).or_else(|| ledger_status(s(row, "state")))
 }
 
-/// gen3 taskrows.owner_of: the row's real owner, or "" for none or a display placeholder (UNOWNED, -).
 pub fn owner_of(row: &Row) -> &str {
     let owner = s(row, "owner").trim();
     if owner.eq_ignore_ascii_case("unowned") || owner == "-" { "" } else { owner }
 }
 
-/// gen3 taskrows.OPEN_STATUSES: the statuses a row is open under.
 pub const OPEN_STATUSES: [&str; 2] = ["open", "in_progress"];
 
-/// gen3 taskrows.P0_UNSTATED: the `p0_because` a top-priority row filed on the filer's word alone carries.
 pub const P0_UNSTATED: &str = "UNSTATED: the filer's own claim (no --owner-asked, no --p0-because)";
 
-/// gen3 taskrows.rank_key: (rank, sort key). A declared label outranks every priority (a negative slot); an unranked row
-/// sorts after every rank; then numbered ids numerically, slugs by name, own-ledger ids by prefix and number.
 pub type RankKey = (i64, (u8, String, u64, String));
 
 pub fn rank_key(row: &Row, priorities: &[String], rank: &crate::settings::Rank) -> RankKey {
@@ -514,7 +470,6 @@ pub fn rank_key(row: &Row, priorities: &[String], rank: &crate::settings::Rank) 
             let mut got = row.get("priority").and_then(Value::as_str);
             let top = priorities.first().map(String::as_str).unwrap_or("P0");
             if s(row, "p0_because") == P0_UNSTATED && got == Some(top) {
-                // gen3 _p0_unstated_rank: the dial when it is a rank, else the shipped P1 when that is, else the lowest.
                 got = [rank.p0_unstated_rank.as_str(), "P1"].into_iter()
                     .find(|r| priorities.iter().any(|p| p == r))
                     .or(priorities.last().map(String::as_str));
@@ -525,7 +480,6 @@ pub fn rank_key(row: &Row, priorities: &[String], rank: &crate::settings::Rank) 
     (first, sort_key(s(row, "id")))
 }
 
-/// gen3 taskrows.sort_key: `task/N` (any spelling taskrows' _NUM_ID reads) by number, then slugs, then own-ledger ids.
 fn sort_key(id: &str) -> (u8, String, u64, String) {
     if let Some(n) = num_id(id) { return (0, String::new(), n, String::new()); }
     match own_id(id) {
@@ -534,7 +488,6 @@ fn sort_key(id: &str) -> (u8, String, u64, String) {
     }
 }
 
-/// gen3 taskrows._NUM_ID: `N`, `#N`, `task/N` or `task-N` (1-6 digits, any case, spaces around).
 pub fn num_id(token: &str) -> Option<u64> {
     let lower = token.trim().to_ascii_lowercase();
     let rest = lower.strip_prefix("task/").or_else(|| lower.strip_prefix("task-")).unwrap_or(&lower);
@@ -543,7 +496,6 @@ pub fn num_id(token: &str) -> Option<u64> {
         .then(|| digits.parse().ok()).flatten()
 }
 
-/// gen3 taskroutes.sort_key over PROJECT_ID: an unqualified `prefix/N` or `prefix#N` whose prefix is not `task`.
 fn own_id(id: &str) -> Option<(&str, u64)> {
     let t = id.trim();
     let at = t.rfind(['/', '#'])?;
@@ -555,9 +507,6 @@ fn own_id(id: &str) -> Option<(&str, u64)> {
     (prefix_ok && n_ok && !prefix.eq_ignore_ascii_case("task")).then(|| (prefix, n.parse().unwrap_or(0)))
 }
 
-/// gen3 taskrows.normalize_id with the fold's own-ledger routes: every spelling of a task id as `task/<n>` or
-/// `task/<slug>`, or None (unparseable, never absent). Gen5's record publishes no own-ledger route, so a `prefix/N` id
-/// normalizes to nothing, as gen3's does over a fold with no routes.
 pub fn normalize_id(token: &str) -> Option<String> {
     if let Some(n) = num_id(token) { return Some(format!("task/{n}")); }
     let lower = token.trim().to_ascii_lowercase();
@@ -569,8 +518,6 @@ pub fn normalize_id(token: &str) -> Option<String> {
     ok.then(|| format!("task/{slug}"))
 }
 
-/// gen3 taskrows.claim_epoch over two accepted rows: a row in progress under an owner its prior did not hold it under,
-/// at a new instant, is a claim; its `at`.
 fn claim_epoch(row: &Row, prior: Option<&Row>) -> Option<f64> {
     if status(row) != "in_progress" || owner_of(row).is_empty() { return None; }
     if let Some(p) = prior {
@@ -579,9 +526,6 @@ fn claim_epoch(row: &Row, prior: Option<&Row>) -> Option<f64> {
     f(row, "at")
 }
 
-/// A ledger fault in the task record's own words (gen3 fleetd/follow.py and fleetd/ledgerfile.py).
-/// sha256 hex of the first `n` bytes of `path`. A short file hashes what it holds, which will not
-/// match a fence that names `n`.
 fn prefix_sha(path: &Path, n: u64) -> Result<String, String> {
     let mut file = open_no_follow(path, OpenOptions::new().read(true), true).map_err(|e| format!("native task source: {e}"))?;
     let (mut hasher, mut left, mut buf) = (Sha256Running::new(), n, [0u8; 8192]);
@@ -663,7 +607,7 @@ mod tests {
     #[test]
     fn record_history_does_not_keep_note_bodies_resident_in_ram() {
         let dir = std::env::temp_dir().join(format!(
-            "gen5-record-history-heap-{}",
+            "current-record-history-heap-{}",
             std::process::id()
         ));
         let _ = std::fs::remove_dir_all(&dir);
@@ -711,7 +655,7 @@ mod tests {
     /// rows as this one's or drop the rows that did not read.
     #[test]
     fn a_history_slot_that_reads_another_row_or_nothing_is_an_error_never_a_short_history() {
-        let dir = std::env::temp_dir().join(format!("gen5-record-history-slots-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("current-record-history-slots-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("follow.jsonl");
@@ -747,10 +691,9 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// The history index is bounded by `tasks.record_history_max_rows`/`_max_bytes` (12-14 heap census:
-    /// ~33 MB, ~26k slots, reported UNBOUNDED). Past a cap the fold evicts oldest-offset slots first; an
-    /// id that lost any refuses its history BY NAME — never a short one — while the record itself
-    /// (latest row per id, `records`) still answers whole. Under the caps nothing evicts.
+    /// The history index is bounded by `tasks.record_history_max_rows`/`_max_bytes`. Past a cap the fold evicts
+    /// oldest-offset slots first; an id that lost any refuses its history BY NAME — never a short one — while the
+    /// record itself (latest row per id, `records`) still answers whole. Under the caps nothing evicts.
     #[test]
     fn the_history_index_evicts_past_its_bounds_and_refuses_by_name_never_short() {
         let ledger_rows = |ids: &[(&str, usize)]| {
@@ -771,7 +714,7 @@ mod tests {
         };
         let open = |tag: &str, settings: &str| {
             let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
-            let dir = std::env::temp_dir().join(format!("gen5-record-history-bound-{tag}-{}-{nanos}", std::process::id()));
+            let dir = std::env::temp_dir().join(format!("current-record-history-bound-{tag}-{}-{nanos}", std::process::id()));
             let _ = std::fs::remove_dir_all(&dir);
             std::fs::create_dir_all(&dir).unwrap();
             std::fs::write(dir.join("follow.jsonl"), ledger_rows(&[("task/1", 8), ("task/2", 8)])).unwrap();
@@ -821,7 +764,7 @@ mod tests {
     #[test]
     fn evicted_id_does_not_reenter_history_or_starve_healthy_ids() {
         let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
-        let dir = std::env::temp_dir().join(format!("gen5-record-evicted-starve-{}-{nanos}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("current-record-evicted-starve-{}-{nanos}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
 
@@ -867,7 +810,7 @@ mod tests {
     #[test]
     fn reread_with_lowered_history_bounds_immediately_trims_index() {
         let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
-        let dir = std::env::temp_dir().join(format!("gen5-record-reread-trim-{}-{nanos}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("current-record-reread-trim-{}-{nanos}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
 
@@ -926,7 +869,7 @@ mod tests {
     #[test]
     fn census_splits_record_latest_rows_from_bounded_history_index() {
         let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
-        let dir = std::env::temp_dir().join(format!("gen5-record-census-split-{}-{nanos}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("current-record-census-split-{}-{nanos}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
 
@@ -969,6 +912,56 @@ mod tests {
             hist.bytes.unwrap_or(u64::MAX) < 5_000,
             "tasks.record.history must measure only the compact history index, apart from records: {hist:?}"
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn follow_checkpoint_tail_bytes_and_read_lock_wait_ms_take_effect() {
+        let dir = std::env::temp_dir().join(format!("fleetd-tasks-follow-cp-lock-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let row = serde_json::json!({
+            "id": "task/1", "kind": "task", "state": "open",
+            "at": 1_700_000_000.0, "created": 1_700_000_000.0, "ev": "add", "by": "tester", "title": "hello"
+        });
+        std::fs::write(dir.join("follow.jsonl"), format!("{row}\n")).unwrap();
+        std::fs::write(
+            dir.join("settings.json"),
+            r#"{"follow.fold_checkpoint_tail_bytes": 500, "follow.read_lock_wait_ms": 0}"#,
+        )
+        .unwrap();
+
+        let tasks = crate::Tasks::open(&dir);
+        // 1. follow.fold_checkpoint_tail_bytes bounds when a checkpoint is due.
+        tasks
+            .with_record(|rec| {
+                assert!(!rec.checkpoint_due, "small ledger under 500B tail should not mark checkpoint_due");
+                assert!(!rec.should_checkpoint(0), "small ledger under 500B tail should not checkpoint");
+                let cur = rec.ledger.offset();
+                assert!(!rec.should_checkpoint(cur), "unmoved fold never checkpoints");
+                Ok(())
+            })
+            .unwrap();
+        std::fs::write(
+            dir.join("settings.json"),
+            r#"{"follow.fold_checkpoint_tail_bytes": 0, "follow.read_lock_wait_ms": 0}"#,
+        )
+        .unwrap();
+        tasks
+            .with_record(|rec| {
+                assert!(rec.checkpoint_due, "tail_bytes=0 marks checkpoint_due on reread");
+                assert!(rec.should_checkpoint(0), "tail_bytes=0 checkpoints on any move");
+                let cur = rec.ledger.offset();
+                assert!(!rec.should_checkpoint(cur), "unmoved fold still never checkpoints");
+                Ok(())
+            })
+            .unwrap();
+
+        // 2. follow.read_lock_wait_ms=0 fails immediately as UNKNOWN while the fold lock is held.
+        let held = tasks.folds.record.lock().unwrap();
+        let err = tasks.with_record(|_| Ok(())).expect_err("contended lock must return UNKNOWN");
+        drop(held);
+        assert!(err.contains("UNKNOWN") && err.contains("follow.read_lock_wait_ms"), "{err}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

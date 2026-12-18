@@ -1,11 +1,4 @@
-//! `fleet capsule <session-id-prefix>` (duty 1): the session's era on HEAD before its last activity, as local time,
-//! and the commands to stand it up; prints commands, writes nothing. Ported from gen3's Rust arm (fleet-rebuild
-//! a760f49072 rust/crates/fleetd-bin/src/cli_capsule.rs) onto gen5's seams: the catalog is [`crate::sessioncat`]'s one
-//! `cv ls` read and the bounded child runner is `fleetd_infra::child::capped`.
-//!
-//! gen3 `fleetd/sessions/verbs.py` `capsule_verb` (gen 1's `fleet/capsule.py`): help is the usage on stdout; bare or a
-//! catalog miss is a refusal; a cwd that is not a git repo (or vanished) answers the no-era lines; otherwise a bounded
-//! `git -C <cwd> rev-list -1 [--before=<local stamp>] HEAD` names the era and the worktree/resume commands.
+//! `fleet capsule <session-id-prefix>` (duty 1): the session's era on HEAD before its last activity, as local time, and the commands to stand it up; prints commands, writes nothing.
 
 use crate::sessioncat::{self, Res};
 use fleetd_infra::duty::CliAnswer;
@@ -105,7 +98,7 @@ pub fn serve(global: &Path, state_root: &Path, args: &[String]) -> CliAnswer {
     lines.push(format!("  era: {sha12} on HEAD ({when_label})"));
     lines.push(format!("  materialize:  git -C {cwd} worktree add {tree} {sha}"));
     lines.push(format!("  resume in place (safest):   fleet sessions resume {short}"));
-    lines.push(format!("  resume inside the era:      fleet rehome {short} {tree} && fleet sessions resume {short}"));
+    lines.push("  resume inside the era:      not served in fleet 0.1 (`fleet rehome` is retired); resume in place above, or run claude --resume from the materialized folder by hand".to_string());
     CliAnswer::out(0, lines)
 }
 

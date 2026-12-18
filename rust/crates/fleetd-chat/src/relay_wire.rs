@@ -1,6 +1,3 @@
-//! Native fabd flat-wire client for `room.pull` and `room.ack` (gen3 `fabd/transport.py`
-//! `call`, `_dial`, `_Gateway`, and `prove`): u32-BE length-prefixed JSON framing over a proved
-//! local Unix socket (`fabd-socket/1` SSHSIG) or an SSH gateway channel.
 
 use crate::agreement::{openssh_public_key_for_pk, sshsig_sign_ed25519};
 use crate::error::ChatError;
@@ -25,7 +22,6 @@ const GATEWAY_STDERR_MAX_BYTES: u64 = 64 << 10;
 /// One fabd RPC call: `(binding, request, timeout) -> reply`.
 pub type FabCall<'a> = dyn Fn(&Binding, &Value, Duration) -> Result<Value, Transport> + 'a;
 
-/// Typed fabd transport refusal or unreachable outcome (gen3 `client.Refused` / `client.Unreachable`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Transport { Refused { code: String, detail: String }, Unreachable(String) }
 

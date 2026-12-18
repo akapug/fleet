@@ -1,5 +1,3 @@
-// fleetd/hooks/rungs/interrupt_note.py as a hosted rule: a turn fleet interrupted, said beside the seat's next prompt.
-//
 // The rung's own decision is its gate (a subagent's prompt takes nothing), the seat, and its `if lines`. The seat is
 // `_seat.of` (the `seat.of` fact). `interrupts.take` is a read and a claim of what was read: the read is the
 // `interrupts.take` fact, which reads without consuming (`interrupts.peek`; null where Python's OSError said there is no

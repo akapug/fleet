@@ -1,15 +1,12 @@
-//! Stack breach episodes, residents counters, and sensors trust board
-//! (Gen3 `fleetd/bones/{stack_breaches,residents,sensors}.py`).
 
 use super::{fmt_g, LayerState, MeterReading, StackItem, RESIDENTS_RING_MAX};
-use fleetd_infra::fs::{replace_atomic, ReplaceOptions};
+use fleetd_infra::fs::{read_regular, replace_atomic, ReplaceOptions};
 use fleetd_infra::json::{decode, encode, py_eq_int};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 
-// -- Stack breach episodes (fleetd/bones/stack_breaches.py) ---------------------------------------------------------
 
 pub const BREACH_PARTS: [&str; 2] = ["land", "release"];
 
@@ -104,10 +101,13 @@ impl BreachEpisodes {
             unread: false,
         };
         if let Some(p) = path {
-            if p.exists() {
-                match std::fs::read(&p).and_then(|b| {
-                    decode::<Value>(&b).map_err(|e| std::io::Error::other(e.to_string()))
-                }) {
+            match read_regular(&p) {
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => {
+                    ep.unread = true;
+                    ep.error = Some(format!("breach state unreadable: {e}"));
+                }
+                Ok(b) => match decode::<Value>(&b) {
                     Ok(doc) => {
                         if py_eq_int(doc.get("v"), 1) {
                             if let Ok(rows) = serde_json::from_value::<
@@ -133,7 +133,7 @@ impl BreachEpisodes {
                         ep.unread = true;
                         ep.error = Some(format!("breach state unreadable: {e}"));
                     }
-                }
+                },
             }
         }
         ep
@@ -423,7 +423,6 @@ impl BreachEpisodes {
     }
 }
 
-// -- Residents (fleetd/bones/residents.py) --------------------------------------------------------------------------
 
 const MB: f64 = 1024.0 * 1024.0;
 /// Linux kernel `USER_HZ` (`sysconf(_SC_CLK_TCK)`): converts `/proc/<pid>/stat` start ticks to seconds.
@@ -431,26 +430,20 @@ const CLK_TCK: f64 = 100.0;
 
 #[derive(Clone, Debug)]
 pub struct ResidentSettings {
-    /// `stack.hub.resident_read_window_s`: the one window both io counters are judged over (gen3 2638ba3bc693).
     pub read_window_s: f64,
     pub read_mbps: f64,
     /// `stack.hub.hook_start_grace_s` (default 420): kernel age of a resident unit's oldest live process before
     /// `resident read rate` is judged, keeping post-start warm-up bursts out of the window (0 = from start).
     pub read_warmup_s: f64,
-    /// `stack.hub.resident_write_mbps` (gen3 fleetd/defaults.d/bones.json, default 2.0): the bar on a resident's write rate.
     pub write_mbps: f64,
     pub growth_window_s: f64,
     pub growth_min_s: f64,
-    /// `stack.hub.resident_growth_floor_s` (gen3 c57407c49026, default 300): the sub-window whose least sample is
-    /// a floor of the resident memory growth slope.
     pub growth_floor_s: f64,
     pub growth_mb_h: f64,
-    /// `stack.hub.resident_growth_warmup_s` (gen3 dc326d1ec627, default 1800): kernel age before growth is judged (0 = from start).
     pub growth_warmup_s: f64,
     pub call_cores_pct: f64,
 }
 
-/// The named defaults of settings.rs (gen3 fleetd/defaults.d/bones.json): the stack look reads the live values at each look.
 impl Default for ResidentSettings {
     fn default() -> Self {
         super::look::LookSettings::defaults().residents
@@ -470,11 +463,7 @@ pub struct ResidentUnitSample {
     pub rchar: Option<u64>,
     pub rss_kb: Option<u64>,
     pub smaps_rss_kb: Option<u64>,
-    /// The resident's processes' summed `wchar` from the same /proc/<pid>/io read as `rchar` (gen3 2638ba3bc693
-    /// fleetd/bones/residents.py `_io`); None where it did not read, never a zero. The `resident write rate` item's counter.
     pub wchar: Option<u64>,
-    /// Per-process `(pid, start_ticks) -> (status VmRSS kB, smaps_rollup Rss kB)` read between two reads of that
-    /// process's own start ticks (gen3 bb7f085da633). `None` only for legacy single-process struct literals.
     #[allow(clippy::type_complexity)]
     pub procs: Option<BTreeMap<(u32, u64), (Option<u64>, Option<u64>)>>,
     /// Per-process `(pid, start_ticks) -> (rchar, wchar)` read between two reads of that process's own start ticks so a
@@ -491,17 +480,12 @@ pub struct ResidentSnapshot {
     pub residents: Option<BTreeMap<String, ResidentUnitSample>>,
     pub call_usec: Option<BTreeMap<String, u64>>,
     pub call_tracked: Option<Vec<String>>,
-    /// Host uptime in seconds from `/proc/uptime` read once per look (gen3 dc326d1ec627).
     pub uptime_s: Option<f64>,
 }
 
 /// Per-unit `(window_rate, short_or_smaps_rate, span_s)` derived by `ResidentState`.
 pub type ResidentRateMap = BTreeMap<String, (Option<f64>, Option<f64>, f64)>;
 
-/// One resident's judged memory growth (gen3 `residents._growth` after bb7f085da633, dc326d1ec627, c57407c49026):
-/// the status VmRSS floor slope and the `smaps_rollup` Rss floor slope over identical sub-windows (MiB/h, None under
-/// three floors, inside warm-up, or an unread newest look), the span, the top grower pid, the floors the slope was
-/// fit on and the peak sample (MiB).
 #[derive(Clone, Debug, PartialEq)]
 pub struct ResidentGrowth {
     pub mb_h: Option<f64>,
@@ -525,8 +509,6 @@ pub struct ResidentState {
     pub has_call_usec: bool,
 }
 
-/// Least-squares slope through the minimum sample of each full `window`-wide sub-window counted back from `end`
-/// (gen3 `fleetd/floorslope.py`, `c57407c49026`). Fewer than 3 full sub-windows yields `None`.
 fn floor_slope_bounded(
     points: &[(f64, f64)],
     window: f64,
@@ -589,9 +571,6 @@ fn floor_slope_bounded(
     (Some(sxy / sxx), n, Some(peak))
 }
 
-/// Least-squares slope through the minimum sample of each full `window`-wide sub-window counted back from the
-/// newest point (Gen3 `fleetd/floorslope.py` `floor_slope`, `c57407c49026`). Under three floors returns `None`.
-/// The one copy: duty 13's `resident_growth` reads it from here.
 pub fn floor_slope(points: &[(f64, f64)], window: f64) -> (Option<f64>, usize, Option<f64>) {
     if points.is_empty() {
         return (None, 0, None);
@@ -644,7 +623,6 @@ fn rate_of(rows: &[(f64, Option<u64>)], since: f64) -> (Option<f64>, f64) {
     (Some((last.1 as f64 - first.1 as f64) / span), span)
 }
 
-/// Gen3 `residents._mbps`: (MB/s of one counter over the rows at or after `since`, MB/s over the last look alone, span).
 fn mbps_of(rows: &[(f64, Option<u64>)], since: f64) -> (Option<f64>, Option<f64>, f64) {
     let (long, span) = rate_of(rows, since);
     let (short, _) = rate_of(&rows[rows.len().saturating_sub(2)..], since);
@@ -749,9 +727,6 @@ impl ResidentState {
             let mut write = BTreeMap::new();
             let mut growth = BTreeMap::new();
             for (unit, cur_sample) in res {
-                // Two counters of one /proc/<pid>/io read, judged over one window (gen3 residents.py `_rates`).
-                // Read rate additionally skips post-start warm-up (`read_warmup_s`, keyed on the unit's oldest live
-                // process) so a front restart's cold reads never page Layer 1 broken for the next 10 minutes.
                 let since = now - settings.read_window_s;
                 let read_since = since.max(unit_read_warm_from(
                     cur_sample,
@@ -779,9 +754,6 @@ impl ResidentState {
                         series.push((*at, got));
                     }
                     read.insert(unit.clone(), mbps_of_procs(&series, read_since, |(r, _)| r));
-                    // A write rate can page on its own, so old endpoints are no current measurement: any live
-                    // process that already had a wchar counter in this episode must still read wchar on this look
-                    // (gen3 cbb07c9cc6).
                     let current = series.last().is_some_and(|(_, cur)| {
                         if !cur.values().any(|&(_, w)| w.is_some()) {
                             return false;
@@ -820,8 +792,6 @@ impl ResidentState {
                         series.iter().map(|(at, s)| (*at, f(s))).collect()
                     };
                     read.insert(unit.clone(), mbps_of(&column(|s| s.rchar), read_since));
-                    // A write rate can page on its own, so old endpoints are no current measurement: a unit whose wchar did
-                    // not read this look has no write rate (gen3 cbb07c9cc6).
                     let wchar_rows = column(|s| s.wchar);
                     let current = wchar_rows.last().is_some_and(|(_, w)| w.is_some());
                     write.insert(
@@ -830,7 +800,6 @@ impl ResidentState {
                     );
                 }
 
-                // Per-process floor-slope growth past warm-up (gen3 bb7f085da633, dc326d1ec627, c57407c49026).
                 let cur_procs = sample_procs(cur_sample);
                 struct ProcGrowth {
                     pid: u32,
@@ -981,10 +950,6 @@ impl ResidentState {
 
     pub fn items(&self, settings: &ResidentSettings) -> Vec<StackItem> {
         let mut out = Vec::new();
-        // One window for both io counters (gen3 residents.py `items`): two columns of one /proc/<pid>/io read, so the read
-        // and the write of one burst are judged over one span. The write rate has no second method (gen3 aa9b8bb24e): a
-        // quiet last look inside a storm leaves it broken. With only some residents measured it names the coverage, and a
-        // quiet subset reads unmeasured, never ok (gen3 cbb07c9cc6); the read rate's item is unchanged.
         let need = settings.read_window_s / 2.0;
         let io_items = [
             ("resident read rate", &self.resident_read, settings.read_mbps, false),
@@ -997,7 +962,6 @@ impl ResidentState {
                 .filter_map(|(u, (mbps, _, span))| (*span >= need).then_some((u, (*mbps)?, *span)))
                 .collect();
             let bar = format!("< {} MB/s", fmt_g(bar_mbps));
-            // Gen3 `_worst` is Python's max: the first of equal rates names the item.
             let worst = measured.iter().copied().reduce(|best, row| if row.1 > best.1 { row } else { best });
             let Some((unit, mbps, span)) = worst else {
                 let msg = if !write && settings.read_warmup_s > 0.0 {
@@ -1136,7 +1100,6 @@ impl ResidentState {
     }
 }
 
-// -- Sensors & trust state machine (fleetd/bones/sensors.py) --------------------------------------------------------
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -1253,7 +1216,6 @@ pub struct SensorJudgeConfig {
     pub one_window: bool,
 }
 
-/// Fold one comparison into `SensorTrust` (exact Gen3 `sensors._judge` transitions).
 pub fn judge_sensor(
     t: &mut SensorTrust,
     agree: Option<bool>,
@@ -1426,9 +1388,6 @@ impl SensorBoard {
     }
 }
 
-/// Second-method comparison for `hub.resident_memory_growth` (gen3 `sensors.py` `check_resident_growth`,
-/// `bb7f085da633` + `c57407c49026`): compares `status VmRSS` floor slopes against `smaps_rollup Rss` floor slopes
-/// unit by unit across every measured resident rather than refusing unless every resident has a span.
 #[cfg(test)]
 pub(crate) fn check_resident_growth(
     state: &ResidentState,
@@ -1484,11 +1443,8 @@ mod resident_growth_tests {
     use crate::stack_pass::layer_state;
     use crate::stack_pass::look::{self, LookSettings};
 
-    // Fixture unit names: the growth logic is unit-name-agnostic, so the gen5-era live unit plus a
-    // synthetic peer exercise the same two-resident paths the gen3 front/rs pair did. The gen3
-    // two gen3 unit names can no longer run (gen3 archived 12-12), so they are not kept even as fixtures.
-    const FRONT: &str = "fleet-fleetd-gen5.service";
-    const RS: &str = "fleet-fleetd-gen5-peer.service";
+    const FRONT: &str = "fleet-fleetd-current.service";
+    const RS: &str = "fleet-fleetd-current-peer.service";
     const STEP: f64 = 30.0;
     const T0: f64 = 10_000.0;
     const WARM_UPTIME: f64 = 10_000.0;
@@ -1654,7 +1610,7 @@ mod resident_growth_tests {
         let item = growth_item(&st, &settings);
         assert_eq!(item.state, LayerState::Unmeasured, "{item:?}");
         assert!(
-            item.reading.contains("1 of 2 residents measured; under 900s: fleet-fleetd-gen5-peer.service"),
+            item.reading.contains("1 of 2 residents measured; under 900s: fleet-fleetd-current-peer.service"),
             "{item:?}"
         );
         let (agree, said) = check_resident_growth(&st, &settings, 25.0);
@@ -1950,5 +1906,56 @@ mod resident_growth_tests {
         }
         assert_eq!(growth_item(&st3, &wide_floor).state, LayerState::Unmeasured);
         assert_eq!(check_resident_growth(&st3, &wide_floor, 25.0).0, None);
+    }
+
+    #[test]
+    fn breach_episodes_open_refuses_symlink_dangling_symlink_and_directory() {
+        use std::os::unix::fs::symlink;
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.subsec_nanos());
+        let tmp = std::env::temp_dir().join(format!(
+            "fleetd-bones-watch-breach-{}-{nanos}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+
+        // Live symlink to valid v1 JSON must be refused (unread = true).
+        let target = tmp.join("outside.json");
+        std::fs::write(&target, r#"{"v": 1, "episodes": {}, "clears": {}}"#).unwrap();
+        let link = tmp.join("breaches-live.json");
+        symlink(&target, &link).unwrap();
+        let ep_live = BreachEpisodes::open(BreachSettings::default(), Some(link));
+        assert!(ep_live.unread, "live symlink must mark breach state unread");
+        assert!(ep_live.error.is_some(), "live symlink must record error");
+
+        // Dangling symlink must be refused (unread = true), never silently treated as absent.
+        let dangling = tmp.join("breaches-dangling.json");
+        symlink(tmp.join("does-not-exist.json"), &dangling).unwrap();
+        let ep_dangling = BreachEpisodes::open(BreachSettings::default(), Some(dangling));
+        assert!(
+            ep_dangling.unread,
+            "dangling symlink must mark breach state unread"
+        );
+        assert!(
+            ep_dangling.error.is_some(),
+            "dangling symlink must record error"
+        );
+
+        // Directory at state path must be refused (unread = true).
+        let dir_path = tmp.join("breaches-dir.json");
+        std::fs::create_dir(&dir_path).unwrap();
+        let ep_dir = BreachEpisodes::open(BreachSettings::default(), Some(dir_path));
+        assert!(ep_dir.unread, "directory path must mark breach state unread");
+        assert!(ep_dir.error.is_some(), "directory path must record error");
+
+        // Genuinely absent path stays clean (unread = false, error = None).
+        let absent = tmp.join("breaches-absent.json");
+        let ep_absent = BreachEpisodes::open(BreachSettings::default(), Some(absent));
+        assert!(!ep_absent.unread, "absent path must stay clean");
+        assert!(ep_absent.error.is_none(), "absent path must have no error");
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

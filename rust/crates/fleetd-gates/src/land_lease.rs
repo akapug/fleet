@@ -1,16 +1,3 @@
-//! Duty 4 `fleet land lease pass SEAT [--fix TEXT] [--because TEXT]` and
-//! `fleet land lease release [--because TEXT]` (gen3 `fleetd/landlease.py` + `land/pushhook/bnwlease.py`,
-//! `cli_landlease.rs`, task/13229).
-//!
-//! Guards preserved verbatim:
-//! - `-h` / `--help` before `--` prints `USAGE` (exit 0) and reads nothing;
-//! - argument parsing matches gen3 `_parse` (exit 2 + `USAGE`);
-//! - target seat enrollment is checked through the live `Roster` (fail closed on unknown roster);
-//! - pre-lock `dropped_skips` is re-checked under the lease write lock (concurrent `skips=` drift refuses);
-//! - holder judgement, idempotent `_passed_already` retry (live unexpired lease passed by `seat` to `to`),
-//!   `;`/newline-in-`--fix` refusal, and `skips=` drop all run under an exclusive `LockGuard`;
-//! - writes go exclusively through `fleetd_store::settings::products::Product::{set_key, revert_keys}`
-//!   so `settings-changes.jsonl` intent rows, atomic override writes, and version bumps are preserved.
 
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -67,7 +54,6 @@ fn unchanged_line(subject: &str, state: &str) -> String {
 
 fn now_epoch() -> f64 { UtcTimestamp::now().map_or(0.0, UtcTimestamp::as_unix_f64) }
 
-/// `land/landrow.py` `_SEAT = re.compile(r"\A[A-Za-z0-9._-]{1,128}\Z")`.
 fn seat_name_ok(s: &str) -> bool {
     (1..=128).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
 }
@@ -78,7 +64,6 @@ fn format_utc_minute(now: f64) -> String {
     s.get(..16).map_or(s.clone(), |head| format!("{head}Z"))
 }
 
-/// Parse an ISO-8601 instant with an explicit timezone (`Z`/`z` or `±HH...`), matching gen3 `bnwlease.parse`.
 fn parse_iso_instant_with_tz(raw: &str) -> Option<f64> {
     let s = raw.trim();
     let (_, time) = s.split_once(['T', 't', ' '])?;
@@ -295,7 +280,7 @@ mod tests {
     }
 
     #[test]
-    fn parse_args_matches_gen3() {
+    fn parse_args_matches_prior() {
         assert_eq!(parse_args(&w(&[])), Err("name pass SEAT or release".to_owned()));
         assert_eq!(parse_args(&w(&["bogus"])), Err("unknown subverb 'bogus'".to_owned()));
         assert_eq!(parse_args(&w(&["pass"])), Err("pass names the seat it hands the lease to".to_owned()));

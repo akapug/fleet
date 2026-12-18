@@ -1,6 +1,6 @@
-//! What a PNG says in words. Its pixels are compressed bytes, and a short private name turns up in them by chance (12-15:
-//! 24 hits in two README pictures that hold no text at all), so a name scan of those bytes says nothing about the picture.
-//! Everything else in the file is still scanned, and a picture with a chunk that can carry words is refused whole.
+//! What a PNG says in words. Its pixels are compressed bytes, and a short private name turns up in them by chance,
+//! so a name scan of those bytes says nothing about the picture. Everything else in the file is still scanned, and
+//! a picture with a chunk that can carry words is refused whole.
 
 const SIGNATURE: &[u8] = b"\x89PNG\r\n\x1a\n";
 

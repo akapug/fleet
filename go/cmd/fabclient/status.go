@@ -12,7 +12,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/akapug/fleet-gen5/go/fabclient"
+	"github.com/akapug/fleet/go/fabclient"
 )
 
 const statusUsage = "usage: fab status [HOST] [JOB] [--job ID] [--live] [--history | --limit [N]] [--json] [--project P] [--client-root DIR]\n" +
@@ -23,8 +23,6 @@ const statusUsage = "usage: fab status [HOST] [JOB] [--job ID] [--live] [--histo
 	"its submitted, started and finished times, priority, submitter and node, and its queue wait p50/p95 by priority.\n" +
 	"fab status --pass-overs: why jobs waited since fabd started: the minutes each placement rule kept jobs off each node.\n"
 
-// cmdStatus serves both plain `fab status` (status.read via fabclient.StatusRead) and `fab status --waits`
-// (gen3 client/cmd/fabc/read.go cmdStatus / statusWaits).
 func cmdStatus(args []string) int {
 	var clientRoot, project, host, job, windowMin, until string
 	var waits, passOvers, asJSON, live, history, windowFound, untilFound, limitFound, limitDefault bool
@@ -222,7 +220,6 @@ func cmdStatusWaits(clientRoot, project, windowMin string, windowFound bool, unt
 func windowSeconds(fields map[string]any, windowMin string) bool {
 	minutes, err := strconv.ParseFloat(strings.TrimSpace(windowMin), 64)
 	secs := math.Round(minutes * 60)
-	// A window rounds to a whole second, at least one, and fits an int64 of seconds (read-after 85c32c8b P2-8).
 	if err != nil || minutes <= 0 || math.IsInf(minutes, 0) || math.IsNaN(minutes) || secs < 1 || secs >= math.MaxInt64 {
 		fmt.Fprintln(os.Stderr, "fab status: --window-min needs a positive number of minutes, at least one second and within an int64 of seconds")
 		return false
@@ -561,7 +558,7 @@ func number(v any) (float64, bool) {
 	return f, true
 }
 
-// clockZ prints an epoch as its UTC clock time ("16:02:09Z"), "-" when absent or out of range.
+// clockZ prints an epoch as its UTC clock time, "-" when absent or out of range.
 func clockZ(v any) string {
 	at, ok := number(v)
 	if !ok || at <= 0 || at >= 0x1p63 {

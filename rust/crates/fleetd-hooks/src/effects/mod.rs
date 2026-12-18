@@ -1,9 +1,5 @@
 //! Effects journal, closed effect table, validation, WAL-backed executor, and real effect sinks.
 //!
-//! Gen3 source map: `rust/crates/fleetd-rulehost/src/effects.rs` (`DECLARED_EFFECTS`, `Effect`,
-//! `Batch`, `Executor`, `Receipt`, `Sink`), `notes.rs` (`consume_note`), and `session_state.rs`
-//! (`set_state`).
-//!
 //! A rule never writes directly. Its verdict carries `effects: [{op, args}]` from the closed
 //! [`DECLARED_EFFECTS`] table. `Phase::Claim` ops execute inside [`EffectExecutor::commit`] after
 //! the `intent` row is durable and BEFORE the answer is published; `Phase::After` ops execute in
@@ -39,8 +35,7 @@ pub const DEFAULT_SCRIPT_MODE: u32 = 0o700;
 pub const DEFAULT_COMPACT_MIN_BYTES: u64 = 64 << 10;
 /// Default retention window for terminal journal calls (seconds).
 pub const DEFAULT_RETAIN_SECS: f64 = 3_600.0;
-/// Setting: seconds a finished call stays in the journal, the window a retry of its call id can still find its recorded
-/// answer in. gen3's key, default and floor (gen3 rust/crates/fleetd-hooks/src/recordfx.rs:273-282).
+/// Setting: seconds a finished call stays in the journal, the window a retry of its call id can still find its recorded answer in.
 pub const RETENTION_KEY: &str = "fleetd.effects_journal_retention_s";
 /// The least retention honoured whatever [`RETENTION_KEY`] says: past every retry a call can make of its own id.
 pub const RETRY_HORIZON_SECS: f64 = 600.0;
@@ -100,10 +95,7 @@ impl Default for EffectsConfig {
 }
 
 impl EffectsConfig {
-    /// The journal bounds from the caller's settings lookup: [`RETENTION_KEY`] (seconds, never under
-    /// [`RETRY_HORIZON_SECS`]) and [`COMPACT_MIN_BYTES_KEY`]. A missing, non-numeric or non-positive value keeps
-    /// `self`'s. gen3's `fleetd.effects_journal_compact` switch is not read: it held compaction off because gen3's
-    /// journal had a second appender (interrupt-note claims), and gen5's claims commit through this same executor.
+    /// The journal bounds from the caller's settings lookup: [`RETENTION_KEY`] (seconds, never under [`RETRY_HORIZON_SECS`]) and [`COMPACT_MIN_BYTES_KEY`].
     pub fn with_settings(self, lookup: &dyn Fn(&str) -> Option<Value>) -> Self {
         let retain_secs = match lookup(RETENTION_KEY).and_then(|v| v.as_f64()) {
             Some(secs) if secs.is_finite() && secs > 0.0 => secs.max(RETRY_HORIZON_SECS),
@@ -172,7 +164,6 @@ pub struct OpSpec {
     pub args: &'static [(&'static str, Arg)],
 }
 
-/// Closed table of every host effect op a rule may request (Gen3 `fleetd-rulehost/src/effects.rs`).
 pub const DECLARED_EFFECTS: &[OpSpec] = &[
     OpSpec { op: "record_event", phase: Phase::After, args: &[("name", Arg::Text)] },
     OpSpec { op: "bind_session", phase: Phase::After, args: &[("seat", Arg::Text), ("session", Arg::Text)] },
@@ -206,6 +197,7 @@ pub const DECLARED_EFFECTS: &[OpSpec] = &[
     OpSpec { op: "mood_ask_mark", phase: Phase::After, args: &[("state_dir", Arg::Text), ("seat", Arg::Text), ("now", Arg::Json)] },
     OpSpec { op: "stoppaused_latch", phase: Phase::After, args: &[("path", Arg::Text), ("mark", Arg::Text)] },
     OpSpec { op: "beacon_latch", phase: Phase::After, args: &[("path", Arg::Text), ("state", Arg::Text), ("epoch", Arg::Text)] },
+    OpSpec { op: "mood_latch", phase: Phase::After, args: &[("path", Arg::Text), ("epoch", Arg::Text)] },
     OpSpec { op: "inbox_latch", phase: Phase::After, args: &[("path", Arg::Text), ("ids", Arg::Json), ("seat", Arg::Text), ("session", Arg::TextOrNull), ("whole", Arg::Json)] },
     OpSpec { op: "held_latch", phase: Phase::After, args: &[("path", Arg::Text), ("kept", Arg::Texts)] },
     OpSpec { op: "sensorgate_log", phase: Phase::After, args: &[("row", Arg::Json)] },
@@ -235,24 +227,19 @@ pub const DECLARED_EFFECTS: &[OpSpec] = &[
     OpSpec { op: "replyresolve_snapshot_write", phase: Phase::After, args: &[("path", Arg::Text), ("doc", Arg::Json)] },
     OpSpec { op: "firelog_append", phase: Phase::After, args: &[("seat", Arg::Text), ("line", Arg::Text), ("home", Arg::TextOrNull)] },
     OpSpec { op: "swallow_log", phase: Phase::After, args: &[("where", Arg::Text), ("exc", Arg::Text), ("msg", Arg::Text)] },
+    OpSpec { op: "endturn_hint_spend", phase: Phase::After, args: &[("session", Arg::Text), ("id", Arg::Text), ("tool", Arg::Text)] },
+    // An edit-check finding shown on an answer: the settlement moves the session's delivered cursor past it.
+    OpSpec { op: "editcheck_spend", phase: Phase::After, args: &[("session", Arg::Text), ("offset", Arg::Text)] },
     OpSpec { op: "saiddone_record", phase: Phase::After, args: &[("seat", Arg::Text), ("rows", Arg::Json), ("state", Arg::Json)] },
-    // A prompt's rendered sample, carried from its answer to its settlement (gen3 `judge.native_after_writes_batch5`).
     OpSpec { op: "whisper_after", phase: Phase::After, args: &[("rendered", Arg::Json)] },
-    // The memory-stamp rung's rewrite of the repo memory file it read (gen3 memory_stamp.py's pk.atomic_write, made
-    // before the rung answered "stamped"): a claim, so the answer that says it is published only once it is on disk.
-    // `expect` is the text the rule read, empty for an empty file; a file that no longer reads it is never written over.
     OpSpec { op: "memory_stamp_write", phase: Phase::Claim, args: &[("path", Arg::Text), ("expect", Arg::TextOrNull), ("text", Arg::Text)] },
     // PreCompact's capture and a carried fold's consumption, written once the answer has left (crate::powercompact).
     OpSpec { op: "powercompact_precompact", phase: Phase::After, args: &[("capture", Arg::Json)] },
     OpSpec { op: "powercompact_consume", phase: Phase::After, args: &[("session", Arg::Text), ("key", Arg::Text), ("holder", Arg::Text)] },
     // A SessionStart(compact) fold's score row, written as its one terminal row once the answer reached the seat.
     OpSpec { op: "powercompact_score", phase: Phase::After, args: &[("row", Arg::Json), ("transcript", Arg::Text)] },
-    // A power-compact start's own rules restore and recovery pointer, written to the fold fallback's rules file once
-    // the answer has left (gen3 f3ad2b5c3eac start_answer's settle write; crate::powercompact::fallback::publish_pointer).
+    OpSpec { op: "powercompact_incident", phase: Phase::After, args: &[("session", Arg::Text), ("epoch", Arg::Text), ("attempt", Arg::Text), ("witness_sha", Arg::Text), ("seat", Arg::Text)] },
     OpSpec { op: "powercompact_rules", phase: Phase::After, args: &[("session", Arg::Text), ("rules", Arg::Json), ("generation", Arg::Int)] },
-    // The turn door (`away._turn_door`, cbdf06f02805): an allowed guarded PreToolUse / final Stop's post-allow
-    // settlement of a recorded owner slash command — the away flag / standing notice write and the presence latch's
-    // `door` cursor (crate::settle::turn_door). `message` may be empty (a bare `/away`), so it is Json not Text.
     OpSpec { op: "turn_door", phase: Phase::After, args: &[("chat_dir", Arg::Text), ("latch", Arg::Text), ("cursor", Arg::Json), ("verb", Arg::Text), ("message", Arg::Json), ("seat", Arg::Text), ("session", Arg::Text)] },
 ];
 
@@ -482,8 +469,6 @@ pub trait Sink: Send + Sync {
     fn apply(&self, receipt: &Receipt, effect: &ValidatedEffect) -> Result<Applied, SinkError>;
 
     /// One settled answer's `Phase::After` effect, applied once its answer has left ([`EffectExecutor::apply_after`]).
-    /// The settlement runs once per call (the duty settles each call id once and never replays one), so a sink need keep
-    /// no receipt of it: gen3's caller.after left none. The default is `apply`, for a sink with no other path.
     fn settle(&self, receipt: &Receipt, effect: &ValidatedEffect) -> Result<Applied, SinkError> {
         self.apply(receipt, effect)
     }
@@ -896,12 +881,19 @@ impl EffectExecutor {
 
     fn refresh(&self) -> Result<std::sync::MutexGuard<'_, Seen>, String> {
         let mut seen = self.seen.lock().unwrap_or_else(|e| e.into_inner());
-        let mut file = match File::open(&self.path) {
+        let mut file = match fleetd_infra::fs::open_no_follow(
+            &self.path,
+            OpenOptions::new().read(true),
+            true,
+        ) {
             Ok(f) => f,
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(seen),
             Err(err) => return Err(io_err(err)),
         };
         let meta = file.metadata().map_err(io_err)?;
+        if !meta.is_file() {
+            return Err("effect journal is not a regular file".to_owned());
+        }
         let ident = (meta.dev(), meta.ino());
         let gen = self.generation_of(&mut file)?;
         let replaced = seen.ident.is_some_and(|held| held != ident)
@@ -1101,10 +1093,7 @@ impl EffectExecutor {
             .collect())
     }
 
-    /// Run queued/failing `Phase::After` effects in order, idempotently on `(call_id, index)`: one call's
-    /// (`Some`, a settle, which reads that call alone) or every committed call's (`None`, the start). Then compact the
-    /// journal when it is [`compact_due`](Self::compact_due), so it holds what is owed plus the retention window and no
-    /// settle or start reads more: the after-work never costs what the history weighs (gen3's after spool, c251bdd5).
+    /// Run queued/failing `Phase::After` effects in order, idempotently on `(call_id, index)`: one call's (`Some`, a settle, which reads that call alone) or every committed call's (`None`, the start).
     pub fn run(&self, call_id: Option<&str>) -> Result<Ran, String> {
         let mut ran = Ran::default();
         let mut halted: BTreeSet<String> = BTreeSet::new();
@@ -1144,12 +1133,7 @@ impl EffectExecutor {
         Ok(ran)
     }
 
-    /// Apply one answered call's `Phase::After` effects in order, once its answer has left (crate::settle), through the
-    /// sink's [`Sink::settle`]: the duty settles a call once, so no receipt ledger stands behind them. `effects` is the call's whole batch, so `index` is the batch's: the
-    /// claims, committed before the answer, are skipped and never share a receipt with an After effect; so is an effect
-    /// `skip` names, one the caller writes itself (crate::settle::owns). They are never journaled: an answer that never left stages
-    /// nothing a start could replay (gen3 caller.after; codex's ruling 12-04 00:55Z). A transient failure stops the call's
-    /// rest, as `run` does. Then compact the journal when it is due, so the claims it holds stay bounded.
+    /// Apply one answered call's `Phase::After` effects in order, once its answer has left (crate::settle), through the sink's [`Sink::settle`]: the duty settles a call once, so no receipt ledger stands behind them.
     pub fn apply_after(
         &self,
         call_id: &str,
@@ -1218,7 +1202,7 @@ impl EffectExecutor {
     /// Atomically compact terminal calls older than `config.retain_secs` as of `now`.
     pub fn compact(&self, now: UtcTimestamp) -> Result<Option<Compacted>, String> {
         let now_s = now.as_unix_f64();
-        let len = match fs::metadata(&self.path) {
+        let len = match fs::symlink_metadata(&self.path) {
             Ok(meta) => meta.len(),
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
             Err(err) => return Err(io_err(err)),
@@ -1229,7 +1213,7 @@ impl EffectExecutor {
             Err(err) => return Err(io_err(err)),
         };
         let _append_guard = self.config.acquire_lock(&self.append_lock)?;
-        let raw = fs::read(&self.path).map_err(io_err)?;
+        let raw = fleetd_infra::fs::read_regular(&self.path).map_err(io_err)?;
         self.read.fetch_add(raw.len() as u64, Ordering::Relaxed);
         let whole = raw
             .iter()
@@ -1379,9 +1363,7 @@ fn sync_parent_dir(path: &Path) -> Result<(), String> {
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
-    File::open(dir)
-        .and_then(|f| f.sync_all())
-        .map_err(io_err)
+    fleetd_infra::fs::sync_dir(dir).map_err(io_err)
 }
 
 fn io_err(err: impl fmt::Display) -> String {
@@ -1416,6 +1398,61 @@ mod persistence_audit11_teeth {
         let exec = EffectExecutor::open(&journal, Arc::new(DummySink), EffectsConfig::default());
         assert!(exec.append(&JournalRow::new("intent", "c1")).is_err(), "EffectExecutor::append must refuse symlinked journal");
         assert_eq!(fs::read_to_string(&victim).unwrap(), "SENTINEL");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn refresh_and_compact_refuse_symlinked_and_dangling_journal() {
+        let dir = std::env::temp_dir().join(format!("failopen-w4-effects-rc-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let decoy = dir.join("decoy.jsonl");
+        let mut row = JournalRow::new("batch", "c1");
+        row.at = Some(1.0);
+        row.answer = Some(serde_json::json!({"decision": "allow"}));
+        row.effects = Some(Vec::new());
+        let mut line = serde_json::to_vec(&row).unwrap();
+        line.push(b'\n');
+        fs::write(&decoy, &line).unwrap();
+
+        let journal = dir.join("effects.jsonl");
+        symlink(&decoy, &journal).unwrap();
+        let exec = EffectExecutor::open(&journal, Arc::new(DummySink), EffectsConfig::default());
+        assert!(
+            exec.recorded("c1").is_err(),
+            "EffectExecutor::refresh must refuse symlinked journal"
+        );
+        let future = UtcTimestamp::from_unix_parts(9_999_999_999, 0).unwrap();
+        assert!(
+            exec.compact(future).is_err(),
+            "EffectExecutor::compact must refuse symlinked journal"
+        );
+        assert_eq!(fs::read(&decoy).unwrap(), line, "decoy journal must remain untouched");
+
+        let dangling = dir.join("dangling.jsonl");
+        symlink(dir.join("absent.jsonl"), &dangling).unwrap();
+        let exec_dangling = EffectExecutor::open(&dangling, Arc::new(DummySink), EffectsConfig::default());
+        assert!(
+            exec_dangling.recorded("c1").is_err(),
+            "EffectExecutor::refresh must refuse dangling symlink journal instead of failing open as absent"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sync_parent_dir_refuses_symlinked_directory() {
+        let dir = std::env::temp_dir().join(format!("failopen-w4-effects-syncdir-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let real = dir.join("real");
+        fs::create_dir_all(&real).unwrap();
+        let link = dir.join("link");
+        symlink(&real, &link).unwrap();
+
+        assert!(
+            sync_parent_dir(&link.join("effects.jsonl")).is_err(),
+            "sync_parent_dir must refuse symlinked parent directory"
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 }

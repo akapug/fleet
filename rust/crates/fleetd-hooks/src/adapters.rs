@@ -1,23 +1,5 @@
 //! Vendor hook event & payload adapters (`agy:*`, `devin:*`, `opencode:*`, Cursor camelCase, Grok's payload)
 //! and canonical harness gate rendering.
-//!
-//! Gen3 source map:
-//! - `rust/crates/fleetd-hooks/src/adapters.rs`
-//! - `rust/crates/fleetd-hooks/src/policy.rs:130-156` (`VENDOR_EVENT_SPELLINGS`, `hook_event_base`)
-//! - `fleetd/hooks/{agy.py, cursor.py, devin.py}`
-//!
-//! All 23 vendor event spellings:
-//! - Devin (9): `devin:SessionStart`, `devin:UserPromptSubmit`, `devin:PreToolUse`,
-//!   `devin:PostToolUse`, `devin:Stop`, `devin:SubagentStop`, `devin:PreCompact`,
-//!   `devin:PostCompact`, `devin:SessionEnd`
-//! - Cursor (8): `preToolUse`, `postToolUse`, `beforeSubmitPrompt`, `stop`,
-//!   `preCompact`, `sessionStart`, `sessionEnd`, `subagentStop`
-//! - agy (5): `agy:SessionStart`, `agy:PreToolUse`, `agy:PostToolUse`, `agy:Stop`,
-//!   `agy:PreInvocation` (dynamic: `ANSWERED_HERE` or routed to `UserPromptSubmit`)
-//! - OpenCode (1): `opencode:PreToolUse`, from fleet's own plugin (fleetd-seats opencode_plugin.js); gen3 had none
-//!
-//! Grok has no spelling of its own: it runs Claude's hook lines under Claude's event names, and only its payload says who
-//! speaks ([`adapter_for`]). Gen3 had no adapter for it (`git grep -i grok -- fleetd/hooks` at a760f49072: nothing).
 
 use std::collections::{BTreeMap, VecDeque};
 use std::path::Path;
@@ -31,7 +13,6 @@ use serde_json::{json, Map, Value};
 use crate::{Event, Judgment, Object, Verdict};
 use fleetd_infra::json::truthy as json_truthy;
 
-/// Gen3 `PreToolUse` gate refusal prefix (`fleetd/hooks/judge.py:94`).
 pub const ARGV_GUARD_PREFIX: &str = "[fleet argv-guard] BLOCKED: ";
 
 /// The agy spellings answered locally when not dynamically routed (`agy.py ANSWERED_HERE`).
@@ -57,6 +38,7 @@ pub const VENDOR_EVENT_SPELLINGS: &[(&str, Event)] = &[
     ("devin:SessionEnd", Event::SessionEnd),
     // opencode:<Event>
     ("opencode:PreToolUse", Event::PreToolUse),
+    ("opencode:SessionStart", Event::SessionStart),
     // Cursor camelCase
     ("preToolUse", Event::PreToolUse),
     ("postToolUse", Event::PostToolUse),
@@ -155,8 +137,6 @@ impl AdapterKind {
         }
     }
 
-    /// Harness whose CLI also runs `~/.claude/settings.json` hooks alongside its own (gen3 a130c4c2ac9b,
-    /// narrowed to `UserPromptSubmit` in gen3 3740f6c868a9 so guard events stay judged).
     pub fn importing_claude_hooks(harness: &str) -> Option<Self> {
         matches!(harness.trim().to_ascii_lowercase().as_str(), "devin").then_some(Self::Devin)
     }
@@ -205,7 +185,6 @@ pub struct AdaptedAnswer {
     pub context_dropped: bool,
 }
 
-/// Detect the caller's harness from environment (`fleetd/hooks/judge.py:529-537`).
 pub fn detect_harness(environ: &BTreeMap<String, String>) -> Option<String> {
     if let Some(named) = environ
         .get("FLEET_AGENT_HARNESS")
@@ -224,7 +203,6 @@ pub fn detect_harness(environ: &BTreeMap<String, String>) -> Option<String> {
     None
 }
 
-/// True when `PreToolUse` refusals should render as JSON deny (`fleetd/hooks/judge.py:540-546`).
 pub fn should_deny_json(
     environ: &BTreeMap<String, String>,
     settings: &BTreeMap<String, Value>,
@@ -320,7 +298,6 @@ pub fn render_judgment(event: Event, judgment: &Judgment, cfg: &AdapterConfig) -
                 }
             }
             if is_context_event && !judgment.notes.is_empty() {
-                // Gen3 judge._allow preserves note text and uses a tighter separator at PreToolUse.
                 let separator = if event == Event::PreToolUse { "\n" } else { "\n\n" };
                 spec.insert(
                     "additionalContext".to_string(),
@@ -328,7 +305,6 @@ pub fn render_judgment(event: Event, judgment: &Judgment, cfg: &AdapterConfig) -
                 );
             }
             let action = if event == Event::PreCompact {
-                // gen3 compactend.body: PreCompact's stdout is the summarizer's hint, the one reader of it.
                 let said = judgment.notes.iter().filter(|n| !n.is_empty()).cloned().collect::<Vec<_>>().join("\n");
                 return RenderedAnswer { action: if said.is_empty() { said } else { said + "\n" }, stderr: String::new(), exit: 0, denied: false };
             } else if spec.is_empty() {
@@ -350,7 +326,31 @@ pub fn render_judgment(event: Event, judgment: &Judgment, cfg: &AdapterConfig) -
     }
 }
 
-/// Identifies one agy invocation so `wake_pinned` delivers once per invocation (gen3 51f01fb836a8).
+/// Whether a Claude call's answer owes its session a name: a prompt or a session start of the main thread, whose session is
+/// titled by fleet's own carry message. A start names its session; a copy or a fork made inside the running process has none
+/// to carry, so Claude Code titles it from its first message, the carry's after a compaction. Any other title is a person's.
+pub(crate) fn titled_by_carry(event: Event, payload: &Object) -> bool {
+    matches!(event, Event::UserPromptSubmit | Event::SessionStart)
+        && payload.get("session_title").and_then(Value::as_str).is_some_and(|title| title.starts_with(crate::powercompact::CARRY_TAG))
+        && !payload.get("agent_id").is_some_and(json::truthy)
+}
+
+/// `action`, a Claude answer of `event`, with `title` as the session's name (Claude Code's `sessionTitle`, the same as a
+/// `/rename`) beside all it already says.
+pub(crate) fn with_session_title(event: Event, action: String, title: &str) -> String {
+    let mut doc = if action.is_empty() {
+        Map::from_iter([("hookSpecificOutput".to_string(), json!({ "hookEventName": event.as_str() }))])
+    } else {
+        match json::decode::<Value>(action.as_bytes()) {
+            Ok(Value::Object(doc)) => doc,
+            _ => return action,
+        }
+    };
+    let Some(spec) = doc.get_mut("hookSpecificOutput").and_then(Value::as_object_mut) else { return action };
+    spec.insert("sessionTitle".to_string(), Value::String(title.to_string()));
+    encode_json(&Value::Object(doc))
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum AgyInvocationKey {
     Steps(i64),
@@ -417,7 +417,6 @@ impl AdapterRuntime {
                 guard.pending.pop_front();
             }
         }
-        // Routed prompt carries this invocation's pinned lane, so a re-fired opening call sends no second one (gen3 d3cedac5).
         if let Some(opened) = self.agy_invocation(payload) {
             self.agy_mark_woken(&opened);
         }
@@ -442,7 +441,6 @@ impl AdapterRuntime {
         if !said.is_empty() { agy_steps_json(&said) } else { agy_neutral(spoken) }
     }
 
-    /// Identify an opening `agy:PreInvocation` (`invocationNum == 0`, gen3 `agy._invocation`).
     pub(crate) fn agy_invocation(&self, payload: &Object) -> Option<(String, Option<AgyInvocationKey>)> {
         if payload.get("invocationNum").and_then(Value::as_i64) != Some(0) { return None; }
         let conv = non_empty_str(payload, "conversationId")?.to_string();
@@ -468,10 +466,16 @@ impl AdapterRuntime {
         true
     }
 
-    /// Take back a wake mark under lock when delivery did not occur (gen3 f81c54bd2479 `agy._unwoken`).
     pub(crate) fn agy_unmark_woken(&self, opened: &(String, Option<AgyInvocationKey>)) {
         let mut g = self.agy.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(pos) = g.woken.iter().position(|(c, k)| c == &opened.0 && k == &opened.1) { g.woken.remove(pos); }
+    }
+
+    /// Clear in-memory wake marks for a conversation after a context boundary (fold, compaction, or session start).
+    pub(crate) fn agy_forget_conversation(&self, conv: &str) {
+        if conv.is_empty() { return; }
+        let mut g = self.agy.lock().unwrap_or_else(|e| e.into_inner());
+        g.woken.retain(|(c, _)| c != conv);
     }
 
     /// Mark a routed `agy:PreInvocation` step as served once its answer has been produced.
@@ -604,8 +608,6 @@ impl AdapterRuntime {
         let conversation = non_empty_str(payload, "conversationId")?;
         let raw_path = non_empty_str(payload, "transcriptPath")?;
         let path = fleetd_tasks::lane_census::normalize_agy_transcript_path(raw_path);
-        // agy appends its own hook-written record (source SYSTEM_SDK) AFTER the USER_INPUT it was injected for, so the
-        // opener is the newest record that is not one of those (gen3 c67ff15b, measured 12-03).
         let last = last_non_system_sdk_object(&path, self.cfg.agy_proof_bytes)?;
         let step = last.get("step_index").and_then(Value::as_i64)?;
         let content = last.get("content").and_then(Value::as_str).unwrap_or("");
@@ -753,9 +755,6 @@ impl AdapterRuntime {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Devin adapter (`fleetd/hooks/devin.py`)
-// ---------------------------------------------------------------------------
 
 const DEVIN_EXEC_FIELDS: &[&str] = &[
     "command",
@@ -886,8 +885,6 @@ fn devin_answer(
     }
     let said = out.trim();
     if matches!(event, Event::SessionStart | Event::UserPromptSubmit) && code == 0 && !said.is_empty() && !said.starts_with('{') {
-        // Devin reads a hook's context on these events from hookSpecificOutput.additionalContext and ignores plain stdout
-        // (gen3 c67ff15b, measured 12-03 on Devin CLI 3000.15.14); a Claude seat reads the plain text, so it moves here.
         let inner = py_json_obj(&[
             ("hookEventName", Value::String(event.as_str().to_string())),
             ("additionalContext", Value::String(said.to_string())),
@@ -933,9 +930,6 @@ fn devin_answer(
     }
 }
 
-// ---------------------------------------------------------------------------
-// Cursor adapter (`fleetd/hooks/cursor.py`)
-// ---------------------------------------------------------------------------
 
 fn cursor_canonical(spoken: &str) -> Option<Event> {
     match spoken {
@@ -1108,9 +1102,6 @@ fn cursor_answer(event: Event, out: &str, err: &str, code: i64) -> AdaptedAnswer
     }
 }
 
-// ---------------------------------------------------------------------------
-// Grok adapter (xai-org/grok-build at 2bdd1d6a6369, crates/codegen)
-// ---------------------------------------------------------------------------
 
 /// The other tools Grok has: none writes a file or runs a command in the seat's tree, and no rule is bound to one.
 const GROK_PLAIN: &[&str] = &[
@@ -1251,6 +1242,12 @@ fn vendor_args(tool: &str, name: &'static str, given: &mut Object) -> (&'static 
             if let Some(background) = given.remove("background") {
                 given.insert("run_in_background".to_string(), background);
             }
+            // OpenCode's `subagent` names its kind in `agent`; the brief rules read Claude's `subagent_type`.
+            if tool == "subagent" && non_empty_str(given, "subagent_type").is_none() {
+                if let Some(agent) = non_empty_str(given, "agent").map(str::to_string) {
+                    given.insert("subagent_type".to_string(), Value::String(opencode_agent_kind(&agent).to_string()));
+                }
+            }
             (name, Ok(()))
         }
         _ => (name, Ok(())),
@@ -1332,13 +1329,32 @@ fn grok_answer(event: Event, rendered: &RenderedAnswer, payload: Option<&Object>
 // ---------------------------------------------------------------------------
 
 fn opencode_canonical(spoken: &str) -> Option<Event> {
-    (spoken == "opencode:PreToolUse").then_some(Event::PreToolUse)
+    match spoken {
+        "opencode:PreToolUse" => Some(Event::PreToolUse),
+        "opencode:SessionStart" => Some(Event::SessionStart),
+        _ => None,
+    }
+}
+
+/// OpenCode's built-in subagent kind -> the brief's kind name the spawn rules read (classbrief.agent_types,
+/// READ_ONLY_TYPES): `general` is the working helper a builder brief starts; `explore` is the read-only one (`Explore`).
+/// Any other agent name is passed as the seat configured it.
+fn opencode_agent_kind(agent: &str) -> &str {
+    match agent {
+        "general" => "builder",
+        "explore" => "Explore",
+        other => other,
+    }
 }
 
 fn opencode_request(spoken: &str, payload: &Object) -> Result<(Event, Object), String> {
     let event = opencode_canonical(spoken).ok_or_else(|| format!("unknown opencode event: {spoken}"))?;
     let mut out = payload.clone();
     out.insert("hook_event_name".to_string(), Value::String(event.as_str().to_string()));
+    // A SessionStart carries no tool: the compaction carry asks it with the session and the source alone.
+    if event == Event::SessionStart {
+        return Ok((event, out));
+    }
     let tool = non_empty_str(&out, "tool_name").map(str::to_string).ok_or_else(|| "no tool_name".to_string())?;
     if let Some((_, name)) = fleetd_seats::seathooks::OPENCODE_TOOLS.iter().find(|(spoken, _)| *spoken == tool) {
         let mut given = match out.remove("tool_input") {
@@ -1358,18 +1374,17 @@ fn opencode_request(spoken: &str, payload: &Object) -> Result<(Event, Object), S
     Ok((event, out))
 }
 
-/// Grok's answer, which is Claude's with a changed input for the shell alone. The plugin has nowhere to show the model a line
-/// beside a call that runs, so advice is counted as dropped.
+/// OpenCode's answer is Grok's, and its plugin keeps a rule's advice from the before-call answer and appends it to the
+/// call's result content in execute.after (fleetd-seats opencode_plugin.js), so the advice is not dropped.
 fn opencode_answer(event: Event, rendered: &RenderedAnswer, payload: Option<&Object>) -> AdaptedAnswer {
-    let answer = grok_answer(event, rendered, payload);
-    let (doc, text) = read_out_json(&answer.action);
-    let context_dropped = extract_context_and_blocked(&doc, &text).0.is_some_and(|said| !said.is_empty());
-    AdaptedAnswer { context_dropped, ..answer }
+    let mut adapted = grok_answer(event, rendered, payload);
+    // Grok reads no SessionStart context; OpenCode's plugin reads the answer's additionalContext, so it is not dropped.
+    if event == Event::SessionStart && !rendered.action.is_empty() {
+        adapted.context_dropped = false;
+    }
+    adapted
 }
 
-// ---------------------------------------------------------------------------
-// agy adapter helpers (`fleetd/hooks/agy.py`)
-// ---------------------------------------------------------------------------
 
 fn agy_canonical(spoken: &str) -> Option<Event> {
     match spoken {
@@ -1413,10 +1428,7 @@ pub(crate) fn unread_write(payload: &Object) -> Option<String> {
     Some(format!("{why}: no rule can judge it, so it is held. Send the call again with each argument it takes."))
 }
 
-/// agy's own write tools, `write_file {Path, Content, Overwrite}` and `edit_file {Path, Target, Replacement}` or
-/// `{Path, Edits: [{Target, Replacement}]}`, under the names and fields the write rules are bound to: the name, and whether
-/// every argument read. Gen3's table had neither tool (agy.py:64), so no write rule saw them (task/13923). None for any
-/// other tool.
+/// agy's own write tools, `write_file {Path, Content, Overwrite}` and `edit_file {Path, Target, Replacement}` or `{Path, Edits: [{Target, Replacement}]}`, under the names and fields the write rules are bound to: the name, and whether every argument read.
 fn agy_write(tool: &str, given: &mut Object) -> Option<(&'static str, Result<(), String>)> {
     let name = match tool {
         "write_file" => "Write",
@@ -1703,8 +1715,6 @@ pub fn encode_json(v: &Value) -> String {
         .unwrap_or_else(|| "{}".to_string())
 }
 
-/// gen3 `judge.refusal`'s JSON deny (fleetd/hooks/judge.py): `json.dumps` of its dict, so Python's ", " and ": "
-/// separators, its key order and ASCII escapes.
 pub fn deny_json(event: Event, why: &str) -> String {
     use fleetd_infra::pyjson::{dumps_spaced, PyJson};
     dumps_spaced(&PyJson::obj([(

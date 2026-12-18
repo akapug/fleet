@@ -1,22 +1,6 @@
-//! Duty 9's half of `fleet seat rename` (`fleetd/chatread/parts/joinrename.py` `rename`, and its call into
-//! `fleetd/seatauth.py` `rename_identity`), bound to duty 2's composing verb through
-//! `fleetd_seats::record::seams::ChatIdentityRename`.
-//!
-//! GEN3'S CHAT RENAME IS TWO WRITES UNDER THE SEAT'S OWN IDENTITY: the chat projections (`roster.json`'s row and
-//! `renames.jsonl`'s alias, `.dm-redirect`, the keyed files), which are [`roster::rename`] here, and the enrolled
-//! label in the identity store (`identity.rename`, [`fleetd_seats::identity::store::rename`]). The composing verb
-//! calls this seam once for the whole chat step; the seam sequences them in gen3's order — relabel the store first,
-//! so the chat projections are journaled under the NEW label the store already answers (joinrename.py:157-179) —
-//! and its reverse undoes both.
-//!
 //! WHY BOTH HERE AND NOT ONE IN A DUTY THAT DOES NOT OWN BOTH: `roster.json` is duty 9's (this crate), the identity
 //! store is duty 2's (`fleetd-seats`). The seam lives in the crate that already depends on `fleetd-seats`
 //! (`fleetd-chat` depends on it), so no dependency edge is invented and no second writer grows.
-//!
-//! THE IDENTITY ROW IS THE CALLER'S OWN. gen3 runs `rename_identity` as the SEAT (the context its key holds in the
-//! store), never as the asking seat (`rename.py:160-178`): the relabel is authorized by the identity's own
-//! `identity.rename` grant, and the store's authorizer checks the session, incarnation, key binding and grant.
-//! [`StoreIdentity`] builds that context from the enrolled row the store reads for the key.
 
 use std::sync::Arc;
 
@@ -30,17 +14,11 @@ use crate::nativejoin::{roster_write, RosterAuthority};
 use crate::roster;
 use crate::store::ChatStore;
 
-/// Where the identity store lives for a chat front: the store's root is the private 0700 dir holding
-/// `state.sqlite3`, set by `fleetd.identity_store` under the global dir (`fleetd/defaults.d/identity.json`), else
-/// `<global>/.state/identity` — gen3 `Home`'s store dir (`storage.py` `Store.__init__`).
 pub fn store_root(global_dir: &std::path::Path) -> std::path::PathBuf {
     global_dir.join(".state").join("identity")
 }
 
 /// Duty 9's chat rename seam over one chat store and one identity-store root.
-///
-/// `label` is the seat's own name as the front proved it for THIS call (`ctx.name`): gen3 renames as the seat whose
-/// key the store holds, and the enrolled row's own label is what the context carries (`rename.py:160`).
 pub struct ChatRename {
     /// The chat store (`<state>/chat`, where `roster.json`, `renames.jsonl` and `keys/` live).
     pub chat: ChatStore,
@@ -64,11 +42,6 @@ impl ChatRename {
     }
 
     /// Relabel the enrolled identity in the store, as the identity's own context.
-    ///
-    /// gen3's context is the enrolled row's own (`seatauth.rename_identity`'s `context`): its principal, project,
-    /// session and seat, and the `identity.rename` grant its role carries. A store that will not open is `Err`: an
-    /// unreadable store is UNKNOWN, never "nothing to rename". When `lease` is provided, both the lookup read and
-    /// relabel write run under that admitted [`store::shared::StoreLease`] so rollback still commits during handover.
     fn relabel_by_key(&self, lease: Option<&store::shared::StoreLease>, public_key_hex: &str, new: &str, key: &str) -> Result<(), Error> {
         let Some(root) = self.store_root.as_deref() else {
             return Err(Error::refused("this front has no identity store to relabel the enrolled identity in"));
@@ -112,17 +85,9 @@ impl ChatRename {
         let proof = RosterAuthority::Key { public_key: public_key_hex, session: None };
         let write = roster_write(&self.chat, old.trim(), proof, None).map_err(refused)?;
         roster::rename_key(&self.chat, &write, old, new).map_err(refused)?;
-        // 1. The store's label, for the row the PLAN read (`fleetd/seats/rename.py:246-249` hands gen3's
-        //    `join.rename` the identity dict the plan already found). The key is never re-resolved from a file here:
-        //    gen3's chat rename acts on the row it was given, and a second lookup through this crate's own key
-        //    directory would relabel a different identity than the one the plan authorized — or, when that directory
-        //    is not `seats.key_dir`, none at all, while still reporting the rename done.
         if self.store_root.is_some() {
             self.relabel_by_key(lease, public_key_hex, new, key)?;
         }
-        // 2. The chat projections: roster row, alias, `.dm-redirect` (joinrename.py:157-260). gen3's chat half moves NO
-        //    key file: a seat's key lives in `seats.key_dir` and is linked under the new name by the composing verb's
-        //    `_key` step (`fleetd/seats/rename.py:301-311`), never by chat.
         roster::rename_held(&self.chat, old, new, write).map_err(refused)?;
         Ok(())
     }
@@ -137,9 +102,16 @@ impl ChatIdentityRename for ChatRename {
         self.rename_identity_inner(Some(lease), public_key_hex, old, new, key)
     }
 
+    fn undo_rename(&self, lease: Option<&store::shared::StoreLease>, public_key_hex: &str, old: &str, new: &str, key: &str) -> Result<(), Error> {
+        self.rename_identity_inner(lease, public_key_hex, new, old, &format!("{key}-back"))?;
+        let (from, to) = (crate::store::dm_room(new.trim()), crate::store::dm_room(old.trim()));
+        if self.chat.read_dm_redirect(&from).map_err(unreadable)?.as_deref() == Some(crate::store::slug(&to).as_str()) {
+            self.chat.remove_dm_redirect(&from).map_err(unreadable)?;
+        }
+        Ok(())
+    }
+
     fn enrolled(&self, public_key_hex: &str) -> Result<Option<(String, String)>, Error> {
-        // A front with no mounted store has no enrolled identity to answer for: `None` (a store-less verb process,
-        // not `Err` — the rename's chat half would be a store that is not there, which is gen3's `chat_join is None`).
         Ok(self
             .enrolled_rows()?
             .into_iter()

@@ -1,148 +1,225 @@
-// Copied from gen3 fleetd/console_chat.js at 7de2de59df72 (duty 12 slice 1, the chat page); behaviour unchanged.
-// A chat room's own script. Reading: the room opens at "new since you last looked" when there is one, a Latest button while
-// he is scrolled up, a reply's quote jumps to the row it answers, and a "notify me" for the beacon. Writing, when the page
-// carries its token, to this console's own listener (console.py `_write`, the door's handlers): post, reply, react, message a
-// seat, @ completion, and the read mark on his own gesture. One react bar moves to the row he points at, so a row carries no
-// buttons. Nothing is fetched until he acts; a write answers with one refresh of the page.
-(() => {
-const $ = s => document.querySelector(s), on = document.addEventListener.bind(document), el = t => document.createElement(t);
-const cap = {capture: true, passive: true};
-const room = () => $("section.room[data-room]"), text = () => $('form[data-write] textarea');
-$("#new")?.scrollIntoView({block: "start"});
-function latest() {
-  const rows = $("#rows"), last = rows?.lastElementChild, b = $("button.jump");
-  if (b && last) b.hidden = last.getBoundingClientRect().top < Math.min(innerHeight, rows.getBoundingClientRect().bottom) + 80;
+(()=>{
+const $=(s,d=document)=>d.querySelector(s),all=(s,d=document)=>[...d.querySelectorAll(s)],el=(t,c,w="")=>Object.assign(document.createElement(t),{className:c,textContent:w});
+const on=document.addEventListener.bind(document),cap={capture:true,passive:true};
+const pane=()=>$("[data-live]"),room=()=>$(".room[data-room]"),text=()=>$("form.post textarea"),rowOf=id=>$('#rows [data-id="'+CSS.escape(id)+'"]');
+// Storage a browser refuses is storage that remembers nothing, never a script that stops.
+const kept=(k,v)=>{try{return v===undefined?localStorage[k]:(localStorage[k]=v);}catch{}};
+// Without a room a wide window opens the one last read, else the one that spoke last; a narrow one shows the list.
+if(pane()&&!location.pathname.startsWith("/chat/dm-"))kept("fleet.chat.room",decodeURIComponent(location.pathname.slice(6)));
+else if(!pane()&&!location.search&&$(".raildrag")?.offsetWidth){
+  const l=all(".items a"),at=n=>n&&l.find(a=>decodeURIComponent(a.pathname)==="/chat/"+n),go=at(kept("fleet.chat.room"))||at($(".items").dataset.first);
+  if(go&&!$(".notice.warn"))location.replace(go.href);
 }
-on("scroll", latest, cap);
-on("click", ev => {
-  if (ev.target.closest("button.jump")) { bottom(); latest(); return; }
-  const row = ev.target.closest(".txt")?.parentNode, to = row?.dataset.reply && $('#rows article[data-id="' + CSS.escape(row.dataset.reply) + '"]');
-  if (to) { to.scrollIntoView({block: "center"}); to.classList.add("flash"); setTimeout(() => to.classList.remove("flash"), 1500); }
+$("#new")?.scrollIntoView();
+const low=r=>r.scrollHeight-r.scrollTop-r.clientHeight<40;
+// A reader at the newest message stays at it when the room's height changes: a phone's keyboard, the approval line above.
+// Only scrolling up leaves the end: a room that just got lower still stands where it stood.
+let end,top=0;
+const sized=new ResizeObserver(()=>{latest();if(end)bottom();});
+function latest(){
+  const r=$("#rows"),b=$(".jump");
+  if(b)b.hidden=end=low(r)||end&&r.scrollTop>=top;
+  top=r?.scrollTop;
+}
+on("scroll",latest,cap);
+// settle() writes the hour; a row of another day says its day too.
+function days(){
+  for(const t of all("#rows time")){
+    const d=new Date(t.dateTime);
+    if(d.toDateString()!==new Date().toDateString())t.textContent=d.toLocaleDateString([],{month:"short",day:"numeric"})+", "+t.textContent;
+  }
+}
+on("click",async ev=>{
+  const t=ev.target,row=t.closest("article");
+  if(t.matches(".jump"))bottom();
+  else if(t.matches(".whole")){
+    ev.preventDefault();
+    if("cut" in t.dataset){
+      const page=await load("?full=1&last="+all("#rows article").length*2),r=page&&all("#rows article",page).find(a=>a.dataset.id===row.dataset.id);
+      if(!r||!row.dataset.id)return location.assign(t.href);
+      $(".txt",row).textContent=$(".txt",r).textContent;delete t.dataset.cut;
+    }
+    t.textContent=row.classList.toggle("open")?"Show less":"Show more";
+  }else if(t.closest(".quote")){
+    const to=row.dataset.reply&&rowOf(row.dataset.reply);
+    if(to){to.scrollIntoView({block:"center"});to.classList.add("flash");setTimeout(()=>to.classList.remove("flash"),1500);}
+  }
 });
-// The beacon's notification asks his leave once, from his own press (a browser asks only on a gesture, and only on the desk's
-// loopback address: the phone's plain-http address has no notifications).
-function offer() {
-  if (window.Notification?.permission !== "default" || $("button.notify")) return;
-  const n = el("button"); n.type = "button"; n.className = "notify"; n.textContent = "Notify me when a row names me";
-  n.onclick = () => Notification.requestPermission().then(() => n.remove());
-  $("section.room h2")?.after(n);
+// The browser asks for leave only on a gesture, and only where the address allows notifications.
+function offer(){
+  if(window.Notification?.permission!=="default"||$(".notify"))return;
+  const n=el("button","notify","Notify me when I am named");n.type="button";
+  n.onclick=()=>Notification.requestPermission().then(()=>n.remove());
+  $(".here")?.append(n);
 }
-// Drag the room list. Width is remembered (arc.rail.chat); a double-click clears it. The phone hides the handle in CSS.
-function rail(){const h=$("#chatrail"),g=$(".chat");if(!h||!g||h.wired)return;h.wired=1;
-  const k="arc.rail.chat",c=n=>Math.max(180,Math.min(g.clientWidth>>1,n|0));
-  let w=+localStorage[k]||0,put=n=>g.style.setProperty("--railw",(w=c(n))+"px");
-  if(w)put(w);
-  h.ondblclick=()=>{localStorage[k]=0;g.style.removeProperty("--railw")};
-  h.onpointerdown=e=>{if(e.button)return;h.setPointerCapture(e.pointerId);const x=e.clientX,a=g.firstElementChild.clientWidth;
-    h.onpointermove=v=>put(a+v.clientX-x);
-    h.onpointerup=()=>{localStorage[k]=w;h.onpointermove=h.onpointerup=null}};}
-rail(); offer(); latest();
-on("swapped", () => { offer(); latest(); rail(); });
-const key = document.body.dataset.key;
-if (!key) return;
-let reply = null, acked = "", ac = [], aci = 0;
-async function send(path, body, quiet) {
-  const said = $("#said");
-  if (said && !quiet) { said.textContent = "…"; said.className = "said"; }
-  try {
-    const r = await fetch(path, {method: "POST", headers: {"Content-Type": "application/json", "X-Fleet-Page": key}, body: JSON.stringify(body)});
-    const a = await r.json().catch(() => ({error: "The console said " + r.status + "."}));
-    if (said && (!quiet || a.error)) { said.textContent = a.error || a.said || "Done."; said.className = a.error ? "said bad" : "said"; }
-    return !a.error;
-  } catch (e) { if (said) { said.textContent = "No answer from the console."; said.className = "said bad"; } return false; }
+// Drag the room list. Its width is remembered (arc.rail.chat); a double-click clears it. The phone hides the handle in CSS.
+function rail(){
+  const h=$("#chatrail"),g=$(".chat"),k="arc.rail.chat";
+  if(!h)return;
+  const put=n=>{kept(k,n);g.style.setProperty("--railw",n?Math.max(180,Math.min(g.clientWidth>>1,n))+"px":"");};
+  put(+kept(k)||0);
+  h.ondblclick=()=>put(0);
+  h.onpointerdown=e=>{
+    h.setPointerCapture(e.pointerId);
+    const a=g.firstElementChild.clientWidth-e.clientX;
+    h.onpointermove=v=>put(a+v.clientX);
+    h.onpointerup=()=>h.onpointermove=null;
+  };
 }
-// The reply line above the composer: who and what it answers, and a way out (Esc too). Drawn again after each refresh.
-function drawReply() {
-  const f = $('form[data-write="chat"]');
-  if (!f) return;
-  let line = $("p.replying");
-  if (!reply) { line?.remove(); return; }
-  if (!line) { line = el("p"); line.className = "replying"; f.before(line); }
-  line.textContent = "Replying to " + reply.who + ": " + reply.text.slice(0, 80) + " ";
-  const x = el("button"); x.type = "button"; x.textContent = "✕"; x.title = "Cancel (Esc)";
-  x.onclick = () => { setReply(null); text()?.focus(); };
-  line.append(x);
+const load=async url=>{try{return new DOMParser().parseFromString(await(await fetch(url,{headers:win?.headers()})).text(),"text/html");}catch{}};
+const flying=new Set();
+// The room as it is now. Messages on their way stay under the last row; a reader who scrolled up keeps their place.
+async function draw(){
+  const was=win,arrived=[...flying].filter(a=>a.done),page=await load(location.href),now=pane(),next=page&&$("[data-live]",page),r=$("#rows");
+  if(was!==win)return draw();
+  if(!now||!next)return;
+  if(!$("form.post",next)!==!text())return location.reload();
+  arrived.forEach(a=>flying.delete(a));
+  // A pointer already on Reply is about to press it: the room does not move under it, and Latest shows instead.
+  latest();
+  const stay=end&&!$(".reacts:hover"),edge=r.getBoundingClientRect().top,mark=all("article[data-id]",r).find(a=>a.getBoundingClientRect().bottom>edge),y=mark?.getBoundingClientRect().top;
+  const old=new Map(all("article[data-id]",r).map(a=>[a.dataset.id,a])),news=$("#new"),after=news?.nextElementSibling?.dataset.id;
+  r.replaceChildren(...$("#rows",page).children,...flying);
+  // A message that did not change stays the element it was: opened stays open, and Reply stays under the mouse.
+  for(const a of all("article[data-id]",r)){
+    const o=old.get(a.dataset.id);
+    if(o&&[".meta small",".rx",o.matches(".open")?"b":".txt"].every(s=>$(s,o)?.textContent===$(s,a)?.textContent))a.replaceWith(o);
+  }
+  if(after&&!$("#new"))rowOf(after)?.before(news);
+  $("h2",now).replaceWith($("h2",next));
+  $(".items").replaceChildren(...$(".items",page).childNodes);
+  for(const k of["gen","unread"])if(next.dataset[k])now.dataset[k]=next.dataset[k];else delete now.dataset[k];
+  document.title=page.title;$("link[rel=icon]").href=$("link[rel=icon]",page).href;
+  settle();days();
+  const same=mark&&rowOf(mark.dataset.id);
+  if(stay)bottom();
+  else{end=false;if(same)r.scrollTop+=same.getBoundingClientRect().top-y;}
+  latest();
 }
-function setReply(row) {
-  const t = text(), seed = reply ? "@" + reply.who + " " : "";
-  if (t && seed && t.value.startsWith(seed)) t.value = t.value.slice(seed.length);
-  reply = row && {id: row.dataset.id, who: row.querySelector(".meta b")?.textContent || "", text: row.querySelector(".txt")?.textContent || ""};
-  if (t && reply && !t.value.includes("@" + reply.who)) t.value = "@" + reply.who + " " + t.value;
-  drawReply();
+let line=Promise.resolve(),queued;
+const pull=()=>queued||=line=line.then(()=>{queued=0;return draw();});
+let es;
+function listen(){
+  es?.close();
+  if(!pane()||document.hidden)return;
+  es=new EventSource(pane().dataset.live);
+  es.addEventListener("hello",e=>{if(e.data!==pane()?.dataset.gen)pull();});
+  // A message being sent redraws the room when it is answered; redrawn before that, it would stand there twice.
+  es.addEventListener("change",()=>{if(![...flying].some(a=>!a.done))pull();});
+  es.addEventListener("gone",()=>es.close());
 }
-// The one react bar: the room's react set and a reply, moved to whichever row he points at or taps.
-const bar = el("span");
-bar.className = "reacts";
-function fillBar() {
-  bar.replaceChildren(...(room()?.dataset.reacts || "").split(" ").filter(Boolean).concat("↩").map(e => {
-    const b = el("button"); b.type = "button"; b.className = "react"; b.textContent = e;
-    b.title = e === "↩" ? "Reply to this row" : "React " + e;
-    return b;
-  }));
+on("visibilitychange",listen);
+// Coming back to the tab redraws the room as a moved room does, not the whole page: the box keeps its words and cursor.
+if(pane())refresh=pull;
+const ready=()=>{
+  const r=$("#rows");
+  latest();
+  if(r)sized.observe(r);
+  rail();offer();days();listen();writes();
+};
+on("swapped",ready);
+let writing;
+function writes(){
+const key=document.body.dataset.key;
+if(!key||writing)return;
+writing=1;
+let reply=null,acked="",ac=[],aci=0,told;
+// -> "" when the console took it, else why not; told is what it said of a message it took.
+async function send(path,body){
+  try{
+    const r=await fetch("/api/owner/"+path,{method:"POST",headers:{"Content-Type":"application/json","X-Fleet-Page":key,...win?.headers()},body:JSON.stringify(body)});
+    const a=await r.json().catch(()=>({error:"the console answered "+r.status}));
+    told=a.said;
+    return a.error||"";
+  }catch{return "no answer from the console";}
 }
-fillBar();
-on("pointerover", ev => {
-  const row = ev.target.closest?.("#rows article[data-id]");
-  if (row && bar.parentNode !== row.firstChild) row.firstChild.append(bar);
+function say(why,fine){const s=$("#said");if(s){s.textContent=why||fine||"";s.className=why?"said bad":"said";}}
+// The line above the box: whom and what it answers, and a way out (Esc too).
+function setReply(row){
+  const t=text(),seed=reply?"@"+reply.who+" ":"";
+  if(seed&&t.value.startsWith(seed))t.value=t.value.slice(seed.length);
+  reply=row&&{id:row.dataset.id,who:$(".meta b",row).textContent,text:$(".txt",row).textContent};
+  if(reply&&!t.value.includes("@"+reply.who))t.value="@"+reply.who+" "+t.value;
+  $(".replying")?.remove();
+  if(!reply)return;
+  const p=el("p","replying","Replying to "+reply.who+": "+reply.text.slice(0,80)+" "),x=el("button","","✕");
+  x.type="button";x.title="Cancel (Esc)";x.onclick=()=>{setReply(null);t.focus();};
+  p.append(x);t.form.before(p);
+}
+// The one react bar: the room's reactions and Reply, moved to whichever message is pointed at or tapped.
+const bar=el("span","reacts");
+on("pointerover",ev=>{
+  const row=ev.target.closest?.("#rows article[data-id]");
+  if(!row||!room()||bar.parentNode===row.firstChild)return;
+  bar.replaceChildren(...(room().dataset.reacts+" Reply").trim().split(" ").map(e=>Object.assign(el("button","react",e),{type:"button",title:e==="Reply"?e+" to this message":"React "+e})));
+  row.firstChild.append(bar);
 });
-bar.addEventListener("click", async ev => {
-  const b = ev.target.closest("button"), row = bar.closest("article"), r = room();
-  if (!b || !row || !r) return;
-  if (b.textContent === "↩") { setReply(row); text()?.focus(); return; }
-  if (await send("/api/owner/react", {room: r.dataset.room, id: row.dataset.id, emoji: b.textContent})) refresh();
+bar.addEventListener("click",async ev=>{
+  const e=ev.target.closest("button")?.textContent,row=bar.closest("article");
+  if(e==="Reply"){setReply(row);text().focus();}
+  else if(e){const why=await send("react",{room:room().dataset.room,id:row.dataset.id,emoji:e});say(why);if(!why)pull();}
 });
-// @ completion from the roster's names on the page: exact tokens only, up to eight, arrows and Enter or Tab to pick.
-function token(t) {
-  const m = /(^|\s)@([\w.-]*)$/.exec(t.value.slice(0, t.selectionStart));
-  return m && {frag: m[2].toLowerCase(), start: t.selectionStart - m[2].length - 1, end: t.selectionStart};
+// @ completion from the names on the page: exact tokens only, up to eight, arrows and Enter or Tab to pick.
+function token(t){
+  const m=/(^|\s)@([\w.-]*)$/.exec(t.value.slice(0,t.selectionStart));
+  return m&&{frag:m[2].toLowerCase(),start:t.selectionStart-m[2].length,end:t.selectionStart};
 }
-function drawAc(t) {
-  const k = token(t), names = (room()?.dataset.names || "").split(" ").filter(Boolean);
-  ac = k ? names.filter(n => n.toLowerCase().startsWith(k.frag)).slice(0, 8) : [];
-  let box = $("div.ac");
-  if (!ac.length) { box?.remove(); return; }
-  if (!box) { box = el("div"); box.className = "ac"; t.form.before(box); }
-  aci = Math.min(aci, ac.length - 1);
-  box.replaceChildren(...ac.map((n, i) => { const d = el("div"); d.textContent = "@" + n; d.className = i === aci ? "on" : ""; d.onmousedown = e => { e.preventDefault(); pick(t, i); }; return d; }));
+function drawAc(t){
+  const k=t&&token(t);
+  ac=k?pane().dataset.names.split(" ").filter(n=>n&&n.toLowerCase().startsWith(k.frag)).slice(0,8):[];
+  $(".ac")?.remove();
+  if(!ac.length)return;
+  aci=Math.min(aci,ac.length-1);
+  const box=el("div","ac");
+  box.append(...ac.map((n,i)=>Object.assign(el("div",i===aci?"on":"","@"+n),{onpointerdown:e=>{e.preventDefault();pick(t,i);}})));
+  t.form.before(box);
 }
-function pick(t, i) {
-  const k = token(t);
-  if (!k) return;
-  t.value = t.value.slice(0, k.start) + "@" + ac[i] + " " + t.value.slice(k.end);
-  const at = k.start + ac[i].length + 2;
-  t.setSelectionRange(at, at);
-  ac = []; $("div.ac")?.remove();
+function pick(t,i){
+  const k=token(t);
+  if(k)t.setRangeText(ac[i]+" ",k.start,k.end,"end");
+  drawAc();
 }
-on("input", ev => { if (ev.target.matches("form[data-write] textarea")) { aci = 0; drawAc(ev.target); } });
-on("keydown", ev => {
-  const t = ev.target;
-  if (!t.matches?.("form[data-write] textarea")) return;
-  if (ac.length && (ev.key === "ArrowDown" || ev.key === "ArrowUp")) { aci = (aci + (ev.key === "ArrowDown" ? 1 : ac.length - 1)) % ac.length; drawAc(t); ev.preventDefault(); }
-  else if (ac.length && (ev.key === "Enter" || ev.key === "Tab")) { pick(t, aci); ev.preventDefault(); }
-  else if (ev.key === "Escape") { if (ac.length) { ac = []; $("div.ac")?.remove(); } else setReply(null); }
-  else if (ev.key === "Enter" && !ev.shiftKey && !ev.isComposing) { ev.preventDefault(); t.form.requestSubmit(); }
-});
-on("submit", async ev => {
-  const f = ev.target;
-  if (!f.matches("form[data-write]")) return;
+on("input",ev=>{if(ev.target===text()){aci=0;drawAc(text());}});
+on("keydown",ev=>{
+  const t=text(),k=ev.key,n=ac.length;
+  if(ev.target!==t)return;
+  const step={ArrowDown:1,ArrowUp:n-1}[k];
+  if(n&&step){aci=(aci+step)% n;drawAc(t);}
+  else if(n&&(k==="Enter"||k==="Tab"))pick(t,aci);
+  else if(k==="Escape"){if(n)drawAc();else setReply(null);}
+  else if(k==="Enter"&&!ev.shiftKey&&!ev.isComposing)t.form.requestSubmit();
+  else return;
   ev.preventDefault();
-  const t = f.querySelector("textarea"), words = t.value.trim(), r = room();
-  if (!words) return;
-  const ok = f.dataset.write === "dm" ? await send("/api/owner/dm", {seat: f.dataset.seat, text: words})
-    : reply ? await send("/api/owner/reply", {room: r.dataset.room, to: reply.id, text: words})
-    : await send("/api/owner/chat", {room: r.dataset.room, text: words});
-  if (!ok) return;
-  t.value = ""; reply = null; drawReply();
-  await refresh(); bottom();
 });
-// The read mark moves only on his own gesture, in a visible, focused room with rows past it: a load, a refresh or a script
-// never spends his unread (the old console's rule).
-function seen(ev) {
-  const r = room(), at = r && r.dataset.unread && r.dataset.room + "@" + r.dataset.unread;
-  if (!at || !ev.isTrusted || document.hidden || !document.hasFocus() || at === acked) return;
-  acked = at;
-  send("/api/owner/chat/read", {room: r.dataset.room}, true).then(ok => { if (!ok) acked = ""; });
+on("submit",async ev=>{
+  const f=ev.target,t=text(),words=t?.value.trim(),was=reply;
+  if(t?.form!==f)return;
+  ev.preventDefault();
+  if(!words)return;
+  const a=el("article","mine pending");
+  a.append(el("div","meta","sending…"),el("div","txt",words));flying.add(a);$("#rows").append(a);bottom();
+  t.value="";setReply(reply=null);drawAc();say("");
+  const r=room()?.dataset.room,why=await(f.dataset.seat?send("dm",{seat:f.dataset.seat,text:words}):was?send("reply",{room:r,to:was.id,text:words}):send("chat",{room:r,text:words}));
+  if(!why){
+    // An approved window's plain question goes to the room's lead: say to whom, or that nobody was rung.
+    if(win)say("",told);
+    a.done=1;return pull();
+  }
+  flying.delete(a);a.remove();
+  t.value=words+(t.value&&"\n"+t.value);reply=was;
+  say("Not sent: "+why+". Your words are back in the box.");
+  pull();
+});
+// The read mark moves only on the reader's own gesture, in a visible, focused room with rows past it: a load or a redraw
+// never spends their unread. "Mark read" is that gesture with a name.
+async function seen(ev){
+  const r=room(),at=r?.dataset.unread&&r.dataset.room+"@"+r.dataset.unread;
+  if(win||!at||!ev.isTrusted||document.hidden||!document.hasFocus()||at===acked)return;
+  acked=at;
+  if(await send("chat/read",{room:r.dataset.room}))acked="";
+  else{delete r.dataset.unread;all(".room h2 .pill, [data-read]").forEach(e=>e.remove());}
 }
-for (const k of ["pointerdown", "keydown", "wheel", "touchmove"]) on(k, seen, cap);
-on("swapped", () => { fillBar(); drawReply(); });
+for(const k of["pointerdown","keydown","wheel","touchmove"])on(k,seen,cap);
+}
+ready();
 })();

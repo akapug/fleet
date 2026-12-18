@@ -1,16 +1,3 @@
-//! The configured pre-read calculation behind [`crate::PrereadCompute`] — gen3 `fleetd/preread.py`'s `run`:
-//! the diff is cut into per-file chunks, every reader drafts against the checklist under its seeds, a
-//! DIFFERENT model judges each file's drafts and then merges them, and a citation check keeps only findings
-//! whose quoted line is really in the diff. Endpoints, models, timeouts, the checklist path and the judge's
-//! key file all come from the `preread.json` config the verb already loaded — nothing here names one.
-//!
-//! `preread-deadline-and-grounding` tightens two gen3 rules: each POST has one elapsed timeout, not a
-//! fresh timeout per read, and quoted evidence must meet the character floor after trimming padding.
-//!
-//! A reader or judge failure NEVER aborts the run (gen3's rule): it is recorded against the file it happened
-//! on — `not_read` when no reader answered, `not_judged` when the drafts exist and the judge leg failed —
-//! and the remaining files are still read and judged. An `Err` here is gen3's `(None, why)`: the whole run's
-//! UNKNOWN (no merge base, an empty diff, an unreadable checklist).
 
 use crate::clock;
 use crate::git::Git;
@@ -25,21 +12,13 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-/// gen3 `preread.CAP_BYTES`: the per-file diff bound; a bigger file is sent split by hunks, and only a
-/// single over-cap hunk is cut — declared, never silent.
 const CAP_BYTES: usize = 40000;
-/// gen3 `preread.TRUNK`: the ref a row's tip is diffed against, via its merge base (config `trunk` wins).
 const TRUNK: &str = "origin/main";
 const READER_MAX_TOKENS: i64 = 3000;
-/// gen3 `preread.JUDGE_MAX_TOKENS`: the judge's budget covers its thinking — a 4000-token budget returned an
-/// EMPTY answer on every file whose drafts ran long.
 const JUDGE_MAX_TOKENS: i64 = 12000;
 const READER_TIMEOUT: u64 = 1800;
 const JUDGE_TIMEOUT: u64 = 900;
-/// gen3 `preread.QUOTE_FLOOR`: a backticked quote shorter than this matches somewhere in almost any diff.
 const QUOTE_FLOOR: usize = 8;
-/// The shipped checklist (gen3 `docs/fab/preread-checklist.md`, carried verbatim): DATA, not code — the
-/// config's `checklist` path overrides it without a release.
 const CHECKLIST_DEFAULT: &str = include_str!("checklist.md");
 
 const SYSTEM: &str = "You are a senior code reviewer. You are given a unified diff from a \
@@ -63,9 +42,6 @@ confidence 0-100 — dropping nothing that is already judged and adding nothing 
 beginning 'Dropped:' that carries every reason from the per-file judgements. Answer NONE FOUND if every \
 judgement was empty.\n\n";
 
-/// gen3 `checklist_text`: the checklist body (everything below the first `\n---\n`), or the config's path read
-/// the same way. REFUSING beats running without it: an unscaffolded council is the measured-to-recover-
-/// nothing variant.
 fn checklist_text(cfg: &Value) -> Result<String, String> {
     let (text, _path) = match cfg["checklist"].as_str().filter(|p| !p.is_empty()) {
         Some(path) => {
@@ -78,16 +54,13 @@ fn checklist_text(cfg: &Value) -> Result<String, String> {
         }
         None => (CHECKLIST_DEFAULT.to_owned(), "<shipped preread-checklist.md>"),
     };
-    // gen3 `text.partition("\n---\n")`: the body after the first separator, else the whole text.
     Ok(match text.split_once("\n---\n") {
         Some((_, body)) => body.trim().to_owned(),
         None => text.trim().to_owned(),
     })
 }
 
-/// gen3 `judge_key`: the judge's bearer token from the file the config names — ONE narrow read and ONE
-/// consumer (the judge request's Authorization header). A `api-key:` line whose head is only dashes or
-/// blank carries it; the value must look like a key (`^[A-Za-z0-9_-]{16,}$`).
+/// Every accepted value must look like a key (`^[A-Za-z0-9_-]{16,}$`).
 fn judge_key(path: &str) -> Option<String> {
     static KEYLIKE: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
     let keylike = KEYLIKE.get_or_init(|| Regex::new(r"^[A-Za-z0-9_-]{16,}$").expect("a fixed pattern"));
@@ -103,15 +76,60 @@ fn judge_key(path: &str) -> Option<String> {
             return Some(value.to_owned());
         }
     }
+    let mut in_keys = false;
+    for line in text.lines() {
+        let stripped = line.trim();
+        if let Some((head, tail)) = line.split_once("api-keys:") {
+            if head.trim().trim_start_matches('-').trim().is_empty() {
+                let tail = tail.split('#').next().unwrap_or(tail).trim();
+                if let Some(inner) = tail.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+                    for item in inner.split(',') {
+                        let value = item.trim().trim_matches('"').trim_matches('\'');
+                        if !value.is_empty() && keylike.is_match(value) {
+                            return Some(value.to_owned());
+                        }
+                    }
+                    in_keys = false;
+                } else {
+                    in_keys = tail.is_empty();
+                }
+                continue;
+            }
+        }
+        if !in_keys {
+            continue;
+        }
+        if stripped.is_empty() || stripped.starts_with('#') {
+            continue;
+        }
+        if let Some(rest) = stripped.strip_prefix('-') {
+            if rest.is_empty() || rest.starts_with(char::is_whitespace) {
+                let raw = rest.split('#').next().unwrap_or(rest);
+                let value = raw.trim().trim_matches('"').trim_matches('\'');
+                if !value.is_empty() && keylike.is_match(value) {
+                    return Some(value.to_owned());
+                }
+                continue;
+            }
+        }
+        in_keys = false;
+    }
+    let non_empty: Vec<&str> = text.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
+    if non_empty.len() == 1 {
+        let line = non_empty[0];
+        if !line.contains(':') && !line.starts_with('#') {
+            let value = line.trim_matches('"').trim_matches('\'');
+            if !value.is_empty() && keylike.is_match(value) {
+                return Some(value.to_owned());
+            }
+        }
+    }
     None
 }
 
 // ---------------------------------------------------------------- the diff
 
-/// gen3 `chunks`: one chunk per `diff --git` header, in the diff's own order (each keeps its header line).
 fn chunks(diff: &str) -> Vec<String> {
-    // gen3 `_HEADER.split` keeps the text before the first `diff --git` as its own piece; it is filtered
-    // by `c.strip()` below exactly as gen3 filters it — an empty preamble never becomes a chunk.
     let mut out: Vec<String> = vec![String::new()];
     for line in diff.split_inclusive('\n') {
         if line.starts_with("diff --git ") {
@@ -124,8 +142,6 @@ fn chunks(diff: &str) -> Vec<String> {
     out.into_iter().filter(|c| !c.trim().is_empty()).collect()
 }
 
-/// gen3 `chunk_path`: the `b/` side of the chunk's `diff --git a/x b/y` header, or "?" — the gen3 regex
-/// requires BOTH the `a/` and `b/` prefixes, so a header missing either reads as no path at all.
 fn chunk_path(chunk: &str) -> String {
     let first = chunk.lines().next().unwrap_or_default();
     let mut parts = first.split_whitespace();
@@ -140,15 +156,11 @@ fn chunk_path(chunk: &str) -> String {
     "?".to_owned()
 }
 
-/// gen3 `is_test_path`: tests sort last — the budget's order reads the code the change makes first.
 fn is_test_path(path: &str) -> bool {
     let base = path.rsplit('/').next().unwrap_or(path);
     path.starts_with("tests/") || base.starts_with("test_") || base.ends_with("_test.py")
 }
 
-/// gen3 `_hunk_parts`: split one file's chunk into parts of whole hunks under the cap; every part carries
-/// the file header. A single hunk past the cap is split by LINES — the new-file shape is the file the
-/// change is about, and a cut at the cap would throw away exactly the hunks a reader most needed.
 fn hunk_parts(chunk: &str, cap_bytes: usize) -> Vec<String> {
     // `_HUNK.split`: pieces at each line starting "@@ ", the header is pieces[0].
     let mut pieces: Vec<String> = Vec::new();
@@ -214,7 +226,6 @@ fn hunk_parts(chunk: &str, cap_bytes: usize) -> Vec<String> {
 /// sent was truncated, so the result can say which files were only partly read.
 type FileRow = (String, String, Option<usize>);
 
-/// gen3 `ordered`: code and docs FIRST, tests LAST, each file capped. Truncation is DECLARED per file.
 fn ordered(chunks: Vec<String>, cap_bytes: usize) -> Vec<FileRow> {
     let mut out: Vec<FileRow> = Vec::new();
     for chunk in chunks {
@@ -228,8 +239,6 @@ fn ordered(chunks: Vec<String>, cap_bytes: usize) -> Vec<FileRow> {
         for (i, part) in parts.into_iter().enumerate() {
             let label = format!("{path} (part {} of {n})", i + 1);
             if part.len() > cap_bytes {
-                // gen3 `praw[:cap_bytes].decode("utf-8","ignore")`: the cut is BYTES and a split codepoint
-                // is DROPPED (never replaced) — on valid UTF-8 that is exactly the char-boundary trim.
                 let mut end = cap_bytes;
                 while end > 0 && !part.is_char_boundary(end) {
                     end -= 1;
@@ -254,8 +263,6 @@ fn ordered(chunks: Vec<String>, cap_bytes: usize) -> Vec<FileRow> {
 
 // ---------------------------------------------------------------- the calls
 
-/// gen3 `post`: the one remote door — every reader and the judge go through [`http::post`], so a dead
-/// endpoint, a timeout or a malformed answer is one recorded leg failure, never an abort.
 fn transport(url: &str, payload: &Value, headers: &[(String, String)], timeout: u64) -> Result<Value, String> {
     let body = serde_json::to_string(payload).map_err(|e| e.to_string())?;
     let reply = http::post(url, &body, headers, Duration::from_secs(timeout))
@@ -264,8 +271,6 @@ fn transport(url: &str, payload: &Value, headers: &[(String, String)], timeout: 
     serde_json::from_str(&text).map_err(|e| format!("the answer did not read as JSON: {e}"))
 }
 
-/// gen3 `_content`: the assistant text, or "" — a thinking model that spends its whole budget reasoning
-/// answers with content null and no error, which is why this cannot be a bare index.
 fn content(answer: &Value) -> String {
     answer["choices"]
         .get(0)
@@ -275,24 +280,37 @@ fn content(answer: &Value) -> String {
         .to_owned()
 }
 
-/// gen3 `_cost`: the judge's reported usage cost, or None — a missing or nonfinite cost stays null, never
-/// an invented zero. gen3's `float(value)` reads a numeric STRING too.
-fn cost(answer: &Value) -> Option<f64> {
-    let value = match &answer["usage"]["cost"] {
+fn finite_num(v: &Value) -> Option<f64> {
+    let n = match v {
         Value::Number(n) => n.as_f64()?,
         Value::String(s) => s.trim().parse::<f64>().ok()?,
         _ => return None,
     };
-    value.is_finite().then_some(value)
+    n.is_finite().then_some(n)
 }
 
-/// gen3 `int(x or default)`: a falsy config value takes the default BEFORE int() sees it (0 and "" are
-/// absent, not zero).
+fn cost(answer: &Value, judge: &Value) -> Option<f64> {
+    let raw = &answer["usage"]["cost"];
+    if !raw.is_null() {
+        return finite_num(raw);
+    }
+    let in_rate = finite_num(&judge["input_usd_per_m"]).filter(|&r| r >= 0.0)?;
+    let out_rate = finite_num(&judge["output_usd_per_m"]).filter(|&r| r >= 0.0)?;
+    let usage = &answer["usage"];
+    let prompt = finite_num(&usage["prompt_tokens"])
+        .or_else(|| finite_num(&usage["input_tokens"]))
+        .filter(|&t| t >= 0.0)?;
+    let completion = finite_num(&usage["completion_tokens"])
+        .or_else(|| finite_num(&usage["output_tokens"]))
+        .filter(|&t| t >= 0.0)?;
+    let usd = (prompt * in_rate + completion * out_rate) / 1_000_000.0;
+    usd.is_finite().then_some(usd)
+}
+
 fn jint_or(v: &Value, default: i64) -> i64 {
     if truthy(v) { jint(v, default) } else { default }
 }
 
-/// gen3 `reader.get("seeds") or [1]`: a missing or EMPTY seeds list still runs one seed.
 fn seed_list(reader: &Value) -> Vec<Value> {
     match reader["seeds"].as_array() {
         Some(a) if !a.is_empty() => a.clone(),
@@ -300,8 +318,6 @@ fn seed_list(reader: &Value) -> Vec<Value> {
     }
 }
 
-/// gen3's `int(x or default)` / `float(x or default)` over a JSON config value: a number truncates/reads,
-/// a numeric string parses, anything else takes the default (gen3's `or` treats 0/""/null as absent).
 fn jint(v: &Value, default: i64) -> i64 {
     match v {
         Value::Number(n) => n.as_f64().map(|f| f as i64).unwrap_or(default),
@@ -317,9 +333,6 @@ fn jfloat(v: &Value, default: f64) -> f64 {
     }
 }
 
-/// gen3 `reader_payload`: one reader draft request. `think` falsy (including absent) sends
-/// `chat_template_kwargs.enable_thinking: false` — a thinking model that exhausts max_tokens inside its
-/// reasoning returns EMPTY content, which reads downstream as a clean file.
 fn reader_payload(reader: &Value, checklist: &str, path: &str, text: &str) -> Value {
     let mut body = json!({
         "model": reader["model"],
@@ -332,30 +345,58 @@ fn reader_payload(reader: &Value, checklist: &str, path: &str, text: &str) -> Va
         "temperature": jfloat(&reader["temperature"], 0.3),
         "repeat_penalty": jfloat(&reader["repeat_penalty"], 1.1),
     });
-    // gen3 `if not reader.get("think")`: ANY falsy value (absent, false, 0, "") turns thinking off.
     if !truthy(&reader["think"]) {
         body["chat_template_kwargs"] = json!({"enable_thinking": false});
     }
     body
 }
 
-/// gen3 `judge_payload`: the stronger judge's request — per file, then once more to merge.
+/// The token-limit key for `judge_payload`: defaults to `"max_tokens"`, switching to
+/// `"max_completion_tokens"` (or an explicit `max_tokens_field`) for OpenAI o-series / Astra models.
+fn judge_max_tokens_field(judge: &Value) -> &str {
+    if let Some(field) = judge["max_tokens_field"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !matches!(*s, "model" | "messages" | "temperature"))
+    {
+        return field;
+    }
+    if judge["use_max_completion_tokens"].as_bool() == Some(true) {
+        return "max_completion_tokens";
+    }
+    "max_tokens"
+}
+
 fn judge_payload(judge: &Value, ask: &str, drafts: &str) -> Value {
-    json!({
+    let field = judge_max_tokens_field(judge);
+    let limit = if truthy(&judge[field]) {
+        jint_or(&judge[field], JUDGE_MAX_TOKENS)
+    } else {
+        jint_or(&judge["max_tokens"], JUDGE_MAX_TOKENS)
+    };
+    let mut body = json!({
         "model": judge["model"],
         "messages": [
             {"role": "system", "content": SYSTEM},
             {"role": "user", "content": format!("{ask}{drafts}")},
         ],
-        "max_tokens": jint_or(&judge["max_tokens"], JUDGE_MAX_TOKENS),
-        "temperature": jfloat(&judge["temperature"], 0.1),
-    })
+    });
+    let omit_temp = judge["omit_temperature"].as_bool() == Some(true);
+    let explicit_temp = finite_num(&judge["temperature"]);
+    let use_max_completion = judge["use_max_completion_tokens"].as_bool() == Some(true);
+    if !omit_temp {
+        if let Some(temp) = explicit_temp {
+            body["temperature"] = json!(temp);
+        } else if !use_max_completion {
+            body["temperature"] = json!(0.1);
+        }
+    }
+    body[field] = json!(limit);
+    body
 }
 
 // ---------------------------------------------------------------- grounding
 
-/// gen3 `_NUMBERED` (`^\s*\d+[.)]\s`): a block that IS a finding starts with digits, a `.` or `)`,
-/// then whitespace.
 fn numbered_start(line: &str) -> bool {
     let t = line.trim_start();
     let digits = t.chars().take_while(|c| c.is_ascii_digit()).count();
@@ -363,7 +404,6 @@ fn numbered_start(line: &str) -> bool {
     digits > 0 && matches!(rest.next(), Some('.') | Some(')')) && rest.next().is_some_and(char::is_whitespace)
 }
 
-/// gen3 `_QUOTED`: a backticked quote of at least QUOTE_FLOOR characters — long enough to identify itself.
 fn quoted_spans(text: &str) -> Vec<String> {
     let mut out = Vec::new();
     let mut rest = text;
@@ -380,9 +420,6 @@ fn quoted_spans(text: &str) -> Vec<String> {
     out
 }
 
-/// gen3 `grounded`: (kept, dropped, notes) — a finding survives only when a backticked quote of at least
-/// QUOTE_FLOOR characters appears in the diff's added or context lines. ONLY A NUMBERED BLOCK IS A FINDING:
-/// the judge's own `Dropped:` prose and preamble are notes, never counted findings.
 fn grounded(text: &str, diff: &str) -> (Vec<String>, Vec<String>, Vec<String>) {
     // HUNK BODIES ONLY: the `+++ b/<path>` header starts with '+' too, and a finding that backticks the
     // file name would match it and certify a line that is not in the diff.
@@ -401,13 +438,10 @@ fn grounded(text: &str, diff: &str) -> (Vec<String>, Vec<String>, Vec<String>) {
         if line.starts_with("+++ ") || line.starts_with("--- ") {
             let p = line[4..].trim();
             paths.push(p.to_owned());
-            // gen3 `split("/", 1)[-1]`: remove only the diff prefix, preserving nested directories.
             paths.push(p.split_once('/').map_or(p, |(_, path)| path).to_owned());
             continue;
         }
-        // gen3 `line[:1] in "+ "`: the marker column, then `len(line.strip()) > QUOTE_FLOOR` code points.
         if in_hunk && (line.starts_with('+') || line.starts_with(' ')) && line.trim().chars().count() > QUOTE_FLOOR {
-            // gen3 `line[1:].strip()`: the marker column comes off, then surrounding whitespace.
             lines.push(line[1..].trim().to_owned());
         }
     }
@@ -452,14 +486,12 @@ fn grounded(text: &str, diff: &str) -> (Vec<String>, Vec<String>, Vec<String>) {
 
 // ---------------------------------------------------------------- the run
 
-/// gen3 `run(ref, repo, subject, cfg) -> (result, None)` — the [`crate::PrereadCompute`] entry point.
 pub fn compute(ref_: &str, repo: &Path, subject: &str, cfg: &Value) -> Result<Value, String> {
     let started = Instant::now();
     let checklist = checklist_text(cfg)?;
     let trunk = cfg["trunk"].as_str().filter(|t| !t.is_empty()).unwrap_or(TRUNK);
     let git = Git { timeout: Duration::from_secs(60) };
     let repo_s = repo.display().to_string();
-    // gen3 `diff_for`: the tip against its merge base with trunk.
     let base = git.run(repo, &["merge-base", trunk, ref_]);
     if base.code != 0 || base.out.is_empty() {
         return Err(format!(
@@ -487,9 +519,6 @@ pub fn compute(ref_: &str, repo: &Path, subject: &str, cfg: &Value) -> Result<Va
         .map(|k| vec![("authorization".to_owned(), format!("Bearer {k}"))])
         .unwrap_or_default();
 
-    // One job per (file, reader, seed); the readers run under the configured worker bound, gen3's
-    // ThreadPoolExecutor shape — a failure is collected per leg, never aborts the pool. `ord` keeps each
-    // file's drafts in JOB order (gen3 collects futures in submission order), whatever order they finish in.
     struct Job {
         ord: usize,
         index: usize,
@@ -514,8 +543,6 @@ pub fn compute(ref_: &str, repo: &Path, subject: &str, cfg: &Value) -> Result<Va
         }
     }
     let workers = jint_or(&cfg["workers"], 6).clamp(1, 12) as usize;
-    // `ord` rides each reader failure too: gen3 collects futures in submission order, so its failure
-    // list is in job order whatever order the pool finished in.
     let drafts: Mutex<Vec<Vec<Draft>>> =
         Mutex::new((0..files.len()).map(|_| Vec::new()).collect());
     let failures: Mutex<Vec<(usize, Value)>> = Mutex::new(Vec::new());
@@ -595,14 +622,12 @@ pub fn compute(ref_: &str, repo: &Path, subject: &str, cfg: &Value) -> Result<Va
         );
         match transport(judge_url, &judge_payload(judge, JUDGE_ASK, &merged), &jheaders, judge_timeout) {
             Ok(answer) => {
-                if let Some(spent) = cost(&answer) {
+                if let Some(spent) = cost(&answer, judge) {
                     cost_sum += spent;
                     cost_known = true;
                 }
                 let text = content(&answer);
                 if text.is_empty() {
-                    // AN EMPTY JUDGE ANSWER IS NOT A JUDGED FILE (gen3): a thinking judge that spends its
-                    // whole budget reasoning returns no content.
                     failures.push(json!({
                         "file": label, "leg": "judge",
                         "model": judge["model"], "why": "empty answer",
@@ -633,7 +658,7 @@ pub fn compute(ref_: &str, repo: &Path, subject: &str, cfg: &Value) -> Result<Va
             judge_timeout,
         ) {
             Ok(answer) => {
-                if let Some(spent) = cost(&answer) {
+                if let Some(spent) = cost(&answer, judge) {
                     cost_sum += spent;
                     cost_known = true;
                 }
@@ -648,8 +673,6 @@ pub fn compute(ref_: &str, repo: &Path, subject: &str, cfg: &Value) -> Result<Va
             }
         }
     }
-    // THE MERGE IS A RENDERING, NEVER THE EVIDENCE (gen3's measured rule): when the merge carries NO
-    // numbered finding and the per-file judgements do, the per-file union IS the answer.
     let (mut kept, mut dropped, mut notes) = grounded(&verdict_text, &diff.out);
     let per_file_text = judged.join("\n\n");
     let mut merge_empty = false;
@@ -663,12 +686,10 @@ pub fn compute(ref_: &str, repo: &Path, subject: &str, cfg: &Value) -> Result<Va
         }
     }
 
-    // gen3's result dict, key for key — `render` reads every one of these.
     let readers_desc: Vec<String> = readers
         .iter()
         .map(|r| format!("{} x{}", py(Some(&r["model"])), seed_list(r).len()))
         .collect();
-    // gen3 `sorted({...})`: the raw seed values, deduplicated — numbers order numerically.
     let mut seeds: Vec<Value> = readers.iter().flat_map(seed_list).collect();
     seeds.sort_by(|a, b| match (a.as_f64(), b.as_f64()) {
         (Some(x), Some(y)) => x.partial_cmp(&y).unwrap_or(std::cmp::Ordering::Equal),
@@ -704,7 +725,6 @@ pub fn compute(ref_: &str, repo: &Path, subject: &str, cfg: &Value) -> Result<Va
     }))
 }
 
-/// One reader draft as the judge leg sees it (gen3's `drafts[index]` entries).
 struct Draft {
     ord: usize,
     model: String,
@@ -762,8 +782,6 @@ mod tests {
 
     #[test]
     fn grounded_keeps_only_quoted_lines_in_the_diff() {
-        // gen3 `_FINDING.split` breaks only at numbered lines: the judge's `Dropped:` prose inside the
-        // last piece rides with that finding; only a preamble before the first number is a note.
         let judge = "1. `new line with a defect` is wrong here\n   because it crashes.\nDropped: refused `old line`.\n";
         let (kept, dropped, _) = grounded(judge, DIFF);
         assert_eq!(kept.len(), 1);
@@ -794,5 +812,148 @@ mod tests {
         std::fs::write(&path, "# comment api-key: notavalidkey000000\n  api-key: \"Ab3_-xyz0123456789\"\n").unwrap();
         assert_eq!(judge_key(path.to_str().unwrap()).as_deref(), Some("Ab3_-xyz0123456789"));
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn judge_key_reads_bare_token_and_api_keys_yaml() {
+        let dir = std::env::temp_dir().join(format!("preread-key-formats-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // Bare single-line token file (no ':' on the non-empty line).
+        let bare = dir.join("token");
+        std::fs::write(&bare, "TestBareToken1234567890\n").unwrap();
+        assert_eq!(judge_key(bare.to_str().unwrap()).as_deref(), Some("TestBareToken1234567890"));
+
+        // YAML block list under `api-keys:` skips blank entries and reads the first non-empty key.
+        let yaml_block = dir.join("block.yaml");
+        std::fs::write(
+            &yaml_block,
+            "host: 127.0.0.1\nport: 8537\napi-keys:\n  - \"\"\n  - \"TestYamlListKey123456\"\n  - \"TestSecondKey12345678\"\nother: x\n",
+        )
+        .unwrap();
+        assert_eq!(judge_key(yaml_block.to_str().unwrap()).as_deref(), Some("TestYamlListKey123456"));
+
+        // Unindented YAML block list under `api-keys:`.
+        let yaml_unindented = dir.join("unindented.yaml");
+        std::fs::write(&yaml_unindented, "api-keys:\n- TestUnindentedKey1234\nother: x\n").unwrap();
+        assert_eq!(judge_key(yaml_unindented.to_str().unwrap()).as_deref(), Some("TestUnindentedKey1234"));
+
+        // Inline YAML list under `api-keys:`.
+        let yaml_inline = dir.join("inline.yaml");
+        std::fs::write(&yaml_inline, "api-keys: [\"TestInlineKey12345678\"]\n").unwrap();
+        assert_eq!(judge_key(yaml_inline.to_str().unwrap()).as_deref(), Some("TestInlineKey12345678"));
+
+        // Existing `api-key:` takes precedence when both `api-keys:` and `api-key:` exist.
+        let both = dir.join("both.yaml");
+        std::fs::write(
+            &both,
+            "api-keys:\n  - \"ProxyInboundKey123456\"\nopenai-compatibility:\n  - api-key: \"DirectSingularKey1234\"\n",
+        )
+        .unwrap();
+        assert_eq!(judge_key(both.to_str().unwrap()).as_deref(), Some("DirectSingularKey1234"));
+
+        // Non-key shapes still return None.
+        let non_key = dir.join("other.yaml");
+        std::fs::write(&non_key, "api-keys:\nother:\n  - \"LeakedOtherListKey123\"\n").unwrap();
+        assert_eq!(judge_key(non_key.to_str().unwrap()), None);
+
+        let colon_line = dir.join("colon.txt");
+        std::fs::write(&colon_line, "not-api-key: TestColonKey123456789\n").unwrap();
+        assert_eq!(judge_key(colon_line.to_str().unwrap()), None);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn judge_payload_supports_max_completion_tokens() {
+        // Default keeps `max_tokens` for backward compatibility.
+        let default_judge = json!({"model": "judge-b"});
+        let default_body = judge_payload(&default_judge, "ask ", "drafts");
+        assert_eq!(default_body["max_tokens"], json!(JUDGE_MAX_TOKENS));
+        assert!(default_body.get("max_completion_tokens").is_none());
+
+        // `use_max_completion_tokens: false` stays on `max_tokens`.
+        let explicit_false = json!({"model": "judge-b", "use_max_completion_tokens": false, "max_tokens": 4096});
+        let false_body = judge_payload(&explicit_false, "ask ", "drafts");
+        assert_eq!(false_body["max_tokens"], json!(4096));
+        assert!(false_body.get("max_completion_tokens").is_none());
+
+        // `use_max_completion_tokens: true` switches to `max_completion_tokens` with no `max_tokens`.
+        let astra = json!({"model": "gpt-6.3-astra", "use_max_completion_tokens": true, "max_tokens": 8000});
+        let astra_body = judge_payload(&astra, "ask ", "drafts");
+        assert_eq!(astra_body["max_completion_tokens"], json!(8000));
+        assert!(astra_body.get("max_tokens").is_none());
+
+        // `max_tokens_field: "max_completion_tokens"` switches the field name too.
+        let field_cfg = json!({"model": "gpt-6.3-astra", "max_tokens_field": "max_completion_tokens"});
+        let field_body = judge_payload(&field_cfg, "ask ", "drafts");
+        assert_eq!(field_body["max_completion_tokens"], json!(JUDGE_MAX_TOKENS));
+        assert!(field_body.get("max_tokens").is_none());
+    }
+
+    #[test]
+    fn judge_payload_omits_temperature_for_completion_tokens_and_omit_flag() {
+        // Default keeps temperature 0.1 when neither `use_max_completion_tokens` nor `omit_temperature` is set.
+        let default_body = judge_payload(&json!({"model": "judge-b"}), "ask ", "drafts");
+        assert_eq!(default_body["temperature"], json!(0.1));
+
+        // Explicit temperature is preserved when `omit_temperature` is not set.
+        let custom_body = judge_payload(&json!({"model": "judge-b", "temperature": 0.25}), "ask ", "drafts");
+        assert_eq!(custom_body["temperature"], json!(0.25));
+
+        // `use_max_completion_tokens: true` omits `temperature` by default (required by gpt-6.3-astra).
+        let astra_body = judge_payload(
+            &json!({"model": "gpt-6.3-astra", "use_max_completion_tokens": true, "max_tokens": 8000}),
+            "ask ",
+            "drafts",
+        );
+        assert!(astra_body.get("temperature").is_none(), "expected temperature omitted: {astra_body}");
+
+        // Explicit temperature still sends when configured alongside `use_max_completion_tokens: true`.
+        let astra_explicit = judge_payload(
+            &json!({"model": "gpt-6.3-astra", "use_max_completion_tokens": true, "temperature": 1.0}),
+            "ask ",
+            "drafts",
+        );
+        assert_eq!(astra_explicit["temperature"], json!(1.0));
+
+        // Explicit zero temperature is still sent when configured alongside `use_max_completion_tokens: true`.
+        let astra_zero = judge_payload(
+            &json!({"model": "gpt-6.3-astra", "use_max_completion_tokens": true, "temperature": 0.0}),
+            "ask ",
+            "drafts",
+        );
+        assert_eq!(astra_zero["temperature"], json!(0.0));
+
+        // `omit_temperature: true` omits `temperature` even without `use_max_completion_tokens` or with a temperature set.
+        let omit_body = judge_payload(&json!({"model": "judge-b", "omit_temperature": true}), "ask ", "drafts");
+        assert!(omit_body.get("temperature").is_none(), "expected temperature omitted: {omit_body}");
+        let omit_override = judge_payload(
+            &json!({"model": "judge-b", "omit_temperature": true, "temperature": 0.2}),
+            "ask ",
+            "drafts",
+        );
+        assert!(omit_override.get("temperature").is_none(), "omit_temperature must win: {omit_override}");
+    }
+
+    #[test]
+    fn cost_prefers_usage_cost_and_falls_back_to_token_rates() {
+        let rated = json!({"input_usd_per_m": 8.0, "output_usd_per_m": 40.0});
+        // Explicit `usage.cost` wins over rates.
+        let direct = json!({"usage": {"cost": 0.0015, "prompt_tokens": 1000, "completion_tokens": 500}});
+        assert_eq!(cost(&direct, &rated), Some(0.0015));
+        // OpenAI token counts compute USD when `usage.cost` is absent.
+        let openai = json!({"usage": {"prompt_tokens": 1000, "completion_tokens": 500}});
+        let computed = cost(&openai, &rated).expect("openai fallback");
+        assert!((computed - 0.028).abs() < 1e-12, "computed={computed}");
+        // Anthropic token keys (`input_tokens` / `output_tokens`) also compute USD.
+        let anthropic = json!({"usage": {"input_tokens": 2000, "output_tokens": 250}});
+        let computed_a = cost(&anthropic, &rated).expect("anthropic fallback");
+        assert!((computed_a - 0.026).abs() < 1e-12, "computed_a={computed_a}");
+        // Absent rates or absent usage stay None (never invented zero).
+        assert_eq!(cost(&openai, &json!({})), None);
+        assert_eq!(cost(&json!({}), &rated), None);
+        // Negative rates or counts are rejected.
+        assert_eq!(cost(&openai, &json!({"input_usd_per_m": -1.0, "output_usd_per_m": 40.0})), None);
     }
 }

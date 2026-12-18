@@ -1,7 +1,3 @@
-//! The work steps of the resident gc loop over the registered repositories: `work-gc` (gen3 fabd/workgc.py Cleanup.gc:
-//! `fab work gc` over each repository, in process, through duty 8's own pass, crate fleetd_tasks::workgc), `work-reap`
-//! (the same pass, one line), `worktree-gc` (one line: its rooms are work-gc's), and the repositories `pack-index` walks.
-//!
 //! THE POPULATION IS THE REGISTRY. Each pass reads the registered projects (<fleet global>/registry.json beside fab's
 //! registry-authored.json, a missing file an empty population, an unreadable one a refusal) and keeps only canonical
 //! primary checkouts: a row whose path is relative, a link, missing, no directory, no repository or another repository's
@@ -11,7 +7,7 @@
 //! (fleetd_tasks::workgc::pass_at over the lease book under the fleet's global root): lane-root rooms and the registered
 //! rooms `work.reap.kinds` admits, kept when dirty, unlanded, leased, locked, in flight, occupied by a live process's cwd,
 //! young, or in a partial/shallow repository. A scheduled pass collects only when `gcloop.worktree_auto_apply` is on; an
-//! explicit `fleet gc --step work-gc --apply` collects. Collected rooms move to `work.gc_trash_dir`, never deleted.
+//! explicit `fleet gc --step work-gc --apply` collects. A room the trunk holds whole is removed, any other moves to `work.gc_trash_dir`.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -25,8 +21,16 @@ use crate::settings::Settings;
 /// file that is there and will not read refuses.
 pub fn projects(global: &Path, fab_global: &Path) -> Result<Map<String, Value>, String> {
     let mut out = Map::new();
-    for path in [fab_global.join("registry-authored.json"), global.join("registry.json")] {
-        let bytes = match fs::read(&path) {
+    for (path, shared) in [
+        (fab_global.join("registry-authored.json"), false),
+        (global.join("registry.json"), true),
+    ] {
+        let bytes = match if shared {
+            fleetd_infra::fs::shared_target(&path)
+                .and_then(|target| fleetd_infra::fs::read_regular(&target))
+        } else {
+            fleetd_infra::fs::read_regular(&path)
+        } {
             Ok(b) => b,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
             Err(e) => return Err(format!("OSError: {}", crate::py_os_error(&e, Some(&path.to_string_lossy())))),
@@ -41,7 +45,6 @@ pub fn projects(global: &Path, fab_global: &Path) -> Result<Map<String, Value>, 
     Ok(out)
 }
 
-/// Why a registry row's repository path cannot be proven canonical, else None (gen3 gcwork._unprovable).
 pub fn unprovable(path: Option<&str>) -> Option<String> {
     let Some(p) = path.filter(|p| p.starts_with('/')) else { return Some("not an absolute path".into()) };
     let real = crate::prune::lenient_realpath(Path::new(p)).to_string_lossy().into_owned();
@@ -55,7 +58,13 @@ pub fn unprovable(path: Option<&str>) -> Option<String> {
     };
     if !md.is_dir() { return Some("not a directory".into()); }
     let dotgit = Path::new(p).join(".git");
-    if fs::symlink_metadata(&dotgit).is_err() { return Some("not a git repository (no .git)".into()); }
+    let Ok(dotgit_md) = fs::symlink_metadata(&dotgit) else { return Some("not a git repository (no .git)".into()) };
+    // A .git folder with no HEAD (a project folder holding only hooks) is no repository either: every git read of it
+    // fails, so pack-index counted it refused on every pass. It is skipped with this reason and left as it is. A .git
+    // FILE is a linked worktree or submodule, judged below by its common git dir.
+    if dotgit_md.is_dir() && fs::symlink_metadata(dotgit.join("HEAD")).is_err() {
+        return Some("not a git repository (its .git holds no HEAD)".into());
+    }
     let common = common_gitdir(Path::new(p)).unwrap_or_else(|| dotgit.clone());
     if common != dotgit {
         return Some(format!("not its repository's primary checkout (its git dir is {})", common.display()));
@@ -63,7 +72,6 @@ pub fn unprovable(path: Option<&str>) -> Option<String> {
     None
 }
 
-/// The repositories a pass walks and the rows it skipped (gen3 gcwork.Owner.repos).
 pub struct Repos {
     pub roots: Vec<PathBuf>,
     pub unprovable: Vec<(String, String, String)>,
@@ -118,13 +126,9 @@ pub struct RunOut {
     pub trash_bound: Option<Value>,
 }
 
-/// What `worktree-gc` answers. gen3 ran two collectors over the same lane rooms, fleetd/gcwork.py's landed-worktree
-/// quarantine and fabd/workgc.py's `fab work gc`; gen5 keeps one, the work pass. gcwork.py's remote backup of a dirty or
-/// unlanded room before its quarantine (`gcloop.worktree_backup_remotes`, empty by default, so it never ran) is not ported.
+/// What `worktree-gc` answers.
 pub const WORKTREE_GC_IS_WORK_GC: &str = "worktree-gc: the lane rooms are handled by the work-gc pass; remote-backup quarantine (gcloop.worktree_backup_remotes) is not in fleet 0.1";
 
-/// `worktree-gc`: the registry rows it skipped, then one line naming the pass that owns its rooms (gen3 gcwork.Owner.run's
-/// rooms are work-gc's). With no repository registered it answers what gen3 answers: nothing.
 pub fn worktree_gc(repos: &Repos) -> RunOut {
     let mut lines: Vec<String> = repos.lines().into_iter().map(|l| format!("worktree-gc: {l}")).collect();
     if !repos.roots.is_empty() {
@@ -136,10 +140,7 @@ pub fn worktree_gc(repos: &Repos) -> RunOut {
 /// The shape of a saved walk; a cursor of another shape starts the walk over.
 const WALK_V: u64 = 1;
 
-/// A walk of the repositories that outlives the resident: the one a cut left (None starts one), and where to keep this one
-/// after each repository. gen3's walk took 3,094 s while releases restarted the front every 30-46 min, so a step that saved
-/// only at its end was cut every time (gen3 72ab59444b). gen3 saved room by room; the work pass reads git for a
-/// repository's rooms in one batch, so a cut loses at most the repository it was inside.
+/// A walk of the repositories that outlives the resident: the one a cut left (None starts one), and where to keep this one after each repository.
 pub struct Walk<'a> {
     pub cursor: Option<&'a Value>,
     pub save: &'a mut dyn FnMut(&Value),
@@ -213,13 +214,6 @@ fn repository(out: &mut RunOut, key: &str, got: Result<Value, String>) {
     out.counts.insert(key.to_owned(), counts);
 }
 
-/// `work-gc` (gen3 fabd/workgc.py Cleanup.gc): one `fab work gc` pass over each repository, its rows merged. A repository
-/// that cannot be read keeps its rooms and counts one error, and the next repository still runs. `apply` is the step's
-/// live answer: false plans and moves nothing. The work keys are fab's, read from the fab home over `fab_global` (gen3
-/// gcloop.build's `work_setting`, fleetd_tasks::settings::Settings::load_work_gc), so the pass runs on what
-/// `fab settings get` shows. `audit` asks the trash bound's rare audit walk (`trash.size_audit_every_s`), and `walk`
-/// resumes the walk a cut left and keeps this one as it goes. `panes` is the pane host's reading: a room a pane is bound to
-/// is kept.
 #[allow(clippy::too_many_arguments)] // the estate, the pass's switches and the readings it acts on
 pub fn work_gc_walk(repos: &Repos, state_root: &Path, fab_global: &Path, apply: bool, now_s: i64, audit: bool, panes: fleetd_tasks::retire::Panes, mut walk: Option<Walk>) -> RunOut {
     let fresh = RunOut { lines: repos.lines().into_iter().map(|l| format!("work-gc: {l}")).collect(), ..RunOut::default() };
@@ -276,7 +270,6 @@ pub fn work_gc_walk(repos: &Repos, state_root: &Path, fab_global: &Path, apply: 
     out
 }
 
-/// `work-reap` (gen3 workgc.Cleanup.reap): the same pass as work-gc.
 pub fn work_reap() -> RunOut {
     RunOut { lines: vec!["fab work reap: the same pass as work-gc; its rooms are handled by work-gc".into()], ..RunOut::default() }
 }

@@ -1,12 +1,4 @@
-//! The identity writer: one operation, one transaction (`_apply_operation`, `storage.py:913-1040`), and
-//! the enrolment write gen5's first slice ships (`seatauth._enrol`, `seatauth.py:620-640`).
-//!
 //! ## One transaction, and what "one" means here
-//!
-//! `apply_operation` runs inside `Driver::execute_in_tx`, which is `BEGIN IMMEDIATE` … `COMMIT` and
-//! rolls the whole body back on any `Err`. A body that writes a principal and then fails on the key's
-//! uniqueness leaves NO row: that is the tooth `write.rs`'s round-trip and fail-closed tests hold.
-//! The steps, in gen3's order:
 //!
 //! 1. authorize the verb against the caller's context (`storage._authorize`, `:722-760`), inside the
 //!    same transaction as the write;
@@ -17,13 +9,6 @@
 //! 5. write the receipt and append the audit event, whose hash chains the previous event's.
 //!
 //! ## What is not reproduced, and why it fails closed
-//!
-//! gen3 installs a SQLite authorizer so a mutate body can only write the tables its verb owns
-//! (`_callback_authorizer`). This port reproduces that narrowing through [`Tx::narrow_writes`]: the
-//! vendored rusqlite driver turns it into a real authorizer, so a body that writes outside its verb's
-//! tables is refused by the engine with `MUTATION_DENIED`; a scripted fake ignores it. The
-//! payload/result/receipt byte bounds, the item and depth bounds, and the family/project scope check
-//! on a payload are reproduced too, in [`super::model`] and below.
 
 use fleetd_infra::crypto;
 use serde_json::{Map, Value};
@@ -34,8 +19,6 @@ use super::model::{self, Limits, HASH_VERSION, PROTOCOL_VERSION, SCHEMA_VERSION}
 use super::open::{space_left, Opened};
 use super::StoreError;
 
-/// The verb's own tables, as gen3's authorizer narrows them (`_IDENTITY_VERBS`, `storage.py:77-81`).
-/// A verb outside this set may write only the writer's own log.
 fn write_scope(verb: &str) -> WriteScope {
     if matches!(
         verb,
@@ -47,7 +30,6 @@ fn write_scope(verb: &str) -> WriteScope {
     }
 }
 
-/// Who is writing, as the store read it from a proved key (`Store._context`, `storage.py:691-720`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Context {
     /// `principal_id`.
@@ -73,9 +55,6 @@ pub struct Context {
 }
 
 impl Context {
-    /// The store's context for a proved caller: the identity row the front attested (`Store._context`,
-    /// `storage.py:700-719`). A row missing its principal, project or session is no context: `AUTH_DENIED`, as gen3
-    /// refuses it. The row is only who the caller claims to be; [`authorize`] decides what it still holds.
     pub fn from_caller(caller: &Value) -> Result<Context, StoreError> {
         let text = |key: &str| caller.get(key).and_then(Value::as_str).filter(|v| !v.is_empty()).map(str::to_owned);
         let denied = || StoreError::new(code::AUTH_DENIED, "the proved caller carries no principal, project and session");
@@ -97,8 +76,6 @@ impl Context {
         })
     }
 
-    /// The payload's own scope keys must match the caller's (`storage.py:1024-1027`): a payload naming a
-    /// project, repo, principal, session, team or incarnation that is not the caller's is `AUTH_DENIED`.
     fn check_payload_scope(&self, payload: &Map<String, Value>) -> Result<(), StoreError> {
         let pairs = [
             ("project_id", Some(self.project_id.as_str())),
@@ -124,7 +101,6 @@ impl Context {
     }
 }
 
-/// One committed operation's receipt (`_apply_operation`'s receipt object, `storage.py:1030-1035`).
 #[derive(Debug, Clone, PartialEq)]
 pub struct Receipt {
     /// The store's domain id.
@@ -161,8 +137,6 @@ pub type Mutation<'a> = &'a mut dyn FnMut(&mut dyn Tx) -> Result<Value, StoreErr
 /// The read-only check an operation runs inside its transaction before a replay is answered.
 pub type Validation<'a> = &'a mut dyn FnMut(&mut dyn Tx) -> Result<(), StoreError>;
 
-/// Authorize `capability` for `context` inside `tx` (`Store._authorize`, `storage.py:722-760`).
-///
 /// The capability must be held; the session and (for a seat) its incarnation must be ACTIVE; a proved
 /// key must still be bound to this principal/project/session and unrevoked; and a grant must exist for
 /// the caller's `(principal, project, repo, capability)` unrevoked. Every failure is `AUTH_DENIED`
@@ -205,7 +179,6 @@ pub fn authorize(
             ));
         }
     }
-    // gen3 `storage.py:734`: a context naming a team is bound to it; a project since moved to another team admits nothing.
     if let Some(want) = context.team_id.as_deref() {
         if session.get(1).and_then(Sql::as_text) != Some(want) {
             return Err(StoreError::new(
@@ -251,18 +224,12 @@ pub fn authorize(
     Ok(())
 }
 
-/// Recheck a proved caller against the store now: [`authorize`] alone, in its own transaction, writing nothing. A read
-/// that answers from a caller row the front attested earlier runs this first (gen3 `projectmap.read` calls
-/// `_authorize` inside its read). Its cost is the three primary-key or indexed point reads [`authorize`] makes.
+/// Recheck a proved caller against the store now: [`authorize`] alone, in its own transaction, writing nothing.
 pub fn recheck<D: Driver>(store: &mut Opened<D>, context: &Context, capability: &str) -> Result<(), StoreError> {
     store.driver.execute_in_tx(&mut |tx| authorize(tx, context, capability))
 }
 
 /// Apply one operation, or return the receipt a prior identical one committed.
-///
-/// `validate` runs read-only inside the transaction BEFORE a replay is answered, so a delegated grant
-/// that has since been withdrawn still refuses even though the mutation need not run again
-/// (`storage.py:115-129`). `mutate` runs only when the operation is new.
 #[allow(clippy::too_many_arguments)]
 pub fn apply_operation<D: Driver>(
     store: &mut Opened<D>,
@@ -354,9 +321,6 @@ fn apply_with_policy<D: Driver>(
     store.driver.execute_in_tx(&mut |tx| {
         authorize(tx, context, capability)?;
         if let Some(validate) = validate.as_deref_mut() {
-            // gen3 runs `validate` with an EMPTY writable set (`_writable = frozenset()`,
-            // `storage.py:969`), so a validation body that writes anything is refused; the scope
-            // starts at `None` for exactly that reason.
             tx.narrow_writes(WriteScope::None);
             validate(tx)?;
         }
@@ -421,7 +385,6 @@ fn apply_with_policy<D: Driver>(
                 Sql::Int(seq),
             ],
         )?;
-        // The verb's own tables open here, exactly as gen3 sets `_writable` before `mutate`.
         tx.narrow_writes(scope);
         let result = mutate(tx)?;
         let result_bytes = model::canonical(&result, limits.max_result_bytes, &limits)?;
@@ -656,8 +619,6 @@ fn decode_receipt(
     })
 }
 
-/// Enrol one identity in the caller's transaction (`seatauth._enrol`, `seatauth.py:620-640`).
-///
 /// This is the write `identity.add` and the owner's key both use: a principal, a seat when `kind` is
 /// `seat`, a session, `wanted`'s grants, the key under `name`, and the declared role. The public key
 /// names one identity for the store's whole life: a revoked key is `KEY_TAKEN`, never restored. A

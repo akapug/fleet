@@ -1,5 +1,3 @@
-//! gen3 frictionloop.py:3437-3515. This is a proof check, not a label writer. The task's author
-//! controls both its refs and its close reason; even their agreement cannot classify one refusal.
 
 use std::collections::BTreeMap;
 use std::sync::LazyLock;
@@ -33,8 +31,6 @@ pub(super) fn serve(
     let Some(reason) = proof(tasks, map, id, number, now) else {
         return CliAnswer::refuse(1, REQUIRED.into());
     };
-    // Gen3's CLI uses GUARD_CORRECT (no colon); the stricter record_outcome leaf still
-    // refuses *every* candidate, including a malformed token or an existing outcome.
     let matches = match claim.as_str() {
         "prevented-mistake" => reason.starts_with("guard-correct"),
         _ => reason.starts_with("guard-wrong:"),
@@ -53,17 +49,22 @@ fn proof(tasks: &Tasks, map: &BTreeMap<String, Value>, id: &str, number: &str, n
     let ledger = tasks.root().join(".state/friction.jsonl");
     let mut refusal = None;
     for file in super::ledger_generations(&ledger, None, now, super::Settings::of(map).retain_days) {
-        let bytes = match fleetd_infra::fs::read_regular(&file) {
-            Ok(bytes) => bytes,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(_) => return None,
-        };
         // Oldest match wins, but even a later unreadable generation invalidates the read.
-        if refusal.is_none() {
-            refusal = super::committed_rows(&bytes).find(|row| {
-                row.get("id").and_then(Value::as_str) == Some(id)
+        if super::stream_friction_file(&file, |raw, terminated| {
+            if !terminated || refusal.is_some() {
+                return;
+            }
+            if let Ok(row) = fleetd_infra::json::decode::<Value>(raw) {
+                if row.get("id").and_then(Value::as_str) == Some(id)
                     && row.get("guard").and_then(Value::as_str).is_some_and(token)
-            });
+                {
+                    refusal = Some(row);
+                }
+            }
+        })
+        .is_err()
+        {
+            return None;
         }
     }
     let cause = cause_ref(&refusal?);
@@ -80,8 +81,6 @@ fn proof(tasks: &Tasks, map: &BTreeMap<String, Value>, id: &str, number: &str, n
     Some(reason.to_lowercase())
 }
 
-/// `cause_key` / `_norm` (frictionloop.py:1344): substitutions run in order. The seat and
-/// session are literal strings, never regexes, and SHA boundaries are ASCII alphanumerics.
 pub(super) fn cause_ref(row: &Value) -> String {
     static TIME: LazyLock<Regex> =
         LazyLock::new(|| decimal_pattern(r"\d{4}-\d\d-\d\d(?:t\d\d:\d\d(?::\d\d)?(?:\.\d+)?z?)?|\d\d:\d\d(?::\d\d)?"));

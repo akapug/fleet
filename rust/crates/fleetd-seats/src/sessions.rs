@@ -1,8 +1,5 @@
 //! `sessions` — B10 census-boundary session binding (`harness_session` + `codex_session`, plus `hook_session`).
 //!
-//! Ported from Gen3 `fleetd/seats/procs.py` (`harness_session` lines 447-472, `codex_session` lines 519-532,
-//! `own_pid` lines 363-383, `hook_session` lines 414-427). Census owns `SESSION_ID` env reads.
-//!
 //! Three non-found states are kept strictly distinct (`Absent`, `Empty`, `Unreadable(String)`) alongside
 //! `Found(SessionInfo)`. A missing file, an empty/mismatched record, and an I/O or fd-closed-mid-read
 //! error never collapse into a single `None`.
@@ -124,8 +121,22 @@ pub enum SessionLookup {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OwnPid {
     pub pid: u32,
-    /// `None` when in the reader's PID namespace (or no NSpid); `Some(link)` when namespaced (`""` if unreadable).
+    /// `None` when in the reader's PID namespace (or no NSpid); `Some(link)` when namespaced.
     pub namespace: Option<String>,
+}
+
+/// Three-way outcome of resolving a process's own PID and optional PID namespace from `<proc>/<pid>/status`.
+///
+/// Keeps absence (`ENOENT`/`ESRCH`) separate from an unreadable or malformed `status`/`ns/pid` so callers
+/// never mistake a status read or `NSpid:` parse failure for "not namespaced".
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum OwnPidLookup {
+    /// `<proc>/<pid>/status` was read cleanly (host namespace or child PID namespace).
+    Resolved(OwnPid),
+    /// `<proc>/<pid>/status` was absent (`ENOENT`/`ESRCH`).
+    Absent,
+    /// Reading or parsing `<proc>/<pid>/status` (or `<proc>/<pid>/ns/pid` when namespaced) failed.
+    Unreadable(String),
 }
 
 /// Abstraction over reading `<proc>/<pid>/fd` entries and resolving each fd symlink.
@@ -147,7 +158,6 @@ impl FdDirReader for FsFdReader {
             let entry = entry?;
             names.push(entry.file_name().to_string_lossy().into_owned());
         }
-        // procfs lists fds in numeric order and gen3 takes the first rollout in that order (procs.py:524-529).
         names.sort_by_cached_key(|name| match name.parse::<u64>() {
             Ok(fd) => (false, fd, String::new()),
             Err(_) => (true, 0, name.clone()),
@@ -160,8 +170,6 @@ impl FdDirReader for FsFdReader {
     }
 }
 
-/// Validate a lowercase canonical UUID session identifier matching Gen3 `SESSION_ID`
-/// (`^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`).
 pub fn is_valid_session_id(raw: &str) -> bool {
     let bytes = raw.as_bytes();
     if bytes.len() != DEFAULT_SESSION_ID_LEN {
@@ -180,31 +188,61 @@ pub fn is_valid_session_id(raw: &str) -> bool {
     true
 }
 
-/// Parse an inner PID from `/proc/<pid>/status` bytes; `None` when not namespaced or unparseable.
-pub(crate) fn inner_nspid(pid: u32, content: &[u8], nspid_prefix: &str) -> Option<u32> {
-    content
+/// Parse an inner PID from `/proc/<pid>/status` bytes.
+///
+/// Returns `Ok(None)` when there is no `NSpid:` line or the innermost PID equals `pid` (same namespace),
+/// `Ok(Some(inner))` when namespaced, and `Err(why)` when an `NSpid:` line is present but malformed
+/// (non-UTF-8, empty, or non-numeric — never collapsed into "not namespaced").
+pub(crate) fn inner_nspid(pid: u32, content: &[u8], nspid_prefix: &str) -> Result<Option<u32>, String> {
+    let Some(line) = content
         .split(|&b| b == b'\n')
         .find(|line| line.starts_with(nspid_prefix.as_bytes()))
-        .and_then(|line| std::str::from_utf8(line).ok())
-        .and_then(|line| line.split_whitespace().last())
-        .and_then(|tok| tok.parse::<u32>().ok())
-        .filter(|inner| *inner != pid)
+    else {
+        return Ok(None);
+    };
+    let text = std::str::from_utf8(line)
+        .map_err(|err| format!("invalid UTF-8 in {nspid_prefix} line for pid {pid}: {err}"))?;
+    let tail = text.strip_prefix(nspid_prefix).unwrap_or("");
+    let mut last = None;
+    for tok in tail.split_whitespace() {
+        let parsed = tok
+            .parse::<u32>()
+            .map_err(|err| format!("invalid {nspid_prefix} token {tok:?} for pid {pid}: {err}"))?;
+        last = Some(parsed);
+    }
+    let inner = last.ok_or_else(|| format!("empty {nspid_prefix} line for pid {pid}"))?;
+    Ok((inner != pid).then_some(inner))
 }
 
 /// Resolve `(inner_pid, namespace)` from `<proc>/<pid>/status` and `<proc>/<pid>/ns/pid`.
-pub fn own_pid(pid: u32, config: &SessionConfig) -> OwnPid {
+///
+/// Uses `read_no_follow` so a symlink in place of `status` fails closed as [`OwnPidLookup::Unreadable`].
+/// Never collapses status read or `NSpid:` parse errors into `OwnPid { pid, namespace: None }`.
+pub fn own_pid(pid: u32, config: &SessionConfig) -> OwnPidLookup {
     let status_path = config
         .proc_root
         .join(pid.to_string())
         .join(&config.proc_status_file);
-    // Bytes, as gen3 reads it (procs.py:369): a non-UTF-8 Name line must not hide the NSpid line.
-    let gone = OwnPid { pid, namespace: None };
-    let content = match std::fs::read(&status_path) {
-        Ok(bytes) => bytes,
-        Err(_) => return gone,
+    let content = match fleetd_infra::fs::read_no_follow(
+        &status_path,
+        config.max_session_file_bytes,
+        false,
+    ) {
+        Ok((bytes, _)) => bytes,
+        Err(err) if err.kind() == io::ErrorKind::NotFound || err.raw_os_error() == Some(3) => {
+            return OwnPidLookup::Absent;
+        }
+        Err(err) => {
+            return OwnPidLookup::Unreadable(format!(
+                "cannot read {}: {err}",
+                status_path.display()
+            ));
+        }
     };
-    let Some(inner) = inner_nspid(pid, &content, &config.nspid_prefix) else {
-        return gone;
+    let inner = match inner_nspid(pid, &content, &config.nspid_prefix) {
+        Ok(Some(inner)) => inner,
+        Ok(None) => return OwnPidLookup::Resolved(OwnPid { pid, namespace: None }),
+        Err(why) => return OwnPidLookup::Unreadable(why),
     };
     let ns_path = config
         .proc_root
@@ -212,12 +250,17 @@ pub fn own_pid(pid: u32, config: &SessionConfig) -> OwnPid {
         .join(&config.proc_ns_pid_rel);
     let namespace = match std::fs::read_link(&ns_path) {
         Ok(link) => link.to_string_lossy().into_owned(),
-        Err(_) => String::new(),
+        Err(err) => {
+            return OwnPidLookup::Unreadable(format!(
+                "cannot read {}: {err}",
+                ns_path.display()
+            ));
+        }
     };
-    OwnPid {
+    OwnPidLookup::Resolved(OwnPid {
         pid: inner,
         namespace: Some(namespace),
-    }
+    })
 }
 
 fn read_bounded(path: &Path, max_bytes: u64) -> Result<Vec<u8>, SessionLookup> {
@@ -254,8 +297,6 @@ fn decode_json_object(
     }
 }
 
-/// Gen3's `doc.get("pid") != pid` (procs.py:465, :424) is Python equality: `true == 1` and `1234.0 == 1234`.
-/// A session file's id, when it is a canonical session id, as the binding it names; else nothing is found.
 fn found(sid: Option<&serde_json::Value>, via: SessionVia, pid: u32, path: PathBuf) -> SessionLookup {
     match sid.and_then(serde_json::Value::as_str) {
         Some(sid) if is_valid_session_id(sid) => SessionLookup::Found(SessionInfo { session_id: sid.to_owned(), via, pid, source: Some(path) }),
@@ -298,14 +339,17 @@ fn extract_rollout_session_id(target: &Path, config: &SessionConfig) -> Option<S
     Some(stem_chars[start..].iter().collect())
 }
 
-/// Read `<home>/sessions/<own_pid>.json` for Claude Code harness session binding (`procs.py:447-472`).
 pub fn harness_session(
     home: &Path,
     pid: u32,
     start: &str,
     config: &SessionConfig,
 ) -> SessionLookup {
-    let own = own_pid(pid, config);
+    let own = match own_pid(pid, config) {
+        OwnPidLookup::Resolved(own) => own,
+        OwnPidLookup::Absent => OwnPid { pid, namespace: None },
+        OwnPidLookup::Unreadable(why) => return SessionLookup::Unreadable(why),
+    };
     harness_session_with_own_pid(home, &own, start, config)
 }
 
@@ -347,21 +391,59 @@ pub(crate) fn harness_session_with_own_pid(
     found(doc.get("sessionId"), SessionVia::Harness, own.pid, path)
 }
 
-/// Census policy keeping gen3's action (procs.py:884-894): the row's session is the id when `Found` and none for every
-/// other outcome, because gen3's readers turn absent, empty and unreadable alike into None (procs.py:422-423, 463-472,
-/// 520-529). The lookup keeps the three apart; this policy is the one place the difference is dropped. Claude composes
-/// hook first, then harness (procs.py:889): `gen3_session_action(&hook).or_else(|| gen3_session_action(&harness))`.
-/// Printed differences that remain are rows in `ledger/divergences.jsonl` (`duty2-sessions-*`).
-pub fn gen3_session_action(lookup: &SessionLookup) -> Option<&str> {
+pub fn prior_session_action(lookup: &SessionLookup) -> Option<&str> {
     match lookup {
         SessionLookup::Found(info) => Some(info.session_id.as_str()),
         SessionLookup::Absent | SessionLookup::Empty | SessionLookup::Unreadable(_) => None,
     }
 }
 
-/// Read `<proc>/<pid>/fd/*` for Codex's open `rollout-*.jsonl` descriptor (`procs.py:519-532`).
 pub fn codex_session(pid: u32, config: &SessionConfig) -> SessionLookup {
+    #[cfg(target_os = "macos")]
+    if config.proc_root == Path::new(DEFAULT_PROC_ROOT) {
+        return codex_session_macos(pid, config);
+    }
     codex_session_with_reader(pid, config, &FsFdReader)
+}
+
+#[cfg(target_os = "macos")]
+fn codex_session_macos(pid: u32, config: &SessionConfig) -> SessionLookup {
+    let fds = match fleetd_infra::proc::macos_vnode_fds(pid) {
+        Ok(fds) => fds,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return SessionLookup::Absent,
+        Err(err) => {
+            return SessionLookup::Unreadable(format!("cannot list fds for pid {pid}: {err}"));
+        }
+    };
+    let mut first_fd_err: Option<(i32, io::Error)> = None;
+    let mut fd_err_count: usize = 0;
+    for fd in fds {
+        match fleetd_infra::proc::macos_fd_vnode_path(pid, fd) {
+            Ok(path_str) => {
+                let target = PathBuf::from(path_str);
+                if let Some(session_id) = extract_rollout_session_id(&target, config) {
+                    return SessionLookup::Found(SessionInfo {
+                        session_id,
+                        via: SessionVia::Rollout,
+                        pid,
+                        source: Some(target),
+                    });
+                }
+            }
+            Err(err) => {
+                fd_err_count += 1;
+                if first_fd_err.is_none() {
+                    first_fd_err = Some((fd, err));
+                }
+            }
+        }
+    }
+    if let Some((fd, err)) = first_fd_err {
+        return SessionLookup::Unreadable(format!(
+            "fd closed or unreadable mid-read for pid {pid} ({fd_err_count} failed, first fd {fd}: {err})"
+        ));
+    }
+    SessionLookup::Empty
 }
 
 /// Like [`codex_session`], using an explicit [`FdDirReader`].
@@ -413,7 +495,6 @@ pub fn codex_session_with_reader<R: FdDirReader>(
     SessionLookup::Empty
 }
 
-/// Read `<state_dir>/harness-sessions/<pid>.json` filed by the hook host (`procs.py:414-427`).
 pub fn hook_session(
     state_dir: &Path,
     pid: u32,
@@ -439,7 +520,6 @@ pub fn hook_session(
     found(doc.get("session"), SessionVia::Hook, pid, path)
 }
 
-/// Build `cv` listing argv (gen3 `487ec3664076`): unfrozen for newest listing; `--frozen` only for `all_view`.
 pub fn cv_list_argv(limit: usize, all_view: bool) -> Vec<String> {
     let mut argv = if all_view { vec!["--frozen".into()] } else { Vec::with_capacity(4) };
     argv.extend(["ls".into(), "--json".into(), "--limit".into(), limit.to_string()]);
@@ -456,7 +536,6 @@ pub fn cv_list(cv_exe: &str, limit: usize, all_view: bool, tmpdir: Option<&str>)
     cv_run(cv_exe, &cv_list_argv(limit, all_view), tmpdir, Some(CV_DEFAULT_TIMEOUT), None)
 }
 
-/// gen3 sessions/catalog.py CV_CLAUSE: what a cv read says when cv is not installed.
 pub const CV_CLAUSE: &str = "cv is not installed — it installs from https://github.com/emberian/cv";
 
 /// The exit the hub's cv wrapper refuses with when another cv read holds its lock past `CV_LOCK_WAIT_S` (HUB_CV_BUSY).
@@ -465,13 +544,6 @@ pub const CV_BUSY_EXIT: i32 = 75;
 /// What [`cv_run`] answers for [`CV_BUSY_EXIT`]: the read did not run, another cv read held the hub's lock.
 pub const CV_BUSY: &str = "cv busy: another cv read held the hub's cv lock (exit 75, HUB_CV_BUSY)";
 
-/// The one cv runner: `cv ARGV` with stdin empty and TMPDIR set to `tmpdir` (`sessions.cv_tmpdir`) only when that is a
-/// directory here (gen3 `with_cv_tmpdir`: a path that is not there is no cure, cv would fail its copy), bounded by
-/// `timeout` (defaulting to [`CV_DEFAULT_TIMEOUT`]), capped at [`CV_MAX_OUTPUT_BYTES`], and `CV_LOCK_WAIT_S` set to
-/// `lock_wait_s` when one is given: how long the hub's cv wrapper waits for another cv read's lock before it refuses
-/// (12-07: the clock's cv source waited the wrapper's 30 s default on the bones clock thread behind cv-index's 70 to
-/// 95 s pass). Its JSON list, or why it did not answer: [`CV_CLAUSE`] when cv is not on PATH, [`CV_BUSY`] when the
-/// lock was held.
 pub fn cv_run(cv_exe: &str, argv: &[String], tmpdir: Option<&str>, timeout: Option<std::time::Duration>, lock_wait_s: Option<f64>) -> Result<Vec<serde_json::Value>, String> {
     let mut cmd = std::process::Command::new(cv_exe);
     cmd.args(argv);
@@ -489,7 +561,6 @@ pub fn cv_run(cv_exe: &str, argv: &[String], tmpdir: Option<&str>, timeout: Opti
         .as_array().cloned().ok_or_else(|| "cv output is not a JSON list".to_owned())
 }
 
-/// One unfrozen `cv` poll pass (`487ec3664076`): dedupes duplicate session ids to their newest update before advancing watermark.
 pub fn cv_poll(state_path: &Path, cv_exe: &str, limit: usize, tmpdir: Option<&str>) -> Result<Vec<serde_json::Value>, String> {
     let rows = cv_list(cv_exe, limit, false, tmpdir)?;
     let mut seen: std::collections::BTreeMap<String, f64> = match crate::wake::read::read_regular(state_path)? {
@@ -547,9 +618,6 @@ mod tests {
 
     #[test]
     fn positive_control_valid_harness_and_codex_sessions_admitted_and_parsed() {
-        // Expected values verified by running Gen3 fleetd/seats/procs.py on identical fixtures:
-        //   harness_valid -> '11111111-2222-3333-4444-555555555555'
-        //   codex_valid   -> '0194a1b2-c3d4-7e5f-8a9b-0123456789ab'
         let td = TempDir::new("positive-control");
         let home = td.path.join("home");
         let proc = td.path.join("proc");
@@ -654,16 +722,8 @@ mod tests {
     }
 
     #[test]
-    fn harness_session_matches_gen3_validation_and_namespace_rules() {
-        // Expected outputs verified by running Gen3 fleetd/seats/procs.py:
-        //   harness_no_procStart    -> '11111111-2222-3333-4444-555555555555'
-        //   harness_wrong_start     -> None (Empty in Gen5)
-        //   harness_wrong_pid       -> None (Empty in Gen5)
-        //   harness_upper_uuid      -> None (Empty in Gen5)
-        //   own_pid_ns              -> (2, 'pid:[4026532200]')
-        //   harness_ns_valid        -> '11111111-2222-3333-4444-555555555555'
-        //   harness_ns_wrong_domain -> None (Empty in Gen5)
-        let td = TempDir::new("harness-gen3-rules");
+    fn harness_session_matches_prior_validation_and_namespace_rules() {
+        let td = TempDir::new("harness-prior-rules");
         let home = td.path.join("home");
         let proc = td.path.join("proc");
         fs::create_dir_all(home.join("sessions")).unwrap();
@@ -704,7 +764,6 @@ mod tests {
             SessionLookup::Empty
         );
 
-        // Uppercase UUID -> Empty (Gen3 SESSION_ID is strictly lowercase hex)
         fs::write(
             home.join("sessions/1237.json"),
             r#"{"pid":1237,"sessionId":"11111111-2222-3333-4444-55555555555A"}"#,
@@ -720,10 +779,10 @@ mod tests {
         symlink("pid:[4026532200]", proc.join("5000/ns/pid")).unwrap();
         assert_eq!(
             own_pid(5000, &cfg),
-            OwnPid {
+            OwnPidLookup::Resolved(OwnPid {
                 pid: 2,
                 namespace: Some("pid:[4026532200]".to_owned()),
-            }
+            })
         );
 
         let ns_file = home.join("sessions/2.json");
@@ -765,21 +824,15 @@ mod tests {
         // Absent pid
         assert_eq!(codex_session(4040, &cfg), SessionLookup::Absent);
 
-        // Short rollout filename (len <= 42) -> Empty (matches Gen3 codex_short: None)
         symlink("/tmp/rollout-short.jsonl", proc.join("1235/fd/3")).unwrap();
         assert_eq!(codex_session(1235, &cfg), SessionLookup::Empty);
 
-        // Non-rollout fd only -> Empty (matches Gen3 codex_empty: None)
         symlink("/dev/pts/1", proc.join("1236/fd/0")).unwrap();
         assert_eq!(codex_session(1236, &cfg), SessionLookup::Empty);
     }
 
     #[test]
     fn codex_session_fd_closed_mid_read_returns_unreadable_never_panics_or_empty() {
-        // Hazard tooth: an open rollout fd disappears between list_fds and read_fd_link
-        // (real OS ENOENT after unlinking the symlink on disk right before read_link).
-        // Gen3 silently swallows this via `except OSError: continue` and returns None.
-        // Gen5 MUST return SessionLookup::Unreadable(_) so callers know the scan was incomplete.
         let td = TempDir::new("codex-fd-closed-mid-read");
         let proc = td.path.join("proc");
         let fd_dir = proc.join("7001/fd");
@@ -875,7 +928,7 @@ mod tests {
     }
 
     #[test]
-    fn hook_session_matches_gen3_and_separates_states() {
+    fn hook_session_matches_prior_and_separates_states() {
         let td = TempDir::new("hook-session");
         let state_dir = td.path.join("state");
         fs::create_dir_all(state_dir.join("harness-sessions")).unwrap();
@@ -888,7 +941,6 @@ mod tests {
             SessionLookup::Absent
         );
 
-        // Valid (matches Gen3 hook_valid)
         let path = state_dir.join("harness-sessions/1234.json");
         fs::write(
             &path,
@@ -905,7 +957,6 @@ mod tests {
             })
         );
 
-        // Wrong start (matches Gen3 hook_wrong_start -> None / Empty)
         assert_eq!(
             hook_session(&state_dir, 1234, "111111", &cfg),
             SessionLookup::Empty
@@ -921,9 +972,6 @@ mod tests {
 
     #[test]
     fn own_pid_reads_nspid_past_a_non_utf8_status_name() {
-        // Gen3 own_pid reads /proc/<pid>/status as bytes (procs.py:368-372). Run on this fixture (Name has byte 0xff):
-        //   own_pid(5000)          -> (2, 'pid:[4026532200]')
-        //   harness_session(5000)  -> '11111111-2222-3333-4444-555555555555' (sessions/2.json, not the decoy 5000.json)
         let td = TempDir::new("own-pid-non-utf8");
         let home = td.path.join("home");
         let proc = td.path.join("proc");
@@ -949,10 +997,10 @@ mod tests {
         let cfg = SessionConfig::with_proc_root(&proc);
         assert_eq!(
             own_pid(5000, &cfg),
-            OwnPid {
+            OwnPidLookup::Resolved(OwnPid {
                 pid: 2,
                 namespace: Some("pid:[4026532200]".to_owned()),
-            }
+            })
         );
         assert!(matches!(
             harness_session(&home, 5000, "777", &cfg),
@@ -961,10 +1009,61 @@ mod tests {
     }
 
     #[test]
+    fn own_pid_keeps_absent_resolved_and_unreadable_distinct() {
+        let td = TempDir::new("own-pid-three-states");
+        let proc = td.path.join("proc");
+        fs::create_dir_all(proc.join("5001")).unwrap();
+        let cfg = SessionConfig::with_proc_root(&proc);
+
+        // Absent: no status file
+        assert_eq!(own_pid(5001, &cfg), OwnPidLookup::Absent);
+
+        // Host namespace: status readable with no NSpid or single-column NSpid matching outer pid
+        let status = proc.join("5001/status");
+        fs::write(&status, "Name:\tclaude\n").unwrap();
+        assert_eq!(
+            own_pid(5001, &cfg),
+            OwnPidLookup::Resolved(OwnPid { pid: 5001, namespace: None })
+        );
+        fs::write(&status, "Name:\tclaude\nNSpid:\t5001\n").unwrap();
+        assert_eq!(
+            own_pid(5001, &cfg),
+            OwnPidLookup::Resolved(OwnPid { pid: 5001, namespace: None })
+        );
+
+        // Unreadable: malformed NSpid lines (non-numeric, empty, invalid UTF-8)
+        for bad in [&b"NSpid:\t5001\tbad\n"[..], &b"NSpid:\t\n"[..], &b"NSpid:\t\xff\n"[..]] {
+            fs::write(&status, bad).unwrap();
+            assert!(
+                matches!(own_pid(5001, &cfg), OwnPidLookup::Unreadable(_)),
+                "malformed NSpid must be Unreadable"
+            );
+        }
+
+        // Unreadable: symlink in place of status
+        let decoy = td.path.join("decoy");
+        fs::write(&decoy, "Name:\tclaude\nNSpid:\t5001\n").unwrap();
+        fs::remove_file(&status).unwrap();
+        symlink(&decoy, &status).unwrap();
+        assert!(matches!(own_pid(5001, &cfg), OwnPidLookup::Unreadable(_)));
+
+        // Unreadable: namespaced NSpid with missing ns/pid
+        fs::remove_file(&status).unwrap();
+        fs::write(&status, "Name:\tclaude\nNSpid:\t5001\t2\n").unwrap();
+        assert!(matches!(own_pid(5001, &cfg), OwnPidLookup::Unreadable(_)));
+
+        // Unreadable: EACCES on status (when non-root)
+        fs::set_permissions(&status, fs::Permissions::from_mode(0o000)).unwrap();
+        let denied = fs::read(&status).is_err();
+        let res = own_pid(5001, &cfg);
+        fs::set_permissions(&status, fs::Permissions::from_mode(0o600)).unwrap();
+        if denied {
+            assert!(matches!(res, OwnPidLookup::Unreadable(_)));
+        }
+    }
+
+    #[test]
     fn record_pid_compares_as_a_python_number() {
-        // Gen3 compares doc.get("pid") != pid (procs.py:465, :424), Python numeric equality. Run:
-        //   harness {"pid":1003.0}  -> sid        harness {"pid":true} for pid 1 -> sid
-        //   harness {"pid":"1003"}  -> None       hook {"pid":2002.0,"start":"777"} -> sid
         let td = TempDir::new("pid-python-number");
         let home = td.path.join("home");
         let state = td.path.join("state");
@@ -1005,9 +1104,6 @@ mod tests {
 
     #[test]
     fn codex_session_scans_fds_in_procfs_numeric_order() {
-        // Gen3 takes the first rollout in os.listdir order (procs.py:524-529); procfs lists fds in numeric order.
-        // Run on a live process holding two rollouts open as fd 9 and fd 10 (gen3 codex_session(pid, "/proc")):
-        //   listdir -> ['0', ..., '9', '10', '11']; codex_session -> '99999999-0000-0000-0000-000000000009'
         let td = TempDir::new("codex-fd-order");
         let proc = td.path.join("proc");
         fs::create_dir_all(proc.join("3000/fd")).unwrap();
@@ -1029,12 +1125,7 @@ mod tests {
     }
 
     #[test]
-    fn census_policy_keeps_gen3_action_and_pins_declared_divergences() {
-        // Gen3 action (procs.py:422-423, 463-464): absent, empty and unreadable all read None. Run on these fixtures:
-        //   absent -> None, "" -> None, "{broken" -> None, valid -> sid.
-        // Declared divergences (ledger/divergences.jsonl), gen3 run on the same bytes:
-        //   sessionId "<sid>\n" -> '<sid>\n' (SESSION_ID's $ admits a final newline, procs.py:360/471)
-        //   NaN in another field -> sid;  a lone surrogate escape -> sid;  a 1 MiB + 10 byte record -> sid
+    fn census_policy_keeps_prior_action_and_pins_declared_divergences() {
         let td = TempDir::new("census-policy");
         let home = td.path.join("home");
         fs::create_dir_all(home.join("sessions")).unwrap();
@@ -1050,10 +1141,6 @@ mod tests {
             1004,
             serde_json::json!({"pid":1004,"sessionId":format!("{sid}\n")}).to_string(),
         );
-        // Deliberately malformed JSON, kept as a plain raw literal: `NaN` is not a JSON number and a lone
-        // surrogate escape is not a JSON string, so `serde_json::json!` cannot spell either -- and must not,
-        // since the point IS the malformed bytes. gen5 must read both as Unreadable where gen3's lenient
-        // `json.load` admits them (duty2-sessions-strict-decode). No format string builds these.
         put(
             1005,
             r#"{"pid":1005,"x":NaN,"sessionId":"11111111-2222-3333-4444-555555555555"}"#.to_owned(),
@@ -1076,20 +1163,18 @@ mod tests {
         assert!(matches!(unreadable, SessionLookup::Unreadable(_)));
         assert_ne!(absent, unreadable);
         for outcome in [&absent, &look(1001), &unreadable] {
-            assert_eq!(gen3_session_action(outcome), None);
+            assert_eq!(prior_session_action(outcome), None);
         }
-        assert_eq!(gen3_session_action(&look(1003)), Some(sid));
+        assert_eq!(prior_session_action(&look(1003)), Some(sid));
 
-        // duty2-sessions-id-final-newline: gen5 refuses the id gen3 returns with its newline.
         assert_eq!(look(1004), SessionLookup::Empty);
-        // duty2-sessions-strict-decode: gen5 cannot read what gen3's lenient json.load admits.
         for pid in [1005, 1006, 1007] {
             let outcome = look(pid);
             assert!(
                 matches!(outcome, SessionLookup::Unreadable(_)),
                 "pid {pid}: {outcome:?}"
             );
-            assert_eq!(gen3_session_action(&outcome), None);
+            assert_eq!(prior_session_action(&outcome), None);
         }
     }
 
@@ -1124,7 +1209,7 @@ mod tests {
                 dead = true;
                 break;
             }
-            std::thread::sleep(std::time::Duration::from_millis(10));
+            std::thread::park_timeout(std::time::Duration::from_millis(5));
         }
         if !dead {
             let _ = std::process::Command::new("kill").args(["-9", &pid.to_string()]).status();
@@ -1155,8 +1240,6 @@ mod tests {
 
     #[test]
     fn cv_run_bounds_the_hub_lock_wait_and_names_a_busy_refusal() {
-        // 12-07 (lane gen5-beacon-cv-cost-1207): the clock's cv source waited the hub wrapper's 30 s CV_LOCK_WAIT_S default
-        // on the bones clock's one thread. The runner hands the wrapper the caller's bound and names its exit 75 refusal.
         let dir = TempDir::new("cv-lock");
         let cv = dir.path.join("cv");
         fs::write(&cv, r#"#!/bin/sh

@@ -1,18 +1,7 @@
-//! The commit-msg door's attribution rung, native (gen1 fab/trailer_rung.py, which gen1's rail commit-msg v4 ran from its
-//! `.fab-scanners/` snapshot): NO AI AUTHORING LINE REACHES A COMMIT (owner ruling 2026-09-21: nothing reaching GitHub says
-//! which model wrote it, because anything private can become public later and the note cannot be recalled once it has).
-//!
 //! THE GRAMMAR IS THE SHARED ONE. Every line of the message is judged, at column zero, by fleetd-infra attribution.rs
 //! (`authoring_lines`), the reading the push-side authorship rung (rail_push.rs) and the seat-attribution shell rung share,
 //! over the owner's `judge.attribution_marks` and `judge.attribution_models`. A line demoted to the body by prose after it
 //! is judged like a trailer (the bytes reach GitHub either way); an indented line, or prose about the rule, is not.
-//!
-//! THE POSTURE IS THE OWNER'S SETTING, `judge.attribution_mode` (refuse, warn, off), the one the push-side rung reads: gen1's
-//! `FAB_TRAILER_REFUSE=0`, an unleased bypass nothing set, is not carried. The hook's skip, FAB_TRAILER_SKIP=1, is read by the
-//! hook under the bypass lease that names it (hooks.rs LEASED), as every rail skip is.
-//!
-//! EXIT CONTRACT, gen1's: 0 passes (and an unreadable message WARNS and passes: a rung that cannot read must not turn every
-//! commit into a refusal), 1 refuses, printing every offending line with its number so the reader gets an edit, not a search.
 
 use std::io::Write;
 use std::path::Path;
@@ -45,7 +34,6 @@ pub fn main(args: &[String], repo: &Repo, global: &Path, err: &mut dyn Write) ->
         let _ = writeln!(err, "{TAG} WARNING: no message path given — attribution NOT checked.");
         return 0;
     };
-    // fail-open-allow: gen1's contract: an unreadable message is a NOT-checked WARNING at exit 0, never a refusal of every commit.
     let message = match std::fs::read(repo.root.join(path)) {
         Ok(raw) => String::from_utf8_lossy(&raw).into_owned(),
         Err(e) => {
@@ -57,7 +45,6 @@ pub fn main(args: &[String], repo: &Repo, global: &Path, err: &mut dyn Write) ->
     judge(&message, &marks, &models, &mode, err)
 }
 
-/// The verdict on one message: 0 or 1, with gen1's operator lines.
 pub fn judge(message: &str, marks: &[String], models: &[String], mode: &str, err: &mut dyn Write) -> i32 {
     if mode == "off" {
         return 0;

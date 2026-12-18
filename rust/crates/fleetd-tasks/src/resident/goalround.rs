@@ -1,7 +1,3 @@
-//! The goal loop's clock, `timer:pass:follow-round` (gen3 fleetd/follow.py Follow.fire's round leg): each pass starts every
-//! checked goal's round whose recheck has come, on its own thread (crate::goalround::due), and wakes again when the next is
-//! due, at most `follow.recheck_min_s` on. It reads no input at rest: its first pass is `follow.recheck_min_s` after the
-//! mount, so a restart reads nothing for it, and a new goal's first round is never sooner than that anyway.
 
 use crate::Tasks;
 use fleetd_bones::clock::{Body, Ctx, Mount, Outcome};

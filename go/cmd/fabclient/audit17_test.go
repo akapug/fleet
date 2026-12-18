@@ -9,7 +9,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/akapug/fleet-gen5/go/fabclient"
+	"github.com/akapug/fleet/go/fabclient"
 )
 
 func TestAudit17CmdTestRefUsesEndOfOptions(t *testing.T) {
@@ -33,7 +33,7 @@ func TestAudit17CmdTestRefUsesEndOfOptions(t *testing.T) {
 	runGit("update-ref", "refs/tags/-audit17", "HEAD")
 	tree := runGit("rev-parse", "HEAD^{tree}")
 
-	sockDir, err := os.MkdirTemp("/tmp", "gen5-ref-")
+	sockDir, err := os.MkdirTemp("/tmp", "current-ref-")
 	if err != nil {
 		t.Fatal(err)
 	}

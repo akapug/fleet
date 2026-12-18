@@ -57,4 +57,27 @@ fleet seat add NAME --harness vendor-cli --family qwen4 --model qwen4-35b-a3b --
   --agent-cmd 'python3 -I LAUNCHER/pi_local.py seat --pi pi --config-dir DIR_Q --recipe qwen4.json RUN_DIR'
 ```
 
+### OpenCode with your own model server
+
+Any server that speaks the OpenAI API works. Save its address and the model's name as `~/local-model.json`:
+
+```json
+{"model": "local/MODEL", "small_model": "local/MODEL", "share": "disabled",
+ "provider": {"local": {"npm": "@ai-sdk/openai-compatible", "name": "Local",
+   "options": {"baseURL": "http://127.0.0.1:8080/v1", "apiKey": "none"},
+   "models": {"MODEL": {"name": "My model", "tool_call": true, "limit": {"context": 131072, "output": 8192}}}}}}
+```
+
+Fleet expects OpenCode's own free models, so tell it four things once: where the program is, how to start it, how to see that the server answers, and which model names to accept.
+
+```sh
+fleet settings set seats.vendor_cli_bin '["opencode=/path/to/opencode"]' --because "where I put it"
+fleet settings set seats.vendor_cli_cmd '["opencode=cd {worktree} && OC={seatdir}/opencode && mkdir -p \"$OC/config\" && export OPENCODE_CONFIG_DIR=\"$OC/config\" XDG_DATA_HOME=\"$OC/data\" XDG_STATE_HOME=\"$OC/state\" XDG_CACHE_HOME=\"$OC/cache\" OPENCODE_DISABLE_AUTOUPDATE=1 OPENCODE_CONFIG_CONTENT=\"$(cat $HOME/local-model.json)\" && exec {bin} --standalone --auto"]' --because "my own model"
+fleet settings set seats.vendor_cli_login_check '["opencode=curl -s -m 8 -o /dev/null http://127.0.0.1:8080/v1/models"]' --because "my own model"
+fleet settings set seats.vendor_cli_model_regex '["opencode=[A-Za-z0-9][A-Za-z0-9._-]*"]' --because "my own model"
+fleet seat add NAME --harness vendor-cli --cli opencode --family FAMILY --model MODEL --project P --cwd DIR --room ROOM
+```
+
+`--auto` starts OpenCode without permission prompts. We ran these lines once, with OpenCode 2.5.1 and a Qwen model.
+
 The proxy's folder (`--proxy-dir`) holds its `config.yaml` and `token`, as section 5 of the install guide describes. The local model server's URL, its launcher path and run directory are yours to fill in. `fleet seat spawn NAME` starts the seat after its add, and `fleet seat list` shows what is running.

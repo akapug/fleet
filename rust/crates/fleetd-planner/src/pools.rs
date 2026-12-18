@@ -1,21 +1,11 @@
-//! The common capacity record's pools (gen3 `<state>/even-pace.json`, fleetd/pacefacts.py), read once per resident round,
-//! each as the room every capacity reader prints and the burn modes judge (gen3 fleetd/capacity.py `room_to_reset`): the
-//! pool's room, its pace, its next reset and its whole-pool forecast, each None where the record does not state it.
-//!
-//! A folded pool (gen3 fleetd/poolfold.py, the shape the live producer writes) reads its figures from its fold alone: the
-//! room (`fold.room`), the dry walk's pace and forecast (`fold.dry`), the next reset (`fold.next_reset`). Any other pool
-//! reads its own fields and its reset walk. A pool with neither fold nor walk that proves one dated, full-sized meter gets
-//! gen3's single-meter forecast (`single_meter_forecast`); a pool that does not reads its forecast unread, so a dated mode
-//! condition is UNKNOWN for it.
 
 use serde_json::{json, Value};
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, OnceLock};
 
 const HOUR: f64 = 3600.0;
-/// The states the producer measured (gen3 pacecore AHEAD, BEHIND, ON PACE, SPENT): their quota is known.
 const KNOWN_STATES: [&str; 4] = ["AHEAD", "BEHIND", "ON PACE", "SPENT"];
 
-/// A pool's whole-pool forecast (gen3 `_forecast_fields`): the break-even pace, when it runs dry and its horizon.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Forecast {
     pub break_even: Option<f64>,
@@ -23,8 +13,6 @@ pub struct Forecast {
     pub through: Option<f64>,
     pub known: bool,
     pub why: Option<String>,
-    /// A promise or an aged draw moved the room and no dated walk replays it (gen3 `adjustment_unread`): no pace is read
-    /// from this forecast.
     pub adjustment_unread: bool,
 }
 
@@ -49,7 +37,6 @@ pub struct Pool {
     pub burn_pct_h: Option<f64>,
     pub burn_window: Option<String>,
     pub reset_h: Option<f64>,
-    /// Hours to the earliest upcoming reset of any of its quota axes (gen3 `_pace_horizon`), what a wall names.
     pub pace_reset_h: Option<f64>,
     /// The producer read the pool SPENT (its wall).
     pub spent: bool,
@@ -59,24 +46,11 @@ pub struct Pool {
     pub age_s: Option<f64>,
     /// Why the board prints the pool UNKNOWN (the record's own reason, or its staleness).
     pub why: Option<String>,
-    /// The members whose weekly reset passed with no reading since, each (label, reset_at): the producer counts each as ZERO
-    /// current supply (gen3 pacecore `_zero_record`, `evenpace.assume_zero_supply`, owner 12-01) so the pool is not poisoned
-    /// to UNKNOWN. Their levels are UNKNOWN, so where any is listed `remaining_pct` and the forecast are a FLOOR: they can
-    /// prove room, never its absence (row fa06114b: 6% "left" and SIP beside two accounts holding a fresh week).
     pub past_reset_unread: Vec<(String, Option<f64>)>,
-    /// A folded room whose accounts it read hold `.0` percent beside members unread since an earlier read (`.1`, each with
-    /// why: a stale pane-host reading, never a never-read account). The quota stays UNKNOWN (row a729e892), but the hold
-    /// can keep the family's last full-read mode (`capacity.mode.floor_hold_s`). A failed read's display-only history
-    /// does not qualify for this hold.
+    /// A folded room whose accounts it read hold `.0` percent beside members unread since an earlier read (`.1`, each with why: a stale pane-host reading, never a never-read account).
     pub floor_read: Option<(f64, Vec<String>)>,
-    /// The members no reading covers, each (label, why), as the record's `unread` lists them (gen3 pacecore `out["unread"]`):
-    /// any one leaves the pool's quota UNKNOWN (gen3 `quota_ok`), never empty and never full, so the UNKNOWN line names
-    /// them rather than only "quota UNKNOWN" (row a729e892).
     pub unread: Vec<(String, Option<String>)>,
-    /// What the room says when its quota did not read (gen3 `says` for an unread pool).
     pub says: Option<String>,
-    /// The pool as gen3's readers see it (`room_to_reset`, crate::rooms): its accounts, fold, failover and binding meter,
-    /// what the board's pool lines print and the mode sensors compare.
     pub room: serde_json::Map<String, Value>,
 }
 
@@ -152,10 +126,7 @@ impl Pool {
         Pool { room: crate::rooms::room(p, now, stale.map(String::as_str), reader), ..Pool::figures(p, now, stale, reader) }
     }
 
-    /// One longtail pool at `now`: a vendor meter's (`vendor_pool`) or the stated ledger's (crate::stated::pools). Those
-    /// carry the room's own key, `left_pct` (gen3 vendorread `_pool`, usagestated `pools`), never the record's
-    /// `remaining_pct`, and read as gen3 fleetd/capacity.py `_orca_rooms` reads one: its level is its `left_pct` unless
-    /// it reads UNKNOWN, and a level is a known quota. An expired or stale one reads as `of` reads it: unread.
+    /// One longtail pool at `now`: a vendor meter's (`vendor_pool`) or the stated ledger's (crate::stated::pools).
     pub(crate) fn longtail(p: &Value, now: f64, stale: Option<&String>, reader: Option<&crate::rooms::ReaderSays>) -> Pool {
         let mut pool = Pool::of(p, now, stale, reader);        if let Some(left) = num(&p["left_pct"]).filter(|_| pool.says.is_none() && pool.state != "UNKNOWN") {
             let reset_h = num(&p["reset_at"]).map(|at| ((at - now) / HOUR).max(0.0));
@@ -208,7 +179,6 @@ impl Pool {
             state,
             ..Pool::default()
         };
-        // Gen3 stale record or burnread._expired (ead82e900f8e): unread/UNKNOWN, never its last number.
         let expired = p.get("expired").is_some_and(|e| !e.is_null() && *e != Value::Bool(false))
             .then(|| text(&p["why"]).unwrap_or_else(|| "reading expired".into()));
         if let Some(why) = stale.or(expired.as_ref()) {
@@ -270,8 +240,6 @@ impl Pool {
                     let said = |k: &str| if p[k] == Value::Bool(true) { "known" } else { "UNKNOWN" };
                     says.push_str(&format!("; quota {}; takeability {}", said("quota_known"), said("takeability_known")));
                 }
-                // The same clause the room's row carries (gen3 renders this reason once, in `room_to_reset`): the held
-                // mode's text reads it here, and an UNKNOWN Claude pool names the usage reader in both.
                 says.push_str(&crate::rooms::reader_clause(p["family"].as_str().unwrap_or_default(), reader));
                 pool.remaining_pct = None;
                 pool.says = Some(says);
@@ -281,10 +249,6 @@ impl Pool {
     }
 }
 
-/// The forecast of a pool that proves one dated, full-sized meter (gen3 capacity.py `_single_meter_forecast` over
-/// poolfold.single_meter_forecast): its own refill walk, its level and pace over the window to its reset. None when the
-/// record is not one account's whole 100% meter with a known quota, a level in range and a reset ahead: the caller reads
-/// the forecast unread.
 fn single_meter_forecast(pool: &Pool, p: &Value, now: f64) -> Option<Forecast> {
     let accounts_ok = match p.get("accounts") {
         None | Some(Value::Null) => true,
@@ -297,7 +261,7 @@ fn single_meter_forecast(pool: &Pool, p: &Value, now: f64) -> Option<Forecast> {
     let meter = json!({"key": "meter", "label": pool.name, "left_pct": left, "size": 1.0,
                        "next_reset_at": now + reset_h * HOUR, "credit_pct": pool.credit_pct.unwrap_or(0.0)});
     let rate = pool.burn_pct_h;
-    let walk = crate::publisher::fold::refill_walk(&[&meter], rate.unwrap_or(0.0), now, reset_h, 0.0);
+    let walk = crate::publisher::fold::refill_walk(&[&meter], rate.unwrap_or(0.0), now, reset_h, 0.0, None, 0.0);
     let fc = Forecast {
         break_even: num(&walk["break_even_pct_per_h"]), dry_at: num(&walk["dry_at"]), through: num(&walk["through"]),
         known: walk["known"] == Value::Bool(true), why: text(&walk["why"]), adjustment_unread: false,
@@ -305,9 +269,6 @@ fn single_meter_forecast(pool: &Pool, p: &Value, now: f64) -> Option<Forecast> {
     Some(if rate.is_none() { Forecast { dry_at: None, known: false, why: Some("pace unread".into()), ..fc } } else { fc })
 }
 
-/// The fold room's unread members, each with why, when every one of them was read before (its account row carries a
-/// `read_at`: a pane-host reading gone stale, an idle account unread since): None when any was never read (row a729e892:
-/// a never-read account leaves the room UNKNOWN, with no floor to hold on).
 fn stale_unread(fold: &Value, room: &Value) -> Option<Vec<String>> {
     let labels: Vec<&str> = room["unread"].as_array()?.iter().filter_map(Value::as_str).collect();
     let rows = fold["accounts"].as_array()?;
@@ -318,25 +279,13 @@ fn stale_unread(fold: &Value, room: &Value) -> Option<Vec<String>> {
     }).collect::<Option<Vec<String>>>().filter(|v| !v.is_empty())
 }
 
-/// `95s`, `4m`, `3h12m`: the planner's span word, fleetd_infra's `state_age` (gen3 `state._age`).
 pub use fleetd_infra::time::state_age as span;
 
-/// The providers whose vendor meter is a BURST limit of another quota, and the model group whose weekly paces it (gen3
-/// vendorread.py:88 `PROVIDERS["antigravity"]["burst_of"]`): the Gemini bucket's `resetTime` is its five-hour refill
-/// while the week has room, and the WEEKLY meter of the same quota is the `gemini models` group pool.
 const BURST_OF: [(&str, &str); 1] = [("antigravity", "gemini models")];
-/// gen3 vendorread BURST_MIN: the Gemini bucket's own refill window, in minutes, while the week has room (owner 11-26).
 const BURST_MIN: f64 = 300.0;
-/// What a burst room takes from the weekly room it is paced on (gen3 capacity.py `PACED_ON_KEYS`).
 const PACED_ON_KEYS: [&str; 14] = ["left_pct", "reset_h", "capacity_pct", "burn_pct_h", "burn_window", "burn_note", "burn_floor",
     "pace_why", "pace_reset_h", "pace_reset_kind", "break_even_pct_h", "forecast", "measured_at", "fresh_until"];
 
-/// Pace the vendor's burst window on the same weekly budget as the mode, not whichever account was listed first.
-/// Keep the burst window named beside it (gen3 capacity.py `_burst_rooms`). A five-hour reading
-/// never sets the weekly pace (owner 11-26 via meta a7444cb7136c): with no weekly read the pool is UNKNOWN naming why,
-/// its burst still shown. Paced on a read weekly its quota IS known, whether or not its own burst read (the AGY meter
-/// fleet may not ask, owner policy 2026-12-02), and its room, reset, burn and forecast
-/// are the weekly's (row 16b00c047d01, 11-27).
 pub(crate) fn burst_paced(mut pools: Vec<Pool>, s: &crate::settings::Settings, now: f64) -> Vec<Pool> {
     for i in 0..pools.len() {
         let Some(group) = pools[i].room.get("burst_of").and_then(Value::as_str).filter(|g| !g.is_empty()).map(str::to_owned) else { continue };
@@ -367,7 +316,6 @@ pub(crate) fn burst_paced(mut pools: Vec<Pool>, s: &crate::settings::Settings, n
             let why = match &weekly {
                 None if multiple => format!("the {group} accounts lack a complete weekly reading"),
                 None => format!("no {group} pool on the board"),
-                // gen3 says "the %s pool" over a name that already ends in "pool"; this says it once.
                 Some(w) => format!("the {} is unread ({})", w.name,
                                    said("says", w).or_else(|| w.says.clone()).or_else(|| w.why.clone()).unwrap_or_else(|| "no reading".into())),
             };
@@ -398,9 +346,6 @@ pub(crate) fn burst_paced(mut pools: Vec<Pool>, s: &crate::settings::Settings, n
     pools
 }
 
-/// One provider's vendor meter pool (gen3 `vendorread._pool`, 1528412be719): reads the BEST usable account's headroom
-/// (never the median), names `best_account`, keeps every account's own reading in `accounts_detail`, and reads UNKNOWN
-/// (never EMPTY) when every readable account is spent beside an unreadable one.
 pub fn vendor_pool(provider: &str, now: f64, slot: &Value, age: Option<f64>, max_age: f64, stale: Option<&str>) -> Value {
     let empty_map = serde_json::Map::new();
     let accounts = slot.get("accounts").and_then(Value::as_object).unwrap_or(&empty_map);
@@ -437,7 +382,6 @@ pub fn vendor_pool(provider: &str, now: f64, slot: &Value, age: Option<f64>, max
     let reset = best.and_then(|(_, b, _)| num(&b["reset_at"]));
     let mut window_min = best.and_then(|(_, b, _)| b.get("window_min")).cloned().unwrap_or(Value::Null);
     let burst_of = BURST_OF.iter().find(|(p, _)| *p == provider).map(|(_, g)| *g);
-    // gen3 vendorread `_pool`: a burst bucket whose refill falls inside five hours of its reading is the 5h window.
     if burst_of.is_some() && window_min.is_null() && reset.is_some_and(|r| (0.0..=BURST_MIN * 60.0).contains(&(r - (now - age.unwrap_or(0.0))))) {
         window_min = json!(BURST_MIN);
     }
@@ -476,11 +420,80 @@ pub fn read_pools(path: &Path, now: f64, max_bytes: u64, vendor_max_age: f64, re
 }
 
 /// Keep the record's freshness even for an empty list: a stale list cannot prove a family unmetered on the board.
+const PUB_CACHE_CAP: usize = 16;
+const PUB_RACY_S: f64 = 2.0;
+type PubFileStamp = (u64, u64, u64, u32, i128, i128);
+type PubCacheEntry = (PathBuf, u64, PubFileStamp, Arc<Value>);
+
+fn pub_file_stat(path: &Path) -> Option<(PubFileStamp, bool)> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let m = std::fs::symlink_metadata(path).ok()?;
+        if !m.is_file() {
+            return None;
+        }
+        let mtime_ns = i128::from(m.mtime()) * 1_000_000_000 + i128::from(m.mtime_nsec());
+        let ctime_ns = i128::from(m.ctime()) * 1_000_000_000 + i128::from(m.ctime_nsec());
+        let now = fleetd_infra::time::unix_now_ns().map_or(0.0, |ns| ns as f64 * 1e-9);
+        let changed = (m.mtime() as f64 + m.mtime_nsec() as f64 * 1e-9)
+            .max(m.ctime() as f64 + m.ctime_nsec() as f64 * 1e-9);
+        Some(((m.dev(), m.ino(), m.len(), m.mode(), mtime_ns, ctime_ns), now - changed >= PUB_RACY_S))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        None
+    }
+}
+
+fn read_publication_doc(path: &Path, max_bytes: u64) -> Result<Arc<Value>, String> {
+    static CACHE: OnceLock<Mutex<Vec<PubCacheEntry>>> = OnceLock::new();
+    let unread = |e: &dyn std::fmt::Display| format!("the capacity record {} did not read ({e})", path.display());
+    let before = pub_file_stat(path);
+    let cache = CACHE.get_or_init(Default::default);
+    if let Some((stamp, true)) = before {
+        if stamp.2 <= max_bytes {
+            let mut held = cache.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(pos) = held.iter().position(|(p, lim, s, _)| p == path && *lim == max_bytes && *s == stamp) {
+                let doc = Arc::clone(&held[pos].3);
+                if pos + 1 < held.len() {
+                    let hit = held.remove(pos);
+                    held.push(hit);
+                }
+                return Ok(doc);
+            }
+        }
+    }
+    let read_res = fleetd_infra::fs::read_no_follow(path, max_bytes, false)
+        .map_err(|e| unread(&e))
+        .and_then(|(bytes, _)| fleetd_infra::json::decode::<Value>(&bytes).map_err(|e| unread(&e)));
+    match read_res {
+        Ok(val) => {
+            let doc = Arc::new(val);
+            let mut held = cache.lock().unwrap_or_else(|e| e.into_inner());
+            held.retain(|(p, _, _, _)| p != path);
+            if let Some((stamp, true)) = before {
+                if pub_file_stat(path).is_some_and(|(after, settled)| settled && after == stamp) {
+                    while held.len() >= PUB_CACHE_CAP {
+                        held.remove(0);
+                    }
+                    held.push((path.to_path_buf(), max_bytes, stamp, Arc::clone(&doc)));
+                }
+            }
+            Ok(doc)
+        }
+        Err(why) => {
+            let mut held = cache.lock().unwrap_or_else(|e| e.into_inner());
+            held.retain(|(p, _, _, _)| p != path);
+            Err(why)
+        }
+    }
+}
+
 pub(crate) fn read_publication(path: &Path, now: f64, max_bytes: u64, vendor_max_age: f64, reader: Option<&crate::rooms::ReaderSays>)
                  -> Result<(Vec<Pool>, Option<String>), String> {
-    let unread = |e: &dyn std::fmt::Display| format!("the capacity record {} did not read ({e})", path.display());
-    let (bytes, _) = fleetd_infra::fs::read_no_follow(path, max_bytes, false).map_err(|e| unread(&e))?;
-    let doc: Value = fleetd_infra::json::decode(&bytes).map_err(|e| unread(&e))?;
+    let doc = read_publication_doc(path, max_bytes)?;
     let stale = match (num(&doc["ts"]), num(&doc["fresh_until"])) {
         (Some(_), Some(fresh)) if now <= fresh => None,
         (Some(ts), _) => Some(format!("the capacity record is {} old, past its fresh_until", span(now - ts))),
@@ -502,11 +515,6 @@ pub(crate) fn read_publication(path: &Path, now: f64, max_bytes: u64, vendor_max
     Ok((rows, stale))
 }
 
-// -- the layered merge (gen3 `_orca_rooms`) ---------------------------------------------------------------------------------
-/// The vendor meter's record -> one pool per provider (gen3 `vendorread.pools`), or why the record did not read: an absent
-/// or unreadable record says the reader has not run. `read_why` is the record's own read failure. A provider reading is a
-/// vendor slot (`vendor_pool`, the same one `read_pools` reads from the embedded layer), so the record and a slot read the
-/// same headroom.
 pub(crate) fn vendor_pools(record: Option<&Value>, read_why: Option<String>, now: f64, max_age: f64) -> (Vec<Value>, Option<String>) {
     let Some(record) = record else {
         return (Vec::new(), Some(read_why.unwrap_or_else(|| "vendor meter record absent (the reader has not run)".into())));
@@ -536,9 +544,6 @@ pub(crate) fn from_room(room: &Value, now: f64) -> Option<Pool> {
     let age = num(&room["age_s"]);
     let reset_at = num(&room["reset_at"]);
     let reset = |at: Option<f64>| at.map(|at| ((at - now) / HOUR).max(0.0));
-    // gen3 `capacity.py:2299-2327`: the room names its own source and window; a room that did not read says why, never a
-    // percent. The pace sentence keeps gen3's pane-host wording for every orca room (vendor merged in), so it does not
-    // follow the room's own `source`.
     let bare = text(&room["source"]).unwrap_or_else(|| "vendor meter".to_owned());
     let src = age.map_or_else(|| bare.clone(), |a| format!("{bare}, read {} ago", fleetd_infra::time::age_hm(a)));
     let mut why = text(&room["why"]).filter(|w| !w.is_empty());
@@ -588,14 +593,7 @@ pub(crate) fn from_room(room: &Value, now: f64) -> Option<Pool> {
     Some(pool)
 }
 
-/// The publisher's pools plus the pane-host layer (vendor merged over the pane host, stated read by the same function),
-/// merged to ONE room per name: a later external room REPLACES an earlier room of the same name in place, and the rooms
-/// only a later layer names are appended name-sorted. gen3 read at d71d2b75 concatenates the external layer to native
-/// (`fleetd/capacity.py` in `_pools`) after merging the externals among themselves (`_orca_rooms` :2283-2285, then
-/// usagestated `merge_rooms`); this keeps the same contract with the built-in layer merged in, so no published room sits
-/// duplicated beside a vendor or stated reading of the same name.
-/// `Err` only when the published record did not read and the longtail layer is empty too; a failure in one layer then
-/// leaves the other standing, naming it in the second return.
+/// The publisher's pools plus the pane-host layer (vendor merged over the pane host, stated read by the same function), merged to ONE room per name: a later external room REPLACES an earlier room of the same name in place, and the rooms only a later layer names are appended name-sorted.
 pub(crate) fn assemble(
     published: Result<Vec<Pool>, String>, pane: (Vec<Value>, Option<String>), vendor: (Vec<Value>, Option<String>),
     stated: Vec<Value>, now: f64,
@@ -632,14 +630,10 @@ fn merge_builtin(builtin: Vec<Pool>, external: Vec<Pool>, why: &mut Vec<String>)
             None => out.push(p),
         }
     }
-    out.extend(by_name.into_values()); // BTreeMap iterates name-sorted: the append-sort gen3 does
+    out.extend(by_name.into_values());
     out
 }
 
-/// The pane-host, vendor and stated rooms merged among themselves by name (replace in place, append the rest
-/// name-sorted) and read back as `Pool`s: gen3's `_orca_rooms` (vendor over pane :2283-2285, then stated over that
-/// usagestated `merge_rooms`). A later room of the same name REPLACES the earlier one where it stood, so the family keeps
-/// exactly one room; the rooms only a later layer names are appended name-sorted.
 fn merge_layers(pane: Vec<Value>, vendor: Vec<Value>, stated: Vec<Value>, now: f64) -> Vec<Pool> {
     let mut base = pane;
     for layer in [vendor, stated] {
@@ -649,7 +643,7 @@ fn merge_layers(pane: Vec<Value>, vendor: Vec<Value>, stated: Vec<Value>, now: f
         for r in base {
             match text(&r["name"]).and_then(|n| later.remove(&n)) { Some(v) => merged.push(v), None => merged.push(r) }
         }
-        merged.extend(later.into_values()); // BTreeMap iterates name-sorted: the append-sort gen3 does
+        merged.extend(later.into_values());
         base = merged;
     }
     base.iter().filter_map(|r| from_room(r, now)).collect()
@@ -659,8 +653,6 @@ fn merge_layers(pane: Vec<Value>, vendor: Vec<Value>, stated: Vec<Value>, now: f
 mod tests {
     use super::*;
 
-    /// A folded pool the producer read SPENT is at its wall: the fold carries its figures, not its state (neon's read of
-    /// 05ae3cd2, blocker 1: the fold branch returned before the wall was read, so every folded SPENT pool read spent false).
     #[test]
     fn a_folded_spent_pool_is_at_its_wall() {
         let now = 1_796_400_000.0;
@@ -676,12 +668,8 @@ mod tests {
         assert!(!Pool::of(&folded, now, Some(&"stale".to_owned()), None).spent, "a stale record reads no wall: it reads UNKNOWN");
     }
 
-    /// A pool with neither fold nor walk that proves one dated meter reads gen3's single-meter forecast. Expected values
-    /// from a gen3 run (fleet-gen3-archive, `capacity._single_meter_forecast(room, 1e6)`):
-    /// `left_pct=2, reset_h=10, burn=0.5` -> break_even 0.2, dry_at 1014400, through 1036000; `left_pct=40, reset_h=24,
-    /// burn=0.5, credit=5` -> break_even 1.875, no dry, through 1086400; no rate -> known false, why "pace unread".
     #[test]
-    fn a_single_meter_pool_walks_its_forecast_as_gen3_does() {
+    fn a_single_meter_pool_walks_its_forecast_as_prior_does() {
         let now = 1_000_000.0;
         let meter = json!({"name": "acct1", "family": "anthropic", "state": "AHEAD", "quota_known": true, "accounts": 1,
                            "capacity_pct": 100.0, "remaining_pct": 2.0, "next_reset_at": now + 10.0 * HOUR,

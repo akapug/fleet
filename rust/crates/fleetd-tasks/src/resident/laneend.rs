@@ -1,13 +1,3 @@
-//! A finished lane with an open task owes dispatch or a measured blocker (gen3 fleetd/bones/laneend.py `mount`, task/12192).
-//!
-//!   tick `lane-end`         each seat's lanes (`LaneRead`, gen3 laneendread.py over the lane ledger), each finished lane
-//!                           that named a row joined to that row's disposition (gen3 `disposition`, rowreason over the
-//!                           task rows), emitted as `lane.ended` when its reading moves. A lane, a seat or the whole
-//!                           census that stops reading turns the lanes it held UNKNOWN, never closed.
-//!   projection `lane-end`   `fleet q lane-end`: each finished lane with a named row and that row's disposition.
-//!   sub `lane-end-open-row` each finished lane whose row is still open opens `lane-end/<seat>/<lane>` on the seat, due
-//!                           `bones.laneend.after_min` after the lane ended; discharged when the row is no longer open.
-//!   remedy `lane-end-wake`  one keyed DM to the seat; UNKNOWN evidence or an undelivered DM retries.
 
 use super::{secs, values, Rows, Tell};
 use crate::actuator::{row_reason, NO_REASON};
@@ -27,17 +17,12 @@ pub const TICK: &str = "timer:kernel:tick:lane-end";
 pub const SUB: &str = "timer:kernel:sub:lane-end-open-row";
 pub const REMEDY: &str = "lane-end-wake";
 
-/// Each seat the lane census names, with its lanes (gen3 `seat_rows`: rows of {agent, running, row, label, ended_at}) or
-/// why they did not read. Err: the census itself did not read (gen3 `names()` None).
 pub type LaneRead = Arc<dyn Fn() -> Result<BTreeMap<String, Result<Vec<Value>, String>>, String> + Send + Sync>;
 
 type Held = Arc<Mutex<LaneEndState>>;
 
-/// gen3 `laneend.mount` default cadence for polling the lane census (gen3 fleetd/bones/laneend.py:75 `look_s=120`).
 const DEFAULT_LOOK_S: f64 = 120.0;
 
-/// gen3 mount's arguments as settings, with its defaults: whether the tick reads, the minutes a lane's open row may sit
-/// before its seat is woken, gen3 `Retry`'s wait, and the census look cadence.
 struct Knobs {
     enabled: bool,
     after_min: f64,
@@ -61,8 +46,6 @@ fn at(epoch: f64) -> SystemTime {
     super::safe_system_time(epoch)
 }
 
-/// gen3 `disposition`: (state, why) for the row a finished lane named, read off the task rows with rowreason's per-row
-/// reason, the same one a state line gives.
 pub fn disposition(row: Option<&str>, rows: &Result<Arc<crate::union::View>, String>, seat: &str) -> (String, Option<String>) {
     let said = |state: &str, why: Option<String>| (state.to_owned(), why);
     let rows = match rows {
@@ -164,8 +147,6 @@ impl Body for Tick {
                 return Outcome::Failed(why);
             }
         };
-        // Poll the lane census on `bones.laneend.look_s` (gen3 look_s=120) so newly finished lanes are found
-        // without relying on unrelated follow.jsonl appends to wake this tick.
         ctx.wake_in(super::safe_duration(knobs.look_s));
         self.knobs_loaded = true;
         self.last_enabled = knobs.enabled;
@@ -272,19 +253,20 @@ impl Body for OpenRow {
     }
 }
 
-struct Query(Held);
+/// The projection and its `fleet q lane-end` reader: the book holds the reader by a weak pointer ([`crate::books::register`]),
+/// so the mounted body keeps it alive.
+struct Query(crate::books::BookReader);
 
 impl Body for Query {
     fn run(&mut self, _ctx: &mut Ctx) -> Outcome {
         Outcome::Unchanged
     }
 
-    fn query(&self, _args: &[String]) -> Option<Vec<String>> {
-        Some(hold(&self.0).query())
+    fn query(&self, args: &[String]) -> Option<Vec<String>> {
+        Some((self.0)(args))
     }
 }
 
-/// gen3 `wake`: the seat's one DM, while the lane and its row still read; UNKNOWN evidence waits and retries.
 fn wake(proj: &Held, root: &std::path::Path, tell: &Tell, b: &Breach) -> Answer {
     let retry = super::safe_duration(Knobs::of(&values(root)).map_or(60.0, |k| k.retry_s));
     let arg = |k: &str| b.args.get(k).and_then(Value::as_str).unwrap_or("");
@@ -299,8 +281,6 @@ fn wake(proj: &Held, root: &std::path::Path, tell: &Tell, b: &Breach) -> Answer 
     }
 }
 
-/// Mount the projection, the tick, the subscription and the remedy (gen3 `laneend.mount`). The tick reads at start and
-/// whenever one of `inputs` moves (the lane census's and the task rows' files: the event clock has no look cadence).
 pub fn mount(bones: &Bones, read: LaneRead, rows: Rows, tell: Tell, inputs: Vec<PathBuf>) -> Result<(), String> {
     let proj: Held = Arc::default();
     let root = bones.state_root().to_path_buf();
@@ -313,7 +293,7 @@ pub fn mount(bones: &Bones, read: LaneRead, rows: Rows, tell: Tell, inputs: Vec<
         Arc::new(move |_args: &[String]| hold(&proj).query())
     };
     crate::books::register(bones.state_root(), "lane-end", &reader);
-    bones.project("lane-end", 8, mount(Vec::new(), false, doc, Box::new(Query(Arc::clone(&proj)))))?;
+    bones.project("lane-end", 8, mount(Vec::new(), false, doc, Box::new(Query(reader))))?;
     let sub = OpenRow { proj: Arc::clone(&proj), opener: bones.opener(), root: root.clone() };
     bones.mount(SUB, mount(vec![Input::Job(TICK.into())], false, "each finished lane with an open row opens lane-end/<lane> on its seat", Box::new(sub)))?;
     let cursors: BTreeMap<PathBuf, JsonlCursor> = inputs.iter().map(|p| (p.clone(), JsonlCursor::default())).collect();

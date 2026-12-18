@@ -1,6 +1,3 @@
-//! Native Rust `fleet map` in-memory word index and resident refresher (gen3 `fleetd/agentmap.py`,
-//! ported from gen4 `rust/crates/fleetd-bin/src/map_index.rs` into duty 11's fleetd-store).
-//!
 //! Holds the exact per-source SQLite FTS5 contentless word index (`Words<K>`) in memory, kept current
 //! incrementally by a background refresher (`map-warm` at start, `map-refresh` on staleness past
 //! `map.refresh_s`), and serves `query`, `regions`, and `trailhead` natively on a Rust-alone front.
@@ -53,8 +50,6 @@ fn jint(v: i64) -> JsonValue {
     JsonValue::from(v)
 }
 
-/// `JsonValue::Float`: serde_json cannot hold NaN/inf; a non-finite score or stamp serializes
-/// null, which gen4's canonical writer refused anyway.
 fn jfloat(v: f64) -> JsonValue {
     serde_json::Number::from_f64(v)
         .map(JsonValue::Number)
@@ -67,14 +62,12 @@ fn canon(v: &JsonValue) -> String {
     serde_json::to_string(v).unwrap_or_else(|_| "{}".to_string())
 }
 
-/// One routed task row: gen4 `fleetd_tasks::union::UnionRow`'s `rid` + `whole`.
 pub struct MapTaskRow {
     pub rid: String,
     /// The row's whole JSON object.
     pub whole: TaskValue,
 }
 
-/// The slice of gen4 `fleetd_tasks::union::Union` the fold reads: `rows` in union order, `get(rid)`.
 pub struct TaskUnion {
     pub rows: Vec<MapTaskRow>,
     by_rid: HashMap<String, usize>,
@@ -101,7 +94,6 @@ pub trait MapTasks: Send + Sync {
     fn map_union_snapshot(&self) -> Result<Option<Arc<TaskUnion>>, String>;
 }
 
-/// gen4 `StoreEntry::typed_id` (`"{entry_type}:{id}"`); gen5's StoreEntry has no method.
 fn entry_typed_id(e: &StoreEntry) -> String {
     format!("{}:{}", e.entry_type, e.id)
 }
@@ -360,14 +352,18 @@ fn read_bounded(path: &Path, max_bytes: u64) -> std::io::Result<Vec<u8>> {
 
 /// Wall-clock nanoseconds since the epoch (the clock a file's mtime and ctime are stamped from).
 fn now_ns() -> i64 {
+    #[cfg(test)]
+    if let Some(ns) = fleetd_infra::time::unix_now_ns() {
+        return i64::try_from(ns).unwrap_or(i64::MAX);
+    }
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| i64::try_from(d.as_nanos()).unwrap_or(i64::MAX))
         .unwrap_or(0)
 }
 
-/// A source file's full stat signature (dev, inode, size, mtime ns, ctime ns), the one the kept stop cursors stand on
-/// (subagent_cap_facts.rs, 12-02): any write, rename-over, truncate or chmod moves at least one of these.
+/// A source file's full stat signature (dev, inode, size, mtime ns, ctime ns), the one the kept stop cursors stand
+/// on: any write, rename-over, truncate or chmod moves at least one of these.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct StatSig {
     dev: u64,
@@ -639,7 +635,6 @@ fn match_heading(line: &str) -> Option<&str> {
 }
 
 pub fn md_title(path: &Path) -> (usize, String) {
-    // fail-open-allow: a doc that does not open has no title; the source reads as empty, as gen3's does
     let Ok(f) = File::open(path) else {
         return (1, String::new());
     };
@@ -1083,7 +1078,6 @@ impl RoomsFold {
         }
         for room in names {
             let path = chat_dir.join(format!("{room}.jsonl"));
-            // No-follow: a room log behind a link is no room (chat's own reads refuse it, 57d84decbe).
             let Ok(meta) = fs::symlink_metadata(&path).and_then(|m| {
                 if m.file_type().is_file() { Ok(m) } else { Err(std::io::Error::from(std::io::ErrorKind::InvalidInput)) }
             }) else {
@@ -1963,8 +1957,6 @@ pub struct SourceRecord {
     pub elapsed_ms: i64,
     pub as_of: Option<f64>,
     pub hits: Vec<MapHit>,
-    /// A reader's own metadata merged over the record (the box map's freshness and producer health), as gen3's
-    /// `a.update(val["metadata"])`.
     pub extra: JsonMap<String, JsonValue>,
 }
 
@@ -3064,7 +3056,7 @@ impl MapIndex {
         }
     }
 
-    #[allow(clippy::too_many_arguments)] // the source's fold, terms, deadline and its two row filters, as gen4's read_md took them
+    #[allow(clippy::too_many_arguments)]
     fn read_md<F, K>(
         &self,
         source: &str,
@@ -3494,7 +3486,6 @@ impl MapIndex {
             let file = match handles.entry(room.clone()) {
                 std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
                 std::collections::hash_map::Entry::Vacant(v) => {
-                    // fail-open-allow: a room file that does not open is skipped; the source names it unread, as gen3 does
                     let Ok(f) = File::open(chat_dir.join(format!("{room}.jsonl"))) else {
                         continue;
                     };
@@ -4362,7 +4353,6 @@ impl MapIndex {
             }
         }
 
-        // 8. boxes: the producer's v1 box map over HTTP (boxmap.rs, gen3 fleetd/boxmap.py)
         {
             let b = Instant::now();
             let policy = boxmap::Policy {
@@ -4633,7 +4623,7 @@ mod tests {
         assert_eq!(format_ymd_utc(1_700_000_000), "2023-11-14");
     }
 
-    // ---------------------------------------------------------------- kept across a restart (ANDON 12-02)
+    // ---------------------------------------------------------------- kept across a restart
 
     /// A small estate of every file-backed source: a journal, a doc, a chat room and (where git runs) a trunk commit.
     struct Estate {
@@ -4696,10 +4686,12 @@ mod tests {
             ))
         }
 
-        /// Past the racy window, so what the first index read is provably what is on disk.
-        fn settle() {
-            std::thread::sleep(Duration::from_millis(2_100));
+        /// Past the racy window, so what the first index read is provably what is on disk: the clock the
+        /// window measures against is shifted, not the wall slept out.
+        fn settle() -> fleetd_infra::time::TestClockGuard {
+            fleetd_infra::time::advance_test_clock(Duration::from_secs(3))
         }
+
     }
 
     impl Drop for Estate {
@@ -4731,11 +4723,10 @@ mod tests {
 
     #[test]
     fn a_restart_over_an_unchanged_estate_reads_no_source_body() {
-        // ANDON 12-02: `map-warm` burned 68% of a core for minutes after every restart, re-reading every journal, doc,
-        // chat room and trunk log the last process had already indexed. The built index is kept with each source's stat
-        // signature; a restart over an estate that did not move reads none of them and answers the same.
+        // The built index is kept with each source's stat signature; a restart over an estate that did not move reads none
+        // of them and answers the same.
         let estate = Estate::new("still");
-        Estate::settle();
+        let _settled = Estate::settle();
         let first = estate.index();
         first.warm();
         assert!(first.source_reads() >= 3, "the first build read {} source bodies", first.source_reads());
@@ -4752,7 +4743,7 @@ mod tests {
     #[test]
     fn a_restart_replays_only_what_moved_and_never_answers_from_the_old_bytes() {
         let estate = Estate::new("moved");
-        Estate::settle();
+        let _settled = Estate::settle();
         let first = estate.index();
         first.warm();
         drop(first);
@@ -4786,14 +4777,11 @@ mod tests {
         assert_eq!(again.source_reads(), 3, "only the journal, the doc and the room's new rows are read again");
     }
 
-    /// neon 99b3ea1d P1 (rescue-1210 c): keep.rs wrote the index keep world-readable under the umask, and read_keep and the
-    /// depth-1 journal walk followed links. The keep dir is 0700 and every keep 0600; a keep or a journal behind a link
-    /// is read as absent, never through the link; a room log behind a link is no room.
     #[test]
     fn the_keep_is_private_and_no_link_is_read_through() {
         use std::os::unix::fs::{symlink, PermissionsExt};
         let estate = Estate::new("private-keep");
-        Estate::settle();
+        let _settled = Estate::settle();
         let outside = estate.root.join("outside-secret.md");
         fs::write(&outside, "# Secret\nchinchilla outside\n").unwrap();
         symlink(&outside, estate.root.join("home/seat-a/journal/linked.md")).unwrap();
@@ -4819,9 +4807,6 @@ mod tests {
         assert!(super::keep::read_keep_for_test(&dir, &fold).is_none(), "a keep behind a link was restored through it");
     }
 
-    /// neon 99b3ea1d P1 (rescue-1210 c): MapDuty::warm (the front's /health) called current(), which starts a refresh
-    /// thread whenever the index is stale. The duty now reports no warm state (its first build is the first `fleet map`'s),
-    /// so nothing the front asks starts a build; after stop() no refresh starts either.
     #[test]
     fn a_new_index_starts_nothing_and_stop_holds_every_thread() {
         let estate = Estate::new("built-read");
@@ -4832,9 +4817,6 @@ mod tests {
         assert!(!relock(&index.refresh_state).refreshing, "a stopped index started a refresh");
     }
 
-    /// fleet-codex read-after of rescue-1210-c (54b2dbd2a9): a refresh thread that would not spawn left `refreshing`
-    /// true with no worker to clear it, so no later `fleet map` ever retried the build. The claim goes back and the
-    /// next call builds.
     #[test]
     fn a_refresh_thread_that_will_not_spawn_leaves_the_next_call_free_to_retry() {
         let estate = Estate::new("spawn-fail");
@@ -4848,7 +4830,7 @@ mod tests {
     #[test]
     fn a_room_rewritten_in_place_or_a_damaged_keep_is_rebuilt() {
         let estate = Estate::new("rewrite");
-        Estate::settle();
+        let _settled = Estate::settle();
         let first = estate.index();
         first.warm();
         drop(first);
@@ -4887,7 +4869,7 @@ mod tests {
         // Between reading the keep back and replaying what moved, the folds hold the last process's view: regions and
         // trailhead, which read fold state without a built check, say "building" for that window, never the old rows.
         let estate = Estate::new("window");
-        Estate::settle();
+        let _settled = Estate::settle();
         let first = estate.index();
         first.warm();
         drop(first);

@@ -1,7 +1,3 @@
-//! `fleet seat down <seat> [--reason R] [--print] [--dry-run]` and `fleet seat up <seat> [--print] [--dry-run]`
-//! (gen3 `fleetd/seats/verbs.py:3240 down`, `:3289 up`): the seat's desired-down mark on its record, then its own proxy
-//! stopped; `up` is the one door that clears the mark and starts its proxy again.
-//!
 //! Every start refuses a marked seat (the `_refusal` arm reads `desired_down`), and the mark is written from a read
 //! inside the seat's custody fence, so a lifecycle write that lands while a down is in flight is never reverted by the
 //! mark. The proxy stop/start is an effect on another system and stays outside the fence. A plan (`--print` / `--dry-run`)
@@ -13,7 +9,6 @@ use std::sync::Arc;
 const DOWN_USAGE: &str = "usage: fleet seat down <seat> [--reason R] [--print]";
 const UP_USAGE: &str = "usage: fleet seat up <seat> [--print]";
 
-/// gen3 `unchanged.said`: the one line for a writing verb whose repeat is a no-op.
 fn said_noop(subject: &str, state: &str) -> String {
     format!("{subject}: already {state}: nothing was written and nobody was told")
 }
@@ -28,8 +23,6 @@ fn setting_lookup<'a>(duty: &'a SeatsDuty, raw: &'a Option<Map<String, Value>>) 
     }
 }
 
-/// The record read inside the seat's custody fence, changed by `mutate`, and put back whole (gen3 `verbs.py down/up`:
-/// the record read is LAST, so nothing lands between it and the put and a lifecycle write in flight is never reverted).
 fn fenced_update(duty: &SeatsDuty, seat: &str, mutate: impl FnOnce(&mut Map<String, Value>)) -> Result<Map<String, Value>, CliAnswer> {
     let _fence = match duty.chat_dir.as_deref().map(|c| record::enter_custody(c, seat)).transpose() {
         Ok(fence) => fence,
@@ -48,7 +41,6 @@ fn fenced_update(duty: &SeatsDuty, seat: &str, mutate: impl FnOnce(&mut Map<Stri
     Ok(before)
 }
 
-/// `fleet seat down <seat> [--reason R] [--print]` (gen3 `verbs.py:3240`).
 pub(super) fn seat_down(duty: &SeatsDuty, call: &Call<'_>, rest: &[String]) -> CliAnswer {
     let units = duty.proxy_units.clone().unwrap_or_else(|| Arc::new(crate::proxy::SystemUnits::default()));
     let effects = Arc::new(crate::proxy::RealStop);
@@ -103,30 +95,47 @@ pub fn seat_down_on(duty: &SeatsDuty, call: &Call<'_>, rest: &[String], units: &
             }
         };
         let proxy_line = format!("  proxy: {}", why_none.clone().unwrap_or_else(|| "stop its own proxy".to_owned()));
-        return CliAnswer::out(0, vec![format!("fleet seat down {seat} - plan (nothing changed):"), mark_line, proxy_line]);
+        let queue_line = if crate::relaunchqueue::path(&duty.state_root.join("seats"), &seat).exists() {
+            "  queue: remove its queued relaunch (a marked-down seat never comes back through one)".to_owned()
+        } else {
+            "  queue: none to remove".to_owned()
+        };
+        return CliAnswer::out(0, vec![format!("fleet seat down {seat} - plan (nothing changed):"), mark_line, queue_line, proxy_line]);
     }
     let same_mark = held_reason == mark_reason;
     if held.is_none() || !same_mark {
         if let Err(answer) = fenced_update(duty, &seat, |rec| { rec.insert("desired_down".into(), mark.clone()); }) { return answer; }
     }
+    // A marked-down seat never comes back through a relaunch queued before the mark: the down removes it here, on
+    // every down, and the seat waker's look drops one that outlives the removal (duty/relaunch.rs `queued_step`).
+    let records_dir = duty.state_root.join("seats");
+    let queue_path = crate::relaunchqueue::path(&records_dir, &seat);
+    let dropped: Option<Result<(), String>> = if queue_path.exists() {
+        Some(std::fs::remove_file(&queue_path).map_err(|e| e.to_string()))
+    } else {
+        None
+    };
+    let drop_note = match &dropped {
+        Some(Ok(())) => "; its queued relaunch was removed".to_owned(),
+        Some(Err(e)) => format!("; its queued relaunch would not remove ({e}), so the seat waker's look drops it, or remove {} by hand", queue_path.display()),
+        None => String::new(),
+    };
     if let Some(why_none) = why_none {
-        return CliAnswer::out(0, vec![format!("fleet seat down: {seat} is marked desired-down; {why_none}")]);
+        return CliAnswer::out(0, vec![format!("fleet seat down: {seat} is marked desired-down; {why_none}{drop_note}")]);
     }
     let raw = if duty.fact_settings.is_some() { None } else { read_settings_map(&duty.global_dir).ok() };
     let setting = setting_lookup(duty, &raw);
     let wait_s = setting("seats.exit_wait_s").and_then(|v| v.as_f64()).unwrap_or(30.0);
     let setting_fn: crate::proxy::Setting<'_> = &setting;
     match crate::proxy::stop(&record, setting_fn, wait_s, &duty.proc_root, units, effects) {
-        Err(exc) => CliAnswer::refuse(1, format!("fleet seat down: {seat} is marked desired-down, and its proxy did not stop: {exc}")),
-        Ok(had) => match held.as_ref().filter(|_| same_mark).filter(|_| had == 0) {
+        Err(exc) => CliAnswer::refuse(1, format!("fleet seat down: {seat} is marked desired-down, and its proxy did not stop: {exc}{drop_note}")),
+        Ok(had) => match held.as_ref().filter(|_| same_mark).filter(|_| had == 0).filter(|_| dropped.is_none()) {
             Some(h) => CliAnswer::out(0, vec![said_noop(&format!("fleet seat down {seat}"), &format!("down ({}; no proxy running)", crate::wake::rest::describe_down(h)))]),
-            None => CliAnswer::out(0, vec![format!("fleet seat down: {seat} is marked desired-down and its proxy is {}", if had > 0 { "stopped" } else { "not running" })]),
+            None => CliAnswer::out(0, vec![format!("fleet seat down: {seat} is marked desired-down and its proxy is {}{}", if had > 0 { "stopped" } else { "not running" }, drop_note)]),
         },
     }
 }
 
-/// `fleet seat up <seat> [--print]` (gen3 `verbs.py:3289`): clears the desired-down mark (the one door that does), then
-/// starts the seat's own proxy.
 pub(super) fn seat_up(duty: &SeatsDuty, call: &Call<'_>, rest: &[String]) -> CliAnswer {
     let units = duty.proxy_units.clone().unwrap_or_else(|| Arc::new(crate::proxy::SystemUnits::default()));
     seat_up_on(duty, call, rest, units.as_ref())
@@ -182,7 +191,5 @@ pub fn seat_up_on(duty: &SeatsDuty, call: &Call<'_>, rest: &[String], units: &dy
     if held.is_none() && done == "already running" {
         return CliAnswer::out(0, vec![said_noop(&format!("fleet seat up {seat}"), "up (its proxy is running)")]);
     }
-    // gen3 sends its resident start event here (`started.sent(seat)`); gen5 has no listener bound to it, and gen3's own
-    // `started.sent` is a no-op with nothing bound.
     CliAnswer::out(0, vec![format!("fleet seat up: {seat}: {cleared}; proxy {done}")])
 }

@@ -1,7 +1,3 @@
-//! The free-slots memo writer (gen3 fleetd/hooks/seatlive.py `SeatLive`, its memo half): what each seat's own hook events
-//! say about its subagent room, written to `<state>/stopguard-slots-<seat>.json`, the record the capacity reading and the
-//! plan-pace family census read (reading.rs, pace.rs `Census`).
-//!
 //! THE COUNT IS TAKEN WHEN IT CAN CHANGE. Each hook event a seat fires reaches `note` after its answer (duty 6's observer,
 //! `fleetd_hooks::Observed`, bound by the front): a session start, a subagent start or stop, a spawn call and its return, a SendMessage's return,
 //! a turn's end, or a seat this writer has no count for yet recounts that session's live subagents (the spawn door's own
@@ -11,23 +7,15 @@
 //! session its harness process holds (`<state>/harness-sessions/<pid>.json`), the census's only binding of a process to a
 //! session (fleetd-seats `sessions::hook_session`).
 //!
-//! THE MEASURED MOOD (`<state>/seat-mood/<seat>.measured`, gen3 `measure`, `_write_mood`): each gate refusal (a PreToolUse or
-//! Stop the answer refused) is kept by its `[fleet <guard>]` tag for `mood.measured_window_s`; the score, its grinding and
-//! stuck bars and the refusal loop are gen 1's; the reading is written when its state changes and at each turn's end.
-//!
 //! THE CLOCK (`tick`, every `stopguard.slots_memo_s`/2): every register seat whose one live Claude process is proved (its
 //! record's `session_pid` while `session_pid_identity` names that process, else the census's one live row) and whose
 //! session's transcript is under that process's home is adopted, so a seat idle across a resident restart is counted; every
 //! known seat whose harness process still lives is recounted and re-stamped; one whose harness is gone is dropped, so its
 //! memo ages out and reads UNKNOWN, never room that isn't there. A SessionEnd drops its seat at once.
 //!
-//! AN AGY SEAT'S SESSION IS ITS PROCESS'S OWN WORD (gen3 `_bind_own`): a hook payload naming an agy transcript is counted as
-//! its tree's top-level conversation (census.rs `agy_parent_transcript`), and the harness process's open presence lock
-//! (`agy_session`), read once per process, at a session start and on the clock, names the conversation counted whatever a
-//! payload says; a process proved agy whose lock no longer reads counts UNKNOWN and its memo is withdrawn. A DEVIN SEAT
-//! (a vendor-cli record the Devin family serves) is counted from its own session store (devin.rs), bound to its one live
-//! process's start and its worktree; unproved, its memo is withdrawn. The clock adopts an agy or Devin seat no hook reached
-//! by its record's process (never probing a Claude record's process as agy).
+//! A RENAMED SEAT'S EVENTS COUNT THE SEAT IT IS NOW: a process started before its seat was renamed fires its hooks under the
+//! old name, which no register record holds; the rename lineage (fleetd-seats record `lineage_name`) names the seat it is,
+//! and its events count that seat's memo, never a memo under a name nobody reads.
 //!
 //! UNKNOWN, NEVER 0: an unread count writes no memo; a seat whose family custody does not read (FamilyUnknown) has its
 //! memo removed.
@@ -41,7 +29,6 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
-/// gen3 seatlive `WRITER` and `MEMO_VERSION`: who wrote a memo, and the version every reader checks.
 pub const WRITER: &str = "fleetd";
 const MEMO_VERSION: i64 = 1;
 /// The events after which a seat's running count can differ from what it was.
@@ -50,11 +37,11 @@ const COUNT_EVENTS: [&str; 5] = ["SessionStart", "SubagentStart", "SubagentStop"
 const SPAWN_TOOLS: [&str; 3] = ["Agent", "Task", "invoke_subagent"];
 /// The calls after whose answer a count moves with no event of its own (a spawn, and a SendMessage resume).
 const SETTLE_TOOLS: [&str; 4] = ["Agent", "Task", "invoke_subagent", "SendMessage"];
-/// What the memo says of offers (gen 1's offer fold is not moved, as in gen3).
 const OFFERS_WHY: &str = "fleetd's producer names no offer rows (offer fold is not carried in fleet 0.1)";
-/// The events a refusal is counted at (gen3 `GATE_EVENTS`), and the measured mood's file suffix (gen 1 seatmood_surface).
 const GATE_EVENTS: [&str; 2] = ["PreToolUse", "Stop"];
 const MEASURED: &str = ".measured";
+/// The most event names the writer keeps a rename reading for; past it the readings are read again.
+const RENAMES_MAX: usize = 256;
 
 /// A harness process: its pid and its start ticks (/proc/<pid>/stat field 22).
 pub type Harness = (i64, String);
@@ -80,18 +67,17 @@ pub enum Unread {
     Other(String),
 }
 
-/// What the writer reads, each its own (gen3 SeatLive's injectable readers), so a test plants them.
 pub trait Readers: Send + Sync {
     fn now(&self) -> f64;
     /// `stopguard.slots_memo_s` and `stopguard.spawn_recount_s`.
     fn number(&self, key: &str) -> f64;
     /// Where the memos are.
     fn state_dir(&self) -> PathBuf;
-    /// Where each harness process's session is filed: the process census's own state dir (gen3 keeps both in one).
     fn sessions_dir(&self) -> PathBuf {
         self.state_dir()
     }
-    /// The seat's cap: a count, None for uncapped.
+    /// The seat's cap as the spawn door admits it: a count, or for an uncapped word the declared width
+    /// (`subagent_cap.declared_uncapped_width`); None only when no law names a width.
     fn limit(&self, seat: &str) -> Result<Option<i64>, Unread>;
     /// The seat's project and provider word, as its memo says them.
     fn project(&self, seat: &str) -> Value;
@@ -109,7 +95,6 @@ pub trait Readers: Send + Sync {
     fn generation(&self) -> Option<f64> {
         None
     }
-    /// A words setting (`mood.measured_points`, `mood.measured_loop`); none reads gen3's own fallbacks.
     fn words(&self, _key: &str) -> Vec<String> {
         Vec::new()
     }
@@ -121,13 +106,17 @@ pub trait Readers: Send + Sync {
     fn record(&self, _seat: &str) -> Option<Value> {
         None
     }
-    /// The epoch `pid` started (gen3 vendorctx `started_at`), or None.
     fn started_at(&self, _pid: i64) -> Option<f64> {
         None
     }
     /// The parent of `pid` (/proc/<pid>/stat field 4), or None when it is gone or does not read.
     fn parent_of(&self, _pid: i64) -> Option<i64> {
         None
+    }
+    /// The name a renamed seat's old name now is, by the rename lineage (fleetd-seats record `lineage_name`,
+    /// `<global>/.state/actors.json`, the global dir being the memos' dir's parent), or None.
+    fn renamed(&self, seat: &str) -> Option<String> {
+        fleetd_seats::record::lineage_name(self.state_dir().parent()?, seat)
     }
 }
 
@@ -154,11 +143,9 @@ struct Seat {
 }
 
 impl Seat {
-    /// The agy session the seat's harness holds by its own record (gen3 `_own`).
     fn own(&self) -> Option<&Map<String, Value>> {
         self.own.as_ref().filter(|(h, _)| *h == self.harness).and_then(|(_, got)| got.as_ref())
     }
-    /// A process proved agy with no current reading of its own session: its count is UNKNOWN (gen3 `_own_unread`).
     fn own_unread(&self) -> bool {
         self.agy.is_some() && self.agy == self.harness && self.own().is_none()
     }
@@ -167,11 +154,10 @@ impl Seat {
     }
 }
 
-/// A Devin seat's (store, worktree) from its record (gen3 `_devin_of`), else None.
 fn devin_of(record: Option<&Value>) -> Option<(PathBuf, Option<String>)> {
     let record = record?.as_object()?;
     if record.get("harness").and_then(Value::as_str) != Some("vendor-cli")
-        || !fleetd_seats::recipe::family_of(record).is_some_and(|f| f.name == "devin")
+        || !fleetd_seats::recipe::program_row(record).is_some_and(|f| f.name == "devin")
     {
         return None;
     }
@@ -188,7 +174,6 @@ fn row_start_matches(row: &Value, start: &str) -> bool {
     }
 }
 
-/// What adoption found a member's process to be (gen3 `_adoptable`).
 enum Found {
     Agy(Map<String, Value>),
     Devin((PathBuf, Option<String>)),
@@ -199,9 +184,10 @@ enum Found {
 pub struct SeatLive<R: Readers> {
     pub readers: R,
     seats: Mutex<BTreeMap<String, Seat>>,
+    /// Each event name no register record holds, with the seat the rename lineage says it is now and when that was read.
+    renames: Mutex<BTreeMap<String, (f64, Option<String>)>>,
 }
 
-/// The guard a refusal names in its `[fleet <guard>]` tag, else `unnamed` (gen3 `guard_of`).
 fn guard_of(err: &str) -> String {
     err.match_indices("[fleet ").find_map(|(i, m)| {
         let rest = &err[i + m.len()..];
@@ -210,10 +196,6 @@ fn guard_of(err: &str) -> String {
     }).unwrap_or_else(|| "unnamed".into())
 }
 
-/// gen3 seatlive `measure` (gen 1 seatmood `_refusal_part` and `_run`): {state, score, reason, cause} over the window's
-/// refusals: `mood.measured_points` each and more per repeat of one guard, capped; a run of `mood.measured_loop` refusals
-/// by one guard, each within its gap of the last, is stuck; else the score against `mood.measured_stuck_at` and
-/// `mood.measured_grind_at`.
 fn measure(refusals: &[(f64, String)], now: f64, words: impl Fn(&str) -> Vec<String>, number: impl Fn(&str) -> f64) -> Value {
     let read = |key: &str| -> BTreeMap<String, i64> {
         words(key).iter().filter_map(|w| w.split_once('=')).filter(|(_, v)| !v.trim().is_empty() && v.trim().bytes().all(|c| c.is_ascii_digit()))
@@ -252,7 +234,6 @@ fn measure(refusals: &[(f64, String)], now: f64, words: impl Fn(&str) -> Vec<Str
            "reason": why.unwrap_or_else(|| "no refusal in the window".into())})
 }
 
-/// gen3 seatlive `memo_path` (pace.rs owns the rule both sides read).
 pub fn memo_path(dir: &Path, seat: &str) -> PathBuf {
     crate::pace::memo_path(dir, seat)
 }
@@ -264,28 +245,50 @@ fn census_identity(payload: &Map<String, Value>) -> Option<Value> {
     Some(json!({"session_id": name, "transcript_path": format!("{}.jsonl", dir.to_string_lossy())}))
 }
 
-/// gen3 procs `SESSION_ID`: the words a session may be.
 fn session_id_ok(session: &str) -> bool {
     fleetd_seats::sessions::is_valid_session_id(session)
 }
 
 impl<R: Readers> SeatLive<R> {
     pub fn new(readers: R) -> SeatLive<R> {
-        SeatLive { readers, seats: Mutex::new(BTreeMap::new()) }
+        SeatLive { readers, seats: Mutex::new(BTreeMap::new()), renames: Mutex::new(BTreeMap::new()) }
+    }
+
+    /// The seat an event's name counts: the name itself while a register record holds it; else, for a seat renamed while
+    /// its process runs (whose hooks still name the old seat), the seat the rename lineage says it is now, when a record
+    /// holds that one. A name no lineage resolves is read again no sooner than `stopguard.unread_recount_s` after.
+    fn seat_now(&self, name: &str, now: f64) -> String {
+        if self.readers.record(name).is_some() {
+            return name.to_owned();
+        }
+        let mut renames = self.renames.lock().unwrap_or_else(|p| p.into_inner());
+        let kept = renames.get(name).filter(|(at, to)| to.is_some() || now - at < self.readers.number("stopguard.unread_recount_s"));
+        let to = match kept {
+            Some((_, to)) => to.clone(),
+            None => {
+                let to = self.readers.renamed(name).filter(|to| self.readers.record(to).is_some());
+                if renames.len() >= RENAMES_MAX {
+                    renames.clear();
+                }
+                renames.insert(name.to_owned(), (now, to.clone()));
+                to
+            }
+        };
+        to.unwrap_or_else(|| name.to_owned())
     }
 
     fn half(&self) -> f64 {
         self.readers.number("stopguard.slots_memo_s") / 2.0
     }
 
-    /// One event of `seat`'s, after its answer left (gen3 `note`).
     pub fn note(&self, n: &Note) {
         if n.seat.is_empty() {
             return;
         }
         let now = self.readers.now();
+        let seat = self.seat_now(&n.seat, now);
         let mut seats = self.seats.lock().unwrap_or_else(|p| p.into_inner());
-        let rec = seats.entry(n.seat.clone()).or_default();
+        let rec = seats.entry(seat.clone()).or_default();
         if n.harness.is_some() {
             rec.harness.clone_from(&n.harness);
         }
@@ -296,7 +299,6 @@ impl<R: Readers> SeatLive<R> {
             p.insert("session_id".into(), n.payload.get("session_id").cloned().unwrap_or(Value::Null));
             p.insert("transcript_path".into(), json!(tpath));
             let identity = if agy_path {
-                // An agy child's events count its tree's top-level conversation (gen3 `agy_parent_transcript`).
                 let hint = rec.payload.as_ref().and_then(|p| p.get("transcript_path")?.as_str().map(str::to_owned));
                 let root = crate::census::agy_parent_transcript(tpath, hint.as_deref()).unwrap_or_else(|| tpath.to_owned());
                 let own = crate::census::agy_transcript_of(tpath).unwrap_or_else(|| tpath.to_owned());
@@ -314,8 +316,6 @@ impl<R: Readers> SeatLive<R> {
             rec.census_payload = identity;
             if payload_changed {
                 rec.recounts.clear();
-                // A new session is counted at once, whatever the last one's retry clock said, and never carries the last
-                // session's count onto its memo (neon's read of d29c61ef6: a switch on a tool call stamped s1's count on s2).
                 rec.tried = 0.0;
                 rec.running = None;
             }
@@ -323,9 +323,6 @@ impl<R: Readers> SeatLive<R> {
         let tool = n.payload.get("tool_name").and_then(Value::as_str).unwrap_or_default();
         let spawn = n.event == "PreToolUse" && SPAWN_TOOLS.contains(&tool);
         let settled = matches!(n.event.as_str(), "PostToolUse" | "PostToolUseFailure") && SETTLE_TOOLS.contains(&tool);
-        // An unread count (a harness layout this census does not read, a walk past its budget) is retried on its own
-        // clock, never on every tool call: on 12-07 a seat whose count stayed unread recounted on each of its hook events
-        // (meta b70cab24). An event that can move the count still recounts at once.
         let unread_due = rec.running.is_none() && now - rec.tried >= self.readers.number("stopguard.unread_recount_s");
         let recount = unread_due || COUNT_EVENTS.contains(&n.event.as_str()) || spawn || settled;
         // The harness process's own agy record is read once per process, at a session start, and while unread.
@@ -338,28 +335,27 @@ impl<R: Readers> SeatLive<R> {
             rec.refusals.push_back((now, guard_of(refused)));
         }
         if n.event == "SessionEnd" && !agy_child {
-            seats.remove(&n.seat); // the session ended: its memo ages out, never a stale room
+            seats.remove(&seat); // the session ended: its memo ages out, never a stale room
             return;
         }
         if rec.devin.is_none() {
-            rec.devin = Some(devin_of(self.readers.record(&n.seat).as_ref()));
+            rec.devin = Some(devin_of(self.readers.record(&seat).as_ref()));
         }
         payload_changed = self.bind_own(rec, read_own) || payload_changed;
         let session = if rec.own().is_some() || agy_path { rec.payload.as_ref().and_then(|p| p.get("session_id")) } else { n.payload.get("session_id") };
         let session = session.and_then(Value::as_str).map(str::to_owned);
-        self.file_session(&n.seat, rec, n.harness.as_ref(), session.as_deref());
+        self.file_session(&seat, rec, n.harness.as_ref(), session.as_deref());
         let prev_census = rec.census_payload.clone();
         if recount {
-            self.recount(&n.seat, rec, now);
+            self.recount(&seat, rec, now);
         }
         payload_changed = payload_changed || rec.census_payload != prev_census;
-        self.write_slots(&n.seat, rec, now, recount, payload_changed);
+        self.write_slots(&seat, rec, now, recount, payload_changed);
         if n.event == "Stop" || n.refused.is_some() {
-            self.write_mood(&n.seat, rec, now, n.event == "Stop");
+            self.write_mood(&seat, rec, now, n.event == "Stop");
         }
     }
 
-    /// The seat's measured mood, written when its state changes and at each turn's end (gen3 `_write_mood`).
     fn write_mood(&self, seat: &str, rec: &mut Seat, now: f64, force: bool) {
         let window = self.readers.number("mood.measured_window_s");
         while rec.refusals.front().is_some_and(|(at, _)| *at < now - window) {
@@ -369,7 +365,6 @@ impl<R: Readers> SeatLive<R> {
         if !force && rec.mood.as_ref().is_some_and(|m| m["state"] == got["state"]) {
             return;
         }
-        // gen3 mood `_file`: the seat casefolded, when it is a seat token; none is no file.
         let key = seat.to_lowercase();
         let token = key.len() <= 64 && key.bytes().next().is_some_and(|c| c.is_ascii_alphanumeric())
             && key.bytes().all(|c| c.is_ascii_alphanumeric() || b"._-".contains(&c));
@@ -387,14 +382,11 @@ impl<R: Readers> SeatLive<R> {
         }
     }
 
-    /// The session the seat's harness process holds, filed for the census once per change (gen3 `_file_session`,
-    /// procs `note_hook_session`).
     fn file_session(&self, seat: &str, rec: &mut Seat, harness: Option<&Harness>, session: Option<&str>) {
         let (Some(harness), Some(session)) = (harness, session) else { return };
         if rec.filed.as_ref().is_some_and(|(h, s)| h == harness && s == session) {
             return;
         }
-        // Words that do not read are no filing, and are not retried (gen3 `note_hook_session` answers False, `rec.filed` is set).
         let Ok(pid) = i32::try_from(harness.0) else { return };
         let Ok(start) = harness.1.parse::<u64>() else { return };
         if pid <= 0 || !session_id_ok(session) {
@@ -418,8 +410,6 @@ impl<R: Readers> SeatLive<R> {
         }
     }
 
-    /// With `read`, the harness process's own agy record is read; while it names a session, that is the one counted (gen3
-    /// `_bind_own`). -> True when the counted session moved.
     fn bind_own(&self, rec: &mut Seat, read: bool) -> bool {
         if read {
             let got = rec.harness.as_ref().and_then(|h| self.readers.agy_session(h.0));
@@ -477,12 +467,6 @@ impl<R: Readers> SeatLive<R> {
         rows.iter().filter(|r| r["pid"].as_i64() == Some(main)).all(|r| row_start_matches(r, &main_start)).then_some(since)
     }
 
-    /// The seat's one live process for a hook's harness `pid`: the harness itself when the census names it alone or names
-    /// none (gen3 `_recount`), else the census's one main process when the harness runs beneath it. A Devin CLI that speaks
-    /// ACP (3000.15, recipe `acp: true`) runs its agent, and so its tools and hooks, in a `devin acp` child of the pane's
-    /// process, while the census keeps main rows only (fleetd-seats duty `rows_of`): the hook's harness is that child, so
-    /// a one-pid match withdrew every Devin memo (12-14: devin-pro-dsflash and fleet-rebuild-devin-swe21 read "running
-    /// unread" with their stores' subagents working). Two main rows, or a harness outside the main's tree, prove nothing.
     fn census_main(&self, pid: i64, pids: &BTreeSet<i64>) -> Option<i64> {
         if pids.is_empty() || pids.len() == 1 && pids.contains(&pid) {
             return Some(pid);
@@ -507,7 +491,6 @@ impl<R: Readers> SeatLive<R> {
         (rec.doc, rec.written) = (None, 0.0);
     }
 
-    /// Write the seat's memo when it moved or is due (gen3 `_write_slots`).
     fn write_slots(&self, seat: &str, rec: &mut Seat, now: f64, force: bool, payload_changed: bool) {
         let half = self.half();
         if !force && !payload_changed && rec.doc.as_ref().is_some_and(|d| d["running"] == json!(rec.running)) && now - rec.written < half {
@@ -528,8 +511,8 @@ impl<R: Readers> SeatLive<R> {
             }
             return; // an unread count writes no memo: the reader then says UNKNOWN for this seat
         };
-        // A recount that moved neither the count nor the cap, on the same session and not yet due, writes nothing and reads
-        // no roster (12-07: each turn end read the chat roster to build a memo it then found unchanged).
+        // A recount that moved neither the count nor the cap, on the same session and not yet due, writes nothing and
+        // reads no roster.
         if !payload_changed
             && rec.doc.as_ref().is_some_and(|d| d["running"] == json!(running) && d["effective"] == json!(cap))
             && now - rec.written < half
@@ -552,8 +535,6 @@ impl<R: Readers> SeatLive<R> {
             p["seat"] == json!(seat) && p["running"] == doc["running"] && p["effective"] == doc["effective"] && p["since"].is_number()
         });
         doc["since"] = if same { prior.map(|p| p["since"].clone()).unwrap_or_default() } else { json!(now) };
-        // The same memo, not yet due for a fresh stamp, is not written again: a recount that moved nothing is no write
-        // (each write is a resident round and a reader's wake; 12-07, meta b70cab24).
         if Some(&doc) == rec.doc.as_ref() && now - rec.written < half {
             return;
         }
@@ -568,8 +549,6 @@ impl<R: Readers> SeatLive<R> {
         }
     }
 
-    /// Recount live seats, or only those with a due spawn follow-up; drop dead harnesses (gen3 `tick`). -> (stamped,
-    /// dropped).
     pub fn tick(&self, due_only: bool) -> (u32, u32) {
         let now = self.readers.now();
         if !due_only {
@@ -612,11 +591,6 @@ impl<R: Readers> SeatLive<R> {
         seats.values().filter_map(|r| r.recounts.front().copied()).fold(next_tick, f64::min)
     }
 
-    /// A seat no hook reached this writer (gen3 `adopt`): each register member not known here whose live process is proved
-    /// (its record's `session_pid` while `session_pid_identity` names that process, else the census's live rows) is taken
-    /// in with that process as its harness: an agy seat by the process's presence lock, a Devin seat by its store, a
-    /// Claude-shaped seat by the session its one live process holds and that session's transcript under its home. -> the
-    /// seats adopted.
     pub fn adopt(&self) -> Vec<String> {
         let Ok(members) = self.readers.members() else { return Vec::new() };
         let known: Vec<String> = self.seats.lock().unwrap_or_else(|p| p.into_inner()).keys().cloned().collect();
@@ -648,8 +622,6 @@ impl<R: Readers> SeatLive<R> {
         out
     }
 
-    /// (the seat's live process, what it is) when proved (gen3 `_adoptable`, `_claude_session`): a non-Claude record's
-    /// candidates are read as agy, else as its Devin store; a Claude record's one live process by its own session.
     fn adoptable(&self, rows: &[Value], record: &Value) -> Option<(Harness, Found)> {
         let mut candidates: Vec<Harness> = Vec::new();
         if let (Some(pid), Some(ident)) = (record["session_pid"].as_i64().filter(|p| *p > 0 && record["session_pid"].is_i64()),
@@ -698,13 +670,10 @@ impl<R: Readers> SeatLive<R> {
 /// Duty 2's process census as the clock's adoption reads it: each seat's live main rows (`fleetd_seats::SeatsDuty::live_rows`).
 pub type RowsReader = Arc<dyn Fn() -> BTreeMap<String, Vec<Value>> + Send + Sync>;
 
-/// The readers a running front binds (gen3 SeatLive's defaults): the resident's held settings, register and door cap, its
-/// live census for the count, duty 2's process census for adoption, the chat roster for a memo's project, and /proc.
 pub struct Wired {
     pub resident: Arc<crate::resident::Resident>,
     pub root: PathBuf,
     pub rows: Option<RowsReader>,
-    /// The chat store, whose roster names a seat's project (gen3 `seatwho.roster`); None: no project.
     pub chat_dir: Option<PathBuf>,
     /// The process census's state dir, where it reads each harness's filed session; None: the memos' own dir.
     pub sessions_dir: Option<PathBuf>,
@@ -716,7 +685,6 @@ impl Wired {
     }
 }
 
-/// gen3 tokensource `_provider_word`: the provider word a family's seats spend, the FIRST pair naming the family.
 pub fn provider_word(family: &str, s: &crate::settings::Settings) -> String {
     let ok = family.len() <= 32
         && family.chars().next().is_some_and(|c| c.is_ascii_lowercase())
@@ -732,12 +700,6 @@ pub fn provider_word(family: &str, s: &crate::settings::Settings) -> String {
 }
 
 /// The project a seat's memo carries: the register record's OWN `project`, else the roster row's, else UNKNOWN (Null).
-///
-/// gen3 `_place` keys on the register's canonical project, and the FLEET FACTS card hands this value to every seat as
-/// "computed by fleet, not assumed" — so it must be the field the lead reader uses, never a directory a seat happens to
-/// be in. The roster row is a fallback for a seat the register does not carry; it also carries `cwd`, which is why a
-/// seat whose cwd differs from its project (a worktree, an ad-hoc checkout) read the wrong one (12-12, meta 73aedfda:
-/// cred-steward-seat-next's card said `dev` while its record says `fleet-rebuild`).
 fn project_of(record: Option<&Value>, roster: Option<&Value>) -> Value {
     if let Some(own) = record.and_then(|r| r.get("project")).and_then(Value::as_str).filter(|p| !p.is_empty()) {
         return json!(own);
@@ -763,10 +725,18 @@ impl Readers for Wired {
     }
     fn limit(&self, seat: &str) -> Result<Option<i64>, Unread> {
         use crate::capacity::Limit;
-        match self.resident.held().inputs.limit(seat) {
+        let held = self.resident.held();
+        let s = held.inputs.settings.as_ref().map_err(|why| Unread::Other(format!("the settings did not read ({why})")))?;
+        match held.inputs.limit(seat) {
             Ok(cap) => match cap.limit {
                 Limit::Lanes(n) => Ok(Some(n as i64)),
-                Limit::Uncapped => Ok(None),
+                // An uncapped word is judged at the width the door admits at (capacity.rs Inputs::word_width): the
+                // same law every other surface reads, never a None that reads as an unread cap.
+                Limit::Uncapped => held
+                    .inputs
+                    .word_width(s, -1)
+                    .map(|w| Some(w as i64))
+                    .ok_or_else(|| Unread::Other(format!("{}: subagent_cap.declared_uncapped_width is no count", cap.source))),
                 Limit::Unknown => Err(Unread::Other(cap.source)),
             },
             Err(raised) if raised.kind == "FamilyUnknown" => Err(Unread::FamilyUnknown),
@@ -816,8 +786,10 @@ impl Readers for Wired {
     fn record(&self, seat: &str) -> Option<Value> {
         self.resident.held().inputs.register.as_ref().ok()?.get(seat)?.record.clone()
     }
+    fn renamed(&self, seat: &str) -> Option<String> {
+        fleetd_seats::record::lineage_name(&self.root, seat)
+    }
     fn started_at(&self, pid: i64) -> Option<f64> {
-        // gen3 vendorctx `started_at`: the boot time plus the process's start ticks over the clock's rate.
         let boot = boot_time_epoch()?;
         Some(boot + start_ticks(pid)?.parse::<f64>().ok()? / crate::census::clock_ticks()?)
     }
@@ -831,7 +803,6 @@ impl Readers for Wired {
 fn boot_time_epoch() -> Option<f64> {
     static BOOT_TIME: OnceLock<Option<f64>> = OnceLock::new();
     *BOOT_TIME.get_or_init(|| {
-        // fail-open-allow: gen3 vendorctx.py started_at answers None on an OSError; no start reads no Devin count (its memo withdrawn)
         let stat = std::fs::read_to_string("/proc/stat").ok()?;
         stat.lines().find_map(|l| l.strip_prefix("btime "))?.trim().parse().ok()
     })
@@ -844,8 +815,6 @@ fn start_ticks(pid: i64) -> Option<String> {
     fleetd_seats::census::RealProc::default().stat(pid).ok().flatten().map(|st| st.starttime.to_string())
 }
 
-/// gen3 seatlive `harness_of`: (pid, start ticks) of the process that ran the hook command (the hook process's parent),
-/// or None when /proc won't say. Not yet a harness: `proved` decides that.
 pub fn harness_of(hook_pid: i32) -> Option<Harness> {
     use fleetd_seats::census::ProcFs;
     let proc = fleetd_seats::census::RealProc::default();
@@ -854,9 +823,6 @@ pub fn harness_of(hook_pid: i32) -> Option<Harness> {
     Some((i64::from(parent), start.to_string()))
 }
 
-/// gen3 seatlive `proved`: `harness` when that very process runs a harness program by the census's one classifier
-/// (fleetd-seats census `classify`), else None: a hook orphaned as its harness exited has the user's subreaper for a
-/// parent, which must never become a seat's harness (it never dies, so its seat would read alive forever).
 pub fn proved(harness: Option<&Harness>, vendored: &BTreeSet<String>) -> Option<Harness> {
     use fleetd_seats::census::{classify, Kind, ProcFs};
     let (pid, start) = harness?;
@@ -884,8 +850,6 @@ enum Msg {
     Stop,
 }
 
-/// The writer on its own thread: each event's note after its answer has left, and the clock (gen3 `arm`/`_fire`): a
-/// periodic recount every `stopguard.slots_memo_s`/2 (at least a second), and each seat's due spawn follow-up alone.
 pub struct Clock {
     tx: mpsc::SyncSender<Msg>,
     stop: Arc<AtomicBool>,
@@ -975,8 +939,6 @@ fn run<R: Readers>(
                 if stop.load(Ordering::Acquire) {
                     return;
                 }
-                // The register's vendor comms, kept for the held reading's generation: never a copy of every record a
-                // note (12-07, meta b70cab24: a 100-seat register cloned on each hook event).
                 let generation = live.readers.generation();
                 if generation.is_none() || vendored.as_ref().is_none_or(|(g, _)| Some(*g) != generation) {
                     let set: BTreeSet<String> = live
@@ -1071,14 +1033,11 @@ mod tests {
         }
     }
 
-    /// The card's project is the seat RECORD's, never the roster row's, and the control is a seat whose cwd would
-    /// answer something else: a roster row carrying `cwd` beside a differing `project` is the live shape that made
-    /// cred-steward-seat-next's card read `dev` while its record says `fleet-rebuild` (12-12, meta 73aedfda).
     #[test]
     fn the_memo_project_is_the_records_and_a_differing_cwd_never_wins() {
-        let record = json!({"project": "fleet-rebuild", "role": "lead", "cwd": "/work/somewhere-else"});
+        let record = json!({"project": "fleet-main", "role": "lead", "cwd": "/work/somewhere-else"});
         let roster = json!({"project": "dev", "cwd": "/work/somewhere-else"});
-        assert_eq!(project_of(Some(&record), Some(&roster)), json!("fleet-rebuild"),
+        assert_eq!(project_of(Some(&record), Some(&roster)), json!("fleet-main"),
                    "the record's project wins; a roster row whose cwd differs from the project must not");
         // A seat the register does not carry falls back to its roster row.
         assert_eq!(project_of(None, Some(&roster)), json!("dev"), "no record: the roster row answers");
@@ -1150,13 +1109,8 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// gen3 hotfix dc75601a838c (duty 06-hooks-rulehost): gen3's seatlive reached `pk.timer` through the hooks pk shim
-    /// (`fleetd/hooks/pk.py`) whose fixed re-export list lacked `timer`, so the clock raised AttributeError at compose
-    /// and no memo was ever written. Gen5 has no Python shim: the clock is `Clock` (its `planner-seatlive` thread) and
-    /// a note lands its memo on that thread. This pins the arm-and-deliver half of that behaviour; the shim itself
-    /// cannot exist in Rust (a missing re-export is a compile error, not an AttributeError).
     #[test]
-    fn gen3_dc75601a838c_the_clock_arms_and_a_note_lands_its_memo() {
+    fn prior_dc75601a838c_the_clock_arms_and_a_note_lands_its_memo() {
         let dir = std::env::temp_dir().join(format!("g5-dc75601a838c-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let state = Arc::new(FakeState {
@@ -1176,7 +1130,7 @@ mod tests {
         let doc: Value = std::fs::read_to_string(&memo)
             .ok()
             .and_then(|t| fleetd_infra::json::decode::<Value>(t.as_bytes()).ok())
-            .expect("the armed clock's note must land its memo (gen3 dc75601a838c: the arm raised AttributeError instead)");
+            .expect("the armed clock's note must land its memo (prior dc75601a838c: the arm raised AttributeError instead)");
         assert_eq!(doc["seat"], json!("seat-a"), "{doc}");
         assert_eq!(doc["running"], json!(1), "{doc}");
         assert_eq!(doc["effective"], json!(4), "{doc}");
@@ -1184,7 +1138,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// A reader that counts what the writer asks of it (12-07, meta b70cab24: the writer's work per hook event).
+    /// A reader that counts what the writer asks of it.
     struct Counting {
         now: Mutex<f64>,
         dir: PathBuf,
@@ -1258,7 +1212,7 @@ mod tests {
     }
 
     /// Work per event is bounded: a seat whose count does not read is recounted once per `stopguard.unread_recount_s`,
-    /// not on each of its N tool calls (12-07: every hook event of such a seat walked its transcripts and /proc).
+    /// not on each of its N tool calls.
     #[test]
     fn an_unread_count_is_retried_on_its_clock_not_on_every_tool_call() {
         let r = Counting::new("unread", true);
@@ -1313,7 +1267,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&r.dir);
     }
 
-    /// The clock reads the register once a generation, never once a note (12-07: a 100-seat register cloned per event).
+    /// The clock reads the register once a generation, never once a note.
     #[test]
     fn the_register_is_read_once_a_generation_not_once_a_note() {
         let r = Counting::new("members", false);
@@ -1391,7 +1345,7 @@ mod tests {
     }
 }
 
-/// The Devin family's running count through an ACP child (12-14, Fleet RSH `cap-reader-meta-1214`).
+/// The Devin family's running count through an ACP child.
 #[cfg(test)]
 mod devin_acp_tests {
     use super::*;
@@ -1485,8 +1439,6 @@ mod devin_acp_tests {
         Note { seat: "dv".into(), event: "Stop".into(), payload: Map::new(), harness, refused: None }
     }
 
-    /// RED on origin/main 5466d03688: the hook's harness (the ACP child, 11) is not the census's one main row (10), so the
-    /// recount withdrew the count and no memo was written: the board read "devin-pro-dsflash running unread".
     #[test]
     fn a_devin_seat_whose_hooks_fire_from_its_acp_child_reads_its_running_subagents() {
         let (readers, memo) = acp("child", &[(11, 10), (10, 1)]);

@@ -1,6 +1,3 @@
-//! Agreement settings (`agreement.json`), off-request-path `Publisher` (`agreement-sent.json`),
-//! failure classes (`task/13127`), final refusal suppression (`239e183e4c`), and `landing_state`.
-//! Gen3 reference: `fleetd/agreementops.py` at `cd00c88f75586e0497284d2afe312c3a7855dbf3`.
 
 use crate::error::{ChatError, Result};
 use crate::store::canonical_json_bytes;
@@ -149,7 +146,6 @@ pub fn final_refusal(why: Option<&str>, settings: &AgreementSettings) -> bool {
     extract_refused_code(why.unwrap_or("")).is_some_and(|c| settings.publish_final_refusals.iter().any(|x| x == c))
 }
 
-/// Gen3 `239e183e4c`: reloaded backlog records lacking `publish_final_refusals` fall back to `DEFAULT_FINAL_REFUSALS`.
 pub fn final_refusal_for_conf(why: Option<&str>, conf: &Value) -> bool {
     let Some(code) = extract_refused_code(why.unwrap_or("")) else { return false; };
     match conf.as_object().and_then(|m| m.get("publish_final_refusals")) {
@@ -882,11 +878,27 @@ mod tests {
         ScratchDir(dir)
     }
 
-    fn wait_until(timeout: Duration, mut pred: impl FnMut() -> bool, what: &str) {
+    fn max_tries_in_state(st: &PublisherState, words: &str) -> Option<u32> {
+        st.queue
+            .iter()
+            .chain(st.busy.iter())
+            .filter(|(_, i)| i.words == words)
+            .map(|(_, i)| i.tries)
+            .max()
+    }
+
+    fn wait_state(
+        publisher: &Publisher,
+        timeout: Duration,
+        mut pred: impl FnMut(&PublisherState) -> bool,
+        what: &str,
+    ) {
         let deadline = Instant::now() + timeout;
-        while !pred() {
-            assert!(Instant::now() < deadline, "timed out waiting for: {what}");
-            thread::sleep(Duration::from_millis(5));
+        let mut st = publisher.inner.state.lock().expect("lock");
+        while !pred(&st) {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            assert!(!remaining.is_zero(), "timed out waiting for: {what}");
+            st = publisher.inner.cond.wait_timeout(st, remaining).expect("cond").0;
         }
     }
 
@@ -949,17 +961,19 @@ mod tests {
         }];
         publisher.submit(&settings, &mut items, false);
 
-        wait_until(
+        wait_state(
+            &publisher,
             Duration::from_secs(5),
-            || sent_path.exists() && publisher.max_tries_for_words(&words).unwrap_or(0) >= 1,
+            |st| sent_path.exists() && !st.memo_dirty && max_tries_in_state(st, &words).unwrap_or(0) >= 1,
             "initial attempt recorded and memo written",
         );
 
         let ino_initial = fs::metadata(&sent_path).unwrap().ino();
         let tries_before = publisher.max_tries_for_words(&words).unwrap_or(0);
-        wait_until(
+        wait_state(
+            &publisher,
             Duration::from_secs(5),
-            || publisher.max_tries_for_words(&words).unwrap_or(0) >= tries_before + 6,
+            |st| max_tries_in_state(st, &words).unwrap_or(0) >= tries_before + 6,
             "six steady retry ticks",
         );
         let ino_after_retries = fs::metadata(&sent_path).unwrap().ino();
@@ -971,18 +985,20 @@ mod tests {
         // Removing agreement-sent.json on disk must self-heal on the next retry tick, then stay quiet again.
         fs::remove_file(&sent_path).unwrap();
         let tries_after_rm = publisher.max_tries_for_words(&words).unwrap_or(0);
-        wait_until(
+        wait_state(
+            &publisher,
             Duration::from_secs(5),
-            || sent_path.exists() && publisher.max_tries_for_words(&words).unwrap_or(0) >= tries_after_rm + 2,
+            |st| sent_path.exists() && !st.memo_dirty && max_tries_in_state(st, &words).unwrap_or(0) >= tries_after_rm + 2,
             "missing memo file heals on retry",
         );
         let healed_doc: Value = serde_json::from_slice(&fs::read(&sent_path).unwrap()).unwrap();
         assert_eq!(healed_doc["pending"].as_array().map(Vec::len), Some(1));
         let ino_healed = fs::metadata(&sent_path).unwrap().ino();
         let tries_after_heal = publisher.max_tries_for_words(&words).unwrap_or(0);
-        wait_until(
+        wait_state(
+            &publisher,
             Duration::from_secs(5),
-            || publisher.max_tries_for_words(&words).unwrap_or(0) >= tries_after_heal + 4,
+            |st| max_tries_in_state(st, &words).unwrap_or(0) >= tries_after_heal + 4,
             "steady retries after heal",
         );
         assert_eq!(
@@ -993,6 +1009,7 @@ mod tests {
 
         // Non-ahead item: retryable failure skips rewrite, final exhaustion writes removal from pending.
         let backlog_rec = test_record("agr_backlog_exhaust", 1, "RETRACTED");
+        let backlog_words = record_words(&backlog_rec).unwrap();
         let mut backlog_items = vec![PublishItem {
             project: "p".into(),
             repo: "r".into(),
@@ -1007,9 +1024,14 @@ mod tests {
             ..AgreementSettings::default()
         };
         publisher.submit(&backlog_settings, &mut backlog_items, false);
-        wait_until(
+        wait_state(
+            &publisher,
             Duration::from_secs(5),
-            || publisher.queue_len() == 1 && !publisher.is_busy(),
+            |st| {
+                st.failed.values().any(|f| f.words == backlog_words)
+                    && !st.memo_dirty
+                    && st.queue.len() + usize::from(st.busy.is_some()) == 1
+            },
             "non-ahead item exhausts attempts and leaves pending",
         );
         let after_exhaust: Value = serde_json::from_slice(&fs::read(&sent_path).unwrap()).unwrap();
@@ -1022,9 +1044,15 @@ mod tests {
 
         // Real state change (publish succeeds) must publish promptly and atomically.
         down.store(false, Ordering::SeqCst);
-        wait_until(
+        wait_state(
+            &publisher,
             Duration::from_secs(5),
-            || publisher.queue_len() == 0 && !publisher.is_busy(),
+            |st| {
+                st.sent.iter().any(|(_, e)| e.words == words)
+                    && st.queue.is_empty()
+                    && st.busy.is_none()
+                    && !st.memo_dirty
+            },
             "ahead item succeeds once backend recovers",
         );
         assert_ne!(

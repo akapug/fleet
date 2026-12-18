@@ -1,8 +1,3 @@
-//! One append-only JSONL ledger as gen3 keeps them (fleetd/ledgerfile.py): every write appends a whole row under the
-//! writer lock (`<ledger>.lock`, flock through the base crate), the row is synced, and the append is sealed in gen3's
-//! causal chain (`chain`, `<ledger>.chain`). A reader keeps its place, so each read takes only the bytes appended since
-//! the last one. Duty 8's task record and the owner's two queues (fleetd-chat owner_cards, fleetd-tasks owner) are folds
-//! over this; what a row means is theirs, and this module only moves bytes.
 
 use crate::{
     fs::{
@@ -48,8 +43,6 @@ pub struct Tail {
     pub offsets: Vec<u64>,
     /// Each empty line read, as the count of rows read before it: a strict reader's line numbers and refusals.
     pub blanks: Vec<usize>,
-    /// The bytes this read took from the file itself, past what the cold verification already held (gen3
-    /// `Ledger.bytes_read`, the tail past the cursor): the warm-up's line counts them (crate::warmup).
     pub file_bytes: u64,
 }
 
@@ -63,16 +56,11 @@ pub struct Bounds {
 }
 
 impl Default for Bounds {
-    /// The settings' named defaults: a 30 s writer-lock wait polled every 5 ms, and gen3 ledgerfile.MAX_EVENT_BYTES.
     fn default() -> Bounds {
         Bounds { lock_wait: Duration::from_secs(30), lock_poll: Duration::from_millis(5), max_row_bytes: 64 << 10 }
     }
 }
 
-/// The bytes the cold verification already read, kept so the fold's first `read` serves them instead of reading the
-/// file a second time (gen3 2f130bd5725e's single-read cure; `chain::verify_collect` / `chain::verify_tap_bounded`).
-/// `dev`/`ino`/`start`/`len` are the verified file's identity and byte span: `bytes` is `ledger[start..len]`
-/// exactly as the seal proved them (`start == 0` on a whole open, `start == offset` on a resumed tail-only open).
 struct Primed {
     dev: u64,
     ino: u64,
@@ -90,12 +78,9 @@ pub struct Ledger {
     /// A rejected streaming checkpoint discarded its prefix. The cold replay must prove
     /// the bytes it reads against the original seal before committing any rows.
     refold: bool,
-    /// The bytes the cold verification read at `open` (gen3 `Ledger.verified_bytes`).
     verified: u64,
     key: Option<(u64, u64)>,
     offset: u64,
-    /// The running sha256 of `ledger[0..offset]` — gen3 `Fold.digest`. Fed only the complete bytes
-    /// `read` commits, so it always covers exactly the cursor a checkpoint would name.
     digest: crate::crypto::Sha256Running,
 }
 
@@ -115,9 +100,6 @@ impl Ledger {
         }
     }
 
-    /// The ledger at `path`, its chain verified cold when the file exists, as gen3 opens one. A chain that does not
-    /// verify is an unreadable ledger, never an empty one. The verification's own read is kept (`primed`), so the
-    /// first `read` folds those bytes instead of reading the file again.
     pub fn open(path: PathBuf, bounds: Bounds) -> Result<Ledger, Fault> {
         Self::open_bounded(path, bounds, None)
     }
@@ -135,11 +117,6 @@ impl Ledger {
         Ok(ledger)
     }
 
-    /// Open the ledger at `path` while streaming a checkpoint prefix proof through cold verification
-    /// (gen3 `ledgerfile.PrefixTap`): bytes `< offset` hash directly into the running digest without
-    /// buffering `0..offset` on the heap, and only the uncheckpointed tail `[offset..size)` is kept
-    /// in `primed` for the first [`Self::read`].
-    ///
     /// Returns `(ledger, true)` when the file exists, matches `(dev, ino)` with `offset <= size`, and
     /// its verified prefix hashes to `prefix_sha256`; returns `(ledger, false)` otherwise with no
     /// primed prefix buffered so the caller's first [`Self::read`] refolds the ledger whole from 0.
@@ -188,7 +165,6 @@ impl Ledger {
         &self.path
     }
 
-    /// The bytes the cold verification read when this ledger was opened (gen3 `Ledger.verified_bytes`).
     pub fn verified_bytes(&self) -> u64 {
         self.verified
     }
@@ -200,7 +176,6 @@ impl Ledger {
 
     fn file(&self) -> Result<Option<File>, Fault> {
         match std::fs::symlink_metadata(&self.path) {
-            // gen3 `_verify_once` and `append_rows_unlocked`: an owned regular file with one name.
             Ok(m) if m.is_file() && m.nlink() == 1 && m.uid() == euid() => {}
             Ok(_) => return Err(Fault::NotPrivate),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
@@ -352,9 +327,6 @@ impl Ledger {
         }
     }
 
-    /// gen3 `ledgerfile.sealed` for a reader: whether every byte the file holds past what this ledger proved is sealed by
-    /// the append protocol (crate::chain::extend), so its proven prefix was appended to, never rewritten. A ledger that was
-    /// never proved, or is gone, is not.
     pub fn witness(&mut self) -> Result<bool, Fault> {
         let (Some(file), Some(seal)) = (self.file()?, self.seal.as_mut()) else {
             return Ok(false);
@@ -363,14 +335,6 @@ impl Ledger {
         chain::extend(seal, &file, &self.chain, size).map_err(Fault::Read)
     }
 
-    /// gen3 `Fold.resume` + foldcheckpoint's prefix proof, on the bytes the cold verification
-    /// already read: install a checkpoint's cursor — folded to `offset` of THIS file (device and
-    /// inode `dev`/`ino`) whose first `offset` bytes hash to `prefix_sha256`. Only before the
-    /// first read; -> whether it took. The proof reads no file byte: `primed` holds the verified
-    /// file, so the resumed prefix is hashed in memory and the fold's first `read` takes only the
-    /// tail — the ledger is read once, by the verification (gen3 2f130bd5725e's single-read
-    /// property). A file whose device or inode moved, or whose prefix reads other bytes, refuses
-    /// and the fold reads whole.
     pub fn resume(&mut self, offset: u64, prefix_sha256: &str, dev: u64, ino: u64) -> bool {
         if self.offset != 0 || self.key.is_some() {
             return false;
@@ -414,14 +378,11 @@ impl Ledger {
         chain::lock(&self.path, deadline, self.bounds.lock_poll).map_err(|_| Fault::Busy)
     }
 
-    /// Append one whole row under the held lock (gen3 `append_rows_unlocked`): within the line cap, written, synced and
-    /// sealed. The caller reads it back into its fold.
     pub fn append(&mut self, row: &Row) -> Result<(), Fault> {
         let line = self.line(row)?;
         self.append_line(&line)
     }
 
-    /// The line `row` appends as (gen3's compact JSON and a newline), within the line cap.
     pub fn line(&self, row: &impl serde::Serialize) -> Result<Vec<u8>, Fault> {
         let mut line = crate::json::encode(row)
             .map_err(|e| Fault::Write(format!("row encode: {e}")))?;

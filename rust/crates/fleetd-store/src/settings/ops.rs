@@ -1,4 +1,3 @@
-//! The twelve `settings.*` RPC ops (`fleetd/settingsops.py`), over `Fold` (`fleet` & `fab`).
 
 use super::cli::{self, CliWriteOutcome};
 use super::hostbinding;
@@ -137,14 +136,14 @@ impl<'a> Server<'a> {
             return Err(unknown_key(product, key));
         };
         let canon = product.cat.resolve_key(key).unwrap_or(key);
-        Ok(ok_answer(
+        ok_answer(
             product,
             vec![
                 ("key", Value::Str(canon.to_string())),
                 ("value", value),
                 ("source", Value::Str(source)),
             ],
-        ))
+        )
     }
 
     fn op_get_many(&self, request: &Value) -> Result<Value, Value> {
@@ -160,7 +159,7 @@ impl<'a> Server<'a> {
                 val::map(vec![("value", value), ("source", Value::Str(source))]),
             ));
         }
-        Ok(ok_answer(product, vec![("entries", Value::Object(entries))]))
+        ok_answer(product, vec![("entries", Value::Object(entries))])
     }
 
     fn op_snapshot(&self, request: &Value) -> Result<Value, Value> {
@@ -170,7 +169,7 @@ impl<'a> Server<'a> {
             .into_iter()
             .map(|(k, v, s)| (k, val::map(vec![("value", v), ("source", Value::Str(s))])))
             .collect();
-        Ok(ok_answer(product, vec![("entries", Value::Object(entries))]))
+        ok_answer(product, vec![("entries", Value::Object(entries))])
     }
 
     fn op_effective(&self, request: &Value) -> Result<Value, Value> {
@@ -180,7 +179,7 @@ impl<'a> Server<'a> {
             .into_iter()
             .map(|(k, v, _)| (k, v))
             .collect();
-        Ok(ok_answer(product, vec![("values", Value::Object(values))]))
+        ok_answer(product, vec![("values", Value::Object(values))])
     }
 
     fn op_explain(&self, request: &Value) -> Result<Value, Value> {
@@ -193,7 +192,7 @@ impl<'a> Server<'a> {
         let (value, source) = product.lookup(key, None).unwrap();
         let canon = product.cat.resolve_key(key).unwrap_or(key);
         let entry = product.cat.entry(canon).unwrap();
-        Ok(ok_answer(
+        ok_answer(
             product,
             vec![
                 ("key", Value::Str(canon.to_string())),
@@ -202,12 +201,12 @@ impl<'a> Server<'a> {
                 ("entry", entry.clone()),
                 ("lines", str_array(lines)),
             ],
-        ))
+        )
     }
 
     fn op_version(&self, request: &Value) -> Result<Value, Value> {
         let (product, _) = self.resolve(request, Some("settings.version"))?;
-        Ok(ok_answer(product, vec![]))
+        ok_answer(product, vec![])
     }
 
     fn op_set(&self, request: &Value) -> Result<Value, Value> {
@@ -242,6 +241,7 @@ impl<'a> Server<'a> {
             accept_loss,
             scope: scope.as_ref(),
             drop_name: None,
+            word_edit: None,
             ends_elsewhere: false,
         };
         let admit = |k: &str| gate.admit_key(product, k);
@@ -263,14 +263,14 @@ impl<'a> Server<'a> {
                 if let Some(u) = until {
                     fields.push(("until", Value::Str(u)));
                 }
-                Ok(ok_answer(product, fields))
+                ok_answer(product, fields)
             }
             WriteResult::Unchanged(line) => {
                 let canon = product.cat.resolve_key(key).unwrap_or(key);
                 let (cur, _) = product
                     .lookup(canon, project.as_deref())
                     .unwrap_or((Value::Null, "default".to_string()));
-                Ok(ok_answer(
+                ok_answer(
                     product,
                     vec![
                         ("key", Value::Str(canon.to_string())),
@@ -278,7 +278,7 @@ impl<'a> Server<'a> {
                         ("unchanged", Value::Bool(true)),
                         ("lines", str_array(vec![line])),
                     ],
-                ))
+                )
             }
             WriteResult::Refused(why) => Err(err_resp("refused", Some(&why))),
             WriteResult::VersionConflict => Err(err_resp("VERSION_CONFLICT", None)),
@@ -315,14 +315,14 @@ impl<'a> Server<'a> {
         };
         let admit = |k: &str| gate.admit_key(product, k);
         match product.revert_keys(keys_vec.as_deref(), all, self.who, &opts, &admit) {
-            WriteResult::Wrote { out, .. } => Ok(ok_answer(product, vec![("lines", str_array(out))])),
-            WriteResult::Unchanged(line) => Ok(ok_answer(
+            WriteResult::Wrote { out, .. } => ok_answer(product, vec![("lines", str_array(out))]),
+            WriteResult::Unchanged(line) => ok_answer(
                 product,
                 vec![
                     ("unchanged", Value::Bool(true)),
                     ("lines", str_array(vec![line])),
                 ],
-            )),
+            ),
             WriteResult::Refused(why) => Err(err_resp("refused", Some(&why))),
             WriteResult::VersionConflict => Err(err_resp("VERSION_CONFLICT", None)),
             WriteResult::AdmitDenied(why) => Err(err_resp("capability_denied", Some(&why))),
@@ -334,14 +334,14 @@ impl<'a> Server<'a> {
         let (product, _) = self.resolve(request, Some(op))?;
         let argv = parse_argv(request)?;
         let (rc, out, err) = cli::cli_read(product, &argv, self.who);
-        Ok(cli_answer(product, rc, out, err))
+        cli_answer(product, rc, out, err)
     }
 
     fn op_cli_write(&self, request: &Value) -> Result<Value, Value> {
         let (product, _) = self.resolve(request, Some("settings.cli_write"))?;
         let argv = parse_argv(request)?;
         if cli::asks_help(&argv) {
-            return Ok(cli_answer(product, 0, vec![product.usage.to_string()], vec![]));
+            return cli_answer(product, 0, vec![product.usage.to_string()], vec![]);
         }
         let sub = argv.first().map_or("", String::as_str);
         let gate = self.require_gate("settings.cli_write")?;
@@ -352,7 +352,7 @@ impl<'a> Server<'a> {
                 None
             }
             _ => {
-                return Ok(cli_answer(
+                return cli_answer(
                     product,
                     2,
                     vec![],
@@ -360,13 +360,13 @@ impl<'a> Server<'a> {
                         "{} settings: unknown write subverb '{sub}' ({})",
                         product.name, product.usage
                     )],
-                ));
+                );
             }
         };
         let admit = |k: &str| gate.admit_key(product, k);
         match cli::cli_write(product, &argv, self.who, &admit, scope.as_ref()) {
-            CliWriteOutcome::Wrote { rc, out, err } => Ok(cli_answer(product, rc, out, err)),
-            CliWriteOutcome::Unchanged(line) => Ok(cli_answer(product, 0, vec![line], vec![])),
+            CliWriteOutcome::Wrote { rc, out, err } => cli_answer(product, rc, out, err),
+            CliWriteOutcome::Unchanged(line) => cli_answer(product, 0, vec![line], vec![]),
             CliWriteOutcome::AdmitDenied(why) => Err(err_resp("capability_denied", Some(&why))),
         }
     }
@@ -417,7 +417,7 @@ fn str_array(items: Vec<String>) -> Value {
     Value::Array(items.into_iter().map(Value::Str).collect())
 }
 
-fn cli_answer(product: &Product, rc: i64, out: Vec<String>, err: Vec<String>) -> Value {
+fn cli_answer(product: &Product, rc: i64, out: Vec<String>, err: Vec<String>) -> Result<Value, Value> {
     ok_answer(
         product,
         vec![
@@ -473,10 +473,13 @@ fn parse_keys(request: &Value, op: &str, empty_ok: bool) -> Result<Vec<String>, 
     Ok(out)
 }
 
-fn ok_answer(product: &Product, mut data: Vec<(&str, Value)>) -> Value {
-    data.push(("version", Value::Int(product.version().to_string())));
+fn ok_answer(product: &Product, mut data: Vec<(&str, Value)>) -> Result<Value, Value> {
+    let ver = product
+        .version()
+        .map_err(|e| err_resp("version_unreadable", Some(&e)))?;
+    data.push(("version", Value::Int(ver.to_string())));
     data.push(("product", Value::Str(product.name.to_string())));
-    val::map(vec![("ok", Value::Bool(true)), ("data", val::map(data))])
+    Ok(val::map(vec![("ok", Value::Bool(true)), ("data", val::map(data))]))
 }
 
 fn invalid(detail: impl Into<String>) -> Value {

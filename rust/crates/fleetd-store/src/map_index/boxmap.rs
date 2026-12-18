@@ -1,12 +1,5 @@
 //! The physical box map: the producer's v1 `box-map.json` land layer, read for the map's `boxes` region (big ask 12).
 //!
-//! Ported from gen3 fleetd/boxmap.py (itself gen 1's `_box_map_*`, 6050dda764, task/10490), unchanged in what it
-//! accepts: exactly one GET of `map.box_map.url` (no proxy, redirect, credentials or discovery), bounded by
-//! `map.box_map.timeout_s` and `map.box_map.max_bytes`, every string laundered, duplicate keys refused, the whole
-//! document validated before a box is shown, a negative age a named UNKNOWN on its box. Browse only: never part of the
-//! map's text search. An unset URL, a failed, refused or late read is the region's UNKNOWN with its reason, never an
-//! empty healthy fleet. The gen5 port of map_index (3c43ba611f) stubbed this region; this module is its reader.
-//!
 //! The client is std's `TcpStream` speaking HTTP/1.0, the shape the workspace's other HTTP reads already use
 //! (fleetd-console `console_follow::http_get_local`); the workspace carries no HTTP or TLS crate, so an `https`
 //! URL is refused by name rather than read in clear. Only literal IP addresses are accepted; the standard
@@ -38,8 +31,6 @@ pub(super) struct BoxMap {
     pub as_of: f64,
 }
 
-/// Why a read failed, as gen3 `fault_text` words it: an OSError (connect, timeout) by its own sentence, any other
-/// refusal named by its class.
 enum Fault {
     Value(String),
     Os(String),
@@ -101,8 +92,6 @@ fn num(f: f64) -> JsonValue {
 }
 
 impl BoxMap {
-    /// One region row per box, gen3 `regions().boxes`: `box:<id>`, gist `<state> · physical box`, the box's document
-    /// and the map's freshness carried on the row.
     pub(super) fn regions(&self, gist: impl Fn(&str) -> String) -> Vec<RegionEntry> {
         let mut fresh = JsonMap::new();
         for k in ["envelope_age_s", "stale_after_s"] {
@@ -248,7 +237,11 @@ fn get(url: &str, timeout_s: f64, limit: usize) -> Result<Vec<u8>, Fault> {
             }
         }
         conn.set_read_timeout(Some(left(end)?)).map_err(io)?;
-        let n = conn.read(&mut buf).map_err(io)?;
+        let n = match conn.read(&mut buf) {
+            Ok(n) => n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(io(e)),
+        };
         if n == 0 {
             match head {
                 Some((start, Some(length))) if data.len() - start < length => {
@@ -319,8 +312,6 @@ fn clean(s: &str) -> String {
     launder(s).replace('\t', "")
 }
 
-/// A JSON value read with gen3's `object_pairs_hook=_box_map_pairs` and `_box_map_clean`: keys and strings laundered,
-/// a key that collides with another (after laundering) refused.
 struct Clean(JsonValue);
 
 impl<'de> Deserialize<'de> for Clean {
@@ -394,7 +385,6 @@ fn parse(text: &str) -> Result<JsonValue, Fault> {
     })
 }
 
-// ---------------------------------------------------------------- validate: gen3 `_box_map_validate`
 
 fn bad(what: impl Into<String>) -> Fault {
     Fault::Value(what.into())
@@ -414,8 +404,6 @@ fn stamp(v: &JsonValue) -> Result<f64, Fault> {
     Ok(t.as_unix_f64())
 }
 
-/// The age fields a negative value is a CLOCK SKEW in, never a malformed type: an exact set, not a suffix rule
-/// (`usage_s` ends in `age_s`; gen3 fleet/386 item 17).
 const CLOCK_SKEWED_AGES: [&str; 3] = ["age_s", "cards_age_s", "state_age_s"];
 /// Fields a negative number is a real value in.
 const SIGNED: [&str; 4] = ["gap_tok_s", "kl", "top1", "kld"];
@@ -660,9 +648,6 @@ fn g(v: f64) -> String {
 
 #[cfg(test)]
 mod tests {
-    //! The boxes region against a box map served on this host: one GET, a v1 document answered box by box, and every
-    //! failed, late, refused or oversize read an UNKNOWN with its reason, never an empty land (gen3 fleetd/boxmap.py,
-    //! tests/fleetd/test_agentmap.py `Boxes`).
     use std::fs;
     use std::io::{Read, Write};
     use std::net::TcpListener;

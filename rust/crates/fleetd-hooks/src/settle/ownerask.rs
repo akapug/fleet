@@ -1,22 +1,4 @@
-//! The owner-asks publication and its reader. The gen3 behaviour this file carries, by source: `fleetd/hooks/owneraskprompt.py`
-//! (`published`/`publish`, `card_asks`, `stale_cites`, `key_of`, `read_cards`), `fleetd/owneraskcites.py` (the doc
-//! grammar and reads: `pattern`, `doc_asks`, `key_text`, `cites`, `project_root`, `clones`, `scan`, `sites_now`),
-//! `fleetd/hooks/ownerwords.py` (`words`, the record's `Index` document counts and its `Withdrawals`, `seat_of_caller`),
-//! `fleetd/hooks/registry.py` (`project_for_cwd`), `fleetd/ledgerfile.py` (`Fold`) over `fleetd/ownerqueue.py`
-//! `_latest_card`, `fleetd/pk.py` (`strict_ts_epoch`, `slug`) and `fleetd/hooks/punt.py` (`owner_hook_prompt`); gen3 ported
-//! the publish natively in `rust/crates/fleetd-hooks/src/settle_batch2_wired.rs` `build_ownerask_doc` and the reader in
-//! `rust/crates/fleetd-rulehost/src/r1_facts.rs` `read_ownerask_prompt_lines`, which this module carries over.
-//!
-//! What a seat's next prompt's owner lines read that the prompt does not decide, written once an accepted prompt's
-//! answer has left (gen3 `settle.prompt_open`). It is built from the reads gen3 makes, never from whether a file exists:
-//! the decision ledger's stamp and its card fold (`<global>/owner-decisions.jsonl`), the project the call's cwd (else the
-//! seat's name) resolves to in `<global>/registry.json` and the asking lines committed in its clones' docs
-//! (`owner_asks.ask_pattern` over `owner_asks.doc_globs` at HEAD), and the owner-words record's rarity
-//! (`quote_check.record_file` and its withdrawals). The document lands at `<global>/.state/ownerask/<slug(seat)>.json`
-//! (`json.dumps(doc, sort_keys=True)` and a newline), which `ownerask.prompt_lines` reads (`crate::facts::seat`).
-//!
-//! Divergence from gen3's native publish: no `ownerask.ops` write journal beside the document (gen5's effects journal
-//! holds a settlement's once-ness), and each read is made per settlement rather than held per file version.
+//! The owner-asks publication and its reader.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
@@ -36,8 +18,6 @@ use crate::facts::truthy;
 /// The effective settings a settlement reads.
 pub(crate) type Settings = BTreeMap<String, Value>;
 
-/// `quote_check.record_file` and its default (gen3 settle_ownerwords.rs:19-23).
-/// The publication's folder under the global dir (`owneraskprompt.PUBLISHED_DIR`).
 pub(crate) const PUBLISHED_DIR: &str = ".state/ownerask";
 
 /// `settings.get(key)`: the effective value (catalog default fallback), or None for an uncatalogued key.
@@ -65,9 +45,7 @@ pub(crate) fn published_path(global_dir: &Path, seat: &str) -> PathBuf {
     global_dir.join(PUBLISHED_DIR).join(format!("{}.json", super::pk_slug(seat)))
 }
 
-/// `owneraskprompt.publish` once an accepted prompt's answer has left: the seat's document, written whole
-/// (`json.dumps(doc, sort_keys=True)` and a newline). Off, a subagent's prompt, no seat, or a read that would raise in
-/// gen3: nothing is written. Fail-open: a document that cannot be written is lost, never the answer.
+/// `owneraskprompt.publish` once an accepted prompt's answer has left: the seat's document, written whole (`json.dumps(doc, sort_keys=True)` and a newline).
 pub(crate) fn publish(env: &super::record::Env<'_>, s: &super::Settlement, seat: Option<&str>) {
     if s.payload.get("agent_id").is_some_and(truthy) {
         return;
@@ -285,12 +263,6 @@ fn ownerask_held() -> &'static OaHeldScans {
 }
 
 // -- the `owner_asks.ask_pattern` regex ------------------------------------------
-//
-// Compiled by fleetd-infra's one engine for the patterns a setting holds (`fleetd_infra::regex::python`, Python's `re`
-// dialect), never by an engine of this module's own. A pattern it refuses (lookaround, backreferences) builds nothing,
-// where gen3's Python would have deferred. Divergence, documented: Python reads `\w \d \s \b` and `(?i)` over Unicode
-// and that engine over ASCII, so only a non-ASCII letter beside an asking phrase moves a match (the shipped pattern is
-// ASCII words). The fixed grammar below keeps Python's Unicode classes by hand.
 
 /// Python's `\w`: `_` and the alphanumerics (less the combining marks Python also admits).
 fn oa_word_char(c: char) -> bool {
@@ -1058,15 +1030,11 @@ pub(crate) fn build_ownerask_doc(
         ("ledger".into(), ledger), ("stale".into(), Value::from(stale)), ("min_shared".into(), Value::from(min_shared)),
         ("asks".into(), Value::Array(asks)),
     ]);
-    // gen3 `published` emits `ask_meta` unconditionally (parallel to `asks`, empty asks included).
     doc.insert("ask_meta".into(), Value::Array(ask_meta));
     if let Some(meta) = stale_meta { doc.insert("stale_meta".into(), meta); }
     Some(Value::Object(doc))
 }
 
-// ---------------------------------------------------------------------------
-// The reader: `ownerask.prompt_lines` (gen3 `owneraskprompt.py` + `r1_facts.rs`)
-// ---------------------------------------------------------------------------
 
 const PUBLISHED_CAP: usize = 1 << 20;
 
@@ -1104,7 +1072,6 @@ fn oa_render_stale(meta: &Map<String, Value>, count: i64, now: f64) -> Option<St
     ))
 }
 
-/// Render `owneraskprompt._prompt_lines`'s possible-answer line from `ask_meta` (gen3 `r1_facts.rs:ownerask_render_matches`).
 fn oa_render_matches(ask_meta: &[Value], said: &BTreeSet<String>, min_shared: i64) -> Option<String> {
     struct Hit<'a> { score: f64, where_str: &'a str, text: &'a str, card: bool, shared: Vec<String> }
     let mut hits: Vec<Hit<'_>> = Vec::new();
@@ -1233,9 +1200,6 @@ mod tests {
         assert!(len <= 64, "ownerask_held scans must stay bounded at <= 64 roots, got {len}");
     }
 
-    /// Gen3 `443511d41831` oracle (`r1_facts.rs` `ownerask_render_matches`): at a rarity tie at the two-hit
-    /// cutoff the compensated float sum keeps the card and the second doc in publication order, so the card's
-    /// recording advice is not hidden.
     #[test]
     fn ownerask_equal_rarity_at_cutoff_keeps_card_in_publication_order() {
         let ask = |place: &str, card: bool, words: [(&str, f64); 3]| {
@@ -1303,8 +1267,6 @@ mod tests {
 
 #[cfg(test)]
 mod ledger_stream_tooth {
-    //! The 12-07 memory tooth: this reader over a 64 MiB ledger whose answer is small holds at most a quarter of the file
-    //! at once (the thread's heap high water, crate::teeth::PeakCounting); read whole, it held the file and more.
     use super::*;
     use crate::teeth::{peak, tooth_ledger, TOOTH_PEAK_MAX};
 

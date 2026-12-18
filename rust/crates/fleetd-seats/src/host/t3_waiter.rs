@@ -1,6 +1,3 @@
-//! Host-side chat waiter for T3 Code seats (`lane/gen5-d2-panehost-herdr-1207`, trial
-//! `3b44236449`).
-//!
 //! T3 Code ends a thread's `pi` provider process ~120 s after a turn finishes (`SessionEnd`), so an
 //! in-agent background `fleet chat wait` dies with `pi` and subsequent DMs wake nothing. This waiter
 //! runs on the host outside T3: it loops `fleet chat wait --seat <seat>` and delivers each incoming

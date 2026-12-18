@@ -1,15 +1,3 @@
-//! Duty 4: `fleet land check` served by the resident land service (gen3 land/landcheck.py).
-//!
-//! Every land guard this lane's tip would trip, said in seconds, each in that guard's own words with its cure, and nothing
-//! written: no ref moves (it never fetches; the trunk is the remote-tracking ref as last fetched), no record, no lock, no
-//! message. The one thing git keeps is the prospective merge's content-addressed objects, as gen3's check keeps them. It
-//! never refuses: exit 0 whatever it found, 2 for a usage error.
-//!
-//! The guards run through the land's own steps (`Lander`'s clean lane, trunk, merge base, prospective merge, composed
-//! tree), in the land's order. A guard gen5's land service has not ported yet is never said as passed: it is named under
-//! NOT RUN with the ledger row that owns it, and a check that reached one reads UNKNOWN, never PASS (ledger/divergences.jsonl
-//! land-check-unported-guards). What a user sees otherwise is gen3's (DECISIONS 12-03 8:40am PT, GEN3 RUN IS THE SPEC):
-//! the contract scenarios check and check_json replay gen3's own answers.
 
 use super::{checkout_root, current_branch, dead_destination, declared, git, no_test_rung, on_trunk_branch, short, trunk_of, Lander, Stop, QUEUE_DOOR_KEY, RC_OK, RC_REFUSED};
 use super::check_guards::{self, LeaseOutcome, PreflightOutcome};
@@ -18,7 +6,6 @@ use std::collections::HashSet;
 use std::path::Path;
 use std::time::Instant;
 
-/// gen3 landcheck.py COMPOSE_ENV: the identity the prospective merge commit carries. It is never on a ref.
 const COMPOSE_ENV: [(&str, &str); 6] = [
     ("GIT_AUTHOR_NAME", "fleet land check"),
     ("GIT_AUTHOR_EMAIL", "land-check@invalid"),
@@ -27,12 +14,9 @@ const COMPOSE_ENV: [(&str, &str); 6] = [
     ("GIT_AUTHOR_DATE", "@0 +0000"),
     ("GIT_COMMITTER_DATE", "@0 +0000"),
 ];
-/// gen3 landcheck.py EXPORT, EXPORT_MANIFEST: the pre-push export leg asks only a tree holding both, on a push to main.
 const EXPORT: &str = "scripts/export.py";
 const EXPORT_MANIFEST: &str = "export/manifest.json";
-/// gen3 land/checks/select.py SCALE_BAR: the pins the land's pin step reads.
 const SCALE_BAR: &str = "staging/scale-bar.json";
-/// gen3 landcheck.py RECEIPT_ENV: with none set, the land's receipt step asks nothing.
 const RECEIPT_ENV: [&str; 7] = [
     "FLEET_JUDGE_RECEIPT_FILE",
     "FLEET_REVIEW_RECEIPT_FILE",
@@ -42,7 +26,6 @@ const RECEIPT_ENV: [&str; 7] = [
     "FLEET_REVIEW_PUBLIC_KEY",
     "FLEET_REVIEW_KEY_ID",
 ];
-/// gen3 landcheck.py GUARDS: every guard the check can ask, in the land's order.
 pub const GUARDS: [&str; 20] = [
     "lane: clean worktree",
     "remote: the trunk and its push destination",
@@ -65,7 +48,6 @@ pub const GUARDS: [&str; 20] = [
     "push-tests selection",
     "pre-push export check",
 ];
-/// gen3 landcheck.py NOT_RUN: the land-time guards no check can run, each with what it needs. Said every run.
 const NOT_RUN: [(&str, &str); 11] = [
     ("fetch of the push destination", "the land fetches the trunk fresh; this check reads the remote-tracking ref as last fetched (named above) and never fetches, so what main gained since is not seen (`git fetch` refreshes it)"),
     ("duplicate land, earlier unknown push, effect cell, land train", "they read live records of other land runs at land time (land/inflight.py, the land ledger, land/pushtrain.py)"),
@@ -88,7 +70,6 @@ struct Refused {
     cure: Option<String>,
 }
 
-/// gen3 landcheck.py's report dict.
 #[derive(Default)]
 struct Report {
     refusals: Vec<Refused>,
@@ -109,7 +90,6 @@ impl Report {
         self.refusals.push(Refused { stage: stop.stage.to_owned(), guard: guard.to_owned(), said: stop.why, cure });
     }
 
-    /// gen3 landcheck.py _ask: one land step, its Stop its refusal; the step's answer, or None when it refused.
     fn ask<T>(&mut self, guard: &str, got: Result<T, Stop>) -> Option<T> {
         match got {
             Ok(v) => {
@@ -127,7 +107,6 @@ impl Report {
         self.not_run.push((guard.to_owned(), why.into()));
     }
 
-    /// gen3 landcheck.py _ended: the check stops here, and the guards after it are said as skipped, with why.
     fn ended(&mut self, why: impl Into<String>) {
         self.skipped_why = Some(why.into());
     }
@@ -146,7 +125,6 @@ impl Report {
 }
 
 impl Lander {
-    /// `fleet land check [--all] [--json]` at `where_` (gen3 landcheck.py main): the report, as text or one JSON line on stdout.
     pub fn check(&self, where_: &Path, as_json: bool, show_all: bool) -> super::Answer {
         git::with_env(&self.git_env, || {
             let began = Instant::now();
@@ -162,17 +140,13 @@ impl Lander {
             };
             let wall = super::round(began.elapsed().as_secs_f64(), 2);
             let line = if as_json { json_report(&report, &skipped, verdict, wall) } else { render(&report, &skipped, wall, show_all) };
-            // gen3 6acda07f97ed: a check with no trunk judged nothing: refuse with exit 1 so it never reads as a check that ran.
             super::Answer { lines: vec![line], notes: Vec::new(), rc: if report.no_trunk { RC_REFUSED } else { RC_OK } }
         })
     }
 
-    /// gen3 landcheck.py _body, in the land's order.
     fn check_body(&self, report: &mut Report, where_: &Path) {
         let s = self.settings();
         report.ask("lane: clean worktree", self.clean_lane(where_));
-        // gen3 6acda07f97ed _undeclared: with no declared trunk, infer from origin/HEAD when it matches trunk_of;
-        // otherwise refuse with no_trunk = true and exit 1.
         if declared(where_) == Some(false) {
             let sym = git::run(where_, &["symbolic-ref", "-q", "refs/remotes/origin/HEAD"], s.git_timeout, &[]);
             let named = if sym.ok() {
@@ -296,10 +270,6 @@ impl Lander {
         } else {
             report.passed.push("held".into());
         }
-        // The hook's rung is this service's push's test, and a checkout that carries its own land queue door is never
-        // pushed by this service: `fleet land --apply` there runs the door (duty.rs door_exec), whose gate tests the
-        // composed merge before its driver pushes main. Judging its hook named a cure that changes nothing (12-14,
-        // seat-a #fab c71666b7: the leak profile's pre-push carries no trunk rung by design, hooks.rs).
         let hook_guard = "lane: the push hook runs the test rung";
         if let Some((_, door)) = self.queue_door_of(where_) {
             report.not_run(
@@ -342,7 +312,7 @@ impl Lander {
         let mut row = Map::new();
         report.ask("compose: the composed tree", self.verify_composed(&repo, &base, &head, &mut row, Some(&expected), where_));
         let mem_path = self.state_dir(&super::project_root(where_)).join("revert-memory.json");
-        if std::env::var_os("FLEET_JUDGE_PUBLIC_KEY").is_some_and(|v| !v.is_empty()) {
+        if self.env_nonempty("FLEET_JUDGE_PUBLIC_KEY").is_some() {
             report.ask("revert memory: the prospective tree", check_guards::check_reverted_tree(&repo, &mem_path, &expected));
         } else {
             report.not_run(
@@ -361,9 +331,9 @@ impl Lander {
                 );
             }
         }
-        if RECEIPT_ENV.iter().any(|k| std::env::var_os(k).is_some_and(|v| !v.is_empty())) {
+        if RECEIPT_ENV.iter().any(|k| self.env_nonempty(k).is_some()) {
             let merge_tree = row.get("merge_tree").and_then(Value::as_str).unwrap_or(&expected);
-            report.ask("receipts", check_guards::check_receipts(where_, &base, &head, merge_tree, s.git_timeout));
+            report.ask("receipts", check_guards::check_receipts(self, where_, &base, &head, merge_tree, s.git_timeout));
         } else {
             report.not_run(
                 "receipts",
@@ -373,8 +343,6 @@ impl Lander {
         self.judge_push(report, &repo, where_, &top, &remote, &branch, &base, &head);
     }
 
-    /// gen3 landcheck.py _judge_push: the pre-push export leg's applicability check, then the push hook's decidable rungs
-    /// asked of `head` over `base`, then the export check's verdict when applicable.
     #[allow(clippy::too_many_arguments)]
     fn judge_push(&self, report: &mut Report, repo: &git::Repo, where_: &Path, top: &Path, remote: &str, branch: &str, base: &str, head: &str) {
         let s = self.settings();
@@ -424,7 +392,6 @@ impl Lander {
         }
     }
 
-    /// gen3 lander.py sole_base: the single merge base of the trunk and the tip, else the compose step's refusal.
     pub(super) fn sole_base(&self, repo: &git::Repo, base: &str, tip: &str) -> Result<String, Stop> {
         let bases = repo.merge_bases(base, tip, self.settings().walk_max).map_err(|e| Stop::new("compose", e))?;
         match bases.as_slice() {
@@ -446,9 +413,6 @@ impl Lander {
         }
     }
 
-    /// gen3 landcheck.py _deletes_landed: refuse when merging the lane would revert a change the trunk made since the merge
-    /// base, on a path the lane's own commits touched and set back to the base's blob while the trunk's differs.
-    /// Ok(Some(why)) when a path it would have to read cannot be named exactly: the guard is then not run, never passed.
     fn deletes_landed(&self, repo: &git::Repo, where_: &Path, trunk: &str, tip: &str, mb: &str) -> Result<Option<String>, Stop> {
         let s = self.settings();
         // Raw (-z) names: a path git would quote in its display form (a non-ASCII or control byte) is looked up as it is,
@@ -506,9 +470,6 @@ impl Lander {
         ))
     }
 
-    /// gen3 land/pushhook/landmerge.py `main`, for one push that moves the trunk from `base` to `head`: held history first
-    /// (`held`), then the trunk work the push drops (check_guards.rs `push_land_losses`, the question `fleet land check`
-    /// asks). (the refusal's detail, the NOT CHECKED notes); a read that fails is a refusal, never a pass.
     pub fn push_land_verdict(&self, where_: &Path, head: &str, base: &str, remote: &str) -> (Option<String>, Vec<String>) {
         let s = self.settings();
         let repo = git::Repo::new(where_);
@@ -521,8 +482,6 @@ impl Lander {
         (detail, notes)
     }
 
-    /// gen3 land/pushhook/heldrefs.py held: (refusal, NOT CHECKED notes) for `tip` against the `land.held_refs` refs `trunk`
-    /// does not hold. Read through the repository's helpers: no git process per held ref.
     pub(super) fn held(&self, repo: &git::Repo, tip: &str, trunk: &str, remote: &str) -> (Option<String>, Vec<String>) {
         let s = self.settings();
         let mut notes = Vec::new();
@@ -588,9 +547,7 @@ impl Lander {
         (None, notes)
     }
 
-    /// gen3 heldrefs.py _because: the --because of the write that set land.held_refs, from the fab home's settings ledger.
     fn held_because(&self) -> String {
-        // fail-open-allow: gen3 heldrefs._because; a ledger that is absent or does not read gives no reason, and only the refusal's words change (the hold itself is decided before this read)
         let Ok(file) = std::fs::File::open(self.fab_home.join("_global").join("settings-changes.jsonl")) else { return String::new() };
         let mut why = String::new();
         // The ledger a line at a time (fleetd_infra::lines), never whole; a line that does not read gives no reason, as a
@@ -619,8 +576,6 @@ impl Lander {
     }
 }
 
-/// gen3 landcheck.py render: the would-refuse lines first, then each guard that passed, each one skipped and why, what this
-/// lane did not get run, and the land-time guards no check can run.
 fn render(report: &Report, skipped: &[&str], wall: f64, show_all: bool) -> String {
     let mut out = Vec::new();
     let head = report.fact("head");
@@ -689,7 +644,6 @@ fn render(report: &Report, skipped: &[&str], wall: f64, show_all: bool) -> Strin
     out.join("\n")
 }
 
-/// gen3 landcheck.py main --json: the report as one sorted JSON line, not_run as {guard, needs}.
 fn json_report(report: &Report, skipped: &[&str], verdict: &str, wall: f64) -> String {
     let mut doc = report.facts.clone();
     let lane_not_run: Vec<Value> = report.not_run.iter().map(|(g, w)| json!([g, w])).collect();
@@ -732,8 +686,6 @@ fn json_report(report: &Report, skipped: &[&str], verdict: &str, wall: f64) -> S
 
 #[cfg(test)]
 mod ledger_stream_tooth {
-    //! The 12-07 memory tooth: this reader over a 64 MiB ledger whose answer is small holds at most a quarter of the file
-    //! at once (the thread's heap high water, crate::teeth::PeakCounting); read whole, it held the file and more.
     use super::*;
     use crate::teeth::{peak, tooth_ledger, TOOTH_PEAK_MAX};
 

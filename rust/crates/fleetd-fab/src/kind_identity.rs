@@ -1,20 +1,3 @@
-//! gen3's job kind identity (fleet-rebuild a760f49072 fabd/kinduse.py `template`, `kind_of`, `family_of`), ported
-//! byte for byte: the key fab's scratch book learns a job's end use under, so a kind gen3 measured is the kind a gen5
-//! submit of the same command names. A job's kind is 12 hex of sha256 over Python's `json.dumps([repo_id, verb, template])`:
-//! its repo, its gen3 verb (TEST, BUILD or LAND; `gen3_verb`) and its argv as a template, where every hex word of 7 to
-//! 64 characters, every absolute or home path and every list of items (dotted names, relative file paths, a newline
-//! selection, a JSON list or map of them) is masked, so the same command on another commit, lane or test selection is
-//! the same kind. Until 12-09 gen5 keyed its book on the submit's verb or "default", so no gen3 kind ever reached a gen5
-//! submit, and one gen5 run of a family put every kind of it on that one run.
-//!
-//! The oracle is gen3 itself: tests/fixtures/gen3-kind-identity.jsonl holds kinduse's own output for 137 of the hub's
-//! live kinds (12-09: gen3's kind_of reproduced all 430 of its book's kinds from their job specs) and the corners the
-//! live set may not reach. Python's character classes are read as Python reads a str pattern: `\w` is `_` or
-//! Python's `str.isalnum` (Unicode 16.0 `L*` / `N*`, excluding `Other_Alphabetic` combining marks and symbols that
-//! `char::is_alphanumeric` accepts), whitespace is `str.isspace` (Rust's White_Space and U+001C..U+001F), and a line
-//! break is `str.splitlines`'. A JSON word is read and written by `fleetd_infra::pyjson`, gen5's port of Python's json,
-//! with lone UTF-16 surrogate escapes (`\ud800`..`\udfff`) carried through unused Private Use scalars so they shape,
-//! sort in code-point order and dump `ensure_ascii` identically to Python.
 
 use fleetd_infra::crypto::sha256_hex;
 use fleetd_infra::pyjson::{self, PyJson};
@@ -39,16 +22,10 @@ const PREFIX: [&str; 5] = ["env", "exec", "time", "nohup", "command"];
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Kind { pub id: String, pub label: String }
 
-/// gen3's verb for a job (gen3 jobs.kind, CHECK TEST, BUILD or LAND; gen3's job.submit takes it from the request or its
-/// suite): a job that names one keeps it, a land job is LAND, and anything else, a gen5 submit with no verb included,
-/// is TEST, as gen5 writes the job into gen3's database (sqlite_store gen3_spec).
-pub fn gen3_verb(extra: &BTreeMap<String, Value>, land_priority: bool) -> &'static str {
+pub fn prior_verb(extra: &BTreeMap<String, Value>, land_priority: bool) -> &'static str {
     verb_of(extra.get("kind").and_then(Value::as_str), land_priority && extra.get("land").is_some())
 }
 
-/// The scratch book key of a job of `repo` whose submit said `kind` and ran `argv`: gen3's kind_of over its verb, or
-/// the caller's own word when it says one that is no gen3 verb (gen5's explicit kind: gen3's word was always a verb, so
-/// no gen3 caller sets one). "default" is what gen5 recorded for a submit with no word before 12-09, never a kind.
 pub fn kind_id(repo: &str, kind: Option<&str>, land: bool, argv: &[String]) -> String {
     match kind.filter(|k| !k.is_empty() && !matches!(*k, "TEST" | "BUILD" | "LAND" | "default")) {
         Some(own) => own.to_owned(),
@@ -56,15 +33,10 @@ pub fn kind_id(repo: &str, kind: Option<&str>, land: bool, argv: &[String]) -> S
     }
 }
 
-/// The key a project's config doc sits under in its gen5 `Project.extra` (sqlite_store reads gen3's latest
-/// project_configs revision into it).
 pub const PROJECT_CONFIG_KEY: &str = "config";
-/// Beside it, the project_configs revision that doc is (0: none written) and its doc_hash, as gen3's config.get answers them.
 pub const PROJECT_CONFIG_REVISION_KEY: &str = "config_revision";
 pub const PROJECT_CONFIG_HASH_KEY: &str = "config_doc_hash";
 
-/// A project config doc as gen3 stores it (server.py op_config_set): its canon bytes (compact, keys sorted) and their
-/// sha256 hex, the row's doc and doc_hash.
 pub fn project_config_row(doc: &Value) -> Result<(Vec<u8>, String), crate::FabError> {
     let bytes = crate::policy::canonical_json_bytes(doc)?;
     let hash = sha256_hex(&bytes);
@@ -78,12 +50,6 @@ pub(crate) fn suite_name<'a>(config: Option<&'a Value>, suite: Option<&'a str>) 
         .and_then(|ci| ci.get("default_suite")).and_then(Value::as_str).unwrap_or(SHIPPED_SUITE))
 }
 
-/// gen3's job.submit verb for a request that names none (server.py:1310-1316, `request.get("kind") or suite["kind"]`):
-/// the kind of the suite it names, else of the project's `ci.default_suite`. `config` is the project's config override
-/// (gen3 project_configs.doc, latest revision), merged as gen3's policy.project_config merges it over the shipped
-/// project defaults (fabd/defaults.json project.ci: one suite, "default", of kind TEST): a doc's `ci.suites` replaces
-/// the shipped suites, each over the shipped "default" suite, and its `ci.default_suite` names the default. A suite
-/// the project has none of is gen3's UNKNOWN_SUITE refusal, `Err(name)`.
 pub fn suite_kind(config: Option<&Value>, suite: Option<&str>) -> Result<String, String> {
     const SHIPPED_KIND: &str = "TEST";
     let ci = config.and_then(|c| c.get("ci"));
@@ -98,9 +64,6 @@ pub fn suite_kind(config: Option<&Value>, suite: Option<&str>) -> Result<String,
     }
 }
 
-/// gen3 server.py:1325 `request.get("argv") or suite["argv"]`: the argv of the suite a request names (else the project's
-/// `ci.default_suite`), read from the same merged config as suite_kind; None when that suite carries no argv (the shipped
-/// "default" suite's is null) or names none the project has.
 pub fn suite_argv(config: Option<&Value>, suite: Option<&str>) -> Option<Vec<String>> {
     let ci = config.and_then(|c| c.get("ci"))?;
     let name = suite_name(config, suite);
@@ -109,12 +72,11 @@ pub fn suite_argv(config: Option<&Value>, suite: Option<&str>) -> Option<Vec<Str
     argv.filter(|a| !a.is_empty())
 }
 
-/// `gen3_verb` from a submit's parts: its `kind` word and whether it is a land.
+/// `prior_verb` from a submit's parts: its `kind` word and whether it is a land.
 pub fn verb_of(kind: Option<&str>, land: bool) -> &'static str {
     match kind { Some("LAND") => "LAND", Some("BUILD") => "BUILD", Some("TEST") => "TEST", _ if land => "LAND", _ => "TEST" }
 }
 
-/// kinduse.kind_of: the kind of a job of `repo` and `verb` running `argv` (None hashes as gen3's null).
 pub fn kind_of(repo: Option<&str>, verb: Option<&str>, argv: &[String]) -> Kind {
     let words = template(argv).0;
     let doc = PyJson::Array(vec![PyJson::opt(repo), PyJson::opt(verb), PyJson::Array(words.iter().map(|w| PyJson::str(w)).collect())]);
@@ -157,8 +119,6 @@ pub fn family_of(argv: &[String]) -> Option<String> {
     None
 }
 
-/// Scratch only: look past a wrapper's prologue without changing the gen3 family used for placement.
-/// Read the original script, not its template: split_commands cannot distinguish quotes or comments.
 pub fn wrapped_compiler_family(argv: &[String]) -> Option<String> {
     use fleetd_infra::shell::{basename, read_local_routes, ShellReadConfig};
     let (program, args) = argv.split_first()?;

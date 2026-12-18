@@ -1,6 +1,3 @@
-//! `fleet store miss --artifact`: retro-complete (`as-prevent`) obligation ledger
-//! (`fleetd/bones/retrocomplete.py`). Appends one compact JSONL row under `<ledger>.lock`
-//! via `LockGuard` + `open_no_follow` and fsyncs before releasing the lock.
 
 use fleetd_infra::crypto::sha1_hex;
 use fleetd_infra::fs::{open_no_follow, LockGuard};

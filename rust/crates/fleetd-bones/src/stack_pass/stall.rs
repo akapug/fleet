@@ -1,9 +1,4 @@
 //! Desktop-stall hub readings for `fleet q stack`: `timer-wake p99` and `keystroke echo`.
-//!
-//! Reads the desktop-stall receipt at `bones.goal.stall_receipt_file` (gen3 `staging/desktop_wake.py --record`,
-//! `staging/watch.json` `desktop_stall`, `fleetd/bones/goal.py` `stall()`) and re-judges raw metrics against
-//! catalog bars — never trusting a stored `verdict` string. Missing, unreadable, malformed, misplaced, or stale
-//! receipts read `unmeasured` with why, never `ok` or `broken`.
 
 use super::{fmt_g, LayerState, StackItem, P99_MIN_SAMPLES};
 use crate::settings::value;
@@ -11,7 +6,6 @@ use serde_json::{Map, Value};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-/// Max bytes read from one desktop-stall receipt (gen3's receipt is ~205 KiB).
 const STALL_RECEIPT_MAX_BYTES: u64 = 4 << 20;
 
 /// Catalog settings governing `timer-wake p99` and `keystroke echo` on `fleet q stack`.
@@ -171,7 +165,6 @@ fn epoch_utc(y: i64, m: i64, d: i64, hh: u32, mi: u32, ss: u32) -> Option<f64> {
     Some(secs as f64)
 }
 
-/// Gen3 `_run_stamp`: UTC instant carried by `<kind>_<MM><DD>_<HH><MI>Z`, this year or last if in the future.
 fn run_stamp(name: &str, now: f64) -> Option<f64> {
     let core = name.strip_suffix('Z')?;
     if core.len() < 11 {
@@ -229,7 +222,6 @@ fn parse_at(raw: &str) -> Option<f64> {
     Some(base - offset_s)
 }
 
-/// Gen3 `_run_when`: run name's UTC stamp first, else `at` / `load_end.at` / `load_start.at`.
 fn run_when(run: &Value, name: &str, now: f64) -> Option<f64> {
     if let Some(ts) = run_stamp(name, now) {
         return Some(ts);

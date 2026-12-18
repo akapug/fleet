@@ -166,7 +166,6 @@ func TestAppendNeverWritesPastAFailedRotation(t *testing.T) {
 	}
 }
 
-// A miss names the seat that made it, so `fleet seat doctor` can tell one seat's misses from the fleet's (task/12137).
 func TestAppendNamesTheCallersSeat(t *testing.T) {
 	root := t.TempDir()
 	t.Setenv("FLEET_CHAT_NAME", "gemini-2")

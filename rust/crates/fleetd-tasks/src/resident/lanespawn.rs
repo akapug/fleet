@@ -1,11 +1,3 @@
-//! `native-lane-spawn.json`'s publisher (gen3 hotfix fd5eb1d97dca, `fleetd/bones/rulehostpub.py`'s `lane-spawn` over
-//! `capacity_note.publish_native_lanes`): every `stack.look_s` the lane-end census's per-seat light rows are folded into
-//! [`crate::lane_spawn::spawn_view`] and written to `<global>/.state/native-lane-spawn.json` for the native
-//! `lane.spawn_lines` reader (fleetd-hooks `facts/lane_spawn.rs`). Off the call path, as gen3's was; a view that does not
-//! read makes the reader skip the lane lines, counted, never a deferral.
-//!
-//! `lane_ledger.spawn_note` off writes nothing and the file ages out (gen3 `publish_native_lanes`'s own gate); a census
-//! that does not read publishes nothing this pass.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -21,12 +13,8 @@ use crate::lane_spawn::{self, Knobs};
 
 pub const TICK: &str = "timer:kernel:tick:lane-spawn";
 
-/// The file the native reader reads (`<global>/.state/native-lane-spawn.json`, gen3 `NATIVE_LANES_FILE`).
 pub const FILE: &str = "native-lane-spawn.json";
 
-/// Every seat's project, read once a pass (one register read, never one per seat pair: neon 197ecc6e P1, O(N^3)). A seat
-/// absent from the map has none, and every other seat's lanes then count (gen3 `project_lanes`'s `not own` branch); a
-/// register that does not read fails the pass, never reads as "no projects".
 pub type SeatProjects = std::collections::BTreeMap<String, String>;
 pub type Projects = Arc<dyn Fn() -> Result<SeatProjects, String> + Send + Sync>;
 
@@ -46,7 +34,6 @@ struct Tick {
 /// `stack.look_s`'s default, the cadence a look keeps when its knobs do not read.
 const DEFAULT_LOOK_S: f64 = 30.0;
 
-/// The tick's own knobs beside the view's: the look cadence (`stack.look_s`, gen3's board look) and the note's switch.
 struct Pace {
     look_s: f64,
     spawn_note: bool,
@@ -80,7 +67,6 @@ impl Body for Tick {
         let pace = match Pace::of(&settings) {
             Ok(p) => p,
             Err(why) => {
-                // A bad knob fails this look, never the timer: look again at the default cadence (neon 197ecc6e P1).
                 ctx.wake_in(Duration::from_secs_f64(DEFAULT_LOOK_S)); // duration-secs-f64-allow: compile-time constant DEFAULT_LOOK_S
                 return Outcome::Failed(why);
             }
@@ -97,7 +83,6 @@ impl Body for Tick {
             Ok(got) => got,
             Err(why) => return Outcome::Failed(why),
         };
-        // gen3 `_board_max_age_s`: stale past `at + 4 * stack.look_s`, then the reader skips the lane lines.
         let doc = lane_spawn::document(&seats, &|seat: &str| projects.get(seat).cloned(), &k, now, 4.0 * pace.look_s);
         let bytes = match fleetd_infra::json::encode(&doc) {
             Ok(b) => b,
@@ -150,7 +135,7 @@ mod tests {
 
     #[test]
     fn mount_snapshot_reads_once_per_tick_and_publishes_native_lane_spawn_json() {
-        let dir = std::env::temp_dir().join(format!("gen5-lanespawn-snap-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("current-lanespawn-snap-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let calls = Arc::new(AtomicUsize::new(0));

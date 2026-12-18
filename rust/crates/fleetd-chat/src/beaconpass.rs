@@ -1,6 +1,3 @@
-//! The attended beacon pass: `fleet beacons --post` and fleetd's clocked pass over it (gen3 fleetd/seats/beacons.py
-//! `Beacons.post` and `Pass`, mounted by fleetd/compose.py as `pass:beacon-pass`).
-//!
 //! One pass: the registry rows nobody reads are pruned, the census is read, each verdict is written onto its roster row
 //! ([`crate::attendance::Attendance::attend`]), each owed reachability edge is posted to #seats once, naming the project lead
 //! of a seat proven unreachable for `beacons.lead_after_samples` passes, the over-cardinality alarm is posted once per seat
@@ -12,10 +9,6 @@
 //!
 //! The DEAF wake (one line and one lead row per DEAF episode) is [`crate::deafwake`]'s; fleetd's clock runs it over this
 //! pass's own census rows.
-//!
-//! NOT PORTED, NAMED: the pass's give-way to hook bodies in flight (`loopfirst.yielding`, `beacons.pass_yield_budget_s`),
-//! and gen3's queued typing at a turn end: a seat mid-turn answers `busy` here and the next pass, `beacons.pass_every_s`
-//! later, asks again, so a line is never typed into a running turn.
 
 use crate::attendance::{edge, field, repair_due, truthy, Attendance, Attended, Transition, NO_BEACON};
 use crate::beaconcensus::{age, arm_recipes, cardinality_line, own_arm, remedy_for_seat, render_with, summary, Beacons, SeatSide, SENDER};
@@ -39,10 +32,8 @@ pub const A2A_SLO: &str = "beacons-a2a-slo-paged.json";
 /// The last attended pass's cost by part under `<global>/.state` ([Parts::publish]).
 pub const PARTS_STATE: &str = "beacon-pass-parts.json";
 
-/// A waker's answer: gen3 panewake's (status, detail); None when the seat has no record or no line fits the row.
 pub type Status = Option<(&'static str, String)>;
 
-/// The newest owed row a line names (gen3 beacons `_pane_offer`): its id, whether it is a DM, whether it is a meld row.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Offer {
     pub id: String,
@@ -55,18 +46,19 @@ pub struct Offer {
 pub trait PaneSide {
     /// The seat's register record, None when it has none.
     fn record(&self, seat: &str) -> Option<Map<String, Value>>;
-    /// None when the seat's pane is between turns (gen3 panewake `ordinary_between`), else why not: a line is never typed
-    /// into a running turn.
     fn mid_turn(&self, seat: &str, record: &Map<String, Value>) -> Option<String>;
     /// One line through the `fleet seat type` door, marked `[from beacons]` (the hold gate, the empty-box proof, the
     /// presence box): the one typer every fleetd pass shares.
     fn type_line(&self, seat: &str, line: &str) -> TypeAs;
+    /// One line into the seat's RUNNING turn, only into an input box proven empty (`fleetd_seats::duty::seat_type_in_turn`).
+    /// A side that binds none types nothing there.
+    fn type_in_turn(&self, seat: &str, _line: &str) -> TypeAs {
+        TypeAs::Refused(format!("nothing was sent to {seat}: no typer into a running turn is bound"))
+    }
     /// A setting as the front's catalog resolves it, read at each use (`seats.pane_busy_s`, `chat.wake_beaconless`).
     fn setting(&self, key: &str) -> Value;
 }
 
-/// What the waker holds between passes (gen3 `_panewake_seen` and `waker_for`'s cooldown maps): the newest owed stamp
-/// offered per seat, and when a line last went into each seat's pane on this process's monotonic clock.
 #[derive(Debug)]
 pub struct PaneHeld {
     seen: BTreeMap<String, f64>,
@@ -81,8 +73,6 @@ impl Default for PaneHeld {
     }
 }
 
-/// One re-arm nag (gen3 `wake.nag`'s keywords). `line` is what is typed when no row is offered: the nag, or the registry's
-/// reconcile where the census holds a registered waiter that is not the seat's wake path.
 pub struct NagAsk<'a> {
     pub reserve: &'a dyn Fn() -> Result<(), String>,
     pub typed: &'a dyn Fn(),
@@ -90,6 +80,8 @@ pub struct NagAsk<'a> {
     pub room: Option<&'a str>,
     pub line: String,
     pub still_owed: &'a dyn Fn() -> bool,
+    /// The line may go into the seat's running turn ([`Beacons::in_turn_line`]).
+    pub in_turn: bool,
 }
 
 /// One `put`: who, what, and what is recorded once it lands.
@@ -102,6 +94,7 @@ struct Put<'a> {
     what: &'a str,
     beaconless: bool,
     respect_attention: bool,
+    in_turn: bool,
 }
 
 fn row_of(offer: &Offer) -> Row {
@@ -120,7 +113,6 @@ fn now_epoch() -> f64 {
     fleetd_infra::time::UtcTimestamp::now().map_or(0.0, fleetd_infra::time::UtcTimestamp::as_unix_f64)
 }
 
-/// gen3 `alarm_line`.
 pub fn alarm_line(seat: &str, att: &Value, now: f64, recipes: &[String], seats: Option<&dyn SeatSide>) -> String {
     let reference = num(att.get("covered")).filter(|v| *v != 0.0).or_else(|| num(att.get("seen")));
     let how_long = reference.map_or_else(|| "never seen answering".to_owned(), |r| format!("unreachable for {}", age(now - r)));
@@ -133,8 +125,6 @@ pub fn alarm_line(seat: &str, att: &Value, now: f64, recipes: &[String], seats: 
     }
 }
 
-/// gen3 `edge_body`: the #seats row for one batch of reachability edges. A batch with no alarm leads with the FYI lead and
-/// wakes nobody; one alarm line keeps it a wake, addressed to the seats' project leads.
 pub fn edge_body(fresh: &[Transition], rep: &Map<String, Value>, now: f64, leads: &[String], recipes: &[String], seats: Option<&dyn SeatSide>) -> String {
     let (mut lines, mut alarm) = (Vec::new(), false);
     for (seat, att, prior) in fresh {
@@ -162,16 +152,12 @@ pub fn edge_body(fresh: &[Transition], rep: &Map<String, Value>, now: f64, leads
             if alarm { "" } else { crate::address::FYI_LEAD }, lines.join("\n"), summary(rep))
 }
 
-/// gen3 `judged_waits`: the waits a census row judged no wake path, [(pid, start time)]: its ghosts and the registered,
-/// running waiters that cannot wake.
 pub fn judged_waits(row: &Value) -> Vec<(u64, u64)> {
     ["ghosts", "nonwaking"].iter().flat_map(|k| row.get(*k).and_then(Value::as_array).cloned().unwrap_or_default())
         .filter_map(|item| Some((item.get("pid")?.as_u64()?, item.get("starttime")?.as_u64()?)))
         .collect()
 }
 
-/// gen3 chatread/beacons.py `reconcile_line`: where the registry and the wake path disagree, the keyed stop then a fresh arm,
-/// the seat's own (`arm`, fleetd-seats `Arm::said`).
 pub fn reconcile_line(seat: &str, waiters: &[(u64, u64)], arm: &str) -> String {
     let stops = if waiters.is_empty() {
         format!("`fleet chat wait --down --seat {seat}`")
@@ -181,7 +167,6 @@ pub fn reconcile_line(seat: &str, waiters: &[(u64, u64)], arm: &str) -> String {
     format!("a waiter of this seat is registered and running but is not waking you: run {stops}, then arm {arm}")
 }
 
-/// gen3 `_pane_offer`: (the offered row, its room or None for a DM), or None when the newest owed row names no read.
 fn pane_offer(evidence: &Value) -> Option<(Offer, Option<String>)> {
     let row = evidence.get("newest_row").filter(|r| r.is_object())?;
     let id = row.get("id").and_then(Value::as_str).filter(|s| !s.is_empty())?.to_owned();
@@ -300,7 +285,6 @@ impl Parts {
     }
 }
 
-/// What one attended pass did (gen3 `post`'s (rep, reg, sent)), and what each part of it cost.
 pub struct Posted {
     pub rep: Map<String, Value>,
     pub attended: Attended,
@@ -309,8 +293,6 @@ pub struct Posted {
 }
 
 impl Posted {
-    /// Why the pass itself failed (gen3 `Pass.fire`'s held reason): the roster write, an owed edge or cardinality alarm
-    /// whose chat post failed. None when it ran; a fault the census found is a reading, not a failure.
     pub fn failure(&self) -> Option<String> {
         let said = |k: &str| self.sent.get(k).and_then(Value::as_str).map(str::to_owned);
         self.attended.error.clone().or_else(|| said("error")).or_else(|| said("cardinality_error"))
@@ -339,8 +321,6 @@ fn write_doc(path: &Path, doc: &Value) -> Result<(), String> {
     crate::store::atomic_write(path, &bytes).map_err(|e| e.to_string())
 }
 
-/// Gen3 `Beacons._former_sessions` (`fleetd/seats/beacons.py:889`): every non-empty recent session on `row["sessions"]`
-/// that is not the seat's currently bound `bound` session.
 pub(crate) fn former_sessions(row: &Map<String, Value>, bound: &str) -> BTreeSet<String> {
     if bound.is_empty() {
         return BTreeSet::new();
@@ -356,9 +336,6 @@ pub(crate) fn former_sessions(row: &Map<String, Value>, bound: &str) -> BTreeSet
 }
 
 impl Beacons {
-    /// Stand down every parked beacon whose owning session moved on (gen3 `fleetd/seats/beacons.py:857` `Beacons.reap`,
-    /// task/330). Reads the roster checked: an unreadable roster or an unbound row proves no former session stale and
-    /// reaps nothing. -> sorted `(seat, kind, pid)` reaped.
     pub(crate) fn reap(&self) -> Vec<(String, Option<String>, u64)> {
         let Some(plane) = self.plane.as_deref() else {
             return Vec::new();
@@ -382,12 +359,10 @@ impl Beacons {
         reaped.sort();
         reaped
     }
-    /// The seat's pane-wake ledger (gen3 panewake `_ledger_path`), the one the census's `pane_reach` reads.
     fn ledger_path(&self, seat: &str) -> PathBuf {
         self.store.chat_dir.join("state").join("panewake").join(format!("{}.json", crate::store::slug(seat)))
     }
 
-    /// gen3 `_typed_rows`: lenient, a lost ledger types a row again (the direction that reaches the seat).
     fn ledger_of(&self, seat: &str) -> Ledger {
         Ledger::lenient(match fleetd_infra::fs::read_regular(&self.ledger_path(seat)) {
             Ok(bytes) => Ok(Some(bytes)),
@@ -396,7 +371,6 @@ impl Beacons {
         })
     }
 
-    /// gen3 `_record_typed`.
     fn record_typed(&self, seat: &str, row_id: &str) {
         let mut ledger = self.ledger_of(seat);
         ledger.record(row_id, json!(now_epoch()));
@@ -407,8 +381,6 @@ impl Beacons {
         }
     }
 
-    /// gen3 panewake `put`: one line, once per row, off the pane's cooldown (`seats.pane_busy_s`) and, for a line that
-    /// names the inbox, off the inbox-attention window (`chat.wake_beaconless_window_s`), through the one typer.
     fn put(&self, side: &dyn PaneSide, p: &Put<'_>) -> Status {
         let mut held = self.pane.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let at = held.origin.elapsed().as_secs_f64();
@@ -436,7 +408,7 @@ impl Beacons {
         }
         // The door marks the line `[from beacons]`, so the nag's own `[fleet]` mark would say the source twice.
         let line = p.line.strip_prefix("[fleet] ").unwrap_or(p.line);
-        match side.type_line(p.seat, line) {
+        match if p.in_turn { side.type_in_turn(p.seat, line) } else { side.type_line(p.seat, line) } {
             TypeAs::Sent(_) => {}
             TypeAs::Held(why) => return Some(("held-seat", why)),
             TypeAs::Refused(why) if why.contains(fleetd_seats::duty::HOLDS_TEXT) || why.contains("present") => return Some(("held", why)),
@@ -447,8 +419,6 @@ impl Beacons {
         if p.beaconless {
             held.last_attention.insert(p.seat.to_owned(), at);
         }
-        // Recorded under the waker's lock, as gen3's `landed()` was: the post door and the beacon pass share this waker,
-        // and a row typed by one must read "already" to the other however close the two run.
         if let Some(rid) = p.row_id {
             self.record_typed(p.seat, rid);
         }
@@ -459,56 +429,60 @@ impl Beacons {
         Some(("sent", format!("typed {} into {}'s pane: {line}", p.what, p.seat)))
     }
 
-    /// gen3 `waker_for`'s callable: the newest owed row's read typed into the seat's idle pane, once per row. The post
-    /// door types a pane addressee's row through this same waker (postop.rs `pane_wake_note`, gen3 posttime.py).
     pub(crate) fn wake(&self, side: &dyn PaneSide, seat: &str, row: &Offer, room: Option<&str>) -> Status {
         let record = side.record(seat)?;
         let rearm = !self.seats.hookless(&record);
         let arm = rearm.then(|| own_arm(&self.settings, &record, seat).said());
         let line = wake_line(seat, Some(&row_of(row)), room, arm.as_deref(), true)?;
-        if rearm && !side.setting("chat.wake_beaconless").as_bool().unwrap_or(false) {
+        if rearm && !side.setting("chat.wake_beaconless").as_bool().unwrap_or(true) {
             return Some(("skipped", "wake disabled by chat.wake_beaconless".to_owned()));
         }
         if let Some(why) = side.mid_turn(seat, &record) {
             return Some(("busy", why));
         }
-        self.put(side, &Put { seat, line: &line, row_id: Some(&row.id), reserve: None, typed: None, what: "one read line", beaconless: rearm, respect_attention: false })
+        self.put(side, &Put { seat, line: &line, row_id: Some(&row.id), reserve: None, typed: None, what: "one read line", beaconless: rearm, respect_attention: false, in_turn: false })
     }
 
-    /// gen3 `wake.nag`: the re-arm nag (or the owed row's read, carrying the re-arm) typed into any harness's idle pane.
     fn nag(&self, side: &dyn PaneSide, seat: &str, ask: &NagAsk<'_>) -> Status {
         let record = side.record(seat)?;
         if self.seats.hookless(&record) {
-            // A seat only its pane wakes has no wait to arm (ruling 11-25): it is typed its rows' reads, never this.
+            // A seat only its pane wakes has no wait to arm: it is typed its rows' reads, never this.
             return Some(("skipped", "only its pane wakes it, so there is no wait to re-arm".to_owned()));
         }
         let arm = own_arm(&self.settings, &record, seat).said();
         let from_row = ask.row.and_then(|row| wake_line(seat, Some(&row_of(row)), ask.room, Some(&arm), !row.dm).map(|l| (l, Some(row.id.as_str()))));
         let (line, row_id) = from_row.unwrap_or_else(|| (ask.line.clone(), None));
-        if let Some(why) = side.mid_turn(seat, &record) {
+        if let Some(why) = (!ask.in_turn).then(|| side.mid_turn(seat, &record)).flatten() {
             return Some(("busy", why));
         }
         if !(ask.still_owed)() {
             return Some(("skipped", "its beacon is live again".to_owned()));
         }
-        self.put(side, &Put { seat, line: &line, row_id, reserve: Some(ask.reserve), typed: Some(ask.typed), what: "the re-arm nag", beaconless: false, respect_attention: true })
+        self.put(side, &Put { seat, line: &line, row_id, reserve: Some(ask.reserve), typed: Some(ask.typed), what: "the re-arm nag", beaconless: false, respect_attention: true, in_turn: ask.in_turn })
+    }
+
+    /// The re-arm for a seat whose turn is still open `beacons.rearm_grace_s` after it was first read BUSY, or None: its own
+    /// arm must be a follower, the class whose program takes a typed line between two calls. It names the whole tool call,
+    /// because a seat told the command alone ran it in a shell that ended seconds later.
+    fn in_turn_line(&self, verdict: &str, since: Option<f64>, arm: &fleetd_seats::wake::waiters::Arm, now: f64) -> Option<String> {
+        let long = since.is_some_and(|at| now - at >= self.settings.number("beacons.rearm_grace_s"));
+        (verdict == "BUSY" && arm.warm && long).then(|| {
+            format!("[fleet] no live beacon reaches you: with your next call arm it, as this tool call and not in a shell: {}. Then go on with your work", arm.call)
+        })
     }
 
     fn seen(&self, seat: &str) -> Option<f64> {
         self.pane.lock().unwrap_or_else(std::sync::PoisonError::into_inner).seen.get(seat).copied()
     }
-    /// gen3 `home.global_dir / ".state" / name` (fleetd/seats/beacons.py:46, :1034, :1118): the fleet global dir.
     fn state_file(&self, name: &str) -> PathBuf {
         self.store.fleet_global().join(".state").join(name)
     }
 
-    /// The room the pass posts in (gen3 `seatevents.room`, the seats catalog's, default `seats`).
     fn room(&self) -> String {
         self.settings.foreign("seatevents.room").and_then(|v| v.as_str().map(str::to_owned)).filter(|s| !s.is_empty()).unwrap_or_else(|| "seats".to_owned())
     }
 
-    /// One keyed machine row in the pass's room -> delivered. A key already holding a row with other words is an earlier
-    /// pass's row whose ack was lost: delivered (gen3 `post.Refused`).
+    /// One keyed machine row in the pass's room -> delivered.
     fn machine_post(&self, text: &str, key: &str) -> Result<bool, String> {
         let seed = crate::agreement::load_machine_seed(&self.store).map_err(|e| format!("the machine key does not read: {e}"))?;
         match crate::post::machine_row(&self.store, &self.room(), SENDER, text, seed.as_ref(), Some(key)) {
@@ -522,15 +496,11 @@ impl Beacons {
         self.seats.record(seat).get("project").and_then(Value::as_str).filter(|p| !p.is_empty()).map(str::to_owned)
     }
 
-    /// gen3 `_lead_for`: the project lead a row about `seat` could name (not the seat itself).
     fn lead_for(&self, seat: &str) -> Option<String> {
         let lead = self.seats.project_lead(&self.project_of(seat)?).ok().flatten()?;
         (lead != seat).then_some(lead)
     }
 
-    /// gen3 `_leads`: THE LEAD PAGING ORDER. Over the whole alarm set, sorted: a seat the row reports unreachable is never
-    /// mentioned, a covered or BUSY seat's lead is not woken, and a lead is named only for a seat unreachable for
-    /// `beacons.lead_after_samples` passes. An unread lead drops the mention, never the row.
     fn leads(&self, fresh: &[Transition], rep: &Map<String, Value>) -> Vec<String> {
         let rows: BTreeMap<String, &Value> = rep.get("seats").and_then(Value::as_array).into_iter().flatten().map(|r| (field(r, "seat").to_owned(), r)).collect();
         let carried: BTreeMap<&str, &Value> = fresh.iter().filter(|t| truthy(t.1.get("alarm"))).map(|t| (t.0.as_str(), &t.1)).collect();
@@ -554,7 +524,6 @@ impl Beacons {
         out
     }
 
-    /// gen3 `_post`: the batch's edges in one keyed row; a lead-due delivery is its own row.
     fn post_edges(&self, fresh: &[Transition], rep: &Map<String, Value>) -> bool {
         let text = edge_body(fresh, rep, now_epoch(), &self.leads(fresh, rep), &arm_recipes(&self.settings), Some(self.seats.as_ref()));
         let mut parts: Vec<Value> = fresh.iter().map(|(seat, att, _)| {
@@ -568,8 +537,6 @@ impl Beacons {
         self.machine_post(&text, &py_dumps(&Value::Array(parts))).unwrap_or(false)
     }
 
-    /// gen3 `_post_cardinality`: ONE ROW PER SEAT PER EPISODE; the episode id is minted before the post, so a retry finds the
-    /// row its first try wrote. -> posted or held, else nothing owed.
     fn post_cardinality(&self, rep: &Map<String, Value>) -> Result<bool, String> {
         let card = rep.get("cardinality").cloned().unwrap_or(Value::Null);
         let verdict = field(&card, "verdict");
@@ -626,8 +593,6 @@ impl Beacons {
         Ok(true)
     }
 
-    /// gen3 `record_stops`: a stopped-beacon record for every seat this pass PROVED has no live beacon; a seat with a live
-    /// beacon (or only a pane) has its record cleared. -> the seats recorded.
     fn record_stops(&self, rep: &Map<String, Value>) -> Vec<String> {
         let (global, now) = (&self.store.global_dir, now_epoch());
         let mut recorded = Vec::new();
@@ -656,8 +621,6 @@ impl Beacons {
         recorded
     }
 
-    /// gen3 `post_pane_unread`: one #seats row per (pane seat, overdue wake) whose answer cannot be read, addressed to the
-    /// seat's project lead; said once per wake. -> the seats told.
     fn post_pane_unread(&self, rep: &Map<String, Value>) -> Result<Vec<String>, String> {
         let path = self.state_file(PANE_UNREAD);
         let mut said = match read_doc(&path) {
@@ -694,7 +657,6 @@ impl Beacons {
         Ok(told)
     }
 
-    /// gen3 `armed`: a waiter of its own in the process census, or a wait parked on this fleetd. An unread census is no beacon.
     fn armed(&self, seat: &str) -> bool {
         if self.plane.as_ref().is_some_and(|p| p.parked(seat)) {
             return true;
@@ -703,7 +665,6 @@ impl Beacons {
         procs.waiters.iter().any(|(k, w)| k.eq_ignore_ascii_case(seat) && !w.is_empty())
     }
 
-    /// gen3 `_page_a2a_slo_lead`: the seat's project lead paged ONCE per overdue (seat, ask row).
     fn page_a2a_slo_lead(&self, seat: &str, rid: &str, room: Option<&str>, age_s: f64, now: f64) -> bool {
         let path = self.state_file(A2A_SLO);
         let mut said = match read_doc(&path) {
@@ -729,8 +690,6 @@ impl Beacons {
         write_doc(&path, &Value::Object(said)).is_ok()
     }
 
-    /// gen3 `_a2a_slo_step`: re-deliver an open ask at `beacons.a2a_redeliver_s` and page the lead once at
-    /// `beacons.a2a_page_lead_s`, for a non-resting seat. -> a line was typed.
     fn a2a_slo_step(&self, side: &dyn PaneSide, seat: &str, row: &Value, now: f64) -> bool {
         if field(row, "verdict") == "RESTING" || !self.seats.rest(seat, now).0.is_empty() {
             return false;
@@ -759,9 +718,9 @@ impl Beacons {
     }
 
     /// A seat only its pane wakes is offered the newest row its own inbox lists UNREAD (`Pending::newest_unread`, the
-    /// `fleet chat read --dm` reader) and not offered yet. The backlog census's owed rows (`owed_offer`) need the seat's
-    /// session bound, and a pane seat whose main files none (a Devin main) reads "session binding UNKNOWN" there once
-    /// its one-shot wait has exited (12-15 00:33Z: a room row naming such a seat was never typed into its pane).
+    /// `fleet chat read --dm` reader) and not offered yet. The backlog census's owed rows (`owed_offer`) need the
+    /// seat's session bound, and a pane seat whose main files none (a Devin main) reads "session binding UNKNOWN" there
+    /// once its one-shot wait has exited.
     fn inbox_offer(&self, seat: &str) -> Option<((Offer, Option<String>), f64)> {
         let (row, room, at) = crate::pending::Pending { store: &self.store, settings: &self.settings }.newest_unread(seat)?;
         if at <= self.seen(seat).unwrap_or(0.0) {
@@ -774,7 +733,6 @@ impl Beacons {
         })
     }
 
-    /// gen3 `_owed_offer`: the newest row the seat has not read and has not been offered, with its stamp.
     fn owed_offer(&self, seat: &str, row: &Value) -> Option<((Offer, Option<String>), f64)> {
         let newest = owed_stamps(row).into_iter().reduce(f64::max)?;
         if newest <= self.seen(seat).unwrap_or(0.0) {
@@ -783,10 +741,6 @@ impl Beacons {
         Some((pane_offer(row.get("undrained_evidence")?)?, newest))
     }
 
-    /// gen3 `rearm_pass`, THE BEACON KEEPER: every seat with a live agent and no live beacon is handed its way back. A seat only
-    /// its pane wakes is typed its newest unread row's read, once per row, and nothing else; a DEAF seat owing a row is typed
-    /// that row's read (carrying the re-arm); any other no-beacon seat is typed the re-arm nag, a repair attempt of its
-    /// attendance spell (due past `beacons.rearm_verify_s`, at most `beacons.rearm_typed_bound` a spell). -> the seats typed.
     fn rearm_pass(&self, side: &dyn PaneSide, rep: &Map<String, Value>, attendance: &Attendance, images: &BTreeMap<String, Value>) -> Vec<String> {
         let (now, mut typed) = (now_epoch(), Vec::new());
         for row in rep.get("seats").and_then(Value::as_array).into_iter().flatten() {
@@ -856,18 +810,22 @@ impl Beacons {
             // The census and the seat's wake path disagree only where the census PROVED waiters of the seat registered and
             // running and no wake path of its, on a DEAF seat: the nag is then the registry's reconcile, keyed to those waits.
             let registered = verdict == "DEAF" && (truthy(row.get("ghosts")) || truthy(row.get("nonwaking")));
-            let arm = own_arm(&self.settings, &side.record(seat).unwrap_or_default(), seat).said();
-            let line = if registered {
-                format!("[fleet] {}", reconcile_line(seat, &judged_waits(row), &arm))
-            } else {
-                nag_line(seat, false, false, &arm)
-            };
+            let arm = own_arm(&self.settings, &side.record(seat).unwrap_or_default(), seat);
+            let in_turn = self.in_turn_line(verdict, num(img.get("since")), &arm, now);
+            let into_turn = in_turn.is_some();
+            let line = in_turn.unwrap_or_else(|| {
+                if registered {
+                    format!("[fleet] {}", reconcile_line(seat, &judged_waits(row), &arm.said()))
+                } else {
+                    nag_line(seat, false, false, &arm.said())
+                }
+            });
             let still_owed = || !self.armed(seat);
-            let (row_offer, room) = match &offer {
+            let (row_offer, room) = match offer.as_ref().filter(|_| !into_turn) {
                 Some(((o, room), _)) => (Some(o), room.as_deref()),
                 None => (None, None),
             };
-            let ask = NagAsk { reserve: &reserve, typed: &landed, row: row_offer, room, line, still_owed: &still_owed };
+            let ask = NagAsk { reserve: &reserve, typed: &landed, row: row_offer, room, line, still_owed: &still_owed, in_turn: into_turn };
             if matches!(self.nag(side, seat, &ask).map(|s| s.0), Some("sent" | "queued")) {
                 typed.push(seat.to_owned());
             }
@@ -875,8 +833,6 @@ impl Beacons {
         typed
     }
 
-    /// gen3 `post`: one attended pass. `side` is fleetd's own clock's pane side; without one nothing is typed. -> what
-    /// it read, attended and sent.
     pub fn post(&self, selected: Option<&[String]>, side: Option<&dyn PaneSide>) -> Posted {
         let (mut sent, mut parts) = (Map::new(), Parts::default());
         let now = now_epoch();
@@ -936,7 +892,6 @@ impl Beacons {
         Posted { rep, attended, sent, parts }
     }
 
-    /// gen3 `serve`'s `--post` answer: exit 0 clean, 1 the census ran and found faults, 2 the pass itself failed.
     pub fn post_answer(&self, selected: Option<&[String]>, as_json: bool, side: Option<&dyn PaneSide>) -> CliAnswer {
         let posted = self.post(selected, side);
         let shown = if selected.is_some() { posted.rep.clone() } else { crate::beaconcensus::compact(&posted.rep) };
@@ -975,7 +930,6 @@ impl Beacons {
     }
 }
 
-/// Python's `json.dumps` spelling (", " and ": " separators) for a key gen3's own passes wrote under the same name.
 pub fn py_dumps(v: &Value) -> String {
     match v {
         Value::Array(items) => format!("[{}]", items.iter().map(py_dumps).collect::<Vec<_>>().join(", ")),

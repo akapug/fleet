@@ -1,41 +1,22 @@
-//! The start env gen3's \`_start_for\` composes and \`build_start\` (duty.rs) now carries from here, each piece a pure read of
-//! the record, the settings a start reads (shipped defaults under the host's file), fab's own settings, and the host
-//! files it names (fleet-rebuild 2b18709297 fleetd/seats/harnesses.py, workspace.py, fleetd/seatlsp.py,
-//! fabd/storage_roots.py). Nothing here writes: a \`--print\`, a recipe and a dry run call it as a start does.
-//!
-//! Measured 12-09 by scripts/seat-conformance (751 GAP cells over 45 seats): the start dropped the native family, the
-//! carry budgets and plugin folder, the LSP cap, the workspace placement, the host's \`seats.launch_unset\` words, the
-//! lead-only role marker, a codex seat's family model and a vendor seat's model label.
 
 use serde_json::{Map, Value};
 use std::collections::BTreeMap;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Component, Path, PathBuf};
 
-/// What must not ride from the launching shell into a seat: a session stamp marks the child a subprocess, and an inherited
-/// proxy triple aims a native seat at another vendor (harnesses.py:28 \`STRIPPED\`).
 pub const STRIPPED: [&str; 6] = ["CLAUDE_CODE_CHILD_SESSION", "CLAUDE_CODE_SESSION_ID", "CLAUDE_CODE_BRIDGE_SESSION_ID", "ANTHROPIC_BASE_URL", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_API_KEY"];
-/// A name whose mere presence is a leak: the follow account a followed launch was admitted for, and the retired integrator
-/// words (harnesses.py:35 \`SCRUBBED\`). Scrubbed in code, so no setting can forget one.
 pub const SCRUBBED: [&str; 4] = ["FLEET_FOLLOW_ACCOUNT", "FLEET_WORK_INTEGRATOR", "FAB_WORK_INTEGRATOR", "MELD_WORK_INTEGRATOR"];
 /// The ambient vendor keys, builders MCP keys, inherited profiles, room pins and leak surfaces a host unsets at every start.
 pub const LAUNCH_UNSET_KEY: &str = "seats.launch_unset";
-/// The seat role marker (harnesses.py:43 \`ROLE_ENV\`).
 pub const ROLE_ENV: &str = "FLEET_SEAT_ROLE";
-/// The plugin folders Claude Code loads (harnesses.py:41 \`PLUGIN_DIRS_ENV\`).
 pub const PLUGIN_DIRS_ENV: &str = "CLAUDE_CODE_PLUGIN_DIRS";
-/// The fleet-carry plugin's folder: a power-compaction seat loads it (harnesses.py:1267 \`CARRY_PLUGIN\`, gen3's own tree;
-/// gen5's release ships it at plugins/fleet-carry, scripts/stage-fleetd; the folder is a setting, empty loading none).
 pub const CARRY_PLUGIN_KEY: &str = "carry.plugin_dir";
 /// The release estate root (fleetd-seats duty/settings `release_roots` reads the same key) and its shipped default, so the
 /// carry plugin resolves from the release the install runs.
-const ESTATE_ROOT_KEY: &str = "release.gen5_follow.estate_root";
-const DEFAULT_ESTATE_ROOT: &str = "{global}/artifacts/fleet/gen5";
-/// The model a proxy seat's child agents run (harnesses.py:47 \`SUBAGENT_MODEL_ENV\`).
+const ESTATE_ROOT_KEY: &str = "release.follow.estate_root";
+const DEFAULT_ESTATE_ROOT: &str = "{global}/artifacts/fleet/runtime";
 pub const SUBAGENT_MODEL_ENV: &str = "CLAUDE_CODE_SUBAGENT_MODEL";
-/// The model id a vendor seat's join reads (harnesses.py:63 \`MODEL_LABEL\`).
 pub const MODEL_LABEL: &str = "FLEET_MODEL_ID";
-/// The LSP cap's fab setting, its env and its ledger's (fleetd/seatlsp.py \`KEY\`, \`ENV\`, \`LEDGER_ENV\`, \`LEDGER\`).
 pub const LSP_KEY: &str = "seat.lsp_memory_max_mb";
 pub const LSP_ENV: &str = "FLEET_LSP_MEMORY_MAX_MB";
 pub const LSP_LEDGER_ENV: &str = "FLEET_LSP_LEDGER";
@@ -47,8 +28,6 @@ fn words(settings: &Map<String, Value>, key: &str) -> Vec<String> {
     settings.get(key).and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_str).map(str::to_owned).collect()).unwrap_or_default()
 }
 
-/// The names every start unsets, in gen3's order (harnesses.py:1248 \`unset_names\` + :2019): STRIPPED, SCRUBBED, the host's
-/// \`seats.launch_unset\` words, then the record's own \`launch_unset\`. Only a valid env name is kept.
 pub fn unset_names(settings: &Map<String, Value>, record: &Map<String, Value>) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     let adopted = record.get("launch_unset").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str).map(str::to_owned);
@@ -58,10 +37,10 @@ pub fn unset_names(settings: &Map<String, Value>, record: &Map<String, Value>) -
     out
 }
 
-/// The window words (crate::recipe::WINDOW_NAMES) the seat's config home `settings.json` `env` sets to a positive integer,
-/// read once; a record with no config home, a missing or unreadable file, or a value that does not read sets none. The
-/// harness lays this env over its launch words (crate::autocompact child_window_env, measured 11-24), so a name it holds
-/// is the seat's window and `fleet seat window` reads it first.
+/// The window words (crate::recipe::WINDOW_NAMES) the seat's config home `settings.json` `env` sets to a positive
+/// integer, read once; a record with no config home, a missing or unreadable file, or a value that does not read
+/// sets none. The harness lays this env over its launch words, so a name it holds is the seat's window and `fleet
+/// seat window` reads it first.
 pub fn home_windows(record: &Map<String, Value>) -> BTreeMap<&'static str, i64> {
     let Some(home) = text(record.get("config_home")) else { return BTreeMap::new() };
     let Ok(Some(bytes)) = crate::wake::read::read_regular(&Path::new(home).join("settings.json")) else { return BTreeMap::new() };
@@ -71,11 +50,6 @@ pub fn home_windows(record: &Map<String, Value>) -> BTreeMap<&'static str, i64> 
         .collect()
 }
 
-/// Shed from `adopted` (crate::recipe::adopted_env) each window word the seat's config home sets, and name what went, for
-/// the launch's unset list: the home is the one carrier of that window, so a stale gen 1 word (12-14: start=400000
-/// home=500000, scripts/seat-conformance "window carriers agree" SPLIT) neither rides nor leaks in from the launching
-/// shell. Only an adopted word goes: a `seat.env` word and a `compaction.seat_windows` window are laid on after this.
-/// gen3 passed it through (ledger/divergences.jsonl start-sheds-an-adopted-window-word-the-home-sets).
 pub fn shed_home_windows(record: &Map<String, Value>, adopted: &mut BTreeMap<String, String>) -> Vec<String> {
     if !crate::recipe::WINDOW_NAMES.iter().any(|n| adopted.contains_key(*n)) { return Vec::new(); }
     let home = home_windows(record);
@@ -86,14 +60,10 @@ pub fn shed_home_windows(record: &Map<String, Value>, adopted: &mut BTreeMap<Str
     shed
 }
 
-/// The role marker a start stamps, or None when it must be unset (harnesses.py:1355 \`_role\`): only a recorded lead reads
-/// lead, so a worker spawned from a lead's pane never inherits the marker.
 pub fn role(record: &Map<String, Value>) -> Option<&'static str> {
     record.get("role").and_then(Value::as_str).filter(|r| r.trim().eq_ignore_ascii_case("lead")).map(|_| "lead")
 }
 
-/// The family names a per-family setting word may match, most specific first (gen3 proxyconfig.py \`families\`): the adopted
-/// FLEET_MODEL_FAMILY, the record's \`family\`, then its folder's old \`spawn.json\` family.
 pub fn families(record: &Map<String, Value>) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     let adopted = record.get("launch_env").and_then(|e| e.get(crate::recipe::FAMILY_ENV)).and_then(Value::as_str);
@@ -106,10 +76,6 @@ pub fn families(record: &Map<String, Value>) -> Vec<String> {
     out
 }
 
-/// The model fleet chooses for a proxy seat's family: the \`<model>\` of the \`proxy.config_oauth\` word
-/// (\`<family>:<channel>:<model>[:<compaction model>]\`) naming one of its families, else None (harnesses.py:1642
-/// \`family_model\` over proxyconfig.py \`_oauth\`). One word moves the launch model, the child agents' model and the proxy's
-/// alias rows together, so a seat whose adopted line spelled an old model never wakes on it.
 pub fn family_model(record: &Map<String, Value>, settings: &Map<String, Value>) -> Option<String> { family_model_in(record, &words(settings, OAUTH_KEY)) }
 
 /// The OAuth proxy families' words [`family_model`] reads.
@@ -125,7 +91,6 @@ pub fn family_model_in(record: &Map<String, Value>, oauth: &[String]) -> Option<
     })
 }
 
-/// \`~/\` read as this user's home, as gen3's \`os.path.expanduser\`.
 fn expand(path: &str) -> String {
     match path.strip_prefix("~/") {
         Some(rest) => std::env::var("HOME").map_or_else(|_| path.to_owned(), |h| format!("{}/{rest}", h.trim_end_matches('/'))),
@@ -134,7 +99,6 @@ fn expand(path: &str) -> String {
     }
 }
 
-/// What a start does with CLAUDE_CODE_PLUGIN_DIRS (harnesses.py:1318 \`_plugin_dirs\`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PluginDirs {
     /// Set the list: in the env when the launching shell is known, else ahead of the pane shell's own list.
@@ -145,19 +109,20 @@ pub enum PluginDirs {
     Leave,
 }
 
-/// The fleet-carry plugin folder a launch loads: `carry.plugin_dir` when it names one, else the plugin the running
-/// release's own estate ships (`<estate>/live/plugins/fleet-carry`, the estate the release tree's grandparent —
-/// `live` names the serving release on the hub's `artifacts/fleet/gen5` and a stranger's
-/// `~/.fleet/_global/artifacts/fleet/runtime` install alike), else the plugin the settings' estate root
-/// (`release.gen5_follow.estate_root`, shipped default `{global}/artifacts/fleet/gen5`, a dev checkout's or test's
-/// layout) ships. A new install turns carry on with one setting instead of a hand-typed path (owner 12-16), and a
-/// stranger's install resolves it without naming our estate. Empty when none resolves, and the launch then loads
-/// nothing rather than a guessed path: a folder only loads when it holds `.claude-plugin/plugin.json` (see
-/// [`plugin_dirs`]).
 pub fn carry_folder(global: &std::path::Path, settings: &Map<String, Value>) -> String {
+    carry_folder_with_release(global, settings, crate::identity::running_release_root().as_deref())
+}
+
+/// [`carry_folder`] with the running release root handed in explicitly so callers and tests can
+/// resolve a stranger install without mutating process-wide `FLEET_RELEASE_ROOT`.
+pub fn carry_folder_with_release(
+    global: &std::path::Path,
+    settings: &Map<String, Value>,
+    release: Option<&Path>,
+) -> String {
     let named = plugin_folder(settings, CARRY_PLUGIN_KEY);
     if !named.is_empty() { return named; }
-    if let Some(installed) = running_release_carry_folder() { return installed; }
+    if let Some(installed) = running_release_carry_folder_at(release) { return installed; }
     let raw = text(settings.get(ESTATE_ROOT_KEY)).unwrap_or(DEFAULT_ESTATE_ROOT);
     let root = raw.replace("{global}", &global.to_string_lossy());
     let root = expand(&root);
@@ -166,16 +131,11 @@ pub fn carry_folder(global: &std::path::Path, settings: &Map<String, Value>) -> 
     if std::path::Path::new(&shipped).join(".claude-plugin/plugin.json").is_file() { shipped } else { String::new() }
 }
 
-/// The carry plugin the running release's own estate ships: `<estate>/live/plugins/fleet-carry`, the estate the
-/// release tree's grandparent (`<estate>/releases/<sha>`), `live` naming the serving release in both the hub's and a
-/// stranger's install layout — so a release flip's old front still answers for the release now serving. None outside
-/// an installed layout, or when the folder holds no `.claude-plugin/plugin.json`.
-fn running_release_carry_folder() -> Option<String> {
-    running_release_carry_folder_at(crate::identity::running_release_root().as_deref())
-}
-
-/// [`running_release_carry_folder`] with the release root handed in, so a test names a stranger estate without
-/// mutating this process's environment.
+/// [`carry_folder_with_release`]'s running-release leg: `<estate>/live/plugins/fleet-carry`, the
+/// estate the release tree's grandparent (`<estate>/releases/<sha>`), `live` naming the serving
+/// release in both the hub's and a stranger's install layout — so a release flip's old front still
+/// answers for the release now serving. None outside an installed layout, or when the folder holds
+/// no `.claude-plugin/plugin.json`.
 fn running_release_carry_folder_at(release: Option<&Path>) -> Option<String> {
     let release = release?;
     let estate = release.parent()?.parent()?;
@@ -196,36 +156,54 @@ fn plugin_folder(settings: &Map<String, Value>, key: &str) -> String {
 pub fn plugin_dirs(seat: &str, global: &std::path::Path, settings: &Map<String, Value>, carries: bool, inherited: Option<&str>) -> PluginDirs {
     let cv = plugin_folder(settings, "precompute.cv_plugin");
     let carry = carry_folder(global, settings);
-    let named = !cv.is_empty() && words(settings, "precompute.cv_seats").iter().any(|s| s == seat);
     let ours: Vec<&str> = [cv.as_str(), carry.as_str()].into_iter().filter(|f| !f.is_empty()).collect();
-    let loads: Vec<&str> = [(cv.as_str(), named), (carry.as_str(), carries)].into_iter()
-        .filter(|(folder, wanted)| *wanted && !folder.is_empty() && Path::new(folder).join(".claude-plugin/plugin.json").is_file())
-        .map(|(folder, _)| folder).collect();
+    let loads = decided_loads(seat, global, settings, carries);
     let Some(inherited) = inherited else { return if loads.is_empty() { PluginDirs::Leave } else { PluginDirs::Set(loads.join(":")) }; };
     let mut dirs: Vec<&str> = inherited.split(':').filter(|d| !d.is_empty() && !ours.contains(d)).collect();
-    dirs.extend(loads);
+    dirs.extend(loads.iter().map(String::as_str));
     if dirs.is_empty() { PluginDirs::Unset } else { PluginDirs::Set(dirs.join(":")) }
 }
 
-/// Gen3 harnesses.py:1735: the selected Set list must contain the configured carry folder.
-pub fn carry_selected(selection: &PluginDirs, settings: &Map<String, Value>) -> bool {
-    let PluginDirs::Set(dirs) = selection else { return false; };
-    carry_in_dirs(dirs, settings)
+/// The folders \`plugin_dirs\` decides and this seat loads: one resolver, so the start path can merge a saved list with
+/// exactly what the start computed rather than recomputing it a second way. \`global\` feeds the same carry-folder
+/// resolution the start used (a named \`carry.plugin_dir\`, else the release estate's shipped plugin).
+pub fn decided_loads(seat: &str, global: &std::path::Path, settings: &Map<String, Value>, carries: bool) -> Vec<String> {
+    let cv = plugin_folder(settings, "precompute.cv_plugin");
+    let carry = carry_folder(global, settings);
+    let named = !cv.is_empty() && words(settings, "precompute.cv_seats").iter().any(|s| s == seat);
+    [(cv, named), (carry, carries)].into_iter()
+        .filter(|(folder, wanted)| *wanted && !folder.is_empty() && Path::new(folder).join(".claude-plugin/plugin.json").is_file())
+        .map(|(folder, _)| folder)
+        .collect()
 }
 
-/// Exact membership in a colon-separated plugin list, not a path prefix.
-pub fn carry_in_dirs(dirs: &str, settings: &Map<String, Value>) -> bool {
-    let carry = plugin_folder(settings, CARRY_PLUGIN_KEY);
+/// A \`CLAUDE_CODE_PLUGIN_DIRS\` the seat record saved rides over the list the start computed (it is not a refused name,
+/// recipe::SEAT_ENV_REFUSED), so a stale saved list used to REPLACE the folders this start decided: the seat carried
+/// \`FLEET_CARRY_DIR\` and the function hooks while no plugin folder loaded. Keep both lists — \`ours\` first, then the saved
+/// folders \`ours\` does not already name, each listed once.
+pub fn merge_saved_plugin_dirs(ours: &[String], saved: &str) -> String {
+    let mut dirs: Vec<&str> = ours.iter().map(String::as_str).collect();
+    for folder in saved.split(':') {
+        if !folder.is_empty() && !dirs.contains(&folder) { dirs.push(folder); }
+    }
+    dirs.join(":")
+}
+
+pub fn carry_selected(selection: &PluginDirs, global: &std::path::Path, settings: &Map<String, Value>) -> bool {
+    let PluginDirs::Set(dirs) = selection else { return false; };
+    carry_in_dirs(dirs, global, settings)
+}
+
+/// Exact membership in a colon-separated plugin list, not a path prefix. The carry folder resolves through
+/// [`carry_folder`] (named setting, else the shipped fallback), so a seat loading the shipped plugin counts.
+pub fn carry_in_dirs(dirs: &str, global: &std::path::Path, settings: &Map<String, Value>) -> bool {
+    let carry = carry_folder(global, settings);
     !carry.is_empty() && dirs.split(':').any(|dir| dir == carry)
 }
 
 /// A seat name as a slice component (seatlsp.py \`_seat_word\`).
 fn seat_word(seat: &str) -> String { seat.chars().map(|c| if c.is_ascii_alphanumeric() || c == '_' { c } else { '_' }).collect() }
 
-/// (MiB, why) of the seat's own ceiling, read live: \`agents-<seat>.slice/memory.max\` under agents.slice, found from this
-/// process's unified cgroup line as gen3's \`slicelimits.fleet_slice\` finds it (agents.slice on the path, else beside the
-/// user manager). None when it does not read or reads \`max\`. gen3's derived fallback (a quarter of agents.slice's derived
-/// MemoryHigh) is not ported: with no live ceiling the cap is applied unjudged, as gen3 applies it when both fail.
 fn live_ceiling_mb(seat: &str, proc_root: &Path, cgroup_root: &Path) -> (Option<u64>, String) {
     let raw = match fleetd_infra::fs::read_no_follow(&proc_root.join("self/cgroup"), 1 << 20, false) {
         Ok((bytes, _)) => String::from_utf8_lossy(&bytes).into_owned(),
@@ -250,10 +228,6 @@ fn live_ceiling_mb(seat: &str, proc_root: &Path, cgroup_root: &Path) -> (Option<
     }
 }
 
-/// {FLEET_LSP_MEMORY_MAX_MB, FLEET_LSP_LEDGER} for the seat's language servers, from fab's \`seat.lsp_memory_max_mb\`
-/// (\`lsp_mb\`, None when fab's catalog ships no such key: nothing to apply), or Err refusing the start by name: a cap that is
-/// not a positive whole number, or one above the seat's own live ceiling, which the seat's line already binds and so would
-/// bind nothing (fleetd/seatlsp.py \`cap\`, harnesses.py:1426 \`_lsp_cap\`). The shim records the applied value at launch.
 pub fn lsp_env(seat: &str, global_dir: &Path, lsp_mb: Option<&Value>, proc_root: &Path, cgroup_root: &Path) -> Result<BTreeMap<String, String>, String> {
     let Some(value) = lsp_mb else { return Ok(BTreeMap::new()) };
     let mb = value.as_u64().filter(|n| *n > 0 && !value.is_boolean())
@@ -266,15 +240,13 @@ pub fn lsp_env(seat: &str, global_dir: &Path, lsp_mb: Option<&Value>, proc_root:
     Ok(BTreeMap::from([(LSP_ENV.to_owned(), mb.to_string()), (LSP_LEDGER_ENV.to_owned(), global_dir.join(".state").join(LSP_LEDGER).to_string_lossy().into_owned())]))
 }
 
-// -- where a seat's scratch, caches and TMPDIR go (gen3 fleetd/seats/workspace.py over fabd/storage_roots.py) ----------
 
-/// (setting suffix, the env names it fills) in gen 1's order (workspace.py \`DESTINATIONS\`).
-const DESTINATIONS: [(&str, &[&str]); 5] = [
-    ("npm_cache", &["npm_config_cache"]),
-    ("pnpm_store", &["npm_config_store_dir", "pnpm_config_store_dir"]),
-    ("fab_cache", &["FAB_CACHE_DIR", "MELD_CACHE_DIR"]),
-    ("fab_scratch", &["FAB_SCRATCH_DIR", "MELD_SCRATCH_DIR"]),
-    ("tmpdir", &["TMPDIR"]),
+const DESTINATIONS: [(&str, &str, &[&str]); 5] = [
+    ("npm_cache", "launch.workspace_npm_cache", &["npm_config_cache"]),
+    ("pnpm_store", "launch.workspace_pnpm_store", &["npm_config_store_dir", "pnpm_config_store_dir"]),
+    ("fab_cache", "launch.workspace_fab_cache", &["FAB_CACHE_DIR", "MELD_CACHE_DIR"]),
+    ("fab_scratch", "launch.workspace_fab_scratch", &["FAB_SCRATCH_DIR", "MELD_SCRATCH_DIR"]),
+    ("tmpdir", "launch.workspace_tmpdir", &["TMPDIR"]),
 ];
 /// Setting-backed selection within the non-secret inputs the in-place workspace factory actually consumes.
 pub const CALLER_ENV_KEY: &str = "launch.caller_env";
@@ -294,7 +266,7 @@ fn destination_matches(aliases: &[&str], name: &str) -> bool {
 
 fn factory_input(name: &str) -> Option<&'static str> {
     FACTORY_INPUTS.iter().copied().find(|canonical| *canonical == name)
-        .or_else(|| DESTINATIONS.iter().flat_map(|(_, aliases)| aliases.iter().copied())
+        .or_else(|| DESTINATIONS.iter().flat_map(|(_, _, aliases)| aliases.iter().copied())
             .find(|canonical| destination_matches(&[canonical], name)))
 }
 
@@ -450,8 +422,6 @@ fn writable_dir(path: &str, uid: u32) -> bool {
     std::fs::metadata(path).is_ok_and(|m| m.is_dir() && if m.uid() == uid { m.mode() & 0o300 == 0o300 } else { m.mode() & 0o003 == 0o003 || m.mode() & 0o030 == 0o030 })
 }
 
-/// {name: dir} for the TMP names \`base\` leaves unset (workspace.py \`work_tmp\`, gen 1's work-tmp stanza): FLEET_WORK_TMP,
-/// else the workspace TMPDIR leaf when \`launch.workspace_enabled\`, else \`ram.work_tmp\`, when it is a writable directory.
 fn work_tmp(base: &BTreeMap<String, String>, r: &Reads<'_>, uid: u32) -> BTreeMap<String, String> {
     let set = |k: &str| base.get(k).is_some_and(|v| !v.is_empty());
     if TMP_NAMES.iter().all(|k| set(k)) { return BTreeMap::new(); }
@@ -478,12 +448,12 @@ fn placement(base: &BTreeMap<String, String>, r: &Reads<'_>, host: &Host<'_>) ->
         if base.get(key).is_some_and(|v| realpath(v) != realpath(&root)) { return Err(format!("workspace root conflicts with {key}")); }
     }
     let mut paths: Vec<String> = Vec::new();
-    for (name, aliases) in DESTINATIONS {
+    for (name, setting_key, aliases) in DESTINATIONS {
         let keys: Vec<&String> = base.keys().filter(|k| destination_matches(aliases, k)).collect();
         // Conflicting explicit aliases stay byte for byte; Fab's canonical alias wins, else the last one named.
         let pick = aliases.iter().find(|a| keys.iter().any(|k| k.as_str() == **a)).map(|a| base[*a].clone())
             .or_else(|| keys.last().map(|k| base[*k].clone()));
-        let mut selected = pick.unwrap_or_else(|| template(&fleet_text(r, &format!("launch.workspace_{name}")).unwrap_or_default(), &root, uid));
+        let mut selected = pick.unwrap_or_else(|| template(&fleet_text(r, setting_key).unwrap_or_default(), &root, uid));
         if name == "tmpdir" && keys.is_empty() {
             let pin = base.get("FAB_SCRATCH_TMPDIR").or_else(|| base.get("MELD_SCRATCH_TMPDIR")).cloned().unwrap_or_default();
             if OFF_WORDS.contains(&pin.to_lowercase().as_str()) && !pin.is_empty() { return Err("workspace launch needs explicit TMPDIR when Fab TMPDIR routing is off".into()); }
@@ -543,8 +513,6 @@ fn placement(base: &BTreeMap<String, String>, r: &Reads<'_>, host: &Host<'_>) ->
     Ok(env.into_iter().filter(|(k, v)| base.get(k) != Some(v)).collect())
 }
 
-/// {name: value} a claude start adds over \`base\` (the launching env with the seat's own on top): the work-tmp stanza first,
-/// then the workspace over it, gen 1's order (workspace.py \`environment\`); Err refuses the start, fail-closed.
 pub fn workspace_env(base: &BTreeMap<String, String>, r: &Reads<'_>, host: &Host<'_>) -> Result<BTreeMap<String, String>, String> {
     let mut added = work_tmp(base, r, host.uid);
     let mut over = base.clone();
@@ -575,7 +543,7 @@ mod tests {
     use serde_json::json;
 
     fn tmp(tag: &str) -> PathBuf {
-        let d = std::env::temp_dir().join(format!("gen5-startenv-unit-{tag}-{}", std::process::id()));
+        let d = std::env::temp_dir().join(format!("current-startenv-unit-{tag}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(&d).unwrap();
         // The placement refuses a root that redirects, so the test's own root is spelled resolved.
@@ -626,14 +594,61 @@ mod tests {
         assert!(workspace_env(&base, &Reads { fleet: &fleet, fab: &fab_ok }, &host).is_err(), "a caller's root-filesystem cache must refuse");
     }
 
-    /// 0.1.1 (owner 12-16: a stranger is not turned away): with carry.plugin_dir empty, the folder resolves from the
-    /// install's own release, so a new install turns carry on with one setting rather than a hand-typed path. A named
-    /// folder still wins, and a tree with no plugin on disk resolves nothing.
+    #[test]
+    fn custom_workspace_destination_settings_steer_env_and_refuse_off_mount() {
+        let t = tmp("place-custom");
+        let root = t.join("work");
+        let outside = t.join("outside-cache");
+        let uid = fleetd_infra::peer::effective_uid();
+        for d in ["custom/npm", "custom/pnpm", "custom/fab-cache", "custom/fab-scratch", "custom/tmp", "archive"] {
+            std::fs::create_dir_all(root.join(uid.to_string()).join(d)).unwrap();
+        }
+        std::fs::create_dir_all(&outside).unwrap();
+        let dev = std::fs::metadata(&root).unwrap().dev();
+        let (major, minor) = (((dev >> 32) & 0xffff_f000) | ((dev >> 8) & 0xfff), ((dev >> 12) & 0xffff_ff00) | (dev & 0xff));
+        let source = t.join("sdz2");
+        std::fs::write(&source, "").unwrap();
+        let by_uuid = t.join("by-uuid");
+        std::fs::create_dir_all(&by_uuid).unwrap();
+        std::os::unix::fs::symlink(&source, by_uuid.join("U-CUSTOM")).unwrap();
+        let mountinfo = t.join("mountinfo");
+        std::fs::write(&mountinfo, format!("1 0 {major}:{minor} / / rw - ext4 {} rw\n", source.display())).unwrap();
+        let root_s = root.to_string_lossy().into_owned();
+        let fleet = json!({
+            "launch.workspace_enabled": true,
+            "launch.workspace_root": root_s,
+            "launch.workspace_npm_cache": "{workspace}/{uid}/custom/npm",
+            "launch.workspace_pnpm_store": "{workspace}/{uid}/custom/pnpm",
+            "launch.workspace_fab_cache": "{workspace}/{uid}/custom/fab-cache",
+            "launch.workspace_fab_scratch": "{workspace}/{uid}/custom/fab-scratch",
+            "launch.workspace_tmpdir": "{workspace}/{uid}/custom/tmp"
+        }).as_object().unwrap().clone();
+        let fab = |k: &str| match k {
+            "storage.work_mount_uuid" => Some(json!("U-CUSTOM")),
+            "storage.work_archive_template" => Some(json!("{workspace}/{uid}/archive")),
+            _ => None,
+        };
+        let host = Host { mountinfo: &mountinfo, by_uuid: &by_uuid, uid };
+        let added = workspace_env(&BTreeMap::new(), &Reads { fleet: &fleet, fab: &fab }, &host).expect("custom subpaths under workspace root");
+        let want = |leaf: &str| format!("{root_s}/{uid}/{leaf}");
+        assert_eq!(added.get("npm_config_cache"), Some(&want("custom/npm")));
+        assert_eq!(added.get("npm_config_store_dir"), Some(&want("custom/pnpm")));
+        assert_eq!(added.get("pnpm_config_store_dir"), Some(&want("custom/pnpm")));
+        assert_eq!(added.get("FAB_CACHE_DIR"), Some(&want("custom/fab-cache")));
+        assert_eq!(added.get("FAB_SCRATCH_DIR"), Some(&want("custom/fab-scratch")));
+
+        // An override pointing outside the declared workspace root is refused fail-closed.
+        let mut escaped = fleet.clone();
+        escaped.insert("launch.workspace_fab_cache".into(), json!(outside.to_string_lossy()));
+        let err = workspace_env(&BTreeMap::new(), &Reads { fleet: &escaped, fab: &fab }, &host).unwrap_err();
+        assert!(err.contains("outside the declared"), "{err}");
+    }
+
     #[test]
     fn the_carry_folder_resolves_from_the_release_when_the_setting_is_empty() {
         let t = tmp("carryresolve");
         let global = t.join("_global");
-        let plugin = global.join("artifacts/fleet/gen5/live/plugins/fleet-carry");
+        let plugin = global.join("artifacts/fleet/runtime/live/plugins/fleet-carry");
         std::fs::create_dir_all(plugin.join(".claude-plugin")).unwrap();
         std::fs::write(plugin.join(".claude-plugin/plugin.json"), "{}").unwrap();
         let want = plugin.to_string_lossy().into_owned();
@@ -647,10 +662,6 @@ mod tests {
         assert_eq!(carry_folder(&bare, &Map::new()), "");
     }
 
-    /// A stranger's install (docs/install.md: `<home>/.fleet/_global/artifacts/fleet/runtime`, `live` a symlink to the
-    /// serving release) resolves the carry plugin from the running release's estate — the shipped
-    /// `release.gen5_follow.estate_root` default names only the hub's `artifacts/fleet/gen5` layout, so before this
-    /// the plugin silently never loaded off the hub.
     #[test]
     fn the_carry_folder_follows_the_running_release_on_a_stranger_install() {
         let t = tmp("carrystranger");
@@ -688,13 +699,33 @@ mod tests {
         assert_eq!(plugin_dirs("s", &t, &s, false, Some(&format!("/orca/view:{c}"))), PluginDirs::Set("/orca/view".into()));
         assert_eq!(plugin_dirs("s", &t, &s, false, Some(&c)), PluginDirs::Unset);
         assert_eq!(plugin_dirs("s", &t, &s, true, Some("/orca/view")), PluginDirs::Set(format!("/orca/view:{c}")));
-        assert!(carry_selected(&plugin_dirs("s", &t, &s, true, None), &s), "planned pane prepend activates carry");
-        assert!(carry_selected(&plugin_dirs("s", &t, &s, true, Some("/orca/view")), &s));
-        assert!(!carry_selected(&plugin_dirs("s", &t, &s, false, None), &s));
-        assert!(!carry_selected(&plugin_dirs("s", &t, &s, false, Some(&c)), &s));
-        assert!(!carry_selected(&PluginDirs::Set(format!("{c}-other")), &s), "membership, not a path prefix");
+        assert!(carry_selected(&plugin_dirs("s", &t, &s, true, None), &t, &s), "planned pane prepend activates carry");
+        assert!(carry_selected(&plugin_dirs("s", &t, &s, true, Some("/orca/view")), &t, &s));
+        assert!(!carry_selected(&plugin_dirs("s", &t, &s, false, None), &t, &s));
+        assert!(!carry_selected(&plugin_dirs("s", &t, &s, false, Some(&c)), &t, &s));
+        assert!(!carry_selected(&PluginDirs::Set(format!("{c}-other")), &t, &s), "membership, not a path prefix");
         s.insert(CARRY_PLUGIN_KEY.to_owned(), json!(""));
-        assert!(!carry_selected(&plugin_dirs("s", &t, &s, true, Some("/orca/view")), &s), "opt-in plus an unmanaged plugin is not carry");
+        assert!(!carry_selected(&plugin_dirs("s", &t, &s, true, Some("/orca/view")), &t, &s), "opt-in plus an unmanaged plugin is not carry");
+    }
+
+    #[test]
+    fn a_saved_list_keeps_the_folders_the_start_decided() {
+        let t = tmp("plug-saved");
+        let carry = t.join("fleet-carry");
+        std::fs::create_dir_all(carry.join(".claude-plugin")).unwrap();
+        std::fs::write(carry.join(".claude-plugin/plugin.json"), "{}").unwrap();
+        let c = carry.to_string_lossy().into_owned();
+        let mut s = Map::new();
+        s.insert(CARRY_PLUGIN_KEY.to_owned(), json!(c.clone()));
+        let ours = decided_loads("s", &t, &s, true);
+        assert_eq!(ours, vec![c.clone()], "the carry folder is what this start decided");
+        assert!(decided_loads("s", &t, &s, false).is_empty(), "a seat that does not carry decides no folder");
+        // A saved list that never heard of the carry folder must not drop it, and must not double it either.
+        assert_eq!(merge_saved_plugin_dirs(&ours, "/orca/view"), format!("{c}:/orca/view"), "ours leads, the saved list rides behind");
+        assert_eq!(merge_saved_plugin_dirs(&ours, &format!("{c}:/orca/view")), format!("{c}:/orca/view"), "listed once, not twice");
+        assert_eq!(merge_saved_plugin_dirs(&ours, ""), c, "an empty saved list still delivers the decided folder");
+        assert_eq!(merge_saved_plugin_dirs(&[], ""), "", "nothing decided and nothing saved stays empty, so the name is shed");
+        assert!(carry_in_dirs(&merge_saved_plugin_dirs(&ours, "/orca/view"), &t, &s), "the delivered list still activates carry");
     }
 
     #[test]

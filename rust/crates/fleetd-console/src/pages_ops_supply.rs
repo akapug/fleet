@@ -1,8 +1,3 @@
-//! Gen3-fidelity HTML renderers for the 4 ops/supply console pages (`plan`, `projects`, `pulse`,
-//! `quota`) and their `"read X ago"` `<h1>` headings (`fleetd/console_pages.py`,
-//! `fleetd/console_fabric.py`, `fleetd/console_supply.py`). Renders strictly from `PageData`,
-//! escapes untrusted text, marks unreadable/absent sources `UNKNOWN`, omits per-seat mood rows on
-//! `pulse`, and emits write controls only on the owner door's origin (`door`).
 
 use crate::backing::PageData;
 use crate::pages_b1::code_path;
@@ -14,8 +9,6 @@ use fleetd_infra::json::truthy as is_truthy;
 
 const LIGHTS: &[&str] = &["red", "orange", "yellow", "green"];
 const UNDERWAY: &[&str] = &["executing", "first-commit", "dispatched"];
-/// Gen3 `fleetd/bigasks.py` `MEASURED` bucket key/label for asks not yet implemented in live audits
-/// (a JSON schema category name, not a refusal or unbuilt stub).
 const BIG_ASK_MISSING_BUCKET: &str = concat!("not", " ", "built");
 
 pub(crate) fn draw(key: &str, data: &PageData, door: Option<&str>, query: &Map<String, Value>) -> String {
@@ -88,13 +81,6 @@ fn draw_plan(data: &PageData, query: &Map<String, Value>) -> String {
     let partial = doc.get("observed").filter(|o| o.get("states").is_some_and(is_truthy)).and_then(|o| sopt(o, "why")).map_or_else(String::new, |w| format!(r#"<p class="notice warn">Observed: PARTIAL — {}</p>"#, esc(w)));
     let obs_note = doc.get("observed").filter(|o| !o.get("states").is_some_and(is_truthy)).and_then(|o| sopt(o, "why")).map_or_else(String::new, |w| format!(r#"<p class="sub">Observed: {}</p>"#, esc(w)));
     let (shown, nav) = row_window(items, query, "page", "/plan", 50);
-    // task/13875: one long reason shared by many rows (13 rows carried the same
-    // 600-char BLOCKED sentence) repeated it in every Title cell, so each row ran
-    // tall and the short cells left ~120 px of blank beside it. Say a shared reason
-    // ONCE above the table and keep each row's own reason (when it differs) in the
-    // cell. "Shared" = the same full why text on 3 or more of the shown rows; a
-    // reason on one or two rows is that row's news and stays. The once-line goes
-    // above the table, escaped, as its own <p>; the rows still render all columns.
     let mut why_counts: std::collections::BTreeMap<String, usize> = std::collections::BTreeMap::new();
     for r in shown {
         let w = pick(r, &["why", "reason", "note"]);
@@ -154,9 +140,18 @@ fn plan_obs(v: Option<&Value>) -> String {
 fn plan_seats(v: Option<&Value>, later: bool) -> String {
     let Some(arr) = v.and_then(Value::as_array) else { return "UNKNOWN".into() };
     if arr.is_empty() { return "none".into(); }
-    arr.iter().map(|r| {
+    let mut groups: Vec<(String, Vec<&str>)> = Vec::new();
+    for r in arr {
         let d = if later { sopt(r, "until").unwrap_or("").to_owned() } else { format!("{}{}", if bopt(r, "wake") { "once woken; " } else { "" }, sopt(r, "why").unwrap_or("")) };
-        format!("{} <small>{}</small>", esc(sopt(r, "seat").unwrap_or("")), esc(&d))
+        let seat = sopt(r, "seat").unwrap_or("");
+        match groups.iter_mut().find(|(g, _)| *g == d) {
+            Some((_, seats)) => seats.push(seat),
+            None => groups.push((d, vec![seat])),
+        }
+    }
+    groups.iter().map(|(d, seats)| {
+        let names = seats.iter().map(|w| esc(w)).collect::<Vec<_>>().join(" ");
+        format!("{names} <small>{}</small>", esc(d))
     }).collect::<Vec<_>>().join("<br>")
 }
 
@@ -323,7 +318,7 @@ fn burndown_scope(burn: &Value) -> String {
 }
 
 fn draw_pulse(data: &PageData) -> String {
-    // Per-seat mood rows moved to /roster (11-24) and are intentionally ignored here.
+    // Per-seat mood rows moved to /roster and are intentionally ignored here.
     let snap = pulse_snapshot(data);
     let age = age_phrase(snap.unwrap_or(&Value::Null), data);
     let mut tiles = tile("/roster", "Agent roster", "every seat", "harness, model, project, cred home, a dot per capability, its last turn and its automatic fold, with each seat's own word and face", false);
@@ -385,22 +380,6 @@ fn pulse_snapshot(data: &PageData) -> Option<&Value> {
 fn pool_tile(r: &Value) -> String {
     let says = sopt(r, "says").unwrap_or("");
     let weekly = r["weekly"] == true;
-    // task/13875 (meta's ruling on the fold cure): the card showed every account's
-    // whole sentence (~450 words). One sentence, the pool's own number, pace and
-    // next reset, on the FACE; only the per-account lines behind a <details>. The
-    // room's own `says` is a clause chain (fleetd-planner rooms.rs fold_text and
-    // burn/read.rs poolfold_text): "<number> [of <capacity>…]: <per-account
-    // lines>; pace <rate>%/h over the last <window>; next pool reset in <span>
-    // (<stamp>: <refills>); sustainable …; reserve …; folded …" — "; "-joined, so
-    // the clauses split on "; " exactly (an account list inside the first clause
-    // carries commas, never "; "). The FIRST split is the head:accounts boundary,
-    // the one the fold cure cut on; the pace and the next-reset clauses sat in
-    // what the cut threw into the fold, so the face showed only the number. Lift
-    // the pace and next-reset clauses onto the face, in producer order. A says
-    // whose chain carries neither clause (a short state sentence like "waiting for
-    // reset", a bare "pace 1.0%/h", a why) renders exactly as before — number on
-    // the face, no fold. The folded lines and the face both go through
-    // break_identities, so the 390 px <wbr> cure still holds.
     let (head, tail) = match says.split_once(':') {
         Some((h, t)) => (h.to_owned(), t.to_owned()),
         None => (says.to_owned(), String::new()),
@@ -447,17 +426,6 @@ fn pool_tile(r: &Value) -> String {
     if fold.is_empty() { card } else { format!("{card}{fold}") }
 }
 
-/// Escape `s` and give each account identity and setting name a break opportunity:
-/// a `<wbr>` after "@" and before each "." WITHIN the identity token (meta 24452acc:
-/// "the account name gets a break opportunity after \"@\" and before each \".\" where
-/// pools' sentences are drawn"), and a `<wbr>` after "_" and before each "." WITHIN a
-/// setting-name token (meta ecc4ee26: "a break after \"_\" and \".\"" — "capacity.
-/// banked_resets" broke "resets" at 390 px). A token is a setting name when it carries
-/// an "_"; dots elsewhere (a rate like "0.50%/h") are left alone, so the cure never
-/// breaks a number. The `<wbr>` is zero-width, so the visible text is unchanged; the
-/// browser may only break at the separators, never inside a word. Mirrors code_path
-/// (pages_b1.rs:33). esc never emits a literal "@", "." or "_", so the escaped string
-/// is safe to scan.
 fn break_identities(s: &str) -> String {
     let e = esc(s);
     let mut out = String::with_capacity(e.len() + 8);
@@ -621,12 +589,16 @@ fn quota_resets_cell(fam: &str, a: &Value, inv: Option<&Value>, door: Option<&st
     redeem_cell(n, m, door)
 }
 
+// The relative device door supports budget declarations, not loopback forms.
+fn forms_door(door: Option<&str>) -> Option<&str> {
+    door.filter(|d| d.starts_with("http://"))
+}
+
 fn redeem_cell(n: u64, member: &str, door: Option<&str>) -> String {
-    // A codex account with zero banked resets says "none", not "Banked: 0" and not "not set"
-    // (meta 12-15: a zero-banked cell reads "none"; "not set" is reserved for a missing price).
+    // A codex account with zero banked resets says "none", not "Banked: 0" and not "not set".
     if n == 0 { return r#"<span class="sub">none</span>"#.into(); }
     if member.is_empty() { return format!("Banked: {n}"); }
-    door.map_or_else(|| format!("Banked: {n}"), |d| format!(r#"<a class="button" aria-label="Redeem one of {n} banked resets" href="{}">Redeem a reset ({n} banked)</a>"#, esc(&format!("{d}forms?codex-reset={}", qenc(member)))))
+    forms_door(door).map_or_else(|| format!("Banked: {n}"), |d| format!(r#"<a class="button" aria-label="Redeem one of {n} banked resets" href="{}">Redeem a reset ({n} banked)</a>"#, esc(&format!("{d}forms?codex-reset={}", qenc(member)))))
 }
 
 fn draw_supply(doc: &Value, door: Option<&str>, query: &Map<String, Value>) -> String {
@@ -655,6 +627,7 @@ fn draw_supply(doc: &Value, door: Option<&str>, query: &Map<String, Value>) -> S
     }
     if let Some(acc) = doc.get("accounts").filter(|v| v.is_object()) {
         if sopt(acc, "state") == Some("ok") {
+            let door = forms_door(door);
             let all = arr_field(acc, "rows");
             let (shown, nav) = row_window(all, query, "accounts_page", "/quota", 10);
             let rows: String = shown.iter().map(|r| {
@@ -666,7 +639,7 @@ fn draw_supply(doc: &Value, door: Option<&str>, query: &Map<String, Value>) -> S
                 format!(r#"<tr><td data-l="Account">{}{edit}<p class="sub">{}</p></td><td data-l="Plan">{}</td><td data-l="A month">{}</td><td data-l="What it is for">{}<p class="sub">{}</p></td></tr>"#, esc(id), esc(sopt(r, "vendor").unwrap_or("")), esc(&plan_s), esc(&price), esc(sopt(r, "good_for").unwrap_or("")), esc(&nf))
             }).collect();
             let add = door.map_or_else(String::new, |d| format!(r#"<p><a class="button" href="{}">Add an account</a></p>"#, esc(&format!("{d}forms?account="))));
-            out.push_str(&format!(r#"<details{}><summary>Accounts we pay for <small>{} rows, about ${} a month; each one's edit is on your door</small></summary>{nav}<div class="scroll"><table class="labelled cols"><thead><tr><th>Account</th><th>Plan</th><th>A month</th><th>What it is for</th></tr></thead><tbody>{rows}</tbody></table></div>{add}</details>"#, if query.contains_key("accounts_page") { " open" } else { "" }, all.len(), fmt_g(fopt(acc, "monthly").unwrap_or(0.0))));
+            out.push_str(&format!(r#"<details{}><summary>Accounts we pay for <small>{} rows, about ${} a month</small></summary>{nav}<div class="scroll"><table class="labelled cols"><thead><tr><th>Account</th><th>Plan</th><th>A month</th><th>What it is for</th></tr></thead><tbody>{rows}</tbody></table></div>{add}</details>"#, if query.contains_key("accounts_page") { " open" } else { "" }, all.len(), fmt_g(fopt(acc, "monthly").unwrap_or(0.0))));
         } else { out.push_str(&format!(r#"<h2>Accounts we pay for</h2><p class="sub">Not read: {}.</p>"#, esc(sopt(acc, "why").unwrap_or("reading")))); }
     }
     if let Some(hm) = doc.get("homes").filter(|v| v.is_object()) {
@@ -727,11 +700,6 @@ fn draw_precompute(pre: &Value, query: &Map<String, Value>) -> String {
         else if let Some(nat) = r.get("natural").and_then(Value::as_object) { bits.push(format!("natural {}", nat.iter().map(|(k, v)| format!("{k}={v}")).collect::<Vec<_>>().join(", "))); }
         if let Some(e) = sopt(r, "error") { bits.push(format!("last fetch failed: {e}")); }
         if bopt(r, "gone") { bits.push("its .claude.json is gone; this is the last state written there".into()); }
-        // The seat's name, not a 60-letter path (meta d77d226208bb): a person wants to see which seat
-        // this home is. The name is the recorded launch seat when the state file has one, else derived
-        // from the home's own shape (.../seats/<name>/claude or .../seats/<owner>/instances/<inst>/claude).
-        // The full path stays in the title attribute, and where a path must stay visible it is code_path
-        // (breaks after its slashes only), never a bare wrap of letters.
         let home = sopt(r, "home").unwrap_or("");
         let name = seats.first().map_or_else(|| home_name(home), |s| s.clone());
         let shown_home = if home.is_empty() { String::new() } else { code_path(home) };
@@ -742,10 +710,6 @@ fn draw_precompute(pre: &Value, query: &Map<String, Value>) -> String {
 
 fn pre_word(m: Option<&str>) -> String { match m { None | Some("") => "UNKNOWN".into(), Some("natural") => "NATURAL".into(), Some("forced") => "FORCED".into(), Some("off") => "OFF".into(), Some(o) => o.to_ascii_uppercase() } }
 
-/// The seat's name from its home path (meta d77d226208bb): the last two folders before a trailing
-/// `/claude`, or the last one, e.g. `.../seats/devindsflash/claude` -> "devindsflash" and
-/// `.../seats/devindsflash/instances/devindsflash-2/claude` -> "devindsflash-2". Homes that are not
-/// seat-shaped (orca profiles, ~/.claude) keep their last folder; the full path stays in the title.
 fn home_name(home: &str) -> String {
     let parts: Vec<&str> = home.trim_end_matches('/').split('/').collect();
     let n = parts.len();
@@ -802,8 +766,8 @@ fn fmt_utc_epoch(secs: i64) -> String {
 mod free_text_tests {
     use super::*;
 
-    /// A tile's sub is free text too (gate 8, 12-16): a long path in it breaks at its separators, and plain words and
-    /// the markup-free escaping are unchanged.
+    /// A tile's sub is free text too: a long path in it breaks at its separators, and plain words and the markup-free
+    /// escaping are unchanged.
     #[test]
     fn a_tile_sub_breaks_a_long_path_at_its_separators() {
         let long = "/srv/node-a/var/lib/project-p/builds/release-2026-12-16/crates/console/src/decisions.rs";
@@ -812,5 +776,27 @@ mod free_text_tests {
         assert!(html.contains("<wbr>."), "{html}");
         let plain = tile("/nodes", "Nodes", "2 of 3", "no reading yet", false);
         assert!(plain.contains(">no reading yet</span>") && !plain.contains("<wbr>"), "{plain}");
+    }
+}
+
+#[cfg(test)]
+mod plan_seat_tests {
+    use super::*;
+    use serde_json::json;
+
+    /// /plan was 68,922 bytes against a 65,536 bar and one Later cell was 840: the same reason spelled out for seat
+    /// after seat (10 of 14 lines said asleep (once woken)). Seats sharing one reason now share one line: the reason
+    /// once, then their names.
+    #[test]
+    fn seats_sharing_one_reason_are_named_once_under_it() {
+        let v = json!([
+            {"seat": "a", "until": "asleep (once woken)"},
+            {"seat": "b", "until": "asleep (once woken)"},
+            {"seat": "c", "until": "0 free lanes now"},
+        ]);
+        let html = plan_seats(Some(&v), true);
+        assert_eq!(html.matches("asleep (once woken)").count(), 1, "{html}");
+        assert!(html.contains("a b <small>asleep (once woken)</small>"), "{html}");
+        assert!(html.contains("c <small>0 free lanes now</small>"), "{html}");
     }
 }

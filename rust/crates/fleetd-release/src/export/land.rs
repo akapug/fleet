@@ -1,10 +1,9 @@
-//! The one private-names measure at the land boundary (12-14, meta b8f6d160): how many private-name occurrences a
-//! commit adds to every tracked file a base does not hold, the tests and fixtures the export omits included.
+//! The one private-names measure at the land boundary: how many private-name occurrences a commit adds to every tracked file a base does not hold, the tests and fixtures the export omits included.
 //!
-//! `fab release export <tip> --check --onto <main>` runs it on the merge of the tip onto main, and `scripts/land-gate
-//! --export` reads that one answer, so a builder's green is the batch's green. It was two checks: the builder's export
-//! check read only the export tree of the tip, and land-gate ran its own Go copy (checks/private_land.go) over the merge,
-//! so two tips (12-14) passed the first and failed the second with 4 and 7 names.
+//! `fab release export <tip> --check --onto <main>` runs it on the merge of the tip onto main, and
+//! `scripts/land-gate --export` reads that one answer, so a builder's green is the batch's green. It was two
+//! checks: the builder's export check read only the export tree of the tip, and land-gate ran its own Go copy
+//! (checks/private_land.go) over the merge, so two tips passed the first and failed the second with 4 and 7 names.
 //!
 //! The names come from the hub's names table (the export's own loader, `scrub::names_for_keys`) under the keys the
 //! base's checks/settings.json names (`leak.names_keys`); the base supplies the allow rows (`leak.allow_file`) and the
@@ -134,26 +133,45 @@ fn in_any(rel: &str, dirs: &[String]) -> bool {
     parts[..parts.len().saturating_sub(1)].iter().any(|p| dirs.iter().any(|d| d == p))
 }
 
-/// Occurrences per names entry, not per spelling or line: a decrease cannot pay for another name, another file, or a hit
-/// in the other surface (path or body).
-fn increases(path: &str, before: &[u8], after: &[u8], names: &[String], parts: &[Vec<String>], allow: &[AllowRow]) -> usize {
-    let mut delta: BTreeMap<usize, i64> = BTreeMap::new();
-    let mut count = |text: &[u8], step: i64| {
-        // A picture that may not ship is counted whole.
-        let readable = super::picture::readable(text).and_then(Result::ok);
-        for line in readable.as_deref().unwrap_or(text).split(|b| *b == b'\n') {
-            for (_, _, entry) in word_name_spans(line, parts) {
-                *delta.entry(entry).or_default() += step;
-            }
+/// Occurrences per names entry in one text, not per spelling or line. A picture that may not ship is counted whole.
+fn entry_counts(text: &[u8], parts: &[Vec<String>]) -> BTreeMap<usize, i64> {
+    let mut counts: BTreeMap<usize, i64> = BTreeMap::new();
+    let readable = super::picture::readable(text).and_then(Result::ok);
+    for line in readable.as_deref().unwrap_or(text).split(|b| *b == b'\n') {
+        for (_, _, entry) in word_name_spans(line, parts) {
+            *counts.entry(entry).or_default() += 1;
         }
-    };
-    count(before, -1);
-    count(after, 1);
+    }
+    counts
+}
+
+/// What `after` adds over `before` at `path`, per names entry: a decrease cannot pay for another name, another file, or a
+/// hit in the other surface (path or body).
+fn added_over(path: &str, before: &BTreeMap<usize, i64>, after: &BTreeMap<usize, i64>, names: &[String], allow: &[AllowRow]) -> usize {
+    let mut delta = after.clone();
+    for (entry, n) in before {
+        *delta.entry(*entry).or_default() -= n;
+    }
     delta
         .into_iter()
         .filter(|(entry, n)| *n > 0 && !admitted(allow, path, &names[*entry - 1]))
         .map(|(_, n)| n as usize)
         .sum()
+}
+
+fn increases(path: &str, before: &[u8], after: &[u8], names: &[String], parts: &[Vec<String>], allow: &[AllowRow]) -> usize {
+    added_over(path, &entry_counts(before, parts), &entry_counts(after, parts), names, allow)
+}
+
+/// A side of a changed path in `diff-tree --raw`: its blob, or Err for a submodule or an id that names no object.
+fn side_blob(mode: &str, oid: &str) -> Result<String, String> {
+    if mode == "160000" {
+        return Err("a changed path is a submodule, which this measure does not read".to_owned());
+    }
+    if oid.is_empty() || !oid.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()) || oid.bytes().all(|b| b == b'0') {
+        return Err("the diff does not read".to_owned());
+    }
+    Ok(oid.to_owned())
 }
 
 struct ScanInputs {
@@ -189,24 +207,48 @@ pub fn private_names_added(repo: &Path, base: &str, tip: &str, names_path: &Path
         return Err("base and tip must name commits".to_owned());
     }
     let ScanInputs { policy, names, parts, allow, .. } = scan_inputs(repo, base, names_path)?;
-    let raw = git_out(repo, &["diff-tree", "-r", "--no-commit-id", "--no-renames", "--ignore-submodules=none", "--name-status", "-z", base, tip, "--"])?;
+    let raw = git_out(repo, &["diff-tree", "-r", "--no-commit-id", "--no-renames", "--ignore-submodules=none", "--raw", "--no-abbrev", "-z", base, tip, "--"])?;
+    // -z --raw: ":OLD_MODE NEW_MODE OLD_OID NEW_OID STATUS" NUL PATH NUL, per changed path.
     let mut fields = raw.split(|b| *b == 0);
-    let mut out = PrivateLand::default();
-    while let Some(status) = fields.next().filter(|s| !s.is_empty()) {
+    // (path, the base's blob for a modified path, the tip's blob)
+    let mut changed: Vec<(String, Option<String>, String)> = Vec::new();
+    while let Some(meta) = fields.next().filter(|s| !s.is_empty()) {
         let path = fields.next().filter(|p| !p.is_empty()).ok_or("the diff does not read")?;
         let path = std::str::from_utf8(path).map_err(|_| "a changed path is not UTF-8")?.to_owned();
-        if status == b"D" || in_any(&path, &policy.unscanned_dirs) {
+        let meta = std::str::from_utf8(meta).ok().and_then(|m| m.strip_prefix(':')).ok_or("the diff does not read")?;
+        let [old_mode, new_mode, old_oid, new_oid, status] = meta.split(' ').collect::<Vec<_>>()[..] else {
+            return Err("the diff does not read".to_owned());
+        };
+        if status == "D" || in_any(&path, &policy.unscanned_dirs) {
             continue;
         }
         // Only an addition has a new path; a rename is a deletion and an addition, so neither path nor body gets credit
         // from the old file.
-        let (mut n, old) = match status {
-            b"A" => (increases(&path, b"", path.as_bytes(), &names, &parts, &allow), Vec::new()),
-            b"M" | b"T" => (0, read_at(repo, base, &path)?.ok_or("a modified path is missing from the base")?),
+        let old = match status {
+            "A" => None,
+            "M" | "T" => Some(side_blob(old_mode, old_oid)?),
             _ => return Err("the diff names a status this measure does not read".to_owned()),
         };
-        let body = read_at(repo, tip, &path)?.ok_or("a changed path is missing from the tip")?;
-        n += increases(&path, &old, &body, &names, &parts, &allow);
+        changed.push((path, old, side_blob(new_mode, new_oid)?));
+    }
+    let wanted: std::collections::BTreeSet<String> =
+        changed.iter().flat_map(|(_, old, new)| old.iter().chain(std::iter::once(new)).cloned()).collect();
+    let mut counted: BTreeMap<String, BTreeMap<usize, i64>> = BTreeMap::new();
+    stream_git_objects(repo, &wanted, &ResourceLimits::default(), |oid, kind, body| {
+        if kind == "blob" {
+            counted.insert(oid.to_owned(), entry_counts(&body, &parts));
+        }
+    })
+    .map_err(|_| "a changed blob does not read")?;
+    let none = BTreeMap::new();
+    let mut out = PrivateLand::default();
+    for (path, old, new) in changed {
+        let after = counted.get(&new).ok_or("a changed path is not a blob in the tip")?;
+        let (mut n, before) = match &old {
+            None => (increases(&path, b"", path.as_bytes(), &names, &parts, &allow), &none),
+            Some(o) => (0, counted.get(o).ok_or("a modified path is not a blob in the base")?),
+        };
+        n += added_over(&path, before, after, &names, &allow);
         if n > 0 {
             out.added += n;
             out.paths.push((mask_name_spans(&path, &parts), n));

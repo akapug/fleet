@@ -1,95 +1,11 @@
-//! `fold` — B11 fold (MAP.md section 4, budget 3,000).
-//!
 //! # What this module ports, with citations
 //!
-//! Every branch here mirrors gen3 at `origin/main` `f9c8d4cf97`; each function names the lines it
-//! ports. The fixture `tests/fold_cases.json` was produced by RUNNING those modules
-//! (`tests/gen_fold_cases.py`), and `tests/fold_parity.rs` diffs this port against every recorded
-//! answer. No expected value here was hand-computed.
-//!
-//! * record access and classifiers — `_content`, `_text_of`, `_result_text`, `_uses`, `_results`,
-//!   `assistant_texts`, `is_human`, `is_midturn`, `is_delivery`, `is_kept_note`,
-//!   `is_injected_skill_body`, `_goal_evidence`, `_pure_reply`, `_machine_prompt`, `_lean_status`,
-//!   `_lean_delivery`, `_tight_joins`, `_lean_owner`, `_stop_feedback` (sessionfold.py:218-220,
-//!   347-359, 694-720, 861-908, 1575-1580);
-//! * the harness's own sizing — `_jslen`, `_round`, `_block_chars`, `_chars`, `rendered_chars`,
-//!   `sent_chars`, `signature_chars`, `counted_usage`, `limits`, `harness_size`, `chain`,
-//!   `resumable`, and `fill_kinds` (sessionfold.py:153-173, 511-689, 3971-3977);
-//! * the logical history walk through every `compact_boundary`, with its dangling-parent repair
-//!   and preserved-segment rejoin, and its off-chain human/midturn/result/goal/sibling additions
-//!   (sessionfold.py:361-506);
-//! * the line-range algebra and every pointer grammar (pretty, compact, grouped, multi-session,
-//!   alias), the pointer and alias-legend parsers, the strict grouped-pointer record check, and
-//!   pointer-run compaction (sessionfold.py:1137-1572);
-//! * the provider-refusal withhold (`withhold_refused_turn`, `WITHHELD_RESULT`) and the proxy's
-//!   `refusal_code` (sessionfold.py:227-285; proxygate.py:31-98);
-//! * cancelled session crons, the pending one-shot carry, and the fired/deleted tail cleanup
-//!   (sessionfold.py:3011-3222);
-//! * the fold's one target contract, `fold_target`, and `OverBound` (sessionfold.py:176-202);
-//! * `make`'s bound check alone — `check_bound`, `protected_chars`, `SizeReading` (sessionfold.py:4461-4466, 4478,
-//!   4493-4501): the written fold read as the harness would, refused `OverBound` at or over `min(bound, threshold)`;
-//! * the per-seat fold knobs, their off-window sidecar, and the power-compaction skip
-//!   (foldknobs.py:16-207);
-//! * the gap's pool scope and the rescuer/infra-seat pure parts (seats/foldgap.py:19-43;
-//!   seats/foldauth.py:9-24, 61-68);
-//! * the legacy fold engine itself — `Fold.run`, `_legacy`, `_user`, `_assistant`, `_reasoning`,
-//!   `_notification`, `_attachment`, `_collapse`, and its beacon wake folding — plus `paired` and
-//!   `linear`, `calibrate`/`estimate`/`set_usage` (sessionfold.py:3225-3913, 3930-3968,
-//!   3979-4140).
-//!
 //! # What this module does NOT cover (named, not silently dropped)
-//!
-//! B11 in MAP.md is 14,514 gen3 lines across 18 files. This module is one slice of the fold engine
-//! and is deliberately not a homeopathy port of the rest. NOT ported here:
-//!
-//! * the **Lean** and **Expert** recipes (sessionfold.py:1640-3010, about 1,300 normalized lines
-//!   alone): their omission plans, owner-paste trimming, typed notes, topic packing, and their own
-//!   `verify`/`expected` machinery;
-//! * `verify`, `notice`, the rest of `make` (its `paired` pass, the mode row, the `.refused` write and `verify`'s
-//!   violations beside the bound; only the bound check is here, and `foldprocess::fold_source` runs it),
-//!   `estimate`'s placement chain's `fold_session`/`snapshot`/`place` orchestration with its rung ladder, and the
-//!   fold proof (sessionfold.py:4140-4732, 4832-4950) — these belong with the fold job/placement lane;
-//! * fold jobs, per-family fold ports, fold import and break-glass (seats/foldjob.py,
-//!   foldport.py, fold_import.py, foldbreakglass.py) — other lanes' files;
-//! * foldresume pane delivery and undo, recut/molt, autofold's live actuation, context
-//!   notes/recall/opt, and replcarry — reserved for their own files/lanes.
 //!
 //! `calibrate`/`estimate` are ported as pure math (they are pure over the records); their caller
 //! `fold_session` is not.
 //!
 //! # MAP cut (a finding, for the coordinator — budget is too small)
-//!
-//! The MAP.md B11 slice budgeted this file at **3,000 normalized lines**. The fold engine alone
-//! (the history walk, sizing, pointers, withhold, crons, knobs, and the legacy `Fold`) is ~2,100
-//! normalized lines before any Lean/Expert recipe or placement orchestration; with the primitives
-//! and classifiers this file is **4,903 normalized lines**, and still omits the ~1,300-line
-//! recipes above. The 3,000 cut is too small by ~1,900 lines and draws no seam — Lean/Expert are
-//! named-not-ported to keep this slice honest, but they belong to the same engine. Either the B11
-//! depth grows to admit them, or they become their own explicitly-budgeted module.
-//!
-//! # A reader never collapses (coordinator ruling, row `95f63390fd65`)
-//!
-//! Every reader in this module that can fail returns a named-unknown answer:
-//! `Known(w)` vs `Unknown(why)` for a value, [`Trust`] (`Trusted`/`Untrusted`/`Absent`/`Unreadable`)
-//! for a provenance, [`Hold`] (`Held`/`NotHeld`/`Unreadable`) for a hold. An unreadable source is
-//! `Unknown`/`Unreadable`, never an empty or benign default, and the two never compare equal.
-//! Where gen3 *collapses* an unreadable fact into a decision, that decision is a named policy
-//! function at this module's own boundary, citing the gen3 line it mirrors — so a parity tooth can
-//! pin the mapping without a reader ever claiming to have read something it could not. In this
-//! module the gen3 collapses reconstituted that way are:
-//!
-//! * [`fold_action_for_unreadable_freeze`] — gen3 `resting()` treats a stand-down that would not read
-//!   as "resting" (`autofold.py:3268-3273`: `return bool(why) or ...`), so a fold is not attempted;
-//! * [`fold_action_for_unreadable_capacity`] — gen3 `foldgap.same_pool` treats an unnamed pool as the
-//!   SAME pool (`foldgap.py:24-29`), narrowing admission rather than widening it;
-//! * [`fold_action_for_unreadable_selection`] — gen3 `Fold._select` refuses a selection it cannot
-//!   resolve rather than folding without it (`sessionfold.py:249-286`).
-//!
-//! Each of those is a declared divergence from "an unreadable source is simply Unknown": the gen3
-//! printed answer differs, so a `ledger/divergences.jsonl` row is owed for each. `ledger/divergences.jsonl`
-//! stays empty until a digest pair is taken; the three rows are drafted as sections in
-//! `docs/divergences-pending.md` (`fold.freeze.unreadable`, `fold.capacity.unreadable_pool`,
-//! `fold.selection.unreadable`), each `digest: pending`.
 
 use crate::pytext::truthy;
 use crate::Error;
@@ -97,45 +13,44 @@ use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt;
 
-// ---------------------------------------------------------------- constants (sessionfold.py:63-146)
 
-/// The marker a fold writes at the head of anything it replaced. sessionfold.py:63.
+/// The marker a fold writes at the head of anything it replaced.
 pub const MARK: &str = "[folded ";
-/// The marker a fold's own notice record starts with. sessionfold.py:64.
+/// The marker a fold's own notice record starts with.
 pub const NOTICE: &str = "[fleet fold ";
-/// Tokens per sent char the fold prices with when it cannot fit a rate. sessionfold.py:65.
+/// Tokens per sent char the fold prices with when it cannot fit a rate.
 pub const COEF: f64 = 0.4004;
-/// Tokens per reasoning-signature char, the fitted fallback. sessionfold.py:65, 4020.
+/// Tokens per reasoning-signature char, the fitted fallback.
 pub const SIG_COEF: f64 = 0.25;
-/// How long the lean recipe keeps a reply whole. sessionfold.py:66.
+/// How long the lean recipe keeps a reply whole.
 pub const LEAN_REPLY_WHOLE_HOURS: i64 = 24;
-/// The arithmetic ceiling on any size a fold or its record names. sessionfold.py:176.
+/// The arithmetic ceiling on any size a fold or its record names.
 pub const TOKEN_CEILING: i64 = 1_000_000_000;
-/// The models the harness counts at chars/4 (LEGACY4). sessionfold.py:67-68.
+/// The models the harness counts at chars/4 (LEGACY4).
 pub const LEGACY4: [&str; 9] = [
     "claude-3-", "claude-opus-4-0", "claude-opus-4-1", "claude-opus-4-5", "claude-opus-4-6",
     "claude-sonnet-4-0", "claude-sonnet-4-5", "claude-sonnet-4-6", "claude-haiku-4-5",
 ];
-/// Repeated harness attachments, newest copy kept. sessionfold.py:69-71.
+/// Repeated harness attachments, newest copy kept.
 pub const REPEATED: [&str; 16] = [
     "instructions", "deferred_tools_delta", "agent_listing_delta", "skill_listing",
     "mcp_instructions_delta", "environment", "silent_turn_reminder", "session_context", "date",
     "model", "credential_org", "auto_mode", "command_permissions", "nested_memory", "output_style",
     "output_style_instructions",
 ];
-/// Hook attachments a fold may replace with a pointer. sessionfold.py:72.
+/// Hook attachments a fold may replace with a pointer.
 pub const HOOK_FOLD: [&str; 3] = ["hook_success", "hook_additional_context", "hook_non_blocking_error"];
-/// Standing-style attachments Lean keeps newest wherever they sit. sessionfold.py:75.
+/// Standing-style attachments Lean keeps newest wherever they sit.
 pub const STANDING_STYLE: [&str; 2] = ["output_style", "output_style_instructions"];
-/// Per-turn status reminders only the newest copy is true. sessionfold.py:78.
+/// Per-turn status reminders only the newest copy is true.
 pub const PER_TURN_STATUS: [&str; 1] = ["total_tokens_reminder"];
-/// A harmless Bash command's input keys, per tool. sessionfold.py:79-80.
+/// A harmless Bash command's input keys, per tool.
 pub const INPUT_KEYS_AGENT: [&str; 1] = ["prompt"];
-/// A beacon wake's ending that says nothing. Compiled from sessionfold.py:86.
+/// A beacon wake's ending that says nothing.
 pub fn passive(text: &str) -> bool {
     text.chars().all(|c| c.is_whitespace() || c == '.' || c == '\u{2026}' || c == '\u{00b7}')
 }
-/// The shell chaining/substitution a beacon call never carries. Mirrors `_SHELL_CHAIN`, sessionfold.py:88.
+/// The shell chaining/substitution a beacon call never carries.
 pub fn shell_chained(command: &str) -> bool {
     let b = command.as_bytes();
     let mut i = 0;
@@ -151,7 +66,7 @@ pub fn shell_chained(command: &str) -> bool {
     }
     false
 }
-/// Attachments allowed to disappear inside a pure beacon wake. sessionfold.py:90.
+/// Attachments allowed to disappear inside a pure beacon wake.
 pub const WAKE_ATTACHMENTS: [&str; 20] = [
     "hook_success", "hook_additional_context", "hook_non_blocking_error", "instructions",
     "deferred_tools_delta", "agent_listing_delta", "skill_listing", "mcp_instructions_delta",
@@ -159,12 +74,12 @@ pub const WAKE_ATTACHMENTS: [&str; 20] = [
     "auto_mode", "command_permissions", "nested_memory", "output_style",
     "output_style_instructions", "task_status",
 ];
-/// Non-human harness attachments Lean folds outside the recency tail. sessionfold.py:95-99.
+/// Non-human harness attachments Lean folds outside the recency tail.
 pub const LEAN_EXTRA_ATTACHMENTS: [&str; 9] = [
     "edited_text_file", "advisor_tool", "file", "skill_mention", "repl_mcp_servers",
     "thinking_drop", "prompt_snapshot", "deferred_tools_record", "compact_file_reference",
 ];
-/// The lean recipe's omission-policy defaults. sessionfold.py:111-115. A selection entry overrides.
+/// The lean recipe's omission-policy defaults.
 pub const LEAN_OPTIONS: [(&str, f64); 15] = [
     ("pointer_merge_s", 3600.0),
     ("recent_hook_dedup", 1.0),
@@ -182,24 +97,15 @@ pub const LEAN_OPTIONS: [(&str, f64); 15] = [
     ("recent_verbatim_share", 0.5),
     ("tail_result_chars", 3000.0),
 ];
-/// gen3 `contextopt.py:27` `LOOKBACK_DEFAULT_KEY` — the shipped catalog key (`compaction.json`) carrying the fold's
-/// lookback horizon. gen3 reads it at `fleetd/seats/fold.py:146` (`lean_selection_options`, through
-/// `contextopt.resolve_lookback`); `LEAN_OPTIONS` above ships the default the setting overrides.
 pub const LOOKBACK_TURNS_SETTING: &str = "fold.lookback_turns";
-/// gen3 `contextopt.py:30-32` — `resolve_lookback` keeps a value only inside this closed range, and falls back to
-/// `DEFAULT_LOOKBACK_TURNS`, the 50 turns `LEAN_OPTIONS` ships, on an absent or invalid setting.
 pub const LOOKBACK_MIN_TURNS: i64 = 1;
 pub const LOOKBACK_MAX_TURNS: i64 = 2000;
 pub const DEFAULT_LOOKBACK_TURNS: i64 = 50;
 
-/// `_valid_lookback` (contextopt.py:853-871): a bool is never a count; an int, or a stripped string of digits
-/// (optionally signed) inside the closed range, reads; every other value — a float, a float-shaped number, any other
-/// string — is `None`.
 pub fn valid_lookback(value: &Value) -> Option<i64> {
     let turns = match value {
         Value::Bool(_) => return None,
         Value::Number(n) => {
-            // gen3's `type(value) is int`: a float-shaped number (37.0) is never a count.
             if n.is_f64() {
                 return None;
             }
@@ -218,32 +124,174 @@ pub fn valid_lookback(value: &Value) -> Option<i64> {
     (LOOKBACK_MIN_TURNS..=LOOKBACK_MAX_TURNS).contains(&turns).then_some(turns)
 }
 
-/// gen3 `fold.py:146`'s read of the horizon: `resolve_lookback`'s default-key answer (contextopt.py:900-918) — the
-/// setting's validated count, or gen3's 50-turn default when the key is absent or does not read. The per-role and
-/// per-project maps (`fold.lookback_by_role`, `fold.lookback_by_project`) are owed by their own ledger rows.
 pub fn resolve_lookback_turns(setting: &dyn Fn(&str) -> Option<Value>) -> i64 {
+    resolve_lookback_turns_for(setting, None, None)
+}
+
+const LOOKBACK_BY_ROLE_SETTING: &str = "fold.lookback_by_role";
+const LOOKBACK_BY_PROJECT_SETTING: &str = "fold.lookback_by_project";
+const REPLY_WHOLE_HOURS_SETTING: &str = "fold.reply_whole_hours";
+const LEAN_TYPED_NOTES_SETTING: &str = "fold.lean_typed_notes";
+const LEAN_OWNER_RECALL_SETTING: &str = "fold.lean_owner_recall";
+const LEAN_RECALL_BUDGET_SETTING: &str = "fold.lean_recall_budget_tokens";
+const LEAN_LOOKBACK_HOURS_SETTING: &str = "fold.lean_lookback_hours";
+const RECENT_VERBATIM_SHARE_SETTING: &str = "fold.recent_verbatim_share";
+const EXPERT_PACK_MAX_BYTES_SETTING: &str = "fold.expert_pack_max_bytes";
+const DEFAULT_EXPERT_PACK_MAX_BYTES: usize = 120_000;
+
+fn parse_lookback_entries(raw: Option<&Value>) -> HashMap<String, i64> {
+    let mut parsed = HashMap::new();
+    let Some(raw) = raw else {
+        return parsed;
+    };
+    match raw {
+        Value::Object(map) => {
+            for (target, val) in map {
+                let key = target.trim().to_lowercase();
+                if !key.is_empty() {
+                    if let Some(turns) = valid_lookback(val) {
+                        parsed.insert(key, turns);
+                    }
+                }
+            }
+        }
+        Value::Array(arr) => {
+            for word in arr {
+                let Some(text) = word.as_str() else {
+                    continue;
+                };
+                let Some((target, val)) = text.split_once('=') else {
+                    continue;
+                };
+                let key = target.trim().to_lowercase();
+                if !key.is_empty() {
+                    if let Some(turns) = valid_lookback(&Value::String(val.to_owned())) {
+                        parsed.insert(key, turns);
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+    parsed
+}
+
+pub(crate) fn resolve_lookback_turns_for(
+    setting: &dyn Fn(&str) -> Option<Value>,
+    role: Option<&str>,
+    project: Option<&str>,
+) -> i64 {
+    let role_key = role.map(|s| s.trim().to_lowercase()).filter(|s| !s.is_empty());
+    let project_key = project.map(|s| s.trim().to_lowercase()).filter(|s| !s.is_empty());
+    let by_role = parse_lookback_entries(setting(LOOKBACK_BY_ROLE_SETTING).as_ref());
+    let by_project = parse_lookback_entries(setting(LOOKBACK_BY_PROJECT_SETTING).as_ref());
+    if let (Some(r), Some(p)) = (role_key.as_deref(), project_key.as_deref()) {
+        let compound = format!("{r}@{p}");
+        if let Some(&turns) = by_project.get(&compound).or_else(|| by_role.get(&compound)) {
+            return turns;
+        }
+    }
+    if let Some(p) = project_key.as_deref() {
+        if let Some(&turns) = by_project.get(p) {
+            return turns;
+        }
+    }
+    if let Some(r) = role_key.as_deref() {
+        if let Some(&turns) = by_role.get(r) {
+            return turns;
+        }
+    }
     valid_lookback(&setting(LOOKBACK_TURNS_SETTING).unwrap_or(Value::Null)).unwrap_or(DEFAULT_LOOKBACK_TURNS)
 }
 
-/// Structured envelope key for a Lean typed note. sessionfold.py:117.
+fn setting_bool(setting: &dyn Fn(&str) -> Option<Value>, key: &str, default: bool) -> bool {
+    match setting(key) {
+        Some(Value::Bool(b)) => b,
+        _ => default,
+    }
+}
+
+fn setting_i64(setting: &dyn Fn(&str) -> Option<Value>, key: &str, default: i64, min: i64, max: i64) -> i64 {
+    setting(key)
+        .and_then(|v| if v.is_boolean() { None } else { v.as_i64() })
+        .filter(|&n| (min..=max).contains(&n))
+        .unwrap_or(default)
+}
+
+fn setting_f64(setting: &dyn Fn(&str) -> Option<Value>, key: &str, default: f64, min: f64, max: f64) -> f64 {
+    setting(key)
+        .and_then(|v| if v.is_boolean() { None } else { v.as_f64() })
+        .filter(|f| f.is_finite() && *f >= min && *f <= max)
+        .unwrap_or(default)
+}
+
+pub(crate) fn lean_selection_options(
+    setting: &dyn Fn(&str) -> Option<Value>,
+    role: Option<&str>,
+    project: Option<&str>,
+) -> Value {
+    let reply_whole_hours = setting_i64(setting, REPLY_WHOLE_HOURS_SETTING, LEAN_REPLY_WHOLE_HOURS, 0, 8760);
+    let typed_notes = setting_bool(setting, LEAN_TYPED_NOTES_SETTING, true);
+    let owner_recall = setting_bool(setting, LEAN_OWNER_RECALL_SETTING, true);
+    let recall_budget_tokens = setting_i64(setting, LEAN_RECALL_BUDGET_SETTING, 16_000, 0, 200_000);
+    let lookback_hours = setting_f64(setting, LEAN_LOOKBACK_HOURS_SETTING, 24.0, 0.0, 8760.0);
+    let lookback_turns = if role.is_none() && project.is_none() {
+        resolve_lookback_turns(setting)
+    } else {
+        resolve_lookback_turns_for(setting, role, project)
+    };
+    let recent_verbatim_share = setting_f64(setting, RECENT_VERBATIM_SHARE_SETTING, 0.5, 0.0, 1.0);
+    serde_json::json!({
+        "reply_whole_hours": reply_whole_hours,
+        "typed_notes": typed_notes,
+        "owner_recall": owner_recall,
+        "recall_budget_tokens": recall_budget_tokens,
+        "lookback_hours": lookback_hours,
+        "lookback_turns": lookback_turns,
+        "recent_verbatim_share": recent_verbatim_share,
+    })
+}
+
+pub(crate) fn expert_pack_max_bytes(setting: &dyn Fn(&str) -> Option<Value>) -> usize {
+    setting_i64(setting, EXPERT_PACK_MAX_BYTES_SETTING, DEFAULT_EXPERT_PACK_MAX_BYTES as i64, 1024, 4_000_000) as usize
+}
+
+#[allow(dead_code)]
+pub(crate) fn clip_expert_pack(pack: &str, max_bytes: usize, topic: &str) -> String {
+    if pack.len() <= max_bytes {
+        return pack.to_owned();
+    }
+    let marker = format!(
+        "\n[expert pack cut at {max_bytes} of {} bytes | cv pack {topic}]",
+        pack.len()
+    );
+    let keep = max_bytes.saturating_sub(marker.len());
+    let mut end = keep.min(pack.len());
+    while end > 0 && !pack.is_char_boundary(end) {
+        end -= 1;
+    }
+    let slice = &pack[..end];
+    let line_end = slice.rfind('\n').unwrap_or(end);
+    format!("{}{marker}", &pack[..line_end])
+}
+
+/// Structured envelope key for a Lean typed note.
 pub const TYPED_NOTE_KEY: &str = "fleetTypedNote";
-/// Structured envelope key for a grouped pointer record. sessionfold.py:119.
+/// Structured envelope key for a grouped pointer record.
 pub const POINTER_GROUP_KEY: &str = "fleetFoldPointerGroup";
-/// Structured envelope key for a range pointer record. sessionfold.py:1294.
+/// Structured envelope key for a range pointer record.
 pub const FOLD_RANGE_KEY: &str = "fleetFoldRange";
-/// The recipes a selection may name. sessionfold.py:723.
+/// The recipes a selection may name.
 pub const RECIPES: [&str; 2] = ["lean", "expert"];
 
 // ---------------------------------------------------------------- errors and three-way answers
 
-/// The fold could not be made or failed its own proof; nothing was placed. sessionfold.py:149-150.
+/// The fold could not be made or failed its own proof; nothing was placed.
 pub fn refused(why: impl Into<String>) -> Error {
     Error::refused(why)
 }
 
-/// Every word was kept and the proof held, but the fold reads at or over its bound: a size, not a
-/// fault. Ports `OverBound` (sessionfold.py:195-201); [`check_bound`] makes one. `numbers` holds harness_size,
-/// protected_tokens, bound (`min(bound, threshold)`) and fill (`[[kind, tokens, records]]`, a list, so a JSON value).
+/// Every word was kept and the proof held, but the fold reads at or over its bound: a size, not a fault.
 #[derive(Debug, Clone, PartialEq)]
 pub struct OverBound {
     pub why: String,
@@ -330,17 +378,17 @@ pub fn is_obj(v: &Value) -> bool {
     v.is_object()
 }
 
-/// `_content(d)` — `d["message"]["content"]` when `message` is a dict, else `None`. sessionfold.py:218-220.
+/// `_content(d)` — `d["message"]["content"]` when `message` is a dict, else `None`.
 pub fn content(d: &Value) -> Option<&Value> {
     get(d, "message").and_then(|m| get(m, "content"))
 }
 
-/// The `origin.kind` of a record, when `origin` is a dict. sessionfold.py:861-863.
+/// The `origin.kind` of a record, when `origin` is a dict.
 pub fn origin_kind(d: &Value) -> Option<&str> {
     get(d, "origin").and_then(|o| get(o, "kind")).and_then(Value::as_str)
 }
 
-/// `_text_of(c)` — a string as-is, or the newline-join of its text blocks. sessionfold.py:694-699.
+/// `_text_of(c)` — a string as-is, or the newline-join of its text blocks.
 pub fn text_of(c: &Value) -> String {
     match c {
         Value::String(s) => s.clone(),
@@ -354,7 +402,7 @@ pub fn text_of(c: &Value) -> String {
     }
 }
 
-/// `_result_text(b)` — a tool result's text when it is text alone, else `None`. sessionfold.py:702-709.
+/// `_result_text(b)` — a tool result's text when it is text alone, else `None`.
 pub fn result_text(b: &Value) -> Option<String> {
     if get_str(b, "type") != Some("tool_result") {
         return None;
@@ -372,19 +420,19 @@ pub fn result_text(b: &Value) -> Option<String> {
     }
 }
 
-/// `_is_marker(text)` — does this text open a fold marker. sessionfold.py:712-714.
+/// `_is_marker(text)` — does this text open a fold marker.
 pub fn is_marker(text: &str) -> bool {
     let s = text.trim_start();
     s.starts_with(MARK) || s.starts_with("[FOLDED") || s.starts_with("[PRUNED")
 }
 
-/// `_has_marker(text)` — any line, ignoring a leading ` :"`, opens a marker. sessionfold.py:717-720.
+/// `_has_marker(text)` — any line, ignoring a leading `:"`, opens a marker.
 pub fn has_marker(text: &str) -> bool {
     text.split('\n')
         .any(|line| is_marker(line.trim_start_matches([' ', ':', '"']).trim_start_matches(' ')))
 }
 
-/// `assistant_texts(d)` — the text blocks of an assistant record. sessionfold.py:347-349.
+/// `assistant_texts(d)` — the text blocks of an assistant record.
 pub fn assistant_texts(d: &Value) -> Vec<&Value> {
     match content(d) {
         Some(Value::Array(blocks)) if get_str(d, "type") == Some("assistant") => blocks
@@ -395,12 +443,12 @@ pub fn assistant_texts(d: &Value) -> Vec<&Value> {
     }
 }
 
-/// `_uses(d)` — the tool_use ids of an assistant record. sessionfold.py:3916-3920.
+/// `_uses(d)` — the tool_use ids of an assistant record.
 pub fn uses(d: &Value) -> BTreeSet<String> {
     block_ids(d, "assistant", "tool_use", "id")
 }
 
-/// `_results(d)` — the tool_use_id of each tool_result in a user record. sessionfold.py:3923-3927.
+/// `_results(d)` — the tool_use_id of each tool_result in a user record.
 pub fn results(d: &Value) -> BTreeSet<String> {
     block_ids(d, "user", "tool_result", "tool_use_id")
 }
@@ -421,9 +469,8 @@ fn block_ids(d: &Value, kind: &str, block: &str, key: &str) -> BTreeSet<String> 
     out
 }
 
-// ---------------------------------------------------------------- classifiers (sessionfold.py:288-359, 861-908, 1575)
 
-/// A typed human prompt: `origin.kind == "human"`, not a compaction summary. sessionfold.py:288-291.
+/// A typed human prompt: `origin.kind == "human"`, not a compaction summary.
 pub fn is_human(d: &Value) -> bool {
     get_str(d, "type") == Some("user")
         && origin_kind(d) == Some("human")
@@ -438,7 +485,7 @@ fn attachment(d: &Value) -> Option<&Value> {
     }
 }
 
-/// A person's queued mid-turn message. sessionfold.py:294-305.
+/// A person's queued mid-turn message.
 pub fn is_midturn(d: &Value) -> bool {
     let Some(a) = attachment(d) else { return false };
     if get_str(a, "type") != Some("queued_command") || get_str(a, "commandMode") != Some("prompt") {
@@ -451,7 +498,7 @@ pub fn is_midturn(d: &Value) -> bool {
     }
 }
 
-/// A machine message queued into the turn (not `is_midturn`). sessionfold.py:308-312.
+/// A machine message queued into the turn (not `is_midturn`).
 pub fn is_delivery(d: &Value) -> bool {
     match attachment(d) {
         Some(a) => {
@@ -463,7 +510,7 @@ pub fn is_delivery(d: &Value) -> bool {
     }
 }
 
-/// A compaction summary, an earlier fold's notice, or a mement record: kept whole. sessionfold.py:315-323.
+/// A compaction summary, an earlier fold's notice, or a mement record: kept whole.
 pub fn is_kept_note(d: &Value) -> bool {
     if get_str(d, "type") != Some("user") {
         return false;
@@ -478,7 +525,7 @@ pub fn is_kept_note(d: &Value) -> bool {
     head.starts_with(NOTICE) || head.contains("mement-no")
 }
 
-/// A harness-injected skill body or tool-call companion. sessionfold.py:326-344.
+/// A harness-injected skill body or tool-call companion.
 pub fn is_injected_skill_body(d: &Value) -> bool {
     if get_str(d, "type") != Some("user") || get(d, "isMeta") != Some(&Value::Bool(true)) {
         return false;
@@ -502,7 +549,7 @@ pub fn is_injected_skill_body(d: &Value) -> bool {
             && txt.chars().take(240).collect::<String>().contains("skill instructions were previously loaded"))
 }
 
-/// `_block_text(content)` — a string, or the newline-join of its text blocks. sessionfold.py:3007-3008.
+/// `_block_text(content)` — a string, or the newline-join of its text blocks.
 pub fn block_text(c: &Value) -> String {
     match c {
         Value::String(s) => s.clone(),
@@ -510,7 +557,7 @@ pub fn block_text(c: &Value) -> String {
     }
 }
 
-/// Native goal evidence: a goal_status attachment or the harness's "Goal cleared" system row. sessionfold.py:352-358.
+/// Native goal evidence: a goal_status attachment or the harness's "Goal cleared" system row.
 pub fn goal_evidence(d: &Value) -> bool {
     if get_str(d, "type") == Some("attachment") {
         return get(d, "attachment").map(|a| get_str(a, "type") == Some("goal_status")).unwrap_or(false);
@@ -522,7 +569,7 @@ pub fn goal_evidence(d: &Value) -> bool {
             .unwrap_or(false)
 }
 
-/// An assistant record of text alone: a reply, protected inside the recent window. sessionfold.py:1575-1579.
+/// An assistant record of text alone: a reply, protected inside the recent window.
 pub fn pure_reply(d: &Value) -> bool {
     if get_str(d, "type") != Some("assistant") {
         return false;
@@ -536,14 +583,14 @@ pub fn pure_reply(d: &Value) -> bool {
         .any(|b| matches!(get_str(b, "type"), Some("tool_use") | Some("tool_result")))
 }
 
-/// A Stop hook's feedback row. sessionfold.py:228-231.
+/// A Stop hook's feedback row.
 pub fn stop_feedback(d: &Value) -> bool {
     get_str(d, "type") == Some("user")
         && truthy(get(d, "isMeta").unwrap_or(&Value::Null))
         && matches!(content(d), Some(Value::String(c)) if c.starts_with("Stop hook feedback"))
 }
 
-/// A machine prompt by its positive native stamps. sessionfold.py:866-879.
+/// A machine prompt by its positive native stamps.
 pub fn machine_prompt(d: &Value) -> bool {
     let kind = origin_kind(d);
     let turn = get_str(d, "turnOrigin");
@@ -575,7 +622,7 @@ pub fn machine_prompt(d: &Value) -> bool {
         || (turn == Some("system") && source == Some("system") && get(d, "isMeta") == Some(&Value::Bool(true)))
 }
 
-/// A Stop hook's feedback row, by its native stamp or its absent turn stamps. sessionfold.py:881-890.
+/// A Stop hook's feedback row, by its native stamp or its absent turn stamps.
 pub fn lean_status(d: &Value) -> bool {
     if !stop_feedback(d) || get(d, "origin").is_some() {
         return false;
@@ -588,12 +635,12 @@ pub fn lean_status(d: &Value) -> bool {
         .any(|k| truthy(get(d, k).unwrap_or(&Value::Null)))
 }
 
-/// On the tight rung one pointer stands for a whole stretch of omissions. sessionfold.py:892-896.
+/// On the tight rung one pointer stands for a whole stretch of omissions.
 pub fn tight_joins(d: &Value) -> bool {
     !(is_human(d) || is_midturn(d) || is_kept_note(d) || truthy(get(d, "isCompactSummary").unwrap_or(&Value::Null)))
 }
 
-/// A machine queued delivery the lean recipe folds. sessionfold.py:899-906.
+/// A machine queued delivery the lean recipe folds.
 pub fn lean_delivery(a: &Value) -> bool {
     if get_str(a, "type") != Some("queued_command") || truthy(get(a, "humanTurn").unwrap_or(&Value::Null)) {
         return false;
@@ -605,16 +652,15 @@ pub fn lean_delivery(a: &Value) -> bool {
         && matches!(origin_kind(a), Some("task-notification") | Some("peer") | Some("auto-continuation"))
 }
 
-/// Positive human authorship, not a generic user record. sessionfold.py:1037-1041.
+/// Positive human authorship, not a generic user record.
 pub fn lean_owner(d: &Value) -> bool {
     origin_kind(d) == Some("human")
         && matches!(get_str(d, "turnOrigin"), None | Some("human"))
         && matches!(get_str(d, "promptSource"), None | Some("typed") | Some("queued") | Some("suggestion_accepted"))
 }
 
-// ---------------------------------------------------------------- python's own arithmetic (sessionfold.py:511-572)
 
-/// `_jslen` — a string's length in UTF-16 code units, as the harness counts it. sessionfold.py:511-512.
+/// `_jslen` — a string's length in UTF-16 code units, as the harness counts it.
 pub fn jslen(s: &str) -> usize {
     s.encode_utf16().count()
 }
@@ -624,10 +670,6 @@ fn jslen_opt(s: Option<&str>) -> usize {
     s.map(jslen).unwrap_or(0)
 }
 
-/// Python 3's `len(str)`: the number of code points, which is what the builtin `len` a gen3 caller reaches counts.
-/// Unlike [`jslen`] (UTF-16 code units, the harness's own count) this is 1 for an astral character, not 2 — the two
-/// disagree exactly where a `len(text)` result is compared to a `_jslen` one, so the port names the one gen3 used at
-/// each site. `compact_pointer_runs` uses this one (sessionfold.py:1548).
 fn py_len(s: &str) -> usize {
     s.chars().count()
 }
@@ -637,7 +679,7 @@ fn py_len_opt(s: Option<&str>) -> usize {
     s.map(py_len).unwrap_or(0)
 }
 
-/// `_round` — Python's `int(math.floor(x + 0.5))`, not Rust's round-half-away. sessionfold.py:515-516.
+/// `_round` — Python's `int(math.floor(x + 0.5))`, not Rust's round-half-away.
 pub fn round_half_up(x: f64) -> i64 {
     (x + 0.5).floor() as i64
 }
@@ -683,9 +725,7 @@ fn json_str_len(s: &str) -> usize {
     n
 }
 
-/// The UTF-16 length of `json.dumps(value, separators=(",", ":"), ensure_ascii=False)`, without building it: key order is
-/// irrelevant to a length, and no float's digits change under either encoder. sessionfold.py:531,536. (The cron char
-/// count at 3096 uses Python's DEFAULT separators — see [`py_json_len_spaced`].)
+/// The UTF-16 length of `json.dumps(value, separators=(",", ":"), ensure_ascii=False)`, without building it: key order is irrelevant to a length, and no float's digits change under either encoder.
 pub fn py_json_len(v: &Value) -> usize {
     match v {
         Value::Null => 4,
@@ -716,10 +756,7 @@ pub fn json_compact_len(v: &Value) -> usize {
     py_json_len(v)
 }
 
-/// The UTF-16 length of `json.dumps(value, ensure_ascii=False)` with Python's DEFAULT separators (`", "` between items,
-/// `": "` after a key) — the encoding `_without_cancelled_crons` measures to count the chars it drops. sessionfold.py:3096.
-/// The length is compact's plus one extra byte per separator: `(n-1)` in an array, `2*m - 1` in an object (a space after
-/// each of `m` colons and after each of `m-1` commas).
+/// The UTF-16 length of `json.dumps(value, ensure_ascii=False)` with Python's DEFAULT separators (`", "` between items, `": "` after a key) — the encoding `_without_cancelled_crons` measures to count the chars it drops.
 pub fn py_json_len_spaced(v: &Value) -> usize {
     match v {
         Value::Null | Value::Bool(_) | Value::Number(_) | Value::String(_) => py_json_len(v),
@@ -733,7 +770,7 @@ pub fn py_json_len_spaced(v: &Value) -> usize {
     }
 }
 
-/// `_block_chars` — one content block's characters as the harness counts them. sessionfold.py:519-536.
+/// `_block_chars` — one content block's characters as the harness counts them.
 pub fn block_chars(b: &Value) -> usize {
     if let Value::String(s) = b {
         return jslen(s);
@@ -755,7 +792,7 @@ pub fn block_chars(b: &Value) -> usize {
     }
 }
 
-/// `_chars` — a content value's characters: a string, or the sum of its blocks. sessionfold.py:539-544.
+/// `_chars` — a content value's characters: a string, or the sum of its blocks.
 pub fn chars(c: &Value) -> usize {
     match c {
         Value::String(s) => jslen(s),
@@ -764,7 +801,7 @@ pub fn chars(c: &Value) -> usize {
     }
 }
 
-/// `rendered_chars` — what an attachment's rendered rows put in front of the model. sessionfold.py:547-558.
+/// `rendered_chars` — what an attachment's rendered rows put in front of the model.
 pub fn rendered_chars(d: &Value) -> usize {
     if let Some(Value::Array(r)) = get(d, "rendered") {
         if !r.is_empty()
@@ -804,7 +841,7 @@ pub fn rendered_chars(d: &Value) -> usize {
     }
 }
 
-/// `sent_chars` — what one record puts in front of the model, in characters (0 for harness state). sessionfold.py:561-572.
+/// `sent_chars` — what one record puts in front of the model, in characters (0 for harness state).
 pub fn sent_chars(d: &Value) -> usize {
     if get(d, "isVirtual") == Some(&Value::Bool(true)) {
         return 0;
@@ -816,8 +853,7 @@ pub fn sent_chars(d: &Value) -> usize {
     }
 }
 
-/// `signature_chars` — the reasoning-signature characters of an assistant record. sessionfold.py:3971-3976. gen3 sums
-/// `len(...)` (Python code points) over `signature`/`data`; `py_len_opt`, not the UTF-16 `jslen_opt`.
+/// `signature_chars` — the reasoning-signature characters of an assistant record.
 pub fn signature_chars(d: &Value) -> usize {
     if get_str(d, "type") != Some("assistant") {
         return 0;
@@ -829,9 +865,8 @@ pub fn signature_chars(d: &Value) -> usize {
         .sum()
 }
 
-// ---------------------------------------------------------------- counted usage (sessionfold.py:575-609)
 
-/// Where a counted usage number came from. sessionfold.py:608-609.
+/// Where a counted usage number came from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UsageFrom {
     IterationsLast,
@@ -847,7 +882,7 @@ impl UsageFrom {
     }
 }
 
-/// A counted assistant usage: (prompt tokens, output tokens, where). sessionfold.py:575-609.
+/// A counted assistant usage: (prompt tokens, output tokens, where).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Usage {
     pub prompt: i64,
@@ -878,8 +913,7 @@ fn usage_numbers(row: &Value) -> Option<(i64, i64)> {
     Some((prompt, vals[1]))
 }
 
-/// `counted_usage` — (tokens the harness reads, where from) for an assistant record that counts, else None. The
-/// non-strict form (the reader) answers None on a malformed usage; `strict` turns that into a refusal. sessionfold.py:575-609.
+/// `counted_usage` — (tokens the harness reads, where from) for an assistant record that counts, else None.
 pub fn counted_usage(d: &Value, strict: bool) -> Result<Option<Usage>, Error> {
     if get_str(d, "type") != Some("assistant") {
         return Ok(None);
@@ -936,9 +970,8 @@ pub fn counted_usage(d: &Value, strict: bool) -> Result<Option<Usage>, Error> {
     Ok(Some(Usage { prompt: top.0, output: top.1, from: UsageFrom::TopLevel }))
 }
 
-// ---------------------------------------------------------------- limits, chain, harness size (sessionfold.py:612-689)
 
-/// `limits` — (compacts at, refuses at) for a session, as Claude Code decides before each request. sessionfold.py:633-640.
+/// `limits` — (compacts at, refuses at) for a session, as Claude Code decides before each request.
 pub fn limits(window: f64, pct: f64, max_out: i64) -> (i64, i64) {
     let u = window.max(100000.0) as i64 - max_out.min(20000);
     let compact = if pct > 0.0 && pct <= 100.0 {
@@ -950,9 +983,6 @@ pub fn limits(window: f64, pct: f64, max_out: i64) -> (i64, i64) {
 }
 
 /// `chain` — the records a resume loads: the parent walk from the newest message, cut at its newest compact_boundary.
-/// sessionfold.py:612-630.
-/// The records are BORROWED: a session that never compacted has every record on its chain (12-08, a clone here held a
-/// second copy of a 1.7 GB session for the size estimate).
 pub fn chain(recs: &[(i64, Value)]) -> Vec<&(i64, Value)> {
     let mut by: HashMap<String, usize> = HashMap::new();
     for (idx, (_, d)) in recs.iter().enumerate() {
@@ -1002,7 +1032,7 @@ pub fn chain(recs: &[(i64, Value)]) -> Vec<&(i64, Value)> {
     out.into_iter().map(|i| &recs[i]).collect()
 }
 
-/// `harness_size` — the decision Claude Code makes on resuming a file, dry: (size, threshold, where). sessionfold.py:643-667.
+/// `harness_size` — the decision Claude Code makes on resuming a file, dry: (size, threshold, where).
 pub fn harness_size(
     recs: &[(i64, Value)],
     window: f64,
@@ -1065,17 +1095,11 @@ pub fn harness_size(
     Ok((tokens + tail, limits(window, pct, max_out).0, where_))
 }
 
-/// `resumable` — (size, refuses at, source of the number) for the session file at `path`, read from its last
-/// `tail_bytes`; size is None when the tail holds no counted request and the file is longer than the tail. sessionfold.py:670-689.
+/// `resumable` — (size, refuses at, source of the number) for the session file at `path`, read from its last `tail_bytes`; size is None when the tail holds no counted request and the file is longer than the tail.
 pub fn resumable(path: &str, tail_bytes: u64, window: f64) -> Result<(Option<i64>, i64, String), Error> {
-    use std::io::{Read, Seek, SeekFrom};
-    let mut file = std::fs::File::open(path).map_err(|e| Error::unreadable(format!("{path}: {e}")))?;
-    let size = file.metadata().map_err(|e| Error::unreadable(format!("{path}: {e}")))?.len();
-    let whole = size <= tail_bytes;
-    file.seek(SeekFrom::Start(size.saturating_sub(tail_bytes)))
+    let (raw, cut) = fleetd_infra::fs::read_no_follow(std::path::Path::new(path), tail_bytes, true)
         .map_err(|e| Error::unreadable(format!("{path}: {e}")))?;
-    let mut raw = Vec::new();
-    file.read_to_end(&mut raw).map_err(|e| Error::unreadable(format!("{path}: {e}")))?;
+    let whole = !cut;
     let lines: Vec<&[u8]> = {
         let split: Vec<&[u8]> = raw.split(|b| *b == b'\n').collect();
         if whole { split } else { split.into_iter().skip(1).collect() }
@@ -1092,10 +1116,8 @@ pub fn resumable(path: &str, tail_bytes: u64, window: f64) -> Result<(Option<i64
     Ok((if where_ == "no usage" && !whole { None } else { Some(size_out) }, limits(window, 93.0, 20000).1, where_))
 }
 
-// ---------------------------------------------------------------- the target contract (sessionfold.py:153-202)
 
-/// `fold_target` — the one target contract: `min(target, bound)`, with `None` a zero target. Both a whole number within
-/// their own ceilings; a target over the bound is the bound. sessionfold.py:179-192.
+/// `fold_target` — the one target contract: `min(target, bound)`, with `None` a zero target.
 pub fn fold_target(target: Option<i64>, bound: i64) -> Result<i64, Error> {
     let target = target.unwrap_or(0);
     if !(1..=TOKEN_CEILING).contains(&bound) {
@@ -1111,7 +1133,7 @@ pub fn fold_target(target: Option<i64>, bound: i64) -> Result<i64, Error> {
     Ok(target.min(bound))
 }
 
-/// `fill_kinds` — [[kind, tokens, records]] of the `top` record kinds that fill a fold, largest first. sessionfold.py:153-173.
+/// `fill_kinds` — [[kind, tokens, records]] of the `top` record kinds that fill a fold, largest first.
 pub fn fill_kinds(records: &[Value], per_char: f64, top: usize) -> Vec<(String, i64, i64)> {
     let mut tally: Vec<(String, [i64; 2])> = Vec::new();
     let mut index: HashMap<String, usize> = HashMap::new();
@@ -1167,32 +1189,541 @@ pub fn fill_kinds(records: &[Value], per_char: f64, top: usize) -> Vec<(String, 
         .collect()
 }
 
-// ---------------------------------------------------------------- make's bound check (sessionfold.py:4461-4501)
 
-/// The setting the fold's bound is read from: gen3 `fleetd/seats/fold.py:154` `settings_of`.
 pub const BOUND_SETTING: &str = "compaction.fold_bound_tokens";
-/// Its shipped default: gen3 `fleetd/defaults.d/compaction.json` (and `make`'s own `bound=650000`, sessionfold.py:4400).
-/// A reader with no catalog-resolving settings in reach (healthtick reads the bones file's raw layer) still owes gen3's
-/// shipped default, not a private one.
 pub const BOUND_DEFAULT: i64 = 650_000;
-/// The setting the fold's newest whole seconds are read from: gen3 `fleetd/seats/fold.py:154` `settings_of`
-/// (`keep_recent_s`), which rides the fold's knobs into the child's job (fold.py:590 `foldjob.spec`, foldjob.py:462,
-/// :600) and runs `sessionfold.windows`' ladder (4734): the newest seconds of the session a fold keeps whole.
 pub const KEEP_RECENT_SETTING: &str = "compaction.fold_keep_recent_s";
-/// The window `make` reads its written fold at: gen3 `harness_size(written)` takes the default `window=1000000`
-/// (sessionfold.py:643), so its threshold is `limits()[0]`, 911,400 tokens.
+pub const KEEP_RECENT_TOKENS_SETTING: &str = "compaction.fold_keep_recent_tokens";
+pub const COLLAPSE_AFTER_SETTING: &str = "compaction.fold_collapse_after_s";
+pub const BEACON_PATTERNS_SETTING: &str = "compaction.fold_beacon_patterns";
+pub const JOURNAL_DIRS_SETTING: &str = "compaction.fold_journal_dirs";
+
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct FoldKnobs {
+    pub bound: i64,
+    pub keep_recent_s: Option<i64>,
+    pub keep_recent_tokens: Option<i64>,
+    pub collapse_after_s: Option<i64>,
+    pub beacon_patterns: Option<Vec<String>>,
+    pub journal_dir: Option<String>,
+}
+
+impl FoldKnobs {
+    /// Only a bound: every other knob at the fold's own value.
+    pub fn bound(bound: i64) -> Self {
+        FoldKnobs { bound, ..FoldKnobs::default() }
+    }
+
+    pub fn of_job(job: &Value) -> Result<Self, String> {
+        let Some(bound) = job.pointer("/knobs/bound").and_then(Value::as_i64) else {
+            return Err("the job names no fold bound (knobs.bound)".to_owned());
+        };
+        let whole = |key: &str| -> Result<Option<i64>, String> {
+            match job.pointer(&format!("/knobs/{key}")) {
+                None | Some(Value::Null) => Ok(None),
+                Some(v) => v.as_i64().map(Some).ok_or_else(|| format!("the job's knobs.{key} is not a whole number: {v}")),
+            }
+        };
+        let beacon_patterns = match job.pointer("/knobs/beacon_patterns") {
+            None | Some(Value::Null) => None,
+            Some(Value::Array(items)) => Some(
+                items
+                    .iter()
+                    .map(|p| p.as_str().map(str::to_owned).ok_or_else(|| format!("the job's knobs.beacon_patterns holds a non-text pattern: {p}")))
+                    .collect::<Result<Vec<_>, _>>()?,
+            ),
+            Some(v) => return Err(format!("the job's knobs.beacon_patterns is not a list: {v}")),
+        };
+        let journal_dir = match job.pointer("/knobs/journal_dir") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(s)) => Some(s.clone()),
+            Some(v) => return Err(format!("the job's knobs.journal_dir is not text: {v}")),
+        };
+        Ok(FoldKnobs {
+            bound,
+            keep_recent_s: whole("keep_recent_s")?,
+            keep_recent_tokens: whole("keep_recent_tokens")?,
+            collapse_after_s: whole("collapse_after_s")?,
+            beacon_patterns,
+            journal_dir,
+        })
+    }
+
+    pub fn apply(&self, fold: &mut Fold) {
+        if let Some(n) = self.keep_recent_s {
+            fold.keep_recent_s = n;
+        }
+        if let Some(n) = self.keep_recent_tokens {
+            fold.keep_recent_tokens = n;
+        }
+        if let Some(n) = self.collapse_after_s {
+            fold.collapse_after_s = n;
+        }
+        if let Some(p) = &self.beacon_patterns {
+            fold.beacon_patterns = p.clone();
+        }
+        if let Some(j) = &self.journal_dir {
+            fold.journal = j.clone();
+        }
+    }
+}
+pub const STAT_REPLIES_CONDENSED: &str = "assistant replies condensed (over bound)";
+pub const STAT_OWNERS_CONDENSED: &str = "owner words condensed (over bound)";
+/// Maximum characters kept in the one-line head of a condensed over-bound reply or owner message.
+const OWNER_SHED_HEAD_CHARS: usize = 120;
 pub const MAKE_WINDOW: f64 = 1_000_000.0;
 
-/// What `make` reads off the fold it wrote, beside the bound (sessionfold.py:4463, 4467-4479).
+/// Condense an older assistant reply into a single-line marker carrying its stable id, source session id,
+/// original UTF-16 char count, retrieval command (`cv show <session> --around <id> --context 0`), and
+/// whitespace-collapsed one-line head.
+pub fn condense_reply_line(source_id: &str, id: &str, text: &str, orig_chars: usize) -> String {
+    condense_line("reply", source_id, id, text, orig_chars)
+}
+
+/// Condense an older owner word into a single-line marker carrying its stable id, source session id,
+/// original UTF-16 char count, retrieval command (`cv show <session> --around <id> --context 0`), and
+/// whitespace-collapsed one-line head.
+pub fn condense_owner_line(source_id: &str, id: &str, text: &str, orig_chars: usize) -> String {
+    condense_line("owner word", source_id, id, text, orig_chars)
+}
+
+fn condense_line(kind: &str, source_id: &str, id: &str, text: &str, orig_chars: usize) -> String {
+    let clean_src = one_line_words(source_id);
+    let clean_id = one_line_words(id);
+    let collapsed = one_line_words(text);
+    let head = if collapsed.chars().count() > OWNER_SHED_HEAD_CHARS {
+        let prefix: String = collapsed.chars().take(OWNER_SHED_HEAD_CHARS).collect();
+        format!("{prefix}\u{2026}")
+    } else {
+        collapsed
+    };
+    if head.is_empty() {
+        format!("{MARK}{kind} {clean_id}, {orig_chars} chars | cv show {clean_src} --around {clean_id} --context 0]")
+    } else {
+        format!(
+            "{MARK}{kind} {clean_id}, {orig_chars} chars | cv show {clean_src} --around {clean_id} --context 0 \u{2014} {head}]"
+        )
+    }
+}
+
+fn one_line_words(s: &str) -> String {
+    s.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn assistant_text_chars(d: &Value) -> usize {
+    assistant_texts(d)
+        .into_iter()
+        .map(|b| jslen_opt(get(b, "text").and_then(Value::as_str)))
+        .sum()
+}
+
+fn assistant_joined_text(d: &Value) -> String {
+    assistant_texts(d)
+        .into_iter()
+        .filter_map(|b| get(b, "text").and_then(Value::as_str))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// Replace all `type == "text"` blocks in an assistant record's `message.content` array with one
+/// `{"type": "text", "text": line}` block at the first text block's position, preserving every
+/// non-text block (`tool_use`, `thinking`, `redacted_thinking`, etc.) in order.
+fn set_assistant_text(d: &mut Value, line: &str) {
+    let Some(Value::Array(blocks)) = d
+        .get_mut("message")
+        .and_then(Value::as_object_mut)
+        .and_then(|m| m.get_mut("content"))
+    else {
+        return;
+    };
+    let mut out = Vec::with_capacity(blocks.len());
+    let mut placed = false;
+    for b in blocks.drain(..) {
+        if get_str(&b, "type") == Some("text") {
+            if !placed {
+                out.push(serde_json::json!({"type": "text", "text": line}));
+                placed = true;
+            }
+        } else {
+            out.push(b);
+        }
+    }
+    *blocks = out;
+}
+
+fn midturn_text(d: &Value) -> String {
+    if let Some(Value::Array(r)) = get(d, "rendered") {
+        let joined = r
+            .iter()
+            .filter_map(|x| get(x, "content"))
+            .map(block_text)
+            .filter(|s| !s.is_empty())
+            .collect::<Vec<_>>()
+            .join("\n");
+        if !joined.is_empty() {
+            return joined;
+        }
+    }
+    attachment(d).and_then(|a| get_str(a, "prompt")).unwrap_or("").to_owned()
+}
+
+/// Find the usage anchor index (start of the last counted assistant message group) and its chars-per-token
+/// divisor (`4` for `LEGACY4`, `3` otherwise), matching [`harness_size`] and [`set_usage`].
+fn usage_anchor(records: &[Value]) -> Result<Option<(usize, i64)>, Error> {
+    for k in (0..records.len()).rev() {
+        let d = &records[k];
+        if counted_usage(d, true)?.is_some() {
+            let mid = get(d, "message").and_then(|m| get_str(m, "id")).map(str::to_owned);
+            let mut j = k;
+            for y in (0..k).rev() {
+                let dm = &records[y];
+                let vid = if get_str(dm, "type") == Some("assistant") {
+                    get(dm, "message").and_then(|m| get_str(m, "id"))
+                } else {
+                    None
+                };
+                if vid.is_some() && vid == mid.as_deref() {
+                    j = y;
+                } else if vid.is_some() {
+                    break;
+                }
+            }
+            let model = get(d, "message").and_then(|m| get_str(m, "model")).unwrap_or("");
+            let bpt: i64 = if LEGACY4.iter().any(|x| model.starts_with(x)) { 4 } else { 3 };
+            return Ok(Some((j, bpt)));
+        }
+    }
+    Ok(None)
+}
+
+/// What [`check_bound`] (`harness_size` after `set_usage`) will read for `records` followed by a notice of
+/// `note_chars` UTF-16 code units, without cloning `records`.
+pub fn projected_size_with_notice(records: &[Value], est_total: i64, note_chars: usize) -> Result<i64, Error> {
+    match usage_anchor(records)? {
+        Some((j, bpt)) => {
+            let mut tail: i64 = records
+                .iter()
+                .skip(j + 1)
+                .map(|d| round_half_up(sent_chars(d) as f64 / bpt as f64))
+                .sum();
+            tail += round_half_up(note_chars as f64 / bpt as f64);
+            Ok(est_total.max(1 + tail))
+        }
+        None => {
+            let mut total: i64 = records
+                .iter()
+                .map(|d| round_half_up(sent_chars(d) as f64 / 3.0))
+                .sum();
+            total += round_half_up(note_chars as f64 / 3.0);
+            Ok(total)
+        }
+    }
+}
+
+struct FoldSizer {
+    use_source_model: bool,
+    source_overhead_f: f64,
+    cal_per_char: f64,
+    per_char: f64,
+    note_tokens: i64,
+    anchor: Option<(usize, i64)>,
+    cur_fold_chars: i64,
+    cur_tail_tokens: i64,
+}
+
+impl FoldSizer {
+    fn from_records(
+        records: &[Value],
+        per_char: f64,
+        source: Option<(&SourceSize, usize)>,
+    ) -> Result<Self, Error> {
+        let cur_fold_chars: i64 = records.iter().map(sent_chars).map(|n| n as i64).sum();
+        let Some((src, note_chars)) = source else {
+            return Ok(Self {
+                use_source_model: false,
+                source_overhead_f: 0.0,
+                cal_per_char: per_char,
+                per_char,
+                note_tokens: 0,
+                anchor: None,
+                cur_fold_chars,
+                cur_tail_tokens: 0,
+            });
+        };
+        let fold_sig: i64 = records.iter().map(signature_chars).map(|n| n as i64).sum();
+        let source_overhead_f = (src.real as f64
+            - src.cal.per_char * src.src_chars as f64
+            + src.cal.per_sig * (fold_sig - src.src_sig) as f64)
+            .max(0.0);
+        let note_delta = per_char * note_chars as f64;
+        if !note_delta.is_finite() {
+            return Err(refused("fold notice size estimate is non-finite"));
+        }
+        let note_tokens = round_half_up(note_delta);
+        let anchor = usage_anchor(records)?;
+        let cur_tail_tokens = match anchor {
+            Some((j, bpt)) => {
+                records
+                    .iter()
+                    .skip(j + 1)
+                    .map(|d| round_half_up(sent_chars(d) as f64 / bpt as f64))
+                    .sum::<i64>()
+                    + round_half_up(note_chars as f64 / bpt as f64)
+            }
+            None => {
+                records
+                    .iter()
+                    .map(|d| round_half_up(sent_chars(d) as f64 / 3.0))
+                    .sum::<i64>()
+                    + round_half_up(note_chars as f64 / 3.0)
+            }
+        };
+        Ok(Self {
+            use_source_model: true,
+            source_overhead_f,
+            cal_per_char: src.cal.per_char,
+            per_char,
+            note_tokens,
+            anchor,
+            cur_fold_chars,
+            cur_tail_tokens,
+        })
+    }
+
+    fn current_tokens(&self) -> i64 {
+        if !self.use_source_model {
+            return round_half_up(self.per_char * self.cur_fold_chars as f64);
+        }
+        match self.anchor {
+            Some(_) => {
+                let est = (self.source_overhead_f + self.cal_per_char * self.cur_fold_chars as f64).round() as i64;
+                est.saturating_add(self.note_tokens).max(1 + self.cur_tail_tokens)
+            }
+            None => self.cur_tail_tokens,
+        }
+    }
+
+    fn on_record_shrunk(&mut self, idx: usize, orig_rec_sent: usize, after_rec_sent: usize) {
+        self.cur_fold_chars = self
+            .cur_fold_chars
+            .saturating_sub(orig_rec_sent as i64)
+            .saturating_add(after_rec_sent as i64);
+        if !self.use_source_model {
+            return;
+        }
+        match self.anchor {
+            Some((j, bpt)) if idx > j => {
+                self.cur_tail_tokens = self
+                    .cur_tail_tokens
+                    .saturating_sub(round_half_up(orig_rec_sent as f64 / bpt as f64))
+                    .saturating_add(round_half_up(after_rec_sent as f64 / bpt as f64));
+            }
+            None => {
+                self.cur_tail_tokens = self
+                    .cur_tail_tokens
+                    .saturating_sub(round_half_up(orig_rec_sent as f64 / 3.0))
+                    .saturating_add(round_half_up(after_rec_sent as f64 / 3.0));
+            }
+            _ => {}
+        }
+    }
+}
+
+/// What [`shed_over_bound`] condensed when a fold exceeded its bound.
+/// Every shortened line stands once in place in the chain — never duplicated into the fold notice carry.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OwnerShed {
+    pub limit_tokens: i64,
+    pub fold_before: i64,
+    pub fold_after: i64,
+    pub protected_before: i64,
+    pub protected_after: i64,
+    pub replies_condensed: usize,
+    pub replies_kept_whole: usize,
+    pub condensed_reply_ids: BTreeSet<String>,
+    pub reply_chars_before: i64,
+    pub reply_chars_after: i64,
+    pub condensed: usize,
+    pub kept_whole: usize,
+    pub condensed_ids: BTreeSet<String>,
+    pub chars_before: i64,
+    pub chars_after: i64,
+}
+
+/// Pass `Some((source, note_chars))` to price the fold with its exact source calibration and notice size,
+/// or `None` to price `records` directly at `per_char`.
+pub fn shed_over_bound(
+    records: &mut [Value],
+    source_id: &str,
+    per_char: f64,
+    bound: i64,
+    source: Option<(&SourceSize, usize)>,
+) -> Result<OwnerShed, Error> {
+    fold_target(None, bound)?;
+    if !per_char.is_finite() || per_char <= 0.0 {
+        return Err(refused(format!(
+            "over-bound shedding requires a positive finite per_char rate, got {per_char}"
+        )));
+    }
+    let limit_tokens = bound.min(limits(MAKE_WINDOW, 93.0, 20_000).0);
+    let mut sizer = FoldSizer::from_records(records, per_char, source)?;
+    let fold_before = sizer.current_tokens();
+    let mut cur_protected_chars = protected_chars(records);
+    let protected_before = round_half_up(per_char * cur_protected_chars as f64);
+
+    let reply_indices: Vec<usize> = records
+        .iter()
+        .enumerate()
+        .filter(|(_, d)| !assistant_texts(d).is_empty())
+        .map(|(i, _)| i)
+        .collect();
+    let owner_indices: Vec<usize> = records
+        .iter()
+        .enumerate()
+        .filter(|(_, d)| !is_kept_note(d) && (is_human(d) || is_midturn(d)))
+        .map(|(i, _)| i)
+        .collect();
+
+    // 1. Nothing is shortened while the fold is under its bound.
+    if fold_before < limit_tokens {
+        return Ok(OwnerShed {
+            limit_tokens,
+            fold_before,
+            fold_after: fold_before,
+            protected_before,
+            protected_after: protected_before,
+            replies_condensed: 0,
+            replies_kept_whole: reply_indices.len(),
+            condensed_reply_ids: BTreeSet::new(),
+            reply_chars_before: 0,
+            reply_chars_after: 0,
+            condensed: 0,
+            kept_whole: owner_indices.len(),
+            condensed_ids: BTreeSet::new(),
+            chars_before: 0,
+            chars_after: 0,
+        });
+    }
+
+    // 2. Over the bound: the seat's own oldest replies go first, one line each with their id.
+    let mut condensed_reply_ids = BTreeSet::new();
+    let mut reply_chars_before = 0i64;
+    let mut reply_chars_after = 0i64;
+    for &idx in &reply_indices {
+        if sizer.current_tokens() < limit_tokens {
+            break;
+        }
+        let rec = &mut records[idx];
+        if get(rec, "isVirtual") == Some(&Value::Bool(true)) {
+            continue;
+        }
+        let Some(id) = get_str(rec, "uuid").map(str::to_owned) else { continue };
+        let orig_text_chars = assistant_text_chars(rec);
+        if orig_text_chars == 0 {
+            continue;
+        }
+        let text = assistant_joined_text(rec);
+        if is_marker(&text) {
+            continue;
+        }
+        let line = condense_reply_line(source_id, &id, &text, orig_text_chars);
+        let new_chars = jslen(&line);
+        if new_chars >= orig_text_chars {
+            continue;
+        }
+        let orig_rec_sent = sent_chars(rec);
+        set_assistant_text(rec, &line);
+        let after_rec_sent = sent_chars(rec);
+        let after_text_chars = assistant_text_chars(rec);
+        sizer.on_record_shrunk(idx, orig_rec_sent, after_rec_sent);
+        cur_protected_chars = cur_protected_chars
+            .saturating_sub(orig_text_chars as i64)
+            .saturating_add(after_text_chars as i64);
+        reply_chars_before += orig_text_chars as i64;
+        reply_chars_after += after_text_chars as i64;
+        condensed_reply_ids.insert(id);
+    }
+
+    // 3. Owner words only when shortening replies was not enough, oldest first, stopping as soon as it fits.
+    let mut condensed_ids = BTreeSet::new();
+    let mut chars_before = 0i64;
+    let mut chars_after = 0i64;
+    if sizer.current_tokens() >= limit_tokens && owner_indices.len() > 1 {
+        let max_candidates = owner_indices.len().saturating_sub(1);
+        for &idx in owner_indices.iter().take(max_candidates) {
+            if sizer.current_tokens() < limit_tokens {
+                break;
+            }
+            let rec = &mut records[idx];
+            let Some(id) = get_str(rec, "uuid").map(str::to_owned) else { continue };
+            let orig_chars = sent_chars(rec);
+            if orig_chars == 0 {
+                continue;
+            }
+            let (is_mid, text) = if is_midturn(rec) {
+                (true, midturn_text(rec))
+            } else {
+                // Never strip a user record carrying tool_result blocks or missing a message object.
+                if !results(rec).is_empty() || !rec.get("message").is_some_and(Value::is_object) {
+                    continue;
+                }
+                (false, content(rec).map(block_text).unwrap_or_default())
+            };
+            if is_marker(&text) {
+                continue;
+            }
+            let line = condense_owner_line(source_id, &id, &text, orig_chars);
+            let new_chars = jslen(&line);
+            // Never bloat a tiny owner message whose marker would be longer than the original.
+            if new_chars >= orig_chars {
+                continue;
+            }
+            if is_mid {
+                set_rendered(rec, &line);
+            } else {
+                set_message_content(rec, &line);
+            }
+            let after_rec_chars = sent_chars(rec);
+            sizer.on_record_shrunk(idx, orig_chars, after_rec_chars);
+            cur_protected_chars = cur_protected_chars
+                .saturating_sub(orig_chars as i64)
+                .saturating_add(after_rec_chars as i64);
+            chars_before += orig_chars as i64;
+            chars_after += after_rec_chars as i64;
+            condensed_ids.insert(id);
+        }
+    }
+
+    let replies_condensed = condensed_reply_ids.len();
+    let condensed = condensed_ids.len();
+    let fold_after = sizer.current_tokens();
+    let protected_after = round_half_up(per_char * cur_protected_chars as f64);
+    Ok(OwnerShed {
+        limit_tokens,
+        fold_before,
+        fold_after,
+        protected_before,
+        protected_after,
+        replies_condensed,
+        replies_kept_whole: reply_indices.len().saturating_sub(replies_condensed),
+        condensed_reply_ids,
+        reply_chars_before,
+        reply_chars_after,
+        condensed,
+        kept_whole: owner_indices.len().saturating_sub(condensed),
+        condensed_ids,
+        chars_before,
+        chars_after,
+    })
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct SizeReading {
     /// `harness_size(written)[0]`: what the harness would read on resuming the fold.
     pub harness_size: i64,
     /// `harness_size(written)[1]`: the compaction threshold at [`MAKE_WINDOW`].
     pub threshold: i64,
-    /// Where the reading came from (`anchor` in gen3's report).
     pub anchor: String,
-    /// The bound as asked (gen3's report keeps the raw `bound`, not `min(bound, threshold)`).
     pub bound: i64,
     /// The words kept whole, at the fold's own price: the floor no rung goes under.
     pub protected_tokens: i64,
@@ -1205,8 +1736,6 @@ pub enum Bound {
     Over(OverBound, SizeReading),
 }
 
-/// The chars `verify` keeps word for word in a written fold: every human turn, mid-turn message and kept note at its sent
-/// size, and every assistant text block at its UTF-16 length (sessionfold.py:4465-4466).
 pub fn protected_chars(written: &[Value]) -> i64 {
     let whole: usize = written.iter().filter(|d| is_human(d) || is_midturn(d) || is_kept_note(d)).map(sent_chars).sum();
     let texts: usize =
@@ -1214,14 +1743,6 @@ pub fn protected_chars(written: &[Value]) -> i64 {
     (whole + texts) as i64
 }
 
-/// `make`'s bound check (sessionfold.py:4463-4466, 4478, 4493-4501): read the WRITTEN fold as the harness would, and a
-/// fold that reads at or over `min(bound, threshold)` is [`Bound::Over`], carrying gen3's numbers `{harness_size,
-/// protected_tokens, bound: min(bound, threshold), fill}` and its `why` text, the JSON
-/// `{harness_size, bound, threshold, protected_tokens, violation_count, violations}`. `per_char` is the fold's own rate
-/// as `estimate` reports it (`cal["per_char"]`, rounded to 4 places). Nothing is placed on `Over`; that is the caller's.
-///
-/// gen3 joins this to `verify`'s violations (`if bad or size >= ...`, a violation refusing first). `verify` is not
-/// ported (see the module doc), so this answers the size half alone and its `why` names no violation.
 pub fn check_bound(written: &[Value], per_char: f64, bound: i64) -> Result<Bound, Error> {
     fold_target(None, bound)?;
     let numbered: Vec<(i64, Value)> = written.iter().cloned().zip(1..).map(|(d, i)| (i, d)).collect();
@@ -1232,8 +1753,6 @@ pub fn check_bound(written: &[Value], per_char: f64, bound: i64) -> Result<Bound
     if size < limit {
         return Ok(Bound::Within(reading));
     }
-    // gen3's report keys (sessionfold.py:4496-4497), through the base crate's encoder: compact and key-sorted, so the same
-    // JSON value as gen3's `json.dumps` text, not its byte spacing.
     let why = fleetd_infra::json::encode_compact_sorted(&serde_json::json!({
         "harness_size": size, "bound": bound, "threshold": thr, "protected_tokens": protected_tokens,
         "violation_count": 0, "violations": [],
@@ -1252,10 +1771,8 @@ pub fn check_bound(written: &[Value], per_char: f64, bound: i64) -> Result<Bound
     Ok(Bound::Over(OverBound { why, numbers }, reading))
 }
 
-// ---------------------------------------------------------------- provider refusal (sessionfold.py:232-285, proxygate.py:31-98)
 
-/// What a withheld tool result reads: the refusal's code, never the result's words. Compiles `WITHHELD_RESULT`
-/// (sessionfold.py:227-229).
+/// What a withheld tool result reads: the refusal's code, never the result's words.
 pub fn withheld_result(code: &str) -> String {
     format!(
         "[fleet withheld this tool result: the provider refused the request that carried it (content refusal: \
@@ -1265,7 +1782,6 @@ pub fn withheld_result(code: &str) -> String {
 }
 
 /// `_provider_answer` — an assistant record the provider answered (not an API error, not a `<synthetic>` local reply).
-/// sessionfold.py:232-239.
 pub fn provider_answer(d: &Value) -> bool {
     if get_str(d, "type") != Some("assistant") || truthy(get(d, "isApiErrorMessage").unwrap_or(&Value::Null)) {
         return false;
@@ -1273,11 +1789,10 @@ pub fn provider_answer(d: &Value) -> bool {
     !matches!(get(d, "message"), Some(m) if get_str(m, "model") == Some("<synthetic>"))
 }
 
-/// `refusal_code` — the proxy's typed content-refusal code, or None. One rule, shared with the seat-health
-/// reading: [`fleetd_bones::seat_passes::health::refusal_code`]. proxygate.py:84-98.
+/// `refusal_code` — the proxy's typed content-refusal code, or None.
 pub use fleetd_bones::seat_passes::health::refusal_code;
 
-/// The report `withhold_refused_turn` returns. sessionfold.py:285.
+/// The report `withhold_refused_turn` returns.
 #[derive(Debug, Clone, PartialEq)]
 pub struct WithholdReport {
     pub code: String,
@@ -1285,8 +1800,7 @@ pub struct WithholdReport {
     pub lines: Vec<i64>,
 }
 
-/// `withhold_refused_turn` — the session with the turn a provider REFUSED withheld, and what was withheld (None when
-/// the newest answer is not a content refusal). Records are copied before they change. sessionfold.py:242-285.
+/// `withhold_refused_turn` — the session with the turn a provider REFUSED withheld, and what was withheld (None when the newest answer is not a content refusal).
 pub fn withhold_refused_turn(recs: &[(i64, Value)]) -> (Vec<(i64, Value)>, Option<WithholdReport>) {
     let mut refusal_at: Option<usize> = None;
     let mut code: Option<String> = None;
@@ -1361,10 +1875,8 @@ pub fn withhold_refused_turn(recs: &[(i64, Value)]) -> (Vec<(i64, Value)>, Optio
     )
 }
 
-// ---------------------------------------------------------------- the logical history walk (sessionfold.py:361-506)
 
 /// `_source_session` — the owning session id: the newest record's `sessionId` that is not a sidechain, repl-mode or goal.
-/// sessionfold.py:361-363.
 pub fn source_session(recs: &[(i64, Value)]) -> Option<String> {
     recs.iter().rev().find_map(|(_, d)| {
         get_str(d, "uuid")?;
@@ -1379,7 +1891,7 @@ pub fn source_session(recs: &[(i64, Value)]) -> Option<String> {
     })
 }
 
-/// The added-record counters `history` reports. sessionfold.py:460.
+/// The added-record counters `history` reports.
 #[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize)]
 pub struct Added {
     pub human: i64,
@@ -1395,7 +1907,7 @@ impl Added {
     }
 }
 
-/// The report `history` returns. sessionfold.py:505-506.
+/// The report `history` returns.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct WalkReport {
     pub walked: i64,
@@ -1406,7 +1918,7 @@ pub struct WalkReport {
     pub compaction_rejoins: Vec<(i64, i64)>,
 }
 
-/// `_owned_goal` — a goal record owned by the source session. sessionfold.py:366-367.
+/// `_owned_goal` — a goal record owned by the source session.
 pub fn owned_goal(d: &Value, source_id: Option<&str>) -> bool {
     match source_id {
         Some(sid) => {
@@ -1416,7 +1928,7 @@ pub fn owned_goal(d: &Value, source_id: Option<&str>) -> bool {
     }
 }
 
-/// `_history_parent` — the parent, or a compact boundary's logical parent when it names none. sessionfold.py:370-372.
+/// `_history_parent` — the parent, or a compact boundary's logical parent when it names none.
 fn history_parent(d: &Value) -> Option<String> {
     let parent = get_str(d, "parentUuid");
     if parent.is_none() && get_str(d, "subtype") == Some("compact_boundary") {
@@ -1425,12 +1937,10 @@ fn history_parent(d: &Value) -> Option<String> {
     parent.map(str::to_owned)
 }
 
-/// Each record by its uuid, BORROWED from the source records: the walk never copies a record (12-08, a 1.7 GB session's
-/// fold held a second copy of every record here and the front died of it).
+/// Each record by its uuid, BORROWED from the source records: the walk never copies a record.
 type ByMap<'a> = HashMap<&'a str, (i64, &'a Value)>;
 
-/// `_dangling_compaction_parents` — infer an edge for ordinary fold history where a boundary's named parent was never
-/// written. sessionfold.py:375-396.
+/// `_dangling_compaction_parents` — infer an edge for ordinary fold history where a boundary's named parent was never written.
 fn dangling_compaction_parents(recs: &[(i64, Value)], by: &ByMap<'_>, source_id: Option<&str>) -> HashMap<String, String> {
     let uuid_count = recs.iter().filter(|(_, d)| get_str(d, "uuid").is_some()).count();
     let unambiguous = match source_id {
@@ -1487,7 +1997,6 @@ fn dangling_compaction_parents(recs: &[(i64, Value)], by: &ByMap<'_>, source_id:
 }
 
 /// `_preserved_parent` — where the walk goes on from a partial compaction's boundary at file line `line`, or None.
-/// sessionfold.py:399-412.
 fn preserved_parent(d: &Value, by: &ByMap<'_>, line: i64) -> Option<String> {
     let meta = get(d, "compactMetadata").cloned().unwrap_or(Value::Null);
     let kept = get(&meta, "preservedMessages").cloned().unwrap_or(Value::Null);
@@ -1517,16 +2026,14 @@ fn preserved_parent(d: &Value, by: &ByMap<'_>, line: i64) -> Option<String> {
     best.map(|(_, u)| u)
 }
 
-/// `history` — the logical history in file order: the walk from the newest record back through every compact_boundary,
-/// plus what the walk cannot reach and must not lose. Returns (records, report). sessionfold.py:415-506.
+/// `history` — the logical history in file order: the walk from the newest record back through every compact_boundary, plus what the walk cannot reach and must not lose.
 pub fn history(recs: &[(i64, Value)], source_id: Option<&str>) -> Result<(Vec<(i64, Value)>, WalkReport), Error> {
     let (kept, report) = history_positions(recs, source_id)?;
     Ok((kept.into_iter().map(|i| recs[i].clone()).collect(), report))
 }
 
-/// [`history`], MOVING each record it keeps out of `recs` (a null is left in its place) instead of copying it: the fold
-/// holds one copy of the session, not two (12-08: the copy was the larger half of a 1.7 GB session's fold). The records
-/// the history did not keep stay in `recs` as they were.
+/// [`history`], MOVING each record it keeps out of `recs` (a null is left in its place) instead of copying it: the
+/// fold holds one copy of the session, not two. The records the history did not keep stay in `recs` as they were.
 pub fn history_take(recs: &mut [(i64, Value)], source_id: Option<&str>) -> Result<(Vec<(i64, Value)>, WalkReport), Error> {
     let (kept, report) = history_positions(recs, source_id)?;
     Ok((kept.into_iter().map(|i| (recs[i].0, std::mem::take(&mut recs[i].1))).collect(), report))
@@ -1713,9 +2220,8 @@ fn history_positions(recs: &[(i64, Value)], source_id: Option<&str>) -> Result<(
     Ok((out, report))
 }
 
-// ---------------------------------------------------------------- line ranges and pointers (sessionfold.py:1137-1572)
 
-/// `_line_spans` — sorted lines as compact ranges ('3, 7-9, 12'); the whole min-max span past `cap` ranges. sessionfold.py:1137-1153.
+/// `_line_spans` — sorted lines as compact ranges ('3, 7-9, 12'); the whole min-max span past `cap` ranges.
 pub fn line_spans(lines: &[i64], cap: usize) -> String {
     let mut ordered: Vec<i64> = lines.to_vec();
     ordered.sort_unstable();
@@ -1750,8 +2256,7 @@ pub fn line_spans(lines: &[i64], cap: usize) -> String {
         .join(", ")
 }
 
-/// `_parse_line_ranges` — '3, 7-9, 12' -> [(3,3),(7,9),(12,12)], or None when malformed. A non-numeric part is a Python
-/// `ValueError`; here it is a refusal naming the part. sessionfold.py:1156-1174.
+/// `_parse_line_ranges` — '3, 7-9, 12' -> [(3,3),(7,9),(12,12)], or None when malformed.
 pub fn parse_line_ranges(spec: &str) -> Result<Option<Vec<(i64, i64)>>, Error> {
     let mut out = Vec::new();
     for part in spec.split(',') {
@@ -1785,7 +2290,7 @@ pub fn parse_line_ranges(spec: &str) -> Result<Option<Vec<(i64, i64)>>, Error> {
     Ok(if out.is_empty() { None } else { Some(out) })
 }
 
-/// `merge_line_ranges` — sort and coalesce overlapping or adjacent intervals, without lossy widening. sessionfold.py:1177-1189.
+/// `merge_line_ranges` — sort and coalesce overlapping or adjacent intervals, without lossy widening.
 pub fn merge_line_ranges(ranges: &[(i64, i64)]) -> Vec<(i64, i64)> {
     let mut ordered: Vec<(i64, i64)> = ranges
         .iter()
@@ -1807,12 +2312,12 @@ pub fn merge_line_ranges(ranges: &[(i64, i64)]) -> Vec<(i64, i64)> {
     merged
 }
 
-/// `format_line_ranges` — coalesced intervals as '3, 7-9, 12'. sessionfold.py:1192-1194.
+/// `format_line_ranges` — coalesced intervals as '3, 7-9, 12'.
 pub fn format_line_ranges(ranges: &[(i64, i64)]) -> String {
     format_ranges(ranges, ", ")
 }
 
-/// `format_compact_ranges` — coalesced intervals as '3,7-9,12'. sessionfold.py:1197-1199.
+/// `format_compact_ranges` — coalesced intervals as '3,7-9,12'.
 pub fn format_compact_ranges(ranges: &[(i64, i64)]) -> String {
     format_ranges(ranges, ",")
 }
@@ -1821,17 +2326,17 @@ fn format_ranges(ranges: &[(i64, i64)], sep: &str) -> String {
     merge_line_ranges(ranges).iter().map(|(a, b)| if a == b { a.to_string() } else { format!("{a}-{b}") }).collect::<Vec<_>>().join(sep)
 }
 
-/// `compact_pointer_text` — compact aliased pointer text. sessionfold.py:1202-1204.
+/// `compact_pointer_text` — compact aliased pointer text.
 pub fn compact_pointer_text(alias: &str, ranges: &[(i64, i64)]) -> String {
     format!("{MARK}{alias}:L{}]", format_compact_ranges(ranges))
 }
 
-/// `compact_reply_pointer_text` — compact aliased trimmed-reply pointer. sessionfold.py:1207-1209.
+/// `compact_reply_pointer_text` — compact aliased trimmed-reply pointer.
 pub fn compact_reply_pointer_text(alias: &str, line: i64) -> String {
     format!("{MARK}reply {alias}:L{line}]")
 }
 
-/// `grouped_pointer_text` — canonical grouped pointer text: compact alias form when `alias` is set, else full-session. sessionfold.py:1228-1232.
+/// `grouped_pointer_text` — canonical grouped pointer text: compact alias form when `alias` is set, else full-session.
 pub fn grouped_pointer_text(source: &str, ranges: &[(i64, i64)], count: i64, alias: Option<&str>) -> String {
     if let Some(a) = alias {
         return compact_pointer_text(a, ranges);
@@ -1839,7 +2344,7 @@ pub fn grouped_pointer_text(source: &str, ranges: &[(i64, i64)], count: i64, ali
     format!("{MARK}{count} pointers; source lines {} of {source}]", format_line_ranges(ranges))
 }
 
-/// One entry of a grouped pointer ('source', ranges, alias). sessionfold.py:1235-1248.
+/// One entry of a grouped pointer ('source', ranges, alias).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PointerEntry {
     pub source: String,
@@ -1847,7 +2352,7 @@ pub struct PointerEntry {
     pub alias: Option<String>,
 }
 
-/// `grouped_multi_pointer_text` — canonical multi-session grouped pointer text. sessionfold.py:1235-1248.
+/// `grouped_multi_pointer_text` — canonical multi-session grouped pointer text.
 pub fn grouped_multi_pointer_text(entries: &[PointerEntry], count: i64) -> String {
     if !entries.is_empty() && entries.iter().all(|e| e.alias.is_some()) {
         let body = entries
@@ -1865,7 +2370,7 @@ pub fn grouped_multi_pointer_text(entries: &[PointerEntry], count: i64) -> Strin
     format!("{MARK}{count} pointers; {parts}]")
 }
 
-/// A parsed fold pointer. sessionfold.py:1251-1337.
+/// A parsed fold pointer.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ParsedPointer {
     pub source: String,
@@ -1900,7 +2405,7 @@ fn match_alias_pointer(s: &str) -> Option<(String, String)> {
     Some((tok.to_owned(), rest.to_owned()))
 }
 
-/// `^\[folded\s+(\$S[1-9]\d*):L(ranges)\]$` — the standalone single-session aliased pointer. sessionfold.py:126,1301-1309.
+/// `^\[folded\s+(\$S[1-9]\d*):L(ranges)\]$` — the standalone single-session aliased pointer.
 fn match_bracket_alias_pointer(s: &str) -> Option<(String, String)> {
     let inner = s.strip_prefix(MARK)?.strip_suffix(']')?;
     // `\s+` between the mark and the token: MARK already ends in a space, so an extra space may follow or not.
@@ -2051,7 +2556,7 @@ fn consume_ranges_list(text: &str, start: usize) -> Option<usize> {
     }
 }
 
-/// `parse_alias_legend` — extract `{alias: session_id}` from fold notice legend lines (newest wins). sessionfold.py:1212-1225.
+/// `parse_alias_legend` — extract `{alias: session_id}` from fold notice legend lines (newest wins).
 pub fn parse_alias_legend(records: &[Value]) -> AliasMap {
     let mut mapping = AliasMap::new();
     for d in records {
@@ -2074,7 +2579,7 @@ pub fn parse_alias_legend(records: &[Value]) -> AliasMap {
     mapping
 }
 
-/// `_ALIAS_LEGEND_RE` — `(\$S[1-9]\d*)=(uuid36|uuid8)\b`, findAll. sessionfold.py:130-132.
+/// `_ALIAS_LEGEND_RE` — `(\$S[1-9]\d*)=(uuid36|uuid8)\b`, findAll.
 fn find_alias_legend(line: &str) -> Vec<(String, String)> {
     let mut out = Vec::new();
     let b = line.as_bytes();
@@ -2109,7 +2614,7 @@ fn find_alias_legend(line: &str) -> Vec<(String, String)> {
     out
 }
 
-/// `parse_pointer_marker` — parse a standalone single-line fold pointer record, or None. sessionfold.py:1251-1337.
+/// `parse_pointer_marker` — parse a standalone single-line fold pointer record, or None.
 pub fn parse_pointer_marker(d: &Value, aliases: Option<&AliasMap>) -> Option<ParsedPointer> {
     if !is_obj(d) || get_str(d, "type") != Some("user") {
         return None;
@@ -2291,9 +2796,8 @@ fn as_int(v: &Value) -> Option<i64> {
     }
 }
 
-// ---------------------------------------------------------------- recipe and topic (sessionfold.py:723-743)
 
-/// `recipe_of` — the selection's recipe, or None; an unknown recipe is a refusal. sessionfold.py:726-730.
+/// `recipe_of` — the selection's recipe, or None; an unknown recipe is a refusal.
 pub fn recipe_of(selection: Option<&Value>) -> Result<Option<String>, Error> {
     let name = selection.and_then(|s| get(s, "recipe"));
     match name {
@@ -2309,7 +2813,7 @@ pub fn recipe_of(selection: Option<&Value>) -> Result<Option<String>, Error> {
     }
 }
 
-/// `topic_of` — the selection's topic; only the expert recipe takes one, and it requires one. sessionfold.py:733-743.
+/// `topic_of` — the selection's topic; only the expert recipe takes one, and it requires one.
 pub fn topic_of(selection: Option<&Value>) -> Result<Option<String>, Error> {
     let sel = selection.unwrap_or(&Value::Null);
     let recipe = recipe_of(selection)?;
@@ -2326,10 +2830,8 @@ pub fn topic_of(selection: Option<&Value>) -> Result<Option<String>, Error> {
     Ok(None)
 }
 
-// ---------------------------------------------------------------- opening (sessionfold.py:2994-3005)
 
-/// `opening` — the kept head of a journal report: through the end of FOR THE NEXT STEP, else its opening block (at most
-/// 40 lines). Returns (kept, end line index, ftns). sessionfold.py:2994-3004.
+/// `opening` — the kept head of a journal report: through the end of FOR THE NEXT STEP, else its opening block (at most 40 lines).
 pub fn opening(text: &str, numbered: bool) -> (String, usize, bool) {
     let lines: Vec<&str> = text.split('\n').collect();
     let plain: Vec<String> = lines
@@ -2355,7 +2857,7 @@ pub fn opening(text: &str, numbered: bool) -> (String, usize, bool) {
     (lines[..e].join("\n"), e, false)
 }
 
-/// `NUMBERED.sub("", x, count=1)` — drop one leading `^\s*\d+\t`. sessionfold.py:82,2997.
+/// `NUMBERED.sub("", x, count=1)` — drop one leading `^\s*\d+\t`.
 fn strip_numbered_prefix(s: &str) -> String {
     let t = s.trim_start();
     let n_ws = s.len() - t.len();
@@ -2366,7 +2868,7 @@ fn strip_numbered_prefix(s: &str) -> String {
     format!("{}{}", &s[..n_ws], t)
 }
 
-/// `NEXT_STEP.match(x.strip())` — `#+\s*FOR THE NEXT STEP`, case-insensitive, at the start. sessionfold.py:81,2998.
+/// `NEXT_STEP.match(x.strip())` — `#+\s*FOR THE NEXT STEP`, case-insensitive, at the start.
 fn is_next_step(s: &str) -> bool {
     let hashes = s.bytes().take_while(|c| *c == b'#').count();
     if hashes == 0 {
@@ -2377,7 +2879,7 @@ fn is_next_step(s: &str) -> bool {
         .is_some_and(|head| head.eq_ignore_ascii_case("FOR THE NEXT STEP"))
 }
 
-/// `re.match(r"(#{1,2}\s|---\s*$)", plain[k].strip())` — a '#'-heading or a `---` rule at the start. sessionfold.py:3000.
+/// `re.match(r"(#{1,2}\s|---\s*$)", plain[k].strip())` — a '#'-heading or a `---` rule at the start.
 fn heading1_or_2(s: &str) -> bool {
     let hashes = s.bytes().take_while(|c| *c == b'#').count();
     if (1..=2).contains(&hashes) {
@@ -2390,29 +2892,25 @@ fn is_dash_rule(s: &str) -> bool {
     s.starts_with("---") && s[3..].chars().all(char::is_whitespace)
 }
 
-/// `re.match(r"##\s", plain[k].strip())` — a level-2 heading. sessionfold.py:3002.
+/// `re.match(r"##\s", plain[k].strip())` — a level-2 heading.
 fn is_h2(s: &str) -> bool {
     s.starts_with("##") && s.as_bytes().get(2).map(|c| c.is_ascii_whitespace()).unwrap_or(false)
 }
 
-// ---------------------------------------------------------------- text helpers (sessionfold.py:694-720, 3007)
 
-/// `_is_marker` on an optional string: gen3 has no guard, so a missing text is a refusal-shaped answer here; the caller
-/// that passes a real string gets the boolean. sessionfold.py:712-714.
 pub fn is_marker_opt(text: Option<&str>) -> Option<bool> {
     text.map(is_marker)
 }
 
-// ---------------------------------------------------------------- cancelled crons and pending one-shots (sessionfold.py:3011-3222)
 
-/// `_epoch_ms` — a timestamp's epoch milliseconds, or 0. sessionfold.py:3134-3136.
+/// `_epoch_ms` — a timestamp's epoch milliseconds, or 0.
 pub fn epoch_ms(value: Option<&str>) -> i64 {
     let Some(v) = value else { return 0 };
     let Some(stamp) = parse_aware_timestamp(v) else { return 0 };
     (stamp * 1000.0) as i64
 }
 
-/// `_aware_timestamp` — seconds since the epoch of an ISO timestamp, only when it carries a zone. sessionfold.py:950-955.
+/// `_aware_timestamp` — seconds since the epoch of an ISO timestamp, only when it carries a zone.
 pub fn parse_aware_timestamp(value: &str) -> Option<f64> {
     parse_iso8601(value)
 }
@@ -2506,7 +3004,7 @@ fn num_at(s: &str, at: usize, len: usize) -> Option<i64> {
     }
 }
 
-/// `datetime.fromtimestamp(t, timezone.utc).isoformat(timespec="seconds")` — `YYYY-MM-DDTHH:MM:SS+00:00`. foldknobs.py:152.
+/// `datetime.fromtimestamp(t, timezone.utc).isoformat(timespec="seconds")` — `YYYY-MM-DDTHH:MM:SS+00:00`.
 pub fn iso_utc_seconds(epoch: f64) -> String {
     let secs = epoch.floor() as i64;
     let rem = secs.rem_euclid(86400);
@@ -2514,12 +3012,8 @@ pub fn iso_utc_seconds(epoch: f64) -> String {
     format!("{y:04}-{m:02}-{d:02}T{:02}:{:02}:{:02}+00:00", rem / 3600, (rem % 3600) / 60, rem % 60)
 }
 
-// ---------------------------------------------------------------- cancelled crons and pending one-shots (sessionfold.py:3011-3222)
 
-/// `_without_cancelled_crons` — drop a CronCreate, its carry entries, its fires and wakes when a later CronDelete on this
-/// chain cancelled that generation. Returns (history, chars dropped). sessionfold.py:3015-3131.
-/// [`without_cancelled_crons`] over a history it may keep: with no CronDelete in it (nearly every session) the history
-/// comes back as it went in, never copied whole (`hist.to_vec()` was a second copy of the history at its peak).
+/// `_without_cancelled_crons` — drop a CronCreate, its carry entries, its fires and wakes when a later CronDelete on this chain cancelled that generation.
 pub fn without_cancelled_crons_owned(hist: Vec<(i64, Value)>) -> (Vec<(i64, Value)>, i64) {
     let deletes = hist.iter().any(|(_, d)| match content(d) {
         Some(Value::Array(a)) if get_str(d, "type").is_some() => {
@@ -2752,7 +3246,7 @@ pub fn without_cancelled_crons(hist: &[(i64, Value)]) -> (Vec<(i64, Value)>, i64
     (out, chars)
 }
 
-/// `_job_named` — a job id as a whole word inside `text`. sessionfold.py:3011-3012.
+/// `_job_named` — a job id as a whole word inside `text`.
 fn job_named(job: &str, text: &str) -> bool {
     let bytes = text.as_bytes();
     let jb = job.as_bytes();
@@ -2774,7 +3268,7 @@ fn job_named(job: &str, text: &str) -> bool {
     false
 }
 
-/// One pending one-shot. sessionfold.py:3139-3193.
+/// One pending one-shot.
 #[derive(Debug, Clone, PartialEq)]
 pub struct PendingOneshot {
     pub id: String,
@@ -2787,8 +3281,7 @@ pub struct PendingOneshot {
 }
 
 impl PendingOneshot {
-    /// The `session_cron_carry` task dict this one-shot is carried as: `{id, cron, prompt, createdAt, recurring:false}`,
-    /// dropping `_next` and `at`. sessionfold.py:3335-3374.
+    /// The `session_cron_carry` task dict this one-shot is carried as: `{id, cron, prompt, createdAt, recurring:false}`, dropping `_next` and `at`.
     pub fn as_carry_value(&self) -> Value {
         let mut m = serde_json::Map::new();
         m.insert("id".into(), Value::String(self.id.clone()));
@@ -2800,7 +3293,7 @@ impl PendingOneshot {
     }
 }
 
-/// `_pending_oneshots` — the one-shot session crons still owed on this chain. sessionfold.py:3139-3193.
+/// `_pending_oneshots` — the one-shot session crons still owed on this chain.
 pub fn pending_oneshots(hist: &[(i64, Value)]) -> Vec<PendingOneshot> {
     let mut creates: HashMap<String, (usize, Value)> = HashMap::new();
     let mut jobs: Vec<(String, PendingOneshot, Option<i64>)> = Vec::new();
@@ -2889,7 +3382,6 @@ pub fn pending_oneshots(hist: &[(i64, Value)]) -> Vec<PendingOneshot> {
 }
 
 /// The job id out of a scheduled-task result's text: `(?:Scheduled (?:one-shot|recurring) task|Created job)\s+([0-9A-Za-z_-]+)`.
-/// sessionfold.py:3169-3171.
 fn scheduled_job_id(text: &str) -> Option<String> {
     for head in ["Scheduled one-shot task", "Scheduled recurring task", "Created job"] {
         if let Some(at) = text.find(head) {
@@ -2910,9 +3402,8 @@ fn scheduled_job_id(text: &str) -> Option<String> {
     None
 }
 
-// ---------------------------------------------------------------- windows, paired, linear (sessionfold.py:4734, 3930-3968)
 
-/// One fold rung: the knobs a targeted fold tries. Key order matches gen3's dict for a stable comparison.
+/// One fold rung: the knobs a targeted fold tries.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Window {
     pub keep_recent_s: i64,
@@ -2935,7 +3426,6 @@ impl Window {
 }
 
 /// `windows` — the knobs a targeted fold tries, in order, each keeping less than the one before, deduped.
-/// sessionfold.py:4734-4766.
 pub fn windows(
     keep_recent_s: i64,
     keep_recent_tokens: i64,
@@ -2971,9 +3461,6 @@ pub fn windows(
     let w4 = Window { tight: true, ..w3.clone() };
     let mut out = vec![w0, w1, w2, w3, w4];
     if matches!(recipe, Some("lean") | Some("expert")) {
-        // Only the windows change: gen3 rebases every rung on out[0] and takes ONLY keep_recent_s/keep_recent_tokens
-        // from out[0], out[2], out[3] — the caller's drop_summaries, collapse_after_s and tight stay as given.
-        // sessionfold.py:4755-4757.
         let ws: Vec<Window> = [out[0].clone(), out[2].clone(), out[3].clone()]
             .into_iter()
             .map(|w| Window {
@@ -3000,8 +3487,7 @@ pub fn windows(
     kept
 }
 
-/// `paired` — move interrupted user turns after the matching tool results. Returns (records, moved, closed).
-/// sessionfold.py:3930-3953. `made_at` stamps any synthetic close record.
+/// `paired` — move interrupted user turns after the matching tool results.
 pub fn paired(records: &[Value], made_at: &str, close: bool, uuid: &dyn Fn() -> String) -> (Vec<Value>, i64, i64) {
     let mut out: Vec<Value> = Vec::new();
     let mut pending: BTreeSet<String> = BTreeSet::new();
@@ -3066,7 +3552,6 @@ pub fn paired(records: &[Value], made_at: &str, close: bool, uuid: &dyn Fn() -> 
 }
 
 /// `linear` — one chain in order: each record's parent is the one before it; boundaries gone, session id one.
-/// sessionfold.py:3956-3968.
 pub fn linear(records: &[Value], session_id: &str) -> Vec<Value> {
     let mut parent: Option<String> = None;
     let mut out = Vec::with_capacity(records.len());
@@ -3093,7 +3578,6 @@ pub fn linear(records: &[Value], session_id: &str) -> Vec<Value> {
     out
 }
 
-// ---------------------------------------------------------------- calibrate / estimate / set_usage (sessionfold.py:3979-4137)
 
 /// A least-squares fit result: the coefficients (`[intercept, x1, ..., xk]`) or None when singular.
 fn solve(rows: &[(Vec<f64>, f64)], k: usize) -> Option<Vec<f64>> {
@@ -3142,12 +3626,12 @@ pub struct Calibration {
     pub worst: Option<i64>,
 }
 
-/// `calibrate` — fit tokens-per-char and tokens-per-signature-char on the source's own requests. sessionfold.py:4001-4022.
+/// `calibrate` — fit tokens-per-char and tokens-per-signature-char on the source's own requests.
 pub fn calibrate(src_recs: &[(i64, Value)]) -> Calibration {
     calibrate_on(src_recs, None, 20)
 }
 
-/// `calibrate(src_recs, least=20, ch=None)` with an optional precomputed chain. sessionfold.py:4001-4022.
+/// `calibrate(src_recs, least=20, ch=None)` with an optional precomputed chain.
 pub fn calibrate_on(src_recs: &[(i64, Value)], ch: Option<&[&(i64, Value)]>, least: usize) -> Calibration {
     let owned;
     let ch = match ch {
@@ -3174,8 +3658,6 @@ pub fn calibrate_on(src_recs: &[(i64, Value)], ch: Option<&[&(i64, Value)]>, lea
         sent += sent_chars(d) as i64;
         sig += signature_chars(d) as i64;
     }
-    // gen3 :4015 `rows = rows[1:]`: a SLICE, so an empty list stays empty. `remove(0)` panics on it, and a source with no
-    // counted usage (every fixture, and a real session before its first answer) reaches exactly that state.
     if !rows.is_empty() {
         rows.remove(0);
     }
@@ -3195,7 +3677,7 @@ pub fn calibrate_on(src_recs: &[(i64, Value)], ch: Option<&[&(i64, Value)]>, lea
     }
 }
 
-/// `_plain_rate` — calibrate for a source that sends no reasoning signatures. sessionfold.py:4025-4039.
+/// `_plain_rate` — calibrate for a source that sends no reasoning signatures.
 fn plain_rate(rows: &[(Vec<f64>, f64)], least: usize) -> Calibration {
     let mut i = rows.len() - 1;
     while i > 0 && rows[i - 1].1 <= rows[i].1 * 1.02 + 1000.0 {
@@ -3215,7 +3697,7 @@ fn plain_rate(rows: &[(Vec<f64>, f64)], least: usize) -> Calibration {
     }
 }
 
-/// The size an estimate reads. sessionfold.py:4066-4100.
+/// The size an estimate reads.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Estimate {
     pub est: i64,
@@ -3249,8 +3731,7 @@ fn round4(x: f64) -> Value {
     Value::from((x * 10_000.0).round() / 10_000.0)
 }
 
-/// `estimate` — the source's last real request plus the fitted cost of the difference the fold makes. `window`, `pct`,
-/// `max_out` size the source. sessionfold.py:4066-4100.
+/// `estimate` — the source's last real request plus the fitted cost of the difference the fold makes.
 pub fn estimate(
     src_recs: &[(i64, Value)],
     fold_records: &[Value],
@@ -3297,8 +3778,7 @@ pub fn estimate_from(src: &SourceSize, fold_records: &[Value], coef: Option<f64>
     Ok(Estimate { est: est_f.round() as i64, real, src_chars, fold_chars, cal })
 }
 
-/// `set_usage` — stamp the one chain so the harness reads `tokens` for the whole of it. Returns records changed.
-/// sessionfold.py:4103-4137. `window`, `pct`, `max_out` size the harness.
+/// `set_usage` — stamp the one chain so the harness reads `tokens` for the whole of it.
 pub fn set_usage(
     records: &mut [Value],
     tokens: i64,
@@ -3392,7 +3872,6 @@ pub fn set_usage(
 
 // ---------------------------------------------------------------- calibrate and the harness as a fold's own readers
 
-// ---------------------------------------------------------------- fold knobs (foldknobs.py:16-207)
 
 /// `compaction.fold_auto`.
 pub const AUTO: &str = "compaction.fold_auto";
@@ -3402,22 +3881,21 @@ pub const SEAT_WORDS: &str = "compaction.fold_seat_words";
 pub const SKIP_HARNESSES: &str = "compaction.fold_skip_harnesses";
 /// `compaction.fold_off_max_s`.
 pub const OFF_MAX: &str = "compaction.fold_off_max_s";
-/// The keys that may carry an off-window sidecar. foldknobs.py:20.
+/// The keys that may carry an off-window sidecar.
 pub const OFF_KEYS: [&str; 2] = [AUTO, SEAT_WORDS];
-/// The sidecar within the same override document. foldknobs.py:22.
+/// The sidecar within the same override document.
 pub const OFF_RECORDS: &str = "_autofold_off";
-/// The settings keys the `KNOBS` dict maps each word name to. foldknobs.py:32-33. `auto` reads the same
-/// `compaction.fold_auto` setting the word form writes (NOT the bare word `"auto"`).
+/// The settings keys the `KNOBS` dict maps each word name to.
 pub const KNOB_AUTO: &str = AUTO;
 pub const KNOB_TRIGGER_SHARE: &str = "compaction.fold_trigger_share";
 pub const KNOB_TARGET_TOKENS: &str = "compaction.fold_target_tokens";
-/// The seat-only knob names. foldknobs.py:34-35.
+/// The seat-only knob names.
 pub const OPTIONAL_KNOBS: [&str; 1] = ["range_tokens"];
 pub const MIN_RANGE_TOKENS: i64 = 20000;
-/// Harness name aliases. foldknobs.py:24.
+/// Harness name aliases.
 pub const HARNESS_ALIASES: [(&str, &str); 1] = [("claude-code", "claude-native")];
 
-/// `_off_word` — a `<seat>:auto=off|false` word. foldknobs.py:111-116.
+/// `_off_word` — a `<seat>:auto=off|false` word.
 fn off_word(word: &Value) -> bool {
     let Some(w) = word.as_str() else { return false };
     let (seat, rest) = match w.split_once(':') {
@@ -3431,7 +3909,7 @@ fn off_word(word: &Value) -> bool {
     !seat.is_empty() && !rest.is_empty() && name == "auto" && matches!(value.to_ascii_lowercase().as_str(), "off" | "false")
 }
 
-/// `requests_off` — does this settings value ask the fold to stand down. foldknobs.py:119-121.
+/// `requests_off` — does this settings value ask the fold to stand down.
 pub fn requests_off(key: &str, value: &Value) -> bool {
     (key == AUTO && value == &Value::Bool(false))
         || (key == SEAT_WORDS
@@ -3441,7 +3919,7 @@ pub fn requests_off(key: &str, value: &Value) -> bool {
                 .unwrap_or(false))
 }
 
-/// `without_off` — the value with this seat's off words removed (the `AUTO` key answers `true`). foldknobs.py:124-125.
+/// `without_off` — the value with this seat's off words removed (the `AUTO` key answers `true`).
 pub fn without_off(key: &str, value: &Value) -> Value {
     if key == AUTO {
         return Value::Bool(true);
@@ -3453,7 +3931,7 @@ pub fn without_off(key: &str, value: &Value) -> Value {
     Value::Array(words)
 }
 
-/// `effective` — the effective value and a source suffix, over an off-window sidecar. foldknobs.py:142-158.
+/// `effective` — the effective value and a source suffix, over an off-window sidecar.
 pub fn effective(
     key: &str,
     value: &Value,
@@ -3498,7 +3976,7 @@ pub fn effective(
     (out, format!(" (off expired at {text})"))
 }
 
-/// `_normalize_harness` — a harness word, casefolded with its alias. foldknobs.py:88-90.
+/// `_normalize_harness` — a harness word, casefolded with its alias.
 fn normalize_harness(word: Option<&str>) -> String {
     let cleaned = word.unwrap_or("").trim().to_lowercase();
     HARNESS_ALIASES
@@ -3508,13 +3986,11 @@ fn normalize_harness(word: Option<&str>) -> String {
         .unwrap_or(cleaned)
 }
 
-/// `powercompact_hooks_installed` — `config_home/settings.json` installs fleet hooks for PreCompact and
-/// SessionStart(compact). foldknobs.py:59-85. A missing or unreadable file is `false` (the setting asks a yes/no question;
-/// gen3's own answer is `false`). foldknobs.py:61-67.
+/// `powercompact_hooks_installed` — `config_home/settings.json` installs fleet hooks for PreCompact and SessionStart(compact).
 pub fn powercompact_hooks_installed(config_home: Option<&str>) -> bool {
     let Some(home) = config_home.filter(|h| !h.is_empty()) else { return false };
     let path = std::path::Path::new(home).join("settings.json");
-    let Ok(bytes) = std::fs::read(&path) else { return false };
+    let Ok(bytes) = fleetd_infra::fs::read_regular(&path) else { return false };
     let Ok(doc) = serde_json::from_slice::<Value>(&bytes) else { return false };
     let Some(hooks) = get(&doc, "hooks").filter(|h| is_obj(h)) else { return false };
     let group_hooks = |rows: &[Value]| -> Vec<Value> {
@@ -3574,8 +4050,7 @@ fn substring_present(haystack: &str, needle: &str) -> bool {
     haystack.contains(needle)
 }
 
-/// `^: fleet move_seat front-seats;` is the marker, checked above. `_HOOK_WRAPPER`: env assignments then a quoted or bare
-/// `.../bin/fleet-seat-hook`. foldknobs.py:28.
+/// `^: fleet move_seat front-seats;` is the marker, checked above.
 fn hook_wrapper(text: &str) -> bool {
     // Strip leading `NAME=value ` assignments, then require `<path>/bin/fleet-seat-hook` then whitespace or end.
     let rest = strip_env_assignments(text);
@@ -3602,7 +4077,7 @@ fn hook_wrapper(text: &str) -> bool {
     false
 }
 
-/// `_HOOK_FLEET_CMD`: env assignments then `exec <path>/bin/(fleet-hook|fleetc) `. foldknobs.py:29.
+/// `_HOOK_FLEET_CMD`: env assignments then `exec <path>/bin/(fleet-hook|fleetc) `.
 fn hook_fleet_cmd(text: &str) -> bool {
     let rest = strip_env_assignments(text);
     let Some(body) = rest.strip_prefix("exec ") else { return false };
@@ -3642,7 +4117,6 @@ fn strip_env_assignments(text: &str) -> &str {
 }
 
 /// `harness_skipped` — the seat's harness is in `compaction.fold_skip_harnesses` and its config home has both hooks.
-/// foldknobs.py:93-108. `setting` returns `None` for an absent key (gen3 `KeyError` → False).
 pub fn harness_skipped(record: Option<&Value>, setting: &dyn Fn(&str) -> Option<Value>) -> bool {
     let Some(record) = record.filter(|r| is_obj(r)) else { return false };
     let raw = setting(SKIP_HARNESSES);
@@ -3666,7 +4140,7 @@ pub fn harness_skipped(record: Option<&Value>, setting: &dyn Fn(&str) -> Option<
     powercompact_hooks_installed(get_str(record, "config_home"))
 }
 
-/// One seat's fold knobs. Key order matches gen3's dict for a stable comparison.
+/// One seat's fold knobs.
 #[derive(Debug, Clone, PartialEq)]
 pub struct SeatKnobs {
     pub auto: Value,
@@ -3692,8 +4166,7 @@ impl SeatKnobs {
     }
 }
 
-/// `seat_knobs` — the settings with this seat's `compaction.fold_seat_words` laid over them. foldknobs.py:161-207.
-/// `setting` returns `None` for an absent key.
+/// `seat_knobs` — the settings with this seat's `compaction.fold_seat_words` laid over them.
 pub fn seat_knobs(setting: &dyn Fn(&str) -> Option<Value>, seat: &str, record: Option<&Value>) -> SeatKnobs {
     let value_or = |key: &str| setting(key).unwrap_or(Value::Null);
     let mut out = SeatKnobs {
@@ -3774,14 +4247,11 @@ fn scalar_word(word: &Value) -> String {
     }
 }
 
-// ---------------------------------------------------------------- fold gap (seats/foldgap.py:19-43)
 
-/// What the gate answers when it cannot name either side's pool. foldgap.py:21.
+/// What the gate answers when it cannot name either side's pool.
 pub const UNKNOWN_POOL: &str = "<unknown>";
 
-/// `same_pool` — whether two seats' routes are the same pool. An unnamed route answers `true` (fail-closed).
-/// foldgap.py:24-29. This is the reader's benign default for a *named* absence; see
-/// [`fold_action_for_unreadable_capacity`] for the unreadable case.
+/// `same_pool` — whether two seats' routes are the same pool.
 pub fn same_pool(mine: Option<&str>, other: Option<&str>) -> bool {
     let a = mine.filter(|s| !s.is_empty());
     let b = other.filter(|s| !s.is_empty());
@@ -3791,7 +4261,7 @@ pub fn same_pool(mine: Option<&str>, other: Option<&str>) -> bool {
     }
 }
 
-/// `gap_holds` — why the gap holds a seat, else `None`. foldgap.py:32-43.
+/// `gap_holds` — why the gap holds a seat, else `None`.
 pub fn gap_holds(
     now: i64,
     since: Option<i64>,
@@ -3817,18 +4287,15 @@ pub fn gap_holds(
     ))
 }
 
-// ---------------------------------------------------------------- rescuer and infra seats (seats/foldauth.py:9-24, 61-68)
 
 /// `seats.rescuer`.
 pub const RESCUER: &str = "seats.rescuer";
 /// `seats.breakglass_fold_seats`.
 pub const INFRA: &str = "seats.breakglass_fold_seats";
 
-/// `valid_name` — a seat name: the crate's one rule, [`crate::record::valid_name`] (seats/patterns.py:9,14).
 pub use crate::record::valid_name;
 
-/// `rescuer_for` — the exact rescuer for `seat`, or None. A duplicate or malformed word returns None for the whole setting.
-/// foldauth.py:9-24.
+/// `rescuer_for` — the exact rescuer for `seat`, or None.
 pub fn rescuer_for(value: &Value, seat: &str) -> Option<String> {
     if let Value::Object(_) = value {
         let named = get(value, seat).and_then(Value::as_str);
@@ -3850,9 +4317,7 @@ pub fn rescuer_for(value: &Value, seat: &str) -> Option<String> {
     table.get(seat).cloned()
 }
 
-/// `infra_seats` — the seats `seats.breakglass_fold_seats` names; a malformed word grants nothing. An absent setting is
-/// the empty set (`KeyError` → `frozenset()`), distinct from a setting that would not read.
-/// foldauth.py:61-68.
+/// `infra_seats` — the seats `seats.breakglass_fold_seats` names; a malformed word grants nothing.
 pub fn infra_seats(setting: &dyn Fn(&str) -> Option<Value>) -> BTreeSet<String> {
     let Some(words) = setting(INFRA) else { return BTreeSet::new() };
     let Some(list) = words.as_array() else { return BTreeSet::new() };
@@ -3864,37 +4329,25 @@ pub fn infra_seats(setting: &dyn Fn(&str) -> Option<Value>) -> BTreeSet<String> 
         .collect()
 }
 
-// ---------------------------------------------------------------- fold engine (sessionfold.py:3225-4140)
 
-// ---------------------------------------------------------------- consumer-side policy for unreadable facts (ruling 95f63390fd65)
-//
-// gen3 collapses three unreadable facts into a decision. The reader here returns the unreadable answer; the decision is a
-// named function at fold's own boundary, citing the gen3 line it mirrors. Each maps one way and says so, so a parity tooth
-// can pin the mapping without a reader claiming to have read something it could not.
 
-/// What to do when the stand-down/freeze record cannot be read. gen3 `resting()` (`autofold.py:3268-3273`) answers
-/// `bool(why) or (held is not None and not rest.over(held))`, i.e. an unreadable read is treated as "resting" and the fold
-/// is NOT attempted. Owed `ledger/divergences.jsonl` row: `fold.freeze.unreadable`.
+/// What to do when the stand-down/freeze record cannot be read.
 pub fn fold_action_for_unreadable_freeze(why: &str) -> bool {
     let _ = why;
     true // treat as resting: do not fold
 }
 
-/// What to do when a seat's pool cannot be named. gen3 `foldgap.same_pool` (`foldgap.py:24-29`) treats an unnamed route as
-/// the SAME pool, so the gap holds and admission narrows rather than widens. Owed `ledger/divergences.jsonl` row:
-/// `fold.capacity.unreadable_pool`.
+/// What to do when a seat's pool cannot be named.
 pub fn fold_action_for_unreadable_capacity(why: &str) -> bool {
     let _ = why;
     true // same pool: the gap holds
 }
 
-/// What to do when the caller's selection cannot be resolved. gen3 `Fold._select` (`sessionfold.py:249-286`) refuses rather
-/// than folding without it. Owed `ledger/divergences.jsonl` row: `fold.selection.unreadable`.
+/// What to do when the caller's selection cannot be resolved.
 pub fn fold_action_for_unreadable_selection(why: &str) -> Result<(), Error> {
     Err(refused(format!("the fold selection could not be resolved: {why}")))
 }
 
-// ---------------------------------------------------------------- the legacy fold engine (sessionfold.py:3225-3913)
 
 /// A random v4 UUID, as Python's `str(uuid.uuid4())`. Mirrors `uuid.uuid4()`.
 pub(crate) fn uuid4() -> String {
@@ -3908,7 +4361,7 @@ pub(crate) fn uuid4() -> String {
     )
 }
 
-/// `stats` by kind: [count, chars before, chars after]. sessionfold.py:452-458.
+/// `stats` by kind: [count, chars before, chars after].
 pub type FoldStats = BTreeMap<String, [i64; 3]>;
 
 fn add_stat(stats: &mut FoldStats, kind: &str, before: usize, after: usize) {
@@ -3918,7 +4371,7 @@ fn add_stat(stats: &mut FoldStats, kind: &str, before: usize, after: usize) {
     s[2] += after as i64;
 }
 
-/// The `TASK_ID` regex `^\s*(\d+)\t`-free: `<task-id>([^<\s]{1,80})</task-id>`. sessionfold.py:83.
+/// The `TASK_ID` regex `^\s*(\d+)\t`-free: `<task-id>([^<\s]{1,80})</task-id>`.
 fn task_id(text: &str) -> Option<String> {
     tag_body(text, "task-id")
 }
@@ -3934,19 +4387,19 @@ fn tag_body(text: &str, tag: &str) -> Option<String> {
     Some(body.to_owned())
 }
 
-/// `TOOL_USE_ID` — `<tool-use-id>([^<\s]{1,80})</tool-use-id>`. sessionfold.py:84.
+/// `TOOL_USE_ID` — `<tool-use-id>([^<\s]{1,80})</tool-use-id>`.
 fn tool_use_id_tag(text: &str) -> Option<String> {
     tag_body(text, "tool-use-id")
 }
 
-/// `NUMBERED` — `^\s*(\d+)\t`. sessionfold.py:82.
+/// `NUMBERED` — `^\s*(\d+)\t`.
 fn numbered_match(s: &str) -> bool {
     let t = s.trim_start();
     let digits = t.bytes().take_while(u8::is_ascii_digit).count();
     digits > 0 && t.as_bytes().get(digits) == Some(&b'\t')
 }
 
-/// One chat row a record surfaced: `(key, first 100 chars)`. sessionfold.py:100-117.
+/// One chat row a record surfaced: `(key, first 100 chars)`.
 fn chat_rows(d: &Value) -> Vec<(String, String)> {
     let a = attachment(d);
     let texts: Vec<String> = match a.and_then(|a| get(a, "content")) {
@@ -3985,7 +4438,7 @@ fn chat_rows(d: &Value) -> Vec<(String, String)> {
     out
 }
 
-/// `CHAT_ID` — `--id ([0-9a-f]{6,40})\b`. sessionfold.py:101.
+/// `CHAT_ID` — `--id ([0-9a-f]{6,40})\b`.
 fn chat_id(raw: &str) -> Option<String> {
     let marker = "--id ";
     let at = raw.find(marker)?;
@@ -4004,7 +4457,7 @@ fn chat_id(raw: &str) -> Option<String> {
     }
 }
 
-/// `CHAT_AT` — `@(\d{4}-\d\d-\d\dT\d\d:\d\d(?::\d\d)?Z)`; returns the captured stamp. sessionfold.py:102.
+/// `CHAT_AT` — `@(\d{4}-\d\d-\d\dT\d\d:\d\d(?::\d\d)?Z)`; returns the captured stamp.
 fn chat_at(text: &str) -> Option<String> {
     let at = text.find('@')?;
     let rest = &text[at + 1..];
@@ -4034,9 +4487,7 @@ fn chat_at(text: &str) -> Option<String> {
     }
 }
 
-/// `_is_beacon_call` — a Bash call whose command matches one beacon pattern and carries no shell chaining. The patterns are
-/// regular expressions; this port evaluates a literal substring/fullword match for the default `fleet chat wait --seat`
-/// pattern, which is all a caller passes. sessionfold.py:3425-3431.
+/// `_is_beacon_call` — a Bash call whose command matches one beacon pattern and carries no shell chaining.
 fn is_beacon_call(block: &Value, beacon: &[String]) -> bool {
     if get_str(block, "type") != Some("tool_use") || get_str(block, "name") != Some("Bash") {
         return false;
@@ -4057,9 +4508,7 @@ fn is_beacon_call(block: &Value, beacon: &[String]) -> bool {
     beacon.iter().any(|p| !p.trim().is_empty() && cmd.contains(p.as_str()))
 }
 
-/// `_chat_rows` is [`chat_rows`]. `_wake_turn`. sessionfold.py:3433-3488.
-// The nine parameters are gen3 `_wake_turn`'s own (sessionfold.py:3433); a context struct would
-// break the 1:1 parity this port keeps with the function it mirrors.
+/// `_chat_rows` is [`chat_rows`].
 #[allow(clippy::too_many_arguments)]
 fn wake_turn(
     turn: &[(usize, i64, Value)],
@@ -4176,9 +4625,7 @@ fn timestamp_or_nine(d: &Value) -> String {
     get_str(d, "timestamp").map(str::to_owned).unwrap_or_else(|| "9".to_owned())
 }
 
-/// The hour markers `_beacon_wakes` produced: hist index -> marker record, plus the dropped indices. sessionfold.py:3490-3526.
-// The twelve parameters are gen3 `_beacon_wakes`'s own (sessionfold.py:3490); a context struct
-// would break the 1:1 parity this port keeps with the function it mirrors.
+/// The hour markers `_beacon_wakes` produced: hist index -> marker record, plus the dropped indices.
 #[allow(clippy::too_many_arguments)]
 fn beacon_wakes(
     hist: &[(i64, Value)],
@@ -4294,7 +4741,7 @@ fn beacon_wakes(
     (drop, marks, total)
 }
 
-/// `_stop_feedback` (instance method) — a Stop hook's feedback row. sessionfold.py:3720-3722.
+/// `_stop_feedback` (instance method) — a Stop hook's feedback row.
 fn stop_feedback_rec(d: &Value) -> bool {
     let c = content(d);
     get_str(d, "type") == Some("user")
@@ -4302,15 +4749,13 @@ fn stop_feedback_rec(d: &Value) -> bool {
         && matches!(c, Some(Value::String(s)) if s.starts_with("Stop hook feedback"))
 }
 
-/// `_mark`. sessionfold.py:461-462.
+/// `_mark`.
 fn mark_text(src: &str, kind: &str, ident: &str, what: &str, n: usize) -> String {
     let head: String = what.chars().take(80).collect();
     format!("{MARK}{kind}, {n} chars: {head} | cv cat {src} {ident}]")
 }
 
-/// The `Fold` engine: one fold of one session copy. sessionfold.py:3225-3913. Only the legacy path is ported here (Lean and
-/// Expert are named out of scope in the module doc); `run()` on a lean/expert selection returns an `Unknown` answer,
-/// refusing rather than pretending to fold.
+/// The `Fold` engine: one fold of one session copy.
 #[derive(Debug, Clone)]
 pub struct Fold {
     pub recs: Vec<(i64, Value)>,
@@ -4348,8 +4793,6 @@ pub struct Fold {
     pub rep: Vec<String>,
     pub dropped: HashSet<String>,
     pub narrated: HashSet<String>,
-    /// The uuids the history walk kept, before any filter: what the verbatim proof reads the source against
-    /// (crate::foldverify; gen3 `verify`'s `hist_ids`).
     pub hist_ids: HashSet<String>,
 }
 
@@ -4400,17 +4843,29 @@ impl Fold {
         Fold { recs, src: src.into(), ..Fold::default() }
     }
 
-    /// `run` — the folded records plus the `walk`/`stats`. A lean or expert selection refuses (those recipes are not ported
-    /// here); an empty session answers [`FoldAnswer::Nothing`]. sessionfold.py:3290-3333.
+    /// `run` — the folded records plus the `walk`/`stats`.
     pub fn run(&mut self) -> Result<FoldAnswer, Error> {
         // The run reads the source records again after the walk only for a caller's pointer selection (the collapse's
         // pointers) and for narration (hist_texts); otherwise the history MOVES out of them, so the fold holds the session
-        // once (12-08: history cloned every record it kept, the larger half of a 1.7 GB session's fold). After a moving
-        // run `recs` holds only the records the history did not keep.
+        // once. After a moving run `recs` holds only the records the history did not keep.
         let rereads = self.narration
             || get(&self.selection, "pointer").and_then(Value::as_array).is_some_and(|a| !a.is_empty());
         let (mut hist, walk) =
             if rereads { history(&self.recs, Some(&self.src))? } else { history_take(&mut self.recs, Some(&self.src))? };
+        if !self.src.is_empty() {
+            let foreign = |d: &Value, key: &str| match d.get(key) {
+                None | Some(Value::Null) => false,
+                Some(Value::String(s)) => s != &self.src,
+                Some(_) => true,
+            };
+            for (line, d) in &hist {
+                if foreign(d, "sessionId") || foreign(d, "session_id") {
+                    return Err(refused(format!(
+                        "fold source has a different session ID at source line {line}"
+                    )));
+                }
+            }
+        }
         self.walk = serde_json::to_value(&walk).unwrap_or(Value::Null);
         self.hist_ids = hist.iter().filter_map(|(_, d)| get_str(d, "uuid").map(str::to_owned)).collect();
         let (h, cron_chars) = without_cancelled_crons_owned(hist);
@@ -4469,17 +4924,17 @@ impl Fold {
         Ok(FoldAnswer::Folded(self.carry_oneshots(out)))
     }
 
-    /// `_count`. sessionfold.py:456-458.
+    /// `_count`.
     fn count(&mut self, kind: &str, before: usize, after: usize) {
         add_stat(&mut self.stats, kind, before, after);
     }
 
-    /// `_mark`. sessionfold.py:461-462.
+    /// `_mark`.
     fn mark(&self, kind: &str, ident: &str, what: &str, n: usize) -> String {
         mark_text(&self.src, kind, ident, what, n)
     }
 
-    /// `_select` — resolve caller lines once against the same history the fold consumes. sessionfold.py:3528-3616.
+    /// `_select` — resolve caller lines once against the same history the fold consumes.
     fn select(&mut self, hist: &[(i64, Value)]) -> Result<(), Error> {
         let lines: HashSet<i64> = hist.iter().map(|(l, _)| *l).collect();
         let mut requested: HashMap<&str, HashSet<i64>> = HashMap::new();
@@ -4630,7 +5085,6 @@ impl Fold {
     }
 
     /// `_carry_oneshots` — carry each pending one-shot cron into the folded session as a `session_cron_carry` attachment.
-    /// sessionfold.py:3335-3374.
     fn carry_oneshots(&mut self, mut records: Vec<Value>) -> Vec<Value> {
         if self.cron_carry.is_empty() {
             return records;
@@ -4712,9 +5166,7 @@ impl Fold {
     }
 
 
-    /// `_legacy` — the whole pre-lean fold walk. sessionfold.py:3376-3423.
-    /// Takes the history by value: each record MOVES into the fold's output (it was cloned whole, a third copy of the
-    /// session beside the source records and the history; 12-08, a 1.7 GB session's fold).
+    /// `_legacy` — the whole pre-lean fold walk.
     fn legacy(&mut self, hist: Vec<(i64, Value)>, end: f64) -> Result<Vec<Value>, Error> {
         self.old_cut = if self.collapse_after_s != 0 {
             iso_utc_seconds(end - self.collapse_after_s as f64).chars().take(19).collect()
@@ -4836,7 +5288,7 @@ impl Fold {
         Ok(self.collapse(out))
     }
 
-    /// `_reasoning` — reasoning blocks older than the last opener are left out. sessionfold.py:3801-3810.
+    /// `_reasoning` — reasoning blocks older than the last opener are left out.
     fn reasoning(&mut self, d: &mut Value, k: usize) {
         if k as i64 > self.turn_start {
             return;
@@ -4862,7 +5314,6 @@ impl Fold {
     }
 
     /// `_notification` — a task notification keeps its head and points at the rest; on the tight rung, the pointer alone.
-    /// sessionfold.py:3842-3855. Every `len(...)` there is Python's code-point count, so this uses [`py_len`], not `jslen`.
     fn notification(&self, text: &str, line: i64, kind: &str) -> Option<String> {
         if has_marker(text) {
             return None;
@@ -4884,7 +5335,7 @@ impl Fold {
         ))
     }
 
-    /// `_user`. sessionfold.py:3724-3779.
+    /// `_user`.
     fn user(
         &mut self,
         d: &mut Value,
@@ -4898,7 +5349,6 @@ impl Fold {
         if stop_feedback_rec(d) {
             if newest.get("stop") != Some(&k) {
                 if let Value::String(s) = &c {
-                    // gen3 `len(c)` and `len(d["message"]["content"])` (sessionfold.py:3766,3769): Python code points.
                     let n = py_len(s);
                     let src8: String = self.src.chars().take(8).collect();
                     let replacement = format!(
@@ -4913,7 +5363,6 @@ impl Fold {
         if let Value::String(s) = &c {
             if origin_kind(d) == Some("task-notification") {
                 if let Some(short) = self.notification(s, line, "task notification") {
-                    // gen3 `_jslen(c)` / `_jslen(short)` here (sessionfold.py:3775): these stay UTF-16.
                     let before = jslen(s);
                     set_message_content(d, &short);
                     self.count("task notification (head kept)", before, jslen(&short));
@@ -4985,8 +5434,7 @@ impl Fold {
         }
     }
 
-    /// Whether `fp` lies under this fold's journal folder (`journal_dir`, default empty). gen3 keeps
-    /// `journal_dir.rstrip("/") + "/"` (sessionfold.py:48), so a bare file name is never a prefix match.
+    /// Whether `fp` lies under this fold's journal folder (`journal_dir`, default empty).
     fn journal_hit(&self, fp: &str) -> bool {
         if self.journal.is_empty() {
             return false;
@@ -4995,9 +5443,8 @@ impl Fold {
         fp.starts_with(&prefix)
     }
 
-    /// `_assistant` — long string input fields become a marker. sessionfold.py:3780-3800.
+    /// `_assistant` — long string input fields become a marker.
     fn assistant(&mut self, d: &mut Value, k: usize) {
-        // `_assistant` leaves out older reasoning first (sessionfold.py:3816-3817), then folds long tool-call inputs.
         if !matches!(content(d), Some(Value::Array(_))) {
             return;
         }
@@ -5017,7 +5464,6 @@ impl Fold {
             for key in keys {
                 let v = get(&inp, &key).cloned().unwrap_or(Value::Null);
                 let Some(vs) = v.as_str() else { continue };
-                // gen3 `len(v)` for both the bound and the emitted count (sessionfold.py:3824,3827): Python code points.
                 if py_len(vs) <= self.input_chars {
                     continue;
                 }
@@ -5056,7 +5502,7 @@ impl Fold {
         }
     }
 
-    /// `_attachment`. sessionfold.py:3824-3878.
+    /// `_attachment`.
     fn attachment(&mut self, d: &mut Value, line: i64, k: usize, newest: &HashMap<String, usize>) {
         let a = get(d, "attachment").cloned().unwrap_or(Value::Object(Default::default()));
         let ty = get_str(&a, "type").unwrap_or("").to_owned();
@@ -5162,7 +5608,7 @@ impl Fold {
         }
     }
 
-    /// `_earlier` — a block holding a marker naming ANOTHER session. sessionfold.py:3618-3626.
+    /// `_earlier` — a block holding a marker naming ANOTHER session.
     fn earlier(&self, block: &Value) -> bool {
         let text = if get_str(block, "type") == Some("tool_use") {
             let mut parts: Vec<String> = Vec::new();
@@ -5184,7 +5630,7 @@ impl Fold {
             && !text.contains(&format!("cv cat --input {} ", self.src))
     }
 
-    /// `_earlier_attachment`. sessionfold.py:3628-3631.
+    /// `_earlier_attachment`.
     fn earlier_attachment(&self, d: &Value) -> bool {
         let r = get(d, "rendered").cloned().unwrap_or(Value::Null);
         let text = r
@@ -5197,7 +5643,7 @@ impl Fold {
         is_marker(text) && !text.contains(&format!(" of {src8}"))
     }
 
-    /// `_collapse` — runs of older tool calls become one marker each. sessionfold.py:3633-3717.
+    /// `_collapse` — runs of older tool calls become one marker each.
     fn collapse(&mut self, records: Vec<(i64, Value)>) -> Vec<Value> {
         let mut keep_ids: HashSet<String> = HashSet::new();
         for (_, d) in &records {
@@ -5301,8 +5747,7 @@ impl Fold {
 
         let narration = self.narration && !self.old_cut.is_empty();
         let narrating = if narration { self.narration_plan(&records, &keep_ids) } else { HashSet::new() };
-        // The source records the pointers read, lent out of the fold for this walk and handed back after it (a clone of
-        // every record stood here; 12-08 a 1.7 GB session's fold held it beside the records and their history).
+        // The source records the pointers read, lent out of the fold for this walk and handed back after it.
         let hist = std::mem::take(&mut self.recs);
 
         for (line, mut d) in records {
@@ -5391,7 +5836,7 @@ impl Fold {
         compact_pointer_runs(flat, &mut self.stats, &self.src)
     }
 
-    /// The pointer record for a caller-selected tool pair. sessionfold.py:3663-3673.
+    /// The pointer record for a caller-selected tool pair.
     fn pointer(&self, group: &HashSet<i64>, hist: &[(i64, Value)]) -> Value {
         let mut count = 0usize;
         let mut seen: HashSet<String> = HashSet::new();
@@ -5437,7 +5882,6 @@ impl Fold {
     }
 
     /// `_narration_plan` — the uuids of narration records that go with their message's collapsed tool calls.
-    /// sessionfold.py:3719-3753.
     fn narration_plan(&self, records: &[(i64, Value)], keep_ids: &HashSet<String>) -> HashSet<String> {
         let collapses = |d: &Value| -> bool {
             let c = content(d).cloned().unwrap_or(Value::Null);
@@ -5547,11 +5991,9 @@ fn set_rendered(d: &mut Value, text: &str) {
     }
 }
 
-/// `compact_pointer_runs` — collapse consecutive fold pointer markers into grouped pointers. sessionfold.py:1409-1572.
+/// `compact_pointer_runs` — collapse consecutive fold pointer markers into grouped pointers.
 fn compact_pointer_runs(records: Vec<Value>, stats: &mut FoldStats, _src: &str) -> Vec<Value> {
-    /// The two running totals one flush updates. gen3 keeps them as `stats["chars_after"]`/`stats["runs_compacted"]`
-    /// in `compact_pointer_runs`' own dict (sessionfold.py:1430-1431); folded into one carried value here so both the
-    /// flush and the group-record builder change them without a seventh argument each.
+    /// The two running totals one flush updates.
     #[derive(Default)]
     struct Totals {
         chars_after: usize,
@@ -5645,16 +6087,8 @@ fn compact_pointer_runs(records: Vec<Value>, stats: &mut FoldStats, _src: &str) 
         msg.insert("role".into(), Value::String("user".into()));
         msg.insert("content".into(), Value::String(text.to_owned()));
         m.insert("message".into(), Value::Object(msg));
-        // gen3 adds the text's length to `chars_after` in the grouped same-session flush, between
-        // `runs_compacted` and the two clears (sessionfold.py:1546-1550): markers_after, runs_compacted,
-        // chars_after, then the clears. Without this the reported "chars after compaction" omits the
-        // length of every grouped pointer text it just wrote, so a consumer reading it as a size
-        // believes the fold kept less than it did.
         out.push(Value::Object(m));
         totals.runs_compacted += 1;
-        // py_len, not jslen: gen3's `len(text)` counts Python characters (code points), while `jslen`
-        // counts UTF-16 units — the two differ on an astral character (1 vs 2). The oracle is
-        // sessionfold.py:1548.
         totals.chars_after += py_len(text);
         run_recs.clear();
         run_parsed.clear();
@@ -5662,8 +6096,6 @@ fn compact_pointer_runs(records: Vec<Value>, stats: &mut FoldStats, _src: &str) 
 
     fn chars_after_add(run_parsed: &[ParsedPointer], chars_after: &mut usize) {
         if let Some(p) = run_parsed.first() {
-            // gen3 adds `len(p0["text"])` here (sessionfold.py:1512) — Python's `len`, so [`py_len`], not the
-            // UTF-16 `jslen`; the two differ only on an astral character, where the oracle says 85 not 86.
             *chars_after += py_len(&p.text);
         }
     }
@@ -5675,7 +6107,6 @@ fn compact_pointer_runs(records: Vec<Value>, stats: &mut FoldStats, _src: &str) 
                 out.push(rec);
             }
             Some(p) => {
-                // gen3's `chars_before` is `len(parsed["text"])` (sessionfold.py:1560), the same Python count.
                 chars_before += py_len(&p.text);
                 run_recs.push(rec);
                 run_parsed.push(p);
@@ -5684,9 +6115,6 @@ fn compact_pointer_runs(records: Vec<Value>, stats: &mut FoldStats, _src: &str) 
     }
     flush(&mut run_recs, &mut run_parsed, &mut out, &mut totals);
     if totals.runs_compacted > 0 {
-        // gen3 counts the kind with BOTH totals (sessionfold.py:3728): `chars_before` as the before column and
-        // `chars_after` as the after. The port passed a literal 0 for the before column, so the row's before size
-        // read zero against any consumer; the oracle for the two-marker fixture is [count 1, before 150, after 78].
         add_stat(stats, "pointer compaction (grouped same-session runs)", chars_before, totals.chars_after);
     }
     out
@@ -5705,9 +6133,6 @@ fn ranges_value(ranges: &[(i64, i64)]) -> Value {
 mod pointer_compaction_stats_tooth {
     use super::*;
 
-    // The oracle: gen3's `compact_pointer_runs` RUN on these records (fleet-rebuild at b8ea7e0b0c, invoked
-    // directly), never a hand computation. Fixture D below is exactly the input this test builds.
-    //
     //   D OUT=['[folded 1 pointers; source lines 3 of 11111111-... — note: 😀]', 'a human line',
     //          '[folded 2 pointers; source lines 3, 5 of 11111111-...]']
     //   D STATS={"chars_after": 163, "chars_before": 235, "chars_saved": 72, "markers_after": 2,
@@ -5730,7 +6155,7 @@ mod pointer_compaction_stats_tooth {
     }
 
     #[test]
-    fn grouped_pointer_chars_after_matches_gen3_python_len() {
+    fn grouped_pointer_chars_after_matches_prior_python_len() {
         let singleton = format!("[folded 1 pointers; source lines 3 of {U} \u{2014} note: \u{1F600}]");
         let human = serde_json::json!({
             "type": "user",
@@ -5756,22 +6181,17 @@ mod pointer_compaction_stats_tooth {
         assert_eq!(
             grouped_text,
             format!("[folded 2 pointers; source lines 3, 5 of {U}]"),
-            "the grouped pointer text is gen3's"
+            "the grouped pointer text is prior's"
         );
 
         let row = stats
             .get("pointer compaction (grouped same-session runs)")
             .copied()
             .expect("the grouped-run stat is recorded");
-        // [count, chars before, chars after], gen3's own numbers for fixture D.
-        assert_eq!(row, [1, 235, 163], "gen3 answered [1, 235, 163] for this fixture");
+        assert_eq!(row, [1, 235, 163], "prior answered [1, 235, 163] for this fixture");
     }
 }
 
-/// A length-unit sweep of the fold's stat/bound/truncate/emit sites whose gen3 counterpart calls the builtin `len`
-/// (Python code points) rather than `_jslen` (UTF-16 code units). Each test names the gen3 `file:line` and the exact
-/// number gen3 answered when run on the fixture (fleet-rebuild at 1eb827dfdf, invoked directly). An astral character
-/// (`U+1F600`) is 1 code point but 2 UTF-16 units, so a `jslen` port answers one too many at every one of these.
 #[cfg(test)]
 mod len_unit_sweep_tooth {
     use super::*;
@@ -5779,8 +6199,6 @@ mod len_unit_sweep_tooth {
     // U+1F600: 1 Python char, 2 UTF-16 units.
     const E: &str = "\u{1F600}";
 
-    /// sessionfold.py:3975 — `signature_chars` sums `len(signature) + len(data)` (Python code points): 4 + 2 = 6.
-    /// A `jslen` port answers 4+1 + 2+1 = 8.
     #[test]
     fn signature_chars_counts_python_code_points() {
         let rec = serde_json::json!({
@@ -5790,11 +6208,9 @@ mod len_unit_sweep_tooth {
                 {"type": "redacted_thinking", "data": format!("d{E}")},
             ]},
         });
-        assert_eq!(signature_chars(&rec), 6, "gen3 signature_chars answered 6 (sig\u{1F600}=4, d\u{1F600}=2)");
+        assert_eq!(signature_chars(&rec), 6, "prior signature_chars answered 6 (sig\u{1F600}=4, d\u{1F600}=2)");
     }
 
-    /// sessionfold.py:3836 — `_reasoning` sums `len(signature) + len(thinking) + len(data)` (Python): 4 + 3 + 2 = 9.
-    /// A `jslen` port answers 5 + 4 + 3 = 12.
     #[test]
     fn reasoning_stat_counts_python_code_points() {
         let mut f = Fold::new(Vec::new(), "src");
@@ -5809,12 +6225,9 @@ mod len_unit_sweep_tooth {
         });
         f.reasoning(&mut d, 0);
         let row = f.stats.get("assistant: reasoning left out (signature chars)").copied().expect("stat recorded");
-        assert_eq!(row, [1, 9, 0], "gen3 answered [1, 9, 0] (sig\u{1F600}+th\u{1F600}+d\u{1F600})");
+        assert_eq!(row, [1, 9, 0], "prior answered [1, 9, 0] (sig\u{1F600}+th\u{1F600}+d\u{1F600})");
     }
 
-    /// sessionfold.py:3766,3769 — the repeated Stop-hook feedback before-column is `len(c)` and the after is
-    /// `len(content)` (Python). Fixture "Stop hook feedback 😀 padding": py len 28, replacement 93. A `jslen` port
-    /// reports 29 before.
     #[test]
     fn stop_feedback_stat_counts_python_code_points() {
         let mut f = Fold::new(Vec::new(), "src");
@@ -5826,12 +6239,9 @@ mod len_unit_sweep_tooth {
         // k=0 differs from newest["stop"]=1, so this is not the newest copy and gets replaced.
         f.user(&mut d, 3, 0, &HashMap::from([("stop".to_owned(), 1usize)]), &HashMap::new(), &mut HashSet::new());
         let row = f.stats.get("system: repeated Stop-hook feedback").copied().expect("stat recorded");
-        assert_eq!(row, [1, 28, 93], "gen3 answered [1, 28, 93] (content py-len 28, replacement 93)");
+        assert_eq!(row, [1, 28, 93], "prior answered [1, 28, 93] (content py-len 28, replacement 93)");
     }
 
-    /// sessionfold.py:3852,3855 — the non-tight notification's threshold is `len(text) <= notice_chars+200` and its
-    /// emitted "rest of" count is `len(text) - notice_chars` (Python). Fixture notice_chars=10,
-    /// "HEAD😀😀😀TAIL"+"x"*250: py len 261 → emits "251 chars". A `jslen` port emits 254.
     #[test]
     fn notification_rest_count_and_threshold_use_python_len() {
         let mut f = Fold::new(Vec::new(), "src");
@@ -5841,12 +6251,10 @@ mod len_unit_sweep_tooth {
         assert_eq!(
             out,
             format!("HEAD{E}{E}{E}TAI\n{MARK}rest of the task notification, 251 chars, source line 7 of src]"),
-            "gen3 answered 251 (= py-len 261 - notice_chars 10)"
+            "prior answered 251 (= py-len 261 - notice_chars 10)"
         );
     }
 
-    /// sessionfold.py:3849 — the tight notification's emitted size is `len(text)` (Python): 66 for this fixture. A
-    /// `jslen` port emits 106.
     #[test]
     fn tight_notification_size_uses_python_len() {
         let mut f = Fold::new(Vec::new(), "src");
@@ -5856,13 +6264,10 @@ mod len_unit_sweep_tooth {
         assert_eq!(
             out,
             format!("{MARK}task notification abc, 66 chars, source line 9 of src]"),
-            "gen3 answered 66 (py-len of the 40-emoji notification)"
+            "prior answered 66 (py-len of the 40-emoji notification)"
         );
     }
 
-    /// sessionfold.py:3824,3827 — the long tool-call input's BOUND is `len(v) <= input_chars` and its emitted size is
-    /// `len(v)` (Python). Fixture input_chars=8, command "😀😀😀😀abc": py len 7 ≤ 8 so gen3 KEEPS it whole; a `jslen`
-    /// port sees 11 > 8 and wrongly folds it. The bound and the number are one defect.
     #[test]
     fn assistant_input_bound_uses_python_len() {
         let mut f = Fold::new(Vec::new(), "src");
@@ -5877,12 +6282,10 @@ mod len_unit_sweep_tooth {
         });
         f.assistant(&mut d, 0);
         let got = get(&d["message"]["content"][0], "input").and_then(|i| get_str(i, "command")).unwrap_or("");
-        assert_eq!(got, cmd, "gen3 keeps an input of py-len 7 at input_chars 8; a jslen port folds it");
-        assert!(f.stats.is_empty(), "gen3 records no input stat for this record");
+        assert_eq!(got, cmd, "prior keeps an input of py-len 7 at input_chars 8; a jslen port folds it");
+        assert!(f.stats.is_empty(), "prior records no input stat for this record");
     }
 
-    /// sessionfold.py:3827 — the same site's emitted number: input_chars=5, command "echo 😀😀😀" (py 8 > 5), so gen3
-    /// folds to ": \"[folded Bash command, 8 chars | cv cat --input src t2]\"". A `jslen` port emits 11 chars.
     #[test]
     fn assistant_input_emit_uses_python_len() {
         let mut f = Fold::new(Vec::new(), "src");
@@ -5899,7 +6302,7 @@ mod len_unit_sweep_tooth {
         assert_eq!(
             got,
             format!(": \"{MARK}Bash command, 8 chars | cv cat --input src t2]\""),
-            "gen3 emitted 8 (py-len of \"echo 😀😀😀\"); a jslen port emits 11"
+            "prior emitted 8 (py-len of \"echo 😀😀😀\"); a jslen port emits 11"
         );
     }
 
@@ -5909,5 +6312,55 @@ mod len_unit_sweep_tooth {
         assert!(!ftns);
         assert_eq!(end, 2);
         assert_eq!(kept, "# ééééééééé\nbody");
+    }
+
+    #[test]
+    fn wave6_symlink_reads_fail_closed() {
+        let dir = std::env::temp_dir().join(format!("fleetd-seats-fold-w6-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // 1. resumable must refuse a symlinked session file.
+        let real_sess = dir.join("real-session.jsonl");
+        std::fs::write(
+            &real_sess,
+            "{\"type\":\"assistant\",\"message\":{\"role\":\"assistant\",\"model\":\"claude-sonnet-4-6\",\"usage\":{\"input_tokens\":100}}}\n",
+        )
+        .unwrap();
+        let link_sess = dir.join("link-session.jsonl");
+        std::os::unix::fs::symlink(&real_sess, &link_sess).unwrap();
+        assert!(
+            resumable(real_sess.to_str().unwrap(), 65_536, 200_000.0).is_ok(),
+            "regular session file must be readable"
+        );
+        assert!(
+            resumable(link_sess.to_str().unwrap(), 65_536, 200_000.0).is_err(),
+            "resumable must refuse a symlinked session file"
+        );
+
+        // 2. powercompact_hooks_installed must refuse a symlinked settings.json.
+        let hooks_json = serde_json::json!({
+            "hooks": {
+                "PreCompact": [{"hooks": [{"command": "/usr/local/bin/fleet-hook"}]}],
+                "SessionStart": [{"matcher": "compact", "hooks": [{"command": "/usr/local/bin/fleet-hook"}]}]
+            }
+        })
+        .to_string();
+        let reg_home = dir.join("reg-home");
+        let sym_home = dir.join("sym-home");
+        std::fs::create_dir_all(&reg_home).unwrap();
+        std::fs::create_dir_all(&sym_home).unwrap();
+        std::fs::write(reg_home.join("settings.json"), &hooks_json).unwrap();
+        std::os::unix::fs::symlink(reg_home.join("settings.json"), sym_home.join("settings.json")).unwrap();
+        assert!(
+            powercompact_hooks_installed(Some(reg_home.to_str().unwrap())),
+            "regular settings.json with fleet hooks must return true"
+        );
+        assert!(
+            !powercompact_hooks_installed(Some(sym_home.to_str().unwrap())),
+            "powercompact_hooks_installed must refuse a symlinked settings.json"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

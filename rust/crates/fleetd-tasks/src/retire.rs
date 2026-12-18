@@ -1,7 +1,3 @@
-//! Room retirement (gen3 fabd/workretire.py): the one way a lane room or a peek room leaves the disk. A release of a
-//! landed or superseded lane (`work`) and a peek drop (`peek`) both come here. (`fab work gc`, `workgc`, moves finished
-//! rooms to its trash by its own rule and does not come here yet; gen3's gc did.)
-//!
 //! A room goes only when nothing in it can be lost. [`snapshot`] reads the room whole: it must be a linked worktree of
 //! this repository at a managed place, on no git operation, with no lock but the one its caller's lease names, a clean
 //! index and tree, no submodule, LFS or content filter, and no ignored file but a regenerable cache; every commit its
@@ -12,12 +8,6 @@
 //! caller check its custody once more, removes the checkout with git's own unforced `worktree remove`, and writes the
 //! completion receipt. Branches, the common store and the pins stay; a room that fails any step is kept with the reason
 //! and the command that inspects it.
-//!
-//! Not carried from gen3, named here and in docs/duty8-tasks.md (none changes an answer the gen3 oracle measured, so none
-//! has a digest pair for ledger/divergences.jsonl): the whole-attempt git-call dial
-//! (`work.proposal_git_calls`) and the metadata preflight's clock and excluded roots; the index's own extension parse
-//! (a sparse index is still refused, through its skip-worktree directory entry); the intent journal lives beneath the
-//! state root, not fab's cache root.
 
 use crate::git::{Git, How};
 use crate::settings::Settings;
@@ -30,17 +20,12 @@ use std::io::Read;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
-/// Files a finished linked worktree's private admin may hold (gen3 ADMIN_PLAIN_FILES and the fixed set beside it).
-const ADMIN_PLAIN: [&str; 4] = ["COMMIT_EDITMSG", "FETCH_HEAD", "AUTO_MERGE", "MERGE_RR"];
+const ADMIN_PLAIN: [&str; 3] = ["COMMIT_EDITMSG", "FETCH_HEAD", "MERGE_RR"];
 const ADMIN_FIXED: [&str; 8] = ["HEAD", "index", "gitdir", "commondir", "logs", "ORIG_HEAD", "refs", "config.worktree"];
-/// The common store's locks: another git at work there parks the retirement (gen3 GitLock).
 const STORE_LOCKS: [&str; 5] = ["index.lock", "HEAD.lock", "config.lock", "packed-refs.lock", "shallow.lock"];
 const SPARSE_KEYS: [&str; 3] = ["core.sparsecheckout", "core.sparsecheckoutcone", "index.sparse"];
-/// The intent journal's schema (gen3 `{"schema": 1, ...}`).
 const SCHEMA: u64 = 1;
 
-/// Why a room stays: a refusal under gen3's code (dirty, ignored-keepsake, locked, release-lock, live-work, git-lock,
-/// preservation-unknown), or a reading that did not answer (gen3's OSError: UNKNOWN).
 #[derive(Debug)]
 pub enum Keep {
     Refused(&'static str, String),
@@ -72,11 +57,6 @@ impl From<String> for Keep {
     }
 }
 
-/// gen3 fabd/workvcs.py observation_env: what a room holds is read from the room and its repository, never from the
-/// machine. A `git lfs install` writes `filter.lfs.*` into the system and user config of every repo on the host; read
-/// through those, every room on the hub kept "LFS material/configuration is unsupported" (12-08, three finished lanes).
-/// Only the config and attribute scope is carried: gen3's GIT_GRAFT_FILE=/dev/null makes current git print a grafts
-/// deprecation hint on stderr, and a word on stderr keeps the room.
 const OBSERVATION_ENV: [(&str, &str); 3] = [("GIT_CONFIG_NOSYSTEM", "1"), ("GIT_CONFIG_GLOBAL", "/dev/null"), ("GIT_ATTR_NOSYSTEM", "1")];
 
 fn unknown<T>(why: impl Into<String>) -> Result<T, Keep> {
@@ -100,9 +80,6 @@ impl<'a> Cx<'a> {
         Cx { st, state, git: Git { timeout: st.retire.git_timeout } }
     }
 
-    /// One local read (gen3 _linked_read): fresh, no optional locks, no ambient selector or config; a failure is UNKNOWN, and so is
-    /// a word on stderr or an answer past `work.proposal_output_bytes` (an index-sized read draws the index's own bound).
-    /// `missing` reads git's exit 1 as no answer.
     fn read(&self, cwd: &Path, args: &[&str], stdin: Option<&[u8]>, missing: bool) -> Result<Option<String>, Keep> {
         let bound = self.st.retire.output_bytes;
         if stdin.is_some_and(|s| s.len() as u64 > bound && !index_sized(args)) {
@@ -137,7 +114,6 @@ fn index_sized(args: &[&str]) -> bool {
         || words.get(..2) == Some(&["sparse-checkout", "check-rules"][..])
 }
 
-/// At most `limit` bytes of one regular file, never through a link and never blocking (gen3 _read_small_nofollow).
 pub fn read_small(path: &Path, limit: u64, single_link: bool) -> std::io::Result<Vec<u8>> {
     let file = fleetd_infra::fs::open_no_follow(path, OpenOptions::new().read(true), true)?;
     let meta = file.metadata()?;
@@ -162,8 +138,9 @@ fn small(path: &Path, limit: u64) -> Result<Option<Vec<u8>>, Keep> {
     }
 }
 
-/// The cleanup owner a room belongs to by where it sits (gen3 managed_room_kind): `lane` beside the checkout, `peek` in
-/// its peek area; anything else is no room a retirement removes.
+/// The kind of a room elsewhere, which `fab work gc` admits by its own rules (`workgc` `kind_admits`) and no other caller names.
+pub const ELSEWHERE: &str = "elsewhere";
+
 pub fn kind(root: &Path, path: &Path) -> Option<&'static str> {
     let rooms = PathBuf::from(format!("{}-wt", root.display()));
     let parent = path.parent()?;
@@ -176,10 +153,7 @@ pub fn kind(root: &Path, path: &Path) -> Option<&'static str> {
     }
 }
 
-/// One room lifecycle beside the lane and the peek: one that registers worktrees of its own and removes them itself, so
-/// no other pass collects them by kind. gen3 `managed_room_kind` (fleetd/workread.py:1095-1113) names two (`landfast`,
-/// `harness`); gen5's own lifecycles that `git worktree add` join them here. Each area is read from the setting its
-/// owner reads (its environment knob, else that owner's own default), never written here as a host path.
+/// One room lifecycle beside the lane and the peek: one that registers worktrees of its own and removes them itself, so no other pass collects them by kind.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Lifecycle {
     pub name: &'static str,
@@ -213,13 +187,9 @@ impl Lifecycle {
 pub const RESIDENT_HARNESS_DIR: &str = "harness";
 /// The staging defaults file, the one source of `STAGING_FOLLOW_STATE`'s default (go/staging/settings.go embeds it).
 const STAGING_SETTINGS: &str = include_str!("../../../../go/staging/settings.env");
-/// scripts/land's queue (`LAND_QUEUE_DIR`, default `${XDG_STATE_HOME:-$HOME/.local/state}/gen5-land`): its `wt.*` and
-/// `base.*` worktrees.
-pub const LAND_QUEUE_NAME: &str = "gen5-land";
-/// scripts/catchup's state (`CATCHUP_STATE`, default `${XDG_STATE_HOME:-$HOME/.local/state}/gen5-catchup`): its `wt`.
-pub const CATCHUP_NAME: &str = "gen5-catchup";
-/// The release follower's scratch (fleetd_release::gen5follow, `release.gen5_follow.scratch`): its `gen5-rel-*` trees.
-pub const RELEASE_SCRATCH_KEY: &str = "release.gen5_follow.scratch";
+pub const LAND_QUEUE_NAME: &str = "current-land";
+pub const CATCHUP_NAME: &str = "current-catchup";
+pub const RELEASE_SCRATCH_KEY: &str = "release.follow.scratch";
 
 /// A default the staging settings file names for `key` (`KEY=value` at the start of a line), if any.
 pub fn staging_default(key: &str) -> Option<String> {
@@ -259,8 +229,6 @@ pub fn lifecycles(root: &Path, global: &Path, env: &dyn Fn(&str) -> Option<Strin
     out
 }
 
-/// `release.gen5_follow.scratch` as the fleet's settings answer it (catalog default `{global}/.state/release-follow-gen5`),
-/// expanded as the follower's front expands it (`{global}`, `{fleet}`, `~`).
 fn release_scratch(global: &Path, tilde: &dyn Fn(&str) -> PathBuf) -> Option<PathBuf> {
     use fleetd_store::settings::{catalog::Catalog, products::Product};
     let (v, _) = Product::fleet(global, None, Catalog::shipped_fleet()).lookup(RELEASE_SCRATCH_KEY, None)?;
@@ -275,7 +243,6 @@ pub fn owner(root: &Path, room: &Path, lifecycles: &[Lifecycle]) -> Option<&'sta
     kind(root, room).or_else(|| lifecycles.iter().find(|l| l.holds(room)).map(|l| l.name))
 }
 
-/// Whether `path` is provably gone (gen3 _provably_absent): only a missing entry is; an unreadable one never is.
 pub fn absent(path: &Path) -> bool {
     matches!(std::fs::symlink_metadata(path), Err(e) if matches!(e.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory))
 }
@@ -330,7 +297,6 @@ impl Snap {
     }
 }
 
-/// gen3 _keep_fields: the one command that shows what kept the room.
 pub fn next_command(root: &Path, path: &Path, code: &str, snap: Option<&Snap>) -> String {
     let (r, p) = (root.to_string_lossy(), path.to_string_lossy());
     let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
@@ -352,13 +318,10 @@ fn inspect(root: &Path, snap: &Snap) -> String {
     shlex_join(&["git", "-C", &root.to_string_lossy(), "for-each-ref", "--format=%(refname) %(objectname) %(symref)", &snap.prefix()])
 }
 
-/// gen3 _kept_line: `<why> — kept; next: <command>`.
 pub fn kept_line(root: &Path, path: &Path, keep: &Keep, snap: Option<&Snap>) -> String {
     format!("{} — kept; next: {}", keep.why(), next_command(root, path, keep.code(), snap))
 }
 
-/// The lock an explicit release may lift: none, or the one its lease names (gen3 linked_lease_lock). Any other lock
-/// keeps the room; a cleanup with no lease never unlocks.
 pub fn lease_lock(admin: &Path, expected: Option<&str>, limit: u64) -> Result<Option<(u64, u64, i64)>, Keep> {
     let lock = admin.join("locked");
     let meta = match std::fs::symlink_metadata(&lock) {
@@ -378,8 +341,6 @@ pub fn lease_lock(admin: &Path, expected: Option<&str>, limit: u64) -> Result<Op
     Ok(Some((meta.dev(), meta.ino(), meta.ctime() * 1_000_000_000 + meta.ctime_nsec())))
 }
 
-/// The private admin of a checkout that is gone: the one `<common>/worktrees/<id>` whose gitdir names it (gen3
-/// _phantom_admin).
 fn phantom_admin(cx: &Cx, common: &Path, path: &Path) -> Result<PathBuf, Keep> {
     let target = path.join(".git");
     let mut found = Vec::new();
@@ -407,8 +368,6 @@ fn intent_dir(cx: &Cx, common: &Path) -> PathBuf {
     cx.state.join(&cx.st.retire.intent_dir).join(sha256_hex(common.as_os_str().as_encoded_bytes()))
 }
 
-/// What a removal takes (the checkout and its private admin) never holds what must stay (the common store, the intent
-/// journal): gen3 _linked_retained_storage. Answers the extents and, last, the journal's resolved place.
 fn extents(cx: &Cx, path: &Path, admin: &Path, common: &Path, phantom: bool) -> Result<Vec<PathBuf>, Keep> {
     if phantom && !absent(path) {
         return unknown("phantom checkout revived or its absence is UNKNOWN");
@@ -451,10 +410,9 @@ fn clean_parts(name: &str) -> bool {
     !name.split('/').any(|p| p.is_empty() || p == "." || p == "..")
 }
 
-/// One room read whole (gen3 _linked_snapshot_read). Err keeps the room, with the reason.
 pub fn snapshot(cx: &Cx, root: &Path, path: &Path, want: &Want) -> Result<Snap, Keep> {
     let caps = &cx.st.retire;
-    if kind(root, path) != Some(want.kind) {
+    if kind(root, path).unwrap_or(ELSEWHERE) != want.kind {
         return unknown("not a linked worktree of this cleanup owner; report-only");
     }
     let unread = || Keep::Unknown("the repository's git directory does not read".into());
@@ -641,7 +599,7 @@ pub fn snapshot(cx: &Cx, root: &Path, path: &Path, want: &Want) -> Result<Snap, 
         if !text(&["status", "--porcelain=v2", "-z", "--untracked-files=all", "--ignore-submodules=all"])?.is_empty() {
             return Err(Keep::Refused("dirty", "dirty index, worktree or untracked material; never rescue-committed".into()));
         }
-        keepsakes(cx, &text(&["ls-files", "--others", "--ignored", "--exclude-standard", "--directory", "-z"])?)?;
+        keepsakes(cx, path)?;
     }
     let (roots, fetched, log, original) = roots_of(cx, &admin, &head)?;
     if (roots.len() + blob_roots.len()) as u64 > caps.record_cap {
@@ -677,9 +635,10 @@ pub fn snapshot(cx: &Cx, root: &Path, path: &Path, want: &Want) -> Result<Snap, 
 
 /// The ignored files a removal would delete: only regenerable caches (`work.regenerable_ignored`,
 /// `work.regenerable_suffixes`); anything else is a keepsake no branch holds.
-fn keepsakes(cx: &Cx, ignored: &str) -> Result<(), Keep> {
+fn keepsakes(cx: &Cx, path: &Path) -> Result<(), Keep> {
     let caps = &cx.st.retire;
-    let rows = nul_records(ignored, "ignored inventory")?;
+    let ignored = cx.text(path, &["ls-files", "--others", "--ignored", "--exclude-standard", "--directory", "-z"])?;
+    let rows = nul_records(&ignored, "ignored inventory")?;
     if rows.len() as u64 > caps.record_cap {
         return unknown("ignored inventory record allowance exhausted");
     }
@@ -726,11 +685,6 @@ fn roots_of(cx: &Cx, admin: &Path, head: &str) -> Result<Roots, Keep> {
         }
         roots.insert(named);
     }
-    if let Some(merged) = small(&admin.join("AUTO_MERGE"), caps.output_bytes)? {
-        if !String::from_utf8_lossy(&merged).strip_suffix('\n').is_some_and(|m| oid(m, head.len())) {
-            return unknown("unsupported per-worktree AUTO_MERGE");
-        }
-    }
     let fetched = small(&admin.join("FETCH_HEAD"), caps.output_bytes)?.unwrap_or_default();
     let fetched = String::from_utf8_lossy(&fetched);
     if !fetched.is_empty() && !fetched.ends_with('\n') {
@@ -773,8 +727,6 @@ fn reflog_line(line: &str, len: usize) -> Option<(String, String)> {
     fine.then(|| (old.to_owned(), new.to_owned()))
 }
 
-/// gen3 admin_entries_check: the private admin holds only what a finished room leaves; only an explicit release admits
-/// its own lease lock and sparse rules. Answers the sparse rules' bytes when there are some.
 fn admin_entries(admin: &Path, lease_locked: bool, sparse_limit: Option<u64>) -> Result<Option<Vec<u8>>, Keep> {
     let mut rules = None;
     for entry in std::fs::read_dir(admin).map_err(io)? {
@@ -802,7 +754,6 @@ fn admin_entries(admin: &Path, lease_locked: bool, sparse_limit: Option<u64>) ->
 
 type Reader<'r> = dyn Fn(&[&str], Option<&[u8]>, bool) -> Result<Option<String>, Keep> + 'r;
 
-/// gen3 _linked_private_config: a room's own config may carry the managed hooks pin and, with rules, sparse checkout.
 fn private_config(cx: &Cx, admin: &Path, has_rules: bool, read: &Reader) -> Result<(Vec<u8>, bool), Keep> {
     let file = admin.join("config.worktree");
     let raw = match read_small(&file, cx.st.retire.output_bytes, true) {
@@ -837,7 +788,6 @@ fn private_config(cx: &Cx, admin: &Path, has_rules: bool, read: &Reader) -> Resu
     Ok((raw.unwrap_or_default(), active))
 }
 
-/// gen3 _check_sparse_paths: a skip bit is safe only on a path that is absent and that the rules exclude.
 fn sparse_paths(path: &Path, skipped: &[String], read: &Reader) -> Result<(), Keep> {
     let (mut gone, mut dirs) = (BTreeSet::new(), BTreeSet::from([path.to_path_buf()]));
     for name in skipped {
@@ -873,7 +823,6 @@ fn sparse_paths(path: &Path, skipped: &[String], read: &Reader) -> Result<(), Ke
     Ok(())
 }
 
-/// Every root reads as the kind it must be, in order (gen3 _linked_root_types).
 fn root_types(roots: &BTreeSet<String>, kind: &str, read: &Reader) -> Result<(), Keep> {
     let stdin: String = roots.iter().map(|r| format!("{r}\n")).collect();
     let got = read(&["cat-file", "--batch-check=%(objectname) %(objecttype)"], Some(stdin.as_bytes()), false)?.unwrap_or_default();
@@ -884,8 +833,6 @@ fn root_types(roots: &BTreeSet<String>, kind: &str, read: &Reader) -> Result<(),
     Ok(())
 }
 
-/// A durable record in the intent journal: `<phase>-<random>.json` (gen3 _linked_intent). A record that does not write
-/// licenses nothing.
 fn record(snap: &Snap, phase: &str, refs: &[String]) -> Result<PathBuf, Keep> {
     let dir = &snap.intent_dir;
     std::fs::create_dir_all(dir).map_err(|e| Keep::Unknown(format!("intent journal: {}", crate::text::strerror(&e))))?;
@@ -898,7 +845,6 @@ fn record(snap: &Snap, phase: &str, refs: &[String]) -> Result<PathBuf, Keep> {
     Ok(dir.join(name))
 }
 
-/// The pins under the room's rescue prefix, `{ref: (oid, symref)}` (gen3 _linked_ref_inventory).
 fn pins_now(cx: &Cx, root: &Path, snap: &Snap) -> Result<BTreeMap<String, (String, String)>, Keep> {
     let raw = cx.text(root, &["for-each-ref", "--format=%(refname)%00%(objectname)%00%(symref)", &snap.prefix()])?;
     if !raw.is_empty() && !raw.ends_with('\n') {
@@ -915,12 +861,13 @@ fn pins_now(cx: &Cx, root: &Path, snap: &Snap) -> Result<BTreeMap<String, (Strin
     Ok(out)
 }
 
-/// One create-or-verify transaction for every root (gen3 _pin_linked_roots); a collision never overwrites.
 fn pin(cx: &Cx, root: &Path, snap: &Snap) -> Result<Vec<String>, Keep> {
     if !snap.namespace.starts_with("refs/rescue/") {
         return unknown("work.gc_rescue_namespace must remain below refs/rescue/");
     }
-    let first = format!("{}{}", snap.prefix(), snap.roots[0]);
+    let Some((first, _)) = snap.pins().into_iter().next() else {
+        return Ok(Vec::new()); // the caller read every root as held elsewhere
+    };
     cx.text(root, &["check-ref-format", &first]).map_err(|_| Keep::Unknown("invalid local preservation ref prefix".into()))?;
     let existing = pins_now(cx, root, snap)?;
     let mut lines = vec!["start".to_owned()];
@@ -970,8 +917,6 @@ pub struct Retired {
     pub kept: Option<Keep>,
 }
 
-/// Retire one room (gen3 _retire_linked): `observe` reads it (the caller's custody checks first), `last` is the
-/// caller's custody check after the pins, `remove` takes the checkout.
 pub fn retire(
     cx: &Cx,
     root: &Path,
@@ -1001,6 +946,11 @@ pub fn retire(
             return unknown("retained storage placement changed after observation");
         }
         last(&snap)?;
+        // The last custody check can outlive the second snapshot. Git's unforced
+        // worktree removal protects ordinary edits, but not ignored files.
+        if !snap.phantom {
+            keepsakes(cx, &snap.path)?;
+        }
         attempted = true;
         remove(&snap).map_err(Keep::Unknown)?;
         Ok(refs)
@@ -1051,8 +1001,6 @@ pub fn runs_from(path: &Path) -> bool {
     }
 }
 
-/// Unlock-and-remove for a room the caller holds by lease (gen3 retire_room's remove): lift only the verified lease
-/// lock, then git's own unforced removal; a refused removal puts the lock back.
 pub fn remove_room(cx: &Cx, root: &Path, snap: &Snap, reason: Option<&str>) -> Result<(), String> {
     let (r, p) = (root, snap.path.to_string_lossy());
     let mut unlocked = false;

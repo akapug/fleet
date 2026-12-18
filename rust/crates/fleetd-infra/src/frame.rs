@@ -1,11 +1,7 @@
-//! The fabd flat wire's frame (gen3 fabd/wire.py `read_frame`/`write_frame`): a `u32` big-endian length, then that many
-//! bytes of one UTF-8 JSON body, the length 1..=`max_frame_bytes`. fabd's server and client (fleetd-fab wire.rs) and the
-//! chat room relay's fabd client (fleetd-chat relay_wire.rs) frame through these two functions.
 
 use serde::{Deserialize, Serialize};
 use std::io::{Read, Write};
 
-/// gen3 fabd/wire.py:9 `MAX_FRAME = 16 << 20`, the bound both ends read and write under.
 pub const MAX_FRAME_BYTES: usize = 16 << 20;
 
 #[derive(Debug)]

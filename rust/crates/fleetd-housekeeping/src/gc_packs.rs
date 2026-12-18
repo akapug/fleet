@@ -1,7 +1,3 @@
-//! The pack-index gc step: every pack of a registered repository is named in its multi-pack-index (gen3
-//! fleetd/gcpacks.py, task/49). git 2.53.0 never returns from an ambiguous short id resolved with a commit or tree hint
-//! when the candidates sit in packs no multi-pack-index names; `git multi-pack-index write` is the cure, which adds one
-//! file and changes no pack. An index this reader cannot parse names nothing, so the write runs.
 
 use std::collections::BTreeSet;
 use std::fs;
@@ -14,7 +10,6 @@ use serde_json::{json, Value};
 pub const MIDX: &str = "multi-pack-index";
 pub const WRITE: [&str; 2] = ["multi-pack-index", "write"];
 
-/// `git -C repo args` -> stdout, or the error gen3's `_git` raises.
 pub type Git<'a> = &'a dyn Fn(&Path, &[&str]) -> Result<String, String>;
 
 pub fn pack_dir(repo: &Path, git: Git) -> Result<PathBuf, String> {

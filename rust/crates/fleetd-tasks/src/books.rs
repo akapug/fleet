@@ -1,6 +1,6 @@
 //! The `fleet q` books duty 8 owns by the ledger (ledger/duty8.jsonl `invocation:q:fleet q <book>`), reached through the words router
 //! (fleetd-front words.rs: a duty map's q row names the duty a `fleet q <book>` call goes to). Books backed by mounted
-//! resident projections (`helper-pool`, `asks`, `lane-end`, `lane-fill`, `lane-slots`, `idle-seat`) read directly from their live
+//! resident projections (`helper-pool`, `asks`, `lane-end`, `lane-fill`, `idle-seat`) read directly from their live
 //! mounted projections; books backed by on-disk ledgers (`places`, `paused-work`, `saiddone`, `acts`) fold directly from
 //! their records at read time. Never an empty book that reads as "nothing there" when a source failed to read.
 
@@ -47,7 +47,7 @@ fn mounted(root: &Path, book: &str) -> Option<BookReader> {
 }
 
 /// Every book this duty answers on `cli.run` (the words after `fleet q`).
-pub const BOOKS: [&str; 10] = [
+pub const BOOKS: [&str; 9] = [
     "places",
     "paused-work",
     "helper-pool",
@@ -56,11 +56,9 @@ pub const BOOKS: [&str; 10] = [
     "asks",
     "lane-end",
     "lane-fill",
-    "lane-slots",
     "idle-seat",
 ];
 
-/// gen3 bones/places.py CLOSED.
 const CLOSED: [&str; 2] = ["done", "abandoned"];
 
 /// `fleet q <book> [args]` for one of BOOKS.
@@ -79,7 +77,7 @@ pub fn q(t: &Tasks, st: &Settings, book: &str, args: &[String]) -> CliAnswer {
             "fleet q asks: the asks projection is not mounted on this resident".to_owned(),
         );
     }
-    if matches!(book, "helper-pool" | "lane-end" | "lane-fill" | "lane-slots" | "idle-seat") {
+    if matches!(book, "helper-pool" | "lane-end" | "lane-fill" | "idle-seat") {
         if let Some(reader) = mounted(t.root(), book) {
             return CliAnswer::out(0, reader(args));
         }
@@ -120,7 +118,6 @@ pub fn q(t: &Tasks, st: &Settings, book: &str, args: &[String]) -> CliAnswer {
     }
 }
 
-/// Read `<root>/.state/said-done/<seat>.json` (gen3 `saiddone.turns_read`): `(turns_in_hours, total_turns)`.
 fn saiddone_turns_read(root: &Path, seat: &str, now: f64, hours: i64) -> Option<(i64, i64)> {
     if seat.is_empty() || seat == "." || seat == ".." || seat.contains(['/', '\\', '\0']) {
         return None;
@@ -162,8 +159,6 @@ fn fmt_median(m: Option<f64>) -> String {
     }
 }
 
-/// `fleet q saiddone [--seat S]` (gen3 `fleetd/bones/saiddone.py:lines`): folds `<root>/.state/said-done.jsonl`
-/// against per-seat Stop counts in `<root>/.state/said-done/<seat>.json` and the seat register.
 fn saiddone_book(t: &Tasks, args: &[String], at: f64) -> CliAnswer {
     let vals = crate::resident::values(t.root());
     let days = vals
@@ -188,20 +183,46 @@ fn saiddone_book(t: &Tasks, args: &[String], at: f64) -> CliAnswer {
 
     let ledger = t.root().join(".state").join("said-done.jsonl");
     let mut state = SaidDoneState::default();
-    match fleetd_infra::fs::read_no_follow(&ledger, 64 << 20, false) {
-        Ok((bytes, _)) => {
-            let text = String::from_utf8_lossy(&bytes);
-            let complete = text.rfind('\n').map_or("", |i| &text[..i]);
-            let window_s = days as f64 * 86_400.0;
-            for line in complete.lines() {
-                apply_saiddone_line(&mut state, line, at, window_s);
+    let window_s = days as f64 * 86_400.0;
+    match fleetd_infra::fs::open_no_follow(&ledger, std::fs::OpenOptions::new().read(true), true) {
+        Ok(file) => {
+            let meta = match file.metadata() {
+                Ok(m) if m.is_file() => m,
+                Ok(_) => {
+                    return CliAnswer::refuse(
+                        1,
+                        format!("fleet q saiddone: UNKNOWN: {} is not a regular file", ledger.display()),
+                    );
+                }
+                Err(e) => {
+                    return CliAnswer::refuse(
+                        1,
+                        format!("fleet q saiddone: UNKNOWN: {} did not read ({e})", ledger.display()),
+                    );
+                }
+            };
+            let read = fleetd_infra::lines::Lines::new(&file, 0).for_each(|line| {
+                if !line.terminated || line.over_long {
+                    return;
+                }
+                let text = String::from_utf8_lossy(line.bytes());
+                apply_saiddone_line(&mut state, text.trim_end_matches('\r'), at, window_s);
+            });
+            if meta.len() >= fleetd_infra::fs::COLD_FADVISE_BYTES {
+                fleetd_infra::fs::fadvise_dontneed(&file);
+            }
+            if let Err(e) = read {
+                return CliAnswer::refuse(
+                    1,
+                    format!("fleet q saiddone: UNKNOWN: {} did not read ({e})", ledger.display()),
+                );
             }
         }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
         Err(e) => {
             return CliAnswer::refuse(
                 1,
-                format!("fleet q saiddone: said-done record did not read ({e})"),
+                format!("fleet q saiddone: UNKNOWN: {} did not read ({e})", ledger.display()),
             );
         }
     }
@@ -311,7 +332,6 @@ fn saiddone_book(t: &Tasks, args: &[String], at: f64) -> CliAnswer {
     CliAnswer::out(0, out)
 }
 
-/// True when `text` cites a literal `task/N` (gen3 `acts._TASK`: `(?<![\w/.-])task/\d+\b`).
 fn cites_task_id(text: &str) -> bool {
     let bytes = text.as_bytes();
     let mut pos = 0;
@@ -344,7 +364,7 @@ fn valid_act_seat(s: &str) -> bool {
         && chars.all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '.' | '_' | '-'))
 }
 
-fn act_recipients(row: &Map<String, Value>, law: &fleetd_chat::needs_act::Law<'_>) -> Vec<String> {
+pub(crate) fn act_recipients(row: &Map<String, Value>, law: &fleetd_chat::needs_act::Law<'_>) -> Vec<String> {
     let mut pairs: Vec<(String, String)> = Vec::new();
     if let Some(dm) = row.get("dm").and_then(Value::as_str).filter(|s| !s.is_empty()) {
         pairs.push((dm.to_owned(), dm.to_owned()));
@@ -402,8 +422,6 @@ fn act_recipients(row: &Map<String, Value>, law: &fleetd_chat::needs_act::Law<'_
     out
 }
 
-/// `fleet q acts [--seat S] [--all]` (gen3 `fleetd/bones/acts.py`): scans chat rooms for `[ACT]` asks without a
-/// `task/N` citation and their `ask-close` evidenced closes, folded into `ActsProjection`.
 fn acts_book(t: &Tasks, args: &[String], at: f64) -> CliAnswer {
     let vals = crate::resident::values(t.root());
     let listed = vals
@@ -546,14 +564,12 @@ fn acts_book(t: &Tasks, args: &[String], at: f64) -> CliAnswer {
     CliAnswer::out(0, proj.query(args, at, horizon_s))
 }
 
-/// One outcome line of the door's ledger (gen3 bones/places.py decode): a JSON object with a numeric `at`.
 fn outcome(line: &str) -> Option<Row> {
     let row: Row = fleetd_infra::json::decode(line.as_bytes()).ok()?;
     row.get("at").filter(|a| a.is_number())?;
     Some(row)
 }
 
-/// gen3 pk.clock_day_hm: `MM-DD HH:MMZ`, UTC.
 fn day_hm(v: Option<&Value>) -> String {
     let stamp = crate::clock::iso(v.and_then(Value::as_f64).unwrap_or(0.0));
     if stamp.len() < 16 {
@@ -566,7 +582,6 @@ fn pad(s: &str, n: usize) -> String {
     format!("{s}{}", " ".repeat(n.saturating_sub(s.chars().count())))
 }
 
-/// The seat the row's `claimed:` ref names (gen3 _held_by).
 fn held_by(row: &Row) -> Option<String> {
     row.get("refs")?.as_array()?.iter().find_map(|r| {
         let r = py(Some(r));
@@ -574,9 +589,6 @@ fn held_by(row: &Row) -> Option<String> {
     })
 }
 
-/// `fleet q places [--seat S] [--all]` (gen3 bones/places.py book): the placer's switch, then per seat its open claims, the held
-/// rows, the latest refusals with their names and the stale readings refused, from the task record and the door's ledger as
-/// they stand at `at`. Err names the door's ledger when it did not read: UNKNOWN, never an empty book of acts.
 pub(crate) fn places(
     rec: &Record,
     st: &Settings,
@@ -590,28 +602,38 @@ pub(crate) fn places(
         .and_then(|i| args.get(i + 1))
         .map(String::as_str);
     let show_all = args.iter().any(|a| a == "--all");
-    // The door's ledger: every act and every refusal, the latest refusals kept (places.book_refusals). A missing
-    // ledger is an empty book of door acts; an unreadable one is UNKNOWN, never read as "nothing there". A ledger
-    // laid as a final link reads its regular target, as gen3's shared files do.
     let ledger = root.join(&st.places_ledger_file);
     let ledger = fleetd_infra::fs::shared_target(&ledger)
         .map_err(|e| format!("the door's ledger does not read ({e})"))?;
-    let bytes = match fleetd_infra::fs::read_regular(&ledger) {
-        Ok(b) => b,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
-        Err(e) => return Err(format!("the door's ledger does not read ({e})")),
-    };
-    let text = String::from_utf8_lossy(&bytes);
-    let complete = text.rfind('\n').map_or("", |i| &text[..i]);
     let (mut acts, mut refusals) = (0usize, VecDeque::new());
-    for row in complete.lines().filter_map(outcome) {
-        acts += 1;
-        if !crate::owner::truthy(row.get("ok")) {
-            if refusals.len() == st.places_book_refusals {
-                refusals.pop_front();
+    match fleetd_infra::fs::open_no_follow(&ledger, std::fs::OpenOptions::new().read(true), true) {
+        Ok(file) => {
+            let meta = file.metadata().map_err(|e| format!("the door's ledger {} does not read ({e})", ledger.display()))?;
+            if !meta.is_file() {
+                return Err(format!("the door's ledger {} is not a regular file", ledger.display()));
             }
-            refusals.push_back(row);
+            let read = fleetd_infra::lines::Lines::new(&file, 0).for_each(|line| {
+                if !line.terminated || line.over_long {
+                    return;
+                }
+                let text = String::from_utf8_lossy(line.bytes());
+                if let Some(row) = outcome(text.trim_end_matches('\r')) {
+                    acts += 1;
+                    if !crate::owner::truthy(row.get("ok")) {
+                        if refusals.len() == st.places_book_refusals {
+                            refusals.pop_front();
+                        }
+                        refusals.push_back(row);
+                    }
+                }
+            });
+            if meta.len() >= fleetd_infra::fs::COLD_FADVISE_BYTES {
+                fleetd_infra::fs::fadvise_dontneed(&file);
+            }
+            read.map_err(|e| format!("the door's ledger {} does not read ({e})", ledger.display()))?;
         }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(format!("the door's ledger {} does not read ({e})", ledger.display())),
     }
     let empty = Row::new();
     let mut ids: Vec<&String> = rec.ever_placed().collect();
@@ -773,7 +795,44 @@ pub(crate) fn places(
     Ok(out)
 }
 
-/// gen3 `Placer.header` with nothing run yet. The live run count is the placer's own; this read has not seen an event.
 fn placer(st: &Settings) -> Vec<String> {
     crate::placer::book_header(&st.places_projects, &st.places_placer_role, &st.places_briefs)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn saiddone_streams_ledger_over_64_mib_cap() {
+        use std::io::{Seek as _, SeekFrom, Write as _};
+        let dir = std::env::temp_dir().join(format!("g5-saiddone-over64m-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join(".state/said-done")).unwrap();
+        let now: f64 = 1_796_500_000.0;
+        let hr = (now / 3600.0).floor() as i64;
+        let turns_doc = serde_json::json!({"turns": 3, "hours": {hr.to_string(): 1}});
+        std::fs::write(dir.join(".state/said-done/seat-a.json"), turns_doc.to_string()).unwrap();
+        let ledger = dir.join(".state/said-done.jsonl");
+        let mut f = std::fs::File::create(&ledger).unwrap();
+        f.set_len(64 << 20).unwrap();
+        f.seek(SeekFrom::End(0)).unwrap();
+        let row = serde_json::json!({
+            "kind": "said",
+            "id": "p1",
+            "seat": "seat-a",
+            "at": now - 60.0,
+            "state": "unstarted",
+            "turn": 2,
+            "sentence": "I will stream past 64 MiB",
+        });
+        writeln!(f, "\n{row}").unwrap();
+        drop(f);
+        let tasks = Tasks::open(&dir);
+        let ans = saiddone_book(&tasks, &[], now);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(ans.rc, 0, "saiddone over 64 MiB must stream: {ans:?}");
+        let joined = ans.lines.join("\n");
+        assert!(joined.contains("I will stream past 64 MiB"), "missing trailing row: {joined}");
+    }
 }

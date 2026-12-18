@@ -1,11 +1,3 @@
-//! The serving front's reload (SIGHUP, the unit's `ExecReload=/bin/kill -HUP $MAINPID`): it hands the socket the service
-//! manager holds to the next front with no gap a hook can fall in (task/13673: the 12-07 01:30 PT restart of
-//! fleet-fleetd-gen5 left 56 hooks unanswered in 74 s, 53 of them dial_failed, and ended every parked chat wait).
-//!
-//! A restart stops this front and only then starts the next one. The socket stays held (fleet-fleetd-gen5.socket), so a
-//! dial still connects, but nothing answers its hello through the stop (5-6 s on the hub, past fleetd.stop_budget_s)
-//! and the next start (3 s), and the client's 2 s hello deadline reads that as dial_failed. A reload overlaps the two:
-//!
 //! 1. The next front is the unit's own command, read from its unit file and drop-ins as the manager holds them after a
 //!    daemon-reload (`next_front`), started beside this one with the held socket as descriptor 3 (sd_listen_fds) and
 //!    the accept gate (`FLEETD_ACCEPT_GATE`, listen.rs `wait_gate`) beside the socket.
@@ -16,18 +8,6 @@
 //! 4. This front says `stopping`, frees its web ports, leaves its accept loop, then says `go`: the next front takes the
 //!    dials queued on the socket meanwhile, binds the web ports and says `ready`.
 //! 5. This front serves what it had admitted to its end (the stop drain), stops its duties and exits 0.
-//!
-//! Past the go nothing is left to the two fronts' clocks agreeing (read-afters 1f6eda22, 275a8784, 5841bda2 of
-//! fddb80b50): this front's drain is bounded by fleetd.stop_budget_s and its exit after it by [`EXIT_TAIL`], and it
-//! closes the identity store only on a drain that finished (a close waits on the store's own lock). The next front waits
-//! for the store [`store_wait`], past both; a front it replaces that still holds the store after that is stuck, and the
-//! next front ends it (`Replaced`). A next front that cannot start once it took the socket runs the release it replaced
-//! in its own place (`Fallback`), verified by the sha256 of the image that served, so the socket always has a front.
-//!
-//! Gen3's warm handover (fleet-rebuild fleetd-bin/src/handover.rs) on gen5's own pieces: the socket passes the way the
-//! manager passes it, so there is no descriptor door, and the gate is the one the staged cutover's switcher holds
-//! (go/staging/handover.go). A parked wait (chat.wait) ends with this process; the client asks again inside its backoff
-//! (gen3 client runChatWait: a transport error retries at 100 ms, doubling to 2 s), and the next front answers it.
 
 use crate::listen::{ACCEPT_GATE_ENV, GATE_GO};
 use crate::server::Front;
@@ -577,26 +557,101 @@ struct Previous {
     cwd: PathBuf,
 }
 
-fn self_exe_sha256() -> Result<String, String> {
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct ExeMetaKey {
+    dev: u64,
+    ino: u64,
+    len: u64,
+    mtime: i64,
+    mtime_nsec: i64,
+    ctime: i64,
+    ctime_nsec: i64,
+}
+
+fn exe_meta_key(path: &Path) -> std::io::Result<Option<ExeMetaKey>> {
     use std::os::unix::fs::MetadataExt;
+    let meta = std::fs::metadata(path)?;
+    if !meta.is_file() {
+        return Ok(None);
+    }
+    Ok(Some(ExeMetaKey {
+        dev: meta.dev(),
+        ino: meta.ino(),
+        len: meta.len(),
+        mtime: meta.mtime(),
+        mtime_nsec: meta.mtime_nsec(),
+        ctime: meta.ctime(),
+        ctime_nsec: meta.ctime_nsec(),
+    }))
+}
+
+fn exe_sha256_cache_path(uid: u32, key: ExeMetaKey) -> PathBuf {
+    std::env::temp_dir().join(format!(
+        "fleetd-exe-sha256-{uid}-{}-{}-{}-{}-{}.hex",
+        key.dev, key.ino, key.len, key.mtime, key.mtime_nsec
+    ))
+}
+
+fn read_cached_exe_sha256(path: &Path, uid: u32, key: ExeMetaKey) -> Option<String> {
+    use std::os::unix::fs::MetadataExt;
+    // Fail-closed: O_NOFOLLOW | O_NONBLOCK open + fstat on the opened fd + own uid + not group/world writable.
+    let (bytes, cut, meta) = fleetd_infra::fs::read_no_follow_meta(path, 256, false).ok()?;
+    if cut || !meta.is_file() || meta.uid() != uid || (meta.mode() & 0o022) != 0 {
+        return None;
+    }
+    let text = std::str::from_utf8(&bytes).ok()?.trim();
+    let (ctime_pair, sha) = text.split_once(' ')?;
+    let (ct, ct_ns) = ctime_pair.split_once(':')?;
+    if ct.parse::<i64>().ok()? != key.ctime || ct_ns.parse::<i64>().ok()? != key.ctime_nsec {
+        return None;
+    }
+    if sha.len() != 64 || !sha.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+        return None;
+    }
+    Some(sha.to_owned())
+}
+
+fn write_cached_exe_sha256(path: &Path, key: ExeMetaKey, sha: &str) {
+    let body = format!("{}:{} {sha}\n", key.ctime, key.ctime_nsec);
+    let _ = fleetd_infra::fs::replace_unsynced(
+        path,
+        body.as_bytes(),
+        fleetd_infra::fs::ReplaceOptions { mode: 0o600 },
+    );
+}
+
+fn cached_file_sha256(path: &Path) -> Result<String, String> {
+    let key = exe_meta_key(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let Some(key) = key else {
+        return fleetd_infra::crypto::sha256_file(path).map_err(|e| format!("{}: {e}", path.display()));
+    };
+    let uid = fleetd_infra::peer::effective_uid();
+    let cache_path = exe_sha256_cache_path(uid, key);
+    if let Some(sha) = read_cached_exe_sha256(&cache_path, uid, key) {
+        return Ok(sha);
+    }
+    let sha = fleetd_infra::crypto::sha256_file(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    if exe_meta_key(path).ok().flatten() == Some(key) {
+        write_cached_exe_sha256(&cache_path, key, &sha);
+    }
+    Ok(sha)
+}
+
+fn self_exe_sha256() -> Result<String, String> {
     use std::sync::OnceLock;
 
-    static CACHED: OnceLock<((u64, u64, u64, i128), String)> = OnceLock::new();
+    static CACHED: OnceLock<(ExeMetaKey, String)> = OnceLock::new();
     let path = Path::new("/proc/self/exe");
-    let meta = std::fs::metadata(path).map_err(|e| format!("/proc/self/exe: {e}"))?;
-    let key = (
-        meta.dev(),
-        meta.ino(),
-        meta.len(),
-        i128::from(meta.mtime()) * 1_000_000_000 + i128::from(meta.mtime_nsec()),
-    );
-    if let Some((cached_key, sha)) = CACHED.get() {
+    let key = exe_meta_key(path).map_err(|e| format!("/proc/self/exe: {e}"))?;
+    if let (Some(key), Some((cached_key, sha))) = (key, CACHED.get()) {
         if *cached_key == key {
             return Ok(sha.clone());
         }
     }
-    let sha = fleetd_infra::crypto::sha256_file(path).map_err(|e| format!("/proc/self/exe: {e}"))?;
-    let _ = CACHED.set((key, sha.clone()));
+    let sha = cached_file_sha256(path)?;
+    if let Some(key) = key {
+        let _ = CACHED.set((key, sha.clone()));
+    }
     Ok(sha)
 }
 
@@ -688,10 +743,10 @@ impl Fallback {
     /// socket, waiting up to `store_wait` for the identity store. Returns only why it could not.
     pub fn run_previous(self, why: &str, store_wait: Duration) -> String {
         let Previous { exe, sha256, cwd } = &self.previous;
-        match fleetd_infra::crypto::sha256_file(exe) {
+        match cached_file_sha256(exe) {
             Ok(found) if found == *sha256 => {}
             Ok(found) => return format!("{} is not the release that served (sha256 {found}, not {sha256})", exe.display()),
-            Err(e) => return format!("{}: {e}", exe.display()),
+            Err(e) => return e,
         }
         eprintln!(
             "fleetd: start: {why}, after the gate opened; falls back to the previous release {} (sha256 {sha256} verified)",
@@ -717,7 +772,7 @@ impl Fallback {
 mod tests {
     use super::*;
 
-    const LIVE: &str = "[Unit]\nDescription=gen5 fleetd\nRequires=fleet-fleetd-gen5.socket\n\n[Service]\nType=simple\n\
+    const LIVE: &str = "[Unit]\nDescription=current fleetd\nRequires=fleet-fleetd-current.socket\n\n[Service]\nType=simple\n\
         WorkingDirectory=/est/releases/abc\nEnvironment=FLEET_HOME=/home/u/.fleet\n\
         ExecStart=/usr/bin/env -u FLEET_RULES_DIR -u FLEETD_STATE_ROOT /est/releases/def/bin/fleetd\nRestart=on-failure\n\n\
         [Install]\nWantedBy=default.target\n";
@@ -733,8 +788,6 @@ mod tests {
         assert_eq!(next.env, Ok(UnitEnv { set: vec![("FLEET_HOME".into(), "/home/u/.fleet".into())], unset: vec![] }));
     }
 
-    /// The 12-08 allocator drop-ins (40-allocator.conf: LD_PRELOAD, then MALLOC_CONF with a profiling prefix) read as the
-    /// manager reads them, in order over the unit's own Environment=.
     #[test]
     fn the_next_front_takes_the_units_environment_in_the_managers_order() {
         let alloc = "[Service]\nEnvironment=LD_PRELOAD=/usr/lib/libjemalloc.so.2\n\
@@ -814,5 +867,49 @@ mod hardening_tests {
     #[test]
     fn store_wait_saturates_without_panic_on_max_duration() {
         assert_eq!(store_wait(Duration::MAX), Duration::MAX);
+    }
+
+    #[test]
+    fn cached_file_sha256_caches_invalidates_and_fails_closed() {
+        let uid = fleetd_infra::peer::effective_uid();
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("fleetd-handover-sha-test-{}-{nonce}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("fake-fleetd");
+        std::fs::write(&file, b"release-v1").unwrap();
+
+        let expected_v1 = fleetd_infra::crypto::sha256_hex(b"release-v1");
+        let got_v1 = cached_file_sha256(&file).unwrap();
+        assert_eq!(got_v1, expected_v1);
+
+        let key_v1 = exe_meta_key(&file).unwrap().unwrap();
+        let cache_v1 = exe_sha256_cache_path(uid, key_v1);
+        assert!(cache_v1.is_file(), "sidecar cache should be created");
+        assert_eq!(cached_file_sha256(&file).unwrap(), expected_v1);
+
+        // Corrupt sidecar -> must fail closed and recompute cleanly.
+        std::fs::write(&cache_v1, b"bad-ctime not-a-sha\n").unwrap();
+        assert_eq!(cached_file_sha256(&file).unwrap(), expected_v1);
+
+        // Symlink sidecar -> must fail closed (O_NOFOLLOW) and still compute the real digest.
+        let decoy = dir.join("decoy");
+        std::fs::write(&decoy, format!("{}:{} {}\n", key_v1.ctime, key_v1.ctime_nsec, "0".repeat(64))).unwrap();
+        std::fs::remove_file(&cache_v1).unwrap();
+        std::os::unix::fs::symlink(&decoy, &cache_v1).unwrap();
+        assert_eq!(cached_file_sha256(&file).unwrap(), expected_v1);
+
+        // Replaced binary -> new inode/len invalidates cache.
+        std::fs::write(&file, b"release-v2-longer").unwrap();
+        let expected_v2 = fleetd_infra::crypto::sha256_hex(b"release-v2-longer");
+        let key_v2 = exe_meta_key(&file).unwrap().unwrap();
+        let cache_v2 = exe_sha256_cache_path(uid, key_v2);
+        assert_eq!(cached_file_sha256(&file).unwrap(), expected_v2);
+
+        let _ = std::fs::remove_file(&cache_v1);
+        let _ = std::fs::remove_file(&cache_v2);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

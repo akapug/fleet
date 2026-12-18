@@ -18,7 +18,7 @@ fn main() {
     for i in 0..n_seats {
         let memo = serde_json::json!({
             "v": 1, "at": now, "seat": format!("probe-seat-{i:03}"), "family": "anthropic",
-            "project": "fleet-gen5", "free": (i % 4) as i64, "running": (i % 3) as i64,
+            "project": "fleet", "free": (i % 4) as i64, "running": (i % 3) as i64,
             "effective": 4, "seed": "x".repeat(3000),
         });
         std::fs::write(dir.join(format!("stopguard-slots-probe-seat-{i:03}.json")), memo.to_string()).unwrap();
@@ -35,7 +35,7 @@ fn main() {
         let dt = t0.elapsed().as_secs_f64() * 1000.0;
         if i == 0 {
             match &out {
-                Ok(m) => { seen = (m.len(), m.values().filter(|v| v.is_some()).count()); }
+                Ok(m) => { seen = (m.len(), m.values().filter(|v| v.free_lanes.is_some()).count()); }
                 Err(why) => println!("ERR {why}"),
             }
         }

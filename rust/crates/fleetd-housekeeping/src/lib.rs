@@ -1,5 +1,3 @@
-//! Gen5 Duty 13 (`gc`, `health`, `housekeeping`): `fleetd-housekeeping`.
-//!
 //! Built on `fleetd-infra` with `#![forbid(unsafe_code)]`, zero hand-rolled JSON, and zero
 //! hand-rolled crypto.
 
@@ -17,12 +15,16 @@ pub mod gc_rooms;
 pub mod gc_trash;
 mod gc_witness;
 pub mod gc_work;
+pub mod incidents;
 pub mod incidents_dark;
+pub mod incidents_probes;
+pub mod leftovers;
 pub mod memory_gc;
 pub mod proxywatch;
 pub mod proxywatch_read;
 pub mod proxyaddr;
 pub mod proxyanswers;
+pub mod proxyfork;
 pub mod prune;
 pub mod resident_growth;
 pub mod seat_archive;
@@ -30,7 +32,9 @@ pub mod seat_health;
 pub mod settings;
 pub mod settings_lapse;
 pub mod shared_ff;
+pub mod tierguard;
 pub mod tmp_quota;
+pub mod upgrades;
 pub mod upstream_watch;
 pub mod vitals;
 pub mod writes;
@@ -86,7 +90,6 @@ pub fn atomic_write_bytes(path: &Path, data: &[u8]) -> std::io::Result<()> {
     })
 }
 
-/// Python's `%g` (six significant digits, no trailing zeros) for the numbers gen3 prints with it.
 pub(crate) fn py_g(x: f64) -> String {
     if x.fract() == 0.0 && x.abs() < 1e16 {
         return format!("{}", x as i64);
@@ -122,7 +125,6 @@ pub(crate) fn py_exc_name(e: &std::io::Error) -> String {
     .to_string()
 }
 
-/// An OS error as Python's OSError prints it (`[Errno N] reason: 'path'`), for the answers gen3 words with `str(exc)`.
 pub(crate) fn py_os_error(e: &std::io::Error, path: Option<&str>) -> String {
     let raw = e.to_string();
     let text = raw.split(" (os error").next().unwrap_or(&raw);
@@ -178,9 +180,7 @@ pub fn post_machine(chat_dir: &Path, root: &Path, room: &str, sender: &str, text
     fleetd_chat::post::machine_row(&store, room, sender, text, seed.as_ref(), key).map(|row| row.id).map_err(|e| e.to_string())
 }
 
-/// Duty 13 on the front's shared `Duty` seam. Gen3 binds its verbs to the fleet's global dir (`home.global_dir`: the
-/// settings override, `.state/`, the declared-dark file), while the chat store and the front's own records sit under the
-/// front's state root (`<global>/fleetd-front`, compose.py); `chat_dir` is duty 9's store there, which a watcher posts into.
+/// Duty 13 on the front's shared `Duty` seam.
 pub struct HousekeepingDuty {
     global: PathBuf,
     state_root: PathBuf,
@@ -188,9 +188,9 @@ pub struct HousekeepingDuty {
     gc: gc_loop::GcCli,
     sources: Option<Sources>,
     owner_pager: Option<OwnerPager>,
+    incidents: incidents::SharedIncidentSnapshot,
 }
 
-/// Duty 5's `fleet q sources` census, as the composing front binds it (gen3 doctor.py reads `bones.kernel.current()`).
 pub type Sources = Arc<dyn Fn() -> Vec<String> + Send + Sync>;
 /// The seat-exemption review as the doctor reads it once a call: every off-word, or why the review did not read.
 type Exemptions = Result<fleetd_seats::exemptions::Reading, String>;
@@ -236,7 +236,6 @@ impl HousekeepingDuty {
             state_root: state_root.to_path_buf(),
             chat_dir: chat_dir.to_path_buf(),
             gc: gc_loop::GcCli::new({
-                // gen3 compose.py mount_gc: the owner's summary row goes from "worktree-gc" through duty 9's machine writer.
                 let mut home = gc_loop::GcHome::under(&fleet_global, chat_dir, state_root);
                 let (chat, root) = (chat_dir.to_path_buf(), state_root.to_path_buf());
                 home.post = Some(std::sync::Arc::new(move |room: &str, text: &str| {
@@ -246,12 +245,10 @@ impl HousekeepingDuty {
             }),
             sources: None,
             owner_pager: None,
+            incidents: Arc::default(),
         }
     }
 
-    /// `fleet store doctor` over the directories duty 11's store reads (gen3 hooks/store/doctor.py), for duty 11's
-    /// `store.command` op that carries the client's `fleet store` words: (stdout, stderr, rc), each stream newline-ended
-    /// as the client prints it.
     pub fn store_doctor(&self, rest: &[&str]) -> (String, String, u8) {
         let out = self.store_doctor_output(rest);
         let end = |s: String| if s.is_empty() || s.ends_with('\n') { s } else { s + "\n" };
@@ -274,12 +271,16 @@ impl HousekeepingDuty {
         self
     }
 
+    /// Shared live incident snapshot published by `timer:pass:incidents` and read by `fleet incidents status`.
+    pub fn incidents_snapshot(&self) -> incidents::SharedIncidentSnapshot {
+        Arc::clone(&self.incidents)
+    }
+
     /// The resolved fleet global directory (`<fleet_home>/_global`).
     pub fn global_dir(&self) -> &Path {
         &self.global
     }
 
-    /// First scheduled delay for `timer:pass:gc` (gen3 `Owner.first_delay`).
     pub fn gc_first_delay(&self, now: f64) -> std::time::Duration {
         let settings = self.gc.home.settings();
         fleetd_infra::time::safe_duration_secs(self.gc.home.first_delay(&settings, now))
@@ -296,18 +297,29 @@ impl HousekeepingDuty {
         self.gc.tick_resident(now, started_at, push)
     }
 
-    /// Duty 2's seat register over this tree (gen3 `Home.records` / `seats_root`), as fleetd-seats' own duty builds it.
+    pub fn tierguard_tick(&self, fold: &fleetd_store::SettingsDuty) -> Option<u32> {
+        let manager = fleetd_bones::stack_pass::look::user_manager(&fleetd_bones::stack_pass::look::Roots::live())?;
+        let proc_root = Path::new("/proc").to_path_buf();
+        let mut guard = tierguard::Guard::new(tierguard::Guard::from_fold(fold), &self.global, manager, proc_root);
+        guard.watched()?;
+        let moved = guard.sweep(&mut tierguard::run_argv);
+        guard.save();
+        Some(moved)
+    }
+
     fn register(&self) -> fleetd_seats::record::Register {
         fleetd_seats::record::Register::new(self.state_root.join("seats"), self.global.join("seats"))
             .with_global_dir(self.global.clone())
             .with_chat(Some(self.chat_dir.clone()))
     }
 
-    /// gen3 Seats._live_sets as SeatDoctor.expected reads it: (every seat this boot's live set and the last pre-boot one
-    /// name, sorted; whether a set did not read). The census of running seats is duty 2's /proc walk, not bound here.
     fn expected_seats(&self) -> (Vec<String>, bool) {
         let dir = self.global.join(".state").join(fleetd_seats::wake::live_set::LIVE_DIR);
-        let boot = std::fs::read_to_string("/proc/sys/kernel/random/boot_id").map(|b| b.trim().to_string()).unwrap_or_default();
+        let boot = fleetd_infra::fs::read_regular(Path::new("/proc/sys/kernel/random/boot_id"))
+            .ok()
+            .and_then(|b| String::from_utf8(b).ok())
+            .map(|b| b.trim().to_string())
+            .unwrap_or_default();
         let mut unread = false;
         let mut records: Vec<(std::time::SystemTime, String)> = match std::fs::read_dir(&dir) {
             Ok(rd) => rd
@@ -357,8 +369,6 @@ impl HousekeepingDuty {
         duty.verdict_with(seat, census, proc_root).is_ok_and(|(_, f)| f.program.as_word() == Some(fleetd_seats::state::RUNNING))
     }
 
-    /// gen3 Doctor.checks for one seat: record existence, skills link check (`542fd939189c`), and
-    /// live seat-health api check with `aside` bound to `record::archive_live` (`b28fb91e2066`).
     fn seat_checks(&self, seat: &str, settings: &settings::Settings, exemptions: &Exemptions, estate: &SeatEstate, now_s: f64) -> Vec<doctor::Check> {
         let fleet_home = self.global.parent().unwrap_or(&self.global);
         let fab_global = fleet_home.parent().map(|p| p.join(".fab").join("_global"));
@@ -415,14 +425,11 @@ impl HousekeepingDuty {
         names
     }
 
-    /// gen3 upstreamtick.py `poster`: a keyed machine row from `sender` into `room` through duty 9's writer
-    /// (fleetd_chat::post::machine_row, gen3 post.py machine_row), signed by the resident's machine key when it has one
-    /// (a status row whose signature fails goes unsigned, as gen3's does). -> the row's id.
     fn post_machine_row(&self, room: &str, sender: &str, text: &str, key: &str) -> Result<Option<String>, String> {
         post_machine(&self.chat_dir, &self.state_root, room, sender, text, Some(key))
     }
 
-    fn dispatch_gen3(&self, call: &Call<'_>, refs: &[&str]) -> CommandOutput {
+    fn dispatch_prior(&self, call: &Call<'_>, refs: &[&str]) -> CommandOutput {
         let Some((&head, rest)) = refs.split_first() else {
             return CommandOutput::err(
                 2,
@@ -431,25 +438,17 @@ impl HousekeepingDuty {
             );
         };
         let now_s = unix_now_s();
-        // The fleet's settings (gen3 compose.py settings_files: <fleet home>/_global/settings.json over the shipped catalogs),
-        // read on every call as gen3's resident reads its settings fold: a verb answers on the operator's settings.
         let settings = settings::Settings::load(&self.global);
-        // The caller's working directory and environment as the client sent them (gen3 ctx.cwd, ctx.peer_env).
         let cwd = call.request.get("cwd").and_then(Value::as_str).filter(|c| !c.is_empty());
         let environ: Option<BTreeMap<String, String>> = call.request.get("env").and_then(Value::as_object).map(|env| {
             env.iter().filter_map(|(k, v)| v.as_str().map(|s| (k.clone(), s.to_owned()))).collect()
         });
-        // gen3 home.fleet_home: the global dir's parent.
         let fleet_home = self.global.parent().unwrap_or(&self.global).to_path_buf();
-        // gen3 seats/ops.py `ctx.name`: the caller's identity name labels what it does (`by`); the seat its key proves
-        // (Call::seat) is the one it may act on as its own. Never the identity store's seat_id.
         let caller_name = call.caller_text("name").filter(|s| !s.is_empty());
 
         match head {
             "prune" => prune::serve_prune(rest),
             "gc" => {
-                // gen3 compose.py mount_loops: the gc owner exists when gcloop.enabled is on and the task fold reads fab's
-                // ledger (<fab home>/_global/tasks.jsonl, fab home = .fab beside the fleet home, compose.py homes).
                 self.gc.serve(rest, self.gc.home.is_mounted(&settings))
             }
             "tmp-quota" => {
@@ -472,7 +471,6 @@ impl HousekeepingDuty {
                 )
             }
             "incidents" if rest.first() == Some(&"dark") => {
-                // gen3 seats/ops.py incident_verb: the file incidents.dark_file names under the global dir, and incidents.dark_max_s.
                 let dark_path = incidents_dark::dark_file_path(&self.global, Some(&settings.text("incidents.dark_file")));
                 let by = caller_name.unwrap_or("");
                 incidents_dark::serve_dark(&rest[1..], &dark_path, settings.int("incidents.dark_max_s"), by, unix_now_f64())
@@ -486,9 +484,6 @@ impl HousekeepingDuty {
                     }
                 })
             }
-            // gen3 vitals.py serve: the cores store under the front's state root (home.state_root), the fab maintenance
-            // markers under the fleet home (home.fleet_home); this box probed in process and every other box over one ssh
-            // (vitals::probe_box), the timer through systemctl.
             "vitals" => {
                 let vs = vitals::VitalsSettings::from_settings(&settings);
                 let fab_home = fleetd_infra::fabhome::beside(&fleet_home);
@@ -497,8 +492,6 @@ impl HousekeepingDuty {
                 })
             }
             "proxywatch" if rest.first() == Some(&"addr") => {
-                // The caller's identity name with its capabilities, seat-bound or not: an admin key (seats.manage, no
-                // seat_id) manages any seat's proxy address, so Call::seat's seat-only answer locked it out (neon 7dba10bb P1).
                 let pw_caller = caller_name.map(|name| {
                     let capabilities = call
                         .caller
@@ -531,8 +524,6 @@ impl HousekeepingDuty {
                 proxywatch_read::serve_proof_cli(&rest[1..], &self.global, &settings)
             }
             "proxywatch" => proxywatch_read::serve_read_cli(rest, &self.global, &settings),
-            // gen3 seats/ops.py memory_verb (tops["memory"]) answers every word after "memory": a help word is the usage,
-            // `gc` the report, anything else (bare `fleet memory` too) the usage on stderr, exit 2 (memorygc.serve).
             "memory" => memory_gc::serve_cli(
                 rest,
                 &memory_gc::MemoryGcSettings::from_settings(&settings),
@@ -541,12 +532,10 @@ impl HousekeepingDuty {
                 cwd,
                 environ.as_ref(),
             ),
-            // gen3 seats/ops.py run(): a help word answers the verb's usage before it acts (SeatDoctor.estate_verb's USAGE).
             "doctor" if rest.iter().take_while(|w| **w != "--").any(|w| matches!(*w, "-h" | "--help")) => {
                 CommandOutput::ok(doctor::ESTATE_USAGE, json!({ "usage": doctor::ESTATE_USAGE }))
             }
             "doctor" => {
-                // gen3 SeatDoctor.estate_verb: --json is its one flag and it takes no words.
                 if rest.iter().any(|w| *w != "--json") {
                     return CommandOutput::err(2, doctor::ESTATE_USAGE, json!({ "usage": doctor::ESTATE_USAGE }));
                 }
@@ -588,7 +577,6 @@ impl HousekeepingDuty {
                 doctor::render_doctor(&rows, Some(&checks), &retired, unread, rest.contains(&"--json"))
             }
             "seat" if rest.first() == Some(&"doctor") => {
-                // gen3 SeatDoctor.seat_verb: help before `--` answers usage rc 0; else --json and at most one seat word.
                 let sub = &rest[1..];
                 if sub.iter().take_while(|w| **w != "--").any(|w| matches!(*w, "-h" | "--help")) {
                     return CommandOutput::ok(doctor::SEAT_USAGE, json!({ "usage": doctor::SEAT_USAGE }));
@@ -622,7 +610,11 @@ impl HousekeepingDuty {
                 })
             }
             "store" if rest.first() == Some(&"doctor") => self.store_doctor_output(&rest[1..]),
-            "incidents" => incidents_dark::serve_status(rest, settings.value("incidents.enabled") == Value::Bool(true)),
+            "incidents" => {
+                let enabled = settings.value("incidents.enabled") == Value::Bool(true);
+                let snap = self.incidents.lock().ok().and_then(|g| g.clone());
+                incidents::serve_status(rest, enabled, snap.as_ref())
+            }
             other => CommandOutput::err(2, format!("unknown housekeeping verb: {other}"), json!({ "unknown_verb": other })),
         }
     }
@@ -653,7 +645,7 @@ impl Duty for HousekeepingDuty {
             ));
         }
         let refs: Vec<&str> = words.iter().map(String::as_str).collect();
-        let out = self.dispatch_gen3(call, &refs);
+        let out = self.dispatch_prior(call, &refs);
         let answer = CliAnswer {
             lines: if out.stdout.is_empty() {
                 Vec::new()
@@ -675,7 +667,6 @@ impl Duty for HousekeepingDuty {
     }
 }
 
-/// Classifier for Duty 13 `cli.run` requests: exact Gen3 `writes()` truth table.
 fn writes_request(request: &Map<String, Value>) -> bool {
     writes::writes_request(request)
 }

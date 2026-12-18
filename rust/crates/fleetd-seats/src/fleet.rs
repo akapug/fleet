@@ -1,22 +1,19 @@
-//! `fleet fleet [--json]` — who is running, each live top-level agent as seat, session, home, pane.
-//! Gen3 `fleetd/seats/verbs.py` `composition` (`fleet fleet`): gen3's whole-fleet levers (`phase`, `park`, `drain`, `wake`,
-//! `reboot-plan`, `furlough`, `recall`, `hold`) refuse with what fleet 0.1 does instead ([`FLEET_LEVERS`]), the census is
-//! read once, and the pane host answers `(panes, pane_error)`; a failed read never becomes an empty pane list.
+//! `fleet fleet [--json] | drain | wake` — live agent composition census and whole-fleet manual drain/wake.
 //!
-//! Duty 1 owns the verb; [`serve`] is what [`crate::duty::SeatsDuty::fleet`] calls.
+//! Duty 1 owns the verb; [`serve_call`] is what [`crate::duty::SeatsDuty::fleet_call`] calls.
 
 use crate::census::Row;
-use crate::duty::{as_help, json_answer, not_served_flag};
-use fleetd_infra::duty::CliAnswer;
+use crate::duty::{as_help, json_answer, not_served_flag, require_manage, DutyHostSettings};
+use crate::fleetdrain as fd;
+use crate::wake::rest::RestRecord;
+use crate::wake::Reader;
+use fleetd_infra::duty::{Call, CliAnswer};
+use fleetd_infra::time::UtcTimestamp;
 use serde_json::{json, Map, Value};
+use std::collections::BTreeMap;
 
-// The census row a seat's own subagents are counted from is the walk's (gen3 `census["by_seat"]`), and the pane a row
-// names is its record's handle only while the host lists it (gen3 `hosts.panes()`).
 
-/// The whole-fleet levers and what does each one's job in fleet 0.1 (gen3 verbs.py `FLEET_LEVERS`).
-const FLEET_LEVERS: [(&str, &str); 8] = [
-    ("drain", "Whole-fleet drain has no bound seat owners in fleetd yet; a node's seats drain with `fleet seat drain --node N` and come back with `fleet seat return --node N`. `fleet seat rest <seat> --because ...` holds a seat (nothing wakes it), `fleet seat stop <seat>` ends its pane, and `fleet seat rest <seat> --end` then `fleet seat resume <seat>` bring it back."),
-    ("wake", "Whole-fleet wake has no bound seat owners in fleetd yet; after a reboot fleetd's seat waker resumes each seat that reads CRASHED (seats.seat_wake). `fleet seat rest <seat> --because ...` holds a seat (nothing wakes it), `fleet seat stop <seat>` ends its pane, and `fleet seat rest <seat> --end` then `fleet seat resume <seat>` bring it back."),
+const FLEET_LEVERS: [(&str, &str); 6] = [
     ("furlough", "A furlough was a rest with no end: `fleet seat rest <seat> --because ...` holds a seat (nothing wakes it), `fleet seat stop <seat>` ends its pane, and `fleet seat rest <seat> --end` then `fleet seat resume <seat>` bring it back."),
     ("recall", "A recall ended a furlough's rests: `fleet seat rest <seat> --end`, then `fleet seat resume <seat>`."),
     ("phase", "The maintenance phase gate is not carried. `fleet seat rest <seat> --because ...` holds a seat (nothing wakes it), `fleet seat stop <seat>` ends its pane, and `fleet seat rest <seat> --end` then `fleet seat resume <seat>` bring it back."),
@@ -25,7 +22,17 @@ const FLEET_LEVERS: [(&str, &str); 8] = [
     ("hold", "The pane host's upgrade hold is not carried. `fleet seat rest <seat> --because ...` holds a seat (nothing wakes it), `fleet seat stop <seat>` ends its pane, and `fleet seat rest <seat> --end` then `fleet seat resume <seat>` bring it back."),
 ];
 
-const USAGE: &str = "usage: fleet fleet [--json]";
+const USAGE: &str = "usage: fleet fleet [--json] | drain [flags] | wake [flags]";
+const DRAIN_USAGE: &str = "usage: fleet fleet drain [--because TEXT] [--until T] [--seat S]... [--family F]... [--dry-run] [--json] [--status]";
+const WAKE_USAGE: &str = "usage: fleet fleet wake [--epoch E] [--seat S]... [--family F]... [--others-stay-down TEXT] [--idle S]... [--dry-run] [--json] [--status]";
+
+/// Whether `fleet fleet <rest...>` writes state (drain or wake without `--dry-run`, `--status`, or help).
+pub fn writes<S: AsRef<str>>(rest: &[S]) -> bool {
+    match rest.first().map(AsRef::as_ref) {
+        Some("drain" | "wake") => !rest[1..].iter().any(|w| matches!(w.as_ref(), "--dry-run" | "--status" | "--help" | "-h")),
+        _ => false,
+    }
+}
 
 /// The `by_seat` a seat owns, living as the census filed it (mains by their own seat; a child by its parent's).
 fn seat_rows<'a>(census: &'a crate::census::Census, seat: &str) -> Vec<&'a Row> {
@@ -33,7 +40,6 @@ fn seat_rows<'a>(census: &'a crate::census::Census, seat: &str) -> Vec<&'a Row> 
     census.rows.iter().filter(|row| pids.is_some_and(|list| list.contains(&row.pid))).collect()
 }
 
-/// `~` for a home: a leading home of this process's own home is spelled `~` (gen3 verbs.py `_tilde`).
 fn tilde(path: Option<&str>) -> Option<String> {
     let path = path.filter(|p| !p.is_empty())?;
     let home = std::env::var("HOME").ok().filter(|h| !h.is_empty())?;
@@ -44,23 +50,25 @@ fn tilde(path: Option<&str>) -> Option<String> {
     })
 }
 
-/// `seat_src`: the seat the process's own environ named, spelled exactly as gen3 does (`"env"` when there is one).
-/// [`serve`]'s helper.
 fn seat_src(seat: &Option<String>) -> Value {
     seat.as_deref().map(|_| json!("env")).unwrap_or(Value::Null)
 }
 
-pub(crate) fn serve(duty: &crate::duty::SeatsDuty, rest: &[String]) -> CliAnswer {
+pub(crate) fn serve_call(duty: &crate::duty::SeatsDuty, call: Option<&Call<'_>>, rest: &[String]) -> CliAnswer {
     if let Some(first) = rest.first() {
-        if *first == "reboot-plan" {
-            return reboot_plan(duty);
+        match first.as_str() {
+            "drain" => return serve_drain(duty, call, &rest[1..]),
+            "wake" => return serve_wake(duty, call, &rest[1..]),
+            "reboot-plan" => return reboot_plan(duty),
+            _ => {}
         }
         if let Some((_, why)) = FLEET_LEVERS.iter().find(|(lever, _)| *lever == first) {
             return CliAnswer::refuse(1, format!("fleet fleet {first}: not in fleet 0.1 yet. {why}"));
         }
         if !first.starts_with('-') {
-            let levers = FLEET_LEVERS.iter().map(|(l, _)| *l).collect::<Vec<_>>().join(" | ");
-            return CliAnswer::refuse(2, format!("usage: fleet fleet [--json] | {levers}"));
+            let mut all = vec!["drain", "wake"];
+            all.extend(FLEET_LEVERS.iter().map(|(l, _)| *l));
+            return CliAnswer::refuse(2, format!("usage: fleet fleet [--json] | {}", all.join(" | ")));
         }
     }
     let mut json_mode = false;
@@ -119,7 +127,6 @@ pub(crate) fn serve(duty: &crate::duty::SeatsDuty, rest: &[String]) -> CliAnswer
         "rows": rows,
     });
     if json_mode {
-        // gen3's json answer carries no notes; the pane error rides in the doc.
         return json_answer(&doc);
     }
     let mut lines = vec![format!("fleet fleet - {} live agent process(es)", rows.len())];
@@ -141,16 +148,350 @@ fn listing_failed(census: &crate::census::Census) -> bool {
     matches!(census.sources.get(&crate::census::Source::ProcListing), Some(crate::census::SourceState::Unreadable(_)))
 }
 
-/// gen3 `reboot.py:129-130` reads `fleet_reboot.command` (and the timeout beside it,
-/// `fleet_reboot.command_timeout_s`) from the typed catalog and validates both: a non-empty list of
-/// non-empty strings, and a finite number above 0. Empty or malformed refuses the verb. gen5 reads the
-/// same settings here and mirrors the validation, so the settings are wired and the refusal names them.
+/// Non-negative floor for sleep durations passed to `safe_duration_secs`.
+const SLEEP_FLOOR_S: f64 = 0.0;
+
+fn now_unix() -> f64 {
+    UtcTimestamp::now().map(|t| t.as_unix_f64()).unwrap_or(0.0)
+}
+
+fn serve_status(duty: &crate::duty::SeatsDuty, verb: &str, json_mode: bool) -> CliAnswer {
+    match fd::read_latest(duty.global()) {
+        Reader::Read(m) => {
+            if json_mode {
+                json_answer(&json!(m))
+            } else {
+                CliAnswer::out(0, m.status_lines())
+            }
+        }
+        Reader::Absent => {
+            if json_mode {
+                json_answer(&json!({"status": "absent", "why": "no fleet drain manifest recorded"}))
+            } else {
+                CliAnswer::out(0, vec!["fleet drain: no drain recorded".to_owned()])
+            }
+        }
+        Reader::Unknown(why) => CliAnswer::refuse(1, format!("fleet fleet {verb}: the fleet drain manifest is UNKNOWN ({why})")),
+    }
+}
+
+fn build_scope(seats: Vec<String>, families: Vec<String>, label: &str) -> Result<Option<fd::Scope>, String> {
+    if !seats.is_empty() && !families.is_empty() {
+        return Err(format!("{label}: --seat and --family cannot be combined"));
+    }
+    if !seats.is_empty() {
+        Ok(Some(fd::Scope::Seat(seats)))
+    } else if !families.is_empty() {
+        Ok(Some(fd::Scope::Family(families)))
+    } else {
+        Ok(None)
+    }
+}
+
+fn serve_drain(duty: &crate::duty::SeatsDuty, call: Option<&Call<'_>>, rest: &[String]) -> CliAnswer {
+    let mut because: Option<String> = None;
+    let mut until_word: Option<String> = None;
+    let mut seats: Vec<String> = Vec::new();
+    let mut families: Vec<String> = Vec::new();
+    let mut dry = false;
+    let mut json_mode = false;
+    let mut status = false;
+    let mut i = 0;
+    while i < rest.len() {
+        let take = |idx: usize| -> Result<String, CliAnswer> {
+            rest.get(idx + 1)
+                .filter(|v| !v.starts_with("--"))
+                .cloned()
+                .ok_or_else(|| CliAnswer::refuse(2, format!("fleet fleet drain: {} wants one value\n{DRAIN_USAGE}", rest[idx])))
+        };
+        match rest[i].as_str() {
+            "--because" => { because = Some(match take(i) { Ok(v) => v, Err(e) => return e }); i += 2; }
+            "--until" => { until_word = Some(match take(i) { Ok(v) => v, Err(e) => return e }); i += 2; }
+            "--seat" => { seats.push(match take(i) { Ok(v) => v, Err(e) => return e }); i += 2; }
+            "--family" => { families.push(match take(i) { Ok(v) => v, Err(e) => return e }); i += 2; }
+            "--dry-run" => { dry = true; i += 1; }
+            "--json" => { json_mode = true; i += 1; }
+            "--status" => { status = true; i += 1; }
+            "--help" | "-h" => return as_help(rest, CliAnswer::refuse(2, DRAIN_USAGE.to_owned())),
+            other => return CliAnswer::refuse(2, format!("fleet fleet drain: {other} is not a word it takes\n{DRAIN_USAGE}")),
+        }
+    }
+    if status {
+        return serve_status(duty, "drain", json_mode);
+    }
+    let scope = match build_scope(seats, families, "fleet fleet drain") {
+        Ok(s) => s,
+        Err(why) => return CliAnswer::refuse(2, format!("{why}\n{DRAIN_USAGE}")),
+    };
+    let because = match because {
+        Some(b) if b.trim().is_empty() => return CliAnswer::refuse(2, format!("fleet fleet drain: --because must not be empty\n{DRAIN_USAGE}")),
+        Some(b) => b.trim().to_owned(),
+        None => "whole-fleet drain".to_owned(),
+    };
+    let now = now_unix();
+    let until = match until_word {
+        Some(word) => match crate::lifecycle::parse_until(&word, now) {
+            (Some(ts), None) => Some(ts),
+            (_, why) => return CliAnswer::refuse(2, format!("fleet fleet drain: {}", why.unwrap_or_else(|| "invalid --until".to_owned()))),
+        },
+        None => None,
+    };
+    let label = "fleet fleet drain";
+    if !dry {
+        let Some(call) = call else {
+            return CliAnswer::refuse(2, format!("{label}: refused - caller identity is required for a live drain"));
+        };
+        if let Err(denied) = require_manage(duty, call, label, None) {
+            return denied;
+        }
+    }
+    let hs = DutyHostSettings { global: duty.global(), state_root: duty.state_root() };
+    let cfg = match fd::DrainConfig::read(&hs) {
+        Ok(c) => c,
+        Err(why) => return CliAnswer::refuse(1, format!("{label}: {why}")),
+    };
+    let by = call.and_then(|c| c.caller_text("name")).unwrap_or("owner").to_owned();
+    let ports = DutyDrainPorts { duty, by: by.clone() };
+    let req = fd::DrainRequest { by, because, until, scope, dry };
+    match fd::drain(&ports, duty.global(), &req, &cfg) {
+        Ok(manifest) => {
+            let rc = if manifest.held.is_empty() { 0 } else { 1 };
+            if json_mode {
+                let mut ans = json_answer(&json!(manifest));
+                ans.rc = rc;
+                ans
+            } else {
+                CliAnswer::out(rc, vec![manifest.drain_summary()])
+            }
+        }
+        Err(why) => CliAnswer::refuse(1, format!("{label}: {why}")),
+    }
+}
+
+fn serve_wake(duty: &crate::duty::SeatsDuty, call: Option<&Call<'_>>, rest: &[String]) -> CliAnswer {
+    let mut epoch: Option<String> = None;
+    let mut seats: Vec<String> = Vec::new();
+    let mut families: Vec<String> = Vec::new();
+    let mut others_down: Option<String> = None;
+    let mut idle: Vec<String> = Vec::new();
+    let mut dry = false;
+    let mut json_mode = false;
+    let mut status = false;
+    let mut i = 0;
+    while i < rest.len() {
+        let take = |idx: usize| -> Result<String, CliAnswer> {
+            rest.get(idx + 1)
+                .filter(|v| !v.starts_with("--"))
+                .cloned()
+                .ok_or_else(|| CliAnswer::refuse(2, format!("fleet fleet wake: {} wants one value\n{WAKE_USAGE}", rest[idx])))
+        };
+        match rest[i].as_str() {
+            "--epoch" => { epoch = Some(match take(i) { Ok(v) => v, Err(e) => return e }); i += 2; }
+            "--seat" => { seats.push(match take(i) { Ok(v) => v, Err(e) => return e }); i += 2; }
+            "--family" => { families.push(match take(i) { Ok(v) => v, Err(e) => return e }); i += 2; }
+            "--others-stay-down" => { others_down = Some(match take(i) { Ok(v) => v, Err(e) => return e }); i += 2; }
+            "--idle" => { idle.push(match take(i) { Ok(v) => v, Err(e) => return e }); i += 2; }
+            "--dry-run" => { dry = true; i += 1; }
+            "--json" => { json_mode = true; i += 1; }
+            "--status" => { status = true; i += 1; }
+            "--help" | "-h" => return as_help(rest, CliAnswer::refuse(2, WAKE_USAGE.to_owned())),
+            other => return CliAnswer::refuse(2, format!("fleet fleet wake: {other} is not a word it takes\n{WAKE_USAGE}")),
+        }
+    }
+    if status {
+        return serve_status(duty, "wake", json_mode);
+    }
+    let scope = match build_scope(seats, families, "fleet fleet wake") {
+        Ok(s) => s,
+        Err(why) => return CliAnswer::refuse(2, format!("{why}\n{WAKE_USAGE}")),
+    };
+    let label = "fleet fleet wake";
+    if !dry {
+        let Some(call) = call else {
+            return CliAnswer::refuse(2, format!("{label}: refused - caller identity is required for a live wake"));
+        };
+        if let Err(denied) = require_manage(duty, call, label, None) {
+            return denied;
+        }
+    }
+    let hs = DutyHostSettings { global: duty.global(), state_root: duty.state_root() };
+    let cfg = match fd::WakeConfig::read(&hs) {
+        Ok(c) => c,
+        Err(why) => return CliAnswer::refuse(1, format!("{label}: {why}")),
+    };
+    let by = call.and_then(|c| c.caller_text("name")).unwrap_or("owner").to_owned();
+    let ports = DutyWakePorts { duty, by: by.clone() };
+    let req = fd::WakeRequest { by, epoch, scope, others_down, idle, dry };
+    match fd::wake(&ports, duty.global(), &req, &cfg) {
+        Ok(report) => {
+            let rc = if report.held.is_empty() { 0 } else { 1 };
+            if json_mode {
+                let mut ans = json_answer(&json!(report));
+                ans.rc = rc;
+                ans
+            } else {
+                CliAnswer::out(rc, vec![report.summary_line(&cfg)])
+            }
+        }
+        Err(why) => CliAnswer::refuse(1, format!("{label}: {why}")),
+    }
+}
+
+struct DutyDrainPorts<'a> {
+    duty: &'a crate::duty::SeatsDuty,
+    by: String,
+}
+
+impl fd::DrainPorts for DutyDrainPorts<'_> {
+    fn records(&self) -> Result<BTreeMap<String, Map<String, Value>>, String> {
+        self.duty.records()
+    }
+
+    fn state(&self, seat: &str) -> Result<fd::SeatState, String> {
+        let (v, _) = self.duty.verdict(seat)?;
+        let busy = matches!(v.state, crate::state::WORKING | crate::state::FROZEN | crate::state::STUCK);
+        let retired = v.state == crate::state::RETIRED;
+        let dead = matches!(
+            v.state,
+            crate::state::ASLEEP | crate::state::SAVED_ONLY | crate::state::CRASHED | crate::state::GONE | crate::state::RETIRED
+        );
+        Ok(fd::SeatState { state: v.state.to_owned(), live: !dead, busy, retired })
+    }
+
+    fn rest(&self, seat: &str) -> Reader<RestRecord> {
+        crate::wake::read::rest_record(self.duty.global(), seat)
+    }
+
+    fn mark_rest(&self, seat: &str, because: &str, until: Option<f64>, epoch: &str) -> Result<RestRecord, String> {
+        let at = now_unix();
+        let mut extra = Map::new();
+        extra.insert(fd::DRAIN_REST_FIELD.into(), json!({"epoch": epoch}));
+        let rec = crate::wake::rest::mark_with(self.duty.global(), seat, because, &self.by, "integrator", until, at, extra)?;
+        let _ = crate::notes::leave_rest(self.duty.global(), seat, &self.by, because, at);
+        Ok(rec)
+    }
+
+    fn is_live(&self, seat: &str, record: &Map<String, Value>) -> Option<bool> {
+        let census = self.duty.walk_census();
+        match crate::wake::relaunch::process_gone(seat, record, &census, self.duty.proc_root()) {
+            crate::wake::relaunch::ProcessGone::Live => Some(true),
+            crate::wake::relaunch::ProcessGone::Gone => Some(false),
+            crate::wake::relaunch::ProcessGone::Unknown => None,
+        }
+    }
+
+    fn send_exit(&self, seat: &str, record: &Map<String, Value>) -> Result<(), String> {
+        self.duty.send_seat_exit(seat, record)
+    }
+
+    fn boot_id(&self) -> Option<String> {
+        crate::waketick::host_boot_id()
+    }
+
+    fn now(&self) -> f64 {
+        now_unix()
+    }
+
+    fn sleep(&self, seconds: f64) {
+        std::thread::sleep(fleetd_infra::time::safe_duration_secs(seconds.max(SLEEP_FLOOR_S)));
+    }
+}
+
+struct DutyWakePorts<'a> {
+    duty: &'a crate::duty::SeatsDuty,
+    by: String,
+}
+
+impl fd::WakePorts for DutyWakePorts<'_> {
+    fn rest(&self, seat: &str) -> Reader<RestRecord> {
+        crate::wake::read::rest_record(self.duty.global(), seat)
+    }
+
+    fn mark_rest(&self, seat: &str, because: &str, until: Option<f64>) -> Result<RestRecord, String> {
+        let at = now_unix();
+        let rec = crate::wake::rest::mark_with(self.duty.global(), seat, because, &self.by, "integrator", until, at, Map::new())?;
+        let _ = crate::notes::leave_rest(self.duty.global(), seat, &self.by, because, at);
+        Ok(rec)
+    }
+
+    fn end_rest(&self, seat: &str, because: &str) -> Result<(), String> {
+        self.duty.rest_end(seat, &self.by, "integrator", Some(because), now_unix())?;
+        let _ = crate::notes::forget_rest(self.duty.global(), seat);
+        Ok(())
+    }
+
+    fn desired_down(&self, seat: &str) -> Result<Option<String>, String> {
+        let record = self.duty.register().get_map(seat).map_err(|e| format!("register unreadable for {seat}: {e}"))?;
+        Ok(record.as_ref().and_then(crate::wake::rest::down_of).map(|d| crate::wake::rest::describe_down(&d)))
+    }
+
+    fn headless(&self, seat: &str, member: &fd::Member) -> bool {
+        if member.pane_host.as_deref() == Some("headless") {
+            return true;
+        }
+        self.duty
+            .register()
+            .get_map(seat)
+            .ok()
+            .flatten()
+            .and_then(|r| r.get("pane_host").and_then(Value::as_str).map(|h| h == "headless"))
+            .unwrap_or(false)
+    }
+
+    fn resume(&self, seat: &str, idle: bool) -> Result<String, String> {
+        self.duty.wake_resume_as_kernel(seat, idle)
+    }
+
+    fn verify(&self, seat: &str, idle: bool) -> Result<(), String> {
+        let (v, facts) = self.duty.verdict(seat)?;
+        if facts.program != crate::Fact::word(crate::state::RUNNING) {
+            return Err(format!("{seat} reads {}: no live process observed after resume", v.state));
+        }
+        if !idle {
+            let proc = crate::census::RealProc { root: self.duty.proc_root().to_path_buf() };
+            match crate::census::seat_waiter_with_lazy_options(&proc, seat, || self.duty.walk_options()) {
+                Ok(Some(_)) => {}
+                Ok(None) => return Err(format!("{seat}: its chat waiter is not armed (census seat_waiter)")),
+                Err(e) => return Err(format!("{seat}: whether its chat waiter is armed is UNKNOWN ({e})")),
+            }
+        }
+        Ok(())
+    }
+
+    fn now(&self) -> f64 {
+        now_unix()
+    }
+
+    fn sleep(&self, seconds: f64) {
+        std::thread::sleep(fleetd_infra::time::safe_duration_secs(seconds.max(SLEEP_FLOOR_S)));
+    }
+}
+
+/// Validate `fleet_reboot.drain_until`: an ISO-8601 UTC instant or `<N><s|m|h|d>` with N > 0.
+fn valid_drain_until(raw: &str) -> bool {
+    let s = raw.trim();
+    if s.is_empty() {
+        return false;
+    }
+    if fleetd_infra::time::UtcTimestamp::parse_iso_utc(s).is_some() {
+        return true;
+    }
+    let Some(unit) = s.as_bytes().last().copied() else {
+        return false;
+    };
+    if !matches!(unit, b's' | b'm' | b'h' | b'd') {
+        return false;
+    }
+    let digits = &s[..s.len() - 1];
+    !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()) && digits.parse::<u64>().is_ok_and(|n| n > 0)
+}
+
 fn reboot_plan(duty: &crate::duty::SeatsDuty) -> CliAnswer {
     let key = "fleet_reboot.command";
     let timeout_key = "fleet_reboot.command_timeout_s";
+    let drain_key = "fleet_reboot.drain_until";
     let settings = crate::duty::read_settings_map(duty.global()).unwrap_or_default();
     let cmd = settings.get(key).cloned().unwrap_or_else(|| json!(["systemctl", "reboot"]));
-    // gen3 validation: must be a non-empty list of non-empty strings
     let words = match cmd.as_array() {
         Some(arr) if !arr.is_empty() => {
             let all_valid = arr.iter().all(|v| v.as_str().is_some_and(|s| !s.is_empty()));
@@ -164,7 +505,6 @@ fn reboot_plan(duty: &crate::duty::SeatsDuty) -> CliAnswer {
             return CliAnswer::refuse(1, format!("fleet fleet reboot-plan: not in fleet 0.1 yet. {key} is empty or malformed"));
         }
     };
-    // gen3 `reboot.py:130` reads the timeout beside the command and refuses it UNKNOWN unless a finite number above 0
     let timeout = settings.get(timeout_key).cloned().unwrap_or_else(|| json!(60.0));
     let seconds = match timeout.as_f64() {
         Some(t) if t.is_finite() && t > 0.0 => t,
@@ -172,6 +512,23 @@ fn reboot_plan(duty: &crate::duty::SeatsDuty) -> CliAnswer {
             return CliAnswer::refuse(1, format!("fleet fleet reboot-plan: not in fleet 0.1 yet. {timeout_key} is UNKNOWN"));
         }
     };
-    // gen3 would proceed with the reboot; gen5 refuses but names the command it would run
-    CliAnswer::refuse(1, format!("fleet fleet reboot-plan: not in fleet 0.1 yet. The command `fleet reboot --apply` would run \"{}\" ({}, up to {}s per {}).", words.join(" "), key, seconds, timeout_key))
+    let drain_until = settings.get(drain_key).cloned().unwrap_or_else(|| json!("3h"));
+    let drain_str = match drain_until.as_str().filter(|s| valid_drain_until(s)) {
+        Some(s) => s.trim().to_owned(),
+        None => {
+            return CliAnswer::refuse(1, format!("fleet fleet reboot-plan: not in fleet 0.1 yet. {drain_key} is UNKNOWN"));
+        }
+    };
+    CliAnswer::refuse(
+        1,
+        format!(
+            "fleet fleet reboot-plan: not in fleet 0.1 yet. The command `fleet reboot --apply` would run \"{}\" ({}, up to {}s per {}, drain until {} per {}).",
+            words.join(" "),
+            key,
+            seconds,
+            timeout_key,
+            drain_str,
+            drain_key
+        ),
+    )
 }

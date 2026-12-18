@@ -1,16 +1,3 @@
-//! `fleet q lanes`: a seat's lane board's head line and shell listing (gen3 fleetd/hooks/laneledger.py `table`/`serve`),
-//! printed from the ONE census reader duty 10 binds here ([`LanesReader`]): `fleetd_planner::Census::lanes`, the same
-//! census the spawn door's `subagents.live` counts, so two instruments over one table never disagree. The counting half is
-//! [`crate::lane_ledger`]; this module builds the [`crate::lane_ledger::SessionShells`] the four gen3 `_shells_for` owes
-//! ask of the caller.
-//!
-//! THE LAW (task/13507; the coordinator's 09:45Z reproduction: the guard printed `cap 8 ... NOT CHECKED` beside a board
-//! that printed `running 0 of 8`): a table this read could not read is UNKNOWN WITH ITS REASON and is counted as neither
-//! running nor shell. A census budget that ran out prints `shells UNKNOWN (passed subagent_cap.count_budget_s (0.7 s) ...)`,
-//! never `0`; a transcript whose tail did not read is `running UNKNOWN`, counted as neither; a shell whose owner no search
-//! could prove is `at least N running`, never a confident zero; a young shell a whole search left unattributed is PENDING and
-//! leaves the head exact (never `at least`).
-//!
 //! Each lane's worktree, branch, commits, dirty count, land verdict and last-said line ride the full lane read
 //! (`lane_census::seat_rows(..., full=true)`), joined by agent id through [`LaneGrader`] without duplicating duty 10's
 //! `/proc`+transcript liveness count. An unbound grader leaves the land half UNKNOWN (`on_main: null`), never guessed.
@@ -30,14 +17,8 @@ use std::sync::Arc;
 /// second instrument over one `/proc`+transcript table, free to disagree with the first.
 pub type LanesReader = Arc<dyn Fn(&Value) -> Value + Send + Sync>;
 
-/// The branch-first land grading (task/13507), bound by the front's composition to `lane_census::seat_rows`'s FULL read:
-/// the session's payload in, that read's rows out (each already graded from its branch by task/13528's ancestry check,
-/// `landed_tip`/`landed_on`/`state` on the row). It is a GIT read over the lane's checkout, NOT a second read of the
-/// `/proc`+transcript table [`LanesReader`] owns, so it joins that one reader rather than replacing it. Unbound is the
-/// board's land half UNKNOWN, never a guessed verdict.
 pub type LaneGrader = Arc<dyn Fn(&str, &Value) -> (Vec<crate::record::Row>, Option<String>) + Send + Sync>;
 
-/// The head's source, named in gen3's own words.
 const SOURCE: &str = "its session's subagent transcripts";
 
 /// `fleet q lanes [--seat S] [--json]`'s usage.
@@ -47,8 +28,7 @@ const USAGE: &str = "usage: fleet q lanes [--seat S] [--json]\n\
   --seat S   the seat to read (the caller's own seat is the default)\n\
   --json     the whole read as one JSON document";
 
-/// One `fleet q lanes` call. `caller` is the proved seat (duty 8's Caller name); no seat and no `--seat` prints gen3's
-/// `lanes: name a seat` line rather than guessing one.
+/// One `fleet q lanes` call.
 pub fn command(tasks: &Tasks, _st: &Settings, args: &[String], caller: Option<&str>) -> CliAnswer {
     if crate::argv::asks_help(args) {
         return CliAnswer::out(0, USAGE.split('\n').map(str::to_owned).collect());
@@ -90,23 +70,75 @@ pub fn command(tasks: &Tasks, _st: &Settings, args: &[String], caller: Option<&s
         |t| json!({"transcript_path": t}),
     );
     let got = reader(&payload);
-    // The board's land half (task/13507): the census read above answers liveness and never spawns git, so the branch-first
-    // grading (task/13528) is a second, deliberately narrower read joined by agent id. An unbound grader, a seat whose
-    // session did not read, or a row the full read does not name each leave that row's land half as it was: UNKNOWN, and
-    // so `on_main` null, never a guessed verdict.
     let got = if let Some(grader) = tasks.lane_grader() {
         let (graded, why) = grader(&seat, &payload);
         grade_rows(&got, &graded, why)
     } else {
         got
     };
-    let (head, doc) = render(&seat, &got, &memo, now, &keys);
+    let hookless = hookless_dispatch(tasks, &seat, now);
+    let (head, doc) = render_with_hookless(&seat, &got, &memo, now, &keys, hookless.as_ref());
     if json_out {
         return CliAnswer::out(0, vec![fleetd_infra::pyjson::dumps_value(&doc, None, true)]);
     }
     let mut lines = vec![head];
     lines.extend(rows_lines(&got));
     CliAnswer::out(0, lines)
+}
+
+/// Dispatch-row running/stale counts for a hookless seat whose harness runs no fleet hook host
+/// (bounded by `hookless.row_stale_factor` via `fleetd_bones::seat_passes::hookless::stale_dispatch_queue`).
+struct HooklessReading {
+    running: usize,
+    stale: usize,
+    why: Option<String>,
+}
+
+fn seat_is_hookless(tasks: &Tasks, seat: &str) -> bool {
+    let seats_dir = tasks.state_root().join("seats");
+    if !seats_dir.is_dir() {
+        return false;
+    }
+    let reg = fleetd_seats::record::Register::new(seats_dir.clone(), seats_dir);
+    let Ok(members) = reg.members() else {
+        return false;
+    };
+    let Some(rec) = members.get(seat) else {
+        return false;
+    };
+    let rec_map = serde_json::to_value(rec)
+        .ok()
+        .and_then(|v| v.as_object().cloned());
+    let harness = rec_map
+        .as_ref()
+        .and_then(|m| m.get("harness"))
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    !harness.is_empty() && fleetd_seats::recipe::hookless(harness, rec_map.as_ref())
+}
+
+fn hookless_dispatch(tasks: &Tasks, seat: &str, now: f64) -> Option<HooklessReading> {
+    if !seat_is_hookless(tasks, seat) {
+        return None;
+    }
+    let bones_settings = fleetd_bones::settings::Settings::load(tasks.root())
+        .unwrap_or_else(|_| fleetd_bones::settings::Settings::defaults());
+    let rows: Vec<Value> = match tasks.with_dispatch_rows(|r| r.values().cloned().collect()) {
+        Ok(v) => v,
+        Err(_) => return None,
+    };
+    let part = fleetd_bones::seat_passes::hookless::stale_dispatch_queue(
+        &rows,
+        seat,
+        now,
+        &bones_settings,
+    );
+    let why = (!part.unaged.is_empty()).then(|| part.unaged.join("; "));
+    Some(HooklessReading {
+        running: part.running.len(),
+        stale: part.stale.len(),
+        why,
+    })
 }
 
 /// Join the census's rows with the branch-first grading's (`lane_census::seat_rows`'s FULL read), by agent id. The census
@@ -140,9 +172,6 @@ fn grade_rows(got: &Value, graded: &[crate::record::Row], why: Option<String>) -
     out
 }
 
-/// The gen3 settings this verb reads, from the state root's `settings.json` (the same document duty 10 reads, so both
-/// instruments answer from one place): `planner.slots_dir`, `stopguard.slots_memo_s` and `lane_ledger.first_commit_min`.
-/// Each is gen3's default when the document names none; a document that does not read is the caller's UNKNOWN.
 struct Keys {
     slots_dir: PathBuf,
     memo_s: f64,
@@ -177,8 +206,6 @@ impl Keys {
         Keys { slots_dir: root.join(slots_dir), memo_s: number("stopguard.slots_memo_s", 300.0), first_commit_min: number("lane_ledger.first_commit_min", 20.0) }
     }
 
-    /// The seat's fresh free-slots memo (gen3 `capacity.slots_memo_state` "fresh"): a v1 object naming this seat, read
-    /// within `stopguard.slots_memo_s` of its `at`. A memo that does not read so is no memo, never a zero count.
     fn memo(&self, seat: &str, now: f64) -> Option<Memo> {
         let path = crate::laneboard::memo_path(&self.slots_dir, seat);
         let (bytes, _) = fleetd_infra::fs::read_no_follow(&path, 65_536, false).ok()?;
@@ -201,7 +228,6 @@ struct Memo {
     transcript: Option<String>,
 }
 
-/// gen3 seatlive `memo_path`: the seat casefolded, letters, digits, - and _ only, under the memos' prefix.
 fn memo_path(dir: &std::path::Path, seat: &str) -> PathBuf {
     let safe: String = seat.to_lowercase().chars().filter(|c| c.is_alphanumeric() || matches!(c, '-' | '_')).collect();
     dir.join(format!("stopguard-slots-{}.json", if safe.is_empty() { "seat" } else { &safe }))
@@ -211,7 +237,19 @@ fn memo_path(dir: &std::path::Path, seat: &str) -> PathBuf {
 /// rows and the shell half BOTH ride `got` (one census, one table). An unread session is
 /// `lanes of <seat>: UNKNOWN (<source> did not read: <why>)`; a shell half that did not read is `shells UNKNOWN (<why>)` on
 /// the head and `{own: [], why}` in the listing — never a confident zero.
+#[cfg(test)]
 fn render(seat: &str, got: &Value, memo: &Option<Memo>, now: f64, keys: &Keys) -> (String, Value) {
+    render_with_hookless(seat, got, memo, now, keys, None)
+}
+
+fn render_with_hookless(
+    seat: &str,
+    got: &Value,
+    memo: &Option<Memo>,
+    now: f64,
+    keys: &Keys,
+    hookless: Option<&HooklessReading>,
+) -> (String, Value) {
     let deadline = keys.first_commit_min as i64;
     let rows: Vec<crate::record::Row> = got["rows"]
         .as_array()
@@ -221,31 +259,60 @@ fn render(seat: &str, got: &Value, memo: &Option<Memo>, now: f64, keys: &Keys) -
         .collect();
     let shells_why = got["shells_why"].as_str().map(str::to_owned);
     let shells = build_shells(got, shells_why);
-    let (head, why) = match got["why"].as_str() {
-        Some(why) => (format!("lanes of {seat}: UNKNOWN ({SOURCE} did not read: {why})"), json!(why)),
-        None => {
+    let (head, why) = match (got["why"].as_str(), hookless) {
+        (Some(_), Some(h)) => {
+            let stale = if h.stale > 0 {
+                format!(", {} stale past the age bound", h.stale)
+            } else {
+                String::new()
+            };
+            let note = h.why.as_deref().map_or_else(String::new, |w| format!("; {w}"));
+            (
+                format!(
+                    "lanes of {seat}: no hook: {} running (dispatch){stale} (its harness runs no fleet hook host, so no session is known here){note}",
+                    h.running
+                ),
+                Value::Null,
+            )
+        }
+        (Some(why), None) => (
+            format!("lanes of {seat}: UNKNOWN ({SOURCE} did not read: {why})"),
+            json!(why),
+        ),
+        (None, _) => {
             let counts = lane_ledger::counts(&rows, Some(&shells));
-            (format!("lanes of {seat}: {counts}, read from {SOURCE}, deadline {deadline}m for a first commit"), Value::Null)
+            (
+                format!("lanes of {seat}: {counts}, read from {SOURCE}, deadline {deadline}m for a first commit"),
+                Value::Null,
+            )
         }
     };
     let listed: Vec<Value> = rows
         .iter()
         .map(|r| {
             let mut out = Value::Object(r.clone());
-            // The land half of the row, stated: `on_main` is what a reader asked of the board for, and it is derived from
-            // the state the branch-first read proved rather than left for the reader to infer (task/13507).
             if let Some(obj) = out.as_object_mut() {
                 obj.insert("on_main".into(), json!(lane_ledger::on_main(r)));
             }
             out
         })
         .collect();
-    let doc = json!({
+    let running_val = match (got["why"].as_str(), hookless) {
+        (Some(_), Some(h)) => json!(h.running),
+        _ => running(got, &rows, &shells),
+    };
+    let mut doc = json!({
         "seat": seat, "at": now, "deadline_min": deadline, "why": why,
         "rows": listed, "session_shells": lane_ledger::shells_json(&shells, now),
-        "running": running(got, &rows, &shells),
+        "running": running_val,
         "readers": readers(seat, got, &rows, &shells, memo, now),
     });
+    if let (Some(h), Some(obj)) = (hookless, doc.as_object_mut()) {
+        obj.insert(
+            "hookless".into(),
+            json!({"running": h.running, "stale": h.stale, "sources": "dispatch", "why": h.why}),
+        );
+    }
     (head, doc)
 }
 
@@ -280,11 +347,6 @@ fn build_shells(got: &Value, why: Option<String>) -> SessionShells {
     out
 }
 
-/// gen3 `_own_work`: the session's own shell holds a live process that is neither the harness's idle wrapper nor a proven
-/// seat waiter. A pid that does not read live is skipped; an unreadable argv proves no waiter, so it counts as WORK — the
-/// direction that never prints a bare 0 for work that runs (a background `git push` land task once read as no work). Duty
-/// 10's copied-prefix census (`fleetd_planner::census::Census::prefix_census`, gen3 recut.py `prefix_census`'s `own_work`)
-/// reads the same rule.
 pub fn own_work(pids: &[i64]) -> bool {
     own_work_under(pids, std::path::Path::new("/proc"))
 }
@@ -330,8 +392,6 @@ fn running(got: &Value, rows: &[crate::record::Row], shells: &SessionShells) -> 
     json!(lane_ledger::running_total(rows, Some(shells)))
 }
 
-/// The readers check (gen3 `readers`): this read's lane total against the spawn door's own count (`got.live`, the SAME
-/// census) and the seat's fresh free-slots memo. A reader that did not read is UNKNOWN, never agreed with.
 fn readers(seat: &str, got: &Value, rows: &[crate::record::Row], shells: &SessionShells, memo: &Option<Memo>, now: f64) -> Value {
     let r = lane_ledger::readers(
         seat,
@@ -494,10 +554,6 @@ mod hardening_w3_tests {
     }
 }
 
-/// TEETH (task/13507): a lane the branch-first full read graded as LANDED reaches `fleet q lanes --json` as
-/// `on_main: true`, naming the trunk it landed on and the tip that reached it. The full read (`lane_census`, task/13528)
-/// already proves this from the branch; this verb must carry the proof out instead of leaving the row's land half unread.
-///
 /// Falsifier: drop the derivation and this reads `None` for `on_main` on a lane main provably holds.
 #[test]
 fn a_landed_lane_reaches_the_board_as_on_main_naming_the_trunk_and_tip() {
@@ -515,8 +571,6 @@ fn a_landed_lane_reaches_the_board_as_on_main_naming_the_trunk_and_tip() {
     assert_eq!(row["landed_on"], json!("main"), "the trunk it landed on is named: {row}");
 }
 
-/// The negative arm, beside the positive: a lane the read graded as NOT an ancestor is `on_main: false` (a proved
-/// negative, gen3's ENDED), and a row whose land half never read is `on_main: null` — UNKNOWN, never `false`.
 #[test]
 fn an_ungraded_lane_is_on_main_null_never_false_and_a_proved_negative_is_false() {
     let keys = Keys { slots_dir: PathBuf::from("/nope"), memo_s: 300.0, first_commit_min: 20.0 };
@@ -531,9 +585,6 @@ fn an_ungraded_lane_is_on_main_null_never_false_and_a_proved_negative_is_false()
     assert!(unknown.get("on_main").is_none_or(Value::is_null), "an ungraded lane stays UNKNOWN: {unknown}");
 }
 
-/// TEETH (task/13507), the join: the census's row keeps ITS liveness while the grading's land half crosses, by agent id.
-/// A row the grading does not name keeps its own land half (so `on_main` stays null), and a grading that did not read
-/// adds nothing and discards nothing.
 #[test]
 fn the_grading_adds_only_the_land_half_and_leaves_an_unnamed_row_unknown() {
     let got = json!({"rows": [
@@ -587,4 +638,33 @@ fn full_read_columns_join_and_render_on_text_and_json() {
     assert_eq!(doc["rows"][0]["dirty"], json!(3));
     assert_eq!(doc["rows"][0]["last_say"], json!("all tests green"));
     assert!(doc.get("not_read").is_none(), "stale not_read stub must be absent: {doc}");
+}
+
+#[test]
+fn hookless_seat_laneboard_renders_dispatch_counts_under_row_stale_factor() {
+    let keys = Keys { slots_dir: PathBuf::from("/nope"), memo_s: 300.0, first_commit_min: 20.0 };
+    let got = json!({"why": "no live session"});
+    let now = 1_800_003_000.0;
+    let rows = vec![
+        json!({"status": "open", "recipient": "hookless-seat", "lane": "l-edge", "ts": 1_800_000_000.0, "deadline_s": 1000}),
+        json!({"status": "open", "recipient": "hookless-seat", "lane": "l-fresh", "ts": 1_800_002_500.0, "deadline_s": 1000}),
+    ];
+    let s3 = fleetd_bones::settings::Settings::defaults();
+    let p3 = fleetd_bones::seat_passes::hookless::stale_dispatch_queue(&rows, "hookless-seat", now, &s3);
+    let h3 = HooklessReading { running: p3.running.len(), stale: p3.stale.len(), why: None };
+    let (head3, doc3) = render_with_hookless("hookless-seat", &got, &None, now, &keys, Some(&h3));
+    assert!(head3.contains("no hook: 1 running (dispatch), 1 stale past the age bound"), "{head3}");
+    assert_eq!(doc3["running"], json!(1));
+    assert_eq!(doc3["hookless"]["stale"], json!(1));
+
+    let mut m4 = Map::new();
+    m4.insert("hookless.row_stale_factor".into(), json!(4));
+    let s4 = fleetd_bones::settings::Settings::from_values(m4).unwrap();
+    let p4 = fleetd_bones::seat_passes::hookless::stale_dispatch_queue(&rows, "hookless-seat", now, &s4);
+    let h4 = HooklessReading { running: p4.running.len(), stale: p4.stale.len(), why: None };
+    let (head4, doc4) = render_with_hookless("hookless-seat", &got, &None, now, &keys, Some(&h4));
+    assert!(head4.contains("no hook: 2 running (dispatch)"), "{head4}");
+    assert!(!head4.contains("stale past the age bound"), "{head4}");
+    assert_eq!(doc4["running"], json!(2));
+    assert_eq!(doc4["hookless"]["stale"], json!(0));
 }

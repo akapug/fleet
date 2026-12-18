@@ -1,21 +1,3 @@
-//! The longtail usage reader (gen3 fleetd/orcaread.py): the per-provider readings the pane host already tracks, written
-//! as one record the capacity readers read, on duty 5's clock as `timer:pass:longtail-usage`.
-//!
-//! WHAT THIS PORT OWNS. The writer: one read of the pane host's rate-limit state (duty 2's `PaneHost::rate_limits`, bound
-//! by the front as [`RateLimits`]), its shape (`parse`: one reading per provider, one per account keyed by the masked
-//! address its home's own files name, a login whose home still names another plan held out), the refresh pacing (a
-//! Claude retry instant ahead holds the host's usage refresh; otherwise at most one refresh per the widest account
-//! spacing), the record (`<state root>/.state/<orcaread.record_name>`, mode 0600) and the history the pace producer reads
-//! (`orcaread.history_name`, one row per bucket group of each paced provider per new host observation). And the one
-//! reader the native usage reader joins accounts through: `account_readings`/`reading_of`/`unproven_why`. And the
-//! record's readers `fleet creds` prints (gen3 `pools`, `held_out`, `summary`): one pool per family the host reports,
-//! UNKNOWN with its reason where it did not read, the logins counted under no account, and the reader's own clause.
-//!
-//! THE RULES (gen3's). Never a percentage that was not read: an unread reading is UNKNOWN with its reason. Nothing is
-//! written into the host's config and no credential value is read: the host's answer carries none.
-//!
-//! OWED HERE, named so it is a plan and not a stub: gen3 capacity's `_orca_rooms` (the pools as the capacity board's
-//! rooms, merged with the vendor meter and the stated readings) waits on the capacity-pass port; creds reads them now.
 
 use crate::settings::Settings;
 use fleetd_bones::clock::{Body, Ctx, Outcome};
@@ -41,11 +23,9 @@ pub const REFRESH: &str = "refresh usage in the pane host on the live account ho
 /// The pane-event dependency in the host's words and in this reader's own sentence: not a rate limit, not a retry.
 const PANE_EVENT: [&str; 4] = ["updates the next time claude runs", "updates next time claude runs",
     "updates the next time claude", "updates only when claude runs in its pane"];
-/// The words a rate-limit answer is spelled with (gen3 usageread `RATE_LIMIT_WORDS`).
 pub const RATE_LIMIT_WORDS: [&str; 3] = ["rate limited", "rate-limited", "http_429"];
 /// How far apart two logins' reset instants of one window may be and still be ONE meter's.
 const ONE_METER_S: f64 = 300.0;
-/// The providers the pace producer paces from this reader's history (gen3 burnread `LONGTAIL_FAMILIES`).
 pub const LONGTAIL_FAMILIES: [&str; 1] = ["antigravity"];
 const HISTORY_V: u64 = 1;
 const READ_STATUS: &str = "ok";
@@ -70,12 +50,10 @@ fn words(v: Option<&Value>) -> String {
     }
 }
 
-/// `YYYY-MM-DDTHH:MM:SSZ` of an epoch (gen3 `pk.epoch_ts`).
 pub(crate) fn epoch_ts(at: f64) -> String {
     fleetd_infra::time::UtcTimestamp::from_unix_parts(at.floor() as i64, 0).map(|t| t.format_utc_seconds()).unwrap_or_else(|| "?".into())
 }
 
-/// An address rendered as an identity rather than as an address (gen3 accountsread `mask_identity`).
 pub fn mask_identity(value: &str) -> String {
     let email_like = value.split_whitespace().any(|w| {
         w.split_once('@').is_some_and(|(l, d)| !l.is_empty() && !d.contains('@') && d.rsplit_once('.').is_some_and(|(h, t)| {
@@ -219,7 +197,6 @@ fn id_words(account_id: &Value) -> String {
     account_id.as_str().map_or_else(|| account_id.to_string(), str::to_owned)
 }
 
-/// The host's `account list` answer -> {families, accounts, why, held_out} (gen3 `parse`). Pure.
 pub fn parse(answer: &Value) -> Value {
     let Some(result) = answer.get("result").filter(|r| r.is_object()) else {
         return json!({"families": {}, "accounts": {}, "why": "pane host account list carried no result block"});
@@ -260,7 +237,6 @@ pub fn parse(answer: &Value) -> Value {
         logins.push(login.clone());
         logins.sort();
         logins.dedup();
-        // Each arm is gen3's: an ambiguous address keeps the reading's own `active`; every other merge sets it.
         let mut set_active = prior.is_some();
         let mut next = match &prior {
             Some(p) if p.get("identity_key").is_none_or(Value::is_null) => p.clone(),
@@ -321,7 +297,6 @@ pub fn parse(answer: &Value) -> Value {
     json!({"families": families, "accounts": accounts, "why": null, "held_out": held_out.into_values().collect::<Vec<_>>()})
 }
 
-/// Hold one proven observation beside, not inside, the latest attempt's gauges (gen3 `_keep_sample`).
 fn keep_sample(reading: &mut Map<String, Value>, older: &Value, collected: Option<f64>) {
     let this = Value::Object(reading.clone());
     if reading_why(Some(&this), Some(0.0), 0.0, None).is_none() {
@@ -342,7 +317,6 @@ fn keep_sample(reading: &mut Map<String, Value>, older: &Value, collected: Optio
     }
 }
 
-/// One host read -> the record (gen3 `read_once`).
 pub fn read_once(answer: Result<Value, String>, now: f64) -> Value {
     match answer {
         Err(err) => json!({"v": RECORD_V, "at": now, "families": {}, "accounts": {},
@@ -355,7 +329,6 @@ pub fn read_once(answer: Result<Value, String>, now: f64) -> Value {
     }
 }
 
-// -- the refresh pacing (gen3 _rate_limited, retry_holds, refresh_plan, refresh_state) ---------------------------------------
 pub fn pane_event(error: Option<&Value>) -> bool {
     error.is_some_and(|e| pane_event_words(&words(Some(e))))
 }
@@ -366,7 +339,6 @@ pub fn pane_event_words(why: &str) -> bool {
     PANE_EVENT.iter().any(|p| text.contains(p))
 }
 
-/// A refusal reason is a rate limit the reader must back off on (gen3 usageread `pane_event_is_rate_limit`).
 pub fn is_rate_limit(why: &str) -> bool {
     let text = why.to_lowercase();
     RATE_LIMIT_WORDS.iter().any(|w| text.contains(w))
@@ -450,7 +422,6 @@ pub fn refresh_state(prior: &Value, rec: &Value, now: f64, asked: bool, why: Opt
            "hold": hold, "why": why})
 }
 
-// -- the history the pace producer reads (gen3 groups_of, history_rows, append_history) -------------------------------------
 /// {group: [meter]} of one provider reading: its bucket groups, else the provider itself with its windows. Pure.
 pub fn groups_of(reading: &Value) -> BTreeMap<String, Vec<Value>> {
     let mut out: BTreeMap<String, Vec<Value>> = BTreeMap::new();
@@ -509,7 +480,6 @@ pub(crate) fn append_lines(path: &Path, rows: &[Value], sort: bool) -> Result<()
     f.write_all(text.as_bytes()).map_err(|e| format!("{}: {e}", path.display()))
 }
 
-/// A value's JSON with its keys sorted (gen3 writes `sort_keys=True`); serde_json's map is ordered by key already.
 pub(crate) fn sorted(v: &Value) -> String {
     v.to_string()
 }
@@ -539,7 +509,6 @@ pub(crate) fn try_load_versioned(path: &Path, v: u64, key: &str) -> Result<Optio
     }
 }
 
-/// A record of version `v` whose `key` is an object, or None (gen3 `load_record`: anything else reads as absent).
 pub(crate) fn load_versioned(path: &Path, v: u64, key: &str) -> Option<Value> {
     try_load_versioned(path, v, key).ok().flatten()
 }
@@ -571,7 +540,6 @@ pub fn load(root: &Path, s: &Settings) -> Option<Value> {
     load_versioned(&record_path(root, s), RECORD_V, "families")
 }
 
-// -- the readers (gen3 _reading_age, _reading_why, account_readings, reading_of, unproven_why) --------------------------------
 /// The older of the host observation and collection clocks, never this poll's timestamp alone.
 pub fn reading_age(reading: Option<&Value>, collected: Option<f64>, now: f64) -> Option<f64> {
     let updated = num(reading.and_then(|r| r.get("updated_at")))?;
@@ -707,7 +675,6 @@ pub fn unproven_why(readings: &Map<String, Value>, provider: &str, label: &str) 
     }
 }
 
-// -- the pools (gen3 _merged, _pool, pools, held_out, summary) -------------------------------------------------------------
 /// {provider: group} from `orcaread.merged_families`' `a=b` words: a and b are one pool, named for the pair.
 fn merged(words: &[String]) -> BTreeMap<String, String> {
     let mut out = BTreeMap::new();
@@ -753,11 +720,6 @@ fn windows_of(reading: Option<&Value>) -> Vec<Value> {
     reading.and_then(|r| r["windows"].as_array()).cloned().unwrap_or_default()
 }
 
-/// ([pool], why): one pool per family the host reports (gen3 `pools`). A family with no readable reading is a pool in
-/// state UNKNOWN carrying its reason, never 0 and never omitted. A bucket provider is one pool per bucket group; a
-/// provider in `orcaread.skip_providers` or paced from this reader's history (LONGTAIL_FAMILIES) is left to its own
-/// producer; one in `orcaread.retired_providers` has no pool at all; a `orcaread.merged_families` pair is one pool
-/// whose percent is its binding member's own. `why` is the record's own reason, or that it is absent. Pure.
 pub fn pools(rec: Option<&Value>, s: &Settings, now: f64) -> (Vec<Value>, Option<String>) {
     let Some(rec) = rec else { return (Vec::new(), Some("pane host usage record absent (the reader has not run)".into())) };
     let max_age = s.number("orcaread.max_age_s").unwrap_or(1200.0);
@@ -823,10 +785,6 @@ pub fn pools(rec: Option<&Value>, s: &Settings, now: f64) -> (Vec<Value>, Option
     (out, rec.get("why").and_then(Value::as_str).map(str::to_owned))
 }
 
-/// The reset the pool `provider`'s one login draws names for its spent `window` (`5h`, `daily`, `weekly`, `monthly`), or why
-/// the reading names none (the wall door's read, task/13834). The provider's own reading answers; the one its pool is merged
-/// with (`orcaread.merged_families`) only where its own is no reading. A provider [`pools`] leaves to another producer has no
-/// one login here, so its family reading proves nothing about a seat. Pure.
 pub fn spent_reset(rec: Option<&Value>, s: &Settings, provider: &str, window: &str, now: f64) -> Result<f64, String> {
     let rec = rec.ok_or("pane host usage record absent (the reader has not run)")?;
     let others = [s.words("orcaread.skip_providers"), s.words("orcaread.retired_providers")].concat();
@@ -855,8 +813,6 @@ pub fn spent_reset(rec: Option<&Value>, s: &Settings, provider: &str, window: &s
     if reset > now { Ok(reset) } else { Err(format!("{provider}'s {window} reset has passed ({})", epoch_ts(reset))) }
 }
 
-/// [{login, provider, why, windows, error, age_s}]: each host login whose reading is counted under NO account, with the
-/// reason (its home does not yet say whose it is), so `fleet creds` never loses a reading silently (gen3 `held_out`).
 pub fn held_out(rec: Option<&Value>, now: f64) -> Vec<Value> {
     let Some(rec) = rec else { return Vec::new() };
     rec["held_out"].as_array().into_iter().flatten().filter(|r| r.is_object()).map(|r| {
@@ -865,7 +821,6 @@ pub fn held_out(rec: Option<&Value>, now: f64) -> Vec<Value> {
     }).collect()
 }
 
-/// One clause: the reader's state, so a pool never reads UNKNOWN in silence (gen3 `summary`).
 pub fn summary(s: &Settings, rec: Option<&Value>, now: f64) -> String {
     if !s.flag("orcaread.enabled") {
         return "pane host usage reader off (orcaread.enabled)".into();
@@ -883,8 +838,6 @@ pub fn summary(s: &Settings, rec: Option<&Value>, now: f64) -> String {
     said
 }
 
-// -- the pass (gen3 Owner.tick on duty 5's clock) ----------------------------------------------------------------------------
-/// The one writer of the longtail usage record (gen3 `Owner`). Read-only against the host.
 pub struct Pass {
     root: PathBuf,
     rates: RateLimits,
@@ -895,7 +848,6 @@ impl Pass {
         Pass { root: root.to_path_buf(), rates }
     }
 
-    /// One tick at `now`: the record written (gen3 `Owner.tick`).
     pub fn tick(&self, now: f64) -> Result<Value, String> {
         let s = Settings::load(&self.root)?;
         let path = record_path(&self.root, &s);
@@ -977,7 +929,7 @@ mod tests {
 
     #[test]
     fn audit18_orcaread_tick_refuses_corrupt_record_overwrite() {
-        let dir = std::env::temp_dir().join(format!("gen5-audit18-orcaread-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("current-audit18-orcaread-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let s = Settings::empty();
         let path = record_path(&dir, &s);

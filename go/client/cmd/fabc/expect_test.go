@@ -5,8 +5,6 @@ import (
 	"testing"
 )
 
-// The native submit reads FAB_EXPECT_S and FAB_REPLACE_X exactly as
-// fabd/client.py expect_from_env does: the same words, the same request.
 func TestExpectFromEnvReadsLikeThePythonClient(t *testing.T) {
 	for _, c := range []struct {
 		wall, times, speeds string

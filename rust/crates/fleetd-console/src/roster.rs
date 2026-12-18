@@ -18,11 +18,11 @@ use std::sync::{Mutex, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 const STALE_TURN_S: f64 = 3600.0;
+const RECENT_UNANSWERED_S: u64 = 3600;
 const RULES_WINDOW_S: f64 = 86_400.0;
 const MEMO_FRESH_S: f64 = 1800.0;
 const DEFAULT_MOOD_FRESH_S: f64 = 21_600.0;
 const DEFAULT_MCP_LIMIT: u64 = 1 << 20;
-const MAX_LATCH_BYTES: u64 = 2 << 20;
 const MAX_TAIL_BYTES: u64 = 512 << 10;
 const MAX_SETTINGS_BYTES: u64 = 256 << 10;
 const EPOCH_MS_FLOOR: f64 = 1e12;
@@ -58,7 +58,6 @@ fn field_epoch_s(obj: &Map<String, Value>, keys: &[&str]) -> Option<f64> {
     keys.iter().find_map(|&k| obj.get(k).and_then(epoch_secs))
 }
 
-/// Exact port of Claude Code's `sanitizePath`.
 pub(crate) fn claude_project(home: &str, cwd: &str) -> PathBuf {
     let units: Vec<u16> = cwd.encode_utf16().collect();
     let mut slug = String::with_capacity(units.len());
@@ -79,11 +78,7 @@ fn to_base36(mut n: u64) -> String {
     out.into_iter().rev().collect()
 }
 
-/// The session's transcript under a Claude config home when the cwd's project folder is not where Claude wrote it: a seat
-/// resumed after its checkout moved (fleet-rebuild-wt -> fleet-gen5-wt; `fleet-wt` -> `fleet-gen5-wt`, 12-15) keeps its
-/// transcript under the folder of the cwd the session STARTED in, while the process cwd is the new one. The same scan
-/// `crate::sensors::find_transcript` uses: `home/projects/*/<sid>.jsonl`, newest regular file wins. None when the home
-/// cannot be listed or holds no such file.
+/// The session's transcript under a Claude config home when the cwd's project folder is not where Claude wrote it: a seat resumed after its checkout moved keeps its transcript under the folder of the cwd the session STARTED in, while the process cwd is the new one.
 fn transcript_in_projects(home: &str, sid: &str) -> Option<PathBuf> {
     if sid.is_empty() || !sid.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-')) {
         return None;
@@ -167,9 +162,6 @@ fn mood_state_dir(state_root: &Path, global_dir: &Path) -> PathBuf {
     if g.join("seat-mood.jsonl").is_file() || g.join("seat-mood").is_dir() { g } else { state_root.to_path_buf() }
 }
 
-/// gen3 mood.rollup (fleetd/mood.py rollup, ported as fleetd-seats `mood::rollup`) over the seat records, Retired left out:
-/// every seat's face and the fleet's count per level, a reading past `mood.fresh_s` counted stale, none counted no reading.
-/// Home's Fleet mood tile and the Seats page's Mood column both read it.
 pub(crate) fn mood_rollup(records: &[Value], state_root: &Path, global_dir: &Path) -> Value {
     let seats: Vec<(String, Value)> = records.iter()
         .filter(|r| r.get("state").and_then(Value::as_str) != Some("Retired"))
@@ -179,8 +171,6 @@ pub(crate) fn mood_rollup(records: &[Value], state_root: &Path, global_dir: &Pat
     fleetd_seats::mood::rollup(&mood_state_dir(state_root, global_dir), &seats, &fleetd_seats::mood::Knobs::read(&Map::new()), now_s())
 }
 
-/// Each seat record's row of the mood rollup as `mood` ({level, mood, face, stale, age_s, said}), for the Seats page's
-/// Mood column (gen3: each seat's face beside its state). A Retired seat is not in the rollup and carries none.
 pub(crate) fn enrich_mood(data: &mut PageData, state_root: &Path, global_dir: &Path) {
     let Some(records) = data.facts.get_mut("records").and_then(Value::as_array_mut) else { return };
     let roll = mood_rollup(records, state_root, global_dir);
@@ -189,10 +179,15 @@ pub(crate) fn enrich_mood(data: &mut PageData, state_root: &Path, global_dir: &P
     for rec in records.iter_mut() {
         let Some(obj) = rec.as_object_mut() else { continue };
         let Some(row) = obj.get("seat").and_then(Value::as_str).and_then(|s| by_seat.get(s)) else { continue };
-        let said = row["report"]["word"].as_str().or_else(|| row["measured"]["state"].as_str()).unwrap_or("");
+        let said = row["report"]["note"].as_str()
+            .or_else(|| row["report"]["sentence"].as_str())
+            .or_else(|| row["report"]["reason"].as_str())
+            .or_else(|| row["report"]["word"].as_str())
+            .or_else(|| row["measured"]["state"].as_str())
+            .unwrap_or("");
         let mood = json!({"level": row["level"], "mood": row["mood"], "face": row["face"], "stale": row["stale"],
             "age_s": row["age_s"].as_f64().map(|a| a as u64), "said": said, "source": row["source"]});
-        obj.insert("mood".into(), mood);
+        obj.entry("mood").or_insert(mood);
     }
 }
 
@@ -554,7 +549,9 @@ fn fold_rules_entry(
     entry: &CachedRulesFile,
     fallback_seat: Option<&str>,
     floor: f64,
+    now: f64,
     out: &mut HashMap<String, (u64, u64, f64)>,
+    activity: &mut HashMap<String, [u64; 12]>,
 ) {
     for ev in entry.events.iter().chain(entry.trailing.iter()) {
         if ev.at > 0.0 && ev.at < floor {
@@ -569,6 +566,11 @@ fn fold_rules_entry(
         if ev.at > slot.2 {
             slot.2 = ev.at;
         }
+        if ev.at >= floor && ev.at <= now + 60.0 {
+            let bin = (((ev.at - floor) / (RULES_WINDOW_S / 12.0)).floor() as isize).clamp(0, 11) as usize;
+            let bins = activity.entry(seat.to_owned()).or_insert([0; 12]);
+            bins[bin] = bins[bin].saturating_add(1);
+        }
     }
 }
 
@@ -576,7 +578,9 @@ fn read_cached_rules_file(
     path: &Path,
     fallback_seat: Option<&str>,
     floor: f64,
+    now: f64,
     out: &mut HashMap<String, (u64, u64, f64)>,
+    activity: &mut HashMap<String, [u64; 12]>,
     metrics: &mut RulesReadMetrics,
 ) {
     for attempt in 0..2 {
@@ -614,7 +618,7 @@ fn read_cached_rules_file(
                 if let Some(entry) = guard.files.get_mut(path) {
                     entry.last_used = tick;
                     metrics.cache_hits += 1;
-                    fold_rules_entry(entry, fallback_seat, floor, out);
+                    fold_rules_entry(entry, fallback_seat, floor, now, out, activity);
                     return;
                 }
             }
@@ -695,14 +699,14 @@ fn read_cached_rules_file(
                     trim_rules_entry(entry);
                     entry.recompute_approx_bytes(path);
                     let new_bytes = entry.approx_bytes;
-                    fold_rules_entry(entry, fallback_seat, floor, out);
+                    fold_rules_entry(entry, fallback_seat, floor, now, out, activity);
                     guard.bytes = guard.bytes.saturating_sub(old_bytes).saturating_add(new_bytes);
                     guard.evict_over_budget(Some(path));
                     return;
                 }
                 if entry.dev == fdev && entry.ino == fino && entry.file_len >= new_file_len {
                     entry.last_used = tick;
-                    fold_rules_entry(entry, fallback_seat, floor, out);
+                    fold_rules_entry(entry, fallback_seat, floor, now, out, activity);
                     return;
                 }
             }
@@ -722,19 +726,23 @@ fn read_cached_rules_file(
         };
         trim_rules_entry(&mut entry);
         entry.recompute_approx_bytes(path);
-        fold_rules_entry(&entry, fallback_seat, floor, out);
+        fold_rules_entry(&entry, fallback_seat, floor, now, out, activity);
         guard.insert_entry(path.to_path_buf(), entry);
         return;
     }
 }
 
+type RulesCounts = HashMap<String, (u64, u64, f64)>;
+type Activity24h = HashMap<String, [u64; 12]>;
+
 fn read_rules_window_measured(
     state_root: &Path,
     global_dir: &Path,
     now: f64,
-) -> (HashMap<String, (u64, u64, f64)>, RulesReadMetrics) {
-    let (mut out, floor, mut files) = (
+) -> (RulesCounts, Activity24h, RulesReadMetrics) {
+    let (mut out, mut activity, floor, mut files) = (
         HashMap::<String, (u64, u64, f64)>::new(),
+        HashMap::<String, [u64; 12]>::new(),
         now - RULES_WINDOW_S,
         Vec::new(),
     );
@@ -775,23 +783,43 @@ fn read_rules_window_measured(
         }
     }
     for (fallback_seat, path) in files {
-        read_cached_rules_file(&path, fallback_seat.as_deref(), floor, &mut out, &mut metrics);
+        read_cached_rules_file(&path, fallback_seat.as_deref(), floor, now, &mut out, &mut activity, &mut metrics);
     }
-    (out, metrics)
+    (out, activity, metrics)
 }
 
-fn read_rules_window(state_root: &Path, global_dir: &Path, now: f64) -> HashMap<String, (u64, u64, f64)> {
-    read_rules_window_measured(state_root, global_dir, now).0
+fn read_rules_window(state_root: &Path, global_dir: &Path, now: f64) -> (RulesCounts, Activity24h) {
+    let (out, activity, _) = read_rules_window_measured(state_root, global_dir, now);
+    (out, activity)
 }
 
-fn read_unanswered(state_root: &Path, now: f64) -> HashMap<String, u64> {
-    let mut out = HashMap::new();
+#[derive(Clone, Copy, Debug, Default)]
+struct UnansweredStats {
+    recent: u64,
+    total: u64,
+    newest_ts: f64,
+    has_ts: bool,
+}
+
+fn read_unanswered(state_root: &Path, now: f64) -> HashMap<String, UnansweredStats> {
+    let mut out: HashMap<String, UnansweredStats> = HashMap::new();
     let Ok(lines) = read_tail_lines(&state_root.join("hooks-unanswered.jsonl"), MAX_TAIL_BYTES) else { return out };
     let floor = now - RULES_WINDOW_S;
     for line in lines {
         let Ok(Value::Object(obj)) = serde_json::from_str::<Value>(&line) else { continue };
-        if field_epoch_s(&obj, &["at", "ts"]).unwrap_or(now) < floor { continue; }
-        if let Some(seat) = non_empty(&obj, "seat") { *out.entry(seat.to_owned()).or_insert(0) += 1; }
+        let ts = field_epoch_s(&obj, &["at", "ts"]).unwrap_or(now);
+        if ts < floor { continue; }
+        if let Some(seat) = non_empty(&obj, "seat") {
+            let e = out.entry(seat.to_owned()).or_default();
+            e.total += 1;
+            if age_since(now, ts) < RECENT_UNANSWERED_S {
+                e.recent += 1;
+            }
+            if !e.has_ts || ts > e.newest_ts {
+                e.newest_ts = ts;
+                e.has_ts = true;
+            }
+        }
     }
     out
 }
@@ -806,23 +834,6 @@ fn read_moods(state_root: &Path, global_dir: &Path) -> HashMap<String, (String, 
         let (Some(seat), Some(mood)) = (non_empty(&obj, "seat"), non_empty_any(&obj, &["mood", "word"])) else { continue };
         let at = field_epoch_s(&obj, &["at", "ts"]).unwrap_or(0.0);
         out.insert(seat.to_owned(), (mood.to_owned(), at, obj.get("source").and_then(Value::as_str) == Some("measured")));
-    }
-    out
-}
-
-fn read_autofold(global_dir: &Path) -> HashMap<String, Map<String, Value>> {
-    let (mut out, sd) = (HashMap::<String, Map<String, Value>>::new(), global_dir.join(".state"));
-    if let Ok(Some(dec)) = read_json_obj(&sd.join("autofold-decisions.json"), MAX_LATCH_BYTES) {
-        for (seat, val) in dec { if let Value::Object(row) = val { out.insert(seat, row); } }
-    }
-    if let Ok(Some(latch)) = read_json_obj(&sd.join("autofold.json"), MAX_LATCH_BYTES) {
-        for (seat, val) in latch {
-            let Value::Object(row) = val else { continue };
-            let Some(rf) = non_empty(&row, "refused") else { continue };
-            let entry = out.entry(seat).or_default();
-            entry.insert("refused".into(), json!(rf));
-            if let Some(at) = row.get("at") { entry.entry("at").or_insert_with(|| at.clone()); }
-        }
     }
     out
 }
@@ -884,16 +895,55 @@ fn check_mcps_dot(rec: &Map<String, Value>, limit: u64, settings: &dyn RecipeSet
     }
 }
 
-fn check_hook_counters(global_dir: &Path, session: &str, now: f64, dropped: u64) -> Value {
-    if dropped > 0 { return dot_obj("disagree", format!("{dropped} hook call(s) went unanswered in the last day"), None); }
-    if session.is_empty() { return dot_obj("unknown", "seat record names no session", None); }
-    let counters = match read_json_obj(&global_dir.join(".state/reflex-state").join(session).join("counters.json"), MAX_SETTINGS_BYTES) {
-        Ok(Some(c)) => c,
-        Ok(None) => return dot_obj("unknown", "no hook record under its session", None),
-        Err(e) => return dot_obj("unknown", format!("hook record unreadable: {e}"), None),
+fn check_hook_counters(global_dir: &Path, session: &str, now: f64, dropped: UnansweredStats) -> Value {
+    if dropped.recent > 0 {
+        let age = dropped.has_ts.then(|| age_since(now, dropped.newest_ts));
+        let reading = if dropped.total > dropped.recent {
+            format!("{} hook call(s) went unanswered in the last hour ({} in 24h)", dropped.recent, dropped.total)
+        } else {
+            format!("{} hook call(s) went unanswered in the last day", dropped.recent)
+        };
+        let mut cell = dot_obj("disagree", reading, age);
+        if let Some(obj) = cell.as_object_mut() {
+            obj.insert("unanswered_recent".into(), json!(dropped.recent));
+            obj.insert("unanswered_total".into(), json!(dropped.total));
+        }
+        return cell;
+    }
+    let mut cell = if session.is_empty() {
+        dot_obj("unknown", "seat record names no session", None)
+    } else {
+        match read_json_obj(&global_dir.join(".state/reflex-state").join(session).join("counters.json"), MAX_SETTINGS_BYTES) {
+            Ok(Some(c)) => {
+                let age = field_epoch_s(&c, &["call-at", "turn-opened-at", "turn-ended-at"]).map(|t| age_since(now, t));
+                if age.is_some_and(|a| a as f64 > STALE_TURN_S) {
+                    dot_obj("partial", "hook record past stale window", age)
+                } else {
+                    dot_obj("trusted", "its hooks carry its calls", age)
+                }
+            }
+            Ok(None) => dot_obj("unknown", "no hook record under its session", None),
+            Err(e) => dot_obj("unknown", format!("hook record unreadable: {e}"), None),
+        }
     };
-    let age = field_epoch_s(&counters, &["call-at", "turn-opened-at", "turn-ended-at"]).map(|t| age_since(now, t));
-    if age.is_some_and(|a| a as f64 > STALE_TURN_S) { dot_obj("partial", "hook record past stale window", age) } else { dot_obj("trusted", "its hooks carry its calls", age) }
+    if dropped.total > 0 {
+        let old_age = dropped.has_ts.then(|| age_since(now, dropped.newest_ts));
+        if let Some(obj) = cell.as_object_mut() {
+            obj.insert("unanswered_recent".into(), json!(0));
+            obj.insert("unanswered_total".into(), json!(dropped.total));
+            if let Some(a) = old_age {
+                obj.insert("unanswered_age_s".into(), json!(a));
+            }
+            let note = match old_age {
+                Some(a) => format!("{} hook call(s) unanswered {} ago", dropped.total, crate::render::ago_words(a)),
+                None => format!("{} hook call(s) unanswered earlier today", dropped.total),
+            };
+            let base = obj.get("reading").and_then(Value::as_str).unwrap_or("").to_owned();
+            let joined = if base.is_empty() { note } else { format!("{base}; {note}") };
+            obj.insert("reading".into(), json!(joined));
+        }
+    }
+    cell
 }
 
 /// Enrich `/roster` with all 9 capability dots, autofold, can_work, last_turn_age, code_mode, and live children.
@@ -911,8 +961,7 @@ pub(crate) fn enrich_roster(
     let (chat_roster, chat_failed) = fleetd_chat::roster::roster_checked(&chat_store);
     let seen = read_seen_beats(&chat_store);
     let health = sources.seat_health.as_ref().map(|f| f());
-    let autofold = read_autofold(&sources.global_dir);
-    let rules = read_rules_window(state_root, &sources.global_dir, now);
+    let (rules, activity) = read_rules_window(state_root, &sources.global_dir, now);
     let unanswered = read_unanswered(state_root, now);
     let memo_fresh_s = sources.settings.number("stopguard.slots_memo_s").ok().filter(|&v| v > 0.0).unwrap_or(MEMO_FRESH_S);
     let memos = read_seats_memos(Some(&sources.global_dir), &sources.chat_dir, now, memo_fresh_s);
@@ -920,6 +969,7 @@ pub(crate) fn enrich_roster(
     let mood_fresh_s = sources.settings.number("mood.fresh_s").ok().filter(|&v| v > 0.0).unwrap_or(DEFAULT_MOOD_FRESH_S);
     let mcp_limit = sources.settings.count("mcp.document_bytes").ok().and_then(|n| u64::try_from(n).ok()).filter(|&n| n > 0).unwrap_or(DEFAULT_MCP_LIMIT);
     let recipe_settings = HostToRecipe(&*sources.settings);
+    let rest_dir = fleetd_seats::lifecycle::rest_dir(&sources.global_dir);
 
     for rec in records.iter_mut() {
         let Some(obj) = rec.as_object_mut() else { continue };
@@ -969,7 +1019,7 @@ pub(crate) fn enrich_roster(
         };
         dots.insert("beacon".into(), beacon);
         dots.insert("health".into(), health_dot);
-        dots.insert("hooks".into(), check_hook_counters(&sources.global_dir, &session, now, unanswered.get(&seat).copied().unwrap_or(0)));
+        dots.insert("hooks".into(), check_hook_counters(&sources.global_dir, &session, now, unanswered.get(&seat).copied().unwrap_or_default()));
         dots.insert("hookpaths".into(), check_hook_paths(obj));
         dots.insert("rules".into(), rules_dot);
         dots.insert("skills".into(), check_skills_dot(obj));
@@ -984,27 +1034,33 @@ pub(crate) fn enrich_roster(
         }
         if let Some(t) = last_at { obj.insert("last_turn_age".into(), json!(age_since(now, t))); }
 
-        if let Some(af) = autofold.get(&seat) {
-            let mut cell = Map::new();
-            for k in ["refused", "decision", "why"] {
-                if let Some(v) = non_empty(af, k) { cell.insert(k.into(), json!(v)); }
-            }
-            if let Some(at) = field_epoch_s(af, &["at"]) { cell.insert("age_s".into(), json!(age_since(now, at))); }
-            if !cell.is_empty() { obj.insert("autofold".into(), Value::Object(cell)); }
+        if let Some(bins) = activity.get(&seat) {
+            obj.entry("activity_24h").or_insert_with(|| json!(bins));
+        } else if let Some(t) = last_at.filter(|&t| now - t <= RULES_WINDOW_S && now - t >= -60.0) {
+            let mut bins = [0u64; 12];
+            let floor = now - RULES_WINDOW_S;
+            let b = (((t - floor) / (RULES_WINDOW_S / 12.0)).floor() as isize).clamp(0, 11) as usize;
+            bins[b] = 1;
+            obj.entry("activity_24h").or_insert_with(|| json!(bins));
         }
 
-        let can_work = if let Some(wp) = obj.get("wall_park").and_then(Value::as_object) {
+        let walled = obj.get("wall_park").and_then(Value::as_object).and_then(|wp| {
             let phase = wp.get("phase").and_then(Value::as_str).unwrap_or("");
-            if !phase.is_empty() && !matches!(phase, "woken" | "cancelled") {
+            (!phase.is_empty() && !matches!(phase, "woken" | "cancelled")).then(|| {
                 json!({"verdict": "walled", "text": format!("pool wall: {phase}"), "end": wp.get("reset_at")})
-            } else {
+            })
+        });
+        let can_work = walled.unwrap_or_else(|| match fleetd_seats::wake::read::rest_record_in(&rest_dir, &seat) {
+            fleetd_seats::wake::Reader::Read(rec) if !fleetd_seats::wake::rest::over(&rec, now) => {
+                json!({"verdict": "resting", "text": "rested"})
+            }
+            fleetd_seats::wake::Reader::Read(_) | fleetd_seats::wake::Reader::Absent => {
                 json!({"verdict": "ok", "text": "can work now"})
             }
-        } else if fleetd_seats::lifecycle::rest_path(&sources.global_dir, &seat).is_file() {
-            json!({"verdict": "resting", "text": "rested"})
-        } else {
-            json!({"verdict": "ok", "text": "can work now"})
-        };
+            fleetd_seats::wake::Reader::Unknown(why) => {
+                json!({"verdict": "unknown", "text": format!("rest unreadable: {why}")})
+            }
+        });
         obj.insert("can_work".into(), can_work);
 
         if obj.get("harness").and_then(Value::as_str) == Some("vendor-cli") { obj.insert("code_mode".into(), json!("n/a")); }
@@ -1020,16 +1076,13 @@ pub(crate) fn enrich_roster(
     }
 }
 
-/// gen3 `console_roster.CAPABILITIES` order and labels, for `seat_check`'s per-dot lines and `bad` tuples.
 const CHECK_DOT_ORDER: [&str; 9] = ["beacon", "health", "hooks", "hookpaths", "rules", "skills", "mcps", "lanes", "mood"];
 const CHECK_DOT_LABELS: [(&str, &str); 9] = [
     ("beacon", "beacon liveness"), ("health", "seat health"), ("hooks", "hooks answering"),
     ("hookpaths", "hook programs"), ("rules", "rules injected"), ("skills", "skills"),
     ("mcps", "MCPs"), ("lanes", "lanes"), ("mood", "mood"),
 ];
-/// gen3 `console_roster._NOT_GREEN`: a dot colour that keeps a seat from reading green.
 const CHECK_NOT_GREEN: [&str; 3] = ["bad", "warn", "unknown"];
-/// gen3 `console_roster.STALE_TURN_S`: a last turn older than this reads stale.
 const CHECK_STALE_TURN_S: f64 = STALE_TURN_S;
 
 fn check_str<'a>(v: &'a Value, keys: &[&str]) -> Option<&'a str> {
@@ -1042,17 +1095,6 @@ fn check_dot_color(cell: &Value) -> &'static str {
         .unwrap_or_else(|| crate::pages_people_trace::verdict_dot(cell.get("verdict").and_then(Value::as_str).unwrap_or("")))
 }
 
-/// gen3 `console_roster.seat_check` + `row_green` (fleetd/console_roster.py:1124-1160; the verb half is gen3
-/// `fleetd/seats/doctor.py` `check_verb`/`check_reading`): ONE seat's roster row and whether every dot is green, from the
-/// SAME `/roster` read this crate's page draws ([`enrich_roster`] over [`crate::backing::BackingStore::read_seats_with_walk`]),
-/// so `fleet seat check` and the page cannot disagree.
-///
-/// The row is the gen5 record as `/roster` draws it — `dots` a map of verdict cells, `can_work`/`autofold` objects — kept
-/// verbatim under `row`; `dots` (normalized `{key,dot,reading}` in gen3 `CAPABILITIES` order) and `bad` (gen3's
-/// `(key, label, color, reading)` tuples as arrays) ride beside it for the verb's lines.
-///
-/// -> `{"state":"ok","seat","row","dots","green","bad"}`, or `{"state":<why not read>,"why"}` when the read or the seat
-/// did not answer — gen3's two early returns, word for word.
 pub(crate) fn seat_check_doc(data: &PageData, seat: &str) -> Value {
     if data.state != "ok" {
         let why = data.sources.iter().find_map(|s| s.why.clone()).unwrap_or_else(|| "not read".to_owned());
@@ -1066,8 +1108,6 @@ pub(crate) fn seat_check_doc(data: &PageData, seat: &str) -> Value {
         return json!({"state": "unknown", "why": format!("no seat named {seat}: a record, a roster row, a process or a pane would answer")});
     };
 
-    // The capability dots, normalized for the verb's lines (gen3's `row["dots"]` list of {key,dot,reading}), in
-    // gen3 `CAPABILITIES` order with any extra key after.
     let mut dots: Vec<Value> = Vec::new();
     let cells = row.get("dots").cloned().unwrap_or(Value::Null);
     let mut ordered: Vec<String> = CHECK_DOT_ORDER.iter().map(|s| s.to_string()).collect();
@@ -1092,7 +1132,6 @@ pub(crate) fn seat_check_doc(data: &PageData, seat: &str) -> Value {
         }
     }
 
-    // gen3 `row_green`: every non-green dot, then the four columns the page draws beside them.
     let mut bad: Vec<Value> = Vec::new();
     fn dot_label(key: &str) -> &str {
         CHECK_DOT_LABELS.iter().find(|(k, _)| *k == key).map(|(_, l)| *l).unwrap_or(key)
@@ -1104,20 +1143,15 @@ pub(crate) fn seat_check_doc(data: &PageData, seat: &str) -> Value {
                 d.get("reading").and_then(Value::as_str).unwrap_or("")]));
         }
     }
-    // autofold: the sweep's last decision; a refusal stands red until it clears (the page's own derivation).
-    let (fold_dot, fold_text) = match row.get("autofold") {
-        Some(Value::Object(o)) => {
-            if let Some(rf) = non_empty(o, "refused") { ("bad", rf.to_owned()) }
-            else {
-                let dec = o.get("decision").and_then(Value::as_str).unwrap_or("unknown");
-                let text = non_empty(o, "text").or_else(|| non_empty(o, "why")).unwrap_or(dec).to_owned();
-                (crate::pages_people_trace::verdict_dot(dec), text)
-            }
+    // Memory carry: real powercompact verdict from traits["carry"] (replaces dead autofold-decisions.json).
+    if let Some(carry) = row.get("traits").and_then(|t| t.get("carry")).and_then(Value::as_object) {
+        let color = carry.get("color").and_then(Value::as_str).unwrap_or("unknown");
+        let detail = carry.get("detail").and_then(Value::as_str).unwrap_or("not read");
+        match color {
+            "red" => bad.push(json!(["carry", "Memory carry", "bad", detail])),
+            "yellow" => bad.push(json!(["carry", "Memory carry", "warn", detail])),
+            _ => {}
         }
-        _ => ("unknown", "the sweep filed no decision word".to_owned()),
-    };
-    if CHECK_NOT_GREEN.contains(&fold_dot) {
-        bad.push(json!(["autofold", "autofold", fold_dot, fold_text]));
     }
     // can work now: the wall-park/rest verdict object enrich_roster writes.
     if let Some(cw) = row.get("can_work").and_then(Value::as_object) {
@@ -1206,7 +1240,7 @@ mod rules_cache_tests {
         fs::write(&p, initial.as_bytes()).unwrap();
 
         // Cold read
-        let (r0, m0) = read_rules_window_measured(&state_root, &global_dir, now);
+        let (r0, _, m0) = read_rules_window_measured(&state_root, &global_dir, now);
         assert_eq!(r0, uncached_rules_window(&state_root, &global_dir, now));
         assert_eq!(m0.bytes_read, initial.len() as u64);
         assert_eq!(m0.lines_parsed, 50);
@@ -1214,7 +1248,7 @@ mod rules_cache_tests {
         assert_eq!(m0.cache_hits, 0);
 
         // Steady state: 0 bytes read, 0 lines parsed
-        let (r1, m1) = read_rules_window_measured(&state_root, &global_dir, now);
+        let (r1, _, m1) = read_rules_window_measured(&state_root, &global_dir, now);
         assert_eq!(r1, r0);
         assert_eq!(m1.bytes_read, 0);
         assert_eq!(m1.lines_parsed, 0);
@@ -1225,7 +1259,7 @@ mod rules_cache_tests {
         // Incremental append: reads ONLY appended delta bytes, parses ONLY 1 new line
         let delta = format!("{}\n", json!({"t": now - 5.0, "fired": ["r3", "r4", "r5"]}));
         OpenOptions::new().append(true).open(&p).unwrap().write_all(delta.as_bytes()).unwrap();
-        let (r2, m2) = read_rules_window_measured(&state_root, &global_dir, now);
+        let (r2, _, m2) = read_rules_window_measured(&state_root, &global_dir, now);
         assert_eq!(r2, uncached_rules_window(&state_root, &global_dir, now));
         assert_eq!(m2.bytes_read, delta.len() as u64);
         assert_eq!(m2.lines_parsed, 1);
@@ -1234,7 +1268,7 @@ mod rules_cache_tests {
 
         // Query-time window expiry on a cache hit (0 bytes read, expiring row drops out cleanly)
         let later = now + 200.0;
-        let (r3, m3) = read_rules_window_measured(&state_root, &global_dir, later);
+        let (r3, _, m3) = read_rules_window_measured(&state_root, &global_dir, later);
         assert_eq!(r3, uncached_rules_window(&state_root, &global_dir, later));
         assert_ne!(r3, r2, "row older than 24h at later timestamp must expire");
         assert_eq!(m3.bytes_read, 0);
@@ -1246,7 +1280,7 @@ mod rules_cache_tests {
         fs::rename(&p, &rot).unwrap();
         let fresh_line = format!("{}\n", json!({"t": now - 1.0, "fired": 4}));
         fs::write(&p, fresh_line.as_bytes()).unwrap();
-        let (r4, m4) = read_rules_window_measured(&state_root, &global_dir, now);
+        let (r4, _, m4) = read_rules_window_measured(&state_root, &global_dir, now);
         assert_eq!(r4, uncached_rules_window(&state_root, &global_dir, now));
         assert!(m4.full_reads >= 2);
 
@@ -1255,7 +1289,7 @@ mod rules_cache_tests {
             let mut f = OpenOptions::new().write(true).truncate(true).open(&rot).unwrap();
             writeln!(f, "{}", json!({"t": now - 2.0, "fired": 1})).unwrap();
         }
-        let (r5, m5) = read_rules_window_measured(&state_root, &global_dir, now);
+        let (r5, _, m5) = read_rules_window_measured(&state_root, &global_dir, now);
         assert_eq!(r5, uncached_rules_window(&state_root, &global_dir, now));
         assert_eq!(m5.full_reads, 1);
         assert_eq!(m5.cache_hits, 1);
@@ -1285,9 +1319,6 @@ mod seat_check_tests {
         PageData { state: "ok".into(), sources: Vec::new(), facts }
     }
 
-    /// `fleet seat check`'s reader (gen3 `console_roster.seat_check`/`row_green`): one seat's `/roster` row plus the
-    /// green verdict, the doc the verb prints and `--json`s. The dots normalize to gen3's `{key,dot,reading}` order; a
-    /// verdict the page's map calls non-green lands in `bad` as gen3's `(key, label, color, reading)` tuple.
     #[test]
     fn seat_check_doc_reads_one_seat_and_marks_every_non_green_dot() {
         let row = json!({
@@ -1297,7 +1328,7 @@ mod seat_check_tests {
                 "health": {"verdict": "firing", "reading": "sensor firing"},
                 "mood": {"verdict": "ok", "reading": "calm, measured"},
             },
-            "autofold": {"decision": "under", "why": "under the fold line"},
+            "traits": {"carry": {"color": "green", "detail": "delivered"}},
             "can_work": {"verdict": "ok", "text": "can work now"},
             "code_mode": true,
             "last_turn_age": 10,
@@ -1321,7 +1352,7 @@ mod seat_check_tests {
         let row = json!({
             "seat": "alpha",
             "dots": {"beacon": {"dot": "ok", "reading": "live"}},
-            "autofold": {"decision": "under"},
+            "traits": {"carry": {"color": "green", "detail": "delivered"}},
             "can_work": {"verdict": "ok", "text": "can work now"},
             "code_mode": "n/a",
             "last_turn_age": 5,

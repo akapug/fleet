@@ -1,20 +1,3 @@
-//! The live readings behind duty 2's seat-health Tick (`healthtick`) and duty 13's seat doctor: gen3
-//! `fleetd/bones/seathealthread.py` `Reader`'s I/O, bound as gen3 `fleetd/bones/live.py` binds it (`aside`, `ended`;
-//! hotfix `b28fb91e2066`). The decision ladders are `health`'s; this module reads what they take.
-//!
-//! The other three sensors' I/O is here too: the hold (gen3 `Seats.hold`), the fold receipt and whether the seat runs on
-//! it (gen3 `foldresume.read_transition`, live.py `live_fold`), and the hang sensor's two /proc reads a seat a pass
-//! (gen3 209688a8 `main_thread`, `thread_sample`, `Reader.hang_reading`).
-//!
-//! `ApiFold` is the api sensor's fold over `<fleet global>/proxy-usage.jsonl` (gen3 `Reader._api` with its
-//! `foldcheckpoint`), on `fleetd_infra::ledger_resume`: a cursor (device, inode, offset and the hashes of the ledger's
-//! head and of the bytes before the offset) held for the reader's life and saved with the fold's rows as a checkpoint
-//! (`<global>/.state/capacity-board/seat-health-api-fold.ckpt`, every `bones.seathealth.checkpoint_every_s`), so a tick
-//! and a restart each read only the bytes the ledger gained. A fold with no cursor to resume (no checkpoint, a replaced or
-//! rewritten ledger, a ledger that was absent at the last read) starts at the window's first row by bisection (gen3
-//! `proxyusage.seek_offset`), never at byte 0: 12-07 a staging front read the 2,150 MB ledger whole on the bones clock
-//! when it appeared after the first read. A receipted head trim (gcretain) rebases the cursor instead of reading again.
-//! The proxy-dead wall (`fleetd_planner::proxywall`) folds the same rows through the same checkpoint shape.
 
 use crate::health::{ledger_reading, turn_reading, ApiReading, ApiRow, ApiState, FoldReceipt, LedgerInput};
 use crate::record::{archive_live, archive_phrase};
@@ -172,8 +155,6 @@ pub(crate) fn cached_state_record(
     }
 }
 
-/// Gen3 `fleetd/bones/live.py:aside(seat)`: why `seat` is set aside (a standing archive record),
-/// or `None` when no record exists, the record ended, or the record will not read.
 pub fn aside_for_seat(global_dir: &Path, seat: &str) -> Option<String> {
     match archive_live(global_dir, seat) {
         Ok((Some(rec), None)) => Some(archive_phrase(&rec)),
@@ -248,14 +229,8 @@ fn recorded_failure_from_counters(counters: &Map<String, Value>, now: f64) -> Op
         .filter(|s| !s.is_empty())
         .map(str::to_owned)
         .unwrap_or_else(|| format!("{ended}"));
-    let text: String = counters
-        .get("turn-ended-text")
-        .and_then(Value::as_str)
-        .filter(|s| !s.is_empty())
-        .unwrap_or(err)
-        .chars()
-        .take(160)
-        .collect();
+    // Whole, as the hook recorded it: the reset a refusal names can stand anywhere in it. Who prints it cuts it.
+    let text = counters.get("turn-ended-text").and_then(Value::as_str).filter(|s| !s.is_empty()).unwrap_or(err);
     Some(json!({
         "uuid": uuid,
         "at": ended,
@@ -264,8 +239,6 @@ fn recorded_failure_from_counters(counters: &Map<String, Value>, now: f64) -> Op
     }))
 }
 
-/// Gen3 `fleetd/seats/state.py:_recorded_failure`: returns `{uuid, at, error, text}` when the
-/// seat's hook record's newest edge is a StopFailure API-error turn end and nothing ran since.
 pub fn recorded_failure(global_dir: &Path, session: &str, now: f64) -> Option<Value> {
     if session.trim().is_empty() {
         return None;
@@ -330,7 +303,6 @@ pub fn seat_api_reading(
     )
 }
 
-/// The proxy-usage ledger the api sensor folds, beneath the fleet global dir (gen3 `proxyusage.LEDGER`).
 pub const LEDGER: &str = "proxy-usage.jsonl";
 /// The seat-health fold's checkpoint name under `.state/capacity-board/` (ledger_resume's one checkpoint folder).
 pub const CHECKPOINT: &str = "seat-health-api-fold";
@@ -346,9 +318,6 @@ fn opt_str(v: Option<&Value>) -> Option<String> {
     v.and_then(Value::as_str).map(str::to_owned)
 }
 
-/// The api rows as a checkpoint (gen3 `_Api.to_data`/`from_data`). The rows are held by epoch, never by byte offset, so a
-/// receipted head trim needs no rebase of its own: the window prune drops whatever aged out. The kind is the one the
-/// proxy-dead wall's checkpoint was first written under, so its kept checkpoint still loads.
 impl Checkpoint for ApiState {
     const KIND: &'static str = "proxy-api-fold";
 
@@ -407,8 +376,6 @@ impl Checkpoint for ApiState {
     }
 }
 
-/// The api sensor's fold over the proxy-usage ledger (gen3 `seathealthread._Api` behind `Reader._ledger_reading`), resumed
-/// across ticks and restarts from its checkpoint.
 #[derive(Debug)]
 pub struct ApiFold {
     path: PathBuf,
@@ -450,15 +417,12 @@ impl ApiFold {
                 (c, s)
             });
         }
-        match std::fs::symlink_metadata(&self.path) {
-            Err(e) if e.kind() == ErrorKind::NotFound => {
-                self.why = None;
-                if let Some((_, s)) = self.slot.as_mut() {
-                    s.prune(floor);
-                }
-                return;
+        if !ledger_resume::has_ledger(&self.path) {
+            self.why = None;
+            if let Some((_, s)) = self.slot.as_mut() {
+                s.prune(floor);
             }
-            _ => {}
+            return;
         }
         let window_s = self.window_s;
         match ledger_resume::fold_resumed(&self.path, &mut self.slot, Some(floor), || ApiState::new(window_s), |s, _, line| fold_line(s, line)) {
@@ -478,9 +442,6 @@ impl ApiFold {
     }
 }
 
-/// gen3 `fleetd/seats/state.py` `Seats._hold`: why `seat` is held on purpose (rested, set aside, wanted down, walled,
-/// frozen), or None; `Err` names a hold record that did not read, which the Tick reads as no hold (gen3 `Reader.rested`:
-/// "a hold that will not read is no hold"). Not ported: gen3's last arm, a coordinator whose reader exited.
 pub fn seat_hold(global: &Path, seat: &str, record: &Map<String, Value>, freeze_dir: &str, now: f64) -> Result<Option<String>, String> {
     use crate::wake::{read::rest_record, rest, Reader};
     match rest_record(global, seat) {
@@ -512,9 +473,6 @@ pub fn seat_hold(global: &Path, seat: &str, record: &Map<String, Value>, freeze_
     }
 }
 
-/// gen3 `foldresume.read_transition(global, seat, session)` as `Reader.receipt` reads it: the placement receipt the fold
-/// wrote for `session` (`<global>/.state/fold-transitions/<session>.json`) and its mtime, as the receipt the fold sensor
-/// and its page carry. `Ok(None)`: no receipt, no fold to watch. `Err`: one that does not read or bind this seat.
 pub fn fold_receipt(global: &Path, seat: &str, session: &str) -> Result<Option<(FoldReceipt, Value)>, String> {
     if session.is_empty() || session.contains('/') {
         return Err("the fold session ID does not bind".to_owned());
@@ -546,10 +504,6 @@ pub fn fold_receipt(global: &Path, seat: &str, session: &str) -> Result<Option<(
     Ok(Some((FoldReceipt { at, new_session: session.to_owned(), harness_size }, doc)))
 }
 
-/// gen3 `fleetd/bones/live.py` `live_fold(seat, receipt)`: the seat is confirmed on the placed fold. Its record names the
-/// fold's session, the census (whole) finds its one own window on this host, that window's harness filed the fold's
-/// session itself, unshared, from the receipt's config home, and the session's transcript is in the receipt's project.
-/// A transcript with a linked copy is not proved here (gen3 proves it by the window's cwd) and reads not confirmed.
 pub fn live_fold(record: &Map<String, Value>, receipt: &Value, census: &crate::census::Census, seat: &str) -> bool {
     let doc = Value::Object(record.clone());
     let want = receipt.get("new_session").and_then(Value::as_str);
@@ -573,7 +527,6 @@ pub fn live_fold(record: &Map<String, Value>, receipt: &Value, census: &crate::c
     copies[0].parent().map(|p| p.to_string_lossy().into_owned()).as_deref() == receipt.get("project").and_then(Value::as_str)
 }
 
-/// The census row of the seat's one own window (gen3 `proctree.own_window`), or None when it has none or several.
 pub fn own_row<'c>(record: &Map<String, Value>, census: &'c crate::census::Census, seat: &str) -> Option<&'c crate::census::Row> {
     let pids = census.by_seat.get(seat)?;
     if pids.is_empty() {
@@ -595,8 +548,6 @@ pub const SCREEN_CHARS: usize = 3000;
 /// The kernel's clock ticks a second, the unit of /proc's utime and stime (USER_HZ, 100 on every Linux ABI fleet runs).
 const CLK_TCK: f64 = 100.0;
 
-/// gen3 `seathealthread.main_thread(proc, pid)`: (tid, comm) of a CLI's main thread, the one thread named `main` or
-/// `*-main` (a Devin CLI's interface thread is `devin-main`), else the pid's own.
 pub fn main_thread(proc: &Path, pid: i64) -> (i64, Option<String>) {
     let task = proc.join(pid.to_string()).join("task");
     let mut found = Vec::new();
@@ -615,8 +566,6 @@ pub fn main_thread(proc: &Path, pid: i64) -> (i64, Option<String>) {
     }
 }
 
-/// gen3 `seathealthread.thread_sample(proc, pid, tid)`: (utime+stime clock ticks, voluntary context switches) of one
-/// thread, or None when either file does not read.
 pub fn thread_sample(proc: &Path, pid: i64, tid: i64) -> Option<(u64, u64)> {
     let base = proc.join(pid.to_string()).join("task").join(tid.to_string());
     // fail-open-allow: an unread /proc file is None, which reads the hang sensor UNREAD, never a sample.
@@ -631,7 +580,6 @@ pub fn thread_sample(proc: &Path, pid: i64, tid: i64) -> Option<(u64, u64)> {
     Some((ticks, vol))
 }
 
-/// The hang sensor's settings (`seats.hang_*`, gen3 209688a8).
 #[derive(Debug, Clone)]
 pub struct HangSettings {
     pub enabled: bool,
@@ -640,7 +588,6 @@ pub struct HangSettings {
     pub confirm_s: f64,
 }
 
-/// One hang reading, gen3's `(firing, reading, why, since, screen)`: `firing` None is unread.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct HangRecord {
     pub firing: Option<bool>,
@@ -659,8 +606,6 @@ struct HangPrior {
     got: HangRecord,
 }
 
-/// The hang sensor's held state (gen3 `Reader._hang` and `_main_tid`): each seat's last main-thread sample and the
-/// verdict it gave, and each CLI incarnation's main thread, resolved once.
 #[derive(Debug, Default)]
 pub struct HangWatch {
     seats: BTreeMap<String, HangPrior>,
@@ -673,8 +618,6 @@ impl HangWatch {
         self.seats.remove(seat);
     }
 
-    /// gen3 `Reader.hang_reading(seat, now)`. `cli` is the seat's live CLI window `(pid, starttime)` or why there is
-    /// none (None: no CLI binding here); `screen` reads the pane's screen once, when an episode opens.
     pub fn reading(&mut self, seat: &str, now: f64, s: &HangSettings, proc: &Path, cli: Option<Result<(i64, u64), String>>, screen: &mut dyn FnMut() -> String) -> HangRecord {
         let unread = |why: String| HangRecord { why: Some(why), ..HangRecord::default() };
         if !s.enabled {
@@ -732,11 +675,11 @@ impl HangWatch {
     }
 }
 
-/// Each live thread of a process and its own `write_bytes` (`/proc/<pid>/task/<tid>/io`): the bytes it caused to be sent to
-/// the storage layer, real disk. `wchar` would also count pipes, sockets and tmpfs, so a chatty CLI would read as a disk
-/// writer it is not. The process's own file, `/proc/<pid>/io`, is not read: the kernel adds to it the lifetime total of every
-/// child the process reaps, so a tool that wrote 3.7 GB and ended read as a 12 MB/s burst of the CLI (12-15 06:02Z, two
-/// seats paged). None when the live thread set or any live counter cannot be read.
+/// Each live thread of a process and its own `write_bytes` (`/proc/<pid>/task/<tid>/io`): the bytes it caused to be
+/// sent to the storage layer, real disk. `wchar` would also count pipes, sockets and tmpfs, so a chatty CLI would
+/// read as a disk writer it is not. The process's own file, `/proc/<pid>/io`, is not read: the kernel adds to it
+/// the lifetime total of every child the process reaps, so a tool that wrote 3.7 GB and ended read as a 12 MB/s
+/// burst of the CLI. None when the live thread set or any live counter cannot be read.
 pub fn thread_writes(proc: &Path, pid: i64) -> Option<BTreeMap<u64, u64>> {
     // fail-open-allow: an unread task folder is None, which reads the write sensor UNREAD, never a zero rate.
     let tasks = std::fs::read_dir(proc.join(pid.to_string()).join("task")).ok()?;
@@ -784,11 +727,7 @@ struct WritePrior {
     since: Option<f64>,
 }
 
-/// The write sensor's held state: each seat's last [`thread_writes`] of its CLI process (pid and starttime) and when it was
-/// read. 12-14 (meta f3fa1df3): Neon's agy wrote about 22.9 MB/s to disk (write_bytes 58.4 to 58.9 GB in 20 s) and no
-/// board showed a seat's write rate; residents had one (`resident write rate`, fleetd-bones stack_pass/watch.rs), seats
-/// none. It reads the threads of the seat's own CLI process only: a child it spawns (a tool, a language server) is not
-/// counted, running or ended.
+/// The write sensor's held state: each seat's last [`thread_writes`] of its CLI process (pid and starttime) and when it was read.
 #[derive(Debug, Default)]
 pub struct WriteWatch {
     seats: BTreeMap<String, WritePrior>,

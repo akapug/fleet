@@ -1,0 +1,419 @@
+//!   tail `said-done`       `<global>/.state/said-done.jsonl`, read past its byte cursor via `Input::Ledger`,
+//!   folded into a shared `SaidDoneState` through `apply_saiddone_line` over
+//!   `saiddone.window_days`, emitting `promise.said`, `promise.started`, and `promise.due`
+//!   at each row's own instant. An unmoved file reads no byte (`Outcome::Unchanged`).
+//!   sub `said-done-due`    subscribes to `promise.due`, delivers ONE keyed DM (`said-done/<id>`) per fresh
+//!   unstarted due promise using `saiddone_due_text` clipped to `saiddone.sentence_chars`.
+//!   Stays silent when `saiddone.enabled` is false, `saiddone.remind_after_turns` is 0,
+//!   the due row is older than `saiddone.remind_fresh_s`, the promise was already started,
+//!   its explicit `due_at` has not yet arrived, or it was already reminded.
+
+use super::{secs, values, Tell};
+use fleetd_bones::clock::{hold, Body, Ctx, Input, Mount, Outcome};
+use fleetd_bones::work_passes::checks::{apply_saiddone_line, saiddone_due_text, SaidDoneState};
+use fleetd_bones::Bones;
+use fleetd_infra::json::{decode, py_float};
+use serde_json::{Map, Value};
+use std::collections::{HashSet, VecDeque};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+
+/// Ledger registration for the said-done file tail (`ledger/duty5.jsonl`).
+pub const TAIL: &str = "timer:kernel:tail:said-done";
+/// Ledger registration for the said-done due subscription (`ledger/duty5.jsonl`).
+pub const SUB: &str = "timer:kernel:sub:said-done-due";
+
+const MAX_REMINDED: usize = 4096;
+
+#[derive(Clone, Debug)]
+struct Knobs {
+    enabled: bool,
+    window_s: f64,
+    remind_after_turns: i64,
+    remind_fresh_s: f64,
+    sentence_chars: usize,
+}
+
+impl Knobs {
+    fn of(v: &Map<String, Value>) -> Result<Knobs, String> {
+        use crate::settings::{number, switch};
+        Ok(Knobs {
+            enabled: switch(v, "saiddone.enabled", true)?,
+            window_s: number(v, "saiddone.window_days", 7.0, 1.0, 60.0)? * 86_400.0,
+            remind_after_turns: number(v, "saiddone.remind_after_turns", 3.0, 0.0, 1000.0)? as i64,
+            remind_fresh_s: number(v, "saiddone.remind_fresh_s", 21_600.0, 60.0, 604_800.0)?,
+            sentence_chars: number(v, "saiddone.sentence_chars", 220.0, 40.0, 4000.0)? as usize,
+        })
+    }
+}
+
+type Held = Arc<Mutex<SaidDoneState>>;
+
+struct Tail {
+    state: Held,
+    root: PathBuf,
+}
+
+impl Body for Tail {
+    fn run(&mut self, ctx: &mut Ctx) -> Outcome {
+        let now = secs(ctx.now);
+        let knobs = match Knobs::of(&values(&self.root)) {
+            Ok(k) => k,
+            Err(why) => return Outcome::Failed(why),
+        };
+        let mut emitted: Vec<(&'static str, String, Value, f64)> = Vec::new();
+        {
+            let mut fold = hold(&self.state);
+            for (_, delta) in &ctx.deltas {
+                if delta.reset {
+                    *fold = SaidDoneState::default();
+                }
+                for raw in delta.bytes.split(|&b| b == b'\n') {
+                    if raw.is_empty() {
+                        continue;
+                    }
+                    let Ok(line) = std::str::from_utf8(raw) else {
+                        continue;
+                    };
+                    if !apply_saiddone_line(&mut fold, line, now, knobs.window_s) {
+                        continue;
+                    }
+                    let Ok(row) = decode::<Value>(raw) else {
+                        continue;
+                    };
+                    let (Some(kind), Some(id), Some(seat), Some(at)) = (
+                        row.get("kind").and_then(Value::as_str),
+                        row.get("id").and_then(Value::as_str),
+                        row.get("seat").and_then(Value::as_str),
+                        py_float(row.get("at")).filter(|t| t.is_finite()),
+                    ) else {
+                        continue;
+                    };
+                    match kind {
+                        "said" => emitted.push(("promise.said", format!("said/{seat}/{id}"), row, at)),
+                        "started" => emitted.push(("promise.started", format!("started/{seat}/{id}"), row, at)),
+                        "due" => emitted.push(("promise.due", format!("said-done/{id}"), row, at)),
+                        _ => {}
+                    }
+                }
+            }
+        }
+        let moved = !emitted.is_empty();
+        for (etype, key, data, at) in emitted {
+            ctx.emit_at(etype, &key, data, super::safe_system_time(at));
+        }
+        if moved { Outcome::Changed } else { Outcome::Unchanged }
+    }
+}
+
+struct Reminded {
+    order: VecDeque<String>,
+    set: HashSet<String>,
+}
+
+impl Reminded {
+    fn new() -> Self {
+        Self { order: VecDeque::new(), set: HashSet::new() }
+    }
+
+    fn contains(&self, id: &str) -> bool {
+        self.set.contains(id)
+    }
+
+    fn insert(&mut self, id: String) {
+        if !self.set.insert(id.clone()) {
+            return;
+        }
+        self.order.push_back(id);
+        while self.order.len() > MAX_REMINDED {
+            if let Some(old) = self.order.pop_front() {
+                self.set.remove(&old);
+            }
+        }
+    }
+}
+
+struct DueSub {
+    state: Held,
+    root: PathBuf,
+    tell: Tell,
+    reminded: Reminded,
+}
+
+impl DueSub {
+    fn new(state: Held, root: PathBuf, tell: Tell) -> Self {
+        Self { state, root, tell, reminded: Reminded::new() }
+    }
+}
+
+/// Evaluate pending due rows in `state` at `now` against `knobs`, delivering one keyed DM per
+/// newly due, fresh, unstarted promise. Returns `(Outcome, optional next wake in seconds)`.
+fn deliver_due(
+    state: &SaidDoneState,
+    knobs: &Knobs,
+    now: f64,
+    tell: &Tell,
+    reminded: &mut Reminded,
+) -> (Outcome, Option<f64>) {
+    if !knobs.enabled || knobs.remind_after_turns <= 0 {
+        return (Outcome::Unchanged, None);
+    }
+    let mut delivered = 0usize;
+    let mut errors: Vec<String> = Vec::new();
+    let mut next_wait: Option<f64> = None;
+
+    for (id, row) in &state.due {
+        if reminded.contains(id) {
+            continue;
+        }
+        let seat = row.get("seat").and_then(Value::as_str).unwrap_or("");
+        let sentence = row.get("sentence").and_then(Value::as_str).unwrap_or("");
+        let Some(at) = py_float(row.get("at")).filter(|t| t.is_finite()) else {
+            reminded.insert(id.clone());
+            continue;
+        };
+        if seat.is_empty() || sentence.is_empty() {
+            reminded.insert(id.clone());
+            continue;
+        }
+        let started = state
+            .seats
+            .get(seat)
+            .and_then(|items| items.get(id))
+            .is_some_and(|item| item.started_at.is_some());
+        if started {
+            reminded.insert(id.clone());
+            continue;
+        }
+        if now - at > knobs.remind_fresh_s {
+            reminded.insert(id.clone());
+            continue;
+        }
+        let turns = row.get("turns").and_then(Value::as_i64).unwrap_or(0);
+        if turns < knobs.remind_after_turns {
+            continue;
+        }
+        if let Some(due_at) = py_float(row.get("due_at")).filter(|t| t.is_finite()) {
+            if due_at > now {
+                let wait = (due_at - now).max(1.0);
+                next_wait = Some(next_wait.map_or(wait, |cur| cur.min(wait)));
+                continue;
+            }
+        }
+        let text = saiddone_due_text(turns, sentence, knobs.sentence_chars);
+        let key = format!("said-done/{id}");
+        match tell(seat, &text, &key) {
+            Ok(()) => {
+                reminded.insert(id.clone());
+                delivered += 1;
+            }
+            Err(why) if why.starts_with(fleetd_bones::bnw::REUSED) => {
+                reminded.insert(id.clone());
+            }
+            Err(why) => errors.push(format!("{id}: {why}")),
+        }
+    }
+
+    let outcome = if !errors.is_empty() {
+        Outcome::Failed(errors.join("; "))
+    } else if delivered > 0 {
+        Outcome::Changed
+    } else {
+        Outcome::Unchanged
+    };
+    (outcome, next_wait)
+}
+
+impl Body for DueSub {
+    fn run(&mut self, ctx: &mut Ctx) -> Outcome {
+        let now = secs(ctx.now);
+        let knobs = match Knobs::of(&values(&self.root)) {
+            Ok(k) => k,
+            Err(why) => return Outcome::Failed(why),
+        };
+        let snapshot = hold(&self.state).clone();
+        let (outcome, next_wait) = deliver_due(&snapshot, &knobs, now, &self.tell, &mut self.reminded);
+        if let Some(wait) = next_wait {
+            ctx.wake_in(super::safe_duration(wait));
+        }
+        outcome
+    }
+}
+
+/// Mount `timer:kernel:tail:said-done` and `timer:kernel:sub:said-done-due` on `bones`.
+pub fn mount(bones: &Bones, global: &Path, tell: Tell) -> Result<(), String> {
+    let ledger = global.join(".state").join("said-done.jsonl");
+    let state = Arc::new(Mutex::new(SaidDoneState::default()));
+    bones.mount(
+        TAIL,
+        Mount {
+            inputs: vec![Input::Ledger(ledger)],
+            due_in: None,
+            at_start: true,
+            doc: "the said-versus-done record, one promise.said/started/due per row".into(),
+            body: Box::new(Tail { state: Arc::clone(&state), root: global.to_path_buf() }),
+        },
+    )?;
+    bones.mount(
+        SUB,
+        Mount {
+            inputs: vec![Input::Event("promise.due".into())],
+            due_in: None,
+            at_start: false,
+            doc: "reminds a seat once when a timed unstarted promise crosses due".into(),
+            body: Box::new(DueSub::new(state, global.to_path_buf(), tell)),
+        },
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    const NOW: f64 = 1_797_500_000.0;
+
+    fn default_knobs() -> Knobs {
+        Knobs::of(&Map::new()).expect("default knobs")
+    }
+
+    type Sent = Arc<Mutex<Vec<(String, String, String)>>>;
+
+    fn fake_tell() -> (Tell, Sent) {
+        let sent: Sent = Arc::new(Mutex::new(Vec::new()));
+        let sink = Arc::clone(&sent);
+        let tell: Tell = Arc::new(move |to, text, key| {
+            sink.lock().unwrap().push((to.to_owned(), text.to_owned(), key.to_owned()));
+            Ok(())
+        });
+        (tell, sent)
+    }
+
+    fn fold_lines(lines: &[Value]) -> SaidDoneState {
+        let mut st = SaidDoneState::default();
+        for row in lines {
+            let line = row.to_string();
+            let _ = apply_saiddone_line(&mut st, &line, NOW, 7.0 * 86_400.0);
+        }
+        st
+    }
+
+    #[test]
+    fn fresh_due_promise_reminds_once_and_clips_sentence() {
+        let mut knobs = default_knobs();
+        knobs.sentence_chars = 40;
+        let long = "I'll publish the full reconciliation report before 3pm today without fail.";
+        let st = fold_lines(&[json!({
+            "kind": "due",
+            "id": "p1",
+            "seat": "seat-a",
+            "at": NOW - 10.0,
+            "sentence": long,
+            "turns": 3
+        })]);
+        let (tell, sent) = fake_tell();
+        let mut reminded = Reminded::new();
+
+        let (out1, wake1) = deliver_due(&st, &knobs, NOW, &tell, &mut reminded);
+        assert_eq!(out1, Outcome::Changed);
+        assert!(wake1.is_none());
+        let rows = sent.lock().unwrap().clone();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].0, "seat-a");
+        assert_eq!(rows[0].1, saiddone_due_text(3, long, 40));
+        assert_eq!(rows[0].2, "said-done/p1");
+
+        // Second pass on the same state must stay silent.
+        let (out2, _) = deliver_due(&st, &knobs, NOW + 5.0, &tell, &mut reminded);
+        assert_eq!(out2, Outcome::Unchanged);
+        assert_eq!(sent.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn stale_started_disabled_and_below_bar_stay_silent() {
+        let st = fold_lines(&[
+            json!({"kind": "due", "id": "stale", "seat": "s1", "at": NOW - 25_000.0, "sentence": "I'll ship by noon.", "turns": 3}),
+            json!({"kind": "due", "id": "done", "seat": "s2", "at": NOW - 10.0, "sentence": "I'll ship by 1pm.", "turns": 3}),
+            json!({"kind": "started", "id": "done", "seat": "s2", "at": NOW - 5.0, "turn": 5, "turns_later": 2}),
+            json!({"kind": "due", "id": "early", "seat": "s3", "at": NOW - 10.0, "sentence": "I'll ship by 2pm.", "turns": 2}),
+        ]);
+        let (tell, sent) = fake_tell();
+        let mut reminded = Reminded::new();
+
+        let (out, wake) = deliver_due(&st, &default_knobs(), NOW, &tell, &mut reminded);
+        assert_eq!(out, Outcome::Unchanged);
+        assert!(wake.is_none());
+        assert!(sent.lock().unwrap().is_empty());
+
+        // Also check switches: saiddone.enabled=false and remind_after_turns=0.
+        let fresh = fold_lines(&[
+            json!({"kind": "due", "id": "ok", "seat": "s4", "at": NOW - 5.0, "sentence": "I'll ship by 4pm.", "turns": 3}),
+        ]);
+        let mut off = default_knobs();
+        off.enabled = false;
+        assert_eq!(deliver_due(&fresh, &off, NOW, &tell, &mut reminded).0, Outcome::Unchanged);
+        let mut zero_bar = default_knobs();
+        zero_bar.remind_after_turns = 0;
+        assert_eq!(deliver_due(&fresh, &zero_bar, NOW, &tell, &mut reminded).0, Outcome::Unchanged);
+        assert!(sent.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn explicit_future_due_at_waits_then_fires_once_due() {
+        let st = fold_lines(&[json!({
+            "kind": "due",
+            "id": "timed1",
+            "seat": "s1",
+            "at": NOW - 10.0,
+            "due_at": NOW + 120.0,
+            "sentence": "I'll post it by 1pm.",
+            "turns": 3
+        })]);
+        let (tell, sent) = fake_tell();
+        let mut reminded = Reminded::new();
+
+        let (out_early, wake) = deliver_due(&st, &default_knobs(), NOW, &tell, &mut reminded);
+        assert_eq!(out_early, Outcome::Unchanged);
+        assert_eq!(wake, Some(120.0));
+        assert!(sent.lock().unwrap().is_empty());
+
+        let (out_due, wake2) = deliver_due(&st, &default_knobs(), NOW + 120.0, &tell, &mut reminded);
+        assert_eq!(out_due, Outcome::Changed);
+        assert!(wake2.is_none());
+        assert_eq!(sent.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn reused_key_marks_reminded_while_transient_error_retries() {
+        let st = fold_lines(&[json!({
+            "kind": "due",
+            "id": "r1",
+            "seat": "s1",
+            "at": NOW - 5.0,
+            "sentence": "I'll retry at 5pm.",
+            "turns": 3
+        })]);
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let a = Arc::clone(&attempts);
+        let tell: Tell = Arc::new(move |_to, _text, _key| {
+            match a.fetch_add(1, Ordering::SeqCst) {
+                0 => Err("chat locked".into()),
+                _ => Ok(()),
+            }
+        });
+        let mut reminded = Reminded::new();
+        let (first, _) = deliver_due(&st, &default_knobs(), NOW, &tell, &mut reminded);
+        assert!(matches!(first, Outcome::Failed(_)), "{first:?}");
+        let (second, _) = deliver_due(&st, &default_knobs(), NOW + 1.0, &tell, &mut reminded);
+        assert_eq!(second, Outcome::Changed);
+        assert_eq!(attempts.load(Ordering::SeqCst), 2);
+
+        // REUSED from chat store means already delivered before restart: mark reminded, Unchanged.
+        let reused_tell: Tell = Arc::new(|_, _, _| Err(format!("{}: already delivered", fleetd_bones::bnw::REUSED)));
+        let mut reminded2 = Reminded::new();
+        let (out, _) = deliver_due(&st, &default_knobs(), NOW, &reused_tell, &mut reminded2);
+        assert_eq!(out, Outcome::Unchanged);
+        assert!(reminded2.contains("r1"));
+    }
+}

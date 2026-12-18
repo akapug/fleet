@@ -1,6 +1,6 @@
 use super::*;
 
-const SETTINGS_CACHE_CAP: usize = 16;
+const SETTINGS_CACHE_CAP: usize = 128;
 const SETTINGS_RACY_S: f64 = 2.0;
 
 type SettingsStamp = (u64, u64, u64, u32, i128, i128);
@@ -34,16 +34,37 @@ fn settings_stat(path: &Path) -> Option<(SettingsStamp, bool)> {
 }
 
 /// The settings file as a reader resolves it now: an `--until` dose whose deadline passed reads as the value it
-/// replaced, or absent (fleetd_infra::settings_until::until_view, the read `fleet settings get` applies). The stat-keyed
-/// cache below holds the raw file, since a deadline passing moves no stamp (12-11: an 11-29 dose of
-/// seats.integrator_seat, lapsed for `settings get`, still steered the wall wake's integrator check from the raw file).
+/// replaced, or absent (fleetd_infra::settings_until::until_view, the read `fleet settings get` applies). The
+/// stat-keyed cache below holds the raw file, since a deadline passing moves no stamp.
 pub(super) fn read_settings_cached(global: &Path) -> Result<std::sync::Arc<Map<String, Value>>, String> {
     let raw = read_settings_file(global)?;
     let now = fleetd_infra::time::UtcTimestamp::now().map_or(f64::NAN, fleetd_infra::time::UtcTimestamp::as_unix_f64);
-    if fleetd_infra::settings_until::lapsed_keys(&raw, now).is_empty() {
-        return Ok(raw);
+    let lapsed = !fleetd_infra::settings_until::lapsed_keys(&raw, now).is_empty();
+    Ok(by_word(if lapsed { std::sync::Arc::new(fleetd_infra::settings_until::until_view(&raw, now)) } else { raw }))
+}
+
+/// `file` with each keyed words key (`"keyed": true` in the shipped catalog) merged over its shipped default by
+/// word, as `fleet settings get` answers it: an override of one CLI's word never takes the others off the list. The
+/// last files merged are held, so a tick that asks again for an unchanged file gets the same map.
+fn by_word(file: std::sync::Arc<Map<String, Value>>) -> std::sync::Arc<Map<String, Value>> {
+    type Held = Vec<(std::sync::Arc<Map<String, Value>>, std::sync::Arc<Map<String, Value>>)>;
+    static MERGED: std::sync::Mutex<Held> = std::sync::Mutex::new(Vec::new());
+    let words = |v: &Value| v.as_array()?.iter().map(|w| w.as_str().map(str::to_owned)).collect::<Option<Vec<_>>>();
+    let mut held = MERGED.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((_, merged)) = held.iter().find(|(from, _)| std::sync::Arc::ptr_eq(from, &file)) {
+        return std::sync::Arc::clone(merged);
     }
-    Ok(std::sync::Arc::new(fleetd_infra::settings_until::until_view(&raw, now)))
+    let mut map = (*file).clone();
+    for key in shipped_keyed() {
+        let Some((base, over)) = shipped_defaults().get(key).and_then(words).zip(map.get(key).and_then(words)) else { continue };
+        map.insert(key.clone(), fleetd_infra::settings_keyed::merge_words(&base, &over).into());
+    }
+    let merged = std::sync::Arc::new(map);
+    while held.len() >= SETTINGS_CACHE_CAP {
+        held.remove(0);
+    }
+    held.push((file, std::sync::Arc::clone(&merged)));
+    merged
 }
 
 /// The settings file exactly as written, `_settings_until` doses unresolved: for a writer that rewrites the file.
@@ -120,11 +141,7 @@ impl crate::host::Settings for FileSettings<'_> {
     }
 }
 
-/// One setting as duty 2 reads it: the settings file's value, else the shipped catalog's default (fleetd-store's
-/// `shipped_fleet.json`, the one table the settings store and the front's fold default from), so a key this duty reads has
-/// the catalog's shipped default, never a second hand-kept one (12-08: such a table answered `seats.orca_user_data` with
-/// "", and the runtime metadata and the daemon log resolved at the root; it also held gen3's place order and tmux prefix).
-/// The seat state root is the duty's own; any other key is unset, named, never a literal.
+/// One setting as duty 2 reads it: the settings file's value, else the shipped catalog's default (fleetd-store's `shipped_fleet.json`, the one table the settings store and the front's fold default from), so a key this duty reads has the catalog's shipped default, never a second hand-kept one.
 pub(super) fn fleet_setting(file: &Map<String, Value>, key: &str, state_root: &Path) -> Result<Value, String> {
     if let Some(v) = file.get(key) {
         return Ok(v.clone());
@@ -138,16 +155,23 @@ pub(super) fn fleet_setting(file: &Map<String, Value>, key: &str, state_root: &P
     }
 }
 
-/// The settings a seat's hook install reads (crate::seathooks::ensure_for_seat): the settings file's words, with the
-/// hook line's paths (seathooks::HOOK_PATH_KEYS) read as [`fleet_setting`] reads them (the file, else the shipped
-/// default), `{global}` and a leading `~` expanded, and a relative one taken under the fleet global dir, and its
-/// restart wait (seathooks::RESTART_WAIT_KEY) read the same way. A key that does not read stays out, so the install
-/// names it. The launch and the release's hook-home pass ([`converge_hook_homes`]) read it alike: none of these keys
-/// falls to the state root, so the global dir is all it needs.
 pub(crate) fn hook_settings(global_dir: &Path) -> Map<String, Value> {
-    let mut map = read_settings_map(global_dir).unwrap_or_default();
+    hook_settings_in(
+        read_settings_map(global_dir).unwrap_or_default(),
+        global_dir,
+        running_release_estate().as_deref(),
+    )
+}
+
+fn hook_settings_in(mut map: Map<String, Value>, global_dir: &Path, running: Option<&Path>) -> Map<String, Value> {
     let global = global_dir.to_string_lossy().into_owned();
     for key in crate::seathooks::HOOK_PATH_KEYS {
+        if key == crate::seathooks::ESTATE_ROOT_KEY && !map.contains_key(key) {
+            if let Some(estate) = running {
+                map.insert(key.to_owned(), json!(estate.to_string_lossy()));
+                continue;
+            }
+        }
         let Some(raw) = fleet_setting(&map, key, global_dir).ok().and_then(|v| v.as_str().map(str::to_owned)) else {
             map.remove(key);
             continue;
@@ -160,12 +184,12 @@ pub(crate) fn hook_settings(global_dir: &Path) -> Map<String, Value> {
         };
         map.insert(key.to_owned(), json!(path));
     }
-    match fleet_setting(&map, crate::seathooks::RESTART_WAIT_KEY, global_dir).ok().filter(Value::is_u64) {
-        Some(wait) => map.insert(crate::seathooks::RESTART_WAIT_KEY.to_owned(), wait),
-        None => map.remove(crate::seathooks::RESTART_WAIT_KEY),
-    };
-    // agy's shared hooks file (its `agy=` word) and the config writer's backups, `~` the fleet home's user as gen3's
-    // for_vendor read them (`os.path.dirname(home.fleet_home)`), never the front's own HOME.
+    for key in [crate::seathooks::RESTART_WAIT_KEY, crate::seathooks::HELLO_KEY] {
+        match fleet_setting(&map, key, global_dir).ok().filter(Value::is_u64) {
+            Some(ms) => map.insert(key.to_owned(), ms),
+            None => map.remove(key),
+        };
+    }
     let user = global_dir.parent().and_then(Path::parent);
     let agy = fleet_setting(&map, crate::seathooks::AGY_FILE_KEY, global_dir).ok()
         .and_then(|v| v.as_array().and_then(|words| words.iter().filter_map(Value::as_str).find_map(|w| w.strip_prefix("agy=").map(str::to_owned))));
@@ -179,19 +203,15 @@ pub(crate) fn hook_settings(global_dir: &Path) -> Map<String, Value> {
     map
 }
 
-/// The live release commit a seat starts on, read from the estate's disk pointers: the seat's pin under
-/// `<seats.artifact_root>/front-seats/<seat>` when present, else `<release.gen5_follow.estate_root>/live`
-/// (shipped default `{global}/artifacts/fleet/gen5/live`). Returns `None` when settings are unreadable or
-/// no valid 40-char lowercase hex release link resolves — never fabricated.
 pub(super) fn launch_release_commit(global_dir: &Path, seat: &str) -> Option<String> {
     let (estate_root, artifact_root) = release_roots(global_dir)?;
     crate::record::seat_release_commit_at(&estate_root, artifact_root.as_deref(), seat)
 }
 
-/// The estate root (`release.gen5_follow.estate_root`) and the door's artifact root (`seats.artifact_root`) as the
+/// The estate root (`release.follow.estate_root`) and the door's artifact root (`seats.artifact_root`) as the
 /// settings file, else the shipped default, names them: `{global}` and a leading `~` expanded, a relative one under the
 /// fleet global dir. None when the estate root does not read; the artifact root is optional.
-pub(super) fn release_roots(global_dir: &Path) -> Option<(PathBuf, Option<PathBuf>)> {
+pub(crate) fn release_roots(global_dir: &Path) -> Option<(PathBuf, Option<PathBuf>)> {
     let file = read_settings_map(global_dir).ok()?;
     release_roots_in(&file, global_dir, running_release_estate().as_deref())
 }
@@ -213,10 +233,6 @@ fn release_roots_in(file: &Map<String, Value>, global_dir: &Path, running: Optio
         };
         Some(PathBuf::from(expanded))
     };
-    // An unset estate root follows the running release's own estate (the release tree's grandparent,
-    // `<estate>/releases/<sha>` → `<estate>`), so a stranger's `runtime` install answers where the shipped default
-    // names only the hub's `artifacts/fleet/gen5`; a set one wins, and outside an installed layout the shipped
-    // default stands (dev checkouts, tests).
     let estate_root = match file.get(crate::seathooks::ESTATE_ROOT_KEY) {
         Some(_) => resolve(crate::seathooks::ESTATE_ROOT_KEY)?,
         None => running.map(Path::to_path_buf).or_else(|| resolve(crate::seathooks::ESTATE_ROOT_KEY))?,
@@ -231,22 +247,6 @@ fn running_release_estate() -> Option<PathBuf> {
     release.parent()?.parent().map(Path::to_path_buf)
 }
 
-/// Duty 2's seat-config pass at each green flip, run by the release flipped to, in its own process (`fleetd tick release
-/// follow seat-config`, started by fleetd-release gen5follow `converge_homes`): the legs gen3's door ran after every release
-/// apply (scripts/deploy.py `_switch_front_hooks` and `_render_seat_config`, seat_config.py `--apply --rewire`): the Claude
-/// hook homes ([`converge_hook_homes`]), the OpenCode seats' plugins, agy's shared hooks file (crate::seathooks) and every
-/// skills home's link to the hub (lifecycle `skills_sync`, the pass `fleet skills sync --apply` and
-/// `fleet seat supervise --skills-sync --apply` run, set-aside homes skipped by name), and every Claude home's role recipes
-/// from the selected culture (lifecycle `roles_sync`, crate::roles; `fleet seat supervise --render-roles --apply`), and every
-/// registered seat's family guide from the same culture (lifecycle `guides_sync`, crate::guide; `fleet seat supervise
-/// --render-guides --apply`), which gen3 rendered only at a start. The skills, roles and guides legs share one read of the
-/// homes and one census. Each leg answers in the one line; a leg that refuses is named there and leaves the flip green, and
-/// the next flip tries again.
-///
-/// `release_root` is the release tree whose shipped cultures (`culture/<name>`, `contrib/cultures/<name>`) are rendered: the
-/// calling binary's own, so the code that fills a culture's slots is the code that shipped with it. Called in the
-/// follower's process it was the release flipped away from that filled them (neon 9a9ec89eea named the tree, not the
-/// code). None reads the running release.
 pub fn converge_seat_config(global_dir: &Path, state_root: &Path, release_root: Option<&Path>) -> String {
     let homes = converge_hook_homes(global_dir).line();
     let hook_words = hook_settings(global_dir);
@@ -307,10 +307,6 @@ fn skills_tally(lines: &[String]) -> String {
     out
 }
 
-/// Duty 2's pass over the Claude config homes `door.hook_homes` names (crate::home::config_homes over the fleet home, the
-/// global dir's parent, as elder and the index cap expand it), each converged on fleet's hook rows with the line a launch
-/// renders ([`hook_settings`], crate::seathooks::converge_homes), at every green flip ([`converge_seat_config`]), the call
-/// site gen3's door hook switch had, so every listed home converges on every release.
 pub fn converge_hook_homes(global_dir: &Path) -> crate::seathooks::HomesApplied {
     let file = read_settings_map(global_dir).unwrap_or_default();
     let patterns: Vec<String> = fleet_setting(&file, crate::seathooks::HOOK_HOMES_KEY, global_dir).ok()
@@ -333,11 +329,19 @@ pub fn converge_hook_homes(global_dir: &Path) -> crate::seathooks::HomesApplied 
     crate::seathooks::converge_homes_with_code_mode(&homes, &hooks_map, &claude_homes, &opted, &proxy_root)
 }
 
-/// Duty 2's harness-keys pass at each green flip (after [`converge_seat_config`], in the same process of the release flipped
-/// to, whose shipped catalog names the keys' defaults; gen3 scripts/seat_config.py's settings leg after every release apply): every Claude home
-/// `seatconfig.claude_homes` names gets fleet's compaction, subagent cache lifetime and skill listing (crate::harnesskeys,
-/// lifecycle `harness_sync`). The answer is counts, naming each home refused and each leg left as it is; a refusal leaves
-/// the flip green and the next flip tries again.
+/// Whether a home is one whose sessions ask no account question, by the rule the harness keys write
+/// (crate::harnesskeys::AccountQuestion); None where that rule leaves the home's word as it is.
+pub fn account_question_off(global_dir: &Path, state_root: &Path, cdir: &Path) -> Result<Option<bool>, String> {
+    let duty = super::SeatsDuty::new(global_dir, state_root, None);
+    let settings = start_settings_map(global_dir)?;
+    use crate::harnesskeys::QuestionWord;
+    Ok(super::lifecycle::harness_want(&duty, &settings).account_question.and_then(|q| match q.word(cdir) {
+        QuestionWord::Off => Some(true),
+        QuestionWord::Asked(_) => Some(false),
+        QuestionWord::Unread(_) => None,
+    }))
+}
+
 pub fn converge_harness_keys(global_dir: &Path, state_root: &Path) -> String {
     let duty = super::SeatsDuty::new(global_dir, state_root, None);
     let answer = super::lifecycle::harness_sync(&duty, "harness keys", true);
@@ -377,13 +381,35 @@ pub(crate) fn shipped_defaults() -> &'static Map<String, Value> {
         keys.into_iter().flatten().filter_map(|(k, entry)| Some((k.clone(), entry.get("default")?.clone()))).collect()
     })
 }
+
+/// The shipped fleet catalog's keyed words keys (`<word>=<value>` rows an override merges into by word).
+fn shipped_keyed() -> &'static [String] {
+    static KEYED: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+    KEYED.get_or_init(|| {
+        let catalog: Value = fleetd_infra::json::decode(SHIPPED_FLEET_CATALOG.as_bytes()).unwrap_or(Value::Null);
+        let keys = catalog.get("keys").and_then(Value::as_object);
+        keys.into_iter().flatten().filter(|(_, entry)| entry["keyed"] == true).map(|(k, _)| k.clone()).collect()
+    })
+}
 const SHIPPED_FLEET_CATALOG: &str = include_str!("../../../fleetd-store/src/settings/shipped_fleet.json");
 
-/// The settings a start reads, as one map: the shipped catalog's defaults under the settings file's own words (the order
-/// [`fleet_setting`] answers one key in). A key the host leaves at its shipped default reads that default, never absent:
-/// 12-09's seat-conformance measured the raw file reading seats.native_family, compaction.carry_tail_pct /
-/// carry_max_pct and seats.launch_unset as unset on every start, so 7 seats started with no family and 28 kept their
-/// inherited secrets.
+/// A shipped key's catalog bounds (`min`, `max`): a per-call override of a setting (`fleet watch --stall` over
+/// `watch.stall_s`) is held to the bounds the setting itself has, never a second hand-kept pair.
+pub(crate) fn shipped_bounds(key: &str) -> (Option<f64>, Option<f64>) {
+    type Bounds = std::collections::BTreeMap<String, (Option<f64>, Option<f64>)>;
+    static BOUNDS: std::sync::OnceLock<Bounds> = std::sync::OnceLock::new();
+    let all = BOUNDS.get_or_init(|| {
+        let catalog: Value = fleetd_infra::json::decode(SHIPPED_FLEET_CATALOG.as_bytes()).unwrap_or(Value::Null);
+        let keys = catalog.get("keys").and_then(Value::as_object);
+        keys.into_iter().flatten()
+            .map(|(k, entry)| (k.clone(), (entry.get("min").and_then(Value::as_f64), entry.get("max").and_then(Value::as_f64))))
+            .collect()
+    });
+    all.get(key).copied().unwrap_or((None, None))
+}
+
+/// The settings a start reads, as one map: the shipped catalog's defaults under the settings file's own words (the
+/// order [`fleet_setting`] answers one key in).
 pub(crate) fn start_settings_map(global: &Path) -> Result<Map<String, Value>, String> {
     let file = read_settings_cached(global)?;
     let mut map = shipped_defaults().clone();
@@ -403,9 +429,6 @@ fn shipped_fab_defaults() -> &'static Map<String, Value> {
 
 const SHIPPED_FAB_CATALOG: &str = include_str!("../../../fleetd-store/src/settings/shipped_fab.json");
 
-/// One fab setting as a start reads it (gen3 fabd/settingsread.py `fab_setting`, which seatlsp and storage_roots ask): fab's
-/// own settings file (`<fab home>/_global/settings.json`, the home `fleetd_infra::fabhome::composed` names beside `fleet_home`), else fab's
-/// shipped default; None when neither names the key.
 pub(super) fn fab_setting(fleet_home: &Path, key: &str) -> Option<Value> {
     let path = fab_home(fleet_home).join("_global").join("settings.json");
     let own = crate::wake::read::read_regular(&path).ok().flatten()
@@ -464,10 +487,6 @@ fn claude_homes_set(global_dir: &Path, fleet_home: &Path, file: &Map<String, Val
     crate::home::config_homes(&patterns, fleet_home).into_iter().collect()
 }
 
-/// Canonical non-proxy Claude config homes opted into `env.CLAUDE_CODE_EXPERIMENTAL_CODE_MODE` by
-/// `seatconfig.code_mode_seats` (gen3 `fleetd/seatconfig.py` `code_mode_homes`). Returns `None` when
-/// `seatconfig.code_mode_seats` is non-empty and `<state_root>/seats` is absent (fail-safe: never strip
-/// code mode when the seat register cannot be read).
 fn code_mode_homes_state(global_dir: &Path, state_root: &Path, file: &Map<String, Value>) -> Option<std::collections::BTreeSet<PathBuf>> {
     let listed = words_from_setting(file, crate::seathooks::CODE_MODE_SEATS_KEY, global_dir);
     if listed.is_empty() {
@@ -538,19 +557,97 @@ mod tests {
     use super::*;
     use serde_json::json;
 
-    /// A stranger's install (docs/install.md's `runtime` estate) answers `release_roots` from the running release's
-    /// estate when `release.gen5_follow.estate_root` is unset — the shipped default names only the hub's
-    /// `artifacts/fleet/gen5` — while a set key still wins and no running release falls back to the default.
     #[test]
     fn release_roots_follows_the_running_release_only_when_the_setting_is_unset() {
         let global = Path::new("/synthetic/_global");
         let stranger = Path::new("/synthetic/.fleet/_global/artifacts/fleet/runtime");
         let file = Map::new();
         assert_eq!(release_roots_in(&file, global, Some(stranger)).map(|r| r.0), Some(stranger.to_path_buf()));
-        let want = PathBuf::from("/synthetic/_global/artifacts/fleet/gen5");
+        let want = PathBuf::from("/synthetic/_global/artifacts/fleet/runtime");
         assert_eq!(release_roots_in(&file, global, None).map(|r| r.0), Some(want));
         let mut set = Map::new();
         set.insert(crate::seathooks::ESTATE_ROOT_KEY.to_owned(), json!("/custom/estate"));
         assert_eq!(release_roots_in(&set, global, Some(stranger)).map(|r| r.0), Some(PathBuf::from("/custom/estate")));
+    }
+
+    /// `hook_settings_in` matches `release_roots_in`: an unset `release.follow.estate_root` follows the
+    /// running release's estate when present, falls back to the shipped default outside an installed layout, and
+    /// honors an explicit setting in `settings.json`.
+    #[test]
+    fn hook_settings_follows_the_running_release_only_when_the_setting_is_unset() {
+        let global = Path::new("/synthetic/_global");
+        let stranger = Path::new("/synthetic/.fleet/_global/artifacts/fleet/runtime");
+        let got_stranger = hook_settings_in(Map::new(), global, Some(stranger));
+        assert_eq!(
+            got_stranger.get(crate::seathooks::ESTATE_ROOT_KEY).and_then(Value::as_str),
+            Some("/synthetic/.fleet/_global/artifacts/fleet/runtime"),
+        );
+        let got_default = hook_settings_in(Map::new(), global, None);
+        assert_eq!(
+            got_default.get(crate::seathooks::ESTATE_ROOT_KEY).and_then(Value::as_str),
+            Some("/synthetic/_global/artifacts/fleet/runtime"),
+        );
+        let mut set = Map::new();
+        set.insert(crate::seathooks::ESTATE_ROOT_KEY.to_owned(), json!("/custom/estate"));
+        let got_set = hook_settings_in(set, global, Some(stranger));
+        assert_eq!(
+            got_set.get(crate::seathooks::ESTATE_ROOT_KEY).and_then(Value::as_str),
+            Some("/custom/estate"),
+        );
+    }
+
+    #[test]
+    fn hook_settings_follows_running_release_estate_end_to_end() {
+        const CHILD_ENV: &str = "FLEET_TEST_HOOK_SETTINGS_CHILD";
+        if let Some(root) = std::env::var_os(CHILD_ENV) {
+            let root = PathBuf::from(root);
+            let want_estate = root.join("runtime").to_string_lossy().into_owned();
+            let unset = root.join("unset");
+            let got_unset = hook_settings(&unset);
+            assert_eq!(
+                got_unset.get(crate::seathooks::ESTATE_ROOT_KEY).and_then(Value::as_str),
+                Some(want_estate.as_str()),
+                "unset estate_root must follow running_release_estate(), not shipped artifacts/fleet/runtime",
+            );
+            let set = root.join("set");
+            let got_set = hook_settings(&set);
+            assert_eq!(
+                got_set.get(crate::seathooks::ESTATE_ROOT_KEY).and_then(Value::as_str),
+                Some("/custom/estate"),
+                "explicit release.follow.estate_root in settings.json must still win",
+            );
+            return;
+        }
+        let root = std::env::temp_dir().join(format!("current-hook-settings-stranger-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let release = root.join("runtime/releases/0123456789abcdef");
+        std::fs::create_dir_all(release.join("bin")).expect("create release dir");
+        std::fs::create_dir_all(root.join("unset")).expect("create unset global dir");
+        std::fs::create_dir_all(root.join("set")).expect("create set global dir");
+        std::fs::write(
+            root.join("set/settings.json"),
+            serde_json::to_vec(&json!({ crate::seathooks::ESTATE_ROOT_KEY: "/custom/estate" })).expect("encode settings"),
+        )
+        .expect("write settings.json");
+        let out = std::process::Command::new(std::env::current_exe().expect("test binary"))
+            .args([
+                "--exact",
+                "duty::settings::tests::hook_settings_follows_running_release_estate_end_to_end",
+                "--test-threads=1",
+                "--nocapture",
+            ])
+            .env(CHILD_ENV, &root)
+            .env("FLEET_RELEASE_ROOT", &release)
+            .stdin(std::process::Stdio::null())
+            .output()
+            .expect("spawn child test");
+        let _ = std::fs::remove_dir_all(&root);
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        if !out.status.success() {
+            let detail: String = stderr.lines().chain(stdout.lines()).map(|l| format!("child| {l}\n")).collect();
+            panic!("child hook_settings test failed ({}):\n{detail}", out.status);
+        }
+        assert!(stdout.contains("test result: ok. 1 passed"), "child selected no test");
     }
 }

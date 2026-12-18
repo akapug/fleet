@@ -1,7 +1,3 @@
-//! `cli.run` for `fleet proxywatch [--json]` and `fleet proxywatch proof SEAT [--json]` on Duty 13
-//! (`fleetd-housekeeping`), lifted from gen3 `rust/crates/fleetd-bin/src/cli_proxywatch.rs`
-//! (census rows #15 and #19).
-//!
 //! Reads `<fleet_global>/.state/proxywatch.json` with strict JSON decode (duplicate keys refused;
 //! missing file reports "no record yet", never an empty healthy state). Also answers `--pace-only`
 //! and `--install-timer` constant replies and `vendor-reset show|set|clear`.
@@ -302,7 +298,43 @@ pub fn serve_proof_cli(args: &[&str], global_dir: &Path, settings: &Settings) ->
     CommandOutput { rc, stdout: text, stderr: String::new(), payload: found }
 }
 
-fn build_reading(doc: &Map<String, Value>, max_age: i64, now: f64, bar: Option<f64>) -> Value {
+/// The drift rung's sample judged on its own clock (fleetd-planner proxydrift.rs): a record the pass wrote a minute
+/// ago can carry a drift sample judged days ago, and the record's age says nothing about it. `state`: `no data` (no
+/// sample, or a sample that judged no seat), `off`, `stale` (older than `max_age_s`), `alarm` (one or more alarms
+/// on), else `healthy`.
+fn drift_reading(doc: &Map<String, Value>, max_age: i64, now: f64) -> Value {
+    let Some(rec) = doc.get("proxy_drift").and_then(Value::as_object) else {
+        return json!({"state": "no data", "why": "the record holds no drift sample", "age_s": null, "max_age_s": max_age, "record": null});
+    };
+    let age_s = rec.get("ts").and_then(Value::as_f64).filter(|f| f.is_finite()).map(|f| (now - f).trunc() as i64);
+    let on: Vec<String> = rec.get("alarms").and_then(Value::as_object).into_iter().flatten()
+        .filter(|(_, a)| a.get("clearing") != Some(&Value::Bool(true))).map(|(k, _)| k.clone()).collect();
+    let seats = rec.get("seats").and_then(Value::as_object).map_or(0, Map::len);
+    let (state, why) = if rec.get("off") == Some(&Value::Bool(true)) {
+        ("off", val_str(rec.get("why")))
+    } else if age_s.is_none() {
+        ("no data", "the drift sample has no readable timestamp".to_owned())
+    } else if age_s.is_some_and(|a| a > max_age) {
+        ("stale", format!("the drift sample was judged {} ago, past {}: the record's own age does not make it current",
+                          ago(age_s.unwrap_or(0)), ago(max_age)))
+    } else if !on.is_empty() {
+        ("alarm", format!("{} alarm(s) on: {}", on.len(), on.join(", ")))
+    } else if seats == 0 {
+        ("no data", rec.get("ledger_why").filter(|w| w.is_string()).map_or("no proxy request in the drift window".to_owned(), |w| val_str(Some(w))))
+    } else {
+        ("healthy", format!("{seats} seat(s) judged, no alarm"))
+    };
+    json!({"state": state, "why": why, "age_s": age_s, "max_age_s": max_age, "alarms": on, "seats": seats,
+           "record": Value::Object(rec.clone())})
+}
+
+fn drift_max_age_s(settings: &Settings) -> i64 {
+    let every = settings.int("proxydrift.every_s");
+    let every = if every > 0 { every } else { 300 };
+    watch_max_age_s(settings).max(2 * every + settings.int("proxywatch.stale_slack_s").max(0))
+}
+
+fn build_reading(doc: &Map<String, Value>, max_age: i64, drift_max: i64, now: f64, bar: Option<f64>) -> Value {
     let age_s = doc
         .get("ts")
         .and_then(Value::as_f64)
@@ -433,7 +465,7 @@ fn build_reading(doc: &Map<String, Value>, max_age: i64, now: f64, bar: Option<f
         "burn_line": burn_line,
         "pending": pending,
         "writer": doc.get("writer").filter(|v| v.is_string()).cloned().unwrap_or(Value::Null),
-        "drift": doc.get("proxy_drift").filter(|v| v.is_object()).cloned().unwrap_or(Value::Null),
+        "drift": drift_reading(doc, drift_max, now),
         "carried": carried,
     })
 }
@@ -548,6 +580,12 @@ fn render_reading(got: &Value) -> Vec<String> {
         seats.len(),
         if seats.len() == 1 { "seat" } else { "seats" },
     ));
+    let drift = &got["drift"];
+    lines.push(match drift["state"].as_str().unwrap_or("no data") {
+        "stale" => format!("  drift: STALE, UNKNOWN now: {}", val_str(drift.get("why"))),
+        state => format!("  drift: {state}: {}{}", val_str(drift.get("why")),
+                         drift["age_s"].as_i64().map_or(String::new(), |a| format!(" (judged {} ago)", ago(a)))),
+    });
     lines
 }
 
@@ -645,10 +683,10 @@ pub fn serve_read_cli(args: &[&str], global_dir: &Path, settings: &Settings) -> 
         Ok(d) => d,
         Err(why) => return CommandOutput::err(2, format!("fleet proxywatch: {why}"), json!({ "error": why })),
     };
-    let got = build_reading(&doc, max_age, now, bar);
+    let got = build_reading(&doc, max_age, drift_max_age_s(settings), now, bar);
     let rc = if got["stale"].as_bool() == Some(true) {
         2
-    } else if has_faults(&got) {
+    } else if has_faults(&got) || matches!(got["drift"]["state"].as_str(), Some("stale" | "alarm")) {
         1
     } else {
         0
@@ -725,5 +763,41 @@ mod tests {
         assert_eq!(proof_miss.payload["verdict"], "FAIL");
 
         let _ = fs::remove_dir_all(&dir);
+    }
+}
+
+/// The drift sample is judged on its own clock.
+#[cfg(test)]
+mod drift_reading_tests {
+    use super::*;
+
+    fn read(doc: Value, tag: &str) -> CommandOutput {
+        let dir = std::env::temp_dir().join(format!("fleetd-proxywatch-drift-{tag}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join(".state")).unwrap();
+        fs::write(dir.join(".state").join(STATE_REL), doc.to_string()).unwrap();
+        let got = serve_read_cli(&["--json"], &dir, &Settings::default());
+        let _ = fs::remove_dir_all(&dir);
+        got
+    }
+
+    #[test]
+    fn a_fresh_record_with_an_old_drift_sample_reads_stale_not_healthy() {
+        let now = crate::unix_now_f64();
+        let got = read(json!({"ts": now - 30.0, "proxy_drift": {"ts": 1_796_622_791.0, "alarms": {}, "seats": {"seat-a": {"calls": 400}}}}), "old");
+        assert_eq!(got.payload["stale"], false, "{:?}", got.payload);
+        assert_eq!(got.payload["drift"]["state"], "stale", "{:?}", got.payload);
+        assert_eq!(got.rc, 1, "a stale drift sample is no healthy reading: {got:?}");
+    }
+
+    #[test]
+    fn a_sample_that_judged_no_seat_reads_no_data_and_a_judged_one_healthy() {
+        let now = crate::unix_now_f64();
+        let none = read(json!({"ts": now, "proxy_drift": {"ts": now, "alarms": {}, "seats": {}}}), "none");
+        assert_eq!(none.payload["drift"]["state"], "no data", "{:?}", none.payload);
+        let absent = read(json!({"ts": now}), "absent");
+        assert_eq!(absent.payload["drift"]["state"], "no data", "{:?}", absent.payload);
+        let fine = read(json!({"ts": now, "proxy_drift": {"ts": now, "alarms": {}, "seats": {"seat-a": {"calls": 400}}}}), "fine");
+        assert_eq!((fine.payload["drift"]["state"].clone(), fine.rc), (json!("healthy"), 0), "{:?}", fine.payload);
     }
 }

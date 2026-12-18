@@ -1,7 +1,3 @@
-//! The outbound guard on `fleet chat post` and the meld door's rows (gen3 fleetd/chatread/parts/outboundguard.py `scan`, `check`):
-//! a body that holds an environment dump (`declare -x` lines) or a secret's shape is refused, naming the variable NAMES or the
-//! pattern labels only, never a value. The shapes are the one list both secret scanners read, setting `secret_guard.patterns`
-//! (fab's catalog; its default is gen3's DEFAULT_PATTERNS_JSON, fleetd_infra::regex::SECRET_PATTERNS_DEFAULT), compiled by the base crate's one engine.
 
 use crate::settings::Settings;
 use fleetd_infra::regex::{python, secret_patterns, secret_patterns_default, Regex};

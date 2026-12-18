@@ -41,12 +41,6 @@ impl std::error::Error for StrictDecodeError {
 }
 
 /// Read one complete JSON value and reject duplicate object names at any depth.
-/// Names are compared after JSON unescaping, in their own object only. Every name
-/// is read literally, as Gen3's `json.loads` reads it: serde_json's own `Value`
-/// decoder treats its private token names (`$serde_json::private::RawValue`, and
-/// `::Number` under arbitrary_precision) as instructions, which would let a
-/// record decode to a tree its bytes do not hold and hide a duplicate inside it.
-/// Invalid or trailing JSON is reported before a duplicate.
 pub fn decode_strict(input: &[u8]) -> Result<Value, StrictDecodeError> {
     let duplicate = Cell::new(false);
     let mut reader = serde_json::Deserializer::from_slice(input);
@@ -61,10 +55,6 @@ pub fn decode_strict(input: &[u8]) -> Result<Value, StrictDecodeError> {
 }
 
 /// Every path in `v` whose value is a float, joined by `.` with `[i]` for array elements.
-///
-/// Exists so a caller outside this crate can assert a signed record carries no float without re-implementing a JSON
-/// walk: CPython spells a small float `1e-07` where Rust writes `1e-7`, so a float in a record that must hash-match
-/// gen3's bytes diverges silently. Handing back the paths (not a bool) lets the caller name the offending field.
 pub fn float_paths(v: &Value) -> Vec<String> {
     fn walk(v: &Value, at: &str, out: &mut Vec<String>) {
         match v {
@@ -155,8 +145,8 @@ impl<'de> Visitor<'de> for Literal<'_> {
     }
 }
 
-/// Python's `bool(v)` for a JSON value: `null`, `false`, a zero, `""`, `[]` and `{}` are false;
-/// everything else is true. One copy, because the 2026-12-07 duplication audit found 43.
+/// Python's `bool(v)` for a JSON value: `null`, `false`, a zero, `""`, `[]` and `{}` are false; everything else is
+/// true.
 pub fn truthy(v: &Value) -> bool {
     match v {
         Value::Null => false,
@@ -186,9 +176,6 @@ pub fn encode_compact_sorted(value: &Value) -> Result<String, Error> {
     serde_json::to_string(&sorted)
 }
 
-/// Gen3's `value == n` over a `json.loads` value (Python equality): an int or float of that value, or a bool (`True == 1`,
-/// `False == 0`), is `n`; a string, null, list or object never is. A record version gen3 reads as `doc.get("v") == 1`
-/// keeps `v: 1.0` and `v: true` rows; a reader gen3 types strictly (`type(v) is int`) does not use this.
 pub fn py_eq_int(value: Option<&Value>, n: i64) -> bool {
     match value {
         Some(Value::Number(x)) if x.is_f64() => x.as_f64().is_some_and(|f| f.is_finite() && f.fract() == 0.0 && (-9223372036854775808.0..9223372036854775808.0).contains(&f) && (f as i64) == n),
@@ -198,8 +185,6 @@ pub fn py_eq_int(value: Option<&Value>, n: i64) -> bool {
     }
 }
 
-/// Gen3's `float(value)` over a `json.loads` value: a number, a bool (`True` is 1.0), or a string Python's `float` reads.
-/// None is where Python raises (null, a list, an object, other text, or no value).
 pub fn py_float(value: Option<&Value>) -> Option<f64> {
     match value? {
         Value::Number(x) => x.as_f64(),
@@ -473,10 +458,6 @@ mod tests {
 
     #[test]
     fn strict_decode_reads_serde_private_tokens_as_plain_names() {
-        // serde_json's own Value decoder (raw_value is on for fs::json_cas) replaces
-        // an object whose first name is this token with the JSON inside its string,
-        // so {"k":1,"k":2} hid behind one counted colon. Gen3 json.loads reads the
-        // bytes literally; so must the strict reader.
         let bytes = br#"{"x":{"$serde_json::private::RawValue":"{\"k\":1,\"k\":2}"}}"#;
         let value = decode_strict(bytes).unwrap();
         assert_eq!(

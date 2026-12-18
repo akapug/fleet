@@ -1,11 +1,3 @@
-//! The owner's words a power-compact carry holds (gen3 fleetd/hooks/powercompact.py `_owner_rows_from`, `read_owner_words`,
-//! `_capture_manifest_snapshot`, `cached_owner_words`, `distinct_owner_words`; the native twin gen3
-//! rust/crates/fleetd-hooks/src/powercompact.rs and its reader settle_ownerwords.rs `OwnerReader`).
-//!
-//! An owner word is a transcript record `ownerwords.owner_row` qualifies: a prompt the harness stamped human-typed
-//! (turnOrigin, origin.kind, promptSource, promptId, sessionId), or a message he typed while a turn ran (a queued_command
-//! attachment), never one fleet typed (an upkeep wire, a resume-turn injection by digest) and never relayed machine text.
-//! Reads are incremental per session through the resume file gen3 keeps (`<store>/<session>.owners.json`, v1).
 
 use std::collections::BTreeSet;
 use std::fs::{self, File};
@@ -44,7 +36,6 @@ impl OwnerWord {
         json!({"id": self.id, "ts": self.ts, "text": self.text, "family": self.family, "is_correction": self.is_correction})
     }
 
-    /// A saved row (gen3's or this module's) as a carry renders it.
     pub fn of_row(row: &Value) -> Option<Self> {
         let m = row.as_object()?;
         Some(OwnerWord {
@@ -96,7 +87,7 @@ impl Taken {
 }
 
 /// `distinct_owner_words`: `words` (oldest first) with each owner word once, its first row kept. Claude Code logs a
-/// message a compaction keeps a second time past the boundary (12-03 20:53Z: 541 owner rows for 523 ids).
+/// message a compaction keeps a second time past the boundary.
 pub fn distinct(words: impl IntoIterator<Item = OwnerWord>) -> Vec<OwnerWord> {
     let mut taken = Taken::default();
     words.into_iter().filter(|w| taken.take(w)).collect()
@@ -136,7 +127,6 @@ pub fn is_correction(text: &str) -> bool {
     false
 }
 
-// --- provenance (gen3 settle_ownerwords.rs) --------------------------------------------------------------------------
 
 fn is_py_space(c: char) -> bool {
     c.is_whitespace() || ('\u{1c}'..='\u{1f}').contains(&c)
@@ -305,8 +295,7 @@ impl OwnerReader {
 
     /// `punt._fleet_typed`: Some(true) fleet typed it, None UNKNOWN (an unreadable resume-turn store), Some(false) neither.
     fn fleet_typed(&self, text: &str) -> Option<bool> {
-        // The one upkeep reader the owner-words record uses too (12-12: this copy's wires knew no relaunch first turn, so a
-        // relaunch's recipe rode the carry as the owner's words, "never moved" marking it [CORRECTION]).
+        // The one upkeep reader the owner-words record uses too.
         let settings = self.settings.get_or_init(|| crate::facts::load_effective_settings(&self.global_dir));
         if crate::settle::owner_provenance::upkeep_prompt(text, settings) {
             return Some(true);
@@ -399,7 +388,8 @@ pub fn rows_from(lines: &mut impl BufRead, reader: &OwnerReader, limit: Option<u
             Ok(n) if n > 0 && buf.ends_with(b"\n") => used += n as u64,
             _ => break,
         }
-        if let Some(w) = reader.word(&String::from_utf8_lossy(&buf)) {
+        let Ok(text) = std::str::from_utf8(&buf) else { continue };
+        if let Some(w) = reader.word(text) {
             found.push(w);
         }
     }
@@ -673,7 +663,6 @@ pub fn capture(global_dir: &Path, transcript: &str, position: Option<(u64, u64, 
     if !fs::metadata(transcript).is_ok_and(|m| m.is_file()) {
         return empty(cut);
     }
-    // fail-open-allow: the harness's own transcript, opened as gen3 opens it (its links followed); unread, it carries nothing
     let Ok(mut fh) = File::open(transcript) else { return empty(cut) };
     let Ok(meta) = fh.metadata() else { return empty(cut) };
     if (meta.dev(), meta.ino()) != (dev, ino) || meta.len() < cut || !meta.is_file() {
@@ -750,8 +739,6 @@ mod tests {
 
     #[test]
     fn a_relaunch_first_turn_is_no_owner_word_in_the_carry() {
-        // 12-12 (meta 15273da4): the carry's [CORRECTION] rows were relaunch recipes ("never moved" read as a correction)
-        // this reader took for the owner's words: its own wire list knew no first turn.
         let dir = std::env::temp_dir().join(format!("pc-owners-recipe-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(dir.join(".state")).unwrap();
@@ -764,6 +751,36 @@ mod tests {
         assert_eq!(reader.word(&line(&recipe)), None, "fleet's recipe is no owner word");
         let his = reader.word(&line("never restart a seat by hand, use the relaunch")).expect("his words are");
         assert!(his.is_correction);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_corrupt_utf8_line_is_never_served_as_owner_words() {
+        let dir = std::env::temp_dir().join(format!("g5-owners-utf8-{}-{}", std::process::id(), SEQ.fetch_add(1, Ordering::Relaxed)));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join(".state")).unwrap();
+        let reader = OwnerReader::new(&dir);
+        let prefix = r#"{"type":"user","isSidechain":false,"sessionId":"s","promptId":"p","uuid":"u","timestamp":"2026-12-12T02:27:24.649Z","origin":{"kind":"human"},"promptSource":"typed","turnOrigin":"human","message":{"role":"user","content":"keep the heron "#;
+        let suffix = r#" ledger whole"}}"#;
+        let mut corrupt = prefix.as_bytes().to_vec();
+        corrupt.extend_from_slice(&[0xff, 0xfe]);
+        corrupt.extend_from_slice(suffix.as_bytes());
+        corrupt.push(b'\n');
+        let mut good = prefix.as_bytes().to_vec();
+        good.extend_from_slice(b"is well");
+        good.extend_from_slice(suffix.as_bytes());
+        good.push(b'\n');
+        let mut both = corrupt.clone();
+        both.extend_from_slice(&good);
+        let (found, _) = rows_from(&mut std::io::Cursor::new(both), &reader, None);
+        assert!(
+            found.iter().all(|w| !w.text.contains('\u{FFFD}')),
+            "a corrupt UTF-8 line must never be served as the owner's words: {found:?}"
+        );
+        assert_eq!(found.len(), 1, "the one valid line is still read: {found:?}");
+        assert!(found[0].text.contains("keep the heron is well ledger whole"), "{found:?}");
+        let (only_bad, _) = rows_from(&mut std::io::Cursor::new(corrupt), &reader, None);
+        assert!(only_bad.is_empty(), "a file of one corrupt line yields no owner word: {only_bad:?}");
         let _ = fs::remove_dir_all(&dir);
     }
 

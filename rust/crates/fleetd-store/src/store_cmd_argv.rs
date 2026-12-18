@@ -1,5 +1,3 @@
-//! Gen3-exact argv grammar, usage text, `--project`/`--skip` extraction, pipe-delimiter splitting,
-//! byte-budget paging, and `writes(args)` classifier for `fleet store <verb>`.
 
 use std::collections::{BTreeMap, HashSet};
 
@@ -129,7 +127,6 @@ pub(crate) fn usage(cmd: &str) -> Option<String> {
     Some(parts.join(" "))
 }
 
-/// Gen3 `writecmd.py:header_end`: index of first literal body token (or `--`).
 pub(crate) fn header_end(cmd: &str, rest: &[&str]) -> usize {
     if !matches!(cmd, "pin" | "demote" | "gloss" | "reject" | "confirm") {
         return rest.iter().position(|w| *w == "--").unwrap_or(rest.len());
@@ -276,7 +273,6 @@ pub(crate) fn format_parse_error(cmd: &str, err: &str) -> String {
     format!("fleet store {cmd}: {err}.{suffix}\n")
 }
 
-/// Gen3 `commands.py:writes(args)` — classifies whether a `store.command` request mutates state.
 pub(crate) fn writes(args: &[&str]) -> bool {
     let mut owned: Vec<&str> = args.to_vec();
     if let Some(first) = owned.first().copied() {
@@ -322,7 +318,6 @@ pub(crate) fn writes(args: &[&str]) -> bool {
     }
 }
 
-/// Gen3 `commands.py:take_skip`.
 pub(crate) fn take_skip<'a>(args: &[&'a str]) -> Result<(usize, Vec<&'a str>), String> {
     let mut out = args.to_vec();
     let Some(idx) = out.iter().position(|w| *w == "--skip") else {
@@ -336,7 +331,6 @@ pub(crate) fn take_skip<'a>(args: &[&'a str]) -> Result<(usize, Vec<&'a str>), S
     Ok((val, out))
 }
 
-/// Gen3 `commands.py:text_page` with byte budget.
 pub(crate) fn text_page(text: &str, budget_bytes: usize, next_cmd: impl Fn(usize) -> String) -> String {
     let mut lines: Vec<&str> = text.split('\n').collect();
     if lines.last() == Some(&"") {
@@ -384,7 +378,6 @@ pub(crate) fn text_page(text: &str, budget_bytes: usize, next_cmd: impl Fn(usize
     format!("{}\n", out.join("\n"))
 }
 
-/// Gen3 `delim.py:split` — split pipe-delimited fields honoring `\|` escapes and max arity.
 pub(crate) fn split_pipe(raw: &str, arity: usize, grammar: &str) -> Result<Vec<String>, String> {
     let mut parts: Vec<String> = Vec::new();
     let mut cur = String::new();

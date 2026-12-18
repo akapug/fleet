@@ -7,9 +7,6 @@ import (
 	"testing"
 )
 
-// F8d (task/12590): `fab test --serves NAME=VALUE` reaches fabd as the submit's `serves` object, the shape
-// fabd/server.py _serves validates and fabd/client.py serves_words builds: land_base/land_head fold into serves.land, and
-// the seat, session and lane the caller did not name come from this process's env and branch.
 func submittedServes(t *testing.T, branch string, words ...string) (map[string]any, bool) {
 	t.Helper()
 	repo := makeGitRepo(t)

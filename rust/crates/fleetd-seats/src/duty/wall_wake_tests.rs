@@ -11,10 +11,11 @@ const SEAT: &str = "fixture-seat";
 const RESET: f64 = 1_760_000_000.0;
 const NOW: f64 = RESET + 10.0;
 
-struct FakeHost<'a> {
+#[derive(Default)]
+pub(super) struct FakeHost<'a> {
     on_draft: Option<&'a dyn Fn()>,
     draft: &'a str,
-    sends: Cell<usize>,
+    pub(super) sends: Cell<usize>,
 }
 impl PaneHost for FakeHost<'_> {
     fn name(&self) -> &str { "orca" }
@@ -39,7 +40,7 @@ struct World { root: PathBuf, duty: SeatsDuty, register: Register }
 impl World {
     fn new() -> Self {
         static SEQ: AtomicU64 = AtomicU64::new(0);
-        let root = std::env::temp_dir().join(format!("gen5-watch-wake-{}-{}", std::process::id(), SEQ.fetch_add(1, Ordering::Relaxed)));
+        let root = std::env::temp_dir().join(format!("current-watch-wake-{}-{}", std::process::id(), SEQ.fetch_add(1, Ordering::Relaxed)));
         let global = root.join("_global");
         let state = global.join("front");
         fs::create_dir_all(state.join("seats")).unwrap();
@@ -51,8 +52,6 @@ impl World {
         fs::create_dir_all(&chat).unwrap();
         let mut census = crate::census::Census::default();
         census.by_seat.insert(SEAT.into(), vec![4242]);
-        // The seat's own main process on its bound session: the actuator's wake reads the census before it calls a
-        // non-vendor seat live (gen3 `Lifecycle._still_live`), and a live seat is typed its turn, never relaunched.
         census.rows.push(crate::census::Row {
             pid: 4242, ppid: 1, starttime: 777, comm: "claude".into(), kind: crate::census::Kind::Anthropic, cli: "claude",
             seat: Some(SEAT.into()), home: None, session: Some("bound-session".into()), session_via: Some("harness"), attribution: "env",
@@ -61,8 +60,6 @@ impl World {
         });
         let duty = SeatsDuty::new(&global, &state, Some(chat)).with_runtime(root.join("proc"), Arc::new(move |_| census.clone()), Arc::new(|| Ok(vec![])));
         let register = duty.register();
-        // A claude-native seat whose transcript is saved: the actuator's wake policy (gen3 `_wake_policy`) wakes only a
-        // seat whose session and start recipe are kept, even when the wake is a typed turn into a live pane.
         let projects = root.join("home/projects/fixture");
         fs::create_dir_all(&projects).unwrap();
         fs::write(projects.join("bound-session.jsonl"), b"{}\n").unwrap();
@@ -186,9 +183,6 @@ fn watch_wake_rechecks_holds_and_presence_before_the_no_dialog_send() {
 
 #[test]
 fn an_expired_integrator_dose_no_longer_steers_the_wake() {
-    // 12-11 (meta row f29c1675): the live override still held an 11-29 `--until` dose seats.integrator_seat=fleet-codex.
-    // `fleet settings get` read its prior, but the wake's policy read the raw file, so the lapsed integrator stayed exempt
-    // from every automated wake. Here the lapsed dose names this seat; its prior names the operator.
     let world = World::new();
     fs::write(world.duty.global_dir.join("settings.json"), json!({
         "seats.wall_park_enabled": true,
@@ -214,9 +208,6 @@ fn an_expired_integrator_dose_no_longer_steers_the_wake() {
 
 #[test]
 fn an_ordinary_hold_read_takes_the_one_freeze_read_and_an_unknown_freeze_dir_holds() {
-    // neon f3617128 P1: DutyHolds::hold_episode with no wake re-read the freeze with its own copy of the setting read, so
-    // an empty freeze_dir read the default directory (absent there: no freeze, fail-open) where pane_freeze_hold, which
-    // the wake path takes, holds the seat as UNKNOWN.
     let hold = |world: &World| {
         world.edit(|r| { r.remove(PARK_FIELD); });
         let holds = DutyHolds { duty: &world.duty, register: &world.register, waking: None };
@@ -250,16 +241,10 @@ impl PaneHost for StartHost {
     fn send(&self, _: &str, _: &str, _: bool) -> Result<(), HostError> { Ok(()) }
 }
 
-/// THE WALL'S END STARTS A GONE VENDOR SEAT (owner 12-11 20:03Z: "i thought a timer was supposed ot fire when the grok
-/// (formerly cursor, theymerged) unwalled/reset"). A cursor-agent seat parked on its wall until T whose process is gone
-/// (the stop hold's pane closed, or a CLI that exited at its wall) is started AT T, not before, on its record's own launch
-/// line, through the real `fleet seat relaunch` the wall worker calls (ParkSeams::relaunch): a vendor CLI keeps its own
-/// sessions, so "nothing is saved to resume" is no refusal here. Before this land gen5 wrote no wall park and its wake
-/// refused every seat whose process was not live ("the relaunch wake is not driven here").
 #[test]
 fn a_vendor_seat_walled_until_t_is_started_at_t_on_its_record_recipe() {
     static SEQ: AtomicU64 = AtomicU64::new(0);
-    let root = std::env::temp_dir().join(format!("gen5-wall-relaunch-{}-{}", std::process::id(), SEQ.fetch_add(1, Ordering::Relaxed)));
+    let root = std::env::temp_dir().join(format!("current-wall-relaunch-{}-{}", std::process::id(), SEQ.fetch_add(1, Ordering::Relaxed)));
     let _ = fs::remove_dir_all(&root);
     let global = root.join("_global");
     let state = global.join("front");
@@ -311,7 +296,7 @@ fn a_vendor_seat_walled_until_t_is_started_at_t_on_its_record_recipe() {
 #[test]
 fn continue_waker_refuses_dead_cli_and_unproved_draft_box() {
     static SEQ: AtomicU64 = AtomicU64::new(0);
-    let root = std::env::temp_dir().join(format!("gen5-dead-continue-{}-{}", std::process::id(), SEQ.fetch_add(1, Ordering::Relaxed)));
+    let root = std::env::temp_dir().join(format!("current-dead-continue-{}-{}", std::process::id(), SEQ.fetch_add(1, Ordering::Relaxed)));
     let _ = fs::remove_dir_all(&root);
     let global = root.join("_global");
     let state = global.join("front");
@@ -376,9 +361,6 @@ fn continue_waker_refuses_dead_cli_and_unproved_draft_box() {
     assert_eq!(status, "held", "must refuse DraftState::Unknown: {status}: {why}");
     assert_eq!(unknown_host.sends.get(), 0, "zero sends when input box is unproved: {status}: {why}");
 
-    // Case 3 (fleet-seats-expert, review of 1bf447504e; hardened in review/api-continue-draft-1214-neon): Orca OMITS the
-    // draft field for an EMPTY Claude composer (`DraftState::Missing`), and populates `DraftState::String("x")` once the
-    // one-key probe types `"x"` (`foldresume.rs:1020,1071`, `host.rs:1120` `box_probe`). Proved empty, the continue types.
     struct EmptyOrcaHost { box_text: RefCell<String>, sends: Cell<usize> }
     impl PaneHost for EmptyOrcaHost {
         fn name(&self) -> &str { "orca" }
@@ -418,15 +400,11 @@ fn continue_waker_refuses_dead_cli_and_unproved_draft_box() {
     let _ = fs::remove_dir_all(&root);
 }
 
-/// RED-FIRST TOOTH (review/api-continue-draft-1214-neon): `DraftState::Missing` on Orca (`reads_composer() == true`) is
-/// ambiguous — Orca emits `Missing` for an empty Claude composer AND for `!source_is_screen` (detached/unrendered),
-/// modal/permission dialogs, and any vendor CLI whose framed box is absent (`host.rs:3533-3559`). Unlike `ef70efac7e`,
-/// `foldresume.rs:1020,1071` NEVER trusts `Missing` blindly: it proves an unnamed Claude box empty with the one-key `"x"`
-/// probe (`host.rs:1120` `box_probe`) and refuses `Missing` outright on `draft_counts` (vendor-cli) panes.
+/// RED-FIRST TOOTH (review/api-continue-draft-1214-neon): `DraftState::Missing` on Orca (`reads_composer() == true`) is ambiguous — Orca emits `Missing` for an empty Claude composer AND for `!source_is_screen` (detached/unrendered), modal/permission dialogs, and any vendor CLI whose framed box is absent (`host.rs:3533-3559`).
 #[test]
 fn continue_waker_proves_missing_orca_composer_via_probe_and_refuses_hidden_or_vendor_missing() {
     static SEQ: AtomicU64 = AtomicU64::new(0);
-    let root = std::env::temp_dir().join(format!("gen5-probe-missing-{}-{}", std::process::id(), SEQ.fetch_add(1, Ordering::Relaxed)));
+    let root = std::env::temp_dir().join(format!("current-probe-missing-{}-{}", std::process::id(), SEQ.fetch_add(1, Ordering::Relaxed)));
     let _ = fs::remove_dir_all(&root);
     let global = root.join("_global");
     let state = global.join("front");

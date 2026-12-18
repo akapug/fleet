@@ -1,9 +1,3 @@
-//! BURN_TO_RESET: a per-login capacity mode (task/13677, owner 12-07 1:10am PT: "we really want to burn them as fast as we
-//! can without walling seats on them ... get their weekly's to 100% asap, so i can use their resets, at which point we can
-//! set a sustainable high burn pace for them"). It replaces the lead's hand loop of that night: every 20 minutes read
-//! `fleet creds`, lower a hot login's seats with `fleet capacity set`, put caps back at the window reset, wake the seats
-//! the wall stopped.
-//!
 //! `decide` is the whole policy and pure: one login's reading (5h used, minutes to its reset, week used, hours to its
 //! reset), its seats (share weight, running helpers, the door's cap now), how long the hub has read calm and what the last
 //! pass held; out come each seat's cap, the no-new-agents flag, the seats owed a wake row and the one owner notice. `judge`
@@ -11,19 +5,6 @@
 //! `capacity.burn_to_reset.logins`; the probe writes each cap through `fleet capacity set`'s door with the premise
 //! `burn-to-reset-<login>`. What a pass held lives in `capacity.burn_to_reset.state_file`. No login word, no act: the mode
 //! is off by default, and a word that ends leaves its seats' words removed by the next pass.
-//!
-//! The rules (each number a `capacity.burn_to_reset.*` setting):
-//! - a HOLD stops new agents (cap 0: the door refuses a spawn, running helpers finish): the week full (`week_full_pct`),
-//!   else the 5h window at `stop_5h_pct` (owner 1:27am PT: 80), else, once the owner's reset opened a new week, the week
-//!   ahead of its even pace to the natural reset by more than `pace_slack_pct`;
-//! - a hold's end restores the caps that stood when it began (never above the seat's share), and every seat of the login
-//!   is owed a wake row when the hold was the full week or a window that reached `wall_5h_pct`: a seat stopped by its
-//!   wall does not restart by itself (MEASURED 12-07: three seats hit the 5h window and sat idle past its reset);
-//! - out of a hold, a seat over its share is lowered at once, and one under it is raised by `raise_step` only while the
-//!   hub's load5 has read under `calm_load5` for `calm_s`;
-//! - a login's lanes are split over its seats by weight, largest remainder (`words::split`); a seat's `/w` is its share;
-//! - the full week sends one owner notice (the banked reset is his button); a week read `reset_drop_pct` under the full mark
-//!   after that notice is his reset, and the pace phase runs from there to the natural reset.
 
 use crate::capacity::{Inputs, Limit};
 use crate::clock::Clock;
@@ -582,7 +563,7 @@ pub(crate) fn lines(rec: &Value) -> Vec<String> {
 mod tests {
     use super::*;
 
-    const NOW: f64 = 1_796_636_000.0; // 2026-12-07T09:33:20Z
+    const NOW: f64 = 1_796_636_000.0;
 
     fn knobs() -> Knobs {
         let s = Settings::empty();
@@ -597,14 +578,13 @@ mod tests {
         d.caps.iter().map(|c| (c.seat.clone(), c.cap)).collect()
     }
 
-    // The shipped defaults are the owner's numbers (1:27am PT: stop at 80; the hub rule: steps of 2 under load5 16 for 10 min).
     #[test]
     fn the_shipped_knobs_are_the_owners_numbers() {
         let k = knobs();
         assert_eq!((k.stop_5h_pct, k.wall_5h_pct, k.week_full_pct, k.raise_step, k.calm_load5, k.calm_s), (80.0, 100.0, 100.0, 2, 16.0, 600.0));
     }
 
-    /// Tonight's readings (fleet creds, 12-07 ~09:30Z), as the table the lead ran by hand.
+    /// Tonight's readings, as the table the lead ran by hand.
     #[test]
     fn tonights_readings_hold_the_hot_login_and_raise_the_cool_one() {
         let k = knobs();

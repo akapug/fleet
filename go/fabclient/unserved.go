@@ -5,10 +5,6 @@ import (
 	"strings"
 )
 
-// SubmitFieldsClosed is the hello feature of a fabd that realizes or refuses the following asks by name
-// (rust fleetd-fab server.rs SUBMIT_FIELDS_CLOSED_FEATURE): it serves `control`, `cache_results`, `rerun_since`,
-// `state` and a `fab-step-plan` argv, or says it does not. gen3's fabd refused a field it did not take (UNKNOWN_FIELD);
-// gen5's keeps any field unread, so these go only to a fabd naming this.
 const SubmitFieldsClosed = "submit-fields-closed/1"
 
 // closedFields are the job.submit fields only a SubmitFieldsClosed fabd is sent, each with the flag that asks it.

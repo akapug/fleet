@@ -21,8 +21,8 @@ import (
 // request it read (the op and its top-level fields, the wire's flat shape).
 func chatFakeFleetd(t *testing.T, answer func(op string, fields map[string]any) proto.Response) (keyPath, sock string, seen func() []map[string]any) {
 	t.Helper()
-	// A short name of its own, not t.TempDir(): a unix socket path is bounded (108 bytes), and a job's temporary root plus a
-	// test's name overflowed it ("bind: invalid argument" in the push rung, 2026-12-01), as the sibling rigs know.
+	// A short name of its own, not t.TempDir(): a unix socket path is bounded (108 bytes), and a job's temporary root
+	// plus a test's name overflowed it, as the sibling rigs know.
 	dir, err := os.MkdirTemp("", "fwj-")
 	if err != nil {
 		t.Fatal(err)
@@ -82,10 +82,6 @@ func chatFakeFleetd(t *testing.T, answer func(op string, fields map[string]any) 
 	}
 }
 
-// A seat a harness started can arm a wait before anything wrote its chat roster row (a vendor-CLI seat runs no
-// SessionStart hook): fleetd answers no_roster (fleetd/chatread/ops.py wait_op). The wait then sends the join that
-// `fleet chat join` sends, ONCE, and arms again. THE JOIN IS THE KEY'S OWN: its fields come from the one builder both
-// verbs use (chatJoinFields), so the two cannot drift, and it names no seat: fleetd reads the identity from the key.
 func TestASeatsOwnWaitAnsweredNoRosterJoinsOnceWithTheJoinVerbsRequest(t *testing.T) {
 	t.Setenv("FLEET_CHAT_NAME", "seat-a")
 	t.Setenv("FLEET_AGENT_HARNESS", "vendor-cli")
@@ -176,11 +172,11 @@ func chatOps(seen []map[string]any) []string {
 	return ops
 }
 
-// THE MEASURED CASE (11-27: cursor and pi seats armed waits for days against a roster that never named them), end to end
-// through the client itself: a seat a harness started whose chat roster row nothing wrote arms `fleet chat wait`. fleetd
-// answers no_roster to the first ask; the wait sends one chat.join (the join verb's own request) and asks again; the second
-// ask rings and the wait ends with its row. `--seat` naming the key's own seat is the fleet's own spelling of a wait.
-// Before the cure the first refusal ended the wait with exit 2.
+// THE MEASURED CASE, end to end through the client itself: a seat a harness started whose chat roster row nothing
+// wrote arms `fleet chat wait`. fleetd answers no_roster to the first ask; the wait sends one chat.join (the join
+// verb's own request) and asks again; the second ask rings and the wait ends with its row. `--seat` naming the
+// key's own seat is the fleet's own spelling of a wait. Before the cure the first refusal ended the wait with exit
+// 2.
 func TestASeatWithNoRosterRowJoinsOnceAndRingsThroughTheClient(t *testing.T) {
 	t.Setenv("FLEET_CHAT_NAME", "seat-a")
 	t.Setenv("FLEET_AGENT_HARNESS", "vendor-cli")

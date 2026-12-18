@@ -1,7 +1,3 @@
-//! gen3's ack door (`fleetd/chatread/ack.py`): `render_ack`, `ack_many`, `by_number`, `_ack_room`,
-//! `_checked_evidence`, `_mine` (recut old-label aliases), `_tell_asker` (signed `ask-close` row),
-//! `row_answers` (landmeter tracking), delegate-marked session suppression, shadowtap dry-run
-//! capture, and relayed owner directive mutations (`rel-` ids).
 
 use crate::ackop_cache::{load_directive_acts, owner_matches, DirectiveActs};
 use crate::address;
@@ -32,7 +28,6 @@ const EVIDENCE: [(&str, &str); 3] = [("--reply", "reply"), ("--sha", "sha"), ("-
 const DIRECTIVE_EVIDENCE: [&str; 3] = ["sha", "task", "reply"];
 pub use fleetd_seats::foldswitch::{keeper_name, KEEPER_SUFFIX};
 
-/// One captured write from `ack` dry-run / shadowtap observation (`ack.py:121-126`, `shadowtap.py`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ShadowWrite {
     pub target: PathBuf,
@@ -123,12 +118,15 @@ pub fn recut_old_labels(global_dir: &Path, seat: &str) -> Vec<String> {
 }
 
 /// `ack._mine`: `seat` itself plus any recut old labels (`recut.old_labels`), read where the recut is written
-/// (`<fleet global>/.state/recuts`, `ChatStore::fleet_global`).
+/// (`<fleet global>/.state/recuts`, `ChatStore::fleet_global`), and every rename alias this seat owns.
 pub fn mine_names(store: &ChatStore, seat: &str) -> Vec<String> {
     let scf = canonical(seat).unwrap_or_default();
     let base = if scf.is_empty() { seat } else { &scf };
     let mut out: Vec<String> = (!scf.is_empty()).then_some(scf.clone()).into_iter().collect();
     for n in recut_old_labels(store.fleet_global(), base) {
+        if !n.is_empty() && !out.contains(&n) { out.push(n); }
+    }
+    for n in roster::seat_all_aliases(store, seat, crate::readop::now_epoch()) {
         if !n.is_empty() && !out.contains(&n) { out.push(n); }
     }
     out
@@ -149,8 +147,6 @@ fn shape_ok(field: &str, v: &str) -> bool {
     }
 }
 
-/// Evidence flags in CLI order (`ack.py _evidence_flags` keeps an insertion-ordered dict;
-/// gen3 335838c557): `Vec<(field, value)>`, never a sorted map.
 type EvidencePairs = Vec<(String, String)>;
 
 fn ev_get<'a>(ev: &'a [(String, String)], key: &str) -> Option<&'a str> {
@@ -206,7 +202,7 @@ struct Skip { tid: String, kind: &'static str, label: String, private_dm: bool }
 
 /// The record of the owner's own words (the rows an owner directive's id names), resolved as its writer resolves it
 /// (`fleetd_infra::ownerwords`) under `ChatStore::fleet_global`, never the front's state root.
-fn owner_record_path(store: &ChatStore, settings: &Settings) -> PathBuf {
+pub(crate) fn owner_record_path(store: &ChatStore, settings: &Settings) -> PathBuf {
     let raw = settings.foreign(fleetd_infra::ownerwords::RECORD_KEY);
     fleetd_infra::ownerwords::record_path(store.fleet_global(), raw.as_ref().and_then(Value::as_str), None)
 }
@@ -269,8 +265,6 @@ fn owner_directive_call(
     Some(render_relay_directive(&record, rest, evidence, seat, Some((matches, acts))))
 }
 
-/// `ack._render_relay_directive_ack`: authenticated close / reopen / slug on a `rel-...` directive, and on an owner directive
-/// (a row of the owner's record, gen3 `directives.close|reopen|rename` reached by `ownerwords.py`): the same sidecar line.
 fn render_relay_directive(
     record: &Path, rest: &[String], evidence: &[(String, String)], seat: &str,
     resolved: Option<(BTreeSet<String>, Arc<DirectiveActs>)>,
@@ -291,8 +285,6 @@ fn render_relay_directive(
     let closed = &acts.closed;
     let resolve_checked = || -> Result<String, String> {
         if kind == "owner" {
-            // gen3 _assert_relay_actor binds only a relayed directive to its recipient; an owner directive is closed by the
-            // authenticated seat that did the work, as ownerwords.py close --by did.
             if seat.trim().is_empty() {
                 return Err(format!("owner directive {tid} requires an authenticated seat command: fleet chat ack {tid} done --sha S|--task T|--reply R (or reopen | slug WORD)"));
             }
@@ -366,8 +358,7 @@ fn render_relay_directive(
     }
 }
 
-/// `ack.py _tell_asker`: post one keyed, signed `ask-close` machine row telling the asker their
-/// ask was closed with `words`. Returns `None` on success, or the gen3 warning sentence on failure.
+/// `ack.py _tell_asker`: post one keyed, signed `ask-close` machine row telling the asker their ask was closed with `words`.
 fn tell_asker(store: &ChatStore, seat: &str, room: &str, ask: &Row, words: &str, wake: Option<&WakePlane>) -> Option<String> {
     let (aid, asker) = (row_id(ask), rstr_or(ask, "from", ""));
     let text = format!("{} closed your ask {aid}: {words}", seat_label(seat));
@@ -415,16 +406,21 @@ fn tell_asker(store: &ChatStore, seat: &str, room: &str, ask: &Row, words: &str,
 pub fn row_answers(store: &ChatStore, ids: &[String], seat: &str, room: Option<&str>) -> (Vec<RowAnswer>, Option<String>) {
     let want: BTreeSet<&str> = ids.iter().map(String::as_str).filter(|s| !s.is_empty()).collect();
     if want.is_empty() { return (Vec::new(), None); }
-    let scf = canonical(seat).unwrap_or_else(|| seat.to_string());
+    let aliases = roster::seat_all_aliases(store, seat, crate::readop::now_epoch());
     let mut lanes: Vec<String> = room.filter(|r| !r.is_empty()).map(str::to_string).into_iter().collect();
-    if let Ok(dm_target) = store.resolve_dm_target(&dm_room(&scf)) {
-        if !lanes.contains(&dm_target) { lanes.push(dm_target); }
+    for alias in &aliases {
+        if let Ok(dm_target) = store.resolve_dm_target(&dm_room(alias)) {
+            if !lanes.contains(&dm_target) { lanes.push(dm_target); }
+        }
     }
     let (mut out, mut faults) = (Vec::new(), Vec::new());
     for lane in lanes {
         let (acts, fault) = ack_acts(store, &lane);
         if let Some(f) = fault { faults.push(format!("{lane}: {f}")); }
-        for a in acts.into_iter().filter(|a| recipient_matches(&scf, rstr_or(a, "from", ""))) {
+        for a in acts.into_iter().filter(|a| {
+            let from = rstr_or(a, "from", "");
+            aliases.iter().any(|n| recipient_matches(n, from))
+        }) {
             let task = a.get("evidence").and_then(Value::as_object).and_then(|e| rstr(e, "task"))
                 .filter(|t| !t.is_empty()).map(|t| format!("task/{}", t.rsplit('/').next().unwrap_or(t)));
             let (state, ts) = (rstr(&a, "ackstate").map(str::to_string), rstr(&a, "ts").map(str::to_string));
@@ -583,9 +579,22 @@ impl Acker<'_> {
         let mut note = note.map(str::trim).filter(|n| !n.is_empty()).map(str::to_string);
         let (scf, mine) = (canonical(seat).unwrap_or_default(), mine_names(self.store, seat));
         let (known, rfailed) = roster::roster_checked(self.store);
-        let keys: BTreeMap<String, String> = known.keys().filter_map(|k| canonical(k).map(|c| (c, k.clone()))).collect();
+        let now = crate::readop::now_epoch();
+        let mut keys: BTreeMap<String, String> = known.keys().filter_map(|k| canonical(k).map(|c| (c, k.clone()))).collect();
+        for k in known.keys() {
+            for old in roster::alias_names(k, &known, now) {
+                if let Some(c) = canonical(&old) {
+                    keys.entry(c).or_insert(old);
+                }
+            }
+        }
         let (mut rooms, mut skipped): (Vec<(String, Vec<Row>)>, Vec<Skip>) = (Vec::new(), Vec::new());
         let aliases = roster::aliases_for(self.store, seat);
+        for alias in &aliases {
+            if let Some(c) = canonical(alias) {
+                keys.entry(c).or_insert_with(|| alias.clone());
+            }
+        }
         let my_lanes: BTreeSet<String> = aliases.iter().map(|n| dm_room(n)).collect();
         for got in crate::locate::locate_rows(self.store, tids, "ack") {
             let (rid, room) = got?;
@@ -677,7 +686,8 @@ impl Acker<'_> {
             );
             let mut latest: BTreeMap<String, Row> = BTreeMap::new();
             for x in legacy_acks.iter().chain(acts.iter()) {
-                if recipient_matches(rstr_or(x, "from", ""), &scf) {
+                let from = rstr_or(x, "from", "");
+                if mine.iter().any(|n| recipient_matches(from, n)) {
                     for a in ack_ids(x) { latest.insert(a, x.clone()); }
                 }
             }
@@ -752,7 +762,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn ack_words_read_as_gen3s() {
+    fn ack_words_read_as_priors() {
         assert_eq!(number("[3]"), Some("3".into()));
         assert_eq!(number("12"), Some("12".into()));
         assert_eq!(number("aaaaaaaa"), None);

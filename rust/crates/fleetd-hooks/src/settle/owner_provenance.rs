@@ -1,6 +1,4 @@
 //! Session-bound owner-prompt classification for the transcript backfill.
-//! Extracted from 2d863effd's strict Ledgers reader so the timer reuses the same provenance rules.
-//! This module does not write estate state.
 
 use std::cell::{Cell, OnceCell};
 use std::collections::{BTreeMap, BTreeSet};
@@ -22,7 +20,6 @@ use super::{py_str, truthy};
 type Object = Map<String, Value>;
 type Settings = BTreeMap<String, Value>;
 
-/// gen3 punt.py `OWNER`, `MACHINE`, `UNKNOWN`: whose a written prompt record is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Provenance {
     Owner,
@@ -33,7 +30,7 @@ enum Provenance {
 /// promptshape.py `OWNER_PROMPT_SOURCES`: the promptSource stamps of the owner's own pane keys. The one list every owner
 /// reader (the record's writers, the power-compact carry, the turn door) reads.
 pub(crate) const OWNER_PROMPT_SOURCES: &[&str] = &["typed", "queued", "suggestion_accepted"];
-/// promptshape.py `MACHINE_OPENERS`: the one list (the carry's and the prompt-time writer's copies are gone, 12-12).
+/// promptshape.py `MACHINE_OPENERS`: the one list.
 pub(crate) const MACHINE_OPENERS: &[&str] = &[
     "<task-notification>",
     "<agent-message",
@@ -45,7 +42,6 @@ pub(crate) const MACHINE_OPENERS: &[&str] = &[
     "This session is being continued",
     "<artifact-content-authored-by-others",
 ];
-/// seat_reading.py:11 `_upkeep_prompt`'s wires, each without its closing dot.
 const UPKEEP_WIRES: &[&str] = &[
     "Run `fleet seat boot-brief` and follow it",
     "Run `fleet seat boot-brief --rearm` and follow it",
@@ -93,10 +89,6 @@ pub(crate) fn poster_mark(s: &str) -> bool {
     lstrip(s).starts_with("[from ") || lstrip(s).starts_with("[ghost tip]")
 }
 
-/// seat_reading.py:11 `_upkeep_prompt`: a boot-brief or resume wire, the relaunch prompt, a resume-turn show, a start's
-/// first turn (`first_turn`), or the boot watch's concise typed line (`boot_line_wire`); a leading `[from <seat>]` mark
-/// (harnesstext `unlabeled`, `^\s*\[from [^\]]+\]\s*`) is stripped first. The one reader of fleet's upkeep text: the
-/// owner-words record (both its writers, through `Ledgers`) and the power-compact carry (`powercompact::owners`) call it.
 pub(crate) fn upkeep_prompt(s: &str, settings: &Settings) -> bool {
     let mut t = lstrip(s);
     if let Some(rest) = t.strip_prefix("[from ") {
@@ -107,10 +99,6 @@ pub(crate) fn upkeep_prompt(s: &str, settings: &Settings) -> bool {
     UPKEEP_WIRES.iter().any(|w| t.starts_with(w)) || first_turn(t, settings) || boot_line_wire(t)
 }
 
-/// The boot watch's concise typed line (panewake_watches `boot_line`: `{seat}: run \`fleet seat boot-brief --rearm\`.`),
-/// which argv cannot carry and the boot pass types into a fresh pane (task/13891). Recognised by the SAME template the
-/// typer composes — `boot_line` with its seat placeholder matched as one run of non-space characters — so the wire can
-/// never drift from what the typer actually sends. The seat is one word, never empty (a bare `: run ...` is not it).
 fn boot_line_wire(t: &str) -> bool {
     let template = folded(&fleetd_seats::panewake_watches::boot_line("{seat}"));
     let Some((head, tail)) = template.split_once("{seat}") else { return false };
@@ -129,13 +117,7 @@ enum Lead<'a> {
     Seat,
 }
 
-/// Do these words open with a start's first turn as fleetd-seats composes it (`fleet_wake.first_turn_line` or
-/// `fleet_wake.spawn_first_turn_line`, else the default fleetd_seats::duty::FIRST_TURN_LINES names; duty.rs
-/// `first_turn_of` folds its whitespace)? Only the template's lead is compared: its words up to the first placeholder
-/// other than `{seat}`, a `{seat}` matching one run of non-space characters. 12-12 (meta 15273da4): a relaunch's first
-/// turn rides claude's argv stamped as typed by a human, with no poster mark and no resume-turn digest, so 152 of them
-/// were recorded as the owner's words and listed as his directives; gen3's resume typed a `[from fleet] Run fleet seat
-/// resume-turn` wire the readers knew. The words are his whenever the lead is not where they start.
+/// Do these words open with a start's first turn as fleetd-seats composes it (`fleet_wake.first_turn_line` or `fleet_wake.spawn_first_turn_line`, else the default fleetd_seats::duty::FIRST_TURN_LINES names; duty.rs `first_turn_of` folds its whitespace)?
 fn first_turn(words: &str, settings: &Settings) -> bool {
     let words = folded(words);
     fleetd_seats::duty::FIRST_TURN_LINES.iter().any(|(key, default)| {
@@ -196,7 +178,7 @@ fn lead_matches(template: &str, words: &str) -> bool {
 }
 
 /// promptshape.py `prompt_words`: a non-empty string, or the text blocks joined when every block is text or a pasted image.
-fn prompt_words(content: Option<&Value>) -> Option<String> {
+pub(crate) fn prompt_words(content: Option<&Value>) -> Option<String> {
     let words = match content? {
         Value::String(s) => s.clone(),
         Value::Array(blocks) => {
@@ -248,8 +230,6 @@ pub(crate) fn injected_prompt(d: &Object) -> bool {
     }
 }
 
-/// What the prompt a `UserPromptSubmit` carries is, by its own written record (gen3 punt.py `owner_hook_prompt` and
-/// _whisper.py `_pending_provenance`): the one hook-time reader the owner-ask lane and the posture lane share.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum HookPrompt {
     /// The record whose promptId is this hook's holds these exact words, and it is the owner's.
@@ -302,10 +282,9 @@ pub(crate) fn hook_prompt(hook: &Object, prompt_text: &str, global: &Path, setti
                 return HookPrompt::Unwritten;
             };
             let (raw, truncated) = (tail.as_slice(), tail.truncated);
-            // Only whole lines are read: a window cut mid-line at its start (the tail) or its end (a record still being written)
-            // drops that line. The whole lines are searched as text (core's substring search), never a byte-window compare per
-            // offset: an 8 MiB tail with no record yet is the common case at hook time (12-08 measured 26.7 ms p50 per typed
-            // prompt with the per-offset compare).
+            // Only whole lines are read: a window cut mid-line at its start (the tail) or its end (a record still being
+            // written) drops that line. The whole lines are searched as text (core's substring search), never a byte-window
+            // compare per offset: an 8 MiB tail with no record yet is the common case at hook time.
             let begin = if truncated { raw.iter().position(|&b| b == b'\n').map_or(raw.len(), |p| p + 1) } else { 0 };
             let end = if raw.ends_with(b"\n") { raw.len() } else { raw.iter().rposition(|&b| b == b'\n').map_or(begin, |p| p + 1).max(begin) };
             let Ok(lines) = std::str::from_utf8(&raw[begin..end]) else { return HookPrompt::Unwritten };
@@ -347,6 +326,112 @@ pub(crate) fn hook_prompt(hook: &Object, prompt_text: &str, global: &Path, setti
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum StopTurnProvenance {
+    Owner,
+    Machine,
+    Unknown,
+}
+
+fn is_turn_opening_record(d: &Object, session: &str) -> bool {
+    if d.get("type").and_then(Value::as_str) != Some("user")
+        || d.get("sessionId").and_then(Value::as_str) != Some(session)
+        || d.get("isSidechain").is_some_and(truthy)
+        || d.get("isMeta").is_some_and(truthy)
+        || d.get("isCompactSummary").is_some_and(truthy)
+        || d.contains_key("toolUseResult")
+    {
+        return false;
+    }
+    let Some(msg) = d.get("message").and_then(Value::as_object) else {
+        return false;
+    };
+    if msg.get("role").and_then(Value::as_str) != Some("user") {
+        return false;
+    }
+    if let Some(Value::Array(blocks)) = msg.get("content") {
+        if !blocks.is_empty()
+            && blocks.iter().all(|b| b.get("type").and_then(Value::as_str) == Some("tool_result"))
+        {
+            return false;
+        }
+    }
+    true
+}
+
+/// Determine whether the turn closing at `Stop` is owner-present or machine-opened.
+/// When `admit_midturn` is true (`away.midturn_owner_present`), a proven owner `queued_command`
+/// attachment delivered inside the turn upgrades a machine-opened turn to `Owner`.
+pub(crate) fn stop_turn_provenance(
+    hook: &Object,
+    global: &Path,
+    settings: &Settings,
+    admit_midturn: bool,
+) -> StopTurnProvenance {
+    let field = |k: &str| hook.get(k).and_then(Value::as_str);
+    let Some(session) = field("session_id").filter(|s| !s.is_empty()) else {
+        return StopTurnProvenance::Unknown;
+    };
+    let Some(path) = field("transcript_path").filter(|p| !p.is_empty()) else {
+        return StopTurnProvenance::Unknown;
+    };
+    let limit = settings
+        .get("punt.prompt_tail_bytes")
+        .or_else(|| crate::facts::catalog_default("punt.prompt_tail_bytes"))
+        .and_then(|v| v.as_i64().or_else(|| v.as_f64().filter(|f| f.is_finite()).map(|f| f.trunc() as i64)))
+        .unwrap_or(8 << 20);
+    if limit <= 0 {
+        return StopTurnProvenance::Unknown;
+    }
+    let Ok(tail) = crate::transcript_tail::read_tail(Path::new(path), limit as u64, settings) else {
+        return StopTurnProvenance::Unknown;
+    };
+    let (raw, truncated) = (tail.as_slice(), tail.truncated);
+    let begin = if truncated {
+        raw.iter().position(|&b| b == b'\n').map_or(raw.len(), |p| p + 1)
+    } else {
+        0
+    };
+    let end = if raw.ends_with(b"\n") {
+        raw.len()
+    } else {
+        raw.iter().rposition(|&b| b == b'\n').map_or(begin, |p| p + 1).max(begin)
+    };
+    let Ok(lines_str) = std::str::from_utf8(&raw[begin..end]) else {
+        return StopTurnProvenance::Unknown;
+    };
+    let mut records: Vec<Object> = Vec::new();
+    for line in lines_str.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if let Ok(Value::Object(obj)) = serde_json::from_str::<Value>(trimmed) {
+            records.push(obj);
+        }
+    }
+    let Some(open_idx) = records.iter().rposition(|d| is_turn_opening_record(d, session)) else {
+        return StopTurnProvenance::Unknown;
+    };
+    let ledgers = Ledgers::new(global, settings);
+    match ledgers.provenance(Some(&records[open_idx])) {
+        Provenance::Owner => StopTurnProvenance::Owner,
+        Provenance::Unknown => StopTurnProvenance::Unknown,
+        Provenance::Machine => {
+            if admit_midturn {
+                for rec in &records[open_idx + 1..] {
+                    if rec.get("sessionId").and_then(Value::as_str) == Some(session)
+                        && ledgers.delivered_owner(rec).is_some()
+                    {
+                        return StopTurnProvenance::Owner;
+                    }
+                }
+            }
+            StopTurnProvenance::Machine
+        }
+    }
+}
+
 /// The send records fleet's typing leaves under `<global>/.state`, read strictly: a record that does not read proves
 /// nothing, so the words it might explain are UNKNOWN.
 pub(crate) struct Ledgers<'a> {
@@ -363,7 +448,6 @@ pub(crate) struct Ledgers<'a> {
     unconfirmed: Cell<bool>,
 }
 
-/// Validated compact projection of one gen 1 relay record (`relaytexts.json`).
 struct RelayRecord {
     to: Option<String>,
     digest: Option<String>,
@@ -371,7 +455,6 @@ struct RelayRecord {
     unextractable: bool,
 }
 
-/// gen 1's relay records and the prune horizons, {recipient: newest pruned send's at}.
 type Relays = (Vec<RelayRecord>, Vec<(String, f64)>);
 /// One pane send (panetyped.py `Ledger`): its at, its recipient, its digest (none when its text did not read), and its
 /// length in characters (none on a row that names none).
@@ -488,7 +571,6 @@ fn lru_put4<A, B, C>(vec: &mut Vec<(PathBuf, A, B, C)>, path: PathBuf, a: A, b: 
     vec.push((path, a, b, c));
 }
 
-/// gen3 `pk.read_json(path, {}, strict=True)`: a missing file is none, anything else that does not read whole is an error.
 fn read_strict(path: &Path) -> Result<Option<PyJson>, ()> {
     match read_regular(path) {
         Ok(bytes) => String::from_utf8(bytes).ok().and_then(|t| pyjson::loads_strict(&t)).map(Some).ok_or(()),
@@ -711,8 +793,6 @@ impl<'a> Ledgers<'a> {
             .ok_or(())
     }
 
-    /// resumeturn.py:164 `_typed_injection_digests`: every original typed injection's digest, each validated (text, generation,
-    /// digest == sha256(text)), a current injection held to its original's identity.
     fn typed_injections(&self) -> Result<&BTreeSet<String>, ()> {
         self.injections.get_or_init(|| self.read_injections()).as_deref().map_err(|_| ())
     }
@@ -767,7 +847,6 @@ impl<'a> Ledgers<'a> {
         Ok(parsed)
     }
 
-    /// resumeturn.py:254 `_relay_census_read`: gen 1's relay records and the prune horizons, each record complete.
     fn relays(&self) -> Result<&Relays, ()> {
         self.relays.get_or_init(|| self.read_relays()).as_deref().map_err(|_| ())
     }
@@ -937,9 +1016,6 @@ impl<'a> Ledgers<'a> {
         Ok(parsed)
     }
 
-    /// resumeturn.py:208 `_recipient_map`: {seat name, pane handle, identity or session: that seat's session} over every seat's
-    /// register.json under `<global>/seats` (a family's own, and each seat dir's beneath it). A register that does not read
-    /// names nobody.
     fn recipients(&self) -> &BTreeMap<String, String> {
         self.recipients.get_or_init(|| {
             let mut out = BTreeMap::new();
@@ -971,17 +1047,22 @@ impl<'a> Ledgers<'a> {
         })
     }
 
-    /// resumeturn.py:236 `_relay_applies`: can a send to `to` have typed `session`'s prompt? A recipient absent or one no
-    /// register resolves applies to every session (the direction where a machine text never reads as the owner's); one that
-    /// resolves to another session does not.
     fn applies(&self, to: Option<&str>, session: Option<&str>) -> bool {
         let (Some(session), Some(to)) = (session.filter(|s| !s.is_empty()), to.filter(|t| !t.is_empty())) else { return true };
         let known = self.recipients();
         to == session || known.get(to).map(String::as_str) == Some(session) || !known.contains_key(to)
     }
 
-    /// punt.py:11 `_fleet_typed`: Some(true) fleet typed these words into `session`, None UNKNOWN (no words, or a record that
-    /// does not read, or a send whose text did not read in their window), Some(false) nothing fleet sent explains them.
+    /// `_fleet_typed` over one line read off a vendor surface that keeps no owner provenance stamp (OpenCode's session
+    /// context): Some(true) fleet typed it (an upkeep opener, a panetyped send, a typed injection or a relay),
+    /// Some(false) nothing fleet sent explains it, None UNKNOWN (a record that does not read). The caller treats
+    /// None as fleet's (fail closed): unproven words are never promoted to his.
+    pub(crate) fn fleet_typed_words(&self, text: &str, at: Option<&str>, session: Option<&str>) -> Option<bool> {
+        let content = Value::String(text.to_string());
+        let ts = at.map(|t| Value::String(t.to_string()));
+        self.fleet_typed(Some(&content), ts.as_ref(), session)
+    }
+
     fn fleet_typed(&self, content: Option<&Value>, ts: Option<&Value>, session: Option<&str>) -> Option<bool> {
         let words = prompt_words(content)?;
         if poster_mark(&words) || upkeep_prompt(&words, self.settings) {
@@ -999,7 +1080,6 @@ impl<'a> Ledgers<'a> {
             (Some(ts), Some(at)) => at - 1.0 <= ts && ts <= at + span,
             (Some(_), None) => false,
         };
-        // resumeturn.py:308 `is_relay_text`.
         let relayed = records.iter().filter(|r| !r.unextractable).any(|r| {
             r.digest.as_deref().is_some_and(|d| digests.iter().any(|x| x == d))
                 && self.applies(r.to.as_deref(), session)
@@ -1023,7 +1103,6 @@ impl<'a> Ledgers<'a> {
         if epoch.is_some() && sends.iter().any(|(at, to, d, _)| d.is_none() && near(Some(*at), blind) && reaches(to)) {
             return None;
         }
-        // resumeturn.py:331 `relay_tombstone_at`: a pruned pool's horizon, or a send whose text did not read, in the window.
         let Some(ts) = epoch else { return Some(false) };
         let tomb = horizons.iter().any(|(to, at)| ts <= at + relay_window && self.applies(Some(to), session))
             || records.iter().any(|r| {
@@ -1035,12 +1114,6 @@ impl<'a> Ledgers<'a> {
         (!tomb).then_some(false)
     }
 
-    /// HIS WORDS AFTER A LINE FLEET TYPED (12-12 18:04:31Z): a beacon reach line sat unsent in cred-steward-seat-next's input box,
-    /// and the owner wrote "------ this was stuck in your input box, the system never pressed enter?" after it and pressed
-    /// Enter; the prompt opened with `[from beacons]`, so the whole of it read as fleet's and his words were never recorded.
-    /// The words after the typed line, when `words` opens with a pane send fleet made into this session in its window (the
-    /// send's first `chars` characters, whose folded digest is the send's) and more follows it; the longest such line wins.
-    /// None when nothing fleet typed opens the words, or nothing but white space follows it.
     fn after_typed(&self, words: &str, ts: Option<&Value>, session: Option<&str>) -> Option<String> {
         let window = self.window(K_TYPED_WINDOW).ok()?;
         let epoch = ts.and_then(Value::as_str).and_then(UtcTimestamp::parse_iso_utc).map(UtcTimestamp::as_unix_f64);
@@ -1069,9 +1142,6 @@ impl<'a> Ledgers<'a> {
         (self.provenance(Some(&shaped)) == Provenance::Owner).then_some(shaped)
     }
 
-    /// punt.py:79 `_human_user_record`: every field the owner readers require, and nothing fleet typed.
-    /// `pub(crate)` for the turn door's provenance classifier (settle/turn_door.rs), which stands on
-    /// the same field gate gen3's `punt._human_user_record` is.
     pub(crate) fn human_user_record(&self, d: &Object) -> bool {
         let flags = ["isSidechain", "isMeta", "isCompactSummary", "isSynthetic"];
         let msg = d.get("message").and_then(Value::as_object);
@@ -1114,8 +1184,6 @@ impl<'a> Ledgers<'a> {
         self.provenance(Some(record)) == Provenance::Owner
     }
 
-    /// punt.py:493 `_delivered_owner`: the delivery id of a harness mid-turn delivery (a queued_command attachment) of the
-    /// owner's own words, decided by the same classifier over the attachment's stamps mapped onto a prompt record's.
     fn delivered_owner(&self, d: &Object) -> Option<String> {
         let session = d.get("sessionId").cloned().unwrap_or(Value::Null);
         let stamped = ["agentId", "agent_id", "isMeta", "isSynthetic", "isCompactSummary"].iter().any(|k| d.get(*k).is_some_and(truthy));
@@ -1142,9 +1210,6 @@ impl<'a> Ledgers<'a> {
         (self.provenance(Some(&shaped)) == Provenance::Owner).then(|| ident.to_owned())
     }
 
-    /// ownerwords.py:803 `owner_row`: the record row of a transcript record that is the owner's own words, else None: a prompt
-    /// record `record_provenance` reads OWNER, or a message he typed while a turn ran (`_delivered_owner`). A row read from a
-    /// transcript says `seat: null`.
     pub(crate) fn backfill_row(&self, record: &Value) -> Result<Option<Object>, ()> {
         self.unconfirmed.set(false);
         let row = self.owner_row(record);
@@ -1220,10 +1285,6 @@ fn row_of(record: &Object, seat: Option<&str>, settings: &Settings) -> Option<Ob
     Some(row)
 }
 
-/// ownerwords.py:590 `speaker_fields` over `speakers` (:549): each speaker segment's tag and how it was named, from the
-/// `prompt.speakers` table (`tag|name|pronouns|style`). A `{tag}` first or after white space opens a segment; the words
-/// before the first tag are `prompt.default_speaker`'s ("default"); a tag inside a paste names nobody; fleet's own nudge is
-/// `injection`. Nothing when the table is empty.
 fn speaker_fields(words: &str, settings: &Settings) -> Object {
     let table: BTreeSet<String> = settings
         .get("prompt.speakers")
@@ -1327,9 +1388,7 @@ mod first_turn_tests {
         }
         assert!(!upkeep_prompt("restart the seat after a restart of your process", &none));
         assert!(!upkeep_prompt("You are starting fresh as seat ", &none), "a seat name is one word, never empty");
-        // task/13891: the boot watch's concise typed line (panewake_watches `boot_line`) is fleet's, never the owner's.
-        // It is `{seat}: run \`fleet seat boot-brief --rearm\`.` — absent from UPKEEP_WIRES, so it used to record as his words.
-        let boot = fleetd_seats::panewake_watches::boot_line("fleet-rebuild-qwen-2");
+        let boot = fleetd_seats::panewake_watches::boot_line("fleet-main-qwen-2");
         assert!(upkeep_prompt(&boot, &none), "the boot watch's typed line is fleet's: {boot}");
         assert!(upkeep_prompt(&format!("[from fleet] {boot}"), &none), "a poster label before it");
         assert!(!upkeep_prompt(&format!("he wrote: {boot}"), &none), "quoted inside his words");

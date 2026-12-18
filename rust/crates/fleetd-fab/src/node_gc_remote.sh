@@ -3,7 +3,8 @@ DAYS="${1:-7}"
 FILL_CAP="${2:-85}"
 H=${FAB_HOT_BASE:-$R/hot}; [ -e "$H" ] || H=$R
 L="$HOME/fab/logs"
-mkdir -p "$R" "$L" "$R/out" 2>/dev/null || { echo "gc: 1 reap(s) FAILED: node root unreadable"; exit 1; }
+OUTD="$HOME/fab/out"
+mkdir -p "$R" "$L" "$OUTD" 2>/dev/null || { echo "gc: 1 reap(s) FAILED: node root unreadable"; exit 1; }
 exec 9>"$R/.gc.lock" || { echo "gc: 1 reap(s) FAILED: cannot open gc lock"; exit 1; }
 flock -n 9 || { echo "gc: busy: another gc pass is running"; exit 75; }
 FREED_ALL=0
@@ -18,6 +19,10 @@ ME_G=$(id -g 2>/dev/null)
 claim_dir() {
   local QN="$R/gc-quarantine" QR MOUNT ROOT_MOUNT
   case "$DI" in *[0-9]:[0-9]*) ;; *) LEFT="no dev:inode was read for it when judged"; return 1;; esac
+  if [ "$C" = out ]; then
+    out_root_ok || { LEFT="$OUT_WHY"; return 1; }
+    out_key_ok "$B" || { LEFT="not a valid job key"; return 1; }
+  fi
   [ -n "$ME_U" ] && [ -d "$D" ] && [ ! -L "$D" ] || { LEFT="judged path is no longer a plain directory"; return 1; }
   MOUNT=$(stat -c '%d %m' -- "${D%/*}" 2>/dev/null) && ROOT_MOUNT=$(stat -c '%d %m' -- "$R" 2>/dev/null) || {
     LEFT="cannot read the candidate's mount"; return 1;
@@ -72,12 +77,26 @@ claimed_eligible() {
     LEFT="the entry at the judged name is not the judged dir (dev:inode $DI)"; return 1
   fi
   MT=$(stat -c '%Y' -- "$Q" 2>/dev/null) || { LEFT="the claimed directory age did not read"; return 1; }
-  if ! [ "$MT" -lt "$CUTOFF" ] || [ -e "$D" ] || [ -L "$D" ] || [ -e "$Q/.fab-keep" ] || [ -L "$Q/.fab-keep" ] ||
-    { [ "$C" = out ] && { [ -e "$Q/.fab-gate-authority" ] || [ -L "$Q/.fab-gate-authority" ]; }; } ||
+  if ! [ "$MT" -lt "$(class_cutoff "$C")" ] || [ -e "$D" ] || [ -L "$D" ] || [ -e "$Q/.fab-keep" ] || [ -L "$Q/.fab-keep" ] ||
+    { [ "$C" = out ] && { [ -e "$Q/.fab-gate-authority" ] || [ -L "$Q/.fab-gate-authority" ] || socket_retained "$B"; }; } ||
     { [ "$C" = hot ] && { [ -e "$R/claims/$B" ] || [ -L "$R/claims/$B" ] || socket_retained "$B" "$Q"; }; } ||
     { [ -e "$L/$B.spec" ] && [ ! -e "$L/$B.exit" ]; }; then
     LEFT="the claimed directory is no longer eligible"; return 1
   fi
+}
+
+# A dead dir the login owns whole can still refuse rm -rf: a directory it made read-only (a release tree is sealed so on
+# purpose) or unreadable. Give each such directory the login owns u+rwx, before find reads into it, inside the claimed
+# dir only: find follows no link and stays on the dir's mount. A dir holding another uid's entries is the Docker
+# reclaim's. UNLOCKED counts the directories changed.
+unlock_owned() {
+  local N
+  [ -z "$(find "$Q" ! -user "$ME_U" -print -quit 2>/dev/null)" ] || return 1
+  N=$(find "$Q" -xdev -type d -user "$ME_U" ! -perm -u=rwx -exec chmod u+rwx -- {} \; -printf . 2>/dev/null)
+  [ -n "$N" ] || return 1
+  claimed_eligible || return 1
+  rm -rf -- "$Q" 2>/dev/null || { LEFT="still not removable after making ${#N} read-only directories writable"; return 1; }
+  UNLOCKED=${#N}
 }
 
 reclaim_claimed() {
@@ -92,18 +111,21 @@ reclaim_claimed() {
   elif ! docker run --rm --pull never --network none --mount "type=bind,src=$Q,dst=/x" "$RIMG" chown -R -h -P "$ME_U:$ME_G" /x >/dev/null 2>&1; then
     LEFT="docker reclaim through $RIMG failed"
   elif ! claimed_eligible; then return 1
-  elif ! rm -rf -- "$Q" 2>/dev/null; then LEFT="still not removable after the docker reclaim through $RIMG"
+  elif ! rm -rf -- "$Q" 2>/dev/null && ! unlock_owned; then LEFT="still not removable after the docker reclaim through $RIMG"
   else return 0
   fi
   return 1
 }
 
 reap_dir() {
-  local C=$1 D=$2 DI=$3 B=${2##*/} SZ WHY LEFT="" Q="" QROOT_ID="" CLAIMED=0 LOCAL_ONLY=0 DONE=0
+  local C=$1 D=$2 DI=$3 B=${2##*/} SZ WHY LEFT="" Q="" QROOT_ID="" CLAIMED=0 LOCAL_ONLY=0 DONE=0 UNLOCKED=0
   if claim_dir && claimed_eligible; then
     SZ=$(du -sb -- "$Q" 2>/dev/null | awk '{print $1}')
     if claimed_eligible; then
       if rm -rf -- "$Q" 2>/dev/null; then DONE=1
+      elif claimed_eligible && unlock_owned; then
+        echo "class $C: removed $B after making $UNLOCKED read-only directories writable (in quarantine, links not followed)"
+        DONE=1
       elif claimed_eligible && reclaim_claimed; then
         echo "class $C: reclaimed $B through docker ($RIMG chown -R -h -P $ME_U:$ME_G in quarantine, network none)"
         DONE=1
@@ -134,6 +156,8 @@ reap_dir() {
 }
 NOW=$(date +%s 2>/dev/null || echo 0)
 CUTOFF=$((NOW - DAYS * 86400))
+OUT_CUTOFF=$((NOW - (DAYS + 1) * 86400))
+class_cutoff(){ if [ "$1" = out ]; then echo "$OUT_CUTOFF"; else echo "$CUTOFF"; fi; }
 DGC="${12:-0}"; DGRACE="${13:-900}"
 case "$DGRACE" in ''|*[!0-9]*) DGRACE=900;; esac
 if [ -d "$L" ]; then
@@ -169,16 +193,32 @@ if [ -d "$L" ]; then
     fi
   done
 fi
-if [ -d "$R/out" ]; then
-  for D in "$R/out/"*; do
+# The out root is reaped only while it is a real directory that resolves inside the node root, and an entry only under a
+# valid job key (fleetd_fab::path_segment), as node_gc_classes::worker_inventory reads them; claim_dir rechecks the root
+# just before its rename. Anything else is held, and a root that fails is a failed step.
+out_root_ok(){ local RR OR
+  [ -d "$OUTD" ] && [ ! -L "$OUTD" ] || { OUT_WHY="out root $OUTD is not a real directory"; return 1; }
+  RR=$(realpath -e -- "$R" 2>/dev/null) && OR=$(realpath -e -- "$OUTD" 2>/dev/null) || { OUT_WHY="out root $OUTD does not resolve"; return 1; }
+  case "$OR/" in "$RR/"?*) return 0;; esac
+  OUT_WHY="out root $OUTD resolves to $OR, outside the node root $RR"; return 1
+}
+out_key_ok(){ case "$1" in ''|.|*..*|*/*|*\\*) return 1;; esac; }
+OUT_WHY=
+if { [ -e "$OUTD" ] || [ -L "$OUTD" ]; } && ! out_root_ok; then
+  echo "class out: left every entry ($OUT_WHY)"
+  FAIL=$((FAIL + 1)); [ -n "$FAIL_WHY" ] || FAIL_WHY="out: $OUT_WHY"
+elif [ -d "$OUTD" ]; then
+  for D in "$OUTD/"*; do
     [ -e "$D" ] || continue
     [ -L "$D" ] && continue
+    BASE=${D##*/}
+    out_key_ok "$BASE" || continue
     [ -e "$D/.fab-gate-authority" ] && continue
     [ -e "$D/.fab-keep" ] && continue
-    BASE=${D##*/}
+    socket_retained "$BASE" && continue
     [ -e "$L/$BASE.spec" ] && [ ! -e "$L/$BASE.exit" ] && continue
     ST=$(stat -c '%Y %d:%i' -- "$D" 2>/dev/null || echo "$NOW -"); MT=${ST%% *}
-    [ "$MT" -lt "$CUTOFF" ] && reap_dir out "$D" "${ST#* }"
+    [ "$MT" -lt "$OUT_CUTOFF" ] && reap_dir out "$D" "${ST#* }"
   done
 fi
 if [ -d "$H/jobs" ]; then
@@ -194,19 +234,6 @@ if [ -d "$H/jobs" ]; then
     [ "$MT" -lt "$CUTOFF" ] && reap_dir hot "$D" "${ST#* }"
   done
 fi
-# Warm targets, derived caches and fill (gen3 GC_SH, fleet-rebuild fabd/executors.py:1745-1760 SLOT_SH, 2193-2302 the
-# trim rooms and the target cap, 2303-2316 the cache cap, 2317-2350 fill; fabd/targetprofiles.py children/pressure,
-# fabd/cachecap.py). $5: the node's target cap in GiB (capabilities.target_cap_gb, else node.gc_target_cap_gb; 0 is off).
-# $6: node.gc_idle_s. $7: node.gc_target_sweep_days (0 is off). $8: node.gc_target_child_age_s (0 is off). $9: the cache
-# cap in GiB (capabilities.cache_cap_gb, else node.gc_cache_cap_gb; 0 is off). $10: the placement floor in MB.
-# A repo's warm targets are slots: <hot>/target/<repo key> is slot 0, <repo key>.<n> slot n, and a job leases a slot for its
-# life by an exclusive flock on <hot>/target/.lease/<repo key>.<n>, whose first line names the holder. A slot is leased
-# while that flock is held, while the holder holds a claim (<root>/claims/<att>) or has a gen3 spec with no exit. Every
-# removal in a slot runs holding its lease (slot_reap; 75 is "leased, left"), so no job can take the slot meanwhile.
-# Whole slots go least recently used first, a repo's higher slot before its lower ones; a slot used within node.gc_idle_s
-# or carrying .fab-keep stays. Inside a slot no job holds, a Cargo unit (<profile>/build/<package>/<16 hex>, its
-# fingerprint removed first so a cut-short removal leaves a unit Cargo rebuilds) or an incremental session dir goes once
-# nothing in it was written or read for the sweep's age.
 CAP_GB="${5:-0}"; IDLE_S="${6:-900}"; SWEEP_D="${7:-0}"; CHILD_AGE="${8:-0}"; CACHE_CAP_GB="${9:-0}"; FLOOR_MB="${10:-0}"
 case "$CAP_GB" in ''|*[!0-9]*) CAP_GB=0;; esac
 case "$IDLE_S" in ''|*[!0-9]*) IDLE_S=900;; esac
@@ -220,8 +247,6 @@ TAB=$(printf '\t')
 CUT=$((NOW - IDLE_S))
 # _ct_lease appends only canonical positive integers. In particular, repo.0 and repo.01 are keys, not numbered slots.
 slot_repo(){ local N=${1##*/}; case "${N##*.}" in "$N"|''|0*|*[!0-9]*) echo "$N";; *) echo "${N%.*}";; esac; }
-# A live attempt: an unfinished claim whose payload or monitor still runs (or has no .pid yet), or a gen3 spec
-# with no exit or orphan mark. A killed attempt's claim alone (12-10: .kill-intent, both processes gone) holds nothing.
 att_live(){ local P= M=
   case "$1" in ''|.*|*/*) return 1;; esac
   if [ -e "$R/claims/$1" ] && [ ! -e "$L/$1.exit" ]; then
@@ -384,8 +409,6 @@ if [ -n "$ROWS" ] && [ "$CAP_GB" -gt 0 ]; then
       if reap_target "$MT" "$SZ" "$D"; then TOTAL=$((TOTAL - SZ))
       else case "$KEPT_WHY" in fresh|leased) LIVE_SLOTS[$D]=1; LIVE_B=$((LIVE_B + SZ));; esac; fi
     done < "$ROWS.order"
-    # What whole idle slots could not meet is met inside every slot no job holds, from its units colder than the sweep's
-    # days, least recently used slot first (gen3 CHILD_CONTENT_GC_SH, targetprofiles children).
     if [ "$TOTAL" -gt "$CAP" ] && [ "$SWEEP_D" -gt 0 ]; then
       while IFS="$TAB" read -r MT SZ D; do
         [ "$TOTAL" -le "$CAP" ] && break
@@ -408,13 +431,6 @@ if [ -n "$ROWS" ] && [ "$CAP_GB" -gt 0 ]; then
     echo "target-cap: $((TOTAL >> 30))G within ${CAP_GB}G"
   fi
 fi
-# Docker objects a job left behind (gen3 fabd/dockergc.py, class docker). The daemon starts a container, so a job's end or
-# cancel never stops it. The job's docker producer (SANDBOX_SH) labels what it creates fab.attempt and fab.root; this
-# removes such a container, then network, then volume, once its attempt is not live here and both the object and the
-# attempt's end are node.gc_docker_grace_s old. An object without both labels, or of another root, is never touched, nor one
-# a container still holds. fab.keep-until=<RFC 3339 instant> keeps one until then, at most node.gc_docker_keep_max_s past
-# its creation; an empty value keeps it node.gc_docker_keep_default_s; a malformed one keeps nothing. $12: node.gc_docker as
-# 1/0. $13: the grace. $14: the empty keep. $15: the longest keep.
 DKEEP="${14:-172800}"; DKEEP_MAX="${15:-604800}"
 case "$DKEEP" in ''|*[!0-9]*) DKEEP=172800;; esac
 case "$DKEEP_MAX" in ''|*[!0-9]*) DKEEP_MAX=604800;; esac
@@ -512,14 +528,6 @@ docker_gc(){
   [ "$DN" = 0 ] || echo "class docker: $DN object(s) of finished jobs removed"
 }
 [ "$DGC" != 1 ] || docker_gc
-# Every repo's derived cache (<hot>/cache/<repo key>, FAB_CACHE_HOME) together under the cache cap, least recently used
-# entries first (gen3 fabd/cachecap.py). An entry is <repo>/<name> for a file or a Go build cache (README beside 00/),
-# else each <repo>/<name>/<child>. Hold <x>.lock through removal of <x>, never unlink it: an open waiter and the
-# next user must still lock the same inode even while <x> is absent.
-# Last use: newest mtime of anything in it and newest atime of its regular files. Kept: .fab-keep in it or on its repo or
-# name, used within node.gc_idle_s, or used since the oldest live job here started less an hour (Go refreshes a read
-# entry's mtime at most hourly); a live job is an attempt holding a claim or a gen3 spec with no exit. The last
-# cache-cap: line is node gc's last_gc_cache.
 if [ "$CACHE_CAP_GB" -gt 0 ] && [ -d "$H/cache" ] && [ ! -L "$H/cache" ]; then
   C="$H/cache"; CCAP=$((CACHE_CAP_GB * 1073741824)); ENT=$(mktemp) && CROWS=$(mktemp) || { echo "gc: 1 reap(s) FAILED: cache-cap: no temp file"; exit 1; }
   LIVE_SINCE=$NOW
@@ -587,12 +595,24 @@ if [ "$CACHE_CAP_GB" -gt 0 ] && [ -d "$H/cache" ] && [ ! -L "$H/cache" ]; then
   fi
   rm -f -- "$ENT" "$CROWS"
 fi
-# Fill (gen3 GC_SH fill, fabd/executors.py fill_lines and FILL_CONTENT_GC_SH; targetprofiles.pressure): with the hot base's
-# filesystem at or over node.gc_fill_pct, or with less free than the placement floor, cold units (colder than
-# node.gc_target_child_age_s) go from every slot no job holds, then whole idle unleased slots, a repo's slot 0 too, least
-# recently used first, until the fill is under its line; STILL OVER and the hot base's own du when they cannot.
-# A waiter is independent of the ordinary fill line. Recheck its half-cap limit on the node, including
-# scheduled passes. Round neither its free space nor its stopping point to a percentage of the disk.
+BL="$R/hot/blobs"
+if [ -d "$BL" ] && [ ! -L "$BL" ]; then
+  BCUT=$CUTOFF; [ "$CUT" -ge "$BCUT" ] || BCUT=$CUT
+  BOUT=$(LC_ALL=C find "$BL" -xdev -mindepth 2 -maxdepth 2 -type f -regextype posix-extended \
+    -regex '.*/[0-9a-f]{2}/[0-9a-f]{64}(\.x)?' ! -newermt "@$BCUT" -delete -printf '%n %s\n' 2>&1)
+  BRC=$?
+  read -r BN BB BERR <<< "$(printf '%s\n' "$BOUT" | awk '$1 ~ /^[0-9]+$/ && $2 ~ /^[0-9]+$/ && NF == 2 { n++; if ($1 == 1) b += $2; next }
+    NF { e++ } END { printf "%d %d %d\n", n, b, e }')"
+  if [ "$BN" -gt 0 ]; then
+    FREED_ALL=$((FREED_ALL + BB))
+    echo "class blobs: freed $BB bytes in $BN tree(s)"
+  fi
+  if [ "$BRC" != 0 ] || [ "$BERR" -gt 0 ]; then
+    BOUT=$(printf '%s\n' "$BOUT" | awk 'NF != 2 || $1 !~ /^[0-9]+$/ { print; exit }')
+    echo "class blobs: FAILED (find exit $BRC: ${BOUT:0:200})"
+    FAIL=$((FAIL + 1)); [ -n "$FAIL_WHY" ] || FAIL_WHY="blobs: ${BOUT:0:200}"
+  fi
+fi
 WAITER_MB=${11:-0}
 case "$WAITER_MB" in ''|*[!0-9]*) WAITER_MB=0;; esac
 fill_now(){ df -Pk -- "$H" 2>/dev/null | awk -v fill="$FILL_CAP" -v floor_mb="$FLOOR_MB" -v waiter="$WAITER_MB" -v cap="$CAP_GB" '
@@ -619,7 +639,10 @@ if [ "$FILL_CAP" -gt 0 ]; then
         pressure || break
         NEED=0
         [ "$P" -ge "$EFF" ] || NEED=$((GAP_KIB * 1024))
-        sweep_slot "$D" "$CHILD_AGE" "$NEED" || continue
+        if ! sweep_slot "$D" "$CHILD_AGE" "$NEED"; then
+          [ -z "$SW_WHY" ] || echo "fill: sweep left $D ($SW_WHY)"
+          continue
+        fi
         [ "$SN" -gt 0 ] || continue
         echo "fill: swept $SN cold unit(s) older than ${CHILD_AGE}s from $D ($((SB >> 30))G)"
         read -r P EFF GAP_KIB <<< "$(fill_now)"

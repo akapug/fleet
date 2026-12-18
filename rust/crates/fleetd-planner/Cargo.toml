@@ -10,19 +10,15 @@ autotests = false
 fleetd-infra = { path = "../fleetd-infra" }
 # Duty 5's clock: `fleet q code-mode` is a projection body this duty owns (codemode.rs).
 fleetd-bones = { path = "../fleetd-bones" }
-# Duty 2's wall-park custody check (the burn modes' WALLED, gen3 capacity._refused_of) and rest records (the board's PARKED).
 fleetd-seats = { path = "../fleetd-seats" }
 fleetd-store = { path = "../fleetd-store" }
-# Duty 8's readers the width reading joins (gen3 widthread): the task union, the slots memo, the project key and lead, the
-# row reasons and filed instants, and the pool publication; read through its own functions, never copied.
 fleetd-tasks = { path = "../fleetd-tasks" }
-# gen3's custody record (custody.sqlite), read-only for `fleet q overrides`; the same vendored build duty 2 links.
 rusqlite = { version = "0.32", features = ["bundled", "limits", "hooks"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "=1.0.154"
 
 [dev-dependencies]
-# The black-box tests serve this crate through the real front, in process, and drive it with gen3's Go client.
+fleetd-infra = { path = "../fleetd-infra", features = ["test-support"] }
 fleetd-front = { path = "../fleetd-front" }
 # The body teeth read the keyed rows duty 10's passes deliver through the front's chat store.
 fleetd-chat = { path = "../fleetd-chat" }

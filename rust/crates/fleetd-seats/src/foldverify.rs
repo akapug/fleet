@@ -1,17 +1,8 @@
-//! The fold's verbatim proof: gen3 fleetd/sessionfold.py:4140-4241 `verify`, over the SOURCE FILE streamed one record at a
-//! time. gen3 walks the source records it holds in memory; gen5's fold moves the records its history keeps out of the source
-//! (fold::history_take, 12-08), so the proof re-reads the sealed bytes instead, holding one source record at a time, and
-//! the fold (bounded by its own size) whole. The caller seals the source before and after (foldprocess::fold_source), so
-//! the bytes proved are the bytes folded.
-//!
-//! Ported as gen3 has it for the legacy fold, which is the only fold gen5 makes (the lean and expert plans are not ported,
-//! fold.rs's module doc), with one change of order: gen3's two passes over the source are one here, and their violations are
-//! still reported in gen3's order (the words, then native goal evidence, then the assistant texts, then the fold's own shape).
 
-use crate::fold::{assistant_texts, content, goal_evidence, is_human, is_kept_note, is_midturn, owned_goal};
+use crate::fold::{assistant_texts, content, goal_evidence, is_human, is_kept_note, is_midturn, owned_goal, MARK};
 use fleetd_infra::json::truthy_opt as truthy;
 use serde_json::{Map, Value};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::io::{BufRead, BufReader, Read};
 use std::path::Path;
 
@@ -29,7 +20,6 @@ pub struct Walked<'a> {
     pub draft: bool,
 }
 
-/// gen3's `counts`: what the proof found kept word for word.
 #[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize)]
 pub struct Counts {
     pub human: i64,
@@ -38,10 +28,8 @@ pub struct Counts {
     pub notes: i64,
 }
 
-/// gen3's violation tuple: what, and where (a source line, a count, or a uuid).
 pub type Violation = (String, Value);
 
-/// The chain envelope cv may restamp; never the goal payload (sessionfold.py:4154).
 const ENVELOPE: [&str; 5] = ["parentUuid", "logicalParentUuid", "isSidechain", "sessionId", "session_id"];
 
 fn payload(d: &Value) -> Value {
@@ -51,7 +39,6 @@ fn payload(d: &Value) -> Value {
     }
 }
 
-/// gen3 `PASSIVE`: `\A[\s.\u2026\u00b7]*\Z`.
 fn passive(text: &str) -> bool {
     text.chars().all(|c| c.is_whitespace() || matches!(c, '.' | '\u{2026}' | '\u{00b7}'))
 }
@@ -88,10 +75,29 @@ fn each_record(path: &Path, size: u64, mut each: impl FnMut(i64, &Value)) -> Res
     }
 }
 
-/// `(counts, violations)` of `fold` against the source's first `size` bytes (sessionfold.py:4140): human messages, mid-turn
-/// messages, assistant text replies, summaries and earlier notices kept verbatim; native goal evidence kept in order; tools
-/// paired, one chain, no compaction boundary, usage fields that agree. Err only when the source does not read.
+fn valid_condensed_marker(text: Option<&str>, source_id: &str, id: &str) -> bool {
+    text.is_some_and(|t| {
+        !t.contains('\n')
+            && !t.contains('\r')
+            && t.starts_with(MARK)
+            && t.contains(id)
+            && (source_id.is_empty() || t.contains(&format!("cv show {source_id} --around {id} --context 0")))
+    })
+}
+
 pub fn verify(path: &Path, size: u64, fold: &[Value], w: &Walked<'_>) -> Result<(Counts, Vec<Violation>), String> {
+    let empty = BTreeSet::new();
+    verify_with_condensed(path, size, fold, w, &empty, &empty)
+}
+
+pub fn verify_with_condensed(
+    path: &Path,
+    size: u64,
+    fold: &[Value],
+    w: &Walked<'_>,
+    condensed_replies: &BTreeSet<String>,
+    condensed_owners: &BTreeSet<String>,
+) -> Result<(Counts, Vec<Violation>), String> {
     let by: HashMap<&str, &Value> = fold.iter().filter_map(|d| str_of(d, "uuid").filter(|u| !u.is_empty()).map(|u| (u, d))).collect();
     let (mut n, mut bad, mut texts, mut goals) = (Counts::default(), Vec::new(), Vec::new(), Vec::new());
     let in_hist = |u: Option<&str>| u.is_some_and(|u| w.hist_ids.contains(u));
@@ -106,12 +112,33 @@ pub fn verify(path: &Path, size: u64, fold: &[Value], w: &Walked<'_>) -> Result<
             if is_human(s) || is_kept_note(s) {
                 let note = is_kept_note(s);
                 if note { n.notes += 1 } else { n.human += 1 }
-                if f.is_none_or(|f| content(f) != content(s)) {
+                if !note && u.is_some_and(|id| condensed_owners.contains(id)) {
+                    let id = u.unwrap();
+                    if f.is_none_or(|f| !valid_condensed_marker(content(f).and_then(Value::as_str), w.source_id, id)) {
+                        bad.push(("human".to_owned(), Value::from(line)));
+                    }
+                } else if f.is_none_or(|f| content(f) != content(s)) {
                     bad.push((if is_human(s) { "human" } else { "note" }.to_owned(), Value::from(line)));
                 }
             } else if is_midturn(s) {
                 n.midturn += 1;
-                if f.is_none_or(|f| f.get("rendered") != s.get("rendered") || f.get("attachment") != s.get("attachment")) {
+                if u.is_some_and(|id| condensed_owners.contains(id)) {
+                    let id = u.unwrap();
+                    let ok = f.is_some_and(|f| {
+                        f.get("attachment") == s.get("attachment")
+                            && f.get("rendered").and_then(Value::as_array).is_some_and(|a| {
+                                a.len() == 1
+                                    && valid_condensed_marker(
+                                        a[0].get("content").and_then(Value::as_str),
+                                        w.source_id,
+                                        id,
+                                    )
+                            })
+                    });
+                    if !ok {
+                        bad.push(("midturn".to_owned(), Value::from(line)));
+                    }
+                } else if f.is_none_or(|f| f.get("rendered") != s.get("rendered") || f.get("attachment") != s.get("attachment")) {
                     bad.push(("midturn".to_owned(), Value::from(line)));
                 }
             }
@@ -137,7 +164,15 @@ pub fn verify(path: &Path, size: u64, fold: &[Value], w: &Walked<'_>) -> Result<
             return;
         }
         n.assistant_text += 1;
-        if f.is_none_or(|f| assistant_texts(f) != original) {
+        if condensed_replies.contains(u) {
+            let ok = f.is_some_and(|f| {
+                let blocks = assistant_texts(f);
+                blocks.len() == 1 && valid_condensed_marker(blocks[0].get("text").and_then(Value::as_str), w.source_id, u)
+            });
+            if !ok {
+                texts.push(("assistant text".to_owned(), Value::from(line)));
+            }
+        } else if f.is_none_or(|f| assistant_texts(f) != original) {
             texts.push(("assistant text".to_owned(), Value::from(line)));
         }
     })?;
@@ -149,8 +184,6 @@ pub fn verify(path: &Path, size: u64, fold: &[Value], w: &Walked<'_>) -> Result<
     Ok((n, bad))
 }
 
-/// The fold's own shape (sessionfold.py:4209-4240): every call answered, no orphan result, no boundary, one chain, and
-/// each record's top-level usage the sum of its message iterations.
 pub fn shape(fold: &[Value], draft: bool) -> Vec<Violation> {
     let mut bad = Vec::new();
     let (mut uses, mut results) = (HashSet::new(), HashSet::new());

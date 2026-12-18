@@ -1,6 +1,3 @@
-//! `fleetd/seats/mcp.py`'s inventory reader: which MCP servers a seat's launch would load, from an EXPLICIT
-//! complete inventory or from the standard sources, and the pruning that consumes the MCP-use evidence.
-//!
 //! strict delivery cannot silently represent plugin or managed inventories, or preserve project/helper trust
 //! semantics, so every ambiguous IMPLICIT source REFUSES rather than being read as empty: a project `.mcp.json`
 //! with servers, a local scope with servers, a dynamic `headersHelper`, an enabled plugin that carries one. A
@@ -21,17 +18,11 @@ pub fn valid_server(name: &str) -> bool {
     !name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric() || "_.-".contains(c))
 }
 
-/// The restriction keys a settings or `.claude.json` source may carry (`mcp.py:113`).
 pub const RESTRICTIONS: [&str; 3] = ["disabledMcpServers", "deniedMcpServers", "allowedMcpServers"];
 
-/// The setting naming a home's declared complete inventory (`mcp.py:107`).
 pub const HOME_KEY: &str = "mcp.home_inventories";
 
 /// One document read: `document(path, limit, missing=)`.
-///
-/// gen3's `regular()` (mcp.py:24-46) opens each parent `O_NOFOLLOW` from `/`, so a link at ANY component refuses;
-/// the caller resolves the config home once, never a file or directory underneath it. `read_no_follow` alone
-/// follows a parent link, which would read a document out of the home the refusal rules reasoned about.
 fn document(path: &Path, limit: u64, missing: bool) -> Result<Map<String, Value>, String> {
     let raw = match confined_read(path, limit) {
         Ok(bytes) => bytes,
@@ -51,11 +42,6 @@ fn document(path: &Path, limit: u64, missing: bool) -> Result<Map<String, Value>
 }
 
 /// `regular()`: an absolute, `..`-free path read through held directory handles, no component followed.
-///
-/// The parent is `HeldDirectory` (fleetd-infra's confined reader: each component `O_NOFOLLOW` from `/`) and the
-/// final name is `open_read` on it, so a link at any component refuses instead of being followed. The bound is
-/// held on the bytes read, as gen3's `stream.read(limit + 1)` does, never only on the size a stat named. A
-/// missing name under a held parent reads as absent (gen3's `FileNotFoundError` from `openat`), never as unread.
 fn confined_read(path: &Path, limit: u64) -> std::io::Result<Vec<u8>> {
     use std::io::Read;
     use std::os::unix::ffi::OsStrExt;
@@ -93,7 +79,6 @@ fn setting_words(settings: &dyn Settings, key: &str) -> Vec<String> {
     }
 }
 
-/// The declaration for this seat's config home (`declared_for`, `mcp.py:116-135`), matched by resolved path.
 fn declared_for(config_home: Option<&str>, settings: &dyn Settings, global: &Path) -> Option<PathBuf> {
     let spelled = config_home?;
     if spelled.is_empty() {
@@ -101,11 +86,6 @@ fn declared_for(config_home: Option<&str>, settings: &dyn Settings, global: &Pat
     }
     let mine = std::fs::canonicalize(spelled).unwrap_or_else(|_| PathBuf::from(spelled));
     for word in setting_words(settings, HOME_KEY) {
-        // gen3 `rpartition('=')` (mcp.py:131): the SPLIT is unconditional; only the word parts do not read stand aside
-        // (`if sep and where and path`), never the word itself.
-        // gen3 mcp.py:131 `if sep and where and path and realpath(where) == mine`: a malformed word is SKIPPED and
-        // the loop continues to the next one. (A previous read of this as rpartition-and-return was wrong and would
-        // drop a valid later entry.)
         let Some((where_, path)) = word.rsplit_once('=') else { continue };
         if where_.is_empty() || path.is_empty() {
             continue;
@@ -160,10 +140,6 @@ pub fn standard(settings: &dyn Settings, global: &Path, limit: u64) -> Result<Op
     Ok(Some((path, servers)))
 }
 
-/// `home_account(record, limit)` (gen3 `mcp.py:139-149`): the account email the seat's config home is logged into,
-/// from its resolved `.claude.json` (`oauthAccount.emailAddress`, lowercased), else None. The home is resolved once,
-/// as the inventory read resolves it: the fleet home is a link autoswitch re-points, and the account it names now is
-/// the account a start launched now runs on. Only the email is read; no other field leaves this function.
 pub fn home_account(record: &Map<String, Value>, limit: u64) -> Result<Option<String>, String> {
     let Some(spelled) = record.get("config_home").and_then(Value::as_str).filter(|s| !s.is_empty()) else {
         return Ok(None);
@@ -203,7 +179,6 @@ fn plugin_servers(home_dir: &Path, name: &str, limit: u64) -> Result<bool, Strin
         if carries {
             return Ok(true);
         }
-        // gen3 mcp.py:229: the plugin MANIFEST's `mcpServers` carries a server too; the strict launch drops it.
         let manifest = document(&root.join(".claude-plugin").join("plugin.json"), limit, true)?;
         if manifest.get("mcpServers").is_some_and(truthy) {
             return Ok(true);
@@ -271,7 +246,6 @@ pub struct Inventory {
     pub had_raw: bool,
 }
 
-/// `_inventory(record, cwd, limit, home)`: the servers, or the refusal gen3 would give.
 pub fn inventory(
     record: &Map<String, Value>,
     cwd: &Path,
@@ -358,9 +332,6 @@ pub fn inventory(
         sources.extend(locals);
     }
     if let Some(named) = named_servers {
-        // The explicit inventory restricts from ITS OWN source (`restricting = (source,)`), never the home's.
-        // The WHOLE document is the restriction source (its disabled/denied/allowed lists too), as gen3's
-        // `restricting = (source,)` reads it.
         if let Some(source) = named_source {
             restricting.push(source);
         }
@@ -368,9 +339,6 @@ pub fn inventory(
     }
     let mut out: Map<String, Value> = Map::new();
     for source in &sources {
-        // gen3 `source.get('mcpServers', {})` (mcp.py:358): an ABSENT key is an empty map, but a present `null` is
-        // not a dict and refuses. Reading it as absent would silently take the standard floor for a document that
-        // declares no servers at all.
         match source.get("mcpServers") {
             None => {}
             Some(Value::Object(servers)) => {

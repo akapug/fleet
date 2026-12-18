@@ -1,29 +1,3 @@
-//! The agy (Antigravity) account meter (gen3 fleetd/agyswitch.py `save_usage`/`load_usage`, fleetd/capacity.py
-//! `_agy_account_rooms`): every registered Google account's own weekly reading — from Orca's managed Antigravity
-//! accounts (`orca account list --json`, keyed by Orca account ID, never reading `~/.config/orca/antigravity-accounts/vault`)
-//! or legacy `agy usage --json` under `autoswitch.agy_accounts` — recorded on duty 5's clock and read back as ONE pool
-//! per distinct login.
-//!
-//! THE CLASS (12-08 05:52Z, live `fleet capacity board`): gen3 wrote `<state root>/.state/agy-usage.json` from each
-//! `fleet autoswitch` pass; the gen5 switch reads no account (its exec seam is unbound on the front) and nothing wrote
-//! the record, so after the cutover acct2's only reading was a stated row 55 hours old and the antigravity family's
-//! second pool read UNKNOWN forever.
-//!
-//! SAME-LOGIN DEDUP & ORCA SOURCE (12-13, 58fb86b2 + 409b5e2e): when two configured accounts read the same Google login
-//! (same Orca account ID, or matching weekly + 5h reset instants with weekly fraction within
-//! `autoswitch.agy_same_account_fraction`), they are ONE pool member: counted once (never double-counted to 187.3%),
-//! emitting one pool per login with `same_account_note()`, and never switched between by autoswitch. Pool room from
-//! `room()` feeds `capacity::Inputs::authorized()` (`floor(left * capacity.agy_lanes_per_100pct)` capped at
-//! `capacity.agy_lanes_max`), replacing the fixed 1-lane class.
-//!
-//! ORCA READ TIME (12-14, lead 23:05Z): Orca re-reads only the active Antigravity account (`rateLimits.inactiveAntigravityReads`
-//! is empty), so an inactive account's Orca reading is as old as its last turn active (live: 32.1h, its weekly reset 22.7h
-//! past). Each Orca row carries Orca's `updatedAt` as its `read_at` and, past `autoswitch.agy_usage_max_age_s`, a `why`
-//! naming its age (`orca_old`). Where `autoswitch.agy_orca_accounts` `<name>=<id>` binds the account to an
-//! `autoswitch.agy_accounts` home, the pass re-reads it there by `agy usage --json` (gen3 save_usage, task/13483;
-//! `reread_old`) unless that home reads another listed account's login. Every reader ages a row by its own read time
-//! (`read_at`, `row_old`), never the record's.
-//!
 //! THE PASS (`Pass`, mounted as `timer:pass:agy-usage`): first `autoswitch.agy_usage_first_s` after mount, then every
 //! `autoswitch.agy_usage_poll_s`, written atomically (0600) as `{v, at, bucket, accounts: [...]}` plus `history`.
 //! An account that did not read keeps its row with `why` and no number. `autoswitch.agy_enabled` off writes nothing.
@@ -39,7 +13,6 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-/// gen3 agyswitch USAGE_V: the record's version.
 pub const RECORD_V: u64 = 1;
 /// The most of one CLI answer kept: a few buckets or an Orca account list, well under 4 MiB.
 const OUT_MAX: usize = 4 << 20;
@@ -62,6 +35,9 @@ pub struct OrcaAccount {
     pub name: String,
     pub email: Option<String>,
     pub active: bool,
+    /// The login's one-way digest (credhomes::login_digest of Orca's email): the key a capacity.promised_resets word
+    /// naming the login joins its member by, the login itself never written.
+    pub login_digest: Option<String>,
 }
 
 /// One per-account usage reading parsed from Orca's `rateLimits.antigravityAccounts` (or active `rateLimits.antigravity`).
@@ -98,7 +74,6 @@ pub struct OrcaListing {
     pub readings: BTreeMap<String, Result<OrcaReading, String>>,
 }
 
-/// The record's path (gen3 `usage_path`).
 pub fn record_path(root: &Path, s: &Settings) -> PathBuf {
     root.join(".state").join(s.text("autoswitch.agy_usage_record"))
 }
@@ -117,8 +92,6 @@ fn user_home() -> PathBuf {
     std::env::var_os("HOME").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("."))
 }
 
-/// The front's [`Exec`]: one bounded child in its own session, killed with its group at the bound; an empty env value
-/// unsets that key (gen3 read_usage drops the registry-managed keys from the inherited env).
 pub fn exec_bounded(argv: &[String], env: &[(String, String)], cwd: &Path, timeout_s: f64) -> Result<String, String> {
     let (program, args) = argv.split_first().ok_or("no argv")?;
     let said = argv.join(" ");
@@ -254,27 +227,29 @@ pub fn parse_orca_list(doc: &Value, configured: &[String], bucket: &str) -> Resu
     if cfg.is_empty() {
         for raw in raw_accounts {
             let Some(id) = raw["id"].as_str().filter(|s| !s.is_empty()) else { continue };
-            let email = raw["email"].as_str().filter(|s| !s.is_empty()).map(crate::orcaread::mask_identity);
+            let login = raw["email"].as_str().filter(|s| !s.is_empty());
             accounts.push(OrcaAccount {
                 id: id.to_owned(),
                 name: id.to_owned(),
-                email,
+                email: login.map(crate::orcaread::mask_identity),
                 active: active_id.as_deref() == Some(id),
+                login_digest: login.map(crate::credhomes::login_digest),
             });
         }
     } else {
         for (alias, id) in cfg {
             let name = alias.unwrap_or_else(|| id.clone());
             if let Some(raw) = by_id.get(id.as_str()) {
-                let email = raw["email"].as_str().filter(|s| !s.is_empty()).map(crate::orcaread::mask_identity);
+                let login = raw["email"].as_str().filter(|s| !s.is_empty());
                 accounts.push(OrcaAccount {
                     id: id.clone(),
                     name,
-                    email,
+                    email: login.map(crate::orcaread::mask_identity),
                     active: active_id.as_deref() == Some(id.as_str()),
+                    login_digest: login.map(crate::credhomes::login_digest),
                 });
             } else {
-                accounts.push(OrcaAccount { id: id.clone(), name, email: None, active: false });
+                accounts.push(OrcaAccount { id: id.clone(), name, email: None, active: false, login_digest: None });
                 readings.entry(id.clone()).or_insert_with(|| Err(format!("orca account id {id} not listed by orca account list")));
             }
         }
@@ -331,7 +306,6 @@ pub fn orca_select(exec: &agy::ExecFn, orca_exe: &str, account_id: &str, timeout
     Ok(())
 }
 
-/// One `agy usage --json` answer as the meter's reading of `bucket`, read at `now` (gen3 agyswitch `parse_usage`).
 fn home_reading(doc: &Value, bucket: &str, now: f64) -> Result<OrcaReading, String> {
     let r = agy::parse_usage(doc, bucket)?;
     let (group, five) = agy::bucket_group(doc, bucket);
@@ -339,13 +313,10 @@ fn home_reading(doc: &Value, bucket: &str, now: f64) -> Result<OrcaReading, Stri
                      five_resets_at: r.session_resets_at, group, updated_at: Some(now) })
 }
 
-/// One account's row (gen3 `save_usage`): its name, whether it is the ambient login, and its reading (read by this pass)
-/// or why none.
 fn row(s: &Settings, a: &Account, got: &Result<Value, String>, now: f64) -> Value {
     let bucket = s.text("autoswitch.agy_weekly_bucket");
     let mut out = json!({"name": a.name, "ambient": a.home().is_none(), "why": null});
     reading_into(&mut out, &got.as_ref().map_err(Clone::clone).and_then(|doc| home_reading(doc, &bucket, now)));
-    // gen3's row exactly: a home read by this pass was read at the record's `at`, which `read_at` falls back to.
     if let Some(row) = out.as_object_mut() {
         row.remove("read_at");
     }
@@ -368,9 +339,9 @@ fn reading_into(out: &mut Value, got: &Result<OrcaReading, String>) {
     }
 }
 
-/// Why Orca's reading of `a` is past `bound` (`autoswitch.agy_usage_max_age_s`) at `now`, or None while it is current or
-/// names no read time. Orca re-reads only the active Antigravity account (`rateLimits.inactiveAntigravityReads` is empty,
-/// 12-14), so an inactive account's reading is as old as the last time it was active.
+/// Why Orca's reading of `a` is past `bound` (`autoswitch.agy_usage_max_age_s`) at `now`, or None while it is
+/// current or names no read time. Orca re-reads only the active Antigravity account, so an inactive account's
+/// reading is as old as the last time it was active.
 pub fn orca_old(a: &OrcaAccount, r: &OrcaReading, now: f64, bound: f64) -> Option<String> {
     let age = now - r.updated_at?;
     (age > bound).then(|| if a.active {
@@ -404,6 +375,9 @@ fn orca_row(a: &OrcaAccount, got: &Result<OrcaReading, String>, note: Option<&Ro
         "ambient": a.active,
         "why": null,
     });
+    if let Some(digest) = &a.login_digest {
+        out["login_digest"] = json!(digest);
+    }
     reading_into(&mut out, got);
     if let Some(source) = note.and_then(|n| n.source.as_ref()) {
         out["source"] = json!(source);
@@ -414,14 +388,12 @@ fn orca_row(a: &OrcaAccount, got: &Result<OrcaReading, String>, note: Option<&Ro
     out
 }
 
-/// gen3 agyswitch `save_usage` (task/13483) for the accounts Orca no longer reads: each one whose Orca reading is past
-/// `autoswitch.agy_usage_max_age_s` is read by `agy usage --json` under its registered home, where the owner's settings
-/// bind it to one (`autoswitch.agy_orca_accounts` `<name>=<id>` naming an `autoswitch.agy_accounts` `<name>=HOME=...`).
-/// A home whose reading is another listed account's login (`weekly_identity`) is not this account's reading: 12-16, Orca's
-/// selection moved, acct1's home read acct2's login, and 98% was recorded as 15%. Orca reads no unselected login that a
-/// running process holds, so nothing can read such an account now: its last level stands until its weekly reset, and the row
-/// says how old it is. An account no setting binds is never matched to a home by guess. -> each such account's note.
-pub fn reread_old(exec: &agy::ExecFn, s: &Settings, listing: &mut OrcaListing, now: f64) -> BTreeMap<String, RowNote> {
+/// A home read is current for `autoswitch.agy_usage_max_age_s`, as Orca's own reading is: `kept` (the record this
+/// meter last wrote, and how long past `now` the answer must stay current) answers for the account while its row is
+/// that home's own read and stays inside the bound that long; otherwise the vendor CLI runs again. The meter, which
+/// writes the record, asks for its next pass (`autoswitch.agy_usage_poll_s`), so its row never ages past the bound
+/// between passes; the switch asks for none.
+pub fn reread_old(exec: &agy::ExecFn, s: &Settings, kept: Option<(&Value, f64)>, listing: &mut OrcaListing, now: f64) -> BTreeMap<String, RowNote> {
     let bound = s.number("autoswitch.agy_usage_max_age_s").unwrap_or(1200.0);
     let homes = agy::accounts(&s.words("autoswitch.agy_accounts"));
     let (binary, bucket) = (s.text("autoswitch.agy_binary"), s.text("autoswitch.agy_weekly_bucket"));
@@ -433,7 +405,10 @@ pub fn reread_old(exec: &agy::ExecFn, s: &Settings, listing: &mut OrcaListing, n
         let Some(Ok(old)) = listing.readings.get(&a.id).cloned() else { continue };
         let Some(why) = orca_old(a, &old, now, bound) else { continue };
         let Some(home) = homes.iter().find(|h| h.name == a.name) else { continue };
-        let got = agy::usage_doc(exec, &homes, home, &binary, timeout).and_then(|doc| home_reading(&doc, &bucket, now));
+        let got = match kept_home(kept, a, &home.name, now, bound) {
+            Some(r) => Ok(r),
+            None => agy::usage_doc(exec, &homes, home, &binary, timeout).and_then(|doc| home_reading(&doc, &bucket, now)),
+        };
         let note = match got {
             Err(e) => RowNote { source: None, why: Some(format!("{why}; its registered home {} did not read ({e})", home.name)) },
             Ok(r) => {
@@ -466,11 +441,29 @@ pub fn reread_old(exec: &agy::ExecFn, s: &Settings, listing: &mut OrcaListing, n
     notes
 }
 
-/// What one account's reading says about WHICH login it is: its Orca account ID (when exposed), every bucket's reset
-/// instant, and the weekly fraction. Two configured accounts with the same account ID, OR whose readings agree on every
-/// reset instant they both read and whose fractions agree within `autoswitch.agy_same_account_fraction`, are ONE login
-/// signed in twice (12-13: acct1 0.93216 / acct2 0.93206, both weekly reset 2026-12-19T21:52:32Z, both 5h reset
-/// 19:25:31Z, and the board printed "acct2 93.3% left; acct1 94% left; together 187.3%").
+/// The reading the record `kept` holds for `a` from its registered home `home` (the row's source names that home's
+/// `agy usage --json`), while it stays inside `bound` for the kept record's own margin past `now`; None for any other
+/// row, or one that would pass the bound first. Its read time stays the home's own read.
+fn kept_home(kept: Option<(&Value, f64)>, a: &OrcaAccount, home: &str, now: f64, bound: f64) -> Option<OrcaReading> {
+    let (doc, keep_for) = kept?;
+    let row = doc["accounts"].as_array()?.iter().find(|r| r["account_id"].as_str() == Some(a.id.as_str()))?;
+    if row["source"].as_str() != Some(format!("agy usage --json ({home})").as_str()) || !row["why"].is_null() {
+        return None;
+    }
+    let at = row["read_at"].as_f64().filter(|t| t.is_finite())?;
+    if !(0.0..=bound - keep_for.max(0.0)).contains(&(now - at)) {
+        return None;
+    }
+    let remaining = row["remaining"].as_f64().filter(|f| (0.0..=1.0).contains(f))?;
+    let num = |k: &str| row[k].as_f64().filter(|f| f.is_finite());
+    Some(OrcaReading { remaining, resets_at: num("resets_at"), five_hour: num("five_hour"), five_resets_at: num("five_resets_at"),
+                       group: row["group"].as_str().map(str::to_owned), updated_at: Some(at) })
+}
+
+/// What one account's reading says about WHICH login it is: its Orca account ID (when exposed), every bucket's
+/// reset instant, and the weekly fraction. Two configured accounts with the same account ID, OR whose readings
+/// agree on every reset instant they both read and whose fractions agree within
+/// `autoswitch.agy_same_account_fraction`, are ONE login signed in twice.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Identity {
     pub account_id: Option<String>,
@@ -716,7 +709,6 @@ pub fn room_from_doc(doc: &Value, s: &Settings, now: f64) -> Option<RoomReading>
     Some(RoomReading { left_pct: 100.0 * left, lanes, logins: read, note: notes.first().cloned(), why })
 }
 
-/// The record one pass writes (gen3 `save_usage`'s doc): every registered account in registry order.
 pub fn record(s: &Settings, accts: &[Account], seen: &BTreeMap<String, Result<Value, String>>, now: f64) -> Value {
     let unread = Err("not read by this pass".to_owned());
     let rows: Vec<Value> = accts.iter().map(|a| row(s, a, seen.get(&a.name).unwrap_or(&unread), now)).collect();
@@ -743,8 +735,6 @@ pub fn orca_record(s: &Settings, listing: &OrcaListing, notes: &BTreeMap<String,
     })
 }
 
-/// The record at `root`: `Ok(None)` when absent, or why it did not read (gen3 `load_usage` reads those as absent; here
-/// the board names why).
 pub fn load(root: &Path, s: &Settings) -> Result<Option<Value>, String> {
     crate::meters::load_record(&record_path(root, s), "the agy usage record", RECORD_V, |doc| {
         if !doc["accounts"].is_array() {
@@ -754,9 +744,7 @@ pub fn load(root: &Path, s: &Settings) -> Result<Option<Value>, String> {
     })
 }
 
-/// `pools` with ONE POOL PER DISTINCT AGY LOGIN (gen3 `_agy_account_rooms` + 12-13 same-login dedup):
-/// two configured accounts reading the same login collapse into ONE pool whose `members` list the whole group and whose
-/// `same_account_note` names the duplicate login, so the board never double-counts 93%+94%=187%.
+/// `pools` with ONE POOL PER DISTINCT AGY LOGIN: two configured accounts reading the same login collapse into ONE pool whose `members` list the whole group and whose `same_account_note` names the duplicate login, so the board never double-counts 93%+94%=187%.
 pub fn account_pools(mut pools: Vec<Pool>, doc: &Value, s: &Settings, now: f64) -> Vec<Pool> {
     let doc = &*planning_doc(doc, s, now);
     let (Some(rows), Some(at)) = (doc["accounts"].as_array(), doc["at"].as_f64()) else { return pools };
@@ -867,7 +855,12 @@ pub fn account_pools(mut pools: Vec<Pool>, doc: &Value, s: &Settings, now: f64) 
         let pace = if stale.is_none() { meter_pace(&doc["history"][best], now, s) } else { json!([]) };
         let weekly = remaining.filter(|_| why.is_none() && group_of(best_got).as_ref() == Some(&group))
             .map(|f| json!({"left":100.0*f, "reset":best_got["resets_at"].as_f64(), "at":read, "pace":pace}));
+        let digests: Vec<&str> = login_group.iter().filter_map(|n| readings.get(n.as_str()).and_then(|r| r["login_digest"].as_str()))
+            .filter(|d| !d.is_empty()).collect();
         if let Some(i) = at_pool.filter(|&i| pools[i].remaining_pct.is_some() && pools[i].why.is_none()) {
+            if !digests.is_empty() {
+                pools[i].room.insert("login_digests".into(), json!(digests));
+            }
             pools[i].members = login_group.clone();
             pools[i].room.insert("account".into(), json!(lead));
             pools[i].room.insert("members".into(), json!(login_group));
@@ -930,6 +923,9 @@ pub fn account_pools(mut pools: Vec<Pool>, doc: &Value, s: &Settings, now: f64) 
         if let Some(id) = best_got["account_id"].as_str().filter(|x| !x.is_empty()) {
             pool.room.insert("account_id".into(), json!(id));
         }
+        if !digests.is_empty() {
+            pool.room.insert("login_digests".into(), json!(digests));
+        }
         match at_pool {
             Some(i) => pools[i] = pool,
             None => pools.push(pool),
@@ -944,9 +940,7 @@ pub(crate) const PACE_DAY_S: f64 = 86_400.0;
 /// The windows a meter-read account's own samples pace (the fold's windows, crate::modes `pace_window` reads them).
 const PACE_WINDOWS: [(&str, f64); 3] = [("1h", 3600.0), ("2h", 7200.0), ("24h", PACE_DAY_S)];
 
-/// One account's fold pace from the record's `history` (`[[at, remaining fraction], ...]`, oldest first): per window, the
-/// samples since its last refill inside it; spent over the span they cover. A window the samples cover less than
-/// half of says why, never a rate (row af9993d1, 12-10: acct2's pool, which no pane host reads, had no pace at all).
+/// One account's fold pace from the record's `history` (`[[at, remaining fraction],...]`, oldest first): per window, the samples since its last refill inside it; spent over the span they cover.
 pub fn meter_pace(history: &Value, now: f64, s: &Settings) -> Value {
     let mut points: Vec<(f64, f64)> = history.as_array().into_iter().flatten()
         .filter_map(|p| Some((p.get(0)?.as_f64()?, p.get(1)?.as_f64()?))).filter(|(t, _)| *t <= now).collect();
@@ -1096,7 +1090,9 @@ impl Pass {
             let orca_exec = self.orca.as_ref().unwrap_or(&self.exec);
             match orca_list(&**orca_exec, &orca_exe, timeout, &orca_cfg, &bucket) {
                 Ok(mut listing) if !listing.accounts.is_empty() => {
-                    let notes = reread_old(&*self.exec, &s, &mut listing, now);
+                    let kept = load(&self.root, &s).ok().flatten();
+                    let next = s.number("autoswitch.agy_usage_poll_s").unwrap_or(900.0);
+                    let notes = reread_old(&*self.exec, &s, kept.as_ref().map(|k| (k, next)), &mut listing, now);
                     return self.write_and_summarize(&s, orca_record(&s, &listing, &notes, now), now);
                 }
                 Ok(_) if force_orca => return Ok(Vec::new()),

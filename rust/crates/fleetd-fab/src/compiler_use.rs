@@ -1,8 +1,5 @@
 //! Compiler-use classification, per-custody scratch end-use book, whole-ask disk claim
 //! accounting, dry-run-only GC claim preview, and per-project warm target slot bounds.
-//!
-//! Gen3 sources carried: `fabd/compileruse.py`, `fabd/resourceuse.py`, `fabd/executors.py`,
-//! `fabd/nodejob.py`, `fabd/policy.py`, `fabd/server.py`, `fabd/engine.py`, `fabd/client.py`.
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -30,10 +27,7 @@ impl ShellCompilerUse {
     pub fn parse(raw: &str) -> Result<Self, String> { match raw { "none" => Ok(Self::None), "read" => Ok(Self::Read), _ => Err("ci.shell_compiler_use must be one of none, read".into()) } }
 }
 
-/// `ci.compiler_use_default`: what a job that declares no compiler use runs as. `auto` reads the job's verified
-/// source tree, and a tree holding a Cargo workspace (`WORKSPACE_MANIFESTS`) runs as rust, so its build gets a warm
-/// target and the compile cache instead of a cold private target in its room (12-09: 141 of 176 fleet-gen5 land gates
-/// submitted with no --compiler-use built 18-51 GB cold targets each). `none` is the old behaviour.
+/// `ci.compiler_use_default`: what a job that declares no compiler use runs as.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum CompilerUseDefault { #[default] Auto, None }
@@ -274,7 +268,6 @@ pub(crate) fn visit_rust_targets(argv: &[&str], cfg: &CompilerUseCatalog, build_
         if classify_direct(prog, args, cfg, &mut notes) == CompilerUse::Rust { visit_target_flags(args, opts, false, &mut visit); }
         else if prog == "cargo" && !notes.is_empty() && !args.iter().take_while(|&&w| w != "--").any(|w| has(&cfg.query_arguments, w)) { visit_target_flags(args, opts, true, &mut visit); }
     } else if let Some((_, s_args)) = script_invocation(rest, cfg) { visit_target_flags(s_args, &[], true, &mut visit); }
-    // `sh -c SCRIPT $0 ARGS...`: the script reads ARGS as its `$@`, as `sh script.sh ARGS...` does (task/13559).
     else if let Some((_, after)) = strip_env_prefix(rest, cfg).and_then(|r| shell_script(r, cfg)) { visit_target_flags(after.get(1..).unwrap_or_default(), &[], true, &mut visit); }
     else if prog == "cross" || has(&cfg.wrapped_programs, prog) || (build_kind && !has(&cfg.shell_programs, prog)) { visit_target_flags(args, &[], true, &mut visit); }
 }
@@ -368,7 +361,6 @@ pub struct Sample {
     pub unmetered: bool,
     /// A leased-slot run's room and slot, apart (the lookup's `slot-v2`): what `scratch_need_on` charges a node.
     pub slot_use: Option<SlotUse>,
-    /// The node it ran on ("" unknown): a kind keeps its last runs per node, as gen3's book keeps a row per node.
     pub host: String,
     /// Its job took the land reserve (JobEngine::land_reserve_job): a run `land_need` reads.
     pub land: bool,
@@ -418,10 +410,7 @@ pub struct KindKey { pub project: String, pub repo: String, pub kind: String, pu
 pub struct BookPolicy {
     pub learned_memory: bool, pub learned_scratch: bool,
     pub memory_family_prior: bool, pub scratch_family_prior: bool,
-    /// gen3 placement.meter_runs and placement.learned_claim_runs: a kind keeps the larger number of its last runs on
-    /// each node (resourceuse.py learn `retained`).
     pub meter_runs: usize, pub learned_claim_runs: usize,
-    /// gen3 placement.meter_max_rows: the (kind, node) rows the book keeps, the longest unlearned going first.
     pub meter_max_rows: usize,
     pub scratch_bash_cold_scoped_prior: bool,
     pub scratch_bash_cold_prior_kinds: usize,
@@ -452,7 +441,6 @@ pub struct ScratchAdmission { pub need: Option<u64>, pub family: Option<String> 
 #[derive(Debug, Clone)]
 struct BookRow { family: Option<String>, samples: Vec<Sample>, seen: u64 }
 
-/// (project, repo, kind id, node): gen3's row key less its executor, which a gen5 node name already names.
 type RowKey = (String, String, String, String);
 
 /// `slots`: each warm slot's latest exit by (project, repo, node, index), whichever kind ran in it. A row keeps a kind's
@@ -500,8 +488,6 @@ impl ScratchBook {
         let row = self.rows.entry((key.project, key.repo, key.kind, sample.host.clone()))
             .or_insert_with(|| BookRow { family: key.family.clone(), samples: Vec::new(), seen: 0 });
         if key.family.is_some() { row.family = key.family; }
-        // A terminal update of a run the row holds touches the row too (gen3 Book.learn stamps the row's seen on every
-        // learn), so a row still being learned is never the one meter_max_rows drops.
         row.seen = seen;
         if !sample.job_id.is_empty() {
             if let Some(old) = row.samples.iter_mut().find(|s| s.job_id == sample.job_id) {
@@ -594,11 +580,6 @@ impl ScratchBook {
     /// p90 where its kind has no witnessed run in any custody mode its job may build in. `family_prior` false reads its
     /// kind's runs alone: an ask the submitter stated stands over its family's prior (engine SCRATCH_ASK_STANDS), never
     /// over what its own kind measured.
-    ///
-    /// One witnessed mode is enough (12-12): a leased-slot run's figure is its room plus the whole slot before the exit
-    /// trim, the any-node `cold` figure scratch_need_on charges, so it bounds that kind's cold-room build too. A Rust job
-    /// that always leases (every gen5 land gate) never runs cold, and its cold mode's family prior (44 GB for `cargo
-    /// build`, from other kinds) outweighed its own 14 GB runs on every submit.
     pub fn admission_scratch(&self, key: &KindKey, ask_bytes: u64, compiler_use: CompilerUse, has_secrets: bool, family_prior: bool) -> ScratchAdmission {
         let (mut scratch, mut out) = (ask_bytes, ScratchAdmission { need: None, family: None });
         let targets = scratch_targets_for(compiler_use, has_secrets);
@@ -611,14 +592,6 @@ impl ScratchBook {
         out
     }
 
-    /// The hot disk a lease-possible run of `key` needs on `host` (gen3 80b289d89c / 1b6cf1bd0c, reshaped) when its lease
-    /// takes one of `slots` (JobEngine::next_slots): its room plus its slot growth over what that slot holds
-    /// (`slot_terms`, `SlotTerms::need`), the most over `slots` when which one is not known yet. None, the cold figure
-    /// `cold` (room plus a whole slot), unless every one of them reads warm: its latest exit kept it whole, no more than
-    /// `fresh_ms` ago and after `not_before_ms` (the node's last gc pass, or this fabd's start + node.gc_timeout_s), and
-    /// the book has warm terms for the job. Slots are the repo's, not the kind's, so any kind's exit reads a slot; a run
-    /// in another slot is no credit for it. 12-09: every node was charged one node's run of 53.5 GB, a cold build into an
-    /// empty slot, while a warm build there grew its slot by about 1 GB.
     #[allow(clippy::too_many_arguments)]
     pub fn scratch_need_on(&self, key: &KindKey, host: &str, slots: &[u64], ask: u64, cold: u64, now_ms: u64, fresh_ms: u64, not_before_ms: u64) -> Option<WarmNeed> {
         let terms = self.slot_terms(key, host)?;
@@ -633,13 +606,6 @@ impl ScratchBook {
         worst.filter(|w| w.need < cold)
     }
 
-    /// What the book says of a run of `key` on `host` that takes a warm slot (`SlotTerms`): its room (the largest room
-    /// reading of its leased runs anywhere), its slot growth over the bytes as leased (its warm leases on `host`, else on
-    /// any node: fab placement rebuild wave 2 F, codex 0712c01f, a lease whose kind had warm runs only elsewhere claimed
-    /// the cold figure over a slot already holding the bytes), and its own slot at its largest exit (on `host`, else on any
-    /// node, so a slot holding less than the kind's own refills up to it: `SlotTerms::need`). A kind with no warm lease
-    /// anywhere to read a growth from (bytes as leased > 0) takes its program family's terms (`family_terms`), never under
-    /// the room and slot its own runs show. None with neither: the lease claims the cold figure.
     pub fn slot_terms(&self, key: &KindKey, host: &str) -> Option<SlotTerms> {
         if !self.policy.learned_scratch { return None; }
         let own: Vec<&SlotUse> = self.kind_rows(&key.project, &key.repo, &key.kind).flat_map(leased_slot_uses).collect();
@@ -655,9 +621,9 @@ impl ScratchBook {
     }
 
     /// The warm terms of `key`'s program family at the percentile its cold prior uses (FAMILY_QUANTILE), under the same
-    /// switch (placement.scratch_family_prior): most of the queue is one-off `bash -c` commands, each its own kind with no
-    /// run to read (12-15: 13 such jobs waited on the cold figure). A slot's size is its repo's, so the family's warm runs
-    /// in this repo speak first, those of any repo only when it has none.
+    /// switch (placement.scratch_family_prior): most of the queue is one-off `bash -c` commands, each its own kind with
+    /// no run to read. A slot's size is its repo's, so the family's warm runs in this repo speak first, those of any
+    /// repo only when it has none.
     fn family_terms(&self, key: &KindKey) -> Option<SlotTerms> {
         let family = key.family.as_deref().filter(|_| self.policy.scratch_family_prior)?;
         let warm = |here: bool| -> Vec<(u64, u64, u64)> {
@@ -694,10 +660,6 @@ impl ScratchBook {
         self.kind_rows(project, repo, kind).flat_map(|r| r.samples.iter().cloned()).collect()
     }
 
-    /// Whether the book holds any scratch figure for `key`: a measured run of its own in any custody mode (a kind seen
-    /// only warm keeps gen3's rule, its ask, for a cold build), or its program family's prior in a mode its job may
-    /// build in (scratch_estimate). A kind with none is unseen, the one a fabd must not charge only its ask
-    /// (placement.scratch_unseen_floor).
     pub fn knows_scratch(&self, key: &KindKey, compiler_use: CompilerUse, has_secrets: bool) -> bool {
         self.kind_rows(&key.project, &key.repo, &key.kind).any(|r| r.samples.iter().any(|s| s.scratch_bytes.is_some()))
             || scratch_targets_for(compiler_use, has_secrets).into_iter()
@@ -705,13 +667,7 @@ impl ScratchBook {
     }
 }
 
-/// gen3's resource book as the book's samples, oldest first, each with when gen3 learned it (ms): each row's measured
-/// scratch end occupancies under gen3's own key, (project, repo, kind_identity's kind id, the node it ran on) with its
-/// program family, the key a gen5 run of the same command learns under (JobEngine::kind_key), so gen3's history and
-/// gen5's runs are one book (12-09: on a family skip, one tiny gen5 run of python3.14 put every python3.14 submit on
-/// 1 MiB). Cold evidence only: a sample keeps gen3's custody tag but no slot reading (slot_use), so it never nets a warm
-/// slot (scratch_need_on), and no memory (gen3 ran placement.learned_memory off). A row with no `node` is the node "".
-pub fn gen3_samples(doc: &Value) -> Vec<(u64, KindKey, Sample)> {
+pub fn prior_samples(doc: &Value) -> Vec<(u64, KindKey, Sample)> {
     let Some(rows) = doc.get("rows").and_then(Value::as_object).filter(|_| doc.get("v").and_then(Value::as_u64) == Some(1)) else { return Vec::new() };
     let mut seeds: Vec<(f64, KindKey, Sample)> = Vec::new();
     for row in rows.values() {
@@ -719,7 +675,6 @@ pub fn gen3_samples(doc: &Value) -> Vec<(u64, KindKey, Sample)> {
         let family = jstr(row, "family").map(str::to_owned);
         for s in row.get("samples").and_then(Value::as_array).into_iter().flatten() {
             let Some(scratch) = s.get("used").and_then(|u| u.get("scratch_bytes")).and_then(Value::as_f64).filter(|b| b.is_finite() && *b >= 0.0) else { continue };
-            // gen3 unmetered_of (resourceuse.py:216): the string marks of a list, so only a list naming one is unmetered.
             let unmetered = s.get("unmetered").and_then(Value::as_array).is_some_and(|a| a.iter().any(Value::is_string));
             seeds.push((s.get("at").and_then(Value::as_f64).unwrap_or(0.0),
                 KindKey { project: project.to_owned(), repo: repo.to_owned(), kind: kind.to_owned(), family: family.clone() },
@@ -792,14 +747,8 @@ pub struct DiskClaimPolicy {
     pub min_free_gb: u64, pub expected_disk_gb: u64, pub admission_reserve_bytes: u64,
 }
 
-/// gen3 fabd/defaults.json:221 `node.expected_disk_gb`: what a job's own run is expected to write, on top of
-/// node.min_free_gb in the placement floor, and what a kind the scratch book has never seen is charged
-/// (placement.scratch_unseen_floor). gen5 had 0 here, so a state root whose fabd.json names none (the live hub's)
-/// placed on 25 GB where gen3 placed on 57.
 pub const DEFAULT_NODE_EXPECTED_DISK_GB: u64 = 32;
 
-/// gen3 fabd/defaults.json `storage.admission_reserve_bytes` (1 GiB): kept free on a node's hot disk beside
-/// node.min_free_gb in the placement floor (executors.py disk_floor). gen5 had 0 here until 12-09.
 pub const DEFAULT_ADMISSION_RESERVE_BYTES: u64 = 1 << 30;
 
 impl Default for DiskClaimPolicy {
@@ -844,9 +793,6 @@ pub fn parse_target_slot_max_gb(raw: &Value) -> Result<Option<u64>, String> {
     match raw { Value::Null => Ok(None), Value::Number(n) => n.as_u64().map(Some).ok_or_else(|| ERR.into()), _ => Err(ERR.into()) }
 }
 
-/// The bound a job of a project carries: its config doc's `ci.target_slot_max_gb` (gen3 server.py:1551 copies it onto
-/// the job's spec, nodejob.slot_max_gb reads it), else the service's `job.target_slot_max_gb`. config.set refuses a doc
-/// whose value `parse_target_slot_max_gb` refuses, so one that is there anyway (a hand-written gen3 row) reads as unset.
 pub fn project_slot_max_gb(project_doc: Option<&Value>, service_default_gb: u64) -> SlotMaxBound {
     let own = project_doc.and_then(|d| d.get("ci")).and_then(|ci| ci.get("target_slot_max_gb"))
         .and_then(|v| parse_target_slot_max_gb(v).ok()).flatten();

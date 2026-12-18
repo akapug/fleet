@@ -8,10 +8,9 @@ import (
 	"sync"
 	"testing"
 
-	"github.com/akapug/fleet-gen5/go/fabclient"
+	"github.com/akapug/fleet/go/fabclient"
 )
 
-// Gen3 367f19c8e1: ending a later booking on the same host must not be the suggested command.
 func TestBookEndEarlyHintNamesReturnedID(t *testing.T) {
 	root := filepath.Join(t.TempDir(), "client-root")
 	startFakeServer(t, root, "demo", "repo", func(_ net.Conn, req map[string]any) (map[string]any, bool) {
@@ -36,9 +35,6 @@ func TestBookEndEarlyHintNamesReturnedID(t *testing.T) {
 	}
 }
 
-// TestRow4BookEndIdThroughRunRouted verifies the receiving bin/fabclient side of the gen5 fleetc
-// `fab book` handoff: `computeBind` sets FABD_CLIENT_ROOT and execs `bin/fabclient book HOST end --id B ...`
-// (and `execFabc` hands bound/--client-root/--help calls directly to `bin/fabclient`).
 func TestRow4BookEndIdThroughRunRouted(t *testing.T) {
 	rootDir := filepath.Join(t.TempDir(), "client-root")
 	var mu sync.Mutex

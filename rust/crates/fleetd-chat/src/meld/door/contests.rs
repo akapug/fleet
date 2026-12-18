@@ -1,9 +1,3 @@
-//! `contests` (gen3 parts/contest_projection.py, read by parts/meld.py's verb): converge's replay over the signed rows, per
-//! typed round from explicit CONTEST lines, never prose. A query only: nothing is written. The answer carries the projection
-//! gen3's transport carries (contests, aggregates, scope, unreadable_rooms), each object in gen3's key order, since
-//! `contests --json` prints the raw answer. Landed comes only from a typed land receipt; that read (contest_projection.landed
-//! over land/reads.py) is duty 04's (ledger row py_file:land/reads.py), so every contest here reads its landed sha as UNKNOWN
-//! (null) until that duty answers it, as gen3 does for a caller with no checkout.
 
 use super::*;
 

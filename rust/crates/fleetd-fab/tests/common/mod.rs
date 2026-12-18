@@ -1,7 +1,3 @@
-//! gen3's follower over job.wait (client/internal/fabd/follow.go:184-188, fabd/client.py:2137 at b0f0e5a8): a first wait
-//! carries no seen revision and answers at once; each next one passes back the revision it was handed, so it returns
-//! when the job next changes. A test that wants the end of a job loops the same way. Its whole budget is a few of the
-//! service's own wait ceilings (wait.max_ms), never a literal guess at how fast a loaded node places the job.
 #![allow(dead_code)]
 
 pub mod file_store;
@@ -11,14 +7,15 @@ use serde_json::{json, Value};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 /// How many full wait ceilings a follower spends before it hands back what it last saw.
 pub const FOLLOW_ROUNDS: u32 = 6;
 
-/// The bound on any step that must happen (a job reaching a state, a probe returning once released): a test waits on
-/// the event itself, and this only ends a wait for one that never comes. Loaded land pre-gates ran the suite at many
-/// times its quiet wall (12-11: 107 s against 18 s), so a test never needs the step within a time of its own.
+/// The bound on any step that must happen (a job reaching a state, a probe returning once released): a test waits
+/// on the event itself, and this only ends a wait for one that never comes. Loaded land pre-gates ran the suite at
+/// many times its quiet wall, so a test never needs the step within a time of its own.
 pub const PATIENCE: Duration = Duration::from_secs(20);
 
 /// Put a runnable copy of the executable `src` at `dst` for a test to exec, with no write descriptor on it left anywhere
@@ -49,6 +46,31 @@ pub fn eventually(within: Duration, mut check: impl FnMut() -> bool) -> bool {
         }
         std::thread::sleep(Duration::from_millis(10));
     }
+}
+
+/// A job can commit its terminal state while a worker still owns the store. Even after the last
+/// strong reference goes away, `SqliteStore::drop` closes SQLite before releasing `fabd.lock`.
+/// Wait for both before reopening `root`.
+pub fn close_for_restart(svc: FabService, root: &Path) {
+    let store = std::sync::Arc::downgrade(&svc.store());
+    drop(svc);
+    let lock_path = root.join(fleetd_fab::DEFAULT_LOCK_FILE_NAME);
+    let released = eventually(scale_duration(Duration::from_secs(10)), || {
+        if store.strong_count() != 0 {
+            return false;
+        }
+        match fleetd_infra::fs::LockGuard::try_exclusive(&lock_path) {
+            Ok(_guard) => true,
+            Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => false,
+            Err(err) => panic!("failed to probe {} after FabService drop: {err}", lock_path.display()),
+        }
+    });
+    assert!(
+        released,
+        "fabd.lock at {} still held after FabService drop (store strong_count={})",
+        lock_path.display(),
+        store.strong_count()
+    );
 }
 
 /// Multiplier derived from the node's measured `FAB_CORE_SPEED` (never tighter than 1.0x).
@@ -98,6 +120,33 @@ pub fn follow_to_running(call: impl FnMut(Value) -> Value, project: &str, job_id
     follow(call, project, job_id, wait_max_ms, |job| job["state"] == json!("RUNNING"))
 }
 
+/// Drop `svc` and wait until every background attempt thread has released `SqliteStore` and its `fabd.lock`
+/// before a test reopens `root`: the job's end is committed (and visible) while the worker thread can still hold
+/// its `Arc<Mutex<Box<dyn FabStore>>>` through `dispatch.ring()`, and `SqliteStore::drop` closes SQLite before
+/// unlocking `fabd.lock`. `FabService::drop` joins the dispatch round and the attempt pool, but a store owner can
+/// outlive it (a round or a caller still holding the `Arc`), so the reopen polls the lock instead of racing it.
+pub fn close(svc: FabService, root: &Path) {
+    let store = Arc::downgrade(&svc.store());
+    drop(svc);
+    let lock_path = root.join(fleetd_fab::DEFAULT_LOCK_FILE_NAME);
+    let released = eventually(scale_duration(Duration::from_secs(10)), || {
+        if store.strong_count() != 0 {
+            return false;
+        }
+        match fleetd_infra::fs::LockGuard::try_exclusive(&lock_path) {
+            Ok(_guard) => true,
+            Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => false,
+            Err(err) => panic!("failed to probe {} after FabService drop: {err}", lock_path.display()),
+        }
+    });
+    assert!(
+        released,
+        "fabd.lock at {} still held after FabService drop (store strong_count={})",
+        lock_path.display(),
+        store.strong_count()
+    );
+}
+
 /// Follow a job to its end on an in-process service, each wait clamped to the service's own wait.max_ms
 /// (FabConfig::job_wait_max_ms): the job's terminal record, or the last one seen when the budget ran out.
 pub fn wait_end(svc: &FabService, project: &str, job_id: impl AsRef<str>) -> Result<Value, FabError> {
@@ -118,8 +167,6 @@ pub fn wait_end(svc: &FabService, project: &str, job_id: impl AsRef<str>) -> Res
     }
 }
 
-/// A node's status and readings as a probe would record them (`NodeRecord::apply_report`): the fixture door that the
-/// status-flip `node.up`/`node.down` ops were before they became gen3's power verbs. `report` names the `host`.
 pub fn node_report(svc: &FabService, status: fleetd_fab::store::NodeStatus, report: Value) -> Result<Value, FabError> {
     let host = report.get("host").and_then(Value::as_str).ok_or_else(|| FabError::bad_request("report names no host"))?;
     let store = svc.store();
@@ -130,8 +177,6 @@ pub fn node_report(svc: &FabService, status: fleetd_fab::store::NodeStatus, repo
     Ok(json!({ "host": host, "status": status }))
 }
 
-/// The source scripts/test-workspace builds gen3's pinned Go clients from: go/client, gen3's client vendored
-/// at the ledger's pin, and nothing else (12-11: no job input or variable points a test at a gen3 export).
 fn kept_client_source() -> Result<PathBuf, String> {
     let vendored = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../go/client");
     if !vendored.join("go.mod").is_file() {
@@ -143,10 +188,7 @@ fn kept_client_source() -> Result<PathBuf, String> {
     Ok(vendored)
 }
 
-/// The unpatched gen3 `fabc` client. Honors `FABC_BIN` when supplied (scripts/test-workspace exports it);
-/// raw `cargo test` builds `./cmd/fabc` from vendored `go/client` once per test binary. Never falls back to an
-/// installed client.
-pub fn gen3_fabc() -> PathBuf {
+pub fn prior_fabc() -> PathBuf {
     static BUILT: std::sync::OnceLock<Result<PathBuf, String>> = std::sync::OnceLock::new();
     if let Some(named) = std::env::var_os("FABC_BIN").filter(|v| !v.is_empty()) {
         return PathBuf::from(named);
@@ -155,7 +197,7 @@ pub fn gen3_fabc() -> PathBuf {
         .get_or_init(|| {
             let tmp = Path::new(env!("CARGO_TARGET_TMPDIR"));
             fs::create_dir_all(tmp).map_err(|e| format!("create {}: {e}", tmp.display()))?;
-            let out = tmp.join(format!("fabc-gen3-{}", std::process::id()));
+            let out = tmp.join(format!("fabc-prior-{}", std::process::id()));
             let mut cmd = Command::new("go");
             cmd.current_dir(kept_client_source()?)
                 .env("GOTOOLCHAIN", "local")
@@ -179,5 +221,5 @@ pub fn gen3_fabc() -> PathBuf {
             Ok(out)
         })
         .clone()
-        .unwrap_or_else(|why| panic!("gen3's fabc client: {why}"))
+        .unwrap_or_else(|why| panic!("prior's fabc client: {why}"))
 }

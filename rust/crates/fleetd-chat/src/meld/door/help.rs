@@ -1,6 +1,3 @@
-//! The help ask and its answer (gen3 parts/meld.py `_help`, `_advise`), and a review HOLD's class (`_hold_class_flag`, through
-//! holdclass.rs): a stuck seat's one question to the seat that planned its work, as a meeting, answered once with PLAN,
-//! CORRECTION or STOP.
 
 use super::*;
 use crate::holdclass;

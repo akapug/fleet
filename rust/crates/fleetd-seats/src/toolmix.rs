@@ -1,12 +1,9 @@
-//! A seat's tool mix: a rolling count of its answered tool calls, its configured `pa` calls and its plain text-search reads
-//! (`grep`, `egrep`, `fgrep`, `rg`, `git grep`, `sed -n`), so `fleet capacity board` shows how each seat uses the
-//! prebugging tools (owner 12-12 21:45Z, relayed by meta: "optimal maximum use, and keep pushing the prebugging tools").
-//! 12-12: a one-off scan of 24 h of transcripts (77 GB read) counted 440 pa calls of 144253 tool calls fleet-wide beside
-//! 50994 plain greps; a board cannot read that way, so the hooks fold each call in as it settles.
-//!
 //! The file is `<root>/<seat_tools.dir>/<key>.json` (`key` the seat lowercased when it is a seat token, as the mood
-//! files key it): `{"v": 1, "seat", "bucket_s", "buckets": [[start, tools, pa, grep], ...]}`, one row per
-//! `seat_tools.bucket_s` that has a call, none older than `seat_tools.window_s`. [`note`] is the writer (fleetd-hooks
+//! files key it): `{"v": 1, "seat", "bucket_s", "buckets": [[start, tools, pa, grep, auto], ...]}`, one row per
+//! `seat_tools.bucket_s` that has a call, none older than `seat_tools.window_s`. `auto` counts fleet's OWN
+//! edit_check runs (edit_check.command executions, `note_check`) — never the seat's choice, so they sit in their
+//! own column apart from `pa`. Rows written before the column existed carry four numbers and still read (auto 0);
+//! readers that know only four ignore the fifth, so both directions stay compatible at `v` 1. [`note`] is the writer (fleetd-hooks
 //! settle/record.rs, once the call's counters committed): one bounded read of at most window/bucket rows, one bump, one
 //! replace, under the seat's own `<key>.lock`, never a rescan. [`read`] sums the rows inside the window for the board.
 
@@ -20,7 +17,6 @@ use serde_json::{json, Value};
 /// Where the files live, under the state root (the hooks' global dir).
 pub const DIR_KEY: &str = "seat_tools.dir";
 pub const DIR_DEFAULT: &str = ".state/seat-tools";
-/// The span the board sums: a day, the span the 12-12 transcript count read.
 pub const WINDOW_KEY: &str = "seat_tools.window_s";
 pub const WINDOW_DEFAULT: f64 = 86_400.0;
 /// One row's span: an hour, so a day is 24 rows and the window's edge is at most an hour coarse.
@@ -57,8 +53,9 @@ pub fn path(root: &Path, knobs: &Knobs, seat: &str) -> Option<PathBuf> {
     seat_key(seat).map(|key| root.join(&knobs.dir).join(format!("{key}.json")))
 }
 
-/// One row: its start and its three counts.
-type Row = [f64; 4];
+/// One row: its start and its counts — `tools`, `pa`, `grep`, and `auto` (fleet's own edit_check runs). The fifth
+/// number is optional on read so pre-`auto` rows still parse.
+type Row = [f64; 5];
 
 fn rows_of(doc: &Value) -> Vec<Row> {
     doc["buckets"]
@@ -68,7 +65,8 @@ fn rows_of(doc: &Value) -> Vec<Row> {
         .filter_map(|r| {
             let r = r.as_array()?;
             let n = |i: usize| r.get(i).and_then(Value::as_f64).filter(|f| f.is_finite() && *f >= 0.0);
-            Some([n(0)?, n(1)?, n(2)?, n(3)?])
+            // Columns 0-3 are the row; column 4 (`auto`) is absent on rows written before it existed.
+            Some([n(0)?, n(1)?, n(2)?, n(3)?, n(4).unwrap_or(0.0)])
         })
         .collect()
 }
@@ -77,6 +75,17 @@ fn rows_of(doc: &Value) -> Vec<Row> {
 /// nothing was written (no seat token, the lock or the write failed); a lost count is safe, a doubled one is not, so the
 /// caller writes it once its call's counters committed.
 pub fn note(root: &Path, knobs: &Knobs, seat: &str, at: f64, pa: bool, grep: bool) -> Result<(), String> {
+    bump(root, knobs, seat, at, [1.0, f64::from(u8::from(pa)), f64::from(u8::from(grep)), 0.0])
+}
+
+/// Fold one fleet-run edit_check execution into the seat's `auto` column: the check is fleet's own run of
+/// `edit_check.command`, not a call the seat chose, so it never touches `tools`, `pa` or `grep`.
+pub fn note_check(root: &Path, knobs: &Knobs, seat: &str, at: f64) -> Result<(), String> {
+    bump(root, knobs, seat, at, [0.0, 0.0, 0.0, 1.0])
+}
+
+/// `delta`: the row's `[tools, pa, grep, auto]` increments.
+fn bump(root: &Path, knobs: &Knobs, seat: &str, at: f64, delta: [f64; 4]) -> Result<(), String> {
     let key = seat_key(seat).ok_or_else(|| format!("seat_tools: {seat:?} is no seat token"))?;
     if !at.is_finite() {
         return Err("seat_tools: the call's time is no number".into());
@@ -94,18 +103,18 @@ pub fn note(root: &Path, knobs: &Knobs, seat: &str, at: f64, pa: bool, grep: boo
     rows.retain(|r| r[0] + knobs.bucket_s > at - knobs.window_s);
     match rows.iter_mut().find(|r| r[0] == start) {
         Some(r) => {
-            r[1] += 1.0;
-            r[2] += f64::from(u8::from(pa));
-            r[3] += f64::from(u8::from(grep));
+            for i in 0..4 {
+                r[i + 1] += delta[i];
+            }
         }
-        None => rows.push([start, 1.0, f64::from(u8::from(pa)), f64::from(u8::from(grep))]),
+        None => rows.push([start, delta[0], delta[1], delta[2], delta[3]]),
     }
     rows.sort_by(|a, b| a[0].total_cmp(&b[0]));
     let over = rows.len().saturating_sub(knobs.rows_kept());
     rows.drain(..over);
     let int = |f: f64| f as i64;
     let doc = json!({"v": 1, "seat": seat, "bucket_s": int(knobs.bucket_s),
-        "buckets": rows.iter().map(|r| json!([int(r[0]), int(r[1]), int(r[2]), int(r[3])])).collect::<Vec<_>>()});
+        "buckets": rows.iter().map(|r| json!([int(r[0]), int(r[1]), int(r[2]), int(r[3]), int(r[4])])).collect::<Vec<_>>()});
     let text = format!("{doc}\n");
     replace_unsynced(&path, text.as_bytes(), ReplaceOptions { mode: 0o644 }).map_err(|e| format!("seat_tools: {}: {e:?}", path.display()))
 }
@@ -130,13 +139,14 @@ pub fn read(root: &Path, knobs: &Knobs, seat: &str, now: f64) -> Value {
         return json!({"state": "unread", "window_s": window, "why": format!("{} is no JSON", path.display())});
     };
     let bucket = doc["bucket_s"].as_f64().filter(|b| *b > 0.0).unwrap_or(knobs.bucket_s);
-    let (mut tools, mut pa, mut grep) = (0i64, 0i64, 0i64);
+    let (mut tools, mut pa, mut grep, mut auto) = (0i64, 0i64, 0i64, 0i64);
     for r in rows_of(&doc).iter().filter(|r| r[0] + bucket > now - knobs.window_s && r[0] <= now) {
         tools += r[1] as i64;
         pa += r[2] as i64;
         grep += r[3] as i64;
+        auto += r[4] as i64;
     }
-    json!({"state": "measured", "window_s": window, "tools": tools, "pa": pa, "grep": grep})
+    json!({"state": "measured", "window_s": window, "tools": tools, "pa": pa, "grep": grep, "auto": auto})
 }
 
 /// The board's clause for one seat's reading: `tools 24h00m: pa N / grep M / tools T`, or what is unknown and why. The

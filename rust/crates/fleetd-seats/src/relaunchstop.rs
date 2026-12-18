@@ -1,30 +1,4 @@
 //! `fleet seat relaunch`'s stop-first: the seat's old process ends before its new one starts, so a seat never runs twice.
-//!
-//! Each step is gen3 fleetd/seats/verbs.py at 44710a080e:
-//! - the seat's live harness pids, by the census's main rows and the holders of its session (`_harness_pids`, :4374-4385);
-//! - its pane, by PID custody first: only a pane whose host names its leader, and whose leader is one of this seat's own
-//!   processes, is typed into or closed; a foreign or unknown leader refuses with nothing typed (`_relaunch_target_pane`,
-//!   :4386-4423);
-//! - `--now` (`_interrupt_and_start`, :4429-4488): the input box is proved empty before the Escape (:4452-4458), ONE
-//!   Escape (:4459-4465, interrupts.py:234-263), `seats.relaunch_now_settle_s` (:4466), the box proved empty again inside
-//!   the same `seats.relaunch_draft_wait_s` bound, since an interrupted turn can hand its queued words back (:4467-4469),
-//!   then the family's exit text with Enter (:4470-4472, harnesses.py:1094-1099). A person's draft is waited out through
-//!   [`crate::host::wait_empty`] (presence.py `wait_empty`) and refused naming it; Ctrl+U is never typed (:4841-4847);
-//! - `--no-drain`: its pane's process is ended, the tab kept where the host can ([`PaneHost::stop_in_place`]; gen3 closed the pane,
-//!   `_relaunch_run` :4740-4762 -> `_launch`'s stop-first arm, `_stop_pane` :2707). A process that does not end in the
-//!   bound keeps its tab: closing the pane sends it nothing stronger (Orca 1.4.310) and would cost the seat its place;
-//! - neither (a claude seat): its exit is typed with no Escape and Claude Code holds it to the turn end; the seat waker
-//!   starts the seat once its process is gone (crate::relaunchqueue), through the same [`custody_pane`];
-//! - then `_await_exit` (:4498-4522): wait `seats.relaunch_now_exit_s` for every pid to end, looking every
-//!   `seats.relaunch_now_look_s` and confirming the harness's exit dialog (`seats.relaunch_now_dialog`) once with Enter
-//!   when its tail shows it. A process still alive then is refused naming its pid, and nothing is started (:4476-4480).
-//!
-//! gen3 starts right after a `--no-drain` close; this port waits for the process there too, so a host whose close leaves the
-//! harness running cannot make a second one. One bound covers the pane's wait and the process's.
-//!
-//! NOT CARRIED: gen3's interrupt note and DM (interrupts.py `leave`/`mark`, :242-262; gen5 ports no interrupts module, so
-//! the Escape goes in with no note), and Orca's `capture_pane`/`replace` custody (:4448-4453, `_launch` :2604-2611): gen5's
-//! start makes a new pane once the old process is proved gone.
 
 use crate::census::Census;
 use crate::host::{BoxClock, HostError, PaneHost, Settings, Stopped};
@@ -32,10 +6,7 @@ use serde_json::{Map, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
-/// How long `--now` waits for the seat's input box to hold no person's text (gen3 `DRAFT_WAIT`, verbs.py:4847).
 pub const DRAFT_WAIT: &str = "seats.relaunch_draft_wait_s";
-/// The keys `--now` types raw: Escape interrupts a turn (one only: two on an empty input open the rewind menu), a carriage
-/// return confirms the exit dialog (gen3 `ESCAPE, ENTER`, verbs.py:4844).
 pub const ESCAPE: &str = "\u{1b}";
 pub const ENTER: &str = "\r";
 
@@ -49,7 +20,6 @@ pub enum Stop<'a> {
     End,
 }
 
-/// The bounds a stop-first reads, all settings (`fleetd/defaults.d/seats.json`; gen5's catalog `shipped_fleet.json`).
 pub struct Bounds {
     pub draft_wait_s: f64,
     pub settle_s: f64,
@@ -79,12 +49,10 @@ impl Bounds {
     }
 }
 
-/// What a family types to end its CLI at its prompt: a claude seat's `seats.relaunch_now_exit_text`, a vendor CLI's
-/// family word, else `None` (`--now` cannot end it by its pane; gen3 `harnesses.exit_text`, harnesses.py:1094-1099).
 pub fn exit_text(record: &Map<String, Value>, settings: &dyn Settings) -> Option<String> {
     match record.get("harness").and_then(Value::as_str) {
         Some("claude" | "claude-native" | "claude-proxy") => settings.text("seats.relaunch_now_exit_text").ok().filter(|t| !t.is_empty()),
-        Some(crate::recipe::VENDOR_CLI) => crate::recipe::family_of(record).and_then(|f| f.exit_text).map(str::to_owned),
+        Some(crate::recipe::VENDOR_CLI) => crate::recipe::program_row(record).and_then(|f| f.exit_text).map(str::to_owned),
         _ => None,
     }
 }
@@ -124,14 +92,21 @@ fn old_processes(seat: &str, record: &Map<String, Value>, census: &Census, proc_
         old.pids.entry(pid).or_insert_with(|| crate::wake::relaunch::stat_info(proc_root, pid).ok().map(|(_, born)| born));
     }
     old.leaders.extend(old.pids.keys().map(|p| i64::from(*p)));
+    // A seat started through a launch shell (`/bin/sh -c <cli> …`, the vendor-cli launch line) has that shell as its
+    // pane's leader. The session leader that is the direct parent of one of the seat's own processes is the seat's
+    // too; any other leader is not.
+    let proc = crate::census::RealProc { root: proc_root.to_owned() };
+    for pid in old.pids.keys().copied().collect::<Vec<_>>() {
+        if let Ok(Some(stat)) = crate::census::ProcFs::stat(&proc, pid) {
+            if stat.ppid > 1 && stat.ppid == stat.session {
+                old.leaders.insert(i64::from(stat.ppid));
+            }
+        }
+    }
     old
 }
 
-/// Whether `pid` is the one process a relaunch of `seat` would end: `--expect-pid` (gen3 verbs.py `_expect_held`, fleet-codex
-/// 11-27), asked by the callers that judged ONE process (crate::seatmem, crate::harnessver), so a seat that came back on
-/// another process since, or that runs two, is left alone. Read from the census the stop itself acts on
-/// ([`custody_pane`]), so the process proven here is the one typed into or closed. Its main processes decide; a holder of
-/// its session decides only when the census names none (a vendor CLI proven live by its family's own lock).
+/// Whether `pid` is the one process a relaunch of `seat` would end: `--expect-pid`, asked by the callers that judged ONE process (crate::seatmem, crate::harnessver), so a seat that came back on another process since, or that runs two, is left alone.
 pub fn expect_held(seat: &str, record: &Map<String, Value>, census: &Census, proc_root: &Path, pid: i32) -> Result<(), String> {
     if !census.complete() {
         return Err(format!("its process census did not read complete, so whether {seat} still runs as the process {pid} that was asked about is UNKNOWN"));
@@ -175,8 +150,6 @@ fn custody_target(host: &dyn PaneHost, seat: &str, record: &Map<String, Value>, 
     }
     let runs = pid_list(&old.pids);
     let panes = host.list(None).map_err(|e| format!("{verb}: {seat} runs ({runs}) but its pane host did not answer ({e}), so nothing was typed into it, nothing was stopped and nothing was started"))?;
-    // A HANDLE IS NEVER IDENTITY (gen3 :4402-4407): the env and record handles only find a candidate; the host's leader for
-    // it must be one of this seat's own processes before a key goes in.
     let live: Vec<_> = panes.iter().filter(|p| p.live()).collect();
     let by_pid = live.iter().find(|p| p.leader.is_some_and(|l| old.leaders.contains(&l)))
         .or_else(|| live.iter().find(|p| old.env_panes.contains(&p.handle)));
@@ -224,9 +197,7 @@ fn still_in_pane(host: &dyn PaneHost, target: &crate::host::Pane, pids: &BTreeMa
     })
 }
 
-/// The way past a box `--now` will not type over (12-12 18:52Z and 19:45Z, fleet-rebuild-qwen: a pi box held 1410 chars,
-/// `--now` refused twice after 120 s and the pi pid ran on): `--no-drain` ends the pane's process whatever its box
-/// holds, and the text in it goes with the process.
+/// The way past a box `--now` will not type over: `--no-drain` ends the pane's process whatever its box holds, and the text in it goes with the process.
 fn past_a_held_box(seat: &str) -> String {
     format!("`fleet seat relaunch {seat} --no-drain` ends its pane's process instead, with what its box holds")
 }
@@ -234,10 +205,37 @@ fn past_a_held_box(seat: &str) -> String {
 /// What a stop refused by its `still` says: the seat may be stopped only between turns, and it no longer reads so.
 pub const TURN_STARTED: &str = "a turn started, or its turn did not read, at its stop";
 
+/// Bounded escalation windows inside `seats.relaunch_now_exit_s` after a pane closes:
+/// give pane closure (`SIGHUP`/EOF) a brief window to finish cleanly, then `SIGTERM`, then `SIGKILL` + reap wait.
+const POST_CLOSE_GRACE_S: f64 = 2.0;
+const SIGTERM_GRACE_S: f64 = 5.0;
+const SIGKILL_REAP_S: f64 = 2.0;
+
+/// Deliver `sig` to each surviving proved seat PID (or its own process group when it is a group leader, sparing
+/// our own PID/PGID and any recycled PID whose start time no longer matches). Returns true if at least one signal
+/// was delivered.
+fn escalate_live(live: &BTreeMap<i32, Option<u64>>, sig: i32) -> bool {
+    let mut signaled = false;
+    for (&pid, &born) in live {
+        let Some(start) = born else { continue };
+        let Ok(pid_u32) = u32::try_from(pid) else { continue };
+        if matches!(
+            fleetd_infra::proc::signal_verified(pid_u32, start, sig),
+            Ok(
+                fleetd_infra::proc::VerifiedSignalOutcome::SignaledGroup
+                    | fleetd_infra::proc::VerifiedSignalOutcome::SignaledPid
+            )
+        ) {
+            signaled = true;
+        }
+    }
+    signaled
+}
+
 /// End `seat`'s live process `how` and wait for it: `Ok(typed)` (what went into its pane) once every one of its processes
 /// is gone, else `Err(why)`, with nothing started. `still` is asked last before the first key or close: an `Err` of it
 /// leaves the process untouched ([`TURN_STARTED`]). `verb` heads each refusal (`fleet seat relaunch --now`).
-#[allow(clippy::too_many_arguments)] // gen3 `_interrupt_and_start`'s own inputs (verbs.py:4429): seat, record, census, pane host, bounds
+#[allow(clippy::too_many_arguments)]
 pub fn stop_first(host: &dyn PaneHost, seat: &str, record: &Map<String, Value>, census: &Census, proc_root: &Path, how: &Stop<'_>, still: &dyn Fn() -> Result<(), String>, bounds: &Bounds, verb: &str, clock: &mut BoxClock<'_>) -> Result<Vec<String>, String> {
     let (target, pids) = custody_target(host, seat, record, census, proc_root, verb)?;
     let handle = target.handle.clone();
@@ -248,6 +246,7 @@ pub fn stop_first(host: &dyn PaneHost, seat: &str, record: &Map<String, Value>, 
         + &if e.code() == Some(crate::cliprompt::ASKING) { format!("; {}", past_a_held_box(seat)) } else { String::new() };
     let exit_s = if bounds.exit_s.is_finite() { bounds.exit_s.max(0.0) } else { 0.0 };
     let mut deadline = (clock.now)() + exit_s;
+    let mut escalate = false;
     match how {
         Stop::Interrupt { exit_text } => {
             let why = format!("`fleet seat relaunch {seat} --now`");
@@ -274,32 +273,92 @@ pub fn stop_first(host: &dyn PaneHost, seat: &str, record: &Map<String, Value>, 
             let ends = matches!(how, Stop::End);
             let owns = |pid, session| owns_process(&pids, proc_root, pid, session);
             typed.push(match host.stop_owned(&target, if ends { exit_s / 2.0 } else { exit_s }, &owns).map_err(refused)? {
-                Stopped::InPlace => format!("the process in its pane {handle} ended, its tab kept"),
+                Stopped::InPlace => {
+                    escalate = ends;
+                    format!("the process in its pane {handle} ended, its tab kept")
+                }
                 Stopped::NotYet if ends && still_in_pane(host, &target, &pids, census, proc_root, deadline - (clock.now)()) => {
                     host.stop(&handle).map_err(refused)?;
+                    escalate = true;
                     format!("its pane {handle} closed (its process had not ended)")
                 }
-                Stopped::NotYet => format!("a stop of the process in its pane {handle}, its tab kept"),
-                Stopped::Closed(why) if why.is_empty() => format!("its pane {handle} closed"),
-                Stopped::Closed(why) => format!("its pane {handle} closed ({why})"),
+                Stopped::NotYet => {
+                    escalate = ends;
+                    format!("a stop of the process in its pane {handle}, its tab kept")
+                }
+                Stopped::Closed(why) if why.is_empty() => {
+                    escalate = true;
+                    format!("its pane {handle} closed")
+                }
+                Stopped::Closed(why) => {
+                    escalate = true;
+                    format!("its pane {handle} closed ({why})")
+                }
             });
         }
     }
-    // gen3 `_await_exit` (:4498-4522).
     let look_s = if bounds.look_s.is_finite() { bounds.look_s.max(0.01) } else { 0.01 };
     let mut confirmed = bounds.dialog.is_empty() || !matches!(how, Stop::Interrupt { .. });
     let mut live = pids;
+    let can_escalate = escalate && proc_root == Path::new("/proc") && exit_s > 0.0;
+    let wait_start = (clock.now)();
+    let remaining = (deadline - wait_start).max(0.0);
+    let post_close_grace = POST_CLOSE_GRACE_S.min(remaining * 0.25);
+    let after_term = (remaining - post_close_grace).max(0.0);
+    let term_grace = SIGTERM_GRACE_S.min(after_term * 0.7);
+    let term_at = wait_start + post_close_grace;
+    let kill_at = term_at + term_grace;
+    let mut sent_term = false;
+    let mut sent_kill = false;
+    let mut kill_deadline: Option<f64> = None;
     loop {
         live.retain(|pid, born| !ended(proc_root, *pid, *born));
-        let left = deadline - (clock.now)();
+        let now = (clock.now)();
+        let left = deadline - now;
         if live.is_empty() {
             return Ok(typed);
         }
-        if !left.is_finite() || left <= 0.0 {
+        if can_escalate && !sent_term && now >= term_at {
+            sent_term = true;
+            if escalate_live(&live, fleetd_infra::proc::SIGTERM) {
+                typed.push("SIGTERM".to_owned());
+            }
+            live.retain(|pid, born| !ended(proc_root, *pid, *born));
+            if live.is_empty() {
+                return Ok(typed);
+            }
+        }
+        if can_escalate && sent_term && !sent_kill && now >= kill_at {
+            sent_kill = true;
+            if escalate_live(&live, fleetd_infra::proc::SIGKILL) {
+                typed.push("SIGKILL".to_owned());
+                kill_deadline = Some((now + SIGKILL_REAP_S).min(deadline));
+            }
+            live.retain(|pid, born| !ended(proc_root, *pid, *born));
+            if live.is_empty() {
+                return Ok(typed);
+            }
+        }
+        let eff_deadline = kill_deadline.unwrap_or(deadline);
+        let eff_left = eff_deadline - now;
+        if !eff_left.is_finite() || eff_left <= 0.0 || !left.is_finite() || left <= 0.0 {
             return Err(format!("{verb}: {seat} is still running after {}s, seats.relaunch_now_exit_s ({}); it was sent {} and nothing was started, so the seat never runs twice. Once it has ended, `fleet seat relaunch {seat}` starts it; `fleet seat stop {seat}` ends it by its pane",
                 bounds.exit_s, pid_list(&live), typed.join(", ")));
         }
-        (clock.sleep)(left.min(look_s));
+        let next_step = if can_escalate {
+            let next_stage = if !sent_term {
+                (term_at - now).max(1e-6)
+            } else if !sent_kill {
+                (kill_at - now).max(1e-6)
+            } else {
+                eff_left
+            };
+            let poll_cap = if sent_term { look_s.min(0.25) } else { look_s };
+            eff_left.min(poll_cap).min(next_stage)
+        } else {
+            left.min(look_s)
+        };
+        (clock.sleep)(next_step);
         if !confirmed && host.tail(&handle, bounds.tail_lines).is_ok_and(|tail| tail.contains(&bounds.dialog)) && host.send(&handle, ENTER, false).is_ok() {
             typed.push("Enter (its exit dialog)".to_owned());
             confirmed = true;
@@ -313,6 +372,36 @@ mod hardening_w3_tests {
     use crate::host::{Pane, Start};
 
     use std::sync::atomic::{AtomicBool, Ordering};
+
+    /// 369599 was the seat's own launch shell (`/bin/sh -c agy …`), session leader and parent of the seat's process
+    /// 370303. A session leader that is the direct parent of one of the seat's own processes is the seat's; any other
+    /// leader still is not.
+    #[test]
+    fn the_launch_shell_leading_the_seats_session_is_the_seats_own() {
+        let root = std::env::temp_dir().join(format!("relaunch-wrapper-leader-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let stat = |pid: i32, comm: &str, ppid: i32, session: i32, start: u64| {
+            let dir = root.join(pid.to_string());
+            std::fs::create_dir_all(&dir).unwrap();
+            let mut f: Vec<String> = vec!["S".into(), ppid.to_string(), session.to_string(), session.to_string()];
+            f.extend(std::iter::repeat_n("0".to_string(), 15));
+            f.push(start.to_string());
+            f.extend(std::iter::repeat_n("0".to_string(), 30));
+            std::fs::write(dir.join("stat"), format!("{pid} ({comm}) {}\n", f.join(" "))).unwrap();
+        };
+        stat(199, "sh", 1, 199, 50);
+        stat(200, "agy", 199, 199, 51);
+        stat(300, "sh", 1, 300, 60);
+        stat(301, "agy", 300, 290, 61);
+        let mut census = Census::default();
+        census.by_seat.insert("s".into(), vec![200, 301]);
+        let old = old_processes("s", &Map::new(), &census, &root);
+        assert!(old.leaders.contains(&199), "the launch shell leading the seat's session is its own: {:?}", old.leaders);
+        assert!(!old.leaders.contains(&300), "a parent that does not lead the seat's session is not: {:?}", old.leaders);
+        assert!(!old.leaders.contains(&1), "init is never a seat's: {:?}", old.leaders);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
 
     #[derive(Default)]
     struct FakeHost {
@@ -393,5 +482,386 @@ mod hardening_w3_tests {
         let err = stop_first(&host, "s", &Map::new(), &census, Path::new("/proc"), &Stop::Close, &|| Ok(()), &bounds, "test", &mut clock).unwrap_err();
         assert!(err.contains("still running"), "{err}");
         assert_eq!(sleeps, 0);
+    }
+
+    #[test]
+    fn ended_reads_live_survivor_reused_birth_and_missing_pid_through_infra_seam() {
+        use crate::census::ProcFs;
+
+        let pid = std::process::id() as i32;
+        let proc_root = Path::new("/proc");
+        let stat = crate::census::RealProc::default()
+            .stat(pid)
+            .expect("live RealProc stat")
+            .expect("live process is not zombie");
+        let (state, start) = crate::wake::relaunch::stat_info(proc_root, pid)
+            .expect("stat_info on /proc must read live process");
+        assert_ne!(state, "Z");
+        assert_eq!(start, stat.starttime, "stat_info and RealProc::stat must share the exact starttime unit");
+        assert!(!ended(proc_root, pid, None), "live survivor must not read as ended");
+        assert!(!ended(proc_root, pid, Some(stat.starttime)), "matching birth must not read as ended");
+        assert!(ended(proc_root, pid, Some(stat.starttime.wrapping_add(1))), "mismatched birth proves pid reuse");
+        assert!(ended(proc_root, 999_999_999, None), "absent pid must read as ended");
+    }
+}
+
+#[cfg(all(test, unix))]
+mod stop_escalation_tests {
+    use super::*;
+    use crate::host::{Pane, Start};
+    use std::cell::Cell;
+    use std::io::{BufRead, BufReader};
+    use std::os::unix::process::{CommandExt, ExitStatusExt};
+    use std::process::{Child, Command, Stdio};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::Duration;
+
+    /// Ensures any spawned process group is cleaned up even if an assertion panics.
+    struct GroupGuard {
+        child: Option<Child>,
+        pgid: i32,
+    }
+
+    impl GroupGuard {
+        fn spawn(script: &str) -> (Self, BufReader<std::process::ChildStdout>) {
+            let mut child = Command::new("/bin/sh")
+                .args(["-c", script])
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .process_group(0)
+                .spawn()
+                .expect("spawn test process group");
+            let pgid = child.id() as i32;
+            let stdout = BufReader::new(child.stdout.take().expect("piped stdout"));
+            (Self { child: Some(child), pgid }, stdout)
+        }
+
+        fn pid(&self) -> i32 {
+            self.pgid
+        }
+
+        fn wait(&mut self) -> std::process::ExitStatus {
+            self.child.as_mut().expect("child still owned").wait().expect("wait child")
+        }
+    }
+
+    impl Drop for GroupGuard {
+        fn drop(&mut self) {
+            if self.pgid > 1 {
+                let _ = fleetd_infra::proc::signal_group(self.pgid, fleetd_infra::proc::SIGKILL);
+            }
+            if let Some(mut child) = self.child.take() {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+        }
+    }
+
+    /// Mimics a pane host like tmux whose `stop` closes the pane without ending a SIGHUP-immune process.
+    struct FakeCloseHost {
+        leader: i64,
+        closed: AtomicBool,
+    }
+
+    impl FakeCloseHost {
+        fn new(leader: i32) -> Self {
+            Self { leader: i64::from(leader), closed: AtomicBool::new(false) }
+        }
+    }
+
+    impl PaneHost for FakeCloseHost {
+        fn name(&self) -> &str { "fake-tmux" }
+        fn present(&self) -> bool { true }
+        fn list(&self, _timeout: Option<f64>) -> Result<Vec<Pane>, HostError> {
+            Ok(vec![Pane { handle: "p1".into(), alive: true, leader: Some(self.leader), pty: Some("pty0".into()), ..Pane::default() }])
+        }
+        fn start(&self, _start: &Start) -> Result<String, HostError> { Ok("p1".into()) }
+        fn tail(&self, _handle: &str, _lines: usize) -> Result<String, HostError> { Ok(String::new()) }
+        fn send(&self, _handle: &str, _text: &str, _enter: bool) -> Result<(), HostError> { Ok(()) }
+        fn stop(&self, _handle: &str) -> Result<(), HostError> {
+            self.closed.store(true, Ordering::SeqCst);
+            Ok(())
+        }
+    }
+
+    /// Mimics an Orca-style host that keeps the tab (`Stopped::NotYet`) on `stop_in_place`.
+    struct FakeKeepTabHost {
+        leader: i64,
+    }
+
+    impl PaneHost for FakeKeepTabHost {
+        fn name(&self) -> &str { "fake-orca" }
+        fn present(&self) -> bool { true }
+        fn list(&self, _timeout: Option<f64>) -> Result<Vec<Pane>, HostError> {
+            Ok(vec![Pane { handle: "p1".into(), alive: true, leader: Some(self.leader), pty: Some("pty0".into()), ..Pane::default() }])
+        }
+        fn start(&self, _start: &Start) -> Result<String, HostError> { Ok("p1".into()) }
+        fn tail(&self, _handle: &str, _lines: usize) -> Result<String, HostError> { Ok(String::new()) }
+        fn send(&self, _handle: &str, _text: &str, _enter: bool) -> Result<(), HostError> { Ok(()) }
+        fn stop(&self, _handle: &str) -> Result<(), HostError> { Ok(()) }
+        fn stop_in_place(&self, _handle: &str, _within_s: f64) -> Result<Stopped, HostError> {
+            Ok(Stopped::NotYet)
+        }
+    }
+
+    fn census_for(pid: i32, starttime: u64) -> Census {
+        let mut census = Census::default();
+        census.rows.push(crate::census::Row {
+            pid,
+            ppid: 1,
+            starttime,
+            comm: "opencode".into(),
+            kind: crate::census::Kind::Vendor,
+            cli: "vendor",
+            seat: Some("demo".into()),
+            home: None,
+            attribution: "test",
+            session: None,
+            session_via: None,
+            family_env: None,
+            session_shared: false,
+            harness_pid: None,
+            cwd: None,
+            pane: Some("p1".into()),
+            leader: Some(pid),
+            parent_pid: None,
+            headless: false,
+            child: false,
+        });
+        census.by_seat.insert("demo".into(), vec![pid]);
+        census
+    }
+
+    fn stop_bounds() -> Bounds {
+        Bounds {
+            draft_wait_s: 0.0,
+            settle_s: 0.0,
+            exit_s: 20.0,
+            look_s: 0.5,
+            dialog: String::new(),
+            tail_lines: 1,
+            presence_settle_s: 0.0,
+        }
+    }
+
+    fn read_line(reader: &mut BufReader<std::process::ChildStdout>) -> String {
+        let mut line = String::new();
+        let n = reader.read_line(&mut line).expect("read child handshake");
+        assert!(n > 0, "child exited before handshake");
+        line.trim().to_owned()
+    }
+
+    /// Runs `stop_first` with a deterministic virtual clock plus one kernel `wait_gone` check per escalation stage
+    /// (zero `std::thread::sleep`), so real signal delivery is observed deterministically without wall-clock races.
+    fn run_stop_with_clock(
+        host: &dyn PaneHost,
+        census: &Census,
+        how: &Stop<'_>,
+        watch_pid: Option<u32>,
+        term_wait: Duration,
+        kill_wait: Duration,
+    ) -> Result<Vec<String>, String> {
+        let bounds = stop_bounds();
+        let now = Cell::new(0.0f64);
+        let waited_term = Cell::new(false);
+        let waited_kill = Cell::new(false);
+        let mut clock_now = || now.get();
+        let mut clock_sleep = |dt: f64| {
+            if let Some(pid) = watch_pid {
+                let t = now.get();
+                if t >= 2.0 && !waited_term.replace(true) {
+                    let _ = fleetd_infra::wait::wait_gone(pid, Some(term_wait));
+                } else if t >= 7.0 && !waited_kill.replace(true) {
+                    let _ = fleetd_infra::wait::wait_gone(pid, Some(kill_wait));
+                }
+            }
+            now.set(now.get() + dt);
+        };
+        let mut clock = BoxClock { sleep: &mut clock_sleep, now: &mut clock_now };
+        stop_first(host, "demo", &Map::new(), census, Path::new("/proc"), how, &|| Ok(()), &bounds, "fleet seat stop", &mut clock)
+    }
+
+    #[test]
+    fn stop_end_escalates_to_sigterm_and_cleans_up_process_group_children() {
+        let (mut group, mut out) = GroupGuard::spawn(
+            "trap '' HUP; sleep 300 >/dev/null 2>&1 & echo \"$!\"; wait",
+        );
+        let child_pid: u32 = read_line(&mut out).parse().expect("grandchild pid");
+        let leader_pid = group.pid();
+        let (_, leader_start) = crate::wake::relaunch::stat_info(Path::new("/proc"), leader_pid)
+            .expect("live leader stat_info");
+        let census = census_for(leader_pid, leader_start);
+        let host = FakeCloseHost::new(leader_pid);
+
+        let typed = run_stop_with_clock(
+            &host,
+            &census,
+            &Stop::End,
+            Some(leader_pid as u32),
+            Duration::from_secs(2),
+            Duration::from_secs(2),
+        )
+        .expect("stop_first must terminate a SIGHUP-immune process group via SIGTERM");
+
+        assert!(host.closed.load(Ordering::SeqCst), "pane was closed first");
+        assert!(typed.iter().any(|s| s.contains("SIGTERM")), "expected SIGTERM in {typed:?}");
+        assert!(!typed.iter().any(|s| s.contains("SIGKILL")), "clean SIGTERM exit must not escalate to SIGKILL: {typed:?}");
+        let status = group.wait();
+        assert_eq!(status.signal(), Some(fleetd_infra::proc::SIGTERM), "leader must end via SIGTERM: {status:?}");
+        assert!(
+            fleetd_infra::wait::wait_gone(child_pid, Some(Duration::from_secs(5))).expect("wait_gone child"),
+            "process-group child {child_pid} must die with its leader"
+        );
+    }
+
+    #[test]
+    fn stop_end_escalates_to_sigkill_when_process_ignores_sigterm() {
+        let (mut group, mut out) = GroupGuard::spawn(
+            "trap '' HUP TERM; (trap '' HUP TERM; exec sleep 300) >/dev/null 2>&1 & echo \"$!\"; wait",
+        );
+        let child_pid: u32 = read_line(&mut out).parse().expect("grandchild pid");
+        let leader_pid = group.pid();
+        let (_, leader_start) = crate::wake::relaunch::stat_info(Path::new("/proc"), leader_pid)
+            .expect("live leader stat_info");
+        let census = census_for(leader_pid, leader_start);
+        let host = FakeCloseHost::new(leader_pid);
+
+        let typed = run_stop_with_clock(
+            &host,
+            &census,
+            &Stop::End,
+            Some(leader_pid as u32),
+            Duration::from_millis(100),
+            Duration::from_secs(2),
+        )
+        .expect("stop_first must fall back to SIGKILL when SIGTERM is ignored");
+
+        assert!(typed.iter().any(|s| s.contains("SIGTERM")), "expected SIGTERM before SIGKILL: {typed:?}");
+        assert!(typed.iter().any(|s| s.contains("SIGKILL")), "expected SIGKILL fallback in {typed:?}");
+        let status = group.wait();
+        assert_eq!(status.signal(), Some(fleetd_infra::proc::SIGKILL), "leader must end via SIGKILL: {status:?}");
+        assert!(
+            fleetd_infra::wait::wait_gone(child_pid, Some(Duration::from_secs(5))).expect("wait_gone child"),
+            "SIGTERM-immune process-group child {child_pid} must die on SIGKILL"
+        );
+    }
+
+    #[test]
+    fn stop_end_signals_only_target_pid_when_not_group_leader() {
+        let (_group, mut out) = GroupGuard::spawn(
+            "sleep 300 >/dev/null 2>&1 & t=$!; sleep 300 >/dev/null 2>&1 & b=$!; echo \"$t $b\"; wait",
+        );
+        let line = read_line(&mut out);
+        let mut parts = line.split_whitespace();
+        let target_pid: i32 = parts.next().expect("target pid").parse().expect("parse target");
+        let bystander_pid: i32 = parts.next().expect("bystander pid").parse().expect("parse bystander");
+        let (_, target_start) = crate::wake::relaunch::stat_info(Path::new("/proc"), target_pid)
+            .expect("target stat_info");
+        let (_, bystander_start) = crate::wake::relaunch::stat_info(Path::new("/proc"), bystander_pid)
+            .expect("bystander stat_info");
+        let census = census_for(target_pid, target_start);
+        let host = FakeCloseHost::new(target_pid);
+
+        let typed = run_stop_with_clock(
+            &host,
+            &census,
+            &Stop::End,
+            Some(target_pid as u32),
+            Duration::from_secs(2),
+            Duration::from_secs(2),
+        )
+        .expect("non-group-leader target must be signaled by pid");
+
+        assert!(typed.iter().any(|s| s.contains("SIGTERM")), "expected SIGTERM in {typed:?}");
+        assert!(
+            fleetd_infra::wait::wait_gone(target_pid as u32, Some(Duration::from_secs(5))).expect("wait_gone target"),
+            "target pid {target_pid} must be gone"
+        );
+        assert!(
+            !ended(Path::new("/proc"), bystander_pid, Some(bystander_start)),
+            "shared-group sibling {bystander_pid} must survive when target is not group leader"
+        );
+    }
+
+    #[test]
+    fn stop_end_spares_recycled_pid_and_refuses_self_pid_and_pgid() {
+        // 1. Recycled PID: mismatched start time must leave the unrelated live process untouched.
+        let (bystander, mut out) = GroupGuard::spawn("echo ready; exec sleep 300");
+        assert_eq!(read_line(&mut out), "ready");
+        let bystander_pid = bystander.pid();
+        let (_, real_start) = crate::wake::relaunch::stat_info(Path::new("/proc"), bystander_pid)
+            .expect("bystander stat_info");
+        let stale_census = census_for(bystander_pid, real_start.wrapping_add(1));
+        let host = FakeCloseHost::new(bystander_pid);
+        let _ = run_stop_with_clock(&host, &stale_census, &Stop::End, None, Duration::ZERO, Duration::ZERO);
+        assert!(
+            !ended(Path::new("/proc"), bystander_pid, Some(real_start)),
+            "recycled pid {bystander_pid} with mismatched starttime must never be signaled"
+        );
+
+        // 2. Own PID: stop_first must refuse to signal itself and return still-running.
+        let own_pid = std::process::id() as i32;
+        let (_, own_start) = crate::wake::relaunch::stat_info(Path::new("/proc"), own_pid)
+            .expect("own stat_info");
+        let self_census = census_for(own_pid, own_start);
+        let self_host = FakeCloseHost::new(own_pid);
+        let err = run_stop_with_clock(&self_host, &self_census, &Stop::End, None, Duration::ZERO, Duration::ZERO)
+            .expect_err("self pid must never be signaled");
+        assert!(err.contains("still running") && !err.contains("SIGTERM") && !err.contains("SIGKILL"), "{err}");
+
+        // 3. Own PGID (when distinct from own PID, e.g. test runner process group leader): must never be signaled.
+        // fail-open-allow: test reads own /proc/self/stat to obtain test runner pgid
+        let own_pgid = std::fs::read_to_string("/proc/self/stat")
+            .ok()
+            .and_then(|raw| raw.rsplit_once(')').and_then(|(_, tail)| tail.split_whitespace().nth(2)?.parse::<i32>().ok()))
+            .filter(|&pg| pg > 1 && pg != own_pid);
+        if let Some(own_pgid) = own_pgid {
+            if let Ok((_, pgid_start)) = crate::wake::relaunch::stat_info(Path::new("/proc"), own_pgid) {
+                let pgid_census = census_for(own_pgid, pgid_start);
+                let pgid_host = FakeCloseHost::new(own_pgid);
+                let err = run_stop_with_clock(&pgid_host, &pgid_census, &Stop::End, None, Duration::ZERO, Duration::ZERO)
+                    .expect_err("own pgid leader must never be signaled");
+                assert!(err.contains("still running") && !err.contains("SIGTERM") && !err.contains("SIGKILL"), "{err}");
+                assert!(!ended(Path::new("/proc"), own_pgid, Some(pgid_start)), "own pgid leader must remain alive");
+            }
+        }
+    }
+
+    #[test]
+    fn stop_close_escalates_after_pane_closed_but_not_when_tab_kept() {
+        // 1. Host closed the pane (tmux `relaunch --no-drain`): surviving process escalates via SIGTERM.
+        let (mut group, mut out) = GroupGuard::spawn("trap '' HUP; echo ready; exec sleep 300");
+        assert_eq!(read_line(&mut out), "ready");
+        let leader_pid = group.pid();
+        let (_, leader_start) = crate::wake::relaunch::stat_info(Path::new("/proc"), leader_pid)
+            .expect("leader stat_info");
+        let census = census_for(leader_pid, leader_start);
+        let close_host = FakeCloseHost::new(leader_pid);
+        let typed = run_stop_with_clock(
+            &close_host,
+            &census,
+            &Stop::Close,
+            Some(leader_pid as u32),
+            Duration::from_secs(2),
+            Duration::from_secs(2),
+        )
+        .expect("Stop::Close after Stopped::Closed must escalate to SIGTERM");
+        assert!(typed.iter().any(|s| s.contains("SIGTERM")), "{typed:?}");
+        let status = group.wait();
+        assert_eq!(status.signal(), Some(fleetd_infra::proc::SIGTERM), "{status:?}");
+
+        // 2. Host kept the tab (`Stopped::NotYet`, Orca same-pane): Stop::Close must NOT signal the process.
+        let (kept, mut out2) = GroupGuard::spawn("echo ready; exec sleep 300");
+        assert_eq!(read_line(&mut out2), "ready");
+        let kept_pid = kept.pid();
+        let (_, kept_start) = crate::wake::relaunch::stat_info(Path::new("/proc"), kept_pid)
+            .expect("kept stat_info");
+        let kept_census = census_for(kept_pid, kept_start);
+        let keep_host = FakeKeepTabHost { leader: i64::from(kept_pid) };
+        let err = run_stop_with_clock(&keep_host, &kept_census, &Stop::Close, None, Duration::ZERO, Duration::ZERO)
+            .expect_err("Stop::Close with Stopped::NotYet must keep the tab and refuse without signaling");
+        assert!(err.contains("still running") && !err.contains("SIGTERM") && !err.contains("SIGKILL"), "{err}");
+        assert!(!ended(Path::new("/proc"), kept_pid, Some(kept_start)), "process in kept tab must remain alive");
     }
 }

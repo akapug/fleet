@@ -1,7 +1,3 @@
-//! The capacity probe (gen3 fleetd/capwords.py `probe`, `Ticker`): the cap rule table (`capacity.rules`) applied to the
-//! cached readings, on duty 5's clock every `capacity.probe_interval_s` (`timer:pass:capacity-probe`, writing as fleetd
-//! itself) and on demand (`fleet capacity probe [--dry] [--json]`).
-//!
 //! A rule HOLDS when any matching row trips it, is CLEAR when every candidate row read and none trips, and is UNKNOWN when
 //! any candidate yields no metric or its source did not read: an UNKNOWN never writes, never clears (a reading that did
 //! not read is never a measured clear). Per target, a holding rule writes its cap word (the lowest numeric cap of the
@@ -14,14 +10,6 @@
 //! window that is over, a stale account and a seat moved to an account that does not read hold nothing. A census that did
 //! not read, or a seat not running, keeps it until that reset. Each write goes through
 //! `fleet capacity set`'s own door (capverbs.rs) and one line to the fleet intent log (`home.intent_log_file`).
-//!
-//! SOURCES. `native`: the freshest native usage history row per Claude account (`capacity.native_history`), its
-//! `7d` gauge's utilization as `longest_pct` and its `5h` gauge's as `window_5h_pct`; a stale, refused or
-//! windowless row yields none for `longest_pct`, and `window_5h_pct` reads while the row is fresh and readable
-//! (`ok` or `no-window`). `codex-pool`: UNKNOWN in
-//! gen5, naming why: gen3 rechecks the budget snapshot's rows against the native Codex pool policy
-//! (fleetd/codexstore.py `budget_rows`), which gen5 does not read yet, and a row the policy withholds must not trip a
-//! rule.
 
 #[cfg(test)]
 mod read_budget;
@@ -38,8 +26,6 @@ use std::time::Duration;
 
 pub const PASS_ID: &str = "timer:pass:capacity-probe";
 pub const PASS_DOC: &str = "the capacity probe: the cap rule table over the cached readings, every capacity.probe_interval_s";
-/// The group target (task/13679): every seat the census places on a Claude account. A rule on it writes a CEILING per
-/// seat, never a cap word, so a person's standing word is never edited and counts again when the ceiling goes.
 pub const NATIVE_SEATS: &str = "native-seats";
 const PREMISE: &str = "capacity-rule-";
 const NATIVE_FAMILY: &str = "anthropic";
@@ -86,7 +72,6 @@ impl NativeHistory {
         self.stamp = stamp;
         let tail = fleetd_infra::ledger_resume::fold_bounded(path, &mut self.slot, 64 << 20, BTreeMap::new,
             |best, _, line| observe(best, line.as_bytes()));
-        // gen3 read_native: a history that does not open is no row, never the previous reading.
         let (Ok(tail), Some((_, best))) = (tail, &self.slot) else { return Vec::new() };
         if tail.is_empty() { return native_rows(best, now, fresh_s); }
         // A parseable last row counts even without a newline, but it can still change on append.
@@ -96,7 +81,6 @@ impl NativeHistory {
     }
 }
 
-/// gen3 `native_rows`: the freshest observation per native account as {state, longest_pct, account, label, read_at}.
 fn native_rows(best: &BTreeMap<String, Value>, now: f64, fresh_s: f64) -> Vec<Value> {
     let mut one: BTreeMap<String, ((bool, f64), Value)> = BTreeMap::new();
     for (acct, row) in best {
@@ -152,11 +136,6 @@ fn metric(source: &str, metric: &str, row: &Value) -> Option<f64> {
         ("codex-pool", "bonus_credits") => num(&row["reset_credits"]["bonus"]),
         ("codex-pool", "reset_credits") => num(&row["reset_credits"]["available"]),
         (_, "longest_pct") => num(&row["longest_pct"]),
-        // The 5h window's own percent (task/13679): the row keeps five_h_pct unfiltered for
-        // burnreset, which re-checks state itself; a rule reads it only while the observation is
-        // fresh and its status allowed/blocked — "ok" or "no-window" (the 7d gauge missing does not
-        // stale a 5h reading). A stale or refused row, or one of a window that has reset since, yields none, so the rule
-        // reads UNKNOWN.
         (_, "window_5h_pct") => num(&row["five_h_pct"])
             .filter(|_| matches!(row["state"].as_str(), Some("ok" | "no-window")) && row["five_h_over"] != true),
         _ => None,
@@ -192,7 +171,6 @@ fn g(v: f64) -> String {
     crate::stated::g(v)
 }
 
-/// gen3 `evaluate`: (verdict, measured, detail).
 fn evaluate(rule: &Value, rows: &[Value]) -> (&'static str, Option<f64>, String) {
     let text = |k: &str| rule[k].as_str().unwrap_or_default().to_owned();
     let (src, met, op, value) = (text("source"), text("metric"), text("op"), rule["value"].as_f64().unwrap_or_default());
@@ -228,7 +206,6 @@ fn window_reset(rule: &Value, rows: &[Value], now: f64) -> Option<f64> {
     rows.iter().filter(|r| identities(src, r).contains(&account)).filter_map(|r| num(&r[key])).filter(|at| *at > now).min_by(f64::total_cmp)
 }
 
-/// The owner's day `capacity.rule_word_days` ahead (gen3 `until_day`).
 fn until_day(verb: &Verb, s: &Settings) -> String {
     let days = s.number("capacity.rule_word_days").unwrap_or(0.0).max(0.0) as i64;
     let zone = (Path::new(&s.text("clock.zoneinfo_dir")).to_path_buf(), s.text("clock.zone"));
@@ -247,7 +224,6 @@ fn intent(root: &Path, s: &Settings, line: &str, now: f64) -> Option<String> {
     let path = root.join(crate::meters::expand(&s.text("home.intent_log_file")));
     let row = format!("{} {WHO}: {}\n", crate::clock::utc_stamp(now), line.replace(['\r', '\n'], " "));
     let wrote = path.parent().map_or(Ok(()), fleetd_infra::fs::create_private_dirs).and_then(|()| {
-        // fail-open-allow: no fail-open (the error is returned and the probe's record names it); gen3 capwords `_intent` appends one text line
         let mut opts = std::fs::OpenOptions::new();
         opts.create(true).append(true);
         let mut f = fleetd_infra::fs::open_no_follow(&path, &mut opts, true)?;
@@ -273,8 +249,6 @@ fn draws_claude(inputs: &crate::capacity::Inputs, seat: &str) -> bool {
     }
 }
 
-/// gen3 `probe`: one pass over the rule table; its record (evaluations, applied, held, unknown, unchanged, orphans, errors),
-/// then the burn-to-reset mode's pass (burnreset.rs) over the same native rows, its words written through the same door.
 pub(crate) fn probe(verb: &Verb, dry: bool, doors: &crate::burnreset::Doors) -> Value {
     probe_with_history(verb, dry, doors, &mut NativeHistory::default())
 }
@@ -523,7 +497,6 @@ fn probe_with_history(verb: &Verb, dry: bool, doors: &crate::burnreset::Doors, h
     out
 }
 
-/// gen3 `probe_lines`.
 fn lines(got: &Value) -> Vec<String> {
     let list = |k: &str| got[k].as_array().cloned().unwrap_or_default();
     let t = |v: &Value, k: &str| capverbs::plain(&v[k]);
@@ -564,7 +537,6 @@ pub(crate) fn serve(verb: &Verb, rest: &[String]) -> CliAnswer {
     CliAnswer::out(rc, lines(&got))
 }
 
-/// The probe on duty 5's clock: one pass every `capacity.probe_interval_s`, writing as fleetd itself (gen3 `Ticker`).
 pub struct Pass {
     root: PathBuf,
     history: NativeHistory,
@@ -721,9 +693,6 @@ mod tests {
                           {"label": "5h", "utilization": five_h, "reset": now + 3600.0}]}).to_string()
     }
 
-    /// task/13679, the whole chain in a scratch home: a seat with its own word 3 at 85% of its account's 5h
-    /// window gets a ceiling of 0 at the door, its word stays 3 untouched, and after the reset the word is 3 again.
-    /// RED BEFORE (8c34ebad23): no ceiling list, no account=own, no group target.
     #[test]
     fn the_5h_ceiling_bounds_a_seat_own_word_and_lets_go_after_the_reset() {
         let root = scratch("ceiling");
@@ -775,8 +744,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
-    /// task/13679: a ceiling left over a deleted rule is swept, but never while a seat-following rule is still in the
-    /// table: a seat that is down or a census that did not read must not free it. RED BEFORE: nothing swept ceilings.
     #[test]
     fn a_deleted_seat_rule_sweeps_its_ceiling_but_a_standing_one_keeps_it() {
         let root = scratch("sweep");
@@ -869,7 +836,6 @@ mod tests {
 
     use crate::capacity::Limit::Lanes;
 
-    /// 12-15, task/13679: the ceiling ends at the reset it was judged by, at the reader: no pass runs after it.
     #[test]
     fn a_ceiling_ends_at_its_windows_reset_with_no_pass_run() {
         let hot = Hot::new("reset");
@@ -941,7 +907,6 @@ mod tests {
         assert_eq!(inputs.words.get("seat-a").and_then(|w| w.cap), Some(2), "{:?}", inputs.words);
     }
 
-    /// task/13679: an unread 5-hour window holds nothing - the rule reads UNKNOWN and writes no ceiling.
     #[test]
     fn an_unread_5h_window_holds_nothing() {
         let root = scratch("unread");

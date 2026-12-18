@@ -8,8 +8,6 @@ import (
 	"testing"
 )
 
-// The document fleetd/hooks/holds.py publishes at the default spawn budget (width 0), in its shape; the tool names are the
-// test's data, never the client's.
 const nestedHoldStderr = "[fleet argv-guard] BLOCKED: a nested spawn (synthetic reason)\n"
 const publishedHolds = `{"format": "fleet-hook-holds/1", "holds": [{"name": "nested-spawn", "event": "PreToolUse",
  "when": [{"field": "tool_name", "in": ["Agent", "Task", "Workflow"]}, {"field": "agent_id", "nonblank": true}],
@@ -22,9 +20,6 @@ func deadSocket(t *testing.T, holds string) (state, sockPath string) {
 	if err := os.MkdirAll(filepath.Dir(sockPath), 0o700); err != nil {
 		t.Fatal(err)
 	}
-	// A served estate: fleetd/storage.py's store file, which a restart leaves.
-	// A socket gone inside one is a restart and fails open; a root holding no
-	// store is no estate at all and its miss exits 1 instead (task/11908).
 	if err := os.WriteFile(filepath.Join(state, "state.sqlite3"), []byte("store"), 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -38,8 +33,8 @@ func deadSocket(t *testing.T, holds string) (state, sockPath string) {
 
 const nestedSpawn = `{"hook_event_name":"PreToolUse","session_id":"t-1","tool_name":"Agent","agent_id":"child-1","tool_input":{"prompt":"x"}}`
 
-// A Claude Code seat reads a held PreToolUse call's refusal as the reason itself: the JSON deny decision, exit 0. Exit 2
-// there reads "hook error: [<the whole hook command>]: <why>" and a code-mode summary cuts the reason off (meta 12-02).
+// A Claude Code seat reads a held PreToolUse call's refusal as the reason itself: the JSON deny decision, exit 0.
+// Exit 2 there reads "hook error: [<the whole hook command>]: <why>" and a code-mode summary cuts the reason off.
 // Any other caller, and Claude Code's other events, keep exit 2 with the hold's own stderr.
 func TestDeadSocketHoldReachesClaudeCodeAsItsReason(t *testing.T) {
 	_, sockPath := deadSocket(t, publishedHolds)
@@ -166,10 +161,6 @@ func TestUnreadableHoldsFileFailsClosed(t *testing.T) {
 	}
 }
 
-// A Cursor seat names its events Cursor's way (fleetd/hooks/cursor.py's EVENTS). On a miss each published hold applies to
-// the Cursor spelling exactly as to fleet's: a hold keyed on the fleet event refuses the Cursor-named call, with Cursor's
-// refusal answer on stdout where cursor.answer gives one. The table is this test's data, kept equal to cursor.py's by
-// tests/fleetd/test_cursor_hooks.py.
 func TestDeadSocketHoldsApplyToCursorEvents(t *testing.T) {
 	const stderr = "[fleet argv-guard] BLOCKED: held (synthetic reason)\n"
 	for cursorName, fleetName := range map[string]string{
@@ -235,9 +226,6 @@ func TestDeadSocketCursorShellReadsAsBash(t *testing.T) {
 }
 
 
-// An agy or Devin seat's hook line names its event "agy:<Event>" / "devin:<Event>" (fleetd/seathooks.py). On a dead socket
-// the always-hold denials read the call as the fleet call it is: agy's run_command line and Devin's exec command are what a
-// hold on Bash's command sees. agy reads a nonzero exit as a deny, so its refusal is agy's own deny answer with exit 0.
 func TestDeadSocketHoldsReadAgyAndDevinShellsAsBash(t *testing.T) {
 	holds := `{"format": "fleet-hook-holds/1", "holds": [{"name": "t-push", "event": "PreToolUse",
  "when": [{"field": "tool_name", "in": ["Bash"]}, {"field": "tool_input.command", "in": ["git push --force"]}],

@@ -1,24 +1,5 @@
 //! Work in flight after a seat's own hooks recorded its turn end: the signals a turn end does not stop.
 //!
-//! THE CLASS (meta 8f6bc073, the hub's G4 991efc3e, 12-11): `fleet seat state` read a seat "Listening - between turns"
-//! while it worked. Its hook record dated a turn end after its last main-chain call, and nothing else was asked: its
-//! transcript and its hooks had written 108 s before, and its subagents and fab jobs were live. A closer that trusts that
-//! reading cuts the work in flight. A seat is between turns only when every one of these holds; the first that does not
-//! names the reading's reason:
-//!
-//! 1. its transcript's newest main-chain record ends a turn, or is dated before the hook turn end (gen3 fleetd/bones/live.py `_endings`, 602: one tail read per
-//!    transcript change, keyed by its (mtime_ns, size), here held for the process in [`ENDINGS`]). A Stop hook that blocks
-//!    keeps the turn going after the hook record's turn end; the transcript's `tool_use` ending shows it.
-//! 2. no hook call of its session (its own or a subagent's, `helper-call-at`) and no subagent transcript was written after
-//!    its turn end, within `seats.working_write_s`. The main transcript's own mtime is no signal: an idle session writes
-//!    bookkeeping to it (`away_summary`, `queue-operation`, `ai-title`); its ending is the signal.
-//! 3. no request is open at its proxy port (gen3 fleetd/bones/seatwake.py `_proxy_ready`, 486: the kernel's TCP table holds
-//!    no open connection at the port), read here as the seat's own process's sockets ESTABLISHED to that port, so a proxy
-//!    other seats ride never counts their requests as its.
-//! 4. no live tool process of its own runs that is not its waiter: its process's descendants (the kernel's
-//!    `task/<tid>/children` lists) holding a Claude Code tool shell (its shell snapshot) or a hub-cost wrapper, a tree that runs
-//!    a `fleet chat wait` excepted. A background shell, a fab client, a subagent's tool call: each is one of these.
-//!
 //! The one reader: [`crate::gather::session_hook_turn`] answers [`WORKING`] for a hook turn end with work in flight, and
 //! [`crate::gather::LiveReads::turn`] (the walk and duty 2's facts, so `fleet seat state`, `fleet seat close`, the boards)
 //! reads it as a turn in flight (`TURN_MID`, Working) with the signal named. Relaunch's resume, the rest door, goal-rearm,
@@ -36,7 +17,6 @@ use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 
-/// The hook word a turn end with work in flight reads (beside gen3's BUSY, IDLE, ERRORED): not ended, for every closer.
 pub const WORKING: &str = "WORKING";
 /// The setting: how recent a hook call or a subagent transcript write after the turn end must be to read as work.
 pub const WORKING_WRITE_S: &str = "seats.working_write_s";
@@ -103,7 +83,6 @@ pub(crate) fn in_flight_with_counters(
     tool_process(proc_root, pid).map(|(child, head)| format!("a live tool process of its own runs (pid {child}: {head})"))
 }
 
-// -- 1. the transcript's ending (gen3 live.py _endings) ------------------------------------------------------------
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Ending {
@@ -114,7 +93,6 @@ pub enum Ending {
 
 type Stamp = (i64, i64, u64);
 type EndingMemo = HashMap<PathBuf, (Stamp, Option<Ending>)>;
-/// gen3 `_endings`: transcript -> ((mtime s, mtime ns, size), ending), read again only when the file changed.
 static ENDINGS: OnceLock<Mutex<EndingMemo>> = OnceLock::new();
 /// The most transcripts held; past it the memo starts over (a seat's transcript changes per session, so it only grows).
 const ENDINGS_MAX: usize = 4096;
@@ -161,8 +139,6 @@ pub fn main_ending(lines: &[String]) -> Option<Ending> {
                     Some("end_turn" | "stop_sequence" | "max_tokens" | "refusal") => Some(Ending::Ended),
                     Some("tool_use") => Some(Ending::Mid(format!("a tool call{}", tool_names(message)), at)),
                     Some(other) => Some(Ending::Mid(format!("an assistant message that stopped on {other}"), at)),
-                    // Measured 12-12 over 12 seats' transcripts (~6000 main-chain assistant records): Claude Code writes
-                    // each record with its message's final stop reason; one without it decides nothing.
                     None => continue,
                 };
             }
@@ -255,13 +231,7 @@ fn subagent_write_after(transcript: &Path, ended: f64, now: f64, window: f64) ->
 
 // -- a pane-read seat (a vendor CLI: pi, Devin, OpenCode) ---------------------------------------------------------
 
-/// Why a seat whose turn is read from its pane (crate::gather::LiveReads::turn's driver branch) is working although its
-/// pane says quiet or stalled, or None. `chat_seen` (the seat's chat presence beat: a post, a delivered read) is asked only
-/// for a stall, since an idle seat's waiter reads chat too: a seat that just posted is not stuck (coordinator 12-12, meta
-/// ae0d071a: fleet-rebuild-qwen, pi, read Stuck from 05:45:53Z by its redrawing pane while it posted at 06:12Z and held a
-/// fab rerun). Then its pi ledger's last model call (`<seat dir>/pi/pi-local-ledger.jsonl`), and a live tool process
-/// under its recorded process, else under its pane's leader. A hook tool shell (`hub-cost/scripts/`, under pi's
-/// `bash_cap.py`) is one too.
+/// Why a seat whose turn is read from its pane (crate::gather::LiveReads::turn's driver branch) is working although its pane says quiet or stalled, or None.
 pub fn pane_in_flight(global: &Path, proc_root: &Path, record: &Map<String, Value>, leader: Option<i64>, chat_seen: Option<f64>, now: f64, window: f64) -> Option<String> {
     if window > 0.0 {
         if let Some(at) = chat_seen.filter(|at| *at <= now + 60.0 && now - *at <= window) {
@@ -282,14 +252,10 @@ pub fn pane_in_flight(global: &Path, proc_root: &Path, record: &Map<String, Valu
     tool_process(proc_root, pid).map(|(child, head)| format!("a live tool process of its own runs (pid {child}: {head})"))
 }
 
-/// The tail of a pi ledger one look reads. Its longest row of 3,938 was 5.7 KB (12-16).
+/// The tail of a pi ledger one look reads. Its longest row of 3,938 was 5.7 KB.
 const PI_LEDGER_TAIL_BYTES: u64 = 64 * 1024;
 
-/// Whether the newest record of a pi ledger that decides is its turn's end: a `Stop` hook that held nothing. The turn end is
-/// itself a ledger write, so the file's age alone read every end as a model call for `seats.working_write_s` (12-16: a
-/// relaunch queued to fleet-rebuild-qwen's turn end missed ends that sat 87 s and 70 s). A model call, a tool call or a
-/// prompt opens or continues a turn; its waiter, a background exit and a notice decide nothing. A tail that names none is
-/// not proven ended, and the caller reads the file's age.
+/// Whether the newest record of a pi ledger that decides is its turn's end: a `Stop` hook that held nothing.
 fn pi_turn_ended(ledger: &Path) -> bool {
     let lines = crate::gather::tail_lines(ledger, PI_LEDGER_TAIL_BYTES).unwrap_or_default();
     lines.iter().rev().filter_map(|l| serde_json::from_str::<Value>(l).ok()).find_map(|r| {

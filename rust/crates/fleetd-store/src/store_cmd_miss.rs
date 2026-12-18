@@ -1,21 +1,3 @@
-//! Gen3-exact `fleet store miss` diagnostic (`fleetd/hooks/store/miss.py`):
-//! classifies why a stored fact missed into `NOT STORED`, `NOT MATCHED`, `WITHHELD`, or `DELIVERED`,
-//! reads the tools just before the sentence off a named `--transcript`, and opens the
-//! retro-complete (`as-prevent`) obligation a done-claim owes (`--artifact` ...).
-//!
-//! The five flags gen3 declares and gen5 used to parse and drop now do what gen3 does with them:
-//! `--transcript` (`miss.py:240 readers_before`, `:290 act_cell`, `:336 _nearest_cell`,
-//! `:419 next_moves`), and `--artifact`/`--claimer`/`--scope`/`--side-artifact`
-//! (`miss.py:579-600` -> `bones/retrocomplete.py:105 open_obligation`). A transcript or artifact
-//! that cannot be read says so by name, never falling through to a confident "nothing found".
-//!
-//! The eighth miss flag, `--turn`, is read but not answered: gen3's `read_record` (`miss.py:182`)
-//! matches per-entry `fired`/`withheld` ids the inject-ledger does not yet carry here
-//! (`fleetd-hooks/settle/prompt.rs` `record()` writes none), so this build cannot walk the turn's
-//! record. It says `turn record UNKNOWN` naming the turn instead of printing gen3's "no log holds
-//! that turn" -- a confident negative it never reached by opening a log. The reader is owed as its
-//! own row; until then the flag is honest about not being read.
-//!
 //! UNKNOWN IS NOT ZERO on the store side too: the replay ranks under the cap the live injector reads
 //! (`store.resolve_prompt_cap`), and a cap this run cannot read is UNKNOWN, never a silent default
 //! 4. A store dir or entry file the walk could not read reads `UNKNOWN (<path>: <why>)`, never
@@ -42,7 +24,6 @@ const KEY_TAIL: &str = "store.miss_transcript_tail_bytes";
 const TAIL_DEFAULT: u64 = 67_108_864;
 const NEAREST_LIMIT: usize = 3;
 const PHRASES_LIMIT: usize = 3;
-/// gen3 `_READERS_SHOWN`: how many tools before the sentence the report names.
 const READERS_SHOWN: usize = 3;
 
 const MISS_USAGE: &str = "usage: fleet store miss --said <the wrong sentence> --owner <the owner's verbatim correction> [--turn <session/turn>] [--transcript <path>] [--artifact <path> --claimer <seat> [--scope <scope>] [--side-artifact <path>]]\n";
@@ -111,7 +92,6 @@ fn suggest_phrases(said: &str) -> Vec<String> {
     out
 }
 
-/// gen3 `_guard` (miss.py:408): a reflex on the act before the sentence.
 fn guard_command(bare: &str, typed: &str, cell: Option<&str>) -> String {
     let verb = cell
         .filter(|c| c.starts_with("act.fleet."))
@@ -131,10 +111,6 @@ fn guard_command(bare: &str, typed: &str, cell: Option<&str>) -> String {
     )
 }
 
-/// `store.miss_transcript_tail_bytes`: the duty's own catalog first (so a composed 4-layer catalog
-/// wins), then the flat `<state>/settings.json` override gen3's `settings.get` folds over the
-/// shipped default, then the shipped default itself. Never a silent zero: a non-positive value is
-/// ignored and the default stands.
 fn transcript_tail_bytes(
     settings: &SettingsEngine,
     state_root: &Path,
@@ -246,9 +222,6 @@ pub(crate) fn cmd_miss(
     let retro = match artifact {
         None => None,
         Some(artifact) => {
-            // gen3 miss.py:582: `--claimer`, else the seat running the command (gen3 reads
-            // FLEET_CHAT_NAME; gen5's front already resolved that env into the authenticated
-            // caller actor, fleetd-front/src/caller.rs).
             let Some(claimer) = claimer_flag.or_else(|| Some(actor.trim()).filter(|s| !s.is_empty())) else {
                 return err(
                     "fleet store miss: --artifact requires --claimer <seat> (or a seat identity on the call)\n"
@@ -292,7 +265,6 @@ pub(crate) fn cmd_miss(
     kin.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
 
     let pflag = project.map(|p| format!(" --project {}", shlex_quote(p))).unwrap_or_default();
-    // gen3 `_rerun` (miss.py:380): said, owner, turn, transcript, project -- in that order.
     let mut rerun = format!("fleet store miss --said {} --owner {}", shlex_quote(said), shlex_quote(owner));
     if let Some(turn) = ns.get("--turn") {
         let _ = write!(rerun, " --turn {}", shlex_quote(turn));
@@ -304,8 +276,6 @@ pub(crate) fn cmd_miss(
     let phrases = suggest_phrases(said);
     let phrases_csv = if phrases.is_empty() { "<keywords>".to_string() } else { phrases.join(", ") };
 
-    // The nearest reader that stands in a route cell, nearest first (gen3 `_nearest_cell`). This
-    // is the act the fact should bind to, so the next command names it.
     let nearest = readers
         .as_ref()
         .and_then(|(tools, _)| tools.as_deref())
@@ -349,8 +319,6 @@ pub(crate) fn cmd_miss(
             };
             let add_body = format!("<kebab-id> | <THE FACT> | {keys} | <domain>");
             let rationale = format!("the agent said: {said}");
-            // gen3 `_skeleton` (miss.py:391): the source and the sentence as --fires cases, plus the
-            // reader's own act when one was named -- the strongest case there is.
             let mut add = format!(
                 "fleet store add premise {} --source {} --rationale {} --fires {} --fires {}",
                 shlex_quote(&add_body),
@@ -384,10 +352,6 @@ pub(crate) fn cmd_miss(
         .resolve(said, &census, multi, lane.candidates().len().max(16))
         .iter()
         .position(|(e, _)| is_target(e));
-    // gen3 `_rerun` (miss.py:380): the suffix on a replay verdict names the turn's record. gen3's
-    // `read_record` (miss.py:182) answers it; gen5's inject-ledger carries no per-entry ids to walk
-    // yet, so a named turn reads UNKNOWN (rendered below) and the replay why carries no fabricated
-    // "no log holds that turn" -- that negative is only true once a reader has opened the logs.
     let suffix = if ns.has("--turn") { "" } else { "; pass --turn for the turn's own record" };
     let cap_unknown = format!(
         "replay: unknown (the live injector's {KEY_CAP} setting could not be read{}{suffix})",
@@ -433,7 +397,6 @@ pub(crate) fn cmd_miss(
     render_readers(&mut out, readers.as_ref());
     render_retro(&mut out, retro.as_ref());
     let _ = writeln!(out, "  next:");
-    // gen3 `next_moves` (miss.py:431, 450): one `keywords --add` shape, or a reflex on the act.
     let kw_add = |val: &str| format!("fleet store keywords {typed} --add {}", shlex_quote(val));
     let next_move = match state {
         "NOT MATCHED" => kw_add(if phrases.is_empty() { "<a 2-3 word phrase>" } else { &phrases_csv }),
@@ -449,23 +412,15 @@ pub(crate) fn cmd_miss(
     (out, String::new(), 0)
 }
 
-/// The turn's own record: gen3 `read_record` (`miss.py:182`) would decide it, but this build's
-/// inject-ledger carries none of the per-entry ids it matches on, so a named `--turn` reads UNKNOWN
-/// naming the turn. Never gen3's "no log holds that turn": that negative is a claim about the logs,
-/// and this build has not read them. A negative and an unread answer look the same only if the
-/// unread one lies.
 fn render_turn(out: &mut String, turn: Option<&str>) {
     if let Some(turn) = turn.filter(|t| !t.trim().is_empty()) {
         let _ = writeln!(out, "  turn record UNKNOWN: {turn} ({KEY_TURN_RECORD})");
     }
 }
 
-/// Why a named turn reads UNKNOWN: the reader gen3 has here is not ported, and the ledger it needs
-/// carries no per-entry ids yet. Named so a reader of the report knows what is owed, not what failed.
 const KEY_TURN_RECORD: &str =
     "the turn's record reader is not available yet (the inject-ledger carries no fired/withheld ids)";
 
-/// gen3 `render` (miss.py:549-555): the tools before the sentence, or UNKNOWN with its why.
 fn render_readers(out: &mut String, readers: Option<&Readers>) {
     let Some((tools, why)) = readers else { return };
     if let Some(tools) = tools {
@@ -481,7 +436,6 @@ fn render_readers(out: &mut String, readers: Option<&Readers>) {
     }
 }
 
-/// gen3 `render`'s `retro_complete` line (miss.py:556-562).
 fn render_retro(out: &mut String, row: Option<&serde_json::Value>) {
     let Some(row) = row else { return };
     let text = |k: &str| row.get(k).and_then(serde_json::Value::as_str).unwrap_or("");
@@ -520,7 +474,12 @@ mod tests {
     /// An unreadable transcript never falls through to a clean answer: UNKNOWN names the path.
     #[test]
     fn unreadable_transcript_reads_unknown_naming_the_path() {
-        let path = std::env::temp_dir().join("fleetd-miss-no-such-transcript.jsonl");
+        static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let n = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!(
+            "fleetd-miss-no-such-transcript-{}-{n}.jsonl",
+            std::process::id()
+        ));
         let _ = std::fs::remove_file(&path);
         let (tools, why) = store_miss_readers::readers_before(&path, "a sentence", TAIL_DEFAULT);
         assert!(tools.is_none());
@@ -549,7 +508,6 @@ mod tests {
         assert!(why.contains(&path.display().to_string()), "{why}");
     }
 
-    /// A missing claimer is refused loudly, naming the flag (gen3 miss.py:583).
     #[test]
     fn a_missing_claimer_is_refused_by_name() {
         let req = OpenRequest {
@@ -565,7 +523,6 @@ mod tests {
         assert!(err.contains("non-empty claimer"), "{err}");
     }
 
-    /// A path that is not repo-relative is refused, naming why (gen3 `_norm_relpath`).
     #[test]
     fn an_absolute_or_escaping_artifact_is_refused() {
         for bad in ["/etc/passwd", "~/x.md", "../up.md", ""] {
@@ -583,8 +540,6 @@ mod tests {
         }
     }
 
-    /// gen3 `test_the_readers_route_cell_is_the_next_binding`'s act.cmd half: a non-fleet program
-    /// names its first two words. This exercises `store_act::act_cell` the reader's cell is built on.
     #[test]
     fn a_non_fleet_reader_names_its_act_cmd_cell() {
         let settings = store_act::settings_for(Path::new("/nonexistent"));

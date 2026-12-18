@@ -1,41 +1,6 @@
-//! The vendor-meter headroom reader (gen3 fleetd/vendorread.py): the probe that asks each vendor's own meter with the
-//! credential the fleet's seats draw, the record it writes, and the OpenCode Go walls it reads, stated on the usage-stated
-//! ledger every wall reader reads (gen3 757223d19590).
-//!
-//! WHAT THIS PORT OWNS. The record (`<state root>/.state/<vendorread.record_name>`, read here for meters.rs's
-//! `provider_meters` too) and its one writer (`read_once`, `write_record`), the proxy configs' provider blocks
-//! (`provider_blocks` for `openai-compatibility`, `claude_key_blocks` for `claude-api-key`, zero-indent lists read whole),
-//! the credentials a seat proxy's config and a provider's key card hold, with the seats they serve (`credentials`), the
-//! probe of each one (`probe`: OpenCode Go's `usage`, Z.ai's quota meter), the seat walls (`state_walls`), and the pass
-//! duty 5's clock runs (`Pass`). The record's pools (gen3 `_pool`, best account, 1528412be719) are pools.rs's `vendor_pool`.
-//!
-//! THE PROBE. One bounded GET per credential through an `Opener` (gen3's `opener` seam; tests pass recorded answers):
-//! OpenCode Go asks the fixed `GO_API` `/usage` endpoint with `Bearer <key>` and an EMPTY User-Agent (the vendor's edge
-//! refuses a client's default signature with a 403 that reads like an auth wall); Z.ai asks `ZAI_QUOTA` with the bare Authorization
-//! header (no Bearer: zai-org/zai-coding-plugins glm-plan-usage). The pass's opener is `Curl`, the workspace's HTTP client
-//! (`curl -q`, as offpeak.rs and fleetd-housekeeping upstream_watch.rs use it), its whole request on stdin so a key never
-//! reaches a process's argv. A key never enters the record, a log line or a reason: accounts are keyed by a masked label
-//! and `Secret`'s Debug prints the mask. Each credential's failure is its own account's `why`; none sinks the pass.
-//!
-//! ANTIGRAVITY IS DROPPED (owner policy 2026-12-02, meta bd7fac5b and a0a9f831): a gemini seat's auth file is discovered
-//! (type and email only; its token is never taken) and its account reads UNKNOWN with `ANTIGRAVITY_OFF`, always. Direct
-//! OAuth `retrieveUserQuota` calls are deliberately dropped in gen5 and gen3's `vendorread.antigravity_quota` switch is
-//! retired with them (no setting turns the request on); sanctioned AGY quota readings come from `agymeter.rs`. No request
-//! is ever made with an antigravity credential.
-//!
 //! THE WALLS: a seat EVERY key of whose proxy reads a window at `usagestated.wall_pct` with its reset ahead is stated
 //! walled (source programmatic, by vendorread) until its first key frees; a wall the meter stated lifts when the meter
 //! reads one of the seat's keys below the wall. `vendorread.state_walls` off is the rollback.
-//!
-//! THE PASS (`Pass`, mounted on duty 5's clock as `timer:pass:vendor-usage`): gen3's `Owner.tick`. Its first run is
-//! `vendorread.first_s` after mount and then every `vendorread.poll_s`: it finds each seat proxy's directory from the seat
-//! register (`proxy_dirs`), probes every credential, writes the record atomically (0600) and states the walls, all on one
-//! worker thread it starts, never on the clock's own thread (a probe is vendor HTTP; see `Pass`).
-//!
-//! OWED HERE, each named so it is a plan and not a stub: the sidecar rule's live arm (gen3 proxyusagepass `_answers`: a
-//! folder whose proxy answers on its port now, whatever the seat's harness), the daily lows (gen3 `write_daily_lows`),
-//! the hard-reserve cadence that shortens the poll (gen3 `next_poll`), and the OpenCode Go model list riding the same
-//! tick (gen3 golimits).
 
 use crate::settings::Settings;
 use crate::stated;
@@ -49,39 +14,24 @@ use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-/// gen3 RECORD_V: the record's version.
 pub const RECORD_V: u64 = 1;
-/// The bound a proxy config is read under: a text config naming keys and an auth dir, never a large document. Gen3
-/// reads these with a plain `open`; gen5's no-follow open adds the regular-file check and this byte bound.
+/// The bound a proxy config is read under: a text config naming keys and an auth dir, never a large document.
 const CONFIG_MAX_BYTES: u64 = 1 << 20;
-/// gen3 GO_API: the OpenCode Go endpoint a proxy's `openai-compatibility` block names.
 pub const GO_API: &str = "https://opencode.ai/zen/go/v1";
-/// gen3 GO_WINDOWS labels: the three windows a complete Go reading carries.
 pub const GO_WINDOWS: [&str; 3] = ["5h", "weekly", "monthly"];
-/// gen3 WALL_BY: who the meter's stated walls name.
 pub const WALL_BY: &str = "vendorread";
-/// The provider the walls read (gen3 `_go_seat_readings`: other providers feed the meter, never a seat wall).
 const GO: &str = "opencode-go";
-/// gen3 GO_WINDOWS: the Go meter's own window names, beside `GO_WINDOWS`'s labels, and each window's minutes.
 const GO_METER: [(&str, u64); 3] = [("rolling", 300), ("weekly", 10080), ("monthly", 43200)];
-/// gen3 ZAI_API: the base url a seat proxy's `claude-api-key` entry names for the GLM Coding Plan.
 pub const ZAI_API: &str = "https://api.z.ai/api/anthropic";
-/// gen3 ZAI_QUOTA: Z.ai's quota meter. gen3 holds it as a constant, not a setting, and so does this port.
 pub const ZAI_QUOTA: &str = "https://api.z.ai/api/monitor/usage/quota/limit";
 const ZAI: &str = "zai";
-/// gen3 DEFAULT_ENDPOINT and the antigravity provider's endpoints: an auth file is an antigravity credential when its
-/// endpoint (its own `antigravity_capability_hints.endpoint`, else the default) names one of them.
 const AGY_DEFAULT_ENDPOINT: &str = "https://cloudcode-pa.googleapis.com";
 const AGY_ENDPOINTS: [&str; 3] = ["daily-cloudcode-pa.googleapis.com", "cloudcode-pa.googleapis.com", "daily-cloudcode-pa.sandbox.googleapis.com"];
 const AGY: &str = "antigravity";
-/// gen3 ANTIGRAVITY_OFF, byte for byte (gen3 parity pins it): why every antigravity account reads UNKNOWN, the owner's
-/// 2026-12-02 policy, never a refusal or a measured wall. gen3's switch it names is retired in gen5 (meta a0a9f831).
 pub const ANTIGRAVITY_OFF: &str = "not read: AGY quota is only sanctioned through agy itself (vendorread.antigravity_quota off, owner policy 2026-12-02)";
 const API_KEY: &str = "api-key";
 const OAUTH: &str = "oauth";
-/// gen3 PROVIDERS: (provider, the pool word its pool is named for, kind).
 pub const PROVIDERS: [(&str, &str, &str); 3] = [(GO, "opencodeGo", API_KEY), (ZAI, "zai", API_KEY), (AGY, "gemini", OAUTH)];
-/// gen3 PROVIDER_KEY: an api-key provider's own key card, `<root>/providers/<provider>/key` (0600, the key alone).
 pub const PROVIDER_KEY: &str = "key";
 /// The bound a key card or an auth file is read under: one key, one small login record.
 const CARD_MAX_BYTES: u64 = 1 << 16;
@@ -92,18 +42,14 @@ const REPLY_TOO_LARGE: &str = "the answer exceeds its byte bound";
 fn num(v: &Value) -> Option<f64> { v.as_f64().filter(|f| f.is_finite()) }
 
 // -- the record ------------------------------------------------------------------------------------------------------------
-/// The record's path (gen3 `record_path`).
 pub fn record_path(root: &Path, s: &Settings) -> PathBuf { root.join(".state").join(s.text("vendorread.record_name")) }
 
-/// The meter's record, `Ok(None)` when absent, or why it did not read (gen3 `load_record`, which reads a malformed
-/// record as absent; this names it).
 pub fn load(root: &Path, s: &Settings) -> Result<Option<Value>, String> {
     crate::meters::load_record(&record_path(root, s), "the vendor meter record", RECORD_V, |doc| {
         doc["providers"].is_object().then_some(()).ok_or("expected a providers object")
     })
 }
 
-// -- the proxy configs (gen3 _scalar, _provider_blocks, credentials, _mask) -------------------------------------------------
 /// One `openai-compatibility:` provider block: its name, base url and api keys.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Block {
@@ -112,7 +58,6 @@ pub struct Block {
     pub api_keys: Vec<String>,
 }
 
-/// A YAML scalar as the proxy config renders it: quoted, or bare up to a ` #` comment (gen3 `_scalar`).
 fn scalar(text: &str) -> Option<String> {
     let text = text.trim();
     let first = text.chars().next()?;
@@ -123,14 +68,8 @@ fn scalar(text: &str) -> Option<String> {
     (!cut.is_empty()).then(|| cut.to_owned())
 }
 
-/// The `openai-compatibility:` list's provider blocks (gen3 `_provider_blocks`). A block starts at a `- ` item at the
-/// list's own item indent; deeper `- name:`/`- api-key:` rows belong to the open block. A column-0 `- ` row is the list's
-/// own item, a zero-indent YAML sequence (the ocgo-* seats' configs, live 12-04): the list ends at the next top-level key.
 pub fn provider_blocks(text: &str) -> Vec<Block> { list_blocks(text, "openai-compatibility:") }
 
-/// The `claude-api-key:` list's entries (gen3 `_claude_key_blocks`, which reads them with proxyconfig's parser): each
-/// entry's `api-key` and `base-url`, in the block render gen3 proxyconfig writes (`  - api-key: "…"` then
-/// `    base-url: "…"`).
 pub fn claude_key_blocks(text: &str) -> Vec<Block> { list_blocks(text, "claude-api-key:") }
 
 /// One top-level list's blocks, read as `provider_blocks` describes. An item's own first row may name the block, its key
@@ -162,7 +101,6 @@ fn list_blocks(text: &str, head: &str) -> Vec<Block> {
     blocks
 }
 
-/// `d…@x.com` / `oc_sk_ab…wxyz`: enough to tell accounts apart, never the credential (gen3 `_mask`).
 pub fn mask(value: &str) -> String {
     let text = if value.is_empty() { "?" } else { value };
     if let Some((user, domain)) = text.split_once('@') { return format!("{}…@{domain}", user.chars().take(1).collect::<String>()); }
@@ -194,13 +132,9 @@ impl std::fmt::Debug for Secret {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { write!(f, "Secret({})", mask(&self.0)) }
 }
 
-/// One vendor credential the fleet holds, by its label (gen3 `_label`: masked, or a digest for Z.ai): where it lives
-/// (`config`: the proxy config, key card or auth file), the url its meter is asked at, and the key itself (`secret`, None
-/// for an antigravity login, whose token is never taken).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Cred {
     pub provider: String,
-    /// gen3 `kind`: `api-key` or `oauth`.
     pub kind: String,
     pub label: String,
     /// The vendor's base url (an api key's) or endpoint (an antigravity login's).
@@ -213,17 +147,12 @@ pub struct Cred {
     pub secret: Option<Secret>,
 }
 
-/// gen3 `_label`: a Z.ai key by its digest (`zai#<sha256[:8]>`), any other by its mask.
 fn label(provider: &str, key: &str) -> String {
     if provider == ZAI { format!("{provider}#{}", &fleetd_infra::crypto::sha256_hex(key.as_bytes())[..8]) } else { mask(key) }
 }
-/// A key as a config or card may hold it: non-empty and whitespace-free (gen3 skips any other).
 fn usable(key: &str) -> bool { !key.is_empty() && !key.chars().any(char::is_whitespace) }
-/// An api-key provider's base url (gen3 `PROVIDERS[p]["base_urls"][0]`).
 fn base_of(provider: &str) -> &'static str { if provider == ZAI { ZAI_API } else { GO_API } }
 
-/// The credentials one proxy config holds, in gen3's order: its openai-compatibility Go keys, its claude-api-key Z.ai
-/// keys, then its auth-dir's antigravity logins. An unreadable config holds none (its seat's start reports it).
 fn config_credentials(dir: &ProxyDir) -> Vec<Cred> {
     let Ok((raw, _)) = fleetd_infra::fs::read_no_follow(&dir.config, CONFIG_MAX_BYTES, false) else { return Vec::new() };
     let Ok(text) = String::from_utf8(raw) else { return Vec::new() };
@@ -243,9 +172,6 @@ fn config_credentials(dir: &ProxyDir) -> Vec<Cred> {
     out
 }
 
-/// The antigravity logins in a config's `auth-dir` (gen3 `_auth_files` with `credentials`' oauth arm): each `*.json` whose
-/// `type` is antigravity, gemini or google and whose endpoint is the provider's, labelled by its masked email (else its
-/// file name). Only the fields that name the account are read out; the access token is never taken.
 fn auth_credentials(text: &str, dir: &ProxyDir) -> Vec<Cred> {
     let Some(found) = text.lines().find_map(|l| l.strip_prefix("auth-dir:")).and_then(scalar) else { return Vec::new() };
     let auth_dir = crate::key429::proxylog::expand(&found);
@@ -269,8 +195,6 @@ fn auth_credentials(text: &str, dir: &ProxyDir) -> Vec<Cred> {
     }).collect()
 }
 
-/// Each api-key provider's key card that reads (gen3 `_key_cards`): the account a direct-vendor seat spends with no proxy
-/// config. Its families are the seat records naming the provider (`provider`), whatever their harness.
 fn key_cards(root: &Path, records: &[&Value]) -> Vec<Cred> {
     PROVIDERS.iter().filter(|(_, _, kind)| *kind == API_KEY).filter_map(|&(provider, _, _)| {
         let path = root.join("providers").join(provider).join(PROVIDER_KEY);
@@ -286,9 +210,6 @@ fn key_cards(root: &Path, records: &[&Value]) -> Vec<Cred> {
     }).collect()
 }
 
-/// One credential per (provider, label): two seats riding one proxy, or a proxy and the provider's key card, spend one
-/// account, and the kept one carries every family and seat that draws it (gen3 `credentials`' dedup). A second Go key
-/// under the same display label was not read, so no wall is stated on that label.
 fn one_per_account(all: Vec<Cred>) -> Vec<Cred> {
     let mut out: Vec<Cred> = Vec::new();
     for cred in all {
@@ -302,20 +223,16 @@ fn one_per_account(all: Vec<Cred>) -> Vec<Cred> {
     out
 }
 
-/// Every credential the seat proxies' configs hold, one per account (gen3 `credentials`, its proxy half).
 pub fn proxy_credentials(dirs: &[ProxyDir]) -> Vec<Cred> { one_per_account(dirs.iter().flat_map(config_credentials).collect()) }
 
-/// Every vendor credential the fleet holds (gen3 `credentials`): each seat proxy's own config and auth files, found from
-/// the seat register, then each api-key provider's key card, one per account.
 pub fn credentials(root: &Path, s: &Settings) -> Vec<Cred> {
     let mut all = proxy_credentials(&proxy_dirs(root, s));
-    let register = crate::capacity::read_register_with_gen5(root, s).unwrap_or_default();
+    let register = crate::capacity::read_register_with_current(root, s).unwrap_or_default();
     let records: Vec<&Value> = register.values().filter_map(|seat| seat.record.as_ref()).collect();
     all.extend(key_cards(root, &records));
     one_per_account(all)
 }
 
-// -- the probe (gen3 _http_json, probe, _zai_windows, read_once) -----------------------------------------------------------
 /// One GET to a vendor meter. Its Authorization header carries a secret, so it has no Debug.
 pub struct Request<'a> {
     pub url: &'a str,
@@ -323,8 +240,6 @@ pub struct Request<'a> {
     pub timeout_s: f64,
 }
 
-/// The transport (gen3's `opener` seam): the answer's `(status, body)`, or the failure's class as gen3 names it
-/// (`TimeoutError`, `URLError`, `OSError`). The pass's own is `Curl`; a test passes recorded answers.
 pub trait Opener: Send {
     fn get(&self, req: &Request<'_>) -> Result<(u16, Vec<u8>), String>;
 }
@@ -390,8 +305,6 @@ impl Opener for Curl {
     }
 }
 
-/// One GET answered as JSON, or why not (gen3 `_http_json`): a status outside 2xx is `http_<status>`, an empty body is
-/// null, a body that is not JSON is `JSONDecodeError`.
 fn http_json(opener: &dyn Opener, url: &str, headers: Vec<(&'static str, String)>, timeout_s: f64) -> Result<Value, String> {
     let mut all = vec![("Content-Type", "application/json".to_owned())];
     all.extend(headers);
@@ -407,19 +320,15 @@ fn http_json(opener: &dyn Opener, url: &str, headers: Vec<(&'static str, String)
     serde_json::from_slice(&body).map_err(|_| "JSONDecodeError".to_owned())
 }
 
-/// gen3 `_go_reset`: the full RFC 3339 instant with its zone, as a whole epoch second; anything else is None.
 fn go_reset(v: &Value) -> Value {
     v.as_str().filter(|t| t.as_bytes().get(10) == Some(&b'T'))
         .and_then(fleetd_infra::time::UtcTimestamp::parse_rfc3339)
         .map_or(Value::Null, |t| json!(t.as_unix_f64().floor() as i64))
 }
 
-/// Preserve gen3's numeric window labels without allowing arbitrary reply text into the record.
 fn window_number(v: Option<&Value>) -> String { match v { Some(Value::Number(n)) => n.to_string(), _ => "None".into() } }
 fn round_to(x: f64, places: i32) -> f64 { let f = 10f64.powi(places); (x * f).round() / f }
 
-/// gen3 `probe`'s api-key arm: the OpenCode Go meter's rolling, weekly and monthly windows. A window the answer does not
-/// name is absent, never zero.
 fn go_windows(key: &Secret, opener: &dyn Opener, timeout_s: f64) -> Result<Vec<Value>, String> {
     let headers = vec![("Authorization", format!("Bearer {}", key.expose())), ("User-Agent", String::new())];
     let payload = http_json(opener, &format!("{GO_API}/usage"), headers, timeout_s)?;
@@ -431,9 +340,6 @@ fn go_windows(key: &Secret, opener: &dyn Opener, timeout_s: f64) -> Result<Vec<V
     if out.is_empty() { Err("no window named".into()) } else { Ok(out) }
 }
 
-/// gen3 `_zai_windows`: every `data.limits` row of Z.ai's quota meter is a window (unit 3 number 5 the five hours, unit 6
-/// number 1 the week, `TIME_LIMIT` the monthly MCP calls); used is currentValue / usage where both read, else the
-/// whole-number `percentage`.
 fn zai_windows(key: &Secret, opener: &dyn Opener, timeout_s: f64) -> Result<Vec<Value>, String> {
     let headers = vec![("Authorization", key.expose().to_owned()), ("Accept-Language", "en-US,en".to_owned())];
     let payload = http_json(opener, ZAI_QUOTA, headers, timeout_s)?;
@@ -466,8 +372,6 @@ fn zai_windows(key: &Secret, opener: &dyn Opener, timeout_s: f64) -> Result<Vec<
     if out.is_empty() { Err("no window named".into()) } else { Ok(out) }
 }
 
-/// One credential's vendor meter: its windows `{label, used_percent, window_min, reset_at}` in the meter's order, or why
-/// not (gen3 `probe`). An antigravity login is answered before anything else: no request is ever made with it.
 pub fn probe(cred: &Cred, opener: &dyn Opener, timeout_s: f64) -> Result<Vec<Value>, String> {
     if cred.kind == OAUTH { return Err(ANTIGRAVITY_OFF.into()); }
     let Some(key) = cred.secret.as_ref().filter(|_| cred.kind == API_KEY) else { return Err("unknown kind".into()) };
@@ -478,9 +382,6 @@ pub fn probe(cred: &Cred, opener: &dyn Opener, timeout_s: f64) -> Result<Vec<Val
     }
 }
 
-/// One pass over `creds` at `now`: the record this module writes (gen3 `read_once`, RECORD_V 1). Each account's binding
-/// window is its fullest; an account whose probe failed keeps its reason and no number. One credential never sinks the
-/// pass: a probe that panics is that account's reason.
 pub fn read_once(creds: &[Cred], now: f64, opener: &dyn Opener, s: &Settings) -> Value {
     let timeout_s = s.number("vendorread.timeout_s").filter(|t| *t > 0.0)
         .or_else(|| Settings::empty().number("vendorread.timeout_s")).unwrap_or_default();
@@ -507,7 +408,6 @@ pub fn read_once(creds: &[Cred], now: f64, opener: &dyn Opener, s: &Settings) ->
     json!({"v": RECORD_V, "at": now, "providers": providers, "why": null})
 }
 
-/// Write the record whole (one rename) at mode 0600 beneath a private `.state` (gen3 `pk.atomic_write(..., 0o600)`).
 pub fn write_record(root: &Path, s: &Settings, rec: &Value) -> Result<(), String> {
     let path = record_path(root, s);
     if let Some(dir) = path.parent() {
@@ -520,7 +420,6 @@ pub fn write_record(root: &Path, s: &Settings, rec: &Value) -> Result<(), String
     }
 }
 
-// -- the walls (gen3 _go_seat_readings, state_walls) ------------------------------------------------------------------------
 /// One seat whose every Go key read complete: the key that frees first, its binding window's label (None: it has room
 /// now), and that key's windows in the record's order as (label, used percent, reset).
 struct SeatReading {
@@ -531,8 +430,6 @@ struct SeatReading {
     windows: Vec<(String, f64, Option<f64>)>,
 }
 
-/// gen3 `_go_seat_readings`: the seats with a complete Go reading on every key. A key frees at its last spent window's
-/// reset; the seat can use the first key to free (or one with room now), and keeps that key's readings together.
 fn go_seat_readings(rec: &Value, creds: &[Cred], now: f64, wall_pct: f64) -> Vec<SeatReading> {
     type Key = (f64, Option<String>, Vec<(String, f64, Option<f64>)>);
     let mut keys: BTreeMap<String, Key> = BTreeMap::new();
@@ -566,9 +463,6 @@ fn go_seat_readings(rec: &Value, creds: &[Cred], now: f64, wall_pct: f64) -> Vec
     }).collect()
 }
 
-/// State each Go seat's binding wall and reconcile the meter's own older rows in one append under the ledger's lock (gen3
-/// `state_walls`). An active owner or refusal row and a shared account are left alone. Off (`vendorread.state_walls`):
-/// the meter still reads and nothing is stated. Answers what it stated, or why it did not.
 pub fn state_walls(root: &Path, s: &Settings, rec: &Value, creds: &[Cred], now: f64) -> Vec<String> {
     if !s.flag("vendorread.state_walls") { return Vec::new(); }
     let wall_pct = s.number("usagestated.wall_pct").unwrap_or(100.0);
@@ -577,8 +471,10 @@ pub fn state_walls(root: &Path, s: &Settings, rec: &Value, creds: &[Cred], now: 
     let (ttl, file) = (stated::ttl_s(s), stated::path(root));
     let Ok(_held) = stated::lock(s, &file) else { return vec!["vendor walls: the ledger lock was not acquired".into()] };
     let (rows, why) = stated::load_at(&file);
-    if let Some(why) = why { return vec![format!("vendor walls: {why}")]; }
-    let (newest, membership, mut said) = (stated::newest(&rows), stated::account_seats(&rows), Vec::new());
+    let unread = why.map(|why| format!("vendor walls: {why}"));
+    // A ledger with no row that reads is not known to be empty: an owner's row may stand in it, so nothing is stated.
+    if rows.is_empty() && unread.is_some() { return unread.into_iter().collect(); }
+    let (newest, membership, mut said) = (stated::newest(&rows), stated::account_seats(&rows), Vec::from_iter(unread));
     'seats: for r in readings {
         let account = (stated::family_word(&r.family), r.seat.clone());
         if membership.get(&account).is_some_and(|seats| seats.iter().any(|x| *x != r.seat)) { continue; }
@@ -609,13 +505,9 @@ pub fn state_walls(root: &Path, s: &Settings, rec: &Value, creds: &[Cred], now: 
     said
 }
 
-// -- the pass (gen3 Owner.tick; _proxy_dirs over proxyusagepass.sidecar_directory) -----------------------------------------
-/// Each seat proxy's directory the register names, each directory once with every seat riding it (gen3 `_proxy_dirs`): the
-/// record's `proxy_dir`, else its `directory`, else `<seats dir>/<seat>`, holding a config.yaml, for a seat that needs a
-/// proxy (harness `claude-proxy`, or a `proxy_dir`). A family is the record's, else its seat's name.
 pub fn proxy_dirs(root: &Path, s: &Settings) -> Vec<ProxyDir> {
     let (seats_dir, mut by_dir) = (s.path(root, "planner.seats_dir"), BTreeMap::<PathBuf, ProxyDir>::new());
-    for (name, seat) in &crate::capacity::read_register_with_gen5(root, s).unwrap_or_default() {
+    for (name, seat) in &crate::capacity::read_register_with_current(root, s).unwrap_or_default() {
         let Some(rec) = seat.record.as_ref() else { continue };
         let text = |k: &str| rec[k].as_str().filter(|v| !v.is_empty());
         // No folder of its own: `<seats dir>/<seat>`, which a name that is no seat name (`..`, a `/`) never names.
@@ -636,22 +528,14 @@ pub fn proxy_dirs(root: &Path, s: &Settings) -> Vec<ProxyDir> {
     by_dir.into_values().collect()
 }
 
-/// The vendor-usage pass on duty 5's clock (gen3 `Owner.tick`): probe every credential, write the record, state the
-/// OpenCode Go walls it reads. Its first run is `vendorread.first_s` after mount, then every `vendorread.poll_s`.
-///
-/// OFF THE CLOCK. Duty 5's clock runs every timer's body on one thread, and a probe is up to `vendorread.timeout_s` per
-/// credential of vendor HTTP: run there, it held every other timer for that long (codex, read-after of 9f0dc524d, synthetic
-/// job_265c48c81cdb5780d004c09e). So `run` never blocks on a vendor. A due run starts ONE worker thread that probes, writes
-/// the record atomically and states the walls (the stated ledger takes its own file lock, never a clock lock), and returns
-/// at once. While that worker runs, a run only looks: it answers Unchanged and looks again in `vendorread.timeout_s`; past
-/// `vendorread.inflight_cap_s` it answers Failed, naming when the worker started, and still starts no second one. The run
-/// that finds the worker done hands its result to the clock (the walls event, Changed) and holds the next deadline one
-/// `vendorread.poll_s` from the worker's start.
 pub struct Pass {
     root: PathBuf,
     /// Shared with the worker, which holds the lock for one probe; the clock thread never takes it (`run` starts a worker
     /// only when none is in flight). `tick` takes it, for a caller that wants the pass run where it stands.
     opener: Arc<Mutex<Box<dyn Opener>>>,
+    /// Optional opener for the slow-clock OpenCode Go model-limits reader (`golimits.poll_s`). Bound to `Curl` in
+    /// `Pass::new` and left `None` in `Pass::with_opener` so credential-only probe tests see only credential requests.
+    golimits_opener: Option<Arc<Mutex<Box<dyn Opener>>>>,
     worker: Option<Worker>,
 }
 
@@ -673,23 +557,31 @@ fn seconds(s: &Settings, key: &str) -> f64 {
 }
 
 /// One pass at `now` over `opener`: the worker's whole job.
-fn tick_with(root: &Path, opener: &dyn Opener, now: f64) -> Ticked {
+fn tick_with(root: &Path, opener: &dyn Opener, golimits_opener: Option<&dyn Opener>, now: f64) -> Ticked {
     let s = Settings::load(root)?;
     if !s.flag("vendorread.enabled") { return Ok(None); }
     let creds = credentials(root, &s);
     let rec = read_once(&creds, now, opener, &s);
     write_record(root, &s, &rec)?;
     let walls = state_walls(root, &s, &rec, &creds, now);
+    if let Some(go_opener) = golimits_opener {
+        let _ = crate::golimits::tick(root, &s, now, go_opener);
+    }
     Ok(Some((rec, walls)))
 }
 
 impl Pass {
-    /// The pass over the vendors themselves (`Curl`).
-    pub fn new(root: &Path) -> Pass { Pass::with_opener(root, Box::new(Curl)) }
-    /// The pass over `opener` (a test's recorded answers).
-    pub fn with_opener(root: &Path, opener: Box<dyn Opener>) -> Pass { Pass { root: root.to_path_buf(), opener: Arc::new(Mutex::new(opener)), worker: None } }
+    /// The pass over the vendors themselves (`Curl`), including the slow-clock `golimits` tick.
+    pub fn new(root: &Path) -> Pass {
+        let mut pass = Self::with_opener(root, Box::new(Curl));
+        pass.golimits_opener = Some(Arc::new(Mutex::new(Box::new(Curl))));
+        pass
+    }
+    /// The pass over `opener` (a test's recorded answers for credential probes).
+    pub fn with_opener(root: &Path, opener: Box<dyn Opener>) -> Pass {
+        Pass { root: root.to_path_buf(), opener: Arc::new(Mutex::new(opener)), golimits_opener: None, worker: None }
+    }
 
-    /// The first run's delay from mount (gen3 `mount`'s `vendorread.first_s`: later than the seat records it discovers).
     pub fn first_in(root: &Path) -> Duration {
         let s = Settings::load(root).unwrap_or_else(|_| Settings::empty());
         fleetd_infra::time::safe_duration_secs(seconds(&s, "vendorread.first_s").max(1.0))
@@ -697,13 +589,21 @@ impl Pass {
 
     /// One pass at `now` on the calling thread: the record it wrote and what the walls stated, or why it could not run.
     /// Off (`vendorread.enabled`), nothing is read or written. The clock never calls this; its worker does the same.
-    pub fn tick(&self, now: f64) -> Ticked { tick_with(&self.root, self.opener.lock().unwrap_or_else(|e| e.into_inner()).as_ref(), now) }
+    pub fn tick(&self, now: f64) -> Ticked {
+        let opener = self.opener.lock().unwrap_or_else(|e| e.into_inner());
+        let go_guard = self.golimits_opener.as_ref().map(|g| g.lock().unwrap_or_else(|e| e.into_inner()));
+        tick_with(&self.root, opener.as_ref(), go_guard.as_deref().map(Box::as_ref), now)
+    }
 
     /// Start the one worker.
     fn start(&mut self, now: f64) -> Result<(), String> {
-        let (root, opener) = (self.root.clone(), Arc::clone(&self.opener));
+        let (root, opener, go_opener) = (self.root.clone(), Arc::clone(&self.opener), self.golimits_opener.clone());
         let thread = std::thread::Builder::new().name("vendor-usage".into())
-            .spawn(move || tick_with(&root, opener.lock().unwrap_or_else(|e| e.into_inner()).as_ref(), now))
+            .spawn(move || {
+                let opener = opener.lock().unwrap_or_else(|e| e.into_inner());
+                let go_guard = go_opener.as_ref().map(|g| g.lock().unwrap_or_else(|e| e.into_inner()));
+                tick_with(&root, opener.as_ref(), go_guard.as_deref().map(Box::as_ref), now)
+            })
             .map_err(|e| format!("the vendor probe's worker did not start: {e}"))?;
         self.worker = Some(Worker { started: Instant::now(), since: now, thread });
         Ok(())

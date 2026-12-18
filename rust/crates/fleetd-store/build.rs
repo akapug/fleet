@@ -1,9 +1,4 @@
-//! Writes tests/settings_read.rs's cases: one `#[test]` per key the shipped Fleet and fab catalogs declare
-//! (src/settings/shipped_fleet.json, shipped_fab.json), named by the key with each `.` written `__`. A key added to a
-//! catalog is covered by the next build with no hand edit; ledger/row_checks.py binds each setting row to its case.
-//! Each case is `#[ignore = "verdict-only"]`: it is a row verdict (a key no gen5 source reads FAILs by design until its
-//! reader is wired or the setting dropped), so the land gate's workspace run skips it and the verdict run
-//! (scripts/ledger-regen, run_named_tests) runs the target with --include-ignored.
+//! Writes tests/settings_read.rs's cases: one `#[test]` per key the shipped Fleet and fab catalogs declare (src/settings/shipped_fleet.json, shipped_fab.json), named by the key with each `.` written `__`.
 
 use std::collections::BTreeMap;
 use std::path::Path;

@@ -1,9 +1,3 @@
-//! The kernel's placer (gen3 `fleetd/bones/places.py` `Placer`): one event in, one bounded proposal, each act through
-//! the door. `deterministic` is the v1 proposal the door's own reads decide; a later competency replaces that function,
-//! not this commit path.
-//!
-//! Gen3 spells a missing brief revision as the word `None` inside a sweep key (`"%s" % None`). The header spells the
-//! same absence `NONE (why)`.
 
 use std::collections::{BTreeMap, VecDeque};
 
@@ -78,7 +72,7 @@ pub struct ActCall<'a> {
     pub why: &'a str,
 }
 
-/// The door the placer commits through. A sensor that does not read is `Err` (gen3's `except` on that seat only).
+/// The door the placer commits through.
 pub trait Door {
     fn now(&self) -> f64;
     fn act(&mut self, call: &ActCall<'_>) -> ActOut;
@@ -99,7 +93,6 @@ pub enum Deliver {
     Reused,
 }
 
-/// The settings the placer reads at each event (gen3 `setting(key)`).
 pub struct Knobs<'a> {
     pub projects: &'a [String],
     pub role: &'a str,
@@ -140,7 +133,6 @@ pub struct Placer {
     recent: VecDeque<(f64, String)>,
 }
 
-/// A seat's role did not read (gen3 `role_of` raising).
 #[derive(Clone, Copy, Debug)]
 pub struct Unread;
 
@@ -168,7 +160,6 @@ impl Placer {
         format!("sweep/{project}@{hash}")
     }
 
-    /// Event keys due now, then one sweep key per switched-on project (gen3 `Placer.due`).
     pub fn due(&self, knobs: &Knobs<'_>, events: &BTreeMap<String, Event>, now: f64) -> Vec<String> {
         let (on, _) = switched_on(knobs.projects);
         if on.is_empty() {
@@ -189,7 +180,6 @@ impl Placer {
         for (project, names) in &on {
             keys.push(self.sweep_key(knobs, project, names));
         }
-        // gen3 fire() reads each due key back through event_of. A key that does not read is not due.
         keys.retain(|key| self.event_of(key, events).is_some());
         keys
     }
@@ -248,8 +238,6 @@ impl Placer {
         lines
     }
 
-    /// gen3 `deterministic`: listed places the row; free fills that seat with one row; a generation or a sweep fills
-    /// every named seat up to its room.
     pub fn deterministic(&self, knobs: &Knobs<'_>, event: &Event) -> Proposal {
         let (on, _) = switched_on(knobs.projects);
         if event.kind == "listed" {
@@ -460,14 +448,11 @@ impl Placer {
         format!("{seat}: {}", if notes.is_empty() { "no listed row".into() } else { notes.join(", ") })
     }
 
-    /// Listed rows in the door's order (one project) or Slice 1's shared rank (several), past rows this seat gave
-    /// back or let lapse and rows whose fields refuse the seat.
     pub fn rows_for(&self, door: &impl Door, seat: &str, projects: &[String]) -> Vec<String> {
         rank_for(seat, projects, |p| door.listed(p), |id| door.row(id), |s, id, refs| door.shape_refusal(s, id, refs))
     }
 }
 
-/// gen3 `Placer._rows_for` over the three reads it takes, so a door and the task fold rank one way.
 fn rank_for(
     seat: &str,
     projects: &[String],
@@ -497,14 +482,8 @@ fn rank_for(
     out
 }
 
-/// The placer's rank over duty 8's task fold as one read holds it (gen3 fleetd/places.py `Door.listed`, `follow.get` and
-/// `shape_refusal`, the reads `Placer._rows_for` takes): built once per read, so each seat's next-up list
-/// (`next_up`) is a lookup, never a rescan. A nomination reads as no nomination (the rank's ordinary FIFO, as
-/// `rank_listed`), and a seat's family is UNKNOWN as the door's judgement reads it (places.rs), so a `needs:strong` row is
-/// next up for no seat.
 pub struct FoldRank<'a> {
     rows: BTreeMap<&'a str, &'a serde_json::Map<String, serde_json::Value>>,
-    /// Each project's listed rows in its rank (gen3 `Door.listed(project)`).
     listed: BTreeMap<&'a str, Vec<Listed>>,
 }
 
@@ -558,7 +537,6 @@ impl<'a> FoldRank<'a> {
     }
 }
 
-/// gen3 `Door.shape_refusal` with the seat's family UNKNOWN (places.rs's judgement).
 fn shape_refusal(seat: &str, id: &str, refs: &[String]) -> Option<String> {
     use crate::places::{NEEDS_STRONG, READER};
     if refs.iter().any(|r| r.strip_prefix(READER) == Some(seat)) {
@@ -567,8 +545,6 @@ fn shape_refusal(seat: &str, id: &str, refs: &[String]) -> Option<String> {
     refs.iter().any(|r| r == NEEDS_STRONG).then(|| format!("{id} needs a strong seat; {seat}'s family is UNKNOWN"))
 }
 
-/// gen3 `Door.listed`'s test of one record: its tagged project when it is an open listed row no live claim holds, not a
-/// person's or held by another hand, with an act and its acceptance and every typed dependency settled.
 fn feasible<'r>(
     rec: &'r serde_json::Map<String, serde_json::Value>,
     rows: &BTreeMap<&str, &serde_json::Map<String, serde_json::Value>>,
@@ -596,7 +572,6 @@ fn feasible<'r>(
     if !said(rec.get("next")) || !(criteria || said(rec.get("check")) || said(rec.get("criteria_goal"))) {
         return None;
     }
-    // gen3 `_deps_settled`: a blocker cleared, and each `needs` and `blocked_on` row closed; a field that is not a list blocks.
     let cleared = |b: &Value| b.as_object().is_some_and(|b| {
         let state = b.get("state").and_then(Value::as_str).filter(|t| !t.is_empty()).unwrap_or("blocked").to_lowercase();
         matches!(state.as_str(), "clear" | "cleared" | "done" | "resolved")
@@ -610,7 +585,6 @@ fn feasible<'r>(
     Some(project)
 }
 
-/// gen3's truthiness of a record's field.
 fn said(v: Option<&serde_json::Value>) -> bool {
     use serde_json::Value;
     match v {
@@ -735,8 +709,6 @@ fn held_by(refs: &[String]) -> Option<String> {
     refs.iter().find_map(|r| r.strip_prefix("claimed:").map(str::to_owned))
 }
 
-/// gen3 `places.switched_on`, projects in word order (a `BTreeMap` would reorder a later word before an earlier one
-/// only when the names sort that way, which is also `sorted(on.items())` for the header and the sweep).
 pub fn switched_on(words: &[String]) -> (BTreeMap<String, Vec<String>>, Vec<String>) {
     let (mut on, mut ignored) = (BTreeMap::new(), Vec::new());
     for word in words.iter().map(|w| w.trim()).filter(|w| !w.is_empty()) {
@@ -753,9 +725,6 @@ pub fn switched_on(words: &[String]) -> (BTreeMap<String, Vec<String>>, Vec<Stri
     (on, ignored)
 }
 
-/// gen3 `places.rank_listed` for rows with no nomination: Slice 1's order key, then `land.rank.project` keeps that
-/// order when every row is QUEUED and unnamed (land/rank.py:68-96). A nomination is not a second scheduler here; the
-/// door's `listed` for one project is already that rank.
 fn rank_listed(mut rows: Vec<Listed>) -> Vec<Listed> {
     let ranks = ["P0", "P1", "P2", "P3"];
     rows.sort_by(|a, b| {
@@ -768,7 +737,6 @@ fn rank_listed(mut rows: Vec<Listed>) -> Vec<Listed> {
     rows
 }
 
-/// gen3 `pk.clock_day_hm`: `MM-DD HH:MMZ`, UTC. `clock::iso` is `%Y-%m-%dT%H:%M:%SZ`.
 fn day_hm(epoch: f64) -> String {
     let stamp = crate::clock::iso(epoch);
     if stamp.len() < 16 {
@@ -777,7 +745,7 @@ fn day_hm(epoch: f64) -> String {
     format!("{} {}Z", &stamp[5..10], &stamp[11..16])
 }
 
-/// The book has no live run count until a resident shares this placer. Zero runs is gen3's header before the first event.
+/// The book has no live run count until a resident shares this placer.
 pub fn book_header(projects: &[String], role: &str, briefs: &[String]) -> Vec<String> {
     Placer::new().header(&Knobs { projects, role, briefs, window_s: 0.0, rows: 0 })
 }

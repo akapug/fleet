@@ -1,8 +1,4 @@
-//! The heap census (duty 1): every long-lived in-memory structure of the front and its duties, each with its entries,
-//! heap bytes and bound, beside glibc's own count of its heap (mallinfo2), the process's RssAnon and its thread count,
-//! one JSON line every `fleetd.heap_census_s` appended to `fleetd.heap_census_file` beneath the state root. 12-07: the gen5
-//! front held 3.3 GB of RssAnon, grown in steps, and no line said which structure held it; gen3's front wrote such a
-//! census (`heap-census.jsonl`), gen5 wrote none. A structure the census does not hold is a heap nobody can name.
+//! The heap census (duty 1): every long-lived in-memory structure of the front and its duties, each with its entries, heap bytes and bound, beside glibc's own count of its heap (mallinfo2), the process's RssAnon and its thread count, one JSON line every `fleetd.heap_census_s` appended to `fleetd.heap_census_file` beneath the state root.
 //!
 //! Where a reading comes from: the front's own caches register here at start ([`register_front`]); each duty reports its
 //! own long-lived state ([`Duty::census`]); and each crate reports the process-wide statics it keeps outside any duty
@@ -11,12 +7,6 @@
 //!
 //! `ops.stats` answers the front's own caches live (`heap_census`) and the latest whole line (`heap_census_latest`): a
 //! whole line reads every duty's state, which only the census thread does, so a stats call never waits on a duty's lock.
-//!
-//! What a pass costs: the census takes a structure's lock only through fleetd_infra::heap::peek (never waiting), walks a
-//! sample of a big collection, and stops taking locks at `fleetd.heap_census_budget_ms`; a structure it did not read is
-//! named `skipped` with why. 12-07: the first gen5 census walked every row of the 413 MB task union under the lock every
-//! task verb takes, and waited behind bones bodies in 10-21 s runs, so a pass took 1.3-21.6 s. Its settings are re-read
-//! whenever the host override changes, so a new stride or budget applies from the next pass (crate::server census_loop).
 
 use crate::auth::Identities;
 use crate::calls::Attempts;
@@ -209,10 +199,7 @@ pub fn append(path: &Path, max_bytes: u64, line: &Value) -> std::io::Result<()> 
     file.write_all(&text)
 }
 
-/// The census thread's one pass: build the line, append it, keep it for ops.stats. A write that fails is never only a
-/// journal line: the kept line says it as `write_error` (`<path>: <error>`), which ops.stats answers in
-/// `heap_census_latest` and the census thread hands to the front's health (crate::server census_loop, Meter::census_fault).
-/// 12-08: a census that did not write left heap-census.gen5.jsonl 6 h stale and nothing on the health page said so.
+/// The census thread's one pass: build the line, append it, keep it for ops.stats.
 pub fn pass(front: &HeapCensus, duties: &[Arc<dyn Duty>], release: Option<&str>, path: &Path, max_bytes: u64, budget: Duration) -> Value {
     let mut line = line(front, duties, release, budget);
     if let Err(e) = append(path, max_bytes, &line) {
@@ -237,27 +224,27 @@ struct Trims {
     last: Option<Value>,
     trims: u64,
     released_bytes: u64,
+    turns: u64,
 }
 
-/// The front's heap trim (12-07 hot17: 855 MB free inside its 4 glibc arenas beside 599 MB in use, RssAnon following the
-/// arenas, not the data): every `fleetd.malloc_trim_s`, read again before each turn so a host override applies live, it
-/// gives the arenas' free pages back when they hold at least `min_free_bytes` (fleetd_infra::alloc::trim_if_fragmented),
-/// and keeps what each trim released for ops.stats. 0 trims never (the rollback). The first trim is a stride after start:
-/// `until_warm` trims once the duties are warm (server.rs).
+/// The front's heap trim: every `fleetd.malloc_trim_s`, read again before each turn so a host override applies
+/// live, it gives the arenas' free pages back when they hold at least `min_free_bytes`
+/// (fleetd_infra::alloc::trim_if_fragmented), and keeps what each trim released for ops.stats. 0 trims never (the
+/// rollback). The first trim is a stride after start: `until_warm` trims once the duties are warm (server.rs).
 pub(crate) struct TrimTicker {
     stop: Arc<(Mutex<bool>, Condvar)>,
     thread: Mutex<Option<std::thread::JoinHandle<()>>>,
-    trims: Arc<Mutex<Trims>>,
+    trims: Arc<(Mutex<Trims>, Condvar)>,
 }
 
 impl TrimTicker {
     pub(crate) fn start(global: PathBuf) -> TrimTicker {
-        TrimTicker::start_with(global, fleetd_infra::alloc::TRIM_FREE_THRESHOLD)
+        TrimTicker::start_with(global, fleetd_infra::alloc::TRIM_FREE_THRESHOLD, TRIM_OFF_LOOK)
     }
 
-    fn start_with(global: PathBuf, min_free_bytes: usize) -> TrimTicker {
+    fn start_with(global: PathBuf, min_free_bytes: usize, off_look: Duration) -> TrimTicker {
         let stop = Arc::new((Mutex::new(false), Condvar::new()));
-        let trims = Arc::new(Mutex::new(Trims::default()));
+        let trims = Arc::new((Mutex::new(Trims::default()), Condvar::new()));
         let (stop_bg, trims_bg) = (Arc::clone(&stop), Arc::clone(&trims));
         let thread = std::thread::Builder::new()
             .name("fleetd-heap-trim".into())
@@ -265,15 +252,19 @@ impl TrimTicker {
                 let every = trim_stride(&global);
                 let (lock, cv) = &*stop_bg;
                 let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
-                let wait = if every.is_zero() { TRIM_OFF_LOOK } else { every };
+                let wait = if every.is_zero() { off_look } else { every };
                 let (guard, _) = cv.wait_timeout_while(guard, wait, |stopped| !*stopped).unwrap_or_else(|e| e.into_inner());
                 if *guard {
                     break;
                 }
                 drop(guard);
                 if !every.is_zero() && !trim_stride(&global).is_zero() {
-                    trim(&trims_bg, min_free_bytes);
+                    trim(&trims_bg.0, min_free_bytes);
                 }
+                let (lock, cv) = &*trims_bg;
+                let mut t = lock.lock().unwrap_or_else(|e| e.into_inner());
+                t.turns = t.turns.saturating_add(1);
+                cv.notify_all();
             })
             .ok();
         TrimTicker { stop, thread: Mutex::new(thread), trims }
@@ -290,7 +281,27 @@ impl TrimTicker {
 
     /// The last trim's reading with the count and released bytes of every trim since start, or null before the first.
     pub(crate) fn report(&self) -> Value {
-        report(&self.trims)
+        report(&self.trims.0)
+    }
+
+    #[cfg(test)]
+    fn wait_turns(&self, min_turns: u64, timeout: Duration) -> (u64, Value) {
+        let (lock, cv) = &*self.trims;
+        let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        let (guard, _) = cv
+            .wait_timeout_while(guard, timeout, |t| t.turns < min_turns)
+            .unwrap_or_else(|e| e.into_inner());
+        (guard.turns, report_locked(&guard))
+    }
+
+    #[cfg(test)]
+    fn wait_trimmed(&self, timeout: Duration) -> Value {
+        let (lock, cv) = &*self.trims;
+        let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        let (guard, _) = cv
+            .wait_timeout_while(guard, timeout, |t| t.last.is_none())
+            .unwrap_or_else(|e| e.into_inner());
+        report_locked(&guard)
     }
 }
 
@@ -323,12 +334,15 @@ fn trim(trims: &Mutex<Trims>, min_free_bytes: usize) -> bool {
     true
 }
 
-fn report(trims: &Mutex<Trims>) -> Value {
-    let t = trims.lock().unwrap_or_else(|e| e.into_inner());
+fn report_locked(t: &Trims) -> Value {
     match &t.last {
         Some(last) => json!({"last": last, "trims": t.trims, "released_bytes": t.released_bytes}),
         None => Value::Null,
     }
+}
+
+fn report(trims: &Mutex<Trims>) -> Value {
+    report_locked(&trims.lock().unwrap_or_else(|e| e.into_inner()))
 }
 
 /// How often the census looks at the host override's stat for a change to its settings.
@@ -342,11 +356,10 @@ fn stamp(path: &Path) -> Stamp {
     std::fs::metadata(path).ok().map(|m| (m.ino(), m.len(), m.mtime(), m.mtime_nsec()))
 }
 
-/// When the census writes its next line, under the settings as the host override reads now (`<global>/settings.json`,
-/// crate::settings::Settings::load): read again within a second of each change, so a new stride, file, bound or budget
-/// applies from the next pass. The stride counts from the last line; the first line is due at once; 0 writes none until
-/// a stride is set again. 12-07: the census read its stride once at start, so `fleet settings set fleetd.heap_census_s
-/// 900` left it writing every 300 s.
+/// When the census writes its next line, under the settings as the host override reads now
+/// (`<global>/settings.json`, crate::settings::Settings::load): read again within a second of each change, so a new
+/// stride, file, bound or budget applies from the next pass. The stride counts from the last line; the first line
+/// is due at once; 0 writes none until a stride is set again.
 pub struct Schedule {
     global: PathBuf,
     fallback: Settings,
@@ -599,6 +612,10 @@ pub(crate) fn register_front(census: &HeapCensus, c: FrontCaches<'_>) {
             "proxyusage.auth_cache_max",
         )
     });
+    census.register(|| {
+        let (entries, bytes) = crate::proxyusage::proxy_usage_seen_census();
+        reading("proxyusage.seen", "proxyusage.rs:ProxyUsageMeter::seen", entries, None, Some(bytes), None, UNBOUNDED)
+    });
 }
 
 /// Register the console's bounded `RoomRows::held` cache using a `Weak` handle so `HeapCensus` owns no reference cycle.
@@ -620,13 +637,17 @@ mod tests {
     #[cfg(all(target_os = "linux", target_env = "gnu"))]
     #[test]
     fn the_trim_ticker_trims_fragmented_arenas_on_its_stride_and_0_trims_never() {
-        let root = std::env::temp_dir().join(format!("gen5-heap-trim-ticker-{}", std::process::id()));
+        let root = std::env::temp_dir().join(format!("current-heap-trim-ticker-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
-        std::fs::create_dir_all(&root).unwrap();
-        let settings = root.join(crate::settings::SETTINGS_FILE);
+        // Keep `off` and `on` on separate config roots: sharing one `settings.json` let the main thread overwrite 0 with
+        // 1 before `off`'s thread ran its first `trim_stride` read under CPU contention (job_2b070fd07d326dd256d94ef6).
+        let off_root = root.join("off");
+        let on_root = root.join("on");
+        std::fs::create_dir_all(&off_root).unwrap();
+        std::fs::create_dir_all(&on_root).unwrap();
         assert_eq!(Settings::defaults().malloc_trim, Duration::from_secs(60));
-        std::fs::write(&settings, r#"{"fleetd.malloc_trim_s": 0}"#).unwrap();
-        let off = TrimTicker::start_with(root.clone(), 0);
+        std::fs::write(off_root.join(crate::settings::SETTINGS_FILE), r#"{"fleetd.malloc_trim_s": 0}"#).unwrap();
+        std::fs::write(on_root.join(crate::settings::SETTINGS_FILE), r#"{"fleetd.malloc_trim_s": 1}"#).unwrap();
         // Fragment glibc arenas with ~15.5 MiB of interior 32 KiB holes pinned by interleaved live chunks.
         let mut pinned: Vec<Vec<u8>> = Vec::new();
         let mut dropped: Vec<Vec<u8>> = Vec::new();
@@ -644,19 +665,18 @@ mod tests {
         drop(dropped);
         let free_before = fleetd_infra::alloc::arena_free_bytes().expect("mallinfo2 on Linux glibc");
         assert!(free_before >= 8 << 20, "expected >= 8 MiB free in arenas, got {free_before}");
-        std::fs::write(&settings, r#"{"fleetd.malloc_trim_s": 1}"#).unwrap();
-        let on = TrimTicker::start_with(root.clone(), 4 << 20);
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while Instant::now() < deadline && on.report().is_null() {
-            std::thread::sleep(Duration::from_millis(25));
-        }
-        let said = on.report();
+        // Short off-look so `off` wakes past its wait multiple times while arenas are fragmented and proves 0 skips trim.
+        let off = TrimTicker::start_with(off_root, 0, Duration::from_millis(50));
+        let on = TrimTicker::start_with(on_root, 4 << 20, TRIM_OFF_LOOK);
+        let said = on.wait_trimmed(Duration::from_secs(10));
         on.stop();
-        assert!(off.report().is_null(), "a ticker started at 0 trimmed: {}", off.report());
+        let (off_turns, off_said) = off.wait_turns(2, Duration::from_secs(10));
         off.stop();
         let _ = std::fs::remove_dir_all(&root);
+        assert!(off_turns >= 2, "0-stride ticker did not complete 2 turns within 10 s: turns={off_turns}");
+        assert!(off_said.is_null(), "a ticker started at 0 trimmed: {off_said}");
         assert_eq!(std::hint::black_box(&pinned).len(), 17);
-        assert!(said["trims"].as_u64().is_some_and(|n| n >= 1), "no trim within 5 s at a 1 s stride over {free_before} B free: {said}");
+        assert!(said["trims"].as_u64().is_some_and(|n| n >= 1), "no trim within 10 s at a 1 s stride over {free_before} B free: {said}");
         for field in ["rss_anon_before_bytes", "rss_anon_after_bytes", "released_bytes"] {
             assert!(said["last"][field].as_u64().is_some(), "trim.last.{field}: {said}");
         }
@@ -718,8 +738,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// 12-07 tooth: a stride set while the front runs applies from the next pass, and a stride of 0 writes none until it
-    /// is set again. Before, the census read its stride once at start (900 s set live, lines still every 300 s).
+    /// Before, the census read its stride once at start (900 s set live, lines still every 300 s).
     #[test]
     fn a_stride_set_live_applies_from_the_next_pass() {
         let global = std::env::temp_dir().join(format!("heap-schedule-{}-{:?}", std::process::id(), Instant::now()));
@@ -748,9 +767,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&global);
     }
 
-    /// 12-07 tooth: a pass over a structure of 100k entries whose lock a request holds, and over one of 100k entries it
-    /// may read, stays inside its CPU budget: the held one is named skipped (busy), the read one an estimate. Before,
-    /// the pass waited for the request and then walked every entry.
+    /// Before, the pass waited for the request and then walked every entry.
     #[test]
     fn a_pass_stays_inside_its_budget_over_a_held_and_a_big_structure() {
         use std::collections::HashMap;

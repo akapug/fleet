@@ -1,5 +1,3 @@
-//! Dispatch list/show/weekly and the review snapshot side of owed (gen3 reviewrows.py and owedops.py).
-//! No ledger access here: the caller supplies the complete authorized projection.
 
 use super::dispatch::LEDGER;
 use super::reviewrows::{self, Rows};
@@ -284,8 +282,6 @@ fn window(raw: &Value, default: u64) -> Option<u64> {
     raw.parse().ok().filter(|n| *n > 0 && raw.bytes().all(|b| b.is_ascii_digit()))
 }
 
-// gen3 reviewrows._melds measures latency, not whether a read still stands.
-// It selects the upper middle sample for an even number of reads.
 fn melds(rows: &Rows, args: &[String], now: f64, default_hours: u64) -> Say {
     let opts = match options(args, &[Flag("--hours", "hours", Arity::Value)], false) {
         Ok(opts) => opts,
@@ -595,8 +591,6 @@ pub(crate) fn owed_with(
     }
     // Migration may write. Never start it on invalid argv or hold a cache lock over it.
     let unknown = |why: &str| Say::default().fail(1, &format!("fab owed: record unavailable; owed UNKNOWN: {why}"));
-    // The reason is the import's own fixed words, a path or the identity store's refusal: never imported bytes, nor
-    // provider or configuration text (preread/store.rs). gen3 passes the store's refusals through the same way.
     let snapshot = match load() {
         Ok(snapshot) => snapshot,
         Err(why) => return unknown(&format!("native review import unavailable; obligations are UNKNOWN, not cleared: {why}")),

@@ -1,5 +1,3 @@
-// The command-length preflight of fleetd/hooks/judge.py `decide`, as a hosted rule.
-//
 // Python: on a PreToolUse call of a shell tool (or of no named tool), a command that is blank ends the call
 // unread, and one longer than judge.max_command_chars CHARACTERS is refused. A JS string's .length counts UTF-16
 // units and trim() is not str.strip(), so neither is used for the answer: the length is the host's

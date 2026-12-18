@@ -119,8 +119,7 @@ pub enum Outcome {
     Dropped(String),
     /// A mapped job whose divergence names the service that already does its work.
     ServedElsewhere(String),
-    /// A release-gated body this front deliberately does not mount (a test front, `Bones::note_test_front_gated`):
-    /// the gate names the front, not a duty debt. task/13744.
+    /// A release-gated body this front deliberately does not mount (a test front, `Bones::note_test_front_gated`): the gate names the front, not a duty debt.
     NotMounted(String),
     Failed(String),
 }
@@ -170,16 +169,10 @@ pub struct Ctx {
     events: Vec<(String, String, Value, Option<SystemTime>)>,
     more: Option<String>,
     revalidate: bool,
-    /// This run's job-budget end (`bones.job_budget_s`, armed at the run's start on the one clock; `None` on the look
-    /// clock's readings, which are never budgeted, and when the setting is 0 — gen3 d20fc3bdaf44 `Kernel.over_budget`).
-    /// A body that walks many items asks `job_budget_until.is_some_and(|u| Instant::now() > u)` between two and stops
-    /// with `more` past it; the clock runs it again at its next turn.
     pub job_budget_until: Option<Instant>,
 }
 
 impl Ctx {
-    /// After this run the clock re-stats every file input it holds, and one whose stat key moved with no event (a
-    /// filesystem mounted over a parent, a parent symlink repointed) fires its jobs (gen3 watched.py `_sweep`).
     pub fn revalidate(&mut self) {
         self.revalidate = true;
     }
@@ -194,8 +187,6 @@ impl Ctx {
         self.retire = true;
     }
 
-    /// The events this run was handed: every event of a kind it declared (`Input::Event`) since its last run, with its key,
-    /// data and source, oldest first (gen3 kernel.py `emit` folds each into the projections naming its type).
     pub fn events(&self) -> &[Event] {
         &self.heard
     }
@@ -205,14 +196,10 @@ impl Ctx {
         self.events.push((etype.into(), key.into(), data, None));
     }
 
-    /// An event at its record's own instant (a ledger row's time), not the run's: gen3 `Kernel.emit(at=)`.
     pub fn emit_at(&mut self, etype: &str, key: &str, data: Value, at: SystemTime) {
         self.events.push((etype.into(), key.into(), data, Some(at)));
     }
 
-    /// This run stopped with work left (gen3 d20fc3bdaf44 `More`): the clock runs it again at its next turn, after what
-    /// else is due now, its trigger `more`. The clock says it for a ledger read cut at `bones.ledger_read_max_bytes`
-    /// (`Clock::run_one`); a body keeps its own progress, the clock only re-runs it.
     pub fn more(&mut self, why: impl Into<String>) {
         self.more = Some(why.into());
     }
@@ -257,8 +244,6 @@ pub trait Body: Send {
         None
     }
 
-    /// `query`, or the `Type: text` of the exception gen3's read raised (gen3 kernel.py `q`: `fleet q <name>: <error>`,
-    /// rc 1). A projection whose read cannot fail answers through `query` alone.
     fn answer(&self, args: &[String]) -> Option<Result<Vec<String>, String>> {
         self.query(args).map(Ok)
     }
@@ -281,9 +266,6 @@ pub struct Mount {
     pub body: Box<dyn Body>,
 }
 
-/// One pass of one job, as the per-pass counter records it (batch 70, meta 7ece4618): the pass's name, the bytes its
-/// thread read during the pass (`/proc/thread-self/io` at start and end, None while procfs cannot say), and the pass's
-/// wall time in milliseconds. One record per pass, kept in [`Shared::pass_records`]; the top five by name are read off it.
 #[derive(Clone, Debug)]
 pub struct PassRecord {
     pub name: String,
@@ -291,10 +273,11 @@ pub struct PassRecord {
     pub millis: f64,
 }
 
-/// One clock job's cost: CPU, calls, wall time and bytes read (gen3 `Cost`). Read is None while procfs cannot say.
 #[derive(Clone, Debug, Default)]
 pub struct Cost {
     pub cpu: Duration,
+    /// The first call's CPU since this process started: the call that fills every in-memory cache a restart emptied.
+    pub first: Duration,
     pub max: Duration,
     pub last: Duration,
     pub wall: Duration,
@@ -434,13 +417,10 @@ pub struct Shared {
     /// One record per pass of a timer or duty (batch 70): its name, bytes read, milliseconds, from
     /// `/proc/thread-self/io` at start and end. Bounded; the oldest records fall off the front.
     pub(crate) pass_records: Mutex<VecDeque<PassRecord>>,
-    /// A composed kernel no clock serves (gen3 ff40bdc557a2 `compose(kernel=False)`): mounts are booked and answered
-    /// at once, commands are taken by nobody, and no thread ever runs a pass. `fleet q` still reads the book.
     pub(crate) muted: bool,
-    /// A held clock (`Bones::start_held`) whose start pass has not finished: the runs held while the front composed have
-    /// not each run once. The front's warm mark waits on it (`Duty::warm`), so its phase record says ready-not-warm,
-    /// a start a hook waits out, through the start pass (12-12 18:55Z: a front said warm 8 ms after ready, then answered
-    /// no hello for 5 s of its 16 s start pass, and 12 hooks went dial_failed).
+    /// A held clock (`Bones::start_held`) whose start pass has not finished: the runs held while the front composed
+    /// have not each run once. The front's warm mark waits on it (`Duty::warm`), so its phase record says
+    /// ready-not-warm, a start a hook waits out, through the start pass.
     pub(crate) warming: std::sync::atomic::AtomicBool,
 }
 
@@ -457,9 +437,8 @@ impl Shared {
             .map_err(|e| format!("bones clock: wake: {e}"))
     }
 
-    /// Every mounted body's census, each read with its cell held, and the clock's own book: its event ring and its jobs.
-    /// A body in a run is never waited for (12-07: the census waited out 10-21 s runs): it reads `skipped: busy` under
-    /// its job's name.
+    /// Every mounted body's census, each read with its cell held, and the clock's own book: its event ring and its
+    /// jobs. A body in a run is never waited for: it reads `skipped: busy` under its job's name.
     pub fn census(&self) -> Vec<fleetd_infra::heap::Reading> {
         use fleetd_infra::heap::{bytes_of, peek, shallow_tree, Reading};
         let cells: Vec<(String, Cell)> = match peek(&self.bodies) {
@@ -579,9 +558,6 @@ pub(crate) fn start(
     Ok((shared, thread))
 }
 
-/// The shared half of a kernel with no clock (gen3 ff40bdc557a2): the same book, bodies and command queue, but no
-/// bones-clock or bones-look thread is ever spawned, so a composed test or tool front mounts no kernel unless it asks.
-/// Mounts are booked by `mount_body` without a clock's answer; nothing runs, and `ask` refuses.
 pub(crate) fn compose(settings: Settings, book: Book) -> Result<Arc<Shared>, String> {
     let waiter =
         Waiter::new(settings.inotify_buffer_bytes).map_err(|e| format!("bones clock: {e}"))?;
@@ -668,10 +644,19 @@ impl Clock {
                     return;
                 }
             };
-            hold(&self.shared.book).wakeups += 1;
             let mut dirty: Vec<(String, String)> = std::mem::take(&mut self.again);
             let mut opened: Option<(usize, Instant)> = None;
             let commands = std::mem::take(&mut *hold(&self.shared.commands));
+            if is_spurious_waker_turn(
+                commands.is_empty(),
+                dirty.is_empty(),
+                &signals,
+                self.wheel.first().map(|(at, _)| *at),
+                Instant::now(),
+            ) {
+                continue;
+            }
+            hold(&self.shared.book).wakeups += 1;
             for c in commands {
                 match c {
                     Command::Stop => {
@@ -762,9 +747,6 @@ impl Clock {
                 None => self.run_all(dirty),
             }
             if let Some((runs, began)) = opened {
-                // The start pass is done: the runs held while the front composed have each run once (gen3's
-                // kernel.start_done, fleetd/bones/kernel.py:853). A reader that needs the start folds' records, as a
-                // test that diffs the estate around one call does, waits for this line.
                 eprintln!("fleetd-bones: start pass: {runs} held runs in {:.2} s", began.elapsed().as_secs_f64());
                 self.shared.warming.store(false, std::sync::atomic::Ordering::Release);
             }
@@ -816,10 +798,6 @@ impl Clock {
         Ok(())
     }
 
-    /// Subscribe inputs a mounted job gained after its mount (gen3 `Deferred`'s children appearing on a later pass):
-    /// each input the job does not already declare is subscribed exactly as `mount` does, and the job's input list grows.
-    /// Answers whether any input was new (the caller then runs the job once, as gen3's Deferred polls its children in the
-    /// same pass). An unknown or retired job takes nothing.
     fn add_inputs(&mut self, id: &str, inputs: Vec<Input>) -> bool {
         if !hold(&self.shared.book).jobs.contains_key(id) {
             return false;
@@ -1331,9 +1309,6 @@ struct Ran {
     said: Vec<Event>,
 }
 
-/// What the clock already knows of a run before its body starts: a failed ledger read, a ledger read cut at
-/// `bones.ledger_read_max_bytes` (the run answers `more`), and the job-budget end the one clock armed — `None` on the
-/// look clock, whose readings are never budgeted (gen3 kernel.py `_look`).
 struct Before {
     failed: Option<String>,
     left: Option<String>,
@@ -1436,6 +1411,9 @@ fn run_body(
         c.max = c.max.max(spent);
         c.wall += wall;
         c.calls += 1;
+        if c.calls == 1 {
+            c.first = spent;
+        }
         c.read = match (c.read, read) {
             (Some(a), Some(b)) => Some(a + b),
             (None, Some(b)) if c.calls == 1 => Some(b),
@@ -1588,8 +1566,6 @@ impl JsonlCursor {
 
 pub const FILE_WATCH: &str = "timer:pass:file-watch";
 
-/// gen3 watched.py's thread: once each `fleetd.watch_revalidate_s` every held file is re-statted, and one whose identity
-/// moved with no inotify event to say so is dropped (here: its jobs run, as for an event).
 struct FileWatch(Duration);
 
 impl Body for FileWatch {
@@ -1615,12 +1591,6 @@ enum Look {
     Stop,
 }
 
-/// THE LOOK CLOCK (gen3 d20fc3bdaf44, kernel.py `_look`): the jobs the ledger puts on it (the stack's hub and fab looks)
-/// run on this thread on their own deadlines, never queued behind the one clock's jobs. 12-03 on gen3's hub the first
-/// pass after a front start ran about 24 min (sub:wall-custody-handoff 613.6 s, source:lane-end 155 s, ...) and the hub
-/// look, one job of that serial pass, went dark that long, and with it the hook p99 sensor ANDON judges on. Its inputs are
-/// the one clock's to watch; it hands their runs here, and a run here that changes its result is handed back so the
-/// jobs that read it run there. With nothing due and nothing handed, it waits with no timeout.
 struct LookClock {
     shared: Arc<Shared>,
     rx: mpsc::Receiver<Look>,
@@ -1745,6 +1715,21 @@ fn split(path: &Path) -> Result<(PathBuf, OsString), String> {
     }
 }
 
+/// A stale waker token (whose command was already drained on an earlier turn) or an empty wait
+/// before any wheel deadline is not a real clock wakeup.
+fn is_spurious_waker_turn(
+    commands_empty: bool,
+    dirty_empty: bool,
+    signals: &[Signal],
+    next_due: Option<Instant>,
+    now: Instant,
+) -> bool {
+    commands_empty
+        && dirty_empty
+        && signals.iter().all(|s| matches!(s, Signal::Woken))
+        && next_due.is_none_or(|at| at > now)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1811,6 +1796,24 @@ mod tests {
             !clock.inbox.contains_key("job:retired"),
             "unmount leaked queued inbox events for retired job"
         );
+    }
+
+    #[test]
+    fn spurious_waker_turn_skips_stale_woken_and_keeps_real_signals() {
+        let now = Instant::now();
+        let future = Some(now + Duration::from_secs(30));
+        assert!(is_spurious_waker_turn(true, true, &[Signal::Woken], future, now));
+        assert!(is_spurious_waker_turn(true, true, &[], None, now));
+        assert!(!is_spurious_waker_turn(false, true, &[Signal::Woken], future, now));
+        assert!(!is_spurious_waker_turn(true, false, &[Signal::Woken], future, now));
+        assert!(!is_spurious_waker_turn(
+            true,
+            true,
+            &[Signal::Dir { dir: PathBuf::from("watched"), name: None, settled: false }],
+            future,
+            now,
+        ));
+        assert!(!is_spurious_waker_turn(true, true, &[], Some(now), now));
     }
 }
 

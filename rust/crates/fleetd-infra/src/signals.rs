@@ -1,9 +1,5 @@
 //! Linux control signals: a synchronous waiter without asynchronous handlers or daemon policy ([`ControlSignals`]), and
 //! one flag-only handler pair for a process that must outlive a cancel to finish its write ([`CaughtStops`]).
-//!
-//! The mask and blocking wait follow Gen3 `b0f0e5a84707`'s
-//! `fleetd-core/src/handover.rs:255-283`; its `server.rs:371-394` masks
-//! SIGTERM/SIGINT at startup. Here one waiter receives all three.
 
 use std::{io, ptr};
 
@@ -104,11 +100,6 @@ fn pthread_result(rc: libc::c_int) -> io::Result<()> {
 }
 
 
-/// TERM and INT caught by flag while one child runs, for a short-lived process that must outlive fab's cancel TERM long
-/// enough to write what it owes (bin/fab-gate-mint's receipt; gen3 fabd/gatereceipt.py `_on_term`). Unlike
-/// [`ControlSignals`] these are asynchronous handlers, each storing one atomic and nothing else; a child spawned after
-/// [`CaughtStops::install`] starts with the default actions (exec resets caught handlers). Dropping it restores the
-/// handlers it replaced.
 pub struct CaughtStops {
     held: (libc::sighandler_t, libc::sighandler_t),
 }
@@ -178,6 +169,7 @@ mod tests {
     use super::*;
     use std::{sync::mpsc, thread, time::Duration};
 
+    #[cfg(target_os = "linux")]
     #[allow(unsafe_code)]
     fn read_current_thread_sigblk() -> u64 {
         // SAFETY: SYS_gettid takes no arguments and returns the caller's Linux TID.
@@ -192,6 +184,7 @@ mod tests {
         u64::from_str_radix(hex, 16).unwrap()
     }
 
+    #[cfg(target_os = "linux")]
     fn control_signal_mask_bits() -> u64 {
         SIGNALS
             .iter()
@@ -235,10 +228,14 @@ mod tests {
     fn first_worker_thread_inherits_blocked_signal_mask_from_proc_status() {
         thread::spawn(|| {
             let mut receiver = ControlSignals::block_before_threads().unwrap();
+            #[cfg(target_os = "linux")]
             let expected_bits = control_signal_mask_bits();
             let (send, receive) = mpsc::channel();
             let first_worker = thread::spawn(move || {
+                #[cfg(target_os = "linux")]
                 let proc_sigblk = read_current_thread_sigblk();
+                #[cfg(not(target_os = "linux"))]
+                let proc_sigblk = 0u64;
                 // SAFETY: null input queries the current thread mask without changing it.
                 let mut queried: libc::sigset_t = unsafe { std::mem::zeroed() };
                 let rc = unsafe {
@@ -265,11 +262,14 @@ mod tests {
                 assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
             });
             let worker_sigblk = receive.recv_timeout(Duration::from_secs(5)).unwrap();
+            #[cfg(target_os = "linux")]
             assert_eq!(
                 worker_sigblk & expected_bits,
                 expected_bits,
                 "first worker /proc/self/task/<tid>/status SigBlk {worker_sigblk:#x} missing control bits {expected_bits:#x}"
             );
+            #[cfg(not(target_os = "linux"))]
+            let _ = worker_sigblk;
             first_worker.join().unwrap();
         })
         .join()

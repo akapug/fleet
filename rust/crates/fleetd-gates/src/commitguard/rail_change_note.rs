@@ -1,6 +1,3 @@
-//! Gen3 land/pushhook/scanners/change_notes.py. Rewrite shape-only notes in
-//! the selected index, then judge what the commit actually carries. Never
-//! race a worktree editor: no atomic compare-and-replace exists for its bytes.
 
 use super::git::{show, Repo};
 use fleetd_infra::crypto::{hex_encode, random_bytes};
@@ -398,8 +395,6 @@ fn entry(row: &str) -> Result<(&str, Entry<'_>, bool), Fault> {
     Ok((path, Entry { mode, oid }, stage == "0"))
 }
 
-// Like Gen3's _resource_git(index=True): keep GIT_INDEX_FILE but don't
-// let ambient repository/object selectors choose another product's resources.
 const RESOURCE_DROP: &[&str] = &[
     "GIT_DIR",
     "GIT_WORK_TREE",
@@ -505,8 +500,6 @@ fn selected_readme(bytes: Option<&[u8]>) -> Result<String, Fault> {
         .into())
 }
 
-// Gen3 lists the top level of a staged-only temp root. Even a nested
-// instruction file adds its parent there, but a direct README isn't a note.
 fn misplaced(review: &mut Review, path: &str, readme: &str) {
     let Some(name) = path.strip_prefix(CHANGES) else {
         return;
@@ -723,8 +716,6 @@ fn shape_finding(text: &str) -> Option<String> {
     ))
 }
 
-/// Gen3 task/11983: a title and body become one bullet. Preserve existing
-/// bullets, indented lines and lazy continuations. Rejudge the proposed bytes.
 fn bulleted(text: &str) -> Option<String> {
     let text = text.replace("\r\n", "\n");
     let mut lines = lines(&text).skip_while(|line| line.trim_matches(space).is_empty());

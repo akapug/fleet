@@ -1,25 +1,4 @@
 
-//! A seat's tree against its own trunk, at the start of the seat (gen3 `f960b848cd5b` +
-//! `152243b51c5e`, `fleetd/seats/seattree.py`; blackbox row
-//! `02-seats-sessions/gen3-hotfix-f960b848cd5b-seat-start-tree-refresh-preserves-ignored.json`,
-//! which also covers the native-door twin `65f5c8c9456c`).
-//!
-//! fleet-rebuild-neon launched with its cwd in a worktree 10,173 commits behind gen3 origin/main
-//! (its tip from 11-22) and ported gen5 code from those old gen3 files: nothing at its start said
-//! the tree was old. Every start now reads how far its tree sits behind that repo's own
-//! origin/main, FROM LOCAL REFS ONLY (no fetch: a start never waits on the network), and past
-//! `seats.launch_stale_behind_max` it does the cheap safe thing:
-//!
-//! - a tree it can move without losing anything (no tracked change, no commit outside the trunk,
-//!   on the seat's own home branch `seats.home_branch_template` or on a detached HEAD) is
-//!   fast-forwarded to the trunk at the effect boundary ([`at_start`], called from
-//!   `duty::seat_start_verb` before the pane host starts the seat); git itself refuses a move
-//!   that would overwrite an untracked file, and `--no-overwrite-ignore` keeps an ignored path
-//!   upstream starts tracking (152243b51c5e);
-//! - any other tree starts as it is, its first turn carries one plain warning line
-//!   ([`with_warning`], folded into the default first turn in `duty::build_start`), and the start
-//!   writes a counted row.
-//!
 //! It never discards work: no reset, no checkout of another branch, no clean. A read or a move
 //! that fails never stops a start. The rows go to `<global>/.state/seat-tree.jsonl`, one per stale
 //! start: refreshed, refresh-failed or warned.
@@ -39,13 +18,11 @@ pub(crate) const LIMIT_KEY: &str = "seats.launch_stale_behind_max";
 pub(crate) const BRANCH_KEY: &str = "seats.home_branch_template";
 /// The trunk refs, first found wins: the remote's main, else the branch its HEAD names.
 const BASES: [&str; 2] = ["refs/remotes/origin/main", "refs/remotes/origin/HEAD"];
-/// The shipped catalog default of [`LIMIT_KEY`] (gen3 `defaults.d/seats.json`).
 const LIMIT_DEFAULT: i64 = 1000;
 /// The shipped catalog default of [`BRANCH_KEY`].
 const BRANCH_DEFAULT: &str = "seat/{seat}";
 /// Seconds one local git read or move may take; a start never waits longer on its tree.
 const GIT_TIMEOUT: Duration = Duration::from_secs(10);
-/// gen3 `ownergrants.JOIN`: the blank line between the first turn and the warning that follows it.
 const JOIN: &str = "\n\n";
 
 /// What a stale tree gets: moved to its trunk, or left with the reason it stays.
@@ -57,7 +34,6 @@ pub(crate) enum Said {
     Warn(String),
 }
 
-/// gen3 `seattree.Tree`: the checkout's read against its trunk.
 #[derive(Debug, Clone)]
 pub(crate) struct Tree {
     /// The checkout's top folder.
@@ -87,7 +63,6 @@ impl Ran {
     fn ok(&self) -> bool {
         self.code == 0
     }
-    /// stdout trimmed, when the call succeeded (gen3 `_git`'s contract for reads).
     fn word(&self) -> Option<String> {
         self.ok().then(|| self.out.trim().to_owned()).filter(|s| !s.is_empty())
     }
@@ -101,9 +76,7 @@ thread_local! {
     static REV_LIST_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-/// stdout of one local git call in `path` through the shared bounded runner (the whole call —
-/// exit and both pipes — inside [`GIT_TIMEOUT`], the group killed past it). `read` takes no
-/// optional lock and never writes the index it reads (gen3 `GIT_OPTIONAL_LOCKS=0`).
+/// stdout of one local git call in `path` through the shared bounded runner (the whole call — exit and both pipes — inside [`GIT_TIMEOUT`], the group killed past it).
 fn git(path: &Path, args: &[&str], read: bool) -> Ran {
     #[cfg(test)]
     if args.first() == Some(&"rev-list") && args.contains(&"--count") {
@@ -156,7 +129,7 @@ fn read(path: &Path, limit: i64) -> Option<Tree> {
         git(&top, &["rev-list", "--count", &format!("HEAD..{full}")], true)
             .word()
             .and_then(|w| w.parse::<u64>().ok())
-            .ok_or(())
+            .ok_or_else(|| "git rev-list failed".to_owned())
     })
     .ok()?;
     let behind = i64::try_from(behind_u64).ok()?;
@@ -167,7 +140,7 @@ fn read(path: &Path, limit: i64) -> Option<Tree> {
         git(&top, &["rev-list", "--count", &format!("{full}..HEAD")], true)
             .word()
             .and_then(|w| w.parse::<u64>().ok())
-            .ok_or(())
+            .ok_or_else(|| "git rev-list failed".to_owned())
     })
     .ok()?;
     let outside = i64::try_from(outside_u64).ok()?;
@@ -189,8 +162,6 @@ fn read(path: &Path, limit: i64) -> Option<Tree> {
     })
 }
 
-/// The setting as an int; the shipped default when the map names none, 0 (off) when it does not
-/// read as one (gen3 `limit_of`: `max(0, int(home.setting(LIMIT_KEY) or 0))` over the catalog).
 fn limit_of(settings: &Map<String, Value>) -> i64 {
     let Some(v) = settings.get(LIMIT_KEY) else { return LIMIT_DEFAULT };
     let n = match v {
@@ -202,9 +173,7 @@ fn limit_of(settings: &Map<String, Value>) -> i64 {
     n.max(0)
 }
 
-/// The branch a start of `seat` in `top` may fast-forward: `seats.home_branch_template` with
-/// `{seat}` and `{repo}` filled (`{repo}` is the project checkout's basename, read from the
-/// checkout's git common dir). `None` when the template reads empty (gen3 `home_branch`).
+/// The branch a start of `seat` in `top` may fast-forward: `seats.home_branch_template` with `{seat}` and `{repo}` filled (`{repo}` is the project checkout's basename, read from the checkout's git common dir).
 fn home_branch(settings: &Map<String, Value>, seat: &str, top: &Path) -> Option<String> {
     let template = match settings.get(BRANCH_KEY) {
         None => BRANCH_DEFAULT.to_owned(),
@@ -221,9 +190,6 @@ fn home_branch(settings: &Map<String, Value>, seat: &str, top: &Path) -> Option<
     Some(template.replace("{seat}", seat).replace("{repo}", &repo))
 }
 
-/// `None` when the tree needs nothing (unread, the check off, or at most `limit` behind); else
-/// [`Said::Refresh`] for a tree a move cannot cost anything, or [`Said::Warn`] naming what keeps
-/// it where it is (gen3 `verdict`).
 fn verdict(tree: &Tree, limit: i64, branch_ok: Option<&str>) -> Option<Said> {
     if limit <= 0 || tree.behind <= limit {
         return None;
@@ -243,7 +209,6 @@ fn verdict(tree: &Tree, limit: i64, branch_ok: Option<&str>) -> Option<Said> {
     Some(if why.is_empty() { Said::Refresh } else { Said::Warn(why.join(" and ")) })
 }
 
-/// The one plain line a stale start's first turn carries (gen3 `warning`, byte for byte).
 fn warning(tree: &Tree, why: &str) -> String {
     format!(
         "WARNING: your working tree {} ({}) is {} commits behind {} (that ref's tip is from {}; no fetch was made) and was not moved because {}. Code you read here may be old: fetch, then work from a fresh worktree off {} before you port, cite or build on it.",
@@ -257,8 +222,6 @@ fn warning(tree: &Tree, why: &str) -> String {
     )
 }
 
-/// (tree, verdict) for a start of `seat` in `path`; `(None, None)` when there is nothing to say
-/// (gen3 `judge`).
 fn judge(settings: &Map<String, Value>, seat: &str, path: &Path) -> (Option<Tree>, Option<Said>) {
     let limit = limit_of(settings);
     if limit <= 0 {
@@ -272,11 +235,7 @@ fn judge(settings: &Map<String, Value>, seat: &str, path: &Path) -> (Option<Tree
     (Some(tree), said)
 }
 
-/// `text` with the stale-tree warning after it when the record's tree will start stale; `text`
-/// alone otherwise (a tree the start will fast-forward carries no warning: it will not be
-/// stale). A pure read: nothing is moved or written here (gen3 `with_warning`). `path` is the
-/// record's own `worktree`, exactly where gen3's `start_path` points — a `--cwd` override does
-/// not move the warning's read.
+/// `text` with the stale-tree warning after it when the record's tree will start stale; `text` alone otherwise (a tree the start will fast-forward carries no warning: it will not be stale).
 pub(crate) fn with_warning(settings: &Map<String, Value>, seat: &str, path: Option<&str>, text: &str) -> String {
     if text.is_empty() {
         return text.to_owned();
@@ -289,9 +248,6 @@ pub(crate) fn with_warning(settings: &Map<String, Value>, seat: &str, path: Opti
     }
 }
 
-/// Move the tree to its trunk: a fast-forward of its branch, or a detached HEAD moved to the
-/// trunk — both with `--no-overwrite-ignore`, so git refuses rather than overwrite a changed,
-/// untracked or ignored file (152243b51c5e). `Err` is git's reason; `Ok` means moved.
 fn refresh(tree: &Tree) -> Result<(), String> {
     let base = tree.base.as_str();
     let top = Path::new(&tree.top);
@@ -308,8 +264,6 @@ fn refresh(tree: &Tree) -> Result<(), String> {
     Err(if tail.is_empty() { format!("git exited {}", ran.code) } else { tail })
 }
 
-/// One counted row under the home's global dir; never fails the caller (a row that cannot be
-/// written must not stop a start) — `None` is the answer then (gen3 `record_row`).
 fn record_row(global_dir: &Path, seat: &str, tree: &Tree, state: &str, why: &str) -> Option<Value> {
     let dir = global_dir.join(".state");
     fs::create_dir_all(&dir).ok()?;
@@ -333,17 +287,12 @@ fn record_row(global_dir: &Path, seat: &str, tree: &Tree, state: &str, why: &str
     fleetd_infra::json::decode::<Value>(&bytes[..bytes.len() - 1]).ok()
 }
 
-/// The unread row: a start whose tree read itself failed writes `state: "unread"` and still
-/// starts (gen3 `at_start`'s `except` arm).
 fn record_unread(global_dir: &Path, seat: &str, path: &Path, why: &str) -> Option<Value> {
     let tree = Tree { top: path.to_string_lossy().into_owned(), base: "UNKNOWN".into(), behind: -1, outside: 0, branch: None, dirty: 0, age: String::new() };
     record_row(global_dir, seat, &tree, "unread", why)
 }
 
-/// The effect: called once per real start (never a plan), before the pane host starts the seat
-/// in `path`. A tree a move cannot cost anything is fast-forwarded; any stale tree writes its
-/// counted row. Returns the row written, or `None` (gen3 `at_start`). A stale tree never stops a
-/// start: every failure lands in the row, not in the answer.
+/// The effect: called once per real start (never a plan), before the pane host starts the seat in `path`.
 pub(crate) fn at_start(settings: &Map<String, Value>, global_dir: &Path, seat: &str, path: &Path) -> Option<Value> {
     let (tree, said) = judge(settings, seat, path);
     let (tree, said) = match (tree, said) {
@@ -362,7 +311,6 @@ pub(crate) fn at_start(settings: &Map<String, Value>, global_dir: &Path, seat: &
     }
 }
 
-/// `at_start` for a settings read that failed: the unread row, as gen3's `except` arm writes it.
 pub(crate) fn at_start_unread(global_dir: &Path, seat: &str, path: &Path, why: &str) -> Option<Value> {
     record_unread(global_dir, seat, path, why)
 

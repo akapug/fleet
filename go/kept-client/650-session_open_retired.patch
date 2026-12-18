@@ -1,0 +1,81 @@
+fleetc offered session-open, whose op the front answers not_implemented and which no program calls (swept: scripts,
+contrib, rules, docs; task/13610, retired by the lead). The word goes; the permission session.open stays, doors
+authorize by it. It sits last: it takes a word out of the list 320-unit_enrol.patch rewrote.
+
+diff --git a/cmd/fleet/fronthelp.go b/cmd/fleet/fronthelp.go
+index dcfcdf7..ca6c404 100644
+--- a/cmd/fleet/fronthelp.go
++++ b/cmd/fleet/fronthelp.go
+@@ -15,7 +15,7 @@ import (
+ 
+ const clientUsage = `usage: fleetc VERB [flags]
+   version | source-tree | ping | hook
+-  session-whoami | session-open | identity-add | identity-reconcile | identity-revoke
++  session-whoami | identity-add | identity-reconcile | identity-revoke
+   settings | settings-get | settings-get-many | settings-version | settings-set
+   settings-revert | settings-snapshot | settings-effective | settings-explain | settings-stamped
+   events-append | events-tail | records-attest | chat | map | roots | team | pause | cli | owner
+diff --git a/cmd/fleet/gen5_session_open_retired_test.go b/cmd/fleet/gen5_session_open_retired_test.go
+new file mode 100644
+index 0000000..015a91c
+--- /dev/null
++++ b/cmd/fleet/gen5_session_open_retired_test.go
+@@ -0,0 +1,17 @@
++package main
++
++import (
++	"strings"
++	"testing"
++)
++
++// No program ever asked for a session with this word, and the front answers its op not_implemented: the client offers no
++// word that cannot work. The permission session.open, which doors authorize by, is another thing and stays.
++func TestSessionOpenIsNotOffered(t *testing.T) {
++	if isDomainVerb("session-open") || strings.Contains(clientUsage, "session-open") {
++		t.Fatal("fleetc still offers session-open, which the front cannot serve")
++	}
++	if !isDomainVerb("session-whoami") || !strings.Contains(clientUsage, "session-whoami") {
++		t.Fatal("the control: session-whoami is offered")
++	}
++}
+diff --git a/cmd/fleet/main.go b/cmd/fleet/main.go
+index 7fb6ba4..d8cc786 100644
+--- a/cmd/fleet/main.go
++++ b/cmd/fleet/main.go
+@@ -862,7 +862,7 @@ func isDomainVerb(verb string) bool {
+ 		"settings-version", "settings-set", "settings-revert",
+ 		"settings-snapshot", "settings-effective", "settings-explain",
+ 		"settings-stamped", "events-append", "events-tail",
+-		"identity-add", "identity-grant", "identity-reconcile", "identity-revoke", "session-open", "records-attest",
++		"identity-add", "identity-grant", "identity-reconcile", "identity-revoke", "records-attest",
+ 		"unit":
+ 		return true
+ 	}
+@@ -909,8 +909,6 @@ func runDomain(verb string, args []string) {
+ 		runIdentityReconcile(args)
+ 	case "identity-revoke":
+ 		runIdentityRevoke(args)
+-	case "session-open":
+-		runSessionOpen(args)
+ 	case "records-attest":
+ 		runRecordsAttest(args)
+ 	}
+@@ -2677,18 +2675,6 @@ func runIdentityAdd(args []string) {
+ 	callAndPrint(*sockPath, *keyFile, *timeoutMs, proto.Request{Op: "identity.add", Fields: fields})
+ }
+ 
+-// runSessionOpen starts a new launch under the caller's key. --key names the
+-// launch: asking again with the same one after a lost reply is the same launch.
+-func runSessionOpen(args []string) {
+-	fs := flag.NewFlagSet("session-open", flag.ExitOnError)
+-	sockPath, timeoutMs, keyFile := domainFlags(fs)
+-	key := fs.String("key", "", "this launch's id")
+-	fs.Parse(args)
+-	noPositional(fs, "usage: fleetc session-open --key LAUNCH [--sock PATH] [--timeout MS] [--key-file PATH]")
+-	callAndPrint(*sockPath, *keyFile, *timeoutMs,
+-		proto.Request{Op: "session.open", Fields: map[string]any{"key": *key}})
+-}
+-
+ // runIdentityGrant opts an existing identity into explicitly named capabilities.
+ // fleetd owns target matching and authorization; no role defaults are added here.
+ func runIdentityGrant(args []string) {

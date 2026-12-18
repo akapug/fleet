@@ -1,20 +1,3 @@
-//! One seat's lanes, ported from gen3 `Ledger.seat_rows` (fleetd/hooks/laneledger.py `rows`).
-//!
-//! The caller passes the session the hook host last saw (`transcript_path`, and `session_id` when the transcript is not
-//! named for its directory). No session is gen3's own why, never an empty success. The walk reads transcripts, not the
-//! process table. `seat_rows(..., full)` mirrors gen3's own `full`:
-//!
-//!   * the LIGHT read (`full=false`) answers only liveness and never spawns git, so a finished lane with a checkout stays
-//!     UNKNOWN on its land outcome — this is the lane-end resident's per-lane tick, which must not run git per lane.
-//!   * the FULL read (`full=true`) grades each finished lane's land outcome from its BRANCH before leaving it UNKNOWN, as
-//!     gen3's `fleet q lanes --seat` does (`serve` reads `seat_rows(full=True)`): a tip on main reads LANDED naming the
-//!     tip, a proved non-ancestor reads ENDED with its behind-count, and only a lane neither its worktree nor a transcript
-//!     CWD can place (or no readable trunk) stays UNKNOWN, naming what did not read (task/13528).
-//!
-//! Not this read, said rather than guessed: a separate clone's ownership (`clone_root`), a transcript hint that is not
-//! the checkout's own HEAD, and whether the lane's harness process is still the one that wrote the tail
-//! (`harness_started`). An Antigravity session's children are read from the parent's spawn envelopes and each child's
-//! descriptor/tail verdict (gen3 `subagents.agy_rows`).
 
 use crate::record::normalize_id;
 use crate::settings::{list, number, text};
@@ -38,7 +21,6 @@ pub const LANDED: &str = "landed";
 pub const ENDED: &str = "ended without landing";
 const UNKNOWN: &str = "UNKNOWN";
 
-/// The settings the light read uses, with gen3's shipped defaults.
 #[derive(Clone, Debug)]
 pub struct Knobs {
     pub live_max_age_s: f64,
@@ -48,8 +30,7 @@ pub struct Knobs {
     pub first_commit_s: f64,
     pub lane_types: Vec<String>,
     pub worktree_pattern: String,
-    /// `lane_ledger.git_timeout_s`: the bound on one branch ancestry read (`merge-base --is-ancestor`, `rev-list`). A call
-    /// past it reads as UNKNOWN, never a guessed verdict (gen3 `is_ancestor`'s own timeout, task/13528).
+    /// `lane_ledger.git_timeout_s`: the bound on one branch ancestry read (`merge-base --is-ancestor`, `rev-list`).
     pub git_timeout_s: f64,
     /// `lane_ledger.read_cache_bytes`: the most the kept reads of unchanged transcripts may weigh (`Kept`). 0 keeps none.
     pub read_cache_bytes: u64,
@@ -75,9 +56,9 @@ impl Knobs {
     }
 }
 
-/// The subagent payload of one seat's fresh free-slots memo, or None when the memo is absent or stale
-/// (gen3 `capacity.slots_memo_state` "fresh", as duty 10's `pace::Census::fresh` reads it). A memo that is there and
-/// does not read is an error, said, never a silent "no session".
+/// Settled (racy-clean >= 2s old) regular memo files are stat-cached in `KEPT` by `(dev, ino, len, mode, mtime, ctime, max_bytes)`
+/// so unchanged ticks read 0 bytes while fresh writes, deletions, symlinks, oversize files, and corrupt JSON always
+/// invalidate or fail closed immediately. Staleness (`now - at < memo_s`) is evaluated dynamically on every call.
 pub fn session_from_memo(
     path: &Path,
     seat: &str,
@@ -85,38 +66,78 @@ pub fn session_from_memo(
     memo_s: f64,
     max_bytes: u64,
 ) -> Result<Option<Value>, String> {
+    let eval = |seat_lower: Option<&str>, v_ok: bool, at: Option<f64>, subagents: Option<&Value>| {
+        if seat_lower != Some(seat.to_lowercase().as_str()) || !v_ok {
+            return Ok(None);
+        }
+        match at {
+            Some(at) if (0.0..memo_s).contains(&(now - at)) => Ok(subagents.cloned()),
+            _ => Ok(None),
+        }
+    };
+    let before = match std::fs::symlink_metadata(path) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            evict_memo(path);
+            return Ok(None);
+        }
+        Ok(m) if m.is_file() => Some((Ident::of(&m), m.mode(), meta_settled(&m))),
+        _ => {
+            evict_memo(path);
+            None
+        }
+    };
+    if let Some((ident, mode, true)) = before {
+        if let Some(hit) = kept_memo_hit(path, ident, mode, max_bytes) {
+            return eval(hit.seat_lower.as_deref(), hit.v_ok, hit.at, hit.subagents.as_ref());
+        }
+    }
     let (bytes, _) = match fs::read_no_follow(path, max_bytes, false) {
         Ok(got) => got,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(format!("{} did not read ({e})", path.display())),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            evict_memo(path);
+            return Ok(None);
+        }
+        Err(e) => {
+            evict_memo(path);
+            return Err(format!("{} did not read ({e})", path.display()));
+        }
     };
     let doc: Value = fleetd_infra::json::decode(&bytes)
         .map_err(|e| format!("{} does not read ({e})", path.display()))?;
-    if doc["seat"].as_str().map(str::to_lowercase) != Some(seat.to_lowercase())
-        || !fleetd_infra::json::py_eq_int(doc.get("v"), 1)
-    {
-        return Ok(None);
-    }
-    match doc["at"].as_f64() {
-        Some(at) if (0.0..memo_s).contains(&(now - at)) => {
-            Ok(doc.get("subagents").filter(|s| s.is_object()).cloned())
+    let seat_lower = doc["seat"].as_str().map(str::to_lowercase);
+    let v_ok = fleetd_infra::json::py_eq_int(doc.get("v"), 1);
+    let at = doc["at"].as_f64();
+    let subagents = doc.get("subagents").filter(|s| s.is_object()).cloned();
+    if let Some((ident, mode, true)) = before {
+        let still_same = std::fs::symlink_metadata(path)
+            .is_ok_and(|m| m.is_file() && Ident::of(&m) == ident && m.mode() == mode && meta_settled(&m));
+        if still_same {
+            kept_memo_put(
+                path,
+                MemoCached {
+                    ident,
+                    mode,
+                    max_bytes,
+                    seat_lower: seat_lower.clone(),
+                    v_ok,
+                    at,
+                    subagents: subagents.clone(),
+                    weight: 0,
+                    used: 0,
+                },
+            );
+        } else {
+            evict_memo(path);
         }
-        _ => Ok(None),
+    } else {
+        evict_memo(path);
     }
+    eval(seat_lower.as_deref(), v_ok, at, subagents.as_ref())
 }
 
-/// Each subagent's running verdict for a session at a clock: {agent id: running, None when its tail did not read}, or
-/// UNKNOWN naming why (gen3 `subagents.is_running`, which duty 10's census owns).
 pub type Running<'a> = dyn Fn(&Value, f64) -> Result<BTreeMap<String, Option<bool>>, String> + 'a;
 
 /// `(rows, why)` for one seat's session. `why` set means nothing could be read. Rows are newest spawn first.
-///
-/// `full` is gen3's `seat_rows(full=...)`: the LIGHT read (false) never spawns a process and answers only liveness, so a
-/// finished lane stays UNKNOWN on its land outcome — that is the lane-end resident's tick, which must not run git per
-/// lane. The FULL read (true) grades each finished lane's land outcome from its BRANCH before leaving it UNKNOWN
-/// (task/13528), as gen3's `fleet q lanes --seat` does (`serve` reads `seat_rows(full=True)`): a tip on main reads LANDED
-/// naming the tip, a proved non-ancestor reads ENDED with its behind-count, and only a lane with neither a worktree nor a
-/// transcript CWD (or no readable trunk) stays UNKNOWN — naming what did not read.
 ///
 /// `running` is duty 10's ONE census (`fleetd_planner::census::Census::running`, bound by the front's composition): each
 /// subagent's running verdict, read from that census's cursors, so a read on every change takes only what the session
@@ -158,10 +179,8 @@ pub fn seat_rows(
         Ok(verdicts) => verdicts,
         Err(why) => return (Vec::new(), Some(why)),
     };
-    // Each row is held beside the agent it was built from: a FULL read grades a finished lane's land outcome from its
-    // branch, and the agent's spawn CWD is the one repo handle that survives a cleaned-up worktree (task/13528).
     if k.read_cache_bytes == 0 {
-        forget_kept();
+        forget_kept_under(&sess);
     }
     let mut pairs: Vec<(Arc<Agent>, Value)> = Vec::new();
     for found in found {
@@ -241,7 +260,6 @@ fn compile_pattern(pattern: &str) -> Result<Option<fleetd_infra::regex::Regex>, 
         .map_err(|e| format!("lane_ledger.worktree_pattern did not compile ({e})"))
 }
 
-/// gen3 `subagents.session_dir`.
 fn session_dir(payload: &Value) -> Option<PathBuf> {
     let path = payload
         .get("transcript_path")
@@ -320,25 +338,57 @@ fn is_agy(path: &str) -> bool {
 
 const AGY_MAX_BYTES: u64 = 16 << 20;
 const AGY_PROOF_BYTES: u64 = 64;
+const AGY_KILL_MAX_BYTES: u64 = 16_384;
 
-/// True when the parent's subagent descriptor marks `cid` explicitly killed (`SUBAGENT_STATE_KILLED`),
-/// matching gen3 `subagents._agy_killed`.
-fn agy_killed(parent_dir: &Path, cid: &str) -> bool {
+fn agy_killed_read(meta: &Path) -> Option<bool> {
+    let (bytes, _) = fs::read_no_follow(meta, AGY_KILL_MAX_BYTES, false).ok()?;
+    let doc: Value = fleetd_infra::json::decode(&bytes).ok()?;
+    Some(doc.get("state").and_then(Value::as_str) == Some("SUBAGENT_STATE_KILLED"))
+}
+
+fn agy_killed(parent_dir: &Path, cid: &str, k: &Knobs) -> bool {
     let meta = parent_dir
         .join(".system_generated")
         .join("subagents")
         .join(format!("{cid}.json"));
-    let Ok((bytes, _)) = fs::read_no_follow(&meta, 16_384, false) else {
+    let Ok(st) = std::fs::symlink_metadata(&meta) else {
         return false;
     };
-    fleetd_infra::json::decode::<Value>(&bytes)
-        .ok()
-        .and_then(|doc| doc.get("state").and_then(Value::as_str).map(|s| s == "SUBAGENT_STATE_KILLED"))
-        .unwrap_or(false)
+    if !st.is_file() {
+        return false;
+    }
+    let cap = k.read_cache_bytes;
+    if cap == 0 {
+        return agy_killed_read(&meta).unwrap_or(false);
+    }
+    let ident = Ident::of(&st);
+    if let Some(killed) = kept(cap, |c| c.hit_agy_flag(&meta, ident, AGY_KILL_MAX_BYTES)) {
+        return killed;
+    }
+    let Some(killed) = agy_killed_read(&meta) else {
+        return false;
+    };
+    kept(cap, |c| c.keep_agy_flag(&meta, ident, AGY_KILL_MAX_BYTES, killed, cap));
+    killed
 }
 
-/// True when an `agy` subagent transcript is still active, False when its last record is a completed tool-free
-/// `PLANNER_RESPONSE`, or None when the tail could not be read (gen3 `subagents._agy_is_running`).
+/// Cached wrapper over `agy_is_running`, keyed in `KEPT` by `(path, Ident, tail_bytes)`.
+/// Non-regular files (e.g. symlinks) and unread tails fail closed (`None`) and are never cached;
+/// `lane_ledger.read_cache_bytes == 0` bypasses the cache.
+fn agy_is_running_kept(child_path: &Path, st: &std::fs::Metadata, k: &Knobs) -> Option<bool> {
+    let cap = k.read_cache_bytes;
+    if cap == 0 || !st.is_file() {
+        return agy_is_running(child_path, k);
+    }
+    let ident = Ident::of(st);
+    if let Some(running) = kept(cap, |c| c.hit_agy_flag(child_path, ident, k.tail_bytes)) {
+        return Some(running);
+    }
+    let running = agy_is_running(child_path, k)?;
+    kept(cap, |c| c.keep_agy_flag(child_path, ident, k.tail_bytes, running, cap));
+    Some(running)
+}
+
 fn agy_is_running(child_path: &Path, k: &Knobs) -> Option<bool> {
     let (bytes, cut) = fs::read_no_follow(child_path, k.tail_bytes, true).ok()?;
     let text = String::from_utf8_lossy(&bytes);
@@ -365,15 +415,19 @@ fn agy_is_running(child_path: &Path, k: &Knobs) -> Option<bool> {
     Some(!done)
 }
 
-/// gen3 `subagents.agy_rows`: each recent child conversation spawned by an `agy` parent transcript, with its running
-/// verdict read from its kill descriptor and transcript tail.
 fn agy(path: &str, now: f64, k: &Knobs) -> (Vec<Value>, Option<String>) {
     let normalized = agy_transcript_of(path);
     let path = normalized.as_deref().unwrap_or(path);
+    let parent = Path::new(path);
+    let parent_dir = parent
+        .parent()
+        .and_then(|p| p.parent())
+        .and_then(|p| p.parent());
+    let brain = parent_dir.and_then(|p| p.parent());
     if k.read_cache_bytes == 0 {
-        forget_kept();
+        forget_kept_under(brain.unwrap_or(parent));
     }
-    let ids = match agy_ids_kept(Path::new(path), k) {
+    let ids = match agy_ids_kept(parent, k) {
         Ok(ids) => ids,
         Err(why) => {
             return (
@@ -382,12 +436,6 @@ fn agy(path: &str, now: f64, k: &Knobs) -> (Vec<Value>, Option<String>) {
             )
         }
     };
-    let parent = Path::new(path);
-    let parent_dir = parent
-        .parent()
-        .and_then(|p| p.parent())
-        .and_then(|p| p.parent());
-    let brain = parent_dir.and_then(|p| p.parent());
     let mut out = Vec::new();
     for id in ids {
         let (Some(parent_dir), Some(brain)) = (parent_dir, brain) else { continue };
@@ -405,10 +453,10 @@ fn agy(path: &str, now: f64, k: &Knobs) -> (Vec<Value>, Option<String>) {
         if now - mtime >= k.live_max_age_s {
             continue;
         }
-        let running = if agy_killed(parent_dir, &id) {
+        let running = if agy_killed(parent_dir, &id, k) {
             Some(false)
         } else {
-            agy_is_running(&child, k)
+            agy_is_running_kept(&child, &st, k)
         };
         let spawned_at = st.ctime() as f64 + st.ctime_nsec() as f64 / 1e9;
         let age_s = (now - mtime).max(0.0) as i64;
@@ -655,15 +703,18 @@ struct Agent {
     class: Option<String>,
     branch: Option<String>,
     row: Option<String>,
-    /// The spawn CWD the transcript's first record names (gen3 `Agent.load` `self.cwd`). The ONE handle that survives its
-    /// worktree: a lane whose checkout was cleaned up still shares its repo's object store and refs, so its branch can be
-    /// graded against main through any checkout of the same repo (task/13528).
     cwd: Option<String>,
 }
 
-/// One transcript's agent, and whether every read under it answered (`whole`): a read or parse that failed reads as
-/// nothing here, as gen3's does, but is never kept, so the next call reads again.
-fn load(id: &str, path: &Path, head_bytes: u64) -> (Agent, bool) {
+struct HeadProof {
+    over_cap: bool,
+    prefix_len: u64,
+    proof_head: Vec<u8>,
+    proof_end: Vec<u8>,
+    append_stable: bool,
+}
+
+fn load(id: &str, path: &Path, head_bytes: u64) -> (Agent, bool, HeadProof) {
     let meta_path = path.with_extension("meta.json"); // agent-x.jsonl -> agent-x.meta.json
     let mut whole = true;
     let doc = match read_capped(&meta_path, 65536) {
@@ -689,14 +740,19 @@ fn load(id: &str, path: &Path, head_bytes: u64) -> (Agent, bool) {
         .and_then(Value::as_str)
         .filter(|s| !s.is_empty())
         .map(str::to_owned);
+    let mut over_cap = false;
     let head = match read_capped(path, head_bytes) {
         Ok(Some(b)) => b,
-        Ok(None) => Vec::new(),
+        Ok(None) => {
+            over_cap = true;
+            Vec::new()
+        }
         Err(_) => {
             whole = false;
             Vec::new()
         }
     };
+    let first_nl = head.iter().position(|&b| b == b'\n');
     let text = String::from_utf8_lossy(&head);
     let first = text.split('\n').next().unwrap_or("");
     let rec = fleetd_infra::json::decode::<Value>(first.as_bytes()).unwrap_or_else(|_| {
@@ -704,6 +760,7 @@ fn load(id: &str, path: &Path, head_bytes: u64) -> (Agent, bool) {
         Value::Null
     });
     let mut spawned = rec.get("timestamp").and_then(Value::as_str).and_then(epoch);
+    let first_line_ts = spawned.is_some();
     if spawned.is_none() {
         spawned = text
             .split("\"timestamp\":\"")
@@ -725,6 +782,23 @@ fn load(id: &str, path: &Path, head_bytes: u64) -> (Agent, bool) {
             label = id.to_owned();
         }
     }
+    let prefix_len = if over_cap {
+        0
+    } else if first_line_ts {
+        first_nl.map_or(head.len(), |nl| nl + 1) as u64
+    } else {
+        head.len() as u64
+    };
+    let append_stable = whole && (over_cap || (first_nl.is_some() && first_line_ts));
+    let prefix_usize = (prefix_len as usize).min(head.len());
+    let head_take = prefix_usize.min(HEAD_PROOF_HEAD_BYTES);
+    let proof_head = head[..head_take].to_vec();
+    let proof_end = if prefix_usize > HEAD_PROOF_HEAD_BYTES {
+        let start = prefix_usize.saturating_sub(HEAD_PROOF_END_BYTES);
+        head[start..prefix_usize].to_vec()
+    } else {
+        Vec::new()
+    };
     let agent = Agent {
         id: id.to_owned(),
         label,
@@ -736,7 +810,17 @@ fn load(id: &str, path: &Path, head_bytes: u64) -> (Agent, bool) {
         paths: candidates(&brief),
         cwd: rec.get("cwd").and_then(Value::as_str).filter(|s| !s.is_empty()).map(str::to_owned),
     };
-    (agent, whole)
+    (
+        agent,
+        whole,
+        HeadProof {
+            over_cap,
+            prefix_len,
+            proof_head,
+            proof_end,
+            append_stable,
+        },
+    )
 }
 
 impl Agent {
@@ -805,8 +889,20 @@ struct Said {
 
 /// `lane_ledger.read_cache_bytes`' shipped default: room for the reads of a few thousand live lanes.
 pub const READ_CACHE_BYTES: u64 = 16 << 20;
-/// What one kept transcript costs beyond the strings it holds: its path key, the map slot, the two Arcs.
+/// What one kept transcript costs beyond the strings it holds: its path key, the map slot, the Arcs.
 const ENTRY_OVERHEAD: usize = 256;
+const TAIL_PROOF_BYTES: usize = 64;
+const HEAD_PROOF_HEAD_BYTES: usize = 128;
+const HEAD_PROOF_END_BYTES: usize = 64;
+const MEMO_RACY_S: f64 = 2.0;
+const MEMO_CACHE_CAP: usize = 512;
+
+fn meta_settled(m: &std::fs::Metadata) -> bool {
+    let now = fleetd_infra::time::unix_now_ns().map_or(0.0, |ns| ns as f64 * 1e-9);
+    let changed = (m.mtime() as f64 + m.mtime_nsec() as f64 * 1e-9)
+        .max(m.ctime() as f64 + m.ctime_nsec() as f64 * 1e-9);
+    now - changed >= MEMO_RACY_S
+}
 
 /// A file's identity as the census keeps a read against it: (dev, ino, len, mtime_ns, ctime_ns). A file whose identity
 /// has not moved is taken to hold the bytes it held, as the task record's `proved_id` takes its ledger.
@@ -820,22 +916,76 @@ impl Ident {
     }
 }
 
-/// What the census last read of one transcript, under the identity it read it at: its tail's facts, and its agent with
-/// the identity of the meta.json beside it (None: none was there). A read that did not answer is never kept.
+/// Tail facts kept for one transcript, with an incremental cursor + 64-byte proof and exact byte offsets of the
+/// lines that produced `facts.text` and `facts.at` so appends read only the newly appended bytes while preserving
+/// exact `tail_bytes` window-eviction parity.
 struct Entry {
     ident: Ident,
-    /// The (head_bytes, tail_bytes) it was read under: a moved setting reads again.
-    bounds: (u64, u64),
-    facts: Option<Arc<Said>>,
-    agent: Option<(Option<Ident>, Arc<Agent>)>,
+    tail_bytes: u64,
+    facts: Arc<Said>,
+    cursor: u64,
+    proof: Vec<u8>,
+    text_off: Option<u64>,
+    at_off: Option<u64>,
     weight: usize,
     used: u64,
 }
 
 impl Entry {
     fn reweigh(&mut self, path: &Path) -> usize {
-        let facts = self.facts.as_ref().map_or(0, |f| f.text.as_ref().map_or(0, String::len) + f.at.as_ref().map_or(0, String::len));
-        self.weight = ENTRY_OVERHEAD + path.as_os_str().len() + facts + self.agent.as_ref().map_or(0, |(_, a)| a.weight());
+        let facts = self.facts.text.as_ref().map_or(0, String::len)
+            + self.facts.at.as_ref().map_or(0, String::len);
+        self.weight = ENTRY_OVERHEAD + path.as_os_str().len() + facts + self.proof.len();
+        self.weight
+    }
+}
+
+/// Head + `meta.json` agent entry kept separately from tail facts so appending to a live subagent transcript does
+/// not wipe the agent head or force re-reading `meta.json` and up to `head_bytes` on every tick.
+struct AgentEntry {
+    ident: Ident,
+    meta: Option<Ident>,
+    head_bytes: u64,
+    over_cap: bool,
+    prefix_len: u64,
+    proof_head: Vec<u8>,
+    proof_end: Vec<u8>,
+    append_stable: bool,
+    agent: Arc<Agent>,
+    weight: usize,
+    used: u64,
+}
+
+impl AgentEntry {
+    fn reweigh(&mut self, path: &Path) -> usize {
+        self.weight = ENTRY_OVERHEAD
+            + path.as_os_str().len()
+            + self.proof_head.len()
+            + self.proof_end.len()
+            + self.agent.weight();
+        self.weight
+    }
+}
+
+struct MemoCached {
+    ident: Ident,
+    mode: u32,
+    max_bytes: u64,
+    seat_lower: Option<String>,
+    v_ok: bool,
+    at: Option<f64>,
+    subagents: Option<Value>,
+    weight: usize,
+    used: u64,
+}
+
+impl MemoCached {
+    fn reweigh(&mut self, path: &Path) -> usize {
+        let sub_len = self.subagents.as_ref().map_or(0, |v| v.to_string().len());
+        self.weight = ENTRY_OVERHEAD
+            + path.as_os_str().len()
+            + self.seat_lower.as_ref().map_or(0, String::len)
+            + sub_len;
         self.weight
     }
 }
@@ -864,14 +1014,37 @@ enum AgyHit {
     Append { cursor: u64, proof: Vec<u8>, ids: Vec<String> },
 }
 
-/// The lane census's kept reads (079e7cf6 #4): each call read a 256 KiB head and a 64 KiB tail of every live subagent
-/// transcript, 330 MB a call on the hub, though gen3 reads a head "once per agent; kept, never read again"
-/// (`lane_ledger.head_bytes`). Keyed by path; one per front, shared by every seat's read and by the light and full reads.
-/// Bounded by `lane_ledger.read_cache_bytes`, the least recently used read leaving first.
+struct AgyFlagEntry {
+    ident: Ident,
+    bound: u64,
+    flag: bool,
+    weight: usize,
+    used: u64,
+}
+
+impl AgyFlagEntry {
+    fn reweigh(&mut self, path: &Path) -> usize {
+        self.weight = ENTRY_OVERHEAD + path.as_os_str().len();
+        self.weight
+    }
+}
+
+#[derive(Clone, Copy)]
+enum EvictKind {
+    Entry,
+    Agent,
+    Memo,
+    Agy,
+    AgyFlag,
+}
+
 #[derive(Default)]
 struct Kept {
     entries: HashMap<PathBuf, Entry>,
+    agents: HashMap<PathBuf, AgentEntry>,
+    memos: HashMap<PathBuf, MemoCached>,
     agy: HashMap<PathBuf, AgyEntry>,
+    agy_flags: HashMap<PathBuf, AgyFlagEntry>,
     bytes: usize,
     clock: u64,
 }
@@ -887,40 +1060,155 @@ fn kept<T>(cap: u64, f: impl FnOnce(&mut Kept) -> T) -> T {
     f(c)
 }
 
-/// `lane_ledger.read_cache_bytes` 0, the rollback: drop whatever the cache held, so nothing it kept answers again.
-fn forget_kept() {
-    *KEPT.lock().unwrap_or_else(|e| e.into_inner()) = None;
+fn evict_memo(path: &Path) {
+    let mut held = KEPT.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(c) = held.as_mut() else { return };
+    if let Some(old) = c.memos.remove(path) {
+        c.bytes = c.bytes.saturating_sub(old.weight);
+    }
+}
+
+struct MemoHit {
+    seat_lower: Option<String>,
+    v_ok: bool,
+    at: Option<f64>,
+    subagents: Option<Value>,
+}
+
+fn kept_memo_hit(path: &Path, ident: Ident, mode: u32, max_bytes: u64) -> Option<MemoHit> {
+    let mut held = KEPT.lock().unwrap_or_else(|e| e.into_inner());
+    let c = held.as_mut()?;
+    c.clock += 1;
+    let clock = c.clock;
+    let e = c
+        .memos
+        .get_mut(path)
+        .filter(|e| e.ident == ident && e.mode == mode && e.max_bytes == max_bytes)?;
+    e.used = clock;
+    Some(MemoHit {
+        seat_lower: e.seat_lower.clone(),
+        v_ok: e.v_ok,
+        at: e.at,
+        subagents: e.subagents.clone(),
+    })
+}
+
+fn kept_memo_put(path: &Path, mut entry: MemoCached) {
+    let mut held = KEPT.lock().unwrap_or_else(|e| e.into_inner());
+    let c = held.get_or_insert_with(Kept::default);
+    c.clock += 1;
+    entry.used = c.clock;
+    let after = entry.reweigh(path);
+    let before = c.memos.insert(path.to_path_buf(), entry).map_or(0, |old| old.weight);
+    c.bytes = c.bytes.saturating_sub(before).saturating_add(after);
+    while c.memos.len() > MEMO_CACHE_CAP {
+        let Some(oldest) = c.memos.iter().min_by_key(|(_, e)| e.used).map(|(p, _)| p.clone()) else {
+            break;
+        };
+        if let Some(old) = c.memos.remove(&oldest) {
+            c.bytes = c.bytes.saturating_sub(old.weight);
+        }
+    }
+    c.trim(READ_CACHE_BYTES);
+}
+
+/// `lane_ledger.read_cache_bytes` 0, the rollback: drop any cached reads under `scope` so nothing
+/// kept for this session answers again, without wiping unrelated sessions' kept reads.
+fn forget_kept_under(scope: &Path) {
+    let mut held = KEPT.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(c) = held.as_mut() else { return };
+    c.entries.retain(|p, _| !p.starts_with(scope));
+    c.agents.retain(|p, _| !p.starts_with(scope));
+    c.memos.retain(|p, _| !p.starts_with(scope));
+    c.agy.retain(|p, _| !p.starts_with(scope));
+    c.agy_flags.retain(|p, _| !p.starts_with(scope));
+    c.bytes = c.entries.values().map(|e| e.weight).sum::<usize>()
+        + c.agents.values().map(|e| e.weight).sum::<usize>()
+        + c.memos.values().map(|e| e.weight).sum::<usize>()
+        + c.agy.values().map(|e| e.weight).sum::<usize>()
+        + c.agy_flags.values().map(|e| e.weight).sum::<usize>();
+}
+
+struct TailAppend {
+    facts: Arc<Said>,
+    cursor: u64,
+    proof: Vec<u8>,
+    text_off: Option<u64>,
+    at_off: Option<u64>,
+}
+
+enum FactsLookup {
+    Exact(Arc<Said>),
+    Append(TailAppend),
+}
+
+enum AgentLookup {
+    Exact(Arc<Agent>),
+    OverCap(Arc<Agent>),
+    VerifyHead {
+        prefix_len: u64,
+        proof_head: Vec<u8>,
+        proof_end: Vec<u8>,
+        agent: Arc<Agent>,
+    },
 }
 
 impl Kept {
     /// Drop the least recently used reads until what is kept weighs at most `cap` bytes.
     fn trim(&mut self, cap: u64) {
         while self.bytes as u64 > cap {
-            let old_e = self.entries.iter().min_by_key(|(_, e)| e.used).map(|(p, e)| (p.clone(), e.used));
-            let old_a = self.agy.iter().min_by_key(|(_, e)| e.used).map(|(p, e)| (p.clone(), e.used));
-            match (old_e, old_a) {
-                (Some((pe, ue)), Some((pa, ua))) => {
-                    if ue <= ua {
-                        if let Some(gone) = self.entries.remove(&pe) {
-                            self.bytes = self.bytes.saturating_sub(gone.weight);
-                        }
-                    } else if let Some(gone) = self.agy.remove(&pa) {
-                        self.bytes = self.bytes.saturating_sub(gone.weight);
-                    }
-                }
-                (Some((pe, _)), None) => {
-                    if let Some(gone) = self.entries.remove(&pe) {
-                        self.bytes = self.bytes.saturating_sub(gone.weight);
-                    }
-                }
-                (None, Some((pa, _))) => {
-                    if let Some(gone) = self.agy.remove(&pa) {
-                        self.bytes = self.bytes.saturating_sub(gone.weight);
-                    }
-                }
-                (None, None) => break,
+            let oldest = [
+                self.entries.iter().min_by_key(|(_, e)| e.used).map(|(p, e)| (e.used, EvictKind::Entry, p.clone())),
+                self.agents.iter().min_by_key(|(_, e)| e.used).map(|(p, e)| (e.used, EvictKind::Agent, p.clone())),
+                self.memos.iter().min_by_key(|(_, e)| e.used).map(|(p, e)| (e.used, EvictKind::Memo, p.clone())),
+                self.agy.iter().min_by_key(|(_, e)| e.used).map(|(p, e)| (e.used, EvictKind::Agy, p.clone())),
+                self.agy_flags.iter().min_by_key(|(_, e)| e.used).map(|(p, e)| (e.used, EvictKind::AgyFlag, p.clone())),
+            ]
+            .into_iter()
+            .flatten()
+            .min_by_key(|(used, _, _)| *used);
+            let Some((_, kind, path)) = oldest else {
+                break;
+            };
+            let gone = match kind {
+                EvictKind::Entry => self.entries.remove(&path).map(|e| e.weight),
+                EvictKind::Agent => self.agents.remove(&path).map(|e| e.weight),
+                EvictKind::Memo => self.memos.remove(&path).map(|e| e.weight),
+                EvictKind::Agy => self.agy.remove(&path).map(|e| e.weight),
+                EvictKind::AgyFlag => self.agy_flags.remove(&path).map(|e| e.weight),
+            };
+            if let Some(w) = gone {
+                self.bytes = self.bytes.saturating_sub(w);
             }
         }
+    }
+
+    fn hit_agy_flag(&mut self, path: &Path, ident: Ident, bound: u64) -> Option<bool> {
+        self.clock += 1;
+        let clock = self.clock;
+        let e = self.agy_flags.get_mut(path).filter(|e| e.ident == ident && e.bound == bound)?;
+        e.used = clock;
+        Some(e.flag)
+    }
+
+    fn keep_agy_flag(&mut self, path: &Path, ident: Ident, bound: u64, flag: bool, cap: u64) {
+        self.clock += 1;
+        let clock = self.clock;
+        let e = self.agy_flags.entry(path.to_path_buf()).or_insert_with(|| AgyFlagEntry {
+            ident,
+            bound,
+            flag,
+            weight: 0,
+            used: 0,
+        });
+        let before = e.weight;
+        e.ident = ident;
+        e.bound = bound;
+        e.flag = flag;
+        e.used = clock;
+        let after = e.reweigh(path);
+        self.bytes = self.bytes.saturating_sub(before).saturating_add(after);
+        self.trim(cap);
     }
 
     fn hit_agy(&mut self, path: &Path, ident: Ident) -> Option<AgyHit> {
@@ -959,108 +1247,391 @@ impl Kept {
         self.trim(cap);
     }
 
-    /// The entry for `path` read at `ident` under `bounds`, touched; None when there is none or it was read otherwise.
-    fn hit(&mut self, path: &Path, ident: Ident, bounds: (u64, u64)) -> Option<&Entry> {
+    fn hit_facts(&mut self, path: &Path, ident: Ident, tail_bytes: u64) -> Option<FactsLookup> {
         self.clock += 1;
         let clock = self.clock;
-        let e = self.entries.get_mut(path).filter(|e| e.ident == ident && e.bounds == bounds)?;
-        e.used = clock;
-        Some(e)
-    }
-
-    /// Keep what `fill` puts in `path`'s entry at `ident`, a stale entry started over, then trim to `cap` bytes.
-    fn keep(&mut self, path: &Path, ident: Ident, bounds: (u64, u64), cap: u64, fill: impl FnOnce(&mut Entry)) {
-        self.clock += 1;
-        let clock = self.clock;
-        let e = self.entries.entry(path.to_path_buf()).or_insert_with(|| Entry { ident, bounds, facts: None, agent: None, weight: 0, used: 0 });
-        if e.ident != ident || e.bounds != bounds {
-            *e = Entry { ident, bounds, facts: None, agent: None, weight: e.weight, used: 0 };
+        let e = self.entries.get_mut(path)?;
+        if e.tail_bytes != tail_bytes {
+            return None;
         }
         e.used = clock;
-        fill(e);
-        let before = e.weight;
-        let after = e.reweigh(path);
+        if e.ident == ident {
+            return Some(FactsLookup::Exact(Arc::clone(&e.facts)));
+        }
+        let new_len = ident.0[2].max(0) as u64;
+        if e.cursor > 0
+            && e.ident.0[0] == ident.0[0]
+            && e.ident.0[1] == ident.0[1]
+            && new_len > e.cursor
+            && new_len.saturating_sub(e.cursor) < tail_bytes
+        {
+            return Some(FactsLookup::Append(TailAppend {
+                facts: Arc::clone(&e.facts),
+                cursor: e.cursor,
+                proof: e.proof.clone(),
+                text_off: e.text_off,
+                at_off: e.at_off,
+            }));
+        }
+        None
+    }
+
+    fn keep_facts(&mut self, path: &Path, tail_bytes: u64, got: TailRead, cap: u64) {
+        self.clock += 1;
+        let clock = self.clock;
+        let mut entry = Entry {
+            ident: got.ident,
+            tail_bytes,
+            facts: got.facts,
+            cursor: got.cursor,
+            proof: got.proof,
+            text_off: got.text_off,
+            at_off: got.at_off,
+            weight: 0,
+            used: clock,
+        };
+        let after = entry.reweigh(path);
+        let before = self.entries.insert(path.to_path_buf(), entry).map_or(0, |old| old.weight);
+        self.bytes = self.bytes.saturating_sub(before).saturating_add(after);
+        self.trim(cap);
+    }
+
+    fn evict_facts(&mut self, path: &Path) {
+        if let Some(old) = self.entries.remove(path) {
+            self.bytes = self.bytes.saturating_sub(old.weight);
+        }
+    }
+
+    fn hit_agent(&mut self, path: &Path, ident: Ident, meta: Option<Ident>, head_bytes: u64) -> Option<AgentLookup> {
+        self.clock += 1;
+        let clock = self.clock;
+        let e = self.agents.get_mut(path)?;
+        if e.meta != meta || e.head_bytes != head_bytes {
+            return None;
+        }
+        e.used = clock;
+        if e.ident == ident {
+            return Some(AgentLookup::Exact(Arc::clone(&e.agent)));
+        }
+        if e.ident.0[0] != ident.0[0] || e.ident.0[1] != ident.0[1] {
+            return None;
+        }
+        let new_len = ident.0[2].max(0) as u64;
+        if e.over_cap && new_len > head_bytes {
+            return Some(AgentLookup::OverCap(Arc::clone(&e.agent)));
+        }
+        if !e.over_cap && e.append_stable && new_len <= head_bytes && new_len >= e.prefix_len && e.prefix_len > 0 {
+            return Some(AgentLookup::VerifyHead {
+                prefix_len: e.prefix_len,
+                proof_head: e.proof_head.clone(),
+                proof_end: e.proof_end.clone(),
+                agent: Arc::clone(&e.agent),
+            });
+        }
+        None
+    }
+
+    fn refresh_agent_ident(&mut self, path: &Path, ident: Ident) {
+        self.clock += 1;
+        let clock = self.clock;
+        if let Some(e) = self.agents.get_mut(path) {
+            e.ident = ident;
+            e.used = clock;
+        }
+    }
+
+    fn keep_agent(&mut self, path: &Path, mut entry: AgentEntry, cap: u64) {
+        self.clock += 1;
+        entry.used = self.clock;
+        let after = entry.reweigh(path);
+        let before = self.agents.insert(path.to_path_buf(), entry).map_or(0, |old| old.weight);
         self.bytes = self.bytes.saturating_sub(before).saturating_add(after);
         self.trim(cap);
     }
 }
 
-/// The transcript's tail facts: kept when its identity has not moved, else read (and kept when the read answered).
+struct TailRead {
+    facts: Arc<Said>,
+    ident: Ident,
+    cursor: u64,
+    proof: Vec<u8>,
+    text_off: Option<u64>,
+    at_off: Option<u64>,
+}
+
+fn verify_head_proof(path: &Path, ident: Ident, head_bytes: u64, prefix_len: u64, proof_head: &[u8], proof_end: &[u8]) -> bool {
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    // fail-open-allow: proof verification returns false on open error, forcing a full verified re-read from byte 0
+    let Ok(mut file) = open_no_follow(path, &mut opts, true) else {
+        return false;
+    };
+    let Ok(fmeta) = file.metadata() else {
+        return false;
+    };
+    if !fmeta.is_file() {
+        return false;
+    }
+    let fident = Ident::of(&fmeta);
+    let flen = fmeta.len();
+    if fident.0[0] != ident.0[0] || fident.0[1] != ident.0[1] || flen < prefix_len || flen > head_bytes {
+        return false;
+    }
+    let mut buf_head = vec![0u8; proof_head.len()];
+    if !buf_head.is_empty() && (file.seek(SeekFrom::Start(0)).is_err() || file.read_exact(&mut buf_head).is_err()) {
+        return false;
+    }
+    if buf_head.as_slice() != proof_head {
+        return false;
+    }
+    if !proof_end.is_empty() {
+        let end_start = prefix_len.saturating_sub(proof_end.len() as u64);
+        let mut buf_end = vec![0u8; proof_end.len()];
+        if file.seek(SeekFrom::Start(end_start)).is_err() || file.read_exact(&mut buf_end).is_err() {
+            return false;
+        }
+        if buf_end.as_slice() != proof_end {
+            return false;
+        }
+    }
+    true
+}
+
+/// Incremental tail update when an active transcript grew on the same `(dev, ino)` by `< tail_bytes`:
+/// verifies the 64-byte proof at `cursor` and reads only `[cursor..EOF]`. Returns `None` to signal
+/// fallback to a full `tail_bytes` read (e.g. proof mismatch or prior assistant line fell out of the tail window),
+/// or `Some(None)` on a hard unreadable/symlink error (fail closed).
+fn tail_facts_append(path: &Path, ident: Ident, k: &Knobs, prev: &TailAppend) -> Option<Option<TailRead>> {
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    let mut file = match open_no_follow(path, &mut opts, true) {
+        Ok(f) => f,
+        Err(_) => return Some(None),
+    };
+    let Ok(fmeta) = file.metadata() else {
+        return Some(None);
+    };
+    if !fmeta.is_file() {
+        return Some(None);
+    }
+    let fident = Ident::of(&fmeta);
+    let fend = fmeta.len();
+    if fident.0[0] != ident.0[0]
+        || fident.0[1] != ident.0[1]
+        || fend < prev.cursor
+        || fend.saturating_sub(prev.cursor) >= k.tail_bytes
+    {
+        return None;
+    }
+    let probe_len = prev.proof.len();
+    let read_start = prev.cursor.checked_sub(probe_len as u64)?;
+    file.seek(SeekFrom::Start(read_start)).ok()?;
+    let mut patch = Vec::new();
+    let cap_read = (probe_len as u64).saturating_add(k.tail_bytes);
+    if file.take(cap_read).read_to_end(&mut patch).is_err() {
+        return None;
+    }
+    if patch.len() < probe_len || &patch[..probe_len] != prev.proof.as_slice() {
+        return None;
+    }
+    let appended = &patch[probe_len..];
+    let actual_end = prev.cursor.saturating_add(appended.len() as u64);
+    if actual_end.saturating_sub(prev.cursor) >= k.tail_bytes {
+        return None;
+    }
+    let (new_said, new_text_off, new_at_off) = tail_walk_offsets(appended, prev.cursor, false);
+    let in_window = |off: u64| actual_end <= k.tail_bytes || off > actual_end.saturating_sub(k.tail_bytes);
+    let (final_text, final_text_off) = if new_said.text.is_some() {
+        (new_said.text, new_text_off)
+    } else if prev.facts.text.is_some() {
+        if prev.text_off.is_some_and(in_window) {
+            (prev.facts.text.clone(), prev.text_off)
+        } else {
+            return None;
+        }
+    } else {
+        (None, None)
+    };
+    let (final_at, final_at_off) = if new_said.at.is_some() {
+        (new_said.at, new_at_off)
+    } else if prev.facts.at.is_some() {
+        if prev.at_off.is_some_and(in_window) {
+            (prev.facts.at.clone(), prev.at_off)
+        } else {
+            return None;
+        }
+    } else {
+        (None, None)
+    };
+    let (cursor, proof) = if appended.ends_with(b"\n") && actual_end == fend {
+        let pstart = patch.len().saturating_sub(TAIL_PROOF_BYTES);
+        (actual_end, patch[pstart..].to_vec())
+    } else {
+        (0, Vec::new())
+    };
+    Some(Some(TailRead {
+        facts: Arc::new(Said { text: final_text, at: final_at }),
+        ident: fident,
+        cursor,
+        proof,
+        text_off: final_text_off,
+        at_off: final_at_off,
+    }))
+}
+
+/// The transcript's tail facts: kept when its identity has not moved, read incrementally when appended on the same
+/// inode within `tail_bytes`, else full tail read (and kept when the read answered).
 /// With `lane_ledger.read_cache_bytes` 0 it is read every time and nothing is kept.
 fn kept_facts(path: &Path, ident: Ident, k: &Knobs) -> Option<Arc<Said>> {
     let cap = k.read_cache_bytes;
     if cap == 0 {
-        return tail_facts(path, k).map(Arc::new);
+        return tail_facts_full(path, k).map(|r| r.facts);
     }
-    let bounds = (k.head_bytes, k.tail_bytes);
-    if let Some(facts) = kept(cap, |c| c.hit(path, ident, bounds).and_then(|e| e.facts.clone())) {
-        return Some(facts);
+    match kept(cap, |c| c.hit_facts(path, ident, k.tail_bytes)) {
+        Some(FactsLookup::Exact(facts)) => {
+            // Guard against a symlink swapped in pointing to the same inode.
+            if std::fs::symlink_metadata(path).is_ok_and(|m| m.is_file() && Ident::of(&m) == ident) {
+                return Some(facts);
+            }
+            kept(cap, |c| c.evict_facts(path));
+        }
+        Some(FactsLookup::Append(prev)) => {
+            if let Some(res) = tail_facts_append(path, ident, k, &prev) {
+                let Some(got) = res else {
+                    kept(cap, |c| c.evict_facts(path));
+                    return None;
+                };
+                let arc = Arc::clone(&got.facts);
+                kept(cap, |c| c.keep_facts(path, k.tail_bytes, got, cap));
+                return Some(arc);
+            }
+        }
+        None => {}
     }
-    let facts = Arc::new(tail_facts(path, k)?);
-    kept(cap, |c| c.keep(path, ident, bounds, cap, |e| e.facts = Some(Arc::clone(&facts))));
-    Some(facts)
+    let Some(got) = tail_facts_full(path, k) else {
+        kept(cap, |c| c.evict_facts(path));
+        return None;
+    };
+    let arc = Arc::clone(&got.facts);
+    kept(cap, |c| c.keep_facts(path, k.tail_bytes, got, cap));
+    Some(arc)
 }
 
-/// The transcript's agent: kept when neither it nor its meta.json moved, else read (and kept when every read answered).
+/// The transcript's agent: kept when neither its head nor its meta.json moved (including across appends on the same
+/// inode once the head is settled or above `head_bytes`), else read (and kept when every read answered).
 /// With `lane_ledger.read_cache_bytes` 0 it is read every time and nothing is kept.
 fn kept_agent(id: &str, path: &Path, ident: Ident, k: &Knobs) -> Arc<Agent> {
     let cap = k.read_cache_bytes;
     if cap == 0 {
         return Arc::new(load(id, path, k.head_bytes).0);
     }
-    let bounds = (k.head_bytes, k.tail_bytes);
     let meta = match std::fs::symlink_metadata(path.with_extension("meta.json")) {
         Ok(m) => Some(Some(Ident::of(&m))),
         Err(e) if e.kind() == io::ErrorKind::NotFound => Some(None),
         Err(_) => None,
     };
     if let Some(meta) = meta {
-        let hit = kept(cap, |c| {
-            c.hit(path, ident, bounds).and_then(|e| e.agent.as_ref().filter(|(m, _)| *m == meta).map(|(_, a)| Arc::clone(a)))
-        });
-        if let Some(agent) = hit {
-            return agent;
+        match kept(cap, |c| c.hit_agent(path, ident, meta, k.head_bytes)) {
+            Some(AgentLookup::Exact(agent)) => return agent,
+            Some(AgentLookup::OverCap(agent)) => {
+                if std::fs::symlink_metadata(path).is_ok_and(|m| m.is_file() && Ident::of(&m) == ident) {
+                    kept(cap, |c| c.refresh_agent_ident(path, ident));
+                    return agent;
+                }
+            }
+            Some(AgentLookup::VerifyHead { prefix_len, proof_head, proof_end, agent })
+                if verify_head_proof(path, ident, k.head_bytes, prefix_len, &proof_head, &proof_end) => {
+                    kept(cap, |c| c.refresh_agent_ident(path, ident));
+                    return agent;
+                }
+            _ => {}
         }
     }
-    let (agent, whole) = load(id, path, k.head_bytes);
+    let (agent, whole, proof) = load(id, path, k.head_bytes);
     let agent = Arc::new(agent);
     if let (Some(meta), true) = (meta, whole) {
-        kept(cap, |c| c.keep(path, ident, bounds, cap, |e| e.agent = Some((meta, Arc::clone(&agent)))));
+        let entry = AgentEntry {
+            ident,
+            meta,
+            head_bytes: k.head_bytes,
+            over_cap: proof.over_cap,
+            prefix_len: proof.prefix_len,
+            proof_head: proof.proof_head,
+            proof_end: proof.proof_end,
+            append_stable: proof.append_stable,
+            agent: Arc::clone(&agent),
+            weight: 0,
+            used: 0,
+        };
+        kept(cap, |c| c.keep_agent(path, entry, cap));
     }
     agent
 }
 
-fn tail_facts(path: &Path, k: &Knobs) -> Option<Said> {
-    let (bytes, cut) = fs::read_no_follow(path, k.tail_bytes, true).ok()?;
-    let text = String::from_utf8_lossy(&bytes);
-    let mut lines: Vec<&str> = text.split('\n').collect();
-    if cut {
-        lines.remove(0);
-    }
-    Some(tail_walk(&lines))
+fn tail_facts_full(path: &Path, k: &Knobs) -> Option<TailRead> {
+    let (bytes, cut, meta) = fs::read_no_follow_meta(path, k.tail_bytes, true).ok()?;
+    let fend = meta.len();
+    let read_start = if cut { fend.saturating_sub(k.tail_bytes) } else { 0 };
+    let actual_end = read_start.saturating_add(bytes.len() as u64);
+    let (facts, text_off, at_off) = tail_walk_offsets(&bytes, read_start, cut);
+    let (cursor, proof) = if bytes.ends_with(b"\n") && actual_end == fend {
+        let pstart = bytes.len().saturating_sub(TAIL_PROOF_BYTES);
+        (actual_end, bytes[pstart..].to_vec())
+    } else {
+        (0, Vec::new())
+    };
+    Some(TailRead {
+        facts: Arc::new(facts),
+        ident: Ident::of(&meta),
+        cursor,
+        proof,
+        text_off,
+        at_off,
+    })
 }
 
-fn tail_walk(lines: &[&str]) -> Said {
+fn tail_walk_offsets(bytes: &[u8], base_offset: u64, cut: bool) -> (Said, Option<u64>, Option<u64>) {
     let mut said_text = None;
     let mut said_at = None;
-    for line in lines {
-        let Ok(rec) = fleetd_infra::json::decode::<Value>(line.as_bytes()) else {
+    let mut text_off = None;
+    let mut at_off = None;
+    let mut pos = 0usize;
+    if cut {
+        match bytes.iter().position(|&b| b == b'\n') {
+            Some(nl) => pos = nl + 1,
+            None => return (Said { text: None, at: None }, None, None),
+        }
+    }
+    while pos < bytes.len() {
+        let start = pos;
+        let end = match bytes[pos..].iter().position(|&b| b == b'\n') {
+            Some(rel) => {
+                pos = start + rel + 1;
+                start + rel
+            }
+            None => {
+                pos = bytes.len();
+                bytes.len()
+            }
+        };
+        let line_bytes = &bytes[start..end];
+        let Ok(rec) = fleetd_infra::json::decode::<Value>(line_bytes) else {
             continue;
         };
         if rec.get("type").and_then(Value::as_str) != Some("assistant") {
             continue;
         }
+        let line_off = base_offset.saturating_add(start as u64);
         if let Some(ts) = rec.get("timestamp").and_then(Value::as_str) {
             said_at = Some(ts.to_owned());
+            at_off = Some(line_off);
         }
         if let Some(body) = assistant_text(&rec) {
             said_text = Some(body);
+            text_off = Some(line_off);
         }
     }
-    Said {
-        text: said_text,
-        at: said_at,
-    }
+    (Said { text: said_text, at: said_at }, text_off, at_off)
 }
 
 fn assistant_text(rec: &Value) -> Option<String> {
@@ -1181,9 +1752,6 @@ fn build_row(inn: &RowIn<'_>) -> Value {
         row.insert("commits".into(), json!(0));
         row.insert("branch".into(), json!(agent.branch));
         if row.get("branch_tip").and_then(Value::as_str).is_none() {
-            // gen3 `_row`: an unlocated named lane reads no owned branch from the parent checkout (refs are refused for an
-            // unlocated lane), so the LIGHT read leaves it UNKNOWN here — this must stay byte-identical to gen3. The FULL
-            // read recovers the repo from the spawn CWD and grades the branch in `grade_land`, below (task/13528).
             row.insert("common".into(), Value::Null);
             row.insert("git_unknown".into(), json!(true));
             row.insert("state_why".into(), json!(NAMED_UNREAD));
@@ -1327,8 +1895,6 @@ fn judge(row: &mut Value, now: f64, k: &Knobs) {
     }
 }
 
-/// The trunk reference a repo grades against (gen3 `base_branch`): `main` when it is there, else the origin default, else
-/// `master`, else `main`. A ref that does not resolve is not a trunk: the caller reads the grading as unread, never a NO.
 fn trunk_of(git: &crate::git::Git, common: &Path) -> Option<String> {
     let has = |args: &[&str]| git.call(common, args, crate::git::How { read: true, ..Default::default() }).ok();
     if has(&["rev-parse", "--verify", "-q", "refs/heads/main"]) {
@@ -1342,9 +1908,6 @@ fn trunk_of(git: &crate::git::Git, common: &Path) -> Option<String> {
     None
 }
 
-/// One `merge-base --is-ancestor <tip> <trunk>` in `common` (gen3 `is_ancestor`, run as `git --git-dir <common> merge-base`
-/// in `common`): `Some(true)` an ancestor, `Some(false)` a proved non-ancestor, `None` the read did not answer (rc not 0/1,
-/// or the call did not run). A failed read is never a cached negative.
 fn is_ancestor(git: &crate::git::Git, common: &Path, tip: &str, trunk: &str) -> Option<bool> {
     let ran = git.call(common, &["merge-base", "--is-ancestor", tip, trunk], crate::git::How { read: true, ..Default::default() });
     match ran.code {
@@ -1367,20 +1930,17 @@ fn behind_count(git: &crate::git::Git, common: &Path, trunk: &str, tip: &str) ->
     fleetd_infra::revlist_cache::count_left_right(common, &trunk_sha, &tip_sha, || {
         let ran = git.call(common, &["rev-list", "--left-right", "--count", &format!("{trunk}...{tip}")], crate::git::How { read: true, ..Default::default() });
         if ran.code != 0 {
-            return Err(());
+            return Err("git rev-list failed".to_owned());
         }
         let mut parts = ran.out.split_whitespace();
-        let left = parts.next().and_then(|s| s.parse::<u64>().ok()).ok_or(())?;
-        let right = parts.next().and_then(|s| s.parse::<u64>().ok()).ok_or(())?;
+        let left = parts.next().and_then(|s| s.parse::<u64>().ok()).ok_or_else(|| "git rev-list printed no count".to_owned())?;
+        let right = parts.next().and_then(|s| s.parse::<u64>().ok()).ok_or_else(|| "git rev-list printed no count".to_owned())?;
         Ok((left, right))
     })
     .ok()
     .map(|(left, _)| left)
 }
 
-/// The repo a finished lane's branch can be graded in when its worktree is gone: the row's own `common` (a worktree that
-/// still reads sets it), else the common git dir of the spawn CWD the transcript named (gen3 `Agent.load`
-/// `common_of_checkout(self.cwd)`). `None` means neither a worktree nor a cwd placed this lane — nothing to grade in.
 fn grade_repo(row: &Map<String, Value>, agent: &Agent) -> Option<PathBuf> {
     if let Some(common) = row.get("common").and_then(Value::as_str).filter(|c| !c.is_empty()) {
         return Some(PathBuf::from(common));
@@ -1390,28 +1950,13 @@ fn grade_repo(row: &Map<String, Value>, agent: &Agent) -> Option<PathBuf> {
     Some(commondir_of(&gitdir))
 }
 
-/// Grade a FINISHED lane's land outcome from its BRANCH before leaving it UNKNOWN (task/13528). gen3's `fleet q lanes
-/// --seat` reads `seat_rows(full=True)`, whose `_landed_for`/`_landed_by_ancestry`/`_cherry_for` ask the branch's ancestry
-/// of main: a tip on main is LANDED with that tip named; a tip proved off main is a definite negative (ENDED); the branch
-/// is read from the checkout the row's worktree or the transcript's CWD names, so a lane whose worktree was cleaned up is
-/// still graded. Only when neither a worktree nor a cwd places the lane, or no readable trunk can grade the tip, does the
-/// row stay UNKNOWN — and then the why names what did not read. This narrows UNKNOWN; it never turns a failed read into a
-/// verdict, and never calls an ancestor out of a read that did not answer.
 fn grade_land(row: &mut Value, agent: &Agent, k: &Knobs) {
-    // Only a FINISHED lane is graded: a running lane's land outcome is not yet a question, and an unbound clone's
-    // ownership is unproven so neither a positive nor a negative is this read's to say (gen3's `clone_unbound` arm). A row
-    // a full read already placed keeps that placement; a row with no work of its own (`made`/`kept`/`branch_tip` all empty
-    // and no branch to read) has nothing main could be short of and stays as it judged.
     if row.get("running").and_then(Value::as_bool) != Some(false)
         || row.get("clone_unbound").and_then(Value::as_bool) == Some(true)
         || row.get("placed").and_then(Value::as_bool) == Some(true)
     {
         return;
     }
-    // The grading repo: the row's own `common` (a worktree that still reads sets it), else the common git dir of the spawn
-    // CWD the transcript named (gen3 `_row`'s `agent.common`, which `Agent.load` derives from `cwd`). This is the ONE handle
-    // that survives a cleaned-up worktree, and it is why the named-unread arm below is gradable rather than doomed. With
-    // neither, nothing can place the lane: it keeps its UNKNOWN.
     let Some(obj) = row.as_object() else { return };
     let Some(common) = grade_repo(obj, agent) else { return };
     let branch = obj.get("branch").and_then(Value::as_str).map(str::to_owned);
@@ -1438,8 +1983,6 @@ fn grade_land(row: &mut Value, agent: &Agent, k: &Knobs) {
         .as_deref()
         .map_or_else(|| "branch".to_owned(), |b| format!("branch {b}"));
     let Some(obj) = row.as_object_mut() else { return };
-    // Record the placement and the graded tip, so a reader sees the proof (gen3 `_place` sets `placed`/`common`;
-    // `landed_tip`/`landed_why`/`landed_on` name the tip and the main it reached).
     obj.insert("common".into(), json!(common.to_string_lossy()));
     obj.insert("placed".into(), json!(true));
     obj.insert("branch_tip".into(), json!(tip));
@@ -1454,8 +1997,6 @@ fn grade_land(row: &mut Value, agent: &Agent, k: &Knobs) {
             obj.insert("state_why".into(), Value::Null);
         }
         Some(false) => {
-            // A PROVED negative: `merge-base --is-ancestor` answered 1, so the branch is not on main. This is gen3's
-            // ENDED — a definite non-landing, never UNKNOWN. The behind-count is what a reader sees beside the sha.
             obj.insert("state".into(), json!(ENDED));
             obj.insert("landed_tip".into(), Value::Null);
             obj.insert("landed_why".into(), Value::Null);
@@ -1482,8 +2023,6 @@ fn grade_land(row: &mut Value, agent: &Agent, k: &Knobs) {
     }
 }
 
-/// gen3 `laneledger._dirty_for`: bounded per-call `git status --porcelain=v1 -z --untracked-files=normal` over each
-/// existing lane worktree in a full read. Unreadable trees stay null (UNKNOWN), never zero.
 fn fill_dirty(rows: &mut [Value], k: &Knobs) {
     const MAX_PER_CALL: usize = 40;
     let git = crate::git::Git {
@@ -1689,7 +2228,6 @@ fn mins_exact(seconds: f64) -> i64 {
     seconds.floor().max(0.0) as i64
 }
 
-/// gen3 laneledger.py `_epoch`: `float(calendar.timegm(time.strptime(ts[:19], "%Y-%m-%dT%H:%M:%S")))`.
 fn epoch(ts: &str) -> Option<f64> {
     fleetd_infra::time::strptime_head_epoch(ts).map(|s| s as f64)
 }
@@ -1834,9 +2372,8 @@ mod tests {
         );
     }
 
-    /// The light read against gen3 `Ledger.seat_rows` on this fixture (fab job_f061564e50c4d251d75e0df7).
     #[test]
-    fn light_read_matches_gen3_seat_rows() {
+    fn light_read_matches_prior_seat_rows() {
         const NOW: i64 = 1_700_000_000;
         let dir = std::env::temp_dir().join(format!("census-tooth-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -1903,7 +2440,7 @@ mod tests {
             "young",
             "builder",
             "young lane",
-            "CLASS: cure\nWork task/12345 on lane/census-young\n",
+            "CLASS: cure\nWork task/22345 on lane/census-young\n",
             NOW - 600,
             NOW - 30,
             "tool_use",
@@ -2091,7 +2628,7 @@ mod tests {
             "working",
             true,
             None,
-            Some("task/12345"),
+            Some("task/22345"),
             Some("cure"),
             Some("lane/census-young"),
             true,
@@ -2206,14 +2743,6 @@ mod tests {
         );
     }
 
-    /// A lane whose worktree is GONE still grades its land outcome from its BRANCH before answering UNKNOWN (task/13528).
-    /// The light read's own doc says a finished lane with a checkout "stays UNKNOWN on its land outcome" because gen3's
-    /// light read never reads main — but gen3's `fleet q lanes --seat` (lane_ledger.py `serve` → `seat_rows(full=True)`)
-    /// DOES grade: `_landed_for`/`_landed_by_ancestry`/`_cherry_for` ask `merge-base --is-ancestor` whether the lane's own
-    /// branch tip is on main, from the checkout the transcript's CWD names when the worktree itself is gone. gen5 ported
-    /// only the full=False light read and never grades, so a cleaned-up lane reads `UNKNOWN (the named worktree did not
-    /// read ...)` even when its branch is on main — the bug this fixes.
-    ///
     /// The three arms, exactly the row's falsifier:
     ///   (a) worktree gone + branch tip an ancestor of main  -> LANDED, naming that tip (`landed_tip`/`landed_why`);
     ///   (b) worktree gone + branch tip NOT an ancestor       -> ENDED (a proved negative), the branch graded, tip named;
@@ -2226,9 +2755,6 @@ mod tests {
         let proj = dir.join("proj");
         let sess = proj.join("sess");
         std::fs::create_dir_all(sess.join("subagents")).unwrap();
-        // A real repo: `main` with a base commit, a `lane/landed` branch merged ff into main, and a `lane/open` branch left
-        // off main. Both branches are created and their worktree never sits in a directory a lane names (the lanes below
-        // name `-wt/...` paths that do NOT exist), so the worktree is GONE and only the transcript CWD (the repo) remains.
         let repo = dir.join("repo");
         std::fs::create_dir_all(&repo).unwrap();
         git(&repo, &["init", "-q", "-b", "main"], None);
@@ -2246,8 +2772,6 @@ mod tests {
         .to_owned();
         git(&repo, &["checkout", "-q", "main"], None);
         git(&repo, &["merge", "-q", "--ff-only", "lane/landed"], None);
-        // `lane/open` branches off main and gains its own commit, so main never contains it (a proved non-ancestor), and
-        // main then moves ahead of it by one commit so the behind-count is a real number (1), not 0.
         git(&repo, &["checkout", "-q", "-b", "lane/open"], None);
         std::fs::write(repo.join("open"), "open\n").unwrap();
         git(&repo, &["add", "open"], None);
@@ -2304,7 +2828,6 @@ mod tests {
         .trim()
         .to_owned();
         assert_eq!(open["branch_tip"], json!(open_tip), "the open answer names the tip sha it graded: {open}");
-        // main holds one commit ('after') that lane/open lacks -> behind 1.
         assert_eq!(open["ahead"], json!(1), "the open answer names the behind-count: {open}");
         assert!(open["state_why"].as_str().is_some_and(|w| w.contains("not on main") && w.contains("behind")), "the open why names the behind-count: {open}");
 
@@ -2345,7 +2868,7 @@ mod tests {
         let brief = format!("{}—tail", "a".repeat(59));
         let row = json!({"type": "user", "message": {"content": brief}});
         std::fs::write(&path, format!("{row}\n")).unwrap();
-        let (agent, _) = load("utf8", &path, 65_536);
+        let (agent, _, _) = load("utf8", &path, 65_536);
         assert!(agent.label.chars().count() <= 60);
         let _ = std::fs::remove_dir_all(&dir);
     }

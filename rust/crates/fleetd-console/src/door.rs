@@ -1,5 +1,3 @@
-//! The Owner Door (`fleetd/ownerweb.py`, `fleetd/ownerforms.py`, `fleetd/ownerold.py`).
-//!
 //! Owns:
 //! - `/auth` one-use bootstrap exchange (`?token=`) and authenticated handoff (`?once=`),
 //! - bounded FIFO session and handoff tables (`owner_web.max_sessions`, `session_ttl_s`, `handoff_ttl_s`),
@@ -30,14 +28,11 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
-/// gen3 ownerweb.py LOOPBACK_HOSTS, as bare host names.
 const LOOPBACK_NAMES: [&str; 3] = ["127.0.0.1", "localhost", "::1"];
 const LOOPBACK_ONLY: &str = "the owner's door answers on loopback only";
 
-/// gen3 ownerweb.py EMOJIS: the reactions the door page offers.
 const EMOJIS: [&str; 7] = ["👍", "✅", "❤️", "👀", "🎉", "🙏", "❌"];
 
-/// The session-cookie name gen3 mints (`fleet_owner`).
 const SESSION_COOKIE: &str = "fleet_owner";
 
 /// Result of executing one owner-door domain read or write.
@@ -78,8 +73,6 @@ struct AuthTables {
     handoffs: VecDeque<(String, Instant)>,
     bootstrap_token: String,
     bootstrap_until: Instant,
-    /// Whether the private CLI discovery files have been published at least once
-    /// (gen3 `OwnerWeb._published`); rotations republish only after that.
     published: bool,
 }
 
@@ -124,7 +117,8 @@ impl OwnerDoor {
             bootstrap_until: Instant::now() + exchange_ttl,
             published: false,
         }));
-        let sessions = SessionStore::open(&settings.state_root, settings.session_ttl_s, settings.max_sessions);
+        let sessions = SessionStore::open(&settings.state_root, settings.session_ttl_s, settings.max_sessions)
+            .with_bound_ttl(settings.device_ttl_s);
         Ok(Self {
             settings,
             bearer,
@@ -154,9 +148,6 @@ impl OwnerDoor {
         &self.bearer
     }
 
-    /// Current one-use bootstrap exchange token, auto-rotating if expired —
-    /// gen3's `bootstrap_token` property, whose rotation republishes the
-    /// discovery files once publishing has begun.
     pub fn bootstrap_token(&self) -> String {
         let mut tables = self.lock_auth();
         if tables.bootstrap_until <= Instant::now() {
@@ -165,7 +156,6 @@ impl OwnerDoor {
         tables.bootstrap_token.clone()
     }
 
-    /// Stop the bootstrap rotation thread and retire in-memory handoffs (gen3 `OwnerWeb.close`).
     pub fn stop(&self) {
         let (lock, cvar) = &*self.stop;
         *lock_unpoison(lock) = true;
@@ -175,8 +165,6 @@ impl OwnerDoor {
         tables.handoffs.clear();
     }
 
-    /// gen3 `_refresh_bootstrap`: keep the published exchange token fresh while
-    /// the door idles, so `fleet door` always reads a live token. Exits promptly on `stop()`.
     fn spawn_bootstrap_refresh(&self) {
         let (auth, stop, settings) = (Arc::clone(&self.auth), Arc::clone(&self.stop), self.settings.clone());
         thread::spawn(move || loop {
@@ -201,15 +189,10 @@ impl OwnerDoor {
         });
     }
 
-    /// Rotate the exchange token and, once publishing has begun, republish the
-    /// discovery files — gen3 `_rotate_bootstrap`, which holds the session lock
-    /// across publication so an old writer cannot win a rotation.
     fn rotate_bootstrap_locked(&self, tables: &mut AuthTables) {
         rotate_tables(&self.settings, tables);
     }
 
-    /// gen3 `_publish_bootstrap`: the private CLI discovery files, 0600, atomic —
-    /// `<state root>/run/ownerweb.json` and `ownerweb.token`.
     fn publish_bootstrap(&self) -> io::Result<()> {
         let tables = self.lock_auth();
         publish_with_settings(&self.settings, &tables.bootstrap_token)
@@ -255,9 +238,6 @@ impl OwnerDoor {
                 };
                 match response {
                     Some(response) => write_http_response(stream, response, true),
-                    // gen3 `_serve` closes with no response on an unreadable
-                    // content-length, a short body or a malformed request line
-                    // (ValueError/IncompleteReadError -> `pass`).
                     None => Ok(()),
                 }
             }
@@ -268,15 +248,10 @@ impl OwnerDoor {
 
     fn answer<S: Read>(&self, head: &[u8], body_stream: &mut S, peer: IpAddr) -> Option<HttpResponse> {
         let req = parse_door_request(head)?;
-        // gen3 `_serve` reads the body for EVERY method before `route` runs;
-        // there is no transfer-encoding support — a chunked request simply has
-        // no content-length and routes with an empty body.
         let size = match req.header("content-length") {
             None => 0i64,
             Some(raw) => match raw.parse::<i64>() {
                 Ok(size) => size,
-                // All digits past i64 is still "too large" — gen3's int() has
-                // no bound; anything else is int()'s ValueError -> close.
                 Err(_) if raw.bytes().all(|b| b.is_ascii_digit()) => i64::MAX,
                 Err(_) => return None,
             },
@@ -294,8 +269,7 @@ impl OwnerDoor {
         Some(self.route(&req, &body, peer))
     }
 
-    /// `OwnerWeb.route`: Host admission, the canonical-loopback GET redirect,
-    /// then method dispatch. `body` is already read, gen3 `_serve` style.
+    /// `OwnerWeb.route`: Host admission, the canonical-loopback GET redirect, then method dispatch.
     fn route(&self, req: &HttpRequest, body: &[u8], peer: IpAddr) -> HttpResponse {
         if !is_loopback_peer(peer) {
             return json_err(403, LOOPBACK_ONLY);
@@ -304,8 +278,6 @@ impl OwnerDoor {
             Ok(name) => name,
             Err(why) => return json_err(403, why),
         };
-        // gen3 routes on `urlsplit(target).path` RAW — percent escapes are not
-        // decoded before the route table is asked; the query is parse_qs-decoded.
         let (path, query_raw) = target_path_query(&req.target);
         let query = route_query(&query_raw);
         if req.method == "GET" {
@@ -315,9 +287,6 @@ impl OwnerDoor {
             if name != canon && (self.settings.host_name.is_empty()
                 || (crate::listen::is_navigation(req.header("sec-fetch-mode"))
                     && !self.valid_owner_session(&cookie_value(req.header("cookie"), SESSION_COOKIE)))) {
-                // gen3 urlunsplit(("http", base_url's netloc, parsed.path,
-                // parsed.query, "")): scheme+authority, then the raw path and
-                // raw query — never a fragment.
                 let q = if query_raw.is_empty() { String::new() } else { format!("?{query_raw}") };
                 let location = format!("http://{}:{}{path}{q}", host_printable(&canon), self.settings.port);
                 return redirect_302(b"Use the owner's canonical loopback address.\n", format!("Location: {location}\r\n"));
@@ -351,8 +320,6 @@ impl OwnerDoor {
     fn auth_get(&self, query: &Map<String, Value>, host: &str) -> HttpResponse {
         let tok = query.get("token").and_then(Value::as_str).unwrap_or("");
         let once = query.get("once").and_then(Value::as_str).unwrap_or("");
-        // gen3 `(tok and self._take_exchange(tok)) or (once and self._take_handoff(once))`:
-        // a failed exchange still falls through to the handoff code.
         let spent = (!tok.is_empty() && self.take_exchange(tok)) || (!once.is_empty() && self.take_handoff(once));
         if !spent {
             return json_err(403, "expired, spent or invalid sign-in token");
@@ -361,8 +328,6 @@ impl OwnerDoor {
             Ok(c) => c,
             Err(resp) => return resp,
         };
-        // gen3: `base_url(console.port)` when a console is bound, else "/"; a
-        // `next` that survives `_local_next` replaces either.
         let location = match query.get("next").and_then(Value::as_str) {
             Some(next) => local_next(next),
             None => self.console_url_on(host).unwrap_or_else(|| "/".to_owned()),
@@ -392,15 +357,17 @@ impl OwnerDoor {
             .map_err(|e| json_err(503, format!("the owner's session could not be saved ({e}); sign in again")))
     }
 
-    /// GET / : the door's decisions page, the verbatim gen3 template; a
-    /// signed-out reader gets the "Reading only" line gen3 injects after
-    /// `</style>`.
-    fn door_page(&self, req: &HttpRequest) -> HttpResponse {
-        let console = self.console_url().unwrap_or_default();
-        let mut page = DOOR_PAGE
+    fn owner_html(&self, console: String, page_key: Option<&str>) -> String {
+        DOOR_PAGE
             .replacen("@@SLOT0@@", &script_json(&Value::String(console)), 1)
+            .replacen("@@SLOT3@@", &script_json(&serde_json::json!(page_key)), 1)
             .replacen("@@SLOT1@@", &script_json(&serde_json::json!(self.settings.mood_stickers)), 1)
-            .replacen("@@SLOT2@@", &script_json(&serde_json::json!(EMOJIS)), 1);
+            .replacen("@@SLOT2@@", &script_json(&serde_json::json!(EMOJIS)), 1)
+    }
+
+    /// GET / on the loopback door keeps its own sign-in and origin.
+    fn door_page(&self, req: &HttpRequest) -> HttpResponse {
+        let mut page = self.owner_html(self.console_url().unwrap_or_default(), None);
         let token = cookie_value(req.header("cookie"), SESSION_COOKIE);
         if !self.valid_owner_session(&token) {
             page = page.replacen(
@@ -423,17 +390,12 @@ impl OwnerDoor {
 
     fn post(&self, path: &str, req: &HttpRequest, body: &[u8], host_name: &str) -> HttpResponse {
         if path == "/api/owner/auth" {
-            // gen3: `urlsplit("http://"+host).hostname != loopback_host()` —
-            // sign-in only on the canonical loopback address.
             if host_name != self.settings.canonical_name() {
                 return json_err(403, format!("sign in on {}", self.base_url()));
             }
             if let Some(why) = self.auth_origin_error(req) {
                 return json_coded(403, why, "not_the_owners_page");
             }
-            // gen3 `json.loads(body.decode() or "{}")`: empty is {}, invalid is
-            // 400; a non-dict simply carries no token and lands on the
-            // spent-token 403 below.
             let text = String::from_utf8_lossy(body);
             let Ok(payload) = serde_json::from_str::<Value>(if text.is_empty() { "{}" } else { &text }) else {
                 return json_err(400, "the body is JSON");
@@ -543,6 +505,23 @@ impl OwnerDoor {
         outcome: &str,
         said: &mut Vec<String>,
     ) -> String {
+        let record = self.receipt(route, status, outcome, said, "hub:loopback");
+        if !self.settings.state_root.as_os_str().is_empty() {
+            if let Err(err) = self.write_receipt_locked(&record) {
+                said.push(format!("the door's receipt was not written ({err})"));
+            }
+        }
+        record.id
+    }
+
+    fn receipt(
+        &self,
+        route: &str,
+        status: u16,
+        outcome: &str,
+        said: &[String],
+        device: &str,
+    ) -> WriteReceipt {
         let id = random_bytes::<6>()
             .map(|b| hex_encode(&b))
             .unwrap_or_else(|_| "000000000000".to_owned());
@@ -550,29 +529,23 @@ impl OwnerDoor {
             .map(UtcTimestamp::format_utc_seconds)
             .unwrap_or_else(|| "1970-01-01T00:00:00Z".to_owned());
         let tail_limit = self.settings.receipt_said_tail.max(1);
-        let tail: Vec<String> = if said.len() > tail_limit {
-            said[said.len() - tail_limit..].to_vec()
-        } else {
-            said.clone()
-        };
-        let record = WriteReceipt {
-            id: id.clone(),
+        let mut extra = Map::new();
+        extra.insert("device".into(), Value::String(device.to_owned()));
+        WriteReceipt {
+            id,
             ts,
-            route: route.to_owned(),
+            route: route.split(['?', '#']).next().unwrap_or_default().to_owned(),
             status,
             outcome: outcome.to_owned(),
-            said: tail,
-            extra: Map::new(),
-        };
-        if !self.settings.state_root.as_os_str().is_empty() {
-            if let Err(err) = self.write_receipt_locked(&record) {
-                said.push(format!("the door's receipt was not written ({err})"));
-            }
+            said: said[said.len().saturating_sub(tail_limit)..].to_vec(),
+            extra,
         }
-        id
     }
 
     fn write_receipt_locked(&self, record: &WriteReceipt) -> io::Result<()> {
+        if self.settings.state_root.as_os_str().is_empty() {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "missing receipt state root"));
+        }
         let run_dir = self.settings.state_root.join("run");
         fs::create_dir_all(&run_dir)?;
         let lock_path = run_dir.join("owner-writes.jsonl.lock");
@@ -587,10 +560,9 @@ impl OwnerDoor {
         line.push(b'\n');
         let mut file = open_no_follow(&receipts_path, OpenOptions::new().create(true).append(true), false)?;
         file.write_all(&line)?;
-        file.flush()
+        file.sync_data()
     }
 
-    /// gen3 `_host_allowed`: loopback name, and a spelled port must be this door's own (`port == 0` skips port check).
     fn check_loopback_host(&self, host_header: &str) -> Result<String, &'static str> {
         let Some((name, port)) = door_host_parts(host_header) else {
             return Err(LOOPBACK_ONLY);
@@ -605,9 +577,6 @@ impl OwnerDoor {
         Ok(name)
     }
 
-    /// `_auth_origin_error`: loopback Host, this page's own Origin (the raw
-    /// Host header lowercased, exactly as gen3 compares it), Sec-Fetch-Site
-    /// and a JSON content type — in gen3's order.
     fn auth_origin_error(&self, req: &HttpRequest) -> Option<&'static str> {
         let host = req.header("host").unwrap_or("").trim();
         if let Err(why) = self.check_loopback_host(host) {
@@ -644,12 +613,6 @@ impl OwnerDoor {
         None
     }
 
-    /// `_take_exchange`: the bootstrap token is one-use — a match rotates it,
-    /// and gen3's `_rotate_bootstrap` republishes the discovery files when
-    /// publishing has begun, so `run/ownerweb.token` never keeps a spent token.
-    /// gen3 reads the `bootstrap_token` PROPERTY inside compare_digest: an
-    /// expired token rotates — and republishes — BEFORE the compare, so a
-    /// stale presented token can never match.
     fn take_exchange(&self, token: &str) -> bool {
         if token.is_empty() {
             return false;
@@ -749,11 +712,43 @@ fn rotate_tables(s: &OwnerDoorSettings, tables: &mut AuthTables) {
 }
 
 impl OwnerAuthority for OwnerDoor {
+    fn record_console_write(&self, path: &str, status: u16, device: &str) -> io::Result<()> {
+        let outcome = match status {
+            200..=299 => "ok",
+            409 => "conflict",
+            400..=499 => "refused",
+            _ => "unknown",
+        };
+        // Console responses can contain private values; retain no body or output.
+        self.write_receipt_locked(&self.receipt(path, status, outcome, &[], device))
+    }
+
+    fn device_controls(&self, page_key: &str) -> Option<String> {
+        Some(self.owner_html("/".to_owned(), Some(page_key)))
+    }
+
+    fn device_read(&self, path: &str, param: &str) -> Result<Value, (u16, String)> {
+        self.backend.read_api(path, param)
+    }
+
+    fn sign_out_device(&self, token: &str) -> Option<String> {
+        self.revoke_session(token).then(|| session_cookie("", 0))
+    }
+
+    fn mint_device_cookie(&self, binding: &str) -> Option<String> {
+        let token = self.sessions.mint_bound(token_urlsafe().ok()?, binding).ok()?;
+        Some(session_cookie(&token, self.settings.device_ttl_s))
+    }
+
+    fn renew_device_cookie(&self, token: &str, binding: &str) -> Option<String> {
+        self.sessions.renew_bound(token, binding).ok()?
+            .then(|| session_cookie(token, self.settings.device_ttl_s))
+    }
+
     fn valid_owner_session(&self, token: &str) -> bool {
         self.sessions.valid(token)
     }
 
-    /// gen3 `OwnerWeb.base_url` (fleetd/ownerweb.py:1219-1221): the loopback origin of the bound door.
     fn door_url(&self) -> Option<String> {
         (self.settings.port != 0).then(|| self.base_url())
     }
@@ -766,9 +761,6 @@ impl OwnerAuthority for OwnerDoor {
     }
 }
 
-/// `secrets.token_urlsafe(32)`: 32 CSPRNG bytes as unpadded base64url (43
-/// chars) — gen3 mints the bearer, sessions, handoffs and the exchange token
-/// this way.
 fn token_urlsafe() -> io::Result<String> {
     let bytes = random_bytes::<32>()?;
     Ok(base64_url(&bytes))
@@ -814,9 +806,6 @@ fn local_next(value: &str) -> String {
     {
         return "/".to_owned();
     }
-    // urlsplit(raw) finds no scheme and no netloc for anything starting with
-    // a single '/' that survived the checks above ('//' refused, '\\' refused,
-    // control bytes refused): gen3 admits it verbatim.
     raw.to_owned()
 }
 
@@ -833,8 +822,6 @@ fn script_json(value: &Value) -> String {
 }
 
 /// `_host_of` + the port `_host_allowed` compares: (lowercase name, port?).
-/// Rejects userinfo/scheme junk, unbracketed IPv6 and non-numeric ports the
-/// way gen3's checks do — including `count(":") > 1` -> refused.
 fn door_host_parts(raw: &str) -> Option<(String, Option<u16>)> {
     let raw = raw.trim();
     if raw.is_empty() || raw.contains(|c| "@/\\?# \t\r\n".contains(c)) {
@@ -862,9 +849,6 @@ fn door_host_parts(raw: &str) -> Option<(String, Option<u16>)> {
     Some((raw.to_lowercase(), None))
 }
 
-/// `urlsplit(target)`'s (path, query), both raw — gen3 routes on the
-/// undecoded path and rebuilds redirects from the undecoded query; the
-/// fragment never reaches either.
 fn target_path_query(target: &str) -> (String, String) {
     let no_frag = target.split('#').next().unwrap_or("");
     // absolute-form "scheme://authority/path" or network-path "//authority/path"
@@ -896,9 +880,6 @@ fn route_query(raw: &str) -> Map<String, Value> {
     query
 }
 
-/// gen3 `_serve`'s request-line parse, minus its Host requirement: a missing
-/// Host is the door's own 403 downstream, not a parse failure. A malformed
-/// request line is `None` — gen3's ValueError closes the connection silently.
 fn parse_door_request(bytes: &[u8]) -> Option<HttpRequest> {
     let text = String::from_utf8_lossy(bytes);
     let mut lines = text.split("\r\n");
@@ -923,7 +904,6 @@ fn parse_door_request(bytes: &[u8]) -> Option<HttpRequest> {
         };
         let key = name.trim().to_ascii_lowercase();
         let clean = value.trim().to_owned();
-        // gen3 `_serve`: a second, different Host wins as "" — never a guess.
         if key == "host" && headers.contains_key("host") && headers.get("host") != Some(&clean) {
             headers.insert("host".into(), String::new());
         } else {
@@ -937,8 +917,6 @@ fn parse_door_request(bytes: &[u8]) -> Option<HttpRequest> {
     })
 }
 
-/// gen3 `_publish_bootstrap`: the private CLI discovery files, 0600, atomic —
-/// `<state root>/run/ownerweb.json` and `ownerweb.token`.
 fn publish_bootstrap_files(
     state_root: &std::path::Path,
     host: &str,

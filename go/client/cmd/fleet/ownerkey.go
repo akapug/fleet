@@ -1,27 +1,11 @@
 package main
 
-// The owner's own key in his own terminal (owner 11-24, locked out of `fleet seat resume`: "shouldn't the owner get a master
-// key as soon as fleet installs"). fleetd mints it at its first start, beside the admin's in its state root, and enrols it as a
-// seatless person under the owner's name (fleetd/seatauth.py ensure_owner), so what it signs reads as his. Here a process that
-// is plainly his terminal takes it as FLEETD_KEY_FILE when it names no key of its own, after a unit's (unitkey.go) and a seat's
-// (seatplace.go) have had their turn. No shell line sets it: an exported variable would ride into every agent he starts by hand.
-//
 // An agent's shell never takes it. What tells them apart is what fleet already reads to tell a seat from a person; any one of
 // these and nothing is taken:
-//
-//   - FLEET_CHAT_NAME, set on every seat a harness starts (fleetd/seats/harnesses.py OWNED), or by seatplace.go from a recorded pane;
-//   - a unit's cgroup (unitkey.go), a seat's agents-* slice, or a pane some seat recorded as its place (seatplace.go);
-//   - the marks an agent harness sets on every shell it runs: CLAUDECODE and CLAUDE_CODE_SESSION_ID (Claude Code, the marks
-//     fleetd/hooks/judge.py reads), CODEX_THREAD_ID (codex-rs core exec_env.rs), FLEET_SEAT_HARNESS and FLEET_AGENT_HARNESS;
-//   - no terminal on stdin: an agent's tool shell reads a pipe, a socket or /dev/null.
 //
 // `fleet launch` never takes it either: a seat it starts proves with its own key (serveLaunch). And whatever verb he types, a
 // program fleetd answers with an exec (a seat's harness, cliExec) never inherits it: ownerKeyTaken is dropped from that child's
 // environment, so a seat started from his terminal proves with its own key or none, never his.
-//
-// As with every key on one login this is an accident guard, not a wall (fleetd/seatauth.py): a process that names the file in
-// FLEETD_KEY_FILE proves with it. What changes is the default: his terminal is no longer locked out, and no agent is handed
-// his authority by inheritance.
 
 import (
 	"os"
@@ -32,7 +16,6 @@ import (
 	"github.com/akapug/fleet/client/internal/sock"
 )
 
-// ownerKeyFile is fleetd/seatclient.py OWNER_KEY_FILE, in the front's state root.
 const ownerKeyFile = "owner-key.json"
 
 // ownerKeyTaken is the key file ownerIdentity set as FLEETD_KEY_FILE for this process, or "".
@@ -111,7 +94,7 @@ func ownerIdentity(table *routeTable, product string, args []string) {
 	raw, _ := os.ReadFile(selfCgroup)
 	if key := ownerKey(string(raw), global, sock.StateRoot(socket), os.Getenv, stdinTerminal()); key != "" {
 		os.Setenv("FLEETD_KEY_FILE", key)
-		os.Setenv("FLEET_KEY_SOURCE", "owner") // the key's source, for the daemon's actor record (task/12912)
+		os.Setenv("FLEET_KEY_SOURCE", "owner")
 		ownerKeyTaken = key
 	}
 }

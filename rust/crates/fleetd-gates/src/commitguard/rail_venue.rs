@@ -1,14 +1,3 @@
-//! The rail profile's VENUE and TIMING rungs, native (gen3 fab/lane_discipline.py and fab/inflight_gate.py, the rail pre-commit
-//! v21's first rungs, snapshot on each rail repository's .fab-scanners shelf). Both judge WHERE and WHEN a commit is built,
-//! never its content, so each reads git's own state and the room's admin directory and nothing a writer asserts.
-//!
-//! LANE DISCIPLINE (gen3 task/2026-08-03): a commit that ORIGINATES work on the shared checkout's base branch, in a repository
-//! with lanes cut from it, refuses; a lane worktree, a detached or off-base shared checkout, a root commit, an integration git
-//! is replaying (MERGE_HEAD, CHERRY_PICK_HEAD, REVERT_HEAD, SQUASH_MSG, a rebase or sequencer run) and a one-worktree repository
-//! are admitted, and so is the integrator's declared commit (FAB_WORK_INTEGRATOR=1). A tree whose admin dir serves ANOTHER
-//! room (a cp -a copy of a lane, or a room moved without git worktree move) refuses too. Exit 0 admits, 1 refuses, 2 when the
-//! venue cannot be measured (fail closed).
-//!
 //! IN-FLIGHT GATE: a commit while THIS room's gate runs refuses, read from the room's own marker
 //! (<git dir>/.fleet-gate-in-flight and <git dir>/.fleet-gate-in-flight.d/*.json); a marker whose pid is gone, or whose boot
 //! id or process start time no longer match, is no gate. Exit 0 or 1.
@@ -49,7 +38,6 @@ fn git_dirs(repo: &Repo) -> Option<(String, String)> {
     (ok && lines.len() == 2).then(|| (lines[0].trim().to_owned(), lines[1].trim().to_owned()))
 }
 
-/// gen3 base_branch (vcs.GitVcs.base_branch): main when the ref exists, else the shared checkout's own HEAD, else main.
 pub fn base_branch(repo: &Repo) -> String {
     if repo.git(&["rev-parse", "--verify", "-q", "refs/heads/main"]).ok() {
         return "main".into();
@@ -129,7 +117,6 @@ moves THAT branch's HEAD, its index takes this tree's staging, and the room ends
 saw. Commit in {room}, or give a throwaway copy its own repository with `git clone --shared` or `git archive | tar -x` + `git init`.")
 }
 
-/// gen3 verdict: ADMIT / REFUSE / UNKNOWN for the commit being built in the work tree at repo.root.
 pub fn verdict(repo: &Repo) -> Verdict {
     if repo.var(INTEGRATOR_ENV).as_deref() == Some("1") {
         return Verdict::Admit(format!("{INTEGRATOR_ENV}=1 declares the integrator's own commit"));

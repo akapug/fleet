@@ -1,7 +1,3 @@
-//! Duty 11 settings engine: shipped Gen3 catalogs (`fleet` & `fab`), 4-layer lookup,
-//! `settings.json` + `settings-changes.jsonl` under `fleetd_infra::fs::LockGuard` + `replace_atomic`,
-//! hostbinding (`dcb6876f`), word grammar (`93d1cc8709af`), catalog value law (`f4fe9b7af135`),
-//! culture selector (`584a87fd669d`), and `SettingsDuty` serving all 12 `settings.*` ops.
 
 pub mod catalog;
 pub mod cli;
@@ -11,6 +7,7 @@ pub mod off_census;
 pub mod ops;
 pub mod products;
 pub mod products_write;
+pub mod rungs;
 pub mod scoped;
 pub mod shipmode;
 pub mod stale;
@@ -36,16 +33,11 @@ pub struct SettingsDuty {
 }
 
 impl SettingsDuty {
-    /// Build a `SettingsDuty` over `global` (`<fleet_home>/_global`) with the shipped Gen3 catalogs,
-    /// configuring both `"fleet"` and `"fab"` products (`FAB_HOME`, else sibling `.fab` for `<home>/_global`,
-    /// `fleetd_infra::fabhome::composed`; or `<global>/.fab` for an opaque state root).
     pub fn new(global: &Path) -> Self {
         let fab_home = fleetd_infra::fabhome::for_global(global);
         Self::with_homes(global, Some(&fab_home))
     }
 
-    /// Build a `SettingsDuty` for a front composition over `global` and `state_root`, resolving fab's
-    /// home through the shared Gen3 `compose.homes` rule (`registry_bindings::resolve_fab_home`).
     pub fn new_at(global: &Path, state_root: &Path) -> Self {
         let fab_home = crate::registry_bindings::resolve_fab_home(state_root, global);
         Self::with_homes(global, Some(&fab_home))
@@ -70,10 +62,6 @@ impl SettingsDuty {
         &self.fold
     }
 
-    /// The console's Settings page (gen3 fleetd/console_pages.py:880 `settings_read`, its index at :855
-    /// `_settings_index`): every key of `product` with its value and source, the keys not at their default, a find over
-    /// the keys (`q`), at most `cap` rows each with its catalog doc, and the key areas by count. Err names a product this
-    /// front does not hold (fab's, without FAB_HOME).
     pub fn console_read(&self, product: &str, q: &str, cap: usize) -> Result<SerdeValue, String> {
         let p = self
             .fold
@@ -105,7 +93,7 @@ impl SettingsDuty {
             })
             .collect();
         Ok(serde_json::json!({
-            "product": product, "version": p.version(), "keys": entries.len(), "not_default": changed.len(),
+            "product": product, "version": p.version()?, "keys": entries.len(), "not_default": changed.len(),
             "q": q, "matched": matched.len(), "rows": rows,
             "prefixes": prefixes.iter().map(|(k, n)| serde_json::json!([k, n])).collect::<Vec<_>>(),
         }))
@@ -279,14 +267,12 @@ mod tests {
             "shipped judge.attribution_models default must include devin: {models:?}"
         );
 
-        let real_devin_commit = "\
-fix(export): treat same-path replacement as projection
-
-Generated with [Devin](https://devin.ai)
-
-Co-Authored-By: Devin <158243242+devin-ai-integration[bot]@users.noreply.github.com>
-Fleet-Seat: fleet-rebuild-devin-swe21
-";
+        let real_devin_commit = concat!(
+            "fix(export): treat same-path replacement as projection\n\n",
+            "Generated with [Devin](https://devin.ai)\n\n",
+            "Co-Authored-By: Devin <158243242+devin-ai-integration[bot]@users.noreply.github.com>\n",
+            "Fleet-Seat: fleet-main-devin-swe21\n",
+        );
         let hits = fleetd_infra::attribution::authoring_lines(real_devin_commit, &marks, &models);
         assert_eq!(hits.len(), 2, "must catch both Devin footer and Co-Authored-By trailer: {hits:?}");
 
@@ -306,7 +292,7 @@ Fleet-Seat: fleet-rebuild-devin-swe21
 fix(seats): read devin's temporary walls, park them and wake at the reset
 
 Devin seats sat at a wall until a hand typed into the pane.
-Fleet-Seat: fleet-rebuild-devin-swe21
+Fleet-Seat: fleet-main-devin-swe21
 ";
         assert!(fleetd_infra::attribution::authoring_lines(clean_prose, &marks, &models).is_empty());
     }

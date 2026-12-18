@@ -39,10 +39,10 @@ fleetd serves each: the list reads the lane board of YOUR project (--all walks e
 // native installer wrote and puts back what it replaced, and the page row that already lists that verb's other flags
 // has to list it, or the page teaches a refusal of the verb's own undo.
 //
-// The claim row's cure is the argv trap (11-17): `--task task/N --whole|--part` read as if --part took a value, so a
-// caller who copied the page ran `--part 1` and the parser read `1` as the LANE - a silent claim of a lane named 1, or
-// a usage refusal when the value was not a lane. The parser is right (both are booleans); the page was wrong. The
-// alternation is bracketed now, and the usage line takes the same cure (helpCures below).
+// The claim row's cure is the argv trap: `--task task/N --whole|--part` read as if --part took a value, so a
+// caller who copied the page ran `--part 1` and the parser read `1` as the LANE - a silent claim of a lane named
+// 1, or a usage refusal when the value was not a lane. The parser is right (both are booleans); the page was
+// wrong. The alternation is bracketed now, and the usage line takes the same cure (helpCures below).
 var indexCures = [][2]string{
 	{
 		"\n  list [selectors]                       the lane board:",

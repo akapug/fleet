@@ -2,7 +2,6 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{Arc, Mutex, OnceLock};
@@ -27,10 +26,10 @@ pub(crate) static READERS: &[(&str, LiveReader)] = &[
     ("git.stash_top", |_, a| read_git_stash_top(a)), ("git.common_dir", |_, a| read_git_common_dir(a)),
     ("git.remote_slugs", read_git_remote_slugs), ("git.push_to", read_git_push_to), ("git.checked_out_ref", |_, a| read_git_checked_out_ref(a)),
     ("git.clean_ff", |_, a| read_git_clean_ff(a)),
-    ("git.ignored", |_, a| read_git_ignored(a)), ("git.rev_parse", |_, a| super::git_attribution::read_git_rev_parse(a)),
+    ("git.ignored", |_, a| read_git_ignored(a)), ("git.rev_parse", |c, a| super::git_attribution::read_git_rev_parse(Some(c), a)),
     ("git.published_tips", |c, a| super::git_attribution::read_git_published_tips(Some(c), a)),
-    ("git.other_remote_tips", |_, a| super::git_attribution::read_git_other_remote_tips(a)),
-    ("git.scan_commits", |_, a| super::git_attribution::read_git_scan_commits(a)),
+    ("git.other_remote_tips", |c, a| super::git_attribution::read_git_other_remote_tips(Some(c), a)),
+    ("git.scan_commits", |c, a| super::git_attribution::read_git_scan_commits(Some(c), a)),
     ("git.path_log", |_, a| super::path_log::read(a)),
 ];
 
@@ -365,7 +364,11 @@ pub(crate) fn find_git_dir(start: &str) -> Option<String> {
         if let Ok(meta) = fs::symlink_metadata(&dot) {
             if meta.is_dir() { return dot.to_str().map(str::to_string); }
             if meta.is_file() {
-                if let Some(target) = fs::read_to_string(&dot).ok().and_then(|t| t.trim().strip_prefix("gitdir:").map(|s| s.trim().to_string())) {
+                if let Some(target) = fleetd_infra::fs::read_regular(&dot)
+                    .ok()
+                    .and_then(|b| String::from_utf8(b).ok())
+                    .and_then(|t| t.trim().strip_prefix("gitdir:").map(|s| s.trim().to_string()))
+                {
                     let resolved = if target.starts_with('/') { target } else { cur.join(target).to_string_lossy().into_owned() };
                     return realpath(&resolved).ok().or(Some(resolved));
                 }
@@ -376,7 +379,10 @@ pub(crate) fn find_git_dir(start: &str) -> Option<String> {
 }
 
 pub(crate) fn git_common_dir(gitdir: &str) -> String {
-    if let Ok(text) = fs::read_to_string(Path::new(gitdir).join("commondir")) {
+    if let Some(text) = fleetd_infra::fs::read_regular(&Path::new(gitdir).join("commondir"))
+        .ok()
+        .and_then(|b| String::from_utf8(b).ok())
+    {
         let rel = text.trim();
         if !rel.is_empty() {
             let joined = if rel.starts_with('/') { rel.to_string() } else { Path::new(gitdir).join(rel).to_string_lossy().into_owned() };
@@ -427,13 +433,11 @@ fn read_git_checked_out_ref(args: &Value) -> Result<Value, String> {
     Ok(r.map_or(Value::Null, Value::String))
 }
 
-/// How long `git.clean_ff`'s `git status --porcelain` may run (gen3 `shared_checkout._FF_STATUS_SECONDS`).
 const CLEAN_FF_STATUS_SECS: Duration = Duration::from_secs(3);
 /// Cap for `git status --porcelain` output: any byte means dirty, past this reads null (fail-closed).
 const CLEAN_FF_STATUS_MAX: usize = 64 << 10;
 const CLEAN_FF_READ_MAX: u64 = 1 << 20;
 
-/// Read a small regular UTF-8 file without following symlinks (gen3 `r4_facts::read_small_text`).
 fn read_clean_ff_text(path: &Path) -> Option<String> {
     let (bytes, truncated) = fleetd_infra::fs::read_no_follow(path, CLEAN_FF_READ_MAX, false).ok()?;
     if truncated {
@@ -442,8 +446,6 @@ fn read_clean_ff_text(path: &Path) -> Option<String> {
     String::from_utf8(bytes).ok()
 }
 
-/// `git.clean_ff` (gen3 `22588eb986`, `shared_checkout._ff_state(top, remote, branch)`):
-/// `{remote, tracks, head, clean}`. Every unreadable answer is the refusing one (never `Err`, which would defer).
 fn read_git_clean_ff(args: &Value) -> Result<Value, String> {
     let obj = args.as_object().ok_or("git.clean_ff wants {top, remote, branch}")?;
     let top = obj.get("top").and_then(Value::as_str).ok_or("git.clean_ff top must be a string")?;
@@ -499,13 +501,19 @@ fn read_git_stash_top(args: &Value) -> Result<Value, String> {
     let common = git_common_dir(&gitdir);
     if Path::new(&common).join("reftable").is_dir() { return Ok(json!({ "subject": "", "proven": false })); }
     let (log_path, ref_path) = (Path::new(&common).join("logs/refs/stash"), Path::new(&common).join("refs/stash"));
-    if !log_path.exists() { return Ok(json!({ "subject": "", "proven": !ref_path.exists() })); }
-    let Ok(mut f) = fs::File::open(&log_path) else { return Ok(json!({ "subject": "", "proven": false })); };
-    let len = f.metadata().map(|m| m.len()).unwrap_or(0);
-    if len == 0 { return Ok(json!({ "subject": "", "proven": !ref_path.exists() })); }
-    let _ = f.seek(SeekFrom::Start(len.saturating_sub(STASH_TAIL_BYTES)));
-    let mut buf = Vec::new();
-    if f.read_to_end(&mut buf).is_err() { return Ok(json!({ "subject": "", "proven": false })); }
+    let ref_absent = || {
+        fs::symlink_metadata(&ref_path).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+    };
+    let buf = match fleetd_infra::fs::read_no_follow(&log_path, STASH_TAIL_BYTES, true) {
+        Ok((buf, _)) => buf,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(json!({ "subject": "", "proven": ref_absent() }));
+        }
+        Err(_) => return Ok(json!({ "subject": "", "proven": false })),
+    };
+    if buf.is_empty() {
+        return Ok(json!({ "subject": "", "proven": ref_absent() }));
+    }
     match String::from_utf8_lossy(&buf).lines().rev().find(|l| !l.trim().is_empty()).and_then(|l| l.split_once('\t')) {
         Some((_, subj)) => Ok(json!({ "subject": subj.trim(), "proven": true })),
         None => Ok(json!({ "subject": "", "proven": false })),
@@ -1133,7 +1141,14 @@ pub(crate) enum GitRun {
 }
 
 pub(crate) fn run_git_bounded_ex(at: &str, args: &[&str], seconds: f64) -> GitRun {
-    let mut cmd = Command::new("git");
+    run_git_bounded_ex_with(None, at, args, seconds)
+}
+
+pub(crate) fn run_git_bounded_ex_with(git_bin: Option<&Path>, at: &str, args: &[&str], seconds: f64) -> GitRun {
+    let mut cmd = match git_bin {
+        Some(bin) => Command::new(bin),
+        None => Command::new("git"),
+    };
     cmd.arg("-C")
         .arg(at)
         .args(args)
@@ -1166,6 +1181,186 @@ fn read_git_ignored(args: &Value) -> Result<Value, String> {
 fn str_list(obj: &Map<String, Value>, key: &str, lower: bool) -> Vec<String> {
     obj.get(key).and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_str)
         .map(|s| if lower { s.to_ascii_lowercase() } else { s.to_string() }).collect()).unwrap_or_default()
+}
+
+/// Read live or lapsed whole-setting `_settings_until` metadata for `judge.outward_allowed` from
+/// `<global>/settings.json` so refusals can name when the override ends or ended.
+fn read_outward_setting_until(ctx: &LiveFactContext) -> (Option<String>, Option<Value>) {
+    use fleetd_infra::settings_until::{format_until_iso, parse_until_value, same_value, RECORDS};
+    const KEY: &str = "judge.outward_allowed";
+    let Ok(Some(Value::Object(doc))) = read_json_opt(&ctx.global_dir.join("settings.json")) else {
+        return (None, None);
+    };
+    let Some(current) = doc.get(KEY) else {
+        return (None, None);
+    };
+    let Some(rec) = doc
+        .get(RECORDS)
+        .and_then(Value::as_object)
+        .and_then(|m| m.get(KEY))
+        .and_then(Value::as_object)
+    else {
+        return (None, None);
+    };
+    let Some(rec_val) = rec.get("value") else {
+        return (None, None);
+    };
+    if !same_value(rec_val, current) {
+        return (None, None);
+    }
+    let Some(exp) = rec.get("until").and_then(parse_until_value) else {
+        return (None, None);
+    };
+    let until_iso = match rec.get("until") {
+        Some(Value::String(s)) => Some(s.clone()),
+        _ => format_until_iso(exp),
+    };
+    let Some(until_iso) = until_iso else {
+        return (None, None);
+    };
+    if ctx.now_epoch < exp {
+        return (Some(until_iso), None);
+    }
+    let words: Vec<String> = rec_val
+        .as_array()
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .map(str::to_owned)
+                .collect()
+        })
+        .unwrap_or_default();
+    (None, Some(json!({ "until": until_iso, "words": words })))
+}
+
+fn read_outward_ruling(ctx: &LiveFactContext) -> Value {
+    use fleetd_chat::owner_cards::{filed_by_owner, DECISIONS_LEDGER, OWNER};
+    use fleetd_chat::settings::Settings as ChatSettings;
+    use fleetd_infra::ledger::{Bounds, Fault, Ledger};
+
+    const KEY: &str = "judge.outward_allowed";
+    const DEFAULT_MAX_BYTES: usize = 4 * 1024 * 1024;
+    let path = ctx.global_dir.join(DECISIONS_LEDGER);
+    match fs::symlink_metadata(&path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return json!({ "status": "none" }),
+        Err(e) => return json!({ "status": "unread", "why": format!("cannot stat {}: {e}", path.display()) }),
+        Ok(meta) if meta.file_type().is_symlink() || !meta.is_file() => {
+            return json!({ "status": "unread", "why": format!("{} is not a regular file", path.display()) });
+        }
+        Ok(_) => {}
+    }
+    let max_bytes = ctx
+        .settings
+        .get("console.decisions_read_bytes")
+        .and_then(Value::as_u64)
+        .and_then(|n| usize::try_from(n).ok())
+        .filter(|&n| n >= 1024)
+        .unwrap_or(DEFAULT_MAX_BYTES);
+    let fmt_fault = |f: Fault| match f {
+        Fault::Read(why) => format!("cannot read {}: {why}", path.display()),
+        Fault::NotPrivate => format!("cannot read {}: not a private regular file", path.display()),
+        other => format!("cannot read {}: {other:?}", path.display()),
+    };
+    let mut ledger = match Ledger::open_bounded(path.clone(), Bounds::default(), Some(max_bytes)) {
+        Ok(l) => l,
+        Err(f) => return json!({ "status": "unread", "why": fmt_fault(f) }),
+    };
+    let tail = match ledger.read_bounded_jsonl(max_bytes) {
+        Ok(t) => t,
+        Err(f) => return json!({ "status": "unread", "why": fmt_fault(f) }),
+    };
+
+    let chat_settings = ChatSettings::new(&ctx.global_dir);
+    let mut owner_names: BTreeSet<String> = fleetd_chat::needs_act::owner_names(&chat_settings)
+        .into_iter()
+        .map(|n| n.trim().to_lowercase())
+        .filter(|n| !n.is_empty())
+        .collect();
+    owner_names.insert(OWNER.to_owned());
+
+    let mut folded: BTreeMap<String, (Option<usize>, Map<String, Value>)> = BTreeMap::new();
+    for (seq, maybe_row) in tail.rows.into_iter().enumerate() {
+        let Some(row) = maybe_row else {
+            return json!({ "status": "unread", "why": format!("{} contains a non-object JSON line", path.display()) });
+        };
+        let kind = row.get("kind");
+        if !(matches!(kind, None | Some(Value::Null)) || kind.and_then(Value::as_str) == Some("decision")) {
+            continue;
+        }
+        let Some(id) = row.get("id").and_then(Value::as_str).filter(|s| !s.is_empty()) else {
+            continue;
+        };
+        let has_verdict = row.get("verdict").is_some_and(Value::is_object);
+        let entry = folded.entry(id.to_owned()).or_insert_with(|| (None, Map::new()));
+        if has_verdict && entry.0.is_none() {
+            entry.0 = Some(seq);
+        }
+        entry.1 = row;
+    }
+
+    let mut newest: Option<(i64, u32, usize, Value)> = None;
+    for (card_id, (verdict_seq, row)) in folded {
+        if filed_by_owner(&row) {
+            continue;
+        }
+        let status = row.get("status").and_then(Value::as_str).unwrap_or("");
+        if !matches!(status, "decided" | "delivered") {
+            continue;
+        }
+        let Some(verdict) = row.get("verdict").and_then(Value::as_object) else {
+            continue;
+        };
+        let door_ok = verdict
+            .get("door")
+            .and_then(Value::as_str)
+            .is_some_and(|d| !d.trim().is_empty());
+        let by_ok = verdict
+            .get("by")
+            .and_then(Value::as_str)
+            .is_some_and(|b| owner_names.contains(&b.trim().to_lowercase()));
+        if !door_ok || !by_ok {
+            continue;
+        }
+        let Some(ts_str) = verdict.get("ts").and_then(Value::as_str) else {
+            continue;
+        };
+        let Some(ts) = UtcTimestamp::parse_rfc3339(ts_str).or_else(|| UtcTimestamp::parse_iso_utc(ts_str)) else {
+            continue;
+        };
+        let Some(auth) = verdict.get("authorize").and_then(Value::as_object) else {
+            continue;
+        };
+        if auth.get("kind").and_then(Value::as_str) != Some("settings")
+            || auth.get("key").and_then(Value::as_str) != Some(KEY)
+        {
+            continue;
+        }
+        let Some(action) = auth.get("action").and_then(Value::as_str) else {
+            continue;
+        };
+        let payload = match action {
+            "revert" => json!({ "status": "reverted", "card": card_id, "ts": ts_str }),
+            "set" => {
+                let Some(arr) = auth.get("value").and_then(Value::as_array) else {
+                    continue;
+                };
+                if !arr.iter().all(|v| v.as_str().is_some_and(|s| !s.trim().is_empty())) {
+                    continue;
+                }
+                let words: Vec<String> = arr.iter().filter_map(Value::as_str).map(str::to_owned).collect();
+                json!({ "status": "set", "card": card_id, "ts": ts_str, "words": words })
+            }
+            _ => continue,
+        };
+        let (secs, nanos) = ts.unix_parts();
+        let seq = verdict_seq.unwrap_or(0);
+        let key = (secs, nanos, seq);
+        if newest.as_ref().is_none_or(|(s, n, q, _)| key >= (*s, *n, *q)) {
+            newest = Some((secs, nanos, seq, payload));
+        }
+    }
+
+    newest.map_or_else(|| json!({ "status": "none" }), |(_, _, _, v)| v)
 }
 
 /// `public.known`: the setting's slugs and the public rows of the visibility file, and beside them its private rows. No file is a list with nothing on it;
@@ -1208,7 +1403,17 @@ fn read_public_known(ctx: &LiveFactContext, args: &Value) -> Result<Value, Strin
             },
         }
     }
-    Ok(json!({ "known": known, "private": private, "unknown": unknown, "unread": unread }))
+    let (outward_until, outward_expired) = read_outward_setting_until(ctx);
+    let outward_ruling = read_outward_ruling(ctx);
+    Ok(json!({
+        "known": known,
+        "private": private,
+        "unknown": unknown,
+        "unread": unread,
+        "outward_until": outward_until,
+        "outward_expired": outward_expired,
+        "outward_ruling": outward_ruling,
+    }))
 }
 
 const REGISTRY_CACHE_CAP: usize = 16;
@@ -1292,8 +1497,6 @@ fn read_shared_top(ctx: &LiveFactContext, args: &Value) -> Result<Value, String>
         return Ok(Value::Null);
     }
     let Some(top) = gd.parent().and_then(Path::to_str) else { return Ok(Value::Null); };
-    // gen3 r4_facts.rs shared_top: `judge.rail_profile` is a comma list (split, stripped, empties dropped), and the
-    // repository is shared only when its `fab "guard"` `profile` is one of those words; an empty list names none.
     let profile = fleetd_infra::fs::read_regular(&gd.join("config")).ok().and_then(|cfg| guard_profile(&String::from_utf8_lossy(&cfg)));
     if !profile.is_some_and(|p| rail.split(',').map(str::trim).any(|w| !w.is_empty() && w == p)) {
         return Ok(Value::Null);
@@ -1303,7 +1506,6 @@ fn read_shared_top(ctx: &LiveFactContext, args: &Value) -> Result<Value, String>
     Ok(if reg { Value::String(top_real) } else { Value::Null })
 }
 
-/// Read the profile with Gen3's `shared.top` INI parser, not Git's command-line config grammar.
 fn guard_profile(config: &str) -> Option<String> {
     Config::read(config)
         .ok()?
@@ -1311,7 +1513,6 @@ fn guard_profile(config: &str) -> Option<String> {
         .map(|value| value.trim().to_string())
 }
 
-// Ported verbatim from Gen3 fleetd-rulehost/src/r4_facts.rs at 53b388d0ad62.
 /// One `[section]` of a git/INI config, read the way `configparser.RawConfigParser` reads it in `_git.remote_slugs` and
 /// `shared_checkout._shared_top`. This is CPython's `_read_inner`/`_handle_continuation_line`/`_handle_option` ported,
 /// not an INI grammar guessed at: a real `git config` indents its FIRST option with a tab, and treating every indented
@@ -1496,7 +1697,7 @@ pub(crate) fn fab_nodes_path(ctx: &LiveFactContext) -> PathBuf {
     ctx.environ.get("FAB_NODES").filter(|s| !s.is_empty()).map(PathBuf::from).unwrap_or_else(|| ctx.fab_home().join("nodes.toml"))
 }
 
-const FAB_NODES_CACHE_CAP: usize = 8;
+const FAB_NODES_CACHE_CAP: usize = 64;
 const FAB_NODES_RACY_NS: i64 = 2_000_000_000;
 
 type FabNodesStamp = (u64, u64, u64, i64, i64);
@@ -1610,15 +1811,20 @@ pub(crate) fn cached_fab_nodes(ctx: &LiveFactContext) -> Result<Option<Arc<Parse
     };
     let (stamp, settled) = fab_nodes_stamp(&meta);
     if settled {
-        if let Ok(c) = fab_nodes_cache().lock() {
-            if let Some((_, cached_stamp, cached_settled, parsed)) = c.entries.get(&path) {
-                if *cached_stamp == stamp && *cached_settled {
-                    return Ok(Some(Arc::clone(parsed)));
+        if let Ok(mut c) = fab_nodes_cache().lock() {
+            let hit = c.entries.get(&path).and_then(|(_, cached_stamp, cached_settled, parsed)| {
+                (*cached_stamp == stamp && *cached_settled).then(|| Arc::clone(parsed))
+            });
+            if let Some(parsed) = hit {
+                c.tick = c.tick.wrapping_add(1);
+                let tick = c.tick;
+                if let Some(entry) = c.entries.get_mut(&path) {
+                    entry.0 = tick;
                 }
+                return Ok(Some(parsed));
             }
         }
     }
-    // fail-open-allow: nodes.toml follows symlinks as gen3 read_to_string does; non-NotFound errors surface as Err/deferral
     let text = match fs::read_to_string(&path) {
         Ok(t) => t,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
@@ -1666,7 +1872,7 @@ mod guard_profile_tests {
     use super::guard_profile;
 
     #[test]
-    fn profile_matches_gen3_section_parsing() {
+    fn profile_matches_prior_section_parsing() {
         let cases = [
             ("[fab \"guard\"]\n\tProfile = sample\n", Some("sample")),
             (
@@ -1929,6 +2135,54 @@ mod git_facts_security_tests {
                 obj.get(absent)
             );
         }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn read_git_stash_top_fails_closed_on_symlink_and_dangling_symlink() {
+        use std::os::unix::fs::symlink;
+        let dir = std::env::temp_dir().join(format!("failopen-w4-git-stash-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let logs = dir.join(".git/logs/refs");
+        fs::create_dir_all(&logs).unwrap();
+
+        let decoy = dir.join("decoy-stash");
+        fs::write(&decoy, "0000000 1111111 u <u@example.com> 1 +0000\tWIP on main: decoy\n").unwrap();
+        symlink(&decoy, logs.join("stash")).unwrap();
+        let got = read_git_stash_top(&json!(dir.to_str().unwrap())).unwrap();
+        assert_eq!(got["proven"], json!(false), "symlinked stash log must fail closed: {got}");
+        assert_eq!(got["subject"], json!(""));
+
+        fs::remove_file(logs.join("stash")).unwrap();
+        symlink(dir.join("absent-stash"), logs.join("stash")).unwrap();
+        let dangling = read_git_stash_top(&json!(dir.to_str().unwrap())).unwrap();
+        assert_eq!(
+            dangling["proven"],
+            json!(false),
+            "dangling symlink at stash log must fail closed instead of proving empty: {dangling}"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn git_common_dir_ignores_symlinked_commondir() {
+        use std::os::unix::fs::symlink;
+        let dir = std::env::temp_dir().join(format!("failopen-w4-git-commondir-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let gitdir = dir.join("wt-git");
+        let other = dir.join("other-common");
+        fs::create_dir_all(&gitdir).unwrap();
+        fs::create_dir_all(&other).unwrap();
+        let decoy = dir.join("decoy-commondir");
+        fs::write(&decoy, format!("{}\n", other.display())).unwrap();
+        symlink(&decoy, gitdir.join("commondir")).unwrap();
+
+        let got = git_common_dir(gitdir.to_str().unwrap());
+        assert_eq!(
+            got,
+            gitdir.to_str().unwrap(),
+            "git_common_dir must not follow symlinked commondir"
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -85,13 +85,10 @@ pub fn blobs(dir: &Path) -> io::Result<Vec<(PathBuf, String)>> {
     Ok(out)
 }
 
-/// The user manager's unit census: {unit: (load, active, sub)} (gen3 doctor.py `user_units`), or why it did not read.
 pub type Units = Result<BTreeMap<String, (String, String, String)>, String>;
 
-/// gen3 doctor.py LIVE_UNIT: the active states a unit counts as running in.
 pub const LIVE_UNIT: [&str; 3] = ["active", "activating", "reloading"];
 
-/// The exception class Python names an I/O error with, as gen3's doctor words an unread fact.
 pub fn io_class(e: &io::Error) -> &'static str {
     match e.kind() {
         io::ErrorKind::NotFound => "FileNotFoundError",
@@ -102,7 +99,6 @@ pub fn io_class(e: &io::Error) -> &'static str {
     }
 }
 
-/// gen3 doctor.py `user_units`: one `systemctl --user list-units --all --plain --no-legend --no-pager`, bounded at 20 s.
 pub fn user_units() -> Units {
     let argv = ["--user", "list-units", "--all", "--plain", "--no-legend", "--no-pager"];
     let mut cmd = std::process::Command::new("systemctl");

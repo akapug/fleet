@@ -1,7 +1,3 @@
-//! Duty 12 (`console_follow`) host helpers and receipt writer (`staging/console_walk.py`
-//! `track`/`receipt`/`write`, `fabd/consolefollow.py` host boundary): resolves the live release
-//! and its home repo, queries `fab nodes --json`, runs the walk job bounded by timeout, tracks
-//! open majors while preserving any `owner` review, and atomically writes the gate receipt.
 
 use fleetd_infra::child::{capped, QUIET_GIT};
 use fleetd_infra::fs::{open_no_follow, read_no_follow, replace_atomic, ReplaceError, ReplaceOptions};
@@ -31,9 +27,9 @@ fn release_roots(estate: &Path) -> Vec<PathBuf> {
         return Vec::new();
     };
     let mut roots = Vec::new();
-    if let Ok(gen5_releases) = std::fs::canonicalize(estate.join("gen5").join("releases")) {
-        if gen5_releases.is_dir() && gen5_releases.parent() == Some(estate_canon.join("gen5").as_path()) {
-            roots.push(gen5_releases);
+    if let Ok(current_releases) = std::fs::canonicalize(estate.join("runtime").join("releases")) {
+        if current_releases.is_dir() && current_releases.parent() == Some(estate_canon.join("runtime").as_path()) {
+            roots.push(current_releases);
         }
     }
     if let Ok(releases) = std::fs::canonicalize(estate.join("releases")) {
@@ -44,14 +40,12 @@ fn release_roots(estate: &Path) -> Vec<PathBuf> {
     roots
 }
 
-/// The canonical release directory `front` (else `current`, else `gen5/live`) selects directly
-/// under `<estate>/releases` or `<estate>/gen5/releases`, or `None`.
 pub fn live_release_dir(estate: &Path) -> Option<PathBuf> {
     let roots = release_roots(estate);
     if roots.is_empty() {
         return None;
     }
-    for name in ["front", "current", "gen5/live"] {
+    for name in ["front", "current", "runtime/live"] {
         let Ok(resolved) = std::fs::canonicalize(estate.join(name)) else { continue };
         if resolved.is_dir()
             && resolved.parent().is_some_and(|p| roots.iter().any(|r| r.as_path() == p))
@@ -63,8 +57,6 @@ pub fn live_release_dir(estate: &Path) -> Option<PathBuf> {
     None
 }
 
-/// The release `front` (else `current`, else `gen5/live`) selects directly under
-/// `<estate>/releases` or `<estate>/gen5/releases`, or `None`.
 pub fn live_release(estate: &Path) -> Option<String> {
     live_release_dir(estate)?
         .file_name()
@@ -95,7 +87,6 @@ fn release_dir(estate: &Path, live: &str) -> Option<PathBuf> {
     None
 }
 
-/// The `home_repo` recorded in `<estate>/{gen5/,}releases/<live>/artifact-manifest.json`, or `None`.
 pub fn home_repo(estate: &Path, live: &str) -> Option<String> {
     let dir = release_dir(estate, live)?;
     read_json_object(&dir.join("artifact-manifest.json"))?
@@ -105,10 +96,6 @@ pub fn home_repo(estate: &Path, live: &str) -> Option<String> {
         .map(str::to_string)
 }
 
-/// Canonical regular-file path to the hub's `fleetd` binary for `live`, preferring the live
-/// release tree (`<estate>/{gen5/,}releases/<live>/bin/fleetd`) and falling back to
-/// `std::env::current_exe()`. Canonicalizing ensures `fab test --input` receives a regular file,
-/// never a symlink (which `fabclient` refuses).
 pub fn live_fleetd_bin(estate: &Path, live: &str) -> Option<PathBuf> {
     if let Some(dir) = release_dir(estate, live) {
         if let Ok(canon) = std::fs::canonicalize(dir.join("bin").join("fleetd")) {
@@ -650,16 +637,15 @@ pub struct BrowserWalkOpts {
 
 impl Default for BrowserWalkOpts {
     fn default() -> Self {
-        Self { browser_build: None, widths: vec![1440, 1024, 390] }
+        Self { browser_build: None, widths: vec![360, 650, 800, 1024, 1440] }
     }
 }
 
-// split_words: a run of letters a line break cut in the middle. Range.getClientRects() gives one
-// rect per layout line box; a run whose rects carry more than one distinct top was split (meta
-// d456cbf7: walk text nodes, skip code/pre, range over each /\p{L}{2,}/gu run, count when its
-// client rects have more than one distinct top; Quota rendered "anthropic ended" broken across
-// lines with no width overflow, so width alone never saw it).
-const CDP_EVAL_JS: &str = "(() => { const sw = document.documentElement ? document.documentElement.scrollWidth : 0; const iw = window.innerWidth || 0; const body = document.body ? document.body.innerText.trim().length : 0; const styled = !!document.querySelector('style') && getComputedStyle(document.body).fontFamily.length > 0; let split = 0; const walker = document.createTreeWalker(document.body || document.documentElement, NodeFilter.SHOW_TEXT); let node; while ((node = walker.nextNode())) { const parent = node.parentElement; if (parent && (parent.closest('code') || parent.closest('pre'))) continue; const t = node.textContent || ''; if (!t.trim()) continue; const re = /\\p{L}{2,}/gu; let m; while ((m = re.exec(t))) { const r = document.createRange(); r.setStart(node, m.index); r.setEnd(node, re.lastIndex); const rects = r.getClientRects(); const tops = new Set(); for (const rc of rects) tops.add(Math.round(rc.top)); if (tops.size > 1) split += 1; } } return { scroll_width: sw, inner_width: iw, overflow: sw > iw + 1, body_len: body, styled, split_words: split }; })()";
+// split_words: a run of letters a line break cut in the middle.
+// scroll_clip: .scroll wrappers hiding horizontal overflow (scrollWidth > clientWidth + 2).
+// out_of_box: visible cells/cards extending outside the viewport (rect.right > innerWidth + 2).
+// overlaps: visible sibling grid/table cells overlapping by > 2px in both axes.
+const CDP_EVAL_JS: &str = "(() => { const sw = document.documentElement ? document.documentElement.scrollWidth : 0; const iw = window.innerWidth || 0; const body = document.body ? document.body.innerText.trim().length : 0; const styled = !!document.querySelector('style') && getComputedStyle(document.body).fontFamily.length > 0; let split = 0; const walker = document.createTreeWalker(document.body || document.documentElement, NodeFilter.SHOW_TEXT); let node; while ((node = walker.nextNode())) { const parent = node.parentElement; if (parent && (parent.closest('code') || parent.closest('pre'))) continue; const t = node.textContent || ''; if (!t.trim()) continue; const re = /\\p{L}{2,}/gu; let m; while ((m = re.exec(t))) { const r = document.createRange(); r.setStart(node, m.index); r.setEnd(node, re.lastIndex); const rects = r.getClientRects(); const tops = new Set(); for (const rc of rects) tops.add(Math.round(rc.top)); if (tops.size > 1) split += 1; } } let scroll_clip = 0; for (const el of document.querySelectorAll('.scroll')) { if (el.clientWidth > 0 && el.scrollWidth > el.clientWidth + 2) scroll_clip += 1; } let out_of_box = 0; for (const el of document.querySelectorAll('main .ag-list>details>summary>span, main .ag-list>details, main .node, main .tile, main td, main th')) { const r = el.getBoundingClientRect(); if (r.width > 0 && r.height > 0 && !el.closest('.scroll') && r.right > iw + 2) out_of_box += 1; } let overlaps = 0; for (const row of document.querySelectorAll('main .ag-list>details>summary, main .agh')) { const kids = [...row.children].map(c => c.getBoundingClientRect()).filter(r => r.width > 0 && r.height > 0); for (let i = 0; i < kids.length; i++) { for (let j = i + 1; j < kids.length; j++) { const a = kids[i], b = kids[j]; const ox = Math.min(a.right, b.right) - Math.max(a.left, b.left); const oy = Math.min(a.bottom, b.bottom) - Math.max(a.top, b.top); if (ox > 2 && oy > 2) overlaps += 1; } } } return { scroll_width: sw, inner_width: iw, overflow: sw > iw + 1, body_len: body, styled, split_words: split, scroll_clip, out_of_box, overlaps }; })()";
 const MAX_WS_FRAME: usize = 8 << 20;
 static CDP_PROFILE_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -759,7 +745,8 @@ fn parse_ws_port_from_line(line: &str) -> Option<u16> {
     digits.parse::<u16>().ok().filter(|&p| p > 0)
 }
 
-fn spawn_headless_chromium(bin: &Path) -> Result<(BrowserGuard, u16), String> {
+/// `extra`: more switches, as a test's own name for a host (`--host-resolver-rules`).
+fn spawn_headless_chromium(bin: &Path, extra: &[&str]) -> Result<(BrowserGuard, u16), String> {
     let seq = CDP_PROFILE_SEQ.fetch_add(1, Ordering::Relaxed);
     let profile_dir = std::env::temp_dir().join(format!("fleet-cdp-{}-{seq}", std::process::id()));
     std::fs::create_dir_all(&profile_dir).map_err(|e| format!("create cdp profile dir: {e}"))?;
@@ -773,6 +760,7 @@ fn spawn_headless_chromium(bin: &Path) -> Result<(BrowserGuard, u16), String> {
         "--no-first-run",
         "--remote-debugging-port=0",
     ])
+    .args(extra)
     .arg(format!("--user-data-dir={}", profile_dir.display()))
     .arg("about:blank")
     .stdin(Stdio::null())
@@ -800,7 +788,7 @@ fn spawn_headless_chromium(bin: &Path) -> Result<(BrowserGuard, u16), String> {
         let _ = tx.send(None);
     }
     let guard = BrowserGuard { child, profile_dir: profile_dir.clone() };
-    let deadline = Instant::now() + Duration::from_secs(15);
+    let deadline = Instant::now() + Duration::from_secs(30);
     let mut cdp_port = None;
     while Instant::now() < deadline {
         match rx.recv_timeout(Duration::from_millis(100)) {
@@ -821,7 +809,7 @@ fn spawn_headless_chromium(bin: &Path) -> Result<(BrowserGuard, u16), String> {
         }
     }
     let Some(port) = cdp_port else {
-        return Err(format!("headless browser {} did not open a DevTools port within 15s", bin.display()));
+        return Err(format!("headless browser {} did not open a DevTools port within 30s", bin.display()));
     };
     Ok((guard, port))
 }
@@ -838,10 +826,10 @@ impl CdpClient {
         if !is_safe_request_target(ws_path) {
             return Err(format!("invalid CDP websocket path: {ws_path:?}"));
         }
-        let mut stream = TcpStream::connect_timeout(&SocketAddr::from(([127, 0, 0, 1], port)), Duration::from_secs(5))
+        let mut stream = TcpStream::connect_timeout(&SocketAddr::from(([127, 0, 0, 1], port)), Duration::from_secs(10))
             .map_err(|e| format!("cdp connect 127.0.0.1:{port}: {e}"))?;
-        let _ = stream.set_read_timeout(Some(Duration::from_secs(15)));
-        let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(30)));
+        let _ = stream.set_write_timeout(Some(Duration::from_secs(15)));
         let req = format!(
             "GET {ws_path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n"
         );
@@ -855,7 +843,11 @@ impl CdpClient {
             if buf.len() > 16384 {
                 return Err("cdp handshake response headers too large".into());
             }
-            let n = stream.read(&mut chunk).map_err(|e| format!("cdp handshake read: {e}"))?;
+            let n = match stream.read(&mut chunk) {
+                Ok(n) => n,
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(format!("cdp handshake read: {e}")),
+            };
             if n == 0 {
                 return Err("cdp handshake closed before response".into());
             }
@@ -891,7 +883,8 @@ impl CdpClient {
         self.stream.write_all(&frame).map_err(|e| format!("cdp frame write: {e}"))
     }
 
-    fn read_exact_buf(&mut self, n: usize, deadline: Instant) -> Result<Vec<u8>, String> {
+    /// Buffer at least `n` bytes in `self.buf` without draining on timeout so partial frames never corrupt framing.
+    fn fill_buf_until(&mut self, n: usize, deadline: Instant) -> Result<(), String> {
         let mut tmp = [0u8; 4096];
         while self.buf.len() < n {
             let now = Instant::now();
@@ -911,35 +904,49 @@ impl CdpClient {
                 Err(e) => return Err(format!("cdp read: {e}")),
             }
         }
-        Ok(self.buf.drain(..n).collect())
+        Ok(())
     }
 
     fn recv_text(&mut self, deadline: Instant) -> Result<Option<String>, String> {
         let mut msg = Vec::new();
         loop {
-            let h = self.read_exact_buf(2, deadline)?;
-            let fin = (h[0] & 0x80) != 0;
-            let opcode = h[0] & 0x0f;
-            let masked = (h[1] & 0x80) != 0;
-            let mut len = (h[1] & 0x7f) as usize;
-            if len == 126 {
-                let ext = self.read_exact_buf(2, deadline)?;
-                len = u16::from_be_bytes([ext[0], ext[1]]) as usize;
-            } else if len == 127 {
-                let ext = self.read_exact_buf(8, deadline)?;
-                let v = u64::from_be_bytes([ext[0], ext[1], ext[2], ext[3], ext[4], ext[5], ext[6], ext[7]]);
-                len = usize::try_from(v).map_err(|_| "cdp frame length overflow".to_string())?;
-            }
+            self.fill_buf_until(2, deadline)?;
+            let fin = (self.buf[0] & 0x80) != 0;
+            let opcode = self.buf[0] & 0x0f;
+            let masked = (self.buf[1] & 0x80) != 0;
+            let len_code = self.buf[1] & 0x7f;
+            let mut off = 2usize;
+            let len = if len_code == 126 {
+                self.fill_buf_until(off + 2, deadline)?;
+                let l = u16::from_be_bytes([self.buf[off], self.buf[off + 1]]) as usize;
+                off += 2;
+                l
+            } else if len_code == 127 {
+                self.fill_buf_until(off + 8, deadline)?;
+                let v = u64::from_be_bytes([
+                    self.buf[off], self.buf[off + 1], self.buf[off + 2], self.buf[off + 3],
+                    self.buf[off + 4], self.buf[off + 5], self.buf[off + 6], self.buf[off + 7],
+                ]);
+                off += 8;
+                usize::try_from(v).map_err(|_| "cdp frame length overflow".to_string())?
+            } else {
+                len_code as usize
+            };
             if len > MAX_WS_FRAME || msg.len().saturating_add(len) > MAX_WS_FRAME {
                 return Err("cdp frame exceeded 8 MiB bound".into());
             }
             let mask = if masked {
-                let m = self.read_exact_buf(4, deadline)?;
-                Some([m[0], m[1], m[2], m[3]])
+                self.fill_buf_until(off + 4, deadline)?;
+                let m = [self.buf[off], self.buf[off + 1], self.buf[off + 2], self.buf[off + 3]];
+                off += 4;
+                Some(m)
             } else {
                 None
             };
-            let mut payload = self.read_exact_buf(len, deadline)?;
+            let total = off.checked_add(len).ok_or_else(|| "cdp frame length overflow".to_string())?;
+            self.fill_buf_until(total, deadline)?;
+            let mut payload = self.buf[off..total].to_vec();
+            self.buf.drain(..total);
             if let Some(m) = mask {
                 for (i, b) in payload.iter_mut().enumerate() {
                     *b ^= m[i & 3];
@@ -1049,6 +1056,7 @@ impl CdpPageState {
                 if rtype == "Document" {
                     if let Some(st) = params.and_then(|p| p.get("response")).and_then(|r| r.get("status")).and_then(Value::as_u64) {
                         self.status = st;
+                        self.loaded = false;
                     }
                 }
             }
@@ -1066,6 +1074,35 @@ impl CdpPageState {
             _ => {}
         }
     }
+}
+
+/// Open `url` and wait for its load event; what the page did on the way.
+fn open_page(cdp: &mut CdpClient, url: &str) -> Result<CdpPageState, String> {
+    let mut st = CdpPageState::default();
+    let nav = cdp.call("Page.navigate", json!({"url": url}), Duration::from_secs(30), &mut |ev| st.observe(ev));
+    match nav {
+        Ok(_) => {
+            // Any loadEventFired queued before Page.navigate committed belonged to a prior page.
+            st.loaded = false;
+        }
+        Err(_) if st.status != 0 && st.loaded => {
+            // A page that immediately redirects via location.replace can supersede Page.navigate's reply in Chromium
+            // while still delivering the new document's response and loadEventFired.
+            return Ok(st);
+        }
+        Err(e) => return Err(format!("{e} (Page.navigate {url})")),
+    }
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while !st.loaded && Instant::now() < deadline {
+        match cdp.recv_text(deadline) {
+            Ok(Some(text)) => {
+                if let Some(ev) = serde_json::from_str::<Value>(&text).ok().filter(|ev| ev.get("method").is_some()) { st.observe(&ev); }
+            }
+            Ok(None) => return Err(format!("cdp closed waiting for page load ({url})")),
+            Err(_) => break,
+        }
+    }
+    Ok(st)
 }
 
 fn cdp_walk_pages(
@@ -1102,23 +1139,7 @@ fn cdp_walk_pages(
         for page in pages {
             let url = format!("http://127.0.0.1:{console_port}{}", page.path);
             let started = Instant::now();
-            let mut st = CdpPageState::default();
-
-            cdp.call("Page.navigate", json!({"url": url}), Duration::from_secs(15), &mut |ev| st.observe(ev))?;
-            let load_deadline = Instant::now() + Duration::from_secs(15);
-            while !st.loaded && Instant::now() < load_deadline {
-                match cdp.recv_text(load_deadline) {
-                    Ok(Some(text)) => {
-                        if let Ok(ev) = serde_json::from_str::<Value>(&text) {
-                            if ev.get("method").is_some() {
-                                st.observe(&ev);
-                            }
-                        }
-                    }
-                    Ok(None) => return Err("cdp closed waiting for page load".into()),
-                    Err(_) => break,
-                }
-            }
+            let mut st = open_page(&mut cdp, &url)?;
             let eval_res = cdp.call(
                 "Runtime.evaluate",
                 json!({"expression": CDP_EVAL_JS, "returnByValue": true}),
@@ -1130,6 +1151,9 @@ fn cdp_walk_pages(
             let inner_width = metrics.and_then(|m| m.get("inner_width")).and_then(Value::as_u64).unwrap_or(u64::from(w));
             let overflow = metrics.and_then(|m| m.get("overflow")).and_then(Value::as_bool).unwrap_or(false);
             let split_words = metrics.and_then(|m| m.get("split_words")).and_then(Value::as_u64).unwrap_or(0);
+            let scroll_clip = metrics.and_then(|m| m.get("scroll_clip")).and_then(Value::as_u64).unwrap_or(0);
+            let out_of_box = metrics.and_then(|m| m.get("out_of_box")).and_then(Value::as_u64).unwrap_or(0);
+            let overlaps = metrics.and_then(|m| m.get("overlaps")).and_then(Value::as_u64).unwrap_or(0);
             let body_len = metrics.and_then(|m| m.get("body_len")).and_then(Value::as_u64).unwrap_or(0);
             let styled = metrics.and_then(|m| m.get("styled")).and_then(Value::as_bool).unwrap_or(false);
             let ms = started.elapsed().as_millis() as u64;
@@ -1162,12 +1186,21 @@ fn cdp_walk_pages(
                 browser_ok = false;
                 findings.push(json!({"rule": "browser-width-mismatch", "severity": "major", "page": page.path, "width": w, "inner_width": inner_width, "why": format!("{label} ({w}px) laid out at innerWidth {inner_width}, not the requested width")}));
             }
-            // A word split between letters is the same old fault the width guard missed (meta 021acad6:
-            // Quota rendered "anthropic" and "ended" broken across lines with no overflow). Red, not minor:
-            // a page a person can open must not break its words at any width.
             if split_words > 0 {
                 let sev = if w >= 768 { browser_ok = false; "major" } else { "minor" };
                 findings.push(json!({"rule": "browser-split-word", "severity": sev, "page": page.path, "width": w, "split_words": split_words, "why": format!("{label} ({w}px) {split_words} word(s) split across lines")}));
+            }
+            if scroll_clip > 0 {
+                browser_ok = false;
+                findings.push(json!({"rule": "browser-scroll-clip", "severity": "major", "page": page.path, "width": w, "scroll_clip": scroll_clip, "why": format!("{label} ({w}px) {scroll_clip} .scroll box(es) hide horizontal overflow")}));
+            }
+            if out_of_box > 0 {
+                browser_ok = false;
+                findings.push(json!({"rule": "browser-out-of-box", "severity": "major", "page": page.path, "width": w, "out_of_box": out_of_box, "why": format!("{label} ({w}px) {out_of_box} element(s) extend outside viewport")}));
+            }
+            if overlaps > 0 {
+                browser_ok = false;
+                findings.push(json!({"rule": "browser-overlap", "severity": "major", "page": page.path, "width": w, "overlaps": overlaps, "why": format!("{label} ({w}px) {overlaps} overlapping sibling cell(s)")}));
             }
             if console_errors > 0 {
                 findings.push(json!({"rule": "browser-console-error", "severity": "minor", "page": page.path, "width": w, "why": format!("{label} ({w}px) {console_errors} console error(s)")}));
@@ -1185,6 +1218,9 @@ fn cdp_walk_pages(
                 "body_len": body_len,
                 "overflow": overflow,
                 "split_words": split_words,
+                "scroll_clip": scroll_clip,
+                "out_of_box": out_of_box,
+                "overlaps": overlaps,
                 "scroll_width": scroll_width,
                 "inner_width": inner_width,
                 "page_errors": page_errors,
@@ -1222,6 +1258,9 @@ pub fn walk_local_with_browser(
                     if links.len() < 512 { links.entry(href).or_insert(page.path); }
                 }
             }
+            Ok((302 | 303, _)) => {
+                // Deliberate console redirect (e.g. /roster and /team redirecting to /seats).
+            }
             Ok((st, _)) => findings.push(json!({"rule": "http-status", "severity": "major", "page": page.path, "why": format!("GET {} returned HTTP {st}", page.path)})),
             Err(why) if idx == 0 => return Err(format!("console unreachable on 127.0.0.1:{port}: {why}")),
             Err(why) => findings.push(json!({"rule": "http-status", "severity": "major", "page": page.path, "why": why})),
@@ -1253,7 +1292,7 @@ pub fn walk_local_with_browser(
         let widths = if opts.widths.is_empty() { vec![1440, 1024, 390] } else { opts.widths.clone() };
         let (bin, engine) = find_browser_binary(opts.browser_build.as_deref())
             .ok_or_else(|| format!("no headless browser binary found for build {:?}", opts.browser_build))?;
-        let (_guard, cdp_port) = spawn_headless_chromium(&bin)?;
+        let (_guard, cdp_port) = spawn_headless_chromium(&bin, &[])?;
         let pages: Vec<&crate::registry::Page> = crate::registry::PAGES.iter().collect();
         Some(cdp_walk_pages(cdp_port, port, &widths, &engine, &pages, &mut findings)?)
     } else {
@@ -1276,6 +1315,9 @@ pub fn walk_local_with_browser(
     replace_atomic(&out_dir.join("walk.json"), text.as_bytes(), ReplaceOptions { mode: 0o644 }).map_err(|e| format!("write walk.json: {e}"))?;
     Ok(doc)
 }
+
+#[cfg(test)]
+mod browser_tests;
 
 #[cfg(test)]
 mod hardening_tests {
@@ -1314,54 +1356,51 @@ mod hardening_tests {
     }
 
     #[test]
-    fn gen5_front_chain_resolves_live_release_and_home_repo() {
-        let root = Scratch::new("gen5-front-chain");
+    fn current_front_chain_resolves_live_release_and_home_repo() {
+        let root = Scratch::new("current-front-chain");
         let estate = root.path().join("estate");
         let sha = "a".repeat(40);
-        let gen5_rel = estate.join("gen5/releases").join(&sha);
-        std::fs::create_dir_all(&gen5_rel).unwrap();
+        let current_rel = estate.join("runtime/releases").join(&sha);
+        std::fs::create_dir_all(&current_rel).unwrap();
         std::fs::write(
-            gen5_rel.join("artifact-manifest.json"),
-            json!({"home_repo": "/srv/gen5-repo"}).to_string(),
+            current_rel.join("artifact-manifest.json"),
+            json!({"home_repo": "/srv/current-repo"}).to_string(),
         )
         .unwrap();
-        symlink(format!("releases/{sha}"), estate.join("gen5/live")).unwrap();
-        symlink("gen5/live", estate.join("front")).unwrap();
+        symlink(format!("releases/{sha}"), estate.join("runtime/live")).unwrap();
+        symlink("runtime/live", estate.join("front")).unwrap();
 
-        // Works even when gen3 <estate>/releases does not exist at all.
         assert_eq!(live_release(&estate).as_deref(), Some(sha.as_str()));
         assert_eq!(
             live_release_dir(&estate),
-            Some(std::fs::canonicalize(&gen5_rel).unwrap())
+            Some(std::fs::canonicalize(&current_rel).unwrap())
         );
-        assert_eq!(home_repo(&estate, &sha).as_deref(), Some("/srv/gen5-repo"));
+        assert_eq!(home_repo(&estate, &sha).as_deref(), Some("/srv/current-repo"));
 
-        // Still prefers gen5 manifest when a legacy gen3 <estate>/releases directory also exists.
-        let gen3_rel = estate.join("releases").join(&sha);
-        std::fs::create_dir_all(&gen3_rel).unwrap();
+        let prior_rel = estate.join("releases").join(&sha);
+        std::fs::create_dir_all(&prior_rel).unwrap();
         std::fs::write(
-            gen3_rel.join("artifact-manifest.json"),
-            json!({"home_repo": "/srv/stale-gen3-repo"}).to_string(),
+            prior_rel.join("artifact-manifest.json"),
+            json!({"home_repo": "/srv/stale-prior-repo"}).to_string(),
         )
         .unwrap();
         assert_eq!(live_release(&estate).as_deref(), Some(sha.as_str()));
-        assert_eq!(home_repo(&estate, &sha).as_deref(), Some("/srv/gen5-repo"));
+        assert_eq!(home_repo(&estate, &sha).as_deref(), Some("/srv/current-repo"));
 
-        // Falls through to `current -> gen5/live` when `front` is absent, and to `gen5/live` when both are absent.
         std::fs::remove_file(estate.join("front")).unwrap();
-        symlink("gen5/live", estate.join("current")).unwrap();
+        symlink("runtime/live", estate.join("current")).unwrap();
         assert_eq!(live_release(&estate).as_deref(), Some(sha.as_str()));
         std::fs::remove_file(estate.join("current")).unwrap();
         assert_eq!(live_release(&estate).as_deref(), Some(sha.as_str()));
     }
 
     #[test]
-    fn gen5_live_release_and_home_repo_reject_symlink_escapes() {
-        let root = Scratch::new("gen5-escape");
+    fn current_live_release_and_home_repo_reject_symlink_escapes() {
+        let root = Scratch::new("current-escape");
         let estate = root.path().join("estate");
         let outside = root.path().join("outside");
         let outside_rel = outside.join("releases/secret-sha");
-        std::fs::create_dir_all(estate.join("gen5/releases")).unwrap();
+        std::fs::create_dir_all(estate.join("runtime/releases")).unwrap();
         std::fs::create_dir_all(&outside_rel).unwrap();
         std::fs::write(
             outside_rel.join("artifact-manifest.json"),
@@ -1369,29 +1408,26 @@ mod hardening_tests {
         )
         .unwrap();
 
-        // Escape inside gen5/releases/<name> -> outside
-        symlink(&outside_rel, estate.join("gen5/releases/escape-link")).unwrap();
-        symlink("releases/escape-link", estate.join("gen5/live")).unwrap();
-        symlink("gen5/live", estate.join("front")).unwrap();
-        assert_eq!(live_release(&estate), None, "gen5 symlink escape via front must be rejected");
-        assert_eq!(home_repo(&estate, "escape-link"), None, "gen5 symlink escape in home_repo must be rejected");
+        symlink(&outside_rel, estate.join("runtime/releases/escape-link")).unwrap();
+        symlink("releases/escape-link", estate.join("runtime/live")).unwrap();
+        symlink("runtime/live", estate.join("front")).unwrap();
+        assert_eq!(live_release(&estate), None, "current symlink escape via front must be rejected");
+        assert_eq!(home_repo(&estate, "escape-link"), None, "current symlink escape in home_repo must be rejected");
 
-        // Escape where gen5/live points directly to outside dir or to releases parent itself
-        std::fs::remove_file(estate.join("gen5/live")).unwrap();
-        symlink(&outside_rel, estate.join("gen5/live")).unwrap();
-        assert_eq!(live_release(&estate), None, "gen5/live pointing outside estate must be rejected");
+        std::fs::remove_file(estate.join("runtime/live")).unwrap();
+        symlink(&outside_rel, estate.join("runtime/live")).unwrap();
+        assert_eq!(live_release(&estate), None, "runtime/live pointing outside estate must be rejected");
 
-        std::fs::remove_file(estate.join("gen5/live")).unwrap();
-        symlink("releases", estate.join("gen5/live")).unwrap();
-        assert_eq!(live_release(&estate), None, "gen5/live pointing to releases parent dir must be rejected");
+        std::fs::remove_file(estate.join("runtime/live")).unwrap();
+        symlink("releases", estate.join("runtime/live")).unwrap();
+        assert_eq!(live_release(&estate), None, "runtime/live pointing to releases parent dir must be rejected");
 
-        // Escape where estate/gen5 itself is a symlink outside estate
         let estate2 = root.path().join("estate2");
         std::fs::create_dir_all(&estate2).unwrap();
-        symlink(&outside, estate2.join("gen5")).unwrap();
-        symlink("gen5/releases/secret-sha", estate2.join("front")).unwrap();
-        assert_eq!(live_release(&estate2), None, "symlinked estate/gen5 escaping estate must be rejected");
-        assert_eq!(home_repo(&estate2, "secret-sha"), None, "home_repo must reject symlinked estate/gen5");
+        symlink(&outside, estate2.join("runtime")).unwrap();
+        symlink("runtime/releases/secret-sha", estate2.join("front")).unwrap();
+        assert_eq!(live_release(&estate2), None, "symlinked estate/runtime escaping estate must be rejected");
+        assert_eq!(home_repo(&estate2, "secret-sha"), None, "home_repo must reject symlinked estate/runtime");
     }
 
     #[test]
@@ -1829,7 +1865,11 @@ mod hardening_tests {
             let mut hbuf = Vec::new();
             let mut ch = [0u8; 512];
             while !hbuf.windows(4).any(|w| w == b"\r\n\r\n") {
-                let n = s.read(&mut ch).unwrap();
+                let n = match s.read(&mut ch) {
+                    Ok(n) => n,
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(e) => panic!("read websocket upgrade headers: {e}"),
+                };
                 if n == 0 {
                     return;
                 }
@@ -1890,9 +1930,6 @@ mod hardening_tests {
                         send_ws(&mut s, &json!({"method": "Page.loadEventFired", "params": {"timestamp": 1.0}}));
                     }
                     "Runtime.evaluate" => {
-                        // Simulate clean desktop/phone, overflow AND split words at compact 1024px:
-                        // meta 021acad6 saw "anthropic"/"ended" broken across lines on Quota with no width
-                        // overflow, so the walk must count split words, not only width (32 at compact).
                         let sw = if cur_width == 1024 { 1071 } else { cur_width };
                         let split = if cur_width == 1024 { 32 } else { 0 };
                         send_ws(&mut s, &json!({
@@ -2192,16 +2229,6 @@ mod hardening_tests {
         server.join().unwrap();
     }
 
-    /// The split-word counter's real-browser tooth (meta d456cbf7). The batch-61 unit tooth above used a
-    /// fake CDP server that returned a fixed `split_words` whatever the script said, so it could see
-    /// neither of the two defects meta found (a stray brace -> SyntaxError, and a regex that measured the
-    /// whitespace gaps between words). This tooth runs the REAL `CDP_EVAL_JS` in a REAL headless
-    /// chromium against fixture pages: a long token in a narrow cell must split (red), plain words must
-    /// not (green). It also reads back `window.innerWidth` after asking for a width and ASSERTS width
-    /// asked == width got (meta 543508695916): a page WITHOUT a viewport meta tag is laid out at 980
-    /// with mobile:true, as on a real phone, so the fixtures carry the same meta line the console pages
-    /// do (render.rs), and a wrong width can never pass quietly. Skips by name (does not fail) when no
-    /// chromium binary is present, so nodes without one stay green.
     #[test]
     fn split_word_eval_runs_in_a_real_browser_red_on_a_narrow_cell_green_on_plain_words() {
         let Some((bin, _engine)) = find_browser_binary(None) else {
@@ -2239,7 +2266,7 @@ mod hardening_tests {
             }
         });
 
-        let (_guard, cdp_port) = spawn_headless_chromium(&bin).expect("spawn headless chromium");
+        let (_guard, cdp_port) = spawn_headless_chromium(&bin, &[]).expect("spawn headless chromium");
         let ws_path = cdp_page_ws_path(cdp_port).expect("cdp websocket path");
         let mut cdp = CdpClient::connect(cdp_port, &ws_path).expect("cdp connect");
         let mut noop = |_: &Value| {};
@@ -2255,22 +2282,7 @@ mod hardening_tests {
                 &mut noop,
             )?;
             let url = format!("http://127.0.0.1:{port}{path}");
-            let mut st = CdpPageState::default();
-            cdp.call("Page.navigate", json!({"url": url}), Duration::from_secs(15), &mut |ev| st.observe(ev))?;
-            let load_deadline = Instant::now() + Duration::from_secs(15);
-            while !st.loaded && Instant::now() < load_deadline {
-                match cdp.recv_text(load_deadline) {
-                    Ok(Some(text)) => {
-                        if let Ok(ev) = serde_json::from_str::<Value>(&text) {
-                            if ev.get("method").is_some() {
-                                st.observe(&ev);
-                            }
-                        }
-                    }
-                    Ok(None) => break,
-                    Err(_) => break,
-                }
-            }
+            let mut st = open_page(cdp, &url)?;
             let res = cdp.call(
                 "Runtime.evaluate",
                 json!({"expression": CDP_EVAL_JS, "returnByValue": true}),
@@ -2311,5 +2323,97 @@ mod hardening_tests {
 
         // The fixture server loops on incoming() for the life of the process; the test process reaps it.
         let _ = server;
+    }
+
+    #[test]
+    fn cdp_recv_text_preserves_framing_across_partial_frame_timeout() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        let (head_tx, head_rx) = mpsc::channel::<()>();
+        let server = std::thread::spawn(move || {
+            let (mut s, _) = listener.accept().unwrap();
+            let mut hbuf = Vec::new();
+            let mut ch = [0u8; 512];
+            while !hbuf.windows(4).any(|w| w == b"\r\n\r\n") {
+                let n = s.read(&mut ch).unwrap();
+                hbuf.extend_from_slice(&ch[..n]);
+            }
+            s.write_all(
+                b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n\r\n",
+            ).unwrap();
+            let body = br#"{"ok":true}"#;
+            // Send only the 2-byte WS header first, hold the payload until the client has timed out.
+            s.write_all(&[0x81u8, body.len() as u8]).unwrap();
+            s.flush().unwrap();
+            let _ = head_tx.send(());
+            let _ = release_rx.recv();
+            s.write_all(body).unwrap();
+            s.flush().unwrap();
+        });
+        let mut cdp = CdpClient::connect(port, "/devtools/page/T1").unwrap();
+        head_rx.recv().unwrap();
+        let err = cdp.recv_text(Instant::now() + Duration::from_millis(50)).unwrap_err();
+        assert!(err.contains("timed out"), "expected timeout while payload held, got {err}");
+        release_tx.send(()).unwrap();
+        let text = cdp.recv_text(Instant::now() + Duration::from_secs(5)).unwrap();
+        assert_eq!(text.as_deref(), Some(r#"{"ok":true}"#));
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn open_page_ignores_stale_load_event_from_prior_page() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            let (mut s, _) = listener.accept().unwrap();
+            let mut hbuf = Vec::new();
+            let mut ch = [0u8; 512];
+            while !hbuf.windows(4).any(|w| w == b"\r\n\r\n") {
+                let n = s.read(&mut ch).unwrap();
+                hbuf.extend_from_slice(&ch[..n]);
+            }
+            s.write_all(
+                b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n\r\n",
+            ).unwrap();
+            let send_ws = |stream: &mut TcpStream, msg: &Value| {
+                let bytes = serde_json::to_vec(msg).unwrap();
+                let mut frame = vec![0x81u8];
+                if bytes.len() < 126 {
+                    frame.push(bytes.len() as u8);
+                } else {
+                    frame.push(126);
+                    frame.extend_from_slice(&(bytes.len() as u16).to_be_bytes());
+                }
+                frame.extend_from_slice(&bytes);
+                stream.write_all(&frame).unwrap();
+            };
+            // Read the Page.navigate request frame.
+            let mut hdr = [0u8; 2];
+            s.read_exact(&mut hdr).unwrap();
+            let mut len = (hdr[1] & 0x7f) as usize;
+            if len == 126 {
+                let mut ext = [0u8; 2];
+                s.read_exact(&mut ext).unwrap();
+                len = u16::from_be_bytes(ext) as usize;
+            }
+            let mut mask = [0u8; 4];
+            s.read_exact(&mut mask).unwrap();
+            let mut payload = vec![0u8; len];
+            s.read_exact(&mut payload).unwrap();
+            for (i, b) in payload.iter_mut().enumerate() { *b ^= mask[i & 3]; }
+            let req: Value = serde_json::from_slice(&payload).unwrap();
+            let id = req["id"].as_u64().unwrap();
+            // Stale load event from a prior page arrives BEFORE Page.navigate commits; the new document's 200 and
+            // loadEventFired arrive after. open_page must wait for the new document rather than returning early with status 0.
+            send_ws(&mut s, &json!({"method": "Page.loadEventFired", "params": {"timestamp": 1.0}}));
+            send_ws(&mut s, &json!({"id": id, "result": {"frameId": "F1"}}));
+            send_ws(&mut s, &json!({"method": "Network.responseReceived", "params": {"type": "Document", "response": {"status": 200}}}));
+            send_ws(&mut s, &json!({"method": "Page.loadEventFired", "params": {"timestamp": 2.0}}));
+        });
+        let mut cdp = CdpClient::connect(port, "/devtools/page/T1").unwrap();
+        let st = open_page(&mut cdp, "http://127.0.0.1/chat/beta").unwrap();
+        assert_eq!((st.status, st.loaded, st.page_errors), (200, true, 0));
+        server.join().unwrap();
     }
 }

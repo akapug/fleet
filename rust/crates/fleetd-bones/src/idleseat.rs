@@ -1,41 +1,20 @@
 //! `idleseat` — a seat Listening with zero claimed rows, and whether it is free build capacity.
-//!
-//! gen3 `fleetd/bones/idleseat.py` (589 lines): the `seat.idle` fold (`init`/`apply`), `query` (the listing), the latch,
-//! the `idle-seat-wake` subscription and its remedy. This module ports the RULE the listing turns on — `_role_word`,
-//! `_build_slot`, `_not_a_build_slot` (`idleseat.py:108-124`) — and the query's four buckets, because that rule is what
-//! `blackbox/05-bones-timers/gen3-hotfix-ba4d0c0d6dcc-idle-seat-unrecorded-role.json` measures. The tick that produces
-//! rows and the wake remedy stay on their own ledger rows (`timer:kernel:tick:idle-seat`, `timer:kernel:remedy:idle-seat-wake`).
-//!
-//! THE CURE THIS CARRIES (gen3 `idleseat.py:113-124`, the 12-03 row): a LEAD ROUTES WORK; IT IS NOT A BUILD SLOT. The
-//! listing named a project's lead "Listening and empty, 0 unclaimed row(s)" while `seat where` said `role lead`, inviting
-//! another seat to hand the lead a build row. But the opposite mistake was worse: a seat with **no recorded role** was
-//! listed as "not counted" while the wake WOULD have taken it, so a reader trusted the list and left real capacity idle.
-//! An unrecorded role is not a known non-worker, so it IS build capacity — and the row still prints `UNKNOWN`, because a
-//! label is not a guess.
-//!
-//! A ROW IS ONLY A READING WHILE ITS READING KEEPS ARRIVING (gen3 `idleseat.py:130-146`): the fold holds the last
-//! `seat.idle` it heard, and nothing removes a row when the tick stops. Printed unbounded, a lapsed row is a claim about
-//! now that nobody measured — on 11-22 the listing named a seat "empty since 05:57Z" while `seat where` read `Working`
-//! in the same minute. The wake path already bounded this at `look_s * 3`; the query uses the same bar, carried on the
-//! row as `fresh_s`. A row with no `fresh_s` is reported as age-unknown, never as current.
 
 use serde_json::{Map, Value};
 
-/// The role a row prints: the recorded word, or `UNKNOWN` when it did not read. Never a guess (gen3 `_role_word`).
+/// The role a row prints: the recorded word, or `UNKNOWN` when it did not read.
 pub fn role_word(role: Option<&Value>) -> String {
     role.and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned)
         .unwrap_or_else(|| "UNKNOWN".to_owned())
 }
 
-/// A RECORDED role that is not `worker`: a lead, or any other declared role. An unrecorded role is NOT a known
-/// non-worker, so it is not excluded by this test (gen3 `_not_a_build_slot`).
+/// A RECORDED role that is not `worker`: a lead, or any other declared role.
 pub fn not_a_build_slot(role: Option<&Value>) -> bool {
     role.and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty())
         .is_some_and(|r| !r.eq_ignore_ascii_case("worker"))
 }
 
 /// Whether a seat with this role is free build capacity: anything the wake would wake, i.e. not a RECORDED non-worker.
-/// An unrecorded role IS a build slot, exactly as the wake takes it — while still printing `UNKNOWN` (gen3 `_build_slot`).
 pub fn build_slot(role: Option<&Value>) -> bool {
     !not_a_build_slot(role)
 }
@@ -43,19 +22,13 @@ pub fn build_slot(role: Option<&Value>) -> bool {
 /// One folded seat's idle reading.
 #[derive(Debug, Clone, PartialEq)]
 pub struct IdleRow {
-    /// The instant its empty stretch began (gen3 `since`).
     pub since: f64,
-    /// When the reading last arrived (gen3 `at`).
     pub at: f64,
-    /// The window the reading is good for, when the event carried one (gen3 `fresh_s`).
     pub fresh_s: Option<f64>,
-    /// The recorded role, as the fold carried it (gen3 `role`).
     pub role: Option<Value>,
-    /// The unclaimed rows it held (gen3 `rows`).
     pub rows: Vec<String>,
 }
 
-/// The query's answer: the line groups gen3 prints, in its own order.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Listing {
     /// `(seat, row)` Listening and empty and free build capacity.
@@ -68,8 +41,6 @@ pub struct Listing {
     pub unknown_age: Vec<(String, IdleRow)>,
 }
 
-/// The four buckets `now` puts each row in (gen3 `query`'s split, `idleseat.py:155-165`): a row with no `fresh_s`
-/// cannot be bounded and lands in `unknown_age`; a row inside its window is live; a row past it is stale.
 pub fn bucket(rows: &[(String, IdleRow)], now: f64) -> Listing {
     let mut out = Listing::default();
     for (seat, r) in rows {
@@ -88,10 +59,6 @@ pub fn bucket(rows: &[(String, IdleRow)], now: f64) -> Listing {
     out
 }
 
-/// The listing's lines, in gen3's own order and words (gen3 `query`, `idleseat.py:167-190`).
-///
-/// `stamp` renders an instant the way the caller's clock prints it (gen3 `clock_day_hm`), so this module needs no time
-/// formatting of its own and a tooth can pin the text.
 pub fn render(listing: &Listing, stamp: &dyn Fn(f64) -> String) -> Vec<String> {
     let mut out = Vec::new();
     let row = |seat: &str, r: &IdleRow| {
@@ -127,9 +94,6 @@ pub fn render(listing: &Listing, stamp: &dyn Fn(f64) -> String) -> Vec<String> {
     out
 }
 
-/// The `seat.idle` fold (gen3 `idleseat.py:59-88`): fold one event into the state map. A seat becomes idle at its
-/// event's `at`; a later idle event keeps the instant its stretch BEGAN, so a second look does not restart the clock;
-/// a non-idle event removes the row.
 pub fn apply(state: &mut Map<String, Value>, ev: &Value) {
     let Some(seat) = ev.get("seat").and_then(Value::as_str).filter(|s| !s.is_empty()) else { return };
     let idle = ev.get("idle").and_then(Value::as_bool).unwrap_or(true);

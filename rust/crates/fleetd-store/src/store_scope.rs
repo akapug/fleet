@@ -15,7 +15,6 @@ struct Registry {
     projects: Projects,
 }
 
-// A JSON Value would sort the keys. Gen3's last tie breaker is registry order.
 struct Projects(Vec<(String, ProjectRow)>);
 
 // Keep malformed records distinct, without allowing one bad record to abort
@@ -119,9 +118,22 @@ impl RegistryLens {
         self.read().map_or_else(|_| Vec::new(), |scopes| scopes.project_paths.clone())
     }
 
-    /// The project a cwd is in. Only a registered name leaves this seam; the
-    /// request names a directory, never a project. Empty cwd is unscoped, as in
-    /// Gen3 d19e14457094 fleetd/hooks/registry.py:78-79.
+    /// The registry as a first-match table, deduplicated: `(prefix, project)` in the exact winner order [`Self::project_for_cwd`] reads (`compile` already sorted by length, then rank, stable in registry order).
+    pub(crate) fn scope_table(&self) -> Vec<(String, String)> {
+        let Ok(scopes) = self.read() else {
+            return Vec::new();
+        };
+        let mut seen = HashSet::new();
+        let mut out = Vec::with_capacity(scopes.prefixes.len());
+        for (prefix, _rank, name) in &scopes.prefixes {
+            if seen.insert(prefix.clone()) {
+                out.push((prefix.clone(), name.clone()));
+            }
+        }
+        out
+    }
+
+    /// The project a cwd is in.
     pub(crate) fn project_for_cwd(&self, cwd: &str) -> Result<Option<String>, Refusal> {
         if cwd.is_empty() {
             return Ok(None);
@@ -144,20 +156,10 @@ impl RegistryLens {
 #[derive(Clone, Copy)]
 pub(crate) struct Unread(#[allow(dead_code)] pub(crate) &'static str);
 
-/// POLICY (gen5 DECISIONS 12-03 3:11am PT: readers never collapse, policy keeps
-/// Gen3's action). A read caller of Gen3's `project_for_cwd` fails open to no
-/// project: d19e14457094 fleetd/hooks/registry.py:17-20, 27-30 and 38 (an absent,
-/// unreadable or malformed registry reads as `{}`) and :95-98 (any trouble
-/// answers None), so fleetd/hooks/store/commands.py:317 resolves through the
-/// global lens. A resolve is a read and
-/// grants nothing, so the action stands; a write door that needs authority
-/// reads `RegistryLens::read` itself and refuses on `Unread`.
 fn unread_registry_claims_no_cwd(_why: Unread) -> Option<String> {
     None
 }
 
-/// Gen3 registry.py: own path beats an alternate prefix, which beats a derived
-/// `<prefix>-wt`; length wins first and registry order breaks exact ties.
 fn compile(document: Registry) -> Scopes {
     let mut scopes = Scopes::default();
     for (key, row) in document.projects.0 {
@@ -199,7 +201,6 @@ fn is_lower_alnum(b: u8) -> bool {
     b.is_ascii_lowercase() || b.is_ascii_digit()
 }
 
-// Pinned Gen3 load.py's artifact patterns, not a seat-name or model-name classifier.
 pub(crate) fn names_fleet_artifact(text: &str) -> bool {
     let low = text.to_lowercase();
     if low.starts_with("fleet-wt/") || low.contains("/fleet-wt/") {
@@ -222,7 +223,7 @@ pub(crate) fn names_fleet_artifact(text: &str) -> bool {
                 return true;
             }
         }
-        if ["arc/", "helm/"].into_iter().filter_map(|p| tail.strip_prefix(p)).any(|rest| {
+        if ["arc/", "fleet/"].into_iter().filter_map(|p| tail.strip_prefix(p)).any(|rest| {
             let end = rest.bytes().take_while(|&b| is_lower_alnum(b) || b == b'_').count();
             end > 0 && matches!(rest.as_bytes().get(end), Some(b'/' | b'.'))
         }) {
@@ -247,6 +248,10 @@ fn word_end(text: &str) -> bool {
 }
 fn starts_digit(text: &str) -> bool {
     text.as_bytes().first().is_some_and(u8::is_ascii_digit)
+}
+
+pub fn scope_table(state_root: &Path) -> Vec<(String, String)> {
+    RegistryLens::new(state_root).scope_table()
 }
 
 fn absolute_cwd(cwd: &str) -> Option<String> {

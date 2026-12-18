@@ -1,5 +1,4 @@
-//! The trash reap: the one place in the fleet where removal, not a move, is correct (`fleet gc` step `trash-reap`). Port
-//! of gen3 fleetd/gctrash.py.
+//! The trash reap: the one place in the fleet where removal, not a move, is correct (`fleet gc` step `trash-reap`).
 //!
 //! Every retired thing is moved under the trash root; this pass deletes what sat there past `trash.retention_days` (or,
 //! on the alarm path, oldest first past `trash.min_age_h` until free space clears the bar: the room the disk's own
@@ -23,6 +22,16 @@
 //! however old it has grown since. A manifest naming a fenced unit is refused whole, a manifest without entry identity
 //! (version 1) is refused, and an incomplete process census is UNKNOWN custody, so nothing is deleted. The apply's report
 //! and its own manifest carry the approved manifest's path and sha256, so a reviewer's AGREE names exactly what ran.
+//! A listed unit must also be unchanged inside, not only at its top: the dry pass reads the wall clock before it reads the
+//! trash (`read_at_ns` in its header), and the apply keeps any unit under which a node's ctime is later than that read
+//! (`unchanged_inside`), so an in-place edit deep in a tree, which leaves the top directory's identity alone, keeps it;
+//! removal reads each node again as it descends, before unlinking it (`delete_unchanged`). Only an absent read time is
+//! a legacy manifest; a present one that is not a positive integer refuses the manifest, and one in the future keeps.
+//! No pass deletes without a reviewer: a scheduled pass only lists, whatever trash.reap_apply reads.
+//!
+//! The per-pass cap is shared across the roots a pass runs: each root gets an even share of what is left, rounded up, and
+//! what a root does not use carries to the roots after it; each pass of several roots starts one root later than the one
+//! before it (`ROTATION_NAME`), so a cap smaller than the roots still reaches every root in turn.
 //!
 //! The manifest is JSON lines, in this order: the header; on a bound apply, one `skipped` entry row per listed unit that no
 //! longer qualifies, with its reason; one entry row per unit acted on (`would-delete` on a dry pass; `delete_intent`, then
@@ -34,7 +43,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsStr;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
-use std::os::unix::fs::MetadataExt;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 
 use fleetd_infra::fs::{DirStack, EntryStat, HeldDirectory};
@@ -59,10 +68,7 @@ impl std::fmt::Display for Why {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { match self { Why::Refused(s) | Why::Unknown(s) => f.write_str(s) } }
 }
 
-/// Top-level trash names another owner holds in custody: the release gc (door.gc_trash) moves each release it collects
-/// to <trash>/door-gc/<releases dir>/<name>.<ns>, and only its own custody check may empty it. A shipped rule, not a
-/// gc.protected_paths default, because a host override of that list replaces its default (task/13612: the 12-08 dry pass
-/// proposed door-gc wholesale by its directory mtime, 5.65 GB).
+/// Top-level trash names another owner holds in custody: the release gc (door.gc_trash) moves each release it collects to <trash>/door-gc/<releases dir>/<name>.<ns>, and only its own custody check may empty it.
 pub const RELEASE_OWNED: [&str; 1] = ["door-gc"];
 
 fn under(path: &str, base: &str) -> bool { path == base || path.starts_with(&format!("{}/", base.trim_end_matches('/'))) }
@@ -293,12 +299,26 @@ pub fn measure(path: &Path) -> Result<(u64, u64), Why> {
     measure_with_mount(path, |_, st| (st.dev(), st.mnt_id()))
 }
 
-fn measure_with_mount(path: &Path, mut mount_of: impl FnMut(&Path, &EntryStat) -> (u64, Option<u64>)) -> Result<(u64, u64), Why> {
+fn measure_with_mount(path: &Path, mount_of: impl FnMut(&Path, &EntryStat) -> (u64, Option<u64>)) -> Result<(u64, u64), Why> {
+    walk(path, mount_of).map(|w| (w.size, w.nodes))
+}
+
+/// What one descriptor walk of a unit read: its allocated bytes and nodes, and its newest ctime (ns; a node whose ctime
+/// cannot be read counts as newer than any bound) and the node that has it.
+struct Walk {
+    size: u64,
+    nodes: u64,
+    newest: i128,
+    newest_at: PathBuf,
+}
+
+fn walk(path: &Path, mut mount_of: impl FnMut(&Path, &EntryStat) -> (u64, Option<u64>)) -> Result<Walk, Why> {
     let read_err = |p: &Path, e: std::io::Error| Why::Unknown(format!("{} cannot be read ({})", p.display(), err_name(&e)));
     let (root_parent, unit_name, parent_path) = HeldDirectory::open_parent_of(path).map_err(|e| read_err(path, e))?;
     let parent_st = root_parent.stat().map_err(|e| read_err(&parent_path, e))?;
     // Seed from the holding directory, not the unit itself, so a unit that is a mount point hits the boundary.
     let (mut root_mount, mut size, mut nodes) = (Some(mount_of(&parent_path, &parent_st)), 0u64, 0u64);
+    let (mut newest, mut newest_at) = (i128::MIN, path.to_path_buf());
     let mut stack = DirStack::new(root_parent, MAX_OPEN_DIRS).map_err(|e| read_err(&parent_path, e))?;
     let mut pending = Some((unit_name, path.to_path_buf(), parent_path));
     loop {
@@ -319,6 +339,10 @@ fn measure_with_mount(path: &Path, mut mount_of: impl FnMut(&Path, &EntryStat) -
         }
         size = size.saturating_add(blocks_stat(&st));
         nodes = nodes.saturating_add(1);
+        let c = st.ctime_ns().unwrap_or(i128::MAX);
+        if c > newest {
+            (newest, newest_at) = (c, here.clone());
+        }
         if kind == "directory" {
             let list_err = |e: std::io::Error| Why::Unknown(format!("{} cannot be listed ({})", here.display(), err_name(&e)));
             let dir = (if from_root { stack.root_parent().open_dir_child(&name) } else { stack.open_child_dir(|d| d.open_dir_child(&name)) }).map_err(list_err)?;
@@ -333,7 +357,7 @@ fn measure_with_mount(path: &Path, mut mount_of: impl FnMut(&Path, &EntryStat) -
             stack.push(name, here, st, dir, children);
         }
     }
-    Ok((size, nodes))
+    Ok(Walk { size, nodes, newest, newest_at })
 }
 
 pub fn percent(total: u64, free: u64) -> Option<f64> {
@@ -345,7 +369,7 @@ type MountFn<'a> = &'a mut dyn FnMut(&Path, &EntryStat) -> (u64, Option<u64>);
 #[allow(clippy::too_many_arguments)]
 fn delete_tree_at(
     root_parent: HeldDirectory, unit_name: &OsStr, unit_display: &Path, mut root_mount: Option<(u64, Option<u64>)>,
-    expected_ident: Option<Ident>, root_anchor: Option<(u64, u64, Option<u64>)>, max_open: usize,
+    expected_ident: Option<Ident>, root_anchor: Option<(u64, u64, Option<u64>)>, max_open: usize, changed_after: Option<i128>,
     after_list: &mut dyn FnMut(&Path), mount_of: MountFn<'_>,
 ) -> Result<u64, Why> {
     let io_err = |op: &str, p: &Path, e: std::io::Error| Why::Unknown(format!("{} cannot be {op} ({})", p.display(), err_name(&e)));
@@ -372,6 +396,13 @@ fn delete_tree_at(
         let (here_dev, here_mnt) = mount_of(&here, &st);
         let dev = check_mount(&mut root_mount, &here, here_dev, here_mnt)?;
         if want_id.is_some_and(|w| identity_stat(&st) != w) { return Err(Why::Refused("it changed since the scan".into())); }
+        // A bound apply reads every node again as it descends, before that node or anything under it is unlinked: one
+        // changed after the dry pass's read (or whose ctime cannot be read) stops the unit there, and stays.
+        if let Some(bound) = changed_after {
+            if st.ctime_ns().is_none_or(|c| c > bound) {
+                return Err(Why::Refused(format!("{} changed after the dry pass read it", here.display())));
+            }
+        }
         freed = freed.saturating_add(blocks_stat(&st));
         match st.kind() {
             "symlink" | "regular file" | "fifo" | "socket" => {
@@ -405,11 +436,17 @@ pub fn fenced(unit: &Unit, fences: &[PathBuf]) -> Option<String> {
 
 /// Remove one scanned unit via strict `root_fd`-first no-follow descent and fd-pinned traversal. -> bytes freed.
 pub fn delete(unit: &Unit, root: &str, fences: &[PathBuf]) -> Result<u64, Why> {
-    delete_with_hooks(unit, root, fences, &mut |_| {}, &mut |_, st| (st.dev(), st.mnt_id()))
+    delete_unchanged(unit, root, fences, None)
+}
+
+/// `delete`, refusing at the first node (read on descent, before it is unlinked) whose ctime is later than
+/// `changed_after`, the read time of the dry pass a reviewer approved.
+pub fn delete_unchanged(unit: &Unit, root: &str, fences: &[PathBuf], changed_after: Option<i128>) -> Result<u64, Why> {
+    delete_with_hooks(unit, root, fences, changed_after, &mut |_| {}, &mut |_, st| (st.dev(), st.mnt_id()))
 }
 
 fn delete_with_hooks(
-    unit: &Unit, root: &str, fences: &[PathBuf],
+    unit: &Unit, root: &str, fences: &[PathBuf], changed_after: Option<i128>,
     after_list: &mut dyn FnMut(&Path), mount_of: MountFn<'_>,
 ) -> Result<u64, Why> {
     let (name, root_path, uid) = (&unit.name, Path::new(root), euid());
@@ -436,7 +473,34 @@ fn delete_with_hooks(
         Some(sub) => (sub, Some(root_dir), Some((root_st.dev, root_st.ino, root_st.mnt_id))),
         None => (root_dir, None, None),
     };
-    delete_tree_at(parent_dir, OsStr::new(name), &unit.path, Some((root_st.dev, root_st.mnt_id)), Some(unit.identity), anchor, MAX_OPEN_DIRS, after_list, mount_of)
+    delete_tree_at(parent_dir, OsStr::new(name), &unit.path, Some((root_st.dev, root_st.mnt_id)), Some(unit.identity), anchor, MAX_OPEN_DIRS, changed_after, after_list, mount_of)
+}
+
+/// How long a pass waits after reading the clock (`read_at_ns`) before it reads the trash: a filesystem may stamp a ctime
+/// with the kernel's coarse clock, at most one tick (10 ms) behind the wall clock, so a change after the read still carries
+/// a ctime later than `read_at_ns`.
+const READ_TICK: std::time::Duration = std::time::Duration::from_millis(20);
+
+fn wall_ns() -> i128 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos() as i128).unwrap_or(0)
+}
+
+
+/// A bound apply's proof, before anything is removed, that a listed unit is, inside as well as at its top, what its dry
+/// pass read: the descriptor walk that sizes a unit (`walk`: no link followed, every node on the unit's own mount) finds
+/// no node whose ctime is later than the pass's read, and that read is not in the future. Removal checks every node again
+/// on descent (`delete_unchanged`). A manifest whose header has no read time (written before it carried one) proves only
+/// its identity rows. Err is why the unit keeps.
+fn unchanged_inside(u: &Unit, a: &Approved) -> Result<(), String> {
+    let Some(read_ns) = a.read_at_ns else { return Ok(()) };
+    if read_ns > wall_ns() {
+        return Err("its dry pass's read time is in the future, so nothing proves it unchanged".into());
+    }
+    let got = walk(&u.path, |_, st| (st.dev(), st.mnt_id())).map_err(|e| e.to_string())?;
+    if got.newest > read_ns {
+        return Err(format!("{} changed after the dry pass read it", got.newest_at.display()));
+    }
+    Ok(())
 }
 
 /// One entry a reviewed dry manifest lists: its kind and full identity when the dry pass read it.
@@ -454,6 +518,9 @@ pub struct Approved {
     pub sha256: String,
     pub root: String,
     pub entries: BTreeMap<String, Listed>,
+    /// When its dry pass started reading (ns since the epoch, wall clock), from its header; None for a manifest written
+    /// before the header carried it.
+    pub read_at_ns: Option<i128>,
 }
 
 impl Approved {
@@ -489,11 +556,103 @@ pub fn load_manifest(path: &Path, expected_sha256: &str) -> Result<Approved, Ref
     parse_manifest(&path, &bytes, expected_sha256)
 }
 
+/// Only a whole dry pass can supply a subset. Use the header the row parser actually accepted.
+fn whole_pass(path: &Path, bytes: &[u8], sha256: &str) -> Result<(Approved, Value), Refusal> {
+    let (pass, header) = parse_document(path, bytes, sha256)?;
+    if header.get("subset_of").is_some() {
+        return Err(Refusal { code: "subset_refused", said: format!("{} is itself a subset; take one from the whole pass", path.display()) });
+    }
+    Ok((pass, header))
+}
+
+fn entry_lines(text: &str) -> impl Iterator<Item = (Value, &str)> {
+    text.lines().filter_map(|l| Some((serde_json::from_str::<Value>(l).ok()?, l)))
+        .filter(|(row, _)| row["kind"] == "entry" && row["verdict"] == "would-delete")
+}
+
+/// A subset binds only while the pass it was taken from still hashes to what its header says, is a finished pass over the
+/// same root, and holds every row of it word for word.
+fn in_source(path: &Path, bytes: &[u8], approved: &Approved, source: &str, sha256: &str) -> Result<(), Refusal> {
+    let refuse = |why: String| Refusal { code: "manifest_subset_refused", said: format!("the subset {}: {why}", path.display()) };
+    let (whole, _) = fleetd_infra::fs::read_no_follow(Path::new(source), MANIFEST_MAX_BYTES, false)
+        .map_err(|e| refuse(format!("the pass it was taken from, {source}, cannot be read ({})", err_name(&e))))?;
+    let (pass, _) = whole_pass(Path::new(source), &whole, sha256).map_err(|e| refuse(e.said))?;
+    if pass.root != approved.root {
+        return Err(refuse(format!("its root is {}, its pass's {}", approved.root, pass.root)));
+    }
+    if pass.read_at_ns != approved.read_at_ns {
+        return Err(refuse("subset read time differs from source pass".into()));
+    }
+    let (Ok(mine), Ok(theirs)) = (std::str::from_utf8(bytes), std::str::from_utf8(&whole)) else { return Err(refuse("not UTF-8".into())) };
+    let held: BTreeSet<&str> = entry_lines(theirs).map(|(_, l)| l).collect();
+    match entry_lines(mine).find(|(_, l)| !held.contains(l)) {
+        Some((row, _)) => Err(refuse(format!("its row of {} is not in {source} word for word", row["path"]))),
+        None => Ok(()),
+    }
+}
+
+/// What [`write_subset`] wrote.
+#[derive(Debug)]
+pub struct Subset { pub path: PathBuf, pub sha256: String, pub entries: usize, pub bytes: u64 }
+
+/// Some entries of a finished dry pass as a manifest of their own, so a reviewer agrees to part of a pass and no hand writes
+/// its header or its totals: `only` names the units, one path a line, as the pass's rows do. Each row is the pass's own,
+/// word for word; the header names the pass and its sha256, and an apply checks every row against it again (`load_manifest`).
+pub fn write_subset(settings: &Settings, global_dir: &Path, now: f64, source: &Path, sha256: &str, only: &str) -> Result<Subset, Refusal> {
+    let refuse = |said: String| Refusal { code: "subset_refused", said };
+    let source = abspath(&expand_user(&source.to_string_lossy()));
+    let (bytes, _) = fleetd_infra::fs::read_no_follow(&source, MANIFEST_MAX_BYTES, false)
+        .map_err(|e| refuse(format!("the manifest {} cannot be read ({})", source.display(), err_name(&e))))?;
+    let (pass, mut header) = whole_pass(&source, &bytes, sha256)?;
+    let mut wanted = BTreeSet::new();
+    // A space at either end is part of the file name. Strip line endings only.
+    for path in only.lines().filter(|l| !l.is_empty()) {
+        if !wanted.insert(path) { return Err(refuse(format!("{path} is named twice"))); }
+        if !pass.entries.contains_key(path) { return Err(refuse(format!("{path} is no entry of {}", source.display()))); }
+    }
+    if wanted.is_empty() { return Err(refuse("no entry is named".into())); }
+    let text = std::str::from_utf8(&bytes).map_err(|_| refuse("not UTF-8".into()))?;
+    let (mut size, mut picked) = (0u64, Vec::new());
+    for (row, line) in entry_lines(text).filter(|(row, _)| row["path"].as_str().is_some_and(|p| wanted.contains(p))) {
+        let bytes = row["bytes"].as_u64().ok_or_else(|| refuse(format!("the pass does not say the size of {}", row["path"])))?;
+        size = size.saturating_add(bytes);
+        picked.push(line);
+    }
+    let write = || -> std::io::Result<Subset> {
+        let path = manifest_path(settings, global_dir, now)?;
+        header["pass_name"] = json!(path.file_name().map(|n| n.to_string_lossy().into_owned()));
+        header["subset_of"] = json!(source.to_string_lossy());
+        header["source_sha256"] = json!(pass.sha256);
+        header["source_entries"] = json!(pass.entries.len());
+        header["subset_at"] = json!(now);
+        let mut out = Vec::new();
+        write_manifest_row(&mut out, header)?;
+        for line in picked { writeln!(out, "{line}")?; }
+        write_manifest_row(&mut out, json!({"kind": "totals", "dry": true, "would": wanted.len(), "would_bytes": size}))?;
+        let mut file = fleetd_infra::fs::open_no_follow(&path, OpenOptions::new().write(true).create_new(true).mode(0o600), false)?;
+        file.write_all(&out)?;
+        file.sync_data()?;
+        Ok(Subset { path, sha256: fleetd_infra::crypto::sha256_hex(&out), entries: wanted.len(), bytes: size })
+    };
+    write().map_err(|e| refuse(format!("the subset cannot be written ({})", err_name(&e))))
+}
+
 /// The approved set a dry manifest's bytes list, or why it binds nothing. First the bytes must hash to the reviewed
 /// `expected_sha256`; then they must be one finished dry pass of this version (a header, entry rows that each carry their
 /// identity, a totals row that counts them), over one root, naming no release-owned unit. Any row that fails refuses the
 /// whole manifest.
 pub fn parse_manifest(path: &Path, bytes: &[u8], expected_sha256: &str) -> Result<Approved, Refusal> {
+    let (approved, header) = parse_document(path, bytes, expected_sha256)?;
+    if let Some(source) = header.get("subset_of") {
+        let (Some(source), Some(sha)) = (source.as_str().filter(|s| !s.is_empty()), header["source_sha256"].as_str()) else {
+            return Err(Refusal { code: "manifest_subset_refused", said: "subset needs its source path and sha256".into() });
+        };
+        in_source(path, bytes, &approved, source, sha)?;
+    }
+    Ok(approved)
+}
+
+fn parse_document(path: &Path, bytes: &[u8], expected_sha256: &str) -> Result<(Approved, Value), Refusal> {
     let sha256 = fleetd_infra::crypto::sha256_hex(bytes);
     let want = expected_sha256.trim().to_ascii_lowercase();
     if want.len() != 64 || !want.bytes().all(|b| b.is_ascii_hexdigit()) {
@@ -506,7 +665,8 @@ pub fn parse_manifest(path: &Path, bytes: &[u8], expected_sha256: &str) -> Resul
     parse_rows(path, bytes, sha256).map_err(|said| Refusal { code: "manifest_refused", said })
 }
 
-fn parse_rows(path: &Path, bytes: &[u8], sha256: String) -> Result<Approved, String> {
+fn parse_rows(path: &Path, bytes: &[u8], sha256: String) -> Result<(Approved, Value), String> {
+    let mut header = Value::Null;
     let at = |n: usize, why: String| format!("the manifest {} line {n}: {why}", path.display());
     let text = std::str::from_utf8(bytes).map_err(|_| format!("the manifest {} is not UTF-8", path.display()))?;
     let (mut root, mut entries, mut totals): (Option<String>, BTreeMap<String, Listed>, Option<u64>) = (None, BTreeMap::new(), None);
@@ -539,6 +699,7 @@ fn parse_rows(path: &Path, bytes: &[u8], sha256: String) -> Result<Approved, Str
                     return Err(at(n, format!("its root {:?} is not a canonical absolute path", row["root"])));
                 }
                 root = Some(r.to_string());
+                header = row;
             }
             "entry" => {
                 let r = root.as_deref().unwrap_or_default();
@@ -585,10 +746,14 @@ fn parse_rows(path: &Path, bytes: &[u8], sha256: String) -> Result<Approved, Str
     if totals.is_none() {
         return Err(format!("the manifest {} has no totals row: its dry pass did not finish", path.display()));
     }
-    Ok(Approved { path: path.to_path_buf(), sha256, root, entries })
+    // Only an absent read time is a manifest from before the header carried one; a present one must be a positive integer.
+    let read_at_ns = header.get("read_at_ns")
+        .map(|v| v.as_i64().filter(|n| *n > 0).map(i128::from)
+            .ok_or_else(|| format!("the manifest {} carries an invalid read_at_ns ({v})", path.display())))
+        .transpose()?;
+    Ok((Approved { path: path.to_path_buf(), sha256, root, entries, read_at_ns }, header))
 }
 
-/// gen3 gctrash.human: GB, MB, kB, else bytes.
 pub fn human(size: u64) -> String {
     for (unit, step) in [("GB", 1u64 << 30), ("MB", 1 << 20), ("kB", 1 << 10)] {
         if size >= step {
@@ -629,7 +794,18 @@ fn write_manifest_row<W: Write>(w: &mut W, fields: Value) -> std::io::Result<()>
 
 impl Manifest {
     pub fn open(path: &Path) -> std::io::Result<Manifest> {
-        Ok(Manifest { file: OpenOptions::new().append(true).create(true).open(path)? })
+        let file = fleetd_infra::fs::open_no_follow(
+            path,
+            OpenOptions::new().append(true).create(true),
+            true,
+        )?;
+        if !file.metadata()?.is_file() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "manifest target must be a regular file",
+            ));
+        }
+        Ok(Manifest { file })
     }
 
     pub fn row(&mut self, fields: Value) -> std::io::Result<()> {
@@ -643,6 +819,22 @@ impl Manifest {
     }
 }
 
+/// The record, in [`manifest_dir`], of where the next pass of several roots starts sharing the cap.
+pub const ROTATION_NAME: &str = "root-rotation";
+
+/// The root index (of `n`) this pass starts at, and why the record for the next pass could not be advanced, if it could
+/// not. The record is read without following a link (an unreadable one starts at 0) and replaced atomically, 0600, by a
+/// rename that never writes through a link at its name.
+fn next_start(settings: &Settings, global_dir: &Path, n: usize) -> (usize, Option<String>) {
+    let dir = manifest_dir(settings, global_dir);
+    let path = dir.join(ROTATION_NAME);
+    let at = fleetd_infra::fs::read_no_follow(&path, 64, false).ok()
+        .and_then(|(raw, _)| String::from_utf8(raw).ok()).and_then(|s| s.trim().parse::<u64>().ok()).unwrap_or(0);
+    let saved = create_dir_0700(&dir).and_then(|_| crate::atomic_write_bytes(&path, format!("{}\n", at.wrapping_add(1)).as_bytes()));
+    let said = saved.err().map(|e| format!("trash-reap: the root rotation {} cannot be saved ({}); the next pass starts at the same root", path.display(), err_name(&e)));
+    ((at % n as u64) as usize, said)
+}
+
 /// The per-mount trashes registered under the configured root, each passing the root's own refusals.
 fn mount_roots(settings: &Settings, root: &str, table: &[(String, String)]) -> Vec<String> {
     let (mount_dir, _) = mount_settings(settings);
@@ -654,7 +846,6 @@ fn mount_roots(settings: &Settings, root: &str, table: &[(String, String)]) -> V
     }).collect()
 }
 
-/// What the step's verdicts read, cheaply (gen3 witness): the root's top-level names and stamps and the alarm bar's side.
 pub fn witness(settings: &Settings) -> Value {
     let root = match root_of(settings) {
         Ok((_, root)) => root,
@@ -689,8 +880,6 @@ pub fn witness(settings: &Settings) -> Value {
     Value::Array(parts)
 }
 
-/// One reap pass's report (gen3 gctrash.run's dict). `manifest`, `mode`, `totals` and `refused` are the first root's;
-/// `roots` holds every root's own and `roots_totals` their sum, so `would`/`acts` count what `roots_totals` says.
 #[derive(Debug, Default)]
 pub struct Report {
     pub lines: Vec<String>,
@@ -741,11 +930,7 @@ pub fn resolve(settings: &Settings, opts: &Opts) -> Result<Vec<PathBuf>, String>
     Ok(select(settings, &Opts { roots: named, ..opts.clone() })?.into_iter().map(|(_, r)| PathBuf::from(r)).collect())
 }
 
-/// (configured path, realpath) of every root this pass runs, in order: the configured root, then each registered
-/// per-mount trash; with `opts.roots` named, only those. Each name must EQUAL a root's realpath as it stands now: a name
-/// is never re-resolved here (`resolve` does that once, before admission), so a root that has since become a link, even
-/// to another registered root, has dropped out of the set and refuses the pass (codex d735263f). A refused configured
-/// root, or a named root that is not in the set, refuses the pass.
+/// (configured path, realpath) of every root this pass runs, in order: the configured root, then each registered per-mount trash; with `opts.roots` named, only those.
 pub fn select(settings: &Settings, opts: &Opts) -> Result<Vec<(PathBuf, String)>, String> {
     let (configured, root) = root_of(settings)?;
     let table = opts.mounts.clone().unwrap_or_else(|| mounts().unwrap_or_default());
@@ -807,14 +992,45 @@ fn run_with_proc(settings: &Settings, apply: bool, now: f64, global_dir: &Path, 
                                a.path.display(), a.sha256, a.entries.len(), entries(a.entries.len()), a.root));
     }
     let mut sum: Map<String, Value> = SUMMED.iter().map(|k| (k.to_string(), json!(0))).collect();
-    for (i, (configured, root)) in chosen.iter().enumerate() {
-        let left = cap.saturating_sub(rep.acts.len() + rep.would.len());
+    // The clock is read before any root is, and the trash only after one tick of it has passed (READ_TICK): a later
+    // change inside a unit then carries a ctime after `read_at_ns`, which a bound apply reads (`unchanged_inside`).
+    let read_at_ns = wall_ns();
+    std::thread::sleep(READ_TICK);
+    // The cap is shared in a rotated order: each pass of several roots starts one root later than the pass before it
+    // (`ROTATION_NAME`), each root taking an even share of what is left, rounded up, and what one does not use carrying to
+    // the roots after it, so a cap smaller than the roots never leaves the same ones unread pass after pass. The
+    // configured root always runs (its fields lead the report), with a share of 0 once the cap is spent.
+    let n = chosen.len();
+    let start = if n > 1 {
+        let (start, said) = next_start(settings, global_dir, n);
+        if let Some(said) = said {
+            rep.errors += 1;
+            rep.lines.push(said);
+        }
+        start
+    } else {
+        0
+    };
+    let mut done: Vec<Option<Report>> = (0..n).map(|_| None).collect();
+    let mut used = 0usize;
+    for k in 0..n {
+        let i = (start + k) % n;
+        let (configured, root) = &chosen[i];
+        let left = cap.saturating_sub(used);
         if i > 0 && left == 0 {
+            continue;
+        }
+        let share = left.div_ceil(n - k);
+        let got = run_root(settings, apply, now, configured, root, share, global_dir, opts.early, opts.audit, opts.fill_state.as_deref(), &mut census, approved, proc_root, &chosen_roots, read_at_ns);
+        used += got.acts.len() + got.would.len();
+        done[i] = Some(got);
+    }
+    for (i, ((configured, root), got)) in chosen.iter().zip(done).enumerate() {
+        let Some(got) = got else {
             rep.lines.push(format!("trash-reap: the per-pass cap is spent; per-mount trash {root} waits for the next pass"));
             rep.roots.push(json!({"root": root, "skipped": "the per-pass cap is spent"}));
             continue;
-        }
-        let got = run_root(settings, apply, now, configured, root, left, global_dir, opts.early, opts.audit, opts.fill_state.as_deref(), &mut census, approved, proc_root, &chosen_roots);
+        };
         let name = |r: String| if *root == primary { r } else { format!("{root}/{r}") };
         rep.lines.extend(got.lines);
         rep.acts.extend(got.acts.into_iter().map(|(v, r)| (v, name(r))));
@@ -832,8 +1048,6 @@ fn run_with_proc(settings: &Settings, apply: bool, now: f64, global_dir: &Path, 
         if i == 0 {
             (rep.manifest, rep.mode, rep.totals, rep.refused) = (got.manifest, got.mode, got.totals, got.refused);
         } else if rep.refused.is_none() {
-            // A root past the first that is refused still refuses the pass, so `fleet gc --root A --root B` with B
-            // unreadable exits 1, never 0 on A's success (neon 2b0bfc3b).
             rep.refused = got.refused;
         }
     }
@@ -864,16 +1078,19 @@ fn record_row(manifest: &mut Option<Manifest>, rep: &mut Report, row: Value, dur
 }
 
 /// Persist durable pre-delete intent (`delete_intent` + `sync_data`) before calling `delete()`; returns `None` on manifest failure.
-fn apply_unit(manifest: &mut Option<Manifest>, rep: &mut Report, u: &Unit, root: &str, fences: &[PathBuf], size: u64, nodes: u64) -> Option<Result<u64, Why>> {
+/// `measured` is the unit's (allocated bytes, nodes), as `measure` reads them.
+fn apply_unit(manifest: &mut Option<Manifest>, rep: &mut Report, u: &Unit, root: &str, fences: &[PathBuf], measured: (u64, u64), changed_after: Option<i128>) -> Option<Result<u64, Why>> {
+    let (size, nodes) = measured;
     let intent = json!({"kind": "entry", "verdict": "delete_intent", "path": u.rel, "abs": u.path.to_string_lossy(), "entry_kind": u.kind,
         "identity": ident_json(&u.identity), "bytes": size, "nodes": nodes, "age_s": u.age, "age_basis": u.basis});
     if !record_row(manifest, rep, intent, true, false, "stopping pass before delete") { return None; }
-    Some(delete(u, root, fences))
+    Some(delete_unchanged(u, root, fences, changed_after))
 }
 
 #[allow(clippy::too_many_arguments)]
 fn run_root(settings: &Settings, apply: bool, now: f64, configured: &Path, root: &str, cap: usize, global_dir: &Path,
-            early: bool, audit: bool, fill_state: Option<&Path>, census: &mut Option<Result<Census, String>>, approved: Option<&Approved>, proc_root: &Path, census_roots: &[String]) -> Report {
+            early: bool, audit: bool, fill_state: Option<&Path>, census: &mut Option<Result<Census, String>>, approved: Option<&Approved>, proc_root: &Path, census_roots: &[String],
+            read_at_ns: i128) -> Report {
     let mut rep = Report::default();
     let retention = settings.number("trash.retention_days") * DAY;
     let floor = settings.number("trash.min_age_h") * HOUR;
@@ -1012,6 +1229,7 @@ fn run_root(settings: &Settings, apply: bool, now: f64, configured: &Path, root:
         let mut m = Manifest::open(&path)?;
         let mut header = json!({"kind": "header", "at": now, "pass_name": path.file_name().map(|n| n.to_string_lossy().into_owned()),
                      "dry": !apply, "mode": mode, "root": root, "configured": configured.to_string_lossy(), "free_pct": free_pct,
+                     "read_at_ns": read_at_ns as i64,
                      "need_free": need, "fill": fill.as_ref().map(|f| f.json(runway_h)),
                      "settings": {"retention_days": retention / DAY, "min_age_h": floor / HOUR, "alarm_free_pct": bar, "fill_runway_h": runway_h,
                                   "per_pass": cap, "root": configured.to_string_lossy()}});
@@ -1090,6 +1308,11 @@ fn run_root(settings: &Settings, apply: bool, now: f64, configured: &Path, root:
             rep.lines.push(format!("  KEPT {} ({}): a process holds something inside it", u.rel, age_text(u)));
             continue;
         }
+        if let Some(Err(why)) = approved.map(|a| unchanged_inside(u, a)) {
+            rep.lines.push(format!("  KEPT {} ({}): {why}", u.rel, age_text(u)));
+            keeps.push(Keep { rel: u.rel.clone(), reason: why });
+            continue;
+        }
         if alarm && cleared(projected) {
             stopped = Some("free space is at or over the bar");
             let left = n_past - deleted - would;
@@ -1110,7 +1333,7 @@ fn run_root(settings: &Settings, apply: bool, now: f64, configured: &Path, root:
                          "age_s": u.age, "age_basis": u.basis}), false, true, "manifest incomplete");
             continue;
         }
-        let Some(del_res) = apply_unit(&mut manifest, &mut rep, u, root, &fences, size, nodes) else {
+        let Some(del_res) = apply_unit(&mut manifest, &mut rep, u, root, &fences, (size, nodes), approved.and_then(|a| a.read_at_ns)) else {
             stopped = Some("the manifest cannot be written");
             break;
         };
@@ -1196,18 +1419,18 @@ mod tests {
             .map_err(|e| Why::Unknown(format!("{} cannot be read ({})", path.display(), err_name(&e))))?;
         let root_mnt = root_parent.stat().ok().and_then(|s| s.mnt_id());
         let root_mount = root_dev.map(|d| (d, root_mnt));
-        delete_tree_at(root_parent, &unit_name, path, root_mount, None, None, max_open, after_list, &mut |_, st| (st.dev(), st.mnt_id()))
+        delete_tree_at(root_parent, &unit_name, path, root_mount, None, None, max_open, None, after_list, &mut |_, st| (st.dev(), st.mnt_id()))
     }
 
     fn delete_with_hook(unit: &Unit, root: &str, fences: &[PathBuf], after_list: &mut dyn FnMut(&Path)) -> Result<u64, Why> {
-        delete_with_hooks(unit, root, fences, after_list, &mut |_, st| (st.dev(), st.mnt_id()))
+        delete_with_hooks(unit, root, fences, None, after_list, &mut |_, st| (st.dev(), st.mnt_id()))
     }
 
     struct TmpDir(PathBuf);
 
     impl TmpDir {
         fn new(tag: &str) -> Self {
-            let p = std::env::temp_dir().join(format!("gen5-gctrash-hardening-{tag}-{}", std::process::id()));
+            let p = std::env::temp_dir().join(format!("current-gctrash-hardening-{tag}-{}", std::process::id()));
             let _ = fs::remove_dir_all(&p);
             fs::create_dir_all(&p).unwrap();
             Self(fs::canonicalize(&p).unwrap())
@@ -1425,7 +1648,6 @@ mod tests {
 
     #[test]
     fn red_green_manifest_rows_each_keep_with_its_reason() {
-        // meta 9d420bc5: a dry pass said "kept: 7" and its manifest carried no row naming a kept entry or why.
         let tmp = TmpDir::new("kept-rows");
         let trash = tmp.0.join("trash");
         // A stray sibling makes gcloop a mixed container, whose stamps age from no earlier than its ctime (the wall clock now):
@@ -1848,7 +2070,7 @@ mod tests {
     #[test]
     fn red_green_codex_f2_delete_refuses_mount_boundary_and_missing_mnt_id() {
         // Optional child entrypoint when spawned inside `unshare -Ur -m` with a live kernel bind mount.
-        if let Ok(bind_trash) = std::env::var("GEN5_GCTRASH_BIND_TRASH") {
+        if let Ok(bind_trash) = std::env::var("CURRENT_GCTRASH_BIND_TRASH") {
             let trash = PathBuf::from(&bind_trash);
             let (units, _) = scan(&trash).unwrap();
             let u = units.iter().find(|x| x.rel == "20250101T000000Z").expect("bound trash unit");
@@ -1874,6 +2096,7 @@ mod tests {
             None,
             None,
             MAX_OPEN_DIRS,
+            None,
             &mut |_| {},
             &mut |_, st| (st.dev(), st.mnt_id()),
         );
@@ -1905,6 +2128,7 @@ mod tests {
                 None,
                 None,
                 MAX_OPEN_DIRS,
+                None,
                 &mut |_| {},
                 &mut |_, st| (st.dev(), st.mnt_id()),
             );
@@ -1926,7 +2150,7 @@ mod tests {
             let u = units.iter().find(|x| x.rel == "20250101T000000Z").unwrap().clone();
             let bind_sub_t = bind_sub.clone();
             let proc_mnt = proc_st.mnt_id();
-            let res_int = delete_with_hooks(&u, trash_int.to_str().unwrap(), &[], &mut |_| {}, &mut |p, st| {
+            let res_int = delete_with_hooks(&u, trash_int.to_str().unwrap(), &[], None, &mut |_| {}, &mut |p, st| {
                 if p == bind_sub_t { (st.dev(), proc_mnt) } else { (st.dev(), st.mnt_id()) }
             });
             assert!(res_int.is_err(), "delete() must refuse interior same-dev bind mount: {res_int:?}");
@@ -1936,7 +2160,7 @@ mod tests {
                 "delete() must never unlink inside an interior bind mount"
             );
             let bind_sub_n = bind_sub.clone();
-            let res_int_none = delete_with_hooks(&u, trash_int.to_str().unwrap(), &[], &mut |_| {}, &mut |p, st| {
+            let res_int_none = delete_with_hooks(&u, trash_int.to_str().unwrap(), &[], None, &mut |_| {}, &mut |p, st| {
                 if p == bind_sub_n { (st.dev(), None) } else { (st.dev(), st.mnt_id()) }
             });
             assert!(res_int_none.is_err(), "delete() must fail closed on interior missing mnt_id: {res_int_none:?}");
@@ -1961,7 +2185,7 @@ mod tests {
                     .arg(&ns_src)
                     .arg(&ns_dst)
                     .arg(&exe)
-                    .env("GEN5_GCTRASH_BIND_TRASH", &ns_trash)
+                    .env("CURRENT_GCTRASH_BIND_TRASH", &ns_trash)
                     .output()
                     .unwrap();
                 assert!(
@@ -2089,7 +2313,7 @@ mod tests {
             let devnull = OpenOptions::new().write(true).open("/dev/null").unwrap();
             let mut m_null = Some(Manifest { file: devnull });
             let mut rep_null = Report::default();
-            let res_null = apply_unit(&mut m_null, &mut rep_null, &u_sync, trash_sync.to_str().unwrap(), &[], 4096, 2);
+            let res_null = apply_unit(&mut m_null, &mut rep_null, &u_sync, trash_sync.to_str().unwrap(), &[], (4096, 2), None);
             assert!(res_null.is_none(), "sync_data failure on /dev/null must abort BEFORE delete()");
             assert!(rep_null.errors > 0 && m_null.is_none(), "failed durable intent must record error and close manifest");
             assert_eq!(
@@ -2103,11 +2327,45 @@ mod tests {
         fs::write(&ro_path, b"").unwrap();
         let mut m_ro = Some(Manifest { file: fs::File::open(&ro_path).unwrap() });
         let mut rep_ro = Report::default();
-        assert!(apply_unit(&mut m_ro, &mut rep_ro, &u_sync, trash_sync.to_str().unwrap(), &[], 4096, 2).is_none());
+        assert!(apply_unit(&mut m_ro, &mut rep_ro, &u_sync, trash_sync.to_str().unwrap(), &[], (4096, 2), None).is_none());
         assert!(rep_ro.errors > 0 && sync_unit.join("precious.bin").exists());
         let mut m_none: Option<Manifest> = None;
         let mut rep_none = Report::default();
-        assert!(apply_unit(&mut m_none, &mut rep_none, &u_sync, trash_sync.to_str().unwrap(), &[], 4096, 2).is_none());
+        assert!(apply_unit(&mut m_none, &mut rep_none, &u_sync, trash_sync.to_str().unwrap(), &[], (4096, 2), None).is_none());
         assert!(rep_none.errors > 0 && sync_unit.join("precious.bin").exists());
+    }
+
+    #[test]
+    fn a_child_changed_after_its_directory_is_listed_survives_a_bound_delete() {
+        let tmp = TmpDir::new("ctime-descent");
+        let trash = tmp.0.join("trash");
+        for stamp in ["20250101T000000Z", "20250102T000000Z"] {
+            fs::create_dir_all(trash.join(stamp).join("sub")).unwrap();
+            fs::write(trash.join(stamp).join("a.txt"), b"a").unwrap();
+            fs::write(trash.join(stamp).join("sub/b.txt"), b"b").unwrap();
+        }
+        // The bound is the newest ctime the two units carry as built, read from their own nodes rather than the clock.
+        let bound = ["20250101T000000Z", "20250102T000000Z"].iter()
+            .map(|s| walk(&trash.join(s), |_, st| (st.dev(), st.mnt_id())).unwrap().newest).max().unwrap();
+        let ctime_ns = |p: &Path| {
+            let m = fs::symlink_metadata(p).unwrap();
+            std::os::unix::fs::MetadataExt::ctime(&m) as i128 * 1_000_000_000 + std::os::unix::fs::MetadataExt::ctime_nsec(&m) as i128
+        };
+        let (units, _) = scan(&trash).unwrap();
+        let unit = |rel: &str| units.iter().find(|x| x.rel == rel).unwrap().clone();
+        let changed = trash.join("20250101T000000Z/sub/b.txt");
+        let (target, sub) = (changed.clone(), trash.join("20250101T000000Z/sub"));
+        let res = delete_with_hooks(&unit("20250101T000000Z"), trash.to_str().unwrap(), &[], Some(bound), &mut |p| {
+            if p == sub {
+                // The edit is stamped past the bound: rewritten until its ctime is later than the bound (the event), so a
+                // coarse filesystem clock still on the bound's tick cannot hide it.
+                fs::write(&target, b"changed").unwrap();
+                while ctime_ns(&target) <= bound { fs::write(&target, b"changed").unwrap(); }
+            }
+        }, &mut |_, st| (st.dev(), st.mnt_id()));
+        assert!(matches!(&res, Err(Why::Refused(w)) if w.contains("changed after the dry pass read it")), "{res:?}");
+        assert_eq!(fs::read(&changed).unwrap(), b"changed", "the changed child survives");
+        assert!(delete_unchanged(&unit("20250102T000000Z"), trash.to_str().unwrap(), &[], Some(bound)).is_ok());
+        assert!(!trash.join("20250102T000000Z").exists(), "an unchanged unit goes whole");
     }
 }

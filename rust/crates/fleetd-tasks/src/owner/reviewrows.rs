@@ -1,5 +1,3 @@
-//! The dispatch/review record (gen3 `reviewrows.apply_event` and `Rows.resolve`).
-//! The caller owns replay order and completeness; a row is not proof of a review or land.
 
 use fleetd_infra::json::truthy;
 use serde_json::{json, Value};

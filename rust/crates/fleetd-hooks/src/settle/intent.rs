@@ -1,10 +1,3 @@
-//! The fleet intent log's lines a hook call writes with its answer (gen3 fleetd/hooks/rungs/pkill_pattern.py `_intent`,
-//! its native twin gen3 rust/crates/fleetd-hooks/src/rungs/mod.rs `intent_append`): a rule's `intent_append` effect is
-//! one line `<time in clock.zone, ISO with its offset> <seat>: <text>` appended to `home.intent_log_file` under the fleet
-//! global dir (an absolute value as given, `~/` from HOME). pkill-pattern's unit-stop arm asks it for a core unit's stop
-//! it refused or ran; the line is written before the answer leaves, a refusal's included. The seat is the friction
-//! ledger's reading of it ([`super::friction`]), `unknown-seat` when none answers. Fail-open: a line that cannot be
-//! written is lost, never the verdict.
 
 use std::io::Write as _;
 use std::os::unix::fs::OpenOptionsExt;

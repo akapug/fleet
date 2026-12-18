@@ -1,20 +1,3 @@
-//! `ownerwords.find` and `ownerwords.nearest`: the owner's record of his own words as quote-check reads it (gen3
-//! fleetd/hooks/ownerwords.py `Index` at :271, `Withdrawals` :137, `refresh_miss` :375, `find` :428, `nearest` :448,
-//! `excerpt` :473, `cite` :755, and fleetd/hooks/rungs/quote_check.py `_nearest` :263).
-//!
-//! THE RECORD is `quote_check.record_file` (`{global}/.state/owner-words.jsonl`), the file the `owner_words` timer appends
-//! to (crate::ownerbackfill), with its withdrawal sidecar beside it. Before 12-09 this reader read
-//! `{global}/.state/ownerwords/index.jsonl`, a path nothing in gen5 writes, and answered `{hit: null, why: null}` when it
-//! was absent: every quote of his words was noted as in no record of his.
-//!
-//! One index per record path is held by the process and read past a byte cursor, never whole per call. A record that
-//! does not read, is corrupt or ends in a torn line answers `why` (gen3's own words), so the rule says UNKNOWN instead
-//! of a misattribution. On a miss the active transcript's unread tail (at most `quote_check.miss_scan_mb`) is read for
-//! words he typed that the timer has not appended yet, each line classified by the strict owner reader the backfill uses
-//! (`settle::owner_provenance::Ledgers`); a line that reader cannot decide is `why`, never a guess.
-//!
-//! Divergence: gen3 parses every unread transcript line; this parses only the lines that carry a human turn's or a
-//! queued command's bytes (the backfill's own prefilter), the only ones `owner_row` can accept.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs::{File, OpenOptions};
@@ -39,11 +22,9 @@ const K_MISS_MB: &str = "quote_check.miss_scan_mb";
 const K_SUBJECT: &str = "quote_check.subject_words";
 /// Record paths one process holds an index for (tests open many estates).
 const HELD_MAX: usize = 16;
-/// gen3 `HUMAN` and `QUEUED` (ownerwords.py:799-800): the bytes a line must carry to be a candidate.
 const HUMAN: &[u8] = b"\"turnOrigin\":\"human\"";
 const QUEUED: &[u8] = b"\"queued_command\"";
 
-/// gen3 `_STOP`.
 const STOP: &[&str] = &[
     "the", "and", "for", "that", "this", "with", "you", "your", "are", "was", "were", "but", "not", "have", "has", "had",
     "his", "her", "him", "she", "they", "them", "their", "there", "then", "than", "what", "when", "where", "which", "who",
@@ -54,7 +35,6 @@ const STOP: &[&str] = &[
     "okay", "ok",
 ];
 
-/// gen3 `_FOLD`: curly quotes and dashes to ASCII, one character for one.
 pub(crate) fn fold_char(c: char) -> char {
     match c {
         '\u{2018}' | '\u{2019}' => '\'',
@@ -64,7 +44,6 @@ pub(crate) fn fold_char(c: char) -> char {
     }
 }
 
-/// gen3 `fold(text)`: flattened whitespace with ASCII quotes, the text a match and an excerpt read.
 pub(crate) fn fold(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     for word in text.split(is_py_space).filter(|w| !w.is_empty()) {
@@ -76,7 +55,6 @@ pub(crate) fn fold(text: &str) -> String {
     out
 }
 
-/// gen3 `lower_in_place(flat)`: lowercased one character for one, so a character offset in it is one in `flat`.
 fn lower_in_place(flat: &str) -> String {
     flat.chars()
         .map(|c| {
@@ -93,7 +71,6 @@ fn is_word_byte(b: u8) -> bool {
     b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'%'
 }
 
-/// gen3 `_WORD.findall(lowered)`, `_WORD = [a-z0-9%]+(?:['-][a-z0-9%]+)*`.
 fn find_words(lowered: &str) -> Vec<&str> {
     let b = lowered.as_bytes();
     let (mut out, mut i) = (Vec::new(), 0);
@@ -117,7 +94,6 @@ fn find_words(lowered: &str) -> Vec<&str> {
     out
 }
 
-/// gen3 `_content(lowered)`: the content words of already folded, lowercased text.
 pub(crate) fn content_words(lowered: &str) -> BTreeSet<String> {
     find_words(lowered)
         .into_iter()
@@ -126,14 +102,12 @@ pub(crate) fn content_words(lowered: &str) -> BTreeSet<String> {
         .collect()
 }
 
-/// gen3 `words(text)`.
 fn words(text: &str) -> BTreeSet<String> {
     content_words(&fold(text).to_lowercase())
 }
 
 pub(crate) use fleetd_infra::ownerwords::withdrawn_path;
 
-/// gen3 `excerpt(row, at, width)`: `width` characters of `flat` around character offset `at`, an ellipsis where cut.
 fn excerpt(flat: &str, at: usize, width: usize) -> String {
     let chars: Vec<char> = flat.chars().collect();
     let end = chars.len().min(at.saturating_sub(width / 2).saturating_add(width));
@@ -149,9 +123,6 @@ fn excerpt(flat: &str, at: usize, width: usize) -> String {
     out
 }
 
-/// gen3 `cite(row)`: how a reader names a row so it can be reopened. gen3 named its `ownerwords.py open`, a script no gen5
-/// release ships (12-11); the row itself holds his words verbatim with the transcript place they came from, so the citation
-/// names the row in the record, and an open directive's row is closed with `fleet chat ack` (fleetd-chat ackop.rs).
 fn cite(id: &str) -> String {
     let short: String = id.chars().take(8).collect();
     format!(
@@ -161,13 +132,11 @@ fn cite(id: &str) -> String {
     )
 }
 
-/// gen3 quote_check `_when(at)`.
 fn when(at: &str) -> String {
     let at = if at.is_empty() { "date unknown" } else { at };
     at.chars().take(16).map(|c| if c == 'T' { ' ' } else { c }).collect()
 }
 
-/// The name Python gives an `OSError`, which gen3's `why` carries.
 fn os_error_name(e: &std::io::Error) -> &'static str {
     match e.kind() {
         ErrorKind::NotFound => "FileNotFoundError",
@@ -178,7 +147,6 @@ fn os_error_name(e: &std::io::Error) -> &'static str {
     }
 }
 
-/// `data[..end]` split into lines with their offsets from the start of `data` (gen3 `lines` :634).
 fn lines(data: &[u8], end: usize) -> impl Iterator<Item = (usize, &[u8])> {
     let mut at = 0usize;
     std::iter::from_fn(move || {
@@ -218,7 +186,6 @@ impl Row {
     }
 }
 
-/// Remove `<pasted_content ...>...</pasted_content>` blocks (gen3 `_PASTED`), replacing each with a space.
 fn strip_pasted(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut rest = text;
@@ -269,7 +236,6 @@ fn strip_pasted(text: &str) -> String {
     out
 }
 
-/// gen3 `Withdrawals`: the sidecar read past a byte cursor; `ids` are the rows a withdrawal stands on now.
 struct Withdrawals {
     path: PathBuf,
     ino: Option<(u64, u64)>,
@@ -351,7 +317,6 @@ impl Withdrawals {
 /// A transcript's read position: its (dev, inode), the offset read up to, and whether a line in it did not parse.
 type Active = ((u64, u64), u64, bool);
 
-/// gen3 `Index`: the record as this process holds it, rows oldest first, read past a byte cursor.
 struct Index {
     path: PathBuf,
     ino: Option<(u64, u64)>,
@@ -393,7 +358,6 @@ impl Index {
         *self = Index::new(std::mem::take(&mut self.path));
     }
 
-    /// gen3 `refresh`: read what was appended since the last read, then take the withdrawals.
     fn refresh(&mut self) {
         self.read();
         self.withdraw();
@@ -419,7 +383,6 @@ impl Index {
         }
     }
 
-    /// gen3 `_read`.
     fn read(&mut self) {
         let mut file = match open_no_follow(&self.path, OpenOptions::new().read(true), true) {
             Ok(f) => f,
@@ -495,7 +458,6 @@ impl Index {
         };
     }
 
-    /// gen3 `_add`: false for a row with no id or no text; a row whose id is held already is kept once.
     fn add(&mut self, row: &Map<String, Value>) -> bool {
         let (Some(id), Some(text)) = (row.get("id").and_then(Value::as_str).filter(|s| !s.is_empty()), row.get("text").and_then(Value::as_str))
         else {
@@ -506,7 +468,6 @@ impl Index {
         }
         let flat = fold(text);
         let low = lower_in_place(&flat);
-        // `low` is `flat`'s whole lower unless a character lowered apart (gen3 `_LOWER_APART`).
         let seen = if flat.contains(['\u{0130}', '\u{03a3}']) { words(&flat) } else { content_words(&low) };
         let at = row.get("at").and_then(Value::as_str).unwrap_or("").to_string();
         let seat = row.get("seat").and_then(Value::as_str).filter(|s| !s.is_empty()).map(str::to_string);
@@ -522,14 +483,10 @@ impl Index {
         true
     }
 
-    /// gen3 `refresh_miss(transcript)`: the record re-read, then the active transcript's unread tail, at most `cap` bytes
-    /// of it, for the owner's words the timer has not appended yet. A line the strict reader cannot decide leaves the
-    /// cursor where it was and says why.
     fn refresh_miss(&mut self, transcript: Option<&str>, cap: u64, reader: &Ledgers<'_>) {
         self.refresh();
         let Some(path) = transcript.filter(|t| !t.is_empty()).map(PathBuf::from) else { return };
         let unreadable = |e: &std::io::Error| Some(format!("active transcript unreadable ({})", os_error_name(e)));
-        // fail-open-allow: the transcript is the harness's file, opened as gen3 opens it (links followed); its error is the why
         let mut file = match File::open(&path) {
             Ok(f) => f,
             Err(e) => {
@@ -605,8 +562,6 @@ impl Index {
         }
     }
 
-    /// gen3 `find(span)`: the newest row holding `span` (folded, case-blind), and the character offset it starts at. A span
-    /// with an ellipsis is found when every piece stands in one row, in order.
     fn find(&self, span: &str) -> Option<(&Row, usize)> {
         let low = fold(span).to_lowercase();
         let pieces: Vec<&str> = low.split("...").flat_map(|p| p.split('\u{2026}')).map(|p| p.trim_matches(is_py_space)).filter(|p| !p.is_empty()).collect();
@@ -625,8 +580,6 @@ impl Index {
         None
     }
 
-    /// gen3 `nearest(text, ignore)`: the row sharing the most rare words with `text` (each scored by its log inverse
-    /// document count, an adjacent pair found together scored again), and the shared words rarest first.
     fn nearest(&self, text: &str, ignore: &HashSet<String>) -> Option<(&Row, Vec<String>)> {
         let want: BTreeSet<String> = words(text).into_iter().filter(|w| !ignore.contains(w)).collect();
         if want.is_empty() || self.rows.is_empty() {
@@ -695,8 +648,6 @@ fn miss_cap(ctx: &LiveFactContext) -> u64 {
     miss_cap_bytes(setting_int(ctx, K_MISS_MB, 8))
 }
 
-/// `ownerwords.find(span, transcript)` -> `{hit: {id, at, excerpt, cite} | null, why}` (gen3 quote_check `note_lines`'s
-/// lookup: the record, then on a miss or an unread record the active transcript).
 fn read_find(ctx: &LiveFactContext, args: &Value) -> Result<Value, String> {
     let span = args.get(0).and_then(Value::as_str).ok_or("ownerwords.find wants [span, transcript]")?;
     let transcript = args.get(1).and_then(Value::as_str);
@@ -720,8 +671,6 @@ fn read_find(ctx: &LiveFactContext, args: &Value) -> Result<Value, String> {
     }))
 }
 
-/// The words that name him, never the claim (gen3 quote_check `_nearest`): each one-word subject word, its possessive,
-/// and "per".
 fn ignore_words(ctx: &LiveFactContext) -> HashSet<String> {
     let mut ignore = HashSet::from(["per".to_string()]);
     for word in setting(ctx, K_SUBJECT).and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str) {
@@ -734,8 +683,6 @@ fn ignore_words(ctx: &LiveFactContext) -> HashSet<String> {
     ignore
 }
 
-/// `ownerwords.nearest(sentence, width)` -> `{clause, why}`: the nearest-record clause gen3's `_nearest` writes, after
-/// the record and the active transcript are read; `why` when they do not read.
 fn read_nearest(ctx: &LiveFactContext, args: &Value) -> Result<Value, String> {
     let sentence = args.get(0).and_then(Value::as_str).ok_or("ownerwords.nearest wants [sentence, width]")?;
     let width = args.get(1).and_then(|v| v.as_i64().or_else(|| v.as_f64().map(|f| f as i64))).ok_or("ownerwords.nearest wants a width")?.max(0) as usize;
@@ -769,9 +716,6 @@ fn read_nearest(ctx: &LiveFactContext, args: &Value) -> Result<Value, String> {
     }))
 }
 
-// ---------------------------------------------------------------------------
-// Open owner directives (gen3 fleetd/hooks/directives.py)
-// ---------------------------------------------------------------------------
 
 const K_DIR_ENABLED: &str = "owner_directives.enabled";
 const K_DIR_SHOWN: &str = "owner_directives.max_shown";
@@ -795,7 +739,6 @@ struct RelayRec {
     at: String,
 }
 
-/// gen3 `directives.Acts`: append-only sidecar read past a byte cursor.
 struct DirectivesActs {
     path: PathBuf,
     ino: Option<(u64, u64)>,
@@ -1066,9 +1009,9 @@ fn directive_quote(words: &str, width: usize, around: Option<usize>) -> String {
     out
 }
 
-/// The owner directive id a line prints: a record UUID's first two groups (`a59193fa-1405`). It carries the dash that
-/// routes `fleet chat ack <id> done` to the directive and not to a chat row (fleetd-chat ackop `owner_directive_call`);
-/// the first group alone (8 hex, printed until 12-12) is a chat row id's shape too.
+/// The owner directive id a line prints: a record UUID's first two groups (`a59193fa-1405`). It carries the dash
+/// that routes `fleet chat ack <id> done` to the directive and not to a chat row (fleetd-chat ackop
+/// `owner_directive_call`); the first group alone is a chat row id's shape too.
 const SHOWN_ID: usize = 13;
 
 fn take_chars(s: &str, n: usize) -> String {
@@ -1391,14 +1334,13 @@ mod hardening_tests {
 
 #[cfg(test)]
 mod cite_tests {
-    /// A citation names the row and the native verbs, never a gen3 script or interpreter (gen5 ships no ownerwords.py).
     #[test]
-    fn a_citation_names_the_row_and_no_gen3_script() {
+    fn a_citation_names_the_row_and_no_prior_script() {
         let line = super::cite("c7cafe67-c90f-498f-b5ca-e78910fe221a");
         assert!(line.starts_with("reopen: row c7cafe67 of the owner's record"), "{line}");
         assert!(line.contains("fleet chat ack c7cafe67 done --sha S|--task T|--reply TEXT"), "{line}");
         for gone in ["ownerwords.py", "python3", "--state-root", "fleetd/hooks/"] {
-            assert!(!line.contains(gone), "the citation names a gen3 script reader ({gone:?}): {line}");
+            assert!(!line.contains(gone), "the citation names a prior script reader ({gone:?}): {line}");
         }
     }
 }

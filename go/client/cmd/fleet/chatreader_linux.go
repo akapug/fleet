@@ -5,9 +5,6 @@ import (
 	"unsafe"
 )
 
-// chatWaitNoReader is why nothing could read this wait's ring, seen on its own fd 1 before it calls, or "": a closed stdout,
-// /dev/null, or a pipe whose reader has gone (poll answers POLLERR on its write end). fleetd asks the rest of it of the caller's
-// pid (fleetd/waiters.py `unread`): a file whose launching tool call ended, a --follow writing a file (fleet/446).
 func chatWaitNoReader() string {
 	var st syscall.Stat_t
 	if err := syscall.Fstat(1, &st); err != nil {

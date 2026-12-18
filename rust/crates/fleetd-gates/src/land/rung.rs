@@ -1,9 +1,4 @@
 #![forbid(unsafe_code)]
-//! Duty 4 push-tests rung runtime: host-wide hub admission & node-wait slot lending
-//! (`land/pushhook/pushtests.py`), client-args zero-run refusal, wait-socket client pick
-//! (gen3 clientpick `python_serves`), measured-seconds module core sizing, quiet-confirmation
-//! stop clearing, wait-only stream multiplexing (`fabd/waitmux.py`, `land/pushhook/waitbroker.py`),
-//! and rung wait broker fallback with unbounded pre-hello wait (`client/cmd/fabc/rungwait.go`).
 
 use super::git::Expired;
 use fleetd_infra::frame::{read_frame, write_frame, WireFrameError, MAX_FRAME_BYTES};
@@ -22,7 +17,6 @@ pub const WAIT_MUX_CAPABILITY: &str = "job-wait-mux/1";
 pub const RUNG_WAIT_CLIENT_FLAG: &str = "--rung-wait-client";
 pub const RUNG_WAIT_FD_ENV: &str = "FAB_RUNG_WAIT_FD";
 
-/// gen3 fabd/waitmux.py `MAX_REQUEST_BYTES`: the bound a mux or rung-wait peer reads each frame under.
 const MAX_MUX_FRAME_BYTES: usize = 4096;
 const MAX_MUX_JOBS: usize = 128;
 const RUNG_WAIT_IO_TIMEOUT: Duration = Duration::from_secs(30);
@@ -43,9 +37,6 @@ const PYTHON_WORDS: &[&str] = &[
     "--only",
 ];
 
-// ---------------------------------------------------------------------------
-// 1. Wait Mux (0709e5f81b4e)
-// ---------------------------------------------------------------------------
 
 /// Configuration for `job.wait.mux` (both switches ship off by default).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -237,9 +228,6 @@ pub fn serve_wait_mux(
     Ok(())
 }
 
-// ---------------------------------------------------------------------------
-// 2. Rung Wait Broker & Client Fallback (bd7cddf3352f + 706e26f3b0a4)
-// ---------------------------------------------------------------------------
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RungWaitBinding {
@@ -409,9 +397,6 @@ impl RungWaiter {
     }
 }
 
-// ---------------------------------------------------------------------------
-// 3. Rung Admission (2fdc40e386e4) & Hub-Slot Lending (604abd27f2b6)
-// ---------------------------------------------------------------------------
 
 #[derive(Clone, Debug)]
 pub struct AdmissionConfig {
@@ -811,9 +796,6 @@ pub fn push_timeout_line(expired: Expired, queue_s: u64, wall_s: u64, lines: &[S
     }
 }
 
-// ---------------------------------------------------------------------------
-// 4. Client-Args Zero-Run, Wait-Socket Selection, Module Cores (36fc2e2e, d07b0191, a6c857f2)
-// ---------------------------------------------------------------------------
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ZeroRunAnswer {
@@ -898,7 +880,6 @@ pub fn classify_zero_run(
     }
 }
 
-/// Exact port of gen3 `clientpick::python_serves`: true when `fab argv` runs the Python client.
 pub fn python_serves(argv: &[String], env: &BTreeMap<String, String>) -> bool {
     let Some(verb) = argv.first().map(String::as_str) else {
         return true;
@@ -971,29 +952,22 @@ pub fn rung_cores(
     busy.min(cap).max(least).max(1)
 }
 
-/// Per-module split memo stats (gen3 `c8ebedb1b405` `pushtests.py::split_stats`).
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct SplitStats { pub pieces: usize, pub longest: f64, pub total: f64 }
 
-/// One push-tests seconds memo entry with optional split stats (gen3 `c8ebedb1b405`).
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct RungMemoRow { pub s: Option<f64>, pub at: f64, pub split: Option<SplitStats> }
 
-/// Aggregated wall bounds for a module selection (gen3 `c8ebedb1b405` `rung_seconds`).
 #[derive(Clone, Debug, PartialEq)]
 pub struct RungSeconds { pub longest: f64, pub total: f64, pub measured: usize, pub unmeasured: usize, pub unknown: bool }
 
-/// One rung part sized for a free slot's core speed (gen3 `c8ebedb1b405` `rung_parts`).
 #[derive(Clone, Debug, PartialEq)]
 pub struct RungPart { pub modules: Vec<String>, pub slot: Option<(String, f64)>, pub avoid: Vec<String> }
 
-/// gen3 `1c2712af9679` (`pushtests.py` + `piecefork.py` `QUIET_CORES`): the cores a quiet or wide module is measured on.
 pub const QUIET_CORES: u32 = 4;
 
-/// gen3 `41681135dba1` `QUIET_SPEED_KEY`: least share of fastest node's core speed a quiet part allows.
 pub const QUIET_SPEED_KEY: &str = "push.tests_quiet_speed_share";
 
-/// One planned rung part with its core ask and whether it targets a quiet node (gen3 `1c2712af9679` + `41681135dba1`).
 #[derive(Clone, Debug, PartialEq)]
 pub struct PlannedRungPart {
     pub part: RungPart,
@@ -1088,8 +1062,6 @@ where
     if out.len() > 1 { out } else { one() }
 }
 
-/// gen3 `1c2712af9679` (`pushtests.py::quiet_parts`): cut `FLEET_TEST_QUIET` modules by their one-at-a-time
-/// sum over the longest module across free quiet slots (each part runs its modules serially on a quiet node).
 pub fn quiet_parts<F>(
     order: &[String],
     split: &BTreeSet<String>,
@@ -1106,8 +1078,6 @@ where
     rung_parts(order, split, memo, max_age, 1, longest, most, now, read_slots)
 }
 
-/// gen3 `41681135dba1` (`pushtests.py::quiet_avoid`): sorted hosts in `speeds` strictly slower than `share` of the
-/// fastest positive core speed; empty when `share <= 0` or no positive speed is known.
 pub fn quiet_avoid(speeds: &BTreeMap<String, f64>, share: f64) -> Vec<String> {
     if !share.is_finite() || share <= 0.0 {
         return Vec::new();
@@ -1127,15 +1097,10 @@ pub fn quiet_avoid(speeds: &BTreeMap<String, f64>, share: f64) -> Vec<String> {
         .collect()
 }
 
-/// gen3 `1c2712af9679`: floor a quiet part's core ask at `max(mine_cores, min(cores, QUIET_CORES))`.
 pub fn quiet_part_cores(mine_cores: u32, cores: u32) -> u32 {
     mine_cores.max(cores.min(QUIET_CORES))
 }
 
-/// Plan packed and quiet rung parts together (gen3 `1c2712af9679` + `41681135dba1`):
-/// - splits `quiet_modules` into quiet-node parts via `quiet_parts`,
-/// - unions `quiet_avoid(speeds, quiet_speed_share)` into every quiet part's `avoid`,
-/// - floors every quiet part's core ask at `max(mine_cores, min(cores, QUIET_CORES))`.
 #[allow(clippy::too_many_arguments)]
 pub fn plan_rung_parts<FP, FQ>(
     order: &[String],
@@ -1231,9 +1196,6 @@ pub fn declare_rung_env(base_env: &BTreeMap<String, String>, setting_exclude: &[
     env
 }
 
-// ---------------------------------------------------------------------------
-// 5. Push Stop Cleared (91e08f6f38d5)
-// ---------------------------------------------------------------------------
 
 /// True iff `stopped_names` is non-empty and every named red reported at least one failing test
 /// and every failing test of each named red is now judged `FLAKY` (ran green alone on quiet node).

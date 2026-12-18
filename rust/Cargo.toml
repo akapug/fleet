@@ -4,38 +4,38 @@ members = ["crates/*"]
 # A patched third-party crate is a path crate, never a workspace member.
 exclude = ["patched"]
 
-# The rule engine is rquickjs-sys 0.14.0 with quickjs-ng fixes backported into its quickjs.c (PR 1826: an interrupted
-# Array.prototype.find frees an element twice; 1844, 1929, 1827 and the others gen3 carried in 29d5862ddd, d97a48a263,
-# 4024dc7876; and fleet's own 12-08 JS_ToCStringLen2 fix: its out-of-memory path kept the string's reference, leaking it
-# past JS_FreeRuntime). It is bound here, in the manifest, and not through rust/.cargo/config.toml's vendored source: cargo reads
-# that config only when it runs from inside rust/, and a build from the repo root (`--manifest-path rust/Cargo.toml`)
-# silently took crates.io's unpatched engine, which a step or wall interrupt inside `find` crashed (12-07,
-# tests/quickjs_interrupt.rs). The patched copy lives outside vendor/ so `cargo vendor` cannot overwrite or prune it.
 [patch.crates-io]
 rquickjs-sys = { path = "patched/rquickjs-sys" }
 
 [workspace.package]
-version = "0.1.1"
+version = "0.1.2"
 edition = "2021"
 license = "AGPL-3.0-only"
 
-# Test and dev builds keep line tables (file:line in panics and backtraces) but no full debuginfo. With full debuginfo one
-# workspace test build was a 60-114 GB target (12-05: "warm target slot 0 emptied at exit: 113845666286 bytes", gate job
-# job_873ad407750f3d48b827970e; 112790542874 in job_9d0398e4e50ec34191f90c01): past fab's warm-slot cap, so every land
-# gate built cold, and its writes held nodes out of placement (one node I/O-stalled, another under its hot-disk floor).
+# Test and dev builds keep line tables (file:line in panics and backtraces) but no full debuginfo. With full
+# debuginfo one workspace test build was a 60-114 GB target: past fab's warm-slot cap, so every land gate built
+# cold, and its writes held nodes out of placement (one node I/O-stalled, another under its hot-disk floor).
 [profile.dev]
 debug = "line-tables-only"
 
+# Third-party dependencies need no DWARF line tables in dev/test builds: workspace crates above still keep
+# debug = "line-tables-only" for panic file:line backtraces, while stripping debuginfo from vendored C and Rust
+# dependencies cuts linker input/output size, link-slot wait time, and warm target slot footprint below the 24 GiB cap.
+[profile.dev.package."*"]
+debug = 0
+
 # The hosted rules run on QuickJS's C engine against a CPU wall (hooks.rulehost.wall_budget_us, 50 ms) set for the
-# optimized engine the front ships. Unoptimized, the same rule ran 4-7x slower (12-07: quote-check on a 16 KB plan 56 ms
-# against 12.5 ms), so a test build judged rule cost against an engine no seat runs.
+# optimized engine the front ships. Unoptimized, the same rule ran 4-7x slower, so a test build judged rule cost
+# against an engine no seat runs.
 [profile.dev.package.rquickjs-sys]
 opt-level = 3
+debug = 0
 
 # A reload hashes the serving front's own image (fleetd-front handover.rs previous_release) so the next front can verify
 # the release it would fall back to: unoptimized, SHA-256 over a debug fleetd took seconds of a test's reload.
 [profile.dev.package.sha2]
 opt-level = 3
+debug = 0
 
 # Hot third-party compute crates used on every hook call, IPC frame, SQLite query, regex scan, and Ed25519 signature in
 # debug test builds (e.g. fleetd-front's 15,000-call RSS soak in suite_b and fleetd-hooks' 650-test suite). Compiling
@@ -43,36 +43,71 @@ opt-level = 3
 # workspace crates while cutting test runtime CPU and wall-budget contention on 4-core CI nodes.
 [profile.dev.package.libsqlite3-sys]
 opt-level = 2
+debug = 0
 
 [profile.dev.package.rusqlite]
 opt-level = 3
+debug = 0
 
 [profile.dev.package.regex-lite]
 opt-level = 3
+debug = 0
 
 [profile.dev.package.serde]
 opt-level = 3
+debug = 0
 
 [profile.dev.package.serde_core]
 opt-level = 3
+debug = 0
 
 [profile.dev.package.serde_json]
 opt-level = 3
+debug = 0
 
 [profile.dev.package.ed25519-dalek]
 opt-level = 3
+debug = 0
 
 [profile.dev.package.curve25519-dalek]
 opt-level = 3
+debug = 0
 
 [profile.dev.package.subtle]
 opt-level = 3
+debug = 0
 
 [profile.dev.package.blake3]
 opt-level = 3
+debug = 0
 
 [profile.dev.package.sha3]
 opt-level = 3
+debug = 0
+
+# sha3 delegates Keccak-p[1600] to keccak::p1600 and sponge buffering to digest/block-buffer/crypto-common/generic-array.
+# Without optimizing these crates too, SLH-DSA-SHAKE-128s signing (~2.3M SHAKE256 calls) ran Keccak at opt-level = 0
+# (~166 s in debug test builds).
+[profile.dev.package.keccak]
+opt-level = 3
+debug = 0
+
+[profile.dev.package.digest]
+opt-level = 3
+debug = 0
+
+[profile.dev.package.block-buffer]
+opt-level = 3
+debug = 0
+
+[profile.dev.package.crypto-common]
+opt-level = 3
+debug = 0
+
+[profile.dev.package.generic-array]
+opt-level = 3
+debug = 0
 
 [profile.dev.package.memchr]
 opt-level = 3
+debug = 0

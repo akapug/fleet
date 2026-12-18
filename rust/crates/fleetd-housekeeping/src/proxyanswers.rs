@@ -1,10 +1,3 @@
-//! Gen5 port of gen3 `fleetd/proxyanswers.py`: a seat proxy whose own answers turn to upstream transit failures. Fleet
-//! notices from its log, restarts it once, then re-probes.
-//!
-//! THE DEFECT (11-11). A lead seat's `morph-proxy@` answered, 2:22pm to 2:26pm PT, 47 'failed in transit' stream resets and
-//! 106 local 'auth_unavailable' refusals against 0 to 4 successes a minute, with no address change (so the address watcher
-//! had nothing to act on), until the unit was restarted by hand.
-//!
 //! WHAT TRIGGERS. Within `proxyanswers.window_s` of the proxy's answers on a model route (`MODEL_ROUTES`): at least
 //! `proxyanswers.min_failures` failures and successes at most `proxyanswers.max_success_share` of all answers. A failure is a
 //! 'failed in transit' answer on a held connection, or a local 'unavailable' refusal such a failure caused. Never a 429,
@@ -39,11 +32,9 @@ pub enum Kind {
     Refused,
 }
 
-/// Origin prefixes the fleet proxy and the legacy helm proxy binaries still in service emit.
 pub const PROXY_PREFIX: &[u8] = b"[fleet proxy: ";
-pub const LEGACY_PROXY_PREFIX: &[u8] = b"[helm proxy: ";
+pub const LEGACY_PROXY_PREFIX: &[u8] = b"[fleet proxy: ";
 pub const PROXY_PREFIXES: [&[u8]; 2] = [PROXY_PREFIX, LEGACY_PROXY_PREFIX];
-/// The model routes a seat proxy answers on (gen3 fleetd/proxyusagepass.py `MODEL_ROUTES`).
 pub const MODEL_ROUTES: [&str; 3] = ["/v1/messages", "/v1/chat/completions", "/v1/responses"];
 /// A transit failure that never reached the upstream: no held connection, so a restart dials the same path.
 const NOT_HELD: [&[u8]; 2] = [b"dial tcp", b"lookup "];
@@ -59,7 +50,6 @@ pub fn model_request(line: &[u8]) -> bool {
     MODEL_ROUTES.iter().any(|r| contains(line, &[b"\"", r.as_bytes()].concat()))
 }
 
-/// The status of one FINAL answer's head: `[..] [..] [..] [gin_logger.go:N] SSS |..|..| VERB  "` (gen3 `_FINAL`).
 fn final_status(line: &[u8]) -> Option<&[u8]> {
     let mut at = 0;
     let bracket = |at: &mut usize| -> Option<()> {
@@ -126,8 +116,8 @@ pub fn pacific(epoch: f64) -> String {
         return "00:00:00Z".to_owned();
     }
     // Keep `t` well away from i64::MIN/MAX so `Zone::offset_at` (`rule_day`) and `t + offset` never overflow.
-    const MIN_TZ_EPOCH: f64 = -62_135_596_800.0; // 0001-01-01T00:00:00Z
-    const MAX_TZ_EPOCH: f64 = 253_402_300_799.0; // 9999-12-31T23:59:59Z
+    const MIN_TZ_EPOCH: f64 = -62_135_596_800.0;
+    const MAX_TZ_EPOCH: f64 = 253_402_300_799.0;
     let t = epoch.floor() as i64;
     if !(MIN_TZ_EPOCH..=MAX_TZ_EPOCH).contains(&epoch) {
         let secs = t.rem_euclid(86400);

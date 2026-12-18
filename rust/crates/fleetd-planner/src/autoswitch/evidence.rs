@@ -1,9 +1,3 @@
-//! The switch's candidate evidence, written and read with one stamp: gen3 fleetd/pacefacts.py \`_switch_evidence\`
-//! (:667, a8e73dcfbc) and the failover fold of fleetd/pacecore.py (:859-862). A pass saves \`candidate_evidence\`, the
-//! non-secret projection of its candidates/choose (\`Pass::evidence\`); a capacity reader consumes only that projection
-//! for switch eligibility and exact order, and never runs the switch or its probes. Missing, stale or foreign evidence
-//! leaves every member quota-only, never an eligible target.
-//!
 //! The stamp is the switch's own (\`config_stamp\` over \`STAMP_KEYS\`, ledger \`autoswitch-evidence-config-stamp-bytes\`):
 //! the writer and this reader hash the same keys the same way, so evidence is dropped when, and only when, a decision
 //! input changed.
@@ -12,7 +6,6 @@ use super::STAMP_KEYS;
 use crate::settings::Settings;
 use serde_json::{json, Map, Value};
 
-/// The basis a member's failover order names when live evidence answered it (gen3's literal).
 pub const BASIS: &str = "autoswitch candidates/choose";
 
 /// The settings stamp a pass's evidence carries and a reader compares: sha256 over the compact sorted JSON of
@@ -22,7 +15,6 @@ pub fn config_stamp(s: &Settings) -> String {
     fleetd_infra::crypto::sha256_hex(fleetd_infra::json::encode_compact_sorted(&Value::Object(stamp)).unwrap_or_default().as_bytes())
 }
 
-/// gen3 pacecore \`_num\`: a real, finite number (a bool is none).
 fn num(v: Option<&Value>) -> Option<f64> { v.filter(|v| v.is_number()).and_then(Value::as_f64).filter(|f| f.is_finite()) }
 
 /// Python's \`str(x or default)\` for a reason the evidence names.
@@ -50,10 +42,6 @@ fn known(s: &Settings, e: &Map<String, Value>, members: &[Map<String, Value>], n
         && e.get("config").and_then(Value::as_str) == Some(config_stamp(s).as_str()) && unique
 }
 
-/// gen3 \`_switch_evidence(home, evidence, members, now)\`: each member's \`rotation_exit\`, \`switch_eligible\`,
-/// \`switch_why\`, \`failover_rank\` and \`failover_basis\` from the evidence, and its \`evidence_until\` bounded by the evidence's.
-/// A member is eligible only when the evidence is current, ranks it, it is not the current account, it is usable with
-/// authority, and its own evidence still runs.
 pub fn switch_evidence(s: &Settings, evidence: &Value, members: &mut [Map<String, Value>], now: f64) {
     let empty = Map::new();
     let e = evidence.as_object().unwrap_or(&empty);
@@ -81,8 +69,6 @@ pub fn switch_evidence(s: &Settings, evidence: &Value, members: &mut [Map<String
     }
 }
 
-/// gen3 pacecore's pool fold of its members (pacecore.py:859-862, the pace producer's `pool_pace` calls it): the failover
-/// order (each eligible member's label, by rank) and its basis (the first member's that names one).
 pub fn failover<'a, I: IntoIterator<Item = &'a Map<String, Value>> + Clone>(members: I) -> (Vec<String>, Option<String>) {
     let mut ranked: Vec<(f64, String)> = members.clone().into_iter()
         .filter(|m| m.get("rotation_exit") == Some(&Value::Bool(true)))

@@ -1,6 +1,3 @@
-//! task/13747: actual in-place factory arms, after routed caller-env selection, with synthetic storage identity.
-//! `launch --seat ... --no-install` is the factory arm FrontDuty dispatches; `seat launch ...` uses Duty::call.
-//! This is not a real socket/Gen3 transport test. No real harness, mount table, by-uuid directory or user env is read.
 use super::*;
 use crate::SeatsDuty;
 use fleetd_infra::duty::{Call, Duty, Roster, WORDS_OP};
@@ -38,7 +35,7 @@ impl Roster for Nobody { fn known(&self, _: &str) -> Option<bool> { None } }
 struct Fixture { root: PathBuf, duty: SeatsDuty, seat: String }
 impl Fixture {
     fn new(tag: &str) -> Self {
-        let root = std::env::temp_dir().join(format!("gen5-h1-entry-{tag}-{}", std::process::id()));
+        let root = std::env::temp_dir().join(format!("current-h1-entry-{tag}-{}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
         fs::create_dir_all(&root).unwrap();
         let root = fs::canonicalize(root).unwrap();

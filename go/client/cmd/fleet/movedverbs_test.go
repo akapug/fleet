@@ -10,8 +10,6 @@ import (
 	"testing"
 )
 
-// movedSpellings are verbs the one-writer cutover took off gen 1 (fleet/g1verbs), each spelled as a seat types it, with
-// arguments. TestNoVerbExecsOutsideTheRelease walks them beside every spelling the shipped table names.
 var movedSpellings = [][]string{
 	{"decide", "list"},
 	{"decide", "show", "abcd1234"},
@@ -55,12 +53,10 @@ var movedSpellings = [][]string{
 	{"offpeak", "--apply"},
 	{"autoswitch", "--dry-run"},
 	{"autoswitch", "--dry-run", "--assume-pct", "100"},
-	// The capacity roster and the longtail certification door (fleetd/burnroster.py): served by the burn word, never gen 1.
 	{"burn", "roster"},
 	{"burn", "roster", "--json"},
 	{"burn", "certify", "kimi1", "--until", "24h", "evidence"},
 	{"burn", "certify", "kimi1", "--revoke", "note"},
-	// The rest of `fleet seat` (fleetd/seats/seatwords.py): served, answered by name, or the usage; an unknown word too.
 	{"seat", "resume-turn", "--show", "0123456789abcdef"},
 	{"seat", "boot-brief", "--rearm"},
 	{"seat", "remint", "seat-a"},
@@ -144,8 +140,8 @@ func TestNoVerbExecsOutsideTheRelease(t *testing.T) {
 	if len(calls) < 400 {
 		t.Fatalf("walked %d calls: routes.json did not load", len(calls))
 	}
-	// Each call has a home of its own and reads nothing another writes, so the walk runs one call per core the test has:
-	// one at a time it was 450 front execs end to end, 176 s of the keeper's slowest module (11-12).
+	// Each call has a home of its own and reads nothing another writes, so the walk runs one call per core the test
+	// has: one at a time it was 450 front execs end to end, 176 s of the keeper's slowest module.
 	work := make(chan call)
 	var wg sync.WaitGroup
 	for range max(1, runtime.GOMAXPROCS(0)) {

@@ -1,22 +1,3 @@
-//! What an answered `UserPromptSubmit` leaves once its answer has left (gen3 rust/crates/fleetd-hooks/src/
-//! settle_inject_ledgers.rs `record_ups_ledgers`, called from policy.rs `ledger_native_prompt`; the Python twin is
-//! fleetd/hooks/inject/_whisper.py, _ledger.py, moments.py and momentledger.py):
-//!
-//! 1. `<global>/.state/inject-ledger.jsonl`: one row per answered prompt (`_ledger._ledger_finish`), rotated to `.1`
-//!    past `inject.ledger_max_bytes`. The fire census and self-healing read it (gen3 calibrate.py, bones/heal.py).
-//! 2. `<inject.seen_dir>/<slug>.json`: the session's injected set and its turn (`_ledger._seen_save`), with the
-//!    stale-sibling sweep.
-//! 3. `<global>/.state/moment-ledger.jsonl`: one row per moment the arrival names (`momentledger.record`).
-//! 4. `<global>/.state/prompt-census.json`: word-form document frequencies for non-empty prompt substance
-//!    (`promptcensus.record`), never for empty harness envelopes.
-//!
-//! The rendered sample comes from the answer's own `whisper_after` effect (gen3 `judge.native_after_writes_batch5`):
-//! the lanes' bytes as the prompt chain rendered them, and the harness words of the caller's environment. The row is
-//! written after the answer has left, never before (gen3's review of 2e9c0caf: a row ahead of the commit would stand for
-//! an answer that was never delivered). Everything here is fail-open: a write that cannot land costs only itself.
-//!
-//! Not ported: gen3's `writerstamp` (its own replay bookkeeping of who wrote a file), and the row's `wall_ms`, which
-//! gen3 filled with the answering process's age: a resident has no per-call process whose age means anything.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, OpenOptions};
@@ -34,12 +15,8 @@ use super::record::Env;
 use super::{blocks, read, write, Settlement};
 use crate::effects::ValidatedEffect;
 
-/// The effect a prompt's answer carries its rendered sample in (gen3 `whisper_after`); settlement writes it itself
-/// ([`super::owns`]), with the call in hand.
 pub const WHISPER_AFTER: &str = "whisper_after";
 
-/// The caller environment words the row's context reads (gen3 `sample_context`, `whisper::enabled`). They are kept
-/// for the ledger only, never shown to hosted code.
 pub const HARNESS_WORDS: &[&str] = &[
     "FLEET_AGENT_HARNESS",
     "PI_CODING_AGENT",
@@ -57,10 +34,12 @@ const SEEN_TTL: Duration = Duration::from_secs(7 * 86400);
 const REPEAT_WINDOW_TURNS: i64 = 8;
 const SUBS_KEEP: usize = 16;
 const REPLAY_AGE_S: f64 = 3600.0;
-const MOMENT_LEDGER_MAX: u64 = 5 * 1024 * 1024;
+/// The moment ledger's rotation point is a setting: `moment.ledger_max_bytes`, shipped default
+/// [`MOMENT_LEDGER_DEFAULT_MAX`], rotating to `.1` as the inject ledger does.
+const MOMENT_LEDGER_MAX_KEY: &str = "moment.ledger_max_bytes";
+const MOMENT_LEDGER_DEFAULT_MAX: u64 = 5 * 1024 * 1024;
 const LEDGER_PROTOCOL: i64 = 1;
 const LEDGER_WRITER: &str = "fleetd";
-/// gen3's lock wait on the ledger's writer lock (`pk.flock_ex(timeout=5.0)`) and the seen file's.
 const LOCK_WAIT: Duration = Duration::from_secs(5);
 const LOCK_STEP: Duration = Duration::from_millis(5);
 
@@ -94,7 +73,6 @@ const HOOK_KNOWN_KEYS: &[&str] = &[
 
 const EPOCH_VOUCHES: &[&str] = &["vouched", "unvouched", "unknown", "precompact"];
 
-/// Subsystem senders (`fleetd/chatread/machine.py:SENDERS`).
 const MACHINE_AUTHORS: &[&str] = &[
     "auto-land", "auto-meld", "actuator-review", "queue-refill", "recut", "interrupts", "override", "dispatches",
     "room-relay", "ask-close", "decisions", "autocompact", "agentmint-bridge", "beacons", "capacity-roster", "chat-durability",
@@ -409,8 +387,6 @@ fn bg_failed(prompt: &str) -> bool {
     false
 }
 
-/// gen3 moments.py `_iso_ts` (and its Rust twin settle_inject_ledgers.rs, which trimmed first):
-/// `calendar.timegm(time.strptime(str(value).rstrip("Z").split(".")[0], "%Y-%m-%dT%H:%M:%S"))`.
 fn parse_iso_utc_epoch(raw: &str) -> Option<f64> {
     fleetd_infra::time::strptime_epoch(raw.trim().trim_end_matches('Z').split('.').next()?).map(|s| s as f64)
 }
@@ -611,7 +587,6 @@ fn signatures(prompt: &str) -> Vec<String> {
 
 // ---------- the seen state ----------
 
-/// One session's injected set (gen3 `SeenState`, `_ledger._seen_load`): the fields it validates and writes back.
 struct SeenState {
     turn: i64,
     fired: Map<String, Value>,
@@ -761,9 +736,30 @@ fn seen_load(seen_dir: &Path, session: &str) -> SeenState {
     }
 }
 
-/// A posture memo pair: `[kind, fingerprint]`, each a string or null (gen3 `_ledger._posture_memo`).
 fn ending_pair(v: &Value) -> bool {
     v.as_array().is_some_and(|a| a.len() == 2 && a.iter().all(|x| x.is_null() || x.is_string()))
+}
+
+/// Canonical 16-hex-char digest of a rendered pinned advice block, shared between `UserPromptSubmit`
+/// and `agy:PreInvocation` wakes so both paths share one per-context seen-state key.
+pub(crate) fn pinned_digest(text: &str) -> String {
+    fleetd_infra::crypto::sha256_hex(text.as_bytes())[..16].to_string()
+}
+
+pub(crate) fn heard_pinned(seen_dir: &Path, session: &str) -> Result<Option<String>, String> {
+    if session.is_empty() {
+        return Ok(None);
+    }
+    let path = seen_dir.join(format!("{}.json", super::pk_slug(session)));
+    match fs::symlink_metadata(&path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(format!("{}: {e}", path.display())),
+        Ok(_) => {}
+    }
+    let Some(Value::Object(d)) = read_doc(&path) else {
+        return Err(format!("{} does not read as a seen document", path.display()));
+    };
+    Ok(text(d.get("pinned")))
 }
 
 /// The posture memo's `ending` pair this session's context last heard, for the prompt chain's posture lane: one small
@@ -781,6 +777,36 @@ pub(crate) fn heard_ending(seen_dir: &Path, session: &str) -> Result<Option<Valu
         return Err(format!("{} does not read as a seen document", path.display()));
     };
     Ok(d.get("posture").and_then(|p| p.get("ending")).filter(|v| ending_pair(v)).cloned())
+}
+
+/// Previously fired JIT entries in this context: `typed_id -> (last_score, content_fp)`.
+/// Unreadable or absent seen file returns an empty map (fail-open: render whole).
+pub(crate) fn seen_jit(seen_dir: &Path, session: &str) -> BTreeMap<String, (f64, Option<String>)> {
+    if session.is_empty() {
+        return BTreeMap::new();
+    }
+    let path = seen_dir.join(format!("{}.json", super::pk_slug(session)));
+    let Some(Value::Object(d)) = read_doc(&path) else {
+        return BTreeMap::new();
+    };
+    let fps = d.get("fps").and_then(Value::as_object);
+    let mut out = BTreeMap::new();
+    if let Some(fired) = d.get("fired").and_then(Value::as_object) {
+        for (id, v) in fired {
+            if let Some(arr) = v.as_array() {
+                if arr.len() == 2 {
+                    if let Some(score) = arr[1].as_f64().or_else(|| arr[1].as_i64().map(|i| i as f64)) {
+                        let fp = fps
+                            .and_then(|m| m.get(id))
+                            .and_then(Value::as_str)
+                            .map(str::to_string);
+                        out.insert(id.clone(), (score, fp));
+                    }
+                }
+            }
+        }
+    }
+    out
 }
 
 fn seen_save(seen_dir: &Path, session: &str, seen: &SeenState, ts: &str) {
@@ -849,7 +875,6 @@ fn seen_save(seen_dir: &Path, session: &str, seen: &SeenState, ts: &str) {
 
 // ---------- the row's context ----------
 
-/// gen3 `realpath_lossy`: `~/` through this process's home, then the canonical path, else the expanded text.
 fn realpath_lossy(raw: &str, home: Option<&str>) -> String {
     let expanded = match (raw.strip_prefix("~/"), home.filter(|h| !h.is_empty())) {
         (Some(rest), Some(h)) => format!("{}/{rest}", h.trim_end_matches('/')),
@@ -858,7 +883,6 @@ fn realpath_lossy(raw: &str, home: Option<&str>) -> String {
     fs::canonicalize(&expanded).map(|p| p.to_string_lossy().into_owned()).unwrap_or(expanded)
 }
 
-/// gen3 `sample_context`: -> (row version, context, its sources, why it is unavailable).
 fn sample_context(
     session: &str,
     cwd: Option<&str>,
@@ -910,7 +934,6 @@ fn sample_context(
     (2, context, sources, None)
 }
 
-/// gen3 `hook_probe`: the payload's `source` (32 chars) and up to 12 keys the hook does not know, sorted.
 fn hook_probe(payload: &Map<String, Value>) -> Option<Map<String, Value>> {
     let mut out = Map::new();
     if let Some(v) = payload.get("source") {
@@ -931,7 +954,6 @@ fn hook_probe(payload: &Map<String, Value>) -> Option<Map<String, Value>> {
     (!out.is_empty()).then_some(out)
 }
 
-/// gen3 `whisper::is_local_sub_32b`: a model family word naming fewer than 32B parameters (`-7b`, `_14.5b`).
 pub(crate) fn local_sub_32b(family: &str) -> bool {
     let low = family.to_ascii_lowercase();
     let b = low.as_bytes();
@@ -967,8 +989,6 @@ pub(crate) fn local_sub_32b(family: &str) -> bool {
     false
 }
 
-/// gen3 `whisper::is_bg_result`: a task notification that is neither a monitor expiry, a subagent's finished
-/// report, nor a peer's chat wake.
 pub(crate) fn bg_result(prompt: &str) -> bool {
     let t = prompt.trim_start();
     if !t.starts_with(NOTICE_OPEN) || t.contains("[Monitor expired after ") {
@@ -991,7 +1011,6 @@ pub(crate) fn bg_result(prompt: &str) -> bool {
     true
 }
 
-/// gen3 `whisper::enabled`: prompt prose is on, the arrival is no background result, and the model is no local sub-32B.
 fn whisper_enabled(prompt: &str, inject_enabled: bool, words: &BTreeMap<String, String>) -> bool {
     inject_enabled && !bg_result(prompt) && !local_sub_32b(words.get("FLEET_MODEL_FAMILY").map_or("", String::as_str))
 }
@@ -1003,8 +1022,6 @@ pub(crate) fn is_peer_wake_or_handback(prompt: &str, now: f64) -> bool {
 
 // ---------- the rendered sample ----------
 
-/// What the prompt chain rendered, as its `whisper_after` effect carries it: each lane's bytes, the pinned lane's
-/// identity (the seen file's `pinned`, gen3 `seen["pinned"]`), the caller's harness words and the project.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Rendered {
     pub pinned: usize,
@@ -1022,14 +1039,23 @@ pub struct Rendered {
     pub withheld_cap: Vec<String>,
     pub withheld_cooled: Vec<String>,
     pub in_context: usize,
-    /// The posture memo's `ending` pair this turn's posture lane leaves (`[arm, rule fingerprint]`, gen3
-    /// `seen["posture"]["ending"]`), written into the seen file once the answer has left; None leaves the memo as it was.
     pub posture_ending: Option<Value>,
+    /// Characters the passive-ending posture line ran past `hooktext.posture_line_chars`, if any (never truncates).
+    pub posture_over_budget: Option<usize>,
+    /// Delivered JIT entries `(typed_id, score, content_fp)` recorded into `seen.fired` / `seen.fps` after the answer leaves.
+    pub(crate) jit_delivered: Vec<(String, f64, String)>,
+    /// Staged ghost-tip pilot log/trace/follow-up payload settled once the answer has left (`ghosttip::settle_after`).
+    pub(crate) ghost_tip: Option<Value>,
 }
 
 impl Rendered {
     /// The `whisper_after` effect this sample travels in, from the answer to its settlement.
     pub fn effect(&self) -> Option<ValidatedEffect> {
+        let jit_delivered: Vec<Value> = self
+            .jit_delivered
+            .iter()
+            .map(|(id, score, fp)| json!([id, score, fp]))
+            .collect();
         ValidatedEffect::from_value(&json!({
             "op": WHISPER_AFTER,
             "args": {
@@ -1049,6 +1075,8 @@ impl Rendered {
                     "withheld_cooled": self.withheld_cooled,
                     "in_context": self.in_context,
                     "posture_ending": self.posture_ending,
+                    "jit_delivered": jit_delivered,
+                    "ghost_tip": self.ghost_tip,
                 },
             },
         }))
@@ -1058,6 +1086,25 @@ impl Rendered {
     fn of(effect: &ValidatedEffect) -> Option<Self> {
         let r = effect.args.get("rendered")?;
         let n = |k: &str| r.get(k).and_then(Value::as_u64).unwrap_or(0) as usize;
+        let jit_delivered = r
+            .get("jit_delivered")
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|item| {
+                        let a = item.as_array()?;
+                        if a.len() == 3 {
+                            let id = a[0].as_str()?.to_string();
+                            let score = a[1].as_f64().or_else(|| a[1].as_i64().map(|i| i as f64))?;
+                            let fp = a[2].as_str()?.to_string();
+                            Some((id, score, fp))
+                        } else {
+                            None
+                        }
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
         Some(Self {
             pinned: n("pinned"),
             reflex: n("reflex"),
@@ -1079,6 +1126,9 @@ impl Rendered {
             withheld_cooled: strings(r.get("withheld_cooled")),
             in_context: n("in_context"),
             posture_ending: r.get("posture_ending").filter(|v| ending_pair(v)).cloned(),
+            posture_over_budget: None,
+            jit_delivered,
+            ghost_tip: r.get("ghost_tip").filter(|v| v.is_object()).cloned(),
         })
     }
 }
@@ -1141,7 +1191,6 @@ fn append_rotating(path: &Path, data: &[u8], max: u64, lock_path: Option<&Path>)
 
 // ---------- the prompt census ----------
 
-/// Gen3 `promptcensus.forms`: lowercase ASCII runs, their parts, and inflection stems (`len >= 4`).
 fn census_forms(text: &str) -> BTreeSet<String> {
     let low = text.to_lowercase();
     let bytes = low.as_bytes();
@@ -1177,7 +1226,6 @@ fn census_forms(text: &str) -> BTreeSet<String> {
     forms
 }
 
-/// Gen3 `promptcensus._read`: `(turns, df)` from disk, or `(0, {})` on missing, torn, or wrong-shape JSON.
 fn census_read(path: &Path) -> (i64, BTreeMap<String, i64>) {
     let Some(pyjson::PyJson::Object(doc)) = read(path) else {
         return (0, BTreeMap::new());
@@ -1204,7 +1252,6 @@ fn census_read(path: &Path) -> (i64, BTreeMap<String, i64>) {
     (turns, df)
 }
 
-/// Gen3 `promptcensus.record`: count non-empty prompt substance forms under `prompt-census.json.lock`.
 fn record_census(state_dir: &Path, substance: &str) {
     const WINDOW: i64 = 4000;
     const CAP: usize = 6000;
@@ -1255,8 +1302,6 @@ fn now_iso() -> String {
 
 // ---------- the settlement ----------
 
-/// An answered `UserPromptSubmit`'s three ledgers (gen3 `record_ups_ledgers` via `ledger_native_prompt`): a
-/// blocked prompt writes nothing, any other writes exactly one inject-ledger row, silent when it delivered nothing.
 pub fn record(env: &Env<'_>, s: &Settlement) {
     if s.event != crate::Event::UserPromptSubmit || blocks(&s.action, s.exit) {
         return;
@@ -1289,7 +1334,22 @@ pub fn record(env: &Env<'_>, s: &Settlement) {
     let fast_path = is_fast_path_kind(arrival.kind) || !whisper_enabled(prompt, inject_enabled, words);
     let ts = now_iso();
     let bytes = delivered_bytes(&s.action);
-    let cap = if fast_path { 0 } else { arrival_cap(arrival.kind, &setting) };
+    let cap = if fast_path {
+        0
+    } else {
+        let flat = arrival_cap(arrival.kind, &setting);
+        if matches!(arrival.kind, TYPED | PEER | AGENT_MSG | HANDBACK) && flat > 0 {
+            let win = crate::inject_format::seat_window_tokens(
+                env.global_dir,
+                env.settings,
+                words,
+                rendered.seat.as_deref(),
+            );
+            crate::inject_format::window_cap(env.settings, win, flat as usize) as i64
+        } else {
+            flat
+        }
+    };
 
     let project = if rendered.has_project {
         rendered.project
@@ -1324,7 +1384,6 @@ pub fn record(env: &Env<'_>, s: &Settlement) {
     row.insert("sig".into(), json!(signatures(prompt)));
     row.insert("timed_out".into(), json!(false));
     row.insert("fast_path".into(), json!(fast_path));
-    // gen3 `process_wall_ms`: the answering process's age, null where /proc cannot say.
     let wall_ms = crate::duty::process_age_s().map(|s| (s * 10_000.0).round() / 10.0);
     row.insert("wall_ms".into(), json!(wall_ms));
     if let Some(why) = unavailable {
@@ -1333,7 +1392,6 @@ pub fn record(env: &Env<'_>, s: &Settlement) {
     if let Some(probe) = hook_probe(&s.payload) {
         row.insert("hook".into(), Value::Object(probe));
     }
-    // The row's own law (gen3 `_whisper.py`): silent <=> nothing delivered.
     if bytes == 0 {
         row.insert("silent".into(), json!(true));
     }
@@ -1352,28 +1410,34 @@ pub fn record(env: &Env<'_>, s: &Settlement) {
     row.insert("writer".into(), json!(LEDGER_WRITER));
     row.insert("_fleet_inject_ledger".into(), json!({"protocol": LEDGER_PROTOCOL, "attempt": attempt}));
 
-    // 1. The inject ledger, under gen1's stable generation lock.
     let state_dir = env.global_dir.join(".state");
     let ledger = state_dir.join("inject-ledger.jsonl");
     let max = setting(LEDGER_MAX_KEY).and_then(Value::as_u64).filter(|n| *n > 0).unwrap_or(u64::MAX);
     let line = format!("{}\n", Value::Object(row));
     append_rotating(&ledger, line.as_bytes(), max, Some(&state_dir.join("inject-ledger.jsonl.lock")));
 
-    // 2. The seen file, with the pinned lane's identity this turn delivered.
+    // 2. The seen file, with the pinned lane's identity and delivered JIT entries this turn delivered.
     if let Some(mut seen) = seen {
         seen.turn = turn;
         if rendered.pinned_block.is_some() {
             seen.pinned = rendered.pinned_block.clone();
         }
-        // The posture line this context heard (gen3 `_whisper._posture`: `seen["posture"] = memo`), beside the memo's
-        // other pairs.
+        for (id, score, fp) in &rendered.jit_delivered {
+            seen.fired.insert(id.clone(), json!([turn, score]));
+            if !fp.is_empty() {
+                seen.fps.insert(id.clone(), Value::String(fp.clone()));
+            }
+        }
         if let Some(pair) = rendered.posture_ending.clone() {
             seen.posture.get_or_insert_with(Map::new).insert("ending".into(), pair);
         }
         seen_save(&seen_dir, session, &seen, &ts);
     }
+    // 2a. Ghost-tip pilot follow-up, predictions, tip and trace (written only after answer left).
+    if let Some(gt) = rendered.ghost_tip.as_ref() {
+        crate::ghosttip::settle_after(env.global_dir, env.settings, gt);
+    }
 
-    // 2b. The prompt census: only for admitted prompts with non-empty substance (gen3 _whisper.py:1390-1394).
     if !s.denied {
         record_census(&state_dir, &arrival.substance);
     }
@@ -1396,10 +1460,16 @@ pub fn record(env: &Env<'_>, s: &Settlement) {
         data.push('\n');
     }
     if !data.is_empty() {
-        append_rotating(&env.global_dir.join(".state").join("moment-ledger.jsonl"), data.as_bytes(), MOMENT_LEDGER_MAX, None);
+        let max = env
+            .settings
+            .get(MOMENT_LEDGER_MAX_KEY)
+            .or_else(|| crate::facts::catalog_default(MOMENT_LEDGER_MAX_KEY))
+            .and_then(Value::as_u64)
+            .filter(|n| *n > 0)
+            .unwrap_or(MOMENT_LEDGER_DEFAULT_MAX);
+        append_rotating(&env.global_dir.join(".state").join("moment-ledger.jsonl"), data.as_bytes(), max, None);
     }
 
-    // 4. The whisper fire log (gen3 _whisper.py:2301 -> firelog.py:132): one line per non-fast-path turn.
     if !fast_path {
         super::firelog::record(
             env,
@@ -1420,14 +1490,10 @@ pub fn record(env: &Env<'_>, s: &Settlement) {
     }
 }
 
-/// Update `<state_dir>/prompt-census.json` serialized under `prompt-census.json.lock` (gen3 promptcensus.py).
 pub(crate) fn record_prompt_census(state_dir: &Path, text: &str) {
     record_census(state_dir, text);
 }
 
-/// The ledger row's `cap` for a turn past the fast path (gen3 _whisper.py:1386-1388, moments.POLICY): a typed turn's
-/// `inject.arrival_cap`, a jit-carrying notice's `inject.arrival_cap_peer` (both 5500 by default), else the kind's
-/// policy literal. A fast-path row says 0 (`_fast_path`), whatever `inject.max_bytes` the answer rendered under.
 fn arrival_cap<'a>(kind: &str, setting: &dyn Fn(&str) -> Option<&'a Value>) -> i64 {
     let dial = |key: &str| setting(key).and_then(Value::as_i64).unwrap_or(5500);
     match kind {
@@ -1439,13 +1505,21 @@ fn arrival_cap<'a>(kind: &str, setting: &dyn Fn(&str) -> Option<&'a Value>) -> i
     }
 }
 
-/// Write one `arrival: "agy-wake"` row to `<global>/.state/inject-ledger.jsonl` (gen3 51f01fb836a8 `_ledger_wake`).
-pub(crate) fn record_agy_wake(global_dir: &Path, settings: &BTreeMap<String, Value>, session: &str, wake: &crate::chains::WakePinned, began: Instant) {
+pub(crate) fn record_agy_wake(
+    global_dir: &Path,
+    settings: &BTreeMap<String, Value>,
+    home: Option<&str>,
+    session: &str,
+    digest: &str,
+    wake: &crate::chains::WakePinned,
+    began: Instant,
+) {
     let (text, admitted, candidates, project) = wake;
     let text_bytes = text.len();
+    let ts = now_iso();
     let deliv: Vec<Value> = admitted.lines.iter().zip(&admitted.ids).map(|(l, id)| json!([id, l.len()])).collect();
     let row = json!({
-        "v": 2, "ts": now_iso(), "project": project.as_deref(), "session": session,
+        "v": 2, "ts": ts, "project": project.as_deref(), "session": session,
         "elapsed_ms": (began.elapsed().as_secs_f64() * 10_000.0).round() / 10.0,
         "sample": { "encoding": "utf-8", "rendered_bytes": text_bytes, "lane_bytes": {"whisper": 0, "pinned": text_bytes, "jit": 0, "reflex": 0} },
         "arrival": "agy-wake", "moments": [], "timed_out": false, "fast_path": false,
@@ -1456,9 +1530,14 @@ pub(crate) fn record_agy_wake(global_dir: &Path, settings: &BTreeMap<String, Val
     let ledger = global_dir.join(".state/inject-ledger.jsonl");
     let max = settings.get(LEDGER_MAX_KEY).and_then(Value::as_u64).filter(|n| *n > 0).unwrap_or(u64::MAX);
     append_rotating(&ledger, format!("{row}\n").as_bytes(), max, Some(&PathBuf::from(format!("{}.lock", ledger.display()))));
+    if !session.is_empty() && !digest.is_empty() {
+        let seen_dir = super::inject_seen_dir(global_dir, settings, home);
+        let mut seen = seen_load(&seen_dir, session);
+        seen.pinned = Some(digest.to_string());
+        seen_save(&seen_dir, session, &seen, &ts);
+    }
 }
 
-/// PreCompact seen-state reset for harnesses listed in `inject.precompact_boundary_harnesses` (Devin by default; gen3 93e114a82526).
 pub(crate) fn precompact_reset(env: &Env<'_>, s: &Settlement) {
     if s.event != crate::Event::PreCompact || blocks(&s.action, s.exit) || s.payload.get("agent_id").is_some_and(super::truthy) { return; }
     let session = s.payload.get("session_id").and_then(Value::as_str).unwrap_or("");
@@ -1469,6 +1548,17 @@ pub(crate) fn precompact_reset(env: &Env<'_>, s: &Settlement) {
         .and_then(Value::as_array)
         .is_some_and(|arr| arr.iter().any(|h| h.as_str().is_some_and(|h| h.trim().eq_ignore_ascii_case(family))));
     if listed { crate::sessionstart::precompact_boundary(env.global_dir, env.settings, env.home, None, session); }
+}
+
+pub(crate) fn postcompact_reset(env: &Env<'_>, s: &Settlement) {
+    if s.event != crate::Event::PostCompact || blocks(&s.action, s.exit) || s.payload.get("agent_id").is_some_and(super::truthy) {
+        return;
+    }
+    let session = s.payload.get("session_id").and_then(Value::as_str).unwrap_or("");
+    if session.is_empty() {
+        return;
+    }
+    let _ = crate::sessionstart::forget_seen_only(env.global_dir, env.settings, env.home, session);
 }
 
 #[cfg(test)]

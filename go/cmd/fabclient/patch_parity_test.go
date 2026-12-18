@@ -9,12 +9,9 @@ import (
 	"sync"
 	"testing"
 
-	"github.com/akapug/fleet-gen5/go/fabclient"
+	"github.com/akapug/fleet/go/fabclient"
 )
 
-// Lane D parity (gen3 tests/fabd/test_patch_snapshot.py class Launch, release d343085b0f08): fab test --patch submits
-// exactly what --ref of the patched commit would, and a refusal submits nothing. Before this, gen5 bin/fabclient (which
-// the kept client routes every --patch call to: 170-gen5_compute.patch computeCompiled) refused "unknown flag \"--patch\"".
 
 func patchLaunchRepo(t *testing.T) (repo, base, baseTree string) {
 	t.Helper()
@@ -195,9 +192,6 @@ func slicesContains(list []string, want string) bool {
 	return false
 }
 
-// Lane D: --fab-source and its explicit triple. A partial triple refuses with gen3's words (computeoptions.take); any
-// source refuses before a fabd call, because gen5 fabd has no source room and would run the job without it. Before, the
-// four flags refused only as "unknown flag".
 func TestLaneDFabSourceRefusesLoudlyAndSendsNothing(t *testing.T) {
 	t.Setenv("FAB_HOME", t.TempDir())
 	repo, _ := initGitBranchRepo(t, "feat/fab-source-parity")

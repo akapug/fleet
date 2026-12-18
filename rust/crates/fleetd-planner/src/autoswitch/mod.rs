@@ -1,18 +1,3 @@
-//! `fleet autoswitch [--dry-run] [--threshold F] [--assume-pct P]`: the account switch at the weekly wall, one engine with a
-//! per-family account adapter. The Claude family (this file) moves the fleet home alias, the one config dir every fleet
-//! seat runs as CLAUDE_CONFIG_DIR, onto the account with the soonest weekly reset that has room; the agy family (`agy`)
-//! relaunches each agy seat onto its next Google account at its weekly floor. Both read the same `rule::Reading`, keep one
-//! state file and one lock, and post through the same seams. Gen3 fleetd/autoswitch.py and fleetd/agyswitch.py (owner
-//! 12-04), consolidated from gen3's Rust port rust/crates/fleetd-bin/src/cli_autoswitch.rs (behaviour, not bytes).
-//!
-//! ONE CLAUDE PASS, in gen3's order: the gauge (the usage reader's record, the routing owner's one cache: no vendor request
-//! here), the wall (week, 5-hour, lock, or the seats' own limit refusals at autoswitch.refusal_min, which make it hard),
-//! the off-home gauge (seats on a config dir of their own, moved onto the fleet home or their lead paged), the candidates
-//! (each account the pane host manages, refused when project-homed, off plan, without a live refresh chain or sharing one),
-//! the pick (`rule::choose`), the proofs (one request per seat model on a blind destination), the switch (the host's door,
-//! then the alias retargeted and verified), and after any move of the alias: the wall parks lifted and the limit dialogs
-//! answered with option 1. `--dry-run` writes, moves, posts and presses nothing.
-//!
 //! EFFECTS ARE OTHER DUTIES' (`Seams`): the pane host's account door and panes, the seat register, relaunch and wall
 //! lifecycle (duty 2), chat and pages (duty 9), the harness keys and precompute (duties 2 and 5). The front binds them; an
 //! arm nothing binds says so in the pass's lines and acts on nothing. Files this duty owns are written here: the state
@@ -69,7 +54,6 @@ pub struct Proc {
     pub headless: bool,
 }
 
-/// A takeability proof's answer (gen3 fleetd/takeproof.py): served, refused, or no usable evidence.
 #[derive(Clone, Debug, Default)]
 pub struct Proof {
     pub ok: Option<bool>,
@@ -82,7 +66,6 @@ pub struct Proof {
 pub struct Relaunch {
     pub why: String,
     pub first_turn: Option<String>,
-    /// gen3 --no-drain (agy: the walled turn has nothing left to finish) against --now.
     pub no_drain: bool,
     /// The Claude move at the seat's turn end (`fleet seat relaunch <seat>`, queued: its exit typed now, held by Claude Code
     /// to the turn end, the seat waker starts it again) rather than `--now`: a seat that is not walled is never cut mid-turn.
@@ -141,6 +124,9 @@ pub enum DialogKey {
     Enter,
 }
 
+/// What proves a line owed where no limit dialog stood: the seat's transcript ends on the refusal.
+const NO_DIALOG: &str = "stopped at a limit refusal with no dialog";
+
 /// The words a front's refusal carries for a dialog write already spent on this pane and conversation generation
 /// (fleetd-seats' fence claim): it is never asked again, and the seat is told by hand.
 pub const DIALOG_SPENT: &str = fleetd_seats::duty::FENCE_SPENT;
@@ -183,7 +169,6 @@ const PANE_GONE: &str = "terminal_handle_stale";
 /// Other duties' effects, bound by the front. Every arm defaults to NOT_BOUND, never to a pretended success.
 pub trait Seams: Send + Sync {
     fn host_accounts(&self) -> Result<Vec<HostAccount>, String> { Err(NOT_BOUND.into()) }
-    /// Why the host's switch would disturb running panes, or None (gen3 Orca switch_ready).
     fn host_exposure(&self) -> Result<Option<String>, String> { Ok(None) }
     fn host_select(&self, _id: &str) -> Result<(), String> { Err(NOT_BOUND.into()) }
     fn census(&self) -> Result<Vec<Proc>, String> { Err(NOT_BOUND.into()) }
@@ -211,10 +196,11 @@ pub trait Seams: Send + Sync {
     /// One Enter only while `binding` still owns the pane, the seat is not held and the screen read last still passes
     /// `expect` (option 1 selected). Check and press under pane custody; `Err` must mean no Enter was sent. `Ok` with
     /// `confirmed` false is an Enter the host may have typed: spent, never pressed again.
-    fn enter(&self, _seat: &str, _binding: &DialogBinding, _expect: &dyn Fn(&str) -> bool) -> Result<DialogSent, String> { Err(NOT_BOUND.into()) }
+    /// `refusal` is the limit refusal it answers ([`Pass::walled_at`]), claimed once each; empty, the conversation generation's one.
+    fn enter(&self, _seat: &str, _binding: &DialogBinding, _refusal: &str, _expect: &dyn Fn(&str) -> bool) -> Result<DialogSent, String> { Err(NOT_BOUND.into()) }
     /// One line through the empty-composer typer only while the screen still passes `expect` (the dialog gone), under the
     /// same identity and hold fence as `enter`. `Err` must mean no line was sent.
-    fn type_line(&self, _seat: &str, _binding: &DialogBinding, _line: &str, _expect: &dyn Fn(&str) -> bool) -> Result<DialogSent, String> { Err(NOT_BOUND.into()) }
+    fn type_line(&self, _seat: &str, _binding: &DialogBinding, _refusal: &str, _line: &str, _expect: &dyn Fn(&str) -> bool) -> Result<DialogSent, String> { Err(NOT_BOUND.into()) }
     /// One key at Claude Code's account question, under the same identity, presence, hold and claim fence as `enter`:
     /// pressed only while the screen read last still passes `expect` (this very page with its cursor on the row the key was
     /// chosen for). `step` names the press, so each is claimed once per conversation generation. `Err` must mean no key
@@ -227,10 +213,10 @@ pub trait Seams: Send + Sync {
     fn held(&self, _seat: &str) -> Result<Option<String>, String> { Err(NOT_BOUND.into()) }
     /// The quota banner on the seat's own pane, or None (agy's wall).
     fn pane_wall(&self, _seat: &str) -> Result<Option<String>, String> { Err(NOT_BOUND.into()) }
-    /// Why the seat's own process still runs work — duty 2's verdict, the word `fleet seat state` shows: its turn mid, or
-    /// a live tool process of its own past its turn end (its helpers, a fab job; fleetd_seats::working). `None` is a seat
-    /// read between turns, and an `Err` is UNKNOWN: neither is evidence of work. The agy pass asks it before it treats a
-    /// wall park or banner as in force, so a seat waiting on its helpers is never read as quiet (12-12 23:55Z).
+    /// Why the seat's own process still runs work — duty 2's verdict, the word `fleet seat state` shows: its turn mid,
+    /// or a live tool process of its own past its turn end (its helpers, a fab job; fleetd_seats::working). `None` is a
+    /// seat read between turns, and an `Err` is UNKNOWN: neither is evidence of work. The agy pass asks it before it
+    /// treats a wall park or banner as in force, so a seat waiting on its helpers is never read as quiet.
     fn working(&self, _seat: &str) -> Result<Option<String>, String> { Err(NOT_BOUND.into()) }
     /// One chat row as the autoswitch machine label, in `room` or as a DM to `dm`, once per `key`.
     fn say(&self, _room: &str, _text: &str, _dm: Option<&str>, _key: Option<&str>) -> Result<(), String> { Err(NOT_BOUND.into()) }
@@ -257,8 +243,6 @@ pub(crate) struct NoDoors;
 #[cfg(test)]
 impl Seams for NoDoors {}
 
-/// Live pass worker handles per state root so a stopping front waits for its own running pass to save state
-/// (gen3 `a8b7127861b2`: the pass thread is not a daemon).
 static LIVE_PASSES: OnceLock<Mutex<BTreeMap<PathBuf, Vec<std::thread::JoinHandle<()>>>>> = OnceLock::new();
 
 fn pass_key(root: &Path) -> PathBuf {
@@ -345,12 +329,6 @@ pub fn serve(call: &Verb, args: &[String]) -> CliAnswer {
     }
 }
 
-/// How long the verb waits for its live pass before it answers that the pass is still running: `autoswitch.answer_s`,
-/// which sits under fleetd's handler bound only when the body starts at the call's receipt. A body that started late (a
-/// loaded front, gen3 12-05 00:23am PT on ab01b372: every pass answered handler_deadline at 30 s, outcome unknown) has spent
-/// part of the bound already, so the slack answer_s leaves below the bound is kept, counted from the receipt:
-/// min(answer_s, left - (whole - answer_s)), never below 0 (gen3 f7eed46d4792 fleetd/autoswitch.py serve). `whole` is the
-/// bound the front gives a `cli.run` body: its `fleetd.handler_deadlines_s` entry, else `fleetd.handler_timeout_s` (30 s).
 fn answer_budget(s: &Settings, deadline: Option<std::time::Instant>) -> f64 {
     let budget = s.number("autoswitch.answer_s").unwrap_or(20.0);
     let Some(expires) = deadline else { return budget };
@@ -515,20 +493,16 @@ fn parse_args(args: &[String]) -> Result<(bool, Option<f64>, Option<f64>), CliAn
     Ok((dry, threshold, assume))
 }
 
-/// The verb over a state root (gen3's fleet global dir) and its seams: argv law, the lock, the Claude pass, the agy pass.
 pub fn run(root: &Path, args: &[String], now: f64, seams: &dyn Seams) -> CliAnswer {
     let (dry, threshold, assume) = match parse_args(args) { Ok(p) => p, Err(ans) => return ans };
     let s = match Settings::load(root) { Ok(s) => s, Err(why) => return CliAnswer::refuse(1, format!("fleet autoswitch: UNKNOWN: {why}")) };
     run_loaded(root, s, seams, now, dry, threshold, assume, true, "pass")
 }
 
-/// The head of the log line a pass a limit refusal started writes (gen3 kick_on_refusal).
 pub const KICK_HEAD: &str = "kick: a limit refusal started this pass";
 
-/// One pass under the lock. `moves`: whether it may move a running seat (`may_move_seats`). A live pass appends ONE line to
-/// `autoswitch.log_file`, `<log_as>: <its lines joined by "; ">` (the setting's own doc: one line per pass, the same lines the
-/// verb prints); before 12-11 only a kick or a panic wrote there, so the file went quiet whenever no seat hit a limit
-/// (12-10 10:43Z on, while the timer passed every 300 s into the journal alone). A dry run writes nothing.
+/// One pass under the lock. `moves`: whether it may move a running seat (`may_move_seats`). A dry run writes
+/// nothing.
 #[allow(clippy::too_many_arguments)]
 fn run_loaded(root: &Path, s: Settings, seams: &dyn Seams, now: f64, dry: bool, threshold: Option<f64>, assume: Option<f64>, moves: bool, log_as: &str) -> CliAnswer {
     let log = log_path(root, &s);
@@ -673,7 +647,6 @@ impl<'a> Pass<'a> {
         crate::meters::expand(&self.s.text(key).replace("{fleet}", &fleet))
     }
 
-    /// One chat row in autoswitch.chat_room (gen3 _say); a dry pass and a failed post are said, never raised.
     pub fn say(&self, text: &str) -> String {
         if self.dry {
             return "would post".into();
@@ -774,8 +747,6 @@ impl<'a> Pass<'a> {
         }
     }
 
-    /// A page to the seat's lead, never by the name of a lead that rests or is archived (or whose record will not read):
-    /// the row then goes to the room (gen3 ops.lead_candidates passes such a name over).
     fn page_lead(&self, seat: Option<&str>, body: &str, key: &str) -> String {
         self.page_to(seat.map(|s| self.seams.lead(s)).unwrap_or(Ok(None)), body, key)
     }
@@ -875,7 +846,6 @@ fn holds_prefix(longer: &Path, prefix: &Path) -> std::io::Result<bool> {
     }
 }
 
-/// The account a config dir's own .claude.json names (gen3 credhomes.claude_email).
 fn email_of(dir: &Path, max: u64) -> Option<String> {
     let doc = read_json(&dir.join(".claude.json"), max).ok()?;
     let email = doc["oauthAccount"]["emailAddress"].as_str()?.trim().to_lowercase();
@@ -992,8 +962,7 @@ impl Pass<'_> {
     }
 
     // -- the readings ------------------------------------------------------------------------------------------------
-    /// (live reading or why not, held (percent, reset, at) from the usage reader's record) for one account. The record is
-    /// the routing owner's one cache (gen3 usageread.fetch over orcaread): a reading inside orcaread.max_age_s is MEASURED.
+    /// (live reading or why not, held (percent, reset, at) from the usage reader's record) for one account.
     fn usage(&self, email: &str) -> (Result<Reading, String>, Option<HeldReading>) {
         let path = self.expand("planner.usage_record");
         let doc = match read_json(&path, self.bytes("planner.pace_record_max_bytes")) {
@@ -1023,7 +992,6 @@ impl Pass<'_> {
         [mine, self.usage(email).1].into_iter().flatten().max_by(|a, b| a.2.total_cmp(&b.2))
     }
 
-    /// gen3 `remembered`: the held class; with `owner` (blind destination) the owner's newer reading stands in first.
     fn remembered(&self, email: &str, owner: bool) -> Option<Held> {
         let held = self.newest_held(email);
         let seen = owner.then(|| rule::observed(&self.s.words("capacity.observed_readings"), email, held.map(|h| h.2),
@@ -1225,7 +1193,37 @@ impl Pass<'_> {
         out
     }
 
-    /// This account's deduplicated in-window events, the cache of earlier reads included (gen3 _cached_refusals).
+    /// The limit refusal `session` stands at, as (its id, when): the last message of its own thread is the vendor's refusal, so
+    /// no turn runs and the work it broke off is owed a line. A later message, whoever sent it, starts a turn by itself. The
+    /// transcript is read without moving the durable refusal cursors.
+    fn walled_at(&self, home: &Path, session: &str) -> Option<(String, f64)> {
+        let (last, at) = self.last_word(home, session)?;
+        let refused = last["type"] == "assistant" && last["isApiErrorMessage"] == true
+            && rule::is_refusal(&self.s.words("autoswitch.refusal_words"), &error_text(&last), last["error"].as_str(), last["apiErrorStatus"].as_i64());
+        let id = last["uuid"].as_str().or(last["message"]["id"].as_str())?;
+        refused.then(|| (id.to_owned(), at))
+    }
+
+    /// The newest message of `session`'s own thread, by its own time and not by its place: a conversation copied to another
+    /// account has older rows written again behind the refusal (Claude Code 2.1.348).
+    fn last_word(&self, home: &Path, session: &str) -> Option<(Value, f64)> {
+        Self::session_files(home, session, false).iter().filter_map(|path| {
+            let (rows, _, _) = Self::tail_rows(path, self.bytes("autoswitch.refusal_tail_bytes"), "\"message\"", None).ok()?;
+            rows.into_iter().filter(|r| matches!(r["type"].as_str(), Some("user" | "assistant")) && r["isSidechain"] != true && !own_note(r))
+                .filter_map(|r| {
+                    let at = r["timestamp"].as_str().and_then(fleetd_infra::time::UtcTimestamp::parse_iso_utc)?.as_unix_f64();
+                    Some((r, at))
+                }).max_by(|a, b| a.1.total_cmp(&b.1))
+        }).max_by(|a, b| a.1.total_cmp(&b.1))
+    }
+
+    /// The newest message of `session` is a turn's own work, a reply or a tool's result: it went on since its limit dialog.
+    fn went_on(&self, home: &Path, session: &str) -> bool {
+        self.last_word(home, session).is_some_and(|(row, _)| if row["type"] == "assistant" { row["isApiErrorMessage"] != true } else {
+            row["message"]["content"].as_array().is_some_and(|parts| parts.iter().any(|p| p["type"] == "tool_result"))
+        })
+    }
+
     fn cached(&mut self, account: &str, fresh: Vec<Event>, floor: f64) -> Vec<Event> {
         let window = self.num("autoswitch.refusal_window_s");
         let mut all: Map<String, Value> = Map::new();
@@ -1252,7 +1250,6 @@ impl Pass<'_> {
         got
     }
 
-    /// (wall why, under-the-bar line) at autoswitch.refusal_min events (gen3 _refusal_wall).
     fn refusal_wall(&self, got: &[Event], where_: &str) -> (Option<String>, Option<String>) {
         let Some(first) = got.first() else { return (None, None) };
         let bar = (self.num("autoswitch.refusal_min") as usize).max(1);
@@ -1275,6 +1272,12 @@ impl Pass<'_> {
     fn account_of_home(&self, home: &Path) -> String {
         email_of(home, self.bytes("autoswitch.claude_json_max_bytes")).unwrap_or_else(|| real(home).unwrap_or(home.to_path_buf()).display().to_string())
     }
+}
+
+/// Claude Code's record of a command it ran itself, the limit menu's among them: a user row that starts no turn.
+fn own_note(row: &Value) -> bool {
+    let text = error_text(row);
+    row["type"] == "user" && ["<command-name>/rate-limit-options<", "<local-command-"].iter().any(|own| text.trim_start().starts_with(own))
 }
 
 fn error_text(row: &Value) -> String {
@@ -1323,15 +1326,7 @@ fn reset_said(s: &Settings, text: &str, now: f64) -> Option<f64> {
     Some(want - zone.offset_at((want - zone.offset_at(now as i64) as f64) as i64) as f64)
 }
 
-/// The settings the candidate evidence is stamped with: exactly the rule keys the switch's decision reads, so a reader drops
-/// evidence when, and only when, an input to that decision changes. The switchrule block is `rule::Rule::of` (its walls,
-/// rooms, reading bounds, live-only, blind destination, pool plan, order, exclusions, proof models and freshness, reset
-/// assumption, notice rounding) plus the owner-observed readings the blind destination stands on
-/// (`capacity.observed_readings`). gen3 stamps the pace record's 38 keys instead (pacefacts.STAMP_KEYS, reused at
-/// fleetd/autoswitch.py:930), so it drops switch evidence on evenpace/claudepace/capacity_pool edits the switch never reads,
-/// and keeps it across the four switchrule keys it reads unstamped (ledger autoswitch-evidence-config-stamp-bytes).
-/// `every_switch_rule_key_the_sources_read_is_stamped_into_the_evidence` and
-/// `the_evidence_stamp_holds_no_key_the_switch_does_not_read` hold it equal to the keys the autoswitch sources read.
+/// The settings the candidate evidence is stamped with: exactly the rule keys the switch's decision reads, so a reader drops evidence when, and only when, an input to that decision changes.
 pub const STAMP_KEYS: [&str; 17] = ["capacity.observed_readings", "switchrule.blind_destination", "switchrule.excluded_homes",
     "switchrule.fallback_order", "switchrule.hard_wall_pct", "switchrule.notice_round_s", "switchrule.pool_plan",
     "switchrule.proof_fresh_s", "switchrule.proof_models", "switchrule.reading_max_age_s", "switchrule.reading_stale_pct",
@@ -1340,9 +1335,6 @@ pub const STAMP_KEYS: [&str; 17] = ["capacity.observed_readings", "switchrule.bl
 
 impl Pass<'_> {
     // -- the candidates ----------------------------------------------------------------------------------------------
-    /// One row per account the pane host manages, with its reading and basis (gen3 `candidates`).
-    /// No switch lands on a login that is itself inside `autoswitch.login_end_leave_s` of its end (the next pass would leave
-    /// it again); a fleet home that is `leaving` for that reason takes any login that outlasts its own.
     fn candidates(&mut self, accounts: &[HostAccount], retiring: &str, leaving: Option<&login_end::Leaving>) -> Vec<Row> {
         let floor = leaving.map_or(self.now + self.leave_s(), |l| l.until.max(self.now));
         let on = self.alias_target();
@@ -1422,7 +1414,6 @@ impl Pass<'_> {
         rows
     }
 
-    /// The owner's reading stands in for each held or unmeasured switchable row (gen3 `with_observed`).
     fn with_observed(&self, rows: &mut [Row]) {
         for row in rows.iter_mut().filter(|r| r.switchable && (r.unmeasured || r.basis.as_deref().is_some_and(|b| b != MEASURED))) {
             if let Some(h @ Held::Observed(_)) = self.remembered(&row.email, true) {
@@ -1433,8 +1424,6 @@ impl Pass<'_> {
         }
     }
 
-    /// Stamp each blind candidate with its takeability for every model the seats run (gen3 `prove_rows`): the owner's
-    /// reading may refuse it, a fresh held proof answers, else (when `run`) one request per model. A dry pass runs none.
     fn prove_rows(&mut self, rows: &mut [Row], hard: bool, run: bool) -> Vec<String> {
         let models = self.rule.models.clone();
         let mut held = self.get("proofs").as_object().cloned().unwrap_or_default();
@@ -1711,10 +1700,6 @@ impl Pass<'_> {
         lines
     }
 
-    /// Gauge every account a live seat burns off the fleet home; at its wall move that seat onto the fleet home or page
-    /// its lead (gen3 `off_home_pass`). At most autoswitch.off_home_gauge_max dirs a pass, rotating by a cursor.
-    /// `onto` is whether the fleet home may take a moved seat this pass: Err names why not (no account resolved, its gauge
-    /// unread, its own wall), and a walled off-home seat is then paged, never moved onto it.
     fn off_home(&mut self, threshold: Option<f64>, onto: Result<Option<(String, f64)>, String>) -> Vec<String> {
         let cap = self.num("autoswitch.off_home_gauge_max").max(0.0) as usize;
         let Some(alias) = self.alias() else { return vec![] };
@@ -1724,8 +1709,6 @@ impl Pass<'_> {
             lines.extend(self.prove_moves(&alias, procs));
             lines.extend(self.release_unknown(&alias, procs));
         }
-        // THE REHOME PINS come before the gauge budget and the fleet home's own gauge: an expired pin moves its seat back
-        // whatever either reads (codex read-after fb44dbe5). A pinned seat is never gauged here.
         let pinned = self.pins(&alias, &census, &mut lines);
         if cap == 0 {
             return lines;
@@ -1802,13 +1785,6 @@ impl Pass<'_> {
             let excluded = self.rule.excluded(&email);
             let why = refusal_why.clone().or_else(|| reading.as_ref().and_then(|r| self.rule.wall(r, threshold.map(|t| t * 100.0))));
             let pool = l.as_ref().is_some_and(|l| !l.plan.is_empty() && !self.rule.pool_plan.is_empty() && l.plan.starts_with(&self.rule.pool_plan));
-            // THE RESET ORDER (owner 12-11 01:20Z: "shouldn't that autoswitch after hy@ is out?"): the pool is spent soonest
-            // reset first, so a seat on a pool account that resets LATER than the fleet home's, while the fleet home holds,
-            // is moved onto it at its turn end, never cut mid-turn. gen3 moved an off-home seat only at its own wall; this
-            // extends that rule (fleet store fleet-autoswitch-at-the-wall: target the account resetting soonest with room).
-            // Only on a measured reading of ANOTHER account than the fleet home's, resetting later by more than
-            // ORDER_MARGIN_S: a reset read a minute apart (pug@ 09:59Z, then 10:00Z) or a seat on the fleet home's own
-            // account through another dir is never a reason to stop a seat.
             let order = if why.is_some() || excluded || !pool || basis != MEASURED { None } else {
                 match (&onto, reading.as_ref().and_then(|r| r.resets_at)) {
                     (Ok(Some((home_email, home))), Some(own)) if *home_email != email && own > *home + ORDER_MARGIN_S => Some(format!(
@@ -1928,10 +1904,6 @@ home waits on the timer's autoswitch.run grant, so it still burns that account."
                     Moved::Unknown => "move UNKNOWN: the new process did not start, and whether its old process ended did not read; nothing is started or retried",
                     Moved::Refused => "move REFUSED",
                 }));
-                // A refused move leaves the seat on its walled account: its lead is paged (keyed to this wall, so a pass that
-                // is refused again writes no second row), where gen3 said it only into the room (autoswitch.py :1249).
-                // A start the host accepted is not a resumed session: the success row waits for the census to show the seat's
-                // process on the fleet home holding its session (`prove_moves`, next passes).
                 if turn_end {
                     if let (Some(s), false) = (&seat, ok) {
                         if how == Moved::Refused {
@@ -1968,10 +1940,6 @@ home waits on the timer's autoswitch.run grant, so it still burns that account."
         lines
     }
 
-    /// THE REHOME PINS (meta row 89ac837f): each seat record carrying `rehome_pin` (`fleet seat rehome --pin-until --because`).
-    /// While a pin holds, its seat is not off-home: it is neither gauged, paged nor moved. Once it has expired, the seat
-    /// goes back onto the fleet home (`unpin`). Returns the seats this pass treats as pinned, live pin or expired, which
-    /// the off-home gauge then skips; a pin whose until does not read is said and its seat is gauged as unpinned.
     fn pins(&mut self, alias: &Path, census: &Result<Vec<Proc>, String>, lines: &mut Vec<String>) -> BTreeSet<String> {
         let records = match self.seams.records() {
             Ok(r) => r,
@@ -2145,8 +2113,7 @@ relaunch carries the transcript.", from.display());
         format!("off home {seat}: {why}; nothing moved; {page}")
     }
 
-    /// End every live wall park the alias moved out from under: bound to the alias, parked before it last moved. The
-    /// integrator and each seat's lead get one row each; a refused lift is paged once per episode (gen3 `lift_parks`).
+    /// End every live wall park the alias moved out from under: bound to the alias, parked before it last moved.
     fn lift_parks(&mut self, moved: Option<f64>) -> Vec<String> {
         use fleetd_seats::lifecycle::{PARK_FIELD, PARK_TERMINAL};
         let Some(alias) = self.alias() else { return vec![] };
@@ -2232,16 +2199,9 @@ relaunch carries the transcript.", from.display());
     /// option 1 gets ONE Enter (never a digit, an arrow or option 3), is read again, and once the dialog is gone is typed
     /// one `resume_line`. -> (lines, complete: every pane on the fleet home was read and answered or proved clear).
     ///
-    /// AT MOST ONE ATTEMPT PER CONVERSATION GENERATION (meta, task/13793, meld 99425009 condition 1). After each send the
-    /// screen is read again; a send whose outcome is UNKNOWN, an Enter after which no read proves the same dialog clear, a
-    /// line no read proves out of the input box, or a second dialog in a generation already answered is STUCK: its debt is
-    /// kept (`dialog_stuck` beside `dialog_pending`), nothing more is sent to that generation, and the seat's lead is told
-    /// once (a keyed row naming the seat). Every real send's measured window (condition 2) is in the pass's line, which the
-    /// live pass appends to `autoswitch.log_file`. `autoswitch.dialog_auto_send` off sends nothing and reads as unbound.
-    ///
-    /// A seat no process of which is running (the census) holds nothing once it is archived or its pane handle is dropped:
-    /// no later pass could read that pane either, and a debt it owed ended with its process (12-15: nine such seats held
-    /// the switch unrecorded on every pass). A running seat whose pane does not read still holds it.
+    /// A seat no process of which is running (the census) holds nothing once it is archived or its pane handle is
+    /// dropped: no later pass could read that pane either, and a debt it owed ended with its process. A running seat
+    /// whose pane does not read still holds it.
     ///
     /// THE ACCOUNT QUESTION COMES FIRST (`account_question`): it covers the pane until it is answered. `look` is the pass
     /// after the switch was recorded: only a running seat's pane is read, and only for that question.
@@ -2269,6 +2229,9 @@ relaunch carries the transcript.", from.display());
         let mut pending = self.get("dialog_pending").as_object().cloned().unwrap_or_default();
         let mut stuck = self.get("dialog_stuck").as_object().cloned().unwrap_or_default();
         let mut done = self.get("dialog_done").as_object().cloned().unwrap_or_default();
+        // When the fleet home moved, as its link says; a pass that just moved it reads this moment.
+        let moved = alias.symlink_metadata().ok().map(|m| m.mtime() as f64);
+        let grace = self.num("autoswitch.refusal_window_s");
         let mut asked = self.get("account_question").as_object().cloned().unwrap_or_default();
         asked.retain(|seat, _| records.iter().any(|(s, _)| s == seat));
         let mut gone = Vec::<String>::new();
@@ -2340,8 +2303,20 @@ relaunch carries the transcript.", from.display());
             } else {
                 (pane, false)
             };
-            if look && !copied {
+            // THE WALL THE MOVE ENDED: the refusal this seat stands at came from the account it left. One after fleet's own line
+            // for this move is the new account's, and so is one long after the move.
+            let walled = target.as_ref().zip(pane.binding.as_ref()).and_then(|(home, b)| self.walled_at(home, &b.session)).filter(|(_, at)| {
+                moved.is_some_and(|m| *at < m + grace && done.get(&seat).and_then(|d| d["at"].as_f64()).is_none_or(|told| told < m || *at < told))
+            });
+            if look && !copied && walled.is_none() {
                 continue;
+            }
+            // A stuck answer to an earlier refusal says nothing of this one.
+            if let (Some((_, at)), Some(old)) = (&walled, stuck.get(&seat).and_then(|s| s["at"].as_f64())) {
+                if old < *at {
+                    pending.remove(&seat);
+                    stuck.remove(&seat);
+                }
             }
             if copied {
                 // What the conversation before the copy owed ended with it.
@@ -2354,8 +2329,14 @@ relaunch carries the transcript.", from.display());
                 complete = false;
                 continue;
             };
-            let dialog = rule::dialog_state(&pane.screen, last_rows);
-            if dialog == "none" && debt.is_none() {
+            let (refusal, refused_at) = walled.map_or((String::new(), None), |(id, at)| (id, Some(at)));
+            let answered = done.get(&seat).is_some_and(|d| ["pane", "generation", "session"].iter().all(|k| d[*k] == json!(binding)[*k])
+                && refused_at.is_none_or(|at| d["at"].as_f64().is_some_and(|told| at < told)));
+            let mut dialog = rule::dialog_state(&pane.screen, last_rows);
+            if dialog == "elsewhere" && debt.is_none() && !answered && !self.dry && matches!(self.seams.held(&seat), Ok(None)) {
+                dialog = self.cursor_to_stop(&seat, &binding, &refusal, &pane.screen, last_rows, settle, &mut lines);
+            }
+            if dialog == "none" && debt.is_none() && (refused_at.is_none() || answered) {
                 continue;
             }
             if dialog == "elsewhere" {
@@ -2401,17 +2382,24 @@ generation ({}); answer its dialog by hand and tell it to continue.", binding.ge
                 let told = self.page_lead(Some(&seat), &body, &key);
                 lines.push(format!("limit dialog {seat}: STUCK, {why}; nothing more is sent to this generation; {told}"));
             };
-            // A person at the pane (the fence's presence gate): nothing was typed and no debt is made, but the lead is told
-            // once per generation, a row kept apart from the stuck one (codex e1d28776): the dialog waits on that person.
             let present = |why: &str| {
                 let body = format!("fleet-autoswitch: limit dialog {seat} was not answered: a person is at its pane ({why}). Nothing was \
 typed; a later pass answers it once the pane is left alone, or answer it by hand.");
                 let key = format!("autoswitch/dialog-present/{seat}/{}", fleetd_infra::crypto::sha256_hex(binding.generation.as_bytes()).get(..16).unwrap_or_default());
                 self.page_lead(Some(&seat), &body, &key)
             };
+            let went_on = || target.as_ref().is_some_and(|home| self.went_on(home, &binding.session));
+            if dialog == "none" && debt.is_some() && !self.dry && went_on() {
+                pending.remove(&seat);
+                lines.push(format!("limit dialog {seat}: read clear, and its transcript shows it went on; typed nothing"));
+                continue;
+            }
             let proof = if dialog == "none" {
-                if self.dry { continue }
-                "read clear after an earlier pass's Enter"
+                if self.dry {
+                    if debt.is_none() { lines.push(format!("limit dialog {seat}: stopped at a limit refusal with no dialog; WOULD type: {}", resume())); }
+                    continue;
+                }
+                if debt.is_some() { "read clear after an earlier pass's Enter" } else { NO_DIALOG }
             } else {
                 if debt.is_some() {
                     lines.push(format!("limit dialog {seat}: waiting for the same dialog to clear after Enter; did not press it again"));
@@ -2421,7 +2409,7 @@ typed; a later pass answers it once the pane is left alone, or answer it by hand
                     lines.push(format!("limit dialog {seat}: WOULD press Enter on option 1 and type: {}", resume()));
                     continue;
                 }
-                if done.get(&seat) == Some(&bound) {
+                if answered {
                     stick("second-dialog", "a second limit dialog in a conversation generation already answered".into(), &mut lines, &mut pending);
                     complete = false;
                     continue;
@@ -2431,7 +2419,7 @@ typed; a later pass answers it once the pane is left alone, or answer it by hand
                     complete = false;
                     continue;
                 }
-                let sent = match self.seams.enter(&seat, &binding, &on_stop) {
+                let sent = match self.seams.enter(&seat, &binding, &refusal, &on_stop) {
                     Ok(sent) => sent,
                     Err(e) if e.contains(DIALOG_SPENT) => {
                         stick("second-dialog", format!("its Enter was already spent on this generation ({e})"), &mut lines, &mut pending);
@@ -2470,7 +2458,14 @@ typed; a later pass answers it once the pane is left alone, or answer it by hand
                 continue;
             }
             let line = resume();
-            let sent = match self.seams.type_line(&seat, &binding, &line, &cleared) {
+            // With no dialog to prove the turn ended, the transcript does, read again at the fence's last look: a message that
+            // came since the first look started a turn of its own, and nothing is typed into that. Nor after a dialog.
+            let standing = |screen: &str| cleared(screen) && if proof == NO_DIALOG {
+                target.as_ref().and_then(|home| self.walled_at(home, &binding.session)).is_some_and(|(id, _)| id == refusal)
+            } else {
+                !went_on()
+            };
+            let sent = match self.seams.type_line(&seat, &binding, &refusal, &line, &standing) {
                 Ok(sent) => sent,
                 Err(e) if e.contains(DIALOG_SPENT) => {
                     stick("second-dialog", format!("{proof}; its line was already spent on this generation ({e})"), &mut lines, &mut pending);
@@ -2502,7 +2497,9 @@ typed; a later pass answers it once the pane is left alone, or answer it by hand
                 continue;
             }
             pending.remove(&seat);
-            done.insert(seat.clone(), bound);
+            let mut told = bound;
+            told["at"] = json!(self.now);
+            done.insert(seat.clone(), told);
             lines.push(format!("limit dialog {seat}: {proof}; told to continue and resume its subagents"));
             if asks {
                 lines.push(format!("account question {seat}: raised by that line; the next pass reads it"));
@@ -2525,6 +2522,28 @@ a seat showing the limit dialog needs Enter on option 1 by hand", unbound.len(),
         (lines, complete)
     }
 
+    /// The limit dialog with its cursor below option 1: one Up at a time, each on a page read to show that very row, until
+    /// option 1 is proven selected. Option 3 spends credits, so no Enter ever goes from here. -> the dialog state read last.
+    #[allow(clippy::too_many_arguments)]
+    fn cursor_to_stop(&self, seat: &str, binding: &DialogBinding, refusal: &str, screen: &str, last_rows: usize, settle: std::time::Duration,
+                      lines: &mut Vec<String>) -> &'static str {
+        let mut at = rule::dialog_cursor(screen, last_rows);
+        while let Some(row) = at.filter(|row| *row > 1) {
+            let sent = self.seams.account_key(seat, binding, DialogKey::Up, &format!("limit/{refusal}/up/{row}"), &|s| rule::dialog_cursor(s, last_rows) == Some(row));
+            match sent {
+                Ok(sent) => lines.push(format!("limit dialog {seat}: Up from option {row} {} ({})", if sent.confirmed { "sent" } else { "UNKNOWN" }, sent.window)),
+                Err(e) => {
+                    lines.push(format!("limit dialog {seat}: Up from option {row} was not sent ({e})"));
+                    return "elsewhere";
+                }
+            }
+            std::thread::sleep(settle);
+            let read = self.seams.pane(seat).ok().flatten().filter(|p| p.binding.as_ref() == Some(binding));
+            at = read.as_ref().and_then(|p| rule::dialog_cursor(&p.screen, last_rows)).filter(|now| *now == row - 1);
+        }
+        if at == Some(1) { "on-stop" } else { "elsewhere" }
+    }
+
     /// After the alias moved: its walled seats' dialogs answered FIRST, and only then the move recorded (`fleet_target`):
     /// a pass that could not read or answer a pane leaves the move unrecorded, so the next pass answers it again.
     fn after_move(&mut self, old: &Path, now_on: &Path, accounts: Result<&[HostAccount], &String>) -> Vec<String> {
@@ -2536,7 +2555,8 @@ a seat showing the limit dialog needs Enter on option 1 by hand", unbound.len(),
     }
 
     /// The switch is recorded, and Claude Code asks its account question only at a seat's next message: each pass within
-    /// `autoswitch.account_question_look_s` of the fleet home's move still looks for it on the running seats.
+    /// `autoswitch.account_question_look_s` of the fleet home's move still looks for it on the running seats, and for a seat
+    /// the account it left refused as the home moved.
     fn look_for_questions(&mut self, now_on: &Path, accounts: Result<&[HostAccount], &String>) -> Vec<String> {
         let moved = self.alias().and_then(|a| a.symlink_metadata().ok()).map(|m| m.mtime() as f64);
         if moved.is_none_or(|at| self.now - at >= self.num("autoswitch.account_question_look_s")) {
@@ -2546,7 +2566,6 @@ a seat showing the limit dialog needs Enter on option 1 by hand", unbound.len(),
     }
 
     // -- the pass ----------------------------------------------------------------------------------------------------
-    /// One Claude pass (gen3 `pass_once`) -> its lines.
     pub fn claude(&mut self, threshold: Option<f64>, assume: Option<f64>) -> Vec<String> {
         // Check the spares even on a hold or unreadable gauge. Share one host list with the switch,
         // and keep delivery after the decision so an alarm cannot delay a needed switch.
@@ -2574,10 +2593,9 @@ a seat showing the limit dialog needs Enter on option 1 by hand", unbound.len(),
         };
         match self.get("fleet_target").as_str().map(PathBuf::from) {
             Some(held) if held != now_on => {
-                // TWO READERS OF ONE FACT: the alias (what the host selected and every seat burns) and `fleet_target` (the
-                // switch this file has recorded). They disagree from a switch until its walled seats' dialogs are answered;
-                // the pass says so every time, never silently (12-10: fleet_target named example-nu@ at 100% for a day while the
-                // host ran hey@, because no pane read is bound on this front and the switch was never recorded).
+                // TWO READERS OF ONE FACT: the alias (what the host selected and every seat burns) and `fleet_target` (the switch
+                // this file has recorded). They disagree from a switch until its walled seats' dialogs are answered; the pass says
+                // so every time, never silently.
                 let said = |p: &Path| email_of(p, max).unwrap_or_else(|| "no account".into());
                 let (was, is) = (said(&held), said(&now_on));
                 lines.extend(self.after_move(&held, &now_on, accounts));
@@ -2833,7 +2851,7 @@ mod prod_panic_audit_tests {
 
     #[test]
     fn audit18_autoswitch_flush_refuses_corrupt_state_overwrite() {
-        let dir = std::env::temp_dir().join(format!("gen5-audit18-autoswitch-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("current-audit18-autoswitch-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join(".state")).unwrap();
         let s = Settings::empty();

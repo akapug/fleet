@@ -1,44 +1,13 @@
-//! A PANE BLOCKED AT ITS CLI'S OWN QUESTION (12-12 06:22Z-09:52Z, fleet-rebuild-devin-swe21): after the seats rehome
-//! (fleet-rebuild-wt -> fleet-gen5-wt) a relaunch ran `devin -r rainy-juice` in the seat's new worktree, and Devin, whose
-//! session store records the directory a session began in (sessions.working_directory, still the old tree), asked
-//! "Resume this session from which directory?" and waited. The seat sat there 3h31m; the board read it Unknown ("its pane
-//! has shown nothing new for 5h10m") until meta answered `3` Enter ("Remember current directory") by hand.
-//!
-//! The process was where fleet put it (its /proc cwd and its tool child's were the gen5 worktree): the start cwd is the
-//! record's worktree (duty `start_cwd`, 4d25b6f47d). The question is the vendor's, so the cure is here, not in the cwd.
-//!
-//! One table, the setting `seats.blocking_prompts` (a list of rows), serves four readers:
-//! - every typed send (crate::host `Typing`, the wrapper every built host has) reads the screen first and writes nothing
-//!   while a row's question is on it ([`asking`]), so no line's Enter answers it (12-15 05:19Z-05:37Z: four Claude seats at
-//!   "This session belongs to another account", "Exit Claude Code" under the cursor, were typed into);
-//! - the turn reader (crate::gather `LiveReads::turn`) names a quiet pane showing a row's question as a turn that is not
-//!   moving, "blocked at a CLI prompt: ...", where it read Unknown;
-//! - every start (`fleet seat start|resume|relaunch`) watches its new pane for a bounded window and, when a row that
-//!   carries an answer shows, sends that answer once ([`answer_watch`]);
-//! - the seat-health pane sensor (crate::health) reads a RUNNING vendor seat's answered row and types its keys once per
-//!   dialog appearance through the one gated typer, `seats.blocking_prompt_repeat_s` bounding the repeats (12-13,
-//!   fleet-seats-expert: fleet-rebuild-grok sat 23min on a permission menu while running).
-//!
-//! A row is `QUESTION` (named, never answered), `QUESTION => KEYS` or `QUESTION => option: TEXT`. KEYS are words, each a
-//! `fleet seat key` name (crate::host::keys, `enter`, never a byte) or printable text typed as written, so Devin's row is
-//! `... => 3 enter`. An option is answered by name ([`answer`]): the cursor is walked to the option whose words start with
-//! TEXT, the screen read after each arrow key, and Enter pressed only on a screen that shows the cursor there; a bare
-//! Enter takes whatever a release draws first (Claude Code 2.1.347 draws "No, exit" first on its folder-trust page).
-//! The question matches a line of the pane's bottom screen window (wrapped over up to [`WRAPS`] rows) that STARTS with it (ANSI stripped, case folded, leading padding/box-drawing/selector glyphs stripped, since Claude Code
-//! 2.1.346 draws its dialogs inside a bordered panel — 12-13 both its dialogs went unseen for a whole watch), so a seat
-//! quoting the question mid-sentence is not read blocked. An empty
-//! list turns both off (the rollback). Claude Code's folder-trust dialog keeps its own guard (crate::trustdialog: a start
-//! refuses at it, and the line reads refusing), because its answer is a person's trust decision, never a typed default.
-//!
-//! A PANE AT ITS CLI'S EMPTY PROMPT (12-12 10:57Z-11:23Z, the same seat): its turn ended at 10:56Z on Devin's empty composer
-//! ("❭ Ask Devin to build features, fix bugs, or work on your code"), its pane kept writing bytes while the screen held
-//! still, so the spinner-stall clock read "a turn that is not moving" and seat-events paged SEAT STUCK at 11:17Z
-//! (23dbf7d0; meta's screen read 36a0764b). The table for that line already existed: `seats.vendor_cli_idle_marker`
-//! (gen3 fleetd/bones/helperpool.py `markers`, one `<cli>=<regex>` word per vendor CLI, matched only while the CLI sits at
-//! its prompt with an EMPTY composer; Devin draws "❭ Guide Devin while it works" while a turn runs). The turn reader
-//! ([`idle_markers`], [`at_idle_prompt`]) reads a pane whose bottom rows match its CLI's word as between turns, ahead of the
-//! spinner stall and the stale frame's Unknown. A CLI with no word reads as before; an empty list turns it off. Grok had none
-//! until 12-15, when a seat whose turn had ended read Unknown for 17 minutes and no wake was typed over four waiting rows.
+//! A row is `QUESTION` (named, never answered), `QUESTION => KEYS` or `QUESTION => option: TEXT`. KEYS are words,
+//! each a `fleet seat key` name (crate::host::keys, `enter`, never a byte) or printable text typed as written, so
+//! Devin's row is `... => 3 enter`. An option is answered by name ([`answer`]): the cursor is walked to the option
+//! whose words start with TEXT, the screen read after each arrow key, and Enter pressed only on a screen that shows
+//! the cursor there; a bare Enter takes whatever a release draws first (Claude Code 2.1.347 draws "No, exit" first
+//! on its folder-trust page). The question matches a line of the pane's bottom screen window (wrapped over up to
+//! [`WRAPS`] rows) that STARTS with it, so a seat quoting the question mid-sentence is not read blocked. An empty
+//! list turns both off (the rollback). Claude Code's folder-trust dialog keeps its own guard (crate::trustdialog: a
+//! start refuses at it, and the line reads refusing), because its answer is a person's trust decision, never a
+//! typed default.
 
 use crate::host::Settings;
 use std::thread::{self, JoinHandle};
@@ -130,10 +99,9 @@ pub fn guarding(settings: &dyn Settings) -> Vec<Prompt> {
 
 /// `line` without what a CLI draws before its words: padding, box-drawing strokes and block elements
 /// (U+2500–U+259F), arrows (U+2190–U+21FF) and the selector/bullet glyphs dialogs lead rows with (❭ ❯ › » · • ◆ >).
-/// Claude Code 2.1.346 draws its dialogs inside a bordered panel (12-13, fleet-seats-expert's relaunch watcher saw
-/// neither the folder-trust nor the session-account dialog in 120 s, both boxed), so a question the pane shows reads
-/// at a line's start only after the drawing is stripped. Quotes and punctuation are NOT stripped: a pasted or quoted
-/// rendering still does not read as the prompt.
+/// Claude Code 2.1.346 draws its dialogs inside a bordered panel, so a question the pane shows reads at a line's
+/// start only after the drawing is stripped. Quotes and punctuation are NOT stripped: a pasted or quoted rendering
+/// still does not read as the prompt.
 fn undecorated(line: &str) -> &str {
     let drawing = |c: char| {
         c.is_whitespace()
@@ -142,11 +110,11 @@ fn undecorated(line: &str) -> &str {
             || matches!(c, '\u{276d}' | '\u{276f}' | '\u{203a}' | '\u{00bb}' | '\u{00b7}' | '\u{2022}' | '\u{25c6}' | '>')
     };
     let mut out = line.trim_start_matches(drawing);
-    // A NUMBERED RADIO ROW's chrome is decoration too (12-13, grok's captured permission menu): Grok Build draws its
-    // permission rows right of a bar as ` ┃ 2 (●) Yes, proceed` — the number, then the radio mark in parens (● on the
-    // highlighted row, ○ off it), then the label — so a row naming the label never matched while the number and the
-    // mark led the line. The strip fires only on the whole `N (glyph)` form (`N` a digit or grok's typed-answer `z`),
-    // which prose does not lead with; a bare numbered list (`1. text`) keeps its number, since lists are common output.
+    // A NUMBERED RADIO ROW's chrome is decoration too: Grok Build draws its permission rows right of a bar as ` ┃ 2
+    // (●) Yes, proceed` — the number, then the radio mark in parens (● on the highlighted row, ○ off it), then the
+    // label — so a row naming the label never matched while the number and the mark led the line. The strip fires only
+    // on the whole `N (glyph)` form (`N` a digit or grok's typed-answer `z`), which prose does not lead with; a bare
+    // numbered list (`1. text`) keeps its number, since lists are common output.
     while let Some(rest) = radio_row(out) {
         out = rest.trim_start_matches(drawing);
     }
@@ -403,8 +371,6 @@ const IDLE_WINDOW: usize = 4;
 /// the composer. Grok's composer and footer read the same idle and mid-turn; the row over them says which.
 const ANCHORED_WINDOW: usize = 12;
 
-/// The empty-prompt patterns a pane running `cli` is read against (gen3 helperpool `Roster.markers`): that CLI's word, none
-/// for a CLI the table names none for, and every word when the CLI is unknown. Unset or unreadable: none.
 pub fn idle_markers(settings: &dyn Settings, cli: Option<&str>) -> Vec<String> {
     let words = settings.words(IDLE_KEY).unwrap_or_default();
     let pairs = words.iter().filter_map(|word| word.split_once('=')).map(|(c, m)| (c.trim(), m.trim())).filter(|(c, m)| !c.is_empty() && !m.is_empty());
@@ -498,8 +464,8 @@ pub(crate) mod tests {
     use super::*;
     use std::sync::{Arc, Mutex};
 
-    /// The question as the CLI draws it in a resumed seat's pane (a lead seat's screen read, 12-12 09:52Z), with a
-    /// synthetic prompt line and folders: the shape is the fixture, the names are not.
+    /// The question as the CLI draws it in a resumed seat's pane, with a synthetic prompt line and folders: the shape
+    /// is the fixture, the names are not.
     pub(crate) const DEVIN_RESUME: &str = "seat@host:~/.fleet/orca-panes$ . '/tmp/orca-launch-0123456789abcdef.sh'\n \
         Resume this session from which directory?\n \u{276d} 1 Session's original directory\n     ~/dev/org/repo-wt/seats/a-seat\n   \
         2 Use current directory once\n     ~/dev/org/other-wt/seats/a-seat\n   3 Remember current directory\n     \
@@ -531,8 +497,8 @@ pub(crate) mod tests {
         assert!(asking(DEVIN_RESUME, &[]).is_none(), "an empty table reads nothing");
     }
 
-    /// GUARD: a CLI only a pane line can wake, with no idle word, reads Unknown once its frame is old, and its wake is never
-    /// typed (12-12 Devin, 12-15 Grok). A new one ships its word, or is listed here until its idle screen is captured.
+    /// GUARD: a CLI only a pane line can wake, with no idle word, reads Unknown once its frame is old, and its wake is
+    /// never typed. A new one ships its word, or is listed here until its idle screen is captured.
     #[test]
     fn every_pane_woken_cli_ships_an_idle_word() {
         const OWED: [&str; 1] = ["cursor"];
@@ -565,18 +531,17 @@ pub(crate) mod tests {
         assert!(at_idle_prompt(screen, &["(".to_owned()]).is_none(), "a marker that does not compile matches nothing");
     }
 
-    /// A real OpenCode pane's bottom rows (12-15, the fleet's own TUI 1.18.35), read from the pane: at its empty prompt
-    /// and mid-turn, at 89 and 148 columns, and a busy seat pane at 48. The pane's agent, model and home are replaced;
-    /// every glyph, word and column is the pane's.
+    /// A real OpenCode pane's bottom rows, read from the pane: at its empty prompt and mid-turn, at 89 and 148 columns,
+    /// and a busy seat pane at 48. The pane's agent, model and home are replaced; every glyph, word and column is the
+    /// pane's.
     pub(crate) const OPENCODE_IDLE: &str = "  \u{2503}\n  \u{2503}\n  \u{2503}\n  \u{2579}/home/op\u{2580}             \u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}129.5K (3%)\u{2580}\u{2580}ctrl+p commands";
     pub(crate) const OPENCODE_TURN: &str = "  \u{2503}\n  \u{2503}\n  \u{2503}\n  \u{2579}\u{2b1d}\u{2b1d}\u{2b1d}\u{2b1d}\u{2b1d}\u{25a0}\u{25a0}\u{25a0} \u{2580}esc interrupt\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}129.5K (3%)\u{2580}\u{2580}ctrl+p commands";
     pub(crate) const OPENCODE_IDLE_WIDE: &str = "  \u{2503}\n  \u{2503}  Builder \u{b7} Example Model OpenCode                                                   /~\n  \u{2579}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\n   /home/op                                                                  130.5K (3%)  ctrl+p commands    \u{2022} OpenCode 1.18.35";
     pub(crate) const OPENCODE_TURN_WIDE: &str = "  \u{2503}\n  \u{2503}  Builder \u{b7} Example Model OpenCode                                                   /~\n  \u{2579}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\n   \u{2b1d}\u{2b1d}\u{25a0}\u{25a0}\u{25a0}\u{25a0}\u{25a0}\u{25a0}  esc interrupt                                                    130.5K (3%)  ctrl+p commands    \u{2022} OpenCode 1.18.35";
     pub(crate) const OPENCODE_TURN_SEAT: &str = "  \u{2503}\n  \u{2503}  Build \u{b7} Example Model OpenCode\n  \u{2579}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\n   \u{25a0}\u{25a0}\u{25a0}\u{25a0}\u{25a0}\u{2b1d}es...upt  \u{2193} 2 subagents \u{b7} 324.0K (8%)";
 
-    /// The same TUI with one typed word in the box, at 89 and 148 columns (a live pane, 12-15 probe, over the seat's
-    /// status row): the word sits on a bar row ABOVE blank bar rows, so a word that starts at the composer's bottom edge
-    /// never sees it and types over a person.
+    /// The same TUI with one typed word in the box, at 89 and 148 columns: the word sits on a bar row ABOVE blank bar
+    /// rows, so a word that starts at the composer's bottom edge never sees it and types over a person.
     pub(crate) const OPENCODE_TYPED: &str = "  \u{2503}\n  \u{2503}  hello\n  \u{2503}\n  \u{2503}  Build \u{b7} SubQ Savant 1.4 Free OpenCode\n  \u{2579}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\n   /home/op            129.5K (3%)\u{2580}\u{2580}ctrl+p commands";
     pub(crate) const OPENCODE_TYPED_WIDE: &str = "  \u{2503}\n  \u{2503}  hello\n  \u{2503}\n  \u{2503}  Build \u{b7} SubQ Savant 1.4 Free OpenCode\n  \u{2579}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\n   /home/op                    130.5K (3%)  ctrl+p commands    \u{2022} OpenCode 1.18.35";
     /// A typed line the box wrapped onto two rows.
@@ -614,10 +579,77 @@ pub(crate) mod tests {
         assert!(at_idle_prompt(OPENCODE_FRESH_SEAT_48, &words).is_none(), "at 48 columns with no hint on the last row the word stays conservative");
     }
 
+    /// Real Apple Silicon Mac capture of OpenCode 2.5.1 in tmux 3.8a: empty composer box (` ┃` x3 + ` ┃ Build auto ·
+    /// Qwen4 local Local` + ` ╹▀▀▀…` + status row). Provider is `Local` (not `OpenCode`), and the right sidebar echoes
+    /// the workspace path after `ctrl+p commands`.
+    pub(crate) const OPENCODE_251_IDLE: &str = concat!(
+        "  \u{2022} fleet seat boot-brief demo po +\n",
+        "\n",
+        "  \u{2503}                                                                                                                                                                                 fleet seat boot-brief demo post\n",
+        "  \u{2503}  Run \"fleet seat boot-brief\", then tell the demo room in one sentence what this project does, with: fleet chat post --room demo \"...\".\n",
+        "  \u{2503}                                                                                                                                                                                 Context\n",
+        "                                                                                                                                                                                    6,649 tokens\n",
+        "     + 2 commands, 3 thoughts                                                                                                                                                       5% used\n",
+        "\n",
+        "     Done. Here's the report:\n",
+        "\n",
+        "     Build \u{b7} Qwen4 local \u{b7} 25.5s \u{b7} 44.0 tok/s\n",
+        "\n",
+        "\n",
+        "  \u{2503}\n",
+        "  \u{2503}\n",
+        "  \u{2503}\n",
+        "  \u{2503}  Build auto \u{b7} Qwen4 local Local\n",
+        "  \u{2579}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\n",
+        "  /private/tmp/fl/demo:main                                                                                                                           6.6K (5%)  ctrl+p commands    /private/tmp/fl/demo:main\n",
+    );
+
+    /// Real Apple Silicon Mac ANSI capture (`capture-pane -e -p`) of the same OpenCode 2.5.1 idle composer.
+    pub(crate) const OPENCODE_251_IDLE_ANSI: &str = concat!(
+        "\x1b[48;2;8;8;8m     \x1b[38;2;118;153;254mBuild\x1b[38;2;128;128;128m \u{b7} Qwen4 local \u{b7} 25.5s \u{b7} 44.0 tok/s\x1b[38;2;255;255;255m                                                                                                                                      \x1b[48;2;20;20;20m\n",
+        "\x1b[48;2;8;8;8m  \x1b[38;2;118;153;254m\u{2503}\x1b[38;2;255;255;255m\x1b[48;2;32;32;32m                                                                                                                                                                             \x1b[48;2;8;8;8m  \x1b[48;2;20;20;20m\n",
+        "\x1b[48;2;8;8;8m  \x1b[38;2;118;153;254m\u{2503}\x1b[38;2;255;255;255m\x1b[48;2;32;32;32m                                                                                                                                                                             \x1b[48;2;8;8;8m  \x1b[48;2;20;20;20m\n",
+        "\x1b[48;2;8;8;8m  \x1b[38;2;118;153;254m\u{2503}\x1b[38;2;255;255;255m\x1b[48;2;32;32;32m                                                                                                                                                                             \x1b[48;2;8;8;8m  \x1b[48;2;20;20;20m\n",
+        "\x1b[48;2;8;8;8m  \x1b[38;2;118;153;254m\u{2503}\x1b[38;2;255;255;255m\x1b[48;2;32;32;32m  \x1b[38;2;118;153;254mBuild\x1b[38;2;255;255;255m \x1b[38;2;128;128;128mauto\x1b[38;2;255;255;255m \x1b[38;2;128;128;128m\u{b7}\x1b[38;2;255;255;255m Qwen4 local \x1b[38;2;128;128;128mLocal\x1b[38;2;255;255;255m                                                                                                                                             \x1b[48;2;8;8;8m  \x1b[48;2;20;20;20m\n",
+        "\x1b[48;2;8;8;8m  \x1b[38;2;118;153;254m\u{2579}\x1b[38;2;32;32;32m\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\u{2580}\x1b[38;2;255;255;255m  \x1b[48;2;20;20;20m\n",
+        "\x1b[48;2;8;8;8m  \x1b[38;2;128;128;128m/private/tmp/fl/demo:main\x1b[38;2;255;255;255m                                                                                                                           \x1b[38;2;128;128;128m6.6K (5%)\x1b[38;2;255;255;255m  ctrl+p \x1b[38;2;128;128;128mcommands\x1b[38;2;255;255;255m  \x1b[48;2;20;20;20m  \x1b[38;2;128;128;128m/private/tmp/fl/demo:main\x1b[38;2;255;255;255m\n",
+    );
+
+    /// TOOTH: OpenCode 2.5.1 with a non-OpenCode provider (`Build auto · Qwen4 local Local`) reads as idle on both
+    /// plain and ANSI captures (including after a short turn whose previous `┃` prompt sits inside the 12-row window),
+    /// while a typed draft inside the `┃` box or an active turn spinner (`esc interrupt`) NEVER reads as idle.
+    #[test]
+    fn opencode_251_local_idle_prompt_and_active_turn_and_draft() {
+        struct Shipped;
+        impl Settings for Shipped {
+            fn get(&self, key: &str) -> Result<serde_json::Value, String> {
+                match key {
+                    IDLE_KEY => Ok(crate::duty::shipped_defaults()[IDLE_KEY].clone()),
+                    other => Err(format!("{other} is not set")),
+                }
+            }
+        }
+        let words = idle_markers(&Shipped, Some("opencode"));
+        assert!(at_idle_prompt(OPENCODE_251_IDLE, &words).is_some(), "OpenCode 2.5.1 local-provider idle prompt must be recognized");
+        assert!(at_idle_prompt(OPENCODE_251_IDLE_ANSI, &words).is_some(), "OpenCode 2.5.1 ANSI-escaped idle prompt must be recognized");
+        // Short turn: previous user prompt box (`  ┃  hi`) is within the bottom 12 non-blank rows.
+        let short_turn = format!("  \u{2503}\n  \u{2503}  hi\n  \u{2503}\n     Hello!\n     Build \u{b7} Qwen4 local \u{b7} 1.2s\n{}", &OPENCODE_251_IDLE[OPENCODE_251_IDLE.rfind("\n\n  \u{2503}\n").unwrap()..]);
+        assert!(at_idle_prompt(&short_turn, &words).is_some(), "short turn with prior prompt box inside 12 rows is still idle");
+        // Negative teeth: typed draft inside the composer box must NOT read as idle.
+        let typed = OPENCODE_251_IDLE.replacen("  \u{2503}\n  \u{2503}\n  \u{2503}\n  \u{2503}  Build auto", "  \u{2503}\n  \u{2503}  hello draft\n  \u{2503}\n  \u{2503}  Build auto", 1);
+        assert!(at_idle_prompt(&typed, &words).is_none(), "typed draft in OpenCode 2.5.1 box must NOT read as idle");
+        let model_like_draft = OPENCODE_251_IDLE.replacen("  \u{2503}\n  \u{2503}\n  \u{2503}\n  \u{2503}  Build auto", "  \u{2503}\n  \u{2503}  Build \u{b7} fake draft\n  \u{2503}\n  \u{2503}  Build auto", 1);
+        assert!(at_idle_prompt(&model_like_draft, &words).is_none(), "draft containing middle dot above model row must NOT read as idle");
+        // Negative teeth: active streaming/working turn (even with workspace path still in right sidebar) must NOT read as idle.
+        let streaming = OPENCODE_251_IDLE.replacen("  /private/tmp/fl/demo:main ", "  \u{2b1d}\u{2b1d}\u{25a0}\u{25a0}\u{25a0}\u{25a0}\u{25a0}\u{25a0}  esc interrupt ", 1);
+        assert!(at_idle_prompt(&streaming, &words).is_none(), "actively streaming OpenCode 2.5.1 turn must NOT read as idle");
+        let subagents = OPENCODE_251_IDLE.replacen("6.6K (5%)", "\u{2193} 2 subagents \u{b7} 6.6K (5%)", 1);
+        assert!(at_idle_prompt(&subagents, &words).is_none(), "OpenCode 2.5.1 with running subagents must NOT read as idle");
+    }
+
     /// The folder-trust dialog as Claude Code 2.1.346 draws it: the heading and option texts are the binary's own
-    /// (strings of ~/.local/share/claude/versions/2.1.346 — 2.1.346 carries no "Do you trust the files in this
-    /// folder" anywhere), inside the bordered panel the TUI draws its dialogs in (meta's screen read of
-    /// fleet-seats-expert's relaunch pane, 12-13 14:58Z, where the watcher saw nothing for 120 s).
+    /// (strings of ~/.local/share/claude/versions/2.1.346 — 2.1.346 carries no "Do you trust the files in this folder"
+    /// anywhere), inside the bordered panel the TUI draws its dialogs in.
     pub(crate) const CLAUDE_TRUST_BOXED: &str = "Savvy?\n\u{256d}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{256e}\n \
         \u{2502} Quick safety check: Is this a project you created or one you trust? \u{2502}\n \
         \u{2502}                                                                            \u{2502}\n \
@@ -631,9 +663,8 @@ pub(crate) mod tests {
         \u{2502} This session belongs to another account. Send a message to see your options. \u{2502}\n \
         \u{2570}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{256f}\n";
 
-    /// TOOTH (12-13, fleet-seats-expert relaunch 14:56Z: "no known CLI prompt showed in its pane within 120s" while
-    /// both dialogs sat boxed in the pane): a question a CLI draws inside a bordered panel, or behind a selector
-    /// glyph, still reads, and a bare quote still does not.
+    /// TOOTH: a question a CLI draws inside a bordered panel, or behind a selector glyph, still reads, and a bare quote
+    /// still does not.
     #[test]
     fn a_boxed_or_glyph_led_question_is_read() {
         let rows: Vec<Prompt> = [
@@ -654,9 +685,9 @@ pub(crate) mod tests {
         assert!(asking(&scrolled, &rows).is_none(), "an answered dialog scrolled out of the window is not read");
     }
 
-    /// TOOTH (12-13): grok's numbered radio rows read their labels — whichever number the menu gives the row and
-    /// whichever row the highlight sits on — while a numbered list in ordinary output keeps its number, so prose is
-    /// still not the prompt.
+    /// TOOTH: grok's numbered radio rows read their labels — whichever number the menu gives the row and whichever row
+    /// the highlight sits on — while a numbered list in ordinary output keeps its number, so prose is still not the
+    /// prompt.
     #[test]
     fn a_numbered_radio_row_reads_its_label() {
         let rows: Vec<Prompt> = ["Yes, proceed"].iter().filter_map(|r| Prompt::parse(r)).collect();
@@ -720,8 +751,6 @@ pub(crate) mod tests {
             || Ok(String::new()), |_| Ok(()), || true, |_| {}).is_none(), "no answerable row: nothing is watched");
     }
 
-    /// The folder-trust page Claude Code 2.1.347 draws, captured 12-15 off a scratch pane 110 columns wide (its folder and
-    /// repository are synthetic): the question goes on in its own line, and the cursor starts on "No, exit".
     pub(crate) const CLAUDE_TRUST: &str = "\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\n\
         \x20Accessing workspace:\n\
         \n\
@@ -752,8 +781,8 @@ pub(crate) mod tests {
         \x20  Yes, I trust this folder\n\
         \x20enter to confirm \u{b7} esc to cancel\n";
 
-    /// The question Claude Code 2.1.347 asks on a session's next message after its account changed (12-15 05:19Z, read off a
-    /// seat's pane; the account is synthetic). Enter on its first option ends the seat.
+    /// The question Claude Code 2.1.347 asks on a session's next message after its account changed. Enter on its first
+    /// option ends the seat.
     pub(crate) const CLAUDE_ACCOUNT: &str = "\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\n\
         \x20This session belongs to another account\n\
         \n\
@@ -822,7 +851,7 @@ pub(crate) mod tests {
         (menu, said)
     }
 
-    /// TOOTH (12-15): the shipped table reads the pages Claude Code 2.1.347 really draws. Its folder-trust row never did: the
+    /// TOOTH: the shipped table reads the pages Claude Code 2.1.347 really draws. Its folder-trust row never did: the
     /// question's line goes on after the "?", and a narrow pane wraps it. The account question had no row at all.
     #[test]
     fn the_shipped_rows_read_the_pages_claude_code_2_1_347_draws() {
@@ -837,7 +866,7 @@ pub(crate) mod tests {
         }
     }
 
-    /// Grok Build's weekly-limit page as a pane drew it for 32 hours (12-15 08:47Z): Enter submits Buy Credits or Upgrade Plan.
+    /// Grok Build's weekly-limit page as a pane drew it for 32 hours: Enter submits Buy Credits or Upgrade Plan.
     const GROK_LIMIT: &str = " \u{2506} rebuild-x`                                              \u{2506}\n\
         \x20                             \u{25bc}\n\
         \x20 \u{2503}\n\
@@ -853,9 +882,9 @@ pub(crate) mod tests {
         \x20 \u{2503}\n\
         \x20 Tab:question  \u{2502}  Ctrl+e:expand thinking         [unified]\n";
 
-    /// TOOTH (12-15): no typed line may reach a page that sells something. The shipped table reads grok's limit page, wrapped
-    /// as a narrow pane wraps it and on one line, names no answer for it, and the watch presses nothing there. Its heading
-    /// alone would be no row: the line goes on with the days left ([`question_at`]).
+    /// TOOTH: no typed line may reach a page that sells something. The shipped table reads grok's limit page, wrapped
+    /// as a narrow pane wraps it and on one line, names no answer for it, and the watch presses nothing there. Its
+    /// heading alone would be no row: the line goes on with the days left ([`question_at`]).
     #[test]
     fn the_shipped_rows_read_groks_limit_page_and_press_nothing_on_it() {
         const SELLS: &str = "Buy credits to keep going now, or upgrade your plan for more weekly usage.";
@@ -873,7 +902,7 @@ pub(crate) mod tests {
         assert!(menu.keys.is_empty() && menu.chose.is_none(), "{said} ({:?})", menu.keys);
     }
 
-    /// TOOTH (12-15): Claude Code 2.1.347 draws "No, exit" first on its folder-trust page, so a bare Enter exits. The answer
+    /// TOOTH: Claude Code 2.1.347 draws "No, exit" first on its folder-trust page, so a bare Enter exits. The answer
     /// moves to the option its row names and presses Enter only there, whichever option the cursor starts on.
     #[test]
     fn a_trust_page_is_answered_on_the_option_its_row_names() {
@@ -887,7 +916,7 @@ pub(crate) mod tests {
         }
     }
 
-    /// TOOTH (12-15): an answer whose option the page does not draw, or whose cursor does not move, never presses Enter.
+    /// TOOTH: an answer whose option the page does not draw, or whose cursor does not move, never presses Enter.
     #[test]
     fn an_answer_that_cannot_reach_its_option_presses_no_enter_and_says_so() {
         let question = "Do you trust the files in this folder?";
@@ -899,9 +928,9 @@ pub(crate) mod tests {
         assert!(said.contains("NOT") && said.contains("Enter was not"), "{said}");
     }
 
-    /// TOOTH (12-15): a bare-Enter row written for an older page (`... => enter`, as a settings file may still carry) reads
-    /// 2.1.347's trust page too, whose cursor starts on "No, exit". It presses nothing and says to name the option; with no
-    /// menu drawn it is pressed as before.
+    /// TOOTH: a bare-Enter row written for an older page (`... => enter`, as a settings file may still carry) reads
+    /// 2.1.347's trust page too, whose cursor starts on "No, exit". It presses nothing and says to name the option;
+    /// with no menu drawn it is pressed as before.
     #[test]
     fn a_bare_enter_row_never_takes_the_option_a_menu_happens_to_start_on() {
         let rows = || vec![Prompt::parse("Quick safety check: Is this a project you created or one you trust? => enter").unwrap()];

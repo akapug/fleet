@@ -1,10 +1,6 @@
-//! Gen5 port of gen3 `fleetd/proxyaddr.py` Watcher: a seat proxy's upstream socket outlives the local address it was bound
-//! to; this notices the address go and restarts the proxy. The read side (`fleet proxywatch addr`) is `proxywatch`; both share
-//! the record `<global>/.state/proxyaddr.json`.
-//!
-//! THE DEFECT (11-10). The owner moved the hub from wired to wifi; a seat's `morph-proxy@` held its one upstream socket on
-//! the removed wired IPv6, and the next request waited on a TCP retransmission timeout: the seat hung about 15 minutes until
-//! the unit was restarted by hand.
+//! THE DEFECT. The owner moved the hub from wired to wifi; a seat's `morph-proxy@` held its one upstream socket on
+//! the removed wired IPv6, and the next request waited on a TCP retransmission timeout: the seat hung about 15
+//! minutes until the unit was restarted by hand.
 //!
 //! EVENT FIRST, BOUNDED BACKSTOP. The kernel's own address groups (rtnetlink NEWADDR/DELADDR, subscribed before the first
 //! reconciliation) mark the address view dirty; a ready batch is drained before one reconciliation. `proxyaddr.sweep_s` is
@@ -16,13 +12,6 @@
 //!
 //! WHAT IT DOES NOT DO. A proxy that is not unit-backed (a `run-*.scope`, a bare process) is named `unrestartable`, never
 //! killed. A process in a matching unit of a manager other than this uid's user manager is not a restart target.
-//!
-//! COST AT REST. The watcher's thread sleeps in one poll(2) over its close bell, the netlink socket and (when the
-//! answers follower is on) its inotify descriptor, with the sweep or retry deadline as the only timeout: with no address
-//! change and no proxy log written it wakes once per `proxyaddr.sweep_s` (300 s: 1/300 wakeups a second), and each wakeup is
-//! one netlink dump plus one read of /proc/net/tcp and tcp6. A start reads neither: the first reconciliation is the
-//! first sweep or the first address event (gen3 reconciled at the start; a front restarted by each release would pay it
-//! at every one, and a removal while it was down is a lost notification the sweep already bounds).
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::io;
@@ -69,7 +58,6 @@ pub const KEEP_LAST: usize = 20;
 /// One datagram's read.
 const RECV_MAX: usize = 65535;
 
-/// `setting(key)` as gen3 reads it at each use, so a settings write needs no restart. Null: unknown.
 pub type Setting = Arc<dyn Fn(&str) -> Value + Send + Sync>;
 
 pub(crate) fn num(s: &Setting, key: &str) -> f64 {
@@ -112,8 +100,7 @@ pub fn wall() -> f64 {
 }
 
 fn euid() -> u32 {
-    static EUID: OnceLock<u32> = OnceLock::new();
-    *EUID.get_or_init(|| std::fs::metadata("/proc/self").map(|m| m.uid()).unwrap_or(u32::MAX))
+    fleetd_infra::peer::effective_uid()
 }
 
 fn round3(x: f64) -> f64 {
@@ -502,8 +489,6 @@ pub fn unit_active(unit: &str) -> (bool, Option<String>) {
     }
 }
 
-/// Why the piece is off (`<global>/pieces/off.json` names it), else None; an unreadable document acts on nothing (gen3
-/// pieces.off_state).
 pub fn piece_off(global: &Path) -> Option<String> {
     match fleetd_infra::fs::read_regular(&global.join("pieces").join("off.json")) {
         Err(e) if e.kind() == io::ErrorKind::NotFound => None,
@@ -957,7 +942,6 @@ impl Core {
         self.save();
     }
 
-    /// The record gen3 `Watcher.status()` writes.
     pub fn status(&self) -> Value {
         let answers = match &self.answers {
             Some(a) => a.status(),
@@ -1110,7 +1094,6 @@ impl Watcher {
         self.watching.load(Ordering::SeqCst)
     }
 
-    /// {name, last, every, since}: this pass's completion clock (gen3 `pass_clock`).
     pub fn pass_clock(&self) -> Value {
         json!({"name": "proxyaddr", "last": *hold(&self.completed), "every": num(&self.setting, "proxyaddr.sweep_s"), "since": self.started})
     }

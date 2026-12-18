@@ -22,9 +22,9 @@ func TestOwnerCriteriaBodyRouting(t *testing.T) {
 		{"fab goal", []string{"revise", "task/1"}, true},
 		{"fab goal", []string{"revise", "task/1", "--criteria"}, true},
 		{"fab goal", []string{"revise", "alpha/1"}, true},
-		// A timed revise of a task row has no body: these spellings hung seats in read(0) for up to 33 h (2026-11-22).
-		{"fab goal", []string{"revise", "task/12746", "--next", "land the fold"}, false},
-		{"fab goal", []string{"revise", "task/12700", "--due", "2026-11-21T12:00:00Z"}, false},
+		// A timed revise of a task row has no body: these spellings hung seats in read(0) for up to 33 h.
+		{"fab goal", []string{"revise", "task/22746", "--next", "land the fold"}, false},
+		{"fab goal", []string{"revise", "task/22700", "--due", "2026-11-21T12:00:00Z"}, false},
 		{"fab goal", []string{"show", "task/1"}, false},
 		{"fleet decide", []string{"file", "card"}, true},
 		{"fab dispatch", []string{"send", "seat", "lane"}, true},

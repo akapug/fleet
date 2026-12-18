@@ -1,13 +1,7 @@
-//! `fleetd/mcpuse.py` ported: the resident MCP-use counters, observed at the native PreToolUse boundary.
-//!
 //! One compact row per seat/server in `<global>/.state/mcp-use/uses.sqlite3`, never a transcript or per-call history.
 //! Reads use memory; each MCP observation upserts one row. Counts are LIFETIME observed calls, explicitly not window
 //! counts. A restart, a failure or a clock discontinuity resets COVERAGE (`since`), never the uses: absence (`unknown`)
 //! becomes measured only after a whole uninterrupted observation window.
-//!
-//! THE PRODUCER RECORDS INTENT, NOT VERDICT: gen3 opens the db before it checks the tool, so a real MCP call
-//! `mcp__<server>__<tool>` is counted whatever the later policy verdict is. A tool that is not MCP records nothing, and
-//! an AMBIGUOUS wire spelling (`mcp__a__b__c`: server or tool contained `__`) is a GAP, never a guessed server.
 //!
 //! THE LAUNCH PROJECTION (the consumer) reads `evidence`: a `measured` window only after full coverage, otherwise
 //! `unknown` with the coverage start, and a caller that prunes MCP config on it must keep everything when it is unknown.
@@ -57,14 +51,11 @@ pub struct Usage {
     wall: f64,
     tick: f64,
     loaded: bool,
-    /// The clocks, injectable as gen3's `Usage(root, clock=, monotonic=)` are: tests drive them, the
-    /// resident uses the real ones.
     clock: fn() -> f64,
     monotonic: fn() -> f64,
 }
 
 impl Usage {
-    /// `Usage(root)` with the real clock (`mcpuse.py:34`: `self.wall, self.tick = clock(), monotonic()`).
     pub fn new(root: &Path) -> Usage {
         Usage {
             root: root.to_path_buf(), db: None, uses: BTreeMap::new(), since: BTreeMap::new(),
@@ -78,11 +69,6 @@ impl Usage {
         let directory = self.root.join(".state").join("mcp-use");
         crate::home::create_private_dir(&directory).map_err(|err| err.to_string())?;
         let path = directory.join("uses.sqlite3");
-        // O_RDWR|O_CREAT|O_NOFOLLOW|O_NONBLOCK|O_CLOEXEC, mode 0600, then the file must be a private owned regular one.
-        // rusqlite CREATES the file itself, so the mode is set at creation here, as gen3's os.open(..., 0o600) does:
-        // sqlite's own default would take the umask's bits (0644 under this node's umask 022), and the verification
-        // below would then refuse every use, leaving windows permanently UNKNOWN and a projection permanently whole.
-        // The verification below stays, as the belt to this brace.
         let mut options = std::fs::OpenOptions::new();
         options.read(true).write(true).create(true).truncate(false).mode(0o600);
         // O_NOFOLLOW through the infra primitive, not a raw std::fs open: a link planted at
@@ -122,7 +108,6 @@ impl Usage {
         Ok(())
     }
 
-    /// Use the given clocks (gen3 `Usage(root, clock=, monotonic=)`), for a deterministic test.
     pub fn with_clocks(mut self, clock: fn() -> f64, monotonic: fn() -> f64) -> Usage {
         self.clock = clock;
         self.monotonic = monotonic;

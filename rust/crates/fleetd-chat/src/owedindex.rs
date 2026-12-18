@@ -1,5 +1,3 @@
-//! Incremental in-memory owed ledger (`gen3 fleetd/chatread/owedindex.py` + `delivery.py:unanswered`).
-//!
 //! Tracks each room log by `(dev, ino, size, mtime_ns, ctime_ns)` and byte offset `off`, folding
 //! only newly appended bytes on warm calls (`O(change)`) and reading only the surviving owed rows
 //! from disk by exact byte span (`start..end`).
@@ -19,7 +17,7 @@ use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 
-const MAX_STORES: usize = 16;
+const MAX_STORES: usize = 128;
 const COMPACT_DEAD_MIN: usize = 1024;
 
 #[derive(Default)]
@@ -168,9 +166,7 @@ impl CompactSaid {
 }
 
 impl CompactSaid {
-    /// Whether a row from `who` (folded) anywhere answered `rid`: its answer ids hold `rid` (a `reply_to`, an ack, or a
-    /// sealed verdict tag's `re=`; the fold reads them through [`FoldRow::answer_of`]). No sender filter: a seat's own
-    /// verdict on a row is its answer (task/13914).
+    /// Whether a row from `who` (folded) anywhere answered `rid`: its answer ids hold `rid` (a `reply_to`, an ack, or a sealed verdict tag's `re=`; the fold reads them through [`FoldRow::answer_of`]).
     fn answered_by(&self, strings: &Interner, who: &str, rid: &str) -> bool {
         let Some(who_id) = strings.get(who) else { return false };
         self.ids.get(rid).is_some_and(|w| w.contains_sorted(who_id))
@@ -198,25 +194,28 @@ macro_rules! ignore_other_json {
 }
 
 #[derive(Default)]
-struct KsigAt(Option<i64>);
+struct KsigAt { at: Option<i64>, shown: Option<Value> }
 
 impl<'de> serde::Deserialize<'de> for KsigAt {
     fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
         struct V;
         impl<'de> Visitor<'de> for V {
-            type Value = Option<i64>;
-            ignore_other_json!(Option<i64>, None);
-            fn visit_str<E: de::Error>(self, _: &str) -> Result<Self::Value, E> { Ok(None) }
+            type Value = KsigAt;
+            ignore_other_json!(KsigAt, KsigAt::default());
+            fn visit_str<E: de::Error>(self, _: &str) -> Result<Self::Value, E> { Ok(KsigAt::default()) }
             fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
-                let mut at = None;
+                let mut sig = KsigAt::default();
                 while let Some(k) = map.next_key::<String>()? {
-                    if k == "at" { at = map.next_value::<Value>()?.as_i64().filter(|a| *a > 0); }
-                    else { map.next_value::<IgnoredAny>()?; }
+                    match k.as_str() {
+                        "at" => sig.at = map.next_value::<Value>()?.as_i64().filter(|a| *a > 0),
+                        "shown_answers" => sig.shown = Some(map.next_value()?),
+                        _ => { map.next_value::<IgnoredAny>()?; }
+                    }
                 }
-                Ok(at)
+                Ok(sig)
             }
         }
-        d.deserialize_any(V).map(KsigAt)
+        d.deserialize_any(V)
     }
 }
 
@@ -224,15 +223,10 @@ impl<'de> serde::Deserialize<'de> for KsigAt {
 struct TextMentions {
     answer_named: Vec<String>,
     recip_canon: Vec<String>,
-    /// gen3 `owedindex._runs`: every casefolded run after an `@` either mention pattern matches, a superset of the names
-    /// the text addresses (the asker applies the exact rule).
     runs: Vec<String>,
-    /// gen3 `address._BROADCAST.search`: an `@all`, `@fleet` or `@everyone`.
     broadcast: bool,
 }
 
-/// gen3 `owedindex._runs` over `_AT_RUNS` (`@([A-Za-z0-9._/-]+)` and `@([^\s@,;:!?()\[\]{}<>"']+)`): each run, the run
-/// without its trailing dots, its first `/` segment and that segment without its trailing dots, casefolded.
 fn at_runs(text: &str) -> Vec<String> {
     let chars: Vec<char> = text.chars().collect();
     let mut out = BTreeSet::new();
@@ -310,7 +304,8 @@ struct FoldRow {
     from: Option<String>,
     id: Option<String>,
     ts: Option<String>,
-    ksig_at: Option<i64>,
+    ksig: Option<KsigAt>,
+    shown: Option<Value>,
     ack: Option<Value>,
     acks: Option<Value>,
     ackstate: Option<String>,
@@ -323,6 +318,7 @@ struct FoldRow {
     tfrom: Option<Value>,
     addressees: Option<Value>,
     origin: Option<String>,
+    foreign: bool,
     mentions: TextMentions,
     tagged: Option<Value>,
 }
@@ -341,7 +337,8 @@ impl<'de> serde::Deserialize<'de> for FoldRow {
                         "from" => r.from = as_opt_str(map.next_value()?),
                         "id" => r.id = as_opt_str(map.next_value()?),
                         "ts" => r.ts = as_opt_str(map.next_value()?),
-                        "ksig" => r.ksig_at = map.next_value::<KsigAt>()?.0,
+                        "ksig" => r.ksig = Some(map.next_value()?),
+                        "shown_answers" => r.shown = Some(map.next_value()?),
                         "ack" => r.ack = Some(map.next_value()?),
                         "acks" => r.acks = Some(map.next_value()?),
                         "ackstate" => r.ackstate = as_opt_str(map.next_value()?),
@@ -354,6 +351,7 @@ impl<'de> serde::Deserialize<'de> for FoldRow {
                         "tfrom" => r.tfrom = Some(map.next_value()?),
                         "addressees" => r.addressees = Some(map.next_value()?),
                         "origin" => r.origin = as_opt_str(map.next_value()?),
+                        "foreign" => r.foreign = map.next_value::<Option<IgnoredAny>>()?.is_some(),
                         "tagged" => r.tagged = Some(map.next_value()?),
                         "text" => r.mentions = map.next_value()?,
                         _ => { map.next_value::<IgnoredAny>()?; }
@@ -425,17 +423,11 @@ impl AliasPolicySnapshot {
     }
 }
 
-/// gen3 `machine.OWNER_RAILS`: the rails an owner's own row arrives on.
-const OWNER_RAILS: [&str; 3] = ["web", "tui", "telegram"];
-
-/// gen3 `owedindex._canon`: the canonical recipient a field names, or nothing.
 fn canon_of(v: Option<&Value>) -> Option<String> {
     v.and_then(Value::as_str).and_then(canonical).filter(|c| !c.is_empty())
 }
 
 impl FoldRow {
-    /// gen3 `owedindex.row_keys` less its `from:` key (no address asker reads it): every name the row may be owed to, a
-    /// superset the asker narrows with its exact rule. An ack is no one's.
     fn address_keys(&self, room: &str, owners: &[String]) -> Vec<String> {
         if truthy(self.ack.as_ref()) { return Vec::new(); }
         let mut keys = Vec::new();
@@ -449,15 +441,16 @@ impl FoldRow {
         }
         if self.mentions.broadcast { keys.push("*".into()); }
         keys.extend(self.mentions.runs.iter().cloned());
-        let from = self.from.as_deref().unwrap_or("").to_lowercase();
-        if self.origin.as_deref().is_some_and(|o| OWNER_RAILS.contains(&o)) && owners.contains(&from) {
+        if crate::needs_act::owner_message_parts(
+            self.origin.as_deref().unwrap_or_default(), self.foreign, self.from.as_deref().unwrap_or_default(), owners,
+        ) {
             keys.push(format!("owner:{room}"));
         }
         keys
     }
 
     fn commit_key(&self) -> Option<i128> {
-        if let Some(at) = self.ksig_at.filter(|a| *a > 0) { return Some(at as i128); }
+        if let Some(at) = self.ksig.as_ref().and_then(|s| s.at) { return Some(at as i128); }
         self.ts.as_deref().and_then(crate::readop::parse_ts_epoch).map(|e| e as i128 * 1_000_000_000)
     }
 
@@ -473,12 +466,16 @@ impl FoldRow {
 
     fn answer_of(&self) -> (BTreeSet<String>, BTreeSet<String>) {
         let mut ids: BTreeSet<String> = self.ack_ids().into_iter().collect();
-        // A sealed verdict tag's `re=` names the row it answers, as a reply_to does (task/13914).
         ids.extend(crate::tags::answer_ids(self.tagged.as_ref()));
         if let Some(reply) = self.reply_to.as_ref().filter(|v| truthy(Some(v))) {
             ids.insert(py_str(reply));
             return (ids, BTreeSet::new());
         }
+        let shown = match &self.ksig {
+            Some(sig) => sig.shown.as_ref(),
+            None => self.shown.as_ref(),
+        };
+        if crate::pending::exact_answers(&mut ids, shown) { return (ids, BTreeSet::new()); }
         let mut named: BTreeSet<String> = self.mentions.answer_named.iter().cloned().collect();
         for v in [self.dm.as_ref(), self.rfrom.as_ref()].into_iter().flatten() {
             if truthy(Some(v)) { named.insert(fold(&py_str(v))); }
@@ -520,7 +517,12 @@ impl FoldRow {
             to.extend(self.mentions.recip_canon.iter().cloned());
             if let Some(rf) = self.rfrom.as_ref().and_then(Value::as_str).and_then(canonical) { to.insert(rf); }
         }
-        if let Some(a) = &author { to.remove(a); }
+        if let Some(a) = &author {
+            to.remove(a);
+            if let Some(group) = ctx.policy.groups.get(a) {
+                for alias in group { to.remove(alias); }
+            }
+        }
         Some(to)
     }
 }
@@ -544,8 +546,6 @@ struct RoomState {
     off: u64, unterminated: bool, fault: Option<&'static str>, had_answers: bool,
     dm_target: Option<String>,
     inline_acks: HashMap<Box<str>, SmallIds>, slots: Vec<u32>,
-    /// Every name a row of this room generation is filed under (gen3 `Index._keys`, by room), interned and sorted: which
-    /// rooms may hold a row for a seat, answered from what is folded, never a walk of the store.
     keys: Vec<u32>,
 }
 
@@ -564,7 +564,6 @@ struct OwedIndex {
     dead: usize,
     alias_policy: AliasPolicySnapshot,
     has_alias_policy: bool,
-    /// gen3 `machine.owner_names()`, read once per catch-up for the `owner:<room>` key.
     owners: Vec<String>,
 }
 
@@ -651,12 +650,24 @@ impl OwedIndex {
             answered_any = true;
             let who_id = self.strings.intern(&who);
             self.said.add_parts(&mut self.strings, who_id, &ids, &named, key, place, end);
+            let mut who_ids: Vec<u32> = vec![who_id];
+            if let Some(group) = ctx.policy.groups.get(&who) {
+                for alias in group {
+                    if let Some(aid) = self.strings.get(alias) {
+                        if !who_ids.contains(&aid) { who_ids.push(aid); }
+                    }
+                }
+            }
             for id in &ids {
                 if let Some(sids) = self.by_id.get(id.as_str()) {
                     let mut all_dead = true;
                     for &s in sids.as_slice() {
                         let sl = &mut self.slots[s as usize];
-                        if sl.to.remove_sorted(who_id) && sl.to.is_empty() {
+                        let mut removed = false;
+                        for &wid in &who_ids {
+                            if sl.to.remove_sorted(wid) { removed = true; }
+                        }
+                        if removed && sl.to.is_empty() {
                             self.live = self.live.saturating_sub(1); self.dead += 1;
                         }
                         if !sl.to.is_empty() { all_dead = false; }
@@ -665,19 +676,30 @@ impl OwedIndex {
                 }
             }
             for n in &named {
-                if let Some(n_id) = self.strings.get(n) {
-                    if let Some(sids) = self.by_pair.get(&(n_id, who_id)) {
-                        for &s in sids {
-                            let sl_room = self.slots[s as usize].room;
-                            let (sdev, sino) = if sl_room == room_id { (dev, ino) } else { self.room_dev_ino(sl_room) };
-                            let sl = &mut self.slots[s as usize];
-                            let after = sl.to.contains_sorted(who_id) && if sl_room == room_id && sdev == dev && sino == ino {
-                                end > sl.end
-                            } else {
-                                matches!((sl.key, key), (Some(k), Some(l)) if l > k)
-                            };
-                            if after && sl.to.remove_sorted(who_id) && sl.to.is_empty() {
-                                self.live = self.live.saturating_sub(1); self.dead += 1;
+                let mut n_ids: Vec<u32> = Vec::new();
+                if let Some(nid) = self.strings.get(n) { n_ids.push(nid); }
+                if let Some(group) = ctx.policy.groups.get(n) {
+                    for alias in group {
+                        if let Some(aid) = self.strings.get(alias) {
+                            if !n_ids.contains(&aid) { n_ids.push(aid); }
+                        }
+                    }
+                }
+                for n_id in n_ids {
+                    for &wid in &who_ids {
+                        if let Some(sids) = self.by_pair.get(&(n_id, wid)) {
+                            for &s in sids {
+                                let sl_room = self.slots[s as usize].room;
+                                let (sdev, sino) = if sl_room == room_id { (dev, ino) } else { self.room_dev_ino(sl_room) };
+                                let sl = &mut self.slots[s as usize];
+                                let after = sl.to.contains_sorted(wid) && if sl_room == room_id && sdev == dev && sino == ino {
+                                    end > sl.end
+                                } else {
+                                    matches!((sl.key, key), (Some(k), Some(l)) if l > k)
+                                };
+                                if after && sl.to.remove_sorted(wid) && sl.to.is_empty() {
+                                    self.live = self.live.saturating_sub(1); self.dead += 1;
+                                }
                             }
                         }
                     }
@@ -702,7 +724,19 @@ impl OwedIndex {
         if to.is_empty() { return; }
         let rid = row.id.clone().unwrap_or_default();
         let who_id = self.strings.intern(&who);
-        to.retain(|name| !self.said.answered(&self.strings, name, &rid, who_id, place, end, key));
+        let sender_ids: Vec<u32> = match ctx.policy.groups.get(&who) {
+            Some(group) => group.iter().filter_map(|a| self.strings.get(a)).collect(),
+            None => vec![who_id],
+        };
+        to.retain(|name| {
+            let answered_by = |cand: &str| {
+                sender_ids.iter().any(|&sid| self.said.answered(&self.strings, cand, &rid, sid, place, end, key))
+            };
+            match ctx.policy.groups.get(name) {
+                Some(group) => !group.iter().any(|a| answered_by(a)),
+                None => !answered_by(name),
+            }
+        });
         if to.is_empty() { return; }
         let frm_str = row.from.as_deref().and_then(canonical).unwrap_or_default();
         let frm = self.strings.intern(&frm_str);
@@ -907,8 +941,15 @@ pub(crate) enum Query<'a> {
     To { names: BTreeSet<String>, only_from_fold: Option<&'a str> },
 }
 
-/// One owed index per chat store this process read, past MAX_STORES dropping those no call holds.
-static INDEXES: OnceLock<Mutex<HashMap<PathBuf, Arc<Mutex<OwedIndex>>>>> = OnceLock::new();
+#[derive(Default)]
+struct StoreIndexes {
+    tick: u64,
+    by_dir: HashMap<PathBuf, (u64, Arc<Mutex<OwedIndex>>)>,
+}
+
+/// One owed index per chat store this process read, past MAX_STORES evicting the least-recently-used
+/// idle store (never bulk-wiping warm sibling stores).
+static INDEXES: OnceLock<Mutex<StoreIndexes>> = OnceLock::new();
 
 impl fleetd_infra::heap::HeapSize for SmallIds {
     fn heap_bytes(&self) -> usize {
@@ -934,7 +975,7 @@ pub(crate) fn census() -> Vec<fleetd_infra::heap::Reading> {
     let Some(all) = INDEXES.get() else { return Vec::new() };
     let reading = Reading::new("chat.owedindex", "owedindex.rs:INDEXES", "the store's owed rows (dead slots compacted), MAX_STORES stores");
     let stores: Vec<(PathBuf, Arc<Mutex<OwedIndex>>)> = match peek(all) {
-        Ok(all) => all.iter().map(|(p, i)| (p.clone(), Arc::clone(i))).collect(),
+        Ok(all) => all.by_dir.iter().map(|(p, (_, i))| (p.clone(), Arc::clone(i))).collect(),
         Err(why) => return vec![reading.skipped(why)],
     };
     let (mut slots, mut bytes, mut sampled) = (0usize, 0u64, false);
@@ -955,10 +996,25 @@ pub(crate) fn census() -> Vec<fleetd_infra::heap::Reading> {
 
 fn store_index(chat_dir: &Path) -> Arc<Mutex<OwedIndex>> {
     let mut g = INDEXES.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(idx) = g.get(chat_dir) { return Arc::clone(idx); }
-    if g.len() >= MAX_STORES { g.retain(|_, v| Arc::strong_count(v) > 1); }
+    g.tick = g.tick.wrapping_add(1);
+    let tick = g.tick;
+    if let Some((used, idx)) = g.by_dir.get_mut(chat_dir) {
+        *used = tick;
+        return Arc::clone(idx);
+    }
+    if g.by_dir.len() >= MAX_STORES {
+        if let Some(victim) = g
+            .by_dir
+            .iter()
+            .filter(|(_, (_, v))| Arc::strong_count(v) == 1)
+            .min_by_key(|(_, (used, _))| *used)
+            .map(|(k, _)| k.clone())
+        {
+            g.by_dir.remove(&victim);
+        }
+    }
     let idx = Arc::new(Mutex::new(OwedIndex::default()));
-    g.insert(chat_dir.to_path_buf(), Arc::clone(&idx));
+    g.by_dir.insert(chat_dir.to_path_buf(), (tick, Arc::clone(&idx)));
     idx
 }
 
@@ -1081,11 +1137,6 @@ fn read_row_span(store: &ChatStore, files: &mut OpenFiles, cache: &mut RowCache,
     Ok(row)
 }
 
-/// What the caught-up index says of the rooms a seat's backlog can be in (gen3 `Index.rooms_for` and `Index.rooms("room")`):
-/// `named` the rooms with a row filed under any of `keys`, plus every room the index could not fold (a room it did not
-/// read may hold a row for the seat, so it is named rather than dropped); `plain` the plain rooms it holds, for a seat's
-/// standing rooms. The first call in a process folds the store once (shared with `chat.pending`); every later one folds
-/// only what was appended.
 pub(crate) struct RoomsFor {
     pub complete: bool,
     pub named: BTreeSet<String>,
@@ -1158,17 +1209,18 @@ pub(crate) fn rooms_for(store: &ChatStore, keys: &BTreeSet<String>) -> RoomsFor 
     RoomsFor { complete, named, plain }
 }
 
-/// Whether `who` answered `rid` in any room: a row from `who` whose answer ids name `rid` (`reply_to`, an ack, or a
-/// sealed verdict tag's `re=`). Uses the caught-up incremental owed index (O(change) per room, keeps its place, never a
-/// fresh scan; the index is the one `chat.pending` folds), so the beacon census may ask it per overdue wake without
-/// adding a read path of its own (task/13914). A room the index cannot read contributes no answer.
+/// Whether `who` answered `rid` in any room: a row from `who` whose answer ids name `rid` (`reply_to`, an ack, or a sealed verdict tag's `re=`).
 pub(crate) fn answered(store: &ChatStore, who: &str, rid: &str) -> bool {
     if who.is_empty() || rid.is_empty() { return false; }
     let idx_arc = store_index(&store.chat_dir);
     let mut idx = idx_arc.lock().unwrap_or_else(|e| e.into_inner());
     let mut faults = Vec::new();
     idx.catch_up(store, &mut faults);
-    idx.said.answered_by(&idx.strings, &fold(who), rid)
+    let folded = fold(who);
+    match idx.alias_policy.groups.get(&folded) {
+        Some(group) => group.iter().any(|a| idx.said.answered_by(&idx.strings, a, rid)),
+        None => idx.said.answered_by(&idx.strings, &folded, rid),
+    }
 }
 
 /// Execute one or more queries against one caught-up snapshot of the incremental owed index.
@@ -1199,17 +1251,25 @@ pub(crate) fn query_batch(store: &ChatStore, queries: &[Query<'_>], faults: &mut
                     || inline_by.is_some_and(|toks| toks.as_slice().iter().any(|&tid| idx.strings.resolve(tid) == want))
             };
             let withdrawn = has_tok(&format!("withdrawn:{frm_name}"))
+                || idx.alias_policy.groups.get(&frm_name).is_some_and(|g| g.iter().any(|a| has_tok(&format!("withdrawn:{a}"))))
                 || matches!(q, Query::From(names) if names.iter().any(|n| has_tok(&format!("withdrawn:{n}"))));
             if withdrawn { continue; }
             let mut to: BTreeSet<String> = sl.to.as_slice().iter().map(|&id| idx.strings.resolve(id).to_string()).collect();
             if file_by.is_some() || inline_by.is_some() {
                 let dm_tag = format!("room:{room_name}");
+                let dm_matches_room = |tok: &str| {
+                    let lane = dm_room(tok);
+                    lane == room_name || idx.alias_policy.links_lanes(&lane, &room_name)
+                };
                 let dm_acked = file_by.is_some_and(|b| {
-                    b.iter().any(|opt| opt.as_deref().is_some_and(|tok| tok != "withdrawn:None" && dm_room(tok) == room_name))
+                    b.iter().any(|opt| opt.as_deref().is_some_and(|tok| tok != "withdrawn:None" && dm_matches_room(tok)))
                 }) || inline_by.is_some_and(|toks| {
-                    toks.as_slice().iter().any(|&tid| dm_room(idx.strings.resolve(tid)) == room_name)
+                    toks.as_slice().iter().any(|&tid| dm_matches_room(idx.strings.resolve(tid)))
                 });
-                to.retain(|n| !(has_tok(n) || (*n == dm_tag && dm_acked)));
+                let acked_by_alias = |n: &str| {
+                    has_tok(n) || idx.alias_policy.groups.get(n).is_some_and(|g| g.iter().any(|a| has_tok(a)))
+                };
+                to.retain(|n| !(acked_by_alias(n) || (*n == dm_tag && dm_acked)));
             }
             if to.is_empty() { continue; }
             let (dev, ino) = idx.room_dev_ino(sl.room);
@@ -1227,6 +1287,31 @@ pub(crate) fn query_batch(store: &ChatStore, queries: &[Query<'_>], faults: &mut
 mod tests {
     use super::*;
     use std::mem::size_of;
+
+    #[test]
+    fn explicit_answer_cannot_settle_another_id_by_naming_its_sender() {
+        use serde_json::json;
+        let root = std::env::temp_dir().join(format!("chat-explicit-{}-{}", std::process::id(), crate::cursor::now_ns()));
+        let store = ChatStore::new(root.join("chat"), root.join("global"));
+        store.ensure_dirs().unwrap();
+        for row in [
+            json!({"ts":"2026-01-01T00:00:00Z", "from":"b", "text":"@a done", "ack":"aaaaaaaaaaaa"}),
+            json!({"ts":"2026-01-01T00:00:01Z", "from":"b", "text":"@a done", "tagged":[{"tag":"verdict","attrs":{"re":"aaaaaaaaaaaa","is":"answer"}}]}),
+        ] {
+            let legacy: FoldRow = serde_json::from_value(row.clone()).unwrap();
+            assert!(legacy.answer_of().1.contains("a"), "existing rows keep their original meaning");
+            let mut posted = serde_json::from_value(row).unwrap();
+            let _lock = store.room_lock("main").unwrap();
+            store.append_row_locked("main", &mut posted, false).unwrap();
+            let stored = serde_json::to_value(posted).unwrap();
+            let new: FoldRow = serde_json::from_value(stored.clone()).unwrap();
+            let (ids, named) = new.answer_of();
+            assert!(ids.contains("aaaaaaaaaaaa"));
+            assert!(named.is_empty(), "{stored} answered {named:?} by name too");
+            assert_eq!(new.answer_of(), crate::pending::answer_of(stored.as_object().unwrap()));
+        }
+        let _ = std::fs::remove_dir_all(root);
+    }
 
     fn table_bytes(cap: usize, slot: usize) -> usize {
         if cap == 0 { return 0; }
@@ -1530,11 +1615,8 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// Gen3 hotfix 7df0ea0fc148: a room file rewritten in place with the same `(dev, ino, size)`
-    /// but moved `(mtime_ns, ctime_ns)` must reopen the fold from byte 0 rather than skipping as
-    /// a zero-byte incremental append.
     #[test]
-    fn gen3_hotfix_7df0ea0fc148_same_inode_rewrite_reopens_the_fold() {
+    fn prior_hotfix_7df0ea0fc148_same_inode_rewrite_reopens_the_fold() {
         use std::io::Write;
         let dir = std::env::temp_dir().join(format!(
             "fleetd-owedindex-7df0ea0fc148-{}-{}",

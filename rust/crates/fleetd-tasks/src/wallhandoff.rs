@@ -1,29 +1,11 @@
-//! gen3 fleetd/queue_pull.py's wall-custody-handoff pass, ported as the pieces a subscription mount binds:
-//! `wall_episodes` (the predicate key), `WallHandoffs` (the fire with its done-set and job budget) and
-//! `wall_handoff` (one parked seat's park-then-offer act) over the custody `Actuator`.
-//!
-//! Gen3 hotfixes: 1bbc15b6 (one custody_read + one reliability_read + shared CAS revisions per pass),
-//! 2cc74f2e (the key is the standing wall episodes' (seat, id, observed_at, phase), never the whole wall-park
-//! state), 71422260 (observed_at rides the key, so a cancel then repark under one episode id is a new key).
-//!
-//! What is NOT ported, exactly as gen3's mount leaves it to composition: `kernel.subscribe` itself (gen5 bones is
-//! the event clock, a different kernel — the mount binds `wall_episodes` as its predicate and `WallHandoffs::fire`
-//! as its body), the wall-park projection that produces the state (duty 5's wallpark port), `fleetd/override.py`
-//! (`force` is always None here, so `blocked` is `native_claims` alone and no move is ever forced), and
-//! `settings_catalog.hold_catalog` inside the custody_live reader (the acquisition's catalog sweep is the reader
-//! composition's, not this pass's — ledger row 1bbc15b6's last clause stays owed there).
 
 use crate::actuator::Actuator;
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
 
-/// gen3 fleetd/seats/wallpark.py `TERMINAL`: an ended wall episode holds nothing to hand off.
 #[allow(dead_code)] // read only by `wall_episodes`, itself unserved until the mount lands
 const TERMINAL: [&str; 2] = ["woken", "cancelled"];
 
-/// One standing wall episode's key fields — gen3 `wall_episodes`' tuple member, in its sort order
-/// (seat, episode id, opening observation, phase).
-///
 /// Crate-internal until the wallpark projection and the kernel subscription mount bind it (the reach law's
 /// REACH_CALLERS_DEAD holds every pub item a composed duty's roots never call): its teeth live in `teeth` below.
 #[allow(dead_code)] // unserved until the mount lands; exercised by `teeth`/`estate_teeth`
@@ -35,9 +17,6 @@ pub(crate) struct Episode {
     pub phase: String,
 }
 
-/// gen3 `queue_pull.wall_episodes(state, now)`: the sorted key of standing wall episodes, or None when none stands.
-/// `now` is gen3's clock argument; the predicate reads only the state, as gen3 does.
-///
 /// Crate-internal until the wallpark projection and the kernel subscription mount bind it (the reach law's
 /// REACH_CALLERS_DEAD holds every pub item a composed duty's roots never call): its teeth live in `teeth` below.
 #[allow(dead_code)] // unserved until the mount lands; exercised by `teeth`
@@ -68,17 +47,11 @@ pub(crate) fn wall_episodes(state: &Value, _now: f64) -> Option<Vec<Episode>> {
     (!held.is_empty()).then_some(held)
 }
 
-/// The fire's answer: the walk finished, or the job budget split it (gen3 kernel's `More`).
 pub enum Fire {
     Done,
     More(String),
 }
 
-/// gen3 `queue_pull.wall_handoffs()`: the subscription fire. `progress` survives across fires — a new key
-/// (a wall episode began, ended, changed phase or was re-observed) starts the walk over; the same key resumes
-/// under its done set. `over_budget` is the kernel's job-budget check; the pass reads custody and reliability
-/// once per fire call, never once per seat.
-///
 /// Crate-internal until the mount lands, exactly as `wall_episodes` (the reach law's REACH_CALLERS_DEAD).
 #[allow(dead_code)] // unserved until the mount lands; exercised by `teeth`/`estate_teeth`
 pub(crate) struct WallHandoffs<A> {
@@ -100,9 +73,7 @@ where
         }
     }
 
-    /// One fire: `wall_handoff` for each seat the key names that the done set has not seen. `ran` counts only
-    /// this call's handoffs, exactly as gen3's — a resumed pass may hand off its first seat without a budget
-    /// check, then stop between two.
+    /// One fire: `wall_handoff` for each seat the key names that the done set has not seen.
     #[allow(dead_code)] // unserved until the mount lands; exercised by `teeth`/`estate_teeth`
     pub(crate) fn fire(&mut self, key: &[Episode], over_budget: &dyn Fn() -> bool) -> Fire {
         let key = key.to_vec();
@@ -131,9 +102,6 @@ where
     }
 }
 
-/// The ports a wall pass binds, exactly where gen3's module globals sit: `custody` is the actuator,
-/// `read` is gen3 `queue_pull.custody_read` (None reads `custody.snapshot()`), `reliability` is gen3
-/// `queue_pull.reliability_read(snap)` — ordering evidence only; custody's admission checks stay authoritative.
 pub struct Wall<'a> {
     pub custody: &'a Actuator,
     pub read: Option<&'a dyn Fn() -> Value>,
@@ -150,7 +118,6 @@ impl<'a> Wall<'a> {
         }
     }
 
-    /// gen3 `custody_read()`: one complete custody snapshot for the pass.
     pub fn custody_read(&self) -> Value {
         match self.read {
             Some(read) => read(),
@@ -159,9 +126,6 @@ impl<'a> Wall<'a> {
     }
 }
 
-/// gen3 `_hold_wall_pass`'s shared state, held for one fire call (or one standalone `wall_handoff`): one
-/// custody snapshot, one reliability read, and the CAS revisions acted receipts carry forward so the next
-/// seat's act never rescans the estate.
 #[derive(Default)]
 pub struct Pass {
     snap: Option<Value>,
@@ -180,7 +144,6 @@ impl Pass {
         self.reliability.get_or_insert_with(|| (wall.reliability)(snap)).clone()
     }
 
-    /// Fold an acted receipt's `versions` into the carried CAS revisions (gen3's `revs[(kind, ident)] = rev`).
     fn absorb(&mut self, versions: &Value) {
         for kind in ["row", "seat"] {
             let Some(entries) = versions[kind].as_object() else { continue };
@@ -205,10 +168,6 @@ impl Pass {
     }
 }
 
-/// gen3 `queue_pull.wall_handoff(seat)`: park first, then offer the seat's held rows to the best measured
-/// same-project seat. `force` is always None in this build (fleetd/override.py is not ported), so a seat with
-/// native claims only ever records proposals. `approve` is the caller's deliberate-act flag; the fire passes
-/// gen3's default false.
 pub fn wall_handoff(wall: &Wall, seat: &str, approve: bool, pass: &mut Pass) -> Value {
     let snap = pass.snapshot(wall);
     if snap["state"].as_str() != Some("OK") {
@@ -230,8 +189,6 @@ pub fn wall_handoff(wall: &Wall, seat: &str, approve: bool, pass: &mut Pass) -> 
     let reliability = pass.reliability(wall, &snap);
     let score = |s: &Value| reliability["seats"][s["name"].as_str().unwrap_or("")]["score"].as_f64().unwrap_or(0.0);
     let load = |s: &Value| s.get("running").and_then(Value::as_u64).unwrap_or(0) as f64 / crate::actuator::width(s).unwrap_or(1) as f64;
-    // gen3 sorts candidates by (-score, running/width, name): reliability orders only; custody's admission
-    // checks below remain authoritative.
     let mut candidates: Vec<&Value> = snap["seats"].as_object().into_iter().flat_map(|m| m.values()).collect();
     candidates.sort_by(|a, b| {
         score(b)
@@ -291,17 +248,11 @@ pub fn wall_handoff(wall: &Wall, seat: &str, approve: bool, pass: &mut Pass) -> 
 
 #[cfg(test)]
 mod teeth {
-//! `wallhandoff` teeth: gen3 hotfixes 2cc74f2e (the handoff key is the standing wall episodes'
-//! (seat, id, observed_at, phase), never the whole wall-park state) and 71422260 (observed_at rides
-//! the key, so a cancel then repark under one episode id is a new key). Folded in from
-//! `tests/actuator.rs` when `wall_episodes` went crate-internal for the reach law; the assertions
-//! and the gen3 pins are unchanged.
 
 use super::{wall_episodes, Fire, Pass, WallHandoffs};
 use serde_json::{json, Map, Value};
 use std::sync::{Arc, Mutex};
 
-/// A wall-park state entry as gen3's `seat.wall_park` events fold it: the episode dict under its seat.
 fn wall_state(episodes: &[(&str, &str, &str, f64)]) -> Value {
     let mut state = Map::new();
     for (seat, id, phase, observed_at) in episodes {
@@ -316,8 +267,6 @@ fn wall_state(episodes: &[(&str, &str, &str, f64)]) -> Value {
 
 #[test]
 fn the_handoff_key_is_the_standing_episodes_and_the_fire_walks_only_what_it_names() {
-    // 2cc74f2e: the key is (seat, episode id, observed_at, phase) of STANDING wall episodes only — an ended
-    // episode or a moved non-key field fires nothing, and the fire hands off only the seats the key names.
     assert_eq!(wall_episodes(&json!({}), 0.0), None, "no state is no key");
     assert_eq!(
         wall_episodes(
@@ -414,13 +363,6 @@ fn a_repark_under_the_same_episode_id_is_a_new_handoff_key() {
 
 #[cfg(test)]
 mod estate_teeth {
-//! `wallhandoff` estate teeth: gen3 hotfix 1bbc15b6 (one wall_handoffs pass reads custody once and the
-//! reliability index once and carries the CAS revisions across its parked seats). Folded in from
-//! `tests/actuator.rs` when `WallHandoffs`/`Episode`/`Wall::new` went crate-internal for the reach law;
-//! the fixtures are the actuator test file's own, kept private to this module.
-//!
-//! Every test was written to FAIL before `crate::wallhandoff` existed; the assertions name the
-//! gen3 behaviour they pin.
 
 use super::{wall_handoff, Episode, Fire, Pass, Wall, WallHandoffs};
 use crate::actuator::Actuator;
@@ -468,7 +410,6 @@ fn root_with(extra: Value) -> (PathBuf, Settings) {
     (root, settings)
 }
 
-/// The complete dated reading gen3's custody reader answers: rows, seats, pools, policy, validity window.
 fn reading(rows: Value, seats: Value, pools: Value) -> Value {
     json!({
         "complete": true,
@@ -676,8 +617,6 @@ fn episode_key(parked: &[String]) -> Vec<Episode> {
 
 #[test]
 fn a_wall_handoffs_pass_reads_custody_and_reliability_once_and_shares_revisions() {
-    // 1bbc15b6: N parked seats in one pass cost ONE custody_read and ONE reliability_read, and the CAS
-    // revisions an acted handoff carries forward serve the next seat — never a rescan per seat.
     let (root, settings, parked, rows, seats, reader, effects) = walled_estate(5);
     let act = Actuator::open(&root, &settings)
         .reading(reader.port())
@@ -752,8 +691,6 @@ fn a_wall_handoffs_pass_reads_custody_and_reliability_once_and_shares_revisions(
 
 #[test]
 fn a_wall_handoffs_pass_reads_fresh_each_pass_and_nothing_when_empty() {
-    // 1bbc15b6: an empty or all-done key reads nothing; a budget-split pass reads once a pass and fresh on
-    // the next — never once per seat, never a stale snapshot across the split.
     let (root, settings, parked, rows, seats, reader, effects) = walled_estate(4);
     let act = Actuator::open(&root, &settings)
         .reading(reader.port())

@@ -1,13 +1,3 @@
-//! `fleet q heal`: the self-healing projection (gen3 fleetd/bones/heal.py `init`/`apply`/`_judge`/`over_bar`/`stakes`/
-//! `describe`/`query`). Its state folds six event types in gen3's own shape: `check.outcome` and `check.fixed` (gen3's
-//! keeper-logs source), `rule.label` and `rule.pinned` (the labels and inject tails, src/tails.rs), `land.cost` (gen3's
-//! land-cost tail) and the `heal.presence` re-read's generation riding the subscription keys. The sources that produce
-//! them — the presence reader, the keeper's judge logs and the land ledger — resolve the measured checkout, which only
-//! duty 4 names, so `timer:kernel:deferred:heal` (heal/sources.rs) mounts them on the clock's first pass once
-//! `bind_measured` lands. The readout ends with the loops' own ratings, as gen3's ends with `fleet q loops`.
-//!
-//! The `unearned`, `drift-bar` and `unmeasured-record` subscriptions and the `heal-post` and `drift-bar-page` remedies
-//! over this projection are heal/mount.rs (gen3 `mount`), mounted by the front beside the bnw watch.
 
 use crate::health_passes::clock_day_hm;
 use crate::tails::{py_str, truthy};
@@ -26,10 +16,8 @@ pub use sources::{Look, OwnerAnswer, Presence};
 
 const HOUR: f64 = 3600.0;
 const DAY: f64 = 86_400.0;
-/// gen3's obligation prefixes this readout counts: an unearned item's, and the drift bar's (one per test per window).
 pub const PREFIX: &str = "unearned-check/";
 pub const BAR: &str = "drift-bar/";
-/// The not-measurable record gen3 keeps beside the bones state.
 pub const UNMEASURED_FILE: &str = "heal-unmeasured.json";
 
 /// The projection the labels and inject tails fold and `fleet q heal` reads.
@@ -111,7 +99,6 @@ pub struct SourceRead {
     pub skip_why: Option<String>,
 }
 
-/// gen3 heal.py `init()`'s state.
 #[derive(Clone, Debug, Default)]
 pub struct HealState {
     checks: BTreeMap<String, Check>,
@@ -122,14 +109,10 @@ pub struct HealState {
     pinned_overflow: Bucket,
     pinned_held: Bucket,
     expired: i64,
-    /// The heal sources' reads, in mount order (gen3 reads them off the kernel's sources).
     pub sources: Vec<SourceRead>,
-    /// gen3's `presence`: where each item stands in the code that runs, bound by `timer:kernel:deferred:heal` once the
-    /// measured checkout resolves. None reads every item present, as gen3 reads an unbound one.
     pub presence: Option<Arc<sources::Presence>>,
 }
 
-/// The settings `fleet q heal` reads (gen3 fleetd/defaults.d/bones.json `heal.*`, each at its shipped default).
 #[derive(Clone, Debug)]
 pub struct HealSettings {
     pub window_days: f64,
@@ -145,13 +128,11 @@ pub struct HealSettings {
     pub stake_lands: i64,
     pub max_open: usize,
     pub answer_hours: f64,
-    /// `heal.answer_hours` as gen3 prints it (`%s` of the setting).
     pub answer_text: String,
     pub lead_seat: String,
     pub page_retry_s: f64,
     /// `heal.log_settle_s`: seconds a keeper judge log must sit unmodified before keeper-logs reads it.
     pub log_settle_s: f64,
-    /// `heal.drift_paths`/`heal.product_paths`: the fix-classification globs (gen3 `classify`).
     pub drift_paths: Vec<String>,
     pub product_paths: Vec<String>,
     /// `heal.guard_source_paths`: the git pathspecs a refusal's opening words are searched in at the running commit.
@@ -198,7 +179,6 @@ impl HealSettings {
     }
 }
 
-/// gen3 `LEGIT`: the labels that say an act went on unchanged, per force.
 fn legit(force: &str, label: &str) -> bool {
     match force {
         "whisper" | "steer" => label == "ignored" || label == "overridden-legitimately",
@@ -208,7 +188,6 @@ fn legit(force: &str, label: &str) -> bool {
 }
 
 impl HealState {
-    /// gen3 `expire`: drop every bucket and dedup set older than the window before `hour`.
     fn expire(&mut self, hour: i64, window_days: f64) {
         let cut = hour.saturating_sub((window_days * 24.0).trunc() as i64).saturating_sub(1);
         self.seen = self.seen.split_off(&cut);
@@ -235,7 +214,6 @@ impl HealState {
         self.lands.retain(|l| l.at >= since);
     }
 
-    /// gen3 `apply`: fold one event of the projection's five types; a record read again counts once.
     pub fn apply(&mut self, etype: &str, at: f64, key: &str, data: &Value, window_days: f64) {
         let hour = hour_of(at);
         if hour.saturating_sub(self.expired) >= 24 {
@@ -333,7 +311,6 @@ impl HealState {
     }
 }
 
-/// One judged item (gen3's row dict): a check, a rule, a refusal, or the pinned lane as one.
 #[derive(Clone, Debug, Default)]
 struct Row {
     item: String,
@@ -357,7 +334,6 @@ struct Row {
     cells: Vec<(i64, String)>,
     /// The earliest counted hour at or past the window's start across a rule's buckets: when its record begins.
     since: Option<f64>,
-    /// gen3 `changed`: a refusal re-judged on the fires its present source shape drew (presence's `since` answer).
     changed: Option<f64>,
 }
 
@@ -417,14 +393,10 @@ fn rule_row(rule: &str, r: &Rule, since: f64) -> Row {
     }
 }
 
-/// gen3 `_last`: the end of a bucket's latest counted hour, the `last_fire` presence's `gone` answer compares against.
 fn last_fire(bucket: &Bucket) -> Option<f64> {
     bucket.keys().next_back().map(|h| (*h as f64 + 1.0) * HOUR)
 }
 
-/// gen3 `_judge`: (unearned, not measurable, harmful), three exclusive states. `presence` (the state's bound reader, or
-/// none) quiets an item whose text the running commit no longer holds and re-windows a refusal whose source changed;
-/// unbound or unread it reads present, and a doubt keeps the item judged.
 fn judge(state: &HealState, now: f64, s: &HealSettings) -> (Vec<Row>, Vec<Row>, Vec<Row>) {
     let since = now - s.window_days * DAY;
     let presence = state.presence.as_deref();
@@ -458,7 +430,6 @@ fn judge(state: &HealState, now: f64, s: &HealSettings) -> (Vec<Row>, Vec<Row>, 
         };
         let mut judged = row;
         if ok && judged.kind == "refusal" {
-            // gen3: a refusal is judged on the fires its PRESENT source shape drew once presence names a change.
             match look(rule, last_fire(&r.lfires)) {
                 sources::Look::Pending | sources::Look::Gone(_) => ok = false,
                 sources::Look::Since { since: changed, .. } if changed > since => {
@@ -508,8 +479,6 @@ fn judge(state: &HealState, now: f64, s: &HealSettings) -> (Vec<Row>, Vec<Row>, 
     (out, blind, harmful)
 }
 
-/// gen3 `bar_owner`'s answer: the seat a drift-bar flag goes to, or PENDING while the test's file is unread at the
-/// running commit (gen5 mounts no `episodes` projection, so gen3's keeper-episode arm reads None and falls back).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum BarOwner {
     Pending,
@@ -518,7 +487,6 @@ pub enum BarOwner {
     None,
 }
 
-/// gen3 `bar_owner(item, presence, episodes)`: the test's declared owner seat, else the lead (no episodes projection).
 pub fn bar_owner(item: &str, presence: Option<&sources::Presence>) -> BarOwner {
     let Some(presence) = presence else { return BarOwner::None };
     match presence.owner(item) {
@@ -528,14 +496,12 @@ pub fn bar_owner(item: &str, presence: Option<&sources::Presence>) -> BarOwner {
     }
 }
 
-/// gen3 `bar_window`: the fixed, tiled drift-bar window `now` falls in, from the epoch.
 pub fn bar_window(now: f64, window_days: f64) -> (f64, f64) {
     let width = window_days * DAY;
     let start = (now / width).floor() * width;
     (start, start + width)
 }
 
-/// gen3 `over_bar`: checks with `heal.drift_bar.fires` drift episodes in the current fixed window.
 fn over_bar(state: &HealState, now: f64, s: &HealSettings) -> (Vec<Row>, f64) {
     let (start, end) = bar_window(now, s.drift_bar_window_days);
     let mut out = Vec::new();
@@ -557,7 +523,6 @@ struct Mean {
     lands: usize,
 }
 
-/// gen3 `stakes`: the mean cost of the last `n` lands carrying one and of the `n` before them.
 fn stakes(state: &HealState, n: i64) -> (Option<Mean>, Option<Mean>) {
     let measured: Vec<&Land> = state.lands.iter().filter(|x| truthy(Some(&x.cost))).collect();
     let mean = |rows: &[&Land]| {
@@ -608,7 +573,6 @@ fn forces(row: &Row) -> String {
     row.forces.join("/")
 }
 
-/// gen3 `describe`: one line of evidence for an unearned or harmful item.
 fn describe(row: &Row) -> String {
     if row.item == "pinned-lane" {
         let rules: Vec<String> = row
@@ -647,7 +611,6 @@ fn describe(row: &Row) -> String {
         let red = row.open.map_or(String::new(), |since| format!(", red now since {}", hm(Some(since))));
         return format!("{}: {} red fires, {} of them drift, {} real catches{red}{tail}", row.item, row.fires, row.drift, row.real);
     }
-    // gen3: a refusal or rule re-judged on its present source shape names when that shape began.
     let changed = row.changed.map_or(String::new(), |at| format!(" since its source changed {}", hm(Some(at))));
     if row.kind == "refusal" {
         return format!(
@@ -673,7 +636,6 @@ fn describe(row: &Row) -> String {
     )
 }
 
-/// gen3 `describe_unmeasured`: a rule the classifier could not see, never printed as a wasted rule.
 fn describe_unmeasured(row: &Row) -> String {
     format!(
         "{} ({}): {} fires, {} helped, {} harmful-miss, {} unchanged but INFERRED (the classifier could not see the rule's effect: a rule that changes behaviour rather than text always reads this way) -- NOT MEASURABLE, not a wasted rule",
@@ -686,7 +648,6 @@ fn describe_unmeasured(row: &Row) -> String {
     )
 }
 
-/// gen3 `unmeasured_record_summary`: the record's own line, or None when there is no record to read.
 pub fn unmeasured_record_summary(path: Option<&Path>, faults: &[String]) -> Option<String> {
     let doc = path
         .and_then(|p| fleetd_infra::fs::read_regular(p).ok())
@@ -721,7 +682,6 @@ pub struct Around {
     pub loops: Option<Vec<String>>,
 }
 
-/// gen3 `query`: `fleet q heal [--all] [--top N]`. A `--top` that is not a number answers gen3's exception line.
 pub fn query(state: &HealState, args: &[String], now: f64, s: &HealSettings, around: Around) -> Result<Vec<String>, String> {
     let since = now - s.window_days * DAY;
     let (rows, blind, bad) = judge(state, now, s);

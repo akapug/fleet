@@ -1,7 +1,3 @@
-//! The agreement record (gen3 `fleetd/agreementops.py` at `cd00c88f75`; DECISIONS 12-03 5:25am PT: duty 9 owns it):
-//! blocks heard in a room (`meld.block`), one judgment (`judge`, `agreements_of`, `room_record`),
-//! signed records (`meld.agreement`), off-request-path `Publisher`, `agreement.json`, `landing_state`,
-//! and resident machine key (`meld.signer`, `machine.key.rotate`).
 
 pub use crate::agreement_pub::*;
 
@@ -235,7 +231,6 @@ fn norm_of(row: &JudgeRow) -> NormKey {
     (meldblock::code_tip(Some(&tip)).is_none().then(|| wording(&row.block)), tip, row.tree.clone(), row.project.clone(), row.repo.clone(), consent(row.agreement_v, &row.patch))
 }
 
-/// Single-pass fold of historical agreements and current verdict (gen3 `agreementops.agreements_of`).
 pub fn agreements_of(rows: &[JudgeRow], min_seats: usize, holds: &[Hold]) -> (Option<Verdict>, Vec<AgreementEntry>) {
     if rows.is_empty() { return (None, Vec::new()); }
     type LastRow<'a> = (&'a JudgeRow, NormKey, &'a str, bool);
@@ -459,7 +454,7 @@ fn build_reply_with(store: &ChatStore, state_root: &Path, ctx: &TargetContext<'_
     })
 }
 
-/// Validate a block submission, returning `(gen3_error_code, detail)` on refusal.
+/// Validate a block submission, returning `(prior_error_code, detail)` on refusal.
 pub(crate) fn validate_block_submission_coded(ctx: &TargetContext<'_>, sub: &BlockSubmission) -> std::result::Result<ParsedOutcomeBlock, (&'static str, String)> {
     let scope_err = |msg: &str| Err(("invalid_agreement_scope", msg.to_string()));
     if !is_valid_room(&sub.room) { return Err(("invalid_room", "room must be a plain name".into())); }
@@ -525,7 +520,6 @@ pub fn room_agreement_with(store: &ChatStore, state_root: &Path, ctx: &TargetCon
     build_reply_with(store, state_root, ctx, room, &read_blocks_for(store, ctx.project_id, room)?, publisher, true, true, true, None)
 }
 
-/// The resident's seed (crate::machinekey, gen3's `agreement-key`), None before its first use.
 pub fn load_machine_seed(store: &ChatStore) -> Result<Option<[u8; 32]>> { crate::machinekey::seed(&store.global_dir) }
 
 pub(crate) fn ssh_str(out: &mut Vec<u8>, data: &[u8]) {
@@ -589,7 +583,6 @@ pub fn record_namespace(text: &str) -> Result<&'static str> {
 }
 
 pub fn sign_record_for_root(root: &Path, text: &str) -> Result<String> {
-    // A signature that could not be made is counted, and `meld.signer` shows the count (gen3 machinekey.note_failure).
     let seed = crate::machinekey::ensure(root).inspect_err(|_| crate::machinekey::note_failure())?;
     Ok(sshsig_sign_ed25519(&seed, record_namespace(text)?, text.as_bytes()))
 }

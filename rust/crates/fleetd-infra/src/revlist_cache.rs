@@ -1,12 +1,10 @@
-//! Bounded `(repo, base_sha, tip_sha)` cache for immutable `git rev-list --count` answers (gen3
-//! `console_experts._COMMITS` pattern generalized across worktree/board/stack/seat-tree readers).
-//!
 //! WHY THIS IS SOUND WITHOUT INOTIFY: in git's object model, the commit DAG between two immutable
 //! 40-hex commit OIDs `(base_sha, tip_sha)` in a repository never changes. Whenever `HEAD` or a
 //! base ref (such as `origin/main`) moves, resolving `HEAD` and `base` to their current 40-hex
 //! OIDs produces a new key — invalidating the old entry automatically with zero stale answers.
-//! Non-40-hex specs (symbolic names or unresolved refs) bypass the cache and run live, and failed
-//! git reads (`Err`) are never cached.
+//! Non-40-hex specs (symbolic names or unresolved refs) bypass the cache and run live. A failed git
+//! read is held against the repository's object store stamp: the same failure answers again while the store
+//! is unchanged and git is asked again once a pack, loose object or alternates changes it.
 //!
 //! [`resolve_ref_sha_no_spawn`] resolves `HEAD`, full refs (`refs/...`), short refs (`main`,
 //! `origin/main`), and raw 40-hex SHAs directly from `.git` metadata files (`open_no_follow`,
@@ -20,7 +18,6 @@ use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::{LazyLock, Mutex};
 
-/// Maximum entries retained before evicting the oldest half (matches gen3 `_COMMITS` cap 4096).
 const CACHE_CAP: usize = 4096;
 /// Maximum repositories whose parsed `packed-refs` map is memoized in-process.
 const PACKED_REFS_CACHE_CAP: usize = 64;
@@ -46,10 +43,65 @@ struct CacheKey {
     tip_sha: String,
 }
 
+/// What one cache entry answers: an immutable count, or a failure held against the repository's object store.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum CachedCount {
+    Count((u64, u64)),
+    Failed,
+}
+
+/// A failure a cached `rev-list` count can answer with. The cache is one process-global map shared by callers with
+/// different error types, so a first run's error text is not kept; a cached failure names itself instead.
+///
+/// Only a PERMANENT failure is held (an object absent from the repository, which git reports in `Invalid revision
+/// range`, and which cannot change until the object store moves): a timeout, a spawn or a parse failure may pass,
+/// so those are never cached.
+pub trait CachedFailure: Clone {
+    fn cached_failure() -> Self;
+    /// Whether this failure is a property of the immutable object store, held until the store moves.
+    fn permanent_failure(&self) -> bool { false }
+}
+impl CachedFailure for String {
+    fn cached_failure() -> Self { "git rev-list failed (cached for an unchanged object store)".to_owned() }
+    fn permanent_failure(&self) -> bool { self.contains("Invalid revision range") }
+}
+impl CachedFailure for &str {
+    fn cached_failure() -> Self { "git rev-list failed (cached for an unchanged object store)" }
+    fn permanent_failure(&self) -> bool { self.contains("Invalid revision range") }
+}
+
+/// Identity stamp of one directory (or file) under an object store: `(dev, ino, mtime_ns, ctime_ns)`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct DirStamp {
+    dev: u64,
+    ino: u64,
+    mtime_ns: i128,
+    ctime_ns: i128,
+}
+
+/// What a failed count is held against: the fanout directories of the two commits and the pack, objects and
+/// alternates entries that move when an object lands in or leaves the repository (a fetch writes a pack or a loose
+/// object; a repack rewrites the pack directory). A negative answer is only reused while this is unchanged.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ObjectStoreStamp {
+    objects: Option<DirStamp>,
+    pack: Option<DirStamp>,
+    alternates: Option<DirStamp>,
+    base_fan: Option<DirStamp>,
+    tip_fan: Option<DirStamp>,
+}
+
+#[derive(Clone)]
+struct CacheEntry {
+    seq: u64,
+    val: CachedCount,
+    stamp: Option<ObjectStoreStamp>,
+}
+
 #[derive(Default)]
 struct CacheState {
     seq: u64,
-    entries: HashMap<CacheKey, (u64, (u64, u64))>,
+    entries: HashMap<CacheKey, CacheEntry>,
 }
 
 static CACHE: LazyLock<Mutex<CacheState>> = LazyLock::new(|| Mutex::new(CacheState::default()));
@@ -66,24 +118,38 @@ fn cache_repo_key(repo: &Path) -> PathBuf {
     std::fs::canonicalize(repo).unwrap_or_else(|_| repo.to_path_buf())
 }
 
-fn lookup(key: &CacheKey) -> Option<(u64, u64)> {
+fn lookup(key: &CacheKey, repo: &Path) -> Option<CachedCount> {
+    // A failed entry is only reused while the object store it failed on has not moved; the stamp is taken outside
+    // the cache lock (it stats a few directories).
+    let held = {
+        let state = CACHE.lock().unwrap_or_else(|p| p.into_inner());
+        state.entries.get(key).map(|e| (e.val.clone(), e.stamp.clone()))
+    };
+    let (val, stamp) = held?;
+    if val == CachedCount::Failed {
+        let now = object_store_stamp(repo, &key.base_sha, &key.tip_sha);
+        if stamp.is_none() || stamp != now {
+            let mut state = CACHE.lock().unwrap_or_else(|p| p.into_inner());
+            state.entries.remove(key);
+            return None;
+        }
+    }
     let mut state = CACHE.lock().unwrap_or_else(|p| p.into_inner());
     let seq = state.seq.wrapping_add(1);
     state.seq = seq;
     if let Some(entry) = state.entries.get_mut(key) {
-        entry.0 = seq;
-        return Some(entry.1);
+        entry.seq = seq;
     }
-    None
+    Some(val)
 }
 
-fn insert(key: CacheKey, val: (u64, u64)) {
+fn insert(key: CacheKey, val: CachedCount, stamp: Option<ObjectStoreStamp>) {
     let mut state = CACHE.lock().unwrap_or_else(|p| p.into_inner());
     if state.entries.len() >= CACHE_CAP && !state.entries.contains_key(&key) {
         let mut by_age: Vec<(u64, CacheKey)> = state
             .entries
             .iter()
-            .map(|(k, (s, _))| (*s, k.clone()))
+            .map(|(k, e)| (e.seq, k.clone()))
             .collect();
         by_age.sort_unstable_by_key(|(s, _)| *s);
         let drop_n = by_age.len() / 2;
@@ -93,16 +159,38 @@ fn insert(key: CacheKey, val: (u64, u64)) {
     }
     let seq = state.seq.wrapping_add(1);
     state.seq = seq;
-    state.entries.insert(key, (seq, val));
+    state.entries.insert(key, CacheEntry { seq, val, stamp });
+}
+
+fn stamp_of(path: &Path) -> Option<DirStamp> {
+    let m = std::fs::symlink_metadata(path).ok()?;
+    Some(DirStamp {
+        dev: m.dev(),
+        ino: m.ino(),
+        mtime_ns: i128::from(m.mtime()) * 1_000_000_000 + i128::from(m.mtime_nsec()),
+        ctime_ns: i128::from(m.ctime()) * 1_000_000_000 + i128::from(m.ctime_nsec()),
+    })
+}
+
+/// The object-store stamp a failed count for `(base, tip)` in `repo` is held against; None when the layout cannot be
+/// read without spawning git (then a failure is not held).
+fn object_store_stamp(repo: &Path, base: &str, tip: &str) -> Option<ObjectStoreStamp> {
+    let (_, common) = gitdirs_no_spawn(repo)?;
+    let objects = common.join("objects");
+    if !objects.is_dir() {
+        return None;
+    }
+    Some(ObjectStoreStamp {
+        objects: stamp_of(&objects),
+        pack: stamp_of(&objects.join("pack")),
+        alternates: stamp_of(&objects.join("info/alternates")),
+        base_fan: stamp_of(&objects.join(&base[..2])),
+        tip_fan: stamp_of(&objects.join(&tip[..2])),
+    })
 }
 
 /// Cached `git rev-list --count <base_sha>..<tip_sha>`.
-///
-/// - If `base_sha` and `tip_sha` are equal valid 40-hex SHAs, returns `Ok(0)` without invoking `compute`.
-/// - If either is not a valid 40-hex SHA, invokes `compute` directly without caching.
-/// - On cache hit, returns the cached count without invoking `compute`.
-/// - Only `Ok` results are cached; `Err` results are never cached.
-pub fn count_one_way<E>(
+pub fn count_one_way<E: CachedFailure>(
     repo: &Path,
     base_sha: &str,
     tip_sha: &str,
@@ -120,12 +208,25 @@ pub fn count_one_way<E>(
         base_sha: base,
         tip_sha: tip,
     };
-    if let Some((_, count)) = lookup(&key) {
-        return Ok(count);
+    match lookup(&key, repo) {
+        Some(CachedCount::Count((_, count))) => return Ok(count),
+        Some(CachedCount::Failed) => return Err(E::cached_failure()),
+        None => {}
     }
-    let count = compute()?;
-    insert(key, (0, count));
-    Ok(count)
+    // Taken before the compute: a failure is only held against the store it failed on.
+    let stamp = object_store_stamp(repo, &key.base_sha, &key.tip_sha);
+    match compute() {
+        Ok(count) => {
+            insert(key, CachedCount::Count((0, count)), None);
+            Ok(count)
+        }
+        Err(e) => {
+            if e.permanent_failure() && stamp.is_some() && stamp == object_store_stamp(repo, &key.base_sha, &key.tip_sha) {
+                insert(key, CachedCount::Failed, stamp);
+            }
+            Err(e)
+        }
+    }
 }
 
 /// Cached `git rev-list --left-right --count <base_sha>...<tip_sha>` returning `(left_behind, right_ahead)`.
@@ -133,8 +234,8 @@ pub fn count_one_way<E>(
 /// - If `base_sha` and `tip_sha` are equal valid 40-hex SHAs, returns `Ok((0, 0))` without invoking `compute`.
 /// - If either is not a valid 40-hex SHA, invokes `compute` directly without caching.
 /// - On cache hit, returns the cached `(left, right)` pair without invoking `compute`.
-/// - Only `Ok` results are cached; `Err` results are never cached.
-pub fn count_left_right<E>(
+/// - A permanent failure is held against the repository's object store exactly as [`count_one_way`] holds one.
+pub fn count_left_right<E: CachedFailure>(
     repo: &Path,
     base_sha: &str,
     tip_sha: &str,
@@ -152,12 +253,24 @@ pub fn count_left_right<E>(
         base_sha: base,
         tip_sha: tip,
     };
-    if let Some(pair) = lookup(&key) {
-        return Ok(pair);
+    match lookup(&key, repo) {
+        Some(CachedCount::Count(pair)) => return Ok(pair),
+        Some(CachedCount::Failed) => return Err(E::cached_failure()),
+        None => {}
     }
-    let pair = compute()?;
-    insert(key, pair);
-    Ok(pair)
+    let stamp = object_store_stamp(repo, &key.base_sha, &key.tip_sha);
+    match compute() {
+        Ok(pair) => {
+            insert(key, CachedCount::Count(pair), None);
+            Ok(pair)
+        }
+        Err(e) => {
+            if e.permanent_failure() && stamp.is_some() && stamp == object_store_stamp(repo, &key.base_sha, &key.tip_sha) {
+                insert(key, CachedCount::Failed, stamp);
+            }
+            Err(e)
+        }
+    }
 }
 
 fn read_bounded_regular(path: &Path, max_bytes: u64) -> Option<Vec<u8>> {
@@ -618,7 +731,7 @@ mod tests {
         git(&dir, &["pack-refs", "--all"]);
         assert_eq!(resolve_ref_sha_no_spawn(&dir, "refs/heads/main").as_deref(), Some(base2.as_str()));
 
-        // Errors are never cached.
+        // A transient failure is never cached.
         let err_calls = AtomicUsize::new(0);
         let fake_a = "1111111111111111111111111111111111111111";
         let fake_b = "2222222222222222222222222222222222222222";
@@ -629,7 +742,7 @@ mod tests {
             });
             assert!(res.is_err());
         }
-        assert_eq!(err_calls.load(Ordering::SeqCst), 2, "errors must never be cached");
+        assert_eq!(err_calls.load(Ordering::SeqCst), 2, "transient errors must never be cached");
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -721,7 +834,6 @@ mod tests {
             warm_rchar
         );
 
-        // Mutating packed-refs (new SHA for lane/packed-0) must invalidate and refresh.
         let updated = raw.replacen(&format!("{sha1} refs/heads/lane/packed-0"), &format!("{sha2} refs/heads/lane/packed-0"), 1);
         let tmp_packed = dir.join(".git/packed-refs.new");
         std::fs::write(&tmp_packed, &updated).unwrap();
@@ -742,6 +854,70 @@ mod tests {
             "symlinked packed-refs must fail closed"
         );
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_failed_count_is_held_until_the_object_store_moves() {
+        let dir = tmp("miss-cached");
+        git(&dir, &["init", "-b", "main"]);
+        std::fs::write(dir.join("a.txt"), "1\n").unwrap();
+        git(&dir, &["add", "a.txt"]);
+        git(&dir, &["commit", "-m", "base"]);
+        let head = git(&dir, &["rev-parse", "HEAD"]);
+        // A 40-hex SHA whose object is absent from this repository: `git rev-list --count` exits 128
+        // ("Invalid revision range") on every spawn (live /experts: 12 such spawns per draw = ~100 ms).
+        // The timestamp-dependent base commit can already occupy any fixed fanout directory.
+        // Choose an absent one so creating it below always changes the stamp, even on a coarse clock.
+        let objects = dir.join(".git/objects");
+        let missing_sha = (1..=u8::MAX)
+            .map(|byte| format!("{byte:02x}").repeat(20))
+            .find(|sha| !objects.join(&sha[..2]).try_exists().unwrap())
+            .expect("a one-commit fixture has an unused object directory");
+        let missing = missing_sha.as_str();
+        let calls = AtomicUsize::new(0);
+        let run = || -> Result<u64, String> {
+            count_one_way(&dir, missing, &head, || {
+                calls.fetch_add(1, Ordering::SeqCst);
+                Err("fatal: Invalid revision range".to_owned())
+            })
+        };
+        assert!(run().is_err());
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert!(run().is_err());
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            1,
+            "a failed count for an unchanged object store must be held, not respawned"
+        );
+        // Moving the object store (a fetched pack or a loose object lands) re-asks git.
+        std::fs::create_dir(objects.join(&missing[..2])).unwrap();
+        assert!(run().is_err());
+        assert_eq!(calls.load(Ordering::SeqCst), 2, "object store change must re-run the count");
+
+        // A transient error is not held.
+        let transient = AtomicUsize::new(0);
+        let transient_missing = "cafebabecafebabecafebabecafebabecafebabe";
+        let run_transient = || -> Result<u64, String> {
+            count_one_way(&dir, transient_missing, &head, || {
+                transient.fetch_add(1, Ordering::SeqCst);
+                Err("git rev-list failed".to_owned())
+            })
+        };
+        assert!(run_transient().is_err());
+        assert!(run_transient().is_err());
+        assert_eq!(transient.load(Ordering::SeqCst), 2, "a transient failure must never be cached");
+
+        let lr_calls = AtomicUsize::new(0);
+        let run_lr = || -> Result<(u64, u64), String> {
+            count_left_right(&dir, missing, &head, || {
+                lr_calls.fetch_add(1, Ordering::SeqCst);
+                Err("fatal: Invalid revision range".to_owned())
+            })
+        };
+        assert!(run_lr().is_err());
+        assert!(run_lr().is_err());
+        assert_eq!(lr_calls.load(Ordering::SeqCst), 1, "a permanent left-right failure must be held too");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

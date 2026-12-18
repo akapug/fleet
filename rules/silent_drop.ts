@@ -1,5 +1,3 @@
-// fleetd/hooks/rungs/silent_drop.py as a hosted rule: a proxy seat's turn end, offered to the silent-drop pass.
-//
 // The rung never refuses: it abstains, and offers the seat (`dropwatch.current().offer(seat)`, the `offer_drop`
 // effect) when the pass is bound in this process (the `dropwatch.bound` fact) and the call names a seat (`_seat.of`,
 // the `seat.of` fact). Any other failure to name the seat offers nothing, but a NotMoved is not caught there: the call

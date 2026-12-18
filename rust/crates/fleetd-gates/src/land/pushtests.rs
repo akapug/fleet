@@ -1,42 +1,3 @@
-//! The push-tests rung (gen3 land/pushhook/pushtests.py, the rung a trunk push's pre-push hook runs; the lander reads its
-//! verdict lines through `lander::rung_refusal`): a trunk push whose diff-selected tests show a NEW red is refused.
-//!
-//! What it does, each from gen3's own words (pushtests.py's doc :1-150):
-//!   * ONLY A TRUNK PUSH IS JUDGED: of git's ref lines, the one updating the destination's trunk ref; anything else passes
-//!     with no line. A land is the push `fleet land` marks (LAND_ENV); every other push is a plain push.
-//!   * SELECTION (select.rs): the units the push's diff reaches, mandatory first (touched tests, the changed crates' own
-//!     tests, the tree audit), then one level of importers. gen5's units are its own runner's: one cargo test target each
-//!     (`-p CRATE --lib` or `-p CRATE --test NAME`, run by the tree's `scripts/test-workspace --only`), and the tree audit
-//!     the repository's tree audit (gen3's tree-audit tier: a land runs every audit its change reaches): the path its
-//!     project's push.checks_path names, else gen5's shipped `checks/run` when the tip or main's tip holds it; a
-//!     repository with neither runs no audit and the rung says UNPROVEN by name, never a fleet path in another tree.
-//!   * RUN ONCE ON FAB (job.rs): one module job runs every selected unit on the pushed commit, asking the cores its units'
-//!     measured seconds keep busy (gen3 a6c857f225 rung_cores under rung_least). A red is ANSWERED BY RUNS, NEVER A LOG: one
-//!     answer job runs each red unit alone on the tip up to push.tests_reruns times, and, still red, alone on main's tip in
-//!     the same job, so both answers meet one load (fleet/702).
-//!   * NO NEW RED (judge.rs): a test red alone on the tip and green or absent on main's tip is CAUSED and refuses; red on
-//!     both it is INHERITED and the push proceeds; green alone on the tip it is a flake; a unit whose target neither the
-//!     tip nor main's tip holds is UNPROVEN, named, and the push proceeds. A red no answer reached holds a
-//!     land (RED UNANSWERED) and is the keeper's for a plain push.
-//!   * A PROJECT WHOSE PROOF IS ITS DECLARED COMMAND (gen3 run_declared, the gate_reuse module): a tree whose own
-//!     `gate.json` declares a gate command is proved for a land by one completed, clean, green whole-command receipt that
-//!     `fab gate` wrote for that exact tree, this checkout's project and this declared command, read before any selection;
-//!     a missing, red, foreign or changed receipt refuses, and no module runs in its place. A declaration that names its
-//!     shards (gate_shards.rs, under gate.shard_reuse) may instead stand on every shard's newest receipt at this tree's
-//!     inputs being green, whichever trees and jobs wrote them: gen3's kept-verdict reuse, keyed by inputs. A repository whose proof is its
-//!     trusted `land.gate_cmd` keeps it (the lander runs that gate before its push), so its tree's `gate.json` is never
-//!     asked; a plain push of a declared tree runs nothing here and is answered by push.plain_unchecked_answer.
-//!   * A PUSH THAT RAN NOTHING is answered by push.zero_run_answer (a land) or push.plain_unchecked_answer (a plain push),
-//!     except a Fab client that refused the rung's own arguments, which refuses a land whatever the answer says (gen3
-//!     36fc2e2e11: a usage error is the rung's defect and repeats on every land, never an honest race).
-//!
-//! Not ported here, each named so the next reader meets it (pending row pending:push-tests-unported in ledger/duty4.jsonl):
-//! the module selection's aggregate green verdicts and lane receipts' PASS (retry.rs retains only refused runs' clean units; the declared
-//! gate's own kept verdicts are ported, by inputs, in gate_shards.rs), the budget fit and parts
-//! (fit_budget, rung_parts), sharding, the stop at the first CAUSED red, the item rule (push.tests_itemise), the keeper's
-//! red list, the fix door, the trusted repository gate's own run in the rung (the lander runs it), the rung admission slots, the queue stamps, and
-//! the wait broker (push.tests_wait_mux, default off in gen3, and d07b0191's rule of which calls get its socket): passing
-//! a socket to the client needs SCM_RIGHTS, which belongs in fleetd-infra with its other unsafe code.
 
 mod job;
 mod judge;
@@ -53,32 +14,49 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-pub use job::{rung_cores, rung_least, SCRIPT};
+pub use job::{rung_cores, rung_least, warm_detached, SCRIPT};
+
+/// The one-push switch beside the push.warm_selection setting (RungSettings::warm_selection): FAB_PUSH_WARM=0 turns the
+/// warm off for a push.
+pub const WARM_ENV: &str = "FAB_PUSH_WARM";
+/// The least cores a warm job starts on: enough that the cargo build it does is not slower than the hook's own wait.
+const WARM_CORES_MIN: u32 = 8;
+
+/// Warm the tree's build for a push the land door will judge: select the units of `base..head` exactly as the push-tests
+/// rung does, start them as one detached fab job and return its id, never waiting on it. A warm is best effort: the
+/// answer is what was started, or why nothing was, and it never changes the push's verdict.
+pub fn warm_push(root: &Path, base: &str, head: &str, s: &RungSettings) -> Result<String, String> {
+    // The rung's own audit setting (push.checks_path from the fab home), never a second list of rules.
+    let configured = match (s.fab_home.as_deref(), s.fleet_home.as_deref()) {
+        (Some(fab_home), Some(fleet_home)) => checks_setting(root, fleet_home, fab_home).ok().flatten(),
+        _ => None,
+    };
+    let audit = audit_of(root, base, head, configured.as_deref(), Duration::from_secs(120));
+    let units = select(root, base, head, audit.path(), Duration::from_secs(120))?;
+    if units.is_empty() {
+        return Err("the change reaches no unit".into());
+    }
+    let names: Vec<String> = units.iter().map(|u| u.name.clone()).collect();
+    let picked: Vec<&Unit> = units.iter().filter(|u| !u.audit).collect();
+    if picked.is_empty() {
+        return Err(format!("only the tree audit is reached ({})", names.join(", ")));
+    }
+    let cores = s.cores.max(WARM_CORES_MIN);
+    job::warm_detached(root, head, head, base, &picked, cores, s, None)
+}
 pub use judge::{judge, Receipt, Verdict};
 pub use select::{audit_of, select, Audit, Unit, CHECKS_KEY};
 
-/// gen3 TEST_RUNG: the prefix of every verdict line (the lander reads it, `lander::RUNG`).
 pub const TEST_RUNG: &str = "[fab push-tests]";
-/// gen3 LAND_ENV: `fleet land` marks its push so the rung judges it as a land.
 pub const LAND_ENV: &str = "FAB_PUSH_IS_LAND";
-/// gen3 TRAIN_ENV (74cba97cd872): the land train's push under the station lock marks itself, so its rung jobs ask
-/// push.train_min_core_speed; a lane's proof and a plain push never carry it.
 pub const TRAIN_ENV: &str = "FAB_PUSH_TRAIN";
-/// gen3 REPLACED: the prefix of the line the rung relays when fabd puts its job back in the queue after RUNNING; the
-/// lander's push wall restarts at the RUNNING line that follows it (gen3 8bbbad8e4c6b).
 pub const REPLACED_PREFIX: &str = "PUSH-REPLACED";
-/// gen3 HOLD_END_ENV: the end of the land train driver's hold on this host's monotonic clock, in ns, as the lander stamps it
-/// on a train's push; a rung job fabd re-places mid-run restarts its wall from the new RUNNING line, and that fresh wall
-/// never runs past the hold (`job::run`). Unset, nothing bounds the fresh wall but its own budget.
 pub const HOLD_END_ENV: &str = "FAB_PUSH_HOLD_END_NS";
-/// gen3 TRAIN_SPEED_KEY: the least core speed a land train's rung jobs may start on (`train_floor`).
 pub const TRAIN_SPEED_KEY: &str = "push.train_min_core_speed";
-/// gen3 ZERO_RUN and its answers; gen3 PLAIN_KEY's plain-push answer key and its answers.
 pub const ZERO_RUN: &str = "push.zero_run_answer";
 const ZERO_RUN_REFUSE: &str = "refuse";
 const ZERO_RUN_KEEPER: &str = "keeper";
 const PLAIN_UNCHECKED: &str = "push.plain_unchecked_answer";
-/// gen3 CASE_CLIENT_ARGS and CLIENT_ARGS (36fc2e2e11): the Fab client refused the rung's own command line.
 const CASE_CLIENT_ARGS: &str = "client-args";
 const CLIENT_ARGS: [&str; 4] = [
     "unknown argument(s)",
@@ -86,29 +64,22 @@ const CLIENT_ARGS: [&str; 4] = [
     "invalid rung wait client invocation",
     "invalid rung wait broker invocation",
 ];
-/// gen3 CASE_NOT_THE_TREE and NOT_THE_TREE: the clients' words when `--tree` meets a different snapshot.
 const CASE_NOT_THE_TREE: &str = "not-the-tree";
 const NOT_THE_TREE_KEY: &str = "push.not_the_tree_answer";
 const NOT_THE_TREE: [&str; 2] = ["does not match the exact shipped tree", "this snapshot's tree is"];
-/// gen3 BUDGET_ENDED.
 const BUDGET_ENDED: &str = "BUDGET ENDED, NO VERDICT ON THE CHANGE:";
 /// git's zero object id: a ref the push deletes, or one the destination does not hold yet.
 const ZERO: &str = "0000000000000000000000000000000000000000";
 
-/// The rung's settings (gen3 fleetd/fab-defaults.json; each read from the fab home's host override, its law's value or the
-/// default, as the lander reads its own).
 #[derive(Clone, Debug)]
 pub struct RungSettings {
     /// push.tests_cores (16): the most cores a module job asks.
     pub cores: u32,
     /// push.tests_cores_min (8): the least a module job may START on.
     pub cores_min: u32,
-    /// push.tests_cores_follow_seconds (true, a6c857f225): a job whose units' seconds keep fewer cores busy asks only those.
     pub cores_follow: bool,
     /// push.tests_reruns (1): how many times a red unit runs again alone on the tip.
     pub reruns: u32,
-    /// push.tests_rust_test_threads (4, gen3 1317d19c60c7): RUST_TEST_THREADS and NEXTEST_TEST_THREADS inside
-    /// each rung job, never past the cores the job holds; 0 is the cores held.
     pub rust_test_threads: u32,
     /// push.tests_fab ("fab"): the dispatcher.
     pub fab: String,
@@ -130,55 +101,45 @@ pub struct RungSettings {
     pub not_the_tree: String,
     /// push.tests_key_prefix ("push-proof-"): every job's fresh key, in fab's push-proof namespace.
     pub key_prefix: String,
-    /// push.tests_input (gen5, ""): a directory every job gets as `--input` (gen5: none; its black-box tests build the tree's own go/client).
     pub input: Option<String>,
-    /// A refused run can lend clean units only to another push of this change (Gen3 fd5dd442d7f7).
     pub reuse: bool,
     pub reuse_age_s: u64,
     /// Opaque digest of the hook's remote and URL, never the URL itself. None for local in-process calls.
     pub destination: Option<String>,
-    /// push.train_min_core_speed (0.3, gen3 74cba97cd872): the least core speed a land TRAIN's rung jobs may start on,
-    /// asked as `fab test --min-core-speed` only when the push carries FAB_PUSH_TRAIN; 0 asks none.
     pub train_min_core_speed: f64,
     /// push.gate_priority ("p0"): fabd priority class for a land's or lease holder's rung ("default" omits --priority).
     pub gate_priority: String,
-    /// push.lease_gate_priority (true, gen3 849172b2bcb3): whether the live BNW lease holder's plain push runs in gate_priority.
     pub lease_gate_priority: bool,
-    /// push.tests_declare_blocks (false, gen3 a29c00bde142): whether a land's or lease holder's rung passes `--serves blocks=N@T`.
     pub declare_blocks: bool,
     /// Fab home passed to `RungSettings::read`, if any (reused by `rung_blocks` before falling back to `FAB_HOME`).
     pub fab_home: Option<PathBuf>,
     /// Fleet home the hook's request names, if any (the registry the declared gate's project is read from; else FLEET_HOME).
     pub fleet_home: Option<PathBuf>,
+    /// Pusher seat name override, if any (used by `rung_priority` before falling back to `FLEET_CHAT_NAME`).
+    pub chat_name: Option<String>,
     /// Resolved per-push priority passed to `fab test --priority` (computed by `push_tests`).
     pub run_priority: Option<String>,
     /// Resolved per-push `serves.blocks` value passed to `fab test --serves blocks=...` (computed by `push_tests`).
     pub run_serves_blocks: Option<String>,
-    /// land.fast.fab_cancel_wait_s (30): the seconds the rung waits for its client to settle a cancellation; twice it is
-    /// kept between a re-placed job's fresh wall and the land train hold's end (gen3 `2 * self.wait`, 8bbbad8e4c6b).
     pub cancel_wait_s: u64,
-    /// HOLD_END_ENV as the hook's environment carries it (gen3 Runner.hold_end): the land train hold's end, this host's
-    /// monotonic ns; None when the push carries no hold.
     pub hold_end_ns: Option<u64>,
-    /// push.tests_parts_max (0: slots alone; 1: never split): max speed-sized parts (gen3 c8ebedb1b405).
     pub parts_max: usize,
     /// push.tests_exclude_hosts ([]): hosts excluded from every rung job (joined with caller & per-part avoid).
     pub exclude_hosts: Vec<String>,
     /// push.tests_replace_x (2.0): expected-finish multiplier declared as FAB_REPLACE_X beside FAB_EXPECT_S.
     pub replace_x: f64,
-    /// push.tests_quiet_speed_share (0.5, gen3 41681135dba1): least share of the fastest node's core speed
-    /// a quiet part may start on; 0 avoids nothing.
     pub quiet_speed_share: f64,
-    /// push.tests_select_job_scratch_gb (1.0, gen3 6bb5c6edd739): scratch GiB claimed by the selection job;
-    /// 0 omits `--scratch-gb`.
     pub select_job_scratch_gb: f64,
-    /// push.tests_retry_sibling_limit (2, gen3 d2a23fbd3dc3): max authenticated sibling proofs considered
-    /// after a lost race (0..=4; 0 disables).
     pub retry_sibling_limit: usize,
     /// Units declared `FLEET_TEST_QUIET` for this push (run in quiet-node parts under `QUIET_CORES`).
     pub quiet_units: BTreeSet<String>,
     /// Units declared wide (`FAB_PUSH_WIDE`) for this push (retain `QUIET_CORES` through tail release and answers).
     pub wide_units: BTreeSet<String>,
+    /// land.ticket.* (traintickets.rs): whether a quiet unit an earlier proof ran green stands only on a co-signed ticket.
+    pub tickets: super::traintickets::TicketSettings,
+    /// push.warm_selection (true): whether a lane push warms the build of the units it selects, as a detached fab job,
+    /// before the land door judges it. WARM_ENV (FAB_PUSH_WARM=0) turns it off for one push.
+    pub warm_selection: bool,
 }
 
 impl Default for RungSettings {
@@ -211,6 +172,7 @@ impl Default for RungSettings {
             declare_blocks: false,
             fab_home: None,
             fleet_home: None,
+            chat_name: None,
             run_priority: None,
             run_serves_blocks: None,
             cancel_wait_s: 30,
@@ -223,6 +185,8 @@ impl Default for RungSettings {
             retry_sibling_limit: crate::pushhook::select::RETRY_SIBLING_LIMIT_DEFAULT,
             quiet_units: BTreeSet::new(),
             wide_units: BTreeSet::new(),
+            tickets: super::traintickets::TicketSettings::default(),
+            warm_selection: true,
         }
     }
 }
@@ -308,6 +272,9 @@ impl RungSettings {
         if let Some(n) = int("land.fast.fab_cancel_wait_s", 1, 600) {
             s.cancel_wait_s = n as u64;
         }
+        if let Some(on) = over(&doc, "push.warm_selection", at).and_then(Value::as_bool) {
+            s.warm_selection = on;
+        }
         if let Some(n) = int("push.tests_parts_max", 0, 64) {
             s.parts_max = n as usize;
         }
@@ -337,13 +304,12 @@ impl RungSettings {
         if let Some(n) = int("push.tests_retry_sibling_limit", 0, 4) {
             s.retry_sibling_limit = n as usize;
         }
+        s.tickets = super::traintickets::TicketSettings::from_doc(fab_home, &doc, at);
         s.hold_end_ns = std::env::var(HOLD_END_ENV).ok().and_then(|v| v.trim().parse::<u64>().ok());
         s
     }
 }
 
-/// gen3 train_floor (74cba97cd872): the core-speed floor a land train's rung jobs ask, else None — a lane's proof, a
-/// plain push, or push.train_min_core_speed below fab's 0.001 minimum (including 0) asks none.
 fn train_floor(s: &RungSettings, train: bool) -> Option<f64> {
     if !train {
         return None;
@@ -404,7 +370,6 @@ fn gate_priority(s: &RungSettings) -> Option<String> {
         .then(|| s.gate_priority.clone())
 }
 
-/// Live BNW lease holder check (gen3 `land/pushhook/bnwlease.py::live` + `pushtests.py::rung_priority`).
 fn live_bnw_lease_holder(fleet_home: &Path, pusher: &str, now: f64) -> Option<String> {
     if pusher.is_empty() {
         return None;
@@ -438,8 +403,8 @@ fn rung_priority(push: &Push<'_>, s: &RungSettings, now: f64) -> (Option<String>
     if !s.lease_gate_priority {
         return (None, None);
     }
-    let fleet_home = env_home("FLEET_HOME", ".fleet");
-    let pusher = std::env::var("FLEET_CHAT_NAME").unwrap_or_default();
+    let fleet_home = s.fleet_home.clone().unwrap_or_else(|| env_home("FLEET_HOME", ".fleet"));
+    let pusher = s.chat_name.clone().unwrap_or_else(|| std::env::var("FLEET_CHAT_NAME").unwrap_or_default());
     match live_bnw_lease_holder(&fleet_home, pusher.trim(), now) {
         Some(holder) => (gate_priority(s), Some(holder)),
         None => (None, None),
@@ -450,7 +415,7 @@ fn rung_blocks(push: &Push<'_>, s: &RungSettings, now: f64) -> Option<String> {
     if !s.declare_blocks {
         return None;
     }
-    let fleet_home = env_home("FLEET_HOME", ".fleet");
+    let fleet_home = s.fleet_home.clone().unwrap_or_else(|| env_home("FLEET_HOME", ".fleet"));
     let fab_home = s.fab_home.clone().unwrap_or_else(|| env_home("FAB_HOME", ".fab"));
     let cost = readycost::read(push.root, &fleet_home, &fab_home, now, &[]);
     readycost::serves_blocks(&cost.tips)
@@ -462,8 +427,6 @@ pub struct Push<'a> {
     pub root: &'a Path,
     pub trunk_ref: &'a str,
     pub land: bool,
-    /// gen3 TRAIN_ENV read by the hook's environment: this push is a land train's under the station lock, so its rung
-    /// jobs ask push.train_min_core_speed. A lane's proof and a plain push carry no mark.
     pub train: bool,
 }
 
@@ -485,8 +448,6 @@ impl Said {
     }
 }
 
-/// gen3 push_tests: the verdict on the trunk update among git's ref lines `refs` (`<local ref> <local sha> <remote ref>
-/// <remote sha>`), with no line and exit 0 when the push updates no trunk.
 pub fn push_tests(push: &Push<'_>, refs: &str, s: &RungSettings) -> Said {
     let said = Said::default();
     let update = refs.lines().map(|l| l.split_whitespace().collect::<Vec<_>>()).find(|w| w.len() == 4 && w[2] == push.trunk_ref);
@@ -594,7 +555,6 @@ pub fn push_tests(push: &Push<'_>, refs: &str, s: &RungSettings) -> Said {
             timing.join(" ")
         ));
     }
-    // gen3 74cba97cd872: a land train's rung jobs ask push.train_min_core_speed; a lane's proof stays unrestricted.
     let floor = if push.land { train_floor(s, push.train) } else { None };
     if let Some(floor) = floor {
         said.note(format!(
@@ -602,8 +562,6 @@ pub fn push_tests(push: &Push<'_>, refs: &str, s: &RungSettings) -> Said {
             job::speed_words(floor)
         ));
     }
-    // gen3 say(): the clock lines the jobs' clients print (RUNNING, PUSH-REPLACED) ride the hook's stderr, the push's own
-    // stream, as they arrive: the lander reads them there for its push wall (land/lander.py _push, gen3 8bbbad8e4c6b).
     let mut relay = |line: &str| {
         use std::io::Write as _;
         let _ = writeln!(std::io::stderr(), "{line}");
@@ -759,10 +717,6 @@ pub fn push_tests(push: &Push<'_>, refs: &str, s: &RungSettings) -> Said {
     said.end(0)
 }
 
-/// gen3 _push_tests' declared-gate step and run_declared, before any selection: `Ok` hands the push on to the selection
-/// (no declaration, a tree the base already holds, or a repository whose trusted `land.gate_cmd` is its proof), `Err` is
-/// the rung's answer. A land of a declared tree stands on the native gate authority alone (gate_reuse::qualifying_receipt):
-/// the receipt is command authority only, so no per-test coverage, red pardon or TESTS_PASSED is inferred here.
 fn declared(mut said: Said, push: &Push<'_>, head: &str, base: &str, tree: &str, s: &RungSettings, bound: Duration) -> Result<Said, Said> {
     // The one cheap question every push asks first: a tree with no gate.json reads no policy and no declaration here.
     if matches!(gate_reuse::holds_declaration(push.root, tree, bound), Ok(false)) {
@@ -832,16 +786,11 @@ fn declared(mut said: Said, push: &Push<'_>, head: &str, base: &str, tree: &str,
     }
 }
 
-/// The last `n` characters of `text` (gen3's `[-400:]`).
 fn tail(text: &str, n: usize) -> String {
     let count = text.chars().count();
     text.chars().skip(count.saturating_sub(n)).collect()
 }
 
-/// gen3 _push_tests `unchecked`: a push that ran no test, answered by its case's setting. Every `refuse` exits non-zero so
-/// git sends nothing; `keeper` and `allow` say NOT CHECKED and exit 0, naming the key that decided. A land says its
-/// ZERO RUN line (the lander reads it into its row). A client that refused the rung's own arguments refuses a land
-/// whatever the answer says (gen3 36fc2e2e11).
 fn unchecked(mut said: Said, push: &Push<'_>, s: &RungSettings, why: &str, case: Option<&str>, head: &str) -> Said {
     let (key, answer) = if case == Some(CASE_NOT_THE_TREE) {
         (NOT_THE_TREE_KEY, s.not_the_tree.as_str())
@@ -883,9 +832,6 @@ mod tests {
     use std::os::unix::fs::PermissionsExt;
     use std::path::PathBuf;
     use std::process::Command;
-    use std::sync::Mutex;
-
-    static ENV_LOCK: Mutex<()> = Mutex::new(());
 
     const STUB_FAB: &str = r#"#!/bin/bash
 { printf '%s' "$*" | tr '\n' ' '; echo; } >>"@ROOT@/fab-runs"
@@ -893,6 +839,7 @@ repo= ref=; shift
 while [ $# -gt 0 ]; do
   case $1 in
     --) shift; break;;
+    --detach) shift; echo "fab: id=job_warmstub"; exit 0;;
     --isolated-home|--cancel-on-exit) shift;;
     --repo) repo=$2; shift 2;;
     --ref) ref=$2; shift 2;;
@@ -957,8 +904,10 @@ echo "test result: ok. 1 passed; 0 failed; 0 ignored"
         (root, work, fleet, fab, base, head)
     }
 
-    fn settings_for(root: &Path, fab: &Path, at: f64) -> RungSettings {
+    fn settings_for(root: &Path, fleet: &Path, fab: &Path, chat_name: Option<&str>, at: f64) -> RungSettings {
         let mut s = RungSettings::read(fab, at);
+        s.fleet_home = Some(fleet.to_path_buf());
+        s.chat_name = chat_name.map(str::to_owned);
         s.fab = root.join("fab-stub").to_string_lossy().into_owned();
         s.runner = vec![root.join("runner-stub").to_string_lossy().into_owned()];
         s
@@ -969,36 +918,25 @@ echo "test result: ok. 1 passed; 0 failed; 0 ignored"
         raw.lines().last().unwrap_or("").to_owned()
     }
 
-    struct EnvGuard(Vec<(&'static str, Option<String>)>);
-    impl EnvGuard {
-        #[allow(clippy::disallowed_methods, reason = "owed (env census 12-08): mutates this process's environment under ENV_LOCK for push_tests, which reads FLEET_HOME/FAB_HOME/FLEET_CHAT_NAME with no env seam; restored on drop")]
-        fn set(vars: &[(&'static str, Option<&str>)]) -> Self {
-            let mut prev = Vec::new();
-            for &(k, v) in vars {
-                prev.push((k, std::env::var(k).ok()));
-                match v {
-                    Some(val) => std::env::set_var(k, val),
-                    None => std::env::remove_var(k),
-                }
-            }
-            Self(prev)
-        }
-    }
-    impl Drop for EnvGuard {
-        #[allow(clippy::disallowed_methods, reason = "owed (env census 12-08): mutates this process's environment under ENV_LOCK for push_tests, which reads FLEET_HOME/FAB_HOME/FLEET_CHAT_NAME with no env seam; restored on drop")]
-        fn drop(&mut self) {
-            for (k, v) in self.0.drain(..) {
-                match v {
-                    Some(val) => std::env::set_var(k, val),
-                    None => std::env::remove_var(k),
-                }
-            }
-        }
+    #[test]
+    fn a_lane_push_warms_its_selected_build_detached_and_never_waits_on_it() {
+        let (root, work, fleet, fab, base, head) = fixture("warm");
+        let s = settings_for(&root, &fleet, &fab, Some("fixer-1"), job::now());
+        let job = warm_push(&work, &base, &head, &s).expect("a warm starts");
+        assert!(job.starts_with("job_"), "the warm returns the job id: {job}");
+        // The pre-push rung starts the warm job: a detached `fab run`, its cores at least 8 whatever a small node offers,
+        // and the selected unit as `-p c1 --lib`.
+        let line = std::fs::read_to_string(root.join("fab-runs")).unwrap_or_default();
+        assert!(line.contains("--detach"), "the warm is detached, never waited on: {line}");
+        assert!(line.contains(&format!("--ref {head}")) && line.contains(&format!("--cores-max {}", s.cores.max(8))), "{line}");
+        assert!(line.contains("c1::lib=-p c1 --lib"), "the selected unit is what it builds: {line}");
+        // A change that reaches nothing starts nothing.
+        assert!(warm_push(&work, &head, &head, &s).is_err());
+        let _ = std::fs::remove_dir_all(root);
     }
 
     #[test]
     fn a_plain_push_by_the_bnw_lease_holder_runs_its_rung_in_the_land_gate_class() {
-        let _lock = ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
         let (root, work, fleet, fab, base, head) = fixture("lease-prio");
         let refs = format!("refs/heads/main {head} refs/heads/main {base}\n");
         let now = job::now();
@@ -1011,14 +949,8 @@ echo "test result: ok. 1 passed; 0 failed; 0 ignored"
         )
         .unwrap();
 
-        let _env = EnvGuard::set(&[
-            ("FLEET_HOME", Some(fleet.to_str().unwrap())),
-            ("FAB_HOME", Some(fab.to_str().unwrap())),
-            ("FLEET_CHAT_NAME", Some("fixer-1")),
-        ]);
-
         // Lease holder's plain push runs in land gate's class (default "p0").
-        let s = settings_for(&root, &fab, now);
+        let s = settings_for(&root, &fleet, &fab, Some("fixer-1"), now);
         let said = push_tests(&Push { root: &work, trunk_ref: "refs/heads/main", land: false, train: false }, &refs, &s);
         assert_eq!(said.rc, 0, "lease push failed: {:?}", said.lines);
         let line = last_fab_line(&root);
@@ -1035,7 +967,7 @@ echo "test result: ok. 1 passed; 0 failed; 0 ignored"
             serde_json::to_string(&json!({"push.lease_gate_priority": false})).unwrap(),
         )
         .unwrap();
-        let s_off = settings_for(&root, &fab, now);
+        let s_off = settings_for(&root, &fleet, &fab, Some("fixer-1"), now);
         let said_off = push_tests(&Push { root: &work, trunk_ref: "refs/heads/main", land: false, train: false }, &refs, &s_off);
         assert_eq!(said_off.rc, 0);
         let line_off = last_fab_line(&root);
@@ -1047,8 +979,7 @@ echo "test result: ok. 1 passed; 0 failed; 0 ignored"
             serde_json::to_string(&json!({"push.lease_gate_priority": true})).unwrap(),
         )
         .unwrap();
-        let _other = EnvGuard::set(&[("FLEET_CHAT_NAME", Some("other-seat"))]);
-        let s_other = settings_for(&root, &fab, now);
+        let s_other = settings_for(&root, &fleet, &fab, Some("other-seat"), now);
         let _ = push_tests(&Push { root: &work, trunk_ref: "refs/heads/main", land: false, train: false }, &refs, &s_other);
         let line_other = last_fab_line(&root);
         assert!(!line_other.contains("--priority"), "non-holder plain push must omit --priority: {line_other}");
@@ -1061,7 +992,7 @@ echo "test result: ok. 1 passed; 0 failed; 0 ignored"
             serde_json::to_string(&json!({"push.gate_priority": "default"})).unwrap(),
         )
         .unwrap();
-        let s_default = settings_for(&root, &fab, now);
+        let s_default = settings_for(&root, &fleet, &fab, Some("other-seat"), now);
         let _ = push_tests(&Push { root: &work, trunk_ref: "refs/heads/main", land: true, train: false }, &refs, &s_default);
         assert!(!last_fab_line(&root).contains("--priority"), "push.gate_priority=default must omit --priority");
 
@@ -1106,7 +1037,6 @@ echo "test result: ok. 1 passed; 0 failed; 0 ignored"
 
     #[test]
     fn a_land_and_lease_rung_declare_blocked_ready_tips_when_enabled() {
-        let _lock = ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
         let (root, work, fleet, fab, base, head) = fixture("declare-blocks");
         let refs = format!("refs/heads/main {head} refs/heads/main {base}\n");
         let now = job::now();
@@ -1135,14 +1065,8 @@ echo "test result: ok. 1 passed; 0 failed; 0 ignored"
         let body: String = rows.iter().map(|r| format!("{}\n", serde_json::to_string(r).unwrap())).collect();
         std::fs::write(state_dir.join(LEDGER), body).unwrap();
 
-        let _env = EnvGuard::set(&[
-            ("FLEET_HOME", Some(fleet.to_str().unwrap())),
-            ("FAB_HOME", Some(fab.to_str().unwrap())),
-            ("FLEET_CHAT_NAME", Some("fixer-1")),
-        ]);
-
         // Default off: declares nothing.
-        let s_off = settings_for(&root, &fab, now);
+        let s_off = settings_for(&root, &fleet, &fab, Some("fixer-1"), now);
         let said_off = push_tests(&Push { root: &work, trunk_ref: "refs/heads/main", land: true, train: false }, &refs, &s_off);
         assert_eq!(said_off.rc, 0);
         let line_off = last_fab_line(&root);
@@ -1154,7 +1078,7 @@ echo "test result: ok. 1 passed; 0 failed; 0 ignored"
             serde_json::to_string(&json!({"push.tests_declare_blocks": true})).unwrap(),
         )
         .unwrap();
-        let s_on = settings_for(&root, &fab, now);
+        let s_on = settings_for(&root, &fleet, &fab, Some("fixer-1"), now);
         let said_on = push_tests(&Push { root: &work, trunk_ref: "refs/heads/main", land: true, train: false }, &refs, &s_on);
         assert_eq!(said_on.rc, 0, "land rung failed: {:?}", said_on.lines);
         let line_on = last_fab_line(&root);
@@ -1172,8 +1096,8 @@ echo "test result: ok. 1 passed; 0 failed; 0 ignored"
         assert!(line_lease.contains(&expected_flag), "lease holder push must declare {expected_flag}: {line_lease}");
 
         // Non-holder plain push does NOT declare serves.blocks.
-        let _other = EnvGuard::set(&[("FLEET_CHAT_NAME", Some("other-seat"))]);
-        let _ = push_tests(&Push { root: &work, trunk_ref: "refs/heads/main", land: false, train: false }, &refs, &s_on);
+        let s_other = settings_for(&root, &fleet, &fab, Some("other-seat"), now);
+        let _ = push_tests(&Push { root: &work, trunk_ref: "refs/heads/main", land: false, train: false }, &refs, &s_other);
         let line_other = last_fab_line(&root);
         assert!(!line_other.contains("--serves"), "non-holder plain push must not declare serves.blocks: {line_other}");
 

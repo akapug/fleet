@@ -98,10 +98,6 @@ func TestAnUnrelatedErrnoStillFailsAtOnce(t *testing.T) {
 	}
 }
 
-// A socket that is gone in a root no fleetd ever served is a miss, not a
-// restart: the dial fails at once instead of spending the caller's whole
-// patience on a daemon that is not coming back (task/11908: the scale gate
-// measured 2 s on the first call to a dead root).
 func TestAGoneSocketInAStorelessRootFailsAtOnce(t *testing.T) {
 	dir, err := os.MkdirTemp("", "dead")
 	if err != nil {
@@ -138,7 +134,6 @@ func TestAGoneSocketInAServedRootIsWaitedOut(t *testing.T) {
 	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 		t.Fatal(err)
 	}
-	// fleetd/storage.py's store file: what a root that has served keeps.
 	if err := os.WriteFile(filepath.Join(dir, estateStore), []byte("store"), 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -159,8 +154,6 @@ func TestAGoneSocketInAServedRootIsWaitedOut(t *testing.T) {
 	}
 }
 
-// servedRoot is a state root a front has served: the socket's directory, and
-// fleetd/storage.py's store, which every started front leaves.
 func servedRoot(t *testing.T) (state, sockPath string) {
 	t.Helper()
 	// A short root of its own: the node's job tmpdir is deep enough that <dir>/run/fleetd.sock passes
@@ -180,9 +173,6 @@ func servedRoot(t *testing.T) (state, sockPath string) {
 	return state, sockPath
 }
 
-// phaseRecord writes the phase a resident publishes about itself
-// (fleetd/ready.py `publish_phase`), naming `pid` (this process unless the
-// case plants another) as the resident.
 func phaseRecord(t *testing.T, stateRoot, phase string, pid int) {
 	t.Helper()
 	if runtime.GOOS != "linux" {
@@ -255,10 +245,6 @@ func silentFront(t *testing.T, sockPath string) (stop func()) {
 	}
 }
 
-// A hello the front did not answer is the caller's own answer, except inside a
-// front's start window: there the manager holds the socket, so the dial is
-// admitted at once and nothing can answer until the resident serves. The
-// resident's own published phase is what tells the two apart (task/12029).
 func TestAHelloDeadlineWhileTheFrontStartsIsARestart(t *testing.T) {
 	state, sockPath := servedRoot(t)
 	phaseRecord(t, state, phaseStarting, 0)
@@ -295,11 +281,6 @@ func TestAHelloDeadlineToAReadyFrontIsTheCallersAnswer(t *testing.T) {
 	}
 }
 
-// A front on its way out says "stopping": its writer is still live through the
-// close, but it is not a resident a caller should spend its hello on. The start
-// window is open for it (a start is due behind the socket) and it is not itself
-// a start (Starting stays false), so the caller waits for the next resident
-// rather than answering against the one leaving (task/12029).
 func TestAHelloDeadlineWhileTheFrontStopsIsARestart(t *testing.T) {
 	state, sockPath := servedRoot(t)
 	phaseRecord(t, state, phaseStopping, 0)

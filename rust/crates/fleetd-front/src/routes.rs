@@ -1,7 +1,3 @@
-//! The routing table: every op gen3 routes, the duty that owns it, and how gen5 serves it today. The table IS the ledger
-//! file ledger/routes-duty1.jsonl (one row per op, generated from gen3's own composed server; docs/duty1-front.md), compiled
-//! in, so the router and the ledger can never disagree. An op the table does not hold is `unsupported_operation`, as in
-//! gen3; an op it holds whose duty is not built answers `not_implemented` naming the duty, never a silent pass.
 
 use serde::Deserialize;
 use std::collections::HashMap;
@@ -20,20 +16,16 @@ pub enum Serve { Native, NotImplemented, Duty, Unavailable }
 #[serde(rename_all = "snake_case")]
 pub enum Kind { Handshake, Transport, Handler }
 
-/// One row of the table. The ledger's other members (gen3 module, basis, check) are for readers, not the router.
+/// One row of the table.
 #[derive(Clone, Debug, Deserialize)]
 pub struct Route {
     pub op: String, pub duty: u8, pub duty_name: String, pub kind: Kind, pub serve: Serve,
     pub authenticated: bool, pub fields: Vec<String>,
-    /// Every call writes: a retried try carrying the same attempt joins its first run (gen3 `Handler.mutating`).
     #[serde(default)] pub mutating: bool,
-    /// The route carries several verbs and its duty says per request whether this one writes (gen3 `Handler.writes`).
     #[serde(default)] pub writes_by_request: bool,
-    /// A long poll: it parks in the wait pool, out of the call pool (gen3 `Handler.waits`).
     #[serde(default)] pub waits: bool,
     /// The data member a list answer streams in ("stdout" or "lines"): a `pages: true` call is answered in pages.
     #[serde(default)] pub pages: Option<String>,
-    /// The route's own deadline in seconds, past `fleetd.handler_timeout_s` (gen3 `Handler.deadline`).
     #[serde(default)] pub deadline_s: Option<f64>,
 }
 
@@ -65,6 +57,37 @@ impl Table {
     pub fn len(&self) -> usize { self.routes.len() }
     pub fn is_empty(&self) -> bool { self.routes.is_empty() }
     pub fn iter(&self) -> impl Iterator<Item = &Route> { self.routes.values() }
+
+    /// Effective client read deadline in ms for `op` from `client.op_deadline_ms`, floored at the
+    /// op's handler deadline (`route.deadline_s` or `handler_default`) so a write is never cut
+    /// while its handler still runs (parity with kept Go client `go/kept-client/120-op_deadline.patch`).
+    pub(crate) fn client_op_deadline_ms(
+        &self,
+        op: &str,
+        settings: &serde_json::Map<String, serde_json::Value>,
+        handler_default: std::time::Duration,
+    ) -> u64 {
+        let map = settings.get("client.op_deadline_ms").and_then(serde_json::Value::as_object);
+        let star = map
+            .and_then(|m| m.get("*"))
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or(2_000);
+        let configured = map
+            .and_then(|m| m.get(op))
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or(star);
+        let floor_ms = self
+            .routes
+            .get(op)
+            .filter(|r| r.mutating || r.writes_by_request)
+            .map(|r| {
+                r.deadline_s
+                    .map(|s| (s * 1_000.0).ceil() as u64)
+                    .unwrap_or_else(|| handler_default.as_millis() as u64)
+            })
+            .unwrap_or(0);
+        configured.max(floor_ms)
+    }
 }
 
 /// Whether `op` is a long-poll wait route (`waits: true` in `ledger/routes-duty1.jsonl`:
@@ -88,7 +111,7 @@ mod tests {
         let table = Table::ledger();
         assert!(
             table.len() >= 97,
-            "every op gen3 routes, and the transport's own words: {}",
+            "every op prior routes, and the transport's own words: {}",
             table.len()
         );
         for op in [
@@ -166,5 +189,21 @@ mod hardening_tests {
                 "deadline_s={bad} must be rejected at parse time"
             );
         }
+    }
+
+    #[test]
+    fn client_op_deadline_ms_reads_override_and_floors_at_handler_deadline() {
+        let table = Table::ledger();
+        let mut settings = serde_json::Map::new();
+        settings.insert(
+            "client.op_deadline_ms".into(),
+            serde_json::json!({ "*": 2500, "chat.post": 45000, "task.add": 5000 }),
+        );
+        let default_h = std::time::Duration::from_secs(30);
+        assert_eq!(table.client_op_deadline_ms("chat.post", &settings, default_h), 45_000);
+        // Mutating op with configured 5000ms is floored at 30_000ms handler deadline.
+        assert_eq!(table.client_op_deadline_ms("task.add", &settings, default_h), 30_000);
+        // Read op falls back to "*" override (2500ms).
+        assert_eq!(table.client_op_deadline_ms("hello", &settings, default_h), 2_500);
     }
 }

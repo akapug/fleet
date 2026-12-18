@@ -1,24 +1,7 @@
-//! What a seat started or sent that now waits on it: the refocus line's "owed by you" clause and the count the
-//! `[fleet state]` line folds into its obligations (owner 12-12 21:5xZ: the lead reacted to arriving rows and never
-//! revisited what it started; a console meld waited 4h42m on its own take, the node-maintenance meld waited on it, its
-//! asks to resting seats sat unanswered for days, and the state line read "obligations: 0-1 open").
-//!
-//! It restores gen3's due ledger (memory routed-is-not-running, 11-24: every lane the lead routed carried a due time and
-//! its wake printed the overdue rows) as a reader of the records that already hold each debt, so nothing new is written:
-//! - asks: the seat's outbound [ACT] asks `fleet chat pending` marks OWED (`chat.owed_ask_after_s`), read through the
-//!   pending projection's own cache;
-//! - melds: `fleetd_chat::meld::owed_melds`, the meetings `fleet chat meld status` lists whose move is the seat's
-//!   (a converge meld's missing take is owed after `meld.converge_entry_window_s`);
-//! - tips: lanes whose newest row of the seat's in the land door's record (`release.gen5_follow.land_runs`, its last
-//!   `land.late.run_tail_bytes`) is red, conflict or error and older than `refocus.owed_tip_after_s`, never requeued —
-//!   less the ones main already holds (the tip's SHA, or its change under another SHA), and the ones whose lane branch
-//!   is gone from the destination: a closed lane owes nothing (12-14, meta's superseded-lane defect).
-//!
-//! One reading serves both: the due refocus prompt reads it fresh (or within `refocus.owed_cache_s`) on the answer path,
-//! once every `refocus.every_turns` prompts; the every-prompt `[fleet state]` count reads the last reading of any age and,
-//! when it is older than `refocus.owed_cache_s`, refreshes it on a thread of its own, off the answer path, so a typed
-//! prompt pays the chat, meld, land and git reads only when the seat has never been read (a miss measured as the CLI's
-//! `fleet chat pending` 0.13-0.59 s and `fleet chat meld status` 0.02 s on the hub, 12-12).
+//! One reading serves both: the due refocus prompt reads it fresh (or within `refocus.owed_cache_s`) on the answer
+//! path, once every `refocus.every_turns` prompts; the every-prompt `[fleet state]` count reads the last reading of
+//! any age and, when it is older than `refocus.owed_cache_s`, refreshes it on a thread of its own, off the answer
+//! path, so a typed prompt pays the chat, meld, land and git reads only when the seat has never been read.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::{Read, Seek, SeekFrom};
@@ -38,6 +21,9 @@ pub(crate) struct OwedBy {
     pub asks: Vec<String>,
     pub melds: Vec<String>,
     pub tips: Vec<String>,
+    /// True when the pending land queue directory was read cleanly (empty or populated); false when unread/corrupt,
+    /// so `line` never asserts "not requeued" on terminal `land_runs` evidence alone.
+    pub queue_checked: bool,
 }
 
 impl OwedBy {
@@ -57,10 +43,15 @@ impl OwedBy {
                 format!("{} {what}: {}{more}", items.len(), shown.join("; "))
             })
         };
+        let tips_label = if self.queue_checked {
+            "tips red or conflicted, not requeued (fleet q lands)"
+        } else {
+            "tips red or conflicted (queue unread; fleet q lands)"
+        };
         let parts: Vec<String> = [
             part("asks you sent, unanswered (fleet chat pending)", &self.asks),
             part("melds waiting on you (fleet chat meld status)", &self.melds),
-            part("tips red or conflicted, not requeued (fleet q lands)", &self.tips),
+            part(tips_label, &self.tips),
         ]
         .into_iter()
         .flatten()
@@ -106,8 +97,8 @@ fn projection() -> &'static ProjectionCache {
     CACHE.get_or_init(ProjectionCache::new)
 }
 
-/// The `[fleet state]` count: the last reading of any age, refreshed off the answer path once it is older than
-/// `refocus.owed_cache_s`; read here, on the path, only when the seat has no reading yet.
+/// The `[fleet state]` count: delegates to [`owed_by`] so neither a cold start nor an expired
+/// reading blocks the `UserPromptSubmit` answer path when `refocus.owed_cache_s > 0`.
 pub(crate) fn count_for_state(
     global_dir: &Path,
     chat_dir: &Path,
@@ -116,38 +107,7 @@ pub(crate) fn count_for_state(
     seat: &str,
     now: f64,
 ) -> usize {
-    let seat = seat.trim();
-    if seat.is_empty() {
-        return 0;
-    }
-    let ttl = int(global_dir, settings, "refocus.owed_cache_s", 60).max(0) as f64;
-    let key = (global_dir.to_path_buf(), seat.to_string());
-    let held = cache().lock().ok().and_then(|g| g.get(&key).cloned());
-    let Some((at, reading)) = held else {
-        return owed_by(global_dir, chat_dir, settings, environ, seat, now).count();
-    };
-    if ttl > 0.0 && at <= now && now - at < ttl {
-        return reading.count();
-    }
-    let first = refreshing().lock().map(|mut g| g.insert(key.clone())).unwrap_or(false);
-    if first {
-        let (g, c, s, e, seat_owned) = (global_dir.to_path_buf(), chat_dir.to_path_buf(), settings.clone(), environ.clone(), seat.to_string());
-        let spawned = std::thread::Builder::new().name("owed-by-refresh".into()).spawn(move || {
-            let read = read_uncached(&g, &c, &s, &e, &seat_owned, now);
-            if let Ok(mut held) = cache().lock() {
-                held.insert((g.clone(), seat_owned.clone()), (now, read));
-            }
-            if let Ok(mut busy) = refreshing().lock() {
-                busy.remove(&(g, seat_owned));
-            }
-        });
-        if spawned.is_err() {
-            if let Ok(mut busy) = refreshing().lock() {
-                busy.remove(&key);
-            }
-        }
-    }
-    reading.count()
+    owed_by(global_dir, chat_dir, settings, environ, seat, now).count()
 }
 
 /// The seats whose reading a refresh thread is taking now, so a burst of prompts starts one.
@@ -156,7 +116,65 @@ fn refreshing() -> &'static Mutex<std::collections::HashSet<(PathBuf, String)>> 
     BUSY.get_or_init(|| Mutex::new(std::collections::HashSet::new()))
 }
 
+#[cfg(test)]
+fn refresh_done_signal() -> &'static (Mutex<u64>, std::sync::Condvar) {
+    static SIG: OnceLock<(Mutex<u64>, std::sync::Condvar)> = OnceLock::new();
+    SIG.get_or_init(|| (Mutex::new(0), std::sync::Condvar::new()))
+}
+
+fn spawn_refresh(
+    global_dir: &Path,
+    chat_dir: &Path,
+    settings: &BTreeMap<String, Value>,
+    environ: &BTreeMap<String, String>,
+    seat: &str,
+    now: f64,
+) {
+    let key = (global_dir.to_path_buf(), seat.to_string());
+    let first = refreshing().lock().map(|mut g| g.insert(key.clone())).unwrap_or(false);
+    if !first {
+        return;
+    }
+    let (g, c, s, e, seat_owned) = (
+        global_dir.to_path_buf(),
+        chat_dir.to_path_buf(),
+        settings.clone(),
+        environ.clone(),
+        seat.to_string(),
+    );
+    let spawned = std::thread::Builder::new().name("owed-by-refresh".into()).spawn(move || {
+        let read = read_uncached(&g, &c, &s, &e, &seat_owned, now);
+        if let Ok(mut held) = cache().lock() {
+            if held.len() >= 64 {
+                held.clear();
+            }
+            held.insert((g.clone(), seat_owned.clone()), (now, read));
+        }
+        if let Ok(mut busy) = refreshing().lock() {
+            busy.remove(&(g, seat_owned));
+        }
+        #[cfg(test)]
+        {
+            let (mu, cv) = refresh_done_signal();
+            if let Ok(mut n) = mu.lock() {
+                *n = n.wrapping_add(1);
+                cv.notify_all();
+            }
+        }
+    });
+    if spawned.is_err() {
+        if let Ok(mut busy) = refreshing().lock() {
+            busy.remove(&key);
+        }
+    }
+}
+
 /// What waits on `seat` at `now` (epoch seconds), reused for `refocus.owed_cache_s` per seat and global dir.
+///
+/// When `refocus.owed_cache_s > 0` (the live default), neither a cold cache (after a front restart) nor a
+/// stale entry blocks the `UserPromptSubmit` answer path on synchronous chat/meld/`git cherry` work: it
+/// returns the held reading (or empty on a cold miss) immediately and refreshes once on `"owed-by-refresh"`.
+/// Setting `refocus.owed_cache_s = 0` keeps a synchronous uncached read for deterministic tests.
 pub(crate) fn owed_by(
     global_dir: &Path,
     chat_dir: &Path,
@@ -170,26 +188,22 @@ pub(crate) fn owed_by(
         return OwedBy::default();
     }
     let ttl = int(global_dir, settings, "refocus.owed_cache_s", 60).max(0) as f64;
+    if ttl == 0.0 {
+        return read_uncached(global_dir, chat_dir, settings, environ, seat, now);
+    }
     let key = (global_dir.to_path_buf(), seat.to_string());
-    if ttl > 0.0 {
-        if let Ok(g) = cache().lock() {
-            if let Some((at, hit)) = g.get(&key) {
-                if *at <= now && now - *at < ttl {
-                    return hit.clone();
-                }
-            }
+    let held = cache().lock().ok().and_then(|g| g.get(&key).cloned());
+    match held {
+        Some((at, reading)) if at <= now && now - at < ttl => reading,
+        Some((_, reading)) => {
+            spawn_refresh(global_dir, chat_dir, settings, environ, seat, now);
+            reading
+        }
+        None => {
+            spawn_refresh(global_dir, chat_dir, settings, environ, seat, now);
+            OwedBy::default()
         }
     }
-    let read = read_uncached(global_dir, chat_dir, settings, environ, seat, now);
-    if ttl > 0.0 {
-        if let Ok(mut g) = cache().lock() {
-            if g.len() >= 64 {
-                g.clear();
-            }
-            g.insert(key, (now, read.clone()));
-        }
-    }
-    read
 }
 
 pub(crate) fn read_uncached(
@@ -218,43 +232,84 @@ pub(crate) fn read_uncached(
         .into_iter()
         .map(|m| format!("{} ({}, {})", m.room, m.why, ago_words(m.waited_m * 60)))
         .collect();
-    let tips = red_tips(global_dir, settings, environ, seat, now);
-    OwedBy { asks, melds, tips }
+    let (tips, queue_checked) = red_tips_with_status(global_dir, settings, environ, seat, now);
+    OwedBy { asks, melds, tips, queue_checked }
 }
 
 /// Lanes whose newest row of `seat`'s in the land door's record is red, conflict or error, older than
-/// `refocus.owed_tip_after_s`: a tip the seat has not requeued.
+/// `refocus.owed_tip_after_s`, and not superseded by a newer pending ticket in the live land queue or settled on main.
+#[cfg(test)]
 fn red_tips(global_dir: &Path, settings: &BTreeMap<String, Value>, environ: &BTreeMap<String, String>, seat: &str, now: f64) -> Vec<String> {
+    red_tips_with_status(global_dir, settings, environ, seat, now).0
+}
+
+fn red_tips_with_status(
+    global_dir: &Path,
+    settings: &BTreeMap<String, Value>,
+    environ: &BTreeMap<String, String>,
+    seat: &str,
+    now: f64,
+) -> (Vec<String>, bool) {
     let after = int(global_dir, settings, "refocus.owed_tip_after_s", 1800);
     if after <= 0 {
-        return Vec::new();
+        return (Vec::new(), true);
     }
-    let raw = setting(global_dir, settings, "release.gen5_follow.land_runs")
+    let raw = setting(global_dir, settings, "release.follow.land_runs")
         .and_then(|v| v.as_str().map(str::to_string))
-        .unwrap_or_else(|| "~/.local/state/gen5-land/land_runs.jsonl".to_string());
-    let Some(path) = expand_home(&raw, environ) else { return Vec::new() };
+        .unwrap_or_else(|| "~/.local/state/current-land/land_runs.jsonl".to_string());
+    let Some(path) = expand_home(&raw, environ) else { return (Vec::new(), true) };
     let tail = int(global_dir, settings, "land.late.run_tail_bytes", 524_288).max(4096) as u64;
-    let Some(seat_rows) = read_land_runs_for_seat(&path, tail, seat) else { return Vec::new() };
+    let Some(seat_rows) = read_land_runs_for_seat(&path, tail, seat) else { return (Vec::new(), true) };
     let red: Vec<(String, String, String, i64)> = seat_rows
         .into_iter()
         .filter(|(_, _, outcome, ts)| matches!(outcome.as_str(), "red" | "conflict" | "error") && *ts > 0 && now as i64 - *ts >= after)
         .collect();
-    let settled = settled_tips(global_dir, settings, environ, &red);
-    let mut out: Vec<(i64, String)> = red
+    if red.is_empty() {
+        return (Vec::new(), true);
+    }
+    let queue_dir = environ
+        .get("LAND_QUEUE_DIR")
+        .filter(|v| !v.is_empty())
+        .and_then(|v| expand_home(v, environ))
+        .or_else(|| path.parent().map(Path::to_path_buf));
+    let pending_opt = queue_dir.as_deref().and_then(read_pending_tickets_cached);
+    let queue_checked = pending_opt.is_some();
+    let pending = pending_opt.unwrap_or_default();
+    // Cheap in-memory pending-queue filter BEFORE any git work:
+    // (a) a newer pending ticket by `seat` on the same lane, or
+    // (b) a newer pending ticket carrying the exact same tip SHA on any lane.
+    let still_red: Vec<(String, String, String, i64)> = red
+        .into_iter()
+        .filter(|(lane, tip, _, ts)| {
+            !pending.iter().any(|t| {
+                t.enqueued_s >= *ts
+                    && ((t.seat.as_deref() == Some(seat) && t.lane.as_deref() == Some(lane.as_str()))
+                        || (!tip.is_empty() && t.tip.eq_ignore_ascii_case(tip)))
+            })
+        })
+        .collect();
+    if still_red.is_empty() {
+        return (Vec::new(), queue_checked);
+    }
+    let settled = settled_tips(global_dir, settings, environ, &still_red, &pending);
+    let mut out: Vec<(i64, String)> = still_red
         .into_iter()
         .filter(|(lane, tip, _, _)| !settled.contains(&(lane.clone(), tip.clone())))
         .map(|(lane, _, outcome, ts)| (ts, format!("{lane} {outcome} {}", ago_words(now as i64 - ts))))
         .collect();
     out.sort();
-    out.into_iter().map(|(_, s)| s).collect()
+    (out.into_iter().map(|(_, s)| s).collect(), queue_checked)
 }
 
 /// The trunk the land door pushes, as the land checkout's remote-tracking ref (powercompact/delegated.rs LANDED_REF).
 const MAIN_REF: &str = "refs/remotes/origin/main";
 const LAND_RUNS_CACHE_CAP: usize = 8;
+const PENDING_TICKETS_CACHE_CAP: usize = 8;
 const MAIN_REVLIST_CACHE_CAP: usize = 16;
 const MAIN_REVLIST_MAX_COMMITS: usize = 20_000;
+const PENDING_REVLIST_MAX_COMMITS: usize = 5000;
 const CHERRY_CACHE_CAP: usize = 2048;
+const ANCESTRY_CACHE_CAP: usize = 2048;
 const BRANCH_STATE_CACHE_CAP: usize = 8;
 const BRANCH_STATE_MAX_REFS: usize = 8192;
 const BRANCH_STATE_MAX_WORKTREES: usize = 2048;
@@ -327,8 +382,42 @@ struct MainRevlistCache {
     entries: HashMap<(PathBuf, String), MainRevlistEntry>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DirStat {
+    Missing,
+    Dir(FileStat),
+}
+
+#[derive(Clone, Debug)]
+struct CachedPendingTicket {
+    tip: String,
+    seat: Option<String>,
+    lane: Option<String>,
+    enqueued_s: i64,
+}
+fleetd_infra::heap_size!(CachedPendingTicket; tip, seat, lane);
+
+struct PendingTicketsEntry {
+    tick: u64,
+    stamp: (DirStat, DirStat),
+    tickets: Vec<CachedPendingTicket>,
+}
+fleetd_infra::heap_size!(PendingTicketsEntry; tickets);
+
+#[derive(Default)]
+struct PendingTicketsCache {
+    tick: u64,
+    entries: HashMap<PathBuf, PendingTicketsEntry>,
+}
+
 #[derive(Default)]
 struct CherryCache {
+    tick: u64,
+    entries: HashMap<(PathBuf, String, String), (u64, bool)>,
+}
+
+#[derive(Default)]
+struct AncestryCache {
     tick: u64,
     entries: HashMap<(PathBuf, String, String), (u64, bool)>,
 }
@@ -364,6 +453,12 @@ fn land_runs_cache() -> &'static Mutex<LandRunsCache> {
     CACHE.get_or_init(|| Mutex::new(LandRunsCache::default()))
 }
 
+fn pending_tickets_cache() -> &'static Mutex<PendingTicketsCache> {
+    static CACHE: OnceLock<Mutex<PendingTicketsCache>> = OnceLock::new();
+    ensure_heap_registered();
+    CACHE.get_or_init(|| Mutex::new(PendingTicketsCache::default()))
+}
+
 fn main_revlist_cache() -> &'static Mutex<MainRevlistCache> {
     static CACHE: OnceLock<Mutex<MainRevlistCache>> = OnceLock::new();
     ensure_heap_registered();
@@ -374,6 +469,12 @@ fn cherry_cache() -> &'static Mutex<CherryCache> {
     static CACHE: OnceLock<Mutex<CherryCache>> = OnceLock::new();
     ensure_heap_registered();
     CACHE.get_or_init(|| Mutex::new(CherryCache::default()))
+}
+
+fn ancestry_cache() -> &'static Mutex<AncestryCache> {
+    static CACHE: OnceLock<Mutex<AncestryCache>> = OnceLock::new();
+    ensure_heap_registered();
+    CACHE.get_or_init(|| Mutex::new(AncestryCache::default()))
 }
 
 fn branch_state_cache() -> &'static Mutex<BranchStateCache> {
@@ -393,6 +494,13 @@ fn ensure_heap_registered() {
             )
             .bound(LAND_RUNS_CACHE_CAP)
             .read(land_runs_cache(), |r, st| r.of(st.entries.len(), &st.entries));
+            let r_pending = fleetd_infra::heap::Reading::new(
+                "hooks.owed_by.pending_tickets",
+                "facts/owed_by.rs:pending_tickets_cache",
+                "dir-stat-keyed land queue pending tickets cache",
+            )
+            .bound(PENDING_TICKETS_CACHE_CAP)
+            .read(pending_tickets_cache(), |r, st| r.of(st.entries.len(), &st.entries));
             let r_rev = fleetd_infra::heap::Reading::new(
                 "hooks.owed_by.main_revlist",
                 "facts/owed_by.rs:main_revlist_cache",
@@ -407,6 +515,13 @@ fn ensure_heap_registered() {
             )
             .bound(CHERRY_CACHE_CAP)
             .read(cherry_cache(), |r, st| r.of(st.entries.len(), &st.entries));
+            let r_ancestry = fleetd_infra::heap::Reading::new(
+                "hooks.owed_by.ancestry",
+                "facts/owed_by.rs:ancestry_cache",
+                "immutable (red_tip, pending_tip) commit ancestry cache",
+            )
+            .bound(ANCESTRY_CACHE_CAP)
+            .read(ancestry_cache(), |r, st| r.of(st.entries.len(), &st.entries));
             let r_branch = fleetd_infra::heap::Reading::new(
                 "hooks.owed_by.branch_state",
                 "facts/owed_by.rs:branch_state_cache",
@@ -414,9 +529,83 @@ fn ensure_heap_registered() {
             )
             .bound(BRANCH_STATE_CACHE_CAP)
             .read(branch_state_cache(), |r, st| r.of(st.entries.len(), &st.entries));
-            Some(vec![r_land, r_rev, r_cherry, r_branch])
+            Some(vec![r_land, r_pending, r_rev, r_cherry, r_ancestry, r_branch])
         });
     });
+}
+
+fn stat_dir_no_symlink(path: &Path) -> Option<DirStat> {
+    match std::fs::symlink_metadata(path) {
+        Ok(md) if !md.file_type().is_symlink() && md.is_dir() => Some(DirStat::Dir(FileStat::from_meta(&md))),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Some(DirStat::Missing),
+        _ => None,
+    }
+}
+
+fn evict_pending_tickets_dir(queue_dir: &Path) {
+    let mut cache = pending_tickets_cache().lock().unwrap_or_else(|e| e.into_inner());
+    cache.entries.remove(queue_dir);
+}
+
+/// Pending tickets waiting in `queue_dir` (`tickets/` with no matching `results/` entry), read through the door's
+/// own ticket reader (`fleetd_gates::land::door::shadow::pending_tickets`) and keyed on both directories' stats.
+/// Returns `Some(vec)` when the queue was read cleanly (empty when `tickets/` does not exist yet), and `None` when
+/// `tickets/` or `results/` is unreadable, a symlink, or corrupted.
+fn read_pending_tickets_cached(queue_dir: &Path) -> Option<Vec<CachedPendingTicket>> {
+    let tickets_dir = queue_dir.join("tickets");
+    let results_dir = queue_dir.join("results");
+    let Some(t_stat) = stat_dir_no_symlink(&tickets_dir) else {
+        evict_pending_tickets_dir(queue_dir);
+        return None;
+    };
+    let Some(r_stat) = stat_dir_no_symlink(&results_dir) else {
+        evict_pending_tickets_dir(queue_dir);
+        return None;
+    };
+    let stamp = (t_stat, r_stat);
+    {
+        let mut cache = pending_tickets_cache().lock().unwrap_or_else(|e| e.into_inner());
+        let hit = cache.entries.get(queue_dir).is_some_and(|e| e.stamp == stamp);
+        if hit {
+            cache.tick = cache.tick.wrapping_add(1);
+            let tick = cache.tick;
+            if let Some(entry) = cache.entries.get_mut(queue_dir) {
+                entry.tick = tick;
+                return Some(entry.tickets.clone());
+            }
+        }
+    }
+    let tickets: Vec<CachedPendingTicket> = match t_stat {
+        DirStat::Missing => Vec::new(),
+        DirStat::Dir(_) => match fleetd_gates::land::door::shadow::pending_tickets(queue_dir) {
+            Ok(raw) => raw
+                .into_iter()
+                .map(|t| CachedPendingTicket {
+                    tip: t.tip.to_ascii_lowercase(),
+                    seat: t.seat,
+                    lane: t.lane,
+                    enqueued_s: (t.enqueued_ns / 1_000_000_000) as i64,
+                })
+                .collect(),
+            Err(_) => {
+                evict_pending_tickets_dir(queue_dir);
+                return None;
+            }
+        },
+    };
+    let stable = stat_dir_no_symlink(&tickets_dir) == Some(t_stat) && stat_dir_no_symlink(&results_dir) == Some(r_stat);
+    if stable {
+        let mut cache = pending_tickets_cache().lock().unwrap_or_else(|e| e.into_inner());
+        if !cache.entries.contains_key(queue_dir) && cache.entries.len() >= PENDING_TICKETS_CACHE_CAP {
+            if let Some(oldest) = cache.entries.iter().min_by_key(|(_, e)| e.tick).map(|(k, _)| k.clone()) {
+                cache.entries.remove(&oldest);
+            }
+        }
+        cache.tick = cache.tick.wrapping_add(1);
+        let tick = cache.tick;
+        cache.entries.insert(queue_dir.to_path_buf(), PendingTicketsEntry { tick, stamp, tickets: tickets.clone() });
+    }
+    Some(tickets)
 }
 
 fn evict_land_runs_path(path: &Path) {
@@ -510,8 +699,6 @@ fn read_land_runs_for_seat(path: &Path, tail: u64, seat: &str) -> Option<Vec<(St
     Some(result)
 }
 
-/// A port can change the patch-id (172bc4c7cb). Only the source IDs in `Part-Author: seat (sha, sha)` count,
-/// never a mention in the body, an author name or a substring of a longer token.
 fn ported_tips(value: &str) -> impl Iterator<Item = &str> {
     value.strip_suffix(')')
         .and_then(|s| s.split_once(" ("))
@@ -525,11 +712,17 @@ fn ported_tips(value: &str) -> impl Iterator<Item = &str> {
 #[cfg(test)]
 thread_local! {
     static OWED_BY_GIT_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static OWED_BY_CHERRY_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 fn git_run(repo_s: &str, args: &[&str], timeout_s: f64) -> super::git::GitRun {
     #[cfg(test)]
-    OWED_BY_GIT_CALLS.with(|c| c.set(c.get() + 1));
+    {
+        OWED_BY_GIT_CALLS.with(|c| c.set(c.get() + 1));
+        if args.first() == Some(&"cherry") {
+            OWED_BY_CHERRY_CALLS.with(|c| c.set(c.get() + 1));
+        }
+    }
     super::git::run_git_bounded_ex(repo_s, args, timeout_s)
 }
 
@@ -900,19 +1093,192 @@ fn read_branch_state_cached(
     Some((refs, checked_out))
 }
 
+fn cache_ancestry(common_dir: &Path, red_tip: &str, pending_tip: &str, is_ancestor: bool) {
+    let key = (common_dir.to_path_buf(), red_tip.to_owned(), pending_tip.to_owned());
+    let mut cache = ancestry_cache().lock().unwrap_or_else(|e| e.into_inner());
+    if !cache.entries.contains_key(&key) && cache.entries.len() >= ANCESTRY_CACHE_CAP {
+        let mut by_age: Vec<(u64, (PathBuf, String, String))> = cache.entries.iter().map(|(k, (t, _))| (*t, k.clone())).collect();
+        by_age.sort_unstable_by_key(|(t, _)| *t);
+        let drop_n = by_age.len() / 2;
+        for (_, old_key) in by_age.into_iter().take(drop_n) {
+            cache.entries.remove(&old_key);
+        }
+    }
+    cache.tick = cache.tick.wrapping_add(1);
+    let tick = cache.tick;
+    cache.entries.insert(key, (tick, is_ancestor));
+}
+
+fn lookup_ancestry(common_dir: &Path, red_tip: &str, pending_tip: &str) -> Option<bool> {
+    let key = (common_dir.to_path_buf(), red_tip.to_owned(), pending_tip.to_owned());
+    let mut cache = ancestry_cache().lock().unwrap_or_else(|e| e.into_inner());
+    if cache.entries.contains_key(&key) {
+        cache.tick = cache.tick.wrapping_add(1);
+        let tick = cache.tick;
+        if let Some(entry) = cache.entries.get_mut(&key) {
+            entry.0 = tick;
+            return Some(entry.1);
+        }
+    }
+    None
+}
+
+/// Red rows whose `tip` is an ancestor of a newer pending ticket (`enqueued_s >= red_ts`) on any lane (e.g. a direct
+/// child commit queued on a staging lane). Checks the immutable `ancestry_cache` first (0 git spawns on warm reads),
+/// then runs at most ONE batched `git rev-list --ignore-missing` over uncached pending tips and only falls back to
+/// `git merge-base --is-ancestor` when a red tip actually appears in the union and multiple pending tips exist.
+fn pending_descendant_tips(
+    repo_s: &str,
+    dirs: Option<&(PathBuf, PathBuf)>,
+    main_sha: Option<&str>,
+    open: &[&(String, String, String, i64)],
+    pending: &[CachedPendingTicket],
+) -> HashSet<(String, String)> {
+    use super::git::GitRun;
+    let mut matched = HashSet::new();
+    if open.is_empty() || pending.is_empty() {
+        return matched;
+    }
+    struct UnresolvedRed<'a> {
+        row: &'a (String, String, String, i64),
+        tip_lc: String,
+        candidates: Vec<&'a str>,
+    }
+    let common_dir = dirs.map(|(_, c)| c.as_path());
+    let mut unresolved: Vec<UnresolvedRed<'_>> = Vec::new();
+    let mut all_uncached_pending: Vec<&str> = Vec::new();
+    let mut seen_pending: HashSet<&str> = HashSet::new();
+
+    for &row in open {
+        let tip_lc = row.1.to_ascii_lowercase();
+        if !is_oid(&tip_lc) {
+            continue;
+        }
+        let mut already_matched = false;
+        let mut uncached_for_row: Vec<&str> = Vec::new();
+        for t in pending {
+            if t.enqueued_s < row.3 || !is_oid(&t.tip) {
+                continue;
+            }
+            if t.tip == tip_lc {
+                already_matched = true;
+                break;
+            }
+            if let Some(cd) = common_dir {
+                if let Some(is_anc) = lookup_ancestry(cd, &tip_lc, &t.tip) {
+                    if is_anc {
+                        already_matched = true;
+                        break;
+                    }
+                    continue;
+                }
+            }
+            if !uncached_for_row.contains(&t.tip.as_str()) {
+                uncached_for_row.push(t.tip.as_str());
+            }
+        }
+        if already_matched {
+            matched.insert((row.0.clone(), row.1.clone()));
+            continue;
+        }
+        if !uncached_for_row.is_empty() {
+            for &p in &uncached_for_row {
+                if seen_pending.insert(p) {
+                    all_uncached_pending.push(p);
+                }
+            }
+            unresolved.push(UnresolvedRed { row, tip_lc, candidates: uncached_for_row });
+        }
+    }
+
+    if unresolved.is_empty() || all_uncached_pending.is_empty() {
+        return matched;
+    }
+
+    let max_arg = format!("--max-count={PENDING_REVLIST_MAX_COMMITS}");
+    let mut args: Vec<&str> = Vec::with_capacity(all_uncached_pending.len() + 5);
+    args.push("rev-list");
+    args.push("--ignore-missing");
+    args.push(&max_arg);
+    args.extend(all_uncached_pending.iter().copied());
+    if let Some(sha) = main_sha {
+        args.push("--not");
+        args.push(sha);
+    }
+    let GitRun::Exited(0, out) = git_run(repo_s, &args, 2.0) else {
+        return matched;
+    };
+    let mut reachable: HashSet<&str> = HashSet::new();
+    let mut n_lines = 0usize;
+    for line in out.lines() {
+        let sha = line.trim();
+        if is_oid(sha) {
+            reachable.insert(sha);
+            n_lines += 1;
+        }
+    }
+    let complete = n_lines < PENDING_REVLIST_MAX_COMMITS;
+
+    for UnresolvedRed { row, tip_lc, candidates } in unresolved {
+        if !reachable.contains(tip_lc.as_str()) {
+            if complete {
+                if let Some(cd) = common_dir {
+                    for p in candidates {
+                        if reachable.contains(p) {
+                            cache_ancestry(cd, &tip_lc, p, false);
+                        }
+                    }
+                }
+            }
+            continue;
+        }
+        if candidates.len() == 1 && all_uncached_pending.len() == 1 {
+            let p = candidates[0];
+            if let Some(cd) = common_dir {
+                cache_ancestry(cd, &tip_lc, p, true);
+            }
+            matched.insert((row.0.clone(), row.1.clone()));
+            continue;
+        }
+        for p in candidates {
+            if !reachable.contains(p) {
+                continue;
+            }
+            match git_run(repo_s, &["merge-base", "--is-ancestor", &tip_lc, p], 2.0) {
+                GitRun::Exited(0, _) => {
+                    if let Some(cd) = common_dir {
+                        cache_ancestry(cd, &tip_lc, p, true);
+                    }
+                    matched.insert((row.0.clone(), row.1.clone()));
+                    break;
+                }
+                GitRun::Exited(1, _) => {
+                    if let Some(cd) = common_dir {
+                        cache_ancestry(cd, &tip_lc, p, false);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    matched
+}
+
 /// The red rows no longer owed, as (lane, tip) pairs: main holds the tip or explicitly credits its port (one
-/// bounded `git rev-list` in `release.gen5_follow.repo` since the oldest red row less a week), main holds the
-/// same patch under another SHA (`git cherry`), or the lane's branch is gone from a fresh checkout. A failed
-/// read proves nothing: a false "owed" is seen and closed, a false "landed" is never seen.
+/// bounded `git rev-list` in `release.follow.repo` since the oldest red row less a week), the lane's branch
+/// is gone from a fresh checkout, a newer pending ticket in the land queue carries the tip as an ancestor on
+/// another lane, or main holds the same patch under another SHA (`git cherry`). A failed read proves nothing:
+/// a false "owed" is seen and closed, a false "landed" is never seen.
 fn settled_tips(
     global_dir: &Path,
     settings: &BTreeMap<String, Value>,
     environ: &BTreeMap<String, String>,
     red: &[(String, String, String, i64)],
+    pending: &[CachedPendingTicket],
 ) -> HashSet<(String, String)> {
     let mut held = HashSet::new();
     let Some(oldest) = red.iter().map(|(_, _, _, ts)| *ts).min() else { return held };
-    let raw = setting(global_dir, settings, "release.gen5_follow.repo").and_then(|v| v.as_str().map(str::to_string)).unwrap_or_default();
+    let raw = setting(global_dir, settings, "release.follow.repo").and_then(|v| v.as_str().map(str::to_string)).unwrap_or_default();
     let Some(repo) = expand_home(&raw, environ) else { return held };
     let repo_s = repo.to_string_lossy().into_owned();
     let dirs = fleetd_infra::revlist_cache::gitdirs_no_spawn(&repo);
@@ -948,51 +1314,64 @@ fn settled_tips(
             });
         }
     }
-    // Phase 2: the tip's change carried on main under another SHA. `git cherry` marks each of the tip's commits not
-    // upstream `-` when an equal patch-id is already there; a `+` line, a missing object or a failed read leaves the
-    // row owed — and so does an empty answer (a merge-only or empty tip prints nothing, which is no evidence the
-    // change is carried, 12-14 reviewer fix).
-    let mut still = Vec::with_capacity(open.len());
+    // Phase 2: the lane's branch gone (cheap cached ref check BEFORE per-tip `git cherry`, so deleted/closed lanes
+    // never pay a 330-530ms `git cherry` subprocess). Read `FETCH_HEAD` mtime first (fail-closed: missing/unreadable
+    // skips branch-gone drops, and a row newer than `FETCH_HEAD` never drops because the mirror predates the red).
+    // Then read BOTH `git for-each-ref` over `refs/heads/` and `refs/remotes/origin/` (with `%(upstream:track)`) AND
+    // `git worktree list --porcelain` (both must exit 0; any error or timeout skips branch-gone drops). A lane stays
+    // owed if `refs/remotes/origin/{lane}` exists, OR `refs/heads/{lane}` exists and is either checked out or not
+    // `[gone]`. It drops only when `fetch_mtime_s >= row.3` AND `refs/remotes/origin/{lane}` is absent AND
+    // (`refs/heads/{lane}` is absent OR (`upstream:track == "[gone]"` AND not checked out)).
+    if !open.is_empty() {
+        if let (Some(fetch_mtime_s), Some((refs, checked_out))) =
+            (fetch_head_mtime_s(&repo, &repo_s, dirs.as_ref()), read_branch_state_cached(&repo_s, dirs.as_ref()))
+        {
+            // A fresh FETCH_HEAD alone (e.g. after fetching another remote) cannot prove origin's lanes are gone.
+            if refs.contains_key(MAIN_REF) {
+                open.retain(|row| {
+                    if fetch_mtime_s < row.3 as f64 {
+                        return true;
+                    }
+                    let lane = row.0.as_str();
+                    let heads = format!("refs/heads/{lane}");
+                    let remote = format!("refs/remotes/origin/{lane}");
+                    if refs.contains_key(&remote) {
+                        return true;
+                    }
+                    let local_live = match refs.get(&heads) {
+                        Some(track) => checked_out.contains(lane) || track != "[gone]",
+                        None => false,
+                    };
+                    if !local_live {
+                        held.insert((row.0.clone(), row.1.clone()));
+                        false
+                    } else {
+                        true
+                    }
+                });
+            }
+        }
+    }
+    // Phase 2.5: a newer pending ticket on another lane carries this red tip as an ancestor (e.g. a direct child
+    // commit queued on a staging lane). Checked BEFORE Phase 3 `git cherry` so queued descendants pay no cherry.
+    if !open.is_empty() && !pending.is_empty() {
+        let queued_children = pending_descendant_tips(&repo_s, dirs.as_ref(), main_sha.as_deref(), &open, pending);
+        if !queued_children.is_empty() {
+            open.retain(|row| {
+                let is_queued = queued_children.contains(&(row.0.clone(), row.1.clone()));
+                if is_queued {
+                    held.insert((row.0.clone(), row.1.clone()));
+                }
+                !is_queued
+            });
+        }
+    }
+    // Phase 3: the remaining live lanes whose change reached main under another SHA. `git cherry` marks each of the
+    // tip's commits not upstream `-` when an equal patch-id is already there; a `+` line, a missing object or a failed
+    // read leaves the row owed — and so does an empty answer.
     for row in open {
         let tip = row.1.as_str();
-        let carried = cherry_carried_cached(&repo_s, dirs.as_ref(), main_sha.as_deref(), tip);
-        if carried {
-            held.insert((row.0.clone(), row.1.clone()));
-        } else {
-            still.push(row);
-        }
-    }
-    // Phase 3: the lane's branch gone. Read `FETCH_HEAD` mtime first (fail-closed: missing/unreadable skips Phase 3
-    // drops, and a row newer than `FETCH_HEAD` never drops because the mirror predates the red). Then read BOTH
-    // `git for-each-ref` over `refs/heads/` and `refs/remotes/origin/` (with `%(upstream:track)`) AND
-    // `git worktree list --porcelain` (both must exit 0; any error or timeout skips Phase 3 drops). A lane stays owed
-    // if `refs/remotes/origin/{lane}` exists, OR `refs/heads/{lane}` exists and is either checked out or not `[gone]`.
-    // It drops only when `fetch_mtime_s >= row.3` AND `refs/remotes/origin/{lane}` is absent AND (`refs/heads/{lane}`
-    // is absent OR (`upstream:track == "[gone]"` AND not checked out)).
-    if still.is_empty() {
-        return held;
-    }
-    let Some(fetch_mtime_s) = fetch_head_mtime_s(&repo, &repo_s, dirs.as_ref()) else { return held };
-    let Some((refs, checked_out)) = read_branch_state_cached(&repo_s, dirs.as_ref()) else { return held };
-    // A fresh FETCH_HEAD alone (e.g. after fetching another remote) cannot prove origin's lanes are gone.
-    if !refs.contains_key(MAIN_REF) {
-        return held;
-    }
-    for row in still {
-        if fetch_mtime_s < row.3 as f64 {
-            continue;
-        }
-        let lane = row.0.as_str();
-        let heads = format!("refs/heads/{lane}");
-        let remote = format!("refs/remotes/origin/{lane}");
-        if refs.contains_key(&remote) {
-            continue;
-        }
-        let local_live = match refs.get(&heads) {
-            Some(track) => checked_out.contains(lane) || track != "[gone]",
-            None => false,
-        };
-        if !local_live {
+        if cherry_carried_cached(&repo_s, dirs.as_ref(), main_sha.as_deref(), tip) {
             held.insert((row.0.clone(), row.1.clone()));
         }
     }
@@ -1117,8 +1496,8 @@ mod cache_tests {
         std::fs::write(&land_runs, &lines).unwrap();
 
         let mut settings = BTreeMap::new();
-        settings.insert("release.gen5_follow.land_runs".into(), json!(land_runs.to_str().unwrap()));
-        settings.insert("release.gen5_follow.repo".into(), json!(repo.to_str().unwrap()));
+        settings.insert("release.follow.land_runs".into(), json!(land_runs.to_str().unwrap()));
+        settings.insert("release.follow.repo".into(), json!(repo.to_str().unwrap()));
         settings.insert("refocus.owed_tip_after_s".into(), json!(60));
         let env = BTreeMap::new();
 
@@ -1139,7 +1518,6 @@ mod cache_tests {
         assert_eq!(warm_git, 0, "unchanged repo must spawn 0 git processes across warm refreshes, got {warm_git}");
         assert!(warm_rchar < 64 * 1024, "unchanged land_runs must not be re-read on warm refreshes, got {warm_rchar} B");
 
-        // Advance origin/main by merging lane/alpha -> cache must invalidate immediately.
         git_at(&repo, &["merge", "-q", "--no-ff", "-m", "merge alpha", "lane/alpha"]);
         git_at(&repo, &["push", "-q", "origin", "main"]);
         git_at(&repo, &["fetch", "-q", "origin"]);
@@ -1147,7 +1525,6 @@ mod cache_tests {
         assert_eq!(after_merge.len(), 1, "merged lane/alpha must drop immediately: {after_merge:?}");
         assert!(after_merge[0].contains("lane/beta"), "{after_merge:?}");
 
-        // Delete lane/beta on origin + locally and fetch -> Phase 3 cache must invalidate and drop lane/beta.
         git_at(&repo, &["push", "-q", "origin", "--delete", "lane/beta"]);
         git_at(&repo, &["branch", "-D", "lane/beta"]);
         git_at(&repo, &["fetch", "-q", "--prune", "origin"]);
@@ -1170,12 +1547,6 @@ mod cache_tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
-    /// The branch-state stamp keys on WHICH refs exist, never on a ref's sha or file stat: a commit
-    /// (or `update-ref`) rewrites the loose ref's mtime+ctime under `refs/heads` on every seat commit
-    /// across every worktree of the shared git dir, and statting leaves made the cache miss — and
-    /// re-spawn `for-each-ref` + `worktree list` — on nearly every owed_by refresh (the front's steady
-    /// `git -C` read rate, gate-2 row 15c5831dfab7 item 2). A ref appearing or disappearing still moves
-    /// the directory entries the stamp hashes.
     #[test]
     fn branch_state_stamp_holds_across_commit_only_ref_updates() {
         let root = std::env::temp_dir().join(format!("g5-owed-stamp-{}-{}", std::process::id(), SEQ.fetch_add(1, Ordering::Relaxed)));
@@ -1207,6 +1578,258 @@ mod cache_tests {
         // `branch -D` may rewrite .git/config (its own stamp field, rightly invalidating); the ref
         // name set itself must be back to the first stamp's.
         assert_eq!(stamp0.tree_hash, stamp_deleted.tree_hash, "deleting the added ref must restore the ref name set");
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn cold_count_for_state_and_refocus_never_block_caller_thread_when_cache_enabled() {
+        let root = std::env::temp_dir().join(format!("g5-owed-nonblock-{}-{}", std::process::id(), SEQ.fetch_add(1, Ordering::Relaxed)));
+        let _ = std::fs::remove_dir_all(&root);
+        let bare = root.join("origin.git");
+        let repo = root.join("repo");
+        let global = root.join("global");
+        let chat = global.join("chat");
+        std::fs::create_dir_all(&bare).unwrap();
+        std::fs::create_dir_all(&repo).unwrap();
+        std::fs::create_dir_all(&chat).unwrap();
+        std::fs::create_dir_all(global.join(".state/counters")).unwrap();
+        git_at(&bare, &["init", "--bare", "-q"]);
+        git_at(&repo, &["init", "-q", "-b", "main"]);
+        git_at(&repo, &["remote", "add", "origin", bare.to_str().unwrap()]);
+        std::fs::write(repo.join("base.txt"), "base\n").unwrap();
+        git_at(&repo, &["add", "base.txt"]);
+        git_at(&repo, &["commit", "-q", "-m", "init"]);
+        git_at(&repo, &["push", "-q", "-u", "origin", "main"]);
+        git_at(&repo, &["checkout", "-q", "-b", "lane/live-red"]);
+        std::fs::write(repo.join("red.txt"), "red\n").unwrap();
+        git_at(&repo, &["add", "red.txt"]);
+        git_at(&repo, &["commit", "-q", "-m", "red"]);
+        let red_tip = git_at(&repo, &["rev-parse", "HEAD"]);
+        git_at(&repo, &["push", "-q", "-u", "origin", "lane/live-red"]);
+        git_at(&repo, &["checkout", "-q", "main"]);
+        git_at(&repo, &["fetch", "-q", "origin"]);
+
+        let land_runs = root.join("land_runs.jsonl");
+        let now = 1_797_300_000.0;
+        let old_ts = "2026-12-14T20:00:00Z";
+        std::fs::write(
+            &land_runs,
+            format!("{}\n", json!({"ts": old_ts, "seat": "cold-seat", "lane": "lane/live-red", "tip": red_tip, "outcome": "red"})),
+        )
+        .unwrap();
+        std::fs::write(chat.join(".roster.json"), serde_json::to_vec(&json!({"cold-seat": {}})).unwrap()).unwrap();
+
+        let mut settings = BTreeMap::new();
+        settings.insert("release.follow.land_runs".into(), json!(land_runs.to_str().unwrap()));
+        settings.insert("release.follow.repo".into(), json!(repo.to_str().unwrap()));
+        settings.insert("refocus.owed_tip_after_s".into(), json!(60));
+        settings.insert("refocus.owed_cache_s".into(), json!(60));
+        settings.insert("refocus.every_turns".into(), json!(1));
+        std::fs::write(global.join("settings.json"), serde_json::to_vec(&settings).unwrap()).unwrap();
+        let env = BTreeMap::new();
+
+        // 1. Cold `count_for_state` with `owed_cache_s = 60` must spawn 0 git processes on the caller thread.
+        OWED_BY_GIT_CALLS.with(|c| c.set(0));
+        let cold_count = count_for_state(&global, &chat, &settings, &env, "cold-seat", now);
+        let caller_git = OWED_BY_GIT_CALLS.with(|c| c.get());
+        assert_eq!(caller_git, 0, "cold count_for_state must not run synchronous git on UserPromptSubmit answer path (got {caller_git} git spawns, count={cold_count})");
+
+        // Wait on the condvar signal for the background refresh thread to populate the cache, then verify warm hit returns 1.
+        let (mu, cv) = refresh_done_signal();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let mut warmed = count_for_state(&global, &chat, &settings, &env, "cold-seat", now);
+        let mut guard = mu.lock().unwrap();
+        while warmed != 1 {
+            let Some(rem) = deadline.checked_duration_since(std::time::Instant::now()) else { break };
+            let (g, timeout) = cv.wait_timeout(guard, rem).unwrap();
+            guard = g;
+            warmed = count_for_state(&global, &chat, &settings, &env, "cold-seat", now);
+            if timeout.timed_out() {
+                break;
+            }
+        }
+        drop(guard);
+        assert_eq!(warmed, 1, "background refresh must populate the real owed count (1)");
+
+        // 2. Stale `read_refocus_turn` past `owed_cache_s = 60` must also spawn 0 git processes on the caller thread.
+        let payload_obj = serde_json::Map::from_iter([
+            ("hook_event_name".into(), json!("UserPromptSubmit")),
+            ("session_id".into(), json!("s-nonblock")),
+            ("cwd".into(), json!(global.to_string_lossy())),
+            ("prompt".into(), json!("turn")),
+        ]);
+        let mut ctx = crate::facts::LiveFactContext::new(
+            global.clone(),
+            global.clone(),
+            crate::facts::Scalars::from_payload_with_seat(crate::Event::UserPromptSubmit, &payload_obj, None),
+            payload_obj,
+            BTreeMap::from([
+                ("FLEET_CHAT_NAME".into(), "cold-seat".into()),
+                ("FLEET_CHAT_DIR".into(), chat.to_string_lossy().into_owned()),
+            ]),
+            std::sync::Arc::new(settings.clone()),
+            crate::facts::FactCaps::default(),
+            None,
+        );
+        ctx.now_epoch = now + 120.0;
+        OWED_BY_GIT_CALLS.with(|c| c.set(0));
+        let mut host = crate::facts::CallFactHost::with_live_readers(std::sync::Arc::new(ctx));
+        let turn = crate::host::FactHost::read(&mut host, "refocus.turn", &Value::Null).expect("refocus.turn reads");
+        let refocus_git = OWED_BY_GIT_CALLS.with(|c| c.get());
+        assert_eq!(refocus_git, 0, "stale refocus.turn must not run synchronous git on UserPromptSubmit answer path (got {refocus_git} git spawns)");
+        let line = turn.get("line").and_then(Value::as_str).unwrap_or("");
+        assert!(line.contains("[fleet owed] 1 waiting on you"), "stale refocus.turn keeps the held owed reading while refreshing in background: {line:?}");
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Deleted/gone lane branches drop in Phase 2 (branch-gone check) BEFORE `git cherry`, so closed
+    /// lanes never pay a 330-530ms `git cherry` subprocess per tip.
+    #[test]
+    fn deleted_lane_drops_without_spawning_git_cherry() {
+        let root = std::env::temp_dir().join(format!("g5-owed-gone-no-cherry-{}-{}", std::process::id(), SEQ.fetch_add(1, Ordering::Relaxed)));
+        let _ = std::fs::remove_dir_all(&root);
+        let bare = root.join("origin.git");
+        let repo = root.join("repo");
+        let global = root.join("global");
+        std::fs::create_dir_all(&bare).unwrap();
+        std::fs::create_dir_all(&repo).unwrap();
+        std::fs::create_dir_all(&global).unwrap();
+        git_at(&bare, &["init", "--bare", "-q"]);
+        git_at(&repo, &["init", "-q", "-b", "main"]);
+        git_at(&repo, &["remote", "add", "origin", bare.to_str().unwrap()]);
+        std::fs::write(repo.join("base.txt"), "base\n").unwrap();
+        git_at(&repo, &["add", "base.txt"]);
+        git_at(&repo, &["commit", "-q", "-m", "init"]);
+        git_at(&repo, &["push", "-q", "-u", "origin", "main"]);
+
+        git_at(&repo, &["checkout", "-q", "-b", "lane/closed"]);
+        std::fs::write(repo.join("closed.txt"), "closed\n").unwrap();
+        git_at(&repo, &["add", "closed.txt"]);
+        git_at(&repo, &["commit", "-q", "-m", "closed"]);
+        let closed_tip = git_at(&repo, &["rev-parse", "HEAD"]);
+        git_at(&repo, &["checkout", "-q", "main"]);
+        git_at(&repo, &["branch", "-D", "lane/closed"]);
+        git_at(&repo, &["fetch", "-q", "--prune", "origin"]);
+
+        let land_runs = root.join("land_runs.jsonl");
+        let now = 1_797_300_000.0;
+        let old_ts = "2026-12-14T20:00:00Z";
+        std::fs::write(
+            &land_runs,
+            format!("{}\n", json!({"ts": old_ts, "seat": "seat-gone", "lane": "lane/closed", "tip": closed_tip, "outcome": "red"})),
+        )
+        .unwrap();
+
+        let mut settings = BTreeMap::new();
+        settings.insert("release.follow.land_runs".into(), json!(land_runs.to_str().unwrap()));
+        settings.insert("release.follow.repo".into(), json!(repo.to_str().unwrap()));
+        settings.insert("refocus.owed_tip_after_s".into(), json!(60));
+        let env = BTreeMap::new();
+
+        OWED_BY_CHERRY_CALLS.with(|c| c.set(0));
+        let got = red_tips(&global, &settings, &env, "seat-gone", now);
+        let cherry_calls = OWED_BY_CHERRY_CALLS.with(|c| c.get());
+        assert!(got.is_empty(), "deleted lane must drop: {got:?}");
+        assert_eq!(cherry_calls, 0, "deleted lane must drop in branch-gone phase without spawning git cherry (got {cherry_calls})");
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn pending_descendant_ticket_uses_zero_git_spawns_on_warm_reads() {
+        let root = std::env::temp_dir().join(format!("g5-owed-pending-warm-{}-{}", std::process::id(), SEQ.fetch_add(1, Ordering::Relaxed)));
+        let _ = std::fs::remove_dir_all(&root);
+        let bare = root.join("origin.git");
+        let repo = root.join("repo");
+        let global = root.join("global");
+        std::fs::create_dir_all(&bare).unwrap();
+        std::fs::create_dir_all(&repo).unwrap();
+        std::fs::create_dir_all(&global).unwrap();
+        git_at(&bare, &["init", "--bare", "-q"]);
+        git_at(&repo, &["init", "-q", "-b", "main"]);
+        git_at(&repo, &["remote", "add", "origin", bare.to_str().unwrap()]);
+        std::fs::write(repo.join("base.txt"), "base\n").unwrap();
+        git_at(&repo, &["add", "base.txt"]);
+        git_at(&repo, &["commit", "-q", "-m", "init"]);
+        git_at(&repo, &["push", "-q", "-u", "origin", "main"]);
+
+        git_at(&repo, &["checkout", "-q", "-b", "lane/plain"]);
+        std::fs::write(repo.join("plain.txt"), "v1\n").unwrap();
+        git_at(&repo, &["add", "plain.txt"]);
+        git_at(&repo, &["commit", "-q", "-m", "plain v1"]);
+        let red_tip = git_at(&repo, &["rev-parse", "HEAD"]);
+        git_at(&repo, &["push", "-q", "-u", "origin", "lane/plain"]);
+
+        git_at(&repo, &["checkout", "-q", "-b", "lane/staging"]);
+        std::fs::write(repo.join("plain.txt"), "v2\n").unwrap();
+        git_at(&repo, &["add", "plain.txt"]);
+        git_at(&repo, &["commit", "-q", "-m", "plain staging child"]);
+        let child_tip = git_at(&repo, &["rev-parse", "HEAD"]);
+        git_at(&repo, &["push", "-q", "-u", "origin", "lane/staging"]);
+
+        git_at(&repo, &["checkout", "-q", "main"]);
+        git_at(&repo, &["checkout", "-q", "-b", "lane/owed"]);
+        std::fs::write(repo.join("owed.txt"), "owed\n").unwrap();
+        git_at(&repo, &["add", "owed.txt"]);
+        git_at(&repo, &["commit", "-q", "-m", "owed"]);
+        let owed_tip = git_at(&repo, &["rev-parse", "HEAD"]);
+        git_at(&repo, &["push", "-q", "-u", "origin", "lane/owed"]);
+        git_at(&repo, &["checkout", "-q", "main"]);
+        git_at(&repo, &["fetch", "-q", "origin"]);
+
+        let land_dir = root.join("land");
+        let tickets = land_dir.join("tickets");
+        let results = land_dir.join("results");
+        std::fs::create_dir_all(&tickets).unwrap();
+        std::fs::create_dir_all(&results).unwrap();
+        let land_runs = land_dir.join("land_runs.jsonl");
+        let now = 1_797_300_000.0;
+        let old_ts = "2026-12-14T20:00:00Z";
+        let red_epoch = 1_797_278_400_i64;
+        std::fs::write(
+            &land_runs,
+            format!(
+                "{}\n{}\n",
+                json!({"ts": old_ts, "seat": "seat-child", "lane": "lane/plain", "tip": red_tip, "outcome": "red"}),
+                json!({"ts": old_ts, "seat": "seat-child", "lane": "lane/owed", "tip": owed_tip, "outcome": "red"}),
+            ),
+        )
+        .unwrap();
+        std::fs::write(
+            tickets.join("1797280000000000000-1-1"),
+            format!(
+                "tip {child_tip}\ndest origin\npriority normal\nenqueued_ns {}\nseat seat-child\nlane lane/staging\n",
+                (red_epoch + 600) as u128 * 1_000_000_000
+            ),
+        )
+        .unwrap();
+
+        let mut settings = BTreeMap::new();
+        settings.insert("release.follow.land_runs".into(), json!(land_runs.to_str().unwrap()));
+        settings.insert("release.follow.repo".into(), json!(repo.to_str().unwrap()));
+        settings.insert("refocus.owed_tip_after_s".into(), json!(60));
+        let env = BTreeMap::new();
+
+        let cold = red_tips(&global, &settings, &env, "seat-child", now);
+        assert_eq!(cold.len(), 1, "only lane/owed should remain when lane/plain has pending child on lane/staging: {cold:?}");
+        assert!(cold[0].contains("lane/owed"), "{cold:?}");
+
+        OWED_BY_GIT_CALLS.with(|c| c.set(0));
+        for _ in 0..3 {
+            let warm = red_tips(&global, &settings, &env, "seat-child", now);
+            assert_eq!(warm.len(), 1, "warm read must match cold: {warm:?}");
+        }
+        let warm_git = OWED_BY_GIT_CALLS.with(|c| c.get());
+        assert_eq!(warm_git, 0, "warm reads with pending child ticket must spawn 0 git processes (got {warm_git})");
+
+        let registered = fleetd_infra::heap::registered();
+        for owner in ["hooks.owed_by.pending_tickets", "hooks.owed_by.ancestry"] {
+            let reading = registered.iter().find(|r| r.owner == owner).unwrap_or_else(|| panic!("missing heap reading {owner}"));
+            assert!(reading.bound.is_some(), "{owner} must declare a finite bound");
+            assert!(reading.entries >= 1, "{owner} must report live entries");
+        }
 
         let _ = std::fs::remove_dir_all(&root);
     }

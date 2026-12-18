@@ -1,34 +1,9 @@
-//! The measured ceilings (gen3 fleetd/capacity.py `seat_caps`, S5): each seat's share of the lanes the pool it draws
-//! carries now, separate from its authorization (the door's cap, crate::capacity) and read for every seat the board lists.
-//!
-//! THE CLASS (owner [1394de] 12-14 12:31Z): "the capacity board shows 'available: unread' for every seat, so an idle seat
-//! never shows up as idle. Gen3 read each seat's real limits; gen5 never ported that reader." The board hardcoded the ceiling
-//! unread, so AVAILABLE, overcommitted and the load verdict were UNKNOWN on every row.
-//!
-//! The readings, in gen3's order, over what gen5 publishes:
-//! - a KEY: a seat whose proxy key's axes the board measured (crate::keybudget, gen3 `_budget_pools`/`_keyed_group`): the
-//!   key's headroom over its measured tokens per spender (crate::familylanes `budget_lanes` at
-//!   `planpace.headroom_cut_share`), shared by the key's seats; every seat on the key must read its running count.
-//! - a WINDOW: the burn mode of the pool the seat draws (crate::modes `seat_mode_row`, gen3 `_window_pool`/`_agy_pool`):
-//!   WALLED, EMPTY and RESERVED give their own lane count (0 or 1); any other mode gives its lanes only when their pace per
-//!   lane is stated (measured or a burn_per_lane word: gen3 `STATED_BASES`); an UNKNOWN mode or an unstated pace is
-//!   UNKNOWN naming why, never 0.
-//! - Each pool's lanes are water-filled across the seats that draw it, each bounded by its authorized cap, and a lead keeps
-//!   `capacity.lead_lane_floor` while the mode admits lanes (gen3 row e42ab69b08b5).
-//! - NO POOL (gen5 divergence, docs/divergences-pending.md `capacity:ceiling-without-a-pool`): gen3 read UNKNOWN for a seat
-//!   no pool or key meters ("no measured pool ceiling"). Gen5 reads its authorized cap as the ceiling and names the missing
-//!   meter, so a declared-width seat with no meter (qwen, opencode, devin's own word) reads AVAILABLE; an uncapped seat with
-//!   no meter is judged at `subagent_cap.declared_uncapped_width` by the load verdict, saying so.
-//!
-//! Not read here: gen3's plan path (`_own` planpace's per-seat measured token/429/census decision; gen5's plan pace is the
-//! resident's, not the board's), so a per-minute key seat reads the key path or the window.
 
 use crate::modes::{self, family_word, Mode};
 use crate::settings::Settings;
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 
-/// One seat a ceiling is read for: what gen3 `seat_caps` reads of a seat row.
 #[derive(Clone, Debug, Default)]
 pub struct Seat<'a> {
     pub name: &'a str,
@@ -40,9 +15,10 @@ pub struct Seat<'a> {
     /// Whether the authorization reads uncapped (not merely unread).
     pub uncapped: bool,
     pub running: Option<i64>,
+    /// At rest, refused, or its live word reads it stopped: it keeps no constant lane (`lane_plan.seat_floor_lanes`).
+    pub parked: bool,
 }
 
-/// gen3's ceiling dict: the count, its evidence, or why it is UNKNOWN.
 #[derive(Clone, Debug, PartialEq, Default)]
 pub struct Ceiling {
     pub cap: Option<i64>,
@@ -51,7 +27,6 @@ pub struct Ceiling {
     pub source: Option<String>,
     pub mode: Option<String>,
     pub measured_at: Option<f64>,
-    /// No pool or key meters this seat (gen3 `fallback_ok`): the ceiling is its authorized cap, or none when uncapped.
     pub fallback: bool,
 }
 
@@ -60,7 +35,6 @@ impl Ceiling {
         Ceiling { why: Some(why), ..Ceiling::default() }
     }
 
-    /// gen3 `state`: AVAILABLE while the share exceeds what runs, BUSY at or under it, UNKNOWN when either did not read.
     pub fn state(&self, running: Option<i64>) -> &'static str {
         match (self.cap, running) {
             (Some(c), Some(r)) if c > r => "AVAILABLE",
@@ -75,12 +49,10 @@ impl Ceiling {
     }
 }
 
-/// gen3 `free_of`: AVAILABLE is the ceiling less what runs, None when either did not read.
 pub fn free_of(effective: Option<i64>, running: Option<i64>) -> Option<i64> {
     Some((effective? - running?).max(0))
 }
 
-/// gen3 capboard: overcommitted is what runs past the ceiling, None when either did not read.
 pub fn over_of(effective: Option<i64>, running: Option<i64>) -> Option<i64> {
     Some((running? - effective?).max(0))
 }
@@ -97,8 +69,6 @@ enum Share<'m> {
     Window { lanes: i64, admits: bool, row: Box<Mode> },
 }
 
-/// gen3 `seat_caps` over the board's seats, the modes the board judged over the pool publication (`pools`: Err names why it
-/// did not read, and then no seat is proven unmetered) and its key budgets (crate::keybudget `read`).
 pub fn seat_caps(seats: &[Seat<'_>], pools: Result<(), &str>, modes: &BTreeMap<String, Mode>, budgets: &Value, s: &Settings)
                  -> BTreeMap<String, Ceiling> {
     let mut out: BTreeMap<String, Ceiling> = BTreeMap::new();
@@ -134,9 +104,9 @@ pub fn seat_caps(seats: &[Seat<'_>], pools: Result<(), &str>, modes: &BTreeMap<S
         let key = Group::Window(fam, row.pool.clone());
         groups.entry(key).or_insert_with(|| (Vec::new(), Share::Window { lanes, admits, row: Box::new(row) })).0.push(seat);
     }
-    // As in gen3 _mget and the family-lane reader, a null setting restores the shipped number, not zero.
     let number = |key: &str| s.number(key).or_else(|| Settings::empty().number(key));
     let floor = number("capacity.lead_lane_floor").filter(|n| *n >= 0.0 && n.fract() == 0.0).map_or(0, |n| n as i64);
+    let seat_floor = number("lane_plan.seat_floor_lanes").filter(|n| *n >= 0.0 && n.fract() == 0.0).map_or(0, |n| n as i64);
     for (key, (rows, share)) in groups {
         let (budget, evidence) = match (&key, share) {
             (Group::Key(label), Share::Key(pool)) => {
@@ -171,11 +141,19 @@ at planpace.headroom_cut_share {fill}", axes["minutes"], rows.len(), if rows.len
             }
             (Group::Window(fam, _), Share::Window { lanes, admits, row }) => {
                 let lead_floor = (admits && lanes > 0).then_some(floor).filter(|f| *f > 0);
-                let source = format!("mode {fam} {}: {lanes} lane{} for {} seat{} ({}; {})", row.mode, if lanes == 1 { "" } else { "s" },
+                let kept = if admits && seat_floor > 0 { format!("; each working seat keeps {seat_floor} (lane_plan.seat_floor_lanes)") } else { String::new() };
+                let source = format!("mode {fam} {}: {lanes} lane{} for {} seat{}{kept} ({}; {})", row.mode, if lanes == 1 { "" } else { "s" },
                                      rows.len(), if rows.len() == 1 { "" } else { "s" }, row.basis, row.why);
                 let ev = Ceiling { source: Some(source), pool_id: Some(row.pool.clone()), mode: Some(row.mode.clone()),
                                    measured_at: row.read_at, ..Ceiling::default() };
                 let mut alloc = water_fill(&rows, lanes, |name| modes::main_burst(name, s, row.at).is_some());
+                // A family in WALLED, EMPTY or RESERVED admits no lane, and a parked seat or one with no live memo keeps none.
+                if admits && seat_floor > 0 {
+                    for x in rows.iter().filter(|x| x.running.is_some() && !x.parked) {
+                        let got = alloc.entry(x.name).or_default();
+                        *got = (*got).max(x.cap.map_or(seat_floor, |c| c.min(seat_floor)));
+                    }
+                }
                 if let Some(f) = lead_floor {
                     for x in rows.iter().filter(|x| x.role == Some("lead")) {
                         let want = x.cap.map_or(f, |c| c.min(f));
@@ -202,8 +180,6 @@ at planpace.headroom_cut_share {fill}", axes["minutes"], rows.len(), if rows.len
     out
 }
 
-/// gen3's water-fill: seats capped at or below the even share take their cap and leave the rest to the others.
-/// Only the remainder favors seats with an active window burst, with ties in name order.
 fn water_fill<'a>(rows: &[&Seat<'a>], budget: i64, burst: impl Fn(&str) -> bool) -> BTreeMap<&'a str, i64> {
     let mut alloc: BTreeMap<&str, i64> = rows.iter().map(|x| (x.name, 0)).collect();
     let mut pending: Vec<&Seat<'a>> = rows.to_vec();
@@ -257,8 +233,6 @@ fn mode_row(seat: &Seat<'_>, family: &str, modes: &BTreeMap<String, Mode>, s: &S
     })
 }
 
-/// gen3 `seat_caps` window branch: WALLED, EMPTY and RESERVED give their own lane count (0 when none); any other mode its
-/// lanes only on a stated pace per lane (gen3 `STATED_BASES`: measured, or a `word:`), including on a pool view.
 fn window_lanes(fam: &str, row: &Mode) -> Result<i64, String> {
     if row.mode == "UNKNOWN" {
         return Err(format!("mode {fam} UNKNOWN ({})", row.why));
@@ -275,8 +249,6 @@ fn window_lanes(fam: &str, row: &Mode) -> Result<i64, String> {
     }
 }
 
-/// No pool or key meters the seat: its authorized cap is the ceiling, the missing meter named (gen5 divergence
-/// `capacity:ceiling-without-a-pool`).
 fn fallback(seat: &Seat<'_>, missing: &str) -> Ceiling {
     let why = match seat.cap {
         Some(n) => format!("{missing}: the authorized cap {n} is the ceiling; missing: a pool meter for it"),
@@ -287,7 +259,6 @@ fn fallback(seat: &Seat<'_>, missing: &str) -> Ceiling {
               fallback: true, ..Ceiling::default() }
 }
 
-/// gen3 `_budget_pools`: {seat: (key label, pool)} for each seat in a key pool whose provider axes were measured.
 fn budget_pools(budgets: &Value) -> BTreeMap<&str, (String, &Value)> {
     let mut out = BTreeMap::new();
     for pool in budgets["pools"].as_array().into_iter().flatten().filter(|p| p["axes"]["state"] == "measured") {
@@ -305,7 +276,8 @@ mod tests {
     use super::*;
 
     fn seat<'a>(name: &'a str, cap: Option<i64>, role: Option<&'a str>) -> Seat<'a> {
-        Seat { name, family: Some("codex"), project: Some("p"), role, cap, uncapped: false, running: Some(0) }
+        // These teeth read the split alone, so their seats keep no constant lane (seat_floor reads the floor).
+        Seat { name, family: Some("codex"), project: Some("p"), role, cap, uncapped: false, running: Some(0), parked: true }
     }
 
     #[test]
@@ -320,7 +292,7 @@ mod tests {
 
     #[test]
     fn an_owner_burst_only_prioritizes_the_window_remainder_at_decision_time() {
-        let now = 1_735_689_600.0; // 2025-01-01 00:00 UTC
+        let now = 1_735_689_600.0;
         let s = Settings::from_doc(serde_json::Map::from_iter([("pace.main_burst".into(), json!([
             "a=burst:until=20250101T0001Z", "b=burst:until=20250101T0002Z"
         ]))]));
@@ -379,7 +351,7 @@ mod tests {
     }
 
     fn check_unassigned_binding(mixed: bool) {
-        let now = 1_735_689_600.0; // 2025-01-01 00:00 UTC, one hour to the end of BURN
+        let now = 1_735_689_600.0;
         let s = Settings::from_doc(serde_json::Map::from_iter([
             ("capacity.mode_words".into(), json!(["codex=BURN:until=20250101T0100Z"])),
         ]));
@@ -439,7 +411,7 @@ mod tests {
             let s = Settings::from_doc(serde_json::Map::from_iter([("capacity.lead_lane_floor".into(), floor)]));
             seat_caps(&seats, Ok(()), modes, &Value::Null, &s)["b"].cap
         };
-        assert_eq!(read(&modes, Value::Null), Some(2)); // gen3 _mget: null restores the shipped floor
+        assert_eq!(read(&modes, Value::Null), Some(2));
         assert_eq!(read(&modes, json!(0)), Some(0));
         assert_eq!(read(&modes, json!(8)), Some(3));
         modes.get_mut("codex").unwrap().basis = "default rate".into();
@@ -486,3 +458,7 @@ mod tests {
         assert!(!unread["a"].fallback);
     }
 }
+
+#[cfg(test)]
+#[path = "ceilings_seat_floor_tests.rs"]
+mod seat_floor;

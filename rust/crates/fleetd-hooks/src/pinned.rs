@@ -1,13 +1,4 @@
 //! Pinned always-on rule lane admission and rendering.
-//!
-//! Gen3 source map: `fleetd/hooks/inject/_entries.py:269-360` (`pinned_admission`, `pinned_alarm`),
-//! `rust/crates/fleetd-hooks/src/pinnedlane.rs`.
-//!
-//! Gen5 `DECISIONS.md` (12-03 3:15am PT ruling):
-//! A pinned rule is delivered **WHOLE OR NOT AT ALL** — NEVER truncated mid-sentence.
-//! An over-budget pinned set delivers all whole rules that fit plus an uncharged omitted-rules
-//! line naming the dropped typed IDs (with `(+M more)` cap from config), separate WHO cap, and
-//! uncharged footer (`[fleet] full text: fleet store get <type>:<id>`).
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt;
@@ -183,6 +174,69 @@ pub fn needs_corpus(always: &[PinnedEntry]) -> bool {
     always.iter().any(|e| !gate_ids(&e.gates).is_empty())
 }
 
+fn relevance_words(text: &str) -> BTreeSet<String> {
+    let mut words = BTreeSet::new();
+    let mut cur = String::new();
+    for ch in text.chars() {
+        let low = ch.to_ascii_lowercase();
+        let ok = if cur.is_empty() {
+            low.is_ascii_alphanumeric()
+        } else {
+            low.is_ascii_alphanumeric() || matches!(low, '_' | '.' | '/' | '-')
+        };
+        if ok {
+            cur.push(low);
+        } else {
+            if cur.len() >= 3 {
+                words.insert(std::mem::take(&mut cur));
+            } else {
+                cur.clear();
+            }
+        }
+    }
+    if cur.len() >= 3 {
+        words.insert(cur);
+    }
+    words
+}
+
+pub(crate) fn order_by_prompt(entries: &mut [PinnedEntry], prompt: &str) {
+    let low = prompt.to_ascii_lowercase();
+    let prompt_words = relevance_words(&low);
+    if prompt_words.is_empty() {
+        return;
+    }
+    let score = |e: &PinnedEntry| -> usize {
+        let phrases: Vec<String> = match e.extra.get("keywords") {
+            Some(Value::String(s)) => s
+                .split(',')
+                .map(|k| k.trim().to_ascii_lowercase())
+                .filter(|k| !k.is_empty())
+                .collect(),
+            Some(Value::Array(arr)) => arr
+                .iter()
+                .filter_map(Value::as_str)
+                .map(|k| k.trim().to_ascii_lowercase())
+                .filter(|k| !k.is_empty())
+                .collect(),
+            _ => Vec::new(),
+        };
+        let phrase_hits = phrases
+            .iter()
+            .filter(|p| p.len() > 3 && low.contains(p.as_str()))
+            .count()
+            * 3;
+        let combined = format!("{} {} {}", e.id.replace('-', " "), e.gloss, phrases.join(" "));
+        let own = relevance_words(&combined);
+        phrase_hits + own.intersection(&prompt_words).count()
+    };
+    let scores: Vec<usize> = entries.iter().map(score).collect();
+    let mut indices: Vec<usize> = (0..entries.len()).collect();
+    indices.sort_by(|&a, &b| scores[b].cmp(&scores[a]).then_with(|| a.cmp(&b)));
+    let ordered: Vec<PinnedEntry> = indices.into_iter().map(|i| entries[i].clone()).collect();
+    entries.clone_from_slice(&ordered);
+}
+
 /// Compute `type:slug` for a store entry (`pinnedlane.rs:typed_id`).
 pub fn typed_id(entry: &PinnedEntry, slug_cap: usize) -> String {
     let raw = entry.id.as_str();
@@ -202,8 +256,6 @@ fn format_entry_text(entry: &PinnedEntry, text: &str) -> String {
     format_store_line(&entry.etype, entry.confidence, &entry.status, &entry.id, text)
 }
 
-/// Render a pinned entry WHOLE — NEVER truncated mid-sentence (`DECISIONS.md` 3:15am PT ruling).
-/// Uses `gloss` if non-empty, otherwise the complete `statement`.
 pub fn entry_line_whole(entry: &PinnedEntry) -> String {
     let g = py_strip(&entry.gloss);
     let text = if !g.is_empty() { g } else { entry.statement.as_str() };
@@ -350,9 +402,6 @@ pub fn pinned_admission<'a>(
         }
     }
 
-    // WHOLE-OR-NOTHING BUDGET WALK (3:15am PT ruling):
-    // Never truncate a rule mid-sentence. Deliver every whole rule that fits; omit any rule that
-    // does not fit whole and name it in the uncharged omitted-rules line.
     let mut plan: Vec<PlanItem> = Vec::new();
     let mut delivered_rows: Vec<(PlanKind, &PinnedEntry, String)> = Vec::new();
     let mut used: usize = 0;
@@ -488,7 +537,6 @@ pub fn pinned_admission<'a>(
     })
 }
 
-/// Uncharged omitted-rules alarm naming dropped typed IDs with `(+M more)` cap (`_entries.py:322-360`).
 pub fn pinned_alarm(admitted: &PinnedAdmission, config: &PinnedConfig) -> Option<String> {
     if admitted.dropped.is_empty() {
         return None;
@@ -603,7 +651,7 @@ fn format_store_line(
     format!("{prov}{tag}{sep}{id}: {body}")
 }
 
-fn line_tag(etype: &str, confidence: f64) -> String {
+pub(crate) fn line_tag(etype: &str, confidence: f64) -> String {
     match etype {
         "prior" => {
             if confidence >= 1.0 {

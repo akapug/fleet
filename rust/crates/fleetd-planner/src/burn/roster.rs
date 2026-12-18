@@ -1,11 +1,8 @@
-//! `fleet burn roster` and `fleet burn certify` (gen3 fleetd/burnroster.py): which seats can take work, which are walled and
-//! why, from the register (duty 2's records), duty 2's liveness word per seat, the rest records, the burn flags' walls, the
-//! chat store's live claims and duty 8's task fold; and another seat's dated word that a longtail seat works well, written
-//! to `<state root>/burn-certifications.json` under its lock.
 
 use super::*;
 use fleetd_infra::argv::{self, Arity, Error as ArgvError, FlagSpec, Grammar, NextValue, Positionals, Repeat, Terminator, UnknownOption, ValueForm};
 use fleetd_infra::time::{Deadline, UtcTimestamp};
+use fleetd_seats::seatwords::UNKNOWN_WORD;
 use serde_json::Map;
 
 const ROSTER_USAGE: &str = "fleet burn roster [--json] [--offer [--apply]]";
@@ -42,32 +39,15 @@ fn session_key(session: Option<&str>) -> Option<String> {
     Some(pk_slug(s).chars().take(8).collect())
 }
 
-/// Port of `burnroster.py _until_instant(until, now)` for CLI string inputs:
-/// accepts duration (`Ns`, `Nm`, `Nh`, `Nd`) or `pk.parse_ts_epoch(raw)` (date-only, naive, Z, T24:00).
-/// Bare numeric epoch strings are NOT accepted (matching Python where `_num(str)` is None).
+/// Delegate the duration-or-instant grammar (`Ns`, `Nm`, `Nh`, `Nd`, or ISO-8601 UTC instant,
+/// plus future-only and epoch overflow checks) to the single parser
+/// `fleetd_seats::lifecycle::parse_until`, then enforce certification's 24h ceiling on top.
 pub(super) fn parse_until_instant(until: &str, now: f64) -> Result<f64, String> {
-    let raw = until.trim();
-    let dur = raw.is_ascii().then(|| raw.len().checked_sub(1)).flatten().and_then(|n| {
-        let mult = match raw.as_bytes()[n].to_ascii_lowercase() {
-            b's' => 1.0, b'm' => 60.0, b'h' => 3600.0, b'd' => 86_400.0, _ => return None,
-        };
-        let head = &raw[..n];
-        (!head.is_empty() && head.bytes().all(|b| b.is_ascii_digit()))
-            .then(|| head.parse::<f64>().ok().map(|v| now + v * mult))
-            .flatten()
-    });
-    let stamp = dur.or_else(|| parse_pk_ts_epoch(raw)).ok_or_else(|| {
-        format!(
-            "--until {} is neither a duration (Ns, Nm, Nh, Nd) nor an ISO-8601 UTC instant (YYYY-MM-DDTHH:MM:SSZ)",
-            py_repr(until)
-        )
-    })?;
-    if stamp <= now {
-        return Err(format!(
-            "--until {} is not in the future: a certification that ends by now certifies nothing; --revoke ends one",
-            fmt_iso_hm(Some(stamp))
-        ));
-    }
+    let stamp = match fleetd_seats::lifecycle::parse_until(until, now) {
+        (Some(t), None) => t,
+        (_, Some(why)) => return Err(why),
+        (None, None) => return Err(format!("--until {} could not be parsed", py_repr(until))),
+    };
     if stamp - now > CERTIFICATION_CEILING_S {
         return Err(format!(
             "--until {} ends {:.1}h from now, past the {}h ceiling on one certification: renew it instead of holding it long",
@@ -79,16 +59,9 @@ pub(super) fn parse_until_instant(until: &str, now: f64) -> Result<f64, String> 
     Ok(stamp)
 }
 
-fn family_of(record: Option<&Py>, seat: &str) -> String {
-    if let Some(named) = record.and_then(|r| py_str(r.get("family"))).map(|v| v.trim().to_string()).filter(|v| !v.is_empty()) {
-        return named;
-    }
-    if let Some((head, tail)) = seat.rsplit_once('-') {
-        if !head.is_empty() && !tail.is_empty() && tail.bytes().all(|b| b.is_ascii_digit()) {
-            return head.to_string();
-        }
-    }
-    seat.to_string()
+/// A missing identity is not a family shared by every unlabelled seat.
+fn registered_family(seat: &crate::capacity::Seat) -> Option<&str> {
+    fleetd_seats::seatwords::registered_family(&seat.name, seat.record.as_ref()?.as_object()?)
 }
 
 fn kind_of(record: Option<&Py>) -> &'static str {
@@ -215,7 +188,6 @@ fn certification_view(seat: &str, store: &Py, now: f64, unreadable: Option<&str>
     ])
 }
 
-/// The custody book's live claims {row: holder} at `now` (gen3 fleetd/hookless.py live_claims), or None when it did not read.
 fn read_claims(global: &Path, now: f64) -> Option<BTreeMap<String, String>> {
     let path = fleetd_infra::claimsbook::path(global).ok()?;
     let bytes = match fleetd_infra::fs::read_regular(&path) {
@@ -228,8 +200,6 @@ fn read_claims(global: &Path, now: f64) -> Option<BTreeMap<String, String>> {
     Some(live.map(|(k, row)| (k.clone(), row.get("holder").and_then(Value::as_str).unwrap_or_default().to_owned())).collect())
 }
 
-/// The seat a task row counts as owned by (gen3 burnroster.py _owned): an open or in-progress status word, read as the
-/// board reads it (a native record's `state` where it carries no ledger `status`), and a named owner.
 fn owner_of(row: &Map<String, Value>) -> Option<&str> {
     use fleetd_tasks::record;
     let open = record::status_word(row).is_some_and(|st| record::OPEN_STATUSES.contains(&st));
@@ -346,13 +316,32 @@ pub(super) fn serve_certify(call: &Verb, args: &[String], now: f64) -> Read {
             "fleet burn certify: {seat} is the fleet's own Claude seat, not a longtail seat: a local family's certification comes from its operator through `fleet burn certify-local`, which is still the old release's"
         ));
     }
-    let caller_rec = register.get(by).and_then(|x| x.record.as_ref()).map(Py::from);
-    if by.eq_ignore_ascii_case(seat) || family_of(caller_rec.as_ref(), by) == family_of(Some(target_doc), seat) {
+    let mine = register.get(by).and_then(registered_family);
+    let theirs = register.get(seat.as_str()).and_then(registered_family);
+    // Two words can name one trainer (`devindsflash`, `devindspro`): the naming canon's own table says which.
+    // A keyed setting: its override names the words it changes, the shipped ones stay under it.
+    let mut words = fleetd_seats::record::name_families_of(None);
+    words.extend(fleetd_seats::record::name_families_of(Some(&settings.get(fleetd_seats::record::NAME_FAMILIES_KEY))));
+    let trainer = |family: &str| fleetd_seats::record::trainer_word(family, &words);
+    let shared = mine.zip(theirs).filter(|(a, b)| a == b || trainer(a) == trainer(b));
+    if by.eq_ignore_ascii_case(seat) || shared.is_some() {
+        let read_as = shared.filter(|(a, b)| a != b).map(|(a, b)| format!(" ({a} and {b} both read as {} in seats.name_families)", trainer(a))).unwrap_or_default();
         return refuse(&format!(
-            "fleet burn certify: a seat may not certify itself: a certification is another seat's word that {seat} works well, and {by} is in that family"
+            "fleet burn certify: a seat may not certify itself: a certification is another seat's word that {seat} works well, and {by} is in that family{read_as}"
         ));
     }
-    // The caller's session is not carried on this front's verb call (gen3 read the request's `session`): no session key.
+    // An absent or rejected label proves no independence. Revocation grants no trust.
+    if !revoke {
+        let mut missing = Vec::new();
+        for (role, name, family) in [("caller", by, mine), ("target", seat.as_str(), theirs)] {
+            if family.is_none() || register.get(name).is_none_or(|row| row.family.is_err()) {
+                missing.push(format!("{role} {name}: family UNKNOWN; ask a seat manager to run `fleet seat set {name} --family WORD`"));
+            }
+        }
+        if !missing.is_empty() {
+            return refuse(&format!("fleet burn certify: {}", missing.join("; ")));
+        }
+    }
     let skey = session_key(None);
     let wait_s = settings
         .number("burn.certify_lock_wait_s")
@@ -469,14 +458,14 @@ fn describe_down(rec: &Py) -> String {
 }
 
 
-/// The register's seats as duty 2 records them (crate::capacity::read_register_with_gen5), with the settings it was read under.
+/// The register's seats as duty 2 records them (crate::capacity::read_register_with_current), with the settings it was read under.
 fn register_of(call: &Verb) -> Result<(Settings, BTreeMap<String, crate::capacity::Seat>), String> {
     let settings = Settings::load(call.state_root)?;
-    let register = crate::capacity::read_register_with_gen5(call.state_root, &settings)?;
+    let mut register = crate::capacity::read_register_with_current(call.state_root, &settings)?;
+    crate::capacity::check_recorded_families(&mut register, &settings);
     Ok((settings, register))
 }
 
-/// One seat's liveness word from duty 2's census (`fleet seat state`'s verdict), in gen3 seatfacts' state names.
 fn verdict_state(word: &str) -> &'static str {
     match word.trim().to_lowercase().as_str() {
         "parked" => "Parked",
@@ -515,7 +504,7 @@ pub(super) fn serve_roster(call: &Verb, settings: &Settings, state_dir: &Path, c
             "fleet burn roster --offer --apply: the rent-out offer's DM door has no 0.1 owner yet, so nothing was sent; `fleet burn roster --offer` prints the seats an offer would go to",
         );
     }
-    let register = match crate::capacity::read_register_with_gen5(call.state_root, settings) {
+    let register = match crate::capacity::read_register_with_current(call.state_root, settings) {
         Ok(r) => r,
         Err(why) => return Read::Answer(Answer { lines: Vec::new(), notes: vec![format!("fleet burn roster: UNKNOWN: {why}")], rc: 1 }),
     };
@@ -535,11 +524,12 @@ pub(super) fn serve_roster(call: &Verb, settings: &Settings, state_dir: &Path, c
     let owned = read_owned_tasks(call);
     let names: Vec<String> = register.keys().cloned().collect();
     let live = call.sources.live.as_ref().map(|read| read(&names));
+    let owed_map = call.sources.owed.as_ref().map(|read| read(&names));
 
     let mut rows_out: Vec<Py> = Vec::new();
     for seat in &names {
         let record_doc = register.get(seat).and_then(|x| x.record.as_ref()).map(Py::from);
-        let fam = family_of(record_doc.as_ref(), seat);
+        let fam = register.get(seat).and_then(registered_family);
         let kind = kind_of(record_doc.as_ref());
         let role = record_doc.as_ref().and_then(|d| d.get("role").cloned()).unwrap_or(Py::Null);
         let (rested, rest_why) = match fleetd_seats::lifecycle::read_rest(call.state_root, seat) {
@@ -548,8 +538,8 @@ pub(super) fn serve_roster(call: &Verb, settings: &Settings, state_dir: &Path, c
         };
         let down = record_doc.as_ref().and_then(|d| d.get("desired_down")).filter(|v| matches!(v, Py::Object(_)));
         let cert = certification_view(seat, &store, now, store_why.as_deref());
-        // The owed rows a seat's inbox holds are duty 9's, not bound to this duty: UNKNOWN, as gen3 reads an unread index.
-        let owed: Option<i64> = None;
+        // Duty 9's owed inbox row count when bound; None (UNKNOWN) when unbound or unreadable.
+        let owed: Option<i64> = owed_map.as_ref().and_then(|m| m.get(seat).copied().flatten());
         let leases: Option<Vec<String>> = claims.as_ref().map(|m| {
             let mut l: Vec<String> = m.iter().filter(|(_, h)| h.as_str() == seat.as_str()).map(|(r, _)| r.clone()).collect();
             l.sort();
@@ -578,7 +568,7 @@ pub(super) fn serve_roster(call: &Verb, settings: &Settings, state_dir: &Path, c
         let mut reset_val: Option<String> = None;
         let mut owner_resolvable = false;
         let mut dark_val: Option<&'static str> = None;
-        let flag = flags_map.get(&fam);
+        let flag = fam.and_then(|family| flags_map.get(family));
 
         if let Some(rw) = rest_why {
             state_str = "UNKNOWN";
@@ -674,7 +664,7 @@ pub(super) fn serve_roster(call: &Verb, settings: &Settings, state_dir: &Path, c
 
         rows_out.push(py_dict(vec![
             ("seat", s(seat)),
-            ("family", s(&fam)),
+            ("family", s(fam.unwrap_or(UNKNOWN_WORD))),
             ("kind", s(kind)),
             ("state", s(state_str)),
             ("sub", sub_val.map(s).unwrap_or(Py::Null)),
@@ -693,19 +683,19 @@ pub(super) fn serve_roster(call: &Verb, settings: &Settings, state_dir: &Path, c
         ]));
     }
     if as_json {
+        let mut not_carried = vec![
+            s("rent-out --apply (no 0.1 DM door)"),
+            s("the falling-behind ask (needs the account half)"),
+        ];
+        if call.sources.owed.is_none() {
+            not_carried.push(s("owed inbox rows (duty 9's index is not bound to duty 10)"));
+        }
+        not_carried.push(s("the DEAF reading (a live pane with no beacon: duty 2's listener fact is not bound to duty 10)"));
         let doc = py_dict(vec![
             ("ts", Py::Float(now)),
             ("seats", Py::Array(rows_out)),
             ("flags_why", flags_why.as_deref().map(s).unwrap_or(Py::Null)),
-            (
-                "not_carried",
-                Py::Array(vec![
-                    s("rent-out --apply (no 0.1 DM door)"),
-                    s("the falling-behind ask (needs the account half)"),
-                    s("owed inbox rows (duty 9's index is not bound to duty 10)"),
-                    s("the DEAF reading (a live pane with no beacon: duty 2's listener fact is not bound to duty 10)"),
-                ]),
-            ),
+            ("not_carried", Py::Array(not_carried)),
         ]);
         let text = dumps_sorted(&doc);
         return Read::Answer(Answer { lines: text.lines().map(String::from).collect(), notes: Vec::new(), rc: 0 });
@@ -769,14 +759,34 @@ pub(super) fn serve_roster(call: &Verb, settings: &Settings, state_dir: &Path, c
             })
             .filter_map(|r| py_str(r.get("seat")))
             .collect();
-        if ready.is_empty() {
-            lines.push("  rent-out: no idle, available, certified bench seat".to_string());
-        } else {
-            lines.push(format!(
+        let unread_owed: Vec<String> = rows_out
+            .iter()
+            .filter(|r| {
+                py_str(r.get("state")).as_deref() == Some("AVAILABLE")
+                    && r.get("cert").and_then(|c| py_str(c.get("state"))).as_deref() == Some("CERTIFIED")
+                    && matches!(r.get("owed"), Some(Py::Null) | None)
+                    && !matches!(r.get("leases"), Some(Py::Array(v)) if !v.is_empty())
+                    && !matches!(r.get("owned"), Some(Py::Array(v)) if !v.is_empty())
+            })
+            .filter_map(|r| py_str(r.get("seat")))
+            .collect();
+        match (ready.is_empty(), unread_owed.is_empty()) {
+            (false, true) => lines.push(format!(
                 "  rent-out: {} seat(s) an offer would go to: {} (the offer's DM door is not carried in 0.1)",
                 ready.len(),
                 ready.join(", ")
-            ));
+            )),
+            (false, false) => lines.push(format!(
+                "  rent-out: {} seat(s) an offer would go to: {} (the offer's DM door is not carried in 0.1); inbox rows were not read for {} (would qualify otherwise)",
+                ready.len(),
+                ready.join(", "),
+                unread_owed.join(", ")
+            )),
+            (true, false) => lines.push(format!(
+                "  rent-out: UNKNOWN — inbox rows were not read; would qualify otherwise: {}",
+                unread_owed.join(", ")
+            )),
+            (true, true) => lines.push("  rent-out: no idle, available, certified bench seat".to_string()),
         }
     }
     lines.push("  not carried here: the falling-behind ask (requires account-side pacing)".to_string());
@@ -884,5 +894,220 @@ mod hardening_tests {
         );
         assert!(matches!(ans, Read::Answer(a) if a.rc == 0));
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn parse_until_instant_matches_seats_parse_until_for_durations_and_instants() {
+        let now = 1_800_000_000.0;
+        for valid in ["45s", "30m", "2h", "2H", "1d", "2027-01-15T10:00:00Z", "2027-01-15T10:00Z"] {
+            let (want, why) = fleetd_seats::lifecycle::parse_until(valid, now);
+            assert!(why.is_none(), "seats::parse_until failed on {valid}: {why:?}");
+            let got = parse_until_instant(valid, now)
+                .unwrap_or_else(|e| panic!("parse_until_instant({valid:?}) failed: {e}"));
+            assert_eq!(got, want.unwrap(), "duration/instant mismatch for {valid:?}");
+        }
+        // Grammar refusals, past instants, and overflowing durations must come from the one parser.
+        for bad in ["bogus", "0s", "2027-01-15T08:00:00Z", "9999999999999999999999d"] {
+            let (epoch, want_why) = fleetd_seats::lifecycle::parse_until(bad, now);
+            assert!(epoch.is_none(), "seats::parse_until unexpectedly accepted {bad:?}");
+            let got_err = match parse_until_instant(bad, now) {
+                Err(e) => e,
+                Ok(v) => panic!("parse_until_instant({bad:?}) must fail, got {v}"),
+            };
+            assert_eq!(
+                got_err,
+                want_why.unwrap(),
+                "parse_until_instant({bad:?}) diverged from fleetd_seats::lifecycle::parse_until"
+            );
+        }
+        // Certification still enforces its 24h ceiling above parse_until.
+        let over_dur = parse_until_instant("25h", now).expect_err("25h exceeds 24h ceiling");
+        assert!(over_dur.contains("ceiling"), "{over_dur}");
+        let over_iso = parse_until_instant("2027-01-16T09:00:00Z", now).expect_err("25h ISO exceeds 24h ceiling");
+        assert!(over_iso.contains("ceiling"), "{over_iso}");
+    }
+
+    #[test]
+    fn serve_certify_accepts_duration_and_iso_instant_via_single_parser() {
+        let root = temp_dir("certify-single-parser");
+        let now = 1_800_000_000.0;
+        fs::create_dir_all(root.join("seats")).unwrap();
+        fs::write(root.join("settings.json"), r#"{"planner.seats_dir": "seats"}"#).unwrap();
+        fs::write(root.join("seats/codex-1.json"), r#"{"family":"codex"}"#).unwrap();
+        fs::write(root.join("seats/kimi-1.json"), r#"{"harness": "opencode", "family": "kimi"}"#).unwrap();
+        let sources = crate::board::Sources::default();
+        let verb = Verb {
+            state_root: &root,
+            caller: crate::Caller {
+                principal: "seat:codex-1".to_owned(),
+                seat: Some("codex-1".to_owned()),
+                name: Some("codex-1".to_owned()),
+                capabilities: Vec::new(),
+            },
+            stdin: None,
+            now,
+            sources: &sources,
+            deadline: None,
+        };
+        let run = |args: &[&str]| match serve_certify(&verb, &args.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>(), now) {
+            Read::Answer(a) => a,
+            Read::Retired(w) => panic!("unexpected retired: {w}"),
+        };
+
+        let a_dur = run(&["kimi-1", "--until", "2h", "smoke", "passed"]);
+        assert_eq!(a_dur.rc, 0, "{:?} {:?}", a_dur.lines, a_dur.notes);
+        let doc: Value = serde_json::from_slice(&fs::read(root.join(CERT_STORE_NAME)).unwrap()).unwrap();
+        assert_eq!(doc["seats"]["kimi-1"]["until"].as_f64(), fleetd_seats::lifecycle::parse_until("2h", now).0);
+
+        let a_iso = run(&["kimi-1", "--until", "2027-01-15T12:00:00Z", "iso", "passed"]);
+        assert_eq!(a_iso.rc, 0, "{:?} {:?}", a_iso.lines, a_iso.notes);
+        let doc: Value = serde_json::from_slice(&fs::read(root.join(CERT_STORE_NAME)).unwrap()).unwrap();
+        assert_eq!(
+            doc["seats"]["kimi-1"]["until"].as_f64(),
+            fleetd_seats::lifecycle::parse_until("2027-01-15T12:00:00Z", now).0
+        );
+
+        let a_bad = run(&["kimi-1", "--until", "9999999999999999999999d"]);
+        assert_eq!(a_bad.rc, 2, "{:?} {:?}", a_bad.lines, a_bad.notes);
+        let expected_why = fleetd_seats::lifecycle::parse_until("9999999999999999999999d", now).1.unwrap();
+        assert!(a_bad.notes.join("\n").contains(&expected_why), "{:?}", a_bad.notes);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn serve_roster_offer_names_idle_certified_bench_seat_and_refuses_apply() {
+        let root = temp_dir("roster-offer-tooth");
+        let state_dir = root.join(".state");
+        fs::create_dir_all(&state_dir).unwrap();
+        fs::create_dir_all(root.join("seats")).unwrap();
+        fs::write(root.join("settings.json"), r#"{"planner.seats_dir": "seats"}"#).unwrap();
+        fs::write(root.join("seats/codex-1.json"), r#"{"family":"codex"}"#).unwrap();
+        for seat in ["bench-idle", "bench-busy", "bench-uncert"] {
+            fs::write(
+                root.join(format!("seats/{seat}.json")),
+                serde_json::json!({"harness": "opencode", "family": "kimi"}).to_string(),
+            )
+            .unwrap();
+        }
+        let now = 1_800_000_000.0;
+        let settings = Settings::load(&root).unwrap();
+
+        let make_sources = |owed_idle: Option<i64>| crate::board::Sources {
+            live: Some(std::sync::Arc::new(|names: &[String]| {
+                names.iter().map(|n| (n.clone(), Ok("working".to_owned()))).collect()
+            })),
+            tasks: Some(std::sync::Arc::new(|_select: &fleetd_tasks::Select<'_>| {
+                Ok(vec![serde_json::json!({"id": "task/1", "status": "open", "owner": "bench-busy"})])
+            })),
+            owed: Some(std::sync::Arc::new(move |names: &[String]| {
+                names
+                    .iter()
+                    .map(|n| {
+                        let c = if n == "bench-idle" { owed_idle } else { Some(0) };
+                        (n.clone(), c)
+                    })
+                    .collect()
+            })),
+            ..Default::default()
+        };
+
+        let caller = crate::Caller {
+            principal: "seat:codex-1".to_owned(),
+            seat: Some("codex-1".to_owned()),
+            name: Some("codex-1".to_owned()),
+            capabilities: Vec::new(),
+        };
+        let sources = make_sources(Some(0));
+        let verb = Verb { state_root: &root, caller: caller.clone(), stdin: None, now, sources: &sources, deadline: None };
+
+        // Certify bench-idle and bench-busy; leave bench-uncert uncertified.
+        for seat in ["bench-idle", "bench-busy"] {
+            let res = serve_certify(
+                &verb,
+                &[seat.to_owned(), "--until".to_owned(), "2h".to_owned(), "ready".to_owned()],
+                now,
+            );
+            assert!(matches!(res, Read::Answer(a) if a.rc == 0), "certify {seat} failed");
+        }
+
+        let run_roster = |v: &Verb, args: &[&str]| match serve_roster(
+            v,
+            &settings,
+            &state_dir,
+            None,
+            &args.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>(),
+            now,
+        ) {
+            Read::Answer(a) => a,
+            Read::Retired(w) => panic!("unexpected retired: {w}"),
+        };
+
+        // Tooth: --offer MUST name the idle certified bench seat (an always-"no idle seat" bug fails here).
+        let offered = run_roster(&verb, &["--offer"]);
+        assert_eq!(offered.rc, 0, "{:?} {:?}", offered.lines, offered.notes);
+        let rent_line = offered
+            .lines
+            .iter()
+            .find(|l| l.contains("rent-out:"))
+            .unwrap_or_else(|| panic!("missing rent-out line: {:?}", offered.lines));
+        assert!(
+            !rent_line.contains("no idle, available, certified bench seat"),
+            "idle certified bench seat must be offered, not reported absent: {rent_line}"
+        );
+        assert!(
+            rent_line.contains("1 seat(s) an offer would go to: bench-idle"),
+            "expected bench-idle to be offered: {rent_line}"
+        );
+        assert!(!rent_line.contains("bench-busy") && !rent_line.contains("bench-uncert"), "{rent_line}");
+
+        // When bench-idle owes an inbox row, it is NOT idle-ready and must not be offered.
+        let busy_sources = make_sources(Some(1));
+        let busy_verb = Verb { state_root: &root, caller: caller.clone(), stdin: None, now, sources: &busy_sources, deadline: None };
+        let no_offer = run_roster(&busy_verb, &["--offer"]);
+        assert_eq!(no_offer.rc, 0, "{:?} {:?}", no_offer.lines, no_offer.notes);
+        assert!(
+            no_offer.lines.iter().any(|l| l.contains("rent-out: no idle, available, certified bench seat")),
+            "{:?}",
+            no_offer.lines
+        );
+
+        // When owed is unreadable (None), unread is NEVER 'nothing there': say inbox rows were not read
+        // and name the seats that would qualify otherwise (never 'no idle, available, certified bench seat').
+        let unread_sources = make_sources(None);
+        let unread_verb = Verb { state_root: &root, caller: caller.clone(), stdin: None, now, sources: &unread_sources, deadline: None };
+        let unread_offer = run_roster(&unread_verb, &["--offer"]);
+        assert_eq!(unread_offer.rc, 0, "{:?} {:?}", unread_offer.lines, unread_offer.notes);
+        let unread_rent = unread_offer
+            .lines
+            .iter()
+            .find(|l| l.contains("rent-out:"))
+            .unwrap_or_else(|| panic!("missing rent-out line: {:?}", unread_offer.lines));
+        assert!(
+            !unread_rent.contains("no idle, available, certified bench seat"),
+            "unread owed count must never claim 'no idle, available, certified bench seat': {unread_rent}"
+        );
+        assert!(
+            unread_rent.contains("inbox rows were not read"),
+            "unread owed count must report inbox rows were not read: {unread_rent}"
+        );
+        assert!(
+            unread_rent.contains("bench-idle"),
+            "unread owed count must name seats that would qualify otherwise: {unread_rent}"
+        );
+        assert!(
+            !unread_rent.contains("bench-busy") && !unread_rent.contains("bench-uncert"),
+            "busy/uncertified seats must not be listed as qualifying otherwise: {unread_rent}"
+        );
+
+        // --offer --apply refuses clearly without sending; bare --apply refuses because it needs --offer.
+        let applied = run_roster(&verb, &["--offer", "--apply"]);
+        assert_eq!(applied.rc, 2, "{:?} {:?}", applied.lines, applied.notes);
+        assert!(applied.notes.join("\n").contains("nothing was sent"), "{:?}", applied.notes);
+        let bare_apply = run_roster(&verb, &["--apply"]);
+        assert_eq!(bare_apply.rc, 2, "{:?} {:?}", bare_apply.lines, bare_apply.notes);
+        assert!(bare_apply.notes.join("\n").contains("needs --offer"), "{:?}", bare_apply.notes);
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

@@ -1,6 +1,3 @@
-//! Teeth for the fenced write ([`SeatsDuty::type_if`], task/13793), synthetic fixtures only: a changed session, a changed
-//! generation, a hold, option 2 selected, a non-empty composer and a second send after an unknown outcome each type
-//! nothing; the happy path types once.
 use super::*;
 use crate::host::{Draft, DraftState, HostError, Pane, PaneHost, Start};
 use std::fs;
@@ -76,7 +73,7 @@ struct World { root: PathBuf, duty: SeatsDuty, pty: Arc<Mutex<Pty>>, census: Arc
 impl World {
     fn new() -> Self {
         static SEQ: AtomicU64 = AtomicU64::new(0);
-        let root = std::env::temp_dir().join(format!("gen5-pane-fence-{}-{}", std::process::id(), SEQ.fetch_add(1, Ordering::Relaxed)));
+        let root = std::env::temp_dir().join(format!("current-pane-fence-{}-{}", std::process::id(), SEQ.fetch_add(1, Ordering::Relaxed)));
         let global = root.join("_global");
         let state = global.join("front");
         fs::create_dir_all(state.join("seats")).unwrap();
@@ -366,8 +363,8 @@ fn owner_read_window_follows_the_presence_settle_and_extreme_settle_does_not_pan
     sent(&world.line(&binding));
 }
 
-/// A pane at its CLI's own question (12-15: "This session belongs to another account", Exit first) gets no fenced write, and
-/// the refusal spends no claim: once the question is gone the same binding and attempt still type the line.
+/// A pane at its CLI's own question gets no fenced write, and the refusal spends no claim: once the question is
+/// gone the same binding and attempt still type the line.
 #[test]
 fn a_pane_at_its_clis_question_types_nothing_and_keeps_the_line_owed() {
     let world = World::guarded();
@@ -380,9 +377,6 @@ fn a_pane_at_its_clis_question_types_nothing_and_keeps_the_line_owed() {
     assert_eq!(world.writes().len(), 1);
 }
 
-/// A COPIED SESSION'S NAME (owner 12-16): one `/rename` with the title a start gives the seat, through the same fence: only
-/// once the seat's turn reads ended, never at a question, never over a person's text, once per conversation, and not at all
-/// with `seats.session_rename` off.
 #[test]
 fn a_rename_goes_once_between_turns_with_the_title_a_start_gives() {
     let world = World::guarded();
@@ -414,7 +408,7 @@ fn a_rename_goes_once_between_turns_with_the_title_a_start_gives() {
     refused(&rename().unwrap().unwrap(), FENCE_SPENT);
     world.edit(|record| { record.insert("launch_args".into(), json!(["--name", "its own"])); });
     let record = world.duty.register().get_map(SEAT).unwrap().unwrap();
-    assert_eq!(start::session_title(&world.duty, SEAT, &record), Ok(Some("its own".into())), "a name the seat's own line gives stands");
+    assert_eq!(start::session_title(&world.duty.global_dir, SEAT, &record), Ok(Some("its own".into())), "a name the seat's own line gives stands");
     world.edit(|record| { record.insert("harness".into(), json!("vendor-cli")); });
     assert_eq!(rename(), Ok(None), "no vendor CLI is sent a Claude command");
 }
@@ -422,8 +416,8 @@ fn a_rename_goes_once_between_turns_with_the_title_a_start_gives() {
 /// The account question's page with its cursor on `row`, as the caller reads it.
 fn cursor_on(row: &'static str) -> impl Fn(&str) -> bool { move |screen| screen.contains(&format!("\u{276f} {row}")) }
 
-/// THE ANSWER'S KEYS (12-15, "This session belongs to another account"): an arrow and the Enter after it go into the very page
-/// every line and bare Enter is refused at, each step once per conversation generation.
+/// THE ANSWER'S KEYS: an arrow and the Enter after it go into the very page every line and bare Enter is refused
+/// at, each step once per conversation generation.
 #[test]
 fn an_answers_keys_go_into_the_question_and_each_step_goes_once() {
     let world = World::guarded();

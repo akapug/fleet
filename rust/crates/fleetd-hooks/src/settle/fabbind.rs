@@ -1,9 +1,3 @@
-//! The fab binding sensor's second method, `fabbind.observe` (gen3 fleetd/bones/fabbind.py:194-260, ported natively in
-//! gen3 rust/crates/fleetd-hooks/src/recordfx.rs `apply_observe`): a main tool call that ran one local `fab` verb which
-//! binds, read from the call's own exit and stderr, stamps the shared seen doc `<global>/.state/fabbind-seen.json`: `good`
-//! when it answered, `bad` with the refusal line when it refused `no fabd bound`. Anything the shell reader cannot
-//! attribute to that one call (pipes, redirects, several programs, scripts, a remote shell, a merged stderr) is UNKNOWN and
-//! changes neither. The record rung's `record_event` "fabbind.observe", written once the answer has left.
 
 use std::collections::BTreeMap;
 use std::time::Instant;
@@ -20,7 +14,6 @@ use super::{read, write, LOCK_STEP, LOCK_WAIT};
 const BIND_REFUSAL: &str = "fab: no fabd bound: set FABD_CLIENT_ROOT, or FABD_SOCKET and FABD_TOKEN_FILE";
 const REFUSED: &str = "no fabd bound";
 const NO_CHECKOUT: &str = "is no registered project's checkout";
-/// gen3 fabd/routewrap.py VERBS + READS + NODE_READS + SELF_READS: the verbs that bind.
 const BOUND_VERBS: &[&str] = &[
     "test", "build", "job", "run", "jest", "js", "vitest", "status", "tail", "kill", "artifacts", "log", "logs",
     "capacity", "nodes", "whoami",
@@ -105,8 +98,6 @@ fn sighting(env: &Env<'_>, payload: &Map<String, Value>) -> Option<Option<String
     (code == 0 && !failed && !stderr.contains(REFUSED)).then_some(None)
 }
 
-/// `fabbind.observe`: one call's sighting into the shared seen doc, under its flock (`fabbind-seen.json.lock`, the lock
-/// gen3's Python and Rust writers both take). Fail-open: a sighting that cannot be written is lost.
 pub fn observe(env: &Env<'_>, payload: &Map<String, Value>, at: f64) {
     let Some(seen) = sighting(env, payload) else {
         return;

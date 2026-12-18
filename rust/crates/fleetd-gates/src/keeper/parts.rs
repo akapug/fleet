@@ -1,6 +1,3 @@
-//! How a pass cuts its suite into parts (gen3 land/parts.py, shared there with the push rung, and land/keeper.py's
-//! parts_for, part_slots, tier_slots and tier_exclusion): longest first onto the soonest finishing part, each part sized for
-//! the free slot it is expected to take, so the slowest node no longer finishes the pass last.
 
 use super::conf::Conf;
 use super::plan::width_asked;
@@ -14,7 +11,6 @@ pub type Speeds = BTreeMap<String, f64>;
 /// One part's slot: the node it is sized for (None: whichever frees) and that node's speed.
 pub type Slot = (Option<String>, f64);
 
-/// gen3 land/parts.py weights: {module: its wall}, an unmeasured one the median of those that ran (1 when none did).
 pub fn weights(mods: &[String], walls: &Walls) -> BTreeMap<String, f64> {
     let mut known: Vec<f64> = mods.iter().filter_map(|m| walls.get(m).copied()).collect();
     known.sort_by(f64::total_cmp);
@@ -22,10 +18,6 @@ pub fn weights(mods: &[String], walls: &Walls) -> BTreeMap<String, f64> {
     mods.iter().map(|m| (m.clone(), walls.get(m).copied().unwrap_or(guess))).collect()
 }
 
-/// gen3 land/parts.py lpt: `mods` onto one list per speed, longest first, each onto the list it finishes soonest on
-/// ((load + wall) / speed), each list longest first; an empty list is kept so a caller's list still names its slot.
-/// `parallel` (the modules a list runs at once): a list then finishes at its longest module or its load over
-/// `parallel`, whichever is longer, over its speed.
 pub fn lpt(mods: &[String], walls: &Walls, speeds: &[f64], parallel: Option<f64>) -> Vec<Vec<String>> {
     if speeds.is_empty() {
         return Vec::new();
@@ -58,7 +50,6 @@ pub fn lpt(mods: &[String], walls: &Walls, speeds: &[f64], parallel: Option<f64>
     bins.into_iter().map(|b| b.2).collect()
 }
 
-/// gen3 land/parts.py pack: `mods` in at most `parts` lists (LPT at equal speeds), no empty list.
 pub fn pack(mods: &[String], walls: &Walls, parts: i64) -> Vec<Vec<String>> {
     let n = (parts.max(0) as usize).min(mods.len()).max(1);
     lpt(mods, walls, &vec![1.0; n], None).into_iter().filter(|b| !b.is_empty()).collect()
@@ -67,8 +58,6 @@ pub fn pack(mods: &[String], walls: &Walls, parts: i64) -> Vec<Vec<String>> {
 /// Maximum slots materialized per host from untrusted `fab capacity --json` input.
 const MAX_SLOTS_PER_HOST: usize = 4096;
 
-/// gen3 land/parts.py free_slots: one [node, speed] per whole ask of `per` cores a node's free cores hold in a
-/// `fab capacity --json` reading, fastest first; the speed is `speeds`' keeper speed for the node, else its catalog's.
 pub fn free_slots(load: &Map<String, Value>, per: i64, speeds: &Speeds) -> Vec<(String, f64)> {
     let per = per.max(1) as f64;
     let mut out = Vec::new();
@@ -86,9 +75,6 @@ pub fn free_slots(load: &Map<String, Value>, per: i64, speeds: &Speeds) -> Vec<(
     out
 }
 
-/// gen3 land/parts.py node_throughput: {node: keeper speed}, each node's median of its newest `window` part samples
-/// ({node, expect_s, wall_s, at}: expected wall at speed 1.0 over the wall the body took) no older than `max_age_s`; a
-/// node with fewer than `least` is left out. {} when `window` is 0.
 pub(crate) fn node_throughput(samples: &[Value], window: i64, least: i64, max_age_s: f64, now: f64) -> Speeds {
     let least = least.max(1) as usize;
     if window <= 0 || !now.is_finite() || !max_age_s.is_finite() {
@@ -123,8 +109,6 @@ pub(crate) fn node_throughput(samples: &[Value], window: i64, least: i64, max_ag
     out
 }
 
-/// gen3 land/keeper.py parts_for: how many parts one need group splits into. Under `parts_by_work` the fewest whose work,
-/// run `parallel_asked` at once, fills no more than one longest module's wall a part, at most `parts`; else `parts`.
 pub fn parts_for(mods: &[String], walls: &Walls, conf: &Conf) -> i64 {
     let most = conf.parts.max(1);
     if !conf.parts_by_work || mods.is_empty() {
@@ -140,7 +124,6 @@ pub fn parts_for(mods: &[String], walls: &Walls, conf: &Conf) -> i64 {
     ((work / (slots * longest)).ceil() as i64).clamp(1, most)
 }
 
-/// A pass's recorded read of the free slots (gen3 land/keeper.py part_slots' snapshot).
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Fabric {
     pub fast: Vec<String>,
@@ -153,9 +136,6 @@ pub struct Fabric {
     pub quiet_slots: Option<Vec<(String, f64)>>,
 }
 
-/// gen3 land/keeper.py part_slots: the free slots a pass sizes its parts for from one `fab capacity --json` reading
-/// (`load`: {node: {core_speed, free_cores, timing_quiet}}). None when the tier speed and quiet parts are both off, or the
-/// nodes are one tier and no node says whether it is quiet: the parts are then sized equal.
 pub fn part_slots(conf: &Conf, load: &Map<String, Value>, speeds: &Speeds) -> Option<Fabric> {
     let least = conf.part_min_core_speed;
     if least == 0.0 && !conf.quiet_part {
@@ -199,9 +179,6 @@ pub fn part_slots(conf: &Conf, load: &Map<String, Value>, speeds: &Speeds) -> Op
     (!fabric.slots.is_empty() || fabric.quiet_slots.is_some()).then_some(fabric)
 }
 
-/// gen3 land/keeper.py tier_slots: the slot each part of each share ([(modules, parts)]) is sized for: the fastest free
-/// slots first, each to the share whose work has the least speed yet; a part past the free slots takes the slowest slot's
-/// speed and no node. [None] a share when `fabric` names no slots.
 pub fn tier_slots(shares: &[(&[String], i64)], walls: &Walls, fabric: Option<&Fabric>) -> Vec<Option<Vec<Slot>>> {
     let Some(fabric) = fabric.filter(|f| !f.slots.is_empty()) else {
         return vec![None; shares.len()];
@@ -239,8 +216,6 @@ pub fn tier_slots(shares: &[(&[String], i64)], walls: &Walls, fabric: Option<&Fa
         .collect()
 }
 
-/// gen3 land/keeper.py tier_exclusion: the nodes a part sized for `slot` asks not to run on, the other tier's; none for a
-/// part sized for no node. A preference fabd lets go of past node.pin_patience_s, never host evidence.
 pub fn tier_exclusion(fabric: Option<&Fabric>, slot: Option<&Slot>) -> Vec<String> {
     match (fabric, slot) {
         (Some(f), Some((Some(node), _))) => {

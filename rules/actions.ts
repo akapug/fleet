@@ -1,5 +1,3 @@
-// fleetd/hooks/rungs/actions.py as a hosted rule: a GitHub Actions run or workflow file needs the owner's word.
-//
 // Ported by hand, line for line, in the rung's own order of reads: the override list, then the forge CLIs' commands of the
 // call, then the commands' redirects and `tee` targets. Two reads are the world's and are facts: `registry.project` is
 // `registry.project_for_cwd(c.cwd)` (the registry's longest-prefix law), asked only where `_admitted_run` asks it, and the

@@ -1,45 +1,35 @@
-//! The calm-node gate land gates and quiet asks pass (gen3 fleet-rebuild aa1a191ba5 + b23289e144 + 8e73e57bd3; 12-09
-//! 02:56Z: both fast nodes carried 2-core bookings and ordinary work, the land driver logged 546 CORE_BLOCKED lines, and
-//! gates started on busy nodes came back red and went green alone). What was the gate floor's file: the fab placement
-//! rebuild (wave 2 C+D, 12-14) moved land work's first call on cores to the land reserve (crate::reserves) and deleted
-//! the floor, the p0 hold and its preempt; the calm gate stays.
+//! The calm-node gate land gates and quiet asks pass.
 //!
-//! `placement.gate_max_runq_per_core` (default 0.7, null off): a land gate (land work that declares its wall or names a
-//! core-speed floor, as every gen5 gate, pre-gate and regeneration does: scripts/land's --wall-min since wave 3; a rung or
-//! keeper with neither of its own is not one) never starts on a
-//! node whose measured busy cores per thread are past this, and waits for one as a core-blocked ask, at most
-//! `placement.timing_patience_s` (300), then places as any job does with a note that says so. 12-08 17:00Z to 12-09
-//! 03:00Z, of the gate-sized push proofs (grant 8 or more) the 9 started at 0.7 or more per thread failed 7 times, the 169
-//! under it 46 times (26-28 % in every band under 0.7).
-//!
-//! `placement.gate_calm_hold` (default true): while a land gate waits for a calm node, the node it could start on soonest
-//! takes no new ordinary start until it reads within the bar, for at most that patience. Gen3 did this for p0 gates
-//! (`placement.p0_gate_outranks`, gatefloor.hold_target: "so its load can fall"); wave 2 D (12-14) replaced that hold by the
-//! land reserve, which gives a gate back cores, while this bar judges the whole node. 12-16 09:46Z: four finished changes
-//! waited behind one gate while every fast node read 0.94 to 0.98, refilled with tests as fast as they ended. Now any land
-//! gate, as tickets are normal; one node, the oldest gate's; land, p0 and strictly pinned work still start there.
-//!
-//! `placement.gate_io_pressure_max_pct` (default 5, the shared bar): a p0 land gate reads I/O stall (full avg60, the scope
-//! `placement.stall_psi_scope` names) against this bar instead of `placement.admit_io_pressure_max_pct`, which every
-//! other job and every memory reading keep (gen3 5d103f7fe5 + 62a258e0c9 set one bar for all work). 12-10 02:00Z a p0 gate
-//! sat unplaced past 4 minutes while the two fast nodes read 5.5-8 % in fab's own slices and the next node 35-46 %. The
-//! default does not widen admission: a gate red from a timing assert under load costs a whole regate, and 12-10 00:10-03:48Z
-//! 14 of 19 failed gates were such flakes. Raise it only with a measured red rate for gates placed in the band it admits.
+//! `placement.gate_reclaim_lent` (default true) and `placement.gate_reclaim_max_cores` (default 16, 0 off): the
+//! node kept for the oldest waiting land gate also takes back, in each grant round, the cores ordinary work running
+//! there uses past its claim, so the gate can start while that work runs on (`JobEngine::gate_reclaim_round`). It
+//! meets two needs: the use past this bar, and the cores the gate's free-core count found it short there by the
+//! reading (its claim wait; that short keeps the node from new ordinary starts too). First what a job uses past its
+//! grant (`job.cpu_burst` lets an ordinary scope run on idle cores by its weight alone, with no CPUQuota): its
+//! scope is held to its grant x job.cpu_quota_percent_per_core (never under 100 %). Then its grant shrinks toward
+//! its claim (its own least, job.grant_release_floor_cores) and its scope is held there. At most this many cores a
+//! round; never a stop, a requeue, a job under its claim, land, p0 or quiet work; no ordinary grant grows on the
+//! kept node meanwhile. A held job keeps its cap for the rest of its attempt at whatever grant the grant round
+//! gives it, and the round grows it back once the gate has gone; a hold its node does not confirm is an error and
+//! takes nothing. Each hold is recorded on the job (`RECLAIM_KEY`, naming the gate) and on the gate
+//! (`RECLAIMED_FOR_KEY`); fabd's log says each one (`gate reclaim: HOLD`).
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeMap;
 
-/// gen3 fabd/defaults.json `placement.gate_max_runq_per_core` (null turns it off).
 pub const DEFAULT_GATE_MAX_RUNQ_PER_CORE: Option<f64> = Some(0.7);
-/// gen3 fabd/defaults.json `placement.timing_patience_s`: how long a land gate waits for a calm node.
+/// `placement.gate_reclaim_max_cores`: the most cores of use one grant round takes back on the node kept for a gate. A
+/// 16:24 gate's least on a 32-thread node at 0.98 needs 9 to read 0.7; one round's reach is one gate's least.
+pub const DEFAULT_GATE_RECLAIM_MAX_CORES: u32 = 16;
+/// The job field naming the gate a hold served (`JobEngine::gate_reclaim_round`): the attempt, the gate, the node, the cores
+/// it is held to and what that took back of its use.
+pub const RECLAIM_KEY: &str = "gate_reclaim";
+/// The gate's own record of what was taken back for it: the newest holds, at most `RECLAIMED_FOR_MAX`.
+pub const RECLAIMED_FOR_KEY: &str = "gate_reclaimed_for";
+pub const RECLAIMED_FOR_MAX: usize = 16;
 pub const DEFAULT_TIMING_PATIENCE_S: u64 = 300;
-/// `placement.gate_io_pressure_max_pct`: a p0 land gate's I/O stall bar (full avg60 %), by default the shared 5. From gen3
-/// fabd's own records 12-07 to 12-10 (attempt readings and job results): the two core-speed 0.5+ nodes read p90 6.0 % and
-/// p95 8.9 % while 1,202 p0 land-gate attempts ran, so 10 would admit 96 % of their readings; but the gates' red rate by the
-/// placed node's reading was 37 % at 0-1 % (947 gates), 37 % at 1-3 (132) and 38 % at 3-5 (95), and only 4 gates were
-/// placed past 5. Nothing measures whether a gate placed at 5-10 % reds more, so the default admits no more than ordinary
-/// work does; the key lets a measured window try a higher bar with one `config.set`.
+/// `placement.gate_io_pressure_max_pct`: a p0 land gate's I/O stall bar (full avg60 %), by default the shared 5.
 pub const DEFAULT_GATE_IO_PRESSURE_MAX_PCT: f64 = 5.0;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -51,6 +41,8 @@ pub struct GateCalmConfig {
     pub timing_patience_s: u64,
     pub gate_io_pressure_max_pct: f64,
     pub gate_calm_hold: bool,
+    pub gate_reclaim_lent: bool,
+    pub gate_reclaim_max_cores: u32,
 }
 
 impl GateCalmConfig {
@@ -67,13 +59,12 @@ impl Default for GateCalmConfig {
             timing_patience_s: DEFAULT_TIMING_PATIENCE_S,
             gate_io_pressure_max_pct: DEFAULT_GATE_IO_PRESSURE_MAX_PCT,
             gate_calm_hold: true,
+            gate_reclaim_lent: true,
+            gate_reclaim_max_cores: DEFAULT_GATE_RECLAIM_MAX_CORES,
         }
     }
 }
 
-/// Apply one `placement.p0_is_gate_class`, `placement.gate_max_runq_per_core`,
-/// `placement.timing_patience_s` or `placement.gate_io_pressure_max_pct` (gen3 gatefloor.validate); `Ok(true)` when
-/// handled. A bad value refuses.
 pub fn apply_policy_entry(cfg: &mut GateCalmConfig, k: &str, v: &Value) -> Result<bool, String> {
     match k {
         "placement.p0_is_gate_class" => {
@@ -94,6 +85,13 @@ pub fn apply_policy_entry(cfg: &mut GateCalmConfig, k: &str, v: &Value) -> Resul
         CALM_HOLD_KEY => {
             cfg.gate_calm_hold = v.as_bool().ok_or_else(|| format!("policy.{k} must be true or false"))?;
         }
+        RECLAIM_LENT_KEY => {
+            cfg.gate_reclaim_lent = v.as_bool().ok_or_else(|| format!("policy.{k} must be true or false"))?;
+        }
+        RECLAIM_MAX_KEY => {
+            cfg.gate_reclaim_max_cores = v.as_u64().and_then(|n| u32::try_from(n).ok())
+                .ok_or_else(|| format!("policy.{k} must be a whole number of cores >= 0"))?;
+        }
         _ => return Ok(false),
     }
     Ok(true)
@@ -101,10 +99,23 @@ pub fn apply_policy_entry(cfg: &mut GateCalmConfig, k: &str, v: &Value) -> Resul
 
 /// Whether the node a waiting land gate could start on soonest takes no new ordinary start until it reads calm.
 pub const CALM_HOLD_KEY: &str = "placement.gate_calm_hold";
+/// Whether the node kept for a waiting land gate also takes back what ordinary work there uses past its claim.
+pub const RECLAIM_LENT_KEY: &str = "placement.gate_reclaim_lent";
+/// The most cores of use one grant round takes back on that node.
+pub const RECLAIM_MAX_KEY: &str = "placement.gate_reclaim_max_cores";
+
+/// Why a hold took back cores, as the held job's grant move and the fabd log say it.
+pub fn reclaim_words(host: &str, gate: &str, read: f64, bound: f64, used: f64, cores: u32) -> String {
+    format!("{host} reads {read:.2} busy cores per thread, past {bound} for land gate {gate}: held to {cores} cores, using {used:.2} ({RECLAIM_LENT_KEY})")
+}
 
 /// The refusal of ordinary work on the node kept for a waiting land gate.
 pub fn calm_hold_refusal(host: &str, gate: &str, waited_s: u64, per_thread: f64, bound: f64, patience_s: u64) -> String {
     format!("{host} runs {per_thread:.2} busy cores per thread and is let calm to {bound} for land gate {gate}, waiting {waited_s} s of at most {patience_s} ({CALM_HOLD_KEY})")
+}
+/// The same refusal on a node that reads calm and lacks cores for the gate.
+pub fn cores_hold_refusal(host: &str, gate: &str, waited_s: u64, lacks: u32, least: u32, patience_s: u64) -> String {
+    format!("{host} is {lacks} cores short of the {least} land gate {gate} needs and keeps what it frees for it, waiting {waited_s} s of at most {patience_s} ({CALM_HOLD_KEY})")
 }
 
 /// The hello feature of a fabd that takes a submit's `placement.quiet` (`fab test --quiet-node`) and records the calm
@@ -118,12 +129,6 @@ pub fn asks_quiet(extra: &BTreeMap<String, Value>) -> bool {
     extra.get("placement_quiet").or_else(|| extra.get("placement").and_then(|p| p.get("quiet"))).and_then(Value::as_bool).unwrap_or(false)
 }
 
-/// The calm gate's outcome on the node a placement chose (gen3 34a4e3b27d `--quiet-node`; gen5's gate is
-/// `placement.gate_max_runq_per_core` for `placement.timing_patience_s`, beside the I/O stall bar every admission holds).
-/// `applied`: the gate judged a fresh sample of the chosen node within its bound, and that reading carried the node's I/O
-/// stall (a node read with no I/O figure proves no calm disk). `lapsed`: the job waited past its
-/// patience and placed as any job does. `unmeasured`: the chosen node had no fresh sample, or the placement did not pass
-/// the gate (a pin, the local fallback); a missing reading is never `applied`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct CalmResult {
     pub outcome: &'static str,
@@ -181,7 +186,7 @@ impl CalmResult {
 
 /// Whether a key is one `apply_policy_entry` reads, so a live `config.set` of it reaches placement (and is judged there).
 pub(crate) fn live_key(k: &str) -> bool {
-    matches!(k, "placement.p0_is_gate_class" | "placement.gate_max_runq_per_core" | "placement.timing_patience_s" | "placement.gate_io_pressure_max_pct" | CALM_HOLD_KEY)
+    matches!(k, "placement.p0_is_gate_class" | "placement.gate_max_runq_per_core" | "placement.timing_patience_s" | "placement.gate_io_pressure_max_pct" | CALM_HOLD_KEY | RECLAIM_LENT_KEY | RECLAIM_MAX_KEY)
 }
 
 /// The configured gate with any live `config.set` override of a key it reads laid over it.

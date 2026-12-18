@@ -1,9 +1,7 @@
 //! `fleetd tick fabd_node state ...`: fabd's state root moves, exports and imports, each with its proof.
 //!
-//! fabd's state root is `<fabd_node.root>/state` (fabd_node.rs `serve_argv` renders it into the unit's --state-root), and
-//! fabd_node.root ships as `{global}/fabd`: the 12-08 rule that every datastore lives under the fleet home, so a reboot or
-//! a hub move carries it with ~/.fleet. A site whose root still sits elsewhere (the hub: ~/fabd-rb until 12-12) moves it
-//! once with `state move`; a hub move carries it with `state export` on the old hub and `state import` on the new one.
+//! A site whose root still sits elsewhere moves it once with `state move`; a hub move carries it with `state
+//! export` on the old hub and `state import` on the new one.
 //!
 //! Every verb that touches the store refuses unless fabd is quiesced: no job DISPATCHED, RUNNING or CANCEL_REQUESTED and
 //! every node held (`fab maint`), read from the store itself. It holds `<root>/.follow.lock`, so no fabd-node pass restarts
@@ -12,13 +10,13 @@
 //!
 //!   state plan   --fleet-home H                    the root, the unit's --state-root, the last move, quiesced or not
 //!   state move   --fleet-home H [--to DIR] [--apply]  rename the configured root to DIR (default the shipped root) and
-//!                                                   leave a link at the old path; fabd starts again on the same unit
+//!   leave a link at the old path; fabd starts again on the same unit
 //!   state back   --fleet-home H [--apply]          the move's down path: remove the link, rename the tree back
 //!   state export --fleet-home H --to DIR [--restart]  VACUUM INTO of every sqlite store, a tar of the rest and
-//!                                                   manifest.json (counts and sha256); fabd stays stopped unless --restart
+//!   manifest.json (counts and sha256); fabd stays stopped unless --restart
 //!   state import --fleet-home H --from DIR [--start]  verify the manifest, restore into the configured root (never over
-//!                                                   one), prove the counts and that every node is still held; --start
-//!                                                   starts fabd, fail-closed behind those holds
+//!   one), prove the counts and that every node is still held; --start
+//!   starts fabd, fail-closed behind those holds
 //!
 //! Each act appends one row to `<global>/store-moves.jsonl`, the ledger scripts/store-home-move kept for this store.
 
@@ -73,7 +71,7 @@ fn site(home: &Path) -> Result<Site, String> {
     Ok(Site { conf, home: home.to_path_buf(), root, unit })
 }
 
-fn db_of(root: &Path) -> PathBuf { root.join("state").join(crate::sqlite_store::GEN3_DB_FILE_NAME) }
+fn db_of(root: &Path) -> PathBuf { root.join("state").join(crate::sqlite_store::FABD_DB_FILE_NAME) }
 fn shown(p: &Path) -> String { p.display().to_string() }
 fn exists_any(p: &Path) -> bool { fs::symlink_metadata(p).is_ok() }
 fn sq(e: rusqlite::Error) -> String { e.to_string() }

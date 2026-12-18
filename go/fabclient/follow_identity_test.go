@@ -8,9 +8,6 @@ import (
 	"testing"
 )
 
-// Gen3 7c09ef2105 + e79717c742: a follow of one job takes only that job's record as its answer.
-// Another job's or a nameless job.wait reply ends FollowSeeingVia, Follow, and Tail with UNKNOWN
-// (*Unreachable: exit 94 or FABD_EXIT_UNKNOWN) naming both ids, never that record's state or exit code.
 func TestFollowTakesOnlyItsOwnJobsRecord(t *testing.T) {
 	const asked = "job_cb6c7302932e30ac0c830fbd"
 	const other = "job_6453c5136452300ed59f1bcd"

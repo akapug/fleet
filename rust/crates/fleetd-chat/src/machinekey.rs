@@ -1,16 +1,3 @@
-//! The resident's one machine key, kept as gen3 keeps it (fleetd/machinekey.py at a8e73dcfbc): `<root>/agreement-key`, an
-//! unencrypted OpenSSH ed25519 private key (0600) beside its `.pub` line, minted on first use; and the ledger
-//! `<root>/machine-keys.json`, `{"keys": [{public_key, pk_hex, fingerprint, name, state, at}]}` under
-//! `.machinekey.lock`. One key a machine: every agreement record, receipt page and bot row the resident signs is
-//! signed with it, and fabd trusts its public half under `name` (`resident-<12 hex>`).
-//!
-//! The same files, read and written the same way, so a gen3 resident and this one hold one key on one estate: a key
-//! gen3 minted signs here, and one minted here reads in gen3 (`_seed`'s checks: magic, cipher none, one key,
-//! ssh-ed25519, a 64-byte private half whose public matches). gen3 mints with `ssh-keygen -t ed25519`; this writes the
-//! same `openssh-key-v1` file itself, so the resident runs no child to mint.
-//!
-//! gen3's `meld.signer` (`describe`) mints the key when there is none: a fresh home answers its signer, never an
-//! empty list (staging job_92a7b3c2: gen5 read a ledger nobody had written and answered no public key).
 
 use crate::agreement::{
     decode_b64_strict, encode_b64, fingerprint_for_pk, openssh_ed25519_blob, openssh_public_key_for_pk, read_ssh_str, signer_name_for_pk,
@@ -39,13 +26,9 @@ pub const REVOKED: &str = "revoked";
 const MAGIC: &[u8] = b"openssh-key-v1\0";
 const COMMENT: &str = "fleetd-resident";
 
-/// gen3 `_LOCK`: a mint and a rotation's swap never interleave in this process (the flock serializes the ledger
-/// across processes).
 static MINT: Mutex<()> = Mutex::new(());
-/// gen3 `_FAILURES`: signatures that could not be made, shown by `meld.signer`.
 static FAILURES: AtomicU64 = AtomicU64::new(0);
 
-/// gen3 `note_failure`.
 pub fn note_failure() {
     FAILURES.fetch_add(1, Ordering::Relaxed);
 }
@@ -54,7 +37,6 @@ fn bad(text: impl Into<String>) -> ChatError {
     ChatError::BadKey(text.into())
 }
 
-/// The `openssh-key-v1` file ssh-keygen writes for an unencrypted ed25519 key (PROTOCOL.key): what gen3 `_seed` reads.
 fn private_file(seed: &[u8; 32], public: &[u8; 32]) -> Result<String> {
     let check = crypto::random_bytes::<4>().map_err(|e| bad(format!("the machine key was not minted: {e}")))?;
     let mut section = Vec::with_capacity(160);
@@ -85,8 +67,6 @@ fn private_file(seed: &[u8; 32], public: &[u8; 32]) -> Result<String> {
     Ok(out)
 }
 
-/// gen3 `_seed`: the seed of `<root>/agreement-key`, None when there is no key yet, BadKey when the file is not one
-/// unencrypted ed25519 key.
 pub fn seed(root: &Path) -> Result<Option<[u8; 32]>> {
     seed_from_path(&root.join(KEY_FILE))
 }
@@ -129,7 +109,6 @@ pub(crate) fn seed_from_path(path: &Path) -> Result<Option<[u8; 32]>> {
     Ok(Some(seed))
 }
 
-/// gen3 `key_path`: the resident's seed, minted once on first use and recorded current in the ledger.
 pub fn ensure(root: &Path) -> Result<[u8; 32]> {
     let _held = MINT.lock().unwrap_or_else(|e| e.into_inner());
     ensure_held(root)
@@ -164,7 +143,6 @@ fn lock(root: &Path) -> Result<LockGuard> {
         .map_err(ChatError::Io)
 }
 
-/// gen3 `_ledger`: the ledger's keys, none when there is no ledger, BadKey when it is not one.
 pub fn ledger(root: &Path) -> Result<Vec<Map<String, Value>>> {
     let bytes = match read_regular(&root.join(LEDGER_FILE)) {
         Ok(bytes) => bytes,
@@ -184,7 +162,6 @@ pub fn ledger(root: &Path) -> Result<Vec<Map<String, Value>>> {
         .collect()
 }
 
-/// gen3 `states`: {raw public hex: current|retired|revoked} for every key this resident has held.
 pub fn states(root: &Path) -> Result<BTreeMap<String, String>> {
     Ok(ledger(root)?
         .into_iter()
@@ -192,8 +169,6 @@ pub fn states(root: &Path) -> Result<BTreeMap<String, String>> {
         .collect())
 }
 
-/// gen3 `_record`: put `public` in the ledger at `state` (`only_if_absent`: leave a listed key as it is), under the
-/// ledger's lock, written whole and sorted as gen3's `_write_ledger` writes it.
 pub fn record(root: &Path, public: &[u8; 32], state: &str, only_if_absent: bool) -> Result<()> {
     let _lock = lock(root)?;
     let mut keys = ledger(root)?;
@@ -216,8 +191,6 @@ pub fn record(root: &Path, public: &[u8; 32], state: &str, only_if_absent: bool)
         .map_err(|e| bad(format!("{LEDGER_FILE} was not written: {e:?}")))
 }
 
-/// gen3 `describe`: the current key's public line, fingerprint and fabd name, every key the resident has held, and the
-/// signatures that failed. Mints the key when there is none, as gen3's `public_key(root)` does.
 pub fn describe(root: &Path) -> Result<Value> {
     let public = crypto::ed25519_public_key(&ensure(root)?);
     let keys: Vec<Value> = ledger(root)?
@@ -231,8 +204,6 @@ pub fn describe(root: &Path) -> Result<Value> {
               "keys": keys, "sign_failures": FAILURES.load(Ordering::Relaxed)}))
 }
 
-/// gen3 `rotate`: a new current key. The old private half is destroyed, so nothing signs with it again; its public line
-/// is kept aside as `agreement-key.<hex12>.retired.pub` and listed retired (or revoked), so what it signed stays checkable.
 pub fn rotate(root: &Path, revoke: bool) -> Result<Value> {
     let _held = MINT.lock().unwrap_or_else(|e| e.into_inner());
     let old = crypto::ed25519_public_key(&ensure_held(root)?);
@@ -240,7 +211,6 @@ pub fn rotate(root: &Path, revoke: bool) -> Result<Value> {
     let name = signer_name_for_pk(&old);
     let aside = root.join(format!("{KEY_FILE}.{}.retired.pub", &name["resident-".len()..]));
     fs::rename(root.join(format!("{KEY_FILE}.pub")), &aside)?;
-    // The one delete here: a retired private half kept on disk would sign new rows, backdated, that verify (gen3).
     fs::remove_file(root.join(KEY_FILE))?;
     record(root, &old, state, false)?;
     let new = crypto::ed25519_public_key(&ensure_held(root)?);

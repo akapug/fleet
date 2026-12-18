@@ -1,8 +1,3 @@
-//! `fleet q stack`: the six layers work rests on, bottom up, each item against its bar, and the lowest broken layer below
-//! the work (gen3 fleetd/bones/stack.py `verdict`, `lines`, `read_age`, `reread_hint` and the `stack` projection's
-//! query). The hub layer is the stack look's held reading (look.rs, hub.rs); the layers above it are the layers look's
-//! (layers.rs), each read from the source the front binds. A layer whose source is not bound, did not read or is old says
-//! so item by item, UNKNOWN with why, never a page that reads complete: unmeasured is never ok.
 
 use super::look::{Held, Hub};
 use super::{layer_state, layers, lowest_phrase, LayerRow, LayerState, StackItem, LAYERS};
@@ -40,16 +35,13 @@ pub fn verdict(hub: &Hub, now: f64) -> (Vec<LayerRow>, Option<usize>) {
 
 fn age_str(row: &LayerRow, now: f64) -> Option<String> { row.read_at.map(|at| ago_words(now - at as f64)) }
 
-/// gen3 `read_age`: ` [read 3m ago]` for a layer a look read, else nothing.
 fn read_age(row: &LayerRow, now: f64) -> String { age_str(row, now).map_or_else(String::new, |a| format!(" [read {a} ago]")) }
 
-/// gen3 `reread_hint` (owner 12-01): an unmeasured item prints its age and the command that reads it again.
 fn reread_hint(row: &LayerRow, item: &StackItem, now: f64) -> String {
     if item.state != LayerState::Unmeasured { return String::new(); }
     format!("; {}re-read with `fleet q` before acting", age_str(row, now).map_or_else(String::new, |a| format!("read {a} ago; ")))
 }
 
-/// The page `fleet q stack` answers (gen3 `lines`): the lowest broken layer first, then each layer and its items.
 pub fn lines(rows: &[LayerRow], lowest: Option<&LayerRow>, now: f64) -> Vec<String> {
     let mut out = vec![lowest_phrase(lowest, Some(now)).unwrap_or_else(|| "lowest broken: none below the work (unmeasured items are listed, never read as ok)".into())];
     for (n, row) in rows.iter().enumerate() {
@@ -77,7 +69,6 @@ impl Body for View {
         let andon = hub.andon.clone();
         drop(hub);
         if let Some(andon) = andon {
-            // gen3 stack.py `query` ends with `andon.lines(now)`: the hook stop's own line, UNKNOWN until a look measures.
             out.extend(hold(&andon).lines(now));
         }
         Some(out)

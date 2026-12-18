@@ -1,13 +1,3 @@
-//! Gen3's causal append chain (fleetd/ledgerfile.py, FLCHAIN2): beside a ledger, `FLCHAIN2` and then one 96-byte record
-//! per append, `<4Q32s32s`: the ledger's device and inode, the segment's start and end, the previous seal, and
-//! H(previous seal + segment). The first seal's previous is H("FLCHAIN2"). Ledger bytes and seal advance under the same
-//! lock, so a reader can prove every byte of the record was appended, never rewritten.
-//!
-//! The privacy and identity rules are gen3's `_chain_fd`, `_private` and `_seal`: the ledger must be a regular file
-//! this user owns, and the chain a private one (one name, this user, no group or other bits); a chain that fails
-//! either reads as "not a private readable regular file", never as absent. The seal remembers the chain's (dev, ino)
-//! so an append refuses a chain file that was replaced (`_seal`'s chain_key). Verification ends by re-stating both
-//! files, as `_verify_once` does, so a change during the hash is "changed during causal verification".
 
 use super::{fadvise_dontneed_range, open_no_follow, wait_lock, LockGuard, COLD_FADVISE_BYTES};
 use crate::{
@@ -21,15 +11,6 @@ use std::os::unix::fs::{FileExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-// TEST-ONLY seam: a hook run between the entry stat and the restat, so the TOCTOU window gen3 `f3ce351c88` closes
-// can be driven deterministically. Without it, no test can prove the restat is CALLED — only that its comparison
-// discriminates — and a cure whose call site no test reaches is the vacuous-test class this fleet keeps finding.
-//
-// The seam is PER TEST (task/13894): thread-local, so a hook belongs to the thread that set it and no other
-// thread's `append_bytes` can take it. The earlier process-global `Mutex` + serialising guard (bae45a84a8) only
-// serialised the two seam tests against EACH OTHER; every other `append_bytes` call in the suite still ran
-// whatever hook was set, and a second seam test overwrote the first's hook mid-flight. A lock that hides the
-// race is not a cure. The hook is handed to `append_bytes` at the call site instead of read from a global.
 #[cfg(test)]
 thread_local! {
     static BETWEEN_CHECKS: std::cell::Cell<Option<fn(&Path)>> = const { std::cell::Cell::new(None) };
@@ -79,11 +60,6 @@ impl Seal {
 }
 
 /// Whether the ledger is the SAME FILE at the SAME SIZE as it was on entry — the restat's operand comparison.
-///
-/// gen3 `f3ce351c88` (ledgerfile.py `sealed`): the identity captured on entry is compared against a FRESH stat taken
-/// after the chain work, so a writer that swapped or truncated the ledger during that window is caught. Split out so
-/// the comparison has a tooth of its own: this function must answer FALSE for two different files and for one file
-/// that changed size, and TRUE only for the same file unchanged.
 fn unchanged_since(entry: &Metadata, after: &Metadata) -> bool {
     identity(entry) == identity(after)
 }
@@ -116,7 +92,6 @@ fn owned_regular(meta: &Metadata) -> bool {
     meta.is_file() && meta.nlink() == 1 && meta.uid() == euid()
 }
 
-/// gen3 `_private` for the chain: a regular file, one name, this user, no group or other permission bits.
 fn private_chain(meta: &Metadata) -> bool {
     owned_regular(meta) && meta.mode() & 0o077 == 0
 }
@@ -131,7 +106,6 @@ pub fn chain_path(path: &Path) -> PathBuf {
     sidecar(path, ".chain")
 }
 
-/// Take Gen3's `<ledger>.lock`, on an owned regular file with one name. Callers make the parent and choose the wait.
 pub fn lock(path: &Path, deadline: Instant, poll: Duration) -> io::Result<LockGuard> {
     fn open(path: &Path) -> io::Result<File> {
         let file = open_no_follow(
@@ -164,8 +138,6 @@ fn pack(
     out
 }
 
-/// Streaming prefix verifier + tail collector for checkpointed cold opens (gen3 `ledgerfile.PrefixTap`).
-///
 /// While [`verify_tap_bounded`] streams the ledger in 64 KiB chunks, bytes `< offset` feed `prefix_hasher`
 /// directly in L1 cache (never buffered on the heap) and only bytes `>= offset` append into `tail`.
 /// When `(dev, ino)` does not match `(expected_dev, expected_ino)` or `offset > size`, `matched_identity`
@@ -233,12 +205,7 @@ impl Sink<'_> {
     }
 }
 
-/// H(previous + ledger[start..end]), streamed in [`READ_CHUNK`] pieces through [`Sha256Running`]
-/// (zero whole-segment allocation). `sink` consumes the raw bytes in order so a cold open can serve
-/// either the whole file (`verify_collect`) or a streaming prefix proof + tail (`verify_tap_bounded`,
-/// gen3 2f130bd5725e's PrefixTap shape) without reading the ledger a second time. When `evict` is
-/// `Some((file_size, advised_to))` and `file_size >= COLD_FADVISE_BYTES`, verified page-cache pages
-/// are evicted every [`ADVISE_STRIDE`].
+/// H(previous + ledger[start..end]), streamed in [`READ_CHUNK`] pieces through [`Sha256Running`] (zero whole-segment allocation).
 fn segment(
     ledger: &File,
     start: u64,
@@ -273,8 +240,7 @@ fn segment(
     Ok(hasher.finalize_bytes())
 }
 
-/// The chain at `chain_path`, opened without following a link, or None when there is none. A chain that exists but is
-/// a link, another file kind, or not private is gen3's "append chain is not a private readable regular file".
+/// The chain at `chain_path`, opened without following a link, or None when there is none.
 fn open_chain(chain_path: &Path) -> Result<Option<(File, std::fs::Metadata)>, String> {
     let file = match open_no_follow(chain_path, OpenOptions::new().read(true), true) {
         Ok(file) => file,
@@ -292,16 +258,11 @@ fn open_chain(chain_path: &Path) -> Result<Option<(File, std::fs::Metadata)>, St
     Ok(Some((file, meta)))
 }
 
-/// Cold verification (gen3 `_verify_once`): every sealed segment rehashed. A missing chain, or one torn before its
-/// first root, is observed cold and owes its root; a chain naming another file, discontinuous or mismatched refuses.
 pub fn verify(ledger: &File, ledger_path: &Path, chain_path: &Path) -> Result<Seal, String> {
     verify_inner(ledger, ledger_path, chain_path, Sink::None, None)
 }
 
-/// `verify` that also hands back every ledger byte it hashed, in order: the file is covered end to end exactly once
-/// (the chain's records are checked contiguous from 0 and the unsealed suffix is hashed too), and the closing
-/// compares prove nothing moved while they were read, so the collected bytes ARE the verified file. A fold that
-/// would otherwise read the same bytes a second time takes them from here (gen3 2f130bd5725e).
+/// `verify` that also hands back every ledger byte it hashed, in order: the file is covered end to end exactly once (the chain's records are checked contiguous from 0 and the unsealed suffix is hashed too), and the closing compares prove nothing moved while they were read, so the collected bytes ARE the verified file.
 pub fn verify_collect(
     ledger: &File,
     ledger_path: &Path,
@@ -348,7 +309,6 @@ fn verify_inner(
     max_bytes: Option<usize>,
 ) -> Result<Seal, String> {
     let meta = ledger.metadata().map_err(|e| format!("ledger stat: {e}"))?;
-    // gen3 `_verify_once`: the ledger is an owned regular file with one name.
     if !owned_regular(&meta) {
         return Err("ledger is not an owned private regular file".into());
     }
@@ -416,7 +376,6 @@ fn verify_inner(
     if size >= COLD_FADVISE_BYTES && size > advised_to {
         fadvise_dontneed_range(ledger, advised_to, size - advised_to);
     }
-    // gen3 `_verify_once`'s closing compares: nothing moved while the segments hashed.
     if identity(&ledger.metadata().map_err(|e| format!("ledger stat: {e}"))?) != ledger_stamp
         || fs::symlink_metadata(ledger_path)
             .map(|m| identity(&m))
@@ -442,12 +401,6 @@ fn verify_inner(
     })
 }
 
-/// gen3 `ledgerfile.sealed`, the hot append-protocol witness for a reader that already proved the ledger cold: the chain
-/// records written since `seal` must continue it (this ledger's identity, each segment starting where the last ended,
-/// each carrying the previous seal) and each must hash the bytes it names. Ok(true) when they carry the seal to `size`,
-/// every byte past the proven prefix sealed by the protocol, so the prefix was appended to and never rewritten; Ok(false)
-/// when they do not (no chain, a replaced chain, a record owed at open, an unsealed suffix), and the reader proves the
-/// ledger cold again. Each record's segment is hashed: the work is the change, never the prefix.
 pub fn extend(seal: &mut Seal, ledger: &File, chain_path: &Path, size: u64) -> Result<bool, String> {
     let ledger_meta = ledger.metadata().map_err(|e| format!("ledger stat: {e}"))?;
     let ledger_stamp = identity(&ledger_meta);
@@ -530,7 +483,6 @@ pub fn append(
         Ok(file) => file,
         Err(e) => return Err(format!("append chain open: {e}")),
     };
-    // gen3 `_seal`: the chain must still be the private file verification saw, never a replaced one.
     let meta = file
         .metadata()
         .map_err(|e| format!("append chain stat: {e}"))?;
@@ -672,11 +624,6 @@ fn ready(path: &Path, seal: &mut Option<Seal>, bytes: &[u8]) -> Result<(File, u6
     if state.ledger_stamp != identity(&meta) {
         return Err(AppendFault::Read("ledger changed before append".into()));
     }
-    // THE RESTAT (gen3 f3ce351c88, ledgerfile.py `sealed`): the identity read on entry is compared against a FRESH
-    // stat taken AFTER the chain work above. `extend`/`verify` read the sidecar and can take real time; a writer that
-    // swapped or truncated the ledger in that window would otherwise be sealed against, because the only check so
-    // far compared the entry stat to the stored stamp. gen3's cure: `seal_identity(os.stat(path, ...)) == current`,
-    // i.e. the operand is the identity captured at entry, restatted at the end.
     #[cfg(test)]
     {
         let hook = BETWEEN_CHECKS.with(|cell| cell.take());
@@ -684,10 +631,6 @@ fn ready(path: &Path, seal: &mut Option<Seal>, bytes: &[u8]) -> Result<(File, u6
             hook(path);
         }
     }
-    // BOTH HALVES of gen3 f3ce351c88's restat, as `chain_unchanged` does for the chain's own file:
-    //  - the OPEN DESCRIPTOR still describes the ledger we statted on entry (a truncate or grow in place), and
-    //  - the PATH still names that same file (a different file renamed onto the path — invisible to a descriptor
-    //    check, which is the half my first cure missed until Codex read it).
     match file.metadata() {
         Ok(after_checks)
             if unchanged_since(&meta, &after_checks)
@@ -703,10 +646,6 @@ mod tests {
     use std::path::{Path, PathBuf};
 
     /// THE CALL SITE, proven: a ledger truncated between the entry stat and the restat is REFUSED.
-    ///
-    /// This is the tooth the fix needs and gen3 never wrote. Without the `BETWEEN_CHECKS` seam no test can interleave
-    /// the window, and removing the restat call entirely left every other test green — the comparison was tested, the
-    /// call that uses it was not.
     #[test]
     fn a_ledger_truncated_during_the_seal_work_is_refused() {
         let dir = std::env::temp_dir().join(format!("chain-restat-call-{}", std::process::id()));
@@ -796,14 +735,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// RED tooth for task/13894: the seam must be PER TEST, not process-global. A plain append on another thread
-    /// while a seam test holds its hook must NOT run that hook: the hook belongs to the test that set it.
-    ///
-    /// On the process-global seam this fails: `append_bytes` on any thread takes whatever hook is set, and the
-    /// shrink hook fires on a ledger that is not the seam test's (its refusal names the wrong thing, and the
-    /// bystander's own append is corrupted by a stranger's hook). The serialising mutex bae45a84a8 added cannot
-    /// see this race at all — it only serialises the two seam tests against EACH OTHER, not every other
-    /// `append_bytes` call in the suite. A lock that hides the race is not a cure; the seam must be per test.
     #[test]
     fn the_seam_is_per_test_not_process_global() {
         let dir = std::env::temp_dir().join(format!("chain-seam-per-test-{}", std::process::id()));
@@ -837,10 +768,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// gen3 `f3ce351c88`: the restat compares the ENTRY identity against a FRESH one, so it must answer FALSE when the
-    /// thing it is comparing is not the same file, or the same file at a different size. This is the comparison the
-    /// cure's correctness rests on; the TOCTOU window it guards is a timing race that no test can drive without a seam
-    /// in `append_bytes`, and gen3 shipped this fix with no test at all.
     #[test]
     fn the_restat_operands_differ_for_a_different_file_and_for_a_changed_size() {
         let dir = std::env::temp_dir().join(format!("chain-restat-{}", std::process::id()));

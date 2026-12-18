@@ -1,7 +1,3 @@
-//! Duty 11 `cli.run` bridge for `fleet configs edit` and `fleet configs restore`
-//! (gen3 `fleetd/configsverb.py`, `rust/crates/fleetd-bin/src/cli_configs.rs`,
-//! and `fleetd/configwrite.py` over `fleetd_infra::fs::configwrite`).
-//!
 //! `edit` saves stdin over one classified estate config file under the config writer's
 //! exclusive flock and revision check, backing up the displaced bytes first.
 //! `restore` puts a backup made by this writer back over the file its `.orig` sidecar names,
@@ -24,7 +20,6 @@ pub(crate) const DEFAULTS: &str = r#"{"keys":{
     "owner_web.config_backups_dir": {"type":"text", "default":"~/.cache/fleet/config-backups"}
 }}"#;
 
-/// gen3 `fleetd/configsverb.py` `USAGE`.
 const USAGE: &str = concat!(
     "usage: fleet configs edit <path>   (new content on stdin)\n",
     "       fleet configs restore <backup-path>\n",
@@ -206,8 +201,6 @@ fn is_under_run_dir(root: &Path, path: &Path) -> bool {
     path.starts_with(root.join("run"))
 }
 
-/// Estate config classifier gate + `configwrite::read` (gen3 `ownerforms.config_read` +
-/// gen5's estate fence from `fleetd-console`).
 fn classify_and_read(
     state_root: &Path,
     front_state_root: Option<&Path>,
@@ -285,8 +278,6 @@ fn classify_and_read(
     })
 }
 
-/// gen3 `configwrite.py::backup_of`: verify `backup` belongs to `backups_dir` and names
-/// `expected_orig` in its `.orig` sidecar, then read its non-empty UTF-8 body safely.
 fn read_backup_content(
     backup: &Path,
     expected_orig: &Path,

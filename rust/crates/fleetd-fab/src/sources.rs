@@ -1,5 +1,4 @@
-//! Bare source store and content-addressed input blob store with ranged `.part`
-//! upload resume and LRU eviction. A blob's use time is its file's mtime, as in gen3; the index over them is in memory only.
+//! Bare source store and content-addressed input blob store with ranged `.part` upload resume and LRU eviction.
 
 use crate::{now_ms, ErrorCode, FabError};
 use fleetd_infra::crypto::{hex_encode, random_bytes, sha256_hex};
@@ -17,26 +16,15 @@ use std::time::Duration;
 const SOURCE_GIT_TIMEOUT: Duration = Duration::from_secs(60);
 const SOURCE_UNBUNDLE_TIMEOUT: Duration = Duration::from_secs(300);
 const SOURCE_GIT_MAX_BYTES: usize = 16 << 20;
-/// gen3 `source.compact_packs` (fabd/defaults.json): a store holding more packs than this is rolled up after an upload.
 pub const SOURCE_COMPACT_PACKS: usize = 32;
-/// gen3 `source.compact_timeout_s`.
 const SOURCE_COMPACT_TIMEOUT: Duration = Duration::from_secs(600);
 
-/// The packs a bare store holds (gen3 RepoStore.packs).
 fn pack_count(bare: &Path) -> usize {
     fs::read_dir(bare.join("objects").join("pack"))
         .map(|dir| dir.filter_map(Result::ok).filter(|e| e.file_name().to_string_lossy().ends_with(".pack")).count())
         .unwrap_or(0)
 }
 
-/// Rolls a bare store's packs up when it holds more than `max_packs` (gen3 fabd/sources.py RepoStore.compact).
-/// -> Some(packs after), or None when none was owed or another roll-up holds the store's fabd-compact.lock.
-///
-/// Every upload unbundles into a pack of its own and nothing else ever repacks a store, so the packs only grow. The gen5
-/// port dropped gen3's roll-up: 12-10 06:20 .. 12-11 00:50 the hub's busiest store took 1,567 packs, 84 GB of mostly the
-/// same objects, and the hub's root disk fell from 154 to 38 GB free; one roll-up by hand took it to one pack of 1.2 GB.
-/// `--geometric=2` merges the small packs into the big one and keeps every object (no -a, no prune), so a reader that
-/// found an object before still finds it, and a pack an upload writes meanwhile is not one it was asked to merge.
 pub fn compact_store(bare: &Path, git_exe: &str, max_packs: usize, timeout: Duration) -> Result<Option<usize>, FabError> {
     if pack_count(bare) <= max_packs {
         return Ok(None);
@@ -55,10 +43,6 @@ pub fn compact_store(bare: &Path, git_exe: &str, max_packs: usize, timeout: Dura
     Ok(Some(pack_count(bare)))
 }
 
-/// gen3 server._compact_later: the roll-up runs after the reply, off the uploader's wait.
-/// Remove the upload bundles a dead ingest left in `bare`. Call it only under the store's ingest lock: an ingest holds
-/// that lock from its bundle's write to its remove, so a bundle seen under it is no live writer's. A fabd killed between
-/// the two (12-11 hub: the 8G cap at 08:58Z, a restart at 10:20Z) left 42 of them, 2.3 GB, that nothing removed.
 fn sweep_dead_uploads(bare: &Path) {
     let Ok(rd) = fs::read_dir(bare) else { return };
     for e in rd.flatten() {
@@ -84,7 +68,6 @@ fn compact_later(bare: &Path, git_exe: &str, max_packs: usize) {
         eprintln!("fabd: rolling up {}'s packs did not start: {err}", bare.display());
     }
 }
-/// gen3's `source_tips ... ORDER BY seen_at DESC LIMIT 32`: the haves one source.check names.
 const SOURCE_HAVES_MAX: usize = 32;
 
 fn run_git_bounded(cmd: &mut Command, timeout: Duration) -> Result<fleetd_infra::child::Bounded, FabError> {
@@ -280,8 +263,6 @@ struct LruIndex {
     blobs: BTreeMap<String, BlobMeta>,
 }
 
-/// The index file gen5 rewrote whole on each use of each blob until 12-14. Read for the use times it holds, never written:
-/// a rollback finds it as that release left it. It says nothing once input.retention_min has passed since its last write.
 const OLD_INDEX_FILE: &str = "lru_index.json";
 
 /// The (project, input digest) of every job not yet finished: the inputs the blob eviction must keep (FabService wires it
@@ -338,20 +319,14 @@ pub struct SourceStore {
     pending_inputs: Mutex<PendingInputs>,
     repos_dir: PathBuf,
     inputs_dir: PathBuf,
-    /// gen3 input.blob_store_max_bytes: the blobs of every project together stay under it, least recently named first.
     store_max_bytes: u64,
-    /// gen3 input.max_bytes: one blob or tar, or the total file bytes of a manifest before deduplication.
     input_max_bytes: u64,
-    /// gen3 input.retention_min, in ms: a blob no submit or read named for this long goes, whatever the budget; under
-    /// it, only a store past store_max_bytes evicts. 0: no age limit.
     retention_ms: u64,
     /// input.store_min_free_gb, in bytes: an upload first evicts what no live job holds to keep the inputs' disk at least
     /// this free, and refuses when it cannot. 0 (a bare store's): off; FabService sets the config's (with_input_limits).
     store_min_free_bytes: u64,
     /// The disk holding the inputs, read before an upload lands; None: unread, so an enabled floor refuses the write.
     free_probe: FreeProbe,
-    /// When the manifests were last swept for input.retention_min (one walk an hour, as gen3's retention pass ran apart
-    /// from uploads).
     manifests_swept_ms: Mutex<u64>,
     file_mode: u32,
     index: Mutex<LruIndex>,
@@ -395,8 +370,6 @@ impl SourceStore {
         })
     }
 
-    /// gen3 input.max_bytes and input.retention_min, and input.store_min_free_gb (FabConfig input_max_bytes,
-    /// input_retention_min, input_store_min_free_gb).
     pub fn with_input_limits(mut self, input_max_bytes: u64, retention_min: u64, store_min_free_gb: u64) -> Self {
         self.input_max_bytes = input_max_bytes;
         self.retention_ms = retention_min.saturating_mul(60_000);
@@ -417,9 +390,6 @@ impl SourceStore {
         self
     }
 
-    /// The blobs under `inputs_dir` in every layout `resolve_existing_blob` answers, each last used at its mtime (gen3
-    /// _sweep_inputs read the same directories) or, if later, when an older release's index file saw it used. Never
-    /// follows a link or leaves the mount. A directory that does not list is named and its blobs wait for a use or a restart.
     fn index_of(inputs_dir: &Path) -> LruIndex {
         let mut index = LruIndex::default();
         let now = now_ms();
@@ -675,9 +645,6 @@ impl SourceStore {
         Ok(keys)
     }
 
-    /// gen3 server.py op_job_submit (`touch_tar`, `_manifest_missing(touch=True)`): a submit naming an input marks it
-    /// and every blob it names as just used, and refuses at once, INPUT_MISSING, when fabd lacks any of them, so a job
-    /// never waits in the queue for an input it cannot run (12-12: job_fa5e90dd waited 55 min to fail on one).
     pub fn hold_input_for_submit(&self, project: &str, digest: &str) -> Result<SubmitInputHold<'_>, FabError> {
         let input = (Self::sanitize_segment(project)?.to_owned(), Self::validate_digest(digest)?.to_owned());
         let hold = {
@@ -708,7 +675,6 @@ impl SourceStore {
         if missing > 0 {
             return Err(FabError::not_found(format!("INPUT_MISSING: fabd lacks {missing} file(s) of input {digest} in project {project}; send them first (input.blobs)")));
         }
-        // gen3 os.utime(manifest): the submit marks it used, so input.retention_min counts from here.
         if let Some(path) = self.resolve_manifest_path(project, digest)? {
             let mut opts = OpenOptions::new();
             opts.write(true);
@@ -796,10 +762,6 @@ impl SourceStore {
         Ok(json!({ "project": project, "repo": repo, "rev": rev, "present": present, "size_bytes": size, "tree": tree, "origin": origin, "haves": haves, "pack_threads": pack_threads, "object_haves_max": object_haves_max }))
     }
 
-    /// gen3 fabd/server.py op_source_check's haves: the newest tips this store holds (gen5 pins each upload at
-    /// refs/fab-tips/, gen3 pinned at refs/fabd/tips/), which the client leaves out of its bundle (`tip ^have`). Until
-    /// 12-11 gen5 answered `[]`, so every upload carried the whole history: fleet-gen5's store took 1,567 whole-repo
-    /// packs (84G, ~54 MB each) in a day. A failed read names none: a bigger upload, never a wrong one.
     fn held_tips(bare: &Path, git_exe: &str, timeout: Duration) -> Vec<String> {
         if !bare.join("HEAD").exists() {
             return Vec::new();
@@ -825,8 +787,6 @@ impl SourceStore {
         }
     }
 
-    /// Whether the store holds every commit the bundle names as a head (gen3 RepoStore._holds_heads, read from the
-    /// bundle's header, no pack read): a resend, or a sibling's same commit, needs no unbundle and leaves no pack.
     fn holds_bundle_heads(bare: &Path, bundle: &Path, git_exe: &str, timeout: Duration) -> bool {
         let mut list = Command::new(git_exe);
         list.arg("--git-dir").arg(bare).args(["bundle", "list-heads"]).arg(bundle);
@@ -868,10 +828,6 @@ impl SourceStore {
         let digest = sha256_hex(bytes);
         if bytes.starts_with(b"# v2 git bundle\n") || bytes.starts_with(b"# v3 git bundle\n") {
             fs::create_dir_all(&bare)?;
-            // gen3 RepoStore._ingest_lock: one store's writer at a time, its creation and each unbundle, the next caller
-            // waiting its turn (never refused). Two first uploads at once both ran `git init` into one path (rc 128), and
-            // 12-11 08:59Z the hub's fabd hit its 8G cap with 54 git processes holding 5.95G: concurrent uploads each ran an
-            // index-pack of a full bundle into one store at once.
             let _ingest = LockGuard::exclusive_until(&bare.join("fabd-ingest.lock"), std::time::Instant::now() + unbundle_timeout, Duration::from_millis(50))
                 .map_err(|err| FabError::internal(format!("source store busy past {}s: {err}", unbundle_timeout.as_secs())))?;
             if !bare.join("HEAD").exists() {
@@ -915,13 +871,13 @@ impl SourceStore {
         Ok((dir.join(d), dir.join(format!("{d}.part"))))
     }
 
-    fn gen3_blob_paths(&self, project: &str, digest: &str) -> Result<(PathBuf, PathBuf), FabError> {
+    fn prior_blob_paths(&self, project: &str, digest: &str) -> Result<(PathBuf, PathBuf), FabError> {
         let (p, d) = (Self::sanitize_segment(project)?, Self::validate_digest(digest)?);
         let dir = self.inputs_dir.join(p).join("blobs").join(&d[..2]);
         Ok((dir.join(d), dir.join(format!("{d}.part"))))
     }
 
-    fn gen3_tar_paths(&self, project: &str, digest: &str) -> Result<(PathBuf, PathBuf), FabError> {
+    fn prior_tar_paths(&self, project: &str, digest: &str) -> Result<(PathBuf, PathBuf), FabError> {
         let (p, d) = (Self::sanitize_segment(project)?, Self::validate_digest(digest)?);
         let dir = self.inputs_dir.join(p);
         Ok((dir.join(format!("{d}.tar")), dir.join(format!("{d}.tar.part"))))
@@ -940,35 +896,35 @@ impl SourceStore {
     }
 
     fn resolve_existing_blob(&self, project: &str, digest: &str, include_tar: bool) -> Result<Option<(PathBuf, u64)>, FabError> {
-        let (gen5_final, _) = self.blob_paths(project, digest)?;
-        if let Some(meta) = Self::regular_file_meta(&gen5_final)? {
-            return Ok(Some((gen5_final, meta.len())));
+        let (current_final, _) = self.blob_paths(project, digest)?;
+        if let Some(meta) = Self::regular_file_meta(&current_final)? {
+            return Ok(Some((current_final, meta.len())));
         }
-        let (gen3_blob, _) = self.gen3_blob_paths(project, digest)?;
-        if let Some(meta) = Self::regular_file_meta(&gen3_blob)? {
-            return Ok(Some((gen3_blob, meta.len())));
+        let (prior_blob, _) = self.prior_blob_paths(project, digest)?;
+        if let Some(meta) = Self::regular_file_meta(&prior_blob)? {
+            return Ok(Some((prior_blob, meta.len())));
         }
         if include_tar {
-            let (gen3_tar, _) = self.gen3_tar_paths(project, digest)?;
-            if let Some(meta) = Self::regular_file_meta(&gen3_tar)? {
-                return Ok(Some((gen3_tar, meta.len())));
+            let (prior_tar, _) = self.prior_tar_paths(project, digest)?;
+            if let Some(meta) = Self::regular_file_meta(&prior_tar)? {
+                return Ok(Some((prior_tar, meta.len())));
             }
         }
         Ok(None)
     }
 
     fn resolve_existing_part(&self, project: &str, digest: &str, include_tar: bool) -> Result<Option<u64>, FabError> {
-        let (_, gen5_part) = self.blob_paths(project, digest)?;
-        if let Some(meta) = Self::regular_file_meta(&gen5_part)? {
+        let (_, current_part) = self.blob_paths(project, digest)?;
+        if let Some(meta) = Self::regular_file_meta(&current_part)? {
             return Ok(Some(meta.len()));
         }
-        let (_, gen3_blob_part) = self.gen3_blob_paths(project, digest)?;
-        if let Some(meta) = Self::regular_file_meta(&gen3_blob_part)? {
+        let (_, prior_blob_part) = self.prior_blob_paths(project, digest)?;
+        if let Some(meta) = Self::regular_file_meta(&prior_blob_part)? {
             return Ok(Some(meta.len()));
         }
         if include_tar {
-            let (_, gen3_tar_part) = self.gen3_tar_paths(project, digest)?;
-            if let Some(meta) = Self::regular_file_meta(&gen3_tar_part)? {
+            let (_, prior_tar_part) = self.prior_tar_paths(project, digest)?;
+            if let Some(meta) = Self::regular_file_meta(&prior_tar_part)? {
                 return Ok(Some(meta.len()));
             }
         }
@@ -1096,7 +1052,7 @@ impl SourceStore {
         Ok(self.inputs_dir.join(p).join("manifests").join(format!("{d}.json")))
     }
 
-    fn gen3_manifest_path(&self, project: &str, digest: &str) -> Result<PathBuf, FabError> {
+    fn prior_manifest_path(&self, project: &str, digest: &str) -> Result<PathBuf, FabError> {
         let (p, d) = (Self::sanitize_segment(project)?, Self::validate_digest(digest)?);
         Ok(self.inputs_dir.join(p).join(format!("{d}.manifest")))
     }
@@ -1106,15 +1062,13 @@ impl SourceStore {
         if Self::regular_file_meta(&primary)?.is_some() {
             return Ok(Some(primary));
         }
-        let legacy = self.gen3_manifest_path(project, digest)?;
+        let legacy = self.prior_manifest_path(project, digest)?;
         if Self::regular_file_meta(&legacy)?.is_some() {
             return Ok(Some(legacy));
         }
         Ok(None)
     }
 
-    /// Read raw manifest bytes, checking gen5's `inputs/<project>/manifests/<sha>.json` first and
-    /// falling back to gen3's `inputs/<project>/<sha>.manifest`.
     pub fn read_manifest(&self, project: &str, digest: &str) -> Result<Vec<u8>, FabError> {
         let Some(path) = self.resolve_manifest_path(project, digest)? else {
             return Err(FabError::not_found(format!(
@@ -1130,8 +1084,6 @@ impl SourceStore {
         }
     }
 
-    /// Gen3 `input.have` for a `fabd-input-2` manifest digest: reports whether the manifest is held,
-    /// which file blobs are still missing, partial `.part` byte offsets, and chunk sizing.
     pub fn input_have_manifest(&self, project: &str, sha256: &str) -> Result<Value, FabError> {
         let raw = match self.read_manifest(project, sha256) {
             Ok(raw) => raw,
@@ -1201,23 +1153,20 @@ impl SourceStore {
         Ok(reply)
     }
 
-    /// Gen3 `input.check` tar fallback: reports whether the tar digest is held (checking gen5's
-    /// `inputs/<project>/blobs/<sha>` first and falling back to gen3's `inputs/<project>/<sha>.tar`)
-    /// or its partial `.part` byte offset.
     pub fn input_check_tar(&self, project: &str, sha256: &str, size: Option<u64>, cap: u64) -> Result<Value, FabError> {
         let (final_path, part_path) = self.blob_paths(project, sha256)?;
         if let Some(meta) = Self::regular_file_meta(&final_path)? {
             self.check_input_size(meta.len())?;
             if self.touch(project, sha256, &final_path, meta.len())? { return Ok(json!({ "held": true })); }
         }
-        let (gen3_tar, gen3_tar_part) = self.gen3_tar_paths(project, sha256)?;
-        if let Some(meta) = Self::regular_file_meta(&gen3_tar)? {
+        let (prior_tar, prior_tar_part) = self.prior_tar_paths(project, sha256)?;
+        if let Some(meta) = Self::regular_file_meta(&prior_tar)? {
             self.check_input_size(meta.len())?;
-            if self.touch(project, sha256, &gen3_tar, meta.len())? { return Ok(json!({ "held": true })); }
+            if self.touch(project, sha256, &prior_tar, meta.len())? { return Ok(json!({ "held": true })); }
         }
         let have = if let Some(meta) = Self::regular_file_meta(&part_path)? {
             meta.len()
-        } else if let Some(meta) = Self::regular_file_meta(&gen3_tar_part)? {
+        } else if let Some(meta) = Self::regular_file_meta(&prior_tar_part)? {
             meta.len()
         } else {
             0
@@ -1249,8 +1198,6 @@ impl SourceStore {
         Ok(json!({ "project": project, "manifest_id": digest, "size_bytes": bytes.len() }))
     }
 
-    /// gen3 os.utime: marks the blob at `path` used now, on its file and in the index, under one lock so no eviction falls
-    /// between the two. false: its file is gone, so it is not held.
     fn touch(&self, project: &str, digest: &str, path: &Path, size_bytes: u64) -> Result<bool, FabError> {
         let mut guard = self.index.lock().map_err(|_| FabError::internal("lru lock poisoned"))?;
         let now = now_ms();
@@ -1279,11 +1226,6 @@ impl SourceStore {
         Err(FabError::not_found(format!("blob '{digest}' of project '{project}' was evicted as its upload ended; send it again")))
     }
 
-    /// gen3 fabd/engine.py _sweep_inputs, run on each finished upload: a blob no submit or read named for input.retention_min
-    /// goes, then the least recently named go until the store is under input.blob_store_max_bytes; never one a live job's
-    /// input names (InputHolds). gen5 shipped one 4 GiB LRU in their place (9f8b22dff2, gen3's input.max_bytes, the cap on
-    /// ONE input, read as the store's budget): on the hub it turned over in 31 min (12-12), so a resubmit or retry of a tip
-    /// an hour old sent its whole input again.
     fn evict_past_limits(&self, project: &str, digest: &str) -> Result<Vec<String>, FabError> {
         let current_key = format!("{project}/{digest}");
         let now = now_ms();
@@ -1322,8 +1264,6 @@ impl SourceStore {
     pub fn inputs_dir(&self) -> &Path { &self.inputs_dir }
 }
 
-/// Gen3 2b1d0e33fda0 (`fabd/datahost.py`): distinguish SSH RPC deadline (`DATA_HOST_TIMEOUT`,
-/// preserving unknown remote completion) from connection failure (`DATA_HOST_UNAVAILABLE`).
 pub fn data_host_rpc_error(host: &str, rpc: &str, timed_out: bool, caller_timeout_s: Option<u64>, ssh_timeout_s: u64, detail: &str) -> FabError {
     if timed_out {
         let deadline = match caller_timeout_s { Some(s) if s > 0 => format!("caller SSH deadline ({s}s)"), _ => format!("ssh.timeout_s ({ssh_timeout_s}s)") };
@@ -1333,8 +1273,6 @@ pub fn data_host_rpc_error(host: &str, rpc: &str, timed_out: bool, caller_timeou
     }
 }
 
-/// Gen3 2b1d0e33fda0 (`staging/front_soak.py`, `bones.nativereplay.pack_max_bytes`): refuse an
-/// archive whose compressed bytes (footer included) exceed the positive cap before upload.
 pub fn check_archive_cap(bytes: u64, cap_bytes: u64) -> Result<(), FabError> {
     if cap_bytes == 0 { return Err(FabError::bad_request("pack_max_bytes must be a positive integer")); }
     if bytes > cap_bytes {
@@ -1438,7 +1376,7 @@ mod hang_timeout_wave2_tests {
             if let Some(pid) = fs::read_to_string(pid_file).ok().and_then(|t| t.trim().parse().ok()) {
                 return Some(pid);
             }
-            thread::sleep(Duration::from_millis(10));
+            thread::park_timeout(Duration::from_millis(5));
         }
         None
     }
@@ -1452,7 +1390,7 @@ mod hang_timeout_wave2_tests {
             if matches!(state, None | Some('Z') | Some('X')) {
                 return true;
             }
-            thread::sleep(Duration::from_millis(10));
+            thread::park_timeout(Duration::from_millis(5));
         }
         false
     }
@@ -1525,7 +1463,6 @@ mod source_compact_tests {
     use super::*;
     use std::time::Instant;
 
-    /// gen3 source.compact_packs, spelled here so this tooth compiles against a tree without the roll-up.
     const BAR: usize = 32;
 
     fn git(cwd: &Path, args: &[&str]) -> String {
@@ -1535,8 +1472,6 @@ mod source_compact_tests {
         String::from_utf8_lossy(&out.stdout).trim().to_owned()
     }
 
-    /// 12-11 hub: gen5's source.put never rolled a store's packs up (1,567 packs, 84 GB). Past SOURCE_COMPACT_PACKS
-    /// uploads, the store is rolled up after the reply, and every tip it took is still there.
     #[test]
     fn uploads_past_compact_packs_roll_the_store_up_and_keep_every_tip() {
         assert_eq!(SOURCE_COMPACT_PACKS, BAR);
@@ -1565,7 +1500,7 @@ mod source_compact_tests {
             .filter_map(Result::ok).filter(|e| e.file_name().to_string_lossy().ends_with(".pack")).count();
         let deadline = Instant::now() + Duration::from_secs(30);
         while pack_count(&bare) > TEST_BAR && Instant::now() < deadline {
-            std::thread::sleep(Duration::from_millis(50));
+            std::thread::park_timeout(Duration::from_millis(10));
         }
         // the roll-up holds its lock until git is done: wait for it before reading the store
         let _quiet = LockGuard::exclusive_until(&bare.join("fabd-compact.lock"), deadline, Duration::from_millis(50)).unwrap();
@@ -1577,7 +1512,6 @@ mod source_compact_tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
-    /// gen3 _holds_heads: a resend of a tip the store holds unbundles nothing and leaves no new pack.
     #[test]
     fn a_resent_bundle_whose_heads_the_store_holds_adds_no_pack() {
         let dir = std::env::temp_dir().join(format!("fab-source-resend-{}", std::process::id()));
@@ -1607,9 +1541,7 @@ mod source_compact_tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
-    /// 12-11 hub: fabd processes killed mid-ingest (pids 4135666 at 08:58Z, the 8G cap; 284806 at 10:20Z) left 42
-    /// upload-<pid>-*.bundle files, 2.3 GB, in one store, and nothing ever removed them. The next ingest under the store's
-    /// lock removes every upload bundle it finds there, and still takes its own tip.
+    /// The next ingest under the store's lock removes every upload bundle it finds there, and still takes its own tip.
     #[test]
     fn an_ingest_removes_upload_bundles_a_dead_ingest_left_in_the_store() {
         let dir = std::env::temp_dir().join(format!("fab-source-orphans-{}", std::process::id()));
@@ -1672,9 +1604,6 @@ mod source_haves_tests {
         String::from_utf8_lossy(&out.stdout).trim().to_owned()
     }
 
-    // 12-11: gen5's source.check answered `"haves": []` on every miss, so every client upload was a whole-repo bundle
-    // (fleet-gen5: 1,567 packs, 84G in a day, ~54 MB each). gen3 (fabd/server.py op_source_check) named the tips its
-    // store holds and the client bundled `tip ^held`: an upload of a child carries only the child.
     #[test]
     fn source_check_names_held_tips_so_a_child_uploads_as_its_delta() {
         let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
@@ -1737,9 +1666,6 @@ mod source_haves_tests {
     }
 }
 
-/// 12-12: clockdag gate job_fa5e90dd8ff60a337e265c28 waited 55 min in the queue, then failed on "input blob
-/// f2fc8110... not found in project prj_8ce4355a...": the hub's 4 GiB input LRU had turned over (oldest blob 31 min old)
-/// and evicted a blob of the input the queued job named.
 #[cfg(test)]
 mod input_holds_teeth {
     use super::*;
@@ -1920,8 +1846,6 @@ mod input_holds_teeth {
     }
 }
 
-/// gen3 input.retention_min (10080) and input.blob_store_max_bytes (64 GiB), the defaults the hub runs: on 12-12 the hub's
-/// 4 GiB LRU held 4448 blobs, 4.2 GB, the oldest 31 min since its last use.
 #[cfg(test)]
 mod input_retention_teeth {
     use super::*;
@@ -1946,8 +1870,6 @@ mod input_retention_teeth {
         s.resolve_existing_blob("p", d, false).expect("resolve").is_some()
     }
 
-    /// The hub's 12-12 load, as index entries: the 4.4 GB its uploads named in the last 32 min (main's 4 GiB LRU held only
-    /// that, so anything named before it was gone).
     fn hub_load(s: &SourceStore) {
         let mut g = s.index.lock().unwrap();
         for i in 0..44u64 {
@@ -2042,8 +1964,6 @@ mod input_retention_teeth {
     }
 }
 
-/// Meta b976318b (12-12): gen3's manifest expiry (fabd/engine.py _sweep_inputs: every DATA file past input.retention_min) and
-/// a floor under the hub's inputs disk, input.store_min_free_gb.
 #[cfg(test)]
 mod input_store_floor_teeth {
     use super::*;
@@ -2232,8 +2152,6 @@ mod input_store_floor_teeth {
     }
 }
 
-/// 12-14: the hub's fabd rewrote lru_index.json (5.5 MB, 21,025 blobs) once per file a have, a submit or an upload named,
-/// about 15 GB for one pass over a 2,678-file input. gen3 kept no such file: a blob's mtime is its use time.
 #[cfg(test)]
 mod input_index_teeth {
     use super::*;
@@ -2333,7 +2251,7 @@ mod input_index_teeth {
         let s = open(&dir, 100);
         let held = m.clone();
         s.set_input_holds(Arc::new(move || Some(vec![("p".to_owned(), held.clone())])));
-        let path = s.gen3_manifest_path("p", &m).unwrap();
+        let path = s.prior_manifest_path("p", &m).unwrap();
         let away = dir.join("temporarily-unavailable");
         fs::rename(&path, &away).unwrap();
         let evicted = put(&s, &[b'b'; 60]);
@@ -2375,8 +2293,8 @@ mod input_index_teeth {
         open(&dir, 120).read_blob("p", &a).expect("a is the oldest file, and now the last used");
         let s = open(&dir, 120);
         for d in [&a, &b, &c, &d] { assert!(has(&s, d), "both layouts resolve after a restart"); }
-        assert_eq!(put(&s, &[b'1'; 30]), b, "the gen3-layout blob, least recently used, goes first");
-        assert_eq!(put(&s, &[b'2'; 30]), c, "then the gen3 tar");
+        assert_eq!(put(&s, &[b'1'; 30]), b, "the prior-layout blob, least recently used, goes first");
+        assert_eq!(put(&s, &[b'2'; 30]), c, "then the prior tar");
         let s = open(&dir, 120);
         assert_eq!(put(&s, &[b'3'; 30]), d, "then, after another restart, the older primary blob");
         assert_eq!(put(&s, &[b'4'; 30]), a, "a, read before the first restart, outlived them all");

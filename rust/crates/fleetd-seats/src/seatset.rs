@@ -1,16 +1,3 @@
-//! `fleet seat set <seat> --<leg> VALUE` (gen3 fleetd/seats/verbs.py `set_project` 1530-1621 and its legs
-//! 1622-1940 at 44710a080e): ONE bounded field of a seat's record, written through the register's one writer.
-//!
-//! THE CLASS (gen3 task/12038). Editing the register file by hand skips the custody fence `record::put_map` takes, and
-//! `fleet seat add --replace` rebuilds the record from flags, dropping a live seat's session, handle, launch words and
-//! identity. This verb reads the record whole, changes the one leg it was asked for, and puts it back whole through
-//! [`record::put_map`], all inside one hold of the seat's custody fence ([`record::enter_custody`], reentrant, so
-//! `put_map`'s own fence nests in it). A read outside that hold could see a record a launch or a park replaced, and the
-//! write would revert every field that moved.
-//!
-//! Every leg refuses rather than inventing: an unknown seat (nothing is created), a record that does not read (writing
-//! over it would drop what it holds), a value its grammar rejects, and a project the registry does not hold. A value the
-//! record already carries is gen3's `Unchanged` line, exit 0, nothing written.
 
 use super::{may_act, registry_json, SeatsDuty};
 use crate::record;
@@ -19,7 +6,6 @@ use serde_json::{json, Map, Value};
 use std::collections::BTreeMap;
 use std::path::Path;
 
-/// gen3 `SeatVerbs.SET_USAGE` (verbs.py:1494-1508).
 pub(super) const USAGE: &str = "usage: fleet seat set <seat> --project NAME | --node ALIAS | --family WORD | --cwd PATH | --directory PATH \
 | --external-proxy-port PORT [--unit UNIT] | --pane-host NAME | --qualified N --why TEXT [--until T] [--pool ID] \
 | --until T|none | --repo PATH | --model M | --launcher PATH|none | --engine-held TEXT|none [--until T]\n\
@@ -44,27 +30,21 @@ on it): the seat keeps its program and its turn, reads Cut off naming TEXT on se
 seat-events pages no seat-stall for it. Nothing is stopped, frozen or typed. The seat itself (or the engine gate its\n\
 harness runs) may say it; `none` ends it, and a passed --until ends it by itself.";
 
-/// The legs, one of which a call names (verbs.py:1555-1556). `--until` is a leg only without `--qualified`.
 const LEGS: [&str; 12] = ["--project", "--node", "--family", "--cwd", "--directory", "--external-proxy-port", "--pane-host",
     "--qualified", "--repo", "--model", "--launcher", "--engine-held"];
 
-/// gen3 `unchanged.TAIL`: every no-op answer ends with it, word for word.
 pub(super) fn unchanged(subject: &str, state: &str) -> CliAnswer {
     CliAnswer::out(0, vec![format!("{subject}: already {state}: nothing was written and nobody was told")])
 }
 
-/// What a gen3 `parse(args, valued, flags)` (verbs.py:129-155) came to.
 pub(super) enum Parsed {
     /// Positionals, and each flag seen: a valued flag's value, a bare flag's None.
     Words(Vec<String>, BTreeMap<String, Option<String>>),
     /// A help ask or a malformed flag: the verb answers its usage (exit 2).
     Usage(String),
-    /// A flag this verb does not take: gen3 `NotMoved` (exit 2, the note names it).
     NotServed(String),
 }
 
-/// gen3 `verbs.parse`: a valued flag binds the next word once, a bare flag is seen, a help word stops the parse, and
-/// an unknown `--flag` refuses before anything happens.
 pub(super) fn parse(args: &[String], valued: &[&str], flags: &[&str]) -> Parsed {
     let (mut out, mut seen, mut i) = (Vec::new(), BTreeMap::new(), 0);
     while i < args.len() {
@@ -88,10 +68,8 @@ pub(super) fn parse(args: &[String], valued: &[&str], flags: &[&str]) -> Parsed 
     Parsed::Words(out, seen)
 }
 
-/// The answer for a [`Parsed::NotServed`] flag: gen3's `reply_raised(NotMoved)` (ops.py:394-396), exit 2, no lines.
 pub(super) fn not_served(note: String) -> CliAnswer { CliAnswer { lines: Vec::new(), notes: vec![note], rc: 2 } }
 
-/// `fleet seat set` (verbs.py:1530-1621): the legs dispatched as gen3 orders them.
 pub(super) fn serve(duty: &SeatsDuty, call: &Call<'_>, rest: &[String]) -> CliAnswer {
     let mut valued: Vec<&str> = LEGS.to_vec();
     valued.extend(["--until", "--why", "--pool", "--unit"]);
@@ -136,7 +114,6 @@ fn refuse(why: impl std::fmt::Display) -> CliAnswer { CliAnswer::refuse(1, forma
 
 fn is_abs_path(path: &str) -> bool { !path.is_empty() && !path.contains('\0') && Path::new(path).is_absolute() }
 
-/// A record that would be written over: gen3's two refusals for an absent or unreadable one (verbs.py:1606-1612).
 fn read_record(duty: &SeatsDuty, seat: &str) -> Result<Map<String, Value>, CliAnswer> {
     match duty.register().get_map(seat) {
         Ok(Some(rec)) if rec.get("error").is_none() => Ok(rec),
@@ -146,10 +123,6 @@ fn read_record(duty: &SeatsDuty, seat: &str) -> Result<Map<String, Value>, CliAn
     }
 }
 
-/// The record read, judged and put back whole with `fields` changed, inside one hold of the seat's custody fence
-/// (gen3 `_put_one` and the `with fence` block every leg shares). `judge` sees the record read inside the hold and
-/// answers the fields to write (a JSON null is written as null, as gen3's `dict(record, key=None)` writes it), or the
-/// answer to give instead (an Unchanged line or a refusal). -> the record as it was before the write, or the answer.
 fn fenced_put(duty: &SeatsDuty, seat: &str, judge: impl FnOnce(&Map<String, Value>) -> Result<Map<String, Value>, CliAnswer>) -> Result<Map<String, Value>, CliAnswer> {
     let _fence = duty.chat_dir.as_deref().map(|c| record::enter_custody(c, seat)).transpose().map_err(refuse)?;
     let before = read_record(duty, seat)?;
@@ -160,13 +133,10 @@ fn fenced_put(duty: &SeatsDuty, seat: &str, judge: impl FnOnce(&Map<String, Valu
     Ok(before)
 }
 
-/// Python's `%s` of a record value, `(none)` for a falsy one (gen3 `record.get(key) or "(none)"`).
 fn was(value: Option<&Value>) -> String {
     if crate::pytext::py_truthy(value) { crate::pytext::py_str(value) } else { "(none)".into() }
 }
 
-/// gen3 `_put_one` (verbs.py:1910-1935): one field (and `also`'s companions) put back whole under the custody fence,
-/// with an optional fenced pre-check; equal everywhere is Unchanged.
 fn put_one_checked(
     duty: &SeatsDuty, seat: &str, key: &str, label: &str, value: Value, also: Map<String, Value>,
     check: impl FnOnce(&Map<String, Value>) -> Result<(), CliAnswer>,
@@ -191,8 +161,6 @@ fn put_one(duty: &SeatsDuty, seat: &str, key: &str, label: &str, value: Value, a
     put_one_checked(duty, seat, key, label, value, also, |_| Ok(()))
 }
 
-/// The project names the registry holds: each projection record's `name`, else its key (gen3 `project_names`,
-/// verbs.py:173-206; the authored layer adds declarations to the projection's records, never a project of its own).
 fn project_names(global: &Path) -> Result<Vec<String>, String> {
     let path = registry_json(global).map_err(|e| format!("the project registry is unreadable ({e})"))?;
     let bytes = crate::wake::read::read_regular(&path).map_err(|e| format!("the project registry {} is unreadable ({e})", path.display()))?
@@ -203,7 +171,6 @@ fn project_names(global: &Path) -> Result<Vec<String>, String> {
     Ok(projects.iter().filter_map(|(key, rec)| rec.as_object().map(|r| r.get("name").and_then(Value::as_str).filter(|n| !n.is_empty()).unwrap_or(key).to_owned())).collect())
 }
 
-/// gen3 `registryread.name_is_malformed` (registryread.py:70-88): empty, a dot name, or a path separator.
 fn name_is_malformed(name: &str) -> bool { name.is_empty() || name == "." || name == ".." || name.contains('/') || name.contains('\\') }
 
 fn set_project(duty: &SeatsDuty, call: &Call<'_>, seat: &str, project: &str) -> CliAnswer {
@@ -219,7 +186,6 @@ fn set_project(duty: &SeatsDuty, call: &Call<'_>, seat: &str, project: &str) -> 
     put_one(duty, seat, "project", "project", json!(project), Map::new())
 }
 
-/// gen3 `NODE_ALIAS` (verbs.py:67): an ssh host alias, never a user, port, path or space.
 pub(crate) fn node_alias(node: &str) -> bool {
     let b = node.as_bytes();
     !b.is_empty() && b.len() <= 63 && b[0].is_ascii_alphanumeric() && b[1..].iter().all(|c| c.is_ascii_alphanumeric() || matches!(c, b'.' | b'_' | b'-'))
@@ -233,14 +199,6 @@ fn set_node(duty: &SeatsDuty, call: &Call<'_>, seat: &str, node: &str) -> CliAns
     put_one(duty, seat, "node", "node", json!(node), Map::new())
 }
 
-/// gen3 `tokensource.valid_family` (`_WORD`, tokensource.py:16): a family word the census can carry.
-fn family_word(word: &str) -> bool {
-    let b = word.as_bytes();
-    !b.is_empty() && b.len() <= 32 && b[0].is_ascii_lowercase() && b[1..].iter().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, b'_' | b'-'))
-}
-
-/// `--family` is the seat's custody (verbs.py:1702-1720): seats.manage only, never the seat's own word, since a seat that
-/// names its own family could choose one no budget caps.
 fn set_family(duty: &SeatsDuty, call: &Call<'_>, seat: &str, family: &str) -> CliAnswer {
     let held: std::collections::BTreeSet<String> = call.caller.and_then(|c| c.get("capabilities")).and_then(Value::as_array)
         .into_iter().flatten().filter_map(Value::as_str).map(str::to_owned).collect();
@@ -250,7 +208,7 @@ fn set_family(duty: &SeatsDuty, call: &Call<'_>, seat: &str, family: &str) -> Cl
             call.caller_text("name").filter(|n| !n.is_empty()).unwrap_or("this caller"))),
         Err(err) => return CliAnswer::refuse(1, format!("fleet seat set: refused - {}", err.detail.unwrap_or_else(|| err.reason.to_owned()))),
     }
-    if !family_word(family) {
+    if !crate::seatwords::family_word(family) {
         return refuse(format!("--family {} is not a family word (lowercase letters, digits, - and _, up to 32)", crate::pytext::py_repr(family)));
     }
     put_one(duty, seat, "family", "family", json!(family), Map::new())
@@ -263,7 +221,6 @@ fn path_refused(path: &str, flag: &str) -> Option<CliAnswer> {
     None
 }
 
-/// `--directory` (verbs.py:1736-1759): the record's `directory`.
 fn set_directory(duty: &SeatsDuty, call: &Call<'_>, seat: &str, path: &str) -> CliAnswer {
     if let Some(no) = denied(duty, call, seat).or_else(|| path_refused(path, "--directory")) { return no; }
     put_one(duty, seat, "directory", "directory", json!(path), Map::new())
@@ -273,11 +230,6 @@ fn set_directory(duty: &SeatsDuty, call: &Call<'_>, seat: &str, path: &str) -> C
 /// and none is created where the record has none.
 const CWD_TWINS: [&str; 2] = ["cwd", "room_worktree"];
 
-/// `--cwd` (verbs.py:1721-1735): the seat's ONE working folder, moved everywhere the record spells it, in one write under
-/// the custody fence: `worktree`, the `cwd` and `room_worktree` twins a record carries, `minted_home.cwd` (the folder
-/// its first-run trust is seeded for), and the wall episode's binding, re-bound through the park's own
-/// [`crate::wallpark::rebind_worktree`] so a parked seat that moves still wakes. Moving `worktree` alone left every other
-/// spelling on the old tree, and a parked seat's wake refusing "parked seat identity changed" (fleet-rebuild-neon, 12-12).
 fn set_cwd(duty: &SeatsDuty, call: &Call<'_>, seat: &str, path: &str) -> CliAnswer {
     if let Some(no) = denied(duty, call, seat).or_else(|| path_refused(path, "--cwd")) { return no; }
     let to = json!(path);
@@ -322,10 +274,6 @@ fn set_cwd(duty: &SeatsDuty, call: &Call<'_>, seat: &str, path: &str) -> CliAnsw
     }
 }
 
-/// gen3 `harnesses.proxy_port` (harnesses.py:1788-1800): whether the seat's proxy `config.yaml` (its `proxy_dir`, else its
-/// `directory`) names a `port:` line; only that line is looked at, since the file also holds keys. Ok(None) is no file or
-/// no port line; a file that is there and does not read is Err, which `--launcher` refuses on (gen3 read it as no port, so
-/// a launcher could be written beside a proxy it could not see).
 fn config_port(record: &Map<String, Value>) -> Result<Option<u64>, String> {
     let Some(dir) = record.get("proxy_dir").or_else(|| record.get("directory")).and_then(Value::as_str).filter(|d| !d.is_empty()) else { return Ok(None) };
     let path = Path::new(dir).join("config.yaml");
@@ -338,7 +286,6 @@ fn config_port(record: &Map<String, Value>) -> Result<Option<u64>, String> {
     Ok(String::from_utf8_lossy(&bytes).lines().find_map(|l| l.strip_prefix("port:").map(str::trim).filter(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit())).and_then(|n| n.parse().ok())))
 }
 
-/// gen3 `harnesses.launcher_conflict` (harnesses.py:1774-1785): the proxy fields a record names beside its own launcher.
 fn launcher_conflict(record: &Map<String, Value>) -> Vec<String> {
     if record.get("launcher").is_none_or(Value::is_null) { return Vec::new(); }
     let mut said: Vec<String> = ["front_route", "proxy_port", "proxy_external"].iter().filter(|k| crate::pytext::py_truthy(record.get(**k))).map(|k| (*k).to_owned()).collect();
@@ -373,9 +320,6 @@ fn set_external_proxy(duty: &SeatsDuty, call: &Call<'_>, seat: &str, want: &str,
     })
 }
 
-/// `--pane-host NAME` (verbs.py:1780-1798): NAME must be an adapter registered here (`crate::host::registry`), and a
-/// node's host (`tmux@<node>`) needs an adapter that reaches nodes. gen3 also writes a node host's seat handle; gen5's tmux
-/// adapter names a seat's session `<seats.tmux_session_prefix><seat>`, so that is the handle written beside it.
 fn set_pane_host(duty: &SeatsDuty, call: &Call<'_>, seat: &str, name: &str) -> CliAnswer {
     if let Some(no) = denied(duty, call, seat) { return no; }
     let (adapter, node) = crate::host::split(name);
@@ -419,8 +363,6 @@ fn set_launcher(duty: &SeatsDuty, call: &Call<'_>, seat: &str, path: &str) -> Cl
     })
 }
 
-/// The family the subagent-cap rung reads for a seat (gen3 hooks/rungs/subagent_cap.py `_family`, 119-158), from the
-/// register's record: its `family` word, else `seats.native_family` for a native harness. No name inference.
 fn record_family(duty: &SeatsDuty, seat: &str) -> Result<String, String> {
     let unknown = || format!("family UNKNOWN for {seat}: no verified runtime or canonical seat record; no name inference");
     let rec = duty.register().get_map(seat).map_err(|_| unknown())?.ok_or_else(unknown)?;
@@ -433,7 +375,6 @@ fn record_family(duty: &SeatsDuty, seat: &str) -> Result<String, String> {
     family.filter(|f| f.len() <= 64 && !f.is_empty() && f.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))).ok_or_else(unknown)
 }
 
-/// `--qualified N --why TEXT [--until T] [--pool ID]` (verbs.py:1622-1688): the seat's declared plan qualification.
 fn set_qualified(duty: &SeatsDuty, call: &Call<'_>, seat: &str, flags: &BTreeMap<String, Option<String>>) -> CliAnswer {
     if let Some(no) = denied(duty, call, seat) { return no; }
     let raw = flags.get("--qualified").cloned().flatten().unwrap_or_default();
@@ -522,11 +463,8 @@ nothing is stopped; `fleet seat set {seat} --engine-held none` ends it", until.a
     }
 }
 
-/// gen3 `driver.NEVER` (driver.py:22): the words that clear a driven seat's `until`.
 const NEVER: [&str; 3] = ["none", "never", "-"];
 
-/// `--until T|none | --repo PATH | --model M` on a DRIVEN vendor-cli seat (verbs.py:1823-1908): its driver fields, through the
-/// driver's own aimers ([`crate::recipe::with_cwd`], [`crate::recipe::with_model`]).
 fn set_driver(duty: &SeatsDuty, call: &Call<'_>, seat: &str, flags: &BTreeMap<String, Option<String>>) -> CliAnswer {
     if let Some(no) = denied(duty, call, seat) { return no; }
     let get = |k: &str| flags.get(k).cloned().flatten();

@@ -1,20 +1,5 @@
-//! `fleet secrets` served through `cli.run`: gen3's grammar, text answers and exit codes (fleetd/toolsecrets.py `USAGE`
-//! and `Verb.answer`, as gen3's native port rust/crates/fleetd-bin/src/cli_secrets.rs serves them), over gen3's vault
-//! format: `tool_secrets.backend` (age by default: `REF.age` holds `age -e` ciphertext to every
-//! `tool_secrets.age_recipients` key and this node's own; file: `REF` holds the value), in `tool_secrets.vault` (empty:
-//! `<state_root>/tool-secrets`), a 0700 directory of 0600 files, flocked for each change. Each act appends gen3's
-//! metadata row (never a value) to `tool_secrets.log` (empty: `<state_root>/tool-secrets.jsonl`).
-//!
 //! Capability gates come before any vault I/O: put, rotate and remove need `tool_secrets.put`; bind and unbind
 //! `tool_secrets.grant`; run `tool_secrets.use`. A refused gate writes nothing, its audit row included.
-//!
-//! Where gen5 has no port of gen3's machinery the word refuses by name, never with a stand-in:
-//! - a binding is a ledgered store receipt in gen3 (`fleetd.tool_secrets/1`, folded by `Boundary.bindings`); gen5 has
-//!   no namespace receipt store, so `bind`, `unbind`, `admin-grant down` and `run`'s binding lookup refuse
-//!   `secret_bind_unserved` and `list` shows every reference unbound (which it is: nothing can use it). The run half
-//!   after the binding (`launch_bound`) is served and tested on its own;
-//! - a value op is not a staged store operation: put, rotate and remove change the reference's file directly, under the
-//!   vault lock.
 use crate::secrets_notify::{fleet_settings, SecretRedactor};
 use crate::Duty14Context;
 use fleetd_infra::crypto::{hex_encode, random_bytes};
@@ -38,7 +23,6 @@ const SECRET_GRANT: &str = fleetd_seats::identity::SECRET_GRANT;
 const AGE_SUFFIX: &str = ".age";
 const IDENTITY_NAME: &str = "age-identity.txt";
 const AGE_OVERHEAD: usize = 65536;
-/// fleetd/seatclient.py `ADMIN_KEY_FILE`.
 const ADMIN_KEY_FILE: &str = "admin-key.json";
 const OUTPUT_MODES: [&str; 2] = ["none", "redacted"];
 const MAX_RUNNING_KEY: &str = "tool_secrets.max_running";
@@ -58,7 +42,6 @@ const KEY_FILE_SUFFIX: &str = "_FILE";
 const VAULT_LOCK_WAIT: Duration = Duration::from_secs(30);
 /// `_audit_log` reads at most this tail of the audit file.
 const LOG_TAIL_BYTES: u64 = 4 * 1024 * 1024;
-/// The reason every word that needs gen3's binding receipts refuses with (module doc).
 pub const BIND_UNSERVED: &str = "secret_bind_unserved";
 const BIND_UNSERVED_WHY: &str =
     "the store's bind receipts (fleetd.tool_secrets/1) are not supported here; nothing was bound or unbound";
@@ -282,7 +265,6 @@ fn seconds(v: &Value) -> Option<(f64, String)> {
     Some((f, fleetd_infra::pyjson::dumps_value(v, None, false)))
 }
 
-/// The `tool_secrets.*` values one call reads (gen3 compose.py's lambdas over the settings fold).
 #[derive(Clone)]
 struct Conf {
     /// `setting(VAULT) or <root>/tool-secrets`: None when it is set and not a string.
@@ -748,9 +730,6 @@ impl Vault<'_> {
         io_unsafe(sync_dir(&root))
     }
 
-    /// `Vault.read` (gen3 toolsecrets.py:714-731): read and decode one stored reference, returning its plaintext or
-    /// gen3's sanitized refusal reason (`secret_missing`, `secret_vault_unsafe`, `secret_policy_invalid`,
-    /// `secret_key_denied`, `secret_scope_denied`).
     fn read(&self, reference: &str) -> Result<String, Refuse> {
         if !is_reference(reference) {
             return Err(Refuse("secret_scope_denied"));
@@ -786,9 +765,6 @@ impl Vault<'_> {
     }
 }
 
-/// Read one stored reference through gen3's vault contract (`toolsecrets.py` `Vault.read`), for `notify_cli`
-/// (`fleet notify push` reading `ntfy-topic`) and `superfan` (`superfan.router_key_ref`). Returns the plaintext
-/// or gen3's sanitized refusal code.
 pub(crate) fn read_secret(global: &Path, state_root: &Path, reference: &str) -> Result<String, &'static str> {
     let conf = Conf::read_at(global, state_root);
     Vault { conf: &conf }.read(reference).map_err(|Refuse(why)| why)
@@ -1288,7 +1264,6 @@ fn change(vault: &Vault, verb: Verb, reference: &str, encoded: Option<&[u8]>) ->
     }
 }
 
-/// `Verb._bind`: the grammar and the grant gate are gen3's; the receipt it would write is unserved (module doc).
 fn bind(call: &Call, verb: Verb, words: &[&str]) -> CliAnswer {
     let op = verb.word();
     let mut words: Vec<&str> = words.to_vec();
@@ -1314,7 +1289,6 @@ fn bind(call: &Call, verb: Verb, words: &[&str]) -> CliAnswer {
     refused(&format!("fleet secrets {op}: {BIND_UNSERVED} ({BIND_UNSERVED_WHY})"), 1)
 }
 
-/// `Verb._admin_grant_down`: revoking the migration's grant row is a store write gen5 does not serve.
 fn admin_grant_down(call: &Call) -> CliAnswer {
     // fail-open-allow: an unreadable admin key refuses below, the same outcome as a served refusal.
     let admin_key = fs::read_to_string(call.ctx.state_root.join(ADMIN_KEY_FILE))
@@ -1380,8 +1354,6 @@ fn dirname(p: &str) -> String {
     }
 }
 
-/// `Verb.answer`'s run path: usage, the `tool_secrets.use` gate, the sealed tool, the cwd, the limits, then the
-/// binding lookup, which gen5 does not serve (module doc); `launch_bound` is the half after it.
 fn run(call: &Call, args: &[&str]) -> CliAnswer {
     let Some(dash) = args.iter().position(|w| *w == "--") else {
         return refused(USAGE, 2);
@@ -1553,7 +1525,6 @@ pub fn launch_bound(run: &BoundRun, value: &str, ctx: &Duty14Context) -> CliAnsw
     let lines = if run.output == "redacted" {
         let mut redactor = SecretRedactor::new();
         redactor.register(name, value);
-        // gen3's marker (secrets_exec.rs `REDACTED`) in place of the redactor's named one.
         let mut shown = redactor.redact(&String::from_utf8_lossy(&kept)).replace(&format!("[REDACTED:{name}]"), "[secret]");
         if shown.len() > limits.output_bytes {
             let mut cut = limits.output_bytes;

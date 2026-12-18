@@ -1,13 +1,3 @@
-//! The graph half of a Gen3 export check (scripts/export.py graph_checks): the reach ratchet over the tree the export
-//! ships (projected_reach_problems, REACH_DECLARATION_MISSING), the gated omissions a false setting proves
-//! (graph_gated_imports, GRAPH_DECLARATION_MISSING, GATE_DRIFT, UNPROVEN_GATED_IMPORT), and the projection of the
-//! source's reach.json onto the shipped paths (project_reach_declaration).
-//!
-//! The census itself is the source tree's own reachability program, land/reach.py, the program gen3's export imports:
-//! it reads the Python ast (imports, settings gates, re-exports), which no Rust parser here does. It runs once per
-//! check, in one interpreter fed the tree's texts on stdin, under the export's resource limits and a deadline, and
-//! writes nothing. A tree with no reach.json and no gated omission never starts it (gen3's declaration-free fixture
-//! case). A census that cannot run refuses (REACH_UNAVAILABLE): a graph nobody read is not a clean graph.
 
 use super::scrub::{ScrubClass, ScrubFinding, TreeEntry};
 use super::{ExportManifest, ResourceLimits, MANIFEST_PATH};
@@ -16,28 +6,22 @@ use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
-/// Gen3 land/reach.py DECLARATION.
 pub const DECLARATION: &str = "reach.json";
-/// The source tree's census program (gen3 scripts/export.py `from land import reach`).
 pub const REACH_PROGRAM: &str = "land/reach.py";
 /// The interpreter the census runs under, isolated (`-I`: no environment, no user site, no cwd on sys.path).
 pub const REACH_PYTHON: &str = "python3";
-/// The census deadline when the caller names none: gen3 export.py git()'s own timeout=600.
 pub const REACH_TIMEOUT: Duration = Duration::from_secs(600);
 /// Maximum bytes read from the reach census's stdout or stderr before closing the pipe and refusing.
 pub const REACH_OUTPUT_MAX: usize = 16 * 1024 * 1024;
 /// Fallback PATH when the host environment carries none.
 const SAFE_PATH: &str = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
-/// Gen3 land/reach.py TEXT_MAX: a blob past it, or with a NUL in its first 8 KiB, has no text for the census.
 const TEXT_MAX: usize = 2 * 1024 * 1024;
-/// Gen3 land/reach.py UNPARSEABLE.
 const UNPARSEABLE: &str = "cannot be parsed, so nothing can import it: ";
 /// Where a census failure's own words are cut: the last stderr line, never a traceback that could quote the tree.
 const SAID_MAX: usize = 300;
 /// The key the projected declaration is fed to the census under: no blob id, so it can never collide with one.
 const PROJECTED_KEY: &str = "projected:reach.json";
 
-/// One census pass over two trees: gen3 graph_gated_imports (the source) and projected_reach_problems (the export).
 const DRIVER: &str = r#"
 import json, sys, types
 
@@ -104,11 +88,9 @@ main()
 pub(crate) struct GraphOutcome {
     pub gated: BTreeSet<(String, String)>,
     pub refusals: Vec<ScrubFinding>,
-    /// The projected declaration (gen3 kept["reach.json"] after the ratchet): None when the export ships no reach.json.
     pub shipped_declaration: Option<Vec<u8>>,
 }
 
-/// Gen3 reach.Tree's text rule: what a census may read as text.
 fn is_text(body: &[u8]) -> bool {
     body.len() <= TEXT_MAX && !body[..body.len().min(8192)].contains(&0)
 }
@@ -116,15 +98,11 @@ fn is_text(body: &[u8]) -> bool {
 use fleetd_infra::json::truthy;
 use fleetd_infra::pyjson::dumps_value;
 
-/// Python `json.dumps(value, indent=1) + "\n"`: one-space indent, `ensure_ascii` escapes. Keys sort (serde_json's map
-/// is a BTreeMap here); gen3 keeps insertion order, so the bytes differ there and the document does not.
+/// Python `json.dumps(value, indent=1) + "\n"`: one-space indent, `ensure_ascii` escapes.
 pub(crate) fn dumps_indent1(value: &Value) -> Vec<u8> {
     format!("{}\n", dumps_value(value, Some(1), true)).into_bytes()
 }
 
-/// Gen3 project_reach_declaration: the source's declaration carried to the shipped paths. A replace row moves a root to
-/// the path it ships at; a root, doc or bin the export leaves out goes; `gated` keeps only rows that ship as themselves;
-/// with `surviving` (the census's unreachable set) the baseline keeps only the rows still unreachable in what ships.
 pub(crate) fn project_declaration(
     text: &[u8],
     manifest: &ExportManifest,
@@ -190,7 +168,6 @@ pub(crate) fn project_declaration(
     Ok(dumps_indent1(&decl))
 }
 
-/// Gen3 land/reach.py say_added.
 pub(crate) fn say_added(added: &BTreeMap<String, String>) -> String {
     let lines: Vec<String> = added.iter().map(|(p, w)| {
         if w.starts_with(UNPARSEABLE) {
@@ -209,7 +186,6 @@ pub(crate) fn say_added(added: &BTreeMap<String, String>) -> String {
     )
 }
 
-/// Gen3 land/reach.py ratchet's `added`: each unreachable path the declaration's baseline does not hold.
 fn ratchet_added(unreachable: &BTreeMap<String, String>, decl: &Value) -> BTreeMap<String, String> {
     let baseline = decl.get("baseline").filter(|b| truthy(b));
     let holds = |p: &str| match baseline {
@@ -224,7 +200,6 @@ fn unavailable(detail: impl Into<String>) -> ScrubFinding {
     ScrubFinding::new(ScrubClass::ReachUnavailable, DECLARATION, detail)
 }
 
-/// A gen3 graph problem line (`GATE_DRIFT: ...`, `UNPROVEN_GATED_IMPORT: ...`) as a finding.
 fn gated_problem(line: &str) -> ScrubFinding {
     let (class, rest) = match line.split_once(": ") {
         Some(("GATE_DRIFT", rest)) => (ScrubClass::GateDrift, rest),
@@ -234,8 +209,6 @@ fn gated_problem(line: &str) -> ScrubFinding {
     ScrubFinding::new(class, format!("{MANIFEST_PATH} gated_omissions"), rest)
 }
 
-/// The census's two trees, written as gen3 builds them: `source` every non-symlink blob of the source commit
-/// (graph_gated_imports), `export` every kept blob with reach.json as the export ships it (projected_reach_problems).
 struct CensusAsk<'a> {
     program_oid: &'a str,
     source: Option<BTreeMap<&'a str, &'a str>>,
@@ -302,8 +275,6 @@ fn run_census(ask: &CensusAsk<'_>, manifest: &ExportManifest, blobs: &BTreeMap<S
     serde_json::from_slice(&ran.out).map_err(|e| format!("the reach census answered no JSON: {e}"))
 }
 
-/// Gen3 graph_checks over the kept tree (with its synthetic blobs already in `kept` and `blobs`): the gated import pairs
-/// DANGLING_IMPORT waives, and the refusals of the gated omissions and the reach ratchet.
 pub(crate) fn graph_checks(
     by_path: &BTreeMap<String, TreeEntry>,
     kept: &BTreeMap<String, TreeEntry>,
@@ -316,8 +287,6 @@ pub(crate) fn graph_checks(
     let gated_rows = !manifest.gated_omissions.is_empty();
     let kept_paths: BTreeSet<String> = kept.keys().cloned().collect();
 
-    // The declaration the export ships, projected as gen3 does: once as the export reads it (export.py:1721), once more
-    // before the census (projected_reach_problems).
     let mut projected: Option<Vec<u8>> = None;
     if let Some(entry) = kept.get(DECLARATION) {
         if entry.kind != "blob" || entry.mode == "120000" {
@@ -458,7 +427,6 @@ pub(crate) fn graph_checks(
         let mut shipped = projected.clone().unwrap_or_default();
         let mut decl: Value = serde_json::from_slice(&shipped).unwrap_or(Value::Null);
         if decl.get("baseline").is_some_and(truthy) {
-            // The baseline filter rewrites reach.json: ratchet against the declaration the export SHIPS (gen3 litany #23).
             let surviving: BTreeSet<String> = unreachable.keys().cloned().collect();
             match project_declaration(&shipped, manifest, &kept_paths, Some(&surviving)) {
                 Ok(b) => {
@@ -491,8 +459,7 @@ mod tests {
     }
 
     #[test]
-    fn the_projection_moves_a_replaced_root_and_drops_a_private_one_as_gen3_does() {
-        // gen3 tests/test_export_manifest.py test_shipped_reach_reads_the_projected_document_root_and_kept_tree.
+    fn the_projection_moves_a_replaced_root_and_drops_a_private_one_as_prior_does() {
         let decl = json!({"schema": 1, "docs": ["old/README.md"], "roots": [{"path": "gui.py", "why": "private-only"}], "baseline": {}});
         let kept: BTreeSet<String> = ["reach.json", "README.md"].iter().map(|s| (*s).to_owned()).collect();
         let m = manifest(json!([{"path": "README.md", "from": "old/README.md", "why": "w"}]));

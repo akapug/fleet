@@ -1,6 +1,3 @@
-//! The credential half of Fleet's provider and quota model: which logins this machine holds, read as metadata only
-//! (full port of gen3 `fleetd/credhomes.py`).
-//!
 //! Metadata readers open credential files through `fleetd_infra::fs::read_no_follow` / `read_regular`
 //! (`O_NOFOLLOW | O_NONBLOCK` + regular-file check) to learn who a login names (address, plan, account id, expiry),
 //! decode claims, and drop tokens. Nothing here writes a login or prints a token.
@@ -29,7 +26,6 @@ pub const BLOCKS_MAX: usize = 512;
 pub const DEFAULT_STAT_RACY_NS: i128 = 2_000_000_000;
 pub const DEFAULT_IDENTITY_MAX_BYTES: u64 = 16 << 20;
 
-/// gen3 `identity_read`'s four states.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum State { Absent, Unread, NotDict, Ok }
 
@@ -39,7 +35,6 @@ impl State {
     }
 }
 
-/// One identity read: gen3's `(state, block)` pair.
 #[derive(Clone, Debug, PartialEq)]
 pub struct IdentityRead { pub state: State, pub block: Option<Map<String, Value>> }
 
@@ -133,7 +128,6 @@ pub fn paths(settings: &Settings, seats_root: &Path, user_home: Option<&Path>) -
     }
 }
 
-/// Expand leading `~` against `user_home` and canonicalize existing ancestors (gen3 `os.path.realpath`).
 pub fn expand_user_root(spelled: &str, user_home: &Path) -> PathBuf {
     let joined = if spelled == "~" {
         user_home.to_path_buf()
@@ -185,7 +179,7 @@ fn normalize_lexical(path: &Path) -> PathBuf {
 
 fn default_user_home() -> PathBuf {
     if let Some(home) = std::env::var_os("HOME").filter(|h| !h.is_empty()) { return PathBuf::from(home); }
-    #[cfg(target_os = "linux")]
+    #[cfg(unix)]
     if let Ok(Some(home)) = fleetd_infra::account::home(fleetd_infra::account::Account::Uid(fleetd_infra::peer::effective_uid())) {
         return PathBuf::from(home);
     }
@@ -316,7 +310,6 @@ fn user_id_from_tokens(tokens: &Map<String, Value>) -> Option<String> {
 /// `(account_id, user_id)`: on a Team plan the account id is the workspace's, so user id names the member.
 pub fn member_key(auth: &Value) -> (Option<String>, Option<String>) { (identity(auth).account_id, user_id(auth)) }
 
-/// Normalized trimmed lowercase email address if it contains `@`, else `None` (gen3 `_address`).
 pub fn address(value: &str) -> Option<String> {
     let spelled = value.trim().to_lowercase();
     spelled.contains('@').then_some(spelled)
@@ -500,13 +493,11 @@ fn stat_settled(id: StatIdentity, window_ns: i128) -> bool {
     SystemTime::now().duration_since(UNIX_EPOCH).is_ok_and(|now| (now.as_nanos() as i128).saturating_sub(id.3.max(id.4)) > window_ns)
 }
 
-/// gen3 `identity_block`: a `.claude.json`'s `oauthAccount` for `"cfg"`, the document itself for `"acct"`.
 pub fn identity_block(doc: &Value, source: &str) -> Option<Map<String, Value>> {
     let picked = if source == "cfg" { doc.as_object()?.get("oauthAccount")? } else { doc };
     picked.as_object().cloned()
 }
 
-/// gen3 `identity_read`: `(state, block)` for one identity file through the settled-stat memo (`O_NOFOLLOW`).
 pub fn identity_read(path: &Path, source: &str, max_bytes: u64) -> IdentityRead {
     identity_read_with_window(path, source, max_bytes, DEFAULT_STAT_RACY_NS)
 }
@@ -549,7 +540,6 @@ pub fn plan_tier(oa: &Map<String, Value>) -> Option<&'static str> {
     (org == "claude_enterprise").then_some("Enterprise")
 }
 
-/// gen3 `clean_email`: a normalized login address, or None for anything that is not one.
 pub fn clean_email(v: Option<&Value>) -> Option<String> { clean_email_str(v?.as_str()?) }
 
 /// String-typed variant of `clean_email`.
@@ -676,6 +666,13 @@ pub fn member_id(account_id: Option<&str>, user_id: Option<&str>, file: Option<&
     sha256_hex(raw.as_bytes())[..16].to_owned()
 }
 
+/// One-way 16-hex digest of a member login (an email) for published login -> member-key maps: account emails are
+/// private (quoted only hashed), so the map's keys are this digest, never the login. modes.rs hashes a promised
+/// reset's account the same way before the lookup.
+pub fn login_digest(login: &str) -> String {
+    sha256_hex(login.trim().to_lowercase().as_bytes())[..16].to_owned()
+}
+
 /// `(key, proven)` for one pooled row: personal plan -> account, team seat -> account+user, else file handle.
 pub fn pool_member_key(input: &PoolMemberInput<'_>) -> (Option<String>, bool) {
     if let Some(a) = input.account_id.filter(|s| !s.is_empty()) {
@@ -727,6 +724,71 @@ where
     CapacityReport { creds, total, unknown, error }
 }
 
+/// Trailing bytes per source Codex rollout inspected by the native launch-headroom gate (`codexhomes.tail_bytes`).
+pub(crate) fn codex_tail_bytes(settings: &Settings) -> u64 {
+    settings
+        .number("codexhomes.tail_bytes")
+        .filter(|v| v.is_finite())
+        .unwrap_or(65_536.0)
+        .clamp(1.0, 16_777_216.0) as u64
+}
+
+pub(crate) fn latest_codex_rate_limits(real_home: &Path, settings: &Settings) -> Option<Value> {
+    use std::io::{Read, Seek, SeekFrom};
+    let tail_bytes = codex_tail_bytes(settings);
+    let root = real_home.join("sessions");
+    let mut stack = vec![root];
+    let mut rollouts: Vec<(std::time::SystemTime, PathBuf)> = Vec::new();
+    while let Some(dir) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&dir) else { continue };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Ok(meta) = std::fs::symlink_metadata(&path) else { continue };
+            if meta.file_type().is_symlink() { continue; }
+            if meta.is_dir() {
+                stack.push(path);
+            } else if meta.is_file() {
+                let name = entry.file_name().to_string_lossy().into_owned();
+                if name.starts_with("rollout-") && name.ends_with(".jsonl") {
+                    let mtime = meta.modified().unwrap_or(std::time::UNIX_EPOCH);
+                    rollouts.push((mtime, path));
+                }
+            }
+        }
+    }
+    rollouts.sort_by_key(|a| std::cmp::Reverse(a.0));
+    for (_, path) in rollouts.into_iter().take(3) {
+        let mut opts = std::fs::OpenOptions::new();
+        opts.read(true);
+        let mut f = match fleetd_infra::fs::open_no_follow(&path, &mut opts, true) {
+            Ok(f) => f,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(_) => return None,
+        };
+        let Ok(len) = f.metadata().map(|m| m.len()) else { continue };
+        let start = len.saturating_sub(tail_bytes);
+        if start > 0 && f.seek(SeekFrom::Start(start)).is_err() {
+            continue;
+        }
+        let mut buf = Vec::new();
+        if f.read_to_end(&mut buf).is_err() {
+            continue;
+        }
+        let text = String::from_utf8_lossy(&buf);
+        for line in text.lines().rev() {
+            if !line.contains("rate_limits") { continue; }
+            if let Ok(val) = serde_json::from_str::<Value>(line) {
+                if let Some(rl) = val.get("rate_limits").or_else(|| val.get("payload").and_then(|p| p.get("rate_limits"))) {
+                    if rl.is_object() {
+                        return Some(rl.clone());
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
 #[cfg(test)]
 mod wave3_hardening_tests {
     use super::*;
@@ -764,5 +826,30 @@ mod wave3_hardening_tests {
         });
         assert_eq!(report.total, i64::MAX);
         assert!(stat_settled((0, 0, 0, i128::MIN, i128::MIN), DEFAULT_STAT_RACY_NS));
+    }
+
+    #[test]
+    fn latest_codex_rate_limits_respects_codexhomes_tail_bytes() {
+        let dir = std::env::temp_dir().join(format!("g5-codexhomes-tail-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let sess = dir.join("sessions/2026");
+        std::fs::create_dir_all(&sess).unwrap();
+        let rl_line = json!({"rate_limits": {"primary": {"used_percent": 42}}}).to_string();
+        let pad_line = json!({"note": "x".repeat(400)}).to_string();
+        let content = format!("{rl_line}\n{pad_line}\n");
+        std::fs::write(sess.join("rollout-001.jsonl"), content).unwrap();
+
+        // Small tail_bytes cuts off the earlier rate_limits line -> None (UNKNOWN)
+        let mut small = serde_json::Map::new();
+        small.insert("codexhomes.tail_bytes".into(), json!(128));
+        assert!(latest_codex_rate_limits(&dir, &Settings::from_doc(small)).is_none());
+
+        // Larger tail_bytes reaches the rate_limits line -> Some(...)
+        let mut big = serde_json::Map::new();
+        big.insert("codexhomes.tail_bytes".into(), json!(4096));
+        let got = latest_codex_rate_limits(&dir, &Settings::from_doc(big)).expect("should read rate_limits");
+        assert_eq!(got["primary"]["used_percent"], json!(42));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

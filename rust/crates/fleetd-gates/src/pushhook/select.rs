@@ -1,6 +1,3 @@
-//! Push-tests node selection, same-pair kept-verdict short-circuit, direct one-edge slow bypass,
-//! and declared dynamic load edges (gen3 `bc5366ccde05`, `68ac4ba179e0`, `007711f0a674`,
-//! `2013b22e0f10`, `0136448bd0dc`, `f50847b47493`).
 
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -11,23 +8,16 @@ use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-/// gen3 `pushtests.py` SELECTION_SHARE (0.5) and SELECT_JOB_SHARE (0.5).
 pub const SELECTION_SHARE: f64 = 0.5;
 pub const SELECT_JOB_SHARE: f64 = 0.5;
-/// gen3 `push.tests_select_job_wait_s` default (180 s).
 pub const SELECT_JOB_WAIT_DEFAULT_S: f64 = 180.0;
-/// gen3 `6bb5c6edd739` `SELECT_SCRATCH_KEY` and default (1 GiB).
 pub const SELECT_SCRATCH_KEY: &str = "push.tests_select_job_scratch_gb";
 pub const SELECT_SCRATCH_DEFAULT_GB: f64 = 1.0;
-/// gen3 `d2a23fbd3dc3` `RETRY_SIBLING_LIMIT_KEY` and defaults (default 2, max 4).
 pub const RETRY_SIBLING_LIMIT_KEY: &str = "push.tests_retry_sibling_limit";
 pub const RETRY_SIBLING_LIMIT_DEFAULT: usize = 2;
 pub const RETRY_SIBLING_LIMIT_MAX: usize = 4;
-/// gen3 `selection.py::MARK`: prefix of the selection job's JSON answer line on stdout.
 pub const SELECT_MARK: &str = "FLEET_PUSH_SELECT ";
-/// gen3 `SelectionUnanswered.code`.
 pub const SELECT_JOB_UNANSWERED: &str = "SELECT_JOB_UNANSWERED";
-/// gen3 `pushtests.py` PAST_BUDGET marker.
 pub const PAST_BUDGET: &str = "past budget";
 const SLOW_UNFINISHED_SHARE: f64 = 0.8;
 
@@ -61,9 +51,6 @@ pub fn select_serves_map(base: &str, head: &str, blocks: Option<&str>) -> BTreeM
     out
 }
 
-/// gen3 `6bb5c6edd739` (`pushtests.py::select_job_words`): the selection job's class flags before `--`:
-/// fresh push-proof `--key`, `--cores-max 1`, `--serves ...`, optional `--priority` (omitted when None or
-/// `"default"`), optional `--scratch-gb` (omitted when `<= 0`), and NEVER `--min-core-speed`.
 pub fn select_job_words(
     prefix: &str,
     priority: Option<&str>,
@@ -105,8 +92,6 @@ pub fn select_job_words(
     words
 }
 
-/// gen3 `4bfab6fc2547` (`selection.py::RUNNING`): true when a stderr line announces that fabd gave the
-/// selection job a node and started running it.
 pub fn is_selection_running_line(line: &str) -> bool {
     let trimmed = line.trim_start();
     if trimmed.starts_with("fab-run: node admission acquired") {
@@ -128,10 +113,6 @@ pub fn is_selection_running_line(line: &str) -> bool {
     }
 }
 
-/// gen3 `4bfab6fc2547` (`selection.py::job`): run a selection job command with two clocks.
-/// - `timeout`: answer wall counted from the client's `RUNNING` stderr line (or from start when `queue` is `None`).
-/// - `queue`: when `Some`, whole allowance from entry bounding both node wait and run together.
-///
 /// Returns the parsed JSON object from the last `SELECT_MARK` stdout line, or a distinct refusal reason
 /// naming `"was given no node in N s (its whole allowance)"` vs `"gave no answer in N s RUNNING"`.
 pub fn selection_job(
@@ -288,7 +269,6 @@ pub fn selection_job(
         .map_err(|e| format!("the selection job wrote unreadable json: {e}"))
 }
 
-/// One rerun plan answer priced by `cheapest_retry` (gen3 `d2a23fbd3dc3`).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct RerunPlanAnswer {
     pub modules: Vec<String>,
@@ -303,9 +283,6 @@ impl RerunPlanAnswer {
     }
 }
 
-/// gen3 `d2a23fbd3dc3` (`selection.py::retry_plans`): price optional sibling rerun plans within `budget`,
-/// keeping indices aligned (`None` on a failed read) and stopping cleanly when `budget` expires so the
-/// required ordinary proof is never lost.
 pub fn retry_plans<T, F>(specs: &[T], budget: Duration, mut eval: F) -> Vec<Option<RerunPlanAnswer>>
 where
     F: FnMut(&T) -> Result<RerunPlanAnswer, String>,
@@ -327,9 +304,6 @@ where
     answers
 }
 
-/// Apply the linked-audit filter to a rerun plan for pricing (gen3 `pushtests.py::retry_linked`):
-/// a tree audit in `audits` whose only reason is main's incoming commits (`"pair"`/`"pair_edges"`) and
-/// that `reused_ran` already ran green is left to the keeper and excluded from the retry's module count.
 pub fn retry_linked_modules(
     plan: &RerunPlanAnswer,
     audits: &BTreeSet<String>,
@@ -353,9 +327,6 @@ pub fn retry_linked_modules(
     out
 }
 
-/// gen3 `d2a23fbd3dc3` (`pushtests.py::cheapest_retry`): pick the strictly cheapest known sibling plan
-/// over `original` under the active `linked` audit policy. An unknown plan never beats a known plan,
-/// comparing proofs cannot rescue an unknown required selection, and ties keep the earlier (newer) choice.
 pub fn cheapest_retry<'a, D>(
     original_ran: &BTreeSet<String>,
     plan: &RerunPlanAnswer,
@@ -419,9 +390,6 @@ fn short12(s: &str) -> &str {
     &s[..s.char_indices().nth(12).map_or(s.len(), |(i, _)| i)]
 }
 
-/// gen3 `68ac4ba179e0` (`pushtests.py` `lane_cover`): when `on_hub` is false (`push.tests_select_job`
-/// on) and the node job gave no merge-rerun answer for `commit`, the hub never computes `rerun_plan`;
-/// the receipt is not taken and its modules run.
 pub fn lane_cover<F: FnOnce() -> BTreeSet<String>>(on_hub: bool, commit: &str, receipt_modules: &BTreeSet<String>, node_rerun: Option<&BTreeSet<String>>, hub_rerun: F) -> LaneCoverResult {
     let rerun = match node_rerun {
         Some(mods) => mods.clone(),
@@ -439,7 +407,6 @@ pub fn lane_cover<F: FnOnce() -> BTreeSet<String>>(on_hub: bool, commit: &str, r
     LaneCoverResult { covered: receipt_modules.difference(&rerun).cloned().collect(), said: Vec::new() }
 }
 
-/// A kept proof verdict recorded for `(base, head)` (gen3 `007711f0a674`).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct KeptVerdictRecord {
     pub base: String,
@@ -461,9 +428,6 @@ pub struct SamePairAnswer {
     pub notes: Vec<String>,
 }
 
-/// gen3 `007711f0a674`: an exact `(base, head)` match against a kept verdict answers directly with
-/// no selection job, unless a policy move (`moved`) or the land all-since opt-out (`!reuse_clean_merge`)
-/// requires re-selecting.
 pub fn same_pair_verdict(
     reused: Option<&KeptVerdictRecord>,
     base: &str,
@@ -512,9 +476,6 @@ fn fresh_memo(row: &MemoRow, max_age: f64, now: f64) -> bool {
     row.s.is_finite() && row.s >= 0.0 && (now - row.at) <= max_age
 }
 
-/// gen3 `2013b22e0f10` (`pushtests.py` `fit_budget`): modules left to the keeper to fit `wall * slots`.
-/// Modules in `direct` (one edge from the change) skip both slow rules (unfinished & over-cap),
-/// running as their pieces while still counting against room.
 #[allow(clippy::too_many_arguments)]
 pub fn fit_budget(
     memo: &BTreeMap<String, MemoRow>,
@@ -575,8 +536,6 @@ pub fn fit_budget(
     out
 }
 
-/// gen3 `2013b22e0f10` (`pushtests.py` `budget_order`): mandatory (`named`) tier 0, one-edge `direct`
-/// tier 1, other wider readers tier 2, domain selectors tier 3; cheapest fresh memo first within tier.
 pub fn budget_order(
     candidates: &[String],
     named: &BTreeMap<String, String>,
@@ -611,7 +570,6 @@ pub fn budget_order(
     out
 }
 
-/// Result of running budget fitting with direct one-edge slow bypass (`2013b22e0f10` + `0136448bd0dc`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DirectBudgetPlan {
     pub left: BTreeMap<String, String>,
@@ -620,8 +578,7 @@ pub struct DirectBudgetPlan {
     pub decision: BTreeMap<String, Value>,
 }
 
-/// Apply `budget_order` + `fit_budget` with direct one-edge bypass. Slow direct modules that survive
-/// ride the human note (`RUN, ONE EDGE FROM THE CHANGE`), NEVER a new signed `decision` key (`0136448bd0dc`).
+/// Apply `budget_order` + `fit_budget` with direct one-edge bypass.
 #[allow(clippy::too_many_arguments)]
 pub fn plan_budget_with_direct(
     order: &[String],
@@ -671,7 +628,6 @@ pub fn plan_budget_with_direct(
     }
 }
 
-/// Selection import traversal mode (gen3 `land/checks/select.py`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ImportMode {
     OneLevel,
@@ -713,8 +669,6 @@ fn glob_match(pattern: &str, text: &str) -> bool {
     pi == p.len()
 }
 
-/// gen3 `f50847b47493` (`select.py` `declared_loads`): resolve each loader's glob patterns against
-/// `known_names` once per pick.
 pub fn declared_loads(
     declared: &BTreeMap<String, Vec<String>>,
     known_names: &BTreeSet<String>,
@@ -744,8 +698,6 @@ fn local_prefixes(dotted: &str, known: &BTreeSet<String>) -> BTreeSet<String> {
         .collect()
 }
 
-/// gen3 `f50847b47493` + `2013b22e0f10`: one unified edge function (static imports + declared
-/// dynamic loads) drives `one-level`, `two-level`, and `closure` selection and computes `direct`.
 pub fn select_modules(
     mode: ImportMode,
     tests: &BTreeSet<String>,
@@ -855,7 +807,6 @@ pub fn select_modules(
     }
 }
 
-/// Inputs for gen3 `e72ebc07cfef` + `91eb7556d9` Go/Rust build-reach selection in `push-hook select`.
 pub struct BuildReachInput<'a> {
     pub changed: &'a [String],
     pub modules: &'a BTreeMap<String, String>,
@@ -864,8 +815,6 @@ pub struct BuildReachInput<'a> {
     pub crate_inputs: &'a BTreeMap<String, Vec<String>>,
 }
 
-/// Merge Go and Rust build-reach hits (`e72ebc07cfef`) into a `select_modules` pick so `push-hook select`
-/// carries them through `selected`, `direct`, `why`, and downstream budget planning.
 pub fn extend_with_build_reach(
     pick: &mut SelectionPick,
     tests: &BTreeSet<String>,
@@ -1451,9 +1400,6 @@ fn go_unit_packages(lines: &[String], go_roots: &[String]) -> Vec<String> {
     pkgs
 }
 
-/// gen3 `e72ebc07cfef` + `91eb7556d9` (`land/checks/select.py::_build_reach` + `_go_selected`):
-/// select test modules whose code uses (subclasses, calls, reads, re-exports, literal `getattr`,
-/// lazy `__getattr__`, or per-scope alias) a unit that builds a Go package reached by `changed`.
 pub fn select_go_build_reach(
     changed: &[String],
     tests: &BTreeSet<String>,
@@ -1503,8 +1449,6 @@ pub fn select_go_build_reach(
     out
 }
 
-/// gen3 `e72ebc07cfef` + `91eb7556d9` (`land/checks/select.py::_build_reach` + `cargodomain.domain_tests`):
-/// select test modules whose code uses a unit that builds a Rust crate reached by `changed`.
 pub fn select_rust_build_reach(
     changed: &[String],
     tests: &BTreeSet<String>,

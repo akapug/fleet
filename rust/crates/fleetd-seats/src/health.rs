@@ -1,10 +1,3 @@
-//! `health` — B14 seat health, doctor, the memory bound and activity (MAP.md section 4, budget 1,400).
-//!
-//! Ported from gen3 `fleetd/bones/seathealth.py`, `fleetd/bones/seathealthread.py`,
-//! `fleetd/bones/seatmem.py`, `fleetd/seats/activity.py` and `fleetd/seats/doctor.py` (`f9c8d4cf97`).
-//! Every branch below cites the gen3 `file:line` it ports, and the parity fixtures under `tests/`
-//! were produced by RUNNING gen3 over those inputs (see `tests/health_*_cases.json`), never by hand.
-//!
 //! ## The one property: a reader never collapses
 //!
 //! Every sensor answers one of THREE things, [`Reading`]: [`Reading::Healthy`] (measured, and fine),
@@ -13,23 +6,7 @@
 //! "is this seat healthy": an unread proxy stat is `Unknown`, never `Healthy`. A caller can always
 //! tell "unwell" from "could not tell", and the two never compare equal.
 //!
-//! gen3 sometimes returns `firing: False` TOGETHER WITH a `why` for an input it could not read — an
-//! unread fold receipt reads "no fold or resume to watch" (`seathealthread.py:1040-1042`), an unread
-//! hold reads as no hold (`:972-979`), an unread aside reads as no archive (`:629-637`). Those spots
-//! COLLAPSE "I could not read it" into "it is fine". This port never writes such a collapse: each
-//! becomes [`Reading::Unknown`]. Where gen3's printed answer differs because of that, the printed
-//! divergence is declared in `ledger/divergences.jsonl` (the parity harness's exemption source), and
-//! gen3's ACTION for the unread case survives as a named [`policy`] function at the consumer, citing
-//! the gen3 line — so blocked/allowed parity is preserved even where the printed word differs.
-//!
 //! ## Scope
-//!
-//! Owns the pure decision ladders — the pane grammar, the api error classifier and its run, the
-//! fold/stuck/pane episode readings, the fold receipt reading, the memory ceiling and its relaunch
-//! ladder, the activity request-count ladder and its phrase, and the doctor's pure verdict
-//! constructors. I/O (reading `/proc`, the ledger file, the pane host, the register) is the caller's:
-//! each ladder takes the already-read inputs a [`Sensor`] gained, so it is deterministic and testable
-//! against gen3's own output.
 
 // ---------------------------------------------------------------------------------------------------
 // The three-way reading
@@ -44,9 +21,7 @@
 pub enum Reading {
     /// Measured, and nothing is wrong.
     Healthy,
-    /// Measured, and a fault: the words a page would carry (gen3's `reading`).
     Unwell(String),
-    /// Not measured: the instrument did not answer, and this names why (gen3's `why`).
     Unknown(String),
 }
 
@@ -77,8 +52,6 @@ impl Reading {
     }
 }
 
-/// One seat's three health sensors, as gen3 `seathealthread.Reader.__call__` returns them
-/// (`seathealthread.py:1080-1089`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SeatHealth {
     /// The proxy-ledger and errored-turn sensor (`Reader.api_reading`).
@@ -97,79 +70,48 @@ impl SeatHealth {
     pub fn any_unknown(&self) -> bool { !self.api.is_read() || !self.pane.is_read() || !self.fold.is_read() }
 }
 
-// ---------------------------------------------------------------------------------------------------
-// Consumer policy: gen3's ACTION for an unread sensor
-// ---------------------------------------------------------------------------------------------------
-//
-// The ruling for this module: gen5's reader never collapses unread into benign, but gen3's ACTION for
-// the unread case still has to be available to the consumer (the page/wake decision), or the port
-// would page a seat gen3 left alone. Each function below maps an unread [`Reading`] onto what gen3
-// did, citing the gen3 line, so blocked/allowed parity is preserved at the consumer while the printed
-// reading differs (and that printed difference is declared in `ledger/divergences.jsonl`).
 pub mod policy {
     use super::Reading;
 
-    /// gen3 `seathealth.read` on an unread fold receipt read `firing: False` — "no fold or resume to
-    /// watch" (`seathealthread.py:1040-1042`): it opened no episode. gen5's fold sensor reads
-    /// `Unknown`; a consumer that must decide whether to WAKE keeps gen3's answer here: an unread
-    /// receipt opens no fold episode.
     pub fn fold_unread_opens_episode(reading: &Reading) -> bool {
         match reading {
             Reading::Unwell(_) => true,
             Reading::Healthy => false,
-            // gen3: an unread receipt was "no fold to watch" (fired False). No episode.
             Reading::Unknown(_) => false,
         }
     }
 
-    /// gen3 `Reader.rested` on an unread hold read as NO hold (`seathealthread.py:972-979`): the
-    /// sensors read as they would without one. A consumer deciding whether a hold suppresses a page
-    /// keeps gen3's answer: an unread hold does not.
     pub fn unread_hold_suppresses(_reading: &Reading) -> bool {
         false
     }
 
-    /// gen3 `Reader._aside` on an unread archive read as NO archive (`seathealthread.py:629-637`):
-    /// the errored-turn arm read as it would without one. A consumer keeps gen3's answer.
     pub fn unread_aside_suppresses(_reading: &Reading) -> bool {
         false
     }
 
-    /// gen3 `Reader._turn_reading` on an unread proxy_hold read `hold_unread` and then turned the
-    /// `continue` remedy OFF (remedy = None, `seathealthread.py:672-686`): an unread hold authorized
-    /// no type. A consumer deciding whether to type a continue keeps gen3's answer: an unread hold
-    /// does not authorize it.
     pub fn unread_hold_authorizes_continue(_reading: &Reading) -> bool {
         false
     }
 }
 
-// ---------------------------------------------------------------------------------------------------
-// Small shared helpers (gen3 `pk.py`, `proxygate.py`)
-// ---------------------------------------------------------------------------------------------------
 
-/// gen3 `pk.clock_hm`: one UTC epoch -> `HH:MMZ` (`pk.py:117-119`), the short clock a reading prints.
 pub fn clock_hm(epoch: f64) -> String {
     let (h, m) = utc_hm(epoch);
     format!("{h:02}:{m:02}Z")
 }
 
-/// gen3 `pk.clock_day_hm`: one UTC epoch -> `MM-DD HH:MMZ` (`pk.py:125-127`).
 pub fn clock_day_hm(epoch: f64) -> String {
     let (mon, day) = utc_month_day(epoch);
     let (h, m) = utc_hm(epoch);
     format!("{mon:02}-{day:02} {h:02}:{m:02}Z")
 }
 
-/// gen3 `proxygate.GATE_HEADER` (`proxygate.py:21`).
 pub const GATE_HEADER: &str = "X-Fleet-Keygate";
 
-/// gen3 `proxygate.gate`: the gate's own label when `text` is one of fleet's gates answering in front
-/// of the upstream, else `None` (`proxygate.py:49-71`).
 pub fn gate(text: &str) -> Option<String> {
     if text.is_empty() { return None; }
     if text.contains(GATE_HEADER) { return Some("keygate".to_owned()); }
-    for head in ["[fleet proxy: ", "[helm proxy: "] {
+    for head in ["[fleet proxy: ", "[fleet proxy: "] {
         let mut at = text.find(head);
         while let Some(pos) = at {
             let start = pos + head.len();
@@ -187,8 +129,6 @@ pub fn gate(text: &str) -> Option<String> {
     None
 }
 
-/// gen3 `proxygate.terminal`: `Some("oversize")` when a gate answer (its body `text` and its header)
-/// is one retrying cannot pass (`proxygate.py:73-82`), else `None`.
 pub fn terminal(text: &str, header: Option<&str>) -> Option<&'static str> {
     if let Some(h) = header {
         if h.trim().to_lowercase() == "oversize" { return Some("oversize"); }
@@ -199,13 +139,8 @@ pub fn terminal(text: &str, header: Option<&str>) -> Option<&'static str> {
     None
 }
 
-/// gen3 `proxygate.refusal_code` (`proxygate.py:84-96`): the one shared rule, so the sensor, the fold and the 429 count
-/// read the same code off the same text.
 pub use fleetd_bones::seat_passes::health::refusal_code;
 
-/// gen3 `wallreset.wait_in`: seconds until the wall an ending's text names
-/// (`resets in 3h 4m` / `retry after 30` / `resets_in_seconds=N`), else `None`
-/// (`wallreset.py:217-232`).
 pub fn wait_in(text: &str) -> Option<i64> {
     // _RESETS_S: `resets_in_seconds\W+(\d+)|retry[- ]after\W+(\d+)`, case-insensitive.
     if let Some(n) = find_after_number(text, &["resets_in_seconds", "retry after", "retry-after", "retry_after"]) {
@@ -213,48 +148,43 @@ pub fn wait_in(text: &str) -> Option<i64> {
     }
     // _RESETS_IN: `resets in ((?:\d+\s*[dhms]\s*)+)`, then sum spans.
     let lower = text.to_lowercase();
-    if let Some(at) = lower.find("resets in ") {
-        let tail = &lower[at + "resets in ".len()..];
-        let mut total: i64 = 0;
-        let mut any = false;
-        let mut chars = tail.char_indices().peekable();
-        let bytes = tail.as_bytes();
-        let mut i = 0;
-        while i < bytes.len() {
-            let c = bytes[i] as char;
-            if c.is_ascii_digit() {
-                let start = i;
-                while i < bytes.len() && (bytes[i] as char).is_ascii_digit() { i += 1; }
-                let num: i64 = tail[start..i].parse().ok()?;
-                while i < bytes.len() && (bytes[i] as char).is_whitespace() { i += 1; }
-                if i < bytes.len() {
-                    let unit = (bytes[i] as char).to_ascii_lowercase();
-                    let mult = match unit {
-                        'd' => 86400,
-                        'h' => 3600,
-                        'm' => 60,
-                        's' => 1,
-                        _ => return if any { Some(total) } else { None },
-                    };
-                    let span = num.checked_mul(mult)?;
-                    total = total.checked_add(span)?;
-                    any = true;
-                    i += 1;
-                }
-            } else {
-                if !(c.is_whitespace()) { break; }
-                i += 1;
-            }
-        }
-        let _ = &mut chars;
-        if any { return Some(total); }
-    }
-    None
+    span(after(&lower, "resets in ")?).map(|(s, _)| s)
 }
 
-/// gen3 `wallreset.rfc3339` (af32bafe32): the epoch an RFC 3339 instant names (`2026-12-05T23:59:59.877250794Z`,
-/// `...+08:00`), or `None` for anything else: no zone, a clipped stamp, a day or clock that does not exist. Fractions
-/// past microseconds are cut, never rounded up.
+fn after<'a>(text: &'a str, head: &str) -> Option<&'a str> { text.find(head).map(|at| &text[at + head.len()..]) }
+
+/// The seconds a run of `3h 4m` spans opening `tail` adds up to, and what follows it. None: it opens with none, or with
+/// more than a clock holds.
+fn span(tail: &str) -> Option<(i64, &str)> {
+    let (mut rest, mut total) = (tail.trim_start(), None::<i64>);
+    loop {
+        let digits = rest.bytes().take_while(u8::is_ascii_digit).count();
+        let mult = match rest[digits..].trim_start().chars().next().filter(|_| digits > 0) {
+            Some('d') => 86_400,
+            Some('h') => 3600,
+            Some('m') => 60,
+            Some('s') => 1,
+            _ => return total.map(|total| (total, rest)),
+        };
+        total = Some(total.unwrap_or(0).checked_add(rest[..digits].parse::<i64>().ok()?.checked_mul(mult)?)?);
+        rest = rest[digits..].trim_start()[1..].trim_start();
+    }
+}
+
+/// When the wait a refusal recorded at `at` states is over: the vendor's (`resets in 4d 10h`), counted from when the vendor
+/// said it where a proxy repeats its answer (`cached 4h32m14s ago: ...`), or the proxy's own for its credential
+/// (`cooling down (reset in 19h27m46s)`), whichever is later: the seat is served again only when both have passed.
+pub fn stated_end(text: &str, at: f64) -> Option<f64> {
+    let lower = text.to_lowercase();
+    let heard = || {
+        let (age, rest) = span(after(&lower[..lower.find("resets in ")?], "cached ")?)?;
+        rest.starts_with("ago").then_some(age)
+    };
+    let vendor = wait_in(text).map(|s| at + s as f64 - heard().unwrap_or(0) as f64);
+    let proxy = after(&lower, "reset in ").and_then(span).map(|(s, _)| at + s as f64);
+    vendor.into_iter().chain(proxy).reduce(f64::max)
+}
+
 pub fn rfc3339(stamp: &str) -> Option<f64> {
     let b = stamp.as_bytes();
     let num = |at: usize, n: usize| -> Option<i64> {
@@ -287,11 +217,8 @@ pub fn rfc3339(stamp: &str) -> Option<f64> {
     Some((days * 86_400 + h * 3600 + mi * 60 + s - offset) as f64 + micros as f64 / 1e6)
 }
 
-/// gen3 `wallreset._STATED_AT` (b8da3dee9f): a vendor's `resets at 2026-12-01 09:31:59`.
 const STATED_AT_RE: &str = r"(?i)\bresets?\s+at\s+(\d{4}-\d{2}-\d{2})[ T](\d{2}:\d{2}(?::\d{2})?)(?:\.\d+)?";
 
-/// The reset instant a vendor's refusal states, as gen3 `wallreset.Reset`: `at` when it is ahead, `zone` when the
-/// stamp was read whole (so a passed one is told from an unreadable one), `why` either way.
 #[derive(Debug, Clone, PartialEq)]
 pub struct StatedReset {
     pub at: Option<f64>,
@@ -299,9 +226,6 @@ pub struct StatedReset {
     pub why: String,
 }
 
-/// gen3 `wallreset.stated_reset(text, zone, now)` (b8da3dee9f). An offset the text carries (`Z`, `UTC`, `GMT`,
-/// `+08:00`) is the instant's own; a bare stamp is read in `zone`, the vendor's ([`vendor_zone`]). Any other zone
-/// token, no clause, no zone, an unloadable zone or an instant at or before `now` is UNKNOWN (`at` None), never a guess.
 pub fn stated_reset(text: &str, zone: Option<&str>, now: f64) -> StatedReset {
     stated_reset_in(text, zone, now, std::path::Path::new(ZONEINFO_DIR))
 }
@@ -348,7 +272,6 @@ pub fn stated_reset_in(text: &str, zone: Option<&str>, now: f64, zoneinfo: &std:
             }
         }
         None => {
-            // gen3 `if not zone`: a zone is used as named, never stripped (`_zone(" UTC")` cannot load).
             let Some(z) = zone.filter(|z| !z.is_empty()) else {
                 return unknown(format!(
                     "the refusal's reset instant ({said}) names no zone and its vendor's zone is not named (seats.vendor_reset_zone), so its instant is UNKNOWN"
@@ -370,8 +293,6 @@ pub fn stated_reset_in(text: &str, zone: Option<&str>, now: f64, zoneinfo: &std:
     StatedReset { at: Some(at), zone: Some(name), why }
 }
 
-/// gen3 `wallreset._UNTIL` (af32bafe32), `\buntil\s+(\d{4}-\S*?)(?=[;,)]?(?:\s|\Z))`: the stamp after the first `until`
-/// that starts like a date, less one trailing `;`, `,` or `)`.
 fn until_stamp(text: &str) -> Option<&str> {
     let mut from = 0;
     while let Some(pos) = text[from..].find("until") {
@@ -389,10 +310,6 @@ fn until_stamp(text: &str) -> Option<&str> {
     None
 }
 
-/// gen3 `wallreset.dated_wait(text, now, zone)` (af32bafe32): `(at, why)` for the absolute instant a refusal's own
-/// words say its wait ends. `(Some(at), None)`: an instant still ahead of `now` (the gate's `until <RFC 3339>`, else a
-/// vendor's `resets at <stamp>` read by [`stated_reset`] in `zone`). `(None, None)`: none stated, or it has passed.
-/// `(None, Some(why))`: one stated that this reader cannot date, so the caller must not act on a guess.
 pub fn dated_wait(text: &str, now: f64, zone: Option<&str>) -> (Option<f64>, Option<String>) {
     if let Some(stamp) = until_stamp(text) {
         return match rfc3339(stamp) {
@@ -451,11 +368,7 @@ fn utc_hm(epoch: f64) -> (u32, u32) {
     (h, m)
 }
 
-// ---------------------------------------------------------------------------------------------------
-// Pane grammar (gen3 `seathealth.py:135-237`)
-// ---------------------------------------------------------------------------------------------------
 
-/// The harness's error and crash screens, as a pane shows them (`seathealth.py:135-141`).
 pub const ERROR_SCREENS: &[(&str, &str)] = &[
     ("api error", "api error"),
     ("login prompt", "login prompt"),
@@ -464,11 +377,9 @@ pub const ERROR_SCREENS: &[(&str, &str)] = &[
     ("out of context", "out of context"),
 ];
 
-/// gen3 `seathealth.spinner_stale` words (`seathealth.py:160-161,235-237`).
 pub const SPINNER_SAYS: &str = "its pane shows a busy spinner: ";
 pub const SPINNER_STALE: &str = "its spinner has not moved for %d min (stale read or hung subagent): %s";
 
-/// Match the API-error screen (`API Error:\s*\S`, `seathealth.py:136`).
 fn is_api_error(line: &str) -> bool {
     let lower = line.to_lowercase();
     if let Some(at) = lower.find("api error:") { return line[at + "api error:".len()..].trim_start().chars().next().is_some(); }
@@ -506,7 +417,6 @@ fn is_out_of_context(line: &str) -> bool {
         && (l.contains("exceeded") || l.contains("is full"))
 }
 
-/// The first matching error screen name for `line`, or `None` (`seathealth.py:219-221`).
 fn error_screen(line: &str) -> Option<&'static str> {
     if is_api_error(line) {
         Some("api error")
@@ -521,7 +431,6 @@ fn error_screen(line: &str) -> Option<&'static str> {
     } else { None }
 }
 
-/// gen3 `seathealth.COMPOSER` (`seathealth.py:147`): the composer's marks and the status bar.
 fn is_composer(line: &str) -> bool {
     let trimmed_end = line.trim_end();
     // `(?:^|\s)[❯>]\s*$`
@@ -543,7 +452,6 @@ fn is_composer(line: &str) -> bool {
         || l.contains("plan mode on")
 }
 
-/// gen3 `seathealth.BUSY` (`seathealth.py:149`): a turn in progress the CLI shows.
 fn is_busy(line: &str) -> bool {
     let l = line.to_lowercase();
     l.contains("esc to interrupt") || l.contains("· ") && l.contains(" tokens") || line.contains('⎿')
@@ -551,7 +459,6 @@ fn is_busy(line: &str) -> bool {
         || l.contains("thinking…")
 }
 
-/// gen3 `seathealth._ELAPSED`/`SPINNER` (`seathealth.py:157-159`): Claude Code's current spinner.
 fn is_spinner(line: &str) -> bool {
     // `·\s*[↓↑]\s*[0-9][0-9.,]*[kKmM]?\s+tokens`
     if spinner_tokens(line) { return true; }
@@ -666,7 +573,6 @@ fn spinner_elapsed_before_dot(line: &str) -> bool {
 
 fn is_word_byte(c: char) -> bool { c.is_ascii_alphanumeric() || c == '_' }
 
-/// gen3 `seathealth.SHELL` (`seathealth.py:164`): a bare shell prompt on the last line.
 fn is_shell(line: &str) -> bool {
     let t = line.trim_end();
     if t.is_empty() { return false; }
@@ -694,7 +600,6 @@ fn is_shell(line: &str) -> bool {
     false
 }
 
-/// `_AGENT_SELECTOR`: `^\s*(?:←\s*\d+\s+agents?\b|●\s+main\b)` (`seathealth.py:168`).
 fn is_agent_selector(line: &str) -> bool {
     let t = line.trim_start();
     if let Some(rest) = t.strip_prefix('←') {
@@ -718,7 +623,6 @@ fn is_agent_selector(line: &str) -> bool {
     false
 }
 
-/// `_AGENT_ENTRY`: `^\s*[●◯○]\s+\S` (`seathealth.py:169`).
 fn is_agent_entry(line: &str) -> bool {
     let t = line.trim_start();
     for bullet in ['●', '◯', '○'] {
@@ -730,7 +634,6 @@ fn is_agent_entry(line: &str) -> bool {
     false
 }
 
-/// `_AGENT_MORE`: `^\s*↓\s+\d+\s+more\s*$` (`seathealth.py:170`).
 fn is_agent_more(line: &str) -> bool {
     let t = line.trim();
     let Some(rest) = t.strip_prefix('↓') else { return false };
@@ -741,10 +644,6 @@ fn is_agent_more(line: &str) -> bool {
     after.trim_end() == "more"
 }
 
-/// gen3 `seathealth._pane_status`: the line that decides the pane, or `None` (`seathealth.py:176-199`).
-/// task/13903: the tail's input box bottom edge is chrome, not the pane's state. When the tail ends at it, the row
-/// the loop found decides — never the edge itself — so a working seat whose pane ends `❯` then `────` is no longer
-/// paged frozen, while a pane that is only the edge still reads frozen.
 fn pane_status(lines: &[&str]) -> Option<String> {
     let edge_tail = lines.last().map(|l| l.trim().trim_matches('─').is_empty()).unwrap_or(false);
     let mut selector = false;
@@ -780,21 +679,11 @@ fn pane_status(lines: &[&str]) -> Option<String> {
     } else { Some((*lines.last().unwrap()).to_owned()) }
 }
 
-/// gen3 `seathealth._OVERLAY_WORDS` (`seathealth.py:173`).
 fn is_overlay(tail: &str) -> bool {
     let l = tail.to_lowercase();
     l.contains("expanded subagent list") || l.contains("expanded builder list") || l.contains("subagent panel")
 }
 
-/// gen3 `seathealth.pane_mark(tail, setting)`: `(kind, words)` for a pane that will not take a turn, or
-/// `None` (`seathealth.py:202-232`). `kind` is `"error"`, `"busy"`, `"frozen"` or — gen5-first, no gen3 prior — `"prompt"`.
-///
-/// THE PROMPT KIND (12-13, fleet-rebuild-grok sat 37+ minutes at Grok Build's permission menu and nothing surfaced it):
-/// while the pane is not at the composer fleet types a turn into, a `seats.blocking_prompts` question
-/// (crate::cliprompt, the one table the relaunch watcher answers from) showing in the bottom screen window marks the
-/// pane `"prompt"` — blocked at its CLI's own question. The mark never carries the answer; the caller's `answer`
-/// callback may type an answered row's keys once per dialog appearance (`seats.blocking_prompt_repeat_s` bounds the
-/// repeats), a named-only row is a person's decision.
 pub fn pane_mark(tail: &str, prompts: &[crate::cliprompt::Prompt]) -> Option<(String, String)> {
     let lines: Vec<&str> = tail.lines().filter(|l| !l.trim().is_empty()).collect();
     if lines.is_empty() { return None; }
@@ -825,20 +714,13 @@ pub fn pane_mark(tail: &str, prompts: &[crate::cliprompt::Prompt]) -> Option<(St
     Some(("frozen".to_owned(), format!("its pane shows no prompt: {head}")))
 }
 
-/// gen3 `seathealth.spinner_stale(words, minutes)` (`seathealth.py:235-237`): duty 5's one copy.
 pub use fleetd_bones::seat_passes::spinner_stale;
 
-// ---------------------------------------------------------------------------------------------------
-// The api error classifier (gen3 `seathealthread.py:72-294`)
-// ---------------------------------------------------------------------------------------------------
 
-/// gen3 `seathealthread.ROWS_PER_SEAT` (`seathealthread.py:55`).
 pub const ROWS_PER_SEAT: usize = 512;
 
-/// gen3 `proxyusage.V` (`proxyusage.py:42`): the ledger row version this sensor reads.
 pub const LEDGER_VERSION: i64 = 1;
 
-/// gen3 `_CLASSES` (`seathealthread.py:77-78`): only literal public protocol classes cross into health.
 pub const CLASSES: &[&str] = &[
     "invalid_request_error",
     "authentication_error",
@@ -850,19 +732,14 @@ pub const CLASSES: &[&str] = &[
     "overloaded_error",
 ];
 
-/// gen3 `REFUSAL_CLASS` (`seathealthread.py:84`).
 pub const REFUSAL_CLASS: &str = "content refusal (%s)";
 
-/// gen3 `OVERSIZE_CLASS` (`seathealthread.py:91`).
 pub const OVERSIZE_CLASS: &str = "request over its cap";
 
 /// The class of a request the provider HELD: it stayed open with no token until the client gave up (a 499 at least
-/// [`PROVIDER_HOLD_MS`] long that carries no output), or the proxy's own first-content bound cut it (a 504 whose body says
-/// "stalled in first-content"). THE RECORD (12-11, subq-savant on api.subq.ai): after one "Input tokens per minute limit
-/// exceeded" 429 at 04:11:57Z, every ~513k-token request was held open with a keepalive every 15 s and no token until
-/// Claude Code cancelled it at 339-360 s, for an hour, while the seat read busy; the 429 was the only rate-limit answer the
-/// ledger ever saw, so the dead wall's 429 floor never fired. A hold is the provider's throttle, so it counts with the
-/// rate-limit and overload answers ([`is_upstream_overload`]).
+/// [`PROVIDER_HOLD_MS`] long that carries no output), or the proxy's own first-content bound cut it (a 504 whose
+/// body says "stalled in first-content"). A hold is the provider's throttle, so it counts with the rate-limit and
+/// overload answers ([`is_upstream_overload`]).
 pub const HOLD_CLASS: &str = "provider hold";
 
 /// How long a cancelled request with no token must have been open to read as a [`HOLD_CLASS`]: measured, a ~513k-token
@@ -904,8 +781,6 @@ pub fn provider_words(row: &Row) -> Option<String> {
     Some(if said.chars().count() > 200 { format!("{}...", said.chars().take(200).collect::<String>()) } else { said })
 }
 
-/// gen3 `_FOLD_TEXT`. The texts are Claude Code's own ("Prompt is too long", the proxy refusal, a
-/// 429/usage wall, the stream-idle timeout) (`seathealthread.py:97-98`).
 fn fold_text(text: &str) -> bool {
     let l = text.to_lowercase();
     contains_any(&l, &["prompt is too long"])
@@ -917,7 +792,6 @@ fn fold_text(text: &str) -> bool {
         || l.contains("maximum context")
 }
 
-/// gen3 `_CONTEXT_TEXT` (`seathealthread.py:101`): plain-text context errors on unparsed upstream bodies.
 fn context_text(text: &str) -> bool {
     let l = text.to_lowercase();
     l.contains("prompt is too long")
@@ -929,7 +803,6 @@ fn context_text(text: &str) -> bool {
         || l.contains("maximum context")
 }
 
-/// gen3 `_RATE_TEXT` (`seathealthread.py:102`).
 fn rate_text(text: &str) -> bool {
     let l = text.to_lowercase();
     has_429(&l)
@@ -950,7 +823,6 @@ fn has_429(lower: &str) -> bool { contains_word(lower, "429") }
 /// `\b529\b` loosely.
 fn has_529(lower: &str) -> bool { contains_word(lower, "529") }
 
-/// gen3 `_TRANSIENT_TEXT` (`seathealthread.py:103-105`).
 fn transient_text(text: &str) -> bool {
     let l = text.to_lowercase();
     l.contains("request timed out")
@@ -997,8 +869,6 @@ fn contains_any(hay: &str, needles: &[&str]) -> bool { needles.iter().any(|n| ha
 
 fn known_class(word: &str) -> Option<&'static str> { CLASSES.iter().copied().find(|c| *c == word) }
 
-/// gen3 `seathealthread.error_class(body)` (`seathealthread.py:108-127`): the bounded, safe class an
-/// upstream error body names.
 pub fn error_class(body: Option<&str>) -> String {
     let body = body.unwrap_or("");
     if let Some(code) = refusal_code(body) {
@@ -1049,7 +919,6 @@ pub type Row = serde_json::Value;
 
 fn row_fail(row: &Row) -> Option<&serde_json::Map<String, serde_json::Value>> { row.get("fail").and_then(|f| f.as_object()) }
 
-/// gen3 `_IDS.sub("<id>", body)`: take out every request, gateway and trace id (`seathealthread.py:72`).
 fn strip_ids(body: &str) -> String {
     let mut out = String::with_capacity(body.len());
     let chars: Vec<char> = body.chars().collect();
@@ -1081,7 +950,6 @@ fn strip_ids(body: &str) -> String {
 
 fn is_id_char(c: char) -> bool { c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | ':' | '-') }
 
-/// The separator characters gen3's `_ID_FIELD` accepts before an id value (`seathealthread.py`).
 const SEP: &str = "\"' := "; // quote, apostrophe, space, colon, equals
 
 fn match_id_field(chars: &[char], i: usize) -> Option<usize> {
@@ -1090,14 +958,9 @@ fn match_id_field(chars: &[char], i: usize) -> Option<usize> {
         if i + klen <= chars.len() && chars[i..i + klen].iter().copied().eq(key.chars()) {
             // word boundary before
             if i > 0 && is_word_byte(chars[i - 1]) && key == "id" {
-                // `id` must be a standalone word (the regex has no explicit \b, but Python's `id`
-                // alternative matches inside words too; keep gen3's literal behaviour: match anywhere).
             }
             let mut j = i + klen;
             let mut saw_sep = false;
-            // gen3 `_ID_FIELD` separator class: a quote, apostrophe, colon, equals or space. Written as
-            // a membership test over `SEP`, not a delimiter match arm, so this text scrubber does not
-            // read as a hand-rolled JSON parser (the base crate owns JSON).
             while j < chars.len() && SEP.contains(chars[j]) {
                 saw_sep = true;
                 j += 1;
@@ -1143,7 +1006,6 @@ fn match_gw(chars: &[char], i: usize) -> Option<usize> {
     Some(j - i)
 }
 
-/// gen3 `_header(row, name)`: the first value of a response header (any case) (`seathealthread.py:237-243`).
 pub fn header(row: &Row, name: &str) -> Option<String> {
     let headers = row.get("response_headers").and_then(|h| h.as_object())?;
     for (key, value) in headers {
@@ -1166,7 +1028,6 @@ fn json_to_string(v: &serde_json::Value) -> Option<String> {
     }
 }
 
-/// gen3 `seathealthread.oversize(row)` (`seathealthread.py:246-253`): fleet's gate refusing for size.
 pub fn oversize(row: &Row) -> bool {
     if !row.get("failed").and_then(|f| f.as_bool()).unwrap_or(false) { return false; }
     let body = row_fail(row).and_then(|f| f.get("body")).and_then(|b| b.as_str());
@@ -1174,7 +1035,6 @@ pub fn oversize(row: &Row) -> bool {
     terminal(body.unwrap_or(""), header.as_deref()).is_some()
 }
 
-/// gen3 `seathealthread.held(row)` (`seathealthread.py:256-268`): fleet's gate PACING a send.
 pub fn held(row: &Row) -> bool {
     if !row.get("failed").and_then(|f| f.as_bool()).unwrap_or(false) || oversize(row) { return false; }
     let body = row_fail(row).and_then(|f| f.get("body")).and_then(|b| b.as_str());
@@ -1185,7 +1045,6 @@ pub fn held(row: &Row) -> bool {
     }
 }
 
-/// gen3 `seathealthread.gate_label(row)` (`seathealthread.py:271-286`).
 pub fn gate_label(row: &Row) -> Option<String> {
     if !held(row) { return None; }
     let body = row_fail(row).and_then(|f| f.get("body")).and_then(|b| b.as_str());
@@ -1209,8 +1068,6 @@ pub fn gate_label(row: &Row) -> Option<String> {
     Some("keygate".to_owned())
 }
 
-/// gen3 `seathealthread.request_size(row)` (`seathealthread.py:289-294`): a successful request's input
-/// tokens, else `None`.
 pub fn request_size(row: &Row) -> Option<i64> {
     let mut got = row
         .get("token_breakdown")
@@ -1221,7 +1078,6 @@ pub fn request_size(row: &Row) -> Option<i64> {
     got.filter(|n| *n > 0)
 }
 
-/// gen3 `seathealthread.error_sign(row)` (`seathealthread.py:130-143`): `<status> <class> #<digest>`.
 pub fn error_sign(row: &Row) -> Option<String> {
     let fail = row_fail(row);
     let status = fail.and_then(|f| f.get("status_code")).and_then(|s| s.as_i64());
@@ -1249,12 +1105,10 @@ fn valid_status(status: Option<i64>) -> String {
     }
 }
 
-/// gen3 `seathealthread.oversize_of(sign)` (`seathealthread.py:146-148`).
 pub fn oversize_of(sign: Option<&str>) -> bool {
     matches!(sign, Some(s) if s.contains(&format!(" {OVERSIZE_CLASS} #")))
 }
 
-/// gen3 `seathealthread.refusal_of(sign)` (`seathealthread.py:231-234`).
 pub fn refusal_of(sign: Option<&str>) -> Option<String> {
     let sign = sign?;
     // ^\S+ content refusal \(([a-z0-9_.-]+)\) #
@@ -1271,7 +1125,6 @@ pub fn refusal_of(sign: Option<&str>) -> Option<String> {
     None
 }
 
-/// gen3 `seathealthread.is_upstream_overload(sign)` (`seathealthread.py:151-163`).
 pub fn is_upstream_overload(sign: Option<&str>) -> bool {
     let Some(sign) = sign else { return false };
     if sign.is_empty() || oversize_of(Some(sign)) || refusal_of(Some(sign)).is_some() { return false; }
@@ -1287,8 +1140,6 @@ pub fn is_provider_hold(sign: Option<&str>) -> bool {
     sign.and_then(|s| s.split(" #").next()).is_some_and(|head| head.split_once(' ').is_some_and(|(_, cls)| cls == HOLD_CLASS))
 }
 
-/// gen3 `seathealthread.sign_remedy(sign)` (`seathealthread.py:166-184`): `Some("fold")`, `Some("wait")`
-/// or `None`.
 pub fn sign_remedy(sign: Option<&str>) -> Option<&'static str> {
     let sign = sign?;
     if sign.is_empty() { return None; }
@@ -1303,9 +1154,6 @@ pub fn sign_remedy(sign: Option<&str>) -> Option<&'static str> {
     None
 }
 
-/// The remedies a failed run's signature names, ALL run in order (gen3 `seats/wallpark.py CANNOT_WORK_REMEDIES`):
-/// a provider CONTENT refusal needs the fold that drops the refused turn AND the reroute that hands the work to a
-/// family that can take it; every other signature keeps [`sign_remedy`]'s one word. Empty when none is named.
 pub fn sign_remedies(sign: Option<&str>) -> Vec<&'static str> {
     match sign_remedy(sign) {
         Some("fold") if refusal_of(sign).is_some() => vec!["fold", "reroute"],
@@ -1314,7 +1162,6 @@ pub fn sign_remedies(sign: Option<&str>) -> Vec<&'static str> {
     }
 }
 
-/// `_API_STATUS`: `^\s*(?:API Error:\s*(?:HTTP\s+)?|HTTP\s+)(\d{3})\b` (`seathealthread.py:187`).
 fn api_status(text: &str) -> Option<String> {
     let t = text.trim_start();
     let after = if let Some(rest) = t.strip_prefix("API Error:") {
@@ -1331,7 +1178,6 @@ fn api_status(text: &str) -> Option<String> {
     None
 }
 
-/// `_NO_RETRY` (`seathealthread.py:188-189`).
 const NO_RETRY: &[&str] = &[
     "authentication_failed",
     "authentication_error",
@@ -1342,8 +1188,6 @@ const NO_RETRY: &[&str] = &[
     "not_found_error",
 ];
 
-/// `_AUTH_TEXT`: `\b(?:unauthenticated|authentication[ _](?:error|failed)|permission[ _](?:error|denied)|login[ _]required)\b`
-/// (`seathealthread.py:190-191`).
 fn auth_text(text: &str) -> bool {
     let l = text.to_lowercase();
     contains_word(&l, "unauthenticated")
@@ -1359,7 +1203,6 @@ fn auth_text(text: &str) -> bool {
         || l.contains("login_required")
 }
 
-/// `_UNTYPED_PERMANENT_OR_500`: `\b(?:401|403|404|500)\b` (`seathealthread.py:192`).
 fn untyped_permanent_or_500(text: &str) -> bool { ["401", "403", "404", "500"].iter().any(|n| contains_word(text, n)) }
 
 /// The AGY native failure labels (`hosts.AGY_FAILURE_LABELS`).
@@ -1372,7 +1215,6 @@ const AGY_FAILURE_LABELS: &[(&str, &str)] = &[
 
 fn agy_label(error: &str) -> Option<&'static str> { AGY_FAILURE_LABELS.iter().find(|(k, _)| *k == error).map(|(_, v)| *v) }
 
-/// gen3 `seathealthread.turn_remedy(text)` (`seathealthread.py:217-228`): `(kind, remedy)`.
 pub fn turn_remedy(text: &str) -> (&'static str, Option<&'static str>) {
     if fold_text(text) { return ("too large", Some("fold")); }
     if rate_text(text) { return ("rate limit", Some("continue")); }
@@ -1380,7 +1222,6 @@ pub fn turn_remedy(text: &str) -> (&'static str, Option<&'static str>) {
     ("unclassed", None)
 }
 
-/// gen3 `seathealthread.ending_remedy(ending)` (`seathealthread.py:195-214`): `(kind, remedy, fallback)`.
 pub fn ending_remedy(ending: &serde_json::Value) -> (String, Option<&'static str>, bool) {
     let error = ending.get("error").and_then(|e| e.as_str()).unwrap_or("");
     let text = ending.get("text").and_then(|t| t.as_str()).unwrap_or("");
@@ -1407,11 +1248,7 @@ pub fn ending_remedy(ending: &serde_json::Value) -> (String, Option<&'static str
     (kind.to_owned(), remedy, false)
 }
 
-// ---------------------------------------------------------------------------------------------------
-// The api ledger fold (gen3 `seathealthread.py:297-462`)
-// ---------------------------------------------------------------------------------------------------
 
-/// One retained ledger row: `[at, failed, sign, size, session, held]` (`seathealthread.py:298-302`).
 #[derive(Debug, Clone, PartialEq)]
 pub struct ApiRow {
     pub at: f64,
@@ -1422,7 +1259,6 @@ pub struct ApiRow {
     pub held: bool,
 }
 
-/// gen3 `_Api`: the retained request rows per seat over the window (`seathealthread.py:297-462`).
 #[derive(Debug, Clone, Default)]
 pub struct ApiState {
     pub window_s: f64,
@@ -1435,7 +1271,6 @@ pub struct ApiState {
     pub said: std::collections::BTreeMap<String, (f64, String)>,
 }
 
-/// gen3 `proxyusage.when(row)`: the clock a windowed reader filters on (`proxyusage.py:104-107`).
 fn row_when(row: &Row) -> f64 {
     let at = row.get("at").and_then(as_f64_nonbool);
     at.or_else(|| row.get("ts").and_then(as_f64_nonbool)).unwrap_or(0.0)
@@ -1453,7 +1288,6 @@ impl ApiState {
         ApiState { window_s, ..Default::default() }
     }
 
-    /// gen3 `_Api.add(row)` (`seathealthread.py:314-344`).
     pub fn add(&mut self, row: &Row) {
         let kind = row.get("kind").and_then(|k| k.as_str());
         if kind != Some("request") || !fleetd_infra::json::py_eq_int(row.get("v"), LEDGER_VERSION) { return; }
@@ -1505,7 +1339,6 @@ impl ApiState {
         if at > self.newest { self.newest = at; }
     }
 
-    /// gen3 `_Api.prune(floor)` (`seathealthread.py:346-355`).
     pub fn prune(&mut self, floor: f64) {
         let mut remove = Vec::new();
         for (seat, rows) in self.seats.iter_mut() {
@@ -1521,8 +1354,6 @@ impl ApiState {
         self.said.retain(|_, (at, _)| *at >= floor);
     }
 
-    /// gen3 `_Api.run(seat, floor, main)` (`seathealthread.py:362-400`): the trailing run of failures,
-    /// with the proof fields the reading needs.
     pub fn run(&self, seat: &str, floor: f64, main: Option<&str>) -> ApiRun {
         let rows: Vec<&ApiRow> = self
             .seats
@@ -1575,7 +1406,6 @@ impl ApiState {
     }
 }
 
-/// gen3 `_Api.run`'s dict (`seathealthread.py:396-400`).
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct ApiRun {
     pub count: usize,
@@ -1591,11 +1421,7 @@ pub struct ApiRun {
     pub last_ok_session: Option<String>,
 }
 
-// ---------------------------------------------------------------------------------------------------
-// The api reading (gen3 `Reader._ledger_reading` / `_turn_reading`, `seathealthread.py:622-853`)
-// ---------------------------------------------------------------------------------------------------
 
-/// The settings the api reading reads (a subset of gen3's `self.setting` lookups).
 #[derive(Debug, Clone)]
 pub struct ApiSettings {
     pub api_errors: i64,
@@ -1628,14 +1454,8 @@ impl Default for ApiSettings {
 pub struct ApiReading {
     /// The reading itself, three-way.
     pub reading: Reading,
-    /// gen3's printed `reading` words, whatever the verdict — a healthy run still says "2 consecutive failed
-    /// request(s)" (gen3 `_ledger_reading` returns `reading` on every branch). `Reading::Healthy` carries no words
-    /// of its own, so this is where a healthy-but-annotated run's page line lives.
     pub text: String,
-    /// The remedy a firing run calls for (`fold`/`wait`/None): gen3's one remedy string on the record.
     pub remedy: Option<String>,
-    /// Every remedy the run's signature names, in order (gen3 one `ApplyRemedy` decision per name): a content
-    /// refusal names the fold AND the cross-family reroute, so a record carrying only `fold` says half of it.
     pub remedies: Vec<String>,
     /// The instant a rate-limit wall resets (when the remedy waits on one).
     pub wait_until: Option<f64>,
@@ -1647,7 +1467,6 @@ pub struct ApiReading {
     pub cause: Option<String>,
     /// The content-refusal code the run's sign carries, when it is a refusal (`refusal_of`), else None.
     pub refusal: Option<String>,
-    /// The run's start (gen3 `since`), the instant the trailing run began.
     pub since: Option<f64>,
     /// The count/bar the run was judged against (for the doctor and the page).
     pub count: usize,
@@ -1693,8 +1512,6 @@ impl ApiReading {
     }
 }
 
-/// gen3 `Reader._ledger_reading(seat, now, state, why, ...)` (`seathealthread.py:730-853`).
-///
 /// `state`/`why` are the fold's result; `main` is the seat's own main session binding (or `None` for
 /// unbound, `Some(None)` for bound-but-unnamed); `retry`/`retry_s` are the ApiState's dicts; `posted`
 /// is a `posted(seat, since)` answer already evaluated for the overload heal.
@@ -1709,14 +1526,10 @@ pub struct LedgerInput<'a> {
     pub posted_epoch: Option<f64>,
 }
 
-/// The `main` binding of the api sensor (`seathealthread.py:737`): unbound, bound-and-named, or
-/// bound-but-unnamed (an unread sensor if any row exists).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MainBinding {
     Unbound,
     Named(String),
-    /// Bound, but the reader could not name the seat's main session — the api sensor is UNREAD for a
-    /// seat with rows (`seathealthread.py:737-745`), which is exactly the "no collapse" case.
     Unnamed,
 }
 
@@ -1729,7 +1542,6 @@ impl MainBinding {
     }
 }
 
-/// gen3 `Reader._ledger_reading` (`seathealthread.py:730-853`).
 pub fn ledger_reading<'a>(seat: &str, now: f64, input: LedgerInput<'a>) -> ApiReading {
     let settings = input.settings;
     let state = input.state;
@@ -1861,19 +1673,11 @@ pub fn ledger_reading<'a>(seat: &str, now: f64, input: LedgerInput<'a>) -> ApiRe
     }
 }
 
-// ---------------------------------------------------------------------------------------------------
-// The errored-turn arm (gen3 `Reader._turn_reading`, `seathealthread.py:639-713`)
-// ---------------------------------------------------------------------------------------------------
 
-/// The harness's newest turn ending, as gen3 `state.failed_turn` returns it (`seathealthread.py:480-483`).
 pub type Ending = serde_json::Value;
 
-/// gen3 `Reader._turn_reading(seat, now, got, ended, rested, aside, proxy_hold)` (`seathealthread.py:639-713`).
-///
 /// `got` is the ledger reading; `ended` is the seat's newest API-error ending (or `None`);
 /// `rested`/`aside` are the hold and archive skips; `proxy_hold` is `(deadline, unread_reason)`.
-// The eight parameters are gen3 `Reader._turn_reading`'s own (seathealthread.py:639); a context
-// struct would break the 1:1 parity this port keeps with the method it mirrors.
 #[allow(clippy::too_many_arguments)]
 pub fn turn_reading(
     now: f64,
@@ -1914,15 +1718,11 @@ pub fn turn_reading(
         if kind == "rate limit" || matches!(ending.get("error").and_then(|e| e.as_str()), Some("vendor_resource_exhausted") | Some("vendor_unavailable")) {
             let retry = got.wait_until;
             let structured = wait_until.is_some() || retry.is_some();
-            let said = if kind == "rate limit" {
-                wait_in(&full)
+            let from_ending = if kind == "rate limit" {
+                stated_end(&full, at)
             } else {
-                ending.get("retry_after_s").and_then(|v| v.as_i64())
+                ending.get("retry_after_s").and_then(|v| v.as_i64()).filter(|s| *s >= 0).map(|s| at + s as f64)
             };
-            let from_ending = said.filter(|s| *s >= 0).map(|s| at + s as f64);
-            // A WAIT THE ERROR DATES (gen3 af32bafe32, the key gate's "until <RFC 3339>"): the seat is walled until that
-            // instant and its one continue is eligible dated_wait_grace_s after it, never at the undated fallback. One
-            // that does not date whole fails closed unless a structured deadline stands.
             if kind == "rate limit" {
                 let zone = got.provider.as_deref().and_then(|p| vendor_zone(p, &settings.vendor_reset_zone));
                 let (dated, unreadable) = dated_wait(&full, now, zone.as_deref());
@@ -1989,26 +1789,16 @@ pub fn turn_reading(
     got
 }
 
-// ---------------------------------------------------------------------------------------------------
-// The pane episode reading (gen3 `Reader.pane_reading` / `_look_now` / `_stuck` / `_stretch_starts`,
-// `seathealthread.py:878-968`)
-// ---------------------------------------------------------------------------------------------------
 
-/// The pane sensor's held state between looks (`Reader._pane` / `Reader._look`, `seathealthread.py:518-521`): one stuck
-/// stretch is one episode, and a look is held for `pane_every_s` so a tick does not read every seat's pane.
 #[derive(Debug, Clone, Default)]
 pub struct PaneWatch {
     /// The current stuck stretch for a seat (`_pane[seat]`).
     pub stuck: std::collections::BTreeMap<String, StuckStretch>,
     /// The last pane look for a seat, `(at, reading)` (`_look[seat]`); `reading.live` says it may not be held.
     pub look: std::collections::BTreeMap<String, (f64, PaneRecord)>,
-    /// The prompt answers the sensor already attempted, by seat then question: `open` is this appearance's one try,
-    /// `last_at` the repeat window's start (gen5-first; no gen3 prior).
     pub prompt_answers: std::collections::BTreeMap<String, std::collections::BTreeMap<String, PromptReply>>,
 }
 
-/// One `seats.blocking_prompts` answer attempt's memory (gen5-first): `open` while the same dialog appearance stands,
-/// `last_at` the last attempt so a reappearance inside `seats.blocking_prompt_repeat_s` only reads Blocked.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct PromptReply {
     pub last_at: f64,
@@ -2016,7 +1806,6 @@ pub struct PromptReply {
     pub typed: bool,
 }
 
-/// One stuck stretch (`seathealthread.py:967`): the instant it began, the byte-identical tail, and its words.
 #[derive(Debug, Clone, PartialEq)]
 pub struct StuckStretch {
     pub since: f64,
@@ -2025,7 +1814,6 @@ pub struct StuckStretch {
     pub confirmed: bool,
 }
 
-/// One pane reading record: gen3's `(firing, reading, why, since)` plus the completeness fields the ladder carries.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct PaneRecord {
     pub firing: Option<bool>,
@@ -2038,9 +1826,6 @@ pub struct PaneRecord {
     pub looked_s: f64,
 }
 
-/// The pane sensor's settings (`self.setting` lookups, `seathealthread.py:896,932`). `prompts` and `prompt_stall_s`
-/// are gen5-first (no gen3 prior): the `seats.blocking_prompts` table (crate::cliprompt) a blocked pane is read
-/// against, and how long (`seats.prompt_stall_s`) the question must stand before the blocked reading fires.
 #[derive(Debug, Clone)]
 pub struct PaneSettings {
     pub pane_every_s: f64,
@@ -2056,8 +1841,6 @@ impl Default for PaneSettings {
     }
 }
 
-/// gen3 `_aged(reading, age)` (`seathealthread.py:1108-1116`): the reading's own words with the look's age appended,
-/// so a held reading never reads as a fresh one.
 fn aged(reading: Option<String>, age: f64) -> Option<String> {
     reading.map(|r| if r.is_empty() { r } else { format!("{r} (its pane was read {}s ago)", age as i64) })
 }
@@ -2066,9 +1849,6 @@ fn aged(reading: Option<String>, age: f64) -> Option<String> {
 type AnswerFn<'a> = &'a mut dyn FnMut(&str, &crate::cliprompt::Prompt) -> Result<String, String>;
 type PromptAnswer<'a> = Option<AnswerFn<'a>>;
 
-/// gen3 `Reader.pane_reading(seat, now)` (`seathealthread.py:878-903`). `look` answers a fresh `(tail or None, why)`;
-/// `owed` answers `(held or None, why)` from the task fold. When `pane_every_s > 0` a look is held, and its reading is
-/// returned with `looked_s` set to its age.
 pub fn pane_reading<F, O>(watch: &mut PaneWatch, seat: &str, now: f64, settings: &PaneSettings, look: &mut F, owed: &mut O, answer: PromptAnswer<'_>) -> PaneRecord
 where
     F: FnMut() -> (Option<String>, Option<String>),
@@ -2091,16 +1871,11 @@ where
     out
 }
 
-/// gen3 `Reader._look_now(seat, now)` (`seathealthread.py:905-954`).
 fn look_now<F, O>(watch: &mut PaneWatch, seat: &str, now: f64, settings: &PaneSettings, look: &mut F, owed: &mut O, mut answer: PromptAnswer<'_>) -> PaneRecord
 where
     F: FnMut() -> (Option<String>, Option<String>),
     O: FnMut() -> (Option<bool>, Option<String>),
 {
-    // OWED FIRST (12-07): a seat with no rows owed reads benign whatever its pane shows, so its pane is not read. A pane
-    // read is a host CLI call (1.0 s on the hub's Orca), and reading every seat's pane before asking cost the Tick 80 s of
-    // every 60 s look. gen3 read the pane first; the only reading that differs is a seat with nothing owed whose pane would
-    // not read, which now reads benign instead of unread.
     let (held, owed_why) = owed();
     let Some(held) = held else {
         return PaneRecord { firing: None, why: owed_why, ..Default::default() };
@@ -2173,8 +1948,8 @@ where
                 return PaneRecord { firing: Some(false), reading: Some(words), ..Default::default() };
             }
             if prior.confirmed { return stuck_read(&kind, &words, now, &prior.since); }
-            // ONE MORE LOOK BEFORE IT PAGES (12-02): the held look and the one before it may both be a host's stale
-            // screen, so the pane is read again now, past `pane_every_s`'s hold.
+            // ONE MORE LOOK BEFORE IT PAGES: the held look and the one before it may both be a host's stale screen, so the
+            // pane is read again now, past `pane_every_s`'s hold.
             let (again, why2) = look();
             let Some(again) = again else {
                 return PaneRecord {
@@ -2202,8 +1977,6 @@ where
     }
 }
 
-/// A dialog appearance ends when its question leaves the pane: every remembered answer for the seat other than the
-/// question now showing has its `open` try spent, so a reappearance is a new dialog (gen5-first).
 fn prompt_appearance(watch: &mut PaneWatch, seat: &str, current: Option<&str>) {
     if let Some(answers) = watch.prompt_answers.get_mut(seat) {
         for (question, reply) in answers.iter_mut() {
@@ -2220,8 +1993,6 @@ fn firing_read(words: Option<String>, since: Option<f64>) -> PaneRecord {
     PaneRecord { firing: Some(true), reading: words, since, ..Default::default() }
 }
 
-/// gen3 `Reader._stretch_starts` (`seathealthread.py:964-968`): a new stuck reading starts now; an error screen fires
-/// at once, a frozen pane or busy spinner needs its own minutes to pass.
 fn stretch_starts(watch: &mut PaneWatch, seat: &str, tail: &str, kind: &str, words: &str, now: f64) -> PaneRecord {
     watch.stuck.insert(seat.to_owned(), StuckStretch { since: now, tail: tail.to_owned(), mark: words.to_owned(), confirmed: false });
     PaneRecord {
@@ -2232,18 +2003,12 @@ fn stretch_starts(watch: &mut PaneWatch, seat: &str, tail: &str, kind: &str, wor
     }
 }
 
-/// gen3 `Reader._stuck` (`seathealthread.py:956-962`): the firing reading of a confirmed stretch; a busy spinner says how
-/// long its counter has stood still.
 fn stuck_read(kind: &str, words: &str, now: f64, since: &f64) -> PaneRecord {
     let words = if kind == "busy" { spinner_stale(words, ((now - since) / 60.0) as i64) } else { words.to_owned() };
     firing_read(Some(words), Some(*since))
 }
 
-// ---------------------------------------------------------------------------------------------------
-// The fold sensor (gen3 `Reader.fold_reading`, `seathealthread.py:1039-1077`)
-// ---------------------------------------------------------------------------------------------------
 
-/// A fold placement receipt (`seathealthread.py:1034-1036`).
 #[derive(Debug, Clone, PartialEq)]
 pub struct FoldReceipt {
     pub at: f64,
@@ -2251,8 +2016,6 @@ pub struct FoldReceipt {
     pub harness_size: Option<i64>,
 }
 
-/// One fold reading, exactly as gen3 `Reader.fold_reading` returns it (`seathealthread.py:1039-1077`). `firing` is
-/// `None` when the receipt could not be read, so the reading is [`Reading::Unknown`], never a false Healthy.
 #[derive(Debug, Clone, PartialEq)]
 pub struct FoldRecord {
     pub firing: Option<bool>,
@@ -2273,11 +2036,6 @@ impl FoldRecord {
     }
 }
 
-/// gen3 `Reader.fold_reading(seat, now)` (`seathealthread.py:1039-1077`).
-///
-/// `receipt` is `Ok(Some(r))` for a placement, `Ok(None)` for no fold to watch, and `Err(why)` for an unread receipt.
-/// An unread receipt is `firing: None` here (never gen3's "no fold or resume to watch", which is a `False`); the gen3
-/// consumer action for it is `policy::fold_unread_opens_episode`.
 pub fn fold_reading(
     seat: &str,
     now: f64,
@@ -2325,8 +2083,6 @@ pub fn fold_reading(
             };
         }
     }
-    // EVERY request on the placed fold since the receipt, not the first match (task/12826): a transient first-request
-    // failure must not shadow newer good ones. The fold is proven the moment ANY request on it goes through.
     let mut seen = false;
     let mut proven = false;
     if let Some(rows) = state.seats.get(seat) {
@@ -2370,15 +2126,11 @@ pub fn fold_reading(
     }
 }
 
-// ---------------------------------------------------------------------------------------------------
-// The memory bound's measurement (gen3 `seatmem.memory_kb` / `ceilings`, `seatmem.py:74-116`)
-// ---------------------------------------------------------------------------------------------------
 
-/// gen3 `memory_kb(pid, proc)` (`seatmem.py:74-89`): VmRSS + VmSwap in KiB, or `None` when its status does not read
-/// (a process that ended) or a line it needs does not parse — never a guessed zero.
 pub fn memory_kb(pid: i64, proc_dir: &str) -> Option<i64> {
     let path = format!("{}/{}/status", proc_dir.trim_end_matches('/'), pid);
-    let text = std::fs::read_to_string(&path).ok()?;
+    let bytes = fleetd_infra::fs::read_regular(std::path::Path::new(&path)).ok()?;
+    let text = String::from_utf8(bytes).ok()?;
     let mut rss: Option<i64> = None;
     let mut swap: Option<i64> = None;
     for line in text.lines() {
@@ -2398,8 +2150,6 @@ pub fn memory_kb(pid: i64, proc_dir: &str) -> Option<i64> {
     rss.map(|r| r + swap.unwrap_or(0))
 }
 
-/// gen3 `ceilings(words)` (`seatmem.py:104-116`): `{family: KiB}` from `<family>=<MB>`; a word that does not parse is
-/// skipped, never a zero ceiling.
 pub fn ceilings(words: &[String]) -> std::collections::BTreeMap<String, i64> {
     let mut out = std::collections::BTreeMap::new();
     for word in words {
@@ -2412,8 +2162,6 @@ pub fn ceilings(words: &[String]) -> std::collections::BTreeMap<String, i64> {
     out
 }
 
-/// Python `int(text)` over a decimal string: surrounding whitespace, an optional sign, and digits that a single `_` may
-/// separate (`1_0` is 10; `_1`, `1_`, `1__0` and `99.5` do not parse), so a word gen3 reads is the word gen5 reads.
 fn py_int(text: &str) -> Option<i64> {
     let s = text.trim();
     let (neg, body) = match s.as_bytes().first() {
@@ -2432,15 +2180,10 @@ fn py_int(text: &str) -> Option<i64> {
     Some(if neg { -v } else { v })
 }
 
-// ---------------------------------------------------------------------------------------------------
-// The doctor's pure verdicts (gen3 `doctor.permission_mode` / `Doctor._state` / `Doctor._api_wait`)
-// ---------------------------------------------------------------------------------------------------
 
 const SKIP_FLAG: &str = "--dangerously-skip-permissions";
 const MODE_FLAG: &str = "--permission-mode";
 
-/// gen3 `permission_mode(argv)` (`doctor.py:238-254`): the mode a claude argv declares, or `None`. The first word that
-/// sets one decides; words after `--` are literal.
 pub fn permission_mode(argv: &[String]) -> Option<String> {
     let mut at = 0;
     while at < argv.len() {
@@ -2463,7 +2206,6 @@ pub const DOCTOR_UNKNOWN: &str = "UNKNOWN";
 pub const OK: &str = "ok";
 pub const NA: &str = "NA";
 
-/// gen3 `Check` (`doctor.py`): one line of the doctor's page.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Check {
     pub name: String,
@@ -2479,15 +2221,12 @@ impl Check {
     }
 }
 
-/// A state verdict as gen3 `states.Verdict` carries it (`state` string, `reason` string).
 #[derive(Debug, Clone)]
 pub struct StateVerdict {
     pub state: String,
     pub reason: String,
 }
 
-/// gen3 `Doctor._state(seat, verdict)` (`doctor.py:341-347`). A `Crashed` seat is FAULT, an `Unknown` one is UNKNOWN,
-/// every other state is OK — an unread state is never silently OK.
 pub fn doctor_state(seat: &str, verdict: &StateVerdict) -> Check {
     if verdict.state == "Crashed" {
         let mut c = Check::new("state", FAULT, format!("Crashed: {}", verdict.reason));
@@ -2503,8 +2242,6 @@ pub fn doctor_state(seat: &str, verdict: &StateVerdict) -> Check {
     Check::new("state", OK, format!("{}: {}", verdict.state, verdict.reason))
 }
 
-/// gen3 `Doctor.skills_link` (`doctor.py:833`, hotfix `41ea2f5faf81`): a vendor CLI seat whose skills
-/// folder does not resolve to the hub is FAULT (it loads no fleet rules); a Claude conflict stays UNKNOWN.
 pub fn doctor_skills_link(record: &serde_json::Map<String, serde_json::Value>, status: crate::home::SkillsLinkStatus, detail: &str) -> Check {
     use crate::home::SkillsLinkStatus as S;
     match status {
@@ -2515,8 +2252,6 @@ pub fn doctor_skills_link(record: &serde_json::Map<String, serde_json::Value>, s
     }
 }
 
-/// gen3 `Doctor._api_wait(sample, now)` (`doctor.py:360-386`): name a rate/overload or stopped vendor observation,
-/// without the raw error or a promise of recovery. `sample` carries `cause` and `wait_until`.
 pub fn doctor_api_wait(sample: &serde_json::Value, now: f64) -> Option<String> {
     let cause = sample.get("cause").and_then(|c| c.as_str());
     let (turn, sep) = match cause {
@@ -2559,20 +2294,13 @@ pub fn doctor_api_wait(sample: &serde_json::Value, now: f64) -> Option<String> {
     Some(format!("{why}; no retry time was proved"))
 }
 
-/// gen3's `AGY_FAILURE_LABELS.values()` reverse lookup for a `turn error (provider <label>)` cause
-/// (`doctor.py:365-368`): the label a provider-error turn carries, when the cause names one.
 fn agy_label_turn(turn: &str, sep: bool) -> Option<&'static str> {
     if !sep { return None; }
     let inner = turn.strip_prefix("turn error (provider ")?.strip_suffix(')')?;
     AGY_FAILURE_LABELS.iter().find(|(_, label)| *label == inner).map(|(_, label)| *label)
 }
 
-// ---------------------------------------------------------------------------------------------------
-// The activity sentence (gen3 `activity.senders` / `_counts` / `phrase`, `activity.py:262-470`)
-// ---------------------------------------------------------------------------------------------------
 
-/// gen3 `senders(seat, requests, probes, shared, live, upstream, hedge)` (`activity.py:262-292`): who sent the lines a
-/// window counted, each with its evidence. Only a nonzero count is attributed.
 pub fn senders(
     seat: &str,
     requests: Option<i64>,
@@ -2623,7 +2351,6 @@ pub fn senders(
     vec![]
 }
 
-/// One activity window's fields, as gen3's `judge` returns the slice `_counts`/`phrase` read.
 #[derive(Debug, Clone, Default)]
 pub struct WindowReading {
     pub basis: String,
@@ -2640,14 +2367,11 @@ pub struct WindowReading {
 impl WindowReading {
 }
 
-/// gen3 `_counts(got, label)` (`activity.py:422-443`): one window's count clause, or its state with the reason.
 pub fn counts(got: &WindowReading, label: &str) -> String {
     let why = got.why.clone().unwrap_or_default();
     let probes = got.probes.filter(|p| *p > 0);
     let mut said = match got.state.as_str() {
-        // activity.py:424-425: NOT MEASURED is the whole clause.
         "NOT MEASURED" => return format!("{label} NOT MEASURED ({why})"),
-        // activity.py:426-430: NOT SEPARABLE closes its own clause; nothing after it is appended.
         "NOT SEPARABLE" => {
             let mut s = format!("{label} NOT SEPARABLE: {} request(s) ({why}", got.requests.unwrap_or(0));
             if let Some(p) = probes {
@@ -2656,7 +2380,6 @@ pub fn counts(got: &WindowReading, label: &str) -> String {
             s.push(')');
             return s;
         }
-        // activity.py:431-434: the clause stays open for the probes and shared notes below.
         "AT LEAST" => format!(
             "{label} AT LEAST {} {} ({why}",
             got.requests.unwrap_or(0),
@@ -2674,8 +2397,6 @@ pub fn counts(got: &WindowReading, label: &str) -> String {
     said
 }
 
-/// gen3 `phrase(got)` (`activity.py:444-470`): one sentence for a seat row — since rest AND the last 24h with their
-/// bases, the sender of a nonzero count named once across both windows, and the sidecar's upstream when local.
 pub fn phrase(got: &WindowReading) -> String {
     let mut said = vec![counts(got, &got.basis)];
     let mut named: Vec<String> = Vec::new();
@@ -2696,23 +2417,17 @@ pub fn phrase(got: &WindowReading) -> String {
     said.join("; ")
 }
 
-// Pane wall reset reader, inline turn-end gating, local zone & wall watcher (gen3 530a6eacd021, 7193cbf61162, 1b0223027626, 71e92e5be2e2, 71b0463bda23).
 
 const DEFAULT_LIMIT_RE: &str = r"(?i)you(?:'|\u{2019})?ve hit your [\w-]+ limit\b";
 const RESET_CLOCK_RE: &str = r"(?i)\breset(?:s\s+(?P<at>at\s+)?|\s+(?P<at2>at)\s+)(?P<h>\d{1,2})(?::(?P<m>\d{2}))?\s*(?P<half>[ap])m\b(?:\s*\((?P<zone>[^)]+)\))?(?:\s*·\s*(?P<mo>\d{1,2})/(?P<d>\d{1,2})/(?P<y>\d{4}))?";
-/// Devin's countdown and the UTC clock it names (`Your limit will reset in 46 minutes (at 22:01 UTC)`, the
-/// fleet-rebuild-devin-swe21 pane 12-13; gen3 wallhold.py `_DEVIN_RESET_REL` + `_DEVIN_RESET_UTC`): unit words, a 24-hour
-/// clock and an explicit zone, none of which [`RESET_CLOCK_RE`] (an am/pm clock) or [`wait_in`] (`resets in 3h`) reads.
 const COUNTDOWN_RE: &str = r"(?i)\breset\s+in\s+(?P<span>(?:\d+\s*(?:hours?|hrs?|h|minutes?|mins?|m|seconds?|secs?|s)\b[\s,]*)+)(?:\(\s*at\s+(?P<h>\d{1,2}):(?P<mi>\d{2})(?::(?P<se>\d{2}))?\s*(?P<zone>utc|gmt)\s*\))?";
 const COUNTDOWN_UNIT_RE: &str = r"(?i)(\d+)\s*(hours?|hrs?|h|minutes?|mins?|m|seconds?|secs?|s)\b";
-/// A quota wall that prints NO time, only its window (`Your daily usage quota has been exhausted.`, the devin-pro-dsflash
-/// pane 12-13; gen3 wallhold.py `_DEVIN_QUOTA_BANNER`): its reset is the family meter's, never a guess ([`quota_window`]).
+/// A quota wall that prints NO time, only its window: its reset is the family meter's, never a guess ([`quota_window`]).
 const QUOTA_WINDOW_RE: &str = r"(?i)\byour\s+(daily|weekly|monthly)\s+usage\s+quota\s+has\s+been\s+exhausted";
 const DATED_RESET_RE: &str = r"(?i)resets\s+([A-Z][a-z]{2})\s+(\d{1,2})\s*,\s*(\d{1,2})(?::(\d{2}))?\s*([ap])m\b(?:\s*\(([^)]+)\))?";
 const ZONE_TOKEN_RE: &str = r"^[ \t]*(\([^)]*\)|[A-Za-z][\w/+:-]*|[+-][\d:]+)";
 const ZONEINFO_DIR: &str = "/usr/share/zoneinfo";
 
-/// The reset a pane's current wall prints (`wallreset.Reset`, gen3 71e92e5be2e2).
 #[derive(Debug, Clone, PartialEq)]
 pub struct WallReset {
     pub at: Option<f64>,
@@ -2773,8 +2488,6 @@ pub fn wall_at(tail: &str, pattern: Option<&str>, turn_end: Option<&str>) -> Res
     Ok((at_line.filter(|_| ends < 2), lines))
 }
 
-/// gen3 `wallreset._scan` (b81a399ff422): the last limit line, the turn ends after it (in the whole tail when there is
-/// none), and the ANSI-stripped lines.
 fn scan(tail: &str, pattern: Option<&str>, turn_end: Option<&str>) -> Result<(Option<usize>, usize, Vec<String>), String> {
     let limit = fleetd_infra::regex::python(pattern.filter(|s| !s.is_empty()).unwrap_or(DEFAULT_LIMIT_RE))?;
     let lines: Vec<String> = tail.lines().map(strip_ansi).collect();
@@ -2789,10 +2502,6 @@ fn scan(tail: &str, pattern: Option<&str>, turn_end: Option<&str>) -> Result<(Op
     Ok((at_line, ends, lines))
 }
 
-/// gen3 `wallreset.ran_past` (b81a399ff422): whether the pane shows the seat has RUN since its wall, a turn ended that is
-/// not the walled turn's own: past the last limit line a second end, or, with no limit line left in the tail, any end.
-/// A CLI with no `turn_end` (or a pattern that will not compile) proves nothing. 12-05: an OpenCode seat posted work all
-/// day under a stated daily wall nothing lifted.
 pub fn ran_past(tail: &str, pattern: Option<&str>, turn_end: Option<&str>) -> bool {
     if turn_end.is_none_or(str::is_empty) {
         return false;
@@ -2865,7 +2574,6 @@ pub fn named_window(text: &str) -> Option<&'static str> {
     named.first().copied().filter(|_| named.len() == 1)
 }
 
-/// Read the reset printed by the pane's current wall (`wallreset.pane_reset`, gen3 7193cbf61162 + 71e92e5be2e2).
 pub fn pane_reset(tail: &str, now: f64, pattern: Option<&str>, fallback_zone: Option<&str>, turn_end: Option<&str>) -> WallReset {
     let none = |why: String, banner: Option<String>| WallReset { at: None, zone: None, why, banner, passed: false };
     let ok = |at: f64, z: &str, banner: String| WallReset {
@@ -2882,13 +2590,14 @@ pub fn pane_reset(tail: &str, now: f64, pattern: Option<&str>, fallback_zone: Op
         fleetd_infra::regex::python(ZONE_TOKEN_RE).unwrap(),
         fleetd_infra::regex::python(COUNTDOWN_RE).unwrap(),
     );
-    // A clause is read once one matches and no `(` it opened is still open: a wrap inside `(at 22:` / `01 UTC)` joins on.
+    // A clause is read once one matches, no `(` it opened is still open, and the next line does not open a wrapped
+    // parenthesized clock/zone clause (`40 minutes` / `(at 12:01 UTC)`).
     let read = |w: &str| {
         (dated_rx.is_match(w) || clock_rx.is_match(w) || count_rx.is_match(w) || wait_in(w).is_some()) && w.matches('(').count() <= w.matches(')').count()
     };
     let mut wall = lines[idx].trim().to_owned();
-    for extra in lines.iter().skip(idx + 1).take(WALL_WRAP_LINES) {
-        if read(&wall) || chrome_rule(extra) { break; }
+    for extra in lines.iter().skip(idx + 1).take(own_wrap(&lines[idx], &lines[idx + 1..]).max(WALL_WRAP_LINES)) {
+        if chrome_rule(extra) || (read(&wall) && !extra.trim_start().starts_with('(')) { break; }
         wall.push(' ');
         wall.push_str(extra.trim());
     }
@@ -2982,8 +2691,24 @@ pub fn pane_reset(tail: &str, now: f64, pattern: Option<&str>, fallback_zone: Op
 pub const WALL_TAIL_LINES_KEY: &str = "seats.wall_tail_lines";
 /// [`WALL_TAIL_LINES_KEY`]'s shipped value, for a reader whose settings predate the key.
 pub const WALL_TAIL_LINES_DEFAULT: usize = 16;
-/// The lines a limit message may wrap onto below its first line (`pane_reset` joins as many to read its reset clause).
+/// The lines below a limit message's first that may be its own in any shape, an indented hint among them (`pane_reset`
+/// joins as many to read its reset clause); the flush-left ones directly under it are its own however many ([`own_wrap`]).
 const WALL_WRAP_LINES: usize = 2;
+
+/// How many of `below`, the lines under a limit message's `first`, the pane wrapped off that message: each directly
+/// under the last at the SAME leading-space indent as `first` and opening with a letter, digit or `(`. A CLI's newer
+/// output opens with its marker or a different indent, and a blank line ends the message. A narrow pane wraps one
+/// banner — flush-left (agy) or indented inside an error card (devin) — onto as many lines as it needs, so no count
+/// bounds this.
+fn own_wrap<S: AsRef<str>>(first: &str, below: &[S]) -> usize {
+    let indent = first.bytes().take_while(|&b| b == b' ').count();
+    below.iter().take_while(|l| {
+        let s = l.as_ref();
+        let spaces = s.bytes().take_while(|&b| b == b' ').count();
+        spaces == indent
+            && s[spaces..].chars().next().is_some_and(|c| c.is_alphanumeric() || c == '(')
+    }).count()
+}
 
 /// [`WALL_TAIL_LINES_KEY`] through a seat-recipe settings reader: its value, else the shipped default.
 pub fn wall_tail_lines(settings: &dyn crate::recipe::Settings) -> usize {
@@ -3001,21 +2726,13 @@ fn chrome_rule(line: &str) -> bool {
     if t.chars().count() >= 3 && t.chars().all(|c| boxed(&c) || matches!(c, '-' | '=' | '_' | ' ')) {
         return true;
     }
-    // A rule that carries a label: Devin draws its session title into the rule above its input box
-    // (`──────── Rearm fleet seat, check inbox and tasks… ─`, 12-13 fleet-rebuild-devin-swe21 and devin-pro-dsflash).
     t.chars().take_while(boxed).count() >= CHROME_LABEL_RUN && t.chars().last().is_some_and(|c| boxed(&c))
 }
 
 /// The box-drawing run a labelled rule opens with before its label ([`chrome_rule`]); output never starts that way.
 const CHROME_LABEL_RUN: usize = 8;
 
-/// THE CURRENT WALL REGION of a pane tail for a CLI with NO turn-end line (12-12 fleet-rebuild-neon, agy: `fleet seat
-/// status` read "Cut off: the pane shows: Individual quota reached" for twenty minutes while the seat wrote its
-/// conversation, because the whole tail was searched and a banner from an earlier wall still stood in it). A limit line
-/// is the seat's current answer only when it lies within the last `window` lines (trailing blanks ignored) and no newer
-/// output follows it: at most [`WALL_WRAP_LINES`] non-blank lines (its own wrap) before the CLI's input chrome (a rule
-/// line) or the tail's end. -> `Ok(region)`, the tail from that limit line on, or `Err(why)` no wall is current.
-/// A CLI WITH a turn-end line is never cut here: [`wall_at`] already reads only its newest turn.
+/// THE CURRENT WALL REGION of a pane tail for a CLI with NO turn-end line.
 pub fn wall_region(tail: &str, pattern: &str, window: usize) -> Result<String, String> {
     let rx = fleetd_infra::regex::python(pattern)?;
     let lines: Vec<String> = tail.lines().map(strip_ansi).collect();
@@ -3024,16 +2741,14 @@ pub fn wall_region(tail: &str, pattern: &str, window: usize) -> Result<String, S
     if end - at > window {
         return Err(format!("its newest wall line is {} lines up the pane, past seats.wall_tail_lines ({window}): newer output followed it", end - at));
     }
-    let newer = lines[at + 1..end].iter().take_while(|l| !chrome_rule(l)).filter(|l| !l.trim().is_empty()).count();
+    let below = &lines[at + 1..end];
+    let newer = below[own_wrap(&lines[at], below)..].iter().take_while(|l| !chrome_rule(l)).filter(|l| !l.trim().is_empty()).count();
     if newer > WALL_WRAP_LINES {
         return Err(format!("its newest wall line is followed by {newer} lines of newer output: the seat ran past it"));
     }
     Ok(lines[at..].join("\n"))
 }
 
-/// THE ONE PANE-WALL READ of a seat's line (`fleet seat state`/`status`'s Cut off, the autoswitch's banner, the
-/// continue pass): with a turn-end line, the newest turn's limit answer until the reset it prints has passed (gen3
-/// `Seats._line`, 71e92e5be2e2); without one, the limit line in [`wall_region`] only.
 pub fn tail_wall_state(tail: &str, pattern: &str, turn_end: Option<&str>, zone: Option<&str>, now: f64, window: usize) -> (&'static str, String) {
     if let Some(te) = turn_end {
         let reset = pane_reset(tail, now, Some(pattern), zone, Some(te));
@@ -3059,13 +2774,6 @@ pub fn tail_wall_state(tail: &str, pattern: &str, turn_end: Option<&str>, zone: 
     }
 }
 
-/// THE WALL GATE OF EVERY TYPED LINE (owner 12-13 21:55Z: a beacons reach line typed into fleet-rebuild-devin-swe21 at
-/// "reset in 6 minutes (at 22:01 UTC)" was spent as a retry against a live wall). Only a seat the wall watcher watches
-/// (vendor-cli: [`WallWatcher::observe`]) is gated here; a Claude seat's limit dialog is the autoswitch's to dismiss and
-/// type through. Its current wall ([`current_wall`]) holds every typer until its reset: the clock the pane prints, else
-/// the reset the wall pass told for THIS banner (`told`, `<at told>|<reset>|<banner digest>`; another banner's told reset
-/// is another wall's), else the meter's. A reset that has passed holds nothing, even with nothing told (a restart);
-/// with no reset at all the wall holds, UNKNOWN. -> (why, episode token) when held.
 pub fn wall_holds_typing(record: &serde_json::Map<String, serde_json::Value>, settings: &dyn crate::recipe::Settings, screen: &str, now: f64, meter: Option<Meter<'_>>, told: Option<&str>) -> Option<(String, String)> {
     if record.get("harness").and_then(serde_json::Value::as_str) != Some(crate::recipe::VENDOR_CLI) {
         return None;
@@ -3124,7 +2832,6 @@ pub fn pane_line_state(record: &serde_json::Map<String, serde_json::Value>, sett
 /// A family meter's reset for a quota window (`daily`, `weekly`): the epoch it reads, or None when it reads none.
 pub type Meter<'a> = &'a dyn Fn(&str) -> Option<f64>;
 
-/// Wall watcher state (gen3 `wallhold.py`, 1b0223027626 + 71e92e5be2e2).
 #[derive(Debug, Clone, Default)]
 pub struct WallWatcher {
     pub notified: std::collections::BTreeMap<String, String>,
@@ -3153,11 +2860,6 @@ impl WallWatcher {
         Some(reset)
     }
 
-    /// gen3 `_forget_passed` (b81a399ff422): a told wall whose reset passed and which a real read no longer shows is over,
-    /// so the same banner drawn again is a new wall. A told reset still ahead, an empty read, or the told banner itself
-    /// still `shown` (read as passed) keeps the key, so a banner left on screen past its reset is never re-dated to the next
-    /// day (12-05 08:00:28Z: an undated "They reset at 4:41 PM." printed 12-04 read as the NEW day's 4:41 PM after Pacific
-    /// midnight, and a wall a day old was stated again).
     pub fn forget_passed(&mut self, seat: &str, screen: &str, now: f64, shown: Option<&str>) {
         let Some(told) = self.notified.get(seat) else { return };
         let parts: Vec<&str> = told.split('|').collect();
@@ -3169,16 +2871,12 @@ impl WallWatcher {
         }
     }
 
-    /// gen3 `_lift_ran_past` (b81a399ff422): the wall this watcher stated for `seat`, its reset still ahead, lifts once its
-    /// pane shows a turn ended past it ([`ran_past`]): its told key goes, so the same banner drawn again is a new wall.
-    /// -> whether a wall was lifted.
     pub fn lift_ran_past(&mut self, seat: &str, now: f64) -> bool {
         let ahead = self.notified.get(seat).and_then(|told| told.split('|').nth(1)?.parse::<i64>().ok()).is_some_and(|at| at as f64 > now);
         ahead && self.notified.remove(seat).is_some()
     }
 }
 
-/// The 16-hex digest a told key carries for its banner (gen3 `sha256(banner)[:16]`).
 fn banner_digest(banner: &str) -> String {
     fleetd_infra::crypto::sha256_hex(banner.as_bytes())[..16].to_owned()
 }
@@ -3242,10 +2940,7 @@ mod prompt_block_tests {
         pane_reading(watch, "grok-seat", at, settings, &mut look, &mut owed, Some(answer))
     }
 
-    /// TOOTH (12-13, the measured hole: fleet-rebuild-grok sat 37+ minutes at this menu and the board read nothing):
-    /// the captured grok permission screen, held still, reads blocked at the CLI's own question once
-    /// `seats.prompt_stall_s` has passed — confirmed by one fresh re-read, the question named in the reading — while a
-    /// composer, a working screen and transcript prose never read blocked.
+    /// TOOTH: the captured grok permission screen, held still, reads blocked at the CLI's own question once `seats.prompt_stall_s` has passed — confirmed by one fresh re-read, the question named in the reading — while a composer, a working screen and transcript prose never read blocked.
     #[test]
     fn a_permission_prompt_screen_reads_blocked_and_a_working_screen_does_not() {
         let grok = crate::cliprompt::GROK_PERMISSION;
@@ -3308,10 +3003,7 @@ mod prompt_block_tests {
             "an empty table is the rollback: nothing reads blocked: {first:?}");
     }
 
-    /// TOOTH (task/13903, local-ai-claude 12-16 01:42Z): a working seat's pane tail is a spinner line, the composer
-    /// `❯`, then the input box's bottom edge — and the box edge is the last non-empty row, so `pane_status` fell
-    /// back to `lines.last()` and the seat paged as frozen with no prompt while it was taking turns. The edge is
-    /// chrome: the row the loop found (the composer) decides.
+    /// TOOTH: a working seat's pane tail is a spinner line, the composer `❯`, then the input box's bottom edge — and the box edge is the last non-empty row, so `pane_status` fell back to `lines.last()` and the seat paged as frozen with no prompt while it was taking turns.
     #[test]
     fn a_pane_ending_at_the_input_box_edge_is_judged_by_the_row_found_not_the_edge() {
         let spinner = "\u{273b} Pondering\u{2026} (4m 32s \u{b7} \u{2193} 114.0k tokens)";
@@ -3331,11 +3023,6 @@ mod prompt_block_tests {
             "the spinner under the composer reads busy or healthy, never frozen: {busy:?}");
     }
 
-    /// TOOTH (fleet-seats-expert b9ae1393, 12-13): fleet-rebuild-grok sat 23min RUNNING on "A permission rule may
-    /// apply to this command ... 1 (●) Yes, proceed" while the row "... => 1" sat unread by anything but the relaunch
-    /// watcher. A RUNNING vendor seat's pane showing an answered row gets the keys through the one gated typer at most
-    /// once per dialog appearance; the same question back inside `seats.blocking_prompt_repeat_s` only reads Blocked;
-    /// a named-only row (no `=>`) never gets keys.
     #[test]
     fn an_answered_prompt_is_typed_once_per_appearance_and_a_named_row_never() {
         let grok = crate::cliprompt::GROK_PERMISSION;
@@ -3389,5 +3076,27 @@ mod prompt_block_tests {
         assert_eq!(calls.get(), 0, "a row with no `=>` never gets keys: {fired:?}");
         assert!(fired.reading.as_deref().is_some_and(|r| r.contains("blocked at a CLI prompt")),
             "the named-only dialog still reads blocked and pages: {fired:?}");
+    }
+
+    #[test]
+    fn memory_kb_refuses_symlinked_proc_status_wave6() {
+        let dir = std::env::temp_dir().join(format!("fleetd-seats-health-w6-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("1001")).unwrap();
+        std::fs::create_dir_all(dir.join("1002")).unwrap();
+        let real_status = dir.join("1001/status");
+        std::fs::write(&real_status, "Name:\tworker\nVmRSS:\t2048 kB\nVmSwap:\t512 kB\n").unwrap();
+        std::os::unix::fs::symlink(&real_status, dir.join("1002/status")).unwrap();
+        assert_eq!(
+            memory_kb(1001, dir.to_str().unwrap()),
+            Some(2560),
+            "regular proc status must parse VmRSS + VmSwap"
+        );
+        assert_eq!(
+            memory_kb(1002, dir.to_str().unwrap()),
+            None,
+            "memory_kb must refuse a symlinked proc status file"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

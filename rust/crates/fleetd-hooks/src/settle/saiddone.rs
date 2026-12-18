@@ -1,13 +1,5 @@
-//! said-done at a Stop that lets the turn end (gen3 rust/crates/fleetd-hooks/src/saiddone.rs at 53b388d0, the hosted
-//! fleetd/bones/saiddone.py `at_stop`). The hosted rule rules/said_done.ts is a settle pack, never a rung: the chain
-//! dispatches it explicitly for an allowed Stop (crate::chains, `SETTLE_PACKS`), and its one `saiddone_record` effect
-//! rides the answer's settlement. Once the answer has left, settlement writes it ([`record`]): each row appended to
-//! `<global>/.state/said-done.jsonl` under its ledger lock, then the seat's state to `<global>/.state/said-done/<seat>.json`
-//! when it differs. No pattern is matched here: every pattern is the rule's.
-//!
-//! As in gen3, nothing here ever holds a Stop: a fault of the rule, or a write that fails, is one breadcrumb row in
-//! `<global>/swallowed.jsonl` (gen3 fleetd/hooks/record.py `swallow`), the `swallow_log` effect, and the record is lost.
 
+use std::collections::BTreeMap;
 use std::io::Write;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
@@ -20,11 +12,11 @@ use serde_json::{Map, Value};
 use crate::effects::ValidatedEffect;
 use crate::facts::saiddone::{read_state_doc, seat_file_name, seat_path};
 
+pub mod due;
+
 /// The effect op said_done.ts returns.
 pub const RECORD: &str = "saiddone_record";
-/// The breadcrumb op (gen3 `record.swallow`).
 pub const SWALLOW: &str = "swallow_log";
-/// Where a said-done fault is filed (gen3 saiddone.rs `WHERE`).
 pub const WHERE: &str = "saiddone.at_stop";
 
 /// The `swallow_log` effect for a fault at `where_`, written once the answer has left ([`swallow`]).
@@ -35,12 +27,38 @@ pub fn swallow_effect(where_: &str, exc: &str, msg: &str) -> ValidatedEffect {
     }
 }
 
-/// `saiddone_record`, fail-open as gen3's `apply_record`: a fault is one breadcrumb and the Stop goes on.
-pub fn record(global_dir: &Path, effect: &ValidatedEffect) {
-    if let Err((exc, msg)) = write_record(global_dir, &effect.args) { swallow(global_dir, WHERE, exc, &msg); }
+/// The ledger's shipped byte cap: `said-done.jsonl` keeps its newest whole lines under `saiddone.ledger_max_bytes`,
+/// never fewer than [`MIN_LINES`]. 4 MiB holds about seven weeks of the live rate (~85 KB/day) — far past the
+/// `saiddone.window_days` fold (7 days) the ledger's one reader needs, so a trim never drops a row still inside the
+/// window.
+pub const DEFAULT_MAX_BYTES: u64 = 4 << 20;
+/// The fewest whole lines a trim keeps: ~8 days at the live ~260 rows/day, over the 7-day `saiddone.window_days` fold.
+pub const MIN_LINES: usize = 2048;
+/// `saiddone.ledger_max_bytes`: the settings layer's value, else the shipped catalog's, else [`DEFAULT_MAX_BYTES`].
+pub fn ledger_max_bytes(settings: &BTreeMap<String, Value>) -> u64 {
+    settings
+        .get("saiddone.ledger_max_bytes")
+        .or_else(|| crate::facts::catalog_default("saiddone.ledger_max_bytes"))
+        .and_then(Value::as_u64)
+        .unwrap_or(DEFAULT_MAX_BYTES)
 }
 
-fn write_record(global_dir: &Path, args: &Map<String, Value>) -> Result<(), (&'static str, String)> {
+pub fn record(global_dir: &Path, effect: &ValidatedEffect) {
+    record_under(global_dir, effect, ledger_max_bytes(&BTreeMap::new()));
+}
+
+/// `record` under an explicit byte cap (the settings layer's `saiddone.ledger_max_bytes`, [`ledger_max_bytes`]).
+pub fn record_under(global_dir: &Path, effect: &ValidatedEffect, max_bytes: u64) {
+    if let Err((exc, msg)) = write_record(global_dir, &effect.args, max_bytes) { swallow(global_dir, WHERE, exc, &msg); }
+    // JOB 6: the turn's record is written; remind any stated promise it now makes due. Fail-open — the tick's own
+    // fault is a `saiddone.due` breadcrumb, never the Stop's, and it never holds the turn that already ended.
+    let now = fleetd_infra::time::UtcTimestamp::now().map_or(0.0, |t| t.unix_parts().0 as f64);
+    let settings = crate::facts::load_effective_settings(global_dir);
+    let chat_dir = crate::facts::call_chat_dir(&std::collections::BTreeMap::new(), None, &settings, global_dir);
+    due::tick(global_dir, &chat_dir, now);
+}
+
+fn write_record(global_dir: &Path, args: &Map<String, Value>, max_bytes: u64) -> Result<(), (&'static str, String)> {
     let bad = |what: &str| ("ValueError", format!("settle.saiddone_record.{what}"));
     let os_err = |e: std::io::Error| ("OSError", e.to_string());
     let seat = args.get("seat").and_then(Value::as_str).ok_or_else(|| bad("seat"))?;
@@ -53,6 +71,8 @@ fn write_record(global_dir: &Path, args: &Map<String, Value>) -> Result<(), (&'s
     let ledger = dir.join("said-done.jsonl");
     // `ledgerfile.append`: its lock, then one durable append; a row it cannot write is lost, as Python's False is.
     for row in rows { let _ = append_locked(&ledger, format!("{row}\n").as_bytes()); }
+    // Gate-2 memory: past the cap the ledger keeps its newest whole lines, under the same lock the appends take.
+    let _ = trim_locked(&ledger, max_bytes);
     // `pk.write_json_if_changed`: the same document is left as it is (its inode too).
     if read_state_doc(global_dir, seat).is_some_and(|held| py_eq(&held, state)) { return Ok(()); }
     let path = seat_path(global_dir, seat);
@@ -61,7 +81,6 @@ fn write_record(global_dir: &Path, args: &Map<String, Value>) -> Result<(), (&'s
     replace_atomic(&path, text.as_bytes(), ReplaceOptions { mode: 0o644 }).map_err(|e| ("OSError", e.to_string()))
 }
 
-/// One append under `<path>.lock` (gen3 fleetd-tasks `native::lock`, 1 s), the final component never a link.
 fn append_locked(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     let lock = path.with_file_name(format!("{}.lock", path.file_name().and_then(|n| n.to_str()).unwrap_or("ledger")));
     let _held = LockGuard::exclusive_until(&lock, Instant::now() + super::LOCK_WAIT, super::LOCK_STEP)?;
@@ -70,8 +89,13 @@ fn append_locked(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     file.sync_data()
 }
 
-/// gen3 `record.swallow`: `{"exc", "msg", "ts", "where"}` sorted, `where` cut at 120 and `msg` at 200 chars, saying so.
-/// Never fails: a breadcrumb that cannot be written is gone.
+/// The ledger's FIFO trim under `<path>.lock`, the lock `append_locked` takes, so an append never lands mid-rewrite.
+fn trim_locked(path: &Path, max_bytes: u64) -> std::io::Result<()> {
+    let lock = path.with_file_name(format!("{}.lock", path.file_name().and_then(|n| n.to_str()).unwrap_or("ledger")));
+    let _held = LockGuard::exclusive_until(&lock, Instant::now() + super::LOCK_WAIT, super::LOCK_STEP)?;
+    fleetd_infra::fs::trim_jsonl_tail(path, max_bytes, MIN_LINES).map(|_| ())
+}
+
 pub fn swallow(global_dir: &Path, where_: &str, exc: &str, msg: &str) {
     let ts = fleetd_infra::time::UtcTimestamp::now().map_or(0, |t| t.unix_parts().0);
     let doc = PyJson::obj([("exc", PyJson::str(exc)), ("msg", PyJson::Str(cut_marked(msg, 200))), ("ts", PyJson::int(ts)), ("where", PyJson::Str(cut_marked(where_, 120)))]);

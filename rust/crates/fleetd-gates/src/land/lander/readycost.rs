@@ -1,7 +1,3 @@
-//! READY COST: how long a ready tip has waited from its first `fleet land --apply` ask (or in-flight marker or station
-//! ticket, earliest) until main takes it (gen3 fleetd/readycost.py; owner 12-04, meld-1796430089; commits 388d70ed8feb,
-//! b7c6604f42fb, e222e0319175, 203650204752).
-//!
 //! Pure over records already read: never writes, refuses, gates, pages or waits.
 
 use super::super::git;
@@ -18,9 +14,6 @@ pub const HOUR: f64 = 3600.0;
 pub const DAY: f64 = 86400.0;
 const DEFAULT_TAIL_BYTES: usize = 4 * 1024 * 1024;
 const LANDED: [&str; 4] = ["landed", "already-on-main", "carried", "already"];
-/// A refusal of the tip's own content, not of the queue: `refused:tests` is what the lander writes where the rung said no
-/// on content (gen3 land/lander.py `on_content`). The tip waits on its cure, not on the land queue, so the lane's clock
-/// stops and its next ask starts a fresh one (gen3 5d57c367dd43, fleetd/readycost.py OWN_RED).
 const OWN_RED: [&str; 1] = ["refused:tests"];
 
 #[derive(Clone, Debug, PartialEq)]
@@ -115,8 +108,6 @@ struct LaneWait {
     seat: Option<String>,
 }
 
-/// Pure calculation over records already read (gen3 fleetd/readycost.py `ready_cost`).
-/// `on_main` is called only for candidate tips that survived staleness filtering, so 0 ready tips spend 0 git.
 #[allow(clippy::too_many_arguments)]
 pub fn ready_cost(
     runs: Option<&[Value]>,
@@ -314,8 +305,6 @@ pub fn tip_clause(cost: &ReadyCost, lane: &str) -> Option<String> {
     ))
 }
 
-/// One read-only `git for-each-ref` for `<clone path>:<ref prefix>` (gen3 `readycost.extra_refs`).
-/// A spec without `:prefix` reads nothing and runs no git.
 pub fn extra_refs<F>(mut git_call: F, spec: &str) -> Vec<ExtraTip>
 where
     F: FnMut(&str, &[&str]) -> Result<String, String>,
@@ -370,9 +359,8 @@ pub(crate) fn read_config(fleet_home: &Path, fab_home: &Path, at: f64) -> (bool,
 }
 
 /// The `land` rows of a land record's last `budget` bytes, followed by offset: kept per record with the bytes each
-/// came from, a call reads only what was appended since the last and drops rows from the front past `budget`; a record
-/// replaced, cut short, or grown by more than `budget` at once is read afresh from its tail (12-12 22:46Z: the meter's
-/// pass read the whole record to keep its last 4 MiB, 84 MB a pass on the hub).
+/// came from, a call reads only what was appended since the last and drops rows from the front past `budget`; a
+/// record replaced, cut short, or grown by more than `budget` at once is read afresh from its tail.
 struct TailRows {
     id: (u64, u64),
     cursor: u64,
@@ -468,7 +456,6 @@ pub fn serves_blocks(tips: &[ReadyTip]) -> Option<String> {
     Some(format!("{}@{mean:.3}", tips.len()))
 }
 
-/// Read `ReadyCost` for `where_`'s project from its real run record (gen3 `fleetd/readycost.py::read`).
 pub fn read(
     where_: &Path,
     fleet_home: &Path,
@@ -492,7 +479,6 @@ pub fn read(
         .find(|s| s.starts_with("refs/heads/"))
         .map(|s| s.replacen("refs/heads/", "refs/remotes/origin/", 1))
         .unwrap_or_else(|| "refs/remotes/origin/main".into());
-    // Lazy trunk resolution: spends 0 git if no tip is asked (gen3 e222e0319175).
     let mut trunk_head: Option<Option<String>> = None;
     let mut on_main = |tip: &str| -> bool {
         let head = trunk_head.get_or_insert_with(|| {

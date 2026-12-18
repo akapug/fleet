@@ -1,5 +1,3 @@
-//! fleetd, the gen5 server: the binary root every crate is reached from (checks/ "reach"). docs/duty1-front.md.
-//! `fleetd notary ...` runs `fleet notary` as its own process instead (the audit a resident call does not run).
 
 use fleetd_front::invocation::{self, Invocation};
 
@@ -61,7 +59,7 @@ fn main() {
         Invocation::Verb("commit-guard") => {
             let global = fleetd_gates::commitguard::nevertrack::fleet_global();
             fleetd_gates::commitguard::cli(
-                &args[1..], &fleetd_release::gen5follow::estate_root(&global), &global,
+                &args[1..], &fleetd_release::release_follower::estate_root(&global), &global,
                 fleetd_front::listen::global_dir_from_env,
             )
         }
@@ -75,6 +73,7 @@ fn main() {
         Invocation::Verb("fab-alarm") => fleetd_front::fab_alarm::cli(&args[1..]),
         Invocation::Verb("fab-share-check") => fleetd_front::fab_share::cli(&args[1..]),
         Invocation::Verb("interview") => fleetd_actuators::interview::cli(&args[1..]),
+        Invocation::Verb("watch") => fleetd_seats::duty::watch::cli(&args[1..]),
         Invocation::Verb("desktop-wake") => fleetd_bones::desktop_wake::child_main(&args[1..]),
         Invocation::Verb("export") => {
             fleetd_release::export::approve::cli(&args[1..], fleetd_front::tick::global_dir(&[]).as_deref())

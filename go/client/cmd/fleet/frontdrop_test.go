@@ -1,13 +1,5 @@
 package main
 
-// A front that drops a connection mid-request is a TRANSPORT failure, not a
-// refusal, and the front must say which it is and whether the verb was retried.
-// task/12265: `fleet seat down SOME-SEAT` failed with
-// `fleet front: fleet seat down: read: EOF` under hub load at 22:49Z and
-// succeeded on retry — and nothing in that message could say whether the first
-// try had applied the mark. The fixture here kills the front after it has read
-// the request, and holds both arms: an idempotent read is retried once, and a
-// write is never retried and says its outcome is unknown.
 
 import (
 	"net"
@@ -20,11 +12,6 @@ import (
 	"github.com/akapug/fleet/client/internal/proto"
 )
 
-// droppingFront accepts a connection, answers the hello, reads the request, and
-// then closes without a reply: the shape fleetd's own `transport.abort()` makes
-// when a handler deadline or an admission refusal ends a call (fleetd/server.py
-// `_serve`'s transport-failure arm). It counts every connection it accepted, so a
-// test can see whether the client retried.
 func droppingFront(t *testing.T, root string) (sockPath string, accepted func() int, stop func()) {
 	t.Helper()
 	if err := os.MkdirAll(filepath.Join(root, "run"), 0o700); err != nil {
@@ -95,11 +82,6 @@ func dropTable() map[string]any {
 	return table
 }
 
-// TestADroppedConnectionNamesTheTransportAndRetryFollowsIdempotence holds both
-// arms of task/12265 against a front that dies mid-request: the message says the
-// connection was dropped by the transport (never a bare `read: EOF`), an
-// idempotent read is retried once (two connections), and a write is not retried
-// (one connection) and says its outcome is unknown.
 func TestADroppedConnectionNamesTheTransportAndRetryFollowsIdempotence(t *testing.T) {
 	client := buildClient(t)
 	_, entry := plantPair(t, client, dropTable())

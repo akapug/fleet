@@ -1,6 +1,3 @@
-// Copied from gen3 fabd/client.py (input_manifest, _send_blobs, ship_input) and client/cmd/fabc/data.go
-// (stageInput, inputLinkRefusal, shipInputTar). File-by-file content-addressed upload via
-// input.have / input.manifest / input.blobs, with tar fallback for older fabd servers.
 package fabclient
 
 import (
@@ -139,8 +136,6 @@ type blobRef struct {
 	size   int64
 }
 
-// InputManifest builds fabd-input-2 canonical manifest bytes matching fabd/nodejob.py:input_manifest_bytes
-// byte for byte, along with the map of sha256 -> (source path, size).
 func InputManifest(path string) ([]byte, map[string]blobRef, error) {
 	return InputManifestFollowing(path, false)
 }
@@ -332,9 +327,6 @@ func inputLinkRefusals(entries []inputEntry) []inputLinkRefusalItem {
 	return refusals
 }
 
-// ShipInput makes fabd hold this DATA and returns its digest: file-by-file via
-// input.have / input.manifest / input.blobs (matching fabd/client.py ship_input),
-// falling back to shipInputTar only if fabd refuses input.have with UNKNOWN_OPERATION.
 func ShipInput(b *Binding, project, repo, path string, say func(string)) (string, error) {
 	return ShipInputFollowing(b, project, repo, path, false, say)
 }

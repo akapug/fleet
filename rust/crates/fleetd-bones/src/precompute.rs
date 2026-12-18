@@ -1,21 +1,3 @@
-//! Resident precompute flag refresher and `fleet precompute` logic: gen3's Rust port (fleet-rebuild cc538084c8,
-//! rust/crates/fleetd-bones/src/precompute.rs, task/13229) merged forward onto gen5's serde values (owner 12-08 1:52pm PT:
-//! the force had been lost repeatedly; gen5's front answered `fleet precompute` not_implemented from its cutover on
-//! 12-07, so every home Claude Code refreshed since read `tengu_sepia_moth` false and its seats compacted in 60-120 s).
-//! The front composes it (fleetd_front::precompute): the verb on duty 1's words, the loop on its own thread.
-//!
-//! THE OUTCOME SENSOR (owner 12-08; the 11-17 lesson "a forced flag is not an outcome"): each guard pass reads every
-//! opted-in live seat's newest auto compactions from a byte cursor (`Outcomes`, never a rescan) and names a seat whose
-//! newest one was not precomputed, once per compaction, with its home's flag; `status` shows the same per seat.
-//!
-//! Mirrors Python `fleetd/bones/flagsrefresh.py`, `fleetd/bones/precompute.py`, and
-//! `fleetd/precomputeverb.py` natively in Rust:
-//! - Background tick loop every `bones.precompute.watch_s` (bounded `[1, 600]`):
-//!   fetches fresh flags every `precompute.interval_s`, guards forced homes every
-//!   `precompute.guard_interval_s` and on `.claude.json` or seat config dir change.
-//! - Shared `Mutex` between the background tick loop and `fleet precompute refresh`.
-//! - Incremental transcript cursor (`Outcomes`) for live seat compaction outcomes in `status`.
-//! - Zero `unsafe`, zero non-test `.unwrap()`/`.expect()`, bounded reads and child timeouts.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs::{self, File};
@@ -33,7 +15,6 @@ use fleetd_infra::fs::{
 };
 use serde_json::{Map, Value};
 
-/// A JSON object as gen3's fleetd_core held it; serde's map here (sorted keys, as gen3's BTreeMap).
 type JsonMap = Map<String, Value>;
 
 fn now_epoch_s() -> f64 {
@@ -166,9 +147,11 @@ fn is_number_non_bool(v: &Value) -> Option<f64> {
 
 /// `flagsrefresh.py` `read_flags(path)` -> `(features, fetched_at_ms, email)`.
 pub fn read_flags(path: &Path) -> (Option<JsonMap>, Option<f64>, Option<String>) {
-    let Some(doc) = read_json_object_bounded(path, MAX_CONFIG_BYTES) else {
-        return (None, None, None);
-    };
+    try_read_flags(path).unwrap_or_default()
+}
+
+fn try_read_flags(path: &Path) -> Option<FlagsRead> {
+    let doc = read_json_object_bounded(path, MAX_CONFIG_BYTES)?;
     let features = match doc.get(FEATURES) {
         Some(Value::Object(m)) => Some(m.clone()),
         _ => None,
@@ -180,7 +163,7 @@ pub fn read_flags(path: &Path) -> (Option<JsonMap>, Option<f64>, Option<String>)
         .and_then(|acct| acct.get("emailAddress"))
         .and_then(Value::as_str)
         .map(String::from);
-    (features, at, email)
+    Some((features, at, email))
 }
 
 /// `flagsrefresh.py` `all_true(features, force)`.
@@ -266,7 +249,6 @@ pub fn write_features(path: &Path, features: &JsonMap) -> (bool, String) {
     )
 }
 
-/// `fleetd/seats/harnesses.py` `precompute_opted_in`.
 pub fn precompute_opted_in(
     seat: Option<&str>,
     family: Option<&str>,
@@ -302,8 +284,6 @@ pub fn precompute_opted_in(
 // Python-compatible JSON formatting (`indent=1, sort_keys=True` and `indent=2`)
 // ---------------------------------------------------------------------------
 
-/// gen3 `json.dumps(v, indent=step, sort_keys=True, ensure_ascii=...)`: the state file and status --json in Python's
-/// bytes (ensure_ascii); a Claude Code config file as Claude Code writes it (UTF-8, two-space indent).
 pub fn format_json_pretty(v: &Value, step: usize, ensure_ascii: bool) -> String {
     if ensure_ascii {
         fleetd_infra::pyjson::dumps_value(v, Some(step), true)
@@ -312,14 +292,10 @@ pub fn format_json_pretty(v: &Value, step: usize, ensure_ascii: bool) -> String 
     }
 }
 
-/// gen3 `json.dumps(v, sort_keys=True)`: one line, Python's separators.
 pub fn format_json_compact(v: &Value) -> String {
     fleetd_infra::pyjson::dumps_value(v, None, true)
 }
 
-// ---------------------------------------------------------------------------
-// Arm points & compaction outcomes (`fleetd/bones/precompute.py`)
-// ---------------------------------------------------------------------------
 
 fn fraction_val(v: Option<&Value>) -> Option<f64> {
     let f = is_number_non_bool(v?)?;
@@ -353,27 +329,13 @@ pub fn arm_fraction(feats: &JsonMap, window: i64) -> f64 {
     fraction_val(feats.get(ARM_SCALAR)).unwrap_or(ARM_DEFAULT)
 }
 
-/// `precompute.py` `home_settings_env(home)`.
-pub fn home_settings_env(home: &Path) -> BTreeMap<String, String> {
-    let Some(doc) = read_json_object_bounded(&home.join("settings.json"), MAX_SMALL_FILE_BYTES)
-    else {
-        return BTreeMap::new();
-    };
+fn settings_env(doc: &JsonMap) -> BTreeMap<String, String> {
     let Some(Value::Object(env)) = doc.get("env") else {
         return BTreeMap::new();
     };
     env.iter()
         .filter_map(|(k, v)| v.as_str().map(|s| (k.clone(), s.to_string())))
         .collect()
-}
-
-/// `precompute.py` `effective_env(env, home)`.
-pub fn effective_env(env: &BTreeMap<String, String>, home: &Path) -> BTreeMap<String, String> {
-    let mut merged = home_settings_env(home);
-    for (k, v) in env {
-        merged.insert(k.clone(), v.clone());
-    }
-    merged
 }
 
 /// Python `round(x)` (round half to even) as `i64`.
@@ -491,16 +453,15 @@ pub struct BoundaryRow {
 }
 
 impl BoundaryRow {
-    /// This compaction began below the seat's arm point, so no summary could have been ready: not a precompute miss. Claude
-    /// Code compacts a session that sat quiet for 54 minutes, before its one-hour cache ends, at whatever size it has
-    /// (12-15: 14 of one seat's 14 misses, at 202k to 399k tokens under an arm point of 408k).
+    /// This compaction began below the seat's arm point, so no summary could have been ready: not a precompute miss.
+    /// Claude Code compacts a session that sat quiet for 54 minutes, before its one-hour cache ends, at whatever size
+    /// it has.
     fn under_arm(&self, arm: Option<i64>) -> bool {
         !self.precomputed && matches!((self.tokens, arm), (Some(tokens), Some(arm)) if tokens < arm)
     }
 }
 
-/// `precompute.py` `boundary_row(raw)`. Its time is read as gen3's `_epoch` read it (`datetime.fromisoformat`): Claude Code
-/// writes milliseconds (`2026-12-15T10:36:44.400Z`), which a whole-second reader takes for no time at all.
+/// `precompute.py` `boundary_row(raw)`.
 pub fn boundary_row(raw: &[u8]) -> Option<BoundaryRow> {
     let text = String::from_utf8_lossy(raw);
     let Value::Object(d) = serde_json::from_str::<Value>(&text).ok()? else {
@@ -813,7 +774,6 @@ fn load_outcomes_checkpoint(
     Ok(out)
 }
 
-/// Incremental transcript cursor (`fleetd/bones/precompute.py` `Outcomes`).
 pub struct Outcomes {
     want: usize,
     cursors: HashMap<PathBuf, CursorEntry>,
@@ -1221,6 +1181,13 @@ fn proc_starttime(pid: i64, proc_root: &Path) -> Option<i64> {
     std::str::from_utf8(fields.get(19)?).ok()?.parse::<i64>().ok()
 }
 
+fn proc_alive_ticks(pid: Option<i64>, identity: Option<&str>, proc_root: &Path) -> Option<i64> {
+    let pid = pid.filter(|&p| p > 0)?;
+    let now = proc_starttime(pid, proc_root)?;
+    let ident = identity.filter(|s| !s.is_empty())?;
+    (ident == format!("proc:{now}")).then_some(now)
+}
+
 fn proc_alive(pid: Option<i64>, identity: Option<&str>, proc_root: &Path) -> Option<bool> {
     let pid = pid.filter(|&p| p > 0)?;
     let now = proc_starttime(pid, proc_root)?;
@@ -1328,11 +1295,11 @@ fn file_stamp(path: &Path) -> Option<FileStamp> {
 }
 
 /// What `read` says of the file at `path`, held by its stamp in `cache`: an unchanged file is not read again, and one
-/// rewritten while it was read is not held. None when there is no regular file there.
+/// rewritten while it was read is not held. A missing file or a failed read never caches a fallback.
 fn stamped<T: Clone>(
     cache: &mut HashMap<PathBuf, (FileStamp, T)>,
     path: &Path,
-    read: impl FnOnce(&Path) -> T,
+    read: impl FnOnce(&Path) -> Option<T>,
 ) -> Option<T> {
     let Some(stamp) = file_stamp(path) else {
         cache.remove(path);
@@ -1341,7 +1308,7 @@ fn stamped<T: Clone>(
     if let Some((_, held)) = cache.get(path).filter(|(at, _)| *at == stamp) {
         return Some(held.clone());
     }
-    let val = read(path);
+    let val = read(path)?;
     if file_stamp(path) == Some(stamp) {
         if cache.len() >= FLAG_CACHE_MAX && !cache.contains_key(path) {
             cache.clear();
@@ -1367,14 +1334,13 @@ struct RefresherState {
     seen_pids: BTreeMap<String, i64>,
     stamps: HashMap<i64, Option<i64>>,
     last_report: Option<JsonMap>,
-    /// Bounded stat-keyed cache for `read_flags` (avoids re-reading 100+ unchanged 200-300 KiB `.claude.json` files
-    /// twice per guard pass and per seat outcome check).
-    flag_cache: HashMap<PathBuf, (FileStamp, FlagsRead)>,
+    /// Bounded stat-keyed flags and compaction defaults, reused across guard passes, seat outcome checks,
+    /// and (when shared via [`SharedHomes`]) the `timer:kernel:source:latch` [`Detector`].
+    homes: SharedHomes,
     /// Stat-keyed cache for `<global>/.state/precompute.json` (avoids re-reading on every 15s watch tick).
     state_cache: Option<(FileStamp, JsonMap)>,
 }
 
-/// Resident precompute flag refresher (`fleetd/bones/flagsrefresh.py` `Refresher`).
 pub struct PrecomputeRefresher {
     global_dir: PathBuf,
     user_home: PathBuf,
@@ -1386,7 +1352,6 @@ pub struct PrecomputeRefresher {
     run: RunFn,
     /// Shared pass lock: held by both the background tick loop and `fleet precompute refresh`.
     inner: Mutex<RefresherState>,
-    /// Transcript cursors kept for the life of the resident (`fleetd/precomputeverb.py` `_OUTCOMES`).
     outcomes: Mutex<Outcomes>,
 }
 
@@ -1435,6 +1400,13 @@ impl PrecomputeRefresher {
             inner: Mutex::new(RefresherState::default()),
             outcomes: Mutex::new(Outcomes::new(STATUS_WINDOW).with_checkpoint(outcomes_path)),
         }
+    }
+
+    /// Share a stat-keyed home flag/settings cache (`SharedHomes`) with [`Detector`] so a rewritten
+    /// `.claude.json` already read by this refresher's watch pass is not read a second time by `source:latch`.
+    pub fn with_shared_homes(self, homes: SharedHomes) -> Self {
+        self.inner.lock().unwrap_or_else(|e| e.into_inner()).homes = homes;
+        self
     }
 
     // -- settings helpers ---------------------------------------------------
@@ -1545,7 +1517,7 @@ impl PrecomputeRefresher {
     }
 
     fn read_flags_cached(state: &mut RefresherState, path: &Path) -> FlagsRead {
-        stamped(&mut state.flag_cache, path, read_flags).unwrap_or_default()
+        state.homes.read_flags(path)
     }
 
     fn update_state<F>(&self, change: F) -> JsonMap
@@ -2327,7 +2299,7 @@ impl PrecomputeRefresher {
                     };
                     let cfg = config_path(Path::new(&home));
                     let (written, note) = write_features(&cfg, &to_write);
-                    state.flag_cache.remove(&cfg);
+                    state.homes.invalidate_flags(&cfg);
                     row.insert("written".into(), Value::Bool(written));
                     row.insert("write".into(), Value::String(note));
                 } else {
@@ -2395,7 +2367,7 @@ impl PrecomputeRefresher {
                     row.insert("mode".into(), Value::String("forced".into()));
                     let cfg = config_path(Path::new(&home));
                     let (written, note) = write_features(&cfg, &merged(&base, &force));
-                    state.flag_cache.remove(&cfg);
+                    state.homes.invalidate_flags(&cfg);
                     row.insert("written".into(), Value::Bool(written));
                     row.insert("write".into(), Value::String(note));
                 }
@@ -2452,7 +2424,7 @@ impl PrecomputeRefresher {
                 g.insert("ok".into(), Value::Bool(false));
             } else if let Some(live_flags) = live_flags {
                 let (ok, note) = write_features(&cfg, &merged(&live_flags, &force));
-                state.flag_cache.remove(&cfg);
+                state.homes.invalidate_flags(&cfg);
                 g.insert("ok".into(), Value::Bool(ok));
                 g.insert("write".into(), Value::String(note));
             }
@@ -2942,7 +2914,8 @@ impl PrecomputeRefresher {
             row.insert("outcome".into(), summary(&read).map(Value::Object).unwrap_or(Value::Null));
             let cfg_flags = Self::read_flags_cached(state, &config_path(&home)).0;
             let proc_env = self.env_for_pid(state, pid).unwrap_or_default();
-            let eff_env = effective_env(&proc_env, &home);
+            let mut eff_env = state.homes.compact_env(&home);
+            eff_env.extend(proc_env); // As in effective_env, process values take precedence.
             let points = arm_points(&eff_env, cfg_flags.as_ref().unwrap_or(&JsonMap::new()));
             let arm = points.and_then(|(arm, _)| arm);
             sense_with_flags(row, &read, arm, &home, cfg_flags.as_ref(), &force, now, window_s);
@@ -3231,7 +3204,6 @@ impl PrecomputeRefresher {
         out
     }
 
-    /// Serve `fleet precompute <args>` (`fleetd/precomputeverb.py` `serve`).
     pub fn serve(&self, args: &[String], now: Option<f64>) -> PrecomputeAnswer {
         if let Some(early) = parse_early(args) {
             return early;
@@ -3409,9 +3381,6 @@ impl Drop for PrecomputeLoopHandle {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Argument parsing & rendering helpers (`fleetd/precomputeverb.py`)
-// ---------------------------------------------------------------------------
 
 enum ParsedCmd {
     Status {
@@ -3435,8 +3404,6 @@ pub fn is_write_call(args: &[String]) -> bool {
     )
 }
 
-/// `flagsrefresh.py` `read_words`: the array-or-words setting as gen3's reader held it, its default when the key does not
-/// read, empty rows and `none` dropped (the refresher's `words` over a plain settings fn).
 fn read_words(setting: &SettingsFn, key: &str, default: &[&str]) -> Vec<String> {
     let raw: Vec<String> = match setting(key) {
         Some(Value::Array(items)) => items
@@ -3449,44 +3416,90 @@ fn read_words(setting: &SettingsFn, key: &str, default: &[&str]) -> Vec<String> 
     raw.into_iter().filter(|w| !w.is_empty() && w != "none").collect()
 }
 
-/// gen3 `precompute.py` `started(pid, proc)`: the process's start as a wall-clock epoch (boot time plus its starttime
-/// ticks), or None when the process or its stat does not read. `/proc/stat`'s `btime` line supplies the boot; a stat file
-/// without it (a fixture that holds none) answers None, as gen3's StopIteration does.
-fn started(pid: i64, proc_root: &Path) -> Option<f64> {
-    let ticks = proc_starttime(pid, proc_root)?;
+/// Read kernel boot time (`btime`) from `<proc_root>/stat`.
+fn read_btime(proc_root: &Path) -> Option<i64> {
     let stat = read_bounded(&proc_root.join("stat"), MAX_SMALL_FILE_BYTES).ok()?;
     let text = String::from_utf8_lossy(&stat);
-    let boot: i64 = text
-        .lines()
-        .find_map(|line| line.strip_prefix("btime ").and_then(|rest| rest.trim().parse().ok()))?;
+    text.lines()
+        .find_map(|line| line.strip_prefix("btime ").and_then(|rest| rest.trim().parse().ok()))
+}
+
+/// Boot time for `proc_root`: cached for the live kernel `/proc` (immutable until reboot; failures never cached),
+/// always read fresh for non-`/proc` test fixtures.
+fn btime_for(proc_root: &Path) -> Option<i64> {
+    if proc_root == Path::new("/proc") {
+        static REAL_BTIME: Mutex<Option<i64>> = Mutex::new(None);
+        let mut held = REAL_BTIME.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(bt) = *held {
+            return Some(bt);
+        }
+        let bt = read_btime(proc_root)?;
+        *held = Some(bt);
+        return Some(bt);
+    }
+    read_btime(proc_root)
+}
+
+fn started_from_ticks(ticks: i64, proc_root: &Path) -> Option<f64> {
+    let boot = btime_for(proc_root)?;
     Some(boot as f64 + ticks as f64 / 100.0)
 }
 
-/// The LATCHED verdict gen3 `precompute.py` `Detector` reads (task/13229's header names the pieces; this port joins them
-/// against gen3's `Detector.detect`, not an invented verdict): per seat, a live process carrying the precompute pair whose
-/// home forces the flags, whose launch carries a head start, and whose newest `bones.latch.outcome_window` (proxy seats:
-/// `outcome_proxy_window`) auto compactions since the process started every one ran WITHOUT precompute. The verdict is
-/// held per (pid, transcript, size) and read from the held copy when the seat's process and transcript are unchanged, so
-/// an unchanged transcript is never re-read. `proc_root` is injectable (gen3's `proc="/proc"`): a fixture's fake /proc is
-/// the only door that does not read this process's real one.
-/// One held read: the (pid, transcript, size, outcome window) it was read at and its verdict, gen3 `self.kept`'s value. The
-/// window is gen5's: without it a changed setting left the old window's answer standing until the transcript grew.
+/// Env keys [`Detector`] reads from `/proc/<pid>/environ` (cached per live `(pid, starttime)`).
+const DETECTOR_ENV_KEYS: &[&str] = &[
+    "CLAUDE_CONFIG_DIR",
+    PAIR[0].0,
+    PAIR[1].0,
+    COMPACT_ENV[0],
+    COMPACT_ENV[1],
+];
+
 type Kept = ((i64, PathBuf, u64, i64), (Option<u32>, Option<String>));
+
+/// Stat-keyed `.claude.json` flags and `settings.json` compact-env cache shareable between
+/// [`PrecomputeRefresher`] and [`Detector`], so a rewritten `.claude.json` already read by the 15s watch
+/// pass is a 0-byte cache hit on the 60s `timer:kernel:source:latch` poll. Pure leaf lock.
+#[derive(Clone, Default)]
+pub struct SharedHomes(Arc<Mutex<HomeReads>>);
+
+impl SharedHomes {
+    fn read_flags(&self, path: &Path) -> FlagsRead {
+        let mut held = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        stamped(&mut held.flags, path, try_read_flags).unwrap_or_default()
+    }
+
+    fn invalidate_flags(&self, path: &Path) {
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).flags.remove(path);
+    }
+
+    fn compact_env(&self, home: &Path) -> BTreeMap<String, String> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).compact_env(home)
+    }
+
+    fn flags_and_compact_env(&self, home: &Path) -> (Option<JsonMap>, BTreeMap<String, String>) {
+        let mut held = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let (features, _, _) = stamped(&mut held.flags, &config_path(home), try_read_flags).unwrap_or_default();
+        (features, held.compact_env(home))
+    }
+
+    fn clear(&self) {
+        *self.0.lock().unwrap_or_else(|e| e.into_inner()) = HomeReads::default();
+    }
+}
 
 pub struct Detector {
     setting: SettingsFn,
     seat_names: SeatNamesFn,
     seat_record: SeatRecordFn,
     proc_root: PathBuf,
-    /// seat -> held read (gen3 `self.kept`).
     kept: Mutex<BTreeMap<String, Kept>>,
-    /// {outcome window: Outcomes}: one cursor per transcript, so a pass reads what each transcript gained since the last,
-    /// never its last `bones.latch.tail_bytes` again (gen3's comment on `self.outcomes`, 11-16).
+    /// {outcome window: Outcomes}: one cursor per transcript, so a pass reads what each transcript gained since the last, never its last `bones.latch.tail_bytes` again.
     outcomes: Mutex<BTreeMap<usize, Arc<Mutex<Outcomes>>>>,
-    /// gen3 `LatchRecord.notes`: {seat: why it is not LATCHED}, kept from the last read (gen3's query never reads it).
     notes: Mutex<BTreeMap<String, String>>,
-    /// Each home's flags and settings env, by file stamp: read whole for every seat they were 4 MB a poll (12-15).
-    homes: Mutex<HomeReads>,
+    /// Each home's flags and settings env, by file stamp (optionally shared with [`PrecomputeRefresher`]).
+    homes: SharedHomes,
+    /// Live process env subset keyed by `(pid, starttime_ticks)` (pruned each `detect()`, cleared on `confirm()` mismatch).
+    envs: Mutex<HashMap<(i64, i64), BTreeMap<String, String>>>,
     /// Where the transcript cursors outlive the process ([`Detector::with_checkpoints`]).
     checkpoints: Option<PathBuf>,
 }
@@ -3495,6 +3508,17 @@ pub struct Detector {
 struct HomeReads {
     flags: HashMap<PathBuf, (FileStamp, FlagsRead)>,
     envs: HashMap<PathBuf, (FileStamp, BTreeMap<String, String>)>,
+}
+
+impl HomeReads {
+    /// Cache only the home defaults used by arm_points and head_start_cause, never process overrides.
+    fn compact_env(&mut self, home: &Path) -> BTreeMap<String, String> {
+        stamped(&mut self.envs, &home.join("settings.json"), |path| {
+            let mut env = settings_env(&read_json_object_bounded(path, MAX_SMALL_FILE_BYTES)?);
+            env.retain(|key, _| COMPACT_ENV.contains(&key.as_str()));
+            Some(env)
+        }).unwrap_or_default()
+    }
 }
 
 impl Detector {
@@ -3514,16 +3538,50 @@ impl Detector {
             kept: Mutex::new(BTreeMap::new()),
             outcomes: Mutex::new(BTreeMap::new()),
             notes: Mutex::new(BTreeMap::new()),
-            homes: Mutex::new(HomeReads::default()),
+            homes: SharedHomes::default(),
+            envs: Mutex::new(HashMap::new()),
             checkpoints: None,
         }
     }
 
-    /// Keep each window's transcript cursors in `dir`, as the refresher keeps its own: without it every start of the front
-    /// read the last `bones.latch.tail_bytes` of every watched transcript again (365 MB on 12-15).
+    /// Share the stat-keyed `.claude.json` and `settings.json` cache with [`PrecomputeRefresher`].
+    pub fn with_shared_homes(mut self, homes: SharedHomes) -> Detector {
+        self.homes = homes;
+        self
+    }
+
+    /// Keep each window's transcript cursors in `dir`, as the refresher keeps its own: without it every start of the
+    /// front read the last `bones.latch.tail_bytes` of every watched transcript again.
     pub fn with_checkpoints(mut self, dir: PathBuf) -> Detector {
         self.checkpoints = Some(dir);
         self
+    }
+
+    /// Cached subset of `/proc/<pid>/environ` for a verified `(pid, starttime_ticks)`.
+    /// Unreadable `/proc/<pid>/environ` is never cached so transient failures retry on the next poll.
+    fn env_for_pid(&self, pid: i64, ticks: i64) -> BTreeMap<String, String> {
+        let key = (pid, ticks);
+        {
+            let held = self.envs.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(hit) = held.get(&key) {
+                return hit.clone();
+            }
+        }
+        let Some(env) = proc_read_environ(pid, &self.proc_root) else {
+            return BTreeMap::new();
+        };
+        let mut kept = BTreeMap::new();
+        for &name in DETECTOR_ENV_KEYS {
+            if let Some(v) = env.get(name) {
+                kept.insert(name.to_string(), v.clone());
+            }
+        }
+        let mut held = self.envs.lock().unwrap_or_else(|e| e.into_inner());
+        if held.len() >= FLAG_CACHE_MAX && !held.contains_key(&key) {
+            held.clear();
+        }
+        held.insert(key, kept.clone());
+        kept
     }
 
     fn outcomes(&self, window: usize) -> Arc<Mutex<Outcomes>> {
@@ -3539,19 +3597,25 @@ impl Detector {
             .clone()
     }
 
-    /// gen3 `Detector.seat(seat)`: (pid, None) LATCHED, (None, Some(why)) not, (None, None) not this check's seat.
     fn seat(&self, seat: &str) -> (Option<u32>, Option<String>) {
+        self.seat_tracked(seat, None)
+    }
+
+    fn seat_tracked(&self, seat: &str, seen_pids: Option<&mut BTreeSet<(i64, i64)>>) -> (Option<u32>, Option<String>) {
         let rec = (self.seat_record)(seat).unwrap_or_default();
         let pid = rec.get("session_pid").and_then(Value::as_i64).filter(|p| *p > 0);
         let ident = rec
             .get("session_pid_identity")
             .and_then(Value::as_str)
             .map(String::from);
-        if proc_alive(pid, ident.as_deref(), &self.proc_root) != Some(true) {
+        let Some(ticks) = proc_alive_ticks(pid, ident.as_deref(), &self.proc_root) else {
             return (None, None);
-        }
+        };
         let pid = pid.unwrap_or(0);
-        let env = proc_read_environ(pid, &self.proc_root).unwrap_or_default();
+        if let Some(seen) = seen_pids {
+            seen.insert((pid, ticks));
+        }
+        let env = self.env_for_pid(pid, ticks);
         let carries = PAIR.iter().all(|(k, v)| env.get(*k).map(String::as_str) == Some(*v));
         let Some(dir) = env.get("CLAUDE_CONFIG_DIR").filter(|s| !s.is_empty()) else {
             return (None, None); // not carrying the pair: a natural or bypassed seat, not this check's
@@ -3561,12 +3625,7 @@ impl Detector {
         }
         let home = realpath_lossy(Path::new(dir));
         let force = read_words(&self.setting, "precompute.force_flags", &["tengu_sepia_moth"]);
-        let (features, mut launch_env) = {
-            let mut held = self.homes.lock().unwrap_or_else(|e| e.into_inner());
-            let (features, _, _) = stamped(&mut held.flags, &config_path(&home), read_flags).unwrap_or_default();
-            let env = stamped(&mut held.envs, &home.join("settings.json"), |_| home_settings_env(&home));
-            (features, env.unwrap_or_default())
-        };
+        let (features, mut launch_env) = self.homes.flags_and_compact_env(&home);
         if !all_true(features.as_ref(), &force) {
             return (
                 None,
@@ -3582,8 +3641,6 @@ impl Detector {
         if let Some(cause) = head_start_cause(&launch_env, points) {
             return (None, Some(cause));
         }
-        // gen3 counted every miss, so a seat whose quiet session Claude Code compacts under its arm point read LATCHED and was
-        // restarted for what no restart changes (divergence a-compaction-under-its-arm-point-is-no-miss).
         let Some(arm) = points.and_then(|(arm, _)| arm) else {
             return (None, Some("its arm point does not read, so no compaction is known to have had a head start".to_string()));
         };
@@ -3624,9 +3681,7 @@ impl Detector {
             (raw.max(0) as usize).clamp(MIN_TAIL_BYTES, MAX_TAIL_BYTES)
         };
         let kept = outcomes.read(&path, budget); // the newest `window` auto compactions, oldest first
-        // The verdict ends a live process, so it is made only of compactions known to be this process's own: gen3 counted a
-        // row with no time, and every row when the process's start did not read (divergence latch-restarts-a-seat-once).
-        let Some(since) = started(pid, &self.proc_root) else {
+        let Some(since) = started_from_ticks(ticks, &self.proc_root) else {
             return (None, Some("its process's start does not read, so no compaction is known to be its own".to_string()));
         };
         let own: Vec<&BoundaryRow> = kept.iter().filter(|r| r.at.is_some_and(|at| at >= since)).collect();
@@ -3680,7 +3735,8 @@ impl Detector {
             return Ok(());
         }
         self.kept.lock().unwrap_or_else(|e| e.into_inner()).remove(seat);
-        *self.homes.lock().unwrap_or_else(|e| e.into_inner()) = HomeReads::default();
+        self.envs.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        self.homes.clear();
         let read = fresh.kept.lock().unwrap_or_else(|e| e.into_inner()).get(seat).map(|(mark, _)| mark.1.clone());
         if let Some(path) = read {
             let held: Vec<Arc<Mutex<Outcomes>>> =
@@ -3695,14 +3751,15 @@ impl Detector {
         })
     }
 
-    /// gen3 `Detector.detect()`: ({seat: pid} LATCHED, {seat: why it is not}), one seat's unreadable failure never
-    /// failing the read, and the held verdicts pruned to the seats that still exist.
     pub fn detect(&self) -> (BTreeMap<String, u32>, BTreeMap<String, String>) {
         let (mut latched, mut why) = (BTreeMap::new(), BTreeMap::new());
+        let mut seen_pids: BTreeSet<(i64, i64)> = BTreeSet::new();
         let names: BTreeSet<String> = (self.seat_names)().into_iter().collect();
         for seat in &names {
-            let verdict = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.seat(seat)))
-                .unwrap_or((None, Some("unreadable: a panic".to_string())));
+            let verdict = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                self.seat_tracked(seat, Some(&mut seen_pids))
+            }))
+            .unwrap_or((None, Some("unreadable: a panic".to_string())));
             match verdict {
                 (Some(pid), _) => {
                     latched.insert(seat.clone(), pid);
@@ -3713,6 +3770,7 @@ impl Detector {
                 (None, None) => {}
             }
         }
+        self.envs.lock().unwrap_or_else(|e| e.into_inner()).retain(|k, _| seen_pids.contains(k));
         let mut kept = self.kept.lock().unwrap_or_else(|e| e.into_inner());
         kept.retain(|s, _| names.contains(s));
         let live: BTreeSet<PathBuf> = kept.values().map(|(mark, _)| mark.1.clone()).collect();
@@ -3720,8 +3778,6 @@ impl Detector {
             self.outcomes.lock().unwrap_or_else(|e| e.into_inner()).values().cloned().collect();
         for o in held {
             let mut o = o.lock().unwrap_or_else(|e| e.into_inner());
-            // gen3 pops `cursors` and `whole` per dead path; gen5's `cursors` is private (each entry re-stats on its own),
-            // so the pruning the read can act on is `whole`.
             o.whole.retain(|p, _| live.contains(p));
             o.save_if_dirty();
         }
@@ -3729,22 +3785,16 @@ impl Detector {
         (latched, why)
     }
 
-    /// The gen3 `LatchRecord.notes` this port keeps: {seat: why it is not LATCHED} from the last `detect()`. gen3 stores
-    /// it and its query never reads it (the fold holds the turns); the front's `fleet q latch` may read it later.
     pub fn notes(&self) -> BTreeMap<String, String> {
         self.notes.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
-    /// The [`crate::latch::Detect`] seam (gen3 `LatchRecord.poll`'s `self.detect()` call): the LATCHED read as the clock's
-    /// seam reads it, `Err` only when the read itself fails — one seat's unreadable verdict is a note, never the read's.
     pub fn detect_seam(&self) -> Result<BTreeMap<String, u32>, String> {
         let (latched, _) = self.detect();
         Ok(latched)
     }
 }
 
-/// gen3 `Detector.seat`'s transcript glob (`home/projects/*/<session>.jsonl`, newest by mtime), over the refresher's own
-/// memoized lookup ([`PrecomputeRefresher::transcript_path`], moved here with its only caller).
 fn transcript_path(outcomes: &mut Outcomes, home: &Path, session: &str) -> Option<PathBuf> {
     PrecomputeRefresher::transcript_path(outcomes, home, session)
 }
@@ -3819,12 +3869,10 @@ fn parse_args(args: &[String]) -> Result<ParsedCmd, PrecomputeAnswer> {
     }
 }
 
-/// Python's repr of a str (gen3 goalutil::py_repr).
 fn py_repr_str(s: &str) -> String {
     format!("'{}'", s.replace('\\', "\\\\").replace('\'', "\\'"))
 }
 
-/// gen3 goalutil::gmtime_ymd_hm: "YYYY-MM-DD HH:MMZ".
 fn gmtime_ymd_hm(ts: f64) -> String {
     let stamp = fleetd_infra::time::UtcTimestamp::from_unix_parts(ts.floor() as i64, 0).map(|t| t.format_utc_seconds()).unwrap_or_default();
     match (stamp.get(..10), stamp.get(11..16)) {
@@ -4288,7 +4336,6 @@ mod tests {
         let force = vec!["tengu_sepia_moth".to_string()];
         let now = 1_800_000_000.0;
         let row_at = |at: f64, pre: bool, ms: f64| BoundaryRow { at: Some(at), auto: true, precomputed: pre, ms: Some(ms), tokens: None };
-        // The 12-07 lapse: precomputed until the flag read false, then 71 s and 118 s in the foreground.
         let lapsed = [row_at(now - 90_000.0, true, 2_500.0), row_at(now - 7_200.0, false, 71_000.0), row_at(now - 600.0, false, 118_000.0)];
         let mut row = Map::new();
         sense(&mut row, &lapsed, Some(408_000), &home, &force, now, 86_400.0);
@@ -4300,7 +4347,7 @@ mod tests {
         assert!(red.contains("took 118.0 s") && red.contains("tengu_sepia_moth false"), "{red}");
         // Paged, unless its launch words give precompute no head start: then no compaction of it can be precomputed.
         assert_eq!(slow_red(&row, now, 86_400.0), Some(red));
-        // TOOTH (12-15, batch 60's start): a compaction of 25 hours before was paged as "0 in the last 86400 s were not".
+        // TOOTH: a compaction of 25 hours before was paged as "0 in the last 86400 s were not".
         assert_eq!(slow_red(&row, now + 85_000.0, 86_400.0), Some(red), "inside the window");
         assert_eq!(slow_red(&row, now + 90_000.0, 86_400.0), None, "past the window it is told by the status, not paged");
         let mut undated = row.clone();
@@ -4320,8 +4367,8 @@ mod tests {
         assert_eq!(row.get("last_precomputed"), Some(&Value::Bool(true)));
         assert_eq!(row.get("missed"), Some(&Value::from(1)));
         assert_eq!(row.get("flag"), Some(&Value::Bool(true)));
-        // TOOTH (12-15): a lead's quiet session was compacted under its arm point four times in a day, and paged as four misses
-        // of a precompute that never had a size to start at. A miss at full size is still told, whatever came after it.
+        // TOOTH: a lead's quiet session was compacted under its arm point four times in a day, and paged as four misses of
+        // a precompute that never had a size to start at. A miss at full size is still told, whatever came after it.
         let sized = |at: f64, tokens: i64| BoundaryRow { tokens: Some(tokens), ..row_at(at, false, 52_300.0) };
         let mut row = Map::new();
         sense(&mut row, &[sized(now - 7_200.0, 222_328), sized(now - 60.0, 233_700)], Some(408_000), &home, &force, now, 86_400.0);
@@ -4905,10 +4952,6 @@ fn write_claude_config(home: &Path, email: &str, flags: JsonMap) {
     .unwrap();
 }
 
-/// The LATCHED detector's teeth, against gen3 `tests/fleetd/test_bones_latch.py` `Detect` (its fixture: a fake /proc with
-/// btime + each pid's stat and environ, a seat home's flag cache and its transcript). The cases gen3 names: six auto misses
-/// since the process started read LATCHED; one precomputed row, fewer than the window, a manual row or an earlier process
-/// read not; a zero window turns the check off; an unchanged transcript is not re-read.
 #[cfg(test)]
 mod detector_tests {
     use super::*;
@@ -4916,8 +4959,8 @@ mod detector_tests {
     const BTIME: i64 = 1_799_000_000;
     const TCK: f64 = 100.0;
 
-    /// A stamp as Claude Code writes one, milliseconds and all (`2026-12-15T10:36:44.400Z`): with whole seconds here the
-    /// suite passed while every real compaction's time read as none (12-15).
+    /// A stamp as Claude Code writes one, milliseconds and all: with whole seconds here the suite passed while every
+    /// real compaction's time read as none.
     fn iso(t: i64) -> String {
         let d = UNIX_EPOCH + Duration::from_secs(t as u64);
         let secs = d.duration_since(UNIX_EPOCH).unwrap().as_secs();
@@ -4988,8 +5031,6 @@ mod detector_tests {
             self.settings.lock().unwrap().insert(key.to_string(), value);
         }
 
-        /// gen3 `Detect.seat`: seat `seat`'s live process `pid` started at `started`; `rows` (at, auto, precomputed) its
-        /// compact boundaries; `env` its launch words; `harness` its register harness; `flags` its home's cache.
         #[allow(clippy::too_many_arguments)]
         fn seat(
             &self,
@@ -5048,12 +5089,10 @@ mod detector_tests {
             self.names.lock().unwrap().insert(seat.to_string(), Value::Null);
         }
 
-        /// Six auto misses since `BTIME + 2000`, gen3 `Detect.misses`.
         fn misses(n: usize) -> Vec<(String, bool, bool)> {
             Self::misses_from(n, BTIME + 2000)
         }
 
-        // gen3 `Detect.misses(n, start)`: n auto compactions, none precomputed, from `start`.
         fn misses_from(n: usize, start: i64) -> Vec<(String, bool, bool)> {
             (0..n).map(|i| (iso(start + 60 * i as i64), true, false)).collect()
         }
@@ -5090,7 +5129,6 @@ mod detector_tests {
         let (latched, why) = f.latched();
         assert_eq!(latched.get("s"), Some(&501), "six auto misses, none precomputed: {why:?}");
         assert!(why.is_empty(), "a LATCHED seat carries no why: {why:?}");
-        // gen3 `test_no_latched_seat_reads_nothing_and_says_no_error`: no seats, no error.
         let empty = Fixture::new("latch-empty");
         let (latched, why) = empty.latched();
         assert!(latched.is_empty() && why.is_empty());
@@ -5101,19 +5139,13 @@ mod detector_tests {
     #[test]
     fn one_precomputed_row_or_fewer_than_the_window_or_a_manual_row_is_not_latched() {
         let f = Fixture::new("latch-not");
-        // gen3 `test_one_precomputed_compaction_fewer_than_the_window_or_an_earlier_process_reads_no_latch`,
-        // case "a": three misses, one precomputed, three more misses. The precomputed row sits among
-        // the newest `window` (6) auto rows, so hit=1 and the seat is not latched.
         let mut one_pre = Fixture::misses_from(3, BTIME + 2000);
         one_pre.push((iso(BTIME + 2500), true, true));
         one_pre.extend(Fixture::misses_from(3, BTIME + 3000));
         f.seat("a", 601, BTIME + 1000, PAIR, "claude-native", true, &one_pre);
-        // gen3 case "b": five misses then a manual row — a manual compaction never counts.
         let mut manual = Fixture::misses_from(5, BTIME + 2000);
         manual.push((iso(BTIME + 2900), false, false));
         f.seat("b", 602, BTIME + 1000, PAIR, "claude-native", true, &manual);
-        // gen3 case "c": the process started after the early rows, so the since-filter drops them;
-        // only three auto rows remain, fewer than the window.
         let mut early = Fixture::misses_from(4, BTIME + 2000);
         early.extend(Fixture::misses_from(3, BTIME + 6000));
         f.seat("c", 603, BTIME + 5000, PAIR, "claude-native", true, &early);
@@ -5124,9 +5156,9 @@ mod detector_tests {
         assert!(why.get("c").map(String::as_str).unwrap_or_default().starts_with("0 of its last 3 auto compaction(s) precomputed"), "{:?}", why.get("c"));
     }
 
-    /// TOOTH (12-15): Claude Code compacts a session that sat quiet for 54 minutes, at whatever size it has. Six of those read
-    /// LATCHED, and the remedy restarted a project's lead twice for what no restart changes. A compaction convicts only when it
-    /// is known to have begun at or past the arm point.
+    /// TOOTH: Claude Code compacts a session that sat quiet for 54 minutes, at whatever size it has. Six of those read
+    /// LATCHED, and the remedy restarted a project's lead twice for what no restart changes. A compaction convicts only
+    /// when it is known to have begun at or past the arm point.
     #[test]
     fn a_quiet_session_compacted_under_its_arm_point_never_convicts() {
         let f = Fixture::new("latch-quiet");
@@ -5154,7 +5186,7 @@ mod detector_tests {
         assert_eq!(row.unwrap().at, Some(1_800_000_000.4));
     }
 
-    /// TOOTH (12-15 14:12Z): the latch remedy restarted a seat, and one minute later its NEW process read LATCHED on the six
+    /// TOOTH: the latch remedy restarted a seat, and one minute later its NEW process read LATCHED on the six
     /// compactions its old process had made in the same conversation, so /exit was typed into it again.
     #[test]
     fn a_relaunched_process_is_not_latched_by_the_compactions_its_old_process_made() {
@@ -5167,8 +5199,59 @@ mod detector_tests {
         assert_eq!(why.get("s").map(String::as_str), Some("0 of its last 0 auto compaction(s) precomputed"));
     }
 
-    /// TOOTH (12-15, gate 2's read rate): a poll over seats where nothing changed read every home's whole `.claude.json` and
-    /// `settings.json` again, 4 MB a minute on the hub. A home whose flags change is still seen at the next poll.
+    #[test]
+    fn a_failed_home_read_is_retried_even_if_the_stamp_did_not_change() {
+        let f = Fixture::new("guard-retry");
+        let path = f.root.join("settings.json");
+        fs::write(&path, serde_json::json!({}).to_string()).unwrap();
+        let mut cache = HashMap::new();
+        assert_eq!(stamped(&mut cache, &path, |_| None), None);
+        assert_eq!(stamped(&mut cache, &path, |_| Some(42)), Some(42));
+        assert_eq!(stamped(&mut cache, &path, |_| panic!("already read")), Some(42));
+    }
+
+    #[test]
+    fn guard_tick_reads_only_changed_home_settings() {
+        let f = Fixture::new("guard-settings");
+        f.set("precompute.seats", serde_json::json!(["all"]));
+        let settings = |pct: &str| serde_json::json!({
+            "env": {"CLAUDE_AUTOCOMPACT_PCT_OVERRIDE": pct}, "pad": "e".repeat(80_000)
+        }).to_string();
+        for i in 0..4 {
+            f.seat(&format!("s{i}"), 501 + i, BTIME + 1000, PAIR, "claude-native", true, &Fixture::misses(5));
+            fs::write(f.root.join(format!("home-s{i}/settings.json")), settings("80")).unwrap();
+        }
+        let r = PrecomputeRefresher::with_overrides(
+            f.root.clone(), f.root.join("user"), f.det.proc_root.clone(), Arc::clone(&f.det.setting),
+            Arc::clone(&f.det.seat_names), f.fresh_record(), Arc::new(|_, _| true),
+            Arc::new(|_, _, _, _| panic!("guard must not fetch")),
+        );
+        let now = (BTIME + 3000) as f64;
+        fs::create_dir_all(f.root.join(".state")).unwrap();
+        fs::write(r.state_path(), serde_json::json!({"last_run": {"at": now}}).to_string()).unwrap();
+        let bytes = || fleetd_infra::proc::thread_read_bytes().expect("thread rchar");
+        let guard = |step: i32, slow: Value| {
+            let before = bytes();
+            let report = r.tick(now + f64::from(step) * 600.0).expect("guard due");
+            let read = bytes() - before;
+            assert_eq!(report["fetched"], false);
+            assert_eq!(report["seats"].as_array().unwrap().len(), 4);
+            assert_eq!(report["slow"], slow);
+            read
+        };
+        let cold = guard(0, serde_json::json!([]));
+        let warm = guard(1, serde_json::json!([]));
+        // Same-size replacement restores a head start for just s0. Its miss must page immediately.
+        let path = f.root.join("home-s0/settings.json");
+        fs::write(path.with_extension("tmp"), settings("95")).unwrap();
+        fs::rename(path.with_extension("tmp"), &path).unwrap();
+        let changed = guard(2, serde_json::json!(["s0"]));
+        eprintln!("guard rchar: cold={cold} warm={warm} changed={changed}");
+        assert!(cold >= 320_000 && warm < 64_000 && (80_000..144_000).contains(&changed));
+    }
+
+    /// TOOTH: a poll over seats where nothing changed read every home's whole `.claude.json` and `settings.json` again,
+    /// 4 MB a minute on the hub. A home whose flags change is still seen at the next poll.
     #[test]
     fn a_poll_over_unchanged_homes_reads_none_of_their_files_again() {
         let f = Fixture::new("latch-steady");
@@ -5189,9 +5272,6 @@ mod detector_tests {
         assert!(f.latched().1["s"].contains("flag cache does not hold"), "a rewritten home is read at the next poll");
     }
 
-    /// TOOTH (codex's read of dfddd50ca0): a cursor is believed by the bytes just before it, so a miss corrected to a hit
-    /// earlier in the file stays a miss in what is held, across a restart too. The look before an act reads the file itself,
-    /// and what it disagrees with is dropped.
     #[test]
     fn a_miss_corrected_earlier_in_the_file_is_seen_by_the_look_before_the_act() {
         use std::io::Write;
@@ -5238,8 +5318,6 @@ mod detector_tests {
         assert!(f.det.confirm("s", 501, f.fresh_record()).unwrap_err().contains("the outcome check is off"), "a check switched off since the poll acts on nothing");
     }
 
-    /// TOOTH (codex's read of 27ca049823): the front's register read is held for a few seconds, so a seat that took another
-    /// session under the same pid was judged by the transcript it had left.
     #[test]
     fn the_look_before_the_act_reads_the_session_the_seat_has_now() {
         let f = Fixture::new("latch-session");
@@ -5254,7 +5332,6 @@ mod detector_tests {
         assert!(why.starts_with("6 of its last 6"), "{why}");
     }
 
-    /// TOOTH (codex's read of dfddd50ca0): the held answer was keyed on the process and the file only.
     #[test]
     fn a_changed_outcome_window_is_read_under_an_unchanged_transcript() {
         let f = Fixture::new("latch-window");
@@ -5266,7 +5343,7 @@ mod detector_tests {
         assert_eq!(f.latched().0.get("s"), Some(&501));
     }
 
-    /// TOOTH (12-15): the detector kept its cursors in memory only, so every start of the front read the last
+    /// TOOTH: the detector kept its cursors in memory only, so every start of the front read the last
     /// `bones.latch.tail_bytes` of every watched transcript again (365 MB). The verdict is the same after a restart.
     #[test]
     fn a_restarted_detector_reads_only_what_each_transcript_gained() {
@@ -5366,5 +5443,93 @@ mod detector_tests {
         let (latched, why) = f.latched();
         assert_eq!(latched.get("proxy"), Some(&641), "12 misses under the proxy window: {why:?}");
         assert_eq!(latched.get("fable"), Some(&642), "a seat with a head start still latches: {why:?}");
+    }
+
+    #[test]
+    fn detector_caches_proc_environ_by_pid_and_starttime() {
+        let f = Fixture::new("latch-env-cache");
+        let pad_val = "v".repeat(12_000);
+        let padded_env = [
+            ("DISABLE_TELEMETRY", "1"),
+            ("CLAUDE_CODE_GB_DISK_CACHE_WHEN_TELEMETRY_OFF", "1"),
+            ("BIG_ENV_PADDING", pad_val.as_str()),
+        ];
+        for i in 0..12 {
+            f.seat(&format!("s{i}"), 700 + i, BTIME + 1000, &padded_env, "claude-native", true, &Fixture::misses(5));
+        }
+        // Cold pass warms environ, home flags, and transcript cursors.
+        let cold = f.latched();
+        assert_eq!(cold.1.len(), 12, "{cold:?}");
+
+        // Steady pass: nothing changed -> must NOT re-read 12 * 12 KiB (~144 KiB) of /proc/<pid>/environ.
+        let (r0, _) = super::tests::thread_io();
+        let warm = f.latched();
+        let (r1, _) = super::tests::thread_io();
+        let steady_read = r1.saturating_sub(r0);
+        assert_eq!(cold, warm);
+        assert!(
+            steady_read < 32_768,
+            "steady latch poll over 12 live seats with 12 KiB environ read {steady_read} B (expected < 32 KiB)"
+        );
+
+        // PID reuse with a new starttime ticks and different environ (missing PAIR) must NOT reuse stale cached env.
+        f.seat("s0", 700, BTIME + 5000, &[("DISABLE_TELEMETRY", "0")], "claude-native", true, &Fixture::misses(6));
+        let reused = f.latched();
+        assert!(
+            !reused.0.contains_key("s0") && !reused.1.contains_key("s0"),
+            "s0 restarted at same pid with new starttime and without PAIR must be treated as natural: {reused:?}"
+        );
+    }
+
+    #[test]
+    fn shared_homes_avoids_duplicate_claude_config_read_between_refresher_and_detector() {
+        let f = Fixture::new("latch-shared-homes");
+        f.seat("s", 801, BTIME + 1000, PAIR, "claude-native", true, &Fixture::misses(5));
+        let home = f.root.join("home-s");
+        let shared = SharedHomes::default();
+        let det = Detector::new(
+            Arc::clone(&f.det.setting),
+            Arc::clone(&f.det.seat_names),
+            f.fresh_record(),
+            f.det.proc_root.clone(),
+        )
+        .with_shared_homes(shared.clone());
+        let refresher = PrecomputeRefresher::with_overrides(
+            f.root.clone(),
+            f.root.join("user"),
+            f.det.proc_root.clone(),
+            Arc::clone(&f.det.setting),
+            Arc::clone(&f.det.seat_names),
+            f.fresh_record(),
+            Arc::new(|_, _| true),
+            Arc::new(|_, _, _, _| panic!("watch tick must not fetch")),
+        )
+        .with_shared_homes(shared);
+
+        // Cold warm for both refresher and detector.
+        fs::create_dir_all(f.root.join(".state")).unwrap();
+        let now = (BTIME + 3000) as f64;
+        fs::write(refresher.state_path(), serde_json::json!({"last_run": {"at": now}}).to_string()).unwrap();
+        let _ = refresher.tick(now);
+        let _ = det.detect();
+
+        // Simulate Claude Code rewriting a 320 KiB `.claude.json` with flags still true.
+        let mut doc = read_json_object_bounded(&config_path(&home), MAX_CONFIG_BYTES).unwrap();
+        doc.insert("projects".into(), Value::String("p".repeat(320_000)));
+        fs::write(config_path(&home), format_json_compact(&Value::Object(doc))).unwrap();
+
+        // Refresher watch tick (15s later) reads the changed 320 KiB `.claude.json` once into SharedHomes.
+        let _ = refresher.tick(now + 15.0);
+
+        // Detector poll (60s latch) must hit SharedHomes and read < 16 KiB (NOT 320 KiB again!).
+        let (r0, _) = super::tests::thread_io();
+        let after = det.detect();
+        let (r1, _) = super::tests::thread_io();
+        let det_read = r1.saturating_sub(r0);
+        assert!(after.1["s"].starts_with("0 of its last 5"), "{after:?}");
+        assert!(
+            det_read < 16_384,
+            "detector re-read rewritten 320 KiB .claude.json despite SharedHomes ({det_read} B)"
+        );
     }
 }

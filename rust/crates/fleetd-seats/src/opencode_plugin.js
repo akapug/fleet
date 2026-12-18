@@ -1,10 +1,12 @@
-// OpenCode 2 loads every file in its config folder's plugin/ and lets a plugin hold a tool call before it runs. This one hands
-// each call to fleet's hook line and refuses it when that does. It holds no rule and no list of tools: fleet has them.
+// OpenCode 2 loads every file in its config folder's plugin/ and lets a plugin hold a tool call before it runs and read
+// its result after. This one hands each call to fleet's hook line, refuses it when that does, and carries an allowed
+// call's advice line to the model by appending it to the call's result content once the call has run. It holds no rule
+// and no list of tools: fleet has them.
 import { spawn } from "node:child_process";
 
-function ask(call) {
+function ask(call, line) {
   return new Promise((done) => {
-    const hook = spawn("/bin/sh", ["-c", LINE], { stdio: ["pipe", "pipe", "pipe"] });
+    const hook = spawn("/bin/sh", ["-c", line || LINE], { stdio: ["pipe", "pipe", "pipe"] });
     let out = "", err = "";
     const limit = setTimeout(() => hook.kill("SIGKILL"), LIMIT_S * 1000);
     const end = (code) => { clearTimeout(limit); done({ code, out, err }); };
@@ -17,23 +19,171 @@ function ask(call) {
   });
 }
 
+// A patch tool's one text: `*** Begin Patch` with one or more `*** Add|Update|Delete File:` sections. A patch that
+// changes several files is handed to fleet one file at a time, since a rule judges one file a call; a section the split
+// cannot read stays whole for fleet to hold.
+const PATCH_KEYS = ["patchText", "patch", "input"];
+const PATCH_HEAD = /^\*\*\*\s+(?:Add|Update|Delete) File:/;
+// The typed lines handed with the carry ask: the newest 200, each at most 8000 characters; the server bounds the block.
+const TYPED_MAX = 200;
+const TYPED_LINE_MAX = 8000;
+
+function patchTextOf(input) {
+  if (!input || typeof input !== "object") return null;
+  for (const key of PATCH_KEYS) if (typeof input[key] === "string") return { key, text: input[key] };
+  return null;
+}
+
+function splitPatch(text) {
+  const lines = text.split("\n");
+  const heads = [];
+  for (let i = 0; i < lines.length; i++) if (PATCH_HEAD.test(lines[i].trimStart())) heads.push(i);
+  if (heads.length < 2) return null;
+  const pre = lines.slice(0, heads[0]).filter((l) => l.trim() !== "" && l.trim() !== "*** Begin Patch");
+  if (pre.length) return null;
+  return heads.map((from, n) => {
+    const to = n + 1 < heads.length ? heads[n + 1] : lines.length;
+    const body = lines.slice(from, to);
+    while (body.length && body[body.length - 1].trim() === "*** End Patch") body.pop();
+    const file = body[0].trimStart().replace(/^\*\*\*\s+(?:Add|Update|Delete) File:\s*/, "").trim();
+    return { file, text: joinPatch([body.join("\n")]) };
+  });
+}
+
+function joinPatch(texts) {
+  const bare = texts.map((t) => t.split("\n").filter((l) => !/^\*\*\* (?:Begin|End) Patch\s*$/.test(l)).join("\n"));
+  return ["*** Begin Patch", ...bare, "*** End Patch"].join("\n");
+}
+
 export default {
   id: "fleet",
   async setup(ctx) {
-    await ctx.tool.hook("execute.before", async (call) => {
-      const { code, out, err } = await ask({
-        hook_event_name: "PreToolUse", session_id: call.sessionID, cwd: ctx.location.directory,
-        tool_name: call.tool, tool_use_id: call.id, tool_input: call.input,
-      });
-      if (code === 2) throw new Error(err.trim() || "refused by a fleet hook");
-      if (code !== 0) return; // No answer: the call runs, as it does under a Claude settings row.
-      let said = {};
-      try { said = JSON.parse(out).hookSpecificOutput ?? {}; } catch { return; }
-      if (said.permissionDecision === "deny") throw new Error(said.permissionDecisionReason || "refused by a fleet hook");
-      if (said.permissionDecision === "ask") {
-        throw new Error("A fleet hook asks for the owner's approval, which this seat cannot give: " + (said.permissionDecisionReason ?? ""));
+    const advice = new Map();
+    const carried = new Set();
+    // The seat's own user lines before a compaction: OpenCode's session context holds them at compaction.started and not
+    // at compaction.ended, so they are read there (and from the context hook) and handed to fleet with the carry ask,
+    // newest first; the server keeps out any line fleet typed and writes the block, never this plugin.
+    const typed = new Map();
+    const noteTyped = (session, messages) => {
+      if (!session || !Array.isArray(messages)) return;
+      const lines = [];
+      for (const m of messages) {
+        if (m && m.type === "user" && typeof m.text === "string" && m.text.trim() !== "") {
+          // A line that names no time is left to fleet to judge, which keeps it out: nothing can say who typed it.
+          const at = m.time && typeof m.time.created === "number" ? new Date(m.time.created) : null;
+          lines.push(at === null || Number.isNaN(at.getTime()) ? { text: m.text } : { text: m.text, at: at.toISOString() });
+        }
       }
-      if (said.updatedInput) call.input = { ...call.input, ...said.updatedInput };
+      if (lines.length > 0) typed.set(session, lines.reverse());
+    };
+    if (ctx.session && typeof ctx.session.hook === "function") {
+      try {
+        await ctx.session.hook("context", async (input) => {
+          if (input && input.sessionID) noteTyped(input.sessionID, input.messages);
+        });
+      } catch (e) { /* the context hook is a safety net; compaction.started is the measured read */ }
+    }
+    // A compaction that ended: ask fleet's hook line for its SessionStart(compact) answer (the same carry block every
+    // family gets) and hand it to the session as one synthetic message the history keeps. Once per compaction; an
+    // empty or failed answer sends nothing and is logged; a failed compaction sends nothing.
+    if (ctx.event && typeof ctx.event.subscribe === "function" && ctx.session && typeof ctx.session.synthetic === "function") {
+      const stream = ctx.event.subscribe({ types: ["session.compaction.started", "session.compaction.ended", "session.compaction.failed"] });
+      (async () => {
+        for await (const ev of stream) {
+          if (!ev) continue;
+          if (ev.type === "session.compaction.started") {
+            const started = ev.data && ev.data.sessionID;
+            if (started && ctx.session && typeof ctx.session.context === "function") {
+              try {
+                const msgs = await ctx.session.context({ sessionID: started });
+                noteTyped(started, msgs);
+              } catch (e) { /* no snapshot: the carry asks without typed lines */ }
+            }
+            continue;
+          }
+          if (ev.type !== "session.compaction.ended") continue;
+          const session = ev.data && ev.data.sessionID;
+          if (!session) continue;
+          const key = ev.id || session + ":" + (ev.data.reason || "");
+          if (carried.has(key)) continue;
+          carried.add(key);
+          // No carry line in the table (no SessionStart row): no question to ask.
+          if (typeof LINE_CARRY !== "string" || LINE_CARRY === "") {
+            console.error("fleet: carry for session " + session + " after compaction was not sent: no carry hook line in the plugin");
+            continue;
+          }
+          const payload = { hook_event_name: "SessionStart", session_id: session, cwd: ctx.location.directory, source: "compact" };
+          const lines = typed.get(session);
+          if (lines && lines.length > 0) {
+            payload.typed_messages = lines.slice(0, TYPED_MAX).map((l) => l.text.length > TYPED_LINE_MAX ? { ...l, text: l.text.slice(0, TYPED_LINE_MAX), cut: true } : l);
+          }
+          const { code, out, err } = await ask(payload, LINE_CARRY);
+          let text = "";
+          if (code === 0) {
+            try { const said = JSON.parse(out).hookSpecificOutput ?? {}; if (typeof said.additionalContext === "string") text = said.additionalContext; } catch { text = ""; }
+          }
+          if (code !== 0 || text === "") {
+            console.error("fleet: carry for session " + session + " after compaction was not sent: " + (code !== 0 ? "the hook line gave no answer (exit " + code + ")" : "the hook answer held no carry text") + (err && code !== 0 ? "; " + err.trim() : ""));
+            continue;
+          }
+          try {
+            await ctx.session.synthetic({ sessionID: session, id: "msg_fleet_carry_" + (ev.id || session), text, description: "fleet carry after compaction" });
+          } catch (e) {
+            console.error("fleet: carry for session " + session + " after compaction could not be added: " + (e && e.message ? e.message : e));
+          }
+        }
+      })().catch((e) => console.error("fleet: carry subscription ended: " + (e && e.message ? e.message : e)));
+    }
+    await ctx.tool.hook("execute.before", async (call) => {
+      const patch = call.tool === "patch" || call.tool === "apply_patch" ? patchTextOf(call.input) : null;
+      const sections = patch ? splitPatch(patch.text) : null;
+      const parts = sections
+        ? sections.map((s) => ({ file: s.file, input: { ...call.input, [patch.key]: s.text } }))
+        : [{ file: null, input: call.input }];
+      const lines = [];
+      let changed = false;
+      for (const part of parts) {
+        const { code, out, err } = await ask({
+          hook_event_name: "PreToolUse", session_id: call.sessionID, cwd: ctx.location.directory,
+          tool_name: call.tool, tool_use_id: call.id, tool_input: part.input,
+        });
+        const named = (msg) => part.file && !msg.includes(part.file) ? part.file + ": " + msg : msg;
+        if (code === 2) throw new Error(named(err.trim() || "refused by a fleet hook"));
+        if (code !== 0) continue; // No answer for this part: the call runs, as it does under a Claude settings row.
+        let said = {};
+        try { said = JSON.parse(out).hookSpecificOutput ?? {}; } catch { continue; }
+        if (said.permissionDecision === "deny") throw new Error(named(said.permissionDecisionReason || "refused by a fleet hook"));
+        if (said.permissionDecision === "ask") {
+          throw new Error(named("A fleet hook asks for the owner's approval, which this seat cannot give: " + (said.permissionDecisionReason ?? "")));
+        }
+        if (said.updatedInput && sections) {
+          part.input = { ...part.input, ...said.updatedInput };
+          changed = true;
+        } else if (said.updatedInput) call.input = { ...call.input, ...said.updatedInput };
+        if (typeof said.additionalContext === "string" && said.additionalContext !== "") lines.push(said.additionalContext);
+      }
+      // A rule's new text is one file's part, so the patch is put together again from every file's part.
+      if (changed) call.input = { ...call.input, [patch.key]: joinPatch(parts.map((p) => p.input[patch.key])) };
+      if (lines.length > 0) advice.set(call.id, lines.join("\n"));
+    });
+    await ctx.tool.hook("execute.after", async (call) => {
+      const line = advice.get(call.id);
+      advice.delete(call.id);
+      if (line === undefined) return;
+      if (call.status !== "completed" || !call.result) return;
+      const result = call.result;
+      if (Array.isArray(result.content)) {
+        result.content = [...result.content, { type: "text", text: line }];
+        return;
+      }
+      if (typeof result.output === "string") {
+        const base = typeof result.content === "string" && result.content !== "" ? [{ type: "text", text: result.content }]
+          : result.output !== "" ? [{ type: "text", text: result.output }] : [];
+        result.content = [...base, { type: "text", text: line }];
+        return;
+      }
+      // No list to append to and no text to build one from: say so, never drop the advice in silence.
+      console.error("fleet: advice for call " + call.id + " could not be appended: result.content is " + typeof result.content + "; advice: " + line);
     });
   },
 };

@@ -9,8 +9,6 @@ import (
 	"testing"
 )
 
-// A client root bound to fabd's place names no address: each bind dials where the fleet settings say fabd runs. These
-// port gen3's tests/fabd/test_fabd_place_door.py PlaceDoor cases (gates 4569499c59 red, e5c09413c8 green).
 
 // gone is TEST-NET-1: an address no host answers, standing in for the node fabd left.
 const gone = "192.0.2.13"
@@ -75,7 +73,6 @@ func bound(t *testing.T, gateway, settings map[string]any) (*Binding, error) {
 }
 
 func TestPlaceDoorDialsSettingsHostNotStaleLiteral(t *testing.T) {
-	// A live listener picks the port, so the assertion names a port some socket is actually on, as gen3's does.
 	live, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)

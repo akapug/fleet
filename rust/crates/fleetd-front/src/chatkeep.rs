@@ -1,6 +1,3 @@
-//! The chat durable copies on duty 5's clock (gen 3 roster.py `put_back` and fleetd/chatread/positionkeep.py, run by
-//! gen 3's flush pass and boot latch, fleetd/chatread/logflush.py `Flusher.restored`/`flush`).
-//!
 //! The rooms are a RAM bus: a reboot empties the roster, every seat's read positions, its acks and the redaction ledgers,
 //! and the journal carries none of them. At the front's start, while the boot restore is still owed (the bus's
 //! `.restored-this-boot` sentinel absent), the roster and the kept families come back from `chat.durable_dir` before
@@ -88,13 +85,11 @@ pub fn mount(bones: &fleetd_bones::Bones, global: &Path, chat_dir: &Path, state_
     if let Some(said) = put_back_at_start(&store).map_err(|e| format!("duty 9 chat-durable: {e}"))? {
         eprintln!("fleetd chat-durable: put back at start: {said}");
     }
-    // Gen3 bones/live.py:773: query only, over the same store as the keeper.
     bones.project("tagged", 9, Mount {
         inputs: Vec::new(), due_in: None, at_start: false,
         doc: "rows sealed by their tag and rows that went as speech, by sender".into(),
         body: Box::new(Tagged(store.clone())),
     }).map_err(|e| format!("duty 9 tagged: {e}"))?;
-    // Gen3 bones/live.py:833: query only, over the same store as the keeper.
     bones.project("rapid-melds", 9, Mount {
         inputs: Vec::new(), due_in: None, at_start: false,
         doc: "each rapid meld's end: outcome, seconds first line to end, lines and families per party, and whether a meld chunk followed [--last N] [--json]".into(),

@@ -11,9 +11,7 @@ import (
 	"testing"
 )
 
-// Lane B of the gen3 fab submit parity (journal 2026-12-10 18:53 UTC): --exact, --focus, --independent-of-key, --p0,
-// --research, --slots and --suite, each against gen3 release d343085b0f08 client/cmd/fabc/main.go and fabd/client.py.
-func TestSelectorResourcePreviewFlagsMatchGen3(t *testing.T) {
+func TestSelectorResourcePreviewFlagsMatchPrior(t *testing.T) {
 	t.Setenv("FAB_HOME", t.TempDir())
 	for _, name := range []string{"FAB_MIN_CORE_SPEED", "FAB_EXCLUDE_HOSTS"} {
 		t.Setenv(name, "") // restored after the test
@@ -73,7 +71,7 @@ func TestSelectorResourcePreviewFlagsMatchGen3(t *testing.T) {
 		for _, bad := range [][]string{{"--exact", "why"}, {"--cores", "2:8", "--exact", "why"}, {"--cores", "all", "--exact", "why"}} {
 			code, stderr, req = submit(append(bad, "--", "true")...)
 			if code == 0 || req != nil || !strings.Contains(stderr, "fab: --exact WHY needs --cores N (one number, no MIN:MAX)") {
-				t.Fatalf("%v: exit=%d req=%v stderr=%q, want gen3's --exact refusal", bad, code, req, stderr)
+				t.Fatalf("%v: exit=%d req=%v stderr=%q, want prior's --exact refusal", bad, code, req, stderr)
 			}
 		}
 	})
@@ -88,7 +86,7 @@ func TestSelectorResourcePreviewFlagsMatchGen3(t *testing.T) {
 		for _, pair := range [][]string{{"--p0", "--research"}, {"--p0", "--priority", "normal"}, {"--research", "--priority=p0"}} {
 			code, stderr, req := submit(append(pair, "--", "true")...)
 			if code == 0 || req != nil || !strings.Contains(stderr, "fab: --p0, --research and --priority are one option; name only one") {
-				t.Fatalf("%v: exit=%d req=%v stderr=%q, want gen3's one-option refusal", pair, code, req, stderr)
+				t.Fatalf("%v: exit=%d req=%v stderr=%q, want prior's one-option refusal", pair, code, req, stderr)
 			}
 		}
 	})

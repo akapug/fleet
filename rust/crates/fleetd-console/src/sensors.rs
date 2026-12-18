@@ -1,7 +1,3 @@
-//! Seat sensors producer (gen3 `fleetd/console_sensors.py:955` `read`): computes one seat's
-//! live feed, records, readings, privacy scope and SSE change token from gen3's real on-disk
-//! sources (seat records, transcript tail, whisper fire log, friction ledger, score snapshot,
-//! release follower decision, project registry). Never reads invented `sensors.json`.
 
 use crate::backing::{read_json_document, PageData, ReadError, ReadLimits, SourceReport};
 use crate::owner_reads::mask_identity;
@@ -570,7 +566,14 @@ fn read_capacity_reading(global: &Path, seat: &str, now: f64, limits: &ReadLimit
     }
 }
 
-fn read_readings(root: &Path, global: &Path, seat: &str, now: f64, limits: &ReadLimits) -> Vec<Value> {
+fn read_readings(
+    root: &Path,
+    global: &Path,
+    seat: &str,
+    now: f64,
+    limits: &ReadLimits,
+    signing_seats: Option<&Value>,
+) -> Vec<Value> {
     let mut out: Vec<Value> = KERNEL_READINGS.iter().map(|&(name, by_seat)| {
         let verb = if by_seat { format!("fleet q {name} --seat {seat}") } else { format!("fleet q {name}") };
         unk_reading(name, verb, "bones:kernel", "no bones kernel bound to this console")
@@ -612,8 +615,64 @@ fn read_readings(root: &Path, global: &Path, seat: &str, now: f64, limits: &Read
         Err(why) => unk_reading("release follower", "fab release follow status".into(), "fabd/releasefollow.py decide", why),
     });
     out.push(unk_reading("fab jobs", "fab job list".into(), "fabd job.list", "fabd is not bound to this console"));
-    out.push(unk_reading("notary", format!("fleet notary status {seat}"), "notary:status", "notary log not bound to this console"));
+    out.push(notary_reading(seat, now, signing_seats));
     out
+}
+
+fn notary_reading(seat: &str, now: f64, signing_seats: Option<&Value>) -> Value {
+    let verb = format!("fleet notary status {seat}");
+    let Some(doc) = signing_seats else {
+        return unk_reading("notary", verb, "notary:status", "notary log not bound to this console");
+    };
+    if doc.get("state").and_then(Value::as_str) != Some("ok") {
+        let why = doc
+            .get("why")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("seat notary unread");
+        return unk_reading("notary", verb, "notary:status", why);
+    }
+    let Some(row) = doc
+        .get("rows")
+        .and_then(Value::as_array)
+        .and_then(|rows| rows.iter().find(|r| r.get("seat").and_then(Value::as_str) == Some(seat)))
+    else {
+        return unk_reading("notary", verb, "notary:status", "notary is off on this seat's proxy (notary.enabled)");
+    };
+    let rc = row.get("rc").and_then(Value::as_i64);
+    let line = crate::backing::notary_summary_line(row);
+    let at = row
+        .get("status")
+        .and_then(|s| s.get("witnessed_at"))
+        .and_then(Value::as_f64)
+        .or(Some(now));
+    if rc == Some(0) {
+        return json!({
+            "name": "notary",
+            "verb": verb,
+            "producer": "notary:status",
+            "state": "ok",
+            "freshness": freshness(now, at),
+            "at": at,
+            "text": line,
+            "why": null
+        });
+    }
+    let why = if rc == Some(1) || line.contains("ALTERED") {
+        "notary log ALTERED"
+    } else {
+        "notary check did not succeed"
+    };
+    json!({
+        "name": "notary",
+        "verb": verb,
+        "producer": "notary:status",
+        "state": "unknown",
+        "freshness": "unknown",
+        "at": at,
+        "text": line,
+        "why": why
+    })
 }
 
 fn default_seat(members: &BTreeMap<String, SeatEntry>, scope: &Scope) -> Option<String> {
@@ -623,7 +682,13 @@ fn default_seat(members: &BTreeMap<String, SeatEntry>, scope: &Scope) -> Option<
         .map(|m| m.seat.clone())
 }
 
-pub(crate) fn read_page(root: &Path, global: &Path, limits: &ReadLimits, arg: &str) -> PageData {
+pub(crate) fn read_page(
+    root: &Path,
+    global: &Path,
+    limits: &ReadLimits,
+    arg: &str,
+    signing_seats: Option<&Value>,
+) -> PageData {
     let (now, seats_dir) = (now_epoch(), root.join("seats"));
     let (members, seats_bytes) = match read_seat_records(root, limits) {
         Ok(got) => got,
@@ -714,7 +779,7 @@ pub(crate) fn read_page(root: &Path, global: &Path, limits: &ReadLimits, arg: &s
         ("prompts".into(), Value::Array(take_kind("prompt", 3))), ("chat".into(), Value::Array(chat)),
         ("spawn".into(), spawn.unwrap_or(Value::Null)),
         ("records".into(), json!({"state": state_rec, "rules": rules, "refusals": refusals, "rungs": rungs})),
-        ("readings".into(), Value::Array(read_readings(root, global, &seat, now, limits))),
+        ("readings".into(), Value::Array(read_readings(root, global, &seat, now, limits, signing_seats))),
     ]);
     let screened = match scope.screen_value(Value::Object(facts)) { Value::Object(m) => m, _ => Map::new() };
     PageData::ready(reports, screened)

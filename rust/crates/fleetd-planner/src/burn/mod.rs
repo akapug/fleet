@@ -1,7 +1,3 @@
-//! `fleet burn`: each quota pool's pace and each family's burn flag, read from the records the pace producer and the
-//! posting pass keep (gen3 fleetd/burnverbs.py, fleetd/burnread.py, fleetd/burnroster.py; carried forward from gen3's own
-//! Rust port, rust/crates/fleetd-bin/src/cli_burn.rs at 4e1f0c5, whose output is gen3's line for line).
-//!
 //! ```text
 //! fleet burn [--json] [--fleet]       the pools, the lane plan, every family's flag, its accounts, the paces and the seats
 //! fleet burn why <family> [--json]    one family's flag, its axes and why
@@ -11,26 +7,7 @@
 //! fleet burn certify <seat> --until <iso|duration> [evidence...] | --revoke [note...]
 //! ```
 //!
-//! SOURCES, each read once per call beneath the state root's `.state/` (gen3 `<fleet global>/.state`), none re-measured:
-//! - `even-pace.json` (setting `evenpace.snapshot_name`): the common capacity record, every pool's pace and forecast
-//!   (`read.rs`, gen3 burnread.cached/line). Its rows past their own transitions read UNKNOWN alone.
-//! - `burn-flags.json`: the posting pass's fold of every family's flag (`flags.rs`, gen3 burnread.cached_flags/compose).
-//! - `codex-runway.json`, `codex-pool-budget.json`, `claude-pace5h.json`, `pace-horizon.json`,
-//!   `capacity-roster.json`, the freeze records (`proxy.freeze_record_dir`): `runway.rs`, `lines.rs`.
-//! - `orcaread.record_name`: if the Codex runway valuation is absent or stale, the text report counts fresh,
-//!   identity-bound passive quota observations, not evidence of which logins are routed to the pool or what it can take.
-//! - the native usage history (`capacity.native_history`, a growing JSONL file): folded by byte cursor in the resident
-//!   (`NativeFold`, gen3 burnfold.py), so a call reads only the bytes appended since the last one, never the whole file.
-//! - `burn-certifications.json` beneath the state root: the longtail certifications `certify` writes (`roster.rs`).
-//!
 //! A record past its bound, absent or malformed is UNKNOWN or NOT MEASURED with its reason, never a guess.
-//!
-//! Retired, as gen3's front retired them: `spend`, `declare`, `reset-seen`, `certify-local`, `calibrate` and `horizon
-//! anthropic <instant>|--clear` (gen3 routes.json `retired`, the burn port's "not in fleet 0.1 yet" rows, which gen3's client
-//! answered natively as `<spelling>: retired; <successor>`, exit 2, client/cmd/fleet/route.go `retiredAnswer`); they answer
-//! the same line here, and nothing runs.
-//! The homed own-cred note (gen3 `homed_config`) reads the caller's environment, which this front does not carry: as in
-//! gen3 when that environment did not read, no note is printed.
 
 mod accounts;
 mod flags;
@@ -68,7 +45,6 @@ const SUBS: [&str; 11] = [
     "why", "declare", "runway", "certify-local", "calibrate", "horizon", "spend", "roster", "certify", "pace", "reset-seen",
 ];
 const PACE: &str = "the bare `fleet burn` prints every pool's line and its per-account table, this seat's pool among them";
-/// gen3 routes.json `retired`: the burn spellings its front answered by name and ran nothing for, with their one successor.
 const RETIRED: [&str; 5] = ["spend", "declare", "reset-seen", "certify-local", "calibrate"];
 const RETIRED_SUCCESSOR: &str = "no known successor in this release; legacy behavior remains unavailable";
 const NATIVE_FAMILY: &str = "anthropic";
@@ -93,7 +69,6 @@ struct Answer {
 
 enum Read {
     Answer(Answer),
-    /// A spelling gen3's routes.json retired: its retired line, and nothing ran.
     Retired(String),
 }
 
@@ -147,7 +122,6 @@ fn set_field(pairs: &mut Vec<(String, Py)>, name: &str, value: Py) {
     }
 }
 
-/// Python truthiness of a record's value (gen3 seatread::truthy): fleetd-infra's one copy.
 use fleetd_infra::pyjson::truthy_opt as truthy;
 
 /// `json.loads`, Err where Python raises.
@@ -185,7 +159,6 @@ fn read_text(path: impl AsRef<Path>) -> std::io::Result<String> {
 fn read_state_json(state_dir: &Path, name: &str) -> Option<Py> {
     #[cfg(test)]
     tests::STATE_READS.with(|reads| reads.borrow_mut().push(name.to_owned()));
-    // fail-open-allow: gen3 pk.open_regular + json.load: an absent, unreadable or malformed record is no record
     let text = read_text(state_dir.join(name)).ok()?;
     py_loads(&text).ok()
 }
@@ -243,7 +216,6 @@ fn parse_span(text: &str) -> Option<f64> {
     if count > 0 && total.is_finite() { Some(total) } else { None }
 }
 
-/// The settings one call reads, each a named default in crate::settings (gen3 fleetd/defaults.d).
 struct BurnCfg {
     max_age_s: i64,
     snapshot_name: String,
@@ -258,6 +230,8 @@ struct BurnCfg {
     wall_min_hours: f64,
     republish_lag_s: f64,
     walled_until_max_s: f64,
+    change_dwell_s: f64,
+    elapsed_lead_pct: f64,
     freeze_on_wall: bool,
     codex_pacing_exemption_until: Option<String>,
     native_history: String,
@@ -330,6 +304,8 @@ impl BurnCfg {
             wall_min_hours: num("capacity_pool.wall_min_hours")?,
             republish_lag_s,
             walled_until_max_s: num("burnflags.walled_until_max_s")?,
+            change_dwell_s: setting_f64(settings, "burnflags.change_dwell_s").unwrap_or(1200.0).clamp(0.0, 86_400.0),
+            elapsed_lead_pct: setting_f64(settings, "burnflags.elapsed_lead_pct").unwrap_or(25.0).clamp(0.0, 100.0),
             freeze_on_wall: flag("proxy.freeze_on_wall")?,
             codex_pacing_exemption_until: setting_str(settings, "seat.codex_pacing_exemption_until"),
             native_history: need(setting_str(settings, "capacity.native_history"), "capacity.native_history")?,
@@ -397,7 +373,6 @@ fn fmt_utc_hm(at: Option<f64>) -> String {
 
 use fleetd_infra::time::epoch_ts_f64 as fmt_epoch_ts;
 
-/// An epoch on the owner's clock: '07:12 PDT' on the owner's today, else 'Wed 10-14 21:59 PDT' (gen3 pk.owner_clock).
 fn owner_clock(zone: &Zone, at: f64, now: f64) -> String {
     let at_s = at.floor() as i64;
     let now_s = now.floor() as i64;
@@ -483,8 +458,6 @@ fn fmt_g(v: f64) -> String {
 }
 
 
-/// The native usage history's fold (gen3 fleetd/burnfold.py): each account's freshest `anthropic` row by `probed_at`, and
-/// each read home's newest identity. Held by the duty across calls; a call folds only the bytes appended since the last.
 #[derive(Default)]
 pub struct NativeFold {
     path: PathBuf,
@@ -502,7 +475,6 @@ struct NativeState {
 }
 
 impl NativeState {
-    /// gen3 burnfold._apply: one history line.
     fn apply(&mut self, line: &str) {
         let Ok(row @ Py::Object(_)) = py_loads(line.trim()) else {
             return;
@@ -784,7 +756,7 @@ mod tests {
     }
 
     #[test]
-    fn instants_and_account_handles_read_as_gen3_reads_them() {
+    fn instants_and_account_handles_read_as_prior_reads_them() {
         let now = 1_800_000_000.0;
         assert!(roster::parse_until_instant("2h", now).is_ok());
         assert!(roster::parse_until_instant("0s", now).is_err());
@@ -804,8 +776,6 @@ mod tests {
         assert!(truthy(Some(&py_int(2))) && !truthy(Some(&py_int(0))) && !truthy(Some(&Py::Array(Vec::new()))) && !truthy(None));
     }
 
-    /// The resident's fold reads only what was appended since its last call, and folds again from byte 0 when the
-    /// history is replaced (gen3 burnfold.py; fleetd_infra::ledger_resume::fold).
     #[test]
     fn the_native_fold_reads_appended_bytes_and_refolds_a_replaced_file() {
         let tmp = temp_dir("fold");

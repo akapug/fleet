@@ -1,7 +1,3 @@
-//! Land effect cell and refusal classifier (`land.run.effect_cell`, `land.run.effect_infra_retries`):
-//! gen3 b5cd29299dbf + 21cbf372c949. An infra refusal (export check NO_VERDICT, rung admission, transport no-answer,
-//! unreadable gate policy, gate not composed/run) leaves the binding retryable up to `land.run.effect_infra_retries`
-//! (default 2, 0 off), then DECLINED; any test red or mix stays MERITS (terminal immediately).
 
 use fleetd_infra::crypto::sha256_hex;
 use fleetd_infra::fs::{read_regular, replace_atomic, ReplaceOptions};
@@ -50,8 +46,6 @@ fn is_infra(line: &str) -> bool {
         || rest.starts_with("GATE NOT RUN: ")
 }
 
-/// Classify a push refusal from its output lines (gen3 land/lander.py `refusal_kind`):
-/// INFRA only when every REFUSED line is an export NO_VERDICT or rung INFRA_LINE; any red or mix stays MERITS.
 pub(super) fn refusal_kind(lines: &[String]) -> RefusalKind {
     let refused: Vec<&str> = lines
         .iter()

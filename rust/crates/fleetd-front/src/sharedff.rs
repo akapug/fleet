@@ -1,5 +1,3 @@
-//! Duty 1 `fleet shared-ff` verb and resident timer (gen3 `fleetd/sharedff.py` and `cli_shared_ff.rs`,
-//! hotfixes `19c91330d51d`, `f401da1a64d4`, `330d198c8189`).
 
 use fleetd_infra::child::{capped, QUIET_GIT};
 use fleetd_infra::duty::CliAnswer;
@@ -497,13 +495,13 @@ fn run_pass(root: Option<&str>, remote: &str, branch: &str, timeout_s: u64, appl
         let count_str = match fleetd_infra::revlist_cache::count_one_way(Path::new(root), at, &target, || {
             let (rc, count) = git(root, &["rev-list", "--count", &format!("{at}..{target}")], None);
             if rc == 0 {
-                count.trim().parse::<u64>().map_err(|_| ())
+                count.trim().parse::<u64>().map_err(|_| "git rev-list printed no count".to_owned())
             } else {
-                Err(())
+                Err("git rev-list failed".to_owned())
             }
         }) {
             Ok(n) => n.to_string(),
-            Err(()) => "UNKNOWN".to_owned(),
+            Err(_) => "UNKNOWN".to_owned(),
         };
         return (Verdict::Behind, format!("{restored}{root} is {count_str} commit(s) behind {remote}/{branch} {}: --apply would fast-forward it", short_sha(&target)));
     }
@@ -564,10 +562,8 @@ impl SharedFfPass {
     }
 }
 
-/// The shared-ff timer's ledger job (ledger/duty5.jsonl, gen3 compose.py:1467): duty 5's clock schedules it.
 pub(crate) const PASS: &str = "timer:pass:shared-ff";
 pub(crate) const PASS_DOC: &str = "fast-forward the shared checkout every shared_ff.interval_s";
-/// gen3 Ticker.FLOOR_S: with the timer off (`shared_ff.interval_s` 0) it looks again this often.
 const FLOOR_S: u64 = 60;
 
 /// The first pass's delay after start (`shared_ff.first_s`).
@@ -575,8 +571,6 @@ pub(crate) fn first(global: &Path) -> Duration {
     Duration::from_secs(load_settings(global).first_s)
 }
 
-/// gen3 sharedff.Ticker on the clock: each run applies one pass and books it; a pass that refuses or reads UNKNOWN
-/// (gen3 `failed`) is the run's failure, so the clock's staleness names why; the next run is `shared_ff.interval_s` on.
 pub(crate) struct Tick {
     global: PathBuf,
     pass: SharedFfPass,

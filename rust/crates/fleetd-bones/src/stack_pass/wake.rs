@@ -1,7 +1,3 @@
-//! The stack wake (gen3 bones stack `_mount_wake` and its `frame_card`), on the bones clock: the
-//! `timer:kernel:sub:stack-wake` subscription over the stack look (`timer:kernel:tick:stack-hub`, look.rs) and the
-//! `stack-wake` remedy. It judges the page `fleet q stack` prints (view.rs `verdict`), never a page of its own.
-//!
 //! THE WAKE. A layer below the work that reads broken has an onset (its first broken look, kept in `.state/stack-onsets.json`
 //! so a restart keeps one id and wakes no one twice). Each new set of broken layers opens `stack/<layer>/<onset>` on the
 //! lead seat (`stack.lead_seat`, else `seats.integrator_seat`, else `tasks.trunk_keeper.escalation_seat`), due
@@ -10,12 +6,6 @@
 //! item's number by its own parts, then FRAME. A hub obligation takes the front's thread read as it opens
 //! (`framecard::sample`), so the page reads the front's CPU parts over the breach's own window and never waits. Every
 //! setting is read from settings.json at each run, never once at start.
-//!
-//! THE STORM (gen3 hotfix 101e0cb2e15f, FIX 673018347891). A births storm (births.rs) is held by the hub look itself, so a
-//! storm that ended before this subscription ran is still held; this pages it ONCE, at its onset, not `stack.wake_min`
-//! later: `stack/hub-storm/<onset>` with the births item's reading and bar as the look read them and the frame card of
-//! the slice that look took. The held storm rides in the onset file with whether it was paged, so a restart mid-storm
-//! pages nothing twice. The land onset from main's red run waits on the keeper's main projection.
 //!
 //! THE RISE (rise.rs, gap-hub-load-pages-fork-rate.json). The hub look opens `stack/births-rise/<kind>/<minute>` on the
 //! lead seat when births or short-lived cores stay over a multiple of the trailing hour; this sends the text it read
@@ -37,19 +27,15 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::SystemTime;
 
-/// The stack wake subscription's ledger id. The front names it when it does NOT mount the wake (task/13744), so it is
-/// public beside `ONSET_FILE`.
+/// The stack wake subscription's ledger id.
 pub const SUB: &str = "timer:kernel:sub:stack-wake";
 const REMEDY: &str = "stack-wake";
-/// The resident small state the onsets live in, under the state root's `.state` (gen3's state dir).
 pub const ONSET_FILE: &str = "stack-onsets.json";
 const ONSET_MAX_BYTES: u64 = 4 << 20;
 fn safe_epoch_time(epoch_s: f64) -> SystemTime {
     crate::clock::safe_system_time(epoch_s)
 }
 
-/// The wake's settings, each at gen3's shipped default; a key absent, of another type or outside its catalog bounds keeps
-/// the default (gen3 `pk.setting_or`).
 #[derive(Clone, Debug, PartialEq)]
 pub struct WakeSettings {
     /// `stack.wake_min` (10, 0..10080): minutes a layer stays broken before its one wake.
@@ -86,8 +72,6 @@ fn page_rows(hub: &Hub, now: f64) -> Vec<LayerRow> {
     view::verdict(&hold(hub), now).0
 }
 
-/// A layer's break is over when it reads no broken item and at least one item it does read is ok: a reading gen5 does not
-/// take yet (UNMEASURED beside it) neither holds a break open nor ends one, and a stale whole-layer read keeps its onset.
 fn recovered(row: &LayerRow) -> bool {
     row.state != LayerState::Broken && row.items.iter().any(|i| i.state == LayerState::Ok)
 }
@@ -100,7 +84,6 @@ struct Episodes {
     /// The subscription's last key: the broken layers with their onsets, `hub@1794400690 land@...`.
     key: Option<String>,
     threads: BTreeMap<String, Sample>,
-    /// The births storm as the file holds it (gen3 `_read_storm`), and the onset this process opened its page for.
     storm: Option<Storm>,
     opened: Option<i64>,
 }
@@ -114,7 +97,6 @@ impl Episodes {
             Err(_) => None,
         };
         let Some(doc) = doc else { return Some("onset file unreadable; current breaks start in memory".into()) };
-        // A malformed storm is none (gen3 `_read_storm`).
         self.storm = doc
             .get("storm")
             .and_then(|s| serde_json::from_value::<Storm>(s.clone()).ok())
@@ -122,7 +104,7 @@ impl Episodes {
         let Some(rows) = doc.get("onsets").and_then(Value::as_object).filter(|_| doc.get("v") == Some(&json!(1))) else {
             return Some("onset file has no v1 onsets mapping; current breaks start in memory".into());
         };
-        for (name, _) in LAYERS.iter().filter(|(n, _)| *n != "land") {
+        for (name, _) in LAYERS.iter() {
             if let Some(at) = rows.get(*name).and_then(Value::as_f64).filter(|a| a.is_finite() && *a >= 0.0) {
                 self.onsets.insert((*name).into(), at as i64);
             }
@@ -244,8 +226,6 @@ impl Body for Wake {
 }
 
 impl Wake {
-    /// The storm the look holds (gen3 stack.py `_storm`): kept in the onset file as it moves, and its one page opened at
-    /// its onset while it is not paged and a seat is named.
     fn storm(&mut self, settings: &WakeSettings) -> Outcome {
         let (storm, read) = {
             let hub = hold(&self.hub);
@@ -306,8 +286,6 @@ impl Wake {
     }
 }
 
-/// The storm's one page (gen3 stack.py `wake`'s storm arm): what the look read at its onset, whether or not it still
-/// blows. Once delivered the held storm is marked paged, in the hub and the onset file.
 fn storm_page(hub: &Hub, episodes: &Mutex<Episodes>, tell: &Tell, b: &Breach, seat: &str, at: i64, storm: &str) -> Answer {
     let mut text = format!(
         "@{seat} layer 1 hub: a births storm since {}: {storm}. Name what spawns it and put a fixer on it. fleet q stack",
@@ -370,9 +348,6 @@ fn wake(
     bar: &SeatBar,
     b: &Breach,
 ) -> Answer {
-    // The seat bar's ask and stop (gen3 stack.py `wake`'s seat_births arm): the look opened the obligation, this pages
-    // the seat — the ask names the spawner and the cure; the stop SIGSTOPs the spawner's tree first, then names the
-    // exact SIGCONT.
     if b.args.get("seat_births").is_some() {
         return seat_births_page(state_root, front, tell, bar, b);
     }
@@ -420,9 +395,6 @@ fn wake(
     }
 }
 
-/// The seat bar's one page (gen3 stack.py `wake`'s seat_births arm): the ask carries what spawns, what it spawns, the
-/// cure and what comes next; the stop SIGSTOPs the spawner's tree first, then tells the seat the exact SIGCONT — or
-/// why nothing was stopped.
 fn seat_births_page(
     state_root: &Path,
     front: &Front,
@@ -438,7 +410,6 @@ fn seat_births_page(
         Err(e) => return Answer::Done(format!("not woken: the seat-births run did not read: {e}")),
     };
     let stop_on = b.args["stop_on"].as_bool().unwrap_or(true);
-    // The births keys as the settings file reads now (gen3 `setting` at wake time), the named defaults when it does not.
     let values = file_values(state_root);
     let s = births::BirthsSettings::read(&values)
         .or_else(|_| births::BirthsSettings::read(&Map::new()))
@@ -474,9 +445,6 @@ pub fn mount_with(bones: &Bones, tell: Tell, hub: &Hub, proc_root: &Path, pid: u
     mount_kill(bones, tell, hub, proc_root, pid, None, None)
 }
 
-/// The same with the seat bar's signaller and seat-main reader bound (gen3 stack.py `_mount_wake`'s `kill` and
-/// `births.stop_tree`'s `mains`): only the live resident binds them, so a built or test kernel reads and asks but
-/// stops nothing.
 pub fn mount_kill(
     bones: &Bones,
     tell: Tell,
@@ -562,9 +530,25 @@ mod rise_tests {
 #[cfg(test)]
 mod hardening_w2_tests {
     use super::*;
+    #[test]
+    fn the_land_onset_survives_a_restart() {
+        let dir = std::env::temp_dir().join(format!("g5-wake-land-onset-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join(".state")).unwrap();
+        let path = dir.join(".state").join(ONSET_FILE);
+        let mut ep = Episodes { onset_path: path.clone(), ..Episodes::default() };
+        ep.onsets.insert("land".into(), 1_797_482_000);
+        assert_eq!(ep.save_onsets(), None);
+        let mut again = Episodes { onset_path: path, ..Episodes::default() };
+        let said = again.read_onsets();
+        assert_eq!(again.onsets.get("land"), Some(&1_797_482_000), "the kept land onset reads back after a restart ({said:?})");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
 
     #[test]
     fn wake_run_does_not_panic_on_huge_persisted_onset() {
+
         let dir = std::env::temp_dir().join(format!("g5-wake-onset-ovf-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join(".state")).unwrap();

@@ -1,4 +1,3 @@
-//! Role-based systemd user-unit weighing and cgroup backstops (Gen3 `fleetd/boxweight.py`).
 
 use fleetd_infra::argv::{self, Arity, FlagSpec, Grammar, NextValue, Positionals, Repeat, Terminator, UnknownOption, ValueForm};
 use fleetd_infra::child::bounded;
@@ -12,11 +11,16 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
 
-/// First line of every drop-in written here (Gen3 `fleet/boxweight.py` marker for stale cleanup).
 pub const MARK: &str = "# Written by `fleet box-weight --apply` (fleet/boxweight.py, task/6928).";
 /// CLI usage line for `fleetd box-weight`.
 pub const USAGE: &str = "usage: fleetd box-weight [--apply] --fleet-settings FILE --unit-dir DIR";
 const GIB: u64 = 1_073_741_824;
+
+/// File name of the busy-retry drop-in that makes a unit restart on exit 75 (HUB_CV_BUSY).
+const BUSY_RETRY_DROPIN: &str = "40-busy-retry.conf";
+
+/// Marker for the busy-retry drop-in.
+const BUSY_RETRY_MARK: &str = "# Written by fleet current.";
 
 const BOXWEIGHT_GRAMMAR: Grammar<'static> = Grammar {
     flags: &[
@@ -52,9 +56,7 @@ pub enum UnitRole {
 impl UnitRole {
     /// Classify a systemd unit name into its weighing role.
     pub fn classify(unit: &str) -> Self {
-        // The resident front family (`fleet-fleetd-gen5.service`, its peer and any scoped copy); gen3's two
-        // resident units are retired and inactive on the box, so nothing names them here.
-        if unit.starts_with("fleet-fleetd-gen5") {
+        if unit.starts_with("fleet-fleetd-current") {
             Self::Front
         } else if unit == "app.slice"
             || unit.starts_with("app-gnome-")
@@ -112,7 +114,7 @@ impl Default for Config {
             weight: 40,
             units: words(&[
                 "fleet-.service",
-                "fleet-fleetd-gen5.service=1000",
+                "fleet-fleetd-current.service=1000",
                 "cv-index.service=10",
                 "fab-gate-run-.scope",
             ]),
@@ -122,7 +124,7 @@ impl Default for Config {
             caps: words(&[
                 "cv-index.service=200,8",
                 "cv-index-subagents.service=200,8",
-                "fleet-fleetd-gen5.service=1200,16,infinity",
+                "fleet-fleetd-current.service=1200,16,infinity",
             ]),
             dropin: "10-agent-weight.conf".to_owned(),
             reload_timeout_s: 90,
@@ -249,6 +251,25 @@ fn render_dropin(unit: &str, weight: Option<i64>, cap: Option<(i64, i64)>, cpu_m
     out
 }
 
+/// Render the busy-retry drop-in that makes a unit restart on exit 75 (HUB_CV_BUSY) instead of failing.
+///
+/// Exit 75 from the hub cv wrapper means another cv read held the one-read-at-a-time lock past CV_LOCK_WAIT_S,
+/// so the pass never started. That is a retry, not a fault and not a skip. RestartForceExitStatus restarts
+/// on 75 whatever Restart= says; between tries the unit reads activating (auto-restart), never failed.
+/// 75 must stay OUT of SuccessExitStatus: systemd never restarts a success exit. Any other exit still fails.
+fn render_busy_retry_dropin() -> String {
+    format!(
+        "{BUSY_RETRY_MARK}\n\
+# Restart on HUB_CV_BUSY (exit 75) with growing delay, instead of failing or skipping the pass.\n\
+# Change via settings and re-apply; rollback: delete this file, then systemctl --user daemon-reload.\n\
+[Service]\n\
+RestartForceExitStatus=75\n\
+RestartSec=5min\n\
+RestartSteps=3\n\
+RestartMaxDelaySec=1h\n"
+    )
+}
+
 fn plan(conf: &Config, unit_dir: &Path) -> (Vec<(PathBuf, String)>, BTreeMap<String, UnitRole>) {
     let (weights, caps, limits) = (unit_weights(conf), unit_caps(conf), unit_cpu_limits(conf));
     let def_lim = (conf.cpu_max_s > 0).then(|| conf.cpu_max_s.to_string());
@@ -262,6 +283,12 @@ fn plan(conf: &Config, unit_dir: &Path) -> (Vec<(PathBuf, String)>, BTreeMap<Str
             unit_dir.join(format!("{unit}.d")).join(&conf.dropin),
             render_dropin(&unit, weights.get(&unit).copied(), caps.get(&unit).copied(), lim),
         ));
+        if unit.starts_with("cv-index") {
+            planned.push((
+                unit_dir.join(format!("{unit}.d")).join(BUSY_RETRY_DROPIN),
+                render_busy_retry_dropin(),
+            ));
+        }
     }
     (planned, roles)
 }

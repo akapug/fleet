@@ -1,16 +1,14 @@
-//! Build asks to another seat and whether each has its first commit (gen3 `fleetd/bones/asks.py`).
-//!
 //!   source `chat-asks`        scans `<chat_dir>/*.jsonl` and `<chat_dir>/dm/*.jsonl` past a per-room
-//!                             `(dev, ino, offset)` cursor in cross-room time order, emitting `ask.posted`,
-//!                             `ask.reply` and `ask.rerouted`, and recording each sender's newest row for
-//!                             `fleetd_bones::outbound::LastRows`.
+//!   `(dev, ino, offset)` cursor in cross-room time order, emitting `ask.posted`,
+//!   `ask.reply` and `ask.rerouted`, and recording each sender's newest row for
+//!   `fleetd_bones::outbound::LastRows`.
 //!   tick `ask-lanes`          checks open asks' named branch/worktree reflogs for a commit after the ask.
 //!   tick `ask-landed`         checks open asks' named branches for ancestry of `origin/main`.
 //!   projection `asks`         `fleet q asks [--seat S] [--all]`.
 //!   sub `ask-first-commit`    opens `first-commit/<id>` on the asker due `bones.asks.first_commit_min` after
-//!                             the ask; breach runs remedy `ask-wake` (skipped on `late_read`).
+//!   the ask; breach runs remedy `ask-wake` (skipped on `late_read`).
 //!   sub `ask-decline-handback` opens `decline-handback/<id>` on the decliner when a decline names no
-//!                             hand-back; breach runs remedy `decline-handback`.
+//!   hand-back; breach runs remedy `decline-handback`.
 
 use super::{secs, values, Tell};
 use fleetd_bones::clock::{hold, Body, Ctx, Input, Mount, Outcome};
@@ -77,6 +75,7 @@ impl Handle {
 
 struct Knobs {
     horizon_s: f64,
+    outbound_horizon_s: f64,
     window_s: f64,
     look_s: f64,
     scan_tail_bytes: u64,
@@ -96,6 +95,7 @@ impl Knobs {
         };
         Self {
             horizon_s: num("bones.asks.horizon_hours", 12.0).max(0.1) * 3600.0,
+            outbound_horizon_s: num("bones.outbound.horizon_hours", 24.0).max(0.1) * 3600.0,
             window_s: num("bones.asks.first_commit_min", 30.0).max(0.0) * 60.0,
             look_s: num("bones.asks.look_s", 60.0).max(5.0),
             scan_tail_bytes: num("bones.asks.scan_tail_bytes", 262_144.0).max(1024.0) as u64,
@@ -128,12 +128,33 @@ struct AskRecord {
     decliner: Option<String>,
 }
 
+#[derive(Clone, Debug)]
+struct OutboundTrack {
+    from_low: String,
+    to: BTreeSet<String>,
+    answered: BTreeSet<String>,
+    room: String,
+    dm: bool,
+    at: f64,
+}
+
+struct ColdOutbound {
+    id: String,
+    at: f64,
+    to: Vec<String>,
+    payload: Map<String, Value>,
+}
+
 #[derive(Default)]
 struct AsksState {
     asks: BTreeMap<String, AskRecord>,
+    outbound: BTreeMap<String, OutboundTrack>,
     cursors: BTreeMap<PathBuf, Cursor>,
     last_post: BTreeMap<String, (f64, Option<String>)>,
     last_err: Option<String>,
+    /// False until the initial cold-start scan completes; on the first pass, already-answered
+    /// outbound asks are folded locally and omitted from the kernel event ring (`bones.ring_events`).
+    seeded: bool,
 }
 
 fn at_time(epoch: f64) -> SystemTime {
@@ -206,17 +227,76 @@ fn addressees(row: &Map<String, Value>, sender: &str, text: &str) -> Vec<String>
 }
 
 fn names_its_class(text: &str) -> bool {
-    if text.contains("INSTANCE-BRIDGE") {
-        return true;
+    let bytes = text.as_bytes();
+    let mut pos = 0;
+    while let Some(i) = keyword_at(bytes, pos, b"INSTANCE-BRIDGE:") {
+        let line = &text[i + "INSTANCE-BRIDGE:".len()..];
+        let line = line.split('\n').next().unwrap_or("");
+        if let Some((a, b)) = line.split_once("->") {
+            if field_ok(a) && field_ok(b) {
+                return true;
+            }
+        }
+        pos = i + 1;
     }
-    text.contains("CLASS") && text.contains("CURE")
+    let mut pos = 0;
+    while let Some(i) = keyword_at(bytes, pos, b"CLASS") {
+        pos = i + "CLASS".len();
+        if !field_ok(class_field(&text[pos..], false)) {
+            continue;
+        }
+        if let Some(j) = keyword_at(bytes, pos, b"CURE") {
+            if field_ok(class_field(&text[j + "CURE".len()..], true)) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn keyword_at(bytes: &[u8], from: usize, keyword: &[u8]) -> Option<usize> {
+    let mut i = from;
+    while i + keyword.len() <= bytes.len() {
+        if &bytes[i..i + keyword.len()] == keyword
+            && (i == 0 || !matches!(bytes[i - 1], b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'_' | b'-'))
+            && bytes
+                .get(i + keyword.len())
+                .is_none_or(|b| !b.is_ascii_alphanumeric() && *b != b'_')
+        {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
+fn class_field(rest: &str, cure: bool) -> &str {
+    let t = if cure {
+        rest.trim_start_matches([' ', '\t', ',', ':', '|'])
+    } else {
+        let t = rest.trim_start_matches([' ', '\t']);
+        t.strip_prefix(':').unwrap_or(t).trim_start_matches([' ', '\t'])
+    };
+    t.split('\n').next().unwrap_or("")
+}
+
+fn field_ok(field: &str) -> bool {
+    let f = field.trim().trim_matches(['`', '\'', '"']).trim();
+    !f.is_empty() && !f.starts_with('<')
 }
 
 fn asks_nothing(head: &str) -> bool {
-    if head.contains("[ACT]") {
+    let lead = fleetd_chat::address::lead_tokens(head);
+    if fleetd_chat::address::has_tag(&lead, "ACT") {
         return false;
     }
-    head.contains("[FYI]") || head.contains("[DONE]") || head.contains("[ABORT]")
+    let declared = |tag: &str| fleetd_chat::address::has_tag(&lead, tag);
+    declared("FYI") || declared("DONE") || declared("ABORT") || report_trailer(head)
+}
+
+fn report_trailer(head: &str) -> bool {
+    let t = head.trim_end();
+    t.ends_with("[DONE]") || t.ends_with("[ABORT]")
 }
 
 fn safe_rel_lane(name: &str) -> bool {
@@ -398,9 +478,57 @@ fn query_state(state: &AsksState, args: &[String], now: f64, knobs: &Knobs) -> V
     lines
 }
 
+/// Resolve `tok` to `(full_sha, short_refname)` when a ref in `repo` points directly at that
+/// commit, querying only `--points-at=<full>` instead of dumping every ref in the repository.
+/// Results are memoized per `chat-asks` pass by token.
+fn ref_tip_lookup(
+    repo: &Path,
+    tok: &str,
+    cache: &mut BTreeMap<String, Option<(String, String)>>,
+) -> Option<(String, String)> {
+    if let Some(hit) = cache.get(tok) {
+        return hit.clone();
+    }
+    let found = (|| {
+        let full = if tok.len() == 40 {
+            tok.to_owned()
+        } else {
+            git_out(repo, &["rev-parse", "--verify", &format!("{tok}^{{commit}}")])?
+        };
+        let out = git_out(
+            repo,
+            &["for-each-ref", &format!("--points-at={full}"), "--format=%(objectname) %(refname)"],
+        )?;
+        let name = out.lines().rev().find_map(|l| {
+            let (sha, name) = l.split_once(' ')?;
+            if sha != full {
+                return None;
+            }
+            let short = name
+                .strip_prefix("refs/heads/")
+                .or_else(|| name.strip_prefix("refs/remotes/"))
+                .unwrap_or(name);
+            Some(short.to_owned())
+        })?;
+        Some((full, name))
+    })();
+    cache.insert(tok.to_owned(), found.clone());
+    found
+}
+
+fn names_a_ref_tip(
+    text: &str,
+    repo: &Path,
+    cache: &mut BTreeMap<String, Option<(String, String)>>,
+) -> bool {
+    text.split(|c: char| !c.is_ascii_alphanumeric())
+        .any(|tok| is_sha_token(tok) && ref_tip_lookup(repo, tok, cache).is_some())
+}
+
 struct ChatAsks {
     state: Arc<Mutex<AsksState>>,
     chat_dir: PathBuf,
+    repo: Option<PathBuf>,
     root: PathBuf,
     seats: Option<SeatNames>,
 }
@@ -416,7 +544,7 @@ impl Body for ChatAsks {
                 return Outcome::Failed(why);
             }
         };
-        let back_s = RETAIN_HORIZONS * knobs.horizon_s;
+        let back_s = (RETAIN_HORIZONS * knobs.horizon_s).max(RETAIN_HORIZONS * knobs.outbound_horizon_s);
         let mut batch: Vec<(f64, String, Map<String, Value>)> = Vec::new();
         let mut next_cursors = BTreeMap::new();
         {
@@ -444,6 +572,8 @@ impl Body for ChatAsks {
             }
         }
         batch.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let chat_settings = (!batch.is_empty()).then(|| fleetd_chat::settings::Settings::new(&self.root));
+        let law = chat_settings.as_ref().map(fleetd_chat::needs_act::Law::of);
         // Load seat roster lazily only when an addressee actually replies to an open ask (avoids reading
         // every seat record file on steady-state chat wakeups; releases `self.state` before calling `self.seats`).
         let mut roster: Option<Vec<String>> = None;
@@ -452,12 +582,41 @@ impl Body for ChatAsks {
         if !next_cursors.is_empty() {
             state.cursors.extend(next_cursors);
         }
+        let first_pass = !state.seeded;
+        let mut cold_outbound: Vec<ColdOutbound> = Vec::new();
         let mut moved = false;
+        let repo = self.repo.as_deref();
+        // Per-pass memo of targeted `--points-at` ref-tip checks, populated only for ask candidates
+        // or SHA-carrying replies that actually match an open ask for `(frm, to)`.
+        let mut tip_cache: BTreeMap<String, Option<(String, String)>> = BTreeMap::new();
         for (at, room, row) in batch {
             let (Some(rid), Some(frm)) = (row.get("id").and_then(Value::as_str), row.get("from").and_then(Value::as_str)) else {
                 continue;
             };
             state.last_post.insert(frm.to_lowercase(), (at, Some(room.clone())));
+            if let Some(closes) = row.get("closes").and_then(Value::as_object) {
+                if frm.trim().eq_ignore_ascii_case("ask-close") {
+                    if let (Some(ask), Some(by)) = (
+                        closes.get("ask").and_then(Value::as_str),
+                        closes.get("by").and_then(Value::as_str),
+                    ) {
+                        let by_low = by.trim().to_lowercase();
+                        let fresh = state.outbound.get_mut(ask).is_some_and(|ob| {
+                            ob.to.contains(&by_low) && ob.answered.insert(by_low.clone())
+                        });
+                        if fresh && !first_pass {
+                            ctx.emit_at(
+                                "outbound.answered",
+                                &format!("outbound-answer/{ask}/{by_low}"),
+                                json!({"ask": ask, "by": by_low, "row": rid}),
+                                at_time(at),
+                            );
+                            moved = true;
+                        }
+                    }
+                }
+                continue;
+            }
             if row.get("foreign").is_some_and(|v| !v.is_null()) {
                 continue;
             }
@@ -467,7 +626,63 @@ impl Body for ChatAsks {
             let text = row.get("text").and_then(Value::as_str).unwrap_or("");
             let to = addressees(&row, frm, text);
             let head = text.split('\n').next().unwrap_or("");
-            if !to.is_empty() && !asks_nothing(head) && names_its_class(text) && !state.asks.contains_key(rid) {
+            if let Some(law) = law.as_ref() {
+                let not_meta = !crate::owner::truthy(row.get("react"))
+                    && !crate::owner::truthy(row.get("ack"))
+                    && !crate::owner::truthy(row.get("ambient"));
+                if not_meta
+                    && !fleetd_chat::needs_act::sender_is_machine(&row)
+                    && fleetd_chat::address::declared_act(text)
+                    && !state.outbound.contains_key(rid)
+                {
+                    let out_to = crate::books::act_recipients(&row, law);
+                    if !out_to.is_empty() {
+                        let is_dm = room.starts_with("dm/") || crate::owner::truthy(row.get("dm"));
+                        let room_name = room.strip_prefix("dm/").unwrap_or(&room).to_owned();
+                        let head_clip: String = head.chars().take(160).collect();
+                        let due = row.get("due").and_then(Value::as_f64).filter(|d| d.is_finite());
+                        let mut payload = Map::new();
+                        payload.insert("id".into(), json!(rid));
+                        payload.insert("from".into(), json!(frm));
+                        payload.insert("room".into(), json!(room_name));
+                        payload.insert("dm".into(), json!(is_dm));
+                        payload.insert("head".into(), json!(head_clip));
+                        payload.insert("due".into(), json!(due));
+                        if first_pass {
+                            cold_outbound.push(ColdOutbound {
+                                id: rid.to_owned(),
+                                at,
+                                to: out_to.clone(),
+                                payload,
+                            });
+                        } else {
+                            payload.insert("to".into(), json!(out_to));
+                            ctx.emit_at(
+                                "outbound.asked",
+                                &format!("outbound/{rid}"),
+                                Value::Object(payload),
+                                at_time(at),
+                            );
+                            moved = true;
+                        }
+                        state.outbound.insert(
+                            rid.to_owned(),
+                            OutboundTrack {
+                                from_low: frm.to_lowercase(),
+                                to: out_to.into_iter().collect(),
+                                answered: BTreeSet::new(),
+                                room: room.clone(),
+                                dm: is_dm,
+                                at,
+                            },
+                        );
+                    }
+                }
+            }
+            let ask_candidate = !to.is_empty() && !asks_nothing(head) && names_its_class(text) && !state.asks.contains_key(rid);
+            let pushed_tip = ask_candidate
+                && repo.is_some_and(|r| names_a_ref_tip(text, r, &mut tip_cache));
+            if ask_candidate && !pushed_tip {
                 let lanes = lanes_named(text);
                 let rec = AskRecord {
                     id: rid.to_owned(),
@@ -488,7 +703,51 @@ impl Body for ChatAsks {
                 moved = true;
             }
             let reply_to = row.get("reply_to").and_then(Value::as_str);
-            let (named_ids, shas) = extract_row_ids_and_shas(text, rid, reply_to, &state.asks);
+            let (named_ids, mut shas) = extract_row_ids_and_shas(text, rid, reply_to, &state.asks);
+            let frm_low = frm.to_lowercase();
+            let mut explicit_ids = named_ids.clone();
+            match row.get("ack") {
+                Some(Value::String(s)) if !s.is_empty() => {
+                    explicit_ids.insert(s.clone());
+                }
+                Some(Value::Array(arr)) => {
+                    for s in arr.iter().filter_map(Value::as_str).filter(|s| !s.is_empty()) {
+                        explicit_ids.insert(s.to_owned());
+                    }
+                }
+                _ => {}
+            }
+            let is_react = crate::owner::truthy(row.get("react"));
+            let dm_to = row.get("dm").and_then(Value::as_str).map(str::to_lowercase);
+            let answered_aids: Vec<String> = state
+                .outbound
+                .iter()
+                .filter(|(aid, ob)| {
+                    aid.as_str() != rid
+                        && at >= ob.at
+                        && ob.to.contains(&frm_low)
+                        && !ob.answered.contains(&frm_low)
+                        && (explicit_ids.contains(aid.as_str())
+                            || (!is_react
+                                && (to.iter().any(|t| t == &ob.from_low)
+                                    || dm_to.as_deref() == Some(ob.from_low.as_str()))
+                                && (ob.room == room || dm_to.as_deref() == Some(ob.from_low.as_str()) || ob.dm)))
+                })
+                .map(|(aid, _)| aid.clone())
+                .collect();
+            for aid in answered_aids {
+                if let Some(ob) = state.outbound.get_mut(&aid) {
+                    if ob.answered.insert(frm_low.clone()) && !first_pass {
+                        ctx.emit_at(
+                            "outbound.answered",
+                            &format!("outbound-answer/{aid}/{frm_low}"),
+                            json!({"ask": aid, "by": frm_low, "row": rid}),
+                            at_time(at),
+                        );
+                        moved = true;
+                    }
+                }
+            }
             let mut hit: Vec<String> = state
                 .asks
                 .values()
@@ -529,6 +788,42 @@ impl Body for ChatAsks {
                     {
                         hit.push(oldest.id.clone());
                         reply_lane = Some(lname.clone());
+                    }
+                }
+            }
+            if hit.is_empty() && !shas.is_empty() {
+                if let Some(r) = repo {
+                    let pair_ask = state
+                        .asks
+                        .values()
+                        .filter(|q| {
+                            q.state == OPEN
+                                && q.room.as_deref() == Some(room.as_str())
+                                && at >= q.at
+                                && q.to.iter().any(|t| t == frm)
+                                && to.iter().any(|t| t == &q.from)
+                        })
+                        .min_by(|a, b| a.at.total_cmp(&b.at))
+                        .or_else(|| {
+                            state
+                                .asks
+                                .values()
+                                .filter(|q| q.state == OPEN && at >= q.at && q.via.iter().any(|t| t == frm) && to.iter().any(|t| t == &q.from))
+                                .min_by(|a, b| a.at.total_cmp(&b.at))
+                        })
+                        .map(|q| q.id.clone());
+                    if let Some(oldest_id) = pair_ask {
+                        if let Some((idx, (_, rname))) = shas
+                            .iter()
+                            .enumerate()
+                            .find_map(|(i, s)| ref_tip_lookup(r, s, &mut tip_cache).map(|t| (i, t)))
+                        {
+                            if idx > 0 {
+                                shas.swap(0, idx);
+                            }
+                            reply_lane = Some(rname);
+                            hit.push(oldest_id);
+                        }
                     }
                 }
             }
@@ -608,8 +903,29 @@ impl Body for ChatAsks {
                 }
             }
         }
-        let cut = now - back_s;
-        state.asks.retain(|_, r| r.at >= cut);
+        if first_pass {
+            for ColdOutbound { id: rid, at, to: orig_to, mut payload } in cold_outbound {
+                let still_open: Vec<String> = match state.outbound.get(&rid) {
+                    Some(ob) => orig_to.into_iter().filter(|t| !ob.answered.contains(t)).collect(),
+                    None => Vec::new(),
+                };
+                if !still_open.is_empty() {
+                    payload.insert("to".into(), json!(still_open));
+                    ctx.emit_at(
+                        "outbound.asked",
+                        &format!("outbound/{rid}"),
+                        Value::Object(payload),
+                        at_time(at),
+                    );
+                    moved = true;
+                }
+            }
+            state.seeded = true;
+        }
+        let asks_cut = now - RETAIN_HORIZONS * knobs.horizon_s;
+        state.asks.retain(|_, r| r.at >= asks_cut);
+        let outbound_cut = now - RETAIN_HORIZONS * knobs.outbound_horizon_s;
+        state.outbound.retain(|_, r| r.at >= outbound_cut);
         if moved { Outcome::Changed } else { Outcome::Unchanged }
     }
 }
@@ -953,8 +1269,7 @@ pub fn mount(bones: &Bones, binds: Binds) -> Result<Handle, String> {
         },
     )?;
     let look = super::safe_duration(knobs.look_s);
-    // gen3 asks.py mount: Tick("ask-lanes"|"ask-landed", bones.asks.look_s), never subscriptions of chat-asks.
-    if let Some(repo) = binds.repo {
+    if let Some(repo) = binds.repo.clone() {
         bones.mount(
             TICK_LANES,
             Mount {
@@ -984,7 +1299,7 @@ pub fn mount(bones: &Bones, binds: Binds) -> Result<Handle, String> {
             due_in: None,
             at_start: true,
             doc: "chat rooms read past per-room cursors for build asks, replies and senders' last posts".into(),
-            body: Box::new(ChatAsks { state: Arc::clone(&state), chat_dir: binds.chat_dir, root: root.clone(), seats: binds.seats }),
+            body: Box::new(ChatAsks { state: Arc::clone(&state), chat_dir: binds.chat_dir, repo: binds.repo, root: root.clone(), seats: binds.seats }),
         },
     )?;
     Ok(Handle { state, root })

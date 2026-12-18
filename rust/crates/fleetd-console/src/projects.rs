@@ -1,10 +1,3 @@
-//! The Projects page's composition (gen3 `fleetd/console_fabric.py:1095` `projects_read`): the registry rows joined
-//! with what each card draws. Gen3 joins five reads the console already has: the authored layer's light and team
-//! (`registry-authored.json`), the open work the Work page read (`task.list`), the lanes the Lanes read answers
-//! (`fab work list --json`), the newest land per repo from the land ledgers Landed reads, and the ship-mode words
-//! (`ship.mode_by_project`). Every source is the one its own page or CLI already reads; a row this console
-//! pre-composed (a fixture, or a registry that carries the fields) keeps what it has, so a read that answers nothing
-//! still says "no open task" / "not read on Lanes" / "no land on file" rather than inventing a zero.
 
 use crate::backing::{read_json_document, BackingStore, PageData};
 use crate::home_work::TaskRows;
@@ -35,8 +28,6 @@ fn same_location(one: &str, other: &str) -> bool {
     matches!((canon(one), canon(other)), (Some(a), Some(b)) if a == b)
 }
 
-/// The authored entry at the project's current location (gen3 `registryread.authority_record`): its own key, or the
-/// path-stamped key `<key>/<sha1(path)[..8]>`. An entry authored for another path is never grafted onto this one.
 fn authored_for<'a>(projects: &'a Map<String, Value>, key: &str, path: &str) -> Option<&'a Map<String, Value>> {
     let matches = |e: &'a Map<String, Value>| match e.get("path").and_then(Value::as_str) {
         None => true,
@@ -54,7 +45,6 @@ fn authored_for<'a>(projects: &'a Map<String, Value>, key: &str, path: &str) -> 
     })
 }
 
-/// gen3 `projectstate.team`'s shape for one project: the validated team, or the problem the page prints.
 fn team_value(doc: Option<&Map<String, Value>>, key: &str, path: &str, policy: &fleetd_seats::team::Policy) -> Value {
     let Some(doc) = doc else { return json!({"problem": "authored team absent"}) };
     match fleetd_seats::team::team_in(doc, key, path, policy) {
@@ -70,8 +60,6 @@ fn team_value(doc: Option<&Map<String, Value>>, key: &str, path: &str, policy: &
     }
 }
 
-/// gen3 `console_fabric.light`: the authored colour when the authored layer says one of the four, else the scan's
-/// status. Never the merged record's `state`.
 fn light_value(row: &Value, entry: Option<&Map<String, Value>>) -> Value {
     let said = entry.and_then(|e| e.get("state")).and_then(Value::as_object);
     let authored = said.and_then(|s| s.get("colour")).and_then(Value::as_str).filter(|c| LIGHTS.contains(c));
@@ -84,9 +72,6 @@ fn light_value(row: &Value, entry: Option<&Map<String, Value>>) -> Value {
     })
 }
 
-/// The ship-mode word record for one project (gen3 `shipmode.Reader.read`): `<project>=<mode>:expires_at=...:set_by=...`, or
-/// the object the owner door's writer stores (`{mode, because, by, ts, expires_at}`). A fast word past its expiry reads
-/// effective gated.
 fn ship_record(project: &str, raw: &Value, now: f64) -> Option<Value> {
     let arg = |p: &str, name: &str| -> Option<String> {
         let head = p.split_once(":because=").map_or(p, |(h, _)| h);
@@ -161,7 +146,6 @@ fn ship_modes(settings: &Map<String, Value>, now: f64) -> Map<String, Value> {
     out
 }
 
-/// Open-task counts per project and stage (gen3 `projects_read`'s `open_work`), and the notes the task list carried.
 struct Work {
     state: Value,
     counts: BTreeMap<String, BTreeMap<String, u64>>,

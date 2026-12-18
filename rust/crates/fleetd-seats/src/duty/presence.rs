@@ -1,12 +1,9 @@
 use super::*;
 
-/// gen3 `verbs.py:364` `FACE_USAGE` (a two-line usage; the client prints it as two lines when asked for help).
 const FACE_USAGE: &str = "usage: fleet seat face <glyph> [--rechoose]\n\
 Claim the one face this seat wears: the calling seat invents its own glyph; --rechoose replants a \
 previously chosen face, once.";
 
-/// `fleet seat mood ...` (crate::mood): the caller's check-in, the pain rank, kudos and every seat's face, over gen3's
-/// seat-mood files under `<global>/.state`.
 pub(super) fn seat_mood(duty: &SeatsDuty, call: &Call<'_>, rest: &[String]) -> CliAnswer {
     let register = duty.register();
     let seats = || -> Result<Vec<(String, Value)>, String> {

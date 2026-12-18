@@ -33,7 +33,6 @@ func runDir(t *testing.T) (state, sockPath string) {
 	if err := os.MkdirAll(filepath.Dir(sockPath), 0o700); err != nil {
 		t.Fatal(err)
 	}
-	// fleetd/storage.py's store file (`Store._db_path`): a served estate keeps it.
 	if err := os.WriteFile(filepath.Join(state, "state.sqlite3"), []byte("store"), 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -194,12 +193,6 @@ func TestHookMissingRunDirFailsAtOnce(t *testing.T) {
 	}
 }
 
-// THE EXIT-CODE CONTRACT for a socket that is not there (task/11908). A miss
-// that is not a restart is the non-blocking error: exit 1, empty stdout, one
-// stderr line, counted (PLAN.md, task/10251 — exit 2 with empty stdout is the
-// harness's documented refusal and must never come from a miss). A miss inside
-// a restart window is unread: exit 0, one line saying so, counted. The pair
-// is pinned here so neither side drifts back.
 func TestHookMissExitCodeContract(t *testing.T) {
 	// No estate: a root no fleetd served. The dial fails at once and the miss
 	// is loud (exit 1), not a restart's quiet exit 0.
@@ -236,15 +229,8 @@ func TestHookMissExitCodeContract(t *testing.T) {
 	}
 }
 
-// A front's start window (task/12029). With the socket held by the service
-// manager a hook that dials during a flip is admitted at once and gets no
-// hello until the next resident serves; the front's own published phase says
-// a start is under way, so the hook waits for the answer instead of spending
-// its hello deadline and missing a call it was queued for.
 const phaseFile = "serve-phase.json"
 
-// bootAndTick is what a phase record names a resident by: this boot, and the
-// tick this process started at (fleetd/ready.py `publish_phase`).
 func bootAndTick(t *testing.T) (string, int) {
 	t.Helper()
 	if runtime.GOOS != "linux" {
@@ -270,12 +256,9 @@ func bootAndTick(t *testing.T) (string, int) {
 	return strings.TrimSpace(string(raw)), ticks
 }
 
-// writePhase plants the resident's record the way fleetd/ready.py does: the
-// helper process is the resident, so the record is live for this test's call.
 func writePhase(t *testing.T, state, phase string, pid, ticks int) {
 	t.Helper()
 	boot, _ := bootAndTick(t)
-	// The pid is a number: fleetd/ready.py writes one, and the client reads one (client/internal/sock/wait.go).
 	raw, err := json.Marshal(map[string]any{"pid": pid, "boot_id": boot, "start_ticks": ticks, "phase": phase, "since": 0})
 	if err != nil {
 		t.Fatal(err)
@@ -337,11 +320,8 @@ func TestHookWaitsOutAFrontsStartWindowAndIsAnswered(t *testing.T) {
 	}
 }
 
-// The negative half, and the one that matters: a front that is genuinely gone
-// still answers inside the caller's own deadline. A ready front that does not
-// answer is a stall the wait never mistakes for a start, and it is unread,
-// never a pane error: on 11-18 a front that had said ready while its folds
-// still warmed was exactly this, and every seat's hooks read as errors.
+// The negative half, and the one that matters: a front that is genuinely gone still answers inside the caller's
+// own deadline.
 func TestHookDoesNotWaitOutAReadyFrontThatStalls(t *testing.T) {
 	state, sockPath := runDir(t)
 	selfPhase(t, state, "ready")
@@ -401,11 +381,6 @@ func TestHookIgnoresAPhaseRecordWhoseWriterIsGone(t *testing.T) {
 	}
 }
 
-// A healthy call never reads the resident's phase record. The start-window
-// patience (task/12029) is decided only after a dial has failed, so a call the
-// socket answers at once opens no serve-phase.json, no boot_id and no
-// /proc/<pid>/stat — the three opens the eager check cost every hook call
-// (gate-2's client-hook files row, 9 over a ceiling of 6).
 func TestHookHealthyCallNeverReadsThePhaseRecord(t *testing.T) {
 	tracer, err := exec.LookPath("strace")
 	if err != nil {

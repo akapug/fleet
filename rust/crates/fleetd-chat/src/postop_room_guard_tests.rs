@@ -1,14 +1,3 @@
-//! Guard tests for Duty 9 live defect (`446c6036`):
-//! `fleet chat post --room <S>` previously passed any raw string straight to `store::slug`,
-//! silently mangling an 8.7 KB room-read dump into a 60-char junk room and exiting 0.
-//!
-//! These teeth verify:
-//! 1. Clobbered 8.7 KB dumps, newlines, spaces, tabs, control chars, path/punctuation garbage,
-//!    and overly long room names (>64 chars) are refused fail-closed in `chat.post_prepare`
-//!    (both `--room` argv and request `room`, keyed and unkeyed) AND in direct `chat.post`,
-//!    with non-zero `rc`, concise single-line error output, and zero junk `.jsonl` files created.
-//! 2. All legitimate room shapes (`ops`, `my-room`, `#fleet-rebuild`, 60-char `meld-0-standing-*`,
-//!    64-char ASCII names, underscores/dots/mixed case, and DMs) continue to prepare and commit.
 
 use crate::ChatDuty;
 use fleetd_infra::crypto::{ed25519_public_key, ed25519_sign, hex_decode_lower, hex_encode, random_bytes};
@@ -234,7 +223,7 @@ fn refuses_whitespace_control_chars_punctuation_and_overlong_room_names() {
         ("bell control", "ops\x07"),
         ("path traversal", "../etc/passwd"),
         ("slash", "ops/sub"),
-        ("double hash", "##fleet-rebuild"),
+        ("double hash", "##fleet-main"),
         ("bare hash", "#"),
         ("dot", "."),
         ("dotdot", ".."),
@@ -293,7 +282,7 @@ fn preserves_legitimate_rooms_hash_prefix_melds_and_dms() {
     let slug60_c = "c".repeat(60);
     let valid_cases: Vec<(&str, &str)> = vec![
         ("my-room", "my-room"),
-        ("#fleet-rebuild", "fleet-rebuild"),
+        ("#fleet-main", "fleet-main"),
         (
             "meld-0-standing-example-alpha-claude-example-beta-seat-ds41f",
             "meld-0-standing-example-alpha-claude-example-beta-seat-ds41f",

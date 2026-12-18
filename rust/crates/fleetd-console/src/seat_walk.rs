@@ -70,6 +70,8 @@ pub trait SeatWalk: Send + Sync {
     /// The versions /seats reads (crate::seat_card::eval_harness, the Orca line): `{"bound", "harness", "orca"}`, or None when
     /// this walk reads no machine.
     fn versions(&self, _now: f64) -> Option<Value> { None }
+    /// Seats still running on an older Orca daemon/terminal-host, and since when (None on non-Orca hosts or mock walks).
+    fn old_orca_daemon_seats(&self, _records: &[(String, Map<String, Value>)], _now: f64) -> Option<Value> { None }
 }
 
 /// One open gatherer's verdict for each record.
@@ -94,6 +96,9 @@ pub struct LiveWalk {
 impl SeatWalk for LiveWalk {
     fn global_dir(&self) -> Option<&Path> { Some(&self.global_dir) }
     fn versions(&self, now: f64) -> Option<Value> { Some(versions(&*self.settings, &self.global_dir, &self.proc_root, now)) }
+    fn old_orca_daemon_seats(&self, records: &[(String, Map<String, Value>)], now: f64) -> Option<Value> {
+        old_orca_daemon_seats_of(&*self.settings, &self.proc_root, records, now)
+    }
     fn show_claimed_faces(&self) -> bool { self.settings.get("face.show_console").ok().and_then(|v| v.as_bool()).unwrap_or(true) }
     fn states(&self, records: &[(String, Map<String, Value>)]) -> Vec<(String, String)> { self.walk(records).states }
 
@@ -169,10 +174,10 @@ impl SeatWalk for LiveWalk {
     }
 }
 
-/// THE BOARD'S VERSION SENSOR (12-14, brief harness-version-lag-1214): each seat's last harness reading (the seat-harness
-/// pass's record, fleetd_seats::harnessver::readings) and the Orca GUI's and daemons' releases (fleetd_seats::versionlag), under
-/// one lag bound (`seats.version_lag_releases`, `seats.version_lag_days`). It only reads. A bound that does not resolve
-/// leaves the reading UNKNOWN (`why`), never a guessed bar.
+/// THE BOARD'S VERSION SENSOR: each seat's last harness reading (the seat-harness pass's record,
+/// fleetd_seats::harnessver::readings) and the Orca GUI's and daemons' releases (fleetd_seats::versionlag), under
+/// one lag bound (`seats.version_lag_releases`, `seats.version_lag_days`). It only reads. A bound that does not
+/// resolve leaves the reading UNKNOWN (`why`), never a guessed bar.
 pub fn versions(settings: &dyn SeatSettings, global_dir: &Path, proc_root: &Path, now: f64) -> Value {
     use fleetd_seats::versionlag::{judge_orca, read_orca, LagBound, OrcaLook, LAG_DAYS_KEY, LAG_RELEASES_KEY, RELEASE_TAG_KEY, RUNTIME_KEY};
     use std::os::unix::fs::MetadataExt as _;
@@ -202,6 +207,42 @@ pub fn versions(settings: &dyn SeatSettings, global_dir: &Path, proc_root: &Path
     out
 }
 
+/// Read which seats still run on an older Orca daemon or `orca-terminal-host` binary, and since when.
+/// Returns `None` on non-Orca pane hosts (e.g. `tmux`).
+pub fn old_orca_daemon_seats_of(
+    settings: &dyn SeatSettings,
+    proc_root: &Path,
+    records: &[(String, Map<String, Value>)],
+    now: f64,
+) -> Option<Value> {
+    use fleetd_seats::versionlag::{read_old_daemon_seats, OrcaLook, LAG_DAYS_KEY, RELEASE_TAG_KEY, RUNTIME_KEY};
+    use std::os::unix::fs::MetadataExt as _;
+    let pane_host = settings.get("seats.pane_host").ok().and_then(|v| v.as_str().map(str::to_owned)).unwrap_or_default();
+    if !pane_host.is_empty() && pane_host.split('@').next() != Some("orca") {
+        return None;
+    }
+    let overdue_days = settings.get(LAG_DAYS_KEY).ok().and_then(|v| v.as_u64()).unwrap_or(1);
+    let path = |key: &str| settings.get(key).ok().and_then(|v| v.as_str().map(str::to_owned)).filter(|s| !s.trim().is_empty())
+        .map(|s| fleetd_infra::fs::configwrite::expand_path(s.trim(), None));
+    let (runtime, tag) = (path(RUNTIME_KEY), path(RELEASE_TAG_KEY));
+    let seat_pids: Vec<(String, u32)> = records
+        .iter()
+        .filter_map(|(seat, rec)| {
+            let pid = rec.get("session_pid").and_then(Value::as_u64).and_then(|p| u32::try_from(p).ok()).filter(|p| *p > 0)?;
+            Some((seat.clone(), pid))
+        })
+        .collect();
+    let look = OrcaLook {
+        proc_root,
+        uid: std::fs::metadata(proc_root.join("self")).ok().map(|m| m.uid()),
+        runtime_file: runtime.as_deref(),
+        release_tag_file: tag.as_deref(),
+    };
+    Some(read_old_daemon_seats(&look, &seat_pids, now, overdue_days))
+}
+
+/// Whether `path` names an executable file, following links: a versioned install puts the real binary under a
+/// version directory and a symlink on PATH, and that link runs exactly like the file it names (the kernel follows it).
 fn is_executable_file(path: &Path) -> bool {
     let Ok(meta) = std::fs::metadata(path) else { return false };
     if !meta.is_file() {
@@ -299,5 +340,61 @@ pub(crate) fn coalesced_walk(root: &Path, walk: &dyn SeatWalk, records: &[(Strin
         let res = walk.walk(records);
         guard.publish(Some(res.clone()));
         return res;
+    }
+}
+
+#[cfg(all(test, unix))]
+mod assistant_on_path_tests {
+    use super::*;
+    use std::os::unix::fs::{symlink, PermissionsExt as _};
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+
+    struct Scratch(PathBuf);
+    impl Scratch {
+        fn new(tag: &str) -> Self {
+            let n = SEQ.fetch_add(1, Ordering::Relaxed);
+            let dir = std::env::temp_dir().join(format!("fleet-assistant-path-{tag}-{}-{n}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            Self(dir)
+        }
+    }
+    impl Drop for Scratch {
+        fn drop(&mut self) { let _ = std::fs::remove_dir_all(&self.0); }
+    }
+
+    fn executable(path: &Path) {
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    /// A versioned install: the real binary lives under a version directory and PATH holds a link to it.
+    /// The link is an executable as far as the kernel and a shell are concerned, so it must read on PATH.
+    #[test]
+    fn a_symlinked_executable_reads_on_path() {
+        let dir = Scratch::new("link");
+        let install = dir.0.join("versions/1.2.3");
+        std::fs::create_dir_all(&install).unwrap();
+        let real = install.join("astool");
+        std::fs::write(&real, "#!/bin/sh\n").unwrap();
+        executable(&real);
+        symlink(&real, dir.0.join("astool")).unwrap();
+        assert!(std::fs::metadata(dir.0.join("astool")).is_ok(), "control: the link resolves");
+        assert!(is_executable_file(&dir.0.join("astool")), "an executable symlink must read present, not absent");
+    }
+
+    /// A directory named after the assistant, or a plain file without an execute bit, still reads absent.
+    #[test]
+    fn a_directory_or_non_executable_reads_absent() {
+        let dir = Scratch::new("absent");
+        std::fs::create_dir_all(dir.0.join("astool")).unwrap();
+        assert!(!is_executable_file(&dir.0.join("astool")), "a directory must read absent");
+        let plain = dir.0.join("plain/astool");
+        std::fs::create_dir_all(plain.parent().unwrap()).unwrap();
+        std::fs::write(&plain, "").unwrap();
+        assert!(!is_executable_file(&plain), "a non-executable file must read absent");
+        symlink(dir.0.join("missing"), dir.0.join("dangling")).unwrap();
+        assert!(!is_executable_file(&dir.0.join("dangling")), "a dangling link must read absent");
     }
 }

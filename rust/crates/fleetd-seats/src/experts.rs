@@ -1,17 +1,8 @@
-//! The expert library: `fleet expert` and `fleet session experts`, over ONE registry, `<global>/session-experts.json` (an
-//! object keyed by session id). The console's Experts page reads that file (fleetd-console estate_readers `read_experts`)
-//! and the bones clock's idle pass archives through [`expire_idle`] here (fleetd-actuators resident `ExpertExpire`). Ported
-//! from gen3 fleetd/experts.py (the library verbs, `serve`) and fleetd/sessions/experts.py (gen 1's registry writes) at
-//! fleet-rebuild 8262f656f1.
+//! The expert library: `fleet expert` and `fleet session experts`, over ONE registry, `<global>/session-experts.json` (an object keyed by session id).
 //!
 //! Every read-modify-write holds the sibling `session-experts.json.lock` for `handoff.experts_lock_wait_s`, reads the file
 //! strictly ([`read_strict`]: a registry that will not parse is refused, never rewritten as `{}`, which would erase every
 //! other expert) and replaces it whole (fleetd_infra::fs::replace_atomic). A busy registry writes nothing.
-//!
-//! Served: `expert list | for-files | expire | build | rebuild | open | ask --status | ask --dry-run`, and `session experts`
-//! bare, `--register`, `--refresh`, `--retire`, `--drift-apply`. Refused by name with nothing written (rc 2): a live `ask`
-//! (gen3's detached model-turn worker), `open --at` (the elder door), `open --apply` on the Claude --bg host, and
-//! `build --session/--rows/--tasks` (seeded recipes).
 
 use crate::pytext::{clip, epoch_ts, py_repr, truthy};
 use fleetd_infra::duty::CliAnswer;
@@ -21,16 +12,14 @@ use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-/// The registry's file name under the fleet global dir (gen3 `registry.FILE`).
 pub const FILE: &str = "session-experts.json";
-/// gen 1's answer to a busy registry (EX_TEMPFAIL): `fleet session experts` exits with it and writes nothing.
 pub const BUSY_RC: i32 = 75;
 
 pub const USAGE: &str = "usage: fleet expert list [--json]\n       fleet expert ask <topic> <question...> [--repo PATH] [--family FAMILY] [--reply-to SEAT] [--sync] [--dry-run] [--json]\n       fleet expert ask --status <ask_id> [--json]\n       fleet expert open <topic> [--repo PATH] [--family FAMILY] [--at SHA] [--apply] [--json]\n       fleet expert build <topic> [--session SID] [--repo PATH] [--files F1,F2] [--rows R1,R2] [--tasks T1,T2] [--seat NAME] [--limit N] [--dry-run] [--json]\n       fleet expert for-files <path...> [--json]\n       fleet expert expire [--topic TOPIC] [--apply] [--json]\n       fleet expert rebuild <topic> [--repo PATH] [--dry-run] [--json]";
 pub const SESSION_USAGE: &str = "usage: fleet session experts [--register <sid> --domain D [--note N] [--face G]] [--refresh <sid>] [--retire <sid> [--to <sid2>]] [--drift-apply '<row json>']";
-/// gen 1's registry write flags (gen3 `experts.WRITES`): any of them makes `session experts` a write.
 pub const SESSION_WRITES: [&str; 4] = ["--register", "--refresh", "--retire", "--drift-apply"];
 
 /// The registry, one row per session id, in key order.
@@ -80,6 +69,8 @@ pub struct Knobs {
     pub face_max_chars: usize,
     pub sessions_all: usize,
     pub cv_tmpdir: Option<String>,
+    pub(crate) ask_model: String,
+    pub(crate) ask_timeout_s: f64,
 }
 
 impl Knobs {
@@ -102,22 +93,37 @@ impl Knobs {
             Ok(Value::String(s)) if !s.trim().is_empty() => Some(s),
             _ => None,
         };
+        let ask_model = match get("experts.ask_model") {
+            Ok(Value::String(s)) if !s.trim().is_empty() => s.trim().to_owned(),
+            Ok(Value::String(_)) | Ok(Value::Null) | Err(_) => "claude-opus-5-5".to_owned(),
+            Ok(other) => return Err(format!("experts.ask_model is not text ({other})")),
+        };
+        let ask_timeout_s = match get("experts.ask_timeout_s") {
+            Ok(Value::Null) | Err(_) => 180.0,
+            Ok(_) => {
+                let t = num("experts.ask_timeout_s")?;
+                if t <= 0.0 {
+                    return Err(format!("experts.ask_timeout_s must be positive ({t})"));
+                }
+                t
+            }
+        };
         Ok(Knobs {
             expiry: Expiry {
-                // gen3 `int(get_setting(...))`: truncated toward zero.
                 idle_s: num("experts.idle_expire_s")?.trunc(),
                 lock_wait_s: num("handoff.experts_lock_wait_s")?,
                 bg_host: truthy(&get("experts.claude_bg_host")?),
             },
             diff_rebuild_lines: num("experts.diff_rebuild_lines")? as i64,
             cross_family_pack_tokens: num("experts.cross_family_pack_tokens")? as i64,
-            // gen3 `home.setting("sessions.cv_exe") or "cv"`: an empty word is the program on PATH.
             cv_exe: if cv_exe.trim().is_empty() { "cv".to_owned() } else { cv_exe },
             cv_timeout_s: num("sessions.cv_timeout_s")?,
             stale_d: num("sessions.expert_stale_d")? as i64,
             face_max_chars: num("face.max_chars")?.max(1.0) as usize,
             sessions_all: num("console.sessions_all")?.max(1.0) as usize,
             cv_tmpdir: tmpdir,
+            ask_model,
+            ask_timeout_s,
         })
     }
 }
@@ -140,7 +146,6 @@ fn safe_duration_secs(secs: f64, min_s: f64) -> Duration {
     }
 }
 
-/// The registry's sibling lock, waited for `wait_s` (gen3 `registry.locked`); [`Fault::Busy`] past it.
 fn lock(global: &Path, wait_s: f64) -> Result<LockGuard, Fault> {
     let path = global.join(format!("{FILE}.lock"));
     let deadline = Instant::now().checked_add(safe_duration_secs(wait_s, 0.0)).unwrap_or_else(Instant::now);
@@ -148,8 +153,6 @@ fn lock(global: &Path, wait_s: f64) -> Result<LockGuard, Fault> {
         .map_err(|_| Fault::Busy)
 }
 
-/// gen3 fleetd/sessions/experts.py `read_strict`: the registry shape a write must never erase. Err on any row it would
-/// have to drop or rewrite.
 pub fn read_strict(bytes: &[u8]) -> Result<Table, String> {
     let Value::Object(map) = fleetd_infra::json::decode::<Value>(bytes).map_err(|e| e.to_string())? else {
         return Err("invalid expert registry shape".into());
@@ -215,9 +218,6 @@ fn with_table<T>(global: &Path, wait_s: f64, edit: impl FnOnce(&mut Table) -> Re
     Ok(out)
 }
 
-// ---------------------------------------------------------------------------------------------------------------------
-// Row reads (gen3's `x or y` spellings)
-// ---------------------------------------------------------------------------------------------------------------------
 
 /// `row.get(key)` when truthy.
 fn got<'a>(row: &'a Map<String, Value>, key: &str) -> Option<&'a Value> {
@@ -255,12 +255,10 @@ fn opt(v: Option<&Value>) -> Value {
     v.cloned().unwrap_or(Value::Null)
 }
 
-/// gen3 `_norm_topic`: lowercased, whitespace collapsed.
 pub fn norm_topic(topic: &str) -> String {
     topic.to_lowercase().split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-/// gen3 `size_class_of`.
 pub fn size_class_of(tokens: f64) -> &'static str {
     if tokens <= 0.0 {
         "unknown"
@@ -273,17 +271,14 @@ pub fn size_class_of(tokens: f64) -> &'static str {
     }
 }
 
-/// gen3 `_parse_iso`: an ISO stamp to epoch seconds, None when unreadable.
 pub fn parse_iso(stamp: Option<&Value>) -> Option<f64> {
     stamp?.as_str().and_then(UtcTimestamp::parse_iso_utc).map(UtcTimestamp::as_unix_f64)
 }
 
-/// gen3 `_active_entries`: every row that is an object and is not retired.
 pub fn active(table: &Table) -> Vec<(&String, &Map<String, Value>)> {
     table.iter().filter_map(|(sid, row)| row.as_object().map(|r| (sid, r))).filter(|(_, r)| got(r, "retired").is_none()).collect()
 }
 
-/// gen3 `find_expert`: the freshest active expert whose topic or domain is `topic` (a warm one first).
 pub fn find_expert(table: &Table, topic: &str) -> Option<(String, Map<String, Value>)> {
     let want = norm_topic(topic);
     if want.is_empty() {
@@ -306,7 +301,6 @@ fn lstrip_dot_slash(p: &str) -> &str {
 /// One `match_files` hit: score, sid, row, the paths it matched.
 pub type FileMatch = (i64, String, Map<String, Value>, Vec<String>);
 
-/// gen3 `match_files`: active experts ranked by file/module prefix overlap with `paths`.
 pub fn match_files(table: &Table, paths: &[String]) -> Vec<FileMatch> {
     let want: Vec<&str> = paths.iter().filter(|p| !p.trim().is_empty()).map(|p| lstrip_dot_slash(p)).collect();
     if want.is_empty() {
@@ -357,7 +351,6 @@ fn git(repo: &str, args: &[&str]) -> Option<fleetd_infra::child::Bounded> {
     got.finished().then_some(got)
 }
 
-/// gen3 `commit_stamp`: `repo`'s HEAD, a 40-hex sha, or None.
 pub fn commit_stamp(repo: &str) -> Option<String> {
     if repo.is_empty() || !Path::new(repo).is_dir() {
         return None;
@@ -367,7 +360,6 @@ pub fn commit_stamp(repo: &str) -> Option<String> {
     (sha.len() == 40 && sha.bytes().all(|b| b.is_ascii_hexdigit())).then_some(sha)
 }
 
-/// gen3 `diff_since_commit`: the stat, the changed line count and a bounded patch since `since` over `files`.
 pub fn diff_since_commit(repo: &str, since: &str, files: &[String], max_chars: usize) -> Value {
     let head = commit_stamp(repo);
     let fail = |head: &Option<String>| json!({"ok": false, "head": head, "lines": 0, "stat": "", "patch": ""});
@@ -395,7 +387,6 @@ pub fn diff_since_commit(repo: &str, since: &str, files: &[String], max_chars: u
     json!({"ok": true, "head": tip, "lines": lines, "stat": stat.out_text().trim(), "patch": patch})
 }
 
-/// gen3 `decide_strategy`: resume warm, resume with the diff, rebuild from the recipe, or seed another family.
 pub fn decide_strategy(k: &Knobs, row: &Map<String, Value>, repo: Option<&str>, family: Option<&str>, now: f64) -> Value {
     let harness = text(row, "harness").unwrap_or("claude").to_lowercase();
     let req = family.unwrap_or("").trim().to_lowercase();
@@ -428,14 +419,11 @@ pub fn decide_strategy(k: &Knobs, row: &Map<String, Value>, repo: Option<&str>, 
     json!({"mode": mode, "reason": reason, "head": diff["head"].clone(), "diff": diff})
 }
 
-/// gen3 `_session_out_dir`: the fleet's Claude home's projects dir when it exists, else `<global>/experts-sessions`.
 pub fn session_out_dir(global: &Path) -> PathBuf {
     let claude_home = global.parent().unwrap_or(global).join("fleet-claude-home");
     if claude_home.is_dir() { claude_home.join("projects") } else { global.join("experts-sessions") }
 }
 
-/// gen3 `_claude_config_dir_for`: the config dir a transcript's layout (`<cfg>/projects/<slug>/<sid>.jsonl`) or the fleet
-/// home implies.
 pub fn claude_config_dir_for(global: &Path, transcript: Option<&str>) -> Option<String> {
     if let Some(t) = transcript {
         let p = Path::new(t);
@@ -450,12 +438,49 @@ pub fn claude_config_dir_for(global: &Path, transcript: Option<&str>) -> Option<
     candidate.is_dir().then(|| candidate.display().to_string())
 }
 
-/// gen3 `build_topic_session`: a fresh resumable Claude session for `topic` from `cv pack --format session --harness
-/// claude`, run in `repo` so its slug is the one `claude --resume` looks up. -> (sid, transcript, tokens).
-pub fn build_topic_session(k: &Knobs, topic: &str, repo: Option<&str>, out_dir: &Path, limit: i64) -> Result<(String, Option<String>, i64), String> {
+/// The registry's default harness word, stamped when a build names no target seat and the row carries none. Every
+/// reader of the registry assumes this word when `harness` is absent ([`is_claude_harness`], [`decide_strategy`],
+/// fleetd-console estate_readers `read_experts`), so it is the default's default and never a claim about a seat.
+pub const DEFAULT_HARNESS: &str = "claude";
+
+/// A Claude seat (`claude-native`, `claude-proxy`) packs through cv's own `claude` vocabulary: fleet's transport words
+/// are not cv harness names (cv 0.20.0 answers `unknown target harness: claude-native`). A vendor family packs under
+/// the cv harness its fold port names (`FoldPort.cv` — devin and cursor today, the same seam `foldresume::fold_port`
+/// gates fold on). Every other target, and every family whose port names no cv harness, refuses by name with nothing
+/// written: a row stamped with a harness the seat does not run is worse than no row.
+///
+/// `None` for `seat` reads the row's own stamp, else [`DEFAULT_HARNESS`] — the row was built before a target was
+/// named, and its stamp is the best claim available.
+pub fn resolve_pack_harness(state_root: Option<&Path>, seat: Option<&str>, row: &Map<String, Value>) -> Result<String, String> {
+    let Some(seat) = seat.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(text(row, "harness").unwrap_or(DEFAULT_HARNESS).to_lowercase());
+    };
+    let Some(state_root) = state_root else {
+        return Err(format!("seat {seat}: no state root is mounted, so its record cannot be read and the harness it packs under is unknown; nothing ran"));
+    };
+    let record = crate::record::record_read(state_root, seat).map_err(|e| format!("seat {seat}: {e}"))?;
+    let Some(record) = record else {
+        return Err(format!("seat {seat} has no record at {}; the harness it packs under is unknown; nothing ran", crate::record::record_path(state_root, seat).display()));
+    };
+    let harness = text(&record, "harness").unwrap_or_default().trim().to_lowercase();
+    if harness == crate::recipe::CLAUDE_NATIVE || harness == crate::recipe::CLAUDE_PROXY {
+        return Ok(DEFAULT_HARNESS.to_owned());
+    }
+    if !harness.is_empty() && harness != crate::recipe::VENDOR_CLI {
+        return Err(format!("seat {seat} runs {harness}, a harness fleet cannot pack an expert through; nothing ran"));
+    }
+    let family = crate::recipe::program_row(&record).map(|row| row.name).unwrap_or("");
+    match crate::foldresume::fold_port(&record).and_then(|port| port.cv) {
+        Some(cv) => Ok(cv.to_owned()),
+        None if family.is_empty() => Err(format!("seat {seat} ({harness}) matches no family in the recipe, so no harness packs an expert from it; nothing ran")),
+        None => Err(format!("seat {seat} ({family}) names no cv port, so no harness packs an expert from it; nothing ran")),
+    }
+}
+
+pub fn build_topic_session(k: &Knobs, topic: &str, repo: Option<&str>, out_dir: &Path, limit: i64, harness: &str) -> Result<(String, Option<String>, i64), String> {
     std::fs::create_dir_all(out_dir).map_err(|e| format!("cv pack --format session failed: {}: {e}", out_dir.display()))?;
     let mut cmd = Command::new(&k.cv_exe);
-    cmd.args(["pack", "--format", "session", "--harness", "claude", "--limit"])
+    cmd.args(["pack", "--format", "session", "--harness", harness, "--limit"])
         .arg(limit.max(1).to_string())
         .arg("--out").arg(out_dir)
         .args(["--json", "--", topic])
@@ -484,14 +509,11 @@ pub fn build_topic_session(k: &Knobs, topic: &str, repo: Option<&str>, out_dir: 
         .ok_or("cv pack --format session output named no session_id or path")?;
     let mut tokens = pick(&["tokens", "approx_tokens"]).and_then(|v| v.as_f64()).unwrap_or(0.0) as i64;
     if tokens == 0 {
-        // gen3 estimated from the transcript it had just clipped (sessionfold.clip_jsonl_commands_run); here the
-        // transcript is not rewritten, and its size at four bytes a token is the estimate.
         tokens = transcript.as_deref().and_then(|t| std::fs::metadata(t).ok()).map_or(0, |m| (m.len() / 4) as i64);
     }
     Ok((sid, transcript, tokens))
 }
 
-/// gen3 `_claude_bg_env`: the resident's environment minus the seat and key names, `CLAUDE_CONFIG_DIR` when bound.
 fn claude(config_home: Option<&str>, args: &[&str], what: &str) -> Result<fleetd_infra::child::Bounded, String> {
     let mut cmd = Command::new("claude");
     cmd.args(args).env("GIT_CONFIG_GLOBAL", "/dev/null").env_remove("FLEET_CHAT_NAME").env_remove("FLEETD_KEY_FILE");
@@ -510,8 +532,6 @@ fn said(done: &fleetd_infra::child::Bounded) -> String {
     clip(text.trim(), 300)
 }
 
-/// gen3 `claude_bg_find` over `claude agents --json --all`: the background job (else any job) whose id or session the
-/// needle names.
 fn claude_bg_find(needle: &str, config_home: Option<&str>) -> Result<Option<Value>, String> {
     let done = claude(config_home, &["agents", "--json", "--all"], "claude agents")?;
     if !done.ok() {
@@ -540,7 +560,6 @@ fn valid_bg_id(bg_id: &str) -> bool {
     !bg_id.is_empty() && !bg_id.starts_with('-') && !bg_id.bytes().any(|b| b <= 0x20 || b == 0x7f)
 }
 
-/// gen3 `claude_bg_stop` / `claude_bg_rm`: an id that could read as a flag is refused before claude runs.
 pub fn claude_bg_verb(verb: &str, bg_id: &str, config_home: Option<&str>) -> Result<(), String> {
     if !valid_bg_id(bg_id) {
         return Err(format!("invalid background id: {bg_id}"));
@@ -558,7 +577,6 @@ fn py_str(v: &Value) -> String {
     crate::pytext::py_str(Some(v))
 }
 
-/// gen3 `claude_bg_close`: stop and remove a background Claude expert session; fails closed on the lookup and the stop.
 fn claude_bg_close(global: &Path, sid: &str, row: &Map<String, Value>) -> Result<(), String> {
     let config_home = got(row, "config_home").map(py_str).or_else(|| claude_config_dir_for(global, text(row, "transcript")));
     let mut bg_id = got(row, "bg_agent_id").map(py_str);
@@ -580,9 +598,6 @@ fn is_claude_harness(row: &Map<String, Value>) -> bool {
 // The library's writes
 // ---------------------------------------------------------------------------------------------------------------------
 
-/// gen3 `expire_idle`: each warm expert idle past `idle_s` (or, with `topic`, that topic's warm experts whatever their idle
-/// time: the console's "expire now"); `apply` archives them. On the Claude --bg host a job whose cleanup fails stays warm
-/// and says why. One entry per expert found.
 pub fn expire_idle(global: &Path, e: Expiry, apply: bool, topic: Option<&str>, now: f64) -> Result<Vec<Value>, Fault> {
     let want = topic.map(norm_topic);
     with_table(global, e.lock_wait_s, |table| {
@@ -627,7 +642,37 @@ pub fn expire_idle(global: &Path, e: Expiry, apply: bool, topic: Option<&str>, n
     })
 }
 
-/// What a library expert is registered from (gen3 `register_expert`'s keywords).
+const MAX_SEED_CHARS: usize = 16_000;
+
+pub struct SeedRow {
+    pub value: Value,
+    pub text: String,
+}
+
+pub struct SeedTask {
+    pub value: Value,
+    pub text: String,
+}
+
+fn bounded_seed(text: String) -> String {
+    if text.chars().count() > MAX_SEED_CHARS {
+        let cut: String = text.chars().take(MAX_SEED_CHARS).collect();
+        format!("{cut}\n... [seed truncated to {MAX_SEED_CHARS} chars]")
+    } else {
+        text
+    }
+}
+
+fn seed_texts(rows: &[SeedRow], tasks: &[SeedTask]) -> (Vec<Value>, Vec<Value>) {
+    let row = |r: &SeedRow| json!({"id": r.value.get("id"), "room": r.value.get("room"), "from": r.value.get("from"),
+        "ts": r.value.get("ts"), "text": bounded_seed(r.text.clone())});
+    let task = |t: &SeedTask| json!({"id": t.value.get("id"), "title": t.value.get("title"), "text": bounded_seed(t.text.clone())});
+    (rows.iter().map(row).collect(), tasks.iter().map(task).collect())
+}
+
+pub type SeedRowReader = Arc<dyn Fn(&[String]) -> Vec<Result<SeedRow, String>> + Send + Sync>;
+pub type SeedTaskReader = Arc<dyn Fn(&[String]) -> Vec<Result<SeedTask, String>> + Send + Sync>;
+
 #[derive(Debug, Clone, Default)]
 pub struct Recipe {
     pub repo: Option<String>,
@@ -637,37 +682,84 @@ pub struct Recipe {
     pub seat: Option<String>,
     pub config_home: Option<String>,
     pub session_cwd: Option<String>,
+    /// The cv `--harness` name this expert was packed under, resolved from its target seat
+    /// ([`resolve_pack_harness`]). `None` stamps the Claude transport the registry's readers default to.
+    pub harness: Option<String>,
+    pub seed_rows: Vec<Value>,
+    pub seed_tasks: Vec<Value>,
+    /// The session `--session` folded its topic fold from, read-only; the new expert is never that sid itself.
+    pub source_session: Option<String>,
 }
 
-/// gen3 `register_expert`'s `sources_digest`: the first 16 hex of sha256 over the recipe as sorted-key JSON. gen5 spells
-/// that JSON compactly (fleetd_infra::pyjson::dumps); gen3's `json.dumps` default separators put a space after each
-/// comma and colon, so the same recipe's digest differs across the generations. Nothing compares them: it is a change
-/// stamp on its own row.
-fn sources_digest(sid: &str, topic: &str, files: &[String]) -> String {
+fn ids_of(seeds: &[Value]) -> Vec<String> {
+    seeds.iter().filter_map(|v| v.get("id").and_then(Value::as_str)).map(str::to_owned).collect()
+}
+
+/// The seeds a row already carries (`seed_rows` / `seed_tasks`), for a rebuild to re-register: the ids alone, as the
+/// row stamps them. `[]` when the row carries none.
+fn seed_json_of(row: &Map<String, Value>, key: &str) -> Vec<Value> {
+    row.get(key).and_then(Value::as_array).map(|a| a.to_vec()).unwrap_or_default()
+}
+
+fn normalize_task_id(token: &str) -> Option<String> {
+    let tok = token.trim();
+    if tok.is_empty() {
+        return None;
+    }
+    let rest = match tok.strip_prefix('#') {
+        Some(rest) => rest.trim(),
+        None => match tok.strip_prefix("task/") {
+            Some(rest) => rest.trim(),
+            None => tok,
+        },
+    };
+    task_token_ok(rest).then(|| format!("task/{rest}"))
+}
+
+fn task_token_ok(tok: &str) -> bool {
+    let mut chars = tok.chars();
+    match chars.next() {
+        Some(c) if c.is_ascii_alphanumeric() => {}
+        _ => return false,
+    }
+    let mut tail = 0;
+    for c in chars {
+        if !(c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-')) {
+            return false;
+        }
+        tail += 1;
+    }
+    tail <= 63
+}
+
+fn sources_digest(sid: &str, topic: &str, files: &[String], seed_rows: &[String], seed_tasks: &[String], source: Option<&str>) -> String {
     use fleetd_infra::pyjson::PyJson;
     let mut sorted = files.to_vec();
     sorted.sort();
+    let ids = |v: &[String]| PyJson::Array(v.iter().map(|s| PyJson::str(s)).collect());
     let doc = PyJson::obj([
         ("files", PyJson::Array(sorted.iter().map(|f| PyJson::str(f)).collect())),
-        ("seed_rows", PyJson::Array(Vec::new())),
-        ("seed_tasks", PyJson::Array(Vec::new())),
+        ("seed_rows", ids(seed_rows)),
+        ("seed_tasks", ids(seed_tasks)),
         ("sid", PyJson::str(sid)),
-        ("source_session", PyJson::Null),
+        ("source_session", source.map_or(PyJson::Null, PyJson::str)),
         ("topic", PyJson::str(topic)),
     ]);
     clip(&fleetd_infra::crypto::sha256_hex(fleetd_infra::pyjson::dumps(&doc).as_bytes()), 16)
 }
 
-/// gen3 `register_expert`: upsert a library expert's row, stamped with the repo's commit, its config home and cwd.
 pub fn register(global: &Path, wait_s: f64, sid: &str, topic: &str, recipe: &Recipe, state: &str, now: f64) -> Result<Map<String, Value>, Fault> {
     let stamp = epoch_ts(now);
     let sha = recipe.repo.as_deref().and_then(commit_stamp);
     let files: Vec<String> = recipe.files.iter().map(|f| f.trim().to_owned()).filter(|f| !f.is_empty()).collect();
-    let digest = sources_digest(sid, topic, &files);
+    let stamped_rows = &recipe.seed_rows;
+    let stamped_tasks = &recipe.seed_tasks;
+    let digest = sources_digest(sid, topic, &files, &ids_of(stamped_rows), &ids_of(stamped_tasks), recipe.source_session.as_deref());
     let cfg = recipe.config_home.clone().or_else(|| claude_config_dir_for(global, recipe.transcript.as_deref()));
     let scwd = recipe.session_cwd.clone().or_else(|| {
         recipe.repo.as_deref().map(|r| std::fs::canonicalize(r).map_or_else(|_| r.to_owned(), |p| p.display().to_string()))
     });
+    let harness = recipe.harness.clone().filter(|h| !h.is_empty()).unwrap_or_else(|| DEFAULT_HARNESS.to_owned());
     with_table(global, wait_s, |table| {
         let mut row = table.get(sid).and_then(Value::as_object).cloned().unwrap_or_default();
         let tokens = if recipe.tokens != 0 { recipe.tokens } else { row.get("tokens").and_then(Value::as_i64).unwrap_or(0) };
@@ -675,7 +767,7 @@ pub fn register(global: &Path, wait_s: f64, sid: &str, topic: &str, recipe: &Rec
         for (key, value) in [
             ("domain", json!(topic)),
             ("topic", json!(topic)),
-            ("harness", json!("claude")),
+            ("harness", json!(harness)),
             ("last_refreshed", json!(stamp)),
             ("last_used", json!(stamp)),
             ("state", json!(state)),
@@ -698,6 +790,10 @@ pub fn register(global: &Path, wait_s: f64, sid: &str, topic: &str, recipe: &Rec
                 row.insert(key.into(), json!(v));
             }
         }
+        let source_session = recipe.source_session.as_deref().map(|s| json!(s)).unwrap_or(Value::Null);
+        for (key, value) in [("seed_rows", json!(stamped_rows)), ("seed_tasks", json!(stamped_tasks)), ("source_session", source_session)] {
+            row.insert(key.into(), value);
+        }
         row.entry("registered").or_insert_with(|| json!(stamp));
         row.entry("subdomains").or_insert_with(|| json!([]));
         table.insert(sid.to_owned(), Value::Object(row.clone()));
@@ -705,7 +801,6 @@ pub fn register(global: &Path, wait_s: f64, sid: &str, topic: &str, recipe: &Rec
     })
 }
 
-/// gen3 `_retire_expert`: the old row stays, stamped retired and naming its successor.
 pub fn retire(global: &Path, wait_s: f64, sid: &str, to: Option<&str>, now: f64) -> Result<(), Fault> {
     with_table(global, wait_s, |table| {
         let Some(row) = table.get_mut(sid).and_then(Value::as_object_mut) else { return Ok(((), false)) };
@@ -717,7 +812,6 @@ pub fn retire(global: &Path, wait_s: f64, sid: &str, to: Option<&str>, now: f64)
     })
 }
 
-/// gen3 `_touch_used`: an ask or open marks the expert used (warm).
 pub fn touch_used(global: &Path, wait_s: f64, sid: &str, state: &str, now: f64) -> Result<(), Fault> {
     with_table(global, wait_s, |table| {
         let Some(row) = table.get_mut(sid).and_then(Value::as_object_mut) else { return Ok(((), false)) };
@@ -727,13 +821,11 @@ pub fn touch_used(global: &Path, wait_s: f64, sid: &str, state: &str, now: f64) 
     })
 }
 
-/// gen3 `rebuild_expert`: a fresh session packed for the row's topic, registered with its files and seat, and the old sid
-/// retired to it. -> (new sid, new row).
-pub fn rebuild_expert(global: &Path, k: &Knobs, sid: &str, row: &Map<String, Value>, repo: Option<&str>, now: f64) -> Result<(String, Map<String, Value>), Fault> {
+pub fn rebuild_expert(global: &Path, k: &Knobs, sid: &str, row: &Map<String, Value>, repo: Option<&str>, now: f64, harness: &str) -> Result<(String, Map<String, Value>), Fault> {
     let topic = topic_of(row);
     let session_cwd = repo.or_else(|| text(row, "session_cwd")).or_else(|| text(row, "repo")).map(str::to_owned);
     let config_home = text(row, "config_home").map(str::to_owned).or_else(|| claude_config_dir_for(global, text(row, "transcript")));
-    let (new_sid, transcript, tokens) = build_topic_session(k, &topic, session_cwd.as_deref(), &session_out_dir(global), 8)?;
+    let (new_sid, transcript, tokens) = build_topic_session(k, &topic, session_cwd.as_deref(), &session_out_dir(global), 8, harness)?;
     let new_cfg = claude_config_dir_for(global, transcript.as_deref()).or(config_home);
     let recipe = Recipe {
         repo: text(row, "repo").map(str::to_owned).or_else(|| session_cwd.clone()),
@@ -743,6 +835,11 @@ pub fn rebuild_expert(global: &Path, k: &Knobs, sid: &str, row: &Map<String, Val
         seat: text(row, "seat").map(str::to_owned),
         config_home: new_cfg,
         session_cwd,
+        // A rebuild packs under the harness the row already claims: the row is the record of what this expert runs.
+        harness: text(row, "harness").map(str::to_owned),
+        seed_rows: seed_json_of(row, "seed_rows"),
+        seed_tasks: seed_json_of(row, "seed_tasks"),
+        source_session: text(row, "source_session").map(str::to_owned),
     };
     let new_row = register(global, k.expiry.lock_wait_s, &new_sid, &topic, &recipe, "archived", now)?;
     if new_sid != sid {
@@ -761,10 +858,14 @@ pub struct Ctx<'a> {
     pub knobs: Result<Knobs, String>,
     pub cwd: Option<String>,
     pub now: f64,
+    /// The state root the seat records live under (`<state_root>/seats/<seat>.json`). `None` names no target seat's
+    /// record, so a build resolves the harness from the row's own stamp or the default.
+    pub state_root: Option<&'a Path>,
+    pub seed_rows: Option<&'a SeedRowReader>,
+    /// `expert build --tasks`: the task reader, bound by the front, same rule.
+    pub seed_tasks: Option<&'a SeedTaskReader>,
 }
 
-/// One parsed argument list (gen3 `seats.verbs.parse`): positionals, valued flags, bare flags, repeatable flags. A help
-/// word, a repeated or valueless valued flag, and an unknown `--` word each read as None (the verb's usage).
 struct Args {
     words: Vec<String>,
     vals: BTreeMap<String, String>,
@@ -813,12 +914,10 @@ fn parse(args: &[String], valued: &[&str], flags: &[&str], multi: &[&str]) -> Op
     Some(out)
 }
 
-/// gen3 `_split_csv_tokens`.
 fn csv(values: Option<&Vec<String>>) -> Vec<String> {
     values.into_iter().flatten().flat_map(|raw| raw.split(',')).map(str::trim).filter(|t| !t.is_empty()).map(str::to_owned).collect()
 }
 
-/// gen3 `json_answer`: the value as indented, key-sorted JSON, one line per line.
 fn json_answer(value: &Value) -> CliAnswer {
     let text = serde_json::to_string_pretty(value).unwrap_or_else(|_| "null".into());
     CliAnswer::out(0, text.lines().map(str::to_owned).collect())
@@ -840,7 +939,6 @@ fn s_of(v: &Value, key: &str) -> String {
     v.get(key).and_then(Value::as_str).unwrap_or("").to_owned()
 }
 
-/// `fleet expert <words>` (gen3 fleetd/experts.py `serve`).
 pub fn serve(ctx: &Ctx<'_>, args: &[String]) -> CliAnswer {
     if args.is_empty() || args.iter().take_while(|w| w.as_str() != "--").any(|w| HELP.contains(&w.as_str())) {
         return CliAnswer::out(0, USAGE.lines().map(str::to_owned).collect());
@@ -983,9 +1081,6 @@ fn rebuild(ctx: &Ctx<'_>, k: &Knobs, rest: &[String]) -> CliAnswer {
     if text(&row, "topic").is_none() {
         return refused(1, format!("fleet expert rebuild: {want} ({}) was registered before the library and has no recipe to rebuild from; build one with fleet expert build {} --repo PATH --files ...", sid12(&sid), py_repr(want)));
     }
-    if ["source_session", "seed_rows", "seed_tasks"].iter().any(|f| got(&row, f).is_some()) {
-        return refused(1, format!("fleet expert rebuild: {want} ({}) was built from a seeded recipe (a source session, chat rows or tasks) this verb cannot replay yet; the existing expert is unchanged", sid12(&sid)));
-    }
     let topic = topic_of(&row);
     if a.flag("--dry-run") {
         let repo = a.val("--repo").or_else(|| text(&row, "session_cwd")).or_else(|| text(&row, "repo"));
@@ -994,7 +1089,11 @@ fn rebuild(ctx: &Ctx<'_>, k: &Knobs, rest: &[String]) -> CliAnswer {
             CliAnswer::out(0, vec![format!("fleet expert rebuild (dry-run) {}: pack a fresh session for its topic, register it, retire {}", py_repr(&topic), sid12(&sid))])
         };
     }
-    match rebuild_expert(ctx.global, k, &sid, &row, a.val("--repo"), ctx.now) {
+    let harness = match pack_harness(ctx, &row, a.val("--seat")) {
+        Ok(h) => h,
+        Err(why) => return refused(2, format!("fleet expert rebuild: {why}")),
+    };
+    match rebuild_expert(ctx.global, k, &sid, &row, a.val("--repo"), ctx.now, &harness) {
         Ok((new_sid, new_row)) if a.flag("--json") => json_answer(&json!({"topic": topic, "sid": new_sid, "retired": sid, "expert": new_row})),
         Ok((new_sid, new_row)) => CliAnswer::out(0, vec![format!("fleet expert rebuild: {} -> {} (commit {}); retired {}",
             py_repr(&topic), sid12(&new_sid), sha12(new_row.get("built_at_commit")), sid12(&sid))]),
@@ -1009,10 +1108,8 @@ fn build(ctx: &Ctx<'_>, k: &Knobs, rest: &[String]) -> CliAnswer {
         .filter(|a| a.words.len() == 1) else {
         return refused(2, BUILD_USAGE);
     };
-    if a.val("--session").is_some() || !csv(a.multi.get("--rows")).is_empty() || !csv(a.multi.get("--tasks")).is_empty() {
-        return refused(2, "fleet expert build: a seeded recipe (--session, --rows, --tasks) is not supported in fleet 0.1 yet; build from the topic's cv pack instead; nothing ran");
-    }
     let topic = &a.words[0];
+    let seat = a.val("--seat").map(str::to_owned);
     let repo = a.val("--repo").map(str::to_owned).or_else(|| ctx.cwd.clone());
     let files = csv(a.multi.get("--files"));
     let limit = match a.val("--limit").map(|n| n.trim().parse::<i64>()) {
@@ -1020,28 +1117,142 @@ fn build(ctx: &Ctx<'_>, k: &Knobs, rest: &[String]) -> CliAnswer {
         Some(Ok(n)) => n.max(1),
         Some(Err(_)) => return refused(2, "fleet expert build: --limit must be an integer"),
     };
+    // The harness comes from the target seat, resolved before anything is packed or written: a row stamped with a
+    // harness the seat does not run is worse than no row at all.
+    let harness = match pack_harness(ctx, &Map::new(), seat.as_deref()) {
+        Ok(h) => h,
+        Err(why) => return refused(2, format!("fleet expert build: {why}")),
+    };
+    let rows = csv(a.multi.get("--rows"));
+    let tasks = csv(a.multi.get("--tasks"));
+    if let Some(src) = a.val("--session") {
+        return refused(2, format!("fleet expert build: --session {src} folds a source session's topic into the expert's seed and this verb does not run that read yet; nothing ran"));
+    }
+    let (seeds, task_seeds) = if rows.is_empty() && tasks.is_empty() {
+        (Vec::new(), Vec::new())
+    } else {
+        match resolve_seeds(ctx, &rows, &tasks) {
+            Ok(found) => found,
+            Err(why) => return refused(1, format!("fleet expert build: {why}")),
+        }
+    };
     let out_dir = session_out_dir(ctx.global);
     if a.flag("--dry-run") {
-        let payload = json!({"topic": topic, "mode": "cv-pack-session", "limit": limit, "out_dir": out_dir.display().to_string(),
-            "repo": repo, "files": files, "seed_rows": [], "seed_tasks": []});
+        let payload = json!({"topic": topic, "mode": "cv-pack-session", "harness": harness, "limit": limit, "out_dir": out_dir.display().to_string(),
+            "repo": repo, "files": files, "seed_rows": rows.len(), "seed_tasks": tasks.len()});
         return if a.flag("--json") { json_answer(&payload) } else {
-            CliAnswer::out(0, vec![format!("fleet expert build (dry-run): cv pack --format session --harness claude --limit {limit} --out {} --json {}", out_dir.display(), py_repr(topic))])
+            CliAnswer::out(0, vec![format!("fleet expert build (dry-run): cv pack --format session --harness {harness} --limit {limit} --out {} --json {} ({} rows, {} tasks)",
+                out_dir.display(), py_repr(topic), rows.len(), tasks.len())])
         };
     }
-    let (sid, transcript, tokens) = match build_topic_session(k, topic, repo.as_deref(), &out_dir, limit) {
+    let (sid, transcript, mut tokens) = match build_topic_session(k, topic, repo.as_deref(), &out_dir, limit, &harness) {
         Ok(built) => built,
         Err(why) => return refused(1, format!("fleet expert build: {why}")),
     };
-    let recipe = Recipe { repo, files, tokens, transcript, seat: a.val("--seat").map(str::to_owned), config_home: None, session_cwd: None };
+    let seed_tokens = seed_tokens(&seeds, &task_seeds);
+    let (seed_rows, seed_tasks) = match append_seeds(transcript.as_deref(), &sid, seeds, task_seeds, repo.as_deref(), ctx.now) {
+        Ok(seeds) => seeds,
+        Err(why) => return refused(1, format!("fleet expert build: {why}")),
+    };
+    tokens = tokens.max(seed_tokens);
+    let n_rows = seed_rows.len();
+    let n_tasks = seed_tasks.len();
+    let recipe = Recipe { repo, files, tokens, transcript, seat, config_home: None, session_cwd: None, harness: Some(harness), seed_rows, seed_tasks, source_session: None };
     match register(ctx.global, k.expiry.lock_wait_s, &sid, topic, &recipe, "archived", ctx.now) {
         Ok(row) if a.flag("--json") => json_answer(&json!({"sid": sid, "expert": row})),
-        Ok(row) => CliAnswer::out(0, vec![format!("fleet expert build: registered {} -> {} (commit {}, {} files, 0 rows, 0 tasks)",
-            py_repr(topic), sid12(&sid), sha12(row.get("built_at_commit")), files_of(&row).len())]),
+        Ok(row) => CliAnswer::out(0, vec![format!("fleet expert build: registered {} -> {} (commit {}, {} files, {} rows, {} tasks)",
+            py_repr(topic), sid12(&sid), sha12(row.get("built_at_commit")), files_of(&row).len(), n_rows, n_tasks)]),
         Err(why) => refused(1, format!("fleet expert build: {why}")),
     }
 }
 
-/// gen3 `_ask_record_path`: `<global>/.state/experts/asks/<id>.json` for a well-formed id.
+/// The cv `--harness` word one expert packs under: `seat`'s own when the call names a seat, else the row's own stamp,
+/// else the default. [`resolve_pack_harness`] does the reading; this only says which claim wins.
+fn pack_harness(ctx: &Ctx<'_>, row: &Map<String, Value>, seat: Option<&str>) -> Result<String, String> {
+    resolve_pack_harness(ctx.state_root, seat.or_else(|| text(row, "seat")), row)
+}
+
+fn resolve_seeds(ctx: &Ctx<'_>, rows: &[String], tasks: &[String]) -> Result<(Vec<SeedRow>, Vec<SeedTask>), String> {
+    let mut seeds: Vec<SeedRow> = Vec::new();
+    for token in rows {
+        let Some(id) = normalize_row_id(token) else {
+            return Err(format!("--rows {token:?} is not a valid 8-40 hex chat row id"));
+        };
+        match ctx.seed_rows.as_ref() {
+            None => return Err("--rows needs the chat row reader, which this front did not bind".into()),
+            Some(reader) => match reader(std::slice::from_ref(&id)).into_iter().next() {
+                Some(Ok(row)) => seeds.push(row),
+                Some(Err(why)) => return Err(format!("--rows {id}: {why}")),
+                None => return Err(format!("--rows {id}: the chat row reader answered nothing")),
+            },
+        }
+    }
+    let mut task_seeds: Vec<SeedTask> = Vec::new();
+    for token in tasks {
+        let Some(id) = normalize_task_id(token) else {
+            return Err(format!("--tasks {token:?} is not a valid task id (want task/<id>, #<id>, or <id>)"));
+        };
+        match ctx.seed_tasks.as_ref() {
+            None => return Err("--tasks needs the task reader, which this front did not bind".into()),
+            Some(reader) => match reader(std::slice::from_ref(&id)).into_iter().next() {
+                Some(Ok(row)) => task_seeds.push(row),
+                Some(Err(why)) => return Err(format!("--tasks {id}: {why}")),
+                None => return Err(format!("--tasks {id}: the task reader answered nothing")),
+            },
+        }
+    }
+    Ok((seeds, task_seeds))
+}
+
+fn normalize_row_id(token: &str) -> Option<String> {
+    let t = token.trim();
+    ((8..=40).contains(&t.len()) && t.bytes().all(|b| b.is_ascii_hexdigit())).then(|| t.to_ascii_lowercase())
+}
+
+fn append_seeds(transcript: Option<&str>, sid: &str, seeds: Vec<SeedRow>, task_seeds: Vec<SeedTask>, repo: Option<&str>, now: f64) -> Result<(Vec<Value>, Vec<Value>), String> {
+    let (seed_rows, seed_tasks) = seed_texts(&seeds, &task_seeds);
+    let texts: Vec<String> = seeds
+        .iter()
+        .map(|s| s.text.clone())
+        .chain(task_seeds.iter().map(|s| s.text.clone()))
+        .collect();
+    if texts.is_empty() {
+        return Ok((Vec::new(), Vec::new()));
+    }
+    let Some(path) = transcript.map(Path::new) else { return Ok((seed_rows, seed_tasks)) };
+    let scwd = repo.map(|r| std::fs::canonicalize(r).map_or_else(|_| r.to_owned(), |p| p.display().to_string()))
+        .unwrap_or_else(|| std::env::current_dir().map_or_else(|_| ".".to_owned(), |p| p.display().to_string()));
+    // The transcript reads through the no-follow door, never a raw `read_to_string` (fail-open-reads): a final link in
+    // its name is refused rather than followed, as carry.rs reads every transcript it folds.
+    let bytes = fleetd_infra::fs::read_regular(path).map_err(|e| format!("the transcript {} did not read: {e}", path.display()))?;
+    let lines = String::from_utf8(bytes).map_err(|e| format!("the transcript {} is not valid utf-8: {e}", path.display()))?;
+    let last_uuid = lines
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+        .rev()
+        .find_map(|d| d.get("uuid").and_then(Value::as_str).map(str::to_owned));
+    let seed_text = texts.join("\n\n");
+    let payload = json!({"type": "user", "uuid": crate::fold::uuid4(), "parentUuid": last_uuid,
+        "sessionId": sid, "cwd": scwd, "timestamp": epoch_ts(now), "origin": {"kind": "human"},
+        "message": {"role": "user", "content": seed_text}});
+    let mut out = lines.trim_end().to_owned();
+    if !out.is_empty() {
+        out.push('\n');
+    }
+    out.push_str(&serde_json::to_string(&payload).map_err(|e| format!("the seed record did not encode: {e}"))?);
+    out.push('\n');
+    std::fs::write(path, out.as_bytes()).map_err(|e| format!("the seed record did not reach {}: {e}", path.display()))?;
+    Ok((seed_rows, seed_tasks))
+}
+
+/// The seed texts' token estimate, four bytes to a token (the same estimate [`build_topic_session`] takes when cv
+/// names none), so the appended seeds cannot leave the row claiming fewer tokens than it holds.
+fn seed_tokens(seeds: &[SeedRow], task_seeds: &[SeedTask]) -> i64 {
+    let bytes: usize = seeds.iter().map(|s| s.text.len()).sum::<usize>() + task_seeds.iter().map(|s| s.text.len()).sum::<usize>();
+    (bytes / 4) as i64
+}
+
 fn ask_record_path(global: &Path, ask_id: &str) -> Option<PathBuf> {
     let ok = (4..=64).contains(&ask_id.len()) && ask_id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-');
     ok.then(|| global.join(".state").join("experts").join("asks").join(format!("{ask_id}.json")))
@@ -1152,7 +1363,11 @@ fn ask_open(ctx: &Ctx<'_>, k: &Knobs, sub: &str, rest: &[String]) -> CliAnswer {
             clip(text(&row, "built_at_commit").unwrap_or(""), 12), clip(plan["head"].as_str().unwrap_or(""), 12), s_of(&plan["diff"], "stat"));
     }
     let chars = prompt.chars().count();
-    let mut payload = json!({"topic": topic, "sid": sid, "mode": mode, "reason": reason, "prompt_chars": chars, "diff_lines": diff_lines});
+    let mut payload = json!({
+        "topic": topic, "sid": sid, "mode": mode, "reason": reason,
+        "prompt_chars": chars, "diff_lines": diff_lines,
+        "model": k.ask_model, "timeout_s": k.ask_timeout_s,
+    });
     if bg {
         payload["host"] = json!("claude-bg");
     }
@@ -1176,22 +1391,16 @@ pub fn writes(args: &[String]) -> bool {
     }
 }
 
-// ---------------------------------------------------------------------------------------------------------------------
-// `fleet session experts` (gen 1's registry, gen3 fleetd/sessions/experts.py + sessions/verbs.py)
-// ---------------------------------------------------------------------------------------------------------------------
 
-/// Whether `fleet session experts <args>` writes: any of gen 1's write flags.
 pub fn session_writes(args: &[String]) -> bool {
     args.iter().any(|w| SESSION_WRITES.contains(&w.as_str()))
 }
 
-/// gen 1's spelling (gen3 `_value`): the word after `flag`, or None (absent, or the flag is last).
 fn value_of<'a>(args: &'a [String], flag: &str) -> Option<&'a str> {
     let at = args.iter().position(|w| w == flag)?;
     args.get(at + 1).map(String::as_str)
 }
 
-/// gen3 `_one`: the one registry sid `prefix` names.
 fn one(table: &Table, prefix: &str, what: &str) -> Result<String, String> {
     let hits: Vec<&String> = table.keys().filter(|sid| sid.starts_with(prefix)).collect();
     match hits.as_slice() {
@@ -1201,8 +1410,6 @@ fn one(table: &Table, prefix: &str, what: &str) -> Result<String, String> {
     }
 }
 
-/// gen3 `catalog.resolve` for a Claude session: an exact id, else exactly one prefix of six characters or more, in cv's
-/// catalog; a session of another harness is refused (gen 1's `_resolve_sid`).
 pub fn resolve_claude(k: &Knobs, prefix: &str) -> Result<String, String> {
     let sid = prefix.trim();
     if sid.chars().count() < 6 {
@@ -1231,7 +1438,6 @@ pub fn resolve_claude(k: &Knobs, prefix: &str) -> Result<String, String> {
 /// The resolver `--register` and `--retire --to` name a session with: cv's catalog in the resident, a double in a test.
 pub type Resolve<'a> = &'a dyn Fn(&Knobs, &str) -> Result<String, String>;
 
-/// `fleet session experts <args>`: the bare read, or one of gen 1's writes.
 pub fn serve_session(ctx: &Ctx<'_>, args: &[String], resolve: Resolve<'_>) -> CliAnswer {
     if args.iter().any(|w| HELP.contains(&w.as_str())) {
         return refused(2, SESSION_USAGE);
@@ -1250,21 +1456,18 @@ pub fn serve_session(ctx: &Ctx<'_>, args: &[String], resolve: Resolve<'_>) -> Cl
     }
 }
 
-/// gen3 `catalog.fresh`: an ISO stamp's age as `3d`, `5h` or `now`; `?` when it does not read.
 fn fresh(stamp: Option<&Value>, now: f64) -> String {
     let Some(at) = parse_iso(stamp) else { return "?".into() };
     let days = (now - at) / 86_400.0;
     if days < 0.04 { "now".into() } else if days < 1.0 { format!("{}h", (days * 24.0) as i64) } else { format!("{}d", days as i64) }
 }
 
-/// gen3 `catalog.registered`: the project registry names the project with a path.
 fn project_registered(global: &Path, name: &str) -> bool {
     let Ok(bytes) = fleetd_infra::fs::read_regular(&global.join("registry.json")) else { return false };
     let Ok(doc) = fleetd_infra::json::decode::<Value>(&bytes) else { return false };
     doc.get("projects").and_then(|p| p.get(name)).and_then(|r| r.get("path")).is_some_and(truthy)
 }
 
-/// gen3 `catalog.experts`'s fold: (seat, domain) or (no seat, sid) -> its freshest row.
 type Freshest<'a> = BTreeMap<(Option<String>, String), (&'a String, &'a Map<String, Value>)>;
 
 fn session_read(ctx: &Ctx<'_>, k: &Knobs) -> CliAnswer {
@@ -1272,7 +1475,6 @@ fn session_read(ctx: &Ctx<'_>, k: &Knobs) -> CliAnswer {
         Ok(t) => t,
         Err(why) => return CliAnswer::out(1, vec![format!("fleet session experts: UNKNOWN, not empty — the expert registry {} did not read ({why}). Re-read with `fleet session experts` once it is repaired; `fleet session experts --register` writes it.", registry_path(ctx.global).display())]),
     };
-    // gen3 `catalog.experts`: active rows, the freshest per seat and domain (a seatless row stands alone).
     let mut best: Freshest<'_> = BTreeMap::new();
     for (sid, row) in active(&table) {
         let key = match text(row, "seat") { Some(seat) => (Some(seat.to_owned()), text(row, "domain").unwrap_or("?").to_owned()), None => (None, sid.clone()) };
@@ -1344,7 +1546,6 @@ fn session_write(ctx: &Ctx<'_>, k: &Knobs, args: &[String], resolve: Resolve<'_>
             for (key, value) in [("domain", json!(domain)), ("registered", json!(now)), ("last_refreshed", json!(now)), ("note", json!(note.unwrap_or(""))), ("harness", json!("claude"))] {
                 row.insert(key.into(), value);
             }
-            // The face planted by the first build stands (owner 11-22): a re-register keeps it unless --face names one.
             if let Some(planted) = face.clone().or(held) {
                 row.insert("face".into(), json!(planted));
             }
@@ -1421,8 +1622,6 @@ fn finite(v: Option<&Value>) -> Option<f64> {
     v.filter(|v| !v.is_boolean()).and_then(Value::as_f64).filter(|f| f.is_finite())
 }
 
-/// gen3 `drift_apply`: the post-land drift count on the registry's side of the seam, idempotent per head through each
-/// expert's applied-head marker; a scope that names no project applies nothing.
 fn drift_apply(global: &Path, wait: f64, row: &Value) -> Result<CliAnswer, Fault> {
     let Some(scope) = row.get("drift_scope").and_then(Value::as_object).filter(|s| s.get("project").is_some_and(truthy)) else {
         return Ok(CliAnswer::out(0, Vec::new()));
@@ -1493,12 +1692,54 @@ mod tests {
 
     /// The verbs' context over `global`: the settings the duty reads (file, else the shipped catalog), `cv` as the cv program.
     fn ctx(global: &Path, cv: Option<&Path>, now: f64) -> Ctx<'static> {
+        ctx_over(global, global, cv, now, None, None)
+    }
+
+    /// The same context with a state root (where seat records live) and the front-bound seed readers, for a build that
+    /// names a target seat or seeds. Every reader is `Option` because the front binds them at composition, and a tooth
+    /// that does not plant them sees the refusal the unbound seam gives.
+    fn ctx_over(global: &Path, state_root: &Path, cv: Option<&Path>, now: f64, rows: Option<SeedRowReader>, tasks: Option<SeedTaskReader>) -> Ctx<'static> {
         let global: &'static Path = Box::leak(global.to_path_buf().into_boxed_path());
+        let state_root: &'static Path = Box::leak(state_root.to_path_buf().into_boxed_path());
+        // Each reader Arc is moved onto the heap; `Box::leak` hands back a `&'static mut Arc<..>`, and the field holds
+        // `Option<&Arc<dyn Fn>>`, so the deref through `&*` lands on the `&Arc` the Arc holds. The context outlives the
+        // call that built it. `None` stays `None`, never a leak of nothing.
+        let rows: Option<&'static SeedRowReader> = rows.map(|r| &*Box::leak(Box::new(r)));
+        let tasks: Option<&'static SeedTaskReader> = tasks.map(|t| &*Box::leak(Box::new(t)));
         let mut knobs = crate::duty::expert_knobs(global, global);
         if let (Ok(k), Some(cv)) = (knobs.as_mut(), cv) {
             k.cv_exe = cv.display().to_string();
         }
-        Ctx { global, knobs, cwd: None, now }
+        Ctx { global, knobs, cwd: None, now, state_root: Some(state_root), seed_rows: rows, seed_tasks: tasks }
+    }
+
+    fn rows_reader(rows: Vec<(&'static str, &'static str, &'static str, &'static str, &'static str)>) -> SeedRowReader {
+        Arc::new(move |ids: &[String]| {
+            ids.iter().map(|id| {
+                match rows.iter().find(|(rid, ..)| rid == id) {
+                    Some((rid, room, from, ts, text)) => Ok(SeedRow {
+                        value: json!({"id": rid, "room": room, "from": from, "ts": ts, "text": text}),
+                        text: (*text).to_owned(),
+                    }),
+                    None => Err(format!("no message matches id {id}")),
+                }
+            }).collect()
+        })
+    }
+
+    /// One task reader answering a fixed set of ids, for a seeded build's tooth.
+    fn tasks_reader(tasks: Vec<(&'static str, &'static str, &'static str)>) -> SeedTaskReader {
+        Arc::new(move |ids: &[String]| {
+            ids.iter().map(|id| {
+                match tasks.iter().find(|(tid, ..)| tid == id) {
+                    Some((tid, title, text)) => Ok(SeedTask {
+                        value: json!({"id": tid, "title": title}),
+                        text: (*text).to_owned(),
+                    }),
+                    None => Err(format!("task not found: {id}")),
+                }
+            }).collect()
+        })
     }
 
     /// A cv double: `pack --out DIR` writes an empty transcript under DIR and answers its id, path and tokens.
@@ -1537,14 +1778,14 @@ printf '{"session_id":"s-built","path":"%s/slug/s-built.jsonl","tokens":91234}\n
         assert!(rm.contains("invalid background id"), "{rm}");
     }
 
-    /// The owner's 12-08 P0: nothing registered experts in gen5. `fleet expert build` registers one in the file the
-    /// console's Experts page reads, and the library's reads find it.
     #[test]
     fn build_registers_an_expert_the_library_reads() {
         let global = scratch("build");
         let cv = fake_cv(&global);
         let c = ctx(&global, Some(&cv), 1_800_000_000.0);
-        let built = serve(&c, &words(&["build", "fleet seats", "--files", "rust/crates/fleetd-seats,docs/seats.md", "--seat", "seats-expert"]));
+        // No target seat named: the harness is the row's own claim (absent), so the default. `--seat` with no record
+        // under the state root refuses by name and writes nothing, which the tooth below proves.
+        let built = serve(&c, &words(&["build", "fleet seats", "--files", "rust/crates/fleetd-seats,docs/seats.md"]));
         assert_eq!(built.rc, 0, "{built:?}");
         assert_eq!(built.lines, vec!["fleet expert build: registered 'fleet seats' -> s-built (commit -, 2 files, 0 rows, 0 tasks)".to_owned()]);
         let t = table(&global);
@@ -1552,7 +1793,9 @@ printf '{"session_id":"s-built","path":"%s/slug/s-built.jsonl","tokens":91234}\n
         assert_eq!(row["domain"], "fleet seats");
         assert_eq!(row["topic"], "fleet seats");
         assert_eq!(row["state"], "archived");
-        assert_eq!(row["seat"], "seats-expert");
+        assert_eq!(row["harness"], DEFAULT_HARNESS, "no target seat named: the row claims the registry's default");
+        assert_eq!(row["seed_rows"], json!([]), "no seeds: the row carries an empty list, never an absent key");
+        assert_eq!(row["seed_tasks"], json!([]));
         assert_eq!(row["tokens"], 91234);
         assert_eq!(row["size_class"], "medium");
         assert_eq!(row["files"], json!(["rust/crates/fleetd-seats", "docs/seats.md"]));
@@ -1570,6 +1813,63 @@ printf '{"session_id":"s-built","path":"%s/slug/s-built.jsonl","tokens":91234}\n
         let doc: Value = serde_json::from_str(&found.lines.join("\n")).unwrap();
         assert_eq!(doc["matches"][0]["sid"], "s-built");
         assert_eq!(doc["matches"][0]["score"], 2);
+
+        let state_root = global.join("state");
+        std::fs::create_dir_all(state_root.join("seats")).unwrap();
+        let mut record = json!({"v": 2, "seat": "seats-expert", "harness": "agy"}).as_object().cloned().unwrap();
+        crate::record::put_map(&crate::record::Register::new(state_root.join("seats"), global.join("seats")).with_global_dir(global.clone()), "seats-expert", &mut record).unwrap();
+        let with_root = ctx_over(&global, &state_root, Some(&cv), 1_800_000_000.0, None, None);
+        let refused = serve(&with_root, &words(&["build", "no pack", "--seat", "seats-expert"]));
+        assert_eq!(refused.rc, 2, "{refused:?}");
+        assert!(refused.notes[0].contains("a harness fleet cannot pack an expert through"), "{refused:?}");
+        assert_eq!(table(&global).len(), 1, "the refusal wrote no row");
+
+        // A vendor seat whose fold port names a cv harness packs under that word, resolved from the record and not
+        // stamped as a literal.
+        let mut record = json!({"v": 2, "seat": "seats-devin", "harness": "vendor-cli", "cli": "devin"}).as_object().cloned().unwrap();
+        crate::record::put_map(&crate::record::Register::new(state_root.join("seats"), global.join("seats")).with_global_dir(global.clone()), "seats-devin", &mut record).unwrap();
+        let devin = serve(&with_root, &words(&["build", "devin seats", "--seat", "seats-devin"]));
+        assert_eq!(devin.rc, 0, "{devin:?}");
+        // The double answers one sid for every pack, so this leg overwrites the row the first build wrote; the
+        // assertion is that the row now claims the harness the target seat's record resolved, not the default.
+        assert_eq!(table(&global)["s-built"]["harness"], "devin");
+        let _ = std::fs::remove_dir_all(global.parent().unwrap());
+    }
+
+    #[test]
+    fn seeds_feed_the_pack_and_the_row_stamps_what_was_seeded() {
+        let global = scratch("seeds");
+        let cv = fake_cv(&global);
+        let rows = rows_reader(vec![("aabbccddee", "room-a", "lead", "2027-01-15T07:00:00Z", "the first row")]);
+        let tasks = tasks_reader(vec![("task/23144", "Folded roles", "the first task")]);
+        let c = ctx_over(&global, &global, Some(&cv), 1_800_000_000.0, Some(rows), Some(tasks));
+        let built = serve(&c, &words(&["build", "seeded", "--rows", "aabbccddee", "--tasks", "task/23144"]));
+        assert_eq!(built.rc, 0, "{built:?}");
+        assert!(built.lines[0].contains("1 rows, 1 tasks"), "{built:?}");
+        let t = table(&global);
+        let row = t["s-built"].as_object().unwrap();
+        assert_eq!(row["seed_rows"], json!([{"id": "aabbccddee", "room": "room-a", "from": "lead", "ts": "2027-01-15T07:00:00Z", "text": "the first row"}]));
+        assert_eq!(row["seed_tasks"], json!([{"id": "task/23144", "title": "Folded roles", "text": "the first task"}]));
+        // The seed texts are appended to the transcript cv wrote, as one user record keyed to the last record's uuid.
+        let transcript = std::fs::read_to_string(row["transcript"].as_str().unwrap()).unwrap();
+        let last: Value = serde_json::from_str(transcript.lines().last().unwrap()).unwrap();
+        assert_eq!(last["type"], "user");
+        assert_eq!(last["sessionId"], "s-built");
+        assert_eq!(last["message"]["content"], "the first row\n\nthe first task");
+        // The seeds are part of the digest: a row whose seeds change is not the digest of the one before.
+        assert_eq!(row["sources_digest"].as_str().unwrap().len(), 16);
+
+        // A dry run names the harness and the ids without packing or writing.
+        let dry = serve(&c, &words(&["build", "dry", "--rows", "aabbccddee", "--dry-run"]));
+        assert_eq!(dry.rc, 0, "{dry:?}");
+        assert!(dry.lines[0].contains("--harness claude"), "{dry:?}");
+        assert!(dry.lines[0].contains("(1 rows, 0 tasks)"), "{dry:?}");
+        assert_eq!(table(&global).len(), 1, "a dry run wrote nothing");
+
+        // A token the front's reader cannot locate stops the build with nothing written.
+        let missing = serve(&c, &words(&["build", "missing", "--rows", "ffffffff"]));
+        assert_eq!(missing.rc, 1, "{missing:?}");
+        assert_eq!(table(&global).len(), 1, "a refusal wrote nothing");
         let _ = std::fs::remove_dir_all(global.parent().unwrap());
     }
 
@@ -1604,11 +1904,31 @@ printf '{"session_id":"s-built","path":"%s/slug/s-built.jsonl","tokens":91234}\n
         std::fs::write(registry_path(&global), r#"{"s1":{"domain":"land","topic":"land","state":"archived"}}"#).unwrap();
         let before = std::fs::read(registry_path(&global)).unwrap();
         let c = ctx(&global, None, 1_800_000_000.0);
-        for w in [&["ask", "land", "why?"][..], &["build", "x", "--session", "abc"][..], &["build", "x", "--rows", "deadbeef"][..], &["open", "land", "--at", "abc"][..]] {
+        for w in [&["ask", "land", "why?"][..], &["open", "land", "--at", "abc"][..]] {
             let a = serve(&c, &words(w));
             assert_eq!(a.rc, 2, "{w:?}: {a:?}");
             assert!(a.notes[0].contains("not supported in fleet 0.1 yet"), "{w:?}: {a:?}");
         }
+        // `--session` is a read this verb does not run yet, and refuses by name rather than folding one.
+        let session = serve(&c, &words(&["build", "x", "--session", "abc"]));
+        assert_eq!(session.rc, 2, "{session:?}");
+        assert!(session.notes[0].contains("does not run that read yet"), "{session:?}");
+        // `--rows`/`--tasks` fail closed on a reader the front did not bind, each naming what is missing, and neither
+        // writes a row.
+        let no_rows = serve(&c, &words(&["build", "x", "--rows", "deadbeef"]));
+        assert_eq!(no_rows.rc, 1, "{no_rows:?}");
+        assert!(no_rows.notes[0].contains("needs the chat row reader"), "{no_rows:?}");
+        let no_tasks = serve(&c, &words(&["build", "x", "--tasks", "task/1"]));
+        assert_eq!(no_tasks.rc, 1, "{no_tasks:?}");
+        assert!(no_tasks.notes[0].contains("needs the task reader"), "{no_tasks:?}");
+        // A token that names no row is refused before any reader is consulted.
+        let bad_row = serve(&c, &words(&["build", "x", "--rows", "nope"]));
+        assert_eq!(bad_row.rc, 1, "{bad_row:?}");
+        assert!(bad_row.notes[0].contains("not a valid 8-40 hex chat row id"), "{bad_row:?}");
+        let bad_task = serve(&c, &words(&["build", "x", "--tasks", "!!"]));
+        assert_eq!(bad_task.rc, 1, "{bad_task:?}");
+        assert!(bad_task.notes[0].contains("not a valid task id"), "{bad_task:?}");
+        assert_eq!(std::fs::read(registry_path(&global)).unwrap(), before, "a seed refusal wrote nothing");
         let plan = serve(&c, &words(&["ask", "land", "why?", "--dry-run"]));
         assert_eq!(plan.lines, vec!["fleet expert ask (dry-run) 'land' -> s1 [resume: no built_at_commit stamp; resuming archived session] prompt=4 chars".to_owned()]);
         assert_eq!(std::fs::read(registry_path(&global)).unwrap(), before);
@@ -1642,7 +1962,6 @@ printf '{"session_id":"s-built","path":"%s/slug/s-built.jsonl","tokens":91234}\n
         let t = table(&global);
         assert_eq!(t["abcdef-0000-full"]["successor"], "fedcba-0000-full");
         assert_eq!(t["fedcba-0000-full"]["domain"], "fleet");
-        // A held lock: nothing written, gen 1's busy answer.
         let _held = LockGuard::try_exclusive(&global.join(format!("{FILE}.lock"))).unwrap();
         let mut busy_ctx = ctx(&global, None, 1_800_000_000.0);
         busy_ctx.knobs.as_mut().unwrap().expiry.lock_wait_s = 0.0;
@@ -1739,8 +2058,10 @@ printf '{"session_id":"s-opt","path":"%s/slug/s-opt.jsonl","tokens":10}\n' "$out
             face_max_chars: 48,
             sessions_all: 50,
             cv_tmpdir: None,
+            ask_model: "claude-opus-5-5".into(),
+            ask_timeout_s: 180.0,
         };
-        let (sid, _, _) = build_topic_session(&knobs, "--evil-flag", None, &out_dir, 4).unwrap();
+        let (sid, _, _) = build_topic_session(&knobs, "--evil-flag", None, &out_dir, 4, DEFAULT_HARNESS).unwrap();
         assert_eq!(sid, "s-opt");
         let argv = std::fs::read_to_string(out_dir.join("argv.txt")).unwrap();
         let args: Vec<&str> = argv.lines().collect();
@@ -1768,12 +2089,36 @@ printf '{"session_id":"s-opt","path":"%s/slug/s-opt.jsonl","tokens":10}\n' "$out
                     "sessions.expert_stale_d" => json!(7),
                     "face.max_chars" => json!(48),
                     "console.sessions_all" => json!(50),
+                    "experts.ask_model" => json!("claude-opus-5-5"),
+                    "experts.ask_timeout_s" => json!(180),
                     other => return Err(format!("unexpected key {other}")),
                 })
             }
         };
         assert!(Knobs::read(&get_with("sessions.cv_timeout_s", "NaN")).is_err());
         assert!(Knobs::read(&get_with("handoff.experts_lock_wait_s", "inf")).is_err());
+        assert!(Knobs::read(&get_with("experts.ask_timeout_s", "0")).is_err());
+        let base = get_with("", "");
+        let custom = Knobs::read(&|key: &str| match key {
+            "experts.ask_model" => Ok(json!("claude-sonnet-4-6")),
+            "experts.ask_timeout_s" => Ok(json!(95)),
+            other => base(other),
+        })
+        .expect("read custom ask knobs");
+        assert_eq!(custom.ask_model, "claude-sonnet-4-6");
+        assert_eq!(custom.ask_timeout_s, 95.0);
+        let dry_global = scratch_dir("ask-knobs-json");
+        let reg = registry_path(&dry_global);
+        std::fs::create_dir_all(reg.parent().unwrap()).unwrap();
+        std::fs::write(&reg, r#"{"s1":{"domain":"land","topic":"land","state":"archived"}}"#).unwrap();
+        let dry_ctx = Ctx { global: &dry_global, cwd: None, now: 1_800_000_000.0, knobs: Ok(custom), state_root: None, seed_rows: None, seed_tasks: None };
+        let dry_args: Vec<String> = ["ask", "land", "why?", "--dry-run", "--json"].into_iter().map(str::to_owned).collect();
+        let dry_json = serve(&dry_ctx, &dry_args);
+        assert_eq!(dry_json.rc, 0, "{dry_json:?}");
+        let dry_doc: Value = serde_json::from_str(&dry_json.lines.join("\n")).unwrap();
+        assert_eq!(dry_doc["model"], json!("claude-sonnet-4-6"));
+        assert_eq!(dry_doc["timeout_s"], json!(95.0));
+        let _ = std::fs::remove_dir_all(&dry_global);
 
         let root = scratch_dir("lock");
         assert!(lock(&root, 1e30).is_ok());

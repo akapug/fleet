@@ -1,10 +1,3 @@
-//! Duty 11's `fleet map` duty: the resident word index (`map_index::MapIndex`) behind the `cli.run`
-//! verb `map`, answering gen3 `fleetd/seats/ops.py map_verb` -> `fleetd/agentmap.py serve` natively.
-//!
-//! Gen4 composed this inside fleetd-bin's `cli_map.rs` ARM on a Rust-alone front; gen5's composition
-//! is `fleetd_front::duties_at`, so the duty owns the index's lifetime: constructed with the estate's
-//! roots, it starts `map-warm` at once and reports `warm` once the first refresh has landed. `fleet
-//! map` is read-only, so its `cli.run` classifier answers `false` for every request.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -31,9 +24,6 @@ impl MapDuty {
         release_root: Option<PathBuf>,
         tasks: Option<Arc<dyn MapTasks>>,
     ) -> Self {
-        // No build at composition: a restart over unchanged stores reads its own records and nothing more (fleetd-front
-        // lifecycle a_restart_over_unchanged_stores_reads_a_bounded_number_of_bytes), so the first build is the first
-        // `fleet map`'s (MapIndex::current waits on it), never the start's. gen3 __main__.py:178 warmed it at start.
         let index = Arc::new(MapIndex::new(
             global.to_path_buf(),
             Some(chat_dir.to_path_buf()),
@@ -46,9 +36,6 @@ impl MapDuty {
 }
 
 impl Duty for MapDuty {
-    /// Duty 1's verb: the generated ledger (rows.jsonl `invocation:routes:fleet map`, 01-front-router) gives `fleet map`
-    /// to the front, as gen3's front served it (fleetd/seats/ops.py map_verb); the index it answers from lives in this
-    /// crate. Duty 1 already composes several objects (the front's own duty, precompute).
     fn number(&self) -> u8 {
         1
     }

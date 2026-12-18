@@ -1,12 +1,3 @@
-//! `fleet chat meld rapid` (gen3 parts/rapid.py): a rapid meld inside a meld room, one short line per call, and a wait on fleetd
-//! (`chat.rapid_wait`) until the next line from another party arrives, the meld ends, or the hold passes. A rapid row is an
-//! ordinary row in its room sealed by its `rapid` field, which rings no seat (deliverable.rs): the parties read it through the
-//! wait. It ends when every speaking party's last row is an AGREED on the standing proposal (two parties at least), at any
-//! party's SPLIT, when nobody joined inside the join window, when everyone went quiet past the idle bound, or at its time bound.
-//!
-//! Each rapid meld's one end record (`<global>/.state/rapid-melds.jsonl` and the ambient `rapid-end` fact row) is the meeting timer's
-//! to write (stallwake.py `look` over rapid.py `close`); this resident runs no meeting timer yet, so no end record is written, and
-//! the parties read the end from the rows (`fold`) as gen3's do before the timer has looked.
 
 use super::*;
 use crate::needs_act::Law;
@@ -507,14 +498,36 @@ pub fn take(store: &ChatStore, room: &str, party: &str, now: f64) -> R<Took> {
     let path = cursor_path(store, room, party);
     let from = start(&rows, read_json(&path).as_ref(), &st);
     let opening = parse(&rows[st.open_i]).map(|(_, _, b)| b).unwrap_or_default();
-    let mut lines: Vec<String> = std::iter::once((st.open_i, st.opener.clone(), Kind::Open, opening))
+    let taken: Vec<(usize, String, Kind, String)> = std::iter::once((st.open_i, st.opener.clone(), Kind::Open, opening))
         .chain(st.rows.iter().cloned())
         .filter(|(i, p, _, _)| *i >= from && p != party)
-        .map(|(i, p, kind, body)| show(&rows[i], &p, kind, &body))
+        .collect();
+    let mut lines: Vec<String> = taken
+        .iter()
+        .map(|(i, p, kind, body)| show(&rows[*i], p, *kind, body))
+        .collect();
+    let delivered_ids: Vec<String> = taken
+        .iter()
+        .map(|(i, _, _, _)| {
+            rows[*i]
+                .get("id")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .unwrap_or_else(|| crate::delivery::row_key(&rows[*i]))
+        })
         .collect();
     if let Some(last) = rows.last() {
         let cur = json!({"room": room, "party": party, "rapid": st.id, "after": last.get("id"), "at": row_at(last)});
         let _ = crate::store::atomic_write(&path, cur.to_string().as_bytes());
+    }
+    if !delivered_ids.is_empty() {
+        let seat = seat_of(party);
+        let roster_rows = crate::roster::load_roster_shared(store);
+        let sess = crate::roster::seat_row(seat, &roster_rows)
+            .and_then(|r| r.get("session").and_then(Value::as_str))
+            .filter(|s| !s.is_empty());
+        crate::delivery::record_deliveries(store, room, seat, sess, &delivered_ids, "rapid_wait");
     }
     let over = st.outcome.is_some();
     let mut wake_at = (st.until as f64).min(st.last_at + st.idle as f64);
@@ -538,7 +551,8 @@ pub fn interrupts(store: &ChatStore, law: &Law<'_>, seat: &str, label: Option<&s
         for row in &got.rows[got.rows.len().saturating_sub(INTERRUPT_ROWS)..] {
             let from = rows_text(row, "from");
             if row_at(row) <= since || from.to_lowercase() == seat.to_lowercase() || parse(row).is_some() { continue; }
-            let person = law.owner_rail(row) || law.owners.contains(&from.to_lowercase());
+            let person = law.owner_message(row)
+                || (row.get("foreign").is_none_or(Value::is_null) && law.owners.contains(&from.to_lowercase()));
             let reaches = |ambient: bool, beacon: bool| crate::deliverable::deliverable(law.settings, row, seat, room, &sc, ambient, beacon);
             let hit = (person && person_rings && reaches(true, false))
                 || match label {
@@ -644,8 +658,6 @@ pub fn close(store: &ChatStore, room: &str, st: &Rapid, plane: &WakePlane) -> Re
     let path = records_path(store);
     let _lock = store.named_lock("rapid-records.lock").map_err(|e| e.to_string())?;
     let mut held = false;
-    // gen3 rapid.close catches (OSError, ValueError) and treats the records file as not held; read_regular is the
-    // no-follow regular-file door, so a swapped link or non-regular file reads as absent here too, never a hang.
     if let Ok(bytes) = fleetd_infra::fs::read_regular(&path) {
         held = String::from_utf8_lossy(&bytes)
             .lines()
@@ -700,9 +712,7 @@ pub fn close(store: &ChatStore, room: &str, st: &Rapid, plane: &WakePlane) -> Re
     Ok(rec)
 }
 
-/// `look`: the meeting timer's call for a room written or due (stallwake.Watch): close a rapid meld past its end that
-/// nobody closed. -> when to look again (its time bound) or None. A room that does not read is None, as gen3's
-/// `post.Refused` catch; a record write that fails is the caller's error, as gen3's raise.
+/// `look`: the meeting timer's call for a room written or due (stallwake.Watch): close a rapid meld past its end that nobody closed.
 pub fn look(store: &ChatStore, room: &str, now: f64, plane: &WakePlane) -> Result<Option<f64>, String> {
     let Ok(rows) = rows_or_refuse(store, room) else { return Ok(None) };
     let Ok(member) = members(store, room, &rows) else { return Ok(None) };
@@ -723,7 +733,6 @@ pub fn is_room(room: &str) -> bool {
 
 // ------------------------------------------------------------------------------------------------- `fleet q rapid-melds`
 
-/// Did a party post a normal meld row in the room after the rapid meld ended? (`who +Ns`, `"unreadable"`, or `None`).
 fn followed(store: &ChatStore, rec: &Map<String, Value>) -> Option<String> {
     let room = rec.get("room").and_then(Value::as_str).unwrap_or("");
     let Ok(rows) = rows_or_refuse(store, room) else {
@@ -762,9 +771,6 @@ fn format_seconds(val: Option<&Value>) -> String {
     }
 }
 
-/// `fleet q rapid-melds [--last N] [--json]` (gen3 `fleetd/chatread/parts/rapid.py` `lines`):
-/// each rapid meld's end record from `<global>/.state/rapid-melds.jsonl`, newest first,
-/// annotated with whether a normal meld chunk followed in its room.
 pub fn lines(store: &ChatStore, args: &[String]) -> Vec<String> {
     let want_json = args.iter().any(|a| a == "--json");
     let mut last: usize = 20;
@@ -776,7 +782,6 @@ pub fn lines(store: &ChatStore, args: &[String]) -> Vec<String> {
         last = n.max(1) as usize;
     }
     let path = records_path(store);
-    // fail-open-allow: gen3 rapid.lines catches (OSError, ValueError) and returns the empty notice.
     let mut recs: Vec<Map<String, Value>> = match fleetd_infra::fs::read_regular(&path) {
         Ok(bytes) => {
             let text = String::from_utf8_lossy(&bytes);
@@ -973,7 +978,6 @@ mod tests {
         )
         .unwrap();
 
-        // Plain output: newest first (2222bbbb then 1111aaaa), 80-char question cap, null seconds -> "-", chunk after matched.
         let plain = lines(&store, &[]);
         assert_eq!(plain.len(), 3, "{plain:?}");
         assert_eq!(

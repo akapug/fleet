@@ -1,11 +1,3 @@
-//! The job registry: every scheduled job gen3 runs, one registration per row of this duty's ledger (`ledger/duty5.jsonl`,
-//! class `timer`), compiled in so the clock and the ledger cannot disagree. Each row names the duty that owns its body
-//! (`producer_duty`). A body is mounted by its owner (`Bones::mount`); one not mounted yet answers `not_implemented`
-//! naming that duty whenever it is asked to run, and `fleet jobs` lists it as such: never a silent skip. A row the owner
-//! dropped (status `drop`) stays registered, so the clock still names the job gen3 ran, and answers `dropped` with its
-//! divergence and the owner's words; it takes no body. A mapped job whose divergence names a job service is served there.
-//! A row gen3 itself retired (status `delete`, the ledger's retired status) is no job: it is not registered, so the clock
-//! neither lists it nor answers "not built" for it (`timer:kernel:tick:pressure-stall`, gen3 c51563298d).
 
 use crate::clock::Outcome;
 use serde::Deserialize;
@@ -15,9 +7,6 @@ use std::collections::BTreeMap;
 /// The ledger rows, as committed.
 pub const LEDGER: &str = include_str!("../../../../ledger/duty5.jsonl");
 
-/// One scheduled job gen3 runs (`kind`: systemd-timer, kernel-tick, kernel-subscription, ...; `clock`: `look` for the
-/// look clock else the one clock; `status`: `drop` or `mapped`; `divergence`: ledger/divergences.jsonl id; `owner_ack`:
-/// verbatim DECISIONS words).
 #[derive(Clone, Debug, Deserialize)]
 pub struct Registration {
     pub id: String, pub kind: String,
@@ -26,7 +15,7 @@ pub struct Registration {
     #[serde(default)] pub schedule_setting: Option<String>,
     #[serde(default)] pub schedule_default: Option<String>,
     #[serde(default)] pub interval_setting: Option<String>,
-    #[serde(default)] pub gen3_source: Option<String>,
+    #[serde(default)] pub prior_source: Option<String>,
     #[serde(default)] pub clock: Option<String>,
     #[serde(default)] pub status: Option<String>,
     #[serde(default)] pub divergence: Option<String>,
@@ -120,19 +109,19 @@ mod tests {
         let regs = registrations().unwrap();
         assert_eq!(
             regs.len(),
-            208,
-            "docs/duty5-bones.md: the clock's 208 scheduled jobs (pressure-stall retired with gen3 c51563298d; main-steps added by task/13713; the seat-harness stale-binary tick added by the 12-12 seat-stale-binary-1212 lane; desktop-wake probe added for gate 1; the owner-push-retry pass added by the 12-14 duty-8 reach lane)"
+            210,
+            "docs/duty5-bones.md: the clock's 210 scheduled jobs (the row-first-commit tick and its three remedies added by task/24091; pressure-stall retired with prior c51563298d; lane-slots and lane-slot-empty retired by task/24035; main-steps added by task/23713; the seat-harness stale-binary tick added by the 12-12 seat-stale-binary-1212 lane; desktop-wake probe added for gate 1; the owner-push-retry pass added by the 12-14 duty-8 reach lane)"
         );
-        assert!(!regs.iter().any(|r| r.id == "timer:kernel:tick:pressure-stall"), "a gen3-retired row is no job");
+        assert!(!regs.iter().any(|r| r.id == "timer:kernel:tick:pressure-stall"), "a prior-retired row is no job");
         let mut ids: Vec<&str> = regs.iter().map(|r| r.id.as_str()).collect();
         ids.sort();
         ids.dedup();
-        assert_eq!(ids.len(), 208, "one registration per job");
+        assert_eq!(ids.len(), 210, "one registration per job");
         assert!(ids.contains(&"timer:kernel:tick:stalled-lanes"));
         assert!(ids.contains(&"timer:kernel:tick:desktop-wake"));
         assert_eq!(regs.iter().filter(|r| r.is_unit_timer()).count(), 25);
         let owned = regs.iter().filter(|r| r.duty().is_some()).count();
-        assert_eq!(owned, 208, "each body names its duty");
+        assert_eq!(owned, 210, "each body names its duty");
         let others = regs
             .iter()
             .filter(|r| r.duty().is_some_and(|d| d != 5))
@@ -158,6 +147,17 @@ mod tests {
             assert!(
                 reg.looks(),
                 "{id} runs blocking subprocess/network probes and must declare \"clock\": \"look\" so it cannot stall bones-clock"
+            );
+        }
+    }
+
+    #[test]
+    fn retired_lane_slots_jobs_are_not_registered() {
+        let regs = registrations().unwrap();
+        for id in ["timer:kernel:tick:lane-slots", "timer:kernel:sub:lane-slot-empty"] {
+            assert!(
+                !regs.iter().any(|r| r.id == id),
+                "retired hollow job {id} must not be registered in ledger/duty5.jsonl"
             );
         }
     }

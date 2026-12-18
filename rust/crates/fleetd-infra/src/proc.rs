@@ -1,14 +1,22 @@
-//! This process's own threads, read from procfs: a thread's id, its CPU time and the bytes it has read. Each answers
-//! None where procfs does not say (off Linux, a kernel without schedstats): a cost the reader cannot take is UNKNOWN,
-//! never zero.
+//! Process and thread inspection and lifecycle primitives: procfs/pidfd on Linux, `libproc`/POSIX on macOS.
+//! Each optional reader answers `None` where the OS does not expose the counter (e.g. a kernel without schedstats,
+//! or per-thread `rchar` on macOS): a cost the reader cannot take is UNKNOWN, never zero.
 
 use std::collections::{HashSet, VecDeque};
 use std::io;
+#[cfg(target_os = "macos")]
+use std::mem::{size_of, zeroed};
+#[cfg(target_os = "linux")]
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::path::Path;
 use std::process::{Child, Command};
 use std::ptr;
 use std::time::Duration;
+
+/// XNU `<sys/proc_info.h>` flavor: `struct proc_threadinfo` keyed by the 64-bit unique thread ID
+/// returned by `pthread_threadid_np(3)`.
+#[cfg(target_os = "macos")]
+const PROC_PIDTHREADID64INFO: libc::c_int = 15;
 
 /// Live process and extra-thread counts of a process tree rooted at one PID, read from `/proc`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -28,12 +36,13 @@ impl ProcessTreeBirths {
     }
 }
 
-/// Measure live processes and extra OS threads in the process tree rooted at `root_pid`, reading `proc_root` (`/proc`;
-/// a test names a tree of its own). Walks that process's own `task/*/children` lists. It does not read every other
-/// process: a hook calls this on every PreToolUse, and a scan of the machine was the 84 ms against gen3's 10. It is I/O:
-/// a caller holds no lock another call waits on while it runs (`HooksDuty::handle_policy`).
-/// Fail-closed: returns `None` if `<proc_root>/<root_pid>/stat` cannot be read or parsed (never silently 0).
+/// Measure live processes and extra OS threads in the process tree rooted at `root_pid`, reading `proc_root` (`/proc`; a test names a tree of its own).
 pub fn process_tree_births_in(proc_root: &Path, root_pid: u32) -> Option<ProcessTreeBirths> {
+    #[cfg(target_os = "macos")]
+    if proc_root == Path::new("/proc") {
+        return process_tree_births_macos(root_pid);
+    }
+
     let mut stats_read = 0u64;
     let root_stat = read_stat(proc_root, root_pid, &mut stats_read)?;
     let (parsed_pid, _, root_threads) = parse_proc_stat_births(&root_stat)?;
@@ -108,7 +117,104 @@ fn parse_proc_stat_births(text: &str) -> Option<(u32, u32, u64)> {
     Some((pid, ppid, num_threads.max(1)))
 }
 
-/// The calling thread's kernel id (gettid), from the /proc/thread-self link.
+#[cfg(target_os = "macos")]
+#[allow(unsafe_code)]
+fn direct_children_macos(pid: u32) -> Vec<u32> {
+    let Ok(ppid) = libc::pid_t::try_from(pid) else {
+        return Vec::new();
+    };
+    if ppid <= 0 {
+        return Vec::new();
+    }
+    // SAFETY: proc_listchildpids(ppid, NULL, 0) queries the current child PID count without writing memory.
+    let cap = unsafe { libc::proc_listchildpids(ppid, ptr::null_mut(), 0) };
+    if cap <= 0 {
+        return Vec::new();
+    }
+    let mut cap_usize = (cap as usize).saturating_add(16);
+    for attempt in 0..4 {
+        let Some(byte_len) = cap_usize
+            .checked_mul(size_of::<libc::pid_t>())
+            .and_then(|n| libc::c_int::try_from(n).ok())
+        else {
+            break;
+        };
+        let mut buf: Vec<libc::pid_t> = vec![0; cap_usize];
+        // SAFETY: buf holds cap_usize writable pid_t elements, exactly byte_len bytes; proc_listchildpids
+        // returns the number of pid_t elements written (or <= 0 on error/empty).
+        let n = unsafe { libc::proc_listchildpids(ppid, buf.as_mut_ptr().cast(), byte_len) };
+        if n <= 0 {
+            return Vec::new();
+        }
+        let count = (n as usize).min(buf.len());
+        if count == buf.len() && attempt < 3 {
+            cap_usize = cap_usize.saturating_mul(2);
+            continue;
+        }
+        let mut kids: Vec<u32> = buf[..count]
+            .iter()
+            .filter_map(|&p| u32::try_from(p).ok().filter(|&p| p > 0))
+            .collect();
+        kids.sort_unstable();
+        kids.dedup();
+        return kids;
+    }
+    Vec::new()
+}
+
+#[cfg(target_os = "macos")]
+#[allow(unsafe_code)]
+fn read_macos_task_threads(pid: u32, stats_read: &mut u64) -> Option<u64> {
+    let raw_pid = libc::pid_t::try_from(pid).ok().filter(|&p| p > 0)?;
+    // SAFETY: proc_taskallinfo is plain C data and zero-initializable; proc_pidinfo writes into the live struct.
+    let mut info: libc::proc_taskallinfo = unsafe { zeroed() };
+    let expected = size_of::<libc::proc_taskallinfo>() as libc::c_int;
+    let rc = unsafe {
+        libc::proc_pidinfo(
+            raw_pid,
+            libc::PROC_PIDTASKALLINFO,
+            0,
+            (&mut info as *mut libc::proc_taskallinfo).cast(),
+            expected,
+        )
+    };
+    if rc != expected || info.pbsd.pbi_pid != pid {
+        return None;
+    }
+    *stats_read += 1;
+    Some(u64::try_from(info.ptinfo.pti_threadnum).unwrap_or(1).max(1))
+}
+
+#[cfg(target_os = "macos")]
+fn process_tree_births_macos(root_pid: u32) -> Option<ProcessTreeBirths> {
+    let mut stats_read = 0u64;
+    let root_threads = read_macos_task_threads(root_pid, &mut stats_read)?;
+
+    let mut seen = HashSet::new();
+    let mut queue = VecDeque::new();
+    seen.insert(root_pid);
+    queue.push_back((root_pid, root_threads));
+
+    let mut processes = 0u64;
+    let mut threads = 0u64;
+    while let Some((pid, num_threads)) = queue.pop_front() {
+        processes = processes.saturating_add(1);
+        threads = threads.saturating_add(num_threads.saturating_sub(1));
+        for kid in direct_children_macos(pid) {
+            if !seen.insert(kid) {
+                continue;
+            }
+            let Some(kid_threads) = read_macos_task_threads(kid, &mut stats_read) else {
+                continue;
+            };
+            queue.push_back((kid, kid_threads));
+        }
+    }
+    Some(ProcessTreeBirths { processes, threads, stats_read })
+}
+
+/// The calling thread's kernel id (gettid from `/proc/thread-self` on Linux; `pthread_threadid_np` on macOS).
+#[cfg(target_os = "linux")]
 pub fn thread_id() -> Option<u32> {
     std::fs::read_link("/proc/thread-self")
         .ok()?
@@ -118,12 +224,30 @@ pub fn thread_id() -> Option<u32> {
         .ok()
 }
 
-/// CPU time the calling thread has run (its schedstat's first field, nanoseconds on a CPU).
+/// The calling thread's kernel id (`pthread_threadid_np` on macOS; `None` if it fails or exceeds `u32`).
+#[cfg(target_os = "macos")]
+#[allow(unsafe_code)]
+pub fn thread_id() -> Option<u32> {
+    let mut tid: u64 = 0;
+    // SAFETY: pthread_self() returns the calling thread handle; tid is a live writable u64.
+    if unsafe { libc::pthread_threadid_np(libc::pthread_self(), &mut tid) } != 0 {
+        return None;
+    }
+    u32::try_from(tid).ok()
+}
+
+/// CPU time the calling thread has run (its schedstat's first field on Linux; `CLOCK_THREAD_CPUTIME_ID` on macOS).
+#[cfg(target_os = "linux")]
 pub fn thread_cpu() -> Option<Duration> {
     schedstat(Path::new("/proc/thread-self/schedstat"))
 }
 
+/// CPU time the calling thread has run (`CLOCK_THREAD_CPUTIME_ID`).
+#[cfg(target_os = "macos")]
+pub use crate::time::thread_cpu;
+
 /// CPU time thread `tid` of this process has run.
+#[cfg(target_os = "linux")]
 pub fn task_cpu(tid: u32) -> Option<Duration> {
     schedstat(
         &Path::new("/proc/self/task")
@@ -132,18 +256,51 @@ pub fn task_cpu(tid: u32) -> Option<Duration> {
     )
 }
 
+/// CPU time thread `tid` of this process has run (`PROC_PIDTHREADID64INFO`, nanoseconds in XNU).
+#[cfg(target_os = "macos")]
+#[allow(unsafe_code)]
+pub fn task_cpu(tid: u32) -> Option<Duration> {
+    // SAFETY: proc_threadinfo is plain C data and zero-initializable; proc_pidinfo writes into the live struct.
+    let mut info: libc::proc_threadinfo = unsafe { zeroed() };
+    let expected = size_of::<libc::proc_threadinfo>() as libc::c_int;
+    let rc = unsafe {
+        libc::proc_pidinfo(
+            libc::getpid(),
+            PROC_PIDTHREADID64INFO,
+            u64::from(tid),
+            (&mut info as *mut libc::proc_threadinfo).cast(),
+            expected,
+        )
+    };
+    if rc != expected {
+        return None;
+    }
+    Some(Duration::from_nanos(
+        info.pth_user_time.saturating_add(info.pth_system_time),
+    ))
+}
+
 /// Bytes the calling thread has read from files, pipes and sockets alike (its io record's rchar).
+#[cfg(target_os = "linux")]
 pub fn thread_read_bytes() -> Option<u64> {
     let text = std::fs::read_to_string("/proc/thread-self/io").ok()?;
-    text.lines()
-        .find_map(|l| l.strip_prefix("rchar:"))?
-        .trim()
-        .parse()
-        .ok()
+    io_counter(&text, "rchar:")
+}
+
+/// Bytes the calling thread has read: macOS exposes no per-thread rchar counter, so unknown is `None`, never 0.
+#[cfg(target_os = "macos")]
+pub fn thread_read_bytes() -> Option<u64> {
+    None
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn io_counter(text: &str, field: &str) -> Option<u64> {
+    text.lines().find_map(|l| l.strip_prefix(field))?.trim().parse().ok()
 }
 
 /// The pids of the processes this one started and has not reaped, from the kernel's own list
-/// (`/proc/self/task/<tid>/children`), sorted. Empty where procfs does not say (gen3 fleetd/stopbound.py `children`).
+/// (`/proc/self/task/<tid>/children` on Linux; `proc_listchildpids` on macOS), sorted.
+#[cfg(target_os = "linux")]
 pub fn children() -> Vec<u32> {
     let mut found = Vec::new();
     let Ok(tasks) = std::fs::read_dir("/proc/self/task") else {
@@ -162,10 +319,13 @@ pub fn children() -> Vec<u32> {
     found
 }
 
-/// SIGKILL every process this one started and has not reaped (`children`); the pids it signalled. A stop past its
-/// budget ends them before it exits: a child started during the stop never got the service manager's SIGTERM and would
-/// hold the unit's stop to TimeoutStopSec (gen3 fleetd/stopbound.py `StopWatch.over`, 12-05 16:14:16 PT: a cv and a git
-/// child SIGKILLed by systemd at 90 s).
+/// The pids of the processes this one started and has not reaped (`proc_listchildpids`), sorted.
+#[cfg(target_os = "macos")]
+pub fn children() -> Vec<u32> {
+    direct_children_macos(std::process::id())
+}
+
+/// SIGKILL every process this one started and has not reaped (`children`); the pids it signalled.
 pub fn end_children() -> Vec<u32> {
     end_children_except(&[])
 }
@@ -173,6 +333,7 @@ pub fn end_children() -> Vec<u32> {
 /// Parse `(pgrp, starttime)` from `/proc/<pid>/stat`: `Ok(None)` when the process is gone (no stat file, ESRCH) or
 /// a zombie (`Z`) or its line does not parse; `Err` when the stat exists but will not read (EACCES, EIO, a dangling
 /// link), which is UNKNOWN and must never read as a gone process.
+#[cfg(target_os = "linux")]
 fn process_stat_identity(pid: u32) -> io::Result<Option<(libc::pid_t, i64)>> {
     let raw = match std::fs::read(format!("/proc/{pid}/stat")) {
         Ok(raw) => raw,
@@ -182,6 +343,7 @@ fn process_stat_identity(pid: u32) -> io::Result<Option<(libc::pid_t, i64)>> {
     Ok(parse_stat_identity(&raw))
 }
 
+#[cfg(target_os = "linux")]
 fn parse_stat_identity(raw: &[u8]) -> Option<(libc::pid_t, i64)> {
     let end = raw.iter().rposition(|b| *b == b')')?;
     let mut fields = raw.get(end + 2..)?.split(|b| *b == b' ');
@@ -192,6 +354,64 @@ fn parse_stat_identity(raw: &[u8]) -> Option<(libc::pid_t, i64)> {
     let pgrp: libc::pid_t = std::str::from_utf8(fields.next()?).ok()?.parse().ok()?;
     let starttime: i64 = std::str::from_utf8(fields.nth(16)?).ok()?.parse().ok()?;
     Some((pgrp, starttime))
+}
+
+/// Pack XNU's `(pbi_start_tvsec, pbi_start_tvusec)` into one opaque microsecond identity token.
+#[cfg(any(target_os = "macos", test))]
+fn macos_start_usec(sec: u64, usec: u64) -> Option<i64> {
+    let total = sec.checked_mul(1_000_000)?.checked_add(usec)?;
+    i64::try_from(total).ok()
+}
+
+/// Read `(pgrp, starttime_usec)` from `PROC_PIDTBSDINFO`: `Ok(None)` when the process is gone (`ESRCH`) or
+/// a zombie (`SZOMB`); `Err` when the kernel refuses the read (e.g. `EPERM`), which is UNKNOWN.
+#[cfg(target_os = "macos")]
+#[allow(unsafe_code)]
+fn process_stat_identity(pid: u32) -> io::Result<Option<(libc::pid_t, i64)>> {
+    let Ok(raw_pid) = libc::pid_t::try_from(pid) else {
+        return Ok(None);
+    };
+    if raw_pid <= 0 {
+        return Ok(None);
+    }
+    // SAFETY: proc_bsdinfo is plain C data; clearing thread-local errno via __error() ensures a 0 return
+    // with no error does not inherit a stale errno.
+    let mut info: libc::proc_bsdinfo = unsafe { zeroed() };
+    let expected = size_of::<libc::proc_bsdinfo>() as libc::c_int;
+    let (rc, errno) = unsafe {
+        let err_ptr = libc::__error();
+        *err_ptr = 0;
+        let rc = libc::proc_pidinfo(
+            raw_pid,
+            libc::PROC_PIDTBSDINFO,
+            0,
+            (&mut info as *mut libc::proc_bsdinfo).cast(),
+            expected,
+        );
+        (rc, *err_ptr)
+    };
+    if rc <= 0 {
+        if errno == 0 || errno == libc::ESRCH {
+            return Ok(None);
+        }
+        return Err(io::Error::from_raw_os_error(errno));
+    }
+    if rc != expected {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "unexpected PROC_PIDTBSDINFO record size",
+        ));
+    }
+    if info.pbi_status == libc::SZOMB {
+        return Ok(None);
+    }
+    let Ok(pgrp) = libc::pid_t::try_from(info.pbi_pgid) else {
+        return Ok(None);
+    };
+    let Some(start) = macos_start_usec(info.pbi_start_tvsec, info.pbi_start_tvusec) else {
+        return Ok(None);
+    };
+    Ok(Some((pgrp, start)))
 }
 
 /// The kernel start-time jiffies of `pid` from `/proc/<pid>/stat` (field 22; field 19 after `)`), or `None` when
@@ -218,6 +438,7 @@ pub enum GroupSignalOutcome {
 /// confirms via `pidfd_send_signal(pidfd, 0, NULL, 0)` that the bound `struct pid` was never reaped during
 /// the `/proc` read, and delivers `SIGTERM` via `pidfd_send_signal(..., PIDFD_SIGNAL_PROCESS_GROUP)` so no
 /// numeric PID/PGID is ever signaled.
+#[cfg(target_os = "linux")]
 #[allow(unsafe_code)]
 pub fn terminate_group_if_same(pid: u32, starttime: i64) -> io::Result<GroupSignalOutcome> {
     let Ok(raw_pid) = libc::pid_t::try_from(pid) else {
@@ -307,6 +528,256 @@ pub fn terminate_group_if_same(pid: u32, starttime: i64) -> io::Result<GroupSign
     }
 }
 
+/// Deliver `SIGTERM` to `pid`'s process group on macOS after verifying live identity (`!SZOMB`,
+/// `starttime == recorded`, `pgrp == pid`) via `PROC_PIDTBSDINFO`. XNU lacks `pidfd`, so delivery
+/// uses `killpg(pid, SIGTERM)` and re-verifies identity on `EINTR`.
+#[cfg(target_os = "macos")]
+#[allow(unsafe_code)]
+pub fn terminate_group_if_same(pid: u32, starttime: i64) -> io::Result<GroupSignalOutcome> {
+    let Ok(raw_pid) = libc::pid_t::try_from(pid) else {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "pid out of range"));
+    };
+    if raw_pid <= 1 {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "pid must be greater than 1"));
+    }
+    loop {
+        let Some((pgrp, live_start)) = process_stat_identity(pid)? else {
+            return Ok(GroupSignalOutcome::Skipped);
+        };
+        if live_start != starttime {
+            return Ok(GroupSignalOutcome::Skipped);
+        }
+        if pgrp != raw_pid {
+            return Ok(GroupSignalOutcome::NotGroupLeader);
+        }
+        // SAFETY: raw_pid > 1 was just verified to be live, non-zombie, matching starttime, and its own
+        // process-group leader via PROC_PIDTBSDINFO.
+        let rc = unsafe { libc::killpg(raw_pid, libc::SIGTERM) };
+        if rc == 0 {
+            return Ok(GroupSignalOutcome::Signaled);
+        }
+        let err = io::Error::last_os_error();
+        if err.kind() == io::ErrorKind::Interrupted {
+            continue;
+        }
+        if err.raw_os_error() == Some(libc::ESRCH) {
+            return Ok(GroupSignalOutcome::Skipped);
+        }
+        return Err(err);
+    }
+}
+
+/// Outcome of identity-verified signaling of a live process (or its owned process group when it leads one).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum VerifiedSignalOutcome {
+    /// Identity matched (`starttime` and live `!zombie`) and the signal was delivered to `pid`'s own process group
+    /// (`pgrp == pid`, `pgrp > 1`, `pgrp != own_pgid`).
+    SignaledGroup,
+    /// Identity matched (`starttime` and live `!zombie`) and the signal was delivered to `pid` only (it is not its
+    /// own process-group leader, so sibling processes in a shared group were untouched).
+    SignaledPid,
+    /// The process is absent, zombie, reaped, or carries a different start time; no signal was sent.
+    Skipped,
+    /// `pid <= 1`, `pid == getpid()`, or `pid == getpgrp()`; refused, no signal was sent.
+    RefusedSelf,
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[allow(unsafe_code)]
+fn is_self_or_own_pgid(raw_pid: libc::pid_t) -> (bool, libc::pid_t) {
+    // SAFETY: getpid(2) and getpgrp(2) are read-only POSIX queries with no side effects.
+    let own_pid = unsafe { libc::getpid() };
+    let own_pgid = unsafe { libc::getpgrp() };
+    let refused = raw_pid <= 1 || raw_pid == own_pid || (own_pgid > 0 && raw_pid == own_pgid);
+    (refused, own_pgid)
+}
+
+/// Deliver `sig` (`SIGTERM`, `SIGKILL`, ...) to `pid` — or to its entire process group when `pid` is its own
+/// process-group leader (`pgrp == pid && pgrp != own_pgid`) — ONLY while kernel identity proves `pid` is still the
+/// live non-zombie process born at `starttime`.
+///
+/// Refuses `pid <= 1`, our own PID, and our own process-group leader (`VerifiedSignalOutcome::RefusedSelf`), and
+/// leaves recycled PIDs untouched (`VerifiedSignalOutcome::Skipped`). When `pid` is not its own group leader, only
+/// `pid` is signaled so sibling processes in a shared group are spared.
+#[cfg(target_os = "linux")]
+#[allow(unsafe_code)]
+pub fn signal_verified(pid: u32, starttime: u64, sig: i32) -> io::Result<VerifiedSignalOutcome> {
+    let Ok(raw_pid) = libc::pid_t::try_from(pid) else {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "pid out of range"));
+    };
+    let (refused, own_pgid) = is_self_or_own_pgid(raw_pid);
+    if refused {
+        return Ok(VerifiedSignalOutcome::RefusedSelf);
+    }
+    let Ok(expected_start) = i64::try_from(starttime) else {
+        return Ok(VerifiedSignalOutcome::Skipped);
+    };
+    // SAFETY: pidfd_open(2) takes a positive pid and flags (0) and returns a new descriptor or -1.
+    let raw_fd = unsafe { libc::syscall(libc::SYS_pidfd_open, raw_pid, 0u32) };
+    if raw_fd == -1 {
+        let err = io::Error::last_os_error();
+        if err.raw_os_error() == Some(libc::ESRCH) {
+            return Ok(VerifiedSignalOutcome::Skipped);
+        }
+        return Err(err);
+    }
+    // SAFETY: the kernel just returned this owned pidfd descriptor to us.
+    let pidfd = unsafe { OwnedFd::from_raw_fd(raw_fd as RawFd) };
+
+    let Some((pgrp, live_start)) = process_stat_identity(pid)? else {
+        return Ok(VerifiedSignalOutcome::Skipped);
+    };
+    if live_start != expected_start {
+        return Ok(VerifiedSignalOutcome::Skipped);
+    }
+    // Confirm the held pidfd still refers to the same live process after reading /proc/<pid>/stat.
+    loop {
+        // SAFETY: pidfd is held open; signal 0 probes liveness without delivering a signal.
+        let rc = unsafe {
+            libc::syscall(
+                libc::SYS_pidfd_send_signal,
+                pidfd.as_raw_fd(),
+                0 as libc::c_int,
+                ptr::null::<libc::siginfo_t>(),
+                0u32,
+            )
+        };
+        if rc == 0 {
+            break;
+        }
+        let err = io::Error::last_os_error();
+        if err.kind() == io::ErrorKind::Interrupted {
+            continue;
+        }
+        if err.raw_os_error() == Some(libc::ESRCH) {
+            return Ok(VerifiedSignalOutcome::Skipped);
+        }
+        return Err(err);
+    }
+
+    let target_group = pgrp == raw_pid && pgrp > 1 && pgrp != own_pgid;
+    if target_group {
+        loop {
+            // SAFETY: pidfd is held open and verified to match (pid, starttime, pgrp == pid != own_pgid).
+            let rc = unsafe {
+                libc::syscall(
+                    libc::SYS_pidfd_send_signal,
+                    pidfd.as_raw_fd(),
+                    sig as libc::c_int,
+                    ptr::null::<libc::siginfo_t>(),
+                    libc::PIDFD_SIGNAL_PROCESS_GROUP,
+                )
+            };
+            if rc == 0 {
+                return Ok(VerifiedSignalOutcome::SignaledGroup);
+            }
+            let err = io::Error::last_os_error();
+            if err.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            if err.raw_os_error() == Some(libc::ESRCH) {
+                return Ok(VerifiedSignalOutcome::Skipped);
+            }
+            if matches!(err.raw_os_error(), Some(libc::EINVAL | libc::ENOSYS)) {
+                // Linux < 6.9 lacks PIDFD_SIGNAL_PROCESS_GROUP; fall back to kill(-pgrp, sig) while pidfd is held.
+                // SAFETY: pidfd is still open and pgrp > 1 && pgrp != own_pgid was verified above.
+                let pg_now = unsafe { libc::getpgid(raw_pid) };
+                if pg_now != pgrp {
+                    return Ok(VerifiedSignalOutcome::Skipped);
+                }
+                let krc = unsafe { libc::kill(-pgrp, sig) };
+                if krc == 0 {
+                    return Ok(VerifiedSignalOutcome::SignaledGroup);
+                }
+                let kerr = io::Error::last_os_error();
+                if kerr.raw_os_error() == Some(libc::ESRCH) {
+                    return Ok(VerifiedSignalOutcome::Skipped);
+                }
+                return Err(kerr);
+            }
+            return Err(err);
+        }
+    }
+
+    loop {
+        // SAFETY: pidfd is held open and verified to match (pid, starttime); flags=0 signals only this pid.
+        let rc = unsafe {
+            libc::syscall(
+                libc::SYS_pidfd_send_signal,
+                pidfd.as_raw_fd(),
+                sig as libc::c_int,
+                ptr::null::<libc::siginfo_t>(),
+                0u32,
+            )
+        };
+        if rc == 0 {
+            return Ok(VerifiedSignalOutcome::SignaledPid);
+        }
+        let err = io::Error::last_os_error();
+        if err.kind() == io::ErrorKind::Interrupted {
+            continue;
+        }
+        if err.raw_os_error() == Some(libc::ESRCH) {
+            return Ok(VerifiedSignalOutcome::Skipped);
+        }
+        return Err(err);
+    }
+}
+
+/// Deliver `sig` (`SIGTERM`, `SIGKILL`, ...) to `pid` — or to `-pgid` when `pid` leads its own process group
+/// (`pgrp == pid && pgrp != own_pgid`) — on macOS after verifying live identity (`!SZOMB`, `starttime == recorded`)
+/// via `PROC_PIDTBSDINFO`. Re-verifies identity on `EINTR`; no `/proc` dependency.
+#[cfg(target_os = "macos")]
+#[allow(unsafe_code)]
+pub fn signal_verified(pid: u32, starttime: u64, sig: i32) -> io::Result<VerifiedSignalOutcome> {
+    let Ok(raw_pid) = libc::pid_t::try_from(pid) else {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "pid out of range"));
+    };
+    let (refused, own_pgid) = is_self_or_own_pgid(raw_pid);
+    if refused {
+        return Ok(VerifiedSignalOutcome::RefusedSelf);
+    }
+    let Ok(expected_start) = i64::try_from(starttime) else {
+        return Ok(VerifiedSignalOutcome::Skipped);
+    };
+    loop {
+        let Some((pgrp, live_start)) = process_stat_identity(pid)? else {
+            return Ok(VerifiedSignalOutcome::Skipped);
+        };
+        if live_start != expected_start {
+            return Ok(VerifiedSignalOutcome::Skipped);
+        }
+        let target_group = pgrp == raw_pid && pgrp > 1 && pgrp != own_pgid;
+        // SAFETY: raw_pid > 1 and (if target_group) pgrp > 1 && pgrp != own_pgid were just verified live with
+        // matching starttime via PROC_PIDTBSDINFO.
+        let rc = if target_group {
+            unsafe { libc::kill(-pgrp, sig) }
+        } else {
+            unsafe { libc::kill(raw_pid, sig) }
+        };
+        if rc == 0 {
+            return Ok(if target_group {
+                VerifiedSignalOutcome::SignaledGroup
+            } else {
+                VerifiedSignalOutcome::SignaledPid
+            });
+        }
+        let err = io::Error::last_os_error();
+        if err.kind() == io::ErrorKind::Interrupted {
+            continue;
+        }
+        if err.raw_os_error() == Some(libc::ESRCH) {
+            return Ok(VerifiedSignalOutcome::Skipped);
+        }
+        return Err(err);
+    }
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+pub fn signal_verified(_pid: u32, _starttime: u64, _sig: i32) -> io::Result<VerifiedSignalOutcome> {
+    Err(io::Error::new(io::ErrorKind::Unsupported, "signal_verified is unsupported on this platform"))
+}
+
 /// SIGKILL `pid` only while it is still the process that started at `starttime` (`process_starttime`): a pid reused since
 /// is left alone. -> whether it was signalled.
 #[allow(unsafe_code)]
@@ -340,6 +811,7 @@ pub fn end_children_except(keep: &[u32]) -> Vec<u32> {
             }
         }
     }
+    #[cfg(target_os = "linux")]
     let proc_root = Path::new("/proc");
     let mut seen = HashSet::new();
     let mut queue = VecDeque::new();
@@ -351,7 +823,11 @@ pub fn end_children_except(keep: &[u32]) -> Vec<u32> {
     }
     while let Some(pid) = queue.pop_front() {
         targets.push(pid);
-        for kid in direct_children(proc_root, pid) {
+        #[cfg(target_os = "linux")]
+        let kids = direct_children(proc_root, pid);
+        #[cfg(target_os = "macos")]
+        let kids = direct_children_macos(pid);
+        for kid in kids {
             if !keep_set.contains(&kid) && seen.insert(kid) {
                 queue.push_back(kid);
             }
@@ -373,6 +849,7 @@ pub fn end_children_except(keep: &[u32]) -> Vec<u32> {
     targets
 }
 
+#[cfg(target_os = "linux")]
 fn schedstat(path: &Path) -> Option<Duration> {
     let text = std::fs::read_to_string(path).ok()?;
     Some(Duration::from_nanos(
@@ -433,18 +910,16 @@ pub fn configure_pdeathsig_term(cmd: &mut Command) {
 pub fn die_with_parent(parent: u32) -> io::Result<()> {
     #[cfg(target_os = "linux")]
     {
-        // SAFETY: prctl(PR_SET_PDEATHSIG) takes the signal by value; getppid takes nothing.
+        // SAFETY: prctl(PR_SET_PDEATHSIG) takes the signal by value.
         if unsafe { libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL as libc::c_ulong, 0, 0, 0) } != 0 {
             return Err(io::Error::last_os_error());
         }
-        // SAFETY: getppid(2) is a read-only query.
-        let now = unsafe { libc::getppid() };
-        if u32::try_from(now).ok() != Some(parent) {
-            return Err(io::Error::other(format!("the parent {parent} is gone (this process's parent is now {now})")));
-        }
     }
-    #[cfg(not(target_os = "linux"))]
-    let _ = parent;
+    // SAFETY: getppid(2) is a read-only query.
+    let now = unsafe { libc::getppid() };
+    if u32::try_from(now).ok() != Some(parent) {
+        return Err(io::Error::other(format!("the parent {parent} is gone (this process's parent is now {now})")));
+    }
     Ok(())
 }
 
@@ -472,8 +947,6 @@ pub fn lower_own_priority(increment: i32) {
 pub const SIGABRT: i32 = libc::SIGABRT;
 
 
-/// SIGTERM, SIGKILL and SIGINT as this platform numbers them, for callers that signal through [`signal_pid`] and
-/// [`signal_group`] (bin/fab-gate-mint stops its suite's leftovers as gen3 fabd/gatereceipt.py `contain` did).
 pub const SIGTERM: i32 = libc::SIGTERM;
 pub const SIGKILL: i32 = libc::SIGKILL;
 pub const SIGINT: i32 = libc::SIGINT;
@@ -486,7 +959,6 @@ pub fn signal_pid(pid: i32, sig: i32) -> bool {
     pid > 0 && unsafe { libc::kill(pid, sig) } == 0
 }
 
-/// SIGTERM `pid` (kill(2)): gen3 `proxy.stop`'s `kill(pid, signal.SIGTERM)`. -> whether the kernel took it.
 pub fn term_pid(pid: i32) -> bool {
     signal_pid(pid, libc::SIGTERM)
 }
@@ -507,6 +979,900 @@ pub fn clock_ticks() -> Option<u64> {
     u64::try_from(n).ok().filter(|n| *n > 0)
 }
 
+/// Parsed macOS `sysctl([CTL_KERN, KERN_PROCARGS2, pid])` buffer: executable path, `argv`, and `envp`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProcArgs2 {
+    pub exec_path: Vec<u8>,
+    pub argv: Vec<Vec<u8>>,
+    pub envp: Vec<Vec<u8>>,
+}
+
+impl ProcArgs2 {
+    /// Format `argv` as NUL-terminated bytes matching Linux `/proc/<pid>/cmdline`.
+    pub fn cmdline_bytes(&self) -> Vec<u8> {
+        join_nul_terminated(&self.argv)
+    }
+
+    /// Format `envp` as NUL-terminated bytes matching Linux `/proc/<pid>/environ`.
+    pub fn environ_bytes(&self) -> Vec<u8> {
+        join_nul_terminated(&self.envp)
+    }
+}
+
+fn join_nul_terminated(items: &[Vec<u8>]) -> Vec<u8> {
+    if items.is_empty() {
+        return Vec::new();
+    }
+    let cap: usize = items.iter().map(|item| item.len().saturating_add(1)).sum();
+    let mut out = Vec::with_capacity(cap);
+    for item in items {
+        out.extend_from_slice(item);
+        out.push(0);
+    }
+    out
+}
+
+/// Parse a raw `KERN_PROCARGS2` byte buffer into `(exec_path, argv, envp)`.
+///
+/// Layout written by XNU `sysctl_procargsx`:
+/// `[4-byte native-endian i32 argc] [exec_path\0] [0+ NUL padding] [argv[0]\0 .. argv[argc-1]\0] [0+ NUL padding] [envp[0]\0 .. envp[k]\0]`.
+/// Bounds-checked and fail-closed on truncated or malformed headers/arguments; never panics or over-allocates.
+pub fn parse_kern_procargs2(raw: &[u8]) -> Option<ProcArgs2> {
+    let argc_bytes: [u8; 4] = raw.get(0..4)?.try_into().ok()?;
+    let argc = i32::from_ne_bytes(argc_bytes);
+    if argc < 0 {
+        return None;
+    }
+    let argc = usize::try_from(argc).ok()?;
+    let mut pos = 4usize;
+
+    let exec_rel = raw.get(pos..)?.iter().position(|&b| b == 0)?;
+    let exec_path = raw[pos..pos + exec_rel].to_vec();
+    pos += exec_rel + 1;
+
+    while pos < raw.len() && raw[pos] == 0 {
+        pos += 1;
+    }
+
+    let mut argv = Vec::with_capacity(argc.min(64));
+    for _ in 0..argc {
+        if pos >= raw.len() {
+            return None;
+        }
+        let rel = raw[pos..].iter().position(|&b| b == 0)?;
+        argv.push(raw[pos..pos + rel].to_vec());
+        pos += rel + 1;
+    }
+
+    while pos < raw.len() && raw[pos] == 0 {
+        pos += 1;
+    }
+
+    let mut envp = Vec::new();
+    while pos < raw.len() && raw[pos] != 0 {
+        let Some(rel) = raw[pos..].iter().position(|&b| b == 0) else {
+            break;
+        };
+        envp.push(raw[pos..pos + rel].to_vec());
+        pos += rel + 1;
+    }
+
+    Some(ProcArgs2 { exec_path, argv, envp })
+}
+
+/// Render a minimal non-namespaced `/proc/<pid>/status` payload (no `NSpid:` line).
+pub fn format_synthetic_status(comm: &str, ppid: u32, uid: u32) -> String {
+    let clean: String = comm.chars().filter(|&c| c != '\n' && c != '\r').collect();
+    format!("Name:\t{clean}\nPPid:\t{ppid}\nUid:\t{uid}\t{uid}\t{uid}\t{uid}\n")
+}
+
+/// Render a Linux-shaped `/proc/<pid>/stat` line carrying `(pid, comm, ppid, pgid, sid, starttime)`.
+pub fn format_synthetic_stat(pid: u32, comm: &str, ppid: u32, pgid: u32, sid: i32, starttime: u64) -> String {
+    let clean: String = comm.chars().filter(|&c| c != '\n' && c != '\r').collect();
+    // Fields after `)`: 0=state, 1=ppid, 2=pgrp, 3=session, 4..18=15 zeroes, 19=starttime.
+    format!("{pid} ({clean}) R {ppid} {pgid} {sid} 0 -1 0 0 0 0 0 0 0 0 0 0 0 1 0 {starttime}\n")
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+pub fn process_life_sid(_pid: u32) -> Option<(u64, i64)> {
+    None
+}
+
+/// Process `(comm, ppid)` from the live OS (`/proc/<pid>/stat` on Linux; `PROC_PIDTBSDINFO` on macOS).
+/// Returns `None` when the process is gone, unreadable, or malformed.
+#[cfg(target_os = "linux")]
+pub fn process_comm_and_ppid(pid: u32) -> Option<(String, u32)> {
+    let raw = crate::fs::read_regular(&Path::new("/proc").join(pid.to_string()).join("stat")).ok()?;
+    let stat = String::from_utf8_lossy(&raw);
+    let close = stat.rfind(')')?;
+    let comm = stat[..close].split_once('(').map_or("", |(_, c)| c).to_owned();
+    let ppid = stat[close + 1..].split_whitespace().nth(1)?.parse::<u32>().ok()?;
+    Some((comm, ppid))
+}
+
+/// Process `(comm, ppid)` from XNU `PROC_PIDTBSDINFO` (`None` when gone, zombie, or unreadable).
+#[cfg(target_os = "macos")]
+pub fn process_comm_and_ppid(pid: u32) -> Option<(String, u32)> {
+    let info = macos_bsdinfo(pid).ok().flatten()?;
+    Some((info.comm, info.ppid))
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+pub fn process_comm_and_ppid(_pid: u32) -> Option<(String, u32)> {
+    None
+}
+
+/// This process's `(pgid, sid)` from `getpgrp(2)` and `getsid(0)` (`None` for any non-positive result).
+#[allow(unsafe_code)]
+pub fn own_pgid_and_sid() -> (Option<u32>, Option<u32>) {
+    // SAFETY: getpgrp(2) and getsid(0) are read-only POSIX queries with no pointer arguments.
+    let pgid = unsafe { libc::getpgrp() };
+    let sid = unsafe { libc::getsid(0) };
+    (
+        u32::try_from(pgid).ok().filter(|&v| v > 0),
+        u32::try_from(sid).ok().filter(|&v| v > 0),
+    )
+}
+
+/// How long this process has run, in seconds: boot uptime (`/proc/uptime`) less `/proc/self/stat`'s
+/// start ticks past boot (`USER_HZ = 100.0`).
+#[cfg(target_os = "linux")]
+pub fn process_age_secs() -> Option<f64> {
+    const PROC_READ_BYTES: u64 = 4096;
+    const USER_HZ: f64 = 100.0;
+    let proc_text = |path: &str| {
+        crate::fs::read_no_follow(Path::new(path), PROC_READ_BYTES, false)
+            .ok()
+            .map(|(bytes, _)| String::from_utf8_lossy(&bytes).into_owned())
+    };
+    let stat = proc_text("/proc/self/stat")?;
+    let ticks: f64 = stat.rsplit_once(')')?.1.split_whitespace().nth(19)?.parse().ok()?;
+    let up: f64 = proc_text("/proc/uptime")?.split_whitespace().next()?.parse().ok()?;
+    Some((up - ticks / USER_HZ).max(0.0))
+}
+
+/// When this process started as a Unix epoch second (`UtcTimestamp::now() - process_age_secs()`).
+#[cfg(target_os = "linux")]
+pub fn process_started_epoch() -> Option<f64> {
+    Some(crate::time::UtcTimestamp::now()?.as_unix_f64() - process_age_secs()?)
+}
+
+/// When this process started as a Unix epoch second from XNU `PROC_PIDTBSDINFO` (`pbi_start_tvsec` + `pbi_start_tvusec`).
+#[cfg(target_os = "macos")]
+pub fn process_started_epoch() -> Option<f64> {
+    macos_bsdinfo(std::process::id()).ok().flatten().map(|info| info.start_epoch_secs())
+}
+
+/// How long this process has run, in seconds: wall clock now less XNU `PROC_PIDTBSDINFO` start epoch.
+#[cfg(target_os = "macos")]
+pub fn process_age_secs() -> Option<f64> {
+    let started = process_started_epoch()?;
+    let now = crate::time::UtcTimestamp::now()?.as_unix_f64();
+    Some((now - started).max(0.0))
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+pub fn process_started_epoch() -> Option<f64> {
+    None
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+pub fn process_age_secs() -> Option<f64> {
+    None
+}
+
+/// Process `(state_letter, starttime)` from the live OS (`/proc/<pid>/stat` fields 3 & 22 on Linux;
+/// `PROC_PIDTBSDINFO` on macOS, returning `Err(NotFound)` when gone or zombie).
+#[cfg(target_os = "linux")]
+pub fn process_state_and_starttime(pid: u32) -> Result<(String, u64), io::ErrorKind> {
+    let raw = crate::fs::read_regular(&Path::new("/proc").join(pid.to_string()).join("stat"))
+        .map_err(|e| e.kind())?;
+    let tail = std::str::from_utf8(&raw)
+        .ok()
+        .and_then(|s| s.rsplit_once(')'))
+        .ok_or(io::ErrorKind::InvalidData)?
+        .1;
+    let mut parts = tail.split_whitespace();
+    let state = parts.next().ok_or(io::ErrorKind::InvalidData)?.to_owned();
+    let start = parts
+        .nth(18)
+        .and_then(|s| s.parse::<u64>().ok())
+        .ok_or(io::ErrorKind::InvalidData)?;
+    Ok((state, start))
+}
+
+/// Process `(state_letter, starttime_usec)` from XNU `PROC_PIDTBSDINFO`: returns `Err(NotFound)` when gone or zombie.
+#[cfg(target_os = "macos")]
+pub fn process_state_and_starttime(pid: u32) -> Result<(String, u64), io::ErrorKind> {
+    match macos_bsdinfo(pid) {
+        Ok(Some(info)) => Ok(("R".to_owned(), info.starttime)),
+        Ok(None) => Err(io::ErrorKind::NotFound),
+        Err(err) => Err(err.kind()),
+    }
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+pub fn process_state_and_starttime(_pid: u32) -> Result<(String, u64), io::ErrorKind> {
+    Err(io::ErrorKind::Unsupported)
+}
+
+/// This host boot's unique identifier (`/proc/sys/kernel/random/boot_id` on Linux; `kern.bootsessionuuid` on macOS).
+#[cfg(target_os = "linux")]
+pub fn host_boot_id() -> Option<String> {
+    crate::fs::read_regular(Path::new("/proc/sys/kernel/random/boot_id"))
+        .ok()
+        .and_then(|b| String::from_utf8(b).ok())
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+}
+
+/// This host boot's unique identifier from `sysctlbyname("kern.bootsessionuuid")`.
+#[cfg(target_os = "macos")]
+#[allow(unsafe_code)]
+pub fn host_boot_id() -> Option<String> {
+    let name = b"kern.bootsessionuuid\0";
+    let mut buf = [0u8; 128];
+    let mut len: libc::size_t = buf.len();
+    // SAFETY: name is NUL-terminated ASCII; buf holds len writable bytes for sysctlbyname.
+    let rc = unsafe {
+        libc::sysctlbyname(
+            name.as_ptr().cast(),
+            buf.as_mut_ptr().cast(),
+            &mut len,
+            ptr::null_mut(),
+            0,
+        )
+    };
+    if rc != 0 {
+        return None;
+    }
+    let used = len.min(buf.len());
+    let slice = &buf[..used];
+    let end = slice.iter().position(|&b| b == 0).unwrap_or(used);
+    let text = std::str::from_utf8(&slice[..end]).ok()?.trim();
+    (!text.is_empty()).then(|| text.to_owned())
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+pub fn host_boot_id() -> Option<String> {
+    None
+}
+
+/// This host boot's epoch second (`/proc/stat` `btime` on Linux; `CTL_KERN`/`KERN_BOOTTIME` on macOS).
+#[cfg(target_os = "linux")]
+pub fn host_boot_epoch() -> Option<f64> {
+    let stat = crate::fs::read_regular(Path::new("/proc/stat"))
+        .ok()
+        .and_then(|b| String::from_utf8(b).ok())?;
+    stat.lines()
+        .find_map(|l| l.strip_prefix("btime "))?
+        .trim()
+        .parse::<f64>()
+        .ok()
+        .filter(|v| v.is_finite() && *v > 0.0)
+}
+
+/// This host boot's epoch second from `sysctl([CTL_KERN, KERN_BOOTTIME])`.
+#[cfg(target_os = "macos")]
+#[allow(unsafe_code)]
+pub fn host_boot_epoch() -> Option<f64> {
+    let mut mib = [libc::CTL_KERN, libc::KERN_BOOTTIME];
+    // SAFETY: timeval is plain C data and zero-initializable; sysctl writes exactly sizeof(timeval).
+    let mut tv: libc::timeval = unsafe { zeroed() };
+    let mut len: libc::size_t = size_of::<libc::timeval>();
+    let rc = unsafe {
+        libc::sysctl(
+            mib.as_mut_ptr(),
+            2,
+            (&mut tv as *mut libc::timeval).cast(),
+            &mut len,
+            ptr::null_mut(),
+            0,
+        )
+    };
+    if rc != 0 || len != size_of::<libc::timeval>() || tv.tv_sec <= 0 {
+        return None;
+    }
+    Some(tv.tv_sec as f64 + (tv.tv_usec as f64) / 1_000_000.0)
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+pub fn host_boot_epoch() -> Option<f64> {
+    None
+}
+
+/// XNU `<libproc.h>` / `<sys/proc_info.h>` process-table and descriptor inspection primitives for macOS.
+#[cfg(target_os = "macos")]
+mod macos_proc {
+    use super::*;
+
+    /// `<libproc.h>`: `PROC_ALL_PIDS` (list every live process visible to the caller).
+    const PROC_ALL_PIDS: u32 = 1;
+    /// `<libproc.h>`: `PROC_UID_ONLY` (effective-UID filter for `proc_listpids`).
+    const PROC_UID_ONLY: u32 = 4;
+    /// `<sys/proc_info.h>`: `PROC_PIDFDVNODEPATHINFO` flavor for `proc_pidfdinfo`.
+    const PROC_PIDFDVNODEPATHINFO: libc::c_int = 2;
+
+    /// `<sys/proc_info.h>`: `struct proc_fileinfo` (24 bytes on 64-bit Darwin).
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    #[allow(dead_code)]
+    struct ProcFileInfo {
+        fi_openflags: u32,
+        fi_status: u32,
+        fi_offset: libc::off_t,
+        fi_type: i32,
+        fi_guardflags: u32,
+    }
+
+    /// `<sys/proc_info.h>`: `struct vnode_fdinfowithpath` (`PROC_PIDFDVNODEPATHINFO_SIZE == 1200`).
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct VnodeFdInfoWithPath {
+        _pfi: ProcFileInfo,
+        pvip: libc::vnode_info_path,
+    }
+
+    const _: () = assert!(size_of::<VnodeFdInfoWithPath>() == 1200);
+
+    /// Snapshot of one live non-zombie Darwin process from `PROC_PIDTBSDINFO` + `getsid(2)`.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct MacOsProcInfo {
+        pub pid: u32,
+        pub ppid: u32,
+        pub pgid: u32,
+        pub tpgid: i32,
+        pub sid: i32,
+        pub uid: u32,
+        pub ruid: u32,
+        pub comm: String,
+        /// Microseconds since Unix epoch (`pbi_start_tvsec * 1_000_000 + pbi_start_tvusec`).
+        pub starttime: u64,
+    }
+
+    impl MacOsProcInfo {
+        /// Process start time as Unix epoch seconds.
+        pub fn start_epoch_secs(&self) -> f64 {
+            self.starttime as f64 / 1_000_000.0
+        }
+    }
+
+    /// File-descriptor kind mapped from XNU `PROX_FDTYPE_*` and vnode `vst_mode`.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum MacOsFdKind {
+        Fifo,
+        Socket,
+        Regular,
+        Char,
+        Other,
+    }
+
+    struct MacOsFdVnode {
+        mode: u16,
+        path: String,
+    }
+
+    fn c_char_slice_to_string(buf: &[libc::c_char]) -> String {
+        let bytes: Vec<u8> = buf
+            .iter()
+            .take_while(|&&c| c != 0)
+            .map(|&c| c as u8)
+            .collect();
+        String::from_utf8_lossy(&bytes).into_owned()
+    }
+
+    fn c_char_grid_to_string(grid: &[[libc::c_char; 32]; 32]) -> String {
+        let bytes: Vec<u8> = grid
+            .iter()
+            .flatten()
+            .take_while(|&&c| c != 0)
+            .map(|&c| c as u8)
+            .collect();
+        String::from_utf8_lossy(&bytes).into_owned()
+    }
+
+    /// List live PIDs matching `(kind, typeinfo)` via `proc_listpids`.
+    #[allow(unsafe_code)]
+    fn macos_list_pids(kind: u32, typeinfo: u32) -> io::Result<Vec<u32>> {
+        // SAFETY: proc_listpids(kind, typeinfo, NULL, 0) queries needed byte size without writing memory.
+        let (init_bytes, init_errno) = unsafe {
+            let err_ptr = libc::__error();
+            *err_ptr = 0;
+            let rc = libc::proc_listpids(kind, typeinfo, ptr::null_mut(), 0);
+            (rc, *err_ptr)
+        };
+        if init_bytes < 0 {
+            return Err(io::Error::from_raw_os_error(init_errno));
+        }
+        if init_bytes == 0 {
+            return if init_errno == 0 {
+                Ok(Vec::new())
+            } else {
+                Err(io::Error::from_raw_os_error(init_errno))
+            };
+        }
+        let pid_size = size_of::<libc::pid_t>();
+        let mut cap_pids = ((init_bytes as usize) / pid_size).saturating_add(64);
+        for attempt in 0..4 {
+            let byte_len = cap_pids
+                .checked_mul(pid_size)
+                .and_then(|n| libc::c_int::try_from(n).ok())
+                .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "pid list buffer overflow"))?;
+            let mut buf: Vec<libc::pid_t> = vec![0; cap_pids];
+            // SAFETY: buf holds cap_pids writable pid_t elements, exactly byte_len bytes; proc_listpids
+            // returns the number of bytes populated (or <= 0 on error/empty).
+            let (rc, errno) = unsafe {
+                let err_ptr = libc::__error();
+                *err_ptr = 0;
+                let rc = libc::proc_listpids(kind, typeinfo, buf.as_mut_ptr().cast(), byte_len);
+                (rc, *err_ptr)
+            };
+            if rc < 0 {
+                return Err(io::Error::from_raw_os_error(errno));
+            }
+            if rc == 0 {
+                return if errno == 0 {
+                    Ok(Vec::new())
+                } else {
+                    Err(io::Error::from_raw_os_error(errno))
+                };
+            }
+            let count = ((rc as usize) / pid_size).min(buf.len());
+            if count == buf.len() && attempt < 3 {
+                cap_pids = cap_pids.saturating_mul(2);
+                continue;
+            }
+            let mut pids: Vec<u32> = buf[..count]
+                .iter()
+                .filter_map(|&p| u32::try_from(p).ok().filter(|&p| p > 0))
+                .collect();
+            pids.sort_unstable();
+            pids.dedup();
+            return Ok(pids);
+        }
+        Err(io::Error::other("proc_listpids did not converge after buffer growth"))
+    }
+
+    /// List live PIDs whose effective UID matches `uid` via `proc_listpids(PROC_UID_ONLY, uid, ...)`.
+    pub fn macos_list_pids_for_uid(uid: u32) -> io::Result<Vec<u32>> {
+        macos_list_pids(PROC_UID_ONLY, uid)
+    }
+
+    /// List all live PIDs visible on the host via `proc_listpids(PROC_ALL_PIDS, 0, ...)`.
+    pub fn macos_list_all_pids() -> io::Result<Vec<u32>> {
+        macos_list_pids(PROC_ALL_PIDS, 0)
+    }
+
+    /// Read `PROC_PIDTBSDINFO` + `getsid(2)` for `pid`: `Ok(None)` when absent (`ESRCH`) or zombie (`SZOMB`).
+    #[allow(unsafe_code)]
+    pub fn macos_bsdinfo(pid: u32) -> io::Result<Option<MacOsProcInfo>> {
+        let Ok(raw_pid) = libc::pid_t::try_from(pid) else {
+            return Ok(None);
+        };
+        if raw_pid <= 0 {
+            return Ok(None);
+        }
+        // SAFETY: proc_bsdinfo is plain C data; clearing thread-local errno via __error() avoids stale errno.
+        let mut info: libc::proc_bsdinfo = unsafe { zeroed() };
+        let expected = size_of::<libc::proc_bsdinfo>() as libc::c_int;
+        let (rc, errno) = unsafe {
+            let err_ptr = libc::__error();
+            *err_ptr = 0;
+            let rc = libc::proc_pidinfo(
+                raw_pid,
+                libc::PROC_PIDTBSDINFO,
+                0,
+                (&mut info as *mut libc::proc_bsdinfo).cast(),
+                expected,
+            );
+            (rc, *err_ptr)
+        };
+        if rc <= 0 {
+            if errno == 0 || errno == libc::ESRCH {
+                return Ok(None);
+            }
+            return Err(io::Error::from_raw_os_error(errno));
+        }
+        if rc != expected {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "unexpected PROC_PIDTBSDINFO record size",
+            ));
+        }
+        if info.pbi_status == libc::SZOMB {
+            return Ok(None);
+        }
+        let Some(start_i64) = macos_start_usec(info.pbi_start_tvsec, info.pbi_start_tvusec) else {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "process start time overflowed u64/i64 microseconds",
+            ));
+        };
+        let Ok(starttime) = u64::try_from(start_i64) else {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "negative process start time",
+            ));
+        };
+        let name = c_char_slice_to_string(&info.pbi_name);
+        let comm = if name.is_empty() {
+            c_char_slice_to_string(&info.pbi_comm)
+        } else {
+            name
+        };
+        // SAFETY: getsid(2) is a read-only query on a positive pid.
+        let sid_raw = unsafe { libc::getsid(raw_pid) };
+        let sid = if sid_raw > 0 { sid_raw } else { 0 };
+        Ok(Some(MacOsProcInfo {
+            pid: info.pbi_pid,
+            ppid: info.pbi_ppid,
+            pgid: info.pbi_pgid,
+            tpgid: info.e_tpgid as i32,
+            sid,
+            uid: info.pbi_uid,
+            ruid: info.pbi_ruid,
+            comm,
+            starttime,
+        }))
+    }
+
+    /// Does `pid` currently exist (`kill(pid, 0)` succeeds or fails with `EPERM`)?
+    #[allow(unsafe_code)]
+    pub fn macos_pid_exists(pid: u32) -> bool {
+        let Ok(raw_pid) = libc::pid_t::try_from(pid) else {
+            return false;
+        };
+        if raw_pid <= 0 {
+            return false;
+        }
+        // SAFETY: kill(pid, 0) probes process existence without delivering a signal.
+        if unsafe { libc::kill(raw_pid, 0) } == 0 {
+            return true;
+        }
+        io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+    }
+
+    /// Executable path of `pid` via `proc_pidpath`.
+    #[allow(unsafe_code)]
+    pub fn macos_pidpath(pid: u32) -> io::Result<String> {
+        let raw_pid = libc::pid_t::try_from(pid)
+            .ok()
+            .filter(|&p| p > 0)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "invalid pid"))?;
+        let mut buf = vec![0u8; libc::PROC_PIDPATHINFO_MAXSIZE as usize];
+        // SAFETY: buf holds PROC_PIDPATHINFO_MAXSIZE writable bytes for proc_pidpath.
+        let (rc, errno) = unsafe {
+            let err_ptr = libc::__error();
+            *err_ptr = 0;
+            let rc = libc::proc_pidpath(raw_pid, buf.as_mut_ptr().cast(), buf.len() as u32);
+            (rc, *err_ptr)
+        };
+        if rc <= 0 {
+            if errno == 0 || errno == libc::ESRCH || errno == libc::ENOENT {
+                return Err(io::Error::new(io::ErrorKind::NotFound, "process executable path not found"));
+            }
+            return Err(io::Error::from_raw_os_error(errno));
+        }
+        let len = (rc as usize).min(buf.len());
+        let slice = &buf[..len];
+        let end = slice.iter().position(|&b| b == 0).unwrap_or(len);
+        Ok(String::from_utf8_lossy(&slice[..end]).into_owned())
+    }
+
+    /// Current working directory of `pid` via `PROC_PIDVNODEPATHINFO`.
+    #[allow(unsafe_code)]
+    pub fn macos_cwd(pid: u32) -> io::Result<String> {
+        let raw_pid = libc::pid_t::try_from(pid)
+            .ok()
+            .filter(|&p| p > 0)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "invalid pid"))?;
+        // SAFETY: proc_vnodepathinfo is plain C data and zero-initializable.
+        let mut info: libc::proc_vnodepathinfo = unsafe { zeroed() };
+        let expected = size_of::<libc::proc_vnodepathinfo>() as libc::c_int;
+        let (rc, errno) = unsafe {
+            let err_ptr = libc::__error();
+            *err_ptr = 0;
+            let rc = libc::proc_pidinfo(
+                raw_pid,
+                libc::PROC_PIDVNODEPATHINFO,
+                0,
+                (&mut info as *mut libc::proc_vnodepathinfo).cast(),
+                expected,
+            );
+            (rc, *err_ptr)
+        };
+        if rc <= 0 {
+            if errno == 0 || errno == libc::ESRCH || errno == libc::ENOENT {
+                return Err(io::Error::new(io::ErrorKind::NotFound, "process cwd not found"));
+            }
+            return Err(io::Error::from_raw_os_error(errno));
+        }
+        if rc != expected {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "unexpected PROC_PIDVNODEPATHINFO record size",
+            ));
+        }
+        let path = c_char_grid_to_string(&info.pvi_cdir.vip_path);
+        if path.is_empty() {
+            return Err(io::Error::new(io::ErrorKind::NotFound, "empty process cwd"));
+        }
+        Ok(path)
+    }
+
+    #[allow(unsafe_code)]
+    fn macos_argmax() -> usize {
+        static ARGMAX: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+        *ARGMAX.get_or_init(|| {
+            let mut mib = [libc::CTL_KERN, libc::KERN_ARGMAX];
+            let mut argmax: libc::c_int = 0;
+            let mut len: libc::size_t = size_of::<libc::c_int>();
+            // SAFETY: sysctl writes one c_int into argmax.
+            let rc = unsafe {
+                libc::sysctl(
+                    mib.as_mut_ptr(),
+                    2,
+                    (&mut argmax as *mut libc::c_int).cast(),
+                    &mut len,
+                    ptr::null_mut(),
+                    0,
+                )
+            };
+            if rc == 0 && argmax > 0 {
+                (argmax as usize).clamp(65_536, 4 * 1024 * 1024)
+            } else {
+                262_144
+            }
+        })
+    }
+
+    /// Read and parse `sysctl([CTL_KERN, KERN_PROCARGS2, pid])`.
+    ///
+    /// Maps gone PIDs to `NotFound` and live SIP/hardened daemons whose `KERN_PROCARGS2` returns `EINVAL`/`EPERM`
+    /// to `PermissionDenied` so callers' non-dumpable-daemon guards handle them identically to Linux `EACCES`.
+    #[allow(unsafe_code)]
+    pub fn macos_procargs2(pid: u32) -> io::Result<ProcArgs2> {
+        let raw_pid = libc::pid_t::try_from(pid)
+            .ok()
+            .filter(|&p| p > 0)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "invalid pid"))?;
+        let mut cap = macos_argmax();
+        for attempt in 0..4 {
+            let mut mib = [libc::CTL_KERN, libc::KERN_PROCARGS2, raw_pid];
+            let mut buf = vec![0u8; cap];
+            let mut len: libc::size_t = buf.len();
+            // SAFETY: mib has 3 elements; buf holds len writable bytes for sysctl.
+            let rc = unsafe {
+                libc::sysctl(
+                    mib.as_mut_ptr(),
+                    3,
+                    buf.as_mut_ptr().cast(),
+                    &mut len,
+                    ptr::null_mut(),
+                    0,
+                )
+            };
+            if rc == 0 {
+                let used = len.min(buf.len());
+                buf.truncate(used);
+                return parse_kern_procargs2(&buf).ok_or_else(|| {
+                    io::Error::new(io::ErrorKind::InvalidData, "KERN_PROCARGS2 buffer would not parse")
+                });
+            }
+            let err = io::Error::last_os_error();
+            match err.raw_os_error() {
+                Some(libc::ENOMEM) if attempt < 3 && cap < 8 * 1024 * 1024 => {
+                    cap = cap.saturating_mul(2).min(8 * 1024 * 1024);
+                    continue;
+                }
+                Some(libc::ESRCH | libc::ENOENT) => {
+                    return Err(io::Error::new(io::ErrorKind::NotFound, "process not found"));
+                }
+                Some(libc::EINVAL) => {
+                    if !macos_pid_exists(pid) {
+                        return Err(io::Error::new(io::ErrorKind::NotFound, "process not found"));
+                    }
+                    return Err(io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        "KERN_PROCARGS2 refused for live process",
+                    ));
+                }
+                _ => return Err(err),
+            }
+        }
+        Err(io::Error::other("KERN_PROCARGS2 exceeded buffer growth limit"))
+    }
+
+    #[allow(unsafe_code)]
+    fn macos_list_fds(pid: u32) -> io::Result<Vec<(i32, u32)>> {
+        let raw_pid = libc::pid_t::try_from(pid)
+            .ok()
+            .filter(|&p| p > 0)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "invalid pid"))?;
+        let entry_size = size_of::<libc::proc_fdinfo>();
+        // SAFETY: proc_pidinfo(PROC_PIDLISTFDS, NULL, 0) queries needed byte size without writing memory.
+        let (init_bytes, init_errno) = unsafe {
+            let err_ptr = libc::__error();
+            *err_ptr = 0;
+            let rc = libc::proc_pidinfo(raw_pid, libc::PROC_PIDLISTFDS, 0, ptr::null_mut(), 0);
+            (rc, *err_ptr)
+        };
+        if init_bytes < 0 {
+            if init_errno == libc::ESRCH || init_errno == libc::ENOENT {
+                return Err(io::Error::new(io::ErrorKind::NotFound, "process not found"));
+            }
+            return Err(io::Error::from_raw_os_error(init_errno));
+        }
+        if init_bytes == 0 {
+            return if init_errno == 0 {
+                Ok(Vec::new())
+            } else if init_errno == libc::ESRCH || init_errno == libc::ENOENT {
+                Err(io::Error::new(io::ErrorKind::NotFound, "process not found"))
+            } else {
+                Err(io::Error::from_raw_os_error(init_errno))
+            };
+        }
+        let mut cap = ((init_bytes as usize) / entry_size).saturating_add(16);
+        for attempt in 0..4 {
+            let byte_len = cap
+                .checked_mul(entry_size)
+                .and_then(|n| libc::c_int::try_from(n).ok())
+                .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "fd list buffer overflow"))?;
+            // SAFETY: proc_fdinfo is plain C data and zero-initializable.
+            let mut buf: Vec<libc::proc_fdinfo> = vec![unsafe { zeroed() }; cap];
+            let (rc, errno) = unsafe {
+                let err_ptr = libc::__error();
+                *err_ptr = 0;
+                let rc = libc::proc_pidinfo(
+                    raw_pid,
+                    libc::PROC_PIDLISTFDS,
+                    0,
+                    buf.as_mut_ptr().cast(),
+                    byte_len,
+                );
+                (rc, *err_ptr)
+            };
+            if rc <= 0 {
+                if errno == 0 {
+                    return Ok(Vec::new());
+                }
+                if errno == libc::ESRCH || errno == libc::ENOENT {
+                    return Err(io::Error::new(io::ErrorKind::NotFound, "process not found"));
+                }
+                return Err(io::Error::from_raw_os_error(errno));
+            }
+            let count = ((rc as usize) / entry_size).min(buf.len());
+            if count == buf.len() && attempt < 3 {
+                cap = cap.saturating_mul(2);
+                continue;
+            }
+            return Ok(buf[..count].iter().map(|f| (f.proc_fd, f.proc_fdtype)).collect());
+        }
+        Err(io::Error::other("PROC_PIDLISTFDS did not converge after buffer growth"))
+    }
+
+    #[allow(unsafe_code)]
+    fn macos_fd_vnode(pid: u32, fd: i32) -> io::Result<MacOsFdVnode> {
+        let raw_pid = libc::pid_t::try_from(pid)
+            .ok()
+            .filter(|&p| p > 0)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "invalid pid"))?;
+        // SAFETY: VnodeFdInfoWithPath is #[repr(C)] plain C data matching XNU struct vnode_fdinfowithpath.
+        let mut info: VnodeFdInfoWithPath = unsafe { zeroed() };
+        let expected = size_of::<VnodeFdInfoWithPath>() as libc::c_int;
+        let (rc, errno) = unsafe {
+            let err_ptr = libc::__error();
+            *err_ptr = 0;
+            let rc = libc::proc_pidfdinfo(
+                raw_pid,
+                fd,
+                PROC_PIDFDVNODEPATHINFO,
+                (&mut info as *mut VnodeFdInfoWithPath).cast(),
+                expected,
+            );
+            (rc, *err_ptr)
+        };
+        if rc <= 0 {
+            if errno == 0 || errno == libc::EBADF || errno == libc::ENOENT || errno == libc::ESRCH {
+                return Err(io::Error::new(io::ErrorKind::NotFound, "fd vnode not found"));
+            }
+            return Err(io::Error::from_raw_os_error(errno));
+        }
+        if rc != expected {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "unexpected PROC_PIDFDVNODEPATHINFO record size",
+            ));
+        }
+        Ok(MacOsFdVnode {
+            mode: info.pvip.vip_vi.vi_stat.vst_mode,
+            path: c_char_grid_to_string(&info.pvip.vip_path),
+        })
+    }
+
+    /// Classify open descriptor `fd` of `pid` on macOS via `PROC_PIDLISTFDS` + `PROC_PIDFDVNODEPATHINFO`.
+    pub fn macos_fd_kind(pid: u32, fd: u32) -> io::Result<MacOsFdKind> {
+        let fd_i32 = i32::try_from(fd)
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "fd out of range"))?;
+        let fds = macos_list_fds(pid)?;
+        let Some((_, fdtype)) = fds.into_iter().find(|&(num, _)| num == fd_i32) else {
+            return Err(io::Error::new(io::ErrorKind::NotFound, "fd not open"));
+        };
+        match libc::c_int::try_from(fdtype).ok() {
+            Some(libc::PROX_FDTYPE_PIPE) => Ok(MacOsFdKind::Fifo),
+            Some(libc::PROX_FDTYPE_SOCKET) => Ok(MacOsFdKind::Socket),
+            Some(libc::PROX_FDTYPE_VNODE) => {
+                let vnode = macos_fd_vnode(pid, fd_i32)?;
+                let file_type = vnode.mode & libc::S_IFMT;
+                Ok(if file_type == libc::S_IFIFO {
+                    MacOsFdKind::Fifo
+                } else if file_type == libc::S_IFSOCK {
+                    MacOsFdKind::Socket
+                } else if file_type == libc::S_IFCHR {
+                    MacOsFdKind::Char
+                } else if file_type == libc::S_IFREG {
+                    MacOsFdKind::Regular
+                } else {
+                    MacOsFdKind::Other
+                })
+            }
+            _ => Ok(MacOsFdKind::Other),
+        }
+    }
+
+    /// Synthetic `/proc/<pid>/fd/<fd>` target string on macOS: vnode path (e.g. `/dev/ttys003`, `/dev/null`, file path),
+    /// or `pipe:[fd]` / `socket:[fd]` / `anon_inode:[fdtype]` for non-vnode descriptors.
+    pub fn macos_fd_link(pid: u32, fd: i32) -> io::Result<String> {
+        if fd < 0 {
+            return Err(io::Error::new(io::ErrorKind::NotFound, "invalid fd"));
+        }
+        let fds = macos_list_fds(pid)?;
+        let Some((_, fdtype)) = fds.into_iter().find(|&(num, _)| num == fd) else {
+            return Err(io::Error::new(io::ErrorKind::NotFound, "fd not open"));
+        };
+        match libc::c_int::try_from(fdtype).ok() {
+            Some(libc::PROX_FDTYPE_VNODE) => {
+                let vnode = macos_fd_vnode(pid, fd)?;
+                if vnode.path.is_empty() {
+                    return Err(io::Error::new(io::ErrorKind::NotFound, "vnode has no path"));
+                }
+                Ok(vnode.path)
+            }
+            Some(libc::PROX_FDTYPE_PIPE) => Ok(format!("pipe:[{fd}]")),
+            Some(libc::PROX_FDTYPE_SOCKET) => Ok(format!("socket:[{fd}]")),
+            _ => Ok(format!("anon_inode:[{fdtype}]")),
+        }
+    }
+
+    /// List open vnode file descriptor numbers of `pid` in ascending numeric order (for Codex rollout discovery).
+    pub fn macos_vnode_fds(pid: u32) -> io::Result<Vec<i32>> {
+        let mut fds: Vec<i32> = macos_list_fds(pid)?
+            .into_iter()
+            .filter(|&(_, fdtype)| libc::c_int::try_from(fdtype).ok() == Some(libc::PROX_FDTYPE_VNODE))
+            .map(|(fd, _)| fd)
+            .collect();
+        fds.sort_unstable();
+        fds.dedup();
+        Ok(fds)
+    }
+
+    /// Resolve the filesystem path of one open vnode file descriptor on macOS.
+    pub fn macos_fd_vnode_path(pid: u32, fd: i32) -> io::Result<String> {
+        let vnode = macos_fd_vnode(pid, fd)?;
+        if vnode.path.is_empty() {
+            return Err(io::Error::new(io::ErrorKind::NotFound, "vnode has no path"));
+        }
+        Ok(vnode.path)
+    }
+}
+
+#[cfg(target_os = "macos")]
+pub use macos_proc::{
+    macos_bsdinfo, macos_cwd, macos_fd_kind, macos_fd_link, macos_fd_vnode_path,
+    macos_list_all_pids, macos_list_pids_for_uid, macos_pid_exists, macos_pidpath,
+    macos_procargs2, macos_vnode_fds, MacOsFdKind, MacOsProcInfo,
+};
+
 /// uname(2): this machine's (node name, system name, release); None when the call fails.
 #[allow(unsafe_code)]
 pub fn uname() -> Option<(String, String, String)> {
@@ -522,6 +1888,344 @@ pub fn uname() -> Option<(String, String, String)> {
     Some((field(&uts.nodename), field(&uts.sysname), field(&uts.release)))
 }
 
+/// Whether any process currently holds `pid` (`kill(pid, 0) == 0 || EPERM`). Deliberately wider
+/// than incarnation checks: a zero or out-of-range PID is refused (`false`).
+#[allow(unsafe_code)]
+pub fn pid_alive(pid: u32) -> bool {
+    let Ok(raw) = libc::pid_t::try_from(pid) else {
+        return false;
+    };
+    if raw <= 0 {
+        return false;
+    }
+    // SAFETY: kill(2) with signal 0 probes existence of a single positive pid without delivering a signal.
+    if unsafe { libc::kill(raw, 0) } == 0 {
+        return true;
+    }
+    io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+}
+
+/// The process's `(starttime, session_id)`, or `None` when gone, unreadable, or a zombie/dead process.
+#[cfg(target_os = "linux")]
+pub fn process_life_sid(pid: u32) -> Option<(u64, i64)> {
+    let raw = std::fs::read(format!("/proc/{pid}/stat")).ok()?;
+    let end = raw.iter().rposition(|&b| b == b')')?;
+    let rest = raw.get(end + 1..)?;
+    let fields: Vec<&[u8]> = rest
+        .split(|b| b.is_ascii_whitespace())
+        .filter(|s| !s.is_empty())
+        .collect();
+    if matches!(*fields.first()?, b"Z" | b"X") {
+        return None;
+    }
+    let sid = std::str::from_utf8(fields.get(3)?).ok()?.parse().ok()?;
+    let start = std::str::from_utf8(fields.get(19)?).ok()?.parse().ok()?;
+    Some((start, sid))
+}
+
+/// Parse environment `KEY=VAL` pairs from a macOS `KERN_PROCARGS2` buffer:
+/// `[argc: i32][exec_path\0][\0 padding][argv[0..argc]\0][envp[0..]\0]`.
+/// Fails closed (`InvalidData`) on truncated or malformed input.
+#[cfg(any(target_os = "macos", test))]
+fn parse_macos_procargs2_env(buf: &[u8]) -> io::Result<Vec<(String, String)>> {
+    let int_len = std::mem::size_of::<i32>();
+    let argc_bytes: [u8; 4] = buf
+        .get(..int_len)
+        .and_then(|s| s.try_into().ok())
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "truncated KERN_PROCARGS2 argc"))?;
+    let argc = i32::from_ne_bytes(argc_bytes);
+    if argc < 0 {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "negative KERN_PROCARGS2 argc"));
+    }
+
+    // Skip NUL-terminated exec_path.
+    let mut pos = int_len;
+    let exec_nul = buf
+        .get(pos..)
+        .and_then(|s| s.iter().position(|&b| b == 0))
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "unterminated KERN_PROCARGS2 exec_path"))?;
+    pos += exec_nul + 1;
+
+    // Skip alignment NUL padding after exec_path.
+    while pos < buf.len() && buf[pos] == 0 {
+        pos += 1;
+    }
+
+    // Skip argc NUL-terminated argv entries.
+    for _ in 0..argc {
+        if pos >= buf.len() {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "truncated KERN_PROCARGS2 argv"));
+        }
+        let rel = buf[pos..]
+            .iter()
+            .position(|&b| b == 0)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "unterminated KERN_PROCARGS2 argv entry"))?;
+        pos += rel + 1;
+    }
+
+    // Parse NUL-terminated envp entries until the empty-string/padding sentinel or buffer end.
+    let mut env = Vec::new();
+    while pos < buf.len() {
+        let rel = buf[pos..]
+            .iter()
+            .position(|&b| b == 0)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "unterminated KERN_PROCARGS2 envp entry"))?;
+        if rel == 0 {
+            break;
+        }
+        let row = &buf[pos..pos + rel];
+        if let Some(eq) = row.iter().position(|&b| b == b'=') {
+            let name = String::from_utf8_lossy(&row[..eq]).into_owned();
+            let value = String::from_utf8_lossy(&row[eq + 1..]).into_owned();
+            env.push((name, value));
+        }
+        pos += rel + 1;
+    }
+    Ok(env)
+}
+
+#[cfg(target_os = "macos")]
+#[allow(unsafe_code)]
+fn read_macos_bsdinfo(pid: u32) -> io::Result<libc::proc_bsdinfo> {
+    let raw_pid = libc::pid_t::try_from(pid)
+        .ok()
+        .filter(|&p| p > 0)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "invalid pid"))?;
+    // SAFETY: proc_bsdinfo is plain C data; clearing thread-local errno via __error() ensures
+    // a 0 return with no error does not inherit a stale errno.
+    let mut info: libc::proc_bsdinfo = unsafe { zeroed() };
+    let expected = size_of::<libc::proc_bsdinfo>() as libc::c_int;
+    let (rc, errno) = unsafe {
+        let err_ptr = libc::__error();
+        *err_ptr = 0;
+        let rc = libc::proc_pidinfo(
+            raw_pid,
+            libc::PROC_PIDTBSDINFO,
+            0,
+            (&mut info as *mut libc::proc_bsdinfo).cast(),
+            expected,
+        );
+        (rc, *err_ptr)
+    };
+    if rc <= 0 {
+        if errno == 0 || errno == libc::ESRCH {
+            return Err(io::Error::from(io::ErrorKind::NotFound));
+        }
+        if errno == libc::EPERM || errno == libc::EACCES {
+            return Err(io::Error::from(io::ErrorKind::PermissionDenied));
+        }
+        return Err(io::Error::from_raw_os_error(errno));
+    }
+    if rc != expected {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "unexpected PROC_PIDTBSDINFO record size",
+        ));
+    }
+    Ok(info)
+}
+
+#[cfg(target_os = "macos")]
+#[allow(unsafe_code)]
+fn read_macos_cwd(raw_pid: libc::pid_t) -> io::Result<std::path::PathBuf> {
+    use std::os::unix::ffi::OsStringExt;
+    // SAFETY: proc_vnodepathinfo is plain C data and zero-initializable; proc_pidinfo writes into the live struct.
+    let mut vpi: libc::proc_vnodepathinfo = unsafe { zeroed() };
+    let expected = size_of::<libc::proc_vnodepathinfo>() as libc::c_int;
+    let (rc, errno) = unsafe {
+        let err_ptr = libc::__error();
+        *err_ptr = 0;
+        let rc = libc::proc_pidinfo(
+            raw_pid,
+            libc::PROC_PIDVNODEPATHINFO,
+            0,
+            (&mut vpi as *mut libc::proc_vnodepathinfo).cast(),
+            expected,
+        );
+        (rc, *err_ptr)
+    };
+    if rc <= 0 {
+        if errno == 0 || errno == libc::ESRCH {
+            return Err(io::Error::from(io::ErrorKind::NotFound));
+        }
+        if errno == libc::EPERM || errno == libc::EACCES {
+            return Err(io::Error::from(io::ErrorKind::PermissionDenied));
+        }
+        return Err(io::Error::from_raw_os_error(errno));
+    }
+    if rc != expected {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "unexpected PROC_PIDVNODEPATHINFO record size",
+        ));
+    }
+    let bytes: Vec<u8> = vpi
+        .pvi_cdir
+        .vip_path
+        .iter()
+        .flatten()
+        .take_while(|&&c| c != 0)
+        .map(|&c| c as u8)
+        .collect();
+    if bytes.is_empty() {
+        return Err(io::Error::from(io::ErrorKind::NotFound));
+    }
+    Ok(std::path::PathBuf::from(std::ffi::OsString::from_vec(bytes)))
+}
+
+#[cfg(target_os = "macos")]
+#[allow(unsafe_code)]
+fn read_macos_procargs2_env(raw_pid: libc::pid_t) -> io::Result<Vec<(String, String)>> {
+    let mut argmax: libc::c_int = 0;
+    let mut argmax_len = size_of::<libc::c_int>();
+    let mut argmax_mib = [libc::CTL_KERN, libc::KERN_ARGMAX];
+    // SAFETY: argmax_mib has 2 valid c_int elements; argmax is a writable c_int of argmax_len bytes.
+    let argmax_rc = unsafe {
+        libc::sysctl(
+            argmax_mib.as_mut_ptr(),
+            argmax_mib.len() as libc::c_uint,
+            (&mut argmax as *mut libc::c_int).cast(),
+            &mut argmax_len,
+            ptr::null_mut(),
+            0,
+        )
+    };
+    let mut size = if argmax_rc == 0 && argmax > 0 {
+        (argmax as usize).max(4096)
+    } else {
+        262_144
+    };
+    const MAX_PROCARGS_BYTES: usize = 16 * 1024 * 1024;
+    for attempt in 0..4 {
+        let mut buf = vec![0u8; size];
+        let mut len = buf.len();
+        let mut mib = [libc::CTL_KERN, libc::KERN_PROCARGS2, raw_pid];
+        // SAFETY: mib has 3 valid c_int elements; buf has `len` writable bytes; newp is null.
+        let rc = unsafe {
+            libc::sysctl(
+                mib.as_mut_ptr(),
+                mib.len() as libc::c_uint,
+                buf.as_mut_ptr().cast(),
+                &mut len,
+                ptr::null_mut(),
+                0,
+            )
+        };
+        if rc == 0 {
+            buf.truncate(len);
+            return parse_macos_procargs2_env(&buf);
+        }
+        let err = io::Error::last_os_error();
+        match err.raw_os_error() {
+            Some(libc::ENOMEM) if attempt < 3 && size < MAX_PROCARGS_BYTES => {
+                size = size.saturating_mul(2).min(MAX_PROCARGS_BYTES);
+            }
+            Some(libc::EPERM | libc::EACCES) => {
+                return Err(io::Error::from(io::ErrorKind::PermissionDenied));
+            }
+            Some(libc::ESRCH) => {
+                return Err(io::Error::from(io::ErrorKind::NotFound));
+            }
+            _ => return Err(err),
+        }
+    }
+    Err(io::Error::from_raw_os_error(libc::ENOMEM))
+}
+
+/// The process's `(starttime_usec, session_id)` via `PROC_PIDTBSDINFO` and `getsid(2)`, or `None`
+/// when gone, unreadable, or a zombie (`SZOMB`).
+#[cfg(target_os = "macos")]
+#[allow(unsafe_code)]
+pub fn process_life_sid(pid: u32) -> Option<(u64, i64)> {
+    let raw_pid = libc::pid_t::try_from(pid).ok().filter(|&p| p > 0)?;
+    let info = read_macos_bsdinfo(pid).ok()?;
+    if info.pbi_status == libc::SZOMB || info.pbi_pid != pid {
+        return None;
+    }
+    let start = macos_start_usec(info.pbi_start_tvsec, info.pbi_start_tvusec)
+        .and_then(|s| u64::try_from(s).ok())?;
+    // SAFETY: getsid(2) is a read-only kernel query for a positive pid.
+    let sid = unsafe { libc::getsid(raw_pid) };
+    if sid < 0 {
+        return None;
+    }
+    Some((start, i64::from(sid)))
+}
+
+/// Read a macOS process's working directory and environment, bracketed by `PROC_PIDTBSDINFO`
+/// before and after to verify the same non-zombie incarnation owned by our effective UID.
+#[cfg(target_os = "macos")]
+#[allow(unsafe_code)]
+pub fn process_cwd_and_env(pid: u32) -> io::Result<(std::path::PathBuf, Vec<(String, String)>)> {
+    // SAFETY: geteuid(2) is a read-only query with no pointers or failure mode.
+    let my_uid = unsafe { libc::geteuid() };
+    let raw_pid = libc::pid_t::try_from(pid)
+        .ok()
+        .filter(|&p| p > 0)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "invalid pid"))?;
+    let before = read_macos_bsdinfo(pid)?;
+    if before.pbi_status == libc::SZOMB {
+        return Err(io::Error::from(io::ErrorKind::NotFound));
+    }
+    if before.pbi_pid != pid {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "PROC_PIDTBSDINFO pid mismatch"));
+    }
+    if before.pbi_uid != my_uid {
+        return Err(io::Error::from(io::ErrorKind::PermissionDenied));
+    }
+    let identity = (before.pbi_uid, before.pbi_start_tvsec, before.pbi_start_tvusec);
+
+    let cwd = read_macos_cwd(raw_pid)?;
+    let env = read_macos_procargs2_env(raw_pid)?;
+
+    let after = read_macos_bsdinfo(pid)?;
+    if after.pbi_status == libc::SZOMB
+        || after.pbi_pid != pid
+        || (after.pbi_uid, after.pbi_start_tvsec, after.pbi_start_tvusec) != identity
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "process identity changed during read",
+        ));
+    }
+    Ok((cwd, env))
+}
+
+/// Read a macOS process's environment only when its effective UID matches `uid`, bracketed by
+/// `PROC_PIDTBSDINFO` before and after to guard against PID reuse.
+#[cfg(target_os = "macos")]
+pub fn process_env_for_uid(pid: u32, uid: u32) -> io::Result<Vec<(String, String)>> {
+    let raw_pid = libc::pid_t::try_from(pid)
+        .ok()
+        .filter(|&p| p > 0)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "invalid pid"))?;
+    let before = read_macos_bsdinfo(pid)?;
+    if before.pbi_status == libc::SZOMB {
+        return Err(io::Error::from(io::ErrorKind::NotFound));
+    }
+    if before.pbi_pid != pid {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "PROC_PIDTBSDINFO pid mismatch"));
+    }
+    if before.pbi_uid != uid as libc::uid_t {
+        return Err(io::Error::from(io::ErrorKind::PermissionDenied));
+    }
+    let identity = (before.pbi_uid, before.pbi_start_tvsec, before.pbi_start_tvusec);
+
+    let env = read_macos_procargs2_env(raw_pid)?;
+
+    let after = read_macos_bsdinfo(pid)?;
+    if after.pbi_status == libc::SZOMB
+        || after.pbi_pid != pid
+        || (after.pbi_uid, after.pbi_start_tvsec, after.pbi_start_tvusec) != identity
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "process identity changed during read",
+        ));
+    }
+    Ok(env)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -534,35 +2238,140 @@ mod tests {
         let parent = u32::try_from(unsafe { libc::getppid() }).unwrap();
         assert!(die_with_parent(parent.wrapping_add(1)).is_err(), "a parent other than the one named is gone");
         die_with_parent(parent).unwrap();
-        let mut armed: libc::c_int = 0;
-        // SAFETY: PR_GET_PDEATHSIG writes one c_int through the pointer, which is live for the call.
-        assert_eq!(unsafe { libc::prctl(libc::PR_GET_PDEATHSIG, &mut armed as *mut libc::c_int, 0, 0, 0) }, 0);
-        // SAFETY: as above; disarm so the test process is left as it was.
-        unsafe { libc::prctl(libc::PR_SET_PDEATHSIG, 0 as libc::c_ulong, 0, 0, 0) };
-        assert_eq!(armed, libc::SIGKILL);
+        #[cfg(target_os = "linux")]
+        {
+            let mut armed: libc::c_int = 0;
+            // SAFETY: PR_GET_PDEATHSIG writes one c_int through the pointer, which is live for the call.
+            assert_eq!(unsafe { libc::prctl(libc::PR_GET_PDEATHSIG, &mut armed as *mut libc::c_int, 0, 0, 0) }, 0);
+            // SAFETY: as above; disarm so the test process is left as it was.
+            unsafe { libc::prctl(libc::PR_SET_PDEATHSIG, 0 as libc::c_ulong, 0, 0, 0) };
+            assert_eq!(armed, libc::SIGKILL);
+        }
     }
 
     #[test]
     fn a_thread_reads_its_own_id_cpu_and_bytes() {
-        let tid = thread_id().expect("procfs names this thread");
+        let tid = thread_id().expect("kernel names this thread");
         let target = Duration::from_millis(5);
         let started = std::time::Instant::now();
-        let mut own = thread_cpu().expect("schedstat");
+        let mut own = thread_cpu().expect("thread cpu time");
         let mut spin = 0u64;
         while own < target && started.elapsed() < Duration::from_secs(5) {
             for _ in 0..10_000 {
                 spin = std::hint::black_box(spin).wrapping_add(1);
             }
-            let next = thread_cpu().expect("schedstat");
+            let next = thread_cpu().expect("thread cpu time");
             assert!(next >= own, "thread_cpu regressed: {next:?} < {own:?}");
             own = next;
         }
         let _ = std::hint::black_box(spin);
         assert!(own >= target, "{own:?}");
         assert!(task_cpu(tid).expect("the same thread by id") >= own);
-        let before = thread_read_bytes().expect("rchar");
-        let _ = std::fs::read("/proc/self/status").unwrap();
-        assert!(thread_read_bytes().unwrap() > before);
+        #[cfg(target_os = "linux")]
+        {
+            let before = thread_read_bytes().expect("rchar");
+            let _ = std::fs::read("/proc/self/status").unwrap();
+            assert!(thread_read_bytes().unwrap() > before);
+        }
+        #[cfg(target_os = "macos")]
+        {
+            assert_eq!(thread_read_bytes(), None);
+        }
+    }
+
+    #[test]
+    fn macos_start_usec_packs_and_guards_overflow() {
+        assert_eq!(macos_start_usec(1_700_000_000, 123_456), Some(1_700_000_000_123_456));
+        assert_eq!(macos_start_usec(0, 0), Some(0));
+        assert_eq!(macos_start_usec(u64::MAX, 0), None);
+        assert_eq!(macos_start_usec(i64::MAX as u64 / 1_000_000 + 1, 0), None);
+    }
+
+    #[test]
+    fn parse_macos_procargs2_env_parses_normal_and_rejects_malformed_buffers() {
+        let mut buf = Vec::new();
+        buf.extend_from_slice(&2i32.to_ne_bytes());
+        buf.extend_from_slice(b"/usr/local/bin/claude\0");
+        buf.extend_from_slice(&[0u8; 3]); // alignment NUL padding
+        buf.extend_from_slice(b"claude\0--resume\0");
+        buf.extend_from_slice(b"FLEET_CHAT_NAME=mac-seat\0");
+        buf.extend_from_slice(b"EMPTY=\0");
+        buf.extend_from_slice(b"COMPLEX=a=b=c\0");
+        buf.extend_from_slice(b"NO_EQUALS_SKIPPED\0");
+        buf.extend_from_slice(b"HOME=/mock/user\0");
+        buf.extend_from_slice(b"\0APPLE_TRAILING=ignored\0");
+
+        let parsed = parse_macos_procargs2_env(&buf).expect("valid KERN_PROCARGS2 buffer parses");
+        assert_eq!(
+            parsed,
+            vec![
+                ("FLEET_CHAT_NAME".to_owned(), "mac-seat".to_owned()),
+                ("EMPTY".to_owned(), String::new()),
+                ("COMPLEX".to_owned(), "a=b=c".to_owned()),
+                ("HOME".to_owned(), "/mock/user".to_owned()),
+            ]
+        );
+
+        // Empty envp with zero padding after exec_path and an empty argv string.
+        let mut empty_env = Vec::new();
+        empty_env.extend_from_slice(&2i32.to_ne_bytes());
+        empty_env.extend_from_slice(b"/bin/sh\0");
+        empty_env.extend_from_slice(b"sh\0\0");
+        assert_eq!(parse_macos_procargs2_env(&empty_env).unwrap(), Vec::new());
+
+        // Truncated argc (< 4 bytes).
+        assert_eq!(
+            parse_macos_procargs2_env(&[1, 2]).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+        // Negative argc.
+        let mut neg = Vec::new();
+        neg.extend_from_slice(&(-1i32).to_ne_bytes());
+        neg.extend_from_slice(b"/bin/sh\0");
+        assert_eq!(
+            parse_macos_procargs2_env(&neg).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+        // Unterminated exec_path.
+        let mut bad_exec = Vec::new();
+        bad_exec.extend_from_slice(&1i32.to_ne_bytes());
+        bad_exec.extend_from_slice(b"/bin/sh");
+        assert_eq!(
+            parse_macos_procargs2_env(&bad_exec).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+        // Truncated argv (fewer than argc strings).
+        let mut short_argv = Vec::new();
+        short_argv.extend_from_slice(&3i32.to_ne_bytes());
+        short_argv.extend_from_slice(b"/bin/sh\0\0sh\0-c\0");
+        assert_eq!(
+            parse_macos_procargs2_env(&short_argv).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+        // Unterminated envp entry.
+        let mut bad_env = Vec::new();
+        bad_env.extend_from_slice(&1i32.to_ne_bytes());
+        bad_env.extend_from_slice(b"/bin/sh\0sh\0KEY=UNTERMINATED");
+        assert_eq!(
+            parse_macos_procargs2_env(&bad_env).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+    }
+
+    #[test]
+    fn pid_alive_and_process_life_sid_read_self_and_refuse_invalid_pids() {
+        let me = std::process::id();
+        assert!(pid_alive(me));
+        assert!(!pid_alive(0));
+        assert!(!pid_alive(u32::MAX));
+        assert!(!pid_alive(999_999_999));
+
+        let (start, sid) = process_life_sid(me).expect("self process_life_sid reads");
+        assert!(start > 0);
+        assert!(sid > 0);
+        assert_eq!(Some(start), process_starttime(me).and_then(|s| u64::try_from(s).ok()));
+        assert_eq!(process_life_sid(0), None);
+        assert_eq!(process_life_sid(999_999_999), None);
     }
 
     #[test]
@@ -576,9 +2385,6 @@ mod tests {
         assert_eq!(process_starttime(999_999_999), None);
     }
 
-    /// PreToolUse p50 is 84 ms against gen3's 10 (local-ai job_30b9f2f4). `handle_policy` counts the
-    /// client's births before the rules run, and that count opened every process's stat. A two-process
-    /// tree beside two thousand others must open two stat files, not the machine.
     #[test]
     fn a_hook_birth_count_reads_the_clients_tree_not_every_process() {
         let root = std::env::temp_dir().join(format!("g5proc-{}-{}", std::process::id(), line!()));
@@ -609,6 +2415,129 @@ mod tests {
             tree.stats_read, tree.processes
         );
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    fn build_procargs2(argc: i32, exec_path: &[u8], pad_after_exec: usize, argv: &[&[u8]], pad_after_argv: usize, envp: &[&[u8]]) -> Vec<u8> {
+        let mut buf = Vec::new();
+        buf.extend_from_slice(&argc.to_ne_bytes());
+        buf.extend_from_slice(exec_path);
+        buf.push(0);
+        buf.extend(std::iter::repeat_n(0u8, pad_after_exec));
+        for arg in argv {
+            buf.extend_from_slice(arg);
+            buf.push(0);
+        }
+        buf.extend(std::iter::repeat_n(0u8, pad_after_argv));
+        for env in envp {
+            buf.extend_from_slice(env);
+            buf.push(0);
+        }
+        buf
+    }
+
+    #[test]
+    fn kern_procargs2_parses_exec_path_padding_argv_and_envp() {
+        let raw = build_procargs2(
+            3,
+            b"/usr/local/bin/claude",
+            5,
+            &[b"claude", b"", b"--resume"],
+            3,
+            &[b"FLEET_CHAT_NAME=mac-agent", b"CLAUDE_CONFIG_DIR=/work/demo/.claude"],
+        );
+        let parsed = parse_kern_procargs2(&raw).expect("valid KERN_PROCARGS2 must parse");
+        assert_eq!(parsed.exec_path, b"/usr/local/bin/claude");
+        assert_eq!(parsed.argv, vec![b"claude".to_vec(), Vec::new(), b"--resume".to_vec()]);
+        assert_eq!(
+            parsed.envp,
+            vec![b"FLEET_CHAT_NAME=mac-agent".to_vec(), b"CLAUDE_CONFIG_DIR=/work/demo/.claude".to_vec()]
+        );
+        assert_eq!(parsed.cmdline_bytes(), b"claude\0\0--resume\0");
+        assert_eq!(parsed.environ_bytes(), b"FLEET_CHAT_NAME=mac-agent\0CLAUDE_CONFIG_DIR=/work/demo/.claude\0");
+
+        // argc == 0 with envp only and trailing zero padding
+        let mut zero_argc = build_procargs2(0, b"/bin/zsh", 2, &[], 0, &[b"HOME=/work/demo"]);
+        zero_argc.extend_from_slice(&[0, 0, 0]);
+        let parsed_zero = parse_kern_procargs2(&zero_argc).expect("argc=0 must parse");
+        assert!(parsed_zero.argv.is_empty());
+        assert_eq!(parsed_zero.cmdline_bytes(), b"");
+        assert_eq!(parsed_zero.envp, vec![b"HOME=/work/demo".to_vec()]);
+    }
+
+    #[test]
+    fn kern_procargs2_rejects_truncated_empty_and_malformed_buffers() {
+        assert_eq!(parse_kern_procargs2(&[]), None);
+        assert_eq!(parse_kern_procargs2(&[1, 0, 0]), None);
+        // Negative argc
+        assert_eq!(parse_kern_procargs2(&(-1i32).to_ne_bytes()), None);
+        // Huge argc must not panic or OOM
+        let mut huge = i32::MAX.to_ne_bytes().to_vec();
+        huge.extend_from_slice(b"/bin/sh\0sh\0");
+        assert_eq!(parse_kern_procargs2(&huge), None);
+        // Missing NUL after exec_path
+        let mut no_nul = 1i32.to_ne_bytes().to_vec();
+        no_nul.extend_from_slice(b"/bin/sh");
+        assert_eq!(parse_kern_procargs2(&no_nul), None);
+        // Truncated mid-argv (claims argc=2, only 1 present)
+        let trunc_argv = build_procargs2(2, b"/bin/sh", 1, &[b"sh"], 0, &[]);
+        assert_eq!(parse_kern_procargs2(&trunc_argv), None);
+        // Unterminated trailing envp fragment is ignored without panic
+        let mut trunc_env = build_procargs2(1, b"/bin/sh", 0, &[b"sh"], 0, &[b"OK=1"]);
+        trunc_env.extend_from_slice(b"PARTIAL=no_nul");
+        let parsed = parse_kern_procargs2(&trunc_env).expect("valid argv + 1 complete env must parse");
+        assert_eq!(parsed.envp, vec![b"OK=1".to_vec()]);
+    }
+
+    #[test]
+    fn synthetic_status_and_stat_round_trip() {
+        let status = format_synthetic_status("claude", 42, 501);
+        assert!(status.contains("Name:\tclaude\n"), "got {status:?}");
+        assert!(status.contains("PPid:\t42\n"), "got {status:?}");
+        assert!(status.contains("Uid:\t501\t501\t501\t501\n"), "got {status:?}");
+        assert!(!status.contains("NSpid:"), "Darwin status must be non-namespaced: {status:?}");
+
+        let stat = format_synthetic_stat(123, "my (app)", 42, 123, 99, 1_700_000_000_123_456);
+        assert!(stat.starts_with("123 (my (app)) R 42 123 99 "), "got {stat:?}");
+        assert!(stat.trim_end().ends_with(" 1700000000123456"), "got {stat:?}");
+    }
+
+    #[test]
+    fn process_life_sid_and_host_boot_helpers_read_live_host() {
+        let pid = std::process::id();
+        let (start, sid) = process_life_sid(pid).expect("live process_life_sid must read");
+        assert_eq!(Some(start as i64), process_starttime(pid));
+        assert!(sid > 0, "live process must have positive sid, got {sid}");
+        assert!(host_boot_epoch().is_some_and(|b| b > 0.0), "host_boot_epoch must read");
+        assert!(host_boot_id().is_some_and(|id| !id.is_empty()), "host_boot_id must read");
+    }
+
+    #[test]
+    #[allow(unsafe_code)]
+    fn cross_platform_self_identity_and_timing_helpers_read_live_host() {
+        let pid = std::process::id();
+        let (comm, ppid) = process_comm_and_ppid(pid).expect("self process_comm_and_ppid reads");
+        assert!(!comm.is_empty(), "self comm must be non-empty");
+        assert!(ppid > 0, "self ppid must be positive, got {ppid}");
+        assert_eq!(process_comm_and_ppid(0), None);
+        assert_eq!(process_comm_and_ppid(999_999_999), None);
+
+        let (pgid, sid) = own_pgid_and_sid();
+        // SAFETY: getpgrp(2) and getsid(0) are read-only POSIX queries.
+        let expected_pgid = u32::try_from(unsafe { libc::getpgrp() }).ok().filter(|&v| v > 0);
+        let expected_sid = u32::try_from(unsafe { libc::getsid(0) }).ok().filter(|&v| v > 0);
+        assert_eq!(pgid, expected_pgid);
+        assert_eq!(sid, expected_sid);
+        assert!(pgid.is_some_and(|v| v > 0));
+        assert!(sid.is_some_and(|v| v > 0));
+
+        let age = process_age_secs().expect("process_age_secs reads");
+        assert!(age.is_finite() && (0.0..86_400.0).contains(&age), "unexpected process age: {age}");
+        let started = process_started_epoch().expect("process_started_epoch reads");
+        let now = crate::time::UtcTimestamp::now().expect("now").as_unix_f64();
+        assert!(
+            started.is_finite() && started > 1_700_000_000.0 && started <= now + 1.0,
+            "unexpected process_started_epoch: {started} vs now {now}"
+        );
     }
 }
 
@@ -658,5 +2587,56 @@ mod hardening_tests {
         if let Some(init_start) = process_starttime(1) {
             assert!(!kill_if_same(1, init_start));
         }
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    #[allow(unsafe_code)]
+    fn signal_verified_guards_self_pgid_reuse_and_targets_group_or_pid() {
+        use std::os::unix::process::CommandExt;
+        use std::process::{Command, Stdio};
+
+        assert_eq!(signal_verified(0, 1, SIGTERM).unwrap(), VerifiedSignalOutcome::RefusedSelf);
+        assert_eq!(signal_verified(1, 1, SIGTERM).unwrap(), VerifiedSignalOutcome::RefusedSelf);
+        let me = std::process::id();
+        let (_, me_start) = process_state_and_starttime(me).expect("self starttime");
+        assert_eq!(signal_verified(me, me_start, SIGTERM).unwrap(), VerifiedSignalOutcome::RefusedSelf);
+        let own_pgid = unsafe { libc::getpgrp() };
+        if let Ok(pg_u32) = u32::try_from(own_pgid) {
+            if pg_u32 > 1 {
+                assert_eq!(signal_verified(pg_u32, 1, SIGTERM).unwrap(), VerifiedSignalOutcome::RefusedSelf);
+            }
+        }
+
+        // Group leader: mismatched start time -> Skipped, matching start time -> SignaledGroup.
+        let mut group_child = Command::new("sleep")
+            .arg("60")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .process_group(0)
+            .spawn()
+            .expect("spawn group leader");
+        let gpid = group_child.id();
+        let (_, gstart) = process_state_and_starttime(gpid).expect("group leader start");
+        assert_eq!(
+            signal_verified(gpid, gstart.wrapping_add(1), SIGTERM).unwrap(),
+            VerifiedSignalOutcome::Skipped
+        );
+        assert_eq!(signal_verified(gpid, gstart, SIGTERM).unwrap(), VerifiedSignalOutcome::SignaledGroup);
+        let _ = group_child.wait();
+
+        // Non-group-leader (inherits test's pgid): matching start time -> SignaledPid (never group).
+        let mut shared_child = Command::new("sleep")
+            .arg("60")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn shared-group child");
+        let spid = shared_child.id();
+        let (_, sstart) = process_state_and_starttime(spid).expect("shared child start");
+        assert_eq!(signal_verified(spid, sstart, SIGTERM).unwrap(), VerifiedSignalOutcome::SignaledPid);
+        let _ = shared_child.wait();
     }
 }

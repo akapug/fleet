@@ -1,30 +1,6 @@
-//! The seat freezer: gen3 `fleetd/seats/freezeverb.py` (the cgroup v2 writer the readers already parse), the
-//! `fleet seat freeze` / `fleet seat thaw` verbs over it, and the sweep that releases a dated freeze.
-//!
 //! ONE WRITER. The wall front ([`crate::wallfront::NativeFreezer`]) and the verbs freeze and thaw through the same
 //! functions here, so a record the front wrote is the record `fleet seat thaw` removes, and the reads
 //! ([`crate::lifecycle::read_freeze`], duty 10's burn lines) judge the bytes both wrote.
-//!
-//! - **The record** `<global>/.state/<proxy.freeze_record_dir>/<seat>.json` (freezeverb.py:67-71): written under
-//!   `<record>.lock` before any unit is frozen, removed after the kernel reads every unit thawed, with one `thawed`
-//!   row appended to `thawed.jsonl` beside it (freezeverb.py:76-79, the only trace a thaw leaves).
-//! - **What is frozen**: the leaf `.scope`/`.service` units of the seat's `agents-<fold>.slice` that hold processes and
-//!   not this one (freezeverb.py:120-131). The slice itself is never frozen.
-//! - **The kernel**: `1`/`0` into each unit's `cgroup.freeze`, read back through `cgroup.events` until it settles within
-//!   `proxy.freeze_verify_s` (freezeverb.py:197-221). A failed freeze undoes itself; a failed thaw leaves the record.
-//!
-//! THE DEADMAN IS THE SWEEP. gen3 armed a detached shell per freeze that thawed at `until` plus
-//! `proxy.freeze_deadman_grace_s`. Those processes died with the box (12-07: all four deadmen named by live records were
-//! gone), and a freeze record outlived them. Here the release is [`sweep`], run by the wall front's process every
-//! `proxy.freeze_reprobe_s`: a record past its horizon plus the grace is thawed, and a dated quota hold the wall front
-//! wrote ([`WALL_HOLD_REASON`]) is thawed as soon as its pool reads headroom on a reading taken after the freeze, even when
-//! no front holds it any more (12-07 01:30 PT: one worker seat stayed frozen until 12-10 after its front was gone, and
-//! was thawed by hand). A freeze a hand made (`--because` words) is released only at its horizon or by `fleet seat thaw`.
-//!
-//! THE NOTE AND THE PANE (gen3 interrupts.py, freezeverb.py `_pid_targets`): [`freeze_noted`] leaves the frozen seat its line
-//! ([`crate::notes`]), and [`Target::Pane`] freezes a pane-host seat's own per-pty `.scope`, proven by the pane handle every
-//! process in it carries. NOT CARRIED: the signal to a gen3 deadman (a surviving one finds the record gone at its horizon
-//! and removes nothing).
 
 use crate::lifecycle::{freeze_path, read_freeze, FreezeRecord, FREEZE_RECORD_DIR};
 use fleetd_infra::fs::{create_private_dirs, open_no_follow, read_regular, replace_atomic, LockGuard, ReplaceOptions};
@@ -39,14 +15,12 @@ use std::time::{Duration, Instant};
 
 /// freezeverb.py `USAGE`.
 pub const USAGE: &str = "usage: fleet seat freeze <seat> --until T --because \"TEXT\" [--json]\n       fleet seat thaw <seat> [--json]";
-/// The reason the wall front writes on a dated quota hold (gen3 wallhold.py:234, gen5 wallfront.rs `hold`).
 pub const WALL_HOLD_REASON: &str = "wall-front dated quota hold";
 /// The `deadman` a verb's freeze records: no process, the sweep releases it at its horizon.
 pub const SWEEP_DEADMAN: &str = "fleetd:freeze-sweep";
 /// The `by` of a thaw the sweep made.
 pub const SWEEP_BY: &str = "freeze-sweep";
 
-/// The settings one freeze, thaw or sweep reads (gen3 defaults: defaults.d/seats.json, quota.json).
 #[derive(Debug, Clone)]
 pub struct Knobs {
     pub global: PathBuf,
@@ -55,14 +29,10 @@ pub struct Knobs {
     pub verify_s: f64,
     /// freezeverb.py `deadman_grace` (255-260): `max(1, min(deadman_grace_s, overdue_grace_s - verify_s - 1))`.
     pub grace_s: f64,
-    /// freezeverb.py `_arm` (283) / `deadman_script` (261-273, task/7247, task/11868): `float` of
-    /// `proxy.freeze_thaw_retry_s` — the seconds the deadman waits between thaw attempts when a thaw fails,
-    /// retrying up to `proxy.freeze_deadman_tries` times while the freeze record still names it.
     pub thaw_retry_s: f64,
 }
 
 impl Knobs {
-    /// Over one settings lookup (the file's value, else gen3's shipped default).
     pub fn of(global: &Path, get: &dyn Fn(&str) -> Option<Value>) -> Knobs {
         let num = |k: &str, d: f64| get(k).and_then(|v| v.as_f64()).filter(|v| v.is_finite()).unwrap_or(d);
         let text = |k: &str, d: &str| get(k).and_then(|v| v.as_str().map(str::to_owned)).filter(|s| !s.is_empty()).unwrap_or_else(|| d.to_owned());
@@ -88,7 +58,6 @@ impl Knobs {
     fn root(&self) -> PathBuf { fs::canonicalize(&self.cgroup_root).unwrap_or_else(|_| self.cgroup_root.clone()) }
 }
 
-// ---- the kernel (freezeverb.py:105-221) -------------------------------------------------------------------------------
 
 fn fold_seat(seat: &str) -> String {
     seat.chars().map(|c| if c.is_ascii_alphanumeric() { c.to_ascii_lowercase() } else { '_' }).collect()
@@ -202,11 +171,9 @@ fn write_record(path: &Path, rec: &FreezeRecord) -> Result<(), String> {
     replace_atomic(path, &bytes, ReplaceOptions { mode: 0o600 }).map_err(|e| format!("the freeze record would not write ({e})"))
 }
 
-/// Under the record's lock: one `thawed` row, then the record removed (freezeverb.py:432-444).
 fn remove_record(k: &Knobs, seat: &str, by: Option<&str>, now: f64, rec: &FreezeRecord) -> Result<(), String> {
     let path = freeze_path(&k.global, &k.freeze_dir, seat);
     let _guard = lock_of(&path)?;
-    // The row carries the record as it stood on disk (gen3 dumps the dict it read), never a re-typed copy.
     let frozen = read_regular(&path).ok().and_then(|b| fleetd_infra::json::decode::<Value>(&b).ok()).unwrap_or_else(|| json!(rec));
     let row = json!({"kind": "thawed", "seat": seat, "by": by, "at": now, "frozen": frozen});
     let mut line = serde_json::to_vec(&row).map_err(|e| format!("thawed row: {e}"))?;
@@ -303,7 +270,6 @@ pub enum Target<'a> {
 /// Whether the seat has its own `agents-<fold>.slice` here (the slice path of [`freeze`]).
 pub fn has_slice(k: &Knobs, seat: &str) -> bool { find_slice_dir(&k.root(), seat).is_some() }
 
-/// The environment name a pane host gives every process in a pane (gen3 procs.py `PANE_ENV`).
 pub const PANE_ENV: &str = "ORCA_TERMINAL_HANDLE";
 
 fn unit_name(name: &str) -> bool {
@@ -357,10 +323,6 @@ fn pane_targets(root: &Path, seat: &str, pids: &[i32], handle: &str, proc_root: 
     Ok(found)
 }
 
-/// gen3 `interrupts.freeze` (interrupts.py:266-296): [`freeze`] with the frozen seat's note around it. The note is PENDING
-/// before the freezer runs and `typed` only when this call's record stands afterwards (else `failed`, and the seat reads
-/// nothing). A note that will not write refuses a hand's freeze (`required`) and nothing is frozen; a meter's freeze runs
-/// without it, since its fallback, a stopped pane, tells the seat less.
 #[allow(clippy::too_many_arguments)]
 pub fn freeze_noted(k: &Knobs, seat: &str, until: f64, reason: &str, by: Option<&str>, deadman: &str, target: &Target<'_>, ask: &crate::notes::Ask<'_>, required: bool, now: f64) -> Result<Froze, String> {
     let before = read_freeze(&k.global, &k.freeze_dir, seat).0.and_then(|r| r.generation);
@@ -432,8 +394,7 @@ pub struct Swept {
     pub failed: Vec<String>,
 }
 
-/// Why a record is due for release now, or None. The horizon is every record's (gen3's deadman, `until + grace`); a
-/// pool's headroom releases only a dated quota hold the wall front wrote, on a reading taken after the freeze.
+/// Why a record is due for release now, or None.
 pub fn due(k: &Knobs, seat: &str, rec: &FreezeRecord, now: f64, headroom: Headroom<'_>) -> Option<String> {
     let until = rec.until.filter(|u| u.is_finite())?;
     if now >= until + k.grace_s {

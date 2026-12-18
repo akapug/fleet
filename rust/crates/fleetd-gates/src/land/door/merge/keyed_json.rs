@@ -7,9 +7,9 @@ use fleetd_infra::{
 };
 use std::collections::{HashMap, HashSet};
 
-/// The shipped settings catalogs (fleetd-store's shipped_fleet.json and shipped_fab.json): one object each, its settings
-/// under "keys". Lanes add settings to both all day, so a line merge called two disjoint additions a conflict (12-12:
-/// shipped_fab.json decided 7 train conflicts after 02:00Z while shipped_fleet.json, merged here, decided none).
+/// The shipped settings catalogs (fleetd-store's shipped_fleet.json and shipped_fab.json): one object each, its
+/// settings under "keys". Lanes add settings to both all day, so a line merge called two disjoint additions a
+/// conflict.
 pub(super) const SHIPPED_CATALOGS: &str = "rust/crates/fleetd-store/src/settings/shipped_*.json";
 
 // Preserve base order, then append new keys in ours/theirs order, like keyed JSONL.
@@ -167,7 +167,7 @@ mod tests {
         let base = r#"{"schema":1,"keys":{"kept":{"doc":"café\nline"},"gone":null,"edit":{"default":[1,2]}}}"#;
         let ours = r#"{"schema":1,"keys":{"kept":{"doc":"café\nline"},"edit":{"default":[1,2]},"new":null}}"#;
         let theirs = r#"{"keys":{"kept":{"doc":"café\nline"},"gone":null,"edit":{"default":[2,1]},"other":true},"schema":1}"#;
-        let policy = MergePolicy::default_gen5();
+        let policy = MergePolicy::default_current();
         let merged = policy.merge(SHIPPED_FLEET_PATH, base, ours, theirs);
         let output = merged.merged().expect("independent settings compose");
         assert_eq!(
@@ -192,7 +192,7 @@ mod tests {
 
     #[test]
     fn catalog_treats_each_setting_as_atomic() {
-        let policy = MergePolicy::default_gen5();
+        let policy = MergePolicy::default_current();
         let base = r#"{"keys":{"a":{"default":1,"doc":"old"}}}"#;
         let edited = r#"{"keys":{"a":{"default":2,"doc":"old"}}}"#;
         let other_edit = r#"{"keys":{"a":{"default":1,"doc":"new"}}}"#;
@@ -256,7 +256,7 @@ mod tests {
                 );
             }
         }
-        let invalid_catalog = MergePolicy::default_gen5().merge(
+        let invalid_catalog = MergePolicy::default_current().merge(
             SHIPPED_FLEET_PATH,
             r#"{"keys":{}}"#,
             r#"{"keys":[]}"#,
@@ -271,7 +271,7 @@ mod tests {
     #[test]
     fn shipped_catalog_renders_idempotently_without_changing_values() {
         let fleet = include_str!("../../../../../fleetd-store/src/settings/shipped_fleet.json");
-        let policy = MergePolicy::default_gen5();
+        let policy = MergePolicy::default_current();
         for (path, shipped) in [(SHIPPED_FLEET_PATH, fleet), (SHIPPED_FAB_PATH, SHIPPED_FAB)] {
             let doc = json::decode_strict(shipped.as_bytes()).expect("shipped catalog is strictly valid");
             assert!(doc["keys"].as_object().is_some_and(|keys| !keys.is_empty()));
@@ -284,7 +284,7 @@ mod tests {
 
     #[test]
     fn fab_catalog_composes_two_lanes_settings_and_names_a_setting_both_changed() {
-        let policy = MergePolicy::default_gen5();
+        let policy = MergePolicy::default_current();
         let add = |line: &str| SHIPPED_FAB.replacen("  \"keys\": {\n", &format!("  \"keys\": {{\n    {line},\n"), 1);
         let ours = add(r#""land.ours_new": {"type":"int","default":1,"doc":"ours"}"#);
         let theirs = add(r#""land.theirs_new": {"type":"int","default":2,"doc":"theirs"}"#);

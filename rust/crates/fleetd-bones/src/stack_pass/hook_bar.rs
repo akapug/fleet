@@ -1,27 +1,10 @@
-//! The hub's hook bar over two windows (Gen3 `fleetd/bones/stack.py` `steady_hook`, `window_hook`, `hook_bar`,
-//! gen3 hotfix 1406c6534f55). The bar answers one question - is a seat waiting on the hook front *now* - so it judges
-//! the last `stack.hook_recent_window_s` of both fronts' steady calls (`window_hook`), and prints the since-start steady
-//! reading (`steady_hook`) beside it as a diagnostic. The since-start ring keeps a bad flip window for up to
-//! `hook_tail.keep_minutes`, so on its own it cannot tell "bad now" from "was bad at the flip" (12-03 9:22am PT: 1,460 ms
-//! since start while the last 65 s were 441 calls, 0 handed back). With too few calls in the window, or no window group
-//! from a front, the since-start reading judges and the window says why it could not.
-//!
-//! This is the duty 5 judging layer: it consumes a reading whose window groups are already shaped. Building each front's
-//! window group (the tail meter, gen3 `fleetd/hooks/tail.py` Meter._window and `tailmeter.rs` FrontTail) is the separate
-//! "duty 5 hook tail meter port" the ledger case file still owes.
 
 use super::{both_fronts, fmt_g, HistGroup, HistWindow, LayerState, NativeFronts, P99_MIN_SAMPLES};
 
-/// Gen3 `stack.hook_recent_window_s`: seconds of steady hook calls the bar judges. Whole minutes, at most
-/// `hook_tail.keep_minutes` (fleetd/defaults.d/bones.json, hotfix 1406c6534f55).
 pub const HOOK_RECENT_WINDOW_S: f64 = 900.0;
-/// Gen3 `stack.hook_recent_min_calls`: steady calls the last window must hold, across both fronts, before it judges.
-/// Never under 100 - below that a nearest-rank p99 is the window's slowest call.
 pub const HOOK_RECENT_MIN_CALLS: u64 = 100;
 
-/// The named bounds the hook bar reads. Each names its gen3 setting (fleetd/defaults.d/bones.json) with gen3's default,
-/// so the bar has one source of truth; a state root's flat settings.json overrides them through the duty 5 settings
-/// layer when the hub look reads it.
+/// The named bounds the hook bar reads.
 #[derive(Clone, Copy, Debug)]
 pub struct HookBarSettings {
     pub recent_window_s: f64,
@@ -41,7 +24,6 @@ impl Default for HookBarSettings {
     }
 }
 
-/// The Python front's tail summary (gen3 `fleetd/hooks/tail.py` `Meter.summary`), the reading shape the bar consumes.
 #[derive(Clone, Debug, Default)]
 pub struct PythonTail {
     /// The since-start steady group (over the retained minutes); `both_fronts`' python half.
@@ -98,8 +80,6 @@ pub struct HookBar {
     pub text: String,
 }
 
-/// Gen3 `native_warming`: `(age_s, start_window_s, served, handed_back)` while a native front is inside its own start
-/// window (a restart's counters began at zero, so no steady number of it exists yet), else None.
 fn native_warming(native: &NativeFronts) -> Option<(f64, f64, u64, u64)> {
     let age = native.age_s?;
     let window = native.start_window_s?;
@@ -116,7 +96,6 @@ fn hook_number(value: Option<u64>, censored: bool) -> String {
     }
 }
 
-/// Gen3 `_span`: "15 min" for a whole number of minutes, else "{n}s".
 fn span(seconds: f64) -> String {
     if seconds.rem_euclid(60.0) == 0.0 {
         format!("{} min", fmt_g(seconds / 60.0))
@@ -125,9 +104,6 @@ fn span(seconds: f64) -> String {
     }
 }
 
-/// Gen3 `_judge_hook`: `(state, p99_ms)` of a both-fronts group against `bar`. Unmeasured with too few or censored
-/// calls, an error, or an upper bin edge whose bin straddles the bar (an upper edge is not an exact percentile and
-/// cannot choose a side).
 fn judge_hook(
     group: Option<&super::BothFrontsResult>,
     need: u64,
@@ -160,10 +136,6 @@ fn bin_of(native: Option<&NativeFronts>, tail: Option<&PythonTail>) -> u64 {
         .unwrap_or(0)
 }
 
-/// Gen3 `steady_hook`: the bar over the steady walls a seat waits for across both fronts (`both_fronts`) over the
-/// retained minutes, against `stack.hub.hook_p99_ms`; None when neither front's tail was read. A restart's start window
-/// reads warming with what it last read, never the zeroed native half beside Python's walls. The lifetime total prints
-/// beside it as a diagnostic, never a second health verdict (not even UNKNOWN, which would keep a healthy hub unknown).
 pub fn steady_hook(settings: &HookBarSettings, r: &HookReading) -> Option<SteadyHook> {
     let (tail, native) = (r.tail, r.native);
     if tail.is_none() && native.is_none() {
@@ -230,11 +202,6 @@ pub fn steady_hook(settings: &HookBarSettings, r: &HookReading) -> Option<Steady
     })
 }
 
-/// Gen3 `window_hook`: the steady calls both fronts answered in the last `stack.hook_recent_window_s` (each front's
-/// `window` group), merged by call as the steady bar merges them (`both_fronts`); None when neither front's tail was
-/// read. A native front that gives no window group (an older fleetd-rs) says so and judges nothing here, so the
-/// since-start reading keeps judging. A window under `stack.hook_recent_min_calls` is UNMEASURED, never a confident
-/// number.
 pub fn window_hook(settings: &HookBarSettings, r: &HookReading) -> Option<WindowHook> {
     let (tail, native) = (r.tail, r.native);
     if tail.is_none() && native.is_none() {
@@ -251,10 +218,6 @@ pub fn window_hook(settings: &HookBarSettings, r: &HookReading) -> Option<Window
         need,
         text: String::new(),
     };
-    // Substitute each front's window group for its answered/handed-back halves, so both_fronts merges the window. A
-    // native front present in the reading must carry a window group; an older fleetd-rs that gives none says so and
-    // judges nothing here, so the since-start reading keeps judging (gen3 window_hook: `if isinstance(native, dict) and
-    // "answered" in native: window = native.get("window"); if not isinstance(window, dict): return "unread: ..."`).
     let mut native_eff = native.cloned();
     if let Some(n) = native {
         match &n.window {
@@ -309,10 +272,6 @@ pub fn window_hook(settings: &HookBarSettings, r: &HookReading) -> Option<Window
     Some(out)
 }
 
-/// Gen3 `hook_bar`: the hub's hook bar. It judges the last `stack.hook_recent_window_s` of both fronts' steady calls
-/// (`window_hook`) once that has enough calls, and prints the since-start steady reading (`steady_hook`) beside it as a
-/// diagnostic; with too few calls in the window, or no window group from a front, the since-start reading judges and the
-/// window says why it could not. None when neither front's tail was read.
 pub fn hook_bar(settings: &HookBarSettings, r: &HookReading) -> Option<HookBar> {
     let steady = steady_hook(settings, r)?;
     let window = window_hook(settings, r);

@@ -1,36 +1,8 @@
-//! The word-extraction laws the map index's folds run, vendored inside duty 11's port of
-//! `fleetd/agentmap.py` (gen4 `fleetd-wordindex` row.rs/tokens.rs/ts.rs/words.rs + fleetd-chat
-//! pyfloat.rs). The gen4 crate is duty 9's ledger cone; until it lands, the map index carries the
-//! four pieces it calls — `row_words`, `WORD_CHARS`, `parse_ts_epoch`, `words_blob_*` — here, byte
-//! for byte where the source allows. When duty 9's crate lands, this module is the dedupe point.
-//!
-//! The rules ported verbatim:
-//! - a word is a maximal run of TERM characters `[a-z0-9_./#:@+-]` cut at WORD_CHARS (40) bytes,
-//!   plus, for every punctuation character inside a run that is followed by at least one term
-//!   character, the run of term characters after it cut at 40 (`agentmap._TERM` + `agentmap._INNER`);
-//! - `row_words` is `json.loads` -> dict-only -> `str(text or "")` -> the escape-aware intersection
-//!   of the text's words with the raw line's words (`agentmap.row_words`);
-//! - `parse_ts_epoch` is Python's strip, then fleetd-infra time.rs `parse_ts_epoch` (gen3
-//!   `fleetd/pk.py`'s one copy: one trailing `Z`, the `24:00` end-of-day arm, the three `time.strptime`
-//!   formats with `_strptime`'s field patterns and calendar validation);
-//! - text is decoded `utf-8`/`replace` then lowercased before tokenizing, as every Python call site
-//!   does.
-//!
-//! Gen5 substitutions, named:
-//! - `json.loads` is `serde_json`: a JSON integer wider than u64/i64 reads None where Python keeps
-//!   a bigint (no fleet chat row carries one), `NaN`/`Infinity` literals read None where Python
-//!   parses them (no fleet chat row carries one), and a UTF-16/32 BOM'd row reads torn (the gen4
-//!   port's documented edge, unchanged);
-//! - `Json::Int(digits)` (Python's arbitrary-precision int text) reads through serde's i64/u64 —
-//!   `str()` of either is the same digits for every value serde holds;
-//! - `Json::Float` `str()` goes through the CPython `repr(float)` port below (`pyfloat`), the same
-//!   function gen4's row.rs calls.
 
 use serde_json::Value;
 use std::borrow::Cow;
 use std::collections::HashSet;
 
-// ---------------------------------------------------------------- tokens (gen4 tokens.rs, verbatim)
 
 /// `agentmap.WORD_CHARS`: the longest word the index keeps.
 pub const WORD_CHARS: usize = 40;
@@ -96,7 +68,6 @@ pub fn join(set: &HashSet<&[u8]>) -> Vec<u8> {
     out
 }
 
-// ---------------------------------------------------------------- words (gen4 words.rs, verbatim)
 
 /// The space-joined wordblob for `data` as the fold reads it.
 pub fn words_blob_bytes(data: &[u8]) -> Vec<u8> {
@@ -110,7 +81,6 @@ pub fn words_blob_str(text: &str) -> Vec<u8> {
     join(&words_of_lowered(lowered.as_bytes()))
 }
 
-// ---------------------------------------------------------------- pyfloat (gen4 fleetd-chat pyfloat.rs, verbatim)
 
 /// CPython `repr(float)` / `json.dumps(float)` formatting, std-only. `json.dumps` writes a float
 /// with `float_repr_style == "short"`: the shortest digit string that round-trips, laid out fixed
@@ -185,7 +155,6 @@ mod pyfloat {
     }
 }
 
-// ---------------------------------------------------------------- ts (gen4 fleetd-wordindex ts.rs, adapted)
 
 /// `parse_ts_epoch(value)`: the epoch, or None. Only a JSON string is a timestamp; every other
 /// value is None, as `isinstance(value, str)` gates it in Python.
@@ -194,8 +163,7 @@ pub fn parse_ts_epoch(value: Option<&Value>) -> Option<i64> {
     fleetd_infra::time::parse_ts_epoch(s.trim_matches(py_space)).map(|epoch| epoch as i64)
 }
 
-/// `parse_ts_epoch` on an already-extracted string (the chat fold's `m.get("ts")` Str arm). gen3 pk.parse_ts_epoch is
-/// fleetd-infra time.rs `parse_ts_epoch`, the one copy; Python's `str.strip` set, `\x1c`-`\x1f` with it, first.
+/// `parse_ts_epoch` on an already-extracted string (the chat fold's `m.get("ts")` Str arm).
 pub fn parse_ts_epoch_str(s: &str) -> Option<i64> {
     fleetd_infra::time::parse_ts_epoch(s.trim_matches(py_space)).map(|epoch| epoch as i64)
 }
@@ -206,7 +174,6 @@ fn py_space(c: char) -> bool {
     c.is_whitespace() || ('\u{1c}'..='\u{1f}').contains(&c)
 }
 
-// ---------------------------------------------------------------- row (gen4 fleetd-wordindex row.rs, serde_json)
 
 /// What `row_words` answers for one raw row (no trailing newline).
 pub enum Row {
@@ -333,10 +300,7 @@ fn contains(haystack: &[u8], needle: &[u8]) -> bool {
     false
 }
 
-/// `str(m.get(key) or "")` for any row key: None for the Fallback arm (a truthy array/object —
-/// Python `repr`), the scalar's `str()` otherwise. Shared by `row_words` (`text`) and the
-/// searchindex fold (`text`, `from`). serde_json's `Number` covers gen4's `Json::Int`/`Json::Float`:
-/// an integer prints its digits and a float goes through `pyfloat::repr`, Python's `str(float)`.
+/// `str(m.get(key) or "")` for any row key: None for the Fallback arm (a truthy array/object — Python `repr`), the scalar's `str()` otherwise.
 fn scalar_str(value: Option<&Value>) -> Option<Cow<'_, str>> {
     let v = match value {
         None | Some(Value::Null) => return Some(Cow::Borrowed("")),

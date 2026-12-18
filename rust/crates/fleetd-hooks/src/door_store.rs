@@ -1,8 +1,4 @@
 //! Door-store warm cache and non-spinning `retry_after` / `back_off` / `settle` state machine.
-//!
-//! Ported from Gen3 `rust/crates/fleetd-rulehost/src/door_store.rs` (curing hotfix `8d7137f2bdc1`
-//! and `meld-1796293803`). Uses `fleetd_infra::wait::Waiter` for Linux inotify watches — zero
-//! direct `libc` dependency.
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Component, Path, PathBuf};
@@ -29,7 +25,7 @@ pub struct DoorStoreConfig {
     pub max_bundle_bytes: u64,
     /// The most scope dirs the cache keys anything by (bundles, per-dir counters and backoffs). Past it every key whose
     /// dir is gone is dropped, then the per-dir counters (diagnostics) start again; a live dir's bundle stays, so the
-    /// door index on disk bounds the rest (12-07 heap census: one key per dir ever asked, never dropped).
+    /// door index on disk bounds the rest.
     pub max_scope_dirs: usize,
 }
 
@@ -68,8 +64,6 @@ pub enum Retry {
     /// (unless a snapshot is already cached). Prevents lost publishes in the fill/settle window
     /// (`meld-1796293803`).
     Now,
-    /// Failed or stale, with no event since the fill began: back off so a persistently stale
-    /// manifest/bundle never spins the warm thread (`8d7137f2bdc1`).
     Later,
 }
 
@@ -249,16 +243,12 @@ impl DoorStoreCache {
         }
     }
 
-    /// Whether `dir` currently has a live kernel watch. A cached view may only vouch while this
-    /// holds: edits made while the directory went unwatched raise no event, so the cache would
-    /// otherwise serve a view that predates the gap (gen3 `61cc097e071d`).
+    /// Whether `dir` currently has a live kernel watch.
     fn watching(&self, dir: &Path) -> bool {
         self.waiter.watching(dir)
     }
 
-    /// A watch (re)placed on `scope_dir` after it went unwatched raises no event for edits made
-    /// during the gap. When the directory already holds a cached view, drop it and queue exactly
-    /// one re-derivation so the gap is republished (gen3 `61cc097e071d`).
+    /// A watch (re)placed on `scope_dir` after it went unwatched raises no event for edits made during the gap.
     fn catch_up_scope_gap(&mut self, scope_dir: &Path) {
         let scope_stale = self.by_scope.contains_key(scope_dir);
         let gloss_stale = self.gloss_by_scope.contains_key(scope_dir);
@@ -525,8 +515,6 @@ impl DoorStoreCache {
         }
     }
 
-    /// The cached view vouches only while the directory holds a live watch: a view cached while
-    /// unwatched may predate edits no event ever reported (gen3 `61cc097e071d`).
     pub fn cached_scope(&self, scope: &Path) -> Option<Arc<ScopeSnapshot>> {
         if !self.watching(scope) {
             return None;
@@ -1013,10 +1001,6 @@ mod tests {
         })
     }
 
-    /// Oracle for gen3 hotfix `61cc097e071d` (blackbox
-    /// `gen3-hotfix-61cc097e071d-a-recovered-store-watch-catches-up-its-gap.json`):
-    /// a view cached while its directory had no watch must not vouch, and the watch placed
-    /// afterwards re-derives it once so edits made during the gap are published.
     #[test]
     fn a_watch_placed_after_a_gap_rederives_the_cached_view() {
         let Ok(mut cache) = DoorStoreCache::new(DoorStoreConfig::default()) else {

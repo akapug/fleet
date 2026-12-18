@@ -394,14 +394,12 @@ impl StoreEntry {
         subdir_for_type(&self.entry_type)
     }
 
-    /// Gen3 `load.py:scope_label`: explicit `project` or `project:<P>` scope, else `<owner> (derived)`.
     pub(crate) fn scope_label(&self) -> String {
         self.explicit_project()
             .map(str::to_string)
             .unwrap_or_else(|| format!("{} (derived)", self.project_owner()))
     }
 
-    /// Gen3 `entry['class']`: `"certain"` for priors at 1.0, else entry type.
     pub(crate) fn entry_class(&self) -> &str {
         if self.entry_type == "prior" && self.confidence >= 1.0 {
             "certain"
@@ -489,25 +487,44 @@ impl Generic {
     }
 }
 
-/// Read `<state_root>/local-names.json` -> `generic-keywords` array.
-pub fn host_generic_words(state_root: &Path) -> Vec<String> {
-    let Ok(raw) = fs::read_to_string(state_root.join("local-names.json")) else {
-        return Vec::new();
+/// Read `<state_root>/local-names.json` -> `generic-keywords` array, failing closed on I/O, symlink, or corrupt JSON.
+/// Genuine absence (`NotFound`) or a valid file without `"generic-keywords"` returns `Ok(Vec::new())`.
+pub(crate) fn read_host_generic_words(state_root: &Path) -> Result<Vec<String>, WriteError> {
+    let path = state_root.join("local-names.json");
+    let bytes = match fleetd_infra::fs::read_regular(&path) {
+        Ok(b) => b,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(WriteError::Io(format!("read {}: {e}", path.display()))),
     };
-    let Ok(doc) = serde_json::from_str::<Value>(&raw) else {
-        return Vec::new();
+    let doc = serde_json::from_slice::<Value>(&bytes)
+        .map_err(|e| WriteError::Io(format!("corrupt {}: {e}", path.display())))?;
+    let Some(raw) = doc.get("generic-keywords") else {
+        return Ok(Vec::new());
     };
-    let Some(arr) = doc.get("generic-keywords").and_then(Value::as_array) else {
-        return Vec::new();
+    let Some(arr) = raw.as_array() else {
+        return Err(WriteError::Io(format!(
+            "corrupt {}: generic-keywords must be an array of non-empty strings",
+            path.display()
+        )));
     };
     let mut out = Vec::with_capacity(arr.len());
     for v in arr {
         match v.as_str().map(str::trim) {
             Some(s) if !s.is_empty() => out.push(s.to_string()),
-            _ => return Vec::new(),
+            _ => {
+                return Err(WriteError::Io(format!(
+                    "corrupt {}: generic-keywords must be an array of non-empty strings",
+                    path.display()
+                )));
+            }
         }
     }
-    out
+    Ok(out)
+}
+
+/// Read `<state_root>/local-names.json` -> `generic-keywords` array.
+pub fn host_generic_words(state_root: &Path) -> Vec<String> {
+    read_host_generic_words(state_root).unwrap_or_default()
 }
 
 /// Lowercased word-probe cells of a keyword CSV, excluding declaring cells (`route:`, `notice:`, `answer:`).
@@ -518,16 +535,8 @@ pub fn cells(raw: &str) -> Vec<String> {
         .collect()
 }
 
-/// gen3 store/write.py `_SALAD_MIN_WORDS`: a comma-less keyword field of at least this many words is a list typed
-/// with spaces. [`cells`] splits on commas only, so it stores as ONE probe that a turn matches only by repeating the
-/// whole phrase, words in order: a live rule that never fires (gen3's doctor measured 69 such rows on 2026-08-11).
 pub const SALAD_MIN_WORDS: usize = 4;
 
-/// gen3 doctor's `space_csv` repair (store/write.py `_doctor_repairs`), run where an entry is minted so the fused
-/// probe is never written: a comma-less field of [`SALAD_MIN_WORDS`]+ words with no prose punctuation (gen3
-/// `_DOCTOR_PROSE`, a sentence is the author's call) is split on whitespace, its `generic` words and repeats dropped,
-/// and comma-joined. None for any other field, and for one whose every word is generic. An author who means one long
-/// phrase writes it with a comma (`a b c d,`): any comma makes the field cells as written.
 pub fn unfuse_keywords(raw: &str, generic: &HashSet<String>) -> Option<String> {
     let kw = raw.trim();
     if kw.contains(',') || kw.split_whitespace().count() < SALAD_MIN_WORDS {
@@ -547,7 +556,6 @@ pub fn unfuse_keywords(raw: &str, generic: &HashSet<String>) -> Option<String> {
     (!toks.is_empty()).then(|| toks.join(","))
 }
 
-/// Answer markers declared by `answer:<marker>` cells in a keyword CSV, in order, each once (gen3 10a322fcb3ee).
 pub fn answers(keywords: &str) -> Vec<String> {
     let mut out = Vec::new();
     for raw in keywords.split(',') {
@@ -674,10 +682,6 @@ pub struct ScopedFile {
 
 /// Build the widest-first root list for `(state_root, project)`:
 /// `culture -> adopted -> fleet-global -> adopted-project -> project:<P>`.
-///
-/// `environ` is the caller's environment, as gen3's `store.load.roots(project, environ)`
-/// carries it: the store ops pass an empty one, so no `FLEET_ADOPTED_DIR` names the adopted
-/// root (gen3 ca45711a21 — python's `store.command`/`replica.since` carry no caller env).
 pub fn scoped_roots(state_root: &Path, environ: &BTreeMap<String, String>, project: Option<&str>) -> Vec<StoreRoot> {
     scoped_roots_in_release(state_root, environ, project, None)
 }
@@ -747,18 +751,45 @@ impl UnreadInput {
     }
 }
 
-/// Test oracle for the per-root walk cache (gen3 `ed7369f98d71`): `root_walk_derivations` and
-/// `reset_root_walks`, reached by the hotfix tooth as `root_walk_oracle::*`. The file is named
-/// `*_tests.rs`, outside the reach check's pub-item graph — production never calls either function.
-/// It must stay under `src/`: the release export withholds `tests/`, and a shipped `src/` file may
-/// only name files the export ships (gate9_export_test_targets).
 #[doc(hidden)]
 #[path = "root_walk_oracle_tests.rs"]
 pub mod root_walk_oracle;
 
-fn walk_derivations() -> &'static Mutex<BTreeMap<Vec<PathBuf>, u64>> {
-    static DERIVATIONS: OnceLock<Mutex<BTreeMap<Vec<PathBuf>, u64>>> = OnceLock::new();
-    DERIVATIONS.get_or_init(|| Mutex::new(BTreeMap::new()))
+const ROOT_WALK_CACHE_MAX: usize = 256;
+const ROOT_WALK_DERIVATIONS_MAX: usize = 512;
+
+#[derive(Default)]
+struct DerivationCounts {
+    clock: u64,
+    map: BTreeMap<Vec<PathBuf>, (u64, u64)>,
+}
+
+fn walk_derivations() -> &'static Mutex<DerivationCounts> {
+    static DERIVATIONS: OnceLock<Mutex<DerivationCounts>> = OnceLock::new();
+    DERIVATIONS.get_or_init(|| Mutex::new(DerivationCounts::default()))
+}
+
+fn record_walk_derivation(dirs: Vec<PathBuf>) {
+    let mut guard = walk_derivations()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let tick = guard.clock.wrapping_add(1);
+    guard.clock = tick;
+    if guard.map.len() >= ROOT_WALK_DERIVATIONS_MAX && !guard.map.contains_key(&dirs) {
+        let drop_n = (ROOT_WALK_DERIVATIONS_MAX / 4).max(1);
+        let mut by_age: Vec<(u64, Vec<PathBuf>)> = guard
+            .map
+            .iter()
+            .map(|(k, &(_, u))| (u, k.clone()))
+            .collect();
+        by_age.sort_unstable_by_key(|(u, _)| *u);
+        for (_, old_key) in by_age.into_iter().take(drop_n) {
+            guard.map.remove(&old_key);
+        }
+    }
+    let entry = guard.map.entry(dirs).or_insert((0, tick));
+    entry.0 = entry.0.saturating_add(1);
+    entry.1 = tick;
 }
 
 fn root_walk_state() -> &'static Mutex<RootWalkState> {
@@ -766,8 +797,17 @@ fn root_walk_state() -> &'static Mutex<RootWalkState> {
     WALKS.get_or_init(|| Mutex::new(RootWalkState::new()))
 }
 
-/// One root's walked file set, reused by every scope until a kernel event on a watched directory
-/// or a change in the present-directory set moves it (gen3 `ed7369f98d71`, `Owner.root_stamp`).
+/// Non-blocking heap census reading for the bounded per-root store walk cache.
+pub(crate) fn census() -> Vec<fleetd_infra::heap::Reading> {
+    vec![fleetd_infra::heap::Reading::new(
+        "store.model.root_walks",
+        "store_model.rs:WALKS",
+        "ROOT_WALK_CACHE_MAX",
+    )
+    .bound(ROOT_WALK_CACHE_MAX)
+    .read(root_walk_state(), |r, state| r.entries(state.entries.len()))]
+}
+
 struct RootWalk {
     /// Which of the key's directories existed at walk time; a dir appearing or vanishing re-walks.
     present: BTreeSet<PathBuf>,
@@ -775,11 +815,13 @@ struct RootWalk {
     watched: BTreeSet<PathBuf>,
     files: Vec<FileSig>,
     unread: Vec<UnreadInput>,
+    last_used: u64,
 }
 
 #[derive(Default)]
 struct RootWalkState {
     waiter: Option<Waiter>,
+    clock: u64,
     entries: HashMap<Vec<PathBuf>, RootWalk>,
     /// watched path -> the root dir-sets it vouches for.
     watchers: HashMap<PathBuf, HashSet<Vec<PathBuf>>>,
@@ -793,18 +835,24 @@ impl RootWalkState {
         }
     }
 
-    fn reset(&mut self) {
-        self.entries.clear();
-        self.watchers.clear();
-        walk_derivations()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clear();
+    fn prune_empty_watchers(&mut self) {
+        let mut empty = Vec::new();
+        self.watchers.retain(|dir, set| {
+            if set.is_empty() {
+                empty.push(dir.clone());
+                false
+            } else {
+                true
+            }
+        });
+        if let Some(waiter) = self.waiter.as_mut() {
+            for dir in empty {
+                waiter.unwatch_dir(&dir);
+            }
+        }
     }
 
-    /// Drop every cached root a kernel signal touches. `Overflow` may have lost events anywhere,
-    /// so the whole cache is dropped (gen3 `61cc097e071d`'s catch-up rule applied forward: a view
-    /// vouches only while the watches under it are live).
+    /// Drop every cached root a kernel signal touches.
     fn drain(&mut self) {
         let Some(waiter) = self.waiter.as_mut() else {
             return;
@@ -815,8 +863,14 @@ impl RootWalkState {
         for signal in signals {
             match signal {
                 fleetd_infra::wait::Signal::Overflow => {
+                    let dirs: Vec<PathBuf> = self.watchers.keys().cloned().collect();
                     self.entries.clear();
                     self.watchers.clear();
+                    if let Some(w) = self.waiter.as_mut() {
+                        for dir in dirs {
+                            w.unwatch_dir(&dir);
+                        }
+                    }
                 }
                 fleetd_infra::wait::Signal::Dir { dir, .. } => {
                     let Some(keys) = self.watchers.get(&dir) else {
@@ -837,27 +891,27 @@ impl RootWalkState {
         for set in self.watchers.values_mut() {
             set.remove(key);
         }
-        self.watchers.retain(|_, set| !set.is_empty());
+        self.prune_empty_watchers();
     }
 
     /// The cached walk for `dirs` while it still vouches: same present-directory set and every
     /// watch it was armed under still live. `None` means derive again.
     fn cached(
-        &self,
+        &mut self,
         dirs: &[PathBuf],
         present: &BTreeSet<PathBuf>,
     ) -> Option<(Vec<FileSig>, Vec<UnreadInput>)> {
-        let entry = self.entries.get(dirs)?;
+        let tick = self.clock.wrapping_add(1);
+        self.clock = tick;
+        let waiter = self.waiter.as_ref()?;
+        let entry = self.entries.get_mut(dirs)?;
         if entry.present != *present {
             return None;
         }
-        let live = self
-            .waiter
-            .as_ref()
-            .is_some_and(|w| entry.watched.iter().all(|d| w.watching(d)));
-        if !live {
+        if !entry.watched.iter().all(|d| waiter.watching(d)) {
             return None;
         }
+        entry.last_used = tick;
         Some((entry.files.clone(), entry.unread.clone()))
     }
 
@@ -865,20 +919,24 @@ impl RootWalkState {
     /// find this root on the next event. Returns false when any present dir cannot be watched (or
     /// inotify is unavailable): the root then walks every call, as an unwatched root must.
     fn arm(&mut self, key: &[PathBuf], present: &BTreeSet<PathBuf>) -> bool {
-        let Some(waiter) = self.waiter.as_mut() else {
+        if self.waiter.is_none() {
             return false;
-        };
+        }
         // Refresh the key's watcher bookkeeping first: a changed present-set leaves stale paths.
         for set in self.watchers.values_mut() {
             set.remove(key);
         }
-        self.watchers.retain(|_, set| !set.is_empty());
+        self.prune_empty_watchers();
         for dir in present {
-            if waiter.watch_dir(dir).is_err() {
+            let watched_ok = self
+                .waiter
+                .as_mut()
+                .is_some_and(|w| w.watch_dir(dir).is_ok());
+            if !watched_ok {
                 for set in self.watchers.values_mut() {
                     set.remove(key);
                 }
-                self.watchers.retain(|_, set| !set.is_empty());
+                self.prune_empty_watchers();
                 return false;
             }
             self.watchers
@@ -898,28 +956,34 @@ impl RootWalkState {
         files: Vec<FileSig>,
         unread: Vec<UnreadInput>,
     ) {
-        *walk_derivations()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .entry(dirs.clone())
-            .or_insert(0) += 1;
+        record_walk_derivation(dirs.clone());
+        if self.entries.len() >= ROOT_WALK_CACHE_MAX && !self.entries.contains_key(&dirs) {
+            let drop_n = (ROOT_WALK_CACHE_MAX / 4).max(1);
+            let mut by_age: Vec<(u64, Vec<PathBuf>)> = self
+                .entries
+                .iter()
+                .map(|(k, v)| (v.last_used, k.clone()))
+                .collect();
+            by_age.sort_unstable_by_key(|(u, _)| *u);
+            for (_, old_key) in by_age.into_iter().take(drop_n) {
+                self.drop_root(&old_key);
+            }
+        }
+        let tick = self.clock.wrapping_add(1);
+        self.clock = tick;
         self.entries.insert(
-            dirs.clone(),
+            dirs,
             RootWalk {
                 present,
                 watched,
                 files,
                 unread,
+                last_used: tick,
             },
         );
     }
 }
 
-/// One root's `.md` files and unread inputs, walked once per store generation and shared by every
-/// scope that reads the root (gen3 `ed7369f98d71`: the culture, adopted and fleet-global roots
-/// every project shares were stat'd once per registered scope — ~1.2M stats per store edit).
-/// A cached walk vouches only while every directory it was armed under holds a live kernel watch
-/// and the present-directory set is unchanged; an unwatched root (no inotify) walks every call.
 fn walk_root(root: &StoreRoot) -> (Vec<FileSig>, Vec<UnreadInput>) {
     let dirs = root.dirs();
     let present: BTreeSet<PathBuf> = dirs.iter().filter(|d| d.is_dir()).cloned().collect();
@@ -1450,7 +1514,6 @@ pub fn rows_of_read(roots: &[StoreRoot], files: &[ScopedFile], now: f64) -> Rows
     let mut unread: Vec<UnreadInput> = Vec::new();
     let mut examined = 0usize;
     for sf in files {
-        // fail-open-allow: no fail-open: every error but NotFound is carried out as an UnreadInput (UNKNOWN); a file that vanished between the walk and the read is absence, as gen3's walk reads it
         match fs::read_to_string(sf.sig.path()) {
             Ok(raw) => {
                 examined += 1;
@@ -1495,7 +1558,6 @@ fn read_file_verified_with(
 ) -> std::io::Result<(String, bool)> {
     use std::io::Read;
 
-    // fail-open-allow: no fail-open: every error propagates via ? to rows_of_read_shared, which carries every error but NotFound as an UnreadInput (UNKNOWN); a file that vanished between the walk and the read is absence, as gen3's walk reads it
     let mut file = fs::File::open(sig.path())?;
     let pre = file.metadata()?;
     let pre_ok = sig.matches_metadata(&pre);
@@ -1511,6 +1573,7 @@ fn read_file_verified_with(
 /// Read, parse (reusing the stat-keyed settled-file cache), widest-first merge, and gate-link
 /// shared `Arc<StoreEntry>` rows for `(roots, files)`.
 pub fn rows_of_read_shared(
+    state_root: &Path,
     roots: &[StoreRoot],
     files: &[ScopedFile],
     racy: f64,
@@ -1526,14 +1589,13 @@ pub fn rows_of_read_shared(
     let wall = crate::time::now();
     for sf in files {
         let root = &roots[sf.root_idx];
-        if let Some(cached) = crate::store_jit::lookup_parsed_file(&sf.sig, root) {
+        if let Some(cached) = crate::store_jit::lookup_parsed_file(state_root, &sf.sig, root) {
             examined += 1;
             if let Some(entry) = cached {
                 per_root[sf.root_idx].push(entry);
             }
             continue;
         }
-        // fail-open-allow: no fail-open: every error but NotFound is carried out as an UnreadInput (UNKNOWN); a file that vanished between the walk and the read is absence, as gen3's walk reads it
         match read_file_verified(&sf.sig) {
             Ok((raw, verified)) => {
                 examined += 1;
@@ -1541,6 +1603,7 @@ pub fn rows_of_read_shared(
                 let entry = parse_entry(sf.sig.path(), &raw, root).map(Arc::new);
                 if verified {
                     crate::store_jit::store_parsed_file(
+                        state_root,
                         &sf.sig,
                         root,
                         entry.as_ref().map(Arc::clone),
@@ -1599,8 +1662,6 @@ pub fn rows_of(
 
 /// Convenience loader for all merged rows of `(state_root, project)` at `now`.
 pub fn load_all_rows(state_root: &Path, project: Option<&str>, now: f64) -> Vec<StoreEntry> {
-    // gen3 `store.rs::load_all`: `store_roots(state_root, &BTreeMap::new(), project)` — the
-    // store ops carry no caller environment, so no `FLEET_ADOPTED_DIR` names the adopted root.
     let roots = scoped_roots(state_root, &BTreeMap::new(), project);
     let files = scoped_files(&roots);
     rows_of(&roots, &files, false, now)
@@ -1630,9 +1691,7 @@ impl std::fmt::Display for WriteError {
 
 impl std::error::Error for WriteError {}
 
-/// Named default for `store.lock_wait_ms`: how long a store writer waits for its fence (gen3 `pk.DEFAULT_LOCK_WAIT_S`).
 pub const LOCK_WAIT_MS_DEFAULT: u64 = 30_000;
-/// Named default for `store.lock_poll_ms`: the retry step while the fence is held (gen3 `pk.flock_ex` step).
 pub const LOCK_POLL_MS_DEFAULT: u64 = 10;
 /// Named default for `store.file_mode`: the permission bits a published store or settings file gets.
 pub const FILE_MODE_DEFAULT: u32 = 0o644;
@@ -1677,14 +1736,11 @@ fn lock_error(what: &Path, err: std::io::Error) -> WriteError {
     }
 }
 
-/// Fence a directory: flock its own inode (gen3 `hooks/store/write.py _entry_lock` locks the entry's directory),
-/// through fleetd-infra, so gen3 and gen5 writers contend on one inode.
 pub fn lock_dir(dir: &Path, fence: Fence) -> Result<LockGuard, WriteError> {
     fs::create_dir_all(dir).map_err(|e| WriteError::Io(e.to_string()))?;
     LockGuard::dir_until(dir, fence.deadline(), fence.poll).map_err(|e| lock_error(dir, e))
 }
 
-/// Fence one lock file (gen3 locks `<file>.lock` beside a JSON document it rewrites whole).
 pub fn lock_file(path: &Path, fence: Fence) -> Result<LockGuard, WriteError> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).map_err(|e| WriteError::Io(e.to_string()))?;
@@ -1741,9 +1797,10 @@ pub fn write_entry_cas(
     let target = subdir.join(entry.filename());
 
     if let Some(expected) = expected_sha256 {
-        let actual = match fs::read(&target) {
+        let actual = match fleetd_infra::fs::read_regular(&target) {
             Ok(bytes) => crypto::sha256_hex(&bytes),
-            Err(_) => String::new(),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+            Err(e) => return Err(WriteError::Io(format!("read {}: {e}", target.display()))),
         };
         if actual != expected {
             return Err(WriteError::CasMismatch {
@@ -1785,11 +1842,15 @@ fn notes_path(state_root: &Path) -> PathBuf {
     state_root.join(".state").join("notes.json")
 }
 
-fn load_notes_doc(state_root: &Path) -> NotesDoc {
-    let Ok(bytes) = fs::read(notes_path(state_root)) else {
-        return NotesDoc::default();
+fn load_notes_doc(state_root: &Path) -> Result<NotesDoc, WriteError> {
+    let path = notes_path(state_root);
+    let bytes = match fleetd_infra::fs::read_regular(&path) {
+        Ok(b) => b,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(NotesDoc::default()),
+        Err(e) => return Err(WriteError::Io(format!("read {}: {e}", path.display()))),
     };
-    fleetd_infra::json::decode::<NotesDoc>(&bytes).unwrap_or_default()
+    fleetd_infra::json::decode::<NotesDoc>(&bytes)
+        .map_err(|e| WriteError::Io(format!("corrupt {}: {e}", path.display())))
 }
 
 fn mutate_notes<T>(
@@ -1799,7 +1860,7 @@ fn mutate_notes<T>(
     let fence = Fence::of(state_root);
     let path = notes_path(state_root);
     let _lock = lock_file(&path.with_extension("json.lock"), fence)?;
-    let mut doc = load_notes_doc(state_root);
+    let mut doc = load_notes_doc(state_root)?;
     let (dirty, out) = f(&mut doc);
     if dirty {
         let bytes = fleetd_infra::json::encode(&doc).map_err(|e| WriteError::Io(e.to_string()))?;
@@ -1852,12 +1913,16 @@ pub fn note_set(
     })
 }
 
-pub fn note_list(state_root: &Path, include_retired: bool, now: f64) -> Vec<NoteEntry> {
-    load_notes_doc(state_root)
+pub fn note_list(
+    state_root: &Path,
+    include_retired: bool,
+    now: f64,
+) -> Result<Vec<NoteEntry>, WriteError> {
+    Ok(load_notes_doc(state_root)?
         .notes
         .into_values()
         .filter(|n| include_retired || (n.status == STATUS_LIVE && !is_expired_until(&n.until, now)))
-        .collect()
+        .collect())
 }
 
 pub fn note_retire(state_root: &Path, id: &str, now: f64) -> Result<Option<NoteEntry>, WriteError> {
@@ -1887,7 +1952,7 @@ mod tests {
     #[test]
     fn r6_codex_6378_mismatched_descriptor_does_not_poison_parsed_file_cache() {
         let base = std::env::temp_dir().join(format!(
-            "gen5-store-model-r6-6378-{}-{}",
+            "current-store-model-r6-6378-{}-{}",
             std::process::id(),
             SystemTime::now()
                 .duration_since(UNIX_EPOCH)
@@ -1935,6 +2000,7 @@ mod tests {
 
         let now = crate::time::now();
         let read = rows_of_read_shared(
+            &state_root,
             &roots,
             &[ScopedFile {
                 root_idx: 0,
@@ -1948,7 +2014,7 @@ mod tests {
             "mismatched descriptor read must mark SharedRowsRead::unverified"
         );
 
-        let poisoned = crate::store_jit::lookup_parsed_file(&stale_sig, &roots[0]);
+        let poisoned = crate::store_jit::lookup_parsed_file(&state_root, &stale_sig, &roots[0]);
         assert!(
             poisoned.is_none(),
             "rows_of_read_shared must not publish bytes from a mismatched descriptor into ParsedFileCache under stale_sig"
@@ -1978,6 +2044,7 @@ mod tests {
             .unwrap();
         let matched_sig = FileSig::of(path.clone(), &fs::metadata(&path).unwrap());
         let clean = rows_of_read_shared(
+            &state_root,
             &roots,
             &[ScopedFile {
                 root_idx: 0,
@@ -1986,12 +2053,203 @@ mod tests {
             2.0,
             now,
         );
-        let cached = crate::store_jit::lookup_parsed_file(&matched_sig, &roots[0]);
+        let cached = crate::store_jit::lookup_parsed_file(&state_root, &matched_sig, &roots[0]);
         let _ = fs::remove_dir_all(&base);
         assert!(!clean.unverified);
         assert!(
             cached.is_some(),
             "verified settled file must populate ParsedFileCache"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn fail_open_write_entry_cas_refuses_symlink_target() {
+        use std::os::unix::fs::symlink;
+
+        let base = std::env::temp_dir().join(format!(
+            "current-store-cas-sym-{}-{}",
+            std::process::id(),
+            SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        let premises = base.join("premises");
+        fs::create_dir_all(&premises).unwrap();
+
+        let make_entry = |id: &str| StoreEntry {
+            entry_type: "prior".into(),
+            id: id.into(),
+            slug: id.into(),
+            legacy: false,
+            term_scope: "global".into(),
+            status: STATUS_LIVE.into(),
+            statement: "Fail closed on symlink targets.".into(),
+            moves: String::new(),
+            gloss: String::new(),
+            keywords: "cas,symlink".into(),
+            alias_triggers: String::new(),
+            canonical: String::new(),
+            gates: String::new(),
+            gate_probes: String::new(),
+            confidence: 0.9,
+            load_class: "jit".into(),
+            pin: false,
+            project: String::new(),
+            scope: "global".into(),
+            source_root: "fleet-global".into(),
+            path: base.clone(),
+            valid_until: String::new(),
+            stated_ts: "2026-12-17T00:00:00Z".into(),
+            last_updated: "2026-12-17T00:00:00Z".into(),
+            evidence: Vec::new(),
+            superseded_by: String::new(),
+            retracted_reason: String::new(),
+            owner_said: String::new(),
+            body: String::new(),
+            display: Default::default(),
+        };
+
+        // 1. Dangling symlink at target: create-only CAS (`Some("")`) MUST NOT treat ELOOP as absent.
+        let dangling_entry = make_entry("cas-dangling");
+        let dangling_target = premises.join(dangling_entry.filename());
+        symlink(base.join("missing.md"), &dangling_target).unwrap();
+        let res = write_entry_cas(&base, &dangling_entry, Some(""));
+        assert!(
+            matches!(res, Err(WriteError::Io(_))),
+            "dangling symlink must fail with WriteError::Io, got: {res:?}"
+        );
+        assert!(
+            fs::symlink_metadata(&dangling_target).unwrap().file_type().is_symlink(),
+            "dangling symlink must not be clobbered"
+        );
+
+        // 2. Live symlink at target: matching target's SHA MUST still refuse symlink.
+        let live_entry = make_entry("cas-live");
+        let live_target = premises.join(live_entry.filename());
+        let outside = base.join("outside.md");
+        fs::write(&outside, b"outside bytes").unwrap();
+        let outside_sha = crypto::sha256_hex(b"outside bytes");
+        symlink(&outside, &live_target).unwrap();
+        let res_live = write_entry_cas(&base, &live_entry, Some(&outside_sha));
+        let _ = fs::remove_dir_all(&base);
+        assert!(
+            matches!(res_live, Err(WriteError::Io(_))),
+            "live symlink must fail with WriteError::Io, got: {res_live:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn fail_open_note_set_refuses_corrupt_and_symlink_notes_json() {
+        use std::os::unix::fs::symlink;
+
+        let base = std::env::temp_dir().join(format!(
+            "current-store-notes-corrupt-{}-{}",
+            std::process::id(),
+            SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        let state = base.join(".state");
+        fs::create_dir_all(&state).unwrap();
+        let notes_file = state.join("notes.json");
+
+        // 1. Corrupt JSON must return Err(WriteError::Io) and NEVER clobber existing bytes.
+        let corrupt = b"{not valid json";
+        fs::write(&notes_file, corrupt).unwrap();
+        let res = note_set(&base, "new-note", "should not wipe", None, 1_700_000_000.0);
+        assert!(
+            matches!(res, Err(WriteError::Io(_))),
+            "corrupt notes.json must return WriteError::Io, got: {res:?}"
+        );
+        assert!(
+            matches!(note_list(&base, true, 1_700_000_000.0), Err(WriteError::Io(_))),
+            "corrupt notes.json must fail note_list with WriteError::Io"
+        );
+        assert_eq!(
+            fs::read(&notes_file).unwrap(),
+            corrupt,
+            "corrupt notes.json must not be overwritten"
+        );
+
+        // 2. Symlink at notes.json must return Err(WriteError::Io).
+        fs::remove_file(&notes_file).unwrap();
+        assert_eq!(note_list(&base, true, 1_700_000_000.0).unwrap().len(), 0);
+        let outside = base.join("outside-notes.json");
+        fs::write(&outside, b"{\"notes\":{}}\n").unwrap();
+        symlink(&outside, &notes_file).unwrap();
+        let res_sym = note_set(&base, "new-note", "should not follow symlink", None, 1_700_000_000.0);
+        let res_list_sym = note_list(&base, true, 1_700_000_000.0);
+        let _ = fs::remove_dir_all(&base);
+        assert!(
+            matches!(res_sym, Err(WriteError::Io(_))),
+            "symlinked notes.json must return WriteError::Io, got: {res_sym:?}"
+        );
+        assert!(
+            matches!(res_list_sym, Err(WriteError::Io(_))),
+            "symlinked notes.json must fail note_list with WriteError::Io, got: {res_list_sym:?}"
+        );
+    }
+
+    #[test]
+    fn resident_root_walk_state_unwatches_dropped_and_evicted_dirs() {
+        let base = std::env::temp_dir().join(format!(
+            "current-store-model-watch-bound-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+
+        let mut state = RootWalkState::new();
+        // 1. drop_root must unwatch dirs no longer referenced by any cached root.
+        let one = base.join("single");
+        fs::create_dir_all(&one).unwrap();
+        let present_one: BTreeSet<PathBuf> = [one.clone()].into_iter().collect();
+        if state.arm(std::slice::from_ref(&one), &present_one) {
+            state.store(
+                vec![one.clone()],
+                present_one.clone(),
+                present_one,
+                Vec::new(),
+                Vec::new(),
+            );
+            state.drop_root(std::slice::from_ref(&one));
+            let watch_count = state.waiter.as_ref().map_or(0, Waiter::watch_count);
+            assert_eq!(
+                watch_count, 0,
+                "drop_root must release kernel inotify watches for unreferenced dirs"
+            );
+        }
+
+        // 2. Storing > 256 distinct roots must bound entries, watchers, and kernel watches.
+        for i in 0..300usize {
+            let dir = base.join(format!("w{i}"));
+            fs::create_dir_all(&dir).unwrap();
+            let present: BTreeSet<PathBuf> = [dir.clone()].into_iter().collect();
+            if state.arm(std::slice::from_ref(&dir), &present) {
+                state.store(
+                    vec![dir],
+                    present.clone(),
+                    present,
+                    Vec::new(),
+                    Vec::new(),
+                );
+            }
+        }
+        let entries_len = state.entries.len();
+        let watchers_len = state.watchers.len();
+        let watch_count = state.waiter.as_ref().map_or(0, Waiter::watch_count);
+        let _ = fs::remove_dir_all(&base);
+        assert!(
+            entries_len <= 256,
+            "RootWalkState.entries leaked past 256 cap: {entries_len}"
+        );
+        assert!(
+            watchers_len <= 256,
+            "RootWalkState.watchers leaked past 256 cap: {watchers_len}"
+        );
+        assert!(
+            watch_count <= 256,
+            "RootWalkState kernel inotify watches leaked past 256 cap: {watch_count}"
         );
     }
 }

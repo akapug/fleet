@@ -1,35 +1,3 @@
-//! The agy (Antigravity) family's account adapter on the switch engine (gen3 fleetd/agyswitch.py, owner 12-04 04:52-06:16
-//! PT): one agy seat, several Google accounts, each used to its last drop. Per seat in autoswitch.agy_seats: its account is
-//! the one its record's agent_cmd names by its leading env (HOME), its gauge agy's own weekly bucket (agy usage --json under
-//! that account's env); over autoswitch.agy_weekly_floor it holds; AT the floor it switches only once the seat is WALLED
-//! (its wall park, or agy's quota banner on its own pane: the banner alone cannot tell the 5-hour wall from the weekly).
-//! A wall is in force only while the seat's conversation store is quiet (autoswitch.agy_wall_quiet_s) AND its own process
-//! runs no work (duty 2's verdict, `fleet seat state`: a turn mid, or a live tool process of its own — its helpers, a fab
-//! job): a park or banner left from an earlier wall does not hold a working seat, and a seat waiting on its helpers writes
-//! nothing to its own conversation. Walled OVER the floor: its 5-hour bucket spent is the 5-hour
-//! wall, held when it refills before the weekly reset so the weekly left is used then (owner 12-04 "the 5-hour bucket never
-//! switches an account", 12-12 21:27Z "strive to use that 1% fully before it switches"), else moved; walled with both
-//! buckets reading room is a measured wall at a remainder and moves as at the floor; a 5-hour bucket that did not read
-//! holds. The target is the first other account in registry order over the floor whose 5-hour bucket reads room, one whose
-//! 5-hour bucket did not read only when none measured room (one at its 5-hour wall holds the seat, nothing rested), and a
-//! move never lands on less room: a target holds more weekly room than the seat's own, unless the seat's own 5-hour bucket
-//! is spent (it cannot work there); when every account with room has less, the seat holds on its own remainder. A
-//! switch: the target's HOME furnished and its conversation store shared, the record's recipe moved (compare-and-swap), and the seat relaunched --no-drain on the same conversation with
-//! autoswitch.agy_resume_prompt as its first turn. Every account at the floor: parked until the earliest weekly reset. A
-//! relaunch refused before stop puts the recipe back. After a queued stop, only proved absence permits a recipe put-back
-//! and restart; unknown presence keeps the target recipe and does not authorize either effect.
-//! agy reads its token once at start, so a credential is never changed under a running agy; no token is read here.
-//! Where the pane host (Orca) holds the logins, its selection governs the default home alone, and it re-reads only the
-//! selected login (12-15: a seat pinned to a private HOME was relaunched onto its own old login, and the other login stayed
-//! UNKNOWN after its weekly reset passed). So a seat there is gauged by the login its own home holds; a move selects the
-//! target login and takes the recipe to the default home; and a login last read before a weekly reset that has since passed
-//! is proved by selecting it and reading the default home, the selection put back when the proof or the move fails.
-//! OVER the floor, a seat that is the one working seat on its account's pool in SIP is paced (`pace`, owner 12-10, row
-//! af9993d1): SIP caps only child lanes, so a lone main session past the pace that reaches the next refill of any account
-//! rests until its overspend is paid back (crate::modes::MainPace), told with its lead, and the rest ends early when an
-//! account refills or the owner allows a burst (`pace.main_burst`).
-//! OVER the floor and at no wall, an idle seat is moved between the homes by the same `switch` where another login's week
-//! should be used first (`pick`, task/13915; autoswitch.agy_pick).
 
 use super::rule::{self, Reading};
 use super::{Pass, Relaunch};
@@ -72,7 +40,6 @@ pub fn accounts(words: &[String]) -> Vec<Account> {
 /// A command line's leading env words and the rest.
 type Words = (Vec<(String, String)>, Vec<String>);
 
-/// A command line's leading env words and the rest (gen3 harnesses._vendor_command_tokens).
 fn leading(cmd: &str) -> Result<Words, String> {
     let words = fleetd_seats::recipe::split_words(cmd).map_err(|e| format!("agent_cmd does not parse ({e})"))?;
     let mut env = Vec::new();
@@ -88,7 +55,7 @@ fn leading(cmd: &str) -> Result<Words, String> {
     Ok((env, words[i..].to_vec()))
 }
 
-/// A path as typed, ~ expanded and its . and .. folded (gen3 os.path.normpath; no filesystem read).
+/// A path as typed, ~ expanded and its.
 fn norm(p: &str) -> String {
     let mut out = PathBuf::new();
     for c in crate::meters::expand(p).components() {
@@ -158,8 +125,6 @@ pub fn parse_usage(doc: &Value, bucket: &str) -> Result<Reading, String> {
     Err(format!("agy usage named no bucket {bucket}"))
 }
 
-/// The named bucket's group name and its group's 5h remaining fraction in one agy usage --json answer (gen3
-/// agyswitch.parse_usage `group`, `five_hour`): what the usage record keeps beside the weekly reading.
 pub fn bucket_group(doc: &Value, bucket: &str) -> (Option<String>, Option<f64>) {
     for g in doc["command"]["data"]["groups"].as_array().into_iter().flatten() {
         let Some(buckets) = g["buckets"].as_array() else { continue };
@@ -400,10 +365,9 @@ pub fn pass(p: &mut Pass) -> Vec<String> {
         let exec = |argv: &[String], _env: &[(String, String)], cwd: &Path, t: f64| orca_exec(p, force_orca, argv, cwd, t);
         match crate::agymeter::orca_list(&exec, &orca_exe, timeout, &orca_cfg, &bucket) {
             Ok(mut listing) if listing.accounts.len() >= 2 => {
-                // gen3 read every candidate fresh each pass: an account Orca no longer re-reads is read under the home the
-                // settings bind it to (crate::agymeter `reread_old`), else it stays old and `orca_seat_pass` says why.
                 let exec = |argv: &[String], env: &[(String, String)], cwd: &Path, t: f64| p.seams.exec(argv, env, cwd, t);
-                let notes = crate::agymeter::reread_old(&exec, &p.s, &mut listing, p.now);
+                let kept = crate::agymeter::load(&p.root, &p.s).ok().flatten();
+                let notes = crate::agymeter::reread_old(&exec, &p.s, kept.as_ref().map(|k| (k, 0.0)), &mut listing, p.now);
                 let held = Orca::new(&p.s, &listing, &notes, &orca_exe, force_orca);
                 return orca_pass(p, &seats, &held);
             }
@@ -468,9 +432,6 @@ fn orca_pass(p: &mut Pass, seats: &[String], o: &Orca) -> Vec<String> {
 /// The notes `reread_old` left on each Orca account it could not re-read: why its reading is old.
 type Notes = std::collections::BTreeMap<String, crate::agymeter::RowNote>;
 
-/// One Orca account's reading as the switch may judge it: Orca's, unless it is past `autoswitch.agy_usage_max_age_s`
-/// (Orca re-reads only the active account), when it is unread with why (`notes`' reason, else its age), never a level to
-/// switch or rest on (gen3 read every account fresh each pass).
 fn orca_reading(p: &Pass, o: &Orca, a: &OrcaAccount) -> Result<Reading, String> {
     let bound = p.s.number("autoswitch.agy_usage_max_age_s").unwrap_or(1200.0);
     match o.listing.readings.get(&a.id) {
@@ -1073,12 +1034,6 @@ fleet 0.1 does not carry: relaunch it by hand; old pane left alone", active.name
     let floor = p.num("autoswitch.agy_weekly_floor");
     let wall_check = |p: &Pass| {
         let (walled, hit_why) = p.agy_wall(seat, rec);
-        // A wall park or banner left from an earlier wall outlives it (12-12: neon worked acct1's last 0.8% under a park its
-        // wall-wake set 19 h before): a seat whose conversation store wrote inside autoswitch.agy_wall_quiet_s is working, and
-        // so is one whose own process still runs work (duty 2's verdict: a turn mid, or a live tool process of its own — its
-        // helpers, a fab job), so the wall it shows is not in force. The store alone is quiet while a seat waits on helpers,
-        // which is how a busy seat read as walled (12-12 23:55Z: fleet-rebuild-neon, 7 helpers running, was to be moved off
-        // acct2 at 98.8% left by a park 19 h old). The verdict is asked only where a wall stands: a quiet store and no work.
         let quiet_s = p.num("autoswitch.agy_wall_quiet_s");
         let wrote = walled
             .then(|| live_root.as_deref().zip(live_session.as_deref()).and_then(|(root, s)| store_written(root, s)))
@@ -1136,9 +1091,6 @@ fleet 0.1 does not carry: relaunch it by hand; old pane left alone", active.name
             None => return vec![format!("{gauge} -> hold: walled with weekly left and its 5-hour bucket UNKNOWN ({hit_why}); no switch")],
             // Walled while both buckets read room: a measured wall at a remainder, never a floor constant.
             Some(false) => vec![format!("{gauge} -> WALLED with {} weekly left and its 5-hour bucket not spent ({hit_why}): it moves as at the floor", pct(&reading))],
-            // Its 5-hour wall: held when the 5-hour refills before the weekly reset, so its weekly left is used then
-            // (owner 12-12 21:27Z: "it should strive to use that 1% fully before it switches, it's fine if there's a
-            // temporary wallin between"); one refilling no sooner saves nothing, so it moves.
             Some(true) => match reading.session_resets_at.zip(reading.resets_at) {
                 Some((five, week)) if five >= week => vec![format!("{gauge} -> WALLED at its 5-hour wall ({hit_why}), which refills no sooner than its weekly \
 reset: it moves as at the floor")],
@@ -1151,12 +1103,6 @@ reset: it moves as at the floor")],
     } else {
         vec![format!("{gauge} -> WALLED at the floor (autoswitch.agy_weekly_floor {}; {hit_why})", rule::g(floor))]
     };
-    // The target: the first other account in registry order over the floor whose 5-hour bucket reads room (gen3
-    // agyswitch.py:43, 563-568); one whose 5-hour bucket did not read is taken only when no account measured room, and said
-    // so. A MOVE NEVER LANDS ON LESS ROOM (12-12 23:55Z: the pass would have moved fleet-rebuild-neon off acct2 at 98.8% left
-    // onto acct1 at 0.8%, stopping it mid-work, because acct1 was the first account over the floor): a target holds more
-    // weekly room than the seat's own, unless the seat's own 5-hour bucket is spent (it cannot work where it is, so any
-    // account with room now is better). Never switch between two configured accounts that read the same login (12-13, 58fb86b2).
     let reset_s = p.s.number("autoswitch.agy_same_account_reset_s").unwrap_or(60.0);
     let frac = p.s.number("autoswitch.agy_same_account_fraction").unwrap_or(0.02);
     let active_ident = crate::agymeter::identity_from_reading(&reading, None);
@@ -1247,11 +1193,6 @@ reset: it moves as at the floor")],
 /// What every pace rest's `because` starts with: how the pass knows a standing rest is its own.
 pub const PACE_HEAD: &str = "agy pace: ";
 
-/// The main-seat pace (crate::modes::MainPace, row af9993d1): a seat that is the one working seat on its account's pool in
-/// SIP, burning past the pace that reaches the next refill of any account, rests until its overspend is paid back
-/// (`fleet seat rest --until` through the rest door), with a notice row to it and its lead; a rest this pass wrote ends when
-/// the target moves (an account refilled) or the owner allows a burst. A rest another hand wrote is never touched, and an
-/// UNKNOWN reading rests and lifts nothing.
 fn pace_named(p: &mut Pass, seat: &str, active_name: &str, active_id: Option<&str>) -> Vec<String> {
     let modes = match crate::reading::switch_modes_at(&p.root, p.now) {
         Ok(m) => m,
@@ -1488,9 +1429,6 @@ enum Recovery {
     Pending,
 }
 
-/// A failed relaunch (gen3 _recover and _put_back): a late start must prove both the target and the conversation.
-/// Otherwise a refusal before stop or a proved absence can permit restoring the recipe by CAS, and the selection with it;
-/// only the latter may restart.
 #[allow(clippy::too_many_arguments)]
 fn recover(p: &Pass, seat: &str, rec: &Value, moved: &Value, old: &Side, to: &Side, session: &str,
            st: &super::Started, undo: &Undo) -> (Recovery, String) {

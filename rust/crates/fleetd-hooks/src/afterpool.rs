@@ -1,5 +1,3 @@
-//! Short and slow bounded worker pools for hook after-work (`gen3-hotfix-dfecc48fea5b` / `4926692171`).
-//!
 //! Short work (cursor commits, SessionStart boundary records, `hook.after` settlements) runs on
 //! `fleetd.hook_after_workers`, isolated from slow work (SessionStart skill-restore trim, scorer
 //! tickets) on `fleetd.hook_after_slow_workers`. Both queues bound depth (`fleetd.hook_after_queue`)

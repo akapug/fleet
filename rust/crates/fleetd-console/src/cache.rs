@@ -144,9 +144,6 @@ impl PageCache {
         st.promote_memo(pos)
     }
 
-    /// Look up `key` for stale-while-revalidate serving (gen3 `Console.cached`):
-    /// a fresh entry answers directly, a stale entry answers immediately while claiming at most
-    /// one off-request background fill for `key`, and a cold miss returns [`CacheLookup::Miss`].
     pub fn lookup(&self, key: &str, ttl_s: f64) -> CacheLookup {
         if ttl_s <= 0.0 { return CacheLookup::Miss; }
         let ttl = fleetd_infra::time::safe_duration_secs(ttl_s);
@@ -193,7 +190,6 @@ impl PageCache {
         self.put_locked(&mut st, key, data, approx_bytes, kept)
     }
 
-    /// Wall-clock time when `key`'s held answer was read (gen3 `Console.read_at`), or `None` if absent.
     pub fn read_at(&self, key: &str) -> Option<UtcTimestamp> {
         lock(&self.state).memo.iter().find(|e| e.key == key).and_then(|e| e.read_at)
     }
@@ -251,7 +247,6 @@ impl PageCache {
         st.json_bytes = 0;
     }
 
-    /// Drop every `chat:` memo entry and the chat JSON cache entries (`fleetd/console.py:829`).
     fn forget_chat(&self) {
         let mut st = lock(&self.state);
         let is_chat = |k: &str| k == "chat" || k.starts_with("chat:");
@@ -260,7 +255,6 @@ impl PageCache {
         st.drop_json(|e| e.cache_key.0 == "chat");
     }
 
-    /// Invalidate all held reads affected by a write route (`fleetd/console.py:1326-1342`).
     fn invalidate_for_route(&self, path: &str) {
         if MODEL_ROUTES.contains(&path) { self.forget(&["models", "models-life"]); }
         if EXPERT_ROUTES.contains(&path) { self.forget(&["experts"]); }
@@ -278,8 +272,6 @@ impl PageCache {
     }
 }
 
-/// RAII guard that retires the cache keys affected by a write when the write finishes,
-/// fails, times out, or unwinds (`fleetd/console.py:_dispatch_write` `finally:` invariant).
 pub struct PostWriteInvalidator { cache: Arc<PageCache>, route: String }
 impl PostWriteInvalidator {
     pub fn new(cache: Arc<PageCache>, route: impl Into<String>) -> Self { Self { cache, route: route.into() } }
@@ -361,7 +353,6 @@ pub struct WalkTiming {
     pub last_at: f64,
 }
 
-/// Per-page timing report matching Gen3 `Console.page_times()` (`fleetd/console.py:1009-1096`).
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct PageTiming {
     pub draws: usize,
@@ -405,8 +396,6 @@ pub(crate) struct PageWindowSamples {
 /// Tracks page draw latencies, named walks, overweight pages, and listener-queue refusals.
 pub struct PageMetrics {
     state: Mutex<MetricsState>,
-    /// Connections the bounded listener queue refused before a worker took them (task/13855 r36 cure):
-    /// the accept loop answers each 503 and counts it here so /health shows the refusal.
     listener_refusals: AtomicU64,
 }
 
@@ -424,8 +413,6 @@ impl PageMetrics {
 
     pub fn started_at_s(&self) -> f64 { lock(&self.state).started_at_s }
 
-    /// Record one page build's wall time in ms (`fleetd/console.py:1461-1480`).
-    /// The first draw of a page since start goes to `cold_ms` and NOT into warm samples.
     pub fn note_page_wall(&self, key: &str, spent_ms: f64, queued_ms: Option<f64>, gauge: bool) {
         self.note_page_wall_at(key, spent_ms, queued_ms, gauge, now_unix_s());
     }
@@ -446,7 +433,6 @@ impl PageMetrics {
         }
     }
 
-    /// Record the start of a named walk (`X-Fleet-Walk`), idempotent per name (`fleetd/console.py:1098`).
     pub fn note_walk(&self, name: &str) {
         if !valid_walk_name(name) { return; }
         let now = now_unix_s();
@@ -564,7 +550,6 @@ impl PageMetrics {
     }
 }
 
-/// Measured weight of one rendered HTML page (`fleetd/console.py:265-295`).
 #[derive(Clone, Debug, Serialize, Deserialize, Eq, PartialEq)]
 pub struct PageWeight {
     pub bytes: usize,

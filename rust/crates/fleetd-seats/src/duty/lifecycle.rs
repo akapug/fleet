@@ -2,16 +2,8 @@ use super::*;
 
 pub(super) const BEACONLESS_GRACE_DEFAULT_S: f64 = 180.0;
 
-/// gen3 `verbs.py` `fleet seat state` usage.
 const STATE_USAGE: &str = "usage: fleet seat state <seat> [--json]";
 
-/// `fleet seat state <seat> [--json]` (gen3 `verbs.py` state over `fleetd/seats/state.py` `classify`): the FULL state
-/// rule over the facts this front can measure.
-///
-/// WHAT IS MEASURED: one process census (program, the seat's rows and waiters, and the harness hook word when the state
-/// dir holds one), and the record's own state fields (archived, park, paused, stopped, frozen, harness). WHAT IS NOT: the
-/// pane tail (line), the hook transcript (answered) and the turn counter. Those read UNKNOWN with their reason, exactly
-/// as gen3 spells an unread fact, so an undecidable state reads Unknown NAMING the fact, never a guess.
 pub(super) fn seat_state(duty: &SeatsDuty, rest: &[String]) -> CliAnswer {
     let (words, flags) = match parse(rest, &["--json", "--claims", "--facts-card"]) {
         Scan::Help => return CliAnswer::refuse(2, STATE_USAGE.into()),
@@ -67,8 +59,6 @@ pub(super) fn seat_state(duty: &SeatsDuty, rest: &[String]) -> CliAnswer {
 }
 
 /// `fleet seat rest <seat> [because...] [--because TEXT] [--end] [--derived] [--reserve-check]` — live root for `wake::rest` and `wake::policy`.
-/// gen3 `verbs.parse(args, valued=("--until", "--because"), flags=("--json",))` (verbs.py:129-155) for freeze and thaw, then
-/// `_freeze_seat`'s one valid seat (seatwords.py:142-154): the seat and the valued flags, or the refusal.
 fn freeze_words(rest: &[String], verb: &str) -> Result<(String, BTreeMap<String, String>), CliAnswer> {
     let usage = |why: &str| CliAnswer::refuse(2, format!("fleet seat {verb}: {why}\n{}", crate::freezer::USAGE));
     let (mut words, mut seen, mut i) = (Vec::new(), BTreeMap::new(), 0);
@@ -96,9 +86,6 @@ fn freeze_words(rest: &[String], verb: &str) -> Result<(String, BTreeMap<String,
     }
 }
 
-/// `fleet seat freeze <seat> --until T --because TEXT [--json]` (gen3 seatwords.py `SeatWords.freeze`, 157-180): the seat's
-/// process tree frozen until T through [`crate::freezer::freeze`]. A hand that may not end the seat's turn freezes
-/// nothing: the seat rests until the same instant from its turn end (`_freeze_from_turn_end`, 182-203, lead ruling 11-24).
 pub(super) fn seat_freeze(duty: &SeatsDuty, call: &Call<'_>, rest: &[String]) -> CliAnswer {
     let (seat, flags) = match freeze_words(rest, "freeze") { Ok(got) => got, Err(answer) => return answer };
     if let Some(denied) = may_act(duty, call, "freeze", &seat) { return denied; }
@@ -135,8 +122,6 @@ pub(super) fn seat_freeze(duty: &SeatsDuty, call: &Call<'_>, rest: &[String]) ->
     }
 }
 
-/// `fleet seat thaw <seat> [--json]` (gen3 seatwords.py `SeatWords.thaw`, 205-217): every recorded unit written `0`, read back
-/// thawed, and only then the record removed with its `thawed` row. No record is the unchanged line, exit 0.
 pub(super) fn seat_thaw(duty: &SeatsDuty, call: &Call<'_>, rest: &[String]) -> CliAnswer {
     let (seat, flags) = match freeze_words(rest, "thaw") { Ok(got) => got, Err(answer) => return answer };
     if let Some(denied) = may_act(duty, call, "thaw", &seat) { return denied; }
@@ -152,12 +137,8 @@ pub(super) fn seat_thaw(duty: &SeatsDuty, call: &Call<'_>, rest: &[String]) -> C
     }
 }
 
-/// gen3 archive.py `USAGE`.
 const ARCHIVE_USAGE: &str = "usage: fleet seat archive <seat> --because \"<the owner's words>\"\n       fleet seat archive <seat> --unarchive [--because W]   (un-archive; --end is an alias for --unarchive)";
 
-/// `fleet seat archive <seat> --because W` and its undo `--unarchive` (alias `--end`) (gen3 verbs.py `archive`): set a
-/// seat aside in the archive book, or end that. The book's record is the only write: no process is stopped and the
-/// seat's record, session and settings stay, so a later resume restores it.
 pub(super) fn seat_archive(duty: &SeatsDuty, call: &Call<'_>, rest: &[String]) -> CliAnswer {
     let usage = |why: &str| CliAnswer::refuse(2, format!("fleet seat archive: {why}\n{ARCHIVE_USAGE}"));
     let (mut words, mut because, mut unarchive, mut end, mut i) = (Vec::new(), String::new(), false, false, 0);
@@ -227,11 +208,6 @@ pub(super) fn seat_archive(duty: &SeatsDuty, call: &Call<'_>, rest: &[String]) -
     }
 }
 
-/// The host settings whose VALUE still names `seat`, one line each with its key and the command that changes it
-/// (task/13867). It refuses nothing: an unreadable settings file names no leftovers, and the archive has already landed.
-/// A seat whose name is also a family name is not reported — a bare word like codex then names the family as often as
-/// the seat, so the leftover would be a guess. The scan reads the settings file as written: the shipped defaults name no
-/// seat, and `revert` restores them, so a default is not a leftover to change.
 fn setting_leftovers(duty: &SeatsDuty, seat: &str) -> Vec<String> {
     let families: BTreeSet<String> = duty
         .records()
@@ -310,10 +286,9 @@ pub enum RestEndOutcome {
     Done(Box<RestEnded>),
 }
 
-/// THE WALL DOOR'S NOTICE IS TAKEN BACK WITH ITS REST (12-15: a wall-door rest was ended early, the seat then read the door's
-/// "RESTING until <date>" row in its inbox and rested again by itself). The door's entry for the rest `was` is released, and
-/// the seat gets one row, keyed by that rest, saying the notice is over, who ended it and why. -> (lines, notes): a row that
-/// does not post, or an entry that does not write, is said and the rest stays ended.
+/// THE WALL DOOR'S NOTICE IS TAKEN BACK WITH ITS REST. The door's entry for the rest `was` is released, and the
+/// seat gets one row, keyed by that rest, saying the notice is over, who ended it and why. -> (lines, notes): a row
+/// that does not post, or an entry that does not write, is said and the rest stays ended.
 fn take_back_wall_door(duty: &SeatsDuty, seat: &str, was: &crate::wake::rest::RestRecord, by: &str, because: Option<&str>, now: f64) -> (Vec<String>, Vec<String>) {
     use crate::wake::rest::epoch_ts;
     let (mut lines, mut notes) = (Vec::new(), Vec::new());
@@ -334,13 +309,11 @@ fn take_back_wall_door(duty: &SeatsDuty, seat: &str, was: &crate::wake::rest::Re
     (lines, notes)
 }
 
-/// The rest grammar's usage. A refusal leads with gen3's reason line, "fleet seat rest: <why>" (verbs.py:1274-1276 `rest`).
+/// The rest grammar's usage.
 const REST_USAGE: &str = "usage: fleet seat rest <seat> [because] [--because TEXT] [--until T] [--end] [--derived]";
 
 pub(super) fn seat_rest(duty: &SeatsDuty, call: &Call<'_>, rest: &[String]) -> CliAnswer {
     let usage = |why: &str| CliAnswer::refuse(2, format!("fleet seat rest: {why}\n{REST_USAGE}"));
-    // gen3 verbs.py:1274 parses `--because` and `--until` as valued flags (`parse(args, valued=("--because", "--until"))`);
-    // the words beside them are consumed here so the flag parser never sees them.
     let (mut cleaned, mut because_flag, mut until_word, mut i) = (Vec::with_capacity(rest.len()), None, None, 0);
     while i < rest.len() {
         let slot = match rest[i].as_str() {
@@ -376,12 +349,9 @@ pub(super) fn seat_rest(duty: &SeatsDuty, call: &Call<'_>, rest: &[String]) -> C
     }
     let now = UtcTimestamp::now().map(|t| t.as_unix_f64()).unwrap_or(0.0);
     let (by, role) = (call.caller_text("name").unwrap_or("owner"), if flags.contains("--derived") { "derived" } else { "owner" });
-    // gen3 verbs.py:1278-1279: `--until` sets a rest, `--end` ends one; the two words together are refused.
     if until_word.is_some() && flags.contains("--end") {
         return usage("--until sets a rest, --end ends one");
     }
-    // gen3 verbs.py:1283-1286 over rest.py:133 `parse_until`: `--until T` is an ISO-8601 UTC instant or
-    // NNs/NNm/NNh/NNd counted from now, in the future, or the rest is refused before anything is written.
     let until = match &until_word {
         Some(word) => match crate::lifecycle::parse_until(word, now) {
             (Some(epoch), None) => Some(epoch),
@@ -396,8 +366,8 @@ pub(super) fn seat_rest(duty: &SeatsDuty, call: &Call<'_>, rest: &[String]) -> C
         return if step == "hold" { CliAnswer::refuse(1, format!("{step}: {why}")) } else { CliAnswer::out(0, vec![format!("{step}: {why}")]) };
     }
     if flags.contains("--end") {
-        // THE PANE IS READ BEFORE THE REST ENDS (12-15: a rest ended while the pane stood on its CLI's own page, where the next
-        // wake's Enter picks an option). The shared hand-ender does it, and the console's End rest/Unhold call the same one.
+        // THE PANE IS READ BEFORE THE REST ENDS. The shared hand-ender does it, and the console's End rest/Unhold call the
+        // same one.
         return match duty.rest_end_by_hand(seat, by, role, Some(&because), given.then_some(because.as_str()), now) {
             Ok(RestEndOutcome::Refused(asked)) => CliAnswer::refuse(1, asked),
             Ok(RestEndOutcome::Done(done)) => match *done {
@@ -418,9 +388,6 @@ pub(super) fn seat_rest(duty: &SeatsDuty, call: &Call<'_>, rest: &[String]) -> C
         Ok(rec) => {
             let turn = if duty.walk_census().by_seat.get(seat.as_str()).is_some_and(|p| !p.is_empty()) { crate::wake::rest::TurnState::MidTurn } else { crate::wake::rest::TurnState::Idle("no live process".to_owned()) };
             let (mut lines, mut notes, _) = duty.rest_quiet(seat, by, &rec, turn, 5.0, || Err("no pane host bound for interrupt".to_owned()), || duty.freeze_for_rest(seat, rec.until, &rec.because, by, now));
-            // THE SEAT IS TOLD (owner 12-08: seat-a, rested 22:05Z, was woken at 22:39Z and 00:39Z by its own waiter
-            // task's harness check-ins and worked on, never having read that it rests): the reason, said once on its next
-            // prompt, whatever starts that turn.
             match crate::notes::leave_rest(&duty.global_dir, seat, by, &rec.because, now) {
                 Ok(_) => lines.push(format!("{seat} reads why on its next prompt, and its waiter does not re-arm while it rests.")),
                 Err(why) => notes.push(format!("fleet seat rest: {seat} was NOT told it rests: its note did not write ({why})")),
@@ -475,9 +442,8 @@ pub(super) fn seat_close(duty: &SeatsDuty, call: &Call<'_>, rest: &[String]) -> 
     };
     let text = |key: &str| record.get(key).and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned);
     let (handle, host_name) = (text("handle"), text("pane_host"));
-    // The session a resume comes back on: the record's, else the one its live Claude Code process names in
-    // <config home>/sessions/<pid>.json (12-08: claude-8 and the transition expert had none recorded), written onto the
-    // record before the pane closes so every later reader has it.
+    // The session a resume comes back on: the record's, else the one its live Claude Code process names in <config
+    // home>/sessions/<pid>.json, written onto the record before the pane closes so every later reader has it.
     let session = match text("session") {
         Some(s) => Some(s),
         None => {
@@ -620,11 +586,6 @@ pub(super) fn boot_pass_reattach_orphans(global: &Path) -> bool {
         .unwrap_or(true)
 }
 
-/// One pass linking every skills home to the hub, dry unless `apply` (gen3 scripts/seat_config.py `--skills-only`, run by
-/// `fleet skills sync` and the door): each home `seatconfig.claude_homes` names, a set-aside seat's home skipped by name,
-/// then each vendor CLI's folder `seats.vendor_cli_skills_home` names. The words are read as every start reads them (the
-/// shipped catalog under the host's file): the raw file names neither key on the hub, so the pass read no home and
-/// answered an empty rc 0 (12-13, family-culture-parity G10).
 pub(super) fn skills_sync(duty: &SeatsDuty, label: &str, apply: bool) -> CliAnswer {
     if skills_hub_dir(&duty.global_dir).is_none() {
         return CliAnswer::refuse(1, format!("{label}: skills hub absent"));
@@ -674,10 +635,6 @@ pub(super) fn skills_sync_in(duty: &SeatsDuty, homes: &SeatHomes, label: &str, a
     }
 }
 
-/// One pass rendering every Claude home's `agents/<role>.md` from the selected culture's role catalog, dry unless `apply`
-/// (crate::roles; gen3 scripts/seat_config.py's roles leg, run by the door after every selection): `fleet seat supervise
-/// --render-roles [--apply]` and every green flip ([`super::converge_seat_config`]). A catalog the guard refuses writes no
-/// home; a home the plan refuses is named and the others are still written. rc 1 when anything refused.
 pub(super) fn roles_sync(duty: &SeatsDuty, label: &str, apply: bool) -> CliAnswer {
     match seat_homes(duty) {
         Ok(homes) => roles_sync_in(duty, &homes, None, label, apply),
@@ -762,9 +719,6 @@ fn registered_role_homes(duty: &SeatsDuty, homes: &SeatHomes) -> Result<(Vec<Rol
 /// The roles leg over homes already read ([`roles_sync`]): each home `seatconfig.claude_homes` names, then every other
 /// registered Claude seat's. `release_root` names the newly flipped release tree when called from release activation
 /// (`converge_seat_config`), so shipped cultures resolve from that release's own tree.
-///
-/// WHY EVERY SEAT'S (12-16): the setting names the homes a user signs in to, and left a proxy seat's home to a render at the
-/// seat's birth that gen2 had and neither gen3 nor gen5 does, so a proxy seat's helpers started with no recipe, or one weeks old.
 pub(super) fn roles_sync_in(duty: &SeatsDuty, homes: &SeatHomes, release_root: Option<&Path>, label: &str, apply: bool) -> CliAnswer {
     let Some(culture) = crate::identity::culture_dir(&duty.global_dir, &homes.settings, release_root) else {
         return CliAnswer::refuse(1, format!("{label}: the selected culture does not resolve; no role recipe is rendered"));
@@ -808,9 +762,7 @@ pub(super) fn roles_sync_in(duty: &SeatsDuty, homes: &SeatHomes, release_root: O
     CliAnswer::out(i32::from(refused > 0), lines)
 }
 
-/// One pass rendering every registered seat's family guide, dry unless `apply`: `fleet seat supervise --render-guides
-/// [--apply]` and every green flip ([`super::converge_seat_config`]), so a seat that runs across releases reads the guide of
-/// the one selected, not of the one it started under (12-15; gen3 rendered a guide only at a start).
+/// One pass rendering every registered seat's family guide, dry unless `apply`: `fleet seat supervise --render-guides [--apply]` and every green flip ([`super::converge_seat_config`]), so a seat that runs across releases reads the guide of the one selected, not of the one it started under.
 pub(super) fn guides_sync(duty: &SeatsDuty, label: &str, apply: bool) -> CliAnswer {
     match seat_homes(duty) {
         Ok(homes) => guides_sync_in(duty, &homes, None, label, apply),
@@ -934,13 +886,37 @@ pub(super) fn guides_sync_in(duty: &SeatsDuty, homes: &SeatHomes, release_root: 
 /// The harness-keys pass's inputs over this estate (crate::harnesskeys::Want::read): the settings read once and the
 /// skills hub.
 pub(super) fn harness_want(duty: &SeatsDuty, settings: &Map<String, Value>) -> crate::harnesskeys::Want {
-    crate::harnesskeys::Want::read(settings, skills_hub_dir(&duty.global_dir))
+    let mut want = crate::harnesskeys::Want::read(settings, skills_hub_dir(&duty.global_dir));
+    if settings.get(crate::harnesskeys::ACCOUNT_COPY_KEY).and_then(Value::as_bool) == Some(true) {
+        want.account_question = account_question(duty, settings);
+    }
+    want
 }
 
-/// One pass rendering fleet's keys into every Claude home's settings.json, dry unless `apply` (crate::harnesskeys; gen3
-/// scripts/seat_config.py's settings leg, run by the door after every selection): `fleet seat supervise
-/// --render-harness-keys [--apply]` and every green flip ([`super::converge_harness_keys`]). A home the plan refuses is named
-/// and the others are still written; a set-aside home is skipped by name. rc 1 when anything refused.
+/// The homes that keep Claude Code's account question while fleet may answer it (crate::harnesskeys::AccountQuestion): those on a
+/// project's own account, and those a seat lives on that is homed to a project or named by `autoswitch.account_copy_never`. None
+/// while the register does not read: no home's word changes on a guess.
+fn account_question(duty: &SeatsDuty, settings: &Map<String, Value>) -> Option<crate::harnesskeys::AccountQuestion> {
+    let excluded = setting_words(settings, "switchrule.excluded_homes");
+    let pools = settings.get("capacity.homed_pools");
+    let never = setting_words(settings, "autoswitch.account_copy_never");
+    let homed = crate::rehome::homed_projects(pools);
+    let mut kept = BTreeMap::new();
+    for (seat, rec) in duty.records().ok()? {
+        let Some(home) = rec.get("config_home").and_then(Value::as_str).filter(|h| !h.trim().is_empty()) else { continue };
+        if rec.get("retired") == Some(&Value::Bool(true)) || matches!(crate::record::archive_live(&duty.global_dir, &seat), Ok((Some(_), None))) { continue; }
+        let project = rec.get("project").and_then(Value::as_str).map(str::trim).filter(|p| !p.is_empty());
+        let folder = project.and_then(|p| Path::new(p).file_name()).and_then(|n| n.to_str());
+        let named = never.iter().find(|w| [Some(seat.as_str()), project, folder].into_iter().flatten().any(|n| n.eq_ignore_ascii_case(w.trim())))
+            .map(|w| format!("seat {seat} lives on it, and autoswitch.account_copy_never names {w}"));
+        let why = named.or_else(|| homed.iter().find(|h| [project, folder].into_iter().flatten().any(|p| p == h.as_str()))
+            .map(|h| format!("seat {seat} lives on it, and its project {h} is homed (capacity.homed_pools)")));
+        if let Some(why) = why { kept.insert(std::fs::canonicalize(home).unwrap_or_else(|_| PathBuf::from(home)), why); }
+    }
+    let pool_plan = settings.get("switchrule.pool_plan").and_then(Value::as_str).unwrap_or_default().trim().to_lowercase();
+    Some(crate::harnesskeys::AccountQuestion { pool_plan, own: excluded.iter().map(|e| e.trim().to_lowercase()).chain(crate::rehome::homed_accounts(pools)).collect(), kept })
+}
+
 pub(super) fn harness_sync(duty: &SeatsDuty, label: &str, apply: bool) -> CliAnswer {
     match harness_homes(duty) {
         Ok(homes) => harness_sync_in(duty, &homes, label, apply),
@@ -956,8 +932,7 @@ pub(super) struct HarnessHomes {
     settings: Map<String, Value>,
 }
 
-/// The homes and settings one pass reads. A fleet settings file that does not read refuses the pass by name: read as
-/// empty it named no home and answered rc 0 (neon 03f0775b).
+/// The homes and settings one pass reads.
 fn harness_homes(duty: &SeatsDuty) -> Result<HarnessHomes, String> {
     let settings = start_settings_map(&duty.global_dir).map_err(|e| format!("the fleet settings: {e}"))?;
     let fleet_home = duty.global_dir.parent().unwrap_or(&duty.global_dir);
@@ -1047,16 +1022,13 @@ pub(super) fn harness_for_launch(duty: &SeatsDuty, cdir: &Path) -> Result<Option
 }
 
 impl SeatsDuty {
-    /// The account switch's target home gets fleet's compaction and subagent cache lifetime before the fleet home's link
-    /// moves onto it (gen3 autoswitch.py `settle_harness_keys` over seatconfig.py `render_harness_keys`), so a re-point never
-    /// changes how the fleet's seats compact or cache. The skill listing is left to the next launch and flip, as gen3 left it;
-    /// code mode is crate::seathooks' (its start and hook-home converge). -> the line the switch reports.
     pub fn render_harness_keys(&self, home: &str) -> Result<String, String> {
         let settings = start_settings_map(&self.global_dir)?;
         let full = harness_want(self, &settings);
         let want = crate::harnesskeys::Want {
             compaction: full.compaction,
             subagent_ttl: full.subagent_ttl,
+            account_question: full.account_question,
             listing: None,
             notes: full.notes.into_iter().filter(|n| !n.starts_with("skill listing ")).collect(),
         };
@@ -1071,11 +1043,8 @@ impl SeatsDuty {
     }
 }
 
-/// gen3 fleetd/seatconfig.py `USAGE`.
 const SKILLS_USAGE: &str = "usage: fleet skills [dupes | sync [--apply]]";
 
-/// The bare census or `dupes` (gen3 seatconfig.py `serve`'s last two lines): every skill home's listing and the hygiene flags,
-/// the `rules/` byte copies under the homes `door.hook_homes` names included, as gen3 ops.py:570 passed them.
 fn skills_census(duty: &SeatsDuty, dupes: bool) -> CliAnswer {
     let smap = start_settings_map(&duty.global_dir).unwrap_or_default();
     let patterns = setting_words(&smap, crate::home::RULES_HOMES_KEY);
@@ -1087,9 +1056,6 @@ fn skills_census(duty: &SeatsDuty, dupes: bool) -> CliAnswer {
     }
 }
 
-/// `fleet skills ARGS` (gen3 fleetd/seatconfig.py `serve`, e6f74f3ef1): a help word prints the usage; `sync [--apply]` is
-/// [`skills_sync`]; gen 1's cut words say so; the bare census and `dupes` are [`skills_census`] (hooks-unanswered.jsonl
-/// held bare `fleet skills` calls no duty served, 12-13, from fleet-rebuild-grok and fleet-seats-expert).
 pub(super) fn skills_verb(duty: &SeatsDuty, args: &[String]) -> CliAnswer {
     if args.iter().any(|a| a == "-h" || a == "--help") {
         return CliAnswer::out(0, vec![SKILLS_USAGE.to_owned()]);
@@ -1313,9 +1279,7 @@ pub(super) fn seat_supervise(duty: &SeatsDuty, call: &Call<'_>, rest: &[String])
                 Err(e) => crate::wake::boot::SeatEval { has_record: false, record_error: Some(e), state: crate::state::UNKNOWN.into(), state_reason: String::new(), resume_refusal: rest_ref, drain_rest: None },
             }
         }
-        /// The boot pass resumes a Crashed member through `fleet seat resume` (gen3 seatwake's start hook over resume.py; the
-        /// 12-05 binding dbc60742b0 never landed, so this stub answered "no pane host bound" and a power cut brought nothing
-        /// back): its saved session, its record's worktree and the default first turn, under resume's own rest and live checks.
+        /// The boot pass resumes a Crashed member through `fleet seat resume`: its saved session, its record's worktree and the default first turn, under resume's own rest and live checks.
         fn start_seat(&mut self, seat: &str) -> Result<String, String> {
             if !self.apply { return Err("refused: start_seat requires --apply".into()); }
             resume_for_boot(self.duty, self.call, seat)
@@ -1342,7 +1306,6 @@ pub(super) fn seat_supervise(duty: &SeatsDuty, call: &Call<'_>, rest: &[String])
     CliAnswer::out(0, pre_lines)
 }
 
-/// gen3 `verbs.py:3476` `fleet seat rerender` usage.
 const RERENDER_USAGE: &str = "usage: fleet seat rerender <seat>|--all [--hooks] [--apply] [--json]";
 
 fn render_row_json(row: &crate::home::RenderRow) -> Value {
@@ -1423,16 +1386,6 @@ fn seat_rerender_hooks(duty: &SeatsDuty, register: &Register, words: &[String], 
     CliAnswer::out(worst, all)
 }
 
-/// `fleet seat rerender <seat>|--all [--hooks] [--apply] [--dry-run] [--json]` (gen3 `verbs.py` `rerender` /
-/// `_rerender_hooks`, 3452-3537, over `proxyrerender.rerender` and `seathooks.render_seat`): re-render a named seat's,
-/// or every proxy seat's, `config.yaml` (or with `--hooks`, each seat's settings hooks) from today's settings.
-///
-/// Parity with gen3 `verbs.py:106,3474-3537`: missing `<seat>|--all` and `words.len() > 1` refuse with rc `2`,
-/// `--dry-run` suppresses `--apply` (`act = apply && !dry_run`), `--hooks` renders settings hooks through
-/// [`crate::home::render_seat`] (plan mode reports `skip` or `would-render`), and proxy mode drives
-/// [`crate::home::rerender_proxy`] (config.yaml + notary gate + http1 drop-in; no proxy restart here). Exit code is
-/// gen3's `worst`: `1` when any row's action is in [`crate::home::RERENDER_FAILED`] (or `unknown`/`refused` for
-/// `--hooks`), else `0`.
 pub(super) fn seat_rerender(duty: &SeatsDuty, rest: &[String]) -> CliAnswer {
     let (words, flags) = match parse(rest, &["--all", "--apply", "--json", "--dry-run", "--hooks"]) {
         Scan::Words(words, flags) => (words, flags),
@@ -1447,7 +1400,6 @@ pub(super) fn seat_rerender(duty: &SeatsDuty, rest: &[String]) -> CliAnswer {
     if flags.contains("--hooks") {
         return seat_rerender_hooks(duty, &register, &words, flags.contains("--all"), act, flags.contains("--json"));
     }
-    // gen3 verbs.py:3480-3486: --all names the proxy seats, a bare word is the seat, neither is refused (rc 2).
     let members: Vec<String> = if flags.contains("--all") {
         let own = match register.own_names() {
             Ok(names) => names,
@@ -1467,7 +1419,6 @@ pub(super) fn seat_rerender(duty: &SeatsDuty, rest: &[String]) -> CliAnswer {
     let (mut rows_json, mut lines) = (Vec::new(), Vec::new());
     let mut worst = 0;
     for seat in &members {
-        // gen3 verbs.py:3494-3496: a seat with no record is the row {"action": "unknown", "why": "no such seat"}.
         let mut rec = match register.get_map(seat) {
             Ok(Some(rec)) => rec,
             Ok(None) => {
@@ -1508,18 +1459,10 @@ pub(super) fn seat_rerender(duty: &SeatsDuty, rest: &[String]) -> CliAnswer {
 /// overrides file directly, as `seats.beaconless_grace_s` does).
 pub(super) const REARM_LISTENING_DEFAULT_S: f64 = 60.0;
 
-/// The scan under `FactPass::rearm_gap` is gather's ([`crate::gather::rearm_gap`], gen3 seatlive.rs `rearm_gap_in`): one reader
-/// of the beacon registry for the facts and the gatherer alike.
 pub use crate::gather::rearm_gap as rearm_gap_in;
 
-/// gen3 `verbs.py:3221` `fleet seat stop` usage.
 const STOP_USAGE: &str = "usage: fleet seat stop <seat> [--reason R] [--dry-run]";
 
-/// `fleet seat stop <seat> [--reason R] [--dry-run]` (gen3 verbs.py `stop`, 3220-3238, over `_stop_pane`, 3108-3145): the
-/// seat's pane closed and its process waited out. A live process ends through relaunch's own stop-first
-/// ([`crate::relaunchstop::stop_first`], `Stop::End`): only a pane whose leader is one of the seat's processes is ended,
-/// and every pid is waited on inside `seats.relaunch_now_exit_s`. With no process left, a live pane the record names is
-/// closed as gen3 closes it; nothing at all is gen3's unchanged line.
 pub(super) fn seat_stop(duty: &SeatsDuty, call: &Call<'_>, rest: &[String]) -> CliAnswer {
     let (words, flags) = match seatset::parse(rest, &["--reason"], &["--dry-run"]) {
         seatset::Parsed::Words(w, f) if w.len() == 1 => (w, f),
@@ -1547,13 +1490,9 @@ pub(super) fn seat_stop(duty: &SeatsDuty, call: &Call<'_>, rest: &[String]) -> C
     })
 }
 
-/// The seat's pane closed and its process waited out, for `fleet seat stop` and `fleet seat close` (gen3 verbs.py
-/// `_stop_pane`, 3108-3145): a live process ends through relaunch's stop-first (`Stop::End`, only a pane its own
-/// process leads), else a live pane the record names is closed. `Ok(true)` stopped something, `Ok(false)` found no pane and
-/// no process; `Err` names why nothing (or not all) was stopped, as "fleet seat <verb>: ...".
 pub(super) fn end_seat_pane(duty: &SeatsDuty, seat: &str, record: &Map<String, Value>, verb: &str) -> Result<bool, String> {
     let handle = record.get("handle").and_then(Value::as_str).filter(|h| !h.is_empty());
-    let census = duty.walk_census();
+    let census = duty.seat_census(seat);
     let liveness = crate::wake::relaunch::process_gone(seat, record, &census, &duty.proc_root);
     if liveness == crate::wake::relaunch::ProcessGone::Unknown {
         return Err(format!("fleet seat {verb}: the process set of {seat} is UNKNOWN: {}; nothing was stopped", crate::wake::relaunch::unknown_why(seat, record, &census, &duty.proc_root)));
@@ -1579,9 +1518,6 @@ pub(super) fn end_seat_pane(duty: &SeatsDuty, seat: &str, record: &Map<String, V
 }
 
 impl SeatsDuty {
-    /// The one freeze door of duty 2 (gen3 `interrupts.freeze` over `freezeverb.freeze`): the seat's own slice when it has one,
-    /// else a pane-host seat's per-pty scope, from the live census rows the seat owns and the pane handle they carry (else
-    /// its record's `handle`, gen3 wallpark.py `_hold`), with the frozen seat's note around it.
     #[allow(clippy::too_many_arguments)]
     pub fn freeze_seat(&self, seat: &str, until: f64, because: &str, by: Option<&str>, ask: &crate::notes::Ask<'_>, required: bool, now: f64) -> Result<crate::freezer::Froze, String> {
         use crate::freezer::{freeze_noted, has_slice, Knobs, Target, SWEEP_DEADMAN};
@@ -1607,8 +1543,6 @@ impl SeatsDuty {
         }
     }
 
-    /// gen3 `atrest._freeze_for_rest` (atrest.py:285-325): a rest whose seat no key can stop is frozen until the rest's own end,
-    /// else for `seats.rest_freeze_s`. Another hand's freeze is never taken over: it is named, and this rest adds none.
     pub fn freeze_for_rest(&self, seat: &str, until: Option<f64>, because: &str, by: &str, now: f64) -> crate::wake::rest::FreezeStep {
         use crate::wake::rest::FreezeStep;
         let k = crate::freezer::Knobs::read(&self.global_dir);
@@ -1629,17 +1563,11 @@ impl SeatsDuty {
         }
     }
 
-    /// gen3 `SeatVerbs._may_interrupt` (verbs.py:1360-1374): may `by` end `seat`'s turn? The seat itself, the owner, or its
-    /// recorded lead; an unread record grants nothing.
     pub fn may_interrupt(&self, seat: &str, by: &str) -> bool {
         by == seat || by.eq_ignore_ascii_case("owner")
             || self.register().get_map(seat).ok().flatten().and_then(|r| r.get("lead").and_then(Value::as_str).map(str::to_owned)).as_deref() == Some(by)
     }
-/// THE OWNER'S PAUSE CARRIES HIS FREEZE TO ITS TURN END (12-08: `fleet seat freeze` refused the hand that recorded an
-    /// owner pause, "only the seat, its lead or the owner may", so the owner's pause froze nothing unless he typed it). A
-    /// standing rest recorded as the owner's (role "owner", no kind) lets the hand that recorded it freeze the seat once
-    /// the seat is between turns: no turn is ended, so the gen3 rule that only the seat, its lead or the owner end one holds.
-    /// A seat mid-turn, or whose turn does not read, is not frozen by it.
+/// THE OWNER'S PAUSE CARRIES HIS FREEZE TO ITS TURN END.
     pub fn owner_pause_freezes(&self, seat: &str, by: &str, now: f64) -> bool {
         let owner_pause = matches!(crate::wake::read::rest_record(&self.global_dir, seat),
             crate::wake::Reader::Read(r) if !crate::wake::rest::over(&r, now) && r.role.as_deref() == Some("owner") && r.kind.is_none() && r.by == by);
@@ -1703,8 +1631,6 @@ impl SeatsDuty {
         Ok((live, budget))
     }
 
-    /// A hand's press of the rest door (`crate::atrest::Press`; gen3 ownerweb.py `rest_seat` -> atrest.py `quiet`): the
-    /// verb's own bound, `seats.rest_quiet_s` (gen3's shipped 30 when the settings file names none).
     pub fn at_rest_pressed(&self, seat: &str, interrupt: bool, label: &str) -> Value {
         let quiet_s = read_setting(&self.global_dir, "seats.rest_quiet_s").and_then(|v| v.as_f64()).filter(|s| s.is_finite()).unwrap_or(30.0);
         let named = self.register().get_map(seat).ok().flatten().and_then(|r| r.get("pane_host").and_then(Value::as_str).map(str::to_owned));
@@ -1729,9 +1655,6 @@ impl SeatsDuty {
         crate::wake::policy::reserve_park_step(&crate::wake::read::rest_record(&self.global_dir, seat), state, tracked, is_ours, now)
     }
 
-    /// `fleet seat boot-brief [--rearm]` (gen3 `seatwords.py:389`, cli_seat_diag.rs `serve_boot_brief`): the CALLING seat's
-    /// brief. The seat is the key that proved itself, never a name the call carries; its launch role and room come from the
-    /// caller's environment the front read ([`crate::seatwords::CALLER_ENV`]), else its record.
     pub(super) fn boot_brief(&self, call: &Call<'_>, rest: &[String]) -> CliAnswer {
         use crate::seatwords::{boot_brief, BriefInputs, BOOT_BRIEF_USAGE};
         let flags = match parse(rest, &["--rearm"]) {
@@ -1750,10 +1673,18 @@ impl SeatsDuty {
         let env = call.request.get("env").and_then(Value::as_object).unwrap_or(&empty);
         let now = UtcTimestamp::now().map(|t| t.as_unix_f64()).unwrap_or(0.0);
         // `--rearm` proves the waiter from the same census `fleet beacons` reads (pending). A seat with confirmed waiter
-        // pids is re-armed; none, or only unproven ones, is not, and the brief says which.
+        // pids is re-armed; none, or only unproven ones, is not, and the brief says which. When `/proc` listing failed
+        // (e.g. macOS), fall back to live incarnation-verified beacon registry rows under `<global>/.state/beacons`.
         let waiter = if flags.contains("--rearm") {
             let census = self.walk_census();
-            let live = census.waiters.get(seat).map_or(0, |p| p.len());
+            let mut live = census.waiters.get(seat).map_or(0, |p| p.len());
+            let listing_failed = matches!(
+                census.sources.get(&crate::census::Source::ProcListing),
+                Some(crate::census::SourceState::Unreadable(_) | crate::census::SourceState::NotApplicable(_))
+            );
+            if live == 0 && listing_failed {
+                live = live_beacon_waiters(&self.global_dir, seat);
+            }
             let verdict = if live > 0 { "LIVE" } else if census.waiters_unproven.contains_key(seat) { "UNPROVEN" } else { "DEAF" };
             Some(crate::seatwords::WaiterProof { live, verdict: verdict.to_owned() })
         } else {
@@ -1763,11 +1694,76 @@ impl SeatsDuty {
         boot_brief(&inputs, flags.contains("--rearm"))
     }
 
-    /// Rest `seat` until `until` through the rest door as the derived act of `by` (duty 10's agy switch when every
-    /// account is at its weekly floor; gen3 parked it through the wall lifecycle, which gen5 does not write) -> its phrase.
     pub fn rest_until(&self, seat: &str, until: f64, because: &str, by: &str, now: f64) -> Result<String, String> {
         self.rest_mark(seat, because, by, "derived", Some(until), now).map(|rec| crate::wake::rest::phrase(&rec))
     }
+}
+
+/// Count live proven waiter beacon rows for `seat` in `<global>/.state/beacons` when `/proc`
+/// directory listing failed (e.g. macOS). Fails closed: requires a regular JSON object row
+/// `<seat>.<pid>.json`, not ended, not in `arming`/`deferring`, carrying a `starttime` that matches
+/// the live kernel incarnation (`fleetd_infra::proc::process_starttime`).
+fn live_beacon_waiters(global_dir: &Path, seat: &str) -> usize {
+    let dir = global_dir.join(".state").join("beacons");
+    let Ok(index) = crate::gather::index_beacons(&dir) else {
+        return 0;
+    };
+    let mut live = 0usize;
+    for (stem, paths) in &index {
+        if !stem.eq_ignore_ascii_case(seat) {
+            continue;
+        }
+        for path in paths {
+            let Some(pid_u32) = path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .and_then(|n| n.strip_suffix(".json"))
+                .and_then(|n| n.rsplit_once('.'))
+                .and_then(|(_, pid)| pid.parse::<u32>().ok())
+                .filter(|&p| p > 0)
+            else {
+                continue;
+            };
+            let bytes = match fleetd_infra::fs::read_regular(path) {
+                Ok(b) => b,
+                Err(_) => continue,
+            };
+            let Ok(row) = serde_json::from_slice::<Value>(&bytes) else {
+                continue;
+            };
+            if !row.is_object() {
+                continue;
+            }
+            if row
+                .get("seat")
+                .and_then(Value::as_str)
+                .is_some_and(|s| !s.eq_ignore_ascii_case(seat))
+            {
+                continue;
+            }
+            if row.get("ended").is_some_and(|v| !v.is_null()) {
+                continue;
+            }
+            if matches!(
+                row.get("phase").and_then(Value::as_str),
+                Some("arming" | "deferring")
+            ) {
+                continue;
+            }
+            let Some(want_start) = row.get("starttime").and_then(Value::as_u64) else {
+                continue;
+            };
+            let Some(live_start) = fleetd_infra::proc::process_starttime(pid_u32)
+                .and_then(|s| u64::try_from(s).ok())
+            else {
+                continue;
+            };
+            if live_start == want_start {
+                live += 1;
+            }
+        }
+    }
+    live
 }
 
 /// The boot pass's one start: `fleet seat resume <seat>` with its default first turn, as `call`'s caller. The first turn
@@ -1805,11 +1801,39 @@ impl SeatsDuty {
         Ok((state, why))
     }
 
-    /// [`resume_for_boot`] as the seat waker's own act holding seats.manage: the once-a-boot pass's start (meta 3d6e75a0,
-    /// 12-13: a power outage brings the pre-boot live set back unattended; wakes on a running box still start nothing).
+    /// [`resume_for_boot`] as the seat waker's own act holding seats.manage: the once-a-boot pass's start.
     pub fn boot_resume_as_kernel(&self, seat: &str) -> Result<String, String> {
         let out = super::as_kernel(crate::waketick::SENDER, |call| resume_for_boot(self, call, seat));
         self.invalidate_census_cache();
         out
+    }
+
+    /// Resume a seat for `fleet fleet wake`: ordinary resume (`boot_resume_as_kernel`) when `!idle`, or an up-and-idle
+    /// resume (`--no-first-turn`, keeping a standing owner rest intact) when `idle`.
+    pub(crate) fn wake_resume_as_kernel(&self, seat: &str, idle: bool) -> Result<String, String> {
+        if !idle {
+            return self.boot_resume_as_kernel(seat);
+        }
+        let out = super::as_kernel(crate::waketick::SENDER, |call| {
+            let ans = super::start::seat_resume_idle(self, call, seat);
+            let said = ["lines", "notes"].iter().filter_map(|k| ans.get(*k).and_then(Value::as_array)).flatten().filter_map(Value::as_str).collect::<Vec<_>>().join(" ");
+            if ans.get("rc").and_then(Value::as_i64) == Some(0) { Ok(said) } else { Err(said) }
+        });
+        self.invalidate_census_cache();
+        out
+    }
+
+    /// Request a live seat's exit through its proved custody pane (`relaunchstop::custody_pane`): types the family's
+    /// exit text when configured, else closes the pane. The caller verifies disappearance over `fleet_drain.exit_wait_s`.
+    pub(crate) fn send_seat_exit(&self, seat: &str, record: &Map<String, Value>) -> Result<(), String> {
+        let census = self.walk_census();
+        let host = resolve_host(self, record.get("pane_host").and_then(Value::as_str), "drain")?;
+        let (handle, _) = crate::relaunchstop::custody_pane(host.as_ref(), seat, record, &census, &self.proc_root, "fleet fleet drain")?;
+        let hs = DutyHostSettings { global: &self.global_dir, state_root: &self.state_root };
+        if let Some(exit) = crate::relaunchstop::exit_text(record, &hs) {
+            host.send(&handle, &exit, true).map_err(|e| format!("pane host refused exit for {seat}: {e}"))
+        } else {
+            host.stop(&handle).map_err(|e| format!("pane host refused stop for {seat}: {e}"))
+        }
     }
 }

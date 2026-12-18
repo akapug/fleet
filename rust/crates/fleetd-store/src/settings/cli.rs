@@ -1,10 +1,7 @@
-//! Gen3 `fleetd/settings_products.py` `_Product.cli` / `_Fleet.cli` argv surface:
-//! `get`, `explain`, `search`, `diff`, `history`, `set`, `revert`, `--help`,
-//! `--until`, `--pin`, `--empty`, `--drop`, `--all`, `--project`, `--held-by`, `--accept-loss`.
 
 use super::hostbinding;
 use super::products::Product;
-use super::products_write::{RevertOpts, SetOpts, WriteResult};
+use super::products_write::{RevertOpts, SetOpts, WordEdit, WriteResult};
 use super::scoped::{self, Scope};
 use super::val::{self, Value};
 
@@ -47,7 +44,7 @@ pub fn cli_write(
     run(product, argv, who, Some(admit), scope)
 }
 
-fn gen1_tree(sub: &str) -> Option<&'static str> {
+fn early_tree(sub: &str) -> Option<&'static str> {
     match sub {
         "add-key" => Some(
             "a new key goes in this release's catalog (type, default, min and max or choices, doc) in the change that reads it; legacy settings.d files are no longer written",
@@ -132,7 +129,7 @@ fn run(
         return wrote_err(2, format!("{} settings {sub}: --project is read by get, set and revert only", product.name));
     }
 
-    if let Some(said) = gen1_tree(sub) {
+    if let Some(said) = early_tree(sub) {
         return wrote_err(2, format!("{} settings {sub}: {said}", product.name));
     }
 
@@ -298,7 +295,8 @@ struct ParsedWriteFlags {
     operands: Vec<String>,
     because: String,
     until: Option<String>,
-    drop_name: Option<String>,
+    add: Vec<String>,
+    drop: Vec<String>,
     held_by: Option<String>,
     accept_loss: Option<String>,
     empty: bool,
@@ -346,8 +344,10 @@ fn parse_write_flags(
             out.because = v;
         } else if let Some(v) = take_flag_if(tail, &mut i, "--until", is_set)? {
             out.until = Some(v);
+        } else if let Some(v) = take_flag_if(tail, &mut i, "--add", is_set)? {
+            out.add.push(v);
         } else if let Some(v) = take_flag_if(tail, &mut i, "--drop", is_set)? {
-            out.drop_name = Some(v);
+            out.drop.push(v);
         } else if let Some(v) = take_flag_if(tail, &mut i, "--held-by", true)? {
             out.held_by = Some(v);
         } else if let Some(v) = take_flag_if(tail, &mut i, "--accept-loss", true)? {
@@ -403,19 +403,34 @@ fn run_set(
         accept_loss: parsed.accept_loss.as_deref(),
         scope,
         drop_name: None,
+        word_edit: None,
         ends_elsewhere: false,
     };
-    if let Some(ref drop_name) = parsed.drop_name {
-        if parsed.until.is_some()
-            || parsed.operands.len() != 1
-            || parsed.operands[0] != BY_FAMILY
-            || !product.cat.has(BY_FAMILY)
-        {
-            return wrote_err(2, format!("{} settings set: --drop names only a {BY_FAMILY} word, with KEY and no VALUE", product.name));
+    if !parsed.add.is_empty() || !parsed.drop.is_empty() {
+        let [key] = parsed.operands.as_slice() else {
+            return wrote_err(2, format!("{} settings set: --add and --drop name KEY and no VALUE ({})", product.name, product.usage));
+        };
+        if parsed.empty || [&parsed.add, &parsed.drop].iter().any(|ws| ws.iter().any(|w| w.trim().is_empty())) {
+            return wrote_err(2, format!("{} settings set: --add and --drop each name one word, never an empty one", product.name));
         }
-        opts.drop_name = Some(drop_name.as_str());
+        let Some(canon) = product.cat.resolve_key(key) else {
+            return refused_out(product, "set", &unknown_key_detail(product, key));
+        };
+        // A bare NAME dropped from subagent_cap.by_family takes out NAME's word, whatever its count (scoped writers too).
+        if let ([], [name]) = (parsed.add.as_slice(), parsed.drop.as_slice()) {
+            if canon == BY_FAMILY && !name.contains('=') {
+                if parsed.until.is_some() {
+                    return wrote_err(2, format!("{} settings set: --drop NAME on {BY_FAMILY} takes no --until", product.name));
+                }
+                opts.drop_name = Some(name.as_str());
+                opts.refuse_clear = false;
+                return finish_write(product, "set", product.set_key(BY_FAMILY, Value::Array(vec![]), who, &opts, admit));
+            }
+        }
+        opts.word_edit = Some(WordEdit { add: &parsed.add, drop: &parsed.drop });
+        opts.until = parsed.until.as_deref();
         opts.refuse_clear = false;
-        return finish_write(product, "set", product.set_key(BY_FAMILY, Value::Array(vec![]), who, &opts, admit));
+        return finish_write(product, "set", product.set_key(canon, Value::Array(vec![]), who, &opts, admit));
     }
 
     let (key, raw_val) = if parsed.empty && parsed.operands.len() == 1 {
@@ -496,8 +511,9 @@ fn finish_write(product: &Product, sub: &str, res: WriteResult) -> CliWriteOutco
     }
 }
 
-/// Parse a CLI string value according to its catalog type.
-fn parse_cli_value(kind: &str, raw: &str, empty: bool) -> Value {
+/// A value as the verb takes it (text), in its key's catalog type; text that does not read as that type stays text, for
+/// the catalog to refuse by name. The owner door's form takes the same text.
+pub fn parse_cli_value(kind: &str, raw: &str, empty: bool) -> Value {
     let t = raw.trim();
     match kind {
         "int" => {

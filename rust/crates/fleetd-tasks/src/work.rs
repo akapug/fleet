@@ -1,17 +1,3 @@
-//! `fab work claim|release|peek`, as gen3 answers them (fabd/workverb.py LeaseVerbs over fabd/workclaims.py, and its
-//! peek front): the lease verbs over the custody book (`custody`). Each answers stdout, stderr and an exit code; a refusal
-//! names what it could not take and changes nothing.
-//!
-//! Built: the path lease (`--path RELPATH`), a seat's hold on part of a shared checkout; the lane lease (`claim <lane>`),
-//! which takes `lane/<lane>`, cuts its room `<repo>-wt/<lane>` from the trunk, writes the lane's git lease record and
-//! locks the room `lease:<id8>`; its release, which refuses an occupied or dirty room (`--park` WIP-commits), judges the
-//! lane by the board's landedness judge (`vcs`) and retires a landed, unstarted or `--superseded` room through
-//! `retire` before the lease goes back, every branch kept; and `peek` (`peek`). A release whose grant the book no
-//! longer carries retires on the room's lock and the lane's lease record when both name the presented lease. A checkout
-//! is any directory holding `.git` at or above the cwd or --repo; gen3 also wanted it registered with the land ledger,
-//! which gen5 has no registry for yet. `release --stale` reads holder liveness from duty 2's bound seat-domain reader
-//! (never a `/proc` argv walk) and defers where none is bound. A room a pane is bound to is kept, and so is one whose panes
-//! did not read (`retire::Panes`). The front hands no peer pid, so a caller working inside the room counts as its occupant.
 
 use crate::custody::{Book, Grant, Grants};
 use crate::retire::{Keep, Panes};
@@ -25,7 +11,6 @@ use std::path::{Path, PathBuf};
 
 pub mod prior_art;
 
-/// Each verb's flags and whether each takes a value (gen3 FLAGS).
 const CLAIM_FLAGS: [(&str, bool); 9] = [
     ("--ttl", true),
     ("--lease", true),
@@ -50,7 +35,6 @@ const RELEASE_FLAGS: [(&str, bool); 8] = [
 const GC_FLAGS: [(&str, bool); 3] = [("--apply", false), ("--repo", true), ("--seat", true)];
 const GC_USAGE: &str =
     "usage: fab work gc [--apply] [--repo PATH] | fab work reap [--apply] [--repo PATH]";
-/// Old claim flags gen3 0.1 already refused by name (gen3 DROPPED).
 const CLAIM_DROPPED: [(&str, &str); 4] = [
     (
         "--adopt",
@@ -72,7 +56,6 @@ const CLAIM_DROPPED: [(&str, &str); 4] = [
 const CLAIM_USAGE: &str = "usage: fab work claim <lane> [--ttl N|90m|4h|1d] [--lease ID] [--task task/N [--whole|--part]] [--crates NAME[,NAME...]] [--repo PATH] | fab work claim --path <relpath> [--ttl N|90m|4h|1d] [--repo PATH]";
 const RELEASE_USAGE: &str = "usage: fab work release [<lane>] --lease ID [--park] [--superseded REASON] [--generation N|none] [--repo PATH] | fab work release <lane> --stale [--repo PATH] | fab work release --path <relpath> [--lease ID] [--repo PATH]";
 
-/// Why a verb stopped: a refusal line with its exit code, or a reading that failed (gen3's OSError/ValueError arm).
 pub enum Stop {
     Refused(String, i32),
     Unknown(String),
@@ -118,13 +101,11 @@ pub fn work_at(
     let book = Book::open(root, &settings);
     let mut notes = Vec::new();
     if verb == "stash" {
-        // gen3 fleetd/workreadops.py routes work.stash to LeaseVerbs.stash (the lane-private stash, `stash`).
         return crate::stash::stash(tasks, args, cwd, caller);
     }
     let ran = match verb {
         "claim" => claim(tasks, &book, &settings, args, cwd, caller, now, &mut notes),
         "release" => release(tasks, &book, &settings, args, cwd, caller, panes),
-        // `gc` and `reap` are ONE call in gen3 (fleetd/workreadops.py:81-83 runs `workgc.command` for both).
         "gc" | "reap" => gc_or_reap(tasks, &settings, verb, args, cwd, panes, now),
         _ => Err(Stop::Refused(
             format!("fab work {verb}: not a lease verb fleet 0.1 serves; nothing changed"),
@@ -151,8 +132,6 @@ pub fn work_at(
     Ok(say)
 }
 
-/// gen3 parse_lease_args: flags by exact token, each once, a valued one with its value; a dropped flag, an unknown one
-/// and a help ask each stop here.
 fn parse(verb: &str, args: &[String]) -> Result<(Opts, Vec<String>), Stop> {
     let (flags, usage): (&[(&'static str, bool)], &str) = match verb {
         "claim" => (&CLAIM_FLAGS, CLAIM_USAGE),
@@ -225,7 +204,6 @@ fn parse(verb: &str, args: &[String]) -> Result<(Opts, Vec<String>), Stop> {
     Ok((opts, pos))
 }
 
-/// gen3 ttl_of: positive seconds, bare or with one unit.
 fn ttl_of(text: &str) -> Result<u64, Stop> {
     let digits = text.trim_end_matches(['s', 'm', 'h', 'd']);
     let unit = match &text[digits.len()..] {
@@ -257,9 +235,6 @@ fn start_path(opts: &Opts, cwd: &str) -> PathBuf {
         .map_or_else(|| PathBuf::from(cwd), |repo| Path::new(cwd).join(repo))
 }
 
-/// The shared checkout the cwd or --repo is in: the nearest directory at or above it holding `.git`, and for a linked
-/// worktree the checkout its common dir belongs to (gen3 find_root, without git: a `.git` file names its gitdir, whose
-/// `commondir` names the shared one).
 fn root_of(opts: &Opts, cwd: &str) -> Result<PathBuf, Stop> {
     let start = start_path(opts, cwd);
     checkout_root(&start).ok_or_else(|| {
@@ -270,8 +245,6 @@ fn root_of(opts: &Opts, cwd: &str) -> Result<PathBuf, Stop> {
     })
 }
 
-/// The shared checkout `start` sits in (gen3 find_root: the common dir is a `.git`, and the checkout's parent), read
-/// from the filesystem with no git process; None when there is none.
 pub(crate) fn checkout_root(start: &Path) -> Option<PathBuf> {
     let start = std::fs::canonicalize(start).ok()?;
     for dir in start.ancestors() {
@@ -297,7 +270,6 @@ pub(crate) fn checkout_root(start: &Path) -> Option<PathBuf> {
     None
 }
 
-/// The acting seat: the name the front proved the key under (gen3 need_actor), and --seat only ever as an assertion of it.
 fn actor<'a>(verb: &str, opts: &Opts, caller: &Caller<'a>) -> Result<&'a str, Stop> {
     let Some(seat) = caller.name.filter(|n| !n.is_empty()) else {
         return refused(
@@ -314,7 +286,6 @@ fn actor<'a>(verb: &str, opts: &Opts, caller: &Caller<'a>) -> Result<&'a str, St
     }
 }
 
-/// gen3 normalize_relpath: a repo-relative path, `.` parts and empty parts dropped, `..` refused.
 fn relpath(path: &str) -> Result<String, Stop> {
     if path.is_empty() || path.contains('\0') {
         return Err(Stop::Unknown(
@@ -348,7 +319,6 @@ fn relpath(path: &str) -> Result<String, Stop> {
     Ok(parts.join("/"))
 }
 
-/// `path:<repo>:<relpath>`: the checkout's own name, then the path (gen3 path_resource).
 fn path_resource(root: &Path, path: &str) -> Result<(String, String, String), Stop> {
     let token = root
         .file_name()
@@ -383,8 +353,6 @@ fn claim(
     let Some(path) = opts.get("--path") else {
         let lines = claim_lane(tasks, book, settings, &opts, &pos, cwd, caller, notes)?;
         if let Some(crates) = opts.get("--crates") {
-            // Custody is already bound to the front's state root; Tasks::root() is its global store.
-            // Waited for, never try_lock: a busy custody domain is not an unknown one (neon e0f2effb P1).
             let root = tasks.custody_domain.lock().unwrap_or_else(|p| p.into_inner()).as_ref().map(|d| d.state_root.clone());
             let epoch = now.duration_since(std::time::UNIX_EPOCH).map_or(0, |age| age.as_secs());
             let advice = prior_art::note(root.as_deref(), epoch, settings.stalled_prior_art, crates, pos.first().map(String::as_str));
@@ -447,22 +415,21 @@ fn claim(
     })
 }
 
-/// `fab work gc` and `fab work reap`: one pass, gen3's (`fabd/workgc.py`).
 fn gc_or_reap(tasks: &crate::Tasks, settings: &Settings, verb: &str, args: &[String], cwd: &str, panes: Panes, now: std::time::SystemTime) -> Result<Vec<String>, Stop> {
     let (opts, pos) = parse(verb, args)?;
     if !pos.is_empty() { return refused(format!("fab work {verb}: takes no positional words; nothing changed"), 2); }
     let apply = opts.contains_key("--apply");
     let start = start_path(&opts, cwd);
-    // gen3 refuses, rc 2, a path outside any git repository (`fabd/workgc.py` `command`: "not inside a registered
-    // git repo"); a valid git repository with no `<repo>-wt` directory yet plans its shared checkout as kept (rc 0).
     let Some(repo) = checkout_root(&start) else {
         return refused(
             format!("fab work {verb}: not inside a registered git repo (--repo PATH names one)"),
             2,
         );
     };
-    // `reap` is gen1's spelling of `gc`: gen3's work.reap runs the same `workgc.command` (fleetd/workreadops.py:81-83).
-    let got = crate::workgc::pass_in_step(tasks.root(), &repo, settings, apply, epoch_s(now), panes, None).map_err(Stop::Unknown)?;
+    let got = crate::workgc::with_mountinfo(tasks.gc_mountinfo.as_deref(), || {
+        crate::workgc::pass_in_step(tasks.root(), &repo, settings, apply, epoch_s(now), panes, None)
+    })
+    .map_err(Stop::Unknown)?;
     Ok(got.get("lines").and_then(Value::as_array).map(|ls| ls.iter().filter_map(Value::as_str).map(str::to_owned).collect()).unwrap_or_default())
 }
 
@@ -529,9 +496,7 @@ fn release(
     })
 }
 
-/// The lane word gen3 takes (fleetd/seats/patterns.py SEAT_NAME, as LANE_RE spells it).
 const LANE_SHAPE: &str = "[A-Za-z0-9._-]{1,64}\\Z";
-/// The lane's git lease record keys (gen3 LEASE_KEYS): what a claim writes and a failed claim restores.
 const LEASE_KEYS: [&str; 6] = [
     "fabLeaseGeneration",
     "fabLeaseHolder",
@@ -548,7 +513,6 @@ fn lane_ok(word: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
 }
 
-/// gen3 claim_shape_refusal: the word the claim could not take, and the shape it expects.
 fn shape_refusal(pos: &[String], opts: &Opts) -> String {
     let trap = if opts.contains_key("--part") || opts.contains_key("--whole") {
         "`--part`/`--whole` are booleans and take no value, so `--part 1` reads as the lane `--part` and `1` as a second word; "
@@ -576,7 +540,6 @@ fn repr(word: &str) -> String {
     crate::text::repr(word)
 }
 
-/// gen3 workclaims.binding: what a caller must present to act on a live grant, or None.
 fn binding(
     grant: &Grant,
     seat: &str,
@@ -662,8 +625,6 @@ fn switch_back(path: &str, lane: &str) -> String {
     format!("git -C {path} switch lane/{lane}")
 }
 
-/// gen3 LeaseVerbs.room: the lane's registered room (`<root>-wt/<lane>`, or a seat's `<root>-wt/seats/<lane>`), or the
-/// path a new room takes. A room on another branch is adopted only by a holder acting on its live lease.
 fn room_of(git: &Git, root: &Path, lane: &str, held: bool) -> Result<(String, Option<Room>), Stop> {
     let base = format!("{}-wt", root.display());
     let mut all = rooms(git, root)?;
@@ -680,8 +641,8 @@ fn room_of(git: &Git, root: &Path, lane: &str, held: bool) -> Result<(String, Op
     Ok((format!("{base}/{lane}"), None))
 }
 
-fn board_busy(st: &Settings) -> String {
-    format!("another board read holds the kept git answers past tasks.fold_warm_wait_ms ({}ms); ask again", st.board.warm_wait.as_millis())
+fn board_busy(st: &Settings, held_by: &str) -> String {
+    format!("{held_by} holds the kept git answers past tasks.fold_warm_wait_ms ({}ms); ask again", st.board.warm_wait.as_millis())
 }
 
 /// `f` over the repository as the board reads it, through the resident's kept answers (one per duty).
@@ -721,13 +682,9 @@ fn full_sha(s: &str) -> bool {
     (s.len() == 40 || s.len() == 64) && s.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
-/// The trunk a new room is cut from: the one trunk reading the lane board asks (gen3 `native.trunk`, which is
-/// NativeLanded._trunk_read with no check, here `vcs::Repo::trunk_read` through the board's kept answers), then gen3
-/// fresh_trunk: a remote-tracking trunk is fetched explicitly to its tracking ref and resolved to its proven commit OID,
-/// so the room is never cut from a stale, shadowed, or unverified ref. A local trunk (no remote, or `.`) is not fetched.
 fn trunk(tasks: &crate::Tasks, st: &Settings, git: &Git, root: &Path) -> Result<String, String> {
     let reference = {
-        let mut held = tasks.board_within(st.board.warm_wait).ok_or_else(|| board_busy(st))?;
+        let mut held = tasks.board.hold_within(st.board.warm_wait, "work.claim's trunk read").map_err(|held_by| board_busy(st, &held_by))?;
         let resident = held.get_or_insert_with(|| crate::board::Resident::new(st));
         with_repo(resident, st, git, root, |repo| repo.trunk_read(false)).map_err(|e| format!("{e}, so a fresh room has no base"))??.0
     };
@@ -755,12 +712,6 @@ fn trunk(tasks: &crate::Tasks, st: &Settings, git: &Git, root: &Path) -> Result<
     Ok(proved.out)
 }
 
-/// gen3 workverb.py fresh_check's occupancy arm (claim-occupancy-check-1117, 0208170d3cf0): a fresh claim asks the room
-/// the same occupancy question release_own, retire_room and release_stale ask. An ended lease's `lease:<id8>` lock
-/// still passes the non-lease lock check, so the lock alone cannot say whether anyone is still working in the room.
-/// A live process in the room refuses the claim naming its pid(s) and the lane's last recorded holder
-/// (`branch.<lane>.fabLeaseHolder`); only that recorded holder may take its own occupied room back, with a NOTE on
-/// stderr (its reclaim is the same holder, not a second one). An unreadable census refuses rather than assume empty.
 fn occupied_claim(
     occupied: Result<Vec<String>, Keep>,
     holder: Option<&str>,
@@ -913,8 +864,6 @@ fn claim_lane(
                     return refused(format!("fab work: room {path} is locked ({why}), not by a lease; nothing claimed"), 1);
                 }
                 if room.is_some() {
-                    // gen3 fresh_check's occupancy arm (claim-occupancy-check-1117, 0208170d3cf0): an ended lease's
-                    // `lease:<id8>` lock passes the check above, so ask the room itself whether live work is still in it.
                     let holder = config_all("fabLeaseHolder");
                     let holder = holder.as_deref().and_then(|v| v.lines().last());
                     match occupied_claim(crate::retire::occupants(Path::new(&path)), holder, seat, &path, lane) {
@@ -926,7 +875,6 @@ fn claim_lane(
                 let fresh = fleetd_infra::crypto::random_bytes::<8>().map_err(|e| format!("urandom: {e}"))?;
                 let token = fleetd_infra::crypto::hex_encode(&fresh);
                 let fence = g.next_fence();
-                // gen3 next_generation: the same holder keeps its generation, a new one takes the next.
                 let last = config_all("fabLeaseGeneration").and_then(|v| v.parse::<u64>().ok()).unwrap_or(0);
                 let was = config_all("fabLeaseHolder");
                 let generation = if last > 0 && was.as_deref() == Some(seat) { last } else { last + 1 };
@@ -934,7 +882,6 @@ fn claim_lane(
                 if let Some(lease) = ended.as_ref().and_then(|e| e.get("lease")).filter(|l| l.is_string()) {
                     grant.insert("prior_lease".into(), lease.clone());
                 }
-                // Publish the lane's record before the grant is written (gen3 publish: the push fence reads it).
                 wrote.set(true);
                 for (key, value) in [("fabLeaseGeneration", generation.to_string()), ("fabLeaseHolder", seat.to_owned()), ("fabLeaseId", crate::text::cut(&token, 8)), ("fabLeaseFence", fence.to_string())] {
                     let ran = git.run(&root, &["config", &record(key), &value]);
@@ -1003,22 +950,23 @@ fn claim_lane(
     };
     if room.is_none() {
         let has = git.run(&root, &["rev-parse", "--verify", "-q", &format!("refs/heads/{branch}")]).ok();
-        // The lease above is the authority; fab work's managed reference-transaction guard reads FAB_WORK_CLAIM=1 as
-        // the claim's own room creation, the one lane branch (and room HEAD) it admits from the shared checkout (gen3
-        // fabd/workverb.py LeaseVerbs.git claim=True, both arms). Without it a guarded checkout refuses every claim
-        // with "may not be created in the shared checkout" and the seat is told to run the claim that just failed.
         let claim = How { env: &[("FAB_WORK_CLAIM", "1")], ..How::default() };
+        let out = left_out(&settings.claim_leave_out, &token_of);
+        let mut add = vec!["worktree", "add"];
+        add.extend(if out.is_empty() { None } else { Some("--no-checkout") });
         let added = if has {
-            git.call(&root, &["worktree", "add", &path, &branch], claim)
+            git.call(&root, &[add, vec![&path, &branch]].concat(), claim)
         } else {
             let base = trunk(tasks, settings, &git, &root).map_err(&give_back)?;
-            git.call(&root, &["worktree", "add", "-b", &branch, &path, &base], claim)
+            git.call(&root, &[add, vec!["-b", &branch, &path, &base]].concat(), claim)
         };
         if !added.ok() {
             return Err(give_back(format!("worktree add failed: {}", added.err)));
         }
+        if !out.is_empty() {
+            notes.push(fill_without(&git, Path::new(&path), &out));
+        }
     }
-    // gen3 sources.index_issue: a room with no index would read every path as deleted.
     if let Some(issue) = crate::peek::index_issue(&git, Path::new(&path)) {
         return Err(give_back(format!("worktree add returned success but {issue}; nothing claimed")));
     }
@@ -1056,6 +1004,33 @@ fn claim_lane(
     Ok(vec![format!("{path}\t{branch}\t{token}\t{ttl}")])
 }
 
+/// The folders `work.claim_leave_out` keeps out of a new room of the checkout `name`, as sparse patterns. A row that is no
+/// plain folder below the checkout's top names nothing.
+fn left_out(rows: &[String], name: &str) -> Vec<String> {
+    rows.iter().filter_map(|row| row.split_once('='))
+        .filter(|(of, folder)| *of == name && !folder.contains(['*', '?', '[', '\\', '!', '\n']))
+        .map(|(_, folder)| folder.trim_matches('/'))
+        .filter(|f| !f.is_empty() && f.split('/').all(|part| !part.is_empty() && part != "." && part != ".."))
+        .map(|f| format!("!/{f}/"))
+        .collect()
+}
+
+/// Fill a room made with `--no-checkout` with everything but `out`; where git will not, with everything. The note says
+/// which, and how to get the rest.
+fn fill_without(git: &Git, room: &Path, out: &[String]) -> String {
+    let mut set = vec!["sparse-checkout", "set", "--no-cone", "/*"];
+    set.extend(out.iter().map(String::as_str));
+    let sparse = git.run(room, &set);
+    let filled = if sparse.ok() { git.run(room, &["read-tree", "-mu", "HEAD"]) } else { sparse };
+    if filled.ok() {
+        let folders = out.iter().map(|p| p.trim_matches(['!', '/'])).collect::<Vec<_>>().join(", ");
+        return format!("fab work: NOTE this room starts without {folders} (work.claim_leave_out), which git still holds; to have it here: git -C {} sparse-checkout disable", room.display());
+    }
+    git.run(room, &["sparse-checkout", "disable"]);
+    git.run(room, &["read-tree", "-mu", "HEAD"]);
+    format!("fab work: NOTE work.claim_leave_out did not take in this room ({}), so it holds every file", filled.err)
+}
+
 /// A grant that did not stand, and the lane's record already written for it: a clean failure (a refusal, or a publish
 /// that renamed nothing into the book) puts the record back as it was; a publication whose rename or sync is UNKNOWN may
 /// have left the grant standing, so the record is left as written and the answer is UNKNOWN, never a blind rollback.
@@ -1071,7 +1046,6 @@ fn failed_grant(stop: Stop, restore: impl FnOnce()) -> Stop {
     }
 }
 
-/// gen3's task id shape for --task: `(?:[A-Za-z0-9._-]+/)?task/\d+`.
 fn task_id(word: &str) -> bool {
     let (prefix, rest) = match word.split_once("/task/") {
         Some((p, n)) => (Some(p), n),
@@ -1213,8 +1187,9 @@ fn release_lane(
     // Contention is a retryable refusal, not a landedness observation. Acquire before any park commit or lease write;
     // judge the post-park tip, and let the board go before taking the lease book's write lock.
     let verdict = {
-        let Some(mut held) = tasks.board_within(settings.board.warm_wait) else {
-            return refused(format!("fab work: {}; nothing parked or released: {again}", board_busy(settings)), 1);
+        let mut held = match tasks.board.hold_within(settings.board.warm_wait, &format!("work.release of {lane}")) {
+            Ok(held) => held,
+            Err(held_by) => return refused(format!("fab work: {}; nothing parked or released: {again}", board_busy(settings, &held_by)), 1),
         };
         if dirty {
             lines.push(park_room(&git, &path, &lane)?);
@@ -1299,7 +1274,6 @@ fn release_lane(
     Ok(lines)
 }
 
-/// gen3 `LeaseVerbs.release_stale` (2bf11eb9244c): holder liveness from duty 2's bound seat-domain reader.
 fn release_stale(tasks: &crate::Tasks, book: &Book, git: &Git, root: &Path, lane: &str, res: &str, seat: &str) -> Result<Vec<String>, Stop> {
     let (path, room) = room_of(git, root, lane, true)?;
     let book_now = book.read()?;
@@ -1375,9 +1349,6 @@ fn landedness(resident: &mut crate::board::Resident, st: &Settings, git: &Git, r
         .unwrap_or(crate::vcs::Verdict { state: crate::vcs::LANE_UNKNOWN, proof: "landedness UNKNOWN".into() })
 }
 
-/// The authority a release has when the lease book carries no grant for the lane (gen3 gone_grant_proof): the room's
-/// `lease:<id8>` lock and the lane's git lease record both naming the presented lease, and the record naming the caller
-/// (its seat, never its pid or session). None when the room carries no lease lock to lift.
 #[allow(clippy::too_many_arguments)] // the release's request and the readings it already holds
 fn gone_grant_proof(
     git: &Git,
@@ -1417,8 +1388,6 @@ fn gone_grant_proof(
     }
 }
 
-/// Retire a lane room the caller holds (gen3 retire_room): its lease lock is verified through both readings and lifted
-/// only for git's unforced removal. None when the room went; else why it stays.
 #[allow(clippy::too_many_arguments)] // the room, the proofs the release already holds and the pane reading
 fn retire_room(st: &Settings, state: &Path, root: &Path, path: &str, lease: Option<&str>, branch: &str, tip: Option<&str>, panes: Panes) -> Option<String> {
     let cx = crate::retire::Cx::new(st, state);
@@ -1477,7 +1446,7 @@ mod tests {
     /// A state root and a one-commit repository beside it.
     fn estate(tag: &str) -> (PathBuf, PathBuf) {
         let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
-        let dir = std::env::temp_dir().join(format!("gen5-work-{tag}-{}-{nanos}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("current-work-{tag}-{}-{nanos}", std::process::id()));
         let (root, repo) = (dir.join("state"), dir.join("proj"));
         std::fs::create_dir_all(root.join("chat")).unwrap();
         std::fs::create_dir_all(&repo).unwrap();
@@ -1532,7 +1501,7 @@ mod tests {
         let before_tip = git_in(&room, &["rev-parse", "HEAD"]).stdout;
         std::fs::write(room.join("dirty"), b"uncommitted\n").unwrap();
         let tasks = crate::Tasks::open(&root);
-        let held = tasks.board.lock().unwrap();
+        let held = tasks.board.hold("a test holding the board");
         let caller = Caller { principal_id: "seat-me", name: Some("seat-me"), project_id: None, session_id: None };
         let args = ["lane-x", "--repo", repo.to_str().unwrap(), "--lease", lease, "--park"].map(String::from);
         let said = work_at(&tasks, "release", &args, repo.to_str().unwrap(), &caller, &|| Ok(Default::default()), std::time::SystemTime::now()).unwrap();

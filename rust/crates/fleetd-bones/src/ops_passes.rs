@@ -1,6 +1,3 @@
-//! Duty 5 Slice C4: ops passes ported from Gen3 `fleetd/bones/`:
-//! `cutover.py`, `flagsrefresh.py`, `precompute.py`, `sidecar.py`, `fabbind.py`,
-//! `acts.py`, `actuators.py`.
 
 #![forbid(unsafe_code)]
 
@@ -31,36 +28,32 @@ fn fmt_commas(n: i64) -> String {
     out.chars().rev().collect()
 }
 
-// ============================================================================
-// 1. CUTOVER (`fleetd/bones/cutover.py`)
-// ============================================================================
 
-pub mod cutover {
+pub mod rollout {
     use super::*;
     pub const KEPT: usize = 500;
 
     #[derive(Clone, Debug)]
-    pub struct CutoverConfig { pub freshness_s: f64, pub min_observations: usize, pub stuck_s: f64 }
-    impl Default for CutoverConfig {
+    pub struct RolloutConfig { pub freshness_s: f64, pub min_observations: usize, pub stuck_s: f64 }
+    impl Default for RolloutConfig {
         fn default() -> Self { Self { freshness_s: 300.0, min_observations: 3, stuck_s: 172_800.0 } }
     }
 
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-    pub enum CutoverTri { Ok, Unknown }
+    pub enum RolloutTri { Ok, Unknown }
 
     #[derive(Clone, Debug, PartialEq)]
-    pub enum CutoverStatus {
+    pub enum RolloutStatus {
         Ok { count: usize, revisions: usize, sha: String, measured: f64 },
         Stale { count: usize, revisions: usize, sha: String, measured: f64, age: f64 },
         Suspect { count: usize, revisions: usize, same: usize, why: String },
         Unknown { why: String },
     }
-    impl CutoverStatus {
-        pub fn tri(&self) -> CutoverTri {
-            match self { Self::Ok { .. } => CutoverTri::Ok, _ => CutoverTri::Unknown }
+    impl RolloutStatus {
+        pub fn tri(&self) -> RolloutTri {
+            match self { Self::Ok { .. } => RolloutTri::Ok, _ => RolloutTri::Unknown }
         }
 
-        /// gen3 `read_state.render` of the status (the words `fleet q cutover` prints after `old-generation routes: `).
         pub fn render(&self) -> String {
             match self {
                 Self::Ok { count, .. } => count.to_string(),
@@ -72,7 +65,7 @@ pub mod cutover {
     }
 
     #[derive(Clone, Debug, Default)]
-    pub struct CutoverState { pub counts: Vec<(f64, String, usize)>, pub checked_at: Option<f64>, pub why: Option<String> }
+    pub struct RolloutState { pub counts: Vec<(f64, String, usize)>, pub checked_at: Option<f64>, pub why: Option<String> }
 
     pub fn count(text: &str, values: &BTreeSet<String>) -> Result<usize, String> {
         let doc: Value = serde_json::from_str(text).map_err(|e| e.to_string())?;
@@ -85,7 +78,7 @@ pub mod cutover {
         Ok(total)
     }
 
-    impl CutoverState {
+    impl RolloutState {
         pub fn apply(&mut self, at: f64, sha: Option<&str>, old: Option<usize>, checked_at: Option<f64>, why: Option<String>) {
             self.checked_at = Some(checked_at.unwrap_or(at));
             self.why = why;
@@ -103,31 +96,31 @@ pub mod cutover {
             Some((tip.2, base.map(|b| tip.2 as i64 - b.2 as i64)))
         }
 
-        pub fn status(&self, now: f64, cfg: &CutoverConfig) -> CutoverStatus {
-            if let Some(why) = &self.why { return CutoverStatus::Unknown { why: why.clone() }; }
+        pub fn status(&self, now: f64, cfg: &RolloutConfig) -> RolloutStatus {
+            if let Some(why) = &self.why { return RolloutStatus::Unknown { why: why.clone() }; }
             let Some((at, sha, count)) = self.counts.last() else {
-                return CutoverStatus::Unknown { why: "routes.json has no measured count".into() };
+                return RolloutStatus::Unknown { why: "routes.json has no measured count".into() };
             };
             let measured = self.checked_at.unwrap_or(*at);
             let age = now - measured;
             if age < 0.0 || age > cfg.freshness_s {
-                return CutoverStatus::Stale { count: *count, revisions: self.counts.len(), sha: sha.clone(), measured, age };
+                return RolloutStatus::Stale { count: *count, revisions: self.counts.len(), sha: sha.clone(), measured, age };
             }
             let same: Vec<_> = self.counts.iter().rev().take_while(|r| r.2 == *count).collect();
             if *count > 0 && same.len() >= cfg.min_observations && (*at - same.last().map_or(*at, |r| r.0)) >= cfg.stuck_s {
-                return CutoverStatus::Suspect {
+                return RolloutStatus::Suspect {
                     count: *count, revisions: self.counts.len(), same: same.len(),
                     why: format!("old-route count {count} unchanged across {} distinct main revisions; review progress and counter coverage", same.len()),
                 };
             }
-            CutoverStatus::Ok { count: *count, revisions: self.counts.len(), sha: sha.clone(), measured }
+            RolloutStatus::Ok { count: *count, revisions: self.counts.len(), sha: sha.clone(), measured }
         }
 
-        pub fn query(&self, now: f64, window_s: f64, cfg: &CutoverConfig) -> Vec<String> {
+        pub fn query(&self, now: f64, window_s: f64, cfg: &RolloutConfig) -> Vec<String> {
             let st = self.status(now, cfg);
-            if st.tri() == CutoverTri::Unknown { return vec![format!("old-generation routes: {}", st.render())]; }
+            if st.tri() == RolloutTri::Unknown { return vec![format!("old-generation routes: {}", st.render())]; }
             let Some((cur, delta)) = self.reading(now, window_s) else {
-                return vec![format!("old-generation routes: {}", CutoverStatus::Unknown { why: "routes.json has no measured count".into() }.render())];
+                return vec![format!("old-generation routes: {}", RolloutStatus::Unknown { why: "routes.json has no measured count".into() }.render())];
             };
             let delta_str = delta.map_or_else(String::new, |d| format!(", {d:+} in {}m", (window_s as i64) / 60));
             let mut out = vec![format!("old-generation routes on main: {cur}{delta_str}")];
@@ -137,13 +130,13 @@ pub mod cutover {
             out
         }
 
-        pub fn query_json(&self, now: f64, window_s: f64, cfg: &CutoverConfig) -> Value {
+        pub fn query_json(&self, now: f64, window_s: f64, cfg: &RolloutConfig) -> Value {
             let st = self.status(now, cfg);
             let (status, kind, why, age_s, same) = match &st {
-                CutoverStatus::Ok { .. } => ("ok", "Ok", None, None, None),
-                CutoverStatus::Stale { age, .. } => ("unknown", "Stale", Some(st.render()), Some(*age), None),
-                CutoverStatus::Suspect { same, why, .. } => ("unknown", "Suspect", Some(why.clone()), None, Some(*same)),
-                CutoverStatus::Unknown { why } => ("unknown", "Unknown", Some(why.clone()), None, None),
+                RolloutStatus::Ok { .. } => ("ok", "Ok", None, None, None),
+                RolloutStatus::Stale { age, .. } => ("unknown", "Stale", Some(st.render()), Some(*age), None),
+                RolloutStatus::Suspect { same, why, .. } => ("unknown", "Suspect", Some(why.clone()), None, Some(*same)),
+                RolloutStatus::Unknown { why } => ("unknown", "Unknown", Some(why.clone()), None, None),
             };
             let reading = self.reading(now, window_s);
             let counts: Vec<Value> = self.counts[self.counts.len().saturating_sub(20)..]
@@ -166,7 +159,7 @@ pub mod cutover {
             })
         }
 
-        pub fn query_args(&self, args: &[String], now: f64, window_s: f64, cfg: &CutoverConfig) -> Vec<String> {
+        pub fn query_args(&self, args: &[String], now: f64, window_s: f64, cfg: &RolloutConfig) -> Vec<String> {
             if args.iter().any(|a| a == "--json") {
                 let doc = self.query_json(now, window_s, cfg);
                 return vec![canonical_json(&doc).unwrap_or_else(|_| doc.to_string())];
@@ -176,9 +169,6 @@ pub mod cutover {
     }
 }
 
-// ============================================================================
-// 2. FABBIND (`fleetd/bones/fabbind.py`)
-// ============================================================================
 
 pub mod fabbind {
     use super::*;
@@ -247,9 +237,6 @@ pub mod fabbind {
     }
 }
 
-// ============================================================================
-// 3. ACTS (`fleetd/bones/acts.py`)
-// ============================================================================
 
 pub mod acts {
     use super::*;
@@ -336,9 +323,6 @@ pub mod acts {
     }
 }
 
-// ============================================================================
-// 4. PRECOMPUTE & FLAGSREFRESH (`fleetd/bones/precompute.py`, `flagsrefresh.py`)
-// ============================================================================
 
 pub mod precompute {
     use super::*;
@@ -422,9 +406,6 @@ pub mod precompute {
     }
 }
 
-// ============================================================================
-// 5. SIDECAR (`fleetd/bones/sidecar.py`)
-// ============================================================================
 
 pub mod sidecar {
     pub const READONLY_CONSOLE_OPS: [&str; 11] = [
@@ -444,9 +425,6 @@ pub mod sidecar {
     }
 }
 
-// ============================================================================
-// 6. ACTUATORS (`fleetd/bones/actuators.py`)
-// ============================================================================
 
 pub mod actuators {
     use super::*;
@@ -712,14 +690,14 @@ pub mod actuators {
 
 #[cfg(test)]
 mod prod_panic_audit_tests {
-    use super::cutover::{CutoverConfig, CutoverState};
+    use super::rollout::{RolloutConfig, RolloutState};
 
     #[test]
-    fn prod_panic_audit_cutover_query_handles_multibyte_sha() {
-        let mut st = CutoverState::default();
+    fn prod_panic_audit_rollout_query_handles_multibyte_sha() {
+        let mut st = RolloutState::default();
         let sha = format!("a{}", "é".repeat(6));
         st.apply(1_700_000_000.0, Some(&sha), Some(3), Some(1_700_000_000.0), None);
-        let lines = st.query(1_700_000_010.0, 3600.0, &CutoverConfig::default());
+        let lines = st.query(1_700_000_010.0, 3600.0, &RolloutConfig::default());
         assert!(lines.len() >= 2);
     }
 
@@ -727,7 +705,7 @@ mod prod_panic_audit_tests {
     fn audit18_fabbind_corrupt_state_not_wiped() {
         use super::fabbind;
 
-        let dir = std::env::temp_dir().join(format!("gen5-audit18-fabbind-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("current-audit18-fabbind-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join(fabbind::SEEN_FILE);

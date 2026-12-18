@@ -1,14 +1,14 @@
-//! Installed Fire list reads Gen3 records, distinct from the unmounted Fire writer's schema.
 use fleetd_infra::{
     duty::{Call, CliAnswer, Duty, Refusal, WORDS_OP, Writes},
-    fs::{exclusive_lock_is_held, open_no_follow, pin_no_follow},
+    fs::{HeldDirectory, exclusive_lock_is_held},
     pyjson::{self, PyJson as J},
 };
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs::{File, OpenOptions};
+use std::ffi::OsStr;
+use std::fs::File;
 use std::io::{self, Read};
-use std::os::{fd::AsRawFd, unix::fs::MetadataExt};
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
 const USAGE: &str = "usage: fleet fire list [-h] [--state STATE] [--competency COMPETENCY] [--json]\n                       [--tree TREE]";
@@ -177,32 +177,38 @@ fn help() -> CliAnswer {
 // The daemon binds global; an argv value never becomes a path. Hold each
 // directory fd as we walk a single component with O_NOFOLLOW, so replacing a
 // checked directory with a link cannot escape the mount. Refuse linked files.
-fn fd_path(file: &File) -> PathBuf {
-    PathBuf::from(format!("/proc/self/fd/{}", file.as_raw_fd()))
-}
-
-fn dir(path: &Path) -> io::Result<Option<File>> {
-    match pin_no_follow(path) {
-        Ok(file) if file.metadata()?.is_dir() => Ok(Some(file)),
-        Ok(_) => Err(io::ErrorKind::NotADirectory.into()),
+fn dir(path: &Path) -> io::Result<Option<HeldDirectory>> {
+    let abs = std::path::absolute(path)?;
+    let opened = match (abs.parent(), abs.file_name()) {
+        (Some(parent), Some(name)) => std::fs::canonicalize(parent)
+            .and_then(|real_parent| HeldDirectory::open(&real_parent))
+            .and_then(|parent_dir| parent_dir.open_dir_child(name)),
+        _ => std::fs::canonicalize(&abs).and_then(|real| HeldDirectory::open(&real)),
+    };
+    match opened {
+        Ok(dir) => Ok(Some(dir)),
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
         Err(e) => Err(e),
     }
 }
 
-fn dir_child(parent: Option<&File>, name: &str) -> io::Result<Option<File>> {
-    match parent {
-        Some(file) => dir(&fd_path(file).join(name)),
-        None => Ok(None),
+fn dir_child(parent: Option<&HeldDirectory>, name: &str) -> io::Result<Option<HeldDirectory>> {
+    let Some(parent) = parent else {
+        return Ok(None);
+    };
+    match parent.open_dir_child(OsStr::new(name)) {
+        Ok(dir) => Ok(Some(dir)),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
     }
 }
 
-fn names(dir: Option<&File>) -> io::Result<Vec<String>> {
+fn names(dir: Option<&HeldDirectory>) -> io::Result<Vec<String>> {
     let Some(dir) = dir else {
         return Ok(vec![]);
     };
     let mut names = Vec::new();
-    for item in std::fs::read_dir(fd_path(dir))? {
+    for item in dir.read_dir()? {
         if let Ok(name) = item?.file_name().into_string() {
             names.push(name);
         }
@@ -211,8 +217,8 @@ fn names(dir: Option<&File>) -> io::Result<Vec<String>> {
     Ok(names)
 }
 
-fn regular(dir: &File, name: &str) -> io::Result<File> {
-    let file = open_no_follow(&fd_path(dir).join(name), OpenOptions::new().read(true), true)?;
+fn regular(dir: &HeldDirectory, name: &str) -> io::Result<File> {
+    let file = dir.open_read(OsStr::new(name))?;
     let meta = file.metadata()?;
     if !meta.is_file() || meta.nlink() != 1 {
         return Err(io::ErrorKind::InvalidData.into());
@@ -220,7 +226,7 @@ fn regular(dir: &File, name: &str) -> io::Result<File> {
     Ok(file)
 }
 
-fn object(dir: &File, name: &str) -> Option<J> {
+fn object(dir: &HeldDirectory, name: &str) -> Option<J> {
     let mut text = String::new();
     regular(dir, name).ok()?.read_to_string(&mut text).ok()?;
     pyjson::loads(&text).filter(|j| matches!(j, J::Object(_)))
@@ -267,7 +273,7 @@ fn pairs(j: Option<&J>) -> &[(String, J)] {
     }
 }
 
-fn record(dir: Option<&File>, id: &str) -> J {
+fn record(dir: Option<&HeldDirectory>, id: &str) -> J {
     let Some(mut rec) = dir.and_then(|dir| object(dir, "record.json")) else {
         return J::obj([("id", J::str(id)), ("state", J::str("unreadable"))]);
     };
@@ -309,7 +315,7 @@ fn record(dir: Option<&File>, id: &str) -> J {
     rec
 }
 
-fn held(dir: Option<&File>) -> Option<String> {
+fn held(dir: Option<&HeldDirectory>) -> Option<String> {
     let f = regular(dir?, "step.lock").ok()?;
     if !exclusive_lock_is_held(&f).ok()? {
         return None;

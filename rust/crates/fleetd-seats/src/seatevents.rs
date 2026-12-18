@@ -1,6 +1,3 @@
-//! The resident seat-events producer: one #seats row per seat incident, addressed to the seat's project lead (gen3
-//! `fleetd/seatevents.py`, moved from gen 1's fleet/seatevents.py, task/3876).
-//!
 //! THE RULE. A seat that reads CRASHED (its program vanished while it was expected to be awake) or STUCK (a turn that is not
 //! moving) is an incident, and so is a seat that has read Working with no live listener for `seatevents.deaf_turn_s` (its
 //! turn ends with nothing armed to wake it; a hookless seat, woken only through its pane, owes no waiter and is never
@@ -24,18 +21,13 @@ use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
 pub const SENDER: &str = "seat-events";
-/// The verdicts this producer reports (gen3 `REPORTED`); `Gone` is a retirement, not a crash.
 pub const REPORTED: [&str; 2] = [crate::state::CRASHED, crate::state::STUCK];
 /// A seat reading Working with no live listener past `seatevents.deaf_turn_s`: its own kind, its clock this producer's.
 pub const DEAF: &str = "deaf-turn";
-/// The kinds that also reach the owner (owner 11-26), as one push each of kind [`PUSH_KIND`].
 pub const OWNER_PAGED: [&str; 2] = [crate::state::STUCK, DEAF];
-/// The owner push's kind, which `notify.phone_kinds` decides (gen3 `PUSH_KIND`).
 pub const PUSH_KIND: &str = "seat-stall";
-/// The state file under the fleet global dir, gen 1's own name.
 pub const STATE_NAME: &str = "seat-events.json";
 const V: u64 = 1;
-/// An incident nothing closed is kept this long, as gen 1 kept it.
 pub const KEEP_S: f64 = 7.0 * 86_400.0;
 
 /// One seat's state as the seat domain's one verdict reads it, with the facts this producer asks of it.
@@ -58,14 +50,9 @@ pub trait Seams {
     fn names(&self) -> Vec<String>;
     fn record(&self, seat: &str) -> Option<Map<String, Value>>;
     fn verdict(&self, seat: &str, now: f64) -> Result<SeatRead, String>;
-    /// When this seat's pane last showed something new (gen3 `state.stalled_since`), when a read has held it.
     fn stalled_since(&self, seat: &str) -> Option<f64>;
     /// The seat has a standing archive record (one not ended).
     fn archived(&self, seat: &str) -> bool;
-    /// The seat's paging order, best first (gen3 ops.py `lead_candidates`: its room project's lead, the outbox project's
-    /// lead, `seats.integrator_seat`), every name ALREADY resolved through its rest or rename stand-in: a rested or
-    /// archived lead is never offered by its own name (a row to it would spend the episode on a seat that reads nothing).
-    /// A name that does not read is left out, never guessed.
     fn leads(&self, seat: &str, record: &Map<String, Value>) -> Vec<String>;
     /// One row into `room`; Ok(true) when it was written.
     fn post(&self, room: &str, text: &str, key: &str) -> Result<bool, String>;
@@ -73,7 +60,6 @@ pub trait Seams {
     fn push(&self, body: &str, title: &str, reference: &str) -> Option<Result<bool, String>>;
 }
 
-/// The settings one pass reads (gen3's keys, read at each pass).
 #[derive(Clone, Debug)]
 pub struct Config {
     pub room: String,
@@ -82,7 +68,6 @@ pub struct Config {
     pub teammates: Option<bool>,
 }
 
-/// One found incident (gen3 `scan`'s tuple).
 #[derive(Clone, Debug, PartialEq)]
 pub struct Found {
     pub seat: String,
@@ -94,7 +79,6 @@ pub struct Found {
     pub reason: String,
 }
 
-/// What one pass did (gen3 `pass_once`'s report).
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Report {
     pub posted: Vec<String>,
@@ -117,7 +101,6 @@ fn epoch_ts(at: f64) -> String {
     UtcTimestamp::from_unix_parts(at.floor() as i64, 0).map_or_else(|| "?".into(), UtcTimestamp::format_utc_seconds)
 }
 
-/// A since value as gen3's `"%s"` spells it: text as itself, a number as Python's float/int repr.
 fn spell(since: &Value) -> String {
     match since {
         Value::String(s) => s.clone(),
@@ -131,7 +114,6 @@ fn spell(since: &Value) -> String {
     }
 }
 
-/// gen3 `incident_key`: one incident per seat per instant its state began; a crash keeps its old key shape.
 pub fn incident_key(seat: &str, since: &Value, kind: &str) -> String {
     let key = format!("{seat}@{}", spell(since));
     if kind == crate::state::CRASHED { key } else { format!("{key}#{kind}") }
@@ -145,12 +127,10 @@ fn when(since: &Value) -> String {
     }
 }
 
-/// The arrest inside a Stuck reason (gen3 `_open_tool`): a turn held by one open tool call or one foreground subagent.
 pub fn open_tool(reason: &str) -> Option<&str> {
     ["one foreground subagent", "one open tool call"].iter().find_map(|lead| reason.find(lead).map(|at| &reason[at..]))
 }
 
-/// The #seats row (gen3 `row_text`): what is wrong, since when, who it is addressed to, and the verb that brings it back.
 pub fn row_text(f: &Found, lead: &str) -> String {
     let seat = &f.seat;
     if f.kind == crate::state::STUCK {
@@ -162,14 +142,12 @@ pub fn row_text(f: &Found, lead: &str) -> String {
     }
     if f.kind == DEAF {
         let why = if f.reason.is_empty() { "no live waiter of this seat" } else { &f.reason };
-        return format!("@{lead} SEAT DEAF IN ITS TURN: {seat} has read Working with no live listener since {}, so when this turn ends nothing wakes it ({why}). Read its pane (fleet seat where {seat}), then post to it or relaunch it", when(&f.since));
+        return format!("@{lead} SEAT DEAF IN ITS TURN: {seat} has read Working with no live listener since {}: rows outside its home room reach it late or not at all until it arms one ({why}). Fleet types the re-arm into a Claude Code seat's long turn itself; where this still stands, read its pane (fleet seat where {seat}), then post to it or relaunch it", when(&f.since));
     }
     format!("@{lead} SEAT CRASHED: {seat} is {} since {} (its program is gone while it was expected to be awake). Relaunch: {}", f.state, when(&f.since), f.relaunch)
 }
 
-/// The state file (gen3 `load`): an unreadable or foreign file is empty, never a crash.
 pub fn load(path: &Path) -> Map<String, Value> {
-    // fail-open-allow: gen3 seatevents.load: an unreadable state file is an empty one, never a crash of the pass
     let doc = fleetd_infra::fs::read_regular(path).ok().and_then(|b| serde_json::from_slice::<Value>(&b).ok());
     let mut doc = match doc {
         Some(Value::Object(m)) if m.get("v").and_then(Value::as_u64) == Some(V) && m.get("incidents").is_some_and(Value::is_object) => m,
@@ -188,7 +166,6 @@ pub fn load(path: &Path) -> Map<String, Value> {
     doc
 }
 
-/// Write the ledger, dropping incidents and pushes older than [`KEEP_S`] (gen3 `save`); atomic.
 pub fn save(path: &Path, doc: &Map<String, Value>, now: f64) -> Result<(), String> {
     if !now.is_finite() {
         return Err("seat-events timestamp is not finite".into());
@@ -224,16 +201,9 @@ impl<S: Seams> Owner<S> {
     /// Every expected seat reading CRASHED or STUCK, and every seat that has read Working with no live listener for
     /// `deaf_turn_s` (its first sighting kept in `watching`, updated in place: a seat that stopped reading so is dropped).
     ///
-    /// ONE INCIDENT PER EPISODE. A crash or a stall is keyed on the instant this producer first saw it (`down`, seat#kind
-    /// -> epoch, updated in place like `watching`), so a re-poll of the same dead seat is the same key and a seat that
-    /// comes back and dies again is a new one. A stall the pane-progress clock dated keeps that instant. gen3 keyed a crash
-    /// on the roster's attendance edge, else the seat record's `ts`; the roster's attendance speaks the beacon census's
-    /// words (covered, no-beacon), never Crashed, so every crash fell to the record's birth stamp (10-07 for a seat)
-    /// and a second crash of the same seat inside [`KEEP_S`] deduped into the first, silently.
-    ///
     /// WHO IS TOLD. The first name in the seat's paging order ([`Seams::leads`]) that is neither the seat itself nor a
-    /// seat reading Crashed in this same pass: a row addressed to the dead seat wakes nobody (12-09 06:07Z: "@<seat>
-    /// SEAT CRASHED: <seat>"). None left: the incident is owed.
+    /// seat reading Crashed in this same pass: a row addressed to the dead seat wakes nobody. None left: the incident
+    /// is owed.
     pub fn scan(&self, now: f64, cfg: &Config, watching: &mut Map<String, Value>, down: &mut Map<String, Value>) -> Vec<Found> {
         if !now.is_finite() {
             return Vec::new();
@@ -288,8 +258,6 @@ impl<S: Seams> Owner<S> {
             .collect()
     }
 
-    /// One pass (gen3 `pass_once`): post each new incident once, keyed on the seat and the instant its state began; page
-    /// the owner once per stuck or deaf incident whether or not its lead reads.
     pub fn pass_once(&mut self, now: f64, cfg: &Config) -> Result<Report, String> {
         if !now.is_finite() {
             return Err("seat-events timestamp is not finite".into());
@@ -425,8 +393,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&g);
     }
 
-    /// 12-09: the record's `ts` (a seat's birth stamp) keyed every crash, so a seat that came back and died again inside
-    /// KEEP_S deduped into its first crash and nobody was told. One episode is one row; a recovery ends it.
+    /// One episode is one row; a recovery ends it.
     #[test]
     fn a_seat_that_comes_back_and_dies_again_is_a_new_incident() {
         let crashed = SeatRead { state: "Crashed".into(), ..SeatRead::default() };
@@ -446,9 +413,8 @@ mod tests {
         let _ = std::fs::remove_dir_all(&g);
     }
 
-    /// 12-09 06:07Z "@<seat> SEAT CRASHED: <seat>": the row went to the dead seat. The paging order is
-    /// walked past the seat itself and past any seat this pass reads Crashed; a project with no lead falls through to the
-    /// shared order's next name; nothing left is owed, never addressed to the dead.
+    /// The paging order is walked past the seat itself and past any seat this pass reads Crashed; a project with no
+    /// lead falls through to the shared order's next name; nothing left is owed, never addressed to the dead.
     #[test]
     fn the_row_skips_the_dead_seat_and_a_dead_lead_and_is_owed_only_when_no_name_is_left() {
         let crashed = SeatRead { state: "Crashed".into(), ..SeatRead::default() };

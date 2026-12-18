@@ -1,6 +1,3 @@
-//! Where the front listens and how it gets its socket: the state root and its private `run/` directory, a listener the
-//! service manager passed (socket activation, so a restart's gap queues dials instead of refusing them), or one bound
-//! here, however deep the home (past sun_path through a held directory descriptor, as gen3 binds and fleetc dials).
 
 pub use fleetd_infra::accept::{bind, identity, unlink_own, via_dir, SUN_PATH_BYTES};
 
@@ -17,26 +14,14 @@ pub const SOCKET_REL: [&str; 2] = ["run", "fleetd.sock"];
 /// The first descriptor a service manager passes (sd_listen_fds' SD_LISTEN_FDS_START).
 const LISTEN_FDS_START: i32 = 3;
 
-/// The runtime subtree beneath a fleet home that the front's state root lives in. `routes.json` names gen 5's front
-/// service root `fleetd-front`; gen 3 ran live at `<global>/fleetd-front`. The routed client joins the table's
-/// `socket` (`fleetd-front/run/fleetd.sock`) under `<fleet_home>/_global`, so the state root — the socket's
-/// grandparent — is `<global>/fleetd-front`. A constant, so it is a name, not a tunable. This is the DEFAULT only; an
-/// explicit `FLEETD_STATE_ROOT` overrides it whole.
+/// The runtime subtree beneath a fleet home that the front's state root lives in.
 pub const DEFAULT_ROOT_DIR: &str = "fleetd-front";
 
-/// The state root from the environment, in the routed client's order: `FLEETD_STATE_ROOT` names it outright; else
-/// `$FLEET_HOME` (then `$MELD_HOME`) names the fleet home and the root is `<home>/_global/fleetd-front`; else
-/// `~/.fleet/_global/fleetd-front`. That last pair is the one every routed `fleet`/`fab` verb dials: `routes.json`
-/// `services.fleetd.socket` = `fleetd-front/run/fleetd.sock` under `envhome.GlobalDir()`, read by `route.go`
-/// `frontSocket`. (The unrouted `fleetc` fallback, `sock.Resolve()` -> `<global>/run/fleetd.sock`, is gen 1's retired
-/// socket — `routes.json` names it so — and is never where a routed call goes.)
+/// The state root from the environment, in the routed client's order: `FLEETD_STATE_ROOT` names it outright; else `$FLEET_HOME` (then `$MELD_HOME`) names the fleet home and the root is `<home>/_global/fleetd-front`; else `~/.fleet/_global/fleetd-front`.
 pub fn state_root_from_env() -> Result<PathBuf, String> {
     roots(env_var).map(|(state, _)| state)
 }
 
-/// The directory the duties read gen3's files in (registry.json, premises/, follow.jsonl, the seat and settings files):
-/// the fleet's global dir. Under the routed default the state root is `<global>/fleetd-front`, so this is its parent,
-/// `<fleet home>/_global`; an explicit `FLEETD_STATE_ROOT` names one root for both (staging and the tests run so).
 pub fn global_dir_from_env() -> Result<PathBuf, String> {
     roots(env_var).map(|(_, global)| global)
 }
@@ -55,8 +40,6 @@ fn non_empty(path: Option<PathBuf>) -> Option<PathBuf> {
 }
 
 /// (state root, global dir) from an environment lookup.
-/// `FLEET_HOME`'s presence decides over `MELD_HOME` (gen3 `fleetd/fleethome.py` `named` and client `envhome.Env`),
-/// so a set-but-empty `FLEET_HOME` never falls through to `MELD_HOME` and resolves to `$HOME/.fleet`.
 fn roots(var: impl Fn(&str) -> Option<PathBuf>) -> Result<(PathBuf, PathBuf), String> {
     let (root, global) = if let Some(root) = non_empty(var("FLEETD_STATE_ROOT")) {
         (root.clone(), root)
@@ -93,16 +76,9 @@ pub(crate) fn home_from_global(global: &Path) -> Option<&Path> {
     }
 }
 
-/// This process's uid, read from its own /proc entry (no libc outside the base crate).
-fn own_uid() -> io::Result<u32> {
-    Ok(fs::metadata("/proc/self")?.uid())
-}
-
-/// A directory owned by this uid, private (no group or other bits), and no symlink anywhere on its path: anything else
-/// is refused, never repaired (gen3 fleetd/server.py `_private_directory`).
 pub fn check_private(dir: &Path) -> Result<(), String> {
     let meta = fs::symlink_metadata(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
-    let uid = own_uid().map_err(|e| format!("/proc/self: {e}"))?;
+    let uid = fleetd_infra::peer::effective_uid();
     if !meta.is_dir() || meta.uid() != uid || meta.mode() & 0o077 != 0 {
         return Err(format!(
             "{} must be a directory owned by uid {uid} with mode 0700",
@@ -115,18 +91,8 @@ pub fn check_private(dir: &Path) -> Result<(), String> {
     Ok(())
 }
 
-/// The fleet's own `.state` directories the front's state root reaches as links to `<global>/<rel>` (gen3 scripts/deploy.py
-/// `FRONT_SHARED_DIRS`): the seat rests, the freeze and the beacon registry are one record each, written by duties that
-/// root them at the state root (duty 9's `register_wait` writes `<state root>/.state/beacons`) and read at the global (the
-/// hooks' stop and wake facts, `fleet seat rest`, the staging warm probe).
 pub const SHARED_STATE_DIRS: [&str; 3] = [".state/seat-rest", ".state/freeze", ".state/beacons"];
 
-/// Lay the state root's shared `.state` links, as gen3's `lay_front_state` did at every deploy (live on the hub since 11-06):
-/// each `<global>/<rel>` made private, and `<state root>/<rel>` linked to it when nothing is there. A front started on a home
-/// no gen3 deploy laid (staging's, a gen5-only estate) wrote its beacon rows beneath its own root, where no reader looks
-/// (12-11 staging Warm probe: no arm row at `<global>/.state/beacons`). Something already at a link's place stays and is
-/// named when it is not a link to `<global>/<rel>` (a real directory, or a link elsewhere): it is never moved, removed or
-/// relinked. An explicit FLEETD_STATE_ROOT names one root for both, and lays nothing. -> one line per place left split.
 pub fn lay_shared_state(global: &Path, state_root: &Path) -> Vec<String> {
     let mut split = Vec::new();
     if global == state_root {
@@ -157,9 +123,6 @@ pub fn lay_shared_state(global: &Path, state_root: &Path) -> Vec<String> {
     split
 }
 
-/// The seat socket aliases gen3's deploy laid beside `fleetd.sock` (`_ensure_front_aliases`, scripts/deploy.py:2061): what
-/// a seat's launch and its hooks dial. A relative target in the same directory, so one rename of `fleetd.sock` keeps
-/// working. A fresh state root has run/ but nothing made them, so every seat's hook dialled a socket that did not exist.
 pub const ALIAS_LINKS: [&str; 2] = ["fleetd-seat.sock", "fleetd-seat-pilot.sock"];
 
 /// The socket path beneath a checked state root, its `run/` made private if absent and the seat socket aliases laid
@@ -221,9 +184,6 @@ pub fn activated() -> bool {
         && std::env::var_os("LISTEN_FDS").is_some()
 }
 
-/// The environment word naming the switcher's accept gate: the path of a Unix stream socket the switcher listens on
-/// while it hands the held socket from the front serving it to this one (go/staging/cutover.go `handover`). Unset, the
-/// front starts as it always has.
 pub const ACCEPT_GATE_ENV: &str = "FLEETD_ACCEPT_GATE";
 
 /// The word a gated front reads on its gate before it takes a dial: anything else, or the gate closing, ends its start.
@@ -296,9 +256,6 @@ mod tests {
     use std::os::unix::fs::PermissionsExt;
     use std::os::unix::net::UnixStream;
 
-    /// A home no gen3 deploy laid gets the state root's shared links at start, a second lay changes nothing, and a real
-    /// directory already at a link's place is left as it is and named (12-11: a fresh home's beacon rows went beneath the
-    /// state root, where the hooks and the staging probe never look).
     #[test]
     fn a_fresh_state_root_links_the_shared_state_and_a_real_dir_is_named_never_moved() {
         let base = std::env::temp_dir().join(format!("g5-lay-shared-{}-{}", std::process::id(), fleetd_infra::crypto::hex_encode(&fleetd_infra::crypto::random_bytes::<4>().unwrap())));
@@ -350,7 +307,7 @@ mod tests {
         assert_eq!(
             global,
             Path::new("/h/_global"),
-            "gen3's registry.json and premises/ live here"
+            "prior's registry.json and premises/ live here"
         );
         let (state, global) = roots(env(&[("HOME", "/u"), ("FLEETD_STATE_ROOT", "/s")])).unwrap();
         assert_eq!(
@@ -421,7 +378,7 @@ mod tests {
     }
 
     /// A fresh state root gets the two seat socket aliases beside fleetd.sock, relative to it, so every seat's hook
-    /// (the default release.gen5_follow.hook_sock names fleetd-seat.sock) reaches the front with no setting typed;
+    /// (the default release.follow.hook_sock names fleetd-seat.sock) reaches the front with no setting typed;
     /// an alias already there (even dangling) is left as it is.
     #[test]
     fn prepare_lays_the_seat_socket_aliases_once_and_never_retargets_one() {

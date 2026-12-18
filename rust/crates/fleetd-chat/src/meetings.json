@@ -1,58 +1,58 @@
 {
- "keys": {
-  "meeting.abandon_after_h": {
-   "default": 24,
-   "doc": "hours with no row from anyone after which a meeting reads ABANDONED with no one writing it: `fleet chat meld status` and `recv` say so, and nothing waits on it any more. Same window as meld.owed_turn_window_h, so a meeting stops being owed when it stops being read. Stamped into the seed when the meeting opens; a team sets its own (scope project). Read by fleetd.meeting at invite; docs/meetings.md",
-   "max": 720,
-   "min": 1,
-   "scope": "project",
-   "type": "int"
-  },
-  "meeting.quote_rule": {
-   "default": true,
-   "doc": "whether a meeting opened on one commit (`invite --tip SHA`) throws out a numbered finding that quotes no line of that change in backticks before it posts, and says how many it dropped. Moved from fab preread's citation check: it is what made cheap readers' findings usable. A meeting with no tip is never checked. Stamped into the seed; a team sets its own (scope project). Read by fleetd.meeting at invite; docs/meetings.md",
-   "scope": "project",
-   "type": "bool"
-  },
-  "meeting.stall_after_m": {
-   "default": 30,
-   "doc": "minutes with no row from anyone after which a meeting reads STALLED, and `recv` and `status` name whose move it waits on and the two ways on: hand it to another seat, or end it. Measured 11-06 over the last week's 75 two-seat agreements: 75% never went 29 minutes without a row, and 30 rooms moved again after a 30-minute gap, so a stall is a nudge, not an end. Stamped into the seed; a team sets its own (scope project). Read by fleetd.meeting at invite; docs/meetings.md",
-   "max": 1440,
-   "min": 1,
-   "scope": "project",
-   "type": "int"
-  },
-  "meeting.style": {
-   "choices": [
-    "pair",
-    "standup",
-    "council"
-   ],
-   "default": "pair",
-   "doc": "the team's meeting culture, which shapes defaults and never adds a command. pair: two seats close on matching AGREED blocks. standup: several seats each take the floor once and close DONE; it ends when every seat has closed, with nothing to agree. council: several seats (invite one from another model family: a different reader is the point), and it reads agreed only when every invited seat's AGREED block matches. Stamped into the seed; a team sets its own (scope project). Read by fleetd.meeting at invite; docs/meetings.md (owner 11-06: no sealed vote)",
-   "scope": "project",
-   "type": "choice"
-  },
-  "meeting.stall_look_max_s": {
-   "default": 60,
-   "doc": "the longest fleetd's meeting-stall timer sleeps when no stall is due sooner, so a meeting opened meanwhile is picked up before its own stall can fall due. A pass reads only rooms written since the last one and rooms whose stall is due, so a quiet fleet costs one timer and no room reads (read by fleetd.chatread.stallwake at each pass; docs/meetings.md)",
-   "max": 3600,
-   "min": 5,
-   "type": "int"
-  },
-  "meeting.stall_rewake_m": {
-   "default": 30,
-   "doc": "minutes after one stall wake with no move before the next falls due. The first wake comes when the meeting has been quiet for its stamped stall_after_m and goes to the seat whose move it is; the next invites one live seat with room (read by fleetd.chatread.stallwake; docs/meetings.md)",
-   "max": 1440,
-   "min": 1,
-   "type": "int"
-  },
-  "meeting.stall_wakes": {
-   "default": 2,
-   "doc": "how many wakes one stall gets from fleetd's timer before the meeting is left to read abandoned. The first @-wakes the seat whose move it is (or, when it is resting or has no live beacon, the other side, saying so); each later one invites one live seat with room from the capacity memos. Measured 11-06: 71 of the last week's 162 meetings stalled and 46 got one side's AGREED and never the second, because a stall was only seen when someone read the room. 0 turns the wakes off; `recv` and `status` still read the stall (read by fleetd.chatread.stallwake at each pass; docs/meetings.md)",
-   "max": 10,
-   "min": 0,
-   "type": "int"
+  "keys": {
+    "meeting.abandon_after_h": {
+      "default": 24,
+      "doc": "hours with no row from anyone after which a meeting reads ABANDONED with no one writing it: `fleet chat meld status` and `recv` say so, and nothing waits on it any more. Same window as meld.owed_turn_window_h, so a meeting stops being owed when it stops being read. Stamped into the seed when the meeting opens; a team sets its own (scope project). Read by fleetd.meeting at invite; docs/meetings.md",
+      "max": 720,
+      "min": 1,
+      "scope": "project",
+      "type": "int"
+    },
+    "meeting.quote_rule": {
+      "default": true,
+      "doc": "whether a meeting opened on one commit (`invite --tip SHA`) throws out a numbered finding that quotes no line of that change in backticks before it posts, and says how many it dropped. Moved from fab preread's citation check: it is what made cheap readers' findings usable. A meeting with no tip is never checked. Stamped into the seed; a team sets its own (scope project). Read by fleetd.meeting at invite; docs/meetings.md",
+      "scope": "project",
+      "type": "bool"
+    },
+    "meeting.stall_after_m": {
+      "default": 30,
+      "doc": "minutes with no row from anyone after which a meeting reads STALLED, and `recv` and `status` name whose move it waits on and the two ways on: hand it to another seat, or end it. Stamped into the seed; a team sets its own (scope project). Read by fleetd.meeting at invite; docs/meetings.md",
+      "max": 1440,
+      "min": 1,
+      "scope": "project",
+      "type": "int"
+    },
+    "meeting.style": {
+      "choices": [
+        "pair",
+        "standup",
+        "council"
+      ],
+      "default": "pair",
+      "doc": "the team's meeting culture, which shapes defaults and never adds a command. pair: two seats close on matching AGREED blocks. standup: several seats each take the floor once and close DONE; it ends when every seat has closed, with nothing to agree. council: several seats (invite one from another model family: a different reader is the point), and it reads agreed only when every invited seat's AGREED block matches. Stamped into the seed; a team sets its own (scope project). Read by fleetd.meeting at invite; docs/meetings.md",
+      "scope": "project",
+      "type": "choice"
+    },
+    "meeting.stall_look_max_s": {
+      "default": 60,
+      "doc": "the longest fleetd's meeting-stall timer sleeps when no stall is due sooner, so a meeting opened meanwhile is picked up before its own stall can fall due. A pass reads only rooms written since the last one and rooms whose stall is due, so a quiet fleet costs one timer and no room reads (read by fleetd.chatread.stallwake at each pass; docs/meetings.md)",
+      "max": 3600,
+      "min": 5,
+      "type": "int"
+    },
+    "meeting.stall_rewake_m": {
+      "default": 30,
+      "doc": "minutes after one stall wake with no move before the next falls due. The first wake comes when the meeting has been quiet for its stamped stall_after_m and goes to the seat whose move it is; the next invites one live seat with room (read by fleetd.chatread.stallwake; docs/meetings.md)",
+      "max": 1440,
+      "min": 1,
+      "type": "int"
+    },
+    "meeting.stall_wakes": {
+      "default": 2,
+      "doc": "how many wakes one stall gets from fleetd's timer before the meeting is left to read abandoned. The first @-wakes the seat whose move it is (or, when it is resting or has no live beacon, the other side, saying so); each later one invites one live seat with room from the capacity memos. 0 turns the wakes off; `recv` and `status` still read the stall (read by fleetd.chatread.stallwake at each pass; docs/meetings.md)",
+      "max": 10,
+      "min": 0,
+      "type": "int"
+    }
   }
- }
 }

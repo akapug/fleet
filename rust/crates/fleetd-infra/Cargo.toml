@@ -23,13 +23,11 @@ serde_json = { version = "=1.0.154", features = ["float_roundtrip"] }
 sha2 = { version = "=0.10.9" }
 # SHAKE256, under the notary's SLH-DSA verification (slhdsa.rs) and its fingerprints.
 sha3 = { version = "=0.10.9", default-features = false }
-# A notary signature's base64 (gen3 base64.b64decode).
 base64ct = { version = "=1.8.3", features = ["alloc"] }
-# The one regex engine (DECISIONS 12-03): settings-held patterns (the outbound secret guard, the round pack's owner
-# markers) compile here, never in a duty crate. regex-lite: no dependencies, no unsafe, Python's ASCII dialect minus lookaround.
+# The one regex engine: settings-held patterns (the outbound secret guard, the round pack's owner markers) compile
+# here, never in a duty crate. regex-lite: no dependencies, no unsafe, Python's ASCII dialect minus lookaround.
 regex-lite = { version = "=0.1.9" }
-# The config writer's `toml` save type (gen3 configwrite._validate's tomllib check); vendored.
 toml = "=0.8.23"
 
-[target.'cfg(target_os = "linux")'.dependencies]
+[target.'cfg(unix)'.dependencies]
 libc = "=0.2.191"

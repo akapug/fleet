@@ -1,34 +1,3 @@
-//! The stack's layers 2 to 6 above the hub: fab, land, release live, routes and the work, each read from its own source by
-//! one look and judged against bars that are settings (gen3 fleetd/bones/stack.py `fab_items`, `land_items`, `live_items`, `routes_items` and
-//! `default_off_items`, read through the gen5 records that answer the same questions).
-//!
-//! THE LOOK is the ledger registration `timer:kernel:tick:stack-fab` (ledger/duty5.jsonl, interval `stack.fab_look_s`): it runs
-//! at its mount, then every `stack.fab_look_s`, calls each source the composition bound, and holds what each returned with
-//! the look's time in the hub's held reading (look.rs `Hub::layers`), so `fleet q stack`, the stack wake and the sensors
-//! read one held reading and never a source. A source is a closure the front binds (gen3 `stack.mount`'s `fab_read`,
-//! `hook_calls` bindings): the fab capacity read, duty 4's land queue metrics, git over the gen5 checkout, the kept client's
-//! NO ANSWER ledger, the owed census cache. A layer with no source bound, a source that failed, or a reading older than
-//! four looks reads UNMEASURED with why, never ok and never zero; the last good reading stands beside its failure's why.
-//!
-//! THE READINGS, each item's bar a setting (settings.rs, shipped_fleet.json):
-//!   fab     nodes up, unplaced jobs, the LAND queue and node disk fill (mod.rs `fab_items`, unchanged), and beside them
-//!           queue wait p95 (`stack.fab.queue_wait_max_min`), held cores (book holds against the claim budget,
-//!           `stack.fab.held_cores_max_pct`) and idle claimed cores (claimed minus busy, judged only while a job queues:
-//!           an idle claim costs nothing when nothing waits; `stack.fab.idle_claimed_max_pct`).
-//!   land    tickets (depth is a reading, never the alarm: owner 12-08, alarm on causes), the oldest ticket's wait
-//!           (`stack.land.oldest_wait_max_min`), the bounce share (red and conflict answers of all answers over
-//!           `stack.land.window_h`, the 12-08 onset study's measure; `stack.land.bounce_max_pct`, unmeasured under
-//!           `stack.land.bounce_min_answers`) and landed per hour (broken when tickets wait and nothing landed in the window).
-//!   live    the release this front runs from behind origin/main, since main's first land it lacks
-//!           (`stack.live.max_behind_min`), and live seats off that release: each seat's release is what the surfaces it
-//!           runs fleet code through resolve to now (its hook pin or the estate's live client, its seat PATH `fleet`, the
-//!           release paths its launch env, args and hook config name; fleetd_seats::record::seat_release_surfaces), so a
-//!           seat whose surfaces follow the live link reads current whatever its launch record says, by harness family.
-//!   routes  CLI verbs no gen5 duty answered in the last 60 min (the kept client's NO ANSWER ledger): a verb gen5 does not
-//!           serve is a route still on the old code (`stack.routes.max_old`).
-//!   work    abandoned lanes (lane refs not merged into origin/main, untouched for `stack.work.abandoned_after_h`;
-//!           `stack.work.abandoned_max`) and the owed census cache's age (`stack.work.census_max_age_h`). The work layer is
-//!           never the lowest broken one, so it wakes no one.
 
 use super::{fab_items, fmt_g, queue_hold, summarize_fab, QueueHold, FabSettings, LayerState, StackItem};
 use crate::clock::{hold, Body, Ctx, Mount, Outcome};
@@ -80,9 +49,9 @@ pub struct Sources {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct LandWindow { pub hours: f64, pub answers: u64, pub pushed: u64, pub red: u64, pub conflict: u64 }
 
-/// One red terminal answer's evidence (12-13, the owner's 3 h land stall): when, whose, and the tests its detail
-/// names — the new reds beside the ones red on main too. `tests_unread` when the detail names neither set (an old
-/// row or another shape): the tests are unread then, never an empty list of failures.
+/// One red terminal answer's evidence: when, whose, and the tests its detail names — the new reds beside the ones
+/// red on main too. `tests_unread` when the detail names neither set (an old row or another shape): the tests are
+/// unread then, never an empty list of failures.
 #[derive(Clone, Debug, PartialEq)]
 pub struct LandRed { pub ts_s: f64, pub seat: String, pub new_reds: Vec<String>, pub on_main: Vec<String>, pub tests_unread: bool }
 
@@ -90,17 +59,28 @@ pub struct LandRed { pub ts_s: f64, pub seat: String, pub new_reds: Vec<String>,
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct LandP50 { pub p50_min: Option<f64>, pub known: u64, pub total: u64 }
 
-/// The land queue as duty 4 reads it (fleetd-gates land/lander/queue_metrics.rs): the tickets actually waiting —
-/// the visible files minus the ones the land repo's main already holds (a landed or break-glass-batched tip's file
-/// lingers until the driver sweeps it; 12-14) — pre-gate green queued tickets not yet pushed, the oldest waiting
-/// one's age, the rolling windows of terminal answers, and the 24h pushed land-call p50. `source` names the files
-/// read and the git read's fate (the main ref, stale and unknown counts, or why git fell back to the RESULT rows).
-/// Beside them the stall reading's evidence: the most recent land's time in the readable history — the newer of the
-/// last pushed RESULT row and the land repo main head's commit time, so a break-glass push that wrote no row still
-/// counts (None when neither names one) — the driver phase the newest driver transcript last entered (`train`,
-/// `bisect` or `pre-gate`; None when no transcript reads one), and the last red terminal answers, newest first, at
-/// most 3.
+/// One part of the land gate on one node: the CPU seconds it costs now (the lower of its two newest green gates) and
+/// before (the highest of the up to five green gates ahead of those), from `scripts/land`'s gate-costs.jsonl. One tree
+/// costs 2 to 4 times as much CPU on one node as on another, so a price is only ever compared within a node; a half
+/// cached gate is cheap, never dear, so the highest before and the lower now leave one odd run out on both sides.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PartPrice { pub part: String, pub node: String, pub now_s: f64, pub before_s: f64 }
+
+/// What the gates' parts cost, and whether anybody still writes it: the newest row's time beside the last pushed
+/// RESULT's. A reader whose file stopped is the fault this keeps from looking like a calm one.
 #[derive(Clone, Debug, Default, PartialEq)]
+pub struct GatePrices { pub newest_s: f64, pub last_push_s: Option<f64>, pub parts: Vec<PartPrice> }
+
+/// The land queue as duty 4 reads it (fleetd-gates land/lander/queue_metrics.rs): the tickets actually waiting —
+/// the visible files minus the ones the land repo's main already holds — pre-gate green queued tickets not yet
+/// pushed, the oldest waiting one's age, the rolling windows of terminal answers, and the 24h pushed land-call p50.
+/// `source` names the files read and the git read's fate (the main ref, stale and unknown counts, or why git fell
+/// back to the RESULT rows). Beside them the stall reading's evidence: the most recent land's time in the readable
+/// history — the newer of the last pushed RESULT row and the land repo main head's commit time, so a break-glass
+/// push that wrote no row still counts (None when neither names one) — the driver phase the newest driver
+/// transcript last entered (`train`, `bisect` or `pre-gate`; None when no transcript reads one), and the last red
+/// terminal answers, newest first, at most 3.
+#[derive(Clone, Debug, PartialEq)]
 pub struct LandQueue {
     pub tickets: Option<u64>,
     pub qualified_not_pushed: Option<u64>,
@@ -110,10 +90,20 @@ pub struct LandQueue {
     pub last_push_s: Option<f64>,
     pub driver_phase: Option<String>,
     pub reds: Vec<LandRed>,
+    /// The gate parts' prices; Err names why the cost file did not read (a land gate of another shape writes none).
+    pub prices: Result<GatePrices, String>,
     pub source: String,
 }
 
-/// Main's trunk keeper status as duty 4's keeper fold grades it (gen3 stack.py `land_items`).
+impl Default for LandQueue {
+    fn default() -> Self {
+        LandQueue {
+            tickets: None, qualified_not_pushed: None, oldest_wait_s: None, windows: Vec::new(), p50_24h: None,
+            last_push_s: None, driver_phase: None, reds: Vec::new(), prices: Err("not read".into()), source: String::new(),
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum MainStatus {
     /// Fresh whole-suite green verdict.
@@ -134,7 +124,6 @@ pub enum MainStatus {
 #[derive(Clone, Debug, PartialEq)]
 pub struct MainVerdict { pub status: MainStatus, pub verdict_at: f64, pub source: String }
 
-/// One overdue or unrecorded default-off switch (gen3 stack.py `default_off_items`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct OverdueSwitch { pub product: String, pub key: String, pub why: String }
 
@@ -189,7 +178,6 @@ fn family_words(families: &[(String, FamilyReleases)]) -> String {
     if rows.is_empty() { String::new() } else { format!("; by family: {}", rows.join("; ")) }
 }
 
-/// CLI verbs no gen5 duty answered in the last hour (the gen5 board's `read_unanswered` m60 window), most first.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Unanswered { pub verbs: u64, pub top: Vec<(String, u64)>, pub source: String }
 
@@ -208,6 +196,7 @@ pub struct LayerSettings {
     pub fab_timeout_s: f64,
     pub capacity_argv: Vec<String>,
     pub held_cores_max_pct: f64,
+    pub held_excludes_stated_bookings: bool,
     pub idle_claimed_max_pct: f64,
     pub land_oldest_wait_max_min: f64,
     pub land_bounce_max_pct: f64,
@@ -215,6 +204,7 @@ pub struct LayerSettings {
     pub land_window_h: f64,
     pub land_no_land_max_min: f64,
     pub land_verdict_max_min: f64,
+    pub land_part_price_max_ratio: f64,
     pub abandoned_after_h: f64,
     pub abandoned_max: u64,
     pub census_max_age_h: f64,
@@ -232,6 +222,7 @@ impl LayerSettings {
             fab_timeout_s: num("stack.fab_timeout_s")?,
             capacity_argv: words("stack.fab.capacity_argv")?,
             held_cores_max_pct: num("stack.fab.held_cores_max_pct")?,
+            held_excludes_stated_bookings: value(values, "stack.fab.held_excludes_stated_bookings")?.as_bool().unwrap_or(true),
             idle_claimed_max_pct: num("stack.fab.idle_claimed_max_pct")?,
             land_oldest_wait_max_min: num("stack.land.oldest_wait_max_min")?,
             land_bounce_max_pct: num("stack.land.bounce_max_pct")?,
@@ -239,6 +230,7 @@ impl LayerSettings {
             land_window_h: num("stack.land.window_h")?,
             land_no_land_max_min: num("stack.land.no_land_max_min")?,
             land_verdict_max_min: num("stack.land.verdict_max_min")?,
+            land_part_price_max_ratio: num("stack.land.part_price_max_ratio")?,
             abandoned_after_h: num("stack.work.abandoned_after_h")?,
             abandoned_max: num("stack.work.abandoned_max")? as u64,
             census_max_age_h: num("stack.work.census_max_age_h")?,
@@ -334,8 +326,35 @@ fn nodes(reply: &Value) -> Vec<&Value> {
 
 fn host(n: &Value) -> &str { n.get("host").and_then(Value::as_str).unwrap_or("?") }
 
-/// The fab items beside `fab_items`' (gen3's, unchanged): queue wait p95, held cores, idle claimed cores.
-pub fn fab_extra_items(fab: &FabSettings, s: &LayerSettings, reply: &Value) -> Vec<StackItem> {
+/// A stated booking on node `n`, as its info line: a book hold of the whole node (fabd's `whole`, or, from a fabd that
+/// does not say, its cores at least the node's total), not yielded, with a named holder and an end after `now`. An
+/// expired booking, one with no end or no holder, a yielded or partial one, and any other hold is no stated booking.
+fn stated_booking(n: &Value, holds: &[Value], now: f64) -> Option<String> {
+    let total = n.get("total_cores").and_then(Value::as_f64).filter(|t| *t > 0.0);
+    holds.iter().find_map(|h| {
+        let holder = h.get("holder").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty())?;
+        let end = h.get("expires_at").and_then(Value::as_f64).filter(|e| *e > now)?;
+        let whole = match h.get("whole").and_then(Value::as_bool) {
+            Some(w) => w,
+            None => matches!((h.get("cores").and_then(Value::as_f64), total), (Some(c), Some(t)) if c >= t),
+        };
+        let yielded = h.get("yielded").is_some_and(|y| y.as_bool().unwrap_or(!y.is_null()));
+        (h.get("source").and_then(Value::as_str) == Some("book") && whole && !yielded)
+            .then(|| format!("{} booked whole for {holder} until {} (info)", host(n), clock_words(end, now)))
+    })
+}
+
+/// A day in seconds: an end within one of `now` reads as a clock alone, unambiguous on the page.
+const DAY_S: f64 = 86_400.0;
+
+/// An end as the page reads it: `HH:MMZ` inside a day of `now`, else its UTC date too.
+fn clock_words(at: f64, now: f64) -> String {
+    let ts = fleetd_infra::time::epoch_ts_f64(at); // YYYY-MM-DDTHH:MM:SSZ
+    let (date, clock) = (ts.get(..10).unwrap_or(""), ts.get(11..16).unwrap_or(""));
+    if at - now < DAY_S { format!("{clock}Z") } else { format!("{date} {clock}Z") }
+}
+
+pub fn fab_extra_items(fab: &FabSettings, s: &LayerSettings, reply: &Value, now: f64) -> Vec<StackItem> {
     let every: Vec<&Value> = reply.get("queued").and_then(Value::as_array).map(|a| a.iter().collect()).unwrap_or_default();
     // Only fab-held waits are fab's: a job held by its caller's own pin (or a booked pinned node) is the caller's wait.
     let (queued, caller_held): (Vec<&Value>, Vec<&Value>) = every.into_iter().partition(|q| matches!(queue_hold(q), QueueHold::Fab));
@@ -362,10 +381,16 @@ pub fn fab_extra_items(fab: &FabSettings, s: &LayerSettings, reply: &Value) -> V
     }
     let ns = nodes(reply);
     let up: Vec<&&Value> = ns.iter().filter(|n| n.get("state").and_then(Value::as_str) == Some("UP")).collect();
-    let budget: f64 = up.iter().filter_map(|n| n.get("budget_cores").or_else(|| n.get("claim_cores")).and_then(Value::as_f64)).sum();
-    let (mut held, mut holds, mut unread_holds) = (0.0f64, Vec::new(), Vec::new());
+    let (mut budget, mut held, mut holds, mut unread_holds, mut stated) = (0.0f64, 0.0f64, Vec::new(), Vec::new(), Vec::new());
     for n in &up {
-        match n.get("holds").and_then(Value::as_array) {
+        let hs = n.get("holds").and_then(Value::as_array);
+        // A stated booking leaves the claim budget with every hold on its node: the bar judges only holds nobody stated.
+        if let Some(b) = hs.and_then(|hs| s.held_excludes_stated_bookings.then(|| stated_booking(n, hs, now)).flatten()) {
+            stated.push(b);
+            continue;
+        }
+        budget += n.get("budget_cores").or_else(|| n.get("claim_cores")).and_then(Value::as_f64).unwrap_or(0.0);
+        match hs {
             None => unread_holds.push(host(n).to_string()),
             Some(hs) => {
                 for h in hs {
@@ -387,6 +412,8 @@ pub fn fab_extra_items(fab: &FabSettings, s: &LayerSettings, reply: &Value) -> V
     } else {
         StackItem::new("held cores", LayerState::Ok, format!("{} of {} budget cores ({held_pct:.0}%) held by {} hold(s){held_named}", fmt_g(held), fmt_g(budget), holds.len()), held_bar)
     };
+    let stated_item = (!stated.is_empty()).then(|| StackItem::new("stated bookings", LayerState::Ok, stated.join("; "),
+        "a live whole booking with a holder and an end leaves the claim budget (stack.fab.held_excludes_stated_bookings); never breaks the layer"));
     let (mut claimed, mut idle, mut unread_busy) = (0.0f64, 0.0f64, Vec::new());
     for n in &up {
         let run = n.get("running");
@@ -413,11 +440,11 @@ pub fn fab_extra_items(fab: &FabSettings, s: &LayerSettings, reply: &Value) -> V
         StackItem::new("idle claimed cores", LayerState::Ok, format!("{idle_reading} while {} job(s) queue", queued.len()), idle_bar)
     };
     let mut items = vec![wait, held_item, idle_item];
+    items.extend(stated_item);
     items.extend(out_caller);
     items
 }
 
-/// The fab layer: gen3's items over the held capacity read, then the extra items while that read is fresh.
 pub fn fab_layer(fab: &FabSettings, s: &LayerSettings, reads: &LayerReads, now: f64) -> Vec<StackItem> {
     if !reads.bound.fab {
         return fab_items(fab, None, None, Some("not read: no stack-fab source is bound on this front (fabd capacity.read every stack.fab_look_s)"), now);
@@ -427,7 +454,7 @@ pub fn fab_layer(fab: &FabSettings, s: &LayerSettings, reads: &LayerReads, now: 
     let summary = summarize_fab(reply);
     let mut items = fab_items(fab, Some(&summary), Some(*at), t.why.as_deref(), now);
     if now - at <= fab.max_age_s {
-        items.extend(fab_extra_items(fab, s, reply));
+        items.extend(fab_extra_items(fab, s, reply, now));
     }
     items
 }
@@ -441,9 +468,9 @@ fn cap_names(names: &[String]) -> String {
     out.join(", ")
 }
 
-/// The stall reading's parts (12-13, the owner's 3 h land stall): the driver phase the newest transcript last entered
-/// and the last red answers with the tests they name and those tests' red-on-main share, so the page names a cause,
-/// not only a number. What nothing read says so (`driver phase unread`, `tests unread`), never a blank.
+/// The stall reading's parts: the driver phase the newest transcript last entered and the last red answers with the
+/// tests they name and those tests' red-on-main share, so the page names a cause, not only a number. What nothing
+/// read says so (`driver phase unread`, `tests unread`), never a blank.
 fn stall_parts(q: &LandQueue, now: f64) -> String {
     let phase = q.driver_phase.as_deref().unwrap_or("unread");
     let mut parts = format!("driver phase {phase}");
@@ -529,9 +556,9 @@ pub fn land_layer(red_max_min: f64, p50_max_min: f64, s: &LayerSettings, reads: 
                     (bounce, landed)
                 }
             };
-            // Minutes since the last pushed land while tickets wait (12-13, the owner's 3 h land stall): red over
-            // stack.land.no_land_max_min. No pushed row in the readable history, a row time ahead of now, or tickets
-            // unread is UNMEASURED, never zero minutes; no ticket waiting is ok whatever the push age.
+            // Minutes since the last pushed land while tickets wait: red over stack.land.no_land_max_min. No pushed row in the
+            // readable history, a row time ahead of now, or tickets unread is UNMEASURED, never zero minutes; no ticket
+            // waiting is ok whatever the push age.
             let parts = stall_parts(q, now);
             let stall = match (q.tickets, q.last_push_s) {
                 (Some(0), _) => StackItem::new("since last pushed land", LayerState::Ok, "no ticket waits", &stall_bar),
@@ -656,10 +683,43 @@ pub fn land_layer(red_max_min: f64, p50_max_min: f64, s: &LayerSettings, reads: 
         },
     };
     items.push(qualified_item);
+    items.push(price_item(s, &land_fresh));
     items
 }
 
-/// The release-live layer: the release this front runs from against origin/main (gen3 stack.py `lag_item`).
+/// The gate's parts against their own price on the same node, and the price file against the lands it should follow.
+fn price_item(s: &LayerSettings, land: &Result<(f64, &LandQueue), String>) -> StackItem {
+    let name = "gate part prices";
+    let bar = format!("< {} x main's last green gates on the same node", fmt_g(s.land_part_price_max_ratio));
+    let prices = match land {
+        Err(why) => return unread(name, why.clone(), bar),
+        Ok((_, q)) => match &q.prices {
+            // A hub without lands may never have had a price file. A recent pushed RESULT is
+            // independent evidence that this is an active queue, not an unbound or idle hub.
+            Err(why) if q.windows.iter().any(|w| w.hours == 1.0 && w.pushed > 0) => {
+                return StackItem::new(name, LayerState::Broken, format!("lands pushed in the last hour but no gate price reads: {why}"), bar);
+            }
+            Err(why) => return unread(name, why.clone(), bar),
+            Ok(p) => p,
+        },
+    };
+    // The same patience a keeper verdict gets: lands that go on that long past the newest price have no reader left.
+    let quiet_s = prices.last_push_s.map_or(0.0, |at| at - prices.newest_s);
+    if quiet_s >= s.land_verdict_max_min * 60.0 {
+        return StackItem::new(name, LayerState::Broken,
+            format!("no price written for {} of lands: the last pushed land is that much newer than the newest row of gate-costs.jsonl", ago_words(quiet_s)), bar);
+    }
+    let over: Vec<String> = prices.parts.iter().filter(|p| p.now_s >= s.land_part_price_max_ratio * p.before_s)
+        .map(|p| format!("{} on {} {:.1}x ({} s of CPU, {} s before)", p.part, p.node, p.now_s / p.before_s, p.now_s.round(), p.before_s.round())).collect();
+    if !over.is_empty() {
+        return StackItem::new(name, LayerState::Broken, over.join("; "), bar);
+    }
+    if prices.parts.is_empty() {
+        return unread(name, "no part has the five green gates on one node a comparison needs yet", bar);
+    }
+    StackItem::new(name, LayerState::Ok, format!("{} part(s) compared, none over the bar", prices.parts.len()), bar)
+}
+
 pub fn live_layer(max_behind_min: f64, s: &LayerSettings, reads: &LayerReads, now: f64) -> Vec<StackItem> {
     let bar = format!("< {}m", fmt_g(max_behind_min));
     let name = "live release behind main";
@@ -673,7 +733,6 @@ pub fn live_layer(max_behind_min: f64, s: &LayerSettings, reads: &LayerReads, no
                     name, if now - since >= max_behind_min * 60.0 { LayerState::Broken } else { LayerState::Ok },
                     format!("release {rel} {n} commits behind main, since main's first land past it {} ago ({})", ago_words(now - since), l.source), bar,
                 ),
-                // A count without a known window is not a measurement; never print it as 0 minutes (gen3 lag_item).
                 (n, _) => unread(name, format!("release {rel} {n} commits behind, window unread ({})", l.source), bar),
             }
         }
@@ -728,7 +787,6 @@ pub fn live_layer(max_behind_min: f64, s: &LayerSettings, reads: &LayerReads, no
     vec![lag, seats_item]
 }
 
-/// The routes layer: verbs no gen5 duty answered in the last hour.
 pub fn routes_layer(max_old: u64, s: &LayerSettings, reads: &LayerReads, now: f64) -> Vec<StackItem> {
     let bar = format!("<= {max_old}");
     let name = "unanswered verbs 60m";
@@ -812,8 +870,6 @@ pub fn work_layer(s: &LayerSettings, reads: &LayerReads, now: f64) -> Vec<StackI
     ]
 }
 
-/// When a layer's sources were last read, for the page's `[read N ago]` (gen3 `_read_at`): the newest good reading's time
-/// of the layer's bound sources, None for a layer no bound source has read.
 pub fn read_at(layer: &str, reads: &LayerReads) -> Option<f64> {
     fn at<T>(t: &Option<Taken<T>>) -> Option<f64> { t.as_ref().and_then(|t| t.good.as_ref().map(|g| g.0)) }
     let ats = match layer {
@@ -904,7 +960,6 @@ pub fn mount(bones: &Bones, hub: &super::look::Held, sources: Sources) -> Result
     })
 }
 
-// -- The sources gen5 reads with nothing but a child process ----------------------------------------------------------
 
 fn run(argv: &[String], dir: Option<&Path>, timeout: Duration) -> Result<String, String> {
     let (bin, args) = argv.split_first().ok_or("no argv")?;
@@ -958,7 +1013,7 @@ fn git(repo: &Path, args: &[&str], timeout: Duration) -> Result<String, String> 
     run(&argv, Some(repo), timeout)
 }
 
-/// The release this front runs from (`release`, a commit) against `origin/main` in `repo` (`release.gen5_follow.repo`,
+/// The release this front runs from (`release`, a commit) against `origin/main` in `repo` (`release.follow.repo`,
 /// the checkout the follower builds from): cached per `(release, main)` so unchanged passes run zero `rev-list --count`
 /// or `git log` subprocesses; moving `origin/main` invalidates cleanly.
 pub fn git_live(repo: PathBuf, release: String) -> Read<LiveLag> {

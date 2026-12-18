@@ -36,7 +36,6 @@ func doorOf(table *routeTable, product string, args []string) string {
 
 func TestHelpReachesTheBareVerbsWriter(t *testing.T) {
 	shipped := shippedTable(t)
-	// The try copy's shape: every verb this client can serve is routed here (scripts/try.py).
 	flipped := shippedTable(t)
 	for verb := range routeHandlers {
 		flipped.Routes[verb] = routeNew
@@ -64,10 +63,6 @@ func TestHelpReachesTheBareVerbsWriter(t *testing.T) {
 	}
 }
 
-// serviceHelp are the verbs whose service parses their words, help included (fleetd/seats/verbs.py parse,
-// ownerops, pauseops, evalstatus, chat.meld's usage, seats/ops.py's gc_verb).
-// Every other verb served here is parsed by this client, so it must carry a local
-// usage, or its --help would run it or answer nothing.
 var serviceHelp = map[string]bool{"fleet chat meld": true, "fleet chat retire-rooms": true, "fleet pause": true, "lab eval": true}
 
 func TestEveryClientParsedVerbAnswersHelp(t *testing.T) {
@@ -163,8 +158,6 @@ func TestMovedSeatListHelpNeedsNoService(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// The front dispatches by the projection (scripts/routeclient.py); a fixture table is already only what
-	// the client decodes, so the same bytes serve as its projection.
 	for _, name := range []string{routesFile, routesProjection} {
 		if err := os.WriteFile(filepath.Join(filepath.Dir(filepath.Dir(entry)), name), doc, 0o644); err != nil {
 			t.Fatal(err)
@@ -274,9 +267,6 @@ func TestTheCatalogSaysWhereTasksLive(t *testing.T) {
 	}
 }
 
-// Asked-for help is not an error (wt-meldwake-49fdf59: `fleet fleet --help` exited 2 where the old release exits 0).
-// Every verb this client answers help for itself exits 0 with its usage on stdout, with an old release beside it and
-// with none. The verbs whose service answers help are walked by tests/fleetd/test_naive5.py (EveryHelpExitsZero).
 func TestEveryLocalHelpExitsZeroWithAndWithoutAnOldRelease(t *testing.T) {
 	client := buildClient(t)
 	table := testTable("new")
@@ -339,8 +329,6 @@ func TestEveryHelpInTheTreeExitsZeroWithoutAnOldRelease(t *testing.T) {
 	if out, err := fabc.CombinedOutput(); err != nil {
 		t.Fatalf("go build fabc: %v\n%s", err, out)
 	}
-	// A release script answers its own help (tests/test_lander.py runs the real one); here, where no python is on PATH, a
-	// stand-in proves the front reaches it with no key and no old release.
 	scripts, _ := table["scripts"].(map[string]any)
 	for _, file := range scripts {
 		script := filepath.Join(estate, "releases", testNew, file.(string))
@@ -385,8 +373,6 @@ func TestEveryHelpInTheTreeExitsZeroWithoutAnOldRelease(t *testing.T) {
 	}
 }
 
-// helpHomeEnv points HOME and FAB_HOME at the ask's own home too (runEntry sets FLEET_HOME to it): a help ask writes nowhere
-// a person's state lives (naive test 11-06: `repo-backup --help` ran a backup; tests/test_help_is_inert.py).
 func helpHomeEnv(home string) []string {
 	return []string{"HOME=" + home, "FAB_HOME=" + filepath.Join(home, ".fab")}
 }

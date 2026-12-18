@@ -1,15 +1,3 @@
-//! The daemon's node power owner: gen3's monitor `power` round (fabd/node_lifecycle.py `autosleep_round`, wired at
-//! fabd/server.py:294 and run by fabd/engine.py `_monitor_loop`) and its autowake (fabd/executors.py `_want_awake`,
-//! asked by `place` for a queued job no awake node took and by `check_wants` for a `fab want`), over the engine store
-//! and the node runner. The decisions are node_lifecycle's; this module gives them the daemon's facts.
-//!
-//! - The transition hold is a `node-power:` row in the engine store's `node_holds` (`StoreHolds`), the table dispatch
-//!   reads, so a sleeping node takes no work (gen3 `admission_held`), and a booking or maintenance hold keeps a node on.
-//! - A node is dark when its last probe found it down (`up` false), when it is quarantined, or when this fabd put it to
-//!   sleep; it is placeable again once ssh reads its boot id after a wake (gen3 `_wait_up` `probe_note(node, True)`) or a
-//!   probe finds it up.
-//! - The round runs on its own thread (`fabd-power`), never `fabd-dispatch`; no store lock is held across ssh or a
-//!   provider. Each wake runs on its own `fabd-autowake` thread, as gen3's did.
 
 use crate::engine::JobEngine;
 use crate::node_lifecycle::{
@@ -28,12 +16,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
-/// How often the power round runs. gen3 ran it on each monitor round (`monitor.poll_s`, 5 s) over probes its node cache
-/// kept; here each round reads a quiet autowake node over ssh, so it runs every 30 s, well inside `autowake_after_s`
-/// (180 s) and `autosleep_idle_s` (3600 s).
+/// How often the power round runs.
 pub const POWER_ROUND_S: u64 = 30;
 
-/// A fresh capacity read (gen3 `node_lifecycle.capacity`: the boot id, the online CPUs and the 1-minute load).
 pub const PROBE_SH: &str = "cat /proc/sys/kernel/random/boot_id && getconf _NPROCESSORS_ONLN && cut -d' ' -f1 /proc/loadavg\n";
 
 type Store = Arc<Mutex<Box<dyn FabStore>>>;
@@ -50,14 +35,12 @@ fn on_executor(node: &NodeRecord, executor: &str) -> bool { node.executor.as_der
 fn is_down_or_maint(node: &NodeRecord) -> bool { matches!(node.status, NodeStatus::Down | NodeStatus::Maintenance) }
 fn job_wait_ms(job: &JobRecord) -> u64 { if job.queued_ms > 0 { job.queued_ms } else { job.created_ms } }
 
-/// The node's hold or booking in force at `now` (ms): gen3 `runner.holds()` reads both from `node_holds`.
 fn held_at(snap: &StoreSnapshot, host: &str, now: u64) -> bool {
     snap.node_holds.get(host).is_some_and(|h| h.expires_ms.is_none_or(|e| e > now))
         || snap.bookings.get(host).is_some_and(|b| b.is_live_at(now))
 }
 
-/// The `node-power:` transition hold on the engine store's `node_holds`. Its holder is empty, as gen3's row reads back
-/// (sqlite_store gen3_hold), so no submitter's work passes it; it has no end until `node.up` or a confirmed OFF.
+/// The `node-power:` transition hold on the engine store's `node_holds`.
 pub struct StoreHolds { store: Store }
 
 impl StoreHolds {
@@ -69,16 +52,30 @@ impl PowerHolds for StoreHolds {
         Ok(held_at(lock(&self.store)?.snapshot(), node_id, epoch_ms(now_s)))
     }
 
-    fn acquire_power_hold(&self, executor_id: &str, node_id: &str, token: &str, now_s: i64) -> Result<(), PowerUnsafe> {
+    fn acquire_power_hold(&self, executor_id: &str, node_id: &str, token: &str, now_s: i64) -> Result<String, PowerUnsafe> {
+        use crate::node_drain::{gen_of, live, running_on, KIND_KEY};
+        use crate::node_lifecycle::{carry_drain, held_refusal};
         let mut guard = lock_unsafe(&self.store)?;
-        if held_at(guard.snapshot(), node_id, epoch_ms(now_s)) {
-            return Err(PowerUnsafe::new("node is held; verify readiness with node.up before another transition"));
+        let snap = guard.snapshot();
+        let now = epoch_ms(now_s);
+        if snap.bookings.get(node_id).is_some_and(|b| b.is_live_at(now)) {
+            return Err(held_refusal());
         }
+        let mut extra = BTreeMap::from([("executor".to_owned(), json!(executor_id))]);
+        let token = if let Some(h) = snap.node_holds.get(node_id).filter(|h| live(h, now)) {
+            let generation = gen_of(h).ok_or_else(held_refusal)?;
+            if !matches!(h.extra.get(KIND_KEY).and_then(Value::as_str), Some("drain" | "maintain"))
+                || !running_on(snap, node_id).is_empty() {
+                return Err(held_refusal());
+            }
+            extra.insert("prior_drain_gen".to_owned(), json!(generation));
+            carry_drain(token, h)?
+        } else { token.to_owned() };
         guard.snapshot_mut().node_holds.insert(node_id.to_owned(), NodeHold {
-            host: node_id.to_owned(), holder: String::new(), reason: token.to_owned(), created_ms: now_ms(), expires_ms: None,
-            extra: BTreeMap::from([("executor".to_owned(), json!(executor_id))]),
+            host: node_id.to_owned(), holder: String::new(), reason: token.clone(), created_ms: now_ms(), expires_ms: None, extra,
         });
-        guard.commit().map_err(|e| PowerUnsafe::new(format!("transition hold not recorded: {}", e.message)))
+        guard.commit().map_err(|e| PowerUnsafe::new(format!("transition hold not recorded: {}", e.message)))?;
+        Ok(token)
     }
 
     fn verify_power_hold(&self, _executor_id: &str, node_id: &str, token: &str) -> Result<(), PowerUnsafe> {
@@ -91,7 +88,11 @@ impl PowerHolds for StoreHolds {
     fn release_power_hold_exact(&self, _executor_id: &str, node_id: &str, token: &str) -> Result<bool, PowerUnsafe> {
         let mut guard = lock_unsafe(&self.store)?;
         if !guard.snapshot().node_holds.get(node_id).is_some_and(|h| h.reason == token) { return Ok(false); }
-        guard.snapshot_mut().node_holds.remove(node_id);
+        if let Some(drain) = crate::node_lifecycle::prior_drain(token)? {
+            guard.snapshot_mut().node_holds.insert(node_id.to_owned(), drain);
+        } else {
+            guard.snapshot_mut().node_holds.remove(node_id);
+        }
         guard.commit().map_err(|e| PowerUnsafe::new(format!("transition hold release not recorded: {}", e.message)))?;
         Ok(true)
     }
@@ -137,9 +138,6 @@ fn cap_secs(node: &NodeRecord, key: &str) -> Option<f64> {
     cap(node, key).and_then(Value::as_f64).filter(|f| f.is_finite())
 }
 
-/// The nodes of `executor` that could ever take `job` (gen3 `NodeRunner.candidates`): not excluded for it, its pinned
-/// host if it names one, else a node that takes unpinned work, with the threads it asks and every facility it requires
-/// that the node does not lack. A dark node's facilities stay unknown until it is probed, so unknown is no refusal.
 pub fn candidates<'a>(snap: &'a StoreSnapshot, job: &JobRecord, executor: &str) -> Vec<&'a NodeRecord> {
     let requires = requirements::recorded(&job.extra);
     snap.nodes.values()
@@ -155,7 +153,6 @@ pub fn candidates<'a>(snap: &'a StoreSnapshot, job: &JobRecord, executor: &str) 
 /// `fab sleep`, `fab down` or `fab up`.
 struct PowerHost<'a> {
     owner: &'a NodePower, executor: &'a str, binding: &'a PowerBinding,
-    /// The principal the server already authorized for `node.power` (gen3 `Server._operator`); None for the round.
     caller: Option<&'a str>,
 }
 
@@ -169,8 +166,7 @@ impl PowerTransport for PowerHost<'_> {
 }
 
 impl LifecycleHost for PowerHost<'_> {
-    /// The round runs as `node.autosleep_principal`; a verb as the caller the server authorized. Either way
-    /// `PowerCustody::bound` then asks that it is the binding's `power.operator` (gen3 `Power.bound`).
+    /// The round runs as `node.autosleep_principal`; a verb as the caller the server authorized.
     fn is_operator(&self, principal: &str) -> bool {
         !principal.is_empty() && (principal == self.owner.policy.autosleep_principal || self.caller == Some(principal))
     }
@@ -198,8 +194,6 @@ impl LifecycleHost for PowerHost<'_> {
         Ok(NodeProbeSample { boot_id: boot_id.to_owned(), online_cpus: cpus.parse().unwrap_or(0), load: load.parse().unwrap_or(f64::NAN) })
     }
 
-    /// Every live job (gen3 `work_waiting`: ACCEPTED, DISPATCHED, RUNNING, UNKNOWN, CANCEL_REQUESTED) with the node it
-    /// holds and the nodes of this executor it could use.
     fn work_census(&self) -> Result<Vec<WorkCensusJob>, PowerUnsafe> {
         let guard = lock_unsafe(&self.owner.store)?;
         let snap = guard.snapshot();
@@ -211,7 +205,6 @@ impl LifecycleHost for PowerHost<'_> {
     }
 }
 
-/// The planned power verbs (gen3 `node.sleep`, `node.down`, `node.up`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PowerVerb {
     Sleep,
@@ -230,15 +223,13 @@ pub struct NodePower {
 }
 
 impl NodePower {
-    /// The owner for `config`, or None when no executor names a power binding (nothing to sleep or wake). gen3's demand
-    /// dir is `<state root>/demand` (fabd/executors.py NodeRunner).
+    /// The owner for `config`, or None when no executor names a power binding (nothing to sleep or wake).
     pub fn from_config(config: &FabConfig, store: Store, engine: &Arc<JobEngine>, transport: Arc<dyn PowerTransport + Send + Sync>) -> Option<Self> {
         let bindings: Vec<(String, PowerBinding)> = config.extra.get("executors").and_then(Value::as_object)?
             .iter()
             .filter_map(|(id, ex)| match serde_json::from_value::<PowerBinding>(ex.get("power")?.clone()) {
                 Ok(b) => Some((id.clone(), b)),
                 Err(e) => {
-                    // gen3 Power.bound refuses every transition on such a table; say so once, at start.
                     eprintln!("fabd: executors.{id}.power is not a power binding ({e}): its nodes never sleep or wake");
                     None
                 }
@@ -272,9 +263,6 @@ impl NodePower {
             || self.engine.upgrade().is_some_and(|e| e.is_quarantined(&node.host))
     }
 
-    /// One autosleep round (gen3 `autosleep_round`) over each bound executor. A node it turned OFF is marked dark and
-    /// quarantined, so no placement reaches it before it is woken; a node this fabd put to sleep that a probe has since
-    /// found up (woken by hand) is placeable again. -> the lines to report.
     pub fn power_round(&self, epoch: i64) -> Vec<String> {
         let (mut reports, mut slept) = (Vec::new(), Vec::new());
         for (executor, binding) in &self.bindings {
@@ -318,9 +306,6 @@ impl NodePower {
         reports
     }
 
-    /// One autowake judgment (gen3 `_want_awake` for each queued job no awake node took, and `check_wants` for each
-    /// live `fab want`) -> the nodes to wake now. A want naming a node judges that node alone; any other judges every
-    /// node, and only while no awake node has its cores free.
     pub fn wake_round(&self, epoch: i64) -> Vec<String> {
         let Ok(snap) = self.store.lock().map(|g| g.snapshot().clone()) else { return Vec::new() };
         let now = epoch_ms(epoch);
@@ -375,8 +360,6 @@ impl NodePower {
         wake
     }
 
-    /// Wake `node` and wait for it (gen3 `NodeRunner.wake`): Ok once ssh reads its boot id, when it is marked awake
-    /// (`mark_awake`); Err says why not (the caller reports it, and the next wake waits `node.autowake_retry_s`).
     pub fn run_wake(&self, node: &str, sleep: &mut dyn FnMut(Duration) -> bool) -> Result<(), String> {
         let binding = self.bindings.iter().map(|(_, b)| b).find(|b| b.nodes.iter().any(|n| n == node));
         wake_node(binding, node, &self.policy, self.transport.as_ref(), sleep, &mut |line| eprintln!("fabd: autowake: {line}"))?;
@@ -384,8 +367,6 @@ impl NodePower {
         Ok(())
     }
 
-    /// The executor named, else the one whose `power.nodes` lists `node`, else the first (gen3 takes the default
-    /// executor, whose `Power.bound` then says the node is not covered).
     fn binding_for(&self, executor: Option<&str>, node: &str) -> Option<(&str, &PowerBinding)> {
         match executor {
             Some(id) => self.bindings.iter().find(|(e, _)| e == id),
@@ -393,10 +374,6 @@ impl NodePower {
         }.map(|(e, b)| (e.as_str(), b))
     }
 
-    /// `fab sleep`, `fab down` and `fab up` (gen3 `NodePowerOps._power` and `op_node_up`) for `caller`, whom the server
-    /// already authorized for `node.power`: node_lifecycle's transition over the same holds, census, providers and
-    /// `power.operator` binding as the round. A node turned OFF is marked dark as autosleep marks it; a verified `up`
-    /// marks it awake. Dispatch is rung either way, since a refused sleep released the hold it took.
     pub fn operate(&self, caller: &str, executor: Option<&str>, node: &str, verb: PowerVerb) -> Result<Value, FabError> {
         let (executor, binding) = self.binding_for(executor, node).ok_or_else(|| power_unsafe("executor has no node power owner"))?;
         let host = PowerHost { owner: self, executor, binding, caller: Some(caller) };
@@ -420,11 +397,6 @@ impl NodePower {
         Ok(json!({ "ok": true, "node": node, "state": out.state, "held": out.held }))
     }
 
-    /// `fab wake` (gen3 `op_node_wake` over `NodeRunner.wake`): the executor's `power.wake`, then the wait for ssh, on the
-    /// caller's connection. A node with no wake to send is NOT_FOUND (gen3 `Unplaceable`); one sent a wake that never
-    /// answered is `up: false`, with why in `said`. A node autowake is already waking is not sent a second wake: this
-    /// call waits for it with the autowake. Holds are not asked: gen3's wake is the operator's own act, and a held node
-    /// it wakes still takes no work until its hold ends (a `node-power:` hold only through `fab up`).
     pub fn wake_now(&self, executor: Option<&str>, node: &str) -> Result<Value, FabError> {
         let binding = self.binding_for(executor, node).map(|(_, b)| b);
         wake_argv(binding, node).map_err(FabError::not_found)?;
@@ -461,9 +433,6 @@ impl NodePower {
         if let Ok(mut awake) = self.awake.lock() { awake.entry(node.to_owned()).or_default().asleep_since = Some(epoch); }
     }
 
-    /// A node ssh has just answered for (a wake) or `fab up` verified (gen3 `probe_note(node, True)`): no longer
-    /// quarantined, its probe facts read up, a `sleeping` status back to `online`, no longer remembered asleep, and
-    /// placement rung.
     fn mark_awake(&self, node: &str, binding: Option<&PowerBinding>) {
         if let Some(binding) = binding {
             binding.record_sleep(self.transport.as_ref(), self.policy.ssh_timeout_s, "seen", node);

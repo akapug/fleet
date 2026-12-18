@@ -44,7 +44,6 @@ func newest(got map[string]any) string {
 	return newer[0]["sha"].(string)
 }
 
-// One project, 11-26 (row f22a3d740f1a): a review of tip A while lane/x holds A..B names B; a review of B, the newest, names none.
 func TestATipItsLaneMovedPastNamesTheNewerCommit(t *testing.T) {
 	tree, _, a, b := staleRepo(t)
 	got := chatStaleIn(tree, a)
@@ -59,8 +58,8 @@ func TestATipItsLaneMovedPastNamesTheNewerCommit(t *testing.T) {
 	}
 }
 
-// The 11-26 shape exactly: both landed on the trunk. A reads landed and stale on its task, B landed and current, and a later commit
-// of another task, or a merge that carries the tip in, is never counted.
+// A reads landed and stale on its task, B landed and current, and a later commit of another task, or a merge that
+// carries the tip in, is never counted.
 func TestALandedTipStillNamesItsTasksLaterCommit(t *testing.T) {
 	tree, git, a, b := staleRepo(t)
 	git("merge", "-q", "--no-ff", "-m", "batch 1: task/777 the cure (AGREED)", "lane/x")
@@ -109,7 +108,7 @@ func TestOnlyAReviewCallNamesATip(t *testing.T) {
 			t.Errorf("%v: %q, want %q", c.words, got, c.want)
 		}
 	}
-	if got := chatStaleTaskIDs("fix(12953): bind READY\n\nsee task/12900 too"); strings.Join(got, ",") != "12900,12953" {
+	if got := chatStaleTaskIDs("fix(12953): bind READY\n\nsee task/22900 too"); strings.Join(got, ",") != "12953,22900" {
 		t.Errorf("task ids: %v", got)
 	}
 	if got := chatStaleTaskIDs("fix(meld): no number\n\nrow 22c1e916e4e1"); len(got) != 0 {

@@ -1,6 +1,3 @@
-//! `fleet chat ack --break-glass`: ack with `origin/main`'s ack door when the live release's own
-//! ack door is what is broken (gen3 `fleetd/chatread/ackbreakglass.py` + `fleetd/breakglass.py`).
-//!
 //! Only the configured integrator (`seats.integrator_seat`) or an owner (`chat.owner_names`),
 //! proved by an authenticated principal identity, is admitted. Materialization refuses any
 //! `origin/main` commit that does not descend from the live release commit, writes a durable
@@ -244,7 +241,6 @@ fn run_acker(job: &Map<String, Value>) -> (Vec<String>, Vec<String>, i64) {
     let dir = |k: &str| job.get(k).and_then(Value::as_str).filter(|s| !s.is_empty()).map(PathBuf::from);
     let chat_dir = PathBuf::from(job.get("chat_dir").and_then(Value::as_str).unwrap_or(""));
     let global_dir = dir("global_dir").unwrap_or_else(|| chat_dir.parent().unwrap_or(Path::new(".")).to_path_buf());
-    // A job that names no settings root (gen3's shape) reads the estate's, not the front's state root it names as global_dir.
     let settings_root = dir("settings_root").unwrap_or_else(|| fleetd_infra::fs::effective_settings_root(&global_dir).to_path_buf());
     let store = ChatStore::new(&chat_dir, &global_dir).with_settings_root(&settings_root);
     let settings = Settings::new(&settings_root);
@@ -276,7 +272,6 @@ impl BreakGlassHooks for DefaultHooks<'_> {
         read_live_commit(&self.store.fleet_global().join("artifacts").join("fleet"))
     }
 
-    /// gen3 `<fleet global>/.state` (ackbreakglass.py:11).
     fn state_dir(&self) -> PathBuf { self.store.fleet_global().join(".state") }
 
     fn materialize(&self, repo: &Path, live: Option<&str>) -> std::result::Result<Materialized, String> {

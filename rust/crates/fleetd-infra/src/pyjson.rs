@@ -115,10 +115,7 @@ pub fn dumps(value: &PyJson) -> String {
     out
 }
 
-/// `json.dumps(value, separators=(",", ":"), ensure_ascii=False)`: compact,
-/// ordered, and non-ASCII stays literal UTF-8 (control characters below
-/// space are still \uXXXX). Gen3's events journal and receipt payloads spell
-/// their bytes this way.
+/// `json.dumps(value, separators=(",", ":"), ensure_ascii=False)`: compact, ordered, and non-ASCII stays literal UTF-8 (control characters below space are still \uXXXX).
 pub fn dumps_utf8(value: &PyJson) -> String {
     let mut out = String::new();
     dump(value, &mut out, None, 0, false, false);
@@ -216,8 +213,7 @@ pub fn dumps_spaced(value: &PyJson) -> String {
     out
 }
 
-/// `json.dumps(value, ensure_ascii=False)`: Python's default separators, non-ASCII literal UTF-8. Gen3's follow fence
-/// (fleetd/follow.py `_custody_save`) is written this way, and its cursor token hashes these bytes of the sorted doc.
+/// `json.dumps(value, ensure_ascii=False)`: Python's default separators, non-ASCII literal UTF-8.
 pub fn dumps_spaced_utf8(value: &PyJson) -> String {
     let mut out = String::new();
     dump(value, &mut out, None, 0, true, false);
@@ -586,8 +582,6 @@ pub fn dumps_value(value: &serde_json::Value, indent: Option<usize>, sort: bool)
     out
 }
 
-/// `json.dumps(value, ensure_ascii=False, separators=(",", ":"), sort_keys=sort)` over a serde value: the compact UTF-8
-/// spelling gen3's receipt identities hash (fabd/gatereceipt.py `_dump`). Floats print as Python's repr.
 pub fn dumps_value_compact_utf8(value: &serde_json::Value, sort: bool) -> String {
     let mut out = String::new();
     dump_serde(value, None, (",", ":"), false, sort, 0, &mut out);

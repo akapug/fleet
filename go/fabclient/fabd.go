@@ -1,9 +1,3 @@
-// Package fabd is the compiled fabd client transport and the job verbs'
-// shared machinery — a port of fabd/client.py's socket half onto the same
-// wire client/PROTOCOL.md fixes (uint32 BE length + UTF-8 JSON, one
-// connection per call: hello, then one op). fabd's replies are FLAT
-// {"ok":true, ...fields...}, not fleetd's {"ok":true,"data":{...}}.
-//
 // The client carries no policy: exit codes are the contract — the job's own,
 // 94 UNKNOWN (retry with --key), 2 refusal, 130 cancelled, 1 usage.
 package fabclient
@@ -43,22 +37,15 @@ func dialUnix(ctx context.Context, d net.Dialer, sockPath string) (net.Conn, err
 	return d.DialContext(ctx, "unix", fmt.Sprintf("/proc/self/fd/%d/%s", dir.Fd(), filepath.Base(sockPath)))
 }
 
-// ClientName is the hello.client string; PROTO matches fabd/__init__.py.
 const (
 	ClientName  = "fabc/0.1"
 	Proto       = 1
 	ExitUnknown = 94
 	ExitRefused = 2
-	// PlacementQuiet is the hello feature of a fabd that takes a submit's placement.quiet (`--quiet-node`):
-	// fabd/__init__.py PLACEMENT_QUIET. fitted sends the field only to a fabd naming it.
 	PlacementQuiet = "placement-quiet/1"
-	// ExpectSpeeds is the hello feature of a fabd that takes a submit's expect.speeds_milli (FAB_EXPECT_SPEEDS):
-	// fabd/__init__.py EXPECT_SPEEDS. fitted sends the speeds only to a fabd naming it.
 	ExpectSpeeds = "expect-speeds/1"
 )
 
-// callTimeout is fabd/client.py's call() default: 120 s per socket
-// operation, not per call — see deadlineConn.
 const callTimeout = 120 * time.Second
 
 // cutSendRead is client.py's CUT_SEND_READ_S: how long a send fabd cut short waits for the answer fabd wrote before it
@@ -107,6 +94,11 @@ type Unreachable struct {
 	Draining  bool
 	DrainWait time.Duration
 	Closed    bool
+	// SharedEnd marks a channel on a standing shared master that ended before fabd's hello, ssh saying nothing: the
+	// door's sshd refused the session (a master at its MaxSessions, sshd.log "no more sessions") or the master's
+	// connection dropped. It is Unsent too. A read asks again on a connection of its own (onUsableMaster); a write stays
+	// one call and says nothing was sent.
+	SharedEnd bool
 }
 
 func (e *Unreachable) Error() string { return e.Msg }
@@ -303,19 +295,10 @@ func (s sinkTo) drain(conn io.Reader) (bool, error) {
 	return false, err
 }
 
-// codeDraining is a stopping fabd's refusal of a connection that has sent no request (fabd/server.py DRAINING,
-// transport.py DRAINING). Nothing was asked, so every op dials again: through the stop (the refusal's wait_s) and then the
-// next fabd's start, restartWait more. On 11-14 the next fabd answered 0.8 to 17.2 s after each stop. drainRedial is the
-// longest wait between those dials. Vars so tests can shrink them.
 const codeDraining = "DRAINING"
 
 var drainRedial = 2 * time.Second
 
-// restartWait is client.door_restart_wait_s (the door's door_restart_wait_s when it names one): how long a call that was
-// never sent dials again for the next fabd, past a stopping fabd's wait_s or from a closed door; 0 adds no wait. It was
-// gen3's DRAIN_START_S, a literal 20 that armed only on DRAINING: 12-14 19:48Z the door's sshd died with its fabd at a
-// release flip, every address refused the connection for 6 s until the next fabd's sshd listened, and a `fab test` that
-// dialed then never saw DRAINING and was refused outright.
 var restartWait = func(door *Door) time.Duration { return seconds(doorSetting(door, "door_restart_wait_s")) }
 
 // dial is call, and while fabd is stopping or its door is closed, call again: a DRAINING refusal, a closed door (nothing
@@ -337,7 +320,7 @@ func dialContext(ctx context.Context, b *Binding, request Request, parts []Strea
 		timeout = callTimeout
 	}
 	return throughDrain(ctx, b.Gateway, request.Op, func() (map[string]any, error) {
-		return routeCall(b, func(one *Binding) (map[string]any, error) {
+		return routeCall(b, request.Op, func(one *Binding) (map[string]any, error) {
 			c, err := openCall(ctx, one, request.Op, timeout)
 			if err != nil {
 				return nil, err
@@ -417,11 +400,10 @@ func draining(op string, refused *Refused) *Unreachable {
 	return &Unreachable{Msg: fmt.Sprintf("%s: %s", op, detail), Unsent: true, Draining: true, DrainWait: time.Duration(wait) * time.Second}
 }
 
-// ResendSafe holds the ops whose second arrival leaves what the first would have (client/PROTOCOL.md, "A call cut after
-// its request"), as transport.py RESEND_SAFE: job.artifacts reads, source.put stores a bundle's objects under their own ids,
-// and node.gc removes what its policy names garbage when it runs. A call of one that gets no answer is sent again on
-// retryDelays; any other op's no answer stays UNKNOWN, sent once. 11-14: every restart of the door's fabd (7 that night,
-// the next fabd answering 0.8 to 17.2 s after the stop) cut `fab gc`, `fab land`'s source.put and artifact deliveries.
+// ResendSafe holds the ops whose second arrival leaves what the first would have (client/PROTOCOL.md, "A call cut
+// after its request"), as transport.py RESEND_SAFE: job.artifacts reads, source.put stores a bundle's objects
+// under their own ids, and node.gc removes what its policy names garbage when it runs. A call of one that gets no
+// answer is sent again on retryDelays; any other op's no answer stays UNKNOWN, sent once.
 var ResendSafe = map[string]bool{"job.artifacts": true, "source.put": true, "node.gc": true}
 
 // resending is one call, and for a ResendSafe op that got no answer, the same call again after each of retryDelays.
@@ -455,20 +437,38 @@ func (e *silentMaster) Error() string {
 
 // routeCall shares host selection and stale-master recovery between ordinary
 // calls and wait-stream negotiation. Only a missed hello can drop a master.
-func routeCall[T any](b *Binding, once func(*Binding) (T, error)) (T, error) {
+func routeCall[T any](b *Binding, op string, once func(*Binding) (T, error)) (T, error) {
 	if b.Gateway != nil && len(b.Gateway.Hosts) > 1 {
 		return callHosts(b, func(one *Binding) (T, error) {
-			return onUsableMaster(one, once)
+			return onUsableMaster(one, op, once)
 		})
 	}
-	return onUsableMaster(b, once)
+	return onUsableMaster(b, op, once)
 }
 
-func onUsableMaster[T any](b *Binding, once func(*Binding) (T, error)) (T, error) {
+// SafeReads are the ops that change nothing at fabd, so asking again is always safe: a read whose channel on a
+// shared master ended before fabd's hello (SharedEnd) asks again at once on a connection of its own. Writes stay
+// one call.
+var SafeReads = map[string]bool{
+	"job.get": true, "job.list": true, "job.wait": true, waitMuxOp: true, "job.log": true, "job.top": true,
+	"capacity.read": true, "status.read": true, "node.list": true, "node.holds": true, "project.list": true, "whoami": true,
+}
+
+func onUsableMaster[T any](b *Binding, op string, once func(*Binding) (T, error)) (T, error) {
 	reply, err := once(b)
 	var silent *silentMaster
 	if !errors.As(err, &silent) {
-		return reply, err
+		var un *Unreachable
+		if !errors.As(err, &un) || !un.SharedEnd || !SafeReads[op] {
+			return reply, err
+		}
+		// The master still carries its other channels: leave it standing and read on a connection of this call's own.
+		errLine("%s; %s is a read, so it asks again on a connection of its own", un.Msg, op)
+		door := *b.Gateway
+		door.NoMux = true
+		fresh := *b
+		fresh.Gateway = &door
+		return once(&fresh)
 	}
 	dropMaster(silent.path)
 	door := *b.Gateway
@@ -564,6 +564,9 @@ func openCall(ctx context.Context, b *Binding, op string, timeout time.Duration)
 		var un *Unreachable
 		if errors.As(failed, &un) && gw.doorClosed(un.Msg) {
 			un.Closed = true
+		} else if un != nil && answerIn > 0 {
+			un.SharedEnd = true
+			un.Msg += "; it ended before fabd's hello, so nothing was sent (a door sshd at MaxSessions refuses a shared connection's new channel so)"
 		}
 		return failed
 	}
@@ -653,10 +656,6 @@ func (c *callConn) exchange(ctx context.Context, b *Binding, request Request, pa
 	return reply, nil
 }
 
-// streamCut: a raw stream read to its EOF is whole only when the channel ended clean. The door's bridge exits 0 when fabd
-// closes after the last byte; a dropped connection ends ssh 255 (75 from the bridge) at an EOF that looks the same, and the
-// truncated stream then failed later as "unexpected end of data" naming no layer (11-14, task/12200). nil when ssh exited
-// 0 or still runs.
 func streamCut(gw *gateway, op string) error {
 	if gw == nil || !gw.waitExit(2*time.Second) || gw.exitCode() == 0 {
 		return nil
@@ -702,10 +701,9 @@ func streamRaw(conn net.Conn, path string, offset, length int64) error {
 var fullSleep = time.Sleep
 
 // CallRetrying is client.py's call_retrying: it retries on no-answer, and on fabd refusing the connection as full
-// (connectionsFull), which comes before dispatch, so nothing was admitted; the request, key included, never changes, so
-// a retry admits it once. The full retries back off from client.submit_full_backoff_s, doubling,
-// client.submit_full_attempts times; past them the refusal stands. 12-02 02:46Z: keeper parts exited 2 at the
-// per-principal connection cap and 246 modules read refused to place.
+// (connectionsFull), which comes before dispatch, so nothing was admitted; the request, key included, never
+// changes, so a retry admits it once. The full retries back off from client.submit_full_backoff_s, doubling,
+// client.submit_full_attempts times; past them the refusal stands.
 func CallRetrying(b *Binding, request Request, sayKey string) (map[string]any, error) {
 	attempts, backoff := doorSetting(b.Gateway, "submit_full_attempts"), doorSetting(b.Gateway, "submit_full_backoff_s")
 	for tried := int64(0); ; tried++ {
@@ -807,11 +805,9 @@ func SetReconnectDraw(draw func(window time.Duration) time.Duration) (restore fu
 }
 
 // reconnectDelay is how long a follow whose read got no answer waits before it reads again, misses reads into the
-// outage. A hub-side drop cuts every follower at once: 12-05 13:27:41 PT a fabd restart, and by 13:29 the hub saw about
-// 200 ssh/sshd births and 69 door bridges in 5 s (hub load 73), every node dialing back on the same 0.5 s step of
-// retryDelays. So the wait is drawn over the whole of a window (full jitter): client.follow_reconnect_window_ms for the
-// first, doubled for each later miss up to client.follow_reconnect_cap_ms. A lead follow (p0 or land work) draws its first
-// over client.follow_reconnect_lead_ms instead, the first slice, and doubles from there.
+// outage. So the wait is drawn over the whole of a window (full jitter): client.follow_reconnect_window_ms for the
+// first, doubled for each later miss up to client.follow_reconnect_cap_ms. A lead follow (p0 or land work) draws
+// its first over client.follow_reconnect_lead_ms instead, the first slice, and doubles from there.
 func reconnectDelay(door *Door, lead bool, misses int) time.Duration {
 	window := doorSetting(door, "follow_reconnect_window_ms")
 	if lead {
@@ -845,7 +841,10 @@ func followAnswered(ctx context.Context, b *Binding, lead bool, request Request,
 		}
 		var answer waitMuxAnswer
 		if errors.As(err, &answer) {
-			return nil, answer.Refused // a stream's refusal is fabd's answer, never a no-answer to dial through
+			if connectionsFull(answer.Refused) == nil {
+				return nil, answer.Refused // a stream's refusal is fabd's answer, never a no-answer to dial through
+			}
+			err = answer.Refused // fabd full at the opener or a member wait: admitted nothing, so no answer, as below
 		}
 		var un *Unreachable
 		if full := connectionsFull(err); full != nil {
@@ -971,11 +970,6 @@ func Truthy(v any) bool {
 	return true
 }
 
-// fitted is request as the fabd that answered ack (this connection's hello) can take it, as fabd/transport.py fitted: a
-// submit's placement.quiet only when that fabd names PlacementQuiet among its features, and its expect.speeds_milli only
-// when it names ExpectSpeeds. An older fabd refuses an unknown placement or expect field, so the job goes without it and
-// places (and is judged for an overrun move) as any job does there. The caller's request and its maps are never changed:
-// a reconnect to a newer fabd sends the field.
 func fitted(request Request, ack map[string]any) Request {
 	named := map[string]bool{}
 	if features, ok := ack["features"].([]any); ok {

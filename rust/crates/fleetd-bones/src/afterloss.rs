@@ -1,22 +1,5 @@
-//! The after-only loss alarm on duty 5's clock: gen3 fleetd/bones/afterloss.py (8262f656f1, 164 lines), moved here. A hook
-//! call this front answered whose after-work (the turn's end edge, the in-flight tools, the call edge) never reached the hook
-//! record pages a named seat, once an episode, and one [FYI] when the losses stop.
-//!
 //!   tick `after-only-loss`  every `bones.afteronly.sample_s`: what each loss counter of this front's own `hook.stats` added since the
-//!                          last pass of the same process, folded into the episode kept in `<fleet global>/.state/after-only-loss.json`.
-//!
-//! THE CLASS (gen3 11-27, meld-1795760379 H1): before the alarm nothing read the loss counts, so a lost Stop left its seat
-//! BUSY, then UNKNOWN, until its next turn, with no word to anyone.
-//!
-//! WHAT IS A LOSS HERE (divergence `afteronly-loss-reads-the-one-front`). gen3 had two fronts: fleetd-rs answered natively and
-//! handed the after-work to the Python front over `hook.after`, so gen3 read fleetd-rs's `hook.share` after_only counters on
-//! run/fleetd-native.sock and the Python front's `Host.counts`. gen5 is one front that answers and settles its own calls (duty
-//! 6, fleetd-hooks duty.rs), so there is no native socket and no relay; the class's counters are this front's own:
-//! `settle_evicted` (an answered call dropped unsettled past its bound), `after_failed` (a settlement whose after-work failed),
-//! and `after_only_invalid` / `after_only_failed` (a `hook.after` hand-back that did not parse or did not settle). The page
-//! names those counters and the record, never a native socket. The episode, the once-an-episode page, the clear after
-//! `bones.afteronly.clear_after_s` and the same-process rule are gen3's: counters count from this process's start, so a pass
-//! judges what moved since the last pass of the same pid, and a restart's counts are all new.
+//!   last pass of the same process, folded into the episode kept in `<fleet global>/.state/after-only-loss.json`.
 
 use crate::clock::{Body, Ctx, Mount, Outcome};
 use crate::settings::{file_values, value};
@@ -55,7 +38,6 @@ pub struct AfterLossEpisode {
     pub paged: bool,
 }
 
-/// What each counter added since `before`: everything when the run is not the same one, or a counter went back (gen3 `moved`).
 pub fn moved(now_counts: &BTreeMap<String, u64>, before: Option<&BTreeMap<String, u64>>, same_run: bool) -> BTreeMap<String, u64> {
     now_counts
         .iter()
@@ -70,7 +52,6 @@ fn words(lost: &BTreeMap<String, u64>) -> String {
     lost.iter().filter(|(_, n)| **n > 0).map(|(k, n)| format!("{k} {n}")).collect::<Vec<_>>().join(", ")
 }
 
-/// The page (gen3 `page_text`, its native socket gone: divergence `afteronly-loss-reads-the-one-front`).
 pub fn page_text(seat: &str, lost: &BTreeMap<String, u64>) -> String {
     format!(
         "[ACT] @{seat} hook after-work LOST: {} answered hook call(s) never reached the hook record ({}). Each is a turn edge, \
@@ -82,7 +63,6 @@ pub fn page_text(seat: &str, lost: &BTreeMap<String, u64>) -> String {
     )
 }
 
-/// The all-clear (gen3 `clear_text`, without its "native").
 pub fn clear_text(seat: &str, episode: &AfterLossEpisode, now: f64) -> String {
     format!(
         "[FYI] @{seat} hook after-work losses stopped: {} lost over {} min ({}), none since {} min ago.",
@@ -93,7 +73,6 @@ pub fn clear_text(seat: &str, episode: &AfterLossEpisode, now: f64) -> String {
     )
 }
 
-/// The alarm's settings, read live at each pass (gen3 `pk.setting_or` with the catalog's defaults).
 #[derive(Clone, Debug)]
 pub struct AfterLossSettings {
     pub enabled: bool,
@@ -123,8 +102,6 @@ pub fn lost_counts(stats: &Value) -> BTreeMap<String, u64> {
     LOST.iter().map(|w| ((*w).to_owned(), stats.get(*w).and_then(Value::as_u64).unwrap_or(0))).collect()
 }
 
-/// The alarm's state: the memo as it read (gen3 `_load`: a memo that does not read is {}), so a key this port does not
-/// write (gen3's `native` reading) is kept as it was.
 pub struct AfterLoss {
     pub state_dir: PathBuf,
     pub pid: u32,
@@ -141,8 +118,6 @@ impl AfterLoss {
         AfterLoss { state_dir: state_dir.to_path_buf(), pid, memo }
     }
 
-    /// One pass (gen3 `fire`): `deliver(seat, text, key)` answers whether the row is written. The episode is kept as
-    /// the object it read, its numbers as written.
     pub fn step(&mut self, counts: BTreeMap<String, u64>, now: f64, s: &AfterLossSettings, deliver: &mut dyn FnMut(Option<&str>, &str, &str) -> bool) {
         if !s.enabled {
             return;
@@ -154,7 +129,6 @@ impl AfterLoss {
         let lost: BTreeMap<String, u64> = moved(&counts, before.as_ref(), same).into_iter().filter(|(_, n)| *n > 0).collect();
         self.memo.insert("front".into(), json!({"counts": counts, "pid": self.pid, "at": now}));
         let mut episode: Option<Map<String, Value>> = self.memo.get("episode").and_then(Value::as_object).cloned();
-        // gen3 writes the episode key only when an episode opens, grows or clears; a quiet pass leaves the memo's as it read.
         let mut touched = false;
         if !lost.is_empty() {
             touched = true;
@@ -195,7 +169,6 @@ impl AfterLoss {
             self.memo.insert("episode".into(), episode.map_or(Value::Null, Value::Object));
         }
         self.memo.insert("at".into(), json!(now));
-        // gen3 `_save`: a memo that does not write is the next pass's to write; the alarm itself never stops on it.
         let _ = std::fs::create_dir_all(&self.state_dir).map_err(|e| e.to_string()).and_then(|()| {
             replace_atomic(&self.state_dir.join(MEMO), dumps_value(&Value::Object(self.memo.clone()), None, true).as_bytes(), ReplaceOptions { mode: 0o644 })
                 .map_err(|e| e.to_string())
@@ -203,7 +176,6 @@ impl AfterLoss {
     }
 }
 
-/// An episode object read as the texts read it: `last_at` falls back to `since` (gen3 `episode.get("last_at", episode["since"])`).
 fn view(ep: &Map<String, Value>) -> AfterLossEpisode {
     let num = |k: &str| ep.get(k).filter(|v| v.is_number()).and_then(Value::as_f64);
     let since = num("since").unwrap_or_default();
@@ -236,15 +208,12 @@ impl Body for Tick {
         let now = ctx.now.duration_since(UNIX_EPOCH).map_or(0.0, |d| d.as_secs_f64());
         let before = self.alarm.memo.get("episode").cloned();
         let tell = Arc::clone(&self.tell);
-        // gen3 kernel.deliver: no seat is no delivery ("no seat or no delivery bound"), so the page waits for one.
         let mut deliver = |seat: Option<&str>, text: &str, key: &str| seat.is_some_and(|seat| tell(seat, text, key).is_ok());
         self.alarm.step(lost_counts(&(self.stats)()), now, &s, &mut deliver);
         if self.alarm.memo.get("episode").cloned() == before { Outcome::Unchanged } else { Outcome::Changed }
     }
 }
 
-/// Mount the tick over this front's `hook.stats` (`stats`), paging through duty 5's DM lane (`tell`); first due at
-/// `bones.afteronly.sample_s` (gen3 `mount`).
 pub fn mount(bones: &Bones, stats: Stats, tell: Tell) -> Result<(), String> {
     let root = bones.state_root().to_path_buf();
     let s = AfterLossSettings::read(&file_values(&root))?;

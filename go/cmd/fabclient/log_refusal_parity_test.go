@@ -12,11 +12,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/akapug/fleet-gen5/go/fabclient"
+	"github.com/akapug/fleet/go/fabclient"
 )
 
-// GAP-4 tooth: exitForErr formats *fabclient.Refused with the gen3 "fab: REFUSED <CODE>: <detail>"
-// prefix and returns ExitRefused (2).
 func TestGap4ExitForErrFormatsRefusedPrefix(t *testing.T) {
 	rootDir := filepath.Join(t.TempDir(), "client-root")
 	startFakeServer(t, rootDir, "demo", "repo", func(_ net.Conn, req map[string]any) (map[string]any, bool) {
@@ -50,10 +48,6 @@ func TestGap4ExitForErrFormatsRefusedPrefix(t *testing.T) {
 	}
 }
 
-// GAP-4 tooth: cmdTest emits "fab: key <key>" before submit and formats Refused/Unreachable
-// errors with gen3 cmd/fabc parity ("fab: REFUSED <CODE>: <detail> (key <key>)" and
-// "fab: no answer from fabd: ...; outcome UNKNOWN, retry with --key <key>") so staging/follow.go's
-// submittedNothing, heldRefusal, and Resolve(PAYLOAD_CONFLICT) classify every outcome accurately.
 func TestGap4CmdTestEmitsKeyAndGen3RefusalUnknownLines(t *testing.T) {
 	t.Setenv("FAB_HOME", t.TempDir())
 	restore := fabclient.SetRetryDelays([]time.Duration{time.Millisecond})
@@ -93,7 +87,7 @@ func TestGap4CmdTestEmitsKeyAndGen3RefusalUnknownLines(t *testing.T) {
 		}
 	})
 
-	const reqKey = "gen5-hold-request-0123456789abcdef0123456789abcdef"
+	const reqKey = "current-hold-request-0123456789abcdef0123456789abcdef"
 
 	// 1. Refused submit prints "fab: key <key>" before "fab: REFUSED <CODE>: <detail> (key <key>)" and exits 2.
 	code, _, stderr := captureRun([]string{

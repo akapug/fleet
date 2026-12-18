@@ -1,10 +1,3 @@
-// Owner 12-08 9:35am PT P0 (the lead seat's row 244f98b8 #3): hub-load attribution stop-guard rule.
-//
-// Gen5-only (rules/gen5-only.txt). When a guarded lead or hubkeeper's final text (Stop) or chat post
-// (PreToolUse:Bash|Monitor) explains hub load (matched against `hub_load_guard.words`, default: `load`, `pinned`,
-// `cores busy`, `typing slow`) and carries no `busy`/`visible`/`unattributed`/`births` figures read this turn,
-// the stop is refused once (or the chat post is refused) naming `hub_load_guard.command`, the one command that
-// prints them. Report-only is not an option; disabling is a boolean toggle on `hub_load_guard.enabled`.
 import type { Effect, Facts, Host, Json, RungDescriptor, ShellCommand, Verdict } from "../host.d.ts";
 
 export const descriptor: RungDescriptor = {
@@ -50,9 +43,8 @@ const VALUE_FLAGS: readonly string[] = [
   "--from", "--limit", "--after", "--id", "--format", "--file", "-f",
 ];
 
-// Quantitative figure matchers for the four required reaper axes.
-// Tight enough that prose naming the labels without numbers (e.g. "no busy/visible/unattributed/births at 17:20Z")
-// never satisfies a figure, while matching all real ledger/reaper/digest phrasings.
+// Quantitative figure matchers for the four required reaper axes. Tight enough that prose naming the labels
+// without numbers never satisfies a figure, while matching all real ledger/reaper/digest phrasings.
 const FIG_BUSY = /(?:\bbusy\s*(?:[:=]\s*)?\d|\b\d+(?:\.\d+)?(?:\s*(?:\/|of)\s*\d+)?\s+cores\s+busy\b)/i;
 const FIG_VISIBLE = /\bvisible(?:\s+(?:processes|procs))?\s*(?:[:=]\s*)?\d/i;
 const FIG_UNATTRIBUTED = /\bunattributed(?:\s*\(?short[- ]lived\)?)?\s*(?:[:=]\s*)?\d/i;

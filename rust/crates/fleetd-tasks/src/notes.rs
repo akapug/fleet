@@ -1,13 +1,3 @@
-//! `fleet note` (gen3 fleetd/notes.py, served on `cli.run`: client/cmd/fleet/route.go:380 `serveHistorical("note")`, the words
-//! router hands it here by its ledger row, ledger/duty8.jsonl `invocation:routes:fleet note`). The fleet's durable notes TO THE OWNER,
-//! over one file (gen3 `<fleet global>/fleet-notes.json`, `note.file` beneath the state root), taken and given under the sibling lock
-//! every writer of it shares (`<file>.lock`, gen3 fleetd/ledgerfile.py), and a receipt per write on fab's events journal
-//! (`note.receipts_file`; unbound, the receipt is skipped, which is gen3's own no-fab-home arm). A note past the freshness window is
-//! STALE, never deleted; `retire` folds it with the older ones and `restore` undoes that; only `rm` removes.
-//!
-//! Text is checked at the one write seam as gen3 checks it (fleetd/notes.py _clean_text): CRLF folded, Unicode NFC (the
-//! base crate's `fleetd_infra::text::normalize_nfc`, the one copy duty 9's chat signing shares), control, format and
-//! separator characters refused.
 
 use crate::argv;
 use crate::clock::{iso, now};
@@ -22,11 +12,8 @@ use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
-/// gen3 GOTO_TABS: the cockpit destinations a pointer may name besides an http(s) URL.
 const GOTO_TABS: [&str; 4] = ["ledger", "chat", "roster", "board"];
 
-/// What `fleet note` answers: stdout lines, stderr notes, the exit code, and the one line of a write with nothing to do (gen3
-/// cli.run `reply_raised` over Unchanged: exit 0 and that line).
 #[derive(Debug, Default)]
 pub struct Answer {
     pub lines: Vec<String>,
@@ -69,7 +56,6 @@ impl Answer {
     }
 }
 
-/// The verb's bounds, each a setting with gen3's code constant as its default (crate::settings).
 pub struct Bounds {
     pub max_keys: usize,
     pub max_text: usize,
@@ -90,7 +76,6 @@ impl Bounds {
     }
 }
 
-/// gen3 _USAGE, word for word, its numbers the settings.
 pub fn usage(b: &Bounds) -> String {
     format!(
         "usage: fleet note set <key> <headline...> [--detail <body...>] [--goto <tab-or-url>]
@@ -108,7 +93,6 @@ pub fn usage(b: &Bounds) -> String {
     )
 }
 
-/// `fleet note ...` over the notes file beneath `root`, as the proved seat `by` (gen3 Notes.__call__).
 pub fn command(root: &Path, st: &Settings, args: &[String], by: Option<&str>) -> Answer {
     let b = Bounds::of(st);
     let notes = Notes {
@@ -120,8 +104,6 @@ pub fn command(root: &Path, st: &Settings, args: &[String], by: Option<&str>) ->
     };
     let verb = args.first().map(String::as_str).unwrap_or("");
     if verb.is_empty() || verb == "help" || argv::asks_help(args) {
-        // A help word anywhere asks for usage, so `fleet note set --help` never writes a note keyed --help; usage goes on
-        // stdout even at exit 2 (gen3).
         let text = usage(&b);
         let mut out = Answer::out(
             text.trim_end_matches('\n')
@@ -132,7 +114,6 @@ pub fn command(root: &Path, st: &Settings, args: &[String], by: Option<&str>) ->
         out.rc = if verb.is_empty() { 2 } else { 0 };
         return out;
     }
-    // A proved key that names no seat writes as gen3's fallback name.
     let actor = by.filter(|n| !n.is_empty()).unwrap_or("agent");
     match verb {
         "list" => notes.list(args.iter().any(|a| a == "--json")),
@@ -140,7 +121,6 @@ pub fn command(root: &Path, st: &Settings, args: &[String], by: Option<&str>) ->
         "retire" | "restore" => notes.retire(verb, &args[1..]),
         "rm" => notes.rm(&args[1..], actor),
         _ => {
-            // The unknown verb is argv going straight to a terminal: echoed as printable ASCII (gen3).
             let safe = unicode_escape(&verb.chars().take(40).collect::<String>());
             Answer::refuse(
                 2,
@@ -156,7 +136,6 @@ pub fn command(root: &Path, st: &Settings, args: &[String], by: Option<&str>) ->
     }
 }
 
-/// Whether a `cli.run` call's words write the notes (gen3 ops.py WRITES: note set|retire|restore|rm, not a help or a dry run).
 pub fn writes(words: &[String]) -> bool {
     words.first().is_some_and(|w| w == "note")
         && words
@@ -173,7 +152,6 @@ struct Notes<'a> {
     b: &'a Bounds,
 }
 
-/// One note as the readers see it (gen3 _project).
 struct Seen {
     key: String,
     text: String,
@@ -195,8 +173,6 @@ impl Seen {
 }
 
 impl Notes<'_> {
-    /// gen3 read: FAIL-OPEN AND TOTAL. A missing, corrupt or non-map file, and every row that is not a note under a
-    /// legitimate key, read as fewer notes.
     fn read(&self) -> Map<String, Value> {
         let doc = fleetd_infra::fs::read_no_follow(&self.path, 16 << 20, false)
             .ok()
@@ -211,8 +187,6 @@ impl Notes<'_> {
             .collect()
     }
 
-    /// gen3 rows: every note, the fresh tier above the stale one, newest first within each, an undatable note first in
-    /// its tier; one clock read for the whole list.
     fn rows(&self) -> Vec<Seen> {
         let at = now();
         let mut out: Vec<Seen> = self
@@ -225,7 +199,6 @@ impl Notes<'_> {
         out
     }
 
-    /// gen3 _project: the owner-facing shape, a legacy prose row given a bounded headline on read, never rewritten.
     fn project(&self, key: String, row: &Value, at: f64) -> Seen {
         let text = launder(row.get("text").and_then(Value::as_str).unwrap_or(""));
         let stored = row.get("headline").and_then(Value::as_str);
@@ -315,7 +288,6 @@ impl Notes<'_> {
             .collect())
     }
 
-    /// gen3 _update: read AND write inside one hold of the sibling lock. A mutate that refuses writes nothing.
     fn update<T>(
         &self,
         mutate: impl FnOnce(&mut Map<String, Value>) -> Result<T, String>,
@@ -334,7 +306,6 @@ impl Notes<'_> {
         Ok(out)
     }
 
-    /// gen3 ledgerfile._lock_fd: the parent made private, the notes path never a link, the lock a private regular file.
     fn lock(&self) -> Option<LockGuard> {
         let parent = self.path.parent()?;
         std::fs::DirBuilder::new()
@@ -442,7 +413,6 @@ impl Notes<'_> {
         out
     }
 
-    /// gen3 set_note's checks, in its order: the key, the text, the stamp, the detail, the pointer, the combined cap.
     fn clean(
         &self,
         key: &str,
@@ -576,8 +546,6 @@ impl Notes<'_> {
         }
     }
 
-    /// gen3 Notes._event over pk.event's tail: one generation of rotation, one append, FAIL-OPEN (a receipt is never
-    /// the truth, and its trouble never fails the write it describes).
     fn receipt(&self, verb: &str, target: &str, summary: &str, actor: &str) {
         let Some(path) = &self.receipts else {
             return;
@@ -613,7 +581,6 @@ impl Notes<'_> {
     }
 }
 
-/// gen3 _set_args: the words before the first flag are the headline; --detail joins prose, --goto is one destination.
 fn set_args(rest: &[String]) -> Result<(String, String, Option<String>, Option<String>), String> {
     if rest.len() < 2 {
         return Err("set needs a key and headline".into());
@@ -665,7 +632,6 @@ fn set_args(rest: &[String]) -> Result<(String, String, Option<String>, Option<S
     Ok((rest[0].clone(), headline, detail, goto))
 }
 
-/// gen3 _KEY_RE: `[A-Za-z0-9._-]`, one to the cap.
 fn key_ok(key: &str, max: usize) -> bool {
     (1..=max).contains(&key.len())
         && key
@@ -673,7 +639,6 @@ fn key_ok(key: &str, max: usize) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
 }
 
-/// gen3 _clean_key: the key stripped and judged; the refusal quotes what it was handed as printable ASCII.
 fn clean_key(raw: &str, max: usize) -> Result<String, String> {
     let key = py_strip(raw);
     if key_ok(key, max) {
@@ -685,16 +650,11 @@ fn clean_key(raw: &str, max: usize) -> Result<String, String> {
     ))
 }
 
-/// gen3 _clean_text: CRLF folded to LF, NFC, stripped, and any control, format or separator character but newline and tab
-/// refused; then the cap.
 fn clean_text(text: &str, max: usize) -> Result<String, String> {
     if py_strip(text).is_empty() {
         return Err("note text must be a non-empty string".into());
     }
     let folded = text.replace("\r\n", "\n").replace('\r', "\n");
-    // notes.py:52-58: `unicodedata.normalize("NFC", ...)`, then `.strip()`. The folding is the base crate's
-    // (`fleetd_infra::text::normalize_nfc`, UAX #15 over the Unicode 16 tables), so an NFD spelling is stored
-    // precomposed exactly as gen3 stores it, never refused for the spelling it arrived in.
     let text = py_strip(&fleetd_infra::text::normalize_nfc(&folded)).to_owned();
     if let Some(c) = text
         .chars()
@@ -714,7 +674,6 @@ fn clean_text(text: &str, max: usize) -> Result<String, String> {
     Ok(text)
 }
 
-/// gen3 _clean_goto: one cockpit destination or an absolute http(s) URL; a `javascript:` href is refused however escaped.
 fn clean_goto(raw: &str) -> Result<String, String> {
     let refuse = || {
         format!(
@@ -748,7 +707,6 @@ fn clean_goto(raw: &str) -> Result<String, String> {
     Ok(value.to_owned())
 }
 
-/// The headline a row renders (gen3 _headline_warning's `rendered` is over the text the row was set with).
 fn headline_of(row: &Map<String, Value>) -> String {
     row.get("text")
         .and_then(Value::as_str)
@@ -756,7 +714,6 @@ fn headline_of(row: &Map<String, Value>) -> String {
         .to_owned()
 }
 
-/// gen3 `" ".join(text.splitlines()).strip()`.
 fn one_line(text: &str) -> String {
     let mut lines: Vec<&str> = text.split('\n').collect();
     if text.ends_with('\n') {
@@ -765,14 +722,12 @@ fn one_line(text: &str) -> String {
     py_strip(&lines.join(" ")).to_owned()
 }
 
-/// gen3 _launder: C0/C1 controls, format characters and line/paragraph separators gone; newline and tab kept.
 fn launder(s: &str) -> String {
     s.chars()
         .filter(|c| *c == '\n' || *c == '\t' || !refused(*c))
         .collect()
 }
 
-/// Unicode general categories Cc, Cf, Zl and Zp (gen3 refuses each at the write seam and launders each on read).
 pub(crate) fn refused(c: char) -> bool {
     c.is_control() || matches!(c, '\u{2028}' | '\u{2029}') || format_char(c)
 }
@@ -819,7 +774,6 @@ pub(crate) fn unicode_escape(s: &str) -> String {
     out
 }
 
-/// gen3 pk.cut_marked: the text unchanged when it fits, else its first `keep` characters and a notice naming both sizes.
 fn cut_marked(text: &str, keep: usize) -> String {
     let total = text.chars().count();
     if total <= keep {
@@ -831,7 +785,6 @@ fn cut_marked(text: &str, keep: usize) -> String {
     )
 }
 
-/// gen3 _age: a rough human age off the stamp, or the stamp itself (or ?) when it will not parse.
 fn age_word(ts: &str, at: f64) -> String {
     let Some(wrote) = strict_ts_epoch(ts) else {
         return if ts.is_empty() {
@@ -898,7 +851,7 @@ mod tests {
 
     #[test]
     fn audit18_notes_write_verbs_refuse_corrupt_store_overwrite() {
-        let dir = std::env::temp_dir().join(format!("gen5-audit18-notes-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("current-audit18-notes-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let st = Settings::from_values(&serde_json::Map::new()).unwrap();

@@ -1,7 +1,3 @@
-//! The family adapters (gen3 fleetd/pacefacts.py `codex_accounts`, `kimi_accounts`, `devin_accounts`, `longtail_accounts` and
-//! fleetd/orcaread.py's record reads): each family's acquired facts as family-neutral account records for the kernel, with
-//! the series each member paced from. An adapter whose facts did not read answers no account and why, so its pool reads
-//! UNKNOWN; one whose reader ran and named no account answers `NO_ACCOUNT`, so its family publishes no pool.
 
 use super::kernel::{self, bound_account, evidence_until, history_points, window};
 use super::{bind_plan, measured_key, n, round, text, truthy, Cfg, Facts, Point, NO_ACCOUNT};
@@ -33,7 +29,6 @@ pub(crate) fn plan_actionable(row: &Value, now: f64) -> bool {
         && n(&plan["confidence_until"]).is_none_or(|e| now < e) && (plan["confidence_until"].is_null() || n(&plan["confidence_until"]).is_some())
 }
 
-/// gen3 burnverbs `pool_member`: whether an account's plan class is in `capacity_pool.account_classes`.
 pub(crate) fn pool_member(cfg: &Cfg, row: &Value) -> Option<bool> {
     let effective = &row["effective_plan"];
     match effective["state"].as_str() {
@@ -47,7 +42,6 @@ pub(crate) fn pool_member(cfg: &Cfg, row: &Value) -> Option<bool> {
     if selected && row["plan_proven"] == false { None } else { Some(selected) }
 }
 
-/// gen3 `window_rate`: (pct per hour, why) of one meter over `poolfold.dry_window`.
 pub fn window_rate(cfg: &Cfg, points: &[Point], now: f64) -> (Option<f64>, Option<String>) {
     let got = super::fold::window_pace(points, now, &cfg.dry_window.0, cfg.dry_window.1, cfg.reset_tolerance_s, cfg.reset_drop_pct);
     (n(&got["pct_per_h"]), got["why"].as_str().map(str::to_owned))
@@ -70,8 +64,6 @@ fn codex_epoch(history: Vec<(f64, Value)>, policy: &Value) -> Vec<(f64, Value)> 
     history.into_iter().filter(|(at, row)| row["plan_epoch"] == policy["epoch"] && n(&policy["effective_from"]).is_none_or(|f| *at >= f)).collect()
 }
 
-/// gen3 `codex_accounts`: the runway reading's members, each paced over its plan epoch's budget history, bound to its
-/// budget row and the pane host's live window.
 pub fn codex(cfg: &Cfg, facts: &mut Facts, now: f64) -> Adapted {
     let Some(data) = facts.codex.as_ref() else { return (vec![], Some("Codex watch-pass facts absent".into())) };
     let (reading, rows, orca) = (&data.reading, &data.rows, &data.orca);
@@ -130,6 +122,12 @@ pub fn codex(cfg: &Cfg, facts: &mut Facts, now: f64) -> Adapted {
         let worth: f64 = entries.iter().filter_map(|p| n(&p["value_tokens"])).sum();
         let mut acct = bound_account(&rec, &label, &key, wins, &pool, usable, plan_actionable(&rec, now), None, Value::Object(credits), vec![], weight, selected, end);
         if pane { acct["size_why"] = rec["size_why"].clone(); }
+        // The owner names a promised reset by the account's login (its email); only its one-way digest is carried —
+        // the runway account's login_digest, else the bound row's email digested here — and the pool publishes
+        // member_logins (digest -> key) beside the opaque member key. The raw login never leaves the producer.
+        let login_digest = rec["login_digest"].as_str().filter(|l| !l.is_empty()).map(str::to_owned)
+            .or_else(|| raw["email"].as_str().map(crate::credhomes::login_digest));
+        if let Some(d) = login_digest { acct["login_digest"] = json!(d); }
         acct["credit_pct"] = json!(scale.filter(|_| worth != 0.0).map_or(0.0, |s| worth / s));
         acct["credit_unread"] = json!(unread_credit.contains(&label) || entries.iter().any(|p| n(&p["value_tokens"]).is_none()) || (worth != 0.0 && scale.is_none()));
         acct["balance_unread"] = json!(bonus_unread.contains(&label));
@@ -157,7 +155,6 @@ fn week_of<'a>(rec: &'a Value, label: &str) -> &'a Value {
     if wins.len() == 1 { wins[0] } else { &NULL }
 }
 
-/// gen3 `kimi_accounts`: one account per coding key, paced on its 7d window.
 pub fn kimi(cfg: &Cfg, facts: &mut Facts, now: f64) -> Adapted {
     let Some(snap) = facts.money.clone() else { return (vec![], Some("Kimi watch-pass facts absent".into())) };
     let (points, recs) = (history_points(&facts.money_rows, "7d", KIMI_READER, &MONEY_READ), money_records(&snap, KIMI_READER));
@@ -194,7 +191,6 @@ fn kimi_unread(error: &Value) -> String {
     }
 }
 
-/// gen3 `_devin_free_split`: the reader's own free families and seats, else the legacy `evenpace.devin_free_families`.
 fn devin_free(cfg: &Cfg, rec: &Value, now: f64) -> (Vec<String>, Vec<String>) {
     let strings = |v: &Value| arr(v).iter().filter_map(|s| s.as_str().map(str::to_owned)).collect::<Vec<_>>();
     if rec.get("free_families").is_some() || rec.get("free_seats").is_some() { return (strings(&rec["free_families"]), strings(&rec["free_seats"])); }
@@ -206,9 +202,6 @@ fn devin_free(cfg: &Cfg, rec: &Value, now: f64) -> (Vec<String>, Vec<String>) {
     (strings(&rec["families"]).into_iter().filter(|f| free(f)).collect(), vec![])
 }
 
-/// gen3 `devin_accounts`: each account's paid meters (every `fleetd/meters.json` money row of its paid pool: the week paces
-/// it, the day and any other declared window are constraints in their own units, and a paid meter at 100% with its reset
-/// ahead walls the account until that reset), and its declared-free seats on the free-limit meter in their own pool.
 pub fn devin(cfg: &Cfg, facts: &mut Facts, now: f64) -> Adapted {
     let Some(snap) = facts.money.clone() else { return (vec![], Some("Devin watch-pass facts absent".into())) };
     let (week, free_points) = (history_points(&facts.money_rows, "7d", DEVIN_READER, &MONEY_READ), history_points(&facts.money_rows, DEVIN_FREE, DEVIN_READER, &MONEY_READ));
@@ -295,8 +288,6 @@ pub fn orca_readings(cfg: &Cfg, rec: &Value, now: f64) -> BTreeMap<String, Value
     }).collect()
 }
 
-/// gen3 `longtail_accounts`: one account per bucket group of `provider` (antigravity), every window it reports a meter paced
-/// from successive pane host readings; a group in `evenpace.<family>_shared_groups` is shared, every other a detail pool.
 pub fn longtail(cfg: &Cfg, facts: &mut Facts, now: f64, provider: &str) -> Adapted {
     let Some(rec) = facts.orca.clone() else { return (vec![], Some("pane host usage record absent (the reader has not run)".into())) };
     let reading = &rec["families"][provider];
@@ -341,13 +332,7 @@ pub fn longtail(cfg: &Cfg, facts: &mut Facts, now: f64, provider: &str) -> Adapt
     (out, None)
 }
 
-/// Every agy account but the ambient one (the pane host reads that one) from the agy account meter's record
-/// (crate::agymeter, `autoswitch.agy_accounts`), each as its own pool `<group> pool <account>`, the name the meter's
-/// pools carry (row af9993d1, 12-10: `fleet burn` named only acct1's pool, so acct2's refill went unsaid). Its weekly
-/// window is the record's reading, UNKNOWN naming why when the account did not read or the record is older than
-/// `autoswitch.agy_usage_max_age_s`, never its last number; no history paces it here. Each reading is observed at its own
-/// read time (crate::agymeter `read_at`: Orca's `updatedAt` for an Orca row), so the fold ages an inactive account's old
-/// reading (its wall lifted at a passed reset, or an aged level) instead of taking it as this pass's.
+/// Every agy account but the ambient one (the pane host reads that one) from the agy account meter's record (crate::agymeter, `autoswitch.agy_accounts`), each as its own pool `<group> pool <account>`, the name the meter's pools carry.
 fn agy_accounts(cfg: &Cfg, facts: &Facts, now: f64) -> Vec<Value> {
     let Some(doc) = facts.agy.as_ref() else { return vec![] };
     let (Some(rows), Some(at)) = (doc["accounts"].as_array(), n(&doc["at"])) else { return vec![] };

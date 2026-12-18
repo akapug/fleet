@@ -1,15 +1,3 @@
-//! `fleet land revert SHA --because TEXT [--apply] [--json] [--repo DIR]`: the reverse door of a land, served by the resident
-//! land service (gen3 land/lander.py `revert`, land/revert.py `trunk_ref`, `revert_commit` and `push_revert`, task/11807).
-//!
-//! It undoes one landed commit with a plain revert made on the trunk tip as fetched now, pushes it as a fast-forward of that
-//! tip and writes one `kind: revert` row to the land record naming the original and the revert. Three hard rules, each a
-//! refusal: the commit must be on the trunk; the push is a plain fast-forward of the tip it read, so a trunk that moved under
-//! it is refused, never retried and never forced; and the reason is the row's (`--because`), never a default. A dry run (no
-//! --apply) makes and names the revert commit, pushes nothing and records nothing, as gen3's did.
-//!
-//! The revert holds its destination's station turn from the trunk read to the push, the turn every land of this service
-//! takes, so a revert and a land never race one trunk tip here. After REVERTED, the shared checkout is fast-forwarded when
-//! safe (`lander/shared_ff.rs`), matching gen3 `land/lander.py::revert`.
 
 use super::{
     announce_exit, declared, git, now, pinned_push, project_root, push_url, py_repr, round, station_key,
@@ -20,7 +8,6 @@ use serde_json::{json, Map, Value};
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-/// gen3 scripts/keeper_lag.py NO_UPKEEP: the trunk fetch runs without git's auto-maintenance, so no gc lands in the service.
 const NO_UPKEEP: [&str; 4] = ["-c", "maintenance.auto=false", "-c", "gc.auto=0"];
 
 /// One revert asked of the service.
@@ -31,14 +18,11 @@ pub struct Revert<'a> {
     pub token: &'a str,
     pub because: Option<&'a str>,
     pub apply: bool,
-    /// --json: the row on stdout, as gen3 printed it (json.dumps, sorted keys).
     pub json: bool,
-    /// The proved caller's seat: the push names it to its hook (gen3 FLEET_CHAT_NAME), else none.
     pub seat: Option<&'a str>,
 }
 
 impl Lander {
-    /// One revert (gen3 land/lander.py `revert`): its lines, exit code and record.
     pub fn revert(&self, req: &Revert<'_>) -> Answer {
         let began = Instant::now();
         let mut out = Answer::default();
@@ -77,7 +61,6 @@ impl Lander {
             }
         }
         let outcome = row.get("outcome").and_then(Value::as_str).unwrap_or("").to_owned();
-        // gen3's dry run returned before its record: a revert that pushed nothing and refused nothing writes no row.
         if outcome != "dry-run" {
             row.insert("wall_s".into(), json!(round(began.elapsed().as_secs_f64(), 1)));
             if let Err(e) = self.record(&root, &row) {
@@ -192,8 +175,6 @@ impl Lander {
         }
         let refused = match &destination {
             Some(url) => {
-                // gen3 land/revert.py push_revert: a plain push of the revert commit. Git refuses a non-fast-forward.
-                // No --force and no --force-with-lease (owner rule: a revert is never a force push).
                 let spec = format!("{new}:refs/heads/{branch}");
                 let pushed = pinned_push(where_, url, &spec, &[], req.seat, false, s.push_queue.max(s.push_timeout), s.push_timeout);
                 if let Some(clock) = pushed.expired {
@@ -249,8 +230,6 @@ impl Lander {
 const PY_LINE_BREAKS: [char; 10] =
     ['\n', '\r', '\u{0b}', '\u{0c}', '\u{1c}', '\u{1d}', '\u{1e}', '\u{85}', '\u{2028}', '\u{2029}'];
 
-/// gen3 land/revert.py trunk_ref: the ref a revert is judged and pushed against. The declared trunk's remote-tracking ref,
-/// its local branch when the repository keeps its trunk local (fab.trunkRemote .), else the undeclared repository's own.
 pub(crate) fn trunk_ref(top: &Path, bound: Duration) -> Result<String, String> {
     match declared(top) {
         None => Err("the repository's trunk declaration does not read".into()),
@@ -262,9 +241,6 @@ pub(crate) fn trunk_ref(top: &Path, bound: Duration) -> Result<String, String> {
     }
 }
 
-/// gen3 land/revert.py undeclared_trunk (task/12888): main when it reads, else the remote's own default (origin/HEAD), else
-/// master; the remote-tracking refs with an origin remote, the local branches without one. Nothing reads: main, whose own
-/// read then names the miss.
 fn undeclared_trunk(top: &Path, bound: Duration) -> String {
     let reads = |args: &[&str]| git::py_strip(&git::run(top, args, bound, &[]).out).to_owned();
     let (main, candidates) = if reads(&["remote"]).split_whitespace().any(|r| r == "origin") {
@@ -289,8 +265,6 @@ pub(crate) fn split_ref(reference: &str) -> (Option<&str>, &str) {
     (None, reference.strip_prefix("refs/heads/").unwrap_or(reference))
 }
 
-/// gen3 scripts/keeper_lag.py fetch: the trunk's tracking ref brought up to the remote's branch, so the revert is made on
-/// the remote's tip and never a stale local read.
 pub(crate) fn fetch(root: &Path, remote: &str, branch: &str, reference: &str, bound: Duration) -> Result<(), String> {
     let spec = format!("+refs/heads/{branch}:{reference}");
     let mut args: Vec<&str> = NO_UPKEEP.to_vec();
@@ -303,7 +277,6 @@ pub(crate) fn fetch(root: &Path, remote: &str, branch: &str, reference: &str, bo
     Err(format!("git fetch --quiet: {err}"))
 }
 
-/// gen3 land/lander.py _must: git's answer, stripped, or a refusal at `stage` in git's own words.
 fn must(where_: &Path, stage: &'static str, args: &[&str], s: &super::Settings) -> Result<String, Stop> {
     let ran = git::run(where_, args, s.git_timeout, &[]);
     if !ran.ok() {
@@ -312,7 +285,6 @@ fn must(where_: &Path, stage: &'static str, args: &[&str], s: &super::Settings) 
     Ok(git::py_strip(&ran.out).to_owned())
 }
 
-/// gen3 land/lander.py _revert_resolve: the one commit `token` names in `where_` (a full or short sha, a branch, a lane).
 fn resolve(where_: &Path, token: &str, bound: Duration) -> Result<String, String> {
     let clean = git::py_strip(token);
     if clean.is_empty() {
@@ -330,17 +302,12 @@ fn resolve(where_: &Path, token: &str, bound: Duration) -> Result<String, String
     Ok(out.to_owned())
 }
 
-/// gen3 land/lander.py _subject: the landed commit's subject line, else its short sha.
 fn subject(where_: &Path, sha: &str, bound: Duration) -> String {
     let ran = git::run(where_, &["log", "-1", "--format=%s", sha], bound, &[]);
     let got = git::py_strip(&ran.out);
     if got.is_empty() { short(sha).to_owned() } else { got.to_owned() }
 }
 
-/// gen3 land/revert.py revert_commit: a plain revert of `before..culprit` on `onto`, git's own three-way merge (base the
-/// culprit, ours the tip, theirs its parent's state), committed with the checkout's git identity, else the seat's (lander.rs commit_identity). A conflict refuses naming
-/// its files; a merge or commit git could not make is an infra refusal in git's words. The tree carries its bookkeeping
-/// (revert_books.rs), so the tree audit at the door judges the revert, not the admissions and tests it takes back.
 fn revert_commit(
     where_: &Path,
     before: &str,
@@ -396,7 +363,6 @@ pub(crate) enum MakeRevert {
     Error(String),
 }
 
-/// Keeper wrapper over `revert_commit` preserving conflict vs infra error distinction (gen3 `land/revert.py revert_commit`).
 pub(crate) fn make_revert_checked(
     where_: &Path,
     before: &str,
@@ -414,9 +380,6 @@ pub(crate) fn make_revert_checked(
     }
 }
 
-/// gen3 `land/revert.py` `push_revert`'s remote argv. One array, so the hand revert and the keeper revert cannot grow a
-/// force flag apart from each other.
-/// Outcome of pushing a proven keeper revert through the normal land push door (gen3 `land/revert.py push_revert`).
 #[derive(Debug)]
 pub(crate) enum RevertPush {
     Pushed,
@@ -424,12 +387,7 @@ pub(crate) enum RevertPush {
     Uncertain(String),
 }
 
-/// Push `sha` to `reference` as a plain fast-forward of `old` through the normal land door (`FAB_PUSH_IS_LAND=1`,
-/// `FLEET_CHAT_NAME=<by>`). The remote argv is gen3 `land/revert.py` `push_revert`: `git push <url> <sha>:refs/heads/<branch>`,
-/// with no `--force` and no `--force-with-lease`. Git refuses a non-fast-forward, so a trunk that moved, or a sha that
-/// does not descend from it, stays where it was. A local trunk moves only by `update-ref` from `old`. A timeout or a
-/// failed post-push fetch returns `Uncertain` so the caller retains its journalled intent for observation on replay
-/// rather than assuming no remote change.
+/// Push `sha` to `reference` as a plain fast-forward of `old` through the normal land door (`FAB_PUSH_IS_LAND=1`, `FLEET_CHAT_NAME=<by>`).
 pub(crate) fn push_revert(
     top: &Path,
     reference: &str,
@@ -466,7 +424,6 @@ pub(crate) fn push_revert(
     }
 }
 
-/// gen3 land/revert.py push_revert's refusal: the last line git said, at most 300 characters, else its exit.
 fn last_line(text: &str, code: i32) -> String {
     text.trim().lines().last().map(|l| l.chars().take(300).collect()).unwrap_or_else(|| format!("exit {code}"))
 }
@@ -623,10 +580,6 @@ mod tests {
         let _ = fs::remove_dir_all(&root);
     }
 
-    /// 12-11: the revert of 4a1201f40c (a land that added tests and a then-DECISIONS.md row) went red at the door twice
-    /// on the history it took back and TEST_MISSING. A revert carries its own bookkeeping: every admission file the tip
-    /// holds stays as the tip holds it (checks/admissions.go holds them immutable), and one test-presence admission file
-    /// admits each test the revert removes, no more.
     #[test]
     fn a_revert_keeps_its_lands_admissions_and_admits_each_test_it_removes() {
         let root = std::env::temp_dir().join(format!("revert-books-{}", std::process::id()));

@@ -1,6 +1,3 @@
-//! `fleet models`: the owner's model lifecycle and the ranked reviewer tree (gen3 fleetd/models.py, task/11845), over the
-//! fleet settings product, beside `fleet ship mode` (crate::settings::shipmode) and with its reader and writer:
-//!
 //! ```text
 //! fleet models [--json]                                  the table, the ranking, the proposals and the review tree
 //! fleet models set NAME ROLE --because TEXT              a model's role (a new model is created by its first role)
@@ -17,9 +14,6 @@
 //! settings-changes.jsonl row), so there is no second store; a proposal only ever appends to `models.proposals`, and
 //! approving is what applies `models.assign`. `admit(key)` is the caller's existing authority over that key, the same door
 //! `fleet ship mode set` takes (shipmode::caller_admit).
-//!
-//! Not carried here, named: gen3's `pick` (the tree's walk over `fleet chat seats --for`'s eligibility snapshot) and
-//! `filter_stopped_route`: their gen3 callers are the chat seats read and the filter-stop router, not this verb.
 
 use fleetd_infra::duty::CliAnswer as Answer;
 use fleetd_infra::text::repr;
@@ -46,10 +40,8 @@ const WRITE_WORDS: [&str; 10] = ["set", "promote", "demote", "drop", "trial", "u
 
 pub const USAGE: &str = "usage: fleet models [--json]\n       fleet models set NAME ROLE --because TEXT\n       fleet models promote|demote|drop|trial|unrank NAME --because TEXT\n       fleet models rank NAME N --because TEXT\n       fleet models approve|reject N --because TEXT\n       fleet models propose NAME ROLE --why TEXT --because TEXT\n       fleet models tree [--json] | tree set WORD... | tree add WORD [N] | tree rm WORD  (each write with --because TEXT)";
 
-/// (stdout lines, stderr lines, rc), gen3's `serve` triple.
 type Said = (Vec<String>, Vec<String>, i32);
 
-/// gen3 `NAME`: `\A[A-Za-z0-9][A-Za-z0-9._/@+-]{0,127}\Z`, one grammar for a model subject and a seat or family word.
 fn is_name(word: &str) -> bool {
     let b = word.as_bytes();
     !b.is_empty() && b.len() <= 128 && b[0].is_ascii_alphanumeric()
@@ -69,7 +61,6 @@ fn word_of(v: &Value) -> String {
     v.as_str().map_or_else(|| super::val::str_py(v), str::to_owned)
 }
 
-/// gen3 `_dump`: `json.dumps(value, sort_keys=True, separators=(",", ":"))`.
 fn dump(value: &Value) -> String {
     fn sorted(v: &Value) -> Value {
         match v {
@@ -94,7 +85,6 @@ fn iso(ts: f64) -> String {
     UtcTimestamp::from_unix_parts(ts.floor() as i64, 0).map_or_else(String::new, UtcTimestamp::format_utc_seconds)
 }
 
-/// The one reader over a settings lookup (gen3 `Reader`).
 pub struct Reader<'a> {
     pub product: &'a Product,
 }
@@ -104,7 +94,6 @@ impl Reader<'_> {
         self.product.lookup(key, None).map(|(v, _)| v).ok_or_else(|| format!("{key} is not a settings key this release ships"))
     }
 
-    /// gen3 `_json_text`: a value `key` holds as JSON text, refused unless it is an object (`object`) or a list.
     fn json_text(&self, key: &str, object: bool) -> Result<Value, String> {
         let value = self.get(key)?;
         let shaped = |v: &Value| if object { matches!(v, Value::Object(_)) } else { matches!(v, Value::Array(_)) };
@@ -164,7 +153,6 @@ impl Reader<'_> {
     }
 }
 
-/// gen3 `check_tree`: the tree as written, or the rung that is wrong.
 fn check_tree(words: Vec<String>) -> Result<Vec<String>, String> {
     if words.is_empty() {
         return Err("the review tree needs at least one rung".into());
@@ -191,8 +179,6 @@ struct Writer<'a> {
 }
 
 impl Writer<'_> {
-    /// gen3 `_write`: one settings write through the product's own locked writer and ledger. The reason goes to the
-    /// writer as given, so a word like `trial` in the role does not read as a temporary reason. Unchanged is not a failure.
     fn write(&self, key: &str, value: &Value, because: Option<&str>) -> Result<Said, String> {
         let because = because.unwrap_or("");
         if because.trim().is_empty() {
@@ -332,8 +318,6 @@ impl Writer<'_> {
     }
 }
 
-/// Whether `fleet models <words>` writes (gen3 `writes`): the bare read, `tree` (and `tree --json`) and any help never
-/// do; a tree sub-verb and every lifecycle or proposal word do.
 pub fn writes<S: AsRef<str>>(words: &[S]) -> bool {
     let words: Vec<&str> = words.iter().map(AsRef::as_ref).collect();
     if words.is_empty() || words.iter().any(|w| matches!(*w, "-h" | "--help")) {
@@ -382,8 +366,6 @@ fn usage_after(head: String) -> Said {
     (Vec::new(), notes, 2)
 }
 
-/// `fleet models <args>` -> (stdout lines, stderr lines, rc) (gen3 `serve`). Every write is one settings write through
-/// `product`.
 pub fn serve_words(args: &[String], product: &Product, who: Option<&str>, admit: &dyn Fn(&str) -> Result<(), String>) -> Said {
     let reader = Reader { product };
     if args.is_empty() || args == ["--json"] {
@@ -456,7 +438,6 @@ pub fn serve_words(args: &[String], product: &Product, who: Option<&str>, admit:
             };
         }
         let valued: &[&str] = if sub == "propose" { &["--because", "--why"] } else { &["--because"] };
-        // gen3: a parse that stops and a wrong count both answer the sub-verb's own usage line.
         let parsed = flags(&args[1..], valued, &["--json"]).ok();
         let parse_failed = parsed.is_none();
         let (got, pos) = parsed.unwrap_or_default();
@@ -500,8 +481,6 @@ pub fn serve_words(args: &[String], product: &Product, who: Option<&str>, admit:
     ran.unwrap_or_else(|why| (Vec::new(), vec![format!("fleet models {sub}: REFUSED; nothing written: {why}")], 2))
 }
 
-/// `fleet models <args>` as the proved `caller` asks it (gen3 fleetd/seats/ops.py `models`): help is the usage; the writer a
-/// row records is the caller's key name; a write admits the caller per key as `fleet ship mode set` does.
 pub fn serve_caller(args: &[String], product: &Product, caller: Option<&Json>) -> Answer {
     if fleetd_infra::argv::asks_help(args) {
         return Answer::out(0, USAGE.split('\n').map(str::to_owned).collect());

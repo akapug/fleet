@@ -5,8 +5,6 @@ import (
 	"testing"
 )
 
-// A lost result may be the first record after submit: gen 1 node_of must
-// obtain a logical host even without the launch banner (landfast:440).
 func TestLostFooterWithoutPlacementStillNamesWithdrawalHost(t *testing.T) {
 	t.Setenv(UnknownExitEnv, "90")
 	nodeOf := regexp.MustCompile(`\bLOG: ([A-Za-z0-9][A-Za-z0-9._-]*):~/fab/logs/`)

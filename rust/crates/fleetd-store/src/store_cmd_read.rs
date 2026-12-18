@@ -1,5 +1,3 @@
-//! Gen3-exact read verbs for `fleet store`: `get`, `list`, `pinned`, `counts`, `keywords` (read),
-//! `gates` (read), `gloss` (read), and `events`.
 
 use crate::events::receipts;
 use crate::store_cmd_argv::ParsedArgs;
@@ -13,7 +11,6 @@ use std::path::Path;
 
 const PREFIX_MIN: usize = 8;
 
-/// Render one entry in Gen3's `commands.py:_fmt` format (`resolve`, `pinned`).
 pub(crate) fn fmt_entry(entry: &StoreEntry) -> String {
     let pv = if entry.status == STATUS_PROVISIONAL {
         "[provisional] "
@@ -56,7 +53,6 @@ pub(crate) fn decorated(value: &str, prefix: &str, suffix: &str) -> String {
     }
 }
 
-/// Normalize Gen3 line-tag aliases (`move:`, `term:`, `ref:`) before `split_gate`.
 pub(crate) fn parse_typed_id(eid: &str) -> (Option<&'static str>, String) {
     let trimmed = eid.trim();
     if let Some((head, rest)) = trimmed.split_once(':') {
@@ -76,7 +72,6 @@ pub(crate) fn parse_typed_id(eid: &str) -> (Option<&'static str>, String) {
     split_gate(trimmed)
 }
 
-/// Gen3 `read.py:_statement_id_matches`: >=8-char prefix match on statement-shaped ids containing spaces.
 pub(crate) fn statement_id_matches<'a>(
     eid: &str,
     rows: &'a [StoreEntry],
@@ -101,8 +96,6 @@ pub(crate) fn statement_id_matches<'a>(
     grouped
 }
 
-/// Gen3 `read.py:find_typed`: resolves by `type:id` (with `move:`/`term:`/`ref:` aliases), exact slug,
-/// or unique >=8-char statement-id prefix, breaking ties by `TYPE_ORDER`.
 pub(crate) fn find_typed(
     state_root: &Path,
     eid: &str,
@@ -150,9 +143,6 @@ pub(crate) fn find_typed(
     None
 }
 
-/// Shipped hook text pulled by `fleet store get hook:<kind>` (gen3 `rust/crates/fleetd-hooks/src/store.rs`
-/// `hooktext_from_store_id`, hotfix `a818b892b8ff`). Every `hook:<kind>` pointer a hook prints resolves here;
-/// an unknown kind returns `None` so `cmd_get` falls through to `not found`.
 fn hooktext_from_store_id(eid: &str) -> Option<String> {
     let kind = eid.strip_prefix("hook:")?;
     let body = match kind {
@@ -403,15 +393,24 @@ pub(crate) fn cmd_list(
     }
 
     let include_all = ns.has("--all");
+    let superseded = if include_all {
+        std::collections::HashSet::new()
+    } else {
+        crate::store_resolve::superseded_row_indices(&rows, project, now)
+    };
     let mut es: Vec<StoreEntry> = rows
         .into_iter()
-        .filter(|e| {
+        .enumerate()
+        .filter(|(i, e)| {
             if let Some(t) = type_filter {
                 if e.entry_type != t {
                     return false;
                 }
             }
             if !include_all {
+                if superseded.contains(i) {
+                    return false;
+                }
                 if !matches!(e.status.as_str(), STATUS_LIVE | STATUS_PROVISIONAL) {
                     return false;
                 }
@@ -424,6 +423,7 @@ pub(crate) fn cmd_list(
             }
             true
         })
+        .map(|(_, e)| e)
         .collect();
     if es.is_empty() {
         return (
@@ -467,13 +467,18 @@ pub(crate) fn cmd_pinned(
     project: Option<&str>,
     now: f64,
 ) -> (String, String, u8) {
-    let mut always: Vec<StoreEntry> = load_all_rows(state_root, project, now)
+    let rows = load_all_rows(state_root, project, now);
+    let superseded = crate::store_resolve::superseded_row_indices(&rows, project, now);
+    let mut always: Vec<StoreEntry> = rows
         .into_iter()
-        .filter(|e| {
-            matches!(e.status.as_str(), STATUS_LIVE | STATUS_PROVISIONAL)
+        .enumerate()
+        .filter(|(i, e)| {
+            !superseded.contains(i)
+                && matches!(e.status.as_str(), STATUS_LIVE | STATUS_PROVISIONAL)
                 && !expired(e, now)
                 && (e.pin || e.load_class == "always")
         })
+        .map(|(_, e)| e)
         .collect();
     always.sort_by(|a, b| {
         b.confidence
@@ -727,9 +732,6 @@ pub(crate) fn cmd_events(state_root: &Path, ns: &ParsedArgs) -> (String, String,
     (out, String::new(), 0)
 }
 
-/// Gen3 `write.py:_kw_list`: ordered, case-insensitively deduplicated CSV cells, preserving
-/// declaring cells (`route:`, `notice:`, `answer:`) and author casing (unlike `store_model::cells`,
-/// which returns lowercased word-probe cells only).
 pub(crate) fn kw_list(raw: &str) -> Vec<String> {
     let mut out = Vec::new();
     let mut seen = BTreeSet::new();

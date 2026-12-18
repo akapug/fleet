@@ -1,12 +1,3 @@
-//! A gc step's input witness (gen3 fleetd/gcloop.py Owner.witness): a digest of what the step's verdicts read, so a
-//! scheduled pass skips a step whose inputs read as they did at its last run (gc_loop.rs `skip`), for at most
-//! `gcloop.max_skip_s`. None is unknown, and an unknown witness runs the step.
-//!
-//! WHICH STEPS HAVE ONE. The retention table, retire-rooms and pack-index, as gen3 digests them. The others answer None and
-//! run every pass: ledger-verify (equal metadata is no proof of content, gen3's own rule); work-gc, whose verdicts are cached room
-//! by room against their own witnesses in duty 8 (fleetd_tasks::workgc); trash-reap, whose pass also keeps the disk's fill
-//! history and writes the reviewed manifest; and the steps that only read and report.
-//!
 //! WHAT A DIGEST READS, AND NO MORE. Names, not directory stamps: every cursor write renames a temp file into
 //! state/cursor, which moves the directory's mtime and no verdict. Of a directory other writers share, only the names a
 //! finder reads. Of the live sessions, only those a cursor or a latch here names. The roster by its seats and the sessions

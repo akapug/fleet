@@ -23,9 +23,8 @@ func publishCarry(t *testing.T, state, session, text string) {
 	}
 }
 
-// A fold whose SessionStart a slow fleetd holds past --timeout still reaches the fresh context with the pinned rules and
-// the recovery pointer fleetd published beforehand, read from disk and never by waiting longer (11-30, 12-01: four of
-// the lead's folds carried nothing).
+// A fold whose SessionStart a slow fleetd holds past --timeout still reaches the fresh context with the pinned
+// rules and the recovery pointer fleetd published beforehand, read from disk and never by waiting longer.
 func TestSlowFrontFoldPrintsPublishedRulesFromDisk(t *testing.T) {
 	state := t.TempDir()
 	sockPath, stop := fakeFleetd(t, state, "hang")
@@ -96,10 +95,10 @@ func foldRow(t *testing.T, state, event string) map[string]any {
 	return found[0]
 }
 
-// A session's FIRST fold, with fleetd hanging through both of its hooks: the owner's words fleetd published on an answered
-// prompt reach the summarizer at PreCompact and the fresh context at SessionStart(compact), byte for byte, with the pointer
-// to the overflow file that holds the rest, and each miss's counter row names the fold and what it carried (12-01: a lead
-// seat's PreCompact missed six times in an afternoon and its folds ran on Claude Code's own summary alone).
+// A session's FIRST fold, with fleetd hanging through both of its hooks: the owner's words fleetd published on an
+// answered prompt reach the summarizer at PreCompact and the fresh context at SessionStart(compact), byte for
+// byte, with the pointer to the overflow file that holds the rest, and each miss's counter row names the fold and
+// what it carried.
 func TestSlowFrontFirstFoldCarriesOwnerWordsVerbatim(t *testing.T) {
 	state := t.TempDir()
 	sockPath, stop := fakeFleetd(t, state, "hang")
@@ -134,11 +133,10 @@ func TestSlowFrontFirstFoldCarriesOwnerWordsVerbatim(t *testing.T) {
 	}
 }
 
-// A compaction that got the rules and none of the owner's words says so in its row ("carry=rules-only"). When the owner
-// file is there and blank, fleetd's mark that a power-compact session's words are owed and not yet published, the fold
-// carried less than the seat is promised and is counted in a row of its own; a plain seat's rules-only fold is not
-// (12-01 22:34Z: a lead seat's first fold after a restart printed the rules alone, and its row read "carry=rules 1247B"
-// like any deadline miss).
+// A compaction that got the rules and none of the owner's words says so in its row ("carry=rules-only"). When the
+// owner file is there and blank, fleetd's mark that a power-compact session's words are owed and not yet
+// published, the fold carried less than the seat is promised and is counted in a row of its own; a plain seat's
+// rules-only fold is not.
 func TestSlowFrontFoldOwedOwnerWordsIsAMissOfItsOwn(t *testing.T) {
 	for _, owed := range []bool{true, false} {
 		state := t.TempDir()
@@ -225,10 +223,6 @@ func scoreRows(t *testing.T, state string) []map[string]any {
 	return rows
 }
 
-// A power-compact fold fleetd did not answer is scored: one non-ok row in the schema fleetd's own rows carry, so a front
-// that misses every fold is no quiet scorer (12-02 19:57 PT on: four hours of missed folds and no row). A missed resume,
-// startup or PreCompact is no fold's outcome and appends none, nor does a fold of a session with no owner file (no
-// power-compact seat's).
 func TestSlowFrontPowerCompactFoldMissIsScored(t *testing.T) {
 	state := t.TempDir()
 	sockPath, stop := fakeFleetd(t, state, "hang")

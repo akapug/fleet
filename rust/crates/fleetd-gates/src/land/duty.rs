@@ -1,15 +1,3 @@
-//! Duty 4's land service as the front serves it: the `land` verb of `cli.run` (gen3 routes.json `fleet land`), one request
-//! from the client, answered by the resident `Lander` in this process. gen3's client exec'd land/lander.py for it, a
-//! Python process tree per land (the 12-03 measurement: 9 lander trees alive at once, the oldest 57 min).
-//!
-//! It serves `fleet land` and `fleet land --apply`, each with `--repo DIR`, `fleet land check [--all] [--json] [--repo DIR]`
-//! (land/lander/check.rs), `fleet land revert SHA --because TEXT [--apply] [--json] [--repo DIR]` (land/lander/revert.rs),
-//! `fleet land withdraw TIP --because TEXT [--json] [--repo DIR]` (land/lander/withdraw.rs),
-//! `fleet land on-main TIP --commit SHA --files A,B [--because TEXT] [--withdraw] [--json] [--repo DIR]` (land/lander/onmain.rs) and
-//! `fleet land batch TIP|PATCH... [--apply] [--json] [--repo DIR]` (land/lander/batch.rs). gen5's client sends only those
-//! spellings here; every other `fleet land` spelling (report, trains, --json, --fix, --via-fabd, --past-jam
-//! on a land) is answered by the release's own lander until its duty 4 row lands (ledger/duty4.jsonl pending:land-plain-flags),
-//! and one that reaches this service anyway is refused with a usage exit that says so.
 
 use super::lander::{
     announce_exit, Batch, BatchMember, Lander, OnMain, Request, Revert, Withdraw, QUEUE_DOOR_KEY, RC_REFUSED, RC_USAGE,
@@ -18,15 +6,11 @@ use fleetd_infra::duty::{Call, CliAnswer, Duty, Refusal, Writes, WORDS_OP};
 use serde_json::Value;
 use std::path::{Path, PathBuf};
 
-/// gen3 land/lander.py USAGE, every %s the spelling (the kept client's landUsageText).
 const USAGE: &str = "usage: %s [--apply] [--fix] [--via-fabd] [--past-jam ROW]... [--json] [--repo DIR]\n       %s report [--json] [--repo DIR]\n       %s revert SHA --because TEXT [--apply] [--json] [--repo DIR]\n       %s batch TIP|PATCH TIP|PATCH... [--apply] [--json] [--repo DIR]\n       %s check [--all] [--json] [--repo DIR]\n       %s on-main TIP --commit SHA --files A,B [--because TEXT] [--withdraw] [--json] [--repo DIR]\n       %s trains [--last N] [--json] [--repo DIR]\n       %s withdraw TIP --because TEXT [--json] [--repo DIR]\nMerges main into the lane, pushes through the hook's push-tests rung, which holds a land redder than main, and fast-forwards the shared checkout. No read gates it; the lane's read comes after the land. Past the red-minutes cap (land.red_minutes_cap_per_day), it halts ordinary lands only for an owned open keeper episode without its witnessed main-cure exception; --fix is the cure path. Without --apply it stops before the push. `revert SHA` undoes one landed commit (SHA must be on the trunk), pushes the plain revert and records it; never a force push. --via-fabd delegates to the configured fabd LAND job, testing and advancing its composed candidate. `batch` lands several READY tips (lane, branch or sha) or patch files as ONE change: composed on main's tip as one land train, one push-tests rung on the union, a member the rung's failure names dropped and named, each member's commits kept; no worktree is needed. `check` names every land guard this lane's tip would trip, in each guard's own words with its cure, and the guards it did not run with why; it writes nothing and never refuses. `on-main TIP` states, with evidence, that a delivered conflict's lane content is already on main by another path (the commit that carries it and the files); it lands nothing, and `--withdraw` reopens the duty when a later finding shows the evidence was wrong. `trains` shows the newest land train records of this trunk's station (who drove, each train's lanes, head, outcome and rung jobs, each member's outcome: landed, refused with its failing tests, dropped or requeued with why); it writes nothing. `withdraw TIP` takes a queued ticket (a land still waiting, or one whose process was stopped) out of the land train's queue so no train carries it, with a ledger record of who and why; a ticket already riding a train is refused, and `revert` is the cure if it lands.";
 
-/// The spellings this slice serves no part of: a subverb gen3's lander knows, and the flags only its other forms take.
 const ELSEWHERE_SUBS: [&str; 2] = ["report", "trains"];
 const ELSEWHERE_FLAGS: [&str; 4] = ["--fix", "--via-fabd", "--json", "--past-jam"];
-/// gen3 land/lander.py FLAGS, VALUES and REPEATED for a plain land.
 const FLAGS: [&str; 4] = ["--apply", "--fix", "--via-fabd", "--json"];
-/// gen3 land/lander.py NOT_MOVED: gen 1's flags a land does not take, each with what answers it instead.
 const NOT_MOVED: [(&str, &str); 9] = [
     ("--bnw", "no read gates a land, so there is none to skip: the push-tests rung holds a redder land, and a read comes after it"),
     ("--preflight", "the old tree's door preflight (seam ceiling, unit census, spawn audit) checks the old tree's own cut; this tree's tests guard its own, and the push's hook runs them"),
@@ -135,13 +119,7 @@ type LaneCheck<'a> = dyn Fn(PathBuf) -> Result<BoundLane, CliAnswer> + 'a;
 /// What a served caller with no operator-bound repository is told by a verb that writes or runs in its lane.
 const UNBOUND: &str = "UNKNOWN: canonical land project/repository binding absent for this caller (the front's operator registry-bindings.json binds no repository to its project and repository ids), so no verb that writes or runs in a lane is served to it (an install of one project binds it with `fleet projects add <checkout> --apply`, then `fleetd --registry-binding-home <checkout>`); `fleet land check` and `fleet land meter` answer it from the measured checkout";
 
-/// A checkout that carries its own land queue door (`land.queue_door`, lander.rs `queue_door_of`) is landed by that door:
-/// `<top>/<door> --queue HEAD` in the caller's lane. The service never runs it (its push needs the caller's credentials, and a
-/// resident must not borrow them): it answers `exec`, which the kept client becomes in the caller's pane (seat.go cliExec,
-/// as duty 2's launches; go/kept-client/310-land_door_exec.patch for `fleet land`), so the door's own lines (QUEUED with its
-/// ticket, or its RESULT) are the verb's. 12-12 16:43-17:43Z two gen5 seats ran `fleet land --apply` in gen5 lane worktrees and
-/// got the UNBOUND binding refusal, which no gen5 seat can satisfy (row 678321f9), and `fleet landproj` answered
-/// route_no_answer; one verb now lands every generation (cred-steward-seat-next ab9975ab).
+/// A checkout that carries its own land queue door (`land.queue_door`, lander.rs `queue_door_of`) is landed by that door: `<top>/<door> --queue HEAD` in the caller's lane.
 fn door_exec(top: &Path, door: &str, lane: &Path) -> Value {
     serde_json::json!({"lines": [], "notes": [], "rc": 0, "exec": {
         "argv": [top.join(door).to_string_lossy(), "--queue", "HEAD"],
@@ -163,7 +141,6 @@ fn door_refusal(door: &str, spelling: &str) -> CliAnswer {
     }
 }
 
-/// gen3 fleetd/landprojverb.py USAGE, FLAGS, NO_TIMER and TIMER_WORDS.
 const LANDPROJ_USAGE: &str = "usage: fleet landproj [--tick | --force | --status] [--json]\n  Whether fleet's land view is current: fleetd's land meter folds every land and keeper verdict on the kernel's own\n  clock (land.meter.every_s), so --tick and --force write nothing and report its last pass; --status prints OK or\n  UNKNOWN with its age against landproj.stale_after_s. `fleet land meter` has the numbers.";
 const LANDPROJ_FLAGS: [&str; 5] = ["--tick", "--force", "--status", "--json", "--install-timer"];
 const LANDPROJ_NO_TIMER: &str = "fleet landproj --install-timer: fleetd's kernel folds every land on its own clock (land.meter.every_s); there is no projection timer to install";
@@ -184,9 +161,6 @@ pub struct LandDuty {
 }
 
 impl LandDuty {
-    /// The service over the front's global dir: the fleet home its parent, and the land settings and records under the
-    /// fab home (FAB_HOME of the front's environment, else the fleet home, as gen3's
-    /// fleetd/fleethome.py resolve_fab answers a caller that names the fleet home).
     pub fn new(global: &Path) -> LandDuty {
         let (fleet_home, fab_home) = homes(global);
         Self::with(Lander::new(&fleet_home, &fab_home))
@@ -262,16 +236,16 @@ impl LandDuty {
 
     /// In-process land answer for trusted callers; served requests go through `Duty::call` and always check their scope.
     pub fn answer(&self, args: &[String], cwd: &Path, seat: Option<&str>) -> CliAnswer {
-        self.answer_checked(args, cwd, seat, &|lane| Ok(BoundLane::open(lane)), false)
+        self.answer_checked(args, cwd, seat, &|lane| Ok(BoundLane::open(lane)), false, None)
     }
 
     /// `unbound`: a served caller the operator bindings name no repository for. Every verb that writes or runs in a lane
     /// refuses it through `check_lane`; `check` and `meter` (not `--late`) answer it from the measured checkout instead.
-    fn answer_checked(&self, args: &[String], cwd: &Path, seat: Option<&str>, check_lane: &LaneCheck<'_>, unbound: bool) -> CliAnswer {
-        super::git::with_env(&self.lander.git_env, || self.answer_checked_inner(args, cwd, seat, check_lane, unbound))
+    fn answer_checked(&self, args: &[String], cwd: &Path, seat: Option<&str>, check_lane: &LaneCheck<'_>, unbound: bool, exec: Option<&mut Value>) -> CliAnswer {
+        super::git::with_env(&self.lander.git_env, || self.answer_checked_inner(args, cwd, seat, check_lane, unbound, exec))
     }
 
-    fn answer_checked_inner(&self, args: &[String], cwd: &Path, seat: Option<&str>, check_lane: &LaneCheck<'_>, unbound: bool) -> CliAnswer {
+    fn answer_checked_inner(&self, args: &[String], cwd: &Path, seat: Option<&str>, check_lane: &LaneCheck<'_>, unbound: bool, exec: Option<&mut Value>) -> CliAnswer {
         let spelling = "fleet land";
         if let Some(first) = args.first() {
             if matches!(first.as_str(), "-h" | "--help" | "help") {
@@ -284,7 +258,7 @@ impl LandDuty {
                 return self.revert(&args[1..], cwd, spelling, seat, check_lane);
             }
             if first == "withdraw" {
-                return self.withdraw(&args[1..], cwd, spelling, seat, check_lane);
+                return self.withdraw(&args[1..], cwd, spelling, seat, check_lane, exec);
             }
             if first == "batch" {
                 return self.batch(&args[1..], cwd, spelling, seat, check_lane);
@@ -326,9 +300,6 @@ impl LandDuty {
     }
 }
 
-/// A plain land's words (`fleet land [--apply] [--repo DIR]`, gen3 land/lander.py FLAGS, VALUES and REPEATED): whether it
-/// applies, and its --repo. Any other word, a subverb's included, is the usage refusal; a spelling the release's lander
-/// answers (report, trains, --fix, --via-fabd, --json, --past-jam) says so.
 fn plain_words(args: &[String], spelling: &str) -> Result<(bool, Option<String>), CliAnswer> {
     let (mut apply, mut repo) = (false, None::<String>);
     let mut elsewhere = args.first().filter(|first| ELSEWHERE_SUBS.contains(&first.as_str())).cloned();
@@ -379,12 +350,6 @@ fn lane_dir(cwd: &Path, repo: Option<&str>) -> PathBuf {
     }
 }
 
-/// `fleet land adopt [--apply] [--json]`, the fleet-land-adopt timer's pass (gen3 land/adopt.py `run`, answered at
-/// land/lander.py:4168-4172; --apply and --json only, :4139-4142). Gen3's pass drives every station folder that holds an
-/// orphan, a ticket whose caller's process is gone. This service's station line is its own (lander.rs `Station`): a land
-/// waits inside the resident under its attempt, so a caller that dies leaves no ticket behind and the resident is already
-/// the driver gen3's pass stands in for. The pass reads no station with an orphan and answers as gen3's does over none:
-/// nothing said, rc 0, and under --json the empty station list.
 fn adopt(args: &[String], spelling: &str) -> CliAnswer {
     let refs: Vec<&str> = args.iter().map(String::as_str).collect();
     let flags = match parse_sub_flags(&refs, &[], spelling) {
@@ -434,11 +399,6 @@ fn parse_sub_flags<'a>(args: &[&'a str], val_keys: &[&str], spelling: &str) -> R
 }
 
 impl LandDuty {
-    /// `fleet landproj [--tick|--force|--status|--json|--install-timer]` (gen3 fleetd/landprojverb.py `serve`): whether the
-    /// land view is current, read from the clock's last published land meter report over the measured checkout
-    /// (`pass:landmeter`) against `landproj.stale_after_s`; it runs no pass and writes nothing, for any caller. A bare tick
-    /// (`--tick`, `--force`, no word) in a checkout that carries its own land queue door is that door's land (`door_exec`,
-    /// in `Duty::call`).
     fn landproj(&self, args: &[String]) -> CliAnswer {
         let spelling = "fleet landproj";
         if let Some(bad) = args.iter().find(|a| !LANDPROJ_FLAGS.contains(&a.as_str())) {
@@ -502,8 +462,6 @@ impl LandDuty {
         CliAnswer { lines: vec![line], notes: Vec::new(), rc }
     }
 
-    /// `fleet land check` (gen3 land/lander.py _main's check arm): read-only, so it takes no --apply, --fix, --via-fabd or
-    /// --past-jam (a usage refusal); `--all` says why each land-time guard is not run.
     fn check(&self, rest: &[String], cwd: &Path, spelling: &str, check_lane: &LaneCheck<'_>, unbound: bool) -> CliAnswer {
         let show_all = rest.iter().any(|a| a == "--all");
         let args: Vec<&str> = rest.iter().map(String::as_str).filter(|a| *a != "--all").collect();
@@ -622,9 +580,7 @@ impl LandDuty {
                 Ok((run_lines(&cwd, commit)? == 0)
                     && export::run_graph_half(&cwd, commit, &mut cache).map(|(rc, _)| rc == 0)?)
             };
-            // gen3 fd9ca83a3817: FLEET_EXPORT_CHECKED names the kept pass's file; "off" keeps none — the check runs in
-            // full and writes nothing, standing on no earlier pass.
-            let checked_env = std::env::var(export::CHECKED_ENV).ok();
+            let checked_env = self.lander.env_var(export::CHECKED_ENV);
             return match export::checked_file(checked_env.as_deref(), &slot_dir) {
                 Some(cache_path) => match export::check_export_cached(&cache_path, &cwd, commit, &key, run) {
                     Ok((true, from_cache)) => CliAnswer::out(0, vec![format!("export-check ok cached={from_cache}")]),
@@ -641,10 +597,6 @@ impl LandDuty {
                 },
             };
         }
-        // gen3 0de748bd711a: the graph job's two clocks and its class, each read from the fab home's host override
-        // over its law's value or the default (as the lander reads its own): the queue's land.export_check_place_wait_s
-        // (300, 1..3600), the run's the positional wait (land.export_check_job_wait_s's shape), and
-        // land.export_check_priority (`gate` follows push.gate_priority, `default` sends no flag).
         let at = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_secs_f64())
@@ -772,9 +724,6 @@ impl LandDuty {
 }
 
 impl LandDuty {
-    /// `fleet land on-main TIP --commit SHA --files A,B [--because TEXT] [--withdraw] [--json] [--repo DIR]` (gen3
-    /// land/lander.py _main's on-main arm): the tip is the one positional before any flag, `--withdraw` is its own flag, and
-    /// a statement lands nothing, so it takes no --apply, --fix, --via-fabd or --past-jam (a usage refusal).
     fn on_main(&self, rest: &[String], cwd: &Path, spelling: &str, seat: Option<&str>, check_lane: &LaneCheck<'_>) -> CliAnswer {
         let mut args: Vec<&str> = rest.iter().map(String::as_str).collect();
         let tip = if args.first().is_some_and(|a| !a.starts_with('-')) { Some(args.remove(0)) } else { None };
@@ -796,8 +745,6 @@ impl LandDuty {
         CliAnswer { lines: got.lines, notes: got.notes, rc: got.rc }
     }
 
-    /// `fleet land revert SHA --because TEXT [--apply] [--json] [--repo DIR]` (gen3 land/lander.py _main's revert arm): the
-    /// sha is the one positional before any flag; it takes no --fix, --via-fabd or --past-jam (a usage refusal).
     fn revert(&self, rest: &[String], cwd: &Path, spelling: &str, seat: Option<&str>, check_lane: &LaneCheck<'_>) -> CliAnswer {
         let mut args: Vec<&str> = rest.iter().map(String::as_str).collect();
         let sha = if args.first().is_some_and(|a| !a.starts_with('-')) { Some(args.remove(0)) } else { None };
@@ -820,9 +767,7 @@ impl LandDuty {
         CliAnswer { lines: got.lines, notes: got.notes, rc: got.rc }
     }
 
-    /// `fleet land withdraw TIP --because TEXT [--json] [--repo DIR]` (gen3 land/lander.py _main's withdraw arm): the tip is
-    /// the one positional before any flag; it lands nothing, so it takes no --apply, --fix, --via-fabd or --past-jam.
-    fn withdraw(&self, rest: &[String], cwd: &Path, spelling: &str, seat: Option<&str>, check_lane: &LaneCheck<'_>) -> CliAnswer {
+    fn withdraw(&self, rest: &[String], cwd: &Path, spelling: &str, seat: Option<&str>, check_lane: &LaneCheck<'_>, exec: Option<&mut Value>) -> CliAnswer {
         let mut args: Vec<&str> = rest.iter().map(String::as_str).collect();
         let tip = if args.first().is_some_and(|a| !a.starts_with('-')) { Some(args.remove(0)) } else { None };
         let f = match parse_sub_flags(&args, &["--repo", "--because"], spelling) {
@@ -835,12 +780,11 @@ impl LandDuty {
         };
         let where_ = f.vals[0].map_or_else(|| cwd.to_owned(), |r| cwd.join(r));
         let where_ = match check_lane(where_) { Ok(bound) => bound.lane, Err(refusal) => return refusal };
-        let got = self.lander.withdraw(&Withdraw { where_: &where_, token: tip, because: f.vals[1], json: f.seen.contains(&"--json"), seat });
+        let req = Withdraw { where_: &where_, token: tip, because: f.vals[1], json: f.seen.contains(&"--json"), seat };
+        let got = self.lander.withdraw_with_door(&req, exec);
         CliAnswer { lines: got.lines, notes: got.notes, rc: got.rc }
     }
 
-    /// `fleet land batch TIP|PATCH... [--apply] [--json] [--repo DIR]` (gen3 land/lander.py _main's batch arm): the members
-    /// are the positionals before any flag; it takes no --fix (a fix lands alone), no --past-jam and no --via-fabd.
     fn batch(&self, rest: &[String], cwd: &Path, spelling: &str, seat: Option<&str>, check_lane: &LaneCheck<'_>) -> CliAnswer {
         let split = rest.iter().position(|a| a.starts_with('-')).unwrap_or(rest.len());
         let (members, tail) = rest.split_at(split);
@@ -890,9 +834,6 @@ impl LandDuty {
         crate::land_lease::serve(rest, self.lander.fleet_home(), self.lander.fab_home(), seat, call.roster)
     }
 
-    /// `fleet land meter` (and gen3 `landmeter`) served entry: `--help` reads nothing and requires no `cwd`;
-    /// unbound callers read the measured checkout's kept report without requiring `cwd`; bound callers and `--late`
-    /// require an absolute `cwd` and check their lane binding.
     fn meter_call(&self, rest: &[String], call: &Call<'_>, caller: &Value) -> Result<CliAnswer, Refusal> {
         if fleetd_infra::argv::asks_help(rest) {
             return Ok(CliAnswer::out(0, vec![super::lander::meter::USAGE.into()]));
@@ -997,7 +938,11 @@ impl Duty for LandDuty {
                     Err(r) => Err(refused(r.reason, r.detail.as_deref().unwrap_or_default())),
                 };
                 let unbound = matches!(root, Ok(None));
-                Ok(self.answer_checked(&words[1..], &cwd, seat, &check_lane, unbound).to_value())
+                let mut exec = Value::Null;
+                let answer = self.answer_checked(&words[1..], &cwd, seat, &check_lane, unbound, Some(&mut exec));
+                if exec.is_null() { Ok(answer.to_value()) } else {
+                    Ok(serde_json::json!({"lines": [], "notes": [], "rc": 0, "exec": exec}))
+                }
             }
             Some("landproj") => {
                 let cwd = call.request.get("cwd").and_then(Value::as_str).map(Path::new).filter(|c| c.is_absolute());

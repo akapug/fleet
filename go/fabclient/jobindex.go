@@ -3,6 +3,7 @@ package fabclient
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -62,18 +63,45 @@ type JobRootRecord struct {
 	Bound   map[string]string `json:"bound,omitempty"`
 }
 
-// FabHome resolves the fab home directory: FAB_HOME, else FLEET_HOME, else MELD_HOME, else ~/.fab.
+// FabHome follows fleetd-infra's fabhome::fab_home_in. Only the default
+// fleet uses its sibling .fab; a sandbox keeps its own spelling.
 func FabHome() (string, error) {
-	for _, name := range []string{"FAB_HOME", "FLEET_HOME", "MELD_HOME"} {
-		if v := os.Getenv(name); v != "" {
-			return v, nil
+	home := os.Getenv("HOME")
+	absolute := func(path string) (string, error) {
+		if home != "" && (path == "~" || strings.HasPrefix(path, "~/")) {
+			path = filepath.Join(home, path[1:])
+		}
+		return filepath.Abs(path)
+	}
+	if pin := os.Getenv("FAB_HOME"); pin != "" {
+		return absolute(pin)
+	}
+	// A set but empty FLEET_HOME masks MELD_HOME.
+	named, ok := os.LookupEnv("FLEET_HOME")
+	if !ok {
+		named = os.Getenv("MELD_HOME")
+	}
+	if named != "" {
+		fleet, err := absolute(named)
+		if err != nil || home == "" {
+			return fleet, err
+		}
+		root, err := filepath.Abs(filepath.Join(home, ".fleet"))
+		if err != nil {
+			return "", err
+		}
+		if fleet != root {
+			a, ea := filepath.EvalSymlinks(fleet)
+			b, eb := filepath.EvalSymlinks(root)
+			if ea != nil || eb != nil || a != b {
+				return fleet, nil
+			}
 		}
 	}
-	home, err := os.UserHomeDir()
-	if err != nil {
-		return "", err
+	if home == "" {
+		return "", errors.New("no fab home: set FAB_HOME, FLEET_HOME, MELD_HOME or HOME")
 	}
-	return filepath.Join(home, ".fab"), nil
+	return filepath.Abs(filepath.Join(home, ".fab"))
 }
 
 // JobIndexPath returns <fab_home>/_global/.state/job-roots.json.

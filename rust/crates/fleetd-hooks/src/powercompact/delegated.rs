@@ -1,5 +1,3 @@
-//! Read-only `DELEGATED RESULTS` projection for compaction carry (Duty 6; `meld-1796581845` / row `973b4093fd91`).
-//! Derives entries directly from canonical chat asks+acks, `follow.jsonl` tasks, and Fab job records — no new ledger.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs::{File, OpenOptions};
@@ -37,7 +35,7 @@ pub const TAIL_CACHE_BYTES_SETTING: &str = "compaction.delegated_tail_cache_byte
 pub const DEFAULT_TAIL_CACHE_BYTES: usize = 24 * 1024 * 1024;
 
 /// Which carry reader a tail feeds. Each keeps only the rows and fields that reader looks at, so the cache holds
-/// small rows, not whole chat rows: a 462-room chat dir parsed whole held 212 MB (front heap profile 12-08).
+/// small rows, not whole chat rows: a 462-room chat dir parsed whole held 212 MB.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum Keep { Chat, Tasks, Jobs }
 
@@ -130,13 +128,10 @@ fn tail_cache_cap(settings: &BTreeMap<String, Value>) -> usize {
 struct Tails<'a> { cache: &'a Mutex<TailCache>, cap: usize }
 
 impl Tails<'_> {
-    /// The kept rows among complete JSON objects in the trailing `max_bytes` of a regular JSONL file, through a bounded
-    /// LRU incremental `pread` window cache keyed by `(path, max_bytes, keep)` (gen3 `ed9b743a9d` / `_tail_jsonl` parity).
     fn rows(&self, path: &Path, max_bytes: usize, keep: Keep) -> TailRows {
         let (cache, cap) = (self.cache, self.cap);
         let key = (path.to_path_buf(), max_bytes, keep);
         let drop_key = || { if let Ok(mut c) = cache.lock() { c.forget(&key); } Arc::new(Vec::new()) };
-        // fail-open-allow: strictly read-only carry projection treats absent or non-regular ledgers as empty (gen3 _tail_jsonl)
         let Ok(file) = open_no_follow(path, OpenOptions::new().read(true), true) else { return drop_key(); };
         let Ok(meta) = file.metadata() else { return drop_key(); };
         if !meta.is_file() { return drop_key(); }
@@ -477,8 +472,6 @@ fn collect_chat(
                 let rec_ts = rec.ts;
                 let key = (aid, actor_cf.clone());
                 match acks.get_mut(&key) {
-                    // gen3 `_record_close` merges evidence across retries: the newest state/ts wins, but a
-                    // retried close that omits an earlier reply/sha/task must not drop that land claim.
                     Some(prev) if prev.ts > rec_ts => {
                         if prev.reply.is_none() { prev.reply = rec.reply; }
                         if prev.sha.is_none() { prev.sha = rec.sha; }

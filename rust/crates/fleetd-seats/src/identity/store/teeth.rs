@@ -113,8 +113,6 @@ fn an_unlinked_driver_refuses_runtime_unsupported_and_says_what_to_link() {
 
 #[test]
 fn an_enrolment_missing_a_capability_it_asks_for_is_refused_before_any_write() {
-    // The delegation rule (`seatauth.py:714-718`): a caller only gives what it holds, refused by gen3's word
-    // (tests/fleetd/test_seatauth_a.py test_a_seat_gives_no_one_an_identity_or_a_capability: `capability_not_held`).
     let mut request = add_request("seat-c");
     request.insert("capabilities".to_owned(), json!(["seats.manage"]));
     let err = add::validate_add(&request, &caller(), None).expect_err("unheld capability");
@@ -123,7 +121,6 @@ fn an_enrolment_missing_a_capability_it_asks_for_is_refused_before_any_write() {
 
 #[test]
 fn an_omitted_capability_list_with_no_policy_is_a_configuration_refusal() {
-    // `default_now` (`seatauth.py:200-208`): no policy means no enrolment, never a silent default.
     let mut request = add_request("seat-d");
     request.remove("capabilities");
     let err = add::validate_add(&request, &caller(), None).expect_err("no policy");
@@ -138,8 +135,7 @@ fn an_omitted_capability_list_with_no_policy_is_a_configuration_refusal() {
 
 #[test]
 fn an_explicit_null_capability_list_is_refused_not_read_as_omitted() {
-    // 12-14: `fleet unit enrol` sent its unread grants as a Go nil slice, `"capabilities": null`, and the omitted-list
-    // policy enrolled the unit with every seats.default_grants word. Left out still takes the policy (the test above).
+    // Left out still takes the policy (the test above).
     let mut request = add_request("unit-n");
     request.insert("kind".to_owned(), json!("human"));
     request.insert("capabilities".to_owned(), Value::Null);
@@ -156,7 +152,6 @@ fn an_explicit_null_capability_list_is_refused_not_read_as_omitted() {
 fn a_role_outside_the_catalog_or_on_a_person_is_refused() {
     let mut request = add_request("seat-e");
     request.insert("role".to_owned(), json!("admiral"));
-    // gen3's word for both (`seatauth.py:698-699`: `invalid_role`).
     assert_eq!(
         add::validate_add(&request, &caller(), None).unwrap_err().code,
         code::INVALID_ROLE
@@ -200,26 +195,26 @@ fn a_writer_lock_held_elsewhere_is_writer_locked() {
 
 #[test]
 fn a_busy_engine_is_storage_busy_never_a_wait() {
-    // gen3 opens with `timeout=0` (`storage.py:266-267`): a contended engine REFUSES with
-    // STORAGE_BUSY, it never waits. The writer flock is the first fence; this is the engine's own,
-    // held by a second connection that is not this store.
     let root = TempRoot::new("busy");
     let mut store = open::open(root.path(), super::super::sqlite::Sqlite::new(model::Limits::default()), &model::Limits::default())
         .expect("a fresh private root opens on the real engine");
+    let busy_timeout = store
+        .driver
+        .query_one("PRAGMA busy_timeout", &[])
+        .expect("busy_timeout pragma must read");
+    assert_eq!(
+        busy_timeout.as_deref(),
+        Some(&[super::super::driver::Sql::Int(0)][..]),
+        "a busy engine must configure busy_timeout=0 so it never waits: {busy_timeout:?}"
+    );
     let holder = rusqlite::Connection::open(root.path().join("state.sqlite3")).unwrap();
     holder.execute_batch("BEGIN IMMEDIATE;").unwrap();
     // A write the held lock must refuse immediately without waiting on a busy timeout.
-    let started = std::time::Instant::now();
     let err = store
         .driver
         .execute("UPDATE authority SET writer_epoch = writer_epoch + 1", &[])
         .expect_err("a held write lock must refuse");
     assert_eq!(err.code, code::STORAGE_BUSY, "{err:?}");
-    assert!(
-        started.elapsed() < std::time::Duration::from_secs(1),
-        "a busy engine must fail immediately without waiting (waited {:?})",
-        started.elapsed()
-    );
     holder.execute_batch("ROLLBACK;").unwrap();
 }
 }

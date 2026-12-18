@@ -1,18 +1,3 @@
-//! What a hook call leaves in the seat's own records once its answer has left: one implementation per event (gen3
-//! fleetd/hooks/settle.py, the native half in rust/crates/fleetd-hooks/src/settle.rs).
-//!
-//! THE BOUNDARY, gen3's two halves (codex's ruling 12-04 00:55Z, (4) and (5)). The answer-commit records ([`committed`]: a
-//! tool's open and close, the prompt's turn opening, a StopFailure's turn end) are written with the answer, before it is
-//! written, as gen3's bodies and its native host write them; a call answered past its deadline commits none. Everything
-//! gen3 runs as `caller.after` (the rules' `Phase::After` effects, a Stop's turn end, the record rung's record) is staged
-//! as a [`Settlement`] and settled only once the front has written the whole answer to the caller's socket (fleetd-front
-//! server.rs, gen3 fleetd/server.py:1368-1382 `_after`). A write that failed settles none of it: what it staged is dropped
-//! and never replayed (gen3 caller.py:166-181).
-//!
-//! THE CALL. Its id is gen3's (claims.rs:149-167 `call_id_for_request`): the client's `attempt` names one invocation and
-//! is never a settlement signal. A tool is opened and closed by its session and `tool_use_id`, so a PostToolUse of
-//! another session cannot close it, and a close that arrives before its open is remembered (closed-tools.json) so the late
-//! open records nothing (gen3 pretool.py:30-110).
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -28,11 +13,13 @@ pub(super) use fleetd_infra::pyjson::truthy_opt as py_truthy;
 
 pub mod afterfx;
 pub mod directives;
+pub mod endturn;
 mod fabbind;
 pub mod firelog;
 pub mod friction;
 pub mod intent;
 pub(crate) mod lifecycle;
+pub(crate) mod notary;
 pub mod prompt;
 pub mod record;
 pub mod runtime_session;
@@ -90,7 +77,6 @@ pub(crate) fn inject_seen_dir(
     expand_dir(global_dir, settings, daemon_home, SEEN_DIR_KEY, None)
 }
 
-/// The events a settlement writes records for (gen3 settle.py `EVENTS`); `hook.after` refuses any other as not settled.
 pub const EVENTS: &[Event] = &[
     Event::Stop,
     Event::StopFailure,
@@ -147,8 +133,6 @@ pub struct Settlement {
     pub canonical: Option<String>,
 }
 
-/// gen3 `claims.call_id_for_request`: UserPromptSubmit prefers the client's attempt, every other event its prompt id
-/// first; then `<event>[:<session>]:attempt:<attempt>`; else an id minted for this call alone.
 pub fn call_id(event: Event, attempt: Option<&str>, payload: &Map<String, Value>, minted: impl FnOnce() -> String) -> String {
     let text = |key: &str| payload.get(key).and_then(Value::as_str).filter(|s| !s.is_empty());
     let attempt = attempt.filter(|a| valid_attempt(a));
@@ -168,14 +152,6 @@ pub fn call_id(event: Event, attempt: Option<&str>, payload: &Map<String, Value>
     }
 }
 
-/// A settlement's own identity for its after-work gate and effect receipts: its claims `call_id` with the first 16 hex of
-/// the sha256 of the call's payload (gen3 d62a311a0de4's working-set op key, `workingset:{sid}:{tid}:{digest}`, and its
-/// sibling f4aa63929 keying the after journal `{id}#{digest}` — gen5 settles all of a call's after-work behind one gate,
-/// so the two land as one key). The claims id is turn-constant for a prompt-bearing turn ([`call_id`] prefers the turn's
-/// `prompt_id` for every non-UserPromptSubmit event), so two distinct tool calls in one turn share it; keyed on the id
-/// alone the second call's after-work (its working-set row, its `set_state`) is read as a retry and dropped, the
-/// double-fire d62a311 cured, here on the `prompt_id` path. The call's own payload tells them apart: two calls that differ
-/// are two, as the front appends them; a true retry carries the same payload and still settles once.
 pub fn settle_key(call_id: &str, payload: &Map<String, Value>) -> String {
     match fleetd_infra::json::encode(payload) {
         Ok(bytes) => format!("{call_id}#{}", &fleetd_infra::crypto::sha256_hex(&bytes)[..16]),
@@ -183,12 +159,10 @@ pub fn settle_key(call_id: &str, payload: &Map<String, Value>) -> String {
     }
 }
 
-/// gen3 `claims::valid_attempt`: 1..=64 of [0-9A-Za-z_-].
 fn valid_attempt(a: &str) -> bool {
     (1..=64).contains(&a.len()) && a.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
 }
 
-/// gen3 `settle_batch5_wired::prompt_call_key`: a queued prompt reuses the running turn's prompt id with its own text.
 fn prompt_call_key(session: &str, prompt_id: Option<&str>, prompt: &str) -> String {
     let digest = fleetd_infra::crypto::sha256_hex(prompt.as_bytes());
     match prompt_id {
@@ -218,13 +192,6 @@ pub fn blocks(out: &str, code: i64) -> bool {
             == Some("deny")
 }
 
-/// The records gen3 commits WITH the answer, before it is written: the PreToolUse body opens its allowed guarded tool
-/// (pretool.py:139-150 `body` -> settle.pre_tool), PostToolUse closes it before it is judged (pretool.py:125-133
-/// `post_body`), the prompt's body opens its turn (settle.py:197-219, "inside _whisper.gather"), and a StopFailure's body
-/// closes the turn on its error (stop.py:102); and the judge body's friction rows (judge.py:497-514, [`friction`]). gen3's
-/// native host commits the same with its answer. A call answered
-/// past its deadline commits none (it is answered hook_deadline). Fail-open: a record that cannot be written is lost,
-/// never the answer.
 pub fn committed(env: &record::Env<'_>, s: &Settlement) {
     committed_inner(env, s, false);
 }
@@ -253,14 +220,8 @@ fn committed_inner(env: &record::Env<'_>, s: &Settlement, check_closed: bool) {
     }
 }
 
-/// The event's records once its answer has left (gen3 caller.after): a Stop that lets the turn end closes it and clears
-/// its tools (settle.py:60-97 `stop` -> `_turn_ended`), then said-done's record of the turn (`saiddone.at_stop`, the
-/// settle pack's `saiddone_record`, [`saiddone::record`]); a settle pack's fault leaves its breadcrumb
-/// ([`saiddone::swallow_logged`]). First, a natively joined seat's runtime-session link follows the harness session this
-/// call came from (gen3 policy.py `_observe` -> `record.note_runtime_session`, [`runtime_session::note`]).
-pub fn after(global_dir: &Path, s: &Settlement) {
-    // A subagent's call (its payload names an agent_id) speaks for the subagent, never for the seat's own harness session:
-    // noting it would move the seat's link onto the subagent's (neon 7dba10bb P1).
+pub fn after(env: &record::Env<'_>, s: &Settlement) {
+    let global_dir = env.global_dir;
     let subagent = s.payload.get("agent_id").is_some_and(truthy);
     if let (false, Some(canonical), Some(runtime)) = (subagent, s.canonical.as_deref(), s.payload.get("session_id").and_then(Value::as_str)) {
         runtime_session::note(global_dir, canonical, runtime);
@@ -273,21 +234,18 @@ pub fn after(global_dir: &Path, s: &Settlement) {
     }
     for effect in &s.after {
         match effect.op.as_str() {
-            saiddone::RECORD if ends => saiddone::record(global_dir, effect),
+            saiddone::RECORD if ends => saiddone::record_under(global_dir, effect, saiddone::ledger_max_bytes(env.settings)),
             saiddone::SWALLOW => saiddone::swallow_logged(global_dir, effect),
             _ => {}
         }
     }
 }
 
-/// Both halves, for an answer made elsewhere and already gone (`hook.after`, gen3 settle.py `_after_only_inner`).
 pub fn records(env: &record::Env<'_>, s: &Settlement) {
     committed_inner(env, s, true);
-    after(env.global_dir, s);
+    after(env, s);
 }
 
-/// The `record_event` writes settlement makes itself, with the call in hand (the effect sink sees no payload): the
-/// `record` rung's three (rules/record.ts), gen3's `post_record` (settle.py:146-170).
 const RUNG_WRITES: &[&str] = &["record", "firelog.followed", "fabbind.observe"];
 
 /// Whether settlement owns an effect, so the executor skips it: the record rung's writes ([`RUNG_WRITES`]), made once the
@@ -327,31 +285,30 @@ pub fn answered(env: &record::Env<'_>, s: &Settlement, delivered: bool, fold_wai
     for effect in s.after.iter().filter(|e| e.op == crate::powercompact::SCORE && delivered) {
         crate::powercompact::settle_score(env.state_root, effect, fold_wait);
     }
+    for effect in s.after.iter().filter(|e| e.op == crate::powercompact::INCIDENT && delivered) {
+        crate::powercompact::settle_incident(env.global_dir, effect);
+    }
 }
 
-/// Whether a front state root is bound (`HooksDuty::at_state_root`): the fold fallback is written only where the kept
-/// client reads it, never into the global dir an unbound duty stands in with (gen3: an unbound root writes nothing).
 fn fallback_bound(env: &record::Env<'_>) -> bool {
     env.state_root != env.global_dir
 }
 
-/// `key` is the settlement's after-work key ([`settle_key`]): the record's counters rewrite carries it as its
-/// `fx-applied` mark, so a settlement re-driven after a restart counts its call edge once (gen3 d0d0ec87221e), and a
-/// failed counters commit fails the record as gen3's journaled `post_record` failed its entry for the next drain.
 pub fn rung_writes(env: &record::Env<'_>, s: &Settlement, key: Option<&str>) -> Result<(), String> {
     if s.event == Event::Stop {
         stopreads::record(env, s);
         autofold_turn_ended(env, s);
+        endturn::at_stop(env, s);
+        // `edit_check.*`: the turn end runs every still-pending check for the session at once.
+        crate::editcheck::settle_stop(env.global_dir, s);
         return Ok(());
     }
     if s.event == Event::UserPromptSubmit {
         prompt::record(env, s);
-        // A prompt that goes on to the seat publishes its owner-question reads (gen3 settle.prompt_open).
         if !blocks(&s.action, s.exit) && !s.denied {
             ownerwords::record(env, s);
             ownerask::publish(env, s, s.chat_name.as_deref());
             directives::bind_prompt(env, s);
-            // The session's fold fallback, current for a fold the front will not answer (gen3 publish_carry).
             if fallback_bound(env) {
                 crate::powercompact::fallback::after_prompt(env.state_root, env.global_dir, env.settings, &s.payload, s.chat_name.as_deref());
             }
@@ -360,6 +317,8 @@ pub fn rung_writes(env: &record::Env<'_>, s: &Settlement, key: Option<&str>) -> 
     }
     if s.event == Event::PreCompact {
         prompt::precompact_reset(env, s);
+    } else if s.event == Event::PostCompact {
+        prompt::postcompact_reset(env, s);
     }
     // A compaction's capture (crate::powercompact), once the answer has left; a carried fold settles by its response
     // ([`answered`]).
@@ -369,8 +328,6 @@ pub fn rung_writes(env: &record::Env<'_>, s: &Settlement, key: Option<&str>) -> 
             crate::powercompact::fallback::after_precompact(env.state_root, env.global_dir, env.settings, effect);
         }
     }
-    // A power-compact start's own rules restore and pointer, written to the fold fallback once its answer has left
-    // (gen3 f3ad2b5c3eac start_answer's settle write), generation-ordered so an older publish cannot land over it.
     for effect in s.after.iter().filter(|e| e.op == crate::powercompact::RULES_FILE) {
         if fallback_bound(env) {
             let text = |k: &str| effect.args.get(k).and_then(Value::as_str).unwrap_or("");
@@ -384,6 +341,10 @@ pub fn rung_writes(env: &record::Env<'_>, s: &Settlement, key: Option<&str>) -> 
     }
     if !matches!(s.event, Event::PostToolUse | Event::PostToolUseFailure) {
         return Ok(());
+    }
+    // The end-of-turn hint's follow count: did this call run the assistant call's hinted tool?
+    if s.event == Event::PostToolUse {
+        endturn::follow(env, &s.payload);
     }
     owed::work(env.global_dir, s);
     let mut payload = s.payload.clone();
@@ -407,9 +368,6 @@ pub fn rung_writes(env: &record::Env<'_>, s: &Settlement, key: Option<&str>) -> 
     Ok(())
 }
 
-/// Gen3 `stop._fold_due` -> `autofold.Pass.fire` -> `Watch.run`: a non-blocking Stop for a named seat wakes the
-/// turn-end autofold sweep when `compaction.fold_auto` (default true) or `compaction.fold_seat_words` is set,
-/// ensuring the three sweep latches exist on disk without overwriting pre-existing state. Fail-open.
 fn autofold_turn_ended(env: &record::Env<'_>, s: &Settlement) {
     if blocks(&s.action, s.exit) || s.denied || !s.chat_name.as_deref().is_some_and(|n| !n.is_empty()) {
         return;
@@ -427,28 +385,33 @@ fn autofold_turn_ended(env: &record::Env<'_>, s: &Settlement) {
     if std::fs::create_dir_all(&state_dir).is_err() {
         return;
     }
-    let defaults = [
-        ("autofold-gate.json", serde_json::json!({"moving": [], "stops": {}})),
-        ("autofold-fill.json", serde_json::json!({})),
-        ("autofold-decisions.json", serde_json::json!({})),
-    ];
-    for (name, doc) in defaults {
-        let path = state_dir.join(name);
-        if std::fs::symlink_metadata(&path).is_ok() {
-            continue;
-        }
-        let Ok(_held) = LockGuard::exclusive_until(
-            &state_dir.join(format!("{name}.lock")),
+    let gate_path = env.global_dir.join(".state/autofold-gate.json");
+    if std::fs::symlink_metadata(&gate_path).is_err() {
+        if let Ok(_held) = LockGuard::exclusive_until(
+            &state_dir.join("autofold-gate.json.lock"),
             Instant::now() + LOCK_WAIT,
             LOCK_STEP,
-        ) else {
-            continue;
-        };
-        if std::fs::symlink_metadata(&path).is_ok() {
-            continue;
+        ) {
+            if std::fs::symlink_metadata(&gate_path).is_err() {
+                let doc = serde_json::json!({"moving": [], "stops": {}});
+                let body = format!("{}\n", pyjson::dumps_spaced(&PyJson::from(&doc)));
+                let _ = atomic_write_no_sync(&gate_path, body.as_bytes(), 0o600);
+            }
         }
-        let body = format!("{}\n", pyjson::dumps_spaced(&PyJson::from(&doc)));
-        let _ = atomic_write_no_sync(&path, body.as_bytes(), 0o600);
+    }
+    let fill_path = env.global_dir.join(".state/autofold-fill.json");
+    if std::fs::symlink_metadata(&fill_path).is_err() {
+        if let Ok(_held) = LockGuard::exclusive_until(
+            &state_dir.join("autofold-fill.json.lock"),
+            Instant::now() + LOCK_WAIT,
+            LOCK_STEP,
+        ) {
+            if std::fs::symlink_metadata(&fill_path).is_err() {
+                let doc = serde_json::json!({});
+                let body = format!("{}\n", pyjson::dumps_spaced(&PyJson::from(&doc)));
+                let _ = atomic_write_no_sync(&fill_path, body.as_bytes(), 0o600);
+            }
+        }
     }
 }
 
@@ -480,9 +443,6 @@ pub(super) fn append_to(path: &Path, options: &mut std::fs::OpenOptions) -> Opti
     fleetd_infra::fs::open_no_follow(path, options.append(true).create(true), false).ok()
 }
 
-/// A whole-file replace by one rename and never synced (gen3 `pk.atomic_write`, `chat_delivery.py:publish`): creates
-/// missing parent directories as `pk.atomic_write` does (`os.makedirs(..., exist_ok=True)`), and omits the fsyncs that
-/// stall per-call hook answers.
 pub(crate) fn atomic_write_no_sync(path: &Path, data: &[u8], mode: u32) -> std::io::Result<()> {
     if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
         std::fs::create_dir_all(parent)?;
@@ -490,16 +450,11 @@ pub(crate) fn atomic_write_no_sync(path: &Path, data: &[u8], mode: u32) -> std::
     replace_unsynced(path, data, ReplaceOptions { mode }).map_err(std::io::Error::other)
 }
 
-/// `pk.write_json`: indent 2 and a newline, replaced whole by one rename and never synced, as gen3 writes it
-/// (`pk.atomic_write`): these are per-call records, several on a hook's answer path, and two fsyncs each were most of
-/// the answer-commit cost.
 pub(super) fn write(path: &Path, doc: &PyJson) {
     let text = format!("{}\n", pyjson::dumps_indented(doc, 2));
     let _ = replace_unsynced(path, text.as_bytes(), ReplaceOptions { mode: 0o644 });
 }
 
-/// `pk.write_json` that reports the rename's failure: the commit point a journaled call edge fails on (gen3
-/// d0d0ec87221e `post_record`'s `Err`), where [`write`]'s best-effort drop is right for every other record.
 pub(super) fn write_checked(path: &Path, doc: &PyJson) -> Result<(), String> {
     let text = format!("{}\n", pyjson::dumps_indented(doc, 2));
     replace_unsynced(path, text.as_bytes(), ReplaceOptions { mode: 0o644 })
@@ -522,7 +477,6 @@ fn stamp(entry: &PyJson) -> f64 {
 
 pub(super) use crate::facts::truthy;
 
-/// gen3 `pk.slug(s, cap=60)`: [A-Za-z0-9_-] kept, every other char '-', trimmed of '-', lowercased, capped at 60.
 pub(crate) fn pk_slug(s: &str) -> String {
     let replaced: String = s.chars().map(|c| if c.is_ascii_alphanumeric() || c == '_' || c == '-' { c } else { '-' }).collect();
     let cut: String = replaced.trim_matches('-').to_ascii_lowercase().chars().take(60).collect();
@@ -560,7 +514,7 @@ pub struct Failure<'a> {
     pub prompt: Option<&'a Value>,
 }
 
-const FAILURE_FIELDS: &[&str] = &["turn-ended-error", "turn-ended-text", "turn-ended-prompt"];
+const FAILURE_FIELDS: &[&str] = &["turn-ended-error", "turn-ended-text", "turn-ended-prompt", "turn-ended-error-streak"];
 
 /// `record.turn_close`: the turn-end edge in counters.json, on the file's own evidence, never moving backwards.
 pub fn turn_close(global_dir: &Path, session: &str, failure: Option<&Failure<'_>>, at: f64) {
@@ -581,31 +535,38 @@ pub fn turn_close(global_dir: &Path, session: &str, failure: Option<&Failure<'_>
     if stamp_of(doc.get("turn-ended-at")) >= at {
         return;
     }
+    let prev_error = doc.get("turn-ended-error").and_then(PyJson::as_str).map(str::to_owned);
+    let prev_text = doc.get("turn-ended-text").and_then(PyJson::as_str).map(str::to_owned);
+    let prev_streak = py_int(doc.get("turn-ended-error-streak"));
     doc.set("turn-ended-at", PyJson::Float(at));
     if let PyJson::Object(pairs) = &mut doc {
         pairs.retain(|(k, _)| !FAILURE_FIELDS.contains(&k.as_str()));
     }
     if let Some(fail) = failure {
-        let error = fail.error.filter(|v| truthy(v)).map_or_else(|| "unknown".to_string(), py_str);
-        doc.set("turn-ended-error", PyJson::Str(error.chars().take(80).collect()));
+        let error: String = fail.error.filter(|v| truthy(v)).map_or_else(|| "unknown".to_string(), py_str).chars().take(80).collect();
+        doc.set("turn-ended-error", PyJson::Str(error.clone()));
         let text = fail.text.filter(|v| truthy(v)).map(py_str).unwrap_or_default();
-        let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
-        doc.set("turn-ended-text", PyJson::Str(text.chars().take(400).collect()));
+        let text: String = text.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(400).collect();
+        doc.set("turn-ended-text", PyJson::Str(text.clone()));
         if let Some(prompt) = fail.prompt.filter(|v| truthy(v)) {
             doc.set("turn-ended-prompt", PyJson::Str(py_str(prompt).chars().take(80).collect()));
+        }
+        if let Some(prev_err) = prev_error.as_deref() {
+            let prev_src = prev_text.as_deref().filter(|s| !s.is_empty()).unwrap_or(prev_err);
+            let cur_src = if !text.is_empty() { text.as_str() } else { error.as_str() };
+            let prev_sig = fleetd_seats::state::api_error_signature(prev_src);
+            let cur_sig = fleetd_seats::state::api_error_signature(cur_src);
+            if !cur_sig.is_empty() && prev_sig == cur_sig {
+                let streak = prev_streak.max(1) + 1;
+                doc.set("turn-ended-error-streak", PyJson::int(streak));
+            }
         }
     }
     write(&path, &doc);
 }
 
-/// The `stop_turn_ended` op's sequence (`next_op_id`'s counter, gen3 `settle_batch2_wired.rs:43`).
 static TURN_ENDED_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
-/// `stop_turn_ended` (gen3 `settle_batch2_wired.rs:3045`; gen3 pushes the op only when
-/// `judge.native_after_writes_batch2` is on, gen3 `policy.rs:2354`): the Stop's turn end, appended as one
-/// canonical row (keys sorted, `at` rounded to 3 places, the `op_id` gen3's `next_op_id("turnend")` mints)
-/// to `.state/turn-ended.jsonl`. gen3 journals the append through `WriteJournal`; the row is the ledger's
-/// content, so the append writes it whole.
 pub fn turn_ended(state_root: &Path, session: &str, seat: Option<&str>, at: f64) -> Result<(), String> {
     if session.is_empty() {
         return Ok(());
@@ -679,8 +640,6 @@ pub fn turn_open(global_dir: &Path, payload: &Map<String, Value>, at: f64) {
     write(&path, &doc);
 }
 
-/// `pretool.tool_open`: an allowed guarded call in flight, skipping calls already in `closed-tools.json`
-/// when `check_closed` is set (`hook.after` async settlement, gen3 `pretool.py:32-51` `at is not None`).
 pub fn tool_open(global_dir: &Path, session: &str, tool: &str, tool_id: &str, at: f64, check_closed: bool) {
     if session.is_empty() || tool.is_empty() || tool_id.is_empty() {
         return;

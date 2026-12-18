@@ -1,17 +1,3 @@
-//! `fleet hooks` (gen3 `fleetd/hookverbs.py`): who answers each hook event, and what this front's answers cost.
-//!
-//! Gen3 served three reads here, by real use (about 13 a day): `status` (bare included), `latency` and `unanswered`.
-//! Every gen 1 spelling is refused with what serves it now. Each read is a record something else writes:
-//!
-//!   - this duty's own counters (`hook.stats`, [`crate::duty::HooksDuty::stats`]);
-//!   - the client's NO ANSWER rows (gen3 client/internal/hookcount): `<state root>/hooks-unanswered.jsonl` and its `.1`;
-//!   - the door's hook switch records (`<artifacts>/seat-moves/hooks/*.json`) and its release journal
-//!     (`<artifacts>/journal.jsonl`), whose flips are the front's own windows of NO ANSWER, `<artifacts>` being the
-//!     door's artifact root (`seats.artifact_root`, [`artifact_root`]);
-//!   - the settings catalog law's refusals (fleetd-store's `settings-refused.jsonl`).
-//!
-//! The unanswered classification ([`classify`]) is gen3's ONE RULE (11-25): every surface that counts the ledger counts
-//! by it, so a seat is blamed only for its own misses.
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -28,7 +14,6 @@ use serde_json::{json, Map, Value};
 /// `invocation:routes:fleet friction`); `friction` answers through [`crate::friction::serve`].
 pub const VERBS: [&str; 2] = ["hooks", "friction"];
 
-/// The client's NO ANSWER ledger beneath the front's state root (gen3 `UNANSWERED`).
 pub const UNANSWERED: &str = "hooks-unanswered.jsonl";
 
 pub const USAGE: &str = "usage: fleet hooks [status] [--json] | latency [--json] | unanswered [--hours H] [--json]
@@ -36,7 +21,6 @@ pub const USAGE: &str = "usage: fleet hooks [status] [--json] | latency [--json]
   latency     calls and mean wall and CPU ms per event, since this fleetd started
   unanswered  the client's NO ANSWER rows per event and reason, over the last H hours (default 24)";
 
-/// Gen 1's spellings, each with what serves it now (gen3 `GONE`).
 const GONE: [(&str, &str); 10] = [
     ("install", "the release door renders every hook command on deploy (`fab release door deploy`); a seat's own install would take the switch out of its settings file until the next deploy"),
     ("sync", "the release door renders every hook command on deploy (`fab release door deploy`); there is no second set to reconcile"),
@@ -64,21 +48,14 @@ const JOURNAL_TAIL_BYTES: u64 = 4 << 20;
 const SWITCHED_MAX_BYTES: u64 = 4 << 20;
 /// The kinds of NO ANSWER row, the one classification every reader counts by.
 pub const KINDS: [&str; 5] = ["own", "correlated", "front", "seatless", "cli"];
-/// How many of the catalog law's refusals `status` names (gen3 `refused_rows(limit=50)`).
 const REFUSED_SHOWN: usize = 50;
-/// A gen 1 hook wrapper in a rendered hook command (gen3 `GEN1_HOOK`: `/bin/fleet-hook` not followed by a word character
-/// or a dash).
-const GEN1_HOOK: &str = "/bin/fleet-hook";
+const EARLY_HOOK: &str = "/bin/fleet-hook";
 
-/// One door switch record: the settings file it names, the seats it serves, and the events whose command runs gen 1's
-/// hook wrapper (None when the file does not read).
 type Switched = (String, Vec<String>, Option<Vec<String>>);
 
 /// The setting naming the door's artifact root, relative to the global dir.
 pub const ARTIFACT_ROOT_KEY: &str = "seats.artifact_root";
 
-/// The door's artifact root when `seats.artifact_root` is empty: gen3's sidecar binds the verb to
-/// `os.path.join(global_dir, setting or "artifacts/fleet")` (fleetd/bones/sidecar.py:483-484).
 const ARTIFACT_ROOT_WHEN_EMPTY: &str = "artifacts/fleet";
 
 /// The door's artifact root the verb reads: `seats.artifact_root` beneath the global dir (an absolute one stands, as
@@ -156,7 +133,6 @@ pub fn serve(places: &Places, front: &dyn Fn() -> Front, args: &[String], now: f
     }
 }
 
-/// gen3 `refused(text)`: the text on stderr, one note per line, exit 2.
 fn refused(text: &str) -> CliAnswer {
     CliAnswer {
         lines: Vec::new(),
@@ -165,7 +141,6 @@ fn refused(text: &str) -> CliAnswer {
     }
 }
 
-/// gen3 `json_answer`: `json.dumps(value, indent=2, sort_keys=True)`, one stdout line per line.
 fn json_answer(value: &Value) -> CliAnswer {
     CliAnswer::out(0, dumps_value(value, Some(2), true).split('\n').map(str::to_owned).collect())
 }
@@ -178,12 +153,10 @@ enum Scan {
     Help,
     /// A flag that wants one value got none, or came twice.
     Bad,
-    /// An unknown `--` word (gen3 raised NotMoved to an older release; gen5 has none, so it is a usage refusal).
     Unknown(String),
     Args(Vec<String>, BTreeMap<String, String>),
 }
 
-/// gen3 `parse(args, valued, flags)` (fleetd/seats/verbs.py): positionals and the flags seen; a help word stops it.
 fn parse(args: &[String], valued: &[&str], flags: &[&str]) -> Scan {
     let mut out = Vec::new();
     let mut seen = BTreeMap::new();
@@ -229,7 +202,7 @@ fn status(places: &Places, front: &Front, as_json: bool) -> CliAnswer {
     if as_json {
         let switched: Vec<Value> = files
             .iter()
-            .map(|(path, seats, gen1)| json!({"path": path, "seats": seats, "gen1_events": gen1}))
+            .map(|(path, seats, early)| json!({"path": path, "seats": seats, "early_events": early}))
             .collect();
         let refused_flat: Vec<Value> = refused_flat.iter().map(redacted).map(|row| val::to_serde(&row)).collect();
         return json_answer(&json!({
@@ -304,8 +277,6 @@ fn status(places: &Places, front: &Front, as_json: bool) -> CliAnswer {
             "flat settings refused by the catalog law: {} (the fold's answer stands; fix the file)",
             refused_flat.len()
         ));
-        // gen3 "  %s = %r: %s" % (row["key"], row.get("value"), row.get("why")), with the refused value's type in place
-        // of its contents ([`redacted`]); the why as its str, absent read as None.
         for row in refused_flat.iter().map(redacted) {
             let value = format!("<{}>", row.get("type").and_then(PyJson::as_str).unwrap_or("NoneType"));
             let why = row.get("why").map_or_else(|| "None".to_owned(), val::str_py);
@@ -315,7 +286,6 @@ fn status(places: &Places, front: &Front, as_json: bool) -> CliAnswer {
     CliAnswer::out(0, lines)
 }
 
-/// gen3 `_latency_lines`: each event with calls, the busiest first, with its mean wall and CPU ms.
 fn latency_lines(stats: &Value) -> Vec<String> {
     let mut rows: Vec<(String, f64, f64, f64)> = stats
         .get("events")
@@ -346,7 +316,6 @@ fn latency_lines(stats: &Value) -> Vec<String> {
     }
 }
 
-/// gen3 `_clock`: `MM-DD HH:MM` in the process's local time, `?` when unknown.
 fn clock(at: Option<f64>) -> String {
     let Some(at) = at.filter(|a| a.is_finite() && *a != 0.0) else {
         return "?".into();
@@ -363,11 +332,8 @@ fn clock(at: Option<f64>) -> String {
     format!("{m:02}-{d:02} {:02}:{:02}", secs / 3600, secs % 3600 / 60)
 }
 
-/// A state file's whole bytes, as gen3 reads it, through fleetd-infra's no-follow open: a symlink, a FIFO, a device or a
-/// directory, or a file that does not read, is none.
 fn state_whole(path: &Path) -> Option<Vec<u8>> {
     use std::io::Read as _;
-    // fail-open-allow: gen3 hookverbs.py:147-166 switched_files reads a record inside try/except OSError, and hooks/settings.py:142-148 refused_rows answers [] "when the file is absent or unreadable"; a file that does not read is no events / no refused rows, as gen3 answers
     let mut file = fleetd_infra::fs::open_no_follow(path, std::fs::OpenOptions::new().read(true), true).ok()?;
     if !file.metadata().ok()?.is_file() {
         return None;
@@ -377,16 +343,12 @@ fn state_whole(path: &Path) -> Option<Vec<u8>> {
     Some(out)
 }
 
-/// A journal's text, its last [`JOURNAL_TAIL_BYTES`] when it is longer (the line the cut splits dropped, as gen3 reads a
-/// line before the tail); none when it does not read.
 fn state_tail(path: &Path) -> Option<String> {
     let (raw, cut) = fleetd_infra::fs::read_no_follow(path, JOURNAL_TAIL_BYTES, true).ok()?;
     let start = if cut { raw.iter().position(|b| *b == b'\n').map_or(raw.len(), |i| i + 1) } else { 0 };
     Some(String::from_utf8_lossy(&raw[start..]).into_owned())
 }
 
-/// gen3 `switched_files`: (settings path, seats, the events whose command runs gen 1's hook wrapper, or None when
-/// the file does not read) for each door switch record.
 fn switched_files(artifacts: &Path) -> Vec<Switched> {
     let Ok(dir) = fs::read_dir(artifacts.join("seat-moves").join("hooks")) else {
         return Vec::new();
@@ -407,7 +369,7 @@ fn switched_files(artifacts: &Path) -> Vec<Switched> {
             .and_then(Value::as_array)
             .map(|a| a.iter().map(|s| s.as_str().map(str::to_owned).unwrap_or_else(|| s.to_string())).collect())
             .unwrap_or_default();
-        let gen1 = fleetd_infra::fs::shared_target(Path::new(path))
+        let early = fleetd_infra::fs::shared_target(Path::new(path))
             .ok()
             .and_then(|target| fleetd_infra::fs::read_no_follow(&target, SWITCHED_MAX_BYTES, false).ok())
             .and_then(|(b, _)| serde_json::from_slice::<Value>(&b).ok())
@@ -423,7 +385,7 @@ fn switched_files(artifacts: &Path) -> Vec<Switched> {
                         groups.iter().filter_map(Value::as_object).any(|group| {
                             group.get("hooks").and_then(Value::as_array).is_some_and(|hooks| {
                                 hooks.iter().filter_map(Value::as_object).any(|hook| {
-                                    hook.get("command").and_then(Value::as_str).is_some_and(runs_gen1)
+                                    hook.get("command").and_then(Value::as_str).is_some_and(runs_early)
                                 })
                             })
                         })
@@ -434,22 +396,17 @@ fn switched_files(artifacts: &Path) -> Vec<Switched> {
             events.sort();
             Some(events)
         });
-        out.push((path.to_owned(), seats, gen1));
+        out.push((path.to_owned(), seats, early));
     }
     out
 }
 
-/// Whether a command names gen 1's hook wrapper: `/bin/fleet-hook` not followed by a word character or a dash.
-fn runs_gen1(command: &str) -> bool {
-    command.match_indices(GEN1_HOOK).any(|(at, _)| {
-        command[at + GEN1_HOOK.len()..].chars().next().is_none_or(|c| !(c.is_alphanumeric() || c == '_' || c == '-'))
+fn runs_early(command: &str) -> bool {
+    command.match_indices(EARLY_HOOK).any(|(at, _)| {
+        command[at + EARLY_HOOK.len()..].chars().next().is_none_or(|c| !(c.is_alphanumeric() || c == '_' || c == '-'))
     })
 }
 
-/// The catalog law's refusals (fleetd-store `settings-refused.jsonl` beneath the global dir's `.state`), as gen3's
-/// `_refused_flat` lists them: the journal's last [`REFUSED_SHOWN`] rows that name a key (`refused_rows(limit=50)`), each
-/// (key, why) once, the first kept; none when the file is absent or does not read. Each row as the file holds it, its
-/// members in their order, so a value reads as Python read it.
 fn refused_rows(global_dir: &Path) -> Vec<PyJson> {
     let path = global_dir.join(".state").join(fleetd_store::settings::products::REFUSED_LEDGER);
     let Some(text) = state_whole(&path).map(|b| String::from_utf8_lossy(&b).into_owned()) else {
@@ -505,7 +462,6 @@ fn rows(state_root: &Path, hours: f64, now: f64) -> Vec<Map<String, Value>> {
     out
 }
 
-/// gen3 `_why_of`: an unavailable hook's detail, a held miss's always-hold denial, else the why.
 fn why_of(row: &Map<String, Value>) -> String {
     let why = match row.get("why") {
         Some(Value::String(s)) if !s.is_empty() => s.clone(),
@@ -522,8 +478,6 @@ fn why_of(row: &Map<String, Value>) -> String {
     why
 }
 
-/// gen3 `front_windows`: each release flip the journal records (`flip-intent` or `restart-pending` to the next
-/// `restart-complete`), widened, in ms; None when the journal does not read (the front evidence is unread).
 fn front_windows(journal: &Path) -> Option<Vec<(f64, f64)>> {
     let raw = state_tail(journal)?;
     let mut out = Vec::new();
@@ -548,7 +502,6 @@ fn front_windows(journal: &Path) -> Option<Vec<(f64, f64)>> {
     Some(out)
 }
 
-/// gen3 `classify`: each row's kind, in the rows' order (the module doc's ONE RULE).
 pub fn classify(rows: &[Map<String, Value>], windows: Option<&[(f64, f64)]>) -> Vec<&'static str> {
     let stamps: Vec<(f64, String, bool)> = rows
         .iter()
@@ -697,7 +650,7 @@ mod tests {
     }
 
     #[test]
-    fn classify_follows_gen3s_one_rule() {
+    fn classify_follows_priors_one_rule() {
         let rows = vec![
             row(1_000.0, "a", "hook_unavailable"),
             row(2_000.0, "b", "hook_unavailable"),
@@ -725,11 +678,11 @@ mod tests {
     }
 
     #[test]
-    fn gen1_wrapper_is_named_only_whole() {
-        assert!(runs_gen1("/home/x/bin/fleet-hook PreToolUse"));
-        assert!(runs_gen1("/home/x/bin/fleet-hook"));
-        assert!(!runs_gen1("/home/x/bin/fleet-hooks"));
-        assert!(!runs_gen1("/home/x/bin/fleet-hook-v2"));
+    fn early_wrapper_is_named_only_whole() {
+        assert!(runs_early("/home/x/bin/fleet-hook PreToolUse"));
+        assert!(runs_early("/home/x/bin/fleet-hook"));
+        assert!(!runs_early("/home/x/bin/fleet-hooks"));
+        assert!(!runs_early("/home/x/bin/fleet-hook-v2"));
     }
 }
 

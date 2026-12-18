@@ -2,8 +2,7 @@
 //! and `shared checkout` (zero-subprocess git ref + index check over `shared_ff.checkout` or the
 //! live release manifest's `home_repo`) alongside `pane host`, `seats`, and `listeners`.
 
-use crate::backing::PageData;
-use fleetd_infra::fs::read_no_follow;
+use crate::backing::{read_cached_bounded_bytes, PageData, ReadError};
 use fleetd_infra::json::truthy;
 use fleetd_infra::time::state_age;
 use fleetd_seats::gather::{Watched, UPSTREAM_CLEAR, UPSTREAM_DARK};
@@ -116,13 +115,13 @@ impl<'a> SettingsView<'a> {
             Ok(None)
         } else {
             let path = global_dir.join("settings.json");
-            match read_no_follow(&path, MAX_SETTINGS_BYTES, false) {
-                Ok((bytes, _)) => match serde_json::from_slice::<Value>(&bytes) {
+            match read_cached_bounded_bytes(&path, MAX_SETTINGS_BYTES as usize) {
+                Ok(bytes) => match serde_json::from_slice::<Value>(&bytes) {
                     Ok(Value::Object(m)) => Ok(Some(m)),
                     Ok(_) => Err(format!("{} is not a JSON object", path.display())),
                     Err(e) => Err(format!("{}: {e}", path.display())),
                 },
-                Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
+                Err(ReadError::NotFound) => Ok(None),
                 Err(e) => Err(format!("{}: {e}", path.display())),
             }
         };
@@ -266,7 +265,7 @@ fn own_release_home_repo() -> Option<PathBuf> {
         return None;
     }
     let manifest = bin.parent()?.join("artifact-manifest.json");
-    let (bytes, _) = match read_no_follow(&manifest, MAX_MANIFEST_BYTES, false) {
+    let bytes = match read_cached_bounded_bytes(&manifest, MAX_MANIFEST_BYTES as usize) {
         Ok(v) => v,
         Err(_) => return None,
     };
@@ -305,8 +304,8 @@ fn resolve_git_ref(gitdir: &Path, ref_name: &str, depth: u8) -> Result<String, S
         return Err(format!("invalid ref name {ref_name}"));
     }
     let loose = gitdir.join(ref_name);
-    match read_no_follow(&loose, MAX_REF_BYTES, false) {
-        Ok((bytes, _)) => {
+    match read_cached_bounded_bytes(&loose, MAX_REF_BYTES as usize) {
+        Ok(bytes) => {
             let text = String::from_utf8_lossy(&bytes);
             let trimmed = text.trim();
             if let Some(target) = trimmed.strip_prefix("ref:") {
@@ -317,13 +316,13 @@ fn resolve_git_ref(gitdir: &Path, ref_name: &str, depth: u8) -> Result<String, S
             }
             return Err(format!("malformed loose ref {}", loose.display()));
         }
-        Err(e) if e.kind() == ErrorKind::NotFound => {}
+        Err(ReadError::NotFound) => {}
         Err(e) => return Err(format!("{}: {e}", loose.display())),
     }
     let packed = gitdir.join("packed-refs");
-    let (bytes, _) = match read_no_follow(&packed, MAX_PACKED_REFS_BYTES, false) {
+    let bytes = match read_cached_bounded_bytes(&packed, MAX_PACKED_REFS_BYTES as usize) {
         Ok(v) => v,
-        Err(e) if e.kind() == ErrorKind::NotFound => {
+        Err(ReadError::NotFound) => {
             return Err(format!("{ref_name} not found (no loose ref or packed-refs)"));
         }
         Err(e) => return Err(format!("{}: {e}", packed.display())),
@@ -362,6 +361,7 @@ fn safe_rel_path(bytes: &[u8]) -> Option<&Path> {
     Some(p)
 }
 
+#[derive(Debug)]
 enum IndexState {
     Clean,
     Dirty(String),
@@ -370,9 +370,9 @@ enum IndexState {
 
 fn check_index_clean(repo: &Path, gitdir: &Path) -> IndexState {
     let idx_path = gitdir.join("index");
-    let (raw, _) = match read_no_follow(&idx_path, MAX_INDEX_BYTES, false) {
+    let raw = match read_cached_bounded_bytes(&idx_path, MAX_INDEX_BYTES as usize) {
         Ok(v) => v,
-        Err(e) if e.kind() == ErrorKind::NotFound => {
+        Err(ReadError::NotFound) => {
             return IndexState::Unknown(format!("{} has no git index", repo.display()));
         }
         Err(e) => {
@@ -548,8 +548,8 @@ fn names_remote(gitdir: &Path, remote: &str) -> bool {
     if gitdir.join("refs").join("remotes").join(remote).exists() {
         return true;
     }
-    let packed = read_no_follow(&gitdir.join("packed-refs"), MAX_PACKED_REFS_BYTES, false)
-        .map(|(b, _)| String::from_utf8_lossy(&b).into_owned())
+    let packed = read_cached_bounded_bytes(&gitdir.join("packed-refs"), MAX_PACKED_REFS_BYTES as usize)
+        .map(|b| String::from_utf8_lossy(&b).into_owned())
         .unwrap_or_default();
     packed.contains(&format!(" refs/remotes/{remote}/"))
 }
@@ -629,8 +629,8 @@ fn shared_checkout_signal(global_dir: &Path, cfg: &SettingsView<'_>) -> (&'stati
     }
 
     let head_path = gitdir.join("HEAD");
-    let head_bytes = match read_no_follow(&head_path, MAX_REF_BYTES, false) {
-        Ok((b, _)) => b,
+    let head_bytes = match read_cached_bounded_bytes(&head_path, MAX_REF_BYTES as usize) {
+        Ok(b) => b,
         Err(e) => return ("UNKNOWN", format!("shared checkout {} HEAD unreadable: {e}", repo.display())),
     };
     let head_raw = String::from_utf8_lossy(&head_bytes);
@@ -798,4 +798,108 @@ pub(crate) fn enrich_readiness(
             "trouble": trouble_seats,
         }),
     );
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod readiness_cache_tests {
+    use super::*;
+    use std::time::Duration;
+
+    fn thread_rchar() -> u64 {
+        fleetd_infra::proc::thread_read_bytes().expect("/proc/thread-self/io readable")
+    }
+
+    /// Build a minimal valid git v2 index (`DIRC` header + `count` clean entries pointing at existing files)
+    /// padded via a trailing extension so the index is > 512 KiB.
+    fn write_large_clean_index(repo: &Path, gitdir: &Path) {
+        let tracked = repo.join("README.md");
+        fs::write(&tracked, b"hello\n").unwrap();
+        let meta = fs::symlink_metadata(&tracked).unwrap();
+        let mtime_s = u32::try_from(meta.mtime()).unwrap_or(0);
+        let mtime_n = u32::try_from(meta.mtime_nsec()).unwrap_or(0);
+        let size = u32::try_from(meta.len()).unwrap_or(0);
+        let mode: u32 = 0o100644;
+        let name = b"README.md";
+
+        let mut buf = Vec::with_capacity(600 << 10);
+        buf.extend_from_slice(b"DIRC");
+        buf.extend_from_slice(&2u32.to_be_bytes());
+        buf.extend_from_slice(&1u32.to_be_bytes());
+
+        // One 62-byte fixed header + name + NUL padded to 8-byte boundary.
+        let mut ent = Vec::new();
+        ent.extend_from_slice(&0u32.to_be_bytes()); // ctime_s
+        ent.extend_from_slice(&0u32.to_be_bytes()); // ctime_n
+        ent.extend_from_slice(&mtime_s.to_be_bytes());
+        ent.extend_from_slice(&mtime_n.to_be_bytes());
+        ent.extend_from_slice(&0u32.to_be_bytes()); // dev
+        ent.extend_from_slice(&0u32.to_be_bytes()); // ino
+        ent.extend_from_slice(&mode.to_be_bytes());
+        ent.extend_from_slice(&0u32.to_be_bytes()); // uid
+        ent.extend_from_slice(&0u32.to_be_bytes()); // gid
+        ent.extend_from_slice(&size.to_be_bytes());
+        ent.extend_from_slice(&[0u8; 20]); // oid
+        ent.extend_from_slice(&u16::try_from(name.len()).unwrap().to_be_bytes()); // flags
+        ent.extend_from_slice(name);
+        ent.push(0);
+        while ent.len() % 8 != 0 {
+            ent.push(0);
+        }
+        buf.extend_from_slice(&ent);
+
+        // Append a valid root TREE extension ("" NUL "1 0\n" + 20-byte tree OID) followed by
+        // a benign ~520 KiB padding extension + 20-byte checksum trailer so the index is > 512 KiB.
+        let mut tree_payload = Vec::from(&b"\x001 0\n"[..]);
+        tree_payload.extend_from_slice(&[0u8; 20]);
+        buf.extend_from_slice(b"TREE");
+        buf.extend_from_slice(&u32::try_from(tree_payload.len()).unwrap().to_be_bytes());
+        buf.extend_from_slice(&tree_payload);
+
+        let pad_payload = vec![b'p'; 520 << 10];
+        buf.extend_from_slice(b"pad ");
+        buf.extend_from_slice(&u32::try_from(pad_payload.len()).unwrap().to_be_bytes());
+        buf.extend_from_slice(&pad_payload);
+        buf.extend_from_slice(&[0u8; 20]);
+        fs::write(gitdir.join("index"), &buf).unwrap();
+    }
+
+    #[test]
+    fn readiness_git_index_uses_backing_file_cache_on_unchanged_checkout() {
+        let nanos = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let root = std::env::temp_dir().join(format!("g5-readiness-idx-cache-{}-{nanos}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let repo = root.join("checkout");
+        let gitdir = repo.join(".git");
+        fs::create_dir_all(gitdir.join("refs/heads")).unwrap();
+        fs::create_dir_all(gitdir.join("refs/remotes/origin")).unwrap();
+        let sha = "a".repeat(40);
+        fs::write(gitdir.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+        fs::write(gitdir.join("refs/heads/main"), format!("{sha}\n")).unwrap();
+        fs::write(gitdir.join("refs/remotes/origin/main"), format!("{sha}\n")).unwrap();
+        write_large_clean_index(&repo, &gitdir);
+
+        let settled = fleetd_infra::time::advance_test_clock(Duration::from_secs(3));
+
+        // Cold read parses the ~520 KiB git index from disk.
+        let b0 = thread_rchar();
+        let first = check_index_clean(&repo, &gitdir);
+        let cold_rchar = thread_rchar().saturating_sub(b0);
+        assert!(matches!(first, IndexState::Clean), "fixture index must read Clean, got {first:?}");
+        assert!(cold_rchar >= 500_000, "cold index read should read >= 500 KiB, got {cold_rchar}");
+
+        // 10 warm reads on unchanged checkout must hit stat-keyed cache, never re-read ~5.2 MiB.
+        let b1 = thread_rchar();
+        for _ in 0..10 {
+            let st = check_index_clean(&repo, &gitdir);
+            assert!(matches!(st, IndexState::Clean));
+        }
+        let warm_rchar = thread_rchar().saturating_sub(b1);
+        assert!(
+            warm_rchar < 64_000,
+            "10 warm check_index_clean calls on unchanged checkout must hit backing file cache (got {warm_rchar} B vs cold 1x {cold_rchar} B)"
+        );
+
+        drop(settled);
+        let _ = fs::remove_dir_all(&root);
+    }
 }

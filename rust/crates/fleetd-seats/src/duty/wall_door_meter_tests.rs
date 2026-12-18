@@ -1,8 +1,3 @@
-//! The wall door rests a seat until its own pool's metered reset, not the page's rounded wait (task/13834 item 3). Each
-//! tooth drives the door's own pass, `SeatsDuty::wall_door_turn`, with a recorded error page and a bound meter.
-//!
-//! THE INCIDENT (12-15): a seat at its weekly limit read "resets in 2 days" and was rested until 12-16T00:15Z. Its pool's
-//! meter named 12-15T08:43Z, and the pool refilled then: fifteen hours lost but for a person who looked.
 use super::*;
 use crate::wake::{read, rest, Reader};
 use crate::walldoor::{self, Door, Seams};
@@ -40,7 +35,7 @@ impl Drop for Estate {
 impl Estate {
     fn new(record: Value) -> Self {
         static SEQ: AtomicU64 = AtomicU64::new(0);
-        let root = std::env::temp_dir().join(format!("gen5-wall-meter-{}-{}", std::process::id(), SEQ.fetch_add(1, Ordering::Relaxed)));
+        let root = std::env::temp_dir().join(format!("current-wall-meter-{}-{}", std::process::id(), SEQ.fetch_add(1, Ordering::Relaxed)));
         let _ = fs::remove_dir_all(&root);
         let global = root.join("_global");
         let state = global.join("front");
@@ -213,4 +208,102 @@ fn a_seat_not_proven_on_this_hosts_login_keeps_the_stated_wait_and_asks_no_meter
         assert_eq!(e.rest().until, Some(stated()), "{case}: {}", e.rest().because);
         assert!(e.asked.borrow().is_empty(), "{case}: {:?}", e.asked.borrow());
     }
+}
+
+/// THE INCIDENT: a proxied seat hit its weekly limit and was woken 30 times in the next four and a half hours, each
+/// wake ending on this sentence. The hook record held it, and the reader handed the door its first 160 characters:
+/// the reset stands behind them, so the door dated nothing and never rested the seat.
+const PROXY_PAGE: &str = "API Error: Request rejected (429) \u{b7} [fleet proxy: local refusal, nothing sent upstream] no available credential for model-a via provider openai-compatible-vendor-go: 1 cooling down (reset in 19h27m46s) (last error: cached 4h32m14s ago: UsageLimitError: usage limit reached (weekly, resets in 4d 10h). To keep going now, an owner or admin can turn on Use balance at https://example.invalid/usage/limits";
+
+/// The door's pass over the seat's own hook record, as the front binds it.
+fn look_recorded(e: &Estate, page: &str, ended: f64, now: f64) -> Vec<String> {
+    let dir = e.global.join(".state/reflex-state/s-1");
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(dir.join("counters.json"), json!({"call-edges": 2, "turn-ended-at": ended, "turn-ended-error": "rate_limit", "turn-ended-prompt": "p-1", "turn-ended-text": page}).to_string()).unwrap();
+    let (lanes, tickets) = (|_: &str| (Vec::new(), None), |_: &str| (Some(Vec::new()), None));
+    let tell = |_: &str, text: &str, _: &str| e.told.borrow_mut().push(text.to_owned());
+    let seams = Seams { lanes: &lanes, tickets: &tickets, stop: None, resume: None, waker: None, quiet: None, tell: &tell };
+    let ending = |record: &Map<String, Value>| crate::health_read::recorded_failure(&e.global, record.get("session").and_then(Value::as_str).unwrap_or(""), now);
+    e.duty.wall_door_turn(&Door::new(&e.global), &seams, &ending, &|_, _, _| Err("no meter is bound here".into()), now)
+}
+
+fn proxied() -> Estate { Estate::new(json!({"harness": "claude-proxy", "session": "s-1"})) }
+
+/// Count real calls to the pane host, not just the notices the door sends to the lead. Give the same bound,
+/// empty pane a line before the refusal: zero sends during the night must not mean the fixture cannot type.
+#[test]
+fn a_night_of_reach_attempts_at_the_recorded_wall_sends_zero_lines() {
+    let e = Estate::new(json!({"harness": "claude-proxy", "session": "s-1", "pane_host": "orca", "handle": "term_1"}));
+    let host = super::wall_wake_tests::FakeHost::default();
+    let now = fleetd_infra::time::UtcTimestamp::now().unwrap().as_unix_f64().floor();
+    let reach = |at| {
+        let time = Cell::new(at);
+        let mut clock = crate::host::BoxClock { now: &mut || time.get(), sleep: &mut |s| time.set(time.get() + s) };
+        type_as(&e.duty, &host, SEAT, "beacons", "[reach] unread row", 10.0, &mut clock)
+    };
+    assert!(matches!(reach(now), TypeAs::Sent(_)), "the unwalled control must send");
+    assert_eq!(host.sends.replace(0), 1);
+    assert_eq!(PROXY_PAGE.chars().count(), 400);
+    // Each sent reach produces another refusal one second later. At the next five-minute reach the
+    // newest failure is only 299 seconds old: waiting for five quiet minutes can starve the door forever.
+    let mut ended = now - 1.0;
+    let mut held = 0;
+    for minute in 0..270 {
+        let at = now + f64::from(minute) * 60.0;
+        look_recorded(&e, PROXY_PAGE, ended, at);
+        if minute % 5 == 0 {
+            match reach(at) {
+                TypeAs::Held(_) => held += 1,
+                TypeAs::Sent(_) => ended = at + 1.0,
+                _ => panic!("the attempt was neither sent nor held"),
+            }
+        }
+    }
+    assert_eq!(host.sends.get(), 0, "lines typed through the weekly wall");
+    assert_eq!(held, 54, "every attempt must be held, not merely refused");
+}
+
+#[test]
+fn fresh_undated_refusals_keep_the_quiet_period_even_with_a_short_door_minimum() {
+    let e = proxied();
+    fs::write(e.global.join("settings.json"), json!({(walldoor::MIN_KEY): 60}).to_string()).unwrap();
+    let now = ended();
+    look_recorded(&e, "API Error: Request rejected (429)", now - 1.0, now);
+    assert!(matches!(read::rest_record(&e.global, SEAT), Reader::Absent));
+    look_recorded(&e, PROXY_PAGE, now - 1.0, now);
+    assert!(e.rest().until.is_some_and(|until| until > now));
+}
+
+#[test]
+fn a_proxied_seat_is_rested_until_the_reset_its_recorded_refusal_names_and_nothing_is_typed_there() {
+    let e = proxied();
+    let now = fleetd_infra::time::UtcTimestamp::now().unwrap().as_unix_f64().floor();
+    let ended = now - 600.0;
+    let lines = look_recorded(&e, PROXY_PAGE, ended, now);
+    let heard = 4.0 * 3600.0 + 32.0 * 60.0 + 14.0;
+    assert_eq!(e.rest().until, Some(ended - heard + (4.0 * 24.0 + 10.0) * 3600.0), "the later of its two resets, counted from when the vendor said it: {lines:?}");
+    let register = e.duty.register();
+    let hold = crate::host::Holds::hold_episode(&DutyHolds { duty: &e.duty, register: &register, waking: None }, SEAT).unwrap();
+    assert_eq!(hold.1.as_deref(), Some("rest"), "the one gate every typer asks holds the seat: {hold:?}");
+    let told = e.told.borrow().len();
+    for minute in 1..=270 { look_recorded(&e, PROXY_PAGE, ended, now + f64::from(minute) * 60.0); }
+    assert_eq!(e.told.borrow().len(), told, "its lead hears one wall once, not each look");
+}
+
+#[test]
+fn a_refusal_dates_its_wall_by_the_later_of_the_proxys_own_wait_and_the_vendors() {
+    let day = 86_400.0;
+    for (case, page, wait) in [
+        ("the proxy's own wait alone", "429 no available credential: 1 cooling down (reset in 19h27m46s)", 19.0 * 3600.0 + 27.0 * 60.0 + 46.0),
+        ("the proxy waits longer", "429 1 cooling down (reset in 3h) (last error: cached 1h ago: limit reached (resets in 90m))", 3.0 * 3600.0),
+        ("the vendor's, said now", "429 relayed from upstream: usage limit reached (weekly, resets in 4d 10h).", 4.0 * day + 10.0 * 3600.0),
+        ("an age that is not the vendor's answer's", "429 resets in 2d. The page was cached 5h ago", 2.0 * day),
+    ] {
+        let e = proxied();
+        look_recorded(&e, page, ended(), ended() + 600.0);
+        assert_eq!(e.rest().until, Some(ended() + wait), "{case}");
+    }
+    let e = proxied();
+    look_recorded(&e, "429 1 cooling down (reset in 99999999999999999d)", ended(), ended() + 600.0);
+    assert!(matches!(read::rest_record(&e.global, SEAT), Reader::Absent), "a wait no clock holds dates nothing");
 }

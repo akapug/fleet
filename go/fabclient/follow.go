@@ -1,4 +1,3 @@
-// Copied from gen3 client/internal/fabd/follow.go (Follow, PrintLog, PrintWholeLog, ExitFor, B64Decode).
 package fabclient
 
 import (
@@ -80,11 +79,6 @@ func foreignRecord(asked string, named any) *Unreachable {
 }
 
 // FollowSeeingVia follows with a caller-supplied wait transport.
-//
-// Every job.wait of one follow rides one job.wait.mux stream (FollowScope) where fabd says job-wait-mux-follow/1: one
-// gateway channel, so one ssh client and one forced door bridge, for the whole job rather than one per revision. 12-12
-// 23:20Z: about 12 of 40 waiting clients on the hub were this binary, each dialing per revision (gen3 cured its client
-// on 12-03; this one was ported before that).
 func FollowSeeingVia(b *Binding, project, jobID string, quiet bool, see func(map[string]any), wait func(*Binding, Request) (map[string]any, error)) (map[string]any, error) {
 	b, end := FollowScope(b, project)
 	defer end()
@@ -282,12 +276,6 @@ func ExitFor(job map[string]any) int {
 	return UnknownExit()
 }
 
-// ExitFooter is gen3 client.py's exit_footer (go/client/internal/fabd/follow.go ExitFooter): the attached `fab test`
-// exit line "fab: exit=N  LOG: NODE:fabd/JOB  id=JOB", or "" when the job names no command exit. Readers bind the
-// command's own exit to this line, never to the client's exit code, which also carries the client's refusals and
-// ExitArtifact: GT's gate (scripts/lib/ci-gate.sh completion) and gen3 landfast read it, and call a run without it
-// UNKNOWN. Printed only when the record's exit_code is the exit this client returns, so a job lost without one stays
-// UNKNOWN.
 func ExitFooter(job map[string]any) string {
 	code, ok := NumIntOK(job["exit_code"])
 	if !ok || int64(ExitFor(job)) != code {

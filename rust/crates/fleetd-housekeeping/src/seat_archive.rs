@@ -1,10 +1,7 @@
-//! The gc loop's `seat-archive` step: set aside seat records nobody retired (owner 12-08 12:18 PT: "always clear dead
-//! records but also fix how they piled up").
-//!
-//! HOW THEY PILED UP. A seat's record outlives the seat: test seats, numbered instances and one-off families were minted,
-//! stopped and never archived, because archiving was a hand act (`fleet seat archive`, the console's owner door) and the
-//! only automatic archive was a TEST seat's end date (fleetd-console seat_card::archive_if_ended). On 11-26 a lead culled
-//! "idle 7+ days" seats by hand; by 12-08 the register held ~100 again. This step is that cull as a scheduled sweep.
+//! HOW THEY PILED UP. A seat's record outlives the seat: test seats, numbered instances and one-off families were
+//! minted, stopped and never archived, because archiving was a hand act (`fleet seat archive`, the console's owner
+//! door) and the only automatic archive was a TEST seat's end date (fleetd-console seat_card::archive_if_ended).
+//! This step is that cull as a scheduled sweep.
 //!
 //! WHAT IT ARCHIVES. A seat with an own record in the register (an old-tree name no record imported yet is left: reading
 //! it would import it, and a report writes nothing) when ALL of these read:

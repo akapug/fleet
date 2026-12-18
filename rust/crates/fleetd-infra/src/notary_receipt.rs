@@ -1,5 +1,3 @@
-//! Shared push-verdict NOTARY receipt verifier (gen3 `fleetd/notary.py` over `land/pushhook/verdictstore.py`).
-//!
 //! Reads and verifies existing receipts at `<git common dir>/fleet-push-verdicts/<sha>.json`, MAC-keyed by
 //! `<fab home>/_global/push-verdict.key` (0600, reader's own uid, >= 32 bytes). Shared by `fleet notary SHA`
 //! (`fleetd-front/src/notary/receipt.rs`) and `/landed` (`fleetd-console/src/estate_readers.rs`).
@@ -16,7 +14,6 @@ const KEY_MAX: u64 = 256;
 const GIT_WAIT: Duration = Duration::from_secs(30);
 const BATCH_CHUNK: usize = 256;
 const BATCH_OUT_CAP: usize = 64 * 1024;
-/// land/pushhook/git.py SELECTION_ENV: a read of a repository that is not the pushing one drops these.
 const SELECTION_ENV: [&str; 7] = [
     "GIT_DIR",
     "GIT_WORK_TREE",
@@ -27,7 +24,6 @@ const SELECTION_ENV: [&str; 7] = [
     "GIT_PREFIX",
 ];
 
-/// gen3 `SHA`: forty or sixty four lowercase hexadecimal characters.
 pub fn is_sha(word: &str) -> bool {
     (word.len() == 40 || word.len() == 64)
         && word.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
@@ -110,7 +106,6 @@ pub fn secret(fab_home: &Path) -> Option<Vec<u8>> {
     (key.len() >= 32).then_some(key)
 }
 
-/// Every object in `v` names each field once (gen3's `object_pairs_hook`).
 fn duplicate(v: &PyJson) -> Option<String> {
     match v {
         PyJson::Object(pairs) => pairs.iter().enumerate().find_map(|(i, (k, val))| {
@@ -228,7 +223,6 @@ fn finish_post_tree(record: PyJson, raw: String, checkout_tree: Option<&str>) ->
     Read { state: "unaltered", record: Some(record), reason: String::new(), raw: Some(raw) }
 }
 
-/// gen3 `read(repository, sha)`.
 pub fn read(repository: &Path, sha: &str, fab_home: &Path) -> Read {
     if !is_sha(sha) {
         return Read::is("usage", "SHA must be forty or sixty four hexadecimal characters");
@@ -281,7 +275,6 @@ pub fn read_batch(common_dir: &Path, shas: &[&str], key: Option<&[u8]>) -> Vec<R
         .collect()
 }
 
-/// gen3 `line`: the receipt's one text line.
 pub fn line(read: &Read) -> String {
     if read.state == "absent" {
         return "notary: no receipt".into();
@@ -324,7 +317,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn sha_is_gen3s_pattern() {
+    fn sha_is_priors_pattern() {
         assert!(is_sha(&"a".repeat(40)) && is_sha(&"0".repeat(64)));
         for bad in ["", &"A".repeat(40), &"a".repeat(41), &"g".repeat(40)] {
             assert!(!is_sha(bad), "{bad}");

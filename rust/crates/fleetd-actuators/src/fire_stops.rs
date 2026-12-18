@@ -1,28 +1,12 @@
-//! gen3 `fire/stops.py`: a person's stop (C2).
-//!
 //! A stop is a file under `<home>/stops/active/` and a row in the sealed stops ledger. It names ONE trajectory, a TREE
 //! (that trajectory and everything under it, including children made after the stop), or ALL. `covering` is the first
 //! thing a step reads; a step under a stop takes nothing, in any process, across restarts, until a person lifts it.
-//!
-//! THE TWO FAIL-CLOSED PROPERTIES, which are the whole point of the module:
-//! - AN UNREADABLE STOP FILE IS STILL A STOP. gen3 reports it as `{scope:"all", why:"an unreadable stop file holds
-//!   everything"}` — a corrupt file must never read as "no stop", or corruption would silently unstop everything.
-//! - NOTHING INSIDE A TRAJECTORY CAN STOP OR LIFT. `FLEET_FIRE_TRAJECTORY` in this process or ANY ancestor (read from
-//!   /proc) refuses both, so nothing a trajectory evokes can halt the fire home or lift its own stop.
-//!
-//! WHAT IS NOT PORTED, named: gen3's `person_present` (stdin and stdout both a tty) is the weakest test in the file, by
-//! its own docstring, and the stronger door it names — a typed owner grant — is not built there either. This port takes
-//! `person` as a PARAMETER, so a caller decides and a test can answer without a terminal. Wiring the real tty check is
-//! the caller's, and the grant is nobody's yet. NO CALLER EXISTS YET: outside this module's parity test nothing calls
-//! `stop`, `lift`, `covering` or `active`, and `person` is never `Some(true)` on any live path — the only mounted
-//! `fleet fire` verb is `list`. A future caller must compute gen3's stdin-and-stdout-tty answer itself.
 
 use crate::fire_store::{make_private, map_of, write_private_json, Home, TRAJ_ENV};
 use fleetd_infra::json;
 use serde_json::{Map, Value};
 use std::path::PathBuf;
 
-/// gen3 `SCOPES`.
 pub const SCOPES: [&str; 3] = ["one", "tree", "all"];
 
 /// The stops folders, created private (0700) on demand: `(active, lifted)`.
@@ -35,12 +19,10 @@ pub fn dirs(home: &Home<'_>) -> Result<(PathBuf, PathBuf), String> {
     Ok((active, lifted))
 }
 
-/// gen3 `ledger`: the sealed stops ledger beside the folders.
 pub fn ledger_path(home: &Home<'_>) -> PathBuf {
     home.root().join("stops").join("ledger.jsonl")
 }
 
-/// gen3 `active`: every active stop, with an unreadable file kept as a stop that holds EVERYTHING.
 pub fn active(home: &Home<'_>) -> Result<Vec<Map<String, Value>>, String> {
     let (active, _) = dirs(home)?;
     let mut names: Vec<String> = match std::fs::read_dir(&active) {
@@ -72,8 +54,6 @@ pub fn active(home: &Home<'_>) -> Result<Vec<Map<String, Value>>, String> {
     Ok(out)
 }
 
-/// gen3 `covering`: the active stops that hold `tid`, empty when none.
-///
 /// A tree stop holds a child made AFTER it, which is why the parent chain is walked. `parents` is `{id: parent}` from
 /// records the caller already loaded, so a page of a thousand rows walks memory instead of re-reading a record each.
 pub fn covering(
@@ -133,7 +113,6 @@ pub fn covering(
     Ok(out)
 }
 
-/// gen3 `inside_trajectory`: the id this process runs under (its own environment, or any ancestor's), else `""`.
 pub fn inside_trajectory(environ: Option<&std::collections::BTreeMap<String, String>>, pid: Option<u32>) -> String {
     if let Some(env) = environ {
         if let Some(v) = env.get(TRAJ_ENV).filter(|v| !v.is_empty()) {
@@ -159,7 +138,6 @@ pub fn inside_trajectory(environ: Option<&std::collections::BTreeMap<String, Str
     String::new()
 }
 
-/// gen3 `_ancestor_envs`: this process's own and each ancestor's environment, while it reads.
 fn ancestor_environs(mut pid: u32) -> Vec<Vec<u8>> {
     let mut out = Vec::new();
     let mut seen = std::collections::BTreeSet::new();
@@ -191,7 +169,6 @@ fn ancestor_environs(mut pid: u32) -> Vec<Vec<u8>> {
     out
 }
 
-/// gen3 `stop`: place a stop. Refused from a process that runs under a trajectory — a person's act.
 pub fn stop(
     home: &Home<'_>,
     scope: &str,
@@ -239,7 +216,6 @@ pub fn stop(
     Ok(rec)
 }
 
-/// gen3 `lift`: move a stop out of active, refusing anything inside a trajectory and anything with no person.
 pub fn lift(
     home: &Home<'_>,
     sid: &str,
@@ -312,7 +288,6 @@ fn targets(home: &Home<'_>, scope: &str, target: &str) -> Vec<String> {
     }
 }
 
-/// gen3's stop id stamp: the Fleet timestamp with `:` and `-` dropped, first 15 characters, after an `s`.
 fn stop_id_stamp(stamp: &str) -> String {
     stamp.chars().filter(|c| *c != ':' && *c != '-').take(15).collect()
 }

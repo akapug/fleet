@@ -1,4 +1,4 @@
-//! Retire idle meld rooms off the live bus: the resident gc loop's `retire-rooms` step. Port of gen3 fleetd/gcrooms.py.
+//! Retire idle meld rooms off the live bus: the resident gc loop's `retire-rooms` step.
 //!
 //! ARCHIVE FIRST, THEN THE TRASH. Under the room's append lock and the cursor closure (topology, the room's cursor lock,
 //! each seat estate with a cursor here, the room's transaction lock), idleness is re-proven, the room's log, its plain
@@ -23,9 +23,17 @@ pub const ACKS_EXT: &str = ".acks.jsonl";
 /// A refusal that is the re-proof doing its job, not an error of the pass.
 pub const REPROVE_KEPT: [&str; 3] = ["posted to since the scan", "the meld is no longer finished", "room is already gone"];
 
+fn open_regular_read(path: &Path) -> io::Result<File> {
+    let f = fleetd_infra::fs::open_no_follow(path, OpenOptions::new().read(true), true)?;
+    if !f.metadata()?.is_file() {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "not a regular file"));
+    }
+    Ok(f)
+}
+
 /// Every object row of a room log; None when it cannot be opened.
 pub fn rows(path: &Path) -> Option<Vec<Map<String, Value>>> {
-    let f = File::open(path).ok()?;
+    let f = open_regular_read(path).ok()?;
     let mut out = Vec::new();
     for line in BufReader::new(f).split(b'\n').map_while(Result::ok) {
         if let Ok(Value::Object(m)) = serde_json::from_str::<Value>(&String::from_utf8_lossy(&line)) {
@@ -35,7 +43,6 @@ pub fn rows(path: &Path) -> Option<Vec<Map<String, Value>>> {
     Some(out)
 }
 
-/// gen3 dispatchread.is_pair_room: a task's pair meld (`<slug>-<n>`, not meld-/dm-) or a `meld-0-pair-` room.
 pub fn is_pair_room(room: &str) -> bool {
     let lower = |c: char| c.is_ascii_lowercase() || c.is_ascii_digit();
     if let Some(rest) = room.strip_prefix("meld-0-pair-") {
@@ -361,7 +368,6 @@ fn s(n: usize) -> &'static str {
     if n == 1 { "" } else { "s" }
 }
 
-/// One retire-rooms pass: gen 1's `cmd_retire_rooms` print. `idle_days` is `--idle-days N`, else the setting.
 pub fn run(ctx: &Ctx, trash: &mut Trash, apply: bool, locks: &Locks, idle_days: Option<f64>) -> RunOut {
     let idle_days = idle_days.unwrap_or_else(|| ctx.number("gcloop.room_idle_days"));
     let closed_days = ctx.number("gcloop.finished_meld_idle_days");

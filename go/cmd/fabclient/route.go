@@ -5,16 +5,13 @@ import (
 	"os"
 	"strings"
 
-	"github.com/akapug/fleet-gen5/go/fabclient"
+	"github.com/akapug/fleet/go/fabclient"
 )
 
 func isHelpWord(w string) bool {
 	return w == "-h" || w == "--help" || w == "help"
 }
 
-// runRouted resolves unbound fab calls through gen5's front routing (fabclient.ResolveCall)
-// before dispatching to run(), so standalone fabclient serves unbound test/build/run/nodes/
-// capacity/whoami/job/host-first invocations without needing a separate Python routewrap hop.
 func runRouted(args []string) int {
 	if len(args) > 0 && (args[0] == "mirror" || isHelpWord(args[0])) {
 		return run(args)

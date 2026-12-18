@@ -1,12 +1,8 @@
 use super::*;
 
 const ADOPT_USAGE: &str = "usage: fleet seat add <seat> --adopt-launch PATH [--provider P] [--upstream-model M] [--model M] [--plan P] [--replace] [--dry-run]";
-/// Gen3 `verbs.py:1949`: ordinary enrolment records a seat whose login exists.
 const ADD_USAGE: &str = "usage: fleet seat add <seat> --harness claude-native|claude-proxy|vendor-cli [--project P] [--family F] [--model M] [--provider P] [--upstream-model M] [--plan P] [--proxy-port N | --proxy-dir DIR] [--cli CLI | --agent-cmd C] [--driver-state DIR] [--cwd DIR | --worktree DIR] [--pane-host H] [--role R] [--room R] [--config-home DIR] [--title T] [--repo DIR] [--node N] [--replace] [--dry-run]";
 
-/// The valued flags `fleet seat add` takes (gen3 `verbs.py:34` `_ADD_FLAGS`, plus the mint and adopt valued flags its
-/// `parse` also accepts). gen3 folds each pane host's coordinator flags in (`hosts.coordinator_flags`); gen5 has no such
-/// table yet, so the slice takes the record flags it can carry and defers the rest with the unknown-flag refusal.
 const ADD_VALUED: [&str; 33] = [
     "--harness", "--pane-host", "--cwd", "--role", "--room", "--project", "--model", "--config-home", "--title",
     "--driver-state", "--agent-cmd", "--cli", "--process", "--repo", "--worktree", "--usage-cmd", "--login-hint",
@@ -14,16 +10,12 @@ const ADD_VALUED: [&str; 33] = [
     "--node", "--family", "--plan", "--proxy-port", "--proxy-dir", "--adopt-launch", "--provider", "--upstream-model",
     "--upstream-key-file",
 ];
-/// The valued flags whose value lands on the record verbatim (`_ADD_FLAGS`); provenance (`ADD_PROVENANCE`) and the int
-/// flag (`--proxy-port`) are validated and set apart, as gen3 does.
 const ADD_RECORD_FLAGS: [&str; 29] = [
     "--harness", "--pane-host", "--cwd", "--role", "--room", "--project", "--model", "--config-home", "--title",
     "--driver-state", "--agent-cmd", "--cli", "--process", "--repo", "--worktree", "--usage-cmd", "--login-hint",
     "--post-cmd", "--until", "--require-cmd", "--mcp-inventory", "--limit-regex", "--limit-sleep-s", "--directory",
     "--node", "--family", "--plan", "--proxy-port", "--proxy-dir",
 ];
-/// Explicit, non-secret identity (`verbs.py:54` `PROVENANCE_FLAGS`): `--model`/`--upstream-model` by the model grammar,
-/// `--provider`/`--plan` by the name grammar, else refused. Never inferred from a proxy alias.
 const ADD_PROVENANCE: [&str; 4] = ["--provider", "--upstream-model", "--model", "--plan"];
 
 fn provenance(flags: &BTreeMap<String, String>) -> Result<Map<String, Value>, crate::Error> {
@@ -41,8 +33,6 @@ fn provenance(flags: &BTreeMap<String, String>) -> Result<Map<String, Value>, cr
     Ok(fields)
 }
 
-/// Gen3 `verbs.py:_adopt`: gather the inputs after authority but before custody. The
-/// register judges the held record first, then applies the edit under the same fence.
 fn adopt_launch(duty: &SeatsDuty, seat: &str, path: &str, flags: &BTreeMap<String, String>) -> CliAnswer {
     let dry_run = flags.contains_key("--dry-run");
     let input = std::fs::canonicalize(path).and_then(|path| {
@@ -110,8 +100,6 @@ pub(super) fn seat_add(duty: &SeatsDuty, call: &Call<'_>, rest: &[String]) -> Cl
         // mint beside the record: the rendered folder is read as the seat's record on its first read, as an old seat's is.
         return CliAnswer::refuse(2, "fleet seat add: --mint-proxy and --upstream-key-file are not served: store the provider key with `fleet secrets put REF --from-file PATH (--json-path A.B | --env-key NAME)`, then write the seat folder's proxy config with `fleet secrets render-proxy <global>/seats/<seat> --provider P --model M --upstream-key-ref REF`; the folder is read as the seat's record on its first read".into());
     }
-    // AUTHORITY BEFORE ANY READ OF THE REGISTER (gen3 `_may_act`, `verbs.py:317`): "recorded so" and "already has a
-    // record" both say what is held, so one who may not write the seat hears the same refusal whether or not it exists.
     if let Some(denied) = add_may_act(duty, call, seat) { return denied; }
     let mut record = Map::new();
     for flag in ADD_RECORD_FLAGS {
@@ -150,8 +138,6 @@ pub(super) fn seat_add(duty: &SeatsDuty, call: &Call<'_>, rest: &[String]) -> Cl
             return CliAnswer::refuse(2, format!("fleet seat add: --family {family:?} is not a family word (lowercase letters, digits, - and _, up to 32)"));
         }
     }
-    // The worktree is the caller's `--cwd`, else an explicit `--worktree`, else the request's own cwd (gen3 `ctx.cwd`).
-    // gen3 POPS `cwd` into `worktree`, so the record never keeps both.
     let cwd = record.remove("cwd").and_then(|v| v.as_str().map(str::to_owned));
     let worktree = cwd
         .or_else(|| record.get("worktree").and_then(Value::as_str).map(str::to_owned))
@@ -163,10 +149,6 @@ pub(super) fn seat_add(duty: &SeatsDuty, call: &Call<'_>, rest: &[String]) -> Cl
     if record.get("pane_host").and_then(Value::as_str).is_none() {
         record.insert("pane_host".into(), json!(pane_host_setting(&duty.global_dir)));
     }
-    // NOT BUILT HERE, named rather than faked: gen3 derives a vendor CLI's `config_home` from its own words
-    // (`harnesses.vendor_config_home`; this crate records only an explicit one, the same seam `record::shaped` names).
-    // The fleet's one declared MCP inventory, taken at the mint (gen3 verbs.py:1996-2007): a Claude seat that names none
-    // is recorded against the standard set, never left silently poorer than its siblings; an unreadable one refuses.
     if !record.contains_key("mcp_inventory") && matches!(record.get("harness").and_then(Value::as_str), Some(crate::recipe::CLAUDE_NATIVE | crate::recipe::CLAUDE_PROXY)) {
         let declared = start_settings_map(&duty.global_dir).and_then(|map| {
             let limit = map.get("mcp.document_bytes").and_then(Value::as_u64).ok_or("mcp.document_bytes did not read")?;
@@ -229,8 +211,6 @@ pub(super) fn seat_add(duty: &SeatsDuty, call: &Call<'_>, rest: &[String]) -> Cl
 /// first unknown flag. A boolean flag binds `String::new()`, so presence is `contains_key`.
 enum AddScan { Help, Words(Vec<String>, BTreeMap<String, String>), Unknown(String) }
 
-/// `scan_add`: gen3's `parse(args, valued=…)` (`verbs.py:129`) — a valued flag binds the next word, a boolean flag is
-/// seen, an unknown `--flag` is refused, and a help flag stops the scan (the caller answers with its usage).
 fn scan_add(rest: &[String]) -> Result<AddScan, String> {
     let (mut words, mut seen, mut i) = (Vec::new(), BTreeMap::<String, String>::new(), 0);
     while i < rest.len() {

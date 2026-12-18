@@ -1,15 +1,3 @@
-//! The native join a SessionStart hook asks for: gen3 `fleetd/chatread/parts/join.py` `Join.join` (d7641b7c), behind duty 6's
-//! SessionStart seam (fleetd-front sessionseam.rs). Identity is the enrolled key's context (its principal, seat and
-//! session), never an env label; runtime labels stay self-reported, never measurement.
-//!
-//! [`plan`] is the join's read: every refusal `join` can make on the roster as it stands, and the room it would publish,
-//! with nothing written. [`join`] is the write, run only once the hook's answer has left (duty 6's settlement): under the
-//! roster lock it judges the same rows again, baselines the pinned rooms' cursors (`wake::init_cursor`, gen3
-//! `_baseline_rooms`), and publishes the row with its durable copy (gen3 roster.py `publish`/`keep`). A refusal at either
-//! step writes nothing.
-//!
-//! Gen3's identity-store projection (`seatauth.bind_identity` marks the identity `native_joined` and bumps its
-//! generation) is not done here: Gen5's front reads that store and publishes the native binding in the roster.
 
 use std::collections::BTreeSet;
 use std::io;
@@ -24,20 +12,14 @@ use crate::error::{ChatError, Result as ChatResult};
 use crate::roster::{canonical_keys, roster_checked, seat_name};
 use crate::store::{dm_room, slug, ChatStore};
 
-/// The roster row's binding member (gen3 `BINDING`).
 pub const BINDING: &str = "native_binding";
-/// gen3 `IDENTITY`: the binding members that name one identity root.
 pub const IDENTITY: &[&str] = &["public_key_hex", "project_id", "repo_id", "principal_id", "seat_id"];
-/// gen3 `PROVENANCE`: `IDENTITY` and the session and incarnation the key is enrolled under.
 pub const PROVENANCE: &[&str] = &["public_key_hex", "project_id", "repo_id", "principal_id", "seat_id", "session_id", "incarnation_id"];
-/// gen3 roster.py ROSTER_LOCK.
 pub(crate) const ROSTER_LOCK: &str = ".roster.json.lock";
 
-/// The enrolled identity a join acts as (gen3 `context`): its name and provenance, from the front's identity store.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Context { pub name: String, pub provenance: Map<String, Value>, pub domain_id: String }
 
-/// What the hook asks the join for (gen3 `sessionstart.answer`'s request).
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Request { pub runtime: Value, pub room: Option<String>, pub room_source: Option<String>, pub cwd: Option<String> }
 
@@ -52,7 +34,6 @@ fn mstr<'a>(m: &'a Map<String, Value>, k: &str) -> Option<&'a str> { m.get(k).an
 fn vstr<'a>(v: &'a Value, k: &str) -> Option<&'a str> { v.get(k).and_then(Value::as_str) }
 fn held_binding(row: &Map<String, Value>) -> Option<&Map<String, Value>> { row.get(BINDING).and_then(Value::as_object) }
 
-/// gen3 `_runtime_metadata`: the self-reported labels, validated, with no caller-supplied trust bit.
 pub fn runtime_metadata(runtime: &Value) -> Result<Map<String, Value>, String> {
     const FIELDS: &[&str] = &["agent_harness", "family", "backend", "model"];
     let unknown = || "runtime provenance is UNKNOWN (expected self-reported launch labels)".to_string();
@@ -71,7 +52,6 @@ pub fn runtime_metadata(runtime: &Value) -> Result<Map<String, Value>, String> {
     Ok(out)
 }
 
-/// gen3 `binding`: the domain and every provenance member; one empty (repo_id aside) is UNKNOWN.
 fn binding(ctx: &Context) -> Result<Map<String, Value>, String> {
     if ctx.domain_id.is_empty() { return Err("native binding provenance is UNKNOWN".into()); }
     let mut out = Map::from_iter([("domain_id".into(), Value::String(ctx.domain_id.clone()))]);
@@ -93,7 +73,6 @@ pub(crate) struct WaitFence<'a> {
 impl<'a> WaitFence<'a> {
     pub fn for_caller(store: &ChatStore, authority: WaitAuthority<'a>) -> Result<Option<Self>, Refusal> {
         let (rows, failed) = roster_checked(store);
-        // Gen5's SessionStart publishes the roster binding without setting the identity's native_joined bit.
         if !failed && !authority.native_joined && !canonical_keys(&authority.context.name, &rows).iter().any(|k| rows.get(k).and_then(|r| r.get(BINDING)).is_some()) {
             return Ok(None);
         }
@@ -132,28 +111,22 @@ impl<'a> WaitFence<'a> {
 fn binding_unknown() -> Refusal { Refusal::new("native_binding_unknown") }
 pub(crate) fn session_busy() -> Refusal { Refusal::with("session_busy", "the wait expired before its gated final look completed") }
 
-/// gen3 `owns`: the row's binding names this identity root in this domain.
 fn owns(row: &Map<String, Value>, expected: &Map<String, Value>) -> bool {
     held_binding(row).is_some_and(|h| std::iter::once("domain_id").chain(IDENTITY.iter().copied()).all(|k| h.get(k) == expected.get(k)))
 }
 
-/// gen3 `_row_orphaned`: the row's binding names a key no longer enrolled, so the name's holder may adopt it.
 fn orphaned(row: &Map<String, Value>, enrolled: &dyn Fn(&str) -> bool) -> bool {
     held_binding(row).and_then(|h| mstr(h, "public_key_hex")).is_some_and(|k| !k.is_empty() && !enrolled(k))
 }
 
-/// gen3 `_veto_path` and `session_veto`: ACTIVE/CLEAR, or UNKNOWN for a document that does not read as one. A hook join is
-/// never a named join, so an ACTIVE veto refuses it and only `fleet chat join` (not this path) clears one.
 fn veto_path(store: &ChatStore, session: &str) -> Result<PathBuf, String> {
     let name = store.settings().text("seats.session_veto_dir");
     if name.is_empty() || name == "." || name == ".." || name.contains(['/', '\0']) { return Err("session veto directory is UNKNOWN".into()); }
     Ok(store.global_dir.join(".state").join(name).join(format!("{}.json", token(session))))
 }
 
-/// gen3 joinfence.py `token`: the session's sha256, its first 32 hex digits.
 fn token(session: &str) -> String { fleetd_infra::crypto::sha256_hex(session.as_bytes())[..32].to_string() }
 
-/// The Gen3-compatible fence name for a session from an enrolled binding, never a request field.
 pub fn session_fence_path(state_root: &Path, session: &str) -> PathBuf { state_root.join(".state/register-session-locks").join(format!("{}.lock", token(session))) }
 
 fn fence_file(store: &ChatStore, session: &str) -> io::Result<PathBuf> {
@@ -294,8 +267,6 @@ pub(crate) fn roster_write(store: &ChatStore, seat: &str, authority: RosterAutho
     }
 }
 
-/// Serialize publication with readers of both the arriving and displaced bindings, running `bind`
-/// (gen3 `seatauth.bind_identity`) once every row is judged and cursors are baselined, before publishing.
 pub fn join(
     store: &ChatStore,
     ctx: &Context,
@@ -317,7 +288,6 @@ pub fn join(
     Ok(d.joined)
 }
 
-/// gen3 `_baseline_rooms`: main and the home room at their end, the DM lane at its start, the session's and the seat's.
 fn baseline_rooms(store: &ChatStore, seat: &str, session: &str, home: Option<&str>) -> Result<(), String> {
     let dm = dm_room(seat);
     for room in ["main", dm.as_str()].into_iter().chain(home).collect::<BTreeSet<_>>() {

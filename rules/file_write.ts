@@ -1,25 +1,6 @@
-// fleetd/hooks/rungs/file_write.py as a hosted rule. A MUTATING guard: `judge.py` treats a mutating rung's raise as a
-// refusal on every Write/Edit/MultiEdit/NotebookEdit/Bash/Monitor call, so the safe direction here is HOLD, never allow.
-// Where this rule cannot settle a call it DEFERS it to Python (`not_moved`, the whole call goes to the old hook): it
-// never answers a bare `cannot_decide`, which the Rust chain would pass as "can't tell" (rungs/mod.rs).
-//
 // TWO ENTRY POINTS, ONE PATH LIST (Python's own shape). The file tools name their target in `file_path`; a shell writes
 // the same file with `>`/`>>`/`tee`. Both read the same posture predicates, so a name refused at one is refused at the
 // other.
-//
-// THE FILE-TOOL HALF IS THE DECISION, WHOLE (owner 11-25: the decision is ONE implementation, in the rule; a reader only
-// says what the world holds). `protected`, `staging_dump`, the Edit's staging size, `_instruction_growth`, `_posture`
-// and `_shared_top` are ported below line for line, with `repository_root`, `_host_pattern`, `_covers`, `_authorized`,
-// `_existing_dir` and `_admit_shared_write`'s refusal. What they read of the world is asked, exactly where Python reads it
-// (the parity fixture holds the two fact logs equal as a multiset):
-//   os.path.realpath(p)                      path.realpath p                 (path_facts.rs: posixpath.realpath, ported)
-//   os.path.exists / isdir / getsize(p)      path.stat {path: p, follow: true}
-//   os.path.lexists(p)                       path.stat {path: p, follow: false}
-//   open(p, encoding="utf-8").read()         path.read p                     (newlines translated here, as text mode does)
-//   shared_checkout._shared_top / opted_in   shared.top, shared.opted_in   (r4_facts.rs, the readers shared-checkout asks)
-//   _ignored(top, p): git check-ignore       git.ignored [top, p]
-//   environ.get("HOME"), tool_input          env:HOME, payload:tool_input
-//   settings.get(key)                        setting:<key>
 //
 // WHERE THIS RULE DEFERS (each a branch whose read is not hosted yet; Python answers the call, as it does today):
 //   - a call with no absolute cwd (Python falls back to the hook process's own cwd), or no HOME (`expanduser`)
@@ -29,25 +10,6 @@
 //   - a write into a shared checkout that `work.shared_checkout_projects` opts in: admitting it reads the lease ledger
 //     and git status and ACQUIRES a path lease, a write no verdict carries (`file-write.shared_lease`). A shared
 //     checkout no word opts in is refused here, as Python refuses it; a lane, a plain clone and no repository pass.
-//
-// THE SHELL HALF IS THE DECISION TOO: the posture preface over `shell.parse`, then `shell_write` ported line for line
-// (the destructive git verbs over `git.calls`, every redirect/tee/touch/rm/sed -i target, `mv`/`cp`/`install`'s
-// operands and effective destinations, the rm of a root), each path judged by the same predicates as the file tools.
-// It defers where Python reads what no reader answers yet:
-//   - a remote (ssh) command that writes: `fabnodes.node` and `judge.node_host_writes` (`file-write.remote`); one that
-//     writes nothing is nothing to Python on any node, and passes here;
-//   - a recursive copy or move of a folder: `os.walk` names every path it writes (`file-write.subtree`);
-//   - `saguide.own_projects` answers `not_moved` where the host cannot name the measured fleet checkout
-//     (`file-write.own_projects`); Python's `_fleet_contract` answers it.
-// It decides natively what gen3 left to Python (HARM-1 corpus fw-disk-dd and fw-git-lock): a disk program's device
-// against the mount table (`disk.held`, `_mounted_devices`) and a computed device refused outright; the removal of a
-// 0-byte `*.lock` in a `.git` directory by its age (`clock.time` against `judge.stale_git_lock_min_age_s`) and, once
-// old, by whether any process may hold it (`git.lock_held`, `_unheld`).
-// THE HUB'S SYSTEM CONFIGURATION is `judge.hub_host_writes`' (Python's docstring, owner 11-29): a system host pattern
-// (absolute, under no home) and the programs that write that configuration without naming a file are passed with a note
-// at allow, refused at refuse; `HUB_KEPT` and the removal of a system root stay refused either way.
-// A here document reaching `staging_dump` raises in Python (a tuple has no `encode`); this rule throws there too, and
-// the host defers a throw to Python, which refuses it as a mutating rung's raise.
 import type { Effect, Facts, GitCall, Host, Json, PathStat, RungDescriptor, ShellRead, Verdict } from "../host.d.ts";
 
 export const descriptor: RungDescriptor = {
@@ -331,7 +293,6 @@ function words(value: Json, key: string): readonly string[] {
   return value as readonly string[];
 }
 
-// ---------------------------------------------------------------- fnmatch (ts/call_nice.ts's port of fnmatch itself)
 
 /** One piece of a parsed pattern: a code point, any one code point, a run of any, or a set of code-point ranges. */
 type Piece =
@@ -616,8 +577,6 @@ function realpath(host: Host, p: string): string {
   return got;
 }
 
-/** Resolve each distinct parent once, so a leaf under it does not ask `path.realpath` of its own.
- *  A short write list keeps gen3's fact order: one `rm` realpaths the path, not its parent. */
 function prefetchRealpaths(host: Host, paths: readonly string[]): void {
   if (CALL_MEMO === null || paths.length < 16) return;
   for (const p of paths) {
@@ -847,8 +806,6 @@ function isProtected(host: Host, target: string, cwd: string | null, hub: boolea
   const patterns = words(setting(host, "judge.protected_write_paths"), "judge.protected_write_paths");
   const exempt = patterns.filter((p) => p.startsWith("!~/") || p.startsWith("!/")).map((p) => p.slice(1));
   if (exempt.some((p) => { const pat = hostPattern(host, p, home, getAbsParts); return coversFolded(getAbsFold(), pat); })) return null;
-  // After the same facts gen3 asks (hub-kept, info/exclude, the setting). Skipping here
-  // drops the pattern loop for an ordinary leaf and does not ask a fact the log lacks.
   if (!couldBeProtected(host, absolute, home)) return null;
   for (const spelled of patterns) {
     if (spelled.startsWith("!")) continue;
@@ -962,8 +919,6 @@ function instructionGrowth(
 ): Verdict | null {
   const absolute = instructionPath(host, path, cwd);
   if (absolute === null) return null;
-  // `file_write._fleet_contract`: only fleet's own contract files are judged — a registered project's instruction file
-  // is that repo's content (task/13097). `registry.project` is null outside every registered scope, which keeps the cap.
   const project = host.fact("registry.project", absolute);
   if (project !== null) {
     const own = host.fact("saguide.own_projects");
@@ -1011,13 +966,6 @@ function existingDir(host: Host, path: string): string | null {
   return probe;
 }
 
-/**
- * `file_write._shared_top(path, cwd)`: the shared checkout this write lands in, or null. `shared_checkout._shared_top` is
- * the `shared.top` fact (a primary worktree with a linked lane, the rail guard profile, a registry top: r4_facts.rs, the
- * reader shared-checkout asks too); `<top>/.git/info/exclude` stays writable, and so does a path git ignores
- * (`_ignored`, the `git.ignored` fact). Before 12-02 this deferred every write into such a checkout to Python, and a
- * rust-alone front answered it hook_unavailable, a call fleetc runs unchecked (the switch's verify, 11:42Z).
- */
 function sharedTop(host: Host, target: string, cwd: string | null): string | null {
   let path = target;
   if (!path.startsWith("/")) {
@@ -1216,8 +1164,6 @@ function rstripSlash(text: string): string {
 /** One write the guard could not name: [the friction row's branch, what the note says]. */
 type Unsettled = readonly [string, string];
 
-/** `file_write._undetermined`: a write whose effective destination cannot be named is UNSETTLED, never refused (owner
- *  12-02: a hook denies only by a rung's own positive decision). */
 function undetermined(program: string, spelled: string): Unsettled {
   return ["undetermined", "the guard cannot name every path `" + program + "` writes from `" + spelled + "`"];
 }
@@ -1504,8 +1450,7 @@ function diskWrite(host: Host, command: ShellRead["commands"][number], cwd: stri
   }
   for (const target of targets) {
     if (target.dynamic || target.glob) {
-      // A raw disk program is a known-dangerous command: one whose device the guard cannot read stays refused (the
-      // owner's 12-02 rule opens uncertainty, not a raw write onto an unnamed disk).
+      // A raw disk program is a known-dangerous command: one whose device the guard cannot read stays refused.
       return {
         kind: "refuse",
         reason: "The guard cannot name every path `" + program + "` writes from `" + target.text + "`: spell the " +
@@ -1868,10 +1813,6 @@ function judgeShell(facts: Facts, host: Host): Verdict {
 
 /** The file-tool entry point: `_target`, then the pipeline in Python's EXACT order, short-circuiting on the first refusal. */
 function judgeFile(facts: Facts, host: Host): Verdict {
-  // `_target` (file_write.py) is facts.target: tool_input's file_path (a NotebookEdit's notebook_path) when it is a
-  // non-empty string. The tool_input itself is asked after the path and the boundary decide, and only by a tool whose
-  // content or edits the pipeline reads (gen3's twin asked it first on every call: ledger/divergences.jsonl
-  // file-write-tool-input-after-the-boundary, a same-outcome row).
   const path = facts.target ?? "";
   if (!path) return ABSTAIN; // `_target` named nothing: the call writes nothing this rung reads.
   const cwd = facts.cwd;

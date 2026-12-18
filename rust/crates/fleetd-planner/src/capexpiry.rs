@@ -1,9 +1,4 @@
-//! The cap word expiry notice: a time-bounded capacity word (`subagent_cap.by_family` or `subagent_cap.family_lanes` with
-//! `valid_until`) never ends silently. Before this, a word ended with its owner-zone day and its seats fell to the next
-//! word or `subagent_cap.default` with nobody told: on 12-05 `fleet-codex=6`, `codex=6`, `example-project-codex=4` and
-//! `example-org-inc-codex=4` ended, fleet-codex's admission fell to 1, and the seat found it by hand (chat row b0fcc377; the
-//! lead's row c5da727b, item f: "an expiring override should post to its owner a day before and on expiry"). Gen3 had no
-//! such notice: its words only read EXPIRED on `fleet capacity rules` (fleetd/capwords.py).
+//! The cap word expiry notice: a time-bounded capacity word (`subagent_cap.by_family` or `subagent_cap.family_lanes` with `valid_until`) never ends silently.
 //!
 //! THE PASS (`pass`, run by the capacity probe's clock body, probe.rs `Pass`, every `capacity.probe_interval_s`): each word
 //! carrying a `valid_until` is told to its owners twice, once when its day ends within `capacity.expiry_notice_lead_s`
@@ -313,9 +308,7 @@ mod tests {
     use crate::settings::Settings;
     use std::sync::{Arc, Mutex};
 
-    /// 2026-12-07T12:00:00Z.
     const NOON: f64 = 1_796_644_800.0;
-    /// 2026-12-08T00:00:00Z: the end of the UTC day 2026-12-07.
     const END: f64 = 1_796_688_000.0;
 
     fn seat(name: &str, lead: Option<&str>) -> (String, Seat) {
@@ -456,7 +449,6 @@ mod tests {
 
     #[test]
     fn an_unreadable_register_or_seat_record_fails_closed_without_misrouting_or_dropping_its_lead() {
-        use std::os::unix::fs::PermissionsExt;
         let dir = root(&["seat-a=6:valid_until=2026-12-07"]);
         let log: Log = Arc::default();
         let pushed = Arc::new(std::sync::atomic::AtomicUsize::new(0));
@@ -467,16 +459,34 @@ mod tests {
             pushed_c.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             true
         }));
+        // Replace seats dir with a regular file so fs::read_dir fails with ENOTDIR even under uid 0 (Docker/Colab root).
         let seats = dir.join("seats");
-        std::fs::set_permissions(&seats, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let seats_bak = dir.join("seats.bak");
+        std::fs::rename(&seats, &seats_bak).unwrap();
+        std::fs::write(&seats, b"not a directory").unwrap();
         let blind = std::fs::read_dir(&seats).is_err();
         let res = pass(&dir, END + 60.0, &d);
-        std::fs::set_permissions(&seats, std::fs::Permissions::from_mode(0o755)).unwrap();
-        assert!(blind, "tooth requires seats dir unreadable (non-root)");
+        std::fs::remove_file(&seats).unwrap();
+        std::fs::rename(&seats_bak, &seats).unwrap();
+        assert!(blind, "regular file at seats path must fail read_dir even as root");
         let why = res.expect_err("unreadable register must fail closed");
         assert!(why.contains("register unread"), "{why}");
         assert!(log.lock().unwrap().is_empty(), "nothing told while register unreadable: {:?}", log.lock().unwrap());
         assert_eq!(pushed.load(std::sync::atomic::Ordering::Relaxed), 0, "owner push must not fire");
+        // When Unix permissions are enforced (non-root), also verify chmod 0o000 (EACCES) fails closed identically.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&seats, std::fs::Permissions::from_mode(0o000)).unwrap();
+            let perm_res = std::fs::read_dir(&seats).is_err().then(|| pass(&dir, END + 60.0, &d));
+            std::fs::set_permissions(&seats, std::fs::Permissions::from_mode(0o755)).unwrap();
+            if let Some(res) = perm_res {
+                let why = res.expect_err("chmod-000 register must fail closed");
+                assert!(why.contains("register unread"), "{why}");
+                assert!(log.lock().unwrap().is_empty(), "nothing told while register chmod 000: {:?}", log.lock().unwrap());
+                assert_eq!(pushed.load(std::sync::atomic::Ordering::Relaxed), 0, "owner push must not fire on chmod 000");
+            }
+        }
         // Once readable again, both seat-a and lead-1 receive the notice (not esc-lead).
         let ok = pass(&dir, END + 120.0, &d).expect("recovers once register readable");
         assert!(ok["errors"].as_array().unwrap().is_empty(), "{ok}");

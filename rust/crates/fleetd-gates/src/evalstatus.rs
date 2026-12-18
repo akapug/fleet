@@ -1,16 +1,4 @@
-//! `eval.cmd`: `lab eval status`, the read-only campaign-seal status op. gen3 fleetd/evalstatus.py is the spec; its
-//! Rust port (gen3 7a3d727531 rust/crates/fleetd-seats/src/evalstatus.rs and fleetd-bin/src/evalcmd.rs) is re-cut here onto
-//! gen5's types: `serde_json` settings, `fleetd_infra::pyjson` for the seal, `fleetd_infra::fs::HeldDirectory` for the walk.
-//!
-//! One authenticated read-only op, no provider, process, writer or second index. It reads
-//! `<fleet home>/<eval.runs_dir>/<campaign>/seal.json` through a held walk from `/` that follows no symlink (gen3
-//! healthfiles.open_regular), under `eval.status_max_bytes`, refuses a duplicate key or a non-finite constant, checks the
-//! `arms` object, and answers the Counter lines and `json.dumps(seal, indent=1, sort_keys=True)` as gen3's
-//! `{lines, notes, rc}`. An unchanged file (same dev, inode, size, mtime, ctime and bound) is served from a bounded cache.
-//!
-//! NAMED RESIDUALS (gen3 answers where this differs, all pathological): a seal whose bytes carry a lone surrogate decodes
-//! in Python (surrogatepass) and refuses here as UnicodeDecodeError; nesting past 512 refuses as JSONDecodeError where
-//! CPython parses deeper; a junk argv word's non-Latin-1 non-printable characters print raw in its repr.
+//! `eval.cmd`: `lab eval status`, the read-only campaign-seal status op.
 
 use fleetd_infra::duty::{Call, CliAnswer, Duty, Refusal, Writes};
 use fleetd_infra::pyjson::{self, PyJson};
@@ -23,21 +11,16 @@ use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
-/// gen3 `USAGE`, verbatim.
 pub const USAGE: &str = "usage: lab eval status --campaign NAME [--json]\n       lab eval reviewer-month status --campaign NAME [--json]\nRead an existing campaign seal; never run, score or unseal an eval.";
-/// gen3 `NOT_YET`: an earlier fleet's other eval words, each answered as not in fleet 0.1 yet.
 const NOT_YET: [&str; 8] = ["arms", "register", "seed", "run", "board", "ax", "ax-panel", "smoothness"];
 /// The shipped defaults of `eval.runs_dir`, `eval.status_max_bytes` and `eval.status_cache_entries`.
 const RUNS_DIR: &str = "fleet/evals/runs";
 const MAX_BYTES: i64 = 262_144;
 const CACHE_ENTRIES: i64 = 32;
-/// gen3 build's `invalid(...)` detail for args that are not a list of strings.
 pub const ARGS_DETAIL: &str = "lab eval args must be a list of strings";
 
-/// One setting as the fleet settings fold resolves it, or None for a key it does not know (gen3 `lookup(key)`).
 pub type Lookup = Arc<dyn Fn(&str) -> Option<Value> + Send + Sync>;
 
-/// gen3 `_signature(info, bound)`.
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct Sig {
     dev: u64,
@@ -55,7 +38,6 @@ struct Record {
     json: Vec<String>,
 }
 
-/// Why a read refused: the "no seal.json" arm, or the exception class gen3 prints as `record UNREADABLE (<name>)`.
 enum Fail {
     NotFound,
     Exc(&'static str),
@@ -63,7 +45,6 @@ enum Fail {
 
 #[derive(Default)]
 struct Cache {
-    /// Oldest first; a hit moves to the back (gen3's OrderedDict pop and re-set), the front is evicted.
     entries: VecDeque<(PathBuf, Sig, Record)>,
     loads: usize,
 }
@@ -76,7 +57,6 @@ pub struct Campaigns {
 }
 
 impl Campaigns {
-    /// gen3 `Campaigns(home, lookup)`: the home must be absolute (`explicit_path`).
     pub fn new(home: &Path, lookup: Lookup) -> Result<Campaigns, String> {
         if !home.is_absolute() {
             return Err(format!("eval.cmd: the fleet home {} is not an absolute path", home.display()));
@@ -88,7 +68,6 @@ impl Campaigns {
         (self.lookup)(key).unwrap_or(default)
     }
 
-    /// A positive whole-number setting (gen3 `type(v) is not int or v <= 0` refuses a bool, a float or text too).
     fn bound(&self, key: &str, default: i64) -> Result<i64, Fail> {
         match self.setting(key, Value::from(default)) {
             Value::Number(n) if n.is_i64() && n.as_i64().is_some_and(|v| v > 0) => Ok(n.as_i64().unwrap_or(default)),
@@ -96,7 +75,6 @@ impl Campaigns {
         }
     }
 
-    /// gen3 `_record(campaign)`.
     fn record(&self, campaign: &str) -> Result<Record, Fail> {
         if !plain_name(campaign) {
             return Err(Fail::Exc("ValueError"));
@@ -107,14 +85,12 @@ impl Campaigns {
         }
         let (bound, entries) = (self.bound("eval.status_max_bytes", MAX_BYTES)?, self.bound("eval.status_cache_entries", CACHE_ENTRIES)?);
         let path = self.home.join(&relative).join(campaign).join("seal.json");
-        // The whole open, stat, read, parse and insert runs under the one lock, as gen3's `with self.lock` does.
         let mut cache = self.cache.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let file = open_regular(&path)?;
         let signature = sig(&file, bound)?;
         if signature.size > bound as u64 {
             return Err(Fail::Exc("ValueError"));
         }
-        // The entry leaves before the read, so a refused re-parse leaves it out, as gen3's `cache.pop` does.
         let cached = cache.entries.iter().position(|(p, _, _)| *p == path).and_then(|at| cache.entries.remove(at));
         let record = match cached {
             Some((_, was, record)) if was == signature => record,
@@ -136,7 +112,6 @@ impl Campaigns {
         Ok(record)
     }
 
-    /// gen3 `Campaigns.command(args)`: the whole `lab eval` argv surface, answered as stdout lines, stderr notes and rc.
     pub fn command(&self, args: &[String]) -> CliAnswer {
         let (mut out, mut err) = (String::new(), String::new());
         let rc = self.run(args, &mut out, &mut err);
@@ -188,13 +163,10 @@ impl Campaigns {
     }
 }
 
-/// gen3 `_CAMPAIGN.fullmatch`: `[A-Za-z0-9][A-Za-z0-9._-]*` (so neither `.` nor `..`).
 fn plain_name(word: &str) -> bool {
     word.starts_with(|c: char| c.is_ascii_alphanumeric()) && word.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
 }
 
-/// gen3 fleetd/argv.py `guard_tail("lab eval status", tail, flags=("--json",), valued=("--campaign",), usage=USAGE)`: None
-/// to proceed, else the exit code, its words already written.
 fn guard_tail(args: &[String], out: &mut String, err: &mut String) -> Option<i32> {
     const PROG: &str = "lab eval status";
     let (mut junk, mut want_help, mut seen_campaign, mut i) = (None, false, false, 0);
@@ -249,8 +221,6 @@ fn splitlines(text: &str) -> Vec<String> {
     lines
 }
 
-/// gen3 healthfiles.open_regular: the parent walked from `/` and held, no component followed; the leaf opened without
-/// following or blocking, and only a regular file read.
 fn open_regular(path: &Path) -> Result<File, Fail> {
     let (Some(parent), Some(leaf)) = (path.parent(), path.file_name()) else { return Err(Fail::Exc("ValueError")) };
     let dir = fleetd_infra::fs::HeldDirectory::open(parent).map_err(|e| io_fail(&e))?;
@@ -267,8 +237,6 @@ fn sig(file: &File, bound: i64) -> Result<Sig, Fail> {
     Ok(Sig { dev: m.dev(), ino: m.ino(), size: m.size(), mtime_ns: ns(m.mtime(), m.mtime_nsec()), ctime_ns: ns(m.ctime(), m.ctime_nsec()), bound })
 }
 
-/// An OS error as gen3 meets it: ENOENT is the "no seal.json" arm, the rest print CPython's OSError subclass name (a
-/// path shape the held walk refuses before any call is gen3's ValueError).
 fn io_fail(e: &std::io::Error) -> Fail {
     use std::io::ErrorKind as K;
     match e.kind() {
@@ -353,14 +321,11 @@ fn sorted(value: &PyJson) -> PyJson {
     }
 }
 
-/// `eval.cmd` as duty 4 answers it (gen3 build's handler): `args` must be a list of strings, the answer is
-/// `Campaigns::command`'s. One shelf per front, so its cache lives as long as the front.
 pub struct EvalDuty {
     campaigns: Campaigns,
 }
 
 impl EvalDuty {
-    /// The op over the fleet home the front's global dir names (land::duty::homes, gen3 compose.homes).
     pub fn new(global: &Path, lookup: Lookup) -> Result<EvalDuty, String> {
         Campaigns::new(&crate::land::duty::homes(global).0, lookup).map(|campaigns| EvalDuty { campaigns })
     }

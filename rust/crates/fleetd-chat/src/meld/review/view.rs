@@ -1,4 +1,3 @@
-//! Gen3 seats/verbs.py `chat_seats`: one register walk, one projection per candidate, never the presence roster.
 use super::*;
 use crate::meld::door;
 use crate::render::launder;
@@ -56,7 +55,6 @@ fn snapshot(mut bench: Bench<'_>, asked: &str, readings: &[SeatReading], read: &
         if !on_bench(team, field(r, "project"), loose) { continue; }
         let mut facts = r.read.as_ref().map(|(_, verdict, facts)| from_facts(facts, verdict)).unwrap_or_default();
         if evidence.held.contains(&k) { facts.busy = Some(true); }
-        // Conflicting spellings prove nothing, just as ReviewContext.__post_init__ in gen3.
         available.entry(k).and_modify(|v| *v = Availability::default()).or_insert(facts);
     }
     let mut context = bench.context(&id, record.and_then(|r| field(r, "family")), available);
@@ -144,7 +142,6 @@ pub(crate) fn view(store: &ChatStore, settings: &Settings, duty: &SeatsDuty, cal
     CliAnswer::out(0, lines.iter().map(|s| launder(s).replace('\t', "")).collect())
 }
 
-/// Gen3 models.pick: suggest from this snapshot only. Never grant a review or promote an unknown seat.
 fn pick(tree: &[String], rows: &[Value]) -> Value {
     let mut skipped = Vec::new();
     for word in tree {

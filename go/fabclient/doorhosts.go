@@ -15,10 +15,6 @@ import (
 	"time"
 )
 
-// A door of two or more addresses of one gateway: fabd/transport.py's door_hosts, pick_host and _call_hosts. Every
-// address reaches the same fabd (one port, one key, one pinned host key by HostKeyAlias), so a client that moves
-// between networks dials the first that answers. 11-11: the hub moved between the wired LAN and a NATing mesh, and
-// every door that named one address lost fabd on each move.
 
 // The shipped client.door_probe_s and client.door_remember_s are client-settings.json's, read when a door enrolled
 // before the settings existed carries neither.

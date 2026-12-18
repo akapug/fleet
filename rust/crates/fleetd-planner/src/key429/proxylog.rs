@@ -1,11 +1,3 @@
-//! One proxy's log, read for the key 429 alarm (gen3 fleetd/proxy429.py, the parts fleetd/key429.py reads with): the one
-//! classifier of a proxy log line (`answer`), the kinds of an upstream 429 (`limit_kind`), the key gate's key-wide hold
-//! (`key_hold`), the bisection that finds a window in an append-ordered log (`window_offset`), the credentials a proxy's
-//! config holds (`credential_ids`, `oauth_ids`, `port`), and the proxies' unit journals (`Units`, `journal_entries`): ONE
-//! `systemctl --user show` and ONE journalctl call for every unit, never a process per proxy.
-//!
-//! THE STAMP IS LOCAL TIME: the proxy writes `[YYYY-mm-dd HH:MM:SS]` in this box's zone (gen3 `time.mktime`), read here
-//! through `fleetd_infra::time::Zone::local`.
 
 use fleetd_infra::fs::configwrite::expand_path;
 use fleetd_infra::time::{days_from_civil, parse_date, UtcTimestamp, Zone};
@@ -16,7 +8,6 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
-/// The kinds of log line the counts are made of (gen3 FINAL, UPSTREAM, GATE).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Kind {
     /// The proxy's answer to the client (a `gin_logger.go` line carrying a model route).
@@ -27,32 +18,24 @@ pub(crate) enum Kind {
     Gate,
 }
 
-/// The kinds of one upstream 429 (gen3 `limit_kind`, 11-26).
+/// The kinds of one upstream 429.
 pub(crate) const OVERLOAD: &str = "overload";
 pub(crate) const MODEL_LIMIT: &str = "model";
 pub(crate) const RATE_LIMIT: &str = "rate";
 
-/// The model routes a sidecar answers a seat on (gen3 proxyusagepass `MODEL_ROUTES`), each as the access line's quoted path.
 pub(crate) const MODEL_ROUTES: [&str; 3] = ["/v1/messages", "/v1/chat/completions", "/v1/responses"];
-/// A FINAL answer the proxy made itself, nothing sent upstream (gen3 `LOCAL_MARKS`).
 const LOCAL_MARKS: [&str; 2] = ["refusal_origin_v1=local", "nothing sent upstream"];
-/// The config blocks whose list entries are each one upstream credential (gen3 `KEY_BLOCKS`).
 const KEY_BLOCKS: [&str; 5] = ["claude-api-key", "codex-api-key", "gemini-api-key", "vertex-api-key", "openai-compatibility"];
-/// The proxy's config, in its folder (gen3 `KEY_FILE`).
 pub(crate) const KEY_FILE: &str = "config.yaml";
-/// The transient unit `fleet seat up` gives a proxy (gen3 `TRANSIENT_UNITS`).
 const TRANSIENT_UNITS: &str = "fleet-proxy-*.service";
-/// How long one answer of the user manager names each folder's unit (gen3 `UNITS_TTL_S`).
 const UNITS_TTL_S: f64 = 30.0;
 /// The most one systemctl or journalctl answer is read to.
 const CALL_CAP: usize = 64 << 20;
 
-/// Whether one access-log line carries a model route as its quoted path (gen3 proxyusagepass `model_request`).
 pub(crate) fn model_request(line: &str) -> bool {
     MODEL_ROUTES.iter().any(|route| line.contains(&format!("\"{route}")))
 }
 
-/// The log's own `[YYYY-mm-dd HH:MM:SS]` prefix, or None (gen3 `_stamp`).
 pub(crate) fn stamp(line: &str) -> Option<&str> {
     let b = line.as_bytes();
     (b.len() >= 21 && b[0] == b'[' && b[20] == b']').then(|| &line[..21])
@@ -77,7 +60,6 @@ fn local() -> &'static Zone {
     ZONE.get_or_init(Zone::local)
 }
 
-/// A local wall clock as its epoch second (gen3 `time.mktime`).
 pub(crate) fn local_epoch(y: i64, m: i64, d: i64, h: i64, mi: i64, s: i64) -> i64 {
     local().wall_to_utc(days_from_civil(y, m, d) * 86_400 + h * 3600 + mi * 60 + s)
 }
@@ -92,19 +74,16 @@ pub(crate) fn local_stamp(t: i64) -> String {
     format!("{} {}", &iso[..10], &iso[11..19])
 }
 
-/// The epoch second of a proxy log stamp `[YYYY-mm-dd HH:MM:SS]` (local time), or None (gen3 `_proxy_second`).
 pub(crate) fn second(stamp: &str) -> Option<f64> {
     let (y, m, d, h, mi, s) = fields(stamp.get(1..20)?)?;
     Some(local_epoch(y, m, d, h, mi, s) as f64)
 }
 
-/// The epoch minute of a proxy log stamp, or None (gen3 `_proxy_minute`).
 pub(crate) fn minute(stamp: &str) -> Option<i64> {
     let (y, m, d, h, mi, _) = fields(stamp.get(1..17)?)?;
     Some(local_epoch(y, m, d, h, mi, 0).div_euclid(60))
 }
 
-/// The three-digit status just after `marker` (`gin_logger.go:177] 200 |`), or None (gen3 `_head_status`).
 fn head_status(line: &str, marker: &str) -> Option<u16> {
     let rest = line.split_once(marker)?.1;
     let head: String = rest.chars().take(16).collect();
@@ -113,9 +92,6 @@ fn head_status(line: &str, marker: &str) -> Option<u16> {
         .and_then(|w| w.parse().ok())
 }
 
-/// (kind, status, local) for one proxy log line, or None: the one classifier every count of this log is made of (gen3
-/// `answer`). A conductor line carrying the gate's own answer is no attempt at all; only a non-2xx line is read for the
-/// gate's label, so a success is never classified by text it relays.
 pub(crate) fn answer(line: &str) -> Option<(Kind, Option<u16>, bool)> {
     let failed = |s: Option<u16>| s.is_some_and(|s| !(200..300).contains(&s));
     if line.contains("gin_logger.go") && model_request(line) {
@@ -135,9 +111,6 @@ pub(crate) fn answer(line: &str) -> Option<(Kind, Option<u16>, bool)> {
     None
 }
 
-/// OVERLOAD, MODEL_LIMIT or RATE_LIMIT for one upstream 429 line (gen3 `limit_kind`): a per-model limit's words
-/// (`Limit: 24290 uncached input tokens/minute`, `... output tokens/minute`), the provider's overload words, else the key's
-/// rate limit (an unknown 429 is judged as a limit, the safe default).
 pub(crate) fn limit_kind(line: &str) -> &'static str {
     let low = line.to_ascii_lowercase();
     let model = low.match_indices("limit:").any(|(at, w)| {
@@ -159,7 +132,6 @@ pub(crate) fn limit_kind(line: &str) -> &'static str {
     if overloaded { OVERLOAD } else { RATE_LIMIT }
 }
 
-/// The model an upstream conductor line names (`model=...`, at a word start), or None (gen3 `model_of`).
 pub(crate) fn model_of(line: &str) -> Option<String> {
     line.match_indices("model=").find_map(|(at, w)| {
         let before = line[..at].chars().next_back();
@@ -171,8 +143,6 @@ pub(crate) fn model_of(line: &str) -> Option<String> {
     })
 }
 
-/// Seconds of a gin/conductor line's duration column (`429 |   9.506s |`, `147ms`, `1m25s`), or None (gen3 `duration_s`). A
-/// conductor line's duration runs from the attempt's start, the key gate's wait included.
 pub(crate) fn duration_s(line: &str) -> Option<f64> {
     for (at, _) in line.match_indices(']') {
         let rest = line[at + 1..].trim_start();
@@ -208,9 +178,6 @@ fn span(token: &str) -> Option<f64> {
     total.is_finite().then_some(total)
 }
 
-/// (cred prefix, until epoch) of a key gate's key-wide hold line, or None (gen3 `key_hold`, its pattern
-/// `keygate: cred:<8 hex> upstream <3 digits> Retry-After ... every proxy on this key holds until <ISO>Z`). A per-model hold
-/// says "sends hold until" and holds one model group only, so it is not read here.
 pub(crate) fn key_hold(line: &str) -> Option<(String, f64)> {
     const MARK: &str = "every proxy on this key holds until ";
     line.match_indices("keygate: cred:").find_map(|(at, w)| {
@@ -229,7 +196,6 @@ pub(crate) fn key_hold(line: &str) -> Option<(String, f64)> {
 }
 
 // -- the bisection ------------------------------------------------------------------------------------------------------
-/// The `YYYY-mm-dd HH:MM` bytes of the first stamped line that begins after `offset`, or None (gen3 `_key_after`).
 fn key_after<R: BufRead + Seek>(fh: &mut R, offset: u64) -> Option<Vec<u8>> {
     fh.seek(SeekFrom::Start(offset)).ok()?;
     let mut line = Vec::new();
@@ -248,8 +214,6 @@ fn key_after<R: BufRead + Seek>(fh: &mut R, offset: u64) -> Option<Vec<u8>> {
     None
 }
 
-/// A byte offset in [start, size] at or before the first line stamped in minute `lo` or later: a bisection on the
-/// append-ordered log by its own stamps, O(log size) short reads (gen3 `window_offset`).
 pub(crate) fn window_offset<R: BufRead + Seek>(fh: &mut R, start: u64, size: u64, lo: i64, grain: u64) -> u64 {
     if start >= size {
         return size;
@@ -286,7 +250,6 @@ fn top_scalar(text: &str, key: &str) -> Option<String> {
     text.lines().find_map(|l| l.strip_prefix(key).and_then(|r| r.strip_prefix(':')).and_then(scalar))
 }
 
-/// The one-way short name of a credential: sha256's first eight hex (gen3 `cred`). The secret is never kept.
 pub(crate) fn cred(secret: &str) -> String {
     fleetd_infra::crypto::sha256_hex(secret.as_bytes())[..8].to_owned()
 }
@@ -309,8 +272,6 @@ fn api_keys(text: &str) -> Vec<String> {
     out
 }
 
-/// (ids, kind, why): each upstream credential a proxy's config holds as `sha256(key)[:8]` (gen3 `_credential_ids`). `kind`
-/// is `key` with at least one, `none` when it read and holds none, `unread` when it did not read.
 pub(crate) fn credential_ids(config: &Path) -> (Vec<String>, &'static str, Option<String>) {
     let text = match fleetd_infra::fs::read_no_follow(config, 1 << 20, false) {
         Ok((raw, _)) => String::from_utf8_lossy(&raw).into_owned(),
@@ -320,7 +281,6 @@ pub(crate) fn credential_ids(config: &Path) -> (Vec<String>, &'static str, Optio
     if ids.is_empty() { (Vec::new(), "none", None) } else { (ids.into_iter().collect(), "key", None) }
 }
 
-/// The login files an OAuth proxy spends (`auth-dir` in its config), each named by sha256(file name)[:8] (gen3 `_oauth_ids`).
 pub(crate) fn oauth_ids(config: &Path) -> Vec<String> {
     let Ok((raw, _)) = fleetd_infra::fs::read_no_follow(config, 1 << 20, false) else { return Vec::new() };
     let Some(dir) = top_scalar(&String::from_utf8_lossy(&raw), "auth-dir") else { return Vec::new() };
@@ -330,7 +290,6 @@ pub(crate) fn oauth_ids(config: &Path) -> Vec<String> {
     ids.into_iter().collect()
 }
 
-/// The port a proxy folder's config names (gen3 harnesses `proxy_port`: only the port line leaves it).
 pub(crate) fn port(dir: &Path) -> Option<u16> {
     let (raw, _) = fleetd_infra::fs::read_no_follow(&dir.join(KEY_FILE), 1 << 20, false).ok()?;
     let text = String::from_utf8_lossy(&raw);
@@ -338,7 +297,6 @@ pub(crate) fn port(dir: &Path) -> Option<u16> {
         .and_then(|p| p.trim_matches('"').parse().ok())
 }
 
-/// Whether the proxy a folder's config names is listening on loopback now (gen3 proxyusagepass `_answers`).
 pub(crate) fn answers(dir: &Path) -> bool {
     let Some(port) = port(dir) else { return false };
     let addr = std::net::SocketAddr::from(([127, 0, 0, 1], port));
@@ -350,7 +308,6 @@ pub(crate) fn expand(path: &str) -> PathBuf {
     expand_path(path, None)
 }
 
-/// Python's exception class name for an io error, the word gen3's reasons carry.
 pub(crate) fn io_kind(e: &std::io::Error) -> &'static str {
     match e.kind() {
         std::io::ErrorKind::NotFound => "FileNotFoundError",
@@ -383,7 +340,6 @@ pub(crate) fn real_run() -> Run {
     })
 }
 
-/// The `-config` path on a proxy's argv, or None (gen3 proxyaddr `config_of`).
 fn config_of(argv: &[&str]) -> Option<String> {
     for (at, word) in argv.iter().enumerate() {
         if *word == "-config" {
@@ -401,8 +357,6 @@ fn realpath(p: &Path) -> PathBuf {
     std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf())
 }
 
-/// The unit patterns a proxy may run as: each `proxyaddr.units` template's instances and the transient units (gen3
-/// `_unit_patterns`).
 pub(crate) fn unit_patterns(templates: &[String]) -> Vec<String> {
     let mut out: BTreeSet<String> = templates.iter()
         .filter(|t| t.matches("%s").count() == 1 && t.ends_with(".service"))
@@ -411,8 +365,6 @@ pub(crate) fn unit_patterns(templates: &[String]) -> Vec<String> {
     out.into_iter().collect()
 }
 
-/// Each folder's unit as the user manager runs it, read by ONE `systemctl --user show` and held `UNITS_TTL_S` (gen3
-/// `proxy_units`): the unit whose own ExecStart runs a proxy on `<folder>/config.yaml`.
 pub(crate) struct Units {
     run: Run,
     patterns: Vec<String>,
@@ -460,9 +412,6 @@ impl Units {
 /// `({unit: [line]}, cursor)` returned by [`journal_entries`].
 pub(crate) type JournalEntries = (BTreeMap<String, Vec<String>>, Option<String>);
 
-/// ({unit: [line]}, cursor): each unit's journal lines between `since` and `until` in ONE journalctl call, or with `after`
-/// only what was written since that cursor (gen3 `journal_entries`). Err when journalctl did not answer, or refused the
-/// cursor: the caller reads the window whole again.
 pub(crate) fn journal_entries(run: &Run, units: &[String], since: f64, until: f64, after: Option<&str>)
     -> Result<JournalEntries, String> {
     let units: BTreeSet<&String> = units.iter().filter(|u| !u.is_empty()).collect();

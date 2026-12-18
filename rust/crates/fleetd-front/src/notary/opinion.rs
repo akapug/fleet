@@ -1,12 +1,4 @@
-//! The opinion and the period: what each call was (a read, an edit, a command, a network call, touching key-shaped
-//! files), sorted by plain rules and, for what they leave, a LAN embedder; and a log's period held across reads, so a
-//! digest refill parses only what the proxy appended. Ports gen3 `fleetd/notaryread.py` (fleetd-rebuild 7e2b6155):
-//! `sort_call`, `_command_text`, `_entry`, `_digest`, `digest_lines`, `_masked`, `Embedder` and `Window`.
-//!
-//! The held period carries the record's check's `Cursor` (chain.rs): gen3's five-field identity, the offset read through,
-//! and the sha256 of the notary.cursor_tail_bytes before it. A refill parses only past the offset; a file replaced, cut, or
-//! changed in those tail bytes is read whole. Gen3 hashed the whole held prefix on every refill; the digest is the opinion,
-//! not the record's verdict, so it keeps the bounded check (ledger/divergences.jsonl notary-window-identity-cursor).
+//! The opinion and the period: what each call was (a read, an edit, a command, a network call, touching key-shaped files), sorted by plain rules and, for what they leave, a LAN embedder; and a log's period held across reads, so a digest refill parses only what the proxy appended.
 
 use super::chain::{each_line, int, num, open, row, text, Cursor, Look};
 use super::Limits;
@@ -41,8 +33,6 @@ struct Rules {
     assigned: Regex,
 }
 
-/// gen3's module-level patterns, as written there (Python `re`, `re.I` where it had it). The one lookahead, WRITES'
-/// `(?!/dev/null)`, is `redirects` below.
 fn rules() -> &'static Rules {
     static R: OnceLock<Rules> = OnceLock::new();
     R.get_or_init(|| {
@@ -260,7 +250,6 @@ fn post(url: &str, body: &str, timeout: Duration) -> io::Result<Vec<u8>> {
     fleetd_infra::http::post(url, body, &[], timeout)
 }
 
-/// The digest of entries, as gen3's `_digest` dict, its members in that order (`calls_sorted` the last).
 pub fn digest(entries: &[Entry], since: Option<f64>, until: Option<f64>, mut embedder: Option<&mut Embedder>, look: usize) -> Vec<(String, PyJson)> {
     let entries: Vec<&Entry> = entries.iter().filter(|e| since.is_none_or(|s| e.t >= s) && until.is_none_or(|u| e.t < u)).collect();
     let mut results = std::collections::HashMap::new();
@@ -397,7 +386,6 @@ pub fn digest_lines(seat: &str, d: &[(String, PyJson)]) -> Vec<String> {
     out
 }
 
-/// A log's period held across reads (gen3 `Window`): every entry at or after the period's start, in file order.
 #[derive(Default, Serialize, Deserialize)]
 pub struct Window {
     path: PathBuf,
@@ -531,7 +519,12 @@ mod hardening_tests {
             let Ok((mut s, _)) = listener.accept() else { return };
             let _ = s.set_read_timeout(Some(Duration::from_secs(2)));
             let mut req = [0u8; 512];
-            let _ = s.read(&mut req);
+            let _ = loop {
+                match s.read(&mut req) {
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                    other => break other,
+                }
+            };
             let _ = s.write_all(b"HTTP/1.0 200 OK\r\n\r\n");
             let chunk = vec![b'a'; 64 * 1024];
             for _ in 0..80 {

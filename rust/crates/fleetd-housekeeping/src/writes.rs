@@ -1,15 +1,3 @@
-//! Exact port of Gen3's `cli.run` write/read classifier (`rust/crates/fleetd-seats/src/writes.rs`).
-//!
-//! Order is branch-for-branch identical to Gen3:
-//! - `proxywatch addr` is checked BEFORE the generic `--dry-run` gate (`--restart` takes the next
-//!   word literally; `--restart` with no value or an unknown flag is a parse error -> `false`).
-//! - Generic gate: empty, `--help`/`-h` before `--`, or `--dry-run` anywhere -> `false`.
-//! - `vitals collect` writes iff `!words.contains("--dry")` (bare `vitals` and `vitals record` are `false`).
-//! - `WRITES` + `APPLIED` table (2-word prefix before 1-word prefix):
-//!   - `incidents dark` and `upstream-watch` are in `WRITES` (not `APPLIED`).
-//!   - `gc` and `memory gc` are in both `WRITES` and `APPLIED` (writes iff `--apply` is present).
-//!   - `doctor`, `seat doctor`, `session doctor`, `store doctor`, `prune`, `tmp-quota`, `incidents`
-//!     (without `dark`) are NOT in `WRITES` -> `false`.
 
 use serde_json::{Map, Value};
 
@@ -118,7 +106,6 @@ fn verbs_parse(
 
 const EXPERTS_WRITES: [&str; 4] = ["--register", "--refresh", "--retire", "--drift-apply"];
 
-/// Gen3 `ops.WRITES`: every `cli.run` verb tuple that writes.
 const WRITES: &[&[&str]] = &[
     &["seat", "add"], &["seat", "set"], &["seat", "rehome"], &["seat", "rest"], &["seat", "archive"],
     &["seat", "freeze"], &["seat", "thaw"], &["seat", "up"], &["seat", "down"], &["seat", "launch"],
@@ -143,7 +130,6 @@ const WRITES: &[&[&str]] = &[
     &["upstream-watch"], &["heal", "judge"], &["landlease", "pass"], &["landlease", "release"],
 ];
 
-/// Gen3 `ops.APPLIED`: WRITES verbs that only preview until `--apply` is passed.
 const APPLIED: &[&[&str]] = &[
     &["seat", "supervise"], &["seat", "rebind"], &["seat", "succeed"], &["seat", "role"], &["seat", "rename"],
     &["accounts", "seed"], &["accounts", "store"], &["projects", "move"], &["projects", "state"],
@@ -169,7 +155,6 @@ fn head1(words: &[String], a: &str) -> bool {
     !words.is_empty() && words[0] == a
 }
 
-/// Exact Gen3 `writes(words)` classifier.
 pub fn writes(words: &[String]) -> bool {
     // `proxywatch addr` is checked BEFORE the generic `--dry-run` gate.
     if head2(words, "proxywatch", "addr") {

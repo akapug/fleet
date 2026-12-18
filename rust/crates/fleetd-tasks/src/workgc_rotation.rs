@@ -1,9 +1,3 @@
-//! The work-gc status rotation (gen3 `be82f1881098`, fabd/workgc.py `_rotate_status`, `_rotation_read`, `_rotation_lock`):
-//! the kind-admitted rooms one `fab work gc` pass judges with `git status` are bounded by `work.reap.max_per_pass`, taken
-//! in `(status_moved_ms, path)` order from the last applying pass's cursor, so every room is judged within
-//! `ceil(N / budget)` passes. The cursor is `<common git dir>/fleet-work-gc-rotation.json`, shared with gen3's collector.
-//! A preview reads it and never writes it. Moved here from fleetd-housekeeping's gc_work.rs, which ran it over every
-//! registered room and judged none; the pass that judges is this crate's (crate::workgc).
 
 use std::collections::BTreeMap;
 use std::fs::OpenOptions;
@@ -14,7 +8,6 @@ use std::time::{Duration, Instant};
 use fleetd_infra::fs::{open_no_follow, replace_atomic, LockGuard, ReplaceOptions};
 use serde_json::{json, Value};
 
-/// Gen3 `fabd/workgc.py` / `gcrun.rs` persisted rotation cursor filename under the common `.git` dir.
 pub const ROTATION_FILE: &str = "fleet-work-gc-rotation.json";
 /// Maximum byte length accepted for the work-gc rotation cursor snapshot (16 MiB).
 pub const ROTATION_LIMIT: u64 = 16 << 20;
@@ -28,7 +21,6 @@ pub struct CandidateRoom {
     pub status_moved_ms: i64,
 }
 
-/// Persisted rotation cursor snapshot (`fleet-work-gc-rotation.json`, v1, gen3 `be82f1881098`).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Rotation {
     pub after: Option<(i64, String)>,

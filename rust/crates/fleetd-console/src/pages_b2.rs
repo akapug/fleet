@@ -1,9 +1,4 @@
-//! Dispatcher and shared owner-door helpers for Batch 2 console pages (`plan`, `projects`, `pulse`,
-//! `quota`, `roster`, `seats`, `sensors`, `sessions`, `settings`, `signing`, `slice`, `team`,
-//! `trace`, `utilization`, `whispers`, `work`). Every view renders strictly from its `PageData`
-//! model, escapes untrusted text, marks missing/unreadable sources `UNKNOWN`, and draws a write
-//! control only as a link onto the owner door's own origin (`door`, gen3 `console.door_url`,
-//! fleetd/console.py:580-585).
+//! Dispatcher and shared owner-door helpers for Batch 2 console pages (`plan`, `projects`, `pulse`, `quota`, `roster`, `seats`, `sensors`, `sessions`, `settings`, `signing`, `slice`, `team`, `trace`, `utilization`, `whispers`, `work`).
 
 use crate::backing::PageData;
 use crate::render::esc;
@@ -16,10 +11,13 @@ pub(crate) fn draw(page_key: &str, data: &PageData, door: Option<&str>, query: &
         "utilization" => Some(crate::pages_sensors_util::draw_utilization(data, query)),
         "roster" | "team" | "seats" | "trace" => Some(crate::pages_people_trace::draw(page_key, data, door, query)),
         "plan" | "projects" | "pulse" | "quota" => Some(crate::pages_ops_supply::draw(page_key, data, door, query)),
-        "sessions" | "settings" | "signing" | "slice" | "whispers" | "work" => Some(crate::pages_tail_gen3::draw(page_key, data, door, query)),
+        "sessions" | "settings" | "signing" | "slice" | "whispers" | "work" => Some(crate::pages_tail_legacy::draw(page_key, data, door, query)),
         _ => None,
     }
 }
+
+/// What a page says in the place of its write controls when the reader has no door: not signed in, or on another machine.
+pub(crate) const READS_ONLY: &str = "This page only reads until you sign in: press Sign in on this device where a page shows it, or run <code>fleet door</code> on the computer fleet runs on.";
 
 /// A write control: a link onto the owner door's own origin, or nothing when the reader has no door.
 pub(crate) fn door_link(door: Option<&str>, path: &str, label: &str) -> String {

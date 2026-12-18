@@ -1,7 +1,3 @@
-//! Prompt-time `owner-words.jsonl` recording (`quote_check.record_prompts`), ported from gen3
-//! `fleetd-hooks/src/settle_ownerwords.rs` onto gen5's shared strict provenance reader
-//! (`settle::owner_provenance::Ledgers`) and `ownerbackfill.rs` JSONL row format.
-//!
 //! On an allowed `UserPromptSubmit`, when `quote_check.record_prompts` is enabled:
 //! - If the prompt's transcript record is already present in `transcript_path`, verify strict owner provenance,
 //!   attach `seat` and `place`, deduplicate by `id`, and append one sorted UTF-8 JSONL line to

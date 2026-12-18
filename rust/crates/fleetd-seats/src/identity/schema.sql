@@ -46,8 +46,6 @@ CREATE TABLE grants (
     FOREIGN KEY (project_id, repo_id) REFERENCES repos (project_id, repo_id)
 ) STRICT;
 CREATE INDEX grants_lookup ON grants (principal_id, project_id, capability, repo_id, revoked);
--- A seat's or a person's key names one principal, in one project: fleetd/seatauth.py.
--- The label is what a person reads and what a meld record names; the ids are the identity.
 CREATE TABLE identity_keys (
     public_key_hex TEXT PRIMARY KEY, label TEXT NOT NULL,
     project_id TEXT NOT NULL, repo_id TEXT, principal_id TEXT NOT NULL REFERENCES principals,

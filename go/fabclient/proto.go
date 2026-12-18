@@ -1,4 +1,3 @@
-// Copied from gen3 client/internal/proto/proto.go (wire framing and flat Request shape).
 package fabclient
 
 import (

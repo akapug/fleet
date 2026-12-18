@@ -1,12 +1,4 @@
-//! `fleet now show|capture|carry` (duty 1: ledger rows `invocation:routes:fleet now*` name 01-front-router). gen3
-//! fleetd/sessions/verbs.py `now_verb` over fleetd/sessions/now.py and carry.py, lifted from gen3's Rust port
-//! (rust/crates/fleetd-bin/src/cli_now.rs at 8262f656f1) onto gen5's primitives:
-//! - `now show` prints `<global>/now.md` while it is younger than `handoff.fresh_h`, and nothing once it is stale;
-//! - `now capture [--session S]` prepends one bounded snapshot (git branch and status, the session's reflex edit targets
-//!   and counters) to `<global>/now.md`, capped at `now.lines`; it fails open, writing nothing, when the old file does
-//!   not read whole;
-//! - `now carry` prints the after-compaction carry block from duty 2's one producer (fleetd_seats::carry::render_block,
-//!   the block `fleet handoff recover` prints), where gen3's Rust port deferred to Python.
+//! `fleet now show|capture|carry` (duty 1: ledger rows `invocation:routes:fleet now*` name 01-front-router).
 
 use fleetd_infra::argv::{verb_parse, VerbStop};
 use fleetd_infra::duty::CliAnswer;

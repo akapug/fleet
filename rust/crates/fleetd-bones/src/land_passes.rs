@@ -1,4 +1,3 @@
-//! Gen5 Duty 5 (`fleetd-bones`) Slice C3: land, landfact, landphases, pushes, and receipts passes.
 
 use crate::clock::{Body, Ctx, Input, Mount, Outcome};
 use crate::kernel::secs;
@@ -12,9 +11,6 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-/// Duty 4's measured checkout as duty 5's self-healing reads it (gen3 fleetd/bones/live.py `healing`): the keeper's judge
-/// logs (`keeper-logs`), the land ledger (`land-cost`), the code that runs (`presence`, read through `git` at
-/// `present_ref`). Duty 4 resolves it (fleetd-gates watch.rs `measured`); the front binds it here (`Bones::bind_measured`).
 #[derive(Clone)]
 pub struct Checkout {
     pub repo: PathBuf,
@@ -29,8 +25,6 @@ pub struct Checkout {
     pub git: GitRun,
 }
 
-/// One git call's answer: exit code (-1 when git did not run or ran past its bound), stdout and stderr — gen3's
-/// `subprocess.run` result the heal readers treat as `CalledProcessError.returncode` on a nonzero exit.
 #[derive(Clone, Debug)]
 pub struct GitAnswer {
     pub code: i32,
@@ -63,7 +57,6 @@ fn format_compact_f64(v: f64) -> String {
     if (v - v.round()).abs() < 1e-9 { format!("{}", v.round() as i64) } else { format!("{v}") }
 }
 
-// 1. land (fleetd/bones/land.py)
 /// Extract `(?:into |branch ')((?:wt|lane)/[A-Za-z0-9._/-]+)` from a commit subject.
 pub fn lane_in(subject: &str) -> Option<String> {
     for prefix in ["into ", "branch '"] {
@@ -137,9 +130,6 @@ pub enum LandEvent {
     },
 }
 
-/// gen3 fleetd/landmeter.py `landed_at`: when a move of main landed. A `push` line of the measured clone's reflog is
-/// the push itself; a non-`push` line (e.g. `fetch` from another clone) is an upper bound, so substitute the run
-/// record's `pushed_ts` when valid and `<= seen` (ignoring `pushed > seen`).
 pub fn landed_at(kind: &str, seen: f64, pushed: Option<f64>) -> f64 {
     if kind != "push" {
         if let Some(p) = pushed.filter(|&p| valid_timestamp(p) && valid_timestamp(seen) && p <= seen) {
@@ -154,8 +144,6 @@ fn call_s(at: f64, started: Option<f64>) -> Option<f64> {
     (valid_timestamp(at) && at >= st).then_some(at - st)
 }
 
-/// gen3 fleetd/bones/land.py `_time_land`: set a land row's `landed_at` and its two latencies from it, keeping `at` as
-/// the reflog line's own observation time for release and keeper duties.
 fn time_land(row: &mut LandRow, pushed: Option<f64>, started: Option<f64>) {
     row.landed_at = landed_at(&row.kind, row.at, pushed);
     row.latency_s = row.first_at.map(|f| row.landed_at - f);
@@ -296,16 +284,11 @@ pub struct JudgedRow {
     #[serde(default)] pub stale: bool,
     #[serde(default)] pub gap: bool,
     pub why: Option<String>, pub run_since: Option<f64>, pub run_tip: Option<String>,
-    /// The verdict's red set as `view` names it (gen3 `reds`): what `fleet q main`'s red head names.
     #[serde(default)] pub reds: Vec<String>,
-    /// (red, unread) the publication itself charges (gen3 land/mainstate.py `charge`, folded as the row's `charge`):
-    /// the minutes `fleet q main`'s spans fold, never the masked current-fact counts. None: a row folded with no charge,
-    /// which charges its own counts (gen3 `charged`).
     #[serde(default)] pub charge: Option<(u64, u64)>,
 }
 
 impl JudgedRow {
-    /// gen3 land/mainstate.py `charged`: (red, unread) this row charges.
     pub fn charged(&self) -> (u64, u64) { self.charge.unwrap_or((self.red, self.unread)) }
 }
 
@@ -393,7 +376,6 @@ pub fn verdict_age(state: &MainState, lands: Option<&LandsState>, now: f64) -> O
     })
 }
 
-// 2. landfact (fleetd/bones/landfact.py)
 fn xml_escape_attr(s: &str) -> String {
     s.replace('&', "&amp;").replace('"', "&quot;").replace('<', "&lt;").replace('>', "&gt;")
 }
@@ -469,7 +451,6 @@ pub fn judged_fact(row: &JudgedRow, repo: Option<&str>, trunk_ref: Option<&str>)
     (Some(text), key)
 }
 
-// 3. landphases (fleetd/bones/landphases.py)
 pub const CALL_PHASES: [&str; 7] = ["proof", "reproof", "queue", "ride", "drive", "push", "other"];
 
 pub fn union_s(intervals: &[(f64, f64)]) -> f64 {
@@ -570,8 +551,6 @@ pub fn call_phases(runs: &[Value], start: f64, end: Option<f64>) -> CallPhasesSu
     for r in runs.iter().filter(|r| in_land_window(r, start, end)) {
         if r.get("train").and_then(|t| t.get("role")).and_then(Value::as_str) == Some("train") { continue; }
         calls += 1;
-        // A row with no phases at all is a call whose writer kept no clock (a gen5 driver row before scripts/land's ticket
-        // clock): no split, never a split of all `other`.
         let Some(pm) = r.get("phases").and_then(Value::as_object) else { continue };
         let phases = Some(pm);
         if pm.contains_key("train") && !sub.iter().any(|n| pm.contains_key(&format!("train_{n}"))) { continue; }
@@ -619,7 +598,6 @@ pub fn rung_queue_line(runs: &[Value], start: f64, end: Option<f64>) -> String {
     )
 }
 
-// 4. pushes (fleetd/bones/pushes.py)
 pub const PUSH_CLOCK_WRITER: &str = "goal-steps";
 
 #[derive(Clone, Debug)]
@@ -773,14 +751,6 @@ impl Body for PushesProjection {
     }
 }
 
-/// Mount the `pushes` projection on `bones` (gen3 `fleetd/bones/pushes.py:170`): two `Ledger` sources — duty 14's
-/// `owner-pushes.jsonl` (the record of what reached the owner's phone) and duty 12's `owner-decisions.jsonl` (his answers
-/// to the decision cards) — read once at start so a restart answers from the rows already on disk, then only the bytes
-/// appended. `window_h` is the review window (`notify.review_window_h`, the default `--hours`), `within_h` the act
-/// attribution window (`notify.acted_within_h`, the default `--within`); the body keeps a row a day past its window
-/// (`PushesProjection::run`'s horizon), as gen3 does. This is what makes `fleet q pushes` answer; the projection is duty
-/// 5's (its `q pushes` mode row is duty 5's, so the front's `q` verb reaches it), while the two records are duty 14's and
-/// duty 12's to write.
 pub fn mount_pushes(bones: &Bones, owner_pushes: &Path, owner_decisions: &Path, window_h: f64, within_h: f64) -> Result<(), String> {
     let inputs = vec![Input::Ledger(owner_pushes.to_path_buf()), Input::Ledger(owner_decisions.to_path_buf())];
     let doc = "what reached the owner's phone, what was held for his digest, and whether it was acted on [--hours N] [--within H] [--list]".to_string();
@@ -788,7 +758,6 @@ pub fn mount_pushes(bones: &Bones, owner_pushes: &Path, owner_decisions: &Path, 
     bones.project("pushes", 5, Mount { inputs, due_in: None, at_start: true, doc, body })
 }
 
-// 5. receipts (fleetd/bones/receipts.py)
 pub mod receipts;
 pub use receipts::*;
 

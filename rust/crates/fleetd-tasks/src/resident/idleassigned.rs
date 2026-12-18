@@ -1,13 +1,10 @@
-//! A seat between turns with an open assignment it has not started is told to start it (lane/gen5-d2-idle-assigned-1206).
-//!
-//! THE CLASS (measured 12-05/12-06, three times on one seat): a seat ends its turn naming an assignment it is about to
-//! start, no turn follows, and its lane sits idle until a person notices. Nothing puts the item in front of the seat once
-//! the turn that named it is over.
+//! THE CLASS: a seat ends its turn naming an assignment it is about to start, no turn follows, and its lane sits
+//! idle until a person notices. Nothing puts the item in front of the seat once the turn that named it is over.
 //!
 //! THE CURE, one line, once per assignment revision. A seat that duty 2 reads between turns (its own Listening verdict),
 //! that is not held on purpose (`fleetd_seats::health_read::seat_hold`: rested, set aside, wanted down, walled, frozen),
 //! and that owns an assignment it has not started for longer than `seats.idle_assigned.after_s` gets, through the one
-//! `fleet seat type` door (the hold gate, the empty-box proof and the presence notice-and-stash box,
+//! `fleet seat type` door (the hold gate, the empty-box proof and the presence check,
 //! `fleetd_seats::duty::type_as`):
 //!
 //!   start your open assignment <id>: <title>
@@ -16,24 +13,6 @@
 //! queue. The items come only from two ledgers: duty 8's task row (id, owner, status, title, revision) and duty 9's
 //! owed-ask ledger (id, sender, generation). A line a turn's close names, with no ledger row behind it, is not an
 //! assignment; the hint a caller may bind only reorders typed items, never supplies one.
-//!
-//! NOT STARTED, and the typed signal that says it. A task row is not started while its status is still `open`
-//! (`record::status`; `in_progress` is what a claim reads as), it carries no `claimed:<seat>` ref of any seat (the
-//! exclusive claim `fab task claim` writes: a row another seat holds would refuse its owner's claim), it carries no live
-//! stand-down (`actuator::standdown_hold`, gen3 taskrows.standdown_blocks_offer, the hold gen3's offer rung honoured;
-//! `tasks.standdown.principal_lift_max_h` bounds a re-test owed past its until), and, while
-//! `seats.idle_assigned.owner_answer_holds` is on, its owner has not ANSWERED it: the owner's own last act on the row (a
-//! comment, a stamped event after the filing, a touch) is not at or after the row's last act by anyone else
-//! (a comment, a stamped event, a touch, a custody change, the filing). A stand-down has its own expiry; it is not an
-//! independent answer. The owner's answer is typed state (who and when),
-//! never its words. A chat ask is not started while it is unacked: `owedasks::due` answers only asks the seat's own ack
-//! (or its sender's withdrawal) does not cover, so a due row is the un-started one and an ack leaves the set by itself.
-//!
-//! WHY THE ANSWER RULE (example-org-inc-claude 12-11, row 25656d1b94f6): a routed-union row from a legacy group carries no
-//! `native_revision`, so its revision is `<id>@<progress_at>`, and progress_at moves with the owner's own comment; a native
-//! row's `native_revision` moves with it too. So each "same holds" the owner wrote on sinc/23, sinc/16 and example-org/61 minted
-//! a new revision and re-armed its line every `repeat_s`. An answer by the owner is no new assignment; a later act by
-//! anyone else is, and decides afresh.
 //!
 //! DEDUPE is (seat, assignment id, revision): a task row's `native_revision` (duty 8's sha256 over the record, so any
 //! edit is a new revision and a re-claim is a new item) or a chat ask's generation. A revision already typed is never
@@ -44,11 +23,6 @@
 //! line attempt in any `seats.idle_assigned.repeat_s` (600 s), whatever its rows, revisions or the door's answer; the
 //! oldest unspent assignment goes first, the next waits its window. The latch is `<global>/.state/idle-assigned.json`,
 //! {"spent": {seat: {id: revision}}, "at": {seat: epoch of the last attempt}}.
-//!
-//! THE DOOR is the one `fleet seat type` typer: the hold gate, the empty-box proof, and the presence notice-and-stash box
-//! that gives a person in the pane `seats.box_grace_s` (60 s) after its notice. Lane caps: the line starts no lane; the
-//! seat's own spawn path holds its cap. Duty 10's headroom reader (gen3 `capacity.headroom`) is not built in gen5, so
-//! nothing here reads one.
 //!
 //! OFF BY ZERO: `seats.idle_assigned.after_s` 0 (or less) returns before reading anything. The default, 120 s, is long
 //! enough that a seat starting its work in the same turn is not nagged and short enough that a lane is not left idle.
@@ -88,7 +62,6 @@ pub const LOOK_S: &str = "seats.idle_assigned.look_s";
 pub const PER_SWEEP: &str = "seats.idle_assigned.per_sweep";
 /// The setting that makes the owner's own answer on a row (its last act at or after anyone else's) hold the row.
 pub const OWNER_ANSWER_HOLDS: &str = "seats.idle_assigned.owner_answer_holds";
-/// gen3's stand-down re-test bound, hours (the same key duty 10's planner reads for the same hold).
 pub const STANDDOWN_LIFT_H: &str = "tasks.standdown.principal_lift_max_h";
 /// The shipped defaults (shipped_fleet.json carries each with its bounds; a missing or unreadable value reads these).
 pub const AFTER_DEFAULT: f64 = 120.0;
@@ -413,9 +386,6 @@ struct Tick {
     binds: Arc<Binds>,
     /// The fleet's global dir: the latch's home, and the settings file each pass reads live.
     root: PathBuf,
-    /// A sweep still running on its worker (gen3 seatwake's `_busy`): the door's box can hold a line for its whole budget
-    /// (`fleetd_seats::duty::TYPE_BUDGET_S`), so the clock thread never waits on it, and a look that finds a sweep still
-    /// running starts none.
     busy: Arc<AtomicBool>,
     /// What the last finished sweep came to, answered by the next look: Ok(typed or refused anything), or why it failed.
     last: Arc<Mutex<Option<Result<bool, String>>>>,

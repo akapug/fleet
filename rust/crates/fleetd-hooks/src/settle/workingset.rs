@@ -1,7 +1,3 @@
-//! `workingset.note` (gen3 fleetd/hooks/workingset.py): one main-thread tool call's row in its session's working-set ring
-//! (`working-set.jsonl`), the ring a compaction's working set is built from. A row holds the call's tool, whether it
-//! succeeded, the paths it named, the CLI spellings it ran (a failed spelling the error names as `x`), the task and
-//! dispatch ids a write verb minted, and the background task it started. Never a value, a command line or a secret path.
 
 use std::collections::BTreeSet;
 use std::fs::{self, OpenOptions};
@@ -27,7 +23,8 @@ const TRIM_TAIL_MAX_BYTES: u64 = 2 * 1024 * 1024;
 const TRIM_BYTES_KEY: &str = "workingset.trim_bytes";
 /// `workingset.SCAN_CHARS`: how much of the output is searched for ids.
 const SCAN_CHARS: usize = 4000;
-/// `workingset.PROGS`: fleet's own CLIs, git and cv; the pane hosts' programs and `judge.forge_clis` join them.
+/// `workingset.PROGS`: fleet's own CLIs, git and cv; the pane hosts' programs, `judge.forge_clis` and the configured
+/// assistant call's binary (`assistant.command`) join them in [`progs`].
 const BASE_PROGS: &[&str] = &["fleet", "fab", "git", "cv"];
 const GIT_SUBVERBS: &[&str] =
     &["worktree", "stash", "remote", "submodule", "notes", "bisect", "sparse-checkout", "reflog", "maintenance"];
@@ -136,15 +133,26 @@ fn progs(env: &Env<'_>) -> Vec<String> {
     let mut progs: Vec<String> = BASE_PROGS.iter().map(|p| (*p).to_string()).collect();
     progs.extend(fleetd_seats::host::slots().programs.iter().map(|p| (*p).to_string()));
     progs.extend(env.settings.get("judge.forge_clis").and_then(Value::as_array).into_iter().flatten().map(py_str));
+    // `assistant.command`'s binary, so its calls' verbs land in `v` spellings (settle/endturn.rs reads them).
+    if let Some(bin) = env
+        .settings
+        .get("assistant.command")
+        .and_then(Value::as_array)
+        .and_then(|a| a.first())
+        .and_then(Value::as_str)
+        .map(|w| basename(w).to_string())
+        .filter(|w| !w.is_empty())
+    {
+        if !progs.iter().any(|p| p == &bin) {
+            progs.push(bin);
+        }
+    }
     progs
 }
 
-/// gen3's routes.json route keys, as the ledger holds them (`invocation:routes:<key>`, generated from that table; its
-/// `not_yet` table is empty).
 const ROUTE_ROWS: &str = include_str!("../../../../../ledger/rows.jsonl");
 
-/// `workingset._fleet_verbs`: the second word of every route key (`fleet chat` gives `chat`). A verb outside it is a value or
-/// a typo, never a spelling to hand back; an empty table keeps every word-shaped verb, as gen3 does when it will not read.
+/// `workingset._fleet_verbs`: the second word of every route key (`fleet chat` gives `chat`).
 fn fleet_verbs() -> &'static BTreeSet<String> {
     static VERBS: OnceLock<BTreeSet<String>> = OnceLock::new();
     VERBS.get_or_init(|| {
@@ -370,6 +378,73 @@ fn load_scan<'a>(
     .as_str()
 }
 
+/// `_RESOLUTION`: the response reads as the program itself failing to resolve or run, never a plain nonzero exit —
+/// the case an end-of-turn `seam` hint names (`bad` carries the argv[0] basename only then).
+const RESOLUTION: &[&str] = &[
+    "command not found",
+    "no such file or directory",
+    "cannot execute",
+    "exec format error",
+    "permission denied",
+];
+
+fn resolution_failed(text: &str) -> bool {
+    let lower = text.to_lowercase();
+    RESOLUTION.iter().any(|p| lower.contains(p))
+}
+
+/// `workingset._sym`: the identifier an edit or a grep centered on, so a later reader can name it without the call's
+/// text. An edit's symbol is keyword-anchored in its new text (`fn name`, `def name`, ...); a grep's is a
+/// symbol-shaped pattern. Never a path, a value or free text: bounded, identifier characters only.
+fn call_symbol(tool: &str, tin: &Map<String, Value>) -> Option<String> {
+    const KEYWORDS: &[&str] = &[
+        "fn ", "def ", "func ", "function ", "class ", "struct ", "enum ", "interface ", "trait ", "type ", "impl ",
+    ];
+    let ident = |s: &str| -> Option<String> {
+        let b = s.as_bytes();
+        if !(3..=64).contains(&b.len())
+            || !b[0].is_ascii_alphabetic() && b[0] != b'_'
+            || !b.iter().all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b':' | b'.'))
+        {
+            return None;
+        }
+        Some(s.to_string())
+    };
+    if tool == "Grep" {
+        return tin.get("pattern").and_then(Value::as_str).and_then(ident);
+    }
+    if !EDITS.contains(&tool) {
+        return None;
+    }
+    let mut texts: Vec<&str> = Vec::new();
+    for k in ["new_string", "content", "new_source"] {
+        if let Some(s) = tin.get(k).and_then(Value::as_str) {
+            texts.push(s);
+        }
+    }
+    if let Some(edits) = tin.get("edits").and_then(Value::as_array) {
+        texts.extend(edits.iter().filter_map(|e| e.get("new_string").and_then(Value::as_str)).take(2));
+    }
+    for text in texts {
+        let head: String = text.chars().take(800).collect();
+        // ASCII-only lower keeps byte offsets identical to `head` (a full lowercase can change lengths).
+        let lower = head.to_ascii_lowercase();
+        for kw in KEYWORDS {
+            for (at, _) in lower.match_indices(kw) {
+                let rest = &head[at + kw.len()..];
+                let name: String = rest
+                    .chars()
+                    .take_while(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == ':' || *c == '.')
+                    .collect();
+                if let Some(sym) = ident(&name) {
+                    return Some(sym);
+                }
+            }
+        }
+    }
+    None
+}
+
 fn texts(items: &[String], n: usize) -> PyJson {
     PyJson::Array(items.iter().take(n).map(|s| PyJson::str(s)).collect())
 }
@@ -402,6 +477,7 @@ fn row(
         }
     }
     let mut minted = false;
+    let mut last_prog: Option<String> = None;
     if tool == "Bash" && !cmd.is_empty() {
         let progs = progs(env);
         for c in cached_commands(env, cmd, cmd_cache) {
@@ -409,6 +485,7 @@ fn row(
             if argv.is_empty() {
                 continue;
             }
+            last_prog = argv.first().map(|w| basename(w).to_string());
             if let Some(s) = spelling(&argv, &progs).filter(|s| !spells.contains(s)) {
                 spells.push(s);
             }
@@ -431,6 +508,19 @@ fn row(
         r.set("p", texts(&paths, 4));
         if EDITS.contains(&tool) && !failed {
             r.set("e", PyJson::int(1));
+        }
+    }
+    // The symbol the call centered on (an edit's new declaration, a grep's pattern) and, for a Bash call whose
+    // program itself failed to resolve, that program's basename — the two facts an end-of-turn hint names.
+    if let Some(sym) = call_symbol(tool, tin) {
+        r.set("sym", PyJson::Str(sym));
+    }
+    if failed && tool == "Bash" {
+        if let Some(prog) = last_prog {
+            let text = load_scan(&mut scan_buf, rtext_cache, payload, resp, failed);
+            if resolution_failed(text) {
+                r.set("bad", PyJson::Str(prog.chars().take(40).collect()));
+            }
         }
     }
     if !spells.is_empty() {

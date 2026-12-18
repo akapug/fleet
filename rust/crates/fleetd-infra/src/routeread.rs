@@ -1,8 +1,3 @@
-//! Which registered project a checkout serves (gen3 fabd/routeread.py `project_record_of_projects`/`project_of`, with the
-//! fleetd/gitident.py readers it calls: `_common_gitdir`, `_origin_url`, `_normalize_remote`, `project_identity`). One
-//! copy: fleetd-fab route_read.rs (fab's compute bindings) re-exports it, and fleetd-gates keeper/state.rs (the trunk
-//! keeper's placement) and fleetd-actuators superfan.rs (whose land-meter rows gen3 landmeter.py keyed by
-//! gitident.project_identity) call it. The lander keeps its own git-config reader for the keys it persists.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -11,7 +6,6 @@ use std::path::{Path, PathBuf};
 use crate::fs::read_regular;
 use serde_json::Value;
 
-/// gen3 routeread `HOPS`: how many remote hops a checkout's origin is followed toward a registered checkout.
 pub const HOPS: usize = 4;
 
 #[derive(Clone, Debug, PartialEq)]
@@ -24,13 +18,11 @@ pub struct ProjectMatch {
 fn realpath_lossy(p: &Path) -> PathBuf { fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf()) }
 
 pub fn common_gitdir(dir: &Path) -> Option<PathBuf> {
-    // gen3 `_common_gitdir` realpaths the root first, then reads `.git`.
     let real = realpath_lossy(dir);
     let dot_git = real.join(".git");
     if dot_git.is_dir() { return Some(dot_git); }
     if !dot_git.is_file() { return None; }
     let text = String::from_utf8_lossy(&read_regular(&dot_git).ok()?).into_owned();
-    // gen3 requires the literal "gitdir: " prefix and takes the first line after it.
     let rest = text.strip_prefix("gitdir: ")?;
     let raw = rest.lines().next().unwrap_or("").trim();
     if raw.is_empty() { return None; }
@@ -38,7 +30,6 @@ pub fn common_gitdir(dir: &Path) -> Option<PathBuf> {
     let gd = realpath_lossy(&gd);
     let cm = gd.join("commondir");
     if cm.is_file() {
-        // gen3 wraps the whole read in (OSError, ValueError) -> None; decode never fails there.
         let rel = String::from_utf8_lossy(&read_regular(&cm).ok()?).into_owned();
         let rel = rel.trim();
         if rel.is_empty() { return None; }
@@ -48,15 +39,12 @@ pub fn common_gitdir(dir: &Path) -> Option<PathBuf> {
 }
 
 pub fn origin_url(common_dir: &Path) -> Option<String> {
-    // gen3 reads with errors="replace"; UTF-8 lossy is the closest std decode.
     let text = String::from_utf8_lossy(&read_regular(&common_dir.join("config")).ok()?).into_owned();
     let mut in_origin = false;
     for line in text.lines() {
         let t = line.trim();
         if t.starts_with('[') { in_origin = t == "[remote \"origin\"]"; continue; }
         if in_origin {
-            // gen3 `partition("=")`: first '=' splits key/value; the FIRST url key decides,
-            // returning None on an empty value rather than scanning on.
             if let Some((k, v)) = t.split_once('=') {
                 if k.trim() == "url" {
                     let v = v.trim();
@@ -79,7 +67,6 @@ fn scp_remote(u: &str) -> Option<String> {
     Some(format!("{host}/{path}"))
 }
 
-/// gen3 `os.path.expanduser`: `~` and `~/...` only (`~user` needs pwd; left literal).
 fn expanduser(u: &str) -> String {
     if u == "~" {
         return std::env::var("HOME").unwrap_or_else(|_| u.to_string());
@@ -92,7 +79,6 @@ fn expanduser(u: &str) -> String {
     u.to_string()
 }
 
-/// Faithful port of gen3 `fleetd/gitident._normalize_remote`.
 pub fn normalize_remote(url: &str) -> String {
     let mut u = url.trim().to_string();
     if u.is_empty() { return String::new(); }
@@ -111,7 +97,6 @@ pub fn normalize_remote(url: &str) -> String {
 
 use crate::json::truthy as py_truthy;
 
-/// gen3 `fleetd/gitident.project_identity`: normalized origin, else common gitdir, else the checkout's realpath.
 pub fn project_identity(root: &Path) -> String {
     let real = realpath_lossy(root);
     let common = common_gitdir(&real);
@@ -121,20 +106,16 @@ pub fn project_identity(root: &Path) -> String {
     real.to_string_lossy().into_owned()
 }
 
-/// gen3 `fabd/routeread.py project_record_of_projects`: (project, key, record) of the registered project this checkout,
-/// linked worktree or unambiguous remote serves (up to [`HOPS`] remote hops).
 pub fn project_record_of_projects(root: &Path, projects: &Value, git_only: bool) -> Option<ProjectMatch> {
     let map = projects.as_object()?;
     let mut checkouts: BTreeMap<PathBuf, ProjectMatch> = BTreeMap::new();
     let mut keys: Vec<&String> = map.keys().collect();
     keys.sort();
-    // gen3 `sorted(items)` fixes `same[0]` tie-breaks by registry key order, not path order.
     let rank: std::collections::HashMap<&str, usize> =
         keys.iter().enumerate().map(|(i, k)| (k.as_str(), i)).collect();
     for key in keys {
         let Some(obj) = map[key].as_object() else { continue };
         let Some(path) = obj.get("path").and_then(Value::as_str).filter(|s| !s.is_empty()) else { continue };
-        // gen3 `rec.get("kind") in (None, "git")`: an explicit null reads as absent.
         let kind = obj.get("kind");
         let kind_ok = matches!(kind.and_then(Value::as_str), Some("git"))
             || (!git_only && kind.is_none_or(Value::is_null));
@@ -166,8 +147,6 @@ pub fn project_record_of_projects(root: &Path, projects: &Value, git_only: bool)
     None
 }
 
-/// gen3 `fabd/routeread.py project_of`: the registered project `root` serves; no registry yet is no project, any other
-/// unreadable registry an error.
 pub fn project_of(root: &Path, registry: &Path) -> Result<Option<String>, String> {
     let bytes = match read_regular(registry) {
         Ok(b) => b,

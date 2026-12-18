@@ -1,4 +1,4 @@
-/* Copied from gen3 fleetd/console_palette.css at ee21cf724f. */
+
 /* One compact search surface in the shell's own tokens; ordinary links work with keyboard, pointer and touch. */
 #palette-open,#palette button{font:inherit;color:var(--fg);background:var(--elev);border:1px solid var(--line2);border-radius:6px;padding:8px 10px;cursor:pointer}
 #palette-open{white-space:nowrap}

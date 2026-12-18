@@ -1,19 +1,3 @@
-//! `fab task place`, the placement door (gen3 fleetd/places.py, served on task.place by fleetd/ownerops.py:656-660): a
-//! listed row goes to a seat with room as the row's own claim, `claimed:<seat>`, with the door's claim record on the row
-//! (`placed`), written in one append under the task record's lock. A refusal is named, writes nothing on the row, and leaves
-//! its line in the door's ledger; a repeat is unchanged and leaves nothing.
-//!
-//! Built: the parse, the whole judgement (switch and allow-list, the list ref, the brief's revision, the row's claim, a
-//! lapsed placement read off the record, the seat's allow-list and the row's shape), hold, and release of a live
-//! placement. Not built: the room. Gen3 rests it on the seat's live lane record (fleetd/bones/laneendread.py, which reads
-//! the hook host's live-session census `laneledger.seat_rows`, built on `fleetd/seats/procs.py`) and its declared lanes
-//! (`fleetd/lane_advisor.py`); the live-session census is duty 2's (ledger/rows.jsonl rows `py_file:fleetd/seats/procs.py`
-//! and `py_file:fleetd/seats/proctree.py`; docs/duty8-tasks.md:359 "8 calls 2's census API and owns no /proc reads"),
-//! which gen5 has not built, so every place and move that passes the judgement is refused `stale-sensor` by name and
-//! nothing is written, as gen3 refuses a lane record that did not read (places.py:430-433). With no placement written,
-//! the pick-up and renewal on `fab task claim` (places.progressed) and the lapse evidence about a seat (Door.deaf) have
-//! nothing to read and are not built. A seat's family is UNKNOWN (gen3 reads it off the seat record,
-//! capacity.model_family), so a `needs:strong` row fits no seat.
 
 use crate::clock::{iso, now};
 use crate::record::{closed, f, s, Expect, Record, Row};
@@ -26,16 +10,12 @@ use std::io::Write;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 
-/// gen3 places.py:701-702.
 pub(crate) const USAGE: &str = "usage: fab task place ID (--on SEAT | --move-to SEAT | --hold WHY) --role ROLE --brief REV [--why TEXT] | place ID --release WHY";
-/// A row on the list, what it asks of its seat, and its first reader (places.py:69-71).
 pub(crate) const LIST_REF: &str = "place:listed";
 pub(crate) const NEEDS_STRONG: &str = "needs:strong";
 pub(crate) const READER: &str = "reader:";
-/// The census gen3 reads the room from, and why gen5 cannot.
 const NO_CENSUS: &str = "fleet 0.1 has no lane census yet, so no seat's room reads";
 
-/// One parsed call (places.py:705-723).
 struct Call {
     act: &'static str,
     id: String,
@@ -105,8 +85,6 @@ fn parse(args: &[String]) -> Result<Call, String> {
     })
 }
 
-/// `fab task place ...` (places.py:719-729): the outcome's line on stdout, a refusal on stderr with its name, exit 1; a
-/// call that does not parse, exit 2. `root` is the state root the door's ledger lives beneath.
 pub(crate) fn command(
     record: &mut Record,
     root: &Path,
@@ -118,7 +96,6 @@ pub(crate) fn command(
         Ok(call) => call,
         Err(e) => return Ok(say.fail(2, &format!("fab task place: {e}"))),
     };
-    // places.projects and the briefs are read at every door act, no restart (gen3 defaults.d/queue.json).
     let st = Settings::load(root)?;
     let by = caller.name.unwrap_or("");
     let at = now();
@@ -148,7 +125,6 @@ pub(crate) fn command(
             (None, Some((*name, why.clone())))
         }
     };
-    // places.py:297-299 every act and refusal, one line; never fails the act (ledger_append, :570-585).
     log(
         &root.join(&st.places_ledger_file),
         &json!({"at": at, "ok": refusal.is_none(), "act": call.act, "row": call.id, "seat": call.seat, "by": by,
@@ -178,7 +154,6 @@ fn act(
     by: &str,
     at: f64,
 ) -> Result<Outcome, String> {
-    // places.py:241-252 the call itself.
     let bad = |why: String| Outcome::Refused("bad-call", why);
     if by.is_empty() {
         return Ok(bad("no proved acting seat".into()));
@@ -198,14 +173,12 @@ fn act(
         )));
     }
     let wrote = record.locked(|r| {
-        // The one step (places.py:266-284): judged under the record's lock, against the row as it stands there.
         let rec = r.get(&call.id).cloned();
         let plan = match judge(st, rec.as_ref(), call, by, at) {
             Ok(plan) => plan,
             Err(halt) => return Ok(Err(halt)),
         };
         let rec = rec.expect("judged present");
-        // follow.py:2508-2538 Follow.mark: drop in the same append, the claim record set, the act named.
         let mut refs: Vec<Value> = rec
             .get("refs")
             .and_then(Value::as_array)
@@ -243,7 +216,6 @@ fn act(
     })
 }
 
-/// places.py:549-556 the acted line, and the key it acted under.
 fn said_line(call: &Call, placed: &Row) -> (String, String) {
     let key = s(placed, "key").to_owned();
     let line = match call.act {
@@ -267,7 +239,6 @@ fn no(name: &'static str, why: String) -> Halt {
     Halt::Refused(name, why)
 }
 
-/// places.py:310-381 Door._judge, to the room.
 fn judge(st: &Settings, rec: Option<&Row>, call: &Call, by: &str, at: f64) -> Result<Plan, Halt> {
     let rid = call.id.as_str();
     let Some(rec) = rec else {
@@ -380,7 +351,6 @@ fn judge(st: &Settings, rec: Option<&Row>, call: &Call, by: &str, at: f64) -> Re
             )));
         }
         if lapsed(live, at) {
-            // places.py:351-355 a lapsed placement is dropped in the same append, its evidence about the seat carried.
             drop = Some(format!("{CLAIM_REF}{holder}"));
             lapsed_on = json!({"seat": holder, "at": live.get("until"), "row": rid});
         } else if call.act == "move" && seat != Some(holder) {
@@ -412,7 +382,6 @@ fn judge(st: &Settings, rec: Option<&Row>, call: &Call, by: &str, at: f64) -> Re
         .map(str::to_owned)
         .unwrap_or_else(|| format!("role-{role}-{rid}"));
     if call.act == "hold" {
-        // A hold reaches here with no claim on the row, or a lapsed one it drops (places.py:366-367 cannot fire).
         let placed = json!({"key": key, "role": role, "seat": null, "by": by, "at": at, "state": "held",
                             "brief": revision, "why": why, "lapsed": lapsed_on});
         return Ok(Plan {
@@ -437,7 +406,6 @@ fn judge(st: &Settings, rec: Option<&Row>, call: &Call, by: &str, at: f64) -> Re
         ));
     }
     if refs.contains(&NEEDS_STRONG) {
-        // places.py:390-395; gen5 reads no seat record, so the family is UNKNOWN and no strong row fits.
         let mut strong: Vec<&str> = st
             .strong_families
             .iter()
@@ -456,7 +424,6 @@ fn judge(st: &Settings, rec: Option<&Row>, call: &Call, by: &str, at: f64) -> Re
     room(call)
 }
 
-/// places.py:425-433 the room: the seat's lane record did not read.
 fn room(call: &Call) -> Result<Plan, Halt> {
     Err(no(
         "stale-sensor",
@@ -467,7 +434,6 @@ fn room(call: &Call) -> Result<Plan, Halt> {
     ))
 }
 
-/// places.py:112-127 the seats `places.projects` lets the door load for `project` (`project=seat+seat`), or None.
 fn project_seats(words: &[String], project: Option<&str>) -> Option<Vec<String>> {
     let want = project.unwrap_or("");
     let mut found = None;
@@ -487,7 +453,6 @@ fn project_seats(words: &[String], project: Option<&str>) -> Option<Vec<String>>
     found
 }
 
-/// places.py:130-139 the first 12 hex of the role's brief file's sha256.
 pub(crate) fn brief_revision(words: &[String], role: &str) -> Result<String, String> {
     let mut path = None;
     for word in words.iter().map(|w| w.trim()).filter(|w| !w.is_empty()) {
@@ -503,9 +468,6 @@ pub(crate) fn brief_revision(words: &[String], role: &str) -> Result<String, Str
             repr(role)
         ));
     };
-    // places.py:136 `open(os.path.expanduser(path), "rb")`: expanduser rewrites a LEADING `~` as the home directory, so
-    // bare `~` is `$HOME`, `~/x` is `$HOME/x`, and `~user` is that user's home; a `~` anywhere else and a spelled-out
-    // absolute path are left as they are.
     const MAX_BRIEF_BYTES: u64 = 4 << 20;
     let full = expanduser(&path);
     let read = fleetd_infra::fs::shared_target(Path::new(&full))
@@ -519,10 +481,6 @@ pub(crate) fn brief_revision(words: &[String], role: &str) -> Result<String, Str
     }
 }
 
-/// places.py:136 gen3 reads the brief through `os.path.expanduser`. Python's rule: a path starting `~` gets its leading
-/// `~` or `~user` replaced by the home directory named; anything else is returned unchanged. `~` alone is `$HOME`;
-/// `~user` is that account's home from the passwd map (gen3 gets it from the OS). An account that does not resolve
-/// leaves the path as written, so the read reports the path the settings named, never a wrong one.
 fn expanduser(path: &str) -> String {
     let Some(rest) = path.strip_prefix('~') else {
         return path.to_owned();
@@ -543,10 +501,10 @@ fn expanduser(path: &str) -> String {
     }
 }
 
-/// An account's home directory from `/etc/passwd` (gen3's `os.path.expanduser` reads the same map through the C
-/// library). None when the account is not named.
 fn passwd_home(user: &str) -> Option<String> {
-    let passwd = std::fs::read_to_string("/etc/passwd").ok()?;
+    let passwd = fleetd_infra::fs::read_regular(std::path::Path::new("/etc/passwd"))
+        .ok()
+        .and_then(|b| String::from_utf8(b).ok())?;
     passwd.lines().find_map(|line| {
         let mut fields = line.split(':');
         if fields.next()? != user {
@@ -556,7 +514,6 @@ fn passwd_home(user: &str) -> Option<String> {
     })
 }
 
-/// places.py:163-168 the row's placement when it is the claim the row carries.
 pub(crate) fn door_claim<'a>(rec: &'a Row, holder: Option<&str>) -> Option<&'a Row> {
     obj(rec, "placed").filter(|p| {
         matches!(s(p, "state"), "placed" | "picked")
@@ -565,7 +522,6 @@ pub(crate) fn door_claim<'a>(rec: &'a Row, holder: Option<&str>) -> Option<&'a R
     })
 }
 
-/// places.py:171-181 a live claim past its `until` (no running lane is read: duty 2's census).
 pub(crate) fn lapsed(live: &Row, at: f64) -> bool {
     match live.get("until") {
         None | Some(Value::Null) => 0.0 <= at,
@@ -590,7 +546,6 @@ fn log(path: &Path, doc: &Value) {
 mod tests {
     use super::{expanduser, passwd_home};
 
-    // Expected values come from running `python3 -c 'import os; ...print(os.path.expanduser(p))'` (DECISIONS.md:18).
     #[test]
     fn expanduser_matches_pythons_rule_for_a_leading_tilde() {
         let home = std::env::var("HOME").unwrap_or_default();

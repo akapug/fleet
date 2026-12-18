@@ -1,7 +1,3 @@
-//! The commit doors' leak guard, native (gen3 land/pushhook/scanners/* run by scripts/install_commithooks.py's hooks under
-//! python3.14): `fleetd commit-guard <verb>`. The hooks the installer writes (hooks.rs) run each rung through the gen5
-//! estate's live fleetd, so no seat's commit runs gen3 Python and no hook names a gen3 path.
-//!
 //! ```text
 //!     fleetd commit-guard identity --allow IDENTITIES          who git will record (identity.rs)
 //!     fleetd commit-guard verify-carry                         the extraction-carry declaration (conflict.rs)
@@ -34,9 +30,6 @@
 //! digests under `pre-commit` and `pre-merge-commit` in `rail-reviewed-predecessors.json` beside the hooks, outside the worktree.
 //! The installer does not create this evidence, rejects a group/world-writable record and leaves both hooks unchanged if
 //! either existing predecessor is neither byte-identical to the native replacement nor covered by the review.
-//!
-//! Every rung keeps gen3's exit contract (0 pass, 1 refused, 2 UNKNOWN or usage), its `[fab <rung>]` lines and its first
-//! `REFUSED:` line, which the hook's trap hands `fleet friction record`.
 
 pub mod commit_note;
 pub mod conflict;
@@ -64,7 +57,7 @@ pub mod trailer;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
-pub const USAGE: &str = "usage: fleetd commit-guard identity|verify-carry|conflict-marker|secret|never-track|runner-manifest|seam-declare|change-note|help-companion|lane-discipline|in-flight-gate|private-name|retired-word|hardcode|hostpath|shared-history|push-land|lease-fence|push-tests|authorship|trailer|commit-message|commit-note|record-provenance|install ARGS...";
+pub const USAGE: &str = "usage: fleetd commit-guard identity|verify-carry|conflict-marker|secret|never-track|runner-manifest|seam-declare|change-note|help-companion|lane-discipline|in-flight-gate|private-name|retired-word|hardcode|hostpath|shared-history|push-land|lease-fence|push-tests|train-ticket|authorship|trailer|commit-message|commit-note|record-provenance|install ARGS...";
 
 struct Roots<'a> {
     estate: &'a Path,
@@ -111,6 +104,7 @@ fn dispatch(repo: &git::Repo, args: &[String], Roots { estate, global }: Roots<'
         Some("push-land") => rail_push::push_land(rest, &repo, global, stdin, err),
         Some("lease-fence") => rail_push::lease_fence(rest, &repo, global, custody_root, stdin, err),
         Some("push-tests") => rail_push::push_tests(rest, &repo, global, stdin, err),
+        Some("train-ticket") => crate::land::traintickets::cli(rest, &fleetd_infra::fabhome::for_global(global), out, err),
         Some("authorship") => rail_push::land_authorship(rest, &repo, global, out, err),
         Some("trailer") => trailer::main(rest, &repo, global, err),
         Some("commit-note") => commit_note::main(rest, &repo, out, err),

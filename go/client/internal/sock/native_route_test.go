@@ -1,9 +1,5 @@
 package sock
 
-// THE LIVE NATIVE ROUTE (task: native-route-live). A running caller reads the native route from the file fleetd
-// publishes beside its socket (<run>/native-route.json, fleetd/seats/nativeroute.py), never from env rendered at launch:
-// a flip or a rollback is one setting, effective on the next call, with no relaunch. A missing, unreadable or garbled
-// file routes to the primary (Python) socket, and a valid file wins over any launch env.
 
 import (
 	"encoding/json"
@@ -66,7 +62,6 @@ func setRouteWords(t *testing.T, primarySock, field, csv string) {
 	writeRouteFile(t, primarySock, routeDoc(routeGeneration, "*", words["ops"], words["events"]))
 }
 
-// launchEnv is what env-at-launch rendered for a native pilot (fleetd/seats/harnesses.py _native_env before this change).
 func launchEnv(t *testing.T, nativeSock string) {
 	t.Helper()
 	t.Setenv("FLEET_CHAT_NAME", "ds41f")
@@ -393,7 +388,7 @@ func TestPhase2NativeReadOpsRouteWhenListedAndWritesStillRefused(t *testing.T) {
 
 func TestOpsPilotsRoutesOnlyNamedSeatAndKeepsNonPilotOnPython(t *testing.T) {
 	primary, native := liveRouteFixture(t)
-	canary := "fleet-rebuild-morph-ultra-ds41f"
+	canary := "fleet-main-morph-ultra-ds41f"
 	other := "gemini-agy"
 
 	// Fleet-wide pilots is "*" for hook + chat.read, while chat.rooms is piloted ONLY for ds41f.

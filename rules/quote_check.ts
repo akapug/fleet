@@ -1,6 +1,3 @@
-// fleetd/hooks/rungs/quote_check.py as a hosted rule: text that puts a rule, a number or a prohibition in the owner's
-// mouth reads his record at the act, and a not-found or unquoted attribution is a NOTE, never a refusal.
-//
 // Ported by hand, branch for branch: the cheap tool gate (`_act_text`: the shell acts, the spawn briefs, the write
 // paths), the subject and quote/number/rule scan (`attributions`, PURE and ported whole), and the note composition
 // (`note_lines`) with its `_clip`, `_when` and the two record reads.
@@ -12,17 +9,6 @@
 // `attributions()` is non-empty, the host reads `quote_check.record_file` (the owner_words timer's record) and, on a
 // miss, the active transcript (fleetd-hooks facts/ownerwords.rs); a record that does not read answers `why` (UNKNOWN).
 // Script-parity fixtures still exercise `note_lines`, `quote.key`, `door.said`, and `mark_scope_note` end-to-end.
-//
-// WHO SPEAKS (gen5 12-09, the owner: "fix those misreading hooks"): a multi-word subject (`he said`, `per the owner`) names
-// his speech by itself, as gen3; a bare one (`owner`) attributes only where it speaks (`speaks`: a speech verb or noun
-// beside it, a quote right after it, a label colon). Gen3 read every sentence a bare `owner` sat in, so a writer's own
-// `served.duty == owner` beside a line number was noted as words put in his mouth. Every gen3 replayed case answers
-// as gen3 recorded (gen3_rule_parity.rs); the narrower trigger reads no new fact.
-//
-// `UserPromptSubmit` abstains. The rung once recorded the owner's prompt there (and this rule deferred the whole prompt
-// to Python for it), but the prompt's settlement already writes that record for every prompt, answered by Python or by
-// fleetd-rs: fleetd/hooks/settle.py `prompt_open` (`quote_check.record_prompts`), which the after-only op runs for a
-// native answer once it has left.
 import type { Effect, Facts, Host, Json, RungDescriptor, Verdict } from "../host.d.ts";
 
 export const descriptor: RungDescriptor = {
@@ -174,7 +160,7 @@ const NOT_NUMBERS = new RegExp(
 type Attribution = readonly [string, readonly string[], boolean];
 
 /** A label colon after a bare subject: at most four words between him and it, its date and time already blanked by
- *  NOT_NUMBERS (`owner: "..."`, `Owner 12-09:`, `owner 12-09 ~07:50Z:`, `Owner 12-08 2:06pm PT, verbatim:`, `owner
+ *  NOT_NUMBERS (`owner: "..."`, `policy:`, `policy ~07:50Z:`, `policy 2:06pm PT, verbatim:`, `owner
  *  12-09 19:33Z, relaying autosuggest:`). */
 const LABEL_SEP = "(?:" + PY_S + "|[(),~\\[\\]/\\-–—])";
 const LABEL_COLON = new RegExp("^" + LABEL_SEP + "*(?:[A-Za-z]+(?:" + LABEL_SEP + "+[A-Za-z]+){0,3}" + LABEL_SEP + "*)?:");
@@ -195,11 +181,6 @@ const TASK_OWNER_FIELD = new RegExp(
 /** How far around a bare subject `speaks` reads: four words after and three before fit well inside it. */
 const SPEECH_SPAN = 120;
 
-/** The words a bare subject speaks through (gen5, 12-09): the last word of each multi-word subject phrase, so the setting
- *  that names his speech forms is the one list both read. A pronoun phrase gives a verb (`he said` gives `said`: `owner
- *  said`, `owner 12-09 asked`, `said the owner`); any other gives a noun (`his ruling` gives `ruling`: `the owner's
- *  ruling`, `owner decision`), read only right after him, since a noun further off or before him is another thing's
- *  (`bring-up order (owner ...)`, `owner) over all 3 words`). */
 interface Speech {
   readonly verbs: ReadonlySet<string>;
   readonly nouns: ReadonlySet<string>;
@@ -218,10 +199,6 @@ function speechWords(subject: readonly string[]): Speech {
   return { verbs, nouns };
 }
 
-/** Whether a bare subject word is the speaker of its sentence: a speech verb within four words after it (`owner said`,
- *  `owner 12-09 asked`) or three before it (`said the owner`), a speech noun within two words after it (its own
- *  possessive `'s` skipped: `the owner's words`, `the owner's first goal`), a quote right after it, or a label colon. A bare `owner` elsewhere (`served.duty == owner`, `owner of the
- *  gen5 front`, `owner 18:46Z is livid`) is a noun in the writer's own sentence, never words put in his mouth. */
 function speaks(lead: string, rest: string, speech: Speech): boolean {
   const tail = rest.slice(0, SPEECH_SPAN);
   if (LABEL_COLON.test(tail) || QUOTE_AFTER.test(tail)) return true;
@@ -459,9 +436,6 @@ function noteLines(host: Host, text: string, workerDirected: boolean, most: numb
 
 /** `_act_text(call)`: the words this act carries, null for an unrelated act, or incomplete for a cut write. */
 function actText(host: Host, facts: Facts): string | null | { incomplete: true } {
-  // The tool_input is asked only where its words are read: a spawn's brief, and a write whose path the write_paths gate
-  // admits. A shell act's words are the parsed command, and a write's path is facts.target (gen3's twin asked the
-  // tool_input first on every call: ledger/divergences.jsonl quote-check-tool-input-after-the-path, a same-outcome row).
   let inputs: { readonly [key: string]: Json } | null = null;
   const inputsOf = (): { readonly [key: string]: Json } => {
     if (inputs === null) {
@@ -520,7 +494,6 @@ function strings(value: Json, depth = 0): string[] {
   return out;
 }
 
-/** `fnmatch.fnmatch(path, glob)` for the write-path gate, ported from `call_nice.ts` (a rule file owns its helpers). */
 function fnmatch(name: string, pattern: string): boolean {
   // A faithful fnmatch is in credential_read.ts and call_nice.ts; here the gate only needs `*`/`?`/`[...]` over whole
   // paths, and a glob the door ships is `*/memory/*.md`-shaped. This is fnmatchcase over code points.

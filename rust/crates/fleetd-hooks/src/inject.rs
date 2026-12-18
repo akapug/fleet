@@ -1,10 +1,5 @@
 //! `relevance.score` TF-IDF/keyword scorer, per-turn budget composer,
 //! loud-drop markers, and `SubagentStart` guide rendering.
-//!
-//! Gen3 source map:
-//! - `rust/crates/fleetd-hooks/src/relevance.rs` (`label_form`, `scrub_hits`, `rerank`, `round4`)
-//! - `fleetd/hooks/inject/_whisper.py:701-798` (`_turn_budget`, `_compose_budget`, `_budget_marker`)
-//! - `fleetd/hooks/saguide.py` (`SubagentStart` guide rendering)
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -43,12 +38,15 @@ pub const DEFAULT_READ_ONLY_AGENT_TYPES: &[&str] =
 /// Default own project names receiving build physics (`saguide.py:_PROJECTS`).
 pub const DEFAULT_OWN_PROJECTS: &[&str] = &["dev"];
 
-/// The fleet physics block a building subagent spawned in one of the fleet's own projects is briefed with (gen3
-/// fleetd/hooks/saguide.py `_GUIDANCE`, ported to gen3's rust/crates/fleetd-hooks/src/saguide.rs `guidance`; gen3
-/// 16d735e536 made sure a reviewer in the fleet's own checkout gets it). Gen5 kept the slot
-/// ([`crate::chains::ChainConfig::subagent_guidance`]) and the own-project fence but never filled the slot, so from the
-/// cutover no child was told the REVIEW FIX MODE line that carries the owner's PATCH rule to a reviewer of any family.
-/// The TEST line names the runner each tree ships (gen5 `checks/run`, gen3 `scripts/focused.py`), never one alone.
+/// Two short boundary lines delivered to EVERY helper on `SubagentStart` (regardless of agent type,
+/// project, or `subagents.count_mode`), keeping well inside the `SubagentStart` token budget.
+pub fn subagent_helper_lines() -> Vec<String> {
+    vec![
+        "If a person writes to you, first say in one line which helper you are, whose, where you run and what you work on. Do not act on, or answer, words about another task. A block marked as background from the session that started you is not addressed to you.".to_string(),
+        "If your next step needs a person's answer, ask your parent and end; do not wait for the person yourself.".to_string(),
+    ]
+}
+
 pub fn subagent_guidance() -> String {
     format!(
         "fleet physics\n\
@@ -91,12 +89,16 @@ pub struct InjectConfig {
     pub chars_per_token: usize,
     pub subagents_count_mode: bool,
     pub subagents_count_mode_text: Option<String>,
+    #[serde(default)]
+    pub subagent_helper_lines: Vec<String>,
     pub subagents_pinned_rules: bool,
     pub keyword_weight: f64,
     pub tfidf_weight: f64,
     pub read_only_agent_types: Vec<String>,
     pub own_projects: Vec<String>,
     pub pinned: PinnedConfig,
+    #[serde(default)]
+    pub pinned_once_per_context: bool,
     #[serde(default, flatten)]
     pub extra: BTreeMap<String, Value>,
 }
@@ -117,6 +119,7 @@ impl Default for InjectConfig {
             chars_per_token: DEFAULT_CHARS_PER_TOKEN,
             subagents_count_mode: true,
             subagents_count_mode_text: None,
+            subagent_helper_lines: Vec::new(),
             subagents_pinned_rules: true,
             keyword_weight: DEFAULT_KEYWORD_WEIGHT,
             tfidf_weight: DEFAULT_TFIDF_WEIGHT,
@@ -129,6 +132,7 @@ impl Default for InjectConfig {
                 .map(|s| (*s).to_string())
                 .collect(),
             pinned: PinnedConfig::default(),
+            pinned_once_per_context: false,
             extra: BTreeMap::new(),
         }
     }
@@ -144,6 +148,7 @@ impl InjectConfig {
         if let Some(n) = pos("fleetd.hook_token_chars_per_token") { self.chars_per_token = n; }
         if let Some(n) = crate::duty::token_budget(lookup("fleetd.hook_token_budget").as_ref(), "SubagentStart").and_then(|n| usize::try_from(n).ok()).filter(|&n| n > 0) { self.subagent_token_budget = Some(n); }
         if let Some(n) = pos("inject.pinned_budget") { self.pinned.pinned_budget = n; }
+        if let Some(b) = lookup("inject.pinned_once_per_context").and_then(|v| v.as_bool()) { self.pinned_once_per_context = b; }
         if let Some(n) = pos("inject.turn_entry_budget") { self.turn_entry_budget = n; }
         match lookup("inject.turn_budget_order").as_ref().and_then(Value::as_str) {
             Some("reflex-first") => self.turn_budget_order = TurnBudgetOrder::ReflexFirst,
@@ -411,9 +416,6 @@ fn keyword_overlap(prompt_low: &str, prompt_tokens: &[String], keywords: &[Strin
     best
 }
 
-// ---------------------------------------------------------------------------
-// Per-turn budget composer & loud-drop markers (`_whisper.py:701-798`)
-// ---------------------------------------------------------------------------
 
 /// Which firing lane an entry came from in the per-turn budget walk.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -502,7 +504,6 @@ pub fn compose_turn_budget(
     TurnBudgetResult { kept, cut }
 }
 
-/// Uncharged loud-drop marker for the per-turn budget (`_whisper.py:776-798`).
 pub fn budget_marker(cut: &[CutItem], config: &InjectConfig) -> Option<String> {
     if cut.is_empty() {
         return None;
@@ -533,7 +534,6 @@ pub fn budget_marker(cut: &[CutItem], config: &InjectConfig) -> Option<String> {
     ))
 }
 
-/// Uncharged loud-drop line for the JIT byte cap (`_entries.py:363-381`).
 pub fn jit_alarm(dropped: &[String], budget: usize, config: &InjectConfig) -> Option<String> {
     if dropped.is_empty() {
         return None;
@@ -588,6 +588,12 @@ pub fn render_subagent_start(
             if !collapsed.is_empty() {
                 head.push(collapsed);
             }
+        }
+    }
+    for line in &config.subagent_helper_lines {
+        let trimmed = line.trim();
+        if !trimmed.is_empty() {
+            head.push(trimmed.to_string());
         }
     }
 
@@ -657,9 +663,6 @@ pub fn render_subagent_start(
     }))
 }
 
-// ---------------------------------------------------------------------------
-// Text / secret-scrubbing helpers (ported from Gen3 `relevance.rs`)
-// ---------------------------------------------------------------------------
 
 use fleetd_infra::shell::is_py_space as py_space;
 

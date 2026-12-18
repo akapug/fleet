@@ -1198,11 +1198,7 @@ impl GateLandCoordinator {
     }
 }
 
-/// The owner of `tip`'s unsettled slot, which is dead whenever a land asks: `propose_land` holds `land_lock` for its whole
-/// run, so no other attempt runs on this coordinator beside it, and a slot still open was left by an attempt that returned
-/// without settling it (a failed receipt write, a poisoned state) or by this coordinator before a restart. `land::Queue`
-/// moves a slot only on a positive death observation of its current owner (gen3 f8fad3d87ff6 land/pushtrain.py:645-651:
-/// an orphan's slot is adopted); passing none left the next attempt riding the dead one's identity.
+/// The owner of `tip`'s unsettled slot, which is dead whenever a land asks: `propose_land` holds `land_lock` for its whole run, so no other attempt runs on this coordinator beside it, and a slot still open was left by an attempt that returned without settling it (a failed receipt write, a poisoned state) or by this coordinator before a restart.
 fn dead_incumbent(queue: &Queue, tip: &Tip) -> Option<crate::land::Ownership> {
     queue.get(tip).filter(|slot| slot.terminal().is_none()).map(|slot| slot.owner().clone())
 }
@@ -1249,9 +1245,6 @@ fn git_cmd(repo_path: &Path, args: &[&str]) -> Result<std::process::Output, Coor
     run_git(git_command(repo_path, args), args)
 }
 
-/// The land's fetch of a tip into the destination repository, bounded by the config's stall bound
-/// (`land.git.fetch_low_speed_time_s`, gen3 8515a13351): a transfer that stays under the limit that long aborts instead
-/// of riding the land's whole wall.
 fn fetch_command(dest_repo: &Path, source: &str, tip_ref: &str, config: &GateConfig) -> Command {
     let mut cmd = git_command(dest_repo, &["fetch", "--no-tags", "--end-of-options", source, tip_ref]);
     cmd.envs(config.fetch_stall_env());
@@ -1369,12 +1362,21 @@ fn cas_update_ref(
 
 #[cfg(test)]
 mod fetch_stall_tests {
-    //! Gen3 8515a13351 (tests/test_land_git_low_speed.py, red 9cad3fa7b0): a land's fetch stalls out at
-    //! `land.git.fetch_low_speed_time_s`, not the land's whole wall; 0 turns the bound off.
     use super::*;
     use std::io::{Read, Write};
     use std::net::{TcpListener, TcpStream};
     use std::time::Duration;
+
+    /// A read that a signal interrupted is retried, never fatal: a socket with a read timeout is not restarted after a
+    /// signal, so EINTR can strike any blocking read here.
+    fn read_retrying(stream: &mut TcpStream, buf: &mut [u8]) -> std::io::Result<usize> {
+        loop {
+            match stream.read(buf) {
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                other => return other,
+            }
+        }
+    }
 
     fn http_env(cmd: &Command) -> BTreeMap<String, String> {
         cmd.get_envs()
@@ -1420,13 +1422,13 @@ mod fetch_stall_tests {
             let mut request = [0; 4096];
             let mut n = 0;
             while !request[..n].ends_with(b"\r\n\r\n") {
-                let got = stream.read(&mut request[n..]).expect("read fetch headers");
+                let got = read_retrying(&mut stream, &mut request[n..]).expect("read fetch headers");
                 assert_ne!(got, 0, "fetch never sent a complete request");
                 n += got;
             }
             assert!(request.starts_with(b"GET /trunk.git/info/refs"));
             stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: application/x-git-upload-pack-advertisement\r\n\r\n").unwrap();
-            assert_eq!(stream.read(&mut [0]).expect("fetch did not abandon the stalled response"), 0);
+            assert_eq!(read_retrying(&mut stream, &mut [0]).expect("fetch did not abandon the stalled response"), 0);
         });
         let dest = std::env::temp_dir().join(format!("fleetd-gates-fetch-stall-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dest);

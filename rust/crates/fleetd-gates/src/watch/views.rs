@@ -1,11 +1,4 @@
-//! `fleet q lag`, `fleet q main` and `fleet q episodes`: three reads of the one `Land` fold the keeper's record and the trunk
-//! reflog feed (watch.rs), so the q path opens no second cursor on either record. Lifted from gen3's Rust transliterations
-//! of the Python reads (rust/crates/fleetd-bones/src/lag.rs `query`, mainq.rs `MainState::query` and episodes.rs
-//! `EpisodesState::query` at 8262f656f1; gen3 fleetd/bones/lag.py `query`, fleetd/bones/land.py `main_query` and
-//! `episodes_query`), recut onto the typed fold here. Duty 4's, as the ledger's `invocation:q` rows name their producer.
-//!
-//! Parity: tests/q_land_views.rs replays blackbox/04-gates-land-judge/q-land-views (gen3's own reads, oracle.py beside it)
-//! through `Land::fold_record` and these reads.
+//! `fleet q lag`, `fleet q main` and `fleet q episodes`: three reads of the one `Land` fold the keeper's record and the trunk reflog feed (watch.rs), so the q path opens no second cursor on either record.
 
 use super::{Held, Lag, Land, OPEN};
 use crate::keeper::conf::Conf as KeeperConf;
@@ -25,7 +18,6 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::SystemTime;
 
-/// The relief `fleet q main` names while main is unjudged (gen3 land.py `main_query`, land/keeper.py `relief_line`).
 const RELIEF: &str = "while main is unjudged, land your READY tips as one batch: fleet land batch TIP|PATCH TIP|PATCH... \
                       --apply (one change on main for them all, one push rung on their union)";
 
@@ -63,7 +55,6 @@ fn head12(s: &str) -> String { s.chars().take(12).collect() }
 
 // ---- fleet q lag -----------------------------------------------------------------------------------------------------
 
-/// gen3 lag.py `query`: one line, the oldest land on main the keeper has not judged.
 pub fn lag_lines(lag: &Lag, now: f64) -> Vec<String> {
     let judged = head12(lag.judged.as_deref().unwrap_or("nothing"));
     let aged = lag.judged_at.map(|at| format!(" (judged {}m ago)", floordiv(now - at, 60.0) as i64)).unwrap_or_default();
@@ -82,8 +73,6 @@ pub fn lag_lines(lag: &Lag, now: f64) -> Vec<String> {
 
 // ---- fleet q main ----------------------------------------------------------------------------------------------------
 
-/// gen3 land.py `spans`: (red_s, unknown_s, covered_s, episodes) over [start, end), each row charging what its
-/// publication charges (`JudgedRow::charged`, litany #24), never the masked current-fact counts.
 pub(crate) fn spans(rows: impl IntoIterator<Item = (f64, (u64, u64))>, start: f64, end: f64) -> (f64, f64, f64, i64) {
     let (mut red, mut unknown, mut covered, mut episodes, mut prior) = (0.0, 0.0, 0.0, 0, 0u64);
     let mut rows = rows.into_iter().peekable();
@@ -97,8 +86,6 @@ pub(crate) fn spans(rows: impl IntoIterator<Item = (f64, (u64, u64))>, start: f6
     (red, unknown, covered, episodes)
 }
 
-/// gen3 land.py `_stale_head`: the parenthetical a stale verdict's head carries, or None while the newest verdict is
-/// fresh; `bounds` None is a caller with no bounds, which grades nothing.
 fn stale_head(main: &MainState, lands: &LandsState, bounds: Option<&Map<String, Value>>, now: f64) -> Option<String> {
     let (last, bounds) = (main.published.last().filter(|l| !l.gap && l.tip.as_deref().is_some_and(|t| !t.is_empty()))?, bounds?);
     let counted = match lands_past(Some(lands), last) { Ok(n) => Lands::Count(n as u64), Err(why) => Lands::Unread(why) };
@@ -107,8 +94,6 @@ fn stale_head(main: &MainState, lands: &LandsState, bounds: Option<&Map<String, 
     (fact.state != "fresh").then(|| mainstate::parenthetical(&fact))
 }
 
-/// gen3 land.py `main_query`: main's colour and its age, UNKNOWN instead of a colour while the verdict is stale, then
-/// the red and unknown minutes over `--hours` (24); or the `Type: text` of the exception gen3 raises.
 pub fn main_lines(main: &MainState, lands: &LandsState, args: &[String], now: f64, bounds: Option<&Map<String, Value>>) -> Result<Vec<String>, String> {
     let hours = match args.iter().position(|a| a == "--hours") {
         None => 24.0,
@@ -235,8 +220,6 @@ fn episode_line(e: &Map<String, Value>) -> Result<String, String> {
     Ok(line)
 }
 
-/// gen3 land.py `episodes_query`: the keeper's red episodes, newest routed first (a tie keeps the order each was first
-/// folded), `--open` keeping the OPEN ones; or the `Type: text` a row of the wrong shape raises there.
 pub fn episodes_lines(land: &Land, args: &[String]) -> Result<Vec<String>, String> {
     let mut keyed: Vec<(f64, &Map<String, Value>)> = land.episode_order.iter()
         .filter_map(|id| land.episodes.get(id)).map(|e| Ok((routed_key(e)?, e))).collect::<Result<_, String>>()?;

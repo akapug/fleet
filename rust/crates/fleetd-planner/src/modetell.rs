@@ -1,26 +1,3 @@
-//! The lane plan's pass on duty 5's clock (gen3 fleetd/queue_pull.py `mount_lane_plan_tick`, `_tell_modes`): every
-//! `lane_plan.pass_s` (0 is off: a slow clock that still tells modes), the burn modes are judged as a recording reader
-//! judges them and their edges are told.
-//!
-//! THE RECORD (gen3 fleetd/capacity.py `modes(record=True)`). A family whose mode, event kinds or applied promises changed
-//! since its last row appends ONE row to the modes ledger (`planner.modes_ledger`, gen3 `.state/capacity-modes.jsonl`),
-//! the record the board's holds and `since` read; only a change of MODE moves `since`, names the mode it leaves (`was`)
-//! and resets the hysteresis baseline (`hold_room`). A held mode (`capacity.mode.unknown_hold_s` from this pass's own
-//! clock of the family's first unread reading, `capacity.mode.min_hold_s`) writes nothing. The pass holds the previous
-//! reading in memory from the ledger's tail at its first pass, as gen3's `_MODES["prev"]` does: a ledger that does not read
-//! records nothing, naming why.
-//!
-//! THE EDGES (gen3 `mode_edges`, `mode_row_text`, `rate_clause`, `lead_model_line`). A family whose `since` is newer than
-//! the one last told gets ONE row, keyed `capacity-mode/<family>@<since>/<seat>/<body sha256>`, to each seat bound to that pool (a fresh
-//! memo that spends it) and to a lead that spends it even with no fresh memo. A lead who cannot draw the pool is not told,
-//! including a lead of a project that has some other seat on the pool (the register's project and role over the memo's; a
-//! seat put down on purpose is neither). An unchanged mode word inside `capacity.mode.notice_quiet_s` of the last row sent
-//! stays owed. A WALLED told while the pool read 0% is not told again, and neither is the flap off that word and back,
-//! while the pool still reads 0%. At the first pass every family not recorded as an edge counts as told: a restart is not
-//! a change of mode.
-//!
-//! Not here yet: the fold half (the run-next join handed to gen3 fleetd/lanetarget.py, and the capacity generation it
-//! emits), which gen5 has no join for; the pass says so in its outcome, never a memo.
 
 use crate::capacity::Inputs;
 use crate::modes::{self, Mode};
@@ -43,7 +20,6 @@ fn head(family: &str) -> String {
     format!("[capacity mode {family}]")
 }
 
-/// gen3 `rate_clause`: the binding pool's left, its measured burn, and whether its forecast runs dry before its reset.
 fn rate_clause(m: &Mode) -> String {
     let of = m.capacity_pct.filter(|c| *c != 100.0).map_or_else(String::new, |c| format!(" of {c:.0}%"));
     let mut parts = vec![format!("pool {}", m.burn_pct_h.map_or_else(|| "burn UNKNOWN".to_owned(), |b| format!("{b:.2}%/h"))),
@@ -57,7 +33,6 @@ fn rate_clause(m: &Mode) -> String {
     parts.join(", ")
 }
 
-/// gen3 `mode_row_text`: the one row a mode edge sends.
 fn row_text(m: &Mode, was: Option<&str>, rows: &[modes::Row]) -> String {
     let lanes = match m.lanes {
         None => format!("lanes UNKNOWN ({})", if m.lanes_why.is_empty() { "no lane count" } else { &m.lanes_why }),
@@ -83,18 +58,15 @@ fn row_text(m: &Mode, was: Option<&str>, rows: &[modes::Row]) -> String {
             m.mode, modes::stamp(m.since), rate_clause(m), m.why, h = head(&m.family))
 }
 
-/// gen3 `lead_model_line`: what a mode's edge adds for one LEAD seat when the mode names a lead model.
 fn lead_line(m: &Mode, seat: &str) -> String {
     m.lead_model.as_deref().map_or_else(String::new, |model| format!(
         " Lead seats run {model} in {mode}: `fleet seat model {seat} {model} --because 'capacity mode {} {mode}'`.", m.family, mode = m.mode))
 }
 
-/// The ledger row (gen3 `modes` row, less the read-only `edge` mark).
 fn ledger_row(m: &Mode, kinds: &[String], hold_room: f64, was: Option<&str>) -> Value {
     let mut row = m.to_json();
     let doc = row.as_object_mut().expect("a mode is an object");
     doc.remove("held");
-    doc.remove("pending_mode");
     let more = json!({"pools": m.pools, "until": m.until, "basis": m.basis, "pace": m.pace, "window_lanes": m.window_lanes,
                       "per_lane": m.per_lane, "hold_room": hold_room, "source": m.source, "read_at": m.read_at,
                       "burn_pct_h": m.burn_pct_h, "capacity_pct": m.capacity_pct, "dry_at": m.dry_at, "dry_known": m.dry_known,
@@ -116,7 +88,7 @@ struct Known {
     registered_only: bool,
 }
 
-fn known(inputs: &Inputs, room: &Room, s: &Settings, now: f64) -> Vec<Known> {
+fn known(root: &Path, inputs: &Inputs, room: &Room, s: &Settings, now: f64) -> Vec<Known> {
     let register: BTreeMap<String, Map<String, Value>> = inputs.register.as_ref().map(|r| r.iter().map(|(n, seat)| {
         (n.clone(), seat.record.as_ref().and_then(Value::as_object).cloned().unwrap_or_default())
     }).collect()).unwrap_or_default();
@@ -133,6 +105,9 @@ fn known(inputs: &Inputs, room: &Room, s: &Settings, now: f64) -> Vec<Known> {
                              role: text(Some(rec), "role"), registered_only: true });
         }
     }
+    // A rested seat reads the mode when it resumes: a notice to it only woke the rest relay (seats.rest_rows_to), which
+    // carried each rested recipient's copy to its lead. A rest record that does not read is no rest here; the notice goes.
+    out.retain(|k| fleetd_seats::lifecycle::read_rest(root, &k.name).standing(now).is_none());
     out
 }
 
@@ -149,8 +124,7 @@ fn still_zero(read_pct: Option<f64>) -> bool {
 }
 
 /// A WALLED already told at 0% holds every later edge of that family while the pool still reads 0%. The mode word
-/// flapping off WALLED and back does not count as a new wall (antigravity, 12-11: SIP <-> WALLED hourly, both accounts
-/// at 0%). A read that is not 0% is not held.
+/// flapping off WALLED and back does not count as a new wall. A read that is not 0% is not held.
 fn hold_unchanged_wall(said: Option<&Announced>, read_pct: Option<f64>) -> bool {
     still_zero(read_pct) && said.is_some_and(|s| s.walled_at_zero)
 }
@@ -191,9 +165,7 @@ struct Delivery {
 pub struct Pass {
     root: PathBuf,
     tell: Option<crate::agentcost::Tell>,
-    /// The work-graph rank's top holder the family-lanes derivation records (gen3 bones/familylanes.py top_reader).
     top: Option<crate::familylanes::Top>,
-    /// The split seats' per-minute key reading (the resident's plan-pace reading, gen3 familylanes `minute_reader`).
     minute: Option<crate::familylanes::Minute>,
     prev: Option<BTreeMap<String, Value>>,
     unread: BTreeMap<String, f64>,
@@ -207,7 +179,6 @@ impl Pass {
         Pass { root: root.to_path_buf(), tell, top, minute, prev: None, unread: BTreeMap::new(), told: BTreeMap::new(), said: BTreeMap::new() }
     }
 
-    /// gen3 `every`: `lane_plan.pass_s`, at least 60 s; 0 keeps a slow hourly clock.
     fn every(s: &Settings) -> Duration {
         let pass = s.number("lane_plan.pass_s").unwrap_or(600.0);
         let secs = if pass.is_finite() && pass > 0.0 {
@@ -228,32 +199,8 @@ impl Pass {
         }
         let prev = self.prev.as_mut().expect("read above");
         let modes = reading::judge(&inputs, &room, Ok(&*prev), &mut self.unread, &s, now);
-        let path = s.path(&self.root, "planner.modes_ledger");
         let mut notes = Vec::new();
-        let mut rows: Vec<(Mode, bool, Option<String>)> = Vec::new();
-        for (family, m) in modes {
-            if m.held {
-                rows.push((m, false, None));
-                continue;
-            }
-            let last = prev.get(&family).cloned().unwrap_or(Value::Null);
-            let kinds: Vec<String> = m.events.iter().map(|e| e.0.clone()).collect::<BTreeSet<_>>().into_iter().collect();
-            let moved = last["mode"].as_str() != Some(m.mode.as_str());
-            let saved = last["applied"].as_object().cloned().unwrap_or_default();
-            let changed = moved || last["kinds"] != json!(kinds) || m.applied != saved;
-            let was = moved.then(|| last["mode"].as_str().map(str::to_owned)).flatten();
-            let hold_room = if moved { m.reading } else { last["hold_room"].as_f64().unwrap_or(m.reading) };
-            let row = ledger_row(&m, &kinds, hold_room, was.as_deref());
-            let mut edge = false;
-            if changed {
-                match append(&path, &row) {
-                    Ok(()) => edge = true,
-                    Err(e) => notes.push(format!("the modes ledger {} did not take {family}'s row ({e})", path.display())),
-                }
-            }
-            prev.insert(family, row);
-            rows.push((m, edge, was));
-        }
+        let rows = record(&s.path(&self.root, "planner.modes_ledger"), modes, prev, &mut notes);
         if self.told.is_empty() {
             self.told.extend(rows.iter().filter(|r| !r.1).map(|r| {
                 (r.0.family.clone(), Delivery { since: r.0.since, pending: BTreeSet::new() })
@@ -261,7 +208,7 @@ impl Pass {
         }
         let table = modes::table(&s);
         let quiet = s.number("capacity.mode.notice_quiet_s").unwrap_or(0.0);
-        let seats = known(&inputs, &room, &s, now);
+        let seats = known(&self.root, &inputs, &room, &s, now);
         let mut sent = 0;
         for (m, _, was) in &rows {
             let retry = match self.told.get(&m.family) {
@@ -305,7 +252,6 @@ impl Pass {
                 self.said.insert(m.family.clone(), announced(said, &m.mode, m.read_pct, now));
             }
         }
-        // The family budgets follow the same rows' pace, hourly (gen3 queue_pull: familylanes.derive_pass after the edges).
         let by_family: BTreeMap<String, Mode> = rows.into_iter().map(|(m, _, _)| (m.family.clone(), m)).collect();
         if let Err(e) = crate::familylanes::derive_pass(&self.root, &inputs, &by_family, self.top.as_ref(), self.minute.as_ref(), now, &s) {
             notes.push(format!("the family-lanes derivation did not write ({e}): every family keeps its last value"));
@@ -314,13 +260,47 @@ impl Pass {
     }
 }
 
+/// The pass's recording half: every family's judged row against `prev` (the rows the pass holds), each edge appended to
+/// the ledger at `path` and held as the family's last row; a held row writes nothing. -> (row, appended, the mode it left).
+fn record(path: &Path, modes: BTreeMap<String, Mode>, prev: &mut BTreeMap<String, Value>, notes: &mut Vec<String>)
+          -> Vec<(Mode, bool, Option<String>)> {
+    let mut rows = Vec::new();
+    for (family, m) in modes {
+        let last = prev.get(&family).cloned().unwrap_or(Value::Null);
+        // The dwell's clock is the ledger's: a held row is written when the mode it waits on starts, changes or ends, so a
+        // restart and every reader of the ledger count the same dwell. Otherwise a held row writes nothing.
+        let pending = json!(m.pending) != last["pending_mode"];
+        if m.held && !pending {
+            rows.push((m, false, None));
+            continue;
+        }
+        let kinds: Vec<String> = m.events.iter().map(|e| e.0.clone()).collect::<BTreeSet<_>>().into_iter().collect();
+        let moved = last["mode"].as_str() != Some(m.mode.as_str());
+        let saved = last["applied"].as_object().cloned().unwrap_or_default();
+        // A lane step is a decision too: its count and clock are the next pass's step base.
+        let changed = moved || pending || last["kinds"] != json!(kinds) || m.applied != saved || last["lanes"] != json!(m.lanes);
+        let was = moved.then(|| last["mode"].as_str().map(str::to_owned)).flatten();
+        let hold_room = if moved { m.reading } else { last["hold_room"].as_f64().unwrap_or(m.reading) };
+        let row = ledger_row(&m, &kinds, hold_room, was.as_deref());
+        let mut edge = false;
+        if changed {
+            match append(path, &row) {
+                Ok(()) => edge = true,
+                Err(e) => notes.push(format!("the modes ledger {} did not take {family}'s row ({e})", path.display())),
+            }
+        }
+        prev.insert(family, row);
+        rows.push((m, edge, was));
+    }
+    rows
+}
+
 /// One ledger row appended; its error is the pass's to say, never swallowed.
 fn append(path: &Path, row: &Value) -> std::io::Result<()> {
     use std::io::Write;
     let mut line = fleetd_infra::json::encode(row).map_err(|e| std::io::Error::other(e.to_string()))?;
     line.push(b'\n');
     path.parent().map_or(Ok(()), fleetd_infra::fs::create_private_dirs)?;
-    // fail-open-allow: no fail-open (the error reaches the pass's outcome); gen3 capacity.modes appends one JSON line
     let mut opts = std::fs::OpenOptions::new();
     opts.create(true).append(true);
     let mut f = fleetd_infra::fs::open_no_follow(path, &mut opts, true)?;
@@ -346,6 +326,10 @@ impl Body for Pass {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "modetell/replay_tests.rs"]
+mod replay_tests;
 
 #[cfg(test)]
 mod audit16_tests {

@@ -1,10 +1,3 @@
-//! `fab task handoff ID [ID...] SEAT` (gen3 fleetd/ownerops.py -> follow.py `cmd_task`'s handoff arm,
-//! `Follow.handoff`, `Follow.handoff_many`, `_handoff_task_many`): give one row, or a whole family, to a seat.
-//!
-//! The record is written FIRST, then the seat is told in its inbox by DM (gen3: "a handoff that wrote and told nobody was
-//! naive r6's task 11"). The row moves `owner` to the seat, its `ev` is `handoff`, its `rev` rises; the sender of the DM is
-//! the machine subsystem `goal-steps`. A row the seat already holds is Unchanged: no write, no second DM.
-//!
 //! Native handoffs revise the owner under the custody fence, then the record CAS. Returning a forced claim can move
 //! custody even when the nominal owner never changed. Notices run after both locks have been released.
 //!
@@ -14,6 +7,9 @@
 //!   (`handoff_many`); and
 //! * a batch sends ONE notice to the new owner (naming every row it took) and ONE to each previous holder (naming every
 //!   row it gave up), never one DM per row.
+
+mod rename;
+pub use rename::{plan_seat_rename, SeatRenamePlan, SeatRenameUndo};
 
 use crate::custody::Store;
 use crate::legacy::{self, Home};
@@ -28,8 +24,6 @@ use serde_json::{json, Value};
 use std::collections::{btree_map::Entry, BTreeMap, BTreeSet};
 use std::path::Path;
 
-/// gen3 taskverbs._may_move (e6cc6844f12b): whether `by` may move a row's clock or hand off a union-only row — the
-/// current row owner, the configured integrator seat, or the row's authored project lead.
 pub(crate) fn may_move(root: &Path, st: &Settings, row: &Row, by: &str) -> bool {
     let me = by.to_lowercase();
     if owner_of(row).to_lowercase() == me {
@@ -48,19 +42,10 @@ pub(crate) fn may_move(root: &Path, st: &Settings, row: &Row, by: &str) -> bool 
         .is_ok_and(|lead| lead.to_lowercase() == me)
 }
 
-/// gen3 follow.SENDER for the handoff notice: the machine subsystem the inbox row is posted under.
 const SENDER: &str = "goal-steps";
 
-/// The seat verdicts (`fleet seat state`'s word) of a seat that takes no handed work: resting (an owner rest, or a derived
-/// one such as its pool's hard reserve), cut off by its account, parked, retired or archived (gen3 fleetd/follow.py
-/// UNTAKEN_STATES, c03dd95755). 12-05 16:34Z: task/13279 was handed to fleet-rebuild-glm, RESTING on the zai hard reserve,
-/// which spent a parked pool's turn to decline it.
 pub const UNTAKEN_STATES: [&str; 5] = ["Paused", "Cut off", "Parked", "Retired", "Archived"];
 
-/// The seat verdicts the daily sweep hands a row off from (ledger follow-on item (2), owner 12-12): a seat that reads Gone
-/// is not registered any more (`fleet seat state` says nothing to resume it), and one that reads Archived will never act on
-/// a row it holds, so its rows sit stale forever. Both are also named among UNTAKEN_STATES (12-05 16:34Z), so the lead a
-/// row is handed to is read first and a resting lead is left holding the row rather than handed one.
 pub const DEAD_SEAT_STATES: [&str; 2] = ["Gone", "Archived"];
 
 /// The sweep's author in the record (`may_move` lets the author lead every row); no notice is sent to it.
@@ -68,9 +53,6 @@ const SWEEP_BY: &str = "fleetd";
 /// The notice's author the sweep's bulk handoff posts in its own name.
 const SWEEP_NOTICED_BY: &str = "the daily sweep";
 
-/// Why a handoff may not give a row to `to`, or None (gen3 `Follow._recipient_refusal`): its seat verdict is one of
-/// UNTAKEN_STATES. Unowned, an unbound reader or a verdict that did not read never refuses: only a verdict that was read
-/// may stop a handoff.
 fn recipient_refusal(t: &Tasks, to: &str) -> Option<String> {
     if to.eq_ignore_ascii_case("unowned") {
         return None;
@@ -82,8 +64,7 @@ fn recipient_refusal(t: &Tasks, to: &str) -> Option<String> {
     })
 }
 
-/// `fab task handoff ID [ID...] SEAT [--because TEXT]` over the native record. The `by` seat is the proved caller's name;
-/// every write refuses without one (author UNKNOWN), as gen3's ownerops does before it reads the record.
+/// `fab task handoff ID [ID...] SEAT [--because TEXT]` over the native record.
 pub fn handoff(
     t: &Tasks,
     args: &[String],
@@ -95,7 +76,6 @@ pub fn handoff(
         Ok(taken) => taken,
         Err(e) => return Ok(say.fail(2, &format!("fab task handoff: {e}"))),
     };
-    // handoff reads only --because (gen3 TASK_LEG_FLAGS["handoff"]); any other leg's flag is refused rather than ignored.
     let mut foreign: Vec<&String> = fields.keys().filter(|k| k.as_str() != "because").collect();
     foreign.sort();
     if !foreign.is_empty() {
@@ -164,7 +144,6 @@ pub fn handoff(
         Ok(rids) => rids,
         Err(why) => return Ok(say.fail(2, &format!("fab task handoff: {why}"))),
     };
-    // The recipient's verdict refuses every id before any write or DM (gen3 c03dd95755).
     if let Some(why) = &refused {
         let mut say = say;
         for rid in &rids {
@@ -173,8 +152,6 @@ pub fn handoff(
         say.code = 1;
         return Ok(say);
     }
-    // ONE OWNER READ PER ID (gen3 e6cc6844f12b): any id not held by a live native record routes via legacy::pick to its
-    // own union ledger instead of refusing "no follow-through record". Union lock is taken with the record lock free.
     let need_union = native_snapshot
         .iter()
         .any(|(_, row)| row.as_ref().is_none_or(closed));
@@ -228,6 +205,7 @@ pub fn handoff(
             let mut say = say;
             match move_native(t, &st, rec, &to, by, notice.of(rid, &to), crate::clock::now()) {
                 Ok(Some(row)) => {
+                    let _ = crate::automeld::after_native(t, &st, rid, "handoff", by);
                     say.out(&format!("{} {} [{}]", s(&row, "id"), s(&row, "ev"), s(&row, "state")));
                     say.out(&format!("  {}", tell(t.root(), &st, &row, by, because)));
                 }
@@ -240,8 +218,6 @@ pub fn handoff(
     }
     let rows = union_rows.as_ref().expect("union read for legacy ids");
     let mut say = say;
-    // ONE NOTICE PER RECIPIENT (owner 12-12 05:35Z, ledger proposal point 5): a batch that spans both ledgers tells the
-    // new owner once, naming every row it took, never one DM per legacy row (12-12: 40 handoffs, 40 DMs).
     let mut moved_legacy: Vec<(String, String)> = Vec::new();
     let mut err_ids: Vec<String> = Vec::new();
     for rid in &legacy_ids {
@@ -299,9 +275,6 @@ enum LegacyMoved {
     Unchanged(String),
 }
 
-/// gen3 taskverbs.legacy_handoff (e6cc6844f12b): hand off a union-only row IN ITS OWN LEDGER under that ledger's lock,
-/// dropping `claimed:` marks, enforcing `may_move` (owner, project lead, integrator), and minting no native shadow in
-/// follow.jsonl. The caller tells the new owner, once per call however many rows moved (`tell_new_owner`).
 fn legacy_handoff(
     t: &Tasks,
     st: &Settings,
@@ -320,6 +293,7 @@ fn legacy_handoff(
     let mut unchanged = false;
     let mut out_status = String::new();
     let mut out_title = String::new();
+    let mut committed_row: Option<Row> = None;
     let wrote = t.legacy_amend(st, &ledger, &held, |prev| {
         if !legacy::open(prev) {
             return Err(format!("{rid} is {}; nothing to hand off", s(prev, "status")));
@@ -358,8 +332,10 @@ fn legacy_handoff(
         new.insert("owner".into(), Value::from(to));
         new.insert("refs".into(), Value::Array(refs));
         new.insert("comments".into(), Value::Array(comments));
+        crate::automeld::prepare(&mut new, "handoff", by, st);
         out_status = s(&new, "status").to_owned();
         out_title = s(&new, "title").to_owned();
+        committed_row = Some(new.clone());
         Ok(Some(new))
     })?;
     if unchanged || !wrote {
@@ -367,6 +343,10 @@ fn legacy_handoff(
             &format!("fab task handoff {rid}"),
             &format!("{to}'s"),
         )));
+    }
+    if let Some(committed) = committed_row.as_ref() {
+        let target = crate::automeld::LegacyTarget { ledger: &ledger, held: &held, rid };
+        let _ = crate::automeld::after_legacy(t, st, &target, committed, "handoff", by);
     }
     Ok(LegacyMoved::Moved { status: out_status, title: out_title })
 }
@@ -394,7 +374,6 @@ fn post_with(root: &Path, st: &Settings, owner: &str, text: &str) -> String {
     }
 }
 
-/// The seat a handoff names: a live roster seat, or the word unowned (gen3 `_owner_error`).
 fn resolve_owner(roster: &dyn Roster, to: &str) -> Result<String, String> {
     let to = to.trim();
     if to.to_lowercase() == "unowned" {
@@ -456,23 +435,30 @@ fn move_native(
                 Ok((None, false))
             });
         }
-        invariants(rec)?;
-        // gen3 `_revised`: the state stays put, `told`/`led`/`paged` clear, `rev` rises, `touched` moves.
-        let rev = rec.get("rev").and_then(Value::as_u64).unwrap_or(1);
-        for (k, v) in [
-            ("owner", Value::from(to)),
-            ("touched", Value::from(now)),
-            ("told", Value::Null),
-            ("led", Value::Null),
-            ("paged", Value::Null),
-            ("rev", Value::from(rev + 1)),
-        ] {
-            new.insert(k.into(), v);
+        revise_owner(&mut new, to, by, note, now)?;
+        // Only a real handoff starts a fresh reminder clock, not a seat rename or its undo.
+        for key in ["told", "led", "paged"] {
+            new.insert(key.into(), Value::Null);
         }
-        verbs::stamp(&mut new, "handoff", by, Value::from(note), now);
+        crate::automeld::prepare(&mut new, "handoff", by, st);
         let row = t.with_record(|record| record.locked(|r| r.publish(new, Expect::Row(rec))))?;
         Ok((Some(row), true))
     })
+}
+
+/// Shared owner revision: the state stays put, `rev` rises, `touched` moves.
+fn revise_owner(row: &mut Row, to: &str, by: &str, note: String, now: f64) -> Result<(), String> {
+    invariants(row)?;
+    let rev = row.get("rev").and_then(Value::as_u64).unwrap_or(1);
+    for (k, v) in [
+        ("owner", Value::from(to)),
+        ("touched", Value::from(now)),
+        ("rev", Value::from(rev.checked_add(1).ok_or("task revision exhausted")?)),
+    ] {
+        row.insert(k.into(), v);
+    }
+    verbs::stamp(row, "handoff", by, Value::from(note), now);
+    Ok(())
 }
 
 /// What a bulk handoff says about its rows: the batch's `--because`, a reason per row where the caller named one (the
@@ -485,7 +471,6 @@ struct Notice<'a> {
 }
 
 impl Notice<'_> {
-    /// gen3 `because or "handed to %s"`, per row: the row's own reason where the caller named one.
     fn of(&self, id: &str, to: &str) -> String {
         self.why
             .get(id)
@@ -495,9 +480,6 @@ impl Notice<'_> {
     }
 }
 
-/// gen3 Follow.handoff_many, the batch arm: every row in `rids` moves under one write pass; one notice to the new owner
-/// naming every row it took, one to each previous holder naming every row it gave up. Any failure is REPORTED per id,
-/// never silent. The batch refuses whole when any named row is already the actor's (gen3's one-revision-per-act rule).
 fn many(t: &Tasks, st: &Settings, rids: &[String], to: &str, by: &str, notice: &Notice<'_>) -> Result<(Say, Vec<Row>), String> {
     let mut say = Say::default();
     // Release the snapshot lock before taking custody for any row.
@@ -505,7 +487,6 @@ fn many(t: &Tasks, st: &Settings, rids: &[String], to: &str, by: &str, notice: &
         record.refresh()?;
         Ok(rids.iter().map(|rid| record.get(rid).cloned()).collect::<Vec<_>>())
     })?;
-    // gen3 handoff_many: a task row the actor owns in a batch refuses the whole act (not just that id).
     if rows.iter().flatten().any(|r| s(r, "kind") == "task" && s(r, "owner") == by) {
         return Ok((
             say.fail(2, "fab task handoff: voluntary owner handoff accepts exactly one task revision per act"),
@@ -524,6 +505,7 @@ fn many(t: &Tasks, st: &Settings, rids: &[String], to: &str, by: &str, notice: &
         match move_native(t, st, &rec, to, by, notice.of(rid, to), now) {
             Ok(None) => errs.push((rid.clone(), format!("{to}'s already"))),
             Ok(Some(row)) => {
+                let _ = crate::automeld::after_native(t, st, s(&row, "id"), "handoff", by);
                 let old = s(&rec, "owner").to_owned();
                 if !old.is_empty() && old != by && old != to {
                     match prev.iter_mut().find(|(o, _)| *o == old) {
@@ -581,7 +563,6 @@ fn many(t: &Tasks, st: &Settings, rids: &[String], to: &str, by: &str, notice: &
     Ok((say, moved))
 }
 
-/// gen3 `_iso`/label: the `[ACT]` line a new owner reads, naming the row's next step and its due.
 fn act_text(ids: &[&str], by: &str, because: Option<&str>, listed: &str) -> String {
     let many = ids.len() > 1;
     let head = format!(
@@ -595,7 +576,6 @@ fn act_text(ids: &[&str], by: &str, because: Option<&str>, listed: &str) -> Stri
     format!("{head} {listed}")
 }
 
-/// gen3 `[FYI]` line a previous holder reads: the rows it no longer owns, each with the reason the call names for it.
 fn fyi_text(ids: &[&str], to: &str, because: Option<&str>, listed: &str) -> String {
     let many = ids.len() > 1;
     let head = format!(
@@ -609,7 +589,6 @@ fn fyi_text(ids: &[&str], to: &str, because: Option<&str>, listed: &str) -> Stri
     format!("{head} {listed}")
 }
 
-/// The `ID (next step; due STAMP)` list a notice names, one per row (gen3's join of `"%s (%s)" % (id, label(row))`).
 fn listing(rows: &[Row]) -> String {
     rows.iter()
         .map(|r| format!("{} ({})", s(r, "id"), sentence(r)))
@@ -627,7 +606,6 @@ fn listing_for(row: &Row, why: &BTreeMap<String, String>) -> String {
     format!("{} ({})", s(row, "id"), tail)
 }
 
-/// gen3's one-row phrase inside a notice: the next act (or its label) and its due, or its recheck cadence.
 fn sentence(row: &Row) -> String {
     let step = verbs::label(row);
     let due = row.get("due").filter(|v| !v.is_null());
@@ -643,7 +621,6 @@ fn sentence(row: &Row) -> String {
     }
 }
 
-/// A row's `due` as the stamp gen3 writes (`_iso`): an ISO string passes through, a number is formatted.
 fn clock_due(v: &Value) -> String {
     match v {
         Value::String(s) => s.clone(),
@@ -652,9 +629,6 @@ fn clock_due(v: &Value) -> String {
     }
 }
 
-/// The row invariants gen3 `_revised` enforces before any move, read here because a handoff is a revise of just the owner:
-/// a clock (a due or a recheck) so open work never goes stale silently, a next act on a task, and a check that names its
-/// recheck. Err is the refusal `_revised` would give, naming the row.
 fn invariants(rec: &Row) -> Result<(), String> {
     let rid = s(rec, "id");
     let has_due = rec.get("due").is_some_and(|v| !v.is_null());
@@ -673,8 +647,6 @@ fn invariants(rec: &Row) -> Result<(), String> {
     Ok(())
 }
 
-/// gen3 Follow.handoff's one DM to the new owner, and the line the caller prints about it: whether the DM left, and its
-/// id when it did. The record is already written; a DM that did not leave says so, and never unwrites the move.
 fn tell(root: &Path, st: &Settings, row: &Row, by: &str, because: Option<&str>) -> String {
     let rid = s(row, "id");
     if s(row, "owner") == by {
@@ -985,8 +957,6 @@ mod legacy_handoff_tests {
         );
         assert_eq!(after_bytes, before_bytes, "refused handoff must leave ledger byte-identical");
     }
-    /// ONE NOTICE PER RECIPIENT (owner 12-12 05:35Z, ledger proposal point 5): a call that hands several union-only rows to
-    /// one seat tells it once, naming every row, never one DM per row (12-12: 40 handoffs sent 40 DMs).
     #[test]
     fn a_bulk_handoff_of_union_only_rows_sends_the_new_owner_one_notice_naming_every_row() {
         let dir = std::env::temp_dir().join(format!("g5-legacy-handoff-bulk-{}", std::process::id()));

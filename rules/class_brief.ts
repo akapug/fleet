@@ -1,6 +1,3 @@
-// fleetd/hooks/rungs/class_brief.py as a hosted rule: a build or fix hand-off names its class (and prior art, and the
-// angles a diagnosis runs) before it is sent, as ONE `missing` verdict the judge folds into its one refusal.
-//
 // Ported by hand, line for line: every pattern, the field test, the order the settings are read in, the lines and their
 // text. The one helper of another module the rung asks is `angles.named` (the `angles.named` fact, one ask per ANGLES
 // line); `angles.ANGLES_MIN` and `angles.RULE` are constants, written here, and the fixture's texts hold them equal.
@@ -13,16 +10,6 @@
 // are Python's whitespace, `(?m)^` is a line start after `\n` only, and under `re.I` a literal `i` also matches U+0130
 // and U+0131, which a JS `/iu` does not fold, so each is written `[iIİı]`. A value of the tool input that is not a string
 // reads as Python's `str()` of it: a residual is a float whose value is whole (JSON `1.0` reads as `1`).
-//
-// TARGET/BENCH (the fleet's 12-05 ambition line from the Theo harvest B; gen3's frozen port carries neither): an OPT-IN
-// `classbrief.mode` value, `target` (NOT the shipped default this cycle, which stays `fields`), notes a build, fix or
-// read-only brief for each of TARGET and BENCH it lacks and lets the spawn through; it never refuses over them, because
-// the owner's 11-29 word is that refusing a brief a lead is only starting a fixer with is overbearing and the ambition
-// comes from the brief carrying a number. It is opt-in because turning it on by default was measured to refuse 98% of
-// builder briefs (2,910 of 2,962 spawns across 40 transcripts). The value is new in gen5, so every gen3 parity case,
-// which sets `fields`, `refuse` or `off`, answers exactly as gen3 recorded (measured 1,804 of 1,804). The bytes still
-// differ from gen3's js, which every change above the root of this file does: that arm is declared in
-// rules/gen3-diverged.txt and a ledger/divergences.jsonl row (DECISIONS 12-05).
 import type { Facts, Host, Json, MissingLine, RungDescriptor, Verdict } from "../host.d.ts";
 
 export const descriptor: RungDescriptor = {
@@ -51,7 +38,6 @@ const SOURCE_WORD = /[^\t-\r\x1c-\x20\x85\xa0\u1680\u2000-\u200a\u2028\u2029\u20
 const SOURCE_LINE = /(?:[0-9a-fA-F]{7,40}:)?[^\t-\r\x1c-\x20\x85\xa0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000:`<>]+:[1-9][0-9]*(?=$|[\t-\r\x1c-\x20\x85\xa0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000`),;|-])/u;
 const EMPTY_SWEEP = /^none-found(?:[ \t]*[;,][ \t]*|[ \t]+)([^\n]+)(?=\n?$)/iu;
 const ANGLES = /(?<![^\n])[ \t]*(?:[-*][ \t]+)?`?ANGLES`?[ \t]*:[ \t]*([^\n]*)/giu;
-// The owner's ambition line (DECISIONS 12-05, Theo harvest B): gen3's door carries neither of these; see the header note.
 const TARGET = /(?<![^\n])[ \t]*(?:[-*][ \t]+)?`?TARGET`?[ \t]*:[ \t]*([^\n]*)/giu;
 const BENCH = /(?<![^\n])[ \t]*(?:[-*][ \t]+)?`?BENCH`?[ \t]*:[ \t]*([^\n]*)/giu;
 const DIAGNOSIS = /^[ \t]*(?:[\p{L}\p{N}_./#-]+:[ \t]*)?(?:d[iI\u0130\u0131]agnos(?:e|es|[iI\u0130\u0131]ng)|[iI\u0130\u0131]nvest[iI\u0130\u0131]gat(?:e|es|[iI\u0130\u0131]ng)|root[- ]caus(?:e|es|[iI\u0130\u0131]ng)|debug(?:s|g[iI\u0130\u0131]ng)?)(?![\p{L}\p{N}_])/iu;
@@ -65,7 +51,6 @@ const IRREVERSIBLE = /(?<![^\n])[ \t]*(?:[-*][ \t]+)?`?[iI\u0130\u0131]RREVERS[i
 const IRREVERSIBLE_NONE = /^(?:none|n\/?a|noth[iI\u0130\u0131]ng|todo|tbd|revers[iI\u0130\u0131]ble|\.{2,}|\u2026)(?:(?<=[\p{L}\p{N}_])(?![\p{L}\p{N}_])|(?<![\p{L}\p{N}_])(?=[\p{L}\p{N}_])|(?=\n?$))/iu;
 const LIVE_FIRST_SKIP_TYPES: readonly string[] = ["reviewer", "fleet-scoped-reader"];
 const RULES = ["second-bandaid-on-one-subsystem-means-the-design-failed", "a-diagnosis-of-one-instance-is-not-a-diagnosis-of-the-class"];
-/** fleetd/hooks/angles.py ANGLES_MIN and RULE. */
 const ANGLES_MIN = 3;
 const ANGLES_RULE = "heuristic:diagnosis-is-a-portfolio-of-angles-not-one-slow-instrument";
 
@@ -348,8 +333,6 @@ function classLines(host: Host, mode: string, inputs: Inputs, text: string): Mis
   }
   if (namesOpsWork(text)) return [];
   const lines = namesItsClass(text) ? [] : [CLASS_LINE];
-  // TARGET/BENCH never join this refusal: under `target` they are a note beside the spawn (targetBenchNote), because the
-  // owner's 11-29 word is that refusing over a brief a lead is only starting a fixer with adds nothing to the ambition.
   if (prior) lines.push(...priorLines(text, history));
   return lines;
 }
@@ -357,9 +340,6 @@ function classLines(host: Host, mode: string, inputs: Inputs, text: string): Mis
 function missingLines(host: Host, inputs: Inputs): Verdict | null {
   const mode = said(host.fact("setting", "classbrief.mode"));
   if (mode === "off") return null;
-  // `target` is `refuse` for the CLASS/CURE and PRIOR-ART lines; TARGET/BENCH ride beside it as a note (targetBenchNote),
-  // never in this refusal. It is a new value of this setting, which gen3 does not have, so every gen3 parity case (which
-  // sets fields, refuse or off) answers as gen3 recorded; the strip arm differs and is declared (header).
   const kind = said(inputs["subagent_type"]);
   const text = said(inputs["description"]) + "\n" + said(inputs["prompt"]);
   const change = member(kind, host.fact("setting", "classbrief.agent_types"));
@@ -393,10 +373,6 @@ function anglesNote(host: Host, inputs: Inputs): string | null {
   return "[fleet class-brief] NOTE (" + ANGLES_LINE.check + "): " + ANGLES_LINE.paste + " \u2014 " + ANGLES_LINE.why;
 }
 
-/** TARGET/BENCH under `target`: a note beside a build or fix brief's spawn, never this door's refusal. A brief a lead is
- *  only starting a build or fixer with must still spawn, carrying the numbers it lacks as a note (owner 11-29). The
- *  demand bites only build/fix delegation (classbrief.agent_types = builder, fixer): an explorer, research or reviewer
- *  brief owes neither line and gets no note. */
 function targetBenchNote(host: Host, inputs: Inputs): string[] {
   if (said(host.fact("setting", "classbrief.mode")) !== "target") return [];
   const kind = said(inputs["subagent_type"]);

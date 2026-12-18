@@ -1,6 +1,3 @@
-// fleetd/hooks/rungs/refocus.py as a hosted rule: the open directives, the owner's questions, and the refocus line
-// on a prompt, and an act's scope note beside a directive it narrows.
-//
 // The rung's own decision is which leg runs (the event), its `if line`, and the order it joins the three prompt
 // lines in. Each line is a subsystem's: `directives.scope_note(call)`, `directives.prompt_lines(payload)`,
 // `owneraskprompt.prompt_lines(payload)` and `compaction.refocus_turn(payload)`, asked as the facts of those names.
@@ -143,8 +140,6 @@ function counterWrite(value: Json | undefined): { readonly session: string; read
 
 function judgePrompt(host: Host): Verdict {
   const prompt = textOf(readFact(host, "directives.prompt_lines"), "directives.prompt_lines");
-  // The session bind and the teach (`prompt.bind`, `prompt.teach`) are the prompt's settlement's, written once the answer
-  // has left: fleetd/hooks/settle.py `prompt` -> directives.py `settle_prompt`, the after-only op a native answer runs.
   const asks = textOf(readFact(host, "ownerask.prompt_lines"), "ownerask.prompt_lines");
   const turnValue = readFact(host, "refocus.turn");
   if (turnValue === null || typeof turnValue !== "object" || Array.isArray(turnValue)) {

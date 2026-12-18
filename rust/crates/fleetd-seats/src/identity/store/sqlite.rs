@@ -1,21 +1,5 @@
 //! The vendored rusqlite driver: the engine behind [`super::driver::Driver`].
 //!
-//! Every refusal code, the PRAGMAs, the schema manifest and the write bodies live in the modules
-//! beside this one; this file is the only place that names rusqlite, and it maps the engine's errors
-//! onto gen3's codes the way `storage.py:113-128` maps `sqlite3`'s.
-//!
-//! Two gen3 protections are reproduced here because only a real engine can hold them:
-//!
-//! * `setlimit` (`storage.py:265-276`): `SQLITE_LIMIT_LENGTH` and `SQLITE_LIMIT_SQL_LENGTH` bound a
-//!   single value, row and statement, so a `randomblob()` cannot bypass the byte budget. Like gen3
-//!   (`cached_statements=0`) the prepared-statement cache is off, so every statement is re-prepared
-//!   under the current authorizer.
-//! * the authorizer (`_callback_authorizer`, `storage.py:882-891`): reads and non-`load_extension`
-//!   functions are always allowed; a write is allowed only to the tables the current
-//!   [`WriteScope`] names, plus the writer's own log tables (`operations`, `receipts`,
-//!   `audit_outbox`, `authority`). [`Tx::narrow_writes`] raises the scope from `None` to the verb's
-//!   own tables right before the mutate body, exactly as gen3 switches `_writable` before `mutate`.
-//!
 //! The progress handler that pays VM steps out of the statement budget needs a counter the store
 //! owns; the limits that do not need it (payload/result/receipt bytes, items, depth) are enforced in
 //! [`super::model`].
@@ -40,8 +24,6 @@ fn sqlite_limit_i32(bytes: usize) -> i32 {
     i32::try_from(bytes).unwrap_or(i32::MAX)
 }
 
-/// The writer's own tables: every verb may append its operation, receipt and audit event, and the
-/// opening owns the authority row (gen3 narrows only the verb's own tables, not the log's).
 fn writer_table(table: &str) -> bool {
     matches!(table, "operations" | "receipts" | "audit_outbox" | "authority")
 }
@@ -54,8 +36,6 @@ fn scope_permits(scope: WriteScope, table: &str) -> bool {
     match scope {
         WriteScope::Any => true,
         WriteScope::None => false,
-        // gen3 unions the chat tables into an identity verb's writable set
-        // (`_writable = _CHAT_TABLES | _IDENTITY_TABLES if verb in _IDENTITY_VERBS`, `storage.py:1006`).
         WriteScope::Identity => matches!(
             table,
             "principals"
@@ -190,9 +170,6 @@ impl Sqlite {
     }
 }
 
-/// Run bounded per-namespace retirement on a private connection with triggers off
-/// (`SQLITE_DBCONFIG_ENABLE_TRIGGER`) and per-batch `foreign_key_check` before commit, then
-/// truncate the WAL if any rows were removed (`Store.retire`, gen3 hotfix 4f60adbbaa69).
 pub(super) fn retire_connection(
     root: &Path,
     bounds: &BTreeMap<String, i64>,
@@ -248,19 +225,15 @@ pub(super) fn retire_connection(
 impl Driver for Sqlite {
     fn open(&mut self, root: &Path) -> Result<(), StoreError> {
         let db = root.join("state.sqlite3");
-        // gen3 opens `mode=rw` (never create here; the preflight already made the file 0600) and with
-        // no busy timeout: a contended writer is a refusal, not a wait.
         let conn = Connection::open_with_flags(
             &db,
             OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
         )
         .map_err(sql_error)?;
-        // rusqlite installs a 5 s default busy timeout; clear it to match gen3 `timeout=0`.
         conn.busy_timeout(std::time::Duration::ZERO)
             .map_err(sql_error)?;
         // Every statement re-prepares, so the authorizer sees each one (`cached_statements=0`).
         conn.set_prepared_statement_cache_capacity(0);
-        // A single value or statement cannot bypass the byte budget (`setlimit`, `storage.py:265-276`).
         let length = self
             .limits
             .max_payload_bytes
@@ -291,8 +264,6 @@ impl Driver for Sqlite {
                         AuthAction::Insert { table_name }
                         | AuthAction::Update { table_name, .. }
                         | AuthAction::Delete { table_name } => Some(table_name),
-                        // A function is allowed unless it loads an extension, as gen3 allows every
-                        // function but `load_extension`; reads, selects and recursion are open.
                         AuthAction::Function { function_name } => {
                             return if function_name == "load_extension" {
                                 Authorization::Deny
@@ -330,8 +301,6 @@ impl Driver for Sqlite {
         let blocked = denied.lock().ok().and_then(|held| held.clone());
         match outcome {
             Ok(()) if blocked.is_none() => tx.commit().map_err(|err| {
-                // The body succeeded and COMMIT did not: the outcome is unknown, and the retry is the
-                // SAME namespace/key (`storage.py:600-604`).
                 StoreError::new(
                     code::COMMIT_UNKNOWN,
                     format!(
@@ -375,8 +344,6 @@ impl Driver for Sqlite {
     }
 
     fn reference_manifest(&mut self, statements: &[&str]) -> Result<Vec<Row>, StoreError> {
-        // A scratch in-memory database built from exactly these statements, then its `sqlite_schema`
-        // (`_manifest`, `storage.py:151-154`).
         let scratch = Connection::open_in_memory().map_err(sql_error)?;
         for statement in statements {
             scratch.execute_batch(statement).map_err(sql_error)?;
@@ -395,8 +362,6 @@ impl Driver for Sqlite {
     }
 }
 
-/// gen3's `_sql_error` (`storage.py:113-128`): an engine error as one of the store's codes, in
-/// gen3's order and with gen3's gaps (a read-only database is `STORAGE_IO`, as gen3 leaves it).
 fn sql_error(err: rusqlite::Error) -> StoreError {
     use rusqlite::ffi::ErrorCode;
     let rusqlite::Error::SqliteFailure(error, detail) = &err else {
@@ -493,9 +458,7 @@ impl Sqlite {
     }
 }
 
-/// The store's projects, each with its repository (`None` for a project with none), read through [`open_ro`]: a
-/// reader that never takes `writer.lock`, for a caller that runs while another opening (a front being replaced) holds
-/// the writer. `Ok(None)` when `root` holds no store yet (gen3's `Store(root)` would create it empty, naming none).
+/// The store's projects, each with its repository (`None` for a project with none), read through [`open_ro`]: a reader that never takes `writer.lock`, for a caller that runs while another opening (a front being replaced) holds the writer.
 pub(super) fn project_repos_ro(root: &Path, limits: &Limits) -> Result<Option<super::shared::ProjectRepos>, StoreError> {
     if std::fs::symlink_metadata(root.join("state.sqlite3")).is_err() {
         return Ok(None);

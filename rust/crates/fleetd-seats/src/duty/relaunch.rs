@@ -2,15 +2,8 @@ use super::*;
 
 pub(super) const RELAUNCH_USAGE: &str = "usage: fleet seat relaunch <seat> [--now [WHY]] [--no-drain] [--force] [--session ID] [--cwd DIR] [--first-turn TEXT | --no-first-turn] [--keep-rest] [--expect-pid PID] [--dry-run] [--json]";
 
-/// A relaunch's start: its record's own launch, resuming `session`, with the first turn `turn` asks (`--first-turn` text or
-/// `--no-first-turn`; neither is the restart line, gen3 verbs.py `_relaunch` 4169-4186).
 #[allow(clippy::too_many_arguments)] // the seat, its record, its cwd, the session asked, the node, the turn words, and dry
 pub(super) fn build_relaunch_start(duty: &SeatsDuty, seat: &str, record: &Map<String, Value>, cwd: &Path, session: Option<&str>, node: Option<&str>, turn: &BTreeMap<&str, &str>, dry: bool) -> Result<crate::recipe::Start, String> {
-    // ONE START FOR EVERY HARNESS (12-09): a vendor-CLI relaunch built its own line beside `build_start` and handed it an
-    // EMPTY env, so fleet-rebuild-neon (agy) came back with no FLEET_CHAT_NAME, FLEETD_KEY_FILE, FLEETD_SOCK or FLEET_HOME:
-    // no key to read or post as, a census that could not name its process, and a waiter it armed by hand. A relaunch is
-    // the record's own start, resuming `session` where its family can, with the first turn `turn` asks (`--first-turn`
-    // text or `--no-first-turn`; neither is the restart line, gen3 verbs.py `_relaunch` 4169-4186).
     let is_claude = claude_harness(record);
     let mut placed = record.clone();
     if !is_claude && !placed.get("repo").and_then(Value::as_str).is_some_and(|s| !s.is_empty()) {
@@ -30,24 +23,7 @@ pub(super) fn build_relaunch_start(duty: &SeatsDuty, seat: &str, record: &Map<St
     Ok(start)
 }
 
-// ---------------------------------------------------------------------------------------------
-// gen3 `seats/harnessver.py` (16-107) over `verbs.py` `_newest_harness` (4506-4526): the harness release a start runs.
-// `seat.update_on_idle` on (its shipped default), a program the record pins to an installed release starts on the newest
-// release of the same install; the key off, every start stays pinned to the release the record names, and says so.
-// ---------------------------------------------------------------------------------------------
 
-/// The release a start runs, resolved AT LAUNCH from the program the start will run (`(the record the start is built on, the
-/// note gen3 keeps for the relaunch's intent doc)`).
-///
-/// THE CLASS (12-13 01:37Z, meta 37b): gen5's port read the release from the seat's LIVE process and moved `claude_exe` only
-/// when one ran. A queued relaunch fires after its process is gone (crate::relaunchqueue), so it found no process, kept the
-/// record's absolute `claude_exe` (28 records pin `~/.local/share/claude/versions/2.1.3xx`), and one worker seat came back
-/// on 2.1.337 five times in an hour while 2.1.346 was installed, each new pid asked again by crate::harnessver. So the
-/// release is read from the record's own program, never a live process: a Claude Code seat's `claude_exe`, a vendor
-/// seat's `agent_cmd` first word, each through crate::harnessver::newest_release (Claude Code's `versions/<semver>`,
-/// Devin's `_versions/<semver>/bin/devin`). A bare program (`claude`, the entry shim, which picks the newest release
-/// itself) or a path naming no release is left as it is. Every start asks it (crate::duty::build_start), so a cold start,
-/// a wake, a restore-launch and a relaunch all resume on the same answer.
 pub(super) fn start_release(duty: &SeatsDuty, record: &Map<String, Value>) -> (Map<String, Value>, Option<String>) {
     use crate::host::Settings;
     let hs = DutyHostSettings { global: &duty.global_dir, state_root: &duty.state_root };
@@ -94,16 +70,11 @@ pub(super) enum Asked {
     Ended,
 }
 
-/// `--expect-pid`'s process id, or the usage refusal of a word that is none (gen3 verbs.py `_relaunch`, rc 2).
 fn expect_pid(flags: &BTreeMap<&str, &str>) -> Result<Option<i32>, CliAnswer> {
     flags.get("--expect-pid").map(|word| word.trim().parse::<i32>().ok().filter(|pid| *pid > 0)
         .ok_or_else(|| CliAnswer::refuse(2, format!("fleet seat relaunch: --expect-pid wants a process id, not {word:?}")))).transpose()
 }
 
-/// Why `--session asked` is no session `seat` can resume (gen3 verbs.py `_relaunch`'s `--session` checks), before anything
-/// is queued or stopped: an id of its family's shape; for a seat whose family names no store of its own, one with a transcript
-/// under its home (or the home it is being moved from, whose transcript the relaunch carries) and under the size at which
-/// Claude Code refuses every turn. A family's own store is asked by [`crate::recipe::stored_session`].
 fn session_refusal(seat: &str, record: &Map<String, Value>, asked: &str) -> Option<CliAnswer> {
     let uuid = super::noderelaunch::session_id(asked);
     let (ported, resumed) = (crate::foldresume::fold_port(record).is_some(), crate::recipe::resume_port(record).is_some());
@@ -115,7 +86,6 @@ fn session_refusal(seat: &str, record: &Map<String, Value>, asked: &str) -> Opti
     let Some(path) = homes.iter().filter_map(|k| record.get(*k).and_then(Value::as_str).filter(|h| !h.is_empty())).find_map(|home| crate::facts::newest_transcript(home, asked)) else {
         return Some(CliAnswer::refuse(1, format!("fleet seat relaunch: no transcript for session {asked} under {seat}'s config home; nothing was queued")));
     };
-    // The window gen3's `sessionfold.resumable` judges a session by when no caller names one.
     match crate::fold::resumable(&path.to_string_lossy(), crate::foldresume::RESUME_TAIL, 1_000_000.0) {
         Ok((Some(size), limit, place)) if size >= limit => Some(CliAnswer::refuse(1, format!("fleet seat relaunch: refused - session {asked} reads {size} tokens on resume ({place}), at or over the {limit} where Claude Code refuses every turn; nothing was queued. `fleet seat fold {seat}` makes one it can resume"))),
         Ok(_) => None,
@@ -140,25 +110,17 @@ pub(super) fn relaunch_with(duty: &SeatsDuty, call: &Call<'_>, rest: &[String], 
         Err(err) => return CliAnswer::refuse(1, format!("fleet seat relaunch: the register did not read: {err}")),
     };
     if let Err(ans) = require_manage(duty, call, "fleet seat relaunch", Some(seat)) { return ans; }
-    // THE NODE WIRE, before any hub session, proxy, recipe, path or harness lookup (gen3 verbs.py:4059-4061): this box is
-    // the node a hub forwarded the seat's relaunch to, and its own relaunch owner answers it (gen3 noderelaunch.py `receive`).
     if bools.contains("--node-local") { return super::noderelaunch::receive(duty, call, seat, &words, &flags, &bools); }
-    // ONE RELAUNCH OF A SEAT AT A TIME (gen3 `_now_reserve`): held from here to its work's end, which may outlive this
-    // request ([`answer_by_deadline`]), so a second ask never reads a process the first one is replacing, nor types into
-    // the pane the first one is ending. A plan reads only, and holds nothing.
     let held = if bools.contains("--dry-run") || asked == Asked::Held { None } else {
         match duty.hold_relaunch(seat, call.caller_text("name").unwrap_or("caller")) {
             Ok(held) => Some(held),
             Err(holder) => return CliAnswer::refuse(1, format!("fleet seat relaunch: refusing to relaunch {seat}: the relaunch {holder} asked is still running; nothing was typed, queued, stopped or started. Its outcome goes to {}", duty.state_root.join("seats").join(format!("{seat}.relaunch.log")).display())),
         }
     };
-    // --keep-rest: upkeep of a resting seat (gen3 verbs.py:4062-4068). It waits for the turn end, so it never interrupts.
     let keep = bools.contains("--keep-rest");
     if keep && now_mode {
         return CliAnswer::refuse(2, "fleet seat relaunch: --keep-rest relaunches at the seat's turn end and --now interrupts it; nothing was queued".into());
     }
-    // A STANDING REST REFUSES THE RELAUNCH before anything is queued (gen3 `_known_wall` over `_standing_rest`, asked past
-    // --dry-run only): a relaunch of a resting seat would bring it back awake. --keep-rest passes a derived rest alone.
     let now = UtcTimestamp::now().map(|t| t.as_unix_f64()).unwrap_or(0.0);
     let rested = crate::wake::read::rest_record(&duty.global_dir, seat);
     if !bools.contains("--dry-run") {
@@ -166,7 +128,6 @@ pub(super) fn relaunch_with(duty: &SeatsDuty, call: &Call<'_>, rest: &[String], 
             return CliAnswer::refuse(1, format!("fleet seat relaunch: refusing to relaunch {seat}: {why}; nothing was queued"));
         }
     }
-    // A seat kept resting takes no first turn: a first turn is a wake that spends (gen3 verbs.py:4172-4184).
     let kept_resting = keep && crate::wake::policy::rests(&rested, now);
     if kept_resting && flags.contains_key("--first-turn") {
         return CliAnswer::refuse(2, format!("fleet seat relaunch: {seat} rests, and --keep-rest brings it back with no turn; --first-turn would wake it. `fleet seat rest {seat} --end` ends the rest; nothing was queued"));
@@ -174,9 +135,6 @@ pub(super) fn relaunch_with(duty: &SeatsDuty, call: &Call<'_>, rest: &[String], 
     let mut turn = BTreeMap::new();
     if let Some(text) = flags.get("--first-turn").copied() { turn.insert("--first-turn", text); }
     if kept_resting || bools.contains("--no-first-turn") { turn.insert("--no-first-turn", ""); }
-    // A NODE SEAT IS RELAUNCHED ON ITS NODE, by that node's own relaunch owner (gen3 verbs.py:4071-4082 over
-    // noderelaunch.py `hub`; lead 11-15 CA4: relaunching on the wrong node is a real side effect). The hub never starts it
-    // here: it forwards the ask over the node's alias (duty/noderelaunch.rs) and reports the node's answer.
     if super::noderelaunch::WIRE.iter().any(|k| flags.contains_key(k)) {
         return CliAnswer::refuse(1, "fleet seat relaunch: incomplete node binding wire".into());
     }
@@ -205,28 +163,20 @@ pub(super) fn relaunch_with(duty: &SeatsDuty, call: &Call<'_>, rest: &[String], 
     }
     let req_session = flags.get("--session").copied().filter(|s| !s.is_empty());
     if let Some(refused) = req_session.and_then(|asked| session_refusal(seat, &record, asked)) { return refused; }
-    // A launcher that keeps its own session file (a pi seat) comes back on the session that file names, whatever its record
-    // remembers (gen3 `harnesses.own_session`); one that does not read is no session to resume.
     let own = match crate::recipe::own_session(&record) {
         (_, Some(why)) => return CliAnswer::refuse(1, format!("fleet seat relaunch: {seat} resumes the session its launcher keeps, and {why}; nothing was queued")),
         (own, None) => own,
     };
     let recorded = own.or_else(|| record.get("session").and_then(Value::as_str).filter(|s| !s.is_empty()).map(str::to_owned));
-    // A Claude Code seat whose record names none comes back on the one its live process holds, carried on its own words so a
-    // queued relaunch still names it once that process has ended; with neither, a relaunch would start a fresh session and
-    // call it one (gen3 `_live_session`, then its refusal).
     let mut named: Vec<String> = Vec::new();
     if req_session.is_none() && recorded.is_none() && claude_harness(&record) {
-        let Some(live) = crate::health_read::own_row(&record, &duty.walk_census(), seat).and_then(|row| row.session.clone()) else {
+        let Some(live) = crate::health_read::own_row(&record, &duty.seat_census(seat), seat).and_then(|row| row.session.clone()) else {
             return CliAnswer::refuse(1, format!("fleet seat relaunch: {seat} has no session on its record and no live process naming one, so a relaunch would start a fresh session; `fleet seat spawn {seat} --replace` starts one on purpose"));
         };
         named = rest.iter().cloned().chain(["--session".to_owned(), live]).collect();
     }
     let rest = if named.is_empty() { rest } else { &named[..] };
     let session = req_session.or(recorded.as_deref()).or(named.last().map(String::as_str));
-    // The start reads the proxy's port from its config.yaml: one with no readable port is rendered before the start is built,
-    // one that reads is re-rendered only past the refusals below (a refused relaunch never rewrites it); a plan writes nothing;
-    // a proxy run outside fleet is never rendered.
     let renders = !bools.contains("--dry-run") && crate::proxy::renders_config(&record);
     let pre_rendered = renders && crate::proxytriple::start_port(&record).is_none();
     let ensure_config = || -> Option<CliAnswer> {
@@ -234,14 +184,10 @@ pub(super) fn relaunch_with(duty: &SeatsDuty, call: &Call<'_>, rest: &[String], 
         Some(CliAnswer::refuse(1, format!("fleet seat relaunch: REFUSED - proxy config: {err}; nothing was stopped or started")))
     };
     if pre_rendered { if let Some(refused) = ensure_config() { return refused; } }
-    // gen3 verbs.py:4167 over `_newest_harness` (4506-4526): the start is built on the release `seat.update_on_idle`
-    // lets this relaunch resume on, and the note gen3 keeps for the intent doc is carried for the plan to say.
     let (record, harness_note) = start_release(duty, &record);
     let start = match build_relaunch_start(duty, seat, &record, &cwd, session, flags.get("--node").copied(), &turn, bools.contains("--dry-run")) {
         Ok(s) => s, Err(e) => return CliAnswer::refuse(1, format!("fleet seat relaunch: {e}")),
     };
-    // A RELAUNCH IS THE SEAT BACK ON ITS OWN CONVERSATION (gen3 verbs.py `_relaunch`): a vendor family whose start carries no
-    // resume argv would drop the one it holds for a fresh one, so it refuses before anything is queued or stopped.
     if let (true, Some(held)) = (record.get("harness").and_then(Value::as_str) == Some(crate::recipe::VENDOR_CLI), session) {
         if published_session(&record, &start).as_deref() != Some(held) {
             return CliAnswer::refuse(1, format!("fleet seat relaunch: {seat} holds session {held} and its start would not resume it (its family names no resume argv the start carries), so a relaunch would start a fresh one; nothing was queued"));
@@ -252,14 +198,12 @@ pub(super) fn relaunch_with(duty: &SeatsDuty, call: &Call<'_>, rest: &[String], 
         return CliAnswer::refuse(1, format!("fleet seat relaunch: refused - {seat}'s store holds no conversation {sid}, and its CLI opens a fresh one under ANOTHER id for an id it does not hold, so this relaunch could never prove it; nothing was queued and no pane was made. To move {seat} onto a fresh conversation: `fleet seat close {seat} --because TEXT` sets it down (and rests it), `fleet seat spawn {seat} --first-turn TEXT` starts it fresh, `fleet seat rest {seat} --end` ends the rest close left, then `fleet seat fold {seat} --from-session` carries the conversation it ran before into the fresh one"));
     }
     let hs = DutyHostSettings { global: &duty.global_dir, state_root: &duty.state_root };
-    // A family with no exit text cannot be ended from its prompt (gen3 verbs.py:4162-4168, harnesses.py:1094-1099).
     let exit_text = crate::relaunchstop::exit_text(&record, &hs);
     let fold = req_session.is_some_and(|s| record.get("session").and_then(Value::as_str) != Some(s));
     let vendor = record.get("harness").and_then(Value::as_str) == Some(crate::recipe::VENDOR_CLI);
     if bools.contains("--dry-run") {
         let drain = drain_plan(now_mode, bools.contains("--no-drain"), fold, vendor, exit_text.as_deref());
         if bools.contains("--json") {
-            // gen3's plan document (verbs.py `_relaunch`), its env by name alone. The fab jobs it lists are fabd's to say.
             let mut env: BTreeSet<&str> = start.env.keys().map(String::as_str).chain(start.prepend.iter().map(|(name, _)| name.as_str())).collect();
             if start.path_prefix.is_some() { env.insert("PATH"); }
             return super::noderelaunch::json_answer(&json!({
@@ -269,12 +213,8 @@ pub(super) fn relaunch_with(duty: &SeatsDuty, call: &Call<'_>, rest: &[String], 
                 "fab_jobs": {"state": "UNKNOWN", "jobs": [], "why": "a plan reads no fab jobs; use fab status and fab gate reconcile"},
             }));
         }
-        let line = match start.line(None) {
-            Ok(line) => line,
-            Err(err) => return CliAnswer::refuse(1, format!("fleet seat relaunch: {err}")),
-        };
+        let line = start.line();
         let mut lines = vec![format!("fleet seat relaunch {seat} - plan (nothing changed): {line}"), format!("  drain: {drain}"), first_turn_plan(&start)];
-        // gen3 keeps the note in the intent doc (verbs.py:4218); the plan says it too, where no other line does.
         if let Some(note) = harness_note { lines.push(format!("  harness: {note}")); }
         return CliAnswer::out(0, lines);
     }
@@ -282,8 +222,6 @@ pub(super) fn relaunch_with(duty: &SeatsDuty, call: &Call<'_>, rest: &[String], 
     if let Some(why) = duty.proxy_refusal(seat, &record) {
         return CliAnswer::refuse(1, format!("fleet seat relaunch: REFUSED - {why}; nothing was stopped or started"));
     }
-    // The MCP launch projection, before anything is typed, queued or stopped (gen3 asked `_mcp_refusal` there and
-    // `_launch` projected): a queued relaunch projects again when it fires, through this same verb.
     let start = match project_mcp(duty, seat, &record, start, true) {
         Ok(start) => start,
         Err(err) => return CliAnswer::refuse(1, format!("fleet seat relaunch: REFUSED - MCP preparation: {err}; nothing was typed, stopped or started")),
@@ -291,17 +229,10 @@ pub(super) fn relaunch_with(duty: &SeatsDuty, call: &Call<'_>, rest: &[String], 
     if now_mode && exit_text.is_none() {
         return CliAnswer::refuse(1, format!("fleet seat relaunch --now: {seat} runs {}, whose family names no exit text, so --now cannot end it from its prompt; nothing was typed, stopped or started. {}", record.get("harness").and_then(Value::as_str).unwrap_or("an unnamed harness"), crate::relaunchstop::cuts_the_turn(seat, None)));
     }
-    // A RELAUNCH NEVER STARTS A SECOND PROCESS FOR A SEAT (gen3 verbs.py:4000-4003, :4476-4480): `--now` and a same-session
-    // `--no-drain` end the live one first (crate::relaunchstop); a fold onto another session (`--session`) keeps its
-    // prove-first start beside the old one (gen3 `_launch` prove_first, :2585). A drain over a live process waits for its
-    // turn end: a claude seat's exit is typed now and Claude Code holds it to the turn end, and the seat waker starts it again
-    // once its process is gone (crate::relaunchqueue, the queue gen3 ran on a thread, `_relaunch_run` :4740-4747).
-    let census = duty.walk_census();
+    let census = duty.seat_census(seat);
     let (liveness, unknown) = duty.process_gone(seat, &record, &census);
     let mut drain = !now_mode && !bools.contains("--no-drain");
     let gone = liveness == crate::wake::relaunch::ProcessGone::Gone;
-    // THE ASKER'S PROCESS OR NONE (gen3 verbs.py `_expect_held`), on every way past here: the queue, the stop, and a fold's
-    // start beside the live one. An ask whose own exit ended that process starts the seat only while nothing else runs it.
     if let Some(pid) = expect {
         let held = if asked != Asked::Ended { crate::relaunchstop::expect_held(seat, &record, &census, &duty.proc_root, pid) }
             else if gone { Ok(()) } else { Err(format!("the process {pid} that was asked about has ended, and {seat} is not proven to run nothing since")) };
@@ -315,11 +246,6 @@ pub(super) fn relaunch_with(duty: &SeatsDuty, call: &Call<'_>, rest: &[String], 
     }
     if stop.is_some() {
         match liveness {
-            // A VENDOR CLI IS DRAINED AT ITS TURN END BY ITS FAMILY'S OWN EXIT (12-12 04:18Z, local-ai 57180bf7: a plain
-            // relaunch of the pi seat fleet-rebuild-qwen refused, "only Claude Code is measured" to hold a typed exit). No
-            // vendor CLI is measured to hold one, so nothing is typed into a turn in flight: between turns it is ended now
-            // as `--now` ends it (its family's exit, `Family::exit_text`), or its pane closed when its family names none;
-            // mid-turn the relaunch is queued for the seat waker to run at its turn end (queue_turn_end).
             crate::wake::relaunch::ProcessGone::Live if drain && vendor => match between_turns(duty, seat) {
                 Ok(()) => {
                     stop = Some(exit_text.as_deref().map_or(crate::relaunchstop::Stop::Close, |t| crate::relaunchstop::Stop::Interrupt { exit_text: t }));
@@ -332,19 +258,10 @@ pub(super) fn relaunch_with(duty: &SeatsDuty, call: &Call<'_>, rest: &[String], 
         }
     }
     if gone { drain = false; }
-    // THE RELAUNCH PREPARES THE SEAT'S HOME AS EVERY START DOES (gen3 verbs.py `_launch`, the one effect boundary spawn,
-    // resume and every relaunch arm passed: prepare_home, render_guide, `_ensure_hooks` fail-closed, idlecompact.apply,
-    // retire_compaction_words). gen5 ported the relaunch as its start and pane alone, so a relaunched seat kept whatever its
-    // home last held: hook rows of an older release, no idle-compaction render, stale harness keys (12-14). Past every queue
-    // and refusal that writes nothing, so a plan and a queued relaunch write nothing and a queued one writes when it fires;
-    // before anything is typed or stopped, so a refusal here leaves the old process running (gen3's `--now` arm prepared
-    // after its stop; a refused preparation then left the seat down).
     let prep = HomePrep { label: "fleet seat relaunch", seat, record: &record, cwd: &cwd, start: &start, mode: StartMode::Relaunch, no_install: false, model: None, lock_wait: crate::home::CLAUDE_LOCK_WAIT.min(call.left()) };
     if let Err(refused) = prepare_home(duty, prep) { return CliAnswer::refuse(1, refused); }
     let records_dir = duty.state_root.join("seats");
     let intent_path = crate::wake::relaunch::write_intent(&records_dir, seat, rest, call.caller_text("name").unwrap_or("caller"), now_mode, &crate::wake::relaunch::current_resident(&duty.proc_root)).ok();
-    // The same stale-tree read every real start takes (gen3 f960b848cd5b: `_launch` covers the
-    // relaunch; a tree a move cannot cost anything is fast-forwarded, any other writes its row).
     match read_settings_map(&duty.global_dir) {
         Ok(smap) => { let _ = crate::seattree::at_start(&smap, &duty.global_dir, seat, &cwd); }
         Err(why) => { let _ = crate::seattree::at_start_unread(&duty.global_dir, seat, &cwd, &why); }
@@ -353,10 +270,9 @@ pub(super) fn relaunch_with(duty: &SeatsDuty, call: &Call<'_>, rest: &[String], 
         Ok(h) => h,
         Err(e) => { if let Some(p) = &intent_path { let _ = std::fs::remove_file(p); } return CliAnswer::refuse(1, e); }
     };
-    // THE NEW PANE IS PLACED BEFORE THE OLD ONE IS STOPPED (12-09 07:50Z: `fleet seat relaunch <seat> --now` ended
-    // the old process, then Orca refused the create `selector_not_found` and left the seat's pane at a shell). The host's
-    // placement walk (`PaneHost::place`, the slot a replace asks before it stops) names where the new pane goes, or
-    // refuses here with nothing typed, stopped or started. It is the one placement `fleet seat start` asks too (`placed`).
+    // THE NEW PANE IS PLACED BEFORE THE OLD ONE IS STOPPED. The host's placement walk (`PaneHost::place`, the slot a
+    // replace asks before it stops) names where the new pane goes, or refuses here with nothing typed, stopped or
+    // started. It is the one placement `fleet seat start` asks too (`placed`).
     let host_start = match placed(host.as_ref(), seat, &record, &start, true) {
         Ok(s) => s,
         Err(err) => {
@@ -403,12 +319,7 @@ impl Drop for Underway {
 /// way back to the caller, so it lands before the front answers `handler_deadline`.
 const ANSWER_SHARE: f64 = 0.8;
 
-/// A WRITE VERB ANSWERS BEFORE ITS HANDLER DEADLINE (12-12 18:50Z, meta 9443fef4: `fleet seat relaunch fleet-rebuild-qwen
-/// --now` answered `handler_deadline`, "its outcome may be unknown", while the seat came back; gen3 cured the same on
-/// 11-25 17:56Z by running the relaunch on a `relaunch-<seat>` thread, verbs.py `_queue_relaunch`). `work` runs on its own
-/// thread over a sibling of `duty`; the request waits on it for [`ANSWER_SHARE`] of the time left before `deadline` and
-/// answers its outcome, else answers `pending` (what was started, where its outcome goes) while the work runs on to its
-/// end, its outcome then written to the seat's relaunch log. A thread that will not start runs the work here.
+/// A WRITE VERB ANSWERS BEFORE ITS HANDLER DEADLINE.
 pub(super) fn answer_by_deadline<W>(duty: &SeatsDuty, deadline: std::time::Instant, seat: &str, verb: &str, pending: CliAnswer, work: W) -> CliAnswer
 where
     W: FnOnce(&SeatsDuty) -> CliAnswer + Send + 'static,
@@ -447,13 +358,9 @@ where
     }
 }
 
-/// When a relaunch answers: at its work's end (a kernel act that reads the outcome: autoswitch's rollback, the seat waker's
-/// replay and queue, gen3 `relaunch(wait=True)`), or by its call's deadline (the request door, [`answer_by_deadline`]).
 #[derive(Clone, Copy)]
 pub(super) enum RelaunchAnswer { AtEnd, ByDeadline(std::time::Instant) }
 
-/// The answer a relaunch gives when its stop and start outlive the time its request may wait: what was started, the
-/// process it ends, and where its outcome goes (gen3 `_relaunch_now_admitted`'s "queued --now ... The outcome goes to").
 fn relaunch_pending(w: &Finish, records_dir: &Path) -> CliAnswer {
     let seat = w.seat.as_str();
     let live = w.liveness == crate::wake::relaunch::ProcessGone::Live;
@@ -649,11 +556,6 @@ pub(super) fn first_turn_plan(start: &crate::recipe::Start) -> String {
     }
 }
 
-/// A VENDOR CLI'S DRAIN WAITS FOR ITS TURN END (the plain relaunch of a live vendor seat mid-turn; gen3 `_relaunch_run`
-/// waited on the turn end too). Nothing is typed into the turn in flight: the queued record (crate::relaunchqueue, its
-/// `turn_end` word) waits, and the seat waker's look ([`SeatsDuty::queued_relaunches`]) runs the relaunch again once the
-/// seat reads between turns, which ends it by its family's exit and starts it; past `seats.relaunch_drain_s` it stays
-/// queued and its status names the pid still running. `why`: why its turn does not read ended now.
 #[allow(clippy::too_many_arguments)]
 fn queue_turn_end(duty: &SeatsDuty, call: &Call<'_>, seat: &str, record: &Map<String, Value>, census: &crate::census::Census, rest: &[String], exit_text: Option<&str>, why: &str) -> CliAnswer {
     use crate::host::Settings;
@@ -684,14 +586,7 @@ fn queue_turn_end(duty: &SeatsDuty, call: &Call<'_>, seat: &str, record: &Map<St
         record.get("harness").and_then(Value::as_str).unwrap_or("its CLI"), bound as i64, crate::relaunchstop::cuts_the_turn(seat, exit_text))])
 }
 
-/// THE FIRST TURN ITS ARGV CANNOT CARRY IS TYPED INTO THE NEW PANE (12-12 04:18Z, local-ai 57180bf7: `fleet seat relaunch
-/// --now` brought the pi seat fleet-rebuild-qwen back "Not listening", its waiter unarmed, until a hand typed its first turn
-/// into its pane; gen3 0fae076e5e panewake.py `boot`: a bounded observer types a fresh vendor pane's first turn once it
-/// reads ready). A bounded watch on the duty's pane queue (crate::panewake_watches::turn_watch) types `turn` as one line,
-/// through the gated typer `fleet seat type` uses, once the seat's process runs and its turn reads between turns. It types
-/// nothing once the seat's waiter is armed (the turn is covered) or its record names another pane, and gives up past
-/// `beacons.rearm_verify_s` (gen3's bound), looking every `seats.pane_busy_s`. Its outcome goes to the seat's relaunch log.
-/// -> what the verb says of it.
+/// THE FIRST TURN ITS ARGV CANNOT CARRY IS TYPED INTO THE NEW PANE.
 pub(super) fn arm_typed_turn(duty: &SeatsDuty, seat: &str, handle: &str, turn: &str) -> String {
     use crate::host::Settings;
     use crate::panewake_watches::{turn_watch, WatchOutcome};
@@ -757,11 +652,7 @@ pub(super) fn arm_typed_turn(duty: &SeatsDuty, seat: &str, handle: &str, turn: &
     }
 }
 
-/// A START ANSWERS ITS CLI'S OWN QUESTION (crate::cliprompt; 12-12, fleet-rebuild-devin-swe21 sat 3h31m at Devin's
-/// "Resume this session from which directory?" after a relaunch into its rehomed worktree). A bounded watch
-/// (`seats.blocking_prompt_watch_s`, looking every `seats.pane_busy_s`) reads the new pane and sends the answer of the
-/// first `seats.blocking_prompts` row whose question shows, once, while the record names that pane. Its outcome goes to
-/// the seat's relaunch log. -> what the verb says of it, or None when no row carries an answer or the window is zero.
+/// A START ANSWERS ITS CLI'S OWN QUESTION.
 pub(super) fn arm_prompt_answer(duty: &SeatsDuty, seat: &str, handle: &str) -> Option<String> {
     use crate::host::Settings;
     let hs = DutyHostSettings { global: &duty.global_dir, state_root: &duty.state_root };
@@ -828,7 +719,7 @@ pub(super) fn queue_relaunch(duty: &SeatsDuty, call: &Call<'_>, seat: &str, reco
     let mut now = || origin.elapsed().as_secs_f64();
     let mut clock = crate::host::BoxClock { sleep: &mut sleep, now: &mut now };
     let mut ready = |at: f64| if at <= TYPE_BUDGET_S { Ok(()) } else { Err(format!("past its own {}s deadline, so nothing was typed", TYPE_BUDGET_S as i64)) };
-    match gated.type_into_bounded(seat, &handle, exit, Some(TYPE_BUDGET_S * 0.9), &mut clock, Some(&mut ready)) {
+    match gated.type_into_bounded(seat, &handle, exit, &mut clock, Some(&mut ready)) {
         crate::host::Typed::Sent => {}
         crate::host::Typed::Held { why, .. } => return CliAnswer::refuse(1, format!("fleet seat relaunch: {seat} is held ({why}); nothing was typed and nothing was queued")),
         crate::host::Typed::Refused(err) | crate::host::Typed::Present(err) => return CliAnswer::refuse(1, format!("fleet seat relaunch: nothing was typed into {seat}'s pane {handle}: {err}; nothing was queued")),
@@ -862,23 +753,16 @@ impl SeatsDuty {
         Ok(Underway { held: Arc::clone(&self.relaunching), seat: seat.to_owned() })
     }
 
-    /// `fleet seat relaunch <seat> ARGS` as the kernel itself runs it (gen3's bones call `relaunch` in-process): the
-    /// same door as the verb, with the daemon as its actor, so no caller capability is asked. (rc, what it said).
     pub fn relaunch_by_kernel(&self, seat: &str, args: &[String]) -> (Option<i32>, String) {
         let rest: Vec<String> = std::iter::once(seat.to_owned()).chain(args.iter().cloned()).collect();
         let (ans, _) = self.relaunch_as_kernel("fleetd", &rest);
         (Some(ans.rc), ans.lines.iter().chain(&ans.notes).cloned().collect::<Vec<_>>().join("; "))
     }
 
-    /// [`Self::lost_relaunches`] as the kernel's own act: the seat waker's tick, which has no request to answer, replays as
-    /// `seat-wake` holding seats.manage (gen3 `seatwake.kernel_caller`, seatwake.py:1525).
     pub fn lost_relaunches_as_kernel(&self) -> Vec<String> {
         as_kernel(crate::waketick::SENDER, |call| self.lost_relaunches(call))
     }
 
-    /// `fleet seat relaunch <args>` as the kernel act of `by` holding seats.manage (duty 10's agy account switch, gen3
-    /// agyswitch `_relaunch` through `kernel_caller`) -> its answer and whether the seat's old process still runs after
-    /// it: `Some(true)` means a refusal came before any stop, `None` that the census could not say.
     pub fn relaunch_as_kernel(&self, by: &str, args: &[String]) -> (CliAnswer, Option<bool>) {
         self.kernel_relaunch(by, args, Asked::Now)
     }
@@ -893,7 +777,7 @@ impl SeatsDuty {
         let answer = as_kernel(by, |call| relaunch_with(self, call, args, RelaunchAnswer::AtEnd, asked));
         let seat = args.first().map(String::as_str).unwrap_or_default();
         let after = match self.register().get_map(seat) {
-            Ok(Some(record)) => match self.process_gone(seat, &record, &self.walk_census()).0 {
+            Ok(Some(record)) => match self.process_gone(seat, &record, &self.seat_census(seat)).0 {
                 crate::wake::relaunch::ProcessGone::Live => Some(true),
                 crate::wake::relaunch::ProcessGone::Gone => Some(false),
                 crate::wake::relaunch::ProcessGone::Unknown => None,
@@ -903,7 +787,6 @@ impl SeatsDuty {
         (answer, after)
     }
 
-    /// Replay lost relaunch intents left by stopped residents (`55c55019`/`565047bc`).
     pub fn lost_relaunches(&self, call: &Call<'_>) -> Vec<String> {
         let (records_dir, reg) = (self.state_root.join("seats"), self.register());
         crate::wake::relaunch::replay_lost(&records_dir, &reg, &self.proc_root, || self.walk_census(), |_s, args| {
@@ -941,10 +824,28 @@ impl SeatsDuty {
             Ok(None) => { q::remove(records_dir, seat); return say("its queued relaunch was dropped: the seat has no record".to_owned()); }
             Err(_) => return None,
         };
+        // A MARKED-DOWN SEAT'S QUEUED RELAUNCH NEVER FIRES. The down removes the queue (duty/downup.rs), and this look
+        // drops one that outlives the removal — queued before the down, or written by a hand in between.
+        if let Some(down) = crate::wake::rest::down_of(&record) {
+            q::remove(records_dir, seat);
+            return say(format!("its queued relaunch was dropped: the seat is marked {} and a marked-down seat is never started; `fleet seat up {seat}` clears the mark", crate::wake::rest::describe_down(&down)));
+        }
         let args: Vec<String> = doc.get("args").and_then(Value::as_array).into_iter().flatten().filter_map(|a| a.as_str().map(str::to_owned)).collect();
         if !valid_relaunch_args(seat, &args) {
             q::remove(records_dir, seat);
             return say("its queued relaunch names words that are not a relaunch of this seat, so it was removed".to_owned());
+        }
+        let now = UtcTimestamp::now().map(|t| t.as_unix_f64()).unwrap_or(0.0);
+        let keep = args.iter().any(|a| a == "--keep-rest");
+        let rested = crate::wake::read::rest_record(&self.global_dir, seat);
+        // A rest record that will not read decides nothing (as an unread census decides nothing below): the queue
+        // stays and says why once, never read as no rest.
+        if let crate::wake::Reader::Unknown(why) = &rested {
+            return self.queued_held(records_dir, seat, doc, &format!("whether the seat rests is UNKNOWN: its rest record will not read ({why}), so nothing was started or dropped"));
+        }
+        if let Some(why) = crate::wake::policy::standing_rest(&rested, seat, now, keep) {
+            q::remove(records_dir, seat);
+            return say(format!("its queued relaunch was dropped: {why}"));
         }
         let queued = q::pids(&doc);
         if queued.is_empty() {
@@ -958,8 +859,8 @@ impl SeatsDuty {
             return self.queued_dialog(records_dir, seat, &doc, &record);
         }
         // The fire reads its process table alone (process_gone), never the seat's state: a chat presence beat that keeps
-        // `fleet seat state` from calling a seat dead never holds a queued relaunch whose process is gone (12-12 05:47Z,
-        // an OpenCode proxy seat). An unproven absence holds it, and says so on the record instead of waiting silently.
+        // `fleet seat state` from calling a seat dead never holds a queued relaunch whose process is gone. An unproven
+        // absence holds it, and says so on the record instead of waiting silently.
         match crate::wake::relaunch::process_gone(seat, &record, census, &self.proc_root) {
             ProcessGone::Unknown => self.queued_held(records_dir, seat, doc, "its queued process ended, but whether any process of the seat still runs is UNKNOWN (the process census did not read complete, or /proc did not list its session's holders), so nothing was started yet"),
             ProcessGone::Live => {
@@ -978,10 +879,6 @@ impl SeatsDuty {
         }
     }
 
-    /// A vendor CLI's queued drain (crate::relaunchqueue `turn_end`, [`queue_turn_end`]) whose process still runs: between
-    /// turns the relaunch runs again, and its own read ends the process by its family's exit and starts it once that pid has
-    /// ended; mid-turn it keeps waiting, and past `seats.relaunch_drain_s` it says so naming the pid that still runs. It
-    /// never gives up (owner 12-01): a record removed while its pid runs reads as a relaunch done (12-12 14:13Z, qwen).
     fn queued_turn_end(&self, call: &Call<'_>, records_dir: &Path, seat: &str, doc: Map<String, Value>, args: &[String]) -> Option<String> {
         use crate::host::Settings;
         use crate::relaunchqueue as q;

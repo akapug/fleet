@@ -1,16 +1,9 @@
-//! `fleetd tick owner_words backfill --state-root DIR [--days N] [--first-mb N]`: one pass of the owner-words record's
-//! backfill (gen3 fleetd/hooks/ownerwords.py `backfill` at :852, `transcripts` at :830, `lines` at :600, `placed` at :611,
-//! `_append` at :495, and the pass's print in gen3's `main`).
-//!
 //! For each config home `door.hook_homes` names, each main-session transcript under its `projects` dir (a home whose
 //! `projects` is a link to a shared dir is walked once) is read from its own byte cursor in [`CHUNK`] blocks: a line is
 //! parsed only when it carries the human turn-origin stamp's or a queued command's bytes. The session-bound provenance
 //! reader classifies it, and a confirmed row with a new id is appended as one sorted, non-ASCII-literal JSON line. An
 //! unconfirmed candidate aborts the pass without advancing its checkpoints so a later pass can retry it. The timer
 //! needs only record ids for deduplication, not the resident's refreshed search index.
-//!
-//! An empty census is a successful no-op (gen3 ownerwords.py:1034–1040). Report missing inputs as `NOT MEASURED`,
-//! without counts or writes, so the success status does not imply that the pass saw a transcript.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File, OpenOptions};
@@ -24,9 +17,7 @@ use serde_json::Value;
 
 use crate::settle::{expand_dir, owner_provenance::Ledgers};
 
-/// gen3 `backfill`'s chunk (1 << 22): one block read from a transcript at a time.
 const CHUNK: usize = 1 << 22;
-/// gen3 `HUMAN` (ownerwords.py:799) and `QUEUED` (:800): the bytes that make a line a candidate before it is parsed.
 const HUMAN: &[u8] = b"\"turnOrigin\":\"human\"";
 const QUEUED: &[u8] = b"\"queued_command\"";
 
@@ -62,9 +53,10 @@ pub fn tick_main(args: &[String], default_global: Option<PathBuf>, now: f64) -> 
 
     let (projects, missing) = projects_dirs(&homes);
     let mut files = transcripts(&projects);
-    // A RE-READ (12-12): one transcript the census walks, read again from a byte offset already behind its cursor, through
-    // the same reader and the same append (ids deduplicated, so a prompt already recorded is not written twice), the cursor
-    // left as it was. The writer's way to record words a reader cure now accepts in a prompt the timer already passed.
+    // A RE-READ: one transcript the census walks, read again from a byte offset already behind its cursor, through the
+    // same reader and the same append (ids deduplicated, so a prompt already recorded is not written twice), the
+    // cursor left as it was. The writer's way to record words a reader cure now accepts in a prompt the timer already
+    // passed.
     if let Some((path, _)) = &reread {
         let want = fs::canonicalize(path).ok();
         files.retain(|f| want.is_some() && fs::canonicalize(f).ok() == want);
@@ -108,7 +100,6 @@ pub fn tick_main(args: &[String], default_global: Option<PathBuf>, now: f64) -> 
         if offset == meta.len() {
             continue;
         }
-        // fail-open-allow: a transcript is the harness's own file, opened as gen3 opens it (links followed); an unreadable one carries nothing this pass and the next reads it when it can.
         let Ok(mut fh) = File::open(path) else { continue };
         if fh.seek(SeekFrom::Start(offset)).is_err() {
             continue;
@@ -129,7 +120,6 @@ pub fn tick_main(args: &[String], default_global: Option<PathBuf>, now: f64) -> 
                 tail.extend_from_slice(&block);
                 block = std::mem::take(&mut tail);
             }
-            // Only whole lines are consumed; a block's trailing fragment waits for the next read (gen3's `end`, `tail`).
             let end = block.iter().rposition(|b| *b == b'\n').map_or(0, |p| p + 1);
             tail = block[end..].to_vec();
             for (at, raw) in whole_lines(&block[..end]) {
@@ -168,9 +158,6 @@ pub fn tick_main(args: &[String], default_global: Option<PathBuf>, now: f64) -> 
             fleetd_infra::fs::fadvise_dontneed_range(&fh, advised, offset - advised);
         }
         drop(fh);
-        // gen3 raises out of `_append` (ownerwords.py:495, no try) into `backfill`'s caller, so its cursor assignment
-        // (:910) and the end-of-pass `os.replace` (:915) never run: a failed write aborts the pass with the cursor
-        // untouched. A swallowed error here would advance past rows that were never written, losing them for good.
         match append(&record, &fresh) {
             Ok(n) => added += n,
             Err(e) => {
@@ -223,7 +210,6 @@ fn said_so_far(homes: usize, record: &Path, read: usize, added: usize) -> String
 
 type BackfillOptions = (Option<PathBuf>, Option<f64>, Option<i64>, Option<(PathBuf, u64)>);
 
-/// gen3's argparse grammar for this verb: `backfill --state-root DIR [--days N] [--first-mb N]`.
 fn parse(args: &[String]) -> Result<BackfillOptions, String> {
     let mut it = args.iter();
     if it.next().map(String::as_str) != Some("backfill") {
@@ -272,7 +258,6 @@ fn words(settings: &BTreeMap<String, Value>, key: &str) -> Vec<String> {
         .unwrap_or_default()
 }
 
-/// gen3 `transcripts`' roots: each config home's `projects` dir by real path, once. -> (dirs, homes holding none).
 fn projects_dirs(homes: &[PathBuf]) -> (Vec<PathBuf>, Vec<PathBuf>) {
     let (mut out, mut missing) = (Vec::new(), Vec::new());
     for home in homes {
@@ -284,7 +269,6 @@ fn projects_dirs(homes: &[PathBuf]) -> (Vec<PathBuf>, Vec<PathBuf>) {
     (out, missing)
 }
 
-/// gen3 `transcripts`: each `.jsonl` file directly under a project dir, spelled under the projects root that was walked.
 fn transcripts(projects: &[PathBuf]) -> Vec<PathBuf> {
     let mut out = Vec::new();
     for top in projects {
@@ -306,7 +290,6 @@ fn transcripts(projects: &[PathBuf]) -> Vec<PathBuf> {
     out
 }
 
-/// gen3 `lines(data, end)`: (offset from the start of `data`, line) for each whole line.
 fn whole_lines(data: &[u8]) -> Vec<(usize, &[u8])> {
     let mut out = Vec::new();
     let mut start = 0usize;
@@ -323,11 +306,6 @@ fn contains(hay: &[u8], needle: &[u8]) -> bool {
     hay.windows(needle.len()).any(|w| w == needle)
 }
 
-/// gen3 `owner_row(record)` for one transcript line: the strict reader's row (id, at, text) plus the session the row
-/// carries. Nothing is accepted the reader refused.
-/// gen3 `_append` (ownerwords.py:495): append each accepted row as one JSON line (gen3 `json.dumps(row, ensure_ascii=False,
-/// sort_keys=True)`, spelled by [`pyjson::dumps_spaced_utf8`]). Returns the number written, or the error gen3 would have
-/// raised out of `_append`; the caller aborts the pass on `Err` rather than advance the cursor.
 fn append(path: &Path, rows: &[Value]) -> Result<usize, String> {
     if rows.is_empty() {
         return Ok(0);
@@ -335,8 +313,6 @@ fn append(path: &Path, rows: &[Value]) -> Result<usize, String> {
     let Some(parent) = path.parent() else { return Ok(0) };
     create_private_dirs(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
     let body: String = rows.iter().map(|row| pyjson::dumps_spaced_utf8(&PyJson::from(row)) + "\n").collect();
-    // The record is the pass's own output, appended to as gen3 opens it (`open(path, 'a')`); `open_no_follow` is the
-    // fleetd-infra door, and the options make this a write, so the fail-open gate judges the options, not an error path.
     let mut opts = OpenOptions::new();
     opts.append(true).create(true).mode(0o600);
     let mut fh = open_no_follow(path, &mut opts, true).map_err(|e| format!("{}: {e}", path.display()))?;
@@ -344,9 +320,6 @@ fn append(path: &Path, rows: &[Value]) -> Result<usize, String> {
     Ok(rows.len())
 }
 
-/// The ids the record already holds (the one thing the pass needs from gen3's `Index`), so a row is never written twice
-/// however often a pass runs or a cursor resets.
-/// The record's row ids and the twin keys of the prompts it holds.
 fn recorded_ids(path: &Path) -> (BTreeSet<String>, BTreeSet<String>) {
     let (mut ids, mut twins) = (BTreeSet::new(), BTreeSet::new());
     let Ok(bytes) = read_regular(path) else { return (ids, twins) };
@@ -366,7 +339,6 @@ fn twin_of(row: &serde_json::Map<String, Value>) -> Option<String> {
     fleetd_infra::ownerwords::twin_key(s("session"), s("at").unwrap_or(""), s("text").unwrap_or(""))
 }
 
-/// The cursor file gen3 keeps: `{transcript path: [inode, byte offset]}`. Unreadable is no cursor, never a wrong one.
 fn read_cursors(path: &Path) -> BTreeMap<String, (Option<u64>, u64)> {
     let mut out = BTreeMap::new();
     let Ok(bytes) = read_regular(path) else { return out };

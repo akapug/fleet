@@ -1,21 +1,3 @@
-//! Duty 14's resident job bodies on duty 5's clock (gen3 fleetd/bones/{feedback,fireinbox}.py and the experts-expire
-//! pass of fleetd/compose.py:1276 + fleetd/experts.py Pass/expire_idle). Each mounts under its ledger id in
-//! `ledger/duty5.jsonl`; a body not mounted answers `not_implemented: duty 14` as before.
-//!
-//! Deliberate divergences from gen3:
-//!   - gen3's kernel subscriptions re-evaluated every `bones.poll_s` pass; here each subscription is a clock job that
-//!     re-arms `bones.poll_s` itself and also wakes when its source job reports Changed.
-//!   - gen3's fire-inbox `Rows` heard the chat plane's room-written listeners (`noted`); gen5 has no listener seam on
-//!     the clock, so the source declares the chat directory and its `dm/` as Dir inputs and reads every room on each
-//!     wake — gen3's `listening=False` shape; cursor reads keep it cheap.
-//!   - `timer:kernel:sub:fire-cure-red{,-unattributed}` (fleetd/bones/firered.py), `timer:kernel:sub:fire-inbox-row`
-//!     (fleetd/bones/fireinbox.py `Subscriber`) and `timer:pass:friction` (fleetd/frictionloop.py) are NOT mounted:
-//!     firered's inputs (the `episodes`/`main` projections, the keeper record's unowned reds), the inbox-row
-//!     subscription's `fleet fire inbox-row` trajectory starter (gen3 fire/inbox_live.py; gen5 fire.rs has no such
-//!     verb yet — its `inbox-row` is a read of the fire store's own inbox) and the friction pass's inputs (the
-//!     refusal-ledger cause census) have no gen5 reader yet, so those ledger rows stay honestly `not_implemented:
-//!     duty 14` rather than a body that can never fire. The fire-inbox source and projection ARE mounted: the rows
-//!     they fold are real and `fleet q fire-inbox` answers over them.
 
 use fleetd_bones::clock::{utc_to_system_time, Body, Ctx, Input, Mount, Outcome};
 use fleetd_bones::kernel::secs;
@@ -29,23 +11,20 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 use fleetd_infra::json::truthy as py_truthy;
+use crate::fire::{FireHome, ScopePolicy};
 
 /// A setting read as the catalog resolves it: the value, or Null when nothing names the key (the body's own default).
 pub type Setting = Arc<dyn Fn(&str) -> Value + Send + Sync>;
 /// One keyed machine DM: (seat, text, key).
 pub type Tell = Arc<dyn Fn(&str, &str, &str) -> Result<(), String> + Send + Sync>;
-/// The chat room names a write could have touched (`fleetd/bones/fireinbox.py` `rooms`).
 pub type Rooms = Arc<dyn Fn() -> Vec<String> + Send + Sync>;
 /// A room name to its file (`path_of`).
 pub type PathOf = Arc<dyn Fn(&str) -> Result<PathBuf, String> + Send + Sync>;
-/// A served seat's inbox state dir (gen3 `store.home()/inbox/<seat>`), or why the word names none: a word that is no
-/// seat name (`..`, a `/`) is refused at the join, never joined.
 pub type InboxState = Arc<dyn Fn(&str) -> Result<PathBuf, String> + Send + Sync>;
 
 fn num(setting: &Setting, key: &str, default: f64) -> f64 {
     match setting(key) {
         Value::Number(n) => n.as_f64().unwrap_or(default),
-        // gen3 `float(setting(key))` reads a numeric string too.
         Value::String(s) => s.trim().parse().unwrap_or(default),
         _ => default,
     }
@@ -62,8 +41,6 @@ fn toggle_on(setting: &Setting, key: &str) -> bool {
     }
 }
 
-/// gen3 fire/inbox_live.py `words`: a catalog list (`str(w)` each, falsy dropped), or a shell string split on commas
-/// and whitespace.
 fn words(setting: &Setting, key: &str) -> Vec<String> {
     match setting(key) {
         Value::Array(items) => items
@@ -89,7 +66,6 @@ fn instant(at: f64) -> SystemTime {
     fleetd_infra::time::safe_system_time(at)
 }
 
-/// Python `str(value)` of a JSON value where gen3 interpolates one (None -> "", falsy -> "", else py_str).
 fn py_str_or_empty(v: Option<&Value>) -> String {
     match v {
         None | Some(Value::Null) | Some(Value::Bool(false)) => String::new(),
@@ -123,19 +99,14 @@ fn now_system_time() -> SystemTime {
     utc_to_system_time(fleetd_bones::clock::now_utc())
 }
 
-// ================================================================================================================
-// feedback (gen3 fleetd/bones/feedback.py + fleetd/mood.py's pain/kudos readers)
-// ================================================================================================================
 
 pub const FEEDBACK_SOURCE: &str = "feedback-checkins";
 pub const FEEDBACK_TAIL_JOB: &str = "timer:kernel:source:feedback-checkin-tail (CheckinTail)";
 pub const FEEDBACK_SUB: &str = "timer:kernel:sub:feedback-kudos";
 pub const KUDOS_KEPT: usize = 64;
 
-/// fleetd/mood.py `KUDOS_KIND`.
 const KUDOS_KIND: &str = "kudos";
 
-/// fleetd/mood.py `pain_text`: the check-in fields an explicit `pain:<slug>` tag is read from.
 fn pain_text(row: &Map<String, Value>) -> String {
     ["blocker", "why", "win"]
         .iter()
@@ -144,9 +115,6 @@ fn pain_text(row: &Map<String, Value>) -> String {
         .join(" ")
 }
 
-/// fleetd/mood.py `pains_of` over `PAIN` = `(?<![a-z0-9])pain:([a-z0-9][a-z0-9-]{1,47})\b` IGNORECASE: the slugs one
-/// text names, lower case, each once, sorted. The regex's greedy `{1,47}` backtracks to the longest end that leaves a
-/// `\b`, so a slug may end on `-` and a longer word-char tail rejects the whole tag rather than truncating it.
 fn pains_of(text: &str) -> Vec<String> {
     /// Python `\w` for the `\b` test: alphanumerics (unicode-aware, as `re` is on `str`) and `_`.
     fn word(c: char) -> bool {
@@ -189,7 +157,6 @@ fn pains_of(text: &str) -> Vec<String> {
     out.into_iter().collect()
 }
 
-/// gen3 feedback.py `_at`: the row's `at` or `ts`, a number or an ISO stamp, else `now`.
 fn at_of(row: &Map<String, Value>, now: f64) -> f64 {
     match get(row, "at").or_else(|| get(row, "ts")) {
         Some(Value::Number(n)) => n.as_f64().unwrap_or(now),
@@ -198,8 +165,7 @@ fn at_of(row: &Map<String, Value>, now: f64) -> f64 {
     }
 }
 
-/// Python `str(at)` for the `seat@<at>` key half: an int stays `1700000000`, a float keeps its `.0`, and `now` is a
-/// float. gen3's key is built from the decoded value, so the spelling must match or a re-read dedupes differently.
+/// Python `str(at)` for the `seat@<at>` key half: an int stays `1700000000`, a float keeps its `.0`, and `now` is a float.
 fn at_key(row: &Map<String, Value>, now: f64) -> String {
     match get(row, "at").or_else(|| get(row, "ts")) {
         Some(Value::Number(n)) if n.is_i64() || n.is_u64() => n.to_string(),
@@ -211,7 +177,6 @@ fn at_key(row: &Map<String, Value>, now: f64) -> String {
     }
 }
 
-/// gen3 feedback.py `decode`: one check-in history row -> its typed events.
 fn decode_checkin(line: &str, now: f64) -> DecodeAction {
     let Some(row) = row(line) else { return events(Vec::new()) };
     let Some(Value::String(seat)) = get(&row, "seat") else { return events(Vec::new()) };
@@ -232,7 +197,6 @@ fn decode_checkin(line: &str, now: f64) -> DecodeAction {
             data: json!({"seat": seat, "from": pick("from"), "sticker": pick("sticker"), "for": pick("for"), "why": pick("why")}),
         }]);
     }
-    // gen3 `type(row.get("rating")) is int`: a JSON float (4.0) is a Python float and reads as no rating.
     let rating = match get(&row, "rating") {
         Some(Value::Number(n)) if n.is_i64() || n.is_u64() => json!(n.as_i64().unwrap_or(i64::MAX)),
         _ => Value::Null,
@@ -262,7 +226,6 @@ pub struct Kudos {
     pub at: f64,
 }
 
-/// gen3 feedback.py `init`/`apply`: the projection's state.
 #[derive(Debug, Default)]
 pub struct Feedback {
     /// slug -> seat -> the newest `at` that seat named it.
@@ -270,7 +233,6 @@ pub struct Feedback {
     pub kudos: Vec<Kudos>,
     pub gaps: VecDeque<(f64, String)>,
     pub folded: u64,
-    /// Whether every generation of the tail has read once (gen3 `CheckinTail.polled`), and the first one's trouble.
     pub polled: bool,
     pub why: Option<String>,
 }
@@ -316,7 +278,6 @@ impl Feedback {
         }
     }
 
-    /// gen3 feedback.py `rank`: each slug some seat named inside the window, most distinct seats first.
     pub fn rank(&self, now: f64, window_s: f64) -> Vec<Value> {
         let mut out: Vec<Value> = self
             .pains
@@ -353,7 +314,6 @@ impl Feedback {
         out
     }
 
-    /// gen3 feedback.py `query`.
     pub fn query(&self, setting: &Setting, now: f64) -> Vec<String> {
         let window = num(setting, "feedback.window_s", 604800.0);
         let rows = self.rank(now, window);
@@ -385,7 +345,6 @@ impl Feedback {
     }
 }
 
-/// The check-in tail source (gen3 `CheckinTail`): one FileTail per generation, `.1` first then the live file.
 struct CheckinTail {
     state: Arc<Mutex<Feedback>>,
     tails: Vec<FileTail>,
@@ -463,7 +422,6 @@ impl Body for FeedbackQuery {
     }
 }
 
-/// The `feedback-kudos` subscription (gen3 feedback.py `due`/`fire`).
 struct KudosSub {
     state: Arc<Mutex<Feedback>>,
     setting: Setting,
@@ -487,7 +445,6 @@ impl Body for KudosSub {
             .filter(|k| now - k.at <= fresh && !self.told.contains(&k.key))
             .cloned()
             .collect();
-        // gen3 `due` sorts the keys, so tells go out in key order.
         due.sort_by(|a, b| a.key.cmp(&b.key));
         if due.is_empty() {
             return Outcome::Unchanged;
@@ -520,14 +477,14 @@ impl Body for KudosSub {
     }
 }
 
-// ================================================================================================================
-// fire inbox rows (gen3 fleetd/bones/fireinbox.py + fire/inbox.py parse/addressed + fire/inbox_live.py Watch)
-// ================================================================================================================
 
 pub const INBOX_SOURCE_JOB: &str = "timer:kernel:source:fire-inbox-rows";
 pub const INBOX_KEEP: usize = 4096;
 
-/// gen3 fire/inbox.py `parse`: the fields the mount reads.
+pub const RED_CURE_SUB: &str = "timer:kernel:sub:fire-cure-red";
+pub const RED_CURE_SUB_UNATTRIBUTED: &str = "timer:kernel:sub:fire-cure-red-unattributed";
+pub const INBOX_ROW_SUB: &str = "timer:kernel:sub:fire-inbox-row";
+
 #[derive(Clone, Debug)]
 pub struct InboxRow {
     pub id: String,
@@ -565,7 +522,6 @@ fn inbox_parse(raw: &Map<String, Value>, room: &str) -> InboxRow {
     }
 }
 
-/// gen3 fire/inbox.py `addressed`: the seat's DM lane, an addressee, or an @mention of the seat itself.
 fn inbox_addressed(row: &InboxRow, seat: &str) -> bool {
     if row.id.is_empty() || row.frm == seat {
         return false;
@@ -633,7 +589,6 @@ struct Watch {
     cur: BTreeMap<PathBuf, (FileStamp, String, usize, u64)>,
     seen: HashSet<String>,
     seen_path: PathBuf,
-    /// A seen.txt write that failed, carried to the source's outcome (gen3's `open(..., "a")` raises).
     fault: Option<String>,
 }
 
@@ -665,8 +620,6 @@ impl Watch {
             seen_path: state.join("seen.txt"),
             fault: None,
         };
-        // gen3 reads seen.txt only when it exists; an unreadable dedupe cache re-reads rows, and the row's own
-        // fail-open-allow: trajectory id still sorts it once (fire/inbox_live.py's doc).
         if let Ok(text) = std::fs::read_to_string(&w.seen_path) {
             w.seen = text.lines().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string).collect();
         }
@@ -695,8 +648,6 @@ impl Watch {
     }
 
     fn at_end(&mut self, path: &Path) {
-        // gen3 `_at_end` catches OSError and leaves the file unrecorded (a file that cannot be read now is read
-        // fail-open-allow: from its start on the next pass).
         let Ok(mut f) = std::fs::File::open(path) else { return };
         let Ok(meta) = f.metadata() else { return };
         let stamp = stamp_of(&meta);
@@ -723,7 +674,6 @@ impl Watch {
                 return out;
             }
         }
-        // fail-open-allow: gen3 `rows` returns [] on OSError (the room is retried on the next pass).
         let Ok(mut f) = std::fs::File::open(path) else { return out };
         let Ok(meta) = f.metadata() else { return out };
         let stamp = stamp_of(&meta);
@@ -801,7 +751,6 @@ impl Watch {
             fresh.push(parsed.id);
         }
         if !fresh.is_empty() {
-            // gen3 `open(self.seen_path, "a")` raises on failure; the fault rides to the source's outcome.
             #[cfg(unix)]
             let opened = {
                 use std::os::unix::fs::OpenOptionsExt;
@@ -830,7 +779,6 @@ impl Watch {
     }
 }
 
-/// gen3 fire/inbox_live.py DM-lane name: `<seat>.jsonl` or `<seat>-<8 hex>.jsonl`.
 fn dm_lane_name(seat: &str, name: &str) -> bool {
     let Some(stem) = name.strip_suffix(".jsonl") else { return false };
     if stem == seat {
@@ -840,7 +788,319 @@ fn dm_lane_name(seat: &str, name: &str) -> bool {
     head == seat && tail.len() == 8 && tail.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
-/// The `fire-inbox` projection's fold (gen3 fireinbox.py `init`/`apply`, KEEP=4096, insertion order).
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct InboxRowFocus {
+    pub id: String,
+    pub frm: String,
+    pub text: String,
+    pub room: String,
+    pub seat: String,
+    pub path: String,
+    pub at: f64,
+}
+
+pub fn inbox_row_trajectory_id(row_id: &str) -> String {
+    let kept: String = row_id
+        .chars()
+        .filter(|c| c.is_ascii_digit() || c.is_ascii_lowercase())
+        .take(12)
+        .collect();
+    format!("row-{kept}")
+}
+
+pub fn inbox_row_focus(row: &InboxRowFocus) -> String {
+    let text: String = row.text.chars().take(8000).collect();
+    format!(
+        "inbox-row: a chat row addressed to {} arrived in #{} (from {}, id {}, file {}): {}",
+        row.seat, row.room, row.frm, row.id, row.path, text
+    )
+}
+
+pub fn red_run_id(tip: &str, since: f64) -> String {
+    format!("keeper red {tip}@{}", since.trunc() as i64)
+}
+
+pub struct FireInboxRowSub {
+    seats: Vec<String>,
+}
+
+impl FireInboxRowSub {
+    pub fn new(setting: &Setting) -> Self {
+        Self { seats: words(setting, "fire.inbox_seats") }
+    }
+
+    /// Is this row's trajectory already started?
+    fn started(home: &FireHome, id: &str) -> bool {
+        home.read_record(&inbox_row_trajectory_id(id))
+            .ok()
+            .and_then(|rec| rec)
+            .is_some()
+    }
+
+    pub fn predicate(&self, rows: &[InboxRowFocus], home: &FireHome) -> Option<String> {
+        if self.seats.is_empty() {
+            return None;
+        }
+        let ids: Vec<&str> = rows
+            .iter()
+            .filter(|r| !Self::started(home, &r.id))
+            .map(|r| r.id.as_str())
+            .collect();
+        (!ids.is_empty()).then(|| ids.join(" "))
+    }
+
+    pub fn fire<F>(
+        &mut self,
+        key: &str,
+        rows: &[InboxRowFocus],
+        held: bool,
+        home: &FireHome,
+        ts: u64,
+        start: &mut F,
+    ) where
+        F: FnMut(&InboxRowFocus),
+    {
+        for id in key.split_whitespace() {
+            let Some(row) = rows.iter().find(|r| r.id == id) else { continue };
+            if Self::started(home, &row.id) {
+                continue;
+            }
+            if held || !self.seats.iter().any(|s| s == &row.seat) {
+                continue;
+            }
+            let goal = inbox_row_focus(row);
+            if home
+                .start(&inbox_row_trajectory_id(&row.id), &goal, ScopePolicy::default(), ts)
+                .is_ok()
+            {
+                start(row);
+            }
+        }
+    }
+}
+
+/// `<fab>/<repo>/.state/trunk-keeper.verdicts.jsonl`, or the explicit `bones.goal.keeper_verdicts_file` override
+/// (expanding `~` and `{global}`): the keeper's verdict ledger read by both fire-cure-red subscriptions.
+fn keeper_ledger(fab: &Path, repos: &[String], global: &Path, setting: &Setting) -> Option<PathBuf> {
+    if let Value::String(raw) = setting("bones.goal.keeper_verdicts_file") {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() {
+            let expanded = trimmed.replace("{global}", &global.to_string_lossy());
+            let path = if expanded == "~" {
+                std::env::var_os("HOME").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("~"))
+            } else if let Some(rest) = expanded.strip_prefix("~/") {
+                std::env::var_os("HOME")
+                    .map(|h| PathBuf::from(h).join(rest))
+                    .unwrap_or_else(|| PathBuf::from(&expanded))
+            } else {
+                PathBuf::from(&expanded)
+            };
+            return Some(path);
+        }
+    }
+    let repo = repos.iter().find(|r| !r.trim().is_empty())?;
+    let base = repo.trim_end_matches('/').rsplit('/').next()?;
+    Some(fab.join(base).join(".state").join("trunk-keeper.verdicts.jsonl"))
+}
+
+/// The keeper verdict rows a red run is read from: the ledger's own lines, as they were written.
+fn keeper_rows(path: Option<&Path>) -> Vec<Value> {
+    let Some(path) = path else { return Vec::new() };
+    // fail-open-allow: the keeper's verdict ledger is another subsystem's record; absent or unreadable means no verdicts are known, which ends the pass empty — never an error on this subscription's clock.
+    let Ok(text) = std::fs::read_to_string(path) else { return Vec::new() };
+    text.lines()
+        .filter_map(|line| match fleetd_infra::json::decode::<Value>(line.as_bytes()) {
+            Ok(Value::Object(o)) => Some(Value::Object(o)),
+            _ => None,
+        })
+        .collect()
+}
+
+fn run_end(rows: &[Value], since: f64) -> Option<f64> {
+    rows.iter()
+        .filter(|row| matches!(row.get("verdict").and_then(Value::as_str), Some("GREEN") | Some("PROVISIONAL")))
+        .filter_map(|row| {
+            let at = row.get("published_at").and_then(Value::as_f64).or_else(|| row.get("at").and_then(Value::as_f64))?;
+            (at > since).then_some(at)
+        })
+        .fold(None, |best: Option<f64>, at| Some(best.map_or(at, |b| b.min(at))))
+}
+
+fn red_run_of(row: &Value) -> Option<(String, f64)> {
+    let red = row.get("red_run")?;
+    let tip = red.get("tip").and_then(Value::as_str)?.to_string();
+    let since = red.get("at").and_then(Value::as_f64)?;
+    (!tip.is_empty()).then_some((tip, since))
+}
+
+/// The red tests a verdict charges as red, as one flat set: `cures.uncovered`'s `covered` side (the tests an episode
+/// already owns).
+fn covered_tests(row: &Value) -> HashSet<String> {
+    row.get("tests")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|t| t.as_str().map(str::to_string))
+        .collect()
+}
+
+fn open_red(verdicts: &[Value]) -> Option<(Value, String, f64)> {
+    let row = verdicts.iter().find(|r| r.get("current").and_then(Value::as_bool) == Some(true))?;
+    let red = row.get("red").and_then(Value::as_u64).unwrap_or(0);
+    let (tip, since) = red_run_of(row)?;
+    (red > 0).then(|| (row.clone(), tip, since))
+}
+
+#[derive(Default)]
+pub struct CureRedSub;
+
+impl CureRedSub {
+    pub fn new() -> Self {
+        Self
+    }
+
+    fn on(&self, setting: &Setting) -> bool {
+        py_truthy(&setting("fire.cure_red"))
+    }
+
+    pub fn predicate(&self, _verdicts: &[Value], _home: &FireHome, _setting: &Setting) -> Option<String> {
+        None
+    }
+
+    pub fn red_predicate(
+        &self,
+        verdicts: &[Value],
+        home: &FireHome,
+        setting: &Setting,
+        covered: &HashSet<String>,
+    ) -> Option<String> {
+        if !self.on(setting) {
+            return None;
+        }
+        let (row, tip, since) = open_red(verdicts)?;
+        if run_end(verdicts, since).is_some() {
+            return None;
+        }
+        if !covered.is_empty() && covered_tests(&row).iter().all(|t| covered.contains(t)) {
+            return None;
+        }
+        let run = red_run_id(&tip, since);
+        if home.read_record(&run).ok().and_then(|rec| rec).is_some() {
+            return None;
+        }
+        Some(run)
+    }
+
+    pub fn red_fire(&self, key: &str, verdicts: &[Value], home: &FireHome, ts: u64, setting: &Setting) {
+        if !self.on(setting) || key.is_empty() {
+            return;
+        }
+        let Some(row) = verdicts.iter().find(|row| {
+            red_run_of(row).map(|(t, s)| red_run_id(&t, s) == key).unwrap_or(false)
+        }) else {
+            return;
+        };
+        if home.read_record(key).ok().and_then(|rec| rec).is_some() {
+            return;
+        }
+        let sha = row
+            .get("sha")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string();
+        let goal = format!(
+            "cure-a-red: main went red at {key} (unattributed, verdict {sha}): rerun the red tests where they were seen"
+        );
+        // fire/cure.py `trajectory_id`: one red, one trajectory — the run's own id, so a restart and an episode
+        // routed later for any of its reds reach the same record.
+        let _ = home.start(key, &goal, ScopePolicy::default(), ts);
+    }
+}
+
+/// `timer:kernel:sub:fire-inbox-row`'s body: the fold's rows in, one `fleet fire inbox-row` trajectory per row id out.
+struct InboxRowSubBody {
+    fold: Arc<Mutex<InboxFold>>,
+    home: Arc<FireHome>,
+    setting: Setting,
+    poll: Duration,
+}
+
+impl Body for InboxRowSubBody {
+    fn run(&mut self, ctx: &mut Ctx) -> Outcome {
+        ctx.wake_in(self.poll);
+        let rows: Vec<InboxRowFocus> = hold(&self.fold)
+            .rows
+            .iter()
+            .map(|r| InboxRowFocus {
+                id: r.id.clone(),
+                frm: r.frm.clone(),
+                text: r.text.clone(),
+                room: r.room.clone(),
+                seat: r.seat.clone(),
+                path: r.path.clone(),
+                at: r.at,
+            })
+            .collect();
+        let mut sub = FireInboxRowSub::new(&self.setting);
+        let held = self
+            .home
+            .active_stops(None)
+            .map(|stops| stops.iter().any(|s| s.scope == "*" || s.scope == "all"))
+            .unwrap_or(false);
+        let ts = secs(ctx.now) as u64;
+        let Some(key) = sub.predicate(&rows, &self.home) else { return Outcome::Unchanged };
+        let mut started = Vec::new();
+        sub.fire(
+            &key,
+            &rows,
+            held,
+            &self.home,
+            ts,
+            &mut |row: &InboxRowFocus| started.push(row.id.clone()),
+        );
+        if started.is_empty() { Outcome::Unchanged } else { Outcome::Changed }
+    }
+}
+
+/// `timer:kernel:sub:fire-cure-red-unattributed`'s body: the keeper's verdict ledger in, one cure-a-red trajectory
+/// per due unattributed red run out, while `fire.cure_red` is on.
+struct CureRedSubBody {
+    ledger: Option<PathBuf>,
+    home: Arc<FireHome>,
+    setting: Setting,
+    poll: Duration,
+}
+
+impl Body for CureRedSubBody {
+    fn run(&mut self, ctx: &mut Ctx) -> Outcome {
+        ctx.wake_in(self.poll);
+        if !py_truthy(&(self.setting)("fire.cure_red")) {
+            return Outcome::Unchanged;
+        }
+        let verdicts = keeper_rows(self.ledger.as_deref());
+        let covered = covered_tests(
+            &verdicts
+                .iter()
+                .find(|r| r.get("current").and_then(Value::as_bool) == Some(true))
+                .cloned()
+                .unwrap_or(Value::Null),
+        );
+        let sub = CureRedSub::new();
+        let ts = secs(ctx.now) as u64;
+        let Some(key) = sub.red_predicate(&verdicts, &self.home, &self.setting, &covered) else {
+            return Outcome::Unchanged;
+        };
+        sub.red_fire(&key, &verdicts, &self.home, ts, &self.setting);
+        match self.home.read_record(&key) {
+            Ok(Some(_)) => Outcome::Changed,
+            // A record that did not start is a fault, never a silent zero (CLAUDE.md: a wrong number is worse).
+            Ok(None) => Outcome::Failed(format!("{key} did not start")),
+            Err(e) => Outcome::Failed(format!("{key}: {e}")),
+        }
+    }
+}
+
 #[derive(Debug, Default)]
 pub struct InboxFold {
     pub rows: Vec<InboxRow>,
@@ -909,7 +1169,6 @@ impl Body for InboxRows {
                         continue;
                     }
                 };
-                // gen3 `os.makedirs(state, mode=0o700, exist_ok=True)`: the mode binds at creation only.
                 #[cfg(unix)]
                 let made = {
                     use std::os::unix::fs::DirBuilderExt;
@@ -935,7 +1194,6 @@ impl Body for InboxRows {
                     continue;
                 }
                 for id in w.rows(&path) {
-                    // The projection row is the event's data plus its instant (gen3 `apply`), not the row's text.
                     self.fresh.push(InboxRow {
                         id: id.clone(),
                         frm: String::new(),
@@ -1012,19 +1270,11 @@ impl Body for InboxQuery {
     }
 }
 
-// ================================================================================================================
-// experts idle expiry (gen3 fleetd/experts.py expire_idle + Pass, mounted by fleetd/compose.py:1276). The registry, its
-// lock and its writes are duty 2's expert library (fleetd_seats::experts): this pass and `fleet expert expire --apply`
-// archive through the one expire_idle.
-// ================================================================================================================
 
 pub const EXPERT_EXPIRE_JOB: &str = "timer:pass:expert-expire";
 
-/// The `timer:pass:expert-expire` body: gen3 `experts.Pass.run_once` on the clock — archive warm experts idle past
-/// `experts.idle_expire_s`, every `experts.expire_every_s`.
 pub struct ExpertExpire {
     setting: Setting,
-    /// The directory holding `session-experts.json` (gen3 `home.global_dir`).
     dir: PathBuf,
 }
 
@@ -1033,11 +1283,8 @@ impl ExpertExpire {
         Self { setting, dir }
     }
 
-    /// gen3 `expire_idle(apply=True, closer=None)`: archive each warm expert idle past `experts.idle_expire_s`.
-    /// -> (expired entries, changed) or Err (registry unreadable/busy: nothing written).
     fn expire_idle(&self, now: f64) -> Result<(Vec<Value>, bool), String> {
         let expiry = fleetd_seats::experts::Expiry {
-            // gen3 `int(get_setting(...))`: truncated toward zero.
             idle_s: num(&self.setting, "experts.idle_expire_s", 3600.0).trunc(),
             lock_wait_s: num(&self.setting, "handoff.experts_lock_wait_s", 2.0),
             // `_setting_bool`: Python truthiness of the value; absent reads the default (False).
@@ -1076,22 +1323,37 @@ impl Body for ExpertExpire {
 /// The seams duty 14's resident bodies need from the front.
 pub struct Resident {
     pub setting: Setting,
-    /// The keyed DM a kudos tell rides (gen3 `k.deliver`).
     pub tell: Tell,
-    /// The chat dir the room files live in (gen3 `chat_dir_readonly`).
     pub chat_dir: PathBuf,
-    /// The room names -> files (gen3 chatread paths).
     pub rooms: Rooms,
     pub path_of: PathOf,
     /// A served seat's inbox state dir.
     pub inbox_state: InboxState,
-    /// The experts registry dir: `session-experts.json`'s parent, the fleet global dir (gen3 `home.global_dir`), where
-    /// duty 2's expert library (fleetd_seats::experts) keeps the one registry.
     pub experts_dir: PathBuf,
 }
 
-/// Mount every duty-14 resident body that has its inputs bound. `timer:pass:friction` and the two `fire-cure-red`
-/// subscriptions stay unmounted (see the module doc): their upstream projections do not exist in gen5 yet.
+/// The two homes the fire subscriptions read: `(fire home, fab home)`.
+///
+/// The fire home is `<global>/fire`, the path the front itself names for the inbox state (`fire_inbox_state`,
+/// fleetd-front/src/lib.rs) and fire's own root. The fab home is the one beside the fleet home of `global`: the same
+/// two legs [`fleetd_gates::land::duty::homes`] reads (`<fleet home>/_global/fleetd-front` unwraps to the fleet home,
+/// any other global takes its parent), reached through [`fleetd_infra::fabhome::beside`] so `FAB_HOME` still wins.
+/// fleetd-actuators cannot call `duty::homes` (fleetd-gates is not its dependency), so this is the rule named, not a
+/// guess: change one and the other is wrong.
+pub fn fire_mounts(fleet_global: &Path) -> (PathBuf, PathBuf) {
+    let fleet_home = match fleet_global.file_name().and_then(|n| n.to_str()) {
+        Some("fleetd-front")
+            if fleet_global.parent().and_then(|p| p.file_name()).and_then(|n| n.to_str()) == Some("_global") =>
+        {
+            fleet_global.parent().and_then(Path::parent).map(Path::to_path_buf)
+        }
+        _ => fleet_global.parent().map(Path::to_path_buf),
+    }
+    .unwrap_or_else(|| fleet_global.to_path_buf());
+    (fleet_global.join("fire"), fleetd_infra::fabhome::beside(&fleet_home))
+}
+
+/// Mount every duty-14 resident body that has its inputs bound.
 pub fn mount(bones: &fleetd_bones::Bones, r: &Resident) -> Result<(), String> {
     let poll = fleetd_infra::time::safe_duration_secs(num(&r.setting, "bones.poll_s", 60.0).max(1.0));
     let add = |job: &str, label: &str, inputs: Vec<Input>, due_in: Option<Duration>, doc: &str, body: Box<dyn Body>| {
@@ -1165,6 +1427,69 @@ pub fn mount(bones: &fleetd_bones::Bones, r: &Resident) -> Result<(), String> {
         Box::new(InboxQuery { fold: Arc::clone(&inbox) }),
     )?;
 
+    let (fire_root, fab_home) = fire_mounts(&r.experts_dir);
+    let fire_home = Arc::new(FireHome::open(&fire_root).map_err(|e| format!("duty 14 fire home: {e}"))?);
+    add(
+        INBOX_ROW_SUB,
+        "fire-inbox-row",
+        vec![Input::Job(INBOX_SOURCE_JOB.into())],
+        Some(poll),
+        "one `fleet fire inbox-row` trajectory per new chat row id, in the seat fire.inbox_seats names",
+        Box::new(InboxRowSubBody {
+            fold: Arc::clone(&inbox),
+            home: Arc::clone(&fire_home),
+            setting: Arc::clone(&r.setting),
+            poll,
+        }),
+    )?;
+    let keeper = keeper_ledger(
+        &fab_home,
+        &[
+            match (r.setting)("land.meter.repo") {
+                Value::String(s) => s.trim().to_string(),
+                _ => String::new(),
+            },
+            match (r.setting)("keeper_lag.repo") {
+                Value::String(s) => s.trim().to_string(),
+                _ => String::new(),
+            },
+        ],
+        bones.state_root(),
+        &r.setting,
+    );
+    add(
+        RED_CURE_SUB_UNATTRIBUTED,
+        "fire-cure-red-unattributed",
+        keeper
+            .as_ref()
+            .map(|p| vec![Input::File(p.clone())])
+            .unwrap_or_default(),
+        Some(poll),
+        "one cure-a-red trajectory per unattributed red run while fire.cure_red is on",
+        Box::new(CureRedSubBody {
+            ledger: keeper.clone(),
+            home: Arc::clone(&fire_home),
+            setting: Arc::clone(&r.setting),
+            poll,
+        }),
+    )?;
+    add(
+        RED_CURE_SUB,
+        "fire-cure-red",
+        keeper
+            .as_ref()
+            .map(|p| vec![Input::File(p.clone())])
+            .unwrap_or_default(),
+        Some(poll),
+        "the attributed cure branch: owes nothing while current has no reader of the keeper's episodes",
+        Box::new(CureRedSubBody {
+            ledger: keeper,
+            home: Arc::clone(&fire_home),
+            setting: Arc::clone(&r.setting),
+            poll,
+        }),
+    )?;
+
     // -- experts idle expiry pass -----------------------------------------------------------------------------
     add(
         EXPERT_EXPIRE_JOB,
@@ -1193,7 +1518,6 @@ mod tests {
 
     #[test]
     fn pains_of_names_each_slug_once_sorted() {
-        // gen3 mood.py PAIN: `(?<![a-z0-9])pain:([a-z0-9][a-z0-9-]{1,47})\b` IGNORECASE.
         assert_eq!(pains_of("pain:deploy-red and PAIN:Deploy-Red again"), vec!["deploy-red"]);
         assert_eq!(pains_of("xpain:nope pain:ok-1 pain:ok-2"), vec!["ok-1", "ok-2"]);
         assert_eq!(pains_of("pain:a"), Vec::<String>::new()); // slug needs 2+ chars
@@ -1290,10 +1614,10 @@ mod tests {
     fn inbox_parse_reads_addressees() {
         let raw = json!({"id":"r1","from":"seat-b","text":"@lead-a hi","ts":"2026-11-14T00:00:00Z",
             "addressees":[{"canonical":"lead-a"}],"dm":null});
-        let parsed = inbox_parse(raw.as_object().unwrap(), "fleet-rebuild");
+        let parsed = inbox_parse(raw.as_object().unwrap(), "fleet-main");
         assert_eq!(parsed.id, "r1");
         assert_eq!(parsed.to, vec!["lead-a".to_string()]);
-        assert_eq!(parsed.room, "fleet-rebuild");
+        assert_eq!(parsed.room, "fleet-main");
     }
 
     #[test]
@@ -1676,5 +2000,27 @@ mod tests {
 
         bones.stop();
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn keeper_verdicts_file_setting_overrides_default_keeper_ledger_path() {
+        let fab = Path::new("/fab-home");
+        let global = Path::new("/fleet-global");
+        let repos = vec!["akapug/fleet".to_string()];
+
+        let empty_setting = setting_of(&[]);
+        assert_eq!(
+            keeper_ledger(fab, &repos, global, &empty_setting),
+            Some(PathBuf::from("/fab-home/fleet/.state/trunk-keeper.verdicts.jsonl"))
+        );
+
+        let override_setting = setting_of(&[(
+            "bones.goal.keeper_verdicts_file",
+            json!("{global}/custom-verdicts.jsonl"),
+        )]);
+        assert_eq!(
+            keeper_ledger(fab, &repos, global, &override_setting),
+            Some(PathBuf::from("/fleet-global/custom-verdicts.jsonl"))
+        );
     }
 }

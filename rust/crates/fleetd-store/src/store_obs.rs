@@ -1,9 +1,3 @@
-//! Shared helpers for the gen3 store-observability ports (`noise`, `whispers`,
-//! `coverage`, `backup`): `os.path.expanduser`, the account home lookup, and the
-//! Python `repr` spellings the reports print. JSON output goes through
-//! `fleetd_infra::pyjson::dumps_value` / `fleetd_infra::json::encode_compact_sorted`
-//! (the base crate owns JSON emission; its `ensure_ascii` escapes non-ASCII where
-//! gen3's `ensure_ascii=False` kept it raw — a byte-level, JSON-equivalent divergence).
 
 use serde_json::Value;
 pub(crate) use fleetd_infra::text::repr as py_repr_str;
@@ -14,7 +8,6 @@ pub(crate) fn float_repr(f: f64) -> String {
     fleetd_infra::pyjson::float_repr(f)
 }
 
-/// `repr(value)` for the JSON scalars gen3's `%r` slots carry (strings quoted, the rest plain).
 pub(crate) fn py_repr_value(v: &Value) -> String {
     match v {
         Value::String(s) => py_repr_str(s),
@@ -47,8 +40,6 @@ pub(crate) fn home_dir() -> Option<String> {
         .map(|h| h.to_string_lossy().into_owned())
         .filter(|h| !h.is_empty())
         .or_else(|| {
-            // The crate's safe effective-uid wrapper (gen3's getpwuid(getuid()); identical
-            // unless this process itself runs setuid).
             let uid = fleetd_infra::peer::effective_uid();
             fleetd_infra::account::home(fleetd_infra::account::Account::Uid(uid))
                 .ok()
@@ -57,8 +48,6 @@ pub(crate) fn home_dir() -> Option<String> {
         })
 }
 
-/// `<fleet home>` from a `<fleet home>/_global` state root (its parent), or the root itself
-/// when it does not end in `_global` — the `{fleet}` placeholder's read in gen3 `home.py`.
 pub(crate) fn fleet_home(state_root: &Path) -> PathBuf {
     if state_root.file_name().and_then(|n| n.to_str()) == Some("_global") {
         state_root.parent().unwrap_or(state_root).to_path_buf()

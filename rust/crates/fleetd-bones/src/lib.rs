@@ -1,8 +1,4 @@
-//! Duty 5: bones kernel + timers. PLAN.md names the duty and its line budget (checks/budgets.json); DECISIONS.md governs;
-//! docs/duty5-bones.md is this crate's map. The clock is event-driven (`clock`): a job runs only when an input it declared
-//! changed or a deadline it holds came due, so a fleet at rest costs no wakeup. Every scheduled job gen3 runs is a
-//! registration here (`registry`), each naming the duty that owns its body; obligations keep gen3's settle law
-//! (`kernel`); `fleet q` and `fleet jobs` read it all (`q`).
+//! Duty 5: bones kernel + timers.
 
 #![forbid(unsafe_code)]
 
@@ -11,7 +7,7 @@ pub mod bnw;
 pub mod clock;
 pub mod conflict;
 pub mod dead_trigger;
-pub mod cutover;
+pub mod rollout;
 pub mod desktop_wake;
 pub mod flips;
 pub mod heal;
@@ -71,16 +67,13 @@ pub struct Bones {
     shared: Arc<Shared>,
     kernel: Arc<Kernel>,
     regs: Vec<Registration>,
-    /// `fleet q loops` (Gen3 `fleetd/bones/loops.py`): the ratings the loop tails fold, read with the probes' clocks.
     loops: Loops,
-    /// `fleet q heal` (Gen3 `fleetd/bones/heal.py`): the projection the labels and inject tails fold; None while
-    /// self-healing is not mounted (`heal.enabled`).
     heal: Option<heal::Fold>,
     /// Duty 4's measured checkout, bound by the front once duty 4 composes (`bind_measured`): what self-healing reads.
     measured: Arc<Mutex<Option<land_passes::Measured>>>,
+    /// Duty 2's seat-scoped mood clause (`moodsub::mount`), bound via `bind_pulse_mood` for `fleet q pulse`.
+    pulse_mood: Arc<Mutex<Option<loops::SeatClause>>>,
     thread: Mutex<Option<std::thread::JoinHandle<()>>>,
-    /// Set once `stop` ends the clock: the kernel is closed and its goal pass starts no process (gen3 ff40bdc557a2,
-    /// fleetd/bones/goal.py `open_run`).
     closed: Arc<AtomicBool>,
 }
 
@@ -102,10 +95,6 @@ impl Bones {
         Bones::start_with(state_root, env, false)
     }
 
-    /// The kernel's shared half with NO clock (gen3 ff40bdc557a2 `compose(kernel=False)`): a composed test or tool
-    /// front mounts no kernel unless it asks, so its first pass never reads the tree it runs from and no bones-clock
-    /// or bones-look thread outlives the composition. Mounts are booked and answered at once; nothing runs. The served
-    /// front asks by name (`fleetd_front::duties_at_kernel_if(.., true)`), as does a test that reads the kernel.
     pub fn compose(state_root: &Path) -> Result<Bones, String> {
         Bones::compose_in(state_root, &|k: &str| std::env::var(k).ok())
     }
@@ -139,7 +128,7 @@ impl Bones {
                 JobBook {
                     duty: r.duty(),
                     kind: r.kind.clone(),
-                    doc: r.gen3_source.clone().unwrap_or_default(),
+                    doc: r.prior_source.clone().unwrap_or_default(),
                     mounted: own,
                     ledgered: true,
                     inputs: Vec::new(),
@@ -193,7 +182,6 @@ impl Bones {
         );
         let machine = loops::machine_user(env);
         let fab = fleetd_infra::fabhome::fab_home_in(env).map(|h| h.join("_global"));
-        // The loop ratings ride self-healing (gen3 live.py mounts loops under heal.enabled); the loop tails fold them.
         let fold = shared.settings.heal_enabled.then(tails::Fold::default);
         let healing = shared.settings.heal_enabled.then(heal::Fold::default);
         let loops = Loops::new(state_root.to_path_buf(), fab.clone(), reader_settings.clone(), fold.clone());
@@ -205,20 +193,16 @@ impl Bones {
             loops,
             heal: healing.clone(),
             measured: Arc::new(Mutex::new(None)),
+            pulse_mood: Arc::new(Mutex::new(None)),
             thread: Mutex::new(thread),
             closed: Arc::new(AtomicBool::new(false)),
         };
         tails::mount(&bones, fold.as_ref(), healing.as_ref(), fab.as_deref(), machine.as_deref(), &reader_settings)?;
-        // gen3 live.py mounts retro-complete on every resident with a global dir (fleetd/bones/retrocomplete.py); its
-        // ledger is written by the store's miss and owner-correction doors (fleetd-store store_miss_ledger.rs).
         work_passes::mount_retro(&bones)?;
-        // gen3 watched.py REVALIDATE_S: the clock re-stats its watched files for a move no inotify event says.
         bones.mount(clock::FILE_WATCH, clock::file_watch(bones.settings().secs("fleetd.watch_revalidate_s")))?;
         Ok(bones)
     }
 
-    /// Bind duty 4's measured checkout (fleetd-gates watch.rs `measured`), the one place duty 5's self-healing reads the
-    /// keeper's judge logs, the land ledger and the code that runs from (gen3 live.py `healing`).
     pub fn bind_measured(&self, measured: land_passes::Measured) {
         *hold(&self.measured) = Some(measured);
         if hold(&self.shared.book).jobs.get("timer:kernel:deferred:heal").is_some_and(|j| j.mounted) {
@@ -231,11 +215,6 @@ impl Bones {
         hold(&self.measured).clone()
     }
 
-    /// Record the bodies this front deliberately does not mount because they are gated on an installed release
-    /// (`phase::own_release_root()`, fleetd-front compose), so `fleet jobs` answers them with the gate they wait on
-    /// instead of a duty debt (task/13744). A front a test starts calls this once, at compose, with the ids its gated
-    /// mount blocks would have mounted; an installed release's front never does (it mounts them). An id the ledger does
-    /// not hold is ignored, so a rename in the front cannot fail a start.
     pub fn note_test_front_gated(&self, ids: &[&str]) {
         let mut book = hold(&self.shared.book);
         for id in ids {
@@ -250,22 +229,26 @@ impl Bones {
         Arc::clone(&self.measured)
     }
 
+    pub fn bind_pulse_mood(&self, clause: loops::SeatClause) {
+        *hold(&self.pulse_mood) = Some(clause);
+    }
+
+    /// Shared live cell for the pulse mood clause so `mount_pulse` sees bindings made before or after it.
+    pub(crate) fn pulse_mood_cell(&self) -> Arc<Mutex<Option<loops::SeatClause>>> {
+        Arc::clone(&self.pulse_mood)
+    }
+
     /// Mount a body on a ledger registration (its owner's call). A job the ledger does not hold, or one mounted already,
     /// is refused: one owner per job, and the clock and the ledger never disagree.
     pub fn mount(&self, id: &str, m: Mount) -> Result<(), String> {
         self.mounter().mount(id, m)
     }
 
-    /// A handle a job keeps to mount a ledger registration later (gen3 `Deferred`: a source that resolves what it reads,
-    /// a git call, on the kernel's first pass, never at compose). From the clock thread the mount is taken at the clock's
-    /// next turn.
     pub fn mounter(&self) -> Mounter {
         Mounter { shared: Arc::clone(&self.shared) }
     }
 
-    /// Mount a projection: a body `fleet q <name>` reads (`Body::query`). Its owner is the duty that folds it.
-    /// Mount `fleet q trace` (gen3 fleetd/trace.py:428 `mount`, run by fleetd/bones/live.py:829-833): a projection nothing
-    /// triggers, reading the resident's bound `sources` and this kernel's ring at each call.
+    /// Mount a projection: a body `fleet q <name>` reads (`Body::query`).
     pub fn mount_trace(&self, sources: trace::Sources) -> Result<(), String> {
         let body = trace::View::new(sources, Arc::clone(&self.shared));
         self.project("trace", 5, Mount { inputs: Vec::new(), due_in: None, at_start: false, doc: trace::DOC.into(), body: Box::new(body) })
@@ -294,8 +277,6 @@ impl Bones {
         self.shared.command(Command::Ask(id.to_string()))
     }
 
-    /// The server's own event (a task write, a chat post, a land, a seat's width read at its turn): into the ring, and
-    /// handed with its key and data to every job that declared `Input::Event(kind)`, which runs (gen3 kernel.py `emit`).
     pub fn post(&self, kind: &str, key: &str, data: Value) -> Result<(), String> {
         self.poster().post(kind, key, data)
     }
@@ -305,9 +286,6 @@ impl Bones {
         Poster { shared: Arc::clone(&self.shared) }
     }
 
-    /// An event on the kernel's ring as the kernel's own (gen3 `Kernel.emit` from off the pump, e.g. a source or a
-    /// test): it lands in `fleet q events` and every job that declared `Input::Event(<etype>)` runs. A body emitting
-    /// inside its run uses `Ctx::emit` instead.
     pub fn emit(&self, etype: &str, key: &str, data: Value) -> Result<(), String> {
         // The event goes to the jobs that declared its kind with its key and data (Command::Heard, the width lane's one
         // event path: Bones::post and ctx.emit), never as a bare kind.
@@ -349,11 +327,15 @@ impl Bones {
         &self.shared.settings
     }
 
-    /// Each job's CPU seconds and calls so far, off the clock's book (gen3 kernel `cost`), as `fleet q clock` names the
-    /// jobs: what the stack's hub look judges the clock's own cost from (`stack_pass::wake`).
-    pub fn job_costs(&self) -> impl Fn() -> BTreeMap<String, (f64, u64)> + Send + Sync + 'static {
+    pub fn job_costs(&self) -> impl Fn() -> stack_pass::hub::Totals + Send + Sync + 'static {
         let shared = Arc::clone(&self.shared);
-        move || hold(&shared.book).jobs.iter().map(|(id, j)| (id.clone(), (j.cost.cpu.as_secs_f64(), j.cost.calls))).collect()
+        move || {
+            hold(&shared.book)
+                .jobs
+                .iter()
+                .map(|(id, j)| (id.clone(), (j.cost.cpu.as_secs_f64(), j.cost.calls, j.cost.first.as_secs_f64())))
+                .collect()
+        }
     }
 
     /// Mounted periodic jobs' last completion, mount time, failure reason, and armed interval, off the clock's book:
@@ -399,6 +381,15 @@ impl Bones {
 
     pub fn held(&self, id: &str) -> Option<Held> {
         hold(&self.kernel.held).get(id).cloned()
+    }
+
+    /// Every retained obligation in the kernel (pruned to `bones.retain_days`), as `(id, Held)`.
+    pub fn held_obligations(&self) -> Vec<(String, Held)> {
+        self.kernel.prune(self.shared.settings.retain);
+        hold(&self.kernel.held)
+            .iter()
+            .map(|(id, h)| (id.clone(), h.clone()))
+            .collect()
     }
 
     pub fn stat(&self) -> Stat {
@@ -584,7 +575,6 @@ impl Opener {
         hold(&self.kernel.held).get(id).cloned()
     }
 
-    /// Move an open obligation to a new owner (gen3 `ob.owner = seat`: a new lead takes the open ones).
     pub fn reown(&self, id: &str, owner: &str) {
         if let Some(h) = hold(&self.kernel.held).get_mut(id) {
             h.owner = owner.to_string();
@@ -627,12 +617,12 @@ fn mount_body(
     }
     hold(&shared.bodies).insert(id.to_string(), Arc::new(Mutex::new(m.body)));
     if shared.muted {
-        // No clock takes the mount's inputs (clock::compose, gen3 ff40bdc557a2): the job's declared inputs are booked
-        // so `fleet q jobs`/`sources` read them, and nothing is subscribed, armed or run.
         let ids: Vec<String> = m.inputs.iter().map(|i| i.id()).collect();
         let mut book = hold(&shared.book);
         if let Some(job) = book.jobs.get_mut(id) {
             job.inputs = ids;
+            job.period = m.due_in;
+            job.due = m.due_in.and_then(|d| clock::now_system_time().checked_add(d));
         }
         for input in &m.inputs {
             book.inputs.entry(input.id()).or_default().jobs.push(id.to_string());
@@ -712,7 +702,6 @@ impl Duty for Bones {
         }
     }
 
-    /// `q` and `jobs` read; `heal judge` writes to `loop-outcomes.jsonl` (gen3 `ops.WRITES`).
     fn writes(&self, op: &str) -> Option<Writes> {
         (op == WORDS_OP).then_some(words_write as Writes)
     }
@@ -732,7 +721,6 @@ impl Duty for Bones {
     }
 }
 
-/// `cli.run` write classifier for duty 5: only `fleet heal judge` writes (gen3 `ops.WRITES`).
 fn words_write(request: &Map<String, Value>) -> bool {
     fleetd_infra::duty::words(request).is_some_and(|w| {
         w.len() >= 2 && w[0] == "heal" && w[1] == "judge" && !fleetd_infra::argv::asks_help(&w)

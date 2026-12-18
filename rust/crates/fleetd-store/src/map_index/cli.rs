@@ -1,10 +1,3 @@
-//! `cli.run` for `fleet map`, served by the resident in-memory word index (`super::MapIndex`) —
-//! gen4 `cli_map.rs` ported into duty 11's fleetd-store. Gen4 deferred index reads to a Python front
-//! beside it (`op_not_native`); gen5 has no Python front, so every form — `<query...>`, `--source`,
-//! `--budget`, `--project`, `--region`, `--json`, `--trailhead`, `--regions` — answers natively.
-//! The one argv-law divergence, named: a non-ASCII `--budget` value was `op_not_native` on gen4
-//! (the Python `int()` read it); here it is the same refusal every other non-digit value gets,
-//! `fleet map: --budget takes a line count`.
 
 use std::sync::Arc;
 
@@ -205,8 +198,6 @@ mod tests {
             handle(&index, &words(&["--budget", ""]), "").notes,
             vec!["fleet map: --budget takes a line count".to_string()]
         );
-        // gen4 deferred a non-ASCII --budget to the Python front (`op_not_native`); gen5 has no
-        // Python front, so it takes the same refusal every other non-digit value gets.
         assert_eq!(
             handle(&index, &words(&["--budget", "\u{b2}"]), "").notes,
             vec!["fleet map: --budget takes a line count".to_string()]

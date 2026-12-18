@@ -1,5 +1,3 @@
-//! `fleet burn`'s other lines (gen3 fleetd/burnverbs.py `reset_lines`, `freeze_lines`,
-//! `codex_burn_line`, `claude_lines`, `roster_lines`; burnread.py `render_why`).
 
 use super::*;
 

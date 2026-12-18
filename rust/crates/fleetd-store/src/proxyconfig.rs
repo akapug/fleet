@@ -1,7 +1,3 @@
-//! Gen3 `fleetd/seats/proxyconfig.py` (`815accfa92b0`) and its Rust twins (`seat_recipe.rs`,
-//! `cli_seat_add.rs`): render a `claude-proxy` seat's `<seat_dir>/config.yaml` from the fleet
-//! settings catalog (`SettingsEngine` over `SHIPPED_FLEET_JSON`), the seat record, its bearer
-//! `token` file, and any carried keys in the existing `config.yaml`.
 
 use crate::settings::catalog;
 use crate::settings_catalog::SettingsCatalog;
@@ -22,13 +18,9 @@ const RETRY_KEYS: &[&str] = &[
     "request-retry", "max-retry-interval", "disable-cooling", "per-minute-rate-limit-max-absorbs",
 ];
 const OAUTH_KEYS: &[&str] = &["auth-dir", "oauth-model-alias", "claude-code"];
-/// The top-level blocks that each name an upstream (gen3 `CREDENTIAL_BLOCKS` plus the OAuth channel map); a
-/// rendered config holds at least one or is refused.
 const UPSTREAM_KEYS: &[&str] = &[
     "openai-compatibility", "claude-api-key", "codex-api-key", "gemini-api-key", "vertex-api-key", "oauth-model-alias",
 ];
-/// Gen3 `ANTHROPIC_SURFACE` (`fleetd/seats/proxyconfig.py`): a provider card declaring this surface is an
-/// Anthropic-messages upstream (`claude-api-key`), never an `openai-compatibility` one.
 const ANTHROPIC_SURFACE: &str = "anthropic-messages";
 
 type YamlMap = Vec<(String, YamlVal)>;
@@ -100,9 +92,6 @@ pub fn ensure(record: &Map<String, Value>, global_dir: &Path) -> Result<PathBuf,
 
 const IDENTITY_CONFIG_MAX_BYTES: u64 = 256 * 1024;
 
-/// Gen3 `_config_upstream`: the unique upstream of a trusted seat record's own proxy, never a
-/// Claude-facing alias. This reads only a bounded regular `config.yaml` beneath the held directory;
-/// callers choose the trusted record and decide when to use this pair over other evidence.
 pub fn owned_upstream_identity(record: &Value) -> Option<(String, String)> {
     if record.get("harness")?.as_str()? != "claude-proxy"
         || fleetd_infra::json::truthy_opt(record.get("proxy_dir"))
@@ -126,8 +115,6 @@ pub fn owned_upstream_identity(record: &Value) -> Option<(String, String)> {
     upstream_identity(&config, record.get("provider").and_then(Value::as_str))
 }
 
-/// Gen3 `_upstream_pairs`: the OpenAI entry or OAuth channel names its provider; a Claude API
-/// entry names only its models and needs a provider from the record. No other fields are consulted.
 fn upstream_identity(config: &YamlMap, recorded_provider: Option<&str>) -> Option<(String, String)> {
     let mut pair = None;
     let mut add = |provider: Option<&str>, rows: Option<&YamlVal>| {
@@ -175,7 +162,6 @@ fn identity_rows(value: Option<&YamlVal>) -> Option<&[YamlVal]> {
     }
 }
 
-/// The Gen3 `patterns.MODEL` grammar, also used by commit provenance.
 fn upstream_model_shape(model: &str) -> bool {
     let core = model.strip_suffix("[1m]").unwrap_or(model);
     core.len() <= 100
@@ -305,8 +291,6 @@ fn compose(
     }
     let named = families(record, read_spawn);
     let out = render(record, global_dir, token, &existing, &settings, &named)?;
-    // Gen3 `render`'s KIND_CARRIED refusal, at the one write door: a proxy config naming no upstream serves
-    // nothing but "unknown provider" refusals, so it is never written.
     let has_rows = |value: &YamlVal| {
         matches!(value, YamlVal::Seq(rows) if rows.iter().any(|row| matches!(row, YamlVal::Map(fields) if !fields.is_empty())))
     };
@@ -352,8 +336,6 @@ fn render_into(record: &Map<String, Value>, global_dir: &Path) -> Result<PathBuf
     Ok(path)
 }
 
-/// The proxy kind the render takes (gen3 `_kind`): an OAuth family, a carried `claude-api-key` block, or an
-/// openai-compatibility provider card (a base url and no Anthropic surface). The seed and the render read this one answer.
 fn is_openai_kind(record: &Map<String, Value>, global_dir: &Path, existing: &[(String, YamlVal)], s: &Settings<'_>) -> Result<bool, String> {
     let family = record.get("family").and_then(Value::as_str).map(str::trim).unwrap_or("");
     let oauth = oauth_match(&s.words("proxy.config_oauth")?, family);
@@ -472,12 +454,7 @@ fn oauth_match(words: &[String], family: &str) -> Option<OAuthSpec> {
     })
 }
 
-/// The model an OAuth seat's alias rows route to: the seat's own switch, when `fleet seat model` recorded one
-/// (`model_source` "launch": its `upstream_model`, else its `model`), else the family word's model. The record's switch is
-/// what its start launches with (`--model`), so the rows the Claude-named requests take name the same model. Gen3 rendered
-/// the family word alone (proxyconfig.py `render` over `_oauth`), so a switched seat relaunched on its own model while its
-/// rows kept the family's: fleet-codex's ten rows named gpt-6.2-sol after it switched to gpt-6.3-astra (12-13, edited by
-/// hand). Divergence `proxy-oauth-rows-follow-the-seats-switch`.
+/// The model an OAuth seat's alias rows route to: the seat's own switch, when `fleet seat model` recorded one (`model_source` "launch": its `upstream_model`, else its `model`), else the family word's model.
 fn oauth_row_model<'a>(record: &'a Map<String, Value>, oa: &'a OAuthSpec) -> &'a str {
     let own = |key: &str| record.get(key).and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty());
     if own("model_source") != Some("launch") {
@@ -486,9 +463,6 @@ fn oauth_row_model<'a>(record: &'a Map<String, Value>, oa: &'a OAuthSpec) -> &'a
     own("upstream_model").or_else(|| own("model")).filter(|m| upstream_model_shape(m)).unwrap_or(&oa.model)
 }
 
-/// The names a per-family setting word may match, most specific first (gen3 `families`): the start's
-/// `FLEET_MODEL_FAMILY` (the family the seat env overlay keys on), the record's `family`, and the old
-/// record's (`spawn.json`) own `family`, deduplicated in order.
 fn families(record: &Map<String, Value>, read_spawn: impl FnOnce() -> io::Result<Vec<u8>>) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     let mut push = |v: Option<&str>| {
@@ -512,10 +486,6 @@ fn families(record: &Map<String, Value>, read_spawn: impl FnOnce() -> io::Result
     out
 }
 
-/// The three scalars of `providers/<name>/config.json` the openai-compatibility render reads (gen3 `_card`):
-/// the base url (`base_url`, else the recorded `observed_proxy_base_url`), the `preferred_surface`, and the
-/// per-conversation placement header (`cache.session_header`, else `session_header`). An absent, unreadable
-/// or non-object card answers all-None; a name that could escape the providers dir answers all-None.
 struct ProviderCard {
     base: Option<String>,
     surface: Option<String>,
@@ -546,8 +516,6 @@ fn provider_card(global_dir: &Path, name: &str) -> ProviderCard {
     }
 }
 
-/// `fnmatch.fnmatchcase(name, pattern)` — `*`, `?`, `[seq]`, `[!seq]` (case-sensitive) (gen3
-/// `fleetd/seats/namedmodel.py`, carried by `fleetd-seats` `recipe::fnmatch_case` for `c8a7a4f038f5`).
 fn fnmatch_case(name: &str, pattern: &str) -> bool {
     fn go(name: &[char], pat: &[char]) -> bool {
         if pat.is_empty() {
@@ -607,10 +575,6 @@ fn match_class(c: char, pat: &[char]) -> (bool, Option<&[char]>) {
     (false, None)
 }
 
-/// Extra-model `(name, alias)` rows for `named` families whose glob matches via [`fnmatch_case`]
-/// (gen3 `extra_model_rows`, hotfix `dd9472881eb2` + `c8a7a4f038f5`): one proxy serving several upstream
-/// ids of ONE provider account. An id `taken` already routes (the seat's own model, upstream and
-/// aliases) is not repeated, and an id named twice is one row.
 fn extra_model_rows(words: &[String], named: &[String], taken: &[String]) -> Vec<(String, String)> {
     let mut seen: std::collections::BTreeSet<String> = taken.iter().cloned().collect();
     let mut rows = Vec::new();
@@ -638,8 +602,6 @@ fn model_row(name: &str, alias: &str) -> YamlVal {
     ])
 }
 
-/// Whether a carried `openai-compatibility` entry is this seat's own: its `name` is absent, null, or the
-/// record's provider (gen3 `_openai_entries`: `entry.get("name") in (None, provider)`).
 fn entry_is_mine(entry: &YamlVal, provider: &str) -> bool {
     let YamlVal::Map(m) = entry else {
         return false;
@@ -651,11 +613,6 @@ fn entry_is_mine(entry: &YamlVal, provider: &str) -> bool {
     }
 }
 
-/// The `openai-compatibility` list for a provider card that names a base url and is not an
-/// Anthropic-messages one (gen3 `_openai_entries`, hotfix `dd9472881eb2`): the card's base url and
-/// session header, the record's `upstream_model`/`model`, the alias setting and `proxy.config_extra_models`
-/// rows, and the keys the file carries. A carried entry under another name is kept as it stands, in its
-/// place. The key is never invented: a render that finds none refuses naming the door a provider key uses.
 fn openai_entries(
     record: &Map<String, Value>,
     provider: &str,
@@ -787,9 +744,6 @@ fn render(
     let oauth_words = s.words("proxy.config_oauth")?;
     let oauth = oauth_match(&oauth_words, family);
 
-    // Gen3 `_kind`'s openai-compatibility arm (hotfix `dd9472881eb2`): not an OAuth family, no carried
-    // `claude-api-key` block (that kind keeps its carry until its own port lands), a provider card that
-    // names a base url and no Anthropic surface. `claude-api-key` itself is still carried, never rendered.
     let provider = record
         .get("provider")
         .and_then(Value::as_str)
@@ -823,7 +777,6 @@ fn render(
         kv("usage-statistics-enabled", YamlVal::Bool(s.bool("proxy.config_usage_statistics")?)),
         kv("redis-usage-queue-retention-seconds", YamlVal::Int(s.int("proxy.config_usage_retention_s")?)),
         kv("remote-management", YamlVal::Map(vec![
-            // Gen3 `openai_surface`: an openai-compatibility seat's management door is local-only.
             kv("allow-remote", YamlVal::Bool(s.bool("proxy.config_remote_allow")? && !is_openai)),
             kv("secret-key", YamlVal::Str(carried_secret)),
             kv("disable-control-panel", YamlVal::Bool(s.bool("proxy.config_control_panel_disabled")?)),
@@ -884,18 +837,11 @@ fn render(
         let val = if idle > 0 { format!("{idle}s") } else { "0".to_owned() };
         set_nested(&mut out, "devin", "stream-idle-timeout", YamlVal::Str(val));
     }
-    // Gen3 815accfa92b0 (`fleetd/seats/proxyconfig.py` `_codex_upstream`): a codex upstream
-    // (`oauth-model-alias` naming `codex` OR a carried `codex-api-key` block) renders
-    // `codex.stream-bootstrap-buffering` from `proxy.config_codex_stream_bootstrap_buffering`,
-    // keeping every other carried key of its `codex` block. Non-codex seats get no `codex` block.
     if has_alias(&out, "codex") || map_get(&out, "codex-api-key").is_some() {
         let buffering = s.bool("proxy.config_codex_stream_bootstrap_buffering")?;
         set_nested(&mut out, "codex", "stream-bootstrap-buffering", YamlVal::Bool(buffering));
     }
 
-    // gen3 `render` (proxyconfig.py:659-666): the retry knobs render only for a family
-    // `proxy.retry_families` names. They are owned keys, so another family's config carries none of
-    // them, a value its old file held included; `none` is the words settings' empty sentinel.
     let retry_families: Vec<String> = s
         .words("proxy.retry_families")?
         .into_iter()
@@ -915,15 +861,7 @@ fn render(
     Ok(out)
 }
 
-/// The `routing` keys this renderer owns for a pooled family (gen3 `_session_affinity`, fleetd/seats/proxyconfig.py:671,
-/// a5affa86ba and 9549a44fbf, plus the 12-12 pool keys). A family `proxy.session_affinity_families` names renders:
-/// - `session-affinity: true`: each conversation stays on one credential and its prompt cache;
-/// - `session-affinity-rebind-on` from `proxy.session_affinity_rebind_on`;
-/// - `session-affinity-subagents` from `proxy.session_affinity_subagents`: false, so a seat's subagents are not all
-///   bound to the main session's credential (12-12: every subagent of fleet-codex inherited one account);
-/// - `strategy` from `proxy.routing_strategy`, and `plan-weights` from `proxy.routing_plan_weights` and `weighting`
-///   from `proxy.routing_weighting` when that strategy is `quota-weighted` (a proxy that does not know it reads
-///   round-robin and ignores the weights).
+/// The `routing` keys this renderer owns for a pooled family.
 ///
 /// Any other family has the affinity keys, `plan-weights` and `weighting` taken out of a carried `routing`, and its `strategy` too
 /// when it is the renderer's `quota-weighted`, so emptying the family list rolls all of it back at the next render.
@@ -995,11 +933,6 @@ fn parse_yaml(text: &str) -> Result<YamlMap, String> {
     parse_yaml_with(text, false)
 }
 
-// One reader for the renderer and provenance. Both admit a block sequence at its key's indent (PyYAML's
-// `safe_dump` style, which gen3 writers left on disk) and both refuse a root mapping that stops before the
-// last line: a partial read once rendered a seat's config.yaml from its first three keys and dropped its
-// upstream (12-10 22:07Z, two opencode-go seats). Strict mode adds only provenance's
-// syntax, comment and bound checks.
 fn parse_yaml_with(text: &str, strict: bool) -> Result<YamlMap, String> {
     let mut lines = Vec::new();
     for (index, raw) in text.lines().enumerate() {

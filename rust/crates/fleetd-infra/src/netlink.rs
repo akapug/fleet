@@ -2,17 +2,34 @@
 //! its address dump) and the process events connector (`NETLINK_CONNECTOR`, proc_events.rs). The caller owns the
 //! protocol (message layout, groups, what a dump means); this file only opens, binds, sends and receives. Wait for a
 //! datagram with `wait::readable` before `recv`, which blocks; the `nowait` receives never do.
+//!
+//! Netlink is Linux's: `AF_NETLINK`, `sockaddr_nl` and its protocols exist nowhere else. Off Linux every call says
+//! `Unsupported` by name (`io::ErrorKind::Unsupported`, the answer the rest of this crate gives for an interface the
+//! kernel does not carry); nothing opens, and no Darwin mechanism is invented for it.
 
 use std::io;
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::os::fd::RawFd;
+
+#[cfg(target_os = "linux")]
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 
 /// Whether a receive failed because the kernel dropped notifications the socket's queue could not hold (ENOBUFS): the
-/// subscription is alive, and what it missed must be read again from a dump.
+/// subscription is alive, and what it missed must be read again from a dump. Off Linux no receive ever fails this way.
 pub fn is_overrun(e: &io::Error) -> bool {
-    e.raw_os_error() == Some(libc::ENOBUFS)
+    #[cfg(target_os = "linux")]
+    {
+        e.raw_os_error() == Some(libc::ENOBUFS)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = e;
+        false
+    }
 }
 
 /// One AF_NETLINK socket of one protocol.
+#[cfg(target_os = "linux")]
+#[derive(Debug)]
 pub struct NetlinkSocket {
     fd: OwnedFd,
 }
@@ -20,6 +37,7 @@ pub struct NetlinkSocket {
 /// The rtnetlink socket this file began with (proxyaddr.rs).
 pub type RouteSocket = NetlinkSocket;
 
+#[cfg(target_os = "linux")]
 impl NetlinkSocket {
     /// An rtnetlink (`NETLINK_ROUTE`) socket bound to the multicast `groups` (RTMGRP_* bits; 0 for a socket that only
     /// asks for a dump). Err where this process may not have one; nothing is held then.
@@ -111,9 +129,38 @@ impl NetlinkSocket {
         self.recv_flags(buf, 0)
     }
 
+    /// Set `SO_RCVTIMEO` on this socket so a blocking receive times out rather than hanging forever.
+    pub(crate) fn set_rcvtimeo(&self, timeout: libc::timeval) -> io::Result<()> {
+        // SAFETY: SO_RCVTIMEO takes a live timeval of the exact size passed, on our own descriptor.
+        #[allow(unsafe_code)]
+        let rc = unsafe {
+            libc::setsockopt(
+                self.fd.as_raw_fd(),
+                libc::SOL_SOCKET,
+                libc::SO_RCVTIMEO,
+                (&timeout as *const libc::timeval).cast(),
+                std::mem::size_of::<libc::timeval>() as libc::socklen_t,
+            )
+        };
+        if rc < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
+
+    /// Read one datagram, blocking up to any configured receive timeout. Ignore unverified senders;
+    /// report a truncated kernel datagram as InvalidData. The sender port comes from `recvmsg`.
+    pub(crate) fn recv_kernel(&self, buf: &mut [u8]) -> io::Result<Option<usize>> {
+        self.recv_kernel_flags(buf, 0)
+    }
+
     /// Read one queued datagram for the connector. Ignore unverified senders; report a truncated kernel datagram as
     /// InvalidData. The sender port comes from the socket address returned by `recvmsg`, not the message header.
     pub(crate) fn recv_kernel_nowait(&self, buf: &mut [u8]) -> io::Result<Option<usize>> {
+        self.recv_kernel_flags(buf, libc::MSG_DONTWAIT)
+    }
+
+    fn recv_kernel_flags(&self, buf: &mut [u8], flags: libc::c_int) -> io::Result<Option<usize>> {
         loop {
             // SAFETY: sockaddr_nl has only integer fields; msghdr has integers and raw pointers, so zero is valid.
             #[allow(unsafe_code)]
@@ -125,7 +172,7 @@ impl NetlinkSocket {
             msg.msg_iovlen = 1;
             // SAFETY: msg refers to one live writable iovec and a live address, each with its actual length.
             #[allow(unsafe_code)]
-            let n = unsafe { libc::recvmsg(self.fd.as_raw_fd(), &mut msg, libc::MSG_DONTWAIT) };
+            let n = unsafe { libc::recvmsg(self.fd.as_raw_fd(), &mut msg, flags) };
             if n >= 0 {
                 return kernel_datagram_len(
                     n as usize,
@@ -159,14 +206,70 @@ impl NetlinkSocket {
     }
 }
 
+/// The descriptor a caller polls or closes belongs to the socket that opened it; there is none off Linux.
+#[cfg(target_os = "linux")]
 impl AsRawFd for NetlinkSocket {
     fn as_raw_fd(&self) -> RawFd {
         self.fd.as_raw_fd()
     }
 }
 
+/// The answer a netlink call gives where there is no netlink: the mechanism the kernel does not carry, said by name
+/// rather than guessed at (the same shape as `wait`, `managed_process` and `proc`'s Unsupported answers).
+#[cfg(not(target_os = "linux"))]
+fn unsupported() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::Unsupported,
+        "netlink is Linux's (AF_NETLINK, sockaddr_nl); this host has no netlink socket",
+    )
+}
+
+#[cfg(target_os = "linux")]
 const SOCKADDR_NL_LEN: libc::socklen_t = std::mem::size_of::<libc::sockaddr_nl>() as libc::socklen_t;
 
+/// A netlink socket off Linux: never opened, and every method says why. It holds nothing, so nothing leaks and no
+/// caller has to choose between this type and another.
+#[cfg(not(target_os = "linux"))]
+#[derive(Debug)]
+pub struct NetlinkSocket;
+
+#[cfg(not(target_os = "linux"))]
+impl NetlinkSocket {
+    pub fn open(_groups: u32) -> io::Result<NetlinkSocket> {
+        Err(unsupported())
+    }
+
+    pub fn bound(_protocol: libc::c_int, _groups: u32) -> io::Result<NetlinkSocket> {
+        Err(unsupported())
+    }
+
+    pub fn port(&self) -> io::Result<u32> {
+        Err(unsupported())
+    }
+
+    pub fn set_rcvbuf(&self, _bytes: usize) -> io::Result<()> {
+        Err(unsupported())
+    }
+
+    pub fn send(&self, _data: &[u8]) -> io::Result<usize> {
+        Err(unsupported())
+    }
+
+    pub fn recv(&self, _buf: &mut [u8]) -> io::Result<usize> {
+        Err(unsupported())
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+impl std::os::fd::AsRawFd for NetlinkSocket {
+    /// A caller polls or closes the descriptor a socket opened; there is none here, and no caller reaches it
+    /// (every method above answers `Unsupported` first).
+    fn as_raw_fd(&self) -> RawFd {
+        unreachable!("a netlink socket never opens off Linux, so it has no descriptor")
+    }
+}
+
+#[cfg(target_os = "linux")]
 fn kernel_datagram_len(
     n: usize,
     capacity: usize,
@@ -184,7 +287,27 @@ fn kernel_datagram_len(
     Ok(Some(n))
 }
 
-#[cfg(test)]
+/// Off Linux the answers are the crate's own Unsupported, by name, and the overrun test is false rather than a
+/// wrong errno.
+#[cfg(all(test, not(target_os = "linux")))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_netlink_call_names_the_missing_mechanism() {
+        let kind = io::ErrorKind::Unsupported;
+        assert_eq!(NetlinkSocket::open(0).unwrap_err().kind(), kind);
+        assert_eq!(NetlinkSocket::bound(0, 0).unwrap_err().kind(), kind);
+        let sock = NetlinkSocket;
+        assert_eq!(sock.port().unwrap_err().kind(), kind);
+        assert_eq!(sock.set_rcvbuf(1 << 16).unwrap_err().kind(), kind);
+        assert_eq!(sock.send(b"x").unwrap_err().kind(), kind);
+        assert_eq!(sock.recv(&mut [0u8; 8]).unwrap_err().kind(), kind);
+        assert!(!is_overrun(&unsupported()));
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
 mod tests {
     use super::*;
 

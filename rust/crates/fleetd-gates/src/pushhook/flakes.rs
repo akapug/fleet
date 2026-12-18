@@ -1,6 +1,3 @@
-//! Known-flake confirmation for the push-tests rung (gen3 `d8578b2e668c`:
-//! `land/pushhook/alonerun.py` `flake_module`/`_kind`/`infer`/`caused_main`,
-//! `land/pushhook/pushtests.py` `judge`/`confirm_quiet`/`FAB_PUSH_KNOWN_FLAKES`).
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -66,8 +63,6 @@ pub struct Verdict {
     pub unread: BTreeSet<String>,
     pub keeper_flaky: BTreeMap<String, String>,
     pub pending_flakes: BTreeMap<String, BTreeMap<String, bool>>,
-    /// Tests `judge` marked CAUSED from an `inferred` answer (never run alone): they keep their word and
-    /// are never sent to quiet confirmation (gen3 1317d19c60c7 `verdict["inferred"]`).
     pub inferred: BTreeSet<String>,
 }
 
@@ -83,7 +78,6 @@ fn matches_any(name: &str, target: &str) -> bool {
         || target.starts_with(&format!("{name}."))
 }
 
-/// gen3 `alonerun.py` `flake_module`: containing or contained name means this module answers its own reds.
 pub fn flake_module(module: &str, known_flakes: &[String]) -> bool {
     known_flakes.iter().any(|name| matches_any(module, name))
 }
@@ -114,8 +108,6 @@ fn named_green(receipt: Option<&AloneReceipt>, test: &str) -> bool {
     named_outcome(Some(r), test, &GREEN_OUTCOMES) && !reds_of(r).contains_key(test)
 }
 
-/// gen3 `alonerun.py` `_kind`: returns `("other", [])` if any new red matches `known_flakes`,
-/// preventing a known flake's first pair from stopping the worker or inferring another red.
 pub fn alone_kind(
     tip: &AloneReceipt,
     base: &AloneReceipt,
@@ -150,7 +142,6 @@ pub fn alone_kind(
     ("inherited", Vec::new())
 }
 
-/// gen3 `alonerun.py` `infer`: infer CAUSED from answered reds while excluding any known flake.
 pub fn infer(
     answered: &BTreeMap<String, (AloneReceipt, AloneReceipt, Vec<String>)>,
     first: &[String],
@@ -217,7 +208,6 @@ pub fn infer(
     None
 }
 
-/// gen3 `alonerun.py` `caused_main`: answered modules that trigger early stop (known flakes excluded).
 pub fn caused_stop(
     answered: &BTreeMap<String, (AloneReceipt, AloneReceipt, Vec<String>)>,
     stop: usize,
@@ -247,8 +237,6 @@ fn mark_pending(out: &mut Verdict, module: &str, test: &str, first_pair: bool) {
         .insert(module.to_owned(), FLAKE_CONFIRM_NEEDED.to_owned());
 }
 
-/// gen3 `pushtests.py` `judge`: a known flaky red from one tip/base pair is kept in `pending_flakes`
-/// and `unanswered`, never `caused`, never cleared, and never taking the keeper shortcut.
 pub fn judge(
     rows: &BTreeMap<String, Vec<String>>,
     answers: &BTreeMap<String, ModuleAnswer>,
@@ -368,9 +356,6 @@ pub fn judge(
     out
 }
 
-/// gen3 `pushtests.py` `confirm_quiet`: ask each caused or pending-flake module alone on a quiet node
-/// (`--quiet-node`). An exact named tip pass clears a pending flake; a second validated tip-red/base-green
-/// pair (when the first pair was also validated) makes it CAUSED; anything else stays unanswered.
 pub fn confirm_quiet<F>(
     rows: &BTreeMap<String, Vec<String>>,
     answers: &mut BTreeMap<String, ModuleAnswer>,
@@ -382,11 +367,6 @@ where
     F: FnMut(&[String], &[String]) -> BTreeMap<String, (Option<AloneReceipt>, Option<AloneReceipt>)>,
 {
     let mut confirm_set: BTreeSet<String> = verdict.pending_flakes.keys().cloned().collect();
-    // Every module holding a CAUSED red, not only one whose red showed in the module job's own run: an alone
-    // answer reports each test it saw fail, so a test green in the module job and red only in the loaded
-    // in-job answer was CAUSED with no quiet confirmation at all (gen3 1317d19c60c7, 12-05 three lands:
-    // tests.parity.test_rust_workspace's fleetd_core lib, native_endpoint and chat_wait_native targets).
-    // An inferred CAUSED red (never answered, `infer`) keeps its word and is not confirmed.
     let caused: Vec<&String> = verdict
         .caused
         .keys()

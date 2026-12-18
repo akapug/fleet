@@ -1,18 +1,9 @@
-//! `fab work stash` (gen3 fleetd/workreadops.py routes `work.stash` to fabd/workverb.py `LeaseVerbs.stash`): a lane's
-//! work set aside under the lane's OWN ref (`refs/lanes/<lane>/stash/<stamp>`), never the shared `refs/stash`, and
-//! addressed by MESSAGE, never by position.
-//!
 //! The lane-private half is whole here. `push` captures the room's tracked edits AND untracked files by staging them in
 //! a throwaway `GIT_INDEX_FILE`, so the live index is never touched (`git stash create` then `update-ref`); it then
 //! `reset`/`checkout`/`clean`s the room back to HEAD. `list`/`show`/`apply`/`pop`/`drop` read the lane's refs back and
 //! act on the one stash whose message contains the needle; a `stash@{N}` position is refused by name (the stack moves
 //! under a drop). A lane room (`<root>-wt/<lane>` or a seat's `<root>-wt/seats/<lane>`) is the only venue: the shared
 //! checkout is refused, because this path exists to keep work OFF the shared stack.
-//!
-//! Like gen3, a foreign holder's lane needs `--force --reason TEXT`: the stash writes inside their worktree, so it is
-//! the holder's to run. The shared-stack half (`git stash push|list|apply|pop|drop|show` on `refs/stash`) is also
-//! served — gen3 falls back to it whenever `--lane` is absent and the sub is not `push`, so a reader in a shared
-//! checkout still gets an answer. Settings are the lease verb's (`work.lease_git_timeout_s`).
 
 use crate::custody::Book;
 use crate::git::{Git, How};
@@ -24,7 +15,6 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 const USAGE: &str = "usage: fab work stash push <msg> | stash list|apply|pop|drop|show <msg> [--lane] [--force --reason TEXT] [--repo PATH]";
 
-/// The stash verb's flags and whether each takes a value (gen3 FLAGS["stash"]).
 const STASH_FLAGS: [(&str, bool); 4] = [
     ("--lane", false),
     ("--force", false),
@@ -32,7 +22,6 @@ const STASH_FLAGS: [(&str, bool); 4] = [
     ("--repo", true),
 ];
 
-/// `refs/lanes/<lane>/stash/<name>` (gen3 `_LANE_STASH`), the lane-private stack beside the shared `refs/stash`.
 fn lane_stash_ref(lane: &str, name: &str) -> String {
     format!("refs/lanes/{lane}/stash/{name}")
 }
@@ -80,8 +69,6 @@ pub fn stash(
     Ok(say)
 }
 
-/// gen3 parse_lease_args for `stash`: flags by exact token, each once, a valued one with its value; `--` ends the
-/// options (a stash message may start with a dash after it).
 fn parse(args: &[String]) -> Result<(Opts, Vec<String>), Stop> {
     let (mut opts, mut pos) = (Opts::new(), Vec::new());
     let mut words = args.iter();
@@ -133,8 +120,6 @@ fn parse(args: &[String]) -> Result<(Opts, Vec<String>), Stop> {
     Ok((opts, pos))
 }
 
-/// The shared checkout the cwd or --repo is in (gen3 find_root: the checkout `checkout_root` finds, resolved through
-/// its realpath so a symlinked lane compares equal to the room `git rev-parse --show-toplevel` names).
 fn root_of(opts: &Opts, cwd: &str) -> Result<PathBuf, Stop> {
     let start = Path::new(cwd).join(opts.get("--repo").map_or(cwd, String::as_str));
     let root = crate::work::checkout_root(&start).ok_or_else(|| {
@@ -146,8 +131,6 @@ fn root_of(opts: &Opts, cwd: &str) -> Result<PathBuf, Stop> {
     Ok(std::fs::canonicalize(&root).unwrap_or(root))
 }
 
-/// gen3 LeaseVerbs.lane_here: the lane whose room is `where`'s toplevel, i.e. `<root>-wt/<lane>` (or a seat's
-/// `<root>-wt/seats/<lane>`), or None. A room is its toplevel, never a nested path inside one.
 fn lane_here(git: &Git, root: &Path, where_: Option<&Path>) -> Option<String> {
     let dir = where_.unwrap_or_else(|| Path::new("."));
     let top = git.run(dir, &["rev-parse", "--show-toplevel"]);
@@ -169,7 +152,6 @@ fn lane_here(git: &Git, root: &Path, where_: Option<&Path>) -> Option<String> {
 
 fn run(settings: &Settings, args: &[String], cwd: &str, caller: &Caller) -> Result<Vec<String>, Stop> {
     let (opts, pos) = parse(args)?;
-    // gen3 need_actor: a stash tells the holder apart from the caller. No proved seat -> refused before anything moves.
     if actor(caller).is_empty() {
         return refused(
             "fab work stash: no proved acting seat (the seat key named none), so no stash can be yours; nothing changed",
@@ -274,7 +256,6 @@ fn run(settings: &Settings, args: &[String], cwd: &str, caller: &Caller) -> Resu
         lines.append(&mut acted);
         return Ok(lines);
     }
-    // The shared stack: gen3's fallback when `--lane` is absent and the sub is not `push`.
     let rows = shared_entries(&git, &venue)?;
     if sub == "list" {
         if rows.is_none() {
@@ -316,8 +297,7 @@ fn run(settings: &Settings, args: &[String], cwd: &str, caller: &Caller) -> Resu
     Ok(lines)
 }
 
-/// The acting seat: the name the front proved the key under. A stash of a foreign-held room needs it to tell the
-/// holder apart, so a call with no proved name is refused (gen3 need_actor guards the foreign-write arm).
+/// The acting seat: the name the front proved the key under.
 fn actor(caller: &Caller) -> String {
     caller.name.unwrap_or_default().to_owned()
 }
@@ -342,7 +322,6 @@ fn holder_of(settings: &Settings, root: &Path, lane: &str) -> Result<Option<Stri
         .map(str::to_owned))
 }
 
-/// gen3 shared_entries: `git stash list --format=%gd\t%gs`, as (revision, message) rows; None when git cannot list.
 fn shared_entries(git: &Git, venue: &Path) -> Result<Option<Vec<(String, String)>>, Stop> {
     let ran = git.run(venue, &["stash", "list", "--format=%gd\t%gs"]);
     if !ran.ok() {
@@ -351,8 +330,6 @@ fn shared_entries(git: &Git, venue: &Path) -> Result<Option<Vec<(String, String)
     Ok(Some(parse_rows(&ran.out)))
 }
 
-/// gen3 lane_entries: `git for-each-ref refs/lanes/<lane>/stash/`, newest first, as (refname, subject); None when git
-/// cannot read the refs.
 fn lane_entries(git: &Git, venue: &Path, lane: &str) -> Result<Option<Vec<(String, String)>>, Stop> {
     let pattern = format!("refs/lanes/{lane}/stash/");
     let ran = git.run(
@@ -377,8 +354,6 @@ fn parse_rows(out: &str) -> Vec<(String, String)> {
         .collect()
 }
 
-/// gen3 resolve: the one stash whose MESSAGE contains `needle` (case-insensitive). A `stash@{N}` POSITION is refused
-/// by name; no hit, or more than one, refuses rather than guessing.
 fn resolve(
     rows: Option<Vec<(String, String)>>,
     needle: &str,
@@ -426,7 +401,6 @@ fn resolve(
     }
 }
 
-/// gen3 `_POSITIONAL_STASH`: `stash@{N}` or `@{N}` — a stack position, never an identifier.
 fn positional(needle: &str) -> bool {
     let bytes = needle.as_bytes();
     let mut i = 0;
@@ -450,9 +424,6 @@ fn positional(needle: &str) -> bool {
     false
 }
 
-/// gen3 lane_push: capture the room's tracked edits AND untracked files by staging them in a throwaway
-/// `GIT_INDEX_FILE`, `git stash create`, then write `refs/lanes/<lane>/stash/<stamp>` (`refs/stash` is never touched),
-/// then reset the room back to HEAD. Nothing is written when the tree is clean.
 fn lane_push(git: &Git, venue: &Path, lane: &str, message: &str) -> Result<Vec<String>, Stop> {
     let message = if message.is_empty() {
         format!("{lane} lane stash")
@@ -518,8 +489,6 @@ fn lane_push(git: &Git, venue: &Path, lane: &str, message: &str) -> Result<Vec<S
             "nothing to stash: {lane}'s working tree is clean (no ref written)"
         )]);
     }
-    // A unique stamp the way gen3 names it: `YYYY-MM-DDTHH-MM-SSZ`, suffixed `-N` when that second already holds a
-    // different stash.
     let stamp = stamp();
     let mut name = stamp.clone();
     let mut n = 1;
@@ -561,7 +530,6 @@ fn lane_push(git: &Git, venue: &Path, lane: &str, message: &str) -> Result<Vec<S
     Ok(lines)
 }
 
-/// gen3 lane_act: `drop`, or `show`/`apply`/`pop` on the one resolved stash, read back by its ref before acting.
 fn lane_act(
     git: &Git,
     venue: &Path,
@@ -608,8 +576,6 @@ fn lane_act(
         );
     }
     if action == "apply" || action == "pop" {
-        // A stash re-adds new files as staged additions; gen3 resets just those paths so the tree reads as it did
-        // before the push. The added paths ride stdin, never argv (a wide stash passes the argument limit).
         let added = git.run(venue, &["diff", "--name-only", "-z", "--diff-filter=A", &format!("{sha}^1"), &sha]);
         if added.ok() && !added.out.trim_matches('\0').is_empty() {
             let bytes = added.out.as_bytes();
@@ -657,10 +623,8 @@ fn temp_path() -> PathBuf {
     std::env::temp_dir().join(name)
 }
 
-/// gen3's stamp: `YYYY-MM-DDTHH-MM-SSZ`, UTC.
 fn stamp() -> String {
     let iso = crate::clock::iso(crate::clock::now());
-    // `2026-11-30T00:53:20Z` -> `2026-11-30T00-53-20Z`
     iso.replace(':', "-")
 }
 

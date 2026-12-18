@@ -1,6 +1,3 @@
-//! CLI grammar and pass dispatch for `fleetd tick ci_trunk` (gen3 `land/keeper.py main`):
-//! handles all three timer modes (`--apply`, `--attribute`, `--incremental`) plus read-only status,
-//! `--json`, `--reds`, `--overdue`, `--verdict SHA`, `--abandon SHA`, `--curing`, and `--curing-test`.
 
 use super::conf::Conf;
 use super::pass::{attribute_pass, curing_pass, incremental_pass, verdict_pass, ProcessRunner};
@@ -281,8 +278,6 @@ fn run_checked(a: &Args, ctx: &TickContext<'_>, out: &mut dyn Write) -> Result<i
             ctx.attribute_period_s,
             ctx.runner,
         )?;
-        // gen3 d5058f28f55b: wake attribution outside the record lock when a managed scheduled pass
-        // published a durable current red verdict.
         let scheduled = std::env::var("FLEETD_SCHEDULED").ok();
         let published_current = vlines.iter().any(|l| l.starts_with("keeper: main ") && l.contains(" judged: "));
         let wake_ctx = WakeContext {

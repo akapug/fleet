@@ -1,50 +1,10 @@
-//! `foldresume` — a placed fold's pane delivery and its way back (gen3 `fleetd/seats/foldresume.py`, read at gen3 main
-//! b511d98c4f). Placing a fold is not a confirmed switch: this module binds the live seat, types its one line under
-//! custody, observes the switch, and keeps the receipt that undoes it.
-//!
 //! # What this module ports, with citations
-//!
-//! * the bound target and its transcript proofs: [`Target`] (foldresume.py:17-29), [`transcript_stat`] and
-//!   [`transcript_stamp`] over statkey's racy-clean rule (:32-45; fleetd/statkey.py `identity`/`settled`), the store
-//!   binding [`project_store`], [`session_transcript`] with its alias proofs, [`project_transcript`] (:48-148);
-//! * the resume line, Claude's or a family adapter's ([`resume_line`], :160-167; foldport.py `resume_line`);
-//! * the one window rule for supplied folds and rollback, [`context_window`] (:186-249; harnesses.py
-//!   `fold_port`/`model_window`);
-//! * the live pane proof [`live_target`] and its switch observation [`observed_resume`] (:252-339);
-//! * the delivery: the conditional send or the read-then-send typer (`_submit_line`, :342-379; recut.py:28-122
-//!   `read_input`/`type_into_empty`), the notice-and-stash box for the continue line (`_boxed_line`, :382-420), the
-//!   post-fold continue line [`continue_pane`] (:600-676);
-//! * the way back's readers: [`read_transition`], [`way_back`] (:755-795), and the fold sensor's receipt read
-//!   [`fold_receipt`] (fleetd/bones/seathealthread.py:1020-1037);
-//! * the observed context the window rule reads, [`context_tokens`] over the last [`OBSERVED_TAIL`] bytes
-//!   (fleetd/hooks/compaction.py:2266-2307 `context_reading`/`context_tokens`), and the original's Code Mode marker
-//!   [`transcript_mode`] (sessionfold.py:4328-4351);
-//! * [`request`], the one slash command typed under re-proved admission, source bytes and pane (:797-886).
 //!
 //! # What it does not port, named
 //!
-//! Every remaining piece of foldresume.py has one caller, `fleetd/seats/autofold.py`, which gen5 drops by the owner's
-//! ruling (ledger divergence `drop-autofold`, owner 12-03 8:30am PT): `construction_target` and `interrupt_target`
-//! (the busy build and the Escape interrupt), `cwd_reaches`, `_request_port` and `observed_port_resume` (a vendor
-//! seat's typed resume), `_first_turn_stamp`/`first_turn`, and `request`'s `boxed`/`notice`/`reserve` arms. The
-//! draft-stash delivery (`draft_arm`, `_draft_delivery`, `_recovery_copy`) is unreachable in gen3 itself: no adapter
-//! claims `send_fold_stash` (orca.py:786-795, tmux.py:307-316), so [`request`] keeps only its submit path.
-//!
-//! The way back's writers, `record_way_back` and `record_way_back_port` (foldresume.py:728-752), belong to placement:
-//! gen3 calls them only after a fold is placed (fold.py:724, 787, 812; foldbreakglass.py:125), and gen5 places no fold
-//! yet (`fleet seat fold` answers `--dry-run` only). `fleet seat fold undo` reads the receipts gen3's placements wrote,
-//! in all three shapes on disk. Their byte-exact port is lane commit 8aae56c74, for the placement lane to restore.
-//!
 //! # Who calls it
 //!
-//! `fleet seat fold undo <seat>` (duty.rs `seat_fold_undo`, gen3 fold.py:827-855 `_undo`) binds the live target, reads
-//! the way back and requests the original through [`request`]; duty.rs `FoldVerbs` is the production [`Verbs`].
-//!
 //! # Seams
-//!
-//! [`Verbs`] is what gen3's `verbs` hands this module: the seat register, the process census, the hook turn read,
-//! the pane hosts, the hold gate and the settings. Each read is owned by the module that owns that state; this module
-//! owns every decision made over them.
 
 use std::collections::BTreeSet;
 use std::os::unix::fs::MetadataExt;
@@ -59,53 +19,33 @@ use crate::lifecycle::{self, ProcessRow};
 use crate::recipe::{self, FoldPort};
 use crate::{record, Error, SeatRecord};
 
-/// How much of a transcript's tail the observed-context read takes (foldresume.py:171 `OBSERVED_TAIL`).
 pub const OBSERVED_TAIL: u64 = 1 << 20;
-/// How much of a session's tail its resume size is read from (sessionfold.py:670 `resumable`'s `tail_bytes`).
 pub const RESUME_TAIL: u64 = 64 << 20;
-/// The one line queued into a pane right after a placed fold moves a seat onto it, so the seat re-arms its beacon and
-/// resumes open work instead of sitting idle at the prompt (foldresume.py:579, 12-02: codex's fold sat idle until a
-/// human typed).
+/// The one line queued into a pane right after a placed fold moves a seat onto it, so the seat re-arms its beacon and resumes open work instead of sitting idle at the prompt.
 pub const CONTINUE_LINE: &str = "continue: re-arm your beacon (fleet chat wait), then resume your open work";
-/// The folder under `<global>/.state` that holds each placed fold's way back (foldresume.py:728).
 pub const TRANSITIONS: &str = "fold-transitions";
-/// The turn words [`Verbs::hook_turn`] answers (gen3 `state.hook_turn`).
 pub const IDLE: &str = "IDLE";
 pub const ERRORED: &str = "ERRORED";
-/// The settings this module reads, each with its gen3 named default in `fleetd/defaults.d`.
 pub const PANE_HOST_KEY: &str = "seats.pane_host";
 pub const AUTO_COMPACT_WINDOW_KEY: &str = "seatconfig.auto_compact_window";
 pub const MODEL_WINDOWS_KEY: &str = "seat.model_windows";
 pub const PROMPT_KEY: &str = "seats.presence_prompt_s";
 pub const SETTLE_KEY: &str = "seats.presence_settle_s";
-pub const GRACE_KEY: &str = "seats.box_grace_s";
-pub const CAP_KEY: &str = "seats.box_cap_s";
-/// The why the box carries for a line no caller named (presence.py:136 `why="a fleet line"`).
-const BOX_WHY: &str = "a fleet line";
-/// The why the continue line's box carries (foldresume.py:615).
-const CONTINUE_WHY: &str = "this seat's post-fold continue line";
-/// What the box names a fold's own line for (foldresume.py:382 `_boxed_line`'s default `why`).
-const RESUME_WHY: &str = "this seat's fold (/resume)";
 
-/// live_target's refusal when the pane's turn does not read IDLE (foldresume.py:173 `NOT_IDLE`).
 pub fn not_idle(turn: Option<&str>) -> String {
     format!("the target pane is not known idle ({})", turn.unwrap_or("UNKNOWN"))
 }
 
-/// What gen3's `verbs` gives this module. Each read belongs to the module that owns the state it reads.
 pub trait Verbs {
     /// The settings engine (duty 11): the keys above.
     fn settings(&self) -> &dyn Settings;
     /// `<fleet global>`, under which `.state/fold-transitions` and `.state/reflex-state` live.
     fn global_dir(&self) -> PathBuf;
-    /// The chat dir, under which the seat custody fence lives (seatfence.py:37).
     fn chat_dir(&self) -> PathBuf;
     /// The seat's record (register.get); `Ok(None)` for no record, `Err` for one that did not read.
     fn record(&self, seat: &str) -> Result<Option<Map<String, Value>>, Error>;
     /// The process census for this seat (procs.for_seat); `fresh` asks for a new walk, not a held one.
     fn census(&self, seat: &str, record: &Map<String, Value>, fresh: bool) -> Result<Census, Error>;
-    /// The turn word the seat's own hook record answers for `session` (gen3 `state.hook_turn`): IDLE, BUSY, ERRORED,
-    /// or `None` when it cannot say.
     fn hook_turn(&self, session: &str, config_home: &str) -> Option<String>;
     /// The pane host a name builds (hosts.named).
     fn host(&self, name: &str) -> Result<Box<dyn PaneHost + '_>, HostError>;
@@ -115,8 +55,6 @@ pub trait Verbs {
     fn tell_held(&self, seat: &str, why: &str, episode: &str);
     /// The context window the live process resolved (the autocompact gauge's `window`), or `None`.
     fn process_window(&self, row: &Row, config_home: Option<&str>) -> Option<i64>;
-    /// The context the harness reads for `session` now (fleetd/hooks/compaction.py `context_tokens` over the session's
-    /// newest transcript, its last [`OBSERVED_TAIL`] bytes), or `None` when it does not read.
     fn observed_context(&self, record: &Map<String, Value>, session: &str) -> Option<i64>;
     /// The epoch of the newest proven owner prompt in `transcript` (presence.owner_prompted_at), or `None`.
     fn owner_prompt_at(&self, transcript: &str) -> Option<f64>;
@@ -135,8 +73,6 @@ pub trait Verbs {
     fn sleep(&self, seconds: f64);
 }
 
-/// A bound seat: its pane, its process, its config home and project, and the session it holds
-/// (foldresume.py:17-29). A build-only target carries zeros and empty strings where it proved no pane.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Target {
     pub host: String,
@@ -152,16 +88,12 @@ pub struct Target {
     pub port: Option<FoldPort>,
 }
 
-/// The bare words of an error: gen3 raises ValueError(words), so a caller compares and prints the words alone.
 pub fn words(err: &Error) -> String {
     match err {
         Error::Refused(why) | Error::Unreadable(why) | Error::NotFound(why) => why.clone(),
     }
 }
 
-// ---------------------------------------------------------------------------------------------------------------------
-// Paths, spelled as gen3's os.path spells them
-// ---------------------------------------------------------------------------------------------------------------------
 
 fn join(base: &str, name: &str) -> String {
     Path::new(base).join(name).to_string_lossy().into_owned()
@@ -195,8 +127,6 @@ fn realpath(path: &str) -> String {
     let mut pending: Vec<std::ffi::OsString> =
         start.components().rev().map(|c| c.as_os_str().to_os_string()).collect();
     let mut out = PathBuf::from("/");
-    // gen3 `os.path.realpath` stops resolving a link cycle and keeps the rest as spelled; 40 hops is Linux's own
-    // MAXSYMLINKS (a kernel constant, not a fleet policy).
     let mut hops = 0;
     while let Some(part) = pending.pop() {
         if part == "/" || part == "." || part.is_empty() {
@@ -239,9 +169,6 @@ fn is_dir(path: &str) -> bool {
     std::fs::metadata(path).map(|md| md.is_dir()).unwrap_or(false)
 }
 
-// ---------------------------------------------------------------------------------------------------------------------
-// The transcript stamp (foldresume.py:32-45, fleetd/statkey.py)
-// ---------------------------------------------------------------------------------------------------------------------
 
 /// statkey's key: `(dev, inode, size, mtime_ns, ctime_ns)`, believed only once [`settled`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -276,7 +203,6 @@ fn now_ns() -> i64 {
         .map_or(0, |ns| ns.clamp(0, i128::from(i64::MAX)) as i64)
 }
 
-/// The transcript's own stat, never a link's target (foldresume.py:32-36).
 pub fn transcript_stat(path: &str) -> Result<std::fs::Metadata, Error> {
     let md = std::fs::symlink_metadata(path).map_err(|e| Error::unreadable(format!("{path}: {e}")))?;
     if !md.file_type().is_file() {
@@ -285,8 +211,6 @@ pub fn transcript_stat(path: &str) -> Result<std::fs::Metadata, Error> {
     Ok(md)
 }
 
-/// The transcript's stamp (foldresume.py:39-45). With `settle` (the racy window in ns) the stamp must already be
-/// settled: a later stat cannot make a racy baseline safe.
 pub fn transcript_stamp(path: &str, settle: Option<i64>) -> Result<Stamp, Error> {
     let observed = now_ns();
     let stamp = Stamp::of(&transcript_stat(path)?);
@@ -300,12 +224,7 @@ pub fn transcript_stamp(path: &str, settle: Option<i64>) -> Result<Stamp, Error>
     Ok(stamp)
 }
 
-// ---------------------------------------------------------------------------------------------------------------------
-// The store binding (foldresume.py:48-148, transcripts.py)
-// ---------------------------------------------------------------------------------------------------------------------
 
-/// The real folder a Claude config home keeps its transcripts in (foldresume.py:48-53). On a shared login home
-/// `projects` is itself a link, so the store is where that link lands.
 pub fn project_store(home: &str) -> String {
     realpath(&join(home, "projects"))
 }
@@ -351,7 +270,6 @@ fn valid_session_segment(session: &str) -> bool {
         && !matches!(session, "." | "..")
 }
 
-/// The placed session's transcript in the bound project, canonical and regular (foldresume.py:142-148).
 pub fn project_transcript(project: &str, home: &str, session: &str) -> Result<String, Error> {
     if !valid_session_segment(session) {
         return Err(Error::refused(format!("session {session} does not bind a transcript in this project's store")));
@@ -365,9 +283,6 @@ pub fn project_transcript(project: &str, home: &str, session: &str) -> Result<St
     Ok(path)
 }
 
-/// Find the transcript by session, not cwd: a worktree's regular copy may be in the main checkout's project
-/// (foldresume.py:56-82). Only a proved idle fold source supplies `cwd`; it must name the unique regular copy when
-/// links exist. With `unique_regular`, one regular copy whose every link is a direct link to it binds with no cwd.
 pub fn session_transcript(
     home: &str,
     session: &str,
@@ -400,8 +315,6 @@ pub fn session_transcript(
     Ok((project, source))
 }
 
-/// Prove one regular copy against every link: `Some((project, canonical))` when each link is a direct link to the
-/// canonical regular copy, else `None` (foldresume.py:85-100).
 fn alias_proof_branch(
     home: &str,
     session: &str,
@@ -415,7 +328,6 @@ fn alias_proof_branch(
     for alias in aliases {
         match direct_project_alias(alias, &store, &canonical) {
             Ok(true) => {}
-            // A vanished or unreadable link leaves no source proof (foldresume.py:97-98).
             Ok(false) | Err(_) => {
                 every = false;
                 break;
@@ -425,8 +337,6 @@ fn alias_proof_branch(
     Ok(every.then_some((project, canonical)))
 }
 
-/// One direct file link, in a real project folder, to the one regular copy (foldresume.py:103-115). The link text is
-/// resolved, not matched: the harness may write it through any spelling of the config home.
 fn direct_project_alias(alias: &str, store: &str, canonical: &str) -> std::io::Result<bool> {
     let parent = dirname(alias);
     if realpath(&parent) != join(store, basename(&parent)) {
@@ -437,8 +347,6 @@ fn direct_project_alias(alias: &str, store: &str, canonical: &str) -> std::io::R
     Ok(basename(&named) == basename(canonical) && !is_link(&named) && realpath(&named) == canonical)
 }
 
-/// The line that moves the pane onto `session`: Claude's `/resume`, or the family adapter's own contract, refused by
-/// name when the family has none (foldresume.py:160-167; foldport.py `resume_line`).
 pub fn resume_line(target: &Target, session: &str) -> Result<String, Error> {
     let Some(port) = &target.port else { return Ok(format!("/resume {session}")) };
     match port.resume {
@@ -451,9 +359,8 @@ pub fn resume_line(target: &Target, session: &str) -> Result<String, Error> {
     }
 }
 
-/// The fold port of the family serving `record`, or `None` (harnesses.py `fold_port`): `None` is the capability gate.
 pub fn fold_port(record: &Map<String, Value>) -> Option<FoldPort> {
-    recipe::family_of(record).and_then(|family| family.port).filter(|port| port.cv.is_some())
+    recipe::program_row(record).and_then(|family| family.port).filter(|port| port.cv.is_some())
 }
 
 /// The true window `seat.model_windows` names for `model` (`<model>=<tokens>`, the last valid word winning), else
@@ -480,9 +387,6 @@ pub fn model_window(settings: &dyn Settings, model: Option<&str>) -> Option<i64>
     found
 }
 
-// ---------------------------------------------------------------------------------------------------------------------
-// The window rule (foldresume.py:186-249)
-// ---------------------------------------------------------------------------------------------------------------------
 
 /// Python's `round` of a float: half to even.
 fn round_half_even(value: f64) -> i64 {
@@ -500,13 +404,11 @@ fn text<'a>(record: &'a Map<String, Value>, key: &str) -> Option<&'a str> {
     record.get(key).and_then(Value::as_str)
 }
 
-/// The seat's main census rows (a main by its own seat, procs.py:796-800), the slice own_window reads.
 fn seat_rows<'c>(census: &'c Census, seat: &str) -> Vec<&'c Row> {
     let pids = census.by_seat.get(seat).cloned().unwrap_or_default();
     census.rows.iter().filter(|row| pids.contains(&row.pid)).collect()
 }
 
-/// The seat's own window among its rows (proctree.own_window through lifecycle's port of it).
 fn own_window<'c>(record: &Map<String, Value>, rows: &[&'c Row]) -> Result<Vec<&'c Row>, String> {
     let evidence = SeatRecord {
         session: text(record, "session").map(str::to_owned),
@@ -532,9 +434,6 @@ fn own_window<'c>(record: &Map<String, Value>, rows: &[&'c Row]) -> Result<Vec<&
     Ok(pids.iter().filter_map(|pid| rows.iter().copied().find(|row| i64::from(row.pid) == *pid)).collect())
 }
 
-/// One window rule for supplied folds and rollback (foldresume.py:186-249): the live process's declared window, else
-/// the record's for this session, else `seat.model_windows` for its model, else `seatconfig.auto_compact_window`. A
-/// declared window the session has already outgrown is not its window: that source is passed over, saying why.
 pub fn context_window(
     verbs: &dyn Verbs,
     seat: &str,
@@ -634,9 +533,6 @@ fn count(value: Option<&Value>) -> i64 {
     }
 }
 
-/// What a transcript's tail says of the seat's context (compaction.py:2266-2307 `context_reading`): the tokens, where they
-/// came from (`usage` or `compact_boundary`), the record's stamp, and the model the newest main-chain request ran
-/// (`""` when none answered). The autocompact gauge prints all four; the fold reads the tokens alone.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Reading {
     pub tokens: Option<i64>,
@@ -650,9 +546,6 @@ fn stamp(record: &Map<String, Value>) -> Option<f64> {
     text(record, "timestamp").and_then(fleetd_infra::time::UtcTimestamp::parse_iso_utc).map(fleetd_infra::time::UtcTimestamp::as_unix_f64)
 }
 
-/// The seat's context now (compaction.py:2266-2307 `context_reading`, its tokens through `context_tokens`): the newest
-/// main-chain request's prompt (input + cache read + cache write, `iterations[-1]` first, as the harness reads it), or a
-/// newer compact boundary's `postTokens`; no tokens when the lines hold neither or do not read.
 pub fn context_reading(lines: &[String]) -> Reading {
     let mut boundary: Option<(Option<i64>, Option<f64>)> = None;
     for line in lines.iter().rev() {
@@ -709,14 +602,9 @@ pub fn context_tokens(path: &str, scan_bytes: u64) -> Option<i64> {
     context_reading(&crate::gather::tail_lines(Path::new(path), scan_bytes)?).tokens
 }
 
-/// The refusal for a Code Mode original no proved Code Mode window can take (sessionfold.py:4324
-/// `CODE_MODE_RESUME_REFUSAL`).
 pub const CODE_MODE_RESUME_REFUSAL: &str = "the transcript requires Code Mode, but the bound window has no proved Code Mode \
      startup capability; keep the original and use a compatible window";
 
-/// The session's own native Code Mode marker, the last one it owns winning (sessionfold.py:4328-4351
-/// `_owned_mode`/`transcript_mode`): `Some(on)` from a `repl-mode` row of this session off the side chain, `None` for
-/// none. A transcript that will not open is an error, never "no marker".
 pub fn transcript_mode(path: &str, session: &str) -> Result<Option<bool>, Error> {
     use std::io::BufRead;
     let mut options = std::fs::OpenOptions::new();
@@ -744,20 +632,13 @@ pub fn transcript_mode(path: &str, session: &str) -> Result<Option<bool>, Error>
     Ok(mode)
 }
 
-// ---------------------------------------------------------------------------------------------------------------------
-// The live target (foldresume.py:252-339)
-// ---------------------------------------------------------------------------------------------------------------------
 
-/// The seat's local record, or why it is unknown (foldresume.py:274-277).
 fn local_record(verbs: &dyn Verbs, seat: &str) -> Option<Map<String, Value>> {
     let record = verbs.record(seat).ok().flatten()?;
     let whole = Value::Object(record.clone());
     (!record.contains_key("error") && census::remote_node(&whole).is_none()).then_some(record)
 }
 
-/// A current local pane proved by terminal leader and safe turn state, not a remembered handle (foldresume.py:252-261).
-/// A ported family's target comes from its adapter's own proof. `recovery` admits an ERRORED turn; `destination`
-/// refuses when another process already holds it.
 pub fn live_target(
     verbs: &dyn Verbs,
     seat: &str,
@@ -772,7 +653,6 @@ pub fn live_target(
     bind_target(verbs, seat, recovery, destination)
 }
 
-/// gen3 `_target` (foldresume.py:274-318), its idle and recovery paths.
 fn bind_target(verbs: &dyn Verbs, seat: &str, recovery: bool, destination: Option<&str>) -> Result<Target, Error> {
     let Some(record) = local_record(verbs, seat) else {
         return Err(Error::refused("the seat's local record is unknown"));
@@ -816,8 +696,6 @@ fn bind_target(verbs: &dyn Verbs, seat: &str, recovery: bool, destination: Optio
     }
     let home = realpath(home);
     let turn = verbs.hook_turn(session, &home);
-    // The alias proof is a path proof, so it holds whatever the turn: the turn gates the pane switch below, not which
-    // file is the source (foldresume.py:296-300, 11-29).
     let (project, source) = session_transcript(&home, session, Some(cwd), false)?;
     if realpath(&project) != project || !is_dir(&project) {
         return Err(Error::refused("the live project's session directory does not bind"));
@@ -838,8 +716,6 @@ fn bind_target(verbs: &dyn Verbs, seat: &str, recovery: bool, destination: Optio
     Ok(Target { host: host_name, pane, pid, birth, leader, home, project, session: session.to_owned(), source, port: None })
 }
 
-/// A fresh observation of the new session on the original process and terminal, not just a successful send
-/// (foldresume.py:321-339).
 pub fn observed_resume(verbs: &dyn Verbs, seat: &str, target: &Target, session: &str) -> bool {
     let Some(record) = local_record(verbs, seat) else { return false };
     let host_name = match text(&record, "pane_host").filter(|name| !name.is_empty()) {
@@ -885,9 +761,6 @@ pub fn observed_resume(verbs: &dyn Verbs, seat: &str, target: &Target, session: 
         .is_some_and(|pane| pane.handle == target.pane && pane.leader == Some(target.leader))
 }
 
-// ---------------------------------------------------------------------------------------------------------------------
-// Typing the line (foldresume.py:342-420, 582-676; recut.py:28-122)
-// ---------------------------------------------------------------------------------------------------------------------
 
 /// A custody check run at a delivery step: `Err(words)` refuses with nothing of the line typed.
 pub type Check<'a> = &'a dyn Fn() -> Result<(), String>;
@@ -897,8 +770,6 @@ fn agent_of(host: &dyn PaneHost, handle: &str) -> Option<String> {
     host.list(None).ok()?.into_iter().find(|row| row.handle == handle).and_then(|row| row.agent)
 }
 
-/// A screen string or a fixed refusal that never carries host diagnostics, which may quote input (recut.py:51-62),
-/// from one draft read already made.
 fn read_input(read: Option<Draft>) -> Result<String, String> {
     match read {
         None => Err("its input box cannot be read".to_owned()),
@@ -908,36 +779,15 @@ fn read_input(read: Option<Draft>) -> Result<String, String> {
     }
 }
 
-/// The box clock over the verbs' own time.
-fn box_send(
-    verbs: &dyn Verbs,
-    host: &dyn PaneHost,
-    handle: &str,
-    text: &str,
-    why: &str,
-    stash: bool,
-    ready: Option<&mut dyn FnMut() -> Option<String>>,
-) -> Result<(), String> {
-    let settings = verbs.settings();
-    let mut limits = || match (settings.number(GRACE_KEY), settings.number(CAP_KEY)) {
-        (Ok(grace), Ok(cap)) => Ok((grace, cap)),
-        (Err(err), _) | (_, Err(err)) => Err(format!("pane send not confirmed ({err})")),
-    };
+/// [`host::probed_send`] over the verbs' own time: the custody checks are its last step before the line.
+fn probed_line(verbs: &dyn Verbs, host: &dyn PaneHost, target: &Target, text: &str, ready: Check<'_>, files_unchanged: Check<'_>) -> Result<(), String> {
     let mut sleep = |seconds: f64| verbs.sleep(seconds);
     let mut now = || verbs.now();
     let mut clock = BoxClock { sleep: &mut sleep, now: &mut now };
-    let mut ready = ready;
-    let mut check = |_now: f64| match ready.as_mut().and_then(|ready| ready()) {
-        Some(refused) => Err(refused),
-        None => Ok(()),
-    };
-    host::boxed_send_limits(host, handle, text, &mut limits, why, stash, &mut clock, Some(&mut check))
+    let mut check = |_now: f64| ready().and_then(|()| files_unchanged());
+    host::probed_send(host, &target.pane, text, &mut clock, Some(&mut check))
 }
 
-/// recut.type_into_empty (recut.py:85-122) with its default box and no reserve: type one line into a proved empty
-/// input. A Claude Code pane's box is not read for emptiness; it is asked whether a person is present, and a person
-/// gets the line through the notice-and-stash box. A custody refusal reads `ValueError: <words>`, as gen3's catch-all
-/// spells it.
 fn type_into_empty(
     verbs: &dyn Verbs,
     host: &dyn PaneHost,
@@ -975,19 +825,17 @@ fn type_into_empty(
         let mut read = || host.draft(handle).unwrap_or(Err(HostError::unreadable("no draft slot")));
         let mut sleep = |seconds: f64| verbs.sleep(seconds);
         let person = host::attended(&mut read, owner_prompt_at, Some(prompt_s), settle_s, verbs.now(), &mut sleep);
-        if person.is_some() {
-            return box_send(verbs, host, handle, text, BOX_WHY, true, None);
+        if let Some(why) = person {
+            return Err(format!("a person is present in its pane ({why})"));
         }
     }
     host.send(handle, text, true).map_err(|err| unsent(&err, "pane send not confirmed (HostError)"))
 }
 
-/// Why a line did not go in: gen3's words, or the host's own when it typed nothing because the pane is at its CLI's question.
-fn unsent(err: &HostError, gen3: &str) -> String {
-    if err.code() == Some(crate::cliprompt::ASKING) { err.to_string() } else { gen3.to_owned() }
+fn unsent(err: &HostError, prior: &str) -> String {
+    if err.code() == Some(crate::cliprompt::ASKING) { err.to_string() } else { prior.to_owned() }
 }
 
-/// The conditional send's answer, mapped to gen3's words (foldresume.py:367-375).
 fn guarded_send(host: &dyn PaneHost, target: &Target, expected: &str, text: &str) -> Result<(), String> {
     match host.send_fold_input(&target.pane, target.leader, expected, text, true) {
         Ok(true) => Ok(()),
@@ -996,21 +844,11 @@ fn guarded_send(host: &dyn PaneHost, target: &Target, expected: &str, text: &str
     }
 }
 
-/// Type `text` + Enter into the proved pane (foldresume.py:342-379). A host with the conditional send re-reads the
-/// composer as its last check and submits only while it still reads what the guard saw; a host without one keeps the
-/// read-then-send typer.
-///
-/// A host that reads the composer field itself (Orca) and names no draft for the box is an idle Claude composer
-/// (Orca 1.4.258), not an unknown one: the box's one-key probe proves it empty and the line follows, never its
-/// notice or stash, so the line still goes only into a box proved empty (divergence `fold-line-probes-unnamed-box`;
-/// gen3 cured this for autofold's box and the continue line only, e21a306fa1 and 68ea735387, and its hand-run
-/// fold --from and fold undo still refuse "its input box is unknown").
 #[allow(clippy::too_many_arguments)]
 fn submit_line(
     verbs: &dyn Verbs,
     target: &Target,
     text: &str,
-    why: &str,
     before_send: Check<'_>,
     after_draft: Check<'_>,
     transcript: Option<&str>,
@@ -1021,41 +859,23 @@ fn submit_line(
     }
     let read = host.draft(&target.pane);
     if host.reads_composer() && matches!(read, Some(Ok((_, DraftState::Missing)))) {
-        let mut last = || before_send().and_then(|()| after_draft()).err();
-        return box_send(verbs, &*host, &target.pane, text, why, false, Some(&mut last));
+        return probed_line(verbs, &*host, target, text, before_send, after_draft);
     }
     let value = read_input(read)?;
-    if host::draft_counts(agent_of(&*host, &target.pane).as_deref()) && !value.is_empty() {
+    let counts = host::draft_counts(agent_of(&*host, &target.pane).as_deref());
+    if counts && !value.is_empty() {
         return Err("its input box holds text".to_owned());
+    }
+    // A Claude Code box with text in it holds the program's suggestion or a person's half line: one key tells which, and a
+    // half line stops the send, never submitted with fleet's line behind it.
+    if !counts && host.reads_composer() && host::holds_text(&value) {
+        return probed_line(verbs, &*host, target, text, before_send, after_draft);
     }
     before_send()?;
     after_draft()?;
     guarded_send(&*host, target, &value, text)
 }
 
-/// Type a Claude seat's line through the notice-and-stash box, whatever the host reads in its box (foldresume.py:382-420).
-/// A host that does not read the composer field itself keeps its conditional send. The custody checks are the box's
-/// last step before the line: a source that moved refuses with nothing of the line typed and the stash given back.
-#[allow(clippy::too_many_arguments)]
-fn boxed_line(
-    verbs: &dyn Verbs,
-    host: &dyn PaneHost,
-    target: &Target,
-    text: &str,
-    ready: Check<'_>,
-    files_unchanged: Check<'_>,
-    why: &str,
-    stash: bool,
-) -> Result<(), String> {
-    if !host.reads_composer() {
-        return submit_line(verbs, target, text, why, ready, files_unchanged, Some(&target.source));
-    }
-    let mut last = || ready().and_then(|()| files_unchanged()).err();
-    box_send(verbs, host, &target.pane, text, why, stash, Some(&mut last))
-}
-
-/// Queue one post-fold continue line through the host's guarded typing path, preserving any visible human draft
-/// (foldresume.py:582-635). An unnamed Orca empty box is proved by the box's one-key probe, never its stash.
 fn continue_delivery(
     verbs: &dyn Verbs,
     host: &dyn PaneHost,
@@ -1072,7 +892,7 @@ fn continue_delivery(
         return Err("its input box holds text".to_owned());
     }
     if state == DraftState::Missing && host.reads_composer() {
-        return boxed_line(verbs, host, target, CONTINUE_LINE, ready, final_check, CONTINUE_WHY, false);
+        return probed_line(verbs, host, target, CONTINUE_LINE, ready, final_check);
     }
     if state != DraftState::String {
         return Err("its input box is unknown".to_owned());
@@ -1107,7 +927,6 @@ fn counters_path(global_dir: &Path, session: &str) -> PathBuf {
     global_dir.join(".state").join("reflex-state").join(key).join("counters.json")
 }
 
-/// Queue [`CONTINUE_LINE`] into the target pane right after a placed fold's resume is confirmed (foldresume.py:638-660).
 pub fn continue_pane(
     verbs: &dyn Verbs,
     seat: &str,
@@ -1140,9 +959,6 @@ pub fn continue_pane(
     continue_delivery(verbs, &*host, target, &ready, &ready).map_err(Error::refused)
 }
 
-// ---------------------------------------------------------------------------------------------------------------------
-// The way back (foldresume.py:728-795)
-// ---------------------------------------------------------------------------------------------------------------------
 
 /// Where a placed fold's way back lives: `<global>/.state/fold-transitions/<fold>.json`.
 pub fn way_back_path(global_dir: &Path, session: &str) -> PathBuf {
@@ -1168,8 +984,6 @@ fn optional(value: Option<i64>) -> Value {
     value.map(Value::from).unwrap_or(Value::Null)
 }
 
-/// Persist the previous session before sending; an unused receipt cannot target an unrelated live session
-/// (foldresume.py:732-737).
 pub fn record_way_back(
     global_dir: &Path,
     seat: &str,
@@ -1204,9 +1018,6 @@ fn is_one(value: Option<&Value>) -> bool {
     }
 }
 
-/// Read a placed destination's receipt and its timestamp together (foldresume.py:755-783). An absent receipt is
-/// [`Error::NotFound`], an unreadable one [`Error::Unreadable`], one that binds another seat or fold [`Error::Refused`];
-/// each carries gen3's words.
 pub fn read_transition(global_dir: &Path, seat: &str, session: &str) -> Result<Transition, Error> {
     use std::io::Read;
     if !valid_session_segment(session) {
@@ -1251,7 +1062,6 @@ pub fn read_transition(global_dir: &Path, seat: &str, session: &str) -> Result<T
     Ok(Transition { row, at })
 }
 
-/// The session the seat came from, proved against this seat's live binding (foldresume.py:786-795).
 pub fn way_back(global_dir: &Path, seat: &str, target: &Target) -> Result<String, Error> {
     let transition = read_transition(global_dir, seat, &target.session)?;
     let row = &transition.row;
@@ -1273,8 +1083,6 @@ pub fn way_back(global_dir: &Path, seat: &str, target: &Target) -> Result<String
     Ok(previous)
 }
 
-/// The fold sensor's receipt for a seat's live session (seathealthread.py:1020-1037): `Ok(None)` when the seat names no
-/// session or no receipt binds it to this seat, `Err(why)` when the receipt would not read (UNKNOWN, never "no fold").
 pub fn fold_receipt(global_dir: &Path, seat: &str, session: Option<&str>) -> Result<Option<FoldReceipt>, String> {
     let Some(session) = session.filter(|session| !session.is_empty()) else { return Ok(None) };
     match read_transition(global_dir, seat, session) {
@@ -1288,11 +1096,7 @@ pub fn fold_receipt(global_dir: &Path, seat: &str, session: Option<&str>) -> Res
     }
 }
 
-// ---------------------------------------------------------------------------------------------------------------------
-// The request (foldresume.py:797-886)
-// ---------------------------------------------------------------------------------------------------------------------
 
-/// What a request re-proves beyond admission and the source stamp (foldresume.py:797-798).
 #[derive(Default)]
 pub struct Request<'a> {
     /// `fold undo`: the destination is the original, sized against the seat's window before it is typed.
@@ -1307,9 +1111,6 @@ pub struct Request<'a> {
     pub checked_window: Option<i64>,
 }
 
-/// Re-prove admission, source bytes and pane under custody, then type exactly one slash command (foldresume.py:797-886).
-/// The line is typed only into a box the delivery proves empty; a ported family's line is the automatic pass's, which
-/// gen5 does not carry, so it refuses by name.
 pub fn request(
     verbs: &dyn Verbs,
     seat: &str,
@@ -1345,8 +1146,6 @@ pub fn request(
         Ok(())
     };
     unchanged().map_err(Error::refused)?;
-    // Background work does not stop the request: `/resume` in the same pane keeps the process and every shell and agent
-    // it started (foldresume.py:820-821).
     let destination = project_transcript(&target.project, &target.home, new_session)?;
     let dest_stamp = transcript_stamp(&destination, None)?;
     if options.checked_destination.is_some_and(|checked| checked != dest_stamp) {
@@ -1398,7 +1197,7 @@ pub fn request(
     };
     refuse_held(verbs, seat)?;
     let line = resume_line(target, new_session)?;
-    submit_line(verbs, target, &line, RESUME_WHY, &ready, &files_unchanged, Some(&target.source)).map_err(Error::refused)
+    submit_line(verbs, target, &line, &ready, &files_unchanged, Some(&target.source)).map_err(Error::refused)
 }
 
 #[cfg(test)]

@@ -1,7 +1,4 @@
 //! Native `TEST` selection, standalone observations, and push qualification binding.
-//!
-//! Port of gen3 `fabd/testoptions.py`. No cache-hit authority is invented here: absent a
-//! complete runtime import-input witness every requested module executes again.
 
 use crate::policy::canonical_json_bytes;
 use crate::steps::is_sha256_hex;
@@ -68,7 +65,6 @@ pub const CONTROL_ROLE: &str = "control";
 pub const EVIDENCE_PROTOCOL: i64 = 1;
 pub const PUSH_QUAL_VERSION: i64 = 1;
 
-/// Structured refusal matching gen3 `fabd/wire.py:Refusal`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TestOptionsRefusal {
     pub code: String,
@@ -103,7 +99,6 @@ pub fn is_hex40(s: &str) -> bool {
             .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
-/// Strict canonical JSON encoding matching `fabd/canon.py` (rejects floats).
 pub fn canon_digest_hex(value: &Value) -> Result<String, TestOptionsRefusal> {
     fn check(v: &Value) -> Result<(), TestOptionsRefusal> {
         match v {
@@ -137,9 +132,6 @@ pub fn canon_digest_hex(value: &Value) -> Result<String, TestOptionsRefusal> {
     Ok(sha256_hex(&bytes))
 }
 
-// ---------------------------------------------------------------------------
-// Push qualification execution & context validation (`testoptions.py:22-72`)
-// ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PushExecution {
@@ -160,7 +152,6 @@ pub struct PushContext {
     pub execution: PushExecution,
 }
 
-/// Validate closed version-1 push execution policy (`fabd/testoptions.py:22`).
 pub fn push_execution(value: &Value) -> Result<PushExecution, TestOptionsRefusal> {
     let err = || {
         TestOptionsRefusal::invalid(
@@ -198,7 +189,6 @@ pub fn push_execution(value: &Value) -> Result<PushExecution, TestOptionsRefusal
     })
 }
 
-/// Normalize resource spec matching `fabd/policy.py:resources` (`fabd/policy.py:127`).
 pub fn normalize_resources(doc: &Value) -> Result<BTreeMap<String, i64>, TestOptionsRefusal> {
     const REQUIRED: &[&str] = &["cpu_millicores", "memory_bytes", "scratch_bytes", "wall_ms"];
     const OPTIONAL: &[&str] = &["cpu_min_millicores"];
@@ -249,8 +239,6 @@ pub fn normalize_resources(doc: &Value) -> Result<BTreeMap<String, i64>, TestOpt
     Ok(out)
 }
 
-/// Verify actual normalized resources/threads/isolated_home match the bound push execution policy
-/// (`fabd/testoptions.py:36`).
 pub fn accepted_push_execution(
     context: &PushContext,
     suite_resources: &Value,
@@ -279,7 +267,6 @@ pub fn accepted_push_execution(
     Ok(execution)
 }
 
-/// Validate closed version-1 `push_qualification` scope (`fabd/testoptions.py:61`).
 pub fn push_context(value: &Value) -> Result<PushContext, TestOptionsRefusal> {
     let Some(obj) = value.as_object() else {
         return Err(TestOptionsRefusal::invalid(
@@ -338,7 +325,6 @@ pub fn push_context(value: &Value) -> Result<PushContext, TestOptionsRefusal> {
     })
 }
 
-/// Resolve and validate job priority against operator policy (`fabd/testoptions.py:77`).
 pub fn priority(
     value: Option<&Value>,
     priority_default: &str,
@@ -365,7 +351,6 @@ pub fn priority(
     Ok(chosen.to_owned())
 }
 
-/// Validate request test-option fields and cross-field constraints (`fabd/testoptions.py:86`).
 pub fn validate(request: &Value, kind: Option<&str>) -> Result<(), TestOptionsRefusal> {
     let Some(obj) = request.as_object() else {
         return Err(TestOptionsRefusal::invalid("request must be a JSON object"));
@@ -431,9 +416,6 @@ pub fn validate(request: &Value, kind: Option<&str>) -> Result<(), TestOptionsRe
     Ok(())
 }
 
-// ---------------------------------------------------------------------------
-// Module name & FAB_NEEDS helpers (`fabd/testoptions.py:244-312`)
-// ---------------------------------------------------------------------------
 
 fn is_py_identifier(s: &str) -> bool {
     let mut chars = s.chars();
@@ -450,7 +432,6 @@ fn is_dotted_identifier(s: &str) -> bool {
     s.contains('.') && s.split('.').all(is_py_identifier)
 }
 
-/// Complete unittest/tests modules named in a plain argv (`fabd/testoptions.py:244`).
 pub fn argv_modules(argv: &[String]) -> Vec<String> {
     if argv.len() < 4 {
         return Vec::new();
@@ -459,8 +440,6 @@ pub fn argv_modules(argv: &[String]) -> Vec<String> {
     if !is_mod {
         return Vec::new();
     }
-    // Gen3 0e9fb3cb76: undo client_cli::fold_modules for discovery only. Never
-    // interpret --modules-from (job data) or unittest options as a module list.
     let mut words = argv[3..].iter();
     let mut named = Vec::new();
     while let Some(word) = words.next() {
@@ -478,7 +457,6 @@ pub fn argv_modules(argv: &[String]) -> Vec<String> {
     named
 }
 
-/// Every candidate `.py` / `/__init__.py` path for each dotted prefix of `named` (`fabd/testoptions.py:262`).
 pub fn id_paths(named: &[String]) -> Vec<String> {
     let mut paths = BTreeSet::new();
     for name in named {
@@ -492,7 +470,6 @@ pub fn id_paths(named: &[String]) -> Vec<String> {
     paths.into_iter().collect()
 }
 
-/// Narrow test IDs (`pkg.mod.Cls.test_a`) to their longest present module in `held` (`fabd/testoptions.py:269`).
 pub fn id_modules(argv: &[String], held: &BTreeSet<String>) -> Vec<String> {
     let named = argv_modules(argv);
     if named.is_empty() {
@@ -519,8 +496,6 @@ pub fn id_modules(argv: &[String], held: &BTreeSet<String>) -> Vec<String> {
     out
 }
 
-/// Parse top-level `FAB_NEEDS = (...)` or `[...]` literal `KIND=VALUE` strings
-/// (matching `land/checks/select.py:needs_of`).
 pub fn parse_fab_needs(source: &str) -> Result<Vec<String>, String> {
     if !source.contains("FAB_NEEDS") {
         return Ok(Vec::new());
@@ -738,7 +713,6 @@ fn parse_py_string_sequence(
     Ok(items)
 }
 
-/// Extract `{module: [FAB_NEEDS...]}` for modules present in `held` (`fabd/testoptions.py:292`).
 pub fn declared_needs<F>(
     mut read_blob: F,
     tip: &str,
@@ -771,9 +745,6 @@ where
     found
 }
 
-// ---------------------------------------------------------------------------
-// Selection / Control / Bind / Qualifying-push seams (`testoptions.py:109-404`)
-// ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SelectionResult {
@@ -823,7 +794,6 @@ pub struct ResolvedTestOptions {
     pub info: Map<String, Value>,
 }
 
-/// Return effective `tip`, `argv`, and visible selection/observation contract (`fabd/testoptions.py:109`).
 #[allow(clippy::too_many_arguments)]
 pub fn resolve(
     host: &dyn ResolveHost,
@@ -913,10 +883,6 @@ pub fn resolve(
             isolated_home,
         )?;
         info.insert("execution".to_owned(), json!(exec));
-        // The destination is the checkout's declared trunk (git config fab.trunkRef / fab.trunkRemote), which the
-        // pre-push hook read before it asked; land.target_ref is where a fabd LAND pushes, not the trunk's store, so it
-        // is never compared here (gen3 fabd/testoptions.py, 74abe8b820: the comparison refused every push of a
-        // checkout whose trunk is not that copy).
         let base_tree = host.tree_of(&ctx.base).ok_or_else(|| {
             TestOptionsRefusal::new("SOURCE_MISSING", "push qualification base is not held")
         })?;
@@ -1140,7 +1106,6 @@ pub struct ExecutorQualification {
     pub audit_worker: String,
 }
 
-/// Bind standalone `TEST` observation & qualification metadata onto `doc` (`fabd/testoptions.py:315`).
 pub fn bind(
     doc: &mut Map<String, Value>,
     info: &mut Map<String, Value>,

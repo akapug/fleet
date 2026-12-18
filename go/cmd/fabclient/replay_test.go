@@ -10,11 +10,9 @@ import (
 	"sync"
 	"testing"
 
-	"github.com/akapug/fleet-gen5/go/fabclient"
+	"github.com/akapug/fleet/go/fabclient"
 )
 
-// Lane C teeth (fab client parity, gen3 fabd/client.py cmd_test d343085b0f08): each flag's request JSON, or gen3's
-// refusal in its words. Before this lane every one of these lines read "fab: unknown flag".
 
 // laneCServer is a fake fabd naming features in its hello that records each job.submit and answers job.get with job.
 type laneCServer struct {
@@ -162,7 +160,7 @@ func TestLaneCObservationsNeedACleanCheckoutUnlessControl(t *testing.T) {
 	}
 }
 
-func TestLaneCStepsAndOnlyAsGen3(t *testing.T) {
+func TestLaneCStepsAndOnlyAsPrior(t *testing.T) {
 	t.Setenv("FAB_HOME", t.TempDir())
 	repo, tree := initGitBranchRepo(t, "main")
 	s := startLaneC(t, closedFabd, tree, nil)
@@ -202,8 +200,6 @@ func TestLaneCAgainRerunsTheRecordedJobWhereItRan(t *testing.T) {
 		"resources": map[string]any{"cpu_millicores_asked": 1001, "cpu_millicores": 2000, "memory_bytes": 1 << 30, "wall_ms": 60000, "scratch_bytes": 5},
 	}
 	s := startLaneC(t, nil, tree, job)
-	// 12-15 job_082cc7b83998c66a3d31a791: the source's least rides with its asked most, so an elastic 1:64 reruns 1:64,
-	// never a 64:64 its node cannot start; an explicit --cores drops it with the most.
 	job["resources"] = map[string]any{"cpu_millicores_asked": 64000, "cpu_millicores": 28000, "cpu_min_millicores": 1000}
 	if _, stderr, req := s.runVerb(t, "run", repo, "--again", "job_src"); req == nil ||
 		req["resources"].(map[string]any)["cpu_millicores"] != float64(64000) || req["resources"].(map[string]any)["cpu_min_millicores"] != float64(1000) {
@@ -286,7 +282,7 @@ func TestLaneCAgainReadsTheRecordedRootEvenWithinTheSameProject(t *testing.T) {
 	}
 }
 
-func TestLaneCAgainRefusesAsGen3(t *testing.T) {
+func TestLaneCAgainRefusesAsPrior(t *testing.T) {
 	t.Setenv("FAB_HOME", t.TempDir())
 	repo, tree := initGitBranchRepo(t, "main")
 	head := headOf(t, repo)

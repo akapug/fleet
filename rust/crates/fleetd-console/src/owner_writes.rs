@@ -15,6 +15,10 @@ use crate::settings::DEFAULT_MOOD_STICKERS;
 use fleetd_infra::crypto::{hex_encode, random_bytes, sha256};
 use fleetd_infra::fs::{open_no_follow, replace_atomic, LockGuard, ReplaceError, ReplaceOptions};
 use fleetd_infra::time::UtcTimestamp;
+use fleetd_store::settings::products::Product;
+use fleetd_store::settings::products_write::{SetOpts, WriteResult};
+use fleetd_store::settings::scoped::BY_FAMILY;
+use fleetd_store::settings::{models, val, SettingsDuty};
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeSet, HashSet};
 use std::fs::{self, OpenOptions};
@@ -25,7 +29,6 @@ use std::time::{Duration, Instant};
 pub(crate) type WriteRes = Result<Value, (u16, Value)>;
 
 const ACCOUNT_NEW: [&str; 6] = ["vendor", "plan", "count", "good_for", "not_for", "reach"];
-const DEFAULT_MODEL_ROLES: [&str; 4] = ["primary", "secondary", "trial", "dropped"];
 const LOCK_WAIT: Duration = Duration::from_secs(2);
 const LOCK_POLL: Duration = Duration::from_millis(20);
 
@@ -67,12 +70,18 @@ fn check_keys(payload: &Map<String, Value>, allowed: &[&str]) -> Result<(), (u16
     let stray: Vec<&str> = payload.keys().map(String::as_str).filter(|k| !allowed.contains(k)).collect();
     if stray.is_empty() { Ok(()) } else { Err(e400(format!("not a field here: {}", stray.join(", ")))) }
 }
-pub(crate) fn lock_path_raw(path: &Path) -> Result<LockGuard, String> {
+pub(crate) fn lock_path_wait(path: &Path, wait: Duration) -> Result<LockGuard, String> {
     if let Some(p) = path.parent() { fs::create_dir_all(p).map_err(|e| format!("mkdir {}: {e}", p.display()))?; }
-    LockGuard::exclusive_until(path, Instant::now() + LOCK_WAIT, LOCK_POLL).map_err(|e| format!("lock busy: {e}"))
+    LockGuard::exclusive_until(path, Instant::now() + wait, LOCK_POLL).map_err(|e| format!("lock busy: {e}"))
+}
+pub(crate) fn lock_path_raw(path: &Path) -> Result<LockGuard, String> {
+    lock_path_wait(path, LOCK_WAIT)
 }
 pub(crate) fn lock_for(path: &Path) -> Result<LockGuard, (u16, Value)> {
     lock_path_raw(&PathBuf::from(format!("{}.lock", path.display()))).map_err(e503)
+}
+fn lock_for_wait(path: &Path, wait: Duration) -> Result<LockGuard, (u16, Value)> {
+    lock_path_wait(&PathBuf::from(format!("{}.lock", path.display())), wait).map_err(e503)
 }
 pub(crate) fn write_atomic_raw(path: &Path, bytes: &[u8], mode: u32) -> Result<(), String> {
     if let Some(p) = path.parent() { fs::create_dir_all(p).map_err(|e| format!("mkdir {}: {e}", p.display()))?; }
@@ -146,18 +155,28 @@ where
     write_json_atomic(path, &Value::Object(map))?;
     Ok(out)
 }
-fn write_settings_keys(store: &DecisionStore, updates: &[(&str, Value)], because: &str) -> Result<(), (u16, Value)> {
-    let path = store.global_dir().join("settings.json");
-    edit_json_obj(store, &path, |map| {
-        for (k, v) in updates { map.insert((*k).to_owned(), v.clone()); }
-        Ok(Value::Null)
-    })?;
-    let ledger = store.global_dir().join("settings-changes.jsonl");
-    for (k, v) in updates {
-        append_jsonl(&ledger, &json!({"ts": now_iso(), "key": k, "value": v, "because": because, "by": store.owner_name()}))?;
-    }
-    Ok(())
+/// The fleet settings product `fleet settings set` writes: its file, lock, catalog and settings-changes.jsonl.
+pub(crate) fn settings_product(store: &DecisionStore) -> Result<Product, (u16, Value)> {
+    SettingsDuty::new_at(store.global_dir(), store.state_root()).fold().get("fleet").cloned().ok_or_else(|| e503("this door has no settings bound"))
 }
+pub(crate) fn owner_admit(product: &Product) -> impl Fn(&str) -> Result<(), String> + '_ {
+    move |key: &str| match product.cat.authority_of(key).and_then(|a| a.get("write")).and_then(val::Value::as_str) {
+        None | Some("identity.add" | "settings.set") => Ok(()),
+        Some(grant) => Err(format!("{key} needs the {grant} grant: set it with `fleet settings set`")),
+    }
+}
+/// One press as the one settings writer's write, as him: the value the key holds now, and the writer's line when that is
+/// what it held.
+pub(crate) fn set_setting(store: &DecisionStore, product: &Product, key: &str, value: &Value, opts: &SetOpts<'_>) -> Result<(Value, Option<String>), (u16, Value)> {
+    match product.set_key(key, val::from_serde(value), store.owner_name(), opts, &owner_admit(product)) {
+        WriteResult::Wrote { new_value, .. } => Ok((val::to_serde(&new_value), None)),
+        WriteResult::Unchanged(line) => Ok((value.clone(), Some(line))),
+        WriteResult::Refused(why) | WriteResult::AdmitDenied(why) => Err(verb_refused(why)),
+        WriteResult::UnknownKey(key) => Err(verb_refused(format!("{key} is not a settings key of this release"))),
+        WriteResult::VersionConflict => Err(e409("the settings changed while this press was read; nothing was set", "stale")),
+    }
+}
+pub(crate) fn verb_refused(why: String) -> (u16, Value) { (400, json!({"error": why, "code": "refused"})) }
 fn valid_account_id(s: &str) -> bool {
     let b = s.as_bytes();
     !b.is_empty() && b.len() <= 64 && (b[0].is_ascii_lowercase() || b[0].is_ascii_digit())
@@ -178,8 +197,15 @@ fn post_accounts(store: &DecisionStore, payload: &Map<String, Value>) -> WriteRe
         return Err(e400("action is save or remove, and id is the account's id (lowercase letters, digits, . _ -)"));
     }
     if rev.is_empty() { return Err(e409("the form's revision is required; reload it. Nothing was saved.", "conflict")); }
+    let settings = read_settings_map(store).unwrap_or_default();
+    let lock_wait_s = settings
+        .get("accounts.lock_wait_s")
+        .and_then(Value::as_f64)
+        .filter(|v| v.is_finite() && *v > 0.0)
+        .unwrap_or(30.0)
+        .clamp(0.1, 600.0);
     let path = store.global_dir().join("accounts.json");
-    let _g = lock_for(&path)?;
+    let _g = lock_for_wait(&path, fleetd_infra::time::safe_duration_secs(lock_wait_s))?;
     let (mut rows, cur_rev) = load_accounts_state(store).map_err(e503)?;
     if cur_rev != rev {
         return Err(e409("it changed since this form opened; reload it and make the change again. Nothing was saved.", "conflict"));
@@ -207,6 +233,9 @@ fn post_accounts(store: &DecisionStore, payload: &Map<String, Value>) -> WriteRe
                 Value::Object(_) | Value::Array(_) if k == "plan_policy" => v.clone(),
                 _ => return Err(e400(format!("{k} is not a valid account field"))),
             };
+            if k == "plan_policy" && !cleaned.is_null() && cleaned != Value::String(String::new()) {
+                validate_plan_policy(&cleaned, &settings)?;
+            }
             patch.insert(k.clone(), cleaned);
         }
         if !rows.contains_key(id) {
@@ -233,7 +262,7 @@ fn post_actuators(store: &DecisionStore, payload: &Map<String, Value>) -> WriteR
     let because = plain_text(payload.get("because"), 2000).ok_or_else(|| e400("say why: a rate without a reason is unreadable"))?;
     let rate = payload.get("rate").and_then(Value::as_i64).filter(|r| (0..=100).contains(r))
         .ok_or_else(|| e400("a sampling rate is a whole percent, 0 to 100"))?;
-    write_settings_keys(store, &[("actuators.sampling.rate_pct", json!(rate))], &because)?;
+    set_setting(store, &settings_product(store)?, "actuators.sampling.rate_pct", &json!(rate), &SetOpts { because: &because, ..SetOpts::default() })?;
     Ok(json!({"ok": true, "said": format!("Sampling rate is now {rate}%."), "rate_pct": rate}))
 }
 
@@ -280,37 +309,35 @@ fn post_capacity_set(store: &DecisionStore, payload: &Map<String, Value>) -> Wri
         }
     }
     if let Some(pr) = premise { if !valid_word_token(pr) { return Err(e400(format!("--premise {pr:?} is no canonical store id"))); } }
-    let path = store.global_dir().join("settings.json");
-    let (said, replaced, words) = {
-        let _g = lock_for(&path)?;
-        let mut settings = read_settings_map(store).map_err(e503)?;
-        let (mut replaced, mut words) = (Vec::new(), Vec::new());
-        for w in settings.get("subagent_cap.by_family").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str) {
-            if w.split_once('=').is_some_and(|(h, _)| h == name) { replaced.push(format!("replacing {w}")); }
-            else if w.contains('=') { words.push(w.to_owned()); }
-        }
-        let new_word = cap_n.map(|n| {
+    // The other words ride through; the version refuses a write another settings write came before.
+    let product = settings_product(store)?;
+    let version = product.version().map_err(e503)?;
+    let held = product.lookup(BY_FAMILY, None).map(|(v, _)| val::to_serde(&v)).unwrap_or_default();
+    let (old, mut words): (Vec<String>, Vec<String>) = held.as_array().into_iter().flatten().filter_map(Value::as_str)
+        .filter(|w| w.contains('=')).map(str::to_owned).partition(|w| w.split_once('=').is_some_and(|(h, _)| h == name));
+    let said = match cap_n {
+        Some(n) => {
             let mut w = format!("{name}={n}");
             if let Some(d) = until { w.push_str(&format!(":valid_until={d}")); }
             if let Some(p) = premise { w.push_str(&format!(":premise={p}")); }
             words.push(w.clone());
-            w
-        });
-        let val = Value::Array(words.iter().map(|w| Value::String(w.clone())).collect());
-        settings.insert("subagent_cap.by_family".into(), val.clone());
-        write_json_atomic(&path, &Value::Object(settings))?;
-        append_jsonl(&store.global_dir().join("settings-changes.jsonl"), &json!({"ts": now_iso(), "key": "subagent_cap.by_family", "value": val, "because": because, "by": store.owner_name()}))?;
-        let said = match new_word { Some(w) => format!("Set {name}'s word: {w}."), None => format!("Removed {name}'s word; the next layer decides.") };
-        (said, replaced, words)
+            format!("Set {name}'s word: {w}.")
+        }
+        // Nothing stood and nothing is written: the press says so, never that a word was removed.
+        None if old.is_empty() => format!("no word of {name} stands"),
+        None => format!("Removed {name}'s word; the next layer decides."),
     };
+    if cap_n.is_some() || !old.is_empty() {
+        let opts = SetOpts {
+            because, expected_version: Some(version), drop_name: cap_n.is_none().then_some(name), ends_elsewhere: until.is_some(), ..SetOpts::default()
+        };
+        set_setting(store, &product, BY_FAMILY, &json!(words), &opts)?;
+    }
+    let replaced: Vec<String> = old.iter().map(|w| format!("replacing {w}")).collect();
     Ok(json!({"ok": true, "said": said, "replaced": replaced, "words": words}))
 }
 
 fn post_codex_reset(store: &DecisionStore, payload: &Map<String, Value>) -> WriteRes {
-    // task/13938 criterion (1) and the owner's rule ("dont reset a cred until it is completely
-    // empty ok?"): a press may say "Redeemed" only on the vendor's own "reset" answer. gen5 has no
-    // vendor reset caller yet (gen3 codexresetcore.consume is still to be ported), so this refuses,
-    // changes no count and writes no attempt row claiming a reset; the owner uses Orca's button.
     let key = trim_s(payload.get("member"));
     if find_codex_member(store, key).map_err(e503)?.is_none() {
         return Err(e400("this pooled Codex member is not available for an owner reset"));
@@ -503,7 +530,6 @@ fn post_furlough_recall(store: &DecisionStore, payload: &Map<String, Value>) -> 
         }
     }
     if wanted.is_some() && epochs.is_empty() { return Err(e400(format!("no live furlough epoch {}", wanted.unwrap_or("")))); }
-    // A recall ends only furlough rests (gen3 fleetdrain wake's `only_role="furlough"`), on the one rest record.
     let (global, mut recalled) = (store.global_dir(), Vec::new());
     crate::seat_rest::import_legacy(store, now as f64).map_err(e503)?;
     for rec in crate::seat_rest::live_furloughs(global, now as f64).map_err(e503)? {
@@ -642,112 +668,168 @@ fn post_launch(store: &DecisionStore, payload: &Map<String, Value>) -> WriteRes 
     Ok(json!({"ok": true, "session": sid, "said": format!("Opened session {short} in a pane.")}))
 }
 
-fn parse_sjson<T: serde::de::DeserializeOwned>(s: &Map<String, Value>, k: &str, d: T) -> Result<T, (u16, Value)> {
-    match s.get(k) {
-        None | Some(Value::Null) => Ok(d),
-        Some(Value::String(raw)) => serde_json::from_str(raw).map_err(|e| e503(format!("{k} invalid JSON: {e}"))),
-        Some(v) => serde_json::from_value(v.clone()).map_err(|e| e503(format!("{k} wrong shape: {e}"))),
-    }
-}
-
 fn post_models(store: &DecisionStore, payload: &Map<String, Value>) -> WriteRes {
     let action = trim_s(payload.get("action"));
     let because = plain_text(payload.get("because"), 2000).ok_or_else(|| e400("because is required"))?;
-    let settings = read_settings_map(store).map_err(e503)?;
-    let roles: Vec<String> = match settings.get("models.roles").and_then(Value::as_array) {
-        Some(arr) if !arr.is_empty() => arr.iter().filter_map(Value::as_str).map(str::to_owned).collect(),
-        _ => DEFAULT_MODEL_ROLES.iter().map(|s| (*s).to_owned()).collect(),
-    };
-    let mut assign: Map<String, Value> = parse_sjson(&settings, "models.assign", Map::new())?;
-    let mut rank: Vec<String> = parse_sjson(&settings, "models.rank", Vec::new())?;
-    let mut proposals: Vec<Value> = parse_sjson(&settings, "models.proposals", Vec::new())?;
-    let mut tree: Vec<String> = parse_sjson(&settings, "models.review_tree", Vec::new())?;
-    let mut updates: Vec<(&str, Value)> = Vec::new();
-    let said = match action {
-        "set" => {
-            let (name, role) = (trim_s(payload.get("name")), trim_s(payload.get("role")));
-            if !valid_model_name(name) || !roles.iter().any(|r| r == role) { return Err(e400(format!("{role:?} is not in models.roles"))); }
-            assign.insert(name.to_owned(), json!(role));
-            updates.push(("models.assign", Value::Object(assign)));
-            format!("{name}: {role}.")
+    let word = |k: &str| Some(trim_s(payload.get(k)).to_owned()).filter(|w| valid_model_name(w)).ok_or_else(|| e400(format!("{k} is required")));
+    let count = |k: &str, least: u64| payload.get(k).and_then(Value::as_u64).filter(|n| *n >= least).map(|n| n.to_string()).ok_or_else(|| e400(format!("{k} must be {least} or more")));
+    let mut argv = match action {
+        "set" => vec!["set".to_owned(), word("name")?, word("role")?],
+        "promote" | "demote" | "drop" | "trial" | "unrank" => vec![action.to_owned(), word("name")?],
+        "rank" => vec!["rank".to_owned(), word("name")?, count("rank", 1)?],
+        "approve" | "reject" => vec![action.to_owned(), count("index", 0)?],
+        "tree-set" => {
+            let rungs = payload.get("tree").and_then(Value::as_array).ok_or_else(|| e400("tree list is required"))?;
+            let rungs = rungs.iter().map(|v| Some(trim_s(Some(v)).to_owned()).filter(|w| valid_model_name(w))).collect::<Option<Vec<_>>>();
+            [vec!["tree".to_owned(), "set".to_owned()], rungs.ok_or_else(|| e400("tree entries must be rung names"))?].concat()
         }
-        "promote" | "demote" | "drop" | "trial" => {
-            let name = trim_s(payload.get("name"));
-            if !valid_model_name(name) { return Err(e400("name is required")); }
-            let next = match action {
-                "drop" => "dropped".to_owned(),
-                "trial" => "trial".to_owned(),
-                _ => {
-                    let cur = assign.get(name).and_then(Value::as_str).ok_or_else(|| e400(format!("{name} has no role to {action}")))?;
-                    let pos = roles.iter().position(|r| r == cur).ok_or_else(|| e400(format!("{cur:?} not in models.roles")))?;
-                    if action == "promote" { roles.get(pos.checked_sub(1).ok_or_else(|| e400("already at top rung"))?).unwrap().clone() }
-                    else { roles.get(pos + 1).ok_or_else(|| e400("already at bottom rung"))?.clone() }
-                }
-            };
-            if !roles.iter().any(|r| r == &next) { return Err(e400(format!("{next:?} not in models.roles"))); }
-            assign.insert(name.to_owned(), json!(next));
-            updates.push(("models.assign", Value::Object(assign)));
-            format!("{name}: {next}.")
+        "tree-add" => {
+            let at = payload.get("at").filter(|v| !v.is_null()).map(|_| count("at", 1)).transpose()?;
+            ["tree".to_owned(), "add".to_owned(), word("word")?].into_iter().chain(at).collect()
         }
-        "rank" | "unrank" => {
-            let name = trim_s(payload.get("name"));
-            if !valid_model_name(name) { return Err(e400("name is required")); }
-            rank.retain(|n| n != name);
-            let s = if action == "rank" {
-                let pos = payload.get("rank").and_then(Value::as_u64).filter(|&p| p >= 1).ok_or_else(|| e400("rank must be >= 1"))?;
-                let idx = ((pos - 1) as usize).min(rank.len());
-                rank.insert(idx, name.to_owned());
-                format!("#{} {name}.", idx + 1)
-            } else { format!("Unranked {name}.") };
-            updates.push(("models.rank", json!(rank)));
-            s
-        }
-        "approve" | "reject" => {
-            let idx = payload.get("index").and_then(Value::as_u64).map(|n| n as usize).ok_or_else(|| e400("index is required"))?;
-            if idx >= proposals.len() { return Err(e400(format!("proposal {idx} does not exist"))); }
-            let row = proposals.remove(idx);
-            let s = if action == "approve" {
-                let (m, r) = (row.get("model").and_then(Value::as_str).unwrap_or(""), row.get("role").and_then(Value::as_str).unwrap_or(""));
-                if !valid_model_name(m) || !roles.iter().any(|x| x == r) { return Err(e400("proposal names an invalid model or role")); }
-                assign.insert(m.to_owned(), json!(r));
-                updates.push(("models.assign", Value::Object(assign)));
-                format!("Approved proposal {idx}: {m} -> {r}.")
-            } else { format!("Rejected proposal {idx}.") };
-            updates.push(("models.proposals", json!(proposals)));
-            s
-        }
-        "tree-set" | "tree-add" | "tree-rm" => {
-            if action == "tree-set" {
-                let arr = payload.get("tree").and_then(Value::as_array).ok_or_else(|| e400("tree list is required"))?;
-                tree = arr.iter().map(|v| v.as_str().map(|s| s.trim().to_owned())).collect::<Option<Vec<_>>>().ok_or_else(|| e400("tree entries must be strings"))?;
-            } else {
-                let w = trim_s(payload.get("word"));
-                if w.is_empty() { return Err(e400("word is required")); }
-                if action == "tree-add" {
-                    if tree.iter().any(|x| x == w) { return Err(e400(format!("rung {w:?} is already in the tree"))); }
-                    let idx = match payload.get("at") {
-                        None | Some(Value::Null) => tree.len(),
-                        Some(v) => v.as_u64().filter(|&p| p >= 1 && (p as usize) <= tree.len() + 1).map(|p| (p - 1) as usize).ok_or_else(|| e400("at must be >= 1"))?,
-                    };
-                    tree.insert(idx, w.to_owned());
-                } else {
-                    let before = tree.len();
-                    tree.retain(|x| x != w);
-                    if tree.len() == before { return Err(e400(format!("rung {w:?} is not in the tree"))); }
-                }
-            }
-            if tree.is_empty() { return Err(e400("the review tree needs at least one rung")); }
-            let mut seen = HashSet::new();
-            for (i, w) in tree.iter().enumerate() {
-                if w != "council" && w != "wait-for-reset" && !valid_model_name(w) { return Err(e400(format!("invalid rung {w:?}"))); }
-                if !seen.insert(w.as_str()) { return Err(e400(format!("rung {w:?} appears twice"))); }
-                if w == "wait-for-reset" && i + 1 != tree.len() { return Err(e400("wait-for-reset is always the last rung")); }
-            }
-            updates.push(("models.review_tree", json!(tree)));
-            format!("Tree: {}.", tree.join(" -> "))
-        }
+        "tree-rm" => vec!["tree".to_owned(), "rm".to_owned(), word("word")?],
         _ => return Err(e400("unknown models action")),
     };
-    write_settings_keys(store, &updates, &because)?;
+    argv.extend(["--because".to_owned(), because]);
+    let product = settings_product(store)?;
+    let (out, err, rc) = models::serve_words(&argv, &product, Some(store.owner_name()), &owner_admit(&product));
+    // An approval is two writes: the second can be refused after the first stood.
+    if rc != 0 && action == "approve" && !out.is_empty() { return Err(e503(format!("the approval did not complete and its role may already have changed; read Models before pressing again. {}", err.join(" ")))); }
+    if rc != 0 { return Err(verb_refused(err.join(" "))); }
+    // The verb's last line is what stands now; `unrank` ends on the writer's own.
+    let said = if action == "unrank" { format!("Unranked {}.", argv[1]) } else { format!("{}.", out.last().map_or("Saved", |l| l.trim())) };
     Ok(json!({"ok": true, "action": action, "said": said}))
+}
+
+fn validate_plan_policy(policy: &Value, settings: &Map<String, Value>) -> Result<(), (u16, Value)> {
+    let max_periods = settings.get("accounts.plan_policy_max_periods").and_then(Value::as_i64).unwrap_or(32).clamp(1, 256) as usize;
+    let max_seats = settings.get("accounts.plan_policy_max_seats").and_then(Value::as_i64).unwrap_or(999).clamp(1, 1_000_000);
+    let max_weight = settings.get("accounts.plan_policy_max_weight").and_then(Value::as_f64).filter(|v| v.is_finite()).unwrap_or(1_000_000.0).clamp(1.0, 1_000_000_000.0);
+    let max_chars = settings.get("accounts.plan_policy_text_chars").and_then(Value::as_i64).unwrap_or(300).clamp(1, 600) as usize;
+
+    let check_obj = |obj: &Map<String, Value>| -> Result<(), (u16, Value)> {
+        for key in ["seats", "concurrency_seats"] {
+            if let Some(n) = obj.get(key).and_then(Value::as_i64) {
+                if n < 1 || n > max_seats {
+                    return Err(e400(format!("plan_policy {key}={n} exceeds accounts.plan_policy_max_seats ({max_seats})")));
+                }
+            }
+        }
+        for key in ["weight", "capacity_weight", "planning_weight"] {
+            if let Some(w) = obj.get(key).and_then(Value::as_f64) {
+                if !w.is_finite() || w < 0.0 || w > max_weight {
+                    return Err(e400(format!("plan_policy {key}={w} exceeds accounts.plan_policy_max_weight ({max_weight})")));
+                }
+            }
+        }
+        for key in ["plan_class", "class", "quote", "owner_quote", "citation"] {
+            if let Some(s) = obj.get(key).and_then(Value::as_str) {
+                if s.chars().count() > max_chars {
+                    return Err(e400(format!("plan_policy {key} length exceeds accounts.plan_policy_text_chars ({max_chars})")));
+                }
+            }
+        }
+        Ok(())
+    };
+
+    if let Some(obj) = policy.as_object() {
+        check_obj(obj)?;
+        if let Some(periods) = obj.get("periods").and_then(Value::as_array) {
+            if periods.len() > max_periods {
+                return Err(e400(format!("plan_policy has {} periods, exceeding accounts.plan_policy_max_periods ({max_periods})", periods.len())));
+            }
+            for item in periods {
+                if let Some(pobj) = item.as_object() {
+                    check_obj(pobj)?;
+                }
+            }
+        }
+    } else if let Some(arr) = policy.as_array() {
+        if arr.len() > max_periods {
+            return Err(e400(format!("plan_policy has {} periods, exceeding accounts.plan_policy_max_periods ({max_periods})", arr.len())));
+        }
+        for item in arr {
+            if let Some(pobj) = item.as_object() {
+                check_obj(pobj)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod account_settings_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    fn tmp_store(tag: &str) -> (PathBuf, DecisionStore) {
+        static N: AtomicU64 = AtomicU64::new(0);
+        let dir = std::env::temp_dir().join(format!("g5-ow-acct-{tag}-{}-{}", std::process::id(), N.fetch_add(1, Ordering::Relaxed)));
+        let _ = fs::remove_dir_all(&dir);
+        let global = dir.join("_global");
+        fs::create_dir_all(&global).unwrap();
+        let store = DecisionStore::new(global.clone(), dir.join("chat"), global);
+        (dir, store)
+    }
+
+    #[test]
+    fn post_accounts_honours_lock_wait_s_and_plan_policy_bounds() {
+        let (dir, store) = tmp_store("bounds");
+        fs::write(store.global_dir().join("settings.json"), json!({
+            "accounts.lock_wait_s": 0.1,
+            "accounts.plan_policy_max_periods": 2,
+            "accounts.plan_policy_max_seats": 4,
+            "accounts.plan_policy_max_weight": 10.0,
+            "accounts.plan_policy_text_chars": 8
+        }).to_string()).unwrap();
+
+        let (_, rev) = load_accounts_state(&store).unwrap();
+        let make_payload = |pp: Value| {
+            let mut m = Map::new();
+            m.insert("action".into(), json!("save"));
+            m.insert("id".into(), json!("acct-1"));
+            m.insert("revision".into(), json!(rev));
+            m.insert("fields".into(), json!({
+                "vendor": "claude", "plan": "max", "count": 1,
+                "good_for": "code", "not_for": "none", "reach": "all",
+                "plan_policy": pp
+            }));
+            m
+        };
+
+        // Exceeds max_periods
+        let err = post_accounts(&store, &make_payload(json!({"periods": [{}, {}, {}]}))).unwrap_err();
+        assert_eq!(err.0, 400);
+        assert!(err.1["error"].as_str().unwrap().contains("accounts.plan_policy_max_periods"));
+
+        // Exceeds max_seats
+        let err = post_accounts(&store, &make_payload(json!({"seats": 5}))).unwrap_err();
+        assert_eq!(err.0, 400);
+        assert!(err.1["error"].as_str().unwrap().contains("accounts.plan_policy_max_seats"));
+
+        // Exceeds max_weight
+        let err = post_accounts(&store, &make_payload(json!({"weight": 11.5}))).unwrap_err();
+        assert_eq!(err.0, 400);
+        assert!(err.1["error"].as_str().unwrap().contains("accounts.plan_policy_max_weight"));
+
+        // Exceeds text_chars
+        let err = post_accounts(&store, &make_payload(json!({"citation": "123456789"}))).unwrap_err();
+        assert_eq!(err.0, 400);
+        assert!(err.1["error"].as_str().unwrap().contains("accounts.plan_policy_text_chars"));
+
+        // Within all bounds succeeds
+        let ok = post_accounts(&store, &make_payload(json!({"periods": [{"seats": 4, "weight": 10.0, "citation": "12345678"}]}))).unwrap();
+        assert_eq!(ok["ok"], json!(true));
+
+        // Lock wait respects accounts.lock_wait_s (0.1s -> refuses 503 under held lock)
+        let lock_file = PathBuf::from(format!("{}.lock", store.global_dir().join("accounts.json").display()));
+        let _held = LockGuard::exclusive_until(&lock_file, Instant::now() + Duration::from_secs(1), LOCK_POLL).unwrap();
+        let (_, rev2) = load_accounts_state(&store).unwrap();
+        let mut p2 = make_payload(json!({"seats": 2}));
+        p2.insert("revision".into(), json!(rev2));
+        let busy = post_accounts(&store, &p2).unwrap_err();
+        assert_eq!(busy.0, 503);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

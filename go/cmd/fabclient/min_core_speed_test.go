@@ -9,12 +9,9 @@ import (
 	"sync"
 	"testing"
 
-	"github.com/akapug/fleet-gen5/go/fabclient"
+	"github.com/akapug/fleet/go/fabclient"
 )
 
-// TestMinCoreSpeedEqualsAndEnvParity verifies gen3 computeoptions.py parity for
-// --min-core-speed=VAL (equals syntax), --min-core-speed VAL, FAB_MIN_CORE_SPEED,
-// last-flag-wins precedence, flag-over-env precedence, and invalid value rejection.
 func TestMinCoreSpeedEqualsAndEnvParity(t *testing.T) {
 	t.Setenv("FAB_HOME", t.TempDir())
 	prevEnv, hadEnv := os.LookupEnv("FAB_MIN_CORE_SPEED")

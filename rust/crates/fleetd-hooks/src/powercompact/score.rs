@@ -1,7 +1,3 @@
-//! A fold's score (gen3 fleetd/hooks/powercompact.py `score_compaction`, `score_unverified_fold` and `record_score`;
-//! compaction.py `_fold_carry`'s `scored` and `prepare_attach`'s `_mark_consumed`), written as the fold's ONE TERMINAL
-//! ROW (task/13433).
-//!
 //! EVERY FOLD IS SCORED ONCE. A SessionStart(compact) answer stages one [`SCORE`] effect: the carried manifest measured
 //! against what the answer carried (status "ok" or "stale"), or the banner it got instead (status "incomplete", with its
 //! reason). Once the answer has reached the seat ([`settle_score`], from crate::settle::answered) the row names its fold by
@@ -12,12 +8,6 @@
 //! scores a fold first writes its row, and a fleetd answer that lands after the client's deadline, or a retry, adds none.
 //! An answer that never reached the seat scores nothing: the client's no-answer row, or the retry that does reach it, is
 //! that fold's outcome.
-//!
-//! gen3 split one fold's rows over two files, fleetd's under `<global>/.state/powercompact` and the client's under the
-//! front's state root (`<global>/fleetd-front/.state/powercompact`, live 12-05: 388 and 62 rows); gen5 writes both in the
-//! front's. FLOORS: the transcript's boundary metrics (`_read_boundary_metrics`: the cost tokens, duration, boundary byte,
-//! post-turn uuids and the first reply's matched refs) are null here, as in the client's row; `<session>.score.json` and
-//! the incident ledger (`record_compaction_incident`) are not written.
 
 use std::path::Path;
 use std::time::{Duration, Instant};
@@ -99,8 +89,7 @@ pub(super) fn effect(fold: &Fold<'_>, manifest: Option<&Map<String, Value>>, del
 }
 
 /// How long a delivered answer's score waits for its fold's own boundary: Claude Code writes it 0.0-0.4 s after the
-/// answer (measured 12-12 over 136 folds). Past it the row names no fold (`fold_id` empty) and is still keyed by the
-/// boundary it follows.
+/// answer. Past it the row names no fold (`fold_id` empty) and is still keyed by the boundary it follows.
 pub const FOLD_WAIT: Duration = Duration::from_secs(3);
 const FOLD_POLL: Duration = Duration::from_millis(50);
 
@@ -138,13 +127,9 @@ pub fn settle_score(state_root: &Path, effect: &ValidatedEffect, fold_wait: Dura
     row.insert("fold_id".into(), Value::String(marks.fold.unwrap_or_default()));
     row.insert("after_fold".into(), Value::String(marks.after.unwrap_or_default()));
     row.insert("scored_at".into(), json!(fleetd_infra::time::UtcTimestamp::now().map_or(0.0, fleetd_infra::time::UtcTimestamp::as_unix_f64)));
-    // Best effort, as gen3's (OSError passed): a row that cannot be written is lost, never the answer.
     let _ = fleetd_seats::carry::record_fold_score(&store_dir(state_root), &Value::Object(row));
 }
 
-/// `_extract_tail_numbers`: the distinct measured numbers in the tail's texts, in order, as gen3's `_MEASURED_NUMBER_RE`
-/// finds them (`(?<![A-Za-z0-9_])(?:\d+(?:/\d+){1,4}|\d[\d,]*(?:\.\d+)?(?:%|ms|s|k|K|M|KB|MB|GB|B)?)(?![A-Za-z0-9_])`,
-/// over ASCII digits; this engine has no lookaround, so the match is walked here), less one-digit bare integers.
 fn measured_numbers(texts: &[String]) -> Vec<String> {
     let mut found: Vec<String> = Vec::new();
     for text in texts {
@@ -218,7 +203,7 @@ mod tests {
     use std::time::Duration;
 
     #[test]
-    fn measured_numbers_read_as_gen3s_pattern() {
+    fn measured_numbers_read_as_priors_pattern() {
         let got = measured_numbers(&["took 31.5s of 13.75s, 42/42 ok, 5KB and 1,234x at 7 and v2 x12 12%".to_string()]);
         assert_eq!(got, ["31.5s", "13.75s", "42/42", "5KB", "12%"]);
         assert_eq!(measured_numbers(&["1/2/3/4/5/6 and 10/20x".to_string()]), ["1/2/3/4/5", "10"]);

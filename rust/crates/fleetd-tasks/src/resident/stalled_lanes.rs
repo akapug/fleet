@@ -1,4 +1,3 @@
-//! One keyed request for adjudication per (Gen5 ref, tip, roster seat). A stale inventory is not an obligation.
 
 use super::{may_nag, Tell};
 use crate::settings::{count, switch};
@@ -32,8 +31,6 @@ struct Knobs {
 }
 
 impl Knobs {
-    /// Unlike the shared `values` (whose undecodable file is every default), a settings file that is there and does not read
-    /// is an error here: no nag on a guess (neon e0f2effb P1). Only an absent file is every default.
     fn read(root: &Path) -> Result<Option<Self>, String> {
         let v = strict_values(root)?;
         if !switch(&v, "bones.stalled_lanes.enabled", false)? {
@@ -245,7 +242,7 @@ impl Tick {
             let digest = fleetd_infra::crypto::sha256_hex(
                 &serde_json::to_vec(tuple.as_ref()).map_err(|e| e.to_string())?,
             );
-            let key = format!("bones/stalled-lanes/gen5/{digest}");
+            let key = format!("bones/stalled-lanes/current/{digest}");
             let text = format!("[ACT] @{seat} please adjudicate stalled lane {r} at {tip}: say whether to carry it, hand it back, or retire it. This notice does not authorize a land.");
             match (self.tell)(seat, &text, &key) {
                 Ok(()) => {
@@ -325,7 +322,6 @@ pub fn mount(
 mod knob_tests {
     use super::*;
 
-    /// neon e0f2effb P1: a settings file that does not read was every default; for a nagger that is a guess.
     #[test]
     fn a_settings_file_that_does_not_read_is_an_error_and_an_absent_one_is_every_default() {
         let root = std::env::temp_dir().join(format!("stalled-knobs-{}", std::process::id()));

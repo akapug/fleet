@@ -1,12 +1,3 @@
-//! `cli.run` for `fleet chat seats` and `fleet chat claims` on Duty 9 (`fleetd-chat`), lifted from
-//! gen3 `rust/crates/fleetd-bin/src/cli_chat_read.rs` and adapted to gen5's `ChatDuty`, `SeatSide`,
-//! `roster::roster_checked`, `owedindex::query_batch`, and the custody book `fab work claim` writes (`fleetd_infra::claimsbook`).
-//!
-//! Known gen3 defects cured in this lift:
-//! - `ba75d5f5ab`: one seat's unreadable verdict is that row's `Unknown`, never the whole roster aborted.
-//! - `5c9aeff10c` / `2bf11eb924`: claim holder liveness reads from the seat census + verdict (`SeatSide::holder_liveness`),
-//!   never from an argv name walk.
-//! - Gen5 custody book rule: expiry is judged by wall-clock `exp_wall`, never boot-scoped `exp_mono`.
 
 use crate::beaconcensus::SeatSide;
 use crate::owedindex::{self, Query};
@@ -20,16 +11,12 @@ use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
-/// gen3 `roster_view.py` `USAGE`.
 const SEATS_USAGE: &str =
     "usage: fleet chat seats [--all] [--room R]  (the roster: presence, pending, home room, status; --all shows absent seats)";
-/// gen3 `verbs.py` `chat_seats`' second usage line.
 const SEATS_FOR_USAGE: &str =
     "       fleet chat seats --for <tip|meld room|review row> [--json]  (who can take that review now, and the one reason each other seat can't)";
-/// gen3 `roster_view.py` warning when the roster did not validate.
 const ROSTER_FAILED: &str =
     "  ⚠ THE ROSTER DID NOT VALIDATE — the rows below are RAW and unverified. Fix the roster before trusting this screen.";
-/// gen3 `claims_view.py` `USAGE`.
 const CLAIMS_USAGE: &str =
     "usage: fleet chat claims [--json]  (the live leases; the `lease` field is YOUR OWN token, shown only for rows this seat holds)";
 
@@ -265,7 +252,6 @@ pub fn serve_seats(
                 continue;
             }
         }
-        // Cure gen3 ba75d5f5ab: one seat's unread verdict is its own Unknown, never the whole roster aborted.
         let (state, reason) = match seats_side {
             Some(side) => match side.seat_verdict(&seat) {
                 Ok(pair) => pair,
@@ -702,13 +688,12 @@ mod tests {
         assert_eq!(a.rc, 0);
         assert!(a.lines.iter().any(|l| l.contains("THE SEAT LIST IS UNKNOWN")), "{:?}", a.lines);
 
-        // Cure ba75d5f5ab: one seat's failed verdict does not abort the whole roster.
         let now = now_epoch();
         std::fs::write(
             dir.join(".roster.json"),
             json!({
-                "good-seat": {"project": "gen5", "home_room": "fleet-rebuild", "last_seen": now},
-                "bad-seat": {"project": "gen5", "home_room": "fleet-rebuild", "last_seen": now}
+                "good-seat": {"project": "current", "home_room": "fleet-main", "last_seen": now},
+                "bad-seat": {"project": "current", "home_room": "fleet-main", "last_seen": now}
             })
             .to_string(),
         )
@@ -739,17 +724,13 @@ mod tests {
         std::fs::write(
             dir.join(".roster.json"),
             json!({
-                "seat-a": {"project": "gen5", "home_room": "lab-one", "last_seen": now},
-                "seat-b": {"project": "gen5", "home_room": "lab-two", "last_seen": now}
+                "seat-a": {"project": "current", "home_room": "lab-one", "last_seen": now},
+                "seat-b": {"project": "current", "home_room": "lab-two", "last_seen": now}
             })
             .to_string(),
         )
         .unwrap();
 
-        // gen3 grammar: `fleet chat seats [--room R]` (SEATS_USAGE) serves one room's roster, the
-        // '#' prefix trimmed (chat_read.rs:229). The argv row owed:staging-scenario:fleet chat seats
-        // --room R is stale (seeded bb83b1432b 12-04, before lift 0e6b02342f 12-08); this pins the
-        // served grammar.
         let a = serve_seats(&store, &settings, None, &w(&["--room", "lab-one"]));
         assert_eq!(a.rc, 0);
         let joined = a.lines.join("\n");

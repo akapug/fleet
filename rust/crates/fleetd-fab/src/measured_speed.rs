@@ -1,26 +1,8 @@
-//! A node's measured core speed: gen3 fabd/executors.py `NodeRunner.measured_speeds` over gen5's completed-job walls.
-//!
-//! Evidence is the same work timed on two or more nodes: one group per project, repo and kind identity (`kind_id`, gen3
-//! kinduse kind_of, the key gen3's resourceuse.Book.shared_commands groups by), each node's median of its newest
-//! placement.finish_runs_kept walls times its declared core speed (1.0 when it declares none), that work's wall at core
-//! speed 1.0. A node's comparison is the log of the other nodes' median of that figure over its own: 0 when it runs as
-//! its catalog says. A group whose median figure is under placement.measured_speed_min_wall_s is left out (its wall is
-//! the launch, not the cores). A wall a job declared it expected (`expected_wall_ms`, a gen5 submit field) is a
-//! comparison of its own, ln(expected / actual). Each comparison weighs 0.5 per placement.measured_speed_half_life_s
-//! since the node's newest run of that work, and the declared speed is the prior, worth placement.measured_speed_prior
-//! comparisons at 0: the factor is exp(sum(weight x comparison) / (sum(weight) + prior)), bounded to
-//! [placement.measured_speed_factor_min, placement.measured_speed_factor_max], so it is never zero and it returns to the
-//! declared speed as its evidence ages. A half-life of 0 turns it off: placement reads the catalog.
-//!
-//! 12-11: gen5 weighed every sample in a one-hour window alike and kept them in memory only, so a slow run counted in
-//! full until it fell out of the window, and every restart read every node at its declared speed. The walls now live in
-//! the store (sqlite_store's gen5_wall_samples table) and age by the half-life.
 
 use crate::store::{StoreSnapshot, WallSample};
 use crate::FabConfig;
 use std::collections::BTreeMap;
 
-/// What the estimator reads of the config: gen3's placement.measured_speed_* and finish_runs_kept.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct SpeedPolicy {
     pub half_life_ms: u64,

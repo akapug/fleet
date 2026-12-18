@@ -1,12 +1,3 @@
-//! `fab task update` (gen3 fleetd/taskverbs.py: `parsed`'s update leg, `_mutate`'s, `_clock_fields`, `_moved_project` and
-//! `_move_fields`): one row's priority, its project, or its clock, as one witnessed whole row published under the
-//! record's lock with event `update`, which leaves `touched` as the clock leg set it.
-//!
-//! Not bound here: the authored project lead (gen3 seats.ops.project_lead over projectstate.lead_of, and the late rung's
-//! lead_for_row with owner_cannot_act) is duty 3's registry read, which gen5 has not built; an unread lead confers no
-//! authority, so a clock move by a seat that is neither the row's owner nor `seats.integrator_seat` is refused, as gen3
-//! refuses it when the authored team does not read. The auto-meld notice gen3 sends after a P0/P1 move is not sent here
-//! (no task verb in gen5 sends it yet).
 
 use crate::argv::{Opt, Parsed};
 use crate::goals::{self, Stop};
@@ -18,7 +9,6 @@ use fleetd_infra::duty::Roster;
 use serde_json::{json, Map, Value};
 use std::path::Path;
 
-/// gen3 `parsed`'s update options plus repeatable label edits (`--add-label` / `--remove-label`).
 pub(crate) const OPTS: [Opt; 7] = [
     Opt("--priority", "priority", true, false),
     Opt("--project", "project", true, false),
@@ -35,7 +25,6 @@ pub(crate) const LABEL_APPENDS: [&str; 2] = ["add_label", "remove_label"];
 /// Maximum length of a user task/goal label.
 const LABEL_MAX: usize = 64;
 
-/// The fleet's own project tag, which needs no registry (gen3 taskrows.OWN_PROJECT).
 pub(crate) const OWN_PROJECT: &str = "fleet";
 
 /// argparse's `choices=` for --priority: the ranks `tasks.priorities` names.
@@ -47,8 +36,6 @@ pub(crate) fn refused_choice(settings: &Settings, dest: &str, value: &str) -> Op
     Some(format!("invalid choice: {} (choose from {})", repr(value), ranks.join(", ")))
 }
 
-/// The reason, as every leg of gen3's update reads it (taskverbs.py `_mutate`, `_move_fields`, `_clock_fields`): its
-/// whitespace collapsed and its length whole, so a correction past a field's length is still a correction.
 pub(crate) fn because(got: &Parsed) -> String {
     collapse(flag(&got.opts, "because").unwrap_or(""))
 }
@@ -132,7 +119,6 @@ pub(crate) fn label_args(got: &Parsed) -> (Vec<String>, Vec<String>) {
     label_lists(&got.opts)
 }
 
-/// gen3 `parsed`'s update checks, read after its argparse and before the id is.
 pub(crate) fn checked(got: &mut Parsed, settings: &Settings) -> Result<(), String> {
     let labels = labels_asked(got);
     let asked = ["priority", "project", "due", "recheck"]
@@ -170,9 +156,6 @@ pub(crate) fn checked(got: &mut Parsed, settings: &Settings) -> Result<(), Strin
     Ok(())
 }
 
-/// gen3 `_moved_project`: the project a move or an add may name: `fleet`, or a name `<state root>/registry.json`
-/// publishes (a key of its `projects`, or a project's `name`). An absent registry publishes none; one that does not
-/// read is UNREAD, and the name is refused rather than guessed.
 pub(crate) fn moved_project(root: &Path, name: &str) -> Result<String, String> {
     let name = name.trim();
     if name.is_empty() {
@@ -226,14 +209,11 @@ fn editable_row<'a>(r: &'a Record, id: &str, scope: Option<&str>) -> Result<&'a 
     Ok(current)
 }
 
-/// Write the bounded stand-down shape gen3's taskrows reader and Gen5's standdown_hold consume. This is not a
-/// lifecycle or clock edit: it changes the hold and appends its witness without touching the row's other fields.
 pub(crate) fn standdown(record: &mut Record, id: &str, by: &str, got: &Parsed, scope: Option<&str>) -> Result<Done, String> {
     let reason = collapse(&got.text.join(" "));
     if reason.is_empty() {
         return Err("standdown needs a non-empty reason".into());
     }
-    // Gen3 standdown_contract caps the rendered payload at 4000 characters, excluding the numeric until.
     if reason.chars().count() + by.chars().count() + "reason".len() + "by".len() > 4000 {
         return Err("stand-down reason and author exceed the record's 4000-character bound".into());
     }
@@ -264,7 +244,6 @@ pub(crate) fn standdown(record: &mut Record, id: &str, by: &str, got: &Parsed, s
     })
 }
 
-/// gen3 `_mutate`'s update leg, under the record's lock: the clock, the project, or the priority.
 pub(crate) fn update(
     record: &mut Record,
     id: &str,
@@ -315,13 +294,12 @@ pub(crate) fn update(
         };
         stamp(&mut row, "update", by, Value::from(note), now);
         row.insert("rev".into(), Value::from(current.get("rev").and_then(Value::as_u64).unwrap_or(0) + 1));
+        crate::automeld::prepare(&mut row, "update", by, &r.settings);
         r.publish(row, Expect::Row(&current))?;
         Ok(Done::Wrote(message))
     })
 }
 
-/// gen3 `_clock_fields`: a witnessed clock revision through Follow's own revise, each deadline moved at most
-/// `task.due_move_max_h` past the one it replaces (an expired due is measured from now, and says so).
 fn clock_fields(
     r: &Record,
     row: &Row,
@@ -352,6 +330,9 @@ fn clock_fields(
     let limit = r.settings.due_move_max_h * 3600.0;
     let mut rebased = false;
     for key in ["due", "recheck_s"] {
+        if key == "recheck_s" && !fields.contains_key("recheck") {
+            continue;
+        }
         let Some(mut new_at) = after[key].as_f64() else { continue };
         let mut old_at = before[key].as_f64();
         if key == "recheck_s" {
@@ -378,8 +359,6 @@ fn clock_fields(
     Ok(new)
 }
 
-/// gen3 `_move_fields`: the row retagged to `target` with its witnessed project_move, and the tag it had; None when it
-/// already carries it. A row's `about` wins over its `project` as its tag, so it moves too.
 pub(crate) fn move_fields(row: &Row, target: &str, by: &str, now: f64, why: &str) -> Option<(Row, Option<String>)> {
     let tag = |k: &str| row.get(k).and_then(Value::as_str).filter(|v| !v.is_empty());
     let old = tag("about").or_else(|| tag("project")).map(str::to_owned).or_else(|| {

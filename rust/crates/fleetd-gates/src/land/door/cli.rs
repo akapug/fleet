@@ -1,5 +1,3 @@
-//! Native CLI entrypoint for the Gen5 Land Door engine (`fleetd land-door <subcmd>`).
-//!
 //! Exposes machine-readable JSON subcommands backed directly by
 //! `fleetd_gates::land::door::{journal,state,plan,merge,driver}`.
 
@@ -74,8 +72,6 @@ pub fn run_with_io(
         "train" => super::train::cli_run(rest, stdout)
             .map_err(|(code, msg)| CliErr { code, msg }),
         "status" => cmd_status(rest, stdout),
-        // The kept Gen5 land reporter reads locally, even when the front is down. Share the native
-        // Fab-home resolver without requiring a resident call or a seat key just to read the report.
         "report-fab-home" => cmd_report_fab_home(rest, stdout),
         "rung" => super::super::rung::cli_run(rest, stdin, stdout).map_err(CliErr::usage),
         "push-hook" => crate::pushhook::cli_dispatch(rest, stdin, stdout).map_err(CliErr::runtime),
@@ -317,7 +313,7 @@ fn cmd_enqueue(args: &[String], stdout: &mut dyn Write) -> Result<i32, CliErr> {
     let mut priority = "normal".to_owned();
     let mut queued_at = now_unix_s();
     let mut touched_paths: Vec<String> = Vec::new();
-    let mut touches_gen3_commit_pin = false;
+    let mut touches_prior_commit_pin = false;
     let mut caller_declared_irreversible = false;
     let mut agreement_id: Option<String> = None;
     let mut agreement_family: Option<String> = None;
@@ -341,7 +337,7 @@ fn cmd_enqueue(args: &[String], stdout: &mut dyn Write) -> Result<i32, CliErr> {
             "--touched-path" => {
                 touched_paths.push(next_val(args, &mut i, "--touched-path")?.to_owned())
             }
-            "--touches-gen3-commit-pin" => touches_gen3_commit_pin = true,
+            "--touches-prior-commit-pin" => touches_prior_commit_pin = true,
             "--caller-declared-irreversible" => caller_declared_irreversible = true,
             "--agreement-id" => {
                 agreement_id = Some(next_val(args, &mut i, "--agreement-id")?.to_owned())
@@ -394,7 +390,7 @@ fn cmd_enqueue(args: &[String], stdout: &mut dyn Write) -> Result<i32, CliErr> {
 
     let reversible = derive_reversible(
         &touched_paths,
-        touches_gen3_commit_pin,
+        touches_prior_commit_pin,
         caller_declared_irreversible,
         &settings,
     );
@@ -420,7 +416,7 @@ fn cmd_enqueue(args: &[String], stdout: &mut dyn Write) -> Result<i32, CliErr> {
         priority: normalized_priority.clone(),
         queued_at,
         touched_paths,
-        touches_gen3_commit_pin,
+        touches_prior_commit_pin,
         caller_declared_irreversible,
         agreement: agreement.clone(),
         builder_gate: builder_gate.clone(),
@@ -552,7 +548,7 @@ fn cmd_merge_file(
             let raw = read_required_utf8(&p)?;
             MergePolicy::from_json(&raw).map_err(CliErr::runtime)?
         }
-        None => MergePolicy::default_gen5(),
+        None => MergePolicy::default_current(),
     };
 
     let rule = policy.rule_for(&path);
@@ -607,7 +603,7 @@ fn cmd_merge_file(
                 &json!({
                     "status": "pinned",
                     "path": path,
-                    "gen3_commit": sha,
+                    "prior_commit": sha,
                 }),
             )?;
             Ok(0)
@@ -648,7 +644,7 @@ fn cmd_plan_delta(
     let mut repo: Option<PathBuf> = None;
     let mut tree: Option<String> = None;
     let mut gate_env_digest: Option<String> = None;
-    let mut gen3_commit_pin: Option<String> = None;
+    let mut prior_commit_pin: Option<String> = None;
     let mut raw_selections: Vec<(String, Vec<String>)> = Vec::new();
     let mut toolchain_paths: Vec<String> = Vec::new();
     let mut changed_paths: Vec<String> = Vec::new();
@@ -665,8 +661,8 @@ fn cmd_plan_delta(
             "--gate-env-digest" => {
                 gate_env_digest = Some(next_val(args, &mut i, "--gate-env-digest")?.to_owned())
             }
-            "--gen3-commit-pin" => {
-                gen3_commit_pin = Some(next_val(args, &mut i, "--gen3-commit-pin")?.to_owned())
+            "--prior-commit-pin" => {
+                prior_commit_pin = Some(next_val(args, &mut i, "--prior-commit-pin")?.to_owned())
             }
             "--selection" => {
                 let spec = next_val(args, &mut i, "--selection")?;
@@ -724,8 +720,8 @@ fn cmd_plan_delta(
         if let Some(g) = doc.get("gate_env_digest").and_then(Value::as_str) {
             gate_env_digest = Some(g.to_owned());
         }
-        if let Some(p) = doc.get("gen3_commit_pin").and_then(Value::as_str) {
-            gen3_commit_pin = Some(p.to_owned());
+        if let Some(p) = doc.get("prior_commit_pin").and_then(Value::as_str) {
+            prior_commit_pin = Some(p.to_owned());
         }
         if let Some(arr) = doc.get("changed_paths").and_then(Value::as_array) {
             for item in arr {
@@ -789,8 +785,8 @@ fn cmd_plan_delta(
     let tree = tree.ok_or_else(|| CliErr::usage("plan-delta: --tree is required"))?;
     let gate_env_digest = gate_env_digest
         .ok_or_else(|| CliErr::usage("plan-delta: --gate-env-digest is required"))?;
-    let gen3_commit_pin = gen3_commit_pin
-        .ok_or_else(|| CliErr::usage("plan-delta: --gen3-commit-pin is required"))?;
+    let prior_commit_pin = prior_commit_pin
+        .ok_or_else(|| CliErr::usage("plan-delta: --prior-commit-pin is required"))?;
     if specs.is_empty() {
         return Err(CliErr::usage(
             "plan-delta: at least one --selection is required",
@@ -812,7 +808,7 @@ fn cmd_plan_delta(
             &sel_refs,
             &tc_refs,
             &gate_env_digest,
-            &gen3_commit_pin,
+            &prior_commit_pin,
         )
         .map_err(CliErr::runtime)?;
         driver_digests.insert(spec.selection_id.clone(), driver_digest);
@@ -846,7 +842,7 @@ fn cmd_plan_delta(
             entries: sel_entries,
             toolchain_inputs: tc_entries,
             gate_env_digest: gate_env_digest.clone(),
-            pinned_gen3_commit: Some(gen3_commit_pin.clone()),
+            pinned_prior_commit: Some(prior_commit_pin.clone()),
         });
     }
 

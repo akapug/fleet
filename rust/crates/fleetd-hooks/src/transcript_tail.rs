@@ -1,6 +1,3 @@
-//! Bounded LRU incremental transcript tail cache (gen3 `fleetd/hooks/turnresponse.py`
-//! `_bounded_transcript_snapshot`, `punt.tail_hold_bytes` + `punt.tail_hold_verify_bytes`).
-//!
 //! Under the harness's append-only transcript contract, repeated hook calls on a growing session
 //! transcript (`PreToolUse` `turn_door`, `UserPromptSubmit` `owner_provenance` / `ownerwords` /
 //! `prompt_hold`, `Stop` `saiddone.turn` / `turn_door`, `state_claim.session_read`,
@@ -60,7 +57,6 @@ pub const DEFAULT_IDLE_S: u64 = 600;
 pub const DEFAULT_IDLE: Option<Duration> = Some(Duration::from_secs(DEFAULT_IDLE_S));
 /// Catalog max for `punt.tail_hold_idle_s` (1 day).
 const MAX_IDLE_S: u64 = 86_400;
-/// Git racy-clean window (2 s, matching gen3 `fleetd.stat_racy_s` and `fleetd-chat/src/statkey.rs`).
 const RACY_NS: i64 = 2_000_000_000;
 
 /// One bounded transcript tail read.
@@ -1158,6 +1154,28 @@ pub fn find_prompt_in_tail(
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
                     .put(path.to_path_buf(), built.clone(), idle, now);
+                // The same bounded tail window answers the shared `read_tail` readers next (said-done's Stop `saiddone.turn`,
+                // ownerwords, prompt_hold, state_claim). Hand it to the tail cache instead of dropping it with `got`: a Stop right
+                // after this prompt upload read the same 4 MiB again.
+                if let (Some(m), Some(c)) = (mtime_opt, ctime_opt) {
+                    cache().lock().unwrap_or_else(|e| e.into_inner()).put(
+                        path.to_path_buf(),
+                        Entry {
+                            dev,
+                            ino,
+                            size,
+                            file_start: got.file_start,
+                            mtime_ns: m,
+                            ctime_ns: c,
+                            settled_proof: settled,
+                            last_access: now,
+                            bytes: Arc::clone(&got.bytes),
+                        },
+                        hold_budget,
+                        idle,
+                        now,
+                    );
+                }
             }
             built
         }

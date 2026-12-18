@@ -13,7 +13,7 @@ import (
 	"sync/atomic"
 	"testing"
 
-	"github.com/akapug/fleet-gen5/go/fabclient"
+	"github.com/akapug/fleet/go/fabclient"
 )
 
 func captureRouted(args []string) (int, string, string) {
@@ -47,7 +47,7 @@ func captureRouted(args []string) (int, string, string) {
 
 func startRouteStub(t *testing.T, handler func(op string, req map[string]any) map[string]any) string {
 	t.Helper()
-	dir, err := os.MkdirTemp("/tmp", "gen5-cmd-route-")
+	dir, err := os.MkdirTemp("/tmp", "current-cmd-route-")
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -1,30 +1,3 @@
-//! Duty 2's seat-wake Tick and `seat-wake` projection on duty 5's clock (gen3 `fleetd/bones/seatwake.py` `mount`).
-//!
-//! Each look (`bones.seat_wake.look_s`):
-//!   RELAUNCH    finishes or names a relaunch its resident did not live to finish, and fires a queued turn-end relaunch.
-//!   LIVE SET    every `seats.live_set_every_s`, the seats with a live main process this boot, written to
-//!               `<global>/.state/resume-live-set/<boot id>.json` in gen 1's shape only when it moved (gen3 `live_set`): a
-//!               member not read live is carried `seats.live_set_carry_s` (one day; gen3's seven let a set carry seats
-//!               a week dead into the next boot pass, meta 1dbe3688 12-13), a live member is re-stamped each
-//!               `seats.live_set_refresh_s`, and one a complete census finds dead this boot is dropped. The earlier boot's
-//!               set seeds this boot's once, when this boot's is first written; from then on this boot's own set is the only
-//!               carry source, so a member it dropped stays dropped. This is the writer the boot pass reads after the next
-//!               reboot; without it the pass has no members and wakes nothing.
-//!   BOOT PASS   ONCE PER BOOT ID (gen3 `boot_pass`), when `seats.seat_wake` is on: after the pane host first answers and
-//!               `fleet_wake.boot_settle_s` more have passed, the members of the newest live set an EARLIER boot wrote are
-//!               judged through duty 2's boot pass, and the pass is recorded in `.state/seat-wake.json` (`boot_id`,
-//!               `done_at`, `boot`), so every later look this boot reads "ran this boot" and judges nothing again.
-//!
-//! WHAT THE TICK NEVER DOES (lane/gen5-d2-idle-assigned-seatwake-1210). The port it replaces judged EVERY registered seat
-//! on EVERY look with no rest gate, so a CRASHED seat under an owner's rest read `resume`, spent a counted start, and was
-//! emitted again each 30 s. Now: a resting seat is a quiet skip (the boot pass reads the rest record itself, as gen3's
-//! resume door did), a desired-down record is a quiet skip, a fleet hold written this boot (`.state/fleet-hold`) holds
-//! every start, and a seat is judged at most once a boot. The ONCE-A-BOOT pass starts each CRASHED member of the pre-boot
-//! live set through `fleet seat resume` (meta 3d6e75a0, 12-13: a power outage comes back unattended; vendor-cli members
-//! judged by SeatsDuty::boot_eval), capped by fleet_wake.resume_tries_per_boot; a wake on a running box starts nothing.
-//! NOT PORTED, said here so silence is not read as health: gen3's headless supervisor (`supervise`, each look
-//! over `seats.supervise_hosts`), the live set's session and pane notes and orphan re-adopt, and the width report's
-//! telemetry rows (its reader — `fleet_wake.width_report_s` — is wired: `Tick::width_reading`, gen3 seatwake.py:780).
 
 use crate::wake::boot::{Action, PassConfig, PassHooks, PassRow, SeatEval};
 use crate::wake::live_set::{HOLD_MARKER, LIVE_DIR, RECORD};
@@ -39,9 +12,7 @@ use std::time::{Duration, UNIX_EPOCH};
 
 pub const TICK: &str = "timer:kernel:tick:seat-wake";
 pub const PROJECTION: &str = "seat-wake";
-/// Who the waker's own acts are by (gen3 seatwake.py `SENDER`).
 pub const SENDER: &str = "seat-wake";
-/// Who the boot pass's starts are counted as (gen3 `_boot_acts(by="boot")`): never `hand`, so the restart cap holds.
 pub const BOOT_BY: &str = "boot";
 /// The event seat-health emits when a mass crash rises (crate::healthtick::CrashWatch), and who the waker's pass over it is
 /// by: never `hand`, so the restart cap (fleet_wake.resume_tries_per_boot) bounds it with the boot pass.
@@ -50,7 +21,6 @@ pub const MASS_CRASH_BY: &str = "mass-crash";
 const DUTY: u8 = 2;
 const DOC: &str = "the seat waker: live set, post-reboot resume and the headless supervisor";
 
-/// The waker's settings, by gen3's names; every threshold is one (shipped_fleet.json carries each default and bound).
 #[derive(Clone, Debug)]
 pub struct Settings {
     pub enabled: bool,
@@ -65,12 +35,8 @@ pub struct Settings {
     pub live_set_carry_s: f64,
     /// `fleet_wake.boot_settle_s`.
     pub boot_settle_s: f64,
-    /// `fleet_wake.width_report_s`: the seconds after this boot's pass the waker reports one width line per
-    /// seat it resumed (gen3 seatwake.py `width_report`, :780; task/12024: a seat back at zero lanes sat an
-    /// hour under width without the report ever coming).
+    pub proxy_wait_s: f64,
     pub width_report_s: f64,
-    /// `proxy.rerender_follow` (gen3 `seatwake.py:257`): whether this look brings each proxied seat's
-    /// proxy config to today's render at its turn boundary. Off by default, as gen3 reads it (`is True`).
     pub rerender_follow: bool,
     /// `seats.mass_crash_auto_resume`: whether a mass crash seat-health raised is resumed by this waker on its own.
     pub mass_crash_auto_resume: bool,
@@ -91,9 +57,8 @@ impl Settings {
             live_set_refresh_s: num("seats.live_set_refresh_s", 3600.0),
             live_set_carry_s: num(crate::wake::live_set::CARRY_KEY, crate::wake::live_set::CARRY_DEFAULT_S),
             boot_settle_s: num("fleet_wake.boot_settle_s", 90.0),
+            proxy_wait_s: num("fleet_wake.proxy_wait_s", 20.0),
             width_report_s: num("fleet_wake.width_report_s", 600.0),
-            // gen3 reads the gate as `is True`: only an explicit boolean on follows, so an absent or
-            // non-boolean setting leaves it off (the pre-port behaviour, which a person's flag can still do).
             rerender_follow: s.raw("proxy.rerender_follow").and_then(Value::as_bool).unwrap_or(false),
             mass_crash_auto_resume: s.raw("seats.mass_crash_auto_resume").and_then(Value::as_bool).unwrap_or(true),
             mass_crash_window_s: num("seats.mass_crash_window_s", 300.0),
@@ -104,12 +69,9 @@ impl Settings {
 #[derive(Default)]
 struct State {
     last_rows: Vec<PassRow>,
-    /// What the last look that found a lost relaunch said (gen3 `last["relaunch"]`).
     relaunch: Option<String>,
-    /// The last live-set and boot-pass readings (gen3 `last["live_set"]`, `last["boot"]`).
     live: Option<String>,
     boot: Option<String>,
-    /// The last look's width report reading (gen3 `last["width"]`).
     width: Option<String>,
     /// The last proxy-follow reading (`proxy.rerender_follow`), for the projection.
     follow: Option<String>,
@@ -124,9 +86,9 @@ pub(crate) struct LiveHooks<'a> {
     census: crate::census::Census,
     records: BTreeMap<String, Option<Map<String, Value>>>,
     members: Vec<String>,
-    /// `seats.reattach_orphans`: the pass rebinds each member before it judges any (gen3 boot pass: `fleet seat rebind
-    /// --all --apply` first), so a seat whose pane host restored its process is bound, never started twice.
     reattach: bool,
+    /// `fleet_wake.proxy_wait_s` for proxied seat resumes in this boot pass.
+    proxy_wait_s: f64,
     /// What that rebind moved, for the reading.
     pub(crate) rebound: Vec<String>,
 }
@@ -135,13 +97,32 @@ pub(crate) struct LiveHooks<'a> {
 pub(crate) fn tick_hooks<'a>(duty: &'a SeatsDuty, members: &[String]) -> LiveHooks<'a> {
     let reg = duty.register();
     let records = members.iter().map(|s| (s.clone(), reg.get_map(s).ok().flatten())).collect();
-    LiveHooks { duty, census: duty.walk_census(), records, members: members.to_vec(), reattach: false, rebound: Vec::new() }
+    LiveHooks { duty, census: duty.walk_census(), records, members: members.to_vec(), reattach: false, proxy_wait_s: 20.0, rebound: Vec::new() }
 }
 
 impl LiveHooks<'_> {
     pub(crate) fn reattaching(mut self, on: bool) -> Self {
         self.reattach = on;
         self
+    }
+
+    pub(crate) fn with_proxy_wait(mut self, wait_s: f64) -> Self {
+        self.proxy_wait_s = if wait_s.is_finite() && wait_s >= 0.0 { wait_s } else { 20.0 };
+        self
+    }
+}
+
+fn wait_for_proxy_port(port: u16, wait_s: f64) -> bool {
+    let addr = std::net::SocketAddr::from(([127, 0, 0, 1], port));
+    let deadline = std::time::Instant::now() + fleetd_infra::time::safe_duration_secs(wait_s.max(0.0));
+    loop {
+        if std::net::TcpStream::connect_timeout(&addr, Duration::from_millis(200)).is_ok() {
+            return true;
+        }
+        if std::time::Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(100).min(deadline.saturating_duration_since(std::time::Instant::now())));
     }
 }
 
@@ -167,18 +148,28 @@ impl<'a> PassHooks for LiveHooks<'a> {
     fn eval_seat(&mut self, seat: &str) -> SeatEval {
         let record = self.records.get(seat).cloned().flatten();
         let has_record = record.is_some();
-        // A desired-down record is the owner's word that the seat stays down (gen3 resume.plan's refusal): a quiet skip. The
-        // rest record is read by the boot pass itself (wake::boot::run_pass_with_mode), for every caller.
         let down = record.as_ref().and_then(crate::wake::rest::down_of).map(|d| crate::wake::rest::describe_down(&d));
         match self.duty.boot_eval(seat, &self.census) {
             Ok((state, why)) => SeatEval { has_record, record_error: None, state, state_reason: why, resume_refusal: down, drain_rest: None },
             Err(e) => SeatEval { has_record, record_error: Some(e.clone()), state: "Unknown".into(), state_reason: e, resume_refusal: down, drain_rest: None },
         }
     }
-    /// A Crashed member of the pre-boot live set comes back through `fleet seat resume`, as the waker's own act (gen3
-    /// seatwake `_boot_acts`; meta 3d6e75a0 12-13: a power outage must come back unattended). Capped by
-    /// fleet_wake.resume_tries_per_boot; `seats.seat_wake` off acts on nothing.
+    /// A Crashed member of the pre-boot live set comes back through `fleet seat resume`, as the waker's own act.
     fn start_seat(&mut self, seat: &str) -> Result<String, String> {
+        if let Some(port) = self
+            .records
+            .get(seat)
+            .and_then(|r| r.as_ref())
+            .and_then(crate::proxy::proxy_port)
+            .and_then(|p| u16::try_from(p).ok())
+        {
+            if !wait_for_proxy_port(port, self.proxy_wait_s) {
+                return Err(format!(
+                    "{seat}'s proxy port {port} did not answer within fleet_wake.proxy_wait_s ({}s)",
+                    self.proxy_wait_s
+                ));
+            }
+        }
         self.duty.boot_resume_as_kernel(seat)
     }
     fn prove_live(&mut self, seat: &str) -> Result<(), String> {
@@ -192,19 +183,12 @@ impl<'a> PassHooks for LiveHooks<'a> {
     }
 }
 
-/// gen3 `boot_id`: None when it does not read, which every step reads as "nothing proves a reboot" and acts on nothing.
 pub(crate) fn host_boot_id() -> Option<String> {
-    fleetd_infra::fs::read_regular(Path::new("/proc/sys/kernel/random/boot_id"))
-        .ok()
-        .and_then(|b| String::from_utf8(b).ok())
-        .map(|s| s.trim().to_owned())
-        .filter(|s| !s.is_empty())
+    fleetd_infra::proc::host_boot_id()
 }
 
-/// gen3 `boot_epoch`: /proc/stat's btime.
 pub(crate) fn host_btime() -> Option<f64> {
-    let stat = fleetd_infra::fs::read_regular(Path::new("/proc/stat")).ok().and_then(|b| String::from_utf8(b).ok())?;
-    stat.lines().find_map(|l| l.strip_prefix("btime "))?.trim().parse().ok()
+    fleetd_infra::proc::host_boot_epoch()
 }
 
 fn stamp(at: f64) -> String {
@@ -215,14 +199,12 @@ fn state_dir(global: &Path) -> std::path::PathBuf {
     global.join(".state")
 }
 
-/// gen3 `held`: a fleet hold written this boot (gen 1's marker), which holds every automatic start until the next reboot.
 pub fn held(global: &Path, btime: Option<f64>) -> bool {
     let Ok(at) = std::fs::metadata(state_dir(global).join(HOLD_MARKER)).and_then(|m| m.modified()) else { return false };
     let at = at.duration_since(UNIX_EPOCH).map_or(0.0, |d| d.as_secs_f64());
     btime.is_some_and(|b| at >= b)
 }
 
-/// gen3 `pre_boot`: {seat: entry} of the newest live set an EARLIER boot wrote; empty when there is none or it won't read.
 pub fn pre_boot(global: &Path, boot: &str) -> BTreeMap<String, Value> {
     let Ok(entries) = std::fs::read_dir(state_dir(global).join(LIVE_DIR)) else { return BTreeMap::new() };
     let newest = entries
@@ -244,7 +226,6 @@ pub fn pre_boot(global: &Path, boot: &str) -> BTreeMap<String, Value> {
 /// Each seat with a live main process this boot, and the sessions its mains hold (None: a main that names none).
 pub type Live = BTreeMap<String, Vec<Option<String>>>;
 
-/// The census's live mains by seat (gen3 `census["by_seat"]`, children dropped).
 pub fn live_of(census: &crate::census::Census) -> Live {
     census
         .by_seat
@@ -254,16 +235,6 @@ pub fn live_of(census: &crate::census::Census) -> Live {
         .collect()
 }
 
-/// gen3 `live_set`: rewrite this boot's live set when it moved; -> a one-line reading. `complete` is the census's own
-/// "every source read" (a member live this boot that a complete census finds dead is dropped, never carried).
-///
-/// THE SEED IS READ ONCE (lane/liveset-stamp-live-1213, a departure from gen3, which merged the earlier boot's set on every
-/// write): the earlier boot's members are carried into this boot's set only when this boot's set does not exist yet. gen3's
-/// merge on every write undid the drop: the write after a member was dropped found it missing from this boot's set and
-/// carried it again from the earlier boot's, with that boot's stale `last_live`. On boot 5b6849fd (12-13, the hub move)
-/// fleet-seats-expert (Claude) and a codex seat were stamped live at 05:35Z and 06:05Z, stopped before the move, dropped,
-/// and at 07:07Z read carried again with their 12-07 stamps; the next boot's set inherited those, so
-/// `fleet seat supervise --boot` named both "carried forward, last live 2026-12-07".
 #[allow(clippy::too_many_arguments)] // the fleet dir, the boot, its btime, the reading, its completeness, the clock and the settings
 ///
 /// A seat a pending mass crash names (`held`, the seat waker's crash not yet passed over) is never dropped so: the census
@@ -324,7 +295,7 @@ pub fn write_live_set(global: &Path, boot: &str, btime: Option<f64>, live: &Live
     let mut out = json!({"v": 1, "boot_id": boot, "btime": (btime.unwrap_or(0.0) as i64).to_string(), "written": stamp(now),
                          "seats": seats, "writer": "fleetd seat-wake"});
     if let Some(r) = doc.get("recipes") {
-        out["recipes"] = r.clone(); // gen 1's exact recipes, carried for a rollback's sweep
+        out["recipes"] = r.clone();
     }
     match crate::wake::write_atomic_json(&path, &out) {
         Ok(()) => format!("{n_live} live, {n_carried}; written"),
@@ -342,10 +313,6 @@ fn read_record(global: &Path) -> Result<Map<String, Value>, String> {
     }
 }
 
-/// gen3 `boot_pass`'s gate: Ok(the pre-boot live set's members) when this boot's pass is due now, else Err(the reading).
-/// The reboot pass's readiness to type its boot line (gen3 panewake's observer waited for the resumed pane): the seat's
-/// program runs and it reads between turns through the one turn reader (crate::gather::LiveReads::turn, which folds
-/// crate::working's signals), so a pane still restoring, mid-turn or unread types nothing yet.
 pub fn boot_ready(duty: &SeatsDuty, seat: &str) -> bool {
     matches!(duty.verdict(seat), Ok((_, facts))
         if facts.program.as_word() == Some(crate::state::RUNNING) && facts.turn.as_word() == Some(crate::state::TURN_BETWEEN))
@@ -439,9 +406,7 @@ pub struct BootStep {
     pub reading: String,
 }
 
-/// Say in its project's room that the boot pass could not start a project's lead, once per boot (the key carries the
-/// boot, so a lead that fails twice gives one row). It reads the seat's record here: `order_records` covers only the
-/// seats this pass queued. A post that does not land is said on the row it keeps (task/13889).
+/// Say in its project's room that the boot pass could not start a project's lead, once per boot (the key carries the boot, so a lead that fails twice gives one row).
 fn note_failed_lead(duty: &SeatsDuty, register: &crate::record::Register, boot: &str, seat: &str, how: &str, why: &str, row_why: &mut String) {
     let Ok(Some(rec)) = register.get_map(seat) else { return };
     if rec.get("role").and_then(Value::as_str) != Some("lead") { return; }
@@ -488,7 +453,6 @@ pub fn boot_acts(duty: &SeatsDuty, boot: &str, cfg: &PassConfig, members: &[Stri
             Ok(()) => PassRow { seat: seat.clone(), action: Action::Resumed, why: format!("{}; its process now reads Running", prior.why) },
             Err(why) => {
                 let mut said = format!("{}; boot proof ended without a running process ({why}){suffix}", prior.why);
-                // The proof time ran out: that is the end of the wait, not a fresh "not yet" (task/13889).
                 let why_now = said.clone();
                 note_failed_lead(duty, &register, boot, seat, Action::Unproven.hand(), &why_now, &mut said);
                 PassRow { seat: seat.clone(), action: Action::Unproven, why: said }
@@ -551,7 +515,6 @@ pub fn boot_acts(duty: &SeatsDuty, boot: &str, cfg: &PassConfig, members: &[Stri
                 rows.push(row);
                 continue;
             }
-            // task/13889: a lead that is finally not started is said in its room; a fresh Unproven is only "not proven yet".
             if matches!(row.action, Action::Failed | Action::Capped) {
                 let why_now = row.why.clone();
                 note_failed_lead(duty, &register, boot, &row.seat, row.action.hand(), &why_now, &mut row.why);
@@ -575,10 +538,6 @@ pub fn boot_acts(duty: &SeatsDuty, boot: &str, cfg: &PassConfig, members: &[Stri
     Ok(BootStep { rows, reading })
 }
 
-/// Whether the mass-crash pass may run now (neon 87aadd43 #1): never while the pane host errs, so a host still down a
-/// settle after the crash neither spends a restart try on a start that cannot land nor stamps the window, and the crash
-/// stays pending; `fleet_wake.boot_settle_s` counts from the look the host first answered at or after `heard` (boot_due's
-/// own gate). Ok: run it. Err: the reading that says why not yet.
 pub(crate) fn crash_due(heard: f64, now: f64, panes: Result<(), String>, ready: &mut Option<f64>, settle_s: f64) -> Result<(), String> {
     if let Err(why) = panes {
         *ready = None;
@@ -604,11 +563,7 @@ struct Tick {
     state: Arc<Mutex<State>>,
     settings: Settings,
     watches: Arc<crate::panewake_watches::WatchQueue>,
-    /// When the live set is next read (gen3 `next_live`). None until the first look, which sets it one
-    /// `seats.live_set_every_s` ahead: a start reads no census for it (the census walks every process on the box), as
-    /// the seat-facts publisher's first pass waits one period (db3e03d47c). The earlier boot's file is what a reboot reads.
     next_live: Option<f64>,
-    /// When the pane host first answered this boot (gen3 `ready_at`).
     ready_at: Option<f64>,
     /// A mass crash seat-health raised and this waker has not yet passed over: when it was heard, and its seats.
     crash: Option<(f64, BTreeSet<String>)>,
@@ -626,10 +581,6 @@ impl Drop for Tick {
 }
 
 impl Tick {
-    /// One follow look over every proxied seat (gen3 `_follow_proxies`, seatwake.py:397-407): the latch decides
-    /// whether a row is emitted, so a skip says why once per episode and a render says it once. A seat's own refusal
-    /// or a render error is that seat's line, never the whole look's: gen3 emits the reason once and waits
-    /// `proxy.rerender_follow_retry_s` before it tries that seat again. Returns the one line the projection shows.
     fn follow_proxies(&self, now: f64) -> String {
         let reg = self.duty.register();
         let Ok(names) = reg.names() else { return "proxied seats did not read; no follow".to_owned() };
@@ -640,11 +591,8 @@ impl Tick {
         let Ok(mut latch) = self.duty.proxy_follow_latch() else { return "proxy follow latch poisoned".to_owned() };
         for seat in &names {
             let Ok(Some(mut rec)) = reg.get_map(seat) else { continue };
-            // gen3 follows only a seat whose record names a harness of claude-proxy.
             if rec.get("harness").and_then(Value::as_str) != Some("claude-proxy") { continue; }
             rec.entry("seat".to_owned()).or_insert_with(|| json!(seat));
-            // The verdict is the seat's state word: an unwritten record is no verdict, and its own error is the aside's
-            // reason, so a seat that is not between turns is deferred rather than torn mid-request (gen3's `verdict`).
             const UNKNOWN_WORD: &str = "UNKNOWN";
             let v = match verdicts.get(seat) {
                 Some(Ok(state)) => Some((state.as_str(), None)),
@@ -679,7 +627,6 @@ impl Tick {
                     Duration::from_secs(30),
                     Duration::from_secs(1),
                     || true,
-                    // The boot line waits for the resumed pane to read between turns (gen3's observer), never typed blind.
                     move || boot_ready(&ready_duty, &ready_seat),
                     move |line, _rid| match seat_type_as(&duty, &seat, "panewake", line) {
                         TypeAs::Sent(_) => Ok(()),
@@ -723,14 +670,6 @@ impl Tick {
         }
     }
 
-    /// THE MASS CRASH (12-13, meta 35d3e8f6): at 15:52:50Z Orca's terminal host died, 13 seats crashed together, and
-    /// nothing resumed them until a person ran `fleet seat supervise --boot --apply` at 15:56Z, because the boot pass runs
-    /// once a boot. Seat-health raises the crash (`MASS_CRASH_EVENT`, crate::healthtick::CrashWatch); this look hears it
-    /// and, once `fleet_wake.boot_settle_s` has passed for the pane host to restore its own panes, runs the boot pass over
-    /// the crashed seats (rebind first, then each that still reads Crashed and was live resumed through `fleet seat
-    /// resume`, under the rest gate, desired-down, a fleet hold and the restart cap), at most once per
-    /// `seats.mass_crash_window_s`; a crash heard inside it is held for its end, never dropped. `seats.mass_crash_auto_resume`
-    /// off only says it.
     fn mass_crash(&mut self, ctx: &mut Ctx, now: f64, boot: Option<&str>, btime: Option<f64>, global: &Path) -> bool {
         self.drain_mass_crashes(now);
         let Some((heard, seats)) = self.crash.clone() else { return false };
@@ -786,12 +725,6 @@ impl Tick {
         true
     }
 
-    /// gen3 `width_report` (seatwake.py:762-798)'s reading for this look: the waker reports one width line
-    /// per seat the boot pass resumed, and the report's bound is `fleet_wake.width_report_s` seconds after
-    /// the pass's stamp — a seat that came back and stayed at zero lanes is visible without anyone asking
-    /// (task/12024). gen5's waker carries no width telemetry of its own (the `seat.width` pass is
-    /// fleetd-planner's), so a due report reads every resumed seat UNKNOWN — gen3's own waker without a
-    /// bound reading does the same — and stamps the record once per boot (`width_boot`, `width_at`).
     fn width_reading(&self, global: &Path, boot: &str, now: f64) -> String {
         let record = match read_record(global) {
             Ok(record) => record,
@@ -811,8 +744,6 @@ impl Tick {
         if now - due < wait {
             return format!("the boot pass ran {done_at}; the report is due {}s after it", wait as i64);
         }
-        // Due: gen3 reports once per boot inside the record's ONE write fence (`_update`), stamping
-        // width_boot/width_at, and says how many resumed seats it reported.
         let resumed = record.get("boot").and_then(Value::as_array)
             .map(|rows| rows.iter().filter(|r| r.get("action").and_then(Value::as_str) == Some("resumed")).count())
             .unwrap_or(0);
@@ -844,11 +775,6 @@ impl Body for Tick {
             return Outcome::Unchanged;
         }
         let now = ctx.now.duration_since(UNIX_EPOCH).map_or(0.0, |d| d.as_secs_f64());
-        // A RELAUNCH ITS RESIDENT DID NOT LIVE TO FINISH (gen3 task/13481): `fleet seat relaunch` writes each ask down
-        // before its work and removes it when it ends; this look finishes or names the ones a stopped resident left. At
-        // rest it is one listdir of the records directory.
-        // A RELAUNCH QUEUED TO ITS TURN END (crate::relaunchqueue): its exit dialog confirmed, or the seat started again
-        // once its queued process is gone. At rest it is one listdir too.
         let mut lost = self.duty.lost_relaunches_as_kernel();
         lost.extend(self.duty.queued_relaunches_as_kernel());
         // A NODE UNDER MAINTENANCE (crate::nodedrain): a node whose hold marker names a drain gen drained, and one whose
@@ -859,10 +785,6 @@ impl Body for Tick {
         let boot = host_boot_id();
         let btime = host_btime();
         let global = self.duty.register().global_dir();
-        // THE PROXY FOLLOW (gen3 seatwake.py:256-261, `_follow_proxies`): with `proxy.rerender_follow` on, each
-        // proxied seat's proxy config is brought to today's render at its turn boundary, so a proxy setting changed
-        // between starts reaches the running seat. gen5 kept the machinery (`home.rs ProxyFollowLatch`/`rerender_proxy`)
-        // but nothing ever passed `--follow-proxies`, so before this a person had to type the flag.
         if self.settings.rerender_follow {
             let said = self.follow_proxies(now);
             hold(&self.state).follow = Some(said);
@@ -870,7 +792,6 @@ impl Body for Tick {
         // Drain any mass crash raised since the last look BEFORE the live-set look so seats raised right before a
         // live-set cadence tick are held immediately rather than dropped and pid-cleared on the same tick.
         self.drain_mass_crashes(now);
-        // THE LIVE SET, on its own cadence, whether or not the waker acts (gen3: the next boot's pass reads it).
         let every = self.settings.live_set_every_s.max(1.0);
         if now >= *self.next_live.get_or_insert(now + every) {
             self.next_live = Some(now + every);
@@ -923,7 +844,9 @@ impl Body for Tick {
             held: held(&global, btime),
             has_drain_manifest: false,
         };
-        let mut hooks = tick_hooks(&self.duty, &members).reattaching(self.settings.reattach_orphans);
+        let mut hooks = tick_hooks(&self.duty, &members)
+            .reattaching(self.settings.reattach_orphans)
+            .with_proxy_wait(self.settings.proxy_wait_s);
         let BootStep { rows, reading } = match boot_acts(&self.duty, &boot, &cfg, &members, &mut hooks) {
             Ok(step) => step,
             Err(why) => BootStep { rows: Vec::new(), reading: format!("the boot return could not advance ({why}); the next look tries again") },
@@ -931,8 +854,6 @@ impl Body for Tick {
         let mut emitted = 0usize;
         let mut st = hold(&self.state);
         st.boot = Some(reading);
-        // gen3's look order: the boot pass's reading, then the width report's (seatwake.py:270-272), the
-        // report reading the record the pass this look wrote.
         st.width = Some(self.width_reading(&global, &boot, now));
         for row in &rows {
             if matches!(row.action, Action::Skip | Action::Unknown | Action::Planned) { continue; }
@@ -992,9 +913,7 @@ pub fn mount(bones: &Bones, duty: Arc<SeatsDuty>) -> Result<(), String> {
     })
 }
 
-/// THE CARRY BOUND (meta 1dbe3688, 12-13): the writer stops carrying a member once its last_live is past
-/// `seats.live_set_carry_s`, whose shipped default is one day. Under gen3's seven a member last live two days before rode
-/// into every later set (11 of 33 members carried from 12-07 on 12-13).
+/// THE CARRY BOUND: the writer stops carrying a member once its last_live is past `seats.live_set_carry_s`, whose shipped default is one day.
 #[cfg(test)]
 mod carry_bound_tests {
     use super::*;
@@ -1059,8 +978,6 @@ mod carry_bound_tests {
         std::fs::remove_dir_all(&root).unwrap();
     }
 
-    /// task/13889: a lead whose proof time RUNS OUT is said in its project's room once per boot, through the front's
-    /// room door; a lead that proves on a later look is not said at all (a fresh Unproven is only "not proven yet").
     #[test]
     fn a_lead_whose_boot_proof_runs_out_is_told_once_per_boot() {
         struct Slow { proven: BTreeSet<String>, starts: usize }
@@ -1080,7 +997,7 @@ mod carry_bound_tests {
         std::fs::create_dir_all(&records).unwrap();
         std::fs::write(root.join("settings.json"), json!({"seats.node_return_batch":4,"seats.seat_wake":true,"seats.boot_resume_mode":"auto","seats.node_return_check_s":30}).to_string()).unwrap();
         for (s, role) in [("proj-lead", "lead"), ("proj-worker", "worker")] {
-            std::fs::write(records.join(format!("{s}.json")), json!({"seat":s,"role":role,"project":"fleet-rebuild"}).to_string()).unwrap();
+            std::fs::write(records.join(format!("{s}.json")), json!({"seat":s,"role":role,"project":"fleet-main"}).to_string()).unwrap();
         }
         let told = Arc::new(Mutex::new(Vec::<(String, String, String)>::new()));
         let sink = Arc::clone(&told);
@@ -1099,18 +1016,16 @@ mod carry_bound_tests {
         boot_acts(&duty, "boot-one", &cfg, &[], &mut slow).unwrap();
         let rows = told.lock().unwrap().clone();
         assert_eq!(rows.len(), 1, "one row for the lead whose proof ran out: {rows:?}");
-        assert_eq!(rows[0].0, "fleet-rebuild", "the row goes to the project's room, not a seat's inbox");
+        assert_eq!(rows[0].0, "fleet-main", "the row goes to the project's room, not a seat's inbox");
         assert!(rows[0].1.contains("the lead of this project") && rows[0].2 == "boot/lead-failed/boot-one/proj-lead", "{rows:?}");
         // The next boot says it again only if it happens again: a lead that proves there is not announced.
         slow.proven.insert("proj-lead".into());
         boot_acts(&duty, "boot-two", &cfg, &members, &mut slow).unwrap();
         assert_eq!(told.lock().unwrap().len(), 1, "a lead that comes up on the next boot is not announced: {:?}", told.lock().unwrap());
-        assert!(told.lock().unwrap().iter().all(|(to, _, _)| to == "fleet-rebuild"), "a worker is never escalated");
+        assert!(told.lock().unwrap().iter().all(|(to, _, _)| to == "fleet-main"), "a worker is never escalated");
         std::fs::remove_dir_all(&root).unwrap();
     }
 
-    /// task/13889, the lead's policy: a start that failed once for a reason that can pass goes back in line and starts
-    /// on the next look, and nothing is said; one whose tries are used up is final and said once.
     #[test]
     fn a_failed_start_is_retried_within_its_tries_before_anything_is_said() {
         struct Flaky { fails_left: usize, starts: usize, up: bool }
@@ -1130,7 +1045,7 @@ mod carry_bound_tests {
         let records = root.join("fleetd-front/seats");
         std::fs::create_dir_all(&records).unwrap();
         std::fs::write(root.join("settings.json"), json!({"seats.node_return_batch":4,"seats.seat_wake":true,"seats.boot_resume_mode":"auto","seats.node_return_check_s":30}).to_string()).unwrap();
-        std::fs::write(records.join("proj-lead.json"), json!({"seat":"proj-lead","role":"lead","project":"fleet-rebuild"}).to_string()).unwrap();
+        std::fs::write(records.join("proj-lead.json"), json!({"seat":"proj-lead","role":"lead","project":"fleet-main"}).to_string()).unwrap();
         let told = Arc::new(Mutex::new(0usize));
         let sink = Arc::clone(&told);
         let duty = SeatsDuty::new(&root, &root.join("fleetd-front"), None)
@@ -1170,7 +1085,7 @@ mod carry_bound_tests {
         let records = root.join("fleetd-front/seats");
         std::fs::create_dir_all(&records).unwrap();
         std::fs::write(root.join("settings.json"), json!({"seats.node_return_batch":4,"seats.seat_wake":true,"seats.boot_resume_mode":"auto"}).to_string()).unwrap();
-        std::fs::write(records.join("proj-lead.json"), json!({"seat":"proj-lead","role":"lead","project":"fleet-rebuild"}).to_string()).unwrap();
+        std::fs::write(records.join("proj-lead.json"), json!({"seat":"proj-lead","role":"lead","project":"fleet-main"}).to_string()).unwrap();
         let told = Arc::new(Mutex::new(0usize));
         let sink = Arc::clone(&told);
         let duty = SeatsDuty::new(&root, &root.join("fleetd-front"), None)
@@ -1265,8 +1180,6 @@ mod carry_bound_tests {
 
     #[test]
     fn a_member_this_boot_dropped_is_not_carried_again_from_the_earlier_boots_set() {
-        // Boot 5b6849fd, 12-13: stamped live, stopped before the hub move and dropped, then carried again from the earlier
-        // boot's set with that boot's stale last_live on the next write. The earlier boot's set seeds this boot's once.
         let root = std::env::temp_dir().join(format!("g5-carry-seed-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(root.join(".state").join(LIVE_DIR)).unwrap();
@@ -1326,10 +1239,26 @@ mod mass_crash_tests {
         let bones = Bones::start(&root).unwrap();
         let duty = Arc::new(SeatsDuty::new(&root, &root, None).with_runtime(root.join("proc"), Arc::new(|_| crate::census::Census::default()), Arc::new(|| Ok(Vec::new()))));
         mount(&bones, Arc::clone(&duty)).unwrap();
+        struct FenceBody(std::sync::mpsc::Sender<()>);
+        impl fleetd_bones::clock::Body for FenceBody {
+            fn run(&mut self, _ctx: &mut fleetd_bones::clock::Ctx) -> fleetd_bones::clock::Outcome {
+                let _ = self.0.send(());
+                fleetd_bones::clock::Outcome::Unchanged
+            }
+        }
+        let (ftx, frx) = std::sync::mpsc::channel();
+        bones.project("waketick-mass-crash-fence", DUTY, fleetd_bones::clock::Mount {
+            inputs: Vec::new(), due_in: None, at_start: false,
+            doc: "test synchronization fence".into(), body: Box::new(FenceBody(ftx)),
+        }).unwrap();
         let wait_runs = |n: u64| {
             let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-            while bones.job(TICK).is_none_or(|j| j.runs < n) && std::time::Instant::now() < deadline {
-                std::thread::sleep(std::time::Duration::from_millis(10));
+            while bones.job(TICK).is_none_or(|j| j.runs < n) {
+                let left = deadline.saturating_duration_since(std::time::Instant::now());
+                if left.is_zero() { break; }
+                let _ = bones.ask(TICK);
+                let _ = bones.ask("q:waketick-mass-crash-fence");
+                let _ = frx.recv_timeout(left);
             }
             bones.job(TICK).map_or(0, |j| j.runs)
         };
@@ -1376,20 +1305,38 @@ mod mass_crash_second_wave_tests {
         let duty = Arc::new(SeatsDuty::new(&root, &root, None).with_runtime(root.join("proc"), Arc::new(|_| crate::census::Census::default()), Arc::new(|| Ok(Vec::new()))));
         let bones = Bones::start(&root).unwrap();
         mount(&bones, Arc::clone(&duty)).unwrap();
+        struct FenceBody(std::sync::mpsc::Sender<()>);
+        impl fleetd_bones::clock::Body for FenceBody {
+            fn run(&mut self, _ctx: &mut fleetd_bones::clock::Ctx) -> fleetd_bones::clock::Outcome {
+                let _ = self.0.send(());
+                fleetd_bones::clock::Outcome::Unchanged
+            }
+        }
+        let (ftx, frx) = std::sync::mpsc::channel();
+        bones.project("waketick-wave-fence", DUTY, fleetd_bones::clock::Mount {
+            inputs: Vec::new(), due_in: None, at_start: false,
+            doc: "test synchronization fence".into(), body: Box::new(FenceBody(ftx)),
+        }).unwrap();
         let words: Vec<String> = ["q", PROJECTION].iter().map(|w| (*w).to_string()).collect();
-        let wait_for = |want: &str| {
+        let wait_for = |want: &str, nudge: bool| {
             let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
             loop {
                 let said = bones.cli(&words).lines.join("\n");
                 if said.contains(want) || std::time::Instant::now() > deadline { return said; }
-                std::thread::sleep(std::time::Duration::from_millis(50));
+                if nudge {
+                    let _ = bones.ask(TICK);
+                    let _ = bones.ask("q:waketick-wave-fence");
+                    let _ = frx.recv_timeout(deadline.saturating_duration_since(std::time::Instant::now()));
+                } else {
+                    std::thread::park_timeout(std::time::Duration::from_millis(25));
+                }
             }
         };
         duty.raise_mass_crash(1.0, vec!["ghost-a".into(), "ghost-b".into()]);
-        let first = wait_for("2 seat(s) crashed together; the pass resumed");
+        let first = wait_for("2 seat(s) crashed together; the pass resumed", true);
         duty.raise_mass_crash(2.0, vec!["ghost-c".into()]);
-        let held = wait_for("1 seat(s) crashed together");
-        let second = wait_for("1 seat(s) crashed together; the pass resumed");
+        let held = wait_for("1 seat(s) crashed together", true);
+        let second = wait_for("1 seat(s) crashed together; the pass resumed", false);
         bones.stop();
         let _ = std::fs::remove_dir_all(&root);
         assert!(first.contains("2 seat(s) crashed together; the pass resumed 0"), "the first wave runs: {first}");
@@ -1435,7 +1382,7 @@ mod mass_crash_second_wave_tests {
         let wait_runs = |n: u64| {
             let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
             while bones.job(TICK).is_none_or(|j| j.runs < n) && std::time::Instant::now() < deadline {
-                std::thread::sleep(std::time::Duration::from_millis(10));
+                std::thread::park_timeout(std::time::Duration::from_millis(10));
             }
             bones.job(TICK).map_or(0, |j| j.runs)
         };
@@ -1491,13 +1438,27 @@ mod mass_crash_host_gate_tests {
             Arc::new(move || if up_read.load(Ordering::SeqCst) { Ok(Vec::new()) } else { Err("orca: no answer".to_owned()) })));
         let bones = Bones::start(&root).unwrap();
         mount(&bones, Arc::clone(&duty)).unwrap();
+        struct FenceBody(std::sync::mpsc::Sender<()>);
+        impl fleetd_bones::clock::Body for FenceBody {
+            fn run(&mut self, _ctx: &mut fleetd_bones::clock::Ctx) -> fleetd_bones::clock::Outcome {
+                let _ = self.0.send(());
+                fleetd_bones::clock::Outcome::Unchanged
+            }
+        }
+        let (ftx, frx) = std::sync::mpsc::channel();
+        bones.project("waketick-host-gate-fence", DUTY, fleetd_bones::clock::Mount {
+            inputs: Vec::new(), due_in: None, at_start: false,
+            doc: "test synchronization fence".into(), body: Box::new(FenceBody(ftx)),
+        }).unwrap();
         let words: Vec<String> = ["q", PROJECTION].iter().map(|w| (*w).to_string()).collect();
         let wait_for = |want: &str| {
             let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
             loop {
                 let said = bones.cli(&words).lines.join("\n");
                 if said.contains(want) || std::time::Instant::now() > deadline { return said; }
-                std::thread::sleep(std::time::Duration::from_millis(50));
+                let _ = bones.ask(TICK);
+                let _ = bones.ask("q:waketick-host-gate-fence");
+                let _ = frx.recv_timeout(deadline.saturating_duration_since(std::time::Instant::now()));
             }
         };
         duty.raise_mass_crash(1.0, vec!["ghost-a".into(), "ghost-b".into()]);
@@ -1530,9 +1491,24 @@ mod hardening_w2_tests {
         let bones = Bones::start(&root).unwrap();
         let duty = Arc::new(SeatsDuty::new(&root, &root, None));
         mount(&bones, duty).unwrap();
+        struct FenceBody(std::sync::mpsc::Sender<()>);
+        impl fleetd_bones::clock::Body for FenceBody {
+            fn run(&mut self, _ctx: &mut fleetd_bones::clock::Ctx) -> fleetd_bones::clock::Outcome {
+                let _ = self.0.send(());
+                fleetd_bones::clock::Outcome::Unchanged
+            }
+        }
+        let (ftx, frx) = std::sync::mpsc::channel();
+        bones.project("waketick-w2-fence", DUTY, fleetd_bones::clock::Mount {
+            inputs: Vec::new(), due_in: None, at_start: false,
+            doc: "test synchronization fence".into(), body: Box::new(FenceBody(ftx)),
+        }).unwrap();
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-        while bones.job(TICK).is_none_or(|j| j.runs < 1) && std::time::Instant::now() < deadline {
-            std::thread::sleep(std::time::Duration::from_millis(10));
+        while bones.job(TICK).is_none_or(|j| j.runs < 1) {
+            let left = deadline.saturating_duration_since(std::time::Instant::now());
+            assert!(!left.is_zero(), "seat-wake tick never ran");
+            bones.ask("q:waketick-w2-fence").unwrap();
+            frx.recv_timeout(left).expect("seat-wake fence timed out");
         }
         let last = bones.job(TICK).and_then(|j| j.last).expect("tick ran");
         bones.stop();
@@ -1545,10 +1521,6 @@ mod hardening_w2_tests {
     }
 }
 
-/// The proxy follow (gen3 `seatwake.py:256-261`, `_follow_proxies`): with `proxy.rerender_follow` ON, a proxied seat
-/// whose proxy config is stale re-renders on the tick's own look, with no flag typed. Before this port gen5 kept the
-/// latch and renderer but passed `--follow-proxies` from nowhere, so a proxy setting changed between starts never
-/// reached a running seat; these teeth hold the gate both ways.
 #[cfg(test)]
 mod proxy_follow_tests {
     use super::*;
@@ -1584,8 +1556,6 @@ mod proxy_follow_tests {
                watches: crate::panewake_watches::WatchQueue::new(), next_live: None, ready_at: None, crash: None, crash_ready: None, crash_acted: None }
     }
 
-    /// THE GATE, read through the product's own settings reader (gen3 seatwake.py:257 `is True`): an explicit true is
-    /// on, an explicit false is off, and an absent key is off, which is the behaviour before this port.
     #[test]
     fn the_gate_reads_through_the_settings_reader() {
         for (json_text, want) in [(r#"{"proxy.rerender_follow": true}"#, true),
@@ -1598,8 +1568,24 @@ mod proxy_follow_tests {
         }
     }
 
-    /// THE PASS: with the gate on, one look walks a proxied seat and says how many it followed. A native seat is
-    /// never followed (gen3's own `proxied` filter), and a proxied seat the census reads GONE is named, not rendered.
+    #[test]
+    fn proxy_wait_s_reads_from_settings_and_bounds_dead_port() {
+        let root = estate("s-proxy-wait", r#"{"fleet_wake.proxy_wait_s": 0.05}"#);
+        let s = Settings::read(&Bones::start(&root).unwrap());
+        let _ = std::fs::remove_dir_all(&root);
+        assert!((s.proxy_wait_s - 0.05).abs() < 1e-9);
+        // Bind then drop an ephemeral port so nothing listens on it.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let closed_port = listener.local_addr().unwrap().port();
+        drop(listener);
+        assert!(!wait_for_proxy_port(closed_port, s.proxy_wait_s));
+        // Live listener answers immediately.
+        let live = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let open_port = live.local_addr().unwrap().port();
+        assert!(wait_for_proxy_port(open_port, s.proxy_wait_s));
+    }
+
+    /// THE PASS: with the gate on, one look walks a proxied seat and says how many it followed.
     #[test]
     fn the_pass_follows_only_a_proxy_seat_and_names_a_set_aside_one() {
         let root = estate("s-proxy", r#"{"proxy.rerender_follow": true}"#);
@@ -1625,9 +1611,24 @@ mod proxy_follow_tests {
             let root = estate("s-line", &text);
             let bones = Bones::start(&root).unwrap();
             mount(&bones, Arc::new(SeatsDuty::new(&root, &root, None))).unwrap();
+            struct FenceBody(std::sync::mpsc::Sender<()>);
+            impl fleetd_bones::clock::Body for FenceBody {
+                fn run(&mut self, _ctx: &mut fleetd_bones::clock::Ctx) -> fleetd_bones::clock::Outcome {
+                    let _ = self.0.send(());
+                    fleetd_bones::clock::Outcome::Unchanged
+                }
+            }
+            let (ftx, frx) = std::sync::mpsc::channel();
+            bones.project("waketick-proxy-follow-fence", DUTY, fleetd_bones::clock::Mount {
+                inputs: Vec::new(), due_in: None, at_start: false,
+                doc: "test synchronization fence".into(), body: Box::new(FenceBody(ftx)),
+            }).unwrap();
             let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-            while bones.job(TICK).is_none_or(|j| j.runs < 1) && std::time::Instant::now() < deadline {
-                std::thread::sleep(std::time::Duration::from_millis(10));
+            while bones.job(TICK).is_none_or(|j| j.runs < 1) {
+                let left = deadline.saturating_duration_since(std::time::Instant::now());
+                assert!(!left.is_zero(), "seat-wake tick never ran");
+                bones.ask("q:waketick-proxy-follow-fence").unwrap();
+                frx.recv_timeout(left).expect("seat-wake fence timed out");
             }
             let words: Vec<String> = ["q", PROJECTION].iter().map(|w| (*w).to_string()).collect();
             let said = bones.cli(&words);

@@ -1,19 +1,4 @@
 //! The chat side of duty 2's beacon consumption census: [`fleetd_seats::backlog::Rooms`] over this duty's store.
-//!
-//! gen3 `fleetd/seats/backlog.py` (64d98515f670) reads its rooms, cursors, acks and scope straight from `fleetd.chatread`
-//! (`cursor`, `delivery`, `deliverable`, `paths`, `read`, `transport`, `wake`). In gen5 the census engine is duty 2's
-//! (`fleetd-seats`), and fleetd-chat depends on it, never the reverse, so each of those reads is answered here, over the
-//! one chat store this duty serves. Each method names the gen3 read it stands for. Nothing here writes.
-//!
-//! WHICH ROOMS (gen3 `Backlog._rooms`). A row is owed to a seat only if it names it, sits in its standing room, or is a
-//! broadcast, so [`ChatRooms::rooms`] asks this duty's owed index (crate::owedindex, the one `chat.pending` folds) which
-//! rooms hold a row filed under one of the seat's keys (gen3 `owedindex.seat_keys`), and reads those, its standing rooms
-//! and the pinned few (its lane, its primary room, its home, main). The cost follows the rows written for the seat, never
-//! the rooms on the box: 12-07, the no-index branch gen5 had read every recent room for every seat and session, about 74
-//! rooms a seat on the hub, so each 300 s beacon pass spent its whole `beacons.census_pass_bytes` per seat-session (270 MB
-//! read, 5 to 7 s on the bones clock, on a copied home) and still read every seat "bounded", UNKNOWN. Gen5's index folds
-//! the store whole before it answers, so nothing it names is unfolded. `beacons.census_rooms_from_index` 0 is the
-//! rollback to the no-index branch.
 
 use std::collections::BTreeSet;
 use std::os::unix::fs::MetadataExt;
@@ -70,7 +55,6 @@ impl ChatRooms {
     }
 }
 
-/// gen3 `Backlog._stamp`: `(dev, ino, size, mtime_ns)` of a state file, `None` when absent, an error for a dangling link.
 fn stamp(path: &Path) -> Result<Value, String> {
     match std::fs::metadata(path) {
         Ok(st) => Ok(json!([st.dev(), st.ino(), st.size(), st.mtime() * 1_000_000_000 + st.mtime_nsec()])),
@@ -88,7 +72,6 @@ fn stamp(path: &Path) -> Result<Value, String> {
 impl Rooms for ChatRooms {
     type Scope = Scope;
 
-    /// gen3 `json.dumps(sc, sort_keys=True)`: every field the scope carries.
     fn fingerprint(&self, scope: &Scope) -> String {
         json!({"aliases": scope.aliases, "home": scope.home, "mute": scope.mute, "project_only": scope.project_only,
                "tracked": scope.tracked})
@@ -99,8 +82,6 @@ impl Rooms for ChatRooms {
         self.settings.int(key)
     }
 
-    /// gen3 `Backlog._rooms`: the rooms the owed index files a row for the seat in, its standing rooms and its pins, through
-    /// `wake.scan_rooms(primary, seat, sc, hint)`; with `beacons.census_rooms_from_index` 0, every room (no owed index).
     fn rooms(&self, seat: &str, scope: &Scope) -> Result<Choice, String> {
         let primary = scope.home.clone().unwrap_or_else(|| "main".to_owned());
         let home = scope.home.as_deref().filter(|h| !h.is_empty());
@@ -117,7 +98,6 @@ impl Rooms for ChatRooms {
             let rooms = scan(None);
             return Ok(Choice { rooms, basis: "every room (no owed index)".to_owned(), unfolded: 0, complete: true });
         }
-        // gen3 `owedindex.seat_keys`: its names, a broadcast, its DM lane and an owner row in its home room.
         let names = deliverable::seat_names(seat, scope);
         let mut keys: BTreeSet<String> = ["*".to_owned(), format!("room:{lane}")].into();
         keys.extend(names.iter().filter_map(|n| crate::names::canonical(n)));
@@ -156,17 +136,10 @@ impl Rooms for ChatRooms {
         }
     }
 
-    /// gen3 `Backlog._pair`: both cursor images between two reads of the room journal's epoch; a fault, a prepared journal
-    /// or a journal that moved is an error, never a pair.
     fn pair(&self, room: &str, seat: &str, session: &str) -> Result<Pair, String> {
         let epoch = cursor::journal_epoch(&self.store, room)?;
         let (mut cur, fault) = cursor::checked(&self.store, room, seat, Some(session), false);
         let (mut wake, wake_fault) = cursor::checked(&self.store, room, seat, Some(session), true);
-        // A SESSION WITH NO POSITION IN A ROOM STANDS AT THE SEAT'S OWN: its first read inherits the seat's cursor as both
-        // its delivery and its wake cursor (crate::wake init_held), so a row behind that cursor will never reach it and is
-        // not owed. Only a proven-missing pair falls back; a seat with no cursor either still reads from the room's start.
-        // 12-12: fleet-rebuild-neon reads with no session and keeps 481 seat cursors and no session one, so the census
-        // read each of its rooms from byte 0 under its session and held 1354 rows of 12-03..12-10 it had long read.
         let mut seat_fault = None;
         if fault.is_none() && wake_fault.is_none() && cur.is_none() && wake.is_none() {
             let (seat_cur, f) = cursor::checked(&self.store, room, seat, None, false);
@@ -178,24 +151,20 @@ impl Rooms for ChatRooms {
         Ok(Pair { cur, wake, epoch })
     }
 
-    /// gen3 `delivery.window(room, cursor.state(dev, ino, pos, None), cap=want)`.
     fn window(&self, room: &str, at: &RoomStat, pos: u64, cap: u64) -> Option<Window> {
         let cur = Value::Object(cursor::state(at.dev, at.ino, pos, None, None, false, 0, cursor::Anchor::Start));
         let got = delivery::window(&self.store, room, &cur, Some(cap as usize)).ok()??;
         Some(Window { dev: got.dev?, ino: got.ino?, base: got.base, entries: got.entries, truncated: got.truncated })
     }
 
-    /// gen3 `deliverable(row, seat, room, sc, ambient=False, beacon=True)`.
     fn deliverable(&self, row: &Row, seat: &str, room: &str, scope: &Scope) -> bool {
         deliverable::deliverable(&self.settings, row, seat, room, scope, false, true)
     }
 
-    /// gen3 `delivery._acks(row, seat, session)`.
     fn acks(&self, row: &Row, seat: &str, session: &str) -> Vec<String> {
         delivery::acks_of(row, seat, &SessionKey::Of(Some(session.to_owned())))
     }
 
-    /// gen3 `Backlog._recorded`: the ids the room's ack state records for this session, read between two stamps.
     fn recorded(&self, room: &str, seat: &str, session: &str) -> Result<(BTreeSet<String>, Value), String> {
         let path = self.store.ack_path(room);
         let before = stamp(&path)?;
@@ -229,8 +198,6 @@ impl Rooms for ChatRooms {
         stamp(&self.store.ack_path(room))
     }
 
-    /// gen3 `delivery.reaching(dev, ino, wake_cur, seat, room, sc, set(), ambient=False, beacon=True, fresh=..., size=...,
-    /// admitted=True)`: every candidate was admitted under this scope, so only the cursors are asked again.
     fn reaching(&self, at: &RoomStat, wake: Option<&Value>, seat: &str, room: &str, scope: &Scope, fresh: bool, spans: &[(u64, u64)]) -> Vec<bool> {
         let none = json!({});
         let reach = delivery::Reaching::new(at.dev, at.ino, wake.unwrap_or(&none), seat, room, &self.settings, scope, BTreeSet::new(),
@@ -290,8 +257,6 @@ mod tests {
         v.as_ref().and_then(|c| c.get("off")).and_then(Value::as_u64)
     }
 
-    /// 12-12: fleet-rebuild-neon reads with no session, so it keeps seat cursors and no session one, and the census read
-    /// each of its rooms from byte 0 under its session: 1354 rows it had long read, held as owed.
     #[test]
     fn a_session_with_no_cursor_in_a_room_stands_at_the_seats() {
         let (dir, rooms) = temp("seat");
@@ -306,10 +271,8 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
-    /// 12-12 live hub: the beacon pass asked each room's cursor journal four times a (seat, session, room) (pair() reads
-    /// the epoch twice, and the census pairs a room twice), 3716 opens and 5.6 MB a pass, the largest IO of its census.
-    /// A settled journal is one per-room fact: three seats' pairs read it from disk once. A journal that changes is read
-    /// again, and a prepared one still refuses the pair.
+    /// A settled journal is one per-room fact: three seats' pairs read it from disk once. A journal that changes is
+    /// read again, and a prepared one still refuses the pair.
     #[test]
     fn the_census_reads_a_rooms_settled_journal_once_not_per_seat() {
         let (dir, rooms) = temp("journal");

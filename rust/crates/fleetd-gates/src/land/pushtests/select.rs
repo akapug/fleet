@@ -1,15 +1,3 @@
-//! The units a push's diff reaches (gen3 land/pushhook/selection.py `mandatory` and land/checks/select.py `pick` under
-//! land/checks/cargodomain.py's derivation, read for gen5's own units).
-//!
-//! gen5's tests are cargo test targets, so a unit is one target its tree's runner runs alone (`-p CRATE --lib`, `-p CRATE
-//! --test NAME`), and the tree audit (the repository's own, `audit_of`: push.checks_path, else gen5's shipped `checks/run`). gen3 selects a Rust-building module on its OWN crates' files and the
-//! run-time reads its source names (cargodomain `selects`), its importers one level (land.select.imports); the same here:
-//!   * mandatory: a touched test target; every target of a crate whose own files changed; every target when the workspace
-//!     files change (rust/Cargo.toml, Cargo.lock, .cargo/, vendor/); the tree audit, which reads the whole tree;
-//!   * wider: the targets of the crates that name a changed crate as a path dependency (one level), and the targets whose
-//!     source reads a changed path at build or run time (cargodomain INCLUDE and MANIFEST: `include_str!`,
-//!     `include_bytes!`, `#[path]`, and a literal `.join` chain on `env!("CARGO_MANIFEST_DIR")`).
-//!
 //! It reads the pushed commit's tree only (git), never the disk, as cargodomain's Tree does.
 
 use super::super::git;
@@ -21,9 +9,7 @@ use std::time::Duration;
 const CRATES: &str = "rust/crates/";
 /// The workspace-level paths every build of a member reads (cargodomain WORKSPACE and VENDOR).
 const WORKSPACE: [&str; 4] = ["rust/Cargo.toml", "rust/Cargo.lock", "rust/.cargo/", "rust/vendor/"];
-/// The tree audit's unit name (gen5 checks/run, the land gate's merge checks).
 pub const AUDIT: &str = "checks";
-/// gen5's shipped tree audit: the default audit only of a tree whose tip or trunk ships it (the fleet repository's shape).
 pub const AUDIT_PATH: &str = "checks/run";
 /// The per-repository key naming the tree audit's path in the tree (project scope, `fab settings set push.checks_path
 /// PATH --project P`), or `none` for no audit; read from the fab home's project settings, never from the pushed tree.
@@ -55,9 +41,6 @@ pub fn valid_audit_path(path: &str) -> bool {
         && path.split('/').all(|seg| !seg.is_empty() && seg != "." && seg != "..")
 }
 
-/// The tree audit of the push `base..head`: the repository's configured path (`configured`, its CHECKS_KEY), `none` for
-/// no audit, and unset gen5's shipped AUDIT_PATH only when the tip or main's tip holds it. A repository that sets
-/// nothing and ships no checks/run (a project that is not gen5's tree) runs no fleet path: the rung says so by name.
 pub fn audit_of(root: &Path, base: &str, head: &str, configured: Option<&str>, bound: Duration) -> Audit {
     match configured {
         Some(CHECKS_NONE) => Audit::Skip(format!("{CHECKS_KEY}={CHECKS_NONE}: this repository runs no tree audit")),
@@ -79,7 +62,6 @@ pub struct Unit {
     pub args: Option<String>,
     pub audit: bool,
     pub mandatory: bool,
-    /// The path the unit's target lives at, so a base that lacks it reads ABSENT (gen3: "green or absent on the base").
     pub path: String,
 }
 
@@ -255,8 +237,6 @@ fn valid_cargo_ident(s: &str) -> bool {
         && b.all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-'))
 }
 
-/// gen3 selection: the units the diff `base..head` reaches in the tree of `head`, mandatory tier first, each once; the
-/// tree audit first when `audit` names its path (`audit_of`).
 pub fn select(root: &Path, base: &str, head: &str, audit: Option<&str>, bound: Duration) -> Result<Vec<Unit>, String> {
     let changed: Vec<String> = git_ok(root, &["diff", "--name-only", "--no-renames", base, head], bound, None)?.lines().filter(|l| !l.is_empty()).map(str::to_owned).collect();
     if changed.is_empty() {
@@ -396,8 +376,6 @@ pub fn select(root: &Path, base: &str, head: &str, audit: Option<&str>, bound: D
     Ok(out)
 }
 
-/// Whether `rev` holds `unit`'s target (gen3: a test red on the tip and ABSENT on the base is CAUSED; absent on the tip
-/// as well, it is UNPROVEN).
 pub fn present_at(root: &Path, rev: &str, unit: &Unit, bound: Duration) -> bool {
     holds(root, rev, &unit.path, bound)
 }

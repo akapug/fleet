@@ -1,26 +1,7 @@
-//! A vendor CLI seat's folder trust (gen3 `fleetd/seathooks.py` `ensure_agy_workspace`,
-//! `ensure_grok_trust`, `launch_target`, `_git_says`, `grok_trust_root`, `vendor_worktree`,
-//! `_trust_file`, and `fleetd/seats/verbs.py` `_vendor_trust`), carried by gen3 `a9a369c79368`
-//! with `4cf1910756ca`'s discovery bounds.
-//!
 //! A seat's checkout must be trusted in its vendor CLI's own trust file before the CLI's TUI
 //! launches, or the harness parks on the trust question and the seat is dead until a hand answers.
 //! The writes go through [`fleetd_infra::fs::configwrite`]: the file's revision must be the one
 //! read, the displaced bytes are backed up, and a `conflict` is retried a bounded number of times.
-//!
-//! WHO WRITES, AND WHEN — the shape the Codex HOLD on `0451e54ca837` fixed:
-//!
-//! * agy's `trustedWorkspaces` gains the seat's exact checkout at a vendor start's hooks half
-//!   ([`ensure_agy_workspace`], called by duty/start.rs `prepare_home`), in the home the launch line's
-//!   own `HOME=` names ([`crate::foldcarry::launch_home`]);
-//! * grok's `trusted_folders.toml` gains `[folders."<main checkout>"] trusted = true` ONLY at a
-//!   start, and only through [`vendor_trust_at_launch`] — the port of `verbs._vendor_trust`. The
-//!   folder trusted is the one the [`recipe::Start`] a launch is about to run actually cds into
-//!   ([`launch_target`]), which must be the seat's recorded worktree; its main checkout is PROVED
-//!   by the repository's own worktree record ([`crate::home::attested_member`]) and by git
-//!   itself ([`git_says`]: inside a work tree, that toplevel, that common dir). A hooks re-render
-//!   and an add write no grok trust: [`ensure_grok_trust`] takes the `Start`, so no caller can
-//!   reach it without one.
 //!
 //! An entry the owner answered No for (present and not `trusted = true`) refuses and is left as
 //! it is; owner No is never overwritten.
@@ -34,16 +15,11 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
 
-/// `seathooks.py:683` `VENDOR_TRUST_KEY`.
 const VENDOR_TRUST_KEY: &str = "seats.vendor_cli_trust_file";
-/// gen3's `attempts=3` on both trust writers.
 const ATTEMPTS: u32 = 3;
 /// `_git_says`'s `timeout=20`.
 pub const GIT_TIMEOUT: Duration = Duration::from_secs(20);
 
-/// The home a vendor trust write reads its settings and resolves `~` against — gen3's `home`
-/// narrowed to what the trust writers touch: `home.setting`, and the launch's own user home
-/// (`home.isolation["root"]` when the seat is isolated, else the fleet home's parent).
 pub struct VendorHome<'a> {
     /// The settings the `seats.vendor_cli_trust_file` word list and `owner_web.config_backups_dir`
     /// are read from.
@@ -56,8 +32,6 @@ pub struct VendorHome<'a> {
 }
 
 impl<'a> VendorHome<'a> {
-    /// The user home a trust file's `~` resolves in (gen3 `os.path.dirname(str(home.fleet_home))`, overridden by
-    /// `home.isolation["root"]`).
     pub fn user_home(&self) -> &Path {
         self.isolation_root.unwrap_or_else(|| self.fleet_user())
     }
@@ -66,9 +40,6 @@ impl<'a> VendorHome<'a> {
         self.fleet_home.parent().unwrap_or_else(|| Path::new("/"))
     }
 
-    /// `seathooks.py:307` `backups_dir`: `owner_web.config_backups_dir`, `~` the fleet home's user whatever home the launch
-    /// runs in: the one lock every config write holds lies beside the backups.
-    /// The key is a text setting (one path), read through `setting`, not the word-list `keyed`.
     pub fn backups_dir(&self) -> Result<PathBuf, Error> {
         match self.settings.setting("owner_web.config_backups_dir") {
             Lookup::Value(serde_json::Value::String(word)) => Ok(configwrite::expand_path(&word, Some(self.fleet_user()))),
@@ -85,14 +56,10 @@ fn rstr<'a>(record: &'a serde_json::Map<String, serde_json::Value>, key: &str) -
 
 fn real_or(path: &Path) -> PathBuf { realpath(path).unwrap_or_else(|| path.to_path_buf()) }
 
-/// The CLI a vendor-cli record runs (`agy`, `grok`, `devin`): `os.path.basename` of
-/// `procs.vendor_comm` (gen3 `seathooks.py:1079` `vendor_cli`).
 pub(crate) fn vendor_cli(record: &serde_json::Map<String, serde_json::Value>) -> Option<String> {
     recipe::vendor_comm(record).map(|comm| comm.rsplit('/').next().unwrap_or(&comm).to_owned())
 }
 
-/// `seathooks.py:755` `vendor_worktree`: the absolute checkout a vendor CLI actually reads, from
-/// its command's `cd` or the record's `worktree`.
 fn vendor_worktree(record: &serde_json::Map<String, serde_json::Value>) -> Result<PathBuf, Error> {
     let seat = rstr(record, "seat").unwrap_or("");
     let cli = vendor_cli(record).or_else(|| rstr(record, "cli").map(str::to_owned)).unwrap_or_else(|| "the CLI".to_owned());
@@ -100,8 +67,6 @@ fn vendor_worktree(record: &serde_json::Map<String, serde_json::Value>) -> Resul
     if let Some(i) = words.iter().position(|w| w == "cd") {
         if i + 1 < words.len() && !words[i + 1].starts_with('-') {
             let path = &words[i + 1];
-            // gen3: `os.path.isabs(path) and (os.path.normpath(path) == path.rstrip(os.sep)
-            // or path == os.sep)` — one clean absolute spelling, no `.`/`..`/doubled separators.
             if Path::new(path).is_absolute() && (normalize_slashes(path) == path.trim_end_matches('/') || path == "/") {
                 return Ok(real_or(Path::new(path)));
             }
@@ -133,8 +98,6 @@ fn realpath(path: &Path) -> Option<PathBuf> {
     path.is_absolute().then(|| path.to_path_buf())
 }
 
-/// `seathooks.py:778` `_trust_file`: the absolute trust file `seats.vendor_cli_trust_file` names
-/// for `cli`, `~` resolved in the launch's own home, its folder created private when missing.
 pub fn trust_file(home: &VendorHome<'_>, cli: &str) -> Result<PathBuf, Error> {
     let where_ = recipe::keyed(home.settings, VENDOR_TRUST_KEY, cli)?
         .ok_or_else(|| Error::refused(format!("{VENDOR_TRUST_KEY} has no {cli}= word: {cli}'s workspace-trust file is unnamed")))?;
@@ -143,18 +106,12 @@ pub fn trust_file(home: &VendorHome<'_>, cli: &str) -> Result<PathBuf, Error> {
         return Err(Error::refused(format!("{cli}'s workspace-trust file is not absolute: {}", path.display())));
     }
     if let Some(parent) = path.parent().filter(|p| !p.exists()) {
-        // gen3 `seats/mcp.py:private_dir`; home::create_private_dir is its port.
         home::create_private_dir(parent)
             .map_err(|err| Error::refused(format!("{cli}'s workspace-trust directory cannot be prepared safely: {err}")))?;
     }
     Ok(path)
 }
 
-/// `seathooks.py:787` `ensure_agy_workspace`: add this seat's exact checkout to Agy's
-/// `trustedWorkspaces` list, once per CAS conflict reread, through the configwrite CAS writer.
-/// `Some(path)` is the file written; `None` is "already trusted or not an agy record". A settings file that is a link is
-/// written where it leads: the account switch links an account's to the default home's (`autoswitch.agy_shared`), agy reads
-/// it through the link, and the writer replaces no link.
 pub fn ensure_agy_workspace(
     record: &serde_json::Map<String, serde_json::Value>,
     home: &VendorHome<'_>,
@@ -177,8 +134,6 @@ pub fn ensure_agy_workspace(
         let mut next = list.clone();
         next.push(serde_json::Value::String(worktree_text));
         doc["trustedWorkspaces"] = serde_json::Value::Array(next);
-        // gen3 `_publish`: indent=2; ensure_ascii only matters for non-ASCII, which serde emits raw
-        // exactly as gen3's ensure_ascii=False branch does (a pure-ASCII file encodes identically).
         let text = serde_json::to_string_pretty(&doc).map_err(|e| Error::unreadable(format!("the trust document will not encode: {e}")))?;
         match configwrite::write(&path, &format!("{text}\n"), &got.revision, "json", &backups) {
             Ok(done) => return Ok(Some(done.path)),
@@ -189,12 +144,8 @@ pub fn ensure_agy_workspace(
     Err(Error::refused(format!("{} changed under each of {ATTEMPTS} writes; its trust file was left alone", path.display())))
 }
 
-/// `seathooks.py:824` `launch_target`: the folder a vendor start's CLI actually runs in — the
-/// `cd` its rendered shell line opens with, which must be the Start's own cwd, else that cwd.
-/// Refused when the two name different folders or the cd is no clean absolute path.
 pub fn launch_target(start: &recipe::Start) -> Result<PathBuf, Error> {
     let cwd = start.cwd.as_str();
-    // The `-c` line of a `sh|bash|dash -c '<line>'` argv pair (gen3 scans argv[1..len-1] for it).
     let line = (1..start.argv.len().saturating_sub(1)).find_map(|i| {
         (start.argv[i] == "-c"
             && matches!(Path::new(&start.argv[i - 1]).file_name().and_then(|n| n.to_str()), Some("sh" | "bash" | "dash")))
@@ -224,31 +175,36 @@ pub fn launch_target(start: &recipe::Start) -> Result<PathBuf, Error> {
     Ok(real_cwd)
 }
 
-/// `seathooks.py:851` `_git_says` (with `4cf1910756ca`): `(inside-work-tree, toplevel, absolute
-/// common dir)` git itself reports for `folder`, run with every ambient `GIT_*` dropped except
-/// the discovery bounds (`gitident.GIT_DISCOVERY_BOUNDS` = `GIT_CEILING_DIRECTORIES`), no global
-/// or system config, and no inherited selector. Refused when git will not answer. Public so the
-/// bound itself can be tested; the trust writers are its only callers.
 pub fn git_says(folder: &Path) -> Result<(bool, PathBuf, PathBuf), Error> { git_says_with_timeout(folder, GIT_TIMEOUT) }
 
 /// Same as [`git_says`], with an explicit subprocess timeout (tests pass a short bound so a hung
 /// git stub proves timeout enforcement without waiting 20 s).
 pub fn git_says_with_timeout(folder: &Path, timeout: Duration) -> Result<(bool, PathBuf, PathBuf), Error> {
-    let mut cmd = Command::new("git");
+    let inherited: Vec<(std::ffi::OsString, std::ffi::OsString)> = std::env::vars_os().collect();
+    git_says_with_env(folder, timeout, Path::new("git"), &inherited)
+}
+
+/// Same as [`git_says_with_timeout`], with an explicit `git_exe` and caller environment seam so
+/// callers/tests can verify `GIT_*` scrubbing, `GIT_CEILING_DIRECTORIES` passthrough, and timeout
+/// enforcement without mutating the process-wide environment.
+pub fn git_says_with_env(
+    folder: &Path,
+    timeout: Duration,
+    git_exe: &Path,
+    inherited_env: &[(std::ffi::OsString, std::ffi::OsString)],
+) -> Result<(bool, PathBuf, PathBuf), Error> {
+    let mut cmd = Command::new(git_exe);
     cmd.arg("-C").arg(folder).args(["rev-parse", "--is-inside-work-tree", "--show-toplevel", "--path-format=absolute", "--git-common-dir"]);
     // gitident.scrub_git_env(keep=GIT_DISCOVERY_BOUNDS, extra={GIT_CONFIG_GLOBAL: /dev/null,
     // GIT_CONFIG_NOSYSTEM: 1}): every GIT_* goes but the ceiling bound, then the two pins land.
-    for (key, _) in std::env::vars_os() {
+    cmd.env_clear();
+    for (key, value) in inherited_env {
         let name = key.to_string_lossy();
-        if name.starts_with("GIT_") && name != "GIT_CEILING_DIRECTORIES" { cmd.env_remove(&key); }
+        if !name.starts_with("GIT_") || name == "GIT_CEILING_DIRECTORIES" {
+            cmd.env(key, value);
+        }
     }
     cmd.env("GIT_CONFIG_GLOBAL", "/dev/null").env("GIT_CONFIG_NOSYSTEM", "1");
-    // `_git_says`'s `timeout=20` bounds the WHOLE call — the child's exit and both pipes —
-    // through the shared bounded runner: stdout and stderr drain on threads under the one
-    // deadline, and at it the child's whole session group is killed, so a git that hangs (or
-    // leaves a pipe open past its exit) is a refusal, never a stall. Grok's read on c6c7c07c:
-    // stderr was read to EOF before the wait loop began, so the bound never fired and a hung
-    // git hung the launch; gen3's `subprocess.run(..., timeout=20)` returns at 20 s.
     let ran = fleetd_infra::child::bounded(&mut cmd, None, timeout)
         .map_err(|e| Error::refused(format!("git rev-parse in {} did not run ({e})", folder.display())))?;
     let Some(status) = ran.status else {
@@ -265,11 +221,6 @@ pub fn git_says_with_timeout(folder: &Path, timeout: Duration) -> Result<(bool, 
     Ok((lines[0].trim() == "true", real_or(Path::new(lines[1].trim())), real_or(Path::new(lines[2].trim()))))
 }
 
-/// `seathooks.py:870` `grok_trust_root`: the main checkout grok asks to trust for a launch in
-/// `folder`, PROVED, or refused naming why. `folder` is the top of its checkout; a linked
-/// worktree's root is the repository its `.git` file names and that repository attests; then git
-/// itself says it is inside a work tree, its toplevel is the folder, and its common dir is
-/// `<root>/.git`.
 fn grok_trust_root(folder: &Path) -> Result<PathBuf, Error> {
     let folder = real_or(folder);
     let top = home::checkout_top(&folder);
@@ -304,10 +255,6 @@ fn grok_trust_root(folder: &Path) -> Result<PathBuf, Error> {
     Ok(root)
 }
 
-/// `seathooks.py:900` `ensure_grok_trust`: add `[folders."<main checkout>"] trusted = true` to
-/// grok's `trusted_folders.toml` for THIS START, once per CAS conflict reread, through the
-/// configwrite CAS writer (backup kept).
-///
 /// The signature is the boundary: it takes the [`recipe::Start`] the launch is about to run, so
 /// no hooks re-render and no add can reach it. `Some(path)` is the file written; `None` is "not
 /// a grok record" or "already trusted". A folder with an entry that is not `trusted = true`
@@ -336,8 +283,6 @@ pub fn ensure_grok_trust(
         let text = if got.exists { got.content.as_str() } else { "" };
         let doc: toml::Table = toml::from_str(text)
             .map_err(|e| Error::refused(format!("{} is not TOML ({e}); left unchanged", path.display())))?;
-        // gen3 `folders = doc.get("folders", {})`: absent is an empty table (the entry is simply
-        // not there); present but not a table refuses.
         let folders = doc.get("folders").map(|v| {
             v.as_table().ok_or_else(|| Error::refused(format!("{}: folders is not a table; left unchanged", path.display())))
         }).transpose()?;
@@ -349,7 +294,6 @@ pub fn ensure_grok_trust(
                 path.display(), folder.display()
             )));
         }
-        // gen3 appends `[folders."<path>"] trusted = true decided_at = <epoch>` to the kept bytes.
         let block = format!("[folders.{}]\ntrusted = true\ndecided_at = {}\n", toml_key(&folder_key), unix_now());
         let content = if text.trim().is_empty() { block } else { format!("{}\n\n{block}", text.trim_end_matches('\n')) };
         match configwrite::write(&path, &content, &got.revision, "toml", &backups) {
@@ -361,9 +305,6 @@ pub fn ensure_grok_trust(
     Err(Error::refused(format!("{} changed under each of {ATTEMPTS} writes; its trust file was left alone", path.display())))
 }
 
-/// `verbs.py:4908` `_vendor_trust`: why a vendor CLI seat's folder trust could not be written
-/// for THIS start, or `Ok(None)`. Only the launch boundary calls it; the record's harness must be
-/// `vendor-cli` and the CLI `grok` (every other vendor keeps its current trust behavior).
 pub fn vendor_trust_at_launch(
     record: &serde_json::Map<String, serde_json::Value>,
     home: &VendorHome<'_>,
@@ -373,15 +314,12 @@ pub fn vendor_trust_at_launch(
     ensure_grok_trust(record, home, start)
 }
 
-/// `[A-Za-z0-9][A-Za-z0-9._-]*` and neither `.` nor `..` (`seathooks.py` `_SEAT_WORD`, 40ed2da48a4c).
 fn is_seat_word(seat: &str) -> bool {
     let b = seat.as_bytes();
     !b.is_empty() && seat != "." && seat != ".." && b[0].is_ascii_alphanumeric()
         && b[1..].iter().all(|c| c.is_ascii_alphanumeric() || matches!(*c, b'.' | b'_' | b'-'))
 }
 
-/// `<seats_root>/<seat>/opencode/config`, created 0700 with no symlink followed below the resolved
-/// seats root, else Refused naming the path (gen3 `seathooks.opencode_config_dir`, 40ed2da48a4c).
 pub fn opencode_config_dir(
     record: &serde_json::Map<String, serde_json::Value>,
     seats_root: &Path,
@@ -398,9 +336,6 @@ pub fn opencode_config_dir(
     Ok(target)
 }
 
-/// Write `opencode.json` atomically (0600) into the seat's own confined config dir (gen3 40ed2da48a4c, 5c75bb70ff6b, c9637578cf9c).
-/// `guide` is the seat's guide file (crate::guide): listed in `instructions`, OpenCode loads it beside the rules files it finds
-/// itself, and reads it again when it changes (2.4.4 packages/core/src/config/plugin/instruction.ts `configuredSource`).
 pub fn ensure_opencode_config(
     record: &serde_json::Map<String, serde_json::Value>,
     settings: &dyn Settings,

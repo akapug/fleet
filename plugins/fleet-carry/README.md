@@ -15,7 +15,7 @@ If anything goes wrong, the conversation stays exactly as Claude Code compacted 
 
 ## Turn it on
 
-It needs Claude Code 2.1.312 or later and is off by default. Tell Fleet where the installed copy is, then restart the agent:
+It needs Claude Code 2.1.312 or later. A Claude seat added with `fleet seat add` turns it on (Fleet finds the plugin in the running release); any other install starts off. To turn it on for another seat, tell Fleet where the installed copy is, then restart the agent:
 
 ```sh
 fleet settings set carry.plugin_dir '~/.fleet/_global/artifacts/fleet/runtime/live/plugins/fleet-carry' --because "keep my words"

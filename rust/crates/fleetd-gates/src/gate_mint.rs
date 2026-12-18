@@ -1,7 +1,3 @@
-//! The gate receipt mint: the process a `fab gate` job runs on a fabd node, ported whole from gen3
-//! `fabd/gatereceipt.py` `mint` + `main` (the run driver gen5 had not ported; census row 35). bin/fab-gate-mint is this module's
-//! `main`; the job's argv is `fab-gate-mint mint SPEC_JSON`, its cwd the job worktree.
-//!
 //! It reads the checkout's HEAD, tree and dirt, spawns the declared argv in the worktree with its whole output kept in
 //! SPEC.out/gate-command-output.txt, reads the bracket again after, and writes one receipt row to SPEC.out/gate-receipts.jsonl,
 //! beside the output and the job's home profile. The process that writes the receipt is the process that spawned the suite,
@@ -9,19 +5,8 @@
 //! bounded, to SPEC.out/legs/<run>/<leg>.log; while the command runs, a HEARTBEAT line goes to the job's own log each
 //! heartbeat_s in which the output or a leg log grew; a leg silent and idle for legs.stall_s is ended (`watch_legs`).
 //!
-//! The row is gen 1's v4 grammar byte for byte (keys in gatereceipt.py's order, floats as Python's repr writes them, through
-//! fleetd_infra::pyjson), so every ledger reader recomputes its id ([`crate::gate_reuse::receipt_id`]). The interpreter block names
-//! this minter: `{"name": "fab-gate-mint", "version": <sha256 of its own image, 12 hex>, "language": "rust", "executable": <realpath>}`.
-//!
 //! A spec naming `shards` (a declaration's named shards, gate_shards.rs) adds the receipt's `shards` block and each shard's
 //! leg exits inside the id. Keys require `reuse: true` and a readable runtime; with `only`, the command gets FAB_GATE_LEGS.
-//!
-//! Not ported, refused by name (exit 2, nothing runs): a spec naming a `shard` (gen3's sharded gate; no authored gate block
-//! declares shards). Its standalone half stays: a job with a shard variable set in its environment and no shard spec refuses.
-//! Deliberate departures, each safer than gen3: a spec that does not read (a missing key, an unknown protocol, an `out` that
-//! leaves the worktree) refuses with exit 2 where gen3 died on a traceback (exit 1, read as FAILED); a stopped run's
-//! leader is reaped during containment, so its process group can confirm empty (gen3 left it a zombie, which held the group
-//! "alive" until the grace ran out).
 
 use crate::gate::{self, Protocol, Verdict};
 use fleetd_infra::crypto::sha256_hex;
@@ -40,7 +25,6 @@ use std::sync::mpsc::{self, RecvTimeoutError};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-/// gen3 VERSION: the receipt grammar this mint writes.
 pub const VERSION: i64 = 4;
 pub const RECEIPTS: &str = "gate-receipts.jsonl";
 pub const COMMAND_OUTPUT: &str = "gate-command-output.txt";
@@ -49,7 +33,6 @@ pub const HOME_PROFILE: &str = "home-profile.json";
 pub const LEGS_DIR: &str = "legs";
 /// This minter's name in the receipt's interpreter block.
 pub const MINTER: &str = "fab-gate-mint";
-/// gen3 TEXT_CAP: one bounded printable line.
 const TEXT_CAP: usize = 500;
 const MACHINE_ID_PATHS: [&str; 2] = ["/etc/machine-id", "/var/lib/dbus/machine-id"];
 /// The leftovers' wait after a cancel's TERM: the node KILLs the job within its cancel grace, so the leg copy goes first.
@@ -74,7 +57,6 @@ const EXIT_WHERE: &str = "; the end of its stdout+stderr is kept in this receipt
 
 // ------------------------------------------------------------------------------------------------ the spec
 
-/// gen3 `fabd/gate.py` `_submit_once`'s spec, read: what the job runs and how its receipt is bounded.
 #[derive(Clone, Debug)]
 pub struct Spec {
     pub argv: Vec<String>,
@@ -211,8 +193,6 @@ impl Spec {
     }
 }
 
-/// gen3 `shard_env` for this port: a shard spec is refused by name, and a standalone gate with any shard variable set
-/// refuses (a slice under a standalone receipt would read as the whole gate). -> the refusal, or None to run.
 pub fn shard_refusal(spec: &Spec, env: &dyn Fn(&str) -> Option<String>) -> Option<String> {
     if spec.shard {
         return Some("this gate job's spec names a shard: sharded gates are not ported to fab-gate-mint (refused by name); nothing ran".into());
@@ -237,7 +217,6 @@ fn py_space(c: char) -> bool {
     c.is_whitespace() || ('\u{1c}'..='\u{1f}').contains(&c)
 }
 
-/// gen3 `text` (gen 1 `_failure_text`): one bounded printable line, its cut visible.
 pub fn text(value: &str) -> String {
     let line = value.split(py_space).filter(|w| !w.is_empty()).collect::<Vec<_>>().join(" ");
     if line.chars().count() <= TEXT_CAP {
@@ -302,7 +281,6 @@ fn splitlines(s: &str) -> Vec<&str> {
     out
 }
 
-/// gen3 `_LEG_WORD`: `[A-Za-z0-9][A-Za-z0-9._+-]{0,127}`.
 fn leg_word(s: &str) -> bool {
     let b = s.as_bytes();
     !b.is_empty()
@@ -336,7 +314,6 @@ fn to_value(v: &PyJson) -> Value {
     }
 }
 
-/// gen 1 eventledger.encode: the exact bytes every writer of the ledger appends for `row`.
 pub fn encode(row: &PyJson) -> Vec<u8> {
     let mut bytes = pyjson::dumps_utf8(row).into_bytes();
     bytes.push(b'\n');
@@ -347,19 +324,15 @@ fn fits(row: &PyJson) -> bool {
     encode(row).len() <= gate::MAX_EVENT_BYTES
 }
 
-/// gen3 `receipt_id`, the one every reader recomputes.
 pub fn receipt_id(row: &PyJson) -> Option<String> {
     crate::gate_reuse::receipt_id(&to_value(row))
 }
 
 // ------------------------------------------------------------------------------------------------ this process and its checkout
 
-/// gen3 `interpreter`, for this minter: its name, its own image's sha256 (12 hex), its language and its real path.
 pub fn interpreter() -> PyJson {
     let exe = std::env::current_exe().ok();
     let real = exe.as_deref().and_then(|p| fs::canonicalize(p).ok()).or(exe);
-    // The version names the minter's image when it reads; it is outside the id, judges nothing, and an empty one says
-    // unread (gen3's interpreter() never fails either).
     let version = match real.as_deref().map(read_regular) {
         Some(Ok(image)) => sha256_hex(&image)[..12].to_owned(),
         _ => String::new(), // fail-open-allow: an unread image is an empty version, outside the receipt id
@@ -372,12 +345,10 @@ pub fn interpreter() -> PyJson {
     ])
 }
 
-/// gen3 `host`: this machine, its machine id hashed (a receipt travels; a raw machine id there is a fingerprint).
 pub fn host() -> PyJson {
     let (node, system, release) = uname().unwrap_or_default();
     let raw = MACHINE_ID_PATHS
         .iter()
-        // fail-open-allow: gen3 host() reads each machine-id path in turn, an unreadable one skipped; none gives id ""
         .filter_map(|p| read_no_follow(Path::new(p), 4096, false).ok().map(|(b, _)| String::from_utf8_lossy(&b).into_owned()))
         .map(|s| s.trim().to_owned())
         .find(|s| !s.is_empty())
@@ -407,8 +378,6 @@ fn git(repo: &Path, args: &[&str]) -> (i32, String) {
     }
 }
 
-/// gen3 `tree_state`: (head, tree, dirty) of the checkout; dirty when git cannot say (an unreadable tree never mints a
-/// clean one). `own` is the directory this process writes the receipt into, which is never the suite's change.
 pub fn tree_state(repo: &Path, own: &str) -> (Option<String>, Option<String>, bool) {
     let (rc, head) = git(repo, &["rev-parse", "--verify", "HEAD^{commit}"]);
     let (rc2, tree) = git(repo, &["rev-parse", "HEAD^{tree}"]);
@@ -438,7 +407,6 @@ pub struct Outcome {
     pub failures_unreadable: bool,
 }
 
-/// gen3 `exit_result`: the exit status is the verdict, and no count is claimed.
 pub fn exit_result(rc: Option<i32>, name: &str, where_: &str) -> Outcome {
     let (status, detail) = match rc {
         None => ("UNKNOWN", format!("{name} never exited; the declared command's exit status is its verdict and there is none{where_}")),
@@ -458,7 +426,6 @@ pub fn exit_result(rc: Option<i32>, name: &str, where_: &str) -> Outcome {
     }
 }
 
-/// gen3 `unittest_result` over gate.rs's parser, each failure's words bounded as gen3 bounds them.
 pub fn unittest_result(out: &str) -> Outcome {
     let parsed = gate::parse_unittest_output(out);
     Outcome {
@@ -481,7 +448,6 @@ pub fn unittest_result(out: &str) -> Outcome {
     }
 }
 
-/// The receipt's verdict under the unittest protocol (gen3 `mint`): the footer, checked against the runner's exit.
 fn unittest_verdict(whole: &str, rc: Option<i32>) -> Outcome {
     let mut result = unittest_result(whole);
     match rc {
@@ -507,8 +473,6 @@ fn unittest_verdict(whole: &str, rc: Option<i32>) -> Outcome {
 
 // ------------------------------------------------------------------------------------------------ the output's end
 
-/// gen3 `tail_end`: the largest end of the output (`last`, its final bytes, of `size` in all) that keeps `row`
-/// appendable under the ledger's event cap, halved until one fits. Diagnostic only and outside the id.
 pub fn tail_end(last: &[u8], size: u64, row: &PyJson, cap: usize, source: Option<&str>) -> Option<(String, PyJson)> {
     let blank = last.iter().all(|b| matches!(b, b' ' | b'\t' | b'\n' | b'\r' | 0x0b | 0x0c));
     if blank && size <= last.len() as u64 {
@@ -539,7 +503,6 @@ pub fn tail_end(last: &[u8], size: u64, row: &PyJson, cap: usize, source: Option
     None
 }
 
-/// gen3 `read_end`: the last `cap` bytes of the file and its size, read by a seek, never whole; an unread file is an error.
 fn read_end(path: &Path, cap: usize) -> io::Result<(Vec<u8>, u64)> {
     read_no_follow_meta(path, cap as u64, true).map(|(bytes, _, meta)| (bytes, meta.len()))
 }
@@ -644,8 +607,6 @@ pub enum LegRc {
     Running,
 }
 
-/// gen3 `leg_manifests`: each leg manifest the run wrote (a file matching one of `patterns` changed at or after `since`), its
-/// legs in the order they first ran, a name once, its first non-zero rc kept.
 pub fn leg_manifests(repo: &Path, patterns: &[String], since: f64) -> Vec<(PathBuf, Vec<(String, LegRc)>)> {
     let mut found: Vec<(PathBuf, Vec<(String, LegRc)>)> = Vec::new();
     for pattern in patterns.iter().filter(|p| safe_pattern(p)) {
@@ -656,7 +617,6 @@ pub fn leg_manifests(repo: &Path, patterns: &[String], since: f64) -> Vec<(PathB
             if !info.file_type().is_file() || mtime(&info) < since || found.iter().any(|(p, _)| *p == path) {
                 continue;
             }
-            // fail-open-allow: gen3 leg_manifests skips a manifest that does not read (OSError: continue); it only names legs
             let Ok(raw) = read_regular(&path) else { continue };
             let body = String::from_utf8_lossy(&raw);
             let mut legs: Vec<(String, LegRc)> = Vec::new();
@@ -684,8 +644,6 @@ pub fn leg_manifests(repo: &Path, patterns: &[String], since: f64) -> Vec<(PathB
     found
 }
 
-/// gen3 `running_legs`: the legs a stopped run left with no manifest row (each `<name>.log` beside the manifest no row
-/// names), the most recently written first.
 pub fn running_legs(manifest: &Path, legs: &[(String, LegRc)]) -> Vec<String> {
     let Some(dir) = manifest.parent() else { return Vec::new() };
     let Ok(entries) = fs::read_dir(dir) else { return Vec::new() };
@@ -706,8 +664,6 @@ pub fn running_legs(manifest: &Path, legs: &[(String, LegRc)]) -> Vec<String> {
     found.into_iter().map(|(_, n)| n).collect()
 }
 
-/// gen3 `cut_middle`: the file's bytes bounded by `cap`: whole when they fit, else the head and the tail with the cut mark
-/// between, at most `cap` in all. None when `cap` cannot hold the mark.
 fn cut_middle(file: &File, size: u64, cap: i64) -> io::Result<Option<(Vec<u8>, bool)>> {
     let read = |len: u64, at: u64| -> io::Result<Vec<u8>> {
         let mut buf = vec![0; len as usize];
@@ -738,9 +694,6 @@ fn cut_middle(file: &File, size: u64, cap: i64) -> io::Result<Option<(Vec<u8>, b
     Ok(Some((body, true)))
 }
 
-/// gen3 `keep_legs`: copy each failing leg's log (each passing one's too under keep "all") into SPEC.out/legs/, each bounded by
-/// leg_bytes and all together by total_bytes, failing legs first; a `stopped` run keeps each leg still running too. -> the lines
-/// naming where each log now is; empty when no leg failed. `Err` is gen3's exception, named in the output.
 pub fn keep_legs(repo: &Path, out_dir: &Path, spec: &Spec, since: f64, stopped: bool, stalls: &BTreeMap<String, String>) -> Result<Vec<String>, String> {
     let Some(want) = &spec.legs else { return Ok(Vec::new()) };
     let legs_dir = out_dir.join(LEGS_DIR);
@@ -816,7 +769,6 @@ pub fn keep_legs(repo: &Path, out_dir: &Path, spec: &Spec, since: f64, stopped: 
     Ok(lines)
 }
 
-/// gen3 `written`: (bytes of the command's output, bytes of every leg log this run wrote).
 fn written(repo: &Path, output: &Path, patterns: &[String], since: f64) -> (u64, u64) {
     let mut legs = 0;
     let mut seen = BTreeSet::new();
@@ -843,13 +795,11 @@ fn written(repo: &Path, output: &Path, patterns: &[String], since: f64) -> (u64,
 type ProcRow = (i32, u64, u64, Vec<(u64, u64)>);
 
 fn stat_cells(pid: i32) -> Option<Vec<String>> {
-    // fail-open-allow: a process gone between the listing and the read is no row (gen3 _proc_table); /proc states no size
     let (raw, _) = read_no_follow(Path::new(&format!("/proc/{pid}/stat")), 4096, false).ok()?;
     let raw = String::from_utf8_lossy(&raw);
     Some(raw.rsplit_once(')')?.1.split_whitespace().map(str::to_owned).collect())
 }
 
-/// gen3 `_proc_table`.
 fn proc_table() -> HashMap<i32, ProcRow> {
     let mut table = HashMap::new();
     let Ok(entries) = fs::read_dir("/proc") else { return table };
@@ -869,14 +819,11 @@ fn proc_table() -> HashMap<i32, ProcRow> {
     table
 }
 
-/// gen3 `_opens`: whether `pid` holds the file `ident` open on any descriptor.
 fn opens(pid: i32, ident: (u64, u64)) -> bool {
     let Ok(fds) = fs::read_dir(format!("/proc/{pid}/fd")) else { return false };
     fds.flatten().any(|fd| fs::metadata(fd.path()).is_ok_and(|m| (m.dev(), m.ino()) == ident))
 }
 
-/// gen3 `leg_tree`: the pids of a running leg (each process whose stdout or stderr is the leg's log, and every process under
-/// one); a holder of the gate command's own output is the runner, never the leg.
 fn leg_tree(table: &HashMap<i32, ProcRow>, log: (u64, u64), runner_output: Option<(u64, u64)>) -> BTreeSet<i32> {
     let mut tree: BTreeSet<i32> = table
         .iter()
@@ -899,8 +846,6 @@ fn leg_tree(table: &HashMap<i32, ProcRow>, log: (u64, u64), runner_output: Optio
     tree
 }
 
-/// gen3 `stalled`: one look at a running leg against the look that last saw it progress. -> True once neither its log grew
-/// nor its tree burned `busy_ticks` for `limit_s`. A tree whose CPU went down lost a process, which is progress too.
 pub fn stalled(seen: &mut HashMap<PathBuf, (u64, u64, f64)>, key: &Path, size: u64, ticks: u64, moment: f64, limit_s: f64, busy_ticks: f64) -> bool {
     match seen.get(key) {
         Some(&(last_size, last_ticks, at)) if last_size == size && ticks >= last_ticks && ((ticks - last_ticks) as f64) < busy_ticks => {
@@ -913,7 +858,6 @@ pub fn stalled(seen: &mut HashMap<PathBuf, (u64, u64, f64)>, key: &Path, size: u
     }
 }
 
-/// gen3 `_end_tree`: TERM each of `pids` still the process `table` read, then KILL what is left past `grace_s`.
 fn end_tree(table: &HashMap<i32, ProcRow>, pids: &BTreeSet<i32>, grace_s: f64) {
     let alive = || -> Vec<i32> {
         pids.iter()
@@ -939,22 +883,17 @@ fn end_tree(table: &HashMap<i32, ProcRow>, pids: &BTreeSet<i32>, grace_s: f64) {
     }
 }
 
-/// gen3 `stall_reason`.
 pub fn stall_reason(limit_s: f64) -> String {
     format!("no output and no CPU progress in its process tree for {}s (gate.leg_stall_s): stalled", limit_s as i64)
 }
 
 
-/// gen3 `watch_legs`: until `stop` hangs up, each legs.stall_poll_s, every leg a manifest names as running whose log has not
-/// grown and whose process tree burned under legs.stall_cpu_s for legs.stall_s is stalled: a line naming it goes to its own log
-/// and the job's, its tree is TERMed then KILLed past spec.grace_s, and `stalls` keeps the reason for the receipt.
 fn watch_legs(stop: mpsc::Receiver<()>, repo: PathBuf, spec: Spec, since: f64, stalls: Arc<Mutex<BTreeMap<String, String>>>, runner_output: PathBuf) {
     let Some(want) = spec.legs.clone() else { return };
     let limit = want.stall_s;
     if limit == 0.0 {
         return;
     }
-    // gen3 os.sysconf("SC_CLK_TCK"); Linux's USER_HZ is 100 wherever the call does not answer.
     let busy = want.stall_cpu_s * clock_ticks().unwrap_or(100) as f64;
     let every = fleetd_infra::time::safe_duration_secs(want.stall_poll_s.max(0.001));
     let grace = if spec.grace_s > 0.0 { spec.grace_s } else { 0.0 };
@@ -1004,7 +943,6 @@ fn watch_legs(stop: mpsc::Receiver<()>, repo: PathBuf, spec: Spec, since: f64, s
     }
 }
 
-/// gen3 `beat`: until `stop` hangs up, each `every`, a HEARTBEAT line when what `measure` returns changed since the last look.
 pub fn beat(stop: &mpsc::Receiver<()>, every: Duration, measure: &dyn Fn() -> (u64, u64), say: &mut dyn FnMut(String), began: Instant) {
     let mut last = measure();
     while let Err(RecvTimeoutError::Timeout) = stop.recv_timeout(every) {
@@ -1025,7 +963,6 @@ pub fn beat(stop: &mpsc::Receiver<()>, every: Duration, measure: &dyn Fn() -> (u
 
 /// This process's cgroup v2 directory, or None.
 fn own_cgroup() -> Option<PathBuf> {
-    // fail-open-allow: no readable cgroup is no cgroup sweep; containment then confirms only by the process group (gen3 _cgroup)
     let (raw, _) = read_no_follow(Path::new("/proc/self/cgroup"), 65536, false).ok()?;
     let raw = String::from_utf8_lossy(&raw);
     let line = raw.lines().find(|l| l.starts_with("0::"))?;
@@ -1050,7 +987,6 @@ fn ancestors() -> BTreeSet<i32> {
 
 /// The cgroup's processes that are not `mine`; 0 (a member this pid namespace cannot see) is never a pid to signal.
 fn strays(cgroup: &Path, mine: &BTreeSet<i32>) -> Option<Vec<i32>> {
-    // fail-open-allow: an unread member list is None, which never confirms the cgroup empty (gen3 _strays)
     let (raw, _) = read_no_follow(&cgroup.join("cgroup.procs"), 1 << 20, false).ok()?;
     let raw = String::from_utf8_lossy(&raw);
     raw.split_whitespace().map(|p| p.parse::<i32>().ok()).collect::<Option<Vec<_>>>().map(|all| {
@@ -1058,9 +994,6 @@ fn strays(cgroup: &Path, mine: &BTreeSet<i32>) -> Option<Vec<i32>> {
     })
 }
 
-/// gen3 `contain`: the suite's leftovers stopped, and how that was confirmed: every process of this job's own cgroup but this one
-/// and its ancestors, TERMed then KILLed past `grace_s`, re-read empty is `native-cgroup`; else the suite's process group gone is
-/// `posix-group`. None when neither confirms. `reap` collects the leader once it exits (a zombie still answers its group).
 fn contain(pgid: i32, grace_s: f64, sweep: bool, reap: &mut dyn FnMut()) -> Option<PyJson> {
     let cgroup = if sweep { own_cgroup() } else { None };
     let mine = ancestors();
@@ -1096,7 +1029,6 @@ fn contain(pgid: i32, grace_s: f64, sweep: bool, reap: &mut dyn FnMut()) -> Opti
 
 // ------------------------------------------------------------------------------------------------ held-back modules
 
-/// gen3 `UNRUN_LINE` over one line: (module, tests held back).
 fn unrun_line(line: &str) -> Option<(String, i64)> {
     let rest = line.strip_prefix("UNRUN: ")?;
     let end = rest.find(py_space).filter(|e| *e > 0)?;
@@ -1123,8 +1055,6 @@ fn unrun_line(line: &str) -> Option<(String, i64)> {
     None
 }
 
-/// gen3 `unrun_block`: the receipt's `unrun` block for a run whose caller was refused spec.unrun_needs, counted from the
-/// guard's own lines in the output. None when no need was refused.
 pub fn unrun_block(spec: &Spec, output: &str) -> Option<gate::Unrun> {
     if spec.unrun_needs.is_empty() {
         return None;
@@ -1158,7 +1088,6 @@ fn unrun_json(block: &gate::Unrun) -> PyJson {
 
 // ------------------------------------------------------------------------------------------------ the row
 
-/// Everything a receipt row is made of, measured by `mint` (or read back from a gen3 row by the teeth).
 #[derive(Clone, Debug)]
 pub struct Facts {
     pub ts: String,
@@ -1188,7 +1117,6 @@ fn opt_int<T: ToString>(v: Option<T>) -> PyJson {
     v.map_or(PyJson::Null, |n| PyJson::Int(n.to_string()))
 }
 
-/// gen3 `mint`'s row, in its key order, its id set and an UNKNOWN's detail pointing at it; no tail yet.
 pub fn assemble(f: &Facts) -> PyJson {
     let (head, tree, dirty) = &f.before;
     let (head_after, tree_after, dirty_after) = &f.after;
@@ -1272,7 +1200,6 @@ pub fn assemble(f: &Facts) -> PyJson {
     row
 }
 
-/// `row`'s stderr_tail from the output's end, when gen3 keeps one (the exit protocol always; unittest unless OK).
 pub fn with_tail(mut row: PyJson, protocol: Protocol, last: &[u8], size: u64, cap: usize) -> PyJson {
     let ok = row.get("status").and_then(PyJson::as_str) == Some("OK");
     if protocol == Protocol::Exit || !ok {
@@ -1292,7 +1219,6 @@ fn exit_code(status: std::process::ExitStatus) -> i32 {
     status.code().unwrap_or_else(|| -status.signal().unwrap_or(0))
 }
 
-/// Wait for the command; a TERM ends the wait (`stopped`), an INT stops the group and this process as gen3's KeyboardInterrupt did.
 fn wait(child: &mut Child, stops: &CaughtStops) -> (Option<i32>, bool) {
     loop {
         if stops.int() {
@@ -1310,7 +1236,6 @@ fn wait(child: &mut Child, stops: &CaughtStops) -> (Option<i32>, bool) {
     }
 }
 
-/// gen3 `mint`: run the declared command in `repo` (the job's worktree) and write its receipt under spec.out. -> the row.
 pub fn mint(spec: &Spec, repo: &Path) -> io::Result<PyJson> {
     let out_dir = repo.join(&spec.out);
     let mut cmd = Command::new(&spec.argv[0]);
@@ -1338,9 +1263,11 @@ pub fn mint(spec: &Spec, repo: &Path) -> io::Result<PyJson> {
     let spawned = (|| -> io::Result<()> {
         let sink = File::create(&output_path)?;
         cmd.stdout(Stdio::from(sink.try_clone()?)).stderr(Stdio::from(sink));
+        // The suite can run before spawn returns. Catch cancellation before it can start,
+        // or TERM can kill the mint without a receipt. Exec resets the child's handlers.
+        let stops = CaughtStops::install();
         let mut child = fleetd_infra::proc::spawn_new_session(&mut cmd)?;
         pgid = Some(child.id() as i32);
-        let stops = CaughtStops::install();
         let patterns = spec.legs.as_ref().map(|l| l.manifests.clone()).unwrap_or_default();
         let (beat_tx, beat_rx) = mpsc::channel::<()>();
         let (watch_tx, watch_rx) = mpsc::channel::<()>();
@@ -1489,10 +1416,6 @@ fn shard_block(plan: &ShardPlan, spec: &Spec, repo: &Path, before: &(Option<Stri
     }
 }
 
-/// The runtime identity a shard receipt binds, measured here on the node (fleetd-fab steps.rs `IdentityContext`'s three
-/// digests; gen3 pushtests.py :1886 bound a kept record to its runtime): the runner, this minter's own image; the
-/// toolchain, the gate command's resolved executable and the node's rustc and cargo as they name themselves; the
-/// sandbox, the job's home profile and the node's system. Do not hash missing inputs into a reusable identity.
 fn runtime_identity(argv0: &str, repo: &Path) -> Result<Value, &'static str> {
     let digest = |v: Value| sha256_hex(pyjson::dumps(&PyJson::from(&v)).as_bytes());
     let image = |p: &Path| read_regular(p).ok().filter(|b| !b.is_empty()).map(|b| sha256_hex(&b));
@@ -1596,8 +1519,8 @@ pub fn main(args: &[String]) -> i32 {
 mod tests {
     use super::*;
 
-    const LEDGER_ROWS: &str = include_str!("../tests/fixtures/gate-mint/gen3-ledger-rows.jsonl");
-    const SCENARIO_ROWS: &str = include_str!("../tests/fixtures/gate-mint/gen3-minted-scenarios.jsonl");
+    const LEDGER_ROWS: &str = include_str!("../tests/fixtures/gate-mint/prior-ledger-rows.jsonl");
+    const SCENARIO_ROWS: &str = include_str!("../tests/fixtures/gate-mint/prior-minted-scenarios.jsonl");
 
     fn s(v: Option<&PyJson>) -> Option<String> {
         v.and_then(PyJson::as_str).map(str::to_owned)
@@ -1610,8 +1533,6 @@ mod tests {
         }
     }
 
-    /// The facts a gen3 row was minted from, read back out of it: what `mint` measures, and the verdict before
-    /// assemble's own additions (an UNKNOWN's pointer to its id, the held-back modules' sentence).
     fn facts_from(row: &PyJson) -> Facts {
         let unrun = row.get("unrun").map(|u| gate::Unrun {
             needs: strings(u.get("needs")).unwrap(),
@@ -1667,10 +1588,8 @@ mod tests {
         }
     }
 
-    /// Guard (1): every gen3-minted row, real ledger rows and the scenarios gen3's own gatereceipt.py minted, re-minted from
-    /// its facts is the same bytes, and its id recomputes. A tail is re-cut from the kept tail with gen3's total.
     #[test]
-    fn a_gen3_row_reassembled_from_its_facts_is_byte_for_byte_the_row() {
+    fn a_prior_row_reassembled_from_its_facts_is_byte_for_byte_the_row() {
         let mut checked = 0;
         for line in LEDGER_ROWS.lines().chain(SCENARIO_ROWS.lines()) {
             let row = pyjson::loads(line).expect("a fixture row reads");
@@ -1679,12 +1598,12 @@ mod tests {
                 _ => Protocol::Exit,
             };
             let id = s(row.get("id")).unwrap();
-            assert_eq!(receipt_id(&row).as_deref(), Some(id.as_str()), "gen3's id recomputes: {line:.200}");
+            assert_eq!(receipt_id(&row).as_deref(), Some(id.as_str()), "prior's id recomputes: {line:.200}");
             let tail = s(row.get("stderr_tail")).unwrap_or_default();
             let total = row.get("stderr_tail_meta").and_then(|m| int(m.get("total_bytes"))).map_or(0, |n| n as u64);
             let again = with_tail(assemble(&facts_from(&row)), protocol, tail.as_bytes(), total, tail.len());
             let got = String::from_utf8(encode(&again)).unwrap();
-            assert_eq!(got, format!("{line}\n"), "re-minted row differs from gen3's ({id})");
+            assert_eq!(got, format!("{line}\n"), "re-minted row differs from prior's ({id})");
             checked += 1;
         }
         assert_eq!(checked, 23, "11 ledger rows and 12 scenario rows");
@@ -1701,7 +1620,7 @@ mod tests {
     }
 
     #[test]
-    fn the_guards_unrun_lines_are_read_as_gen3s_pattern_reads_them() {
+    fn the_guards_unrun_lines_are_read_as_priors_pattern_reads_them() {
         assert_eq!(
             unrun_line("UNRUN: tests.test_net declares FAB_NEEDS net=github, held (4 tests held back)"),
             Some(("tests.test_net".into(), 4))
@@ -1739,11 +1658,11 @@ mod tests {
     }
 
     #[test]
-    fn spec_defaults_are_gen3s() {
+    fn spec_defaults_are_priors() {
         let spec = Spec::parse(r#"{"argv":["a"],"protocol":"unittest","suite_command":{"z":1,"a":2},"out":".fab-gate","heartbeat_s":0,"legs":{"stall_s":30}}"#).unwrap();
         assert_eq!(spec.tail_bytes, 16384);
         assert_eq!(spec.grace_s, 5.0);
-        assert_eq!(spec.heartbeat_s, HEARTBEAT_DEFAULT_S, "a zero heartbeat is gen3's `or` default");
+        assert_eq!(spec.heartbeat_s, HEARTBEAT_DEFAULT_S, "a zero heartbeat is prior's `or` default");
         assert!(!spec.sweep);
         assert_eq!(spec.label, PyJson::Null);
         let legs = spec.legs.unwrap();
@@ -1752,7 +1671,7 @@ mod tests {
     }
 
     #[test]
-    fn globbing_and_manifests_read_as_gen3_reads_them() {
+    fn globbing_and_manifests_read_as_prior_reads_them() {
         let root = std::env::temp_dir().join(format!("gate-mint-glob-{}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
         fs::create_dir_all(root.join(".gate-runs/r1")).unwrap();

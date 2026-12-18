@@ -1,8 +1,3 @@
-//! The hub layer's machine readings (gen3 fleetd/bones/stack.py `sample_hub` and `hub_items`, residents.py `sample_calls`):
-//! load5 per core, cpu and memory pressure, memory available, disk and inodes free, the hook host's p99 over its
-//! recent-call ring, and the call scopes' CPU counters the residents' `call scopes cpu` item folds. The stack look takes
-//! one reading per `stack.look_s` (look.rs); a value that does not read is None with its why, so its item reads
-//! unmeasured, never ok. Every bar is a setting read at each look (settings.rs, gen3's keys and defaults).
 
 use super::look::{text, Roots};
 use super::{fmt_g, p99, FabSettings, LayerState, StackItem, P99_MIN_SAMPLES};
@@ -12,8 +7,6 @@ use std::collections::{BTreeMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-/// The hook host's recent-call ring (gen3 policy.py `recent_age`, `recent_calls`): (seconds since it started, [(seconds
-/// after its start the call was answered, wall ms)]). The composition binds duty 6's ring; unbound, `hook p99` says so.
 pub type HookCalls = Arc<dyn Fn() -> (f64, Vec<(f64, f64)>) + Send + Sync>;
 
 /// Every bar and reader setting of the stack's layers, read at each look.
@@ -24,13 +17,12 @@ pub struct Bars {
     pub psi_memory_pct: f64,
     pub mem_available_min_pct: f64,
     pub disk_free_min_pct: f64,
+    pub disk_runway_min_h: f64,
     pub inodes_free_min_pct: f64,
     pub hook_p99_ms: f64,
     pub disk_paths: Vec<String>,
     pub hook_start_grace_s: f64,
     pub hook_min_calls: usize,
-    /// `sensors.hook_recent_s` (gen3 stack.py `sample_hub` reads it through `kernel.setting`): the hook p99 sensor's
-    /// second method's window, beside the ring's last calls by count.
     pub hook_recent_s: f64,
     pub call_walk: bool,
     pub pass_stale_multiple: f64,
@@ -55,6 +47,7 @@ impl Bars {
             psi_memory_pct: num("stack.hub.psi_memory_pct")?,
             mem_available_min_pct: num("stack.hub.mem_available_min_pct")?,
             disk_free_min_pct: num("stack.hub.disk_free_min_pct")?,
+            disk_runway_min_h: num("stack.hub.disk_runway_min_h")?,
             inodes_free_min_pct: num("stack.hub.inodes_free_min_pct")?,
             hook_p99_ms: num("stack.hub.hook_p99_ms")?,
             disk_paths: value(values, "stack.hub.disk_paths")?
@@ -85,9 +78,10 @@ impl Bars {
     }
 }
 
-/// One look's reading of the hub (gen3 `sample_hub`'s dict): each value None where it did not read, with its why.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct HubReading {
+    /// How long each watched disk lasts at the rate it fills (runway.rs), None where no front read it.
+    pub disk_runways: Option<Result<Vec<super::runway::Runway>, String>>,
     /// The dead-trigger guard's verdicts, when a caller read them (a test injects a fixture); None reads none.
     pub dead_triggers: Option<Result<Vec<crate::dead_trigger::TriggerVerdict>, String>>,
     pub cores: Option<usize>,
@@ -105,10 +99,6 @@ pub struct HubReading {
     pub hook_p99_ms: Option<f64>,
     pub hook_start_calls: usize,
     pub hook_start_p99_ms: Option<f64>,
-    /// The same percentile a second way, for the sensor's cross-check (gen3 `hook_recent_calls`/`hook_recent_p99_ms`,
-    /// sensors.py `check_hook_p99`): the calls of the last `sensors.hook_recent_s` by their own times, under the same
-    /// floor as the ring's p99; the ring above is the last 512 calls by count, so on a quiet host it carries calls of an
-    /// hour ago.
     pub hook_recent_calls: usize,
     pub hook_recent_p99_ms: Option<f64>,
     pub why: BTreeMap<&'static str, String>,
@@ -125,7 +115,6 @@ fn cores(sys: &Path) -> Option<usize> {
     })
 }
 
-/// gen3 `_psi`: the `some` line's avg60.
 fn psi(raw: &str) -> Option<f64> {
     raw.lines()
         .filter(|l| l.starts_with("some "))
@@ -148,7 +137,6 @@ fn meminfo_pct(raw: &str) -> Option<f64> {
     (total > 0.0).then(|| 100.0 * avail / total)
 }
 
-/// One reading of the hub under `roots`, its hook calls from `hook` (gen3 `sample_hub`).
 pub fn sample_hub(roots: &Roots, bars: &Bars, hook: Option<&HookCalls>) -> HubReading {
     let mut r = HubReading { cores: cores(&roots.sys), ..HubReading::default() };
     match text(&roots.proc.join("loadavg")).and_then(|t| t.split_whitespace().nth(1)?.parse::<f64>().ok()) {
@@ -208,23 +196,19 @@ pub fn sample_hub(roots: &Roots, bars: &Bars, hook: Option<&HookCalls>) -> HubRe
         r.why.insert("hook_p99_ms", "no hook host is bound to the stack look on this front".into());
         return r;
     };
-    // A restart's warm-up is its own reading: calls answered in the first stack.hub.hook_start_grace_s of the host are
-    // kept out of the p99 and named beside it (gen3 HOOK_START_GRACE_S, 11-17).
     let (age_now, calls) = hook();
     let grace = bars.hook_start_grace_s;
     let walls: Vec<f64> = calls.iter().filter(|(age, _)| *age >= grace).map(|(_, w)| *w).collect();
     let warm: Vec<f64> = calls.iter().filter(|(age, _)| *age < grace).map(|(_, w)| *w).collect();
     (r.hook_start_calls, r.hook_start_p99_ms) = (warm.len(), p99(&warm));
     r.hook_calls = walls.len();
-    // Below 100 calls a nearest-rank p99 IS the worst call (11-14): the setting may raise the floor, never lower it.
+    // Below 100 calls a nearest-rank p99 IS the worst call: the setting may raise the floor, never lower it.
     let need = bars.hook_min_calls.max(P99_MIN_SAMPLES);
     if walls.len() >= need {
         r.hook_p99_ms = p99(&walls);
     } else {
         r.why.insert("hook_p99_ms", format!("{} hook calls timed since fleetd started (needs {need})", walls.len()));
     }
-    // gen3 stack.py `hook_recent_*`: the calls of the last `sensors.hook_recent_s` by their own times (an answered call's
-    // offset against the host's age now), past the same start grace and under the same floor.
     let recent: Vec<f64> =
         calls.iter().filter(|(at, _)| *at >= grace && age_now - *at <= bars.hook_recent_s).map(|(_, w)| *w).collect();
     r.hook_recent_calls = recent.len();
@@ -234,8 +218,6 @@ pub fn sample_hub(roots: &Roots, bars: &Bars, hook: Option<&HookCalls>) -> HubRe
     r
 }
 
-/// Every seat's call scope under the user manager's agents.slice and its cpu.stat `usage_usec` (gen3 residents.py
-/// `sample_calls`): slices are walked three deep; None with no agents.slice here (no item then).
 pub fn sample_calls(manager: &Path) -> Option<BTreeMap<String, u64>> {
     let agents = manager.join("agents.slice");
     if !agents.is_dir() {
@@ -265,10 +247,8 @@ pub fn sample_calls(manager: &Path) -> Option<BTreeMap<String, u64>> {
     Some(usec)
 }
 
-/// One row of gen3 `hub_items`' table: (value, its why key, item, bar, worse high, decimals, unit).
 type Row<'a> = (Option<f64>, &'a str, &'a str, f64, bool, usize, &'a str);
 
-/// The machine's items, each against its bar (gen3 `hub_items`' table and its hook p99 notes).
 pub fn hub_items(bars: &Bars, r: &HubReading) -> Vec<StackItem> {
     let rows: [Row; 7] = [
         (r.load_per_core, "load_per_core", "load5 per core", bars.load_per_core, true, 2, ""),
@@ -307,15 +287,14 @@ pub fn hub_items(bars: &Bars, r: &HubReading) -> Vec<StackItem> {
             r.hook_start_p99_ms.unwrap_or_default()
         ));
     }
-    // A percentile with no count beside it cannot be read (11-14): the reading names the calls it was taken over.
+    // A percentile with no count beside it cannot be read: the reading names the calls it was taken over.
     if r.hook_p99_ms.is_some() && r.hook_calls > 0 {
         hook.reading.push_str(&format!(" over {} calls", r.hook_calls));
     }
-    // THE DEAD-TRIGGER GUARD (12-13): an enabled .path/.timer whose target is masked, missing or has no ExecStart does
-    // nothing and read as healthy since the 12-09 cutover. Populated when a live front or fixture reader is bound.
     if let Some(item) = dead_triggers(r) {
         items.push(item);
     }
+    items.extend(super::runway::item(&r.disk_runways, bars.disk_runway_min_h));
     items
 }
 
@@ -342,12 +321,11 @@ fn dead_triggers(r: &HubReading) -> Option<StackItem> {
     Some(StackItem::new("dead triggers", LayerState::Broken, reds.join("; "), bar))
 }
 
-// -- The bones clock's own cost (gen3 stack.py `clock_items`, kernel.py `cost_window`) ------------------------------
 
-/// Each job's CPU seconds and calls so far: (job, (cpu_s, calls)), as `fleet q clock` names the jobs.
-pub type Totals = BTreeMap<String, (f64, u64)>;
+/// Each job's CPU seconds, calls and first call's CPU seconds so far: (job, (cpu_s, calls, first_s)), as `fleet q clock`
+/// names the jobs.
+pub type Totals = BTreeMap<String, (f64, u64, f64)>;
 
-/// The clock's cost over about the last window: what `clock_items` judges (gen3 kernel `cost_window`).
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct CostWindow {
     pub elapsed_s: f64,
@@ -355,12 +333,14 @@ pub struct CostWindow {
     pub share_pct: f64,
     /// Jobs that ran inside the window: (cpu_s, calls) spent in it.
     pub jobs: BTreeMap<String, (f64, u64)>,
+    /// Jobs whose first call since this process started falls inside the window: that call's CPU seconds. A restart
+    /// empties every in-memory cache, so a job's first call pays to fill them.
+    pub cold: BTreeMap<String, f64>,
 }
 
 /// What the hub look reads the clock's cost through: `(now, window_s)` to the window, None before a mark exists.
 pub type CostRead = Arc<dyn Fn(f64, f64) -> Option<CostWindow> + Send + Sync>;
 
-/// gen3 keeps one cost mark a minute, at most this many (a deque's maxlen).
 const MARKS_MAX: usize = 1500;
 
 /// The marks a cost window is read between: (at, the clock's whole job CPU, each job's totals), one a minute at most.
@@ -373,7 +353,7 @@ impl CostMarks {
     /// Keep a mark at `at` unless one is under a minute old.
     pub fn mark(&mut self, at: f64, totals: &Totals) {
         if self.marks.back().is_none_or(|m| at - m.0 >= 60.0) {
-            let cpu = totals.values().map(|(c, _)| c).sum();
+            let cpu = totals.values().map(|(c, _, _)| c).sum();
             self.marks.push_back((at, cpu, totals.clone()));
             while self.marks.len() > MARKS_MAX {
                 self.marks.pop_front();
@@ -388,15 +368,18 @@ impl CostMarks {
         if elapsed_s <= 0.0 {
             return None;
         }
-        let cpu_s = totals.values().map(|(c, _)| c).sum::<f64>() - base.1;
-        let jobs = totals
-            .iter()
-            .filter_map(|(job, (cpu, calls))| {
-                let (was_cpu, was_calls) = base.2.get(job).copied().unwrap_or((0.0, 0));
-                (*calls > was_calls).then(|| (job.clone(), (cpu - was_cpu, calls - was_calls)))
-            })
-            .collect();
-        Some(CostWindow { elapsed_s, cpu_s, share_pct: 100.0 * cpu_s / elapsed_s, jobs })
+        let cpu_s = totals.values().map(|(c, _, _)| c).sum::<f64>() - base.1;
+        let (mut jobs, mut cold) = (BTreeMap::new(), BTreeMap::new());
+        for (job, (cpu, calls, first)) in totals {
+            let (was_cpu, was_calls, _) = base.2.get(job).copied().unwrap_or((0.0, 0, 0.0));
+            if *calls > was_calls {
+                jobs.insert(job.clone(), (cpu - was_cpu, calls - was_calls));
+                if was_calls == 0 {
+                    cold.insert(job.clone(), *first);
+                }
+            }
+        }
+        Some(CostWindow { elapsed_s, cpu_s, share_pct: 100.0 * cpu_s / elapsed_s, jobs, cold })
     }
 }
 
@@ -417,7 +400,6 @@ pub fn clock_cost(book: impl Fn() -> Totals + Send + Sync + 'static) -> CostRead
 pub struct CostSettings {
     pub window_s: f64,
     pub share_pct: f64,
-    /// CPU ms a call by job, `*` for the rest (gen3's shipped default `{"*": 250}`).
     pub tick_ms: BTreeMap<String, f64>,
     /// Calls an obligation family needs inside the window before its cost per call is judged (`bones.cost.family_calls`).
     pub family_calls: u64,
@@ -433,24 +415,18 @@ impl CostSettings {
         Ok(CostSettings { window_s: num("bones.cost.window_s")?, share_pct: num("bones.cost.share_pct")?, tick_ms, family_calls: num("bones.cost.family_calls")? as u64 })
     }
 
-    /// A job's CPU ms a call: the budget its gen5 id (an obligation's family) names, else the one gen3's `fleet q clock` name names
-    /// ([`gen3_job`]), else `*` (gen3 `budgets.get(job, budgets.get("*", 250))`).
     pub fn tick_budget(&self, job: &str) -> f64 {
         let star = self.tick_ms.get("*").copied().unwrap_or(250.0);
         self.tick_ms
             .get(job)
-            .or_else(|| gen3_job(job).and_then(|named| self.tick_ms.get(&named)))
+            .or_else(|| prior_job(job).and_then(|named| self.tick_ms.get(&named)))
             .or_else(|| obligation_family(job).and_then(|_| self.tick_ms.get("obligations")))
             .copied()
             .unwrap_or(star)
     }
 }
 
-/// The name gen3's `fleet q clock` gave the job gen5 registers as `id` (gen3 fleetd/bones/kernel.py `_spent`): a tick,
-/// file tail or deferred source `timer:kernel:<tick|tail|deferred>:<name>` was `source:<name>`, a subscription
-/// `timer:kernel:sub:<name>` was `sub:<name>`; anything else has no gen3 name. So a `bones.cost.tick_ms` written for gen3
-/// still budgets the gen5 job it named (docs/duty5-bones.md, "bones.cost.tick_ms job names").
-pub fn gen3_job(id: &str) -> Option<String> {
+pub fn prior_job(id: &str) -> Option<String> {
     let (kind, name) = id.strip_prefix("timer:kernel:")?.split_once(':')?;
     match kind {
         "tick" | "tail" | "deferred" => Some(format!("source:{name}")),
@@ -459,22 +435,25 @@ pub fn gen3_job(id: &str) -> Option<String> {
     }
 }
 
-/// The family an obligation's job is counted in: `obligation:relaunch/<seat>@<pid>` is `obligation:relaunch`. gen3 charged
-/// every obligation to the one job `obligations` (kernel.py:526), so its calls added up; gen5 books a job per obligation id,
-/// each called once or twice ever, so no budget could name one and a single slow call read as a slow job (12-15: one relaunch,
-/// 938 ms, broken for ten minutes). None for a job that is no obligation.
+/// The family an obligation's job is counted in: `obligation:relaunch/<seat>@<pid>` is `obligation:relaunch`.
 fn obligation_family(job: &str) -> Option<&str> {
     job.starts_with("obligation:").then(|| job.split_once('/').map_or(job, |(family, _)| family))
 }
 
-/// The bones clock's own cost as hub items (gen3 stack.py `clock_items`): its CPU share of a core over the window, and the
-/// job whose CPU per call is furthest past its budget, named. Under a minute marked is no item yet.
 pub fn clock_items(got: Option<&CostWindow>, settings: &CostSettings) -> Vec<StackItem> {
     let Some(got) = got.filter(|g| g.elapsed_s >= 60.0) else { return Vec::new() };
     let mut named: BTreeMap<&str, (f64, u64)> = BTreeMap::new();
+    // A job's first call since start, in the window, is no part of its rate (`CostWindow::cold`): what is left is judged,
+    // and a job with nothing left reads none. Not for obligations: each id is a job of its own whose one call is its first,
+    // judged by family instead (`bones.cost.family_calls`).
+    let mut cold: BTreeMap<&str, f64> = BTreeMap::new();
     for (job, (cpu, calls)) in &got.jobs {
-        let sum = named.entry(obligation_family(job).unwrap_or(job)).or_default();
+        let family = obligation_family(job);
+        let sum = named.entry(family.unwrap_or(job)).or_default();
         *sum = (sum.0 + cpu, sum.1 + calls);
+        if let (None, Some(first)) = (family, got.cold.get(job)) {
+            cold.insert(job, *first);
+        }
     }
     let mut jobs: Vec<(&str, (f64, u64))> = named.into_iter().collect();
     jobs.sort_by(|a, b| b.1 .0.total_cmp(&a.1 .0).then_with(|| a.0.cmp(b.0)));
@@ -491,27 +470,37 @@ pub fn clock_items(got: Option<&CostWindow>, settings: &CostSettings) -> Vec<Sta
         ),
         format!("< {}% of a core", fmt_g(settings.share_pct)),
     );
-    let mut worst: Option<(&str, f64, u64, f64, f64)> = None;
-    for (job, (cpu, calls)) in jobs {
+    // (job, ms per call, calls judged, bar, ms over bar, the first call left out)
+    type Judged<'a> = (&'a str, f64, u64, f64, f64, Option<f64>);
+    let mut worst: Option<Judged> = None;
+    for (job, (mut cpu, mut calls)) in jobs {
         // One act of an obligation is no rate: its cost per call is judged once the family has acted often enough. The share
         // above counts every call.
         if obligation_family(job).is_some() && calls < settings.family_calls {
             continue;
         }
+        let first = cold.get(job).copied();
+        if let Some(first) = first {
+            (cpu, calls) = (cpu - first, calls - 1);
+            if calls == 0 {
+                continue;
+            }
+        }
         let bar = settings.tick_budget(job);
         let ms = 1000.0 * cpu / calls as f64;
         let over = if bar != 0.0 { ms / bar } else { f64::INFINITY };
         if worst.is_none_or(|w| over > w.4) {
-            worst = Some((job, ms, calls, bar, over));
+            worst = Some((job, ms, calls, bar, over, first));
         }
     }
-    let Some((job, ms, calls, bar, over)) = worst else { return vec![share] };
+    let Some((job, ms, calls, bar, over, first)) = worst else { return vec![share] };
+    let after = first.map_or_else(String::new, |f| format!(" after its first since start ({:.0}ms)", 1000.0 * f));
     vec![
         share,
         StackItem::new(
             "bones clock job",
             if over > 1.0 { LayerState::Broken } else { LayerState::Ok },
-            format!("{job} {ms:.0}ms per call over {calls} calls"),
+            format!("{job} {ms:.0}ms per call over {calls} calls{after}"),
             format!("< {}ms per call ({job})", fmt_g(bar)),
         ),
     ]
@@ -519,8 +508,6 @@ pub fn clock_items(got: Option<&CostWindow>, settings: &CostSettings) -> Vec<Sta
 
 // -- Fleet service slice class, timed passes, phone door, console pages ----------------------------------------------
 
-/// One look's reading of the fleet service slice (`stack.hub.resident_slice`, default `fleet.slice`):
-/// its `cpu.idle` and `cpu.weight` under the user manager (gen3 stack.py `fleet service slice class`).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ServiceSliceReading {
     pub slice: String,
@@ -565,7 +552,6 @@ pub fn service_slice_item(want_weight: u64, r: &ServiceSliceReading) -> StackIte
     )
 }
 
-/// One mounted periodic pass on the bones clock (`Bones::timed_passes`; gen3 passclock.py / stack.py `pass_items`).
 #[derive(Clone, Debug, PartialEq)]
 pub struct TimedPass {
     pub id: String,
@@ -774,9 +760,7 @@ pub fn console_pages_item(bars: &Bars, pages: Option<&[ConsolePageSample]>) -> S
     StackItem::new("console pages", LayerState::Ok, reading, bar)
 }
 
-// -- Discard/fstrim guard (gen3 fleetd/bones/discards.py; work_passes/checks.rs) --------------------------------------
 
-/// One read-only probe of `fstrim.service` (gen3 `discards.py:fstrim_status`).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct FstrimStatus {
     pub state: Option<String>,
@@ -787,7 +771,6 @@ pub struct FstrimStatus {
 /// Bound fstrim probe taking `stack.hub.discard_probe_timeout_s` (bound only on live resident or tests).
 pub type DiscardProbe = Arc<dyn Fn(u64) -> FstrimStatus + Send + Sync>;
 
-/// One read-only system service probe, called on the hub tick at most once per `stack.look_s` (gen3 `discards.py`).
 pub fn fstrim_status(timeout_s: u64) -> FstrimStatus {
     let mut cmd = std::process::Command::new("systemctl");
     cmd.args(["show", "fstrim.service", "-p", "ActiveState", "-p", "ExecMainStartTimestamp"])
@@ -825,7 +808,6 @@ pub fn fstrim_status(timeout_s: u64) -> FstrimStatus {
     }
 }
 
-/// Sample `/sys/block/*/stat`, `/proc/pressure/io`, and the bound fstrim probe (gen3 `discards.py:sample`).
 pub fn sample_discards(
     roots: &Roots,
     at: f64,
@@ -926,7 +908,6 @@ pub fn discard_guard_item(
     ))
 }
 
-// -- Selected-culture skills coverage (gen3 fleetd/skillhub.py `health` + stack.py `skills_items`) --------------------
 
 pub const SKILLS_BAR: &str = "all skills the selected culture ships present";
 
@@ -941,7 +922,6 @@ const CULTURE_KINDS: [&str; 8] = [
     "settings",
 ];
 
-/// Selected-culture skills coverage reading (gen3 `skillhub.py:health`).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct SkillsHealth {
     pub culture: String,
@@ -1034,8 +1014,6 @@ fn manifest_faults(dir: &Path, doc: &Map<String, Value>) -> Vec<String> {
     out
 }
 
-/// Measure selected-culture skills coverage against `skills_hub` (gen3 `skillhub.py:health`):
-/// shallow directory read + stat only (never reads `SKILL.md` contents), fail-closed on missing/invalid manifest or hub.
 pub fn sample_skills_health(
     culture: &str,
     global_dir: &Path,
@@ -1054,7 +1032,6 @@ pub fn sample_skills_health(
         .map(str::trim)
         .filter(|s| !s.is_empty() && !matches!(*s, "." | "..") && !s.contains(['/', '\\']))
         .unwrap_or("cultures");
-    // Gen3 culturepaths.py:culture_dir order: <release>/culture/<c>, then <global>/<installed>/<c>, then <release>/contrib/cultures/<c>.
     let dir = release_root
         .map(|r| r.join("culture").join(culture))
         .filter(|p| p.is_dir())
@@ -1136,8 +1113,6 @@ pub fn sample_skills_health(
     }
 }
 
-/// Hub item `skills` (gen3 `stack.py:skills_items`): `Ok` when all expected culture skills are present in the hub,
-/// `Broken` listing missing skills (up to 8 + overflow count), `Unmeasured` when unbound, stale, or unread.
 pub fn skills_item(look_s: f64, got: Option<&SkillsSnapshot>, now: f64) -> StackItem {
     let Some(got) = got else {
         return StackItem::new(

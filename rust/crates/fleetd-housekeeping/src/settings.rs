@@ -1,10 +1,3 @@
-//! Duty 13's settings, read per call as gen3 reads them (fleetd/hooks/settings.py: a change needs no restart). The catalog
-//! is gen3's own: the duty's catalogs fleetd/defaults.d/{gc,incidents,vitals,upstream-watch,proxy-address}.json copied
-//! whole beside this file, and the rows it borrows from other products' catalogs (seats.do_not_track from seats.json,
-//! chat.alerts_room from chat.json) copied verbatim into borrowed.json. Every key keeps gen3's type and default. doctor.json
-//! is gen5's own: the mechanisms the fleet has retired, which the doctor shows no check for; seat-archive.json is gen5's own: the gc seat-archive step's bounds; disk-fill.json is gen5's own: the trash reap's measured fill bar. The
-//! override is the fleet's flat `<global>/settings.json` (`{key: value}`, gen3 compose.py settings_files); an override
-//! of the wrong type is not applied and the catalog default stands, as gen3's fold refuses it.
 
 use serde_json::{Map, Value};
 use std::path::Path;
@@ -35,7 +28,6 @@ fn catalog() -> &'static Map<String, Value> {
     })
 }
 
-/// Whether `value` is of the catalog type `kind` (gen3 settings_catalog.py's types).
 fn fits(kind: &str, value: &Value) -> bool {
     match kind {
         "bool" => value.is_boolean(),
@@ -59,9 +51,6 @@ pub struct Settings {
 }
 
 impl Settings {
-    /// The fleet's settings under `global` (gen3 `home.global_dir`), read now, each key through its `--until` deadline
-    /// (an expired dose reads as the value it replaced, as `fleet settings get` reads it). A missing file means
-    /// defaults; a file that is present but cannot be read or does not parse is `broken`, and its reason is kept.
     pub fn load(global: &Path) -> Settings {
         let now = fleetd_infra::time::UtcTimestamp::now().map_or(f64::NAN, fleetd_infra::time::UtcTimestamp::as_unix_f64);
         let (overrides, broken) = match fleetd_infra::fs::read_regular(&global.join("settings.json")) {

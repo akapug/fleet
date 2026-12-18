@@ -1,18 +1,4 @@
-//! The owner's away flag, `<chat dir>/owner-away`: its one writer and its one reader, for every crate that touches it
-//! (the hooks' prompt posture lane, the console's away card, `fleet away|back` on owner.run). Gen3: fleetd/ownerposture.py
-//! declare, lift and _private_parent; fleetd/hooks/away.py MARKER_NAME, state and declared_by; fleetd/hooks/ownernotice.py
-//! _split_declarer.
-//!
-//! THE FORMAT IS GEN3'S, ONE LINE: `declared by <who> (<via>)\n`, where `via` is the owner's door (`web`,
-//! `owner-prompt:<seat>`) or a seat's provenance (`key`, `underived`). Every writer gen3 and gen5 ever had wrote that
-//! line, so it is the only format on disk. The flag's PRESENCE is the posture (an lstat): a flag whose line does not read
-//! is still AWAY with no declarer named, never unread (12-07: the prompt lane decoded the flag as JSON, so every prompt on
-//! the live front said "owner-away did not decode").
-//!
-//! PUBLISHED COMPLETE OR NOT AT ALL: staged in a private temp file in the same directory, then hard-linked into place.
-//! The link is create-only, so a reader never sees a half-written flag and a second declaration names the standing
-//! declarer and rewrites nothing. It is written only into a private directory (this uid's, 0700; a link is judged by the
-//! real directory it ends at), the web door included, as gen3's press goes through the same declare.
+//! The owner's away flag, `<chat dir>/owner-away`: its one writer and its one reader, for every crate that touches it (the hooks' prompt posture lane, the console's away card, `fleet away|back` on owner.run).
 
 use crate::render::{py_repr, strerror};
 use fleetd_infra::fs::open_no_follow;
@@ -22,16 +8,11 @@ use std::io::{self, Read, Write};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 
-/// gen3 away.MARKER_NAME: one flag, no room in its name (away-ness is not a fact about a room).
 pub const MARKER_NAME: &str = "owner-away";
-/// gen3 away.OWNER_RAILS: the rails his own console acts through.
 pub const OWNER_RAILS: [&str; 3] = ["web", "tui", "telegram"];
-/// gen3's shipped `away.prompt_door_prefix`: the door a typed `/away` is recorded under.
 pub const PROMPT_DOOR_PREFIX: &str = "owner-prompt:";
-/// The most of the flag the declarer is read from; gen3's writers put one short line there.
 const LINE_MAX_BYTES: u64 = 4096;
 
-/// What the flag reads (gen3 away.state, with the declarer ownernotice.read_away adds).
 #[derive(Debug, Clone, PartialEq)]
 pub enum Flag {
     /// The flag stands. `by`/`via` are None when its line names nobody; `since` is the flag's own mtime.
@@ -72,10 +53,7 @@ pub fn read(chat_dir: &Path) -> Flag {
     }
 }
 
-/// gen3 away.declared_by: the flag's first line past `declared by `, trimmed, never through a link; None when it names
-/// nobody or does not read.
 pub fn declarer(path: &Path) -> Option<String> {
-    // fail-open-allow: gen3 away.declared_by answers None for a flag it cannot open (a link, a vanished file): the posture stays AWAY from the lstat and only the name goes unsaid
     let file = open_no_follow(path, OpenOptions::new().read(true), true).ok()?;
     let mut bytes = Vec::new();
     // fail-open-allow: as above, an unreadable line is an unattributed flag, never an absent posture
@@ -90,7 +68,6 @@ pub fn decode(bytes: &[u8]) -> Option<String> {
     (!name.is_empty()).then(|| name.to_owned())
 }
 
-/// gen3 ownernotice._split_declarer: `name (via)` -> (name, via); a line with no `(via)` is all name.
 pub fn split_declarer(line: Option<&str>) -> (Option<String>, Option<String>) {
     let line = line.unwrap_or_default().trim();
     if let Some((name, via)) = line.strip_suffix(')').and_then(|l| l.rsplit_once(" (")) {
@@ -99,13 +76,10 @@ pub fn split_declarer(line: Option<&str>) -> (Option<String>, Option<String>) {
     ((!line.is_empty()).then(|| line.to_owned()), None)
 }
 
-/// gen3 away.is_owner_rail: one of his console's rails, or a prompt door (`<prefix><seat>`) a pane minted for him. An
-/// empty prefix admits no prompt door.
 pub fn is_owner_rail(door: &str, prompt_prefix: &str) -> bool {
     OWNER_RAILS.contains(&door) || (!prompt_prefix.is_empty() && door.strip_prefix(prompt_prefix).is_some_and(|seat| !seat.is_empty()))
 }
 
-/// gen3 ownerposture.declare: publish `declared by <who> (<via>)` by link, complete or not at all. Err is the refusal.
 pub fn declare(chat_dir: &Path, who: &str, via: &str) -> Result<Declared, String> {
     let dir = private_parent(chat_dir)?;
     let path = dir.join(MARKER_NAME);
@@ -120,7 +94,6 @@ pub fn declare(chat_dir: &Path, who: &str, via: &str) -> Result<Declared, String
     }
 }
 
-/// gen3 ownerposture.lift: true when a flag was removed, false when none stood. Anyone may lift it.
 pub fn lift(chat_dir: &Path) -> Result<bool, String> {
     let path = path(chat_dir);
     match fs::remove_file(&path) {
@@ -130,8 +103,6 @@ pub fn lift(chat_dir: &Path) -> Result<bool, String> {
     }
 }
 
-/// gen3 _private_parent: the directory to write into, or why not. A missing one is made 0700; a link is judged by the
-/// real directory it ends at, and the write goes there. The console's owner notice is written under the same bar.
 pub fn private_parent(d: &Path) -> Result<PathBuf, String> {
     let inspect = |e: io::Error| format!("cannot inspect {}: {}", d.display(), oserror(&e, d));
     let refuse = |p: &Path, why: String| format!("refusing to write posture into {} — {why}", p.display());
@@ -154,8 +125,7 @@ pub fn private_parent(d: &Path) -> Result<PathBuf, String> {
         }
     }
     if !st.is_dir() { return Err(refuse(&at, "it is not a directory".into())); }
-    // /proc/self belongs to this process's effective uid (gen3 os.geteuid).
-    if fs::metadata("/proc/self").ok().map(|m| m.uid()) != Some(st.uid()) {
+    if fleetd_infra::peer::effective_uid() != st.uid() {
         return Err(refuse(&at, format!("it exists under another uid ({}), and a flag about a person does not go in a directory they do not own", st.uid())));
     }
     if st.mode() & 0o777 != 0o700 {
@@ -164,7 +134,6 @@ pub fn private_parent(d: &Path) -> Result<PathBuf, String> {
     Ok(at)
 }
 
-/// A new private file in `dir` holding `bytes`, synced (gen3's mkstemp before the link).
 fn stage(dir: &Path, bytes: &[u8]) -> io::Result<PathBuf> {
     let name = fleetd_infra::crypto::hex_encode(&fleetd_infra::crypto::random_bytes::<8>()?);
     let path = dir.join(format!(".away-{name}.tmp"));

@@ -1,16 +1,6 @@
-//! A proxy seat's own proxy at a start: find it, start it, confirm it (gen3 `fleetd/seats/proxy.py`; lifted nearly whole
-//! from gen3's Rust port rust/crates/fleetd-bin/src/cli_lifecycle/proxy.rs at fleet-rebuild 8262f656f1, message text
-//! included). A seat whose proxy is a transient user unit (`fleet-proxy-<seat>.service`, `systemd-run --user`) loses
-//! it at a reboot: gen3's start refusal (cli_seat_lifecycle.rs `start_refusal`, verbs.py `_start`) probes the seat's
-//! port and starts the proxy before any start, resume, spawn, wake or relaunch; gen5 does the same through
-//! [`ensure_for_start`].
-//!
 //! Every outside effect is a trait ([`Runner`], [`Transient`], [`Answers`], [`Clock`], [`Sleep`]) bundled as [`Units`],
 //! so a temp estate drives the same paths a live `systemctl`/`systemd-run` does and no test starts a unit. The real ones
 //! ([`SystemUnits`]) run through fleetd-infra's bounded child runner.
-//!
-//! `proxy.stop` (gen3 `proxy.py:126`, with its SIGTERM/`wait_gone`): the seat's own proxy ended for `fleet seat down`.
-//! NOT ported (named): `proxyaddr`'s netlink watcher half (duty 13's).
 
 use serde_json::{Map, Value};
 use std::path::Path;
@@ -19,17 +9,14 @@ use std::time::Duration;
 /// `proxy.ProxyError`: the proxy could not be found or started; nothing past the named step was done.
 pub type ProxyError = String;
 
-/// One setting as the estate reads it (gen3 `home.setting`): None when it does not resolve.
 pub type Setting<'a> = &'a dyn Fn(&str) -> Option<Value>;
 
-/// The harness whose seats run a proxy of their own (gen3 `harnesses.CLAUDE_PROXY`).
 const CLAUDE_PROXY: &str = crate::recipe::CLAUDE_PROXY;
 const VENDOR_CLI: &str = crate::recipe::VENDOR_CLI;
 
 /// `_LIVE`: the states of a unit that holds or may again hold a process.
 const LIVE: [&str; 4] = ["active", "activating", "reloading", "deactivating"];
 
-/// How long one `systemctl`/`systemd-run` call may take before it is no answer (gen3 ran them unbounded).
 const CALL_TIMEOUT: Duration = Duration::from_secs(30);
 
 fn text(record: &Map<String, Value>, key: &str) -> Option<String> {
@@ -91,18 +78,16 @@ pub fn config_path(record: &Map<String, Value>) -> Option<String> {
 /// rides (`proxy_dir`) or its own directory.
 pub fn proxy_port(record: &Map<String, Value>) -> Option<i64> {
     let directory = text(record, "proxy_dir").filter(|d| !d.is_empty()).or_else(|| text(record, "directory").filter(|d| !d.is_empty()))?;
-    // gen3 harnesses.proxy_port answers None for a config.yaml that will not read: the start finds no port to probe and goes
-    // on, as gen3's start refusal does.
     let raw = crate::wake::read::read_regular(Path::new(&join(&directory, "config.yaml"))).ok()??;
     let text = String::from_utf8_lossy(&raw);
     port_in_config(&text)
 }
 
-/// The model ids the seat's proxy config routes: every `name` and `alias` of its `oauth-model-alias` rows and of the
-/// `models` rows of its `openai-compatibility` entries, read from the config [`proxy_port`] reads (the proxy it rides,
-/// `proxy_dir`, else its own `directory`). A claude-proxy seat's `.claude.json` model caches are filled only from
-/// Anthropic's own API, so they are empty behind a proxy (12-13, fleet-codex); this list is what the seat may run. Only
-/// those two keys are kept from the file; Err says why none were read.
+/// The model ids the seat's proxy config routes: every `name` and `alias` of its `oauth-model-alias` rows and of
+/// the `models` rows of its `openai-compatibility` entries, read from the config [`proxy_port`] reads (the proxy it
+/// rides, `proxy_dir`, else its own `directory`). A claude-proxy seat's `.claude.json` model caches are filled only
+/// from Anthropic's own API, so they are empty behind a proxy; this list is what the seat may run. Only those two
+/// keys are kept from the file; Err says why none were read.
 pub fn served_models(record: &Map<String, Value>) -> Result<std::collections::BTreeSet<String>, String> {
     let directory = text(record, "proxy_dir").filter(|d| !d.is_empty()).or_else(|| text(record, "directory").filter(|d| !d.is_empty()))
         .ok_or_else(|| "the seat has no directory, so no proxy config names the models it routes".to_owned())?;
@@ -181,10 +166,7 @@ pub fn external(record: &Map<String, Value>) -> bool {
     fleetd_infra::json::truthy_opt(record.get("proxy_external"))
 }
 
-/// Whether a start or relaunch renders the seat's `<directory>/config.yaml` through the wired renderer
-/// (`SeatsDuty::proxy_ensure`): a claude-proxy seat with a directory whose proxy fleet runs. A proxy run outside fleet is
-/// never rendered: its config is not fleet's, and the renderer's no-upstream refusal refused its whole start (12-12 05:50Z,
-/// fleet-rebuild-qwen-2 on port 45163).
+/// Whether a start or relaunch renders the seat's `<directory>/config.yaml` through the wired renderer (`SeatsDuty::proxy_ensure`): a claude-proxy seat with a directory whose proxy fleet runs.
 pub fn renders_config(record: &Map<String, Value>) -> bool {
     text(record, "harness").as_deref() == Some(CLAUDE_PROXY)
         && text(record, "directory").is_some_and(|s| !s.trim().is_empty())
@@ -215,7 +197,6 @@ pub fn own(record: &Map<String, Value>) -> Option<String> {
 
 /// `proxyaddr.unit_of(pid, proc)`: the systemd unit a pid runs in, from its cgroup's leaf; a `.slice` leaf is none.
 fn unit_of(pid: &str, proc_root: &Path) -> Option<String> {
-    // fail-open-allow: a pid gone between the listing and this read runs in no unit (gen3 proxyaddr.unit_of).
     let raw = std::fs::read(proc_root.join(pid).join("cgroup")).unwrap_or_default();
     let text = String::from_utf8_lossy(&raw);
     let path = text.trim().lines().last()?.split("::").last()?;
@@ -225,7 +206,6 @@ fn unit_of(pid: &str, proc_root: &Path) -> Option<String> {
 
 /// `proxyaddr.argv_of`: NUL-separated argv words; [] once the pid is gone.
 fn argv_of(pid: &str, proc_root: &Path) -> Vec<String> {
-    // fail-open-allow: a pid gone since the listing has no argv, so it names no config (gen3 proxyaddr.argv_of).
     let raw = std::fs::read(proc_root.join(pid).join("cmdline")).unwrap_or_default();
     raw.split(|b| *b == 0).filter(|p| !p.is_empty()).map(|p| String::from_utf8_lossy(p).into_owned()).collect()
 }
@@ -240,7 +220,6 @@ fn config_of(argv: &[String]) -> Option<String> {
 }
 
 fn comm_of(pid: &str, proc_root: &Path) -> Option<String> {
-    // fail-open-allow: a pid gone since the listing has no comm and is no proxy (gen3 comm_of).
     let raw = std::fs::read(proc_root.join(pid).join("comm")).unwrap_or_default();
     (!raw.is_empty()).then(|| String::from_utf8_lossy(&raw).trim().to_owned())
 }
@@ -371,6 +350,55 @@ pub fn family_exe(record: &Map<String, Value>, setting: Setting<'_>) -> Option<S
         .map(|(_, e)| e)
 }
 
+/// Inspect the block form emitted by fleetd-store's pool_routing/dump_map. The
+/// rendered config, not a later setting change, is what this process will use.
+fn needs_pro_last(text: &str) -> bool {
+    let mut routing = false;
+    let (mut weighted, mut reserve) = (false, false);
+    for line in text.lines() {
+        if line.trim().is_empty() || line.trim_start().starts_with('#') { continue; }
+        if !line.starts_with(' ') {
+            routing = line.trim_end() == "routing:";
+        } else if routing {
+            if let Some(value) = line.strip_prefix("  strategy:") {
+                weighted = yaml_scalar(value).as_deref() == Some("quota-weighted");
+            } else if let Some(value) = line.strip_prefix("  weighting:") {
+                reserve = yaml_scalar(value).as_deref() == Some("reset-aware-pro-last");
+            }
+        }
+    }
+    weighted && reserve
+}
+
+/// Old CLIProxyAPI silently normalizes unknown weighting names to reset-aware.
+/// Use its pre-config help banner, never a login or a live management request.
+fn check_proxy_build(exe: &str, config: &str, setting: Setting<'_>) -> Result<(), ProxyError> {
+    const PIN: &str = "proxy.routing_pro_last_commit";
+    let raw = crate::wake::read::read_regular(Path::new(config))
+        .map_err(|e| format!("could not read proxy routing at {config}: {e}"))?
+        .ok_or_else(|| format!("proxy config {config} is absent"))?;
+    if !needs_pro_last(&String::from_utf8_lossy(&raw)) { return Ok(()); }
+    let valid = |s: &str| s.len() == 40 && s.bytes().all(|b| b.is_ascii_hexdigit());
+    let required = setting(PIN).and_then(|v| v.as_str().map(str::to_owned)).filter(|s| valid(s))
+        .ok_or_else(|| format!("{PIN} must name a full CLIProxyAPI commit"))?;
+    if !Path::new(exe).is_absolute() { return Err(format!("{PIN} requires an absolute proxy executable path")); }
+    let mut cmd = std::process::Command::new(exe);
+    cmd.arg("-h").env_clear().current_dir("/");
+    let help = fleetd_infra::child::capped(&mut cmd, None, CALL_TIMEOUT, 8192)
+        .map_err(|e| format!("{PIN}: could not check {exe}: {e}"))?;
+    let banner = help.out_text();
+    let actual = banner.lines().next().filter(|_| help.ok())
+        .and_then(|s| s.strip_prefix("CLIProxyAPI Version: "))
+        .and_then(|s| s.split_once(", Commit: "))
+        .and_then(|(_, rest)| rest.split_once(", BuiltAt: "))
+        .map(|(sha, _)| sha).filter(|s| valid(s))
+        .ok_or_else(|| format!("{PIN}: {exe} -h did not confirm a CLIProxyAPI commit"))?;
+    if !actual.eq_ignore_ascii_case(&required) {
+        return Err(format!("{exe} reports {actual}, but {PIN} requires {required}; refusing reset-aware-pro-last"));
+    }
+    Ok(())
+}
+
 /// `proxy.start(...)`: start the seat's own proxy unless one runs, and confirm it is up -> what was done, in words.
 pub fn start(record: &Map<String, Value>, setting: Setting<'_>, proc_root: &Path, units: &dyn Units) -> Result<String, ProxyError> {
     let seat = text(record, "seat").ok_or("record names no seat")?;
@@ -413,12 +441,12 @@ pub fn start(record: &Map<String, Value>, setting: Setting<'_>, proc_root: &Path
         .map(|e| expanduser(&e))
         .ok_or_else(|| format!("{seat} names no proxy exe: record, seats.proxy_exe_families and seats.proxy_exe are all empty"))?;
     let unit = transient_unit(record);
-    if LIVE.contains(&active(&unit, units).as_str()) {
-        if let Some(port) = proxy_port(record) {
-            if units.answers(port, 1.0) {
-                return Ok(format!("already running ({})", unit.strip_suffix(".service").unwrap_or(&unit)));
-            }
-        }
+    let live = LIVE.contains(&active(&unit, units).as_str());
+    if live && proxy_port(record).is_some_and(|port| units.answers(port, 1.0)) {
+        return Ok(format!("already running ({})", unit.strip_suffix(".service").unwrap_or(&unit)));
+    }
+    check_proxy_build(&exe, &config, setting)?;
+    if live {
         // A transient unit that holds the name and serves nothing.
         units.run(&argv(&["stop", "--", &unit]));
     }
@@ -431,10 +459,6 @@ pub fn start(record: &Map<String, Value>, setting: Setting<'_>, proc_root: &Path
     Ok(format!("started {bare} ({exe} -config {config})"))
 }
 
-/// `proxy.stop` (gen3 `proxy.py:126`): end the seat's own proxy and wait, on the kernel's word, for it to go. -> how many
-/// processes or looping units it had. A unit in a restart loop has no pid between its tries, so the seat's own unit names
-/// ([`units_of`]) are asked too: one that is live with no process found is stopped by name. A unit live and refusing to
-/// stop, or a pid that does not end in `wait_s`, is a ProxyError.
 pub fn stop(record: &Map<String, Value>, setting: Setting<'_>, wait_s: f64, proc_root: &Path, units: &dyn Units, effects: &dyn StopEffects) -> Result<usize, ProxyError> {
     let seat = text(record, "seat").unwrap_or_default();
     let held = found(record, setting, proc_root)?;
@@ -470,8 +494,8 @@ pub fn stop(record: &Map<String, Value>, setting: Setting<'_>, wait_s: f64, proc
     Ok(held.len() + looping)
 }
 
-/// The record field naming the user unit that runs a `proxy_external` seat's proxy (12-12 hub G4 RED 4: the qwen seats'
-/// cc_gate runs as `qwen4-cc-gate-<seat>`): a start that finds its port down asks the user manager to start that unit; a name with anything but unit-name characters is no unit.
+/// The record field naming the user unit that runs a `proxy_external` seat's proxy: a start that finds its port
+/// down asks the user manager to start that unit; a name with anything but unit-name characters is no unit.
 pub const EXTERNAL_UNIT: &str = "proxy_unit";
 
 /// A name the user manager takes as one unit, and no option: unit-name characters only, never a leading dash.
@@ -494,9 +518,6 @@ fn start_external(unit: &str, port: i64, setting: Setting<'_>, units: &dyn Units
     Err(format!("{unit} started and port {port} did not answer in {}s ({})", py_float(wait_s), state_line(&unit_state(unit, units))))
 }
 
-/// gen3 cli_seat_lifecycle.rs `start_refusal`'s proxy leg (verbs.py `_start`): before a claude-proxy seat starts, its
-/// proxy answers on its port within `seats.proxy_probe_s`, or fleet starts it ([`start`]); a proxy run outside fleet is
-/// only probed. None: go on with the start; Some(why): refuse it, naming why.
 pub fn ensure_for_start(seat: &str, record: &Map<String, Value>, setting: Setting<'_>, proc_root: &Path, units: &dyn Units) -> Option<String> {
     if text(record, "harness").as_deref() != Some(CLAUDE_PROXY) { return None; }
     let Some(probe_s) = number(setting, "seats.proxy_probe_s") else {
@@ -517,10 +538,6 @@ pub fn ensure_for_start(seat: &str, record: &Map<String, Value>, setting: Settin
     let Some(port) = proxy_port(&record) else {
         return Some(format!("{seat} has no readable proxy port in config.yaml (missing or unreadable config.yaml); refusing to start"));
     };
-    // gen3 wallfront.py `ensure` (fleetd/seats/wallfront.py:167, task/12113): a walled claude-proxy seat's start is
-    // refused unless its wall-hold front answers. The front's port: an existing valid route keeps its port; a missing
-    // route recovers on the upstream proxy port plus proxy.freeze_front_port_offset (gen 1's port rule). Out-of-range
-    // ports refuse, and a listener that does not answer refuses (an occupied unproven one never takes the start).
     if let Some(route) = text(&record, "front_route").filter(|_| crate::proxytriple::freeze_on_wall(setting)) {
         let offset = number(setting, "proxy.freeze_front_port_offset").unwrap_or(20_000.0);
         let front_port = crate::proxytriple::route_url(Path::new(route.as_str())).ok()
@@ -545,8 +562,6 @@ pub trait Runner {
     fn run(&self, words: &[String]) -> (i32, String);
 }
 
-/// `systemd-run --user --collect --quiet --slice=<slice> --unit <unit> -- <exe> -config <config>` (gen3 `proxy._transient`):
-/// the proxy as a transient user unit in fleet's own slice.
 pub trait Transient {
     fn run_transient(&self, unit: &str, exe: &str, config: &str, slice: &str) -> (i32, String);
 }
@@ -569,9 +584,7 @@ impl<T: Runner + Transient + Answers + Clock> Units for T {}
 /// The two stop effects `proxy.stop` needs: SIGTERM a proxy pid and wait on the kernel's word for its end. Every
 /// `Units` gets the real ones; a test fake implements this trait to observe them.
 pub trait StopEffects: Send + Sync {
-    /// SIGTERM one proxy pid (gen3 `proxy.stop`'s `kill(pid, signal.SIGTERM)`); false when the kernel did not take it.
     fn term(&self, pid: i32) -> bool;
-    /// Block on the kernel's word that `pid` ended within `seconds` (gen3 `procs.wait_gone`).
     fn wait_gone(&self, pid: u32, seconds: f64) -> bool;
 }
 

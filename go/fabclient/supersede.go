@@ -19,11 +19,6 @@ func SupersedeBranch(repoDir string) string {
 	return branch
 }
 
-// SupersedeKey computes "<branch>|<hash of the run's whole question>" from a checkout on a
-// non-shared branch. The question includes the command words, --ref, a --serves lane other than
-// the branch's own, the sha256 of the --patch bytes (gen3 client.py supersede_key's "patch" word), AND each --input
-// upload digest (task/13632), so jobs that differ only in --input or --patch ask different questions and never
-// supersede each other, while an identical re-push still supersedes the older run.
 func SupersedeKey(repoDir string, question []string, ref, lane, patchDigest string, inputDigests ...string) string {
 	if len(question) == 0 {
 		return ""

@@ -1,0 +1,473 @@
+//! A unit `systemd-run` started with no name lands in the user manager's default slice,
+//! `tierguard.from_slice` (the desktop). This sweep moves that unit's processes into one
+//! scope under a capped ancestor in `tierguard.to_slice`. The manager call is the `run`
+//! argument: the tooth records it and never makes it.
+//!
+//! A move does not transfer memory already charged. The lines are a limit on what may be
+//! charged in the destination from then on.
+//!
+//! The inotify watch is not this sweep. `tierguard.sweep_s` is the backstop, and it is the
+//! look the tooth calls.
+
+use fleetd_store::settings::val;
+use serde_json::{json, Value as SerdeValue};
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
+use std::fs;
+use std::os::unix::fs::MetadataExt;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::thread;
+use std::time::{Duration, Instant};
+
+const PIECE: &str = "slice-limits";
+const ENV_PIDS: usize = 3;
+const FREEZE_WAIT: Duration = Duration::from_millis(50);
+const MOVE_WAIT: Duration = Duration::from_millis(500);
+const STALE: [&str; 2] = ["No such process", "already loaded"];
+
+pub type SettingsRef = Arc<dyn Fn(&str) -> Option<fleetd_store::settings::val::Value> + Send + Sync>;
+
+/// One look at the desktop slice.
+pub struct Guard {
+    settings: SettingsRef,
+    global_dir: PathBuf,
+    manager: PathBuf,
+    proc_root: PathBuf,
+    moved: u64,
+    /// Named scopes judged clean, so a later look with the same processes does not re-read them.
+    clean: BTreeMap<String, (u64, u64, BTreeSet<u32>)>,
+    rounds: BTreeMap<String, u32>,
+    started: f64,
+}
+
+impl Guard {
+    pub fn new(
+        settings: SettingsRef,
+        global_dir: impl Into<PathBuf>,
+        manager: impl Into<PathBuf>,
+        proc_root: impl Into<PathBuf>,
+    ) -> Self {
+        Self {
+            settings,
+            global_dir: global_dir.into(),
+            manager: manager.into(),
+            proc_root: proc_root.into(),
+            moved: 0,
+            clean: BTreeMap::new(),
+            rounds: BTreeMap::new(),
+            started: crate::unix_now_f64(),
+        }
+    }
+
+    /// How many units this look moved.
+    pub fn sweep(&mut self, run: &mut dyn FnMut(&[String]) -> (i32, String)) -> u32 {
+        if self.piece_off().is_some() {
+            return 0;
+        }
+        let names = match fs::read_dir(self.watched_dir()) {
+            Ok(rd) => rd
+                .flatten()
+                .filter(|e| e.file_type().map(|t| t.is_dir()).unwrap_or(false))
+                .map(|e| e.file_name().to_string_lossy().into_owned())
+                .collect::<Vec<_>>(),
+            Err(_) => return 0,
+        };
+        let mut got = 0u32;
+        for name in &names {
+            if self.wanted(name) && self.adopt(name, run) == Some(true) {
+                got += 1;
+            }
+        }
+        got
+    }
+
+    /// Units moved across looks.
+    pub fn moved(&self) -> u64 {
+        self.moved
+    }
+
+    pub fn watched(&self) -> Option<PathBuf> {
+        let dir = self.watched_dir();
+        dir.is_dir().then_some(dir)
+    }
+
+    pub fn save(&self) {
+        let doc = json!({
+            "moved": self.moved,
+            "from": self.text("tierguard.from_slice"),
+            "to": self.text("tierguard.to_slice"),
+            "last_pass": crate::unix_now_f64(),
+            "since": self.started,
+            "every": self.number("tierguard.sweep_s"),
+        });
+        let path = self.global_dir.join(".state").join("tierguard.json");
+        let _ = crate::atomic_write_bytes(&path, &fleetd_infra::json::encode(&doc).unwrap_or_default());
+    }
+
+    fn watched_dir(&self) -> PathBuf {
+        self.manager.join(slice_path(&self.text("tierguard.from_slice")))
+    }
+
+    pub fn from_fold(fold: &fleetd_store::SettingsDuty) -> SettingsRef {
+        let product = Arc::new(fold.fold().get("fleet").cloned().expect("the fleet product is held"));
+        Arc::new(move |key: &str| product.lookup(key, None).map(|(v, _)| v))
+    }
+
+    fn text(&self, key: &str) -> String {
+        match (self.settings)(key) {
+            Some(v) => v.as_str().unwrap_or("").to_owned(),
+            None => String::new(),
+        }
+    }
+
+    fn int(&self, key: &str) -> i64 {
+        (self.settings)(key).and_then(|v| val::as_i64(&v)).unwrap_or(0)
+    }
+
+    fn number(&self, key: &str) -> f64 {
+        (self.settings)(key).and_then(|v| val::as_f64(&v)).unwrap_or(0.0)
+    }
+
+    fn words(&self, key: &str) -> Vec<String> {
+        match (self.settings)(key) {
+            Some(v) => val::as_list(&v).map(|a| a.iter().filter_map(|x| x.as_str()).map(str::to_owned).collect()).unwrap_or_default(),
+            None => Vec::new(),
+        }
+    }
+
+    /// Why the slice-limits piece is off, or None when it is installed.
+    /// A missing document is installed. An unreadable one moves nothing.
+    fn piece_off(&self) -> Option<String> {
+        let path = self.global_dir.join("pieces").join("off.json");
+        if !path.exists() {
+            return None;
+        }
+        let text = match fs::read_to_string(&path) {
+            Ok(t) => t,
+            Err(_) => return Some("the pieces off document is unreadable; nothing moves".to_owned()),
+        };
+        let doc: SerdeValue = match serde_json::from_str(&text) {
+            Ok(v) => v,
+            Err(_) => return Some("the pieces off document is unreadable; nothing moves".to_owned()),
+        };
+        let Some(obj) = doc.as_object() else {
+            return Some("the pieces off document is unreadable; nothing moves".to_owned());
+        };
+        if obj.contains_key(PIECE) {
+            Some(format!("the {PIECE} piece is uninstalled; nothing moves"))
+        } else {
+            None
+        }
+    }
+
+    fn prefixes(&self) -> Vec<String> {
+        self.words("tierguard.prefixes").into_iter().filter(|p| !p.is_empty()).collect()
+    }
+
+    fn wanted(&mut self, name: &str) -> bool {
+        if !is_unit(name) {
+            return false;
+        }
+        if self.prefixes().iter().any(|p| name.starts_with(p)) {
+            return true;
+        }
+        name.ends_with(".scope") && self.marked(name)
+    }
+
+    /// A named scope whose first processes carry `tierguard.agent_env`. A service is the
+    /// manager's child and is never judged this way.
+    fn marked(&mut self, name: &str) -> bool {
+        let marks: BTreeSet<String> = self.words("tierguard.agent_env").into_iter().collect();
+        let path = self.watched_dir().join(name);
+        let pids = members(&path);
+        if marks.is_empty() || pids.is_empty() {
+            return false;
+        }
+        let Ok(meta) = fs::metadata(&path) else { return false };
+        let identity = (meta.dev(), meta.ino(), pids.iter().copied().collect::<BTreeSet<_>>());
+        if self.clean.get(name) == Some(&identity) {
+            return false;
+        }
+        let mut readable = true;
+        for pid in pids.iter().take(ENV_PIDS) {
+            let env_path = self.proc_root.join(pid.to_string()).join("environ");
+            let bytes = match fs::read(&env_path) {
+                Ok(b) => b,
+                Err(_) => {
+                    readable = false;
+                    continue;
+                }
+            };
+            let names = env_names(&bytes);
+            if names.iter().any(|n| marks.contains(n)) {
+                return true;
+            }
+        }
+        if readable {
+            self.clean.insert(name.to_owned(), identity);
+        }
+        false
+    }
+
+    /// True moved, false failed, None nothing to move.
+    fn adopt(&mut self, name: &str, run: &mut dyn FnMut(&[String]) -> (i32, String)) -> Option<bool> {
+        let path = self.watched_dir().join(name);
+        let stem = format!("{}{}", self.text("tierguard.unit_prefix"), name.rsplit_once('.').map(|(s, _)| s).unwrap_or(name));
+        let to_slice = self.text("tierguard.to_slice");
+        let mut result: Option<bool> = None;
+        let frozen = freeze(&path, true);
+        let max_rounds = self.int("tierguard.max_rounds").max(1) as u32;
+        let mut ancestor: Option<String> = None;
+        for _ in 0..max_rounds {
+            let pids = members(&path);
+            if pids.is_empty() {
+                break;
+            }
+            if ancestor.is_none() {
+                ancestor = self.ancestor(name, &stem, &to_slice, &carried(&path), run);
+                if ancestor.is_none() {
+                    result = Some(false);
+                    break;
+                }
+            }
+            let n = self.rounds.get(name).copied().unwrap_or(0);
+            self.rounds.insert(name.to_owned(), n + 1);
+            let unit = if n == 0 { format!("{stem}.scope") } else { format!("{stem}-{}.scope", n + 1) };
+            let parent = ancestor.clone().unwrap_or_default();
+            let line = if is_tool_scope(&self.words("box_weight.tool_scopes"), &unit) {
+                tool_props(self.int("box_weight.tool_memory_high_mb"), self.int("box_weight.tool_io_weight"))
+            } else {
+                Vec::new()
+            };
+            let argv = adopt_argv(&unit, &pids, &parent, &line);
+            let (rc, err) = run(&argv);
+            if rc == 0 {
+                result = Some(true);
+                gone(&path, &pids, MOVE_WAIT);
+            } else if !STALE.iter().any(|w| err.contains(w)) {
+                result = Some(result.unwrap_or(false));
+                break;
+            }
+        }
+        if frozen {
+            freeze(&path, false);
+        }
+        if result == Some(true) {
+            self.moved += 1;
+        }
+        result
+    }
+
+    fn ancestor(
+        &self,
+        _name: &str,
+        stem: &str,
+        to_slice: &str,
+        props: &[(String, String, String)],
+        run: &mut dyn FnMut(&[String]) -> (i32, String),
+    ) -> Option<String> {
+        let unit = ancestor_name(stem, to_slice);
+        let argv = slice_argv(&unit, props);
+        let (rc, _) = run(&argv);
+        if rc == 0 { Some(unit) } else { None }
+    }
+}
+
+pub fn run_argv(argv: &[String]) -> (i32, String) {
+    let mut cmd = Command::new(argv.first().map(String::as_str).unwrap_or(""));
+    cmd.args(&argv[1..]).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::piped());
+    match fleetd_infra::child::bounded(&mut cmd, None, Duration::from_secs(10)) {
+        Ok(got) => (got.code().unwrap_or(1), tail(&got.err_text(), 300)),
+        Err(e) => (1, e.to_string()),
+    }
+}
+
+fn tail(s: &str, n: usize) -> String {
+    if s.len() <= n {
+        s.to_owned()
+    } else {
+        s[s.len() - n..].to_owned()
+    }
+}
+
+fn is_unit(name: &str) -> bool {
+    let Some((stem, kind)) = name.rsplit_once('.') else { return false };
+    (kind == "scope" || kind == "service")
+        && !stem.is_empty()
+        && stem.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b':' | b'_' | b'.' | b'\\' | b'-'))
+}
+
+fn slice_path(name: &str) -> String {
+    let stem = name.strip_suffix(".slice").unwrap_or(name);
+    let parts: Vec<&str> = stem.split('-').collect();
+    (0..parts.len())
+        .map(|i| format!("{}.slice", parts[..=i].join("-")))
+        .collect::<Vec<_>>()
+        .join("/")
+}
+
+fn members(path: &Path) -> Vec<u32> {
+    let mut out = Vec::new();
+    let mut stack = vec![path.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let Ok(rd) = fs::read_dir(&dir) else { continue };
+        for ent in rd.flatten() {
+            let p = ent.path();
+            if ent.file_type().map(|t| t.is_dir()).unwrap_or(false) {
+                stack.push(p);
+                continue;
+            }
+            if ent.file_name() == std::ffi::OsStr::new("cgroup.procs") {
+                if let Ok(text) = fs::read_to_string(&p) {
+                    for word in text.split_whitespace() {
+                        if let Ok(pid) = word.parse() {
+                            out.push(pid);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+fn carried(path: &Path) -> Vec<(String, String, String)> {
+    let mut props = Vec::new();
+    if let Ok(text) = fs::read_to_string(path.join("cpu.max")) {
+        let mut words = text.split_whitespace();
+        if let (Some(quota), Some(period)) = (words.next(), words.next()) {
+            if quota != "max" {
+                if let (Ok(q), Ok(p)) = (quota.parse::<u64>(), period.parse::<u64>()) {
+                    if let Some(per_sec) = q.checked_mul(1_000_000).and_then(|v| v.checked_div(p)) {
+                        props.push(("CPUQuotaPerSecUSec".to_owned(), "t".to_owned(), per_sec.to_string()));
+                        props.push(("CPUQuotaPeriodUSec".to_owned(), "t".to_owned(), period.to_owned()));
+                    }
+                }
+            }
+        }
+    }
+    if let Ok(text) = fs::read_to_string(path.join("memory.max")) {
+        let cap = text.trim();
+        if cap.bytes().all(|b| b.is_ascii_digit()) && !cap.is_empty() {
+            props.push(("MemoryMax".to_owned(), "t".to_owned(), cap.to_owned()));
+        }
+    }
+    props
+}
+
+fn freeze(path: &Path, on: bool) -> bool {
+    if fs::write(path.join("cgroup.freeze"), if on { "1" } else { "0" }).is_err() {
+        return false;
+    }
+    if !on {
+        return true;
+    }
+    let end = Instant::now() + FREEZE_WAIT;
+    while Instant::now() < end {
+        if fs::read_to_string(path.join("cgroup.events")).ok().is_some_and(|t| t.contains("frozen 1")) {
+            return true;
+        }
+        thread::sleep(Duration::from_millis(1));
+    }
+    true
+}
+
+fn gone(path: &Path, pids: &[u32], wait: Duration) {
+    let want: BTreeSet<u32> = pids.iter().copied().collect();
+    let end = Instant::now() + wait;
+    while Instant::now() < end {
+        let have: BTreeSet<u32> = members(path).into_iter().collect();
+        if want.is_disjoint(&have) {
+            return;
+        }
+        thread::sleep(Duration::from_millis(2));
+    }
+}
+
+fn env_names(bytes: &[u8]) -> Vec<String> {
+    bytes
+        .split(|b| *b == 0)
+        .filter(|v| !v.is_empty())
+        .map(|v| {
+            let name = v.split(|b| *b == b'=').next().unwrap_or(v);
+            String::from_utf8_lossy(name).into_owned()
+        })
+        .collect()
+}
+
+fn ancestor_name(stem: &str, to_slice: &str) -> String {
+    let component = stem.replace('-', "\\x2d");
+    let parent = if to_slice == "-.slice" {
+        String::new()
+    } else {
+        format!("{}-", to_slice.trim_end_matches(".slice"))
+    };
+    format!("{parent}{component}.slice")
+}
+
+fn bus_head(method: &str, signature: &str) -> Vec<String> {
+    ["busctl", "--user", "--timeout=5", "call", "org.freedesktop.systemd1", "/org/freedesktop/systemd1", "org.freedesktop.systemd1.Manager", method, signature]
+        .into_iter()
+        .map(str::to_owned)
+        .collect()
+}
+
+fn push_one(argv: &mut Vec<String>, name: &str, sig: &str, value: &str) {
+    argv.push(name.to_owned());
+    argv.push(sig.to_owned());
+    argv.push(value.to_owned());
+}
+
+fn slice_argv(unit: &str, props: &[(String, String, String)]) -> Vec<String> {
+    let mut argv = bus_head("StartTransientUnit", "ssa(sv)a(sa(sv))");
+    argv.push(unit.to_owned());
+    argv.push("fail".to_owned());
+    argv.push((1 + props.len()).to_string());
+    push_one(&mut argv, "CollectMode", "s", "inactive-or-failed");
+    for (name, sig, value) in props {
+        push_one(&mut argv, name, sig, value);
+    }
+    argv.push("0".to_owned());
+    argv
+}
+
+fn adopt_argv(unit: &str, pids: &[u32], parent: &str, props: &[(String, String, String)]) -> Vec<String> {
+    let mut argv = bus_head("StartTransientUnit", "ssa(sv)a(sa(sv))");
+    argv.push(unit.to_owned());
+    argv.push("fail".to_owned());
+    argv.push((3 + props.len()).to_string());
+    argv.push("PIDs".to_owned());
+    argv.push("au".to_owned());
+    argv.push(pids.len().to_string());
+    for pid in pids {
+        argv.push(pid.to_string());
+    }
+    push_one(&mut argv, "Slice", "s", parent);
+    push_one(&mut argv, "CollectMode", "s", "inactive-or-failed");
+    for (name, sig, value) in props {
+        push_one(&mut argv, name, sig, value);
+    }
+    argv.push("0".to_owned());
+    argv
+}
+
+fn is_tool_scope(globs: &[String], name: &str) -> bool {
+    globs.iter().any(|g| glob_one(g, name))
+}
+
+fn glob_one(pat: &str, name: &str) -> bool {
+    let Some((pre, suf)) = pat.split_once('*') else { return pat == name };
+    name.starts_with(pre) && name.len() >= pre.len() + suf.len() && name[pre.len()..].ends_with(suf)
+}
+
+fn tool_props(memory_high_mb: i64, io_weight: i64) -> Vec<(String, String, String)> {
+    let mut props = Vec::new();
+    if memory_high_mb > 0 {
+        props.push(("MemoryHigh".to_owned(), "t".to_owned(), (memory_high_mb as u64 * 1_048_576).to_string()));
+    }
+    if io_weight > 0 {
+        props.push(("IOWeight".to_owned(), "t".to_owned(), io_weight.to_string()));
+    }
+    props
+}

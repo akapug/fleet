@@ -7,7 +7,7 @@ import (
 	"os"
 	"strings"
 
-	"github.com/akapug/fleet-gen5/go/fabclient"
+	"github.com/akapug/fleet/go/fabclient"
 )
 
 const (
@@ -32,8 +32,6 @@ func readAgreementFile(path string) ([]byte, error) {
 	return body, nil
 }
 
-// cmdAgreement is `fab agreement publish --file FILE` (gen3 client/cmd/fabc/land.go cmdAgreement):
-// forwards the signed {"record", "signature"} document verbatim to fabd's agreement.publish op.
 func cmdAgreement(args []string) int {
 	if len(args) == 0 {
 		fmt.Fprintln(os.Stderr, agreementUsage)

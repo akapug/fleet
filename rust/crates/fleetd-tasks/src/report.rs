@@ -1,9 +1,3 @@
-//! `fab task report --producer --cause REF --event-id ID --priority P --project NAME ... -- TITLE...` (gen3
-//! fleetd/taskverbs.py `parsed`'s report arm and `_report`, run as fleetd/ownerops.py runs it with no custody store
-//! bound): a producer's event, atomic with its replay evidence on the native row. The first event of a cause files new
-//! work (its act, clock and owner checked as `add` checks them, its id minted past the routed union); a later event of an
-//! open cause in the same identity scope and project is counted onto that row, lifting its rank, never lowering it. The
-//! same event id with the same request is a replay; with another request it is refused.
 
 use crate::record::{closed, s, Expect, Record};
 use crate::text::field;
@@ -65,7 +59,6 @@ fn report(
     let parsed = crate::argv::parse_titled(args, &OPTS, &["ref"])?;
     let text = |k: &str| parsed.opts.get(k).and_then(Value::as_str).unwrap_or("").to_owned();
     let mut got = Map::new();
-    // gen3's `got`, argparse's namespace, which the replay digest is taken over.
     for dest in OPTS.iter().map(|o| o.1) {
         let value = match dest {
             "producer" => Value::Bool(true),
@@ -121,7 +114,6 @@ fn report(
                 }
                 fields.insert("owner".into(), Value::from(field(&text("owner"))));
                 let mut row = admit(r, "task", &fields, by, now, roster)?;
-                // gen3 K9: minted past every id the native record and the routed union hold; an unread union mints nothing.
                 let past = match union {
                     Some(Err(why)) => return Err(format!("the canonical task fold is UNKNOWN: {why}; a new task id cannot be minted on a guess. Re-read with `fleet q tasks`, or name the row's id explicitly")),
                     Some(Ok(rows)) => rows.rows.keys().filter_map(|id| task_number(id)).max().unwrap_or(0),
@@ -151,7 +143,6 @@ fn report(
             comments.push(json!({"by": by, "text": note, "event_id": text("event_id"), "at": now}));
             row.insert("comments".into(), Value::Array(comments));
         }
-        // gen3 _publish: a count is a revision; a filing is the row's first; only a filing touches the clock.
         let rev = row.get("rev").and_then(Value::as_i64).unwrap_or(0) + i64::from(event != "report-add");
         stamp(&mut row, event, by, if note.is_empty() { Value::Null } else { Value::from(note.as_str()) }, now);
         row.insert("rev".into(), Value::from(rev));

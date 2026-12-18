@@ -1,9 +1,3 @@
-//! Obligations and their remedies: the settle law (gen3 kernel.py `_settle`, `_record`, `_load_outcomes`), on the event
-//! clock. An obligation is a job of its own: it is settled when its deadline comes due or an input its discharge declared
-//! moved (rule 6), never on a pass. A breach runs its remedy once, with an `intent` row before the effect and a `done`
-//! row after it in the outcome record; a remedy that answers `Retry` withdraws its intent (a `retry` row) and is tried
-//! again after its wait; an intent with no done row after a restart runs again only for an idempotent remedy, and any
-//! other closes UNKNOWN. The outcome record is the only durable write the kernel makes itself.
 
 use crate::clock::{hold, Body, Ctx, Input, Outcome};
 use fleetd_infra::fs::LockGuard;
@@ -24,8 +18,6 @@ pub enum State {
 /// What a discharge answers: the ground it holds on (discharged), none (not yet), or why it could not read.
 pub type Discharge = Box<dyn FnMut(SystemTime) -> Result<Option<String>, String> + Send>;
 
-/// Why a discharge's ground went, in the record's own words (gen3 `revisable` as a callable), or None to say the generic
-/// "its ground no longer holds".
 pub type Went = Box<dyn FnMut(SystemTime) -> Option<String> + Send>;
 
 /// A duty another seat or job owes, held to a deadline.
@@ -38,9 +30,7 @@ pub struct Obligation {
     pub why: String,
     /// A missed deadline does not end the duty: its discharge is still read, its remedy is not run again.
     pub keep_breached: bool,
-    /// A discharge whose ground goes returns to its duty (gen3 `revisable`); Some names why the ground went.
     pub revisable: Option<Went>,
-    /// Everything `discharge` reads (gen3 `marks`, now required): the obligation is settled when one moves.
     pub inputs: Vec<Input>,
     pub discharge: Discharge,
 }
@@ -48,7 +38,6 @@ pub struct Obligation {
 /// A remedy's answer.
 pub enum Answer {
     Done(String),
-    /// The act did not happen; try again after the wait (gen3 `Retry`).
     Retry {
         why: String,
         after: Duration,
@@ -166,13 +155,28 @@ impl EvictedBloom {
 struct OutcomesCache {
     rows: HashMap<(String, String), RecordedOutcome>,
     evicted: EvictedBloom,
+    /// Newest durable `done` outcome per remedy name: `(at_s, obligation_id, result)`.
+    /// Kept across cache eviction and populated on `Kernel::open` so `fleet jobs list`
+    /// survives in-place handovers without extra disk scans.
+    latest_by_remedy: HashMap<String, (f64, String, Option<String>)>,
 }
 
 impl OutcomesCache {
     fn new(rows: HashMap<(String, String), RecordedOutcome>, cap: usize) -> Self {
+        let mut latest_by_remedy: HashMap<String, (f64, String, Option<String>)> = HashMap::new();
+        for ((id, remedy), row) in &rows {
+            if !row.done {
+                continue;
+            }
+            let at = row.at.unwrap_or(0.0);
+            if latest_by_remedy.get(remedy).is_none_or(|cur| at >= cur.0) {
+                latest_by_remedy.insert(remedy.clone(), (at, id.clone(), row.result.clone()));
+            }
+        }
         let mut cache = Self {
             rows,
             evicted: EvictedBloom::new(),
+            latest_by_remedy,
         };
         cache.evict_to(cap, cap, &HashSet::new());
         cache
@@ -270,6 +274,15 @@ impl Kernel {
         hold(&self.remedies).contains_key(name)
     }
 
+    /// Newest durable `done` outcome recorded for each remedy name across handovers and cache evictions.
+    pub(crate) fn latest_remedy_outcomes(&self) -> BTreeMap<String, (f64, String, Option<String>)> {
+        hold(&self.outcomes)
+            .latest_by_remedy
+            .iter()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect()
+    }
+
     /// Prune closed obligations older than `retain`; a kept breach is a duty still, never history.
     /// Also bounds the in-memory `done` outcome cache while preserving all active and `intent` rows.
     pub fn prune(&self, retain: Duration) {
@@ -317,7 +330,20 @@ impl Kernel {
             if phase == "retry" {
                 cache.rows.remove(&key);
             } else {
-                cache.rows.insert(key, RecordedOutcome::from_row(&row));
+                let recorded = RecordedOutcome::from_row(&row);
+                if recorded.done {
+                    let at_s = recorded.at.unwrap_or(0.0);
+                    if cache
+                        .latest_by_remedy
+                        .get(remedy)
+                        .is_none_or(|cur| at_s >= cur.0)
+                    {
+                        cache
+                            .latest_by_remedy
+                            .insert(remedy.to_string(), (at_s, id.to_string(), recorded.result.clone()));
+                    }
+                }
+                cache.rows.insert(key, recorded);
             }
             cache.rows.len() > MAX_CACHED_OUTCOMES
         };
@@ -347,8 +373,7 @@ pub struct Settle {
 }
 
 impl Settle {
-    /// One line on the resident's stderr, its journal. A remedy may restart a unit, and systemd names no caller (gen3
-    /// 59aa2a9d3d): the obligation says what it runs and why before it acts, and what the remedy said after.
+    /// One line on the resident's stderr, its journal.
     fn say(&self, text: &str) {
         eprintln!("fleetd-bones: {} {}", self.id, text.replace('\n', " "));
     }
@@ -517,7 +542,6 @@ impl Body for Settle {
 /// that does not read is skipped (a torn last line after a crash).
 fn load(path: &Path) -> HashMap<(String, String), RecordedOutcome> {
     let mut out = HashMap::new();
-    // fail-open-allow: a missing bones-outcomes.jsonl at start is an empty outcome record (gen3 _load_outcomes).
     let Ok(file) = fleetd_infra::fs::open_no_follow(path, std::fs::OpenOptions::new().read(true), true) else {
         return out;
     };
@@ -619,7 +643,6 @@ pub fn secs(at: SystemTime) -> f64 {
         .as_secs_f64()
 }
 
-/// gen3 pk.clock_hm: HH:MMZ, or ? when there is no time.
 pub fn clock_hm(at: Option<f64>) -> String {
     match at {
         Some(t) if t >= 0.0 => fleetd_infra::time::UtcTimestamp::from_unix_parts(t as i64, 0)
@@ -671,7 +694,7 @@ mod tests {
     #[test]
     fn outcomes_map_is_bounded_after_load_and_prune() {
         let dir = std::env::temp_dir().join(format!(
-            "gen5-kernel-outcomes-bound-{}",
+            "current-kernel-outcomes-bound-{}",
             std::process::id()
         ));
         let _ = std::fs::remove_dir_all(&dir);
@@ -787,7 +810,7 @@ mod tests {
 
     #[test]
     fn append_refuses_symlink_target() {
-        let dir = std::env::temp_dir().join(format!("gen5-kernel-append-sym-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("current-kernel-append-sym-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let victim = dir.join("victim.txt");

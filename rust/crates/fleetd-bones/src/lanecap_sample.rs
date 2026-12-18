@@ -1,18 +1,5 @@
 //! The lane-capacity sample: one row a minute into `<global>/.state/lane-capacity.jsonl`, the ledger the console's
 //! Utilization page draws.
-//!
-//! Ported from Gen3 `fleetd/lanecap.py` (`sample` :139, `record` :226, `_trim` :262, the ring lock :243). Gen5 mounted the
-//! alert's judges (`lane_passes::{at_width, idle_families, lanecap_offer_text}`) but never the writer, so the ledger's
-//! newest row aged out and `/utilization` (a stable page) drew "no samples in this window" five days after the last gen3
-//! sample. This module is the writer alone: it reads the resident's free-slots memos, the capacity modes and the seat
-//! verdicts, and appends one compact row under the ring's own lock, trimming when the ring passes its bound.
-//!
-//! What a row says (gen3's own doc, :141-157): `seats` is one `[seat, project, family, running, available, source]` per
-//! seat, where RUNNING is the seat's own turn (1 while it reads Working) plus its memo's subagents and AVAILABLE is its own
-//! lane plus the subagent lanes it may run (`effective`). A memo older than `stopguard.slots_memo_s` is UNKNOWN, never
-//! zero; one older than `bones.lanecap.gone_after_s` is a seat that has gone and is left out. `unknown` names the seats
-//! the row could not count, `families` the modes' `[mode, lanes]` per base family, and `pace` (only when measured) the
-//! largest per-minute share among a family's seats.
 
 use fleetd_infra::fs::{open_no_follow, LockGuard};
 use serde_json::{json, Map, Value};
@@ -21,7 +8,6 @@ use std::io::Write;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-/// The ledger's name under the state dir (gen3 `lanecap.py:34`).
 pub const LEDGER: &str = "lane-capacity.jsonl";
 
 /// One seat as a row counts it: the memo's fields, its age judged by the caller's `now`.
@@ -57,10 +43,8 @@ pub struct SampleInput<'a> {
     pub gone_after_s: Option<f64>,
 }
 
-/// gen3's `WORKING` verdict word (`fleetd/seats/state.py`).
 pub const WORKING: &str = "Working";
 
-/// One sample row (gen3 `lanecap.sample`): `{at, seats, unknown, families}` plus `pace` only when measured.
 pub fn sample(input: &SampleInput<'_>) -> Value {
     let mut seats: Vec<Value> = Vec::new();
     let mut unknown: Vec<Value> = Vec::new();
@@ -86,7 +70,6 @@ pub fn sample(input: &SampleInput<'_>) -> Value {
         }
         let state = (input.verdict)(&m.seat);
         let turn = i64::from(state.as_deref() == Some(WORKING));
-        // gen3: "turn %s + %d subagent%s", the turn digit "1"/"0"/"?" (?" when the verdict did not read).
         let turn_word = if turn == 1 { "1" } else if state.is_some() { "0" } else { "?" };
         let source = format!("turn {turn_word} + {subs} subagent{}", if subs == 1 { "" } else { "s" });
         seats.push(json!([m.seat, m.project, m.family, turn + subs, 1 + effective.max(subs), source]));
@@ -97,7 +80,6 @@ pub fn sample(input: &SampleInput<'_>) -> Value {
         let homed = key.contains('@');
         let idx = families.iter().position(|(b, _)| b == base);
         match (idx, homed) {
-            // gen3 :219-222: a shared row sets the label and adds to what is held; a homed row only adds its lanes.
             (None, _) | (Some(_), false) => {
                 let had = idx.and_then(|i| families[i].1.as_array().and_then(|a| a.get(1)).and_then(Value::as_i64));
                 let total = match (had, *lanes) {
@@ -135,9 +117,6 @@ pub fn sample(input: &SampleInput<'_>) -> Value {
 fn round1(x: f64) -> f64 { (x * 10.0).round() / 10.0 }
 fn round3(x: f64) -> f64 { (x * 1000.0).round() / 1000.0 }
 
-/// Append `row`, then trim the ring past `max_bytes` to half of it (gen3 `lanecap.record`: one writer, the bones clock,
-/// so a plain append under this ring's own lock; never the chained ledger append a trim's replaced file would break).
-/// Returns whether the row was written.
 pub fn record(state_dir: &Path, row: &Value, max_bytes: u64) -> bool {
     let path = state_dir.join(LEDGER);
     let mut line = serde_json::to_string(row).unwrap_or_default();

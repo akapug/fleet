@@ -1,9 +1,4 @@
 //! The store's bounds and the path/identity primitives every write shares.
-//!
-//! Ported from gen3 `fleetd/storage.py`: the constants (`storage.py:56-92`), `_new_id` (`:135-136`),
-//! `_id` (`:652-656`) and `_canonical` (`:658-720`). The canonical encoding is the store's identity
-//! for a payload: the same values must hash to the same bytes on a retry, so it is one function and
-//! every payload, result and receipt goes through it.
 
 use fleetd_infra::crypto;
 use fleetd_infra::json;
@@ -20,7 +15,6 @@ pub const PROTOCOL_VERSION: i64 = 1;
 pub const STATE_MODEL_FLOOR: i64 = 1;
 /// How a payload hash is computed (`HASH_VERSION`), one word on the wire and in the receipt.
 pub const HASH_VERSION: &str = "fleetd-json-v1-sha256";
-/// `DEFAULT_LIMITS`, verbatim (`storage.py:62-92`). Staging defaults, not a measured capacity claim.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Limits {
     /// The most bytes one payload may encode to.
@@ -66,8 +60,6 @@ impl Default for Limits {
 }
 
 impl Limits {
-    /// Whether these limits are usable at all (`storage.py:219-227`): every bound positive and the
-    /// reserve strictly smaller than the store, else `INVALID_CONFIGURATION`.
     pub fn checked(&self) -> Result<(), StoreError> {
         let all = [
             self.max_payload_bytes as u64,
@@ -90,7 +82,6 @@ impl Limits {
     }
 }
 
-/// A fresh random identifier, 32 lowercase hex chars (`uuid.uuid4().hex`, `storage.py:135-136`).
 pub fn new_id() -> String {
     match crypto::random_bytes::<16>() {
         Ok(bytes) => crypto::hex_encode(&bytes),
@@ -112,8 +103,6 @@ pub fn fresh_id() -> Result<String, StoreError> {
     Ok(id)
 }
 
-/// A store identifier (`_id`, `storage.py:652-656`): `[A-Za-z0-9][A-Za-z0-9_.:/-]*`, ASCII, at most
-/// `max_identifier_bytes`. Anything else is `INVALID_INPUT`, never coerced.
 pub fn check_id(value: &str, limits: &Limits) -> Result<(), StoreError> {
     let bytes = value.as_bytes();
     let Some((first, rest)) = bytes.split_first() else {
@@ -137,8 +126,6 @@ pub fn check_id(value: &str, limits: &Limits) -> Result<(), StoreError> {
     Ok(())
 }
 
-/// The canonical bytes of `value` under `limit` (`_canonical`, `storage.py:658-720`).
-///
 /// Compact JSON, keys sorted, no floats (a finite float included: a value that does not round-trip
 /// byte for byte through two languages is not an identity), NFC strings, ints in `i64`, and the
 /// item/depth/byte bounds applied. Any shape outside that is refused, never reserialized.
@@ -183,9 +170,6 @@ fn walk(
             if i64::try_from(text.chars().count()).unwrap_or(i64::MAX) > *bytes {
                 return Err(StoreError::bare(code::INPUT_LIMIT));
             }
-            // gen3 normalises NFC and refuses a string that is not already normalised. NFC needs the
-            // unicode-normalization crate, which is not vendored; the port refuses the shapes it
-            // cannot prove instead of accepting a string gen3 would have refused or rewritten.
             if !is_nfc(text) {
                 return Err(StoreError::new(
                     code::INVALID_INPUT,
@@ -221,11 +205,7 @@ fn walk(
     }
 }
 
-/// Whether `text` is already NFC. This build cannot normalise (no `unicode-normalization`), so it
-/// accepts ASCII outright and asks the question only for text that carries combining marks: a
-/// string is NFC when no character is a combining mark that follows a character it could compose
-/// with. The check is deliberately conservative in one direction (it may refuse a string gen3 would
-/// accept unchanged is impossible — it only refuses when a combining sequence is present).
+/// Whether `text` is already NFC.
 fn is_nfc(text: &str) -> bool {
     if text.is_ascii() {
         return true;

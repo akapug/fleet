@@ -1,12 +1,3 @@
-//! Tagged rows (gen3 fleetd/chatread/tags.py): six tags a seat or a program writes as text, sealed into the row's `tagged`
-//! field at the sender's door. A text that opens (past the lead every row may carry) with a tag, and is nothing but tags and
-//! at most a meld marker, is sealed when every element is of the form and every record a program can read agrees; anything
-//! else goes out as speech with one note. Nothing is refused at the door; the commit holds a sealed field to the one the
-//! door would seal. Which program may state which fact, about what, is data: factkinds.json beside this file (gen3's).
-//!
-//! The records a check reads: the roster and the rooms (this crate); the task board, lanes and trunk ancestry are duty 8's
-//! and duty 4's (ledger py_file:fleetd/lanesread.py), and with no work source bound here they answer UNKNOWN, as gen3's do
-//! when `lanesread.bound()` is None, so such a tag goes out as speech with that note.
 
 use crate::address::scan_while;
 use crate::meld::block::{is_py_space, py_trim};
@@ -272,7 +263,6 @@ pub trait Checks {
     fn row(&self, reference: &str, room: Option<&str>) -> (Answer, String);
 }
 
-/// The work records (the task fold, lanes, trunk ancestry) a resident with no work source bound reads: UNKNOWN, as gen3's.
 pub const NO_WORK_SOURCE: &str = "no work source is bound here";
 
 /// `kinds()`: {kind: row} from factkinds.json.
@@ -347,9 +337,7 @@ fn check(tag: &str, attrs: &[(String, String)], sender: &str, room: Option<&str>
     }
 }
 
-/// Ids a sealed `verdict` tag answers (`attrs.re`), in order: `tagged` is the door's sealed form ([`seal`]). A row the
-/// door sealed as `<verdict re="ROWID" is="agree">text</verdict>` answers ROWID as surely as a `reply_to` does
-/// (task/13914: the measured room row carried both).
+/// Ids a sealed `verdict` tag answers (`attrs.re`), in order: `tagged` is the door's sealed form ([`seal`]).
 pub(crate) fn answer_ids(tagged: Option<&Value>) -> Vec<String> {
     let mut out = Vec::new();
     if let Some(Value::Array(items)) = tagged {

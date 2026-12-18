@@ -56,14 +56,6 @@ func ExpandUser(path string) string { return expandUser(path, processEnviron()) 
 // Abspath is posixpath.abspath: the lexical absolute path, never a symlink resolved.
 func Abspath(path string) (string, error) { return abspath(path) }
 
-// expandUser mirrors posixpath.expanduser (CPython 3.14 posixpath.py:229-281)
-// for the "~" forms the client needs: a leading "~" expands through the
-// environment's HOME (a sandbox that sets HOME reads its own tree — and
-// 'HOME' not in os.environ is a PRESENCE test, so HOME="" still counts);
-// "~user" consults the account database via os/user and stays literal when
-// the lookup fails, as Python's pwd.getpwnam KeyError arm does. The two
-// tails that are easy to miss, both ported verbatim:
-//
 //   - userhome is rstrip("/")'d before the concat, so HOME="/h/" expands
 //     "~/x" to "/h/x", never "/h//x";
 //   - the result is `(userhome + path[i:]) or sep` — an empty sum answers
@@ -161,24 +153,6 @@ func normpath(path string) string {
 	return joined
 }
 
-// realpath mirrors posixpath.realpath(path, strict=False) — a literal port
-// of CPython 3.14's posixpath.py:388-508 (_joinrealpath, non-strict):
-// lstat per component, symlinks spliced back onto an explicit part stack
-// with marker frames, "." / ".." resolved against the RESOLVED path (not
-// lexically — "/link/.." answers the link target's parent), a missing tail
-// never fails, and every lstat/readlink OSError ignored (the component
-// stays literal). A relative path is made absolute against the cwd first;
-// os.Getwd may return a $PWD spelling but every component still runs
-// through this resolver, so the answer is the same fully-resolved one
-// Python's physical getcwd starts from.
-//
-// LOOP LAW (posixpath.py:464-483, strict=False): `seen` maps a link path
-// to its FULLY RESOLVED target once known — a revisit jumps straight to
-// the cached target — while a revisit while still unresolved is a loop
-// and the link name stays LITERAL in the answer (never an error, never a
-// hang). The marker frames below are CPython's rest.append(newpath);
-// rest.append(None) pair: when the marker pops, the resolved target is
-// recorded for the link path popped beside it.
 func realpath(path string) (string, error) {
 	if !strings.HasPrefix(path, "/") {
 		cwd, err := os.Getwd()
@@ -239,11 +213,11 @@ func realpath(path string) (string, error) {
 			continue
 		}
 		if tgt, ok := resolved[newpath]; ok {
-			rp = tgt // cached resolved target (posixpath.py:472-477)
+			rp = tgt
 			continue
 		}
 		if open[newpath] {
-			rp = newpath // loop: the link stays literal (posixpath.py:478-483)
+			rp = newpath
 			continue
 		}
 		target, err := os.Readlink(newpath)
@@ -270,12 +244,6 @@ func realpath(path string) (string, error) {
 	return rp, nil
 }
 
-// defaultSurface mirrors the READ side of home.py:900-915
-// default_surface(): the DEFAULT arm's answer. On a host with /dev/shm
-// the default stands; without it Python would establish a RAM root —
-// category C, which the client never does — so this returns an error
-// rather than silently answering the wrong surface. readonly=True in
-// Python raises the same way ("read-only resolution unavailable").
 func defaultSurface(path string, readonly bool) (string, error) {
 	if strings.HasPrefix(path, "/dev/shm") {
 		if st, err := os.Stat("/dev/shm"); err != nil || !st.IsDir() {

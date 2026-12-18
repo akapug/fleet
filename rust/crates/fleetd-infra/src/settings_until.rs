@@ -1,11 +1,4 @@
 //! Shared `_settings_until` timed-override schema and evaluation.
-//!
-//! Canonical on-disk shape (Gen3 `fleetd/settings_until.py` parity):
-//!   `"_settings_until": { "<key>": { "value": <V>, "until": <unix_secs_f64>, "prior": <P|null>, "prior_present": <bool> } }`
-//!
-//! All readers accept both:
-//! - `until`: positive finite Unix epoch number (int/float) or RFC3339/ISO-8601 UTC string;
-//! - prior restore on expiry: `prior_present` + `prior` (canonical Gen3) or non-null `was` (legacy Gen5 Duty 11).
 
 use crate::time::UtcTimestamp;
 use serde_json::{Map, Value};
@@ -70,7 +63,6 @@ fn same_number(x: &serde_json::Number, y: &serde_json::Number) -> bool {
     }
 }
 
-/// Python's `==` on two JSON values as Gen3 decoded them: numbers by value (`7 == 7.0`), recursively for containers.
 pub fn same_value(a: &Value, b: &Value) -> bool {
     match (a, b) {
         (Value::Number(x), Value::Number(y)) => same_number(x, y),
@@ -90,9 +82,6 @@ pub fn same_value(a: &Value, b: &Value) -> bool {
 pub use crate::json::truthy;
 
 /// Restore the prior value from an expired `_settings_until` record.
-///
-/// Honors Gen3's `prior_present` + `prior` first (where `prior_present: true` with missing `prior` restores `Null`);
-/// falls back to legacy Gen5 Duty 11's non-null `was` when `prior_present` is absent.
 pub fn restore_prior(rec: &Map<String, Value>) -> Option<Value> {
     if let Some(pp) = rec.get("prior_present") {
         return truthy(pp).then(|| rec.get("prior").cloned().unwrap_or(Value::Null));
@@ -215,7 +204,6 @@ pub fn next_deadline(doc: &Map<String, Value>, after: f64) -> Option<f64> {
         .fold(None, |min: Option<f64>, u| Some(min.map_or(u, |m| m.min(u))))
 }
 
-/// Record or clear one canonical Gen3 `_settings_until[key]` entry in `doc`.
 pub fn record_map(
     doc: &mut Map<String, Value>,
     key: &str,

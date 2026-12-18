@@ -1,8 +1,5 @@
 //! A worker whose script world runs on a thread of its own, so the host can stop waiting for it.
 //!
-//! Ported from Gen3 `rust/crates/fleetd-rulehost/src/apart.rs` with zero `unsafe` and zero `libc`:
-//! the worker thread's CPU clock is read via `fleetd_infra::proc::task_cpu` from `/proc/self/task/<tid>/schedstat`.
-//!
 //! The engine polls its budget on loop back-edges and calls, but a built-in (e.g. a large string search)
 //! does not poll. Here the caller waits for each rule's answer only until the rule's thread has run its
 //! budget plus a grace (`wall_us + grace_us`), read on that thread's CPU clock. Past that, the rule
@@ -10,26 +7,17 @@
 //! never handed another call, and the rest of the chain runs on a new thread. A thread frozen by a CPU throttle
 //! is waited for up to `frozen_max` (`FROZEN_MAX`) past the budget before being abandoned (`FROZEN`).
 //!
-//! ONE JOB A HOOK CALL (gen3 apart.rs `Apart::run`). The caller hands its worker the call's whole selected chain and
-//! the call's fact host ([`Facts::Owned`]); the worker runs rule after rule and reads every fact itself, sending each
-//! answer up as it lands. The caller still decides where the chain ends: after an answer [`Hold`] names (one the
-//! caller's sink may end the chain on, or change), the worker waits for the caller's word before the next rule. A
-//! fact's read time is not the rule's: the worker notes each read on the shared [`Progress`], which the caller reads
-//! only when a wait times out. Before this (12-06, fab job_5489625e5cb38857a3bb435a) every rule was a pool job of its
-//! own and every fact read a round trip to the caller's thread: 34 waits on another thread per PreToolUse, each paying
-//! the scheduler's latency once the cores are busy.
-//!
 //! Each abandoned thread holds its `Arc<()>` liveness token until it exits; the tracker retains `Weak<()>`
 //! tokens and refuses new threads once `abandoned_running() + settling >= max_abandoned`, recovering the slot
 //! automatically when an abandoned thread exits.
 //!
-//! LAZY RECLAIM AT THE CALL'S CAP. QuickJS's interrupt stops a polling rule `hooks.rulehost.js_interrupt_lead_ms` ahead
-//! of [`call_cap`], but a worker the scheduler holds off its CPU after the interrupt hands its answer up a few ms past the
-//! cap (12-08: 5 of 600 on gate-host-a, 1 of 600 on gate-host-d, ending 0.4-17 ms past it). The caller answers LATE at the cap as
-//! before (the hook's latency is unchanged), but the lane keeps that thread SETTLING ([`Settling`]) instead of abandoning
-//! it: the lane's next use, any lane acquire, and [`ApartEngine::stats`] look whether it handed itself back, and reuse it
-//! if so; only a thread still out at its settle deadline (`cap + hooks.rulehost.cap_settle_ms`) is abandoned. While it
-//! settles it counts toward `max_abandoned`, so the bound on threads never loosens.
+//! LAZY RECLAIM AT THE CALL'S CAP. QuickJS's interrupt stops a polling rule `hooks.rulehost.js_interrupt_lead_ms`
+//! ahead of [`call_cap`], but a worker the scheduler holds off its CPU after the interrupt hands its answer up a
+//! few ms past the cap. The caller answers LATE at the cap as before (the hook's latency is unchanged), but the
+//! lane keeps that thread SETTLING ([`Settling`]) instead of abandoning it: the lane's next use, any lane acquire,
+//! and [`ApartEngine::stats`] look whether it handed itself back, and reuse it if so; only a thread still out at
+//! its settle deadline (`cap + hooks.rulehost.cap_settle_ms`) is abandoned. While it settles it counts toward
+//! `max_abandoned`, so the bound on threads never loosens.
 //!
 //! [`CpuClock`] defaults to [`ProcClock`] for each reading. Tests can override CPU time or wall time independently
 //! and hold the caller between handing a job over and its next read.
@@ -66,6 +54,26 @@ pub const OVERRAN: &str =
 pub const FROZEN: &str =
     "stopped: its thread did not run for too long, its budget not yet spent; its thread was abandoned";
 
+/// The byte figure is the serialized size of the fact answers the engine handed the script where it counts them
+/// ([`Engine::fact_answer_bytes`], quickjs sums each answer's JSON length), else the storage bytes the reads pulled
+/// (rchar — a rule total the caller keeps past each wake's drain of `read_bytes`). `spent` is None where the CPU
+/// clock cannot be read; the reads are the rule's own, reset when it began.
+fn wall_parts(spent: Option<Duration>, read_wall: Duration, read_cpu: Duration, answers: Option<u64>, pulled: u64) -> String {
+    fn ms(d: Duration) -> String {
+        let text = format!("{:.1}", d.as_secs_f64() * 1000.0);
+        text.strip_suffix(".0").unwrap_or(&text).to_string()
+    }
+    fn bytes(n: u64) -> String {
+        if n >= 1024 { format!("{}KB", n / 1024) } else { format!("{n}B") }
+    }
+    let spent = spent.map(|s| format!("spent {}ms cpu; ", ms(s))).unwrap_or_default();
+    let bytes = match answers {
+        Some(n) => format!("fact answers {}", bytes(n)),
+        None => format!("pulled {}", bytes(pulled)),
+    };
+    format!(" ({spent}fact reads {}ms cpu / {}ms wall; {bytes})", ms(read_cpu), ms(read_wall))
+}
+
 /// The answer for a call whose deadline came before any of the pool's lanes was free.
 pub const NO_LANE: &str = "stopped: the call's deadline came before a rule lane was free";
 
@@ -79,15 +87,9 @@ const ANSWER_HEADROOM: Duration = Duration::from_millis(15);
 thread_local! {
     /// The CPU the rule worker threads ran for the rules this thread waited on, since [`take_worker_cpu`] last read it.
     static WORKER_CPU: Cell<Duration> = const { Cell::new(Duration::ZERO) };
-    /// The bytes the rule worker threads read for the rules this thread waited on, since [`take_worker_read_bytes`]
-    /// last read it (task/13906: the rulehost-world read rate, the largest NAME of gate 2 run 2, had no per-worker
-    /// number — the request-thread counter in server.rs never sees a worker's reads).
     static WORKER_READ_BYTES: Cell<u64> = const { Cell::new(0) };
 }
 
-/// The CPU the rule worker threads ran for the rules the calling thread waited on since the last read, and zero it: a
-/// hook call's own CPU is its answering thread's plus this (gen3 policy.py:254-275 reads the body's thread, which runs
-/// the whole body; here a rule runs on a worker of its own).
 pub fn take_worker_cpu() -> Duration {
     WORKER_CPU.with(|spent| spent.replace(Duration::ZERO))
 }
@@ -96,12 +98,6 @@ fn note_worker_cpu(ran: Duration) {
     WORKER_CPU.with(|spent| spent.set(spent.get().saturating_add(ran)));
 }
 
-/// The bytes the rule worker threads read for the rules the calling thread waited on since the last read, and zero it:
-/// the rulehost-world read rate, per worker, so the largest NAME of gate 2 run 2 can be named per fact read instead of
-/// guessed from thread totals (task/13906). Each fact read's rchar delta is read on the worker that read it (the
-/// thread whose reads are counted) and folded here at the wake, on the calling thread, exactly as [`take_worker_cpu`]
-/// folds a worker's CPU. It lets a caller SEE the worker's read bytes; it does not cure them — the share (routing
-/// `path.read` through `fleetd_infra::filecache`) is a later step.
 pub fn take_worker_read_bytes() -> u64 {
     WORKER_READ_BYTES.with(|bytes| bytes.replace(0))
 }
@@ -196,7 +192,6 @@ impl From<QuickJsLimits> for ApartLimits {
 }
 
 impl ApartLimits {
-    /// Read bounds from Gen3 setting keys via [`QuickJsLimits::from_settings`].
     pub fn from_settings(lookup: &dyn Fn(&str) -> Option<Value>) -> Self {
         Self::from(QuickJsLimits::from_settings(lookup))
     }
@@ -360,15 +355,13 @@ enum Up {
     Done(Option<Box<dyn FactHost>>),
 }
 
-/// One rule's answer as the worker left it: its outcome, the CPU the worker ran for it (bracketed on that thread around
-/// the run, its fact reads included) and the wall it took there.
 struct Answered {
     outcome: ScriptOutcome,
     spent: Option<Duration>,
     wall: Duration,
+    read_bytes: u64,
 }
 
-/// Where a chain's facts are read (gen3 apart.rs `Facts`).
 pub enum Facts<'f> {
     /// On the caller's thread: the worker asks for each fact over a channel and waits for the answer.
     Caller(&'f mut dyn FactHost),
@@ -394,9 +387,12 @@ struct Progress {
     reading: Option<String>,
     read_wall: Duration,
     read_cpu: Duration,
-    /// The bytes the worker has read for its fact reads since the rule began (task/13906): folded to the caller at the
-    /// wake, exactly as [`Self::read_cpu`] is, so the rulehost-world read rate can be named per worker.
+    /// Fact bytes since this job began or the caller last drained them. Unlike per-rule wall and CPU,
+    /// these span every unheld rule between wakes. `run_part` starts each job with fresh progress.
     read_bytes: u64,
+    /// The same rchar figure as a RULE TOTAL, never drained at a wake: a wall stop's `why` names it after several wakes
+    /// have already folded `read_bytes` to the caller.
+    read_bytes_total: u64,
 }
 
 fn lock(progress: &Mutex<Progress>) -> std::sync::MutexGuard<'_, Progress> {
@@ -438,8 +434,6 @@ impl FactHost for Metered<'_> {
             return Err(format!("{LATE} before reading fact {name}"));
         }
         let (began, cpu) = (self.clock.wall_now(), self.clock.own());
-        // task/13906: the bytes this fact read costs the worker, read on the worker itself (the thread whose reads are
-        // counted). `None` where procfs does not say (no /proc/thread-self/io): the field stays zero, never guessed.
         let bytes_before = fleetd_infra::proc::thread_read_bytes();
         lock(self.progress).reading = Some(name.to_string());
         let answer = self.inner.read(name, args);
@@ -449,7 +443,9 @@ impl FactHost for Metered<'_> {
         progress.read_wall += self.clock.wall_now().saturating_duration_since(began);
         progress.read_cpu += ran;
         if let Some(after) = fleetd_infra::proc::thread_read_bytes() {
-            progress.read_bytes += bytes_before.map_or(0, |before| after.saturating_sub(before));
+            let pulled = bytes_before.map_or(0, |before| after.saturating_sub(before));
+            progress.read_bytes += pulled;
+            progress.read_bytes_total += pulled;
         }
         answer
     }
@@ -506,10 +502,10 @@ fn run_on_worker(
             progress.reading = None;
             progress.read_wall = Duration::ZERO;
             progress.read_cpu = Duration::ZERO;
-            progress.read_bytes = 0;
+            progress.read_bytes_total = 0;
         }
         let cap = call_cap(&call);
-        let outcome = if cap.is_some_and(|cap| clock.wall_now() >= cap) {
+        let mut outcome = if cap.is_some_and(|cap| clock.wall_now() >= cap) {
             cannot_decide(Fault::Wall, unrun())
         } else {
             match facts.as_mut() {
@@ -517,9 +513,42 @@ fn run_on_worker(
                 None => engine.run(rule, &call, &mut asking),
             }
         };
+        // A rule the engine itself stopped on its CPU wall names the parts it spent, as the caller's own wall
+        // stop does below: the answer a `hub-cost (wall)` row carries says whether the rule or its fact reads
+        // spent the budget. Only the CPU wall — a call's deadline stop (`LATE`) and every other verdict stand.
+        if let ScriptOutcome::Verdict {
+            verdict: RuleVerdict::CannotDecide { why, fault: Fault::Wall },
+            ..
+        } = &mut outcome
+        {
+            if why.starts_with("stopped: past its wall budget") {
+                let (read_wall, read_cpu, pulled) = {
+                    let progress = lock(progress);
+                    (progress.read_wall, progress.read_cpu, progress.read_bytes_total)
+                };
+                // The engine's own measure of what it handed the script — serialized answer bytes,
+                // summed per fact read (quickjs); None where the engine does not count, and the
+                // storage bytes the reads pulled stand in. Read on this worker thread, as `run` left it.
+                let answers = engine.fact_answer_bytes();
+                let spent = began
+                    .zip(clock.own())
+                    .map(|(a, b)| b.saturating_sub(a))
+                    .map(|total| total.saturating_sub(read_cpu));
+                *why = format!("{why}{}", wall_parts(spent, read_wall, read_cpu, answers, pulled));
+            }
+        }
         let spent = began.zip(clock.own()).map(|(a, b)| b.saturating_sub(a));
         let held = hold.holds(&outcome);
-        lock(progress).answers.push(Answered { outcome, spent, wall: clock.wall_now().saturating_duration_since(began_at) });
+        {
+            let mut progress = lock(progress);
+            let read_bytes = progress.read_bytes_total;
+            progress.answers.push(Answered {
+                outcome,
+                spent,
+                wall: clock.wall_now().saturating_duration_since(began_at),
+                read_bytes,
+            });
+        }
         if held {
             if out.send(Up::Held).is_err() {
                 return false;
@@ -704,16 +733,14 @@ impl Apart {
         self.limits
     }
 
-    /// Run one call's chain on the worker thread, one job for the whole chain, each rule abandoned if it runs past
-    /// `wall + grace` (the rest then run on a new thread). `sink` sees each outcome in order and ends the chain by
-    /// returning false; `hold` names every outcome it may end on. Each outcome comes with the wall its rule took where it ran.
+    /// Run one call's chain on the worker thread, one job for the whole chain, each rule abandoned if it runs past `wall + grace` (the rest then run on a new thread).
     pub fn run_chain(
         &mut self,
         rules: &[&Compiled],
         call: &Call,
         mut facts: Facts<'_>,
         hold: Hold,
-        sink: &mut dyn FnMut(ScriptOutcome, Duration) -> bool,
+        sink: &mut dyn FnMut(ScriptOutcome, Duration, u64) -> bool,
     ) {
         let mut at = 0usize;
         let cap = call_cap(call);
@@ -723,7 +750,7 @@ impl Apart {
             if cap.is_some_and(|cap| self.clock.wall_now() >= cap) {
                 // Past the call's deadline nobody waits for these answers: no thread is made for them.
                 for _ in &rules[at..] {
-                    if !sink(cannot_decide(Fault::Wall, unrun()), Duration::ZERO) {
+                    if !sink(cannot_decide(Fault::Wall, unrun()), Duration::ZERO, 0) {
                         break;
                     }
                 }
@@ -746,7 +773,7 @@ impl Apart {
                 };
                 if let Some(why) = why {
                     for _ in &rules[at..] {
-                        if !sink(cannot_decide(Fault::Engine, why.clone()), Duration::ZERO) {
+                        if !sink(cannot_decide(Fault::Engine, why.clone()), Duration::ZERO, 0) {
                             break;
                         }
                     }
@@ -772,7 +799,7 @@ impl Apart {
         call: &Call,
         facts: &mut Facts<'_>,
         hold: Hold,
-        sink: &mut dyn FnMut(ScriptOutcome, Duration) -> bool,
+        sink: &mut dyn FnMut(ScriptOutcome, Duration, u64) -> bool,
     ) -> Part {
         let Some(thread) = self.thread.as_ref() else {
             return Part::Broken;
@@ -798,7 +825,7 @@ impl Apart {
             }
             // The thread is gone (it panicked between calls): the rule it would have run gets no answer from it.
             self.thread = None;
-            *at = if sink(cannot_decide(Fault::Engine, "the script thread ended"), Duration::ZERO) { first + 1 } else { rules.len() };
+            *at = if sink(cannot_decide(Fault::Engine, "the script thread ended"), Duration::ZERO, 0) { first + 1 } else { rules.len() };
             return Part::Broken;
         }
         self.clock.handed_over();
@@ -831,7 +858,7 @@ impl Apart {
                 continue;
             }
             // Every wake takes the answers the worker has left, in order, before it reads anything else.
-            let (answers, now_rule, began_at, began_cpu, reading, read_wall, read_cpu, read_bytes) = {
+            let (answers, now_rule, began_at, began_cpu, reading, read_wall, read_cpu, read_bytes, read_bytes_total) = {
                 let mut progress = lock(&thread.progress);
                 (
                     std::mem::take(&mut progress.answers),
@@ -841,9 +868,10 @@ impl Apart {
                     progress.reading.clone(),
                     progress.read_wall,
                     progress.read_cpu,
-                    // Taken and zeroed here, so each byte is folded to the caller once (as `answers` is taken once);
-                    // the rule-start reset above keeps a rule that never reaches a wake from leaking its bytes on.
-                    std::mem::replace(&mut progress.read_bytes, 0),
+                    // Taken and zeroed here, so each byte is folded to the caller once (as `answers` is taken once).
+                    std::mem::take(&mut progress.read_bytes),
+                    // The rule's own running total, never drained: a wall stop names it whole.
+                    progress.read_bytes_total,
                 )
             };
             let took = !answers.is_empty();
@@ -853,7 +881,7 @@ impl Apart {
                 if let Some(spent) = answered.spent {
                     note_worker_cpu(spent);
                 }
-                let go = !stopped && sink(answered.outcome, answered.wall);
+                let go = !stopped && sink(answered.outcome, answered.wall, answered.read_bytes);
                 if !go && !stopped {
                     stopped = true;
                     thread.cancel.store(true, Ordering::Release);
@@ -942,9 +970,13 @@ impl Apart {
                                 deadline = (now + rest).min(frozen_cap);
                                 continue;
                             }
-                            FROZEN.to_string()
+                            // Frozen: the budget is not yet spent, but the parts read so far are still named. The
+                            // caller cannot read the worker's answer-byte count, so the pulled figure stands in.
+                            format!("{FROZEN}{}", wall_parts(Some(spent), read_wall, read_cpu, None, read_bytes_total))
                         }
-                        _ => OVERRAN.to_string(),
+                        // Overran: the rule's own CPU and what its fact reads took, so the unanswered row says
+                        // which half spent the budget (a `shell.parse` answer's parse is the reads', not the rule's).
+                        _ => format!("{OVERRAN}{}", wall_parts(spent, read_wall, read_cpu, None, read_bytes_total)),
                     };
                     if let (Some(to), Some(from)) = (ran_to, began_cpu) {
                         note_worker_cpu(to.saturating_sub(from));
@@ -970,7 +1002,11 @@ impl Apart {
                     }
                 }
             }
-            *at = if stopped || (due && !sink(answer, self.clock.wall_now().saturating_duration_since(began))) { rules.len() } else { (*at + 1).min(rules.len()) };
+            // The lost rule's read bytes so far ride its stop answer too, so a wall-stopped rung still names its reads —
+            // only while the worker is still on it (`read_bytes_total` is the rule the worker is running, not `*at`'s
+            // once it has moved on).
+            let stopped_bytes = if now_rule == *at { read_bytes_total } else { 0 };
+            *at = if stopped || (due && !sink(answer, self.clock.wall_now().saturating_duration_since(began), stopped_bytes)) { rules.len() } else { (*at + 1).min(rules.len()) };
             return Part::Broken;
         }
     }
@@ -1072,11 +1108,7 @@ impl ApartPool {
     }
 }
 
-/// The last instant a chain may wait for the call: its deadline less [`ANSWER_HEADROOM`], or none for a call with no
-/// deadline. Every wait a chain makes is bounded by it: for a lane, for a rule, and for a fact a rule reads (gen3
-/// fleetd/hooks/policy.py `Host._run` drops a body queued past its call's budget unrun; 12-07 22:12Z a gen5 PostToolUse
-/// waited out its client's 8 s, and 23:01Z a Stop's rule lane ran 14 s against a 10 s budget, because only a Stop's
-/// `state-claim` was ever held to the call's deadline).
+/// The last instant a chain may wait for the call: its deadline less [`ANSWER_HEADROOM`], or none for a call with no deadline.
 pub(crate) fn call_cap(call: &Call) -> Option<Instant> {
     call.deadline().map(|d| d.checked_sub(ANSWER_HEADROOM).unwrap_or(d))
 }
@@ -1210,19 +1242,17 @@ impl Engine for ApartEngine {
             return cannot_decide(Fault::Wall, NO_LANE);
         };
         let mut answer = None;
-        lease.apart.as_mut().expect("ApartLease holds an Apart until Drop").run_chain(&[rule], call, Facts::Caller(facts), Hold::EVERY, &mut |outcome, _| {
+        lease.apart.as_mut().expect("ApartLease holds an Apart until Drop").run_chain(&[rule], call, Facts::Caller(facts), Hold::EVERY, &mut |outcome, _, _| {
             answer = Some(outcome);
             false
         });
         answer.unwrap_or_else(|| cannot_decide(Fault::Engine, "the script thread gave no answer"))
     }
 
-    /// The call's whole chain as ONE job on one lane, the call's fact host lent to its worker (gen3 apart.rs `Apart::run`).
-    /// It waits for a lane no longer than the call's deadline ([`call_cap`]).
-    fn run_chain(&self, rules: &[&Compiled], call: &Call, facts: &mut Box<dyn FactHost>, hold: Hold, sink: &mut dyn FnMut(ScriptOutcome, Duration) -> bool) {
+    fn run_chain(&self, rules: &[&Compiled], call: &Call, facts: &mut Box<dyn FactHost>, hold: Hold, sink: &mut dyn FnMut(ScriptOutcome, Duration, u64) -> bool) {
         let Some(mut lease) = self.pool.acquire(call_cap(call), call.seq(), &self.tracker) else {
             for _ in rules {
-                if !sink(cannot_decide(Fault::Wall, NO_LANE), Duration::ZERO) {
+                if !sink(cannot_decide(Fault::Wall, NO_LANE), Duration::ZERO, 0) {
                     break;
                 }
             }

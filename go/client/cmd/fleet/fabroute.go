@@ -53,8 +53,6 @@ func fabBinding(product, verb, route string, args []string) (bool, error) {
 	if fabBound() {
 		return true, nil
 	}
-	// A verb this front serves by its own handler binds nothing, except one the compiled client serves too (`fab land`, whose
-	// script, land/lander.py, hands a bound caller to fabd's land): its enrollment still picks the client root.
 	_, here := routeHandlers[verb]
 	if product != "fab" || route != routeNew || here && !fabVerbs[verb] || nativeCompute(verb) {
 		// Compute's existing resolver owns project settings, remote/worktree
@@ -163,7 +161,6 @@ var (
 	schemeURL = regexp.MustCompile(`^[a-z][a-z0-9+.-]*://(?:[^@/]+@)?([^/:]+)(?::\d+)?/(.+)$`)
 )
 
-// repositoryOf is host/owner/name, however a URL spells it (fabd/forges.py `repository`); "" for a path or anything else.
 func repositoryOf(url string) string {
 	url = strings.TrimSpace(url)
 	var host, path string

@@ -1,7 +1,3 @@
-//! `fleet throughput`: the is-this-actually-working reflex a launched job owes (gen3 fleetd/throughputverbs.py), here in
-//! the hooks crate because the reflex's other two halves are hooks' (gen3's PreToolUse `arm` writes the obligation and the
-//! Stop rung reads `check`); duty 1's front serves the verb through [`serve`].
-//!
 //! ```text
 //! fleet throughput [--session S] [--json]     the open launched jobs and what each owes
 //! fleet throughput obligations [--session S] [--json]
@@ -9,14 +5,6 @@
 //! fleet throughput expect CLASS RATE           record a MEASURED reference rate for a class
 //! fleet throughput check CLASS [--observed R] what the reflex would say about one class
 //! ```
-//!
-//! THE STORE IS THE STATE ROOT'S: `throughput-obligations.jsonl` (append-only, one row per launch) and
-//! `throughput-expectations.json` ({class: rate token}, written under its sibling `.lock`). THE ONE RATE RULE is
-//! [`rate_of`]: a number, a unit word, then `/s`, the unit part of it (gen3's `_RATE` regex, matched here by hand in
-//! the same alternation order, because the regex's look-behind and look-ahead are not in the crate's regex engine).
-//!
-//! Not carried yet, named: the arm (`arm`, a `run_in_background` Bash call's obligation row) and the Stop rung
-//! (`gate_lines`). Until the arm is wired, nothing in gen5 writes an obligation, so the listing reads what gen3 wrote.
 
 use fleetd_infra::duty::CliAnswer;
 use fleetd_infra::pyjson::{self, PyJson};
@@ -25,7 +13,6 @@ use std::io::{Read as _, Seek as _, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-/// What a launch owes, and how long it has; and when an unpaid obligation stops being open (gen3 GRACE_S, TTL_S).
 pub const GRACE_S: f64 = 180.0;
 pub const TTL_S: f64 = 6.0 * 60.0 * 60.0;
 pub const UNVERIFIED: &str = "UNVERIFIED-RATE";
@@ -34,7 +21,6 @@ pub const SLOW: &str = "SLOW";
 pub const UNKNOWN_CLASS: &str = "unknown";
 pub const LEDGER_FILE: &str = "throughput-obligations.jsonl";
 pub const EXPECTATIONS_FILE: &str = "throughput-expectations.json";
-/// The seeded classes, each with no measured reference (gen3 EXPECTATIONS).
 const SEEDS: [&str; 3] = ["llm-serve", "android-build", "corpus-pass"];
 /// The launch shapes; a kind is never a class.
 const KINDS: [&str; 1] = ["background"];
@@ -54,8 +40,6 @@ pub const USAGE: &str = "usage: fleet throughput [--session S] [--json]
   check        what the reflex would say about one class
                (R is judged only against a reference in the same unit)";
 
-/// gen3 `_RATE`'s unit alternation, in its order, each with its spellings longest first (a greedy optional tries the
-/// longer reading first), and the canonical unit (`_UNIT_CANON`).
 const UNITS: [(&[&str], &str); 20] = [
     (&["tokens", "token", "tok"], "tok"), (&["mib"], "mib"), (&["kib"], "kib"), (&["gib"], "gib"), (&["mb"], "mb"),
     (&["gb"], "gb"), (&["kb"], "kb"), (&["files", "file"], "file"), (&["rows", "row"], "row"), (&["items", "item"], "item"),
@@ -114,7 +98,6 @@ fn match_at(text: &str, at: usize) -> Option<(usize, f64, &'static str)> {
     None
 }
 
-/// gen3 `rates_in`: every rate-shaped token in `text`, in order, as written.
 pub fn rates_in(text: &str) -> Vec<String> {
     let mut out = Vec::new();
     let mut at = 0;
@@ -131,14 +114,12 @@ pub fn rates_in(text: &str) -> Vec<String> {
     out
 }
 
-/// gen3 `rate_of`: (magnitude, canonical unit) when the whole of `value` IS a rate. Zero is a rate; a negative is not.
 pub fn rate_of(value: &str) -> Option<(f64, &'static str)> {
     let text = value.trim();
     let (end, num, unit) = match_at(text, 0)?;
     (end == text.len() && num.is_finite() && num >= 0.0).then_some((num, unit))
 }
 
-/// gen3 `_rate_token`: the token as written when it is a positive rate.
 fn rate_token(value: &str) -> Option<String> {
     rate_of(value).filter(|(n, _)| *n > 0.0).map(|_| value.trim().to_owned())
 }
@@ -154,7 +135,6 @@ fn py_str(v: &PyJson) -> String {
     }
 }
 
-/// The raw expectations table, {class: value} as the operator wrote it, before the shape filter (gen3 `_raw_recorded`).
 fn raw_recorded(state_root: &Path, strict: bool) -> Result<Vec<(String, PyJson)>, String> {
     let path = state_root.join(EXPECTATIONS_FILE);
     let text = match fleetd_infra::fs::read_no_follow(&path, 1 << 20, false) {
@@ -171,7 +151,6 @@ fn raw_recorded(state_root: &Path, strict: bool) -> Result<Vec<(String, PyJson)>
     }
 }
 
-/// gen3 `_table_of`: the seeds, then each recorded class whose value is a positive rate token.
 fn table_of(raw: &[(String, PyJson)]) -> Vec<(String, Option<String>)> {
     let mut table: Vec<(String, Option<String>)> = SEEDS.iter().map(|s| ((*s).to_owned(), None)).collect();
     for (cls, value) in raw {
@@ -188,7 +167,6 @@ fn table_of(raw: &[(String, PyJson)]) -> Vec<(String, Option<String>)> {
     table
 }
 
-/// gen3 `check`: (state, why) for one class against a MEASURED reference. OK only when both sides are rates in one unit.
 pub fn check(job_class: &str, observed: Option<&str>, raw: &[(String, PyJson)]) -> (&'static str, String) {
     let table = table_of(raw);
     let cls = if job_class.is_empty() { UNKNOWN_CLASS } else { job_class };
@@ -234,19 +212,40 @@ fn py_repr(v: &PyJson) -> String {
     }
 }
 
-/// gen3 `_rows`: every row of the obligation sidecar with an id, oldest first; a malformed line is skipped.
 fn rows(state_root: &Path) -> Vec<PyJson> {
-    let Ok((bytes, _)) = fleetd_infra::fs::read_no_follow(&state_root.join(LEDGER_FILE), 64 << 20, false) else { return Vec::new() };
-    String::from_utf8_lossy(&bytes).lines().map(str::trim).filter(|l| !l.is_empty())
-        .filter_map(pyjson::loads)
-        .filter(|d| matches!(d, PyJson::Object(_)) && d.get("id").is_some_and(pyjson::truthy))
-        .collect()
+    let path = state_root.join(LEDGER_FILE);
+    let file = match fleetd_infra::fs::open_no_follow(&path, std::fs::OpenOptions::new().read(true), true) {
+        Ok(f) => f,
+        Err(_) => return Vec::new(),
+    };
+    let Ok(meta) = file.metadata() else { return Vec::new() };
+    if !meta.is_file() {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    let read = fleetd_infra::lines::Lines::new(&file, 0).for_each(|line| {
+        if line.over_long {
+            return;
+        }
+        let text = String::from_utf8_lossy(line.bytes());
+        let trimmed = text.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        if let Some(d) = pyjson::loads(trimmed) {
+            if matches!(d, PyJson::Object(_)) && d.get("id").is_some_and(pyjson::truthy) {
+                out.push(d);
+            }
+        }
+    });
+    if meta.len() >= fleetd_infra::fs::COLD_FADVISE_BYTES {
+        fleetd_infra::fs::fadvise_dontneed(&file);
+    }
+    if read.is_err() { Vec::new() } else { out }
 }
 
-/// gen3 `obligations`: the OPEN obligations for `session`, oldest first: inside the TTL.
 pub fn obligations(state_root: &Path, session: Option<&str>, now: f64) -> Vec<PyJson> {
     let mut out: Vec<PyJson> = rows(state_root).into_iter().filter(|r| {
-        // gen3 `str(r.get("session") or "") != str(session)`: a falsy session reads as "".
         let have = r.get("session").filter(|v| pyjson::truthy(v)).map(py_str).unwrap_or_default();
         if session.is_some_and(|s| have != s) {
             return false;
@@ -264,9 +263,7 @@ pub fn obligations(state_root: &Path, session: Option<&str>, now: f64) -> Vec<Py
     out
 }
 
-/// gen3 `_results_after` with no arm time, then `rates_in`: every rate a TOOL printed in the transcript's last 256 KiB.
 pub fn readings(path: &Path) -> Vec<String> {
-    // fail-open-allow: gen3 _results_after answers [] on any OSError; an unreadable transcript is no evidence, and its caller says so
     let Ok(mut file) = std::fs::File::open(path) else { return Vec::new() };
     let Ok(size) = file.seek(SeekFrom::End(0)) else { return Vec::new() };
     if file.seek(SeekFrom::Start(size.saturating_sub(TAIL_BYTES))).is_err() {
@@ -302,7 +299,6 @@ pub fn readings(path: &Path) -> Vec<String> {
     out
 }
 
-/// gen3 `_expect`: record a MEASURED reference rate for `cls` -> (rc, stdout, stderr).
 fn expect(state_root: &Path, cls: &str, rate: &str) -> (i32, Vec<String>, Vec<String>) {
     let cls = cls.trim();
     if cls.is_empty() {
@@ -346,7 +342,6 @@ pub fn writes<S: AsRef<str>>(words: &[S]) -> bool {
     words.first().is_some_and(|w| w.as_ref() == "expect") && !fleetd_infra::argv::asks_help(words)
 }
 
-/// gen3 `serve(home, args)`: `fleet throughput`'s answer over `state_root`'s store, the words after the verb.
 pub fn serve(state_root: &Path, args: &[String], now: f64) -> CliAnswer {
     let answer = |rc: i32, lines: Vec<String>, notes: Vec<String>| CliAnswer { lines, notes, rc };
     let usage_lines = || USAGE.split('\n').map(str::to_owned).collect::<Vec<_>>();
@@ -438,7 +433,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_rate_rule_is_gen3s_shape() {
+    fn the_rate_rule_is_priors_shape() {
         assert_eq!(rate_of("18 tok/s"), Some((18.0, "tok")));
         assert_eq!(rate_of("20 tokens / sec"), Some((20.0, "tok")));
         assert_eq!(rate_of("1.5 MiB/s"), Some((1.5, "mib")));
@@ -458,5 +453,31 @@ mod tests {
         assert_eq!(check("llm-serve", Some("25 tok/s"), &raw).0, OK);
         assert_eq!(check("llm-serve", Some("3.6 tok/s"), &raw).0, SLOW);
         assert_eq!(check("llm-serve", Some("25 MiB/s"), &raw).0, UNVERIFIED);
+    }
+
+    #[test]
+    fn obligations_streams_ledger_over_64_mib_cap() {
+        use std::io::Write as _;
+        let dir = std::env::temp_dir().join(format!("g5-throughput-over64m-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let ledger = dir.join(LEDGER_FILE);
+        let mut f = std::fs::File::create(&ledger).unwrap();
+        f.set_len(64 << 20).unwrap();
+        f.seek(SeekFrom::End(0)).unwrap();
+        let row = serde_json::json!({
+            "id": "ob-over-cap",
+            "session": "s1",
+            "armed_ts": 1_700_000_000,
+            "class": "build",
+            "kind": "job",
+            "command": "fab test",
+        });
+        writeln!(f, "\n{row}").unwrap();
+        drop(f);
+        let got = obligations(&dir, Some("s1"), 1_700_000_010.0);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(got.len(), 1, "obligations over 64 MiB must stream, never silently collapse to []");
+        assert_eq!(got[0].get("id"), Some(&PyJson::Str("ob-over-cap".into())));
     }
 }

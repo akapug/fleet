@@ -1,3 +1,3 @@
-module github.com/akapug/fleet-gen5/go
+module github.com/akapug/fleet/go
 
 go 1.23

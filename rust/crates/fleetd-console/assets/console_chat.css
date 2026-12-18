@@ -1,7 +1,39 @@
-/* Copied from gen3 fleetd/console_chat.css at 7de2de59df72 (duty 12 slice 1, the chat page). */
-.reacts{display:inline-flex;gap:2px;margin-left:6px}.reacts button.react{padding:0 3px;font-size:12px;line-height:1.4;background:none;border:1px solid var(--line2);border-radius:4px;color:inherit;cursor:pointer}.reacts button.react:hover{background:var(--hover)}
-form.post{display:flex;gap:6px;align-items:flex-end;margin:8px 0 0}form.post textarea{flex:1;min-width:0;padding:7px 10px;font:inherit;color:inherit;background:var(--elev);border:1px solid var(--line2);border-radius:6px;resize:vertical}form.post button{padding:7px 12px;font:inherit;background:var(--elev);border:1px solid var(--line2);border-radius:6px;color:inherit;cursor:pointer}form.post button:hover{background:var(--hover)}.said{margin:6px 0 0;font-size:12px;color:var(--mut)}.said.bad{color:var(--bad)}
-.replying{margin:6px 0 0;font-size:12px;color:var(--mut);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.replying button{background:none;border:0;color:var(--accent);cursor:pointer}
-.ac{margin:6px 0 0;padding:4px;background:var(--elev);border:1px solid var(--line2);border-radius:6px;font-size:13px}.ac div{padding:3px 8px;border-radius:4px;cursor:pointer}.ac div.on{background:var(--soft);color:var(--accent)}
-.new{margin:6px 0;padding:2px 0;border-top:1px solid var(--bad);color:var(--bad);font-size:11px;text-align:right}.rx{margin:3px 0 0;font-size:12px;color:var(--mut)}article.flash{background:var(--soft)}article[data-reply] .txt{cursor:pointer}
-.presence{margin:0 0 6px;font-size:12px;color:var(--mut);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}button.jump{position:sticky;bottom:8px;align-self:center;margin:-34px 0 6px;padding:4px 12px;font:inherit;font-size:12px;background:var(--elev);border:1px solid var(--accent);border-radius:99px;color:var(--accent);cursor:pointer}button.notify{align-self:flex-start;margin:0 0 6px;padding:2px 8px;font:inherit;font-size:12px;background:none;border:1px dashed var(--line2);border-radius:6px;color:var(--mut);cursor:pointer}
+
+body:has(.chat){display:flex;flex-direction:column;height:100dvh}
+main[data-page=chat]{flex:1 0 22rem;display:flex;flex-direction:column;width:100%;min-height:0;margin:0 auto;padding-top:12px;padding-bottom:12px}
+main[data-page=chat] p{max-width:none}
+.chat{flex:1;min-width:0;display:grid;grid-template:minmax(0,1fr)/var(--railw,minmax(14rem,20rem)) 6px minmax(0,1fr);background:var(--card);border:1px solid var(--line);border-radius:12px;overflow:hidden}
+.raildrag{cursor:col-resize;touch-action:none;border-left:1px solid var(--line)}.raildrag:hover{background:var(--soft)}
+.list,.room{display:flex;flex-direction:column;min-width:0;min-height:0}.list{padding:10px 8px}.room{position:relative}
+.list input{max-width:none}.list .chips{margin:0 0 8px}.list .find{margin:0 0 8px}.list .stats{padding:8px 9px 0}
+.items,#rows{flex:1;min-height:0;overflow-y:auto}
+.items a{display:block;padding:7px 9px;border-radius:8px}.items a:hover{background:var(--hover)}.items a.on{background:var(--soft)}
+.items details{margin:8px 0}.items summary{padding:4px 9px;font-size:var(--t-sm);color:var(--mut)}
+.items .rn{color:var(--fg)}.rn{display:flex;flex-wrap:wrap;align-items:baseline;gap:0 6px;font-weight:600;overflow-wrap:anywhere}.rn small{margin-left:auto}
+.rl{display:block;font-size:var(--t-sm);color:var(--mut);overflow-wrap:anywhere}
+.room.empty{justify-content:center;align-items:center}
+.room h2{display:flex;flex-wrap:wrap;align-items:center;gap:4px 8px;margin:0;padding:12px 16px 4px;overflow-wrap:anywhere}
+.room h2 button{margin-left:auto}.back{display:none;color:var(--accent);font-weight:400}.back::before{content:"\2039 "}
+.room button{padding:5px 12px;font:inherit;font-size:var(--t-sm);color:inherit;background:var(--elev);border:1px solid var(--line2);border-radius:8px;cursor:pointer}.room button:hover{background:var(--hover)}
+.here{margin:0;padding:0 16px 8px;font-size:var(--t-sm);color:var(--mut);border-bottom:1px solid var(--line)}.here summary{font-weight:400}.here p{margin:4px 0}
+#rows{padding:8px}
+#rows article{padding:6px 10px;border:0;border-radius:8px}#rows article.you{background:var(--soft)}#rows .mine b{color:var(--accent)}#rows .pending{opacity:.6}#rows .foreign{border-left:3px solid var(--warn)}
+.quote{width:fit-content;max-width:100%;margin:2px 0;padding-left:8px;border-left:2px solid var(--line2);font-size:var(--t-sm);color:var(--mut);cursor:pointer}.quote:hover{border-color:var(--accent)}
+.txt{max-width:88ch}.long:not(.open) .txt{max-height:18em;overflow:hidden;-webkit-mask-image:linear-gradient(#000 70%,transparent);mask-image:linear-gradient(#000 70%,transparent)}
+.whole,.rx{font-size:var(--t-sm)}.whole{color:var(--accent)}.rx{color:var(--mut)}article.flash{background:var(--soft)}
+details.auto{margin:0;padding:2px 10px;font-size:var(--t-sm);color:var(--mut)}.auto summary{font-weight:400}.auto[open]{border-left:2px solid var(--line2)}
+.new{display:flex;align-items:center;gap:8px;margin:8px 0;font-size:var(--t-sm);color:var(--bad)}.new::before,.new::after{content:"";flex:1;border-top:1px solid}
+.reacts{display:inline-flex;flex-wrap:wrap;gap:2px;margin-left:6px}.room .react{padding:0 6px;font-size:var(--t-xs)}
+.room .jump{position:absolute;right:20px;bottom:5rem;border-color:var(--accent);border-radius:99px;color:var(--accent)}
+form.post{display:flex;gap:8px;align-items:flex-end;padding:10px 12px;border-top:1px solid var(--line)}
+form.post textarea{flex:1;min-width:0;min-height:2.6rem;max-height:40dvh;field-sizing:content;resize:none;padding:8px 12px;font:inherit;color:inherit;background:var(--elev);border:1px solid var(--line2);border-radius:8px}form.post textarea:focus{outline:2px solid var(--accent);outline-offset:-1px}
+.room form.post button{min-height:2.6rem;color:var(--bg);background:var(--accent);border:0;font-weight:600}
+.said:not(:empty),.replying,.readonly{margin:0;padding:8px 16px;font-size:var(--t-sm);color:var(--mut);overflow-wrap:anywhere}.said{margin:0}.said.bad{color:var(--bad)}.readonly{border-top:1px solid var(--line)}.replying button{margin-left:6px}
+.ac{margin:0 12px;padding:4px;border:1px solid var(--line2);border-radius:8px;background:var(--elev)}.ac div{padding:6px 10px;border-radius:6px;cursor:pointer}.ac div.on{background:var(--soft);color:var(--accent)}
+@media (max-width:1100px){.long:not(.open) .txt{max-height:10.5em}}
+@media (max-width:760px){
+ main[data-page=chat]{padding:0}main[data-page=chat]>.me{margin:8px 16px}.chat{display:flex;border:0;border-radius:0}.list,.room{flex:1}
+ .raildrag,.list.has-room,.room.empty{display:none}.back{display:inline}
+ /* Below 16 px a phone zooms the page when the box is tapped. */
+ form.post textarea{font-size:16px}.ac div{padding:10px}.room .react{min-width:32px;min-height:28px}
+}

@@ -1,0 +1,47 @@
+{
+  "schema": "exitwalk-tool-schema/1",
+  "about": "The tool-input fields a hook payload can express, per tool. Read off the harness replay corpus of real-shaped inputs — the same evidence base as task/14034's survey. A field absent here is treated as inexpressible: the agent writing the tool call cannot carry it into the input the rule receives. TaskStop is the owner case: only task_id, no force, no description.",
+  "tools": {
+    "Bash": [
+      "command",
+      "description"
+    ],
+    "Read": [
+      "file_path"
+    ],
+    "Agent": [
+      "description",
+      "model",
+      "prompt",
+      "run_in_background",
+      "subagent_type"
+    ],
+    "Task": [
+      "description",
+      "model",
+      "prompt",
+      "run_in_background",
+      "subagent_type"
+    ],
+    "Write": [
+      "content",
+      "file_path"
+    ],
+    "Edit": [
+      "file_path",
+      "old_string",
+      "new_string"
+    ],
+    "MultiEdit": [
+      "edits",
+      "file_path"
+    ],
+    "Grep": [
+      "path",
+      "pattern"
+    ],
+    "TaskStop": [
+      "task_id"
+    ]
+  }
+}

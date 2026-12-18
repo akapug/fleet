@@ -1,6 +1,8 @@
 use super::*;
 use crate::signals::ControlSignals;
+#[cfg(target_os = "linux")]
 use std::fs;
+#[cfg(target_os = "linux")]
 use std::time::{SystemTime, UNIX_EPOCH};
 
 const PREFIX: &str = "managed_process::tests::";
@@ -21,6 +23,7 @@ fn after(ms: u64) -> Deadline {
     Deadline::after(Duration::from_millis(ms)).unwrap()
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn unsupported_group_signal_is_reported_before_exec() {
     let error = ManagedProcess::spawn_with_group_probe(
@@ -41,12 +44,11 @@ fn immediate_exit_is_reaped_and_wait_is_repeatable() {
     let first = child.wait(after(3_000), after(4_000)).unwrap();
     assert!(matches!(first, Outcome::Exited(s) if s.code() == Some(23)));
     assert_eq!(child.wait(after(0), after(10)).unwrap(), first);
-    let fd = child.pidfd.as_ref().unwrap().as_fd();
     assert_eq!(
-        wait_status(fd, libc::WNOHANG).unwrap_err().raw_os_error(),
+        child.try_reap_again().unwrap_err().raw_os_error(),
         Some(libc::ECHILD)
     );
-    assert!(!group_signal(fd, 0).unwrap());
+    assert!(!child.group_alive().unwrap());
 }
 
 #[test]
@@ -55,7 +57,7 @@ fn timeout_terms_then_kills_and_reaps_only_the_owned_group() {
     let mut other = spawn_fixture("fixture_sleep");
     let result = first.wait(after(50), after(3_000)).unwrap();
     assert!(matches!(result, Outcome::TimedOut(s) if s.signal() == Some(libc::SIGTERM)));
-    assert!(group_signal(other.pidfd.as_ref().unwrap().as_fd(), 0).unwrap());
+    assert!(other.group_alive().unwrap());
     assert!(
         matches!(other.wait(after(0), after(3_000)).unwrap(), Outcome::TimedOut(s) if s.signal() == Some(libc::SIGTERM))
     );
@@ -111,6 +113,7 @@ fn bad_exec_does_not_produce_a_handle() {
     assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn group_survives_leader_exit_but_must_disappear_before_success() {
     let nonce = SystemTime::now()
@@ -215,6 +218,7 @@ fn fixture_autoreap() {
     assert_eq!(error.kind(), io::ErrorKind::Unsupported);
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 #[ignore = "exec-only fixture"]
 #[allow(unsafe_code)]
@@ -238,6 +242,7 @@ fn fixture_fork_member() {
     fs::write("member.pid", member.to_string()).unwrap();
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 #[ignore = "exec-only fixture"]
 #[allow(unsafe_code)]

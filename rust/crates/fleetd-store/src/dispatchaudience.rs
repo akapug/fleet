@@ -1,26 +1,5 @@
 //! Who may read a dispatch row's code: the per-project audience at the send writer.
 //!
-//! Ported from gen3 `fleetd/dispatchaudience.py` (gen3 tree at main), which gen5's own ledger carries as the
-//! gap row `py_file:fleetd/dispatchaudience.py` (`ledger/duty1.jsonl`, `status: gap`, `ledger_status:
-//! rewrite`, check `owed:cargo-test:fleetd/dispatchaudience.py`). gen3 holds the refusal at the one writer
-//! every send shares (`reviewrows.Rows.send`); gen5's `fleetd-tasks` calls this gate before opening
-//! the dispatch writer (owner/dispatch/send.rs). Its tooth is
-//! `rust/crates/fleetd-store/tests/gen3_hotfix_dd9472881eb2_public_code_only.rs`, for
-//! `blackbox/02-seats-sessions/gen3-hotfix-dd9472881eb2-proxy-config-extra-models.json` case 1.
-//!
-//! THREE FACTS, AS GEN3 READS THEM:
-//! 1. THE RECIPIENT'S ROUTE. `dispatches.public_code_only_routes` names the families and models (shell
-//!    patterns) whose terms read public-code-only — the or-free class, a free router that may hand the prompt
-//!    to a model that logs or trains on it. Matched on the register's `family`, `model` and `upstream_model`,
-//!    or on the recipient's name where the register holds no record. A register that did not read is no
-//!    answer, so that recipient is judged public-code-only: fail closed. A recipient on no such route is
-//!    admitted with no git, no remote and no gh read.
-//! 2. THE PROJECT'S AUDIENCE. `dispatches.audience` is a project-scoped key, default `private`
-//!    (`shipped_fab.json`). A `world` project's code is any route's to read.
-//! 3. THE COMMIT. In a private project the tip is admitted only when a credited public remote advertises it
-//!    now. gen5 has no `hostpath_guard` port, so this module takes the answer as a fact (`public_tip`);
-//!    `None` is not an answer and refuses, as every unread gen3 fact does.
-//!
 //! The send writer grants `world` only after matching the repository's common Git directory to
 //! its registered project's. An unrelated private checkout nested inside it does not inherit `world`.
 
@@ -33,7 +12,7 @@ pub const WORLD: &str = "world";
 /// The shipped default: a private project's code reaches no public-code-only route.
 pub const PRIVATE: &str = "private";
 
-/// A shell pattern matched casefolded, `*` a wildcard. gen3 `_public_only`.
+/// A shell pattern matched casefolded, `*` a wildcard.
 pub fn pattern_hits(pattern: &str, name: &str) -> bool {
     let pat: Vec<char> = pattern.trim().to_lowercase().chars().collect();
     let txt: Vec<char> = name.trim().to_lowercase().chars().collect();
@@ -72,12 +51,11 @@ pub struct SeatRoute<'a> {
     pub upstream_model: Option<&'a str>,
 }
 
-/// What the seat register answered about the recipient. gen3 `recipient_route`'s three arms.
+/// What the seat register answered about the recipient.
 #[derive(Clone, Copy)]
 pub enum SeatRegister<'a> {
     /// The register read the recipient: judge by its family, model and upstream_model.
     Read(SeatRoute<'a>),
-    /// The register holds no record: gen 1's fallback judges the recipient's own name.
     Blank,
     /// The register read failed (`what` names the failure): no answer, so the recipient is judged
     /// public-code-only. A leak cannot be recalled; a refusal costs a re-route.
@@ -135,7 +113,6 @@ fn recipient_route(
     }
 }
 
-/// The project's audience, `private` when the key did not read (gen3 `_value`'s default).
 fn project_audience(audience: Option<&str>) -> &'static str {
     match audience.map(str::trim) {
         Some(WORLD) => WORLD,
@@ -143,8 +120,6 @@ fn project_audience(audience: Option<&str>) -> &'static str {
     }
 }
 
-/// `Ok(())` admits the row; `Err` is the refusal, in gen3's shape: what the route may read, what was judged,
-/// and the three ways out.
 pub fn check(
     recipient: &str,
     routes: &[String],
@@ -182,7 +157,6 @@ pub fn check(
     ))
 }
 
-/// gen3 stamps the tip, not the repo, into the refusal; with no tip in hand the repo stands in for it.
 fn repo_tip_label(repo: &str) -> String {
     repo.chars().take(12).collect()
 }
@@ -216,11 +190,11 @@ mod tests {
     fn a_route_no_pattern_names_is_admitted_with_no_git_read() {
         let rs = routes();
         let register = SeatRegister::Read(SeatRoute {
-            family: Some("fleet-rebuild-qwen"),
+            family: Some("fleet-main-qwen"),
             model: Some("qwen4"),
             upstream_model: None,
         });
-        let (public_only, said) = recipient_route("fleet-rebuild-qwen", &rs, register);
+        let (public_only, said) = recipient_route("fleet-main-qwen", &rs, register);
         assert!(!public_only, "no pattern names this family: {said:?}");
         assert!(said.is_none());
     }
@@ -289,10 +263,10 @@ mod tests {
         );
         assert!(
             check(
-                "fleet-rebuild-qwen",
+                "fleet-main-qwen",
                 &rs,
                 SeatRegister::Read(SeatRoute {
-                    family: Some("fleet-rebuild-qwen"),
+                    family: Some("fleet-main-qwen"),
                     model: None,
                     upstream_model: None,
                 }),

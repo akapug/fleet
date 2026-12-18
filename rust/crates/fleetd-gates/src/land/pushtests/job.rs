@@ -1,6 +1,3 @@
-//! The rung's Fab jobs (gen3 pushtests.py SCRIPT, Runner, reports, receipts) and its seconds memo (SECONDS_MEMO,
-//! read_seconds, keep_seconds, measured, launch_order, rung_cores, rung_least).
-//!
 //! One module job runs every selected unit on the pushed commit, each fenced by PUSH-BEGIN and PUSH-END lines the script
 //! alone writes (a unit's own `PUSH-` lines are escaped). One answer job runs each red unit alone on the tip, up to
 //! push.tests_reruns times, then, still red, alone on main's tip in a clone of the job's own checkout: both answers run
@@ -25,23 +22,12 @@ use std::process::{Command, Stdio};
 use std::sync::mpsc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-/// gen3 SECONDS_MEMO: this host's measured seconds per unit, in the git common dir.
 const SECONDS_MEMO: &str = "fleet-push-seconds.json";
-/// gen3 OUTLIER_X and OUTLIER_FLOOR_S: a whole run over this many times what the row knew, plus the floor, is kept aside once.
 const OUTLIER_X: f64 = 2.0;
 const OUTLIER_FLOOR_S: f64 = 10.0;
-/// gen5's tree runner of one unit (gen3 land/runner.py: the pushed tree's own guarded runner when it ships one).
 const TREE_RUNNER: [&str; 2] = ["scripts/test-workspace", "--only"];
 
-/// The job's script. `mode` each runs every unit once; `answer` runs each red unit alone on the tip up to `tries` times,
-/// then alone on main's tip `base`. `threads` is push.tests_rust_test_threads and `held0` the cores the job asked for:
-/// `rust_threads` exports RUST_TEST_THREADS and NEXTEST_TEST_THREADS at `threads` (0: the cores held), never past the
-/// cores the job holds (FAB_JOBS, else `held0`) — fabd sets both to the job's START grant and a release rewrites neither,
-/// so without the bound a released job's libtest ran the start grant's width on fewer cores (gen3 1317d19c60c7, 12-05:
-/// tests.parity.test_rust_workspace's deadline tests missed on the tip and on main alike). A unit word is NAME=ARGS:
-/// the tree audit (NAME checks) runs `bash ARGS --base BASE`, ARGS its path in the tree (select::audit_of: the
-/// repository's push.checks_path, else gen5's checks/run), any other runs the runner's words with ARGS as one word
-/// (scripts/test-workspace --only splits it).
+/// The job's script.
 pub const SCRIPT: &str = r#"set -u
 mode=$1; base=$2; tries=$3; threads=$4; held0=$5; k=$6; shift 6; run=("${@:1:$k}"); shift "$k"
 here=$PWD; dir=$(mktemp -d)
@@ -95,9 +81,6 @@ pub struct Part {
 }
 
 impl Part {
-    /// gen3 reports/receipts over gen5's runner: libtest's `test NAME ... FAILED` lines name the reds (as
-    /// `UNIT::NAME`), `test result:` lines count passed and ignored, checks/run's `FAIL CHECK:` lines name the audit's
-    /// reds; a unit that exits non-zero naming none is red as itself (it did not build, or its runner failed).
     pub fn receipt(&self) -> Receipt {
         let mut r = Receipt { executed: self.rc.is_some(), ..Receipt::default() };
         for line in self.text.lines() {
@@ -135,7 +118,6 @@ pub struct Ran {
 }
 
 impl Ran {
-    /// gen3 STARTED: the script began a unit.
     pub fn started(&self) -> bool {
         self.out.lines().any(|l| l.starts_with("PUSH-BEGIN "))
     }
@@ -144,7 +126,6 @@ impl Ran {
         &self.out
     }
 
-    /// gen3 receipts: each red unit's tip tries and its base run.
     pub fn answers(&self) -> Answers {
         let mut out: Answers = Answers::default();
         for p in &self.parts {
@@ -218,8 +199,6 @@ pub fn command_of(unit: &Unit, base: &str, s: &RungSettings) -> Vec<String> {
     }
 }
 
-/// gen3's `%g` for a core speed: the shortest decimal fab's `--min-core-speed` takes (a positive decimal with at most
-/// three places), trailing zeros dropped (0.3 -> "0.3", 1.0 -> "1", 0.55 -> "0.55").
 pub fn speed_words(floor: f64) -> String {
     let mut text = format!("{floor:.3}");
     while text.contains('.') && text.ends_with('0') {
@@ -231,17 +210,6 @@ pub fn speed_words(floor: f64) -> String {
     text
 }
 
-/// gen3 Runner._job: one job of `mode` over `units` on `head` (shipped by ref, checked against `tree`), asking
-/// `cores` at most and `min(push.tests_cores_min, cores)` to start on (`--cores MIN:MAX` beside `--cores-max`), under a
-/// fresh key in fab's push-proof namespace, ended at `wall` (the client cancels the job: `--cancel-on-exit`). `floor` is
-/// a land train's core-speed floor (gen3 74cba97cd872 train_floor): every job of its rung asks `--min-core-speed`;
-/// None asks none.
-///
-/// `wall` is the job's own wall, counted as gen3 counts it (8bbbad8e4c6b, fleet/687): from dispatch until the client's
-/// first RUNNING line, then from that line. A job fabd re-places mid-run restarts on the new node, so its wall restarts at
-/// the RUNNING line after the client's queue line (relayed as PUSH-REPLACED), never past the land train's hold the lander
-/// stamps (`RungSettings::hold_end_ns`, less twice `cancel_wait_s`). `relay` gets module progress and the clock lines the
-/// lander reads for its own push wall (gen3 `say`: the first RUNNING, each PUSH-REPLACED and the RUNNING after it).
 #[allow(clippy::too_many_arguments)]
 pub fn run(
     root: &Path,
@@ -257,6 +225,48 @@ pub fn run(
     relay: &mut dyn FnMut(&str),
 ) -> Ran {
     run_with_env(root, head, tree, base, mode, units, cores, s, floor, wall, None, false, relay)
+}
+
+/// `run`'s first half in THIS process: the same argv, the same settings, but the job started detached
+/// (`fab test --detach`) and its id returned at once, so a hook can warm the tree's build while the push's own
+/// work goes on. The warm carries none of the job's verdict: only `run` reads one.
+#[allow(clippy::too_many_arguments)]
+pub fn warm_detached(
+    root: &Path,
+    head: &str,
+    tree: &str,
+    base: &str,
+    units: &[&Unit],
+    cores: u32,
+    s: &RungSettings,
+    floor: Option<f64>,
+) -> Result<String, String> {
+    let words = runner(s);
+    let span = format!("{}:{cores}", s.cores_min.min(cores));
+    let nonce = fleetd_infra::crypto::random_bytes::<12>().map_err(|e| format!("no nonce: {e}"))?;
+    let key = format!("{}{}", s.key_prefix, fleetd_infra::crypto::hex_encode(&nonce));
+    let repo = root.to_string_lossy();
+    let cores_max = cores.to_string();
+    let mut argv: Vec<String> = ["test", "--repo", repo.as_ref(), "--ref", head, "--tree", tree, "--cores", &span, "--cores-max", &cores_max, "--detach", "--isolated-home", "--key", &key].into_iter().map(str::to_owned).collect();
+    if let Some(floor) = floor.filter(|f| f.is_finite() && *f >= 0.001) {
+        argv.extend(["--min-core-speed".to_owned(), speed_words(floor)]);
+    }
+    argv.extend(["--", "bash", "-c", SCRIPT, "_", "each", base, "0", &s.rust_test_threads.to_string(), &cores.to_string(), &words.len().to_string()].map(str::to_owned));
+    argv.extend(words);
+    argv.extend(units.iter().map(|u| format!("{}={}", u.name, if u.audit { u.path.clone() } else { u.args.clone().unwrap_or_default() })));
+    let mut cmd = Command::new(&s.fab);
+    cmd.args(&argv).current_dir(root);
+    for name in git::SELECTION_ENV {
+        cmd.env_remove(name);
+    }
+    let got = capped(&mut cmd, None, Duration::from_secs(60), 64 * 1024).map_err(|e| format!("{}: {e}", s.fab))?;
+    let text = String::from_utf8_lossy(&got.out);
+    if !got.finished() || got.code() != Some(0) {
+        return Err(format!("the warm job was refused: {}", text.lines().last().unwrap_or("no answer").trim()));
+    }
+    // `fab: id=job_...` is the detached answer's id line.
+    text.split_whitespace().map(|w| w.rsplit('=').next().unwrap_or(w)).find(|w| w.starts_with("job_")).map(str::to_owned)
+        .ok_or_else(|| format!("the warm job answered no id: {}", text.trim()))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -383,7 +393,6 @@ pub(super) fn parse_capacity_load(raw: &[u8]) -> Option<Map<String, Value>> {
     doc.get("nodes").and_then(Value::as_object).or_else(|| doc.as_object()).cloned()
 }
 
-/// Read free part slots of `cores` cores from `<fab> capacity --json` (gen3 `rung_slots`).
 pub(super) fn fab_free_slots(fab: &str, root: &Path, cores: u32) -> (Vec<(String, f64)>, BTreeMap<String, f64>) {
     let mut cmd = Command::new(fab);
     cmd.args(["capacity", "--json"]).current_dir(root);
@@ -432,8 +441,6 @@ fn part_env(
     declare_rung_env(&base, &s.exclude_hosts, &part.avoid, expect, s.replace_x)
 }
 
-/// Answer-job core ask for red `asked` units (gen3 `d5f3c43c146d` + `1c2712af9679`):
-/// `min(s.cores, QUIET_CORES)` when any red unit is quiet or wide (`FAB_PUSH_WIDE` / `s.wide_units`), else `1`.
 pub(super) fn answer_job_cores(asked: &[&Unit], s: &RungSettings, wide_env: Option<&str>) -> u32 {
     let mut wide = piecefork::parse_wide_env(wide_env);
     wide.extend(s.wide_units.iter().cloned());
@@ -449,9 +456,6 @@ pub(super) fn answer_job_cores(asked: &[&Unit], s: &RungSettings, wide_env: Opti
     piecefork::answer_cores(&reds, s.cores, &keeps)
 }
 
-/// Dispatch each planned `PlannedRungPart` (`c8ebedb1b405`, `1c2712af9679`, `41681135dba1`) with its per-part cores,
-/// quiet-node flag, and declared env (`FAB_EXCLUDE_HOSTS`, `FAB_EXPECT_S`, `FAB_REPLACE_X`, `FAB_CANCEL_ON_EXIT`),
-/// running multiple parts concurrently and merging their reports in part order.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn run_parts(
     root: &Path,
@@ -580,9 +584,6 @@ pub(super) fn run_parts(
     Ran { rc, parts: all_parts, out, nobase }
 }
 
-/// gen3 `Runner.hold_end - 2 * self.wait`: the land train hold's end the lander stamped (`RungSettings::hold_end_ns`, this
-/// host's monotonic ns) less twice land.fast.fab_cancel_wait_s, as an Instant; None when nothing is stamped or the clock
-/// cannot be read, and the fresh wall is bounded by its own budget alone.
 fn hold_deadline(s: &RungSettings) -> Option<Instant> {
     let stamped = s.hold_end_ns?;
     let now = fleetd_infra::time::monotonic_s().ok()?;
@@ -590,8 +591,6 @@ fn hold_deadline(s: &RungSettings) -> Option<Instant> {
     Some(Instant::now() + fleetd_infra::time::safe_duration_secs(left.max(0.0)))
 }
 
-/// The job's clocks (gen3 Runner._job's `clock`): when it was submitted, when its client's first RUNNING line arrived,
-/// when the RUNNING line after a re-placement last arrived, and whether it is back in fabd's queue now.
 #[derive(Default)]
 struct Clocks {
     submitted: Option<Instant>,
@@ -601,8 +600,6 @@ struct Clocks {
 }
 
 impl Clocks {
-    /// gen3 run_deadline: `wall` from the last RUNNING line (the first, or the one after a re-placement), else from
-    /// dispatch; once a re-placement happened, the land train's hold caps it.
     fn deadline(&self, wall: Duration, hold: Option<Instant>) -> Instant {
         let from = self.restarted_at.or(self.running_at).or(self.submitted).unwrap_or_else(Instant::now);
         let deadline = from + wall;
@@ -612,8 +609,6 @@ impl Clocks {
         }
     }
 
-    /// gen3 see_running's clock half: the client's queue line after RUNNING marks a re-placement (relayed once per
-    /// episode as PUSH-REPLACED, which the lander's push wall reads), and the RUNNING line after it restarts the wall.
     fn see(&mut self, line: &str, relay: &mut dyn FnMut(&str)) {
         if rung_queued(line) {
             if self.running_at.is_some() && !self.replaced {
@@ -633,8 +628,6 @@ impl Clocks {
     }
 }
 
-/// Gen3 JobProgress (869e220481e1): only the first end of each selected module counts, even when red.
-/// Progress is diagnostic only: it neither resets the clock nor supplies a receipt.
 struct Progress<'a> {
     pending: BTreeSet<&'a str>,
     total: usize,
@@ -675,9 +668,6 @@ impl<'a> Progress<'a> {
     }
 }
 
-/// The job's watched run: `cmd` with stdin closed and stdout and stderr merged into one line stream (gen3 reads the
-/// RUNNING and queue lines from either), its process group killed when the clock's deadline passes. -> (exit code or -1,
-/// every line in arrival order, whether the clock ran out). A spawn failure answers (-1, why, false).
 fn watched(
     mut cmd: Command, wall: Duration, hold: Option<Instant>, mut progress: Option<Progress<'_>>, relay: &mut dyn FnMut(&str),
 ) -> (i32, String, bool) {
@@ -763,16 +753,13 @@ fn watched(
     (code, lines, expired)
 }
 
-/// The seconds memo's path: the git common dir of the checkout (gen3 _counter_path's folder).
 pub fn memo_path(root: &Path, bound: Duration) -> Option<PathBuf> {
     let ran = git::run(root, &["rev-parse", "--path-format=absolute", "--git-common-dir"], bound, &[]);
     let dir = git::py_strip(&ran.out);
     (ran.ok() && !dir.is_empty()).then(|| Path::new(dir).join(SECONDS_MEMO))
 }
 
-/// gen3 read_seconds: {unit: {"s", "done", "at"}}, {} when none reads; a document past `cap` reads as none.
 pub fn read_seconds(path: &Path, cap: usize) -> Map<String, Value> {
-    // fail-open-allow: no memo is cold seconds, a scheduling guess only; it never certifies or removes a unit (gen3 read_seconds).
     let Ok((raw, _)) = fleetd_infra::fs::read_no_follow(path, cap as u64, false) else { return Map::new() };
     match serde_json::from_slice::<Value>(&raw) {
         Ok(Value::Object(m)) => m,
@@ -780,8 +767,6 @@ pub fn read_seconds(path: &Path, cap: usize) -> Map<String, Value> {
     }
 }
 
-/// gen3 measured: {unit: {"s", "done": true}} of a job's units that ran green on the tip's first run (a red one's seconds
-/// are the fault's).
 pub fn measured(parts: &[Part]) -> Map<String, Value> {
     parts
         .iter()
@@ -794,7 +779,6 @@ fn secs(v: Option<&Value>) -> Option<f64> {
     v.and_then(Value::as_f64).filter(|s| s.is_finite() && *s >= 0.0)
 }
 
-/// gen3 _steady: `new` unless it is a lone outlier against `old` (OUTLIER_X): then `old` stands, the run kept as `outlier`.
 fn steady(old: Option<&Value>, new: Value) -> Value {
     let prior = old.filter(|o| o.get("done").and_then(Value::as_bool) == Some(true)).and_then(|o| secs(o.get("s")));
     let (Some(prior), Some(s)) = (prior, secs(new.get("s"))) else { return new };
@@ -807,8 +791,6 @@ fn steady(old: Option<&Value>, new: Value) -> Value {
     Value::Object(kept)
 }
 
-/// gen3 keep_seconds: `seen` folded into the memo, entries older than `max_age` dropped and, past `cap`, the oldest tenth
-/// at a time; written whole and replaced. Never fails the push.
 pub fn keep_seconds(path: &Path, seen: &Map<String, Value>, max_age: u64, cap: usize, now: f64) {
     let mut memo: Map<String, Value> = read_seconds(path, cap)
         .into_iter()
@@ -828,13 +810,10 @@ pub fn keep_seconds(path: &Path, seen: &Map<String, Value>, max_age: u64, cap: u
         }
     }
     if let Ok(bytes) = serde_json::to_vec(&memo) {
-        // gen3 writes it through tempfile.NamedTemporaryFile, whose file is 0600, and os.replace keeps that mode.
         let _ = fleetd_infra::fs::replace_atomic(path, &bytes, fleetd_infra::fs::ReplaceOptions { mode: 0o600 });
     }
 }
 
-/// gen3 launch_order: the tree audit first, then the other mandatory units, then the importers; slowest observed first
-/// within a tier, an unmeasured unit last in its tier; names break ties. Ordering never removes a unit.
 pub fn launch_order<'a>(units: &'a [Unit], memo: &Map<String, Value>) -> Vec<&'a Unit> {
     let mut out: Vec<&Unit> = units.iter().collect();
     let seen = |u: &Unit| secs(memo.get(&u.name).and_then(|v| v.get("s"))).unwrap_or(-1.0);
@@ -845,8 +824,6 @@ pub fn launch_order<'a>(units: &'a [Unit], memo: &Map<String, Value>) -> Vec<&'a
     out
 }
 
-/// gen3 rung_least (a6c857f225): the least a module job's cores ask may fall to: one with push.tests_cores_follow_seconds
-/// on, so the measured count stands; push.tests_cores_min with it off.
 pub fn rung_least(follow: bool, cores_min: u32) -> u32 {
     if follow {
         1
@@ -855,8 +832,6 @@ pub fn rung_least(follow: bool, cores_min: u32) -> u32 {
     }
 }
 
-/// gen3 rung_cores: the module job's ceiling, the cores its units' measured seconds can keep busy (their sum over the
-/// longest, a unit with no fresh entry one core of its own); at most `cores`, never under `least` (capped at `cores`).
 pub fn rung_cores(cores: u32, least: u32, order: &[String], memo: &Map<String, Value>, max_age: u64, now: f64) -> u32 {
     let (mut longest, mut total, mut unmeasured) = (0.0f64, 0.0f64, 0u32);
     for name in order {
@@ -883,8 +858,6 @@ mod tests {
         rows.iter().map(|(n, s)| ((*n).to_owned(), json!({"s": s, "done": true, "at": at}))).collect()
     }
 
-    /// gen3 a6c857f225 (task/13253): a job whose units' seconds keep fewer than push.tests_cores_min cores busy asks only
-    /// those with push.tests_cores_follow_seconds on, and push.tests_cores_min floors the ask with it off.
     #[test]
     fn a_module_job_asks_the_cores_its_measured_seconds_keep_busy() {
         let names: Vec<String> = ["a", "b", "c"].iter().map(|s| (*s).to_owned()).collect();

@@ -3,10 +3,6 @@
 //! assistant row's `message.model` in the transcript's tail. A sidechain (a subagent's) row and a `model` attachment never
 //! count: an attachment is what Claude Code SELECTED (a proxy seat's is its Claude-side alias, and a session-start one can
 //! be older than the rows after it), while an assistant row is what the provider served (a proxy writes its upstream id).
-//!
-//! Moved below duty 2 and duty 4 (12-12, lane/model-trailer-live-1212) from fleetd-seats facts.rs (gen3 transcripts.py
-//! `newest_transcript`, cli_autocompact `newest_assistant_model`), so the seat board's model, `fleet seat model`'s live
-//! column and the commit-msg door's `Fleet-Model` trailer read one reader and fleetd-gates needs no fleetd-seats edge.
 
 use serde_json::Value;
 use std::collections::HashMap;
@@ -110,10 +106,6 @@ pub fn served_model(home: &str, session: &str, tail_bytes: usize) -> Option<Stri
 }
 
 /// Like [`served_model`], but skip any model rejected by `accepts` and keep looking within the same tail.
-///
-/// Unchanged transcripts (same `(dev, ino, len, mtime, ctime)` for `(path, tail_bytes)`) serve from a bounded
-/// in-memory memo of the tail's unique main-chain assistant models (newest first) without re-reading the file
-/// (gen3 `d3028dd942`: a transcript is read only when it changed).
 pub fn served_model_matching(home: &str, session: &str, tail_bytes: usize, mut accepts: impl FnMut(&str) -> bool) -> Option<String> {
     if !config_home(home) || !session_id(session) {
         return None;

@@ -1,6 +1,3 @@
-//! Gen5 port of Gen3 `fleetd/memorygc.py` and `cli_memory.rs`:
-//! `fleet memory gc [--dir D] [--json]` — strictly report-only repo memory sweep.
-//!
 //! Scans physical `<home>/projects/<slug>/memory` directories without following
 //! symlinks (`O_DIRECTORY | O_NOFOLLOW`), reads single-link regular `*.md` files
 //! (`O_NOFOLLOW | O_NONBLOCK`, `nlink == 1`), parses `---` frontmatter with
@@ -22,14 +19,18 @@ use serde_json::{json, Value};
 use crate::settings::Settings;
 use crate::CommandOutput;
 
-const O_NONBLOCK: i32 = 0o4000;
-#[cfg(target_arch = "aarch64")]
+#[cfg(target_os = "macos")]
+const O_DIRECTORY: i32 = 0x0010_0000;
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 const O_DIRECTORY: i32 = 0o40000;
-#[cfg(not(target_arch = "aarch64"))]
+#[cfg(all(target_os = "linux", not(target_arch = "aarch64")))]
 const O_DIRECTORY: i32 = 0o200000;
-#[cfg(target_arch = "aarch64")]
+
+#[cfg(target_os = "macos")]
+const O_NOFOLLOW: i32 = 0x0100;
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 const O_NOFOLLOW: i32 = 0o100000;
-#[cfg(not(target_arch = "aarch64"))]
+#[cfg(all(target_os = "linux", not(target_arch = "aarch64")))]
 const O_NOFOLLOW: i32 = 0o400000;
 
 pub const INDEX: &str = "MEMORY.md";
@@ -44,10 +45,8 @@ pub const USAGE: &str = concat!(
 pub const CHECK_HEADER: &str = "> At start and after a fold, run `fleet memory check` to list unverified circumstances. It does not run stored checks; verify facts independently before relying on them.";
 const OLD_CHECK_HEADER: &str = "> At start and after a fold, run `fleet memory check`: it runs each circumstance's check below in your checkout. Trust a line only while its check holds; re-prove and renew a stale one, never re-derive it.";
 
-/// gen3 `memorygc.CHECK_VERB`: the verb the release script serves (routes.json scripts).
 pub const CHECK_VERB: &str = "fleet memory check";
 
-/// gen3 `memorygc._COMMON`: stop words excluded from duplicate word sets, length-dispatched.
 fn is_common_word(w: &str) -> bool {
     match w.len() {
         3 => matches!(
@@ -69,7 +68,6 @@ fn is_common_word(w: &str) -> bool {
     }
 }
 
-/// Settings for `fleet memory gc`, defaulting to Gen3 catalog values.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MemoryGcSettings {
     pub max_ttl_h: f64,
@@ -94,7 +92,6 @@ impl Default for MemoryGcSettings {
 }
 
 impl MemoryGcSettings {
-    /// gen3 fleetd/memorygc.py's `setting` reads: memory.* (catalog gc.json) and accounts.fleet_home_path (autoswitch.json).
     pub fn from_settings(s: &Settings) -> Self {
         Self {
             max_ttl_h: s.number("memory.max_ttl_h"),
@@ -200,10 +197,7 @@ fn verify_no_symlink_dir(path: &Path) -> io::Result<()> {
 /// Read one single-link regular file inside an already-verified directory using `O_NOFOLLOW | O_NONBLOCK`.
 fn read_single_link_file(dir: &Path, name: &str) -> io::Result<String> {
     let path = dir.join(name);
-    let mut file = OpenOptions::new()
-        .read(true)
-        .custom_flags(O_NOFOLLOW | O_NONBLOCK)
-        .open(&path)?;
+    let mut file = fleetd_infra::fs::open_no_follow(&path, OpenOptions::new().read(true), true)?;
     let meta = file.metadata()?;
     if !meta.file_type().is_file() || meta.nlink() != 1 {
         return Err(io::Error::other("not a single-link regular memory file"));
@@ -332,7 +326,6 @@ pub fn here(cwd: &str, claude_home: &str, roots: Option<&HashMap<String, String>
     }
 }
 
-/// Exact port of `memorygc.py` `caller_folder(cwd, environ, setting, fleet_home)`.
 pub fn caller_folder(
     cwd: Option<&str>,
     environ: Option<&BTreeMap<String, String>>,
@@ -372,9 +365,6 @@ pub fn caller_folder(
     Ok((folder, roots))
 }
 
-// ---------------------------------------------------------------------------
-// Frontmatter parsing (exact port of memorygc.py split / _value / parse_when)
-// ---------------------------------------------------------------------------
 
 fn value_of(raw: &str) -> String {
     let text = raw.trim();
@@ -653,9 +643,6 @@ fn visit_segment(seg: &str, visit: &mut impl FnMut(&str)) {
     }
 }
 
-/// Stream gen3 `memorygc._words(text)`: the telling words of name, description and body, lowercased,
-/// common words dropped, without allocating a `HashSet<String>` or copying the body.
-/// May visit the same word more than once; callers deduplicate as needed.
 pub fn visit_telling_words(text: &str, mut visit: impl FnMut(&str)) {
     let set_if_empty = |slot: &mut Option<String>, val: &str| {
         if slot.as_deref().is_none_or(str::is_empty) {
@@ -699,8 +686,6 @@ pub fn visit_telling_words(text: &str, mut visit: impl FnMut(&str)) {
     visit_segment(body, &mut visit);
 }
 
-/// gen3 `memorygc._words(text)`: the telling words of name, description and body, lowercased, common words dropped
-/// (also the memory-stamp hook's duplicate score, fleetd-hooks facts/memory.rs).
 pub fn telling_words(text: &str) -> HashSet<String> {
     let mut out = HashSet::new();
     visit_telling_words(text, |w| {
@@ -796,8 +781,6 @@ fn parse_index_entry_filename(line: &str) -> Option<String> {
     None
 }
 
-/// Gen3 `memorygc.is_index(name, setting)`: `MEMORY.md`, or a name one `memory.index_names` entry
-/// matches (exact filename, or `*<suffix>`), taking the basename as `os.path.basename` does.
 pub fn is_index(name: &str, patterns: &[String]) -> bool {
     let base = name.rsplit('/').next().unwrap_or(name);
     base == INDEX
@@ -809,7 +792,6 @@ pub fn is_index(name: &str, patterns: &[String]) -> bool {
         })
 }
 
-/// Gen3 `memorygc._LINK.findall(line)` (`\]\(([^()\s]+\.md)\)`): each linked `.md` target, left to right.
 fn md_links(line: &str) -> Vec<&str> {
     let mut out = Vec::new();
     let mut from = 0;
@@ -829,8 +811,6 @@ fn md_links(line: &str) -> Vec<&str> {
     out
 }
 
-/// Gen3 `memorygc._navigation(line, setting)`: an index bullet whose every link points to another
-/// index is navigation, never legacy index debt.
 fn navigation(line: &str, patterns: &[String]) -> bool {
     let links = md_links(line);
     !links.is_empty() && links.iter().all(|link| is_index(link, patterns))
@@ -1099,7 +1079,6 @@ pub fn plan_folder(
     out
 }
 
-/// gen3 memorygc._folders: only physical `projects/<slug>/memory` children of the approved homes, never through a link.
 pub fn folders(roots: &HashMap<String, String>) -> Vec<String> {
     let real_dir = |p: &Path| fs::symlink_metadata(p).is_ok_and(|m| m.is_dir());
     let canon: BTreeSet<&String> = roots.values().collect();
@@ -1228,10 +1207,6 @@ pub fn format_report(got: &RunReport) -> Vec<String> {
 
 use fleetd_infra::argv::asks_help;
 
-/// gen3 fleetd/argv.py:92-128 `guard_tail`: once the subverb matched, every remaining word must be a known flag. A
-/// `valued` flag takes one value that is not flag-shaped, once; trailing junk refuses (exit 2) naming the first junk word
-/// in Python's repr, with argv.py's nearest-flag hint and the usage, before any work runs, even beside a help word; a
-/// clean tail with -h/--help prints the usage, exit 0. None: proceed.
 fn guard_tail(prog: &str, args: &[&str], flags: &[&str], valued: &[&str], usage: &str) -> Option<CommandOutput> {
     let (mut junk, mut want_help, mut seen) = (Vec::new(), false, Vec::new());
     let mut i = 0;
@@ -1264,9 +1239,6 @@ fn guard_tail(prog: &str, args: &[&str], flags: &[&str], valued: &[&str], usage:
     want_help.then(|| CommandOutput::ok(usage, json!({ "usage": usage })))
 }
 
-/// Gen3 `memorygc.check(folder, setting, now, roots)`: report filenames by status; a `check:` is only an
-/// author-supplied note. `unverified` is every kept circumstance that carries no `check:` (those are
-/// `no_check`), so the two lists never overlap.
 pub fn check(folder: &str, now_s: f64, settings: &MemoryGcSettings, roots: &HashMap<String, String>, env_home: Option<&str>) -> Value {
     let plan = plan_folder(folder, now_s, settings, roots, env_home);
     let no_check: HashSet<String> = plan.no_check.iter().cloned().collect();
@@ -1280,7 +1252,6 @@ pub fn check(folder: &str, now_s: f64, settings: &MemoryGcSettings, roots: &Hash
     })
 }
 
-/// Gen3 `memorygc.check_lines(got)`: the report `fleet memory check` prints without `--json`.
 pub fn check_lines(got: &Value) -> Vec<String> {
     let verb = CHECK_VERB;
     let at = |key: &str| got.get(key).and_then(Value::as_array).cloned().unwrap_or_default();
@@ -1329,9 +1300,6 @@ pub fn check_lines(got: &Value) -> Vec<String> {
     lines
 }
 
-/// Gen3 `memorygc.main`'s check half: `fleet memory check [--dir D] [--json]` — 0 on a report, 2 on a
-/// usage error or an unavailable memory folder. The caller's own folder is `caller_folder`; `D` is the
-/// folder it names, still read through the configured homes.
 fn serve_check(rest: &[&str], settings: &MemoryGcSettings, now_s: f64, fleet_home: Option<&str>, cwd: Option<&str>, environ: Option<&BTreeMap<String, String>>) -> CommandOutput {
     let mut as_json = false;
     let mut dir_override: Option<String> = None;
@@ -1394,7 +1362,6 @@ fn serve_check(rest: &[&str], settings: &MemoryGcSettings, now_s: f64, fleet_hom
     CommandOutput { rc, stdout, stderr: String::new(), payload }
 }
 
-/// CLI entrypoint for `fleet memory <args...>` matching Gen3 `memorygc.py` `serve`.
 pub fn serve_cli(
     args: &[&str],
     settings: &MemoryGcSettings,

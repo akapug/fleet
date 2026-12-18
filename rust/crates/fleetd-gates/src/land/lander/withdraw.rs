@@ -1,6 +1,4 @@
-//! `fleet land withdraw TIP --because TEXT [--json] [--repo DIR]`: a queued land taken out of its destination's line before
-//! its turn, so it never pushes (gen3 land/lander.py `withdraw_ticket`, land/pushtrain.py `Station.pull`, 12-01: a land its
-//! seat stopped stayed queued and a later driver carried it onto main over another cure).
+//! `fleet land withdraw TIP --because TEXT [--json] [--repo DIR]`: a queued land taken out of its destination's line before its turn, so it never pushes.
 //!
 //! The line is the station's (lander.rs `Line`): every applied land of a destination waits there in order for the turn.
 //! A waiting land named here is taken out, with a land-record row naming who and why, and ends unlanded when its turn
@@ -16,7 +14,6 @@ use git::short;
 use serde_json::{json, Map, Value};
 use std::path::Path;
 
-/// gen3 land/lander.py WITHDRAW_PREFIX_MIN: the shortest sha prefix matched against the line when git does not resolve it.
 const PREFIX_MIN: usize = 7;
 
 /// One withdrawal asked of the service.
@@ -26,18 +23,17 @@ pub struct Withdraw<'a> {
     pub token: &'a str,
     pub because: Option<&'a str>,
     pub json: bool,
-    /// The proved caller's seat: the withdrawal names it (gen3 land/landrow.py seat_of).
     pub seat: Option<&'a str>,
 }
 
 impl Lander {
-    /// One withdrawal (gen3 land/lander.py `withdraw_ticket`): its lines and exit code.
-    pub fn withdraw(&self, req: &Withdraw<'_>) -> Answer {
+    /// Only the kept client can run a checkout's door. Other callers get the exact ticket and command instead.
+    pub(in crate::land) fn withdraw_with_door(&self, req: &Withdraw<'_>, exec: Option<&mut Value>) -> Answer {
         let mut out = Answer::default();
         let mut doc = Map::new();
         doc.insert("token".into(), json!(req.token));
         doc.insert("slots".into(), json!([]));
-        let rc = self.withdraw_run(req, &mut doc, &mut out);
+        let rc = self.withdraw_run(req, &mut doc, &mut out, exec);
         doc.insert("rc".into(), json!(rc));
         if req.json {
             out.lines.push(fleetd_infra::pyjson::dumps_value(&Value::Object(doc), None, true));
@@ -49,7 +45,7 @@ impl Lander {
         out
     }
 
-    fn withdraw_run(&self, req: &Withdraw<'_>, doc: &mut Map<String, Value>, out: &mut Answer) -> i32 {
+    fn withdraw_run(&self, req: &Withdraw<'_>, doc: &mut Map<String, Value>, out: &mut Answer, exec: Option<&mut Value>) -> i32 {
         let spelling = "fleet land withdraw";
         let done = |doc: &mut Map<String, Value>, out: &mut Answer, rc: i32, line: String, fields: &[(&str, Value)]| {
             for (k, v) in fields {
@@ -77,7 +73,7 @@ impl Lander {
         let tip = match resolve_tip(&root, req.token, s.git_timeout) {
             Ok((tip, _)) => tip,
             // A sha this checkout does not hold is matched against the line as it was typed.
-            Err(_) if token.len() >= PREFIX_MIN && token.len() <= 64 && token.bytes().all(|b| b.is_ascii_hexdigit()) => token,
+            Err(_) if token.len() >= PREFIX_MIN && token.len() <= 64 && token.bytes().all(|b| b.is_ascii_hexdigit()) => token.clone(),
             Err(why) => return done(doc, out, RC_USAGE, format!("{spelling}: {why}"), &[("why", json!(why))]),
         };
         let said = format!("withdrawn by {}: {because}", req.seat.unwrap_or("an unnamed seat"));
@@ -123,6 +119,36 @@ impl Lander {
             got
         };
         if pulled.is_empty() {
+            // The checkout queue is separate from the station. Keep station priority, then ask the door's own
+            // reader before reporting absence. A typed prefix must be unique even among tips not in this clone.
+            if let Some((top, door)) = self.queue_door_of(&where_) {
+                let queue = crate::watch::queue_metrics::resolve_queue_dir();
+                let prefix = if token.len() >= PREFIX_MIN && token.bytes().all(|b| b.is_ascii_hexdigit()) { &token } else { &tip };
+                let ids = match crate::land::door::shadow::withdrawal_matches(&queue, prefix) {
+                    Ok(ids) => ids,
+                    Err(why) => return done(doc, out, RC_USAGE, format!("{spelling}: queue UNKNOWN: {why}"), &[("why", json!(why))]),
+                };
+                match ids.as_slice() {
+                    [] => {}
+                    [name] => {
+                        let id = name.strip_prefix('.').unwrap_or(name);
+                        if id == name {
+                            if let Some(spec) = exec {
+                                // As with --queue, only the caller runs the checkout's door. It rechecks the
+                                // destination, RESULT and active train under the withdrawal lock.
+                                *spec = json!({"argv": [top.join(&door), "--withdraw", id, because],
+                                    "cwd": top, "env": {}, "unset": []});
+                                return RC_OK;
+                            }
+                        }
+                        let when = if id == name { "queued" } else { "in preflight; after publication" };
+                        return done(doc, out, RC_REFUSED, format!("{spelling}: ticket {id} {when}; run `{door} --withdraw {id}` from the checkout root"),
+                            &[("ticket", json!(id)), ("why", json!(when))]);
+                    }
+                    _ => return done(doc, out, RC_USAGE, format!("{spelling}: {} matches multiple tickets ({}); nothing withdrawn", req.token, ids.join(", ")),
+                        &[("why", json!("ambiguous")), ("tickets", json!(ids))]),
+                }
+            }
             let mut line = format!("{spelling}: no ticket for {} is queued at the land train on {remote}/{branch}", short(&tip));
             let mut on_main = Value::Null;
             if tip.len() >= 40 {

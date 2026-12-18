@@ -1,20 +1,12 @@
 //! `fleet seat fold <seat> --from-session [<id>]`: carry an EARLIER conversation of a seat into the one it runs now.
 //!
-//! A seat moved onto a fresh conversation (an account switch, or a relaunch that left a bloated resume behind: agy
-//! fleet-rebuild-neon 12-12 22:04Z, 385 MB RSS fresh against 7.2 GB resuming its 559 MB conversation bf0d40da) lost its
-//! working context, because the fold door folds only the session its record names now and refuses a record that names
-//! none ("names no session"). This reads the earlier conversation through cv (`cv distill`, the cross-harness reader: an
-//! agy SQLite trajectory, a Claude or codex transcript), cuts the distilled pack to a carry of at most [`CARRY_BYTES`]
-//! ([`compose`]), and hands the seat that carry file in one typed line, without resuming the earlier conversation.
-//!
-//! The source is the id named, else the record's `session_prev` (crate::record keeps the session every change replaced).
-//! A family whose store is a directory of its own (agy: `~/.gemini/antigravity-cli`) is read from a quiet copy of the
-//! session's own entries ([`snapshot_home`]): cv refuses a store another live process writes beside it ("source
-//! changed during port preparation", measured 12-12 on the shared agy store, three runs of three), and the copy holds
-//! only links, so nothing is duplicated. The entries are the family recipe's `FoldPort::session_entries`, each looked up
-//! through whatever links the account home holds: an agy account's `brain/` and `conversations/` are links into one
-//! shared store (12-04), and a copy that walked only the home's own directories took none of them (12-15: one entry,
-//! `presence/<id>.lock`, and cv found "no session").
+//! The source is the id named, else the record's `session_prev` (crate::record keeps the session every change
+//! replaced). A family whose store is a directory of its own (agy: `~/.gemini/antigravity-cli`) is read from a
+//! quiet copy of the session's own entries ([`snapshot_home`]): cv refuses a store another live process writes
+//! beside it, and the copy holds only links, so nothing is duplicated. The entries are the family recipe's
+//! `FoldPort::session_entries`, each looked up through whatever links the account home holds: an agy account's
+//! `brain/` and `conversations/` are links into one shared store, and a copy that walked only the home's own
+//! directories took none of them.
 
 use crate::recipe::split_words;
 use serde_json::{Map, Value};
@@ -23,11 +15,10 @@ use std::time::Duration;
 
 /// The verb's flag.
 pub const FLAG: &str = "--from-session";
-/// The most bytes a carry holds (about 40k tokens by cv's byte estimate): its hand-off, grounding and brief, then the
-/// newest of its timeline. The 12-12 agy conversation distilled to 13-19 MB with every cv hand-off mode, so cv's own
-/// pack is never typed or read whole; it stays beside the carry for a search.
+/// The most bytes a carry holds (about 40k tokens by cv's byte estimate): its hand-off, grounding and brief, then
+/// the newest of its timeline.
 pub const CARRY_BYTES: usize = 160_000;
-/// The most bytes a distilled pack may hold here (the 12-12 agy conversation's was 19.4 MB).
+/// The most bytes a distilled pack may hold here.
 const PACK_CAP: usize = 64 << 20;
 /// How long a carry waits for the hub's one cv read at a time (the cv wrapper's CV_LOCK_WAIT_S).
 const CV_LOCK_WAIT_S: &str = "120";
@@ -121,7 +112,7 @@ pub enum Located {
 /// Find the earlier conversation: in its family's own store (`FoldPort::session_store`) under each of `homes`, else as a
 /// transcript in the seat's config home.
 pub fn locate(record: &Map<String, Value>, session: &str, homes: &[PathBuf]) -> Located {
-    let port = crate::recipe::family_of(record).and_then(|f| f.port);
+    let port = crate::recipe::program_row(record).and_then(|f| f.port);
     if let Some((rel, entries)) = port.and_then(|p| Some((entry(p.session_store?, session)?, p.session_entries))).filter(|(_, e)| !e.is_empty()) {
         for home in homes {
             if std::fs::symlink_metadata(home.join(&rel)).is_ok() {

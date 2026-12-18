@@ -1,5 +1,3 @@
-//! Gen3 `fleetd/settings_until.py` (`_settings_until` timed overrides):
-//! duration/ISO parsing, live/expired view per key, and record storage.
 
 use fleetd_infra::settings_until::{
     format_until_iso, parse_until_str, RECORDS as INFRA_RECORDS,
@@ -17,8 +15,6 @@ pub struct TimedView {
     pub until: Option<String>,
     pub expired: bool,
     pub malformed: bool,
-    /// The deadline a lapsed timed write ended at (`expired`), so a reader names it as gen3's `view` suffix does:
-    /// " (until <instant> expired)" (fleetd/settings_until.py).
     pub ended: Option<String>,
 }
 
@@ -98,8 +94,6 @@ fn matching_deadline(rec: &Value, raw: &Value) -> Result<Option<f64>, ()> {
 }
 
 /// Evaluate `key` in `doc` through `_settings_until` at `now` (unix seconds).
-///
-/// Accepts both Gen3 numeric-epoch `until` (`prior` + `prior_present`) and legacy Gen5 ISO-8601 `until` (`was`).
 pub fn view(doc: &Value, key: &str, now: f64) -> TimedView {
     let raw = match doc.get(key) {
         Some(v) => v,
@@ -155,9 +149,6 @@ pub fn view(doc: &Value, key: &str, now: f64) -> TimedView {
     }
 }
 
-/// Gen3 `settings_until.end`'s target: while `key`'s timed write in `doc` is live at `now`, the value its clock would
-/// restore (`Some(None)`: the key leaves the file); `None` while no live dose of `key` stands.
-/// The record's own `until` rides along, for the revert row's `ended_until` (gen3 settings_products.py `revert`).
 pub fn live_restore(doc: &Value, key: &str, now: f64) -> Option<(Option<Value>, Value)> {
     let raw = doc.get(key)?;
     let rec = doc.get(RECORDS)?.get(key)?;
@@ -165,18 +156,10 @@ pub fn live_restore(doc: &Value, key: &str, now: f64) -> Option<(Option<Value>, 
     (now < exp).then(|| (restore_prior_pyjson(rec), rec.get("until").cloned().unwrap_or(Value::Null)))
 }
 
-/// Gen3's source suffix for a lapsed timed write of `key` in `doc` (fleetd/settings_until.py `view`):
-/// " (until <instant> expired)", appended to whatever answers once the clock ended it, so a read names the end
-/// rather than showing the restored value as if nothing had happened. None while no lapsed record matches.
 pub fn expired_note(doc: &Value, key: &str, now: f64) -> Option<String> {
     view(doc, key, now).ended.map(|u| format!(" (until {u} expired)"))
 }
 
-/// Record or clear `_settings_until[key]` in `doc` (an `Object`) using the canonical Gen3 schema:
-/// `{"value": V, "until": <unix_secs_f64>, "prior": P|null, "prior_present": bool}`.
-/// `previous_raw` is the override before replacement. If it is itself timed (its record's value is the raw value),
-/// carry forward its standing baseline whether the earlier deadline has passed or reads malformed: gen3
-/// `settings_until.standing` judges the record by its value alone.
 pub fn record(
     doc: &mut Vec<(String, Value)>,
     key: &str,

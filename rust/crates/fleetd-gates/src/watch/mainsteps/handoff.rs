@@ -1,5 +1,4 @@
-//! The predecessor's private state, lock and bare cache. Keep its cursor and pending wire shape so one
-//! acknowledged interval has one cursor, including when the sender changes at cutover.
+//! The predecessor's private state, lock and bare cache.
 
 use super::{is_oid, Pending, BODY_BYTES};
 use fleetd_infra::{child, crypto::sha256_hex, fs as io_fs, json::decode_strict, pyjson};
@@ -12,7 +11,7 @@ use std::process::Command;
 use std::time::{Duration, Instant};
 
 const MAIN: &str = "refs/heads/main";
-const FETCHED: &str = "refs/gen5-main-watch/fetched";
+const FETCHED: &str = "refs/current-main-watch/fetched";
 const RECORD_BYTES: u64 = 4096;
 const PENDING_BYTES: u64 = 2 * BODY_BYTES as u64 + 1024;
 const PACK_BYTES: usize = 64 * 1024 * 1024;
@@ -22,7 +21,7 @@ fn digest(value: &Value) -> String {
 }
 
 pub(super) fn sweep_key(scope: &str, start: &str, end: &str) -> String {
-    format!("gen5-main-sweep:{}", &digest(&json!([scope, start, end]))[..48])
+    format!("current-main-sweep:{}", &digest(&json!([scope, start, end]))[..48])
 }
 
 // This is not the former pager's scope. Either watcher refuses a pending row it does not own until
@@ -210,7 +209,7 @@ impl Handoff {
         let pending = record(dir, "pending.json", PENDING_BYTES, uid)?.as_ref().map(|p| read_pending(p, &scope, &cursor)).transpose()?;
         if pending.is_none() && record(dir, "pager-failure.json", RECORD_BYTES, uid)?.is_some_and(|v| {
             v["scope"].as_str() == Some(scope.as_str()) && v["cursor"].as_str() == Some(cursor.as_str())
-                && v["event"].as_str().is_some_and(|e| e.starts_with("gen5-main:"))
+                && v["event"].as_str().is_some_and(|e| e.starts_with("current-main:"))
         }) {
             return Err(say("pager-failure.json", "unconfirmed legacy notification; manual reconciliation required"));
         }
@@ -220,10 +219,10 @@ impl Handoff {
             return Err(say("cache", "expected the predecessor's owned cache directory"));
         }
         absent(&cache.join("commondir"))?;
-        for component in ["objects", "objects/pack", "refs", "refs/gen5-main-watch"] {
+        for component in ["objects", "objects/pack", "refs", "refs/current-main-watch"] {
             match cache.join(component).symlink_metadata() {
                 Ok(m) if m.is_dir() && m.uid() == uid => (),
-                Err(e) if component == "refs/gen5-main-watch" && e.kind() == ErrorKind::NotFound => (),
+                Err(e) if component == "refs/current-main-watch" && e.kind() == ErrorKind::NotFound => (),
                 _ => return Err(say("cache", "Git objects and refs must stay inside the dedicated cache")),
             }
         }

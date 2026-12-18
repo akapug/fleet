@@ -1,10 +1,5 @@
 package main
 
-// A help ask does no work (naive test 11-06: `repo-backup --help` ran a backup; here `fab capacity --help` probed every
-// node and `fab land status OP --help` asked fabd). run decides help from the verb table before any verb runs; this walks
-// that table, so a new verb is covered with no change here. Each ask runs in process with HOME, FLEET_HOME and FAB_HOME on
-// a temp home, the working directory in it, no PATH to start a program from and no fabd or fleetd to dial: it must exit 0
-// with a page and leave the temp tree as it was. tests/test_help_is_inert.py walks the Python dispatchers the same way.
 
 import (
 	"fmt"
@@ -171,8 +166,6 @@ func TestHelpAfterTheSeparatorIsTheCommands(t *testing.T) {
 	}
 }
 
-// Only a verb whose service owns its usage may leave help to it, and that service answers help before it writes
-// (fleetd/settingsops.py; tests/test_help_is_inert.py walks it).
 func TestOnlyServiceVerbsLeaveHelpToTheirService(t *testing.T) {
 	var service []string
 	for name, verb := range verbs {

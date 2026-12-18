@@ -1,13 +1,3 @@
-//! The wake plane's offered rings, kept on disk until `chat.rung` confirms them (owner feature ask, PLAN.md "Owner feature
-//! asks for gen5": a wake "advances a per-seat cursor only after the seat's next turn consumes it").
-//!
-//! THE CLASS. `chat.wait` offers a ring (the rows it found, at the exact positions `chat.rung` advances the seat's wake cursor
-//! to) and the client confirms it once it printed the rows. The plane held its rings in memory only, so a front restart
-//! between the offer and the confirmation lost the ring: `chat.rung` moved nothing and the next wait offered the consumed
-//! rows again (lane/gen5-d9-chat-unified-1207 65684f2662 built a second, per-seat cursor beside the wake cursors for it;
-//! rescue-1210 left it unported). gen3 kept its offers in the seat's doorbell file, so "a repeat after a restart finds
-//! nothing to move" (fleetd/chatread/wake.py:1554 `rung`).
-//!
 //! THE CURE. Each offered ring is also written to `<state root>/.state/wake-rings/<seat key>.json` before the wait answers,
 //! and removed when it is rung. A ring the plane no longer holds (the front restarted) is read back from there, so it
 //! moves the seat's own wake cursors exactly as it would have, once. Nothing here is a cursor: the wake cursors stay the

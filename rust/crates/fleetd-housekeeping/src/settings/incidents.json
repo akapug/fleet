@@ -1,350 +1,539 @@
 {
- "keys": {
-  "incidents.clear_after_s": {
-   "type": "int",
-   "default": 1800,
-   "min": 0,
-   "max": 86400,
-   "doc": "Seconds an incident must read GREEN continuously before its RED episode closes (fleet/incidentwatch.py). A RED inside the window continues the same episode, so a flapping probe (the web chat SIGNED/DEGRADED flips) pages once, not once per flip."
-  },
-  "incidents.remedy_tries": {
-   "type": "int",
-   "default": 3,
-   "min": 0,
-   "max": 50,
-   "doc": "Remedy attempts per item in one RED episode before the incident watch stops applying it and leaves the page standing (fleet/incidentwatch.py). 0 never applies a remedy: every RED pages."
-  },
-  "incidents.remedy_retry_s": {
-   "type": "int",
-   "default": 1800,
-   "min": 0,
-   "max": 86400,
-   "doc": "Seconds before the incident watch applies the same remedy to the same item again while its incident stays RED (fleet/incidentwatch.py; the interim watch's 30-minute seat-resume window)."
-  },
-  "incidents.runner_drift_recheck_s": {
-   "type": "int",
-   "default": 3600,
-   "min": 0,
-   "max": 86400,
-   "doc": "Seconds the runner-drift probe reuses its last full `deploy-runner.sh --check` while the ref's commit, the live runner home, the deploy script and the row's links are unchanged by stat (fleetd/incidentkeep.py runner_drift). The full check was 32.6 s and 11.6 CPU-s on the hub every 300 s pass; past this age it runs again, since other nodes' copies change where no local stat sees them. 0 runs the full check every pass."
-  },
-  "incidents.remedy_timeout_s": {
-   "type": "int",
-   "default": 300,
-   "min": 1,
-   "max": 3600,
-   "doc": "Seconds one remedy step may run before it is killed and counted as a failed remedy (fleet/incidentwatch.py; `fleet seat resume` measured up to about 4 minutes)."
-  },
-  "incidents.reprobe_s": {
-   "type": "int",
-   "default": 20,
-   "min": 0,
-   "max": 900,
-   "doc": "Seconds the incident watch waits after applying a known remedy before it probes the LIVE system again (fleet/incidentwatch.py). Only a passing re-probe is healed; an entry's own reprobe_after_s outranks this."
-  },
-  "incidents.lead_seat": {"type": "text", "default": "", "empty_ok": true, "doc": "Optional incident lead override; an entry's explicit `lead` outranks it. Empty (the shipped default) lets page=lead resolve the entry's explicit `project` through the canonical authored team. No unique lead falls back once to that project's existing home room; missing/unreadable project or home visibly refuses, never guesses or widens to an owner push. page=owner retains its owner push and uses a lead DM only when an override is configured.", "not_a_switch": "empty resolves the entry's project lead"},
-  "incidents.signing_exempt": {
-   "type": "words",
-   "empty_ok": true,
-   "default": [
-    "journal",
-    "tuning"
-   ],
-   "doc": "Chat senders whose UNSIGNED rows are never the chat-signing-gap incident's findings (fleet/incidentwatch.py probe_chat_signing): the writers that never sign, named so a writer that holds a key yet must not page needs no code change. Most never-sign writers need no entry here — chatsig.finding only reaches senders the key source holds a key for, machine senders post unsigned by class (fleet/machine_senders.py STATUS), and the anonymous label is no keyed seat. journal and tuning are the rows the unsigned census measured beside every keyed seat's signed ones. A BAD-SIG row from a listed sender stays a finding: the exclusion covers unsigned posting, never a failed signature.",
-   "authority": {
-    "steers_nothing": "which unsigned rows the incident observer reports; changes no signature verification, sender identity, posting permission or capability, and a failed signature remains a finding"
-   }
-  },
-  "incidents.probe_timeout_s": {
-   "type": "int",
-   "default": 10,
-   "min": 1,
-   "max": 300,
-   "doc": "Seconds one incident probe's HTTP read or systemctl call may take before the probe reads RED with the timeout named (fleet/incidentwatch.py)."
-  },
-  "incidents.enabled": {"default": false, "node": false, "type": "bool", "doc": "Start the staged incidents resident at fleetd composition. False installs no thread and probes nothing. Source-only; activation and retiring the old timer need their own parity qualification.", "off_because": "doc: 'Source-only; activation and retiring the old timer need their own parity qualification'", "off_class": "deliberate", "flip_row": "task/12364", "until": "2026-12-15", "on_test": "tests/fleetd/test_bones_goal.py"},
-  "incidents.effects_enabled": {"default": false, "node": false, "type": "bool", "doc": "Permit the enabled incident owner to apply supported registry remedies and page through the native owner transports. False is read-only observation, not operational recovery evidence.", "off_because": "doc: 'False is read-only observation, not operational recovery evidence'", "off_class": "deliberate", "flip_row": "task/12364", "until": "2026-12-15", "on_test": "tests/fleetd/test_incidents.py"},
-  "incidents.every_s": {
-   "default": 300,
-   "type": "int",
-   "doc": "Default live probe interval. Registry every_s overrides it. Writer events wake signing only; no cold per-pass runner.",
-   "min": 1,
-   "max": 1073741824
-  },
-  "incidents.signing_wake_min_s": {
-   "default": 60,
-   "type": "int",
-   "doc": "Least seconds between a chat-signing reading and the next one a chat write makes due. Each signing probe stats every room and DM lane, so a write per probe would cost writes times lanes; 0 probes on every write. The scheduled incidents.every_s reading still runs.",
-   "min": 0,
-   "max": 86400
-  },
-  "incidents.scheduler_floor_s": {
-   "default": 1,
-   "type": "int",
-   "doc": "Minimum resident retry delay after a refused pass; bounds failures without a busy loop.",
-   "min": 1,
-   "max": 1073741824
-  },
-  "incidents.document_max_bytes": {
-   "default": 1048576,
-   "type": "int",
-   "doc": "Maximum registry, overlay, declared-dark or HTTP document bytes, or combined argv probe stdout and stderr bytes, the incident owner accepts.",
-   "min": 1,
-   "max": 1073741824
-  },
-  "incidents.episode_max_bytes": {
-   "default": 65536,
-   "type": "int",
-   "doc": "Maximum small episode document bytes. Cursor and probe memo are never serialized; over-budget state refuses effects.",
-   "min": 1,
-   "max": 1073741824
-  },
-  "incidents.episode_file": {
-   "default": "incident-episodes.json",
-   "type": "text",
-   "doc": "Basename in the resident state directory of small durable episodes. Separate from the legacy incident-watch memo; no migration or legacy rewrite."
-  },
-  "incidents.status_file": {
-   "default": "incident-status.json",
-   "type": "text",
-   "doc": "Basename, under the fleet global dir, of the resident's published status: each incident's status and detail with the instant of the pass that wrote it (fleetd/incidents.py `_publish`). A reader outside the resident (the door's `fleet tuning` timer, fleetd/tuning.py) reads the watch's own verdict here without a socket or a second probe; a file older than the reader's own bound reads UNKNOWN, never quiet. Written by atomic replace on every pass."
-  },
-  "incidents.cursor_bytes": {
-   "default": 1048576,
-   "type": "int",
-   "doc": "Maximum bytes consumed from each signing lane per resident pass. Backlog is UNKNOWN until caught up, never a premature heal.",
-   "min": 1,
-   "max": 1073741824
-  },
-  "incidents.cursor_proof_bytes": {
-   "default": 256,
-   "type": "int",
-   "doc": "Bytes before a signing cursor that prove its suffix unchanged, following the append-only chat writer contract.",
-   "min": 1,
-   "max": 1073741824
-  },
-  "incidents.file_tail_bytes": {
-   "default": 4096,
-   "type": "int",
-   "doc": "Maximum file_fresh tail bytes, cached until the input stat changes. Age is recomputed without rereading payload.",
-   "min": 1,
-   "max": 1073741824
-  },
-  "incidents.timer_probe_argv": {
-   "default": [
-    "{python}",
-    "-I",
-    "{front}/fleetd/timerprobe.py"
-   ],
-   "doc": "The old incident watch's timer-failed row, served from this tree: the argv `fleetd/timerprobe.py overlay-row` prints as that row's `kind: argv` probe for the watch's local overlay (<fleet global>/incidents.json). {python} is the interpreter that prints it, {front} the production pointer of the estate that release is in, so the row follows each deploy; {release} (that release's real path) still renders, but a deploy strands such a row and the release census fails it. The probe reads the pause registry as well as declared darkness, so a paused timer is PLANNED, never RED.",
-   "type": "words"
-  },
-  "incidents.dark_file": {
-   "default": "declared-dark.json",
-   "doc": "File name, under the fleet global dir, of the declared-dark records (fleet/declared_dark.py): a planned freeze or drydock names its units and an until-time, and readers show PLANNED instead of UNKNOWN or RED and page nothing for them.",
-   "type": "text"
-  },
-  "incidents.dark_max_s": {
-   "default": 172800,
-   "doc": "Longest darkness one `fleet incidents dark` record may declare (gen 1's fleet/declared_dark.py; read here by fleetd/incidents.py dark). Darkness always carries an until-time so a forgotten freeze ends by itself and the watch pages again.",
-   "max": 1209600,
-   "min": 3600,
-   "type": "int"
-  },
-  "incidents.overlay_file": {
-   "default": "incidents.json",
-   "doc": "File name, under the fleet global dir, of the old incident watch's local overlay (fleet/incidentwatch.py on the old tree): {\"incidents\": {id: entry}} adds or replaces a shipped entry by id, and null removes one. The door's GC (the release door) and the release census (scripts/release_census.py) read each row's probe from it, so a release a row names is kept.",
-   "type": "text"
-  },
-  "incidents.flip_window_s": {
-   "type": "int",
-   "default": 600,
-   "min": 0,
-   "max": 86400,
-   "doc": "Seconds after a release flip (the kernel's `release.flipped`) in which an incident that opens RED holds its remedy and page: the kernel holds obligation back-up/<incident>@<commit> to the window's end and hands it back to the watch, which remedies and pages, only if it still reads RED then (fleetd/bones/flips.py). Every flip restarts fleetd-front, and both mints paged web-chat-down and console-front-port for a front back seconds later. 0 holds nothing."
-  },
-  "incidents.flip_reprobe_s": {
-   "type": "int",
-   "default": 30,
-   "min": 1,
-   "max": 3600,
-   "doc": "Seconds between re-probes of an incident held inside a release flip's window (incidents.flip_window_s), so its GREEN discharges the kernel's obligation soon after the front is back."
-  },
-  "incidents.flip_unread_max_s": {
-   "type": "int",
-   "default": 180,
-   "min": 0,
-   "max": 3600,
-   "doc": "Seconds after an incident opens RED that it holds its remedy and page while fleetd's kernel has not yet folded the release door's journal (fleetd/bones/flips.py), re-probing each incidents.flip_reprobe_s: a fresh resident's first kernel pass folds days of history, so it may read the flip only after its first probe. A kernel that never reads the journal holds no page past it."
-  },
-  "incidents.self_probe_grace_s": {
-   "type": "int",
-   "default": 120,
-   "min": 0,
-   "max": 3600,
-   "doc": "Seconds past the incident watch's first pass in which an incident probing this resident's own console (its probe names {console_port}: web-chat-down, console-tailnet-down, the overlay's console-front-port) holds, reading UNKNOWN and re-probed each incidents.scheduler_floor_s, while the console listener is not up yet (fleetd/incidents.py `_self_probe_held`). A fresh fleetd-front's first pass otherwise reads its own console unreachable while it starts, with or without a release flip; a console that never listens reads RED and pages after it. 0 holds nothing."
-  },
-  "incidents.red_reprobe_s": {
-   "type": "int",
-   "default": 30,
-   "min": 0,
-   "max": 3600,
-   "doc": "Seconds to the next probe of an incident that reads RED: a quarter of its episode's age, at least this and at most its usual cadence (incidents.every_s or its every_s), so a RED row reads GREEN soon after its cause clears and a standing RED settles back to the usual cadence (fleetd/incidents.py `_every`). 0: a RED row keeps the usual cadence."
-  },
-  "incidents.quota_underburn_lead_s": {
-   "type": "int",
-   "default": 21600,
-   "min": 0,
-   "max": 604800,
-   "doc": "How long before a pool's reset the underburn projection is asked: a prepaid quota whose reset falls inside this window is projected at its reset and, under incidents.quota_underburn_pct used, reads RED (fleetd/incidentprobes.py `quota_underburn`, read by the shipped `quota-underburn` incident). The same key gen 1's quota-underburn incident read; it is the lead window, never a remedy."
-  },
-  "incidents.quota_underburn_pct": {
-   "type": "number",
-   "default": 90,
-   "min": 0,
-   "max": 100,
-   "doc": "The projected percent of a pool's window used by its reset under which it reads UNDERBURN inside incidents.quota_underburn_lead_s: used_at_reset = (100 - room_pct) + burn_pct_h x hours to the reset, from the batch's ONE capacity pace reader (fleetd/capacity.py `headroom`). A pool whose room or slope did not read is UNKNOWN, never a clean GREEN (fleetd/incidentprobes.py `quota_underburn`). The same key gen 1's quota-underburn incident read."
-  },
-  "tmp_quota.argv": {
-   "type": "words",
-   "default": [
-    "{release}/bin/fleetd",
-    "tick",
-    "tmp_quota",
-    "run"
-   ],
-   "doc": "The tmp-quota pass's command line, the ExecStart the door renders into fleet-tmp-quota.service from routes.json's timers row: the fleet client's `tmp-quota run`, a cli.run verb the front answers (fleetd/tmpquota.py on a Python front, rust/crates/fleetd-bin/src/cli_tmp_quota.rs natively on a Rust-alone one, so the timer starts no Python there). It reads blocks, inodes, the uid's own quota and a write on each tmp_quota.paths path, moves stale scratch to the trash when one is RED, and pages once per episode."
-  },
-  "tmp_quota.every": {
-   "type": "text",
-   "default": "10min",
-   "doc": "How often the tmp-quota pass runs (systemd OnUnitActiveSec). a live copy filled the hub's /tmp quota in about 6 minutes, so a shorter cadence sees a writer sooner; each pass is a statvfs, a quota read and a 4 KiB write per path."
-  },
-  "tmp_quota.timeout_s": {
-   "type": "int",
-   "default": 300,
-   "min": 30,
-   "max": 3600,
-   "doc": "Seconds one tmp-quota pass may run before systemd ends it (TimeoutStartSec): the reads take milliseconds, the remedy's walks and cross-filesystem moves the rest."
-  },
-  "tmp_quota.read_timeout_s": {
-   "type": "number",
-   "default": 10,
-   "min": 0.1,
-   "max": 300,
-   "doc": "Seconds one df or quota read of a watched path may take before its group is killed and the path reads as an error: a hung mount (NFS, FUSE) must not hold the whole pass until tmp_quota.timeout_s."
-  },
-  "tmp_quota.paths": {
-   "type": "words",
-   "default": [
-    "/tmp",
-    "/var/tmp",
-    "/dev/shm"
-   ],
-   "doc": "The scratch paths fleetd/tmpquota.py reads each pass: the filesystem's blocks and inodes (df, df -i), this uid's own block quota where the mount has one (the hub's /tmp and /dev/shm are tmpfs with usrquota), and a small write."
-  },
-  "tmp_quota.max_pct": {
-   "type": "int",
-   "default": 85,
-   "min": 1,
-   "max": 100,
-   "doc": "Percent of a watched path's blocks, or of this uid's own block quota on it, past which fleetd/tmpquota.py reads RED. The quota counts as much as the filesystem: uid 1000 hit EDQUOT on /tmp while df read 74%, its limit being 80% of the tmpfs. Gen 1's bars were 70 and 75 and read RED with nothing to collect (docs/incidents.md); 85 leaves about 2.9 GiB of the hub's 19.2 GiB /tmp quota."
-  },
-  "tmp_quota.max_inode_pct": {
-   "type": "int",
-   "default": 85,
-   "min": 1,
-   "max": 100,
-   "doc": "Percent of a watched path's inodes used past which fleetd/tmpquota.py reads RED: orphaned worktrees under /tmp ran a filesystem out of inodes with blocks to spare."
-  },
-  "tmp_quota.write_probe_bytes": {
-   "type": "int",
-   "default": 4096,
-   "min": 1,
-   "max": 16777216,
-   "doc": "Bytes fleetd/tmpquota.py writes and removes under each watched path every pass. A refused write is RED at any reading: the quota reading lags EDQUOT, and an inode quota or another uid's fill fails the same way."
-  },
-  "tmp_quota.remedy_paths": {
-   "type": "words",
-   "default": [
-    "/tmp"
-   ],
-   "empty_ok": true,
-   "doc": "The RED paths fleetd/tmpquota.py's remedy may move stale entries out of. /tmp only by default: /var/tmp shares a filesystem with the trash, so a move frees nothing there, and /dev/shm carries the fleet's chat bus. Empty: the remedy moves nothing and the pass pages after tmp_quota.page_after_remedies."
-  },
-  "tmp_quota.stale_s": {
-   "type": "int",
-   "default": 259200,
-   "min": 3600,
-   "max": 31536000,
-   "doc": "Seconds since the newest mtime or ctime anywhere inside a top-level entry before fleetd/tmpquota.py's remedy may move it to the trash: 72 h, past the 48 h of the integrator hand collection. ctime counts because a copy that keeps mtimes (cp -a) still stamps it."
-  },
-  "tmp_quota.trash_dir": {"type": "text", "default": "", "empty_ok": true, "doc": "Where fleetd/tmpquota.py's remedy moves stale entries, one dated folder per pass; empty is ~/.trash/tmp-quota. It must sit on another filesystem than the tmpfs it frees: a move inside one tmpfs frees nothing.", "not_a_switch": "empty is ~/.trash/tmp-quota"},
-  "tmp_quota.keep_prefixes": {
-   "type": "words",
-   "default": [
-    "claude-",
-    "tmux-",
-    "ssh-",
-    "systemd-private",
-    ".X",
-    ".ICE",
-    ".font",
-    "pulse-",
-    "fab-jobs-",
-    "orca",
-    "snap-private",
-    ".mount_",
-    ".tmp-quota-probe-"
-   ],
-   "empty_ok": true,
-   "doc": "Top-level name prefixes fleetd/tmpquota.py's remedy never moves however old: agent scratch, session sockets, X and ICE state, fab job roots, mounted app images and its own write probe (gen 1's incidents.tmp_skip_prefixes, plus .mount_ and the probe)."
-  },
-  "tmp_quota.walk_max_entries": {
-   "type": "int",
-   "default": 20000,
-   "min": 1,
-   "max": 10000000,
-   "doc": "How many inodes fleetd/tmpquota.py's remedy walks inside one top-level entry before it keeps that entry unread: a bound so a pass never hangs, which gen 1's tmp probes did on 11-07."
-  },
-  "tmp_quota.remedy_max_bytes": {
-   "type": "int",
-   "default": 8589934592,
-   "min": 0,
-   "max": 1099511627776,
-   "doc": "Bytes fleetd/tmpquota.py's remedy moves in one pass at most (8 GiB): a cross-filesystem move is a copy onto the trash's disk, so one pass never writes more than this there."
-  },
-  "tmp_quota.page_after_remedies": {
-   "type": "int",
-   "default": 2,
-   "min": 0,
-   "max": 100,
-   "doc": "How many remedied tmp-quota passes may still read RED before fleetd/tmpquota.py pushes the owner, once per episode: a remedy that held needs no page."
-  },
-  "incidents.vitals.state_file": {"type": "text", "default": "incident-vitals.json", "doc": "state file."},
-  "incidents.vitals.state_max_bytes": {"type": "int", "default": 8388608, "min": 1024, "max": 67108864, "doc": "state max bytes."},
-  "incidents.vitals.units": {"type": "words", "default": [], "empty_ok": true, "doc": "Extra units to measure alongside the shipped resident route catalog.", "not_a_switch": "An empty list adds no extra units; shipped route residents are always measured."},
-  "incidents.vitals.units_max": {"type": "int", "default": 64, "min": 1, "max": 4096, "doc": "units max."},
-  "incidents.vitals.slices": {"type": "words", "default": ["fleet.slice", "agents.slice"], "doc": "slices."},
-  "incidents.vitals.sample_s": {"type": "int", "default": 300, "min": 1, "max": 3600, "doc": "sample s."},
-  "incidents.vitals.baseline_window_s": {"type": "int", "default": 604800, "min": 60, "max": 2592000, "doc": "baseline window s."},
-  "incidents.vitals.baseline_min_samples": {"type": "int", "default": 3, "min": 1, "max": 100000, "doc": "baseline min samples."},
-  "incidents.vitals.baseline_min_span_s": {"type": "int", "default": 86400, "min": 0, "max": 2592000, "doc": "baseline min span s."},
-  "incidents.vitals.samples_max": {"type": "int", "default": 2048, "min": 1, "max": 100000, "doc": "samples max."},
-  "incidents.vitals.anon_multiple": {"type": "number", "default": 2.0, "min": 1.0, "max": 1000.0, "doc": "anon multiple."},
-  "incidents.vitals.hook_multiple": {"type": "number", "default": 2.0, "min": 1.0, "max": 1000.0, "doc": "hook multiple."},
-  "incidents.vitals.hook_window_s": {"type": "int", "default": 900, "min": 1, "max": 3600, "doc": "Seconds of the front's own hook calls (its in-memory ring) one resident-vitals hook p99 reading covers., MEASURED: at the front's ~29 calls a minute a 300 s window held ~145 calls, so its p99 was the second-slowest call, and one 611 ms UserPromptSubmit read as a 2x drift over a 289 ms baseline while the hour's p99 was the day's lowest. 900 s holds ~400 calls, inside the 512-call ring."},
-  "incidents.vitals.hook_min_calls": {"type": "int", "default": 300, "min": 1, "max": 100000, "doc": "The fewest calls a hook p99 reading needs, else it is UNKNOWN: at 300 the p99 is the fourth-slowest call, so one or two slow calls are not a drift (two calls of 640-730 ms in a 5-minute window of ~145 opened a RED on a quiet front)."},
-  "incidents.vitals.oom_keep_s": {"type": "int", "default": 86400, "min": 1, "max": 604800, "doc": "oom keep s."},
-  "incidents.vitals.oom_pair_s": {"type": "int", "default": 5, "min": 1, "max": 300, "doc": "oom pair s."},
-  "incidents.vitals.journal_rows_max": {"type": "int", "default": 1024, "min": 1, "max": 100000, "doc": "journal rows max."},
-  "incidents.vitals.journal_overlap_s": {"type": "int", "default": 5, "min": 1, "max": 3600, "doc": "journal overlap s."},
-  "incidents.vitals.field_bytes": {"type": "int", "default": 65536, "min": 1024, "max": 1048576, "doc": "field bytes."},
-  "incidents.vitals.events_max": {"type": "int", "default": 256, "min": 1, "max": 100000, "doc": "events max."},
-  "incidents.changes_window_s": {"type": "int", "default": 86400, "min": 1, "doc": "Window (s).", "max": 604800},
-  "incidents.changes_max_rows": {"type": "int", "default": 40, "min": 1, "doc": "Row cap.", "max": 4096},
-  "incidents.changes_git_timeout_s": {"type": "int", "default": 5, "min": 1, "doc": "Timeout (s).", "max": 300},
-  "incidents.dead_lead_failed_deliveries": {"type": "int", "default": 3, "min": 1, "max": 100, "doc": "Consecutive prompt deliveries whose turn ended in an API-error record or no reply before a lead seat reads dead (fleetd/incidentprobes.py dead_lead arm a). 3 is the episode: three refused deliveries were already a dead seat."},
-  "incidents.dead_lead_context_pct": {"type": "number", "default": 85, "min": 1, "max": 100, "doc": "Context percent over which a lead seat's newest usage reading counts toward the dead-lead page (fleetd/incidentprobes.py dead_lead arm c, the Autocompact.read pct). A reading that cannot be taken is UNKNOWN, never a pass."}
- }
+  "keys": {
+    "incidents.clear_after_s": {
+      "type": "int",
+      "default": 1800,
+      "min": 0,
+      "max": 86400,
+      "doc": "Seconds an incident must read GREEN continuously before its RED episode closes (fleet/incidentwatch.py). A RED inside the window continues the same episode, so a flapping probe (the web chat SIGNED/DEGRADED flips) pages once, not once per flip."
+    },
+    "incidents.remedy_tries": {
+      "type": "int",
+      "default": 3,
+      "min": 0,
+      "max": 50,
+      "doc": "Remedy attempts per item in one RED episode before the incident watch stops applying it and leaves the page standing (fleet/incidentwatch.py). 0 never applies a remedy: every RED pages."
+    },
+    "incidents.remedy_retry_s": {
+      "type": "int",
+      "default": 1800,
+      "min": 0,
+      "max": 86400,
+      "doc": "Seconds before the incident watch applies the same remedy to the same item again while its incident stays RED (fleet/incidentwatch.py; the interim watch's 30-minute seat-resume window)."
+    },
+    "incidents.runner_drift_recheck_s": {
+      "type": "int",
+      "default": 3600,
+      "min": 0,
+      "max": 86400,
+      "doc": "Seconds the runner-drift probe reuses its last full `deploy-runner.sh --check` while the ref's commit, the live runner home, the deploy script and the row's links are unchanged by stat. The full check was 32.6 s and 11.6 CPU-s on the hub every 300 s pass; past this age it runs again, since other nodes' copies change where no local stat sees them. 0 runs the full check every pass."
+    },
+    "incidents.remedy_timeout_s": {
+      "type": "int",
+      "default": 300,
+      "min": 1,
+      "max": 3600,
+      "doc": "Seconds one remedy step may run before it is killed and counted as a failed remedy (fleet/incidentwatch.py; `fleet seat resume` measured up to about 4 minutes)."
+    },
+    "incidents.reprobe_s": {
+      "type": "int",
+      "default": 20,
+      "min": 0,
+      "max": 900,
+      "doc": "Seconds the incident watch waits after applying a known remedy before it probes the LIVE system again (fleet/incidentwatch.py). Only a passing re-probe is healed; an entry's own reprobe_after_s outranks this."
+    },
+    "incidents.lead_seat": {
+      "type": "text",
+      "default": "",
+      "empty_ok": true,
+      "doc": "Optional incident lead override; an entry's explicit `lead` outranks it. Empty (the shipped default) lets page=lead resolve the entry's explicit `project` through the canonical authored team. No unique lead falls back once to that project's existing home room; missing/unreadable project or home visibly refuses, never guesses or widens to an owner push. page=owner retains its owner push and uses a lead DM only when an override is configured.",
+      "not_a_switch": "empty resolves the entry's project lead"
+    },
+    "incidents.signing_exempt": {
+      "type": "words",
+      "empty_ok": true,
+      "default": [
+        "journal",
+        "tuning"
+      ],
+      "doc": "Chat senders whose UNSIGNED rows are never the chat-signing-gap incident's findings (fleet/incidentwatch.py probe_chat_signing): the writers that never sign, named so a writer that holds a key yet must not page needs no code change. Most never-sign writers need no entry here — chatsig.finding only reaches senders the key source holds a key for, machine senders post unsigned by class (fleet/machine_senders.py STATUS), and the anonymous label is no keyed seat. journal and tuning are the rows the unsigned census measured beside every keyed seat's signed ones. A BAD-SIG row from a listed sender stays a finding: the exclusion covers unsigned posting, never a failed signature.",
+      "authority": {
+        "steers_nothing": "which unsigned rows the incident observer reports; changes no signature verification, sender identity, posting permission or capability, and a failed signature remains a finding"
+      }
+    },
+    "incidents.probe_timeout_s": {
+      "type": "int",
+      "default": 10,
+      "min": 1,
+      "max": 300,
+      "doc": "Seconds one incident probe's HTTP read or systemctl call may take before the probe reads RED with the timeout named (fleet/incidentwatch.py)."
+    },
+    "incidents.enabled": {
+      "default": true,
+      "node": false,
+      "type": "bool",
+      "doc": "Start the resident incident watch (timer:pass:incidents) at fleetd composition. False probes nothing and leaves status unmounted."
+    },
+    "incidents.effects_enabled": {
+      "default": true,
+      "node": false,
+      "type": "bool",
+      "doc": "Permit the enabled incident watch to apply bounded remedies and page through native transports. False switches all repairs to report-only mode while probes and status publication continue."
+    },
+    "incidents.every_s": {
+      "default": 300,
+      "type": "int",
+      "doc": "Default live probe interval. Registry every_s overrides it. Writer events wake signing only; no cold per-pass runner.",
+      "min": 1,
+      "max": 1073741824
+    },
+    "incidents.signing_wake_min_s": {
+      "default": 60,
+      "type": "int",
+      "doc": "Least seconds between a chat-signing reading and the next one a chat write makes due. Each signing probe stats every room and DM lane, so a write per probe would cost writes times lanes; 0 probes on every write. The scheduled incidents.every_s reading still runs.",
+      "min": 0,
+      "max": 86400
+    },
+    "incidents.scheduler_floor_s": {
+      "default": 1,
+      "type": "int",
+      "doc": "Minimum resident retry delay after a refused pass; bounds failures without a busy loop.",
+      "min": 1,
+      "max": 1073741824
+    },
+    "incidents.document_max_bytes": {
+      "default": 1048576,
+      "type": "int",
+      "doc": "Maximum registry, overlay, declared-dark or HTTP document bytes, or combined argv probe stdout and stderr bytes, the incident owner accepts.",
+      "min": 1,
+      "max": 1073741824
+    },
+    "incidents.episode_max_bytes": {
+      "default": 65536,
+      "type": "int",
+      "doc": "Maximum small episode document bytes. Cursor and probe memo are never serialized; over-budget state refuses effects.",
+      "min": 1,
+      "max": 1073741824
+    },
+    "incidents.episode_file": {
+      "default": "incident-episodes.json",
+      "type": "text",
+      "doc": "Basename in the resident state directory of small durable episodes. Separate from the legacy incident-watch memo; no migration or legacy rewrite."
+    },
+    "incidents.status_file": {
+      "default": "incident-status.json",
+      "type": "text",
+      "doc": "Basename, under the fleet global dir, of the resident's published status: each incident's status and detail with the instant of the pass that wrote it. A reader outside the resident reads the watch's own verdict here without a socket or a second probe; a file older than the reader's own bound reads UNKNOWN, never quiet. Written by atomic replace on every pass."
+    },
+    "incidents.cursor_bytes": {
+      "default": 1048576,
+      "type": "int",
+      "doc": "Maximum bytes consumed from each signing lane per resident pass. Backlog is UNKNOWN until caught up, never a premature heal.",
+      "min": 1,
+      "max": 1073741824
+    },
+    "incidents.cursor_proof_bytes": {
+      "default": 256,
+      "type": "int",
+      "doc": "Bytes before a signing cursor that prove its suffix unchanged, following the append-only chat writer contract.",
+      "min": 1,
+      "max": 1073741824
+    },
+    "incidents.file_tail_bytes": {
+      "default": 4096,
+      "type": "int",
+      "doc": "Maximum file_fresh tail bytes, cached until the input stat changes. Age is recomputed without rereading payload.",
+      "min": 1,
+      "max": 1073741824
+    },
+    "incidents.timer_probe_argv": {
+      "default": [
+        "{python}",
+        "-I",
+        "{front}/fleetd/timerprobe.py"
+      ],
+      "doc": "The old incident watch's timer-failed row, served from this tree: the argv the runtime module overlay-row` prints as that row's `kind: argv` probe for the watch's local overlay (<fleet global>/incidents.json). {python} is the interpreter that prints it, {front} the production pointer of the estate that release is in, so the row follows each deploy; {release} (that release's real path) still renders, but a deploy strands such a row and the release census fails it. The probe reads the pause registry as well as declared darkness, so a paused timer is PLANNED, never RED.",
+      "type": "words"
+    },
+    "incidents.dark_file": {
+      "default": "declared-dark.json",
+      "doc": "File name, under the fleet global dir, of the declared-dark records (fleet/declared_dark.py): a planned freeze or drydock names its units and an until-time, and readers show PLANNED instead of UNKNOWN or RED and page nothing for them.",
+      "type": "text"
+    },
+    "incidents.dark_max_s": {
+      "default": 172800,
+      "doc": "Longest darkness one `fleet incidents dark` record may declare. Darkness always carries an until-time so a forgotten freeze ends by itself and the watch pages again.",
+      "max": 1209600,
+      "min": 3600,
+      "type": "int"
+    },
+    "incidents.overlay_file": {
+      "default": "incidents.json",
+      "doc": "File name, under the fleet global dir, of the old incident watch's local overlay (fleet/incidentwatch.py on the old tree): {\"incidents\": {id: entry}} adds or replaces a shipped entry by id, and null removes one. The door's GC (the release door) and the release census (scripts/release_census.py) read each row's probe from it, so a release a row names is kept.",
+      "type": "text"
+    },
+    "incidents.flip_window_s": {
+      "type": "int",
+      "default": 600,
+      "min": 0,
+      "max": 86400,
+      "doc": "Seconds after a release flip (the kernel's `release.flipped`) in which an incident that opens RED holds its remedy and page: the kernel holds obligation back-up/<incident>@<commit> to the window's end and hands it back to the watch, which remedies and pages, only if it still reads RED then. Every flip restarts fleetd-front, and both mints paged web-chat-down and console-front-port for a front back seconds later. 0 holds nothing."
+    },
+    "incidents.flip_reprobe_s": {
+      "type": "int",
+      "default": 30,
+      "min": 1,
+      "max": 3600,
+      "doc": "Seconds between re-probes of an incident held inside a release flip's window (incidents.flip_window_s), so its GREEN discharges the kernel's obligation soon after the front is back."
+    },
+    "incidents.flip_unread_max_s": {
+      "type": "int",
+      "default": 180,
+      "min": 0,
+      "max": 3600,
+      "doc": "Seconds after an incident opens RED that it holds its remedy and page while fleetd's kernel has not yet folded the release door's journal, re-probing each incidents.flip_reprobe_s: a fresh resident's first kernel pass folds days of history, so it may read the flip only after its first probe. A kernel that never reads the journal holds no page past it."
+    },
+    "incidents.self_probe_grace_s": {
+      "type": "int",
+      "default": 120,
+      "min": 0,
+      "max": 3600,
+      "doc": "Seconds past the incident watch's first pass in which an incident probing this resident's own console (its probe names {console_port}: web-chat-down, console-tailnet-down, the overlay's console-front-port) holds, reading UNKNOWN and re-probed each incidents.scheduler_floor_s, while the console listener is not up yet. A fresh fleetd-front's first pass otherwise reads its own console unreachable while it starts, with or without a release flip; a console that never listens reads RED and pages after it. 0 holds nothing."
+    },
+    "incidents.red_reprobe_s": {
+      "type": "int",
+      "default": 30,
+      "min": 0,
+      "max": 3600,
+      "doc": "Seconds to the next probe of an incident that reads RED: a quarter of its episode's age, at least this and at most its usual cadence (incidents.every_s or its every_s), so a RED row reads GREEN soon after its cause clears and a standing RED settles back to the usual cadence. 0: a RED row keeps the usual cadence."
+    },
+    "incidents.quota_underburn_lead_s": {
+      "type": "int",
+      "default": 21600,
+      "min": 0,
+      "max": 604800,
+      "doc": "How long before a pool's reset the underburn projection is asked: a prepaid quota whose reset falls inside this window is projected at its reset and, under incidents.quota_underburn_pct used, reads RED."
+    },
+    "incidents.quota_underburn_pct": {
+      "type": "number",
+      "default": 90,
+      "min": 0,
+      "max": 100,
+      "doc": "The projected percent of a pool's window used by its reset under which it reads UNDERBURN inside incidents.quota_underburn_lead_s: used_at_reset = (100 - room_pct) + burn_pct_h x hours to the reset, from the batch's ONE capacity pace reader. A pool whose room or slope did not read is UNKNOWN, never a clean GREEN."
+    },
+    "incidents.board_unowned_red_after_s": {
+      "type": "int",
+      "default": 7200,
+      "min": 0,
+      "max": 604800,
+      "doc": "0 pages on the first pass that observes the finding."
+    },
+    "incidents.board_owners": {
+      "type": "words",
+      "default": [],
+      "empty_ok": true,
+      "keyed": true,
+      "not_a_switch": "owner table assigning current board lines (gates, readings, tips, sections) to live seats; empty leaves lines unowned",
+      "authority": {
+        "steers_nothing": ""
+      },
+      "doc": "Written by the lead via `fleet settings set incidents.board_owners 'gate:2=seat-a,gate:2:due-jobs-with-no-run=seat-b,gate:4=seat-c'`. Keys match exact finding IDs, gates (`gate:N` or `N`), gate readings (`gate:N:<slug>` or `gate:N:reading:<label>`), gate tips (`gate:N:tip:<sha>`), sections (`section:<name>` or `<name>`), or `instrument` (optional leading `@` on seat names is trimmed)."
+    },
+    "tmp_quota.argv": {
+      "type": "words",
+      "default": [
+        "{release}/bin/fleetd",
+        "tick",
+        "tmp_quota",
+        "run"
+      ],
+      "doc": "The tmp-quota pass's command line, the ExecStart the door renders into fleet-tmp-quota.service from routes.json's timers row: the fleet client's `tmp-quota run`, a cli.run verb the front answers. It reads blocks, inodes, the uid's own quota and a write on each tmp_quota.paths path, moves stale scratch to the trash when one is RED, and pages once per episode."
+    },
+    "tmp_quota.every": {
+      "type": "text",
+      "default": "10min",
+      "doc": "How often the tmp-quota pass runs (systemd OnUnitActiveSec). a live copy filled the hub's /tmp quota in about 6 minutes, so a shorter cadence sees a writer sooner; each pass is a statvfs, a quota read and a 4 KiB write per path."
+    },
+    "tmp_quota.timeout_s": {
+      "type": "int",
+      "default": 300,
+      "min": 30,
+      "max": 3600,
+      "doc": "Seconds one tmp-quota pass may run before systemd ends it (TimeoutStartSec): the reads take milliseconds, the remedy's walks and cross-filesystem moves the rest."
+    },
+    "tmp_quota.read_timeout_s": {
+      "type": "number",
+      "default": 10,
+      "min": 0.1,
+      "max": 300,
+      "doc": "Seconds one df or quota read of a watched path may take before its group is killed and the path reads as an error: a hung mount (NFS, FUSE) must not hold the whole pass until tmp_quota.timeout_s."
+    },
+    "tmp_quota.paths": {
+      "type": "words",
+      "default": [
+        "/tmp",
+        "/var/tmp",
+        "/dev/shm"
+      ],
+      "doc": "The scratch paths the runtime module reads each pass: the filesystem's blocks and inodes (df, df -i), this uid's own block quota where the mount has one (the hub's /tmp and /dev/shm are tmpfs with usrquota), and a small write."
+    },
+    "tmp_quota.max_pct": {
+      "type": "int",
+      "default": 85,
+      "min": 1,
+      "max": 100,
+      "doc": "Percent of a watched path's blocks, or of this uid's own block quota on it, past which the runtime module reads RED. The quota counts as much as the filesystem: uid 1000 hit EDQUOT on /tmp while df read 74%, its limit being 80% of the tmpfs."
+    },
+    "tmp_quota.max_inode_pct": {
+      "type": "int",
+      "default": 85,
+      "min": 1,
+      "max": 100,
+      "doc": "Percent of a watched path's inodes used past which the runtime module reads RED: orphaned worktrees under /tmp ran a filesystem out of inodes with blocks to spare."
+    },
+    "tmp_quota.write_probe_bytes": {
+      "type": "int",
+      "default": 4096,
+      "min": 1,
+      "max": 16777216,
+      "doc": "Bytes the runtime module writes and removes under each watched path every pass. A refused write is RED at any reading: the quota reading lags EDQUOT, and an inode quota or another uid's fill fails the same way."
+    },
+    "tmp_quota.remedy_paths": {
+      "type": "words",
+      "default": [
+        "/tmp"
+      ],
+      "empty_ok": true,
+      "doc": "The RED paths the runtime module remedy may move stale entries out of. /tmp only by default: /var/tmp shares a filesystem with the trash, so a move frees nothing there, and /dev/shm carries the fleet's chat bus. Empty: the remedy moves nothing and the pass pages after tmp_quota.page_after_remedies."
+    },
+    "tmp_quota.stale_s": {
+      "type": "int",
+      "default": 259200,
+      "min": 3600,
+      "max": 31536000,
+      "doc": "Seconds since the newest mtime or ctime anywhere inside a top-level entry before the runtime module remedy may move it to the trash: 72 h, past the 48 h of the integrator hand collection. ctime counts because a copy that keeps mtimes (cp -a) still stamps it."
+    },
+    "tmp_quota.trash_dir": {
+      "type": "text",
+      "default": "",
+      "empty_ok": true,
+      "doc": "Where the runtime module remedy moves stale entries, one dated folder per pass; empty is ~/.trash/tmp-quota. It must sit on another filesystem than the tmpfs it frees: a move inside one tmpfs frees nothing.",
+      "not_a_switch": "empty is ~/.trash/tmp-quota"
+    },
+    "tmp_quota.keep_prefixes": {
+      "type": "words",
+      "default": [
+        "claude-",
+        "tmux-",
+        "ssh-",
+        "systemd-private",
+        ".X",
+        ".ICE",
+        ".font",
+        "pulse-",
+        "fab-jobs-",
+        "orca",
+        "snap-private",
+        ".mount_",
+        ".tmp-quota-probe-"
+      ],
+      "empty_ok": true,
+      "doc": "Top-level name prefixes the runtime module remedy never moves however old: agent scratch, session sockets, X and ICE state, fab job roots, mounted app images and its own write probe."
+    },
+    "tmp_quota.walk_max_entries": {
+      "type": "int",
+      "default": 20000,
+      "min": 1,
+      "max": 10000000,
+      "doc": ""
+    },
+    "tmp_quota.remedy_max_bytes": {
+      "type": "int",
+      "default": 8589934592,
+      "min": 0,
+      "max": 1099511627776,
+      "doc": "Bytes the runtime module remedy moves in one pass at most (8 GiB): a cross-filesystem move is a copy onto the trash's disk, so one pass never writes more than this there."
+    },
+    "tmp_quota.page_after_remedies": {
+      "type": "int",
+      "default": 2,
+      "min": 0,
+      "max": 100,
+      "doc": "How many remedied tmp-quota passes may still read RED before the runtime module pushes the owner, once per episode: a remedy that held needs no page."
+    },
+    "incidents.vitals.state_file": {
+      "type": "text",
+      "default": "incident-vitals.json",
+      "doc": "state file."
+    },
+    "incidents.vitals.state_max_bytes": {
+      "type": "int",
+      "default": 8388608,
+      "min": 1024,
+      "max": 67108864,
+      "doc": "state max bytes."
+    },
+    "incidents.vitals.units": {
+      "type": "words",
+      "default": [],
+      "empty_ok": true,
+      "doc": "Extra units to measure alongside the shipped resident route catalog.",
+      "not_a_switch": "An empty list adds no extra units; shipped route residents are always measured."
+    },
+    "incidents.vitals.units_max": {
+      "type": "int",
+      "default": 64,
+      "min": 1,
+      "max": 4096,
+      "doc": "units max."
+    },
+    "incidents.vitals.slices": {
+      "type": "words",
+      "default": [
+        "fleet.slice",
+        "agents.slice"
+      ],
+      "doc": "slices."
+    },
+    "incidents.vitals.sample_s": {
+      "type": "int",
+      "default": 300,
+      "min": 1,
+      "max": 3600,
+      "doc": "sample s."
+    },
+    "incidents.vitals.baseline_window_s": {
+      "type": "int",
+      "default": 604800,
+      "min": 60,
+      "max": 2592000,
+      "doc": "baseline window s."
+    },
+    "incidents.vitals.baseline_min_samples": {
+      "type": "int",
+      "default": 3,
+      "min": 1,
+      "max": 100000,
+      "doc": "baseline min samples."
+    },
+    "incidents.vitals.baseline_min_span_s": {
+      "type": "int",
+      "default": 86400,
+      "min": 0,
+      "max": 2592000,
+      "doc": "baseline min span s."
+    },
+    "incidents.vitals.samples_max": {
+      "type": "int",
+      "default": 2048,
+      "min": 1,
+      "max": 100000,
+      "doc": "samples max."
+    },
+    "incidents.vitals.anon_multiple": {
+      "type": "number",
+      "default": 2.0,
+      "min": 1.0,
+      "max": 1000.0,
+      "doc": "anon multiple."
+    },
+    "incidents.vitals.hook_multiple": {
+      "type": "number",
+      "default": 2.0,
+      "min": 1.0,
+      "max": 1000.0,
+      "doc": "hook multiple."
+    },
+    "incidents.vitals.hook_window_s": {
+      "type": "int",
+      "default": 900,
+      "min": 1,
+      "max": 3600,
+      "doc": "Seconds of the front's own hook calls (its in-memory ring) one resident-vitals hook p99 reading covers., MEASURED: at the front's ~29 calls a minute a 300 s window held ~145 calls, so its p99 was the second-slowest call, and one 611 ms UserPromptSubmit read as a 2x drift over a 289 ms baseline while the hour's p99 was the day's lowest. 900 s holds ~400 calls, inside the 512-call ring."
+    },
+    "incidents.vitals.hook_min_calls": {
+      "type": "int",
+      "default": 300,
+      "min": 1,
+      "max": 100000,
+      "doc": "The fewest calls a hook p99 reading needs, else it is UNKNOWN: at 300 the p99 is the fourth-slowest call, so one or two slow calls are not a drift (two calls of 640-730 ms in a 5-minute window of ~145 opened a RED on a quiet front)."
+    },
+    "incidents.vitals.oom_keep_s": {
+      "type": "int",
+      "default": 86400,
+      "min": 1,
+      "max": 604800,
+      "doc": "oom keep s."
+    },
+    "incidents.vitals.oom_pair_s": {
+      "type": "int",
+      "default": 5,
+      "min": 1,
+      "max": 300,
+      "doc": "oom pair s."
+    },
+    "incidents.vitals.journal_rows_max": {
+      "type": "int",
+      "default": 1024,
+      "min": 1,
+      "max": 100000,
+      "doc": "journal rows max."
+    },
+    "incidents.vitals.journal_overlap_s": {
+      "type": "int",
+      "default": 5,
+      "min": 1,
+      "max": 3600,
+      "doc": "journal overlap s."
+    },
+    "incidents.vitals.field_bytes": {
+      "type": "int",
+      "default": 65536,
+      "min": 1024,
+      "max": 1048576,
+      "doc": "field bytes."
+    },
+    "incidents.vitals.events_max": {
+      "type": "int",
+      "default": 256,
+      "min": 1,
+      "max": 100000,
+      "doc": "events max."
+    },
+    "incidents.changes_window_s": {
+      "type": "int",
+      "default": 86400,
+      "min": 1,
+      "doc": "Window (s).",
+      "max": 604800
+    },
+    "incidents.changes_max_rows": {
+      "type": "int",
+      "default": 40,
+      "min": 1,
+      "doc": "Row cap.",
+      "max": 4096
+    },
+    "incidents.changes_git_timeout_s": {
+      "type": "int",
+      "default": 5,
+      "min": 1,
+      "doc": "Timeout (s).",
+      "max": 300
+    },
+    "incidents.dead_lead_failed_deliveries": {
+      "type": "int",
+      "default": 3,
+      "min": 1,
+      "max": 100,
+      "doc": "Consecutive prompt deliveries whose turn ended in an API-error record or no reply before a lead seat reads dead. 3 is the episode: three refused deliveries were already a dead seat."
+    },
+    "incidents.dead_lead_context_pct": {
+      "type": "number",
+      "default": 85,
+      "min": 1,
+      "max": 100,
+      "doc": "Context percent over which a lead seat's newest usage reading counts toward the dead-lead page. A reading that cannot be taken is UNKNOWN, never a pass."
+    }
+  }
 }

@@ -72,7 +72,6 @@ func TestAnExecdHarnessNeverInheritsTheOwnersKey(t *testing.T) {
 	if len(got) != 2 || got[0] != "PATH=/bin" || got[1] != "HOME=/h" {
 		t.Fatalf("owner key carried into the child: %q", got)
 	}
-	// The source mark goes with the key it describes (task/12912): a child must never read 'owner'.
 	if got := withoutOwnerKey([]string{"FLEET_KEY_SOURCE=place", "FLEET_KEY_SOURCE=owner"}); len(got) != 1 || got[0] != "FLEET_KEY_SOURCE=place" {
 		t.Fatalf("the owner's source mark was not stripped alone: %q", got)
 	}

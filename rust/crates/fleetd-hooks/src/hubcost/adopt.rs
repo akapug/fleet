@@ -1,16 +1,9 @@
-//! The scope without a process: the resident's adopt thread (`hub_cost.scope_adopt`, gen3 `2d0a1f4b60` + `77190698ec`).
-//!
 //! A call's first line writes one ask line to `<state_root>/.state/hub-cost/.adopt` with shell builtins; this thread
 //! validates the ask (unit name + CRC32 nonce, allowed properties with no duplicates, integer wire bounds,
 //! `CollectMode == inactive-or-failed`, and `/proc/<pid>/cmdline` running `<traps>/scripts/<tool_use_id>.sh`) and asks
 //! the user systemd manager over a peer-to-peer D-Bus connection (`super::sdbus`) that it closes once the asks it read
 //! are answered. The manager sends every unit's change to each open connection and unloads no finished unit while one
 //! of them has not read its share, so a connection kept between asks stops the cleanup of every scope on the box.
-//!
-//! `HooksDuty` / `SnapshotClock` is the ONE starter (`14d5be5362e7`): `hubcost_trap` never starts an adopt thread or
-//! creates `.adopt`. On stop (`request_stop` / `Drop`) or when `hub_cost.scope_adopt` is false, the FIFO is unlinked
-//! (only if it is a FIFO) so no later call blocks writing to an unread pipe. Each thread makes its own FIFO and its
-//! stop unlinks only that one: a new front starts before the front it replaces stops.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
@@ -29,11 +22,11 @@ use super::sdbus::{DbusVal, Manager, ScopeProp, SdbusError};
 use super::setting;
 
 pub const ADOPT_FIFO: &str = ".adopt";
+pub const TICK_FIFO: &str = ".tick";
 pub const SCRIPTS_DIR: &str = "scripts";
 pub const ADOPT_LINE_MAX: usize = 4096;
 
 /// Allowed properties a call's first line may ask the adopt thread for, and each one's D-Bus signature.
-/// Includes gen5's `TasksMax` (`hub_cost.scope_tasks_max`) alongside gen3's call-scope properties.
 fn allowed_prop_sig(name: &str) -> Option<&'static str> {
     match name {
         "PIDs" => Some("au"),
@@ -101,8 +94,6 @@ pub struct AdoptAsk {
     pub props: Vec<ScopeProp>,
 }
 
-/// Validate one ask line `<tool_use_id> <unit> <n> <property> <signature> <value>...` against `folder` and `proc_root`
-/// (gen3 `hubcost._adopt_ask` with all `77190698ec` boundary checks).
 pub fn parse_adopt_ask(line: &str, folder: &Path, proc_root: &Path) -> Option<AdoptAsk> {
     let words: Vec<&str> = line.split_whitespace().collect();
     if words.len() < 3 || !is_safe_tool_use_id(words[0]) {
@@ -236,7 +227,21 @@ pub fn parse_adopt_ask(line: &str, folder: &Path, proc_root: &Path) -> Option<Ad
     })
 }
 
-/// Remove a stale adopt FIFO, ignoring missing paths and never unlinking a non-FIFO (gen3 `77190698ec` `_unlink_fifo`).
+/// Ensure a named FIFO exists at `path` with `mode` (idempotent when already a FIFO;
+/// never follows symlinks or overwrites a non-FIFO).
+pub fn ensure_fifo(path: &Path, mode: u32) -> Result<(), String> {
+    match create_fifo(path, mode) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+        Err(e) => return Err(format!("mkfifo {}: {e}", path.display())),
+    }
+    let meta = fs::symlink_metadata(path).map_err(|e| format!("lstat {}: {e}", path.display()))?;
+    if !meta.file_type().is_fifo() {
+        return Err(format!("{} is not a fifo", path.display()));
+    }
+    Ok(())
+}
+
 pub fn unlink_fifo(path: &Path) {
     let Ok(meta) = fs::symlink_metadata(path) else {
         return;
@@ -349,8 +354,6 @@ fn num(settings: &BTreeMap<String, Value>, key: &str, default: f64) -> f64 {
         .unwrap_or(default)
 }
 
-/// Start the resident's adopt thread for `state_root` when `hub_cost.scope_adopt` is on and `<state_root>/.state/hub-cost`
-/// already exists (`77190698ec` + `14d5be5362e7`). When `hub_cost.scope_adopt` is off, unlinks any stale `.adopt` FIFO.
 pub fn spawn_tracked(
     state_root: PathBuf,
     settings: BTreeMap<String, Value>,
@@ -358,6 +361,12 @@ pub fn spawn_tracked(
 ) -> Handle {
     let folder = state_root.join(".state/hub-cost");
     let fifo = folder.join(ADOPT_FIFO);
+    if folder.is_dir() {
+        let tick = folder.join(TICK_FIFO);
+        if tick.to_str().is_some_and(is_safe_path_str) {
+            let _ = ensure_fifo(&tick, 0o600);
+        }
+    }
     if !flag(&settings, "hub_cost.scope_adopt", true) {
         unlink_fifo(&fifo);
         return Handle::idle();
@@ -374,7 +383,8 @@ pub fn spawn_tracked(
     spawn_with_maker(folder, PathBuf::from("/proc"), factory, active).unwrap_or_else(|_| Handle::idle())
 }
 
-/// Spawn an adopt thread on `folder/.adopt` using a caller-supplied `ScopeMaker` factory and `proc_root`.
+/// Spawn an adopt thread on `folder/.adopt` (and ensure `folder/.tick`) using a caller-supplied `ScopeMaker` factory
+/// and `proc_root`.
 pub fn spawn_with_maker(
     folder: PathBuf,
     proc_root: PathBuf,
@@ -382,17 +392,11 @@ pub fn spawn_with_maker(
     active: Option<mpsc::Sender<()>>,
 ) -> Result<Handle, String> {
     fs::create_dir_all(&folder).map_err(|e| format!("{}: {e}", folder.display()))?;
+    let tick = folder.join(TICK_FIFO);
+    let _ = ensure_fifo(&tick, 0o600);
     let fifo = folder.join(ADOPT_FIFO);
     unlink_fifo(&fifo); // an earlier front's: it reads its own pipe until it stops, and calls from now on find ours
-    match create_fifo(&fifo, 0o600) {
-        Ok(()) => {}
-        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
-        Err(e) => return Err(format!("mkfifo {}: {e}", fifo.display())),
-    }
-    let meta = fs::symlink_metadata(&fifo).map_err(|e| format!("lstat {}: {e}", fifo.display()))?;
-    if !meta.file_type().is_fifo() {
-        return Err(format!("{} is not a fifo", fifo.display()));
-    }
+    ensure_fifo(&fifo, 0o600)?;
     let mut rdwr = open_fifo_rdwr(&fifo).map_err(|e| format!("open rdwr {}: {e}", fifo.display()))?;
     let wake = open_fifo_wronly_nonblock(&fifo).map_err(|e| format!("open wake {}: {e}", fifo.display()))?;
     let made = rdwr.metadata().map_err(|e| format!("stat {}: {e}", fifo.display()))?;
@@ -469,4 +473,148 @@ pub fn spawn_with_maker(
         stats,
         join: Mutex::new(Some(join)),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+    use std::sync::atomic::AtomicU64;
+
+    static SEQ: AtomicU64 = AtomicU64::new(1);
+
+    struct Scratch(PathBuf);
+    impl Scratch {
+        fn new(label: &str) -> Self {
+            let n = SEQ.fetch_add(1, Ordering::Relaxed);
+            let dir = std::env::temp_dir().join(format!("g5-adopt-tick-{label}-{}-{n}", std::process::id()));
+            let _ = fs::remove_dir_all(&dir);
+            fs::create_dir_all(&dir).unwrap();
+            Self(dir)
+        }
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    struct NoopMaker;
+    impl ScopeMaker for NoopMaker {
+        fn start_transient_unit(&self, _unit: &str, _props: &[ScopeProp]) -> Result<Option<String>, SdbusError> {
+            Ok(None)
+        }
+        fn close(&self) {}
+    }
+
+    fn noop_factory() -> Arc<dyn Fn() -> Arc<dyn ScopeMaker> + Send + Sync> {
+        Arc::new(|| Arc::new(NoopMaker))
+    }
+
+    /// Task 13676: a fresh folder gets BOTH `.adopt` and `.tick` mode-0600 FIFOs after `spawn_with_maker`.
+    #[test]
+    fn fresh_folder_has_both_adopt_and_tick_fifos() {
+        let tmp = Scratch::new("fresh");
+        let folder = tmp.path().join("hub-cost");
+        let handle = spawn_with_maker(folder.clone(), PathBuf::from("/proc"), noop_factory(), None)
+            .expect("spawn_with_maker on fresh folder");
+        assert!(handle.running());
+
+        for name in [".adopt", ".tick"] {
+            let path = folder.join(name);
+            let meta = fs::symlink_metadata(&path)
+                .unwrap_or_else(|e| panic!("expected {name} FIFO in {}: {e}", folder.display()));
+            assert!(meta.file_type().is_fifo(), "{name} must be a FIFO");
+            assert_eq!(meta.permissions().mode() & 0o777, 0o600, "{name} must be mode 0600");
+        }
+
+        drop(handle);
+        assert!(!folder.join(".adopt").exists(), "stop must unlink .adopt");
+        let tick_meta = fs::symlink_metadata(folder.join(".tick")).expect(".tick must remain after stop");
+        assert!(tick_meta.file_type().is_fifo(), ".tick must stay a FIFO after stop");
+    }
+
+    /// Task 13676: `.tick` creation is idempotent when already a FIFO, and never clobbers a non-FIFO.
+    #[test]
+    fn tick_fifo_is_idempotent_and_safe_on_non_fifo() {
+        let tmp = Scratch::new("idempotent");
+        let folder = tmp.path().join("hub-cost");
+        fs::create_dir_all(&folder).unwrap();
+        let tick = folder.join(".tick");
+        create_fifo(&tick, 0o600).unwrap();
+        let before = fs::symlink_metadata(&tick).unwrap();
+
+        let h1 = spawn_with_maker(folder.clone(), PathBuf::from("/proc"), noop_factory(), None)
+            .expect("spawn_with_maker with pre-existing .tick FIFO");
+        let after = fs::symlink_metadata(&tick).unwrap();
+        assert!(after.file_type().is_fifo());
+        assert_eq!((before.dev(), before.ino()), (after.dev(), after.ino()), "existing .tick FIFO must be kept in place");
+        drop(h1);
+
+        // Non-FIFO at `.tick`: must not clobber the regular file, and `.adopt` still starts.
+        let tmp2 = Scratch::new("nonfifo");
+        let folder2 = tmp2.path().join("hub-cost");
+        fs::create_dir_all(&folder2).unwrap();
+        let nonfifo = folder2.join(".tick");
+        fs::write(&nonfifo, b"keep").unwrap();
+
+        let h2 = spawn_with_maker(folder2.clone(), PathBuf::from("/proc"), noop_factory(), None)
+            .expect("spawn_with_maker must not fail or clobber a non-FIFO .tick");
+        assert!(h2.running());
+        assert_eq!(fs::read(&nonfifo).unwrap(), b"keep", "must not overwrite non-FIFO .tick");
+        assert!(ensure_fifo(&nonfifo, 0o600).is_err(), "ensure_fifo must refuse a non-FIFO");
+        drop(h2);
+
+        // Symlink to a FIFO at `.tick`: must not follow or clobber the symlink.
+        let tmp3 = Scratch::new("symlink");
+        let folder3 = tmp3.path().join("hub-cost");
+        fs::create_dir_all(&folder3).unwrap();
+        let target = tmp3.path().join("real-fifo");
+        create_fifo(&target, 0o600).unwrap();
+        let link = folder3.join(".tick");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        assert!(ensure_fifo(&link, 0o600).is_err(), "ensure_fifo must refuse a symlink to a FIFO");
+        let h3 = spawn_with_maker(folder3.clone(), PathBuf::from("/proc"), noop_factory(), None)
+            .expect("spawn_with_maker must not fail on symlinked .tick");
+        assert!(fs::symlink_metadata(&link).unwrap().file_type().is_symlink());
+        drop(h3);
+    }
+
+    #[test]
+    fn spawn_tracked_creates_tick_when_traps_dir_exists() {
+        // 1. Existing traps dir, scope_adopt = true -> both `.adopt` and `.tick` exist.
+        let tmp_on = Scratch::new("tracked-on");
+        let folder_on = tmp_on.path().join(".state/hub-cost");
+        fs::create_dir_all(&folder_on).unwrap();
+        let h_on = spawn_tracked(tmp_on.path().to_path_buf(), BTreeMap::new(), None);
+        assert!(h_on.running());
+        assert!(fs::symlink_metadata(folder_on.join(".adopt")).unwrap().file_type().is_fifo());
+        let tick_on = fs::symlink_metadata(folder_on.join(".tick")).expect("spawn_tracked must create .tick");
+        assert!(tick_on.file_type().is_fifo());
+        assert_eq!(tick_on.permissions().mode() & 0o777, 0o600);
+        drop(h_on);
+
+        // 2. Existing traps dir, scope_adopt = false -> `.tick` exists, `.adopt` absent.
+        let tmp_off = Scratch::new("tracked-off");
+        let folder_off = tmp_off.path().join(".state/hub-cost");
+        fs::create_dir_all(&folder_off).unwrap();
+        let mut settings_off = BTreeMap::new();
+        settings_off.insert("hub_cost.scope_adopt".into(), Value::Bool(false));
+        let h_off = spawn_tracked(tmp_off.path().to_path_buf(), settings_off, None);
+        assert!(!h_off.running());
+        assert!(!folder_off.join(".adopt").exists());
+        let tick_off = fs::symlink_metadata(folder_off.join(".tick"))
+            .expect("spawn_tracked must create .tick even when scope_adopt=false");
+        assert!(tick_off.file_type().is_fifo());
+        assert_eq!(tick_off.permissions().mode() & 0o777, 0o600);
+
+        // 3. Missing traps dir -> neither `.adopt` nor `.tick` created.
+        let tmp_missing = Scratch::new("tracked-missing");
+        let h_missing = spawn_tracked(tmp_missing.path().to_path_buf(), BTreeMap::new(), None);
+        assert!(!h_missing.running());
+        assert!(!tmp_missing.path().join(".state/hub-cost").exists());
+    }
 }

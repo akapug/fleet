@@ -1,24 +1,3 @@
-//! `fleet friction record <guard> [--reason TOKEN] [--lease] [--tip SHA]` (gen3 fleetd/hooks/friction.py
-//! `command_record`, `repeat_bump`, `_refusal_key`, `_leased_skip`; land/pushhook/bnwlease.py `honour`): the git hooks'
-//! refusal and skip counter, the line their EXIT trap runs (land/pushhook/leakhooks.py, commithooks.py).
-//!
-//! gen3's front answered this verb with an exec into its release's cold Python counter, because the count needs the
-//! CALLER's session and working tree. `cli.run` carries both (the client's `session` and `cwd`), so gen5 counts here:
-//! the row goes to gen3's file (`<global>/.state/friction.jsonl`) in gen3's shape and order, the session latch to gen3's
-//! file (`<chat dir>/pturepeat.<sess>.<digest>`) in gen3's grammar, and the refusing rung's note
-//! (`<git dir>/FAB_REFUSAL_WHY`) is consumed as gen3 consumes it. The answer is gen3's: rc 0 counted, 2 an argument
-//! gen3's parser refuses, 3 not counted; the `RETRY STOP` line on stdout once the latch passes `friction.repeat_stop`.
-//!
-//! FLOORS, each the conservative side of gen3:
-//! - the row's `why` is the note's line through [`why_text`], gen3's `whyscreen.why_text` for a line its credential
-//!   grammar would leave alone (the host-path pass, the prefix, the character filter and the cap, byte for byte). A line
-//!   that grammar WOULD touch (an address, a key or token shape, a credential word, a long key-shaped run) keeps no
-//!   text at all, where gen3 keeps a redacted one: gen5 has no port of the redactor, and gen3's own rule is that a
-//!   screen that cannot answer keeps nothing;
-//! - `facts.push` (gen3 `push_attempt`, the recorder's ancestor `git push`) is not stamped: this front is no child of
-//!   the caller's push, so no ancestry of its own names that push;
-//! - the caller's `GIT_DIR` is not in the request, so the note is found from `cwd` as `git rev-parse --git-path` finds
-//!   it from a worktree, and a tip the lease row names is read from that git dir's HEAD.
 
 use std::collections::BTreeMap;
 use std::fs::{self, OpenOptions};
@@ -36,11 +15,8 @@ use serde_json::{json, Value};
 
 use crate::settle::friction::{token, try_append_counted, Counted};
 
-/// gen3 `friction.PUSH_REASON`.
 const PUSH_REASON: &str = "pre-push";
-/// gen3 `friction.BYPASS_PREFIX_DEFAULT`: the lease reads its switch past this spelling, whatever the setting says.
 const BYPASS: &str = "bypass:";
-/// gen3 bnwlease KEY, FIELDS, SKIPS_FIELD, SKIPS, EXAMPLE, SKIP_RUNG.
 const LEASE_KEY: &str = "land.bnw_lease";
 const LEASE_FIELDS: [&str; 4] = ["seat", "fix", "granted_by", "expires"];
 const SKIPS_FIELD: &str = "skips";
@@ -48,7 +24,6 @@ const SKIPS: [&str; 6] = ["FAB_HOSTPATH_SKIP", "FAB_SECRET_SKIP", "FAB_CONFLICT_
     "FLEET_REVERT_TREE_OVERRIDE"];
 const EXAMPLE: &str = "seat=SEAT; fix=FIX; granted_by=WHO; expires=2026-11-21T08:00Z";
 const SKIP_RUNG: &str = "[fleet bypass-lease]";
-/// gen3's argparse usage for `native friction record`.
 const USAGE: &str = "usage: native friction record [-h] [--reason REASON] [--lease] [--tip TIP] guard";
 
 /// What one call brings: the fleet's dirs and settings, the proved caller's name, and the client's session and cwd.
@@ -56,16 +31,12 @@ pub struct Call<'a> {
     pub global_dir: &'a Path,
     pub chat_dir: &'a Path,
     pub settings: &'a BTreeMap<String, Value>,
-    /// The proved caller's name (gen3 `home.chat_name()`, the caller's FLEET_CHAT_NAME).
     pub name: Option<&'a str>,
-    /// The client's session (gen3 `home.session_id()`).
     pub session: Option<&'a str>,
-    /// The client's working directory (gen3 `os.getcwd()` in the exec'd counter).
     pub cwd: Option<&'a str>,
     pub now: f64,
 }
 
-/// The parsed words: gen3 `command_record`'s argparse.
 struct Args {
     guard: String,
     reason: Option<String>,
@@ -144,7 +115,6 @@ pub fn serve(call: &Call<'_>, args: &[String]) -> CliAnswer {
     CliAnswer::out(rc, lines)
 }
 
-/// gen3 `_seat`: the caller's declared name, else the one seat the chat roster binds its session to.
 fn seat_of(call: &Call<'_>, session: Option<&str>) -> Option<String> {
     if let Some(name) = call.name.filter(|n| token(n)) {
         return Some(name.to_owned());
@@ -184,7 +154,6 @@ fn read_text(path: &Path) -> Option<String> {
     read_regular(path).ok().map(|b| String::from_utf8_lossy(&b).into_owned())
 }
 
-/// gen3 `_refusal_key`: consume this rung's fresh note, `<owner>\t<line>`; its line is the latch's digest input.
 fn refusal_key(call: &Call<'_>, guard: &str) -> Option<String> {
     let (gitdir, _) = git_dirs(Path::new(call.cwd?))?;
     let note = gitdir.join("FAB_REFUSAL_WHY");
@@ -215,8 +184,6 @@ fn refusal_key(call: &Call<'_>, guard: &str) -> Option<String> {
     Some(line.iter().map(|b| if b.is_ascii() { *b as char } else { '\u{FFFD}' }).collect::<String>().trim().to_owned())
 }
 
-/// gen3 `repeat_bump`: this session's count of one refusal (session, rung, key), under the latch file's own lock;
-/// (count, `blake2b:<digest>`), or (None, None) when it cannot count. The key itself is never stored.
 fn repeat_bump(call: &Call<'_>, session: Option<&str>, rung: &str, key: Option<&str>) -> (Option<u64>, Option<String>) {
     let (Some(session), Some(key)) = (session.filter(|s| token(s)), key.filter(|k| !k.is_empty())) else {
         return (None, None);
@@ -231,7 +198,6 @@ fn repeat_bump(call: &Call<'_>, session: Option<&str>, rung: &str, key: Option<&
         if !meta.is_file() || std::os::unix::fs::MetadataExt::nlink(&meta) != 1 {
             return None;
         }
-        // gen3's one locker (pk.flock_ex at friction.lock_wait_ms): the latch file's own lock, which gen3's recorder takes too.
         let wait_ms = number(call.settings, "friction.lock_wait_ms", 50.0);
         let wait = if wait_ms.is_finite() && wait_ms > 0.0 {
             fleetd_infra::time::safe_duration_secs((wait_ms / 1000.0).min(3600.0))
@@ -258,7 +224,6 @@ fn repeat_bump(call: &Call<'_>, session: Option<&str>, rung: &str, key: Option<&
     }
 }
 
-/// 0600 on create, as gen3's `os.open(..., 0o600)`.
 trait Private {
     fn mode_0600(&mut self) -> &mut Self;
 }
@@ -269,8 +234,6 @@ impl Private for OpenOptions {
     }
 }
 
-/// gen3 `_leased_skip`: is this skip honoured? rc 0 yes, and its one row is written; 1 no, and the rung runs. The one
-/// line the hook prints goes to stdout either way.
 fn leased_skip(call: &Call<'_>, args: &Args, session: Option<&str>, seat: Option<&str>) -> CliAnswer {
     let reason = args.reason.as_deref().unwrap_or("");
     let switch = reason.strip_prefix(BYPASS).unwrap_or("");
@@ -309,8 +272,6 @@ fn valid_head_ref(name: &str) -> bool {
         && name.split('/').all(|part| !part.is_empty() && part != "." && part != "..")
 }
 
-/// gen3 `_head` (`git rev-parse --verify -q HEAD`), read from the git dir: HEAD's sha, through its branch's loose or
-/// packed ref.
 fn head(cwd: &Path) -> Option<String> {
     let (gitdir, common) = git_dirs(cwd)?;
     let text = read_text(&gitdir.join("HEAD"))?;
@@ -333,7 +294,6 @@ fn head(cwd: &Path) -> Option<String> {
         .find_map(|l| l.split_once(' ').filter(|(sha, r)| *r == name && is_git_oid(sha)).map(|(sha, _)| sha.to_owned()))
 }
 
-/// A lease as gen3 bnwlease `parse` reads it.
 struct Lease {
     seat: String,
     fix: String,
@@ -343,7 +303,6 @@ struct Lease {
     skips: Vec<String>,
 }
 
-/// gen3 bnwlease `parse`: (lease, why); (None, None) is no lease.
 fn parse_lease(text: &str) -> (Option<Lease>, Option<String>) {
     let text = text.trim();
     if text.is_empty() {
@@ -382,12 +341,10 @@ fn parse_lease(text: &str) -> (Option<Lease>, Option<String>) {
     (Some(lease), None)
 }
 
-/// gen3 landrow `_SEAT`: `[A-Za-z0-9._-]{1,128}`.
 fn seat_name(s: &str) -> bool {
     (1..=128).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
 }
 
-/// gen3 `datetime.fromisoformat` with a `Z` read as UTC, kept only with its zone: epoch seconds.
 fn iso_instant(raw: &str) -> Option<f64> {
     let s = raw.strip_suffix(['Z', 'z']).map(|r| format!("{r}+00:00")).unwrap_or_else(|| raw.to_owned());
     let (date, time) = s.split_once(['T', ' '])?;
@@ -441,7 +398,6 @@ fn iso_instant(raw: &str) -> Option<f64> {
     Some((days * 86_400 + hh * 3600 + mm * 60 - offset) as f64 + ss)
 }
 
-/// gen3 bnwlease `judge`: None when `seat` holds the live lease, else why not.
 fn judge(seat: &str, lease: Option<&Lease>, why: Option<&str>, now: f64) -> Option<String> {
     if let Some(why) = why {
         return Some(format!("the BNW lease ({LEASE_KEY}) does not read: {why}, so it holds no seat"));
@@ -458,7 +414,6 @@ fn judge(seat: &str, lease: Option<&Lease>, why: Option<&str>, now: f64) -> Opti
     None
 }
 
-/// gen3 bnwlease `honour`: the live lease when the caller's seat holds one whose skips= names `switch`, and the one line.
 fn honour(switch: &str, call: &Call<'_>, rung: &str) -> (Option<Lease>, String) {
     let seat = call.name.map(str::trim).filter(|n| !n.is_empty());
     let no_seat = match seat {
@@ -486,8 +441,6 @@ fn honour(switch: &str, call: &Call<'_>, rung: &str) -> (Option<Lease>, String) 
     }
 }
 
-/// gen3 `whyscreen.why_text` for the line its credential grammar leaves alone; None (no text) for any line that grammar
-/// might touch, or a `cap` that is no usable bound.
 pub fn why_text(text: &str, cap: i64) -> Option<String> {
     if cap < 8 || touches_credentials(text) {
         return None;
@@ -521,7 +474,6 @@ pub fn why_text(text: &str, cap: i64) -> Option<String> {
     Some(format!("{}...", line[..cap as usize - 3].trim_end()))
 }
 
-/// gen3 `WHY_PREFIX` (`\[(?:fleet|fab) [a-z0-9-]+\] REFUSED:\s*`), stripped from the line's head.
 fn strip_refused_prefix(line: &str) -> &str {
     let Some(rest) = line.strip_prefix("[fleet ").or_else(|| line.strip_prefix("[fab ")) else {
         return line;
@@ -539,8 +491,6 @@ fn strip_refused_prefix(line: &str) -> &str {
     }
 }
 
-/// gen3 `HOST_PATH`: an absolute host path (a POSIX root, a `~` home, a drive, a `file:` URL) not preceded by a word,
-/// path or URL character becomes `[path]`; a repo-relative path and a `scheme://` link survive.
 fn host_paths(line: &str) -> String {
     let b = line.as_bytes();
     let (mut out, mut i) = (String::new(), 0);
@@ -578,16 +528,11 @@ fn host_paths(line: &str) -> String {
     out
 }
 
-/// gen3 `KEY_PREFIXES`.
 const KEY_PREFIXES: [&str; 18] = ["sk-", "sk_", "xai-", "hf_", "ghp_", "gho_", "ghu_", "ghs_", "github_pat_", "pat_", "akia", "asia",
     "xoxb-", "xoxp-", "aiza", "glpat-", "dop_v1_", "shpat_"];
-/// Words gen3's credential grammar keys on (`_CRED_WORD`, `_SECRET_KEY`, `_AUTH_VALUE`, `_AUTH_SCHEME`, mysql's `-p`), lowercased.
 const CREDENTIAL_WORDS: [&str; 15] = ["bearer", "basic ", "authorization", "api key", "apikey", "secret", "password", "passwd",
     "token", "cookie", "recovery code", "jwt", "passphrase", "credential", "mysql"];
 
-/// Whether gen3's redactor or `secret_reason` could touch this text: a superset, so a line it passes is one gen3 leaves
-/// unredacted (an address or userinfo `@`, a JWT head, a provider key shape, a 32-character key-shaped run, a
-/// credential word, or a `...key`/`dsn`/`auth` name assigned with `:` or `=`).
 fn touches_credentials(text: &str) -> bool {
     let lower = text.to_ascii_lowercase();
     if text.contains('@') || text.contains("eyJ") || CREDENTIAL_WORDS.iter().any(|w| lower.contains(w)) {

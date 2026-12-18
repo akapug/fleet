@@ -16,7 +16,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/akapug/fleet-gen5/go/fabclient"
+	"github.com/akapug/fleet/go/fabclient"
 )
 
 func captureRun(args []string) (int, string, string) {
@@ -66,7 +66,7 @@ func startFakeServer(t *testing.T, rootDir, project, repo string, handler func(c
 // startFakeServerFeatures is startFakeServer whose hello names features.
 func startFakeServerFeatures(t *testing.T, rootDir, project, repo string, features []string, handler func(conn net.Conn, req map[string]any) (map[string]any, bool)) *fakeServer {
 	t.Helper()
-	sockDir, err := os.MkdirTemp("/tmp", "gen5-fc-")
+	sockDir, err := os.MkdirTemp("/tmp", "current-fc-")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -155,7 +155,7 @@ func initGitBranchRepo(t *testing.T, branch string) (string, string) {
 //  1. Finished job whose node log lives under a different root prints the log from `job.log`,
 //     exits cleanly with the job's exit status, and NEVER fabricates `node:~/fab/logs/<job>`.
 //  2. Live job survives a `fabd` restart mid-wait (reconnects like `wait`) and exits cleanly on done.
-func TestTask13631TailFinishedAltRootAndReconnectExit(t *testing.T) {
+func TestTailFinishedAltRootAndReconnectExit(t *testing.T) {
 	restore := fabclient.SetReconnectDraw(func(time.Duration) time.Duration { return time.Millisecond })
 	defer restore()
 
@@ -280,7 +280,7 @@ func TestTask13631TailFinishedAltRootAndReconnectExit(t *testing.T) {
 // Two `fab test` jobs with identical branch, repo, and command and DIFFERENT `--input`
 // must get DIFFERENT `supersede_key` values (so neither cancels the other), while a second
 // job with IDENTICAL `--input` keeps the SAME `supersede_key` (so it still supersedes the first).
-func TestTask13632TestSupersedeIncludesInputDigest(t *testing.T) {
+func TestTestSupersedeIncludesInputDigest(t *testing.T) {
 	t.Setenv("FAB_HOME", t.TempDir())
 	repoDir, tree := initGitBranchRepo(t, "feat/supersede-input-tooth")
 
@@ -360,7 +360,7 @@ func TestTask13632TestSupersedeIncludesInputDigest(t *testing.T) {
 // A job submitted under root #15 (past the old 8-root routewrap.job_root_bound_max cap)
 // is read cleanly by `fab job get <job_id>` via the persistent atomic index (with zero
 // polling of unrelated roots) and with `--project <proj>`.
-func TestTask13634JobGetPastRoot8ViaIndexAndProject(t *testing.T) {
+func TestJobGetPastRoot8ViaIndexAndProject(t *testing.T) {
 	fabHome := t.TempDir()
 	t.Setenv("FAB_HOME", fabHome)
 	t.Setenv("FABD_CLIENT_ROOT", "")
@@ -468,8 +468,6 @@ func TestTask13634JobGetPastRoot8ViaIndexAndProject(t *testing.T) {
 	}
 }
 
-// Row 13 RED->GREEN tooth: gen5 fabclient serves `fab test --input` (including `--input-follow-outside`),
-// `--tree` pin verification, `--flag=value` spellings, `--cores-max`, and `--no-supersede` with gen3 parity.
 func TestFabTestInputFollowOutsideAndTreeFlags(t *testing.T) {
 	t.Setenv("FAB_HOME", t.TempDir())
 	repoDir, tree := initGitBranchRepo(t, "feat/input-tree-parity")
@@ -632,7 +630,6 @@ func TestFabTestInputFollowOutsideAndTreeFlags(t *testing.T) {
 		t.Fatalf("escaping symlink submitted %d jobs, want 0", len(submits))
 	}
 
-	// 2. --input-follow-outside without --input is refused with gen3 wording.
 	code, _, stderr = captureRun([]string{
 		"test", "--client-root", rootDir, "--repo", repoDir, "--no-snapshot",
 		"--detach", "--quiet", "--input-follow-outside", "--", "true",
@@ -721,10 +718,6 @@ func captureMerged(args []string) (int, string) {
 	return code, buf.String()
 }
 
-// An attached fab test prints the command's exit footer as its last line, after the artifact lines; a job record with
-// no exit prints none. 12-14 10:55Z: both shards of a sharded gate (fab test ... --artifact X, FAB_MIN_CORE_SPEED set,
-// so fleetc hands the call to this client) SUCCEEDED, printed no footer, and the gate's reader ended rc=125 with green
-// tests; gen3's compiled client prints it (go/client/cmd/fabc TestRunTestPrintsTheRunnersExitFooter).
 func TestAttachedTestPrintsTheExitFooterLastAfterArtifacts(t *testing.T) {
 	t.Setenv("FAB_HOME", t.TempDir())
 	t.Setenv("FLEET_CHAT_NAME", "")

@@ -1,27 +1,5 @@
-//! What a rule that cannot answer a call means for the call (gen5 HARM-1 cure 1, harm1-corpus/1).
-//!
-//! A rule answers `cannot_decide` with a `not_moved:<cause>` reason when a fact it judges by is missing (gen3 handed such
-//! a call whole to its Python front). Gen5 has no front behind it, so one rule's deferral never silences the call: every
-//! other rule still runs and its verdict stands, a refusal anywhere first. The deferring rule itself is read from the
-//! settings, never from a list here:
-//!
-//! - it REFUSES, naming itself and the missing fact, where it is deny-capable at this spot: its id is in neither
-//!   `judge.advisory_rungs` (rules whose answer is only ever a note) nor `judge.capacity_rungs` (a cap that cannot read
-//!   never refuses, owner 11-15), and the event (`Event` or `Event:Tool`) is in `judge.deferral_refuses_on`, the gate
-//!   events whose call has not run yet. A new rule is deny-capable until a setting says otherwise.
-//! - everywhere else it is skipped: the call goes on with a note naming it, and the step table counts
-//!   `(advisory-skip)/<rung>/<cause>`.
-//!
 //! Either way the deferral is counted (`hook.stats` `not_moved` by cause, `not_moved_rules` by rule). Never an `ask`: a
 //! headless seat runs with permissions bypassed, so an ask would stall it.
-//!
-//! A rule's own `cannot_decide` that is not a deferral (it ran, read the call, and could not tell: the shell parser left
-//! part of the command unread, a push target the shell has yet to expand) is unsettled, never a refusal (owner 12-02),
-//! except for a collective protection: a rule named in `hooks.refuse_on_cannot_decide` (a guard whose harm reaches past
-//! the turn: a forced trunk push, a public push, a credential read) refuses it on the same gate events, naming the
-//! rule, why it could not read the call, and the readable form. Only the rule's own verdict (fault `rule`) refuses: a
-//! rule that raised, ran past its wall or step budget, or a host that did not answer is an infrastructure failure and
-//! never denies. An empty list is the rollback to note-and-count for every rule.
 
 use std::collections::BTreeMap;
 
@@ -38,7 +16,7 @@ pub const ADVISORY_RUNGS_KEY: &str = "judge.advisory_rungs";
 pub const REFUSES_ON_KEY: &str = "judge.deferral_refuses_on";
 /// The rules whose own failure never refuses (`judge.capacity_rungs`, shared with the composer's raise exception).
 pub const CAPACITY_RUNGS_KEY: &str = "judge.capacity_rungs";
-/// The collective protections whose own `cannot_decide` refuses on a gate event (meta e729172b, 12-08).
+/// The collective protections whose own `cannot_decide` refuses on a gate event.
 pub const REFUSE_ON_CANNOT_DECIDE_KEY: &str = "hooks.refuse_on_cannot_decide";
 
 /// The settings that say what a deferral means, read once per call from the effective settings (catalog defaults under

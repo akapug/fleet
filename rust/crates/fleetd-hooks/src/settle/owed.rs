@@ -1,9 +1,3 @@
-//! owed-asks' after-answer item (gen3 fleetd/hooks/rungs/owed_asks.py:68 `delivered()`; the native twin
-//! rust/crates/fleetd-hooks/src/stopguard/owed.rs:44): once a tool boundary's answer has left, `mark_told` of the chat asks
-//! its note said, then `refresh` of a ledger the rule read stale. The hosted rule (rules/owed_asks.ts) asks for both as
-//! effects, `owed_told` and `owed_refresh`; settlement owns them ([`owns`]), so the pass runs with the call in hand, on the
-//! ledger in the chat store the call's `owedasks.due` read (`Settlement::chat_dir`), under the ledger's own lock
-//! (`fleetd_chat::owedasks::work`).
 
 use std::path::Path;
 

@@ -1,5 +1,3 @@
-// Copied from gen3 fleetd/console_sensors.js: one EventSource on the page's own ?stream=1.
-// No timer is set here: between changes nothing is asked.
 (() => {
 const box = document.querySelector(".sx[data-stream]"), url = box && box.dataset.stream;
 if (!url || !window.EventSource) return;

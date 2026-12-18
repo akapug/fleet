@@ -52,8 +52,6 @@ func attemptFront(t *testing.T, answers []map[string]any) (string, chan map[stri
 	return path, requests
 }
 
-// Every try of one write carries the one attempt id fleetd joins on (task/12265 follow-on): a try the client gave up on is
-// still running there, and a retry with another id, or none, started the same work again.
 func TestEveryTryOfOneWriteCarriesOneAttempt(t *testing.T) {
 	ok := map[string]any{"ok": true, "data": map[string]any{}}
 	path, requests := attemptFront(t, []map[string]any{nil, nil, ok, ok})

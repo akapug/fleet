@@ -1,6 +1,3 @@
-//! Gen3 `land/pushhook/scanners/help_companion.py` (a760f49072), staged arm only.
-//! Help and companions come from the index. The formatter is a presence flag,
-//! never a source of code. Repair commands are diagnostic text only.
 
 use super::git::{self, Repo};
 use fleetd_infra::crypto::sha256_hex;
@@ -84,7 +81,6 @@ fn records(bytes: &[u8]) -> Result<std::borrow::Cow<'_, str>, String> {
     if !bytes.is_empty() && !bytes.ends_with(b"\0") {
         return Err(INDEX_ERROR.into());
     }
-    // Gen3 decodes paths with replacement; blob contents are strict UTF-8.
     Ok(String::from_utf8_lossy(bytes))
 }
 
@@ -177,8 +173,6 @@ fn inspect(repo: &Repo) -> Result<Findings, String> {
     let blobs = parse_batch(held, &batch)?;
     let mut found = Vec::new();
     if let Some(snapshot) = blobs.get(SNAPSHOT) {
-        // Gen3 load_help_lines uses os.path.isfile, not the contents of the
-        // script or its index entry. Its inlined decoder is the identity.
         fab_findings(
             &fab,
             snapshot,
@@ -262,7 +256,6 @@ fn fleet_finding(
 }
 
 fn in_line_format(text: &str) -> bool {
-    // Gen3 compares the normalized body plus one LF to the *original* text.
     let body = source_body(text);
     let body = body.strip_suffix('\n').unwrap_or(body);
     let normalized = body.replace("\r\n", "\n");

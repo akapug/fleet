@@ -1,21 +1,546 @@
 #!/bin/sh
 # Pack this checkout as a release that installs without a compiler.
 #
-#   sh scripts/package-release TAG OUT [STAGED]
+#   sh scripts/package-release [--target TARGET] TAG OUT [STAGED]
+#   sh scripts/package-release --stamp-install DIR
+#   sh scripts/package-release --verify-macho arm64|x86_64 FILE...
+#   sh scripts/package-release --sign-macho FILE...
 #
-# Builds the server and Fab as static Linux x86-64 programs (musl, so they run on any distribution), stages them with the
-# command line, rules and guides through scripts/stage-fleetd, and writes three files to OUT, a new directory:
-#   fleet-linux-x86_64.tar.gz   the release, as one folder named after this commit
-#   install                     scripts/install with this release's commit, SHA-256 and address filled in
-#   SHA256SUMS                  both files' digests
-# To sign it: ssh-keygen -Y sign -f KEY -n fleet-release OUT/SHA256SUMS, with a key that scripts/release-signers names in
-# the releases people already have. It writes SHA256SUMS.sig, a fourth file for the page. fleet-upgrade checks it.
-# Upload them to the release page TAG; "curl -fsSL <page>/install | sh" then installs it. The address is
+# Targets:
+#   x86_64-unknown-linux-musl   (default) static Linux x86-64 release:
+#                               fleet-linux-x86_64.tar.gz, install, SHA256SUMS
+#   aarch64-unknown-linux-musl  static Linux ARM64 release (also via FLEET_RELEASE_ARCH=aarch64):
+#                               fleet-linux-aarch64.tar.gz, install, SHA256SUMS
+#   aarch64-apple-darwin        macOS Apple Silicon cross-release via zig cc:
+#                               fleet-darwin-arm64.tar.gz, SHA256SUMS
+#   x86_64-apple-darwin         macOS Intel x86-64 cross-release via zig cc:
+#                               fleet-darwin-x86_64.tar.gz, SHA256SUMS
+#
+# Builds the server and Fab, stages them with the command line, rules and guides through scripts/stage-fleetd, and
+# writes the release files to OUT, a new directory. For Darwin targets every binary in bin/ is ad-hoc code-signed
+# (on fresh builds) and verified fail-closed as a 64-bit Mach-O executable for the requested arch linking only
+# /usr/lib/* or /System/* with a valid LC_CODE_SIGNATURE whose per-page SHA-256 hashes match the binary.
+# To sign SHA256SUMS: ssh-keygen -Y sign -f KEY -n fleet-release OUT/SHA256SUMS, with a key that scripts/release-signers
+# names in the releases people already have. It writes SHA256SUMS.sig, a fourth file for the page. fleet-upgrade checks it.
+# Upload them to the release page TAG; "curl -fsSL <page>/install | sh" then installs Linux releases. The address is
 # FLEET_RELEASE_URL (default https://github.com/akapug/fleet/releases/download) and TAG. STAGED is a release folder
 # already staged from this commit: it is packed as it is and nothing is built.
 set -eu
 
-[ "$#" = 2 ] || [ "$#" = 3 ] || { printf 'usage: sh scripts/package-release TAG OUT [STAGED]\n' >&2; exit 2; }
+macho_tool() {
+    python3 -I - "$@" <<'PY'
+import hashlib
+import os
+import stat
+import struct
+import sys
+
+MH_MAGIC_64 = 0xFEEDFACF
+MH_EXECUTE = 2
+CPU_ARCH_MAP = {
+    "arm64": 0x0100000C,
+    "x86_64": 0x01000007,
+}
+LC_SEGMENT_64 = 0x19
+LC_CODE_SIGNATURE = 0x1D
+DYLIB_CMDS = (0x0C, 0x80000018, 0x8000001F, 0x20, 0x80000023)
+CSMAGIC_EMBEDDED_SIGNATURE = 0xFADE0CC0
+CSMAGIC_CODEDIRECTORY = 0xFADE0C02
+CS_ADHOC = 0x2
+CS_LINKER_SIGNED = 0x20000
+CS_HASHTYPE_SHA256 = 2
+CS_EXECSEG_MAIN_BINARY = 1
+CD_STRUCT = ">IIIIIIIIIBBBBIIIIQQQQ"
+CD_SIZE = struct.calcsize(CD_STRUCT)
+assert CD_SIZE == 88
+
+
+def parse_macho(data, path):
+    if len(data) < 32:
+        raise ValueError(f"{path}: truncated file ({len(data)} bytes)")
+    magic, cputype, cpusubtype, filetype, ncmds, sizeofcmds, flags, reserved = struct.unpack_from("<IIIIIIII", data, 0)
+    if magic != MH_MAGIC_64:
+        raise ValueError(f"{path}: not 64-bit Mach-O (magic=0x{magic:08x}, expected 0x{MH_MAGIC_64:08x})")
+    if filetype != MH_EXECUTE:
+        raise ValueError(f"{path}: not MH_EXECUTE (filetype={filetype})")
+    if 32 + sizeofcmds > len(data):
+        raise ValueError(f"{path}: load commands exceed file size")
+
+    off = 32
+    end = 32 + sizeofcmds
+    dylibs = []
+    code_sig = None
+    text_seg = None
+    linkedit_seg = None
+    min_sect_off = len(data)
+
+    for _ in range(ncmds):
+        if off + 8 > end:
+            raise ValueError(f"{path}: load command table truncated")
+        cmd, cmdsize = struct.unpack_from("<II", data, off)
+        if cmdsize < 8 or off + cmdsize > end:
+            raise ValueError(f"{path}: invalid load command size {cmdsize} at offset {off}")
+        if cmd == LC_SEGMENT_64:
+            if cmdsize < 72:
+                raise ValueError(f"{path}: truncated LC_SEGMENT_64 at offset {off}")
+            segname_raw, vmaddr, vmsize, fileoff, filesize, maxprot, initprot, nsects, segflags = struct.unpack_from(
+                "<16sQQQQIIII", data, off + 8
+            )
+            segname = segname_raw.split(b"\x00", 1)[0].decode("ascii", errors="replace")
+            seg_info = {
+                "cmd_off": off,
+                "vmaddr": vmaddr,
+                "vmsize": vmsize,
+                "fileoff": fileoff,
+                "filesize": filesize,
+            }
+            if segname == "__TEXT":
+                text_seg = seg_info
+            elif segname == "__LINKEDIT":
+                linkedit_seg = seg_info
+            sect_off = off + 72
+            for _ in range(nsects):
+                if sect_off + 80 > off + cmdsize:
+                    raise ValueError(f"{path}: truncated section header in {segname}")
+                s_size, s_offset = struct.unpack_from("<QI", data, sect_off + 40)
+                if s_size > 0 and s_offset > 0 and s_offset < min_sect_off:
+                    min_sect_off = s_offset
+                sect_off += 80
+        elif cmd in DYLIB_CMDS:
+            if cmdsize < 12:
+                raise ValueError(f"{path}: truncated dylib load command at offset {off}")
+            str_off = struct.unpack_from("<I", data, off + 8)[0]
+            if str_off >= cmdsize:
+                raise ValueError(f"{path}: invalid dylib string offset {str_off}")
+            raw = data[off + str_off : off + cmdsize]
+            dylibs.append(raw.split(b"\x00", 1)[0].decode("utf-8", errors="replace"))
+        elif cmd == LC_CODE_SIGNATURE:
+            if cmdsize < 16:
+                raise ValueError(f"{path}: truncated LC_CODE_SIGNATURE at offset {off}")
+            dataoff, datasize = struct.unpack_from("<II", data, off + 8)
+            code_sig = (dataoff, datasize)
+        off += cmdsize
+
+    return {
+        "cputype": cputype,
+        "ncmds": ncmds,
+        "sizeofcmds": sizeofcmds,
+        "dylibs": dylibs,
+        "code_sig": code_sig,
+        "text_seg": text_seg,
+        "linkedit_seg": linkedit_seg,
+        "min_sect_off": min_sect_off,
+    }
+
+
+def sign_macho_file(path):
+    raw = open(path, "rb").read()
+    info = parse_macho(raw, path)
+    if info["code_sig"] is not None:
+        return
+    text_seg = info["text_seg"]
+    linkedit_seg = info["linkedit_seg"]
+    if text_seg is None or linkedit_seg is None:
+        raise ValueError(f"{path}: missing __TEXT or __LINKEDIT segment")
+
+    end_cmds = 32 + info["sizeofcmds"]
+    if end_cmds + 16 > info["min_sect_off"]:
+        raise ValueError(f"{path}: no header padding for LC_CODE_SIGNATURE ({end_cmds}+16 > {info['min_sect_off']})")
+    if any(b != 0 for b in raw[end_cmds : end_cmds + 16]):
+        raise ValueError(f"{path}: header bytes after load commands are non-zero")
+
+    data = bytearray(raw)
+    codesig_off = (len(data) + 15) & ~15
+    if codesig_off > len(data):
+        data.extend(b"\x00" * (codesig_off - len(data)))
+
+    ident = os.path.basename(path).encode("utf-8") + b"\x00"
+    page_bits = 12
+    page_size = 1 << page_bits
+    n_code = (codesig_off + page_size - 1) // page_size
+    ident_off = CD_SIZE
+    hash_off = ident_off + len(ident)
+    cd_len = hash_off + n_code * 32
+    sb_len = 12 + 8 + cd_len
+
+    new_filesize = codesig_off + sb_len - linkedit_seg["fileoff"]
+    vm_page = 0x4000 if info["cputype"] == CPU_ARCH_MAP["arm64"] else 0x1000
+    new_vmsize = max(linkedit_seg["vmsize"], (new_filesize + vm_page - 1) & ~(vm_page - 1))
+
+    # Patch Mach-O header, append LC_CODE_SIGNATURE, and extend __LINKEDIT before hashing page 0.
+    struct.pack_into("<II", data, 16, info["ncmds"] + 1, info["sizeofcmds"] + 16)
+    struct.pack_into("<IIII", data, end_cmds, LC_CODE_SIGNATURE, 16, codesig_off, sb_len)
+    struct.pack_into("<Q", data, linkedit_seg["cmd_off"] + 32, new_vmsize)
+    struct.pack_into("<Q", data, linkedit_seg["cmd_off"] + 48, new_filesize)
+
+    hashes = bytearray()
+    for pos in range(0, codesig_off, page_size):
+        hashes.extend(hashlib.sha256(data[pos : min(pos + page_size, codesig_off)]).digest())
+
+    code_limit32 = codesig_off if codesig_off < (1 << 32) else 0
+    code_limit64 = codesig_off if codesig_off >= (1 << 32) else 0
+    sb = struct.pack(">III", CSMAGIC_EMBEDDED_SIGNATURE, sb_len, 1)
+    blob = struct.pack(">II", 0, 20)
+    cd = struct.pack(
+        CD_STRUCT,
+        CSMAGIC_CODEDIRECTORY,
+        cd_len,
+        0x20400,
+        CS_ADHOC | CS_LINKER_SIGNED,
+        hash_off,
+        ident_off,
+        0,
+        n_code,
+        code_limit32,
+        32,
+        CS_HASHTYPE_SHA256,
+        0,
+        page_bits,
+        0,
+        0,
+        0,
+        0,
+        code_limit64,
+        text_seg["fileoff"],
+        text_seg["filesize"],
+        CS_EXECSEG_MAIN_BINARY,
+    )
+    data.extend(sb)
+    data.extend(blob)
+    data.extend(cd)
+    data.extend(ident)
+    data.extend(hashes)
+
+    mode = stat.S_IMODE(os.stat(path).st_mode)
+    tmp = f"{path}.signing.{os.getpid()}"
+    with open(tmp, "wb") as f:
+        f.write(data)
+    os.chmod(tmp, mode)
+    os.replace(tmp, path)
+
+
+def verify_macho_file(arch, path):
+    if arch not in CPU_ARCH_MAP:
+        raise ValueError(f"unsupported darwin arch: {arch}")
+    expect_cpu = CPU_ARCH_MAP[arch]
+    data = open(path, "rb").read()
+    info = parse_macho(data, path)
+
+    if info["cputype"] != expect_cpu:
+        raise ValueError(
+            f"{path}: wrong CPU arch (cputype=0x{info['cputype']:08x}, expected {arch}=0x{expect_cpu:08x})"
+        )
+
+    bad_dylibs = [d for d in info["dylibs"] if not (d.startswith("/usr/lib/") or d.startswith("/System/"))]
+    if bad_dylibs:
+        raise ValueError(f"{path}: disallowed non-system dylib(s): {', '.join(bad_dylibs)}")
+
+    code_sig = info["code_sig"]
+    if code_sig is None:
+        raise ValueError(f"{path}: missing LC_CODE_SIGNATURE (not ad-hoc code-signed)")
+    dataoff, datasize = code_sig
+    if dataoff == 0 or datasize < 20 or dataoff + datasize > len(data):
+        raise ValueError(f"{path}: invalid LC_CODE_SIGNATURE bounds (off={dataoff}, size={datasize}, len={len(data)})")
+
+    linkedit = info["linkedit_seg"]
+    if linkedit is None:
+        raise ValueError(f"{path}: missing __LINKEDIT segment")
+    if dataoff < linkedit["fileoff"] or dataoff + datasize > linkedit["fileoff"] + linkedit["filesize"]:
+        raise ValueError(f"{path}: LC_CODE_SIGNATURE lies outside __LINKEDIT")
+
+    sb_magic, sb_len, sb_count = struct.unpack_from(">III", data, dataoff)
+    if sb_magic != CSMAGIC_EMBEDDED_SIGNATURE:
+        raise ValueError(f"{path}: bad SuperBlob magic 0x{sb_magic:08x}")
+    if sb_len > datasize or sb_count < 1 or 12 + sb_count * 8 > sb_len:
+        raise ValueError(f"{path}: malformed SuperBlob header (len={sb_len}, count={sb_count})")
+
+    found_cd = False
+    for idx in range(sb_count):
+        _, boff = struct.unpack_from(">II", data, dataoff + 12 + idx * 8)
+        if boff + 8 > sb_len:
+            raise ValueError(f"{path}: blob {idx} offset out of range")
+        bmagic, blen = struct.unpack_from(">II", data, dataoff + boff)
+        if bmagic != CSMAGIC_CODEDIRECTORY:
+            continue
+        found_cd = True
+        if boff + blen > sb_len or blen < 44:
+            raise ValueError(f"{path}: truncated CodeDirectory")
+        cd_start = dataoff + boff
+        (
+            ver,
+            cs_flags,
+            hash_off,
+            ident_off,
+            n_special,
+            n_code,
+            code_limit,
+            hash_size,
+            hash_type,
+            _pad1,
+            page_bits,
+        ) = struct.unpack_from(">IIIIIIIBBBB", data, cd_start + 8)
+        if not (cs_flags & CS_ADHOC):
+            raise ValueError(f"{path}: CodeDirectory lacks CS_ADHOC flag (flags=0x{cs_flags:x})")
+        if hash_type != CS_HASHTYPE_SHA256 or hash_size != 32:
+            raise ValueError(f"{path}: unsupported CodeDirectory hash (type={hash_type}, size={hash_size})")
+        if page_bits < 12 or page_bits > 20:
+            raise ValueError(f"{path}: invalid CodeDirectory page_size 2^{page_bits}")
+        limit = code_limit
+        if limit == 0 and ver >= 0x20300 and blen >= 64:
+            limit = struct.unpack_from(">Q", data, cd_start + 56)[0]
+        if limit == 0 or limit > dataoff:
+            raise ValueError(f"{path}: invalid CodeDirectory code_limit={limit} (dataoff={dataoff})")
+        page_size = 1 << page_bits
+        expect_slots = (limit + page_size - 1) // page_size
+        if n_code != expect_slots:
+            raise ValueError(f"{path}: CodeDirectory nCodeSlots={n_code} != expected {expect_slots}")
+        if hash_off + n_code * 32 > blen:
+            raise ValueError(f"{path}: CodeDirectory hashes exceed blob length")
+        for slot in range(n_code):
+            pstart = slot * page_size
+            pend = min(pstart + page_size, limit)
+            got = hashlib.sha256(data[pstart:pend]).digest()
+            want = data[cd_start + hash_off + slot * 32 : cd_start + hash_off + (slot + 1) * 32]
+            if got != want:
+                raise ValueError(f"{path}: CodeDirectory SHA-256 mismatch on page {slot}")
+        break
+
+    if not found_cd:
+        raise ValueError(f"{path}: LC_CODE_SIGNATURE contains no CodeDirectory")
+
+
+def is_shell_script(path):
+    with open(path, "rb") as f:
+        return f.read(2) == b"#!"
+
+
+def sign_darwin_dir(release_dir):
+    bin_dir = os.path.join(release_dir, "bin")
+    if not os.path.isdir(bin_dir):
+        raise ValueError(f"{release_dir}: missing bin/ directory")
+    for name in sorted(os.listdir(bin_dir)):
+        path = os.path.join(bin_dir, name)
+        if os.path.islink(path) or not os.path.isfile(path):
+            continue
+        if name == "fleet-upgrade" and is_shell_script(path):
+            continue
+        sign_macho_file(path)
+
+
+def verify_darwin_dir(arch, release_dir):
+    bin_dir = os.path.join(release_dir, "bin")
+    if not os.path.isdir(bin_dir):
+        raise ValueError(f"{release_dir}: missing bin/ directory")
+    bin_real = os.path.realpath(bin_dir)
+    for req in ("fleetd", "fabd", "fleet", "fab"):
+        p = os.path.join(bin_dir, req)
+        if not os.path.exists(p):
+            raise ValueError(f"{release_dir}: missing required binary bin/{req}")
+        resolved = os.path.realpath(p)
+        if not (resolved == bin_real or resolved.startswith(bin_real + os.sep)):
+            raise ValueError(f"{release_dir}: bin/{req} resolves outside bin/")
+        if not os.path.isfile(resolved):
+            raise ValueError(f"{release_dir}: bin/{req} is not a regular file")
+
+    checked = 0
+    for name in sorted(os.listdir(bin_dir)):
+        path = os.path.join(bin_dir, name)
+        if os.path.islink(path):
+            resolved = os.path.realpath(path)
+            if not (resolved == bin_real or resolved.startswith(bin_real + os.sep)) or not os.path.isfile(resolved):
+                raise ValueError(f"{release_dir}: bin/{name} symlink target invalid")
+            continue
+        if not os.path.isfile(path):
+            raise ValueError(f"{release_dir}: bin/{name} is not a regular file")
+        if name == "fleet-upgrade" and is_shell_script(path):
+            continue
+        verify_macho_file(arch, path)
+        checked += 1
+
+    if checked == 0:
+        raise ValueError(f"{release_dir}: no Mach-O binaries found in bin/")
+
+
+def main(argv):
+    if len(argv) < 2:
+        raise ValueError("internal macho_tool: missing mode")
+    mode = argv[1]
+    if mode == "verify-file":
+        if len(argv) < 4:
+            raise ValueError("usage: --verify-macho arm64|x86_64 FILE...")
+        arch = argv[2]
+        for path in argv[3:]:
+            verify_macho_file(arch, path)
+    elif mode == "sign-file":
+        if len(argv) < 3:
+            raise ValueError("usage: --sign-macho FILE...")
+        for path in argv[2:]:
+            sign_macho_file(path)
+    elif mode == "sign-dir":
+        if len(argv) != 3:
+            raise ValueError("internal macho_tool: sign-dir DIR")
+        sign_darwin_dir(argv[2])
+    elif mode == "verify-dir":
+        if len(argv) != 4:
+            raise ValueError("internal macho_tool: verify-dir ARCH DIR")
+        verify_darwin_dir(argv[2], argv[3])
+    else:
+        raise ValueError(f"internal macho_tool: unknown mode {mode}")
+
+
+if __name__ == "__main__":
+    try:
+        main(sys.argv)
+    except (ValueError, OSError, struct.error) as exc:
+        sys.exit(f"package-release: macho check failed: {exc}")
+PY
+}
+
+stamp_install_dir() {
+    dir=$1
+    [ -d "$dir" ] || { printf 'package-release: --stamp-install: %s is not a directory\n' "$dir" >&2; exit 2; }
+    [ -f "$dir/install" ] || { printf 'package-release: --stamp-install: %s/install not found\n' "$dir" >&2; exit 1; }
+    grep -qE "^prebuilt_commit='[^']+'$" "$dir/install" || {
+        printf 'package-release: --stamp-install: %s/install has no prebuilt_commit\n' "$dir" >&2
+        exit 1
+    }
+    for archive in "$dir"/fleet-*.tar.gz; do
+        [ -f "$archive" ] || continue
+        case "$(basename -- "$archive")" in
+            fleet-darwin-arm64.tar.gz|fleet-darwin-x86_64.tar.gz|fleet-linux-aarch64.tar.gz|fleet-linux-x86_64.tar.gz) ;;
+            *) printf 'package-release: --stamp-install: unknown archive %s\n' "$(basename -- "$archive")" >&2; exit 1 ;;
+        esac
+    done
+    sha_linux_x86_64=''
+    sha_linux_aarch64=''
+    sha_darwin_arm64=''
+    sha_darwin_x86_64=''
+    archives=''
+    for name in fleet-darwin-arm64.tar.gz fleet-darwin-x86_64.tar.gz fleet-linux-aarch64.tar.gz fleet-linux-x86_64.tar.gz; do
+        [ -f "$dir/$name" ] || continue
+        sum=$(sha256sum <"$dir/$name" | cut -d' ' -f1)
+        case "$name" in
+            fleet-linux-x86_64.tar.gz)  sha_linux_x86_64=$sum ;;
+            fleet-linux-aarch64.tar.gz) sha_linux_aarch64=$sum ;;
+            fleet-darwin-arm64.tar.gz)  sha_darwin_arm64=$sum ;;
+            fleet-darwin-x86_64.tar.gz) sha_darwin_x86_64=$sum ;;
+        esac
+        archives="$archives $name"
+    done
+    [ -n "$archives" ] || { printf 'package-release: --stamp-install: no fleet-*.tar.gz archives in %s\n' "$dir" >&2; exit 1; }
+    tmp="$dir/.install.stamp.$$"
+    sed -e "s|^prebuilt_sha256='[^']*'$|prebuilt_sha256='$sha_linux_x86_64'|" \
+        -e "s|^prebuilt_sha256_linux_aarch64='[^']*'$|prebuilt_sha256_linux_aarch64='$sha_linux_aarch64'|" \
+        -e "s|^prebuilt_sha256_darwin_arm64='[^']*'$|prebuilt_sha256_darwin_arm64='$sha_darwin_arm64'|" \
+        -e "s|^prebuilt_sha256_darwin_x86_64='[^']*'$|prebuilt_sha256_darwin_x86_64='$sha_darwin_x86_64'|" \
+        -e "s|^prebuilt_file='[^']*'$|prebuilt_file='fleet-linux-x86_64.tar.gz'|" \
+        "$dir/install" >"$tmp"
+    for check_pair in \
+        "prebuilt_sha256=$sha_linux_x86_64" \
+        "prebuilt_sha256_linux_aarch64=$sha_linux_aarch64" \
+        "prebuilt_sha256_darwin_arm64=$sha_darwin_arm64" \
+        "prebuilt_sha256_darwin_x86_64=$sha_darwin_x86_64"; do
+        k=${check_pair%%=*}
+        v=${check_pair#*=}
+        grep -qF -- "${k}='${v}'" "$tmp" || {
+            rm -f -- "$tmp"
+            printf 'package-release: --stamp-install: %s/install did not accept %s\n' "$dir" "$k" >&2
+            exit 1
+        }
+    done
+    chmod 0755 "$tmp"
+    mv -f -- "$tmp" "$dir/install"
+    # shellcheck disable=SC2086
+    ( cd "$dir" && sha256sum -- $archives install >SHA256SUMS )
+    printf 'package-release: stamped %s/install and SHA256SUMS for:%s\n' "$dir" "$archives"
+}
+
+usage() {
+    printf 'usage: sh scripts/package-release [--target TARGET] TAG OUT [STAGED]\n' >&2
+    exit 2
+}
+
+target=''
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+        --stamp-install)
+            shift
+            [ "$#" -eq 1 ] || { printf 'usage: sh scripts/package-release --stamp-install DIR\n' >&2; exit 2; }
+            stamp_install_dir "$1"
+            exit 0
+            ;;
+        --verify-macho)
+            shift
+            [ "$#" -ge 2 ] || { printf 'usage: sh scripts/package-release --verify-macho arm64|x86_64 FILE...\n' >&2; exit 2; }
+            macho_tool verify-file "$@"
+            exit 0
+            ;;
+        --sign-macho)
+            shift
+            [ "$#" -ge 1 ] || { printf 'usage: sh scripts/package-release --sign-macho FILE...\n' >&2; exit 2; }
+            macho_tool sign-file "$@"
+            exit 0
+            ;;
+        --target)
+            [ "$#" -ge 2 ] || usage
+            target=$2
+            shift 2
+            ;;
+        --target=*)
+            target=${1#--target=}
+            shift
+            ;;
+        --)
+            shift
+            break
+            ;;
+        -*)
+            usage
+            ;;
+        *)
+            break
+            ;;
+    esac
+done
+
+[ "$#" = 2 ] || [ "$#" = 3 ] || usage
+if [ -z "$target" ]; then
+    case "${FLEET_RELEASE_ARCH:-x86_64}" in
+        x86_64)  target=x86_64-unknown-linux-musl ;;
+        aarch64) target=aarch64-unknown-linux-musl ;;
+        *) printf 'package-release: unsupported FLEET_RELEASE_ARCH: %s (expected x86_64 or aarch64)\n' "$FLEET_RELEASE_ARCH" >&2; exit 2 ;;
+    esac
+fi
+case "$target" in
+    x86_64-unknown-linux-musl)
+        is_darwin=0
+        goarch=amd64
+        file=fleet-linux-x86_64.tar.gz
+        ;;
+    aarch64-unknown-linux-musl)
+        is_darwin=0
+        goarch=arm64
+        file=fleet-linux-aarch64.tar.gz
+        ;;
+    aarch64-apple-darwin)
+        is_darwin=1
+        darwin_arch=arm64
+        zig_target=aarch64-macos.11.0
+        goarch=arm64
+        file=fleet-darwin-arm64.tar.gz
+        ;;
+    x86_64-apple-darwin)
+        is_darwin=1
+        darwin_arch=x86_64
+        zig_target=x86_64-macos.11.0
+        goarch=amd64
+        file=fleet-darwin-x86_64.tar.gz
+        ;;
+    *)
+        printf 'package-release: unsupported --target %s (expected x86_64-unknown-linux-musl, aarch64-unknown-linux-musl, aarch64-apple-darwin, or x86_64-apple-darwin)\n' "$target" >&2
+        exit 2
+        ;;
+esac
 tag=$1
 case $tag in ''|-*|*[!0-9A-Za-z._-]*) printf 'package-release: %s is no tag name\n' "$tag" >&2; exit 2 ;; esac
 official=https://github.com/akapug/fleet/releases/download
@@ -27,7 +552,6 @@ commit=$(git_ rev-parse HEAD)
 # The folder is named after the commit, so the commit must be what was built.
 [ -z "$(git_ status --porcelain --untracked-files=no)" ] || { printf 'package-release: %s has uncommitted changes\n' "$root" >&2; exit 1; }
 [ ! -e "$2" ] || { printf 'package-release: %s exists already\n' "$2" >&2; exit 1; }
-file=fleet-linux-x86_64.tar.gz
 work=$(mktemp -d)
 trap 'rm -rf -- "$work"' EXIT
 trap 'exit 1' HUP INT TERM
@@ -38,6 +562,7 @@ printf '%s/\n' "$root" >"$named"
 # With these versions this commit packs to the same bytes in any folder; another build of cc or ld gives other bytes.
 # docs/install.md tells everyone how to repeat the official release, so it is only made with the versions named there.
 built_with() {
+    [ "$target" = x86_64-unknown-linux-musl ] || return 0
     [ "$url" = "$official/$tag" ] && ! cmp -s "$root/scripts/release-built-with" "$1" || return 0
     {
         printf 'package-release: a release for %s is built with\n' "$official"; sed 's/^/    /' "$root/scripts/release-built-with"
@@ -46,10 +571,19 @@ built_with() {
     } >&2
     exit 1
 }
-# The programs say the version of rust/Cargo.toml (fleetd --version), so an official tag must be that version.
+# The programs say the version of rust/Cargo.toml (fleetd --version), so an official tag names that version: v$version, or a
+# nightly tag of that number, v$version and more after a dash (v0.1.2-nightly.7), the shape scripts/public-release reads as a
+# nightly (NIGHTLY). Which nightly tags may be published is public-release's to say (release.nightly_tags); a clone of the
+# public copy has neither that script nor the setting, and it must pack a published nightly to the same bytes
+# (docs/install.md, "Check a release yourself"). So here a tag only may not name another version than the programs say.
+version=$(sed -n '/^\[workspace\.package\]/,/^\[/s/^version = "\(.*\)"$/\1/p' "$root/rust/Cargo.toml" 2>/dev/null) || version=
 if [ "$url" = "$official/$tag" ]; then
-    version=$(sed -n '/^\[workspace\.package\]/,/^\[/s/^version = "\(.*\)"$/\1/p' "$root/rust/Cargo.toml") || version=
-    if [ "$tag" != "v$version" ]; then
+    case $tag in
+        "v$version") tagged=1 ;;
+        "v$version"-?*) case $version in *[!0-9.]*|.*|*.|*..*|*.*.*.*) tagged=0 ;; *.*.*) tagged=1 ;; *) tagged=0 ;; esac ;;
+        *) tagged=0 ;;
+    esac
+    if [ -z "$version" ] || [ "$tagged" = 0 ]; then
         printf 'package-release: the tag is %s, and the programs would say %s (rust/Cargo.toml). Nothing was packed.\n' "$tag" "${version:-no version}" >&2
         exit 1
     fi
@@ -57,13 +591,114 @@ fi
 if [ "$#" = 3 ]; then
     built_with "$3/BUILT-WITH" "$3 was built with (its BUILT-WITH)"
     cp -R -- "$3" "$work/$commit"
+elif [ "$is_darwin" = 1 ]; then
+    zig=${ZIG:-$(command -v zig 2>/dev/null || true)}
+    if [ -z "$zig" ] && [ -x "$HOME/.local/bin/zig" ]; then
+        zig="$HOME/.local/bin/zig"
+    fi
+    [ -n "$zig" ] && [ -x "$zig" ] || { printf 'package-release: zig not found (set ZIG or install zig on PATH)\n' >&2; exit 1; }
+    zig_real=$(readlink -f -- "$zig" 2>/dev/null || printf '%s' "$zig")
+    zig_dir=$(dirname -- "$zig_real")
+    {
+        ( cd "$root/rust" && rustc --version )
+        go version
+        printf 'zig %s\n' "$("$zig" version)"
+        printf 'target %s\n' "$target"
+    } >"$work/built-with"
+    cargo_home=${CARGO_HOME:-$HOME/.cargo}
+    real_sysroot=$(cd "$root/rust" && rustc --print sysroot)
+    sysroot=$real_sysroot
+    sysroot_flag=''
+    if [ -n "${DARWIN_RUST_SYSROOT:-}" ] && [ -d "$DARWIN_RUST_SYSROOT/lib/rustlib/$target" ]; then
+        sysroot=$DARWIN_RUST_SYSROOT
+        sysroot_flag="--sysroot=$sysroot "
+    elif [ ! -d "$real_sysroot/lib/rustlib/$target" ]; then
+        printf 'package-release: rust-std for %s is not installed in %s (run: rustup target add %s, or set DARWIN_RUST_SYSROOT)\n' \
+            "$target" "$real_sysroot" "$target" >&2
+        exit 1
+    fi
+    std=/rustc/$(cd "$root/rust" && rustc -vV | sed -n 's/^commit-hash: //p')
+    CARGO_TARGET_DIR=${CARGO_TARGET_DIR:-$root/rust/target}
+    CARGO_BUILD_BUILD_DIR=$CARGO_TARGET_DIR
+    export CARGO_TARGET_DIR CARGO_BUILD_BUILD_DIR
+    printf '%s/\n' "$cargo_home" "$sysroot" "$real_sysroot" "$CARGO_TARGET_DIR/$target" >>"$named"
+
+    mkdir -p "$work/zig-bin" "$work/zig-cache/global" "$work/zig-cache/local"
+    cat >"$work/zig-bin/zig-cc" <<EOF
+#!/usr/bin/env bash
+set -euo pipefail
+args=()
+skip_next=0
+for arg in "\$@"; do
+    if [ "\$skip_next" = "1" ]; then
+        skip_next=0
+        continue
+    fi
+    case "\$arg" in
+        --target=*) continue ;;
+        -target|-arch) skip_next=1; continue ;;
+        -mmacosx-version-min=*) continue ;;
+        # rust/vendor/libc/src/unix/bsd/apple/mod.rs:5545 links unused deprecated iconv*; zig cc lacks libiconv.tbd.
+        -liconv) continue ;;
+    esac
+    args+=("\$arg")
+done
+exec "$zig" cc -target "$zig_target" "\${args[@]}"
+EOF
+    chmod 0755 "$work/zig-bin/zig-cc"
+    cat >"$work/zig-bin/zig-ar" <<EOF
+#!/usr/bin/env bash
+exec "$zig" ar "\$@"
+EOF
+    chmod 0755 "$work/zig-bin/zig-ar"
+
+    cc_flags="-ffile-prefix-map=$root=. -ffile-prefix-map=$cargo_home=/cargo -ffile-prefix-map=$CARGO_TARGET_DIR=target -ffile-prefix-map=$zig_dir=/zig"
+    rust_flags="${sysroot_flag}-C link-arg=-Wl,-headerpad,0x100 --remap-path-prefix=$root=. --remap-path-prefix=$cargo_home=/cargo --remap-path-prefix=$sysroot=/rust --remap-path-prefix=$sysroot/lib/rustlib/src/rust=$std --remap-path-prefix=$CARGO_TARGET_DIR=target"
+    if [ "$target" = aarch64-apple-darwin ]; then
+        ( cd "$root/rust" && \
+            ZIG_GLOBAL_CACHE_DIR="$work/zig-cache/global" ZIG_LOCAL_CACHE_DIR="$work/zig-cache/local" \
+            MACOSX_DEPLOYMENT_TARGET=11.0 \
+            CC_aarch64_apple_darwin="$work/zig-bin/zig-cc" \
+            AR_aarch64_apple_darwin="$work/zig-bin/zig-ar" \
+            CFLAGS_aarch64_apple_darwin="$cc_flags" \
+            CARGO_TARGET_AARCH64_APPLE_DARWIN_LINKER="$work/zig-bin/zig-cc" \
+            RUSTFLAGS="$rust_flags" CARGO_PROFILE_RELEASE_STRIP=debuginfo \
+            cargo build --locked --release --target "$target" -p fleetd-front --bin fleetd -p fleetd-fab --bin fabd )
+    else
+        ( cd "$root/rust" && \
+            ZIG_GLOBAL_CACHE_DIR="$work/zig-cache/global" ZIG_LOCAL_CACHE_DIR="$work/zig-cache/local" \
+            MACOSX_DEPLOYMENT_TARGET=11.0 \
+            CC_x86_64_apple_darwin="$work/zig-bin/zig-cc" \
+            AR_x86_64_apple_darwin="$work/zig-bin/zig-ar" \
+            CFLAGS_x86_64_apple_darwin="$cc_flags" \
+            CARGO_TARGET_X86_64_APPLE_DARWIN_LINKER="$work/zig-bin/zig-cc" \
+            RUSTFLAGS="$rust_flags" CARGO_PROFILE_RELEASE_STRIP=debuginfo \
+            cargo build --locked --release --target "$target" -p fleetd-front --bin fleetd -p fleetd-fab --bin fabd )
+    fi
+    mkdir "$work/$commit"
+    FLEET_RELEASE_HOME_REPO='' FLEET_RELEASE_VERSION="$version" GOOS=darwin GOARCH="$goarch" GOFLAGS=-trimpath \
+        sh "$root/scripts/stage-fleetd" --client \
+        "$CARGO_TARGET_DIR/$target/release/fleetd" "$work/$commit" "$CARGO_TARGET_DIR/$target/release/fabd"
+    # Expose bin/fleet and bin/fab beside bin/fleetd and bin/fabd (fleetc dispatches on argv[0]).
+    ln -sf fleetc "$work/$commit/bin/fleet"
+    ln -sf fleetc "$work/$commit/bin/fab"
+    cp -- "$work/built-with" "$work/$commit/BUILT-WITH"
+    # Ad-hoc code-sign any unsigned Mach-O binaries (x86_64 Zig/Go omit LC_CODE_SIGNATURE by default; arm64 is a no-op).
+    macho_tool sign-dir "$work/$commit"
 else
     {
         ( cd "$root/rust" && rustc --version ); go version; cc --version | sed -n 1p; ld --version | sed -n 1p
-        /lib/ld-musl-x86_64.so.1 2>&1 | sed -n 's/^Version /musl /p'
+        if [ "$target" = x86_64-unknown-linux-musl ]; then
+            /lib/ld-musl-x86_64.so.1 2>&1 | sed -n 's/^Version /musl /p'
+        elif command -v aarch64-linux-musl-gcc >/dev/null 2>&1; then
+            aarch64-linux-musl-gcc --version | sed -n 1p
+        else
+            zig_arm=${ZIG:-$(command -v zig 2>/dev/null || true)}
+            if [ -z "$zig_arm" ] && [ -x "$HOME/.local/bin/zig" ]; then zig_arm="$HOME/.local/bin/zig"; fi
+            [ -z "$zig_arm" ] || [ ! -x "$zig_arm" ] || printf 'zig %s\n' "$("$zig_arm" version)"
+        fi
     } >"$work/built-with"
     built_with "$work/built-with" 'this machine has'
-    target=x86_64-unknown-linux-musl
     cargo_home=${CARGO_HOME:-$HOME/.cargo}
     sysroot=$(cd "$root/rust" && rustc --print sysroot)
     # Where the rust-src component is installed, rustc names the standard library's files there, not by this address.
@@ -74,14 +709,68 @@ else
     CARGO_BUILD_BUILD_DIR=$CARGO_TARGET_DIR
     export CARGO_TARGET_DIR CARGO_BUILD_BUILD_DIR
     printf '%s/\n' "$cargo_home" "$sysroot" "$CARGO_TARGET_DIR/$target" >>"$named"
+    cflags="-ffile-prefix-map=$root=. -ffile-prefix-map=$cargo_home=/cargo -ffile-prefix-map=$CARGO_TARGET_DIR=target"
+    rustflags="--remap-path-prefix=$root=. --remap-path-prefix=$cargo_home=/cargo --remap-path-prefix=$sysroot=/rust --remap-path-prefix=$sysroot/lib/rustlib/src/rust=$std --remap-path-prefix=$CARGO_TARGET_DIR=target"
     # No path of the machine that built it goes into a program: panics and C assertions name files from these roots.
-    ( cd "$root/rust" && CC_x86_64_unknown_linux_musl=musl-gcc CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER=musl-gcc \
-        CFLAGS_x86_64_unknown_linux_musl="-ffile-prefix-map=$root=. -ffile-prefix-map=$cargo_home=/cargo -ffile-prefix-map=$CARGO_TARGET_DIR=target" \
-        RUSTFLAGS="--remap-path-prefix=$root=. --remap-path-prefix=$cargo_home=/cargo --remap-path-prefix=$sysroot=/rust --remap-path-prefix=$sysroot/lib/rustlib/src/rust=$std --remap-path-prefix=$CARGO_TARGET_DIR=target" CARGO_PROFILE_RELEASE_STRIP=debuginfo \
-        cargo build --locked --release --target "$target" -p fleetd-front --bin fleetd -p fleetd-fab --bin fabd )
+    if [ "$target" = x86_64-unknown-linux-musl ]; then
+        ( cd "$root/rust" && CC_x86_64_unknown_linux_musl=musl-gcc CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER=musl-gcc \
+            CFLAGS_x86_64_unknown_linux_musl="$cflags" \
+            RUSTFLAGS="$rustflags" CARGO_PROFILE_RELEASE_STRIP=debuginfo \
+            cargo build --locked --release --target "$target" -p fleetd-front --bin fleetd -p fleetd-fab --bin fabd )
+    else
+        if command -v aarch64-linux-musl-gcc >/dev/null 2>&1; then
+            cc_arm64=aarch64-linux-musl-gcc
+            cxx_arm64=aarch64-linux-musl-g++
+            ar_arm64=aarch64-linux-musl-ar
+            linker_arm64=aarch64-linux-musl-gcc
+            extra_rustflags="-C target-feature=+crt-static"
+            extra_cflags=""
+        else
+            zig=${ZIG:-$(command -v zig 2>/dev/null || true)}
+            if [ -z "$zig" ] && [ -x "$HOME/.local/bin/zig" ]; then zig="$HOME/.local/bin/zig"; fi
+            [ -n "$zig" ] && [ -x "$zig" ] || { printf 'package-release: aarch64 build needs aarch64-linux-musl-gcc or zig on PATH\n' >&2; exit 1; }
+            mkdir -p "$work/zig-bin" "$work/zig-cache"
+            for tool in cc c++; do
+                name=$tool; [ "$tool" = "c++" ] && name=cxx
+                cat >"$work/zig-bin/$name" <<EOF
+#!/bin/sh
+n=\$#
+skip=0
+while [ "\$n" -gt 0 ]; do
+    a=\$1; shift; n=\$((n - 1))
+    if [ "\$skip" = 1 ]; then skip=0; continue; fi
+    case "\$a" in
+        --target=*) continue ;;
+        -target|--target) skip=1; continue ;;
+    esac
+    set -- "\$@" "\$a"
+done
+exec "$zig" $tool -target aarch64-linux-musl "\$@"
+EOF
+            done
+            printf '#!/bin/sh\nexec "%s" ar "$@"\n' "$zig" >"$work/zig-bin/ar"
+            chmod 0755 "$work/zig-bin/cc" "$work/zig-bin/cxx" "$work/zig-bin/ar"
+            cc_arm64="$work/zig-bin/cc"
+            cxx_arm64="$work/zig-bin/cxx"
+            ar_arm64="$work/zig-bin/ar"
+            linker_arm64=rust-lld
+            extra_rustflags="-C linker-flavor=ld.lld -C target-feature=+crt-static"
+            zig_real=$(readlink -f -- "$zig" 2>/dev/null || printf '%s' "$zig")
+            zig_dir=$(dirname -- "$zig_real")
+            zig_root=$(CDPATH='' cd -- "$zig_dir/.." && pwd -P)
+            extra_cflags=" -ffile-prefix-map=$zig_dir=/zig -ffile-prefix-map=$zig_root=/zig"
+            export ZIG_GLOBAL_CACHE_DIR="$work/zig-cache" ZIG_LOCAL_CACHE_DIR="$work/zig-cache"
+        fi
+        ( cd "$root/rust" && CC_aarch64_unknown_linux_musl="$cc_arm64" CXX_aarch64_unknown_linux_musl="$cxx_arm64" \
+            AR_aarch64_unknown_linux_musl="$ar_arm64" CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER="$linker_arm64" \
+            CFLAGS_aarch64_unknown_linux_musl="$cflags$extra_cflags" \
+            RUSTFLAGS="$rustflags $extra_rustflags" CARGO_PROFILE_RELEASE_STRIP=debuginfo \
+            cargo build --locked --release --target "$target" -p fleetd-front --bin fleetd -p fleetd-fab --bin fabd )
+    fi
     mkdir "$work/$commit"
     # Set and empty: the packed release names no checkout as its home.
-    FLEET_RELEASE_HOME_REPO='' GOFLAGS=-trimpath sh "$root/scripts/stage-fleetd" --client \
+    GOOS=linux GOARCH="$goarch" FLEET_RELEASE_HOME_REPO='' FLEET_RELEASE_VERSION="$version" GOFLAGS=-trimpath \
+        sh "$root/scripts/stage-fleetd" --client \
         "$CARGO_TARGET_DIR/$target/release/fleetd" "$work/$commit" "$CARGO_TARGET_DIR/$target/release/fabd"
     cp -- "$work/built-with" "$work/$commit/BUILT-WITH"
 fi
@@ -102,6 +791,9 @@ sed -e "s|^installed_page=''$|installed_page='${url%/*}'|" -e "s|^installed_time
 [ "$(grep -cE "^installed_(page|time)='[^']+'$" "$work/$commit/bin/fleet-upgrade")" = 2 ] || { printf 'package-release: scripts/fleet-upgrade did not take the release values\n' >&2; exit 1; }
 chmod 0755 "$work/$commit/bin/fleet-upgrade"
 grep -qF -- "\"commit\":\"$commit\"" "$work/$commit/artifact-manifest.json" || { printf 'package-release: the staged release is not of commit %s\n' "$commit" >&2; exit 1; }
+if [ "$is_darwin" = 1 ]; then
+    macho_tool verify-dir "$darwin_arch" "$work/$commit"
+fi
 if grep -rlaF -f "$named" -- "$work/$commit" >&2; then
     printf 'package-release: the files above name a folder of this machine; nothing was packed\n' >&2
     exit 1
@@ -111,10 +803,22 @@ tar -C "$work" --sort=name --mode=u=rwX,go=rX --owner=0 --group=0 --numeric-owne
 mkdir -- "$2"
 out=$(CDPATH='' cd -- "$2" && pwd -P)
 gzip -9n <"$work/release.tar" >"$out/$file"
-sum=$(sha256sum <"$out/$file" | cut -d' ' -f1)
-sed -e "s|^prebuilt_commit=''$|prebuilt_commit='$commit'|" -e "s|^prebuilt_sha256=''$|prebuilt_sha256='$sum'|" \
-    -e "s|^prebuilt_url=''$|prebuilt_url='$url'|" -e "s|^prebuilt_time=''.*|prebuilt_time='$time'|" "$root/scripts/install" >"$out/install"
-[ "$(grep -cE "^prebuilt_(commit|sha256|url|time)='[^']+'$" "$out/install")" = 4 ] || { printf 'package-release: scripts/install did not take the release values\n' >&2; exit 1; }
-chmod 0755 "$out/install"
-( cd "$out" && sha256sum -- "$file" install >SHA256SUMS )
-printf 'package-release: %s of commit %s in %s; it installs from %s/install\n' "$tag" "$commit" "$out" "$url"
+if [ "$is_darwin" = 1 ]; then
+    ( cd "$out" && sha256sum -- "$file" >SHA256SUMS )
+    printf 'package-release: %s (%s) of commit %s in %s (%s)\n' "$tag" "$target" "$commit" "$out" "$file"
+else
+    sum=$(sha256sum <"$out/$file" | cut -d' ' -f1)
+    if [ "$target" = aarch64-unknown-linux-musl ]; then
+        sed -e "s|^prebuilt_commit=''$|prebuilt_commit='$commit'|" -e "s|^prebuilt_sha256=''$|prebuilt_sha256='$sum'|" \
+            -e "s|^prebuilt_sha256_linux_aarch64=''$|prebuilt_sha256_linux_aarch64='$sum'|" \
+            -e "s|^prebuilt_url=''$|prebuilt_url='$url'|" -e "s|^prebuilt_time=''.*|prebuilt_time='$time'|" \
+            -e "s|^prebuilt_file='fleet-linux-x86_64\.tar\.gz'$|prebuilt_file='$file'|" "$root/scripts/install" >"$out/install"
+    else
+        sed -e "s|^prebuilt_commit=''$|prebuilt_commit='$commit'|" -e "s|^prebuilt_sha256=''$|prebuilt_sha256='$sum'|" \
+            -e "s|^prebuilt_url=''$|prebuilt_url='$url'|" -e "s|^prebuilt_time=''.*|prebuilt_time='$time'|" "$root/scripts/install" >"$out/install"
+    fi
+    [ "$(grep -cE "^prebuilt_(commit|sha256|url|time)='[^']+'$" "$out/install")" = 4 ] || { printf 'package-release: scripts/install did not take the release values\n' >&2; exit 1; }
+    chmod 0755 "$out/install"
+    ( cd "$out" && sha256sum -- "$file" install >SHA256SUMS )
+    printf 'package-release: %s of commit %s in %s; it installs from %s/install\n' "$tag" "$commit" "$out" "$url"
+fi

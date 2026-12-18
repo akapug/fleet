@@ -1,9 +1,4 @@
-//! Writes tests/suite.rs's module list: one `#[path] mod` for every `tests/*.rs` but suite.rs itself, sorted by name, into
-//! OUT_DIR/suite_mods.rs, which suite.rs `include!`s. A port adds its tooth as one new file under tests/ and touches no
-//! shared file: the hand-kept list it replaces took an appended line from every port, so tips built in parallel conflicted
-//! on it (12-12: four pool tips CONFLICTED in one pass, meta df922468). The suite stays one test binary, and each
-//! module keeps its file's name, so a test's path (`<file stem>::<test>`) is what the hand list gave it.
-//! checks/unwired.go and ledger/owed_census.py read a suite that includes suite_mods.rs as naming every tests/*.rs.
+//! Writes tests/suite.rs's module list: one `#[path] mod` for every `tests/*.rs` but suite.rs itself, sorted by name, into OUT_DIR/suite_mods.rs, which suite.rs `include!`s.
 
 use std::path::Path;
 use std::{env, fs};

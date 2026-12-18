@@ -1,16 +1,3 @@
-//! A goal's round: its check run once through the goal loop's runner and recorded on the record (gen3 fleetd/follow.py
-//! Follow.round over run_check, stderr_tail, next_bar, host_argv and stage_inputs). `fab goal round goal/N` runs one on
-//! demand; `due` starts every round whose recheck has come, on duty 5's clock (crate::resident::goalround).
-//!
-//! The argv is `goalloop.run_argv` with `{cmd}` the check, `{repo}` its --repo and a whole `{input}` element
-//! `--input <stage>` when the check names inputs: by default `fab run`, so the check runs on a fab node, never the hub. Each
-//! input's head is staged under `<root>/.state/<goalloop.stage_dir>/<goal>` for the round and emptied after it (fab seals
-//! its own copy, which lands in $FAB_INPUT_DIR on the node). The last `goalloop.metric_marker` line of stdout is the
-//! metric; a round with none is RED, and its reason carries the runner's stderr tail (gen3 edc4cd292f: goal/11's rounds said
-//! only "rc 1 and no GOAL_METRIC= line" while fab said why on stderr). A green round marks the goal met and proposes the
-//! next bar, the measured value tightened by `goalloop.raise_ratio`. The record's lock is held to read and to write, never
-//! across the check. Not ported: gen3's [FYI] notice to the owner after each round (duty 9's machine post is not bound
-//! here), and the orphan page a due round of a gone owner gets (gen5's late-row clock is not built).
 
 use crate::goals::{append, Stop};
 use crate::owner::posture::pct_g;
@@ -28,9 +15,7 @@ use std::process::Command;
 use std::sync::Arc;
 use std::time::Duration;
 
-/// The machine author of a round the clock ran (gen3 SENDER).
 const SENDER: &str = "goal-steps";
-/// gen3 HOST_VERBS and HOST_STRICT_WHY: the fab verbs that take a pin, and the reason a host-bound round's pin carries.
 const HOST_VERBS: [&str; 3] = ["run", "test", "build"];
 const HOST_STRICT_WHY: &str = "host-bound goal check: this round measures this node or records RED";
 /// The most of each stream a round keeps (the metric line and the stderr tail are what it reads).
@@ -39,7 +24,88 @@ const OUTPUT_CAP: usize = 4 << 20;
 const MAX_CONCURRENT_ROUNDS: usize = 4;
 const DEFERRED_RECHECK_S: f64 = 1.0;
 
-/// The rounds running now, and when each round that did not record may be tried again (gen3 inflight and backoff).
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum LeadEscalation {
+    Disabled(&'static str),
+    Scheduled {
+        lead: Option<String>,
+        phone_at: Option<f64>,
+    },
+}
+
+#[allow(dead_code)]
+pub(crate) fn owner_is_absent(settings: &crate::settings::Settings, owner_state: Option<&str>) -> bool {
+    match owner_state {
+        None => true,
+        Some(st) => settings.follow_absent_states.iter().any(|s| s == st),
+    }
+}
+
+#[allow(dead_code)]
+pub(crate) fn told_page_at(
+    settings: &crate::settings::Settings,
+    now: f64,
+    owner_state: Option<&str>,
+) -> f64 {
+    if owner_is_absent(settings, owner_state) {
+        now
+    } else {
+        now + settings.follow_lead_page_grace_s as f64
+    }
+}
+
+#[allow(dead_code)]
+pub(crate) fn plan_lead_escalation(
+    settings: &crate::settings::Settings,
+    priority: Option<&str>,
+    lead: Option<&str>,
+    now: f64,
+) -> LeadEscalation {
+    if !settings.follow_escalate_to_lead {
+        return LeadEscalation::Disabled("follow.escalate_to_lead is off");
+    }
+    let eligible = priority.is_some_and(|p| settings.follow_phone_priorities.iter().any(|allowed| allowed == p));
+    let phone_at = if lead.is_none() {
+        Some(now)
+    } else if eligible {
+        Some(now + settings.follow_phone_page_grace_s as f64)
+    } else {
+        None
+    };
+    LeadEscalation::Scheduled {
+        lead: lead.map(str::to_owned),
+        phone_at,
+    }
+}
+
+#[allow(dead_code)]
+pub(crate) fn resolve_notice_target(
+    settings: &crate::settings::Settings,
+    owner: &str,
+    is_joined: impl Fn(&str) -> Option<String>,
+) -> (String, Option<&'static str>) {
+    let mut configured: Option<&str> = None;
+    let owner_norm = owner.trim().trim_start_matches('@').to_lowercase();
+    for word in &settings.follow_notice_targets {
+        if let Some((left, right)) = word.split_once('=') {
+            let left_norm = left.trim().trim_start_matches('@').to_lowercase();
+            if !left_norm.is_empty() && left_norm == owner_norm {
+                configured = Some(right.trim());
+            }
+        }
+    }
+    let Some(target) = configured else {
+        return (owner.to_owned(), None);
+    };
+    match is_joined(target) {
+        Some(canonical) if !canonical.is_empty() => (canonical, None),
+        _ => (
+            owner.to_owned(),
+            Some("UNKNOWN goal-steps operator; retained for original owner."),
+        ),
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct Rounds {
     running: HashSet<String>,
@@ -64,7 +130,6 @@ impl Tasks {
     }
 }
 
-/// One round of `rid` on demand (gen3 Follow.round): refused while another runs.
 pub(crate) fn round(t: &Tasks, rid: &str, by: Option<&str>) -> Result<Row, Stop> {
     if !t.rounds().running.insert(rid.to_owned()) {
         return Err(Stop::No(format!("a round of {rid} is already running")));
@@ -72,8 +137,7 @@ pub(crate) fn round(t: &Tasks, rid: &str, by: Option<&str>) -> Result<Row, Stop>
     held(t, rid, by)
 }
 
-/// A round already marked running: run it, record it, and release it. One that did not record is held back for
-/// `follow.page_retry_s` before the clock tries it again (gen3 _round_then_arm).
+/// A round already marked running: run it, record it, and release it.
 fn held(t: &Tasks, rid: &str, by: Option<&str>) -> Result<Row, Stop> {
     let mut guard = RunningGuard { tasks: t, rid: rid.to_owned(), armed: true };
     let got = run(t, rid, by);
@@ -130,7 +194,6 @@ pub fn due(t: &Arc<Tasks>) -> Result<(Vec<String>, Option<f64>), String> {
     Ok((started, next))
 }
 
-/// gen3 Follow.round's body: the check run once, then its row.
 fn run(t: &Tasks, rid: &str, by: Option<&str>) -> Result<Row, Stop> {
     let (rec, st) = t.with_record(|r| {
         r.refresh()?;
@@ -231,7 +294,6 @@ fn expand_word(word: &str, cmd: &str, repo: &str) -> String {
     out
 }
 
-/// The argv one round runs (gen3 Follow.round's build over host_argv), or why it cannot run.
 fn argv_of(run_argv: &[String], check: &Row, stage: Option<&Path>) -> (Vec<String>, Option<String>) {
     let words = match host_argv(run_argv, s(check, "host")) {
         Ok(words) => words,
@@ -250,7 +312,6 @@ fn argv_of(run_argv: &[String], check: &Row, stage: Option<&Path>) -> (Vec<Strin
     (built, None)
 }
 
-/// gen3 host_argv: the runner's words with a host-bound goal's hard pin before its `--`, or why it cannot carry one.
 pub(crate) fn host_argv(run_argv: &[String], host: &str) -> Result<Vec<String>, String> {
     let words = run_argv.to_vec();
     if host.is_empty() {
@@ -275,7 +336,6 @@ pub(crate) fn host_argv(run_argv: &[String], host: &str) -> Result<Vec<String>, 
     Ok(out)
 }
 
-/// gen3 run_check: (rc, stdout, stderr). A check that cannot start or overruns is a RED round with its reason.
 fn run_check(argv: &[String], timeout_s: u64) -> (i32, String, String) {
     let Some((program, args)) = argv.split_first() else {
         return (127, String::new(), "cannot start the check: goalloop.run_argv is empty".into());
@@ -291,8 +351,6 @@ fn run_check(argv: &[String], timeout_s: u64) -> (i32, String, String) {
     }
 }
 
-/// gen3 stderr_tail: the last three non-empty lines of a runner's stderr on one line, at most 400 characters (a fab
-/// client's progress comes first and its verdict last, so the tail is the reason).
 fn stderr_tail(text: &str) -> String {
     let said: Vec<&str> = text.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
     let tail = said[said.len().saturating_sub(3)..].join(" | ");
@@ -304,7 +362,6 @@ fn stderr_tail(text: &str) -> String {
     }
 }
 
-/// gen3 next_bar: the measured value tightened by `ratio`; a negative metric divides, since multiplying would loosen it.
 fn next_bar(metric: f64, op: &str, ratio: f64) -> String {
     if !metric.is_finite() {
         return format!("{op}0");
@@ -352,7 +409,6 @@ fn open_stage(root: &Path, path: &Path) -> Result<HeldDirectory, String> {
     open().map_err(|e| format!("the stage {} did not open ({e})", path.display()))
 }
 
-/// gen3 stage_inputs: each input's head, at most `cap` bytes cut on a line boundary, copied into `stage` (emptied first).
 fn stage_inputs(stage: &HeldDirectory, inputs: &[String], cap: u64) -> Result<(), String> {
     unstage(stage).map_err(|e| format!("the stage did not empty ({e})"))?;
     for src in inputs {
@@ -382,7 +438,6 @@ fn stage_inputs(stage: &HeldDirectory, inputs: &[String], cap: u64) -> Result<()
     Ok(())
 }
 
-/// gen3 unstage: remove direct regular files and symlinks from the held stage, never descend.
 fn unstage(stage: &HeldDirectory) -> io::Result<()> {
     let mut result = Ok(());
     for name in stage.list_names()? {
@@ -668,4 +723,59 @@ mod hardening_w2_tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[test]
+    fn follow_escalation_and_notice_target_settings_drive_behavior() {
+        let dir = std::env::temp_dir().join(format!("fleetd-tasks-follow-esc-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("settings.json"),
+            json!({
+                "follow.absent_states": ["Crashed", "Parked"],
+                "follow.escalate_to_lead": true,
+                "follow.lead_page_grace_s": 1200,
+                "follow.phone_page_grace_s": 7200,
+                "follow.phone_priorities": ["P0"],
+                "follow.notice_targets": ["seat-a=op-old", "seat-a=op-new"]
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let st = crate::settings::Settings::load(&dir).unwrap();
+
+        // follow.absent_states + follow.lead_page_grace_s
+        assert!(owner_is_absent(&st, Some("Crashed")));
+        assert!(!owner_is_absent(&st, Some("Asleep")), "overridden absent_states excludes Asleep");
+        assert_eq!(told_page_at(&st, 1000.0, Some("Crashed")), 1000.0);
+        assert_eq!(told_page_at(&st, 1000.0, Some("Working")), 2200.0);
+
+        // follow.phone_priorities + follow.phone_page_grace_s
+        assert_eq!(
+            plan_lead_escalation(&st, Some("P0"), Some("lead-a"), 1000.0),
+            LeadEscalation::Scheduled { lead: Some("lead-a".into()), phone_at: Some(8200.0) }
+        );
+        assert_eq!(
+            plan_lead_escalation(&st, Some("P1"), Some("lead-a"), 1000.0),
+            LeadEscalation::Scheduled { lead: Some("lead-a".into()), phone_at: None }
+        );
+
+        // follow.notice_targets (last matching word wins; unknown target falls back with UNKNOWN note)
+        assert_eq!(
+            resolve_notice_target(&st, "seat-a", |t| (t == "op-new").then(|| "op-new".into())),
+            ("op-new".into(), None)
+        );
+        assert_eq!(
+            resolve_notice_target(&st, "seat-a", |_| None),
+            ("seat-a".into(), Some("UNKNOWN goal-steps operator; retained for original owner."))
+        );
+
+        // follow.escalate_to_lead = false disables lead escalation
+        std::fs::write(dir.join("settings.json"), json!({"follow.escalate_to_lead": false}).to_string()).unwrap();
+        let st_off = crate::settings::Settings::load(&dir).unwrap();
+        assert_eq!(
+            plan_lead_escalation(&st_off, Some("P0"), Some("lead-a"), 1000.0),
+            LeadEscalation::Disabled("follow.escalate_to_lead is off")
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

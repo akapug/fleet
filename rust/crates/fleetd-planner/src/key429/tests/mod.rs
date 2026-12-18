@@ -1,6 +1,3 @@
-//! Port of gen3 `tests/fleetd/test_key429.py` (all 10 test classes, both fixtures:
-//! `tests/fixtures/key429/keygate-answers-2026-11-24.jsonl` and `morph-overload-2026-11-26.jsonl`)
-//! plus the 5 exact text-format oracle assertions moved from the deleted `fleetd-bones` stub.
 
 use super::alarm::{clear_text, overload_text, owner_text, page_text, sustained_text, Pass};
 use super::proxylog::{self, local_stamp, Done, Run};
@@ -85,7 +82,7 @@ fn set_mtime(path: &Path, t: f64) {
 
 fn final_line(t: f64, status: u16, local: bool) -> String {
     let tail = if local {
-        " | refusal_origin_v1=local | response_body=\"[helm proxy: local refusal, nothing sent upstream]\""
+        " | refusal_origin_v1=local | response_body=\"[fleet proxy: local refusal, nothing sent upstream]\""
     } else {
         ""
     };
@@ -237,7 +234,6 @@ fn direct_traffic(n: usize, retried_every: usize, start: f64) -> Vec<Ev> {
     out
 }
 
-/// Runs the real `NODE_SCRIPT` locally in `sh -c` (gen3 `Shipped`), or returns a canned error.
 struct Shipped {
     asked: Vec<(String, Vec<String>)>,
     err: Option<String>,
@@ -288,7 +284,7 @@ fn zai_zones() -> Settings {
 #[test]
 fn a_morph_like_burst_passes_the_line() {
     let f = Fleet::new("burst");
-    f.proxy("ds41f", "fleet-rebuild", &burst(10, 50, 3, 2, NOW), KEY, "morph", NOW);
+    f.proxy("ds41f", "fleet-main", &burst(10, 50, 3, 2, NOW), KEY, "morph", NOW);
     let got = rates(&f.found(), NOW, 10, 8 << 20, None, None, None);
     assert_eq!(got.rows.len(), 1);
     let row = &got.rows[0];
@@ -299,7 +295,7 @@ fn a_morph_like_burst_passes_the_line() {
 #[test]
 fn half_a_percent_does_not() {
     let f = Fleet::new("half");
-    f.proxy("ds41f", "fleet-rebuild", &burst(10, 200, 1, 1, NOW), KEY, "morph", NOW);
+    f.proxy("ds41f", "fleet-main", &burst(10, 200, 1, 1, NOW), KEY, "morph", NOW);
     let got = rates(&f.found(), NOW, 10, 8 << 20, None, None, None);
     let row = &got.rows[0];
     assert_eq!(row.n429, Some(10));
@@ -310,7 +306,7 @@ fn half_a_percent_does_not() {
 #[test]
 fn low_volume_does_not() {
     let f = Fleet::new("low");
-    f.proxy("ds41f", "fleet-rebuild", &[final_line(NOW - 100.0, 200, false), final_line(NOW - 90.0, 200, false), upstream429(NOW - 80.0)], KEY, "morph", NOW);
+    f.proxy("ds41f", "fleet-main", &[final_line(NOW - 100.0, 200, false), final_line(NOW - 90.0, 200, false), upstream429(NOW - 80.0)], KEY, "morph", NOW);
     let got = rates(&f.found(), NOW, 10, 8 << 20, None, None, None);
     let row = &got.rows[0];
     assert_eq!((row.n429, row.attempts), (Some(1), Some(3)));
@@ -320,7 +316,7 @@ fn low_volume_does_not() {
 #[test]
 fn the_key_not_the_seat_two_proxies_on_one_key_sum() {
     let f = Fleet::new("sum");
-    f.proxy("ds41f", "fleet-rebuild", &burst(10, 6, 1, 5, NOW), KEY, "morph", NOW);
+    f.proxy("ds41f", "fleet-main", &burst(10, 6, 1, 5, NOW), KEY, "morph", NOW);
     f.proxy("other", "other-project", &burst(10, 6, 1, 5, NOW), KEY, "morph", NOW);
     let got = rates(&f.found(), NOW, 10, 8 << 20, None, None, None);
     assert_eq!(got.rows.len(), 1);
@@ -364,7 +360,7 @@ fn a_tail_that_misses_the_window_is_unknown_never_zero() {
 #[test]
 fn a_pi_harness_sending_the_key_direct_is_the_same_key() {
     let f = Fleet::new("pi");
-    f.proxy("ds41f", "fleet-rebuild", &burst(10, 8, 0, 1, NOW), KEY, "morph", NOW);
+    f.proxy("ds41f", "fleet-main", &burst(10, 8, 0, 1, NOW), KEY, "morph", NOW);
     let home = f.seats.join("k31");
     std::fs::create_dir_all(home.join("pi")).unwrap();
     let keyfile = home.join("morph.key");
@@ -385,7 +381,7 @@ fn a_pi_harness_sending_the_key_direct_is_the_same_key() {
     set_mtime(&ledger_path, NOW);
     f.record(
         "k31",
-        json!({"harness": "vendor-cli", "project": "fleet-rebuild", "agent_cmd": format!("env PI_LOCAL_MORPH_KEY_FILE={} pi", keyfile.display())}),
+        json!({"harness": "vendor-cli", "project": "fleet-main", "agent_cmd": format!("env PI_LOCAL_MORPH_KEY_FILE={} pi", keyfile.display())}),
     );
     let got = rates(&f.found(), NOW, 10, 8 << 20, None, None, None);
     assert_eq!(got.rows.iter().map(|r| r.cred.as_str()).collect::<Vec<_>>(), vec![cred(KEY).as_str()]);
@@ -1116,7 +1112,7 @@ struct AlarmHarness {
 impl AlarmHarness {
     fn new(tag: &str, extra: &[(&str, Value)]) -> Self {
         let f = Fleet::new(tag);
-        f.record("cred-steward-seat-next", json!({"role": "lead", "project": "fleet-rebuild", "harness": "claude-native"}));
+        f.record("cred-steward-seat-next", json!({"role": "lead", "project": "fleet-main", "harness": "claude-native"}));
         let sent = Arc::new(Mutex::new(Vec::new()));
         let pushed = Arc::new(Mutex::new(Vec::new()));
         let rows = Arc::new(Mutex::new(Rows::default()));
@@ -1179,7 +1175,7 @@ fn synth_row(n429: u64, attempts: u64, project: &str, families: &[&str], ident: 
 fn a_breach_asks_a_hold_then_a_sustained_one_a_pause_then_the_owner_then_clears() {
     let c = cred(KEY);
     let mut h = AlarmHarness::new("lifecycle", &[("bones.key429.share.morph", json!(0.01))]);
-    h.set_rows(vec![synth_row(15, 515, "fleet-rebuild", &["acme-morph-ultra-k31"], &c)]);
+    h.set_rows(vec![synth_row(15, 515, "fleet-main", &["acme-morph-ultra-k31"], &c)]);
     for i in 0..31 {
         h.pass.fire(NOW + i as f64 * 60.0).unwrap();
     }
@@ -1197,7 +1193,7 @@ fn a_breach_asks_a_hold_then_a_sustained_one_a_pause_then_the_owner_then_clears(
     assert_eq!(h.pushed.lock().unwrap().len(), 1);
     assert_eq!(h.pushed.lock().unwrap()[0].1, "storm");
 
-    h.set_rows(vec![synth_row(0, 500, "fleet-rebuild", &["morph"], &c)]);
+    h.set_rows(vec![synth_row(0, 500, "fleet-main", &["morph"], &c)]);
     for i in 31..42 {
         h.pass.fire(NOW + i as f64 * 60.0).unwrap();
     }
@@ -1239,7 +1235,7 @@ fn the_ending_cursor_is_kept_in_the_memo_across_a_restart() {
 #[test]
 fn two_codex_429s_in_112_attempts_are_below_count_not_judged() {
     let mut h = AlarmHarness::new("codex2", &[]);
-    h.set_rows(vec![synth_row(2, 112, "fleet-rebuild", &["codex"], "1a323096+66922177")]);
+    h.set_rows(vec![synth_row(2, 112, "fleet-main", &["codex"], "1a323096+66922177")]);
     for i in 0..31 {
         h.pass.fire(NOW + i as f64 * 60.0).unwrap();
     }
@@ -1255,13 +1251,13 @@ fn two_codex_429s_in_112_attempts_are_below_count_not_judged() {
 fn a_breach_that_falls_back_before_its_windows_are_sustained_never_pages_a_pause() {
     let c = cred(KEY);
     let mut h = AlarmHarness::new("fallback", &[]);
-    h.set_rows(vec![synth_row(15, 515, "fleet-rebuild", &["morph"], &c)]);
+    h.set_rows(vec![synth_row(15, 515, "fleet-main", &["morph"], &c)]);
     for i in 0..15 {
         h.pass.fire(NOW + i as f64 * 60.0).unwrap();
     }
-    h.set_rows(vec![synth_row(0, 515, "fleet-rebuild", &["morph"], &c)]);
+    h.set_rows(vec![synth_row(0, 515, "fleet-main", &["morph"], &c)]);
     h.pass.fire(NOW + 15.0 * 60.0).unwrap();
-    h.set_rows(vec![synth_row(15, 515, "fleet-rebuild", &["morph"], &c)]);
+    h.set_rows(vec![synth_row(15, 515, "fleet-main", &["morph"], &c)]);
     for i in 16..30 {
         h.pass.fire(NOW + i as f64 * 60.0).unwrap();
     }
@@ -1273,10 +1269,10 @@ fn a_breach_that_falls_back_before_its_windows_are_sustained_never_pages_a_pause
 fn codex_reads_its_own_looser_line() {
     let c = cred(KEY);
     let mut h = AlarmHarness::new("codexline", &[("bones.key429.share.codex", json!(0.05)), ("bones.key429.share.morph", json!(0.01))]);
-    h.set_rows(vec![synth_row(30, 1000, "fleet-rebuild", &["codex"], &c)]);
+    h.set_rows(vec![synth_row(30, 1000, "fleet-main", &["codex"], &c)]);
     h.pass.fire(NOW).unwrap();
     assert!(h.sent.lock().unwrap().is_empty());
-    h.set_rows(vec![synth_row(60, 1000, "fleet-rebuild", &["codex"], &c)]);
+    h.set_rows(vec![synth_row(60, 1000, "fleet-main", &["codex"], &c)]);
     h.pass.fire(NOW + 60.0).unwrap();
     assert_eq!(h.sent.lock().unwrap().len(), 1);
     assert!(h.sent.lock().unwrap()[0].1.contains("against the 5.0% line (bones.key429.share.codex)"));
@@ -1295,9 +1291,9 @@ fn no_lead_for_the_project_pages_the_named_fallback_seat() {
 fn under_the_line_or_the_floor_pages_nobody() {
     let c = cred(KEY);
     let mut h = AlarmHarness::new("quiet", &[]);
-    h.set_rows(vec![synth_row(4, 1000, "fleet-rebuild", &["morph"], &c)]);
+    h.set_rows(vec![synth_row(4, 1000, "fleet-main", &["morph"], &c)]);
     h.pass.fire(NOW).unwrap();
-    h.set_rows(vec![synth_row(1, 3, "fleet-rebuild", &["morph"], &c)]);
+    h.set_rows(vec![synth_row(1, 3, "fleet-main", &["morph"], &c)]);
     h.pass.fire(NOW + 60.0).unwrap();
     assert!(h.sent.lock().unwrap().is_empty());
 }
@@ -1306,7 +1302,7 @@ fn under_the_line_or_the_floor_pages_nobody() {
 fn unrecorded_failures_page_the_seat_but_only_named_429s_push_the_owner() {
     let c = cred(KEY);
     let mut h = AlarmHarness::new("unsure", &[]);
-    let mut row = synth_row(1, 400, "fleet-rebuild", &["morph"], &c);
+    let mut row = synth_row(1, 400, "fleet-main", &["morph"], &c);
     row.unsure = Some(120);
     row.share_max = Some(121.0 / 400.0);
     h.set_rows(vec![row]);
@@ -1324,7 +1320,7 @@ fn unrecorded_failures_page_the_seat_but_only_named_429s_push_the_owner() {
 fn the_board_prints_the_key_and_its_alarm() {
     let c = cred(KEY);
     let mut h = AlarmHarness::new("board", &[]);
-    h.set_rows(vec![synth_row(15, 515, "fleet-rebuild", &["morph"], &c)]);
+    h.set_rows(vec![synth_row(15, 515, "fleet-main", &["morph"], &c)]);
     h.pass.fire(NOW).unwrap();
     let memo = read_memo(&h.f.root).unwrap();
     let text = lines(Ok(&memo), NOW + 5.0, 300.0).join("\n");
@@ -1466,7 +1462,7 @@ fn todays_overload_only_episode_is_an_fyi_not_an_urgent_alarm() {
 fn an_urgent_page_names_the_split() {
     let c = cred(KEY);
     let mut h = AlarmHarness::new("split", &[]);
-    let mut row = synth_row(15, 515, "fleet-rebuild", &["morph"], &c);
+    let mut row = synth_row(15, 515, "fleet-main", &["morph"], &c);
     row.n429_overload = Some(3);
     row.n429_model = Some(2);
     row.n429_rate = Some(10);
@@ -1535,9 +1531,7 @@ fn pi_minutes_reads_tail_and_errors_when_too_short() {
     let _ = Read::default();
 }
 
-/// A record that names no folder of its own reads at `<seats_root>/<seat>`; a record whose seat is `..` names no folder
-/// there, so the seats root's parent (here holding a keyed config.yaml) is never read as its sidecar. Tooth: on 171db2d5b
-/// `seat_folder` joined `..` and the parent's key counted as that seat's source.
+/// A record that names no folder of its own reads at `<seats_root>/<seat>`; a record whose seat is `..` names no folder there, so the seats root's parent (here holding a keyed config.yaml) is never read as its sidecar.
 #[test]
 fn a_record_named_dotdot_names_no_folder_and_its_parent_is_never_its_sidecar() {
     let f = Fleet::new("dotdot");
@@ -1549,9 +1543,7 @@ fn a_record_named_dotdot_names_no_folder_and_its_parent_is_never_its_sidecar() {
     assert!(unseen.get("..").is_some_and(|w| w.contains("no seat name")), "{unseen:?}");
 }
 
-/// THE WHOLE REGISTER (12-15: 35 of the fleet's 143 seats have a record in duty 2's folder alone, and this pass read gen3's):
-/// the resident's own read, with no test's folder named, sees a proxy recorded in duty 2's folder, pages its key's breach,
-/// and asks the lead recorded there. A seat in both folders is read from duty 2's record.
+/// THE WHOLE REGISTER: the resident's own read, with no test's folder named, sees a proxy recorded in duty 2's folder, pages its key's breach, and asks the lead recorded there.
 #[test]
 fn the_pass_reads_a_proxy_recorded_in_duty_2s_folder_alone() {
     let f = Fleet::new("both-registers");

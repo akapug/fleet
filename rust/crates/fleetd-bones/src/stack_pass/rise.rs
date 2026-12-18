@@ -1,22 +1,4 @@
-//! A RISE over the trailing hour (gap-hub-load-pages-fork-rate.json, meta row 0b04cbe9, 12-03): the hub's task births
-//! per second and the CPU of its short-lived children, each a minute bucket against the mean of the buckets before it,
-//! paged when they stay over a multiple of that mean, whatever load5 says.
-//!
-//! Ported from what the hub box already computed (example-project fab/bin/runaway-reaper `hub_fork_compare` and `hub_fork_tick`,
-//! 9a7387736d "page on a fork storm, not only on load5"): the first valid reading of each minute is that minute's bucket;
-//! a bucket is over when it exceeds `stack.hub.births_rise_x` times the mean of the buckets of the
-//! `stack.hub.births_rise_trailing_min` minutes before the run it would end; `stack.hub.births_rise_minutes` adjacent
-//! minutes over pages ONCE, and as many adjacent minutes at or under re-arm it. One change from the reaper: its mean took
-//! the hour before each minute, so a run's own first minute raised the second's baseline; here the run's minutes are
-//! left out, and the page names the hour before the rise (12-05 teeth 6843b7b46f: "700/s" against "250/s"). On the gen3 hub the 12-03 11:23am PT storm (500-958 births/s,
-//! short-lived children 5-8 cores, against 125-365/s and 1-2 cores the hour before) paged on load5 only, at 11:33; this
-//! pages it at its second minute and names its parent.
-//!
-//! What gen5 adds: the reaper paged only births. Short-lived cores page the same way, from the births slice's fork stream
-//! (births.rs: each root spawner's reaped children's CPU over the slice, cutime+cstime as the reaper read it), under a
-//! floor (`stack.hub.births_rise_cores_floor`) so a quiet hub's 0.1 to 0.3 cores is never a rise. A comparison needs
-//! half the trailing minutes in hand: a restart, which empties the buckets, neither pages from one bucket nor pages a
-//! storm twice. A minute with no reading (a counter that did not read, a slice that read no stream) is no bucket.
+//! A RISE over the trailing hour: the hub's task births per second and the CPU of its short-lived children, each a minute bucket against the mean of the buckets before it, paged when they stay over a multiple of that mean, whatever load5 says.
 
 use super::fmt_g;
 use std::collections::{BTreeMap, VecDeque};

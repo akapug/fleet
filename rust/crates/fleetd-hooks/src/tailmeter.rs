@@ -1,29 +1,9 @@
-//! The per-call answered-call wall ring each front's tail summary reports
-//! (`fleetd/hooks/tail.py` `Meter.note`/`Meter.summary`/`Meter._window`, gen3 hotfix 1406c6534f55),
-//! in memory only: `FrontTail`.
-//!
-//! ONE SLICE OF THE METER, NAMED — the same shape gen3's own `tailmeter.rs` takes. Python's `Meter`
-//! is a minute-binned histogram ring shared by several readers (`event_summary`'s per-event rows,
-//! `summary`/`poll`'s durable `hook-tail.json` minute ring, `note`'s per-call phase/rung record).
-//! Gen5 ports only `FrontTail`: the steady/startup/recent/window call groups the hub's hook bar
-//! (`fleetd_bones::stack_pass::hook_bar`, duty 5) judges — each front's `window` group holds only the
-//! steady minutes of the last `stack.hook_recent_window_s`, so a flip's bad window cannot read as a
-//! bad now for up to `hook_tail.keep_minutes` (12-03 9:22am PT: 1,460 ms since start while the last
-//! 65 s were 441 calls, 0 handed back). The hook duty notes every call it answers (and each it hands back
-//! `not_moved`) on its answer path and serves the summary as `hook.stats` `tail_fronts`
-//! (`crate::duty::HooksDuty`); the event ring and the durable minute file stay unported.
-//!
-//! Gen3 reads the `hook_tail.*`/`stack.*` keys live off the state root on every call
-//! (`tailmeter.rs` `EventMeter::get`). This port resolves them once into [`TailSettings`] — the same
-//! named-bounds shape `fleetd_bones::stack_pass::hook_bar::HookBarSettings` takes — so the mount
-//! that adopts it binds the estate's values and the defaults below stay gen3's `DEFAULTS` verbatim.
 
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::OnceLock;
 use std::time::Instant;
 
-/// `hook_tail.keep_minutes` default (fleetd/hooks/tail.py `DEFAULTS`): the retained steady minutes.
 const DEFAULT_KEEP_MINUTES: i64 = 120;
 /// `hook_tail.bin_ms` default: the histogram bin width.
 const DEFAULT_BIN_MS: i64 = 10;
@@ -32,24 +12,16 @@ const DEFAULT_MAX_MS: i64 = 60000;
 /// `hook_tail.start_window_s` default: calls inside a front's own start window count as `startup`,
 /// never steady.
 const DEFAULT_START_WINDOW_S: f64 = 420.0;
-/// `hook_tail.start_bound_ms` default (fleetd/hooks/tail.py `DEFAULTS`): the Startup minute p99
-/// upper-bin wall bound of the typed hook.tail startup event, once per process (`Meter.poll` reports
-/// it through `start_reported`, tail.py:478).
 const DEFAULT_START_BOUND_MS: f64 = 2000.0;
-/// `stack.hook_recent_window_s` default (hotfix 1406c6534f55): the steady minutes the hub's hook bar
-/// judges, the `window` group's span; the retained minutes since start stay a diagnostic beside it.
+const DEFAULT_STEADY_MINUTES: i64 = 3;
+const DEFAULT_HOOK_MIN_CALLS: i64 = 100;
+const DEFAULT_HOOK_P99_MS: f64 = 1000.0;
 const DEFAULT_WINDOW_S: f64 = 900.0;
 /// `stack.andon.lift_s` default: the short window ANDON lifts on, the `recent` group's span.
 const DEFAULT_LIFT_S: f64 = 60.0;
-/// How long the recent call ring keeps a call: the most `stack.andon.lift_s` may ask
-/// (fleetd/hooks/tail.py RECENT_KEEP_S).
 const RECENT_KEEP_S: f64 = 300.0;
-/// The most calls the recent ring holds, whatever the rate (fleetd/hooks/tail.py RECENT_MAX_CALLS).
 const RECENT_MAX_CALLS: usize = 65536;
 
-/// The named bounds the tail meter reads, each naming its gen3 setting with gen3's default
-/// (fleetd/hooks/tail.py `DEFAULTS`, fleetd/defaults.d/bones.json). The mount resolves the estate's
-/// `hook_tail.*`/`stack.*` values into this; `Default` is gen3's shipped defaults verbatim.
 #[derive(Clone, Copy, Debug)]
 pub struct TailSettings {
     /// `hook_tail.keep_minutes`: retained steady minutes (floored at 1, as `Meter.__init__`).
@@ -60,10 +32,14 @@ pub struct TailSettings {
     pub max_ms: i64,
     /// `hook_tail.start_window_s`: a call younger than this engine age counts as `startup`.
     pub start_window_s: f64,
-    /// `hook_tail.start_bound_ms`: the Startup minute p99 upper-bin wall bound; `summary`'s `startup`
-    /// group reports whether the startup p99 reaches it (gen3 `Meter.poll` tail.py:478 reports the
-    /// startup event once per process when it does).
     pub start_bound_ms: f64,
+    /// `hook_tail.steady_minutes`: consecutive complete steady minutes (`1..=60`) with at least
+    /// `hook_min_calls` and steady p99 at `hook_p99_ms` before `steady_breached` is true.
+    pub steady_minutes: i64,
+    /// `stack.hub.hook_min_calls`: minimum merged calls per closed steady minute (floored at 100).
+    pub hook_min_calls: i64,
+    /// `stack.hub.hook_p99_ms`: steady minute p99 lower-bin-edge breach bar in ms.
+    pub hook_p99_ms: f64,
     /// `stack.hook_recent_window_s`: the `window` group's span in seconds (clamped to
     /// `[60, keep_minutes * 60]` by [`FrontTail::window`], as `Meter._window`).
     pub recent_window_s: f64,
@@ -79,6 +55,9 @@ impl Default for TailSettings {
             max_ms: DEFAULT_MAX_MS,
             start_window_s: DEFAULT_START_WINDOW_S,
             start_bound_ms: DEFAULT_START_BOUND_MS,
+            steady_minutes: DEFAULT_STEADY_MINUTES,
+            hook_min_calls: DEFAULT_HOOK_MIN_CALLS,
+            hook_p99_ms: DEFAULT_HOOK_P99_MS,
             recent_window_s: DEFAULT_WINDOW_S,
             lift_s: DEFAULT_LIFT_S,
         }
@@ -86,11 +65,6 @@ impl Default for TailSettings {
 }
 
 impl TailSettings {
-    /// The estate's values from a settings map (the hook host's `fleetd_hooks::chains::ChainConfig::settings`), each
-    /// key's gen3 default where the map names none or names a value of the wrong type: `hook_tail.keep_minutes`,
-    /// `hook_tail.bin_ms`, `hook_tail.max_ms`, `hook_tail.start_window_s`, `hook_tail.start_bound_ms`,
-    /// `stack.hook_recent_window_s` and `stack.andon.lift_s` (gen3 `EventMeter::get` reads the same keys
-    /// live off the state root).
     pub fn from_settings(settings: &BTreeMap<String, Value>) -> Self {
         let d = Self::default();
         let int = |key: &str, or: i64| settings.get(key).and_then(Value::as_i64).unwrap_or(or);
@@ -101,6 +75,9 @@ impl TailSettings {
             max_ms: int("hook_tail.max_ms", d.max_ms),
             start_window_s: num("hook_tail.start_window_s", d.start_window_s),
             start_bound_ms: num("hook_tail.start_bound_ms", d.start_bound_ms),
+            steady_minutes: int("hook_tail.steady_minutes", d.steady_minutes),
+            hook_min_calls: int("stack.hub.hook_min_calls", d.hook_min_calls),
+            hook_p99_ms: num("stack.hub.hook_p99_ms", d.hook_p99_ms),
             recent_window_s: num("stack.hook_recent_window_s", d.recent_window_s),
             lift_s: num("stack.andon.lift_s", d.lift_s),
         }
@@ -133,21 +110,13 @@ impl MeterCfg {
     }
 }
 
-/// One answered/handed-back row inside one minute: {bin index: calls} plus the count, exactly
-/// gen3's `{"hist": {}, "count": 0}` minute row.
 #[derive(Debug, Default, Clone)]
 struct EventRow {
     hist: BTreeMap<u32, u64>,
     count: u64,
 }
 
-/// The calls a seat waited on at THIS front, by what became of them, over the retained minutes,
-/// steady state only: `answered` (the whole wall of every call this engine ended, from its arrival
-/// on the socket to its answer) and `handed_back` (the wall until this engine answered `not_moved`,
-/// which the client then runs again on the Python front). The hub's hook bar
-/// (`fleetd/bones/stack.py`) adds the Python front's own walls to the hand-backs, so the bar reads
-/// what a seat waits for across both fronts. `hook.stats` `tail_fronts`; the same bins and
-/// retention as gen3's event ring (gen3 `tailmeter.rs` `FrontTail`, `fleetd/hooks/tail.py` `Meter`).
+/// The calls a seat waited on at THIS front, by what became of them, over the retained minutes, steady state only: `answered` (the whole wall of every call this engine ended, from its arrival on the socket to its answer) and `handed_back` (the wall until this engine answered `not_moved`, which the client then runs again on the Python front).
 #[derive(Debug, Default, Clone)]
 pub struct FrontTail {
     settings: TailSettings,
@@ -155,8 +124,6 @@ pub struct FrontTail {
     minutes: BTreeMap<u64, [EventRow; 2]>,
     /// Calls kept out as the engine's start (`hook_tail.start_window_s`): [answered, handed back].
     startup: [u64; 2],
-    /// Bin index -> count of every startup call's wall since the process start (gen3 `Meter.totals`
-    /// `"startup"` group): the `startup` group's p99 that `hook_tail.start_bound_ms` bounds.
     startup_hist: BTreeMap<u32, u64>,
     /// (at, bin index, handed back) of every call, startup or steady, in the last RECENT_KEEP_S: the
     /// `recent` group a cure is read on. The minute ring answers the long bar and lags a cure by up
@@ -174,8 +141,6 @@ impl FrontTail {
         }
     }
 
-    /// The span of the `recent` group: `stack.andon.lift_s`, within 1..=RECENT_KEEP_S
-    /// (gen3 `FrontTail::lift_s`).
     fn lift_s(&self) -> f64 {
         let lift = if self.settings.lift_s.is_finite() {
             self.settings.lift_s
@@ -185,8 +150,7 @@ impl FrontTail {
         lift.clamp(1.0, RECENT_KEEP_S)
     }
 
-    /// One call's wall: `handed_back` when this engine answered it `not_moved`. `age_s` is the
-    /// engine's age at the call (gen3 `FrontTail::note`).
+    /// One call's wall: `handed_back` when this engine answered it `not_moved`.
     pub fn note(&mut self, at: f64, age_s: f64, wall_ms: f64, handed_back: bool) {
         let cfg = MeterCfg::of(&self.settings);
         let which = handed_back as usize;
@@ -207,8 +171,6 @@ impl FrontTail {
         self.minutes.retain(|m, _| *m >= floor);
     }
 
-    /// Keep the recent ring to RECENT_KEEP_S before `newest` and RECENT_MAX_CALLS long, oldest
-    /// dropped first: pops from the front only, amortized O(1) a call (gen3 `prune_recent`).
     fn prune_recent(&mut self, newest: f64) {
         let floor = newest - RECENT_KEEP_S;
         while self.recent.front().is_some_and(|r| r.0 < floor) {
@@ -219,10 +181,6 @@ impl FrontTail {
         }
     }
 
-    /// (window_s, first minute) of the last `stack.hook_recent_window_s` of steady minutes, no
-    /// earlier than `floor` (the steady group's own floor, so both groups count from the native
-    /// front's steady start alike) — gen3 `Meter._window`/`FrontTail::window`: whole minutes from
-    /// the one holding now - window_s, within 60 s and the retained minutes.
     fn window(&self, now: f64, floor: u64, keep: u64) -> (f64, u64) {
         let max_s = (keep.saturating_mul(60) as f64).max(60.0);
         let raw = if self.settings.recent_window_s.is_finite() {
@@ -237,13 +195,6 @@ impl FrontTail {
         )
     }
 
-    /// {bin_ms, max_ms, start_window_s, age_s, answered: {count, hist}, handed_back: {count, hist},
-    /// startup: {answered, handed_back, count, hist, p50_ms, p99_ms, p99_censored, statistic, start_bound_ms,
-    /// breached}, recent: {window_s, answered, handed_back}, window:
-    /// {window_s, from_s, answered, handed_back}}: the retained steady minutes, each group's
-    /// histogram keyed by bin index as `hook-tail.json` keys it, every call (start included) of the
-    /// last `stack.andon.lift_s`, and the steady minutes of the last `stack.hook_recent_window_s`
-    /// (gen3 `FrontTail::summary`, hotfix 1406c6534f55).
     pub fn summary(&self, now: f64) -> Value {
         let cfg = MeterCfg::of(&self.settings);
         let now_minute = (now / 60.0).floor().max(0.0) as u64;
@@ -285,14 +236,6 @@ impl FrontTail {
         }
         startup.insert("hist".to_string(), Value::Object(startup_hist));
         startup.insert("count".to_string(), json!(startup_count));
-        // Gen3 `Meter.summary` reads its `startup` group from the process-cumulative totals
-        // (tail.py:419 `self._merge((self.totals["startup"],))`), NOT from one minute, and
-        // `_merge` gives that group both p50 and p99 (tail.py:376-378): each the nearest-rank
-        // percentile's upper bin edge in ms (`_pct`, tail.py:355), censored past
-        // `hook_tail.max_ms`. The separate, PER-MINUTE rule lives on the event path
-        // (tail.py:474-478: a closed minute whose startup p99 breaches emits one typed
-        // hook.tail startup event per process); gen5's `summary` reports the group and does not
-        // emit that event, so `breached` here is the cumulative reading, never a minute's.
         let rank = |q: f64| (startup_count as f64 * q).ceil() as u64;
         let pct = |q: f64| -> Option<u64> {
             let rank = rank(q);
@@ -367,18 +310,58 @@ impl FrontTail {
         window.insert("answered".to_string(), group(&windowed[0]));
         window.insert("handed_back".to_string(), group(&windowed[1]));
         out.insert("window".to_string(), Value::Object(window));
+        let steady_minutes = self.settings.steady_minutes.clamp(1, 60) as u64;
+        let need_calls = self.settings.hook_min_calls.max(DEFAULT_HOOK_MIN_CALLS) as u64;
+        let hook_p99_bar = if self.settings.hook_p99_ms.is_finite() {
+            self.settings.hook_p99_ms
+        } else {
+            DEFAULT_HOOK_P99_MS
+        };
+        let steady_breached = now_minute >= steady_minutes
+            && (now_minute - steady_minutes..now_minute).all(|m| {
+                if m < floor {
+                    return false;
+                }
+                let Some(rows) = self.minutes.get(&m) else {
+                    return false;
+                };
+                let count = rows[0].count.saturating_add(rows[1].count);
+                if count < need_calls {
+                    return false;
+                }
+                let mut merged: BTreeMap<u32, u64> = BTreeMap::new();
+                for row in rows {
+                    for (index, n) in &row.hist {
+                        *merged.entry(*index).or_insert(0) += *n;
+                    }
+                }
+                let rank = (count as f64 * 0.99).ceil() as u64;
+                let mut total = 0u64;
+                let mut p99: Option<u64> = None;
+                for (index, n) in &merged {
+                    total += *n;
+                    if total >= rank {
+                        p99 = Some(*index as u64 * cfg.bin_ms);
+                        break;
+                    }
+                }
+                p99.is_some_and(|v| {
+                    let c = v > cfg.max_ms;
+                    let lower = if c { cfg.max_ms } else { v.saturating_sub(cfg.bin_ms) };
+                    (lower as f64) >= hook_p99_bar
+                })
+            });
+        out.insert("steady_minutes".to_string(), json!(steady_minutes));
+        out.insert("steady_breached".to_string(), json!(steady_breached));
         Value::Object(out)
     }
 }
 
-/// This process's start, the clock `summary`'s `age_s` reads (gen3 `tailmeter::started`).
 pub fn started() -> &'static Instant {
     static STARTED: OnceLock<Instant> = OnceLock::new();
     STARTED.get_or_init(Instant::now)
 }
 
-/// Epoch seconds now (`time.time()`), the clock `note`/`summary`/`at` all read
-/// (gen3 `tailmeter::epoch_now`).
 pub fn epoch_now() -> f64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)

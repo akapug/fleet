@@ -1,9 +1,5 @@
 package main
 
-// The verbs whose owner is a Python file shipped in this same sealed release (fabd/mirror.py's status, timer and src,
-// workverb.py, releaseverb.py, storage_matrix.py, scratch*.py) all reach it the same way: resolve this binary's real
-// path, take the release root two directories up, and exec `python3 -I -S <release>/fabd/<script> <argv>`. One spelling, so a change to
-// the interpreter flags or the release layout cannot land in five files and miss the sixth.
 
 import (
 	"os"

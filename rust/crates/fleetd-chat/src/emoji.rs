@@ -1,7 +1,4 @@
-//! Shortcodes in a row's text (gen3 fleetd/chatread/emoji.py `MAP`, `expand`): `:fire:` becomes 🔥 once, at post time, so the
-//! stored text is the expanded truth on every surface. An unknown shortcode passes untouched (it may be prose, as `:this:`).
 
-/// gen3's MAP, in its order.
 const MAP: &[(&str, &str)] = &[
     ("smile", "😄"), ("grin", "😁"), ("joy", "😂"), ("rofl", "🤣"), ("slight_smile", "🙂"),
     ("upside_down", "🙃"), ("wink", "😉"), ("blush", "😊"), ("innocent", "😇"), ("heart_eyes", "😍"),

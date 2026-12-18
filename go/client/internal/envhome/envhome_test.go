@@ -22,25 +22,18 @@ func TestEnvRankOrder(t *testing.T) {
 		want string
 		ok   bool
 	}{
-		// home.py:172-177 + envname.py:115-124: FLEET_ first.
 		{"both set", map[string]string{"FLEET_HOME": "/new", "MELD_HOME": "/old"}, "HOME", "/new", true},
 		{"only legacy", map[string]string{"MELD_HOME": "/old"}, "HOME", "/old", true},
 		{"only new", map[string]string{"FLEET_HOME": "/new"}, "HOME", "/new", true},
 		{"neither", map[string]string{}, "HOME", "", false},
-		// envname.py:111-124 strips FLEET_ for rungs 1-2, but home.py:176
-		// concatenates MELD_ onto the ORIGINAL name — env("FLEET_HOME")
-		// reads MELD_FLEET_HOME, never MELD_HOME.
 		{"prefixed name", map[string]string{"FLEET_HOME": "/p", "MELD_HOME": "/l"}, "FLEET_HOME", "/p", true},
 		{"prefixed name legacy only", map[string]string{}, "FLEET_HOME", "", false},
 		{"prefixed name reads MELD_FLEET_", map[string]string{"MELD_FLEET_HOME": "/lf", "MELD_HOME": "/l"}, "FLEET_HOME", "/lf", true},
-		// envname.py:71-78 INHERITED: FLEET_INHERITED_PROFILE fills
-		// CELL_PROFILE only when FLEET_CELL_PROFILE is unset.
 		{"inherited loses to stamp", map[string]string{
 			"FLEET_CELL_PROFILE": "seat", "FLEET_INHERITED_PROFILE": "machine"}, "CELL_PROFILE", "seat", true},
 		{"inherited fills", map[string]string{"FLEET_INHERITED_PROFILE": "machine"}, "CELL_PROFILE", "machine", true},
 		{"inherited is CELL_PROFILE only", map[string]string{
 			"FLEET_INHERITED_PROFILE": "machine", "MELD_CELL_PROFILE": "old"}, "CELL_PROFILE", "machine", true},
-		// home.py:176: the MELD_ rung comes AFTER the inherited rung.
 		{"legacy beats nothing-inherited", map[string]string{"MELD_CELL_PROFILE": "old"}, "CELL_PROFILE", "old", true},
 		{"empty string is a value", map[string]string{"FLEET_X": ""}, "X", "", true},
 	}
@@ -55,11 +48,6 @@ func TestEnvRankOrder(t *testing.T) {
 }
 
 func TestEnvPrefixedNameReadsMELDFleetHome(t *testing.T) {
-	// The subtle one, verified against home.py:172-177: envname.get
-	// strips FLEET_ for its own rungs, but home.py's legacy rung is
-	// `os.environ.get(LEGACY_ENV_PREFIX + name)` on the ORIGINAL
-	// argument — so env("FLEET_HOME") reads MELD_FLEET_HOME (a name no
-	// launcher sets), NOT MELD_HOME. env("HOME") reads MELD_HOME.
 	r := EnvMap(map[string]string{"MELD_FLEET_HOME": "/prefixed-legacy", "MELD_HOME": "/right"})
 	got, ok := r.Env("FLEET_HOME", "")
 	if got != "/prefixed-legacy" || !ok {
@@ -69,8 +57,6 @@ func TestEnvPrefixedNameReadsMELDFleetHome(t *testing.T) {
 	if got != "/right" || !ok {
 		t.Fatalf("Env(HOME) = %q,%v want /right,true", got, ok)
 	}
-	// EnvNames keeps the same original-name concat (home.py:184):
-	// env_names("FLEET_HOME") names FLEET_FLEET_HOME/MELD_FLEET_HOME.
 	if n := EnvNames("FLEET_HOME"); strings.Join(n, ",") != "FLEET_FLEET_HOME,MELD_FLEET_HOME" {
 		t.Fatalf("EnvNames(FLEET_HOME) = %v", n)
 	}
@@ -100,12 +86,10 @@ func TestEnvPair(t *testing.T) {
 		wantV, wantC string
 		wantOK       bool
 	}{
-		// home.py:235-238: the FLEET_ pair answers atomically.
 		{"fleet pair", map[string]string{"FLEET_A": "1", "FLEET_B": "2"}, "1", "2", true},
 		// A preferred FLEET_ value never inherits stale MELD_ provenance.
 		{"fleet value, legacy companion ignored", map[string]string{
 			"FLEET_A": "1", "MELD_B": "stale"}, "1", "", true},
-		// home.py:239-240: no FLEET_ value -> the whole MELD_ pair.
 		{"legacy pair", map[string]string{"MELD_A": "1", "MELD_B": "2"}, "1", "2", true},
 		// Neither namespace speaks.
 		{"neither", map[string]string{}, "", "", false},
@@ -131,15 +115,9 @@ func TestEnvPair(t *testing.T) {
 }
 
 func TestUserHome(t *testing.T) {
-	// home.py:676-680 + posixpath.expanduser: $HOME wins; the account
-	// database is the fallback (covered implicitly — every test env sets
-	// HOME).
 	if got, err := EnvMap(map[string]string{"HOME": "/h"}).UserHome(); err != nil || got != "/h" {
 		t.Fatalf("UserHome = %q,%v", got, err)
 	}
-	// expanduser("~") with HOME="" is "/", NOT "": posixpath.py:280's
-	// `(userhome + path[i:]) or sep` answers sep on the empty sum. And the
-	// resolved home is rstrip("/")'d, so "/h/" answers "/h".
 	if got, err := EnvMap(map[string]string{"HOME": ""}).UserHome(); err != nil || got != "/" {
 		t.Fatalf("UserHome HOME-empty = %q,%v want \"/\"", got, err)
 	}
@@ -165,18 +143,15 @@ func TestFleetHomeResolution(t *testing.T) {
 		env  map[string]string
 		want string
 	}{
-		// home.py:600-607 _fleet_root: env("HOME") -> abspath(expanduser).
 		{"FLEET_HOME wins", map[string]string{"FLEET_HOME": "/fleet", "HOME": "/h"}, "/fleet"},
 		{"MELD_HOME legacy", map[string]string{"MELD_HOME": "/old", "HOME": "/h"}, "/old"},
 		{"FLEET_HOME beats MELD_HOME", map[string]string{
 			"FLEET_HOME": "/new", "MELD_HOME": "/old", "HOME": "/h"}, "/new"},
-		// home.py:753-757 default_home -> install_root(user_home) = ~/.fleet.
 		{"default is ~/.fleet", map[string]string{"HOME": "/h"}, "/h/.fleet"},
 		// env("HOME") unset/empty -> default_home. NOTE: an EMPTY
 		// FLEET_HOME is still "set" for env() (ok=true) — Python's
 		// `if override:` treats "" as falsy and falls to default_home.
 		{"empty FLEET_HOME falls through", map[string]string{"FLEET_HOME": "", "HOME": "/h"}, "/h/.fleet"},
-		// abspath+expanduser on the override (home.py:606).
 		{"tilde in override", map[string]string{"FLEET_HOME": "~/fleet", "HOME": "/h"}, "/h/fleet"},
 	}
 	for _, tc := range cases {
@@ -193,8 +168,6 @@ func TestFleetHomeResolution(t *testing.T) {
 }
 
 func TestRootMarkerResolution(t *testing.T) {
-	// ROOT_MARKER (fleetroots.py:48) is ".root-established"; FLEET_ROOT is
-	// ".fleet" (fleetroots.py:50); FAB_ROOT is ".fab" (home.py:483).
 	if RootMarker != ".root-established" || FleetRoot != ".fleet" || FabRoot != ".fab" {
 		t.Fatalf("constants drifted: %q %q %q", RootMarker, FleetRoot, FabRoot)
 	}
@@ -223,7 +196,6 @@ func TestRootMarkerResolution(t *testing.T) {
 }
 
 func TestFabHomeLegs(t *testing.T) {
-	// home.py:787-805, client-safe legs only.
 	t.Run("FAB_HOME env pins", func(t *testing.T) {
 		r := EnvMap(map[string]string{"FAB_HOME": "/fabroot", "HOME": "/h"})
 		got, err := r.FabHome()
@@ -232,8 +204,6 @@ func TestFabHomeLegs(t *testing.T) {
 		}
 	})
 	t.Run("sandboxed fleet home wins over marker", func(t *testing.T) {
-		// home.py:795-796: env("HOME") set -> fleet_home() (fab stays
-		// inside the sandbox estate).
 		r := EnvMap(map[string]string{"FLEET_HOME": "/sandbox", "HOME": "/h"})
 		got, err := r.FabHome()
 		if err != nil || got != "/sandbox" {
@@ -278,7 +248,6 @@ func TestPathHelpers(t *testing.T) {
 			}
 		})
 	}
-	// project_entry owner table (home.py:1442-1452).
 	if got, err := r.ProjectEntry("p", "fleet", "s"); err != nil || got != "/fleet/p/s" {
 		t.Fatalf("ProjectEntry fleet = %q,%v", got, err)
 	}
@@ -322,8 +291,6 @@ func TestPathHelpers(t *testing.T) {
 }
 
 func TestScanRoots(t *testing.T) {
-	// home.py:1424-1426: FLEET_SCAN_ROOTS read DIRECTLY (no MELD_ rung),
-	// colon-separated; unset -> ~/dev; set-but-empty -> nothing.
 	got, err := EnvMap(map[string]string{"HOME": "/h", "FLEET_SCAN_ROOTS": "/a:/b"}).ScanRoots()
 	if err != nil || strings.Join(got, ",") != "/a,/b" {
 		t.Fatalf("ScanRoots = %v,%v", got, err)
@@ -336,7 +303,6 @@ func TestScanRoots(t *testing.T) {
 	if err != nil || len(got) != 1 || got[0] != "/h/dev" {
 		t.Fatalf("ScanRoots empty-set = %v,%v want [/h/dev] (if raw is falsy)", got, err)
 	}
-	// ~ expands per root (home.py:1426).
 	got, err = EnvMap(map[string]string{"HOME": "/h", "FLEET_SCAN_ROOTS": "~/x"}).ScanRoots()
 	if err != nil || len(got) != 1 || got[0] != "/h/x" {
 		t.Fatalf("ScanRoots tilde = %v,%v", got, err)
@@ -344,8 +310,6 @@ func TestScanRoots(t *testing.T) {
 }
 
 func TestSurfaceOriginArms(t *testing.T) {
-	// home.py:972-988 _surface_origin. envName "CHAT_DIR" uses the
-	// ChatSurfaceName ("chat") under a redirected root.
 	t.Run("explicit wins", func(t *testing.T) {
 		r := EnvMap(map[string]string{
 			"FLEET_CHAT_DIR": "/explicit", "FLEET_HOME": "/sandbox", "HOME": "/h"})
@@ -366,11 +330,6 @@ func TestSurfaceOriginArms(t *testing.T) {
 		}
 	})
 	t.Run("HOME redirected off passwd home is REDIRECTED even at default root", func(t *testing.T) {
-		// home.py:981 set comparison: default_home (/h/.fleet) and
-		// account_home (<passwd home>/.fleet) realpath DIFFER, so the
-		// right side has two elements and {root} can never equal it —
-		// the surface is REDIRECTED even though fleet_home ==
-		// default_home. This is the "HOME=<tmp> alone" sandbox clause.
 		sandbox := t.TempDir()
 		r := EnvMap(map[string]string{"HOME": sandbox})
 		p, arm, err := r.SurfaceOrigin("CHAT_DIR", ChatSurfaceName, ChatDefaultDir, false)
@@ -507,7 +466,6 @@ func TestRealpathResolvesSymlinks(t *testing.T) {
 }
 
 func TestCliNames(t *testing.T) {
-	// home.py:192 CLI_NAMES = COMMAND_COMPAT + COMMAND_LIVE = ("fab","fleet").
 	got := CliNames()
 	if strings.Join(got, ",") != "fab,fleet" {
 		t.Fatalf("CliNames = %v", got)
@@ -533,8 +491,6 @@ func TestClaudeSlug(t *testing.T) {
 }
 
 func TestMemoryDirs(t *testing.T) {
-	// home.py:1474-1490: slug of expanduser("~") / of the arg, always
-	// under ~/.claude/projects/<slug>/memory.
 	r := EnvMap(map[string]string{"HOME": "/h"})
 	got, err := r.AdoptedMemoryDir()
 	if err != nil {

@@ -1,17 +1,9 @@
-//! `fleet q lands --project P | --all` (gen3 fleetd/projectlands.py, d4994c5005 and 64278a2c66, task/12352): the lands and
-//! rung times of a project that does not land through `fleet land`, read from fab's own job records.
-//!
 //! A project with no trunk reflog here has one fleet-readable record of a land: the pre-push rung's own fab job (a
 //! `bash -c` argv that prints PUSH-START per module, or a job that serves `land`). The read lists the project's TEST jobs
 //! through `fab job list` run from the project's own checkout (the binding fabd grants job.list to), then `fab job get`
 //! per job in the window. A land is a distinct pushed tip whose rung job SUCCEEDED; commit-to-main is the tip commit's
 //! author time to the job's finish (the records carry no lane's first commit, so it is the tip-commit reading, said as
 //! such). Anything that does not read says UNKNOWN with the reason, never a zero it did not measure.
-//!
-//! Gen3 meant this answer and never served it: `lands_query` returned `answer`'s `(lines, rc)` pair and kernel.py:1014
-//! wrapped it in `list()`, so the client was handed an array where a line belongs and refused the reply (rc 2, "cannot
-//! unmarshal array into cliAnswer.lines.0"). Gen5 serves the lines and the rc gen3's `answer` computed; the difference is
-//! ledger/divergences.jsonl `q-lands-project-answers`.
 
 use fleetd_infra::child::capped;
 use fleetd_infra::fs::{read_no_follow, shared_target};
@@ -23,31 +15,24 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Mutex;
 use std::time::Duration;
 
-/// gen3 LIST_LIMIT: how many jobs one `fab job list` asks for.
 const LIST_LIMIT: &str = "500";
-/// gen3 GET_WORKERS: `fab job get` calls in flight at once.
 const GET_WORKERS: usize = 8;
-/// gen3 `_run`'s timeouts: 90 s for a fab call, 30 s for the tip commit's git read.
 const FAB_TIMEOUT: Duration = Duration::from_secs(90);
 const GIT_TIMEOUT: Duration = Duration::from_secs(30);
 const OUTPUT_CAP: usize = 64 << 20;
 /// The registry read's bound: the live one is about 85 KB.
 const REGISTRY_MAX: u64 = 16 << 20;
 
-/// One fab CLI call from a checkout: (checkout, words) -> its stdout when it exited 0, else None (gen3 `_run`).
 pub type Fab<'a> = &'a (dyn Fn(&Path, &[&str]) -> Option<String> + Sync);
 
-/// Does this `fleet q lands` call ask for another project's lands (gen3 land.py:1054)?
 pub fn asks(args: &[String]) -> bool {
     args.iter().any(|a| a == "--project" || a == "--all")
 }
 
-/// <fleet home>/_global/registry.json (gen3 `registry_path`).
 pub fn registry_path(fleet_home: &Path) -> PathBuf {
     fleet_home.join("_global").join("registry.json")
 }
 
-/// The real fab call: `fab <words>` from the checkout, bounded (gen3 `_run`).
 pub fn fab_cli(repo: &Path, words: &[&str]) -> Option<String> {
     let mut cmd = Command::new("fab");
     cmd.args(words).current_dir(repo);
@@ -55,10 +40,6 @@ pub fn fab_cli(repo: &Path, words: &[&str]) -> Option<String> {
     (got.finished() && got.code() == Some(0)).then(|| String::from_utf8_lossy(&got.out).into_owned())
 }
 
-/// {name: checkout} of the registry's active git projects whose path is a directory (gen3 `registry_projects` over
-/// registryread.read_projects), or why the registry did not read. Gen3 answered both "did not read" and "read, with no
-/// git project" as {} and refused both; gen5 keeps the two apart (DECISIONS 12-03: readers never collapse), so a registry
-/// that reads names each asked project's line and only an unread one is refused.
 fn registry_projects(path: &Path) -> Result<BTreeMap<String, PathBuf>, String> {
     let mut out = BTreeMap::new();
     let target = shared_target(path).map_err(|e| e.to_string())?;
@@ -83,7 +64,6 @@ fn registry_projects(path: &Path) -> Result<BTreeMap<String, PathBuf>, String> {
     Ok(out)
 }
 
-/// gen3 `_pct`: the value at Python's round(q * (n - 1)) over the sorted finite values.
 fn pct(xs: &[f64], q: f64) -> Option<f64> {
     let mut v: Vec<f64> = xs.iter().copied().filter(|x| x.is_finite()).collect();
     if v.is_empty() {
@@ -94,7 +74,6 @@ fn pct(xs: &[f64], q: f64) -> Option<f64> {
     Some(v[i.min(v.len() - 1)])
 }
 
-/// gen3 `_num`.
 fn num(x: Option<f64>) -> String {
     x.map_or_else(|| "UNKNOWN".into(), |n| format!("{n:.1}"))
 }
@@ -108,7 +87,6 @@ fn number(v: Option<&Value>) -> Option<f64> {
     v.filter(|v| !v.is_boolean()).and_then(Value::as_f64)
 }
 
-/// gen3 landmeter.is_rung_job: a job serving `land` with a head, or a `bash -c` argv a later word of which prints PUSH-START.
 fn is_rung_job(doc: &Value) -> bool {
     if doc.pointer("/serves/land/head").is_some_and(|h| !(h.is_null() || h == &Value::Bool(false) || h.as_str() == Some(""))) {
         return true;
@@ -120,13 +98,11 @@ fn is_rung_job(doc: &Value) -> bool {
         && argv[2..].iter().any(|w| w.as_str().is_some_and(|s| s.contains("PUSH-START")))
 }
 
-/// gen3 landmeter.run_start: the last attempt's contention payload_started_at, else started_at.
 fn run_start(doc: &Value) -> Option<f64> {
     let seen = doc.get("attempts").and_then(Value::as_array).and_then(|a| a.last())?.get("contention")?;
     number(seen.get("payload_started_at")).filter(|x| *x != 0.0).or_else(|| number(seen.get("started_at")))
 }
 
-/// gen3 `job_rows`: the project's TEST job docs created in the window, or why they did not read.
 fn job_rows(repo: &Path, hours: f64, now: f64, fab: Fab<'_>) -> Result<Vec<Value>, String> {
     let cut = now - hours * 3600.0;
     let Some(raw) = fab(repo, &["job", "list", "--limit", LIST_LIMIT]) else {
@@ -159,7 +135,6 @@ fn job_rows(repo: &Path, hours: f64, now: f64, fab: Fab<'_>) -> Result<Vec<Value
     Ok(docs.into_iter().map(|(_, d)| d).filter(|d| number(d.get("created_at")).unwrap_or(0.0) >= cut).collect())
 }
 
-/// gen3 `commit_time`: the tip commit's author time (read-only git show).
 fn commit_time(repo: &Path, tip: &str) -> Option<f64> {
     let mut cmd = Command::new("git");
     cmd.arg("-C").arg(repo).args(["show", "-s", "--format=%at", tip]).current_dir(repo).env("GIT_CONFIG_GLOBAL", "/dev/null");
@@ -170,7 +145,6 @@ fn commit_time(repo: &Path, tip: &str) -> Option<f64> {
     String::from_utf8_lossy(&got.out).trim().parse().ok()
 }
 
-/// gen3 `read`: one project's line.
 fn read(project: &str, repo: &Path, hours: f64, now: f64, fab: Fab<'_>, tip_time: &dyn Fn(&Path, &str) -> Option<f64>) -> String {
     let docs = match job_rows(repo, hours, now, fab) {
         Ok(d) => d,
@@ -222,7 +196,6 @@ fn read(project: &str, repo: &Path, hours: f64, now: f64, fab: Fab<'_>, tip_time
     )
 }
 
-/// gen3 `answer`: `fleet q lands --project P [--hours H] | --all`. Ok(lines) is gen3's rc 0; Err is its rc 1.
 pub fn answer(args: &[String], now: f64, default_hours: f64, registry: &Path, fab: Fab<'_>) -> Result<Vec<String>, String> {
     answer_with(args, now, default_hours, registry, fab, &commit_time)
 }
@@ -345,7 +318,6 @@ mod tests {
         assert_eq!(got[0], format!("lands over 24h for a: UNKNOWN (fab job list did not answer from {} (no binding or no grant))", s.0.display()));
     }
 
-    /// gen3's rc 1 answers: an unread registry, or no project named.
     #[test]
     fn an_unread_registry_or_no_name_is_refused() {
         let s = Scratch::new();

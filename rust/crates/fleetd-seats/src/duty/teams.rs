@@ -29,10 +29,6 @@ fn team_load_bindings(state_root: &Path) -> Result<Vec<TeamBinding>, Refusal> {
     }).collect()
 }
 
-/// A project's authored lead (gen3 seats/ops.py `project_lead` over projectstate.py `lead_of`): the one member of its
-/// authored team whose role is `lead`, read through the one team reader (`crate::team`). Ok(None) when the project has
-/// no authored team or its team names other than one lead; Err when the authority does not read or the team is
-/// malformed (UNKNOWN, never permission to route around a team we cannot read).
 pub fn project_lead(global_dir: &Path, project: &str) -> Result<Option<String>, String> {
     crate::team::lead(global_dir, project, &crate::team::home_policy(global_dir)?)
 }
@@ -57,10 +53,6 @@ pub(super) fn team_read(duty: &SeatsDuty, call: &Call<'_>) -> Result<Value, Refu
     Ok(json!({"state": "KNOWN", "project": key, "authored": true, "v": team.v, "by": team_py_or_empty(team.said.get("by")), "ts": team.said.get("ts").cloned().unwrap_or(Value::Null), "reason": team_py_or_empty(team.said.get("reason")), "members": team.members, "shares": team.shares, "problem": Value::Null, "basic": true, "not_supported": TEAM_NOT_SUPPORTED}))
 }
 
-/// Every project's authored team members, as gen3 scopedsettings `_teams` reads them for a fresh enrolment's scoped
-/// grant (keycheck.rs): each registry.json project's authored row in `<fab global>/registry-authored.json` (no file is
-/// no rows), its team checked as team.read checks it. A project whose team does not read contributes nothing.
-///
 /// The registry is read through the front's file link (fleetd_infra::fs::shared_target). An absent one names no project;
 /// one that is THERE and does not read (a link loop, a link to a directory, bytes that are no JSON object) is Err naming
 /// it, which the enrolment refuses on: an unread registry is never an empty roster that silently drops a lead's grant.
@@ -85,14 +77,10 @@ pub(crate) fn authored_teams(global_dir: &Path, fab_global: &Path) -> Result<Vec
 }
 
 impl SeatsDuty {
-    /// gen3 `ops.lead_for`: the lead a page about `record`'s seat reaches now, in the shared paging order (crate::lead),
-    /// the settings read through `setting` (the fleet settings fold).
     pub fn lead_for(&self, record: &serde_json::Map<String, Value>, setting: &dyn Fn(&str) -> Option<Value>) -> Option<String> {
         self.lead_candidates(record, setting).into_iter().next()
     }
 
-    /// gen3 `ops.lead_candidates`: every live name in the paging order for `record`'s seat, best first, each already
-    /// resolved through its rest or rename stand-in (crate::lead::candidates).
     pub fn lead_candidates(&self, record: &serde_json::Map<String, Value>, setting: &dyn Fn(&str) -> Option<Value>) -> Vec<String> {
         let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0.0, |d| d.as_secs_f64());
         crate::lead::candidates(&self.global_dir, self.chat_dir.as_deref(), record, setting, now)

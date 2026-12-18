@@ -1,35 +1,10 @@
-//! node.gc_classes: the declared classes of a node's gc pass (gen3 fabd/executors.py GC_SH, the
-//! "Declared classes" block). Each class is `NAME|IDLE_DAYS|GLOB`; each match of its glob is one tree or file, past its
-//! class when the newest write anywhere in it is older than IDLE_DAYS. A match that is a link, sits under or holds a
-//! node.gc_never scope (each entry a shell pattern, as gen3's `case` and docker_gc's BindDirs read it, under every home,
-//! raw and resolved, both directions), carries `.fab-keep` (a dangling one too), or whose tree cannot be walked is left
-//! (an unreadable one reads UNKNOWN). Nothing outside the declared globs is listed. Every class reports each pass, 0
-//! included; a class with no name is skipped, as gen3 skips it.
-//!
-//! The node's run inventory rides the same pass (`worker_inventory`, gen3 GC_SH over `$HOME/fab/logs`, `$HOME/fab/out`
-//! and the hot base, `$HOME` being `<node root>/home`): old logs and stale out/ entries with gen3's live and gate holds,
-//! and the hot/jobs entries no run record keys, which gen3's record-keyed gc never reaps.
-//!
-//! Preview only: this module lists what a pass would delete and deletes nothing. gen5 has no node-owned destructive
-//! pass yet, and the apply arm waits for one that rechecks each candidate's identity, scope and holds at removal (a dry
-//! list is not an apply receipt). `fabd gc-classes --dry` lists what it sees on the node running it. The hub's node.gc
-//! reads neither a node's login home nor its node root: those name paths on the node, and the same paths in the hub's
-//! filesystem are the hub's. The report lines are gen3's dry words.
-//!
-//! Past gen3: a glob that is empty, neither `~/` nor absolute, or holds `..` lists nothing, and a match that is or holds
-//! a login home (resolved) is left: gen3 leaves those only because a never scope sits inside them.
 use serde_json::Value;
 use std::path::{Component, Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-/// What one dry pass over the classes found: its report lines (gen3's dry words), the trees past their idle days, the
-/// bytes they hold, and the paths a pass would delete.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct ClassPass { pub lines: Vec<String>, pub trees: usize, pub bytes: u64, pub deleted: Vec<PathBuf> }
 
-/// What the node pass found in the node's run inventory (gen3 GC_SH): logs and out/ entries past the hold, those held
-/// live (`socket-retained`, or a `.spec` without `.exit`/`.orphaned`) or by a gate (`gate-*` logs, `.fab-gate-authority`
-/// out dirs), and the record-less hot/jobs entries idle past the hold (their keys and bytes), with those left unread.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct WorkerGcInventory {
     pub old_logs: u64, pub stale_out: u64,
@@ -97,8 +72,6 @@ fn expand(pattern: &Path) -> Vec<PathBuf> {
     found
 }
 
-/// The never scopes: each node.gc_never entry under each home, as written (a shell pattern) and resolved, trailing `/`
-/// trimmed (gen3: NEV_V and NEV_R; docker_gc BindDirs: kept and its realpath).
 fn never_forms(never: &[String], homes: &[&Path]) -> Vec<String> {
     let mut forms = Vec::new();
     for entry in never.iter().filter(|g| !g.is_empty()) {
@@ -114,9 +87,7 @@ fn never_forms(never: &[String], homes: &[&Path]) -> Vec<String> {
     forms
 }
 
-/// A never pattern with its literal head resolved: the components before the first wildcard one are canonicalized (a
-/// link above the scope reads as its target), the rest kept as written. gen3's `realpath -e` of a pattern fails and
-/// keeps the raw form, so a wildcard scope under a linked home read only raw there; here it reads resolved too.
+/// A never pattern with its literal head resolved: the components before the first wildcard one are canonicalized (a link above the scope reads as its target), the rest kept as written.
 fn resolve_pattern(pattern: &str) -> String {
     let path = Path::new(pattern);
     let comps: Vec<Component<'_>> = path.components().collect();
@@ -127,8 +98,6 @@ fn resolve_pattern(pattern: &str) -> String {
     if tail.as_os_str().is_empty() { real.to_string_lossy().into_owned() } else { real.join(tail).to_string_lossy().into_owned() }
 }
 
-/// Is `path` (its raw or resolved form) inside a never scope, or does it hold one (gen3 `case "$P/" in $NV/*` and
-/// `case "$NV/" in "$P"/*`, for P and PR against NV and NVR)? A scope's pattern matches across `/`, as a `case` does.
 fn covered(path: &str, real: &str, forms: &[String]) -> bool {
     [path, real].iter().any(|p| {
         let p_slash = format!("{}/", p.trim_end_matches('/'));
@@ -202,10 +171,6 @@ pub fn class_pass(classes: &[String], never: &[String], home: &Path, homes: &[&P
     out
 }
 
-/// The node pass over the run inventory under `root` (the node root: logs in `home/fab/logs`, out/ in `home/fab/out`), the
-/// hot base `hot` (None: `root/hot`; gen3's FAB_HOT_BASE), keeping `days` (gen3 `-mtime +DAYS`), at `now` (seconds;
-/// None: the clock). Read in this filesystem only: run it on the node. A root, logs or out/ that is missing, a link, or
-/// escapes the root fails closed; nothing is deleted.
 pub fn worker_inventory(root: &Path, hot: Option<&Path>, days: u64, now: Option<u64>) -> Result<WorkerGcInventory, String> {
     use std::fs;
     let root = real_dir(root, None, "node root")?;
@@ -248,9 +213,6 @@ pub fn worker_inventory(root: &Path, hot: Option<&Path>, days: u64, now: Option<
         if is_live(name) { inv.held_live_out += 1; continue; }
         inv.stale_out += 1;
     }
-    // Record-less hot/jobs entries: a key with any run record is the records' to reap (above, and gen3's record path);
-    // one with none, no claim (a running job's `claims/<key>`, made at its start and removed at its end), and no
-    // socket-retained, idle past the hold, is reapable. Listed only.
     if let Some(jobs) = jobs_dir.as_deref() {
         let mut recorded = std::collections::BTreeSet::new();
         for entry in fs::read_dir(&logs_dir).map_err(|e| format!("read logs: {e}"))? {
@@ -283,7 +245,6 @@ pub fn worker_inventory(root: &Path, hot: Option<&Path>, days: u64, now: Option<
     Ok(inv)
 }
 
-/// The node pass's report lines for `inv` (gen3's dry words for logs and out/, then the record-less hot/jobs entries).
 pub fn inventory_lines(inv: &WorkerGcInventory) -> Vec<String> {
     vec![
         format!("DRY would-delete {} old logs, {} stale out/ entries", inv.old_logs, inv.stale_out),
@@ -295,11 +256,8 @@ pub fn inventory_lines(inv: &WorkerGcInventory) -> Vec<String> {
     ]
 }
 
-/// gen3 defaults.json node.gc_never; its node.gc_classes default is empty.
 pub const DEFAULT_NEVER: [&str; 4] = ["~/.fab", "~/.fleet", "~/.config", "~/.ssh"];
 
-/// node.gc_classes and node.gc_never as `get` reads them (a policy map), gen3's defaults where unset. Each must be a list
-/// of strings, as gen3's policy holds them.
 pub fn classes_and_never<'a>(get: impl Fn(&str) -> Option<&'a Value>) -> Result<(Vec<String>, Vec<String>), String> {
     let list = |key: &str, default: &[&str]| -> Result<Vec<String>, String> {
         match get(key) {
@@ -351,11 +309,7 @@ fn load_policy(path: Option<&str>) -> Result<crate::FabConfig, String> {
     policy_file(&doc).map_err(|e| format!("policy refused: {e}"))
 }
 
-/// `fabd gc-classes --dry [--home DIR] [--policy FABD_JSON] [--root NODE_ROOT [--hot DIR] [--days N]]`: the node's gc pass
-/// on this box, dry. The classes, never scopes and keep days come from FABD_JSON as fabd reads it (policy_file), gen3's
-/// defaults without one, and a policy fabd would refuse is refused; DIR defaults to $HOME. With --root, the run inventory
-/// under NODE_ROOT (hot base DIR, default NODE_ROOT/hot), keeping N days (default the policy's node.gc_keep_days, else
-/// gen3's 7). Without --dry it refuses: there is no destructive pass to run.
+/// `fabd gc-classes --dry [--home DIR] [--policy FABD_JSON] [--root NODE_ROOT [--hot DIR] [--days N]]`: the node's gc pass on this box, dry.
 pub fn cmd(argv: &[String]) -> i32 {
     let (mut dry, mut home, mut policy) = (false, std::env::var("HOME").ok(), None::<String>);
     let (mut root, mut hot, mut days) = (None::<String>, None::<String>, None::<String>);
@@ -373,7 +327,6 @@ pub fn cmd(argv: &[String]) -> i32 {
         if let Err(why) = taken { eprintln!("{why}"); return 2; }
     }
     if !dry { eprintln!("fabd gc-classes: only --dry runs; fleet 0.1 has no destructive class pass"); return 2; }
-    // A named policy that cannot be read refuses: gen3's defaults would list against classes it never declared.
     let cfg = match load_policy(policy.as_deref()) {
         Ok(cfg) => cfg,
         Err(e) => { eprintln!("fabd gc-classes: {e}"); return 1; }

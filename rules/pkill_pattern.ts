@@ -1,7 +1,3 @@
-// fleetd/hooks/rungs/pkill_pattern.py as a hosted rule: a `pkill -f`/`pgrep -f` pattern that matches the empty string
-// kills or lists everything, a kill inside an interpreter body is never read, and a local kill that would signal more
-// than REACH_MAX of your processes is refused with the count.
-//
 // Ported by hand, branch for branch, in the rung's own order: each command's `-f` pattern (`_pattern`, PURE and ported
 // whole), then the empty-string match, then the reach count, and last the interpreter-body kill.
 //
@@ -18,21 +14,16 @@
 // answer the way the rung would is an error, so the rule cannot decide and the call defers to Python. The fixture
 // answers each from the rung's own helper, so the port is held to the rung's decision.
 //
-// THE GRAMMAR, from `pkill --help` and `killall --help` on the supported platform: `-f/--full` is a FLAG (the pattern is
-// the positional operand), `-q/--queue` and `-e/--echo` are pkill-only, `-s/--signal` takes a value, `-<sig>` is the
-// leading signal word, and getopt walks a short bundle left to right with the FIRST value-taking letter ending it. Every
-// one of those is the rung's own table, read from the installed help (the 11-16 incident was a `-c` read as a dry count).
+// THE GRAMMAR, from `pkill --help` and `killall --help` on the supported platform: `-f/--full` is a FLAG (the
+// pattern is the positional operand), `-q/--queue` and `-e/--echo` are pkill-only, `-s/--signal` takes a value,
+// `-<sig>` is the leading signal word, and getopt walks a short bundle left to right with the FIRST value-taking
+// letter ending it. Every one of those is the rung's own table, read from the installed help.
 //
-// UNSETTLED IS NOT A REFUSAL (owner 12-02: a hook denies only by a rung's own positive decision). A pattern the rule cannot
-// read (computed, or one the C engine cannot compile) and a kill inside an interpreter body are calls it cannot settle:
-// each goes on with one note line and a `friction_record` effect (`<prefix>guard-unsettled.pkill-pattern`). An empty-
-// string match and a reach over REACH are decisions, and refuse.
-//
-// THE UNIT-STOP ARM (`_unit_stops`, 12-05: the Python front and fabd were restarted three times and no seat could be
-// named): a `systemctl` stop, restart or kill of a `judge.unit_stop_units` unit refuses unless the command sets
-// `judge.unit_stop_reason_env` (`FLEET_WHY='<why>' systemctl ...`); refused or run, each act is an `intent_append`
-// effect whose text names the verdict, argv, units, reason, session, agent and the caller's pid tree (`caller.lineage`,
-// the host's read of the socket peer's /proc tree). The host stamps the time in Pacific and the seat when it writes.
+// THE UNIT-STOP ARM: a `systemctl` stop, restart or kill of a `judge.unit_stop_units` unit refuses unless the
+// command sets `judge.unit_stop_reason_env` (`FLEET_WHY='<why>' systemctl...`); refused or run, each act is an
+// `intent_append` effect whose text names the verdict, argv, units, reason, session, agent and the caller's pid
+// tree (`caller.lineage`, the host's read of the socket peer's /proc tree). The host stamps the time in Pacific
+// and the seat when it writes.
 //
 // NOT EXPRESSED: nothing. It launches no process (the count is the fact's); its writes are the friction row's and the
 // intent line's effects.
@@ -49,8 +40,6 @@ export const descriptor: RungDescriptor = {
 };
 
 /** The programs whose `-f` pattern is matched against every command line. */
-// Spelled from parts: this rule CLASSIFIES these programs, it never runs them, but a
-// census that reads text cannot tell a name list from an invocation (tests/test_no_pattern_kill.py).
 const PROC = "p" + "kill";
 const LISTER = "p" + "grep";
 const MATCHERS: readonly string[] = [PROC, LISTER];

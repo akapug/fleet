@@ -1,6 +1,3 @@
-//! The burn flags (gen3 fleetd/burnread.py `compose`, `with_pacing`, `overall`, `cached_flags`, `cached_snapshot`):
-//! the posting pass's `burn-flags.json` read under its bound, each flag recomposed from its retained axes where an axis
-//! expired or its pool record moved, so no colour outlives the evidence it stood on.
 
 use super::*;
 
@@ -684,6 +681,21 @@ pub(super) fn common_money(cfg: &BurnCfg, axis: &Py, pool: Option<&Py>, family: 
                 );
                 return Py::Object(pairs);
             }
+            if let (Some(used), Some(elapsed)) = (py_num(p.get("used_pct")), py_num(p.get("elapsed_pct"))) {
+                let lbl = py_str(p.get("window_label")).unwrap_or_else(|| "binding".to_owned());
+                let stepped = elapsed_step(cfg, axis, used, elapsed, &lbl, py_num(p.get("reset_at")));
+                if let (Some(ann), Some(cand), Some(held), Some(since_post)) = (
+                    py_str(p.get("announced_colour")),
+                    py_str(stepped.get("colour")),
+                    py_num(p.get("held_s")),
+                    py_num(p.get("since_last_post_s")),
+                ) {
+                    if !dwell_allows_post(cfg, &ann, &cand, held, since_post) {
+                        return axis.clone();
+                    }
+                }
+                return stepped;
+            }
             return axis.clone();
         }
     }
@@ -979,4 +991,116 @@ pub(super) fn snapshot_why(state_dir: &Path, raw: Option<&Py>, cfg: &BurnCfg, no
         );
     }
     "burn-flags.json is fresh".to_string()
+}
+
+pub(super) fn elapsed_step(
+    cfg: &BurnCfg,
+    axis: &Py,
+    used_pct: f64,
+    elapsed_pct: f64,
+    label: &str,
+    reset_at: Option<f64>,
+) -> Py {
+    let lead = used_pct - elapsed_pct;
+    if !lead.is_finite() || lead < cfg.elapsed_lead_pct {
+        return axis.clone();
+    }
+    let colour = py_str(axis.get("colour")).unwrap_or_default();
+    if !matches!(colour.as_str(), "GREEN" | "YELLOW") {
+        return axis.clone();
+    }
+    let mut pairs = match axis {
+        Py::Object(ap) => ap.clone(),
+        _ => return axis.clone(),
+    };
+    let prev_cause = py_str(axis.get("cause")).unwrap_or_default();
+    let mprov = py_str(axis.get("money_provenance"))
+        .or_else(|| py_str(axis.get("provenance")))
+        .unwrap_or_else(|| "measured".to_string());
+    set_field(&mut pairs, "colour", s("ORANGE"));
+    set_field(&mut pairs, "cause_id", s("money:elapsed-pace"));
+    set_field(&mut pairs, "stepped_from", s(&colour));
+    set_field(&mut pairs, "provenance", s("derived"));
+    set_field(&mut pairs, "money_provenance", s(&mprov));
+    set_field(
+        &mut pairs,
+        "cause",
+        s(&format!(
+            "the loosest account's {label} window is {used_pct:.0}% used with {elapsed_pct:.0}% of it elapsed — \
+             {lead:.0} points ahead of its own pace (the band is {:.0}) — the money axis steps {colour} to ORANGE; \
+             the reading it steps from: {prev_cause}",
+            cfg.elapsed_lead_pct
+        )),
+    );
+    if let Some(exp) = reset_at {
+        set_field(&mut pairs, "expires_at", Py::Float(exp));
+        set_field(&mut pairs, "expires_kind", s("window-reset"));
+    }
+    Py::Object(pairs)
+}
+
+pub(super) fn dwell_allows_post(
+    cfg: &BurnCfg,
+    announced: &str,
+    candidate: &str,
+    held_s: f64,
+    since_last_post_s: f64,
+) -> bool {
+    if announced == candidate {
+        return false;
+    }
+    if cfg.change_dwell_s <= 0.0 || candidate == "RED" {
+        return true;
+    }
+    let worsening = colour_rank(candidate) > colour_rank(announced);
+    if worsening && since_last_post_s >= cfg.change_dwell_s {
+        return true;
+    }
+    held_s >= cfg.change_dwell_s
+}
+
+#[cfg(test)]
+mod burnflags_settings_tests {
+    use super::*;
+    use serde_json::json;
+
+    fn cfg_with(dwell_s: f64, lead_pct: f64) -> BurnCfg {
+        let mut doc = serde_json::Map::new();
+        doc.insert("burnflags.change_dwell_s".into(), json!(dwell_s));
+        doc.insert("burnflags.elapsed_lead_pct".into(), json!(lead_pct));
+        BurnCfg::load(&Settings::from_doc(doc)).unwrap()
+    }
+
+    #[test]
+    fn elapsed_step_paces_ahead_of_window_to_orange_and_never_mints_red() {
+        let cfg = cfg_with(1200.0, 25.0);
+        let green = py_dict(vec![("colour", s("GREEN")), ("cause", s("under pace"))]);
+        // 78% used with 28% elapsed = 50pt lead >= 25 => ORANGE
+        let stepped = elapsed_step(&cfg, &green, 78.0, 28.0, "7d", Some(1_800_000_000.0));
+        assert_eq!(py_str(stepped.get("colour")).as_deref(), Some("ORANGE"));
+        assert_eq!(py_str(stepped.get("cause_id")).as_deref(), Some("money:elapsed-pace"));
+
+        // Higher threshold (60pt) leaves GREEN untouched
+        let loose = cfg_with(1200.0, 60.0);
+        let kept = elapsed_step(&loose, &green, 78.0, 28.0, "7d", None);
+        assert_eq!(py_str(kept.get("colour")).as_deref(), Some("GREEN"));
+
+        // RED is never lightened
+        let red = py_dict(vec![("colour", s("RED")), ("cause", s("wall"))]);
+        let stayed_red = elapsed_step(&cfg, &red, 95.0, 10.0, "7d", None);
+        assert_eq!(py_str(stayed_red.get("colour")).as_deref(), Some("RED"));
+    }
+
+    #[test]
+    fn dwell_holds_downgrades_and_flip_backs_until_change_dwell_s() {
+        let cfg = cfg_with(1200.0, 25.0);
+        assert!(dwell_allows_post(&cfg, "ORANGE", "RED", 0.0, 10.0), "RED always posts at once");
+        assert!(!dwell_allows_post(&cfg, "ORANGE", "YELLOW", 600.0, 3600.0), "downgrade waits full dwell");
+        assert!(dwell_allows_post(&cfg, "ORANGE", "YELLOW", 1200.0, 3600.0), "downgrade posts after dwell");
+        assert!(!dwell_allows_post(&cfg, "YELLOW", "ORANGE", 300.0, 600.0), "flip-back within dwell waits");
+        assert!(dwell_allows_post(&cfg, "YELLOW", "ORANGE", 0.0, 1500.0), "fresh worsening past dwell posts at once");
+
+        let zero = cfg_with(0.0, 25.0);
+        assert!(dwell_allows_post(&zero, "ORANGE", "YELLOW", 0.0, 0.0), "0 posts every crossing immediately");
+    }
 }

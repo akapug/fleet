@@ -1,26 +1,3 @@
-//! `fleet capacity longtail [--json]` (gen3 fleetd/capboard.py `longtail`, `longtail_lines`, `presence_floors`,
-//! `presence` and `seat_family`): every seat outside the baseload families on the board's own read — its family, its
-//! running lanes and its load verdict — with each `capacity.presence_floor` word judged over them.
-//!
-//! THE ROWS ARE THE BOARD'S, read once (`board::doc`, gen3 `_compute`'s `got`), with the seats the board hides in, as
-//! gen3's longtail reads them (`show_all = verb == "longtail" or "--all" in rest`). Nothing here re-reads a record the
-//! board already read, folds nothing on the request and runs no process: this is a renderer over one document.
-//!
-//! THE FAMILY IS THE MODEL FAMILY (gen3 `seat_family`, the class cure of 11-15): the register family of a proxy seat is
-//! the seat's own name, so a floor keyed by it could never say "one Flash seat". The record's upstream model is matched
-//! against its provider card first (`reading::seat_family` -> `capacity.model_family`), the record's family second. Gen3
-//! asks the plan-pace collector between the two; gen5 reads no plan collector, so a proxy seat whose card names no
-//! family answers UNKNOWN naming that missing rung rather than keying the floor by the seat again.
-//!
-//! PRESENCE IS THE BEACON AND LOAD IS A SEPARATE READING (fleet/426, gen3 `presence`): a seat is ABSENT when it is
-//! rested or stalled, UNKNOWN when its beacon did not read, else PRESENT. A present seat whose load did not read still
-//! counts in the live numerator and is named separately, so a floor the readable seats alone do not meet prints UNKNOWN,
-//! never MET (four answering beacons are not four measured seats), and a family under its floor whose count is a lower
-//! bound prints UNKNOWN, never a deficit, because an unreadable seat is not an absent one.
-//!
-//! THE BEACON IS DUTY 9'S AND GEN5 DOES NOT READ IT YET: every board row that is not rested carries `beacon_why` (the
-//! board's own unread note), so a floor judged here answers UNKNOWN naming that reason. The seat table below it is the
-//! board's real reading and prints unchanged; the verb never turns an unread beacon into a deficit or a fake zero.
 
 use crate::board;
 use crate::capacity::Inputs;
@@ -33,13 +10,10 @@ use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::path::Path;
 
-/// gen3 capboard SEAT_COL and the family column's width.
 const SEAT_COL: usize = 24;
 const FAMILY_COL: usize = 12;
-/// gen3 capboard longtail's head line.
 const HEAD: &str = "fleet capacity longtail (basic) — every seat outside the baseload families on the board's read: \
 family, running lanes, load; not read here: the credential account and the vendor wall";
-/// The three presence states a floor is judged on (gen3 capboard PRESENT / ABSENT / UNKNOWN).
 const PRESENT: &str = "PRESENT";
 const ABSENT: &str = "ABSENT";
 const UNKNOWN: &str = "UNKNOWN";
@@ -62,8 +36,6 @@ pub fn serve(call: &Verb, rest: &[String]) -> CliAnswer {
             )
         }
     };
-    // gen3 `_compute` (capboard.py:1161-1167): every verb but this one refuses on a roster that does not read; the longtail
-    // still answers, an unread seat read UNKNOWN on every floor, never a refusal and never a deficit.
     let got = match board::doc(call, &inputs, s, true) {
         Ok(got) => got,
         Err(why) => json!({"at": call.now, "projects": {}, "unread": [why], "seats_read": false}),
@@ -77,7 +49,6 @@ pub fn serve(call: &Verb, rest: &[String]) -> CliAnswer {
     CliAnswer::out(0, lines(&doc))
 }
 
-/// gen3 `longtail(home, got)`: the board's rows outside the baseload families, and the presence floors judged on them.
 fn longtail(root: &Path, inputs: &Inputs, s: &Settings, got: &Value) -> Value {
     let base: Vec<String> = s.words("capacity.baseload_families").iter().map(|f| family_word(f, s)).collect();
     let mut rows: Vec<Value> = Vec::new();
@@ -118,7 +89,6 @@ fn longtail(root: &Path, inputs: &Inputs, s: &Settings, got: &Value) -> Value {
         }
     }
     let unfamilied: Vec<String> = family_why.iter().map(|(seat, why)| format!("{seat}: {why}")).collect();
-    // gen3 `board_unread`: a board whose seat read did not read is UNREAD, not an empty fleet.
     let board_unread = got["seats_read"] == json!(false);
     let mut judged: Vec<Value> = Vec::new();
     for (family, floor) in &floors {
@@ -151,9 +121,6 @@ fn longtail(root: &Path, inputs: &Inputs, s: &Settings, got: &Value) -> Value {
     json!({"at": got["at"], "seats": seats, "unread": unread, "floors": judged})
 }
 
-/// gen3 `presence_floors`: `({family: n}, [malformed word])` over `capacity.presence_floor`'s `family=N` words. Each floor
-/// name goes through the same `family_word` a seat's family does (`seat_family` below), so a floor written as a provider
-/// word (`gemini-agy=1`) judges the seats counted under its family word, never a family no seat is counted in.
 fn presence_floors(words: &[String], family_word: impl Fn(&str) -> String) -> (BTreeMap<String, i64>, Vec<String>) {
     let (mut floors, mut malformed) = (BTreeMap::new(), Vec::new());
     for word in words {
@@ -168,8 +135,6 @@ fn presence_floors(words: &[String], family_word: impl Fn(&str) -> String) -> (B
     (floors, malformed)
 }
 
-/// gen3 `presence`: ABSENT when the seat is rested or stalled, UNKNOWN when its beacon did not read, else PRESENT. The
-/// load reading is not part of it (a seat running ten lanes whose AVAILABLE did not read is plainly there).
 fn presence(row: &Value) -> &'static str {
     if truthy(&row["rested"]) || truthy(&row["stalled"]) {
         return ABSENT;
@@ -180,8 +145,6 @@ fn presence(row: &Value) -> &'static str {
     PRESENT
 }
 
-/// gen3 `seat_family(seat, record)`: (family, why it could not be read). The record's model family first (the one key
-/// the placement door reads too), the record's family second; a proxy seat whose model family did not read is UNKNOWN.
 fn seat_family(root: &Path, inputs: &Inputs, s: &Settings, row: &Value) -> (Option<String>, Option<String>) {
     let seat = row["seat"].as_str().unwrap_or_default();
     let record = inputs.register.as_ref().ok().and_then(|r| r.get(seat)).and_then(|x| x.record.clone());
@@ -208,7 +171,6 @@ collector is not read in fleet 0.1 yet"
     }
 }
 
-/// gen3 `longtail_lines`.
 fn lines(got: &Value) -> Vec<String> {
     let (sw, fw) = (SEAT_COL, FAMILY_COL);
     let seats = got["seats"].as_array().map(Vec::as_slice).unwrap_or_default();
@@ -272,7 +234,6 @@ fn lines(got: &Value) -> Vec<String> {
     out
 }
 
-/// gen3 `proven`: the count that can PROVE the floor — the reason the readable seats alone cannot be whole.
 fn proven(f: &Value) -> String {
     let mut parts: Vec<String> = Vec::new();
     let blind = f["unread_load"].as_i64().unwrap_or(0);
@@ -292,7 +253,6 @@ fn proven(f: &Value) -> String {
     parts.join(", ")
 }
 
-/// gen3 `_run_text`: the running column, `N observed`, or UNKNOWN when the seat's memo did not read (never 0).
 fn run_text(row: &Value) -> String {
     let Some(running) = row["running"].as_i64() else {
         return UNKNOWN.into();
@@ -312,11 +272,8 @@ mod tests {
     use crate::settings::Settings;
     use serde_json::{json, Value};
 
-    /// The longtail's judgement over `rows` on the board, with `settings` and the register records `seats` beneath a
-    /// scratch root (the cases of divergences duty10-longtail-family-word-both-sides and duty10-longtail-no-plan-pace-rung;
-    /// gen3's side is docs/gen3-runs/<id>.py over the same rows and settings).
     fn judge(tag: &str, seats: &[(&str, Value)], rows: Value, settings: Value) -> Value {
-        let root = std::env::temp_dir().join(format!("gen5-longtail-{tag}-{}", std::process::id()));
+        let root = std::env::temp_dir().join(format!("current-longtail-{tag}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(root.join("seats")).unwrap();
         std::fs::write(root.join("settings.json"), serde_json::to_string(&settings).unwrap()).unwrap();
@@ -332,8 +289,6 @@ mod tests {
         out
     }
 
-    /// divergence duty10-longtail-family-word-both-sides: a floor written as a provider word judges both seats counted under
-    /// its family word (gen3, raw words on both sides: gemini-agy 1/2 UNDER FLOOR, deficit 1).
     #[test]
     fn a_provider_word_floor_counts_the_seats_of_its_family_word() {
         let out = judge("family-word", &[], json!([
@@ -346,10 +301,8 @@ mod tests {
                    (Some("antigravity"), Some(2), Some("MET"), Some(0)), "{out}");
     }
 
-    /// divergence duty10-longtail-no-plan-pace-rung: a proxy seat whose model is on no provider card reads family UNKNOWN,
-    /// so the floor it may belong to is UNKNOWN (gen3 asks its plan-pace collector, which read flash: 1/1 MET).
     #[test]
-    fn a_proxy_seat_on_no_card_reads_unknown_where_gen3_asked_its_plan_pace_collector() {
+    fn a_proxy_seat_on_no_card_reads_unknown_where_prior_asked_its_plan_pace_collector() {
         let record = json!({"v": 1, "seat": "p1", "family": "p1", "provider": "acme", "upstream_model": "acme-x1",
                             "harness": "claude-proxy"});
         let out = judge("no-plan-pace", &[("p1", record)], json!([
@@ -361,9 +314,6 @@ mod tests {
                    "{out}");
     }
 
-    /// A floor written as a provider word judges the family its seats are counted in (review of 1dcc613fc3: a seat
-    /// registered `gemini-agy` counted under `antigravity` while its floor `gemini-agy=1` judged a family nobody was in,
-    /// and printed UNDER FLOOR with a deficit where gen3 had the seat in the floor's family).
     #[test]
     fn a_floor_names_the_family_word_its_seats_are_counted_in() {
         let words = vec!["gemini-agy=1".to_owned(), "flash=2".to_owned(), "bad".to_owned()];

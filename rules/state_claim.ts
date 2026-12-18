@@ -1,20 +1,7 @@
-// Gap row blackbox/06-hooks-rulehost/gap-state-claim-check.json (task/13148; the owner 11-28: "if fleet does nothing
-// else it should cause you to check before you claim things as factual"): a sentence of a chat post, a dm, a store
-// entry, a spawn brief or an outgoing answer that states fleet state as fact reads the system at the act through the
-// `state.read` fact, and a claim the system reads otherwise — or one no reader can back — is a NOTE to its author,
-// never a refusal and never a Stop block.
-//
-// Gen5-only: no gen3 twin (rules/gen5-only.txt). The two gen3 drafts of task/13148 (1a4c6f7dee, d4297ee494,
-// fleetd/hooks/rungs/state_claim.py, never merged) are NOT this rule: they called a claim grounded when the entity's
-// name appeared anywhere in the transcript tail and skipped every negation. Here the verb lists carry the polarity —
-// live/landed/assigned/exists assert true; not_live/not_landed/absent/has_no assert false — the target is the code
-// span, task id or sha beside the verb (after it for `has no`), and the answer comes from `state.read`, the system
-// itself, never from the text being checked.
-//
-// UNREAD (12-09 live): a reader that could not read (`holds` null) accuses no one. The claim is said once as UNREAD with
-// what could not be read, and not at all when the reader's `session` names what of it this session's own tool calls
-// read. The claim's file paths go to the reader (`claimPaths`), which resolves the checkout a git read runs in from them
-// when the call's cwd is none.
+// UNREAD: a reader that could not read (`holds` null) accuses no one. The claim is said once as UNREAD with what
+// could not be read, and not at all when the reader's `session` names what of it this session's own tool calls
+// read. The claim's file paths go to the reader (`claimPaths`), which resolves the checkout a git read runs in
+// from them when the call's cwd is none.
 import type { Effect, Facts, Host, Json, RungDescriptor, Verdict } from "../host.d.ts";
 
 export const descriptor: RungDescriptor = {
@@ -130,9 +117,6 @@ function isValidGitRev(raw: string): boolean {
   return true;
 }
 
-/** True when an unbackticked subject-word-fallback candidate carries explicit git-rev structure
- *  (`/`, `~`, `^`, or `@{`), distinguishing bare branches/refs like `lane/gen5-foo` or `origin/main`
- *  from generic English nouns/compounds like `commit`, `main`, or `pre-commit`. */
 function hasRevStructure(rev: string): boolean {
   return (
     rev.indexOf("/") >= 0 ||
@@ -555,8 +539,6 @@ function targetOf(
   }
   if (lastIndex < 0) return null;
   if (hit.read === "landed") {
-    // Expand back to the start of a contiguous git-rev token so `lane/gen5-foo` or `origin/main` is not sliced
-    // mid-ref when a subject word appears inside it, and reject prose phrases or bare generic nouns.
     while (lastIndex > 0 && isGitRevTokenChar(prefix.charCodeAt(lastIndex - 1))) {
       lastIndex -= 1;
     }
@@ -602,10 +584,6 @@ function mayMatchShellAct(command: string, acts: readonly string[]): boolean {
   return false;
 }
 
-/** The file paths a claim's sentence names (`rust/crates/x/src/lib.rs:285-296`, `/abs/dir/file.ts`), their `:line` cut, at
- *  most four: the reader resolves the checkout a sha or ref is read in from them when the call's cwd is none (12-09
- *  live: a brief from a folder that is no checkout naming rust/crates/... was read in no checkout and accused its author). A word is a
- *  path only with a `/` and a file extension in its last part, so `origin/main` and `lane/x` are refs, never paths. */
 let pathRe: RegExp | null = null;
 function claimPaths(sentence: string): string[] {
   if (sentence.indexOf("/") < 0) return [];
@@ -763,9 +741,8 @@ export function judge(facts: Facts, host: Host): Verdict {
         break;
       }
       if (holds !== null && holds === hit.asserts) continue;
-      // A reader that could not read accuses no one (12-09 live: "git merge-base unreadable: no shared checkout for the
-      // call's cwd" was said to an author who had read the sha that turn). The claim is UNREAD: silent when this
-      // session's own tool calls read its target or paths (`session`), else said once as unread, never as the author's.
+      // A reader that could not read accuses no one. The claim is UNREAD: silent when this session's own tool calls read
+      // its target or paths (`session`), else said once as unread, never as the author's.
       if (holds === null && typeof answer.session === "string" && answer.session !== "") continue;
       seenSteer[steer] = true;
       const source = typeof answer.source === "string" && answer.source !== "" ? answer.source : "the reader gave no source";

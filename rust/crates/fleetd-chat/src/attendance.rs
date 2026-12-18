@@ -1,6 +1,3 @@
-//! Beacon attendance and repair episodes (gen3 fleetd/seats/attendance.py): each census verdict written onto its roster
-//! row, the reachability edges owed to #seats, and the re-arm nag's attempts.
-//!
 //! The roster is the one register. Escalation lock, then roster lock, is the shared order; a failed read never becomes an
 //! empty roster. A DELIVERED alert, not an attempt, advances the latch. Attempts bind to a spell AND an attempt id, so a late
 //! actuator cannot settle a newer repair. Nothing here types into a pane.
@@ -10,7 +7,6 @@ use crate::store::{atomic_write, ChatStore};
 use serde_json::{json, Map, Value};
 use std::collections::BTreeMap;
 
-/// gen3 `BUCKETS`: verdict -> the report's bucket.
 pub const BUCKETS: [(&str, &str); 9] = [
     ("covered", "covered"),
     ("WAKING", "waking"),
@@ -29,7 +25,6 @@ pub const EDGE: [&str; 3] = ["DEAF", "DEAF-IN-EFFECT", "MISROUTED"];
 /// The verdicts with no live beacon and a live seat (a turn open, BUSY, or closed, DEAF): one re-arm spell runs across both.
 pub const NO_BEACON: [&str; 2] = ["BUSY", "DEAF"];
 
-/// The escalation lock (gen3 `paths.lock_path(".roster.json.escalate.lock")`).
 pub const EDGE_LOCK: &str = ".roster.json.escalate.lock";
 
 /// The verdict's bucket.
@@ -61,20 +56,16 @@ fn is_terminal(kind: &str, outcome: &str) -> bool {
     if kind == "rearm" { matches!(outcome, "drained" | "covered" | "ignored") } else { matches!(outcome, "typed" | "drained" | "covered") }
 }
 
-/// gen3 `unreachable`: proven unreachable, or UNPROVEN with no live path.
 pub fn unreachable(row: &Value) -> bool {
     fleetd_seats::wake::beacon::unreachable(field(row, "verdict"), row.get("live").and_then(Value::as_array).is_some_and(|a| !a.is_empty()))
 }
 
-/// gen3 `edge`: is this row a reachability CHANGE worth a row? Proven unreachable only.
 pub fn edge(row: &Value) -> bool { EDGE.contains(&field(row, "verdict")) }
 
-/// gen3 `terminal`.
 pub fn terminal(episode: Option<&Value>) -> bool {
     episode.filter(|e| e.is_object()).is_some_and(|ep| is_terminal(field(ep, "kind"), field(ep, "outcome")))
 }
 
-/// gen3 `typed_count`.
 pub fn typed_count(episode: Option<&Value>) -> i64 {
     match episode.and_then(|e| e.get("typed_count")) {
         Some(Value::Number(n)) => n.as_i64().or_else(|| n.as_f64().map(|f| f as i64)).unwrap_or(0).max(0),
@@ -83,7 +74,6 @@ pub fn typed_count(episode: Option<&Value>) -> i64 {
     }
 }
 
-/// gen3 `repair_due`: is one more re-arm attempt of this spell due now?
 pub fn repair_due(att: &Value, now: f64, settings: &Settings) -> bool {
     let Some(ep) = att.get("repair").filter(|e| e.is_object()) else { return true };
     if ep.get("since") != att.get("since") { return true; }
@@ -94,15 +84,6 @@ pub fn repair_due(att: &Value, now: f64, settings: &Settings) -> bool {
     at + settings.number("beacons.rearm_verify_s") <= now
 }
 
-/// gen3 `drain_proven`: Some(true)/Some(false)/None — the exact alarm row gone, still owed, or the reading UNKNOWN.
-///
-/// A ROOM THE CENSUS DID NOT CHOOSE HOLDS NOTHING OWED, ON A COMPLETE ESTATE (divergence from gen3, 12-14). Every room the
-/// census chose is either read (`scanned`) or `bounded` (fleetd-seats backlog `pass`), and a choice made from the owed index
-/// ([`crate::backlog_rooms::INDEX_BASIS`]) on a complete estate is every room holding a row filed under one of the seat's keys
-/// (gen3 `Backlog._rooms`); the every-room walk is recency-bounded and proves nothing by omission. So an alarm room in
-/// neither list there holds nothing owed: the row was consumed, or its room is gone from the store (a closed meld). gen3
-/// read it as UNKNOWN for ever, and an alarm whose room left the scan held DEAF-IN-EFFECT over a live waiter with nothing
-/// owed (12-14: a seat's alarm on a meld room no longer in the store).
 pub fn drain_proven(owed: Option<&Value>, crow: &Value) -> Option<bool> {
     let Some(owed) = owed.filter(|o| truthy(Some(o))) else { return Some(true) };
     let pair = owed.as_array().filter(|a| a.len() == 2)?;
@@ -124,15 +105,22 @@ pub fn drain_proven(owed: Option<&Value>, crow: &Value) -> Option<bool> {
     Some(!seen.is_some_and(|rows| rows.iter().any(|r| r.as_array().is_some_and(|r| r.len() == 2 && r[0] == pair[0] && r[1] == pair[1]))))
 }
 
-/// gen3 `Attendance.observe`: a prior DEAF-IN-EFFECT holds while its exact alarm row is not proven consumed (`drain_proven`,
-/// which reads a room a complete census did not choose as holding nothing owed), unless the census now reads that backlog as
-/// ledger hygiene.
+/// The alarm's row is still owed, but a whole census no longer counts it as fresh evidence (older than the seat's last
+/// proven turn and its beacon's arm): it is ledger hygiene now, whatever newer row the seat also owes.
+fn aged_out(owed: Option<&Value>, crow: &Value) -> bool {
+    let Some(owed) = owed.filter(|o| truthy(Some(o))) else { return false };
+    !truthy(crow.get("undrained_unreadable"))
+        && drain_proven(Some(owed), crow) == Some(false)
+        && crow.get("undrained_fresh_rows").and_then(Value::as_array).is_some_and(|fresh| !fresh.contains(owed))
+}
+
 pub fn observe(mut crow: Value, prior: Option<&Value>) -> Value {
     if prior.filter(|p| p.is_object()).is_some_and(|p| {
         field(p, "state") == "DEAF-IN-EFFECT"
             && field(&crow, "verdict") == "covered"
             && !truthy(crow.get("undrained_hygiene"))
             && drain_proven(p.get("undrained_row"), &crow) != Some(true)
+            && !aged_out(p.get("undrained_row"), &crow)
     }) {
         crow["verdict"] = json!("DEAF-IN-EFFECT");
         crow["why"] = json!("the alarm's exact row is not proven consumed; recovery held");
@@ -140,7 +128,6 @@ pub fn observe(mut crow: Value, prior: Option<&Value>) -> Value {
     crow
 }
 
-/// gen3 `rebucket`: move one seat's row from its old verdict's bucket to its new one's.
 pub fn rebucket(rep: &mut Map<String, Value>, new: &Value) {
     let seat = field(new, "seat").to_owned();
     let same = |row: &Value| field(row, "seat") == seat;
@@ -161,7 +148,6 @@ pub fn rebucket(rep: &mut Map<String, Value>, new: &Value) {
 /// One owed edge: (the roster key, the attendance written, the attendance before).
 pub type Transition = (String, Value, Value);
 
-/// gen3 `attend`'s answer.
 #[derive(Debug, Default)]
 pub struct Attended {
     pub written: Vec<String>,
@@ -172,7 +158,6 @@ pub struct Attended {
     pub images: BTreeMap<String, Value>,
 }
 
-/// gen3 `deliver`'s answer.
 #[derive(Debug, Default)]
 pub struct Delivered {
     pub chat: bool,
@@ -197,7 +182,6 @@ fn keys_of(seat: &str, rows: &Map<String, Value>) -> Option<String> {
 impl Attendance {
     pub fn new(store: ChatStore, settings: Settings) -> Attendance { Attendance { store, settings } }
 
-    /// gen3 `edge_lock`.
     pub fn edge_lock(&self) -> Result<crate::store::RoomLockGuard, String> {
         self.store.named_lock(EDGE_LOCK).map_err(|e| format!("escalation lock: {e}"))
     }
@@ -206,7 +190,6 @@ impl Attendance {
         self.store.named_lock(crate::nativejoin::ROSTER_LOCK).map_err(|e| format!("roster lock: {e}"))
     }
 
-    /// gen3 `roster.for_write`: an unreadable roster refuses, never an empty one.
     fn read(&self) -> Result<Map<String, Value>, String> {
         match crate::roster::roster_checked(&self.store) {
             (_, true) => Err("roster is UNKNOWN".to_owned()),
@@ -218,8 +201,6 @@ impl Attendance {
         crate::roster::publish(&self.store, rows).map_err(|e| e.to_string())
     }
 
-    /// gen3 `attend`: each census row's verdict onto its roster row, under the escalation and roster locks; the transitions
-    /// owed an edge (an alarm change, or a due lead page) come back.
     pub fn attend(&self, rep: &mut Map<String, Value>, now: f64, fleet: bool) -> Attended {
         let mut out = Attended::default();
         if let Err(why) = self.attend_in(rep, now, fleet, &mut out) { out.error = Some(why); }
@@ -263,7 +244,7 @@ impl Attendance {
             let lead_due = alarm && is_edge && !paged && samples as f64 >= after;
             let since = if prior_state == word { prior.get("since").filter(|v| truthy(Some(v))).cloned().unwrap_or_else(|| json!(now)) } else { json!(now) };
             let undrained = if word == "DEAF-IN-EFFECT" {
-                crow.get("undrained_evidence").and_then(|e| e.get("oldest")).filter(|o| truthy(Some(o))).cloned().unwrap_or_else(|| or_null(&prior, "undrained_row"))
+                crow.get("undrained_row").filter(|o| truthy(Some(o))).or_else(|| crow.get("undrained_evidence").and_then(|e| e.get("oldest")).filter(|o| truthy(Some(o)))).cloned().unwrap_or_else(|| or_null(&prior, "undrained_row"))
             } else {
                 Value::Null
             };
@@ -310,7 +291,6 @@ impl Attendance {
         Ok(())
     }
 
-    /// gen3 `pending` (the caller holds the edge lock): re-prove the verdict AND the owed latch, returning current images.
     pub fn pending(&self, transitions: &[Transition]) -> Result<Vec<Transition>, String> {
         let _roster = self.roster_lock()?;
         let rows = self.read()?;
@@ -326,8 +306,6 @@ impl Attendance {
         Ok(out)
     }
 
-    /// gen3 `deliver`: revalidate, deliver through `poster` (positive delivery evidence), then acknowledge; a failed post or
-    /// a refused lock leaves the edge owed for the next pass.
     pub fn deliver(&self, transitions: &[Transition], poster: impl FnOnce(&[Transition]) -> bool) -> Delivered {
         let mut out = Delivered { chat: true, ..Delivered::default() };
         let run = || -> Result<(usize, Vec<String>), String> {
@@ -346,7 +324,6 @@ impl Attendance {
         out
     }
 
-    /// gen3 `acknowledge` (the caller holds the edge lock across revalidation, delivery and this).
     pub fn acknowledge(&self, transitions: &[Transition]) -> Result<(), String> {
         let _roster = self.roster_lock()?;
         let mut rows = self.read()?;
@@ -365,8 +342,6 @@ impl Attendance {
         Ok(())
     }
 
-    /// gen3 `install`: open the next repair attempt of the seat's current spell -> its attempt id, or None when none is due.
-    /// `expected` binds the spell the caller read (None: the spell the roster holds now); `states` the verdicts it must read.
     pub fn install(&self, seat: &str, expected: Option<&Value>, now: f64, kind: Option<&str>, states: Option<&[&str]>) -> Option<String> {
         let _roster = self.roster_lock().ok()?;
         let mut rows = self.read().ok()?;
@@ -394,7 +369,6 @@ impl Attendance {
         Some(attempt)
     }
 
-    /// gen3 `settle`: close an attempt with its outcome; a replay or a late actuator settles nothing.
     pub fn settle(&self, seat: &str, outcome: &str, attempt: &str, detail: &str, now: f64) -> bool {
         let Ok(_roster) = self.roster_lock() else { return false };
         let Ok(mut rows) = self.read() else { return false };
@@ -415,7 +389,6 @@ impl Attendance {
         self.write(&rows).is_ok()
     }
 
-    /// The roster file this attendance writes (gen3 `self.path`).
     pub fn path(&self) -> std::path::PathBuf { self.store.chat_dir.join(".roster.json") }
 }
 

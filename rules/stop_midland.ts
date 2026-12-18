@@ -1,6 +1,3 @@
-// fleetd/hooks/rungs/stop_midland.py as a hosted rule: a TaskStop on a subagent whose lane has a land in flight is
-// refused, naming the lane and the land's age.
-//
 // Ported by hand, line for line, in the rung's own order: the setting, the stop's task id, the ledger's rows for the call,
 // the row the id names, and the land that row owns. The world is two facts: `lane.rows` is `laneledger.current().rows`
 // (null when no ledger is bound) and `lane.land(row)` is the ledger's `land_of`. `task_of`, `age_text` and `refusal_text`

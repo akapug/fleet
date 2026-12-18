@@ -1,10 +1,5 @@
 package main
 
-// task/11946, the door half. `fleet secrets put|rotate|remove|bind|unbind|log|list` and the identity grants are served by
-// fleetd through cli.run. Their caller's key was resolved from $FLEETD_KEY_FILE alone and a `--key-file` was forwarded to
-// fleetd as a verb word, so the operator's own key answered "not in fleet 0.1 yet" while the environment alone answered
-// authentication_required. These tests pin the door both ways, and pin that the no-key refusal did not move.
-//
 // No test here reads, prints or asserts a key's contents: the fixture key is the package's synthetic vector (writeSeatKey),
 // and the assertions are on exit code, which public key the client proved, and the words it forwarded.
 

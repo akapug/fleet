@@ -1,8 +1,3 @@
-//! The fold **child**'s composition core: gen3 `foldjob.child` → `sessionfold.fold_session`'s last steps — take the folded
-//! records, compose the seat's carried seed, build the notice record from it, and put it on the chain.
-//!
-//! This is the exact link that drops a summary in gen5 today. gen3 (sessionfold.py:4444-4460):
-//!
 //! ```text
 //! note_text = notice(fold, est, real, src_chars, fold_chars, new_id, made_at, cal, carried=carried)
 //! note = { …last user's envelope…, "type": "user", "uuid": new, "timestamp": made_at,
@@ -32,16 +27,13 @@ pub struct Compose<'a> {
 /// Why a child cannot compose a notice: a fold that produced nothing, or one it refused.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Refused {
-    /// `FoldAnswer::Nothing`: an empty session is not a fold. gen3 raises Refused("the session is empty").
+    /// `FoldAnswer::Nothing`: an empty session is not a fold.
     Empty(String),
     /// `FoldAnswer::Unknown(why)`: the fold could not be made.
     Unfoldable(String),
 }
 
 /// The records the child writes: the fold's own, then the notice record, on one linear chain.
-///
-/// gen3 puts the notice AFTER the folded records and before the replayed mode row; this function has no mode row to place,
-/// so it appends the notice last (a tree that adds `mode_row` appends it after this call, as sessionfold.py:4459 does).
 pub fn compose(c: Compose<'_>) -> Result<Vec<Value>, Refused> {
     let folded = match c.folded {
         FoldAnswer::Folded(records) => records.clone(),
@@ -61,8 +53,6 @@ pub fn compose(c: Compose<'_>) -> Result<Vec<Value>, Refused> {
     Ok(linear(&[folded, vec![note]].concat(), c.source_id))
 }
 
-/// The notice record: the last user record's envelope, retyped to a user turn carrying the notice text
-/// (sessionfold.py:4451-4454).
 fn notice_record(folded: &[Value], text: String, made_at: &str) -> Value {
     let last_user = folded.iter().rev().find(|d| d.get("type").and_then(Value::as_str) == Some("user"));
     let mut row = serde_json::Map::new();
@@ -75,18 +65,11 @@ fn notice_record(folded: &[Value], text: String, made_at: &str) -> Value {
     }
     row.insert("type".into(), json!("user"));
     row.insert("uuid".into(), json!(crate::fold::uuid4()));
-    // gen3 stamps the notice `.000Z` (a millisecond-precision boundary), not the plain made_at it prints.
     row.insert("timestamp".into(), json!(format!("{}.000Z", made_at.trim_end_matches('Z'))));
     row.insert("message".into(), json!({"role": "user", "content": text}));
     Value::Object(row)
 }
 
-/// The child's answer for one stdin job (foldjob.run_child's contract): `{"report": …}` on a fold, `{"why": …}` on a
-/// refusal, `{"why": …, "over_bound": {…}}` on a fold over its bound (foldjob.py:669-670), one JSON value either way. The
-/// job names the source path, the carried seed, the notice id and time, the notice inputs, and the bound under
-/// `knobs.bound` (gen3 `k["bound"]`, foldjob.py:600); a job missing any of those answers `why`, never a guess. A job with
-/// `place` also names its work dir, place dir, cv and the source's stamp, and the child places what it made
-/// (crate::foldplace::place_made, gen3 foldjob._child's place branch).
 pub fn answer_for(job: serde_json::Value) -> serde_json::Value {
     let Some(path) = job.get("source").and_then(serde_json::Value::as_str) else {
         return json!({"why": "the job names no source path"});
@@ -108,8 +91,9 @@ pub fn answer_for(job: serde_json::Value) -> serde_json::Value {
     let Some(inputs) = job.get("inputs").cloned().and_then(|v| serde_json::from_value::<Inputs>(v).ok()) else {
         return json!({"why": "the job's notice inputs do not read"});
     };
-    let Some(bound) = job.pointer("/knobs/bound").and_then(serde_json::Value::as_i64) else {
-        return json!({"why": "the job names no fold bound (knobs.bound)"});
+    let knobs = match crate::fold::FoldKnobs::of_job(&job) {
+        Ok(knobs) => knobs,
+        Err(why) => return json!({"why": why}),
     };
     let carried = job.get("carried").and_then(serde_json::Value::as_str).map(str::to_owned);
     let place = crate::foldplace::Place::of(&job);
@@ -120,21 +104,13 @@ pub fn answer_for(job: serde_json::Value) -> serde_json::Value {
     if let Some(stale) = place.as_ref().and_then(|p| p.replaced(path)) {
         return json!({"why": format!("REFUSED - {stale}")});
     }
-    // A placing fold is a busy draft (gen3 `snapshot_seal`): its last call may still be open, and its catch-up closes it.
     let draft = place.is_some();
-    let made = match crate::foldprocess::fold_source(std::path::Path::new(path), carried, inputs, new_id, made_at, bound, draft) {
+    let made = match crate::foldprocess::fold_source(std::path::Path::new(path), carried, inputs, new_id, made_at, &knobs, draft) {
         Ok(made) => made,
-        // Every answer the child itself returns is a FINISHED answer: gen3 `run_child` sets `unfinished` only when the child
-        // ended without one (foldjob.py:698-719), never on a `why` it did return (foldjob.py:672-676 names none).
         Err(crate::foldprocess::Refused::OverBound(over)) => return json!({"why": over.why, "over_bound": over.numbers}),
-        // A plain refusal is still an ANSWER (foldjob.py:672-674 `{"why": "REFUSED - ..."}`): `unfinished` is set by
-        // run_child only when the child ended without one (foldjob.py:698-719), never on a `why` it did return.
         Err(crate::foldprocess::Refused::Why(why)) => return json!({"why": why}),
     };
     match place {
-        // The dry run's report: the fold and gen3's size line (the switch's plan prints it, seats/recut.py:329). A job that
-        // names its work dir has the fold written there as fold-<new id>.jsonl and named as `out`, beside `new_session`
-        // (gen3 sessionfold writes every fold to its work dir and places it only when asked; fold.py:385,437).
         None => {
             let out = match job.get("work_dir").and_then(serde_json::Value::as_str) {
                 Some(dir) => {

@@ -1,18 +1,5 @@
-//! The fold's **notice record** body: gen3 `sessionfold.py:4244-4320` `notice()`, ported as a pure function over [`Inputs`]
-//! (the values `fold_session` already holds at its call site, sessionfold.py:4444).
-//!
-//! The notice is the first record a replacement session reads after a fold, and the ONE place the seat's carried context
-//! lands (gen3 `fold.py:572 carried = seed_carried(...)` → `foldjob` → `fold_session(carried=)` → here). gen5 shipped the
-//! composer (`crate::seed::seed_carried`) with no notice to write into, so a composed summary reached nothing.
-//!
-//! The carried summary is written where gen3 writes it: a line directly under the head line and its blank, before the
-//! recipe body — the lineage first, so a fold of a fold lists ancestors forward through every consolidation.
-//!
-//! Only the LEGACY recipe's body is ported: gen5's `fold::Fold` names Lean and Expert out of scope (see `fold.rs`'s module
-//! doc), and a Lean/Expert body would print text this tree does not produce. A caller passing `lean`/`expert` is refused
-//! rather than printed with the wrong body.
 
-use crate::fold::{FoldStats, NOTICE};
+use crate::fold::{FoldStats, NOTICE, STAT_OWNERS_CONDENSED, STAT_REPLIES_CONDENSED};
 
 /// The carried one-shot cron a notice lists: its cron line, its id, its next fire (epoch ms) and its prompt.
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -57,10 +44,6 @@ pub struct Inputs {
     pub carried_crons: Vec<CarriedCron>,
 }
 
-/// The fold notice body: gen3 `sessionfold.py:4244` `notice()`.
-///
-/// Order (gen3): the head line and a blank; then the carried summary and a blank, when one was carried; then the recipe
-/// body; then one row per folded kind, heaviest first; then a blank and the size, history, rejoin, beacon and cron lines.
 pub fn notice(input: &Inputs) -> String {
     // A recipe this tree does not build has no body to write. Refusing beats printing the legacy body over a lean fold.
     assert!(
@@ -71,13 +54,11 @@ pub fn notice(input: &Inputs) -> String {
         format!("{NOTICE}{}, written mechanically at {}, not a human message]", input.new_id, input.made_at),
         String::new(),
     ];
-    // The lineage line (owner 11-22): carried where the fold's own record already lives.
     if let Some(carried) = input.carried.as_deref().filter(|c| !c.is_empty()) {
         body.push(carried.to_owned());
         body.push(String::new());
     }
     body.push(legacy_body(input));
-    // Per-kind rows, heaviest shrink first (sessionfold.py:4245).
     let mut rows: Vec<(&String, &[i64; 3])> = input.stats.iter().collect();
     rows.sort_by_key(|(_, v)| std::cmp::Reverse(v[1].saturating_sub(v[2])));
     for (kind, v) in rows {
@@ -109,15 +90,23 @@ pub fn notice(input: &Inputs) -> String {
     body.join("\n")
 }
 
-/// The legacy recipe's body sentence (sessionfold.py:4291-4298).
 fn legacy_body(input: &Inputs) -> String {
+    let condensed_replies = input.stats.get(STAT_REPLIES_CONDENSED).map(|v| v[0]).unwrap_or(0).max(0);
+    let condensed_owners = input.stats.get(STAT_OWNERS_CONDENSED).map(|v| v[0]).unwrap_or(0).max(0);
+    if condensed_replies == 0 && condensed_owners == 0 {
+        return format!(
+            "This session is a fold of {} (a read-only copy; the source stays in the store). Kept byte for byte: every human message, every mid-turn message, every assistant text reply, every compaction summary on the walked chain, earlier fold notice and mement record, the opening of each journal report through FOR THE NEXT STEP, the head of each task notification, and every record after {}Z. Folded, each into a one-line marker that says where the original is (cv cat {} <id>, cv cat --input for a call's input, or the source line); older reasoning is left out unmarked, as cv prune --drop-thinking does:",
+            input.src, input.cut, input.src
+        );
+    }
+    let reply_noun = if condensed_replies == 1 { "reply" } else { "replies" };
+    let owner_noun = if condensed_owners == 1 { "message" } else { "messages" };
     format!(
-        "This session is a fold of {} (a read-only copy; the source stays in the store). Kept byte for byte: every human message, every mid-turn message, every assistant text reply, every compaction summary on the walked chain, earlier fold notice and mement record, the opening of each journal report through FOR THE NEXT STEP, the head of each task notification, and every record after {}Z. Folded, each into a one-line marker that says where the original is (cv cat {} <id>, cv cat --input for a call's input, or the source line); older reasoning is left out unmarked, as cv prune --drop-thinking does:",
-        input.src, input.cut, input.src
+        "This session is a fold of {} (a read-only copy; the source stays in the store). Because the fold was over its bound, {} assistant {} and {} owner {} were shortened, oldest first, into one-line markers (read any of them back with cv show {} --around <id> --context 0). Kept byte for byte: every remaining human message, mid-turn message, and assistant text reply, every compaction summary on the walked chain, earlier fold notice and mement record, the opening of each journal report through FOR THE NEXT STEP, the head of each task notification, and every record after {}Z. Folded tool calls and attachments, each into a one-line marker that says where the original is (cv cat {} <id>, cv cat --input for a call's input, or the source line); older reasoning is left out unmarked, as cv prune --drop-thinking does:",
+        input.src, condensed_replies, reply_noun, condensed_owners, owner_noun, input.src, input.cut, input.src
     )
 }
 
-/// The size line (sessionfold.py:4299-4307).
 fn size_line(input: &Inputs) -> String {
     format!(
         "Size: the source's last request read {} tokens over {} sent chars; this fold sends {} chars ({} reasoning signature chars), estimated at {} tokens ({:.4} per char, {:.4} per signature char, fit on {} of the source's requests), stamped on its last counted assistant record less what the harness counts for the records after it, so the harness reads that estimate. The first request after a resume reports the true size.",
@@ -126,7 +115,6 @@ fn size_line(input: &Inputs) -> String {
     )
 }
 
-/// The history line (sessionfold.py:4308-4310).
 fn history_line(input: &Inputs) -> String {
     let get = |k: &str| input.walk.get(k).and_then(serde_json::Value::as_i64).unwrap_or(0);
     let added = input.walk.get("added").cloned().unwrap_or(serde_json::json!({}));
@@ -136,7 +124,6 @@ fn history_line(input: &Inputs) -> String {
     )
 }
 
-/// `fold.walk["compaction_rejoins"]` as `(boundary, previous)` pairs (sessionfold.py:4311-4313).
 fn rejoins(walk: &serde_json::Value) -> Vec<(i64, i64)> {
     walk.get("compaction_rejoins")
         .and_then(serde_json::Value::as_array)
@@ -151,7 +138,6 @@ fn rejoins(walk: &serde_json::Value) -> Vec<(i64, i64)> {
         .unwrap_or_default()
 }
 
-/// `", next <UTC>"` for a positive epoch-ms, else empty (sessionfold.py:4315-4318).
 fn cron_when(next_ms: Option<f64>) -> String {
     match next_ms {
         Some(ms) if ms > 0.0 => format!(", next {}", utc_stamp(ms / 1000.0)),
@@ -167,7 +153,6 @@ fn utc_stamp(secs: f64) -> String {
     format!("{y:04}-{m:02}-{d:02}T{:02}:{:02}Z", rem / 3600, (rem % 3600) / 60)
 }
 
-/// The prompt's first 140 characters, its whitespace runs collapsed (sessionfold.py:4321).
 fn first_140(prompt: &str) -> String {
     prompt.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(140).collect()
 }

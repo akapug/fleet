@@ -1,6 +1,3 @@
-//! `u32` BE wire framing, flat Gen3 `hello` negotiation, `DRAINING` hello refusal,
-//! resend-safety classification, raw trailing byte streams, and `fabd-socket/1` auth
-//! (`ssh-keygen -Y verify` SSHSIG or Ed25519 hex, plus `hello` bearer tokens).
 
 use crate::{
     ErrorCode, FabError, DEFAULT_DRAIN_WAIT_S, DEFAULT_MAX_FRAME_BYTES,
@@ -23,7 +20,7 @@ const SSHSIG_VERIFY_TIMEOUT: Duration = Duration::from_secs(2);
 const SSHSIG_VERIFY_MAX_BYTES: usize = 64 << 10;
 
 pub const SOCKET_AUTH_DOMAIN: &str = "fabd-socket/1";
-pub const SERVER_BANNER: &str = "fabd/gen5";
+pub const SERVER_BANNER: &str = "fabd/current";
 
 #[derive(Debug, Clone)]
 pub struct WireConfig {
@@ -108,9 +105,6 @@ pub fn read_raw_stream<R: Read>(
     Ok(out)
 }
 
-// ---------------------------------------------------------------------------
-// Hello negotiation & flat Gen3 RPC envelopes
-// ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct HelloRequest {
@@ -236,8 +230,6 @@ fn fail_hello<S: Write>(
     Err(err)
 }
 
-/// Run the 1-hello + 1-op Gen3 flat wire protocol exchange over any `Read + Write` stream.
-///
 /// - `DRAINING` is returned as a `hello` refusal (`{"ok": false, "error": "DRAINING", "wait_s": N, "detail": "..."}`).
 /// - Requests are flat JSON objects `{"op": "...", <fields>...}` with optional `auth: {"public_key", "signature"}`.
 /// - Replies are flat JSON objects `{"ok": true, <fields>...}` or `{"ok": false, "error": "CODE", "detail": "..."}`.
@@ -412,9 +404,8 @@ where
                 }
                 other => json!({ "ok": true, "value": other }),
             };
-            // A reply past the frame is answered in words, never by closing the channel silently (12-14: an unscoped
-            // `fab job list` reply over 16 MiB read "the fabd door ... ended the channel ... and said nothing").
-            // write_frame measures before it writes, so nothing of the reply is on the stream yet.
+            // A reply past the frame is answered in words, never by closing the channel silently. write_frame measures before
+            // it writes, so nothing of the reply is on the stream yet.
             match write_frame(stream, &reply, cfg.max_frame_bytes) {
                 Err(WireFrameError::FrameTooLarge { len, max }) => {
                     let err = FabError::new(
@@ -474,8 +465,6 @@ pub fn verify_socket_challenge(
     ed25519_verify(&pk, &msg, &sig)
 }
 
-/// Verify an OpenSSH `ssh-keygen -Y sign -n fabd-socket/1` signature over
-/// `domain_id + "\0" + challenge + "\0" + public_key`, matching Gen3 `fabc` (`proof.go`).
 pub fn verify_ssh_signature(
     domain_id: &str,
     challenge: &str,

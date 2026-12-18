@@ -7,12 +7,11 @@
 use crate::backing::PageData;
 use crate::registry::{Page, PAGES};
 use crate::settings::ConsoleSettings;
-use fleetd_infra::time::{civil_from_days, UtcTimestamp};
+use fleetd_infra::time::{civil_from_days, UtcTimestamp, Zone};
 use serde_json::Value;
 use std::fmt::Write as _;
 use std::sync::LazyLock;
 
-/// Data freshness metadata for the header `as of` stamp (gen3 `Console._stamp`).
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct Stamp {
     pub oldest: Option<UtcTimestamp>,
@@ -24,7 +23,6 @@ pub struct Stamp {
 }
 
 impl Stamp {
-    /// Derive a gen3-compatible header stamp from a page's `PageData` and optional cache read time.
     pub fn from_page_data(data: &PageData, read_at: Option<UtcTimestamp>, built: Option<UtcTimestamp>) -> Self {
         let ok = data.sources.iter().filter(|s| s.state == "ok").count();
         let bad = data.sources.len().saturating_sub(ok);
@@ -39,13 +37,18 @@ impl Stamp {
     }
 }
 
-/// Shell chrome metadata (gen3 `_shell`: header stamp, `<title>` unread beacon, mentions dot, nav badges).
 #[derive(Clone, Copy, Debug, Default)]
 pub struct ShellMeta<'a> {
+    /// Only for pages served directly over HTTP on the tailnet listener.
+    pub tailnet_http: bool,
     pub stamp: Option<Stamp>,
     pub beacon: Option<&'a str>,
     pub mentions: usize,
     pub badges: &'a [(&'a str, &'a str)],
+    /// Present only on a console with an approving device lookup.
+    pub window_ttl: Option<u64>,
+    /// Approving device name and the window's original expiry.
+    pub approved_window: Option<(&'a str, u64)>,
 }
 
 /// Options controlling one HTML page render.
@@ -54,19 +57,87 @@ pub struct RenderOptions<'a> {
     pub write_token: Option<&'a str>,
     pub advanced: bool,
     pub read_only: bool,
-    /// The page's own draw (gen3 `page.draw`), drawn in place of the generic source and fact listing.
     pub main: Option<&'a str>,
-    /// The page's own style and script (gen3 sends a chat room's only with a chat room).
     pub style: &'a str,
     pub script: &'a str,
-    /// gen3 `_shell`: a loopback page drawn for no owner session says once that it only reads.
     pub reading_only_notice: bool,
-    /// Unread and @mention totals for the `<title>(n) ` beacon and mention favicon dot.
+    /// Unread and @mention totals: `data-unread`, the `<title>(n in chat) ` beacon and the mention favicon dot.
     pub beacon: (u64, u64),
 }
 
-/// Strip write affordances from `PageData` for tailnet or unauthenticated draws
-/// (`fleetd/console.py:1514-1519`).
+/// A count as people read it: past 99 it is only "many".
+pub fn capped(n: usize) -> String { if n > 99 { "99+".to_owned() } else { n.to_string() } }
+
+/// Who reads the page without being signed in, and so what the one card above it says.
+pub(crate) enum Entry<'a> {
+    /// The owner's own device, one press away.
+    Device,
+    /// A device nobody added as the owner's.
+    Viewer,
+    /// The owner's device, while this Fab worker has no verified Tailscale ID that rules the device out.
+    Unproven(&'a str),
+    /// A window drawn on the computer fleet runs on, whose owner signs in on a device of their own at this address.
+    Hub(std::net::SocketAddr, Option<u64>),
+    /// The computer fleet runs on, with no address for other devices.
+    Here,
+}
+
+/// The card above a page for a reader who is not signed in: what signing in allows, and the one way to do it from here.
+pub(crate) fn sign_in_card(entry: Entry<'_>) -> String {
+    let body = match entry {
+        Entry::Device => "<h2>Sign in to answer</h2><p>You can look around, and nothing here changes until you do. Signing in lets this device answer questions and change settings.</p>\
+            <button type=\"button\" data-win id=\"owner-device-sign-in\">Sign in on this device</button><noscript><p class=\"sub\">The button needs JavaScript, which is off in this browser.</p></noscript>".to_owned(),
+        Entry::Viewer => "<h2>You can look around here, but not answer</h2><p>To answer, open this page on a laptop or phone the owner has added, in that device’s own browser (not a tab inside another app).</p>".to_owned(),
+        Entry::Unproven(worker) => format!("<h2>You can look around here, but not answer</h2><p>Fleet cannot yet tell this device from one of its worker machines.</p>\
+            <details><summary>How to fix it</summary><p>Reading only: Fleet can’t rule out that this device is the Fab worker <code>{}</code>. Reload after its Tailscale ID is verified and listed in <code>console.worker_devices</code>.</p></details>", esc(worker)),
+        Entry::Hub(addr, None) => format!(r#"<h2>Sign in to answer</h2><p>This window is drawn on the hub, the computer fleet runs on, so it only reads. Open <a href="http://{addr}/on-you" rel="noreferrer">http://{addr}/on-you</a> in your laptop’s or phone’s own browser, not in an Orca tab, and press <strong>Sign in on this device</strong> there.</p>"#),
+        Entry::Hub(addr, Some(ttl)) => {
+            let duration = match ttl {
+                3600 => "1 hour".to_owned(),
+                n if n % 3600 == 0 => format!("{} hours", n / 3600),
+                60 => "1 minute".to_owned(),
+                n if n % 60 == 0 => format!("{} minutes", n / 60),
+                1 => "1 second".to_owned(),
+                n => format!("{n} seconds"),
+            };
+            // One line and its button, above every page: what happens after the press is said after the press.
+            return format!(r#"<section class="signin window"><div class="windows" id="hub-window"><p role="status">Approve this window from your phone or laptop to write here for {duration}.</p>
+                <button type="button" data-win id="ask-window">Request approval</button><button type="button" data-win id="check-window" hidden>Check approval</button><span class="remaining"></span>
+                <details><summary>How it works</summary><p>This window is drawn on the hub, so it only reads until you approve it. On your phone or laptop, open <a href="http://{addr}/on-you" rel="noreferrer">http://{addr}/on-you</a> in its own browser, not in an Orca tab, and press <strong>Sign in on this device</strong> there. Open <strong>Windows</strong> and approve only if the code and address match. Then come back here and press <strong>Check approval</strong>.</p></details></div></section>"#);
+        }
+        Entry::Here => r#"<h2>Sign in to answer</h2><p>You can look around, and nothing here changes until you do. Run <code>fleet door</code> <button type="button" data-win id="copy-door">Copy command</button> in a terminal on this computer and open the private link it prints in this browser. Anyone with that link can sign in, so don’t share it.</p>"#.to_owned(),
+    };
+    format!("<section class=\"signin\">{body}</section>")
+}
+
+/// The line that says this browser is signed in, on what, and the way out. `device` is the device's network name; without
+/// one the reader is on the computer fleet runs on, and `controls` is the page that signs out.
+pub(crate) fn signed_in_line(device: Option<&str>, controls: Option<&str>) -> String {
+    let name = device.map_or_else(|| "this computer".to_owned(), |d| esc(d.split('.').next().unwrap_or(d)));
+    let mut out = format!("<p class=\"me\">Signed in on <b>{name}</b>. You can answer and change things here.");
+    if device.is_some() { out.push_str(" <button type=\"button\" id=\"owner-sign-out\">Sign out</button>"); }
+    if let Some(href) = controls {
+        let _ = write!(out, " <a href=\"{}\">{}</a>", esc(href), if device.is_some() { "More controls" } else { "Controls and sign out" });
+    }
+    out.push_str("</p>");
+    if device.is_some() {
+        out.push_str(r#"<details class="windows" id="device-windows"><summary data-win>Windows</summary>
+            <p>Compare the code and address with the window on the hub. Decline if either differs or you didn’t ask.</p>
+            <p><strong>Other programs on the hub could read data in this tab and drive this window.</strong> Chat and everyday answers only. No grants.</p>
+            <div role="status"></div><button type="button" data-win id="refresh-windows">Refresh windows</button></details>"#);
+    }
+    out
+}
+
+fn window_line(device: &str, until: u64, zone: &Zone) -> String {
+    let time_html = UtcTimestamp::from_unix_parts(until as i64, 0)
+        .map_or_else(|| "<time class=\"unknown\">UNKNOWN</time>".to_owned(), |ts| local_time_tag(ts, zone));
+    let name = esc(device.split('.').next().unwrap_or(device));
+    format!(r#"<div class="me windows" id="approved-window" data-until="{until}"><p>You can write here until {time_html}.</p>
+        <button type="button" data-win id="end-window">End</button> <span role="status"></span>
+        <details><summary>How it works</summary><p>Approved from <b>{name}</b>, for chat and everyday answers only, no grants. When the time is up this window only reads again, until you approve it once more.</p></details></div>"#)
+}
+
 pub fn make_read_only(data: &mut PageData) {
     data.facts.insert("write".into(), Value::Bool(false));
     data.facts.remove("reacts");
@@ -82,7 +153,6 @@ pub fn render_json_envelope(page: &Page, data: &PageData) -> Vec<u8> {
         .unwrap_or_else(|_| b"{}".to_vec())
 }
 
-/// Draw the Batch 2 page body for `page_key`, when a dedicated gen3 view exists.
 pub fn draw_view(
     page_key: &str,
     data: &PageData,
@@ -92,18 +162,6 @@ pub fn draw_view(
     crate::pages_b2::draw(page_key, data, door, query)
 }
 
-/// Render a full HTML document from `PageData`.
-pub fn render_html(
-    page: &Page,
-    data: &PageData,
-    settings: &ConsoleSettings,
-    opts: RenderOptions<'_>,
-) -> String {
-    render_html_with_meta(page, data, settings, opts, ShellMeta::default())
-}
-
-/// Render a full HTML document from `PageData` with gen3 shell metadata (header `as of` stamp,
-/// `<title>` unread beacon `(n)`, mention favicon dot, and per-page nav badges).
 pub fn render_html_with_meta(
     page: &Page,
     data: &PageData,
@@ -113,33 +171,39 @@ pub fn render_html_with_meta(
 ) -> String {
     let mut html = String::new();
     let mentions = meta.mentions.max(opts.beacon.1 as usize);
+    let unread = meta.beacon.map_or_else(|| opts.beacon.0.to_string(), esc);
     let icon = if mentions > 0 { ICON_MENTION } else { ICON };
     let _ = write!(html, "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\">\
          <meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><link rel=\"icon\" href=\"{icon}\"><title>");
-    // The beacon is the unread chat count, so the title says what it counts: on /on-you a bare "(21512)" read as
-    // questions waiting on the owner (lead, 12-16). One place, every page.
-    if let Some(count) = meta.beacon.filter(|s| !s.is_empty()) {
-        let _ = write!(html, "({}) unread chat ", esc(count));
-    } else if opts.beacon.0 > 0 {
-        let _ = write!(html, "({}) unread chat ", opts.beacon.0);
-    }
+    if mentions > 0 { let _ = write!(html, "({} in chat) ", capped(mentions)); }
     let home_css = if page.key == "home" && opts.style.is_empty() { HOME_CSS } else { "" };
     let mode = if opts.advanced { "advanced" } else { "basic" };
-    let _ = write!(html, "{} - fleet</title><style>{}{}{}{}{home_css}</style></head><body class=\"{mode}\" data-mentions=\"{mentions}\"",
+    let _ = write!(html, "{} - fleet</title><style>{}{}{}{}{home_css}</style></head><body class=\"{mode}\" data-mentions=\"{mentions}\" data-unread=\"{unread}\"",
         esc(page.title), CSS.as_str(), column_css(settings), PALETTE_CSS.as_str(), opts.style);
     if let Some(token) = opts.write_token { let _ = write!(html, " data-key=\"{}\"", esc(token)); }
     if opts.read_only { html.push_str(" data-readonly=\"1\""); }
-    html.push_str("><header class=\"bar\"><a class=\"brand\" href=\"/\">fleet</a><span class=\"basic\">basic</span>\
-         <input type=\"checkbox\" id=\"menu\" aria-label=\"Menu\"><label for=\"menu\">Menu</label><nav>");
+    html.push_str("><header class=\"bar\"><a class=\"brand\" href=\"/\">fleet</a>");
+    if opts.advanced { html.push_str("<span class=\"basic\">advanced</span>"); }
+    html.push_str("<input type=\"checkbox\" id=\"menu\" aria-label=\"Menu\"><label for=\"menu\">Menu</label><nav>");
     nav_into(page, opts.advanced, meta.badges, &mut html);
     html.push_str("</nav><button type=\"button\" id=\"palette-open\" aria-haspopup=\"dialog\" aria-controls=\"palette\" \
          aria-keyshortcuts=\"Control+k Meta+k\">Find</button><span class=\"asof\">as of ");
     let stamp = meta.stamp.unwrap_or_else(|| Stamp::from_page_data(data, None, UtcTimestamp::now()));
-    stamp_into(&stamp, &mut html);
+    let zone = display_zone(settings);
+    stamp_into(&stamp, &zone, &mut html);
     html.push_str("</span></header>");
-    if opts.reading_only_notice { html.push_str("<p class=\"notice\">Reading only: sign in with <code>fleet door</code> to write.</p>"); }
+    if meta.tailnet_http {
+        html.push_str(r#"<p class="sub">Tailscale encrypts this connection, but this page uses HTTP, not HTTPS.</p>"#);
+    }
+    if opts.reading_only_notice {
+        // A hub-rendered tab cannot become a personal device by following a link.
+        // Show a copyable address from the listener configuration, never the request.
+        let door = crate::listen::validate_tailnet_door(&settings.tailnet_bind, &settings.tailnet_peers).ok().flatten();
+        html.push_str(&sign_in_card(door.map_or(Entry::Here, |d| Entry::Hub(std::net::SocketAddr::new(d.bind_ip, settings.port), meta.window_ttl))));
+    }
     if !settings.notice.is_empty() { let _ = write!(html, "<aside class=\"notice\">{}</aside>", esc(&settings.notice)); }
     let _ = write!(html, "<main data-page=\"{}\">", esc(page.key));
+    if let Some((device, until)) = meta.approved_window { html.push_str(&window_line(device, until, &zone)); }
     if let Some(main) = opts.main {
         html.push_str(main);
         close_page(page, opts, &mut html);
@@ -182,11 +246,6 @@ fn link_into(page: &Page, current: &Page, badges: &[(&str, &str)], out: &mut Str
     out.push_str("</a>");
 }
 
-/// gen3 `_nav`: ungrouped pages as flat links, then each family group as one menu in `navplan::GROUPS` order, its pages
-/// in registry order (the order the owner reads the family in), what has not moved last, and the Advanced toggle.
-/// Experimental pages sit in their own `Experimental` group (owner 12-12 16:57Z: "anything truly experimental is under
-/// experimental"), drawn always and last as a collapsed `details`, each link marked experimental, so nothing is hidden
-/// from him while nothing invites a click on unproven pages by default.
 fn nav_into(current: &Page, advanced: bool, badges: &[(&str, &str)], out: &mut String) {
     for page in PAGES.iter().filter(|p| p.group.is_empty()) { link_into(page, current, badges, out); }
     let experimental_open = current.group == "Experimental";
@@ -206,17 +265,15 @@ fn nav_into(current: &Page, advanced: bool, badges: &[(&str, &str)], out: &mut S
     }
     let members: Vec<&Page> = PAGES.iter().filter(|p| p.group == "Experimental").collect();
     if !members.is_empty() {
-        let _ = write!(out, "<details class=\"group experimental\"{}><summary>Experimental <small>({})</small></summary><div class=\"drop\">",
-            if experimental_open { " open" } else { "" }, members.len());
+        let _ = write!(out, "<details class=\"group experimental\"{}><summary>Experimental</summary><div class=\"drop\">",
+            if experimental_open { " open" } else { "" });
         for row in &members {
             link_into(row, current, badges, out);
-            out.push_str(" <small class=\"sect\">experimental</small>");
         }
         out.push_str("</div></details>");
     }
 }
 
-/// gen3 `_palette`: the registry's own views as links, filtered locally; words or an address go to the Map's GET search.
 fn palette_into(advanced: bool, out: &mut String) {
     out.push_str("<dialog id=\"palette\" aria-labelledby=\"palette-title\" aria-describedby=\"palette-help\"><h2 id=\"palette-title\">Find a view or address</h2><form method=\"get\" action=\"/map\"><label for=\"palette-query\">Search views and map addresses</label><input id=\"palette-query\" name=\"q\" type=\"text\" role=\"searchbox\" inputmode=\"search\" maxlength=\"200\" autocomplete=\"off\" autofocus><div class=\"palette-views\" role=\"navigation\" aria-label=\"Matching views\">");
     for page in PAGES.iter().filter(|p| advanced || p.state != "experimental") {
@@ -231,7 +288,6 @@ fn palette_into(advanced: bool, out: &mut String) {
     out.push_str("<p class=\"palette-empty sub\">No matching views.</p></div><p id=\"palette-help\" class=\"sub\">Choose a view, or submit words or an address to search the Map. Use arrow keys and Enter for views. Escape closes. Ctrl/Meta-K opens from any page.</p><div class=\"palette-actions\"><button id=\"palette-go\" type=\"submit\">Go</button><button id=\"palette-close\" type=\"submit\" formmethod=\"dialog\">Close</button></div></form></dialog>");
 }
 
-/// Close `<main>`, then the palette and the page's scripts, as gen3 `_shell` does on every page.
 fn close_page(page: &Page, opts: RenderOptions<'_>, html: &mut String) {
     html.push_str("</main>");
     palette_into(opts.advanced, html);
@@ -239,14 +295,44 @@ fn close_page(page: &Page, opts: RenderOptions<'_>, html: &mut String) {
     let _ = write!(html, "<script>{}{home}{}</script></body></html>", opts.script, PALETTE_JS.as_str());
 }
 
-fn clock_12h(ts: UtcTimestamp) -> String {
-    let day_s = ts.unix_parts().0.rem_euclid(86_400);
-    let (h24, min) = ((day_s / 3600) as u32, ((day_s / 60) % 60) as u32);
-    format!("{:02}:{min:02} {}", if h24 % 12 == 0 { 12 } else { h24 % 12 }, if h24 < 12 { "AM" } else { "PM" })
+pub(crate) fn display_zone(settings: &ConsoleSettings) -> fleetd_infra::time::Zone {
+    let name = settings.timezone.trim();
+    if !name.is_empty() {
+        if name.eq_ignore_ascii_case("utc") || name == "Etc/UTC" {
+            return fleetd_infra::time::Zone::utc();
+        }
+        if let Ok(z) = fleetd_infra::time::Zone::load(std::path::Path::new("/usr/share/zoneinfo"), name) {
+            return z;
+        }
+    }
+    if let Ok(z) = fleetd_infra::time::Zone::load(std::path::Path::new("/usr/share/zoneinfo"), settings.clock_zone.trim()) {
+        return z;
+    }
+    fleetd_infra::time::Zone::local()
 }
 
-/// An age in the console's words (gen3 `console.py ago_words`): the largest whole unit, a negative age as `0s`. Every page
-/// calls it, whether its ages are signed or not; its one copy is fleetd_infra's.
+/// Format a UTC timestamp as a 12-hour wall clock in `zone` (`9:16 PM PST` in a named local zone;
+/// `02:28 AM` in UTC so hosts without a local zone never stamp raw `UTC` into human prose).
+pub(crate) fn local_clock_12h(ts: UtcTimestamp, zone: &fleetd_infra::time::Zone) -> String {
+    let t = ts.unix_parts().0;
+    let local = t.saturating_add(zone.offset_at(t));
+    let day_s = local.rem_euclid(86_400);
+    let (h24, min) = ((day_s / 3600) as u32, ((day_s / 60) % 60) as u32);
+    let h12 = if h24 % 12 == 0 { 12 } else { h24 % 12 };
+    let ampm = if h24 < 12 { "AM" } else { "PM" };
+    let abbr = zone.abbr_at(t);
+    if abbr.is_empty() || abbr == "UTC" {
+        format!("{h12:02}:{min:02} {ampm}")
+    } else {
+        format!("{h12}:{min:02} {ampm} {abbr}")
+    }
+}
+
+/// Format a UTC timestamp as `<time datetime="...Z">9:16 PM PST</time>` in `zone`.
+pub(crate) fn local_time_tag(ts: UtcTimestamp, zone: &fleetd_infra::time::Zone) -> String {
+    format!("<time datetime=\"{}\">{}</time>", ts.format_utc_seconds(), local_clock_12h(ts, zone))
+}
+
 pub use fleetd_infra::time::ago_words;
 
 /// A UTC instant to the minute, `(year, month, day, hour, minute)`, on fleetd_infra's calendar. The console's date
@@ -256,26 +342,25 @@ pub(crate) fn utc_ymdhm(secs: i64) -> (i64, i64, i64, i64, i64) {
     (y, m, d, rem / 3600, rem / 60 % 60)
 }
 
-fn time_tag_into(ts: Option<UtcTimestamp>, out: &mut String) {
+fn time_tag_into(ts: Option<UtcTimestamp>, zone: &Zone, out: &mut String) {
     match ts {
-        Some(t) => { let _ = write!(out, "<time datetime=\"{}\">{}</time>", t.format_utc_seconds(), clock_12h(t)); }
+        Some(t) => out.push_str(&local_time_tag(t, zone)),
         None => out.push_str("<time class=\"unknown\">UNKNOWN</time>"),
     }
 }
 
-/// Port of gen3 `Console._stamp` (`fleetd/console.py:1717-1751`).
-fn stamp_into(stamp: &Stamp, out: &mut String) {
+fn stamp_into(stamp: &Stamp, zone: &Zone, out: &mut String) {
     if stamp.known == 0 && stamp.unknown == 0 && stamp.untimed == 0 {
-        time_tag_into(stamp.built.or_else(UtcTimestamp::now), out);
+        time_tag_into(stamp.built.or_else(UtcTimestamp::now), zone, out);
         return;
     }
-    let unread = if stamp.unknown > 0 { format!(", {} unread", stamp.unknown) } else { String::new() };
+    let unread = if stamp.unknown > 0 { format!(", {} part{} not loaded", stamp.unknown, if stamp.unknown == 1 { "" } else { "s" }) } else { String::new() };
     if stamp.known == 0 {
-        time_tag_into(None, out);
+        time_tag_into(None, zone, out);
         out.push_str(&unread);
         return;
     }
-    time_tag_into(stamp.oldest.or(stamp.built).or_else(UtcTimestamp::now), out);
+    time_tag_into(stamp.oldest.or(stamp.built).or_else(UtcTimestamp::now), zone, out);
     out.push_str(&unread);
     if stamp.untimed > 0 { let _ = write!(out, ", {} of unknown age", stamp.untimed); }
     if let (Some(oldest), Some(newest)) = (stamp.oldest, stamp.newest) {
@@ -363,13 +448,11 @@ const ICON_MENTION: &str = "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2
 const HOME_CSS: &str = include_str!("../assets/console_homegrid.css");
 static HOME_JS: LazyLock<String> = LazyLock::new(|| shipped_js(&[include_str!("../assets/console.js"), include_str!("../assets/console_homegrid.js")]));
 
-/// gen3's own shell sheet (fleetd/console.css) and palette sheet, stripped of block comments and leading indent
-/// just as `shipped_js` strips JS comments, so every page load pays only for live rules.
 static CSS: LazyLock<String> = LazyLock::new(|| shipped_css(&[include_str!("../assets/console.css")]));
 static PALETTE_CSS: LazyLock<String> = LazyLock::new(|| shipped_css(&[include_str!("../assets/console_palette.css")]));
 static PALETTE_JS: LazyLock<String> = LazyLock::new(|| shipped_js(&[include_str!("../assets/console_palette.js")]));
 
-/// A stylesheet as the page carries it: block comments and leading indentation are for the source's reader, not bytes every load pays for.
+/// A stylesheet as the page carries it: block comments, leading indentation and the whitespace beside delimiters are for the source's reader, not bytes every load pays for.
 pub(crate) fn shipped_css(parts: &[&str]) -> String {
     let mut out = String::new();
     for raw in parts {
@@ -388,7 +471,40 @@ pub(crate) fn shipped_css(parts: &[&str]) -> String {
             out.push('\n');
         }
     }
-    out
+    trim_css_delimiter_whitespace(&out)
+}
+
+/// Drop whitespace beside `{`, `}`, `;`, `,` outside quoted strings; every other run of whitespace collapses to one
+/// space. CSS needs the space in `margin: 0 0`, around `+` in `calc()`, between grid tracks, before a descendant
+/// selector (`main .say`, `table.cols :is(th,td)`) and inside quoted strings (kept verbatim); the rest is for the
+/// source's reader. `:` is deliberately not a delimiter: `main :hover` is not `main:hover`.
+fn trim_css_delimiter_whitespace(css: &str) -> String {
+    let delim = |c: char| "{};,".contains(c);
+    let (mut out, mut quote, mut escaped, mut pending) = (Vec::with_capacity(css.len()), None, false, false);
+    for ch in css.chars() {
+        if let Some(q) = quote {
+            out.push(ch);
+            if escaped { escaped = false; }
+            else if ch == '\\' { escaped = true; }
+            else if ch == q { quote = None; }
+            continue;
+        }
+        if ch.is_whitespace() {
+            pending = true;
+            continue;
+        }
+        if pending {
+            pending = false;
+            if ch != '"' && ch != '\'' {
+                if let Some(&last) = out.last() {
+                    if !delim(last) && !delim(ch) { out.push(' '); }
+                }
+            }
+        }
+        if ch == '"' || ch == '\'' { quote = Some(ch); }
+        out.push(ch);
+    }
+    out.into_iter().collect()
 }
 
 /// A script as the page carries it: comment lines and indentation are for the source's reader, not bytes every load pays for.
@@ -401,4 +517,39 @@ pub(crate) fn shipped_js(parts: &[&str]) -> String {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Gate 8 console pages weight: a stylesheet the page carries drops whitespace that CSS never needs — a line break
+    /// or space beside `{`, `}`, `;` or `,` outside a quoted string — while keeping every space CSS needs: between
+    /// values (`margin:18px 0 8px`), around `+` in `calc()`, in grid track lists, before a descendant selector
+    /// (`main.say`, `table.cols:is(th,td)`) and inside quoted strings. The seats page hovered at 81,920 B on the live
+    /// estate; 193 B is the headroom this returns.
+    #[test]
+    fn shipped_css_drops_only_delimiter_whitespace_and_keeps_every_needed_space() {
+        let got = shipped_css(&[
+            "/* c */\n.a , .b { margin: 0  0 }\n@media (min-width:11rem){\n  .c{color:red}\n}\n.x{content:\"a, b\";width:calc(15px,0.5vw + 14px,17.5px)}\n",
+        ]);
+        assert_eq!(
+            got,
+            ".a,.b{margin: 0 0}@media (min-width:11rem){.c{color:red}}.x{content:\"a, b\";width:calc(15px,0.5vw + 14px,17.5px)}",
+        );
+        for keep in [
+            "margin: 0 0",
+            "0.5vw + 14px",
+            "main :hover",
+            "table.cols :is(th,td) main",
+            "grid-template-columns:minmax(11rem,1.7fr) minmax(12.5rem,2fr)",
+            "main .say",
+            "content:\"a, b\"",
+        ] {
+            let css = shipped_css(&[keep]);
+            assert!(css.contains(keep), "shipped_css dropped a required space from {keep:?}: {css}");
+        }
+        assert!(!shipped_css(&["a { color: red; }\nb{color:blue}\n"]).contains("}\nb"), "no newline after a closing brace");
+        assert!(!shipped_css(&["a { color: red; }\n"]).contains("\n\n"), "no blank lines");
+    }
 }

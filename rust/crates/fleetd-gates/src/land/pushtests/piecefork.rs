@@ -1,6 +1,3 @@
-//! Tail-release core retention and answer-job sizing for quiet and wide modules (gen3 `d5f3c43c146d`,
-//! `land/pushhook/piecefork.py`).
-//!
 //! A quiet piece runs alone on `QUIET_CORES` (4), and a wide piece (named in `FAB_PUSH_WIDE`, such as the
 //! Rust workspace test suite) measures the cores it gets through libtest threads and deadline bars. While any
 //! quiet or wide piece is still queued or running — or once one ends red so its alone answers need the same
@@ -10,10 +7,8 @@
 use super::super::rung::QUIET_CORES;
 use std::collections::BTreeSet;
 
-/// Environment variable carrying whitespace-separated wide module names (gen3 `pushtests.WIDE_ENV`).
 pub const WIDE_ENV: &str = "FAB_PUSH_WIDE";
 
-/// Piece classification inside a module job (gen3 `piecefork.py`: `PREBUILD`, `PIECE`, `QUIET`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PieceKind {
     Prebuild,
@@ -37,7 +32,6 @@ pub fn parse_wide_env(raw: Option<&str>) -> Vec<String> {
         .collect()
 }
 
-/// True when `piece` is one of `wide` or a dotted/Rust-path child of one (gen3 `piecefork._under`).
 pub fn piece_under_wide(piece: &str, wide: &[String]) -> bool {
     wide.iter().any(|w| {
         !w.is_empty()
@@ -61,8 +55,6 @@ pub fn keeps_quiet_cores(queue: &[PlannedPiece], wide: &[String]) -> BTreeSet<St
         .collect()
 }
 
-/// Cores the red pieces' alone answers run on (gen3 `piecefork._answer_cores`):
-/// `min(width, QUIET_CORES)` (at least 1) when any red piece is in `keeps`, else `1`.
 pub fn answer_cores(reds: &BTreeSet<String>, width: u32, keeps: &BTreeSet<String>) -> u32 {
     if reds.iter().any(|r| keeps.contains(r)) {
         width.clamp(1, QUIET_CORES)
@@ -71,7 +63,6 @@ pub fn answer_cores(reds: &BTreeSet<String>, width: u32, keeps: &BTreeSet<String
     }
 }
 
-/// Stateful tail-release tracker mirroring `land/pushhook/piecefork.py` main loop.
 #[derive(Clone, Debug)]
 pub struct TailReleaseState {
     width: u32,

@@ -10,8 +10,6 @@ import (
 	"strings"
 )
 
-// ReadPatch is client.py's read_patch: the bytes of `--patch SOURCE`, the file, or stdin for "-". A source that cannot be
-// read refuses with the cure, as gen3 did.
 func ReadPatch(source string, stdin io.Reader) ([]byte, error) {
 	var (
 		data []byte
@@ -94,10 +92,6 @@ func Patched(repo, ref string, patch []byte) (tip, tree, base string, err error)
 	return tip, tree, base, nil
 }
 
-// PatchConflict is, for a `fab test` line naming --patch before its `--`, the first word there that gen3 refused beside
-// --patch (client.py cmd_test), else "": --control runs the configured trunk, never the snapshot, and a push
-// qualification qualifies a commit to push, which the patch's commit never is. It reads the raw words, so it holds
-// whichever parser owns those two flags.
 func PatchConflict(words []string) string {
 	patch, conflict := false, ""
 	for _, word := range words {

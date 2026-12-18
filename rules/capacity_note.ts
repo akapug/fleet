@@ -1,7 +1,3 @@
-// fleetd/hooks/rungs/capacity_note.py as a hosted rule: the `fleet capacity:` line at a spawn, the pair steer, and the
-// stack hold (a spawn whose brief states no `LAYER:` while a layer below the work is broken), and the spawn guard's
-// refusal (a same-family spawn while the family is over its lane budget and another family's seat has room).
-//
 // Ported by hand, line for line: `stack_check` and `layer_answer` (with `_changed_path` and `brief_text`), `pair_steer`
 // (with `_named_partners`, `_same_project`, and the roster's build roles), `spawn_refusal` (with `_count`; its family
 // against its budget is the reading's own `family_lanes`), and the note's join. Settings are read as
@@ -12,12 +8,13 @@
 // the project of the spawn's directory (`registry.cwd_project`), the project's authored roster (`team.roles`) and the
 // lane ledger's spawn lines (`lane.spawn_lines`).
 //
-// Python's `re` travels with the rule: a read word is matched between Unicode word boundaries, as `\b%s\b` built from it
-// is. A residual of the host: `brief_text` walks the spawn's input in the payload's own key order, and every
-// object the host hands a rule is key-sorted (fleetd-core's JsonMap is a BTreeMap). For `{prompt: "LAYER: hub",
-// description: "LAYER: fab"}` Python quotes `hub` (run 11-26) and the sorted order puts `fab` first here; a passing
-// line passes either way, so only the quoted line can differ. A residual: a seat name is case-folded with `toLowerCase` and the full foldings that produce an ASCII letter, so two
-// names Python's `str.casefold()` makes equal through another full folding read as two names here.
+// Python's `re` travels with the rule: a read word is matched between Unicode word boundaries, as `\b%s\b` built
+// from it is. A residual of the host: `brief_text` walks the spawn's input in the payload's own key order, and
+// every object the host hands a rule is key-sorted (fleetd-core's JsonMap is a BTreeMap). For `{prompt: "LAYER:
+// hub", description: "LAYER: fab"}` Python quotes `hub` and the sorted order puts `fab` first here; a passing line
+// passes either way, so only the quoted line can differ. A residual: a seat name is case-folded with `toLowerCase`
+// and the full foldings that produce an ASCII letter, so two names Python's `str.casefold()` makes equal through
+// another full folding read as two names here.
 import type { Facts, Host, Json, MissingLine, RungDescriptor, StackRead, Verdict } from "../host.d.ts";
 
 export const descriptor: RungDescriptor = {
@@ -256,19 +253,19 @@ function stackCheck(host: Host, seat: string | null): [Verdict | null, string | 
   if (!truthy(setting(host, "stack.hold_spawns", true))) {
     return [null, "[fleet stack] " + phrase + ". Everything above layer " + n + " rests on it (setting stack.hold_spawns is off)."];
   }
-  // A read or a search changes nothing that exists, so the hold is one hint there (Python class_brief.READ_ONLY_TYPES), never a refusal.
+  // A read or a search changes nothing that exists, so the hold is one hint there (Python class_brief.READ_ONLY_TYPES), never a refusal: a helper that only reads starts as kind explorer and is not held.
   const kind = said(input["subagent_type"]);
   if (kind === "explorer" || kind === "Explore" || kind === "research") {
     return [null, "[fleet stack] " + phrase + ". This spawn is read-only (kind " + kind + "), so it is not held: a read or a search " +
-      "changes nothing that exists. Work that changes something still owes `LAYER: " + pyStr(layer) +
-      " | changes: <existing path this work changes or deletes>`."];
+      "changes nothing that exists. Work that changes something still owes `LAYER: <the layer this work is in: hub, fab, land, live, " +
+      "routes or work> | changes: <existing path this work changes or deletes>`."];
   }
   const line: MissingLine = {
     check: "stack-hold",
-    paste: "LAYER: " + pyStr(layer) + " | changes: <existing path this work changes or deletes>",
+    paste: "LAYER: <the layer this work is in: hub, fab, land, live, routes or work> | changes: <existing path this work changes or deletes>",
     why: "HELD: " + phrase + " (layer " + n + "; the work above it rests on it, fleet q stack). Name the existing path this " +
       "work changes or deletes. Work that touches nothing that exists is a second system beside the first; say which " +
-      "organ it belongs in.",
+      "organ it belongs in. A helper that only reads starts as kind explorer and is not held.",
   };
   return [{ kind: "missing", lines: [line], also: [], switches: ["stack.hold_spawns", "stack.hold_seats"], name: "stack-hold" }, null];
 }
@@ -313,7 +310,7 @@ function pairSteer(host: Host, reading: Map, seat: string | null): string | null
     "investigate", "summarize", "summarise", "diagnose", "look up"]);
   for (const w of each(reads)) {
     // re.escape: a JS `/u` pattern refuses `\-` and every other escape of a character that is not syntax, so only the
-    // syntax characters are escaped (a hyphenated read word threw here, and the note was lost: fleet-codex, 11-26).
+    // syntax characters are escaped.
     const word = pyStr(w).replace(/[\\^$.*+?()[\]{}|\/]/g, "\\$&");
     if (new RegExp(BOUNDARY + word + BOUNDARY, "u").test(head)) return null;
   }

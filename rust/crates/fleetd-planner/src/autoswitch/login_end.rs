@@ -1,9 +1,9 @@
-//! THE FLEET HOME'S OWN LOGIN RUNS OUT (12-15: 39 h left, and the pass only warned). A refresh login ends at a date it
-//! carries, and with it every seat on the fleet home; after that the usage read answers "no live access token", which is no
-//! wall, so the pass held for good. From `autoswitch.login_end_leave_s` before that date the ending login is a reason to
-//! switch, through the same candidates, proofs and pick as a wall. It is never a HARD wall: the home still serves until the
-//! end, and a walled account serves nothing, so with nowhere to go the pass holds, says so once and looks again every pass.
-//! A login that did not read, or that carries no end date, is UNKNOWN and never a reason.
+//! THE FLEET HOME'S OWN LOGIN RUNS OUT. A refresh login ends at a date it carries, and with it every seat on the
+//! fleet home; after that the usage read answers "no live access token", which is no wall, so the pass held for
+//! good. From `autoswitch.login_end_leave_s` before that date the ending login is a reason to switch, through the
+//! same candidates, proofs and pick as a wall. It is never a HARD wall: the home still serves until the end, and a
+//! walled account serves nothing, so with nowhere to go the pass holds, says so once and looks again every pass. A
+//! login that did not read, or that carries no end date, is UNKNOWN and never a reason.
 use super::{login, rule, Pass, Row};
 use serde_json::{json, Value};
 use std::path::Path;

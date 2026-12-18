@@ -1,7 +1,3 @@
-//! `identity.grant`: explicit opt-in capabilities (`tool_secrets.use`/`put`) or administrator-only
-//! `settings.scoped_set` for an active enrolled seat, never enrollment or role reconciliation
-//! (gen3 `fleetd/seatauth.py:881-960`, `rust/crates/fleetd-identity/src/ops.rs:563-700`). Administrator-only
-//! `autoswitch.run` (gen5-first) may also go to a seatless unit identity, and `"revoke": true` takes it back.
 
 use serde_json::{Map, Value};
 use std::collections::BTreeSet;
@@ -202,8 +198,6 @@ pub fn grant<D: Driver>(
     }
 
     let plan = std::cell::RefCell::new((String::new(), Vec::<String>::new()));
-    // gen3 binds the administrator by the PROVED key (`context["public_key_hex"] != admin_public` refuses), never by a
-    // principal/session that merely holds the admin key row beside another key or none.
     let admin_proved = |tx: &mut dyn Tx| -> bool {
         caller.seat_id.is_none()
             && seams.admin_public.as_deref().is_some_and(|ap| {

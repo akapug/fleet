@@ -1,10 +1,3 @@
-//! Gen5 Duty 3 (`fleetd-fab`) real `fabd` binary lifecycle and Gen3 oracle contract tests.
-//!
-//! Spawns the real compiled `fabd` binary (`CARGO_BIN_EXE_fabd`), verifies Gen3 CLI flags,
-//! production-root refusal, Gen3 `fabd.json` + `defaults.json` settings loading, live framed
-//! RPCs over `fabd.sock`, clean `SIGTERM` drain + socket unlink, and replays every scenario
-//! recorded by `blackbox/03-fab/contract/oracle.py` against Gen3 `fabd` covering all 55 Duty 3
-//! `socket_op:fabd:*` ops in `ledger/rows.jsonl`.
 
 #![forbid(unsafe_code)]
 
@@ -77,18 +70,20 @@ fn send_sigterm(pid: u32) {
 }
 
 fn wait_exit(child: &mut Child, timeout: Duration) -> i32 {
-    let deadline = Instant::now() + timeout;
-    loop {
+    let mut code = None;
+    let exited = crate::common::eventually(timeout, || {
         if let Some(status) = child.try_wait().expect("try_wait fabd") {
-            return status.code().unwrap_or(-1);
+            code = Some(status.code().unwrap_or(-1));
+            return true;
         }
-        assert!(
-            Instant::now() < deadline,
-            "fabd pid={} did not exit within {timeout:?}",
-            child.id()
-        );
-        std::thread::sleep(Duration::from_millis(20));
-    }
+        false
+    });
+    assert!(
+        exited,
+        "fabd pid={} did not exit within {timeout:?}",
+        child.id()
+    );
+    code.expect("exited child must yield status")
 }
 
 /// A test's wait for a step the service itself bounds is never tighter than the service's own budget: the
@@ -413,11 +408,6 @@ fn fabd_binary_lifecycle_settings_and_live_job_execution() {
         .expect("job_id")
         .to_owned();
 
-    // gen3's follower: job.wait with the revision last seen, until the job ends, within a few of the daemon's own
-    // wait.max_ms ceilings (a loaded node may take seconds to place it). The ceiling is the daemon's own budget
-    // (read back from its config), and `follow_to_end` multiplies it by `FOLLOW_ROUNDS`, so the wait scales with
-    // the service rather than a literal. The record it ends on must read terminal and SUCCEEDED, where an
-    // `ok`-only check would stay green.
     let waited = common::follow_to_end(
         |mut request| {
             request["op"] = json!("job.wait");
@@ -484,7 +474,6 @@ fn fill_value(v: &Value, vars: &BTreeMap<String, String>) -> Value {
     }
 }
 
-/// The ops whose reply keys must cover gen3's (the oracle's expected `keys`): the reads the kept client renders.
 const KEY_PARITY_OPS: &[&str] = &["status.read", "capacity.read"];
 
 /// The oracle recordings the replay reads: `scenarios/<name>.json` and `expected/<name>.json`, in that order.
@@ -531,7 +520,7 @@ fn absent_oracle_recordings_names_every_recording_a_tree_without_blackbox_lacks(
 }
 
 #[test]
-fn gen3_oracle_contract_covers_all_duty3_ledger_ops_on_live_fabd() {
+fn prior_oracle_contract_covers_all_duty3_ledger_ops_on_live_fabd() {
     let root = repo_root();
     let contract_dir = root.join("blackbox/03-fab/contract");
     let scenarios = [
@@ -546,7 +535,7 @@ fn gen3_oracle_contract_covers_all_duty3_ledger_ops_on_live_fabd() {
     let missing = absent_oracle_recordings(&contract_dir, &scenarios);
     if !missing.is_empty() {
         eprintln!(
-            "skipping gen3_oracle_contract_covers_all_duty3_ledger_ops_on_live_fabd: {}/{} oracle recordings absent under {}; run it in the development checkout",
+            "skipping prior_oracle_contract_covers_all_duty3_ledger_ops_on_live_fabd: {}/{} oracle recordings absent under {}; run it in the development checkout",
             missing.len(),
             oracle_recording_paths(&contract_dir, &scenarios).len(),
             contract_dir.display()
@@ -560,7 +549,7 @@ fn gen3_oracle_contract_covers_all_duty3_ledger_ops_on_live_fabd() {
     let mut ledger_ops = BTreeSet::new();
     for line in ledger_text.lines().filter(|l| !l.trim().is_empty()) {
         let row: Value = serde_json::from_str(line).expect("parse ledger row");
-        if row.get("gen5_duty").and_then(Value::as_str) == Some("03-fab")
+        if row.get("current_duty").and_then(Value::as_str) == Some("03-fab")
             && row.get("class").and_then(Value::as_str) == Some("socket_op")
         {
             if let Some(id) = row.get("id").and_then(Value::as_str) {
@@ -588,8 +577,8 @@ fn gen3_oracle_contract_covers_all_duty3_ledger_ops_on_live_fabd() {
             .expect("parse expected");
 
         assert!(
-            exp.get("gen3").and_then(Value::as_str).is_some_and(|s| s.len() == 40),
-            "{name}: expected file must record exact Gen3 oracle SHA"
+            exp.get("prior").and_then(Value::as_str).is_some_and(|s| s.len() == 40),
+            "{name}: expected file must record exact Prior oracle SHA"
         );
 
         let steps = scen["steps"].as_array().expect("scenario steps");
@@ -660,30 +649,26 @@ fn gen3_oracle_contract_covers_all_duty3_ledger_ops_on_live_fabd() {
                 }
             }
 
-            // Every step that succeeded on Gen3 must also succeed on Gen5, and every step that
-            // Gen3 refused must also be refused by Gen5 with the matching error code.
-            let gen3_ok = exp_step["ok"].as_bool().unwrap_or(false);
-            // Every reply key gen3 answered with must be in gen5's (a kept client reads them: 12-10 gen3 fabc's
-            // `fab status` died on a status.read with no `executors`). Asserted for KEY_PARITY_OPS; the rest print.
-            if gen3_ok && ok {
+            let prior_ok = exp_step["ok"].as_bool().unwrap_or(false);
+            if prior_ok && ok {
                 let missing: Vec<&str> = exp_step["keys"].as_array().into_iter().flatten().filter_map(Value::as_str)
                     .filter(|k| resp.get(*k).is_none()).collect();
                 if !missing.is_empty() {
-                    let line = format!("{name}[{idx}] ({op}): gen5 reply lacks gen3's keys {missing:?}");
+                    let line = format!("{name}[{idx}] ({op}): current reply lacks prior's keys {missing:?}");
                     if KEY_PARITY_OPS.contains(&op) { key_mismatches.push(line) } else { println!("key gap (not asserted): {line}") }
                 }
             }
-            if gen3_ok {
+            if prior_ok {
                 assert!(
                     ok,
-                    "{name}[{idx}] ({op}): Gen3 returned ok=true (keys={:?}), but Gen5 refused: {resp}",
+                    "{name}[{idx}] ({op}): Prior returned ok=true (keys={:?}), but Current refused: {resp}",
                     exp_step["keys"]
                 );
             } else {
                 let exp_code = exp_step.get("code").and_then(Value::as_str);
                 if ok {
                     refusal_mismatches.push(format!(
-                        "{name}[{idx}] ({op}): Gen3 refused (code={exp_code:?}), but Gen5 returned ok=true: {resp}"
+                        "{name}[{idx}] ({op}): Prior refused (code={exp_code:?}), but Current returned ok=true: {resp}"
                     ));
                 } else {
                     let allowed_codes: &[&str] = match exp_code {
@@ -697,12 +682,12 @@ fn gen3_oracle_contract_covers_all_duty3_ledger_ops_on_live_fabd() {
                     if let Some(c) = code {
                         if !allowed_codes.is_empty() && !allowed_codes.contains(&c) {
                             refusal_mismatches.push(format!(
-                                "{name}[{idx}] ({op}): Gen3 refused with code={exp_code:?}, but Gen5 returned code={c:?}: {resp}"
+                                "{name}[{idx}] ({op}): Prior refused with code={exp_code:?}, but Current returned code={c:?}: {resp}"
                             ));
                         }
                     } else {
                         refusal_mismatches.push(format!(
-                            "{name}[{idx}] ({op}): Gen3 refused with code={exp_code:?}, but Gen5 returned ok=false with no error code: {resp}"
+                            "{name}[{idx}] ({op}): Prior refused with code={exp_code:?}, but Current returned ok=false with no error code: {resp}"
                         ));
                     }
                 }
@@ -715,12 +700,12 @@ fn gen3_oracle_contract_covers_all_duty3_ledger_ops_on_live_fabd() {
 
     assert!(
         refusal_mismatches.is_empty(),
-        "Gen5 fab_contract refusal mismatches ({}):\n{}",
+        "Current fab_contract refusal mismatches ({}):\n{}",
         refusal_mismatches.len(),
         refusal_mismatches.join("\n")
     );
 
-    assert!(key_mismatches.is_empty(), "Gen5 replies lack Gen3's keys:\n{}", key_mismatches.join("\n"));
+    assert!(key_mismatches.is_empty(), "Current replies lack Prior's keys:\n{}", key_mismatches.join("\n"));
 
     let missing: Vec<_> = ledger_ops.difference(&covered_ops).cloned().collect();
     assert!(
@@ -782,17 +767,15 @@ const LOCAL_PROBE_TELEMETRY_FIELDS: &[&str] = &[
     "threads",
 ];
 
-/// What the running daemon holds, for a no-mutation check: gen3's rows in its database, and each node as node.list reads
-/// it (a registration's and a probe's detail live in the daemon's memory, not in gen3's rows).
 fn persisted(daemon: &RunningFabd, state_root: &Path) -> Vec<u8> {
     use rusqlite::types::ValueRef;
     let listed = daemon.rpc(Some(&daemon.token), &json!({ "op": "node.list" }));
     let nodes: Map<String, Value> = listed["nodes"].as_array().expect("node.list nodes").iter()
         .map(|n| (n["host"].as_str().expect("node host").to_owned(), n.clone())).collect();
     let conn = rusqlite::Connection::open_with_flags(
-        state_root.join(fleetd_fab::sqlite_store::GEN3_DB_FILE_NAME),
+        state_root.join(fleetd_fab::sqlite_store::FABD_DB_FILE_NAME),
         rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
-    ).expect("open the gen3 database");
+    ).expect("open the prior database");
     let tables: Vec<String> = conn.prepare("SELECT name FROM sqlite_master WHERE type='table' ORDER BY name").unwrap()
         .query_map([], |r| r.get(0)).unwrap().map(Result::unwrap).collect();
     let mut db = Map::new();
@@ -1083,11 +1066,8 @@ fn node_gc_dry_reports_the_worker_inventory_unknown_without_mutation_or_key_conf
 }
 
 #[test]
-/// A worker's registered node_root names a path on that worker; the same path in the hub's filesystem is the hub's. The
-/// fixture plants each "worker" root on the hub: node.gc dry must attribute none of it to the worker (UNKNOWN), while the
-/// node-local pass (fabd gc-classes --dry --root, node_gc_classes::worker_inventory) over the same root keeps gen3's
-/// GC_SH counts and protections.
-fn node_gc_dry_never_attributes_a_hub_local_node_root_to_a_worker_and_the_node_pass_keeps_gen3_counts() {
+/// A worker's registered node_root names a path on that worker; the same path in the hub's filesystem is the hub's.
+fn node_gc_dry_never_attributes_a_hub_local_node_root_to_a_worker_and_the_node_pass_keeps_prior_counts() {
     let root = scratch_dir("node-gc-dry-inventory");
     let state_root = root.join("fabd");
     let daemon = RunningFabd::start(&state_root, "gc-dry-inv-domain", None, None);
@@ -1095,7 +1075,6 @@ fn node_gc_dry_never_attributes_a_hub_local_node_root_to_a_worker_and_the_node_p
     let old_age = 10 * 86_400;
     let young_age = 86_400 + 3600; // > 1 day (0d cutoff) and < 7d cutoff
 
-    // Worker A: matches Gen3 oracle (2 old logs, 1 stale out/) while holding live, socket-retained, gate, and fresh entries.
     let worker_a = root.join("worker-a");
     let a_logs = worker_a.join("home/fab/logs");
     let a_out = worker_a.join("home/fab/out");
@@ -1240,7 +1219,6 @@ fn node_gc_dry_never_attributes_a_hub_local_node_root_to_a_worker_and_the_node_p
         assert!(must_exist.exists(), "must remain untouched on disk: {}", must_exist.display());
     }
 
-    // The node-local pass over the same roots: gen3 GC_SH's counts (the oracle), read where the files are.
     let node_pass = |r: &Path, days: u64| fleetd_fab::node_gc_classes::worker_inventory(r, None, days, None);
     let node_a = node_pass(&worker_a, 7).expect("node pass a");
     let node_b = node_pass(&worker_b, 7).expect("node pass b");

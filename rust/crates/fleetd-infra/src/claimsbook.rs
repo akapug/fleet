@@ -1,18 +1,9 @@
 //! Where the custody book is: the one lease ledger `fab work claim` writes (fleetd-tasks custody.rs), for every reader of it.
-//!
-//! gen3 kept one chat folder and every reader joined its own `.claims.json` literal to it. gen5 has two folders of that
-//! name (`<global>/chat` and the front's own `<state root>/chat`) and the book is in the first, so a reader that joins a
-//! literal to the folder it was handed reads an absent file and says "no live claims" over live leases. Every reader asks
-//! here, with the fleet's global dir, and none names the file.
-//!
-//! The book is `custody.claims_file` beneath the global dir, by default gen3's own `<fleetd.chat_dir>/.claims.json`
-//! (fabd/workclaims.py `ClaimOwner`), so a lane either client claims is held for the other.
 use serde_json::{Map, Value};
 use std::path::{Path, PathBuf};
 
 /// The book's place as a settings document names it, each path beneath the global dir.
 pub struct Place {
-    /// `fleetd.chat_dir`; an override that would leave the root reads as the default (gen3 fleetd/defaults.d/fleetd.json).
     pub chat_dir: String,
     /// `custody.claims_file`.
     pub file: String,
@@ -28,7 +19,6 @@ fn text(v: &Map<String, Value>, key: &str, default: &str) -> Result<String, Stri
     }
 }
 
-/// gen3's one book for a chat folder.
 fn shared(chat_dir: &str) -> String { format!("{}/.claims.json", chat_dir.trim_end_matches('/')) }
 
 /// The place `values` (a settings.json document) names, or why it names none.
@@ -45,8 +35,6 @@ pub fn place(values: &Map<String, Value>) -> Result<Place, String> {
     if mode != "shared" && mode != "standalone" {
         return Err(format!("setting custody.mode: \"shared\" or \"standalone\" (got {mode:?})"));
     }
-    // Moving the book is a standalone root's act only (fleet-codex 5b3f9c3e): a shared root that names another book
-    // would hold leases gen3 never reads, so the override is refused at the config boundary, before any book exists.
     if mode == "shared" && file != shared {
         return Err(format!(
             "custody.claims_file {file:?} moves the book off the shared one, which only custody.mode \
@@ -56,9 +44,6 @@ pub fn place(values: &Map<String, Value>) -> Result<Place, String> {
     Ok(Place { chat_dir, file, mode })
 }
 
-/// Refuses a `file` that is a second book beside gen3's. A declared standalone root that still holds gen3's book is not
-/// standalone: two books would split custody. A stat that fails for any reason but absence is no evidence either way, so it
-/// refuses too. Asked on every read, since the book can appear after settings.json was last read.
 pub fn one_book(root: &Path, chat_dir: &str, file: &str) -> Result<(), String> {
     let shared = shared(chat_dir);
     if file == shared { return Ok(()); }
@@ -94,8 +79,6 @@ pub fn path(root: &Path) -> Result<PathBuf, String> {
 }
 
 /// Whether a row of the book is a live grant at `now` (epoch seconds): its wall-clock `exp_wall` is ahead, and nothing else.
-/// gen3's `exp_mono` beside it is a boot-scoped reading; after a reboot it keeps a lapsed grant alive for as long as the
-/// old boot had run.
 pub fn live(grant: &Value, now: f64) -> bool {
     grant.get("exp_wall").and_then(Value::as_f64).is_some_and(|end| end > now)
 }
@@ -109,7 +92,7 @@ mod tests {
     /// and a settings file that does not read are each an Err, so a reader says UNKNOWN.
     #[test]
     fn the_book_is_where_the_settings_put_it_or_an_error() {
-        let root = std::env::temp_dir().join(format!("gen5-claimsbook-{}", std::process::id()));
+        let root = std::env::temp_dir().join(format!("current-claimsbook-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(root.join("chat")).unwrap();
         let at = |doc: &str| {

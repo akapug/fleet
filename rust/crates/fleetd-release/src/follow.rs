@@ -42,9 +42,8 @@ impl FollowSettings {
     pub const DEFAULT_FRONT_READY_BUDGET_SECS: u64 = 45;
     pub const DEFAULT_BREAK_GLASS_LEDGER_FILENAME: &'static str = "break-glass.jsonl";
     pub const DEFAULT_READY_FILE_REL: &'static str = "run/ready.json";
-    /// The resident the follow's handover probe reads. Gen3's own resident unit is retired and inactive; gen5's is
-    /// `release.gen5_follow.front_unit`'s default.
-    pub const DEFAULT_FRONT_UNIT: &'static str = "fleet-fleetd-gen5.service";
+    /// The resident the follow's handover probe reads.
+    pub const DEFAULT_FRONT_UNIT: &'static str = "fleet-fleetd-current.service";
     pub const DEFAULT_NIGHTLY_UNIT_BASE: &'static str = "fleet-release-nightly";
     pub const DEFAULT_NIGHTLY_CALENDAR: &'static str = "*-*-* 03:15:00";
     pub const DEFAULT_NIGHTLY_EXEC_START: &'static str = "/usr/local/bin/fab release nightly run";
@@ -109,7 +108,6 @@ pub fn evaluate_handover_polls(probes: &[HandoverProbe], expected_sha: &str, exp
     HandoverPollOutcome::FallbackColdRestart { reason: "handover_not_confirmed".to_owned(), no_block: true }
 }
 
-/// One live observation for a digest-only warm handover (gen3 f1d0a2750627): binds active MainPID, `ready.json` PID/SHA/flag, and `/proc/<pid>/{cwd,exe}`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DigestHandoverProbe { pub elapsed_secs: u64, pub active_main_pid: Option<u32>, pub ready_pid: Option<u32>, pub ready_sha: Option<String>, pub ready_flag: bool, pub proc_cwd: Option<String>, pub proc_exe: Option<String> }
 
@@ -129,7 +127,6 @@ fn normalize_digest_unit(text: &str) -> String {
     }).collect::<Vec<_>>().join("\n")
 }
 
-/// True iff two normalized front unit texts differ solely in the `ExecStart=` Rust binary 64-hex digest (gen3 f1d0a2750627).
 pub fn is_digest_only_unit_diff(was: &str, now: &str) -> bool {
     was != now && units::describe_unit_text_diff(was, now).starts_with("ExecStart; its binary rust/") && normalize_digest_unit(was) == normalize_digest_unit(now)
 }
@@ -379,8 +376,8 @@ fn env_home_dir(vars: &[&str], fallback_sub: &str) -> Option<std::path::PathBuf>
         .or_else(|| std::env::var_os("HOME").filter(|v| !v.is_empty()).map(|h| std::path::PathBuf::from(h).join(fallback_sub)))
 }
 
-fn read_follow_enabled_and_pause() -> Result<(bool, Option<crate::releaselag::DeclaredPause>), String> {
-    let Some(fab) = fleetd_infra::fabhome::fab_home() else { return Ok((true, None)); };
+fn read_follow_enabled_and_pause(fab_home: Option<&Path>) -> Result<(bool, Option<crate::releaselag::DeclaredPause>), String> {
+    let Some(fab) = fab_home.map(Path::to_path_buf).or_else(fleetd_infra::fabhome::fab_home) else { return Ok((true, None)); };
     let settings_path = fab.join("_global/settings.json");
     let raw = match fleetd_infra::fs::read_regular(&settings_path) {
         Ok(b) => b,
@@ -395,9 +392,8 @@ fn read_follow_enabled_and_pause() -> Result<(bool, Option<crate::releaselag::De
     Ok((false, crate::releaselag::read_declared_follow_pause(&refs)?))
 }
 
-/// Write `<fab_home>/_global/.state/<subdir>/last-decision.json` (gen3 `releasefollow.record_decision` / `exportfollow`).
-pub(crate) fn write_last_decision(subdir: &str, row: &serde_json::Value) {
-    let Some(fab) = fleetd_infra::fabhome::fab_home() else { return };
+pub(crate) fn write_last_decision(fab_home: Option<&Path>, subdir: &str, row: &serde_json::Value) {
+    let Some(fab) = fab_home.map(Path::to_path_buf).or_else(fleetd_infra::fabhome::fab_home) else { return };
     let dir = fab.join("_global/.state").join(subdir);
     if std::fs::create_dir_all(&dir).is_ok() {
         let body = fleetd_infra::pyjson::dumps_value(row, Some(1), true);
@@ -405,10 +401,10 @@ pub(crate) fn write_last_decision(subdir: &str, row: &serde_json::Value) {
     }
 }
 
-fn record_last_decision(now_secs: u64, action: &str, why: &str, live: Option<&str>, candidate: Option<&str>) {
+fn record_last_decision(fab_home: Option<&Path>, now_secs: u64, action: &str, why: &str, live: Option<&str>, candidate: Option<&str>) {
     let at = fleetd_infra::time::UtcTimestamp::from_unix_parts(now_secs as i64, 0).map(fleetd_infra::time::UtcTimestamp::format_utc_seconds).unwrap_or_default();
     fn short(s: Option<&str>) -> Option<&str> { s.filter(|v| !v.is_empty()).map(short12) }
-    write_last_decision("release-follow", &serde_json::json!({
+    write_last_decision(fab_home, "release-follow", &serde_json::json!({
         "action": action, "at": at, "candidate": short(candidate), "epoch": now_secs,
         "live": short(live), "verdict": "unknown", "verdict_age_s": null, "verdict_why": "", "why": why,
     }));
@@ -435,14 +431,14 @@ pub fn run_follow_action(estate_root: &Path, action: FollowAction, settings: &Re
                 let outcome = door::atomic_flip(estate_root, door::Channel::Prod, &target_sha, &gates, true, settings, now_secs)?;
                 let scoreboard = trigger_scoreboard_on_flip(estate_root, door::Channel::Prod, &PostFlipAction::FollowOk { candidate: target_sha.clone() }, settings, |sha| default_scoreboard_trigger(estate_root, sha));
                 let why = format!("front-down recovery flipped to {target_sha}");
-                record_last_decision(now_secs, "follow", &why, Some(&target_sha), Some(&target_sha));
+                record_last_decision(settings.fab_home.as_deref(), now_secs, "follow", &why, Some(&target_sha), Some(&target_sha));
                 return Ok(CommandOutput::ok(why, Some(serde_json::json!({ "outcome": serde_json::to_value(&outcome)?, "gates": serde_json::to_value(&gates)?, "scoreboard": scoreboard }))));
             }
             let Some(target_sha) = door::read_link_sha(&door::Channel::Prod.current_link(estate_root, &settings.door)) else {
-                record_last_decision(now_secs, "none", &format!("no release is live on {} (neither front nor current selects one)", estate_root.display()), None, None);
+                record_last_decision(settings.fab_home.as_deref(), now_secs, "none", &format!("no release is live on {} (neither front nor current selects one)", estate_root.display()), None, None);
                 return Ok(CommandOutput::with_exit(ExitCode::Ok, "follow: no active current release", "", Some(serde_json::json!({ "timer": timer, "noop": true }))));
             };
-            match read_follow_enabled_and_pause() {
+            match read_follow_enabled_and_pause(settings.fab_home.as_deref()) {
                 Ok((true, _)) => {}
                 Ok((false, pause)) => {
                     let lag = crate::releaselag::evaluate_lag_with_pause(&crate::releaselag::LagInput {
@@ -452,7 +448,7 @@ pub fn run_follow_action(estate_root: &Path, action: FollowAction, settings: &Re
                     }, &settings.lag, false, pause.as_ref());
                     let held = lag.state == crate::releaselag::LagState::Held;
                     let msg = if held { lag.held_line.clone().unwrap_or_default() } else { format!("release stuck: {}", lag.reason.as_deref().unwrap_or("release.follow_enabled is off")) };
-                    record_last_decision(now_secs, "none", lag.reason.as_deref().unwrap_or(&msg), Some(&target_sha), None);
+                    record_last_decision(settings.fab_home.as_deref(), now_secs, "none", lag.reason.as_deref().unwrap_or(&msg), Some(&target_sha), None);
                     return Ok(CommandOutput::ok(msg, Some(serde_json::json!({ "timer": timer, "sha": target_sha, "paused": held, "page": lag.should_page(), "held_line": lag.held_line, "release_lag": lag }))));
                 }
                 Err(why) => return Err(ReleaseError::Blocked(why)),
@@ -470,7 +466,7 @@ pub fn run_follow_action(estate_root: &Path, action: FollowAction, settings: &Re
                 facts: crate::releaselag::FollowFact::None { candidate: Some(target_sha.clone()), live: Some(target_sha.clone()), why: Some("follow run completed".to_owned()) },
                 keeper_lock_began: None, keeper_record: None, decided_at: None, behind: None,
             }, &settings.lag);
-            record_last_decision(now_secs, "none", "follow run completed", Some(&target_sha), Some(&target_sha));
+            record_last_decision(settings.fab_home.as_deref(), now_secs, "none", "follow run completed", Some(&target_sha), Some(&target_sha));
             Ok(CommandOutput::ok(format!("follow run sha={target_sha} strategy={strategy:?}"), Some(serde_json::json!({ "timer": timer, "sha": target_sha, "strategy": strategy, "poll_outcome": poll_outcome, "release_lag": release_lag }))))
         }
         FollowAction::BreakGlass(req) => {

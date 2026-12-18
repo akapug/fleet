@@ -55,9 +55,7 @@ fn cites(note: &str, criterion: &str) -> bool {
     })
 }
 
-/// `note` without the row's own criteria, which a close must quote word for word: a hash inside a criterion ("red at
-/// <sha>, green at the tip") is the row's word, and read as the closer's citation it refused every close of that row
-/// (12-15, task/13681 and task/13682). A note that cites nothing of its own is read whole, as before.
+/// `note` without the row's own criteria, which a close must quote word for word: a hash inside a criterion ("red at <sha>, green at the tip") is the row's word, and read as the closer's citation it refused every close of that row.
 pub(super) fn own_words(row: &Row, note: &str) -> String {
     let mut own = normalized(note);
     for criterion in row.get("criteria").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str).map(normalized) {
@@ -96,6 +94,29 @@ pub(super) fn settle(row: &mut Row, decision: Option<&Decision<'_>>) {
     row.remove("closed_on_lead_word");
     if let Some(word) = decision.and_then(|d| d.lead_word.clone()) {
         row.insert("closed_on_lead_word".into(), word);
+    }
+}
+
+/// The rank the CLI close door mints for `by` on `row` (the sig-v2 epistemic-rank port): `"ruled"` when the
+/// closer is the fleet owner (`chat.owner_names`) or the row's project lead AND not the row's own owner —
+/// authority ruling over somebody else's row — else `"told"`. The lead is read exactly as `decide` reads it:
+/// the authored team of the row's project. An unread team or registry names no lead, as it does for `decide`.
+pub(super) fn close_rank(root: &std::path::Path, st: &Settings, row: &Row, by: &str) -> &'static str {
+    if crate::record::owner_of(row).eq_ignore_ascii_case(by) {
+        return "told";
+    }
+    let me = by.to_lowercase();
+    if crate::owner::owner_names(st).contains(&me) {
+        return "ruled";
+    }
+    let project = custodyserve::project_key(root, tagged_project(row));
+    let lead = project.as_deref().and_then(|key| {
+        let policy = fleetd_seats::team::home_policy(root).ok()?;
+        fleetd_seats::team::team_of(root, key, &policy).ok().flatten()
+    }).and_then(|team| team.lead());
+    match lead {
+        Some(lead) if lead.eq_ignore_ascii_case(by) => "ruled",
+        _ => "told",
     }
 }
 

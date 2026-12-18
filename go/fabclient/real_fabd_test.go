@@ -19,14 +19,10 @@ import (
 	"testing"
 	"time"
 
-	"github.com/akapug/fleet-gen5/go/fabclient"
+	"github.com/akapug/fleet/go/fabclient"
 )
 
 
-// TestRealFabdQualification exercises go/fabclient and go/cmd/fabclient against a REAL isolated
-// fabd daemon (temp state-root, real local executor, real SSHSIG principal auth) when
-// FABD_REAL_TREE names a checkout containing fabd/service.py.
-//
 // Proves every finding from codex's read-first:
 //  1. node.list (not nodes.list)
 //  2. job.get / job.log / job.cancel send "job" (not job_id)
@@ -38,7 +34,7 @@ import (
 //  8. job.list --running --limit 1 --before pagination + job.cancel on a live job
 func TestRealFabdQualification(t *testing.T) {
 	t.Parallel()
-	r := startRealFabd(t, "gen5-realfabd-")
+	r := startRealFabd(t, "current-realfabd-")
 	base, cliBin, clientDir, repoDir, b := r.base, r.cliBin, r.clientDir, r.repoDir, r.b
 	bootInfo := struct{ Socket string }{r.socket}
 	inputDir := filepath.Join(base, "input")
@@ -61,7 +57,7 @@ func TestRealFabdQualification(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Whoami: %v", err)
 	}
-	if fabclient.Str(who["name"]) != "neon-test" || fabclient.Str(who["fleet"]) != "gen5" {
+	if fabclient.Str(who["name"]) != "neon-test" || fabclient.Str(who["fleet"]) != "current" {
 		t.Fatalf("unexpected whoami: %+v", who)
 	}
 
@@ -277,7 +273,6 @@ func TestRealFabdQualification(t *testing.T) {
 		t.Fatalf("same-key recovery failed: #1=%+v #2=%+v", sub1, sub2)
 	}
 
-	// 6b. Run REAL launch.sh hold itself with STAGING_FAB_CLIENT=gen5 + STAGING_FAB_CLIENT_BIN + FAB_EXCLUDE_HOSTS!
 	repoRoot, err := filepath.Abs("../..")
 	if err != nil {
 		t.Fatal(err)
@@ -301,7 +296,7 @@ func TestRealFabdQualification(t *testing.T) {
 		t.Fatal(err)
 	}
 	launchPath := filepath.Join(repoRoot, "go", "staging", "launch.sh")
-	holdKey := "gen5-hold-request-0123456789abcdef0123456789abcdef"
+	holdKey := "current-hold-request-0123456789abcdef0123456789abcdef"
 	holdCmd := exec.Command("sh", launchPath, "hold",
 		"--publication", pubDir,
 		"--request", holdKey,
@@ -312,7 +307,7 @@ func TestRealFabdQualification(t *testing.T) {
 	holdCmd.Dir = repoRoot
 	holdCmd.Env = append(os.Environ(),
 		"FABD_CLIENT_ROOT="+clientDir,
-		"STAGING_FAB_CLIENT=gen5",
+		"STAGING_FAB_CLIENT=current",
 		"STAGING_FAB_CLIENT_BIN="+cliBin,
 		"FAB_EXCLUDE_HOSTS=other-node",
 		"STAGING_HOLD_DETACH=1",
@@ -320,11 +315,11 @@ func TestRealFabdQualification(t *testing.T) {
 	var holdOut, holdErr bytes.Buffer
 	holdCmd.Stdout, holdCmd.Stderr = &holdOut, &holdErr
 	if err := holdCmd.Run(); err != nil {
-		t.Fatalf("launch.sh hold (STAGING_FAB_CLIENT=gen5) failed: %v\nstdout=%q\nstderr=%q", err, holdOut.String(), holdErr.String())
+		t.Fatalf("launch.sh hold (STAGING_FAB_CLIENT=current) failed: %v\nstdout=%q\nstderr=%q", err, holdOut.String(), holdErr.String())
 	}
 	// Verify the hold job was admitted by real fabd with launch.sh's own hard hub exclusion
 	// (FAB_EXCLUDE_HOSTS=<hub node>, strict=a-staging-fleet-never-runs-on-the-hub) and exact tree!
-	holdList, err := fabclient.JobList(b, "p", false, 5, nil, "gen5/neon-test")
+	holdList, err := fabclient.JobList(b, "p", false, 5, nil, "current/neon-test")
 	if err != nil {
 		t.Fatalf("JobList after launch.sh hold: %v", err)
 	}
@@ -355,7 +350,7 @@ func TestRealFabdQualification(t *testing.T) {
 	var cursor *int64
 	pages := 0
 	for {
-		args := []string{"job", "list", "--submitted-by", "gen5/neon-test", "--limit", "1", "--json"}
+		args := []string{"job", "list", "--submitted-by", "current/neon-test", "--limit", "1", "--json"}
 		if cursor != nil {
 			args = append(args, "--before", strconv.FormatInt(*cursor, 10))
 		}
@@ -387,7 +382,7 @@ func TestRealFabdQualification(t *testing.T) {
 	if !seen[jobID] || len(seen) < 3 || pages < 3 {
 		t.Fatalf("job list cursor paging saw %d jobs across %d pages (has %s=%v)", len(seen), pages, jobID, seen[jobID])
 	}
-	listPage, err := fabclient.JobList(b, "p", true, 1, nil, "gen5/neon-test")
+	listPage, err := fabclient.JobList(b, "p", true, 1, nil, "current/neon-test")
 	if err != nil {
 		t.Fatalf("JobList: %v", err)
 	}
@@ -414,9 +409,6 @@ func TestRealFabdQualification(t *testing.T) {
 	_ = time.Second
 }
 
-// realFabd is one REAL isolated gen3 fabd (temp state root, its local executor, an SSHSIG principal granted project p and
-// repo r), a clean committed repo to ship, and go/cmd/fabclient built for CLI calls. It skips the test unless
-// FABD_REAL_TREE, or a FAB_INPUT_DIR holding fabd/service.py, names a gen3 tree.
 type realFabd struct {
 	base, cliBin, clientDir, repoDir, socket string
 	b                                        *fabclient.Binding
@@ -444,7 +436,7 @@ func TestMain(m *testing.M) {
 func sharedFabclientBin(t *testing.T) string {
 	t.Helper()
 	sharedCliOnce.Do(func() {
-		dir, err := os.MkdirTemp("", "gen5-fabclient-bin-")
+		dir, err := os.MkdirTemp("", "current-fabclient-bin-")
 		if err != nil {
 			sharedCliErr = err
 			return
@@ -549,7 +541,7 @@ subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-C", "neon-test"
                check=True, stdin=subprocess.DEVNULL, capture_output=True)
 with open(ident + ".pub") as f:
     pub = f.read()
-pr = client.call(admin, {"op": "admin.principal.add", "name": "neon-test", "public_key": pub, "fleet": "gen5"})
+pr = client.call(admin, {"op": "admin.principal.add", "name": "neon-test", "public_key": pub, "fleet": "current"})
 client.call(admin, {"op": "admin.grant.add", "principal": pr["principal"], "project": "p",
                     "capabilities": ["*"], "repos": ["r"]})
 with open(os.path.join(client_dir, "fabd-client.json"), "w") as f:
@@ -629,14 +621,9 @@ func (r *realFabd) cli(t *testing.T, env []string, args ...string) (string, stri
 // landReceipt is scripts/land's reading of a red's job (gate_once): the submission's receipt line, the last one.
 var landReceipt = regexp.MustCompile(`(?m)^fab: job (job_[A-Za-z0-9]+) [^ ]+ \(receipt [^,]+, commit [0-9]+\)`)
 
-// TestRealFabdLandVerbs drives the client with the fab calls scripts/land makes for a default gate, against a REAL gen3
-// fabd, so fabd's own schema judges every field it sends: `test` with --cores MIN:MAX, --priority, --min-core-speed,
-// --compiler-use, --cancel-on-exit, --key, --repo and --ref; `job get`; `job log`. It holds what land reads back: the
-// receipt line naming the job, job get's job_id, tip, terminal, state and exit_code for a verified child red, the
-// child's own log, and a TERM that cancels the job (--cancel-on-exit, as floored_fab sends it) or keeps it (without).
 func TestRealFabdLandVerbs(t *testing.T) {
 	t.Parallel()
-	r := startRealFabd(t, "gen5-landverbs-")
+	r := startRealFabd(t, "current-landverbs-")
 	tip, err := fabclient.Git(r.repoDir, "rev-parse", "HEAD")
 	if err != nil {
 		t.Fatal(err)

@@ -1,10 +1,6 @@
 //! `secrets_notify`:
 //! - 5-encoding secret redactor (raw, base64, base64url, hex, percent-encoded).
 //! - URL/topic scrub and the shared `fleet_settings` fold helper.
-//!
-//! The served verbs are `secrets_cli` (`fleet secrets`, which owns the gen3 vault contract) and
-//! `notify_cli` (`fleet notify`); the early prototype `Vault` and JSON prototype
-//! dispatcher that once lived here are retired.
 
 use base64ct::{Base64, Base64Unpadded, Base64Url, Base64UrlUnpadded, Encoding};
 use fleetd_infra::crypto::hex_encode;

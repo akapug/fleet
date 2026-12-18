@@ -5,8 +5,6 @@ import (
 	"testing"
 )
 
-// `fleet chat verify` and `fleet chat transport status` are fleetd's (fleetd/chatread/signing.py). `transport ack` has no 0.1
-// handler yet, so its exact spelling alone answers not-yet, and the read never captures it.
 func TestSigningReadsAreServedHereAndOnlyTransportAckIsNotYet(t *testing.T) {
 	client := buildClient(t)
 	table := movedTable()

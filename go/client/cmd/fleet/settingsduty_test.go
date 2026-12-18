@@ -6,8 +6,6 @@ import (
 	"testing"
 )
 
-// A write leaving a key's declared duty carries its holder or its accepted loss to fleetd as held_by / accept_loss, and an
-// unseen flag carries nothing, so every other write's request is as it was (fleetd/settingsduty.py judges both).
 func TestDutyFlagsRideOnlyWhenSeen(t *testing.T) {
 	for _, tc := range []struct {
 		args []string

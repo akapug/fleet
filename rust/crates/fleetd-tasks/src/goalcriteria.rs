@@ -1,6 +1,3 @@
-//! Owner-criteria goals over the native task record and owner decision queue (gen3 `fleetd/goalcriteria.py` and
-//! `fleetd/goals.py`), distinct from timed follow-through goals (`crate::goals`).
-//!
 //! Each criteria goal lives on the canonical task record (`follow.jsonl`) with `criteria_goal: true` and
 //! `goal: {v: 1, words, words_ref, why, criteria_version, next_key, criteria, cards, card, card_rev, ...}`.
 //! Approval flows through the owner's decision card book (`fleetd_chat::owner_cards::Cards`), and chat citations
@@ -20,7 +17,6 @@ use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
-/// gen3 `goalcriteria.py` USAGE.
 pub(crate) const USAGE: &str = "usage: fab goal add TITLE... --owner SEAT --words-ref REF (--act TEXT (--due WHEN|--recheck DUR) | --from ID) [--why TEXT] [--project NAME] [--priority RANK] [--force-new --because TEXT]\n       fab goal propose ID | revise ID | measure ID KEY --pass VALUE|--fail VALUE --how CMD [--ref REF]\n       fab goal report ID POST | supersede ID --owner-ref REF [--by ID]\n       fab goal show ID [--json] | list --criteria [--all|--done] [--json] | cycle [--since WHEN|--days N] [--json] | sync\n       fab goal reconcile --cursor SHA256 (admitted seats.manage operator; completes only a proved durable intent)\nadd reads WORDS: then CRITERIA: on stdin. Each criterion is '- outcome :: proof'; exactly one '-!' tests his why.\nrevise reads CRITERIA: only. Approval, evidence after that approval, closed children and an actual report are required for done.";
 
 struct Knobs {
@@ -56,10 +52,6 @@ impl Knobs {
     }
 }
 
-/// task/13336 L012: every goal field bound is asked the same question — does this text run past its
-/// setting? — and the eleven doors that asked it each spelled the count out. One door asks it: over
-/// the bound the text is refused, never cut, and `over` says what the refusal said before this
-/// helper existed, so no refusal's wording moves. Bounds are characters, not bytes.
 fn check_field_max(text: &str, limit: usize, over: &str) -> Result<(), String> {
     if text.chars().count() > limit {
         Err(over.to_owned())
@@ -727,7 +719,6 @@ fn bounded_goal_view_path(root: &Path) -> Result<PathBuf, String> {
     Ok(path)
 }
 
-/// Entry point for all criteria-goal `fab goal` invocations (gen3 `goalcriteria.Goals.run`).
 pub(crate) fn run(
     t: &Tasks,
     args: &[String],
@@ -1205,7 +1196,7 @@ fn execute(
                         );
                         new.insert("goal".into(), Value::Object(new_goal));
                         new.insert("state".into(), Value::from("abandoned"));
-                        new.insert("closed".into(), json!({"why": format!("superseded ({owner_ref})"), "by": by, "at": now()}));
+                        new.insert("closed".into(), json!({"why": format!("superseded ({owner_ref})"), "by": by, "at": now(), "rank": "told"}));
                         let saved = append(r, new, "abandoned", by, Value::from(format!("superseded ({owner_ref})")), Some(row), false)
                             .map_err(stop_text)?;
                         say.out(&format!("{} supersede recorded", s(&saved, "id")));
@@ -1258,7 +1249,7 @@ fn execute(
                         new_goal.insert("report".into(), json!({"ref": post_id, "by": by, "ts": now(), "room": room}));
                         new.insert("goal".into(), Value::Object(new_goal));
                         new.insert("state".into(), Value::from("done"));
-                        new.insert("closed".into(), json!({"why": format!("reported {post_id}"), "by": by, "at": now()}));
+                        new.insert("closed".into(), json!({"why": format!("reported {post_id}"), "by": by, "at": now(), "rank": "told"}));
                         let saved = append(r, new, "done", by, Value::from(format!("reported {post_id}")), Some(row), false)
                             .map_err(stop_text)?;
                         say.out(&format!("{} report recorded", s(&saved, "id")));

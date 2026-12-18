@@ -1,5 +1,3 @@
-//! Host cgroup-binding check (`fleetd/hostbinding.py`, hotfix `dcb6876f`): whether a catalog
-//! entry's `binds_on` controller is delegated on this host, read live from `/proc/self/cgroup`.
 
 use std::path::{Path, PathBuf};
 

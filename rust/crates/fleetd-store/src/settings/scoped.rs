@@ -1,11 +1,3 @@
-//! Gen3 `fleetd/scopedsettings.py` (`settings.scoped_set`):
-//! project leads hold `settings.scoped_set` instead of `settings.set`; they may only edit
-//! their own seat and project roster entries inside `subagent_cap.by_family`, plus their
-//! authored projects' project-scoped `fab` keys. Under `seats.project_member_scoped_settings`,
-//! enrolled authored project members may edit only their own non-shared word and their own
-//! authored projects' `fab` keys (never peers' words).
-//! Shared names (`pool`, `seat-catalog.json` families, authored team families, and both sides
-//! of `capacity.provider_families`) are never in scope, and unreadable authority fails closed.
 
 use std::collections::{BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
@@ -35,7 +27,6 @@ pub enum LookupResult {
 }
 
 impl LookupResult {
-    /// Gen3 `settings_catalog.unqualified_value`: bare value, `"default"`, or `"override..."`.
     pub fn unqualified(&self) -> Option<&Value> {
         match self {
             Self::Bare(v) => Some(v),
@@ -54,7 +45,6 @@ impl LookupResult {
     }
 }
 
-/// Gen3 `settings_catalog.unqualified_value` over a `(value, source)` pair.
 pub fn unqualified_value<'a>(value: &'a Value, source: &str) -> Option<&'a Value> {
     (source == "default" || source.starts_with("override")).then_some(value)
 }
@@ -109,12 +99,10 @@ pub struct TeamMember {
     pub role: String,
 }
 
-/// Gen3 `capwordvalues.word_name`: the name before `=`, or `None` for a non-word sentinel.
 pub fn word_name(word: &str) -> Option<&str> {
     word.split_once('=').and_then(|(head, _)| (!head.is_empty()).then_some(head))
 }
 
-/// Gen3 `capwordvalues.drop_word`: drop every word matching `drop_name` casefold; default when empty.
 pub fn drop_word(standing: &Value, drop_name: &str, default_words: &[Value]) -> Value {
     let want = py_casefold(drop_name);
     let kept: Vec<Value> = val::as_list(standing).unwrap_or(&[]).iter()
@@ -123,12 +111,10 @@ pub fn drop_word(standing: &Value, drop_name: &str, default_words: &[Value]) -> 
     Value::Array(if kept.is_empty() { default_words.to_vec() } else { kept })
 }
 
-/// Gen3 `scopedsettings.member_policy`: only a readable literal `true` enables member authority.
 pub fn member_policy(lookup: &dyn Fn(&str) -> LookupResult) -> bool {
     matches!(lookup(MEMBER_POLICY).unqualified(), Some(Value::Bool(true)))
 }
 
-/// Gen3 `scopedsettings.roster`: `{casefolded seat}` from validated team members.
 pub fn roster(members: &[TeamMember]) -> BTreeSet<String> {
     members.iter().filter(|m| !m.seat.is_empty()).map(|m| py_casefold(&m.seat)).collect()
 }
@@ -154,8 +140,6 @@ fn validate_team(said: &PyJson, min: i64, max: i64, roles: &[String]) -> Result<
     Ok(out)
 }
 
-/// Gen3 `scopedsettings._teams`: `[(project key, members)]` for every project whose authored
-/// team validates against `project_state.{share_min,share_max,team_roles}`.
 pub fn teams(registry: Option<&Registry>, lookup: &dyn Fn(&str) -> LookupResult) -> Vec<(String, Vec<TeamMember>)> {
     let Some(rows) = registry.and_then(|r| r.authored_snapshot().ok()).filter(|r| !r.is_empty()) else { return Vec::new() };
     let (Some(min), Some(max)) = (
@@ -176,28 +160,24 @@ fn is_lead(members: &[TeamMember], want: &str) -> bool {
     members.iter().any(|m| m.role == "lead" && py_casefold(&m.seat) == want)
 }
 
-/// Gen3 `scopedsettings.leads`: project keys whose authored team names `seat` as `lead`.
 pub fn leads(registry: Option<&Registry>, seat: &str, lookup: &dyn Fn(&str) -> LookupResult) -> BTreeSet<String> {
     if seat.is_empty() { return BTreeSet::new(); }
     let want = py_casefold(seat);
     teams(registry, lookup).into_iter().filter(|(_, m)| is_lead(m, &want)).map(|(k, _)| k).collect()
 }
 
-/// Gen3 `scopedsettings.roster_for`: `{casefolded seat}` of every member on projects `seat` leads.
 pub fn roster_for(registry: Option<&Registry>, seat: &str, lookup: &dyn Fn(&str) -> LookupResult) -> BTreeSet<String> {
     if seat.is_empty() { return BTreeSet::new(); }
     let want = py_casefold(seat);
     teams(registry, lookup).into_iter().filter(|(_, m)| is_lead(m, &want)).flat_map(|(_, m)| roster(&m)).collect()
 }
 
-/// Gen3 `scopedsettings.memberships`: authored project keys naming this exact seat.
 pub fn memberships(registry: Option<&Registry>, seat: &str, lookup: &dyn Fn(&str) -> LookupResult) -> BTreeSet<String> {
     if seat.is_empty() { return BTreeSet::new(); }
     let want = py_casefold(seat);
     teams(registry, lookup).into_iter().filter(|(_, m)| roster(m).contains(&want)).map(|(k, _)| k).collect()
 }
 
-/// Gen3 `scopedsettings.write_scope`: `(allowed, roster)`.
 pub fn write_scope(
     registry: Option<&Registry>,
     seat: &str,
@@ -217,7 +197,6 @@ pub fn write_scope(
     (!led.is_empty() || !joined.is_empty(), if !led.is_empty() { roster_for(registry, seat, lookup) } else { BTreeSet::new() })
 }
 
-/// Gen3 `scopedsettings.shared_names`: `{casefolded name}` capping more than one seat, or `None` when unreadable.
 pub fn shared_names(registry: Option<&Registry>, lookup: &dyn Fn(&str) -> LookupResult, catalog_path: &Path) -> Option<BTreeSet<String>> {
     let mut names = BTreeSet::from(["pool".to_string()]);
     names.extend(teams(registry, lookup).into_iter().flat_map(|(_, m)| m.into_iter().map(|x| py_casefold(&x.family))));
@@ -242,7 +221,6 @@ pub fn shared_names(registry: Option<&Registry>, lookup: &dyn Fn(&str) -> Lookup
     Some(names)
 }
 
-/// Gen3 `scopedsettings.allowed_names`: own seat + roster, minus `shared` (`None` allows nothing).
 pub fn allowed_names(seat: &str, roster_seats: &BTreeSet<String>, shared: Option<&BTreeSet<String>>) -> BTreeSet<String> {
     let Some(shared) = shared else { return BTreeSet::new() };
     let mut names: BTreeSet<String> = roster_seats.iter().map(|n| py_casefold(n)).collect();
@@ -251,7 +229,6 @@ pub fn allowed_names(seat: &str, roster_seats: &BTreeSet<String>, shared: Option
     names
 }
 
-/// Gen3 `scopedsettings.out_of_scope`: word names in `words` absent from `names`, in first-seen order.
 pub fn out_of_scope(words: &[Value], names: &BTreeSet<String>) -> Vec<String> {
     let mut seen = Vec::new();
     for item in words {
@@ -265,7 +242,6 @@ pub fn out_of_scope(words: &[Value], names: &BTreeSet<String>) -> Vec<String> {
     seen
 }
 
-/// Gen3 `scopedsettings.merge`: `value` with every out-of-scope word of `current` preserved.
 pub fn merge(current: &[Value], value: &[Value], names: &BTreeSet<String>) -> Result<Vec<Value>, Vec<String>> {
     let refused = out_of_scope(value, names);
     if !refused.is_empty() { return Err(refused); }
@@ -278,13 +254,11 @@ pub fn merge(current: &[Value], value: &[Value], names: &BTreeSet<String>) -> Re
     Ok(out)
 }
 
-/// Gen3 `scopedsettings.scoped_capabilities`: true iff caller holds `settings.scoped_set` without `settings.set`.
 pub fn scoped_capabilities(capabilities: &HashSet<String>) -> bool {
     let has = |cap: &str| capabilities.contains("*") || capabilities.contains(cap);
     has(SCOPED_CAP) && !has("settings.set")
 }
 
-/// Gen3 `scopedsettings.refusal`: `None` when `value` for `key` is within scope, else refusal text.
 pub fn refusal(key: &str, value: &Value, seat: &str, roster_seats: &BTreeSet<String>, shared: Option<&BTreeSet<String>>) -> Option<String> {
     if !SCOPED_KEYS.contains(&key) { return Some(fleet_wide_err(key)); }
     let Some(words) = val::as_list(value) else { return Some(format!("{BY_FAMILY} must be a list of words")) };

@@ -1,5 +1,3 @@
-//! Named-ID cures already on main, not a green keeper verdict (gen3 `land/cureproof.py`, task/11913).
-//!
 //! The native push ledger (`lands.jsonl`) owns execution evidence. Its derived cursor (`keeper-cures.json`)
 //! keeps only proof relevant to the current OPEN episodes: unchanged history reads zero bytes, an append reads
 //! only its new complete lines, and a new episode or replaced ledger rebuilds once under an exclusive lock.
@@ -15,7 +13,6 @@ use std::path::Path;
 use std::process::Command;
 use std::time::{Duration, Instant};
 
-/// Derived stat-keyed cure cache beside `lands.jsonl` (gen3 `cureproof.INDEX`).
 pub const INDEX: &str = "keeper-cures.json";
 const LANDS_LEDGER: &str = "lands.jsonl";
 const LOCK_WAIT: Duration = Duration::from_secs(30);
@@ -135,7 +132,6 @@ fn with_index_lock<T>(folder: &Path, work: impl FnOnce() -> Result<T, String>) -
     work()
 }
 
-/// Incremental stat-keyed scan of `lands.jsonl` under the caller's index lock (gen3 `cureproof.refresh`).
 pub fn refresh(folder: &Path, episodes: &[Value]) -> Result<(Map<String, Value>, u64), String> {
     let signature = episode_signature(episodes);
     let path = folder.join(LANDS_LEDGER);
@@ -253,8 +249,6 @@ fn git_cmd(where_: &Path, args: &[&str], stdin_bytes: Option<&[u8]>) -> Result<(
     Ok((code, out.out_text()))
 }
 
-/// Prove witnessed named-ID cures against the fetched trunk `base` and candidate `changed` paths (gen3 `cureproof.on_main`).
-///
 /// Returns `(proved_by_culprit, why, ledger_bytes_read)`.
 pub fn on_main(
     where_: &Path,

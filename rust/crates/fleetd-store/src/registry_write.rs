@@ -1,21 +1,3 @@
-//! The canonical project registry's WRITE doors, the ones `fleet projects` reaches: `register_git` (gen3
-//! `fleetd/projectverbs.py` `register_git` at gen3 pin `d15202316fa3bb380482c6ba5fe27ffc350e1b6c`, lines 496-537) adds one
-//! owned Git checkout as a project by writing the projection `<fleet_global>/registry.json`; [`set_state`] authors a
-//! project's light and [`repoint`] moves a project whose folder someone else moved, each in the authored layer (gen3
-//! `projectverbs.py` `cmd_state` and `cmd_membership`'s repoint, ported from gen3's Rust arm fleet-rebuild a760f49072
-//! rust/crates/fleetd-bin/src/cli_projects.rs). `register_git` came forward from lane/projects-add-wire-13571-1206
-//! (e0674bde5c, f2410f5001; task/13571), whose front half was a second `fleet projects` module beside main's and is not
-//! carried.
-//!
-//! Not a second writer: every write takes the one lock every registry writer takes
-//! (`<fleet_global>/.state/registry.lock`, gen3 `fleetd/projectmove.py` `registry_lock`), then reads both layers fresh
-//! under it and writes the projection in gen3 `pk.write_json`'s bytes (`json.dumps(indent=2, ensure_ascii=False,
-//! sort_keys=False)` + a newline, one rename). The merged view is this crate's read path
-//! (`registry_read::merge_in_place`, the strict branch of gen3's `_load`), never a second merge.
-//!
-//! What gen3 does on an exact repeat is preserved: a `--apply` that finds the record already standing raises `Unchanged`
-//! (`unchanged.said`) and writes nothing; a preview (`apply = false`) takes no lock and writes nothing either, returning
-//! the digest a later `--apply` must echo as `expect`. Every refusal sentence is gen3's own.
 
 use crate::registry_read::{
     apply_bindings, authority_record, bindings, checked_value, forgotten, merge_in_place, name_is_malformed,
@@ -31,24 +13,18 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, Instant};
 
-/// gen3 `projectverbs.GLOBAL`: the one name no project home may take.
 const GLOBAL: &str = "_global";
-/// gen3 `EMPTY`: the layer a missing authority file reads as (`pk.read_json(path, EMPTY, strict=True)`).
 fn empty_registry() -> PyJson {
     PyJson::obj([("version", PyJson::int(1)), ("projects", PyJson::Object(Vec::new()))])
 }
-/// The `.state/registry.lock` every registry writer shares, beside the projection (gen3 `registry_lock`).
 const LOCK: &str = "registry.lock";
-/// gen3 `_git`'s `timeout=10`.
 const GIT_TIMEOUT: Duration = Duration::from_secs(10);
 /// `gitident.GIT_DISCOVERY_BOUNDS`: the variables `scrub_git_env` keeps.
 const KEEP: [&str; 2] = ["GIT_CEILING_DIRECTORIES", "GIT_DISCOVERY_ACROSS_FILESYSTEM"];
-/// The lock poll interval (gen3 `pk.flock_ex(step=0.05)`).
 const LOCK_POLL: Duration = Duration::from_millis(50);
 /// `unchanged.TAIL`: what every no-op answer ends with, word for word.
 const UNCHANGED_TAIL: &str = "nothing was written and nobody was told";
 
-/// One `register_git` call's inputs, gen3's keyword arguments.
 pub struct Request<'a> {
     pub name: &'a str,
     pub path: &'a str,
@@ -59,7 +35,6 @@ pub struct Request<'a> {
     pub expect: Option<&'a str>,
 }
 
-/// What a call produced: gen3's `{"name", "path", "expect", "record"}`. `expect` is the digest a later `--apply` echoes.
 #[derive(Debug)]
 pub struct Plan {
     pub name: String,
@@ -68,12 +43,9 @@ pub struct Plan {
     pub record: PyJson,
 }
 
-/// A call's refusal: gen3's `ValueError` sentence, or the `Unchanged` no-op answer (`unchanged.said`'s one line).
 #[derive(Debug)]
 pub enum Refusal {
-    /// gen3 `ValueError`: the sentence is gen3's own where one is named.
     ValueError(String),
-    /// gen3 `Unchanged`: `"<subject>: already <state>: nothing was written and nobody was told"`.
     Unchanged(String),
 }
 
@@ -87,8 +59,6 @@ impl std::fmt::Display for Refusal {
 
 impl std::error::Error for Refusal {}
 
-/// gen3 `register_git(lay, name, path, *, reason, apply, expect)`. `projection` and `authored` are the two absolute
-/// authority paths; `lock_wait` is `projects.lock_wait_s` (the caller reads it, as `layers()` does in gen3).
 pub fn register_git(
     projection: &Path,
     authored: &Path,
@@ -167,8 +137,6 @@ fn register_git_locked(projection_path: &Path, authored_path: &Path, req: &Reque
     }
     let (_key, authored_rec) = authority_record(&auth, name, Some(path), &mut deps)
         .map_err(|e| Refusal::ValueError(format!("ValueError: {e}")))?;
-    // `_bindings(auth).get(name) and _bindings(auth)[name]["path"] != path`. `merge_in_place` above already validated
-    // both `project_bindings` and `forgotten_projects`, so these are the same validated reads gen3 makes.
     let binding_path = auth
         .get("project_bindings")
         .and_then(|b| b.get(name))
@@ -225,8 +193,6 @@ fn register_git_locked(projection_path: &Path, authored_path: &Path, req: &Reque
     })
 }
 
-/// The registry write lock (gen3 `registry_lock`): `<projection dir>/.state/registry.lock`, blocking up to `wait` then a
-/// `Refused` naming the lock, exactly as gen3's `flock_ex` timeout raises.
 fn lock(projection: &Path, wait: Duration) -> Result<LockGuard, Refusal> {
     let parent = projection
         .parent()
@@ -328,23 +294,27 @@ fn ensure_projects(doc: &mut PyJson) {
     }
 }
 
-/// This process's REAL uid (Python `os.getuid`), from `/proc/self/status`, the field gen3's ownership test reads.
+/// This process's REAL uid (Python `os.getuid`), from `/proc/self/status` on Linux, falling back to effective uid.
 fn real_uid() -> u32 {
-    // fail-open-allow: gen3 os.getuid(): an unreadable status falls back to the effective uid
-    std::fs::read_to_string("/proc/self/status")
-        .ok()
-        .and_then(|s| {
-            s.lines().find_map(|l| {
-                l.strip_prefix("Uid:")
-                    .and_then(|r| r.split_whitespace().next())
-                    .and_then(|n| n.parse().ok())
+    #[cfg(target_os = "linux")]
+    {
+        std::fs::read_to_string("/proc/self/status")
+            .ok()
+            .and_then(|s| {
+                s.lines().find_map(|l| {
+                    l.strip_prefix("Uid:")
+                        .and_then(|r| r.split_whitespace().next())
+                        .and_then(|n| n.parse().ok())
+                })
             })
-        })
-        .unwrap_or_else(fleetd_infra::peer::effective_uid)
+            .unwrap_or_else(fleetd_infra::peer::effective_uid)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        fleetd_infra::peer::effective_uid()
+    }
 }
 
-/// gen3 `projectverbs._git`: `git -C path ARGS` with the ambient `GIT_*` selection scrubbed (the discovery bounds kept),
-/// `GIT_TERMINAL_PROMPT=0`, stdin `/dev/null`, ten seconds. `-> (rc, stdout.strip() or None, stderr.strip() or None)`.
 fn git(path: &str, args: &[&str]) -> (i32, Option<String>, Option<String>) {
     let mut cmd = Command::new("git");
     cmd.arg("-C").arg(path).args(args);
@@ -378,7 +348,6 @@ fn git(path: &str, args: &[&str]) -> (i32, Option<String>, Option<String>) {
 /// `projectverbs.STATE_COLOURS`: the colours an authored light may name.
 pub const STATE_COLOURS: &[&str] = &["green", "yellow", "orange", "red"];
 
-/// Both layers read checked, and the strict merged view over copies (gen3 `load_merged(strict=True)`).
 fn read_merged(projection_path: &Path, authored_path: &Path) -> Result<(PyJson, PyJson), Refusal> {
     let unknown = |e: Refusal| Refusal::ValueError(format!("registry UNKNOWN: {}", e.to_string().trim_start_matches("ValueError: ")));
     let projection = read_layer(projection_path).map_err(unknown)?;
@@ -390,7 +359,6 @@ fn read_merged(projection_path: &Path, authored_path: &Path) -> Result<(PyJson, 
     Ok((reg, auth))
 }
 
-/// gen3 `record_for`: the merged record's absolute path, or why there is none.
 fn record_path(reg: &PyJson, name: &str) -> Result<String, Refusal> {
     let Some(rec) = object_at(reg, "projects").and_then(|p| p.get(name)).filter(|r| matches!(r, PyJson::Object(_))) else {
         return Err(Refusal::ValueError(format!("unknown project '{name}'")));
@@ -401,8 +369,6 @@ fn record_path(reg: &PyJson, name: &str) -> Result<String, Refusal> {
     }
 }
 
-/// gen3 `projectmove.authority_slot`: the authored key (name, path) owns, else the plain name when free, else the
-/// path-stamped key.
 fn authority_slot(auth: &PyJson, name: &str, path: &str) -> String {
     if let Ok((Some(key), _)) = authority_record(auth, name, Some(path), &mut Resolutions::default()) {
         return key;
@@ -448,9 +414,6 @@ pub struct StateChange {
     pub now: Option<PyJson>,
 }
 
-/// gen3 `cmd_state`'s write: author (or clear) one project's light in the authored layer, under the registry lock
-/// when `apply`. A dry-run reads and plans the same way and writes nothing. An `--apply` that finds the light already
-/// so answers `Unchanged`.
 pub fn set_state(projection: &Path, authored: &Path, req: &StateRequest<'_>, lock_wait: Duration) -> Result<StateChange, Refusal> {
     let _guard = if req.apply { Some(lock(projection, lock_wait)?) } else { None };
     let (reg, mut auth) = read_merged(projection, authored)?;
@@ -490,8 +453,6 @@ pub fn set_state(projection: &Path, authored: &Path, req: &StateRequest<'_>, loc
     Ok(StateChange { was, now })
 }
 
-/// gen3 `record_light`: one `light` row on `<fleet global>/team-events.jsonl`, appended under its sibling lock. Best
-/// effort, as gen3's: the authored write already stands.
 fn record_light(fleet_global: &Path, name: &str, was: Option<&PyJson>, now: Option<&PyJson>, by: &str) {
     use std::io::Write as _;
     use std::os::unix::fs::OpenOptionsExt as _;
@@ -518,7 +479,6 @@ fn record_light(fleet_global: &Path, name: &str, was: Option<&PyJson>, now: Opti
     let lock_path = PathBuf::from(format!("{}.lock", events.display()));
     let Ok(_guard) = LockGuard::exclusive_until(&lock_path, Instant::now() + Duration::from_secs(10), LOCK_POLL) else { return };
     let line = format!("{}\n", pyjson::dumps_spaced_utf8(&row));
-    // fail-open-allow: gen3 record_light is best effort once the authored write stands
     if let Ok(mut fh) = std::fs::OpenOptions::new().append(true).create(true).mode(0o600).custom_flags(libc_nofollow()).open(&events) {
         let _ = fh.write_all(line.as_bytes());
     }
@@ -555,8 +515,6 @@ fn normalize_path(path: &str) -> String {
     format!("/{}", parts.join("/"))
 }
 
-/// gen3 `projectmove.unaccountable_stamp`: an authored entry at `where_path` spelled like (name, where)'s legacy stamp
-/// that nothing in the authored file proves was stamped.
 fn unaccountable_stamp(auth: &PyJson, name: &str, where_path: &str) -> Option<String> {
     let key = stamped_key(name, LEGACY_STAMP_SEP, Some(where_path));
     let entry = auth.get("projects").and_then(|p| p.get(&key)).filter(|e| matches!(e, PyJson::Object(_)))?;
@@ -568,7 +526,6 @@ fn unaccountable_stamp(auth: &PyJson, name: &str, where_path: &str) -> Option<St
     None
 }
 
-/// gen3 `projectmove.unowned`: an entry's members that are neither its path nor an authored field.
 fn unowned(entry: Option<&PyJson>) -> Vec<(String, PyJson)> {
     match entry {
         Some(PyJson::Object(pairs)) => pairs.iter().filter(|(k, _)| k != "path" && !AUTHORED_FIELDS.contains(&k.as_str())).cloned().collect(),
@@ -585,9 +542,6 @@ pub struct RepointRequest<'a> {
     pub apply: bool,
 }
 
-/// gen3 `cmd_membership`'s repoint: re-key a project whose folder someone else moved (its source gone, its target
-/// there), recording the move in its binding's transitions so `--undo` can walk it back; the authored fields that
-/// migrate go with it. Returns the target. Under the registry lock when `apply`; a dry-run writes nothing.
 pub fn repoint(projection: &Path, authored: &Path, req: &RepointRequest<'_>, lock_wait: Duration) -> Result<String, Refusal> {
     let err = |s: &str| Refusal::ValueError(s.to_string());
     let unknown = |e: String| Refusal::ValueError(format!("registry UNKNOWN: {e}"));
@@ -805,9 +759,6 @@ pub fn repoint(projection: &Path, authored: &Path, req: &RepointRequest<'_>, loc
     Ok(target)
 }
 
-/// gen3 `projectverbs.forget`: archive a gone registration under `forgotten_projects` in the authored layer; never
-/// remove project data. Under the registry lock when `apply`; a dry-run writes nothing. An `--apply` on an already
-/// forgotten registration answers `Unchanged`. Returns the archived record's path.
 pub fn forget(projection: &Path, authored: &Path, name: &str, apply: bool, lock_wait: Duration) -> Result<String, Refusal> {
     let unknown = |e: String| Refusal::ValueError(format!("registry UNKNOWN: {e}"));
     let _guard = if apply { Some(lock(projection, lock_wait)?) } else { None };
@@ -870,9 +821,120 @@ pub fn forget(projection: &Path, authored: &Path, name: &str, apply: bool, lock_
     Ok(path)
 }
 
-/// Author one key in the authored layer's `host` block under the shared registry lock (`<projection dir>/.state/registry.lock`,
-/// gen3 `fleetd/frictiondial.py` `_host_locked`): reads the authored layer strictly, refuses a malformed `host` block
-/// without writing, writes the updated layer atomically (`0o600`), and returns what `key` held before.
+pub fn restore(projection: &Path, authored: &Path, name: &str, apply: bool, lock_wait: Duration) -> Result<String, Refusal> {
+    let unknown = |e: String| Refusal::ValueError(format!("registry UNKNOWN: {e}"));
+    let unknown_refusal = |e: Refusal| {
+        Refusal::ValueError(format!("registry UNKNOWN: {}", e.to_string().trim_start_matches("ValueError: ")))
+    };
+    let _guard = if apply { Some(lock(projection, lock_wait)?) } else { None };
+    let mut auth = read_layer(authored).map_err(unknown_refusal)?;
+    forgotten(&auth).map_err(unknown)?;
+    let Some(row) = auth.get("forgotten_projects").and_then(|f| f.get(name)).cloned() else {
+        if apply {
+            let mut merged = read_layer(projection).map_err(unknown_refusal)?;
+            let mut auth_for_merge = auth.clone();
+            merge_in_place(&mut merged, &mut auth_for_merge, &mut Resolutions::default()).map_err(unknown)?;
+            if let Some(path) = object_at(&merged, "projects")
+                .and_then(|p| p.get(name))
+                .and_then(|s| s.get("path"))
+                .and_then(PyJson::as_str)
+                .filter(|p| !p.is_empty())
+            {
+                return Err(Refusal::Unchanged(format!(
+                    "fleet projects restore {name}: already registered ({path}): {UNCHANGED_TAIL}"
+                )));
+            }
+        }
+        return Err(Refusal::ValueError(format!("project '{name}' has no forgotten archive")));
+    };
+    let mut reg = read_layer(projection).map_err(unknown_refusal)?;
+    let Some(rec) = row.get("record").filter(|r| matches!(r, PyJson::Object(_))) else {
+        return Err(unknown("forgotten project archive is malformed".into()));
+    };
+    let Some(rec_path) = rec.get("path").and_then(PyJson::as_str).filter(|p| !p.is_empty()).map(str::to_string) else {
+        return Err(unknown("forgotten project archive is malformed".into()));
+    };
+    let mut merged = reg.clone();
+    let mut auth_for_merge = auth.clone();
+    merge_in_place(&mut merged, &mut auth_for_merge, &mut Resolutions::default()).map_err(unknown)?;
+    if let Some(PyJson::Object(active)) = object_at(&merged, "projects") {
+        for (other, incumbent) in active {
+            let inc_path = incumbent.get("path").and_then(PyJson::as_str);
+            if other == name && inc_path != Some(rec_path.as_str()) {
+                return Err(Refusal::ValueError("project name now belongs to a different path; restore refused".into()));
+            }
+            if other != name && inc_path == Some(rec_path.as_str()) {
+                return Err(Refusal::ValueError("project path now belongs to a different name; restore refused".into()));
+            }
+        }
+    }
+    let (_key, entry) = authority_record(&auth, name, Some(&rec_path), &mut Resolutions::default()).map_err(unknown)?;
+    let entry = entry.filter(|e| matches!(e, PyJson::Object(_))).cloned();
+    let marked: Vec<&str> = match row.get(ARCHIVED_AUTHORED_KEY) {
+        Some(PyJson::Array(items)) => items.iter().filter_map(PyJson::as_str).collect(),
+        _ => Vec::new(),
+    };
+    let keep: Vec<(&str, PyJson)> = AUTHORED_FIELDS
+        .iter()
+        .copied()
+        .filter(|key| !NEVER_MIGRATED.contains(key) || marked.contains(key))
+        .filter_map(|key| rec.get(key).map(|v| (key, v.clone())))
+        .collect();
+    let unmarked: Vec<(&str, PyJson)> = NEVER_MIGRATED
+        .iter()
+        .copied()
+        .filter(|key| !marked.contains(key))
+        .filter_map(|key| rec.get(key).filter(|v| !matches!(v, PyJson::Null)).map(|v| (key, v.clone())))
+        .collect();
+    if entry.as_ref().is_some_and(|e| keep.iter().any(|(k, v)| e.get(k).is_some_and(|ev| !py_equal(ev, v)))) {
+        return Err(Refusal::ValueError("archived authored fields conflict with current authority; restore refused".into()));
+    }
+    if apply {
+        let mut projected = match rec {
+            PyJson::Object(pairs) => PyJson::Object(
+                pairs.iter().filter(|(k, _)| !AUTHORED_FIELDS.contains(&k.as_str())).cloned().collect(),
+            ),
+            _ => PyJson::Object(Vec::new()),
+        };
+        let standing = object_at(&reg, "projects")
+            .and_then(|p| p.get(name))
+            .filter(|r| matches!(r, PyJson::Object(_)))
+            .cloned();
+        for &field in NEVER_MIGRATED {
+            if keep.iter().any(|(k, v)| *k == field && !matches!(v, PyJson::Null)) {
+                continue;
+            }
+            if let Some(sv) = standing.as_ref().and_then(|s| s.get(field)).filter(|v| !matches!(v, PyJson::Null)) {
+                projected.set(field, sv.clone());
+            } else if let Some((_, uv)) = unmarked.iter().find(|(k, _)| *k == field) {
+                projected.set(field, uv.clone());
+            }
+        }
+        ensure_projects(&mut reg);
+        if let Some(rp) = projection_object_mut(&mut reg, "projects") {
+            rp.set(name, projected);
+        }
+        write_json(projection, &reg).map_err(|e| Refusal::ValueError(format!("registry UNKNOWN: {e}")))?;
+        if !keep.is_empty() {
+            let slot = authority_slot(&auth, name, &rec_path);
+            let mut updated = entry.unwrap_or_else(|| PyJson::Object(Vec::new()));
+            for (key, value) in &keep {
+                updated.set(key, value.clone());
+            }
+            updated.set("path", PyJson::str(&rec_path));
+            ensure_projects(&mut auth);
+            if let Some(ep) = projection_object_mut(&mut auth, "projects") {
+                ep.set(&slot, updated);
+            }
+        }
+        if let Some(fp) = projection_object_mut(&mut auth, "forgotten_projects") {
+            remove(fp, name);
+        }
+        write_json(authored, &auth).map_err(|e| Refusal::ValueError(format!("registry UNKNOWN: {e}")))?;
+    }
+    Ok(rec_path)
+}
+
 pub fn set_host_value(
     projection: &Path,
     authored: &Path,
@@ -902,7 +964,7 @@ mod tests {
 
     fn temp_root(tag: &str) -> PathBuf {
         let n = SEQ.fetch_add(1, Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!("gen5-regwrite-unit-{tag}-{}-{n}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("current-regwrite-unit-{tag}-{}-{n}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         dir
@@ -970,6 +1032,115 @@ mod tests {
         assert!(matches!(
             forget(&proj, &auth, "gone", true, wait),
             Err(Refusal::Unchanged(s)) if s == format!("fleet projects forget gone: already forgotten ({gone_s}): {UNCHANGED_TAIL}")
+        ));
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn restore_dry_runs_restores_provenance_unmarked_fields_and_refuses_conflicts() {
+        let root = temp_root("restore");
+        let live = root.join("live");
+        std::fs::create_dir_all(&live).unwrap();
+        let gone = root.join("gone");
+        let clash_old = root.join("clash-old");
+        let clash_new = root.join("clash-new");
+        let proj = root.join("registry.json");
+        let auth = root.join("registry-authored.json");
+        let live_s = live.to_string_lossy().to_string();
+        let gone_s = gone.to_string_lossy().to_string();
+        let clash_old_s = clash_old.to_string_lossy().to_string();
+        let clash_new_s = clash_new.to_string_lossy().to_string();
+
+        let proj_seed = serde_json::json!({
+            "version": 1,
+            "projects": {
+                "live": {"name": "live", "path": live_s, "status": "active"},
+                "clash-name": {"name": "clash-name", "path": clash_new_s, "status": "active"},
+                "gone": {"name": "gone", "path": gone_s, "gate": {"mode": "standing"}},
+            }
+        })
+        .to_string();
+        std::fs::write(&proj, &proj_seed).unwrap();
+        let auth_seed = serde_json::json!({
+            "version": 1,
+            "projects": {},
+            "forgotten_projects": {
+                "gone": {
+                    "record": {
+                        "name": "gone",
+                        "path": gone_s,
+                        "status": "active",
+                        "notes": "kept note",
+                        "state": {"colour": "red", "reason": "x", "by": "o", "ts": 1},
+                        "residency": {"value": "lan-only"},
+                    },
+                    "forgotten_at": "2026-12-16T00:00:00Z",
+                    "authored_fields": ["state"],
+                },
+                "clash-name": {
+                    "record": {"name": "clash-name", "path": clash_old_s, "status": "active"},
+                    "forgotten_at": "2026-12-16T00:00:00Z",
+                    "authored_fields": [],
+                },
+                "clash-path": {
+                    "record": {"name": "clash-path", "path": live_s, "status": "active"},
+                    "forgotten_at": "2026-12-16T00:00:00Z",
+                    "authored_fields": [],
+                },
+            }
+        })
+        .to_string();
+        std::fs::write(&auth, &auth_seed).unwrap();
+
+        let wait = Duration::from_secs(5);
+        assert!(matches!(
+            restore(&proj, &auth, "missing", false, wait),
+            Err(Refusal::ValueError(s)) if s == "project 'missing' has no forgotten archive"
+        ));
+        assert!(matches!(
+            restore(&proj, &auth, "live", false, wait),
+            Err(Refusal::ValueError(s)) if s == "project 'live' has no forgotten archive"
+        ));
+        assert!(matches!(
+            restore(&proj, &auth, "live", true, wait),
+            Err(Refusal::Unchanged(s)) if s == format!("fleet projects restore live: already registered ({live_s}): {UNCHANGED_TAIL}")
+        ));
+        assert!(matches!(
+            restore(&proj, &auth, "clash-name", true, wait),
+            Err(Refusal::ValueError(s)) if s == "project name now belongs to a different path; restore refused"
+        ));
+        assert!(matches!(
+            restore(&proj, &auth, "clash-path", true, wait),
+            Err(Refusal::ValueError(s)) if s == "project path now belongs to a different name; restore refused"
+        ));
+
+        // Dry-run returns path and modifies neither layer.
+        assert_eq!(restore(&proj, &auth, "gone", false, wait).unwrap(), gone_s);
+        assert_eq!(std::fs::read_to_string(&proj).unwrap(), proj_seed);
+        assert_eq!(std::fs::read_to_string(&auth).unwrap(), auth_seed);
+
+        // Apply restores projection (keeping standing NEVER_MIGRATED gate + unmarked residency, stripping authored state/notes)
+        // and restores authored provenance (notes + marked state) while dropping the tombstone.
+        assert_eq!(restore(&proj, &auth, "gone", true, wait).unwrap(), gone_s);
+        let proj_written: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&proj).unwrap()).unwrap();
+        let auth_written: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&auth).unwrap()).unwrap();
+        assert_eq!(proj_written["projects"]["gone"]["name"], "gone");
+        assert_eq!(proj_written["projects"]["gone"]["path"], gone_s);
+        assert_eq!(proj_written["projects"]["gone"]["gate"]["mode"], "standing");
+        assert_eq!(proj_written["projects"]["gone"]["residency"]["value"], "lan-only");
+        assert!(proj_written["projects"]["gone"].get("state").is_none());
+        assert!(proj_written["projects"]["gone"].get("notes").is_none());
+        assert!(auth_written["forgotten_projects"].get("gone").is_none());
+        assert_eq!(auth_written["projects"]["gone"]["path"], gone_s);
+        assert_eq!(auth_written["projects"]["gone"]["notes"], "kept note");
+        assert_eq!(auth_written["projects"]["gone"]["state"]["colour"], "red");
+        assert!(auth_written["projects"]["gone"].get("residency").is_none());
+
+        // Repeat --apply after restore answers Unchanged.
+        assert!(matches!(
+            restore(&proj, &auth, "gone", true, wait),
+            Err(Refusal::Unchanged(s)) if s == format!("fleet projects restore gone: already registered ({gone_s}): {UNCHANGED_TAIL}")
         ));
 
         let _ = std::fs::remove_dir_all(&root);

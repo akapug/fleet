@@ -1,0 +1,55 @@
+Keep the maint_reasons token for no-end holds. Applies after 310's node drain support.
+
+diff --git a/cmd/fabc/maint_expiry_test.go b/cmd/fabc/maint_expiry_test.go
+new file mode 100644
+--- /dev/null
++++ b/cmd/fabc/maint_expiry_test.go
+@@ -0,0 +1,30 @@
++package main
++
++import (
++	"strings"
++	"testing"
++)
++
++func TestMaintExpiry(t *testing.T) {
++	setupEnv(t, func(op string, fields map[string]any) map[string]any {
++		if op == "node.reboot" {
++			return map[string]any{"ok": true, "nodes": []any{}}
++		}
++		return map[string]any{"ok": true, "read_at": 1796800000, "holds": []any{
++			map[string]any{"node": "drain", "until": nil, "reason": "repair"},
++			map[string]any{"node": "marker", "until": 253_402_300_799},
++			map[string]any{"node": "missing"},
++			map[string]any{"node": "bad", "until": "oops"},
++			map[string]any{"node": "finite", "until": 1796808100},
++		}}
++	})
++	code, out, err := captureLogCommand(t, "maint")
++	want := `MAINT drain      expires in indefinite  reason: repair
++MAINT marker     expires in indefinite  reason: (none)
++MAINT missing    expires in unknown  reason: (none)
++MAINT bad        expires in unknown  reason: (none)
++MAINT finite     expires in 2h15m  reason: (none)`
++	if code != 0 || strings.TrimSpace(out) != want {
++		t.Fatalf("maint exit %d, stderr %q, got:\n%s\nwant:\n%s", code, err, out, want)
++	}
++}
+diff --git a/cmd/fabc/nodes.go b/cmd/fabc/nodes.go
+--- a/cmd/fabc/nodes.go
++++ b/cmd/fabc/nodes.go
+@@ -291,3 +291,13 @@
+                         }
+-			fmt.Printf("MAINT %-10s expires in %s  reason: %s\n", fabd.Str(row["node"]), hoursLeft(fabd.NumInt(row["until"]), moment), reason)
++			const maintNoEnd int64 = 253_402_300_799 // node_drain::NO_END_S
++			expiry := "unknown"
++			value, present := row["until"]
++			until := fabd.NumInt(value)
++			switch {
++			case (present && value == nil) || until == maintNoEnd:
++				expiry = "indefinite"
++			case until > 0 && moment > 0:
++				expiry = hoursLeft(until, moment)
++			}
++			fmt.Printf("MAINT %-10s expires in %s  reason: %s\n", fabd.Str(row["node"]), expiry, reason)
+                 }

@@ -1,6 +1,3 @@
-//! Gen3 `fleetd/settings_catalog.py` (including hotfix `f4fe9b7af135`, `dcb6876f`, `93d1cc8709af`, `584a87fd669d`):
-//! shipped fleet & fab catalogs, catalog entry law, 7-type value law, `full_sha` write law,
-//! `retired` reasons, `was` aliases, `cross_read` keys, and the one `fleet.culture` selector rule.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
@@ -104,7 +101,6 @@ impl Catalog {
         })
     }
 
-    /// Merge `cross_read` keys from the sibling catalog into this catalog (matching Gen3 `build_products`).
     pub fn merge_cross_read(&mut self, other_cat: &Catalog) {
         for key in &self.cross_read {
             if !self.keys.contains_key(key) {
@@ -204,9 +200,6 @@ pub fn key_shape_ok(key: &str) -> bool {
     rest >= 1
 }
 
-/// The ONE `fleet.culture` selector rule (Gen3 hotfix `584a87fd669d`):
-/// returns the normalized culture directory name (`[a-z0-9][a-z0-9-]*`), falling back to `"plain"`
-/// for absent, null, non-string, blank, or non-name spellings.
 pub fn selected_culture(raw: Option<&Value>) -> String {
     select_culture_name(raw.and_then(Value::as_str)).to_owned()
 }
@@ -217,8 +210,6 @@ pub(crate) fn select_culture_name(raw: Option<&str>) -> &str {
         .unwrap_or("plain")
 }
 
-/// Gen3 `_culture_adds`: reject the whole input if any added word is invalid;
-/// retain the shipped prefix and append previously unseen words in culture order.
 pub(crate) fn append_culture_words<T: Clone + PartialEq>(
     default: &[T],
     adds: &[T],
@@ -247,8 +238,6 @@ pub fn is_valid_culture_name(name: &str) -> bool {
             .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || *c == b'-')
 }
 
-/// Catalog entry law (`settings_catalog.entry_error`), including `binds_on` (`dcb6876f`)
-/// and `word_grammar` (`93d1cc8709af`).
 pub fn entry_error(key: &str, entry: &Value) -> Option<String> {
     if !key_shape_ok(key) {
         return Some(format!("{key} is not a valid dotted settings key"));
@@ -328,34 +317,7 @@ pub(crate) fn keyed_rows(words: &[String]) -> bool {
     })
 }
 
-/// Gen3 `settings_catalog.keyed_merge` (`f5d8c4ada99c`): merge `<word>=<value>` rows by word.
-pub(crate) fn keyed_merge_words(base: &[String], over: &[String]) -> Vec<String> {
-    let name_of = |w: &str| w.split_once('=').map(|(n, _)| n.trim().to_string());
-    let mut named: BTreeMap<String, &String> = BTreeMap::new();
-    for w in over {
-        if let Some(n) = name_of(w) { named.insert(n, w); }
-    }
-    let (mut out, mut done) = (Vec::new(), BTreeSet::new());
-    let place = |n: String, out: &mut Vec<String>, done: &mut BTreeSet<String>| {
-        if named.get(&n).is_some_and(|r| r.split_once('=').is_some_and(|(_, v)| !v.trim().is_empty())) {
-            out.push(named[&n].clone());
-        }
-        done.insert(n);
-    };
-    for w in base {
-        match name_of(w) {
-            Some(n) if named.contains_key(&n) => if !done.contains(&n) { place(n, &mut out, &mut done); },
-            _ => out.push(w.clone()),
-        }
-    }
-    for w in over {
-        match name_of(w) {
-            None => if !out.contains(w) { out.push(w.clone()); },
-            Some(n) => if !done.contains(&n) { place(n, &mut out, &mut done); },
-        }
-    }
-    out
-}
+pub(crate) use fleetd_infra::settings_keyed::merge_words as keyed_merge_words;
 
 pub(crate) fn keyed_merge(entry: &Value, base: &Value, over: &Value) -> Option<Value> {
     if entry.get("keyed") != Some(&Value::Bool(true)) { return None; }
@@ -363,7 +325,6 @@ pub(crate) fn keyed_merge(entry: &Value, base: &Value, over: &Value) -> Option<V
     Some(Value::Array(keyed_merge_words(&strs(base)?, &strs(over)?).into_iter().map(Value::Str).collect()))
 }
 
-/// Gen3 `settings_catalog.value_error(key, value, entry, state_root)`.
 pub fn value_error(
     key: &str,
     value: &Value,
@@ -381,7 +342,6 @@ pub fn value_error(
     None
 }
 
-/// Gen3 `settings_catalog.write_error(key, value, entry)` (`full_sha` check).
 pub fn write_error(key: &str, value: &Value, entry: &Value) -> Option<String> {
     if entry.get("full_sha").is_some() {
         if let Value::Str(text) = value {

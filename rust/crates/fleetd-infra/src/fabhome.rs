@@ -1,19 +1,8 @@
-//! The fab home a process names: the one answer to "which fab is this process's?" Every gen5 reader asks it here (gen3
-//! `fleetd/fleethome.py` `resolve_fab`, the client's `envhome.FabHome`, which change to this same rule together).
-//!
-//! 1. `FAB_HOME` set and not empty: that path, user-expanded and absolute.
-//! 2. Else a named fleet home (`FLEET_HOME`, else `MELD_HOME`; the first one SET decides, so a set but empty FLEET_HOME
-//!    never falls through to MELD_HOME) that is the same directory as `<HOME>/.fleet` (spelling, else realpath):
-//!    `<HOME>/.fab`. The default fleet's fab lives beside it, where registry-authored.json, nodes.toml and the
-//!    visibility cache are; until 12-09 a hub process that named only `FLEET_HOME=~/.fleet` read them under ~/.fleet.
-//! 3. Else a named non-default fleet home: that fleet home, so a sandboxed fleet keeps fab inside it.
-//! 4. Else `<HOME>/.fab`; None when HOME is unset or empty.
-//!
-//! A caller whose fleet home comes from its own global dir rather than the environment asks `beside`: the same legs with
-//! that fleet home in leg 2/3's place. A front composition and the seat starts that must read its fab ask `composed`
-//! (gen3 `compose.homes`, a separate rule gen3 keeps): FAB_HOME, else the `.fab` beside the fleet home. The two agree
-//! for the default fleet home (`<HOME>/.fleet` -> `<HOME>/.fab`) and differ only for a non-default one, which
-//! `beside` keeps fab inside and `composed` puts beside.
+//! 1. `FAB_HOME` set and not empty: that path, user-expanded and absolute. 2. Else a named fleet home
+//! (`FLEET_HOME`, else `MELD_HOME`; the first one SET decides, so a set but empty FLEET_HOME never falls through to
+//! MELD_HOME) that is the same directory as `<HOME>/.fleet` (spelling, else realpath): `<HOME>/.fab`. 3. Else a
+//! named non-default fleet home: that fleet home, so a sandboxed fleet keeps fab inside it. 4. Else `<HOME>/.fab`;
+//! None when HOME is unset or empty.
 use std::path::{Component, Path, PathBuf};
 
 /// The name that pins fab's home outright.
@@ -105,8 +94,6 @@ pub fn beside_in(fleet_home: &Path, env: &dyn Fn(&str) -> Option<String>) -> Pat
         .unwrap_or_else(|| fleet_home.to_path_buf())
 }
 
-/// gen3 `compose.homes`: the fab home a composition over `fleet_home` reads, under this process's FAB_HOME: FAB_HOME
-/// when set and not empty, else the `.fab` beside `fleet_home` (`<fleet_home>/.fab` for a root without a parent).
 pub fn composed(fleet_home: &Path) -> PathBuf {
     composed_in(fleet_home, &process_env)
 }

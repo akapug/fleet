@@ -1,10 +1,11 @@
-//! HTML renderers for `/roster`, `/team`, `/seats`, `/trace`, plus the shared `"read X ago"` `<h1>` helper.
-//! Renders strictly from `PageData` with full HTML escaping, explicit `UNKNOWN` when backing
-//! sources or fields are absent, zero direct filesystem reads, and zero door links on `/roster` and `/team`.
+//! HTML renderers for `/seats` (the unified Tuftian Agents page replacing `/roster`, `/team`, `/seats`),
+//! `/health` operational sections (Readiness, Orca version, Notary, Claims), `/trace`, plus the shared
+//! `"read X ago"` `<h1>` helper. Renders strictly from `PageData` with full HTML escaping, zero direct
+//! filesystem reads, zero JS bloat, and owner-gated actions.
 
 use crate::backing::PageData;
 use crate::decisions::free_text;
-use crate::pages_b2::{qenc, row_window};
+use crate::pages_b2::qenc;
 use crate::render::{ago_words, esc};
 use crate::roster::epoch_secs;
 use fleetd_infra::time::UtcTimestamp;
@@ -13,13 +14,11 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 
 const STALE_TURN_S: u64 = 3600;
-const NO_PROJECT: &str = "no project read";
+const NO_PROJECT: &str = "no project";
 const DEFAULT_SINCE: &str = "1h";
 const TRACE_WINDOWS: &[&str] = &["15m", "1h", "6h", "24h"];
 const TRACE_CATEGORIES: &[&str] = &["request", "tool", "turn", "chat", "hook", "queue", "bones", "edge", "context"];
 const TRACE_PAGE_SIZE: usize = 50;
-const SEATS_PAGE_SIZE: usize = 20;
-const TEAM_PAGE_SIZE: usize = 50;
 
 const CAPABILITIES: &[(&str, &str)] = &[
     ("beacon", "beacon liveness"), ("health", "seat health"), ("hooks", "hooks answering"),
@@ -27,10 +26,28 @@ const CAPABILITIES: &[(&str, &str)] = &[
     ("mcps", "MCPs"), ("lanes", "lanes"), ("mood", "mood"),
 ];
 
+/// The eleven aligned dots shown on every agent line, in fixed order matching `seat_card::TRAITS`,
+/// with `carry` labeled "Memory carry" (replacing dead autofold).
+const ELEVEN_DOTS: &[(&str, &str, &str)] = &[
+    ("hooks", "Hk", "hooks"),
+    ("rules", "Ru", "rules"),
+    ("skills", "Sk", "skills"),
+    ("mcps", "Mp", "MCPs"),
+    ("carry", "Ca", "Memory carry"),
+    ("project", "Pr", "project"),
+    ("face", "Fc", "face"),
+    ("name", "Nm", "name"),
+    ("cred_home", "Cr", "cred home"),
+    ("waiter", "Wt", "waiter"),
+    ("harness", "Hr", "harness"),
+];
+
 const SEAT_TONES: &[(&str, &str)] = &[
     ("Working", "ok"), ("Listening", "ok"), ("Paused", ""), ("Unattended", "warn"), ("Asleep", ""),
     ("Unknown", "warn"), ("Gone", "warn"), ("Cut off", "bad"), ("Crashed", "bad"), ("Archived", ""), ("Retired", ""), ("Parked", ""),
 ];
+
+const SPARK_BARS: [char; 8] = ['▁', '▂', '▃', '▄', '▅', '▆', '▇', '█'];
 
 /// Read age in seconds from `data.facts` (`age_s` or `read_at`), defaulting to `0` for a fresh read.
 pub(crate) fn page_age_s(data: &PageData) -> u64 {
@@ -51,7 +68,11 @@ pub(crate) fn h1_with_age(title: &str, subtitle_html: &str, age_s: u64) -> Strin
 
 /// Dispatch entry for `roster`, `team`, `seats`, and `trace`.
 pub(crate) fn draw(page_key: &str, data: &PageData, door: Option<&str>, query: &Map<String, Value>) -> String {
-    let title = match page_key { "roster" => "Agent roster", "team" => "Team", "seats" => "Seats", "trace" => "Trace", _ => page_key };
+    if matches!(page_key, "seats" | "roster" | "team") {
+        let zone = fleetd_infra::time::Zone::local();
+        return draw_seats_page(data, door, false, query, &zone);
+    }
+    let title = match page_key { "trace" => "Trace", _ => page_key };
     let age_s = page_age_s(data);
     let mut out = format!(r#"<section class="panel" data-view="{}">"#, esc(page_key));
     if data.state == "unknown" {
@@ -59,28 +80,31 @@ pub(crate) fn draw(page_key: &str, data: &PageData, door: Option<&str>, query: &
         let _ = write!(out, r#"<h1>{} <small>read {} ago</small> <span class="pill warn">UNKNOWN</span></h1><p class="notice warn">{}</p></section>"#, esc(title), ago_words(age_s), esc(why));
         return out;
     }
-    match page_key {
-        "roster" => draw_roster(data, query, age_s, &mut out),
-        "team" => draw_team(data, query, age_s, &mut out),
-        "seats" => draw_seats(data, door, query, age_s, &mut out),
-        "trace" => draw_trace(data, query, age_s, &mut out),
-        _ => {}
+    if page_key == "trace" {
+        draw_trace(data, query, age_s, &mut out);
     }
     out.push_str("</section>");
     out
 }
 
-// -- /roster --------------------------------------------------------------------------------
-
-struct RosterRow {
-    seat: String, face: String, role: String, state: String, reason: String, provider: String,
-    family: String, harness: String, model: String, project: String, baseload: bool, cred_home: String,
-    dots: Vec<(&'static str, &'static str, String, Option<u64>)>,
-    last_str: String, last_age: Option<u64>, last_stale: bool, last_why: String,
-    fold: String, fold_dot: &'static str, fold_text: String, fold_age: Option<u64>,
-    can: String, can_text: String, can_end: Option<i64>,
-    code_cls: &'static str, code_word: String, code_why: String,
-    kids: Option<u64>, kids_why: String,
+/// Render the unified Tuftian Agents page at `/seats` (with `can_dm` gated on `console.write_routes` + signed-in owner).
+pub(crate) fn draw_seats_page(
+    data: &PageData,
+    door: Option<&str>,
+    can_dm: bool,
+    query: &Map<String, Value>,
+    zone: &fleetd_infra::time::Zone,
+) -> String {
+    let age_s = page_age_s(data);
+    let mut out = String::from(r#"<section class="panel" data-view="seats">"#);
+    if data.state == "unknown" {
+        let why = data.sources.first().and_then(|s| s.why.as_deref()).unwrap_or("source unreadable");
+        let _ = write!(out, r#"<h1>Agents <small>read {} ago</small> <span class="pill warn">not read</span></h1><p class="notice warn">{}</p></section>"#, ago_words(age_s), esc(why));
+        return out;
+    }
+    draw_agents(data, door, can_dm, query, zone, age_s, &mut out);
+    out.push_str("</section>");
+    out
 }
 
 pub(crate) fn norm_dot(s: &str) -> &'static str {
@@ -89,68 +113,295 @@ pub(crate) fn norm_dot(s: &str) -> &'static str {
 
 pub(crate) fn verdict_dot(v: &str) -> &'static str {
     match v.trim().to_ascii_lowercase().as_str() {
-        "covered" | "trusted" | "ok" | "healthy" | "folded" | "under" | "done" | "n/a" => "ok",
-        "partial" | "waking" | "busy" | "cooling" | "waiting" | "full" | "resting" => "warn",
-        "deaf" | "deaf_in_effect" | "deaf-in-effect" | "disagree" | "over" | "refused" | "firing" | "walled" => "bad",
+        "covered" | "trusted" | "ok" | "healthy" | "folded" | "under" | "done" | "n/a" | "green" | "delivered" => "ok",
+        "partial" | "waking" | "busy" | "cooling" | "waiting" | "full" | "resting" | "yellow" | "amber" | "degraded" => "warn",
+        "deaf" | "deaf_in_effect" | "deaf-in-effect" | "disagree" | "over" | "refused" | "firing" | "walled" | "red" | "missed" => "bad",
         _ => "unknown",
     }
 }
 
-fn dot_glyph(d: &str) -> &'static str { match d { "ok" => "●", "warn" => "◐", "bad" => "○", _ => "·" } }
-fn dot_order(d: &str) -> u8 { match d { "bad" => 0, "warn" => 1, "ok" => 3, _ => 2 } }
+fn dot_glyph(d: &str) -> &'static str {
+    match d { "ok" => "●", "warn" => "◐", "bad" => "●", _ => "·" }
+}
+fn dot_order(d: &str) -> u8 {
+    match d { "bad" => 0, "warn" => 1, "unknown" => 2, _ => 3 }
+}
 fn owes_no_reading(st: &str) -> bool {
     st_in(st, &["asleep", "saved only", "crashed", "gone", "retired", "archived", "parked", "paused", "unattended"])
 }
+fn seat_order(st: &str) -> usize {
+    SEAT_TONES.iter().position(|&(k, _)| k.eq_ignore_ascii_case(st)).unwrap_or(SEAT_TONES.len())
+}
+fn is_down_intent(st: &str) -> bool { st_in(st, &["paused", "unattended", "asleep", "retired", "parked", "archived"]) }
+fn is_inactive(st: &str) -> bool { st_in(st, &["asleep", "paused", "parked", "unattended", "saved only", "retired", "archived", "gone"]) }
+fn is_trouble(st: &str) -> bool { st_in(st, &["unknown", "gone", "cut off", "crashed"]) }
+fn is_proven_down(st: &str) -> bool { st_in(st, &["cut off", "crashed"]) }
 
-fn extract_dot(r: &Value, key: &str, label: &'static str) -> (&'static str, &'static str, String, Option<u64>) {
+fn local_clock(secs: i64, zone: &fleetd_infra::time::Zone) -> String {
+    UtcTimestamp::from_unix_parts(secs, 0)
+        .map_or_else(|| "unknown".into(), |ts| crate::render::local_clock_12h(ts, zone))
+}
+
+fn local_time_html(secs: i64, zone: &fleetd_infra::time::Zone) -> String {
+    UtcTimestamp::from_unix_parts(secs, 0)
+        .map_or_else(|| "unknown".into(), |ts| crate::render::local_time_tag(ts, zone))
+}
+
+fn unanswered_count_phrase(n: u64) -> String {
+    match n {
+        0 => "hooks unanswered".into(),
+        1 => "1 hook call unanswered".into(),
+        _ => format!("{n} hook calls unanswered"),
+    }
+}
+
+fn runtime_hooks_phrase(reading: &str) -> String {
+    let trimmed = reading.trim();
+    if let Some(n) = trimmed.split_whitespace().next().and_then(|w| w.parse::<u64>().ok()) {
+        if trimmed.contains("unanswered") {
+            return unanswered_count_phrase(n);
+        }
+    }
+    "hooks unanswered".into()
+}
+
+enum UnansweredHooks {
+    Recent(u64),
+    Older { count: u64, age_s: u64 },
+}
+
+fn raw_hooks_cap(r: &Value) -> Option<&Map<String, Value>> {
+    r.get("dots")
+        .and_then(|d| {
+            d.get("hooks").or_else(|| {
+                d.as_array()
+                    .and_then(|a| a.iter().find(|e| e.get("key").and_then(Value::as_str) == Some("hooks")))
+            })
+        })
+        .or_else(|| r.get("capabilities").and_then(|c| c.get("hooks")))
+        .and_then(Value::as_object)
+}
+
+fn extract_unanswered_hooks(r: &Value, hooks_cap: Option<&DotReading>) -> Option<UnansweredHooks> {
+    if let Some(o) = raw_hooks_cap(r) {
+        if let (Some(rec), Some(tot)) = (
+            o.get("unanswered_recent").and_then(as_u64),
+            o.get("unanswered_total").and_then(as_u64),
+        ) {
+            if rec > 0 {
+                return Some(UnansweredHooks::Recent(rec));
+            }
+            if tot > 0 {
+                let age_s = o
+                    .get("unanswered_age_s")
+                    .and_then(as_u64)
+                    .or_else(|| o.get("age_s").and_then(as_u64))
+                    .unwrap_or(STALE_TURN_S);
+                return Some(UnansweredHooks::Older { count: tot, age_s });
+            }
+            return None;
+        }
+        let v = o.get("verdict").and_then(Value::as_str).unwrap_or("");
+        let d = o.get("dot").and_then(Value::as_str).map(norm_dot).unwrap_or_else(|| verdict_dot(v));
+        let rd = opt_str(o, "reading").unwrap_or("");
+        if d == "bad" && rd.contains("unanswered") {
+            let n = rd.split_whitespace().next().and_then(|w| w.parse::<u64>().ok()).unwrap_or(0);
+            if let Some(age_s) = o.get("age_s").and_then(as_u64).filter(|&a| a >= STALE_TURN_S) {
+                return Some(UnansweredHooks::Older { count: n, age_s });
+            }
+            return Some(UnansweredHooks::Recent(n));
+        }
+    }
+    if let Some(c) = hooks_cap.filter(|c| c.dot == "bad" && c.reading.contains("unanswered")) {
+        let n = c.reading.split_whitespace().next().and_then(|w| w.parse::<u64>().ok()).unwrap_or(0);
+        if let Some(age_s) = c.age_s.filter(|&a| a >= STALE_TURN_S) {
+            return Some(UnansweredHooks::Older { count: n, age_s });
+        }
+        return Some(UnansweredHooks::Recent(n));
+    }
+    None
+}
+
+fn static_hooks_phrase(reading: &str) -> &'static str {
+    let low = reading.to_ascii_lowercase();
+    if low.contains("missing") || low.contains("no hooks") || low.contains("disabled") {
+        "hooks missing"
+    } else {
+        "hooks config drift"
+    }
+}
+
+fn needs_attention(r: &AgentRow<'_>) -> bool {
+    if is_proven_down(&r.state) {
+        return true;
+    }
+    if is_inactive(&r.state) {
+        return false;
+    }
+    r.problem.as_ref().is_some_and(|(t, _)| *t == "bad")
+        || r.code_cls == "bad"
+        || r.eleven.iter().any(|d| d.dot == "bad" && matches!(d.key, "hooks" | "rules" | "skills" | "mcps" | "carry" | "cred" | "waiter"))
+        || r.caps.iter().any(|d| d.dot == "bad" && matches!(d.key, "beacon" | "health" | "hooks"))
+}
+fn is_left_out(st: &str) -> bool { st_in(st, &["archived", "gone", "retired"]) }
+
+struct DotReading {
+    key: &'static str,
+    label: &'static str,
+    dot: &'static str,
+    reading: String,
+    age_s: Option<u64>,
+}
+
+struct TeamAgent { label: String, kind: String, age_s: u64, workflow: String }
+
+struct AgentRow<'a> {
+    raw: &'a Value,
+    seat: String,
+    face: String,
+    state: String,
+    reason: String,
+    role: String,
+    provider: String,
+    family: String,
+    model: String,
+    program: String,
+    window: String,
+    project: String,
+    cred_home: String,
+    folder: String,
+    baseload: bool,
+    held: bool,
+    eleven: Vec<DotReading>,
+    caps: Vec<DotReading>,
+    last_str: String,
+    last_stale: bool,
+    last_why: String,
+    can: String,
+    can_text: String,
+    can_end: Option<i64>,
+    code_cls: &'static str,
+    code_word: String,
+    code_why: String,
+    running: Option<u64>,
+    cap: Option<u64>,
+    kids: Option<u64>,
+    agents_why: Option<String>,
+    ordinary: Vec<TeamAgent>,
+    swarms: BTreeMap<String, Vec<TeamAgent>>,
+    spark: String,
+    problem: Option<(&'static str, String)>,
+    worst: u8,
+}
+
+fn extract_cap_dot(r: &Value, key: &'static str, label: &'static str) -> DotReading {
     let raw = r.get("dots").and_then(|d| {
         d.get(key).or_else(|| d.as_array().and_then(|a| a.iter().find(|e| e.get("key").and_then(Value::as_str) == Some(key))))
     }).or_else(|| r.get("capabilities").and_then(|c| c.get(key)));
     match raw {
-        Some(Value::String(s)) => (label, verdict_dot(s), s.clone(), None),
+        Some(Value::String(s)) => DotReading { key, label, dot: verdict_dot(s), reading: s.clone(), age_s: None },
         Some(Value::Object(o)) => {
             let v = o.get("verdict").and_then(Value::as_str).unwrap_or("");
-            let d = o.get("dot").and_then(Value::as_str).map(norm_dot).unwrap_or_else(|| verdict_dot(v));
+            let mut d = o.get("dot").and_then(Value::as_str).map(norm_dot).unwrap_or_else(|| verdict_dot(v));
             let rd = opt_str(o, "reading").unwrap_or(if v.is_empty() { "not read" } else { v });
-            (label, d, rd.to_owned(), o.get("age_s").and_then(as_u64))
+            let age_s = o.get("age_s").and_then(as_u64);
+            // Older (>= 1h) unanswered hook history is shown grey with age, never as a red fault now.
+            if key == "hooks"
+                && d == "bad"
+                && rd.contains("unanswered")
+                && o.get("unanswered_recent").and_then(as_u64).unwrap_or(0) == 0
+                && age_s.is_some_and(|a| a >= STALE_TURN_S)
+            {
+                d = "unknown";
+            }
+            DotReading { key, label, dot: d, reading: rd.to_owned(), age_s }
         }
-        _ => (label, "unknown", "not read".into(), None),
+        _ => DotReading { key, label, dot: "unknown", reading: "not read".into(), age_s: None },
     }
 }
 
-fn parse_roster_row(data: &PageData, r: &Value, now_s: f64) -> RosterRow {
-    let (seat, state) = (pick(r, &["seat"]), pick(r, &["state", "status"]));
-    let down = owes_no_reading(&state);
-    let dots = CAPABILITIES.iter().map(|&(k, lab)| extract_dot(r, k, lab)).collect();
-    let last_age = r.get("last_turn_age").and_then(as_u64)
-        .or_else(|| r.get("updated").and_then(epoch_secs).map(|t| age_since(now_s, t)));
-    let (last_raw, last_why) = (pick(r, &["last_turn"]), pick(r, &["last_turn_why"]));
-    let last_str = if let Some(a) = last_age { ago_words(a) }
-        else if !last_raw.is_empty() { last_raw.clone() }
-        else if down && last_why.is_empty() { state.to_ascii_lowercase() }
-        else { "never".into() };
-    let last_stale = r.get("last_turn_stale").and_then(Value::as_bool)
-        .unwrap_or_else(|| last_age.map_or(last_raw.is_empty() && !down, |a| a > STALE_TURN_S));
-    let (fold, fold_dot, fold_text, fold_age) = match r.get("autofold") {
-        Some(Value::Object(o)) => {
-            let age = o.get("age_s").and_then(as_u64);
-            if let Some(rf) = opt_str(o, "refused") {
-                ("refused".into(), "bad", clip(rf, 180), age)
+fn extract_trait_dot(r: &Value, key: &'static str, label: &'static str, caps: &[DotReading]) -> DotReading {
+    if let Some(t) = r.get("traits").and_then(|t| t.get(key)).and_then(Value::as_object) {
+        let color = t.get("color").and_then(Value::as_str).unwrap_or("unknown");
+        let dot = verdict_dot(color);
+        let detail = opt_str(t, "detail").unwrap_or("not read").to_owned();
+        let age_s = t.get("age_s").and_then(as_u64);
+        // Merge with capability dot of same key only if the capability dot is a real worse failure (never let "unknown" overwrite a real trait verdict).
+        if let Some(c) = caps.iter().find(|c| c.key == key) {
+            if matches!(c.dot, "bad" | "warn") && dot_order(c.dot) < dot_order(dot) {
+                return DotReading { key, label, dot: c.dot, reading: c.reading.clone(), age_s: c.age_s.or(age_s) };
+            }
+            return DotReading { key, label, dot, reading: detail, age_s: age_s.or(c.age_s) };
+        }
+        return DotReading { key, label, dot, reading: detail, age_s };
+    }
+    if let Some(c) = caps.iter().find(|c| c.key == key) {
+        return DotReading { key, label, dot: c.dot, reading: c.reading.clone(), age_s: c.age_s };
+    }
+    DotReading { key, label, dot: "unknown", reading: "not read".into(), age_s: None }
+}
+
+fn parse_agent(v: &Value) -> TeamAgent {
+    let task = pick(v, &["task", "title", "id"]);
+    let kind = pick(v, &["kind"]);
+    TeamAgent {
+        label: if task.is_empty() { "agent".into() } else { task },
+        kind: if kind.is_empty() { "agent".into() } else { kind },
+        age_s: v.get("age_s").and_then(as_u64).unwrap_or(0),
+        workflow: pick(v, &["workflow"]),
+    }
+}
+
+fn spark_from_record(r: &Value, last_age: Option<u64>) -> (String, String) {
+    if let Some(arr) = r.get("activity_24h").and_then(Value::as_array).filter(|a| !a.is_empty()) {
+        let vals: Vec<u64> = arr.iter().map(|v| as_u64(v).unwrap_or(0)).collect();
+        let max = vals.iter().copied().max().unwrap_or(0);
+        let total: u64 = vals.iter().sum();
+        if max == 0 {
+            return ("............".into(), "24h activity: quiet".into());
+        }
+        let mut s = String::with_capacity(vals.len() * 3);
+        for &v in &vals {
+            if v == 0 {
+                s.push('.');
             } else {
-                let dec = o.get("decision").and_then(Value::as_str).unwrap_or("unknown");
-                let dot = o.get("dot").and_then(Value::as_str).map(norm_dot).unwrap_or_else(|| verdict_dot(dec));
-                let txt = o.get("text").or_else(|| o.get("why")).and_then(Value::as_str).unwrap_or(dec);
-                (dec.to_owned(), dot, clip(txt, 180), age)
+                let idx = ((v.saturating_mul(7)) / max).min(7) as usize;
+                s.push(SPARK_BARS[idx]);
             }
         }
-        Some(Value::String(s)) if !s.is_empty() => (
-            s.clone(),
-            r.get("autofold_dot").and_then(Value::as_str).map(norm_dot).unwrap_or_else(|| verdict_dot(s)),
-            pick(r, &["autofold_text"]),
-            r.get("autofold_age").and_then(as_u64),
-        ),
-        _ => ("unknown".into(), "unknown", "the sweep filed no decision word".into(), None),
-    };
+        return (s, format!("24h activity: {total} events (2h bins)"));
+    }
+    if let Some(a) = last_age.filter(|&a| a < 86_400) {
+        let mut s = String::with_capacity(16);
+        let bin = 11usize.saturating_sub((a / 7200) as usize).min(11);
+        for i in 0..12 {
+            s.push(if i == bin { '▄' } else { '.' });
+        }
+        return (s, format!("24h activity: last turn {} ago", ago_words(a)));
+    }
+    ("............".into(), "24h activity: not read".into())
+}
+
+fn parse_agent_row<'a>(data: &PageData, r: &'a Value, now_s: f64, zone: &fleetd_infra::time::Zone) -> AgentRow<'a> {
+    let seat = pick(r, &["seat"]);
+    let state = pick(r, &["state", "status"]);
+    let reason = pick(r, &["reason", "why"]);
+    let down = owes_no_reading(&state);
+
+    let caps: Vec<DotReading> = CAPABILITIES.iter().map(|&(k, lab)| extract_cap_dot(r, k, lab)).collect();
+    let eleven: Vec<DotReading> = ELEVEN_DOTS.iter().map(|&(k, _, lab)| extract_trait_dot(r, k, lab, &caps)).collect();
+
+    let last_age = r.get("last_turn_age").and_then(as_u64)
+        .or_else(|| r.get("age_s").and_then(as_u64))
+        .or_else(|| r.get("updated").and_then(epoch_secs).map(|t| age_since(now_s, t)));
+    let (last_raw, last_why) = (pick(r, &["last_turn"]), pick(r, &["last_turn_why"]));
+    let last_str = if let Some(a) = last_age { format!("{} ago", ago_words(a)) }
+        else if !last_raw.is_empty() { last_raw }
+        else if down && last_why.is_empty() { state.to_ascii_lowercase() }
+        else { "-".into() };
+    let last_stale = r.get("last_turn_stale").and_then(Value::as_bool)
+        .unwrap_or_else(|| last_age.is_some_and(|a| a > STALE_TURN_S) && !down);
+
     let (can, can_text, can_end) = match r.get("can_work") {
         Some(Value::Object(o)) => (
             o.get("verdict").and_then(Value::as_str).unwrap_or("unknown").to_owned(),
@@ -167,121 +418,161 @@ fn parse_roster_row(data: &PageData, r: &Value, now_s: f64) -> RosterRow {
         Some(Value::String(s)) if s.eq_ignore_ascii_case("n/a") => ("ok", "n/a".into()),
         Some(Value::String(s)) if !s.is_empty() => ("", s.clone()),
         _ if down && code_why.is_empty() => ("", state.to_ascii_lowercase()),
-        _ => ("", "unread".into()),
+        _ => ("", "not read".into()),
     };
+
+    let mut agents_why = { let w = pick(r, &["agents_why", "children_why"]); (!w.is_empty()).then_some(w) };
+    let (mut ordinary, mut swarms): (Vec<TeamAgent>, BTreeMap<String, Vec<TeamAgent>>) = (Vec::new(), BTreeMap::new());
+    if let Some(arr) = r.get("agents").and_then(Value::as_array) {
+        for a in arr {
+            let p = parse_agent(a);
+            if p.workflow.is_empty() { ordinary.push(p); } else { swarms.entry(p.workflow.clone()).or_default().push(p); }
+        }
+    }
+    if let Some(arr) = r.get("swarms").and_then(Value::as_array) {
+        for s in arr {
+            let sid = pick(s, &["id"]);
+            if sid.is_empty() { continue; }
+            let e = swarms.entry(sid).or_default();
+            if let Some(sa) = s.get("agents").and_then(Value::as_array) { e.extend(sa.iter().map(parse_agent)); }
+        }
+    }
+    let has_child_arrays = r.get("agents").and_then(Value::as_array).is_some() || r.get("swarms").and_then(Value::as_array).is_some();
+    if agents_why.is_none() && !has_child_arrays && r.get("children").is_none() && r.get("live_children").is_none() && r.get("running").is_none() {
+        agents_why = None;
+    }
+
+    let family = pick(r, &["family"]);
+    let model = pick(r, &["model", "upstream_model"]);
+    let program = pick(r, &["program", "harness"]);
+    let window = pick(r, &["window", "pane_host"]);
+    let project = pick(r, &["project"]);
+    let provider = pick(r, &["provider"]);
     let cred_home = pick(r, &["cred_home", "config_home"]).trim_end_matches('/').rsplit('/').next().unwrap_or("").to_owned();
-    RosterRow {
-        face: seat_face(data, r, &seat), seat, role: pick(r, &["role"]), state, reason: pick(r, &["reason", "why"]),
-        provider: pick(r, &["provider"]), family: pick(r, &["family"]), harness: pick(r, &["harness"]),
-        model: pick(r, &["model", "upstream_model"]), project: pick(r, &["project"]),
-        baseload: r.get("baseload").and_then(Value::as_bool).unwrap_or(false), cred_home, dots,
-        last_str, last_age, last_stale, last_why, fold, fold_dot, fold_text, fold_age, can, can_text, can_end,
-        code_cls, code_word, code_why,
-        kids: r.get("children").or_else(|| r.get("live_children")).and_then(as_u64),
-        kids_why: pick(r, &["children_why"]),
-    }
-}
+    let folder = pick(r, &["worktree", "directory", "where"]);
+    let held = reason.starts_with("RESTING (");
+    let (spark, _) = spark_from_record(r, last_age);
 
-fn draw_roster(data: &PageData, query: &Map<String, Value>, age_s: u64, out: &mut String) {
-    let now_s = now_unix_s();
-    let all_rows: Vec<RosterRow> = rows_of(data, "records").iter().map(|r| parse_roster_row(data, r, now_s)).collect();
-    let (one, show_all) = (qstr(query, "seat"), qstr(query, "all") == "1");
-    let mut shown: Vec<&RosterRow> = all_rows.iter().filter(|r| {
-        if !one.is_empty() { r.seat == one } else { show_all || !r.state.eq_ignore_ascii_case("retired") }
-    }).collect();
-    let worst = |r: &RosterRow| r.dots.iter().map(|d| dot_order(d.1)).chain(std::iter::once(dot_order(r.fold_dot))).min().unwrap_or(3);
-    shown.sort_by(|a, b| worst(a).cmp(&worst(b)).then_with(|| a.seat.cmp(&b.seat)));
-
-    let (mut full, mut partial, mut unknown) = (0usize, 0usize, 0usize);
-    for r in &shown {
-        let can_dot = match r.can.as_str() { "walled" | "refused" => Some("bad"), "resting" => Some("warn"), "unknown" => Some("unknown"), _ => None };
-        let extra = [Some(r.fold_dot), r.last_stale.then_some("warn"), can_dot];
-        let (mut has_unk, mut all_ok) = (false, true);
-        for d in r.dots.iter().map(|d| d.1).chain(extra.into_iter().flatten()) {
-            if d == "unknown" { has_unk = true; break; }
-            if d != "ok" { all_ok = false; }
+    // 3-second problem phrase (colour ONLY for what needs the owner's action — sleeping/parked/paused are calm states!).
+    let inactive = is_inactive(&state);
+    let carry_dot = eleven.iter().find(|d| d.key == "carry");
+    let hooks_dot = eleven.iter().find(|d| d.key == "hooks");
+    let harness_dot = eleven.iter().find(|d| d.key == "harness");
+    let hooks_cap = caps.iter().find(|d| d.key == "hooks");
+    let unanswered_hooks = extract_unanswered_hooks(r, hooks_cap);
+    let beacon_cap = caps.iter().find(|d| d.key == "beacon");
+    let health_cap = caps.iter().find(|d| d.key == "health");
+    let problem = if inactive {
+        if matches!(can.as_str(), "walled" | "refused") {
+            let until = can_end.map_or_else(String::new, |t| format!(" until {}", local_clock(t, zone)));
+            Some(("warn", format!("walled{until}")))
+        } else if can == "resting" || held {
+            Some(("warn", "held".to_owned()))
+        } else {
+            None
         }
-        if has_unk { unknown += 1; } else if all_ok { full += 1; } else { partial += 1; }
-    }
-
-    out.push_str(&h1_with_age("Agent roster", "one row per seat: harness, model, project, cred home, and a dot per capability that makes it a first-class citizen", age_s));
-    let _ = write!(out, r#"<p class="stats"><b>{} seats</b> &middot; <b class="ok">{full} fully green</b> &middot; <b class="warn">{partial} partial</b> &middot; <b>{unknown} UNKNOWN</b></p>"#, shown.len());
-    out.push_str(r#"<p class="tkey"><i class="ok">●</i> <i class="warn">◐</i> <i class="bad">○</i> <i class="unknown">·</i> <small>green: the sensor read and said all is well. amber: a partial or transient state. red: it read and said broken. grey: it could not be read (hover a dot for the sensor, its reading and its age; a stale green is still green).</small></p>"#);
-
-    if shown.is_empty() {
-        out.push_str(r#"<p class="sub">No seats in roster.</p>"#);
+    } else if carry_dot.is_some_and(|d| d.dot == "bad") {
+        let msg = carry_dot.map_or("memory carry missed", |d| {
+            if d.reading.contains("not opted in") { "carry not opted in" }
+            else if d.reading.contains("missed") { "memory carry missed" }
+            else { "memory carry broken" }
+        });
+        Some(("bad", msg.to_owned()))
+    } else if matches!(can.as_str(), "walled" | "refused") {
+        let until = can_end.map_or_else(String::new, |t| format!(" until {}", local_clock(t, zone)));
+        Some(("bad", format!("walled{until}")))
+    } else if let Some(UnansweredHooks::Recent(n)) = unanswered_hooks {
+        Some(("bad", unanswered_count_phrase(n)))
+    } else if hooks_cap.is_some_and(|d| d.dot == "bad") {
+        Some(("bad", runtime_hooks_phrase(&hooks_cap.unwrap().reading)))
+    } else if hooks_dot.is_some_and(|d| d.dot == "bad") {
+        Some(("bad", static_hooks_phrase(&hooks_dot.unwrap().reading).to_owned()))
+    } else if code_cls == "bad" {
+        Some(("bad", "code mode off".to_owned()))
+    } else if beacon_cap.is_some_and(|d| d.dot == "bad") {
+        Some(("bad", "beacon deaf".to_owned()))
+    } else if health_cap.is_some_and(|d| d.dot == "bad") {
+        Some(("bad", "sensor firing".to_owned()))
+    } else if is_proven_down(&state) {
+        Some(("bad", clip(&reason, 48)))
+    } else if carry_dot.is_some_and(|d| d.dot == "warn") {
+        Some(("warn", "carry degraded".to_owned()))
+    } else if can == "resting" || held {
+        Some(("warn", "held".to_owned()))
+    } else if harness_dot.is_some_and(|d| d.dot == "bad") {
+        Some(("warn", "harness behind".to_owned()))
+    } else if let Some(UnansweredHooks::Older { count, age_s }) = unanswered_hooks {
+        Some(("muted", format!("{} ({} ago)", unanswered_count_phrase(count), ago_words(age_s))))
     } else {
-        out.push_str(r#"<div class="scroll"><table class="cols"><tr><th class="seat">Seat, harness, model, project</th>"#);
-        for &(_, lab) in CAPABILITIES { let _ = write!(out, "<th>{}</th>", esc(lab)); }
-        out.push_str("<th>Last turn</th><th>Autofold</th><th>Can work now</th><th>Code mode</th><th>Live children</th></tr>");
-        for r in &shown {
-            let down = owes_no_reading(&r.state);
-            let said = format!("{}: {}", r.state, clip(&r.reason, 180));
-            let sub1 = join_ne(&[&r.role, &r.state, if !r.provider.is_empty() { &r.provider } else { &r.family }]);
-            let sub2 = join_ne(&[&r.harness, &r.model, &r.project, if r.baseload { "baseload" } else { &r.provider }, &r.cred_home]);
-            let _ = write!(out, r#"<tr><td class="seat" title="{}">{}<b>{}</b><p class="sub">{}</p><p class="sub">{}</p></td>"#, esc(&r.seat), face_span(&r.face), esc(&r.seat), esc(&sub1), esc(&sub2));
-            for &(lab, dot, ref rd, age) in &r.dots {
-                let title = format!("{lab}: {rd}{}", age.map_or_else(String::new, |a| format!(" ({})", ago_words(a))));
-                let _ = write!(out, r#"<td class="dot {dot}" title="{}"><span aria-label="{}">{}</span></td>"#, esc(&title), esc(lab), dot_glyph(dot));
-            }
-            let last_cls = if r.last_stale && !down { "warn" } else { "" };
-            let last_tip = if !r.last_why.is_empty() { &r.last_why } else if down && r.last_age.is_none() { &said } else { "the newest beat marker or roster stamp" };
-            let stale_tag = if r.last_stale && r.last_age.is_some() { " (stale)" } else { "" };
-            let fold_age = r.fold_age.map_or_else(String::new, |a| format!(" ({})", ago_words(a)));
-            let can_cls = match r.can.as_str() { "ok" => "", "walled" | "refused" => "bad", "unknown" => "unknown", _ => "warn" };
-            let can_end = r.can_end.map_or_else(String::new, |t| format!(" &middot; {}", esc(&utc_clock(t))));
-            let can_sub = if !r.can_text.is_empty() && r.can != "ok" { format!(" <small>{}</small>", esc(&r.can_text)) } else { String::new() };
-            let code_tip = if !r.code_why.is_empty() { &r.code_why } else if down { &said } else { "" };
-            let (kid_cls, kid_txt) = r.kids.map_or(("warn", "not read".into()), |n| ("", format!("{n} live")));
-            let kid_tip = if r.kids_why.is_empty() { "live subagents in the proved live session" } else { &r.kids_why };
-            let _ = write!(
-                out,
-                r#"<td class="{last_cls}" title="{}">{}{stale_tag}</td><td class="{}" title="{}">{}{fold_age}</td><td class="{can_cls}">{}{can_end}{can_sub}</td><td class="{}" title="{}">{}</td><td class="{kid_cls}" title="{}">{kid_txt}</td></tr>"#,
-                esc(last_tip), esc(&r.last_str), r.fold_dot, esc(&r.fold_text), esc(&r.fold),
-                esc(&r.can), r.code_cls, esc(code_tip), esc(&r.code_word), esc(kid_tip),
-            );
-        }
-        out.push_str("</table></div>");
+        None
+    };
+
+    let worst_eleven = eleven.iter().map(|d| dot_order(d.dot)).min().unwrap_or(3);
+    let worst_caps = caps.iter().map(|d| dot_order(d.dot)).min().unwrap_or(3);
+    let worst_prob = match problem { Some(("bad", _)) => 0, Some(("warn", _)) => 1, _ => 3 };
+    let worst = worst_eleven.min(worst_caps).min(worst_prob);
+
+    AgentRow {
+        raw: r,
+        face: seat_face(data, r, &seat),
+        seat,
+        state,
+        reason,
+        role: pick(r, &["role"]),
+        provider,
+        family,
+        model,
+        program,
+        window,
+        project,
+        cred_home,
+        folder,
+        baseload: r.get("baseload").and_then(Value::as_bool).unwrap_or(false),
+        held,
+        eleven,
+        caps,
+        last_str,
+        last_stale,
+        last_why,
+        can,
+        can_text,
+        can_end,
+        code_cls,
+        code_word,
+        code_why,
+        running: r.get("running").and_then(as_u64),
+        cap: r.get("cap").and_then(as_u64),
+        kids: r.get("children").or_else(|| r.get("live_children")).and_then(as_u64),
+        agents_why,
+        ordinary,
+        swarms,
+        spark,
+        problem,
+        worst,
     }
-    if !show_all && one.is_empty() && shown.len() < all_rows.len() {
-        let _ = write!(out, r#"<p class="sub">showing {} of {} seats, worst first; <a href="?all=1">every seat including retired</a>.</p>"#, shown.len(), all_rows.len());
-    }
-    let _ = write!(
-        out,
-        r#"<p class="notice">Grey is a sensor this page could not read, never a guessed green: hover any dot for its sensor, its reading and its age. A last turn older than {} reads stale. <b>Autofold</b> is the sweep's last decision, and a refusal stands red with its reason until it clears. <b>Code mode</b> red means a resume pinned the ordinary tools. A seat with no live child is not red: spare capacity is not a fault. <b>MCPs</b> counts declared servers, never loaded ones. {}</p>"#,
-        ago_words(STALE_TURN_S),
-        same_cli(&["fleet seat list --json; fleet beacons --json; fleet q seat-health; fleet seat fold status SEAT"]),
-    );
 }
 
-// -- /team ----------------------------------------------------------------------------------
-
-struct TeamAgent { label: String, kind: String, age_s: u64, workflow: String }
-struct TeamSeat<'a> {
-    raw: &'a Value, seat: String, state: String, role: String, family: String, project: String, face: String,
-    running: Option<u64>, cap: Option<u64>, agents_why: Option<String>,
-    ordinary: Vec<TeamAgent>, swarms: BTreeMap<String, Vec<TeamAgent>>, live_fallback: Option<String>,
-}
-
-fn parse_agent(v: &Value) -> TeamAgent {
-    let task = pick(v, &["task", "title", "id"]);
-    let kind = pick(v, &["kind"]);
-    TeamAgent {
-        label: if task.is_empty() { "agent".into() } else { task },
-        kind: if kind.is_empty() { "agent".into() } else { kind },
-        age_s: v.get("age_s").and_then(as_u64).unwrap_or(0),
-        workflow: pick(v, &["workflow"]),
-    }
+fn seats_href(group: &str, state: &str, project: &str, q: &str, all: bool) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    if !group.is_empty() && group != "none" { parts.push(format!("group={}", qenc(group))); }
+    if !state.is_empty() { parts.push(format!("state={}", qenc(state))); }
+    if !project.is_empty() { parts.push(format!("project={}", qenc(project))); }
+    if !q.is_empty() { parts.push(format!("q={}", qenc(q))); }
+    if all { parts.push("all=1".to_owned()); }
+    if parts.is_empty() { "/seats".to_owned() } else { format!("?{}", parts.join("&")) }
 }
 
 fn process_li(node: &Value, out: &mut String, depth: usize) {
     if depth > 16 { return; }
     let (cli, pid, sess) = (pick(node, &["cli"]), pick(node, &["pid"]), pick(node, &["session"]));
     let hl = if node.get("headless").and_then(Value::as_bool).unwrap_or(false) { " (headless helper)" } else { "" };
-    out.push_str(&format!(
+    let _ = write!(
+        out,
         "<li>{} pid {} <small>{}{hl}</small>",
-        esc(if cli.is_empty() { "agent" } else { &cli }), esc(&pid), esc(if sess.is_empty() { "session UNKNOWN" } else { &sess }),
-    ));
+        esc(if cli.is_empty() { "agent" } else { &cli }),
+        esc(&pid),
+        esc(if sess.is_empty() { "session not read" } else { &sess }),
+    );
     if let Some(kids) = node.get("children").and_then(Value::as_array).filter(|k| !k.is_empty()) {
         out.push_str("<ul>");
         for k in kids { process_li(k, out, depth + 1); }
@@ -290,190 +581,709 @@ fn process_li(node: &Value, out: &mut String, depth: usize) {
     out.push_str("</li>");
 }
 
-fn draw_team(data: &PageData, query: &Map<String, Value>, age_s: u64, out: &mut String) {
-    let show_all = qstr(query, "all") == "1";
-    let mut left_out = 0usize;
-    let mut seats = Vec::new();
-    for r in rows_of(data, "records") {
-        let state = pick(r, &["state", "status"]);
-        if state.eq_ignore_ascii_case("retired") { continue; }
-        if !show_all && is_left_out(&state) { left_out += 1; continue; }
-        let seat = pick(r, &["seat"]);
-        let proj = pick(r, &["project"]);
-        let mut agents_why = { let w = pick(r, &["agents_why"]); (!w.is_empty()).then_some(w) };
-        let (mut ordinary, mut swarms): (Vec<TeamAgent>, BTreeMap<String, Vec<TeamAgent>>) = (Vec::new(), BTreeMap::new());
-        let (has_a, has_s) = (r.get("agents").and_then(Value::as_array).is_some(), r.get("swarms").and_then(Value::as_array).is_some());
-        if let Some(arr) = r.get("agents").and_then(Value::as_array) {
-            for a in arr {
-                let p = parse_agent(a);
-                if p.workflow.is_empty() { ordinary.push(p); } else { swarms.entry(p.workflow.clone()).or_default().push(p); }
-            }
+fn draw_agents(
+    data: &PageData,
+    door: Option<&str>,
+    can_dm: bool,
+    query: &Map<String, Value>,
+    zone: &fleetd_infra::time::Zone,
+    age_s: u64,
+    out: &mut String,
+) {
+    let now_s = now_unix_s();
+    let all_rows: Vec<AgentRow<'_>> = rows_of(data, "records").iter().map(|r| parse_agent_row(data, r, now_s, zone)).collect();
+
+    let mut state_counts: BTreeMap<String, usize> = BTreeMap::new();
+    let mut project_counts: BTreeMap<String, usize> = BTreeMap::new();
+    let mut left_out: Vec<&AgentRow<'_>> = Vec::new();
+    let mut living_total = 0usize;
+    for r in &all_rows {
+        let st_key = if r.state.is_empty() { "Unknown".into() } else { r.state.clone() };
+        *state_counts.entry(st_key).or_insert(0) += 1;
+        if is_left_out(&r.state) {
+            left_out.push(r);
+        } else {
+            living_total += 1;
+            let pk = if r.project.is_empty() { NO_PROJECT.into() } else { r.project.clone() };
+            *project_counts.entry(pk).or_insert(0) += 1;
         }
-        if let Some(arr) = r.get("swarms").and_then(Value::as_array) {
-            for s in arr {
-                let sid = pick(s, &["id"]);
-                if sid.is_empty() { continue; }
-                let e = swarms.entry(sid).or_default();
-                if let Some(sa) = s.get("agents").and_then(Value::as_array) { e.extend(sa.iter().map(parse_agent)); }
-            }
-        }
-        let live_fallback = if agents_why.is_none() && !has_a && !has_s {
-            let sc = pick(r, &["live_agents", "live_children"]);
-            if sc.is_empty() { agents_why = Some("UNKNOWN: live child census not read".into()); None } else { Some(sc) }
-        } else { None };
-        seats.push(TeamSeat {
-            raw: r, face: seat_face(data, r, &seat), seat, state, role: pick(r, &["role"]), family: pick(r, &["family"]),
-            project: if proj.is_empty() { NO_PROJECT.into() } else { proj },
-            running: r.get("running").and_then(as_u64), cap: r.get("cap").and_then(as_u64),
-            agents_why, ordinary, swarms, live_fallback,
-        });
     }
-    let up = seats.iter().filter(|s| is_seat_up(&s.state)).count();
-    let ord_n: usize = seats.iter().map(|s| s.ordinary.len()).sum();
-    let sw_n: usize = seats.iter().map(|s| s.swarms.len()).sum();
-    let sw_ag_n: usize = seats.iter().flat_map(|s| s.swarms.values()).map(Vec::len).sum();
-    let unread = seats.iter().filter(|s| s.agents_why.is_some()).count();
 
-    let mut groups: BTreeMap<String, Vec<&TeamSeat<'_>>> = BTreeMap::new();
-    for s in &seats { groups.entry(s.project.clone()).or_default().push(s); }
-    let mut order: Vec<String> = groups.keys().cloned().collect();
-    order.sort_by(|a, b| (a == NO_PROJECT).cmp(&(b == NO_PROJECT)).then_with(|| a.cmp(b)));
-
-    let sub = if left_out > 0 {
-        format!(r#"every project's live subagents and workflow swarms; {left_out} archived or gone left out (<a href="?all=1">show all</a>); each seat's dots are on the <a href="/roster">Agent roster</a>"#)
-    } else {
-        r#"every project's live subagents and workflow swarms; each seat's dots are on the <a href="/roster">Agent roster</a>"#.into()
+    let one = qstr(query, "seat");
+    let state_filter = qstr(query, "state");
+    let proj_filter = qstr(query, "project");
+    let search_q = qstr(query, "q");
+    let search_low = search_q.to_ascii_lowercase();
+    let show_all = qstr(query, "all") == "1";
+    let group_by = match qstr(query, "group").to_ascii_lowercase().as_str() {
+        "project" => "project",
+        "state" => "state",
+        "family" => "family",
+        _ => "none",
     };
-    out.push_str(&h1_with_age("Team", &sub, age_s));
-    let sub_agents = format!(
-        "{}{}",
-        if unread == 0 { "live now".into() } else { format!("live floor; {unread} seats not read") },
-        if sw_ag_n > 0 { format!(", {sw_ag_n} more in swarms") } else { String::new() },
+
+    let mut shown: Vec<&AgentRow<'_>> = all_rows.iter().filter(|r| {
+        if !one.is_empty() {
+            return r.seat == one;
+        }
+        if !state_filter.is_empty() {
+            if !r.state.eq_ignore_ascii_case(&state_filter) { return false; }
+        } else if !show_all && is_left_out(&r.state) {
+            return false;
+        }
+        if !proj_filter.is_empty() {
+            let pk = if r.project.is_empty() { NO_PROJECT } else { &r.project };
+            if !pk.eq_ignore_ascii_case(&proj_filter) { return false; }
+        }
+        if !search_low.is_empty() {
+            let hay = format!("{} {} {} {} {} {}", r.seat, r.project, r.family, r.model, r.program, r.state).to_ascii_lowercase();
+            if !hay.contains(&search_low) { return false; }
+        }
+        true
+    }).collect();
+
+    // Sort worst first: active actionable faults first (red Memory carry, then other active red problems, then active
+    // core faults), followed by active healthy agents, then calm sleeping/parked/paused agents.
+    let active_carry_bad = |r: &AgentRow<'_>| !is_inactive(&r.state) && r.eleven.iter().any(|d| d.key == "carry" && d.dot == "bad");
+    let prob_rank = |r: &AgentRow<'_>| match r.problem { Some(("bad", _)) => 0u8, Some(("warn", _)) => 1, _ => 2 };
+    let bad_count = |r: &AgentRow<'_>| r.eleven.iter().filter(|d| d.dot == "bad").count() + r.caps.iter().filter(|d| d.dot == "bad").count();
+    let unk_count = |r: &AgentRow<'_>| r.eleven.iter().filter(|d| d.dot == "unknown").count() + r.caps.iter().filter(|d| d.dot == "unknown").count();
+    shown.sort_by(|a, b| {
+        (!active_carry_bad(a)).cmp(&(!active_carry_bad(b)))
+            .then_with(|| (!needs_attention(a)).cmp(&(!needs_attention(b))))
+            .then_with(|| is_inactive(&a.state).cmp(&is_inactive(&b.state)))
+            .then_with(|| prob_rank(a).cmp(&prob_rank(b)))
+            .then_with(|| a.worst.cmp(&b.worst))
+            .then_with(|| bad_count(b).cmp(&bad_count(a)))
+            .then_with(|| unk_count(b).cmp(&unk_count(a)))
+            .then_with(|| seat_order(&a.state).cmp(&seat_order(&b.state)))
+            .then_with(|| a.seat.cmp(&b.seat))
+    });
+
+    // Summary counts + "not read" once-only count & reasons.
+    // `need_attention` counts only actionable faults; `healthy = shown - need_attention`;
+    // `with_unread` is orthogonal so an optional unread sensor never erases healthy agents.
+    let (mut need_attention, mut with_unread) = (0usize, 0usize);
+    let mut unread_by_dot: BTreeMap<&'static str, (usize, String)> = BTreeMap::new();
+    let mut helpers_unread = 0usize;
+    for r in &shown {
+        let mut has_unk = false;
+        for d in &r.eleven {
+            if d.dot == "unknown" {
+                let is_na_carry = d.key == "carry" && d.reading.contains("has no memory carry mechanism");
+                if !is_na_carry {
+                    has_unk = true;
+                }
+                let e = unread_by_dot.entry(d.label).or_insert_with(|| (0, d.reading.clone()));
+                e.0 += 1;
+            }
+        }
+        if r.agents_why.is_some() { helpers_unread += 1; }
+        if needs_attention(r) { need_attention += 1; }
+        if has_unk { with_unread += 1; }
+    }
+    let healthy = shown.len().saturating_sub(need_attention);
+    let partial = need_attention;
+
+    // Auto-drop uniform identity columns when >= 2 rows are visible, stating each dropped value ONCE in the header!
+    type ColGetter = for<'r> fn(&'r AgentRow<'_>) -> &'r str;
+    let col_defs: [(&str, &str, ColGetter); 4] = [
+        ("project", "Project", |r| r.project.as_str()),
+        ("program", "Harness", |r| r.program.as_str()),
+        ("family", "Family", |r| r.family.as_str()),
+        ("window", "Window", |r| r.window.as_str()),
+    ];
+    let mut active_cols: Vec<(&str, &str, ColGetter)> = Vec::new();
+    let mut uniform_notes: Vec<String> = Vec::new();
+    for &(col_key, col_label, getter) in &col_defs {
+        let col_label = if col_key == "program" && shown.iter().any(|r| r.raw["harness"] != r.program) {
+            "Program"
+        } else { col_label };
+        let mut distinct: BTreeSet<&str> = BTreeSet::new();
+        let mut any_empty = false;
+        for r in &shown {
+            let v = getter(r).trim();
+            if v.is_empty() { any_empty = true; } else { distinct.insert(v); }
+        }
+        if shown.len() >= 2 && distinct.len() == 1 && !any_empty {
+            let val = distinct.into_iter().next().unwrap_or("");
+            uniform_notes.push(format!("{col_key}: {val}"));
+        } else if !distinct.is_empty() {
+            active_cols.push((col_key, col_label, getter));
+        }
+    }
+
+    // Header
+    let sub = format!(
+        "{living_total} living agent{}, {} archived, gone or retired",
+        if living_total == 1 { "" } else { "s" },
+        left_out.len(),
     );
-    out.push_str(&format!(
-        r#"<div class="tiles">{}{}{}{}</div>"#,
-        tile("/roster", "Seats", &seats.len().to_string(), &format!("{up} up; each seat's dots, last turn and automatic fold are on the Agent roster"), ""),
-        tile("/capacity", "Subagents", &ord_n.to_string(), &sub_agents, if unread > 0 { "warn" } else { "" }),
-        tile("/team", "Swarms", &sw_n.to_string(), if unread == 0 { "workflow runs live" } else { "known workflow runs; incomplete census" }, ""),
-        tile("/projects", "Projects", &order.len().to_string(), "with a seat", ""),
-    ));
+    out.push_str(&h1_with_age("Agents", &sub, age_s));
+    if data.state == "unknown" && all_rows.is_empty() {
+        let why = data.sources.iter().find_map(|s| s.why.as_deref()).unwrap_or("backing store not found");
+        let _ = write!(out, r#"<p class="notice warn">{} {}</p>"#, pill("warn", "UNKNOWN"), esc(why));
+    }
+
+    // Compact stats + once-only "not read" explanation + uniform banner.
+    let _ = write!(
+        out,
+        r#"<p class="stats"><b>{} shown</b> &middot; <b class="ok">{healthy} healthy</b> &middot; <b class="warn">{partial} need attention</b> &middot; <b>{with_unread} with unread sensors</b></p>"#,
+        shown.len(),
+    );
+    if !unread_by_dot.is_empty() || helpers_unread > 0 {
+        let mut bits: Vec<String> = unread_by_dot
+            .iter()
+            .map(|(lab, (n, why))| format!("{n} {lab} ({})", clip(why, 48)))
+            .collect();
+        if helpers_unread > 0 {
+            bits.push(format!("{helpers_unread} helpers (no bound child census)"));
+        }
+        let _ = write!(out, r#"<p class="sub ag-nr">Not read: {}.</p>"#, esc(&bits.join(" · ")));
+    }
+    if !uniform_notes.is_empty() {
+        let _ = write!(
+            out,
+            r#"<p class="ag-uniform">All {} shown — {}</p>"#,
+            shown.len(),
+            esc(&uniform_notes.join(" · ")),
+        );
+    }
     if let Some(why) = opt_str(&data.facts, "memos_why") {
         let _ = write!(out, r#"<p class="notice warn">Running and cap did not read: {}.</p>"#, esc(why));
     }
-    let filter = qstr(query, "project");
-    let _ = write!(out, r#"<div class="chips">{}"#, chip(filter.is_empty(), "?", "all"));
-    for p in &order {
-        let n = groups.get(p).map_or(0, Vec::len);
-        let _ = write!(out, "{}", chip(filter == *p, &format!("?project={}", qenc(p)), &format!("{p} {n}")));
-    }
-    out.push_str("</div>");
-    if order.is_empty() { out.push_str(r#"<p class="sub">No team seats active.</p>"#); }
 
-    let fmt_agent = |a: &TeamAgent| format!("<b>{}</b> <small>{}, {} ago</small>", esc(&a.label), esc(&a.kind), ago_words(a.age_s));
-    let mut flat: Vec<(&str, &TeamSeat<'_>)> = Vec::new();
-    for proj in &order {
-        if !filter.is_empty() && filter != *proj { continue; }
-        let mut gs = groups.get(proj).cloned().unwrap_or_default();
-        gs.sort_by(|a, b| {
-            let act = |s: &TeamSeat<'_>| !(s.ordinary.is_empty() && s.swarms.is_empty()) || is_seat_up(&s.state);
-            (!act(a)).cmp(&(!act(b))).then_with(|| a.seat.cmp(&b.seat))
-        });
-        for s in gs { flat.push((proj.as_str(), s)); }
-    }
-    let (page_rows, nav) = row_window(&flat, query, "page", "/team", TEAM_PAGE_SIZE);
-    out.push_str(&nav);
-    let mut idx = 0usize;
-    while idx < page_rows.len() {
-        let proj = page_rows[idx].0;
-        let start = idx;
-        while idx < page_rows.len() && page_rows[idx].0 == proj { idx += 1; }
-        let gs = &page_rows[start..idx];
-        let kids_n: usize = gs.iter().map(|(_, s)| s.ordinary.len() + s.swarms.values().map(Vec::len).sum::<usize>()).sum();
-        let head = if proj == NO_PROJECT { esc(proj) } else { format!(r#"<a href="/projects?q={}">{}</a>"#, qenc(proj), esc(proj)) };
-        let _ = write!(out, r#"<h2>{head} <small>{} seats, {kids_n} known live children</small></h2><div class="scroll"><table class="labelled cols"><tr><th>Seat</th><th>Live agents</th><th>Processes</th><th></th></tr>"#, gs.len());
-        for (_, s) in gs {
-            let run = match (s.running, s.cap) { (Some(r), Some(c)) => format!(" {r} of {c}"), (Some(r), None) => format!(" {r}"), _ => String::new() };
-            let has_procs = match s.raw.get("processes") {
-                Some(Value::Array(arr)) => !arr.is_empty(),
-                Some(Value::String(txt)) => !txt.is_empty(),
-                _ => false,
-            };
-            let detail = if let Some(w) = &s.agents_why {
-                format!(r#"<span class="sub">agents not read: {}</span>"#, esc(w))
-            } else if let Some(fb) = &s.live_fallback {
-                esc(fb)
-            } else {
-                let mut bits: Vec<String> = s.ordinary.iter().map(fmt_agent).collect();
-                for (sid, ags) in &s.swarms {
-                    let lis: String = ags.iter().map(|a| format!("<li>{}</li>", fmt_agent(a))).collect();
-                    bits.push(format!("<b>swarm {}</b> <small>{} agents</small><ul>{lis}</ul>", esc(sid), ags.len()));
-                }
-                if bits.is_empty() {
-                    if !has_procs && owes_no_reading(&s.state) {
-                        format!(r#"<span class="sub">{} (no live process)</span>"#, esc(&s.state.to_ascii_lowercase()))
-                    } else {
-                        r#"<span class="sub">no subagent running in the proved live session</span>"#.into()
-                    }
-                } else {
-                    bits.join("<br>")
-                }
-            };
-            let procs = match s.raw.get("processes") {
-                Some(Value::Array(arr)) if !arr.is_empty() => {
-                    let mut lis = String::new();
-                    for node in arr { process_li(node, &mut lis, 0); }
-                    format!("<details><summary>process tree</summary><ul>{lis}</ul></details>")
-                }
-                Some(Value::String(txt)) if !txt.is_empty() => format!("<details><summary>process tree</summary><ul><li>{}</li></ul></details>", esc(txt)),
-                _ => r#"<span class="sub">no proved process</span>"#.into(),
-            };
-            let _ = write!(
-                out,
-                r#"<tr><td class="seat" title="{}">{}<a href="/roster?seat={}">{}</a> {} <small>{}{}</small></td><td class="prose">{detail}</td><td class="prose">{procs}</td><td><a class="pill" href="/seats?state={}">its seat card</a></td></tr>"#,
-                esc(&s.seat), face_span(&s.face), qenc(&s.seat), esc(&s.seat),
-                pill(seat_tone(&s.state), if s.state.is_empty() { "?" } else { &s.state }),
-                esc(&join_ne(&[&s.role, &s.family])), esc(&run), qenc(&s.state),
-            );
-        }
-        out.push_str("</table></div>");
-    }
+    // Operational links (Readiness, Orca, Notary, Claims moved to /health — crisp links where each stood!).
+    let rd_verdict = data.facts.get("readiness").and_then(|v| v.get("verdict")).and_then(Value::as_str);
+    let rd_badge = rd_verdict.map_or_else(String::new, |v| {
+        let c = match v { "READY" => "ok", "NOT READY" => "bad", _ => "warn" };
+        format!(r#" <span class="pill {c}">{}</span>"#, esc(v))
+    });
+    let orca_badge = data.facts.get("orca").and_then(|o| o.get("color")).and_then(Value::as_str).map_or_else(String::new, |c| {
+        let (cls, w) = match c { "green" => ("ok", "current"), "red" => ("bad", "behind"), _ => ("warn", "check") };
+        format!(r#" <span class="pill {cls}">{w}</span>"#)
+    });
+    let notary_altered = has_notary_altered(data, &all_rows);
+    let notary_badge = if notary_altered { r#" <span class="pill bad">ALTERED</span>"# } else { "" };
+    let claims_n = count_claims(data, &all_rows);
+    let claims_lbl = if claims_n > 0 { format!("Claims ({claims_n})") } else { "Claims".into() };
     let _ = write!(
         out,
-        r#"<p class="sub">Running and cap are the seat's free-slots memo (<a href="/capacity">Capacity</a>); children use the canonical spawn census of the proved live session. UNKNOWN is not zero.</p>{}"#,
-        same_cli(&["fleet seat list --json", "fleet who --json", "fleet capacity board"]),
+        r#"<p class="ag-ops"><a href="/health#readiness">Readiness{rd_badge}</a> &middot; <a href="/health#orca">Orca{orca_badge}</a> &middot; <a href="/health#notary">Notary{notary_badge}</a> &middot; <a href="/health#claims">{claims_lbl}</a> &middot; <a href="/capacity">Capacity</a> &middot; <a href="/projects">Projects</a></p>"#,
     );
-}
 
-// -- /seats ---------------------------------------------------------------------------------
+    // Controls: group switch + state filter chips + project filter chips + GET search (zero JS!).
+    out.push_str(r#"<div class="ag-bar"><div class="chips">"#);
+    for (gk, gl) in [("none", "Worst first"), ("project", "By project"), ("state", "By state"), ("family", "By family")] {
+        out.push_str(&chip(group_by == gk, &seats_href(gk, &state_filter, &proj_filter, &search_q, show_all), gl));
+    }
+    out.push_str("</div>");
+    let _ = write!(
+        out,
+        r#"<form class="ag-find" method="get" action="/seats">{}{}{}{}<input name="q" value="{}" placeholder="Filter agents" aria-label="Filter agents"><button type="submit" class="pill">Find</button></form></div>"#,
+        if group_by != "none" { format!(r#"<input type="hidden" name="group" value="{}">"#, esc(group_by)) } else { String::new() },
+        if !state_filter.is_empty() { format!(r#"<input type="hidden" name="state" value="{}">"#, esc(&state_filter)) } else { String::new() },
+        if !proj_filter.is_empty() { format!(r#"<input type="hidden" name="project" value="{}">"#, esc(&proj_filter)) } else { String::new() },
+        if show_all { r#"<input type="hidden" name="all" value="1">"# } else { "" },
+        esc(&search_q),
+    );
 
-fn trait_strip(r: &Value) -> String {
-    let Some(traits) = r.get("traits").and_then(Value::as_object) else { return String::new() };
-    let mut out = String::from(r#"<p class="traits">"#);
-    for name in crate::seat_card::TRAITS {
-        let b = traits.get(name);
-        let color = b.and_then(|b| b.get("color")).and_then(Value::as_str).unwrap_or("");
-        let label = name.replace('_', " ");
-        if color == "green" {
-            let _ = write!(out, r#"<i data-trait="{name}" data-color="green">{}</i>"#, esc(&label));
+    // State chips with counts (?state=Asleep keeps working!)
+    out.push_str(r#"<div class="chips">"#);
+    out.push_str(&chip(state_filter.is_empty() && one.is_empty(), &seats_href(group_by, "", &proj_filter, &search_q, show_all), &format!("Living {living_total}")));
+    let mut state_order_keys: Vec<String> = SEAT_TONES.iter().filter(|&&(n, _)| state_counts.contains_key(n)).map(|&(n, _)| n.to_owned()).collect();
+    for k in state_counts.keys() { if !state_order_keys.contains(k) { state_order_keys.push(k.clone()); } }
+    for st_name in &state_order_keys {
+        let n = state_counts.get(st_name).copied().unwrap_or(0);
+        out.push_str(&chip(
+            state_filter.eq_ignore_ascii_case(st_name),
+            &seats_href(group_by, st_name, &proj_filter, &search_q, show_all),
+            &format!("{st_name} {n}"),
+        ));
+    }
+    if !left_out.is_empty() {
+        out.push_str(&chip(show_all, &seats_href(group_by, "", &proj_filter, &search_q, !show_all), if show_all { "Hide archived" } else { "Show all" }));
+    }
+    out.push_str("</div>");
+
+    // Project chips when > 1 project
+    if project_counts.len() > 1 || !proj_filter.is_empty() {
+        out.push_str(r#"<div class="chips">"#);
+        out.push_str(&chip(proj_filter.is_empty(), &seats_href(group_by, &state_filter, "", &search_q, show_all), "All projects"));
+        for (pk, n) in &project_counts {
+            out.push_str(&chip(
+                proj_filter.eq_ignore_ascii_case(pk),
+                &seats_href(group_by, &state_filter, pk, &search_q, show_all),
+                &format!("{pk} {n}"),
+            ));
+        }
+        out.push_str("</div>");
+    }
+
+    // Legend explaining marks + 11-dot order.
+    out.push_str(r#"<p class="tkey"><i class="d g">●</i> ok <i class="d y">◐</i> partial <i class="d r">●</i> broken <i class="d u">·</i> not read &middot; <small>11 dots: Hk hooks, Ru rules, Sk skills, Mp MCPs, Ca Memory carry, Pr project, Fc face, Nm name, Cr cred, Wt waiter, Hr harness. Click any line to open details.</small></p>"#);
+
+    if shown.is_empty() {
+        out.push_str(r#"<p class="sub">No matching agents.</p>"#);
+    } else {
+        // Paginate ONLY when > 60 rows match (e.g. ?all=1 with 130+ archived/gone seats); all <= 60 living agents fit on one page.
+        const ALL_PAGE_SIZE: usize = 40;
+        let total_shown = shown.len();
+        let page_rows: Vec<&AgentRow<'_>> = if total_shown > 60 {
+            let max_page = total_shown.saturating_sub(1) / ALL_PAGE_SIZE;
+            let page = qstr(query, "page").parse::<usize>().unwrap_or(0).min(max_page);
+            let start = page * ALL_PAGE_SIZE;
+            let end = ((page + 1) * ALL_PAGE_SIZE).min(total_shown);
+            let base = seats_href(group_by, &state_filter, &proj_filter, &search_q, show_all);
+            let joiner = if base.contains('?') { "&" } else { "?" };
+            let mut links = Vec::new();
+            if page > 0 { links.push(format!(r#"<a href="{base}{joiner}page={}">Previous</a>"#, page - 1)); }
+            if page < max_page { links.push(format!(r#"<a href="{base}{joiner}page={}">Next</a>"#, page + 1)); }
+            let _ = write!(out, r#"<p class="notice">Rows {}-{end} of {total_shown}. {}</p>"#, start + 1, links.join(" | "));
+            shown[start..end].to_vec()
         } else {
-            let detail = clip(b.and_then(|b| b.get("detail")).and_then(Value::as_str).unwrap_or("not read"), 80);
-            let _ = write!(out, r#"<i data-trait="{name}" data-color="{}" title="{}">{}</i>"#, esc(color), esc(&detail), esc(&label));
+            shown
+        };
+
+        // Compute grid classes for full desktop (`ag-c{ncol}`) and compact desktop (`ag-m{md_col}` when family/window hide).
+        let ncol = active_cols.len();
+        let md_col = active_cols.iter().filter(|&&(k, _, _)| !matches!(k, "family" | "window")).count();
+        let _ = write!(out, r#"<div class="ag-list ag-c{ncol} ag-m{md_col}"><div class="agh"><span>Agent</span><span>State &amp; now</span><span class="sp">24h</span><span>Helpers</span>"#);
+        for &(col_key, col_label, _) in &active_cols {
+            let hide = if matches!(col_key, "family" | "window") { r#" class="m""# } else { "" };
+            let _ = write!(out, r#"<span data-col="{col_key}"{hide}>{}</span>"#, esc(col_label));
+        }
+        out.push_str(r#"<span>Last</span><span class="ag-dots">"#);
+        for &(_, abbr, full) in ELEVEN_DOTS {
+            let _ = write!(out, r#"<i title="{}">{abbr}</i>"#, esc(full));
+        }
+        out.push_str("</span></div>");
+
+        // Group rows if requested, else flat worst-first list.
+        let shown_len_compact = page_rows.len() > 15 && one.is_empty();
+        let mut grouped: Vec<(Option<String>, Vec<&AgentRow<'_>>)> = Vec::new();
+        if group_by == "none" {
+            grouped.push((None, page_rows.clone()));
+        } else {
+            let mut map: BTreeMap<String, Vec<&AgentRow<'_>>> = BTreeMap::new();
+            for r in &page_rows {
+                let gk = match group_by {
+                    "project" => if r.project.is_empty() { NO_PROJECT.into() } else { r.project.clone() },
+                    "state" => if r.state.is_empty() { "Unknown".into() } else { r.state.clone() },
+                    "family" => if r.family.is_empty() { "unknown".into() } else { r.family.clone() },
+                    _ => String::new(),
+                };
+                map.entry(gk).or_default().push(*r);
+            }
+            for (k, v) in map { grouped.push((Some(k), v)); }
+        }
+
+        let ctx = AgentDrawCtx {
+            active_cols: &active_cols,
+            door,
+            can_dm,
+            compact_ok_dots: shown_len_compact,
+            zone,
+        };
+        for (gname, rows) in grouped {
+            if let Some(ref gn) = gname {
+                let kids_n: usize = rows.iter().map(|r| r.ordinary.len() + r.swarms.values().map(Vec::len).sum::<usize>()).sum();
+                let title_html = if group_by == "project" && gn != NO_PROJECT {
+                    format!(r#"<a href="/projects?q={}">{}</a>"#, qenc(gn), esc(gn))
+                } else {
+                    esc(gn)
+                };
+                let _ = write!(
+                    out,
+                    r#"<div class="ag-grp">{title_html} <small>{} agent{}{}</small></div>"#,
+                    rows.len(),
+                    if rows.len() == 1 { "" } else { "s" },
+                    if kids_n > 0 { format!(", {kids_n} helpers") } else { String::new() },
+                );
+            }
+            for r in rows {
+                let open_attr = if !one.is_empty() && r.seat == one { " open" } else { "" };
+                draw_agent_item(r, &ctx, open_attr, out);
+            }
+        }
+        out.push_str("</div>");
+        // Each repeated compact-row text, once for the whole list, with how many rows carry it.
+        let mut once: Vec<(&'static str, usize)> = Vec::new();
+        let count_in = |want: &dyn Fn(&DotReading) -> bool| page_rows.iter().filter(|r| r.eleven.iter().any(want)).count();
+        let stale_hooks = count_in(&|d| d.key == "hooks" && d.dot != "ok" && d.reading.contains("hook record past stale window"));
+        let agents_unread = page_rows.iter().filter(|r| r.agents_why.as_deref().is_some_and(is_grouped_agents_why)).count();
+        if agents_unread > 0 { once.push(("agents not read: UNKNOWN: no unique live seat process was proved", agents_unread)); }
+        if stale_hooks > 0 { once.push(("hooks answering: hook record past stale window (age on each row's hooks dot)", stale_hooks)); }
+        for (text, n) in once {
+            let _ = write!(out, r#"<p class="sub ag-grouped">{} <small>({n} row{})</small></p>"#, esc(text), if n == 1 { "" } else { "s" });
         }
     }
-    out.push_str("</p>");
-    out
+
+    // One collapsed fold for Gone, Archived, and Retired agents (unless already shown via ?all=1 / ?state= / ?seat=).
+    if !show_all && state_filter.is_empty() && one.is_empty() && !left_out.is_empty() {
+        let mut by_st: BTreeMap<&str, usize> = BTreeMap::new();
+        for r in &left_out { *by_st.entry(r.state.as_str()).or_insert(0) += 1; }
+        let parts: Vec<String> = by_st.iter().map(|(k, n)| format!("{n} {}", k.to_ascii_lowercase())).collect();
+        let _ = write!(
+            out,
+            r#"<details class="ag-folded"><summary>{} archived, gone or retired ({})</summary><p class="ag-fl">"#,
+            left_out.len(),
+            esc(&parts.join(", ")),
+        );
+        const FOLD_CAP: usize = 6;
+        for (i, r) in left_out.iter().take(FOLD_CAP).enumerate() {
+            if i > 0 { out.push_str(" · "); }
+            let _ = write!(out, r#"<a href="?seat={}">{}</a> <small>({})</small>"#, qenc(&r.seat), esc(&r.seat), esc(&r.state));
+        }
+        if left_out.len() > FOLD_CAP {
+            let _ = write!(out, r#" · … and {} more (<a href="?all=1">Show all</a>)"#, left_out.len() - FOLD_CAP);
+        }
+        out.push_str("</p></details>");
+    }
+
+    if door.is_none() {
+        out.push_str(r#"<p class="sub">This page only reads until you sign in.</p>"#);
+    }
+    out.push_str(&same_cli(&["fleet seat list --json", "fleet capacity board", "fleet ready", "fleet dm SEAT"]));
 }
 
-fn seat_tone(st: &str) -> &'static str {
-    if st.eq_ignore_ascii_case("up") { return "ok"; }
-    SEAT_TONES.iter().find_map(|&(k, t)| k.eq_ignore_ascii_case(st).then_some(t)).unwrap_or("warn")
+type ColGetter = for<'r> fn(&'r AgentRow<'_>) -> &'r str;
+type ColSpec = (&'static str, &'static str, ColGetter);
+
+struct AgentDrawCtx<'a> {
+    active_cols: &'a [ColSpec],
+    door: Option<&'a str>,
+    can_dm: bool,
+    compact_ok_dots: bool,
+    zone: &'a fleetd_infra::time::Zone,
 }
-fn seat_order(st: &str) -> usize { SEAT_TONES.iter().position(|&(k, _)| k.eq_ignore_ascii_case(st)).unwrap_or(SEAT_TONES.len()) }
-fn is_seat_up(st: &str) -> bool { st_in(st, &["working", "listening", "up"]) }
-fn is_down_intent(st: &str) -> bool { st_in(st, &["paused", "unattended", "asleep", "retired", "parked", "archived"]) }
-fn is_trouble(st: &str) -> bool { st_in(st, &["unknown", "gone", "cut off", "crashed"]) }
-fn is_proven_down(st: &str) -> bool { st_in(st, &["cut off", "crashed"]) }
-fn is_left_out(st: &str) -> bool { st_in(st, &["archived", "gone", "retired"]) }
+
+/// The repeated compact-row readings stated once for the whole list instead of on every row.
+fn is_grouped_row_text(d: &DotReading) -> bool {
+    (d.key == "hooks" && d.dot != "ok" && d.reading.contains("hook record past stale window"))
+        || (d.key == "carry" && d.dot == "unknown" && d.reading.contains("has no memory carry mechanism"))
+}
+fn is_grouped_agents_why(w: &str) -> bool { w == "UNKNOWN: no unique live seat process was proved" }
+
+fn draw_agent_item(r: &AgentRow<'_>, ctx: &AgentDrawCtx<'_>, open_attr: &str, out: &mut String) {
+    let AgentDrawCtx { active_cols, door, can_dm, compact_ok_dots, zone } = *ctx;
+    let _ = write!(out, r#"<details data-seat="{}"{open_attr}><summary>"#, esc(&r.seat));
+
+    // Col 1: Face + Name
+    let face_pfx = if r.face.is_empty() {
+        String::new()
+    } else if compact_ok_dots {
+        format!("{} ", esc(&r.face))
+    } else {
+        format!(r#"<span class="face">{}</span> "#, esc(&r.face))
+    };
+    let _ = write!(out, r#"<span class="n">{face_pfx}<b>{}</b></span>"#, esc(if r.seat.is_empty() { "?" } else { &r.seat }));
+
+    // Col 2: State & what it does now (state word is ALWAYS neutral; colour ONLY on the trouble phrase!)
+    let st_label = if r.state.is_empty() { "?" } else { &r.state };
+    if let Some((tone, ref msg)) = r.problem {
+        let _ = write!(out, r#"<span class="s">{} · <span class="{tone}">{}</span></span>"#, esc(st_label), esc(msg));
+    } else {
+        let mood_word = r.raw["mood"]["mood"]
+            .as_str()
+            .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("no reading") && r.raw["mood"]["stale"].as_bool() != Some(true));
+        let now_txt = mood_word.map(|w| format!(" · {w}")).unwrap_or_default();
+        let _ = write!(out, r#"<span class="s">{}{}</span>"#, esc(st_label), esc(&now_txt));
+    }
+
+    // Col 3: 24h activity strip
+    let _ = write!(out, r#"<span class="sp">{}</span>"#, esc(&r.spark));
+
+    // Col 4: Helpers ("1 of 4" or count or faint dot)
+    let helpers_txt = match (r.running, r.cap) {
+        (Some(run), Some(cap)) => format!("{run} of {cap}"),
+        (Some(run), None) => format!("{run}"),
+        _ => match r.kids {
+            Some(n) => format!("{n} live"),
+            None if !r.ordinary.is_empty() || !r.swarms.is_empty() => format!("{} live", r.ordinary.len() + r.swarms.values().map(Vec::len).sum::<usize>()),
+            None if r.agents_why.is_some() => "·".into(),
+            None => "0".into(),
+        },
+    };
+    let _ = write!(out, "<span>{}</span>", esc(&helpers_txt));
+
+    // Dynamic non-uniform identity cols
+    for &(col_key, _, getter) in active_cols {
+        let hide = if matches!(col_key, "family" | "window") { r#" class="m""# } else { "" };
+        let val = getter(r);
+        let _ = write!(out, "<span{hide}>{}</span>", esc(if val.is_empty() { "-" } else { val }));
+    }
+
+    // Last turn (with stale mark)
+    let last_cls = if r.last_stale { r#" class="warn""# } else { "" };
+    let stale_mark = if r.last_stale { " stale" } else { "" };
+    let _ = write!(out, "<span{last_cls}>{}{stale_mark}</span>", esc(&r.last_str));
+
+    // 11 aligned dots in fixed order (green is default color of .ag-dots i; only non-green carries a class)
+    out.push_str(r#"<span class="ag-dots">"#);
+    for d in &r.eleven {
+        let glyph = dot_glyph(d.dot);
+        let cls_attr = match d.dot { "ok" => "", "warn" => r#" class="y""#, "bad" => r#" class="r""#, _ => r#" class="u""# };
+        if !compact_ok_dots || (d.key == "hooks" && d.dot == "ok") || (d.key == "carry" && d.dot == "bad") {
+            let trait_k = if d.key == "cred" { "cred_home" } else { d.key };
+            let col_attr = match d.dot { "ok" => "green", "warn" => "yellow", "bad" => "red", _ => "unknown" };
+            let _ = write!(out, r#"<i{cls_attr} data-trait="{trait_k}" data-color="{col_attr}">{glyph}</i>"#);
+        } else {
+            let _ = write!(out, "<i{cls_attr}>{glyph}</i>");
+        }
+    }
+    out.push_str("</span></summary><div><p>");
+
+    // 1. Identity + role, provider, project link, baseload, cred_home, folder, reason, status, mood
+    if compact_ok_dots {
+        let mut parts: Vec<String> = Vec::new();
+        if !r.model.is_empty() { parts.push(esc(&r.model)); }
+        if !r.role.is_empty() { parts.push(esc(&r.role)); }
+        if r.baseload { parts.push("baseload".into()); }
+        if !r.folder.is_empty() { parts.push(esc(short_path(&r.folder))); }
+        if !r.reason.is_empty() { parts.push(esc(&clip(&r.reason, 64))); }
+        if r.held { parts.push("held".into()); }
+        out.push_str(&parts.join(" · "));
+    } else {
+        out.push_str("Family · Model · Program · Window:<br>");
+        let _ = write!(
+            out,
+            "{} · {} · {} · {}",
+            esc(if r.family.is_empty() { "-" } else { &r.family }),
+            esc(if r.model.is_empty() { "-" } else { &r.model }),
+            esc(if r.program.is_empty() { "-" } else { &r.program }),
+            esc(if r.window.is_empty() { "-" } else { &r.window }),
+        );
+        if let Some(harness) = r.raw["harness"].as_str().filter(|h| !h.is_empty() && *h != r.program) {
+            let _ = write!(out, " · Harness: {}", esc(harness));
+        }
+        if !r.role.is_empty() { let _ = write!(out, " · {}", esc(&r.role)); }
+        if !r.provider.is_empty() && r.provider != r.family { let _ = write!(out, " · {}", esc(&r.provider)); }
+        if !r.project.is_empty() {
+            let _ = write!(out, r#" · <a href="/projects?q={}">{}</a>"#, qenc(&r.project), esc(&r.project));
+        }
+        if r.baseload { out.push_str(" · baseload"); }
+        if !r.cred_home.is_empty() { let _ = write!(out, " · {}", esc(&r.cred_home)); }
+        if !r.folder.is_empty() && r.folder != r.cred_home { let _ = write!(out, " · {}", free_text(&r.folder)); }
+        if !r.reason.is_empty() { let _ = write!(out, " · {}", free_text(&clip(&r.reason, 120))); }
+        if r.held { out.push_str(" · held"); }
+    }
+    if r.code_word != "on" && r.code_word != "n/a" && (!compact_ok_dots || r.code_cls == "bad") {
+        let _ = write!(out, " · code {}", esc(&r.code_word));
+        if !r.code_why.is_empty() { let _ = write!(out, " ({})", esc(&clip(&r.code_why, 70))); }
+    }
+    if r.can != "ok" && r.can != "unknown" {
+        let _ = write!(out, " · {}", esc(&r.can));
+        if let Some(end) = r.can_end { let _ = write!(out, " until {}", local_time_html(end, zone)); }
+        if !r.can_text.is_empty() && !compact_ok_dots { let _ = write!(out, " ({})", esc(&clip(&r.can_text, 70))); }
+    } else if r.can == "unknown" && !r.can_text.is_empty() && !compact_ok_dots {
+        let _ = write!(out, " · {}", esc(&clip(&r.can_text, 50)));
+    }
+    if !r.last_why.is_empty() && !compact_ok_dots { let _ = write!(out, " · {}", esc(&clip(&r.last_why, 50))); }
+    if let Some(m) = r.raw.get("mood").and_then(Value::as_object) {
+        let word = m.get("mood").and_then(Value::as_str).unwrap_or("");
+        let said = m.get("said").and_then(Value::as_str).unwrap_or("");
+        let face = m.get("face").and_then(Value::as_str).unwrap_or("");
+        let lvl = m.get("level").and_then(as_u64);
+        let age = m.get("age_s").and_then(as_u64);
+        let stale = m.get("stale").and_then(Value::as_bool) == Some(true);
+        let skip_empty_mood = compact_ok_dots && word.eq_ignore_ascii_case("no reading") && lvl.is_none();
+        if !skip_empty_mood && (!word.is_empty() || lvl.is_some()) {
+            out.push_str(" · ");
+            if !face.is_empty() && !stale { let _ = write!(out, "{} ", esc(face)); }
+            let _ = write!(out, "{}", esc(word));
+            if let Some(l) = lvl { let _ = write!(out, " {l}/5"); }
+            if let Some(a) = age { let _ = write!(out, " {} ago", ago_words(a)); }
+            if stale { out.push_str(" stale"); }
+            if !said.is_empty() && said != word && !compact_ok_dots { let _ = write!(out, ": {}", esc(&clip(said, 90))); }
+        }
+    }
+    out.push_str("</p><p>");
+
+    // 2. All 9 capabilities + Memory carry + any non-green extra traits.
+    // When > 15 agents are drawn on one overview, compact all-green and all-unread sensors into short lists
+    // (preserving full readings for Memory carry and every red/amber sensor, plus a ?seat=NAME link for the full card).
+    let mut first_dot = true;
+    let mut ok_n: usize = 0;
+    let mut unk_n: usize = 0;
+    let mut bad_shown: usize = 0;
+    let mut bad_extra: usize = 0;
+    let mut write_dot = |d: &DotReading, max_rd: usize| {
+        let age = d.age_s.map_or_else(String::new, |a| format!(" {}", ago_words(a)));
+        if compact_ok_dots && d.dot == "ok" && d.key != "carry" {
+            ok_n += 1;
+            return;
+        }
+        if compact_ok_dots && d.dot == "unknown" && d.key != "carry" {
+            unk_n += 1;
+            return;
+        }
+        // Repeated compact-row texts are said once beside the list, never on every row: the header's Not read line already
+        // names the carry N/A; the list's once-notes state the other two.
+        if compact_ok_dots && is_grouped_row_text(d) {
+            return;
+        }
+        if compact_ok_dots && d.key != "carry" && bad_shown >= 1 {
+            bad_extra += 1;
+            return;
+        }
+        if d.key != "carry" { bad_shown += 1; }
+        if !first_dot { out.push_str(" · "); }
+        first_dot = false;
+        let rd = clip(&d.reading, max_rd);
+        match d.dot {
+            "bad" => { let _ = write!(out, r#"<b class="r">{}: {}{age}</b>"#, esc(d.label), esc(&rd)); }
+            "warn" => { let _ = write!(out, r#"<b class="y">{}: {}{age}</b>"#, esc(d.label), esc(&rd)); }
+            "unknown" => { let _ = write!(out, "{}: {}{age}", esc(d.label), esc(if rd == "not read" { "—" } else { &rd })); }
+            _ => { let _ = write!(out, "{}: {}{age}", esc(d.label), esc(&rd)); }
+        }
+    };
+    let max_bad = if compact_ok_dots { 54 } else { 96 };
+    if let Some(carry) = r.eleven.iter().find(|d| d.key == "carry") {
+        write_dot(carry, if carry.dot == "ok" { 28 } else if compact_ok_dots { 64 } else { 80 });
+    }
+    for c in &r.caps {
+        let chosen = if c.dot == "unknown" {
+            r.eleven.iter().find(|d| d.key == c.key && d.dot != "unknown").unwrap_or(c)
+        } else {
+            c
+        };
+        let rd_cap = if chosen.dot == "ok" && !(chosen.key == "hooks" && chosen.reading.contains("unanswered")) { 22 } else { max_bad };
+        write_dot(chosen, rd_cap);
+    }
+    for d in &r.eleven {
+        if !matches!(d.key, "hooks" | "rules" | "skills" | "mcps" | "carry") && d.dot != "ok" {
+            write_dot(d, max_bad);
+        } else if matches!(d.key, "hooks" | "rules" | "skills" | "mcps") && d.dot != "ok" {
+            if let Some(c) = r.caps.iter().find(|c| c.key == d.key) {
+                if c.dot != "unknown" && c.reading != d.reading {
+                    write_dot(d, max_bad);
+                }
+            }
+        }
+    }
+    if bad_extra > 0 {
+        if !first_dot { out.push_str(" · "); }
+        first_dot = false;
+        let _ = write!(out, "+{bad_extra} more");
+    }
+    if ok_n > 0 {
+        if !first_dot { out.push_str(" · "); }
+        first_dot = false;
+        let _ = write!(out, "{ok_n} ok");
+    }
+    if unk_n > 0 {
+        if !first_dot { out.push_str(" · "); }
+        let _ = write!(out, "{unk_n} not read");
+    }
+    if compact_ok_dots && !can_dm && door.is_none() && !r.seat.is_empty() {
+        let _ = write!(out, r#" · <a href="?seat={}">card</a>"#, qenc(&r.seat));
+    }
+    out.push_str("</p>");
+
+    // 3. Helpers, swarms, agents_why (NEVER drawn as none!), and process tree.
+    let fmt_agent = |a: &TeamAgent| format!("<b>{}</b> <small>{}, {} ago</small>", esc(&a.label), esc(&a.kind), ago_words(a.age_s));
+    if let Some(w) = &r.agents_why {
+        if !(compact_ok_dots && is_grouped_agents_why(w)) {
+            let _ = write!(out, "<p>agents not read: {}</p>", esc(w));
+        }
+    } else if !r.ordinary.is_empty() || !r.swarms.is_empty() {
+        out.push_str("<p>");
+        let mut bits: Vec<String> = r.ordinary.iter().map(fmt_agent).collect();
+        for (sid, ags) in &r.swarms {
+            let items: Vec<String> = ags.iter().map(fmt_agent).collect();
+            bits.push(format!("<b>swarm {}</b> ({} agents: {})", esc(sid), ags.len(), items.join("; ")));
+        }
+        out.push_str(&bits.join(" · "));
+        out.push_str("</p>");
+    }
+    match r.raw.get("processes") {
+        Some(Value::Array(arr)) if !arr.is_empty() => {
+            if compact_ok_dots {
+                let p0 = pick(&arr[0], &["pid"]);
+                let c0 = pick(&arr[0], &["cli"]);
+                let extra = arr.len().saturating_sub(1);
+                let _ = write!(
+                    out,
+                    "<p>{} pid {}{}</p>",
+                    esc(if c0.is_empty() { "agent" } else { &c0 }),
+                    esc(&p0),
+                    if extra > 0 { format!(" (+{extra})") } else { String::new() },
+                );
+            } else {
+                let mut lis = String::new();
+                for node in arr { process_li(node, &mut lis, 0); }
+                let _ = write!(out, r#"<div class="ag-proc"><ul>{lis}</ul></div>"#);
+            }
+        }
+        Some(Value::String(txt)) if !txt.is_empty() => {
+            let _ = write!(out, r#"<div class="ag-proc"><ul><li>{}</li></ul></div>"#, esc(txt));
+        }
+        _ => {}
+    }
+
+    // 4. Owner actions (ONLY for a reader who may act! Never widen console.write_routes!) + card link
+    if !r.seat.is_empty() && (can_dm || door.is_some()) {
+        let show_hold = door.is_some() && (r.held || !compact_ok_dots);
+        out.push_str(r#"<p class="ag-act">"#);
+        if compact_ok_dots {
+            let _ = write!(out, r#"<a href="?seat={}">card</a>"#, qenc(&r.seat));
+        }
+        if can_dm {
+            let _ = write!(out, r#"<a href="/chat?room=dm-{}">Message</a>"#, qenc(&r.seat));
+        }
+        if let Some(d) = door {
+            if show_hold {
+                let (mark, word) = if r.held { ("&#9745;", "held") } else { ("&#9744;", "hold") };
+                let _ = write!(out, r#"<a href="{}">{mark} {word}</a>"#, esc(&format!("{d}?seat={}&held={}", qenc(&r.seat), i32::from(r.held))));
+            }
+            let _ = write!(out, r#"<a href="{}">{}</a>"#, esc(&format!("{d}?seat={}", qenc(&r.seat))), if compact_ok_dots { "door" } else { "open door" });
+        }
+        out.push_str("</p>");
+    }
+
+    out.push_str("</div></details>");
+}
+
+fn short_path(p: &str) -> &str {
+    if p.len() <= 28 { return p; }
+    let mut slashes = p.rmatch_indices('/');
+    let _ = slashes.next();
+    slashes.next().map_or(p, |(i, _)| &p[i..])
+}
+
+fn has_notary_altered(data: &PageData, all: &[AgentRow<'_>]) -> bool {
+    if let Some(lines) = data.facts.get("notary").and_then(|n| n.get("lines")).and_then(Value::as_array) {
+        if lines.iter().any(|it| it.get("rc").and_then(Value::as_i64) == Some(1)) { return true; }
+    }
+    all.iter().any(|r| r.raw.get("notary").and_then(|n| n.get("rc")).and_then(Value::as_i64) == Some(1))
+}
+
+fn count_claims(data: &PageData, all: &[AgentRow<'_>]) -> usize {
+    let top = rows_of(data, "claims").iter().filter(|c| !pick(c, &["resource", "what"]).is_empty()).count();
+    let per_seat: usize = all.iter().map(|r| {
+        r.raw.get("claims").and_then(Value::as_array).map_or(0, |a| {
+            a.iter().filter(|c| match c { Value::String(s) => !s.is_empty(), _ => !pick(c, &["resource", "what"]).is_empty() }).count()
+        })
+    }).sum();
+    top + per_seat
+}
+
+// -- /health operational sections (moved from /seats: Readiness, Orca, Notary, Claims) ------
+
+/// Render Readiness, Orca version, Notary (with ALTERED red), and Claims (with holder + time left)
+/// for `/health` from the `ops` map attached by `http.rs`.
+pub(crate) fn draw_health_ops(ops: &Map<String, Value>) -> String {
+    let data = PageData { state: "ok".into(), sources: Vec::new(), facts: ops.clone() };
+    let all: Vec<&Value> = rows_of(&data, "records").iter().collect();
+    let mut out = String::from(r#"<h2>Fleet readiness &amp; operations <small><a href="/seats">Agents</a></small></h2><div class="nodes">"#);
+    out.push_str(&render_readiness(&data, &all));
+    out.push_str(&render_orca(&data));
+    out.push_str(&render_notary(&data, &all));
+    out.push_str("</div>");
+    out.push_str(&render_claims(&data, &all));
+    out
+}
 
 fn render_readiness(data: &PageData, all: &[&Value]) -> String {
     let mut rows: Vec<(String, String, String)> = Vec::new();
@@ -520,13 +1330,13 @@ fn render_readiness(data: &PageData, all: &[&Value]) -> String {
         let pt = match st.as_str() { "GREEN" => "ok", "RED" => "bad", _ => "warn" };
         format!(r#"<p class="sub">{} <b>{}</b>: {}</p>"#, pill(pt, st), esc(sig), esc(&clip(said, 600)))
     }).collect();
-    format!(r#"<div class="node"><h3>Readiness {}</h3>{body}</div>"#, pill(vt, &verdict))
+    format!(r#"<div class="node" id="readiness"><h3>Readiness {}</h3>{body}</div>"#, pill(vt, &verdict))
 }
 
-/// The Orca line of the board's version sensor (crate::seat_walk::versions, fleetd_seats::versionlag::judge_orca): one pill for
-/// the worst part, then each GUI and daemon with the release it runs and what to do. Absent when no walk read the machine.
 fn render_orca(data: &PageData) -> String {
-    let Some(orca) = data.facts.get("orca").filter(|o| o.is_object()) else { return String::new() };
+    let Some(orca) = data.facts.get("orca").filter(|o| o.is_object()) else {
+        return String::new();
+    };
     let tone = |c: &str| match c { "green" => ("ok", "CURRENT"), "red" => ("bad", "BEHIND"), _ => ("warn", "CHECK") };
     let (cls, word) = tone(orca.get("color").and_then(Value::as_str).unwrap_or("yellow"));
     let mut body = format!(r#"<p class="sub">{}</p>"#, esc(&clip(orca.get("detail").and_then(Value::as_str).unwrap_or(""), 600)));
@@ -534,7 +1344,7 @@ fn render_orca(data: &PageData) -> String {
         let (pc, pw) = tone(p.get("color").and_then(Value::as_str).unwrap_or("yellow"));
         let _ = write!(body, r#"<p class="sub">{} {}</p>"#, pill(pc, pw), esc(&clip(p.get("detail").and_then(Value::as_str).unwrap_or(""), 600)));
     }
-    format!(r#"<div class="node" data-sensor="orca-version"><h3>Orca version {}</h3>{body}</div>"#, pill(cls, word))
+    format!(r#"<div class="node" id="orca" data-sensor="orca-version"><h3>Orca version {}</h3>{body}</div>"#, pill(cls, word))
 }
 
 fn render_notary(data: &PageData, shown: &[&Value]) -> String {
@@ -573,89 +1383,18 @@ fn render_notary(data: &PageData, shown: &[&Value]) -> String {
     } else {
         r#"<p class="sub">No seat shown here records its tool calls in a notary log (notary.enabled is off on its proxy).</p>"#.into()
     };
-    format!(r#"<div class="node"><h3>Notary</h3>{body}{}</div>"#, same_cli(&["fleet notary status SEAT", "fleet notary digest SEAT"]))
+    format!(r#"<div class="node" id="notary"><h3>Notary</h3>{body}{}</div>"#, same_cli(&["fleet notary status SEAT", "fleet notary digest SEAT"]))
 }
 
-fn draw_seats(data: &PageData, door: Option<&str>, query: &Map<String, Value>, age_s: u64, out: &mut String) {
-    let now_s = now_unix_s();
-    let all: Vec<&Value> = rows_of(data, "records").iter().collect();
-    let (mut counts, mut left_out) = (BTreeMap::<String, usize>::new(), 0usize);
-    for r in &all {
-        let st = pick(r, &["state", "status"]);
-        let k = if st.is_empty() { "?".into() } else { st };
-        if is_left_out(&k) { left_out += 1; }
-        *counts.entry(k).or_insert(0) += 1;
-    }
-    let seated = all.len().saturating_sub(left_out);
-    let (filter, show_all) = (qstr(query, "state"), qstr(query, "all") == "1");
-    let mut shown: Vec<&Value> = all.iter().copied().filter(|r| {
-        let st = pick(r, &["state", "status"]);
-        if !filter.is_empty() { st.eq_ignore_ascii_case(&filter) } else { show_all || !is_left_out(&st) }
-    }).collect();
-    shown.sort_by(|a, b| {
-        seat_order(&pick(a, &["state", "status"])).cmp(&seat_order(&pick(b, &["state", "status"])))
-            .then_with(|| pick(a, &["seat"]).cmp(&pick(b, &["seat"])))
-    });
-    let which = if !filter.is_empty() { format!(r#"showing {} only, <a href="/seats">all but archived, gone and retired</a>"#, esc(&filter)) }
-        else if show_all { r#"showing every seat, <a href="/seats">leave out archived, gone and retired</a>"#.into() }
-        else { r#"archived, gone and retired seats are left out; their tiles list them, <a href="?all=1">every seat</a>"#.into() };
-    out.push_str(&h1_with_age("Seats", &format!("{seated} seat{}, {left_out} archived, gone or retired listed in their tiles; {which}", if seated == 1 { "" } else { "s" }), age_s));
-    out.push_str(&format!(r#"<div class="nodes">{}{}{}</div>"#, render_readiness(data, &all), render_orca(data), render_notary(data, &shown)));
-
-    let mut tile_names: Vec<String> = SEAT_TONES.iter().filter(|&&(n, _)| counts.contains_key(n)).map(|&(n, _)| n.to_owned()).collect();
-    for k in counts.keys() { if !tile_names.contains(k) { tile_names.push(k.clone()); } }
-    out.push_str(r#"<div class="tiles">"#);
-    for name in &tile_names {
-        let n = counts.get(name).copied().unwrap_or(0);
-        let cls = match seat_tone(name) { "bad" | "warn" => "warn", _ => "" };
-        out.push_str(&tile(&format!("?state={}", qenc(name)), name, &n.to_string(), if n == 1 { "seat" } else { "seats" }, cls));
-    }
-    out.push_str("</div><h2>Each seat</h2>");
-    if let Some(d) = door {
-        out.push_str(&format!(r#"<p class="sub">Each seat's link opens <a href="{}">your door</a> on it: message it, give it kudos, rest it, end its rest, resume or relaunch it, or rename it. Rest and End rest stop and wake nothing; each needs your confirmation.</p>"#, esc(d)));
-    } else {
-        out.push_str(r#"<p class="notice warn">Your door is not running in this fleetd, so messaging a seat, kudos, rest, resume and rename are not offered here.</p>"#);
-    }
-    if shown.is_empty() {
-        out.push_str(r#"<p class="sub">No seat in this state.</p>"#);
-    } else {
-        let (page_shown, nav) = row_window(&shown, query, "page", "/seats", SEATS_PAGE_SIZE);
-        out.push_str(&nav);
-        out.push_str(r#"<div class="scroll"><table class="cols"><tr><th>Seat</th><th>State</th><th>Mood</th><th>Why</th><th>Where</th><th>Age</th><th></th></tr>"#);
-        for &r in page_shown {
-            let (seat, state) = (pick(r, &["seat"]), pick(r, &["state", "status"]));
-            let meta = join_ne(&[&pick(r, &["role"]), &pick(r, &["family"]), &pick(r, &["harness"])]);
-            let seat_age = r.get("age_s").and_then(as_u64)
-                .or_else(|| r.get("updated").and_then(epoch_secs).map(|t| age_since(now_s, t)))
-                .map(|a| format!("{} ago", ago_words(a)))
-                .unwrap_or_else(|| { let lt = pick(r, &["last_turn"]); if lt.is_empty() { "-".into() } else { lt } });
-            let held = pick(r, &["reason", "why"]).starts_with("RESTING (");
-            let act = door.filter(|_| !seat.is_empty()).map_or_else(String::new, |d| {
-                let (mark, word) = if held { ("&#9745;", "held") } else { ("&#9744;", "hold") };
-                format!(r#"<a class="pill" href="{}">{mark} {word}</a> <a class="pill" href="{}">open door</a>"#,
-                        esc(&format!("{d}?seat={}&held={}", qenc(&seat), i32::from(held))), esc(&format!("{d}?seat={}", qenc(&seat))))
-            });
-            let tone = seat_tone(&state);
-            let dot = dot_glyph(tone);
-            let _ = write!(
-                out,
-                r#"<tr><td class="seat" title="{}">{}<b>{}</b><p class="sub">{}</p>{}</td><td><span class="pill {tone}"><span aria-hidden="true">{dot}</span> {}</span></td>{}<td class="prose">{}</td><td class="prose">{}</td><td>{}</td><td>{act}</td></tr>"#,
-                esc(&seat), face_span(&seat_face(data, r, &seat)), free_text(if seat.is_empty() { "?" } else { &seat }), free_text(&meta), trait_strip(r),
-                esc(if state.is_empty() { "?" } else { &state }), mood_cell(r),
-                free_text(&clip(&pick(r, &["reason", "why"]), 160)), free_text(&pick(r, &["worktree", "project", "where"])), esc(&seat_age),
-            );
-        }
-        out.push_str("</table></div>");
-    }
-
-    out.push_str(r#"<h2>Claims <small>who holds which lane or resource now</small></h2>"#);
+fn render_claims(data: &PageData, all: &[&Value]) -> String {
+    let mut out = String::from(r#"<section id="claims"><h2>Claims <small>who holds which lane or resource now</small></h2>"#);
     let unread = matches!(data.facts.get("claims"), Some(Value::Null)) || opt_str(&data.facts, "claims_why").is_some();
     let mut claims: Vec<(String, String, u64)> = Vec::new();
     for c in rows_of(data, "claims") {
         let res = pick(c, &["resource", "what"]);
         if !res.is_empty() { claims.push((res, pick(c, &["holder", "seat"]), c.get("left_s").and_then(as_u64).unwrap_or(0))); }
     }
-    for r in &all {
+    for r in all {
         let holder = pick(r, &["seat"]);
         for c in r.get("claims").and_then(Value::as_array).into_iter().flatten() {
             let res = match c { Value::String(s) => s.clone(), _ => pick(c, &["resource", "what"]) };
@@ -668,13 +1407,14 @@ fn draw_seats(data: &PageData, door: Option<&str>, query: &Map<String, Value>, a
     } else if claims.is_empty() {
         out.push_str(r#"<p class="sub">No live claims.</p>"#);
     } else {
-        out.push_str(r#"<div class="scroll"><table class="cols"><tr><th>What</th><th>Held by</th><th>Left</th></tr>"#);
+        out.push_str(r#"<table class="cols"><tr><th>What</th><th>Held by</th><th>Left</th></tr>"#);
         for (res, holder, left_s) in &claims {
             let _ = write!(out, "<tr><td><code>{}</code></td><td>{}</td><td>{}</td></tr>", esc(res), esc(if holder.is_empty() { "?" } else { holder }), ago_words(*left_s));
         }
-        out.push_str("</table></div>");
+        out.push_str("</table>");
     }
-    out.push_str(&same_cli(&["fleet seat list", "fleet seat list --json", "fleet ready", "fleet chat claims", "fleet dm SEAT"]));
+    out.push_str("</section>");
+    out
 }
 
 // -- /trace ---------------------------------------------------------------------------------
@@ -862,24 +1602,6 @@ fn opt_str<'a>(m: &'a Map<String, Value>, k: &str) -> Option<&'a str> { m.get(k)
 fn st_in(st: &str, list: &[&str]) -> bool { let t = st.trim(); list.iter().any(|k| t.eq_ignore_ascii_case(k)) }
 fn pill(cls: &str, text: &str) -> String { format!(r#"<span class="pill {cls}">{}</span>"#, esc(text)) }
 fn chip(on: bool, href: &str, label: &str) -> String { format!(r#"<a class="pill{}" href="{}">{}</a>"#, if on { " ok" } else { "" }, esc(href), esc(label)) }
-/// The Seats page's Mood cell (gen3 mood rollup row, roster.rs `enrich_mood`): the seat's face, its word in the title; a
-/// stale reading or none is said in words, never drawn as a face (an old happy face is not a happy seat).
-fn mood_cell(r: &Value) -> String {
-    let m = &r["mood"];
-    if !m.is_object() { return r#"<td class="mood"><span class="sub">-</span></td>"#.into(); }
-    let (word, said) = (m["mood"].as_str().unwrap_or(""), m["said"].as_str().unwrap_or(""));
-    let ago = m["age_s"].as_u64().map(|a| format!(", {} ago", ago_words(a))).unwrap_or_default();
-    let title = if said.is_empty() || said == word { format!("{word}{ago}") } else { format!("{word}: {said}{ago}") };
-    if m["level"].is_null() {
-        r#"<td class="mood"><span class="sub" title="the seat has not checked in">no reading</span></td>"#.into()
-    } else if m["stale"].as_bool() == Some(true) {
-        format!(r#"<td class="mood"><span class="sub" title="{}">stale</span></td>"#, esc(&format!("{title}, past mood.fresh_s")))
-    } else {
-        format!(r#"<td class="mood"><span class="face" title="{}">{}</span></td>"#, esc(&title), esc(m["face"].as_str().unwrap_or("")))
-    }
-}
-
-fn face_span(f: &str) -> String { if f.is_empty() { String::new() } else { format!(r#"<span class="face">{}</span> "#, esc(f)) } }
 
 fn seat_face(data: &PageData, r: &Value, seat: &str) -> String {
     data.facts.get("faces").and_then(|f| f.get(seat)).and_then(Value::as_str)
@@ -888,23 +1610,20 @@ fn seat_face(data: &PageData, r: &Value, seat: &str) -> String {
 
 fn clip(s: &str, cap: usize) -> String {
     let Some((idx, _)) = s.char_indices().nth(cap) else { return s.to_owned() };
-    format!("{} ...", s[..idx].trim_end_matches(' '))
-}
-
-fn tile(href: &str, label: &str, value: &str, sub: &str, cls: &str) -> String {
-    format!(r#"<a class="tile {cls}" href="{}" data-home-key="{}"><span class="lab">{}</span><span class="big">{}</span><span class="sub">{}</span></a>"#, esc(href), esc(label), esc(label), esc(value), free_text(sub))
+    let head = &s[..idx];
+    let cut = head
+        .rfind(|c: char| c.is_whitespace() || matches!(c, ',' | ';'))
+        .filter(|&i| i >= idx / 2)
+        .unwrap_or(idx);
+    format!(
+        "{}…",
+        s[..cut].trim_end_matches(|c: char| c.is_whitespace() || matches!(c, ',' | ';' | ':' | '('))
+    )
 }
 
 fn same_cli(cmds: &[&str]) -> String {
     let bits = cmds.iter().map(|c| format!("<code>{}</code>", esc(c))).collect::<Vec<_>>().join(", ");
     format!(r#"<p class="same cli">Same facts from the CLI: {bits}</p>"#)
-}
-
-fn utc_clock(secs: i64) -> String {
-    UtcTimestamp::from_unix_parts(secs, 0).map_or_else(|| "unknown".into(), |ts| {
-        let s = ts.format_utc_seconds();
-        if s.len() >= 16 { format!("{} {}Z", &s[..10], &s[11..16]) } else { s }
-    })
 }
 
 fn rows_of<'a>(data: &'a PageData, key: &str) -> &'a [Value] {
@@ -935,7 +1654,6 @@ fn qopt(query: &Map<String, Value>, key: &str) -> Option<String> {
     let raw = query.get(key).and_then(Value::as_str)?.trim();
     (!raw.is_empty()).then(|| raw.chars().take(64).collect())
 }
-fn join_ne(parts: &[&str]) -> String { parts.iter().copied().filter(|s| !s.is_empty()).collect::<Vec<_>>().join(" ") }
 
 #[cfg(test)]
 mod tests {
@@ -944,7 +1662,7 @@ mod tests {
     use serde_json::{json, Map};
 
     #[test]
-    fn ago_words_matches_gen3_units() {
+    fn ago_words_matches_prior_units() {
         assert_eq!(ago_words(0), "0s");
         assert_eq!(ago_words(59), "59s");
         assert_eq!(ago_words(60), "1m");
@@ -960,9 +1678,6 @@ mod tests {
         assert_eq!(h1_with_age("Trace", "1h .. now", 0), "<h1>Trace <small>1h .. now; read 0s ago</small></h1>");
     }
 
-    /// The receipt (console-pass.json, a77c9e8430) found the /trace Time column mixing raw epoch floats
-    /// ("1797296719.001...") with ISO stamps: a numeric source value used to render verbatim because
-    /// `pick` stringifies a JSON number. Every row's Time cell must be ISO, the raw value kept in a title.
     #[test]
     fn trace_time_cell_renders_iso_not_a_raw_epoch_float() {
         let mk = |at_raw: &str, ts_us: Option<i64>| super::TraceRow {
@@ -970,8 +1685,7 @@ mod tests {
             seat: "s1".into(), track: String::new(), cat: String::new(),
             name: "e1".into(), dur: String::new(), detail: String::new(), ord: 0,
         };
-        // Raw epoch float source (1797296719.001 s = 2026-12-15T01:05:19.001Z): the cell must be ISO,
-        // the raw value kept in a title, never shown as the cell text.
+        // Raw epoch float source: the cell must be ISO, the raw value kept in a title, never shown as the cell text.
         let html = draw_trace_row_html(&mk("1797296719.001", Some(1_797_296_719_001_000)));
         assert!(html.contains("<code>2026-12-15T01:05:19Z</code>"), "epoch float not ISO: {html}");
         assert!(!html.contains("<code>1797296719.001"), "raw epoch leaked into the cell text: {html}");
@@ -996,9 +1710,8 @@ mod tests {
         assert_eq!(page_age_s(&PageData { state: "ok".into(), sources: Vec::new(), facts: Map::new() }), 0);
     }
 
-    /// Gate 8, 12-16, second walk: /seats has the same class of defect as /on-you. Each seat row's Where and Why
-    /// cells are free text (a worktree path, a project), and a narrow width split them between letters. They offer
-    /// breaks at their separators now; a short word is untouched.
+    /// Each seat row's Where and Why cells are free text (a worktree path, a project), and a narrow width split them
+    /// between letters. They offer breaks at their separators now; a short word is untouched.
     #[test]
     fn a_seat_rows_free_text_breaks_a_long_path_at_its_separators() {
         let long = "/srv/node-a/var/lib/project-p/builds/release-2026-12-16/crates/console/src/decisions.rs";
@@ -1009,6 +1722,6 @@ mod tests {
         assert!(html.contains("<wbr>."), "{html}");
         assert!(!html.contains("se<wbr>"), "a plain word is not split: {html}");
         let plain = seats(json!({"seat": "seat-x", "state": "Working", "worktree": "/srv/p", "reason": "resting"}));
-        assert!(plain.contains(">resting</td>") && plain.contains(">/srv/p</td>"), "{plain}");
+        assert!(plain.contains("resting") && plain.contains("/srv/p"), "{plain}");
     }
 }

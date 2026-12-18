@@ -1,6 +1,4 @@
 //! `fab mirror ensure|status|timer` + `fab src` bare-mirror owner and readers.
-//!
-//! Gen3 sources: `fabd/mirror.py` at `3d1013742d` and `client/cmd/fabc/mirror.go` at `d343085b`.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, OpenOptions};
@@ -42,8 +40,6 @@ pub struct MirrorConfig {
     pub systemd_user_dir: PathBuf,
 }
 
-/// gen3 `shutil.which("fab")`: the first executable `fab` on PATH, else the
-/// bare name (gen3's fallback is its own repo's bin/fab, which has no gen5 twin yet).
 fn which_fab() -> String {
     if let Ok(path) = std::env::var("PATH") {
         for dir in path.split(':') {
@@ -63,7 +59,6 @@ fn which_fab() -> String {
     "fab".into()
 }
 
-/// gen3 `timer_units` unit dir: `$XDG_CONFIG_HOME/systemd/user` or `~/.config/systemd/user`.
 fn default_systemd_user_dir() -> PathBuf {
     let base = std::env::var("XDG_CONFIG_HOME")
         .ok()
@@ -100,7 +95,10 @@ impl MirrorConfig {
     }
 
     pub(crate) fn from_env_or(fallback_state_dir: &Path) -> Result<Self, String> {
-        let fab_home = fleetd_infra::fabhome::fab_home();
+        Self::from_fab_home_or(fleetd_infra::fabhome::fab_home(), fallback_state_dir)
+    }
+
+    pub(crate) fn from_fab_home_or(fab_home: Option<PathBuf>, fallback_state_dir: &Path) -> Result<Self, String> {
         let state_dir = fab_home
             .as_ref()
             .map(|h| h.join("_global").join(".state"))
@@ -140,6 +138,13 @@ impl MirrorConfig {
         if let Some(v) = obj.get("fab.store.low_speed_time_s").and_then(Value::as_u64) { cfg.low_speed_time_s = v; }
         if let Some(v) = obj.get("fab.store.ref_max_age_days").and_then(Value::as_u64) { cfg.ref_max_age_days = v; }
         if let Some(v) = obj.get("fab.store.ship_grace_min").and_then(Value::as_u64) { cfg.ship_grace_min = v; }
+        if let Some(v) = obj.get("servicetier.slice").and_then(Value::as_str).filter(|s| !s.is_empty()) { cfg.service_slice = v.to_string(); }
+        if let Some(v) = obj.get("fabunits.cpu_quota_percent").and_then(Value::as_u64).filter(|&n| (10..=1600).contains(&n)) {
+            cfg.cpu_quota_percent = v;
+        }
+        if let Some(v) = obj.get("fabunits.memory_max_gb").and_then(Value::as_u64).filter(|&n| (1..=64).contains(&n)) {
+            cfg.memory_max_gb = v;
+        }
         Ok(cfg)
     }
 }
@@ -158,8 +163,6 @@ fn now_unix_f64() -> f64 {
 }
 
 fn shlex_quote(s: &str) -> String {
-    // gen3 shlex.quote leaves a word bare when every char is \w or @%+=:,./-;
-    // \w is unicode-aware, so is_alphanumeric (not the ascii variant) is the match.
     if !s.is_empty()
         && s.chars()
             .all(|c| c.is_alphanumeric() || c == '_' || "@%+=:,./-".contains(c))
@@ -169,7 +172,6 @@ fn shlex_quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', "'\"'\"'"))
 }
 
-/// `<repo name>-<10 hex of sha256(url)>`: matches `fabd/mirror.py:mirror_name` and Go `mirrorName`.
 pub fn mirror_name(url: &str) -> String {
     let trimmed = url.trim_end_matches('/');
     let tail = trimmed.strip_suffix(".git").unwrap_or(trimmed);
@@ -198,8 +200,6 @@ pub fn mirrors(cfg: &MirrorConfig) -> BTreeMap<String, PathBuf> {
     out
 }
 
-/// gen3 `fabd/sources.py` `GIT_ENV_DROP`: ambient repository selectors a caller's
-/// environment must never leak into a mirror read (git_env keeps everything else).
 const GIT_ENV_DROP: &[&str] = &[
     "GIT_DIR",
     "GIT_WORK_TREE",
@@ -364,7 +364,6 @@ pub fn resolve(cfg: &MirrorConfig, target: Option<&str>, cwd: Option<&Path>) -> 
             if let Some(t) = target {
                 let (_, bare_out, _) = git_cmd(&["rev-parse".into(), "--is-bare-repository".into()], None, Some(&dir), MIRROR_LOCAL_GIT_TIMEOUT)?;
                 if bare_out.trim() == "true" {
-                    // gen3 os.path.abspath: absolute, but no symlink resolution.
                     let abs = std::path::absolute(&dir).unwrap_or_else(|_| dir.clone());
                     let url = read_record(&abs)
                         .get("url")
@@ -510,8 +509,6 @@ pub fn refs_of(path: &Path) -> Result<BTreeMap<String, String>, String> {
 
 pub fn describe(name: &str, path: &Path, now: Option<f64>) -> Value {
     let rec = read_record(path);
-    // gen3 echoes the record's `refreshed` verbatim (an int stays an int) and
-    // only coerces for the age arithmetic.
     let at_raw = rec.get("refreshed").cloned();
     let at = rec.get("refreshed").and_then(Value::as_f64);
     let age_s = at.map(|t| (now.unwrap_or_else(now_unix_f64) - t) as i64);
@@ -593,8 +590,6 @@ pub fn status(cfg: &MirrorConfig, target: Option<&str>, probe: bool, as_json: bo
         doc["probe"] = probe_summary(cfg, &probe_rows(cfg));
     }
     if as_json {
-        // gen3 json.dumps(doc, indent=1, sort_keys=True): Map is a BTreeMap so
-        // keys already sort; only the one-space indent needs matching.
         let mut buf = Vec::new();
         let mut ser = serde_json::Serializer::with_formatter(
             &mut buf,
@@ -878,7 +873,6 @@ fn missing_refs(path: &Path, names: &[String]) -> Vec<String> {
         .collect()
 }
 
-/// gen3 `json.dumps(row, sort_keys=True)` via `fleetd_infra::pyjson::dumps_value`.
 fn dump_sorted_row(row: &Value) -> String {
     fleetd_infra::pyjson::dumps_value(row, None, true)
 }
@@ -985,12 +979,10 @@ fn take_flag(argv: &[String], flag: &str) -> Result<(Option<String>, Vec<String>
     Ok((Some(val.clone()), rest))
 }
 
-/// Gen3 798199d79319 (`client/cmd/fabc/mirror.go` `mirrorHolds`): true iff local already holds every ref of remote at remote's sha.
 pub fn mirror_holds(local: &BTreeMap<String, String>, remote: &BTreeMap<String, String>) -> bool {
     remote.iter().all(|(r, sha)| local.get(r).map(String::as_str) == Some(sha.as_str()))
 }
 
-/// Gen3 798199d79319 (`mirrorHeadIs`): true iff `<path>/HEAD` already names `ref: <head>`.
 pub fn mirror_head_is(path: &Path, head: &str) -> bool {
     match read_regular(&path.join("HEAD")) {
         Ok(raw) => std::str::from_utf8(&raw).is_ok_and(|s| s.trim() == format!("ref: {head}")),
@@ -1229,9 +1221,6 @@ fn refresh_core(path: &Path, url: &str, budget: &NetBudget, config_writes: usize
     Ok(RefreshOutcome { stats, refs: local.len(), origin: remote.len(), pruned: gone.len() })
 }
 
-/// Gen3 798199d79319 (`mirrorConfigure` + `refresh`): reads local config once, writes only
-/// differing keys, fetches only when `origin` advertises a head/tag the mirror lacks or holds at
-/// another sha, and sets `HEAD` only when it differs.
 pub fn refresh_mirror(path: &Path, url: &str) -> Result<RefreshStats, String> {
     let config_writes = configure_mirror(path, url, path, None)?;
     refresh_core(path, url, &NetBudget::default_refresh(), config_writes, None).map(|out| out.stats).map_err(|e| e.why)
@@ -1448,7 +1437,7 @@ mod hang_timeout_cure_teeth {
                     return Some(pid);
                 }
             }
-            thread::sleep(Duration::from_millis(10));
+            thread::park_timeout(Duration::from_millis(5));
         }
         None
     }
@@ -1465,7 +1454,7 @@ mod hang_timeout_cure_teeth {
             if Instant::now() >= deadline {
                 return false;
             }
-            thread::sleep(Duration::from_millis(10));
+            thread::park_timeout(Duration::from_millis(5));
         }
     }
 
@@ -1962,5 +1951,29 @@ mod mirror_completeness_cure_teeth {
             "overflowed for-each-ref must report refs=null (UNKNOWN), got: {over_desc}"
         );
         assert_eq!(over_desc["refs_status"], json!("UNKNOWN"), "overflowed describe must flag UNKNOWN: {over_desc}");
+    }
+
+    #[test]
+    fn fabunits_settings_drive_mirror_timer_units() {
+        let root = std::env::temp_dir().join(format!("fab-mirror-fabunits-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let fab_home = root.join("fab");
+        fs::create_dir_all(fab_home.join("_global")).unwrap();
+        fs::write(
+            fab_home.join("_global/settings.json"),
+            json!({
+                "fabunits.cpu_quota_percent": 350,
+                "fabunits.memory_max_gb": 4,
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let cfg = MirrorConfig::from_fab_home_or(Some(fab_home), &root.join("fallback")).expect("load MirrorConfig");
+        assert_eq!(cfg.cpu_quota_percent, 350);
+        assert_eq!(cfg.memory_max_gb, 4);
+        let (_, service, _, _) = timer_units(&cfg);
+        assert!(service.contains("CPUQuota=350%\n"), "service must carry overridden CPUQuota:\n{service}");
+        assert!(service.contains("MemoryMax=4G\n"), "service must carry overridden MemoryMax:\n{service}");
+        let _ = fs::remove_dir_all(&root);
     }
 }

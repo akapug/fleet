@@ -1,14 +1,3 @@
-//! Duty 4: `fleet land` and `fleet land --apply` served by the resident land service (gen3 land/lander.py `land`/`_land`).
-//!
-//! What a user sees is gen3's (DECISIONS 12-03 8:40am PT, GEN3 RUN IS THE SPEC): the lines, the exit codes and the land
-//! record (`<fab home>/<project>/.state/landfast/land_runs.jsonl`), with expected values from gen3's own run on fixture
-//! state (blackbox/04-gates-land-judge/contract). How it is built is not gen3's (DECISIONS 12-03 12:35pm PT): the land runs
-//! inside the resident as a function call, git is read through each repository's long-lived helpers (`super::git`), and
-//! one destination is driven by one station at a time (its `Line` of applied lands and its turn), whose gate is the one push that carries the
-//! repository's pre-push hook. gen3 ran that hook up to five times for one solo land (its proof cascade, the oracle's
-//! green scenario, fab job_e0eebb845ecc61f0953edd6d): here it runs once per push, and the cascade's lines are gone
-//! (ledger/divergences.jsonl land-gate-once).
-//!
 //! Not in this slice, each a pending duty 4 row and named in ledger/divergences.jsonl land-slice-1-guards: the red cap,
 //! freeze, fix door, cure claim, lease, held refs, scale-bar pins, cargo lock check, revert memory, receipts, effect
 //! cell, the fabd route, and the after-land report past the LANDED line. A batch's train of several lanes is lander/batch.rs.
@@ -70,103 +59,47 @@ pub const RC_OK: i32 = 0;
 pub const RC_REFUSED: i32 = 1;
 pub const RC_USAGE: i32 = 2;
 
-/// gen3 land/lander.py VERSION, GEN, LEDGER: the record's version, the generation that wrote it, and its file.
 const VERSION: i64 = 1;
 const GEN: i64 = 5;
 pub(crate) const LEDGER: &str = "land_runs.jsonl";
-/// gen3 land/lander.py TEST_RUNG_CALL: a pre-push hook that runs the push-tests rung names one of these.
-/// The rail pre-push (fleetd-gates commitguard hooks.rs `rail_pre_push`) runs the native rung as `"$native_fleetd" commit-guard push-tests`.
 const TEST_RUNG_CALLS: [&str; 4] = ["land/pushhook/cli.py", "fab_run_rung push-tests", r#"| "$fleetd" land-door push-hook push-tests)"#, r#""$native_fleetd" commit-guard push-tests"#];
-/// gen3 land/pushtrain.py ALREADY_LANDED: the reason a queued ticket leaves the line when its tip is already on trunk.
 const ALREADY_LANDED: &str = "already landed";
 
 /// One read of the override: the file's (modification time, length) when it was read, the next timed write's deadline
 /// (past it the read no longer stands, though the file is unchanged), and the settings it gave.
 type ReadSettings = (Option<(SystemTime, u64)>, Option<f64>, Settings);
 
-/// The settings the land reads (gen3 fleetd/fab-defaults.json keys and defaults; gen5's own keys are named here).
 #[derive(Clone, Debug)]
 pub struct Settings {
-    /// `land.fast.trunk_move_retries` (gen3, 2): pushes again after the trunk moved under the push.
     pub retries: u32,
-    /// `land.run.push_timeout_s` (gen3, 600): the push's own wall, its hook included, counted from the hook's first line
-    /// saying its gate job has a node; and the destination read's bound.
     pub push_timeout: Duration,
-    /// `land.run.push_queue_s` (gen3, 3600): how long a push may wait for that line before the land refuses, naming the
-    /// queue and never the tests; never tighter than `land.run.push_timeout_s`.
     pub push_queue: Duration,
-    /// `land.git_walk_max` (gen5, 200000): the most commits one ancestry question walks before it says UNKNOWN.
     pub walk_max: usize,
-    /// `land.range_merges_max` (gen5, gen3 land/pushhook/landmerge.py RANGE_MERGES_MAX, 64): the most merges one push's
-    /// first-parent range is walked one by one for in the push-land guard (`lander/check_guards.rs` `check_push_land`,
-    /// gen3 a5968d898259); a range past the bound is UNKNOWN, naming it, before any merge of it is walked.
     pub range_merges_max: usize,
-    /// `land.git_clock_skew_s` (gen5, 86400): how much older than its target a commit may be before an ancestry walk
-    /// stops following it (git's own date cut, for a history with no commit-graph).
     pub clock_skew: i64,
-    /// `land.git_read_timeout_s` (gen5, 120): the bound on one worktree read or merge (gen3 land/lander.py _git's 120 s).
     pub git_timeout: Duration,
-    /// gen3 land/reads.py SAID_CHARS (2000): the most characters of git's own words a refusal quotes.
     pub said_chars: usize,
-    /// gen3 land/lander.py HOOK_WAS_CLIP (300): the most characters of the hook's last line a push the lander ended names.
     pub hook_was_chars: usize,
-    /// `land.held_refs` (gen3, []): the refs whose history enters main only as one reviewed pull (land/pushhook/heldrefs.py).
     pub held_refs: Vec<String>,
-    /// `land.run.batch_proofs` (gen3, 4): the most gates one batch runs at once (the prefixes of a refused train).
     pub batch_proofs: usize,
-    /// `land.run.budget_width_hold_s` (gen5-only, no gen3 peer): the seconds a budget-halved train width stands and caps the
-    /// next driver's train (lander/width.rs; gen3's `apart` pairing carried no width, so this is gen5's own bound). Cleared
-    /// sooner by the next green train the width capped.
     pub budget_width_hold_s: u64,
-    /// `land.run.train_budget_width_floor` (gen3 d999f995edb7, default 1): the narrowest a land train's width halves to
-    /// after its rung outran its budget (refused:budget, no member judged); each such refusal caps the next train at
-    /// ceil(n/2) of its n lanes, never under this (lander/width.rs).
     pub train_budget_width_floor: u64,
-    /// `land.run.train_budget_regrow` (gen3 d999f995edb7, default 2): how a width halved by a refused:budget train grows
-    /// back — a train that LANDS at least as wide as the cap multiplies it by this; 0 lifts the cap at the first such
-    /// landing (THE WIDTH IS THE QUEUE again). A narrower landing proves nothing of the cap and leaves it.
     pub train_budget_regrow: u64,
-    /// `land.fast.conflict_delivery` (gen3, true): whether a land refused by a merge conflict is told to the lane's author
-    /// (lander/conflict.rs).
     pub conflict_delivery: bool,
-    /// `push.tests_accept_lane_receipts` (gen3, true): whether a land reads its lane's own green test runs; a NEW RED
-    /// refusal names the homework only when it did (lander/homework.rs).
     pub lane_receipts: bool,
-    /// `land.homework_items_named` (gen5, 5: gen3 pushtests.py ITEMS_NAMED): the unran reds a HOMEWORK line names.
     pub homework_items: usize,
-    /// `land.homework_command` (gen5, gen3 HOMEWORK's focused selection): the command a HOMEWORK line asks the lane to run.
     pub homework_command: String,
-    /// `land.homework_part_modules` (gen5, 500: gen3 HOMEWORK's "in parts of at most 500 modules", the round count under
-    /// fabd's `operation.max_argv_items` 512 one module job's argv may carry): the part size a HOMEWORK line names.
     pub homework_part_modules: usize,
-    /// `land.fabd_state_root` (gen5, empty: the front's FABD_STATE_ROOT, fabd's own binding): the fabd state root whose job
-    /// records the land reads its lane receipts and its gate's CPU from (the front's `LaneReceipts` door). Neither bound,
-    /// no record is read: a refusal says nothing of homework, and a landed row's `rung_cpu_s` stays UNKNOWN.
     pub fabd_root: Option<PathBuf>,
-    /// `land.fabd_record_max_bytes` (gen5, 268435456): the bytes of finished job specs that door reads, newest first
-    /// (every unfinished job besides), whatever the database file's size.
     pub fabd_record_max_bytes: u64,
-    /// `push.tests_lane_receipts_scan` (gen3, 200): the newest jobs of the project a receipt is looked for among.
     pub receipts_scan: usize,
-    /// `push.tests_reuse_max_age_s` (gen3, 3600): how old a green receipt may be and still stand reused (the same key
-    /// pushtests.rs reads into `RungSettings::reuse_age_s`; here, the producer-side receipts discovery's window).
     pub reuse_max_age_s: u64,
-    /// `land.receipts_runner` (gen5; gen3 pushtests.py `prefix`, `[python] + running` under its default runner): the runner
-    /// words a receipt's command starts with; every word after them is a module.
     pub receipts_runner: Vec<String>,
-    /// `land.custody.emit_main_debt` (gen3 ea9fad7de031, default false): emit `main_debt` on clean-merge untested reruns.
     pub emit_main_debt: bool,
-    /// `land.run.effect_cell` (gen3, default false): compare-and-set effect receipts per `(ref, lane, head)`.
     pub effect_cell: bool,
-    /// `land.run.effect_keep_days` (gen3, default 7): retention window in days for effect receipts.
     pub effect_keep_days: i64,
-    /// `land.run.effect_infra_retries` (gen3 b5cd29299dbf, default 2): retryable infra refusals per binding before DECLINED.
     pub effect_infra_retries: u32,
-    /// `land.queue_door` (gen5-only, "scripts/land"): the checkout-relative path of a repository's own land queue door. A
-    /// checkout that carries it is landed through that door (`<door> --queue HEAD`), never by this service: `fleet land`
-    /// and `fleet landproj` refuse it naming the door, before any land binding is asked (duty.rs). Empty: no checkout is.
     pub queue_door: String,
-    /// `land.own_driver_remotes` (gen3 4c673172342a): `<remote>=<driver>` rows for repositories that land through their own driver.
     pub own_driver_remotes: Vec<String>,
 }
 
@@ -207,9 +140,8 @@ impl Default for Settings {
     }
 }
 
-/// `land.own_driver_remotes`'s key and default (gen3 4c673172342a).
 pub const OWN_DRIVER_KEY: &str = "land.own_driver_remotes";
-const DEFAULT_OWN_DRIVER_REMOTE: &str = "https://github.com/akapug/fleet-gen5=scripts/land";
+const DEFAULT_OWN_DRIVER_REMOTE: &str = "https://github.com/akapug/fleet=scripts/land";
 
 fn sh_quote_simple(s: &str) -> String {
     if !s.is_empty() && s.bytes().all(|b| b.is_ascii_alphanumeric() || b"@%_+=:,./-".contains(&b)) {
@@ -219,8 +151,6 @@ fn sh_quote_simple(s: &str) -> String {
     }
 }
 
-/// `land.queue_door`'s key and default: gen5's own land path (scripts/land, its usage "run from your own clone of
-/// fleet-gen5"); no gen3 or gen2 checkout carries it.
 pub const QUEUE_DOOR_KEY: &str = "land.queue_door";
 pub const QUEUE_DOOR: &str = "scripts/land";
 
@@ -257,12 +187,6 @@ fn is_real_queue_door(top: &Path, door: &str) -> bool {
 }
 
 impl Settings {
-    /// gen3 land/pushhook/settings.py get, for each key: the fab home's host override (`<fab home>/_global/settings.json`,
-    /// `{key: value}`) when the key's law takes the value, else the default (the fold's own rule: a value the law refuses
-    /// reads as the default). A timed write (`fab settings set KEY VALUE --until TIME`, recorded under the override's
-    /// `_settings_until` sidecar) stands until its instant, then reads as the value it replaced, or the default when it
-    /// replaced none (gen3 fleetd/settings_until.py view; the kept client's fabsettings reads it the same way). An override
-    /// file that does not read is every default.
     pub fn read(fab_home: &Path) -> Settings {
         Settings::load(fab_home, now()).0
     }
@@ -374,16 +298,12 @@ impl Settings {
 /// The fab home's host override (`<fab home>/_global/settings.json`, `{key: value}`), the land's and the keeper's one read of
 /// it; a file that does not read is every default.
 pub(crate) fn override_doc(fab_home: &Path) -> Map<String, Value> {
-    // fail-open-allow: an override that does not read is every default (gen3 land/pushhook/settings.py get), the land's rule.
     std::fs::read(fab_home.join("_global").join("settings.json"))
         .ok()
         .and_then(|raw| fleetd_infra::json::decode(&raw).ok())
         .unwrap_or_default()
 }
 
-/// The override's value for `key` at `at` (seconds since the epoch): gen3 fleetd/settings_until.py view. A `_settings_until`
-/// record for the key whose `value` is the override's current value and whose `until` has passed reads as its `prior` when
-/// `prior_present`, else as no override; any other record (another value since, no finite positive `until`) is not a deadline.
 pub(crate) fn over<'a>(doc: &'a Map<String, Value>, key: &str, at: f64) -> Option<&'a Value> {
     fleetd_infra::settings_until::over(doc, key, at)
 }
@@ -393,11 +313,9 @@ pub struct Request<'a> {
     /// The caller's working directory (cli.run `cwd`), or --repo DIR resolved against it.
     pub where_: &'a Path,
     pub apply: bool,
-    /// The proved caller's seat name: the merge it writes names it (gen3 read FLEET_CHAT_NAME), else "fleet-land".
     pub seat: Option<&'a str>,
 }
 
-/// What the land printed (every line to stderr, as gen3's `say` prints) and its exit code.
 #[derive(Debug, Default)]
 pub struct Answer {
     pub lines: Vec<String>,
@@ -405,7 +323,6 @@ pub struct Answer {
     pub rc: i32,
 }
 
-/// gen3 land/lander.py Stop: the stage that refused and why, with its constructive witness.
 #[derive(Debug)]
 struct Stop {
     stage: &'static str,
@@ -445,15 +362,12 @@ struct Pushing<'a> {
     /// moved trunk is merged into it by git's own merge. Else (a batch's train) no worktree holds it, and a moved trunk is
     /// merged into it as a commit of its own (`Lander::merge_commit`).
     worktree: bool,
-    /// gen3 74cba97cd872 (_TRAIN_QUEUE_S): this push is a land train's under the station lock, so it carries
-    /// FAB_PUSH_TRAIN=1 and its rung jobs ask push.train_min_core_speed; a lane's land and every proof ask none.
     train: Option<&'a [&'a str]>, // original member tips, not the train's generated merge
     /// The repository's trusted gate (land.gate_cmd) and the checkout it composes in, when it is the land's proof: its one
     /// proof binds (base, head, merged tree), so a retry that merges a moved trunk proves the new binding before it pushes.
     repo_gate: Option<(&'a repogate::Policy, &'a Path)>,
 }
 
-/// A land record row as a land begins (gen3 land/lander.py land's row).
 fn land_row(root: &Path, apply: bool, real: &Path) -> Map<String, Value> {
     let mut row = Map::new();
     for (k, v) in [
@@ -477,8 +391,6 @@ fn land_row(root: &Path, apply: bool, real: &Path) -> Map<String, Value> {
 
 /// How a land ended short of a refusal.
 enum End {
-    /// gen3 OnMain: the trunk already holds the lane's work. `Some(why)` names the trunk that already holds the tip
-    /// (gen3 d68aa92e98 `landed_already`: exit 0, "fleet land: already landed: ...; nothing pushed and no rung run").
     OnMain(Option<String>),
 }
 
@@ -500,8 +412,6 @@ struct Preflight {
     base: String,
 }
 
-/// One destination's station: the lands waiting on it and the turn a land holds while it composes and pushes, so no two
-/// lands on one destination race the same trunk tip (gen3 land/pushtrain.py station lock, as one in-process lock).
 struct Station {
     line: Mutex<Line>,
     turn: Mutex<()>,
@@ -527,9 +437,7 @@ impl Station {
 }
 
 impl Line {
-    /// The live land holding this tip or lane, if any. A `waiting` entry exists only while its Ticket lives — a
-    /// dropped Ticket (its run ended, landed, refused or was pulled) removes it — so presence IS liveness and a dead
-    /// land's record blocks nothing (gen3 f8fad3d87ff6's `_alive` orphan adoption, as one in-process read).
+    /// The live land holding this tip or lane, if any.
     fn incumbent(&self, tip: &str, lane: &str) -> Option<Waiter> {
         self.waiting
             .iter()
@@ -538,10 +446,8 @@ impl Line {
     }
 }
 
-/// gen3 land/pushtrain.py POLL_KEY's cadence for an attached land following the one it attached to.
 const ATTACH_POLL: Duration = Duration::from_millis(200);
 
-/// gen3 land/reads.py rows_of: the land record's rows, oldest first; an unreadable or absent ledger is no rows.
 fn land_record_rows(dir: &Path) -> Vec<Value> {
     let Ok(bytes) = fleetd_infra::fs::read_regular(&dir.join(LEDGER)) else { return Vec::new() };
     let Ok(body) = String::from_utf8(bytes) else { return Vec::new() };
@@ -551,10 +457,6 @@ fn land_record_rows(dir: &Path) -> Vec<Value> {
         .collect()
 }
 
-/// gen3 lander.py `_attach`'s ended filter over those rows: the last applied row for this holder attempt (or, for
-/// rows without an attempt id, for this tip or lane written at or after `since - 5.0` for clock skew), returning a
-/// refusal other than an interruption and clearing any earlier refusal when a subsequent non-refusal outcome
-/// (`"landed"`, `"already"`, etc.) is recorded.
 fn attached_refusal(rows: &[Value], pre: &Preflight, holder_attempt: &str, since: f64) -> Option<(String, String)> {
     let mut ended = None;
     for row in rows {
@@ -593,10 +495,6 @@ fn attached_refusal(rows: &[Value], pre: &Preflight, holder_attempt: &str, since
     ended
 }
 
-/// The applied lands of one destination, from submission to their end (gen3 land/pushtrain.py's tickets, riding marks and
-/// withdrawn/ folder, as one in-process record): each waits for the turn in submission order, one rides it, and a waiting
-/// one taken out by `fleet land withdraw` ends unlanded when its turn comes. Every change is under the station's one lock,
-/// so a withdrawal and a land boarding the turn see each other: whichever takes the lock second reads the other's write.
 #[derive(Default)]
 struct Line {
     waiting: Vec<Waiter>,
@@ -614,12 +512,10 @@ struct Waiter {
     lane: String,
 }
 
-type Gen5FollowCache = (Option<StatKey>, Option<StatKey>, PathBuf, PathBuf, PathBuf);
+type ReleaseFollowCache = (Option<StatKey>, Option<StatKey>, PathBuf, PathBuf, PathBuf);
 
 /// The resident land service.
 pub struct Lander {
-    /// The settings this service was pinned to, else none: each land reads the fab home's override (`Settings::read`),
-    /// as gen3's lander read its keys per call, so a written setting takes the next land without a restart.
     pinned: Option<Settings>,
     /// The last override read, by the file's modification time and length, so a land's many reads parse it once.
     read: Mutex<Option<ReadSettings>>,
@@ -640,13 +536,15 @@ pub struct Lander {
     /// Last successful dead-seat sweep epoch on the resident clock pass (`meter_pass_clock`), so the 2-minute meter tick
     /// does not walk `/proc` + full seat verdicts every 120 s while CLI `fleet land meter` still sweeps on demand.
     last_dead_sweep: Mutex<Option<f64>>,
-    /// Stat-keyed memo of the three `release.gen5_follow.*` paths (`runs`, `follow`, `followed`) so `gen5_records`
+    /// Stat-keyed memo of the three `release.follow.*` paths (`runs`, `follow`, `followed`) so `follower_records`
     /// avoids cloning `Catalog::shipped_fleet()` and re-reading both `settings.json` files every pass.
-    gen5_follow: Mutex<Option<Gen5FollowCache>>,
+    current_follow: Mutex<Option<ReleaseFollowCache>>,
     /// Regeneration job runner for `land.regen_cmd` (lander/derived.rs); defaults to `Lander::default_fab_regen`.
     regen_runner: derived::RegenRunner,
     /// Extra environment variables passed to every git child spawned by this service (tests set isolated git config/identity/dates).
     pub(crate) git_env: Arc<[(String, String)]>,
+    /// Extra environment overrides (`Some(v)` sets, `None` unsets) read by `fleet land check` and `export-check --checked`.
+    env_overrides: Arc<[(String, Option<String>)]>,
     /// Notified whenever a waiter enqueues onto any station's line.
     wait_signal: Arc<(Mutex<u64>, Condvar)>,
 }
@@ -679,19 +577,45 @@ impl Lander {
             claims_root: fleet_home.join("_global"),
             meter_turn: Mutex::new(()),
             last_dead_sweep: Mutex::new(None),
-            gen5_follow: Mutex::new(None),
+            current_follow: Mutex::new(None),
             regen_runner: Arc::new(Self::default_fab_regen),
             git_env: Arc::from([]),
+            env_overrides: Arc::from([]),
             wait_signal: Arc::new((Mutex::new(0), Condvar::new())),
         };
         let base: Lander = base.with_regen_runner(Arc::new(Self::default_fab_regen));
-        base.with_git_env(&[])
+        let base: Lander = base.with_git_env(&[]);
+        base.with_env(&[])
     }
 
     /// Extra environment variables applied to every git child this service spawns (before per-call overrides).
     pub fn with_git_env(mut self, env: &[(&str, &str)]) -> Lander {
         self.git_env = env.iter().map(|(k, v)| ((*k).to_owned(), (*v).to_owned())).collect::<Vec<_>>().into();
         self
+    }
+
+    /// Extra environment overrides (`Some(v)` sets, `None` unsets) read by `fleet land check` and `export-check --checked`
+    /// in place of the process environment.
+    pub fn with_env(mut self, env: &[(&str, Option<&str>)]) -> Lander {
+        self.env_overrides = env
+            .iter()
+            .map(|(k, v)| ((*k).to_owned(), v.map(str::to_owned)))
+            .collect::<Vec<_>>()
+            .into();
+        self
+    }
+
+    /// Read an environment variable with this service's overrides taking precedence over the process environment.
+    pub(crate) fn env_var(&self, name: &str) -> Option<String> {
+        if let Some((_, val)) = self.env_overrides.iter().rev().find(|(k, _)| k == name) {
+            return val.clone();
+        }
+        std::env::var(name).ok()
+    }
+
+    /// Like [`Self::env_var`], treating empty strings as absent.
+    pub(crate) fn env_nonempty(&self, name: &str) -> Option<String> {
+        self.env_var(name).filter(|v| !v.is_empty())
     }
 
     /// Override the regeneration job runner used when `land.regen_cmd` fires (lander/derived.rs).
@@ -705,7 +629,6 @@ impl Lander {
         git::with_env(&self.git_env, || self.state_dir(&project_root(where_)))
     }
 
-    /// The `; READY ...` suffix for `lane`'s queued or refused line from its project's real run record (gen3 203650204752).
     pub fn queued_ready_suffix(&self, where_: &Path, lane: &str, at: f64, tickets: &[readycost::TicketTip]) -> String {
         git::with_env(&self.git_env, || readycost::queue_suffix(where_, &self.fleet_home, &self.fab_home, lane, at, tickets))
     }
@@ -788,7 +711,6 @@ impl Lander {
         }
     }
 
-    /// gen3 4c673172342a `own_driver`: `(url, driver)` when `remote` matches an entry in `land.own_driver_remotes`.
     pub(crate) fn own_driver(&self, where_: &Path, remote: &str) -> Option<(String, String)> {
         let s = self.settings();
         let mut named: std::collections::HashMap<String, String> = std::collections::HashMap::new();
@@ -828,8 +750,6 @@ impl Lander {
         None
     }
 
-    /// gen3 4c673172342a + 4ecdf10a3a4f `refuse_own_driver`: refuse trunks that land through their own driver,
-    /// recording no phase and leaving an unnameable trunk to the `remote` stop in its normal order.
     fn refuse_own_driver(&self, where_: &Path, lane: Option<&str>) -> Result<(), Stop> {
         let Ok((remote, _branch)) = trunk_of(where_) else {
             return Ok(());
@@ -922,7 +842,6 @@ impl Lander {
         }
     }
 
-    /// One land (gen3 land/lander.py `land`): its lines, exit code and record.
     pub fn land(&self, req: &Request<'_>) -> Answer {
         git::with_env(&self.git_env, || {
             let began = Instant::now();
@@ -946,9 +865,6 @@ impl Lander {
         })
     }
 
-    /// A land's end (gen3 land/lander.py land's tail): its outcome on the row, the line that says it, a conflict told to the
-    /// lane's author or a landed lane's delivery closed (lander/conflict.rs), the row recorded, and the exit code (0 for
-    /// landed, a dry run or already on main).
     #[allow(clippy::too_many_arguments)]
     fn settle(
         &self,
@@ -963,8 +879,6 @@ impl Lander {
         match result {
             Ok(None) => {
                 if row.get("outcome").and_then(Value::as_str) == Some("landed") {
-                    // A train's lane is synthetic: what it landed is its members' lanes, each closed by name (gen3: each
-                    // member's own land closes its lane).
                     let closed = if row.contains_key("train") {
                         self.conflict_members_landed(root, row, &mut out.notes)
                     } else {
@@ -1007,7 +921,6 @@ impl Lander {
                         row.insert("outcome".into(), json!(format!("refused:{}", stop.stage)));
                     }
                     row.insert("why".into(), json!(stop.why));
-                    // gen3 land/lander.py:2097: refused line appends ` [READY ...]` when land.ready_cost.show is on.
                     let ready_clause = if row.get("apply").and_then(Value::as_bool) == Some(true) {
                         row.get("lane")
                             .and_then(Value::as_str)
@@ -1035,8 +948,6 @@ impl Lander {
                 }
             }
         }
-        // The move's gate cost, from duty 3's records of the jobs that served its push (DECISIONS 12-04 call A (1)): the
-        // row it settles is the one place a reader learns it; an unread cost writes nothing, so it reads UNKNOWN.
         if row.get("outcome").and_then(Value::as_str) == Some("landed") {
             let pushed = row.get("pushed").and_then(Value::as_str).filter(|p| is_oid(p)).map(str::to_owned);
             if let Some(cpu) = pushed.and_then(|head| self.receipts()?.gate_cpu_s(where_, &head)) {
@@ -1051,13 +962,10 @@ impl Lander {
         out.rc = if matches!(outcome, "landed" | "dry-run" | "already") { RC_OK } else { RC_REFUSED };
     }
 
-    /// gen3 land/reads.py state_dir: `<fab home>/<project>/.state/landfast` of `root`'s project, where the land record and the
-    /// revert memory live.
     fn state_dir(&self, root: &Path) -> PathBuf {
         state_dir_path(&self.fab_home, &self.fleet_home, root)
     }
 
-    /// Append one row to the project's land record under the record's own .lock flock (gen3 land/reads.py append).
     fn record(&self, root: &Path, row: &Map<String, Value>) -> Result<(), String> {
         let dir = self.state_dir(root);
         std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
@@ -1095,10 +1003,6 @@ impl Lander {
         value
     }
 
-    /// gen3 land/lander.py `_land`: preflight, compose, the push when `apply`, and the land's settlement. An applied land
-    /// settles under its station turn (Codex 3d8a0864): the record and its conflict's delivery or close are written before
-    /// a newer land or train of the destination boards, so settlements run in train order. -> the result for the caller
-    /// to settle, or None when it was settled here.
     #[allow(clippy::too_many_arguments)]
     fn run(
         &self,
@@ -1111,19 +1015,6 @@ impl Lander {
     ) -> Option<Result<Option<End>, Stop>> {
         if req.apply && self.red_cap_active() {
             if let Some(why) = self.red_cap_halt(root, Some(row)) {
-                // gen3 82669d1a2325 `_red_cap_first`: the land the cap refuses does not only end, it is HELD — its ticket
-                // waits in the project's land state dir (`red-cap-held/<id>.json`: no process, no receipt) and the resident
-                // driver boards it once the meter reads the cap open, so the seat runs nothing again. The tip and lane are
-                // read here, before preflight, by the two cheapest git reads the land has: HEAD through the repository's
-                // own `cat-file --batch` helper (gen3 `_must(where, "lane", "rev-parse", "HEAD")`) and the lane name off
-                // `.git/HEAD`, which `current_branch` reads from the file. No fetch, no merge, no push, no preflight: what
-                // the hotfix saves is the hub's work, and none of it is spent here. A tip that names no commit, or a slot
-                // that will not write, leaves the land refused exactly as it was — a held queue is a convenience, never a
-                // second refusal.
-                // gen3 `_red_cap_first` also reads the trunk and the push target, but here they are NOT worth a git call:
-                // the land never reaches its destination (no fetch, no merge, no push), and the slot is read by the
-                // resident driver, which resolves the destination when it boards. `trunk_of` over `.git/config` is free and
-                // is recorded on the row; `push_urls` is not, so it is not spent.
                 let tip = self.repo(&checkout_root(where_).unwrap_or_else(|| where_.to_owned()))
                     .resolve_commit("HEAD")
                     .ok()
@@ -1131,7 +1022,8 @@ impl Lander {
                     .filter(|tip| is_oid(tip));
                 if let Some(tip) = tip {
                     let lane = current_branch(where_).unwrap_or_else(|| short(&tip).to_owned());
-                    match self.hold_at_red_cap(root, &tip, &lane, &why) {
+                    let checkout = checkout_root(where_).unwrap_or_else(|| where_.to_owned());
+                    match self.hold_at_red_cap(root, &checkout, &tip, &lane, &why) {
                         Some(id) => {
                             row.insert("tip".into(), json!(tip));
                             row.insert("lane".into(), json!(lane));
@@ -1152,13 +1044,10 @@ impl Lander {
                 return Some(Err(Stop::new("red-cap", why)));
             }
         }
-        // gen3 4c673172342a + 4ecdf10a3a4f: check own-driver after red-cap (so a red-cap-refused land spends no git
-        // config/remote reads) and before any fetch or preflight, with no phase recorded.
         if let Err(stop) = self.refuse_own_driver(where_, None) {
             return Some(Err(stop));
         }
-        // The cap is open, so this land runs: say what the held queue is holding, so a tip held by an earlier refused land
-        // is not mistaken for a lost one (gen3 82669d1a2325 holds it for the driver; the driver has to name it).
+        self.board_held(root, out);
         self.announce_held(root, out);
         let pre = match self.preflight(where_, row, &mut out.notes) {
             Ok(Preflighted::Ready(pre)) => pre,
@@ -1168,10 +1057,6 @@ impl Lander {
         let station = self.station(&station_key(where_, &pre.url, &pre.branch));
         let attempt = format!("{}-{}", std::process::id(), fleetd_infra::crypto::hex_encode(&random16()));
         let _ride = if req.apply {
-            // gen3 f8fad3d87ff6 land/lander.py `_attach` + land/pushtrain.py `Attached` (follow-up f1ebb991bd): ONE
-            // DRIVER PER LANE OR TIP. A second applied land of a lane or tip whose land is running attaches to it —
-            // checked and enqueued atomically under `station.line` so two concurrent `--apply` lands never race into
-            // two tickets. Dry-runs (`!req.apply`) never attach, block, or take a ticket.
             let ticket = match Ticket::submit_or_incumbent(&station, &pre.tip, &pre.lane, &attempt) {
                 Ok(ticket) => ticket,
                 Err(holder) => match self.attached(root, row, &pre, &station, &holder, &mut *out) {
@@ -1183,7 +1068,6 @@ impl Lander {
             match ticket.board() {
                 Ok(ride) => Some(ride),
                 Err(why) => {
-                    // gen3 land/pushtrain.py board's `pulled`: a ticket taken out of the queue ends its land.
                     let word = format!("its ticket was withdrawn from the queue, so no train carries it: {why}");
                     row.insert("train".into(), json!({"role": "member", "withdrawn": word}));
                     return Some(Err(Stop::new("train", format!("{attempt} {word}"))));
@@ -1219,12 +1103,6 @@ impl Lander {
         None
     }
 
-    /// gen3 land/lander.py `_attach` (f8fad3d87ff6): this run attached to the land `holder` names. It says the holder's
-    /// attempt and lane, starts no second driver and writes no ticket, follows the holder until its waiter leaves the
-    /// station line — its settle has already written the land record by then (run() settles under the ticket) — and
-    /// reads that record: a recorded refusal is this run's own (`attached`, a new attempt is a new `fleet land`);
-    /// anything else lets this run read the tip's state and go on in the first land's place. -> the Stop this run
-    /// ends with, or None to go on.
     #[allow(clippy::too_many_arguments)]
     fn attached(
         &self,
@@ -1305,9 +1183,6 @@ impl Lander {
         Ok(Preflighted::Ready(Preflight { t, repo, remote, branch, url, tip, lane, base }))
     }
 
-    /// gen3 land/pushtrain.py `landed_already` (d68aa92e98): when `trunk` already holds `tip` (`git merge-base --is-ancestor`),
-    /// update `row["base"]` to `trunk` and return `Some(End::OnMain(Some(why)))` so the land stops already-landed (exit 0,
-    /// nothing pushed and no rung run) before any proof or re-proof rung.
     fn landed_already(
         &self,
         where_: &Path,
@@ -1376,8 +1251,6 @@ impl Lander {
         let changed = self.diff_names(where_, &mb, &tip, "compose")?;
         row.insert("changed".into(), json!(changed));
         Self::phase(row, "preflight", t, ());
-        // gen3 _land's held phase: before the red cap, the test-rung gate and any merge into the lane, so a lane carrying
-        // held history is refused with the lane and the trunk as they were.
         let t = Instant::now();
         let (held, notes) = self.held(&repo, &tip, &base, &remote);
         say.extend(notes.into_iter().map(|n| format!("fleet land: {n}")));
@@ -1415,13 +1288,9 @@ impl Lander {
             if let Some(missing) = &missing {
                 return Err(no_test_rung(missing, root));
             }
-            // gen3 land/lander.py `if apply: gate_receipt_missing(...)`: a declared gate whose composed tree the
-            // receipt ledger does not name refuses here, before the lane is merged and any rung runs.
             self.gate_receipt_missing(where_, &repo, &remote, &branch, &base, &tip)?;
         }
         let t = Instant::now();
-        // gen3's order, as a user sees it: a dry run refuses a conflict at the prospective merge, before the lane changes;
-        // an apply composes the lane first (gen3's train composed it while boarding) and refuses at the merge itself.
         let (prospective, regenerated) = if req.apply {
             let (_merged, regenerated) = self.merge(where_, &repo, &remote, &branch, &lane, &base, req.seat, say)?;
             let expected = if regenerated { None } else { Some(self.prospective_tree(&repo, where_, &base, &tip)?) };
@@ -1479,9 +1348,6 @@ impl Lander {
         self.push_until(&pushing, base, head, row, say)
     }
 
-    /// The push and its lost-race retries (gen3 land/lander.py `_land`'s push loop): push `head` over `base`, read the
-    /// destination back, and attribute what it holds; a push git says a moved trunk refused merges the moved trunk and
-    /// pushes again, at most `land.fast.trunk_move_retries` times.
     fn push_until(
         &self,
         p: &Pushing<'_>,
@@ -1529,10 +1395,6 @@ impl Lander {
             ));
             let t = Instant::now();
             let queue = s.push_queue.max(s.push_timeout);
-            // A PRE-EFFECT EXACT-BASE GUARD (fleet-codex 28269eda): the destination must still name `base` when git updates it,
-            // or git refuses the update before any effect (--force-with-lease=<ref>:<base>, read by git as a stale base and
-            // answered by the retry below), and the pushed head must descend from `base` exactly, so the one update the lease
-            // admits is a fast-forward. The readback after the push stays the attribution, never the guard.
             if exact_descends(where_, &base, &head, s.git_timeout) != Some(true) {
                 break Err(Stop::new(
                     "push",
@@ -1546,19 +1408,11 @@ impl Lander {
             row.insert("push_rc".into(), json!(pushed.code));
             say.extend(pushed.lines.iter().cloned());
             if budget_ended(&pushed.lines) {
-                // The rung's typed budget line: capacity, no verdict on the change, so a train reads this as refused:budget
-                // (never a red); batch.rs persists ceil(N/2) as the next train's width rather than riding a half here
-                // (DECISIONS 12-05). gen3 land/lander.py budget_ended (pushtests.BUDGET_ENDED).
                 row.insert("budget_ended".into(), json!(true));
             }
-            // gen3 0de748bd711a land/lander.py queue_waited's UNPLACED_LINE clause: the export check's graph job held in
-            // fabd's queue past land.export_check_place_wait_s ran nothing — a queue fact (refused:queued, a train's
-            // no-fault outcome), never a verdict on the change.
             if pushed.lines.iter().any(|l| super::pushhook::export::unplaced_refusal(l)) {
                 row.insert("unplaced".into(), json!(true));
             }
-            // The lander's own line when its clock, not the hook, ended the push: the refusal's reason, naming where the hook
-            // stood (gen3 a38ef044148a), never the hook's first line.
             let timed_out = pushed.expired.map(|clock| {
                 super::rung::push_timeout_line(
                     clock,
@@ -1716,7 +1570,7 @@ impl Lander {
                 self.merge(where_, repo, remote, branch, p.lane, &base, p.seat, say)?;
                 read(repo.resolve_commit("HEAD"), "HEAD").map_err(|s| Stop::new("compose", s.why))?
             } else {
-                let message = format!("Merge {remote}/{branch} into {}\n\n{}", p.lane, provenance(repo, &[&head], p.seat));
+                let message = self.merge_message(where_, repo, &format!("Merge {remote}/{branch} into {}", p.lane), &[&head], p.seat);
                 match self.merge_commit(repo, where_, &head, &base, &base, &message, p.seat)? {
                     Ok(merged) => merged,
                     Err(files) => break Err(Stop::new("compose", format!("merging {remote}/{branch} conflicts: {}", files.join(", ")))),
@@ -1743,7 +1597,6 @@ impl Lander {
     }
 
 
-    /// gen3 land/lander.py clean_lane: the worktree must hold exactly the commit it pushes.
     fn clean_lane(&self, where_: &Path) -> Result<(), Stop> {
         let ran = git::run(
             where_,
@@ -1765,7 +1618,6 @@ impl Lander {
         if dirty.is_empty() {
             return Ok(());
         }
-        // The output was stripped, so the first line may have lost its status column: split, never slice (gen3).
         let paths: Vec<String> = dirty
             .lines()
             .filter(|l| !git::py_strip(l).is_empty())
@@ -1789,10 +1641,6 @@ impl Lander {
         ))
     }
 
-    /// gen3 land/lander.py _push_target_head: the destination's trunk tip, fetched from the one push URL into this checkout
-    /// (`git fetch --dry-run --porcelain`: no ref, no FETCH_HEAD written), never a tracking ref. A shallow checkout gets its
-    /// whole history first (gen3 land/lander.py fetch -> _whole_history), since every compose merges onto the tip this read
-    /// names and a cut history ends the merge-base walk early.
     fn destination_head(&self, where_: &Path, remote: &str, branch: &str, url: &str, say: &mut Vec<String>) -> Result<String, Stop> {
         let name = format!("fleet-lander-query/{}", fleetd_infra::crypto::hex_encode(&random16()));
         let key = format!("url.{url}.insteadOf");
@@ -1821,11 +1669,6 @@ impl Lander {
         }
     }
 
-    /// gen3 land/lander.py _whole_history: give a shallow checkout its trunk's whole history before a land composes in it,
-    /// saying so. THE SHALLOW HUB (gen3 12-03): a shell's `git fetch --depth` wrote the shared checkout's .git/shallow, so
-    /// main read as parentless there and every compose refused with git's "refusing to merge unrelated histories" until a
-    /// hand `git fetch --unshallow`. A shallow cut is a state of the checkout, never of the lane, so the land repairs it
-    /// here, where it reads the trunk it merges onto. `name` is the same insteadOf alias the trunk read fetches through.
     fn whole_history(&self, where_: &Path, remote: &str, branch: &str, name: &str, env: &[(&str, &str)], say: &mut Vec<String>) -> Result<(), Stop> {
         let Some(cut) = shallow_cut(where_, self.settings().git_timeout) else { return Ok(()) };
         say.push(format!("compose: this checkout is shallow ({cut}); fetching {remote}/{branch}'s whole history before it composes"));
@@ -1846,9 +1689,6 @@ impl Lander {
                 ),
             ));
         }
-        // The repository's long-lived helpers (git cat-file --batch and the merge-tree reader, super::git) read
-        // .git/shallow once, when they started: kept, they still see the cut and end every merge-base walk at it. Drop
-        // the kept repository, so the next read starts helpers over the whole history (neon 197ecc6e P1).
         self.forget_repo(where_);
         Ok(())
     }
@@ -1859,23 +1699,17 @@ impl Lander {
         self.repos.lock().unwrap_or_else(|p| p.into_inner()).remove(&dir);
     }
 
-    /// gen3 land/lander.py on_main: whether merging `commit` into `trunk` leaves the trunk's tree as it is. A conflict or
-    /// an unreadable answer is false, so the land meets the step that handles it.
     fn on_main(&self, repo: &Repo, commit: &str, trunk: &str) -> Result<bool, Stop> {
         let Ok(merged) = repo.merge_tree(trunk, commit) else { return Ok(false) };
         let Ok(tree) = repo.commit(trunk).map(|c| c.tree) else { return Ok(false) };
         Ok(merged.clean && merged.tree == tree)
     }
 
-    /// gen3 land/lander.py prospective_tree: git's merge tree on the trunk tip, before the lane changes. A conflict refuses
-    /// in gen3's words, which quote git merge-tree's own -z answer (read once, on this refusal path alone).
     fn prospective_tree(&self, repo: &Repo, where_: &Path, base: &str, tip: &str) -> Result<String, Stop> {
         match repo.merge_tree(base, tip) {
             Ok(m) if m.clean => return Ok(m.tree),
             _ => {}
         }
-        // A conflict only in files the destination declares append-only is joined (gen3 fe2c4d8964d7); a clash the rule
-        // does not join refuses naming it; anything else is git's conflict, refused below as before.
         let joined = match self.derived_join(where_, base, tip) {
             derived::Joined::Ok { tree, .. } => return Ok(tree),
             derived::Joined::Refuse(why) | derived::Joined::Unknown(why) | derived::Joined::NotMine(why) => Some(why),
@@ -1909,15 +1743,6 @@ impl Lander {
         ))
     }
 
-    /// gen3 land/lander.py gate_receipt_missing: refuse (Stop "tests") before any rung starts when the tree this land
-    /// would push (`tip` merged onto `base`) declares a gate command and the receipt ledger names no receipt for it.
-    ///
-    /// The push-tests rung refuses that tree the same way once it runs, and every retry meets the same refusal until
-    /// `fab gate` records one; this is one merge-tree, one gate.json read and one index lookup, so a land does not pay
-    /// a proof and five rung runs to learn it (gen3 52281c41c50e). A tree the ledger does name, a conflict, an unread
-    /// declaration or an unread ledger goes on to the rung, which stays the one judge of a receipt that exists. A
-    /// repository whose proof is its trusted land.gate_cmd never asks the tree's gate.json: the caller passes
-    /// `repo_gate.is_none()`.
     fn gate_receipt_missing(
         &self,
         where_: &Path,
@@ -1968,9 +1793,6 @@ impl Lander {
         Err(Stop::with("tests", why, witness))
     }
 
-    /// gen3 land/lander.py merge: merge the trunk into the lane unless the lane holds it. Supports `land.main_first`
-    /// (trunk as first parent) and `land.regen_cmd` (regenerate `land-regen` files inside the merge commit; exit 17 refuses).
-    /// Returns `(merged, regenerated)`.
     #[allow(clippy::too_many_arguments)]
     fn merge(
         &self,
@@ -1996,11 +1818,11 @@ impl Lander {
                 return Ok((false, false));
             }
         }
-        let message = format!("Merge {remote}/{branch} into {lane}\n\n{}", provenance(repo, &[&head], seat));
+        let message = self.merge_message(where_, repo, &format!("Merge {remote}/{branch} into {lane}"), &[&head], seat);
         let identity = commit_identity(where_, seat, self.settings().git_timeout);
         let env: Vec<(&str, &str)> = identity.iter().map(|(k, v)| (*k, v.as_str())).collect();
         if first && already {
-            let mf_msg = format!("Merge {lane} into {remote}/{branch}\n\n{}", provenance(repo, &[&head], seat));
+            let mf_msg = self.merge_message(where_, repo, &format!("Merge {lane} into {remote}/{branch}"), &[&head], seat);
             self.put_main_first(where_, trunk, Some(&head), Some(&mf_msg), &env)
                 .map_err(|why| Stop::new("compose", why))?;
             say.push(format!("compose: {lane} already holds {remote}/{branch} {}; landed as a main-first merge onto it", short(trunk)));
@@ -2018,7 +1840,6 @@ impl Lander {
         let ran = git::run(where_, &merge_args, self.settings().git_timeout, &env);
         let mut joined = None;
         if !ran.ok() {
-            // The same join the prospective merge read (gen3 derivedmerge.write): the destination side is the trunk.
             match self.derived_join(where_, trunk, &head) {
                 derived::Joined::Ok { detail, files: Some(files), .. } => {
                     if let Err(e) = self.write_joined(where_, &files) {
@@ -2104,8 +1925,6 @@ impl Lander {
         Ok(regenerated)
     }
 
-    /// gen3 land/lander.py _verify_composed: refuse a merge that dropped the lane's changes or wrote another tree than the
-    /// prospective merge, and record every path the push carries.
     fn verify_composed(
         &self,
         repo: &Repo,
@@ -2187,6 +2006,27 @@ impl Lander {
         Ok(Ok(sha.to_owned()))
     }
 
+    /// Whether this checkout's provenance policy stamps `Fleet-*` trailers (`commitguard::provenance::policy`).
+    /// Fail-closed against leaking trailers: anything other than an explicit `Ok((true, _))` omits them.
+    fn provenance_enabled(&self, where_: &Path) -> bool {
+        let top = checkout_root(where_).unwrap_or_else(|| where_.to_owned());
+        let mut env: Vec<(String, String)> = self.git_env.iter().cloned().collect();
+        env.push(("FAB_HOME".into(), self.fab_home.to_string_lossy().into_owned()));
+        let cg_repo = crate::commitguard::git::Repo { root: top, env };
+        let global = self.fleet_home.join("_global");
+        let private = crate::commitguard::provenance::private_repos_of(&global, &cg_repo);
+        matches!(crate::commitguard::provenance::policy(&cg_repo, &private), Ok((true, _)))
+    }
+
+    /// Merge commit message: `subject` + `Fleet-*` provenance trailers only when `provenance::policy` is on.
+    pub(super) fn merge_message(&self, where_: &Path, repo: &Repo, subject: &str, tips: &[&str], seat: Option<&str>) -> String {
+        if self.provenance_enabled(where_) {
+            format!("{subject}\n\n{}", provenance(repo, tips, seat))
+        } else {
+            subject.to_owned()
+        }
+    }
+
     fn diff_names(&self, where_: &Path, a: &str, b: &str, stage: &'static str) -> Result<Vec<String>, Stop> {
         let ran = git::run(where_, &["diff", "--name-only", "--no-renames", a, b], self.settings().git_timeout, &[]);
         if !ran.ok() {
@@ -2195,8 +2035,6 @@ impl Lander {
         Ok(ran.out.lines().filter(|l| !l.is_empty()).map(str::to_owned).collect())
     }
 
-    /// Count untested reruns from the push rung that main's tip holds no pass receipt for (gen3 28a982626d39,
-    /// gated behind `land.custody.emit_main_debt`, ea9fad7de031).
     fn compute_main_debt(&self, where_: &Path, repo: &Repo, base: &str, lines: &[String]) -> Option<usize> {
         let untested: Vec<String> = lines
             .iter()
@@ -2295,7 +2133,6 @@ impl Drop for Ticket<'_> {
     }
 }
 
-/// gen3 land/lander.py _queue_line, from the station's own line: the other lands waiting on this destination.
 fn queue_line(station: &Station, mine: &[String]) -> String {
     let line = station.line.lock().unwrap_or_else(|p| p.into_inner());
     let others = line.waiting.iter().filter(|w| !mine.contains(&w.attempt)).count();
@@ -2317,7 +2154,7 @@ fn exact_descends(where_: &Path, base: &str, head: &str, bound: Duration) -> Opt
     }
 }
 
-/// Who the destination's readback says put the pushed head there (gen3 land/lander.py, task/11898 and the 12-02 reconciliation).
+/// Who the destination's readback says put the pushed head there.
 #[derive(Debug, PartialEq, Eq)]
 enum PushAttribution<'a> {
     /// The destination holds the head, and the push succeeded or the destination holds exactly that head: the lane is on
@@ -2391,13 +2228,8 @@ fn ref_told(lines: &[String], head: &str, branch: &str) -> Told {
 }
 
 
-/// The push-tests rung's line prefix (gen3 land/pushhook/pushtests.py TEST_RUNG; `note` writes every verdict line under it).
 pub(crate) const RUNG: &str = "[fab push-tests] ";
 
-/// The rung's refusal, typed as the producer types it (gen3 pushtests.py at 8954d856): NEW RED is its one completed,
-/// affirmative red verdict on the pushed tree (RED_REFUSALS' first word; :5940, :6144, :6152). Every other REFUSED it
-/// writes judged nothing about the change: NOT THE PUSHED TREE, NOTHING RAN (:233, :4885, a race or a checkout change),
-/// NOTHING RAN, RED UNANSWERED (no rerun alone or main comparison finished), a budget, a precondition.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum RungRefusal {
     NewRed,
@@ -2410,23 +2242,14 @@ pub(crate) fn rung_refusal(line: &str) -> Option<RungRefusal> {
     Some(if said.starts_with(": NEW RED,") || said == ": NEW RED" { RungRefusal::NewRed } else { RungRefusal::NoJudgment })
 }
 
-/// gen3 pushtests.py BUDGET_ENDED: the rung's typed line beside a refusal its budget caused (tree audits or every module
-/// left unrun by a job the budget cut). A capacity fact and no verdict on the change: the same change runs what was left
-/// on the next land, and a train refused with it judges no member (NO_FAULT), its one derived bound the halving.
 const BUDGET_ENDED: &str = "BUDGET ENDED, NO VERDICT ON THE CHANGE:";
 
-/// gen3 land/lander.py budget_ended: whether a push's output carries the rung's typed budget line (`RUNG BUDGET_ENDED`
-/// as `note` writes it), which marks the refusal as capacity and no member's fault.
 pub(crate) fn budget_ended(lines: &[String]) -> bool {
     let mark = format!("{RUNG}{BUDGET_ENDED}");
     lines.iter().any(|l| git::py_strip(l).starts_with(&mark))
 }
 
 
-/// gen3 land/lander.py _hook_was: `; the hook was at: <its last line>` for a push the lander ended, or "" when the hook said
-/// nothing: where the push stood when its clock ran out, so the refusal names the stage that spent the wall and not
-/// whichever leg spoke first. 12-04 (gen3 a38ef044148a): four trains the driver's hold ended were recorded as the leak
-/// scanner's provenance line, the hook's first, and sent a fix at a scanner that had skipped its scan in 0.7 s.
 fn hook_was(lines: &[String], clip: usize) -> String {
     let Some(last) = lines.iter().rev().map(|l| l.trim()).find(|l| !l.is_empty()) else {
         return String::new();
@@ -2438,8 +2261,6 @@ fn hook_was(lines: &[String], clip: usize) -> String {
     }
 }
 
-/// gen3 land/lander.py refusal: the hook's own REFUSED line, else git's rejection line, else git's first line. A push the
-/// lander's own clock ended never reaches here: its line is the refusal (`hook_was`).
 fn rejection(lines: &[String]) -> String {
     lines
         .iter()
@@ -2455,8 +2276,6 @@ fn rejection(lines: &[String]) -> String {
         .unwrap_or_else(|| "no diagnostic".into())
 }
 
-/// gen3 land/pushhook/pushtests.py RUNNING: the line the hook relays when its gate job has a node, which starts the push's
-/// own wall. The rung's own job watch (pushtests/job.rs) reads the same lines on its client's stream.
 pub(crate) fn rung_running(line: &str) -> bool {
     if line.starts_with("fab-run: node admission acquired") {
         return true;
@@ -2468,9 +2287,6 @@ pub(crate) fn rung_running(line: &str) -> bool {
         && tail.strip_prefix(" RUNNING").is_some_and(|after| after.chars().next().is_none_or(|c| !(c.is_alphanumeric() || c == '_')))
 }
 
-/// gen3 land/pushhook/pushtests.py QUEUED (`^fab: job \S+:? (ACCEPTED|DISPATCHED)\b`): the client's line while its job
-/// waits for a node. After RUNNING it is a re-placement, which the rung's job watch (pushtests/job.rs) relays as
-/// PUSH-REPLACED (gen3 8bbbad8e4c6b).
 pub(crate) fn rung_queued(line: &str) -> bool {
     let Some(rest) = line.strip_prefix("fab: job ") else { return false };
     let Some((job, tail)) = rest.split_once(' ') else { return false };
@@ -2483,7 +2299,6 @@ pub(crate) fn rung_queued(line: &str) -> bool {
     })
 }
 
-/// gen3 land/lander.py _scrub: a URL and any URL's userinfo out of a transport error.
 fn scrub(text: &str, url: &str) -> String {
     let text = if url.is_empty() { text.to_owned() } else { text.replace(url, "<push destination>") };
     let mut out = String::new();
@@ -2526,12 +2341,7 @@ pub(crate) fn git_config_env(extra: &[(&str, &str)]) -> Vec<(String, String)> {
     env
 }
 
-/// Run `git push` pinned to the single resolved `url` so push, readback, and lock cannot diverge across `pushInsteadOf`,
-/// `insteadOf`, worktree/include config, or edits: the push names a fresh alias (a '/' in it, so no remote section or
-/// remotes file can name it) that this call's environment maps WHOLE to `url` by one `url.<url>.insteadOf`. That is the
-/// one pin the pre-push shared-history and host-path rungs prove (gen3 hostpath_guard.py `_pin`: git's $1 is the alias,
-/// $2 is `url`). A push to the remote's name with an overridden `remote.<name>.pushurl` (12-06 a5b3845551) read there as
-/// "a pushurl that differs from url", and every land through the rung was refused (clockdag bc982a94, 12-11 06:00Z).
+/// Run `git push` pinned to the single resolved `url` so push, readback, and lock cannot diverge across `pushInsteadOf`, `insteadOf`, worktree/include config, or edits: the push names a fresh alias (a '/' in it, so no remote section or remotes file can name it) that this call's environment maps WHOLE to `url` by one `url.<url>.insteadOf`.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn pinned_push(where_: &Path, url: &str, refspec: &str, extra_args: &[&str], seat: Option<&str>, train: bool, queue: Duration, wall: Duration) -> git::Pushed {
     let alias = format!("fleet-lander-push/{}", fleetd_infra::crypto::hex_encode(&random16()));
@@ -2545,19 +2355,10 @@ pub(crate) fn pinned_push(where_: &Path, url: &str, refspec: &str, extra_args: &
     git::push(where_, &args, &env, queue, wall, rung_running)
 }
 
-/// What a land's push carries to its hook (gen3 land/lander.py _push, land/revert.py push_revert): FAB_PUSH_IS_LAND=1, the
-/// mark that this push is a land, so the hook's push-tests rung judges it as one and its plain-push guard (the BNW lease)
-/// stands aside; and FLEET_CHAT_NAME, the seat the hook's land row names (land/landrow.py seat_of), the proved caller's here,
-/// else empty (an unnamed seat), never the front's own. gen3 74cba97cd872: a land TRAIN's push under the station lock also
-/// carries FAB_PUSH_TRAIN=1, so its rung jobs ask push.train_min_core_speed; every other push names the variable empty,
-/// so an inherited FAB_PUSH_TRAIN can never mark a lane's proof (gen3's env scrub, kept as an explicit override).
 fn land_push_env(seat: Option<&str>, train: bool) -> [(&'static str, &str); 3] {
     [("FAB_PUSH_IS_LAND", "1"), ("FLEET_CHAT_NAME", seat.unwrap_or("")), ("FAB_PUSH_TRAIN", if train { "1" } else { "" })]
 }
 
-/// The identity a commit the service writes in `where_` carries (a land's merge, a revert): the checkout's own when git
-/// reads one there (gen3 committed with the caller's identity), else the proved seat's, `<seat> <<seat>@example.invalid>`
-/// ("fleet-land" with no seat; RFC 2606's reserved domain, the synthetic form the leak check names), so a front whose environment names no identity still commits, as the seat that asked.
 fn commit_identity(where_: &Path, seat: Option<&str>, bound: Duration) -> Vec<(&'static str, String)> {
     if git::run(where_, &["var", "GIT_COMMITTER_IDENT"], bound, &[]).ok() && git::run(where_, &["var", "GIT_AUTHOR_IDENT"], bound, &[]).ok() {
         return Vec::new();
@@ -2572,7 +2373,6 @@ fn commit_identity(where_: &Path, seat: Option<&str>, bound: Duration) -> Vec<(&
     ]
 }
 
-/// gen3 land/lander.py on_trunk_branch: the lane step's refusal for a land run from the trunk branch itself, else None.
 fn on_trunk_branch(lane: &str, branch: &str, tip: &str) -> Option<Stop> {
     if lane != branch {
         return None;
@@ -2596,11 +2396,6 @@ struct NoRung {
     leak: bool,
 }
 
-/// gen3 land/lander.py no_test_rung: the lane step's refusal for a checkout whose pre-push hook runs no test rung, curing it
-/// with gen3's v19 install. A hook that IS the leak profile's pre-push names the rail profile instead, the one gen5 profile
-/// whose pre-push runs the rung (commitguard install.rs THE RESTORE): `fab work install-guard --apply` rewrites those same
-/// bytes ("0 hook(s) changed"), and the refusal stood whatever the seat did (12-14, seat-a #fab c71666b7;
-/// ledger/divergences.jsonl land-check-queue-door-hook-and-rail-cure).
 fn no_test_rung(missing: &NoRung, root: &Path) -> Stop {
     let quoted = shell_quote(&root.to_string_lossy());
     let (why, cure) = if missing.leak {
@@ -2629,7 +2424,6 @@ fn no_test_rung(missing: &NoRung, root: &Path) -> Stop {
     Stop::with("lane", why, witness)
 }
 
-/// gen3 land/lander.py empty_lane: the lane step's refusal for a lane whose tip is the trunk's or behind it.
 fn empty_lane(tip: &str, base: &str, lane: &str) -> Stop {
     let why = format!(
         "this lane carries no commits of its own: its tip {} is {} or behind it, so the lane has nothing to land and nothing was pushed; a reset or a branch re-pointed at the trunk usually leaves it this way",
@@ -2647,7 +2441,6 @@ fn empty_lane(tip: &str, base: &str, lane: &str) -> Stop {
     Stop::with("lane", why, witness)
 }
 
-/// gen3 land/lander.py _announce_exit: a run that did not succeed says its own exit status last.
 pub fn announce_exit(rc: i32, spelling: &str) -> String {
     let why = match rc {
         RC_USAGE => "USAGE, nothing ran",
@@ -2659,7 +2452,6 @@ pub fn announce_exit(rc: i32, spelling: &str) -> String {
     )
 }
 
-/// gen3 land/constructive_refusal.py GATES, for the stages this slice refuses at.
 fn gate(code: &str) -> Option<(&'static str, Value, Option<&'static str>)> {
     Some(match code {
         "lane" => (
@@ -2697,7 +2489,6 @@ fn gate(code: &str) -> Option<(&'static str, Value, Option<&'static str>)> {
     })
 }
 
-/// gen3 land/constructive_refusal.py refusal: the machine-actionable witness a refusal carries in the land record.
 fn refusal(code: &str, reason: &str, locus: &[String], passing: Option<Value>, repair: Option<String>, hunks: &[Value]) -> Value {
     let mut witness = Map::new();
     if !hunks.is_empty() {
@@ -2750,7 +2541,6 @@ fn refusal(code: &str, reason: &str, locus: &[String], passing: Option<Value>, r
     })
 }
 
-/// gen3 land/constructive_refusal.py conflicts: `git ls-files --unmerged -z` records as one row per path.
 fn conflicts(records: &[&str]) -> Vec<Value> {
     let mut paths: Vec<(String, Map<String, Value>)> = Vec::new();
     for record in records {
@@ -2780,8 +2570,6 @@ fn conflicts(records: &[&str]) -> Vec<Value> {
     paths.into_iter().map(|(_, m)| Value::Object(m)).collect()
 }
 
-/// gen3 land/pushhook/commithooks.py merged_provenance and merged_message: the trailers a land's merge carries, the
-/// sessions and models its lane tip names (UNKNOWN when it names none) and the merging seat.
 fn provenance(repo: &Repo, tips: &[&str], seat: Option<&str>) -> String {
     let (mut sessions, mut models) = (Vec::<String>::new(), Vec::<String>::new());
     for tip in tips {
@@ -2864,6 +2652,17 @@ pub(crate) fn checkout_root(where_: &Path) -> Option<PathBuf> {
     }
 }
 
+/// Upper bound on small Git and hook metadata files the lander reads directly.
+const LANDER_META_READ_CAP: u64 = 1 << 20;
+/// Upper bound on `<fleet home>/_global/registry.json` (matches `watch/projectlands.rs`).
+const LANDER_REGISTRY_READ_CAP: u64 = 16 << 20;
+
+/// Read a small UTF-8 regular file without following a final symlink or hanging on a FIFO.
+fn read_small_text(path: &Path) -> std::io::Result<String> {
+    let (bytes, _) = fleetd_infra::fs::read_no_follow(path, LANDER_META_READ_CAP, false)?;
+    String::from_utf8(bytes).map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
+}
+
 /// The checkout's own git dir (a linked worktree's private one).
 fn git_dir(checkout: &Path) -> Option<PathBuf> {
     let dot = checkout.join(".git");
@@ -2871,22 +2670,21 @@ fn git_dir(checkout: &Path) -> Option<PathBuf> {
     if meta.is_dir() {
         return Some(dot);
     }
-    let text = std::fs::read_to_string(&dot).ok()?;
+    let text = read_small_text(&dot).ok()?;
     let gitdir = git::py_strip(text.strip_prefix("gitdir: ")?.lines().next()?).to_owned();
     let path = PathBuf::from(&gitdir);
     Some(realpath(&if path.is_absolute() { path } else { checkout.join(path) }))
 }
 
-/// gen3 fleetd/gitident.py _common_gitdir: the shared .git directory, from the files.
 pub(crate) fn common_gitdir(checkout: &Path) -> Option<PathBuf> {
     let gitdir = git_dir(checkout)?;
-    match std::fs::read_to_string(gitdir.join("commondir")) {
+    match read_small_text(&gitdir.join("commondir")) {
         Ok(rel) => Some(realpath(&gitdir.join(git::py_strip(&rel)))),
-        Err(_) => Some(gitdir),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Some(gitdir),
+        Err(_) => None,
     }
 }
 
-/// gen3 land/lander.py project_root: the repository's main checkout, else the worktree's top, else `where_`.
 pub fn project_root(where_: &Path) -> PathBuf {
     let Some(checkout) = checkout_root(where_) else { return where_.to_owned() };
     match common_gitdir(&checkout) {
@@ -2895,9 +2693,6 @@ pub fn project_root(where_: &Path) -> PathBuf {
     }
 }
 
-/// gen3 land/lander.py resolve over land/reads.py resolve: the first of `token`, `refs/heads/<token>` and
-/// `refs/heads/lane/<token>` that names a commit, with its identity (the full ref, else `commit:<sha>`); an option-shaped or
-/// control-bearing token never reaches git.
 fn resolve_tip(root: &Path, token: &str, bound: Duration) -> Result<(String, String), String> {
     let clean = git::py_strip(token);
     let none = || format!("{} names no commit, branch or lane in {}", py_repr(token), root.display());
@@ -2919,14 +2714,14 @@ fn resolve_tip(root: &Path, token: &str, bound: Duration) -> Result<(String, Str
 
 /// The branch the checkout's HEAD names, None when it is detached.
 fn current_branch(where_: &Path) -> Option<String> {
-    let head = std::fs::read_to_string(git_dir(&checkout_root(where_)?)?.join("HEAD")).ok()?;
+    let head = read_small_text(&git_dir(&checkout_root(where_)?)?.join("HEAD")).ok()?;
     git::py_strip(&head).strip_prefix("ref: refs/heads/").map(str::to_owned)
 }
 
 /// One repository config file, read as git reads the plain forms: `[section]`, `[section "sub"]`, `key = value`;
 /// names lower-cased but a subsection's, values unquoted. Every value of a key, in file order.
 pub fn config_values(path: &Path, want: &str) -> Vec<String> {
-    let Ok(text) = std::fs::read_to_string(path) else { return Vec::new() };
+    let Ok(text) = read_small_text(path) else { return Vec::new() };
     let mut section = String::new();
     let mut got = Vec::new();
     for raw in text.lines() {
@@ -2971,9 +2766,6 @@ fn want_key(key: &str) -> String {
     }
 }
 
-/// gen3 land/pushhook/git.py shallow_cut: None for a checkout with its whole history, else what its shallow file names —
-/// its count and first commit. A shallow cut makes the commits beneath it read as absent, so a merge onto it finds no
-/// common history (gen3 land/lander.py fetch -> _whole_history).
 fn shallow_cut(where_: &Path, bound: Duration) -> Option<String> {
     let ran = git::run(where_, &["rev-parse", "--is-shallow-repository"], bound, &[]);
     if !ran.ok() || git::py_strip(ran.out.trim()) != "true" {
@@ -3017,7 +2809,7 @@ const CONFIG_CACHE_MAX: usize = 32;
 #[derive(Clone, Default)]
 struct TrunkConfig {
     fab: [Vec<String>; 3],
-    helm: [Vec<String>; 3],
+    fleet_legacy: [Vec<String>; 3],
     remote_origin_url: Option<String>,
 }
 
@@ -3119,7 +2911,7 @@ fn trunk_config_in(common: &Path) -> TrunkConfig {
                 continue;
             }
         }
-        if section != "fab" && section != "helm" && section != "remote.origin" {
+        if section != "fab" && section != "fleet" && section != "remote.origin" {
             continue;
         }
         let (k, value) = match rest.split_once('=') {
@@ -3133,9 +2925,9 @@ fn trunk_config_in(common: &Path) -> TrunkConfig {
             ("fab", "trunkref") => out.fab[0].push(value.to_owned()),
             ("fab", "trunkremote") => out.fab[1].push(value.to_owned()),
             ("fab", "trunkurl") => out.fab[2].push(value.to_owned()),
-            ("helm", "trunkref") => out.helm[0].push(value.to_owned()),
-            ("helm", "trunkremote") => out.helm[1].push(value.to_owned()),
-            ("helm", "trunkurl") => out.helm[2].push(value.to_owned()),
+            ("fleet", "trunkref") => out.fleet_legacy[0].push(value.to_owned()),
+            ("fleet", "trunkremote") => out.fleet_legacy[1].push(value.to_owned()),
+            ("fleet", "trunkurl") => out.fleet_legacy[2].push(value.to_owned()),
             ("remote.origin", "url") if out.remote_origin_url.is_none() => {
                 out.remote_origin_url = Some(value.to_owned());
             }
@@ -3224,14 +3016,13 @@ fn ref_exists(where_: &Path, name: &str) -> bool {
     found
 }
 
-/// gen3 land/pushhook/git.py base_branch.
 fn base_branch(where_: &Path) -> String {
     if ref_exists(where_, "refs/heads/main") {
         return "main".into();
     }
     let symbolic = checkout_root(where_)
         .and_then(|c| common_gitdir(&c))
-        .and_then(|common| std::fs::read_to_string(common.join("refs/remotes/origin/HEAD")).ok());
+        .and_then(|common| read_small_text(&common.join("refs/remotes/origin/HEAD")).ok());
     if let Some(name) = symbolic.as_deref().map(git::py_strip).and_then(|t| t.strip_prefix("ref: refs/remotes/origin/")) {
         if !name.is_empty() && !name.contains('\n') {
             return name.to_owned();
@@ -3255,14 +3046,10 @@ fn branch_ok(b: &str) -> bool {
         && !b.chars().any(|c| c.is_control() || " ~^:?*[\\".contains(c))
 }
 
-/// gen3 land/revert.py `trunk_ref` for a reader outside the lander (fleetd-bones conflict.rs `_canonical_trunk`): the
-/// canonical trunk ref the land and the keeper judge against, or why this checkout cannot name it.
 pub fn canonical_trunk_ref(top: &Path, bound: Duration) -> Result<String, String> {
     revert::trunk_ref(top, bound)
 }
 
-/// gen3 land/lander.py trunk_of (land/pushhook/landmerge.py trunk_destination and trunk_remote, fleetd/workread_landed.py
-/// declaration): the remote and branch a land pushes to, or why it never can.
 pub fn trunk_of(where_: &Path) -> Result<(String, String), String> {
     let (remote, destination) = trunk_declaration(where_)?;
     if remote == "." {
@@ -3290,9 +3077,6 @@ fn trunk_declaration(where_: &Path) -> Result<(String, String), String> {
     Ok((remote, destination))
 }
 
-/// gen3 land/pushhook/landmerge.py trunk_destination: the remote ref a push to the trunk names (`refs/heads/<branch>`), the
-/// branch the declaration names, a tracked origin/main in a clone declaring nothing, else the base branch; a declaration
-/// that does not read answers the base branch rather than guessing. The push rungs (commitguard rail_push.rs) read it.
 pub fn trunk_destination(where_: &Path) -> String {
     format!("refs/heads/{}", declared_parts(where_).1)
 }
@@ -3300,7 +3084,7 @@ pub fn trunk_destination(where_: &Path) -> String {
 /// The declared trunk's (remote, branch): the remote "" when the declaration does not read, "." for a local trunk.
 fn declared_parts(where_: &Path) -> (String, String) {
     let cfg = trunk_config_of(where_);
-    let current = if cfg.fab.iter().all(Vec::is_empty) { &cfg.helm } else { &cfg.fab };
+    let current = if cfg.fab.iter().all(Vec::is_empty) { &cfg.fleet_legacy } else { &cfg.fab };
     let names = ["fab.trunkRef", "fab.trunkRemote", "fab.trunkUrl"];
     let mut values: Vec<Option<String>> = Vec::new();
     let mut error = None;
@@ -3362,13 +3146,9 @@ fn declared_parts(where_: &Path) -> (String, String) {
     (remote, destination)
 }
 
-/// gen3 fleetd/workread_landed.py declaration, asked only whether one is made (land/landcheck.py _undeclared): Some(false)
-/// when the repository declares no trunk (fab.trunkRef empty or unset and fab.trunkRemote unset; the retired helm.trunk*
-/// set when no fab key is set), Some(true) when it does, None when the declaration does not read (a key holding several
-/// values), which the trunk step then names.
 fn declared(where_: &Path) -> Option<bool> {
     let cfg = trunk_config_of(where_);
-    let current = if cfg.fab.iter().all(Vec::is_empty) { &cfg.helm } else { &cfg.fab };
+    let current = if cfg.fab.iter().all(Vec::is_empty) { &cfg.fleet_legacy } else { &cfg.fab };
     if current.iter().any(|v| v.len() > 1) {
         return None;
     }
@@ -3387,7 +3167,6 @@ pub(crate) fn push_urls(where_: &Path, remote: &str, bound: Duration) -> Vec<Str
     once
 }
 
-/// gen3 land/lander.py _push_target_url: the one effective URL a push to `remote` writes to.
 pub(crate) fn push_url(where_: &Path, remote: &str, bound: Duration) -> Option<String> {
     let mut urls = push_urls(where_, remote, bound);
     (urls.len() == 1).then(|| urls.remove(0))
@@ -3443,7 +3222,6 @@ fn resolve_push_url(where_: &Path, remote: &str, branch: &str, bound: Duration) 
     if urls.len() == 1 { Ok(urls.remove(0)) } else { Err(Stop::new("push", format!("remote outcome UNKNOWN: {remote} has no single readable push destination"))) }
 }
 
-/// gen3 land/lander.py dead_destination: why a push to `remote` can never move `branch`, else None.
 pub(crate) fn dead_destination(where_: &Path, remote: &str, branch: &str, bound: Duration) -> Option<String> {
     dead_destination_urls(where_, remote, branch, &push_urls(where_, remote, bound))
 }
@@ -3463,7 +3241,7 @@ fn dead_destination_urls(where_: &Path, remote: &str, branch: &str, urls: &[Stri
     if bare.first().map(|b| b.to_lowercase()) == Some("true".into()) {
         return None;
     }
-    let head = std::fs::read_to_string(target.join(".git").join("HEAD")).ok()?;
+    let head = read_small_text(&target.join(".git").join("HEAD")).ok()?;
     if git::py_strip(&head).strip_prefix("ref: refs/heads/") != Some(branch) {
         return None;
     }
@@ -3477,7 +3255,6 @@ fn dead_destination_urls(where_: &Path, remote: &str, branch: &str, urls: &[Stri
     ))
 }
 
-/// gen3 land/lander.py runs_tests: None when the checkout's pre-push hook calls the push-tests rung, else why not.
 fn runs_tests(where_: &Path) -> Option<NoRung> {
     let hooks = checkout_root(where_)
         .and_then(|c| common_gitdir(&c))
@@ -3493,13 +3270,11 @@ fn runs_tests(where_: &Path) -> Option<NoRung> {
     let path = hooks.map(|h| h.join("pre-push"));
     let text = path.as_ref().and_then(|p| {
         use std::os::unix::fs::PermissionsExt;
-        let meta = std::fs::metadata(p).ok()?;
-        (meta.permissions().mode() & 0o111 != 0).then(|| std::fs::read(p).ok()).flatten()
+        let (bytes, _, meta) = fleetd_infra::fs::read_no_follow_meta(p, LANDER_META_READ_CAP, false).ok()?;
+        (meta.permissions().mode() & 0o111 != 0).then_some(bytes)
     });
     let Some(text) = text else { return Some(NoRung { why: "this checkout has no executable pre-push hook".into(), leak: false }) };
     let text = String::from_utf8_lossy(&text);
-    // Preserve the Gen3 declaration marker. Documentation mentioning the old Python
-    // path is not evidence of a call in the installed native hook.
     let called = text.lines().map(str::trim_start).any(|line| {
         line == "# fab_run_rung push-tests" || (!line.starts_with('#') && TEST_RUNG_CALLS.iter().any(|call| line.contains(call)))
     });
@@ -3520,10 +3295,6 @@ fn runs_tests(where_: &Path) -> Option<NoRung> {
 
 // ------------------------------------------------------------------------------------------- where the record lives
 
-/// gen3 fleetd/gitident.py _normalize_remote, as the land has always spelled it: the push-destination comparator
-/// ([`canonical_destination`], the station lock) and the persisted project keys below. Kept apart from
-/// fleetd-infra routeread's port on purpose: that one's scp and path rules answer some valid remotes differently, and a
-/// moved answer here moves a station lock or a state dir.
 pub(crate) fn normalize_remote(url: &str) -> String {
     let mut u = git::py_strip(url).to_owned();
     if u.is_empty() {
@@ -3556,9 +3327,6 @@ pub(crate) fn normalize_remote(url: &str) -> String {
     u.strip_suffix(".git").unwrap_or(u).to_lowercase()
 }
 
-/// gen3 fleetd/gitident.py project_identity, read as git reads the config (quoted values, inline comments, any case of
-/// section and key). Its digest names the land's state dir and a legacy dir's `.repo-id` must equal it, so it keeps
-/// these bytes; routeread's gen3 line reader is not a drop-in (persisted_keys_keep_the_landers_own_spelling_reads).
 pub(crate) fn project_identity(root: &Path) -> String {
     let real = realpath(root);
     match common_gitdir(&real) {
@@ -3579,7 +3347,6 @@ pub fn state_dir_path(fab_home: &Path, fleet_home: &Path, root: &Path) -> PathBu
     repo_state_dir(fab_home, &train_root(root, fleet_home)).join(".state").join("landfast")
 }
 
-/// gen3 fleetd/gitident.py repo_state_dir.
 pub(crate) fn repo_state_dir(fab_home: &Path, root: &Path) -> PathBuf {
     let base = root.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
     let digest = fleetd_infra::crypto::sha256_hex(project_identity(root).as_bytes());
@@ -3591,14 +3358,13 @@ pub(crate) fn repo_state_dir(fab_home: &Path, root: &Path) -> PathBuf {
     if !legacy.is_dir() {
         return keyed;
     }
-    match std::fs::read_to_string(legacy.join(".repo-id")) {
+    match read_small_text(&legacy.join(".repo-id")) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => legacy,
         Ok(owner) if !owner.trim().is_empty() && owner.trim() == project_identity(root) => legacy,
         _ => keyed,
     }
 }
 
-/// gen3 land/reads.py train_root: the checkout whose ledgers hold `root`'s reads, by the fleet's registry.
 pub(crate) fn train_root(root: &Path, fleet_home: &Path) -> PathBuf {
     let mut real = realpath(root);
     if let Some(common) = checkout_root(&real).and_then(|c| common_gitdir(&c)) {
@@ -3620,9 +3386,10 @@ pub(crate) fn train_root(root: &Path, fleet_home: &Path) -> PathBuf {
     }
 }
 
-/// gen3 land/reads.py _registered: the registered checkouts' real paths.
 fn registered(fleet_home: &Path) -> Vec<PathBuf> {
-    let Ok(raw) = std::fs::read(fleet_home.join("_global").join("registry.json")) else { return Vec::new() };
+    let path = fleet_home.join("_global").join("registry.json");
+    let Ok(target) = fleetd_infra::fs::shared_target(&path) else { return Vec::new() };
+    let Ok((raw, _)) = fleetd_infra::fs::read_no_follow(&target, LANDER_REGISTRY_READ_CAP, false) else { return Vec::new() };
     let Ok(doc) = serde_json::from_slice::<Value>(&raw) else { return Vec::new() };
     let rows: Vec<&Value> = match doc.get("projects") {
         Some(Value::Object(m)) => m.values().collect(),
@@ -3739,8 +3506,6 @@ mod tests {
             assert_eq!(push_attribution(code, false, true, "candidate", "descendant"), Some(Carried("descendant")));
             assert_eq!(push_attribution(code, true, true, "candidate", "descendant"), Some(Carried("descendant")));
         }
-        // An unsuccessful push, and the destination holds exactly the head: on main, but the writer is proved only by
-        // git's own acceptance line (gen3 12-02: a lost client status still wrote the ref; a git that sent nothing did not).
         for code in [1, -1] {
             assert_eq!(push_attribution(code, false, true, "candidate", "candidate"), Some(Landed { writer_proved: false }));
             assert_eq!(push_attribution(code, true, true, "candidate", "candidate"), Some(Landed { writer_proved: true }));
@@ -3778,8 +3543,7 @@ mod tests {
         assert_eq!(push_reported_destination(&["To /tmp/a.git".into(), "To /tmp/b.git".into()]), Some("/tmp/b.git"));
         assert_eq!(push_reported_destination(&["error: failed to push some refs to '/tmp/b.git'".into()]), Some("/tmp/b.git"));
         assert_eq!(push_reported_destination(&["Everything up-to-date".into()]), None);
-        // git prints an scp destination with no `user@` (12-11 06:00Z: "git push reported target
-        // github.com:example-org-community-dev/clockdag-protocol.git"); it is the scp URL it pushed to, and no other.
+        // git prints an scp destination with no `user@`; it is the scp URL it pushed to, and no other.
         let scp = "git@example.invalid:org/repo.git";
         assert_eq!(git_anonymized(scp), "example.invalid:org/repo.git");
         assert_eq!(canonical_destination(w, "example.invalid:org/repo.git"), canonical_destination(w, &git_anonymized(scp)));
@@ -3829,10 +3593,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// The keys the land persists (its state dir's `<base>-<8 hex>` name, a legacy dir's `.repo-id`) and its push
-    /// destination verdicts answer each valid spelling as the lander answered it at f3b169446. fleetd-infra routeread's
-    /// gen3 line reader answers the quoted, commented and capitalized ones (and a unicode scp user) differently, so a
-    /// lander folded onto it would move a project's state dir and its station lock.
+    /// The keys the land persists (its state dir's `<base>-<8 hex>` name, a legacy dir's `.repo-id`) and its push destination verdicts answer each valid spelling as the lander answered it at f3b169446.
     #[test]
     fn persisted_keys_keep_the_landers_own_spelling_reads() {
         let home = std::env::temp_dir().join(format!("lander-keys-{}", std::process::id()));
@@ -4046,9 +3807,6 @@ mod unshallow_helper_tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
-    /// neon 197ecc6e P1 (lander.rs whole_history): the repository a land keeps holds helpers that read .git/shallow when
-    /// they started. An unshallow that leaves those helpers kept leaves every later read on the cut history; the
-    /// unshallow drops the kept repository, so the next read is a new one.
     #[test]
     fn an_unshallow_drops_the_kept_repository_and_its_helpers() {
         let root = std::env::temp_dir().join(format!("lander-unshallow-{}", std::process::id()));
@@ -4067,6 +3825,254 @@ mod unshallow_helper_tests {
         assert!(shallow_cut(&work, Duration::from_secs(10)).is_none(), "the checkout is whole after the unshallow: {say:?}");
         let next = lander.repo(&checkout_root(&work).unwrap());
         assert!(!Arc::ptr_eq(&kept, &next), "the repository kept over the shallow cut must not answer after the unshallow");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn wave6_symlink_reads_fail_closed() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = std::env::temp_dir().join(format!("lander-wave6-symlink-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+
+        // 1. git_dir refuses a symlinked .git pointer file.
+        let wt_co = root.join("wt-co");
+        let real_gitdir = root.join("real-gitdir");
+        std::fs::create_dir_all(&wt_co).unwrap();
+        std::fs::create_dir_all(&real_gitdir).unwrap();
+        let real_dot = root.join("real-dotgit");
+        std::fs::write(&real_dot, format!("gitdir: {}\n", real_gitdir.display())).unwrap();
+        std::os::unix::fs::symlink(&real_dot, wt_co.join(".git")).unwrap();
+        assert!(git_dir(&wt_co).is_none(), "git_dir must refuse a symlinked .git file");
+
+        // 2. common_gitdir refuses a symlinked commondir file.
+        let co = root.join("co-commondir");
+        std::fs::create_dir_all(co.join(".git")).unwrap();
+        let real_common = root.join("real-commondir");
+        std::fs::write(&real_common, "../other\n").unwrap();
+        std::os::unix::fs::symlink(&real_common, co.join(".git").join("commondir")).unwrap();
+        assert!(common_gitdir(&co).is_none(), "common_gitdir must refuse a symlinked commondir");
+
+        // 3. current_branch refuses a symlinked HEAD file.
+        let co_head = root.join("co-head");
+        std::fs::create_dir_all(co_head.join(".git")).unwrap();
+        let real_head = root.join("real-head");
+        std::fs::write(&real_head, "ref: refs/heads/feat\n").unwrap();
+        std::os::unix::fs::symlink(&real_head, co_head.join(".git").join("HEAD")).unwrap();
+        assert!(current_branch(&co_head).is_none(), "current_branch must refuse a symlinked HEAD");
+
+        // 4. config_values refuses a symlinked config file.
+        let real_cfg = root.join("real.gitconfig");
+        std::fs::write(&real_cfg, "[core]\n\tbare = true\n").unwrap();
+        let link_cfg = root.join("link.gitconfig");
+        std::os::unix::fs::symlink(&real_cfg, &link_cfg).unwrap();
+        assert!(
+            config_values(&link_cfg, "core.bare").is_empty(),
+            "config_values must refuse a symlinked config file"
+        );
+
+        // 5. base_branch refuses a symlinked refs/remotes/origin/HEAD.
+        let co_base = root.join("co-base");
+        std::fs::create_dir_all(co_base.join(".git/refs/remotes/origin")).unwrap();
+        let real_origin_head = root.join("real-origin-head");
+        std::fs::write(&real_origin_head, "ref: refs/remotes/origin/trunk\n").unwrap();
+        std::os::unix::fs::symlink(
+            &real_origin_head,
+            co_base.join(".git/refs/remotes/origin/HEAD"),
+        )
+        .unwrap();
+        assert_eq!(
+            base_branch(&co_base),
+            "main",
+            "base_branch must not follow a symlinked refs/remotes/origin/HEAD"
+        );
+
+        // 6. dead_destination_urls refuses a symlinked destination .git/HEAD.
+        let dest = root.join("dest-co");
+        std::fs::create_dir_all(dest.join(".git")).unwrap();
+        std::fs::write(dest.join(".git/config"), "[core]\n\tbare = false\n").unwrap();
+        let real_dest_head = root.join("real-dest-head");
+        std::fs::write(&real_dest_head, "ref: refs/heads/main\n").unwrap();
+        std::os::unix::fs::symlink(&real_dest_head, dest.join(".git/HEAD")).unwrap();
+        assert!(
+            dead_destination_urls(&co_head, "origin", "main", &[dest.to_string_lossy().into_owned()])
+                .is_none(),
+            "dead_destination_urls must refuse a symlinked destination HEAD"
+        );
+
+        // 7. runs_tests refuses a symlinked pre-push hook.
+        let co_hook = root.join("co-hook");
+        std::fs::create_dir_all(co_hook.join(".git/hooks")).unwrap();
+        let real_hook = root.join("real-pre-push");
+        std::fs::write(&real_hook, "#!/bin/sh\n# fab_run_rung push-tests\n").unwrap();
+        let mut perms = std::fs::metadata(&real_hook).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&real_hook, perms).unwrap();
+        std::os::unix::fs::symlink(&real_hook, co_hook.join(".git/hooks/pre-push")).unwrap();
+        assert!(
+            runs_tests(&co_hook).is_some(),
+            "runs_tests must refuse a symlinked pre-push hook"
+        );
+
+        // 8. repo_state_dir refuses a symlinked legacy .repo-id file.
+        let fab_home = root.join("fab-home");
+        let co_state = root.join("co-state");
+        std::fs::create_dir_all(co_state.join(".git")).unwrap();
+        let legacy = fab_home.join("co-state");
+        std::fs::create_dir_all(&legacy).unwrap();
+        let real_id = root.join("real-repo-id");
+        std::fs::write(&real_id, format!("{}\n", project_identity(&co_state))).unwrap();
+        std::os::unix::fs::symlink(&real_id, legacy.join(".repo-id")).unwrap();
+        assert_ne!(
+            repo_state_dir(&fab_home, &co_state),
+            legacy,
+            "repo_state_dir must refuse a symlinked legacy .repo-id"
+        );
+
+        // 9. registered refuses a registry.json symlink pointing to a directory.
+        let fleet_home = root.join("fleet-home");
+        std::fs::create_dir_all(fleet_home.join("_global")).unwrap();
+        let reg_dir = root.join("reg-dir");
+        std::fs::create_dir_all(&reg_dir).unwrap();
+        std::os::unix::fs::symlink(&reg_dir, fleet_home.join("_global/registry.json")).unwrap();
+        assert!(
+            registered(&fleet_home).is_empty(),
+            "registered must refuse a registry.json symlink to a directory"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn lander_meta_reads_refuse_symlinks_and_oversized_files() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let root = std::env::temp_dir().join(format!("lander-meta-hardening-{}-{nanos}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let repo = root.join("repo");
+        let hooks = repo.join(".git").join("hooks");
+        std::fs::create_dir_all(&hooks).unwrap();
+        std::fs::write(repo.join(".git").join("HEAD"), "ref: refs/heads/main\n").unwrap();
+        std::fs::write(repo.join(".git").join("config"), "[core]\n\tbare = false\n").unwrap();
+
+        // 1. runs_tests must refuse a symlinked pre-push hook pointing outside.
+        let outside_hook = root.join("outside-pre-push");
+        std::fs::write(&outside_hook, "#!/bin/sh\n# fab_run_rung push-tests\n").unwrap();
+        std::fs::set_permissions(&outside_hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let hook_path = hooks.join("pre-push");
+        symlink(&outside_hook, &hook_path).unwrap();
+        assert!(
+            runs_tests(&repo).is_some(),
+            "runs_tests must refuse a symlinked pre-push hook"
+        );
+        std::fs::remove_file(&hook_path).unwrap();
+
+        // 2. runs_tests must refuse an oversized regular pre-push hook (> 1 MiB).
+        let mut huge = b"#!/bin/sh\n# fab_run_rung push-tests\n".to_vec();
+        huge.resize((1 << 20) + 64, b' ');
+        std::fs::write(&hook_path, &huge).unwrap();
+        std::fs::set_permissions(&hook_path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(
+            runs_tests(&repo).is_some(),
+            "runs_tests must refuse an oversized pre-push hook"
+        );
+        std::fs::remove_file(&hook_path).unwrap();
+
+        // 3. common_gitdir must return None (never follow or fail open) when commondir is a symlink.
+        let wt = root.join("wt");
+        let wt_gitdir = root.join("wt-gitdir");
+        let outside_common = root.join("outside-common");
+        std::fs::create_dir_all(&wt).unwrap();
+        std::fs::create_dir_all(&wt_gitdir).unwrap();
+        std::fs::create_dir_all(&outside_common).unwrap();
+        std::fs::write(wt.join(".git"), format!("gitdir: {}\n", wt_gitdir.display())).unwrap();
+        let outside_commondir_file = root.join("commondir-target");
+        std::fs::write(&outside_commondir_file, format!("{}\n", outside_common.display())).unwrap();
+        symlink(&outside_commondir_file, wt_gitdir.join("commondir")).unwrap();
+        assert_eq!(common_gitdir(&wt), None, "common_gitdir must refuse a symlinked commondir");
+        std::fs::remove_file(wt_gitdir.join("commondir")).unwrap();
+        symlink(root.join("missing-commondir"), wt_gitdir.join("commondir")).unwrap();
+        assert_eq!(common_gitdir(&wt), None, "common_gitdir must not fail open on a dangling commondir symlink");
+
+        // 4. current_branch must refuse a symlinked HEAD.
+        let outside_head = root.join("outside-head");
+        std::fs::write(&outside_head, "ref: refs/heads/spoofed\n").unwrap();
+        symlink(&outside_head, wt_gitdir.join("HEAD")).unwrap();
+        assert_eq!(current_branch(&wt), None, "current_branch must refuse a symlinked HEAD");
+
+        // 5. config_values must refuse a symlinked config file.
+        let outside_cfg = root.join("outside-config");
+        std::fs::write(&outside_cfg, "[core]\n\tbare = true\n").unwrap();
+        let cfg_link = root.join("config-link");
+        symlink(&outside_cfg, &cfg_link).unwrap();
+        assert!(config_values(&cfg_link, "core.bare").is_empty(), "config_values must refuse a symlinked config");
+
+        // 6. state_dir must refuse a symlinked legacy/.repo-id and use keyed instead.
+        let fab = root.join("fab");
+        let legacy = fab.join("repo");
+        std::fs::create_dir_all(&legacy).unwrap();
+        let outside_id = root.join("outside-repo-id");
+        std::fs::write(&outside_id, format!("{}\n", project_identity(&repo))).unwrap();
+        symlink(&outside_id, legacy.join(".repo-id")).unwrap();
+        assert_ne!(repo_state_dir(&fab, &repo), legacy, "repo_state_dir must refuse a symlinked legacy/.repo-id");
+
+        let fleet = root.join("fleet");
+        let global = fleet.join("_global");
+        std::fs::create_dir_all(&global).unwrap();
+        let real_reg = root.join("shared-registry.json");
+        let reg_doc = json!({"projects": {"p": {"path": repo.display().to_string()}}});
+        std::fs::write(&real_reg, serde_json::to_vec(&reg_doc).unwrap()).unwrap();
+        symlink(&real_reg, global.join("registry.json")).unwrap();
+        assert!(registered(&fleet).contains(&realpath(&repo)), "registered must follow shared_target regular-file symlink");
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn active_claim_handles_multibyte_utf8_lease_without_panicking() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let root = std::env::temp_dir().join(format!("lander-redread-utf8-{}-{nanos}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let fleet = root.join("fleet");
+        let fab = root.join("fab");
+        let repo = root.join("repo");
+        std::fs::create_dir_all(&fleet).unwrap();
+        std::fs::create_dir_all(&fab).unwrap();
+        std::fs::create_dir_all(repo.join(".git")).unwrap();
+        // 'a' (1 byte) + 4x 'é' (2 bytes each) => byte 8 falls mid-character of the 4th 'é'.
+        let lease = "aéééé-tail";
+        let lease_prefix: String = lease.chars().take(8).collect();
+        std::fs::write(
+            repo.join(".git").join("config"),
+            format!("[branch \"lane/utf8-lane\"]\n\tfabLeaseHolder = seat-a\n\tfabLeaseId = {lease_prefix}\n\tfabLeaseGeneration = 1\n"),
+        )
+        .unwrap();
+        let lander = Lander::new(&fleet, &fab);
+        let claims_path = lander.claims_file().unwrap();
+        std::fs::create_dir_all(claims_path.parent().unwrap()).unwrap();
+        let common = common_gitdir(&repo).unwrap();
+        let claims = json!({
+            "worktree:repo:utf8-lane": {
+                "exp_wall": now() + 3600.0,
+                "repo": common.display().to_string(),
+                "holder": "seat-a",
+                "lease": lease,
+                "generation": 1,
+                "fence": 1
+            }
+        });
+        std::fs::write(&claims_path, serde_json::to_vec(&claims).unwrap()).unwrap();
+        assert_eq!(
+            redread::active_claim(&lander, &repo, "utf8-lane"),
+            Some(("seat-a".to_owned(), "utf8-lane".to_owned())),
+            "active_claim must compare char-safe lease prefix without panicking on multibyte UTF-8"
+        );
         let _ = std::fs::remove_dir_all(&root);
     }
 }

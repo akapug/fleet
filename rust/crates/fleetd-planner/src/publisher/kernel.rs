@@ -1,7 +1,3 @@
-//! The even-pace kernel (gen3 fleetd/pacecore.py, PURE): one quota pool's even pace, actual burn, refill-aware runout,
-//! sustainable rate and verdict, from family-neutral account records an adapter made (`super::adapters`). UNKNOWN is never
-//! 0, percent is never summed across plan sizes, and no address reaches a record. Records are gen3's dicts as JSON objects,
-//! so the record the publisher writes is the shape every reader (`crate::pools`, `crate::rooms`) already judges.
 
 use super::{n, obj, round, text, Cfg};
 use serde_json::{json, Map, Value};
@@ -19,7 +15,6 @@ const REFILLED: &str = "refilled";
 
 pub type Row = (Value, Value);
 
-/// gen3 `label_hours` over burnread `_label_seconds`: `5h`, `7d`, `30m`, `2w`, or the named `free-limit` (one hour).
 pub fn label_hours(kind: &Value) -> Option<f64> {
     let t = kind.as_str()?.trim();
     if t == "free-limit" {
@@ -69,19 +64,12 @@ fn state(m: &Value) -> &str {
     m["effective_plan"]["state"].as_str().unwrap_or_default()
 }
 
-/// gen3 `_sizes`: ({key: size} of each member whose size is proven or estimated, refusal); see `sized`.
 pub fn sizes(members: &[Value], weights: &BTreeMap<String, f64>) -> (BTreeMap<String, f64>, Option<String>) {
     let (out, refused, _) = sized(members, weights);
     (out, refused)
 }
 
-/// `sizes` and the keys whose size is ESTIMATED. An unsized member (a named plan whose size no weight declares and no
-/// tokens-per-percent measured) counts its room at the median size of the members whose size WAS measured, said
-/// `estimated`, never at zero (live 12-10 02:30Z: codex pool "0% left, SPENT", mode EMPTY, while cto@'s pro account stood at
-/// 48% used with its tokens-per-percent unmeasured; the class of 11-30's Morph Flash cap: an unmeasured meter read as a
-/// measured zero). With no measured member there is no estimate: the member is left out and said beside the sum (gen3
-/// 4d2f7ef3bc), refused only when no member is sized. A member whose policy is authored (`active`) or that names no plan
-/// is never estimated.
+/// `sizes` and the keys whose size is ESTIMATED.
 pub fn sized(members: &[Value], weights: &BTreeMap<String, f64>) -> (BTreeMap<String, f64>, Option<String>, Vec<String>) {
     let plan = |m: &Value| m["plan"].as_str().filter(|p| !p.is_empty()).map(str::to_lowercase);
     let named: BTreeSet<String> = members.iter().filter_map(plan).collect();
@@ -150,7 +138,6 @@ fn key(m: &Value) -> String {
     text(&m["key"])
 }
 
-/// gen3 `_drain_order`: earliest reset first (or most headroom), `evenpace.drain_pin` members first.
 fn drain_order(cfg: &Cfg, rows: &[Row], sizes: &BTreeMap<String, f64>) -> Vec<Row> {
     let reset = |r: &Row| (n(&r.1["reset_at"]).is_none(), n(&r.1["reset_at"]).unwrap_or(0.0), text(&r.0["label"]));
     let mut keys = rows.to_vec();
@@ -182,8 +169,6 @@ fn confidence(m: &Value) -> Option<f64> {
     n(&m["effective_plan"]["confidence_until"])
 }
 
-/// gen3 `_runout`: EDF spend of current headroom with expiring room and authorized refills, the instant it runs out
-/// THROUGH `until`, or None.
 fn runout(rows: &[Row], sizes: &BTreeMap<String, f64>, rate: f64, now: f64, until: f64, reserve: f64) -> Option<f64> {
     let mut room_of: BTreeMap<String, f64> = rows.iter()
         .map(|(m, w)| (key(m), sizes[&key(m)] * room(w) + n(&m["credit_pct"]).unwrap_or(0.0))).collect();
@@ -227,8 +212,6 @@ fn runout(rows: &[Row], sizes: &BTreeMap<String, f64>, rate: f64, now: f64, unti
     None
 }
 
-/// gen3 `forecast`: THE whole-pool forecast, every member's room now and its dated refill walked in time order at the
-/// measured pace; `first` (the active account's key) draws first. PURE.
 #[allow(clippy::too_many_arguments)]
 pub fn forecast(rows: &[Row], sizes: &BTreeMap<String, f64>, rate: Option<f64>, now: f64, hours: f64, reserve: f64,
                 credit: f64, why: Option<String>, first: Option<&str>, stranded: &[Value], gaps: &[String]) -> Value {
@@ -349,7 +332,6 @@ pub fn forecast(rows: &[Row], sizes: &BTreeMap<String, f64>, rate: Option<f64>, 
     out
 }
 
-/// gen3 `_sustainable`: bounds on the maximum constant safe rate, refill timing included.
 fn sustainable(cfg: &Cfg, rows: &[Row], sizes: &BTreeMap<String, f64>, now: f64, at: f64, reserve: f64) -> (f64, f64) {
     let (mut lo, mut hi) = (0.0, sizes.values().sum::<f64>() * 200.0 / ((at - now) / HOUR));
     for _ in 0..cfg.solve_iterations {
@@ -359,7 +341,6 @@ fn sustainable(cfg: &Cfg, rows: &[Row], sizes: &BTreeMap<String, f64>, now: f64,
     (lo, hi)
 }
 
-/// gen3 `_constraint_forecasts`: every other acquired window, each in its OWN units.
 fn constraint_forecasts(members: &[Value], sizes: &BTreeMap<String, f64>, now: f64, through: f64, hours: f64) -> Vec<Value> {
     let windows = |m: &Value| m["windows"].as_array().cloned().unwrap_or_default();
     let mut kinds: Vec<String> = members.iter().flat_map(windows)
@@ -412,7 +393,6 @@ fn member_evidence_until(cfg: &Cfg, m: &Value, hours: f64, now: f64) -> Value {
     json!(hold.map_or(end, |h| end.max(h)))
 }
 
-/// gen3 `aged_reading`: a stale reading is an aged reading, never an absent one.
 fn aged_reading(w: &Value, at: Option<f64>, now: f64, refilled: Option<f64>) -> Option<Value> {
     let (used, reset) = (n(&w["used_pct"]), n(&w["reset_at"]));
     let at = at.filter(|a| *a <= now)?;
@@ -428,7 +408,6 @@ fn fresh_of(m: &Value, now: f64) -> bool {
     m.get("evidence_until").is_none() || n(&m["evidence_until"]).is_some_and(|u| now < u)
 }
 
-/// gen3 `account_details`: the pool's complete account projection, including accounts it cannot draw.
 fn account_details(members: &[Value], hours: f64, now: f64) -> Vec<Value> {
     members.iter().map(|m| {
         let null = Value::Null;
@@ -465,7 +444,6 @@ fn wall_only(why: &Value, used: &Value) -> bool {
     t.starts_with("weekly_all") || t.starts_with("walled") || t.is_empty() && n(used).unwrap_or(0.0) >= 100.0
 }
 
-/// The member's takeability: read now, else its last read, else the pool's carried answer (gen3 `_assumed_member`).
 fn takeability(m: &Value, seen: &Value) -> (Value, Value, &'static str) {
     if m["usable"].is_boolean() {
         return (m["usable"].clone(), m["unusable_why"].clone(), "read now");
@@ -479,7 +457,6 @@ fn takeability(m: &Value, seen: &Value) -> (Value, Value, &'static str) {
     (Value::Null, Value::Null, "read now")
 }
 
-/// gen3 `_assumed_member`: a stale member is UNKNOWN with its age; the one assumption is a wall (or the owner's reading).
 fn assumed_member(cfg: &Cfg, m: &Value, w: &Value, now: f64, seen: &Value) -> Result<(Value, Value, Value), String> {
     let base = format!("reading aged ({})", w["why"].as_str().unwrap_or("no live window"));
     if !cfg.assume_stale || m["assumable"] != true {
@@ -529,7 +506,6 @@ fn assumed_member(cfg: &Cfg, m: &Value, w: &Value, now: f64, seen: &Value) -> Re
     Ok((member, primary, record))
 }
 
-/// gen3 `_lifted`: the wall lifts at a passed reset; the level stays unread.
 fn lifted(cfg: &Cfg, m: &Value, w: &Value, now: f64, seen: &Value) -> Option<Value> {
     if !cfg.assume_stale || m["assumable"] != true {
         return None;
@@ -574,7 +550,6 @@ fn member_seen(members: &[Value], seen: &Map<String, Value>, assumed: &[Value], 
 }
 
 
-/// gen3 `_undrawn`: every member the head counts that its draw does not list, each with why and its share.
 fn undrawn(members: &[Value], rows: &[Row], takeable: &[Row], sizes: &BTreeMap<String, f64>, out: &Value) -> Vec<Value> {
     let drawn: BTreeSet<String> = out["draw"].as_array().into_iter().flatten().map(|d| text(&d["label"])).collect();
     let mut unread: BTreeMap<String, Value> = BTreeMap::new();
@@ -606,7 +581,6 @@ fn undrawn(members: &[Value], rows: &[Row], takeable: &[Row], sizes: &BTreeMap<S
     }).collect()
 }
 
-/// gen3 `_scheduled_refill`: only the adapter's authorized quota-only wall supplies a future refill.
 fn scheduled_refill(m: &Value, w: &Value, now: f64) -> bool {
     let walled = m["assumed"] == WALLED;
     let policy = &m["effective_plan"];
@@ -617,7 +591,31 @@ fn scheduled_refill(m: &Value, w: &Value, now: f64) -> bool {
         && (walled || n(&m["evidence_until"]).is_some_and(|e| e > now))
 }
 
-/// gen3 `_limit_resets`: unused manual resets are contingent room, never measured quota.
+/// The weekly resets the pool's own auto-reset will spend, counted as promised room without a
+/// `capacity.promised_resets` row: a selected pooled codex account holding an earned reset credit
+/// (`credits_held`, the vendor's available count) whose natural weekly reset is further than
+/// `codex.autoreset.min_days_left` away, counted only while `codex.autoreset.enabled`. The pass
+/// spends at most one credit a pass and only on an empty week, so this is contingent supply like a
+/// promise, never measured quota; once the credit is spent the next reading drops the count by itself.
+/// By holder (member key -> credits): the modes size each credit by its holder's share of the pool's
+/// largest week (modes.rs earned_resets), so a small team account's credit is never a whole week.
+fn earned_weekly_resets(cfg: &Cfg, family: &str, members: &[Value], hours: f64, now: f64) -> BTreeMap<String, i64> {
+    if family != "codex" || !cfg.settings.flag("codex.autoreset.enabled") {
+        return BTreeMap::new();
+    }
+    let floor_s = cfg.settings.number("codex.autoreset.min_days_left").unwrap_or(3.0) * 86400.0;
+    members.iter()
+        .filter(|m| m["selected"] == true
+            && n(&m["credits"]["reset credits"]).unwrap_or(0.0) > 0.0
+            && window_of(m, hours).and_then(|w| n(&w["reset_at"])).is_some_and(|r| r > now + floor_s))
+        .map(|m| (key(m), n(&m["credits"]["reset credits"]).unwrap_or(0.0).round() as i64))
+        .filter(|(_, c)| *c > 0)
+        .fold(BTreeMap::new(), |mut by, (k, c)| {
+            *by.entry(k).or_insert(0) += c;
+            by
+        })
+}
+
 fn limit_resets(cfg: &Cfg, family: &str, members: &[Value], now: f64, owner: Option<&Value>) -> Value {
     let (mut accounts, mut totals) = (Vec::new(), Map::new());
     let usable: Vec<&Value> = members.iter().filter(|m| m["usable"] == true).collect();
@@ -663,7 +661,6 @@ pub struct PoolArgs<'a> {
     pub owner_resets: Option<Value>,
 }
 
-/// gen3 `pool_pace`: one pool's even pace, actual burn, ratio, wall check and draw.
 pub fn pool_pace(cfg: &Cfg, a: PoolArgs, members: &[Value], now: f64) -> Value {
     let hours = a.hours;
     let mut members: Vec<Value> = members.iter()
@@ -706,6 +703,7 @@ pub fn pool_pace(cfg: &Cfg, a: PoolArgs, members: &[Value], now: f64) -> Value {
         "leg_ratio": null, "evidence_until": ends.iter().cloned().fold(now + cfg.max_age_s, f64::min),
         "reserve_pct": cfg.reserve_pct, "burn_span_h": cfg.dry_window.1 as f64 / HOUR,
         "rate_basis": RATE_BASIS.replace("{}", &cfg.dry_window.0), "banked": [], "measured_keys": [], "limit_resets": resets,
+        "earned_weekly_resets": 0, "earned_weekly_resets_by_member": {},
         "member_policy": members.iter().map(|m| (key(m), m["effective_plan"].clone())).collect::<Map<_, _>>(),
         "account_details": account_details(&members, hours, now),
         "failover_order": failover, "failover_basis": basis,
@@ -743,9 +741,22 @@ pub fn pool_pace(cfg: &Cfg, a: PoolArgs, members: &[Value], now: f64) -> Value {
                "pct_per_h": n(&w["pct_per_h"]), "why": unsized_why(m)})
     }).collect::<Vec<_>>());
     members.retain(|m| sizes.contains_key(&key(m)));
+    let earned = earned_weekly_resets(cfg, a.family, &members, hours, now);
+    out["earned_weekly_resets"] = json!(earned.values().sum::<i64>());
+    out["earned_weekly_resets_by_member"] = json!(earned);
     let count = members.len();
     out["normalised"] = json!(sizes.values().any(|w| *w != 1.0));
-    out["unit_basis"] = json!({"window_h": hours, "sizes": sizes.iter().map(|(k, v)| json!([k, v])).collect::<Vec<_>>()});
+    // The weight basis beside the sizes, so a reader weighting by member (modes.rs promised resets) can say which size
+    // was MEASURED (tokens-per-percent, weight_source "measured") and which is sized()'s measured-median ESTIMATE.
+    let mut weight_measured: Vec<String> = members.iter().filter(|m| m["weight_source"] == "measured").map(key)
+        .filter(|k| sizes.contains_key(k)).collect();
+    weight_measured.sort();
+    out["unit_basis"] = json!({"window_h": hours, "sizes": sizes.iter().map(|(k, v)| json!([k, v])).collect::<Vec<_>>(),
+        "measured": weight_measured, "estimated": estimated});
+    // login digest -> member key: capacity.promised_resets names the account by its login (an email), hashed by
+    // credhomes::login_digest; unit_basis keys are the opaque member keys, and the raw login is never published.
+    out["member_logins"] = json!(members.iter().filter_map(|m| m["login_digest"].as_str().filter(|l| !l.is_empty())
+        .map(|l| (l.to_owned(), json!(key(m))))).collect::<Map<_, _>>());
     let zero_ok = carries_base(&members, hours, now) && cfg.assume_zero_supply;
     let seen_map = seen.as_object().cloned().unwrap_or_default();
     let (mut rows, mut resolved, mut assumed, mut lifted_rows, mut unread, mut measured) =
@@ -803,8 +814,6 @@ pub fn pool_pace(cfg: &Cfg, a: PoolArgs, members: &[Value], now: f64) -> Value {
             }
         }
         resolved.push(m.clone());
-        // A banked reset's provenance is the Claude adapter's (gen3 `_valid_bank`); gen5 publishes no banked proof, so a
-        // window that carries one reads its provenance UNKNOWN, as gen3 reads an unbound proof.
         if !w["banked"].is_null() {
             unread.push(json!({"label": m["label"], "why": "banked reset provenance UNKNOWN"}));
             w["banked"] = Value::Null;
@@ -1100,7 +1109,6 @@ pub fn pool_pace(cfg: &Cfg, a: PoolArgs, members: &[Value], now: f64) -> Value {
 }
 
 
-/// gen3 `group`: members by override; grouping never grants eligibility. A homed account is its project's DETAIL pool.
 pub fn group(family: &str, accounts: Vec<Value>, cfg: &Cfg) -> BTreeMap<(String, String), Vec<Value>> {
     let mut out: BTreeMap<(String, String), Vec<Value>> = BTreeMap::new();
     for mut a in accounts {
@@ -1118,8 +1126,6 @@ pub fn group(family: &str, accounts: Vec<Value>, cfg: &Cfg) -> BTreeMap<(String,
     out
 }
 
-/// gen3 `history_points`: history rows -> {account: [(ts, used_pct, reset_at)]} oldest first, for one gauge, counting a row
-/// only when the probe read it (its status starts with one of `statuses`).
 pub fn history_points(rows: &[Value], label: &str, provider: &str, statuses: &[&str]) -> BTreeMap<String, Vec<(f64, f64, Option<f64>)>> {
     let mut out: BTreeMap<String, Vec<(f64, f64, Option<f64>)>> = BTreeMap::new();
     for row in rows {
@@ -1140,7 +1146,6 @@ pub fn history_points(rows: &[Value], label: &str, provider: &str, statuses: &[&
     out
 }
 
-/// gen3 `evidence_until`: the original observation's and its supporting set's deadlines, never publication age.
 pub fn evidence_until(cfg: &Cfg, points: &[(f64, f64, Option<f64>)], now: f64, measured: Option<f64>, max_age: f64) -> Option<f64> {
     let measured = measured.filter(|m| (0.0..=now).contains(m))?;
     let mut sorted = points.to_vec();
@@ -1151,7 +1156,6 @@ pub fn evidence_until(cfg: &Cfg, points: &[(f64, f64, Option<f64>)], now: f64, m
     Some(end.next_up())
 }
 
-/// gen3 `bound_account`: one account record bound to its plan policy.
 #[allow(clippy::too_many_arguments)]
 pub fn bound_account(rec: &Value, label: &str, key: &str, wins: Vec<Value>, pool: &str, usable: Option<bool>, actionable: bool,
                      reason: Option<String>, credits: Value, families: Vec<Value>, weight: Option<f64>, selected: Option<bool>,
@@ -1177,5 +1181,55 @@ mod hardening_tests {
         assert_eq!(label_hours(&json!("24—")), None);
         assert_eq!(label_hours(&json!("5h")), Some(5.0));
         assert_eq!(label_hours(&json!("free-limit")), Some(1.0));
+    }
+
+    #[test]
+    fn earned_weekly_resets_counts_only_enabled_codex_credits_beyond_the_floor() {
+        let now = 1_800_000_000.0;
+        let member = |key: &str, credits: f64, reset_at: f64, selected: bool| json!({
+            "key": key, "selected": selected, "credits": {"reset credits": credits},
+            "windows": [{"kind": "7d", "reset_at": reset_at}]});
+        let members = vec![
+            member("m-held", 1.0, now + 5.0 * 86400.0, true),  // earned, beyond the 3-day floor
+            member("m-soon", 2.0, now + 2.0 * 86400.0, true),  // earned but inside the floor
+            member("m-out", 1.0, now + 5.0 * 86400.0, false),  // not a pooled member
+            member("m-none", 0.0, now + 5.0 * 86400.0, true),  // no credit held
+            json!({"selected": true, "credits": {"reset credits": 1.0},
+                   "windows": [{"kind": "5h", "reset_at": now + 5.0 * 86400.0}]}), // no weekly window
+        ];
+        let off = Cfg::of(&crate::settings::Settings::empty());
+        assert!(earned_weekly_resets(&off, "codex", &members, 168.0, now).is_empty(), "disabled reads nothing");
+        let mut doc = Map::new();
+        doc.insert("codex.autoreset.enabled".to_owned(), json!(true));
+        let on = Cfg::of(&crate::settings::Settings::from_doc(doc));
+        assert_eq!(earned_weekly_resets(&on, "codex", &members, 168.0, now), BTreeMap::from([("m-held".to_owned(), 1)]),
+                   "only the eligible credit counts, by its holder");
+        assert!(earned_weekly_resets(&on, "anthropic", &members, 168.0, now).is_empty(), "codex only");
+    }
+
+    /// fleet-seats-expert privacy finding on the promised-reset weighting: member_logins keys are the login's
+    /// one-way digest (credhomes::login_digest), never the login itself — account emails are private.
+    #[test]
+    fn member_logins_publish_only_login_digests_never_the_login() {
+        use crate::settings::Settings;
+        let cfg = Cfg::of(&Settings::empty());
+        let member = |key: &str, label: &str, login: &str, weight: f64| json!({
+            "key": key, "label": label, "login_digest": crate::credhomes::login_digest(login),
+            "plan": "pro", "effective_plan": {"state": "ok"}, "authority": true, "selected": true,
+            "capacity_weight": weight, "weight_source": "measured", "windows": [], "usable": true});
+        let members = vec![
+            member("0123456789abcdef", "account one", "cto@example.com", 1.0),
+            member("fedcba9876543210", "account two", "dev@example.com", 0.2),
+        ];
+        let args = PoolArgs { name: "codex pool".into(), family: "codex", hours: 168.0, why: None,
+            horizon: None, prior: None, scope: SHARED, pool_id: "codex pool".into(), owner_resets: None };
+        let out = pool_pace(&cfg, args, &members, 1_000_000.0);
+        let logins = out["member_logins"].as_object().expect("member_logins published");
+        assert_eq!(logins.len(), 2);
+        assert_eq!(logins[&crate::credhomes::login_digest("cto@example.com")], "0123456789abcdef");
+        assert_eq!(logins[&crate::credhomes::login_digest("dev@example.com")], "fedcba9876543210");
+        let rendered = out.to_string();
+        assert!(!rendered.contains('@'), "a raw login leaked into the pool record: {rendered}");
+        assert!(!rendered.contains("example.com"), "a raw login leaked into the pool record: {rendered}");
     }
 }

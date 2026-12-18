@@ -1,9 +1,5 @@
 package main
 
-// Lane C of the submit parser: the replay, results, step-plan and state-home words of gen3's fab test (fabd/client.py
-// cmd_test, d343085b0f08). Unserved asks fail closed. --control, --cache-results,
-// --rerun-since, --state and --steps reach only a fabd naming fabclient.SubmitFieldsClosed (go/fabclient/unserved.go),
-// which today refuses each by name: the daemon side of native observations, state homes and step plans is unported.
 
 import (
 	"errors"
@@ -13,7 +9,7 @@ import (
 	"slices"
 	"strings"
 
-	"github.com/akapug/fleet-gen5/go/fabclient"
+	"github.com/akapug/fleet/go/fabclient"
 )
 
 // laneC holds what a fab test line asked of lane C's words.
@@ -77,9 +73,6 @@ func (c *laneC) take(flagName string, needVal func(string) (string, bool), needB
 	return false, true
 }
 
-// argRefusal is gen3's refusal of the words alone (named: the line's option names before `--`, in order), in gen3's
-// order, or "": --only without --steps, a --steps plan with a command, a conflict or another kind, then --again's
-// conflicts. kindNamed is the --kind the caller named ("" for none).
 func (c *laneC) argRefusal(named, command []string, kindNamed string) string {
 	if len(c.only) > 0 && !c.stepsNamed {
 		return "fab: --only names steps of a --steps plan; name the plan with --steps FILE"
@@ -142,10 +135,6 @@ func strs(v any) []string {
 	return out
 }
 
-// againSource reads JOB as `fab job get` reads it: in this call's project, else through the client root this host's job
-// index names for it (client.py job_held_elsewhere), saying which project that is. Refuses in gen3's words when no
-// root here reads JOB, or it is unfinished, never placed, names no tip or tree, is a LAND, had an --input, or its tip
-// is not in repoDir.
 func againSource(b *fabclient.Binding, project, jobID, repoDir string) (*rerun, error) {
 	job, err := fabclient.JobGet(b, project, jobID)
 	var refused *fabclient.Refused
@@ -222,15 +211,12 @@ func againSource(b *fabclient.Binding, project, jobID, repoDir string) (*rerun, 
 	}
 	resources, _ := job["resources"].(map[string]any)
 	placement, _ := job["placement"].(map[string]any)
-	// gen5's job record keeps requires and executor beside the placement it was asked; gen3's inside it.
 	pick := func(name string) any {
 		if v, ok := placement[name]; ok && v != nil {
 			return v
 		}
 		return job[name]
 	}
-	// A Gen5 destination can silently drop placement.volumes; no hello feature proves the mount is served.
-	// Look at both record shapes: an empty nested alias must not hide a populated top-level one.
 	for _, value := range []any{placement["volumes"], job["volumes"]} {
 		volumes, list := value.([]any)
 		if value != nil && (!list || len(volumes) > 0) {
@@ -250,9 +236,6 @@ func againSource(b *fabclient.Binding, project, jobID, repoDir string) (*rerun, 
 	}
 	if milli, ok := fabclient.NumIntOK(asked); ok && milli > 0 {
 		r.resources["cpu_millicores"] = milli
-		// Its least too, when under that most, so the rerun starts from the least its source did. Until 12-15 fabd read a
-		// missing least as the most, so an elastic 1:64 came back a whole 64:64 its 32-thread node could never start
-		// (job_082cc7b83998c66a3d31a791 waited 29 min); fabd now takes fab.cores_min_share of the most, as gen3 did.
 		if least, ok := fabclient.NumIntOK(resources["cpu_min_millicores"]); ok && least > 0 && least < milli {
 			r.resources["cpu_min_millicores"] = least
 		}

@@ -1,53 +1,3 @@
-//! The custody verbs the front serves: gen3 `fleetd/compat_verbs.py`'s dispatch over `queue_pull`, `custody_live`
-//! and `lane_advisor`, backed by the gen3 custody actuator (`crate::actuator::Actuator`, the gen5 port of gen3
-//! fleetd/custody.py, landed 647f58f0).
-//!
-//! The client spells each verb `q compat fleet <verb>` (gen3 routes.json's compat aliases ride the `fleet q`
-//! transport), so the words router hands this duty `q compat fleet run-next`, `q compat fleet queue-pull`,
-//! `q compat fleet park-handoff` and `q compat fleet advisor` (ledger/duty8.jsonl). gen3's `_match` also takes the
-//! bare `fleet <verb>` and `q compat <verb>` spellings; this dispatch strips the same prefixes, so a direct `cli.run`
-//! of the bare words answers the same way.
-//!
-//! What is bound, and from where (gen3 compose.py's `custody_live.build` ports):
-//!
-//! - `reading`: the complete dated projection. Rows are the routed task union's view (`union`/`record`, the same fold
-//!   `queue_pull.read_tasks` reads); each row carries `id`, `project`, `native_rev` and `source_rev` as gen3
-//!   `task_reading` derives them. Seats are the register's names over the live records tree
-//!   (`<state root>/seats`, the old `<global>/seats` tree beside it read for import only), each body the
-//!   `_seat_reading` port: the free-slots memo (`<global>/.state/stopguard-slots-<seat>.json`,
-//!   `capacity.slots_memo_state`'s freshness law), the rest record (`lifecycle::read_rest`), the wall-park episode
-//!   (`lifecycle::episode`), the down mark (`lifecycle::down_of`), finished rows from the same fold, and
-//!   `source_rev` over gen3's field set. `requests` is never proven here (the claims table is unbound, so gen3's
-//!   `claims == set()` leg cannot run) — exactly gen3's "native claims unread" estate.
-//! - `effect`: gen3 `custody_live.effect`. `notice` posts a keyed machine row through
-//!   `fleetd_chat::post::machine_row` into the seat's DM room. `wake` does the same under the seat's custody fence
-//!   (`fleetd_seats::record::enter_custody`, gen3 `seatfence.enter`) after the `_admit` recheck — here the recheck
-//!   runs immediately before the post rather than inside the room's append lock (named divergence: gen3's
-//!   check-then-append is atomic, this one is not). The fleet-arrival hold (`arrivals.guard`/`fleet_held`) has no
-//!   gen5 port and is unbound (named divergence). `park` has no bound owner — gen5 has no `wall_lifecycle.park`
-//!   port — so the effect answers UNKNOWN naming it and the receipt stays pending for `retry_pending`; the act
-//!   itself is still recorded, which is the tooth.
-//! - `record`: unbound on purpose. gen3's engine note is duty 14's resident actuator; unbound, acts record into the
-//!   custody store's own `ledger` table (`Actuator::record_act`'s designed fallback).
-//!
-//! What is NOT bound, each degrading to gen3's own UNKNOWN rather than a guess: the lane-end ledger
-//! (`execution_rows` UNKNOWN, `running_rows` empty), the process census (`program_alive` absent), native claims
-//! (`native_claims` null, `handoff_blocker` "native claims unread"), `project_key`'s checkout-label leg (registry
-//! names and room prefixes only), `declared_width`'s subagent-cap reading (the seat body's `width` is the memo's
-//! `effective`, else the family default table, else null — `lane_advisor.width` then reads UNKNOWN exactly as
-//! gen3's does when `declared_width` answers none), the Antigravity live-driver legs, the reliability reader
-//! (every handoff candidate scores the neutral value an unread record gets, so candidates order by
-//! running/width then name), the friction-tax ordering leg (`tax_key` constant — every row takes the non-fast
-//! slot), the feedback lift (the `feedback` control is not read; `ordered` degrades exactly as gen3's does with
-//! the ranking off), the override/`--force` door (`override.ask`/`force_by` are unported: `--force`/`--reason`
-//! refuse by name), `fleet plan`'s planner read-out (duty 10 serves the verb, fleetd-planner plan.rs, without main's planner join), and burnread's deep pool
-//! validation (the even-pace record is read raw under gen3's `ts`/`fresh_until` freshness bound; a malformed pool
-//! row degrades its own headroom to UNKNOWN).
-//!
-//! `policy_rev` divergence, deliberate: gen3's is the sha256 hex of the policy document; this build's verbs take
-//! `policy_rev` as the actuator's u64 fence (`policy_fence` compares `num(snap["policy_rev"])`), so the reading
-//! emits the first eight digest bytes as a u64 — still a pure function of the same policy document, still moved
-//! by every policy change the revision covers.
 
 use crate::actuator::Actuator;
 use crate::record;
@@ -64,7 +14,6 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use fleetd_infra::json::truthy;
 
-/// gen3 custody_live.POLICY_KEYS: the settings a custody reading binds with it; their whole revision is `policy_rev`.
 const POLICY_KEYS: [&str; 14] = [
     "actuators.enabled",
     "subagent_cap.default",
@@ -82,13 +31,10 @@ const POLICY_KEYS: [&str; 14] = [
     "plan.reliability_floor",
 ];
 
-/// gen3 custody_live.CLAIM_KEYS: read for the claims that read them, in no whole revision.
 const CLAIM_KEYS: [&str; 1] = ["custody.any_project_seats"];
 
-/// gen3 capacity.SLOTS_MEMO_VERSION.
 const SLOTS_MEMO_VERSION: u64 = 1;
 
-/// gen3 lane_advisor.WIDTHS: the family fallback `declared_width` ends at when no cap word reads.
 const WIDTHS: [(&str, u64); 7] = [
     ("kimi", 1),
     ("k31", 1),
@@ -99,9 +45,6 @@ const WIDTHS: [(&str, u64); 7] = [
     ("anthropic", 6),
 ];
 
-/// The seat-domain paths the front's composition knows (`duties_at`'s `state_root` and chat dir): where gen3's
-/// seat records, rest records and the chat store live. Without it every custody verb answers UNKNOWN naming the
-/// missing domain — never an empty estate.
 #[derive(Clone, Debug)]
 pub struct Domain {
     /// `<state root>` (`<global>/fleetd-front`): `seats/` holds this tree's seat records.
@@ -111,8 +54,8 @@ pub struct Domain {
 }
 
 /// What the reading and effect ports share: the estate's paths and the task folds (`crate::Folds`): the duty's own,
-/// shared through an `Arc` so the Actuator's 'static ports never borrow the duty and never keep a second copy of the
-/// task estate (12-07: a second union and record over the same ledgers).
+/// shared through an `Arc` so the Actuator's 'static ports never borrow the duty and never keep a second copy of
+/// the task estate.
 struct Estate {
     /// The fleet global dir (`Tasks::root`): `settings.json`, `.state/` (memos, rest, freeze, even-pace), `seats/`
     /// (the old records tree the register imports from), `custody.json` (the store, via `Actuator::open`).
@@ -159,13 +102,19 @@ impl Custody {
         }
     }
 
-    /// The bound actuator, for the override door's force machinery (`verbs::claim_forced`): gen3's `Follow.overrides`
-    /// is this same custody owner.
     pub(crate) fn actuator(&self) -> &Actuator {
         &self.actuator
     }
 
     fn snap(&self) -> Value { self.actuator.snapshot() }
+
+    /// The task settings, once per pass (outside one, every call loads them).
+    fn task_settings(&self) -> Result<Settings, String> {
+        match crate::custody::in_pass(self.actuator.store_path(), |p| p.settings(&self.estate.root)) {
+            Some(got) => got,
+            None => Settings::load(&self.estate.root),
+        }
+    }
 
     fn held_or_snap(&self, now: f64) -> Value {
         let fp = self.actuator.fingerprint().ok();
@@ -188,8 +137,14 @@ impl Custody {
         }
     }
 
-    /// One pass of gen3 `queue_pull.py`'s `custody-outbox` tick (`recover`).
     pub fn outbox_tick(&self, now: f64) -> Value {
+        // One pass, one document: every read below (retry_pending, the fingerprint and its re-stamp, the fold,
+        // expire_leases, refill_on's settings and claim) answers from the pass's copy, refreshed under the lock by
+        // each change it makes. Settings are cached for the pass only, so a change is seen by the next tick.
+        crate::custody::pass_scope(self.actuator.store_path(), || self.tick(now))
+    }
+
+    fn tick(&self, now: f64) -> Value {
         let _ = self.actuator.retry_pending(16);
         let snapshot = self.held_or_snap(now);
         let (mut picked, mut refilled) = (None, Value::Null);
@@ -214,13 +169,10 @@ impl Custody {
         json!({"state": snapshot["state"], "seat": picked, "refill": refilled})
     }
 
-    /// gen3 `Custody.digest`: the newest receipts (queue_pull `digest_read`).
     pub fn digest(&self, limit: usize) -> Value {
         self.actuator.digest(limit)
     }
 
-    /// gen3 `queue_pull.pull`: the board-ordered open rows, owner requests first within each rank. A read: it
-    /// claims nothing.
     pub fn pull(&self, project: Option<&str>, limit: Option<usize>) -> Value {
         let st = match Settings::load(&self.estate.root) {
             Ok(st) => st,
@@ -256,10 +208,6 @@ impl Custody {
         json!({"state": "ok", "items": items})
     }
 
-    /// gen3 `queue_pull.refill`: claim one existing unclaimed row in board priority order for `seat`; empty stays
-    /// empty. `approve` is the caller's `--apply`, not an authority of its own — `custody.trust` still decides
-    /// propose vs act inside the actuator. Propose-mode refills (`approve == false`, the outbox tick's path)
-    /// reuse the held snapshot while the custody fingerprint is unchanged so unchanged ticks acquire nothing.
     pub fn refill(&self, seat: &str, approve: bool, actor: Option<&str>) -> Value {
         if approve {
             let state = self.snap();
@@ -286,7 +234,7 @@ impl Custody {
         };
         // `serving = dict(target, name=seat)`; the folded seat body already carries `name`.
         let serving = target.clone();
-        let st = match Settings::load(&self.estate.root) {
+        let st = match self.task_settings() {
             Ok(st) => st,
             Err(e) => {
                 return json!({"state": "UNKNOWN", "why": format!("task settings unread: {e}")})
@@ -347,9 +295,6 @@ impl Custody {
         })
     }
 
-    /// gen3 `queue_pull.wall_handoff`: park first (one step per call, exactly as gen3's early return), then offer
-    /// each held row to the best measured same-project seat. `force` is unported — the caller refuses it before
-    /// this runs.
     pub fn wall_handoff(&self, seat: &str, approve: bool, actor: Option<&str>) -> Value {
         let snap = self.snap();
         if snap["state"].as_str() != Some("OK") {
@@ -358,7 +303,6 @@ impl Custody {
         let Some(source) = snap["seats"].get(seat).cloned() else {
             return json!({"state": "UNKNOWN", "why": "source seat unread"});
         };
-        // `revs`: the CAS revisions an acted receipt carried forward within this pass (gen3's `_WALL_PASS.revs`).
         let mut revs: BTreeMap<(String, String), u64> = BTreeMap::new();
         let blocked = truthy(&source["native_claims"]);
         let parked = source["parked"] == Value::Bool(true);
@@ -374,8 +318,6 @@ impl Custody {
             }
             return got;
         }
-        // Reliability orders only candidates; with no reliability reader bound every seat scores the neutral
-        // value, so the order is (running/width, name) — gen3's key with the score leg tied.
         let mut candidates: Vec<Value> = snap["seats"]
             .as_object()
             .into_iter()
@@ -479,12 +421,10 @@ impl Custody {
         out
     }
 
-/// gen3 `queue_pull.custody_status`: `_CUSTODY.status(seat, limit=limit)`.
     pub fn status(&self, seat: &str, limit: Option<u64>) -> Value {
         self.actuator.status(seat, limit)
     }
 
-    /// gen3 `advisor`: `lane_advisor.advise(row, seat, custody_read(), now=...)`.
     pub fn advise(&self, seat: &str, row_id: &str) -> Value {
         let snap = self.snap();
         let row = snap["rows"].get(row_id).cloned().unwrap_or(Value::Null);
@@ -493,7 +433,6 @@ impl Custody {
     }
 }
 
-/// gen3 `versions()`' carried revisions into the pass's `revs` map.
 fn carry_versions(actuator: &Actuator, receipt_id: &str, revs: &mut BTreeMap<(String, String), u64>) {
     let Some(versions) = actuator.versions(receipt_id) else {
         return;
@@ -552,9 +491,6 @@ fn setting_value(st: &Settings, doc: &Map<String, Value>, key: &str) -> Value {
         .unwrap_or(Value::Null)
 }
 
-/// gen3 custody_live.revision: sha256 of `json.dumps(value, sort_keys=True, separators=(",", ":"))`, emitted as the
-/// first eight digest bytes (u64) — see the module doc's `policy_rev` divergence note. Every revision this module
-/// computes goes through this one function, so the fences stay self-consistent.
 fn revision(value: &Value) -> Value {
     let hex = fleetd_infra::crypto::sha256_hex(
         json::encode_compact_sorted(value)
@@ -565,14 +501,12 @@ fn revision(value: &Value) -> Value {
     Value::from(u64::from_str_radix(head, 16).unwrap_or(0))
 }
 
-/// gen3 taskrows.origin_of over the flat reading: the closed set {"owner","agent"}, anything else UNKNOWN (None).
 fn origin_of(row: &Value) -> Option<&str> {
     row.get("origin")
         .and_then(Value::as_str)
         .filter(|o| *o == "owner" || *o == "agent")
 }
 
-/// gen3 taskrows.filed_epoch: `stamp_epoch(row.ts)` — archive.rs's port of the one timestamp parser.
 pub fn filed_epoch(row: &Value) -> Option<f64> {
     archive::stamp(row.get("ts"))
 }
@@ -580,9 +514,6 @@ pub fn filed_epoch(row: &Value) -> Option<f64> {
 /// A board row's sort key: (rank, tax slot, filed flag+epoch, sort key).
 type BoardKey = (i64, (u8, f64), (u8, f64), (u8, String, u64, String));
 
-/// gen3 taskrows.board_key over a reading row: (rank, tax slot, filed flag+epoch, sort key). The friction-tax leg
-/// (`tax_key`/`fast_tax_cut`) is unported, so every row takes the constant non-fast slot and the order inside a
-/// rank is filed-age then the numbering, exactly as gen3's is for every row that is not a fast cut.
 fn board_key(row: &Value, st: &Settings) -> BoardKey {
     let map: Map<String, Value> = row.as_object().cloned().unwrap_or_default();
     let (rank, sort) = record::rank_key(&map, &st.priorities, &st.rank);
@@ -594,8 +525,6 @@ fn board_key(row: &Value, st: &Settings) -> BoardKey {
     (rank, (1u8, 0.0), filed_part, sort)
 }
 
-/// gen3 taskrows.board_order: the rows as a list in board order (Python's stable sort keeps input order inside
-/// equal keys; the index tie-break does the same).
 fn board_order(rows: Vec<Value>, st: &Settings) -> Vec<Value> {
     let mut keyed: Vec<(BoardOrd, usize, Value)> = rows
         .into_iter()
@@ -621,8 +550,6 @@ fn board_cmp(a: &BoardOrd, b: &BoardOrd) -> std::cmp::Ordering {
         .then(a.3.cmp(&b.3))
 }
 
-/// gen3 queue_pull.ordered with the feedback ranking off: owner requests first within each rank, then the (empty)
-/// pain lift — a stable sort, so board order survives inside equal keys.
 fn ordered(rows: Vec<Value>, st: &Settings) -> Vec<Value> {
     let mut keyed: Vec<((i64, bool), usize, Value)> = rows
         .into_iter()
@@ -632,7 +559,7 @@ fn ordered(rows: Vec<Value>, st: &Settings) -> Vec<Value> {
             (
                 (
                     record::rank_key(&map, &st.priorities, &st.rank).0,
-                    origin_of(&r) != Some("owner"),
+                    st.owner_first && origin_of(&r) != Some("owner"),
                 ),
                 i,
                 r,
@@ -651,7 +578,7 @@ fn settled_regular_stamp(path: &Path) -> Option<(FileStamp, bool)> {
     match std::fs::symlink_metadata(path) {
         Ok(m) if m.is_file() => {
             let stamp = (m.dev(), m.ino(), m.size(), m.mtime(), m.mtime_nsec(), m.ctime(), m.ctime_nsec());
-            let now = fleetd_infra::time::UtcTimestamp::now().map_or(0.0, fleetd_infra::time::UtcTimestamp::as_unix_f64);
+            let now = fleetd_infra::time::unix_now_ns().map_or(0.0, |ns| ns as f64 * 1e-9);
             let changed = (m.mtime() as f64 + m.mtime_nsec() as f64 * 1e-9).max(m.ctime() as f64 + m.ctime_nsec() as f64 * 1e-9);
             Some((stamp, now - changed >= 2.0))
         }
@@ -907,10 +834,7 @@ pub(crate) fn has_registry(root: &Path) -> bool {
         .is_some_and(|p| std::fs::symlink_metadata(&p).is_ok_and(|m| m.is_file()))
 }
 
-/// Resolve a project label, alias, retired successor, checkout path/worktree, or unique checkout directory basename to
-/// its canonical registered project id over `<root>/registry.json` (plus sibling `registry-authored.json` when present).
-/// Ambiguous aliases, basenames, path prefixes, or successor cycles fail closed (`None`), never guessing. A front's root
-/// carries the registry as gen3's file link (`fleetd_infra::fs::shared_target`).
+/// Resolve a project label, alias, retired successor, checkout path/worktree, or unique checkout directory basename to its canonical registered project id over `<root>/registry.json` (plus sibling `registry-authored.json` when present).
 pub fn project_key(root: &Path, label: Option<&str>) -> Option<String> {
     static CACHE: std::sync::OnceLock<std::sync::Mutex<Vec<ProjectCacheEntry>>> =
         std::sync::OnceLock::new();
@@ -970,8 +894,6 @@ pub fn project_key(root: &Path, label: Option<&str>) -> Option<String> {
     index.resolve(label)
 }
 
-/// gen3 capacity.slots_memo_state: (memo, why, state) — "fresh" only inside `stopguard.slots_memo_s` of `at`, the
-/// doc a v1 object naming this seat.
 pub fn slots_memo(
     root: &Path,
     seat: &str,
@@ -985,13 +907,54 @@ pub fn slots_memo(
             "other",
         );
     }
+    const SLOTS_MEMO_CACHE_CAP: usize = 512;
+    type SlotsMemoCache = std::collections::HashMap<PathBuf, (FileStamp, std::sync::Arc<Value>)>;
+    static CACHE: std::sync::OnceLock<std::sync::Mutex<SlotsMemoCache>> =
+        std::sync::OnceLock::new();
     let path = root
         .join(".state")
         .join(format!("stopguard-slots-{seat}.json"));
-    let doc: Option<Value> = fleetd_infra::fs::read_no_follow(&path, 65536, false)
-        .ok()
-        .and_then(|(bytes, _)| json::decode(&bytes).ok());
-    let Some(doc) = doc.filter(|d| d.is_object()) else {
+    let before = settled_regular_stamp(&path);
+    let cache = CACHE.get_or_init(Default::default);
+    let doc: Option<std::sync::Arc<Value>> = if let Some((stamp, true)) = before {
+        let held = cache.lock().unwrap_or_else(|e| e.into_inner());
+        held.get(&path).and_then(|(s, v)| (*s == stamp).then(|| std::sync::Arc::clone(v)))
+    } else {
+        None
+    };
+    let doc: Option<std::sync::Arc<Value>> = match doc {
+        Some(v) => Some(v),
+        None => {
+            let parsed: Option<Value> = fleetd_infra::fs::read_no_follow(&path, 65536, false)
+                .ok()
+                .and_then(|(bytes, _)| json::decode(&bytes).ok())
+                .filter(|d: &Value| d.is_object());
+            match parsed {
+                Some(d) => {
+                    let arc = std::sync::Arc::new(d);
+                    if let Some((stamp, true)) = before {
+                        if settled_regular_stamp(&path).is_some_and(|(after, settled)| settled && after == stamp) {
+                            let mut held = cache.lock().unwrap_or_else(|e| e.into_inner());
+                            if held.len() >= SLOTS_MEMO_CACHE_CAP && !held.contains_key(&path) {
+                                held.clear();
+                            }
+                            held.insert(path.clone(), (stamp, std::sync::Arc::clone(&arc)));
+                        } else {
+                            cache.lock().unwrap_or_else(|e| e.into_inner()).remove(&path);
+                        }
+                    } else {
+                        cache.lock().unwrap_or_else(|e| e.into_inner()).remove(&path);
+                    }
+                    Some(arc)
+                }
+                None => {
+                    cache.lock().unwrap_or_else(|e| e.into_inner()).remove(&path);
+                    None
+                }
+            }
+        }
+    };
+    let Some(doc) = doc else {
         return if std::fs::symlink_metadata(&path).is_ok() {
             (
                 None,
@@ -1022,7 +985,7 @@ pub fn slots_memo(
         None
     };
     match at {
-        Some(at) if at >= 0.0 && now - at >= 0.0 && now - at < memo_s => (Some(doc), None, "fresh"),
+        Some(at) if at >= 0.0 && now - at >= 0.0 && now - at < memo_s => (Some((*doc).clone()), None, "fresh"),
         _ => (
             None,
             Some(format!("the resident slots memo for {seat} is stale")),
@@ -1031,10 +994,6 @@ pub fn slots_memo(
     }
 }
 
-/// gen3 burnread.publication's freshness bound over the raw even-pace record: fresh iff it names `ts` and
-/// `fresh_until` and `now <= fresh_until` (the planner port's rule; burnread's deeper pool/family validation is the
-/// named divergence — a malformed row degrades its own headroom to UNKNOWN). Each pool row gets `valid_until`
-/// stamped from the publication's `fresh_until`, as gen3's `dict(p, valid_until=until)` does.
 pub fn pools_reading(root: &Path, now: f64, snapshot_name: &str) -> (Vec<Value>, Option<String>) {
     static CACHE: std::sync::OnceLock<std::sync::Mutex<Vec<StampedEntry<Value>>>> =
         std::sync::OnceLock::new();
@@ -1137,7 +1096,6 @@ pub fn pools_reading(root: &Path, now: f64, snapshot_name: &str) -> (Vec<Value>,
     (pools, None)
 }
 
-/// gen3 `_execution_fence`: the fence fields custody compares, display ages stripped.
 fn execution_fence(rows: &Value) -> Value {
     match rows {
         Value::Null => Value::Null,
@@ -1178,10 +1136,6 @@ fn execution_fence(rows: &Value) -> Value {
     }
 }
 
-/// gen3 `lane_advisor.declared_width`'s readable legs: the memo's `effective` when a fresh memo carries it, else
-/// the family default table (`WIDTHS`), else the `subagent_cap.default` setting, else None with a why. The
-/// subagent-cap rung's own words (seat/family/pool/provider caps and budget shares) are unported — named in the
-/// module doc; the memo's effective is the resident's own measured answer and beats a stale family default.
 fn declared_width(
     doc: &Map<String, Value>,
     memo: Option<&Value>,
@@ -1209,7 +1163,6 @@ fn declared_width(
     )
 }
 
-/// One seat's `_seat_reading` row (custody_live.py:164-232), over the sources this build binds.
 #[allow(clippy::too_many_arguments)]
 fn seat_reading(
     estate: &Estate,
@@ -1241,7 +1194,6 @@ fn seat_reading(
         .get(name)
         .map_err(|e| format!("seat record unread: {name} ({e})"))?
         .ok_or_else(|| format!("seat record unread: {name}"))?;
-    // resting: a live rest not over, or the record's own down mark (gen3 rest.down_of).
     let resting = held.is_some() || lifecycle::down_of(&seat_record).is_some();
     let label = memo
         .as_ref()
@@ -1252,7 +1204,6 @@ fn seat_reading(
         .as_ref()
         .and_then(|m| m["family"].as_str())
         .or_else(|| record.get("family").and_then(Value::as_str));
-    // No lane custody ledger is bound in this build (gen3's `execution_rows` UNKNOWN leg).
     let execution_rows = Value::Null;
     let execution_why = "no lane custody ledger is bound here";
     let execution_fence = execution_fence(&execution_rows);
@@ -1306,15 +1257,11 @@ fn seat_reading(
         ),
     );
     seat.insert("live_at".into(), Value::from(now));
-    // Native claims are unbound: null, and handoff_blocker says so (gen3's unread leg).
     seat.insert("native_claims".into(), Value::Null);
     seat.insert(
         "handoff_blocker".into(),
         Value::String("native claims unread".into()),
     );
-    // `requests` is never proven in this build: gen3 sets it only inside the `claims == set()` leg, and an
-    // unread claims table is None, never the empty set — so the key stays absent exactly as gen3's does here.
-    // source_rev over gen3's field set; unbound legs carry their gen3 absent values.
     let memo_for_rev: Map<String, Value> = memo
         .as_ref()
         .and_then(Value::as_object)
@@ -1347,13 +1294,11 @@ fn seat_reading(
     Ok(Value::Object(seat))
 }
 
-/// gen3 `LiveCustody._read`'s complete dated projection (custody_live.py:99-160), over the bound sources.
 fn reading(estate: &Estate) -> Result<Value, String> {
     let st = Settings::load(&estate.root)?;
     let doc = settings_doc(&estate.root)?;
     let now = clock::now();
     let view = estate.task_view(&st)?;
-    // gen3 task_reading: id/project/native_rev folded in, source_rev over the exact value.
     let mut rows = Map::new();
     let mut finished: BTreeMap<String, Vec<String>> = BTreeMap::new();
     for (rid, row) in view.iter() {
@@ -1448,7 +1393,6 @@ fn reading(estate: &Estate) -> Result<Value, String> {
 
 // -- the effect -----------------------------------------------------------------------------------------------------
 
-/// gen3 `LiveCustody._admit`: the effect-time fence recheck. Runs against a fresh reading, inside the effect call.
 fn admit(estate: &Estate, body: &Value) -> Result<(), (String, String)> {
     let st = Settings::load(&estate.root)
         .map_err(|e| ("UNKNOWN".to_owned(), format!("custody settings unread: {e}")))?;
@@ -1540,8 +1484,6 @@ fn admit(estate: &Estate, body: &Value) -> Result<(), (String, String)> {
 fn effect_inner(estate: &Estate, key: &str, body: &Value) -> Result<Value, String> {
     let operation = body.get("operation").and_then(Value::as_str).unwrap_or("");
     if operation == "notice" {
-        // gen3's notice leg runs no admit and no fence: the owner's or lead's act already happened, so it is told
-        // even while arrivals are held; the keyed row makes a retry write nothing new.
         let seat = body["seat"].as_str().unwrap_or("");
         let text = body["text"].as_str().unwrap_or("");
         return Ok(post_machine(
@@ -1558,8 +1500,6 @@ fn effect_inner(estate: &Estate, key: &str, body: &Value) -> Result<Value, Strin
     if operation == "wake" {
         let seat = body["seat"].as_str().unwrap_or("");
         let rid = body["row_id"].as_str().unwrap_or("");
-        // The seat's custody fence (gen3 `seatfence.enter`), then the `_admit` recheck — here immediately before
-        // the post rather than inside the room's append lock (named divergence in the module doc).
         let _fence = fleetd_seats::record::enter_custody(&estate.domain.chat_dir, seat)
             .map_err(|e| format!("seat {seat} custody fence: {e}"))?;
         if let Err((state, why)) = admit(estate, body) {
@@ -1596,8 +1536,6 @@ fn effect_inner(estate: &Estate, key: &str, body: &Value) -> Result<Value, Strin
     Ok(json!({"state": "FAIL", "why": "unsupported custody effect"}))
 }
 
-/// One keyed machine row into the seat's DM room (gen3 `post.machine_row(..., dm=seat, key=key, next=next)`).
-/// `queue-refill` and `override` are VERIFY-class senders, so the resident machine key signs when it loads.
 fn post_machine(
     estate: &Estate,
     seat: &str,
@@ -1616,11 +1554,8 @@ fn post_machine(
         .map_err(|e| e.to_string())
 }
 
-// -- the verb surface (gen3 compat_verbs.dispatch) -------------------------------------------------------------------
 
 /// Python truthiness for the JSON values a reading carries (actuator.rs's `truthy`, kept crate-local here too).
-/// gen3 compat_verbs._parse over the verb's own option table: valued options consume the next word, switches are
-/// bare. Returns (values, flags) or the refusal text.
 fn parse_args(
     verb: &str,
     args: &[String],
@@ -1656,9 +1591,6 @@ fn has_flag(flags: &[String], word: &str) -> bool {
     flags.iter().any(|f| f == word)
 }
 
-/// gen3 compat_verbs._answer: the doc as the client prints it — `--json` gives the sorted document alone, else a
-/// state heading (with age) and the document; rc 0 on the good states, 1 otherwise, and a non-OK delivery cooling
-/// the answer exactly as gen3's does.
 fn answer(doc: &Value, flags: &[String]) -> CliAnswer {
     let state = doc["state"].as_str().unwrap_or("UNKNOWN");
     let mut good = matches!(state, "ok" | "OK" | "acted" | "proposed" | "undone");
@@ -1681,9 +1613,6 @@ fn answer(doc: &Value, flags: &[String]) -> CliAnswer {
     CliAnswer::out(if good { 0 } else { 1 }, vec![heading, text])
 }
 
-/// The words after the `q compat` and `fleet` prefixes gen3's `_match` strips, when they name one of the four
-/// custody verbs: `Some((verb, args))`. `cli.run`'s words arrive with the product word already off (`fleet q
-/// compat fleet run-next` arrives as `q compat fleet run-next`).
 pub fn split(words: &[String]) -> Option<(&str, &[String])> {
     let mut w = words;
     if w.len() >= 2 && w[0] == "q" && w[1] == "compat" {
@@ -1697,8 +1626,6 @@ pub fn split(words: &[String]) -> Option<(&str, &[String])> {
         .then_some((verb.as_str(), args))
 }
 
-/// gen3 compat_verbs.writes: the call writes iff it parses and carries `--apply` without `--dry-run`/`--help`.
-/// The front's write classification reads this so a read-only caller cannot apply a shim.
 pub fn writes(words: &[String]) -> bool {
     let Some((verb, args)) = split(words) else {
         return false;
@@ -1712,7 +1639,6 @@ pub fn writes(words: &[String]) -> bool {
             .any(|f| f == "--dry-run" || f == "--help" || f == "-h")
 }
 
-/// The `fleet <verb>` usage line gen3 prints on --help or a parse refusal.
 fn usage(spelling: &str, verb: &str) -> String {
     let (valued, switches): (&str, &str) = match verb {
         "run-next" | "queue-pull" => ("[--seat VALUE] [--project VALUE] [--limit VALUE]", "[--apply] [--dry-run]"),
@@ -1723,11 +1649,6 @@ fn usage(spelling: &str, verb: &str) -> String {
     format!("usage: {spelling} {valued} {switches} [--json]")
 }
 
-/// gen3 compat_verbs.dispatch for the four custody verbs, over a bound `Custody`. `words` are the words AFTER the
-/// `q compat fleet` (or bare `fleet`) prefix; `caller_seat` is the proved caller's seat name (gen3 `ctx.name`);
-/// `caller_any_project` unused — capability checks live in the front's words_write/route layer as gen3's do in
-/// seatauth (the apply-to-another-seat rule is enforced by the words router's write classification plus the
-/// actuator's own trust fence; named here so the gap is on the record).
 pub fn dispatch(
     custody: &Custody,
     verb: &str,
@@ -1754,11 +1675,6 @@ pub fn dispatch(
         .or_else(|| caller_seat.map(str::to_owned))
         .unwrap_or_default();
     let apply = has_flag(&flags, "--apply") && !has_flag(&flags, "--dry-run");
-    // gen3's seatauth rule: applying to another seat requires seats.manage, and an apply with no proved caller
-    // seat at all fails the same way. The words router hands this duty the proved caller's seat name only; the
-    // seats.manage capability is not visible here, so the conservative port refuses every apply that is not the
-    // caller's own seat — the actuator's trust fence still decides propose vs act either way. Named in the module
-    // doc: a seats.manage holder applying to another seat is refused until the capability reaches this layer.
     if apply {
         let own = caller_seat.is_some_and(|caller| !seat.is_empty() && seat == caller);
         if !own {
@@ -1816,7 +1732,6 @@ pub fn dispatch(
         }
         "park-handoff" => {
             if has_flag(&flags, "--force") || values.contains_key("--reason") {
-                // gen3's override.ask/force_by door is unported: refuse by name rather than silently drop it.
                 return CliAnswer {
                     lines: Vec::new(),
                     notes: vec![format!(
@@ -1945,6 +1860,197 @@ mod hardening_w3_tests {
         assert!(why_ok.is_none());
     }
 
+    /// The custody-outbox tick takes the store document once per pass, not once per user of it (fingerprint, its
+    /// re-stamp, the fold, expire_leases, refill's two settings loads, the claim). Two unchanged passes over a
+    /// temp store: the second reads the document at most 3 times (the pass's read, and the leases it writes).
+    #[test]
+    fn an_outbox_tick_reads_the_store_document_once() {
+        let dir = std::env::temp_dir().join(format!("g5-custody-w3-tick-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let global = dir.join("global");
+        let state_root = dir.join("state");
+        let chat_dir = state_root.join("chat");
+        let fab_global = dir.join("fab").join("_global");
+        for d in [&global, &chat_dir, &state_root.join("seats"), &global.join(".state"), &fab_global] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        std::fs::write(
+            global.join("settings.json"),
+            json!({"custody.trust": "propose", "tasks.fab_home": dir.join("fab").to_string_lossy()}).to_string(),
+        )
+        .unwrap();
+        std::fs::write(
+            global.join("registry.json"),
+            json!({"projects": {"proj": {"path": dir.join("repo").to_string_lossy()}}}).to_string(),
+        )
+        .unwrap();
+        std::fs::write(
+            fab_global.join("tasks.jsonl"),
+            json!({"id": "task/1", "project": "proj", "status": "open", "owner": Value::Null,
+                   "title": "refill me", "priority": "P1", "refs": [], "ts": "2026-12-05T00:00:00Z"})
+            .to_string() + "\n",
+        )
+        .unwrap();
+        std::fs::write(
+            fab_global.join("ledger-routes.json"),
+            json!({"schema": 1, "kind": "fab-ledger-routes", "projects": {}}).to_string(),
+        )
+        .unwrap();
+        let t = clock::now();
+        std::fs::write(
+            state_root.join("seats/alice.json"),
+            json!({"name": "alice", "family": "claude", "room": "proj"}).to_string(),
+        )
+        .unwrap();
+        std::fs::write(
+            global.join(".state/stopguard-slots-alice.json"),
+            json!({"v": 1, "seat": "alice", "at": t, "project": "proj", "family": "claude", "running": 0, "effective": 6}).to_string(),
+        )
+        .unwrap();
+        std::fs::write(
+            global.join(".state/even-pace.json"),
+            json!({"ts": t, "fresh_until": t + 600.0,
+                   "pools": [{"family": "claude", "scope": "shared", "left_pct": 80.0, "state": "ON PACE", "quota_known": true}]})
+            .to_string(),
+        )
+        .unwrap();
+
+        let st = Settings::load(&global).expect("settings load");
+        let domain = Domain { state_root: state_root.clone(), chat_dir: chat_dir.clone() };
+        let custody = Custody::open(&global, &domain, &st);
+        // Settle: the first pass acquires the reading and proposes; the second stabilizes the fingerprint the hold
+        // compares (the proposal's receipt moved it).
+        let _ = custody.outbox_tick(t + 60.0);
+        let _ = custody.outbox_tick(t + 120.0);
+
+        let before = crate::custody::store_reads();
+        let tick = custody.outbox_tick(t + 180.0);
+        let reads = crate::custody::store_reads() - before;
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(tick["state"].as_str(), Some("OK"), "{tick}");
+        assert_eq!(tick["refill"]["replay"].as_bool(), Some(true), "the fixture must reach the claim's replay: {tick}");
+        assert!(
+            reads <= 3,
+            "an unchanged outbox tick read the custody store {reads} times (at most 3: one pass, plus the leases it \
+             writes); it takes the document once per pass, not per user of it: {tick}"
+        );
+    }
+
+    /// The outbox tooth above pins a read-only tick; this one pins the ACTING path: a tick whose refill really WRITES
+    /// (the first propose claim records its receipt). `Store::change` refreshes the summary (`cache_after_write`)
+    /// after its write, so the rest of the tick reads the changed document from the summary: the acting tick takes
+    /// the store 2 times (its one pass read, and the fold's), 4 when `cache_after_write` is removed from
+    /// `Store::change` (measured). The read after the tick is then 0, and the next tick 0, both taking the whole 2+
+    /// MiB store again when the summary is not refreshed. The fixture is multi-MiB on purpose: a summary miss is only
+    /// visible as a read when the document is big enough that nobody would read it by accident.
+    #[test]
+    fn a_tick_that_writes_leaves_the_summary_answering_it_without_a_full_read() {
+        let dir = std::env::temp_dir().join(format!("g5-custody-w3-write-tick-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let global = dir.join("global");
+        let state_root = dir.join("state");
+        let chat_dir = state_root.join("chat");
+        let fab_global = dir.join("fab").join("_global");
+        for d in [&global, &chat_dir, &state_root.join("seats"), &global.join(".state"), &fab_global] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        std::fs::write(
+            global.join("settings.json"),
+            json!({"custody.trust": "propose", "tasks.fab_home": dir.join("fab").to_string_lossy()}).to_string(),
+        )
+        .unwrap();
+        std::fs::write(
+            global.join("registry.json"),
+            json!({"projects": {"proj": {"path": dir.join("repo").to_string_lossy()}}}).to_string(),
+        )
+        .unwrap();
+        // 180 rows of 12 KiB bodies: the fold carries them into custody.json's `bodies`, so the store is 2+ MiB.
+        let pad = "p".repeat(12_000);
+        let mut lines = String::new();
+        for i in 1..=180 {
+            let line = json!({
+                "id": format!("task/{i}"), "project": "proj", "status": "open", "owner": Value::Null,
+                "title": format!("refill task {i}"), "body": pad, "priority": "P1", "refs": [],
+                "ts": "2026-12-05T00:00:00Z"
+            })
+            .to_string();
+            lines.push_str(&line);
+            lines.push('\n');
+        }
+        std::fs::write(fab_global.join("tasks.jsonl"), lines).unwrap();
+        std::fs::write(
+            fab_global.join("ledger-routes.json"),
+            json!({"schema": 1, "kind": "fab-ledger-routes", "projects": {}}).to_string(),
+        )
+        .unwrap();
+        let t = clock::now();
+        std::fs::write(
+            state_root.join("seats/alice.json"),
+            json!({"name": "alice", "family": "claude", "room": "proj"}).to_string(),
+        )
+        .unwrap();
+        std::fs::write(
+            global.join(".state/stopguard-slots-alice.json"),
+            json!({"v": 1, "seat": "alice", "at": t, "project": "proj", "family": "claude", "running": 0, "effective": 6}).to_string(),
+        )
+        .unwrap();
+        std::fs::write(
+            global.join(".state/even-pace.json"),
+            json!({"ts": t, "fresh_until": t + 600.0,
+                   "pools": [{"family": "claude", "scope": "shared", "left_pct": 80.0, "state": "ON PACE", "quota_known": true}]})
+            .to_string(),
+        )
+        .unwrap();
+
+        let st = Settings::load(&global).expect("settings load");
+        let domain = Domain { state_root, chat_dir };
+        let custody = Custody::open(&global, &domain, &st);
+
+        // The first tick proposes a claim: a real change write (a receipt is recorded), not a read-only tick.
+        let before = crate::custody::store_reads();
+        let acting = custody.outbox_tick(t);
+        let acting_reads = crate::custody::store_reads() - before;
+        assert_eq!(acting["state"].as_str(), Some("OK"), "acting tick: {acting}");
+        assert_eq!(acting["refill"]["state"].as_str(), Some("proposed"), "acting tick: {acting}");
+        assert!(
+            acting["refill"].get("replay").is_none_or(Value::is_null),
+            "the acting tick must be the first ask, not a replay: {acting}"
+        );
+        assert!(
+            acting_reads <= 2,
+            "the tick that wrote took the custody store {acting_reads} times (at most 2: its pass read, and the \
+             fold's); a write that only cleared the summary makes it 4, each a full read of the 2+ MiB store: {acting}"
+        );
+        let store_len = std::fs::metadata(global.join(&st.custody_store_file)).expect("custody.json").len();
+        assert!(store_len >= 2_000_000, "fixture custody.json must be >= 2 MiB, got {store_len} B");
+
+        // The write is published; the summary must now answer it, so this read of it takes the store 0 times. (The
+        // outbox's own `refresh_hold_fp` at the end of the tick already asked the summary, so this one is a cache hit.)
+        let before = crate::custody::store_reads();
+        let digest = custody.digest(8);
+        let reads = crate::custody::store_reads() - before;
+        let rid = digest["items"][0]["id"].as_str().unwrap_or("");
+        assert_eq!(
+            rid,
+            acting["refill"]["receipt_id"].as_str().unwrap_or("-"),
+            "the summary must carry the write's receipt, not the pre-write document: {digest}"
+        );
+        assert_eq!(
+            reads, 0,
+            "the summary read after a tick that wrote took the custody store {reads} more time(s); the write must \
+             refresh the cached summary (cache_after_write) instead of invalidating it into a full re-read"
+        );
+
+        // And the next tick, unchanged, stays at 0 full reads of the store.
+        let before = crate::custody::store_reads();
+        let next = custody.outbox_tick(t + 60.0);
+        let reads = crate::custody::store_reads() - before;
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(next["state"].as_str(), Some("OK"), "next tick: {next}");
+        assert_eq!(next["refill"]["replay"].as_bool(), Some(true), "next tick: {next}");
+        assert_eq!(reads, 0, "the tick after a write read the custody store {reads} time(s): {next}");
+    }
+
     #[test]
     fn slots_memo_reports_dangling_symlink_as_other_not_missing() {
         let root = std::env::temp_dir().join(format!("g5-custody-w3-sym-{}", std::process::id()));
@@ -1961,5 +2067,38 @@ mod hardening_w3_tests {
         let _ = std::fs::remove_dir_all(&root);
         assert!(memo.is_none());
         assert_eq!(state, "other", "dangling symlink must be reported as other, not missing");
+    }
+
+    #[test]
+    fn t14079_runnext_owner_first_controls_pull_ordering() {
+        let agent_older = json!({
+            "id": "task/1",
+            "priority": "P1",
+            "status": "open",
+            "created": "2026-12-01T00:00:00Z",
+            "origin": "agent",
+            "title": "older agent row"
+        });
+        let owner_newer = json!({
+            "id": "task/2",
+            "priority": "P1",
+            "status": "open",
+            "created": "2026-12-02T00:00:00Z",
+            "origin": "owner",
+            "title": "newer owner row"
+        });
+
+        let st_true = Settings::from_values(&Map::new()).unwrap();
+        let rows_true = ordered(board_order(vec![agent_older.clone(), owner_newer.clone()], &st_true), &st_true);
+        assert_eq!(rows_true[0]["id"], "task/2", "default runnext.owner_first=true must put owner row first");
+
+        let mut map = Map::new();
+        map.insert("runnext.owner_first".into(), json!(false));
+        let st_false = Settings::from_values(&map).unwrap();
+        let rows_false = ordered(board_order(vec![agent_older, owner_newer], &st_false), &st_false);
+        assert_eq!(
+            rows_false[0]["id"], "task/1",
+            "runnext.owner_first=false must preserve board order (older agent row first)"
+        );
     }
 }

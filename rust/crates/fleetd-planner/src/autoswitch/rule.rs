@@ -1,9 +1,4 @@
-//! The account switch's rule, pure: the wall, a candidate's verdict, the reset order and the pick, the held reading's class,
-//! the owner-observed stand-in and the takeability proof's evidence, the refusal and limit-dialog words. No I/O and no clock:
-//! the pass (`super`) reads the facts and passes `now`. Gen3 fleetd/autoswitch.py (`wall`, `_verdict`, `_reset_order`,
-//! `choose`, `remembered`, `held_reading`, `dialog_state`, `resume_line`, `_notice_key`), fleetd/pacefacts.py `Rule`,
-//! fleetd/usageread.py `observed_words`/`stand_in`, fleetd/takeproof.py `model_evidence`; the agy family's floor rule
-//! (fleetd/agyswitch.py `seat_pass`) reads the same `Reading`.
+//! The account switch's rule, pure: the wall, a candidate's verdict, the reset order and the pick, the held reading's class, the owner-observed stand-in and the takeability proof's evidence, the refusal and limit-dialog words.
 
 use crate::settings::Settings;
 use std::collections::BTreeMap;
@@ -28,7 +23,6 @@ pub struct Reading {
     pub remaining: Option<f64>,
 }
 
-/// The switch rule's settings (gen3 pacefacts.Rule over switchrule.*), read once per pass.
 #[derive(Clone, Debug)]
 pub struct Rule {
     pub week_wall: f64,
@@ -76,7 +70,6 @@ impl Rule {
             .map(|p| format!("5-hour session wall: session {}% >= {}% (resets {})", g(p), g(self.session_wall), short(r.session_resets_at)))
     }
 
-    /// A wall no held reading may override (gen3 pacefacts.Rule.hard_wall).
     pub fn hard(&self, r: &Reading) -> Option<String> {
         if let Some(p) = r.percent.filter(|p| *p >= self.hard_wall) { return Some(format!("weekly_all {}%", g(p))); }
         if let Some(why) = &r.locked { return Some(format!("weekly window locked ({why})")); }
@@ -85,7 +78,6 @@ impl Rule {
 
     pub fn excluded(&self, email: &str) -> bool { self.excluded.iter().any(|e| e == email) }
 
-    /// (ok, why) for one candidate (gen3 `_verdict` over pacefacts.Rule.candidate; the switch never sets idle or pressed).
     pub fn verdict(&self, row: &Row, hard: bool) -> (bool, Option<String>) {
         let w = row.w.clone().unwrap_or_default();
         let stale = row.basis.as_deref() == Some("remembered");
@@ -170,9 +162,6 @@ pub fn reset_order(idx: &[usize], rows: &[Row], now: f64, order: &[String]) -> V
     out
 }
 
-/// The pick (gen3 `choose`): each row's verdict stamped back; with `live_only`, an eligible row not read live (measured,
-/// proven, or a dry pass's pending proof) is passed over unless the wall is hard and nothing live is eligible; at a hard
-/// wall with nothing eligible, the unmeasured account whose reset comes soonest beats staying.
 pub fn choose(rule: &Rule, rows: &mut [Row], hard: bool, now: f64) -> Option<usize> {
     for row in rows.iter_mut() {
         let (ok, why) = if row.w.is_none() { (false, row.why.clone()) } else { rule.verdict(row, hard) };
@@ -216,7 +205,6 @@ pub fn lasting(rows: &[Row], now: f64, bar: f64, order: &[String]) -> Option<usi
     ranked.iter().copied().find(|&i| life(i) > bar).or_else(|| ranked.into_iter().reduce(|best, i| if life(i) > life(best) { i } else { best }))
 }
 
-/// A held reading's class (gen3 `remembered`): what stands in for an account this pass could not read live.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Held {
     /// Inside its week: the held level, good until reading_max_age_s past it (a spent one at any age).
@@ -239,7 +227,6 @@ pub fn classify(rule: &Rule, held: Option<(f64, Option<f64>, f64)>, seen: Option
     }
 }
 
-/// The reading a held class ranks as, and its basis (gen3 `held_reading`).
 pub fn held_reading(rule: &Rule, held: &Held, row: &mut Row, now: f64) -> Reading {
     match held {
         Held::Observed(o) => {
@@ -267,15 +254,11 @@ pub struct Observed {
     pub says: String,
 }
 
-/// The opaque handle one account name is keyed by in records others read (gen3 accountsread.measured_key).
 pub fn measured_key(name: &str) -> String {
     let canon = name.split('#').next().unwrap_or_default().trim().to_lowercase();
     format!("m-{}", &fleetd_infra::crypto::sha256_hex(canon.as_bytes())[..16])
 }
 
-/// gen3 usageread `stand_in` over `observed_words`: `claude:<account>:week=P[,model=P]@YYYY-MM-DDTHH:MM:SSZ` words; the
-/// newest for `email` stands while newer than fleet's last good reading and inside the week fleet recorded. Keep the
-/// 20-byte, uppercase `Z` guard and the legacy ISO reader, which also accepts a lowercase `t` separator.
 pub fn observed(words: &[String], email: &str, last_good: Option<f64>, recorded_reset: Option<f64>, now: f64) -> Option<Observed> {
     let key = measured_key(email);
     let mut mine: Vec<(f64, f64, BTreeMap<String, f64>, &String)> = words.iter().filter_map(|word| {
@@ -319,8 +302,6 @@ fn family(id: &str) -> Option<&'static str> {
     (shape && digits(&parts[..at]) && digits(&parts[at + 1..])).then(|| FAMILIES[FAMILIES.iter().position(|f| *f == parts[at]).unwrap_or(0)])
 }
 
-/// gen3 takeproof.model_evidence: Some(true) when every served id is the requested family, Some(false) for another, None
-/// without usable evidence.
 pub fn model_evidence(model: &str, served: &[String]) -> Option<bool> {
     let word = model.trim().to_lowercase();
     let want = FAMILIES.iter().find(|f| **f == word).copied().or_else(|| family(&word))?;
@@ -347,6 +328,20 @@ pub fn dialog_state(screen: &str, last_rows: usize) -> &'static str {
         }
         _ => "none",
     }
+}
+
+/// The option (1, 2 or 3) the limit dialog's cursor is on, where the dialog is the screen's last block and reads whole.
+pub fn dialog_cursor(screen: &str, last_rows: usize) -> Option<usize> {
+    let rows: Vec<&str> = screen.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
+    let first = rows.iter().rposition(|r| r.contains(&format!("1. {DIALOG_STOP}"))).filter(|at| at + last_rows >= rows.len())?;
+    let mut on = None;
+    for (i, row) in rows[first..].iter().enumerate() {
+        let Some(text) = row.strip_prefix(['\u{276f}', '>']) else { continue };
+        // A second cursor, or one on a row that is no numbered option, proves no option.
+        if on.is_some() || !text.trim_start().starts_with(&format!("{}. ", i + 1)) { return None; }
+        on = Some(i + 1);
+    }
+    on
 }
 
 /// The one line typed after the dialog: continue, and RESUME (never re-run) each subagent that died on the limit.

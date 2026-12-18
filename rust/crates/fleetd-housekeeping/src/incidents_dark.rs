@@ -1,5 +1,3 @@
-//! Exact port of Gen3 `fleetd/declared_dark.py` and `rust/crates/fleetd-bin/src/cli_incidents.rs:231-503`.
-//!
 //! File path: `<fleet_global>/<incidents.dark_file>` (default `<fleet_global>/declared-dark.json`),
 //! written atomically with mode `0600`.
 //!
@@ -41,8 +39,6 @@ pub const DRYDOCK_ADD: [&str; 3] = ["timer-stopped", "scope-frozen", "service-st
 pub const DRYDOCK_REMOVE: [&str; 3] = ["scope-thawed", "timer-started", "service-started"];
 
 /// Usage text for `fleet incidents dark`.
-/// gen3 fleetd/incidents.py USAGE: seats/ops.py incident_verb answers any help word under `fleet incidents`, `dark` included,
-/// with the whole verb's usage.
 pub const INCIDENTS_USAGE: &str = "usage: fleet incidents [status] [--json] | dark [--units U,...] [--incidents I,...] [--from-drydock LOG] [--all] --until SPAN --because TEXT | dark --clear [ID]   (the resident owner's last pass; `dark` writes the declared-dark file)";
 
 /// Resolve `<fleet_global>/<incidents.dark_file>` (default `declared-dark.json`).
@@ -54,7 +50,6 @@ pub fn dark_file_path(fleet_global: &Path, dark_file_setting: Option<&str>) -> P
     fleet_global.join(name)
 }
 
-/// Exact Gen3 declared-dark record schema.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DarkRecord {
     pub id: String,
@@ -231,8 +226,7 @@ pub fn from_drydock(log_path: &Path) -> Result<Vec<String>, String> {
     Ok(units)
 }
 
-/// Read every validated record (including expired ones). Missing file returns `Err("FileNotFoundError")`.
-/// Refuses symlinks and non-regular files (exact parity with Gen3 `fleetd/declared_dark.py` over `healthfiles.read_text`).
+/// Read every validated record (including expired ones).
 pub fn dark_records(target: &Path) -> Result<Vec<DarkRecord>, String> {
     let mut f = match fleetd_infra::fs::open_no_follow(target, OpenOptions::new().read(true), true) {
         Ok(f) => f,
@@ -441,7 +435,6 @@ fn fmt_utc_ymdhm(secs: i64) -> String {
     format!("{secs}")
 }
 
-/// Format one declared-dark record as Gen3's exact one-line summary.
 pub fn dark_describe(rec: &DarkRecord, now: f64) -> String {
     let left = ((rec.until as f64 - now) as i64).max(0);
     let by = if rec.by.is_empty() { "?" } else { &rec.by };
@@ -481,7 +474,6 @@ fn csv(raw: Option<&str>) -> Vec<String> {
 
 use fleetd_infra::argv::asks_help;
 
-/// Serve `fleet incidents dark` with exact Gen3 CLI flags, outputs, and exit codes.
 pub fn serve_dark(
     args: &[&str],
     target: &Path,
@@ -571,9 +563,6 @@ pub fn serve_dark(
     }
 }
 
-/// `fleet incidents [status] [--json]` (gen3 fleetd/incidents.py:674-702 `serve`, reached through seats/ops.py
-/// incident_verb): the resident incident owner's published snapshot. Gen3 mounts that owner only when `incidents.enabled`
-/// is on (compose.py:1577-1594); this front mounts none, so the answer is gen3's own for an owner that is not running.
 pub fn serve_status(args: &[&str], enabled: bool) -> CommandOutput {
     if asks_help(args) {
         return CommandOutput::ok(INCIDENTS_USAGE, json!({ "usage": INCIDENTS_USAGE }));

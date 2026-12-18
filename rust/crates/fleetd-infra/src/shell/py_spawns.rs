@@ -1,6 +1,3 @@
-//! Native Rust port of `fleetd/hooks/shellread.py::script_spawns` (`_python_word`, `_python_arg`, `_python_spawn`),
-//! carried from Gen3 `rust/crates/fleetd-rulehost/src/py_spawns.rs` (hotfix e6b798a1af4c).
-//!
 //! Extracts commands spawned by Python `-c` / heredoc bodies in a [`Read`] via imported `os` / `subprocess`
 //! APIs, feeding literal argv / shell strings through [`read_within`] with the exact same `cwd`,
 //! `cwd_unsettled`, `cwds`, `origin`, `host` and `HOME` environment rules as Python's `shellread.py`.
@@ -592,7 +589,6 @@ fn scan_fexpr(src: &str, start: usize, _is_raw: bool) -> Result<(usize, usize), 
     Err(Defer)
 }
 
-/// Extract `import os/subprocess` and `from os/subprocess import ...` bindings matching `shellread.py:903-910`.
 fn collect_imports(toks: &[Tok], imports: &mut HashMap<String, String>) {
     let n = toks.len();
     let mut i = 0;
@@ -1195,10 +1191,6 @@ fn script_spawns_one(
     Ok(out)
 }
 
-/// Gen5 `hubcost.script_spawns` backend: extract spawn commands per `parsed.scripts` entry. Each command
-/// pairs with the index of the script entry that spawned it; a Python body this scanner defers on is
-/// reported in `deferred` (its index into `parsed.scripts`) so the caller's own parser can decide just
-/// those bodies instead of the whole read failing closed. `home` is `call.environ.get("HOME", "")`.
 pub fn script_spawns_scored(
     parsed: &Read,
     home: &str,
@@ -1392,8 +1384,6 @@ mod tests {
         assert_eq!(remote[0].host.as_deref(), Some("node-a"));
     }
 
-    /// Gen3 `hub_cost_large_script_stays_under_budget`'s Python half: a ~120 KiB heredoc body decodes
-    /// natively (no defer) and yields its one spawn, so the QuickJS rule never re-parses it.
     #[test]
     fn large_python_body_decodes_without_deferring() {
         let filler = "x = 'abcdefghijklmnopqrstuvwxyz0123456789'\n".repeat(3000);

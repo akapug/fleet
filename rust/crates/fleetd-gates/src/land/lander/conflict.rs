@@ -1,6 +1,4 @@
-//! A land refused by a merge conflict reaches the lane's author, once a tip (gen3 land/conflict_delivery.py, fleet/656,
-//! Scion lesson 2: of 83 lands refused at compose in the 168 h before 11-15 00:40Z, 27 never landed again on the same lane,
-//! because a refusal nobody is told about is a lane parked until a human happens to look).
+//! A land refused by a merge conflict reaches the lane's author, once a tip.
 //!
 //! WHO IS TOLD: the lane's own author — its lane record's lease holder (`branch.lane/<lane>.fabLeaseHolder`, the record
 //! `fab work claim` writes), else its tip's `Fleet-Seat:` trailer. The seat running the land is never a fallback: it
@@ -12,18 +10,6 @@
 //! latch delivery row (the row duty 5's conflict source opens it from, fleetd-bones work_passes::checks). Once that row
 //! stands, an optional keyed [FYI] only tells the routing seat. Its receipt updates the same obligation. A cross-author
 //! conflict is one [ACT] DM to the author.
-//!
-//! ONE DELIVERY A LANE TIP. The latch `conflict-delivery` beside the land record keeps one JSON line a delivery
-//! ({identity, lane, spelled, tip, trunk, recipient, files, ts}) and one a close ({identity, lane, spelled, closed, ts}),
-//! gen3's file and rows, so gen3's `fleet land on-main` and duty 5 read the same latch. Identity is the full ref the land
-//! resolved (the record's lane_identity). A refusal of a tip already delivered sends nothing; a landed run of the lane
-//! latches the close (even when only a pending claim exists), so the next conflict is told again with a new key. A retry
-//! ignores claims from closed epochs. A failed send can be retried; a dry run sends nothing and says who it would tell.
-//!
-//! HOW IT IS TOLD is not gen3's: gen3's lander ran in the seat's own process and shelled `fleet dm`, signed with the
-//! seat's key. The land service runs in the front and holds no seat key, so the front binds a [`Tell`] that writes the DM
-//! as a keyed machine row from `auto-land` (signed by the front's machine key) into the recipient's DM lane; the key is
-//! the delivery's, so a retry after a lost answer writes nothing new (ledger/divergences.jsonl land-conflict-told-by-the-service).
 
 use super::{checkout_root, common_gitdir, config_values, git, now, over, shell_quote, Lander};
 use crate::keeper::escalation::{seat_ok, KEY as ESCALATE_KEY};
@@ -31,7 +17,6 @@ use serde_json::{json, Map, Value};
 use std::path::{Path, PathBuf};
 use fleetd_infra::json::truthy_opt as truthy;
 
-/// gen3 MODE_KEY, ESCALATE_KEY, LATCH, SEAT_TRAILER, CONFLICT_CODE.
 pub const MODE_KEY: &str = "land.fast.conflict_delivery";
 const ACTUATORS_KEY: &str = "actuators.enabled";
 pub const LATCH: &str = "conflict-delivery";
@@ -52,7 +37,6 @@ struct DeliveryAttempt {
 }
 
 
-/// gen3 fleetd/chatread/names.py recipient_matches, the DM door's own comparison: @-stripped, casefolded.
 fn same_seat(left: Option<&str>, right: Option<&str>) -> bool {
     let norm = |s: &str| s.trim().trim_start_matches('@').to_lowercase();
     match (left, right) {
@@ -68,8 +52,6 @@ pub(super) struct Conflict {
     tip: Option<String>,
 }
 
-/// gen3 refusal_of: a compose stop whose witness is a merge conflict naming at least one unmerged path, else None (an
-/// unreadable merge tree or a dropped delta names no path and stays a plain refusal).
 pub(super) fn refusal_of(row: &Map<String, Value>, stage: &str, witness: &Value) -> Option<Conflict> {
     if stage != "compose" || witness.get("code").and_then(Value::as_str) != Some(CONFLICT_CODE) {
         return None;
@@ -92,19 +74,15 @@ pub(super) fn short12(s: Option<&str>) -> String {
     s.unwrap_or("?").chars().take(12).collect()
 }
 
-/// Python's str() of an optional seat in gen3's words: the name, else "None".
 fn py(s: Option<&str>) -> &str {
     s.unwrap_or("None")
 }
 
-/// gen3 leasefence.lane_name: the bare lane a ref names.
 fn lane_name(lane: &str) -> &str {
     let name = lane.strip_prefix("refs/heads/").unwrap_or(lane);
     name.strip_prefix("lane/").unwrap_or(name)
 }
 
-/// The latch's own lock (gen3 land/reads.py append's `.lock` flock), held across a whole delivery: the read of what is
-/// open, the claim, the DM and the row, so two lands of one lane settling at once tell its author once and record it once.
 pub(super) fn latch_lock(path: &Path, bound: std::time::Duration) -> Result<fleetd_infra::fs::LockGuard, String> {
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
@@ -144,8 +122,6 @@ pub(super) fn append_locked(path: &Path, row: &Value) -> Result<(), String> {
         .map_err(|e| format!("{}: {e}", path.display()))
 }
 
-/// Save notice confirmation in the same obligation row (gen3's latch format). Preserve every other byte, including
-/// any torn trailing line; an interrupted replace leaves the recorded obligation and its original retry plan intact.
 fn confirm_notice(latch: &Path, row: &Map<String, Value>, to: &str) -> Result<(), String> {
     let raw = fleetd_infra::fs::read_regular(latch).map_err(|e| e.to_string())?;
     let mut start = 0;
@@ -169,10 +145,6 @@ fn confirm_notice(latch: &Path, row: &Map<String, Value>, to: &str) -> Result<()
     fleetd_infra::fs::replace_atomic(latch, &bytes, fleetd_infra::fs::ReplaceOptions { mode: 0o600 }).map_err(|e| e.to_string())
 }
 
-/// The attempts told but not yet recorded (`<latch>.pending`, gen5's own file beside gen3's latch): each DM's key with
-/// the recipient, words and delivery row it was first claimed with. A retry after a DM or row that did not write sends exactly those
-/// again under the same key, so the chat writer answers the first row and never a second one (nor refuses the key for
-/// words a moved trunk changed). The entry goes when its row is recorded.
 fn pending_path(latch: &Path) -> PathBuf {
     PathBuf::from(format!("{}.pending", latch.display()))
 }
@@ -199,8 +171,6 @@ fn pending_write(latch: &Path, map: &Map<String, Value>) -> Result<(), String> {
         .map_err(|e| format!("{}: {e}", pending_path(latch).display()))
 }
 
-/// gen3 land/reads.py rows_of: the complete JSON object lines, oldest first; a missing latch is none, an unreadable one
-/// is UNKNOWN (why). The piece after the last newline is empty or torn, outside the latch.
 pub(super) fn rows_of(path: &Path) -> Result<Vec<Map<String, Value>>, String> {
     let raw = match fleetd_infra::fs::read_regular(path) {
         Ok(raw) => raw,
@@ -217,8 +187,6 @@ impl Lander {
         self.state_dir(root).join(LATCH)
     }
 
-    /// gen3 land/reads.py resolve_candidates: the identities `token`, `refs/heads/<token>` and `refs/heads/lane/<token>`
-    /// name (the full ref, else commit:<sha>), for a legacy latch row that kept only a spelling.
     fn candidates(&self, root: &Path, token: &str) -> Vec<String> {
         let bound = self.settings().git_timeout;
         let clean = git::py_strip(token);
@@ -241,10 +209,6 @@ impl Lander {
         out
     }
 
-    /// gen3 open_deliveries: this ref's deliveries since its last close, oldest first. A row with no identity counts only
-    /// when its spelling names exactly one live ref; an ambiguous one touching this ref is UNKNOWN.
-    /// Also the closes the ref has had: a delivery's key carries that count, so a conflict that recurs after the lane
-    /// landed is a new DM, never the first one's key.
     fn open_deliveries(&self, latch: &Path, root: &Path, identity: &str) -> Result<(Vec<Map<String, Value>>, usize), String> {
         let rows = rows_of(latch)?;
         let mut out: Vec<Map<String, Value>> = Vec::new();
@@ -282,7 +246,6 @@ impl Lander {
         Ok((out, closes))
     }
 
-    /// gen3 custody: the ref this land's latch rows are kept under, the land's own resolved one first.
     fn custody(&self, root: &Path, row: &Map<String, Value>, lane: &str) -> Result<String, String> {
         if let Some(id) = row.get("lane_identity").and_then(Value::as_str).filter(|s| !s.is_empty()) {
             return Ok(id.to_owned());
@@ -293,7 +256,6 @@ impl Lander {
             .ok_or_else(|| format!("'{lane}' names no commit, branch or lane in {}", root.display()))
     }
 
-    /// gen3 author_of: (seat, how), or (None, why) when the author is UNKNOWN. The seat running the land is never a fallback.
     fn author_of(&self, where_: &Path, lane: &str, tip: Option<&str>) -> (Option<String>, String) {
         if let Some(common) = checkout_root(where_).and_then(|c| common_gitdir(&c)) {
             let key = format!("branch.lane/{}.fabLeaseHolder", lane_name(lane));
@@ -320,7 +282,6 @@ impl Lander {
         crate::keeper::escalation::escalation_seat(&self.fleet_home, &self.fab_home, where_)
     }
 
-    /// gen3 settings.get_fleet("actuators.enabled"): the fleet home's override when it is a bool, else true.
     fn actuators_enabled(&self) -> bool {
         let doc: Map<String, Value> = fleetd_infra::fs::read_regular(&self.fleet_home.join("_global").join("settings.json"))
             .ok()
@@ -383,8 +344,6 @@ impl Lander {
         Some(said)
     }
 
-    /// gen3 after_refusal: the record's `conflict` block of a land refused at compose by a conflict, telling its author
-    /// once. It never changes the land's outcome.
     pub(super) fn conflict_refused(
         &self,
         root: &Path,
@@ -576,8 +535,6 @@ impl Lander {
         Value::Object(out)
     }
 
-    /// gen3 after_land: the record's `conflict` block of a landed run whose lane had an open delivery or pending claim.
-    /// The close is latched, so the next conflict on the lane is told again.
     pub(super) fn conflict_landed(&self, root: &Path, row: &Map<String, Value>, say: &mut Vec<String>) -> Option<Value> {
         let lane = row.get("lane").and_then(Value::as_str).unwrap_or("").to_owned();
         let head = row.get("head").and_then(Value::as_str).unwrap_or("").to_owned();
@@ -585,9 +542,6 @@ impl Lander {
         self.conflict_close(root, &lane, identity, &head, None, say)
     }
 
-    /// An applied land of a tip already on the trunk, under its station turn: the reconciliation of a close that did not
-    /// write when the tip landed (gen3 leaves that delivery open). Only obligations the tip discharges are closed, and only
-    /// when every open one is: `conflict_close`'s `subsumed`.
     pub(super) fn conflict_reconciled(&self, where_: &Path, root: &Path, row: &Map<String, Value>, say: &mut Vec<String>) -> Option<Value> {
         if !row.get("apply").and_then(Value::as_bool).unwrap_or(false) {
             return None;
@@ -609,15 +563,12 @@ impl Lander {
         self.conflict_close(root, &lane, identity, &base, Some(&landed), say)
     }
 
-    /// A landed train's members (gen3: each member's own land closes its lane): each member's ref, as it boarded, has its
-    /// open deliveries closed by the train's head, never the train's synthetic lane.
     pub(super) fn conflict_members_landed(&self, root: &Path, row: &Map<String, Value>, say: &mut Vec<String>) -> Option<Value> {
         let head = row.get("head").and_then(Value::as_str).unwrap_or("").to_owned();
         let members = row.get("train").and_then(|t| t.get("members")).and_then(Value::as_array)?;
         let mut closed = Map::new();
         for m in members {
             let Some(lane) = m.get("lane").and_then(Value::as_str) else { continue };
-            // The identity it boarded under (Codex 3d8a0864), never its name resolved again after the train.
             let identity = match m.get("identity").and_then(Value::as_str).filter(|i| !i.is_empty()) {
                 Some(id) => Ok(id.to_owned()),
                 None => Err(format!("{lane} carries no boarding identity")),
@@ -715,8 +666,6 @@ impl Lander {
     }
 }
 
-/// gen3 message: the one [ACT] DM, with the files, both sides' shas and the exact commands that resolve and re-land. A
-/// land of a lane runs in the lane's checkout, so the place is always a runnable `cd`.
 fn message(lane: &str, conflict: &Conflict, where_: &Path) -> String {
     let files: Vec<String> = conflict.files.iter().map(|p| shell_quote(p)).collect();
     let trunk = conflict.trunk.as_deref().unwrap_or("?");
@@ -732,7 +681,6 @@ fn message(lane: &str, conflict: &Conflict, where_: &Path) -> String {
     )
 }
 
-/// gen3 notice: the one [FYI] notice to the routing seat; no urgency word and no "?", so it never wakes as an ACT.
 fn notice(lane: &str, conflict: &Conflict, author: &str) -> String {
     let files: Vec<String> = conflict.files.iter().map(|p| shell_quote(p)).collect();
     format!(

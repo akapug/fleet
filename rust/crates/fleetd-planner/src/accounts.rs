@@ -1,11 +1,7 @@
-//! `cli.run` for `fleet accounts` (bare, `--json`, `show`, `short`, `names`, `store`, `line`, `teach`)
-//! on Duty 10 (`fleetd-planner`), lifted from gen3 `rust/crates/fleetd-bin/src/cli_accounts.rs` and
-//! `accountsread.rs` (census rows `fleet accounts`, `fleet accounts short`, `fleet accounts names`,
-//! `fleet accounts store`).
-//!
 //! Reads `<fleet_global>/accounts.json` and `<fleet_global>/accounts-shorts.json` with
-//! `fleetd_infra::fs::read_regular` / strict JSON decode. Masks `measured_as` in all human renderings
-//! and carries it whole only in `--json`.
+//! `fleetd_infra::fs::read_regular` / strict JSON decode. Masks `measured_as` in human inventory
+//! renderings (carries it whole in `--json`) and masks email addresses in both human and `--json`
+//! renderings of `fleet accounts store`.
 
 use crate::Verb;
 use fleetd_infra::duty::CliAnswer;
@@ -276,7 +272,7 @@ fn serve_names(root: &Path, args: &[String]) -> CliAnswer {
     if args.iter().any(|a| a != "--json") {
         return CliAnswer::refuse(2, SHORT_USAGE.to_owned());
     }
-    let register = match crate::settings::Settings::load(root).and_then(|s| crate::capacity::read_register_with_gen5(root, &s)) {
+    let register = match crate::settings::Settings::load(root).and_then(|s| crate::capacity::read_register_with_current(root, &s)) {
         Ok(r) => r,
         Err(why) => return CliAnswer::refuse(1, format!("fleet accounts names: UNKNOWN: {why}")),
     };
@@ -312,52 +308,304 @@ fn serve_names(root: &Path, args: &[String]) -> CliAnswer {
     CliAnswer::out(0, lines)
 }
 
+fn read_store_settings(root: &Path) -> Result<(bool, PathBuf, String), String> {
+    let settings = crate::settings::Settings::load(root)?;
+    let enabled = match settings.get("accounts.store") {
+        Value::Bool(v) => v,
+        other => {
+            return Err(format!(
+                "setting accounts.store must be boolean true or false (got {other})"
+            ))
+        }
+    };
+    let explicit_root = read_json_object(&root.join("settings.json"))
+        .ok()
+        .flatten()
+        .and_then(|m| m.get("accounts.store_root").cloned())
+        .is_some();
+    let root_val = settings.get("accounts.store_root");
+    let raw_root = root_val
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("{global}/accounts/claude");
+    let expanded_root = expand_store_root(root, raw_root);
+    let store_root = if explicit_root || expanded_root.is_dir() {
+        expanded_root
+    } else {
+        root.join("accounts")
+    };
+    let retire_suffix = settings
+        .get("accounts.retire_suffix")
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(".retired-%Y-%m-%d")
+        .to_owned();
+    Ok((enabled, store_root, retire_suffix))
+}
+
+fn expand_store_root(root: &Path, raw: &str) -> PathBuf {
+    let replaced = raw.replace("{global}", &root.display().to_string());
+    if let Some(rest) = replaced.strip_prefix("~/") {
+        if let Some(home) = std::env::var_os("HOME").filter(|h| !h.is_empty()) {
+            return PathBuf::from(home).join(rest);
+        }
+    }
+    PathBuf::from(replaced)
+}
+
+fn format_retire_suffix(pattern: &str) -> String {
+    let now_s = fleetd_infra::time::UtcTimestamp::now()
+        .map(|u| u.as_unix_f64().floor() as i64)
+        .unwrap_or(0);
+    let (y, m, d) = fleetd_infra::time::civil_from_days(now_s.div_euclid(86_400));
+    pattern
+        .replace("%Y", &format!("{y:04}"))
+        .replace("%m", &format!("{m:02}"))
+        .replace("%d", &format!("{d:02}"))
+}
+
+fn serve_store_retire(accounts_dir: &Path, suffix_pattern: &str, args: &[String]) -> CliAnswer {
+    let apply = args.iter().any(|a| a == "--apply");
+    let target = args
+        .iter()
+        .find(|a| !a.starts_with('-'))
+        .map(String::as_str);
+    let Some(home) = target else {
+        return CliAnswer::refuse(
+            2,
+            "usage: fleet accounts store --retire <home> [--apply]".to_owned(),
+        );
+    };
+    if home.is_empty() || home.contains('/') || home.contains('\\') || home == "." || home == ".." {
+        return CliAnswer::refuse(2, format!("fleet accounts store --retire: invalid home name '{home}'"));
+    }
+    let suffix = format_retire_suffix(suffix_pattern);
+    if suffix.contains('/') || suffix.contains('\\') || suffix.is_empty() {
+        return CliAnswer::refuse(
+            2,
+            format!("fleet accounts store --retire: invalid accounts.retire_suffix '{suffix_pattern}'"),
+        );
+    }
+    let src = accounts_dir.join(home).join(".credentials.json");
+    if std::fs::symlink_metadata(&src).is_err() {
+        return CliAnswer::refuse(
+            1,
+            format!("fleet accounts store --retire: {} does not exist", src.display()),
+        );
+    }
+    let dst = accounts_dir.join(home).join(format!(".credentials.json{suffix}"));
+    if std::fs::symlink_metadata(&dst).is_ok() {
+        return CliAnswer::refuse(
+            1,
+            format!("fleet accounts store --retire: target {} already exists", dst.display()),
+        );
+    }
+    if !apply {
+        return CliAnswer::out(
+            0,
+            vec![format!("dry-run: would rename {} -> {}", src.display(), dst.display())],
+        );
+    }
+    match std::fs::rename(&src, &dst) {
+        Ok(()) => CliAnswer::out(
+            0,
+            vec![format!("retired {} -> {}", src.display(), dst.display())],
+        ),
+        Err(e) => CliAnswer::refuse(
+            1,
+            format!("fleet accounts store --retire: rename {} -> {} failed: {e}", src.display(), dst.display()),
+        ),
+    }
+}
+
+fn read_marker_text(path: &Path) -> Result<Option<String>, String> {
+    let bytes = match read_regular(path) {
+        Ok(b) => b,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(format!("could not read {}: {e}", path.display())),
+    };
+    let text = String::from_utf8(bytes)
+        .map_err(|e| format!("{} is not valid UTF-8: {e}", path.display()))?;
+    let trimmed = text.trim();
+    Ok((!trimmed.is_empty()).then(|| trimmed.to_owned()))
+}
+
+fn claude_email(doc: &Map<String, Value>) -> Option<String> {
+    doc.get("oauthAccount")
+        .and_then(Value::as_object)
+        .and_then(|o| o.get("emailAddress"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+}
+
 fn serve_store(root: &Path, args: &[String]) -> CliAnswer {
     if asks_help(args) {
         return CliAnswer::out(0, vec![STORE_USAGE.to_owned()]);
     }
+    let (enabled, accounts_dir, retire_suffix) = match read_store_settings(root) {
+        Ok(v) => v,
+        Err(why) => return CliAnswer::refuse(1, format!("fleet accounts store: UNKNOWN: {why}")),
+    };
     if args.iter().any(|a| a == "--retire") {
-        return CliAnswer::refuse(
-            2,
-            "fleet accounts store --retire: credhome retirement is not supported in fleet 0.1 yet".to_owned(),
-        );
+        return serve_store_retire(&accounts_dir, &retire_suffix, args);
     }
     let as_json = args.iter().any(|a| a == "--json");
     if args.iter().any(|a| !matches!(a.as_str(), "--json" | "--usage")) {
         return CliAnswer::refuse(2, STORE_USAGE.to_owned());
     }
-    let accounts_dir = root.join("accounts");
     let mut homes: Vec<Value> = Vec::new();
-    if let Ok(entries) = std::fs::read_dir(&accounts_dir) {
-        for entry in entries.flatten() {
-            let p = entry.path();
-            if p.is_dir() {
+    let mut errors: Vec<String> = Vec::new();
+    let mut root_errors: Vec<String> = Vec::new();
+    match std::fs::read_dir(&accounts_dir) {
+        Ok(entries) => {
+            for entry_res in entries {
+                let entry = match entry_res {
+                    Ok(e) => e,
+                    Err(e) => {
+                        let msg = format!("could not read entry in {}: {e}", accounts_dir.display());
+                        root_errors.push(msg.clone());
+                        errors.push(msg);
+                        continue;
+                    }
+                };
+                let p = entry.path();
+                let meta = match std::fs::metadata(&p) {
+                    Ok(m) => m,
+                    Err(e) => {
+                        let msg = format!("could not stat {}: {e}", p.display());
+                        root_errors.push(msg.clone());
+                        errors.push(msg);
+                        continue;
+                    }
+                };
+                if !meta.is_dir() {
+                    continue;
+                }
                 let name = entry.file_name().to_string_lossy().into_owned();
-                let has_claude = p.join(".claude.json").is_file();
-                let has_auth = p.join("auth.json").is_file();
-                homes.push(json!({"name": name, "path": p.display().to_string(), "claude": has_claude, "codex": has_auth}));
+                let (claude, claude_owner, claude_error) = match read_json_object(&p.join(".claude.json")) {
+                    Ok(Some(doc)) => (Value::Bool(true), claude_email(&doc), None),
+                    Ok(None) => (Value::Bool(false), None, None),
+                    Err(why) => {
+                        errors.push(format!("{name}: {why}"));
+                        (Value::Null, None, Some(why))
+                    }
+                };
+                let (codex, codex_error) = match read_json_object(&p.join("auth.json")) {
+                    Ok(Some(_)) => (Value::Bool(true), None),
+                    Ok(None) => (Value::Bool(false), None),
+                    Err(why) => {
+                        errors.push(format!("{name}: {why}"));
+                        (Value::Null, Some(why))
+                    }
+                };
+                let (marker, marker_error) = match read_marker_text(&p.join(".orca-account")) {
+                    Ok(m) => (m, None),
+                    Err(why) => {
+                        errors.push(format!("{name}: {why}"));
+                        (None, Some(why))
+                    }
+                };
+                let owner = claude_owner.or_else(|| marker.clone());
+                let mut row = Map::new();
+                row.insert("name".to_owned(), json!(name));
+                row.insert("path".to_owned(), json!(p.display().to_string()));
+                row.insert("claude".to_owned(), claude);
+                row.insert("codex".to_owned(), codex);
+                if let Some(own) = owner {
+                    row.insert("owner".to_owned(), json!(mask_address(&own)));
+                }
+                if let Some(mk) = marker {
+                    row.insert("marker".to_owned(), json!(mask_address(&mk)));
+                }
+                if let Some(err) = claude_error {
+                    row.insert("claude_error".to_owned(), json!(err));
+                }
+                if let Some(err) = codex_error {
+                    row.insert("codex_error".to_owned(), json!(err));
+                }
+                if let Some(err) = marker_error {
+                    row.insert("marker_error".to_owned(), json!(err));
+                }
+                homes.push(Value::Object(row));
             }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => {
+            let msg = format!("could not read {}: {e}", accounts_dir.display());
+            root_errors.push(msg.clone());
+            errors.push(msg);
         }
     }
     homes.sort_by(|a, b| a["name"].as_str().cmp(&b["name"].as_str()));
+    let rc = if errors.is_empty() { 0 } else { 1 };
+    let notes = if errors.is_empty() {
+        Vec::new()
+    } else {
+        vec![format!("fleet accounts store: UNKNOWN: {}", errors.join("; "))]
+    };
     if as_json {
-        let doc = json!({"root": accounts_dir.display().to_string(), "homes": homes});
+        let doc = json!({
+            "enabled": enabled,
+            "root": accounts_dir.display().to_string(),
+            "homes": homes,
+            "errors": errors,
+        });
         let rendered = serde_json::to_string_pretty(&doc).unwrap_or_else(|_| doc.to_string());
-        return CliAnswer::out(0, rendered.lines().map(String::from).collect());
+        return CliAnswer {
+            lines: rendered.lines().map(String::from).collect(),
+            notes,
+            rc,
+        };
     }
-    if homes.is_empty() {
-        return CliAnswer::out(0, vec![format!("fleet accounts store: no credhomes under {}", accounts_dir.display())]);
+    let mode = if enabled { "ON" } else { "OFF" };
+    if homes.is_empty() && errors.is_empty() {
+        return CliAnswer::out(
+            0,
+            vec![format!("fleet accounts store ({mode}): no credhomes under {}", accounts_dir.display())],
+        );
     }
-    let mut lines = vec![format!("fleet accounts store ({} credhome(s) under {}):", homes.len(), accounts_dir.display())];
+    let mut lines = vec![format!(
+        "fleet accounts store ({mode} · {} credhome(s) under {}):",
+        homes.len(),
+        accounts_dir.display()
+    )];
     for h in &homes {
+        let claude_s = match h["claude"].as_bool() {
+            Some(b) => b.to_string(),
+            None => "UNKNOWN".to_owned(),
+        };
+        let codex_s = match h["codex"].as_bool() {
+            Some(b) => b.to_string(),
+            None => "UNKNOWN".to_owned(),
+        };
+        let owner_part = h
+            .get("owner")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(|o| format!("  owner={o}"))
+            .unwrap_or_default();
+        let home_errs: Vec<&str> = ["claude_error", "codex_error", "marker_error"]
+            .into_iter()
+            .filter_map(|k| h.get(k).and_then(Value::as_str))
+            .collect();
+        let err_part = if home_errs.is_empty() {
+            String::new()
+        } else {
+            format!("  UNKNOWN: {}", home_errs.join("; "))
+        };
         lines.push(format!(
-            "  {}  claude={} codex={}",
+            "  {}  claude={claude_s} codex={codex_s}{owner_part}{err_part}",
             pad(h["name"].as_str().unwrap_or(""), 24),
-            h["claude"].as_bool().unwrap_or(false),
-            h["codex"].as_bool().unwrap_or(false),
         ));
     }
-    CliAnswer::out(0, lines)
+    for err in &root_errors {
+        lines.push(format!("  UNKNOWN: {err}"));
+    }
+    CliAnswer { lines, notes, rc }
 }
 
 fn serve_line(root: &Path) -> CliAnswer {
@@ -495,6 +743,183 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn serve_store_obeys_exact_boolean_switch_semantics_for_accounts_store() {
+        let dir = tmp("store-switch");
+        let sources = Sources::default();
+        let verb = Verb {
+            state_root: &dir,
+            caller: Caller::default(),
+            stdin: None,
+            now: 1_700_000_000.0,
+            sources: &sources,
+            deadline: None,
+        };
+        let home_a = dir.join("accounts/alpha");
+        std::fs::create_dir_all(&home_a).unwrap();
+        std::fs::write(
+            home_a.join(".claude.json"),
+            r#"{"oauthAccount": {"emailAddress": "alpha@example.com"}}"#,
+        )
+        .unwrap();
+
+        // Default (unset): enabled=true.
+        let def_json = serve(&verb, &w(&["store", "--json"]));
+        assert_eq!(def_json.rc, 0, "{def_json:?}");
+        let doc: Value = serde_json::from_str(&def_json.lines.join("\n")).unwrap();
+        assert_eq!(doc["enabled"], json!(true), "{doc}");
+        assert_eq!(doc["homes"].as_array().unwrap().len(), 1, "{doc}");
+        assert_eq!(doc["homes"][0]["name"], json!("alpha"), "{doc}");
+        assert_eq!(doc["homes"][0]["claude"], json!(true), "{doc}");
+        assert_eq!(doc["homes"][0]["owner"], json!("al***@example.com"), "store --json must mask owner email: {doc}");
+        assert!(
+            !def_json.lines.join("\n").contains("alpha@example.com"),
+            "store --json must never leak raw email: {}",
+            def_json.lines.join("\n")
+        );
+
+        // Explicit boolean false: reports OFF without claiming store ON, still inspects homes.
+        std::fs::write(dir.join("settings.json"), r#"{"accounts.store": false}"#).unwrap();
+        let off_json = serve(&verb, &w(&["store", "--json"]));
+        assert_eq!(off_json.rc, 0, "{off_json:?}");
+        let doc: Value = serde_json::from_str(&off_json.lines.join("\n")).unwrap();
+        assert_eq!(doc["enabled"], json!(false), "{doc}");
+        let off_human = serve(&verb, &w(&["store"]));
+        assert_eq!(off_human.rc, 0, "{off_human:?}");
+        assert!(off_human.lines[0].contains("OFF"), "{:?}", off_human.lines);
+
+        // Non-boolean values (including truthy strings like "false", "off", "true", 1, 0, null, paths)
+        // must NOT silently coerce or default to ON/OFF: refuse explicitly as UNKNOWN.
+        for raw in [
+            json!("false"),
+            json!("off"),
+            json!("true"),
+            json!("/tmp/store"),
+            json!(1),
+            json!(0),
+            Value::Null,
+            json!([]),
+        ] {
+            std::fs::write(
+                dir.join("settings.json"),
+                json!({"accounts.store": raw}).to_string(),
+            )
+            .unwrap();
+            let bad = serve(&verb, &w(&["store", "--json"]));
+            assert_eq!(bad.rc, 1, "accounts.store={raw} must refuse, got {bad:?}");
+            assert!(
+                bad.notes.join("\n").contains("accounts.store"),
+                "refusal for {raw} must name accounts.store: {bad:?}"
+            );
+        }
+
+        // Unreadable/corrupt settings.json must refuse, never silently fall back to default.
+        std::fs::write(dir.join("settings.json"), "{corrupt").unwrap();
+        let corrupt = serve(&verb, &w(&["store"]));
+        assert_eq!(corrupt.rc, 1, "{corrupt:?}");
+        assert!(corrupt.notes.join("\n").contains("UNKNOWN"), "{corrupt:?}");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn serve_store_reports_unreadable_directory_and_corrupt_markers_without_swallowing() {
+        let dir = tmp("store-errors");
+        let sources = Sources::default();
+        let verb = Verb {
+            state_root: &dir,
+            caller: Caller::default(),
+            stdin: None,
+            now: 1_700_000_000.0,
+            sources: &sources,
+            deadline: None,
+        };
+
+        // 1. accounts path is a regular file (NotADirectory): must report UNKNOWN (rc 1), never empty (rc 0).
+        std::fs::write(dir.join("accounts"), "not-a-dir").unwrap();
+        let not_dir_json = serve(&verb, &w(&["store", "--json"]));
+        assert_eq!(not_dir_json.rc, 1, "unreadable accounts root must fail, got {not_dir_json:?}");
+        let doc: Value = serde_json::from_str(&not_dir_json.lines.join("\n")).unwrap();
+        assert!(!doc["errors"].as_array().unwrap().is_empty(), "{doc}");
+        let not_dir_human = serve(&verb, &w(&["store"]));
+        assert_eq!(not_dir_human.rc, 1, "{not_dir_human:?}");
+        assert!(not_dir_human.lines.join("\n").contains("UNKNOWN"), "{not_dir_human:?}");
+        std::fs::remove_file(dir.join("accounts")).unwrap();
+
+        // 2. One valid credhome + one credhome with corrupt .claude.json, corrupt auth.json, and non-UTF-8 .orca-account.
+        let good = dir.join("accounts/good-home");
+        let bad = dir.join("accounts/bad-home");
+        std::fs::create_dir_all(&good).unwrap();
+        std::fs::create_dir_all(&bad).unwrap();
+        std::fs::write(
+            good.join(".claude.json"),
+            r#"{"oauthAccount": {"emailAddress": "good@example.com"}}"#,
+        )
+        .unwrap();
+        std::fs::write(good.join("auth.json"), r#"{"tokens": {}}"#).unwrap();
+        std::fs::write(good.join(".orca-account"), "orca-good@example.com\n").unwrap();
+        std::fs::write(bad.join(".claude.json"), "{broken-json").unwrap();
+        std::fs::write(bad.join("auth.json"), "not-json").unwrap();
+        std::fs::write(bad.join(".orca-account"), [0xff_u8, 0xfe_u8]).unwrap();
+
+        let mixed_json = serve(&verb, &w(&["store", "--json"]));
+        assert_eq!(mixed_json.rc, 1, "corrupt markers must surface rc=1: {mixed_json:?}");
+        let mixed_json_text = mixed_json.lines.join("\n");
+        let doc: Value = serde_json::from_str(&mixed_json_text).unwrap();
+        let homes = doc["homes"].as_array().unwrap();
+        assert_eq!(homes.len(), 2, "bad-home must not be silently dropped: {doc}");
+        let good_row = homes.iter().find(|h| h["name"] == "good-home").unwrap();
+        assert_eq!(good_row["claude"], json!(true), "{good_row}");
+        assert_eq!(good_row["codex"], json!(true), "{good_row}");
+        assert_eq!(good_row["owner"], json!("go***@example.com"), "store --json must mask owner email: {good_row}");
+        assert_eq!(good_row["marker"], json!("or***@example.com"), "store --json must mask marker email: {good_row}");
+        assert!(
+            !mixed_json_text.contains("good@example.com") && !mixed_json_text.contains("orca-good@example.com"),
+            "store --json must never leak raw email addresses: {mixed_json_text}"
+        );
+        let bad_row = homes.iter().find(|h| h["name"] == "bad-home").unwrap();
+        assert!(bad_row["claude"].is_null(), "corrupt .claude.json must be null/UNKNOWN, not false: {bad_row}");
+        assert!(bad_row["codex"].is_null(), "corrupt auth.json must be null/UNKNOWN, not false: {bad_row}");
+        assert!(bad_row["claude_error"].as_str().is_some(), "{bad_row}");
+        assert!(bad_row["codex_error"].as_str().is_some(), "{bad_row}");
+        assert!(bad_row["marker_error"].as_str().is_some(), "{bad_row}");
+        let errs = doc["errors"].as_array().unwrap();
+        assert!(errs.len() >= 3, "expected 3 marker diagnostics: {errs:?}");
+
+        // Human view masks good@example.com and surfaces UNKNOWN for bad-home.
+        let mixed_human = serve(&verb, &w(&["store"]));
+        assert_eq!(mixed_human.rc, 1, "{mixed_human:?}");
+        let joined = mixed_human.lines.join("\n");
+        assert!(joined.contains("go***@example.com"), "human view must show masked owner: {joined}");
+        assert!(!joined.contains("good@example.com"), "human view must never leak raw email: {joined}");
+        assert!(joined.contains("UNKNOWN"), "human view must surface unreadable markers: {joined}");
+
+        // 3. Unreadable directory via chmod 0o000 (when not running as root on Unix).
+        #[cfg(unix)]
+        if fleetd_infra::peer::effective_uid() != 0 {
+            use std::os::unix::fs::PermissionsExt;
+            let perm_dir = tmp("store-chmod");
+            let accts = perm_dir.join("accounts");
+            std::fs::create_dir_all(&accts).unwrap();
+            std::fs::set_permissions(&accts, std::fs::Permissions::from_mode(0o000)).unwrap();
+            let pverb = Verb {
+                state_root: &perm_dir,
+                caller: Caller::default(),
+                stdin: None,
+                now: 1_700_000_000.0,
+                sources: &sources,
+                deadline: None,
+            };
+            let denied = serve(&pverb, &w(&["store", "--json"]));
+            std::fs::set_permissions(&accts, std::fs::Permissions::from_mode(0o700)).unwrap();
+            let _ = std::fs::remove_dir_all(&perm_dir);
+            assert_eq!(denied.rc, 1, "PermissionDenied on accounts root must fail, got {denied:?}");
+            assert!(denied.notes.join("\n").contains("UNKNOWN"), "{denied:?}");
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
 
 #[cfg(test)]
@@ -527,5 +952,47 @@ mod hardening_w3_tests {
         let _ = std::fs::remove_dir_all(&dir);
         assert_eq!(ans.rc, 0);
         assert!(ans.lines.iter().any(|l| l.contains("totals: 2 account(s)")), "{:?}", ans.lines);
+    }
+
+    #[test]
+    fn serve_store_uses_accounts_store_root_and_retire_suffix() {
+        let dir = std::env::temp_dir().join(format!("g5-accounts-store-root-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let custom = dir.join("custom-claude/beta");
+        std::fs::create_dir_all(&custom).unwrap();
+        std::fs::write(custom.join(".claude.json"), r#"{"oauthAccount":{"emailAddress":"beta@example.com"}}"#).unwrap();
+        std::fs::write(custom.join(".credentials.json"), r#"{"token":"x"}"#).unwrap();
+        std::fs::write(
+            dir.join("settings.json"),
+            json!({
+                "accounts.store_root": "{global}/custom-claude",
+                "accounts.retire_suffix": ".old-%Y"
+            }).to_string(),
+        ).unwrap();
+        let sources = Sources::default();
+        let verb = Verb {
+            state_root: &dir,
+            caller: Caller::default(),
+            stdin: None,
+            now: 1_700_000_000.0,
+            sources: &sources,
+            deadline: None,
+        };
+        let list = serve(&verb, &["store".into(), "--json".into()]);
+        assert_eq!(list.rc, 0, "{list:?}");
+        let doc: Value = serde_json::from_str(&list.lines.join("\n")).unwrap();
+        assert_eq!(doc["root"], json!(dir.join("custom-claude").display().to_string()));
+        assert_eq!(doc["homes"][0]["name"], json!("beta"));
+
+        let dry = serve(&verb, &["store".into(), "--retire".into(), "beta".into()]);
+        assert_eq!(dry.rc, 0, "{dry:?}");
+        assert!(custom.join(".credentials.json").exists(), "dry run must not rename");
+
+        let applied = serve(&verb, &["store".into(), "--retire".into(), "beta".into(), "--apply".into()]);
+        assert_eq!(applied.rc, 0, "{applied:?}");
+        assert!(!custom.join(".credentials.json").exists(), "applied retire must rename");
+        assert!(applied.lines[0].contains(".credentials.json.old-"), "{:?}", applied.lines);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

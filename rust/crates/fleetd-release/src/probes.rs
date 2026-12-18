@@ -11,6 +11,7 @@
 use crate::door::{Channel, DoorSettings, PreFlipGateReport, ProcSnapshot};
 use crate::follow::{DigestHandoverProbe, FollowSettings, HandoverPreconditions, HandoverProbe};
 use crate::{validate_sha, ReleaseError, ReleaseSettings};
+use fleetd_infra::fs::read_regular;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -35,7 +36,8 @@ pub struct ProcInfo {
 /// Read `/proc/<pid>/stat`, `/proc/<pid>/cmdline`, and `/proc/<pid>/cwd` under `proc_root`.
 pub fn read_proc_info(proc_root: &Path, pid: u32) -> Result<ProcInfo, ReleaseError> {
     let dir = proc_root.join(pid.to_string());
-    let stat_raw = fs::read_to_string(dir.join("stat"))?;
+    let stat_raw = String::from_utf8(read_regular(&dir.join("stat"))?)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
     let (comm, state, utime_ticks, stime_ticks) = parse_proc_stat(&stat_raw).ok_or_else(|| {
         ReleaseError::Io(io::Error::new(
             io::ErrorKind::InvalidData,
@@ -43,7 +45,7 @@ pub fn read_proc_info(proc_root: &Path, pid: u32) -> Result<ProcInfo, ReleaseErr
         ))
     })?;
 
-    let cmdline = match fs::read(dir.join("cmdline")) {
+    let cmdline = match read_regular(&dir.join("cmdline")) {
         Ok(bytes) => parse_proc_cmdline(&bytes),
         Err(err) if err.kind() == io::ErrorKind::NotFound => Vec::new(),
         Err(err) => return Err(ReleaseError::Io(err)),
@@ -95,7 +97,7 @@ pub fn scan_proc_snapshot(proc_root: &Path, dirs: &[&Path], sha_len: usize) -> P
         }
     }
 
-    let own_uid = fs::metadata("/proc/self").ok().map(|m| m.uid());
+    let own_uid = Some(fleetd_infra::peer::effective_uid());
     let mut live_release_shas = BTreeSet::new();
     let mut unreadable_pid_detected = false;
 
@@ -160,7 +162,7 @@ fn scan_single_pid(
         }
     }
 
-    match fs::read(pid_dir.join("cmdline")) {
+    match read_regular(&pid_dir.join("cmdline")) {
         Ok(bytes) => {
             for arg in parse_proc_cmdline(&bytes) {
                 collect_shas_from_text(&arg, prefixes, sha_len, live_shas);
@@ -190,7 +192,9 @@ fn scan_single_pid(
         }
     }
 
-    match fs::read_to_string(pid_dir.join("maps")) {
+    match read_regular(&pid_dir.join("maps"))
+        .and_then(|b| String::from_utf8(b).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e)))
+    {
         Ok(maps) => {
             for line in maps.lines() {
                 collect_shas_from_text(line, prefixes, sha_len, live_shas);
@@ -216,12 +220,6 @@ fn scan_single_pid(
     pid_holds_nothing(pid_dir, &unread, &denied, prefixes)
 }
 
-/// Gen3 `_holds_nothing` (deploy.py, bb99acf175): zombies (state Z/X), non-dumpable same-uid processes (exe, cwd,
-/// environ all EACCES while cmdline read), and a process in a mount namespace of its own (a flatpak or app sandbox) whose
-/// environ alone refuses, whose exe and cwd read outside every release and whose exe is no path in this namespace: it runs
-/// from a root the door never builds (the door's and fabd's sandboxes bind / at /, so their exe paths are this namespace's).
-/// 12-11 hub: the gen5 port left that clause out, so one Discord flatpak (environ EACCES) held every release of both
-/// folders custody-unknown and each hourly pass moved nothing.
 fn pid_holds_nothing(pid_dir: &Path, unread: &[&str], denied: &BTreeSet<&str>, prefixes: &[String]) -> bool {
     if unread == ["environ"] && denied.contains("environ") {
         let read = |p: &Path| fs::read_link(p).ok();
@@ -376,7 +374,7 @@ pub struct ReadyRecord {
 
 /// Read `<estate_root>/<ready_file_rel>` if present and valid JSON.
 pub fn read_ready_record(estate_root: &Path, settings: &FollowSettings) -> Option<ReadyRecord> {
-    let bytes = fs::read(estate_root.join(&settings.ready_file_rel)).ok()?;
+    let bytes = read_regular(&estate_root.join(&settings.ready_file_rel)).ok()?;
     serde_json::from_slice(&bytes).ok()
 }
 
@@ -416,12 +414,6 @@ pub fn count_active_call_scopes(inspector: &dyn UnitInspector) -> Result<usize, 
 }
 
 /// Run one of the candidate's own gate programs with `args` and report whether it took.
-///
-/// gen3's `_candidate_lines`/`_seat_lines` run the candidate's script and refuse on rc != 0, on a timeout, or when the
-/// program cannot run at all (`scripts/deploy.py:4123,4016`). The CANDIDATE's code is what runs, never the old
-/// release's (the 11-10 "second writer" incident the docstrings name). A program that is absent, not executable, or has
-/// no interpreter is refused too: the door never flips on an unasked question (`_start_rehearsal` docstring,
-/// deploy.py:7070). -> `true` only when the program ran and reported success; every other outcome refuses.
 fn run_gate_program(program: &Path, args: &[&str], settings: &ReleaseSettings) -> bool {
     let mut command = if settings.door.gate_interpreter.trim().is_empty() {
         // No configured interpreter: execute the program itself (a shebang'd script or a binary the candidate ships).
@@ -437,8 +429,6 @@ fn run_gate_program(program: &Path, args: &[&str], settings: &ReleaseSettings) -
         .is_ok_and(|got| got.ok())
 }
 
-/// Resolve the user systemd unit directory (`$FLEET_USER_UNIT_DIR` overrides `DEFAULT_UNIT_DIR`,
-/// matching gen3 `scripts/deploy.py::_unit_dir` and `fleetd/slicelimits.py::unit_dir`).
 pub(crate) fn resolve_unit_dir(configured: &str) -> String {
     let raw = if configured.trim().is_empty()
         || configured == crate::door::DoorSettings::DEFAULT_UNIT_DIR
@@ -453,8 +443,6 @@ pub(crate) fn resolve_unit_dir(configured: &str) -> String {
     expand_home(&raw)
 }
 
-/// The `--apply --fab-settings <fab> --fleet-settings <fleet> --unit-dir <unit>` tail gen3's line scripts get
-/// (`_seat_lines_verb`/`_candidate_lines`). A script that ignores a flag is unharmed; one that requires it is served.
 fn line_gate_args(settings: &ReleaseSettings) -> Vec<String> {
     let fab = if settings.door.fab_settings_path.trim().is_empty() {
         fleetd_infra::fabhome::fab_home().map(|h| h.join("_global/settings.json").display().to_string()).unwrap_or_default()
@@ -473,8 +461,6 @@ fn line_gate_args(settings: &ReleaseSettings) -> Vec<String> {
     ]
 }
 
-/// A settings file path: the configured value, else `$HOME/<env>/...` — the `<home>/_global/settings.json` gen3's
-/// `_fab_global`/`_fleet_global` build. Empty stays empty, which a gate program treats as "no settings file".
 pub(crate) fn resolve_settings_path(configured: &str, home_env: &str, default_home: &str) -> String {
     if !configured.trim().is_empty() {
         return expand_home(configured);
@@ -515,11 +501,7 @@ pub(crate) fn expand_home(path: &str) -> String {
     path.to_owned()
 }
 
-/// Resolve the start-rehearsal program for a release (`settings.door.gate_start_rehearsal_rel`). The door's own script
-/// run against the candidate release (gen3 `_rehearse_start`, scripts/start_rehearsal.py `--release <dir> --state-root
-/// <state> --wait-s <timeout>`). A door install points the setting at an absolute path; a relative one is searched in
-/// the candidate release (a candidate that carries its rehearsal) then the process directory. `None` everywhere means
-/// the rehearsal cannot run here.
+/// Resolve the start-rehearsal program for a release (`settings.door.gate_start_rehearsal_rel`).
 fn resolve_rehearsal(release_dir: &Path, settings: &ReleaseSettings) -> Option<PathBuf> {
     let rehearsal_setting = Path::new(&settings.door.gate_start_rehearsal_rel);
     if rehearsal_setting.is_absolute() {
@@ -537,9 +519,7 @@ fn resolve_rehearsal(release_dir: &Path, settings: &ReleaseSettings) -> Option<P
     }
 }
 
-/// Run the candidate's start rehearsal for `release_dir`, if it ships one. `None` when no rehearsal program resolves
-/// (did not run); `Some(ok)` when the program ran, `ok` its exit status. The state root is the channel's front state
-/// dir beside the releases root (`<root>/fleetd-front`, gen3's `_service_path(row, "state_root")` default).
+/// Run the candidate's start rehearsal for `release_dir`, if it ships one.
 pub(crate) fn run_start_rehearsal_for(
     release_dir: &Path,
     settings: &ReleaseSettings,
@@ -551,8 +531,6 @@ pub(crate) fn run_start_rehearsal_for(
         .map(|root| root.join("fleetd-front").display().to_string())
         .unwrap_or_default();
     let release = release_dir.display().to_string();
-    // gen3 `_start_rehearsal` (deploy.py:7199) gives the rehearsal `_door_setting(START_REHEARSAL_TIMEOUT_KEY)`
-    // seconds, and a read that will not read refuses the same way: the rehearsal is not run, so the flip stops.
     let wait = match start_rehearsal_timeout_secs(&settings.door) {
         Ok(secs) => secs.to_string(),
         Err(_) => return None,
@@ -584,19 +562,10 @@ pub(crate) fn run_start_rehearsal(
     run_start_rehearsal_for(&release_dir, settings)
 }
 
-/// gen3 `START_REHEARSAL_KEY` (`scripts/deploy.py:7108`, `fleetd/defaults.d/door.json`: type choice, default
-/// `"require"`, choices `require`/`off`).
 const START_REHEARSAL_KEY: &str = "deploy.start_rehearsal";
 
-/// gen3 `START_REHEARSAL_TIMEOUT_KEY` (`scripts/deploy.py:7108`, `fleetd/defaults.d/door.json`: type int,
-/// default 120, bounds 5..=1800): the seconds the door gives one start rehearsal before it reads the rehearsal
-/// as not run and refuses the flip.
 const START_REHEARSAL_TIMEOUT_KEY: &str = "deploy.start_rehearsal_timeout_s";
 
-/// Read `deploy.start_rehearsal_timeout_s` as gen3's `_door_setting` read it (deploy.py:7199 feeds it to
-/// `_rehearse_start` as `--wait-s` and the subprocess bound): the host's override in `<fleet global>/settings.json`,
-/// else the shipped catalog's default. -> `Ok(secs)` the seconds the door gives the rehearsal; `Err` refuses the
-/// same way an unusable `deploy.start_rehearsal` does: the door never runs a rehearsal whose wait it cannot read.
 fn start_rehearsal_timeout_secs(settings: &DoorSettings) -> Result<u64, String> {
     let value = crate::gc_holds::door_setting_override(settings, START_REHEARSAL_TIMEOUT_KEY)
         .map_err(|e| format!("{START_REHEARSAL_TIMEOUT_KEY} will not read: {e}"))?
@@ -618,10 +587,6 @@ fn start_rehearsal_timeout_secs(settings: &DoorSettings) -> Result<u64, String> 
     }
 }
 
-/// Read `deploy.start_rehearsal` as gen3's `_door_setting` read it (deploy.py:7177): the host's override in
-/// `<fleet global>/settings.json` through its `--until` deadline, else the shipped catalog's default. A key the
-/// settings map does not carry reads its catalog default (`"require"`); only a present value of the wrong type or
-/// outside its choices is refused. -> `Ok(true)` rehearses (`"require"`), `Ok(false)` skips (`"off"`), `Err` refuses.
 fn start_rehearsal_choice(settings: &DoorSettings) -> Result<bool, String> {
     let value = crate::gc_holds::door_setting_override(settings, START_REHEARSAL_KEY)
         .map_err(|e| format!("{START_REHEARSAL_KEY} will not read: {e}"))?
@@ -643,21 +608,6 @@ fn start_rehearsal_choice(settings: &DoorSettings) -> Result<bool, String> {
     }
 }
 
-/// Evaluate the five pre-flip gates gen3 requires before a flip (`scripts/deploy.py`), running the CANDIDATE's own
-/// code for each and refusing on failure with gen3's rule:
-///
-/// 1. seatlines — `_seat_lines` (deploy.py:4016): the candidate's `fleetd/seatlines.py --apply` writes every seat line
-///    over the user's unit directory and reads each back; rc not 0 refuses. "SEAT LINES NOT TAKEN, the flip stops here".
-/// 2. slicelimits — `_slice_lines` (deploy.py:4073): the candidate's `fleetd/slicelimits.py` writes the slice layout
-///    and each quota period, then reads it back. "SLICE LINES NOT TAKEN".
-/// 3. rollupline — `_rollup_line` (deploy.py:4086): the candidate's `fleetd/rollupline.py` writes the console
-///    rollup's MemoryMax/MemoryHigh, reloads and reads the line back. "ROLLUP LINES NOT TAKEN".
-/// 4. servicetier — `_service_tier` (deploy.py:4098): the candidate's `fleetd/servicetier.py` writes servicetier.slice
-///    and its Slice= drop-ins, reloads and reads the slice's line back. "SERVICE-TIER LINES NOT TAKEN".
-/// 5. start-rehearsal — `_start_rehearsal` (deploy.py:7070) running `scripts/start_rehearsal.py`: the CANDIDATE's own
-///    fleetd opens a private copy of this host's store before the pointer moves; a candidate that cannot start refuses.
-///    "START REHEARSAL FAILED, the flip stops here".
-///
 /// Each is a write-and-read-back (or start-the-candidate) that RUNS the candidate tree; a readability check or a digest
 /// is NOT the gate. A gate that cannot run refuses exactly like one that failed ("the door never stops a front on an
 /// unasked question"). The artifact's seal is verified by `door::flip_locked` (via `verify_artifact`) before it calls
@@ -672,11 +622,7 @@ pub fn run_pre_flip_gates(
     run_pre_flip_gates_with(estate_root, channel, sha, settings, "")
 }
 
-/// `run_pre_flip_gates`, but a gate program the candidate does not ship is recorded SKIPPED with `absent_reason`
-/// instead of unaccounted. THE DEPLOY, BREAK-GLASS AND ROLLBACK paths use `run_pre_flip_gates` (empty reason): gen3
-/// refuses a candidate whose gate program is absent, and "the door never stops a front on an unasked question." Only a
-/// caller with a genuine staging-grade reason (an interchange fixture, a hermetic test) passes one, and it is written
-/// into the report so a reader never mistakes the skip for a pass.
+/// `run_pre_flip_gates`, but a gate program the candidate does not ship is recorded SKIPPED with `absent_reason` instead of unaccounted.
 pub fn run_pre_flip_gates_with(
     estate_root: &Path,
     channel: Channel,
@@ -722,10 +668,6 @@ pub fn run_pre_flip_gates_with(
     let slicelimits_ok = gate("slicelimits", &settings.door.gate_slicelimits_rel);
     let rollupline_ok = gate("rollupline", &settings.door.gate_rollupline_rel);
     let servicetier_ok = gate("servicetier", &settings.door.gate_servicetier_rel);
-    // gen3 `_start_rehearsal` (deploy.py:7165) reads `deploy.start_rehearsal` before it asks: `off` skips the
-    // rehearsal and says so (the door flips without asking), `require` (the catalog default) runs it. A value that
-    // is not one of the choices, or a settings read that will not read, refuses: the door never flips on an
-    // unasked question.
     let start_rehearsal_ok = match start_rehearsal_choice(&settings.door) {
         Err(_) => Some(false),
         Ok(false) => {

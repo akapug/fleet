@@ -1,27 +1,3 @@
-//! `fleet q cost-plan`: what a seat's context choices cost, computed, and the guard's back-test of that model (gen3
-//! fleetd/costplan.py, read at gen3 b0f0e5a847). The price is `tokencost::price` on each request's own usage numbers; the
-//! traffic is measured from the records; the plan is the exact minimum of the model over the window's own decisions.
-//! Nothing is written.
-//!
-//! THIS PORT IS `read_proxy` AND THE BACK-TEST AROUND IT. The full plan (the asks, the batching, the cw-class range) reads
-//! Claude transcripts and the plan's people inputs; this module carries the proxy-ledger half: the seat's request rows as
-//! tuples, the window priced by THE price function (`tokencost::price`) and by the vendor's raw dollar columns (their
-//! exact twin), the model at the window's own decisions against the window's measured cost, and the `within` verdict at
-//! `BACKTEST_MARGIN`. gen3's arithmetic is ported as it stands; the model is not improved.
-//!
-//! THE QUALITY GATE (task/13536). gen3 `read_proxy` skipped a row on `failed` alone and read NO quality field, so a
-//! request row whose input and output were zeroed while its tokens landed in `unclassified_tokens` (the proxy's
-//! `quality: "inconsistent"` rows) entered the cost back-test as a real,
-//! fully-billed request at zero cost: its count inflated the per-request means and its zeroed tokens deflated the cost.
-//! This port classifies each row with the repo's one predicate, `tokencost::row_state` (kind/version/failed/schema/
-//! quality/clock), and a row it answers `unread` for (quality != "complete") is NOT a real request: it is left out and
-//! COUNTED, and the reading prints the unread share beside the back-test's actual figure with `tokencost::unread_share`
-//! (never a second formatter for that sentence). Precedence (contextcost.rs:256, gen3 765d3a115df4): quality is checked
-//! BEFORE failed, so a row that is both `failed: true` and not complete is counted by the failed count AND the unread
-//! count, exactly as `contextcost::Fold::extract` does it; `tokencost::row_state` tests `failed` first, so this reader
-//! tests quality itself before asking it. The `failed` count is read with `tokencost::truthy` (the predicate
-//! `tokencost::row_state` itself tests `failed` with), as gen3's `ev.get("failed")` does, never `as_bool`: a row carrying
-//! `"failed": 1` is skipped by gen3 and must be skipped here.
 
 use crate::contextcost::py_g;
 use crate::settings::Settings;
@@ -36,7 +12,6 @@ use std::io::{BufRead, BufReader, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
 pub const HOUR: f64 = 3600.0;
-/// The read stops this long past the window: the ledger's rows are a little out of clock order (gen3 read_proxy).
 pub const STOP_PAST_S: f64 = 900.0;
 /// A cold write: at least this share of the request's prompt written to the cache, on a prompt of at least `COLD_MIN`.
 pub const COLD_SHARE: f64 = 0.5;
@@ -49,7 +24,6 @@ pub const BACKTEST_MARGIN: f64 = 0.15;
 pub const TTL_S: [(&str, f64); 3] = [("2m", 120.0), ("5m", 300.0), ("1h", 3600.0)];
 /// A keep-alive ping goes this long before the entry would expire.
 pub const KEEPALIVE_LEAD_S: f64 = 30.0;
-/// The fold threshold is searched on this many evenly spaced points (gen3 X_GRID).
 pub const X_GRID: usize = 400;
 /// The prompt a fold threshold may reach, with its source, by model prefix.
 pub const CEILING: [(&str, f64, &str); 2] = [
@@ -57,8 +31,6 @@ pub const CEILING: [(&str, f64, &str); 2] = [
     ("gpt-", 272_000.0, "OpenAI's short-context price tier ends at 272K input (pricing page)"),
 ];
 
-/// One request as the traffic and the price read it (gen3's tuple, its fields named here rather than indexed). The proxy
-/// ledger carries no stop_reason, so `stop` is always None; the field stays so a ported arithmetic reads the same.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Req {
     pub at: f64,
@@ -79,9 +51,6 @@ impl Req {
 }
 
 /// What one ledger read saw: the request tuples in clock order, and how the gate classified the rows it passed over.
-/// `counted` are rows `read_proxy` folded; `failed` are rows it skipped as failed (failed rows are not requests the model
-/// prices); `unread` are rows with `quality != "complete"` — the defect task/13536 cures — and `unread_tokens` their
-/// reported `unclassified_tokens`, so the printed share names the tokens the old reader billed at zero.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Read {
     pub reqs: Vec<Req>,
@@ -91,7 +60,6 @@ pub struct Read {
     pub unread_tokens: i64,
 }
 
-/// gen3 `tokens_of`: one request tuple -> tokencost's kinds.
 pub fn tokens_of(r: &Req) -> Value {
     serde_json::json!({
         "uncached_input": r.unc, "cached_input": r.read, "cache_write": r.w5 + r.w1,
@@ -99,8 +67,6 @@ pub fn tokens_of(r: &Req) -> Value {
     })
 }
 
-/// gen3 `raw_usd`: one request's dollars straight from the vendor's dollar columns, no ratios: the back-test's independent
-/// column. None for a model without all five columns.
 pub fn raw_usd(r: &Req, prices: &[(&'static str, Value)]) -> Option<f64> {
     let row = prices.iter().find(|(name, _)| *name == r.model).map(|(_, row)| row)?;
     let col = |name: &str| row.get(name).and_then(Value::as_f64);
@@ -108,8 +74,6 @@ pub fn raw_usd(r: &Req, prices: &[(&'static str, Value)]) -> Option<f64> {
     Some((r.unc * input + r.read * read + r.w5 * w5 + r.w1 * w1 + r.out * out) / 1e6)
 }
 
-/// The window's dollars by THE price function, its raw-column twin, and the split by token kind (each kind priced alone
-/// through the same function), with the request count and every unpriced model (gen3 `priced`).
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Priced {
     pub usd: f64,
@@ -153,9 +117,6 @@ pub fn priced(reqs: &[Req], price_of: PriceOf<'_>, rates: Option<Ratios>, prices
     out
 }
 
-/// `{input, output, r, w5, w1, label, priced}` for one model: dollars per million, the cache ratios the price function
-/// weighs with, and the vendor page the model row was read from (gen3 `unit_prices`, and `report`'s `prices` line reads
-/// `MODEL_PRICES[model]["source"]`, the URL, not where a ratio came from).
 #[derive(Clone, Debug, PartialEq)]
 pub struct UnitPrices {
     pub input: Option<f64>,
@@ -164,13 +125,9 @@ pub struct UnitPrices {
     pub w5: f64,
     pub w1: f64,
     pub priced: bool,
-    /// The model row's `source` URL (gen3 `MODEL_PRICES[model]["source"]`), or the module that priced it when it has none.
     pub label: String,
 }
 
-/// The vendor page a model row was read from (gen3 `report`'s `(tokencost.MODEL_PRICES.get(model) or {}).get("source",
-/// "tokencost.model_prices")`): read from the module's own price table, because the resolved `price_of` value that `plan`
-/// prices with does not carry the `source` key.
 fn price_source<'a>(model: &str, prices: &'a [(&'static str, Value)]) -> &'a str {
     prices
         .iter()
@@ -191,17 +148,13 @@ pub fn unit_prices(model: &str, price_of: PriceOf<'_>, rates: Option<Ratios>) ->
         w5: pick("cache_write_5m", base.cache_write_5m),
         w1: pick("cache_write_1h", base.cache_write_1h),
         priced: price.is_object() && price.get("input").is_some(),
-        // gen3: `(tokencost.MODEL_PRICES.get(model) or {}).get("source", "tokencost.model_prices")`.
         label: "tokencost.model_prices".to_owned(),
     }
 }
 
 // -- the traffic -----------------------------------------------------------------------------------------------------------
 
-/// 'cold' (the request wrote at least COLD_SHARE of its prompt into the cache), 'raw' (it sent that share uncached: a fold's
-/// build or a cache the harness did not use), else 'warm'. Prompts under COLD_MIN are always warm. Where the window records
-/// no cache writes at all (OpenAI and Morph rows: their caches fill without a write charge), the uncached request IS the
-/// cold one (gen3 `kind_of`).
+/// 'cold' (the request wrote at least COLD_SHARE of its prompt into the cache), 'raw' (it sent that share uncached: a fold's build or a cache the harness did not use), else 'warm'.
 pub fn kind_of(r: &Req, writes_recorded: bool) -> &'static str {
     let p = r.prompt();
     if p < COLD_MIN {
@@ -216,8 +169,6 @@ pub fn kind_of(r: &Req, writes_recorded: bool) -> &'static str {
     "warm"
 }
 
-/// The model most of the seat's requests ran on: the line's model, ties to the lexicographically smallest name (gen3
-/// `main_model`'s `max(sorted(counts), key=counts)`).
 pub fn main_model(reqs: &[Req]) -> String {
     let mut counts: BTreeMap<&str, usize> = BTreeMap::new();
     for r in reqs {
@@ -238,8 +189,6 @@ pub fn default_ttl(model: &str, share_1h: f64) -> &'static str {
     }
 }
 
-/// The policies a model's vendor supports: Anthropic's two lifetimes with/without keep-alive, Morph/Kimi's ~2m KV
-/// eviction, else auto (gen3 `policies`).
 pub fn policies(model: &str) -> Vec<(&'static str, bool)> {
     if model.starts_with("claude-") {
         vec![("5m", false), ("1h", false), ("5m", true), ("1h", true)]
@@ -250,8 +199,6 @@ pub fn policies(model: &str) -> Vec<(&'static str, bool)> {
     }
 }
 
-/// The measured traffic of one seat's requests over the window: the model inputs the back-test's prediction reads (gen3
-/// `profile`, the proxy-ledger half: no arrivals, so no batching; no `side_usd_h` until `plan` prices the side requests).
 #[derive(Clone, Debug, Default)]
 pub struct Profile {
     pub hours: f64,
@@ -260,8 +207,6 @@ pub struct Profile {
     pub model: String,
     pub models: Vec<String>,
     pub side: Vec<Req>,
-    /// The requests that were another thread of the session (a warm return far from the main prompt, or a dropped fold's
-    /// whole interval): counted for the gaps line only, never folded and never priced (gen3's `other`).
     pub other: usize,
     pub c: f64,
     pub o: f64,
@@ -272,9 +217,6 @@ pub struct Profile {
     pub writes_recorded: bool,
     pub folds: Vec<Fold>,
     pub gaps: Vec<f64>,
-    /// The cold requests no decision moves: a build sent uncached (`raw` tokens), or a cold write of `prompt` (gen3
-    /// `misses`); and the cold gaps past the lifetime the line's writes bought (gen3 `expiries`). Only their INPUT and
-    /// PROMPT are read (`hourly`'s miss term prices them at the write rate; no request is counted for them).
     pub misses: Vec<Miss>,
     pub expiries: Vec<Miss>,
     pub max_prompt: f64,
@@ -304,7 +246,6 @@ pub struct Fold {
     pub at: f64,
 }
 
-/// A cache miss no decision moves (gen3 `misses`/`expiries`): the tokens the request sent uncached, and its whole prompt.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Miss {
     /// The uncached tokens the request sent (absent for an expiry: `None`, so `hourly` prices the prompt at `w - r`).
@@ -312,8 +253,6 @@ pub struct Miss {
     pub prompt: f64,
 }
 
-/// gen3 `profile`: the measured traffic of one seat's requests over `[t0, t1)`. `arrivals` is None for a proxy-ledger
-/// window, so `turns` says batching is not measurable here.
 pub fn profile(reqs_in: &[Req], t0: f64, t1: f64) -> Profile {
     let hours = ((t1 - t0) / HOUR).max(1e-9);
     let model = main_model(reqs_in);
@@ -335,9 +274,6 @@ pub fn profile(reqs_in: &[Req], t0: f64, t1: f64) -> Profile {
     let mut cold_gaps: Vec<(f64, f64, String)> = Vec::new();
     let mut misses: Vec<(f64, f64, String)> = Vec::new();
 
-    // A tentative fold: the drop it starts on (`old`, the main prompt before it), how many near returns contradicted it,
-    // and the lengths of the five series before it, so a contradiction can roll every measurement back (gen3's
-    // `provisional` tuple).
     struct Tent {
         old: Req,
         seen: usize,
@@ -381,10 +317,6 @@ pub fn profile(reqs_in: &[Req], t0: f64, t1: f64) -> Profile {
                 } else if kind != "cold" && near(p, main_req.prompt()) {
                     let seen = t.seen + 1;
                     if seen >= 2 {
-                        // Accepted: the fold's build joins the raw requests, and the return itself is measured below
-                        // against the OLD main prompt (gen3 computes `gap`/`pm` against `main` after this branch). The
-                        // build is the fold's U, not a miss: gen3's `accept` (costplan.py:334-336) extends `raw_main`
-                        // alone, and its per-line `misses.extend` sees only the residual `build`.
                         folds.push(t.fold);
                         raw_main.extend(t.build);
                     } else {
@@ -456,8 +388,6 @@ pub fn profile(reqs_in: &[Req], t0: f64, t1: f64) -> Profile {
     let share_1h = if writes != 0.0 { on_main.iter().map(|r| r.w1).sum::<f64>() / writes } else { 0.0 };
     let ttl = default_ttl(&model, share_1h);
     let life = TTL_S.iter().find(|(name, _)| *name == ttl).map_or(300.0, |(_, s)| *s);
-    // A cold request with no fold to build is an expiry (a gap past the lifetime the line's writes bought) or a miss
-    // (gen3's `expiries if cold["gap"] > life else misses`); a raw build's uncached tokens are a miss already.
     let mut expiries: Vec<Miss> = Vec::new();
     let mut miss_rows: Vec<Miss> = Vec::new();
     for cold in cold_gaps {
@@ -529,7 +459,6 @@ pub fn profile(reqs_in: &[Req], t0: f64, t1: f64) -> Profile {
 
 // -- the model -------------------------------------------------------------------------------------------------------------
 
-/// The fold threshold a model may reach, with its source (gen3 `ceiling`).
 pub fn ceiling(model: &str, pf: &Profile) -> (f64, String) {
     for (prefix, n, why) in CEILING {
         if model.starts_with(prefix) {
@@ -539,7 +468,6 @@ pub fn ceiling(model: &str, pf: &Profile) -> (f64, String) {
     (pf.max_prompt, "the largest prompt the window ran (no documented ceiling for this model)".into())
 }
 
-/// The input-equivalent per hour per token of mean prompt the window's gaps cost under one cache policy (gen3 `_gap_ratio`).
 pub fn gap_ratio(pf: &Profile, ttl: &str, keepalive: bool, r: f64, w: f64) -> f64 {
     let Some((_, life)) = TTL_S.iter().find(|(name, _)| *name == ttl) else {
         return 0.0;
@@ -555,7 +483,6 @@ pub fn gap_ratio(pf: &Profile, ttl: &str, keepalive: bool, r: f64, w: f64) -> f6
     total / pf.hours
 }
 
-/// (mean prompt, folds) of the window's main requests had each line folded at X down to S (gen3 `replay`).
 pub fn replay(pf: &Profile, s: f64, x: f64) -> (f64, f64) {
     let us = &pf.unfolded;
     let n = us.len();
@@ -572,7 +499,6 @@ pub fn replay(pf: &Profile, s: f64, x: f64) -> (f64, f64) {
     (total / n as f64, folds)
 }
 
-/// One decision: the cache lifetime, keep-alive, added wake wait, fold target and threshold (gen3's decision dict).
 #[derive(Clone, Debug, PartialEq)]
 pub struct Decision {
     pub ttl: &'static str,
@@ -583,7 +509,6 @@ pub struct Decision {
     pub fold_probe: bool,
 }
 
-/// $/h and its parts for one decision on a profile, at unit prices `up` (gen3 `hourly`).
 pub fn hourly(pf: &Profile, d: &Decision, up: &UnitPrices) -> Hourly {
     let n = requests_per_h(pf, d.w);
     let (r, w) = (up.r, if d.ttl == "1h" { up.w1 } else { up.w5 });
@@ -601,8 +526,6 @@ pub fn hourly(pf: &Profile, d: &Decision, up: &UnitPrices) -> Hourly {
         }
     }
     let gap = if TTL_S.iter().any(|(name, _)| *name == d.ttl) { gap_ratio(pf, d.ttl, d.keepalive, r, w) * c } else { 0.0 };
-    // The misses no decision moves, at their write rate over the gap a cached read would have missed (gen3: `m["raw"] or
-    // (w - r) * m["prompt"]`, plus every expiry when the decision's lifetime is not one of TTL_S).
     let mut miss = pf.misses.iter().map(|m| m.raw.unwrap_or((w - r) * m.prompt)).sum::<f64>() / pf.hours;
     if !TTL_S.iter().any(|(name, _)| *name == d.ttl) {
         miss += pf.expiries.iter().map(|m| (w - r) * m.prompt).sum::<f64>() / pf.hours;
@@ -625,7 +548,6 @@ pub fn hourly(pf: &Profile, d: &Decision, up: &UnitPrices) -> Hourly {
     Hourly { usd, n, c, f, ieq, out: outp, parts_ieq: parts, x_closed: None }
 }
 
-/// One decision's $/h and its parts (gen3 `hourly`'s return).
 #[derive(Clone, Debug, Default)]
 pub struct Hourly {
     pub usd: Option<f64>,
@@ -638,22 +560,15 @@ pub struct Hourly {
     pub x_closed: Option<f64>,
 }
 
-/// Observed requests per hour minus the reduction attributable to W seconds of added wait (gen3 `requests_per_h`; with no
-/// arrivals read, `lam` is absent and the observed rate stands).
 pub fn requests_per_h(pf: &Profile, w: f64) -> f64 {
-    // A proxy window reads no arrivals, so `lam` is never set and the observed rate stands (gen3's `if not W or "lam"`).
     let _ = w;
     pf.per_h
 }
 
-/// The decision the window's own records show: its cache lifetime, no keep-alive, no added wait, its measured fold target
-/// and threshold (gen3 `actual_decision`).
 pub fn actual_decision(pf: &Profile) -> Decision {
     Decision { ttl: default_ttl(&pf.model, pf.share_1h), keepalive: false, w: 0.0, s: pf.fold_s, x: pf.fold_x, fold_probe: false }
 }
 
-/// X*: the threshold of least $/h for one cache policy, wake wait and fold target, over the replay on X_GRID points and
-/// the window's own threshold (gen3 `best_fold`).
 #[allow(clippy::too_many_arguments)]
 pub fn best_fold(pf: &Profile, ttl: &'static str, keepalive: bool, s: f64, up: &UnitPrices, ceil: f64, w: f64, fold_probe: bool) -> f64 {
     let lo = s + pf.g.max(1000.0);
@@ -676,8 +591,6 @@ pub fn best_fold(pf: &Profile, ttl: &'static str, keepalive: bool, s: f64, up: &
         .unwrap_or(ceil)
 }
 
-/// The analytic X* of one steady line: X* = S + sqrt(2 G K / A) (gen3 `closed_form_x`). None without growth or a
-/// cached-read slope.
 pub fn closed_form_x(pf: &Profile, ttl: &str, keepalive: bool, s: f64, up: &UnitPrices, w: f64, fold_probe: bool) -> Option<f64> {
     let n = requests_per_h(pf, w);
     let (r, wc) = (up.r, if ttl == "1h" { up.w1 } else { up.w5 });
@@ -691,7 +604,6 @@ pub fn closed_form_x(pf: &Profile, ttl: &str, keepalive: bool, s: f64, up: &Unit
     Some(s + (2.0 * pf.growth_h * k / a).sqrt())
 }
 
-/// The plan's people inputs the proxy half reads (gen3 DEFAULT_PEOPLE's fold_floor, latency_s, budget_usd_h).
 #[derive(Clone, Debug, PartialEq)]
 pub struct People {
     pub latency_s: f64,
@@ -705,7 +617,6 @@ impl Default for People {
     }
 }
 
-/// The plan: the window's own decision priced beside its best policy and threshold (gen3 `plan`, the proxy half).
 #[derive(Clone, Debug, Default)]
 pub struct Plan {
     pub unit_prices: Option<UnitPrices>,
@@ -728,7 +639,6 @@ pub fn plan(pf: &mut Profile, price_of: PriceOf<'_>, people: &People, rates: Opt
     let act = actual_decision(pf);
     let at_act = hourly(pf, &act, &up);
     let (ceil, ceil_why) = ceiling(&model, pf);
-    // No arrivals read: the batching wait W is 0 (gen3's `if "lam" in pf` gate on people.latency_s).
     let w = 0.0;
     let s = people.fold_floor.or(pf.fold_s);
     let use_probe = fold_probe && s.is_some();
@@ -748,12 +658,6 @@ pub fn plan(pf: &mut Profile, price_of: PriceOf<'_>, people: &People, rates: Opt
         .min_by(|&a, &b| cands[a].1.usd.unwrap_or(0.0).total_cmp(&cands[b].1.usd.unwrap_or(0.0)))
         .unwrap_or(0);
     let (best_d, at_best) = cands[best_i].clone();
-    // ONLY THE PROXY HALF IS PORTED, so this is correct TODAY and becomes wrong the moment asks are: gen3's plan sets
-    // `total_best = at_best["usd"] + ask_best` (costplan.py:764) and its OVER BUDGET line prints that sum (:974), where
-    // `at_best` alone is only the main line. Gen3's ledger-only path binds `asks = []` (costplan.py:1079), so `ask_best`
-    // is 0 and the two agree on every window this reader can see. A porter who adds plan_asks/read_helpers (the ask half
-    // `report` already leaves out, costplan.py:957-964) must add the ask dollars to `total_best` here AND to the figure
-    // the OVER BUDGET line prints below, or the verb will report under budget while the asks push it over.
     let total_best = at_best.usd.unwrap_or(0.0);
     Plan {
         unit_prices: Some(up),
@@ -767,9 +671,6 @@ pub fn plan(pf: &mut Profile, price_of: PriceOf<'_>, people: &People, rates: Opt
     }
 }
 
-/// The guard (gen3 `backtest`): the window priced by THE price function and by the raw dollar columns (they must agree
-/// exactly), and the model at the window's own decisions against the window's measured cost (must agree within
-/// `BACKTEST_MARGIN`).
 #[derive(Clone, Debug, Default)]
 pub struct Backtest {
     pub actual: Priced,
@@ -808,121 +709,119 @@ pub fn backtest(reqs: &[Req], t0: f64, t1: f64, price_of: PriceOf<'_>, people: &
 
 // -- the records -----------------------------------------------------------------------------------------------------------
 
-/// A contract resolver as `read_proxy` takes it (gen3 `proxyusage.Contracts.of`): the contract a row is read under, None
-/// reading the row as written. The proxy reader that supplies one is not ported, so the verb passes None.
 pub type Contracts<'a> = &'a dyn Fn(&Value) -> Option<String>;
 
-/// `gen3 read_proxy`: the seat's request rows in `[t0, t1)` from the proxy ledger as request tuples, with the quality
-/// gate this port adds. Rows are a little out of clock order: the read stops `STOP_PAST_S` past `t1`.
 pub fn read_proxy(ledger: &Path, seat: &str, t0: f64, t1: f64, contracts: Option<Contracts<'_>>) -> std::io::Result<Read> {
     let mut out = Read::default();
-    let mut file = match open_no_follow(ledger, OpenOptions::new().read(true), true) {
-        Ok(f) => f,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(out),
-        Err(e) => return Err(e),
-    };
-    let size = file.metadata()?.len();
-    let start = fleetd_infra::tail::seek_since(&mut file, size, t0, 65_536, 64, ts_of).unwrap_or(0);
-    file.seek(SeekFrom::Start(start))?;
-    let mut reader = BufReader::new(file);
-    let mut raw = Vec::new();
+    let segs = fleetd_infra::ledger_resume::segments(ledger)?;
+    if segs.is_empty() {
+        return Ok(out);
+    }
+    let start_day = fleetd_infra::ledger_resume::utc_day(t0);
+    let end_day = fleetd_infra::ledger_resume::utc_day(t1 + STOP_PAST_S);
     let needle = format!("\"{seat}\"").into_bytes();
-    while reader.read_until(b'\n', &mut raw)? != 0 {
-        if !raw.ends_with(b"\n") {
-            break; // a line still being written: the next read takes it whole
-        }
-        // A cheap pre-filter that can only skip: a row this seat cannot be in is not decoded at all.
-        if !raw.windows(9).any(|w| w == b"\"request\"") || !raw.windows(needle.len()).any(|w| w == needle.as_slice()) {
-            raw.clear();
-            continue;
-        }
-        let ev: Value = match fleetd_infra::json::decode(&raw) {
-            Ok(ev) => ev,
-            Err(_) => {
+    let mut raw = Vec::new();
+    'segments: for seg in segs.iter().filter(|s| s.day.is_none_or(|d| d >= start_day && d <= end_day)) {
+        let mut file = match open_no_follow(&seg.path, OpenOptions::new().read(true), true) {
+            Ok(f) => f,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(e),
+        };
+        let size = file.metadata()?.len();
+        let start = if seg.day.is_none() || seg.day == Some(start_day) {
+            fleetd_infra::tail::seek_since(&mut file, size, t0, 65_536, 64, ts_of).unwrap_or(0)
+        } else {
+            0
+        };
+        file.seek(SeekFrom::Start(start))?;
+        let mut reader = BufReader::new(file);
+        raw.clear();
+        while reader.read_until(b'\n', &mut raw)? != 0 {
+            if !raw.ends_with(b"\n") {
+                break; // a line still being written: the next read takes it whole
+            }
+            // A cheap pre-filter that can only skip: a row this seat cannot be in is not decoded at all.
+            if !raw.windows(9).any(|w| w == b"\"request\"") || !raw.windows(needle.len()).any(|w| w == needle.as_slice()) {
                 raw.clear();
                 continue;
             }
-        };
-        raw.clear();
-        let Some(at) = tokencost::clock_of(&ev) else { continue };
-        if at >= t1 + STOP_PAST_S {
-            break;
-        }
-        if ev.get("seat").and_then(Value::as_str) != Some(seat) || ev.get("kind").and_then(Value::as_str) != Some("request") {
-            continue;
-        }
-        if !(t0 <= at && at < t1) {
-            continue;
-        }
-        if ev.get("token_breakdown").and_then(Value::as_object).is_none() {
-            continue;
-        }
-        // Python truthiness, as gen3's `ev.get("failed")` reads it (contextcost's local `truthy` is the same rule): a row
-        // carrying `"failed": 1` or `"failed": "no"` is failed to gen3, and `as_bool` would fold it as a real request.
-        let failed = tokencost::truthy(ev.get("failed"));
-        // The quality gate is asked FIRST, as `contextcost::Fold::extract` does it (gen3 765d3a115df4): a row that is
-        // both failed and not complete counts in BOTH tallies. `tokencost::row_state` refuses a failed row before it
-        // reads quality, so its `unread` answer can never be reached for such a row; the quality refusal is asked here.
-        let quality_unread = ev
-            .get("token_breakdown")
-            .and_then(Value::as_object)
-            .is_some_and(|tb| tb.get("quality").and_then(Value::as_str) != Some(tokencost::QUALITY_COMPLETE));
-        let (state, _why) = tokencost::row_state(&ev);
-        // A row `row_state` refuses for any reason OTHER than `failed` (not a request, a version this ledger does not
-        // read, a schema other than 2, no clock) is skipped by gen3 whatever its quality, so it is counted nowhere: only
-        // a `failed` refusal hides the quality answer, and only then is the gate re-asked with `failed` taken out.
-        let unread = if state == "unread" {
-            true
-        } else if failed && quality_unread {
-            let mut masked = ev.clone();
-            if let Value::Object(m) = &mut masked {
-                m.remove("failed");
+            let ev: Value = match fleetd_infra::json::decode(&raw) {
+                Ok(ev) => ev,
+                Err(_) => {
+                    raw.clear();
+                    continue;
+                }
+            };
+            raw.clear();
+            let Some(at) = tokencost::clock_of(&ev) else { continue };
+            if at >= t1 + STOP_PAST_S {
+                break 'segments;
             }
-            tokencost::row_state(&masked).0 == "unread"
-        } else {
-            false
-        };
-        if unread {
-            // A row whose quality is not complete carried no usable measurement of its own tokens: it is not a real
-            // request, so it is left out of the back-test and counted, never folded at zero cost (task/13536).
-            out.unread += 1;
-            out.unread_tokens += tokencost::unread_tokens(&ev);
+            if ev.get("seat").and_then(Value::as_str) != Some(seat) || ev.get("kind").and_then(Value::as_str) != Some("request") {
+                continue;
+            }
+            if !(t0 <= at && at < t1) {
+                continue;
+            }
+            if ev.get("token_breakdown").and_then(Value::as_object).is_none() {
+                continue;
+            }
+            let failed = tokencost::truthy(ev.get("failed"));
+            let quality_unread = ev
+                .get("token_breakdown")
+                .and_then(Value::as_object)
+                .is_some_and(|tb| tb.get("quality").and_then(Value::as_str) != Some(tokencost::QUALITY_COMPLETE));
+            let (state, _why) = tokencost::row_state(&ev);
+            let unread = if state == "unread" {
+                true
+            } else if failed && quality_unread {
+                let mut masked = ev.clone();
+                if let Value::Object(m) = &mut masked {
+                    m.remove("failed");
+                }
+                tokencost::row_state(&masked).0 == "unread"
+            } else {
+                false
+            };
+            if unread {
+                out.unread += 1;
+                out.unread_tokens += tokencost::unread_tokens(&ev);
+                if failed {
+                    out.failed += 1;
+                }
+                continue;
+            }
             if failed {
                 out.failed += 1;
+                continue;
             }
-            continue;
+            if state != "counted" {
+                continue;
+            }
+            let contract = contracts.and_then(|of| of(&ev));
+            let (unc, read, _inp) = tokencost::restate_row(&ev, contract.as_deref());
+            let tb = ev.get("token_breakdown").and_then(Value::as_object);
+            let int = |v: Option<&Value>| v.and_then(Value::as_f64).unwrap_or(0.0).trunc();
+            let write = int(tb.and_then(|m| m.get("input")).and_then(|i| i.get("cache_write_tokens")));
+            let outp = int(tb.and_then(|m| m.get("output")).and_then(|o| o.get("total_tokens")));
+            out.reqs.push(Req {
+                at,
+                model: ev.get("model").and_then(Value::as_str).filter(|m| !m.is_empty()).unwrap_or("?").to_owned(),
+                unc,
+                read,
+                w5: write,
+                w1: 0.0,
+                out: outp,
+                line: ev.get("session_id").and_then(Value::as_str).filter(|s| !s.is_empty()).unwrap_or("-").to_owned(),
+                stop: None,
+            });
+            out.counted += 1;
         }
-        if failed {
-            out.failed += 1;
-            continue;
-        }
-        if state != "counted" {
-            continue;
-        }
-        let contract = contracts.and_then(|of| of(&ev));
-        let (unc, read, _inp) = tokencost::restate_row(&ev, contract.as_deref());
-        let tb = ev.get("token_breakdown").and_then(Value::as_object);
-        let int = |v: Option<&Value>| v.and_then(Value::as_f64).unwrap_or(0.0).trunc();
-        let write = int(tb.and_then(|m| m.get("input")).and_then(|i| i.get("cache_write_tokens")));
-        let outp = int(tb.and_then(|m| m.get("output")).and_then(|o| o.get("total_tokens")));
-        out.reqs.push(Req {
-            at,
-            model: ev.get("model").and_then(Value::as_str).filter(|m| !m.is_empty()).unwrap_or("?").to_owned(),
-            unc,
-            read,
-            w5: write,
-            w1: 0.0,
-            out: outp,
-            line: ev.get("session_id").and_then(Value::as_str).filter(|s| !s.is_empty()).unwrap_or("-").to_owned(),
-            stop: None,
-        });
-        out.counted += 1;
     }
     out.reqs.sort_by(|a, b| a.at.total_cmp(&b.at));
     Ok(out)
 }
 
-/// A ledger row's write time `ts` (the clock gen3's seek reads).
 fn ts_of(raw: &[u8]) -> Option<f64> {
     fleetd_infra::json::decode::<Value>(raw).ok()?.get("ts")?.as_f64().filter(|t| t.is_finite())
 }
@@ -933,7 +832,6 @@ fn usd(v: Option<f64>) -> String {
     v.map_or_else(|| "-".into(), |v| format!("${v:.2}"))
 }
 
-/// gen3 `_k`: a token count as k/M/B.
 fn k(n: f64) -> String {
     for (unit, div) in [("B", 1e9), ("M", 1e6), ("k", 1e3)] {
         if n.abs() >= div {
@@ -951,10 +849,6 @@ fn when(at: f64) -> String {
     }
 }
 
-/// The verb's lines for one back-test (gen3 `report`, the proxy-ledger half: the plan's asks, batching, cw-class and
-/// helper lines read transcripts and people inputs this port does not carry; the actual, recomputed, model-at-own-decisions
-/// and recommended lines do). `source` names the window's records; `unread` prints the quality gate's share beside the
-/// actual figure, through `tokencost::unread_share` (never a second formatter for that sentence).
 pub fn report(seat: &str, source: &str, t0: f64, t1: f64, bt: &Backtest, read: &Read, people: &People) -> Vec<String> {
     let pf = &bt.profile;
     let p = &bt.plan;
@@ -1133,7 +1027,6 @@ pub fn parse_args(args: &[String], now: f64) -> Result<(String, f64, Option<f64>
     Ok((seat.to_owned(), hours, until, people))
 }
 
-/// `6h`, `90m`, `2d`, an epoch or an ISO stamp -> epoch (gen3 `costplan.parse_since`).
 pub fn parse_since(word: &str, now: f64) -> Option<f64> {
     let word = word.trim();
     if let Ok(v) = word.parse::<f64>() {
@@ -1152,7 +1045,6 @@ pub fn parse_since(word: &str, now: f64) -> Option<f64> {
     Some(now - n * mult)
 }
 
-/// The planner's one held reading of the proxy ledger (gen3 `Reading`).
 pub struct Reading {
     root: PathBuf,
 }

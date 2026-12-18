@@ -1,47 +1,25 @@
-//! `fleetd fab-share-check [--json] [--state PATH] [--post] [--room ROOM] [--owner SEAT]`: one spot check of every fab
-//! node and of fabd's own queue (owner 2026-11-12: "set an hourly loop to spot check the status of all four Fab nodes and
-//! ensure they are being properly shared among projects"). It ports scripts/fab-share-check.py (the
-//! fab-share-check timer, hourly) whole: the same node probes over ssh (NODE_SH, DU_SH), the same readings of
-//! fabd's database, the same flags in the same words, the same posted set and the same state file, so the timer's
-//! ExecStart moves from `python3 -I .../fab-share-check.py` to this verb with nothing posted twice or lost at the switch.
-//! What changed in the port: the thresholds are the `fab_share.*` settings (the estate's settings.json over their shipped
-//! defaults) where the Python read FAB_SHARE_* environment variables, and a flag naming one names its setting; the node
-//! probe's CPU-per-cgroup sample is shell and awk, so a node needs no python3; fabd's database is read in process (fabd
-//! runs beside the front, ruling 12-02), so a fabd on another host reads UNKNOWN where the Python sent its reader over
-//! ssh; and the load sample (task/12458) is taken in process where the Python sent fabd-load-sampler.py to fabd's host.
+//! `fleetd fab-share-check [--json] [--state PATH] [--post] [--room ROOM] [--owner SEAT]`: one spot check of every fab node and of fabd's own queue.
 //!
 //! Nodes are fabd's own: every [[node]] row of the inventory.toml beside fabd's database, less one whose status is
-//! "decommissioned" (12-09: a fifth node joined fab on 12-02 but the hardcoded list still covered only the first
-//! four); `fab_share.nodes`, when set, names them instead. Per node, two ssh calls at once, every node read at once: the
-//! short probe (disk fill, running jobs, load, CPU per cgroup; bound `fab_share.probe_timeout_s`) and the store scan (du
-//! of each fab store, each du bound `fab_share.du_s` and `fab_share.target_du_s`, the call `fab_share.du_ssh_timeout_s`).
-//! A du past its bound reports "du timed out" for that store and the node's other readings stand (12-10: one ssh carried
-//! both, and a slow du made an otherwise reachable node read UNREACHABLE).
+//! "decommissioned"; `fab_share.nodes`, when set, names them instead. Per node, two ssh calls at once, every node
+//! read at once: the short probe (disk fill, running jobs, load, CPU per cgroup; bound `fab_share.probe_timeout_s`)
+//! and the store scan (du of each fab store, each du bound `fab_share.du_s` and `fab_share.target_du_s`, the call
+//! `fab_share.du_ssh_timeout_s`). A du past its bound reports "du timed out" for that store and the node's other
+//! readings stand.
 //!
-//! The flags, each a reading over its setting: boot and storage fill (boot_pct, storage_pct); fab 0.1's target/ over the
-//! node's inventory target_cap_gb while node gc's last pass (within gc_fresh_s) did not say it held it; a build store past
-//! hot_max_gb unless it is its own mount; the retired gen1 store past gen1_max_gb; one project holding share_pct of a
-//! node's running asks while another project's job has waited share_wait_s (a strict host pin counts only against its
-//! node and is flagged by itself, with the placer's reason cut at pin_reason_chars); a queued job past queue_wait_s; a
-//! running job whose log has been silent stall_min while its cgroup uses under stall_cpu_ms per second (never a job that
-//! declared a wall of service_wall_h or more: 11-20, two long-running service jobs flagged every check).
+//! WATCHED FLAGS. Each reads "<kind> <subject>: <reading>"; the text before ": " is its key, and --post sends them
+//! only when the key set changes (each new one, and "cleared: <key>" for each gone): load (load5 over threads past
+//! node_load_pct), overrun (a running job past wall_factor times its kind's median wall over the newest
+//! wall_history finished attempts, with at least wall_min_n of them, once it has run wall_min_s), duplicate (two or
+//! more queued or running jobs with the same repo, ref, argv and env; each job named with the seat and lane its
+//! spec serves, "seat unknown" when it names none, its node and its age) and runaway (one cgroup outside fab_cgroup
+//! using runaway_cores more than the node's fab bookings hold; runaway_ignore is a regex of cgroups never judged).
 //!
-//! WATCHED FLAGS (12-10: the hourly node-health checks a lead ran by hand from a session cron, after a node hit load 134 on
-//! 40 threads from an unbooked model trial). Each reads "<kind> <subject>: <reading>"; the text before ": " is its key, and
-//! --post sends them only when the key set changes (each new one, and "cleared: <key>" for each gone): load (load5 over
-//! threads past node_load_pct), overrun (a running job past wall_factor times its kind's median wall over the newest
-//! wall_history finished attempts, with at least wall_min_n of them, once it has run wall_min_s), duplicate (two or more
-//! queued or running jobs with the same repo, ref, argv and env) and runaway (one cgroup outside fab_cgroup using
-//! runaway_cores more than the node's fab bookings hold; runaway_ignore is a regex of cgroups never judged).
-//!
-//! --post sends the queue flags, an unread node list and a change in the watched flags to the room (`fab_share.room`, or
-//! --room) waking the owner (`fab_share.owner`, or --owner), as the unit's own enrolled identity (it declares no chat
-//! name: the front refuses one whose key the caller lacks, 12-09 23:01Z). A failed post exits 2 so the unit health check
-//! reports the failed unit. --state keeps the last run's JSON; the output then ends CHANGED or UNCHANGED.
-//!
-//! LOAD SAMPLE (task/12458): when fabd's host has load1 at or over `fab_share.load_bar`, a `fab_share.sample_s` window of
-//! the serve process's per-thread CPU, its thread count, its wait channels and the ssh-mux/nodejob/bwrap helper counts is
-//! appended to `fab_share.sample_file` (newest `fab_share.sample_keep` lines) and echoed in the run's JSON as "load_sample".
+//! --post sends the queue flags, an unread node list and a change in the watched flags to the room
+//! (`fab_share.room`, or --room) waking the owner (`fab_share.owner`, or --owner); a post carrying a duplicate
+//! wakes the seats its jobs serve instead, the owner in cc, as the unit's own enrolled identity. A failed post
+//! exits 2 so the unit health check reports the failed unit. --state keeps the last run's JSON; the output then
+//! ends CHANGED or UNCHANGED.
 
 // Python's truthiness of an optional value, and the Python's span ("%dh%02dm" past an hour, else "%dm"): the keepers'.
 use fleetd_infra::json::truthy_opt as truthy;
@@ -73,7 +51,7 @@ const KEYS: [(&str, &str); 34] = [
     ("fab_share.pin_reason_chars", "PIN_REASON_CHARS"),
     ("fab_share.hot_max_gb", "HOT_MAX_GB"),
     ("fab_share.gc_fresh_s", "GC_FRESH_S"),
-    ("fab_share.gen1_max_gb", "GEN1_MAX_GB"),
+    ("fab_share.early_max_gb", "EARLY_MAX_GB"),
     ("fab_share.stall_min", "STALL_MIN"),
     ("fab_share.stall_cpu_ms", "STALL_CPU_MS"),
     ("fab_share.service_wall_h", "SERVICE_WALL_H"),
@@ -318,7 +296,7 @@ size(){ # size <bound_s> <dir>: whole GB, TIMEOUT when du ran out its bound, ? w
 }
 seen=" "
 for login in $(printf '%s\n' $logins | sort -u); do
-  for pair in "0.1 fabd-rb/hot" "gen1 fab"; do set -- $pair
+  for pair in "0.1 fabd-rb/hot" "early fab"; do set -- $pair
     p=$login/$2; [ -e "$p" ] || $S test -e "$p" 2>/dev/null || continue
     real=$($S readlink -f "$p" 2>/dev/null || readlink -f "$p")
     case "$seen" in *" $real "*) continue;; esac; seen="$seen$real "
@@ -507,10 +485,6 @@ fn inventory_rows(text: &str, out: &mut Vec<Value>) {
 }
 
 /// node gc's own last word on target/ per node (fabd node-gc.json): "target-cap: 89G within 90G" when it held it.
-/// last_gc_target is the pass's last target-cap line, kept apart from the 12-line tail the per-class lines push it out of
-/// (fleet task/12287); a fabd from before it has only the tail. kept_live: the gen5 verdict says a cap is held over only by
-/// live work ("STILL OVER <cap>G: live jobs hold <n>G", node_gc_remote.sh), or a gen3 tail's sweep lines named a live job's
-/// target (those are not in last_gc_target).
 fn gc_rows(doc: &Value, out: &mut Vec<Value>) {
     let Some(m) = doc.as_object() else { return };
     for (key, rec) in m {
@@ -535,11 +509,12 @@ const RUN_SQL: &str = "SELECT project_id, selected_node_id, count(*), sum(cpu_mi
 const QUEUE_SQL: &str = "SELECT q.project_id, q.job_id, q.not_before, s.created_at, s.spec, q.last_reason FROM job_queue q JOIN jobs j USING (project_id, job_id) LEFT JOIN job_specs s USING (project_id, job_id) WHERE j.state = 'ACCEPTED'";
 const LIVE_SQL: &str = "SELECT a.project_id, a.job_id, a.node_id, CAST(a.executor_report AS TEXT), s.spec FROM attempts a JOIN jobs j USING (project_id, job_id) LEFT JOIN job_specs s USING (project_id, job_id) WHERE a.state = 'LAUNCHED' AND j.state IN ('DISPATCHED','RUNNING')";
 const USUAL_SQL: &str = "SELECT json_extract(CAST(a.executor_report AS TEXT), '$.contention.kind'), f.finished_at - json_extract(CAST(a.executor_report AS TEXT), '$.running_since') FROM attempts a JOIN finished_jobs f USING (project_id, job_id) WHERE a.state = 'FINISHED' AND a.rowid > (SELECT max(rowid) FROM attempts) - ?";
-const DUP_SQL: &str = "SELECT j.project_id, j.job_id, s.spec FROM jobs j JOIN job_specs s USING (project_id, job_id) WHERE j.state IN ('ACCEPTED', 'DISPATCHED', 'RUNNING')";
+/// fabd stamps in seconds or in milliseconds: a stamp above this (1e11 s is past the year 5000, 1e11 ms is 1973) is ms.
+const STAMP_MS_ABOVE: f64 = 1e11;
 
-/// live/usual (12-10): each running attempt's learned kind and start, and each such kind's usual wall, the median
-/// running_since -> finished_at over the newest wall_history finished attempts. An attempt is live only while its job is:
-/// a LAUNCHED row whose job ended without closing it (the 12-10 gen5 cutover left 13) is no running job.
+const DUP_SQL: &str = "SELECT j.project_id, j.job_id, s.spec, j.selected_node_id, s.created_at FROM jobs j JOIN job_specs s USING (project_id, job_id) WHERE j.state IN ('ACCEPTED', 'DISPATCHED', 'RUNNING')";
+
+/// live/usual: each running attempt's learned kind and start, and each such kind's usual wall, the median running_since -> finished_at over the newest wall_history finished attempts.
 fn live_rows(db: &Connection, hist: i64, name: &dyn Fn(&Value) -> Value, out: &mut Vec<Value>) {
     let Some(attempts) = rows(db, LIVE_SQL, &[]) else { return };
     let mut live: Vec<String> = Vec::new();
@@ -582,8 +557,19 @@ fn live_rows(db: &Connection, hist: i64, name: &dyn Fn(&Value) -> Value, out: &m
     }
 }
 
-/// One job of a duplicate group: its project's name, its id and its strict node pin (null: any node).
-type Found = (Value, String, Value);
+/// One job of a duplicate group: its project's name, its id, its strict node pin (null: any node) and who it is: the seat
+/// and lane it serves (its spec's serves), the node fabd placed it on and its submission time in seconds, each null when
+/// unknown.
+type Found = (Value, String, Value, Value);
+
+fn who_of(job: &str, spec: &Value, record: Option<&Value>, node: &Value, created: &Value) -> Value {
+    let serves = record.and_then(|g| g.get("serves")).filter(|s| s.is_object()).or_else(|| spec.get("serves"));
+    let text = |k: &str| serves.and_then(|s| s.get(k)).filter(|v| v.as_str().is_some_and(|t| !t.trim().is_empty())).cloned().unwrap_or(Value::Null);
+    // created_at may be seconds or ms, as the queue's wait reads it; 0 or unreadable is unknown.
+    let since = num(Some(created)).filter(|m| *m > 0.0).map_or(Value::Null, |m| json!((if m > STAMP_MS_ABOVE { m / 1000.0 } else { m }).trunc() as i64));
+    let node = if node.as_str().is_some_and(|n| !n.is_empty()) { node.clone() } else { Value::Null };
+    json!({"job": job, "seat": text("seat"), "lane": text("lane"), "node": node, "since": since})
+}
 
 /// The node a spec is strictly pinned to (placement.strict with a host), else None: no other node can run the job.
 fn strict_pin(spec: &Value) -> Option<&Value> {
@@ -592,11 +578,6 @@ fn strict_pin(spec: &Value) -> Option<&Value> {
 }
 
 /// dup: queued or running jobs with the same project-scoped repo, ref (tip, else tree), argv, env and input, two or more.
-/// When every one of them is pinned, only those pinned to one node repeat each other: one run on each of two nodes compares
-/// the nodes (12-15, a "timing split per node" pair). The input
-/// hash is part of the key: replay-score jobs share argv and tip and differ only in the input they score (12-11, the
-/// Python flagged job_1138a4c7 and job_bf53d1c2, inputs a07c74f5 and e89464b7, as one job twice). A spec with no input
-/// keys as null, as before.
 fn dup_rows(db: &Connection, name: &dyn Fn(&Value) -> Value, out: &mut Vec<Value>) -> Option<()> {
     let specs = rows(db, DUP_SQL, &[])?;
     // (key, its document, each (project, job) with it), in the order first seen.
@@ -607,13 +588,14 @@ fn dup_rows(db: &Connection, name: &dyn Fn(&Value) -> Value, out: &mut Vec<Value
         if !truthy(s.get("argv")) || !truthy(reference) {
             continue;
         }
-        // The Gen5 record owns its environment; Gen3 stores it at the spec's top level. Missing and empty
-        // maps both mean no overrides, so a duplicate can span the two formats.
-        let env = s.get(fleetd_fab::sqlite_store::GEN5_SPEC_KEY).and_then(|j| j.get("env"))
+        let record = s.get(fleetd_fab::sqlite_store::CURRENT_SPEC_KEY);
+        let env = record.and_then(|j| j.get("env"))
             .or_else(|| s.get("env")).and_then(Value::as_object).filter(|e| !e.is_empty());
         let key_doc = json!([s.get("repo_id"), reference, s.get("argv"), env, s.get("input"), r[0]]);
         let key = key_doc.to_string();
-        let found = (name(&r[0]), py(&r[1]), strict_pin(&s).cloned().unwrap_or(Value::Null));
+        let job = py(&r[1]);
+        let who = who_of(&job, &s, record, &r[3], &r[4]);
+        let found = (name(&r[0]), job, strict_pin(&s).cloned().unwrap_or(Value::Null), who);
         match same.iter_mut().find(|(k, _, _)| *k == key) {
             Some((_, _, v)) => v.push(found),
             None => same.push((key, key_doc, vec![found])),
@@ -630,9 +612,11 @@ fn dup_rows(db: &Connection, name: &dyn Fn(&Value) -> Value, out: &mut Vec<Value
             }
         }
         for found in groups.into_iter().filter(|g| g.len() > 1) {
-            let mut jobs: Vec<String> = found.iter().map(|(_, j, _)| j.clone()).collect();
-            jobs.sort();
-            out.push(json!({"dup": jobs, "project": found[0].0, "ref": doc[1], "argv": argv_text(&doc[2])}));
+            let mut found = found;
+            found.sort_by(|a, b| a.1.cmp(&b.1));
+            let jobs: Vec<&String> = found.iter().map(|f| &f.1).collect();
+            let who: Vec<&Value> = found.iter().map(|f| &f.3).collect();
+            out.push(json!({"dup": jobs, "project": found[0].0, "ref": doc[1], "argv": argv_text(&doc[2]), "who": who}));
         }
     }
     Some(())
@@ -652,13 +636,13 @@ fn db_rows(db: &Connection, now: f64, hist: i64, out: &mut Vec<Value>) -> Option
         out.push(json!({"wall": r[0], "ms": r[1]}));
     }
     let newest = rows(db, "SELECT max(finished_at) FROM job_results", &[])?.first().and_then(|r| num(r.first())).unwrap_or(0.0);
-    let since = (now - 3600.0).trunc() as i64 * if newest > 1e11 { 1000 } else { 1 };
+    let since = (now - 3600.0).trunc() as i64 * if newest > STAMP_MS_ABOVE { 1000 } else { 1 };
     for r in rows(db, "SELECT project_id, count(*) FROM job_results WHERE finished_at > ? GROUP BY 1", &[&since])? {
         out.push(json!({"done": name(&r[0]), "jobs": r[1]}));
     }
     for r in rows(db, QUEUE_SQL, &[])? {
         // created_at may be seconds or ms; an unreadable one is UNKNOWN (no wait claimed), never 0 s.
-        let wait = num(Some(&r[3])).filter(|m| *m != 0.0).map(|m| (now - if m > 1e11 { m / 1000.0 } else { m }).trunc() as i64);
+        let wait = num(Some(&r[3])).filter(|m| *m != 0.0).map(|m| (now - if m > STAMP_MS_ABOVE { m / 1000.0 } else { m }).trunc() as i64);
         // A strict host pin: the job can start on that node only, so no other node's share is what it waits on.
         let spec = parse_json(&r[4]).unwrap_or(Value::Null);
         let pin = strict_pin(&spec).cloned().unwrap_or(Value::Null);
@@ -676,7 +660,6 @@ fn db_rows(db: &Connection, now: f64, hist: i64, out: &mut Vec<Value>) -> Option
     Some(())
 }
 
-/// Every server row from fabd's state directory, its loadavg row last (task/12458's sampler fires off it).
 fn server_rows(state: &Path, now: f64, hist: i64, loadavg: Option<Vec<f64>>) -> Vec<Value> {
     let mut out = Vec::new();
     if let Ok(bytes) = fleetd_infra::fs::read_regular(&state.join("inventory.toml")) {
@@ -705,6 +688,45 @@ fn server_rows(state: &Path, now: f64, hist: i64, loadavg: Option<Vec<f64>>) -> 
     out
 }
 
+/// Identity admission needs *all* registered hosts, not just live inventory rows.
+/// Never fall back to a partial probe or silently discard an unparseable node.
+pub(crate) fn registered_worker_names(global: &Path, settings: &Map<String, Value>, limit: usize, timeout: Duration) -> Option<BTreeSet<String>> {
+    let (c, refused) = conf(settings);
+    if !refused.is_empty() { return None; }
+    let (_, state) = fabd_here(&c, &hostname(), Some(global)).ok()?;
+    let db = Connection::open_with_flags(state.join("fabd.sqlite3"), OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX).ok()?;
+    db.busy_timeout(timeout).ok()?;
+    worker_names(&db, limit)
+}
+
+fn worker_names(db: &Connection, limit: usize) -> Option<BTreeSet<String>> {
+    let mut query = db.prepare("SELECT executor_id, node_id FROM nodes LIMIT ?1").ok()?;
+    let mut rows = query.query([i64::try_from(limit.checked_add(1)?).ok()?]).ok()?;
+    let mut names = BTreeSet::new();
+    let mut count = 0;
+    while let Some(row) = rows.next().ok()? {
+        count += 1;
+        if count > limit { return None; }
+        let executor: String = row.get(0).ok()?;
+        let name: String = row.get(1).ok()?;
+        if executor.is_empty() || name.trim().is_empty() { return None; }
+        if executor != "local" || name != "local" { names.insert(name); }
+    }
+    (count != 0).then_some(names)
+}
+
+#[test]
+fn owner_device_worker_register_includes_offline_and_rejects_partial_reads() {
+    let db = Connection::open_in_memory().unwrap();
+    assert!(worker_names(&db, 3).is_none());
+    db.execute_batch("CREATE TABLE nodes(executor_id TEXT, node_id TEXT, online INT);
+        INSERT INTO nodes VALUES ('local','local',1), ('remote','alias',0), ('local','other',1);").unwrap();
+    assert_eq!(worker_names(&db, 3), Some(BTreeSet::from(["alias".into(), "other".into()])));
+    assert!(worker_names(&db, 2).is_none());
+    db.execute_batch("INSERT INTO nodes VALUES ('remote',NULL,0)").unwrap();
+    assert!(worker_names(&db, 4).is_none());
+}
+
 /// /proc/loadavg's three numbers.
 fn loadavg() -> Option<Vec<f64>> {
     let text = read_small(Path::new("/proc/loadavg"))?;
@@ -712,8 +734,26 @@ fn loadavg() -> Option<Vec<f64>> {
     (v.len() == 3).then_some(v)
 }
 
+#[cfg(target_os = "linux")]
 fn hostname() -> String {
     read_small(Path::new("/proc/sys/kernel/hostname")).map(|t| t.trim().split('.').next().unwrap_or("").to_owned()).unwrap_or_default()
+}
+
+#[cfg(not(target_os = "linux"))]
+fn hostname() -> String {
+    let raw = std::env::var("HOSTNAME")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| {
+            std::process::Command::new("hostname")
+                .output()
+                .or_else(|_| std::process::Command::new("/bin/hostname").output())
+                .ok()
+                .filter(|o| o.status.success())
+                .and_then(|o| String::from_utf8(o.stdout).ok())
+        })
+        .unwrap_or_default();
+    raw.trim().split('.').next().unwrap_or("").to_owned()
 }
 
 /// Where fabd runs: (host, its state directory) when it runs here; Err the words of the UNKNOWN row. fabd_node.root
@@ -785,10 +825,10 @@ fn node_flags(host: &str, row: &Node, server: &[Value], c: &Conf, now: f64, flag
             flags.push(format!("{host}: {} at {}% ({}G free; bar {bar}%)", d.mount, d.pct, d.free_gb));
         }
     }
-    // The build store belongs on the fast drive, which on most nodes is the boot drive (owner 2026-11-12), so a store on
-    // / is no flag by itself; target_cap_gb caps its target/ (node gc LRU-reaps idle targets past it), and the whole store
-    // is judged only against hot_max_gb. Builds grow target/ between hourly gc passes, so a reading over the cap is the
-    // sawtooth while gc's own last pass (inside gc_fresh_s) says it held it ("within").
+    // The build store belongs on the fast drive, which on most nodes is the boot drive, so a store on / is no flag by
+    // itself; target_cap_gb caps its target/ (node gc LRU-reaps idle targets past it), and the whole store is judged
+    // only against hot_max_gb. Builds grow target/ between hourly gc passes, so a reading over the cap is the sawtooth
+    // while gc's own last pass (inside gc_fresh_s) says it held it ("within").
     let empty = json!({});
     let last = gc.get(host).copied().unwrap_or(&empty);
     // "STILL OVER ... used within node.gc_idle_s ... without them within" is not a success.
@@ -808,18 +848,16 @@ fn node_flags(host: &str, row: &Node, server: &[Value], c: &Conf, now: f64, flag
                 flags.push(format!("{host}: fab 0.1 target/ is {}G, over its cap {}G (target_cap_gb): {why}", h.target_gb, g(*cap)));
             }
         }
-        // A store that is its own mount (e.g. a fixed-size image, task/12111) is bounded by that volume, whose fill the
-        // df bar above already judges.
         let own_volume = h.mount == h.path || h.mount == h.real;
         let gb = if digits(&h.gb) { h.gb.parse::<i64>().ok() } else { None };
         if h.gen == "0.1" && !own_volume && gb.is_some_and(|gb| gb > c.i("fab_share.hot_max_gb")) {
             flags.push(format!("{host}: fab 0.1 build store {} is {}G (bar {}G)", h.path, h.gb, c.i("fab_share.hot_max_gb")));
         }
-        if h.gen == "gen1" && gb.is_some_and(|gb| gb > c.i("fab_share.gen1_max_gb")) {
+        if h.gen == "early" && gb.is_some_and(|gb| gb > c.i("fab_share.early_max_gb")) {
             flags.push(format!("{host}: retired legacy fab store {} grew back to {}G", h.path, h.gb));
         }
     }
-    // The store scan's own word (12-10): a du past its bound is a size UNKNOWN this run, never a node lost.
+    // The store scan's own word: a du past its bound is a size UNKNOWN this run, never a node lost.
     for h in &row.hot {
         if h.gb == "TIMEOUT" {
             flags.push(format!("{host}: du of {} timed out after {}s (fab_share.du_s): its size is UNKNOWN this run", h.path, c.i("fab_share.du_s")));
@@ -837,8 +875,8 @@ fn node_flags(host: &str, row: &Node, server: &[Value], c: &Conf, now: f64, flag
         Some(rc) if rc != 0 && row.hot.is_empty() => flags.push(format!("{host}: the store scan failed (ssh rc {rc}): stores UNKNOWN this run")),
         _ => {}
     }
-    // A job that holds its grant with a silent log and no CPU (11-13: two test jobs sat 16 h this way, 12 cores each,
-    // after their last shard). A flag, never a kill: the CPU sample covers the job's whole cgroup.
+    // A job that holds its grant with a silent log and no CPU. A flag, never a kill: the CPU sample covers the job's
+    // whole cgroup.
     for j in &row.run {
         let job = format!("job_{}", j.unit.rsplit('-').next().unwrap_or(&j.unit));
         if walls.get(&job).copied().unwrap_or(0.0) >= c.f("fab_share.service_wall_h") * 3_600_000.0 {
@@ -878,8 +916,7 @@ fn queue_flags(server: &[Value], c: &Conf, flags: &mut Vec<String>) -> Waiting {
         if let Some(pins) = waiting.entry(project.clone()).or_insert_with(|| Some(BTreeSet::new())) {
             pins.insert(pin.to_owned());
         }
-        // A pinned waiter waits on its one node, whoever holds the cores elsewhere (11-18: an 8-core job pinned to a node
-        // short of RAM raised share flags on two nodes it could never run on).
+        // A pinned waiter waits on its one node, whoever holds the cores elsewhere.
         let reason = pin_reason(pin, r.get("why").and_then(Value::as_str), c.i("fab_share.pin_reason_chars").max(0) as usize);
         flags.push(format!("queue: {project} job {} waits {}m+ pinned to {pin}: {reason}", opt(r.get("job")), share_wait.div_euclid(60)));
     }
@@ -927,7 +964,7 @@ fn flags_of(nodes: &[(String, Node)], server: &[Value], c: &Conf, now: f64) -> V
     flags
 }
 
-/// The hourly node-health flags (12-10). Each reads "<kind> <subject>: <reading>"; the text before ": " is its key.
+/// The hourly node-health flags. Each reads "<kind> <subject>: <reading>"; the text before ": " is its key.
 fn watched_flags(nodes: &[(String, Node)], server: &[Value], c: &Conf, now: f64) -> Vec<String> {
     let mut flags = Vec::new();
     let ignore = Some(c.t("fab_share.runaway_ignore")).filter(|p| !p.is_empty()).and_then(|p| regex_lite::Regex::new(&p).ok());
@@ -989,16 +1026,76 @@ fn watched_flags(nodes: &[(String, Node)], server: &[Value], c: &Conf, now: f64)
     }
     for r in rows_with(server, "dup") {
         let jobs: Vec<String> = r.get("dup").and_then(Value::as_array).map(|a| a.iter().map(py).collect()).unwrap_or_default();
+        // Who each job is: the key, the text before ": ", stays the job ids, so a standing duplicate is not posted again
+        // for the added words.
+        let who: Vec<String> = jobs.iter().map(|j| who_text(j, dup_who(r, j), now)).collect();
         flags.push(format!(
-            "duplicate {}: {} has {} identical jobs queued or running (ref {}): {}",
+            "duplicate {}: {} has {} identical jobs queued or running (ref {}; {}): {}",
             jobs.join(","),
             opt(r.get("project")),
             jobs.len(),
             head(&opt(r.get("ref")), 12),
+            who.join("; "),
             opt(r.get("argv"))
         ));
     }
     flags
+}
+
+/// A duplicate row's who for one of its jobs.
+fn dup_who<'a>(r: &'a Value, job: &str) -> Option<&'a Value> {
+    r.get("who").and_then(Value::as_array)?.iter().find(|w| w.get("job").and_then(Value::as_str) == Some(job))
+}
+
+/// "<job> seat <seat>[ lane <lane>] on <node>|not placed age <age>": an unknown seat reads "seat unknown", never a guess.
+fn who_text(job: &str, who: Option<&Value>, now: f64) -> String {
+    let Some(who) = who else { return format!("{job} seat unknown") };
+    let text = |k: &str| who.get(k).and_then(Value::as_str).map(str::to_owned);
+    let mut s = format!("{job} seat {}", text("seat").unwrap_or_else(|| "unknown".into()));
+    if let Some(lane) = text("lane") {
+        s.push_str(&format!(" lane {lane}"));
+    }
+    s.push_str(&text("node").map_or_else(|| " not placed".to_owned(), |n| format!(" on {n}")));
+    match num(who.get("since")) {
+        Some(t) => s.push_str(&format!(" age {}", age_m_hm((now - t).max(0.0)))),
+        None => s.push_str(" age UNKNOWN"),
+    }
+    s
+}
+
+/// The seats a post wakes for its duplicate lines: each posted duplicate's jobs' seats, in order, once each. Only a seat
+/// written as one address (letters, digits, "._/-") is woken; any other still reads in its line.
+fn dup_seats(server: &[Value], lines: &[String]) -> Vec<String> {
+    let mut seats: Vec<String> = Vec::new();
+    for r in rows_with(server, "dup") {
+        let ids: Vec<String> = r.get("dup").and_then(Value::as_array).map(|a| a.iter().map(py).collect()).unwrap_or_default();
+        let key = format!("duplicate {}: ", ids.join(","));
+        if !lines.iter().any(|l| l.starts_with(&key)) {
+            continue;
+        }
+        for w in r.get("who").and_then(Value::as_array).into_iter().flatten() {
+            let Some(seat) = w.get("seat").and_then(Value::as_str) else { continue };
+            let address = !seat.is_empty() && seat.chars().all(|c| c.is_ascii_alphanumeric() || "._/-".contains(c));
+            if address && !seats.iter().any(|s| s == seat) {
+                seats.push(seat.to_owned());
+            }
+        }
+    }
+    seats
+}
+
+/// The post's first line: the seats that own its duplicates, the configured owner in cc unless one of them; with no such
+/// seat, the owner alone.
+fn addressed(owner: &str, seats: &[String]) -> String {
+    if seats.is_empty() {
+        return format!("@{owner} {HEAD}");
+    }
+    let to = seats.iter().map(|s| format!("@{s}")).collect::<Vec<_>>().join(" ");
+    if seats.iter().any(|s| s.eq_ignore_ascii_case(owner)) {
+        format!("{to} {HEAD}")
+    } else {
+        format!("{to} {HEAD} (cc @{owner})")
+    }
 }
 
 fn table(nodes: &[(String, Node)], server: &[Value]) -> Vec<String> {
@@ -1090,8 +1187,6 @@ fn nodes_of(server: &[Value], c: &Conf) -> Vec<String> {
     seen
 }
 
-// ---------------------------------------------------------------------------------------------------------------
-// The load sample (task/12458), taken here: fabd runs on this host.
 
 fn read_small(p: &Path) -> Option<String> {
     fleetd_infra::fs::read_regular(p).ok().map(|b| String::from_utf8_lossy(&b).into_owned())
@@ -1476,7 +1571,7 @@ fn pass(args: &Args, world: &mut dyn World) -> Outcome {
             if room.is_empty() || owner.is_empty() {
                 stderr.push_str("fab-share-check: --post needs fab_share.room and fab_share.owner (or --room and --owner)\n");
             } else {
-                let text = format!("@{owner} {HEAD}\n{}", lines.iter().map(|f| format!("- {f}")).collect::<Vec<_>>().join("\n"));
+                let text = format!("{}\n{}", addressed(&owner, &dup_seats(&server, &lines)), lines.iter().map(|f| format!("- {f}")).collect::<Vec<_>>().join("\n"));
                 delivered = world.post(&room, &text, fleetd_infra::time::safe_duration_secs(c.f("fab_share.post_timeout_s").max(1.0)));
             }
         }
@@ -1681,41 +1776,40 @@ mod tests {
     fn jobs_with_one_argv_and_tip_but_different_inputs_are_not_duplicates() {
         let db = Connection::open_in_memory().unwrap();
         db.execute_batch(
-            "CREATE TABLE jobs (project_id TEXT, job_id TEXT, state TEXT);
-             CREATE TABLE job_specs (project_id TEXT, job_id TEXT, spec TEXT);",
+            "CREATE TABLE jobs (project_id TEXT, job_id TEXT, state TEXT, selected_node_id TEXT);
+             CREATE TABLE job_specs (project_id TEXT, job_id TEXT, spec TEXT, created_at INTEGER);",
         )
         .unwrap();
         let spec = |input: &str| json!({"repo_id": "rep_1", "tip": "01b48211fe7d", "argv": ["sh", "-c", "score"], "input": input}).to_string();
-        // The 12-11 pair: same project, tip and argv, different inputs.
         for (job, input) in [("job_1138a4c7", "a07c74f5"), ("job_bf53d1c2", "e89464b7")] {
-            db.execute("INSERT INTO jobs VALUES ('prj_1', ?1, 'RUNNING')", [job]).unwrap();
-            db.execute("INSERT INTO job_specs VALUES ('prj_1', ?1, ?2)", [job, &spec(input)]).unwrap();
+            db.execute("INSERT INTO jobs (project_id, job_id, state) VALUES ('prj_1', ?1, 'RUNNING')", [job]).unwrap();
+            db.execute("INSERT INTO job_specs (project_id, job_id, spec) VALUES ('prj_1', ?1, ?2)", [job, &spec(input)]).unwrap();
         }
         let name = |p: &Value| p.clone();
         let mut out = Vec::new();
         dup_rows(&db, &name, &mut out).unwrap();
         assert!(out.is_empty(), "different inputs are different jobs: {out:?}");
         // The same input a second time is a duplicate.
-        db.execute("INSERT INTO jobs VALUES ('prj_1', 'job_third', 'ACCEPTED')", []).unwrap();
-        db.execute("INSERT INTO job_specs VALUES ('prj_1', 'job_third', ?1)", [&spec("a07c74f5")]).unwrap();
+        db.execute("INSERT INTO jobs (project_id, job_id, state) VALUES ('prj_1', 'job_third', 'ACCEPTED')", []).unwrap();
+        db.execute("INSERT INTO job_specs (project_id, job_id, spec) VALUES ('prj_1', 'job_third', ?1)", [&spec("a07c74f5")]).unwrap();
         dup_rows(&db, &name, &mut out).unwrap();
-        assert_eq!(out, vec![json!({"dup": ["job_1138a4c7", "job_third"], "project": "prj_1", "ref": "01b48211fe7d", "argv": "sh -c score"})]);
+        assert_eq!(out, vec![json!({"dup": ["job_1138a4c7", "job_third"], "project": "prj_1", "ref": "01b48211fe7d", "argv": "sh -c score",
+            "who": [{"job": "job_1138a4c7", "seat": null, "lane": null, "node": null, "since": null}, {"job": "job_third", "seat": null, "lane": null, "node": null, "since": null}]})]);
     }
 
     #[test]
     fn one_job_pinned_to_each_of_two_nodes_is_not_a_duplicate() {
         let db = Connection::open_in_memory().unwrap();
         db.execute_batch(
-            "CREATE TABLE jobs (project_id TEXT, job_id TEXT, state TEXT);
-             CREATE TABLE job_specs (project_id TEXT, job_id TEXT, spec TEXT);",
+            "CREATE TABLE jobs (project_id TEXT, job_id TEXT, state TEXT, selected_node_id TEXT);
+             CREATE TABLE job_specs (project_id TEXT, job_id TEXT, spec TEXT, created_at INTEGER);",
         )
         .unwrap();
         let add = |job: &str, placement: Value| {
             let spec = json!({"repo_id": "rep_1", "tip": "tip", "argv": ["time"], "input": "same", "placement": placement}).to_string();
-            db.execute("INSERT INTO jobs VALUES ('prj_1', ?1, 'RUNNING')", [job]).unwrap();
-            db.execute("INSERT INTO job_specs VALUES ('prj_1', ?1, ?2)", [job, &spec]).unwrap();
+            db.execute("INSERT INTO jobs (project_id, job_id, state) VALUES ('prj_1', ?1, 'RUNNING')", [job]).unwrap();
+            db.execute("INSERT INTO job_specs (project_id, job_id, spec) VALUES ('prj_1', ?1, ?2)", [job, &spec]).unwrap();
         };
-        // 12-15 1:16pm PT: one timing run on each of two nodes, both strict pins, was flagged as one job twice.
         add("on-a", json!({"host": "node-a", "strict": "timing split per node"}));
         add("on-b", json!({"host": "node-b", "strict": "timing split per node"}));
         let mut out = Vec::new();
@@ -1735,23 +1829,71 @@ mod tests {
     fn duplicate_identity_uses_the_project_and_effective_environment() {
         let db = Connection::open_in_memory().unwrap();
         db.execute_batch(
-            "CREATE TABLE jobs (project_id TEXT, job_id TEXT, state TEXT);
-             CREATE TABLE job_specs (project_id TEXT, job_id TEXT, spec BLOB);",
+            "CREATE TABLE jobs (project_id TEXT, job_id TEXT, state TEXT, selected_node_id TEXT);
+             CREATE TABLE job_specs (project_id TEXT, job_id TEXT, spec BLOB, created_at INTEGER);",
         ).unwrap();
         let add = |project: &str, job: &str, variant: Value| {
             let mut spec = json!({"repo_id": "rep_1", "tip": "tip", "argv": ["score"], "input": "same-input"});
             spec.as_object_mut().unwrap().extend(variant.as_object().unwrap().clone());
-            db.execute("INSERT INTO jobs VALUES (?1, ?2, 'RUNNING')", [project, job]).unwrap();
-            db.execute("INSERT INTO job_specs VALUES (?1, ?2, ?3)", (project, job, serde_json::to_vec(&spec).unwrap())).unwrap();
+            db.execute("INSERT INTO jobs (project_id, job_id, state) VALUES (?1, ?2, 'RUNNING')", [project, job]).unwrap();
+            db.execute("INSERT INTO job_specs (project_id, job_id, spec) VALUES (?1, ?2, ?3)", (project, job, serde_json::to_vec(&spec).unwrap())).unwrap();
         };
-        add("prj_1", "legacy-a", json!({"env": {"MODEL": "a"}}));
-        add("prj_1", "native-a", json!({"gen5": {"env": {"MODEL": "a"}}}));
-        add("prj_1", "native-b", json!({"gen5": {"env": {"MODEL": "b"}}}));
-        add("prj_2", "other-project", json!({"gen5": {"env": {"MODEL": "a"}}}));
+        // serves is not identity: it reads from the record, else from the spec's top level.
+        add("prj_1", "legacy-a", json!({"env": {"MODEL": "a"}, "serves": {"seat": "seat-l", "lane": "lane/l"}}));
+        add("prj_1", "native-a", json!({"current": {"env": {"MODEL": "a"}, "serves": {"seat": "seat-n"}}}));
+        add("prj_1", "native-b", json!({"current": {"env": {"MODEL": "b"}}}));
+        add("prj_2", "other-project", json!({"current": {"env": {"MODEL": "a"}}}));
 
         let mut out = Vec::new();
         dup_rows(&db, &Value::clone, &mut out).unwrap();
-        assert_eq!(out, vec![json!({"dup": ["legacy-a", "native-a"], "project": "prj_1", "ref": "tip", "argv": "score"})]);
+        assert_eq!(out, vec![json!({"dup": ["legacy-a", "native-a"], "project": "prj_1", "ref": "tip", "argv": "score",
+            "who": [{"job": "legacy-a", "seat": "seat-l", "lane": "lane/l", "node": null, "since": null}, {"job": "native-a", "seat": "seat-n", "lane": null, "node": null, "since": null}]})]);
+    }
+
+    /// Each job names its seat (lane when set), node and age; the post wakes the seats that own the jobs, the
+    /// configured owner in cc; a job serving no seat reads "seat unknown", never a guess.
+    #[test]
+    fn a_duplicate_names_each_jobs_seat_and_wakes_it() {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch(
+            "CREATE TABLE jobs (project_id TEXT, job_id TEXT, state TEXT, selected_node_id TEXT);
+             CREATE TABLE job_specs (project_id TEXT, job_id TEXT, spec TEXT, created_at INTEGER);",
+        )
+        .unwrap();
+        let mut w = fake(true);
+        let now = w.now();
+        let add = |job: &str, state: &str, node: Option<&str>, age_s: f64, serves: Value| {
+            let spec = json!({"repo_id": "rep_1", "tip": "00ccf854fca5", "argv": ["bash", "scripts/test"], "serves": serves});
+            db.execute("INSERT INTO jobs VALUES ('prj_1', ?1, ?2, ?3)", (job, state, node)).unwrap();
+            db.execute("INSERT INTO job_specs VALUES ('prj_1', ?1, ?2, ?3)", (job, spec.to_string(), (now - age_s) as i64)).unwrap();
+        };
+        add("job_a", "RUNNING", Some("node-a"), 1200.0, json!({"seat": "seat-s", "lane": "lane/x", "session": "s1"}));
+        add("job_b", "RUNNING", Some("node-b"), 300.0, json!({"seat": "seat-s"}));
+        add("job_c", "ACCEPTED", None, 60.0, Value::Null);
+        let mut dup = Vec::new();
+        dup_rows(&db, &Value::clone, &mut dup).unwrap();
+        let (c, _) = conf(&Map::new());
+        let flags = watched_flags(&[], &dup, &c, now);
+        assert_eq!(
+            flags,
+            ["duplicate job_a,job_b,job_c: prj_1 has 3 identical jobs queued or running (ref 00ccf854fca5; job_a seat seat-s lane lane/x on node-a age 20m; job_b seat seat-s on node-b age 5m; job_c seat unknown not placed age 1m): bash scripts/test"]
+        );
+
+        // The post wakes the seat that owns them, the configured owner in cc.
+        w.server.extend(dup.iter().cloned());
+        let args = Args { post: true, ..Args::default() };
+        assert_eq!(pass(&args, &mut w).code, 0);
+        let text = &w.posts[0].1;
+        assert!(text.starts_with(&format!("@seat-s {HEAD} (cc @lead)\n")), "{text}");
+        assert!(text.contains(&format!("- {}", flags[0])), "{text}");
+        // The owner is the seat: no cc. No seat known: the owner alone, as before.
+        w.settings.insert("fab_share.owner".into(), json!("seat-s"));
+        pass(&args, &mut w);
+        assert!(w.posts[1].1.starts_with(&format!("@seat-s {HEAD}\n")), "{}", w.posts[1].1);
+        w.settings.insert("fab_share.owner".into(), json!("lead"));
+        w.server.retain(|r| r.get("dup").is_none());
+        pass(&args, &mut w);
+        assert!(w.posts[2].1.starts_with(&format!("@lead {HEAD}\n")), "{}", w.posts[2].1);
     }
 
     #[test]
@@ -1826,8 +1968,6 @@ mod tests {
         }
     }
 
-    /// The shipped fabd_node.root `{global}/fabd` names the directory the unit's --state-root runs on (fabd_node.rs
-    /// expand_fleet_path), never the literal: eb99dcc2 on 5df20379b1 (this read UNKNOWN on every default).
     #[test]
     fn the_default_fabd_root_resolves_where_the_unit_runs_fabd() {
         let (c, _) = conf(&over(&json!({"fabd_node.front_host": "hub", "fabd_node.root": "{global}/fabd"})));
@@ -1938,7 +2078,7 @@ mod tests {
         assert_eq!(rc, 0, "{dout}");
         let n = parse_node("", 0, &dout, rc);
         let gens: Vec<&str> = n.hot.iter().map(|h| h.gen.as_str()).collect();
-        assert_eq!(gens, ["0.1", "gen1"], "{dout}");
+        assert_eq!(gens, ["0.1", "early"], "{dout}");
         assert!(n.hot.iter().all(|h| digits(&h.gb)), "{dout}");
     }
 

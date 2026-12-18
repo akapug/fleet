@@ -1,15 +1,4 @@
 //! Checked UTC timestamps for storage and monotonic deadlines for elapsed time.
-//!
-//! Source map: Gen3 `b0f0e5a84707`'s `fleetd-chat/src/ptime.rs` writes UTC
-//! dates and whole-second `Z` timestamps. `fleetd/pk.py::parse_ts_epoch` reads
-//! authored date/minute/second forms and the observed `T24:00` end-of-day form.
-//! `fleetd-settings/src/timed.rs` and `fleetd-bin/src/cli_landlease.rs` read
-//! fractional and numeric-offset inputs. Gen5 Duty 11 `c93298cd1c27`'s
-//! `fleetd-store/src/time.rs` reads date-only, space/`T`, naive UTC, fractions,
-//! and coloned or compact minute offsets; it writes whole-second `Z` timestamps.
-//! Named zones (`Zone`) read the system's TZif files (RFC 8536, version 2+ body) and their POSIX TZ footer, as gen3's
-//! `fleetd-core/src/tzif.rs` did; which zone and which zoneinfo directory are the caller's settings. Relative `--until`
-//! grammars and HTTP dates stay with callers.
 
 use std::fmt;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -18,8 +7,8 @@ mod age;
 pub use age::{age_dh, age_hm, age_m_dh, age_m_hm, ago_words, pk_span, span_hours, state_age, WholeSeconds};
 
 const DAY: i64 = 86_400;
-const MIN_UNIX_SECONDS: i64 = -62_135_596_800; // 0001-01-01T00:00:00Z
-const MAX_UNIX_SECONDS: i64 = 253_402_300_799; // 9999-12-31T23:59:59Z
+const MIN_UNIX_SECONDS: i64 = -62_135_596_800;
+const MAX_UNIX_SECONDS: i64 = 253_402_300_799;
 const NANOS_PER_SECOND: u32 = 1_000_000_000;
 
 /// A UTC instant in years 0001–9999 on the proleptic Gregorian calendar.
@@ -85,7 +74,6 @@ impl UtcTimestamp {
         Self::from_system_time(SystemTime::now())
     }
 
-    /// Unix seconds as a float (callers that keep gen3's float timestamps).
     pub fn as_unix_f64(self) -> f64 {
         self.seconds as f64 + f64::from(self.nanos) / f64::from(NANOS_PER_SECOND)
     }
@@ -102,9 +90,7 @@ impl UtcTimestamp {
         Self { nanos: 0, ..self }.to_string()
     }
 
-    /// Read back exactly what [`Self::format_utc_seconds`] writes, `YYYY-MM-DDTHH:MM:SSZ`: 20 bytes, uppercase `T` and
-    /// `Z`, no fraction, no offset, a real calendar day, no leap second; anything else is None (UNKNOWN, never zero).
-    /// Stricter than gen3 pk.py's strptime reader below, which keeps one-digit fields and lowercase letters.
+    /// Read back exactly what [`Self::format_utc_seconds`] writes, `YYYY-MM-DDTHH:MM:SSZ`: 20 bytes, uppercase `T` and `Z`, no fraction, no offset, a real calendar day, no leap second; anything else is None (UNKNOWN, never zero).
     pub fn parse_utc_seconds(text: &str) -> Option<Self> {
         let b = text.as_bytes();
         (b.len() == 20 && b[10] == b'T' && b[19] == b'Z').then(|| parse(b, false)).flatten()
@@ -134,11 +120,6 @@ fn civil_seconds(out: &mut impl fmt::Write, seconds: i64) -> fmt::Result {
     write!(out, "{y:04}-{m:02}-{d:02}T{:02}:{:02}:{:02}", s / 3600, s / 60 % 60, s % 60)
 }
 
-/// gen3 `pk.epoch_ts` (fleetd/pk.py:98, `time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(epoch))`): the whole-second
-/// UTC stamp Fleet writes, `2026-12-03T12:34:56Z`. Total over i64, as gmtime is: a year past 9999 prints every digit
-/// (`10000-01-01T00:00:00Z`). A year before 1000 pads to four digits where gen3's strftime does not (`1-01-01...`).
-/// A caller holding float seconds floors them first, as gmtime does (`epoch.floor() as i64`); a caller whose range is
-/// narrower (years 0001-9999, say) checks it before calling. [`UtcTimestamp::format_utc_seconds`] writes these bytes.
 pub fn epoch_ts(seconds: i64) -> String {
     let mut out = String::with_capacity(20);
     let _ = civil_seconds(&mut out, seconds);
@@ -157,8 +138,8 @@ pub fn epoch_ts_f64(epoch: f64) -> String {
 /// inside every platform's range.
 pub const MAX_DURATION_S: f64 = 86_400.0 * 365.0;
 
-/// Upper bound (9999-12-31T23:59:59Z) for epoch seconds added to [`UNIX_EPOCH`]: the largest span
-/// [`UtcTimestamp`] and every platform `SystemTime` represent.
+/// Upper bound for epoch seconds added to [`UNIX_EPOCH`]: the largest span [`UtcTimestamp`] and every platform
+/// `SystemTime` represent.
 pub const MAX_EPOCH_S: f64 = 253_402_300_799.0;
 
 /// [`Duration`] from seconds that may be hostile. The values `Duration::from_secs_f64` panics on —
@@ -288,34 +269,19 @@ fn parse_offset(bytes: &[u8], legacy: bool) -> Option<i64> {
     (h < 24 && m < 60 && s < 60).then_some(h * 3600 + m * 60 + s)
 }
 
-/// gen3 `pk.strict_ts_epoch` (fleetd/pk.py:102-114), `calendar.timegm(time.strptime(text, "%Y-%m-%dT%H:%M:%SZ"))`: one
-/// written stamp as UTC epoch seconds, else None (an unreadable stamp is UNKNOWN, never zero). [`strptime_epoch`] with the
-/// `Z` (either case) the format ends in.
 pub fn strict_ts_epoch(text: &str) -> Option<f64> {
     strptime_epoch(text.strip_suffix(['Z', 'z'])?).map(|s| s as f64)
 }
 
-/// gen3 `calendar.timegm(time.strptime(text, "%Y-%m-%dT%H:%M:%S"))` (orca.py, moments.py, meeting.py and the other
-/// readers of a stamp with its zone letter or fraction cut off first): UTC epoch seconds, else None. strptime's own
-/// liberties are kept: `T` in either case, a one-digit month, day, hour, minute or second, a space-padded day or hour
-/// (`2026-11- 5`, `T 1:`), and a leap second (`:60`, `:61`) added as timegm adds it. No strip, no fraction, no offset,
-/// no date alone. ASCII digits only: Python's `\d` also takes other scripts' digits, which no writer emits.
 pub fn strptime_epoch(text: &str) -> Option<i64> {
     strptime(text, 3)
 }
 
-/// gen3's `calendar.timegm(time.strptime(str(ts)[:19], "%Y-%m-%dT%H:%M:%S"))`: [`strptime_epoch`] over the first 19
-/// characters of `text`, so a fraction, zone or tail after the seconds is never read.
 pub fn strptime_head_epoch(text: &str) -> Option<i64> {
     let end = text.char_indices().nth(19).map_or(text.len(), |(at, _)| at);
     strptime_epoch(&text[..end])
 }
 
-/// gen3 `pk.parse_ts_epoch` (fleetd/pk.py:327-390): one Fleet timestamp as UTC epoch seconds, else None (UNKNOWN, never
-/// zero). Surrounding whitespace and one trailing uppercase `Z` are stripped; then strptime's `%Y-%m-%dT%H:%M:%S`,
-/// `%Y-%m-%dT%H:%M` or `%Y-%m-%d` (its fallback loop, with strptime's liberties: one-digit fields, lowercase `t`, a
-/// leap second), or ISO 8601's end of day `YYYY-MM-DDT24:00[:00]`, the next midnight. Its `fromisoformat` fast path
-/// reads nothing the loop and the end-of-day shape do not, so it has no arm here. No fraction, no offset, no space.
 pub fn parse_ts_epoch(text: &str) -> Option<f64> {
     let stamp = text.trim();
     let stamp = stamp.strip_suffix('Z').unwrap_or(stamp);
@@ -353,7 +319,6 @@ fn strptime(text: &str, clock: usize) -> Option<i64> {
     (civil_from_days(days) == (y, m, day)).then_some(days * DAY + h * 3600 + mi * 60 + s)
 }
 
-/// A strict `YYYY-MM-DD` calendar day that exists, years 0001-9999 (gen3 `date.fromisoformat` and its own round trip).
 pub fn parse_date(text: &str) -> Option<(i64, i64, i64)> {
     let [y1, y2, y3, y4, b'-', m1, m2, b'-', d1, d2] = text.as_bytes() else {
         return None;
@@ -367,8 +332,6 @@ pub fn parse_date(text: &str) -> Option<(i64, i64, i64)> {
         .then_some((y, m, d))
 }
 
-// Howard Hinnant's Gregorian conversion, as in Gen3's `fleetd-core/src/tzif.rs`
-// at b0f0e5a84707. The callers bound the civil year and epoch before entry.
 /// Days since 1970-01-01 of a proleptic Gregorian date.
 pub fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
     let y = y - i64::from(m <= 2);
@@ -429,7 +392,6 @@ impl Zone {
             let name = name.trim_start_matches(':');
             return Zone::load(std::path::Path::new("/usr/share/zoneinfo"), name).unwrap_or_else(|_| Zone::utc());
         }
-        // fail-open-allow: /etc/localtime is the system's zone link, a symlink by design time.localtime follows; unread reads UTC as gen3's does
         Self::load_path(std::path::Path::new("/etc/localtime")).unwrap_or_else(|_| Self::utc())
     }
 
@@ -784,11 +746,7 @@ impl Deadline {
     }
 }
 
-/// The CPU time the calling thread has run (`CLOCK_THREAD_CPUTIME_ID`): the clock a hosted rule's budget is kept on,
-/// as gen3 `fleetd-rulehost/src/clock.rs` keeps it. A wall clock charges a rule for time its thread did not run (a CPU
-/// quota's throttle, a preemption); this one moves only while the thread runs. `None` when it cannot be read: the
-/// caller decides, never a silent zero.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[allow(
     unsafe_code,
     reason = "clock_gettime is a syscall std does not wrap; it writes one timespec through a valid out-pointer"
@@ -808,22 +766,20 @@ pub fn thread_cpu() -> Option<Duration> {
     ))
 }
 
-/// No thread CPU clock off Linux: every caller sees it cannot be read.
-#[cfg(not(target_os = "linux"))]
+/// No thread CPU clock off Linux/macOS: every caller sees it cannot be read.
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
 pub fn thread_cpu() -> Option<Duration> {
     None
 }
 
-/// `CLOCK_MONOTONIC` in seconds: the clock gen3's `time.monotonic()` reads on Linux, so a reading written beside a
-/// wall-clock one is the number gen3 compares (fleetd/workread_claims.py `_now_mono`). An error when it cannot be read.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[allow(
     unsafe_code,
     reason = "clock_gettime is a syscall std does not wrap; it writes one timespec through a valid out-pointer"
 )]
 #[allow(
     clippy::useless_conversion,
-    reason = "timespec fields are i64 on 64-bit Linux but time_t/c_long are narrower on 32-bit targets, so the widening stays"
+    reason = "timespec fields are i64 on 64-bit Linux/macOS but time_t/c_long are narrower on 32-bit targets, so the widening stays"
 )]
 pub fn monotonic_s() -> Result<f64, String> {
     let mut ts = libc::timespec {
@@ -837,10 +793,9 @@ pub fn monotonic_s() -> Result<f64, String> {
     seconds_of(i64::from(ts.tv_sec), i64::from(ts.tv_nsec))
 }
 
-/// No monotonic reading gen3 would share off Linux.
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
 pub fn monotonic_s() -> Result<f64, String> {
-    Err("no CLOCK_MONOTONIC off Linux".into())
+    Err("no CLOCK_MONOTONIC off Linux/macOS".into())
 }
 
 /// A timespec's seconds: a negative second or a nanosecond field out of [0, 1e9) is no reading the kernel gives, so it is
@@ -919,10 +874,8 @@ mod tests {
         assert_eq!(safe_system_time(1e300), UNIX_EPOCH + Duration::from_secs_f64(MAX_EPOCH_S));
     }
 
-    /// Each vector printed by gen3 `fleetd.pk.epoch_ts` (fleet-rebuild f7eed46d47, python3): whole seconds, both sides of
-    /// the epoch, a leap day, 2^31, the last second of 9999 and the first of 10000; a float floors, as gmtime does.
     #[test]
-    fn epoch_ts_writes_what_gen3_pk_epoch_ts_writes() {
+    fn epoch_ts_writes_what_prior_pk_epoch_ts_writes() {
         let whole: &[(i64, &str)] = &[
             (0, "1970-01-01T00:00:00Z"),
             (1, "1970-01-01T00:00:01Z"),
@@ -949,7 +902,6 @@ mod tests {
         for &(at, want) in &[(1.999, "1970-01-01T00:00:01Z"), (-0.5, "1969-12-31T23:59:59Z"), (-1.5, "1969-12-31T23:59:58Z"), (1_796_731_814.75, "2026-12-08T12:10:14Z")] {
             assert_eq!(epoch_ts(f64::floor(at) as i64), want, "epoch_ts({at})");
         }
-        // Where the spellings part: gen3's strftime prints year 1 as `1-01-01T00:00:00Z`; the four-digit pad is kept.
         assert_eq!(epoch_ts(-62_135_596_800), "0001-01-01T00:00:00Z");
     }
 
@@ -992,8 +944,6 @@ mod tests {
         }
     }
 
-    /// The written stamp's own reader: gen3 storebackup.py's `datetime.strptime(raw, "%Y-%m-%dT%H:%M:%SZ")` held to the
-    /// writer's 20 bytes, which fleetd-store store_backup.rs and fleetd-hooks facts/mood.rs both read.
     #[test]
     fn parse_utc_seconds_reads_only_the_written_form() {
         let at = |s: &str| UtcTimestamp::parse_utc_seconds(s).map(UtcTimestamp::as_unix_f64);
@@ -1018,8 +968,6 @@ mod tests {
         assert_eq!(UtcTimestamp::parse_utc_seconds(&now.format_utc_seconds()), UtcTimestamp::from_unix_parts(1796000000, 0));
     }
 
-    /// gen3 `pk.strict_ts_epoch` vectors, each read by python3.14 `calendar.timegm(time.strptime(s, "%Y-%m-%dT%H:%M:%SZ"))`
-    /// (None: strptime or timegm raised).
     #[test]
     fn strict_ts_epoch_reads_what_strptime_reads() {
         let vectors: &[(&str, Option<f64>)] = &[
@@ -1069,10 +1017,8 @@ mod tests {
         }
     }
 
-    /// gen3 `pk.parse_ts_epoch` and `calendar.timegm(time.strptime(s, "%Y-%m-%dT%H:%M:%S"))` vectors, each read by
-    /// python3.14 over fleet-rebuild's fleetd/pk.py (None: it returned None or strptime raised).
     #[test]
-    fn parse_ts_epoch_and_strptime_epoch_read_what_gen3_reads() {
+    fn parse_ts_epoch_and_strptime_epoch_read_what_prior_reads() {
         let vectors: &[(&str, Option<f64>, Option<i64>)] = &[
             ("2026-11-30T00:53:20Z", Some(1796000000.0), None),
             ("2026-11-30T00:53:20", Some(1796000000.0), Some(1796000000)),
@@ -1144,7 +1090,6 @@ mod tests {
             "America/Los_Angeles",
         )
         .unwrap();
-        // 2026-12-03 ends at 2026-12-04T00:00 PST = 08:00Z; 2026-07-04 ends at 2026-07-05T00:00 PDT = 07:00Z.
         assert_eq!(la.day_end(2026, 12, 3), Some(1_796_371_200));
         assert_eq!(la.day_end(2026, 7, 4), Some(1_783_234_800));
         assert_eq!(Zone::utc().day_end(2026, 12, 3), Some(1_796_342_400));
@@ -1208,7 +1153,6 @@ mod tests {
     #[test]
     fn a_zone_names_its_designation_at_an_instant() {
         let la = Zone::load(std::path::Path::new("/usr/share/zoneinfo"), "America/Los_Angeles").unwrap();
-        // 2026-12-03 (standard time) and 2026-07-04 (daylight time), and far past the table where the footer rule answers.
         assert_eq!(la.abbr_at(1_796_371_200), "PST");
         assert_eq!(la.abbr_at(1_783_234_800), "PDT");
         assert_eq!(la.abbr_at(4_102_444_800), "PST");

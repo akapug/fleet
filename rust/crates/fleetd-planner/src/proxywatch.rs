@@ -1,7 +1,5 @@
-//! Resident proxywatch posting pass (`timer:pass:proxywatch-pass`, gen3 `fleetd/proxywatchpass.py` `Pass`).
-//!
 //! Probes and canaries each watched `claude-proxy` seat in the seat register (`planner.seats_dir` overlaid by
-//! `planner.gen5_seats_dir`), folds per-seat and per-family upstream health into `<global>/.state/proxywatch.json`
+//! `planner.current_seats_dir`), folds per-seat and per-family upstream health into `<global>/.state/proxywatch.json`
 //! and `.state/proxywatch.json.last-good` atomically under `.state/.proxywatch.lock`, carries unknown/rung keys
 //! intact, and runs on duty 5's Bones clock (`Planner::bodies`).
 
@@ -43,7 +41,8 @@ const HUB: &str = "HUB-NETWORK";
 /// Keys rewritten by this pass; every other key in `.state/proxywatch.json` is kept intact and named in `carried`.
 const PASS_OWNED: &[&str] = &[
     "ts", "proofs_at", "completed_at", "upstream", "canary_refusals",
-    "proxy_runtime", "writer", "carried", "hub_fault",
+    "proxy_runtime", "writer", "carried", "hub_fault", "quota_clear",
+    crate::proxydrift::KEY,
 ];
 const CARRIED_TURN_LATCH: &str = "a real-turn latch fleet 0.1's pass carries and does not re-measure";
 
@@ -115,10 +114,28 @@ fn one_line(text: &str, limit: Option<usize>) -> String {
     match limit { Some(n) => flat.chars().take(n).collect(), None => flat }
 }
 
+#[cfg(target_os = "linux")]
 fn hub_name() -> String {
     read_no_follow(Path::new("/proc/sys/kernel/hostname"), 1024, false)
         .ok()
         .and_then(|(bytes, _)| String::from_utf8_lossy(&bytes).trim().split('.').next().filter(|s| !s.is_empty()).map(str::to_owned))
+        .unwrap_or_else(|| "hub".to_owned())
+}
+
+#[cfg(not(target_os = "linux"))]
+fn hub_name() -> String {
+    std::env::var("HOSTNAME")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| {
+            std::process::Command::new("hostname")
+                .output()
+                .or_else(|_| std::process::Command::new("/bin/hostname").output())
+                .ok()
+                .filter(|o| o.status.success())
+                .and_then(|o| String::from_utf8(o.stdout).ok())
+        })
+        .and_then(|raw| raw.trim().split('.').next().filter(|s| !s.is_empty()).map(str::to_owned))
         .unwrap_or_else(|| "hub".to_owned())
 }
 
@@ -148,7 +165,6 @@ fn has_rate_words(low: &str) -> bool {
     low.contains("rate limit") || low.contains("per minute") || low.contains("too many requests")
 }
 
-/// Mirror gen3 `proxywatchpass.classify(code, text, origin)`, reusing `key429::walls::classify` for upstream rules.
 fn classify(code: u16, text: &str, origin: Option<&str>) -> &'static str {
     if origin == Some("local") && code == 429 {
         if let Some(cause) = local_last_error(code, text, origin) {
@@ -538,7 +554,7 @@ fn word_map(words: &[String]) -> BTreeMap<String, String> {
     out
 }
 
-fn glob_match(pattern: &str, text: &str) -> bool {
+pub(crate) fn glob_match(pattern: &str, text: &str) -> bool {
     let (p, t): (Vec<char>, Vec<char>) = (pattern.chars().collect(), text.chars().collect());
     let (mut pi, mut ti, mut star, mut mti) = (0, 0, None, 0);
     while ti < t.len() {
@@ -689,6 +705,9 @@ pub(crate) struct Pass {
     seat_cache: BTreeMap<PathBuf, (StatKey, Option<Map<String, Value>>)>,
     /// Bounded stat-keyed cache of `<proxy_dir>/desired-down.json` reasons.
     down_cache: BTreeMap<PathBuf, (StatKey, String)>,
+    /// The drift rung's fold and clock (crate::proxydrift), and how it starts the collector's unit.
+    drift: crate::proxydrift::Drift,
+    drift_start: fn(&str) -> Option<String>,
 }
 
 impl Pass {
@@ -705,6 +724,8 @@ impl Pass {
             prior_cache: None,
             seat_cache: BTreeMap::new(),
             down_cache: BTreeMap::new(),
+            drift: crate::proxydrift::Drift::default(),
+            drift_start: crate::proxydrift::start_unit,
         }
     }
 
@@ -820,9 +841,9 @@ impl Pass {
             watched.extend(up.keys().cloned());
         }
         let mut dirs = vec![s.path(&self.root, "planner.seats_dir")];
-        let gen5 = s.text("planner.gen5_seats_dir");
-        if !gen5.is_empty() {
-            dirs.push(self.root.join(gen5));
+        let current = s.text("planner.current_seats_dir");
+        if !current.is_empty() {
+            dirs.push(self.root.join(current));
         }
         let mut by_seat: BTreeMap<String, Option<Map<String, Value>>> = BTreeMap::new();
         let mut seen_paths: BTreeSet<PathBuf> = BTreeSet::new();
@@ -851,8 +872,6 @@ impl Pass {
                         entry
                     }
                 };
-                // Overlay semantics: a gen5 record supersedes a gen3 record for the same seat stem even if the
-                // gen5 record changed harness away from `claude-proxy`.
                 by_seat.insert(stem, parsed);
             }
         }
@@ -983,6 +1002,7 @@ impl Pass {
             fleetd_infra::time::safe_duration_secs(cfg.lock_poll_s),
         )
         .map_err(|e| format!("proxywatch lock {}: {e}", lock_path.display()))?;
+        let quota_clear = self.quota_clear(s, now, &[]);
 
         let state_path = self.root.join(STATE_REL);
         let prior = self.read_prior_cached(&state_path, cfg.record_max_bytes)?;
@@ -1000,7 +1020,8 @@ impl Pass {
         let todo: Vec<SeatRow> = rows.iter()
             .filter(|r| only.as_ref().is_none_or(|set| set.contains(&r.family)) && !latched.contains(&(r.family.clone(), r.seat.clone())))
             .cloned().collect();
-        if dark_only {
+        let drift_due = self.drift.due(s, now);
+        if dark_only && !drift_due {
             let has_live_todo = todo.iter().any(|r| r.down.is_none());
             let has_dark_family_without_live = only.as_ref().is_some_and(|set| {
                 set.iter().any(|fam| {
@@ -1035,11 +1056,19 @@ impl Pass {
             ("canary_refusals".into(), Value::Object(refusals)),
             ("writer".into(), json!("fleetd")),
             ("hub_fault".into(), hub.map_or(Value::Null, Value::Object)),
+            ("quota_clear".into(), quota_clear),
         ]);
         if !dark_only {
             let completed = fleetd_infra::time::UtcTimestamp::now().map_or(now, |t| t.as_unix_f64()).max(now);
             doc.insert("completed_at".into(), json!(completed));
             self.last_full = Some(now);
+        }
+        // The drift rung's sample is this pass's own, stamped by the run that judged it; between its runs the last one stands
+        // with its own `ts`, which `fleet proxywatch` judges apart from the record's.
+        if drift_due {
+            let post = |room: &str, text: &str, key: &str| self.notice_post.as_ref().map_or(Err("no chat is bound".to_owned()), |post| post(room, text, key));
+            let sample = self.drift.run(&self.root, s, doc.get(crate::proxydrift::KEY), now, &post, &self.drift_start);
+            doc.insert(crate::proxydrift::KEY.into(), sample);
         }
         let carried: Vec<Value> = doc.keys().filter(|k| !PASS_OWNED.contains(&k.as_str())).map(|k| json!(k)).collect();
         doc.insert("carried".into(), Value::Array(carried));
@@ -1051,6 +1080,19 @@ impl Pass {
         self.prior_cache = stat_regular_no_follow(&state_path).ok().flatten().map(|k| (k, doc));
 
         Ok(PassOutcome { canaries: measured.values().map(|m| m.sent).sum(), written: true })
+    }
+}
+
+impl Pass {
+    /// proxyquota.rs beside the pass: clear each named codex proxy's quota cooldown on an account the vendor's reading says
+    /// is allowed, or that `refilled` names, and post one [FYI] row per clear. Answers what it did for the record.
+    fn quota_clear(&self, s: &Settings, now: f64, refilled: &[String]) -> Value {
+        let call = crate::proxyquota::live(&self.root, s);
+        let (cleared, lines) = crate::proxyquota::pass(&self.root, s, now, refilled, call.as_ref());
+        if let Some(post) = self.notice_post.as_ref() {
+            crate::proxyquota::tell(&cleared, &s.text("proxywatch.outbox_fyi_room"), &|room, text, key| post(room, text, key));
+        }
+        json!({"at": now, "cleared": cleared.iter().map(|c| json!({"proxy": c.proxy, "auth_index": c.auth_index})).collect::<Vec<_>>(), "lines": lines})
     }
 }
 
@@ -1077,13 +1119,15 @@ impl Body for Pass {
         let due = self.last_full.is_none_or(|lf| now - lf >= cfg.pass_period_s);
         match self.run_pass_with(&s, &cfg, !due, now) {
             Ok(outcome) => {
-                // gen3 proxywatchcool: the opt-in pooled-Codex weekly auto-reset runs in this resident
-                // pass (codex.autoreset.enabled off reads and spends nothing).
                 let room = s.text("proxywatch.outbox_fyi_room");
                 let post = |room: &str, text: &str, key: &str| self.notice_post.as_ref().map_or(Err("no chat is bound".to_owned()), |post| post(room, text, key));
                 let push = self.push.as_deref().map(|push| push as &dyn Fn(&str, &str, &str, &str) -> bool);
                 let sink = crate::codexautoreset::Sink { room: &room, post: &post, push };
-                let _ = crate::codexautoreset::resident_pass(&self.root, &s, now, &crate::codexautoreset::send(), Some(&sink));
+                let rep = crate::codexautoreset::resident_pass(&self.root, &s, now, &crate::codexautoreset::send(), Some(&sink));
+                // A spent credit refills the account now: every proxy's cooldown on it goes at once, not at the next reading.
+                if let Some(file) = rep.refilled.as_ref() {
+                    let _ = self.quota_clear(&s, now, std::slice::from_ref(file));
+                }
                 ctx.wake_in(self.next_delay(&cfg, now));
                 if outcome.written { Outcome::Changed } else { Outcome::Unchanged }
             }
@@ -1344,8 +1388,102 @@ mod tests {
         dir
     }
 
+    /// A loopback stand-in for a codex proxy's management routes: answers `GET /v0/management/auth-files` with `files` and
+    /// `POST /v0/management/reset-quota` with 200, and records each request's line, management key and body.
+    type Seen = Arc<Mutex<Vec<(String, String, String)>>>;
+
+    fn management_proxy(files: Value) -> (u16, Seen) {
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let log = Arc::clone(&seen);
+        thread::spawn(move || {
+            for stream in listener.incoming().take(16) {
+                let Ok(mut stream) = stream else { continue };
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+                let mut raw = Vec::new();
+                let mut buf = [0u8; 4096];
+                let (head, body) = loop {
+                    let Ok(n) = stream.read(&mut buf) else { break (String::new(), String::new()) };
+                    if n == 0 { break (String::new(), String::new()) }
+                    raw.extend_from_slice(&buf[..n]);
+                    if let Some(at) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                        let head = String::from_utf8_lossy(&raw[..at]).into_owned();
+                        let want: usize = head.lines().find_map(|l| l.to_ascii_lowercase().strip_prefix("content-length:").map(|v| v.trim().parse().unwrap_or(0))).unwrap_or(0);
+                        while raw.len() < at + 4 + want {
+                            match stream.read(&mut buf) { Ok(0) | Err(_) => break, Ok(n) => raw.extend_from_slice(&buf[..n]) }
+                        }
+                        break (head, String::from_utf8_lossy(&raw[at + 4..]).into_owned());
+                    }
+                };
+                let line = head.lines().next().unwrap_or_default().to_owned();
+                let key = head.lines().find_map(|l| l.strip_prefix("X-Management-Key: ")).unwrap_or_default().to_owned();
+                let answer = if line.starts_with("GET /v0/management/auth-files") { files.to_string() } else { r#"{"status":"ok"}"#.to_owned() };
+                log.lock().unwrap().push((line, key, body));
+                let _ = stream.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{answer}", answer.len()).as_bytes());
+            }
+        });
+        (port, seen)
+    }
+
+    /// One codex proxy instance under seats/codex/instances, its management secret, and the budget pass's reading of one
+    /// account whose 7d window reads `week_used`.
+    fn quota_fixture(tag: &str, port: u16, now: f64, week_used: f64) -> PathBuf {
+        let root = tmp_root(tag);
+        let dir = root.join("seats/codex/instances/alpha-codex");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("config.yaml"), format!("port: {port}\n")).unwrap();
+        std::fs::write(dir.join("mgmt.token"), "fixture-mgmt-secret\n").unwrap();
+        let (state, allowed) = if week_used >= 100.0 { ("exhausted", false) } else { ("ok", true) };
+        std::fs::write(root.join(".state/codex-pool-budget.json"), serde_json::to_vec(&json!({
+            "ts": now - 60.0, "member_plans": {"member-alpha": "pro"},
+            "rows": [{"file": "codex-alpha.json", "state": state, "allowed": allowed, "windows": [{"label": "7d", "used_percent": week_used}]}],
+        })).unwrap()).unwrap();
+        root
+    }
+
+    fn held_alpha() -> Value {
+        json!({"files": [
+            {"name": "codex-alpha.json", "auth_index": "idx-alpha", "unavailable": true, "status": "error", "status_message": "quota",
+             "next_retry_after": "2027-01-20T00:00:00Z", "updated_at": "2027-01-01T00:00:00Z"},
+            {"name": "codex-beta.json", "auth_index": "idx-beta", "unavailable": false},
+        ]})
+    }
+
+    fn resets(seen: &Mutex<Vec<(String, String, String)>>) -> Vec<(String, String, String)> {
+        seen.lock().unwrap().iter().filter(|r| r.0.starts_with("POST /v0/management/reset-quota")).cloned().collect()
+    }
+
+    /// The vendor's reading says the account is allowed after the hold began, so the pass asks the proxy to reset that
+    /// one auth, by its index, with the proxy's own management key.
     #[test]
-    fn classify_and_transport_error_match_gen3() {
+    fn an_allowed_account_a_proxy_still_holds_gets_one_reset_quota_by_its_auth_index() {
+        let now = 1_800_000_000.0;
+        let (port, seen) = management_proxy(held_alpha());
+        let root = quota_fixture("quota-allowed", port, now, 0.0);
+        let mut pass = Pass::new(&root, None);
+        pass.run_pass(false, now).unwrap();
+        let got = resets(&seen);
+        assert_eq!(got.len(), 1, "exactly one reset-quota call: {:?}", seen.lock().unwrap());
+        assert_eq!(got[0].2, r#"{"auth_index":"idx-alpha"}"#);
+        assert_eq!(got[0].1, "fixture-mgmt-secret", "the proxy's own management key");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// An account the reading still shows at 100% of its week stays held: no reset-quota call.
+    #[test]
+    fn an_account_still_at_its_weekly_wall_gets_no_reset_quota() {
+        let now = 1_800_000_000.0;
+        let (port, seen) = management_proxy(held_alpha());
+        let root = quota_fixture("quota-walled", port, now, 100.0);
+        let mut pass = Pass::new(&root, None);
+        pass.run_pass(false, now).unwrap();
+        assert!(resets(&seen).is_empty(), "{:?}", seen.lock().unwrap());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn classify_and_transport_error_match_prior() {
         assert_eq!(classify(402, "insufficient credit", None), QUOTA_WALL);
         assert_eq!(classify(429, "Weekly Limit Exhausted", None), QUOTA_WALL);
         assert_eq!(classify(429, "too many requests per minute", None), RATE_LIMITED);
@@ -1470,7 +1608,7 @@ mod tests {
         for i in 0..60 {
             let rec = json!({"harness": "claude-native", "family": "claude", "pad": pad});
             std::fs::write(root.join(format!("seats/native-{i:03}.json")), serde_json::to_vec(&rec).unwrap()).unwrap();
-            std::fs::write(root.join(format!("fleetd-front/seats/gen5-{i:03}.json")), serde_json::to_vec(&rec).unwrap()).unwrap();
+            std::fs::write(root.join(format!("fleetd-front/seats/current-{i:03}.json")), serde_json::to_vec(&rec).unwrap()).unwrap();
         }
         let d_codex = root.join("seats/codex/instances/s1");
         std::fs::create_dir_all(&d_codex).unwrap();
@@ -1574,9 +1712,10 @@ mod tests {
             0,
             "dark_only with only latched + desired_down seats must call program 0 times"
         );
-        assert_eq!(
-            writes, 0,
-            "dark_only with only latched + desired_down seats must not rewrite proxywatch.json every 60s"
+        // The drift rung's sample is the one write these passes owe: once per proxydrift.every_s (300 s), twice in 600 s.
+        assert!(
+            writes <= 2,
+            "dark_only with only latched + desired_down seats must not rewrite proxywatch.json every 60s: {writes} writes"
         );
         assert!(
             dark_rchar < 128 * 1024,
@@ -1725,3 +1864,7 @@ mod hardening_tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 }
+
+#[cfg(test)]
+#[path = "proxywatch_drift_tests.rs"]
+mod drift_tests;

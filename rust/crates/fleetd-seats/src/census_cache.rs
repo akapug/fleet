@@ -178,6 +178,7 @@ mod tests {
             state_dir: Some(PathBuf::from(state)),
             global_dir: Some(PathBuf::from(global)),
             max_pids: 100_000,
+            ..Default::default()
         }
     }
 
@@ -230,7 +231,9 @@ mod tests {
 
         // Expiry after TTL triggers a fresh walk.
         let short = Duration::from_millis(5);
-        std::thread::sleep(Duration::from_millis(12));
+        for entry in cache.lock().unwrap().entries.values_mut() {
+            entry.at = entry.at.checked_sub(Duration::from_millis(20)).expect("monotonic clock past 20ms");
+        }
         let expired = run(root_a, &o1, short, "after-ttl");
         assert_eq!(walks.load(Ordering::SeqCst), 7, "expired entry must re-walk");
         assert!(expired.by_seat.contains_key("after-ttl"));

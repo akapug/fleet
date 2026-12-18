@@ -1,8 +1,3 @@
-//! Review and STOP hold classes (gen3 fabd/holdclass.py: normalize_class, parse_hold_class, is_blocking, classify_hold,
-//! evaluate_holds, format_hold_text, extract_room_holds), the part melds and the agreement record read. Every review HOLD and
-//! STOP carries a class: SILENT, IRREVERSIBLE and STOP (and an unclassified HOLD, failing closed) block; REDNESS and
-//! FOLLOW-UP ride along as follow-ups. The flip door's hold store (record_flip_hold, read_flip_holds) is duty 3's (ledger
-//! py_file:fabd/holdclass.py) and stays with fab.
 
 use crate::address::{py_word, scan_while};
 use crate::meld::block::{is_py_space, py_trim};
@@ -111,7 +106,6 @@ pub struct Hold {
 }
 
 impl Hold {
-    /// The record as gen3 prints it: {hold_class, explicit, blocking, disposition, text[, seat]}.
     pub fn json(&self) -> Value {
         let mut v = json!({
             "hold_class": self.hold_class, "explicit": self.explicit, "blocking": self.blocking,
@@ -310,7 +304,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn classes_parse_as_gen3_parses_them() {
+    fn classes_parse_as_prior_parses_them() {
         assert_eq!(parse_hold_class("HOLD class=silent: the gate never ran"), Some(SILENT));
         assert_eq!(parse_hold_class("hold-class: follow-up"), Some(FOLLOW_UP));
         assert_eq!(parse_hold_class("STOP (irreversible) drops a table"), Some(IRREVERSIBLE));
